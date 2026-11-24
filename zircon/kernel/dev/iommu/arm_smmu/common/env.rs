@@ -5,19 +5,30 @@
 // https://opensource.org/licenses/MIT
 
 //! Zero-cost environment seam (`SmmuEnv`) abstracting PMM page management, physmap conversions,
-//! CPU data-cache cleaning, PTE write observation, and `PinnedVmObject` physical range lookups
-//! across production kernel builds (`cfg(is_kernel)`) and host tests (`cfg(not(is_kernel))`).
+//! CPU data-cache cleaning, PTE write observation, `PinnedVmObject` physical range lookups,
+//! interrupt control, deferred worker execution (`SmmuWorker`), thread-context wait events
+//! (`SmmuWaitEvent`), and monotonic-clock / bounded-poll backoff across production kernel builds
+//! (`cfg(is_kernel)`) and host tests (`cfg(not(is_kernel))`).
 
 use core::ffi::c_void;
 #[cfg(is_kernel)]
+use core::sync::atomic::{AtomicU8, Ordering};
+#[cfg(is_kernel)]
 use fbl::DoublyLinkedListContainable;
 use zx_status::Status;
+
+#[cfg(is_kernel)]
+use crate::kernel::dpc::{Dpc, DpcRunner, QueueType};
+#[cfg(is_kernel)]
+use crate::kernel::event::Event;
+#[cfg(is_kernel)]
+use crate::kernel::thread::AutoPreemptDisabler;
 
 use super::constants::{ArmSmmuMode, BtiPageLeakReason, InterruptPolarity, InterruptTriggerMode};
 use super::smmu_mode::get_smmu_mode_bytes;
 
 /// Raw spinlock type alias: uses the kernel's `TrackedSpinlock` in the kernel and
-/// `ksync::RawMutex` in host tests (since `TrackedSpinlock` is only available in the kernel).
+/// `ksync::RawMutex` in host tests.
 #[cfg(is_kernel)]
 pub type SmmuRawSpinLock = crate::ksync_kernel::TrackedSpinlock;
 
@@ -25,11 +36,6 @@ pub type SmmuRawSpinLock = crate::ksync_kernel::TrackedSpinlock;
 /// host tests. Generic code (such as `region_alloc`) is parameterized over this type.
 #[cfg(is_kernel)]
 pub type SmmuRawMutex = crate::ksync_kernel::TrackedMutex;
-
-/// Lock policy for acquiring an [`SmmuRawSpinLock`] from an interrupt handler where interrupts are
-/// already disabled (`NoIrqSavePolicy` in kernel, default mutex policy on host).
-#[cfg(is_kernel)]
-pub type SmmuNoIrqSavePolicy = crate::ksync_kernel::NoIrqSavePolicy;
 
 pub use debug::DRIVER_OOPS_BANNER;
 
@@ -51,7 +57,7 @@ impl SmmuPage {
     ///
     /// # Safety
     /// If non-null, `ptr` must point to a valid, live `vm_page_t` managed by the kernel PMM or host
-    /// `PmmMock`.
+    /// `host_env`.
     #[inline]
     pub unsafe fn from_raw(ptr: *mut c_void) -> Option<Self> {
         #[cfg(is_kernel)]
@@ -166,9 +172,6 @@ impl SmmuPage {
 /// A store into memory which the SMMU hardware reads, as reported to
 /// [`SmmuEnv::observe_hw_visible_write`].
 ///
-/// Today that memory is the stage 1 translation tables. SMMUv3 adds more in-memory structures
-/// which the hardware reads (stream table entries, context descriptors, command queue entries);
-/// they would be further variants here.
 #[derive(Clone, Copy, Debug)]
 pub enum HwVisibleWrite {
     /// One 64-bit translation table descriptor, in a table the writer believes is at `level`.
@@ -178,12 +181,446 @@ pub enum HwVisibleWrite {
     TableZeroFill { len: usize },
 }
 
+#[cfg(is_kernel)]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerState {
+    Stopped = 0,
+    Idle = 1,
+    Queued = 2,
+    Running = 3,
+    Rerun = 4,
+    Stopping = 5,
+    Starting = 6,
+}
+
+#[cfg(is_kernel)]
+impl WorkerState {
+    #[inline]
+    const fn from_u8(val: u8) -> Self {
+        match val {
+            0 => Self::Stopped,
+            1 => Self::Idle,
+            2 => Self::Queued,
+            3 => Self::Running,
+            4 => Self::Rerun,
+            5 => Self::Stopping,
+            6 => Self::Starting,
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Work which an interrupt handler hands to thread context.
+///
+/// [`SmmuWorker::schedule`] may be called from an interrupt handler. Some time after each call,
+/// the function given to [`SmmuWorker::start`] runs in thread context, where it may take mutexes,
+/// wait and log at length. Calls made while the function has yet to run are merged into one, and
+/// calls made while the function is running cause one further serialized run afterwards without
+/// ever running `func` on two CPUs at once.
+///
+/// In the kernel this runs on [`DpcRunner`]'s [`QueueType::General`] queue using an inline [`Dpc`]
+/// node, so scheduling allocates nothing and queues at most one [`Dpc`] per worker.
+#[cfg(is_kernel)]
+#[pin_init::pin_data(PinnedDrop)]
+pub(crate) struct SmmuWorker {
+    // Safety invariant: structurally pinned because `dpc`'s intrusive list node is linked into
+    // `DpcRunner`'s queue while `state` is `Queued`, and its `arg` points back to `Self`. Only
+    // enqueued on an `Idle -> Queued` or `Rerun -> Queued` transition when not already queued, and
+    // always drained before `stop()` returns.
+    #[pin]
+    dpc: Dpc,
+    #[pin]
+    done: Event,
+    state: AtomicU8,
+    // Safety invariant: written only by `start` while `state == Starting` and cleared by `stop`
+    // while `state == Stopping` after any queued/running `dpc_thunk` has signaled `done`; read
+    // only by `dpc_thunk` while `state == Running`. The stored `(func, arg)` pair is sound to
+    // invoke serially from `QueueType::General` DPC threads until `stop()` returns.
+    work: core::cell::UnsafeCell<Option<(unsafe extern "C" fn(*const c_void), *const c_void)>>,
+}
+
+#[cfg(is_kernel)]
+impl core::fmt::Debug for SmmuWorker {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SmmuWorker")
+            .field("state", &WorkerState::from_u8(self.state.load(Ordering::Relaxed)))
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(is_kernel)]
+#[pin_init::pinned_drop]
+impl pin_init::PinnedDrop for SmmuWorker {
+    fn drop(self: core::pin::Pin<&mut Self>) {
+        assert_eq!(
+            WorkerState::from_u8(self.state.load(Ordering::Acquire)),
+            WorkerState::Stopped,
+            "SmmuWorker dropped without calling stop()"
+        );
+    }
+}
+
+// SAFETY: Moving a stopped `SmmuWorker` (or transferring ownership of a pinned `SmmuWorker` across
+// threads) is sound: `dpc`'s `!Send` intrusive `DoublyLinkedListNode<Dpc>` is only linked while
+// `state == Queued` and its `arg: Option<NonNull<c_void>>` points to the pinned `Self`; `work`'s
+// raw `*const c_void` is only dereferenced by `func` under `start()`'s safety contract; and
+// `done`/`state` are `Send`.
+#[cfg(is_kernel)]
+unsafe impl Send for SmmuWorker {}
+// SAFETY: Concurrent shared access via `&SmmuWorker` is synchronized by `state`, `done`, and
+// `DpcRunner`'s internal queue lock: `dpc` (including its `!Sync` intrusive node and `arg`
+// pointer) is only enqueued on exclusive `Idle -> Queued` / `Rerun -> Queued` transitions and
+// popped by `DpcRunner`; `work` is mutated only while `state` is `Starting` (in `start`) or
+// `Stopping` after `done` is signaled (in `stop`) and read only by `dpc_thunk` while `Running`.
+#[cfg(is_kernel)]
+unsafe impl Sync for SmmuWorker {}
+
+#[cfg(is_kernel)]
+impl SmmuWorker {
+    /// Returns an initializer for a worker which has not been started.
+    ///
+    /// Note: because `init()` captures the address of `Self` into `self.dpc`'s `arg` pointer,
+    /// heap allocations of `SmmuWorker` (or structs containing it) should be initialized from the
+    /// root allocation provenance (e.g., `Arc`/`Box::try_new_uninit` + `Box::into_raw` +
+    /// `__pinned_init`) rather than through a reborrowed `DerefMut` pointer.
+    pub(crate) fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
+        pin_init::pin_init!(&this in Self {
+            dpc: Dpc::new(Self::dpc_thunk, Some(this)),
+            done <- Event::init_unsignaled(),
+            state: AtomicU8::new(WorkerState::Stopped as u8),
+            work: core::cell::UnsafeCell::new(None),
+        })
+    }
+
+    /// Starts the worker: from now on each [`SmmuWorker::schedule`] leads to a serialized call of
+    /// `func(arg)` in thread context.
+    ///
+    /// # Safety
+    /// - `self` must currently be in the stopped state (either freshly initialized or after a
+    ///   completed [`SmmuWorker::stop`]), and `start` must not be called concurrently with another
+    ///   `start` or `stop`.
+    /// - `self` must remain pinned in place at its initialized address and valid until
+    ///   [`SmmuWorker::stop`] has returned.
+    /// - `func(arg)` must be sound to call serially zero or more times from `QueueType::General`
+    ///   DPC threads until [`SmmuWorker::stop`] has returned.
+    pub(crate) unsafe fn start(
+        &self,
+        func: unsafe extern "C" fn(*const c_void),
+        arg: *const c_void,
+    ) {
+        self.state
+            .compare_exchange(
+                WorkerState::Stopped as u8,
+                WorkerState::Starting as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .expect("SmmuWorker::start called while not Stopped");
+        let _ = self.done.unsignal();
+        // SAFETY: `state` transitioned exclusively from `Stopped` to `Starting`, so no `dpc_thunk`
+        // is queued or running and no concurrent `start` or `stop` can access `work`.
+        unsafe {
+            *self.work.get() = Some((func, arg));
+        }
+        self.state.store(WorkerState::Idle as u8, Ordering::Release);
+    }
+
+    fn dpc_thunk(dpc: &Dpc) {
+        let this_ptr = dpc.arg::<Self>().expect("SmmuWorker::dpc_thunk missing self").as_ptr();
+
+        // Project raw field pointers without forming `&Self` across terminal transitions
+        // (`Running -> Idle` or `Event::signal_worker` for `Stopping`), so that an owner returning
+        // from `stop()` on another CPU may drop `Self` immediately.
+        //
+        // SAFETY: `this_ptr` is non-null and aligned, and points to the pinned `SmmuWorker` whose
+        // `dpc` was queued; raw place projection does not dereference memory or create `&Self`.
+        let (dpc_ptr, done_ptr, state_ptr, work_ptr) = unsafe {
+            (
+                &raw const (*this_ptr).dpc,
+                &raw const (*this_ptr).done,
+                &raw const (*this_ptr).state,
+                &raw const (*this_ptr).work,
+            )
+        };
+
+        // Transition `Queued -> Running`, unless `stop` already moved us to `Stopping`.
+        //
+        // SAFETY: `this_ptr` stays alive at least until `Running -> Idle` or `Event::signal_worker`
+        // below completes.
+        let entered_running = match unsafe { &*state_ptr }.compare_exchange(
+            WorkerState::Queued as u8,
+            WorkerState::Running as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(observed) => {
+                debug_assert_eq!(WorkerState::from_u8(observed), WorkerState::Stopping);
+                false
+            }
+        };
+
+        if !entered_running {
+            // `stop` is waiting in `done.wait_infinite()`; drop queued work without running it,
+            // leaving `state == Stopping` until `stop` clears `work` and stores `Stopped`.
+            // SAFETY: `this_ptr` stays valid until `Event::signal_worker` releases `done`'s wait
+            // queue lock, and `dpc_thunk` runs in thread context with no chainlock active.
+            unsafe {
+                Event::signal_worker(done_ptr, Ok(()), None);
+            }
+            return;
+        }
+
+        // SAFETY: `start` wrote `work` before `Release`-storing `Idle`, and `stop` does not touch
+        // `work` until after `done` is signaled below.
+        let work = unsafe { *(*work_ptr).get() };
+        if let Some((func, arg)) = work {
+            // SAFETY: `start`'s caller guarantees `func(arg)` is sound to call until `stop`
+            // returns, and `stop` waits for this `RUNNING` turn to finish.
+            unsafe { func(arg) };
+        }
+
+        // SAFETY: `state` is still `Running`, `Rerun`, or `Stopping`, so `stop()` has not yet
+        // returned and `this_ptr` remains valid.
+        let mut state = unsafe { (*state_ptr).load(Ordering::Acquire) };
+        loop {
+            match WorkerState::from_u8(state) {
+                WorkerState::Running => {
+                    // SAFETY: As above; if the CAS succeeds we touch nothing of `this_ptr` after
+                    // publishing `Idle`.
+                    match unsafe { &*state_ptr }.compare_exchange_weak(
+                        WorkerState::Running as u8,
+                        WorkerState::Idle as u8,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return,
+                        Err(observed) => state = observed,
+                    }
+                }
+                WorkerState::Rerun => {
+                    // Re-enqueue at the tail of `QueueType::General` rather than looping inline so
+                    // other general DPCs on this CPU cannot be starved. Holding
+                    // `AutoPreemptDisabler` ensures `dpc` cannot be popped on another turn until
+                    // `enqueue` has returned.
+                    let _preempt_disable = AutoPreemptDisabler::new();
+                    // SAFETY: `state` has not yet reached `Idle` or `Stopped`, so `this_ptr` is
+                    // valid; on `Ok`, `Queued` keeps `stop()` waiting until the newly queued turn
+                    // runs `dpc_thunk`.
+                    match unsafe { &*state_ptr }.compare_exchange_weak(
+                        WorkerState::Rerun as u8,
+                        WorkerState::Queued as u8,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            // SAFETY: `this_ptr` is pinned and stays valid until `stop()` observes
+                            // the queued `dpc_thunk` finish; `dpc` was already popped before this
+                            // `dpc_thunk` ran, so it is not in any `DpcQueue`.
+                            let res = unsafe { DpcRunner::enqueue(&*dpc_ptr, QueueType::General) };
+                            debug_assert!(res.is_ok());
+                            return;
+                        }
+                        Err(observed) => state = observed,
+                    }
+                }
+                WorkerState::Stopping => {
+                    // Leave `state == Stopping` so `stop()` keeps exclusive ownership until it
+                    // clears `work` and stores `Stopped`.
+                    // SAFETY: `stop` is blocked on `done`, keeping `this_ptr` valid until
+                    // `Event::signal_worker` releases `done`'s wait queue lock.
+                    unsafe {
+                        Event::signal_worker(done_ptr, Ok(()), None);
+                    }
+                    return;
+                }
+                WorkerState::Stopped
+                | WorkerState::Starting
+                | WorkerState::Idle
+                | WorkerState::Queued => unreachable!(),
+            }
+        }
+    }
+
+    /// Asks for the worker's function to be run. Safe to call from an interrupt handler, and
+    /// before `start` or after `stop`, where it does nothing.
+    ///
+    /// Callers must synchronize shared work state with `func` using a lock (e.g., `irq_lock`) or
+    /// `SeqCst` atomics; `schedule()` uses `Acquire`/`AcqRel` transitions on `state`, which do not
+    /// by themselves provide a `SeqCst` Dekker fence against lock-free `Release`/`Acquire` work
+    /// queues.
+    #[inline]
+    pub(crate) fn schedule(&self) {
+        let mut state = self.state.load(Ordering::Acquire);
+        loop {
+            match WorkerState::from_u8(state) {
+                WorkerState::Stopped
+                | WorkerState::Starting
+                | WorkerState::Queued
+                | WorkerState::Rerun
+                | WorkerState::Stopping => return,
+                WorkerState::Running => {
+                    match self.state.compare_exchange_weak(
+                        WorkerState::Running as u8,
+                        WorkerState::Rerun as u8,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return,
+                        Err(observed) => state = observed,
+                    }
+                }
+                WorkerState::Idle => {
+                    // When interrupts are enabled (thread context), disable preemption across
+                    // `Idle -> Queued` and `DpcRunner::enqueue` so the current CPU's pinned `dpcg`
+                    // thread cannot pop `self.dpc` (and let a concurrent `stop()` drop `self`)
+                    // before `enqueue` returns. When interrupts are already disabled (hard IRQ
+                    // context or under an IRQ-saving spinlock), preemption on this CPU cannot occur
+                    // and `AutoPreemptDisabler::new()` would violate Zircon's preemption-state
+                    // assertions.
+                    let _preempt_disable =
+                        (!crate::arch_rs::ints_disabled()).then(AutoPreemptDisabler::new);
+                    match self.state.compare_exchange_weak(
+                        WorkerState::Idle as u8,
+                        WorkerState::Queued as u8,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            // SAFETY: `self` is pinned by `start`'s contract and cannot be dropped
+                            // until `stop()` returns, which waits for any `Queued` DPC to be popped
+                            // and complete `dpc_thunk`.
+                            let res = unsafe { DpcRunner::enqueue(&self.dpc, QueueType::General) };
+                            debug_assert!(res.is_ok());
+                            return;
+                        }
+                        Err(observed) => state = observed,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stops the worker and waits for any queued or running [`Dpc`] turn on any CPU to finish.
+    /// Work scheduled but not yet run is dropped.
+    ///
+    /// Must be called from normal thread context (never from `func` itself or from any general
+    /// [`Dpc`] callback, since `stop` blocks on `done` until the current CPU's `QueueType::General`
+    /// thread drains `dpc_thunk`), and without holding any lock that `func` acquires. Each worker
+    /// callback bounds its per-turn batch size (`MAX_FAULTS_PER_DPC_TURN`) and TLB/command poll
+    /// timeout (`utils::POLL_TIMEOUT_NS`, 10 s, after which the driver panics); a worker turn can
+    /// hold its CPU's general DPC thread for that long.
+    ///
+    /// # Panics
+    /// Panics if called concurrently with another `stop` or `start` on the same `SmmuWorker`.
+    pub(crate) fn stop(&self) {
+        let mut state = self.state.load(Ordering::Acquire);
+        loop {
+            match WorkerState::from_u8(state) {
+                WorkerState::Stopped => return,
+                WorkerState::Idle => {
+                    match self.state.compare_exchange_weak(
+                        WorkerState::Idle as u8,
+                        WorkerState::Stopping as u8,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            // SAFETY: `state` transitioned directly from `Idle` to `Stopping`, so
+                            // no `dpc_thunk` is queued or running, and `Stopping` prevents any
+                            // concurrent `schedule`, `start`, or `stop` from accessing `work` until
+                            // `Stopped` is stored below.
+                            unsafe {
+                                *self.work.get() = None;
+                            }
+                            self.state.store(WorkerState::Stopped as u8, Ordering::Release);
+                            return;
+                        }
+                        Err(observed) => state = observed,
+                    }
+                }
+                WorkerState::Queued | WorkerState::Running | WorkerState::Rerun => {
+                    match self.state.compare_exchange_weak(
+                        state,
+                        WorkerState::Stopping as u8,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            let res = self.done.wait_infinite();
+                            assert!(res.is_ok(), "SmmuWorker::stop wait_infinite failed: {res:?}");
+                            assert_eq!(
+                                WorkerState::from_u8(self.state.load(Ordering::Acquire)),
+                                WorkerState::Stopping
+                            );
+                            // SAFETY: `dpc_thunk` has signaled `done` while leaving `state` at
+                            // `Stopping`, so no `dpc_thunk` is running or queued, and `Stopping`
+                            // excludes concurrent `schedule`, `start`, or `stop` until `Stopped` is
+                            // stored below.
+                            unsafe {
+                                *self.work.get() = None;
+                            }
+                            self.state.store(WorkerState::Stopped as u8, Ordering::Release);
+                            return;
+                        }
+                        Err(observed) => state = observed,
+                    }
+                }
+                WorkerState::Starting => {
+                    panic!("concurrent SmmuWorker::start and stop calls are not supported");
+                }
+                WorkerState::Stopping => {
+                    panic!("concurrent SmmuWorker::stop calls are not supported");
+                }
+            }
+        }
+    }
+}
+
+/// Thread-context wait event (`Event` in the kernel; atomic flag in host tests).
+#[cfg(is_kernel)]
+#[pin_init::pin_data]
+pub(crate) struct SmmuWaitEvent {
+    #[pin]
+    event: Event,
+}
+
+#[cfg(is_kernel)]
+impl SmmuWaitEvent {
+    /// Returns an initializer for an initially unsignaled wait event.
+    pub(crate) fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
+        pin_init::pin_init!(Self { event <- Event::init_unsignaled() })
+    }
+
+    /// Signals the event, waking any blocked waiter. Must be called from thread context (no
+    /// spinlock held).
+    #[inline]
+    pub(crate) fn signal(&self) {
+        self.event.signal();
+    }
+
+    /// Resets the event to the unsignaled state. Must be called from thread context (no spinlock
+    /// held).
+    #[inline]
+    pub(crate) fn unsignal(&self) {
+        let _ = self.event.unsignal();
+    }
+
+    /// Blocks the calling thread until the event is signaled.
+    #[inline]
+    pub(crate) fn wait(&self) {
+        let res = self.event.wait_infinite();
+        debug_assert!(res.is_ok());
+    }
+}
+
 /// Zero-cost environment façade for SMMU page-table and page-cache operations.
 ///
 /// [`SmmuEnv`] provides a unified static API over PMM allocation, physmap conversion, cache
-/// maintenance, thread sleep, and PTE write observation that compiles to direct Zircon kernel
-/// calls under `cfg(is_kernel)` and routes to the host test simulation mocks (`PmmMock`) under
-/// `cfg(not(is_kernel))`.
+/// maintenance, thread sleep, interrupt control, and PTE write observation that compiles to direct
+/// Zircon kernel calls under `cfg(is_kernel)` and routes to the host test environment (`host_env`)
+/// under `cfg(not(is_kernel))`.
 pub struct SmmuEnv;
 
 impl SmmuEnv {
@@ -307,9 +744,9 @@ impl SmmuEnv {
     /// the model sees each one. `vaddr` is the physmap address the store is about to write.
     ///
     /// # Safety
-    /// - For [`HwVisibleWrite::Descriptor`], `vaddr` must be a non-null, 8-byte-aligned physmap
-    ///   address with exposed provenance valid for reading a `u64` within an allocated 4 KiB
-    ///   translation table page.
+    /// - For [`HwVisibleWrite::Descriptor`], `vaddr` must be a non-null, 8-byte-aligned address
+    ///   with exposed provenance valid for reading an initialized `u64` (on the host, panics via
+    ///   `assert!` if the containing 4 KiB page is not an allocated `host_env` page).
     /// - For [`HwVisibleWrite::TableZeroFill`], `vaddr` must be a non-null, 8-byte-aligned physmap
     ///   address with exposed provenance valid for reading `len / 8` initialized `u64` words
     ///   within a single allocated 4 KiB translation table page (`(vaddr & PAGE_MASK) + len <=
@@ -344,7 +781,7 @@ impl SmmuEnv {
         }
     }
 
-    /// Executes a full-system Device Memory Barrier (`dsb sy` on arm64, no-op on host).
+    /// Executes a full-system Device Memory Barrier (`dsb sy` on arm64).
     #[inline]
     pub fn device_memory_barrier() {
         #[cfg(is_kernel)]
@@ -366,24 +803,31 @@ impl SmmuEnv {
         }
     }
 
-    /// Sleeps the calling thread for `delay_ns` nanoseconds (relative).
+    /// Returns the monotonic time in nanoseconds.
     #[inline]
-    pub fn sleep_relative(delay_ns: i64) -> Result<(), Status> {
+    pub(crate) fn monotonic_ns() -> i64 {
         #[cfg(is_kernel)]
         {
-            crate::kernel::thread::sleep_relative(crate::platform_rs::timer::DurationMono(delay_ns))
+            crate::platform_rs::timer::current_mono_time().0
         }
     }
 
-    /// Sleeps the calling thread for `usec` microseconds.
+    /// Sleeps for `delay_ns` nanoseconds during a bounded hardware poll backoff (`poll_until`).
+    /// Must not be called with a spinlock held or from an interrupt handler.
     #[inline]
-    pub fn sleep_usec(usec: u64) {
-        let delay_ns = i64::try_from(usec).unwrap_or(i64::MAX).saturating_mul(1_000);
-        let _ = Self::sleep_relative(delay_ns);
+    pub(crate) fn poll_backoff(delay_ns: i64) {
+        debug_assert!(delay_ns > 0);
+        #[cfg(is_kernel)]
+        {
+            let _ = crate::kernel::thread::sleep_relative(crate::platform_rs::timer::DurationMono(
+                delay_ns,
+            ));
+        }
     }
 
-    /// Queries `BootOptions::Get()->arm_smmu_mode` and parses the mode for `base_addr`, falling
-    /// back to [`ArmSmmuMode::Disabled`] if the boot option string is invalid.
+    /// Queries `BootOptions::get().arm_smmu_mode` (or the host test `arm_smmu_mode` setting) and
+    /// parses the mode for `base_addr`, falling back to [`ArmSmmuMode::Disabled`] if the boot
+    /// option string is invalid.
     pub fn boot_option_smmu_mode(base_addr: Option<u64>) -> ArmSmmuMode {
         #[cfg(is_kernel)]
         {

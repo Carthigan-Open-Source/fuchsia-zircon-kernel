@@ -31,6 +31,10 @@ use region_alloc::{AllowOverlap, RegionSpan, TestRegionSet};
 use zx_status::Status;
 
 use super::common::translation_table::{LEVELS, TranslationTableHelper, table_slice};
+use super::common::utils::{
+    POLL_BACKOFF_INITIAL_NS, POLL_BACKOFF_MAX_NS, POLL_SPIN_NS, POLL_TIMEOUT_NS, poll_until,
+    poll_until_with,
+};
 use super::common::vmsav8_64::{
     ENTRIES_PER_PAGE, PAGE_ENTRY_ACCESS_FLAG_BIT, PAGE_ENTRY_BIT, PERM_LUT, TABLE_ENTRY_BIT,
     VALID_ADDR_MASK, VALID_ENTRY_BIT, get_page_entry_perms, get_table_entry_paddr, is_block_entry,
@@ -1819,7 +1823,524 @@ pub fn test_escaped_name() -> bool {
     true
 }
 
-/// In-kernel `k ut arm_smmu` test suite wrapping the 18 version-neutral unit tests.
+/// Tests [`poll_until`] immediate completion, spin-window polling, exponential backoff doubling and
+/// `POLL_BACKOFF_MAX_NS` cap, timeout return (`false`), and final-poll-after-timeout success.
+pub fn test_poll_until() -> bool {
+    dprintf!(INFO, "[Backend: Rust->Rust] PollUntil\n");
+
+    // 1. Immediate completion on first poll.
+    let mut calls = 0u32;
+    check!(poll_until(|| {
+        calls += 1;
+        true
+    }));
+    check_eq!(calls, 1);
+
+    // 2. Completion within the initial spin window (`< POLL_SPIN_NS`).
+    calls = 0;
+    check!(poll_until(|| {
+        calls += 1;
+        calls == 4
+    }));
+    check_eq!(calls, 4);
+
+    // 3. Completion after entering exponential backoff (real clock/sleep smoke check).
+    let mut inner_start: Option<i64> = None;
+    let mut saw_spin_expired = false;
+    let mut pre_backoff: Option<i64> = None;
+    let mut post_backoff_delta: i64 = 0;
+    let mut polls = 0u32;
+    check!(poll_until(|| {
+        polls += 1;
+        let now = SmmuEnv::monotonic_ns();
+        let base = *inner_start.get_or_insert(now);
+        if let Some(t_pre) = pre_backoff {
+            post_backoff_delta = now.saturating_sub(t_pre);
+            true
+        } else if saw_spin_expired {
+            // `poll_until` read `elapsed >= now_prev - start >= now_prev - base >=
+            // POLL_SPIN_NS` on this iteration, so returning `false` guarantees `poll_backoff`
+            // runs before the next poll.
+            pre_backoff = Some(now);
+            false
+        } else {
+            if now.saturating_sub(base) >= POLL_SPIN_NS {
+                saw_spin_expired = true;
+            }
+            false
+        }
+    }));
+    check!(polls >= 4);
+    check!(post_backoff_delta >= POLL_BACKOFF_INITIAL_NS);
+
+    // 4. Deterministic spin window, exponential backoff doubling, `POLL_BACKOFF_MAX_NS` cap, and
+    //    timeout return (`false`) via `poll_until_with`.
+    {
+        let fake_now = core::cell::Cell::new(1_000i64);
+        let mut yields = 0u32;
+        let mut sleeps = [0i64; 8];
+        let mut sleep_count = 0usize;
+        let mut done_calls = 0u32;
+        let timed_out = !poll_until_with(
+            || {
+                done_calls += 1;
+                false
+            },
+            || fake_now.get(),
+            |d| {
+                if sleep_count < sleeps.len() {
+                    sleeps[sleep_count] = d;
+                }
+                sleep_count += 1;
+                fake_now.set(fake_now.get() + d);
+            },
+            || {
+                yields += 1;
+                fake_now.set(fake_now.get() + POLL_SPIN_NS / 2);
+            },
+        );
+        check!(timed_out);
+        check_eq!(yields, 2);
+        check!(sleep_count >= 7);
+        check_eq!(sleeps[0], POLL_BACKOFF_INITIAL_NS);
+        check_eq!(sleeps[1], (POLL_BACKOFF_INITIAL_NS * 2).min(POLL_BACKOFF_MAX_NS));
+        check_eq!(sleeps[2], (POLL_BACKOFF_INITIAL_NS * 4).min(POLL_BACKOFF_MAX_NS));
+        check_eq!(sleeps[3], (POLL_BACKOFF_INITIAL_NS * 8).min(POLL_BACKOFF_MAX_NS));
+        check_eq!(sleeps[4], (POLL_BACKOFF_INITIAL_NS * 16).min(POLL_BACKOFF_MAX_NS));
+        check_eq!(sleeps[5], POLL_BACKOFF_MAX_NS);
+        check_eq!(sleeps[6], POLL_BACKOFF_MAX_NS);
+        // Fast-path poll + 2 spin polls + `sleep_count` backoff polls + 1 final poll at timeout.
+        check_eq!(done_calls as usize, 1 + yields as usize + sleep_count + 1);
+    }
+
+    // 5. Final poll made after `POLL_TIMEOUT_NS` has already elapsed still returns `true` when
+    //    `done()` succeeds.
+    {
+        let mut fake_now = 0i64;
+        let mut clock_reads = 0u32;
+        let mut done_calls = 0u32;
+        check!(poll_until_with(
+            || {
+                done_calls += 1;
+                // Fail the fast-path check; succeed on the post-timeout poll.
+                done_calls == 2
+            },
+            || {
+                clock_reads += 1;
+                if clock_reads >= 2 {
+                    fake_now = POLL_TIMEOUT_NS + 1;
+                }
+                fake_now
+            },
+            |_| unreachable!("must not sleep once timeout has elapsed"),
+            || unreachable!("must not yield once timeout has elapsed"),
+        ));
+        check_eq!(done_calls, 2);
+    }
+
+    true
+}
+
+#[cfg(ktest)]
+mod dpc_worker_test {
+    use core::cell::Cell;
+    use core::ffi::c_void;
+    use core::pin::Pin;
+    use core::ptr::NonNull;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use debug::dprintf;
+    use pin_init::{PinInit, stack_pin_init};
+    use zx_types::{ZX_OK, ZX_TIME_INFINITE};
+
+    use crate::arm_smmu::common::env::SmmuWorker;
+    use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
+    use crate::kernel::dpc::{Dpc, DpcRunner, QueueType};
+    use crate::kernel::event::Event;
+    use crate::kernel::thread;
+    use crate::platform_rs::timer::{DurationMono, InstantMono};
+
+    /// Heap-allocates and pin-initializes an [`SmmuWorker`] directly from root allocation
+    /// provenance (avoiding `kalloc::Box::try_pin_init`'s intermediate `DerefMut` reborrow).
+    fn pin_init_worker_box() -> Option<Pin<kalloc::Box<SmmuWorker>>> {
+        let uninit = kalloc::Box::<SmmuWorker>::try_new_uninit().ok()?;
+        let ptr = kalloc::Box::into_raw(uninit).cast::<SmmuWorker>();
+        // SAFETY: `ptr` is the non-null, aligned, exclusively writable root heap allocation
+        // pointer from `kalloc::Box::into_raw`, initialized in place and pinned until dropped.
+        let Ok(()) = unsafe { SmmuWorker::init().__pinned_init(ptr) };
+        // SAFETY: `ptr` was just fully initialized above and was allocated by `kalloc::Box`.
+        Some(unsafe { Pin::new_unchecked(kalloc::Box::from_raw(ptr)) })
+    }
+
+    /// Tests `SmmuWorker` on Zircon's `DpcRunner` (`QueueType::General`): no-op `schedule` while
+    /// stopped, coalesced IRQ-disabled burst `schedule`, serialized non-reentrant `RERUN`
+    /// tail-re-enqueueing, `stop` dropping queued work and fencing active work, and immediate
+    /// destruction of a heap-pinned `SmmuWorker` once `stop` returns.
+    pub(super) fn test_smmu_worker_dpc() -> bool {
+        dprintf!(INFO, "[Backend: Rust->Rust] SmmuWorkerDpc\n");
+
+        struct BurstAndRerunCtx {
+            worker: *const SmmuWorker,
+            done: *const Event,
+            runs: AtomicU32,
+            active: AtomicU32,
+            self_reschedules_left: AtomicU32,
+            bad_context_or_reentry: AtomicBool,
+        }
+
+        unsafe extern "C" fn burst_and_rerun_fn(arg: *const c_void) {
+            // SAFETY: `arg` points to `ctx`, which outlives `worker.stop()` below.
+            let ctx = unsafe { &*arg.cast::<BurstAndRerunCtx>() };
+            if crate::arch_rs::ints_disabled() || crate::arch_rs::blocking_disallowed() {
+                ctx.bad_context_or_reentry.store(true, Ordering::Release);
+            }
+            if ctx.active.fetch_add(1, Ordering::AcqRel) != 0 {
+                ctx.bad_context_or_reentry.store(true, Ordering::Release);
+            }
+            ctx.runs.fetch_add(1, Ordering::AcqRel);
+
+            let left = ctx.self_reschedules_left.load(Ordering::Acquire);
+            if left > 0 {
+                ctx.self_reschedules_left.store(left - 1, Ordering::Release);
+                // Schedule twice (`RUNNING -> RERUN`, then `RERUN -> RERUN` coalesced).
+                // SAFETY: `ctx.worker` is alive throughout `burst_and_rerun_fn`.
+                let worker = unsafe { &*ctx.worker };
+                worker.schedule();
+                worker.schedule();
+            }
+            let _ = thread::sleep_relative(DurationMono(10_000)); // 10 us yield across CPUs
+            if ctx.active.fetch_sub(1, Ordering::AcqRel) != 1 {
+                ctx.bad_context_or_reentry.store(true, Ordering::Release);
+            }
+            if left == 0 {
+                // SAFETY: `ctx.done` points to `done_event`, which outlives `worker.stop()`.
+                unsafe { &*ctx.done }.signal();
+            }
+        }
+
+        // 1. `schedule` before `start`, `stop` while `STOPPED`, and `start -> stop -> start` while
+        //    `IDLE`.
+        {
+            stack_pin_init!(let done_event = Event::init_unsignaled());
+            let done_event = done_event.into_ref();
+            let Some(worker) = pin_init_worker_box() else {
+                return false;
+            };
+            let ctx = BurstAndRerunCtx {
+                worker: core::ptr::from_ref(&*worker),
+                done: core::ptr::from_ref(&*done_event),
+                runs: AtomicU32::new(0),
+                active: AtomicU32::new(0),
+                self_reschedules_left: AtomicU32::new(0),
+                bad_context_or_reentry: AtomicBool::new(false),
+            };
+            let worker_active = Cell::new(false);
+            let _worker_cleanup = zr::defer(|| {
+                if worker_active.get() {
+                    worker.stop();
+                }
+            });
+            worker.schedule();
+            worker.stop();
+            // SAFETY: `ctx` and `worker` remain pinned and valid until after `worker.stop()` below
+            // (including on early return via `_worker_cleanup`).
+            unsafe {
+                worker.start(burst_and_rerun_fn, core::ptr::from_ref(&ctx).cast());
+            }
+            worker_active.set(true);
+            worker.stop();
+            worker_active.set(false);
+            check_eq!(ctx.runs.load(Ordering::Acquire), 0);
+
+            // 2a. Restart, then burst-schedule in thread context under `AutoPreemptDisabler`
+            //     (`IDLE -> QUEUED -> QUEUED` with interrupts enabled).
+            // SAFETY: As above.
+            unsafe {
+                worker.start(burst_and_rerun_fn, core::ptr::from_ref(&ctx).cast());
+            }
+            worker_active.set(true);
+            {
+                let _preempt = AutoPreemptDisabler::new();
+                for _ in 0..16 {
+                    worker.schedule();
+                }
+            }
+            check!(done_event.wait_infinite().is_ok());
+            check_eq!(ctx.runs.load(Ordering::Acquire), 1);
+            check!(!ctx.bad_context_or_reentry.load(Ordering::Acquire));
+
+            // 2b. Stop and restart so `worker` is deterministically `Idle`, then burst-schedule
+            //     with interrupts disabled (`IDLE -> QUEUED -> QUEUED`, verifying `schedule` skips
+            //     `AutoPreemptDisabler` when `ints_disabled()`).
+            worker.stop();
+            worker_active.set(false);
+            check!(done_event.unsignal().is_ok());
+            ctx.runs.store(0, Ordering::Release);
+            // SAFETY: As above.
+            unsafe {
+                worker.start(burst_and_rerun_fn, core::ptr::from_ref(&ctx).cast());
+            }
+            worker_active.set(true);
+            {
+                let int_state = crate::arch_rs::arch_interrupt_save();
+                for _ in 0..16 {
+                    worker.schedule();
+                }
+                crate::arch_rs::arch_interrupt_restore(int_state);
+            }
+            check!(done_event.wait_infinite().is_ok());
+            check_eq!(ctx.runs.load(Ordering::Acquire), 1);
+            check!(!ctx.bad_context_or_reentry.load(Ordering::Acquire));
+
+            // 3. Self-reschedule (`RUNNING -> RERUN -> QUEUED -> RUNNING`) across 3 tail
+            //    re-enqueues.
+            check!(done_event.unsignal().is_ok());
+            ctx.runs.store(0, Ordering::Release);
+            ctx.self_reschedules_left.store(3, Ordering::Release);
+            worker.schedule();
+            check!(done_event.wait_infinite().is_ok());
+            check_eq!(ctx.runs.load(Ordering::Acquire), 4);
+            check!(!ctx.bad_context_or_reentry.load(Ordering::Acquire));
+            worker.stop();
+            worker_active.set(false);
+            // `schedule` after `stop` is a no-op before `worker` is dropped.
+            worker.schedule();
+        }
+
+        // Helper thread entry that calls `stop()` and immediately drops the heap-allocated
+        // `Pin<Box<SmmuWorker>>` to verify there is no use-after-free on `dpc_thunk` exit.
+        extern "C" fn stop_and_drop_entry(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` was produced by `Box::into_raw(Pin::into_inner_unchecked(worker))` and
+            // transferred uniquely to this thread.
+            let worker =
+                unsafe { Pin::new_unchecked(kalloc::Box::from_raw(arg.cast::<SmmuWorker>())) };
+            worker.stop();
+            worker.schedule();
+            drop(worker);
+            ZX_OK
+        }
+
+        let wait_until_blocked = |t: thread::ThreadPtr| -> bool {
+            for _ in 0..5000 {
+                // SAFETY: `t` has not been joined yet.
+                if unsafe { t.is_blocked() } {
+                    return true;
+                }
+                let _ = thread::sleep_relative(DurationMono(1_000_000)); // 1 ms
+            }
+            false
+        };
+
+        // 4. Deterministic `QUEUED -> STOPPING -> STOPPED`: hold `dpcg-<cpu>` in `gate_dpc` while
+        //    `worker` is queued behind it on the same CPU, wait for `stop_and_drop_entry` to block
+        //    in `stop()`, then release `gate_dpc` and verify the queued run is dropped
+        //    (`runs == 0`).
+        struct GateCtx {
+            entered: *const Event,
+            release: *const Event,
+            exited: *const Event,
+        }
+        fn gate_dpc_fn(dpc: &Dpc) {
+            // SAFETY: `dpc` was initialized with `&gate_ctx`, which remains alive until after
+            // `stopper.join(...)` (or `worker.stop()` on error) fences the `dpcg-<cpu>` thread on
+            // which `gate_dpc_fn` runs.
+            let g = unsafe { dpc.arg::<GateCtx>().expect("gate_dpc missing GateCtx").as_ref() };
+            // SAFETY: `entered`, `release`, and `exited` are stack-pinned events kept alive past
+            // `stopper.join(...)` / `worker.stop()`, which fences this `dpcg-<cpu>` callback after
+            // `(*g.exited).signal()` returns.
+            unsafe {
+                (*g.entered).signal();
+                let _ = (*g.release).wait_infinite();
+                (*g.exited).signal();
+            }
+        }
+        unsafe extern "C" fn count_only_fn(arg: *const c_void) {
+            // SAFETY: `arg` points to `queued_runs`, which outlives `stopper.join(...)`.
+            unsafe { &*arg.cast::<AtomicU32>() }.fetch_add(1, Ordering::AcqRel);
+        }
+
+        stack_pin_init!(let gate_entered = Event::init_unsignaled());
+        let gate_entered = gate_entered.into_ref();
+        stack_pin_init!(let gate_release = Event::init_unsignaled());
+        let gate_release = gate_release.into_ref();
+        stack_pin_init!(let gate_exited = Event::init_unsignaled());
+        let gate_exited = gate_exited.into_ref();
+        let gate_ctx = GateCtx {
+            entered: core::ptr::from_ref(&*gate_entered),
+            release: core::ptr::from_ref(&*gate_release),
+            exited: core::ptr::from_ref(&*gate_exited),
+        };
+        let gate_dpc = Dpc::new(gate_dpc_fn, Some(NonNull::from(&gate_ctx)));
+        let queued_runs = AtomicU32::new(0);
+        let Some(worker) = pin_init_worker_box() else {
+            return false;
+        };
+        // SAFETY: `queued_runs` outlives `stopper.join(...)`, and `worker` is stopped before drop.
+        unsafe {
+            worker.start(count_only_fn, core::ptr::from_ref(&queued_runs).cast());
+        }
+        let gate_enqueued = Cell::new(false);
+        let _gate_cleanup = zr::defer(|| {
+            if gate_enqueued.get() {
+                gate_release.signal();
+                let _ = gate_exited.wait_infinite();
+            }
+        });
+        {
+            // Keep both `gate_dpc` and `worker` on the same CPU's `QueueType::General` in FIFO
+            // order.
+            let _preempt = AutoPreemptDisabler::new();
+            // SAFETY: `gate_dpc` remains valid and unmoved until `_gate_cleanup` waits on
+            // `gate_exited` after `gate_dpc_fn` has finished accessing `gate_ctx`.
+            if unsafe { DpcRunner::enqueue(&gate_dpc, QueueType::General) }.is_err() {
+                worker.stop();
+                return false;
+            }
+            gate_enqueued.set(true);
+            worker.schedule();
+        }
+        if gate_entered.wait_infinite().is_err() {
+            gate_release.signal();
+            let _ = gate_exited.wait_infinite();
+            gate_enqueued.set(false);
+            worker.stop();
+            return false;
+        }
+
+        // SAFETY: Ownership of the pinned heap `SmmuWorker` is transferred to
+        // `stop_and_drop_entry`.
+        let raw_worker = unsafe { kalloc::Box::into_raw(Pin::into_inner_unchecked(worker)) };
+        // SAFETY: `stop_and_drop_entry` owns `raw_worker` and is joined below.
+        let Ok(stopper) = (unsafe {
+            thread::spawn(c"smmu_worker_stop_q".as_ptr(), stop_and_drop_entry, raw_worker.cast())
+        }) else {
+            gate_release.signal();
+            let _ = gate_exited.wait_infinite();
+            gate_enqueued.set(false);
+            // SAFETY: `thread::spawn` failed, so reclaim `raw_worker`, stop it, and drop it.
+            let worker = unsafe { Pin::new_unchecked(kalloc::Box::from_raw(raw_worker)) };
+            worker.stop();
+            return false;
+        };
+        let blocked = wait_until_blocked(stopper);
+        gate_release.signal();
+        let exited_ok = gate_exited.wait_infinite().is_ok();
+        gate_enqueued.set(false);
+        // SAFETY: `stopper` is joined once here.
+        let join_res = unsafe { stopper.join(InstantMono(ZX_TIME_INFINITE)) };
+        check!(exited_ok);
+        check!(blocked);
+        check_eq!(join_res, Ok(ZX_OK));
+        check_eq!(queued_runs.load(Ordering::Acquire), 0);
+
+        // 5 & 6. Deterministic `RERUN -> STOPPING -> STOPPED` (with `self_reschedule == true`) and
+        //        `RUNNING -> STOPPING -> STOPPED` (with `self_reschedule == false`) + immediate
+        //        heap destruction once `stop` returns.
+        struct FenceCtx {
+            worker: *const SmmuWorker,
+            entered: *const Event,
+            release: *const Event,
+            exited: *const Event,
+            self_reschedule: bool,
+            runs: AtomicU32,
+        }
+        unsafe extern "C" fn fence_fn(arg: *const c_void) {
+            // SAFETY: `arg` points to `fence_ctx`, which remains alive until after
+            // `stopper.join(...)` (or `worker.stop()` on error) fences `dpc_thunk`'s return.
+            let f = unsafe { &*arg.cast::<FenceCtx>() };
+            f.runs.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: `f.worker`, `f.entered`, `f.release`, and `f.exited` remain valid until
+            // `stopper.join(...)` / `worker.stop()` fences `dpc_thunk` after `(*f.exited).signal()`
+            // returns.
+            unsafe {
+                if f.self_reschedule {
+                    // Move `RUNNING -> RERUN`, then wait until `stop()` moves `RERUN -> STOPPING`.
+                    (*f.worker).schedule();
+                }
+                (*f.entered).signal();
+                let _ = (*f.release).wait_infinite();
+                // Also exercise `schedule()` while `STOPPING` (must be ignored).
+                (*f.worker).schedule();
+                (*f.exited).signal();
+            }
+        }
+
+        for self_reschedule in [true, false] {
+            stack_pin_init!(let fence_entered = Event::init_unsignaled());
+            let fence_entered = fence_entered.into_ref();
+            stack_pin_init!(let fence_release = Event::init_unsignaled());
+            let fence_release = fence_release.into_ref();
+            stack_pin_init!(let fence_exited = Event::init_unsignaled());
+            let fence_exited = fence_exited.into_ref();
+            let Some(worker) = pin_init_worker_box() else {
+                return false;
+            };
+            let fence_ctx = FenceCtx {
+                worker: core::ptr::from_ref(&*worker),
+                entered: core::ptr::from_ref(&*fence_entered),
+                release: core::ptr::from_ref(&*fence_release),
+                exited: core::ptr::from_ref(&*fence_exited),
+                self_reschedule,
+                runs: AtomicU32::new(0),
+            };
+            // SAFETY: `fence_ctx` outlives `fence_exited.wait_infinite()` and `stopper.join(...)`,
+            // and `worker` is stopped before drop.
+            unsafe {
+                worker.start(fence_fn, core::ptr::from_ref(&fence_ctx).cast());
+            }
+            let fence_running = Cell::new(true);
+            let _fence_cleanup = zr::defer(|| {
+                if fence_running.get() {
+                    fence_release.signal();
+                    let _ = fence_exited.wait_infinite();
+                }
+            });
+            worker.schedule();
+            if fence_entered.wait_infinite().is_err() {
+                fence_release.signal();
+                let _ = fence_exited.wait_infinite();
+                fence_running.set(false);
+                worker.stop();
+                return false;
+            }
+
+            // SAFETY: Ownership of the pinned heap `SmmuWorker` is transferred to
+            // `stop_and_drop_entry`.
+            let raw_worker = unsafe { kalloc::Box::into_raw(Pin::into_inner_unchecked(worker)) };
+            let name = if self_reschedule {
+                c"smmu_worker_stop_r".as_ptr()
+            } else {
+                c"smmu_worker_stop_run".as_ptr()
+            };
+            // SAFETY: `stop_and_drop_entry` owns `raw_worker` and is joined below.
+            let Ok(stopper) =
+                (unsafe { thread::spawn(name, stop_and_drop_entry, raw_worker.cast()) })
+            else {
+                fence_release.signal();
+                let _ = fence_exited.wait_infinite();
+                fence_running.set(false);
+                // SAFETY: `thread::spawn` failed, so reclaim `raw_worker`, stop it, and drop it.
+                let worker = unsafe { Pin::new_unchecked(kalloc::Box::from_raw(raw_worker)) };
+                worker.stop();
+                return false;
+            };
+            let blocked = wait_until_blocked(stopper);
+            fence_release.signal();
+            let exited_ok = fence_exited.wait_infinite().is_ok();
+            fence_running.set(false);
+            // SAFETY: `stopper` is joined once here.
+            let join_res = unsafe { stopper.join(InstantMono(ZX_TIME_INFINITE)) };
+            check!(exited_ok);
+            check!(blocked);
+            check_eq!(join_res, Ok(ZX_OK));
+            check_eq!(fence_ctx.runs.load(Ordering::Acquire), 1);
+        }
+
+        true
+    }
+}
+
+/// In-kernel `k ut arm_smmu` test suite wrapping the version-neutral unit tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "arm_smmu")]
 mod ktest_suite {
@@ -1935,5 +2456,17 @@ mod ktest_suite {
     #[test]
     fn escaped_name() {
         unittest::assert_true!(super::test_escaped_name());
+    }
+
+    /// Tests `poll_until` spin window, exponential backoff, and timeout bounds.
+    #[test]
+    fn poll_until() {
+        unittest::assert_true!(super::test_poll_until());
+    }
+
+    /// Tests `SmmuWorker` scheduling, coalescing, `RERUN` serialization, and `stop` fencing.
+    #[test]
+    fn smmu_worker_dpc() {
+        unittest::assert_true!(super::dpc_worker_test::test_smmu_worker_dpc());
     }
 }
