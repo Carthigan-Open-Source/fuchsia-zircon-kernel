@@ -6,24 +6,15 @@
 
 import("//zircon/kernel/kernel_rust_mod.gni")
 
-kernel_rust_mod("console_tests_rust") {
-  source_root = "mod.rs"
+kernel_rust_mod("tests") {
+  testonly = true
   sources = [ "mod.rs" ]
   deps = [
     "//sdk/rust/zx-status",
     "//src/lib/kalloc",
     "//src/lib/zr",
+    "//zircon/kernel/lib/console:console_rs",
     "//zircon/kernel/lib/libc:rust",
   ]
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
-}
-
-source_set("tests") {
-  testonly = true
-  sources = [ "console_tests.cc" ]
-  deps = [
-    ":console_tests_rust",
-    "//zircon/kernel/lib/console",
-    "//zircon/kernel/lib/unittest",
-  ]
 }

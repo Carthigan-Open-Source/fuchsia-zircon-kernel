@@ -5,12 +5,16 @@
 // https://opensource.org/licenses/MIT
 
 use core::ffi::{CStr, c_char, c_int, c_void};
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 #[cfg(feature = "console_enable_history")]
 use core::sync::atomic::{AtomicU8, AtomicUsize};
 
 use console_env::BOOT_TEST_SUCCESS_STRING;
 use kprint::{kprint, kprintln};
+use ksync::KMutex;
+use lazy_init::{LazyInit, NoCheck};
+use pin_init::pin_init;
 use zx_status::Status;
 
 pub const CMD_AVAIL_NORMAL: u8 = 1 << 0;
@@ -179,11 +183,22 @@ fn panic_getc() -> Option<u8> {
     }
 }
 
-// FFI imports.
-unsafe extern "C" {
-    fn cpp_console_lock();
-    fn cpp_console_unlock();
+/// Singleton lock serializing console command execution.
+///
+/// Uses `LOCK_FLAGS_ACTIVE_LIST_DISABLED` because console commands execute directly while this
+/// lock is held and may acquire arbitrary locks, run code asserting no locks are held, or never
+/// return (e.g., `crash`, `graceful-shutdown`). Keeping it as a `TrackedMutex` still registers
+/// lock-class metadata for tracing and validates entry against any locks already held by the
+/// caller without adding `CommandLock` to the thread's active held-lock list.
+#[ksync::guarded]
+struct CommandLock {
+    /// Underlying kernel mutex.
+    #[mutex(flags = lockdep::LOCK_FLAGS_ACTIVE_LIST_DISABLED)]
+    lock: KMutex<crate::ksync_kernel::TrackedMutex>,
 }
+
+/// Global storage for [`CommandLock`], initialized once in [`console_init`].
+static COMMAND_LOCK: LazyInit<CommandLock, NoCheck> = LazyInit::uninit();
 
 // Statically registered commands.
 static_command!(CMD_ECHO, c"echo".as_ptr(), core::ptr::null(), cmd_echo, CMD_AVAIL_ALWAYS);
@@ -933,26 +948,31 @@ where
             continue;
         };
 
-        if !locked {
-            // SAFETY: FFI call to acquire the kernel command lock before running the command callback.
-            unsafe { cpp_console_lock() };
-        }
-
-        EXIT_CONSOLE.store(false, Ordering::Relaxed);
-
-        // SAFETY: `args.as_mut_ptr()` points to an array of `argc` valid `CmdArgs` elements initialized by `tokenize_command`.
-        let last = unsafe { (command.cmd_callback)(argc as c_int, args.as_mut_ptr(), 0) };
-        LAST_RESULT.store(last, Ordering::Relaxed);
-
-        if EXIT_CONSOLE.load(Ordering::Relaxed) {
-            exit = true;
+        let mut run_cmd = || {
             EXIT_CONSOLE.store(false, Ordering::Relaxed);
-            ret = Err(zx_status::Status::CANCELED);
-        }
 
-        if !locked {
-            // SAFETY: FFI call to release the kernel command lock after running the command callback.
-            unsafe { cpp_console_unlock() };
+            // SAFETY: `args.as_mut_ptr()` points to an array of `argc` valid `CmdArgs` elements
+            // initialized by `tokenize_command`.
+            let last = unsafe { (command.cmd_callback)(argc as c_int, args.as_mut_ptr(), 0) };
+            LAST_RESULT.store(last, Ordering::Relaxed);
+
+            if EXIT_CONSOLE.load(Ordering::Relaxed) {
+                exit = true;
+                EXIT_CONSOLE.store(false, Ordering::Relaxed);
+                ret = Err(zx_status::Status::CANCELED);
+            }
+        };
+
+        if locked {
+            run_cmd();
+        } else {
+            // SAFETY: `COMMAND_LOCK` is unconditionally initialized in `console_init` at
+            // `LK_INIT_LEVEL_HEAP` on the boot CPU before threading, secondary CPUs, or any
+            // unlocked `command_loop` caller runs (`kernel_shell_init` in `bootstrap2` and
+            // userspace syscalls).
+            let command_lock = unsafe { COMMAND_LOCK.get_unchecked() };
+            ksync::lock!(command_lock.lock_lock());
+            run_cmd();
         }
     }
 
@@ -1162,7 +1182,7 @@ fn read_line_panic(buffer: &mut [u8]) -> &mut [u8] {
     &mut buffer[..pos]
 }
 
-#[cfg(feature = "console_enable_history")]
+#[cfg(all(feature = "console_enable_history", ktest))]
 pub fn console_init_history() {
     for byte in &HISTORY_BUF {
         byte.store(0, Ordering::Relaxed);
@@ -1170,8 +1190,17 @@ pub fn console_init_history() {
     HISTORY_NEXT.store(0, Ordering::Relaxed);
 }
 
-#[cfg(not(feature = "console_enable_history"))]
-pub fn console_init_history() {}
+fn console_init(_level: init::LkInitLevel) {
+    // SAFETY: `console_init` runs once at `LK_INIT_LEVEL_HEAP` on the boot CPU with interrupts
+    // disabled before threading or secondary CPUs start, and `KMutex::init` does not access
+    // `COMMAND_LOCK`, so `init_pin` is serialized with respect to all other accesses to
+    // `COMMAND_LOCK`.
+    let Ok(()) = unsafe {
+        Pin::static_ref(&COMMAND_LOCK).init_pin(pin_init!(CommandLock { lock <- KMutex::init() }))
+    };
+}
+
+init::lk_init_hook!(console, console_init, init::LK_INIT_LEVEL_HEAP);
 
 pub fn console_start() {
     kprintln!("entering main console loop\n");
@@ -1253,52 +1282,4 @@ pub fn panic_shell_start() {
             panic_puts("command not found\n");
         }
     }
-}
-
-// FFI exports.
-
-/// # Safety
-///
-/// This function should only be called once during initialization.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_console_init_history() {
-    console_init_history();
-}
-
-/// # Safety
-///
-/// Caller must ensure `string` is a valid null-terminated C string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_console_run_script(string: *const c_char) -> c_int {
-    if string.is_null() {
-        return Status::INVALID_ARGS.into_raw();
-    }
-    let cstr = unsafe { core::ffi::CStr::from_ptr(string) };
-    let Ok(s) = cstr.to_str() else {
-        return Status::INVALID_ARGS.into_raw();
-    };
-    console_run_script(s)
-}
-
-/// # Safety
-///
-/// Caller must ensure `string` is a valid null-terminated C string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_console_run_script_locked(string: *const c_char) -> c_int {
-    if string.is_null() {
-        return Status::INVALID_ARGS.into_raw();
-    }
-    let cstr = unsafe { core::ffi::CStr::from_ptr(string) };
-    let Ok(s) = cstr.to_str() else {
-        return Status::INVALID_ARGS.into_raw();
-    };
-    console_run_script_locked(s)
-}
-
-/// # Safety
-///
-/// This is unsafe because it calls FFI methods.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_panic_shell_start() {
-    panic_shell_start();
 }
