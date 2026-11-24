@@ -37,17 +37,27 @@ const SMC_CMD_PRIV_REG: u32 = 0x8200_0504;
 const PRIV_REG_OPTION_RMW: u64 = 2;
 
 /// Modifies PMU registers via ARM SMC calls.
-fn modify_register_via_smc(phys_addr: u64, mask: u32, val: u32) -> u64 {
-    arm_smccc_smc(
-        SMC_CMD_PRIV_REG,
-        phys_addr,
-        PRIV_REG_OPTION_RMW,
-        u64::from(mask),
-        u64::from(val),
-        0,
-        0,
-        0,
-    )
+///
+/// # Safety
+///
+/// The caller must ensure that the platform is Motmot (EL3 is present and implements
+/// `SMC_CMD_PRIV_REG`) and that read-modify-writing `mask`/`val` to `phys_addr` via EL3 preserves
+/// Rust memory safety.
+unsafe fn modify_register_via_smc(phys_addr: u64, mask: u32, val: u32) -> u64 {
+    // SAFETY: The caller guarantees the platform is Motmot (EL3 implements `SMC_CMD_PRIV_REG`)
+    // and that modifying `phys_addr` with `mask`/`val` via EL3 preserves Rust memory safety.
+    unsafe {
+        arm_smccc_smc(
+            SMC_CMD_PRIV_REG,
+            phys_addr,
+            PRIV_REG_OPTION_RMW,
+            u64::from(mask),
+            u64::from(val),
+            0,
+            0,
+            0,
+        )
+    }
     .x0
 }
 
@@ -60,8 +70,17 @@ extern "C" fn motmot_reboot(flags: PowerRebootFlags) -> Result<(), Status> {
         PowerRebootFlags::Normal | PowerRebootFlags::Panic => {}
     }
     dprintf!(INFO, "Sending reboot command via SMC\n");
-    let result = modify_register_via_smc(SYSTEM_CONFIGURATION_REG, SWRESET_SYSTEM, SWRESET_SYSTEM);
-    modify_register_via_smc(SYSTEM_CONFIGURATION_REG, SWRESET_SYSTEM, SWRESET_SYSTEM);
+    // SAFETY: `MOTMOT_POWER_OPS` is registered only via `motmot_power_init_early`, whose safety
+    // contract requires Motmot hardware where EL3 implements `SMC_CMD_PRIV_REG`; writing
+    // `SWRESET_SYSTEM` to `SYSTEM_CONFIGURATION_REG` triggers a platform reset without violating
+    // Rust memory safety.
+    let result = unsafe {
+        modify_register_via_smc(SYSTEM_CONFIGURATION_REG, SWRESET_SYSTEM, SWRESET_SYSTEM)
+    };
+    // SAFETY: Same as above; retries the PMU software reset register write.
+    unsafe {
+        modify_register_via_smc(SYSTEM_CONFIGURATION_REG, SWRESET_SYSTEM, SWRESET_SYSTEM);
+    }
     dprintf!(INFO, "Reboot command failed, result was {:#x}.\n", result);
     Err(Status::BAD_STATE)
 }
@@ -69,7 +88,11 @@ extern "C" fn motmot_reboot(flags: PowerRebootFlags) -> Result<(), Status> {
 /// Shuts down the Motmot platform by clearing PS_HOLD_CTRL_DATA via SMC call.
 extern "C" fn motmot_shutdown() -> Result<(), Status> {
     dprintf!(INFO, "Sending shutdown command via SMC\n");
-    let result = modify_register_via_smc(PAD_CTRL_PWR_HOLD_REG, PS_HOLD_CTRL_DATA, 0);
+    // SAFETY: `MOTMOT_POWER_OPS` is registered only via `motmot_power_init_early`, whose safety
+    // contract requires Motmot hardware where EL3 implements `SMC_CMD_PRIV_REG`; clearing
+    // `PS_HOLD_CTRL_DATA` in `PAD_CTRL_PWR_HOLD_REG` powers off the platform without violating
+    // Rust memory safety.
+    let result = unsafe { modify_register_via_smc(PAD_CTRL_PWR_HOLD_REG, PS_HOLD_CTRL_DATA, 0) };
     dprintf!(INFO, "Shutdown command failed, result was {:#x}.\n", result);
     Err(Status::BAD_STATE)
 }
@@ -102,7 +125,11 @@ static MOTMOT_POWER_OPS: PdevPowerOps = PdevPowerOps {
 };
 
 /// Early initialization hook for Motmot power management.
-pub fn motmot_power_init_early() {
+///
+/// # Safety
+///
+/// Must only be called on Motmot hardware, where EL3 implements `SMC_CMD_PRIV_REG`.
+pub unsafe fn motmot_power_init_early() {
     dprintf!(INFO, "POWER: registering motmot power hooks\n");
     pdev_register_power(&MOTMOT_POWER_OPS);
 }

@@ -59,7 +59,13 @@ mod arch {
     }
     init::lk_init_hook!(qcom_smc_lock, qcom_smc_lock_init, init::LK_INIT_LEVEL_EARLIEST);
 
-    pub fn smc_call(params: &zx_smc_parameters_t) -> Result<zx_smc_result_t, Status> {
+    /// Issues an ARM SMCCC call with the validated parameters.
+    ///
+    /// # Safety
+    ///
+    /// The caller must have validated a `ZX_RSRC_KIND_SMC` capability authorizing the requested
+    /// SMC service call number on this platform.
+    pub unsafe fn smc_call(params: &zx_smc_parameters_t) -> Result<zx_smc_result_t, Status> {
         let client_and_secure_os_id =
             ((params.secure_os_id as u32) << 16) | (params.client_id as u32);
         let arm_result: ArmSmcccResult;
@@ -67,23 +73,10 @@ mod arch {
         if is_smccc_fast_call(params.func_id) {
             ARM_SMCCC_FAST_CALLS.add(1);
             // TODO(74553): Detect when SMC calls take too long
-            arm_result = arm_smccc_smc(
-                params.func_id,
-                params.arg1,
-                params.arg2,
-                params.arg3,
-                params.arg4,
-                params.arg5,
-                params.arg6,
-                client_and_secure_os_id,
-            );
-        } else {
-            ARM_SMCCC_YIELDING_CALLS.add(1);
-            if BootOptions::get().arm64_smccc_qcom {
-                // SAFETY: `QCOM_SMC_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST` before
-                // `smc_call` can be invoked.
-                ksync::lock!(unsafe { QCOM_SMC_LOCK.get_unchecked() }.lock_lock());
-                let mut current_result = arm_smccc_smc(
+            // SAFETY: The caller validated the `ZX_RSRC_KIND_SMC` capability authorizing this SMC
+            // service call number on this platform.
+            arm_result = unsafe {
+                arm_smccc_smc(
                     params.func_id,
                     params.arg1,
                     params.arg2,
@@ -92,7 +85,28 @@ mod arch {
                     params.arg5,
                     params.arg6,
                     client_and_secure_os_id,
-                );
+                )
+            };
+        } else {
+            ARM_SMCCC_YIELDING_CALLS.add(1);
+            if BootOptions::get().arm64_smccc_qcom {
+                // SAFETY: `QCOM_SMC_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST` before
+                // `smc_call` can be invoked.
+                ksync::lock!(unsafe { QCOM_SMC_LOCK.get_unchecked() }.lock_lock());
+                // SAFETY: The caller validated the `ZX_RSRC_KIND_SMC` capability authorizing this
+                // SMC service call number on this platform.
+                let mut current_result = unsafe {
+                    arm_smccc_smc(
+                        params.func_id,
+                        params.arg1,
+                        params.arg2,
+                        params.arg3,
+                        params.arg4,
+                        params.arg5,
+                        params.arg6,
+                        client_and_secure_os_id,
+                    )
+                };
                 const INTERRUPTED: u64 = 0x1;
                 // When interrupted:
                 //  * `arm_result.x0` will be `kInterrupted`.
@@ -103,29 +117,44 @@ mod arch {
                 //  * `x6` must reuse the session ID returned earlier.
                 while current_result.x0 == INTERRUPTED {
                     ARM_SMCCC_QCOM_INTERRUPTED.add(1);
-                    current_result = arm_smccc_smc(
-                        INTERRUPTED as u32,
+                    // SAFETY: The dominating `BootOptions::get().arm64_smccc_qcom` check
+                    // establishes that this platform's EL3 firmware implements Qualcomm's yielding
+                    // SMC resume protocol (`w0 = 0x1`, `x6 = current_result.x6`). Although this
+                    // call passes `w0 = INTERRUPTED as u32` (`0x1`, service call number `0x00`)
+                    // rather than `params.func_id`, `current_result.x0 == INTERRUPTED` holds from
+                    // the preceding yielding SMC authorized by the caller's validated
+                    // `ZX_RSRC_KIND_SMC` capability; with `QCOM_SMC_LOCK` held, passing `w0 = 0x1`
+                    // and the firmware-returned session ID in `x6` conforms to that EL3 protocol
+                    // to resume the authorized call and preserves Rust memory safety.
+                    current_result = unsafe {
+                        arm_smccc_smc(
+                            INTERRUPTED as u32,
+                            params.arg1,
+                            params.arg2,
+                            params.arg3,
+                            params.arg4,
+                            params.arg5,
+                            current_result.x6,
+                            client_and_secure_os_id,
+                        )
+                    };
+                }
+                arm_result = current_result;
+            } else {
+                // SAFETY: The caller validated the `ZX_RSRC_KIND_SMC` capability authorizing this
+                // SMC service call number on this platform.
+                arm_result = unsafe {
+                    arm_smccc_smc(
+                        params.func_id,
                         params.arg1,
                         params.arg2,
                         params.arg3,
                         params.arg4,
                         params.arg5,
-                        current_result.x6,
+                        params.arg6,
                         client_and_secure_os_id,
-                    );
-                }
-                arm_result = current_result;
-            } else {
-                arm_result = arm_smccc_smc(
-                    params.func_id,
-                    params.arg1,
-                    params.arg2,
-                    params.arg3,
-                    params.arg4,
-                    params.arg5,
-                    params.arg6,
-                    client_and_secure_os_id,
-                );
+                    )
+                };
             }
         }
 
@@ -143,7 +172,13 @@ mod arch {
 mod arch {
     use super::*;
 
-    pub fn smc_call(_params: &zx_smc_parameters_t) -> Result<zx_smc_result_t, Status> {
+    /// Issues an ARM SMCCC call with the validated parameters (unsupported on non-aarch64).
+    ///
+    /// # Safety
+    ///
+    /// The caller must have validated a `ZX_RSRC_KIND_SMC` capability authorizing the requested
+    /// SMC service call number on this platform.
+    pub unsafe fn smc_call(_params: &zx_smc_parameters_t) -> Result<zx_smc_result_t, Status> {
         Err(Status::NOT_SUPPORTED)
     }
 }
@@ -169,7 +204,9 @@ pub fn sys_smc_call(
         1,
     )?;
 
-    let result = arch::smc_call(params)?;
+    // SAFETY: `validate_ranged_resource(..., ZX_RSRC_KIND_SMC, ...)?` succeeded above, confirming
+    // the caller holds a capability authorizing `service_call_num` on this platform.
+    let result = unsafe { arch::smc_call(params) }?;
     out_smc_result.write(result)?;
     Ok(())
 }

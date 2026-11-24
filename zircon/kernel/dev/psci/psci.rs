@@ -193,7 +193,8 @@ struct PsciState {
     power_states: CpuSuspendPowerStates,
     /// The routine used to issue PSCI calls.
     // Safety invariant: `psci_hvc_call` is stored only when `arm64_get_boot_el() < 2` (so every
-    // CPU runs at EL1).
+    // CPU runs at EL1); otherwise `psci_smc_call` is stored (including in `PsciState::DEFAULT`
+    // and when `psci_init` falls back to SMC at EL2+).
     do_psci_call: PsciCallProc,
 }
 
@@ -353,7 +354,10 @@ fn psci_status_to_zx_status(psci_result: u64) -> Result<(), Status> {
 /// specification and that executing the call at EL3 preserves Rust memory safety.
 unsafe extern "C" fn psci_smc_call(function: u32, arg0: u64, arg1: u64, arg2: u64) -> u64 {
     ltracef!("0x{:x} 0x{:x} 0x{:x} 0x{:x}\n", function, arg0, arg1, arg2);
-    arm_smccc_smc(function, arg0, arg1, arg2, 0, 0, 0, 0).x0
+    // SAFETY: The caller guarantees that `function` and `arg0..=arg2` (with remaining parameter
+    // registers zeroed) conform to the ARM SMCCC / PSCI specification and are safe to execute at
+    // EL3.
+    unsafe { arm_smccc_smc(function, arg0, arg1, arg2, 0, 0, 0, 0).x0 }
 }
 
 /// Issues a PSCI call via the HVC conduit.
@@ -385,8 +389,9 @@ type PsciCallProc = unsafe extern "C" fn(u32, u64, u64, u64) -> u64;
 unsafe fn do_psci_call(function: u32, arg0: u64, arg1: u64, arg2: u64) -> u64 {
     // SAFETY: By `PsciState::do_psci_call`'s safety invariant, `psci_hvc_call` is installed only
     // when `arm64_get_boot_el() < 2`, in which case every CPU enters the kernel at EL1 via
-    // `ArmDropToEl1` (`CurrentEL.EL == 1`). The caller guarantees that `function` and `arg0..=arg2`
-    // are SMCCC/PSCI-conformant and safe for firmware to execute.
+    // `ArmDropToEl1` (`CurrentEL.EL == 1`); otherwise `psci_smc_call` is installed. The caller
+    // guarantees that `function` and `arg0..=arg2` are SMCCC/PSCI-conformant and safe for
+    // firmware to execute.
     unsafe { (state().do_psci_call)(function, arg0, arg1, arg2) }
 }
 
@@ -1112,8 +1117,8 @@ pub unsafe fn psci_init(
     let mut retained_states = RetainedCpuSuspendStates::EMPTY;
 
     // read information about the psci implementation
-    // SAFETY: `do_call` is `psci_hvc_call` only when `CurrentEL.EL == 1`, and `PSCI64_PSCI_VERSION`
-    // is a read-only PSCI query taking no arguments.
+    // SAFETY: `do_call` is `psci_hvc_call` only when `CurrentEL.EL == 1` (else `psci_smc_call`),
+    // and `PSCI64_PSCI_VERSION` is a standard read-only PSCI query taking no arguments.
     let result = unsafe { do_call(PSCI64_PSCI_VERSION, 0, 0, 0) as u32 };
     let major = (result >> 16) & 0xffff;
     let minor = result & 0xffff;
@@ -1125,8 +1130,8 @@ pub unsafe fn psci_init(
 
         // Prints info about the features and returns supported flags or `None` if not supported.
         let probe_feature = |feature: u32, feature_name: &str| -> Option<u32> {
-            // SAFETY: `do_call` is `psci_hvc_call` only when `CurrentEL.EL == 1`, and
-            // `PSCI64_PSCI_FEATURES` is a read-only PSCI feature query.
+            // SAFETY: `do_call` is `psci_hvc_call` only when `CurrentEL.EL == 1` (else
+            // `psci_smc_call`), and `PSCI64_PSCI_FEATURES` is a standard read-only PSCI query.
             let result = unsafe { do_call(PSCI64_PSCI_FEATURES, u64::from(feature), 0, 0) as u32 };
             if (result as i32) < 0 {
                 // Not supported

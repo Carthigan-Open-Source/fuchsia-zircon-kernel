@@ -65,16 +65,21 @@ static OPP_REG_BASE: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
 fn configure_hw_for_shutdown() {
     const DISABLE_WATCHDOG_DEBUG: u64 = 1;
     const BOOT_PARTITION_SELECT: u64 = 0;
-    let r = arm_smccc_smc(
-        TZ_CONFIG_HW_FOR_RAM_DUMP_FUNC_ID,
-        TZ_CONFIG_HW_FOR_RAM_DUMP_PARAM_ID,
-        DISABLE_WATCHDOG_DEBUG,
-        BOOT_PARTITION_SELECT,
-        0,
-        0,
-        0,
-        0,
-    )
+    // SAFETY: `MOONFLOWER_POWER_OPS` is registered only via `moonflower_power_init_early`, whose
+    // safety contract requires Moonflower hardware where EL3 implements the fixed Qualcomm TZ SiP
+    // call `TZ_CONFIG_HW_FOR_RAM_DUMP_FUNC_ID` without violating Rust memory safety.
+    let r = unsafe {
+        arm_smccc_smc(
+            TZ_CONFIG_HW_FOR_RAM_DUMP_FUNC_ID,
+            TZ_CONFIG_HW_FOR_RAM_DUMP_PARAM_ID,
+            DISABLE_WATCHDOG_DEBUG,
+            BOOT_PARTITION_SELECT,
+            0,
+            0,
+            0,
+            0,
+        )
+    }
     .x0 as i64;
     if r != 0 {
         dprintf!(INFO, "POWER: Failed to configure moonflower for shutdown/reboot: {}\n", r);
@@ -84,16 +89,22 @@ fn configure_hw_for_shutdown() {
 /// Sets the RAM dump download mode via Qualcomm TZ SMC call.
 fn set_download_mode(mode: MoonflowerDownloadMode) {
     let val = mode as u32;
-    let r = arm_smccc_smc(
-        TZ_IO_ACCESS_WRITE_FUNC_ID,
-        TZ_IO_ACCESS_WRITE_PARAM_ID,
-        MOONFLOWER_DOWNLOAD_MODE_ADDR,
-        u64::from(val),
-        0,
-        0,
-        0,
-        0,
-    )
+    // SAFETY: `MOONFLOWER_POWER_OPS` is registered only via `moonflower_power_init_early`, whose
+    // safety contract requires Moonflower hardware where EL3 implements the fixed Qualcomm TZ SiP
+    // call `TZ_IO_ACCESS_WRITE_FUNC_ID` writing to `MOONFLOWER_DOWNLOAD_MODE_ADDR` without
+    // violating Rust memory safety.
+    let r = unsafe {
+        arm_smccc_smc(
+            TZ_IO_ACCESS_WRITE_FUNC_ID,
+            TZ_IO_ACCESS_WRITE_PARAM_ID,
+            MOONFLOWER_DOWNLOAD_MODE_ADDR,
+            u64::from(val),
+            0,
+            0,
+            0,
+            0,
+        )
+    }
     .x0 as i64;
     if r != 0 {
         dprintf!(INFO, "POWER: Failed to set moonflower download mode to {:#x}: {}\n", val, r);
@@ -215,7 +226,12 @@ static MOONFLOWER_POWER_OPS: PdevPowerOps = PdevPowerOps {
 };
 
 /// Early initialization hook for Moonflower power management and OPP register bank.
-pub fn moonflower_power_init_early() {
+///
+/// # Safety
+///
+/// Must only be called on Moonflower hardware, where EL3 implements the Qualcomm TZ SiP calls
+/// used by this driver and `OPP_REG_PHYS_BASE` maps the Moonflower OPP register block.
+pub unsafe fn moonflower_power_init_early() {
     dprintf!(INFO, "POWER: registering moonflower power hooks\n");
     // Retrieves the mapped virtual address for the OPP peripheral block.
     let vaddr = crate::arch_rs::arm64::periph_paddr_to_vaddr(OPP_REG_PHYS_BASE)

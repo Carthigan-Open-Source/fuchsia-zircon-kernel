@@ -79,9 +79,9 @@ fn hdmitx_writereg(top: [Reg32; 2], dwc: [Reg32; 2], addr: u32, data: u32) {
 ///
 /// # Safety
 ///
-/// Must only be called during platform device initialization. The physical addresses in
-/// `config` must be the Amlogic S912 PRESET, HIU and HDMITX register blocks (each 4-byte
-/// aligned), covered by the peripheral memory map.
+/// Must only be called during Amlogic S912 platform device initialization, where EL3 implements
+/// SiP SMC `0x82000012`. The physical addresses in `config` must be the Amlogic S912 PRESET, HIU
+/// and HDMITX register blocks (each 4-byte aligned), covered by the peripheral memory map.
 pub unsafe fn amlogic_s912_hdcp_init(config: &DcfgAmlogicHdcpDriver) {
     assert!(config.preset_phys != 0);
     assert!(config.hiu_phys != 0);
@@ -179,7 +179,9 @@ pub unsafe fn amlogic_s912_hdcp_init(config: &DcfgAmlogicHdcpDriver) {
 
     hdmitx_writereg(top, dwc, HDMITX_DWC_A_OESSWCFG, 0x40);
 
-    let _ = arm_smccc_smc(0x82000012, 0, 0, 0, 0, 0, 0, 0);
+    // SAFETY: The caller guarantees Amlogic S912 platform initialization where EL3 implements SiP
+    // SMC `0x82000012` without taking memory pointers or violating Rust memory safety.
+    let _ = unsafe { arm_smccc_smc(0x82000012, 0, 0, 0, 0, 0, 0, 0) };
 }
 
 /// Amlogic S912 HDCP register helper unit tests.

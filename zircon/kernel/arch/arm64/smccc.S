@@ -22,11 +22,12 @@
 
 // The arm_smccc_smc/hvc functions are almost direct calls to EL3/EL2.  The
 // AAPCS64 places the function parameters in x0-x7, which matches the SMCCC
-// input parameters.  The return value type is greater than 16 bytes, so
-// the indirect result location register (x8) must be used to populate the
-// result. Since this register is not preserved across the SMC call, it
-// must be stored on the stack. For the purposes of AAPCS64 compatibility,
-// the frame pointer (x29) is also stored on the stack.  Returns x0-x3, x6.
+// input parameters.  The return value type (`ArmSmcccResult` in src/smccc.rs)
+// is greater than 16 bytes, so the indirect result location register (x8)
+// must be used to populate the result. Since this register is not preserved
+// across the SMC call, it must be stored on the stack. For the purposes of
+// AAPCS64 compatibility, the frame pointer (x29) is also stored on the stack.
+// Returns x0-x3, x6.
 
 .macro smccc_call insn
     push_regs x8, x29
@@ -39,14 +40,14 @@
     SPECULATION_POSTFENCE
 .endm
 
-// arm_smccc_result_t arm_smccc_smc_internal(uint32_t w0, uint64_t x1, uint64_t x2, uint64_t x3,
-//                                           uint64_t x4, uint64_t x5, uint64_t x6, uint32_t w7);
+// extern "C" fn arm_smccc_smc_internal(w0: u32, x1: u64, x2: u64, x3: u64, x4: u64, x5: u64,
+//                                      x6: u64, w7: u32) -> ArmSmcccResult;
 FUNCTION(arm_smccc_smc_internal)
     smccc_call smc
 END_FUNCTION(arm_smccc_smc_internal)
 
-// arm_smccc_result_t arm_smccc_hvc_internal(uint32_t w0, uint64_t x1, uint64_t x2, uint64_t x3,
-//                                           uint64_t x4, uint64_t x5, uint64_t x6, uint32_t w7);
+// extern "C" fn arm_smccc_hvc_internal(w0: u32, x1: u64, x2: u64, x3: u64, x4: u64, x5: u64,
+//                                      x6: u64, w7: u32) -> ArmSmcccResult;
 FUNCTION(arm_smccc_hvc_internal)
     smccc_call hvc
 END_FUNCTION(arm_smccc_hvc_internal)

@@ -68,11 +68,17 @@ pub unsafe fn platform_driver_handoff_early(arch_handoff: &ArchPhysHandoff) {
     }
 
     if arch_handoff.motmot_power_driver {
-        motmot_power_init_early();
+        // SAFETY: `arch_handoff` is the valid physboot handoff for this hardware, so
+        // `motmot_power_driver` is set only on Motmot hardware where EL3 implements
+        // `SMC_CMD_PRIV_REG`.
+        unsafe { motmot_power_init_early() };
     }
 
     if arch_handoff.moonflower_power_driver {
-        moonflower_power_init_early();
+        // SAFETY: `arch_handoff` is the valid physboot handoff for this hardware, so
+        // `moonflower_power_driver` is set only on Moonflower hardware where EL3 implements the
+        // Qualcomm TZ SiP calls and `OPP_REG_PHYS_BASE` maps the OPP register block.
+        unsafe { moonflower_power_init_early() };
     }
 
     // SAFETY: The caller guarantees `arch_handoff` is valid and temporary handoff memory remains
@@ -153,8 +159,10 @@ pub unsafe fn platform_driver_handoff_late(arch_handoff: &ArchPhysHandoff) {
     arm_smmu::init(unsafe { arch_handoff.arm_smmu_drivers() });
 
     if let Optional::Some(config) = &arch_handoff.amlogic_hdcp_driver {
-        // SAFETY: Caller upholds the late boot contract and guarantees `arch_handoff` supplies
-        // valid peripheral addresses in the peripheral memory map.
+        // SAFETY: Caller upholds the late boot contract with the valid physboot `arch_handoff`
+        // for this hardware, so `amlogic_hdcp_driver` is present only on Amlogic S912 hardware
+        // (where EL3 implements SiP SMC `0x82000012`) with valid peripheral addresses in the
+        // peripheral memory map.
         unsafe { amlogic_s912_hdcp_init(config) };
     }
 
