@@ -332,7 +332,9 @@ fn init_topology(_level: init::LkInitLevel) {
     // TODO-rvbringup: clamp the topology tree passed from the bootloader to max_cpus.
 
     // Try to initialize the system topology from a tree passed from the bootloader.
-    let mut result = topology::Graph::initialize_system_topology(handoff);
+    // SAFETY: This `LK_INIT_LEVEL_VM` hook runs once on the boot CPU before any secondary CPU
+    // starts and before anything accesses the system topology.
+    let mut result = unsafe { topology::Graph::initialize_system_topology(handoff) };
     if result.is_err() {
         // Only attempt to use the SBI fallback if our global allow define is set and we're
         // running on QEMU.
@@ -350,7 +352,9 @@ fn init_topology(_level: init::LkInitLevel) {
                     debug_assert!(detected_hart_count > 0 && detected_hart_count <= max_cpus);
 
                     // Set the detected topology.
-                    result = topology::Graph::initialize_system_topology(&topo);
+                    // SAFETY: Runs in the same single-threaded early-boot hook; the previous
+                    // initialization attempt failed, leaving the system topology uninitialized.
+                    result = unsafe { topology::Graph::initialize_system_topology(&topo) };
                     assert!(result.is_ok());
                 }
                 Err(err) => result = Err(err),
@@ -365,8 +369,11 @@ fn init_topology(_level: init::LkInitLevel) {
         );
 
         // Try to fallback to a topology of just this processor.
-        result =
-            topology::Graph::initialize_system_topology(core::slice::from_ref(&FALLBACK_TOPOLOGY));
+        // SAFETY: Runs in the same single-threaded early-boot hook; all prior initialization
+        // attempts failed, leaving the system topology uninitialized.
+        result = unsafe {
+            topology::Graph::initialize_system_topology(core::slice::from_ref(&FALLBACK_TOPOLOGY))
+        };
         assert!(result.is_ok());
     }
 

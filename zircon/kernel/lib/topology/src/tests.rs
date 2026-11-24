@@ -9,7 +9,7 @@
 mod system_topology_tests {
     use super::super::{Graph, Node};
     use crate::kernel::types::cpu_num_t;
-    use unittest::{assert_eq, assert_err, assert_ok, assert_true, unwrap_ok};
+    use unittest::{assert_eq, assert_err, assert_true, unwrap_ok};
     use zx_status::Status;
 
     // Heap-backed: the largest topology here is 3.5 KiB of nodes, too much for a kernel stack.
@@ -37,8 +37,7 @@ mod system_topology_tests {
     fn test_flat_to_heap_simple() {
         let topo = simple_topology();
 
-        let mut graph = Graph::new();
-        assert_ok!(Graph::initialize(&mut graph, &topo));
+        let graph = unwrap_ok!(Graph::initialize(&topo));
         assert_eq!(3, graph.processors().len());
         assert_eq!(4, graph.logical_processor_count()); // One of the cores is SMT2.
 
@@ -69,8 +68,7 @@ mod system_topology_tests {
     fn test_flat_to_heap_complex() {
         let topo = complex_topology();
 
-        let mut graph = Graph::new();
-        assert_ok!(Graph::initialize(&mut graph, &topo));
+        let graph = unwrap_ok!(Graph::initialize(&topo));
         assert_eq!(32, graph.processors().len());
 
         // Non-processor nodes keep their attached info: the first processor's root is the
@@ -92,8 +90,7 @@ mod system_topology_tests {
     fn test_flat_to_heap_walk_result() {
         let topo = complex_topology();
 
-        let mut graph = Graph::new();
-        assert_ok!(Graph::initialize(&mut graph, &topo));
+        let graph = unwrap_ok!(Graph::initialize(&topo));
         assert_eq!(32, graph.processors().len());
 
         // For each processor we walk all the way up the graph.
@@ -127,8 +124,7 @@ mod system_topology_tests {
             logical_id_count: 0,
         });
 
-        let mut graph = Graph::new();
-        assert_err!(Graph::initialize(&mut graph, &topo), Status::INVALID_ARGS);
+        assert_err!(Graph::initialize(&topo), Status::INVALID_ARGS);
     }
 
     /// Fail validation if leaf is not processor.
@@ -140,8 +136,7 @@ mod system_topology_tests {
         topo[4].entity =
             zbi::TopologyEntity::Cluster(zbi::TopologyCluster { performance_class: 0 });
 
-        let mut graph = Graph::new();
-        assert_err!(Graph::initialize(&mut graph, &topo), Status::INVALID_ARGS);
+        assert_err!(Graph::initialize(&topo), Status::INVALID_ARGS);
     }
 
     /// Fail validation if there is a cycle.
@@ -152,8 +147,7 @@ mod system_topology_tests {
         // Set the parent index of the die to a processor under it.
         topo[1].parent_index = 4;
 
-        let mut graph = Graph::new();
-        assert_err!(Graph::initialize(&mut graph, &topo), Status::INVALID_ARGS);
+        assert_err!(Graph::initialize(&topo), Status::INVALID_ARGS);
     }
 
     // This is a cycle like above but fails due to parent mismatch with other nodes
@@ -166,8 +160,7 @@ mod system_topology_tests {
         // Set the parent index of the die to a processor under it.
         topo[2].parent_index = 4;
 
-        let mut graph = Graph::new();
-        assert_err!(Graph::initialize(&mut graph, &topo), Status::INVALID_ARGS);
+        assert_err!(Graph::initialize(&topo), Status::INVALID_ARGS);
     }
 
     // Another logical way to store the graph would be hierarchical, all the top
@@ -182,8 +175,7 @@ mod system_topology_tests {
         // Set the parent index of the die to a processor under it.
         topo[2].parent_index = 4;
 
-        let mut graph = Graph::new();
-        assert_err!(Graph::initialize(&mut graph, &topo), Status::INVALID_ARGS);
+        assert_err!(Graph::initialize(&topo), Status::INVALID_ARGS);
     }
 
     /// Fail validation if processor logical_id_count exceeds capacity.
@@ -197,8 +189,7 @@ mod system_topology_tests {
             assert_true!(false, "Expected processor node at index 1");
         }
 
-        let mut graph = Graph::new();
-        assert_err!(Graph::initialize(&mut graph, &topo), Status::INVALID_ARGS);
+        assert_err!(Graph::initialize(&topo), Status::INVALID_ARGS);
     }
 
     // Defined at bottom of file, they are long and noisy.

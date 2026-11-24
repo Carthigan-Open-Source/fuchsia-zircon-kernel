@@ -654,16 +654,25 @@ fn init_topology() {
     // SAFETY: `handoff_count` is a live local that the callee fills in.
     let handoff = unsafe { cpp_phys_handoff_cpu_topology(&mut handoff_count) };
 
-    // SAFETY: `handoff` and `handoff_count` describe the topology nodes physboot handed off, which
-    // stay valid until the handoff ends, after this hook. The callee validates their contents.
+    // SAFETY:
+    // - This `LK_INIT_LEVEL_VM` hook runs once on the boot CPU before any secondary CPU starts and
+    //   before anything accesses the system topology.
+    // - If `handoff` is non-null and `handoff_count > 0`, physboot allocated the temporary handoff
+    //   `cpu_topology` span as a single contiguous region of mapped RAM without wrapping around the
+    //   address space, with all bytes (including any padding) initialized, and it stays valid and
+    //   unmodified until handoff ends after this hook. The callee validates node encodings.
     let mut result =
         unsafe { topology::Graph::initialize_system_topology_from_raw(handoff, handoff_count) };
     if let Err(status) = result {
         kprint!("Failed to initialize system topology! error: {}\n", status.into_raw());
 
         // Try to fallback to a topology of just this processor.
-        result =
-            topology::Graph::initialize_system_topology(core::slice::from_ref(&FALLBACK_TOPOLOGY));
+        // SAFETY: Runs in the same single-threaded early-boot hook before any secondary CPU starts
+        // and before any reads of the system topology; the previous call failed, leaving the
+        // system topology uninitialized.
+        result = unsafe {
+            topology::Graph::initialize_system_topology(core::slice::from_ref(&FALLBACK_TOPOLOGY))
+        };
         assert!(result.is_ok());
     }
 

@@ -53,91 +53,35 @@ fn zbi_topology_type_to_string(entity: &zbi::TopologyEntity) -> &'static str {
     }
 }
 
-/// FFI-compatible slice representation matching C++ `ktl::span<T>`.
-#[repr(C)]
-struct FfiSlice<T> {
-    ptr: Option<NonNull<T>>,
-    count: usize,
-}
-
-impl<T> Clone for FfiSlice<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for FfiSlice<T> {}
-
-impl<T> Default for FfiSlice<T> {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-
-impl<T> FfiSlice<T> {
-    /// Creates an empty `FfiSlice`.
-    const fn empty() -> Self {
-        Self { ptr: None, count: 0 }
-    }
-
-    /// Creates an `FfiSlice` pointing to the elements of `slice`.
-    fn from_slice(slice: &[T]) -> Self {
-        if slice.is_empty() {
-            Self::empty()
-        } else {
-            Self { ptr: NonNull::new(slice.as_ptr() as *mut T), count: slice.len() }
-        }
-    }
-
-    /// Converts this `FfiSlice` into a Rust slice reference.
-    ///
-    /// # Safety
-    ///
-    /// If `self.count > 0`, `self.ptr` must be `Some(ptr)`, properly aligned, and point to
-    /// `self.count` initialized elements of type `T` that remain valid for the lifetime `'a`.
-    unsafe fn as_slice<'a>(&self) -> &'a [T] {
-        match self.ptr {
-            Some(ptr) if self.count > 0 => {
-                // SAFETY: The caller guarantees `ptr` points to `self.count` valid elements.
-                unsafe { core::slice::from_raw_parts(ptr.as_ptr(), self.count) }
-            }
-            _ => &[],
-        }
-    }
-}
-
-impl FfiSlice<NonNull<Node>> {
-    /// Converts an `FfiSlice<NonNull<Node>>` into a slice of `&'a Node` references.
-    ///
-    /// # Safety
-    ///
-    /// If `self.count > 0`, `self.ptr` must be `Some(ptr)`, properly aligned, and point to
-    /// `self.count` valid `NonNull<Node>` pointers to initialized `Node`s that remain valid
-    /// for the lifetime `'a`.
-    unsafe fn as_node_slice<'a>(&self) -> &'a [&'a Node] {
-        match self.ptr {
-            Some(ptr) if self.count > 0 => {
-                // SAFETY: `NonNull<Node>` and `&'a Node` have identical memory layout and alignment.
-                // The caller guarantees each pointer in the slice points to a valid `Node` for `'a`.
-                unsafe { core::slice::from_raw_parts(ptr.as_ptr() as *const &'a Node, self.count) }
-            }
-            _ => &[],
-        }
-    }
+/// Reinterprets a slice of `NonNull<Node>` pointers as a slice of `&'a Node` references.
+///
+/// # Safety
+///
+/// Every `NonNull<Node>` element in `ptrs` must be properly aligned and point to an initialized
+/// `Node` that remains valid and unmodified for the lifetime `'a`.
+unsafe fn as_node_slice<'a>(ptrs: &'a [NonNull<Node>]) -> &'a [&'a Node] {
+    // SAFETY: `NonNull<Node>` is `#[repr(transparent)]` with identical layout and ABI to
+    // `&'a Node` for `Node: Sized` (size and alignment also verified by static assertions below).
+    // Because `ptrs` is a valid `&'a [NonNull<Node>]`, `ptrs.as_ptr()` is non-null and properly
+    // aligned for `&'a Node` (even when empty), `ptrs` is valid for reads of `ptrs.len()` elements
+    // for `'a`, and `ptrs.len() * size_of::<&Node>() <= isize::MAX`. The caller guarantees every
+    // pointer in `ptrs` is properly aligned and points to an initialized, immutable `Node` for
+    // `'a`.
+    unsafe { core::slice::from_raw_parts(ptrs.as_ptr().cast::<&'a Node>(), ptrs.len()) }
 }
 
 /// A single node in the topology graph.
-#[repr(C)]
 pub struct Node {
     entity: zbi::TopologyEntity,
     parent: Option<NonNull<Node>>,
-    children: FfiSlice<NonNull<Node>>,
+    children: fbl::Vector<NonNull<Node>>,
 }
 
-// SAFETY: `Node` contains pointers (`parent` and `children`) to other `Node`s within the
-// same `Graph` allocation. Once constructed, nodes in a `Graph` are read-only.
-unsafe impl Send for Node {}
-// SAFETY: As above; shared access only ever reads.
+// SAFETY: A `&Node` either refers to a standalone `Node::default()` (which has `parent: None` and
+// an empty `children` vector) or borrows from an owning `&Graph` (whose `parent` and `children`
+// pointers remain valid and immutable for the lifetime of the borrow). `zbi::TopologyEntity` is
+// `Sync` (verified below), `Node` has no interior mutability, and all `&self` methods are
+// read-only.
 unsafe impl Sync for Node {}
 
 impl Default for Node {
@@ -145,7 +89,7 @@ impl Default for Node {
         Self {
             entity: zbi::TopologyEntity::Die(zbi::TopologyDie { reserved: 0 }),
             parent: None,
-            children: FfiSlice::empty(),
+            children: fbl::Vector::new(),
         }
     }
 }
@@ -170,122 +114,85 @@ impl Node {
 
     /// Returns a reference to the parent node, or `None` if this node has no parent.
     pub fn parent(&self) -> Option<&Node> {
-        // SAFETY: If `self.parent` is `Some(ptr)`, it points to a valid `Node` in the owning `Graph`.
+        // SAFETY: If `self.parent` is `Some(ptr)`, it points to a valid, immutable `Node` in the
+        // owning `Graph` that remains alive for the lifetime of `&self`.
         self.parent.map(|ptr| unsafe { ptr.as_ref() })
     }
 
     /// Returns a slice of references to this node's children.
     pub fn children(&self) -> &[&Node] {
-        // SAFETY: `self.children` points to valid child node pointers owned by `GraphBacking`.
-        unsafe { self.children.as_node_slice() }
+        // SAFETY: Every pointer in `self.children` points to a valid, immutable `Node` in the
+        // owning `Graph` that remains alive for the lifetime of `&self`.
+        unsafe { as_node_slice(&self.children) }
     }
-}
-
-/// Internal heap backing storage owning the containers referenced by a `Graph`.
-struct GraphBacking {
-    _nodes: fbl::Array<Node>,
-    _processors: fbl::Vector<NonNull<Node>>,
-    _processors_by_logical_id: fbl::Vector<Option<NonNull<Node>>>,
-    _children_vectors: fbl::Array<fbl::Vector<NonNull<Node>>>,
 }
 
 /// A view of the system topology that is defined in early boot and static during the run of the
 /// system.
-#[repr(C)]
 pub struct Graph {
-    nodes: FfiSlice<Node>,
-    processors: FfiSlice<NonNull<Node>>,
+    processors: fbl::Vector<NonNull<Node>>,
     logical_processor_count: usize,
-    // This is in essence a map with logical ID being the index in the vector.
-    // It will contain duplicates for SMT processors so we need it in addition to processors.
-    processors_by_logical_id: FfiSlice<Option<NonNull<Node>>>,
-    backing: Option<NonNull<GraphBacking>>,
+    /// This is in essence a map with logical ID being the index in the vector.
+    /// It will contain duplicates for SMT processors so we need it in addition to `processors`.
+    processors_by_logical_id: fbl::Vector<Option<NonNull<Node>>>,
+    /// Backing storage for all nodes in the graph. Declared last so the pointer vectors above
+    /// are dropped before the nodes they reference. Internal `NonNull<Node>` pointers into
+    /// `nodes` remain valid across moves of `Graph` because `fbl::Array` (backed by
+    /// `kalloc::Box`) stores a raw `NonNull<[Node]>` rather than a `Unique`/`noalias` pointer.
+    nodes: fbl::Array<Node>,
 }
 
-// SAFETY: `Graph` owns its heap backing storage exclusively and is read-only once initialized.
+// SAFETY: `Graph` owns `nodes` and its pointer vectors exclusively, with all internal
+// `NonNull<Node>` pointers referring only into `nodes` (whose heap address is stable across moves
+// of `Graph`). `zbi::TopologyEntity` is `Send` (verified below), and `fbl::Array`/`fbl::Vector`
+// use `kalloc::DefaultAllocator`, which is thread-safe for cross-thread deallocation. Once
+// constructed, a `Graph` is read-only unless accessed exclusively via `&mut Graph`.
 unsafe impl Send for Graph {}
-// SAFETY: As above; shared access only ever reads.
+// SAFETY: `Graph` has no interior mutability and all `&self` methods only read `nodes` and the
+// pointer vectors (`zbi::TopologyEntity` is `Sync`, verified below).
 unsafe impl Sync for Graph {}
 
-zr::static_assert!(core::mem::size_of::<FfiSlice<NonNull<Node>>>() == 16);
-zr::static_assert!(core::mem::align_of::<FfiSlice<NonNull<Node>>>() == 8);
 zr::static_assert!(core::mem::size_of::<NonNull<Node>>() == core::mem::size_of::<&Node>());
 zr::static_assert!(core::mem::align_of::<NonNull<Node>>() == core::mem::align_of::<&Node>());
-zr::static_assert!(core::mem::size_of::<Node>() == 80);
-zr::static_assert!(core::mem::align_of::<Node>() == 8);
-zr::static_assert!(core::mem::offset_of!(Node, entity) == 0);
-zr::static_assert!(core::mem::offset_of!(Node, parent) == 56);
-zr::static_assert!(core::mem::offset_of!(Node, children) == 64);
-zr::static_assert!(core::mem::size_of::<Graph>() == 64);
-zr::static_assert!(core::mem::align_of::<Graph>() == 8);
-zr::static_assert!(core::mem::offset_of!(Graph, nodes) == 0);
-zr::static_assert!(core::mem::offset_of!(Graph, processors) == 16);
-zr::static_assert!(core::mem::offset_of!(Graph, logical_processor_count) == 32);
-zr::static_assert!(core::mem::offset_of!(Graph, processors_by_logical_id) == 40);
-zr::static_assert!(core::mem::offset_of!(Graph, backing) == 56);
-zr::static_assert!(core::mem::size_of::<Result<(), Status>>() == 4);
-zr::static_assert!(core::mem::align_of::<Result<(), Status>>() == 4);
-
-impl Default for Graph {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for Graph {
-    fn drop(&mut self) {
-        if let Some(backing) = self.backing.take() {
-            // SAFETY: `backing` was allocated via `kalloc::Box::into_raw` in
-            // `Graph::initialize` and is uniquely owned by this `Graph` instance.
-            unsafe {
-                let _ = kalloc::Box::from_raw(backing.as_ptr());
-            }
-            self.nodes = FfiSlice::empty();
-            self.processors = FfiSlice::empty();
-            self.logical_processor_count = 0;
-            self.processors_by_logical_id = FfiSlice::empty();
-        }
-    }
-}
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<zbi::TopologyEntity>();
+};
 
 /// The graph of the system topology. Initialized once during early boot.
 static SYSTEM_TOPOLOGY: lazy_init::LazyInit<Graph> = lazy_init::LazyInit::uninit();
 
 impl Graph {
-    /// Graph instances are default constructible to empty.
-    pub const fn new() -> Self {
-        Self {
-            nodes: FfiSlice::empty(),
-            processors: FfiSlice::empty(),
-            logical_processor_count: 0,
-            processors_by_logical_id: FfiSlice::empty(),
-            backing: None,
-        }
-    }
-
     /// Initializes the system topology `Graph` instance from the given flat
     /// topology. Performs validation on the flat topology before updating the
     /// system graph with the unflattened data. If validation fails an error is
-    /// returned the system graph is left unmodified in its original state.
-    ///
-    /// Note that there is no explicit synchronization protecting concurrent
-    /// access to the system topology. It is expected to be initialized once at
-    /// early boot and then remain static and read-only. Relaxing this constraint
-    /// is possible by adding internal synchronization.
+    /// returned and the system graph is left unmodified in its original state.
     ///
     /// Returns `Err(Status::NO_MEMORY)` if dynamic memory allocation fails.
     /// Returns `Err(Status::INVALID_ARGS)` if validation of the flat topology fails.
-    pub fn initialize_system_topology(nodes: &[zbi::TopologyNode]) -> Result<(), Status> {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the system topology has already been initialized.
+    ///
+    /// # Safety
+    ///
+    /// Must be called on the boot CPU before any secondary CPU starts and before
+    /// anything accesses the system topology (e.g., via [`Self::get_system_topology`]),
+    /// serialized with respect to any other call to this function or
+    /// [`Self::initialize_system_topology_from_raw`]. A failed call leaves the
+    /// system topology uninitialized and may be retried with a fallback.
+    pub unsafe fn initialize_system_topology(nodes: &[zbi::TopologyNode]) -> Result<(), Status> {
         if nodes.is_empty() {
             return Err(Status::INVALID_ARGS);
         }
 
-        let mut graph = Graph::new();
-        Self::initialize(&mut graph, nodes)?;
+        let graph = Self::initialize(nodes)?;
 
         // Initialize the global system topology graph instance.
-        // SAFETY: `initialize_system_topology` is called once during early boot before
-        // concurrent readers access `SYSTEM_TOPOLOGY`.
+        // SAFETY: The caller guarantees this call runs on the boot CPU before any secondary CPU
+        // starts, before any reads of `SYSTEM_TOPOLOGY`, and serialized against any other
+        // initialization call.
         unsafe {
             SYSTEM_TOPOLOGY.init(graph);
         }
@@ -300,8 +207,14 @@ impl Graph {
     ///
     /// # Safety
     ///
-    /// If `count > 0`, `nodes` must be non-null and point to `count` readable
-    /// `zbi_topology_node_t`-sized elements. Their contents need not be valid.
+    /// - Same initialization-ordering requirements as [`Self::initialize_system_topology`]: must
+    ///   be called on the boot CPU before any secondary CPU starts and before anything accesses
+    ///   the system topology, serialized with respect to other initialization calls.
+    /// - If `count > 0` and `nodes` is non-null, `nodes` must point to
+    ///   `count * size_of::<zbi::TopologyNode>()` readable, initialized bytes (including any
+    ///   padding) contained within a single allocated object without wrapping around the address
+    ///   space, and those bytes must remain valid and unmodified for the duration of this call.
+    ///   Their bytes need not encode valid `zbi::TopologyNode` values.
     pub unsafe fn initialize_system_topology_from_raw(
         nodes: *const zbi::TopologyNode,
         count: usize,
@@ -309,19 +222,22 @@ impl Graph {
         if count == 0 || nodes.is_null() {
             return Err(Status::INVALID_ARGS);
         }
-        // SAFETY: `nodes` is non-null and the caller guarantees it points to `count` elements.
+        // SAFETY: `nodes` is non-null and the caller guarantees it points to
+        // `count * size_of::<zbi::TopologyNode>()` readable, initialized bytes (including any
+        // padding) within a single allocated object without wrapping around the address space,
+        // valid and unmodified for the duration of this call.
         let slice = unsafe { flat_nodes_from_raw(nodes, count) }?;
-        Self::initialize_system_topology(slice)
+        // SAFETY: The caller guarantees the early-boot initialization-ordering requirements of
+        // `Self::initialize_system_topology`.
+        unsafe { Self::initialize_system_topology(slice) }
     }
 
-    /// Initializes the given topology `Graph` instance from the given flat
-    /// topology. Performs validation on the flat topology before updating the
-    /// `graph` with the unflattened data. If validation fails an error is
-    /// returned and `graph` is left unmodified in its original state.
+    /// Builds a topology `Graph` from the given flat topology. Performs
+    /// validation on the flat topology before constructing the graph.
     ///
     /// Returns `Err(Status::NO_MEMORY)` if dynamic memory allocation fails.
     /// Returns `Err(Status::INVALID_ARGS)` if validation of the flat topology fails.
-    pub fn initialize(graph: &mut Graph, flat_nodes: &[zbi::TopologyNode]) -> Result<(), Status> {
+    pub fn initialize(flat_nodes: &[zbi::TopologyNode]) -> Result<Graph, Status> {
         debug_assert!(!flat_nodes.is_empty());
 
         let count = flat_nodes.len();
@@ -331,106 +247,108 @@ impl Graph {
             return Err(Status::INVALID_ARGS);
         }
 
-        let mut nodes = fbl::Array::<Node>::try_new(count).map_err(|_| Status::NO_MEMORY)?;
-        let mut children_vectors = fbl::Array::<fbl::Vector<NonNull<Node>>>::try_new(count)
-            .map_err(|_| Status::NO_MEMORY)?;
+        let nodes = fbl::Array::<Node>::try_new(count).map_err(|_| Status::NO_MEMORY)?;
+        let (nodes_ptr, nodes_len) = nodes.into_raw_parts();
+        let nodes_nn =
+            NonNull::new(nodes_ptr).expect("fbl::Array::into_raw_parts returns a non-null pointer");
+        let mut nodes_cleanup = zr::defer(|| {
+            // SAFETY: On an early error return, `nodes_ptr` and `nodes_len` are still uniquely
+            // owned by this function and were produced by `fbl::Array::into_raw_parts`, so
+            // reconstructing the array frees its elements and backing storage without leaking.
+            let _ = unsafe { fbl::Array::from_raw_parts(nodes_ptr, nodes_len) };
+        });
 
         // Create local instances, if successful we will move them to the Graph's fields.
         let mut processors = fbl::Vector::<NonNull<Node>>::new();
         let mut processors_by_logical_id = fbl::Vector::<Option<NonNull<Node>>>::new();
         let mut logical_processor_count: usize = 0;
 
-        let nodes_ptr = nodes.as_mut_ptr();
-
         for (flat_node_index, flat_node) in flat_nodes.iter().enumerate() {
-            // SAFETY: `flat_node_index < count`, so `nodes_ptr.add(flat_node_index)` is
-            // in-bounds of the heap-allocated `nodes` array. All accesses to `nodes` go through
-            // `nodes_ptr` to preserve Stacked Borrows pointer provenance.
-            let raw_node_ptr = unsafe { nodes_ptr.add(flat_node_index) };
-            let node_nn = NonNull::new(raw_node_ptr).unwrap();
-            // SAFETY: `raw_node_ptr` is in-bounds as above, and no other reference to this
-            // element is live; other nodes hold only raw pointers to it.
-            let node = unsafe { &mut *raw_node_ptr };
+            // SAFETY: `flat_node_index < count`, so `nodes_nn.add(flat_node_index)` is in-bounds
+            // of the heap-allocated `nodes` array. All accesses to `nodes` go through `nodes_nn`
+            // to preserve base-allocation pointer provenance.
+            let node_nn = unsafe { nodes_nn.add(flat_node_index) };
 
-            // Copies the type along with its attached info, for every entity type.
-            node.entity = flat_node.entity;
-            ltracef!(
-                "index {} type {} ({})\n",
-                flat_node_index,
-                entity_discriminant(&node.entity),
-                zbi_topology_type_to_string(&node.entity)
-            );
+            let parent_nn = {
+                // SAFETY: `node_nn` is in-bounds and initialized, and no other reference to any
+                // element of `nodes` is live during this block.
+                let node = unsafe { &mut *node_nn.as_ptr() };
 
-            // Processors are additionally indexed by position and by logical id.
-            if let zbi::TopologyEntity::Processor(processor) = &node.entity {
-                processors.push_back(node_nn).map_err(|_| Status::NO_MEMORY)?;
-                logical_processor_count += processor.logical_id_count as usize;
-
-                for &logical_id in &processor.logical_ids[..processor.logical_id_count as usize] {
-                    let index = logical_id as usize;
-                    grow_vector(index + 1, &mut processors_by_logical_id)?;
-                    processors_by_logical_id[index] = Some(node_nn);
-                }
-            }
-
-            if flat_node.parent_index != zbi::TOPOLOGY_NO_PARENT {
-                // Validation should have prevented this.
-                let parent_idx = flat_node.parent_index as usize;
-                debug_assert!(
-                    parent_idx < count,
-                    "parent_index out of range: {}\n",
-                    flat_node.parent_index
+                // Copies the type along with its attached info, for every entity type.
+                node.entity = flat_node.entity;
+                ltracef!(
+                    "index {} type {} ({})\n",
+                    flat_node_index,
+                    entity_discriminant(&node.entity),
+                    zbi_topology_type_to_string(&node.entity)
                 );
 
-                // SAFETY: `parent_idx < count`, so `nodes_ptr.add(parent_idx)` is
-                // in-bounds of `nodes`.
-                let parent_nn = NonNull::new(unsafe { nodes_ptr.add(parent_idx) }).unwrap();
-                node.parent = Some(parent_nn);
-                children_vectors[parent_idx].push_back(node_nn).map_err(|_| Status::NO_MEMORY)?;
+                // Processors are additionally indexed by position and by logical id.
+                if let zbi::TopologyEntity::Processor(processor) = &node.entity {
+                    processors.push_back(node_nn).map_err(|_| Status::NO_MEMORY)?;
+                    logical_processor_count += processor.logical_id_count as usize;
+
+                    for &logical_id in &processor.logical_ids[..processor.logical_id_count as usize]
+                    {
+                        let index = logical_id as usize;
+                        grow_vector(index + 1, &mut processors_by_logical_id)?;
+                        processors_by_logical_id[index] = Some(node_nn);
+                    }
+                }
+
+                if flat_node.parent_index != zbi::TOPOLOGY_NO_PARENT {
+                    // Validation should have prevented this.
+                    let parent_idx = flat_node.parent_index as usize;
+                    assert!(
+                        parent_idx < count,
+                        "parent_index out of range: {}",
+                        flat_node.parent_index
+                    );
+
+                    // SAFETY: The `assert!` above guarantees `parent_idx < count`, so
+                    // `nodes_nn.add(parent_idx)` is in-bounds of the `count`-element `nodes`
+                    // allocation.
+                    let parent_nn = unsafe { nodes_nn.add(parent_idx) };
+                    node.parent = Some(parent_nn);
+                    Some(parent_nn)
+                } else {
+                    None
+                }
+            };
+
+            if let Some(mut parent_nn) = parent_nn {
+                // SAFETY: `parent_nn` points to an initialized element of `nodes`, and the
+                // exclusive borrow of `node` ended at the end of the block above, so no other
+                // reference to any element of `nodes` is live.
+                let parent = unsafe { parent_nn.as_mut() };
+                parent.children.push_back(node_nn).map_err(|_| Status::NO_MEMORY)?;
             }
         }
 
-        for i in 0..count {
-            // SAFETY: `i < count`, accessing exclusively through `nodes_ptr` to preserve provenance.
-            let node = unsafe { &mut *nodes_ptr.add(i) };
-            node.children = FfiSlice::from_slice(&children_vectors[i]);
-        }
+        nodes_cleanup.cancel();
+        // SAFETY: `nodes_ptr` and `nodes_len` came from `fbl::Array::into_raw_parts` above, all
+        // mutations through `nodes_nn` have completed, and `nodes_cleanup` has been cancelled so
+        // ownership is reconstructed exactly once.
+        let nodes = unsafe { fbl::Array::from_raw_parts(nodes_ptr, nodes_len) };
 
-        let nodes_slice = FfiSlice { ptr: NonNull::new(nodes_ptr), count };
-        let processors_slice = FfiSlice::from_slice(&processors);
-        let processors_by_logical_id_slice = FfiSlice::from_slice(&processors_by_logical_id);
-
-        let backing = kalloc::Box::try_new(GraphBacking {
-            _nodes: nodes,
-            _processors: processors,
-            _processors_by_logical_id: processors_by_logical_id,
-            _children_vectors: children_vectors,
-        })
-        .map_err(|_| Status::NO_MEMORY)?;
-
-        *graph = Graph {
-            nodes: nodes_slice,
-            processors: processors_slice,
-            logical_processor_count,
-            processors_by_logical_id: processors_by_logical_id_slice,
-            backing: NonNull::new(kalloc::Box::into_raw(backing)),
-        };
+        let graph = Graph { processors, logical_processor_count, processors_by_logical_id, nodes };
 
         graph.dump();
 
-        Ok(())
+        Ok(graph)
     }
 
     /// Provides iterable slice of references to all processor nodes.
     pub fn processors(&self) -> &[&Node] {
-        // SAFETY: `self.processors` points to valid `NonNull<Node>` elements owned by `GraphBacking`.
-        unsafe { self.processors.as_node_slice() }
+        // SAFETY: Every pointer in `self.processors` points to a valid, immutable `Node` in
+        // `self.nodes` that remains alive for the lifetime of `&self`.
+        unsafe { as_node_slice(&self.processors) }
     }
 
     /// Number of processor nodes in the topology, this is equivalent to the
     /// number of physical processor cores.
     pub fn processor_count(&self) -> usize {
-        self.processors.count
+        self.processors.len()
     }
 
     /// Number of logical processors in system, this will be different from
@@ -442,13 +360,11 @@ impl Graph {
     /// Finds the processor node that is assigned the given logical id.
     /// Returns a reference to that node, or `Err(Status::NOT_FOUND)` if it wasn't found.
     pub fn processor_by_logical_id(&self, id: cpu_num_t) -> Result<&Node, Status> {
-        // SAFETY: `self.processors_by_logical_id` points to valid elements owned by `GraphBacking`.
-        let slice = unsafe { self.processors_by_logical_id.as_slice() };
-        let Some(Some(ptr)) = slice.get(id as usize) else {
+        let Some(Some(ptr)) = self.processors_by_logical_id.get(id as usize) else {
             return Err(Status::NOT_FOUND);
         };
-        // SAFETY: Non-null pointers in `processors_by_logical_id` point to valid
-        // `Node` instances in `self.nodes` owned by `GraphBacking`.
+        // SAFETY: Non-null pointers in `self.processors_by_logical_id` point to valid, immutable
+        // `Node` instances in `self.nodes` that remain alive for the lifetime of `&self`.
         Ok(unsafe { ptr.as_ref() })
     }
 
@@ -465,9 +381,9 @@ impl Graph {
 
         // synthesize a unique id per node in the graph based on the pointer in
         // the array of nodes.
-        let nodes_base = self.nodes.ptr.map_or(0, |p| p.as_ptr() as usize);
+        let nodes_base = self.nodes.as_ptr().addr();
         let node_to_id = |n: &Node| -> usize {
-            (n as *const Node as usize).wrapping_sub(nodes_base) / core::mem::size_of::<Node>()
+            core::ptr::from_ref(n).addr().wrapping_sub(nodes_base) / core::mem::size_of::<Node>()
         };
 
         for &cpu in self.processors() {
@@ -543,11 +459,13 @@ impl Graph {
                             return false;
                         }
                     } else if is_processor {
-                        // If it isn't the parent of the previous level, but it is a processor then we have
-                        // encountered a new branch and should start walking from the bottom again.
+                        // If it isn't the parent of the previous level, but it is a processor
+                        // then we have encountered a new branch and should start walking from
+                        // the bottom again.
 
-                        // Clear the parent indices for all levels but the top, we want to ensure that the
-                        // top level of the new branch reports to the same parent as we do.
+                        // Clear the parent indices for all levels but the top, we want to ensure
+                        // that the top level of the new branch reports to the same parent as we
+                        // do.
                         for i in (0..current_depth).rev() {
                             parents[i] = zbi::TOPOLOGY_NO_PARENT;
                         }
@@ -556,7 +474,8 @@ impl Graph {
                         // Otherwise the structure is incorrect.
                         validation_error(
                             current_index,
-                            "Graph is not stored in correct order, with children adjacent to parents",
+                            "Graph is not stored in correct order, with children adjacent to \
+                             parents",
                         );
                         return false;
                     }
@@ -635,67 +554,27 @@ pub fn get_performance_class(cpu_id: cpu_num_t) -> u8 {
 ///
 /// # Safety
 ///
-/// `nodes` must be non-null and point to `count * size_of::<zbi::TopologyNode>()` readable bytes
-/// that remain valid and unmodified for `'a`.
+/// `nodes` must be non-null and point to `count * size_of::<zbi::TopologyNode>()` readable,
+/// initialized bytes (including any padding) contained within a single allocated object without
+/// wrapping around the address space, and those bytes must remain valid and unmodified for `'a`.
 unsafe fn flat_nodes_from_raw<'a>(
     nodes: *const zbi::TopologyNode,
     count: usize,
 ) -> Result<&'a [zbi::TopologyNode], Status> {
     let size =
         count.checked_mul(core::mem::size_of::<zbi::TopologyNode>()).ok_or(Status::INVALID_ARGS)?;
-    // SAFETY: The caller guarantees `nodes` points to `size` readable bytes.
+    if size > isize::MAX as usize {
+        return Err(Status::INVALID_ARGS);
+    }
+    // SAFETY: `nodes` is non-null (and `u8` has alignment 1), `size <= isize::MAX`, and the caller
+    // guarantees the `size` bytes are readable and initialized (including any padding), lie within
+    // a single allocated object without wrapping around the address space, and remain valid and
+    // unmodified for `'a`.
     let bytes = unsafe { core::slice::from_raw_parts(nodes.cast::<u8>(), size) };
     <[zbi::TopologyNode]>::try_ref_from_bytes(bytes).map_err(|_| {
         kprint::kprintln!("Error validating topology : Invalid node encoding.");
         Status::INVALID_ARGS
     })
-}
-
-/// Initializes the given `Graph` instance from a flat array of `zbi_topology_node_t`s.
-///
-/// # Safety
-///
-/// If `count > 0`, `nodes` must be non-null and point to `count` readable
-/// `zbi_topology_node_t`-sized elements. Their contents need not be valid.
-#[allow(improper_ctypes_definitions)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_system_topology_graph_initialize(
-    graph: &mut Graph,
-    nodes: *const zbi::TopologyNode,
-    count: usize,
-) -> Result<(), Status> {
-    debug_assert!(!nodes.is_null());
-    debug_assert!(count > 0);
-    if count == 0 || nodes.is_null() {
-        return Err(Status::INVALID_ARGS);
-    }
-    // SAFETY: `nodes` is non-null and the caller guarantees it points to `count` elements.
-    let slice = unsafe { flat_nodes_from_raw(nodes, count) }?;
-    Graph::initialize(graph, slice)
-}
-
-/// Destroys the given `Graph` instance and frees its heap-allocated backing storage.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_system_topology_graph_destroy(graph: &mut Graph) {
-    *graph = Graph::new();
-}
-
-/// Returns a reference to the global system topology `Graph`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_system_topology_get_system_topology() -> &'static Graph {
-    Graph::get_system_topology()
-}
-
-/// Dumps the contents of the given `Graph` to kernel output.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_system_topology_graph_dump(graph: &Graph) {
-    graph.dump();
-}
-
-/// Looks up the performance class of the given logical CPU ID.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_system_topology_get_performance_class(cpu_id: cpu_num_t) -> u8 {
-    get_performance_class(cpu_id)
 }
 
 #[cfg(ktest)]

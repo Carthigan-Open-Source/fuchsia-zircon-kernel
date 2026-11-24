@@ -450,7 +450,12 @@ fn get_global_acpi_lite_parser() -> &'static acpi_lite::AcpiParser<'static> {
 }
 
 /// Generates system topology and initializes the system topology graph.
-pub fn generate_and_init_system_topology(
+///
+/// # Safety
+///
+/// Same as [`crate::topology::Graph::initialize_system_topology`]: must be called on the boot CPU
+/// before any secondary CPU starts and before anything accesses the system topology.
+unsafe fn generate_and_init_system_topology(
     parser: &dyn acpi_lite::AcpiParserInterface,
 ) -> Result<(), Status> {
     let mut topology = fbl::Vector::new();
@@ -463,22 +468,36 @@ pub fn generate_and_init_system_topology(
         return Err(status);
     }
 
-    crate::topology::Graph::initialize_system_topology(&topology)
+    // SAFETY: The caller guarantees early-boot single-threaded initialization ordering.
+    unsafe { crate::topology::Graph::initialize_system_topology(&topology) }
 }
 
 /// Entry point for initializing system topology at boot.
+///
+/// # Safety
+///
+/// Must be called once, on the boot CPU, before any secondary CPU starts and before anything
+/// accesses the system topology.
+// SAFETY: Exported symbol matches `extern "C" fn topology_init()` in `top/main.rs` and is the
+// sole definition on x86.
 #[unsafe(no_mangle)]
-pub extern "C" fn topology_init() {
+pub unsafe extern "C" fn topology_init() {
     let parser = get_global_acpi_lite_parser();
-    if let Err(status) = generate_and_init_system_topology(parser) {
+    // SAFETY: Caller guarantees `topology_init` runs once on the boot CPU before any secondary CPU
+    // starts and before anything accesses the system topology.
+    if let Err(status) = unsafe { generate_and_init_system_topology(parser) } {
         dprintf!(
             CRITICAL,
             "ERROR: Auto topology generation failed, falling back to only boot core! status: {:?}\n",
             status
         );
-        let status = crate::topology::Graph::initialize_system_topology(core::slice::from_ref(
-            &FALLBACK_TOPOLOGY,
-        ));
+        // SAFETY: Same early-boot single-threaded guarantee; the previous call failed and left the
+        // system topology uninitialized.
+        let status = unsafe {
+            crate::topology::Graph::initialize_system_topology(core::slice::from_ref(
+                &FALLBACK_TOPOLOGY,
+            ))
+        };
         assert_eq!(status, Ok(()));
     }
 }
@@ -686,8 +705,7 @@ mod tests {
         assert_eq!(56, thread_count);
 
         // Ensure the format can be parsed and validated by the system topology library.
-        let mut graph = crate::topology::Graph::new();
-        assert_eq!(crate::topology::Graph::initialize(&mut graph, &flat_topology), Ok(()));
+        let _ = unittest::unwrap_ok!(crate::topology::Graph::initialize(&flat_topology));
     }
 
     /// Enumerate CPUs using data from ThreadRipper 2970wx/X399.
@@ -746,8 +764,7 @@ mod tests {
         assert_eq!(48, thread_count);
 
         // Ensure the format can be parsed and validated by the system topology library.
-        let mut graph = crate::topology::Graph::new();
-        assert_eq!(crate::topology::Graph::initialize(&mut graph, &flat_topology), Ok(()));
+        let _ = unittest::unwrap_ok!(crate::topology::Graph::initialize(&flat_topology));
     }
 
     /// Enumerate CPUs using data triggering fallback.
@@ -801,7 +818,6 @@ mod tests {
         assert_eq!(4, thread_count);
 
         // Ensure the format can be parsed and validated by the system topology library.
-        let mut graph = crate::topology::Graph::new();
-        assert_eq!(crate::topology::Graph::initialize(&mut graph, &flat_topology), Ok(()));
+        let _ = unittest::unwrap_ok!(crate::topology::Graph::initialize(&flat_topology));
     }
 }
