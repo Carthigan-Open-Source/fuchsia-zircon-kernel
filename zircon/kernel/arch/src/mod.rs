@@ -176,14 +176,17 @@ pub fn arch_interrupt_restore(state: InterruptSavedState) {
 
 /// A guard that disables interrupts on the current CPU when created,
 /// and restores the previous interrupt state when dropped.
+#[must_use = "dropping InterruptDisableGuard immediately re-enables interrupts"]
 pub struct InterruptDisableGuard {
     state: InterruptSavedState,
+    _not_send_sync: core::marker::PhantomData<*mut ()>,
 }
 
 impl InterruptDisableGuard {
+    /// Saves the current interrupt state and disables interrupts on the current CPU.
     #[inline(always)]
     pub fn new() -> Self {
-        Self { state: arch_interrupt_save() }
+        Self { state: arch_interrupt_save(), _not_send_sync: core::marker::PhantomData }
     }
 }
 

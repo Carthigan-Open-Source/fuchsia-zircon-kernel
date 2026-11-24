@@ -129,6 +129,7 @@ if (toolchain_environment == "kernel") {
       "cache_tests.rs",
       "clock_tests.rs",
       "fibo.rs",
+      "interrupt_disable_tests.rs",
       "kstack_tests.rs",
       "mem_tests.rs",
       "mmu_tests.rs",
