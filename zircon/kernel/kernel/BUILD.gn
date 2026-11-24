@@ -14,7 +14,6 @@ source_set("kernel") {
   public_deps = [ ":headers" ]
 
   sources = [
-    "koid_ffi.cc",
     "mp_ffi.cc",
     "scheduler.cc",
     "scheduler_ffi.cc",
