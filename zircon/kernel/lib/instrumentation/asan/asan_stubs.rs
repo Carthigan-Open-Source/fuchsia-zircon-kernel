@@ -15,14 +15,13 @@
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 
+use crate::top::debug::return_address;
+
 use super::ASAN_GLOBAL_REDZONE_MAGIC;
 use super::asan_internal::{AccessType, AsanGlobal, EarlyBootCell};
 use super::asan_poisoning::{asan_check, asan_check_memory_overlap, asan_poison_shadow};
 
 unsafe extern "C" {
-    #[link_name = "llvm.returnaddress"]
-    fn return_address(level: i32) -> *mut c_void;
-
     fn __unsanitized_memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
     fn __unsanitized_memmove(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
     fn __unsanitized_memset(dst: *mut c_void, c: c_int, n: usize) -> *mut c_void;

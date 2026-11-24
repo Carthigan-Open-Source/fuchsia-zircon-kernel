@@ -15,6 +15,7 @@ use crate::arch_rs::blocking_disallowed as arch_blocking_disallowed;
 #[cfg(kernel_memory_profiler)]
 use crate::kernel::thread::current_get_backtrace;
 use crate::kernel::thread::current_memory_allocation_state_is_enabled;
+use crate::top::debug::return_address;
 use crate::virtual_alloc::VirtualAlloc;
 use crate::vm::page::VmPageDoublyLinkedList;
 use crate::vm::page_state::VmPageState;
@@ -349,15 +350,10 @@ pub unsafe fn heap_init() {
     unsafe { cmpct_init() };
 }
 
-unsafe extern "C" {
-    #[link_name = "llvm.returnaddress"]
-    fn return_address(level: i32) -> *mut core::ffi::c_void;
-}
-
 #[inline(always)]
 fn get_caller() -> *mut c_void {
     // SAFETY: Calling LLVM intrinsic return_address(0) is safe.
-    unsafe { return_address(0).cast() }
+    unsafe { return_address(0) }
 }
 
 /// Allocates `size` bytes from the kernel heap.

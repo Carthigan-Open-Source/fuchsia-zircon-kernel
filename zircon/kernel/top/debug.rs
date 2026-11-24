@@ -27,7 +27,7 @@ macro_rules! get_caller {
         // function's return address directly.
         #[allow(unused_unsafe)]
         unsafe {
-            $crate::top::debug_ffi::return_address(0)
+            $crate::top::debug::return_address(0)
         }
     }};
 }
@@ -48,6 +48,7 @@ pub use get_frame;
 
 /// Re-exported for [`get_frame!`], which may be expanded outside of `top`.
 pub use super::debug_ffi::frame_address;
+pub(crate) use super::debug_ffi::return_address;
 
 /// Start a system panic, and print a header message.
 ///
