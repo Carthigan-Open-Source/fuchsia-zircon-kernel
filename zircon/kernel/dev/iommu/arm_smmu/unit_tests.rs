@@ -1664,6 +1664,27 @@ pub fn test_device_aspace_map_at_location_edge_cases() -> bool {
     aspace.unmap(alloc_mid, &mut inval);
     aspace.unmap(alloc_after, &mut inval);
     check!(verify_allocated_regions(&aspace, &[]));
+
+    // 5. A page whose physical address does not fit in a descriptor is refused, not mapped as
+    //    the page its low 48 bits name. Whether it is the first page or a later one, nothing of
+    //    the mapping is left behind, and its place can be had again.
+    let too_high = 1u64 << 48;
+    let first_bad = [(too_high, 2 * PAGE_SIZE)];
+    let later_bad = [(0x0200_0000, PAGE_SIZE), (too_high | 0x0300_0000, PAGE_SIZE)];
+    for segs in [&first_bad[..], &later_bad[..]] {
+        let bad_vmo = MockPinnedVmo::new(segs);
+        check_eq!(
+            aspace.map(&bad_vmo, perms, &mut inval, Some(0x1000_0000)).err(),
+            Some(Status::NOT_SUPPORTED)
+        );
+        check!(verify_allocated_regions(&aspace, &[]));
+    }
+    let Ok(alloc_again) = aspace.map(&vmo, perms, &mut inval, Some(0x1000_0000)) else {
+        return false;
+    };
+    aspace.unmap(alloc_again, &mut inval);
+    check!(verify_allocated_regions(&aspace, &[]));
+
     aspace.free_translation_tables(&mut inval);
     true
 }

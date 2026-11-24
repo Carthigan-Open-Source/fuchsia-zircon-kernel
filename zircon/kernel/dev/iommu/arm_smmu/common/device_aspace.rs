@@ -18,8 +18,8 @@ use super::env::{PinnedVmoSource, SmmuEnv, SmmuPage, SmmuPinnedVmo, SmmuRawMutex
 use super::page_cache::PageCache;
 use super::translation_table::{TranslationTableHelper, table_slice};
 use super::vmsav8_64::{
-    get_table_entry_paddr, is_table_entry, is_valid_entry, make_page_entry, write_pte,
-    zero_table_page,
+    get_table_entry_paddr, is_table_entry, is_valid_addr, is_valid_entry, make_page_entry,
+    write_pte, zero_table_page,
 };
 
 /// Default maximum number of cached translation table pages retained by a [`DeviceAspace`] (`4`).
@@ -358,6 +358,16 @@ impl DeviceAspace {
             for i in 0..page_total {
                 // Start by looking up the physical address at our current offset.
                 let phys_tgt = pinned_vmo.lookup_contiguous(offset, PAGE_SIZE)?;
+
+                // A page descriptor holds a 48-bit output address, and `make_page_entry` masks
+                // to it. A page above that would be mapped as some other, lower page, which is
+                // a device given memory it was never granted, so refuse it instead. (No system
+                // this runs on has RAM there; one with 52-bit physical addresses would, and
+                // this driver does not do the descriptor format which reaches it.)
+                if !is_valid_addr(phys_tgt) {
+                    core::hint::cold_path();
+                    return Err(Status::NOT_SUPPORTED);
+                }
 
                 // If this is the first page, we need to initialize our helper with the
                 // starting device virtual address. Otherwise, we need to advance it.
