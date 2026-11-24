@@ -734,15 +734,72 @@ pub mod gr0 {
         }
     }
 
+    // Section 9.6.20: Global Physical Address Register.
+    //
+    // As for `s1cbr::Par`, the format of this register depends on the translation scheme and on
+    // whether the last global address translation operation succeeded. It is defined the same
+    // way:
+    //
+    // + `Gpar`        : Defines the `F` bit so that a specific type may be chosen.
+    // + `GparType0F0` : AArch32 Short-descriptor, no fault (`F == 0`)
+    // + `GparType1F0` : AArch32 Long-descriptor, or AArch64, no fault (`F == 0`)
+    // + `GparF1`      : Yes fault (`F == 1`)
+    //
+    // The driver uses none of them: it performs no address translation operations.
     define_smmu_reg! {
-        /// Global Physical Address Register (`SMMU_sGPAR`, offset `0x180`).
+        /// Global Physical Address Register base layout (`SMMU_sGPAR`, offset `0x180`).
         pub struct Gpar(u64) @ 0x180 => {
-            63:56 => mattr, set_mattr ["MATTR"]: u64;
-            47:12 => pa, set_pa ["PA"]: u64;
-            10:10 => imp, set_imp ["IMP"]: u64;
-            9:9   => ns, set_ns ["NS"]: u64;
-            8:7   => sh, set_sh ["SH"]: u64;
+            0:0 => f, set_f ["F"]: u64;
+        }
+    }
+
+    define_smmu_reg! {
+        /// Global Physical Address Register, AArch32 Short-descriptor, no fault (`SMMU_sGPAR`,
+        /// offset `0x180`).
+        pub struct GparType0F0(u64) @ 0x180 => {
             0:0   => f, set_f ["F"]: u64;
+            1:1   => ss, set_ss ["SS"]: u64;
+            3:2   => outer, set_outer ["Outer"]: u64;
+            6:4   => inner, set_inner ["Inner"]: u64;
+            7:7   => sh, set_sh ["SH"]: u64;
+            8:8   => imp, set_imp ["IMP"]: u64;
+            9:9   => ns, set_ns ["NS"]: u64;
+            10:10 => nos, set_nos ["NOS"]: u64;
+            11:11 => [rsvdz];
+            31:12 => pa, set_pa ["PA"]: u64;
+        }
+    }
+
+    define_smmu_reg! {
+        /// Global Physical Address Register, AArch32 Long-descriptor or AArch64, no fault
+        /// (`SMMU_sGPAR`, offset `0x180`).
+        pub struct GparType1F0(u64) @ 0x180 => {
+            0:0   => f, set_f ["F"]: u64;
+            8:7   => sh, set_sh ["SH"]: u64;
+            9:9   => ns, set_ns ["NS"]: u64;
+            10:10 => imp, set_imp ["IMP"]: u64;
+            47:12 => pa, set_pa ["PA"]: u64;
+            63:56 => mattr, set_mattr ["MATTR"]: u64;
+        }
+    }
+
+    define_smmu_reg! {
+        /// Global Physical Address Register when a fault is reported (`F == 1`, `SMMU_sGPAR`,
+        /// offset `0x180`).
+        pub struct GparF1(u64) @ 0x180 => {
+            0:0   => f, set_f ["F"]: u64;
+            1:1   => tf, set_tf ["TF"]: u64;
+            2:2   => aff, set_aff ["AFF"]: u64;
+            3:3   => pf, set_pf ["PF"]: u64;
+            4:4   => ef, set_ef ["EF"]: u64;
+            5:5   => tlbmcf, set_tlbmcf ["TLBMCF"]: u64;
+            6:6   => tlblkf, set_tlblkf ["TLBLKF"]: u64;
+            7:7   => asf, set_asf ["ASF"]: u64;
+            9:8   => format, set_format ["Format"]: u64;
+            29:29 => icf, set_icf ["ICF"]: u64;
+            30:30 => ucbf, set_ucbf ["UCBF"]: u64;
+            33:32 => plvl, set_plvl ["PLVL"]: u64;
+            35:35 => stage, set_stage ["STAGE"]: u64;
         }
     }
 
