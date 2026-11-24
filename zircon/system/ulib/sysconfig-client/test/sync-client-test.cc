@@ -24,7 +24,7 @@
 
 #include <bind/fuchsia/platform/cpp/bind.h>
 #include <fbl/algorithm.h>
-#include <ramdevice-client-test/ramnandctl.h>
+#include <ramdevice-client/ramnand.h>
 #include <zxtest/zxtest.h>
 
 #include "lib/sys/component/cpp/testing/realm_builder.h"
@@ -90,22 +90,23 @@ class SkipBlockDevice {
                      std::optional<SkipBlockDevice>* device);
 
   fidl::UnownedClientEnd<fuchsia_io::Directory> devfs_root() const {
-    fdio_cpp::UnownedFdioCaller caller(ctl_->devfs_root());
+    fdio_cpp::UnownedFdioCaller caller(devfs_root_);
     return caller.directory();
   }
 
   fzl::VmoMapper& mapper() { return mapper_; }
 
-  ~SkipBlockDevice() { driver_test_realm::ShutdownRealm(*realm_); }
+  ~SkipBlockDevice() {
+    ram_nand_.reset();
+    driver_test_realm::ShutdownRealm(*realm_);
+  }
 
   SkipBlockDevice(std::unique_ptr<async::Loop> loop,
                   std::unique_ptr<component_testing::RealmRoot> realm, fbl::unique_fd devfs_root,
-                  std::unique_ptr<ramdevice_client_test::RamNandCtl> ctl,
                   ramdevice_client::RamNand ram_nand, fzl::VmoMapper mapper)
       : loop_(std::move(loop)),
         realm_(std::move(realm)),
         devfs_root_(std::move(devfs_root)),
-        ctl_(std::move(ctl)),
         ram_nand_(std::move(ram_nand)),
         mapper_(std::move(mapper)) {}
 
@@ -113,8 +114,7 @@ class SkipBlockDevice {
   std::unique_ptr<async::Loop> loop_;
   std::unique_ptr<component_testing::RealmRoot> realm_;
   fbl::unique_fd devfs_root_;
-  std::unique_ptr<ramdevice_client_test::RamNandCtl> ctl_;
-  ramdevice_client::RamNand ram_nand_;
+  std::optional<ramdevice_client::RamNand> ram_nand_;
   fzl::VmoMapper mapper_;
 };
 
@@ -148,9 +148,14 @@ void SkipBlockDevice::Create(fuchsia_hardware_nand::wire::RamNandInfo nand_info,
   CreateBadBlockMap(mapper.start());
   ASSERT_OK(vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &nand_info.vmo));
 
+  std::vector<fuchsia_component_test::Capability> exposes = {
+      fuchsia_component_test::Capability::WithService(
+          fuchsia_component_test::Service{{.name = "fuchsia.hardware.nand.RamNandCtlService"}}),
+  };
   auto realm_builder = component_testing::RealmBuilder::Create();
   driver_test_realm::Setup(
-      realm_builder, loop->dispatcher(), {},
+      realm_builder, loop->dispatcher(),
+      driver_test_realm::OptionsBuilder().driver_exposes(exposes).Build(),
       fuchsia_driver_test::RealmArgs{
           {.root_driver = "fuchsia-boot:///platform-bus#meta/platform-bus.cm",
            .software_devices = std::vector{
@@ -175,13 +180,13 @@ void SkipBlockDevice::Create(fuchsia_hardware_nand::wire::RamNandInfo nand_info,
   fbl::unique_fd devfs_root;
   ASSERT_OK(fdio_fd_create(dev.TakeChannel().release(), devfs_root.reset_and_get_address()));
 
-  std::unique_ptr<ramdevice_client_test::RamNandCtl> ctl;
-  ASSERT_OK(ramdevice_client_test::RamNandCtl::Create(devfs_root.duplicate(), &ctl));
-  std::optional<ramdevice_client::RamNand> ram_nand;
-  ASSERT_OK(ctl->CreateRamNand(std::move(nand_info), &ram_nand));
+  zx::result ram_nand = ramdevice_client::RamNand::Create(
+      fidl::UnownedClientEnd<fuchsia_io::Directory>(realm->component().exposed().unowned_channel()),
+      std::move(nand_info));
+  ASSERT_OK(ram_nand);
   ASSERT_OK(device_watcher::RecursiveWaitForFile(devfs_root.get(), "sys/platform").status_value());
-  device->emplace(std::move(loop), std::move(realm), std::move(devfs_root), std::move(ctl),
-                  *std::move(ram_nand), std::move(mapper));
+  device->emplace(std::move(loop), std::move(realm), std::move(devfs_root),
+                  std::move(ram_nand.value()), std::move(mapper));
 }
 
 void CreatePayload(size_t size, zx::vmo* out, uint8_t data = 0x4a) {
