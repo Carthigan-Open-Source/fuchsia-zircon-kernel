@@ -210,8 +210,7 @@ impl SmmuV2Bti {
 
     /// Returns a displayable form of a BTI `name` buffer (up to its first NUL byte).
     ///
-    /// BTI names are arbitrary user-controlled bytes, so they are printed via [`EscapedName`],
-    /// which escapes anything that is not valid UTF-8.
+    /// BTI names are arbitrary user-controlled bytes, so they are formatted via [`EscapedName`].
     pub(crate) fn name_display(name: &[u8; ZX_MAX_NAME_LEN]) -> EscapedName<'_> {
         EscapedName::new(name)
     }

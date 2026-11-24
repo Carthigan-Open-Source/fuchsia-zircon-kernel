@@ -1779,8 +1779,9 @@ pub fn test_non_mmio_bitfields() -> bool {
 // 7. `EscapedName` Unit Tests
 // ============================================================================
 
-/// Tests that `EscapedName` stops at the first NUL, prints valid UTF-8 unchanged, escapes bytes
-/// which are not valid UTF-8 as `\xNN`, and substitutes `<unknown>` for empty names on request.
+/// Tests that `EscapedName` stops at the first NUL, passes through printable UTF-8 (other than `"`
+/// and `\`), escapes `"` and `\` as `\"` and `\\`, escapes control characters and invalid UTF-8
+/// bytes as `\xNN`, and substitutes `<unknown>` for empty names on request.
 pub fn test_escaped_name() -> bool {
     dprintf!(INFO, "[Backend: Rust->Rust] EscapedName\n");
 
@@ -1796,6 +1797,10 @@ pub fn test_escaped_name() -> bool {
         (b"\xff\xfename", "\\xff\\xfename"),
         // A multi-byte character split by truncation is escaped byte by byte.
         (b"name-\xe2\x82", "name-\\xe2\\x82"),
+        // Control characters, quotes, and backslashes are escaped so log lines cannot be spoofed.
+        (b"line1\nDRIVER OOPS\r\t\x1b[31m\x7f", "line1\\x0aDRIVER OOPS\\x0d\\x09\\x1b[31m\\x7f"),
+        (b"quote\"slash\\end", "quote\\\"slash\\\\end"),
+        ("c1-\u{85}-end".as_bytes(), "c1-\\xc2\\x85-end"),
     ];
     for &(raw, expected) in cases {
         let mut buf = TagBuf::new();
@@ -1926,7 +1931,7 @@ mod ktest_suite {
         unittest::assert_true!(super::test_non_mmio_bitfields());
     }
 
-    /// Tests `EscapedName` NUL termination, UTF-8 passthrough, and invalid-byte escaping.
+    /// Tests `EscapedName` NUL termination, printable UTF-8, and control/quote/invalid escaping.
     #[test]
     fn escaped_name() {
         unittest::assert_true!(super::test_escaped_name());

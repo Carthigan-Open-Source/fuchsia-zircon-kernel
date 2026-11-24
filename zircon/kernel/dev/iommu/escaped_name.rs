@@ -11,14 +11,14 @@
 
 use core::fmt;
 
-/// Displays a kernel object name (`ZX_PROP_NAME`), escaping any bytes which are not valid UTF-8.
+/// Displays a kernel object name (`ZX_PROP_NAME`), escaping invalid UTF-8 bytes, control
+/// characters, quotes, and backslashes so user-controlled names cannot inject newlines, terminal
+/// escapes, or ambiguous delimiters into kernel diagnostic logs.
 ///
 /// Object names are arbitrary user-controlled bytes: the kernel does not validate them as UTF-8,
-/// and truncating a name to `ZX_MAX_NAME_LEN - 1` bytes can split a multi-byte character. Valid
-/// UTF-8 is printed as is, and each byte of an invalid sequence is printed as `\xNN`.
-///
-/// Because Rust formatting requires valid UTF-8, bytes that cannot be printed verbatim are
-/// hex-escaped rather than dropping the entire name.
+/// and truncating a name to `ZX_MAX_NAME_LEN - 1` bytes can split a multi-byte character. Printable
+/// UTF-8 (other than `"` and `\`) is printed as is; `"` and `\` are escaped as `\"` and `\\`, and
+/// control characters and invalid UTF-8 bytes are printed byte-for-byte as `\xNN`.
 #[derive(Clone, Copy, Debug)]
 pub struct EscapedName<'a>(&'a [u8]);
 
@@ -57,7 +57,30 @@ impl<'a> EscapedName<'a> {
 impl fmt::Display for EscapedName<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for chunk in self.0.utf8_chunks() {
-            f.write_str(chunk.valid())?;
+            let valid = chunk.valid();
+            let mut run_start = 0usize;
+            for (idx, ch) in valid.char_indices() {
+                let needs_escape = ch == '\\' || ch == '"' || ch.is_control();
+                if needs_escape {
+                    if run_start < idx {
+                        f.write_str(&valid[run_start..idx])?;
+                    }
+                    let next = idx + ch.len_utf8();
+                    match ch {
+                        '\\' => f.write_str("\\\\")?,
+                        '"' => f.write_str("\\\"")?,
+                        _ => {
+                            for &b in &valid.as_bytes()[idx..next] {
+                                write!(f, "\\x{:02x}", b)?;
+                            }
+                        }
+                    }
+                    run_start = next;
+                }
+            }
+            if run_start < valid.len() {
+                f.write_str(&valid[run_start..])?;
+            }
             for &b in chunk.invalid() {
                 write!(f, "\\x{:02x}", b)?;
             }
