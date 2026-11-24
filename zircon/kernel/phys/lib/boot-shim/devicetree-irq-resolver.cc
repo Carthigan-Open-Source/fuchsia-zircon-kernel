@@ -167,9 +167,11 @@ fit::result<fit::failed, bool> DevicetreeIrqResolver::ResolveIrqController(
         return fit::failed();
       }
 
-      if (auto compatible_list = compatibles->AsStringList()) {
+      auto cells = decoder.num_interrupt_cells();
+      if (auto compatible_list = compatibles->AsStringList();
+          compatible_list && cells && *cells != 0) {
         irq_resolver_ = GetIrqResolver(*compatible_list);
-        interrupt_cells_ = decoder.num_interrupt_cells();
+        interrupt_cells_ = cells;
         return fit::ok(true);
       }
       error_ = true;
@@ -189,9 +191,10 @@ fit::result<fit::failed, bool> DevicetreeIrqResolver::ResolveIrqController(
     if (interrupt_controller) {
       auto compatible =
           current->FindAndDecodeProperty<&devicetree::PropertyValue::AsStringList>("compatible");
-      if (compatible) {
+      auto cells = current->num_interrupt_cells();
+      if (compatible && cells && *cells != 0) {
         irq_resolver_ = GetIrqResolver(*compatible);
-        interrupt_cells_ = current->num_interrupt_cells();
+        interrupt_cells_ = cells;
         return fit::ok(true);
       }
       error_ = true;

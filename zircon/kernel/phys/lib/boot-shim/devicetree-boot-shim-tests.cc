@@ -12,14 +12,17 @@
 #include <lib/devicetree/matcher.h>
 #include <lib/devicetree/testing/loaded-dtb.h>
 #include <lib/fit/function.h>
+#include <lib/zbi-format/driver-config.h>
 #include <lib/zbitl/image.h>
 
 #include <array>
 #include <cstdint>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <fbl/alloc_checker.h>
 #include <zxtest/zxtest.h>
@@ -252,6 +255,158 @@ TEST_F(DevicetreeBootShimTest, ItemsWithoutMatchingNodes) {
   ASSERT_TRUE(shim.AppendItems(image).is_ok());
   CheckZbiHasItemWithContent(image, ZBI_TYPE_CMDLINE, "--visit-count=1");
   CheckZbiHasItemWithContent(image, ZBI_TYPE_CMDLINE, "--visit-count-b=2");
+}
+
+struct TestPropertyBuilder {
+  static constexpr std::array<uint8_t, 4> EncodeU32Be(uint32_t v) {
+    return {
+        static_cast<uint8_t>((v >> 24) & 0xff),
+        static_cast<uint8_t>((v >> 16) & 0xff),
+        static_cast<uint8_t>((v >> 8) & 0xff),
+        static_cast<uint8_t>(v & 0xff),
+    };
+  }
+
+  static void AppendU32Be(std::vector<uint8_t>& out, uint32_t v) {
+    const auto bytes = EncodeU32Be(v);
+    out.insert(out.end(), bytes.begin(), bytes.end());
+  }
+
+  void AddRaw(std::string_view name, std::span<const uint8_t> value) {
+    if (!property_block.empty()) {
+      AppendU32Be(property_block, 0x00000003);  // FDT_PROP
+    }
+    const auto name_off = static_cast<uint32_t>(string_block.size());
+    string_block.append(name);
+    string_block.push_back('\0');
+
+    AppendU32Be(property_block, static_cast<uint32_t>(value.size()));
+    AppendU32Be(property_block, name_off);
+    property_block.insert(property_block.end(), value.begin(), value.end());
+    while ((property_block.size() % sizeof(uint32_t)) != 0) {
+      property_block.push_back(0);
+    }
+  }
+
+  void AddEmpty(std::string_view name) { AddRaw(name, {}); }
+
+  void AddU32(std::string_view name, uint32_t v) { AddRaw(name, EncodeU32Be(v)); }
+
+  void AddString(std::string_view name, std::string_view s) {
+    std::vector<uint8_t> bytes(s.begin(), s.end());
+    bytes.push_back('\0');
+    AddRaw(name, bytes);
+  }
+
+  devicetree::Properties Build() const {
+    return devicetree::Properties({property_block.data(), property_block.size()}, string_block);
+  }
+
+  std::vector<uint8_t> property_block;
+  std::string string_block;
+};
+
+TEST(DevicetreeIrqResolverTest, RejectsMissingOrZeroInterruptCells) {
+  constexpr std::array<uint8_t, 12> kIrqBytes = {0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 4};
+
+  // 1. Direct ancestor `interrupt-controller` missing `#interrupt-cells` or with `0` cells fails.
+  for (std::optional<uint32_t> cells : {std::optional<uint32_t>{}, std::optional<uint32_t>{0}}) {
+    TestPropertyBuilder ic_builder;
+    ic_builder.AddEmpty("interrupt-controller");
+    ic_builder.AddString("compatible", "arm,gic-v3");
+    if (cells) {
+      ic_builder.AddU32("#interrupt-cells", *cells);
+    }
+    auto ic_props = ic_builder.Build();
+    devicetree::PropertyDecoder ic_decoder(ic_props);
+    TestPropertyBuilder child_builder;
+    auto child_props = child_builder.Build();
+    devicetree::PropertyDecoder child_decoder(&ic_decoder, child_props);
+
+    boot_shim::DevicetreeIrqResolver resolver(kIrqBytes);
+    auto res = resolver.ResolveIrqController(child_decoder);
+    EXPECT_TRUE(res.is_error());
+  }
+
+  // 2. `interrupt-parent` phandle target missing `#interrupt-cells` or with `0` cells fails.
+  for (std::optional<uint32_t> cells : {std::optional<uint32_t>{}, std::optional<uint32_t>{0}}) {
+    TestPropertyBuilder dev_builder;
+    dev_builder.AddU32("interrupt-parent", 0x42);
+    auto dev_props = dev_builder.Build();
+    devicetree::PropertyDecoder dev_decoder(dev_props);
+
+    boot_shim::DevicetreeIrqResolver resolver(kIrqBytes);
+    auto first = resolver.ResolveIrqController(dev_decoder);
+    ASSERT_TRUE(first.is_ok());
+    ASSERT_FALSE(*first);
+    ASSERT_TRUE(resolver.NeedsInterruptParent());
+
+    TestPropertyBuilder ic_builder;
+    ic_builder.AddU32("phandle", 0x42);
+    ic_builder.AddString("compatible", "arm,gic-v3");
+    if (cells) {
+      ic_builder.AddU32("#interrupt-cells", *cells);
+    }
+    auto ic_props = ic_builder.Build();
+    devicetree::PropertyDecoder ic_decoder(ic_props);
+
+    auto second = resolver.ResolveIrqController(ic_decoder);
+    EXPECT_TRUE(second.is_error());
+    EXPECT_FALSE(resolver.NeedsInterruptParent());
+  }
+
+  constexpr uint32_t kExpectedIrq = 42u;
+  constexpr uint32_t kExpectedFlags =
+      ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED | ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_HIGH;
+
+  // 3. Direct `interrupt-controller` with valid `#interrupt-cells = <3>` succeeds.
+  {
+    TestPropertyBuilder ok_builder;
+    ok_builder.AddEmpty("interrupt-controller");
+    ok_builder.AddString("compatible", "arm,gic-v3");
+    ok_builder.AddU32("#interrupt-cells", 3);
+    auto ok_props = ok_builder.Build();
+    devicetree::PropertyDecoder ok_decoder(ok_props);
+
+    boot_shim::DevicetreeIrqResolver ok_resolver(kIrqBytes);
+    auto ok_res = ok_resolver.ResolveIrqController(ok_decoder);
+    ASSERT_TRUE(ok_res.is_ok());
+    ASSERT_TRUE(*ok_res);
+    EXPECT_EQ(ok_resolver.num_entries(), 1u);
+    auto cfg = ok_resolver.GetIrqConfig(0);
+    EXPECT_EQ(cfg.irq, kExpectedIrq);
+    EXPECT_EQ(cfg.flags, kExpectedFlags);
+  }
+
+  // 4. `interrupt-parent` phandle target with valid `#interrupt-cells = <3>` succeeds.
+  {
+    TestPropertyBuilder dev_builder;
+    dev_builder.AddU32("interrupt-parent", 0x42);
+    auto dev_props = dev_builder.Build();
+    devicetree::PropertyDecoder dev_decoder(dev_props);
+
+    boot_shim::DevicetreeIrqResolver resolver(kIrqBytes);
+    auto first = resolver.ResolveIrqController(dev_decoder);
+    ASSERT_TRUE(first.is_ok());
+    ASSERT_FALSE(*first);
+    ASSERT_TRUE(resolver.NeedsInterruptParent());
+
+    TestPropertyBuilder ic_builder;
+    ic_builder.AddU32("phandle", 0x42);
+    ic_builder.AddString("compatible", "arm,gic-v3");
+    ic_builder.AddU32("#interrupt-cells", 3);
+    auto ic_props = ic_builder.Build();
+    devicetree::PropertyDecoder ic_decoder(ic_props);
+
+    auto second = resolver.ResolveIrqController(ic_decoder);
+    ASSERT_TRUE(second.is_ok());
+    ASSERT_TRUE(*second);
+    EXPECT_FALSE(resolver.NeedsInterruptParent());
+    EXPECT_EQ(resolver.num_entries(), 1u);
+    auto cfg = resolver.GetIrqConfig(0);
+    EXPECT_EQ(cfg.irq, kExpectedIrq);
+    EXPECT_EQ(cfg.flags, kExpectedFlags);
+  }
 }
 
 }  // namespace
