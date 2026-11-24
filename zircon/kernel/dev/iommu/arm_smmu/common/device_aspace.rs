@@ -352,7 +352,6 @@ impl DeviceAspace {
         let alloc = MappingAllocation::new(alloc);
         let root_tt_page = self.root_tt_page.expect("root_tt_page must be valid during map");
         let alloc_base = alloc.base();
-        let alloc_size = alloc.size();
         let page_total = (size >> PAGE_SHIFT) as u32;
 
         let populate_res: Result<(), Status> = (|| {
@@ -397,7 +396,7 @@ impl DeviceAspace {
 
         // We're done and success is now guaranteed. Finish the operation, flushing
         // the pages for any levels which still have dirty entries from CPU cache to
-        // physical memory, and invalidating the TLBs for our region in the process.
+        // physical memory.
         //
         // SAFETY: `self.tt_helper` was initialized above and all table pages referenced by it are
         // live 4 KiB translation table pages owned by `self`.
@@ -409,7 +408,20 @@ impl DeviceAspace {
                 &mut self.page_cache,
             );
         }
-        tlb_inval_op.invalidate(alloc_base, alloc_size);
+
+        // Deliberately no TLB or walk-cache invalidation here (`tlb_inval_op` is only used on the
+        // `populate_res` rollback path above):
+        // - Every descriptor written by `map` transitions strictly from invalid (`0`) to valid
+        //   inside a freshly reserved IOVA region, using zero-initialized table pages from
+        //   `self.page_cache`, and `finish_operation` has cleaned all dirty cache lines (ending
+        //   with `dsb sy`).
+        // - Neither SMMUv2 (IHI 0062D.c section 5.4.1) nor SMMUv3 (IHI 0070H.a section 3.21.1)
+        //   permits caching invalid/faulting translation table or walk-cache entries ("the TLBs
+        //   must not hold entries that directly cause Translation faults, Address Size faults, or
+        //   Access Flag faults").
+        // - Prior mappings at any overlapping IOVA or reclaimed table page were already cleared,
+        //   cache-cleaned, and non-leaf TLB-invalidated in `DeviceAspace::unmap` before the IOVA
+        //   region was returned to `avail_regions` or any table page was returned to `page_cache`.
         Ok(alloc)
     }
 

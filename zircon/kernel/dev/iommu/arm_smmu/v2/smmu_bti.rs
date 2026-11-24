@@ -490,9 +490,9 @@ impl SmmuV2Bti {
                     .aspace_mut()
                     .as_mut()
                     .expect("translation BTI must have aspace");
-                // Our `DeviceAspace` updates our page tables, flushes the updates out of the CPU
-                // data cache, and invalidates the TLBs. Take ownership of our new mapping and pass
-                // it along to the PMT we are about to create.
+                // Our `DeviceAspace` updates our page tables and flushes the updates out of the
+                // CPU data cache. Take ownership of our new mapping and pass it along to the PMT
+                // we are about to create.
                 Some(aspace.map(&pinned_vmo, perms, &mut inv, None)?)
             } else {
                 None

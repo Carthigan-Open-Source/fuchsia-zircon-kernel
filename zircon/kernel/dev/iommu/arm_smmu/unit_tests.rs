@@ -1230,9 +1230,7 @@ pub fn test_device_aspace_map_and_unmap() -> bool {
         };
         check_eq!(alloc.base(), aspace_start);
         check_eq!(alloc.size(), 6 * PAGE_SIZE);
-        check_eq!(inval.count, 1);
-        check_eq!(inval.last_base, alloc.base());
-        check_eq!(inval.last_size, alloc.size());
+        check_eq!(inval.count, 0);
 
         let expected = [
             ExpectedRegion { vaddr: alloc.base(), paddr: segments[0].0, len: segments[0].1, perms },
@@ -1252,7 +1250,7 @@ pub fn test_device_aspace_map_and_unmap() -> bool {
         check!(verify_allocated_regions(&aspace, &expected));
 
         aspace.unmap(alloc, &mut inval);
-        check_eq!(inval.count, 2);
+        check_eq!(inval.count, 1);
         check_eq!(inval.last_base, aspace_start);
         check_eq!(inval.last_size, 6 * PAGE_SIZE);
         check!(verify_allocated_regions(&aspace, &[]));
