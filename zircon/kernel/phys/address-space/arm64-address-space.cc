@@ -8,27 +8,15 @@
 #include <lib/arch/arm64/system.h>
 #include <lib/arch/cache.h>
 #include <lib/arch/paging.h>
-#include <lib/boot-options/boot-options.h>
-#include <lib/memalloc/pool.h>
-#include <lib/memalloc/range.h>
-#include <lib/zbi-format/zbi.h>
 
 #include <cstdint>
 
-#include <ktl/byte.h>
-#include <ktl/optional.h>
 #include <ktl/type_traits.h>
 #include <phys/address-space/address-space.h>
-#include <phys/allocation/allocation.h>
 
 #include <ktl/enforce.h>
 
 namespace {
-
-constexpr arch::ArmMairNormalAttribute kNormalMemoryUncached{
-    .inner = arch::ArmCacheabilityAttribute::kNonCacheable,
-    .outer = arch::ArmCacheabilityAttribute::kNonCacheable,
-};
 
 // Set the Intermediate Physical address Size (IPS) or Physical address Size (PS)
 // value of the ArmTcrElX register.
@@ -144,25 +132,4 @@ void AddressSpace::ArchInstall() const {
     default:
       ZX_PANIC("Unsupported ARM64 exception level: %u", static_cast<uint8_t>(current_el));
   }
-}
-
-void ArchSetUpAddressSpace(AddressSpace& aspace) {
-  if (BootOptions::Get() && !BootOptions::Get()->arm64_phys_mmu) {
-    return;
-  }
-
-  // The following four attributes and indices must be kept in sync with those
-  // used in the kernel proper
-  //
-  // LINT.IfChange
-  auto mair = arch::ArmMemoryAttrIndirectionRegister::Get()
-                  .FromValue(0)
-                  .SetAttribute(0, arch::ArmDeviceMemory::kNonGatheringNonReorderingNoEarlyAck)
-                  .SetAttribute(1, ArchMmioMemoryType())
-                  .SetAttribute(2, kArchNormalMemoryType)
-                  .SetAttribute(3, kNormalMemoryUncached);
-  // LINT.ThenChange(/zircon/kernel/arch/arm64/include/arch/arm64/mmu.h)
-  aspace.Init(mair);
-  aspace.SetUpIdentityMappings();
-  aspace.Install();
 }

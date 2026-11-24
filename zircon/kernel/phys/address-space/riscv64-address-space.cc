@@ -6,18 +6,8 @@
 
 #include <lib/arch/cache.h>
 #include <lib/arch/riscv64/paging-traits.h>
-#include <lib/boot-options/boot-options.h>
 
 #include <phys/address-space/address-space.h>
-
-void ArchSetUpAddressSpace(AddressSpace& aspace) {
-  if (BootOptions::Get() && !BootOptions::Get()->riscv64_phys_mmu) {
-    return;
-  }
-  aspace.Init();
-  aspace.SetUpIdentityMappings();
-  aspace.Install();
-}
 
 void AddressSpace::ArchInstall() const {
   arch::RiscvSatp::Get()

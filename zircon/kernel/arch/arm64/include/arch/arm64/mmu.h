@@ -221,7 +221,7 @@
 #define MMU_MAIR_ATTR3                  MMU_MAIR_ATTR(3, 0x44)
 #define MMU_PTE_ATTR_NORMAL_UNCACHED    MMU_PTE_ATTR_ATTR_INDEX(3)
 
-// LINT.ThenChange(/zircon/kernel/phys/address-space/arm64-address-space.cc)
+// LINT.ThenChange(/zircon/kernel/phys/memory/arm64-identity-map.cc)
 
 #define MMU_MAIR_ATTR4                  (0)
 #define MMU_MAIR_ATTR5                  (0)

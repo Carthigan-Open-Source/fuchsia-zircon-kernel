@@ -65,12 +65,6 @@ class AddressSpace;
 // registered as any instance that calls AddressSpace::Install().
 extern AddressSpace* gAddressSpace;
 
-// Perform architecture-specific address space set-up.  This assumes that only
-// the boot conditions hold and is expected to be called before "normal work"
-// can proceed.  The AddressSpace object will be used as gAddressSpace and must
-// not go out of scope.  It's usually on the stack of PhysMain.
-void ArchSetUpAddressSpace(AddressSpace& aspace);
-
 // A representation of a virtual address space.
 //
 // This definition relies on two architecture-specific types being defined
@@ -123,6 +117,8 @@ class AddressSpace {
 
   static_assert(LowerPaging::kPageSize == UpperPaging::kPageSize);
   static constexpr size_t kPageSize = LowerPaging::kPageSize;
+
+  static size_t PageSize() { return kPageSize; }
 
   static constexpr uint64_t kLowerVirtualAddressRangeEnd =
       *LowerPaging::kLowerVirtualAddressRangeEnd;
@@ -209,13 +205,6 @@ class AddressSpace {
     return Map(addr, size, addr, settings);
   }
 
-  // Identity maps in all RAM as RWX, as well as the global UART's registers
-  // (assuming that they fit within a single page).
-  void SetUpIdentityMappings() {
-    IdentityMapRam();
-    IdentityMapUart();
-  }
-
   // Configures the hardware to install the address space (in an
   // architecture-specific fashion) and registers this instance as
   // gAddressSpace.
@@ -245,8 +234,6 @@ class AddressSpace {
 
  private:
   void AllocateRootPageTables();
-  void IdentityMapRam();
-  void IdentityMapUart();
 
   // The architecture-specific subroutine of Install().
   //

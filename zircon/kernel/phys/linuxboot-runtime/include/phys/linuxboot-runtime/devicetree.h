@@ -256,6 +256,8 @@ class BootShimHelper {
 
   Shim& shim() { return shim_; }
 
+  AddressSpace* aspace() { return maybe_aspace_.Get(); }
+
   // The `zbi.boot` property value read from `legacy_boot_properties()` (or
   // empty if unset). Shims may call `set_zbi_boot()` before `Boot()` to
   // override where `GetDevicetreeBootZbi()` locates the boot ZBI.

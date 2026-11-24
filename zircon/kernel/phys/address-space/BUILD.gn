@@ -52,15 +52,9 @@ if (toolchain_environment == "kernel.phys") {
 
     deps = [
       "../allocation",
-      "../output",
-      "../runtime",
       "//sdk/lib/fit",
-      "//src/lib/zbitl",
       "//zircon/kernel/lib/arch",
-      "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/phys/lib/memalloc",
-      "//zircon/system/ulib/fbl",
-      "//zircon/system/ulib/uart",
     ]
   }
 }

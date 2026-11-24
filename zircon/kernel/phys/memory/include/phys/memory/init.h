@@ -25,19 +25,20 @@ class AddressSpace;
 // - and consumed - as well for safe iteration if caches were left disabled on
 // boot. If caches were left disabled, they are re-enabled in this routine.
 //
-// Further, if an address space object is provided, it will be used to install
-// an identity-mapped virtual address space via ArchSetUpAddressSpace().
+// Further, if an address space object is provided (and MMU use is not disabled
+// via boot options), it will be used to install an identity-mapped virtual
+// address space.
 void InitMemory(const void* bootloader_data, ktl::optional<EarlyBootZbi> zbi,
                 AddressSpace* aspace = nullptr);
 
 // Performs the protocol-agnostic core of physical memory and address space
 // bring-up from discovered memory and special ranges:
-// * Page-aligns `special_ranges` in place to `AddressSpace::kPageSize`;
+// * Page-aligns `special_ranges` in place to `AddressSpace::PageSize()`;
 // * Initializes `Allocation::GetPool()` (with early-boot cache synchronization
-//   when `aspace` is provided), applies `kernel.memory-limit-mb`, and logs the
-//   resulting memory ranges;
-// * When `aspace` is non-null, sets up the identity-mapped address space via
-//   `ArchSetUpAddressSpace()`.
+//   when `aspace` will be installed), applies `kernel.memory-limit-mb`, and
+//   logs the resulting memory ranges;
+// * When `aspace` is non-null (and MMU use is not disabled via boot options),
+//   sets up the identity-mapped address space.
 void InitMemoryFromRanges(ktl::span<memalloc::Range> ranges,
                           ktl::span<memalloc::Range> special_ranges,
                           AddressSpace* aspace = nullptr);

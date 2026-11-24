@@ -20,25 +20,48 @@
 #include <phys/runtime/early-boot.h>
 #include <phys/runtime/main.h>
 
+#include "identity-map.h"
+
 #include <ktl/enforce.h>
+
+namespace {
+
+bool EnableMmu(const BootOptions& boot_options) {
+#if defined(__aarch64__)
+  return boot_options.arm64_phys_mmu;
+#elif defined(__riscv)
+  return boot_options.riscv64_phys_mmu;
+#elif defined(__x86_64__)
+  // x86-64 always has the MMU enabled.
+  return true;
+#else
+#error "unsupported machine"
+#endif
+}
+
+}  // namespace
 
 void InitMemoryFromRanges(ktl::span<memalloc::Range> ranges,
                           ktl::span<memalloc::Range> special_ranges, AddressSpace* aspace) {
+  const bool enable_mmu = aspace && (!BootOptions::Get() || EnableMmu(*BootOptions::Get()));
+
   // We page-align the special ranges (rounding down start addresses and
   // rounding up sizes) since these ranges in practice are handed off to the
   // kernel as page-aligned VMOs. Aligning them here avoids unintended
   // inclusions in tail and arena selection complications (which also deals in
   // whole pages).
+  const size_t page_size = AddressSpace::PageSize();
   for (memalloc::Range& range : special_ranges) {
-    range = range.AlignTo(AddressSpace::kPageSize);
+    range = range.AlignTo(page_size);
   }
 
   // If the data cache is disabled, its re-enabling will occur within
-  // ArchSetUpAddressSpace(), which is gated on providing a non-null
-  // AddressSpace. In the case where we intend to re-enable it, we must ensure
-  // the coherence of allocations made now with the re-enabled state.
+  // ArchSetUpIdentityMap(), which is gated on providing a non-null
+  // AddressSpace (with MMU enabled). In the case where we intend to re-enable
+  // it, we must ensure the coherence of allocations made now with the
+  // re-enabled state.
   memalloc::Pool::AccessCallback early_access;
-  if (aspace) {
+  if (enable_mmu) {
     early_access = [](uint64_t addr, uint64_t size) {
       ArchEarlyBootSyncAllocation(reinterpret_cast<uintptr_t>(addr), static_cast<size_t>(size));
     };
@@ -57,8 +80,8 @@ void InitMemoryFromRanges(ktl::span<memalloc::Range> ranges,
   }
 
   // Set up our own address space.
-  if (aspace) {
-    ArchSetUpAddressSpace(*aspace);
+  if (enable_mmu) {
+    ArchSetUpIdentityMap(*aspace);
 
     // Data cache is now re-enabled and all allocation access should be kosher
     // again.

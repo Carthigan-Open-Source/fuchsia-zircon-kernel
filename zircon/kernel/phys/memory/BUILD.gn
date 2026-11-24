@@ -5,6 +5,7 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/cpp/library_headers.gni")
+import("//build/zircon/zircon_cpu.gni")
 
 library_headers("headers") {
   headers = [ "phys/memory/init.h" ]
@@ -23,14 +24,23 @@ library_headers("headers") {
 source_set("memory") {
   public_deps = [ ":headers" ]
 
-  sources = [ "init.cc" ]
+  sources = [
+    "${zircon_cpu}-identity-map.cc",
+    "identity-map.cc",
+    "identity-map.h",
+    "init.cc",
+  ]
   deps = [
+    "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/phys/address-space",
     "//zircon/kernel/phys/allocation",
     "//zircon/kernel/phys/lib/memalloc",
+    "//zircon/kernel/phys/output",
     "//zircon/kernel/phys/runtime",
+    "//zircon/system/ulib/hwreg",
+    "//zircon/system/ulib/uart",
   ]
 }
