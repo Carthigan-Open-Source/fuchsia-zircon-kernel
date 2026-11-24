@@ -73,19 +73,12 @@ class GichState {
 
   bool Pending() { return interrupt_tracker_.Pending(); }
   bool Pop(uint32_t* vector) { return interrupt_tracker_.Pop(vector); }
-  zx::result<> Track(uint32_t vector) { return interrupt_tracker_.Track(vector); }
   zx::result<> Interrupt(uint32_t vector) { return interrupt_tracker_.Interrupt(vector); }
   void Cancel() { interrupt_tracker_.Cancel(); }
-  zx::result<> Wait(zx_time_t deadline) { return interrupt_tracker_.Wait(deadline); }
 
-  bool IsUsingListRegister() { return !lr_tracker_.Scan(0, kNumInterrupts, false); }
+  bool IsUsingListRegister() const { return !lr_tracker_.Scan(0, kNumInterrupts, false); }
   bool InListRegister(uint32_t vector) { return lr_tracker_.GetOne(vector); }
   void TrackAllListRegisters(IchState* ich_state);
-
-  template <uint32_t Vector>
-  void Track() {
-    interrupt_tracker_.Track<Vector>();
-  }
 
  private:
   // Tracks pending interrupts.
@@ -94,6 +87,14 @@ class GichState {
   // Tracks interrupts in list registers.
   bitmap::RawBitmapGeneric<bitmap::FixedStorage<kNumInterrupts>> lr_tracker_;
 };
+
+// TODO(https://fxbug.dev/572853263): Remove this FFI shim once GichState and vcpu.cc are ported
+// to Rust.
+extern "C" {
+
+bool cpp_gich_state_is_using_list_register(const GichState* gich_state);
+
+}  // extern "C"
 
 // A guard-like object that loads a GICH within a given scope.
 class AutoGich {

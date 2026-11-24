@@ -4,6 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#[cfg(target_arch = "aarch64")]
+use crate::arch_rs::arm64::ArmArchVmAspace;
 use crate::kernel::types::PAddr;
 use crate::vm::page::{VmPage, VmPageDoublyLinkedList};
 use arch_vm_aspace_bindings as bindings;
@@ -681,5 +683,51 @@ impl ArchVmAspace {
                 (mmu_pages.get_unchecked_mut() as *mut VmPageDoublyLinkedList).cast(),
             );
         }
+    }
+
+    /// Returns a shared reference to the underlying [`ArmArchVmAspace`].
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    pub fn arm_aspace(&self) -> &ArmArchVmAspace {
+        zr::static_assert!(core::mem::size_of::<usize>() == core::mem::size_of::<*const ()>());
+        zr::static_assert!(
+            core::mem::size_of::<ArchVmAspace>()
+                >= core::mem::size_of::<usize>() + core::mem::size_of::<ArmArchVmAspace>()
+        );
+        zr::static_assert!(
+            core::mem::align_of::<ArchVmAspace>() >= core::mem::align_of::<ArmArchVmAspace>()
+        );
+        zr::static_assert!(
+            core::mem::align_of::<ArmArchVmAspace>() <= core::mem::size_of::<usize>()
+        );
+        // SAFETY: `self.opaque` is a `zr::Opaque<bindings::ArchVmAspace>` (`UnsafeCell`), so
+        // `self.opaque.get()` carries provenance over the entire `ArchVmAspace` allocation.
+        // `core::mem::size_of::<usize>()` (`== size_of::<*const ()>()`) fits in `isize`, and the
+        // preceding `zr::static_assert!`s guarantee adding `core::mem::size_of::<usize>()` bytes
+        // stays within that single live `ArchVmAspace` allocation. Under the Itanium C++ ABI, the
+        // primary base class `ArchVmAspaceInterface`'s vptr sits at offset 0; `aspace.h` verifies
+        // `sizeof(ArchVmAspaceInterface) == sizeof(void*)` and `sizeof(ArmArchVmAspace) ==
+        // sizeof(void*) + sizeof(ArmAspaceState)` with compatible alignment so `rust_aspace_` sits
+        // immediately after the vptr at offset `size_of::<usize>()`, and `mmu.rs` asserts
+        // `ArmArchVmAspace` matches `ArmAspaceState`.
+        let ptr = unsafe {
+            self.opaque
+                .get()
+                .cast::<u8>()
+                .add(core::mem::size_of::<usize>())
+                .cast::<ArmArchVmAspace>()
+        };
+        // SAFETY: `ptr` is non-null, properly aligned for `ArmArchVmAspace` (per the preceding
+        // `align_of::<ArchVmAspace>() >= align_of::<ArmArchVmAspace>()` and
+        // `align_of::<ArmArchVmAspace>() <= size_of::<usize>()` `static_assert!`s), valid for
+        // reads of `size_of::<ArmArchVmAspace>()` bytes (per the preceding
+        // `size_of::<ArchVmAspace>() >= size_of::<usize>() + size_of::<ArmArchVmAspace>()`
+        // `static_assert!`), and has valid provenance over `rust_aspace_` derived from
+        // `self.opaque`'s `UnsafeCell`. Every live `ArchVmAspace` initializes `ArmArchVmAspace` in
+        // place via `ArmArchVmAspace`'s C++ constructors (`rust_arm64_aspace_construct` /
+        // `rust_arm64_aspace_construct_flags`, including via `cpp_arch_vm_aspace_construct` and
+        // `VmAspace::kernel_aspace()`) before `&self` exists, keeps it live and unmoved until
+        // destruction, and uses interior mutability for all mutable state.
+        unsafe { &*ptr }
     }
 }

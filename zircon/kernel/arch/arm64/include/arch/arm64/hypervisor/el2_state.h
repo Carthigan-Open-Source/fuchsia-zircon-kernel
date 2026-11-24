@@ -20,19 +20,13 @@
 #define BIT_64(bit)         (0x1 << bit)
 #endif
 
-#define SCTLR_ELX_M         BIT_32(0)
-#define SCTLR_ELX_A         BIT_32(1)
-#define SCTLR_ELX_C         BIT_32(2)
-#define SCTLR_ELX_SA        BIT_32(3)
-#define SCTLR_ELX_I         BIT_32(12)
-
 #define SCTLR_EL1_RES1      0x00500800
 #define SCTLR_EL2_RES1      0x30c50830
 
 #define FS_Q0               0
 #define FS_Q(num)           (FS_Q0 + ((num) * 16))
 #define FS_NUM_REGS         32
-#define FS_FPSR             FS_Q(FS_NUM_REGS)
+#define FS_FPSR             (FS_Q0 + (FS_NUM_REGS * 16))
 #define FS_FPCR             (FS_FPSR + 8)
 
 #define SS_SP_EL0           0
@@ -107,7 +101,6 @@
 
 #ifndef __ASSEMBLER__
 
-#include <bits.h>
 #include <lib/page/size.h>
 #include <zircon/types.h>
 
@@ -170,12 +163,6 @@ struct GuestState {
   uint64_t far_el2;
   uint64_t hpfar_el2;
   uint64_t vmpidr_el2;
-
-  // Get the guest's exception level (EL).
-  //
-  // We only expect guests to be running in EL0 or EL1, though the
-  // status bits support up to EL2.
-  uint32_t el() const { return static_cast<uint32_t>(BITS_SHIFT(system_state.spsr_el2, 3, 2)); }
 };
 
 struct HostState {

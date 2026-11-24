@@ -386,7 +386,7 @@ FUNCTION(arm64_el2_enter)
     host_system_state str, HS_SYSTEM_STATE
 
     // Enable floating-point, SVE, and SME traps (E2H=1: FPEN = 0b00, ZEN = 0b00, SMEN = 0b00).
-    // SVE and SME are not exposed to guests (see ID_AA64PFR0_EL1 / ID_AA64PFR1_EL1 in vmexit.cc),
+    // SVE and SME are not exposed to guests (see ID_AA64PFR0_EL1 / ID_AA64PFR1_EL1 in vmexit.rs),
     // so trapping them prevents guests from accessing host P0-P15, FFR, or SME state.
     msr cptr_el2, xzr
     isb

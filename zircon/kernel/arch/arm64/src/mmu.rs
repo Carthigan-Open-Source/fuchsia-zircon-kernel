@@ -11,8 +11,8 @@
 
 use super::asid_allocator::{asid_alloc, asid_allocator_init, asid_free};
 use super::cache::{
-    InvalidateInstructionCacheRange, arch_clean_cache_range, arm64_clean_cache_range_pou,
-    invalidate_global_instruction_cache,
+    InvalidateInstructionCacheRange, arch_clean_cache_range, arch_clean_invalidate_cache_range,
+    arm64_clean_cache_range_pou, invalidate_global_instruction_cache,
 };
 use super::vm::is_kernel_address;
 use crate::counters;
@@ -91,6 +91,9 @@ const MMU_GUEST_PAGE_SIZE_SHIFT: u32 = bindings::MMU_GUEST_PAGE_SIZE_SHIFT;
 zr::static_assert!(MMU_KERNEL_PAGE_SIZE_SHIFT == page::SHIFT as u32);
 zr::static_assert!(MMU_USER_PAGE_SIZE_SHIFT == page::SHIFT as u32);
 zr::static_assert!(MMU_GUEST_PAGE_SIZE_SHIFT == page::SHIFT as u32);
+zr::static_assert!(MMU_GUEST_PAGE_SIZE_SHIFT > 3);
+zr::static_assert!(page::TABLE_LEVEL_SHIFT > 0);
+zr::static_assert!(page::TABLE_LEVEL_SHIFT as u32 == MMU_GUEST_PAGE_SIZE_SHIFT - 3);
 
 const MMU_PTE_DESCRIPTOR_BLOCK_MAX_SHIFT: u32 = bindings::MMU_PTE_DESCRIPTOR_BLOCK_MAX_SHIFT;
 
@@ -681,21 +684,28 @@ const fn arm_aspace_type_name(aspace_type: ArmAspaceType) -> &'static str {
     }
 }
 
+/// Returns `Some(physmap_va)` if the given physical page address is mapped in the kernel
+/// physmap. Non-RAM physical pages (such as reserved firmware runtime regions)
+/// are excluded from the physmap even when they fall below `gPhysmapSize`.
+///
+/// # Safety-usable invariant
+///
+/// For a `page::SIZE`-aligned `pa`, `Some(va)` guarantees that `[va, va + page::SIZE)` is a
+/// valid, permanently mapped virtual address range in the kernel physmap.
+fn physmap_mapped_va(pa: u64) -> Option<usize> {
+    if !is_physmap_phys_addr(PAddr(pa as usize)) {
+        return None;
+    }
+    let va = paddr_to_physmap(PAddr(pa as usize));
+    let mut unused = PAddr(0);
+    arm64_mmu_translate(va, &mut unused, /*user=*/ false, /*write=*/ false).is_ok().then_some(va.0)
+}
+
 /// Returns true if the given physical page address is mapped in the kernel
 /// physmap. Non-RAM physical pages (such as reserved firmware runtime regions)
 /// are excluded from the physmap even when they fall below gPhysmapSize.
 fn is_physmap_page_mapped(pa: u64) -> bool {
-    if !is_physmap_phys_addr(PAddr(pa as usize)) {
-        return false;
-    }
-    let mut unused = PAddr(0);
-    arm64_mmu_translate(
-        paddr_to_physmap(PAddr(pa as usize)),
-        &mut unused,
-        /*user=*/ false,
-        /*write=*/ false,
-    )
-    .is_ok()
+    physmap_mapped_va(pa).is_some()
 }
 
 /// Maximum number of TLB entries we will queue before switching to ASID invalidation.
@@ -955,7 +965,7 @@ struct AspaceLockedState {
 #[ksync::guarded]
 #[pin_data(PinnedDrop)]
 #[repr(C)]
-pub(super) struct ArmArchVmAspace {
+pub struct ArmArchVmAspace {
     /// Canary magic (`"VAAS"`) validated on entry to address space operations.
     canary: fbl::Canary<{ fbl::magic(b"VAAS") }>,
 
@@ -1080,6 +1090,164 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         // guarantees `count` aligned, valid PTEs live for the borrow lifetime of `&self` under
         // `self.aspace.lock`.
         unsafe { core::slice::from_raw_parts(page_table, count) }
+    }
+
+    /// Walk the guest page table range `[vaddr_rel_in, vaddr_rel_in + size)` at `index_shift`,
+    /// performing a clean+invalidate on normal-memory pages.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    /// - `self.aspace` is an initialized `ArmAspaceType::kGuest` address space
+    ///   (`page_size_shift == MMU_GUEST_PAGE_SIZE_SHIFT`,
+    ///   `3 < page_size_shift < usize::BITS - 1`, and
+    ///   `page::TABLE_LEVEL_SHIFT as u32 == page_size_shift - 3`).
+    /// - `page_table` points to a valid stage-2 translation table owned under `self.aspace.lock`
+    ///   at `index_shift`, where `page_size_shift <= index_shift`,
+    ///   `index_shift + (page::TABLE_LEVEL_SHIFT as u32) < usize::BITS`, and
+    ///   `(index_shift - page_size_shift).is_multiple_of(page::TABLE_LEVEL_SHIFT as u32)`.
+    /// - `vaddr_rel_in` and `size` are `page::SIZE`-aligned and
+    ///   `vaddr_rel_in + size <= (1usize << (index_shift + (page::TABLE_LEVEL_SHIFT as u32)))`.
+    /// - `*check_limit > 0`.
+    ///
+    /// Safety postconditions (upheld when the caller satisfies all preconditions above):
+    /// - Returns the guest IPA byte span `cleaned` processed before completion or early yield on
+    ///   `self.aspace.lock` contention when `*check_limit` reaches zero, satisfying
+    ///   `cleaned <= size`, `cleaned > 0` when `size > 0`, and `page::is_page_rounded(cleaned)`.
+    unsafe fn clean_invalidate_cache(
+        &self,
+        check_limit: &mut usize,
+        vaddr_rel_in: usize,
+        mut size: usize,
+        index_shift: u32,
+        page_size_shift: u32,
+        page_table: *const Pte,
+    ) -> usize {
+        // TODO(https://fxbug.dev/572853263): Make this understand concatenated page tables.
+        // SAFETY: The caller guarantees `self.aspace` is initialized with
+        // `page_size_shift == MMU_GUEST_PAGE_SIZE_SHIFT` (`3 <= page_size_shift < usize::BITS - 1`)
+        // and `page_table` is a valid stage-2 page table allocation owned under `self.aspace.lock`.
+        let table = unsafe { self.page_table_slice(page_table, page_size_shift) };
+        let terminal_desc = if index_shift > page_size_shift {
+            MMU_PTE_L012_DESCRIPTOR_BLOCK
+        } else {
+            MMU_PTE_L3_DESCRIPTOR_PAGE
+        };
+        let block_size = 1usize << index_shift;
+        let block_mask = block_size - 1;
+        let adjust_shift = page::TABLE_LEVEL_SHIFT as u32;
+        let mut vaddr_rel = vaddr_rel_in;
+        let mut cleaned_size = 0usize;
+
+        while size > 0 && *check_limit > 0 {
+            let vaddr_rem = vaddr_rel & block_mask;
+            let index = (vaddr_rel >> index_shift) & (table.len() - 1);
+            let mut chunk_size = core::cmp::min(size, block_size - vaddr_rem);
+
+            // `Ordering::Relaxed` is sufficient because `self.aspace.lock` serializes all
+            // structural page table updates; the lock-free `mark_accessed` path only sets
+            // access-flag bits, which this walk ignores.
+            let pte = load_pte(&table[index], Ordering::Relaxed);
+            let desc = pte & MMU_PTE_DESCRIPTOR_MASK;
+            let paddr = pte & MMU_PTE_OUTPUT_ADDR_MASK;
+            if desc == terminal_desc {
+                // Only flush pages that are mapped as normal memory and thus cacheable.
+                let attr = pte & MMU_S2_PTE_ATTR_ATTR_INDEX_MASK;
+                let base_pa = paddr + (vaddr_rem as u64);
+                if attr == MMU_S2_PTE_ATTR_NORMAL_MEMORY {
+                    if LOCAL_TRACE != 0 && is_physmap_phys_addr(PAddr(base_pa as usize)) {
+                        ltracef!(
+                            "vaddr {:#x}, size {:#x}, pte {:#x}\n",
+                            paddr_to_physmap(PAddr(base_pa as usize)).0,
+                            chunk_size,
+                            pte
+                        );
+                    }
+                    let flush_run = |run: Option<(usize, usize)>| {
+                        if let Some((start_va, len)) = run {
+                            // SAFETY: `paddr` is masked by `MMU_PTE_OUTPUT_ADDR_MASK` (low 12 bits
+                            // zero, matching `page::SIZE`), `vaddr_rem` is `page::SIZE`-aligned
+                            // (since `vaddr_rel` starts `page::SIZE`-aligned per
+                            // `clean_invalidate_cache`'s `# Safety` precondition and advances by
+                            // `page::SIZE`-aligned `chunk_size`), and `offset` steps by
+                            // `page::SIZE`, so every `page_pa` is `page::SIZE`-aligned. Each run
+                            // is started from `Some(page_va) = physmap_mapped_va(page_pa)` and only
+                            // extended when `*start_va + *len == page_va`, so by
+                            // `physmap_mapped_va`'s `# Safety-usable invariant` and this contiguity
+                            // invariant, `[start_va, start_va + len)` is a valid mapped virtual
+                            // address range in the kernel physmap.
+                            unsafe {
+                                arch_clean_invalidate_cache_range(start_va, len);
+                            }
+                        }
+                    };
+                    let mut run: Option<(usize, usize)> = None;
+                    let mut processed = 0usize;
+                    for offset in (0..chunk_size).step_by(page::SIZE) {
+                        let page_pa = base_pa + (offset as u64);
+                        if let Some(page_va) = physmap_mapped_va(page_pa) {
+                            match &mut run {
+                                Some((start_va, len)) if *start_va + *len == page_va => {
+                                    *len += page::SIZE;
+                                }
+                                _ => flush_run(run.replace((page_va, page::SIZE))),
+                            }
+                        } else {
+                            flush_run(run.take());
+                        }
+                        processed += page::SIZE;
+                        *check_limit -= 1;
+                        if *check_limit == 0 {
+                            flush_run(run.take());
+                            if self.aspace.lock.raw_mutex().is_contested() {
+                                core::hint::cold_path();
+                                chunk_size = processed;
+                                break;
+                            }
+                            *check_limit = HARVEST_ENTRIES_BETWEEN_UNLOCKS;
+                        }
+                    }
+                    flush_run(run);
+                } else {
+                    ltracef!(
+                        "skipping flushing paddr {:#x} due to being uncached, pte {:#x}\n",
+                        base_pa,
+                        pte
+                    );
+                    *check_limit -= 1;
+                    if *check_limit == 0 && !self.aspace.lock.raw_mutex().is_contested() {
+                        *check_limit = HARVEST_ENTRIES_BETWEEN_UNLOCKS;
+                    }
+                }
+            } else if index_shift > page_size_shift && desc == MMU_PTE_L012_DESCRIPTOR_TABLE {
+                let next_page_table = paddr_to_pte_ptr(paddr);
+                // SAFETY: Under `self.aspace.lock`, a valid `MMU_PTE_L012_DESCRIPTOR_TABLE` entry
+                // at `index_shift > page_size_shift` points to a physmap-mapped PMM child stage-2
+                // page table at `index_shift - adjust_shift >= page_size_shift` whose alignment is
+                // preserved mod `adjust_shift`, `vaddr_rem` and `chunk_size` are `page::SIZE`-
+                // aligned within `1 << index_shift`, and `*check_limit > 0`.
+                chunk_size = unsafe {
+                    self.clean_invalidate_cache(
+                        check_limit,
+                        vaddr_rem,
+                        chunk_size,
+                        index_shift - adjust_shift,
+                        page_size_shift,
+                        next_page_table,
+                    )
+                };
+            } else {
+                *check_limit -= 1;
+                if *check_limit == 0 && !self.aspace.lock.raw_mutex().is_contested() {
+                    *check_limit = HARVEST_ENTRIES_BETWEEN_UNLOCKS;
+                }
+            }
+
+            vaddr_rel += chunk_size;
+            size -= chunk_size;
+            cleaned_size += chunk_size;
+        }
+        cleaned_size
     }
 
     /// # Safety
@@ -3821,6 +3989,79 @@ impl ArmArchVmAspace {
                 }
                 set_page_num_mappings(page, num_mappings);
             }
+        }
+    }
+
+    /// Walks the guest stage-2 page tables under [`Self::lock`], cleaning and invalidating data
+    /// caches to PoC for all normal-memory mappings in the kernel physmap.
+    ///
+    /// Periodically yields [`Self::lock`] at [`HARVEST_ENTRIES_BETWEEN_UNLOCKS`] boundaries when
+    /// the lock is contested so sibling VCPUs are not stalled.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is not an initialized `ArmAspaceType::kGuest` address space.
+    pub fn clean_invalidate_guest_cache(&self) {
+        self.canary.assert();
+        assert!(self.aspace_type == ArmAspaceType::kGuest);
+
+        let top_size_shift = self.top_size_shift.load(Ordering::Relaxed);
+        let top_index_shift = self.top_index_shift.load(Ordering::Relaxed);
+        let page_size_shift = self.page_size_shift.load(Ordering::Relaxed);
+        assert!(
+            page_size_shift == MMU_GUEST_PAGE_SIZE_SHIFT
+                && top_index_shift >= page_size_shift
+                && (top_index_shift - page_size_shift)
+                    .is_multiple_of(page::TABLE_LEVEL_SHIFT as u32)
+                && top_index_shift + (page::TABLE_LEVEL_SHIFT as u32) < usize::BITS
+                && top_size_shift >= top_index_shift
+                && top_size_shift < usize::BITS
+                && (top_size_shift - top_index_shift) <= page::TABLE_LEVEL_SHIFT as u32
+        );
+
+        let mut current_vaddr_rel = 0usize;
+        let mut remaining_size = 1usize << top_size_shift;
+
+        while remaining_size != 0 {
+            lock!(let guard = self.lock_lock());
+            let tt_virt = self.tt_virt.load(Ordering::Relaxed);
+            assert!(!tt_virt.is_null());
+            let mut check_limit = HARVEST_ENTRIES_BETWEEN_UNLOCKS;
+            let locked = LockedAspace::new(self, &guard);
+            // SAFETY: `self` is an initialized `ArmAspaceType::kGuest` address space with
+            // `tt_virt` non-null and owned under `guard` (`self.lock`). Together with the
+            // module-level `zr::static_assert!`s
+            // (`MMU_GUEST_PAGE_SIZE_SHIFT == page::SHIFT as u32`,
+            // `MMU_GUEST_PAGE_SIZE_SHIFT > 3`, `page::TABLE_LEVEL_SHIFT > 0`, and
+            // `page::TABLE_LEVEL_SHIFT as u32 == MMU_GUEST_PAGE_SIZE_SHIFT - 3`), the `assert!`
+            // above guarantees `page_size_shift == MMU_GUEST_PAGE_SIZE_SHIFT`,
+            // `3 < page_size_shift < usize::BITS - 1`,
+            // `page::TABLE_LEVEL_SHIFT as u32 == page_size_shift - 3`, and valid level-aligned
+            // `top_index_shift` (`top_index_shift >= page_size_shift` and
+            // `top_index_shift + (page::TABLE_LEVEL_SHIFT as u32) < usize::BITS`).
+            // `current_vaddr_rel` and `remaining_size` start at `0` and `1usize << top_size_shift`
+            // (both `page::SIZE`-aligned since `top_size_shift >= page::SHIFT as u32`), stay
+            // `page::SIZE`-aligned and `<= 1usize << top_size_shift` inductively per
+            // `clean_invalidate_cache`'s `# Safety` postconditions (`cleaned <= remaining_size`,
+            // `cleaned > 0`, and `page::is_page_rounded(cleaned)`), satisfy `remaining_size > 0`
+            // (loop guard), and satisfy `current_vaddr_rel + remaining_size ==
+            // 1usize << top_size_shift <= (1usize <<
+            // (top_index_shift + (page::TABLE_LEVEL_SHIFT as u32)))`. Finally, `check_limit ==
+            // HARVEST_ENTRIES_BETWEEN_UNLOCKS > 0`.
+            let cleaned = unsafe {
+                locked.clean_invalidate_cache(
+                    &mut check_limit,
+                    current_vaddr_rel,
+                    remaining_size,
+                    top_index_shift,
+                    page_size_shift,
+                    tt_virt,
+                )
+            };
+            debug_assert!(cleaned > 0);
+            debug_assert!(cleaned <= remaining_size);
+            remaining_size -= cleaned;
+            current_vaddr_rel += cleaned;
         }
     }
 }

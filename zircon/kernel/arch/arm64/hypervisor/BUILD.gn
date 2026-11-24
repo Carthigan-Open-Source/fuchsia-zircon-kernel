@@ -4,6 +4,9 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
+import("//zircon/kernel/kernel_bindgen_crate.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
+
 source_set("hypervisor") {
   sources = [
     "el2.S",
@@ -13,18 +16,91 @@ source_set("hypervisor") {
     "gic/gicv3.cc",
     "guest.cc",
     "vcpu.cc",
-    "vmexit.cc",
+    "vcpu_ffi.cc",
   ]
   deps = [
+    ":hypervisor-rs",
     "//sdk/lib/fit",
     "//zircon/kernel/dev/interrupt/gic/common",
     "//zircon/kernel/dev/interrupt/gic/v2",
     "//zircon/kernel/dev/interrupt/gic/v3",
-    "//zircon/kernel/dev/psci",
     "//zircon/kernel/hypervisor:headers",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/page",
-    "//zircon/system/ulib/affine",
+  ]
+}
+
+kernel_bindgen_crate("vmexit-bindings") {
+  visibility = [ ":*" ]
+  headers = [
+    "//zircon/kernel/arch/arm64/include/arch/arm64/hypervisor/el2_state.h",
+    "//zircon/kernel/arch/arm64/include/arch/hypervisor.h",
+  ]
+  non_rust_deps = [
+    "//zircon/kernel/arch/arm64:headers",
+    "//zircon/kernel/hypervisor:headers",
+  ]
+  cpp = true
+  notice_year = 2026
+
+  # Layout and constant contract: `vmexit.rs` (`FpState`, `SystemState`, and
+  # `GuestState`) asserts its sizes, alignments, and field offsets against C++
+  # `el2_state.h`, wraps `GichState` as a layout facade over `InterruptTracker`
+  # and opaque `lr_tracker_`, and shares `kTimerVector` / `kNumInterrupts` with
+  # `arch/hypervisor.h`.
+  type_allowlist = [
+    "FpState",
+    "GichState",
+    "GuestState",
+    "SystemState",
+    "__uint128_t",
+    "algn32_t",
+  ]
+  opaque_types = [
+    "bitmap::RawBitmapGeneric",
+    "hypervisor::InterruptTracker",
+  ]
+  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
+  function_blocklist = [ ".*" ]
+  var_allowlist = [
+    "FS_FPCR",
+    "FS_FPSR",
+    "FS_NUM_REGS",
+    "FS_Q0",
+    "GS_NUM_REGS",
+    "kNumInterrupts",
+    "kTimerVector",
+  ]
+  expect_lints = [
+    "non_camel_case_types",
+    "non_upper_case_globals",
+  ]
+  raw_lines = [ "#![no_std]" ]
+}
+
+kernel_rust_mod("hypervisor-rs") {
+  sources = [
+    "mod.rs",
+    "vmexit.rs",
+    "vmexit_ffi.rs",
+  ]
+  deps = [
+    ":vmexit-bindings",
+    "//sdk/rust/zx-status",
+    "//sdk/rust/zx-types",
+    "//src/lib/zr",
+    "//third_party/rust_crates:zerocopy",
+    "//zircon/kernel/dev/psci:psci-rs",
+    "//zircon/kernel/hypervisor:hypervisor-rs",
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/page:page-rs",
+    "//zircon/system/ulib/affine/rust:affine",
+  ]
+  test_deps = [
+    "//src/lib/kalloc",
+    "//third_party/rust_crates:pin-init",
+    "//zircon/kernel/lib/unittest:unittest-rs",
   ]
 }
 

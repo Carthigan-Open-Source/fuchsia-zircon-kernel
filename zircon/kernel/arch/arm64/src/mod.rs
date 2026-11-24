@@ -15,6 +15,8 @@ pub mod debugger;
 pub mod exceptions;
 mod feature;
 mod fpu;
+#[path = "../hypervisor/mod.rs"]
+pub mod hypervisor;
 mod mmu;
 mod mmu_ffi;
 pub mod mp;
@@ -50,7 +52,7 @@ pub use exceptions::{
 pub use feature::{MPIDR_EL1_RAW, arm64_print_midr_cpu_name};
 pub use libarch::arm64::{device_memory_barrier, isb, thread_memory_barrier, wfi, r#yield};
 pub(crate) use mmu::arch_address_tagging_features;
-pub use mmu::{arm64_mmu_early_init, arm64_mmu_translate};
+pub use mmu::{ArmArchVmAspace, arm64_mmu_early_init, arm64_mmu_translate};
 /// Translates a CPU number back to the MPIDR of that CPU.
 pub use mp::arch_cpu_num_to_mpidr as cpu_num_to_mpidr;
 pub use mp::{

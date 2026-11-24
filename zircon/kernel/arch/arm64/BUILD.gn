@@ -370,6 +370,7 @@ if (toolchain_environment == "kernel.phys" ||
       ":arm64-restricted-bindings",
       ":arm64-thread-bindings",
       ":arm64-user-copy-bindings",
+      "hypervisor:hypervisor-rs",
       "//sdk/rust/zx-status",
       "//sdk/rust/zx-types",
       "//src/lib/kalloc",

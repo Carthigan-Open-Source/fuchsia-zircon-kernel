@@ -194,6 +194,12 @@ class ArmArchVmAspace final : public ArchVmAspaceInterface {
   ArmAspaceState rust_aspace_;
 };
 
+// Rust's `ArchVmAspace::arm_aspace()` relies on the Itanium C++ ABI placing the single vptr of
+// `ArchVmAspaceInterface` at offset 0 of `ArmArchVmAspace`, followed immediately by `rust_aspace_`.
+static_assert(sizeof(ArchVmAspaceInterface) == sizeof(void*));
+static_assert(sizeof(ArmArchVmAspace) == sizeof(void*) + sizeof(ArmAspaceState));
+static_assert(alignof(ArmAspaceState) <= alignof(void*));
+
 class ArmVmICacheConsistencyManager final : public ArchVmICacheConsistencyManagerInterface {
  public:
   ArmVmICacheConsistencyManager() = default;

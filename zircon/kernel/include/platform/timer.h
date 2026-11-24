@@ -85,7 +85,7 @@ inline ktl::optional<zx_ticks_t> timer_convert_mono_to_raw_ticks(
 // Access the platform specific offset from the raw ticks timeline to the monotonic ticks
 // timeline.  The only current legit uses for this function are when
 // initializing the RO data for the VDSO, and when fixing up timer values during
-// vmexit on ARM (see arch/arm64/hypervisor/vmexit.cc).
+// vmexit on ARM (see arch/arm64/hypervisor/vmexit.rs).
 inline zx_ticks_t timer_get_mono_ticks_offset() {
   const zx_ticks_t offset = internal::mono_ticks_modifier.load(ktl::memory_order_relaxed);
   DEBUG_ASSERT(offset <= 0);
