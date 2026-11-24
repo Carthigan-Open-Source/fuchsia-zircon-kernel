@@ -74,12 +74,31 @@ pub const fn get_table_entry_paddr(e: u64) -> u64 {
 /// Creates a "Table" entry which points at the physical address of the next level of the
 /// translation tables. Used in levels `[0, 2]` of the translation tables.
 ///
-/// Note: The passed address must be valid, and we debug assert this, but we also unconditionally
-/// mask the passed address just in case.
+/// Panics, in every build, if `addr` is not one a descriptor can hold: see
+/// [`assert_table_page_addressable`].
 #[inline]
 pub fn make_table_entry(addr: u64) -> u64 {
-    debug_assert!(is_valid_addr(addr), "Bad Address {addr:#018x}");
-    (addr & VALID_ADDR_MASK) | VALID_ENTRY_BIT | TABLE_ENTRY_BIT
+    assert_table_page_addressable(addr);
+    addr | VALID_ENTRY_BIT | TABLE_ENTRY_BIT
+}
+
+/// Panics, in every build, if a page the driver is about to use as a translation table is not
+/// at a 4 KiB-aligned address below 2^48.
+///
+/// A table descriptor, and the register or context descriptor field which names a root table,
+/// hold a 48-bit address in the format this driver uses. A table page above that would be
+/// named by its low 48 bits, and the SMMU would walk whatever memory is there as if it were
+/// descriptors. The pages come from the kernel's own allocator, so this is not something one
+/// request got wrong and another might not: a kernel whose memory an IOMMU's tables cannot be
+/// put in is misconfigured as a whole, and there is nothing to carry on with. No system this
+/// runs on has RAM there; one with 52-bit physical addresses would need the descriptor format
+/// which reaches it.
+#[inline]
+pub fn assert_table_page_addressable(addr: u64) {
+    assert!(
+        is_valid_addr(addr),
+        "translation table page at {addr:#018x} cannot be named by a 48-bit table descriptor"
+    );
 }
 
 /// Encodes the `UXN` (bit 54), `PXN` (bit 53), and `AP[2:1]` (bits `[7:6]`) permission fields for a

@@ -18,8 +18,8 @@ use super::env::{PinnedVmoSource, SmmuEnv, SmmuPage, SmmuPinnedVmo, SmmuRawMutex
 use super::page_cache::PageCache;
 use super::translation_table::{TranslationTableHelper, table_slice};
 use super::vmsav8_64::{
-    get_table_entry_paddr, is_table_entry, is_valid_addr, is_valid_entry, make_page_entry,
-    write_pte, zero_table_page,
+    assert_table_page_addressable, get_table_entry_paddr, is_table_entry, is_valid_addr,
+    is_valid_entry, make_page_entry, write_pte, zero_table_page,
 };
 
 /// Default maximum number of cached translation table pages retained by a [`DeviceAspace`] (`4`).
@@ -266,6 +266,9 @@ impl DeviceAspace {
         // Allocate a page from the PMM to serve as the root translation table page.
         let mut page_cache = PageCache::new();
         let root_tt_page = page_cache.get_page()?;
+        // The root table is named by `TTBR0` (SMMUv2) or a context descriptor (SMMUv3), not by
+        // a table descriptor, so `make_table_entry` never sees it.
+        assert_table_page_addressable(root_tt_page.paddr());
 
         uninit_aspace.write(Self {
             aspace_start,
