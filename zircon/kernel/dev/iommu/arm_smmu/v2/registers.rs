@@ -577,35 +577,35 @@ pub mod gr0 {
     define_smmu_reg! {
         /// Secure TLB Invalidate All (`SMMU_STLBIALL`, offset `0x60`).
         pub struct Stlbiall(u32) @ 0x60 => {
-            0:0 => trigger, set_trigger ["Trigger"]: u32;
+            31:0 => [rsvdz];
         }
     }
 
     define_smmu_reg! {
         /// TLB Invalidate by VMID (`SMMU_TLBIVMID`, offset `0x64`).
         pub struct Tlbivmid(u32) @ 0x64 => {
-            0:0 => trigger, set_trigger ["Trigger"]: u32;
+            15:0 => vmid, set_vmid ["VMID"]: u32;
         }
     }
 
     define_smmu_reg! {
         /// TLB Invalidate All Non-Secure Non-Hyp (`SMMU_TLBIALLNSNH`, offset `0x68`).
         pub struct Tlbiallnsnh(u32) @ 0x68 => {
-            0:0 => trigger, set_trigger ["Trigger"]: u32;
+            31:0 => [rsvdz];
         }
     }
 
     define_smmu_reg! {
         /// TLB Invalidate All Hyp (`SMMU_TLBIALLH`, offset `0x6c`).
         pub struct Tlbiallh(u32) @ 0x6c => {
-            0:0 => trigger, set_trigger ["Trigger"]: u32;
+            31:0 => [rsvdz];
         }
     }
 
     define_smmu_reg! {
         /// Global Synchronize TLB Invalidate (`SMMU_sTLBGSYNC`, offset `0x70`).
         pub struct Tlbgsync(u32) @ 0x70 => {
-            0:0 => trigger, set_trigger ["Trigger"]: u32;
+            31:0 => [rsvdz];
         }
     }
 
@@ -617,44 +617,44 @@ pub mod gr0 {
     }
 
     define_smmu_reg! {
-        /// TLB Invalidate by VA, Hyp (`SMMU_TLBIIVAH`, offset `0x78`).
-        pub struct Tlbiivah(u32) @ 0x78 => {
+        /// TLB Invalidate by VA, Hyp (`SMMU_TLBIVAH`, offset `0x78`).
+        pub struct Tlbivah(u32) @ 0x78 => {
             31:12 => address, set_address ["Address"]: u32;
         }
     }
 
     define_smmu_reg! {
-        /// TLB Invalidate by VA, Last Level, EL3 (`SMMU_TLBIIVALM`, offset `0xa0`).
-        pub struct Tlbiivalm(u64) @ 0xa0 => {
+        /// Secure TLB Invalidate by VA, Last Level, Monitor (`SMMU_STLBIVALM`, offset `0xa0`).
+        pub struct Stlbivalm(u64) @ 0xa0 => {
             43:0 => address, set_address ["Address"]: u64;
         }
     }
 
     define_smmu_reg! {
-        /// TLB Invalidate by VA, EL3 (`SMMU_TLBIIVAM`, offset `0xa8`).
-        pub struct Tlbiivam(u64) @ 0xa8 => {
+        /// Secure TLB Invalidate by VA, Monitor (`SMMU_STLBIVAM`, offset `0xa8`).
+        pub struct Stlbivam(u64) @ 0xa8 => {
             43:0 => address, set_address ["Address"]: u64;
         }
     }
 
     define_smmu_reg! {
-        /// TLB Invalidate by VA, Last Level, Hyp 64-bit (`SMMU_TLBIIVALH64`, offset `0xb0`).
-        pub struct Tlbiivalh64(u64) @ 0xb0 => {
+        /// TLB Invalidate by VA, Last Level, Hyp 64-bit (`SMMU_TLBIVALH64`, offset `0xb0`).
+        pub struct Tlbivalh64(u64) @ 0xb0 => {
             43:0 => address, set_address ["Address"]: u64;
         }
     }
 
     define_smmu_reg! {
-        /// TLB Invalidate Stage 1 by VMID (`SMMU_TLBIIVMIDS1`, offset `0xb8`).
-        pub struct Tlbiivmids1(u32) @ 0xb8 => {
-            31:12 => address, set_address ["Address"]: u32;
+        /// TLB Invalidate Stage 1 by VMID (`SMMU_TLBIVMIDS1`, offset `0xb8`).
+        pub struct Tlbivmids1(u32) @ 0xb8 => {
+            15:0 => vmid, set_vmid ["VMID"]: u32;
         }
     }
 
     define_smmu_reg! {
-        /// TLB Invalidate All EL3 (`SMMU_TLBIIALLM`, offset `0xbc`).
+        /// TLB Invalidate All EL3 (`SMMU_STLBIALLM`, offset `0xbc`).
         pub struct Tlbiiallm(u32) @ 0xbc => {
-            0:0 => trigger, set_trigger ["Trigger"]: u32;
+            31:0 => [rsvdz];
         }
     }
 
@@ -662,8 +662,8 @@ pub mod gr0 {
     pub type Tlbiallm = Tlbiiallm;
 
     define_smmu_reg! {
-        /// TLB Invalidate by VA, Hyp 64-bit (`SMMU_TLBIIVAH64`, offset `0xc0`).
-        pub struct Tlbiivah64(u64) @ 0xc0 => {
+        /// TLB Invalidate by VA, Hyp 64-bit (`SMMU_TLBIVAH64`, offset `0xc0`).
+        pub struct Tlbivah64(u64) @ 0xc0 => {
             43:0 => address, set_address ["Address"]: u64;
         }
     }
@@ -1492,7 +1492,10 @@ pub mod s1cbr {
             8:8   => nsattr, set_nsattr ["NSATTR"]: u32;
             10:10 => ptwf, set_ptwf ["PTWF"]: u32;
             11:11 => afr, set_afr ["AFR"]: u32;
-            23:16 => s1cbndx, set_s1cbndx ["S1CBNDX"]: u32;
+            // Bits [23:16] are `S1CBNDX` in the specification's diagram of this register, but
+            // its text (IHI 0062D.c section 16.5.11) says that the field is only present in a
+            // stage 2 format context bank, and is UNK/SBZP in a stage 1 format one, which this
+            // is. So it is not defined here; `s2cbr::Fsynr0` has it.
         }
     }
 
@@ -1578,6 +1581,7 @@ pub mod s1cbr {
     define_smmu_reg! {
         /// TLB Invalidate by VA, Last Level, AArch32 (`SMMU_CBn_TLBIVAL`, offset `0x620`).
         pub struct TlbivalAArch32(u32) @ 0x620 => {
+            7:0   => asid, set_asid ["ASID"]: u32;
             31:12 => va, set_va ["VA"]: u32;
         }
     }
@@ -1676,10 +1680,14 @@ pub mod s2cbr {
             13:13 => ptw, set_ptw ["PTW"]: u32;
             15:14 => bsu, set_bsu ["BSU"]: u32;
             19:16 => mem_attr, set_mem_attr ["MemAttr"]: u32;
+            // Reserved in stage 2 (IHI 0062D.c §17.3.3): no `MTCFG`; stage 2 `MemAttr` combines
+            // with the previous stage's attributes when `M == 0` (Table 10-2).
             20:20 => res2, set_res2 ["__res2"]: u32;
+            21:21 => fb, set_fb ["FB"]: u32;
             23:22 => shcfg, set_shcfg ["SHCFG"]: u32;
             25:24 => racfg, set_racfg ["RACFG"]: u32;
             27:26 => wacfg, set_wacfg ["WACFG"]: u32;
+            // Reserved in stage 2 (IHI 0062D.c §17.3.3): no `NSCFG [29:28]` or `UCI [30]`.
             31:28 => res3, set_res3 ["__res3"]: u32;
         }
     }
