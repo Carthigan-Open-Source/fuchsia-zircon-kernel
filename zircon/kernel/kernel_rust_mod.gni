@@ -12,9 +12,9 @@ import("//zircon/kernel/kernel_tests_enabled.gni")
 
 # Define a Rust module of code going into a kernel crate.
 #
-# This template defines a GN group that registers source files for depfile
-# verification and IDE/Clippy tooling metadata, and aggregates their
-# dependencies.
+# This template defines a GN source_set that registers source files for
+# `gn analyze`, depfile verification, and IDE/Clippy tooling metadata, and
+# aggregates their dependencies.
 #
 # Because all kernel Rust code is compiled into a single unified crate (rooted
 # at `//zircon/kernel/main.rs`), `kernel_rust_mod` targets do not build
@@ -104,7 +104,21 @@ template("kernel_rust_mod") {
     }
   }
 
-  group(target_name) {
+  _mod_inputs = []
+  if (defined(invoker.source_root)) {
+    _mod_inputs += [ invoker.source_root ]
+  }
+  if (defined(invoker.sources)) {
+    _mod_inputs += invoker.sources
+  }
+  if (defined(invoker.inputs)) {
+    _mod_inputs += invoker.inputs
+  }
+
+  # Use a `source_set` (with empty `configs` and no `sources`) rather than a
+  # `group` so `inputs` are visible to `gn analyze` without propagating them as
+  # Ninja compile inputs into intermediate C++ targets.
+  source_set(target_name) {
     forward_variables_from(invoker,
                            [
                              "data_deps",
@@ -113,22 +127,15 @@ template("kernel_rust_mod") {
                              "testonly",
                              "visibility",
                            ])
+    configs = []
+    inputs = _mod_inputs
     deps = test_deps
     if (defined(invoker.deps)) {
       deps += invoker.deps
     }
 
     metadata = {
-      rust_sources = []
-      if (defined(invoker.source_root)) {
-        rust_sources += [ rebase_path(invoker.source_root, root_build_dir) ]
-      }
-      if (defined(invoker.sources)) {
-        rust_sources += rebase_path(invoker.sources, root_build_dir)
-      }
-      if (defined(invoker.inputs)) {
-        rust_sources += rebase_path(invoker.inputs, root_build_dir)
-      }
+      rust_sources = rebase_path(_mod_inputs, root_build_dir)
       if (defined(invoker.metadata)) {
         forward_variables_from(invoker.metadata, "*")
       }
