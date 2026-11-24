@@ -57,82 +57,37 @@ fn parse_mode_token(token: &[u8]) -> Option<ArmSmmuMode> {
     }
 }
 
-/// Parses an unsigned 64-bit integer from `token`, matching what the original C++ parser
-/// (`smmu_mode.cc`) accepted via the kernel's `strtoul(ptr, &endptr, 0)`
-/// (`//zircon/kernel/lib/libc/strtoul.cc`), and requiring the entire `token` to be consumed.
+/// Parses the `<base_addr>` of a `"kernel.arm-smmu-mode"` segment: an unsigned 64-bit integer,
+/// all of `token`, in a deliberately narrow grammar.
 ///
 /// `token` must already have leading and trailing ASCII whitespace removed.
 ///
-/// The accepted grammar deliberately reproduces the kernel `strtoul` behavior exactly, including
-/// its quirks, so that a given `"kernel.arm-smmu-mode"` string selects the same mode as it did
-/// before the driver was ported:
+/// - `0x` or `0X` followed by one or more hexadecimal digits, of either case; or
+/// - one or more decimal digits, with no leading zero unless the number is `0` itself.
 ///
-/// - An optional leading `+` or `-`. A `-` negates the result in two's complement (unless the
-///   value saturated).
-/// - A lowercase `0x` prefix selects hexadecimal. An uppercase `0X` prefix is *not* recognized:
-///   the leading `0` selects octal and parsing stops at the `X`, so the token is rejected.
-/// - Otherwise a leading `0` selects octal, and anything else decimal.
-/// - Values which overflow 64 bits saturate to `u64::MAX` instead of being rejected.
-/// - A sign and/or prefix with no digits after it (`+`, `-`, `0x`) parses as `0`.
-///
-/// Rust's `core` integer parsers (`u64::from_str_radix`) require an explicit radix and do not
-/// implement any of the above, so the parse is implemented directly here.
+/// Nothing else: no sign, no octal (`010`), no bare `0x`/`0X`/`+`/`-`, no digit separators, and no
+/// value exceeding `u64::MAX`. Anything else makes the segment malformed (which the caller reports
+/// and skips) so a mistyped base address cannot quietly become some other address. Parsing is done
+/// directly rather than via `u64::from_str_radix`, because `from_str_radix` accepts a leading `+`
+/// (e.g. `0x+10`) and still requires separate prefix and leading-zero checks.
 fn parse_base_addr_token(token: &[u8]) -> Option<u64> {
-    // Number of bytes of `token` consumed so far.
-    let mut pos = 0usize;
-
-    let mut neg = false;
-    match token.first() {
-        Some(b'+') => pos += 1,
-        Some(b'-') => {
-            neg = true;
-            pos += 1;
-        }
-        _ => {}
-    }
-
-    let radix: u64 = if token.get(pos) == Some(&b'0') && token.get(pos + 1) == Some(&b'x') {
-        pos += 2;
-        16
-    } else if token.get(pos) == Some(&b'0') {
-        pos += 1;
-        8
-    } else {
-        10
+    let (digits, radix): (&[u8], u64) = match token {
+        [b'0', b'x' | b'X', rest @ ..] => (rest, 16),
+        _ => (token, 10),
     };
-
-    let mut ret: u64 = 0;
-    while let Some(&b) = token.get(pos) {
-        let digit = match b {
-            b'0'..=b'9' => (b - b'0') as u64,
-            b'a'..=b'z' => (b - b'a' + 10) as u64,
-            b'A'..=b'Z' => (b - b'A' + 10) as u64,
-            _ => break,
-        };
-        if digit >= radix {
-            break;
-        }
-
-        // Saturate on overflow, and stay saturated once we get there.
-        let new_ret = ret.wrapping_mul(radix);
-        if new_ret / radix != ret || new_ret.wrapping_add(digit) < new_ret || ret == u64::MAX {
-            ret = u64::MAX;
-        } else {
-            ret = new_ret + digit;
-        }
-        pos += 1;
-    }
-
-    // The C++ parser rejected the segment if `strtoul` consumed nothing at all (`endptr == ptr`),
-    // or if anything other than whitespace remained between the end of the number and the `=`.
-    if pos == 0 || pos != token.len() {
+    if digits.is_empty() || (radix == 10 && digits.len() > 1 && digits[0] == b'0') {
         return None;
     }
-
-    if neg && ret != u64::MAX {
-        ret = ret.wrapping_neg();
+    let mut ret: u64 = 0;
+    for &b in digits {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u64,
+            b'a'..=b'f' if radix == 16 => (b - b'a' + 10) as u64,
+            b'A'..=b'F' if radix == 16 => (b - b'A' + 10) as u64,
+            _ => return None,
+        };
+        ret = ret.checked_mul(radix)?.checked_add(digit)?;
     }
-
     Some(ret)
 }
 

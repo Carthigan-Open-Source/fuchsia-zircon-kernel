@@ -134,6 +134,14 @@ about via ZBI parameters at boot time. The format is a comma-separated list
 starting with the default mode, and having zero or more `<base-address>=<mode>`
 segments following it which may be used to override the default mode for specific
 SMMU instances as identified by the base physical address of the SMMU's registers.
+A `<base-address>` is hexadecimal with a `0x` or `0X` prefix, or decimal with
+no leading zero (other than `0` itself). Anything else (a sign, octal, a value
+which does not fit in 64 bits) makes its segment malformed: the kernel warns
+that the option is malformed, and the segment overrides nothing. When multiple
+segments name the same `<base-address>`,
+the first matching segment wins; if a matching segment has an unrecognized `<mode>`
+token, the kernel warns and falls back to `disabled` for that SMMU (matching an
+unrecognized default mode).
 There are three valid values which may be used for modes:
  * `disabled`
    - SMMU hardware is ignored.  Its register regions are not reserved (allowing

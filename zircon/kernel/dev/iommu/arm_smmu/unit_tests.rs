@@ -155,59 +155,63 @@ pub fn test_smmu_mode_advanced() -> bool {
     check_eq!(get_smmu_mode("disabled,0x1234=invalid", Some(0x1234)), None);
     check_eq!(get_smmu_mode("disabled,0x1234=", Some(0x1234)), None);
 
-    // Decimal, octal, and hex radix parsing.
-    let radix_str = "disabled, 4660 = passthru, 01234 = enforced, 0xabcd = passthru";
+    // Decimal and hex.
+    let radix_str = "disabled, 4660 = passthru, 0XABCD = enforced, 0xabcd = passthru, 0 = enforced";
     check!(validate_smmu_mode_string(radix_str));
     check_eq!(get_smmu_mode(radix_str, Some(0x1234)), Some(ArmSmmuMode::Passthru));
-    check_eq!(get_smmu_mode(radix_str, Some(0o1234)), Some(ArmSmmuMode::Enforced));
-    check_eq!(get_smmu_mode(radix_str, Some(0xabcd)), Some(ArmSmmuMode::Passthru));
+    // (The first match wins: `0XABCD` and `0xabcd` are the same address.)
+    check_eq!(get_smmu_mode(radix_str, Some(0xabcd)), Some(ArmSmmuMode::Enforced));
+    check_eq!(get_smmu_mode(radix_str, Some(0)), Some(ArmSmmuMode::Enforced));
     check_eq!(get_smmu_mode(radix_str, Some(0x9999)), Some(ArmSmmuMode::Disabled));
 
-    // The `<base_addr>` grammar matches kernel `strtoul(..., 0)` semantics, quirks included.
+    // The `<base_addr>` grammar is narrow on purpose: `0x` or `0X` and hex digits, or decimal
+    // digits without a leading zero. A mistyped address must not quietly become another one.
     //
-    // An uppercase `0X` prefix is not recognized, so the segment is malformed.
-    check!(!validate_smmu_mode_string("disabled,0X1234=enforced"));
-    check_eq!(get_smmu_mode("disabled,0X1234=enforced", Some(0x1234)), Some(ArmSmmuMode::Disabled));
-    // Uppercase hex digits after a lowercase prefix are fine.
+    // Either case of prefix and of digits.
+    check_eq!(get_smmu_mode("disabled,0X1234=enforced", Some(0x1234)), Some(ArmSmmuMode::Enforced));
     check_eq!(get_smmu_mode("disabled,0xABCD=enforced", Some(0xabcd)), Some(ArmSmmuMode::Enforced));
-    // Leading signs: `+` is ignored and `-` negates in two's complement.
-    check_eq!(get_smmu_mode("disabled,+0x10=enforced", Some(0x10)), Some(ArmSmmuMode::Enforced));
-    check!(validate_smmu_mode_string("disabled,-1=enforced"));
-    check_eq!(get_smmu_mode("disabled,-1=enforced", Some(u64::MAX)), Some(ArmSmmuMode::Enforced));
-    check_eq!(
-        get_smmu_mode("disabled,-0x10=enforced", Some(0x10u64.wrapping_neg())),
-        Some(ArmSmmuMode::Enforced)
-    );
-    // Overflow saturates to `u64::MAX` (and is then not negated).
-    for overflow in [
-        "disabled,0x1ffffffffffffffff=enforced",
-        "disabled,99999999999999999999999=enforced",
-        "disabled,-0x1ffffffffffffffff=enforced",
+    check_eq!(get_smmu_mode("disabled,0xaBcD=enforced", Some(0xabcd)), Some(ArmSmmuMode::Enforced));
+    // The largest value, and the first which does not fit, in both radixes.
+    for (fits, too_big) in [
+        ("disabled,0xffffffffffffffff=enforced", "disabled,0x10000000000000000=enforced"),
+        ("disabled,18446744073709551615=enforced", "disabled,18446744073709551616=enforced"),
     ] {
-        check!(validate_smmu_mode_string(overflow));
-        check_eq!(get_smmu_mode(overflow, Some(u64::MAX)), Some(ArmSmmuMode::Enforced));
+        check!(validate_smmu_mode_string(fits));
+        check_eq!(get_smmu_mode(fits, Some(u64::MAX)), Some(ArmSmmuMode::Enforced));
+        check!(!validate_smmu_mode_string(too_big));
+        check_eq!(get_smmu_mode(too_big, Some(u64::MAX)), Some(ArmSmmuMode::Disabled));
+        check_eq!(get_smmu_mode(too_big, Some(0)), Some(ArmSmmuMode::Disabled));
     }
-    check_eq!(
-        get_smmu_mode("disabled,0xffffffffffffffff=enforced", Some(u64::MAX)),
-        Some(ArmSmmuMode::Enforced)
-    );
-    // A sign or prefix with no digits parses as zero.
-    for zero in ["disabled,0x=enforced", "disabled,+=enforced", "disabled,-=enforced"] {
-        check!(validate_smmu_mode_string(zero));
-        check_eq!(get_smmu_mode(zero, Some(0)), Some(ArmSmmuMode::Enforced));
-    }
-    // An empty token, digits invalid for the radix, and trailing garbage are all rejected.
+    // Leading zeros are fine after the hex prefix, where they cannot be taken for octal.
+    check_eq!(get_smmu_mode("disabled,0x0010=enforced", Some(0x10)), Some(ArmSmmuMode::Enforced));
+    // Malformed address tokens match no address: signs, octal/leading zeros, bare prefixes or
+    // signs with no digits, overflow (checked above), empty tokens, digits invalid for the radix,
+    // and trailing characters.
     for bad in [
+        "disabled,+0x10=enforced",
+        "disabled,-1=enforced",
+        "disabled,-0x10=enforced",
+        "disabled,010=enforced",
+        "disabled,00=enforced",
+        "disabled,0x=enforced",
+        "disabled,0X=enforced",
+        "disabled,+=enforced",
+        "disabled,-=enforced",
         "disabled,=enforced",
         "disabled, =enforced",
         "disabled,08=enforced",
         "disabled,0xg=enforced",
         "disabled,0x 12=enforced",
         "disabled,12q=enforced",
+        "disabled,12a=enforced",
         "disabled,--1=enforced",
+        "disabled,1_000=enforced",
+        "disabled,x10=enforced",
     ] {
         check!(!validate_smmu_mode_string(bad));
-        check_eq!(get_smmu_mode(bad, Some(0)), Some(ArmSmmuMode::Disabled));
+        for addr in [0, 1, 8, 10, 0x10, 0x10u64.wrapping_neg(), u64::MAX] {
+            check_eq!(get_smmu_mode(bad, Some(addr)), Some(ArmSmmuMode::Disabled));
+        }
     }
 
     // Skipping bad address segments to find a later match under `TolerateErrors`.
@@ -283,18 +287,10 @@ pub fn test_smmu_mode_validation() -> bool {
         "disabled , 0x1234 = passthru",
         "disabled,0x1234=passthru,0x5678=enforced",
         "disabled, 1234 = passthru",
-        "disabled, 01234 = passthru",
-        "disabled, +1 = passthru",
         "disabled, 0 = passthru",
         "disabled, 0x0 = passthru",
+        "disabled, 0X1234 = passthru",
         "disabled, 0xffffffffffffffff = passthru",
-        // Quirks of kernel `strtoul(..., 0)` reproduced by the `<base_addr>` grammar: overflow
-        // saturates, a leading `-` negates, and a sign or `0x` prefix with no digits parses as
-        // zero.
-        "disabled, 0x10000000000000000 = passthru",
-        "disabled, -1 = passthru",
-        "disabled, + = passthru",
-        "disabled, 0x = passthru",
     ];
     for &s in valid_strings {
         check!(validate_smmu_mode_string(s));
@@ -319,7 +315,14 @@ pub fn test_smmu_mode_validation() -> bool {
         "disabled, not_a_number = passthru",      // Malformed address
         "disabled, 0x1234extra = passthru",       // Malformed address with trailing chars
         "disabled, 08 = passthru",
-        "disabled, 0X1234 = passthru",
+        // Rejected `<base_addr>` forms: octal/leading zeros, signs, overflow, and bare prefixes or
+        // signs with no digits.
+        "disabled, 01234 = passthru",
+        "disabled, +1 = passthru",
+        "disabled, -1 = passthru",
+        "disabled, 0x10000000000000000 = passthru",
+        "disabled, + = passthru",
+        "disabled, 0x = passthru",
     ];
     for &s in invalid_strings {
         check!(!validate_smmu_mode_string(s));
