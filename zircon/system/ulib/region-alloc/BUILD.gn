@@ -4,6 +4,7 @@
 
 import("//build/cpp/library_headers.gni")
 
+# LINT.IfChange
 library_headers("headers") {
   headers = [
     "region-alloc/region-alloc.h",
@@ -33,6 +34,8 @@ static_library("region-alloc") {
     "//zircon/system/ulib/fbl",
   ]
 }
+
+# LINT.ThenChange(BUILD.bazel)
 
 group("tests") {
   testonly = true

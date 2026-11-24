@@ -4,6 +4,7 @@
 
 import("//build/zircon/migrated_targets.gni")
 
+# LINT.IfChange
 zx_library("ldmsg") {
   sdk = "static"
   sdk_headers = [ "ldmsg/ldmsg.h" ]
@@ -35,6 +36,8 @@ zx_library("ldmsg") {
   configs -= [ "//build/config:no-compiler-abi" ]
   configs += [ "//build/config:no-compiler-abi" ]
 }
+
+# LINT.ThenChange(BUILD.bazel)
 
 group("tests") {
   testonly = true
