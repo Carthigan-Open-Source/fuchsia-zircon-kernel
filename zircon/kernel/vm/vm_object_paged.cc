@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 #include "vm/vm_object_paged.h"
 
+#include <align.h>
 #include <assert.h>
 #include <inttypes.h>
 #include <lib/console.h>
@@ -18,9 +19,11 @@
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
+#include <arch/ops.h>
 #include <fbl/alloc_checker.h>
 #include <ktl/algorithm.h>
 #include <ktl/array.h>
+#include <ktl/tuple.h>
 #include <ktl/utility.h>
 #include <vm/discardable_vmo_tracker.h>
 #include <vm/fault.h>

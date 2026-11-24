@@ -246,7 +246,6 @@ variant("kernel_config") {
     "LK",
     "ZIRCON_TOOLCHAIN",
     "DEBUG_PRINT_LEVEL=$kernel_debug_print_level",
-    "VM_TRACING_LEVEL=$vm_tracing_level",
     "FUTEX_BLOCK_TRACING_ENABLED=$futex_block_tracing_enabled",
     "LOCK_NAME_TRACING_ENABLED=$lock_name_tracing_enabled",
     "EXPERIMENTAL_FORCE_NEW_WAKEUP_ACCOUNTING=$experimental_force_enable_new_wakeup_accounting",
@@ -313,6 +312,10 @@ variant("kernel_config") {
 
   rustenv += [
     "SMP_MAX_CPUS=${smp_max_cpus}",
+
+    # C++ gets MIN_CRASHLOG_SIZE from the //zircon/kernel/lib/crashlog header
+    # config.  Rust reads both MIN_CRASHLOG_SIZE and
+    # TARGET_PERSISTENT_DEBUGLOG_SIZE with env!().
     "MIN_CRASHLOG_SIZE=${min_crashlog_size}",
     "TARGET_PERSISTENT_DEBUGLOG_SIZE=${target_persistent_debuglog_size}",
   ]
@@ -417,6 +420,7 @@ config("scheduler") {
 
 config("persistent_ram_config") {
   visibility = [ ":*" ]
+  defines = [ "PERSISTENT_RAM_ALLOCATION_GRANULARITY=$persistent_ram_allocation_granularity" ]
   rustenv = [ "PERSISTENT_RAM_ALLOCATION_GRANULARITY=$persistent_ram_allocation_granularity" ]
 }
 
@@ -458,6 +462,7 @@ config("jtrace_config") {
   visibility = [ ":*" ]
 
   if (jtrace_enabled == false) {
+    defines = [ "JTRACE_TARGET_BUFFER_SIZE=0" ]
     rustenv = [
       "JTRACE_TARGET_BUFFER_SIZE=0",
       "JTRACE_LAST_ENTRY_STORAGE=0",
@@ -479,6 +484,12 @@ config("jtrace_config") {
       }
     }
 
+    defines = [
+      "JTRACE_TARGET_BUFFER_SIZE=$jtrace_target_buffer_size",
+      "JTRACE_LAST_ENTRY_STORAGE=$jtrace_last_entry_storage",
+      "JTRACE_USE_LARGE_ENTRIES=$jtrace_use_large_entries",
+      "JTRACE_USE_MONO_TIMESTAMPS=$jtrace_use_mono_timestamps",
+    ]
     rustenv = [
       "JTRACE_TARGET_BUFFER_SIZE=$jtrace_target_buffer_size",
       "JTRACE_LAST_ENTRY_STORAGE=$jtrace_last_entry_storage",
@@ -493,7 +504,10 @@ config("jtrace_config") {
     }
 
     if (jtrace_enabled == "persistent") {
+      defines += [ "JTRACE_IS_PERSISTENT=true" ]
       rustflags += [ "--cfg=jtrace_persistent" ]
+    } else {
+      defines += [ "JTRACE_IS_PERSISTENT=false" ]
     }
   }
 }

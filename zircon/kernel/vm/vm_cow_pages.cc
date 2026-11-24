@@ -3878,17 +3878,7 @@ VmCowReclaimResult VmCowPages::ReclaimRangeForEviction(uint64_t offset, size_t l
     return fit::error(VmCowReclaimFailure::Other);
   }
 
-  char vmo_name[ZX_MAX_NAME_LEN] __UNINITIALIZED = "\0";
-  auto get_vmo_name = [&]() TA_REQ(lock()) __ALWAYS_INLINE {
-    if (paged_ref_) {
-      AssertHeld(paged_ref_->lock_ref());
-      paged_ref_->self_locked()->get_name_locked(vmo_name, sizeof(vmo_name));
-    }
-    return vmo_name;
-  };
-  VM_KTRACE_INSTANT(1, "evict_range", ("vmo_id", paged_ref_ ? paged_ref_->user_id() : 0),
-                    ("offset", offset), ("length", length), ("num_pages", num_evicted_pages),
-                    ("num_loaned_pages", num_evicted_pages), ("vmo_name", get_vmo_name()));
+  TraceEvictRangeLocked(offset, length, num_evicted_pages, num_evicted_loaned);
 
   continuous_attribution_tracker_locked().Decrement(
       static_cast<uint32_t>(num_evicted_pages + num_evicted_loaned));
@@ -3931,17 +3921,7 @@ zx_status_t VmCowPages::EvictLoanedPage(vm_page_t* page, uint64_t offset) {
   // Remove any mappings to this page before we remove it.
   RangeChangeUpdateLocked(VmCowRange(offset, kPageSize), RangeChangeOp::Unmap, &deferred);
 
-  char vmo_name[ZX_MAX_NAME_LEN] __UNINITIALIZED = "\0";
-  // Lambda so that vmo_name is only filled out if tracing is enabled.
-  auto get_vmo_name = [&]() TA_REQ(lock()) __ALWAYS_INLINE {
-    if (paged_ref_) {
-      AssertHeld(paged_ref_->lock_ref());
-      paged_ref_->self_locked()->get_name_locked(vmo_name, sizeof(vmo_name));
-    }
-    return vmo_name;
-  };
-  VM_KTRACE_INSTANT(1, "evict_loaned_page", ("vmo_id", paged_ref_ ? paged_ref_->user_id() : 0),
-                    ("offset", offset), ("vmo_name", get_vmo_name()));
+  TraceEvictLoanedPageLocked(offset);
 
   // Use RemovePage over just writing to page_or_marker so that the page list has the opportunity
   // to release any now empty intermediate nodes.

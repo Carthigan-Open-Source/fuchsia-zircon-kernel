@@ -519,6 +519,17 @@ macro_rules! vm_ktrace_duration_if {
 }
 pub use vm_ktrace_duration_if;
 
+/// Emits a VM ktrace instant event if tracing is enabled at `$level`.
+#[macro_export]
+macro_rules! vm_ktrace_instant {
+    ($level:tt, $label:tt $(, $key:tt => $val:expr)* $(,)?) => {
+        if $crate::vm::vm::vm_ktrace_level_enabled!($level) {
+            $crate::ktrace_rs::instant!("kernel:vm", $label $(, $key => $val)*);
+        }
+    };
+}
+pub use vm_ktrace_instant;
+
 #[macro_export]
 macro_rules! vm_ktrace_duration_begin {
     ($level:tt, $label:tt $(, $key:tt => $val:expr)* $(,)?) => {

@@ -17,7 +17,7 @@ use super::page_source::{
 use super::page_state::VmPageState;
 use super::physmap::{paddr_to_physmap, paddr_to_physmap_mut, paddr_to_physmap_ptr};
 use super::pmm::{self, ALLOC_FLAG_CAN_WAIT, page_queues as pmm_page_queues};
-use super::vm::{vm_get_zero_page, vm_get_zero_page_paddr};
+use super::vm::{vm_get_zero_page, vm_get_zero_page_paddr, vm_ktrace_instant};
 pub use super::vm_object::RangeChangeOp;
 use super::vm_object_paged::VmObjectPaged;
 use super::vm_page_list::{
@@ -11342,6 +11342,79 @@ unsafe extern "C" fn rust_vm_cow_pages_debug_is_range_pinned_locked(
     // SAFETY: the C++ caller holds the lock (TA_REQ).
     let token = unsafe { LockToken::new() };
     this.debug_is_range_pinned_locked(&token, range)
+}
+
+/// Formats `cow`'s VMO name into `buf` and returns the valid UTF-8 prefix up to the first
+/// NUL byte. Used for `vm_ktrace_instant!` trace events.
+#[inline(always)]
+fn vmo_name_locked<'a>(
+    cow: &VmCowPages,
+    token: &LockToken<'_, VmCowPagesLockClass>,
+    buf: &'a mut [u8; zx_types::ZX_MAX_NAME_LEN],
+) -> &'a str {
+    if let Some(paged) = cow.get_paged_backlink_locked(token) {
+        paged.get_name_locked(buf, token);
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let slice = &buf[..len];
+    match core::str::from_utf8(slice) {
+        Ok(s) => s,
+        Err(e) => core::str::from_utf8(&slice[..e.valid_up_to()]).unwrap_or(""),
+    }
+}
+
+/// Records a `kernel:vm` `evict_range` trace event if VM tracing is enabled.
+///
+/// # Safety
+///
+/// `cow` must point to a valid `VmCowPages` with no conflicting mutable borrow live, and the caller
+/// must hold `cow.lock()` with no conflicting Rust borrow of the state it guards live.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_trace_evict_range_locked(
+    cow: &VmCowPages,
+    offset: u64,
+    length: usize,
+    num_evicted_pages: u32,
+    num_evicted_loaned: u32,
+) {
+    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
+    let token = unsafe { LockToken::new() };
+    vm_ktrace_instant!(
+        1,
+        "evict_range",
+        "vmo_id" => cow.get_paged_backlink_locked(&token).map_or(0, |p| p.user_id()),
+        "offset" => offset,
+        "length" => length as u64,
+        "num_pages" => num_evicted_pages,
+        "num_loaned_pages" => num_evicted_loaned,
+        "vmo_name" => vmo_name_locked(cow, &token, &mut [0u8; zx_types::ZX_MAX_NAME_LEN]),
+    );
+}
+
+/// Records a `kernel:vm` `evict_loaned_page` trace event if VM tracing is enabled.
+///
+/// # Safety
+///
+/// `cow` must point to a valid `VmCowPages` with no conflicting mutable borrow live, and the caller
+/// must hold `cow.lock()` with no conflicting Rust borrow of the state it guards live.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_trace_evict_loaned_page_locked(
+    cow: &VmCowPages,
+    offset: u64,
+) {
+    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
+    let token = unsafe { LockToken::new() };
+    vm_ktrace_instant!(
+        1,
+        "evict_loaned_page",
+        "vmo_id" => cow.get_paged_backlink_locked(&token).map_or(0, |p| p.user_id()),
+        "offset" => offset,
+        "vmo_name" => vmo_name_locked(
+            cow,
+            &token,
+            &mut [0u8; zx_types::ZX_MAX_NAME_LEN],
+        ),
+    );
 }
 
 /// # Safety

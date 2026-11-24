@@ -954,6 +954,10 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // allocating parent/sibling LockedPtrs or returning a deferred parent RefPtr.
   void DeadTransitionRootLocked() TA_REQ(lock());
 
+  void TraceEvictRangeLocked(uint64_t offset, size_t length, uint32_t num_evicted_pages,
+                             uint32_t num_evicted_loaned) const TA_REQ(lock());
+  void TraceEvictLoanedPageLocked(uint64_t offset) const TA_REQ(lock());
+
   // Outlined slow paths for MaybeDeadTransition when |parent_| is non-null.
   __NO_INLINE void MaybeDeadTransitionWithParent(Guard<CriticalMutex>::Adoptable adopt);
   fbl::RefPtr<VmCowPages> MaybeDeadTransitionWithParentSingle(Guard<CriticalMutex>::Adoptable adopt,
@@ -1885,6 +1889,10 @@ void rust_vm_cow_pages_update_dirty_state_locked(VmCowPages* cow, vm_page_t* pag
 void rust_vm_cow_pages_finish_cache_policy_transition_locked(VmCowPages* cow);
 bool rust_vm_cow_pages_any_pages_pinned_locked(VmCowPages* cow, uint64_t offset, size_t len);
 bool rust_vm_cow_pages_debug_is_range_pinned_locked(VmCowPages* cow, VmCowRange range);
+void rust_vm_cow_pages_trace_evict_range_locked(const VmCowPages* cow, uint64_t offset,
+                                                size_t length, uint32_t num_evicted_pages,
+                                                uint32_t num_evicted_loaned);
+void rust_vm_cow_pages_trace_evict_loaned_page_locked(const VmCowPages* cow, uint64_t offset);
 // |lookup_fn| / |dirty_range_fn| point at the C++ VmObject::LookupFunction /
 // DirtyRangeEnumerateFunction, which Rust invokes through cpp_vm_cow_pages_call_lookup_fn /
 // cpp_vm_cow_pages_call_dirty_range_fn.
@@ -2154,6 +2162,15 @@ inline bool VmCowPages::AnyPagesPinnedLocked(uint64_t offset, size_t len) {
 }
 inline bool VmCowPages::DebugIsRangePinnedLocked(VmCowRange range) {
   return rust_vm_cow_pages_debug_is_range_pinned_locked(this, range);
+}
+inline void VmCowPages::TraceEvictRangeLocked(uint64_t offset, size_t length,
+                                              uint32_t num_evicted_pages,
+                                              uint32_t num_evicted_loaned) const {
+  rust_vm_cow_pages_trace_evict_range_locked(this, offset, length, num_evicted_pages,
+                                             num_evicted_loaned);
+}
+inline void VmCowPages::TraceEvictLoanedPageLocked(uint64_t offset) const {
+  rust_vm_cow_pages_trace_evict_loaned_page_locked(this, offset);
 }
 inline zx_status_t VmCowPages::LookupLocked(VmCowRange range, VmObject::LookupFunction lookup_fn) {
   return rust_vm_cow_pages_lookup_locked(this, range, &lookup_fn);

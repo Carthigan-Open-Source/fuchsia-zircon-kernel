@@ -8,7 +8,8 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_VM_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_VM_H_
 
-#include <lib/ktrace.h>
+#include <align.h>
+#include <arch.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/types.h>
@@ -18,16 +19,6 @@
 #include <arch/vm.h>
 #include <ktl/span.h>
 #include <vm/arch_vm_aspace.h>
-
-#ifndef VM_TRACING_LEVEL
-#define VM_TRACING_LEVEL 0
-#endif
-
-// Evaluates to true if tracing is enabled for the given level.
-#define VM_KTRACE_LEVEL_ENABLED(level) ((VM_TRACING_LEVEL) >= (level))
-
-#define VM_KTRACE_INSTANT(level, string, args...) \
-  KTRACE_INSTANT_ENABLE(VM_KTRACE_LEVEL_ENABLED(level), "kernel:vm", string, ##args)
 
 // kernel address space
 static_assert(KERNEL_ASPACE_BASE + (KERNEL_ASPACE_SIZE - 1) > KERNEL_ASPACE_BASE, "");
