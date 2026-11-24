@@ -2459,12 +2459,12 @@ impl VmAddressRegion {
             }
         }
 
-        // SAFETY: The aspace lock is held, and no region list is modified, except while the
-        // enumerator is paused.
+        // SAFETY: The aspace lock is held and no region list is modified for the enumerator's
+        // lifetime.
         let mut enumerator = unsafe {
             VmAddressRegionEnumerator::<MappingsOnly>::new(self, base.0, end_addr_byte, token)
         };
-        // SAFETY: The aspace lock (`token`) remains held and `subregions_` is not modified in this
+        // SAFETY: The aspace lock (`token`) remains held and no region list is modified in this
         // loop, so `mapping` stays live for the duration of each iteration.
         while let Some((mapping, _)) = unsafe { enumerator.next_unbound(token) } {
             // The last byte of the current region.
@@ -2475,13 +2475,9 @@ impl VmAddressRegion {
             let (protect_size, overflowed) = (protect_end_byte - protect_base).overflowing_add(1);
             assert!(!overflowed);
 
-            // `protect_locked` mutates the mapping's protection ranges in place, and so we must
-            // pause the enumerator to safely perform mutations. Note that even though we are
-            // pausing the enumerator here, it is *NOT* okay to drop the lock between the pause and
-            // resume. We need to mutate permissions on all the mappings in the requested range
-            // atomically (except for failure due to `Status::NO_MEMORY`) and so the lock must be
-            // held throughout.
-            enumerator.pause(token);
+            // We need to mutate permissions on all the mappings in the requested range atomically
+            // (except for failure due to `Status::NO_MEMORY`) and so the lock must be held
+            // throughout.
             // SAFETY: `protect_size` is not zero, `protect_base` and `protect_size` are page
             // aligned, `[protect_base, protect_base + protect_size)` is within `mapping` and may
             // have its permissions changed, and `new_arch_mmu_flags` has no cache flags and is
@@ -2498,9 +2494,6 @@ impl VmAddressRegion {
                 // provide a full unwind?
                 return Err(status);
             }
-            // SAFETY: The aspace lock is held, and no region list is modified, until the enumerator
-            // is paused again or dropped.
-            unsafe { enumerator.resume(token) };
         }
 
         Ok(())

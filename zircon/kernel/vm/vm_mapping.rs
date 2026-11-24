@@ -1716,8 +1716,7 @@ impl VmMapping {
 
     /// Change access permissions for this mapping.  It is an error to specify a
     /// caching mode in the flags.  This will persist the caching mode the
-    /// mapping was created with.  If a subrange of the mapping is specified, the
-    /// mapping may be split.
+    /// mapping was created with.
     ///
     /// # Safety
     ///
