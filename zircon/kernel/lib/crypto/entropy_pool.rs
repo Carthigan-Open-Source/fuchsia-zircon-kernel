@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::crypto::boringssl::{SHA256, SHA256_DIGEST_LENGTH, Sha256Ctx};
+use crate::crypto::boringssl::{SHA256_DIGEST_LENGTH, Sha256Ctx, sha256};
 use core::convert::Infallible;
 use core::marker::{PhantomData, PhantomPinned};
 use core::pin::Pin;
@@ -126,9 +126,7 @@ impl EntropyPool {
     /// Returns the size in bytes of the digest of `source`.
     pub fn add_from_digest(self: Pin<&mut Self>, source: &[u8]) -> usize {
         let mut digest = [0u8; SHA256_DIGEST_LENGTH];
-        // SAFETY: `source` is valid for reads of its length and `digest` has room for the
-        // `SHA256_DIGEST_LENGTH` bytes that `SHA256` writes.
-        unsafe { SHA256(source.as_ptr(), source.len(), digest.as_mut_ptr()) };
+        sha256(source, &mut digest);
         self.add(&digest);
         mandatory_memset(&mut digest, Self::SHRED_VALUE);
         SHA256_DIGEST_LENGTH

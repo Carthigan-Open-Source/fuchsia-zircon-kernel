@@ -33,14 +33,6 @@ unsafe extern "C" {
     fn SHA256_Update(sha: *mut Sha256Ctx, data: *const u8, len: usize) -> core::ffi::c_int;
     fn SHA256_Final(out: *mut u8, sha: *mut Sha256Ctx) -> core::ffi::c_int;
 
-    /// Writes the SHA-256 digest of `len` bytes at `data` to `out`.
-    ///
-    /// # Safety
-    ///
-    /// `data` must be valid for reads of `len` bytes and `out` must be valid for writes of
-    /// `SHA256_DIGEST_LENGTH` bytes.
-    pub(super) fn SHA256(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
-
     /// Encrypts `in_len` bytes from `in_` with the given key and nonce and writes the result to
     /// `out`. If `in_` and `out` alias, they must be equal. The initial block counter is specified
     /// by `counter`.
@@ -122,5 +114,17 @@ impl Drop for Sha256Ctx {
         unsafe {
             explicit_memory::mandatory_memset(self.0.get().cast::<u8>(), 0, size_of::<Self>());
         }
+    }
+}
+
+/// Writes the SHA-256 digest of `data` to `out`.
+pub fn sha256(data: &[u8], out: &mut [u8; SHA256_DIGEST_LENGTH]) {
+    let mut ctx = Sha256Ctx::uninit();
+    // SAFETY: `ctx` is valid storage for a `SHA256_CTX`; `init`, `update`, and `finish` are
+    // called in order, and `Sha256Ctx::drop` scrubs `ctx` in place before returning.
+    unsafe {
+        Sha256Ctx::init(&mut ctx);
+        Sha256Ctx::update(&mut ctx, data);
+        Sha256Ctx::finish(&mut ctx, out);
     }
 }
