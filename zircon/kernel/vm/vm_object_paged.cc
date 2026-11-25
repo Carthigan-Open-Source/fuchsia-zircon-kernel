@@ -19,6 +19,8 @@
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
+#include <new>
+
 #include <arch/ops.h>
 #include <fbl/alloc_checker.h>
 #include <ktl/algorithm.h>
@@ -770,6 +772,16 @@ zx_status_t VmObjectPaged::CreateClone(Resizability resizable, SnapshotType type
     return ZX_ERR_OUT_OF_RANGE;
   }
 
+  // Pre-allocate storage for VmObjectPaged before CreateCloneLocked links the new VmCowPages into
+  // the hierarchy so that wrapping the child VmCowPages cannot fail on OOM.
+  static_assert(alignof(VmObjectPaged) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
+  fbl::AllocChecker ac;
+  void* vmo_mem = ::operator new(sizeof(VmObjectPaged), ac);
+  if (!ac.check()) {
+    return ZX_ERR_NO_MEMORY;
+  }
+  auto free_vmo_mem = fit::defer([vmo_mem] { ::operator delete(vmo_mem, sizeof(VmObjectPaged)); });
+
   fbl::RefPtr<VmObjectPaged> vmo;
 
   {
@@ -796,12 +808,9 @@ zx_status_t VmObjectPaged::CreateClone(Resizability resizable, SnapshotType type
     if (can_block_on_page_requests()) {
       options |= kCanBlockOnPageRequests;
     }
-    fbl::AllocChecker ac;
     auto [child, child_lock] = (*result).take();
-    vmo = fbl::AdoptRef<VmObjectPaged>(new (&ac) VmObjectPaged(options, ktl::move(child)));
-    if (!ac.check()) {
-      return ZX_ERR_NO_MEMORY;
-    }
+    free_vmo_mem.cancel();
+    vmo = fbl::AdoptRef<VmObjectPaged>(new (vmo_mem) VmObjectPaged(options, ktl::move(child)));
     Guard<CriticalMutex> child_guard{AdoptLock, vmo->lock(), ktl::move(child_lock)};
     DEBUG_ASSERT(vmo->self_locked()->GetMappingCachePolicyLocked() == ARCH_MMU_FLAG_CACHED);
 

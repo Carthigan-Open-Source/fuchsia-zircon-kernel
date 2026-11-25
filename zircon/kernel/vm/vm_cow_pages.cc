@@ -1077,6 +1077,7 @@ VmCowPages::~VmCowPages() {
   // something when wrong with completing construction, or if it is fully in the Dead state, nothing
   // in between.
   DEBUG_ASSERT(life_cycle_locked() == LifeCycle::Init || life_cycle_locked() == LifeCycle::Dead);
+  DEBUG_ASSERT(children_list_.is_empty());
   // The discardable tracker is unlinked explicitly in the destructor to ensure that no RefPtrs can
   // be constructed to the VmCowPages from here. See comment in
   // DiscardableVmoTracker::DebugDiscardablePageCounts that depends upon this being here instead of

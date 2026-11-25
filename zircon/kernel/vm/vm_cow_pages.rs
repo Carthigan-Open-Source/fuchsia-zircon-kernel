@@ -3409,6 +3409,13 @@ struct VmCowPagesState {
     constants::kVmCowPagesStateAlign,
 );
 
+impl Drop for VmCowPagesState {
+    fn drop(&mut self) {
+        debug_assert!(self.parent.get_inner_mut().is_none());
+        debug_assert_eq!(*self.children_list_len.get_inner_mut(), 0);
+    }
+}
+
 bitflags! {
     #[repr(transparent)]
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
