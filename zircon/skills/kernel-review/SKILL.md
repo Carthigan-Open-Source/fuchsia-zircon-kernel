@@ -76,14 +76,19 @@ structured summary containing:
     arch-specific directories modified, plus any user-requested architectures)
     and whether `//zircon/kernel` is modified.
 4.  Applicability flags for conditional steps:
-    * **Step 3 (babeldiff)**: Does the commit implement existing C++ logic in
-      Rust? (If yes, list the corresponding C++ and Rust file paths.)
+    * **Step 3 (babeldiff)**: Does the commit port existing C++ production code,
+      unit/integration tests, or userspace tools/FIDL services to Rust? (If yes,
+      list the corresponding C++ and Rust file paths.)
     * **Step 6 (Concurrency)**: Does the diff or affected code involve locks,
       atomics, `UnsafeCell`, `spin_loop` / CPU yield hints, parallelism, or data
       structures shared concurrently across CPUs?
     * **Step 7 (Provenance)**: Does the diff manipulate raw pointers, store
-      tagged pointers inside integer/atomic words, or notionally implement/run
-      an allocator?
+      tagged pointers inside integer/atomic words, notionally implement/run an
+      allocator, project pinned structs (`project()`) alongside callback/raw
+      pointers, implement or derive `Recyclable` / `UniquePtr` / `RefPtr`
+      lifecycle hooks, wrap zero-sized `OpaqueFacade` types, expose `&'static T`
+      references to boot-initialized globals, or hold references (`&Thread`,
+      `&Self`) across blocking, rescheduling, or VM-exit calls?
     * **Step 8 (Unsafe)**: Does the diff add, modify, or rely on `unsafe`
       blocks, functions, traits, inline `asm!`, `#[pin_data]` / `!Unpin` pinning
       guarantees, panic/halt handlers, or safe APIs in modules that uphold
@@ -96,8 +101,12 @@ against the following criteria:
 
 1.  Has appropriate [tag] on the subject line.
 2.  Has appropriate subject description.
-3.  Contains a meaningful description, rationale and motivation of the contents
-    of the commit.
+3.  Contains a clear high-level motivation ("why" we are making this change now
+    and what purpose it serves) and explicitly frames what kind of change it is
+    (e.g., 1:1 C++-to-Rust conversion, non-functional tech-debt cleanup,
+    prerequisite refactoring for an upcoming feature, bug fix, or intentional
+    behavioral change)—not merely a mechanical line-by-line summary of "what"
+    the code diff does.
 4.  The commit does not contain changes that seem out of place, bundle unrelated
     subsystem edits, or mix secondary refactorings/optimizations into a port or
     delicate concurrency/lock-free change beyond what the commit message
@@ -115,9 +124,11 @@ against the following criteria:
     commit message.
 
 Commit messages tend to be fairly subjective. Your report should consider
-absence of a [tag], a commit message that looks like a placeholder, or
-substantive out-of-scope changes bundled into the commit (criterion 4) as
-serious issues; other wording preferences should be minor recommendations.
+absence of a [tag], a commit message that looks like a placeholder, a commit
+message that catalogues only mechanical "what" details without explaining "why"
+or the nature of the change (criterion 3), or substantive out-of-scope changes
+bundled into the commit (criterion 4) as serious issues; other wording
+preferences should be minor recommendations.
 
 ### 2. Build and Test (`Model: "flash"` for execution; `pro` for complex failure diagnosis)
 
@@ -271,10 +282,15 @@ report on its findings:
 * **Preserve Existing C++ Tests & Verify 1:1 Test Case Parity**:
     1.  Existing C++ unit test files (`*_tests.cc` / `UNITTEST(...)`) must
         **not** be deleted in the same CL that ports a component or adds Rust
-        unit tests, unless there is a fundamental conflict where both cannot
-        coexist. C++ tests validate the FFI shims/facades and behavioral parity
-        and should remain in-tree until the C++ FFI facades are pruned in a
-        follow-up CL.
+        unit tests while C++ headers or FFI facades remain, unless there is a
+        fundamental conflict where both cannot coexist—C++ tests validate the
+        FFI shims/facades and behavioral parity and should remain in-tree until
+        the C++ FFI facades are pruned in a follow-up CL. Conversely, when a CL
+        **completely deletes** the C++ implementation and headers (leaving no
+        C++ FFI shims or facades to validate) and the Rust test suite exercises
+        the full path end-to-end, retire the duplicate `*_tests.cc` file in the
+        same CL and give the Rust test suite the canonical `<name>_tests` name
+        (without a `_rust` suffix).
     2.  **1:1 Test Case & Parameterized Variant Parity**: Enumerate every `TEST`
         / `UNITTEST` in the C++ test file—and every enum variant or mode in
         parameterized test helpers (e.g., `Signal::kKill` and
@@ -367,11 +383,17 @@ report on its findings:
         (e.g., `VmSlotPageStorage`, `VmLz4Compressor`), name the Rust struct
         after the C++ class directly rather than `CppFoo` plus a `pub type Foo =
         CppFoo` alias.
-* **No Manual Duplication of SDK/Shared Definitions & Proper `bindgen` Usage**:
-    1.  Do not manually redeclare constants, bitflags, or structs from
-        `sdk/lib/...` or `zircon/system/public/...` (e.g., `zbi-format`) inside
-        kernel `*_ffi.rs` files; use existing crates in `sdk/lib/rust` or
-        generate bindings in the owning library.
+* **No Manual Duplication of SDK, Arch, or Shared Kernel Definitions & Proper
+  `bindgen` Usage**:
+    1.  Do not manually redeclare constants, bitflags, structs, register/MMU
+        definitions, or `.S` assembly entry points from `sdk/lib/...`,
+        `zircon/system/public/...` (e.g., `zbi-format`), or shared internal
+        kernel/arch headers (e.g., `<arch/x86/mmu.h>`,
+        `<page_tables/x86/constants.h>`, `secondary.S` paddr helpers,
+        `exceptions.S` handlers, or `arch_rs` `xgetbv`/`xsetbv`/`x86_cpu_ibpb`)
+        inside callers or `*_ffi.rs` files; use existing crates in
+        `sdk/lib/rust`, or bind and re-export them from the owning `arch_rs` or
+        subsystem library so shared definitions stay single-sourced.
     2.  When `bindgen` is used, ensure it follows standard Fuchsia bindgen
         workflows rather than ad-hoc checked-in copies paired with
         `LINT.IfChange` / `LINT.ThenChange` comments against C headers.
@@ -392,16 +414,27 @@ report on its findings:
         methods already exposed via `Deref<Target = Base>`).
     4.  Prefer existing in-tree utilities (`zr::slice_from_raw_parts` /
         `zr::slice_from_raw_parts_mut` for C/FFI `(ptr, len)` pairs where `ptr`
-        may be null when `len == 0`, `zr::defer`, `Box::try_pin_init`,
-        `write_pin_init`, `pin_init::pin_init_array_from_fn`,
-        `fbl::Vector::truncate`, `fbl::StringBuffer`, `&CStr` with `{:s}` in
-        `kprint!`, `DurationMono::from_seconds(1).into_nanos()`, and
+        may be null when `len == 0`, `zr::defer`, `zr::InlineFn` /
+        `zr::SendInlineFnMut`, `Box::try_pin_init`, `write_pin_init`,
+        `pin_init::pin_init_array_from_fn`, `fbl::Vector::truncate`,
+        `fbl::StringBuffer`, `&CStr` with `{:s}` in `kprint!`,
+        `DurationMono::from_seconds(1).into_nanos()`, and
         `UnsafeCell::get_mut()` when holding `Pin<&mut Self>`) over
         `core::slice::from_raw_parts[_mut]` on potentially null empty pointers,
-        hand-rolled `Drop` cleanup structs, hand-rolled `unsafe` closures,
-        custom buffer types, magic numbers (`1_000_000_000`), or raw pointer
-        dereferences in `Drop`.
-    5.  **Uninitialized Out-Buffers & Signed C Return Casts**: Take `&mut
+        hand-rolled `Drop` cleanup structs, bespoke `(func, ctx)` closure
+        erasure structs and `extern "C"` trampolines, hand-rolled `unsafe`
+        closures, custom buffer types, magic numbers (`1_000_000_000`), or raw
+        pointer dereferences in `Drop`.
+    5.  **No New Kernel `libc` C Wrappers & `snprintf` Length Hygiene**: Never
+        add new Rust FFI shims around legacy kernel `libc` C functions (e.g.,
+        `rand()`/`srand()` in `zircon/kernel/lib/libc/src/`); use native in-tree
+        Rust crates and kernel facilities instead (e.g., `rand::rngs::SmallRng`
+        seeded via `global_prng::draw`). When C++ formats a stack buffer via
+        `snprintf(buf, sizeof(buf), ...)` for a Rust FFI function taking `(const
+        char*, size_t)` that truncates to `ZX_MAX_NAME_LEN - 1`, pass
+        `strlen(buf)` rather than manually clamping `snprintf`'s `int` return
+        value.
+    6.  **Uninitialized Out-Buffers & Signed C Return Casts**: Take `&mut
         [MaybeUninit<u8>]` rather than `&mut [u8]` for destination/output byte
         buffers (e.g., compression, decompression, or VMO/crashlog reads) so
         callers do not have to zero-initialize buffers up front. Never cast
@@ -449,12 +482,15 @@ report on its findings:
         `<zircon/assert.h>`, use `#if ZX_DEBUG_ASSERT_IMPLEMENTED` consistently.
     4.  **Control-Flow, Panic Formatting, & Helper Parity**: Keep function
         boundaries and control flow aligned with C++ (avoid inventing extra
-        helper functions like `flush_range` or `#[cold] fn unexpected_*` when
-        inline code or `panic!` suffices, and flag edits to existing functions
-        outside the scope of the port). Use existing string-formatting helpers
-        (e.g., `page_state_to_string(state)`) instead of `{:?}` (`Debug`) when
-        matching C++ panic/log messages, and omit trailing `\n` in Rust `panic!`
-        messages.
+        helper functions like `flush_range` or manual `if cond { #[cold]
+        #[inline(never)] fn panic_*() -> ! { panic!(...) } }` invariant wrappers
+        when inline code, `panic!`, or Zircon's `assert!`—which already emits
+        its `__assert_failed` panic path cold and out-of-line—suffices, and flag
+        edits to existing functions outside the scope of the port). Use existing
+        string-formatting helpers (e.g., `page_state_to_string(state)`) instead
+        of `{:?}` (`Debug`) when matching C++ panic/log messages, and omit
+        trailing `\n` in Rust `panic!` messages.
+
     5.  **Hardware Wait & Mitigation Ordering**: When porting sensitive hardware
         synchronization, CPU vulnerability mitigations (e.g., RSB stuffing via
         `x86_ras_fill`), or idle wait sequences (e.g., `MONITOR`/`MWAIT`),
@@ -465,15 +501,30 @@ report on its findings:
         protects.
 * **Orphaned Cross-Language FFI, C++ Header, `BUILD.gn`, & Doc Dead-Code
   Audit**: Audit both the ported module and any collaborating modules for code
-  or doc links made dead by the port:
+  or doc links made dead by the port, **without deleting cohesive, tested
+  general-purpose APIs from shared foundational library crates** (`fbl`, `zr`,
+  `ksync`, `sync`, etc., such as `WavlTree` traversal methods and their unit
+  tests) merely because one downstream subsystem stopped calling them (dead-code
+  pruning applies to transitional FFI shims, C++ facade overloads, and
+  subsystem-internal helpers):
     1.  **Dead C++ Methods, FFI Shims, Orphaned Comments, &
-        `#![allow(dead_code)]` Helpers**: Remove C++ declarations, `.cc`
-        forwarding shims, orphaned Doxygen or block comments left behind when
-        their corresponding C++ function or struct is deleted/moved, `rust_*` /
-        `cpp_*` FFI entry points, and unused Rust methods (including dead
-        helpers masked by crate-level `#![allow(dead_code)]`) that have no
-        remaining callers once callers move to Rust, and tighten the
-        corresponding Rust functions' visibility (`fn` or `pub(super)`).
+        `#![allow(dead_code)]` Helpers**: Omit `pub` on `#[unsafe(no_mangle)]`
+        `rust_*` FFI entry points (`#[unsafe(no_mangle)]` already exports the
+        symbol at link time for C++, while `pub` pollutes `pub mod` Rust APIs
+        and inline `mod tests` can access private items via `use super::*`).
+        Remove C++ declarations, dead C++ overloads, lockdep tokens, uncalled
+        C++ `AssertLayout()` helpers, `.cc` forwarding shims, orphaned Doxygen
+        or block comments left behind when their corresponding C++ function or
+        struct is deleted/moved, `rust_*` / `cpp_*` FFI entry points, duplicate
+        `zr::static_assert!` size/align checks across files, unused
+        `#[derive(Default)]` attributes, unused linker `static`s, and unused
+        Rust methods (including dead helpers masked by crate-level
+        `#![allow(dead_code)]`) that have no remaining callers once callers move
+        to Rust; tighten remaining Rust functions' visibility (`fn` or
+        `pub(super)`) and gate helpers/statics whose only remaining callers are
+        unit tests or non-x64 FFI behind `#[cfg(ktest)]` or matching
+        `#[cfg(target_arch = ...)]` (guarding non-arch C++ FFI headers/GN
+        sources with `#ifndef ARCH_...` and `if (current_cpu != ...)`).
     2.  **Orphaned FFI-Only Parameters & Conversion Helpers**: Remove Rust
         helpers or parameters that only existed to serve removed C++ FFI callers
         (e.g., C++-supplied `now` timestamps on `*_with_ticks` wrappers, unused
@@ -486,13 +537,17 @@ report on its findings:
         C++ definitions, `bindgen` allowlist entries, and `zr::static_assert!`
         checks that kept them alive solely for layout assertions.
     4.  **Empty `*_ffi.h` Headers, Unused `#include`s/`deps`, & Stale `bindgen`
-        Rules**: Delete emptied `*_ffi.h` headers, remove unused `#include`s and
-        forward declarations from modified `.h`/`.cc` files, prune unused C++
-        `deps` and stale single-file `source_set`s in `BUILD.gn` once `.cc`
-        includes are removed, and omit disallowed `output_name`/`edition` args,
-        redundant `function_allowlist = []`, or unreachable `type_blocklist`
-        entries (under `--no-recursive-allowlist` + `opaque_types`) in
-        `kernel_bindgen_crate` (`BUILD.gn`).
+        Rules**: Delete emptied `*_ffi.h` headers, remove unused `#include`s
+        (including unused umbrella `#include`s in shared `test_helper.h`
+        headers) and forward declarations from modified `.h`/`.cc` files, prune
+        unused C++ `deps` and stale single-file `source_set`s in `BUILD.gn` once
+        `.cc` includes are removed, migrate `BUILD.gn` `deps` from C++
+        `source_set`/`:headers` targets to `-rs`/`_rs` Rust targets when callers
+        move to Rust (e.g., `"//src/lib/lazy_init:lazy_init_rs"` rather than
+        `"//src/lib/lazy_init"`), and omit disallowed `output_name`/`edition`
+        args, redundant `function_allowlist = []`, or unreachable
+        `type_blocklist` entries (under `--no-recursive-allowlist` +
+        `opaque_types`) in `kernel_bindgen_crate` (`BUILD.gn`).
     5.  **Documentation Link & Identifier Hygiene (`doc_checker`, `*.md`)**:
         When `.cc`/`.h`/`.rs` files are deleted, moved, or ported, or when type
         names are changed, search `docs/` and in-tree Markdown files (including
@@ -572,17 +627,28 @@ subagent evaluates:
       `#[allow(improper_ctypes_definitions)]`, `fbl::RefPtr` -> `&T` FFI
       forwarding preserves null handling or `DEBUG_ASSERT(ptr)`, and mutating
       C++ `extern "C"` declarations take non-`const` `T*`.
-    * No orphaned C++ methods, orphaned Doxygen/block comments left above
-      unrelated declarations, `rust_*`/`cpp_*` FFI shims, `as_raw`/`from_raw`
-      helpers, `#![allow(dead_code)]`-masked dead methods, layout-only C++
+    * No `pub` on `#[unsafe(no_mangle)]` `rust_*` FFI entry points, orphaned C++
+      methods/overloads/lockdep tokens/`AssertLayout()`, orphaned Doxygen/block
+      comments left above unrelated declarations, `rust_*`/`cpp_*` FFI shims,
+      `as_raw`/`from_raw` helpers, `#![allow(dead_code)]`-masked dead methods,
+      unused `#[derive(Default)]`/linker statics/duplicate `zr::static_assert!`s
+      (gate test-only/arch-only helpers behind `#[cfg(ktest)]` or
+      `#[cfg(target_arch = ...)]`, without deleting cohesive general-purpose
+      APIs from shared library crates like `fbl`/`zr`/`ksync`), layout-only C++
       structs/enums (`OpaqueStorage`/`StateLayout` when C++ only uses
-      `T&`/`T*`), empty `*_ffi.h` headers, unused `#include`s/forward
-      declarations, unused C++ `BUILD.gn` `deps`/stale `source_set`s, disallowed
-      `kernel_bindgen_crate` args (`output_name`, `edition`) or redundant
-      allowlists/blocklists, or broken/stale `docs/`, `README.md`, `DESIGN.md`,
-      or `.agents/` Markdown links and architectural type lists (`doc_checker`).
-    * No manual duplication of `sdk/lib/...` definitions, misuse of `bindgen`
-      with `LINT.IfChange`, or Rust definitions inside `bindgen` `raw_lines`.
+      `T&`/`T*`), empty `*_ffi.h` headers, unused `#include`s (including
+      umbrella `test_helper.h` headers)/forward declarations, unused C++
+      `BUILD.gn` `deps`/stale `source_set`s or C++ `:headers` groups where a
+      Rust `-rs`/`_rs` target is needed, disallowed `kernel_bindgen_crate` args
+      (`output_name`, `edition`) or redundant allowlists/blocklists, or
+      broken/stale `docs/`, `README.md`, `DESIGN.md`, or `.agents/` Markdown
+      links and architectural type lists (`doc_checker`).
+    * No manual duplication of `sdk/lib/...`, `zircon/system/public/...`, or
+      shared internal kernel/arch header/assembly definitions (bind/re-export
+      from the owning `arch_rs` or subsystem crate), no new Rust FFI wrappers
+      around legacy kernel `libc` C functions (e.g., `rand()`), no misuse of
+      `bindgen` with `LINT.IfChange`, and no Rust definitions inside `bindgen`
+      `raw_lines`.
     * Proper `Pin` / `#[pin_data]` hygiene (`#[pin] _pin:
       PhantomData<PhantomPinned>` rather than unpinned
       `PhantomData<PhantomPinned>` or FFI-unsafe bare `PhantomPinned`, no
@@ -667,8 +733,14 @@ directory and analysis goal:
   `eng`) and `lk_debug_level_0` (`LK_DEBUGLEVEL=0`, debug assertions disabled as
   in `user` / `userdebug`, useful when `DEBUG_ASSERT` / `debug_assert!` checks
   obscure hot-path codegen), plus any active toolchain variant suffix (e.g.,
-  `-kasan`). Never use `static-checks` (`kernel_<arch>.static-checks`), which
-  compiles unoptimized (`optimization_mode = "none"`) for static lints only.
+  `-kasan`). In `thorough` mode (or when a large dispatcher's only other callers
+  are `#[cfg(ktest)]` unit tests), inspect `lk_debug_level_0/vmzircon` as well:
+  when `#[cfg(ktest)]` callers are compiled out, ThinLTO can inline a
+  multi-kilobyte single-caller handler (e.g., `vmexit_handler`) into a
+  thread-blocking loop and pin every cold arm's stack spills across
+  `block`/`HLT` unless marked `#[inline(never)]`. Never use `static-checks`
+  (`kernel_<arch>.static-checks`), which compiles unoptimized
+  (`optimization_mode = "none"`) for static lints only.
 * **Kernel binary (`<kernel_target>`)**: Use `vmzircon.with-tests` when unit
   tests are enabled in the switchset (such as `lk_debug_level_2`, matching `eng`
   builds and required when disassembling test symbols), or `vmzircon` for a
@@ -694,12 +766,48 @@ directory and analysis goal:
     diff), evaluate the disassembly and prepare a report on any issues and
     potential improvements that could be made. Explicitly check for and
     consider:
-    * **Unnecessary or excessive stack usage**: Watch for large stack frames or
-      avoidable stack allocations/copies in kernel code.
-    * **Cold-path outlining (`core::hint::cold_path()`)**: Check whether rare,
-      fallback, or diagnostic branches inlined into hot paths need
-      `core::hint::cold_path()` to move cold code out of the hot instruction
-      stream.
+    * **Unnecessary or excessive stack usage & SafeStack spills**: Watch for
+      large stack frames or avoidable stack allocations/copies in kernel code:
+        * **Address-taking assertions on hot paths (`lk_debug_level_2`)**:
+          Prefer `debug_assert!(a != b)` / `debug_assert!(a == b)` over
+          `debug_assert_ne!` / `debug_assert_eq!` on hot paths (context
+          switches, page faults, lock operations, VM exits); the `_*_ne!` /
+          `_*_eq!` macros expand to `assert_failed(&a, &b, ...)` and force
+          stack/SafeStack address-taking spills that grow frames and inhibit
+          ThinLTO inlining.
+        * **`&SmallStruct` SafeStack entry spills**: Pass small `Copy` structs
+          or scalar fields by value rather than `&Struct` to out-of-line helpers
+          called from hot entry paths so the caller does not unconditionally
+          spill the struct onto SafeStack just to pass its address.
+        * **SafeStack tail-call inhibition**: Watch for inlining a helper with a
+          large stack/SafeStack buffer (e.g., `BatchPQRemove`) into a wrapper
+          that otherwise tail-calls a slow path with its own buffer: on x86_64
+          (`-fsanitize=safe-stack`), any local SafeStack allocation prevents
+          tail-call optimization and stacks both frames together.
+    * **Cold-path outlining (`core::hint::cold_path()` & cold `dprintf!`)**:
+      Check whether rare, fallback, or diagnostic branches inlined into hot
+      paths need `core::hint::cold_path()` to move cold code out of the hot
+      instruction stream. Inside hot loops and dispatchers, outline cold
+      multi-argument `dprintf!` / `kprintln!` diagnostic blocks into `#[cold]
+      #[inline(never)]` helpers taking scalar arguments so
+      `[core::fmt::rt::Argument; N]` buffers are not allocated in the hot
+      function's SafeStack prologue.
+
+    * **Struct hot-field ordering (`disp8` vs. `disp32`), cross-language `asm!`
+      inlining, & duplicate TLS/constant checks**:
+        * On performance-critical structs containing large aligned
+          arrays/buffers (e.g., `>= 128 B`), check whether `repr(Rust)` places
+          the large buffer at offset `0` and pushes hot scalar/pointer/atomic
+          fields past `+0x7f` (`disp32` on x86_64); use `#[repr(C)]` with hot
+          fields first (`+0x00..+0x7f`, `disp8`) and large cold buffers last.
+        * On tiny hot-path `#[unsafe(no_mangle)] extern "C" fn` FFI shims
+          wrapping inline `asm!`, add `#[inline]` (with
+          `#[expect(unused_attributes)]` if needed) so cross-language ThinLTO
+          emits `inlinehint` and inlines them into C++ callers.
+        * Avoid re-fetching `thread::current_get()` (and repeating `l2`
+          null/alignment `ub_check`s) across helper calls when `t` was already
+          fetched, and precompute `const` `[u32; N]` arrays instead of calling
+          `.as_chunks::<N>()` at runtime on constant byte slices.
     * **Rust raw-pointer dereference alignment checks in debug builds**: In
       Rust, dereferencing a raw pointer (`*ptr`, `&*ptr`, `&mut *ptr`,
       `(*ptr).field`, `NonNull::as_ref`, etc.) can, in debug builds (such as
@@ -776,38 +884,85 @@ Prepare a report on your findings.
 ### 7. Provenance (`Model: "inherit"`)
 
 If Step 0 determined that the change is manipulating raw pointers, storing
-tagged pointers in integer/atomic words, or notionally running some kind of
-allocator and hence might need to be examined for provenance, continue;
-otherwise skip.
+tagged pointers in integer/atomic words, notionally running some kind of
+allocator, projecting pinned structs alongside callback/raw pointers,
+implementing/deriving `Recyclable`/`UniquePtr`/`RefPtr` lifecycle hooks,
+wrapping zero-sized `OpaqueFacade` types, exposing `&'static T` boot globals, or
+holding references across blocking/rescheduling/VM-exit calls and hence might
+need to be examined for provenance, continue; otherwise skip.
 
 Spawn a `Model: "inherit"` subagent to perform a careful analysis of the changed
 code and existing code against the rules of Rust provenance and prepare a
 thorough report, specifically checking:
 
-* **No Read-Only Reference Round-Trips**: Never convert a `NonNull<T>` or `*mut
-  T` into a shared reference `&T` and then cast back to `*const T` / `*mut T`
-  (e.g., `core::ptr::from_ref(x.foo()).cast_mut()`) when the stored pointer can
-  be returned directly via `.as_ptr()`.
-* **Tagged-Pointer Atomics (`AtomicPtr<T>`)**: When an atomic state or lock word
-  packs a pointer alongside low-bit state flags (e.g., `Thread* |
-  STATE_FLAG_CONTESTED`), type the field as `AtomicPtr<T>` (using
-  `.map_addr(...)` to set or mask flags) or `zr::AtomicConstPtr<T>` rather than
-  `AtomicUsize`, preserving Strict Provenance without needing
-  `core::ptr::with_exposed_provenance`.
+* **No Read-Only Reference Round-Trips or Zero-Sized `&OpaqueFacade`
+  Coercions**: Never convert a `NonNull<T>` or `*mut T` into a shared reference
+  `&T` and then cast back to `*const T` / `*mut T` (e.g.,
+  `core::ptr::from_ref(x.foo()).cast_mut()`) when the stored pointer can be
+  returned directly via `.as_ptr()`. In particular, never auto-dereference
+  `Pin<UniquePtr<Facade>>` or `RefPtr<Facade>` wrapping a 0-byte
+  `fbl::OpaqueFacade` (`size_of == 0`) to `&Self` and cast
+  `from_ref(self).cast_mut()`—that shrinks provenance to `[addr, addr)` (0
+  bytes) before C++ accesses non-zero offsets or passes embedded Rust subobjects
+  back to Rust under ThinLTO; extract raw pointers directly via
+  `UniquePtr::as_ptr` / `RefPtr::as_ptr`.
+* **Tagged-Pointer Atomics (`AtomicPtr<T>`) & Hardware Register Provenance
+  Exposure**: When an atomic state or lock word packs a pointer alongside
+  low-bit state flags (e.g., `Thread* | STATE_FLAG_CONTESTED`), type the field
+  as `AtomicPtr<T>` (using `.map_addr(...)` to set or mask flags) or
+  `zr::AtomicConstPtr<T>` rather than `AtomicUsize`, preserving Strict
+  Provenance without needing `core::ptr::with_exposed_provenance`. Conversely,
+  when writing a Rust pointer (such as `HOST_RSP` or `HOST_IDTR_BASE`) as an
+  integer into a hardware/VMCS register from which the CPU or assembly later
+  restores a register and accesses memory directly, use `.expose_provenance() as
+  u64` rather than `.addr() as u64`.
 * **Pointer Cast Hygiene**: Prefer `core::ptr::from_ref(x)` /
   `core::ptr::from_mut(x)` with `.cast::<T>()`, `.cast_const()`, `.cast_mut()`,
-  and `MaybeUninit::as_mut_ptr()` over chained `as *const _ as *mut _` casts or
-  `Box::as_ptr(&uninit_box).cast()`. When obtaining a mutable pointer to
-  interior-mutable state from a shared reference (`&self`), call `.get()`
-  directly on the inner `UnsafeCell` or `zr::OpaqueBytes` field rather than
-  casting the outer `&self` via `self as *const _ as *mut _`.
+  `NonNull::from(&mut slot).cast()` (over `NonNull::new_unchecked`),
+  `NonZero::new(addr).map(NonNull::with_exposed_provenance)` (for syscall-mapped
+  addresses), and `MaybeUninit::as_mut_ptr()` over chained `as *const _ as *mut
+  _` casts or `Box::as_ptr(&uninit_box).cast()`. When obtaining a mutable
+  pointer to interior-mutable state from a shared reference (`&self`), call
+  `.get()` directly on the inner `UnsafeCell` or `zr::OpaqueBytes` field rather
+  than casting the outer `&self` via `self as *const _ as *mut _`.
+* **No `&'static T` Materialization Before All Writes to a `Freeze` Global
+  Complete**: Returning `&'static T` where `T: Freeze` (contains no
+  `UnsafeCell`) promises LLVM and Stacked/Tree Borrows that all bytes of `T` are
+  immutable for the entire `'static` lifetime—dropping a local binding does
+  **not** end `'static`. Never call a helper that materializes `&'static T`
+  during boot initialization if any field of that global is written afterward;
+  populate a stack-local `T` and write the global once at the end of init, or
+  return `Copy` values via `*STATIC.as_ptr()` / `&raw const`.
+* **Complete `Pin::as_mut().project()` Writes Before Deriving Raw Callback
+  Pointers**: Never derive a raw pointer for callbacks from `&pinned_box` before
+  calling `pinned_box.as_mut().project()`—`project()` retags `Unpin` fields as
+  `Unique` (`&mut`), invalidating pointers previously derived from `&Self`.
+  Finish all `as_mut().project()` mutations first, then convert to `UniquePtr` /
+  `Box` and obtain the raw pointer via `UniquePtr::as_ptr(&val)` (without going
+  through `Deref`).
+* **No `#[derive(Recyclable)]` When Concurrent Callbacks Hold `&Self`**:
+  `#[derive(Recyclable)]` invokes `kalloc::Box::from_non_null(ptr)` (forming
+  `&mut Self` and popping `SharedReadOnly` tags on `Freeze` fields) *before*
+  `PinnedDrop::drop` runs. If `Timer`, IRQ, or `Thread` callbacks may hold
+  `&Self` or `&Subfield` until explicitly unregistered, implement `unsafe impl
+  Recyclable` manually and cancel/unregister all concurrent callbacks through
+  `&Self` or raw pointers *before* calling `Box::from_non_null(ptr)`.
 * **Borrow Lifetimes & Function-Entry Protectors Across Blocking / Unlock /
-  Deallocation**: Ensure references materialized from raw pointers in FFI
-  trampolines or blocking helpers end their lexical/lifetime scope before any
-  call (`scheduler::block`, unlock, or free) during which another CPU may
-  destroy or mutate the pointee, and ensure `&self` methods on types subject to
-  concurrent destruction after an atomic unlock contain zero bare `Freeze` bytes
-  (all fields wrapped in `UnsafeCell` or atomics).
+  Deallocation / Rescheduling**: Ensure references materialized from raw
+  pointers in FFI trampolines or blocking helpers end their lexical/lifetime
+  scope before any call (`scheduler::block`, unlock, or free) during which
+  another CPU may destroy or mutate the pointee, and ensure `&self` methods on
+  types subject to concurrent destruction after an atomic unlock contain zero
+  bare `Freeze` bytes (all fields wrapped in `UnsafeCell` or atomics). Likewise,
+  never hold a whole-struct `&Thread` binding across *any* potentially blocking,
+  mutex-acquiring, allocating, or VM-exit call (`KMutex`, `kalloc`,
+  `vmexit_handler`) with preemption/interrupts enabled: even though the `Thread`
+  remains alive, any context switch or CPU migration forms `&mut` subfield
+  borrows from `*mut Thread` in the scheduler, popping `&Thread`'s Stacked
+  Borrows tag before subsequent method calls retag `&Thread`; keep `*mut Thread`
+  across loop/blocking boundaries and form short-lived `unsafe { &*thread }`
+  temporaries per non-blocking call (or bind `&Thread` only while interrupts and
+  preemption are disabled).
 
 ### 8. Unsafe (`Model: "inherit"`)
 
@@ -936,37 +1091,52 @@ correctly formatted (ensure any working-tree changes made by `fx format-code`
 are reverted after capturing the diff so the working tree remains clean). For
 any `.rs`, `.cc`, and `.h` files in the commit, explicitly check all added lines
 to make sure they are `<=100` characters in width—including comments (`//`,
-`///`) and code/strings inside macro invocations (`dprintf!`, `kprintln!`,
-`assert!`, etc.) that `fx format-code` (`rustfmt`) does not wrap. If `fx
-format-code` (`rustfmt`) struggles with multi-line attributes in Rust macros
-(such as `#[doc = concat!(...)]`), suggest restructuring them onto single lines
-for idempotent formatting; if `rustfmt` reformats macro invocations (such as
-`cfg_select!`) in a way that strips inner `// SAFETY:` comments, require adding
-`#[rustfmt::skip]` to the enclosing function or moving the comments outside the
-macro to preserve safety documentation.
+`///`, `//!`), code/strings inside macro invocations (`dprintf!`, `kprintln!`,
+`assert!`, etc.), and Rust function signature lines at 101+ columns where
+`rustfmt` wraps the opening `{` onto its own line without wrapping the signature
+itself (suggest a `where` clause). If `fx format-code` (`rustfmt`) struggles
+with multi-line attributes in Rust macros (such as `#[doc = concat!(...)]`),
+suggest restructuring them onto single lines for idempotent formatting; if
+`rustfmt` reformats macro invocations (such as `cfg_select!`) in a way that
+strips inner `// SAFETY:` comments, require adding `#[rustfmt::skip]` to the
+enclosing function or moving the comments outside the macro to preserve safety
+documentation.
 
 For Rust in places where doc comments can go (above functions, structs, members,
-etc) if there is a '//' comment determine if that is a mistake or should be a
-doc comment. In `///` doc comments, check that a blank `///` line separates any
-numbered or bulleted list from a subsequent paragraph.
+private types/constants with explanatory comments, etc.) if there is a '//'
+comment determine if that is a mistake or should be a doc comment. In both `///`
+and module-level `//!` doc comments, check that a blank `///` / `//!` line
+separates any numbered or bulleted list (`- `, `* `, `1. `) from **both** a
+preceding introductory line and a subsequent paragraph so `rustdoc` does not
+collapse list items into a single paragraph.
 
-Scan added identifiers (register/constant/type names), comments, strings, and
-the commit message for transposed-letter typos (e.g., `"TRASNIENTCFG"` instead
-of `"TRANSIENTCFG"`, `"readablity"` instead of `"readability"`) as well as
-common Gerrit Spellchecker warnings (e.g., `"re-use"` instead of `"reuse"`,
-`"defered"` instead of `"deferred"`).
+Scan added identifiers (register/constant/type names), comments, docstrings,
+strings, and the commit message for **non-ASCII Unicode punctuation** (em-dashes
+`—`, en-dashes `–`, curly smart quotes/apostrophes `“”‘’`, non-breaking
+spaces—flagged by Gerrit's `confusing_characters` check), repeated consecutive
+words (`"the the"`), British `-ise`/`-isation` spellings (`"initialised"` ->
+`"initialized"`), transposed-letter typos (e.g., `"TRASNIENTCFG"` instead of
+`"TRANSIENTCFG"`, `"readablity"` instead of `"readability"`), and common Gerrit
+Spellchecker warnings (e.g., `"re-use"` instead of `"reuse"`, `"defered"`
+instead of `"deferred"`).
 
-Check added or modified C++ and Rust files for common `clang-tidy` and header
-hygiene warnings: bare `TODO:` without a bug link or owner
-(`TODO(https://fxbug.dev/...):` for `google-readability-todo`), mismatched
-parameter names between `.h`/forward declarations and `.cc` definitions
+Check added or modified C++, Rust, and `BUILD.gn` files for common `clang-tidy`,
+header, and build hygiene warnings: any `TODO:` marker without a bug link or
+owner—including mid-line markers such as `// FOO TODO:`
+(`TODO(https://fxbug.dev/...):` for `google-readability-todo`), single-macro
+`#if defined(FOO)` / `#if !defined(FOO)` guards instead of concise `#ifdef FOO`
+/ `#ifndef FOO` with matching `#endif // FOO` comments
+(`readability-use-concise-preprocessor-directives`), mismatched parameter names
+between `.h`/forward declarations and `.cc` definitions
 (`readability-inconsistent-declaration-parameter-name`), missing direct
 `#include`s in `.h` / `*_layout.h` headers (Include-What-You-Use), signed
 integer operands in bitwise expressions (`bugprone-signed-bitwise`, e.g., use
 unsigned `14u` literals), Cisms in `.cc` translation units (`#include
-<stdbool.h>`, `(void)` parameter lists), and C++ methods modified to call
-`const` FFI functions that can now be marked `const`
-(`readability-make-member-function-const`).
+<stdbool.h>`, `(void)` parameter lists), C++ methods modified to call `const`
+FFI functions that can now be marked `const`
+(`readability-make-member-function-const`), unused `import("*.gni")` lines in
+modified `BUILD.gn` files, and missing `visibility = [ ":*" ]` on internal
+`*-bindings` GN targets.
 
 Summarize any issues in a report.
 
