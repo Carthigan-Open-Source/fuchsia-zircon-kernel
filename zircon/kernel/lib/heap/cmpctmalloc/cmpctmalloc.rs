@@ -98,7 +98,7 @@ use core::cmp::{max, min};
 use core::ffi::c_void;
 use core::mem::{align_of, size_of};
 use core::ptr;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bitflags::bitflags;
 use ksync::lock;
@@ -848,7 +848,12 @@ static THE_HEAP: SyncHeap = SyncHeap::new();
 /// releasing `TheHeapLock`) and written (in `cmpct_set_fill_on_alloc_threshold`) without holding
 /// `TheHeapLock`. `Ordering::Relaxed` is sufficient for all accesses because it is an independent
 /// configuration threshold with no dependent memory operations to synchronize.
+///
+/// Safety invariant: `FILL_ON_ALLOC_THRESHOLD` starts at `0` and is written at most once (gated by
+/// `FILL_ON_ALLOC_THRESHOLD_SET`), so its modification order is monotonically non-decreasing.
 static FILL_ON_ALLOC_THRESHOLD: AtomicUsize = AtomicUsize::new(0);
+/// Guards one-time initialization of [`FILL_ON_ALLOC_THRESHOLD`].
+static FILL_ON_ALLOC_THRESHOLD_SET: AtomicBool = AtomicBool::new(false);
 
 /// Asserts that `$cond` is true in debug builds and hints to the optimizer that it is
 /// always true in release builds.
@@ -1887,9 +1892,30 @@ pub unsafe fn cmpct_memalign(alignment: usize, size: usize) -> *mut c_void {
 }
 
 /// Zero-fill allocations smaller than `size`.
+///
+/// May be called at most once (during early boot in `vm_init`); subsequent calls panic so the
+/// threshold cannot be lowered after boot.
 #[inline]
 pub fn cmpct_set_fill_on_alloc_threshold(size: usize) {
+    assert!(
+        !FILL_ON_ALLOC_THRESHOLD_SET.swap(true, Ordering::Relaxed),
+        "cmpct_set_fill_on_alloc_threshold called more than once",
+    );
     FILL_ON_ALLOC_THRESHOLD.store(size, Ordering::Relaxed);
+}
+
+/// Returns the active fill-on-alloc threshold.
+///
+/// # Safety-usable invariant
+///
+/// `FILL_ON_ALLOC_THRESHOLD` starts at `0` and is written at most once via
+/// [`cmpct_set_fill_on_alloc_threshold`], so its value is monotonically non-decreasing. By atomic
+/// read-read coherence on `FILL_ON_ALLOC_THRESHOLD`, any subsequent [`cmpct_alloc`] call on the
+/// same thread observes a threshold `>=` the returned value and zero-fills all `size` payload
+/// bytes of a successful allocation whenever `size` is strictly less than the returned value.
+#[inline]
+pub fn cmpct_fill_on_alloc_threshold() -> usize {
+    FILL_ON_ALLOC_THRESHOLD.load(Ordering::Relaxed)
 }
 
 /// Initializes the compact heap, growing it by [`HEAP_USABLE_GROW_SIZE`].

@@ -13,9 +13,15 @@ mod heap_wrapper;
 #[path = "profile/profile.rs"]
 mod profile;
 
-pub use cmpctmalloc::{HEAP_MAX_ALLOC_SIZE, cmpct_set_fill_on_alloc_threshold};
+pub use cmpctmalloc::{
+    HEAP_MAX_ALLOC_SIZE, cmpct_fill_on_alloc_threshold, cmpct_set_fill_on_alloc_threshold,
+};
 pub use heap_wrapper::{get_heap_profile, heap_init};
 pub(crate) use heap_wrapper::{heap_get_info as get_info, profile_track_alloc, profile_track_free};
+// Exposed directly for kernel unit tests that inspect heap-initialized memory without going
+// through `extern "C" fn malloc`, which LLVM annotates with `allockind("alloc,uninitialized")`.
+#[cfg(ktest)]
+pub(crate) use heap_wrapper::{free, malloc};
 
 /// Kernel console `heap` command implementation.
 #[cfg(console_enabled)]

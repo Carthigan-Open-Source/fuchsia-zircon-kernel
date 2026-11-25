@@ -12,6 +12,7 @@ mod brwlock_tests;
 mod cache_tests;
 mod clock_tests;
 mod fibo;
+mod heap_tests;
 mod interrupt_disable_tests;
 mod kstack_tests;
 mod mem_tests;
