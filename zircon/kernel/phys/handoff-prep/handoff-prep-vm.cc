@@ -166,8 +166,7 @@ void HandoffPrep::ApplyMapping(const PhysMapping& mapping) {
       settings = AddressSpace::MmioMapSettings();
       break;
   }
-  AddressSpace::PanicIfError(
-      gAddressSpace->Map(mapping.vaddr, mapping.size, mapping.paddr, settings));
+  AddressSpace::PanicIfError(aspace_.Map(mapping.vaddr, mapping.size, mapping.paddr, settings));
 }
 
 void HandoffPrep::PublishSingleMappingVmar(PhysMapping mapping) {

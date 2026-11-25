@@ -18,9 +18,8 @@ void IdentityMapUart(AddressSpace& aspace);
 
 // Perform architecture-specific identity-mapped address space set-up.  This
 // assumes that only the boot conditions hold and is expected to be called
-// before "normal work" can proceed.  The AddressSpace object will be used as
-// gAddressSpace and must not go out of scope.  It's usually on the stack of
-// PhysMain.
+// before "normal work" can proceed.  The AddressSpace object must not go out
+// of scope while installed.  It's usually on the stack of PhysMain.
 void ArchSetUpIdentityMap(AddressSpace& aspace);
 
 #endif  // ZIRCON_KERNEL_PHYS_MEMORY_IDENTITY_MAP_H_

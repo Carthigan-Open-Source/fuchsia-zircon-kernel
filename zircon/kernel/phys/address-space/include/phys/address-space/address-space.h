@@ -58,13 +58,6 @@ constexpr ktl::array kAddressSpacePageSizeShifts = ktl::to_array<size_t>({
     12 + (9 * 0),
 });
 
-// Defined below.
-class AddressSpace;
-
-// The singleton address space expected to be used by a phys program,
-// registered as any instance that calls AddressSpace::Install().
-extern AddressSpace* gAddressSpace;
-
 // A representation of a virtual address space.
 //
 // This definition relies on two architecture-specific types being defined
@@ -206,12 +199,8 @@ class AddressSpace {
   }
 
   // Configures the hardware to install the address space (in an
-  // architecture-specific fashion) and registers this instance as
-  // gAddressSpace.
-  void Install() const {
-    ArchInstall();
-    gAddressSpace = const_cast<AddressSpace*>(this);
-  }
+  // architecture-specific fashion).
+  void Install() const { ArchInstall(); }
 
   // Install new lower and upper root page tables.
   template <bool DualSpaces = kDualSpaces, typename = ktl::enable_if_t<DualSpaces>>

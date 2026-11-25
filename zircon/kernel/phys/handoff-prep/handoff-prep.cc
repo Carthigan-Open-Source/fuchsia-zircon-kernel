@@ -169,9 +169,11 @@ T* HandoffPrep::NewInKernelImage(const PhysHandoffKernelImagePtr<const T>& ptr,
   return new (InKernelImage<T>(ptr.template ConstCast<T>())) T{ktl::forward<Args>(args)...};
 }
 
-HandoffPrep::HandoffPrep(ElfImage kernel)
+HandoffPrep::HandoffPrep(ElfImage kernel, AddressSpace aspace)
     : kernel_(ktl::move(kernel)),
-      permanent_data_allocator_(VirtualAddressAllocator::PermanentHandoffDataAllocator(kernel_)) {
+      aspace_(ktl::move(aspace)),
+      permanent_data_allocator_(VirtualAddressAllocator::PermanentHandoffDataAllocator(kernel_),
+                                *this) {
   // The kernel's Ehdr::e_entry actually points to its kZirconAbiSpec.  The
   // physical image is where it will stay even when mapped virtually (where it
   // will be read-only).  Stash the direct pointer into the image to use later.
@@ -186,7 +188,7 @@ HandoffPrep::HandoffPrep(ElfImage kernel)
   // With a validated ABI spec we can now properly initialize the temporary
   // data and first-class mapping allocators.
   temporary_data_allocator_ = TemporaryDataAllocator{
-      VirtualAddressAllocator::TemporaryHandoffDataAllocator(kernel_, *abi_spec_)};
+      VirtualAddressAllocator::TemporaryHandoffDataAllocator(kernel_, *abi_spec_), *this};
   first_class_mapping_allocator_ =
       VirtualAddressAllocator::FirstClassMappingAllocator(kernel_, *abi_spec_);
 
@@ -584,7 +586,7 @@ PhysElfImage HandoffPrep::MakePhysElfImage(KernelStorage::Bootfs::iterator file,
     }
 
     uintptr_t vaddr = abi_spec_->debug_boot_spin_ready.address();
-    auto query = AddressSpace::UpperPaging::Query(gAddressSpace->upper_root_paddr(),
+    auto query = AddressSpace::UpperPaging::Query(aspace_.upper_root_paddr(),
                                                   AddressSpace::GetPageTableDirectIo, vaddr);
     ZX_ASSERT(query.is_ok());
     printf(

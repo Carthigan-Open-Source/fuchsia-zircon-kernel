@@ -42,7 +42,7 @@ class Log;
 
 class HandoffPrep {
  public:
-  explicit HandoffPrep(ElfImage kernel);
+  HandoffPrep(ElfImage kernel, AddressSpace aspace);
 
   // This is the main structure.
   PhysHandoff* handoff() { return handoff_; }
@@ -240,8 +240,11 @@ class HandoffPrep {
       void* virt;
     };
 
-    template <typename... Args>
-    explicit PhysPages(Args&&... args) : va_allocator_(ktl::forward<Args>(args)...) {}
+    // A default-constructed instance is invalid and may not be used to
+    // allocate any pages.
+    PhysPages() = default;
+    PhysPages(VirtualAddressAllocator va_allocator, HandoffPrep& prep)
+        : va_allocator_(va_allocator), prep_(&prep) {}
 
     // This can only be called once and no more allocations can be made after
     // it's been called.
@@ -280,7 +283,8 @@ class HandoffPrep {
       uintptr_t paddr = reinterpret_cast<uintptr_t>(pages.get());
       const PhysMapping mapping(mapping_name, PhysMapping::Type::kNormal, vaddr, size, paddr,
                                 PhysMapping::Permissions::Rw());
-      ApplyMapping(mapping);
+      ZX_DEBUG_ASSERT(prep_);
+      prep_->ApplyMapping(mapping);
       mappings_->push_front(HandoffMapping::New(mapping));
 
       void* ptr = reinterpret_cast<void*>(vaddr);
@@ -304,6 +308,7 @@ class HandoffPrep {
 
    private:
     VirtualAddressAllocator va_allocator_;
+    HandoffPrep* prep_ = nullptr;
     ktl::optional<HandoffMappingList> mappings_{ktl::in_place};
   };
 
@@ -326,9 +331,10 @@ class HandoffPrep {
     // Creates the provided mapping and publishes it within the associated VMAR
     // being built up.
     void PublishMapping(PhysMapping mapping) {
+      ZX_DEBUG_ASSERT(prep_);
       ZX_DEBUG_ASSERT(vmar_.base <= mapping.vaddr);
       ZX_DEBUG_ASSERT(mapping.vaddr_end() <= vmar_.end());
-      ApplyMapping(mapping);
+      prep_->ApplyMapping(mapping);
       mappings_.push_front(HandoffMapping::New(ktl::move(mapping)));
     }
 
@@ -361,7 +367,7 @@ class HandoffPrep {
   static PhysVmo MakePhysVmo(ktl::span<const ktl::byte> data, ktl::string_view name,
                              size_t stream_size, bool known_zero = false);
 
-  static void ApplyMapping(const PhysMapping& mapping);
+  void ApplyMapping(const PhysMapping& mapping);
 
   // Packs a list of pending VM objects into a single hand-off span in sorted
   // order.
@@ -515,6 +521,7 @@ class HandoffPrep {
   }
 
   const ElfImage kernel_;
+  AddressSpace aspace_;
   PhysHandoff* handoff_ = nullptr;
   const ZirconAbiSpec* abi_spec_ = nullptr;
   BootConstants* boot_constants_ = nullptr;

@@ -93,7 +93,7 @@ void RelocateElfKernel(ElfImage& kernel) {
   kernel.Relocate();
 }
 
-[[noreturn]] void BootZircon(UartDriver& uart, KernelStorage kernel_storage) {
+[[noreturn]] void BootZircon(UartDriver& uart, KernelStorage kernel_storage, AddressSpace aspace) {
   KernelStorage::Bootfs package = kernel_storage.GetKernelPackage();
 
   ElfImage kernel;
@@ -139,7 +139,7 @@ void RelocateElfKernel(ElfImage& kernel) {
   }
 
   // Prepare the handoff data structures.
-  HandoffPrep prep(ktl::move(kernel));
+  HandoffPrep prep(ktl::move(kernel), ktl::move(aspace));
 
   Allocation::GetPool().PrintMemoryRanges(gSymbolize->name());
 
@@ -190,5 +190,5 @@ void RelocateElfKernel(ElfImage& kernel) {
   kernel_storage.Init(zbitl::View{zbi_storage});
   kernel_storage.GetTimes(gBootTimes);
 
-  BootZircon(GetUartDriver(), ktl::move(kernel_storage));
+  BootZircon(GetUartDriver(), ktl::move(kernel_storage), ktl::move(aspace));
 }
