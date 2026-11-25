@@ -806,6 +806,8 @@ struct Heap {
 }
 
 impl Heap {
+    // TODO(https://fxbug.dev/590198937): Clean up once static initialization avoids this lint.
+    #[allow(clippy::large_unopt_stack_frames)]
     const fn new() -> Self {
         Self {
             size: 0,
@@ -825,6 +827,8 @@ struct SyncHeap(UnsafeCell<Heap>);
 unsafe impl Sync for SyncHeap {}
 
 impl SyncHeap {
+    // TODO(https://fxbug.dev/590198937): Clean up once static initialization avoids this lint.
+    #[allow(clippy::large_unopt_stack_frames)]
     const fn new() -> Self {
         Self(UnsafeCell::new(Heap::new()))
     }

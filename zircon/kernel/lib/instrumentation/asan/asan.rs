@@ -115,6 +115,8 @@ impl<T> Quarantine<T> {
     ///
     /// Note: `Quarantine` is 512 KiB and must only be constructed in `static` initializers, never
     /// on an 8 KiB kernel thread stack.
+    // TODO(https://fxbug.dev/590198937): Clean up once static initialization avoids this lint.
+    #[allow(clippy::large_unopt_stack_frames)]
     pub const fn new() -> Self {
         Self { queue: [ptr::null_mut(); QUARANTINE_ELEMENTS], pos: 0 }
     }
