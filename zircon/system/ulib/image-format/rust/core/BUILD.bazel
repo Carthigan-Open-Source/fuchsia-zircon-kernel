@@ -1,0 +1,54 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":image-format-core-tests"],
+    visibility = ["//zircon/system/ulib:__pkg__"],
+)
+
+# This crate is no_std and has no dependencies (not even the FIDL bindings, or
+# the zbi crate, whose dependencies are built with std), so that it can be
+# linked into contexts without Rust std, such as hermetic C/C++ static
+# libraries.
+rustc_library(
+    name = "core",
+    srcs = [
+        "src/checked.rs",
+        "src/constraints.rs",
+        "src/error.rs",
+        "src/format_sets/afbc.rs",
+        "src/format_sets/arm_te_linear.rs",
+        "src/format_sets/arm_transaction_elimination.rs",
+        "src/format_sets/goldfish.rs",
+        "src/format_sets/intel_tiled.rs",
+        "src/format_sets/linear.rs",
+        "src/format_sets/mod.rs",
+        "src/format_sets/pvric.rs",
+        "src/image_layout.rs",
+        "src/lib.rs",
+        "src/pixel_format.rs",
+        "src/types.rs",
+    ],
+    crate_name = "image_format_core",
+    edition = "2024",
+    visibility = ["//zircon/system/ulib/image-format/rust:__subpackages__"],
+)
+
+rustc_test(
+    name = "image_format_core_test",
+    crate = ":core",
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "image-format-core-tests",
+    unit_tests = [":image_format_core_test"],
+)

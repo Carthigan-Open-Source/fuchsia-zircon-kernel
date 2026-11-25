@@ -19,6 +19,7 @@ test_suite(
         "//zircon/system/ulib/fzl/tests",
         "//zircon/system/ulib/hwreg/test:tests",
         "//zircon/system/ulib/id_allocator/test:tests",
+        "//zircon/system/ulib/image-format/rust/core:tests",
         "//zircon/system/ulib/image-format/test:tests",
         "//zircon/system/ulib/inspect/tests",
         "//zircon/system/ulib/kcounter:tests",
