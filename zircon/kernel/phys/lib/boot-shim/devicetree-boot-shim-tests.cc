@@ -409,4 +409,45 @@ TEST(DevicetreeIrqResolverTest, RejectsMissingOrZeroInterruptCells) {
   }
 }
 
+TEST(DevicetreeIrqResolverTest, ValidatesGicIrqTypeAndBounds) {
+  auto resolve_one = [](uint32_t type, uint32_t offset, uint32_t flags) {
+    std::vector<uint8_t> irq_bytes;
+    TestPropertyBuilder::AppendU32Be(irq_bytes, type);
+    TestPropertyBuilder::AppendU32Be(irq_bytes, offset);
+    TestPropertyBuilder::AppendU32Be(irq_bytes, flags);
+
+    TestPropertyBuilder ic_builder;
+    ic_builder.AddEmpty("interrupt-controller");
+    ic_builder.AddString("compatible", "arm,gic-v3");
+    ic_builder.AddU32("#interrupt-cells", 3);
+    auto ic_props = ic_builder.Build();
+    devicetree::PropertyDecoder ic_decoder(ic_props);
+
+    boot_shim::DevicetreeIrqResolver resolver(irq_bytes);
+    auto res = resolver.ResolveIrqController(ic_decoder);
+    EXPECT_TRUE(res.is_ok());
+    EXPECT_TRUE(*res);
+    return resolver.GetIrqConfig(0);
+  };
+
+  // Unknown GIC interrupt type (`2`) is rejected (GetGicIrq returns std::nullopt -> {0, 0}).
+  auto bad_type = resolve_one(2, 0, 4);
+  EXPECT_EQ(bad_type.irq, 0u);
+  EXPECT_EQ(bad_type.flags, 0u);
+
+  // SPI offset upper bound: 987 -> INTID 1019 (valid), 988 -> out of range (rejected).
+  auto max_spi = resolve_one(0, 987, 4);
+  EXPECT_EQ(max_spi.irq, 1019u);
+  auto bad_spi = resolve_one(0, 988, 4);
+  EXPECT_EQ(bad_spi.irq, 0u);
+  EXPECT_EQ(bad_spi.flags, 0u);
+
+  // PPI offset upper bound: 15 -> INTID 31 (valid), 16 -> out of range (rejected).
+  auto max_ppi = resolve_one(1, 15, 4);
+  EXPECT_EQ(max_ppi.irq, 31u);
+  auto bad_ppi = resolve_one(1, 16, 4);
+  EXPECT_EQ(bad_ppi.irq, 0u);
+  EXPECT_EQ(bad_ppi.flags, 0u);
+}
+
 }  // namespace

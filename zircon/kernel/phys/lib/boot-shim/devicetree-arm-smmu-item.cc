@@ -45,17 +45,88 @@ uint32_t GetUint32(const devicetree::PropertyDecoder& decoder, const char* name,
 
 }  // namespace
 
-devicetree::ScanState ArmDevicetreeSmmuItem::OnNode(const devicetree::NodePath& path,
-                                                    const devicetree::PropertyDecoder& decoder) {
-  if (!allocator_) {
-    OnError("SMMU parser is missing its allocator!");
-    return devicetree::ScanState::kDone;
+zbi_dcfg_arm_smmu_irq_t ArmDevicetreeSmmuItem::ToSmmuIrq(
+    const DevicetreeIrqResolver::IrqConfig& config) {
+  // The GIC SPI range is INTID [32, 1020). An SMMU's interrupts are SPIs.
+  if (config.irq < 32 || config.irq >= 1020) {
+    return {};
+  }
+  // `zbi_dcfg_arm_smmu_irq_t::flags` are the trigger flags as a devicetree gives them.
+  uint32_t flags = 0;
+  // NOLINTBEGIN(bugprone-signed-bitwise): Zither bits macros shift by signed int.
+  const bool low = (config.flags & ZBI_KERNEL_DRIVER_IRQ_FLAGS_POLARITY_LOW) != 0;
+  if ((config.flags & ZBI_KERNEL_DRIVER_IRQ_FLAGS_EDGE_TRIGGERED) != 0) {
+    flags = low ? ZBI_ARM_SMMU_IRQ_FLAGS_FALLING_EDGE : ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE;
+  } else if ((config.flags & ZBI_KERNEL_DRIVER_IRQ_FLAGS_LEVEL_TRIGGERED) != 0) {
+    flags = low ? ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW : ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH;
+  }
+  // NOLINTEND(bugprone-signed-bitwise)
+  return {.num = config.irq, .flags = flags};
+}
+
+void ArmDevicetreeSmmuItem::SetIrqs(size_t index) {
+  zbi_dcfg_arm_smmu_v2_driver_t& item = data_[index];
+  const DevicetreeIrqResolver& resolver = irq_resolvers_[index];
+
+  constexpr size_t max = std::extent_v<decltype(item.irqs)>;
+  static_assert(max <= std::numeric_limits<uint32_t>::max());
+  const size_t irq_cnt = resolver.num_entries();
+  if (irq_cnt > max) {
+    Log("WARNING - Too many interrupts (%zu > %zu) for SMMU @0x%08" PRIx64 "\n", irq_cnt, max,
+        item.mmio_phys);
+    // Fall through to register however many we can.
+  }
+  item.irq_cnt = static_cast<uint32_t>(std::min(irq_cnt, max));
+
+  // (`global_irq_cnt` has held "#global-interrupts" since the node was parsed.)
+  if (item.global_irq_cnt > item.irq_cnt) {
+    Log("WARNING - Too many global interrupts (%" PRIu32 " > %" PRIu32 ") for SMMU @0x%08" PRIx64
+        "\n",
+        item.global_irq_cnt, item.irq_cnt, item.mmio_phys);
+    item.global_irq_cnt = item.irq_cnt;
   }
 
-  // If we are on our second pass, and we have parsed as many entries as we
-  // detected in our first pass, then we are done.
-  if ((pass_cnt_ == 1) && (smmu_cnt_ == data_.size())) {
-    return devicetree::ScanState::kDone;
+  for (uint32_t i = 0; i < item.irq_cnt; ++i) {
+    // Note: if we detect something fishy about an entry in the interrupt
+    // list, leave the irq number and flags as zero (indicating an invalid
+    // interrupt), but do not repack the array. The specific position of the
+    // interrupts in the array determine which interrupts are global
+    // interrupts vs. context bank interrupts, and which context bank a CB
+    // interrupt is matched to.
+    const zbi_dcfg_arm_smmu_irq_t irq = ToSmmuIrq(resolver.GetIrqConfig(i));
+    if (irq.num == 0) {
+      Log("WARNING - Skipping irq ndx #%" PRIu32 " with bad IRQ number in SMMU @0x%08" PRIx64 "\n",
+          i, item.mmio_phys);
+      continue;
+    }
+    item.irqs[i] = irq;
+  }
+}
+
+void ArmDevicetreeSmmuItem::ResolvePendingIrqs(const devicetree::PropertyDecoder& decoder) {
+  for (size_t i = 0; i < irq_resolvers_.size() && unresolved_irqs_ > 0; ++i) {
+    DevicetreeIrqResolver& resolver = irq_resolvers_[i];
+    if (!resolver.NeedsInterruptParent()) {
+      continue;
+    }
+    auto result = resolver.ResolveIrqController(decoder);
+    if (result.is_error()) {
+      Log("WARNING - Failed to resolve interrupt controller for SMMU @0x%08" PRIx64 "\n",
+          data_[i].mmio_phys);
+      data_[i].global_irq_cnt = 0;
+      --unresolved_irqs_;
+    } else if (*result) {
+      SetIrqs(i);
+      --unresolved_irqs_;
+    }
+  }
+}
+
+devicetree::ScanState ArmDevicetreeSmmuItem::OnNode(const devicetree::NodePath& path,
+                                                    const devicetree::PropertyDecoder& decoder) {
+  if (std::optional state =
+          PrepareOnNode(*this, decoder, "SMMU parser is missing its allocator!")) {
+    return *state;
   }
 
   // Check to see if this node is an SMMU node.
@@ -100,7 +171,8 @@ devicetree::ScanState ArmDevicetreeSmmuItem::OnNode(const devicetree::NodePath& 
   // pass.
   ZX_DEBUG_ASSERT(pass_cnt_ == 1);
   ZX_DEBUG_ASSERT(smmu_cnt_ < data_.size());
-  zbi_dcfg_arm_smmu_v2_driver_t& item = data_[smmu_cnt_++];
+  const size_t index = smmu_cnt_++;
+  zbi_dcfg_arm_smmu_v2_driver_t& item = data_[index];
 
   // Start by recording our base address.
   item.mmio_phys = *base_address;
@@ -110,61 +182,25 @@ devicetree::ScanState ArmDevicetreeSmmuItem::OnNode(const devicetree::NodePath& 
   item.num_context_banks_override = GetUint32(decoder, "qcom,num-context-banks-override");
   item.num_smr_override = GetUint32(decoder, "qcom,num-smr-override");
 
-  // Now figure out which interrupts we have been assigned.
+  // Now figure out which interrupts we have been assigned. They are numbered by the node's
+  // interrupt controller, which may be a node we only come to later: `SetIrqs` fills them in
+  // when it is known.
   if (auto [interrupts] = decoder.FindProperties("interrupts"); interrupts) {
-    using IrqElement = devicetree::PropEncodedArrayElement<3>;
-    using IrqArray = devicetree::PropEncodedArray<IrqElement>;
-
-    uint32_t global_irq_cnt = GetUint32(decoder, "#global-interrupts", 1);
-    IrqArray irqs = IrqArray{interrupts->AsBytes(), 1, 1, 1};
-    constexpr size_t max = std::extent_v<decltype(item.irqs)>;
-    const size_t irq_cnt = irqs.size();
-
-    static_assert(max <= std::numeric_limits<uint32_t>::max());
-    if (irq_cnt > max) {
-      Log("WARNING - Too many interrupts (%zu > %zu) for SMMU @0x%08" PRIx64 "\n", irq_cnt, max,
+    item.global_irq_cnt = GetUint32(decoder, "#global-interrupts", 1);
+    DevicetreeIrqResolver& resolver = irq_resolvers_[index];
+    resolver = DevicetreeIrqResolver(interrupts->AsBytes());
+    auto result = resolver.ResolveIrqController(decoder);
+    if (result.is_ok() && *result) {
+      SetIrqs(index);
+    } else if (result.is_ok() && resolver.NeedsInterruptParent()) {
+      ++unresolved_irqs_;
+    } else {
+      Log("WARNING - Failed to resolve interrupt controller for SMMU @0x%08" PRIx64 "\n",
           item.mmio_phys);
-      // Fall through to register however many we can.
-    }
-
-    item.irq_cnt = static_cast<uint32_t>(std::min(irq_cnt, max));
-
-    if (item.irq_cnt >= global_irq_cnt) {
-      Log("WARNING - Too many global interrupts (%" PRIu32 " > %" PRIu32 ") for SMMU @0x%08" PRIx64
-          "\n",
-          global_irq_cnt, item.irq_cnt, item.mmio_phys);
-    }
-    item.global_irq_cnt = static_cast<uint32_t>(std::min(global_irq_cnt, item.irq_cnt));
-
-    for (uint32_t i = 0; i < item.irq_cnt; ++i) {
-      const std::optional<uint64_t> num = irqs[i][1];
-      const std::optional<uint64_t> flags = irqs[i][2];
-
-      // Interrupts given in the SMMU definition are SPI interrupts, indexed
-      // from zero.  Translate the value we find here to be absolute IRQ
-      // indices.  The SPI range starts at 32, so this really just means adding
-      // 32 to the index.
-      auto INDX = [](uint64_t index) -> uint64_t { return index + 32; };
-
-      // Note: if we detect something fishy about an entry in the interrupt
-      // list, leave the irq number and flags as zero (indicating an invalid
-      // interrupt), but do not repack the array. The specific position of the
-      // interrupts in the array determine which interrupts are global
-      // interrupts vs. context bank interrupts, and which context bank a CB
-      // interrupt is matched to.
-      if (!num || (INDX(*num) > std::numeric_limits<uint32_t>::max())) {
-        Log("WARNING - Skipping irq ndx #%" PRIu32 " with bad IRQ number in SMMU @0x%08" PRIx64
-            "\n",
-            i, item.mmio_phys);
-        continue;
-      }
-
-      item.irqs[i].num = static_cast<uint32_t>(INDX(*num));
-      item.irqs[i].flags = static_cast<uint32_t>(*flags);
+      item.global_irq_cnt = 0;
     }
   } else {
-    Log("WARNING - Failed to resolve interrupt controller for SMMU @0x%08" PRIx64 "\n",
-        item.mmio_phys);
+    Log("WARNING - No interrupts for SMMU @0x%08" PRIx64 "\n", item.mmio_phys);
   }
 
   // Finally, determine if we have any "handoff" SMR values.
@@ -220,21 +256,42 @@ devicetree::ScanState ArmDevicetreeSmmuItem::OnScan() {
       return devicetree::ScanState::kDone;
     }
 
-    fbl::AllocChecker ac;
-    data_ = Allocate<zbi_dcfg_arm_smmu_v2_driver_t>(smmu_cnt_, ac);
+    const uint32_t count = smmu_cnt_;
     // Success or failure, it is time to reset our counter.  On failure, we will be done and should
     // report that we have 0 successfully parsed SMMUs.  On success, we are about to begin our
     // second pass and will use this field to keep track of which SMMU instance we are parsing at
     // any given point in time.
     smmu_cnt_ = 0;
-    if (!ac.check()) {
+    fbl::AllocChecker ac;
+    auto data = Allocate<zbi_dcfg_arm_smmu_v2_driver_t>(count, ac);
+    if (!ac.check() || data.empty()) {
       return devicetree::ScanState::kDone;
     }
-  } else {
-    return devicetree::ScanState::kDone;
+    fbl::AllocChecker resolvers_ac;
+    auto resolvers = Allocate<DevicetreeIrqResolver>(count, resolvers_ac);
+    if (!resolvers_ac.check() || resolvers.empty()) {
+      return devicetree::ScanState::kDone;
+    }
+    data_ = data;
+    irq_resolvers_ = resolvers;
+    return devicetree::ScanState::kActive;
   }
 
-  return devicetree::ScanState::kActive;
+  // The second pass has parsed every SMMU. A third is only needed if one of them names, by
+  // phandle, an interrupt controller which came before it in the tree.
+  if (pass_cnt_ == 2 && unresolved_irqs_ > 0) {
+    return devicetree::ScanState::kActive;
+  }
+
+  for (size_t i = 0; i < irq_resolvers_.size(); ++i) {
+    if (irq_resolvers_[i].NeedsInterruptParent()) {
+      Log("WARNING - Failed to resolve interrupt controller for SMMU @0x%08" PRIx64 "\n",
+          data_[i].mmio_phys);
+      data_[i].global_irq_cnt = 0;
+    }
+  }
+  unresolved_irqs_ = 0;
+  return devicetree::ScanState::kDone;
 }
 
 fit::result<ArmDevicetreeSmmuItem::DataZbi::Error> ArmDevicetreeSmmuItem::AppendItems(

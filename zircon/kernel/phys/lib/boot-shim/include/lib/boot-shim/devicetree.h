@@ -34,6 +34,7 @@
 #include <array>
 #include <concepts>
 #include <cstdint>
+#include <new>
 #include <optional>
 #include <source_location>
 #include <span>
@@ -1308,7 +1309,15 @@ class ArmDevicetreeQcomRngItem
 };
 
 // Reference: https://www.kernel.org/doc/Documentation/devicetree/bindings/iommu/arm%2Csmmu.txt
-class ArmDevicetreeSmmuItem : public DevicetreeItemBase<ArmDevicetreeSmmuItem, 2>, public ItemBase {
+//
+// Parses the following properties of an SMMUv2 node whose "status" is okay (a node which is
+// disabled is not handed to the kernel at all):
+//
+//   * "reg": the register frame.
+//   * "interrupts" and "#global-interrupts": the global fault interrupts, then one interrupt per
+//     context bank. Resolved through the node's interrupt controller.
+//   * "qcom,num-context-banks-override", "qcom,num-smr-override", "qcom,handoff-smrs" (optional).
+class ArmDevicetreeSmmuItem : public DevicetreeItemBase<ArmDevicetreeSmmuItem, 3>, public ItemBase {
  public:
   static constexpr auto kCompatibleDevices = std::to_array({
       // clang-format off
@@ -1339,11 +1348,51 @@ class ArmDevicetreeSmmuItem : public DevicetreeItemBase<ArmDevicetreeSmmuItem, 2
   size_t size_bytes() const { return ItemSize(smmu_cnt_ * sizeof(zbi_dcfg_arm_smmu_v2_driver_t)); }
   fit::result<DataZbi::Error> AppendItems(DataZbi& zbi) const;
 
+  // Parsed SMMUv2 driver records. Board shims may inspect or patch these entries only after
+  // `devicetree::Match()` / `InitItems()` has completed and before `AppendItems()` is called.
+  constexpr std::span<const zbi_dcfg_arm_smmu_v2_driver_t> items() const { return data_; }
+  constexpr std::span<zbi_dcfg_arm_smmu_v2_driver_t> items() { return data_; }
+
+  // What an interrupt of an SMMU is in its driver configuration, from what the interrupt
+  // controller's binding says of it. SMMU interrupts are SPIs; anything else, or anything the
+  // controller's binding could not make sense of, is the invalid interrupt (number zero).
+  static zbi_dcfg_arm_smmu_irq_t ToSmmuIrq(const DevicetreeIrqResolver::IrqConfig& config);
+
  private:
-  template <typename T>
+  // Performs the per-node scan bookkeeping: checks that `item` has its allocator, tries to resolve
+  // any pending
+  // interrupt controllers at `decoder`, and stops once all SMMUs and pending interrupt controllers
+  // have been processed. Returns `std::nullopt` when `OnNode` should inspect `decoder` as a
+  // candidate SMMU node.
+  template <typename Item>
+  static std::optional<devicetree::ScanState> PrepareOnNode(
+      Item& item, const devicetree::PropertyDecoder& decoder, const char* missing_allocator_error) {
+    if (!item.allocator_) {
+      item.OnError(missing_allocator_error);
+      return devicetree::ScanState::kDone;
+    }
+
+    // After the first pass, any node may be the interrupt controller which an SMMU we have already
+    // parsed names by phandle.
+    if (item.pass_cnt_ >= 1 && item.unresolved_irqs_ > 0) {
+      item.ResolvePendingIrqs(decoder);
+    }
+
+    // If we are on our second pass, and we have parsed as many entries as we detected in our first
+    // pass, or we are on the third, which is only for interrupt controllers, then we are done
+    // unless one is still to be found.
+    if ((item.pass_cnt_ == 1 && item.smmu_cnt_ == item.data_.size()) || item.pass_cnt_ > 1) {
+      return item.unresolved_irqs_ > 0 ? devicetree::ScanState::kActive
+                                       : devicetree::ScanState::kDone;
+    }
+
+    return std::nullopt;
+  }
+
+  template <std::default_initializable T>
   std::span<T> Allocate(size_t count, fbl::AllocChecker& ac,
                         std::source_location location = std::source_location::current()) const {
-    size_t alloc_size = sizeof(T) * smmu_cnt_;
+    size_t alloc_size = sizeof(T) * count;
     auto* alloc = static_cast<T*>((*allocator_)(alloc_size, alignof(T), ac));
 
     if (!alloc) {
@@ -1352,14 +1401,29 @@ class ArmDevicetreeSmmuItem : public DevicetreeItemBase<ArmDevicetreeSmmuItem, 2
       auto* self = const_cast<ArmDevicetreeSmmuItem*>(this);
       self->OnError("Allocation Failed.");
       self->Log("at %s:%u\n", location.file_name(), static_cast<unsigned int>(location.line()));
+      return {};
     }
 
-    memset(alloc, 0, alloc_size);
-    return std::span<T>(alloc, smmu_cnt_);
+    // Value-initialize each element individually (rather than array placement-new `new (alloc)
+    // T[count]{}`, which may require unspecified cookie overhead for non-trivially-destructible
+    // types like `DevicetreeIrqResolver` per [expr.new]/15). These arena-allocated objects live
+    // for the lifetime of the boot shim and are never destroyed.
+    for (size_t i = 0; i < count; ++i) {
+      new (&alloc[i]) T{};
+    }
+    return std::span<T>(alloc, count);
   }
+
+  // Tries, at the node `decoder` is for, to find the interrupt controller of each SMMU which is
+  // still waiting for one, and fills in the interrupts of those it finds it for.
+  void ResolvePendingIrqs(const devicetree::PropertyDecoder& decoder);
+  void SetIrqs(size_t index);
 
   const Allocator* allocator_{nullptr};
   std::span<zbi_dcfg_arm_smmu_v2_driver_t> data_;
+  // One per entry of `data_`: its "interrupts", until they have been resolved.
+  std::span<DevicetreeIrqResolver> irq_resolvers_;
+  uint32_t unresolved_irqs_{0};
   uint32_t pass_cnt_{0};
   uint32_t smmu_cnt_{0};
 };

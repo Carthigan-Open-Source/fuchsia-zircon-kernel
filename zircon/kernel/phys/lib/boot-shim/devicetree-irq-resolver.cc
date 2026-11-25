@@ -42,12 +42,19 @@ std::optional<IrqConfig> GetGicIrq(devicetree::PropertyValue interrupt_bytes,
   devicetree::PropEncodedArray<devicetree::PropEncodedArrayElement<3>> cells(interrupt, 1, 1, 1);
 
   // The 1st cell is the interrupt type; 0 for SPI interrupts, 1 for PPI interrupts.
-  bool is_spi = *cells[0][0] == 0;
+  std::optional<uint64_t> irq_type_cell = cells[0][0];
+  if (!irq_type_cell || *irq_type_cell > 1) {
+    return std::nullopt;
+  }
+  bool is_spi = *irq_type_cell == 0;
 
   //  The 2nd cell contains the interrupt number for the interrupt type.
   //  SPI interrupts are in the range [0-987].  PPI interrupts are in the
   //  range [0-15].
   uint32_t irq_offset = static_cast<uint32_t>(*cells[0][1]);
+  if ((is_spi && irq_offset >= 988) || (!is_spi && irq_offset >= 16)) {
+    return std::nullopt;
+  }
 
   // PPI:
   //    A PPI is unique to one core. However, the PPIs to other cores can have the same INTID. Up to

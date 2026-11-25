@@ -52,7 +52,6 @@ class ArmDevicetreeSmmuItemTest
   static void CheckSmmuItem(const zbi_dcfg_arm_smmu_v2_driver_t& item,
                             const zbi_dcfg_arm_smmu_v2_driver_t& expected) {
     EXPECT_EQ(expected.mmio_phys, item.mmio_phys);
-    EXPECT_EQ(expected.mmio_phys, item.mmio_phys);
     EXPECT_EQ(expected.num_context_banks_override, item.num_context_banks_override);
     EXPECT_EQ(expected.num_smr_override, item.num_smr_override);
     EXPECT_EQ(expected.irq_cnt, item.irq_cnt);
@@ -75,7 +74,13 @@ class ArmDevicetreeSmmuItemTest
     DTResult maybe_devtree = LoadDevicetree(dt_name);
     ASSERT_TRUE(maybe_devtree.is_ok(), "%s", maybe_devtree.error_value().c_str());
 
-    std::array<std::byte, 4096> image_buffer;
+    // Each zbi_dcfg_arm_smmu_v2_driver_t payload is ~1.1 KiB; reserve room for a ZBI
+    // container header plus several SMMU items (for multi-SMMU tests).
+    constexpr size_t kMaxTestSmmuItems = 12;
+    constexpr size_t kZbiBufferSize =
+        sizeof(zbi_header_t) +
+        kMaxTestSmmuItems * (sizeof(zbi_header_t) + sizeof(zbi_dcfg_arm_smmu_v2_driver_t));
+    std::array<std::byte, kZbiBufferSize> image_buffer;
     std::vector<void*> allocs;
     zbitl::Image<std::span<std::byte>> image(image_buffer);
     ASSERT_TRUE(image.clear().is_ok());
@@ -258,12 +263,14 @@ TEST_F(ArmDevicetreeSmmuItemTest, BadIrqIndex) {
       .mmio_phys = 0x4e54000,
       .num_context_banks_override = 0,
       .num_smr_override = 0,
-      .irq_cnt = 5,
+      .irq_cnt = 7,
       .global_irq_cnt = 1,
       .irqs =
           {
               {.num = 0x21, .flags = 0x04},
               {.num = 0x22, .flags = 0x04},
+              {.num = 0x00, .flags = 0x00},
+              {.num = 0x00, .flags = 0x00},
               {.num = 0x00, .flags = 0x00},
               {.num = 0x24, .flags = 0x04},
               {.num = 0x25, .flags = 0x04},
@@ -318,6 +325,34 @@ TEST_F(ArmDevicetreeSmmuItemTest, Multi) {
   };
 
   DoBasicTest("smmu_multi.dtb", {&kFirst, &kSecond});
+}
+
+// SMMUs which are disabled (pruned by `devicetree::Match` via `kMatchOkNodesOnly`), or have
+// four-cell interrupts on a later controller.
+TEST_F(ArmDevicetreeSmmuItemTest, DisabledAndFourCellIrqs) {
+  // The disabled one, at 0x1000000, is not here.
+
+  constexpr zbi_dcfg_arm_smmu_v2_driver_t kFourCellIrqs{
+      .mmio_phys = 0x2000000,
+      .num_context_banks_override = 8,
+      .num_smr_override = 16,
+      .irq_cnt = 4,
+      .global_irq_cnt = 1,
+      // Through a GICv2 with four interrupt cells, which comes after the node in the tree. SPI
+      // numbers are offset by the 32 interrupts which precede the SPI range, the trigger is as
+      // the devicetree has it, and the PPI is no interrupt of an SMMU.
+      .irqs =
+          {
+              {.num = 0x30, .flags = ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH},
+              {.num = 0x31, .flags = ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW},
+              {.num = 0x00, .flags = 0x00},
+              {.num = 0x32, .flags = ZBI_ARM_SMMU_IRQ_FLAGS_FALLING_EDGE},
+          },
+      .handoff_smr_cnt = 0,
+      .handoff_smrs{},
+  };
+
+  DoBasicTest("smmu_power.dtb", {&kFourCellIrqs});
 }
 
 }  // namespace
