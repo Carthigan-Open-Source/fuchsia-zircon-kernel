@@ -2820,6 +2820,13 @@ impl PageQueues {
         !self.anonymous_is_reclaimable.load()
     }
 
+    /// Returns whether or not anonymous zero-fork pages are placed into the reclaim queues rather
+    /// than the dedicated anonymous zero-fork queue.
+    #[inline]
+    pub fn zero_fork_is_reclaimable(&self) -> bool {
+        self.zero_fork_is_reclaimable.load()
+    }
+
     /// Returns true if the page is in an isolate queue.
     ///
     /// # Safety
@@ -2924,7 +2931,7 @@ impl PageQueues {
     ///
     /// The caller must guarantee `page` is owned by a VMO and assigned to this PageQueue.
     pub unsafe fn debug_page_is_anonymous_zero_fork(&self, page: VmPagePtr) -> bool {
-        if self.reclaim_is_only_pager_backed() {
+        if !self.zero_fork_is_reclaimable() {
             // SAFETY: Caller guarantees `page` is attached to a VM object.
             let raw = unsafe { page.as_ref() };
             // SAFETY: `raw` is in the OBJECT state.
@@ -4303,5 +4310,104 @@ mod tests {
 
         // SAFETY: `test_page_ptr` is in a page queue.
         unsafe { pq.remove(test_page_ptr) };
+    }
+
+    /// Tests anonymous and zero-fork debug queries across all anonymous/zero-fork reclaim modes.
+    #[test]
+    fn pq_anonymous_zero_fork_debug_queries() {
+        pin_init::stack_pin_init!(let pq = PageQueues::init());
+
+        let mut anon_page = VmPage::default();
+        let anon_page_ptr = initialize_test_page(&mut anon_page);
+        let mut zero_fork_page = VmPage::default();
+        let zero_fork_page_ptr = initialize_test_page(&mut zero_fork_page);
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(0, 0, PAGE_SIZE));
+        let cow = unwrap_some!(vmo.debug_get_cow_pages());
+
+        // Mode 1: (reclaim_anonymous=false, reclaim_zero_forks=false).
+        expect_true!(pq.reclaim_is_only_pager_backed());
+        expect_false!(pq.zero_fork_is_reclaimable());
+
+        // SAFETY: Both test pages are initialized in `OBJECT` state, owned by this test, not in
+        // any queue, and `cow` remains live for the duration of the test.
+        unsafe {
+            pq.set_anonymous(anon_page_ptr, &cow, 0, false);
+            pq.set_anonymous_zero_fork(zero_fork_page_ptr, &cow, 0);
+        }
+        // SAFETY: Both test pages are in `OBJECT` state, assigned to `pq`, and `cow` is live.
+        unsafe {
+            expect_true!(pq.debug_page_is_anonymous(anon_page_ptr));
+            expect_false!(pq.debug_page_is_anonymous_zero_fork(anon_page_ptr));
+            expect_true!(pq.debug_page_is_any_anonymous(anon_page_ptr));
+
+            expect_false!(pq.debug_page_is_anonymous(zero_fork_page_ptr));
+            expect_true!(pq.debug_page_is_anonymous_zero_fork(zero_fork_page_ptr));
+            expect_true!(pq.debug_page_is_any_anonymous(zero_fork_page_ptr));
+        }
+        expect_true!(
+            pq.queue_counts()
+                == Counts { anonymous: 1, anonymous_zero_fork: 1, ..Default::default() }
+        );
+
+        // Mode 2: (reclaim_anonymous=true, reclaim_zero_forks=false).
+        // `anon_page` migrates to `RECLAIM_*`, while `zero_fork_page` stays in
+        // `ANONYMOUS_ZERO_FORK`.
+        pq.enable_anonymous_reclaim(false);
+        expect_false!(pq.reclaim_is_only_pager_backed());
+        expect_false!(pq.zero_fork_is_reclaimable());
+
+        // SAFETY: Both test pages are in `OBJECT` state, assigned to `pq`, and `cow` is live.
+        unsafe {
+            expect_true!(pq.debug_page_is_anonymous(anon_page_ptr));
+            expect_false!(pq.debug_page_is_anonymous_zero_fork(anon_page_ptr));
+            expect_true!(pq.debug_page_is_any_anonymous(anon_page_ptr));
+
+            expect_false!(pq.debug_page_is_anonymous(zero_fork_page_ptr));
+            expect_true!(pq.debug_page_is_anonymous_zero_fork(zero_fork_page_ptr));
+            expect_true!(pq.debug_page_is_any_anonymous(zero_fork_page_ptr));
+        }
+        let mut reclaim = [0; NUM_RECLAIM];
+        reclaim[0] = 1;
+        expect_true!(
+            pq.queue_counts() == Counts { reclaim, anonymous_zero_fork: 1, ..Default::default() }
+        );
+
+        // Moving a page from anonymous (`RECLAIM_*`) to anonymous zero-fork under (true, false)
+        // must move it into `ANONYMOUS_ZERO_FORK` and report it accordingly.
+        // SAFETY: `zero_fork_page_ptr` is in `OBJECT` state, assigned to `pq`, and `cow` is live.
+        unsafe {
+            pq.move_to_anonymous(zero_fork_page_ptr, false);
+            expect_true!(pq.debug_page_is_anonymous(zero_fork_page_ptr));
+            expect_false!(pq.debug_page_is_anonymous_zero_fork(zero_fork_page_ptr));
+
+            pq.move_anonymous_to_anonymous_zero_fork(zero_fork_page_ptr);
+            expect_false!(pq.debug_page_is_anonymous(zero_fork_page_ptr));
+            expect_true!(pq.debug_page_is_anonymous_zero_fork(zero_fork_page_ptr));
+            expect_true!(pq.debug_page_is_any_anonymous(zero_fork_page_ptr));
+        }
+
+        // Mode 3: (reclaim_anonymous=true, reclaim_zero_forks=true).
+        // Both pages now reside in `RECLAIM_*`.
+        pq.enable_anonymous_reclaim(true);
+        expect_false!(pq.reclaim_is_only_pager_backed());
+        expect_true!(pq.zero_fork_is_reclaimable());
+
+        // SAFETY: Both test pages are in `OBJECT` state, assigned to `pq`, and `cow` is live.
+        unsafe {
+            expect_true!(pq.debug_page_is_reclaim(anon_page_ptr).is_some());
+            expect_true!(pq.debug_page_is_reclaim(zero_fork_page_ptr).is_some());
+            expect_true!(pq.debug_page_is_anonymous_zero_fork(zero_fork_page_ptr));
+            expect_true!(pq.debug_page_is_any_anonymous(zero_fork_page_ptr));
+        }
+        reclaim[0] = 2;
+        expect_true!(pq.queue_counts() == Counts { reclaim, ..Default::default() });
+
+        // SAFETY: Both test pages are assigned to `pq`.
+        unsafe {
+            pq.remove(anon_page_ptr);
+            pq.remove(zero_fork_page_ptr);
+        }
+        expect_true!(pq.queue_counts() == Counts::default());
     }
 }

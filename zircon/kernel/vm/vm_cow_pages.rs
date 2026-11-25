@@ -4532,6 +4532,12 @@ impl VmCowPages {
     /// * If `p` is a page, it is a valid `VmPage` in the `OBJECT` state (`initialize_vm_page` has
     ///   run), exclusively owned by the caller and not in any page queue; if `p` is a reference, it
     ///   is a valid compressed reference owned by the caller.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// If `p` is a page, ownership of `p` is transferred to `self` in the `OBJECT` state at
+    /// `transaction.offset()` and `p` is placed into `pmm_page_queues()`. `self`'s lock remains
+    /// held throughout.
     unsafe fn complete_add_page_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
@@ -5010,9 +5016,15 @@ impl VmCowPages {
             Some(deferred),
         );
 
-        // Move to the correct queue.
+        // If asked to explicitly mark zero forks, move to the correct queue. Discardable pages are
+        // not considered zero forks as they are always in the reclaimable page queues.
         if zero_fork && !self.is_discardable() {
-            // SAFETY: `out_page` was just added to `self`, which placed it in the page queues.
+            // SAFETY: By `complete_add_page_locked`'s safety-usable invariant, `out_page` is an
+            // `OBJECT`-state page owned by `self` and assigned to `pmm_page_queues()`. By
+            // `range_change_update_locked`'s safety-usable invariant, the intervening call neither
+            // removes pages from `self` or `pmm_page_queues()` nor releases `self`'s lock.
+            // `self`'s lock (proven held by `token`) remains held continuously across the call, so
+            // no other thread can remove `out_page` from `self` or `pmm_page_queues()`.
             unsafe { pmm_page_queues().move_anonymous_to_anonymous_zero_fork(out_page) };
         }
 
@@ -8740,6 +8752,11 @@ impl VmCowPages {
     /// current object are operated on immediately, with any children being operated on using
     /// `deferred`. If the caller knows that no `DeferredOps` is needed (e.g. the VMO has no
     /// children and is not pager backed) then `None` can be provided.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Does not modify `self`'s page list, remove pages from `pmm_page_queues()`, or release
+    /// `self`'s lock.
     pub fn range_change_update_locked(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,

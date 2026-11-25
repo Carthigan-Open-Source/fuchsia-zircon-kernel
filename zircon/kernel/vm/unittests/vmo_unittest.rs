@@ -7036,23 +7036,60 @@ mod vmo_rs {
             assert_ok!(fixture.c1.commit_range(0, PAGE_SIZE));
             assert_true!(fixture.hidden.debug_is_marker(0));
             assert_eq!(0u32, fixture.hidden.debug_get_marker_share_count(0));
-            if pmm::page_queues().reclaim_is_only_pager_backed() {
-                let page =
-                    unwrap_some!(unwrap_some!(fixture.c1.debug_get_cow_pages()).debug_get_page(0));
-                // SAFETY: `page` is owned by `fixture.c1` (in the page queues) while it is live.
+            let c1_page =
+                unwrap_some!(unwrap_some!(fixture.c1.debug_get_cow_pages()).debug_get_page(0));
+            if !pmm::page_queues().zero_fork_is_reclaimable() {
+                // SAFETY: `c1_page` is a committed `OBJECT`-state page owned by `fixture.c1` and
+                // assigned to `pmm::page_queues()`. This test holds the sole `RefPtr`s to the VMO
+                // hierarchy in `fixture` and keeps them live across these checks, so no other
+                // caller can mutate, decommit, or destroy them. `_scanner_disable` was acquired
+                // before creating the VMOs/pages, synchronously disabling zero-page scanning,
+                // eviction, aging (freezing `mru_gen` so `lru_thread` cannot reach newly inserted
+                // MRU reclaim-queue pages), and `DebugCompressor`.
                 assert_false!(unsafe {
-                    pmm::page_queues().debug_page_is_anonymous_zero_fork(page)
+                    pmm::page_queues().debug_page_is_anonymous_zero_fork(c1_page)
                 });
+            } else {
+                // SAFETY: `c1_page` is a committed `OBJECT`-state page owned by `fixture.c1` and
+                // assigned to `pmm::page_queues()`. This test holds the sole `RefPtr`s to the VMO
+                // hierarchy in `fixture` and keeps them live across these checks, so no other
+                // caller can mutate, decommit, or destroy them. `_scanner_disable` was acquired
+                // before creating the VMOs/pages, synchronously disabling zero-page scanning,
+                // eviction, aging (freezing `mru_gen` so `lru_thread` cannot reach newly inserted
+                // MRU reclaim-queue pages), and `DebugCompressor`.
+                assert_true!(
+                    unsafe { pmm::page_queues().debug_page_is_reclaim(c1_page) }.is_some()
+                );
             }
 
-            // Writing forks with `zero_fork = true` and removes the last share of the marker.
-            assert_ok!(fixture.c2.write(0, &0u32.to_ne_bytes()));
+            // A write fault forks with `zero_fork = true` and removes the last share of the
+            // marker.
+            let (c2_page, _) = unwrap_ok!(
+                fixture.c2.get_page_blocking(0, fault::flag::SW_FAULT | fault::flag::WRITE)
+            );
             assert_true!(fixture.hidden.debug_is_empty(0));
-            if pmm::page_queues().reclaim_is_only_pager_backed() {
-                let page =
-                    unwrap_some!(unwrap_some!(fixture.c2.debug_get_cow_pages()).debug_get_page(0));
-                // SAFETY: `page` is owned by `fixture.c2` (in the page queues) while it is live.
-                assert_true!(unsafe { pmm::page_queues().debug_page_is_anonymous_zero_fork(page) });
+            if !pmm::page_queues().zero_fork_is_reclaimable() {
+                // SAFETY: `c2_page` is a committed `OBJECT`-state page owned by `fixture.c2` and
+                // assigned to `pmm::page_queues()`. This test holds the sole `RefPtr`s to the VMO
+                // hierarchy in `fixture` and keeps them live across these checks, so no other
+                // caller can mutate, decommit, or destroy them. `_scanner_disable` was acquired
+                // before creating the VMOs/pages, synchronously disabling zero-page scanning,
+                // eviction, aging (freezing `mru_gen` so `lru_thread` cannot reach newly inserted
+                // MRU reclaim-queue pages), and `DebugCompressor`.
+                assert_true!(unsafe {
+                    pmm::page_queues().debug_page_is_anonymous_zero_fork(c2_page)
+                });
+            } else {
+                // SAFETY: `c2_page` is a committed `OBJECT`-state page owned by `fixture.c2` and
+                // assigned to `pmm::page_queues()`. This test holds the sole `RefPtr`s to the VMO
+                // hierarchy in `fixture` and keeps them live across these checks, so no other
+                // caller can mutate, decommit, or destroy them. `_scanner_disable` was acquired
+                // before creating the VMOs/pages, synchronously disabling zero-page scanning,
+                // eviction, aging (freezing `mru_gen` so `lru_thread` cannot reach newly inserted
+                // MRU reclaim-queue pages), and `DebugCompressor`.
+                assert_true!(
+                    unsafe { pmm::page_queues().debug_page_is_reclaim(c2_page) }.is_some()
+                );
             }
         }
     }
@@ -7265,6 +7302,92 @@ mod vmo_rs {
             assert_eq!(0u32, pager.hidden.debug_get_marker_share_count(0));
             assert_ok!(pager.c2.write(0, &val.to_ne_bytes()));
             assert_true!(pager.hidden.debug_is_empty(0));
+        }
+    }
+
+    /// Tests zero-fork queue placement when forking a hidden zero marker.
+    #[test]
+    fn vmo_fork_marker_zero_fork_queue_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        assert_ok!(vmo.commit_range(0, PAGE_SIZE));
+
+        // Clone to move the committed page into a hidden node.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        let hidden = unwrap_some!(unwrap_some!(vmo.debug_get_cow_pages()).debug_get_parent());
+
+        // Dedup the page in the hidden node to a zero marker that both children can see.
+        let page = unwrap_some!(hidden.debug_get_page(0));
+        assert_true!(hidden.dedup_zero_page(page, 0));
+        assert_true!(hidden.debug_is_marker(0));
+        assert_eq!(1u32, hidden.debug_get_marker_share_count(0));
+
+        // A write fault in the clone forks the marker with zero forks enabled, so the new page is
+        // a zero fork.
+        let (fault_page, _) =
+            unwrap_ok!(clone.get_page_blocking(0, fault::flag::SW_FAULT | fault::flag::WRITE));
+        assert_eq!(0u32, hidden.debug_get_marker_share_count(0));
+        if !pmm::page_queues().zero_fork_is_reclaimable() {
+            // SAFETY: `fault_page` is a committed `OBJECT`-state page owned by `clone` and
+            // assigned to `pmm::page_queues()`. This test holds the sole `RefPtr`s to the VMO
+            // hierarchy (`vmo`, `clone`, `hidden`) and keeps them live across these checks, so no
+            // other caller can mutate, decommit, or destroy them. `_scanner_disable` was acquired
+            // before creating the VMOs/pages, synchronously disabling zero-page scanning, eviction,
+            // aging (freezing `mru_gen` so `lru_thread` cannot reach newly inserted MRU
+            // reclaim-queue pages), and `DebugCompressor`.
+            expect_true!(unsafe {
+                pmm::page_queues().debug_page_is_anonymous_zero_fork(fault_page)
+            });
+            // SAFETY: Same as the preceding `debug_page_is_anonymous_zero_fork` call; no mutating
+            // operation occurs between them.
+            expect_false!(unsafe { pmm::page_queues().debug_page_is_anonymous(fault_page) });
+        } else {
+            // SAFETY: `fault_page` is a committed `OBJECT`-state page owned by `clone` and
+            // assigned to `pmm::page_queues()`. This test holds the sole `RefPtr`s to the VMO
+            // hierarchy (`vmo`, `clone`, `hidden`) and keeps them live across these checks, so no
+            // other caller can mutate, decommit, or destroy them. `_scanner_disable` was acquired
+            // before creating the VMOs/pages, synchronously disabling zero-page scanning, eviction,
+            // aging (freezing `mru_gen` so `lru_thread` cannot reach newly inserted MRU
+            // reclaim-queue pages), and `DebugCompressor`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(fault_page) }.is_some());
+        }
+
+        // An explicit write in the original VMO forks the marker with zero forks disabled, so the
+        // new page is not a zero fork.
+        let val: u32 = 42;
+        assert_ok!(vmo.write(0, &val.to_ne_bytes()));
+        assert_true!(hidden.debug_is_empty(0));
+        let write_page = unwrap_some!(unwrap_some!(vmo.debug_get_cow_pages()).debug_get_page(0));
+        if !pmm::page_queues().zero_fork_is_reclaimable() {
+            // SAFETY: `write_page` is a committed `OBJECT`-state page owned by `vmo` and assigned
+            // to `pmm::page_queues()`. This test holds the sole `RefPtr`s to the VMO hierarchy
+            // (`vmo`, `clone`, `hidden`) and keeps them live across these checks, so no other
+            // caller can mutate, decommit, or destroy them. `_scanner_disable` was acquired before
+            // creating the VMOs/pages, synchronously disabling zero-page scanning, eviction, aging
+            // (freezing `mru_gen` so `lru_thread` cannot reach newly inserted MRU reclaim-queue
+            // pages), and `DebugCompressor`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_anonymous(write_page) });
+            // SAFETY: Same as the preceding `debug_page_is_anonymous` call; no mutating operation
+            // occurs between them.
+            expect_false!(unsafe {
+                pmm::page_queues().debug_page_is_anonymous_zero_fork(write_page)
+            });
+        } else {
+            // SAFETY: `write_page` is a committed `OBJECT`-state page owned by `vmo` and assigned
+            // to `pmm::page_queues()`. This test holds the sole `RefPtr`s to the VMO hierarchy
+            // (`vmo`, `clone`, `hidden`) and keeps them live across these checks, so no other
+            // caller can mutate, decommit, or destroy them. `_scanner_disable` was acquired before
+            // creating the VMOs/pages, synchronously disabling zero-page scanning, eviction, aging
+            // (freezing `mru_gen` so `lru_thread` cannot reach newly inserted MRU reclaim-queue
+            // pages), and `DebugCompressor`.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(write_page) }.is_some());
         }
     }
 }
