@@ -2112,6 +2112,13 @@ bool VmCowPages::MergeContentWithChildLocked() {
     child.continuous_attribution_tracker_locked().Decrement(removed_from_dst_page_list);
   }
 
+  // During parent collapse/merge, any remaining once-pinned pages from the parent are migrated to
+  // the child, so the child must inherit the ever_pinned_ flag. Propagate even if the merge failed
+  // partway, as MergeRangeOnto does not roll back and some pages may already have moved.
+  if (ever_pinned_locked()) {
+    child.set_ever_pinned_locked(true);
+  }
+
   // If MergeRangeOnto failed then there is still relevant content in our page_list_ and we cannot
   // proceed with the rest of the merge. Both page lists are in a consistent state, so we can just
   // inform our caller that the hidden node should be retained for the time being.
@@ -2152,12 +2159,6 @@ bool VmCowPages::MergeContentWithChildLocked() {
   DEBUG_ASSERT(child.parent_limit_locked() == 0 ||
                (parent_offset_locked() + parent_limit_locked() >=
                 child.parent_offset_locked() + child.parent_limit_locked()));
-
-  // During parent collapse/merge, any remaining once-pinned pages from the parent are
-  // migrated to the child, so the child must inherit the ever_pinned_ flag.
-  if (ever_pinned_locked()) {
-    child.set_ever_pinned_locked(true);
-  }
 
   // We don't check the hierarchy because it is inconsistent at this point.
   // It will be made consistent by the caller and checked then.
@@ -2268,6 +2269,9 @@ void VmCowPages::DecrementCowContentShareCount(const VmPageOrMarker& content, ui
       Pmm::Node().GetPageQueues()->Remove(removed_page);
       DEBUG_ASSERT(!page->is_loaned());
 
+      if (unlikely(ever_pinned_locked())) {
+        list.SetDelayReuse();
+      }
       list.List()->push_back(page);
     }
   } else if (content.IsReference()) {
@@ -3995,6 +3999,7 @@ VmCowReclaimResult VmCowPages::ReclaimPageForCompression(vm_page_t* page, uint64
 
   // Track whether we should tell the caller we reclaimed a page or not.
   bool reclaimed = false;
+  bool delay_reuse = false;
   {
     __UNINITIALIZED DeferredOps deferred(this);
     Guard<CriticalMutex> guard{AssertOrderedLock, lock(), lock_order()};
@@ -4051,6 +4056,7 @@ VmCowReclaimResult VmCowPages::ReclaimPageForCompression(vm_page_t* page, uint64
       DEBUG_ASSERT(compress_page == page);
     }
     pmm_page_queues()->Remove(page);
+    delay_reuse = ever_pinned_locked();
 
     // We now stack own the page (and guarantee to the compressor that it will not be modified) and
     // the VMO owns the temporary reference. We can safely drop the VMO lock and perform the
@@ -4156,7 +4162,12 @@ VmCowReclaimResult VmCowPages::ReclaimPageForCompression(vm_page_t* page, uint64
   compressor->Finalize();
 
   if (page) {
-    FreePage(page);
+    __UNINITIALIZED ScopedPageFreedList freed_list;
+    if (unlikely(delay_reuse)) {
+      freed_list.SetDelayReuse();
+    }
+    freed_list.List()->push_back(page);
+    freed_list.FreePages(this);
     page = nullptr;
   }
 

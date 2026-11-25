@@ -166,6 +166,7 @@ extern "C" void rust_scoped_page_freed_list_free_pages(ScopedPageFreedList* list
                                                        const VmCowPages* cow_pages);
 extern "C" VmPageDoublyLinkedList* rust_scoped_page_freed_list_list(ScopedPageFreedList* list);
 extern "C" FreeLoanedPagesHolder* rust_scoped_page_freed_list_flph(ScopedPageFreedList* list);
+extern "C" void rust_scoped_page_freed_list_set_delay_reuse(ScopedPageFreedList* list);
 
 // Implements a copy-on-write hierarchy of pages in a VmPageList.
 // VmCowPages have a life cycle where they start in an Init state to allow them to have
@@ -1662,6 +1663,7 @@ class ScopedPageFreedList {
   void FreePages(VmCowPages* cow_pages) { rust_scoped_page_freed_list_free_pages(this, cow_pages); }
   VmPageDoublyLinkedList* List() { return rust_scoped_page_freed_list_list(this); }
   FreeLoanedPagesHolder& Flph() { return *rust_scoped_page_freed_list_flph(this); }
+  void SetDelayReuse() { rust_scoped_page_freed_list_set_delay_reuse(this); }
 
  private:
   [[maybe_unused]] OpaqueStorage<40, 8> storage_{};
@@ -1699,7 +1701,7 @@ class VmCowPages::DeferredOps {
 
   // Retrieves the underlying resource containers. Any pages (loaned or otherwise) that are added
   // will be freed *after* any range change operations are first performed.
-  ScopedPageFreedList& FreedList(VmCowPages* self);
+  ScopedPageFreedList& FreedList(VmCowPages* self) TA_REQ(self->lock());
 
   const VmCowPages* self() const;
 

@@ -444,10 +444,10 @@ pub type VmCowPagesLock = KMutex<VmCowPagesLockClass, TrackedCriticalMutex>;
 #[pin_data(PinnedDrop)]
 #[repr(C)]
 struct ScopedPageFreedList {
-    // Safety invariant: every page linked into `list` is an allocated `OBJECT`-state page that has
-    // been removed from its page list and from the page queues by a `VmCowPages` in the same
-    // hierarchy as the one passed to `free_pages` (so it shares that VMO's page source freeing
-    // policy).
+    // Safety invariant: every page linked into `list` is an exclusively owned, non-loaned allocated
+    // `OBJECT`-state page that has been removed from its page list and from the page queues by a
+    // `VmCowPages` in the same hierarchy as the one passed to `free_pages` (so it shares that VMO's
+    // page source freeing policy).
     #[pin]
     list: VmPageDoublyLinkedList,
     /// The FLPH is a moderately large object and is kept uninitialized (tracked by
@@ -458,6 +458,11 @@ struct ScopedPageFreedList {
     #[pin]
     flph: Opaque<FreeLoanedPagesHolder>,
     flph_has_value: bool,
+    /// If true, pages in `list` must be freed with delayed reuse even if `cow_pages` passed to
+    /// `free_pages` is not currently `ever_pinned` (e.g. when freeing pages removed from a
+    /// once-pinned hidden ancestor, or when a concurrent snapshot clears `ever_pinned` on
+    /// `cow_pages` after unlock).
+    delay_reuse: bool,
 }
 
 ::zr::static_assert!(
@@ -477,6 +482,7 @@ impl ScopedPageFreedList {
             list <- VmPageDoublyLinkedList::new(),
             flph: Opaque::uninit(),
             flph_has_value: false,
+            delay_reuse: false,
         })
     }
 
@@ -484,20 +490,30 @@ impl ScopedPageFreedList {
     ///
     /// # Safety
     ///
-    /// Every page in `list` must be an allocated `OBJECT`-state page that has been removed from
-    /// its page list and from the page queues by `cow_pages` or by another `VmCowPages` in the
-    /// same hierarchy (see the safety invariant on `list`).
+    /// * Every page in `list` must be an exclusively owned, non-loaned allocated `OBJECT`-state
+    ///   page that has been removed from its page list and from the page queues by `cow_pages` or
+    ///   by another `VmCowPages` in the same hierarchy (see the safety invariant on `list`).
+    /// * If `list` is non-empty and `cow_pages` has `PageSourceType::Contiguous` whose provider is
+    ///   attached and initialized, the current thread must hold `page_source.paged_vmo_lock()`.
     #[inline]
     unsafe fn free_pages(self: Pin<&mut Self>, cow_pages: &VmCowPages) {
         let mut this = self.project();
         if !this.list.is_empty() {
-            // SAFETY: Contract of `VmCowPages::free_pages`: valid allocated pages removed from a
-            // `VmCowPages` in `cow_pages`' hierarchy and not in any page queue. This is the safety
-            // invariant on `list` plus this function's `# Safety`.
+            let delay_reuse = if *this.delay_reuse {
+                core::hint::cold_path();
+                PmmOptDelayReuse::Yes
+            } else {
+                cow_pages.should_delay_reuse_on_free()
+            };
+            // SAFETY: Contract of `VmCowPages::free_pages_with_delay_reuse`: exclusively owned,
+            // non-loaned allocated pages removed from a `VmCowPages` in `cow_pages`' hierarchy and
+            // not in any page queue, with `paged_vmo_lock` held if `cow_pages` is contiguous and
+            // attached. This is the safety invariant on `list` plus this function's `# Safety`.
             unsafe {
-                cow_pages.free_pages(this.list.as_mut());
+                cow_pages.free_pages_with_delay_reuse(this.list.as_mut(), delay_reuse);
             }
         }
+        *this.delay_reuse = false;
         if *this.flph_has_value {
             // SAFETY: Field invariant: `flph_has_value` implies `flph` is initialized and pinned,
             // and `this` is an exclusive borrow of the enclosing list.
@@ -506,13 +522,20 @@ impl ScopedPageFreedList {
         }
     }
 
+    /// Requests delayed reuse when the pages in `list` are freed.
+    #[inline]
+    fn set_delay_reuse(self: Pin<&mut Self>) {
+        *self.project().delay_reuse = true;
+    }
+
     /// Returns a pinned mutable reference to the non-loaned freed page list.
     ///
     /// # Safety
     ///
-    /// Any pages added to the returned list must uphold `list`'s safety invariant (allocated
-    /// `OBJECT`-state pages removed from their page list and from the page queues by a
-    /// `VmCowPages` in the same hierarchy as the one later passed to `free_pages`).
+    /// Any pages added to the returned list must uphold `list`'s safety invariant (exclusively
+    /// owned, non-loaned allocated `OBJECT`-state pages removed from their page list and from the
+    /// page queues by a `VmCowPages` in the same hierarchy as the one later passed to
+    /// `free_pages`).
     #[inline]
     unsafe fn list(self: Pin<&mut Self>) -> Pin<&mut VmPageDoublyLinkedList> {
         self.project().list
@@ -1279,11 +1302,18 @@ impl<'a> DeferredOps<'a> {
     }
 
     /// Retrieves the underlying resource containers. Any pages (loaned or otherwise) that are
-    /// added will be freed *after* any range change operations are first performed.
+    /// added will be freed *after* any range change operations are first performed. Must be called
+    /// while holding `self_cow`'s lock so `ever_pinned` is snapshotted before unlock.
     #[inline]
     fn freed_list(self: Pin<&mut Self>, self_cow: &VmCowPages) -> Pin<&mut ScopedPageFreedList> {
         debug_assert!(ptr::eq(self_cow, self.cow));
-        self.project().freed_list
+        debug_assert!(self_cow.lock_is_held());
+        let mut freed_list = self.project().freed_list;
+        if self_cow.ever_pinned() {
+            core::hint::cold_path();
+            freed_list.as_mut().set_delay_reuse();
+        }
+        freed_list
     }
 }
 
@@ -2942,6 +2972,12 @@ impl<'a> BatchPQRemove<'a> {
     fn freed_count(&self) -> usize {
         self.freed_count
     }
+
+    /// Requests delayed reuse when the pages in the underlying `freed_list` are freed.
+    #[inline]
+    fn set_delay_reuse(&mut self) {
+        self.freed_list.as_mut().set_delay_reuse();
+    }
 }
 
 impl Drop for BatchPQRemove<'_> {
@@ -3328,8 +3364,10 @@ struct VmCowPagesState {
     /// cleanup. An Init state is introduced to allow for multi step creation that may fail.
     life_cycle: KCell<LifeCycle, VmCowPagesLockClass>,
 
-    /// This is a one-way bool (false -> true) indicating whether this object has ever held pinned
-    /// pages.
+    /// Tracks whether pages currently owned by this object have ever been pinned. Transitions from
+    /// `false` to `true` when pages are pinned (or migrated/merged from an `ever_pinned` ancestor),
+    /// and is reset to `false` on a child by `CloneNewHiddenParentLocked` when all of its pages
+    /// (and `ever_pinned`) are moved into a newly created hidden parent.
     ///
     /// With this bool we achieve these things:
     ///  * Avoid using loaned pages for a VMO that will just get pinned and replace the loaned pages
@@ -5024,7 +5062,7 @@ impl VmCowPages {
         token: &mut LockToken<'_, VmCowPagesLockClass>,
         mut content: NonNull<VmPageOrMarker>,
         offset: u64,
-        list: Pin<&mut ScopedPageFreedList>,
+        mut list: Pin<&mut ScopedPageFreedList>,
         compression: Option<&VmCompression>,
     ) {
         debug_assert!(self.lock_is_held());
@@ -5056,6 +5094,11 @@ impl VmCowPages {
                 unsafe { pmm_page_queues().remove(removed_page) };
                 // SAFETY: `page` was owned by `self` under `self`'s lock.
                 debug_assert!(!unsafe { page.is_loaned() });
+
+                if self.ever_pinned_locked(token) {
+                    core::hint::cold_path();
+                    list.as_mut().set_delay_reuse();
+                }
 
                 // SAFETY: `page` was just removed from the page queues above, so it is not in any
                 // list, per `# Safety` it is not loaned, and per `# Safety` `list` will be freed
@@ -6545,6 +6588,10 @@ impl VmCowPages {
                 );
             }
             page_remover.flush();
+            if page_remover.freed_count() > 0 && self.ever_pinned_locked(token) {
+                core::hint::cold_path();
+                page_remover.set_delay_reuse();
+            }
             // Potentially trim the parent limit to reflect the range that has been freed.
             let parent_limit = self.parent_limit_locked(token);
             if offset + len >= parent_limit {
@@ -6554,6 +6601,7 @@ impl VmCowPages {
         }
 
         let compression = pmm::node().get_page_compression();
+        let self_ever_pinned = self.ever_pinned_locked(token);
 
         // Track whether any page was pushed from an ancestor (`owner != self`) so `on_node_done`
         // flushes `page_remover` before the walk releases that ancestor's lock.
@@ -6578,6 +6626,10 @@ impl VmCowPages {
                     populated_slots_removed_from_this
                         .set(populated_slots_removed_from_this.get() + 1);
                 }
+                if p.is_page() && self_ever_pinned {
+                    core::hint::cold_path();
+                    ctx.page_remover.set_delay_reuse();
+                }
                 // SAFETY: `p` is a slot of `self`'s page list while `self`'s lock is held,
                 // `self`'s lock stays held until `page_remover.flush()` below, and `freed_list`
                 // will be freed against `self`'s hierarchy per `# Safety`.
@@ -6598,6 +6650,10 @@ impl VmCowPages {
                     // walk locked itself.
                     let mut owner_token = unsafe { LockToken::new() };
                     owner.continuous_attribution_tracker_locked_mut(&mut owner_token).decrement(1);
+                    if owner.ever_pinned_locked(&owner_token) {
+                        core::hint::cold_path();
+                        ctx.page_remover.set_delay_reuse();
+                    }
                     ctx.ancestor_pushed = true;
                     // SAFETY: `p` is a slot of `owner`'s page list (`owner` is in `self`'s
                     // hierarchy) with `share_count == 0` while `owner`'s lock is held, and
@@ -10400,21 +10456,48 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
-    /// `pages` must contain valid allocated pages owned by this `VmCowPages` that are not in any
-    /// page queues.
+    /// * `pages` must contain exclusively owned, non-loaned valid allocated pages removed from or
+    ///   allocated for this `VmCowPages` that are not in any page queues.
+    /// * If `self` has `PageSourceType::Contiguous` whose provider is attached and initialized,
+    ///   the current thread must hold `page_source.paged_vmo_lock()`.
     #[inline]
     pub unsafe fn free_pages(&self, pages: Pin<&mut VmPageDoublyLinkedList>) {
+        // SAFETY: Ownership by `self` implies ownership within `self`'s hierarchy, and all other
+        // preconditions of `free_pages_with_delay_reuse` match this function's `# Safety`.
+        unsafe { self.free_pages_with_delay_reuse(pages, self.should_delay_reuse_on_free()) };
+    }
+
+    /// Like `free_pages`, but uses the caller-supplied `delay_reuse` policy for anonymous and
+    /// user-pager VMOs instead of querying `self.should_delay_reuse_on_free()` (e.g. when freeing
+    /// pages removed from a once-pinned ancestor via a descendant's `ScopedPageFreedList`). For
+    /// `PageSourceType::Contiguous`, `delay_reuse` is ignored and freeing is delegated to the
+    /// backing page source.
+    ///
+    /// # Safety
+    ///
+    /// * `pages` must contain exclusively owned, non-loaned valid allocated pages removed from or
+    ///   allocated for `self` or another `VmCowPages` in `self`'s hierarchy that are not in any
+    ///   page queues.
+    /// * If `self` has `PageSourceType::Contiguous` whose provider is attached and initialized,
+    ///   the current thread must hold `page_source.paged_vmo_lock()`.
+    #[inline]
+    unsafe fn free_pages_with_delay_reuse(
+        &self,
+        pages: Pin<&mut VmPageDoublyLinkedList>,
+        delay_reuse: PmmOptDelayReuse,
+    ) {
         match self.page_source_type() {
             PageSourceType::Anonymous | PageSourceType::UserPager => {
-                // SAFETY: The caller guarantees `pages` contains valid allocated pages ready to be
-                // freed.
-                unsafe { Self::cache_free_list(pages, self.should_delay_reuse_on_free()) };
+                // SAFETY: The caller guarantees `pages` contains exclusively owned, non-loaned
+                // valid allocated pages that are not in any page queues.
+                unsafe { Self::cache_free_list(pages, delay_reuse) };
             }
             PageSourceType::Contiguous => {
                 core::hint::cold_path();
                 let page_source = self.page_source().expect("contiguous VMO must have page_source");
-                // SAFETY: The caller guarantees `pages` contains valid pages belonging to `self`'s
-                // contiguous page source.
+                // SAFETY: Contiguous VMOs cannot have CoW ancestors or children, so `self` is the
+                // sole node in its hierarchy and `pages` belong to `self`'s contiguous page
+                // source; per `# Safety`, `paged_vmo_lock` is held if the provider is attached.
                 unsafe { page_source.free_pages(pages) };
             }
         }
@@ -11881,15 +11964,18 @@ unsafe extern "C" fn rust_scoped_page_freed_list_destroy(list: *mut ScopedPageFr
 
 /// # Safety
 ///
-/// * `list` must point to a valid pinned `ScopedPageFreedList`.
-/// * `cow_pages` must be the `VmCowPages` that owns every page in `list` and its loaned-page
-///   holder, and every page in `list` must already have been removed from the page queues.
+/// * `list` must point to a valid, exclusively accessible, pinned `ScopedPageFreedList`.
+/// * Every page in `list` must have been removed from its page list and from the page queues by
+///   `cow_pages` or another `VmCowPages` in the same hierarchy, and `cow_pages` must own any
+///   loaned-page holder in `list` (with `paged_vmo_lock` held if `cow_pages` is contiguous and
+///   attached).
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_scoped_page_freed_list_free_pages(
     list: *mut ScopedPageFreedList,
     cow_pages: &VmCowPages,
 ) {
-    // SAFETY: Caller guarantees `list` is a valid pinned `ScopedPageFreedList`.
+    // SAFETY: Caller guarantees `list` is a valid, exclusively accessible, pinned
+    // `ScopedPageFreedList`.
     let list = unsafe { Pin::new_unchecked(&mut *list) };
     // SAFETY: Caller upholds `free_pages` preconditions.
     unsafe { list.free_pages(cow_pages) };
@@ -11916,6 +12002,17 @@ unsafe extern "C" fn rust_scoped_page_freed_list_flph(
 ) -> *mut FreeLoanedPagesHolder {
     // SAFETY: Caller guarantees `list` is a live pinned `ScopedPageFreedList`.
     unsafe { Pin::new_unchecked(&mut *list) }.flph_raw()
+}
+
+/// # Safety
+///
+/// * `list` must point to a live, initialized `ScopedPageFreedList` whose `delay_reuse` field is
+///   not concurrently accessed for the duration of the call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_scoped_page_freed_list_set_delay_reuse(list: *mut ScopedPageFreedList) {
+    // SAFETY: In-bounds raw place write to `delay_reuse` on a live `ScopedPageFreedList` (caller),
+    // avoiding a whole-struct `&mut` retag if C++ holds a pointer from `List()` or `Flph()`.
+    unsafe { (*list).delay_reuse = true };
 }
 
 /// # Safety
@@ -11954,7 +12051,8 @@ unsafe extern "C" fn rust_vm_cow_pages_deferred_ops_destroy(ops: *mut DeferredOp
 ///
 /// * `ops` must point to a live, initialized `DeferredOps` that is not being accessed by any other
 ///   thread for the duration of the call.
-/// * `cow` must be the `VmCowPages` `ops` was initialized with.
+/// * `cow` must be the `VmCowPages` `ops` was initialized with, and the caller must hold
+///   `cow.lock()`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_deferred_ops_freed_list(
     ops: *mut DeferredOps<'_>,
@@ -11963,6 +12061,13 @@ unsafe extern "C" fn rust_vm_cow_pages_deferred_ops_freed_list(
     // SAFETY: `ops` is a live `DeferredOps` (caller); `cow` is read through a raw place so no
     // reference to `*ops` is minted.
     debug_assert!(ptr::eq(unsafe { (*ops).cow }, cow));
+    debug_assert!(cow.lock_is_held());
+    if cow.ever_pinned() {
+        core::hint::cold_path();
+        // SAFETY: In-bounds raw place write to `delay_reuse` on a live, unaliased `DeferredOps`
+        // without minting a transient `&mut` that would invalidate existing pointers.
+        unsafe { (*ops).freed_list.delay_reuse = true };
+    }
     // SAFETY: In-bounds raw field projection of a live `DeferredOps`. The result carries the
     // provenance of `ops` itself (not of a transient `&mut`), so C++ may legitimately keep it
     // across later `rust_vm_cow_pages_deferred_ops_*` calls on the same object (e.g.
@@ -12981,13 +13086,21 @@ unsafe extern "C" fn rust_vm_cow_pages_zero_pages_locked(
 #[unittest::suite]
 /// Tests for `VmCowRange`, `LockedPtr`, and `LookupCursor`.
 mod vm_cow_pages_rs {
-    use super::{LockedPtr, VmCowPages, VmCowRange};
-    use crate::kernel::types::PAddr;
+    use super::{
+        DeferredOps, LockedPtr, PAGE_CACHE, ScopedPageFreedList, SupplyOptions, VmCowPages,
+        VmCowRange,
+    };
+    use crate::arch_rs::curr_cpu_num;
+    use crate::kernel::thread::{AutoPreemptDisabler, ThreadPtr};
+    use crate::kernel::types::{PAddr, cpu_num_to_mask};
+    use crate::page_cache::PageList;
     use crate::vm::page_source::MultiPageRequest;
     use crate::vm::pmm;
+    use crate::vm::pmm_node::PmmOptDelayReuse;
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_object::{Resizability, SnapshotType, VmObject};
     use crate::vm::vm_object_paged::VmObjectPaged;
+    use crate::vm::vm_page_list::VmPageSpliceList;
     use core::mem::MaybeUninit;
     use core::ptr;
     use pin_init::{stack_pin_init, stack_try_pin_init};
@@ -13336,5 +13449,249 @@ mod vm_cow_pages_rs {
             expect_true!(child.lock_is_held());
         }
         expect_false!(child.lock_is_held());
+    }
+
+    /// Tests that freeing once-pinned pages via `ScopedPageFreedList` requests delayed reuse.
+    #[test]
+    fn ever_pinned_hidden_page_free_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let page_size = ::page::SIZE as u64;
+
+        // Pin to a single CPU so per-CPU `PAGE_CACHE` occupancy checks are deterministic.
+        // SAFETY: Kernel unit tests run after threading is initialized.
+        let current_thread = unsafe { ThreadPtr::current() };
+        // SAFETY: `current_thread` is valid for the duration of this test.
+        let original_affinity = unsafe { current_thread.get_cpu_affinity() };
+        let _restore_affinity = ::zr::defer(|| {
+            // SAFETY: `current_thread` is valid for the duration of this test.
+            unsafe { current_thread.set_cpu_affinity(original_affinity) };
+        });
+        {
+            let _preempt_disable = AutoPreemptDisabler::new();
+            // SAFETY: `current_thread` is valid for the duration of this test.
+            unsafe { current_thread.set_cpu_affinity(cpu_num_to_mask(curr_cpu_num())) };
+        }
+
+        // Creates a VMO and a full snapshot, optionally pinning and unpinning the page first, and
+        // forks the page in the snapshot so the hidden parent's page is only visible to `vmo`.
+        // `CloneNewHiddenParentLocked` moves `ever_pinned` to the hidden parent and clears it on
+        // `vmo`.
+        macro_rules! make_vmos {
+            ($pin:expr) => {{
+                let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, page_size));
+                let val: u32 = 0x42;
+                assert_ok!(vmo.write(0, &val.to_le_bytes()));
+                if $pin {
+                    assert_ok!(vmo.commit_range_pinned(0, page_size, true));
+                    vmo.unpin(0, page_size);
+                }
+
+                let clone = unwrap_ok!(vmo.create_clone(
+                    Resizability::NonResizable,
+                    SnapshotType::Full,
+                    0,
+                    page_size,
+                    true,
+                ));
+                let val2: u32 = 0x43;
+                assert_ok!(clone.write(0, &val2.to_le_bytes()));
+
+                let cow = vmo.cow_pages();
+                let hidden_parent = cow.debug_get_parent().expect("vmo has hidden parent");
+                expect_eq!(PmmOptDelayReuse::Default, cow.should_delay_reuse_on_free());
+                let expected_parent_delay =
+                    if $pin { PmmOptDelayReuse::Yes } else { PmmOptDelayReuse::Default };
+                expect_eq!(expected_parent_delay, hidden_parent.should_delay_reuse_on_free());
+                (vmo, clone)
+            }};
+        }
+
+        // Ensures the current CPU's `PAGE_CACHE` is populated and has at least one free slot below
+        // `reserve_pages` so an unpinned 1-page free increments `available_pages` by 1 while a
+        // delayed-reuse free bypasses `PAGE_CACHE`.
+        macro_rules! prepare_page_cache_slot {
+            ($held:ident) => {
+                if unwrap_ok!(PAGE_CACHE.alloc(1, $held.as_mut())) == PAGE_CACHE.reserve_pages() {
+                    let _ = unwrap_ok!(PAGE_CACHE.alloc(1, $held.as_mut()));
+                }
+            };
+        }
+
+        for pin in [false, true] {
+            // `release_owned_pages_locked` (used by `DeadTransitionLocked` and `ResizeLocked`).
+            {
+                let (vmo, _clone) = make_vmos!(pin);
+                let cow = vmo.cow_pages();
+                stack_pin_init!(let held = PageList::new());
+                prepare_page_cache_slot!(held);
+                stack_pin_init!(let empty = PageList::new());
+                stack_pin_init!(let freed_list = ScopedPageFreedList::new());
+                {
+                    ksync::lock!(let guard = LockedPtr::new(cow));
+                    let (cow_ref, token) = guard.as_mut().locked_mut();
+                    // SAFETY: `token` is for `cow`'s lock acquired with its lock order and no
+                    // other `VmCowPages` lock is held (satisfying no-ancestor-lock and lockdep
+                    // ordering), the test runs in a blockable thread context with no spinlocks or
+                    // active `ChainLockTransaction`, `0` is page-aligned and within `cow`'s size,
+                    // `cow` is not hidden, no page list reference/cursor is live, and `freed_list`
+                    // is freed against `cow` below.
+                    unsafe {
+                        cow_ref.release_owned_pages_locked(token, 0, None, freed_list.as_mut());
+                    }
+                    expect_eq!(freed_list.delay_reuse, pin);
+                    expect_false!(freed_list.list.is_empty());
+                }
+                let (before, after) = {
+                    let _preempt_disable = AutoPreemptDisabler::new();
+                    let before = unwrap_ok!(PAGE_CACHE.alloc(0, empty.as_mut()));
+                    // SAFETY: `freed_list` started empty (`ScopedPageFreedList::new()`) and was
+                    // populated solely by `release_owned_pages_locked` from `cow`'s anonymous
+                    // hierarchy above.
+                    unsafe { freed_list.as_mut().free_pages(cow) };
+                    let after = unwrap_ok!(PAGE_CACHE.alloc(0, empty.as_mut()));
+                    (before, after)
+                };
+                expect_eq!(after, if pin { before } else { before + 1 });
+                expect_false!(freed_list.delay_reuse);
+                expect_true!(freed_list.list.is_empty());
+                expect_eq!(PmmOptDelayReuse::Default, cow.should_delay_reuse_on_free());
+            }
+
+            // `zero_pages_locked` (Rust `decrement_cow_content_share_count`).
+            {
+                let (vmo, _clone) = make_vmos!(pin);
+                let cow = vmo.cow_pages();
+                stack_pin_init!(let held = PageList::new());
+                prepare_page_cache_slot!(held);
+                stack_pin_init!(let empty = PageList::new());
+                let mut preempt_disable = AutoPreemptDisabler::new_deferred();
+                let before;
+                {
+                    stack_pin_init!(let deferred = DeferredOps::new(cow));
+                    stack_pin_init!(let page_req = MultiPageRequest::new());
+                    {
+                        ksync::lock!(let guard = LockedPtr::new(cow));
+                        let (cow_ref, token) = guard.as_mut().locked_mut();
+                        // SAFETY: `token` is for `cow`'s lock acquired with its lock order and no
+                        // other `VmCowPages` lock is held (satisfying no-ancestor-lock and lockdep
+                        // ordering), the test runs in a blockable thread context with no spinlocks
+                        // or active `ChainLockTransaction`, the range is page-aligned and within
+                        // `cow`'s size, `deferred` was constructed for `cow`, `page_req` has no
+                        // active request, and `cow` is alive and not hidden.
+                        let (res, zeroed) = unsafe {
+                            cow_ref.zero_pages_locked(
+                                token,
+                                VmCowRange::new(0, page_size),
+                                false,
+                                deferred.as_mut(),
+                                page_req.as_ref(),
+                            )
+                        };
+                        assert_ok!(res);
+                        expect_eq!(zeroed, page_size);
+                        expect_eq!(deferred.freed_list.delay_reuse, pin);
+                        expect_false!(deferred.freed_list.list.is_empty());
+                    }
+                    preempt_disable.disable();
+                    before = unwrap_ok!(PAGE_CACHE.alloc(0, empty.as_mut()));
+                }
+                let after = unwrap_ok!(PAGE_CACHE.alloc(0, empty.as_mut()));
+                drop(preempt_disable);
+                expect_eq!(after, if pin { before } else { before + 1 });
+                expect_eq!(PmmOptDelayReuse::Default, cow.should_delay_reuse_on_free());
+            }
+
+            // `supply_pages_locked` (C++ `DecrementCowContentShareCount`).
+            {
+                let (vmo, _clone) = make_vmos!(pin);
+                let cow = vmo.cow_pages();
+                let src = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, page_size));
+                let val: u32 = 0x44;
+                assert_ok!(src.write(0, &val.to_le_bytes()));
+                stack_pin_init!(let pages = VmPageSpliceList::new());
+                assert_ok!(src.take_pages(0, page_size, pages.as_mut()));
+
+                stack_pin_init!(let held = PageList::new());
+                prepare_page_cache_slot!(held);
+                stack_pin_init!(let empty = PageList::new());
+                let mut preempt_disable = AutoPreemptDisabler::new_deferred();
+                let before;
+                {
+                    stack_pin_init!(let deferred = DeferredOps::new(cow));
+                    {
+                        ksync::lock!(let guard = LockedPtr::new(cow));
+                        let (cow_ref, token) = guard.as_mut().locked_mut();
+                        assert_ok!(cow_ref.supply_pages_locked(
+                            token,
+                            VmCowRange::new(0, page_size),
+                            pages.as_mut(),
+                            SupplyOptions::TransferData,
+                            deferred.as_mut(),
+                            None,
+                        ));
+                        expect_eq!(deferred.freed_list.delay_reuse, pin);
+                        expect_false!(deferred.freed_list.list.is_empty());
+                    }
+                    preempt_disable.disable();
+                    before = unwrap_ok!(PAGE_CACHE.alloc(0, empty.as_mut()));
+                }
+                let after = unwrap_ok!(PAGE_CACHE.alloc(0, empty.as_mut()));
+                drop(preempt_disable);
+                expect_eq!(after, if pin { before } else { before + 1 });
+                expect_eq!(PmmOptDelayReuse::Default, cow.should_delay_reuse_on_free());
+            }
+
+            // `unmap_and_free_pages_locked` into `DeferredOps` followed by a snapshot clearing
+            // `ever_pinned` on `cow` after unlock and before `DeferredOps` drops.
+            {
+                let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, page_size));
+                let val: u32 = 0x42;
+                assert_ok!(vmo.write(0, &val.to_le_bytes()));
+                if pin {
+                    assert_ok!(vmo.commit_range_pinned(0, page_size, true));
+                    vmo.unpin(0, page_size);
+                }
+                let cow = vmo.cow_pages();
+
+                stack_pin_init!(let held = PageList::new());
+                prepare_page_cache_slot!(held);
+                stack_pin_init!(let empty = PageList::new());
+                let mut preempt_disable = AutoPreemptDisabler::new_deferred();
+                let before;
+                let _clone;
+                {
+                    stack_pin_init!(let deferred = DeferredOps::new(cow));
+                    {
+                        ksync::lock!(let guard = LockedPtr::new(cow));
+                        let (cow_ref, token) = guard.as_mut().locked_mut();
+                        let freed = unwrap_ok!(cow_ref.unmap_and_free_pages_locked(
+                            token,
+                            0,
+                            page_size,
+                            deferred.as_mut(),
+                        ));
+                        expect_eq!(freed, 1);
+                        expect_eq!(deferred.freed_list.delay_reuse, pin);
+                        expect_false!(deferred.freed_list.list.is_empty());
+                    }
+                    // Simulate a concurrent snapshot racing between releasing `cow`'s lock and
+                    // running `DeferredOps::drop`, which clears `ever_pinned` on `cow`.
+                    _clone = unwrap_ok!(vmo.create_clone(
+                        Resizability::NonResizable,
+                        SnapshotType::Full,
+                        0,
+                        page_size,
+                        true,
+                    ));
+                    expect_eq!(PmmOptDelayReuse::Default, cow.should_delay_reuse_on_free());
+
+                    preempt_disable.disable();
+                    before = unwrap_ok!(PAGE_CACHE.alloc(0, empty.as_mut()));
+                }
+                let after = unwrap_ok!(PAGE_CACHE.alloc(0, empty.as_mut()));
+                drop(preempt_disable);
+                expect_eq!(after, if pin { before } else { before + 1 });
+            }
+        }
     }
 }
