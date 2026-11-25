@@ -27,6 +27,7 @@ pub mod lazy_owned_wait_queue;
 pub mod lock_trace;
 pub mod loop_limiter;
 pub mod mp;
+pub mod mp_unplug_event;
 pub mod mutex;
 pub mod owned_wait_queue;
 pub mod owned_wait_queue_pool;

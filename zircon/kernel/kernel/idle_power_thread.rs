@@ -460,7 +460,7 @@ impl IdlePowerThread {
     pub fn init() -> impl PinInit<Self, core::convert::Infallible> {
         pin_init::pin_init!(Self {
             state: StateMachineAtomic::new(StateMachine::ACTIVE),
-            complete <- AutounsignalMpUnplugEvent::init(),
+            complete <- AutounsignalMpUnplugEvent::init_unsignaled(),
             thread: zr::Opaque::uninit(),
             this_cpu: UnsafeCell::new(INVALID_CPU),
         })
@@ -618,8 +618,9 @@ impl IdlePowerThread {
     ///
     /// # Safety
     ///
-    /// Must be called on the unplugging CPU with interrupts disabled while its target state is
-    /// [`State::Offline`].
+    /// Must be called in kernel mode (CPL 0 on x86_64) on the unplugging CPU's idle/power thread
+    /// with interrupts disabled, an initialized current `Thread`, and no spinlocks or active
+    /// `ChainLockTransaction` held, while its target state is [`State::Offline`].
     pub(crate) unsafe fn flush_and_halt(&self) -> ! {
         debug_assert!(ints_disabled());
 
@@ -632,9 +633,13 @@ impl IdlePowerThread {
             Ordering::Release,
         );
 
-        // SAFETY: Called on the unplugging CPU with interrupts disabled and a valid pointer to
-        // this CPU's completion event; never returns.
-        unsafe { flush_state_and_halt(self.complete.as_raw_mut()) }
+        // SAFETY: Caller upholds the kernel-mode/CPL-0, unplugging idle/power thread,
+        // interrupt-disabled, initialized current `Thread`, and lock/transaction-free
+        // preconditions. `&self` on `!Unpin`, `PinInit`-only `IdlePowerThread` in this diverging
+        // call guarantees `core::ptr::from_ref(&*self.complete)` is non-null, properly aligned,
+        // initialized, pinned, free of `&mut` aliases, and remains live past
+        // `MpUnplugEvent::signal_raw`'s spinlock unlock store.
+        unsafe { flush_state_and_halt(core::ptr::from_ref(&*self.complete)) }
     }
 
     /// Implements the run loop executed by the CPU's idle/power thread.
@@ -728,10 +733,7 @@ impl IdlePowerThread {
                         // the next transition and return `Status::CANCELED`, or timeout if the
                         // canceled state is not observed.
                         if state.current != State::Suspend || cpu_num != BOOT_CPU_ID {
-                            // SAFETY: `this_idle_power_thread.complete` is an initialized per-CPU
-                            // `AutounsignalMpUnplugEvent`, the idle/power `Thread` is initialized,
-                            // and no `ChainLockTransaction` is active.
-                            unsafe { this_idle_power_thread.complete.signal() };
+                            this_idle_power_thread.complete.signal();
                         }
                     }
 
@@ -984,10 +986,7 @@ impl IdlePowerThread {
         // or aborted early. If a stale signal were left pending, `wait_deadline` below would
         // return immediately before the target CPU begins processing the transition, racing with
         // concurrent wake events that modify `state.target` and causing premature cancellation.
-        // SAFETY: Caller guarantees `self.complete` is an initialized per-CPU
-        // `AutounsignalMpUnplugEvent`, the calling thread is initialized, and no
-        // `ChainLockTransaction` is active.
-        let _ = unsafe { self.complete.unsignal() };
+        let _ = self.complete.unsignal();
         // Attempt to move from the expected state to the transitional state.
         let mut expected = StateMachine { current: expected_state, target: expected_state };
         let transitional = StateMachine { current: expected_state, target: target_state };
@@ -1034,11 +1033,7 @@ impl IdlePowerThread {
         // Wait for the transition to the target state to complete or timeout, looping to deal with
         // spurious wakeups.
         loop {
-            // SAFETY: Caller guarantees `self.complete` is an initialized per-CPU
-            // `AutounsignalMpUnplugEvent` in `'static` per-CPU storage, the calling thread is
-            // initialized with blocking permitted, and no spinlocks or `ChainLockTransaction` are
-            // held.
-            let status = unsafe { self.complete.wait_deadline(timeout_at, Interruptible::No) };
+            let status = self.complete.wait_deadline(InstantMono(timeout_at), Interruptible::No);
             if status.is_err() {
                 core::hint::cold_path();
                 return TransitionResult { status, starting_state: expected_state };

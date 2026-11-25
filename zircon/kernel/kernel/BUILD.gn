@@ -225,23 +225,6 @@ kernel_bindgen_crate("wait-queue-bindings") {
   ]
 }
 
-kernel_bindgen_crate("mp-unplug-event-bindings") {
-  visibility = [ "//zircon/kernel/*" ]
-  headers = [ "//zircon/kernel/include/arch/mp_unplug_event.h" ]
-  non_rust_deps = [ ":kernel" ]
-  cpp = true
-
-  notice_year = 2026
-
-  # Layout contract only: the opaque `AutounsignalMpUnplugEvent` type wrapped
-  # by `zircon/kernel/kernel/mp.rs`.
-  type_allowlist = [ "AutounsignalMpUnplugEvent" ]
-  opaque_types = [ "AutounsignalMpUnplugEvent" ]
-  function_blocklist = [ ".*" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  raw_lines = [ "#![no_std]" ]
-}
-
 kernel_bindgen_crate("mutex-bindings") {
   visibility = [ "//zircon/kernel/*" ]
   headers = [ "//zircon/kernel/include/kernel/mutex.h" ]
@@ -305,6 +288,7 @@ kernel_rust_mod("kernel-rs") {
     "loop_limiter.rs",
     "mod.rs",
     "mp.rs",
+    "mp_unplug_event.rs",
     "mutex.rs",
     "owned_wait_queue.rs",
     "owned_wait_queue_pool.rs",
@@ -328,7 +312,6 @@ kernel_rust_mod("kernel-rs") {
   ]
   deps = [
     ":event-bindings",
-    ":mp-unplug-event-bindings",
     ":mutex-bindings",
     ":percpu-bindings",
     ":thread-layout-bindings",

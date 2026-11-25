@@ -1177,9 +1177,13 @@ pub unsafe fn mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), Status> {
 ///
 /// # Safety
 ///
-/// The caller must ensure that CPL is 0, interrupts are disabled, and `flush_done` points to a
-/// valid, live (not freed) `MpUnplugEvent`.
-pub unsafe fn flush_state_and_halt(flush_done: *mut MpUnplugEvent) -> ! {
+/// The caller must ensure that CPL is 0, interrupts are disabled, the calling CPU has an
+/// initialized current `Thread`, no spinlocks or active `ChainLockTransaction` are held, and
+/// `flush_done` satisfies [`MpUnplugEvent::signal_raw`]'s safety contract (non-null, properly
+/// aligned, pointing to a live, initialized, pinned [`MpUnplugEvent`] with no `&mut` aliases that
+/// remains live until the spinlock unlock store inside [`MpUnplugEvent::signal_raw`] is
+/// published).
+pub unsafe fn flush_state_and_halt(flush_done: *const MpUnplugEvent) -> ! {
     debug_assert!(crate::arch_rs::ints_disabled());
 
     // SAFETY: `wbinvd` writes back and invalidates caches at CPL 0.
@@ -1188,9 +1192,12 @@ pub unsafe fn flush_state_and_halt(flush_done: *mut MpUnplugEvent) -> ! {
     }
 
     crate::kernel::thread::preempt_disable();
-    // SAFETY: Caller guarantees `flush_done` points to a valid, live `MpUnplugEvent`.
+    // SAFETY: Caller guarantees `flush_done` satisfies `MpUnplugEvent::signal_raw`'s safety
+    // contract (non-null, properly aligned, live, initialized, pinned, no `&mut` aliases, alive
+    // until `signal_raw` publishes its spinlock unlock store) and no spinlocks or active
+    // `ChainLockTransaction` are held.
     unsafe {
-        crate::kernel::mp::unplug_event_signal(flush_done);
+        MpUnplugEvent::signal_raw(flush_done);
     }
     loop {
         // SAFETY: CPL 0; disables interrupts and halts forever.

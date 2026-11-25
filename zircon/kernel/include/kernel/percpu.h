@@ -10,11 +10,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <arch/mp_unplug_event.h>
 #include <arch/ops.h>
 #include <kernel/cpu.h>
 #include <kernel/cpu_search_set.h>
+#include <kernel/event.h>
 #include <kernel/ffi.h>
+#include <kernel/lockdep.h>
 #include <kernel/scheduler.h>
 #include <kernel/spinlock.h>
 #include <kernel/stats.h>
@@ -71,13 +72,19 @@ struct percpu {
   static constexpr size_t kTimerQueueSize = 32;
   static constexpr size_t kTimerQueueAlign = 8;
 
+  static constexpr size_t kAutounsignalMpUnplugEventAlign = alignof(Event) > alignof(Lock<SpinLock>)
+                                                                ? alignof(Event)
+                                                                : alignof(Lock<SpinLock>);
+  static constexpr size_t kAutounsignalMpUnplugEventSize =
+      ROUNDUP(ROUNDUP(sizeof(Event), alignof(Lock<SpinLock>)) + sizeof(Lock<SpinLock>),
+              kAutounsignalMpUnplugEventAlign);
+
   static constexpr size_t kIdlePowerThreadAlign = alignof(Thread);
   static_assert(kIdlePowerThreadAlign >= alignof(uint16_t));
-  static_assert(kIdlePowerThreadAlign >= alignof(AutounsignalMpUnplugEvent));
+  static_assert(kIdlePowerThreadAlign >= kAutounsignalMpUnplugEventAlign);
   static_assert(kIdlePowerThreadAlign >= alignof(cpu_num_t));
   static constexpr size_t kIdlePowerThreadCompleteEnd =
-      ROUNDUP(sizeof(uint16_t), alignof(AutounsignalMpUnplugEvent)) +
-      sizeof(AutounsignalMpUnplugEvent);
+      ROUNDUP(sizeof(uint16_t), kAutounsignalMpUnplugEventAlign) + kAutounsignalMpUnplugEventSize;
   static constexpr size_t kIdlePowerThreadThreadEnd =
       ROUNDUP(kIdlePowerThreadCompleteEnd, alignof(Thread)) + sizeof(Thread);
   static constexpr size_t kIdlePowerThreadThisCpuEnd =

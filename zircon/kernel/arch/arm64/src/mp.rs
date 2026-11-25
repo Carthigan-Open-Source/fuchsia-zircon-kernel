@@ -501,17 +501,20 @@ pub extern "C" fn arch_mp_init_percpu() {
 ///
 /// # Safety
 ///
-/// Must be called on the unplugging CPU's idle/power thread with interrupts disabled
-/// (`ints_disabled()`), an initialized current `Thread`, no spinlocks or active
-/// `ChainLockTransaction` held, and a valid pointer `flush_done` to a live `MpUnplugEvent` that
-/// stays alive until the CPU waiting on it observes the signal.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_flush_state_and_halt(flush_done: *mut MpUnplugEvent) -> ! {
+/// Must be called in kernel mode on the unplugging CPU's idle/power thread with interrupts
+/// disabled (`ints_disabled()`), an initialized current `Thread`, no spinlocks or active
+/// `ChainLockTransaction` held, and `flush_done` satisfying [`MpUnplugEvent::signal_raw`]'s safety
+/// contract (non-null, properly aligned, pointing to a live, initialized, pinned [`MpUnplugEvent`]
+/// with no `&mut` aliases that remains live until the spinlock unlock store inside
+/// [`MpUnplugEvent::signal_raw`] is published).
+pub unsafe fn arch_flush_state_and_halt(flush_done: *const MpUnplugEvent) -> ! {
     debug_assert!(crate::arch_rs::ints_disabled());
     crate::kernel::thread::preempt_disable();
-    // SAFETY: The caller guarantees that `flush_done` points at a live `MpUnplugEvent`, the
-    // current `Thread` is initialized, and no spinlocks or active `ChainLockTransaction` are held.
-    unsafe { crate::kernel::mp::unplug_event_signal(flush_done) };
+    // SAFETY: Caller guarantees `flush_done` satisfies `MpUnplugEvent::signal_raw`'s safety
+    // contract (non-null, properly aligned, live, initialized, pinned, no `&mut` aliases, alive
+    // until `signal_raw` publishes its spinlock unlock store) and no spinlocks or active
+    // `ChainLockTransaction` are held.
+    unsafe { MpUnplugEvent::signal_raw(flush_done) };
     // SAFETY: `lk_main` runs `platform_early_init` before it starts the scheduler, and the caller
     // is the unplugging CPU's idle/power thread, which runs under the scheduler.
     unsafe { crate::generic_arm::platform_halt_cpu() }

@@ -215,29 +215,33 @@ pub unsafe fn enter_idle_state() {
 ///
 /// # Safety
 ///
-/// Must be called on the unplugging CPU's idle/power thread with interrupts disabled, an
-/// initialized current `Thread`, no spinlocks or active `ChainLockTransaction` held, and a valid
-/// pointer `flush_done` to an initialized [`MpUnplugEvent`]. Once `flush_done` is signaled inside
-/// this diverging call, the waiting CPU may immediately wake and tear down or reuse the storage
-/// backing `flush_done`, so `flush_done` must not be accessed after signaling.
+/// Must be called in kernel mode (CPL 0 on x86_64) on the unplugging CPU's idle/power thread with
+/// interrupts disabled, an initialized current `Thread`, no spinlocks or active
+/// `ChainLockTransaction` held, and `flush_done` satisfying [`MpUnplugEvent::signal_raw`]'s safety
+/// contract (non-null, properly aligned, pointing to a live, initialized, pinned [`MpUnplugEvent`]
+/// with no `&mut` aliases that remains live until the spinlock unlock store inside
+/// [`MpUnplugEvent::signal_raw`] is published).
 #[inline(always)]
-pub unsafe fn flush_state_and_halt(flush_done: *mut MpUnplugEvent) -> ! {
+pub unsafe fn flush_state_and_halt(flush_done: *const MpUnplugEvent) -> ! {
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: Caller upholds the unplugging-CPU, interrupt-disabled, lock-free, and valid
-        // `flush_done` event invariants.
+        // SAFETY: Caller upholds the kernel-mode/CPL-0, unplugging idle/power thread,
+        // interrupt-disabled, initialized current `Thread`, lock/transaction-free, and
+        // `MpUnplugEvent::signal_raw` safety contracts.
         unsafe { super::x86::mp::flush_state_and_halt(flush_done) }
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: Caller upholds the unplugging-CPU, interrupt-disabled, lock-free, and valid
-        // `flush_done` event invariants.
+        // SAFETY: Caller upholds the kernel-mode, unplugging idle/power thread,
+        // interrupt-disabled, initialized current `Thread`, lock/transaction-free, and
+        // `MpUnplugEvent::signal_raw` safety contracts.
         unsafe { super::arm64::arch_flush_state_and_halt(flush_done) }
     }
     #[cfg(target_arch = "riscv64")]
     {
-        // SAFETY: Caller upholds the unplugging-CPU, interrupt-disabled, lock-free, and valid
-        // `flush_done` event invariants.
+        // SAFETY: Caller upholds the kernel-mode, unplugging idle/power thread,
+        // interrupt-disabled, initialized current `Thread`, lock/transaction-free, and
+        // `MpUnplugEvent::signal_raw` safety contracts.
         unsafe { super::riscv64::arch_flush_state_and_halt(flush_done) }
     }
 }

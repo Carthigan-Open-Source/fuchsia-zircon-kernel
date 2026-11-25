@@ -7,11 +7,8 @@
 #include <assert.h>
 #include <zircon/types.h>
 
-#include <arch/mp_unplug_event.h>
 #include <kernel/cpu.h>
-#include <kernel/ffi.h>
 #include <kernel/mp.h>
-#include <ktl/memory.h>
 
 #include <ktl/enforce.h>
 
@@ -22,51 +19,11 @@ static_assert(static_cast<uint8_t>(mp_ipi_target::ALL_BUT_LOCAL) == 2);
 
 extern "C" {
 
-void cpp_autounsignal_mp_unplug_event_init(ffi::Uninitialized<AutounsignalMpUnplugEvent>* out);
-void cpp_autounsignal_mp_unplug_event_destroy(AutounsignalMpUnplugEvent* event);
-void cpp_mp_unplug_event_signal(MpUnplugEvent* event);
-zx_status_t cpp_mp_unplug_event_unsignal(MpUnplugEvent* event);
-zx_status_t cpp_mp_unplug_event_wait_deadline(MpUnplugEvent* event, zx_instant_mono_t deadline,
-                                              Interruptible interruptible);
-
 void rust_mp_interrupt(uint8_t target, cpu_mask_t mask);
 void rust_mp_sync_exec(uint8_t target, cpu_mask_t mask, mp_sync_task_t task, void* context);
 zx_status_t rust_mp_hotplug_cpu_mask(cpu_mask_t mask);
 zx_status_t rust_mp_unplug_cpu_mask(cpu_mask_t mask, zx_instant_mono_t deadline);
 cpu_mask_t rust_mp_get_online_mask();
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_autounsignal_mp_unplug_event_init(
-    ffi::Uninitialized<AutounsignalMpUnplugEvent>* out) {
-  DEBUG_ASSERT(out != nullptr);
-  out->Initialize();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_autounsignal_mp_unplug_event_destroy(AutounsignalMpUnplugEvent* event) {
-  DEBUG_ASSERT(event != nullptr);
-  ktl::destroy_at(event);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_mp_unplug_event_signal(MpUnplugEvent* event) {
-  DEBUG_ASSERT(event != nullptr);
-  event->Signal();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_mp_unplug_event_unsignal(MpUnplugEvent* event) {
-  DEBUG_ASSERT(event != nullptr);
-  return event->Unsignal();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_mp_unplug_event_wait_deadline(MpUnplugEvent* event,
-                                                                zx_instant_mono_t deadline,
-                                                                Interruptible interruptible) {
-  DEBUG_ASSERT(event != nullptr);
-  return event->WaitDeadline(deadline, interruptible);
-}
 
 }  // extern "C"
 

@@ -13,7 +13,6 @@ use super::idle_power_thread::State as IdlePowerThreadState;
 use super::percpu::PerCpu;
 use super::thread::{self, AutoPreemptDisabler, Thread};
 use super::types::{highest_cpu_set, is_valid_cpu_num, remove_cpu_from_mask};
-use super::wait_queue::Interruptible;
 use super::{scheduler, stats};
 use crate::arch_rs::{
     CpuAlignMarker, arch_interrupt_restore, arch_interrupt_save, blocking_disallowed, curr_cpu_num,
@@ -58,159 +57,7 @@ pub const SMP_MAX_CPUS: usize =
 pub const INVALID_CPU: cpu_num_t = super::types::INVALID_CPU;
 pub const CPU_MASK_ALL: cpu_mask_t = super::types::CPU_MASK_ALL;
 
-/// C++ `MpUnplugEvent`, opaque here.  An unplugging CPU is handed one and signals
-/// it once its state is flushed.
-#[repr(C)]
-pub struct MpUnplugEvent {
-    _opaque: [u8; 0],
-}
-
-/// Signals `event`, releasing the CPU that requested this CPU's unplug.
-///
-/// # Safety
-///
-/// `event` must point to a valid initialized `MpUnplugEvent` (or `AutounsignalMpUnplugEvent`),
-/// the calling CPU must have an initialized current `Thread`, and no active
-/// `ChainLockTransaction` may be held (`MpUnplugEvent::Signal` asserts
-/// `!ChainLockTransaction::Active()` and acquires `WaitQueue`'s lock).
-pub unsafe fn unplug_event_signal(event: *mut MpUnplugEvent) {
-    // SAFETY: Forwarded to `MpUnplugEvent::Signal()` with caller-verified pointer, thread, and
-    // lock-state preconditions.
-    unsafe { cpp_mp_unplug_event_signal(event) };
-}
-
-/// Clears any pending signal on `event`.
-///
-/// # Safety
-///
-/// `event` must point to a valid initialized `MpUnplugEvent` (or `AutounsignalMpUnplugEvent`),
-/// the calling CPU must have an initialized current `Thread`, and no active
-/// `ChainLockTransaction` may be held.
-#[inline]
-unsafe fn unplug_event_unsignal(event: *mut MpUnplugEvent) -> Result<(), Status> {
-    // SAFETY: Caller guarantees `event` is valid and initialized, the current `Thread` is
-    // initialized, and no `ChainLockTransaction` is active.
-    Status::ok(unsafe { cpp_mp_unplug_event_unsignal(event) })
-}
-
-/// Blocks until `event` is signaled or `deadline` expires.
-///
-/// # Safety
-///
-/// `event` must point to a valid initialized `MpUnplugEvent` (or `AutounsignalMpUnplugEvent`)
-/// that remains live for the duration of the wait, the calling CPU must have an initialized
-/// current `Thread` and execute in a context where blocking is permitted, and no spinlocks or
-/// active `ChainLockTransaction` may be held.
-#[inline]
-unsafe fn unplug_event_wait_deadline(
-    event: *mut MpUnplugEvent,
-    deadline: zx_instant_mono_t,
-    interruptible: Interruptible,
-) -> Result<(), Status> {
-    // SAFETY: Caller guarantees `event` remains valid for the wait duration, the current `Thread`
-    // is initialized, blocking is permitted, and no spinlocks or `ChainLockTransaction` are held.
-    Status::ok(unsafe { cpp_mp_unplug_event_wait_deadline(event, deadline, interruptible) })
-}
-
-/// Opaque representation of C++ `AutounsignalMpUnplugEvent`.
-///
-/// Uses [`zr::Opaque`] so interior C++ mutation is sound, uninitialized padding bytes are modeled
-/// via `MaybeUninit`, and the type is `!Unpin`.
-#[repr(transparent)]
-pub struct AutounsignalMpUnplugEvent(
-    zr::Opaque<mp_unplug_event_bindings::AutounsignalMpUnplugEvent>,
-);
-
-// SAFETY: `AutounsignalMpUnplugEvent` is synchronized internally by `WaitQueue` and its spinlock.
-unsafe impl Sync for AutounsignalMpUnplugEvent {}
-
-impl AutounsignalMpUnplugEvent {
-    /// Constructs a default `AutounsignalMpUnplugEvent` in place.
-    #[inline]
-    pub fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
-        // SAFETY: `cpp_autounsignal_mp_unplug_event_init` placement-constructs a valid
-        // `AutounsignalMpUnplugEvent` in place in the provided uninitialized slot.
-        zr::pin_init_ffi!(cpp_autounsignal_mp_unplug_event_init)
-    }
-
-    /// Returns a mutable raw pointer to the underlying C++ `MpUnplugEvent` base subobject.
-    #[inline]
-    pub fn as_raw_mut(&self) -> *mut MpUnplugEvent {
-        self.0.get().cast::<MpUnplugEvent>()
-    }
-
-    /// Signals the event, waking any thread waiting in [`Self::wait_deadline`].
-    ///
-    /// # Safety
-    ///
-    /// `self` must wrap an initialized C++ `AutounsignalMpUnplugEvent` at a pinned address, the
-    /// calling CPU must have an initialized current `Thread`, and no active
-    /// `ChainLockTransaction` may be held.
-    #[inline]
-    pub unsafe fn signal(&self) {
-        // SAFETY: Caller guarantees `self` wraps a valid initialized event, the current `Thread`
-        // is initialized, and no `ChainLockTransaction` is active.
-        unsafe { unplug_event_signal(self.as_raw_mut()) };
-    }
-
-    /// Clears any pending signal on the event.
-    ///
-    /// # Safety
-    ///
-    /// `self` must wrap an initialized C++ `AutounsignalMpUnplugEvent` at a pinned address, the
-    /// calling CPU must have an initialized current `Thread`, and no active
-    /// `ChainLockTransaction` may be held.
-    #[inline]
-    pub unsafe fn unsignal(&self) -> Result<(), Status> {
-        // SAFETY: Caller guarantees `self` wraps a valid initialized event, the current `Thread`
-        // is initialized, and no `ChainLockTransaction` is active.
-        unsafe { unplug_event_unsignal(self.as_raw_mut()) }
-    }
-
-    /// Blocks until the event is signaled or `deadline` expires.
-    ///
-    /// # Safety
-    ///
-    /// `self` must wrap an initialized C++ `AutounsignalMpUnplugEvent` at a pinned address that
-    /// remains live for the duration of the wait, the calling CPU must execute in a normal thread
-    /// context where blocking is permitted, and no spinlocks or active `ChainLockTransaction` may
-    /// be held.
-    #[inline]
-    pub unsafe fn wait_deadline(
-        &self,
-        deadline: zx_instant_mono_t,
-        interruptible: Interruptible,
-    ) -> Result<(), Status> {
-        // SAFETY: Caller upholds all event validity, thread-context, and lock-state
-        // preconditions for blocking on `WaitQueue::BlockEtc`.
-        unsafe { unplug_event_wait_deadline(self.as_raw_mut(), deadline, interruptible) }
-    }
-}
-
-impl Drop for AutounsignalMpUnplugEvent {
-    #[inline]
-    fn drop(&mut self) {
-        // SAFETY: `self` holds an initialized C++ `AutounsignalMpUnplugEvent` being destroyed
-        // exactly once with exclusive access.
-        unsafe { cpp_autounsignal_mp_unplug_event_destroy(self.0.get().cast()) };
-    }
-}
-
-unsafe extern "C" {
-    /// Placement-constructs an `AutounsignalMpUnplugEvent` in uninitialized storage.
-    fn cpp_autounsignal_mp_unplug_event_init(out: *mut MaybeUninit<AutounsignalMpUnplugEvent>);
-    /// Runs the C++ destructor for an initialized `AutounsignalMpUnplugEvent`.
-    fn cpp_autounsignal_mp_unplug_event_destroy(event: *mut AutounsignalMpUnplugEvent);
-    fn cpp_mp_unplug_event_signal(event: *mut MpUnplugEvent);
-    /// Clears any pending signal on `event`.
-    fn cpp_mp_unplug_event_unsignal(event: *mut MpUnplugEvent) -> zx_status_t;
-    /// Blocks until `event` is signaled or `deadline` expires.
-    fn cpp_mp_unplug_event_wait_deadline(
-        event: *mut MpUnplugEvent,
-        deadline: zx_instant_mono_t,
-        interruptible: Interruptible,
-    ) -> zx_status_t;
-}
+pub use super::mp_unplug_event::{AutounsignalMpUnplugEvent, MpUnplugEvent};
 
 /// When sending inter processor interrupts (IPIs), apis will take a combination of
 /// this enum and a bitmask. If `MpIpiTarget::Mask` is used, the mask argument will
@@ -762,7 +609,7 @@ pub unsafe fn sync_exec<F: Fn() + Sync>(target: MpIpiTarget, mask: cpu_mask_t, f
 /// The caller must ensure that:
 /// - This is called on the calling CPU's idle/power thread while taking the calling CPU offline.
 /// - Interrupts are disabled on the calling CPU.
-/// - No `ChainLockTransaction`, scheduler queue lock, or thread list lock is held.
+/// - No spinlocks, `ChainLockTransaction`, scheduler queue lock, or thread list lock is held.
 /// - The calling CPU is not in the middle of executing a dequeued `sync_exec` task.
 pub unsafe fn unplug_current_cpu() -> ! {
     // We had better not be holding any OwnedWaitQueues at this point in time
@@ -817,8 +664,9 @@ pub unsafe fn unplug_current_cpu() -> ! {
     unsafe { crate::dev_interrupt::shutdown_interrupts_curr_cpu() };
 
     // Flush all of our caches and signal offline complete.
-    // SAFETY: Called on the current CPU's idle/power thread as the final step of CPU offline with
-    // interrupts disabled.
+    // SAFETY: Caller upholds running in kernel mode on the unplugging CPU's idle/power thread
+    // (which has an initialized current `Thread` and target state `Offline`) with interrupts
+    // disabled and no spinlocks or active `ChainLockTransaction` held.
     unsafe { PerCpu::get_current().idle_power_thread.flush_and_halt() }
 }
 

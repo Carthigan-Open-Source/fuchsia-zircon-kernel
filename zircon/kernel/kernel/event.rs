@@ -202,6 +202,13 @@ impl Event {
         Self::init(true)
     }
 
+    /// Creates an in-place initializer for an autounsignal `Event`.
+    pub(super) fn init_autounsignal(
+        initial: bool,
+    ) -> impl PinInit<Self, core::convert::Infallible> {
+        Self::init_with_flags(initial, FLAGS_AUTOUNSIGNAL)
+    }
+
     /// Waits for the event to be signaled, with a deadline.
     ///
     /// [`Event::wait`] and other wait functions return `Ok(())` (or the custom error status passed
@@ -670,7 +677,7 @@ impl AutounsignalEvent {
 
     /// Creates an in-place initializer for `AutounsignalEvent`.
     pub fn init(initial: bool) -> impl PinInit<Self, core::convert::Infallible> {
-        pin_init!(Self { event <- Event::init_with_flags(initial, FLAGS_AUTOUNSIGNAL) })
+        pin_init!(Self { event <- Event::init_autounsignal(initial) })
     }
 
     /// Creates an in-place initializer for an initially unsignaled `AutounsignalEvent`.

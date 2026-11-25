@@ -255,7 +255,7 @@ impl<const OPTIONS: u32> SpinLockBase<OPTIONS> {
     ///
     /// Prefer this over [`Self::release`] when another CPU may immediately acquire the lock and
     /// destroy or free the containing object before this function returns (such as C++
-    /// `SpinLockBase::Release` / `MpUnplugEvent`).
+    /// `SpinLockBase::Release` or [`crate::kernel::mp_unplug_event::MpUnplugEvent`]).
     ///
     /// # Safety
     ///
@@ -557,7 +557,8 @@ impl<const OPTIONS: u32> LockNameStorageOps for SpinLockBase<OPTIONS> {
 pub struct IrqSavePolicy;
 
 // SAFETY: `SpinLock::acquire_irq_save` (or saving interrupt state and `SpinLock::acquire`) and
-// `SpinLock::release_irq_restore` enforce mutual exclusion on `SpinLock`.
+// `SpinLock::release_raw` followed by `arch_interrupt_restore` enforce mutual exclusion on
+// `SpinLock`.
 unsafe impl LockPolicy<SpinLock> for IrqSavePolicy {
     type AcquireArgs = ();
     type GuardState = InterruptSavedState;
@@ -601,8 +602,29 @@ unsafe impl LockPolicy<SpinLock> for IrqSavePolicy {
     #[inline]
     unsafe fn release(lock: &SpinLock, state: &mut Self::GuardState) {
         // SAFETY: The caller guarantees that `lock` is held by the current CPU with saved
-        // interrupt state `*state`.
-        unsafe { lock.release_irq_restore(*state) };
+        // interrupt state `*state` and no outstanding borrows protected by this acquisition, and
+        // borrows `lock` (ruling out teardown or `&mut` aliasing) for the whole call. Holding
+        // `lock` across the unlock store is sound because concurrent acquisitions only mutate the
+        // interior-mutable `spinlock` atomic.
+        unsafe { Self::release_raw(NonNull::from(lock), state) };
+    }
+
+    /// Holds no reference to `*lock` across the unlock store or interrupt restore. After the
+    /// unlock store is published, another CPU may immediately acquire, release, and destroy the
+    /// spinlock.
+    ///
+    /// # Safety
+    ///
+    /// As for [`LockPolicy::release_raw`], except that `*lock` only needs to remain valid until
+    /// the unlock store is published.
+    #[inline]
+    unsafe fn release_raw(lock: NonNull<SpinLock>, state: &mut Self::GuardState) {
+        // SAFETY: The caller guarantees that `lock` is properly aligned, initialized, free of
+        // `&mut` aliases, live until the unlock store is published, and currently held by the
+        // calling CPU with interrupts disabled (since `*state` was saved) and no outstanding
+        // borrows protected by this acquisition.
+        unsafe { SpinLock::release_raw(lock.as_ptr()) };
+        arch_interrupt_restore(*state);
     }
 }
 
@@ -621,8 +643,8 @@ unsafe impl ExclusiveLockPolicy<SpinLock> for IrqSavePolicy {}
 /// the calling CPU.
 pub struct NoIrqSavePolicy;
 
-// SAFETY: `SpinLock::acquire` and `SpinLock::release` enforce mutual exclusion on `SpinLock` when
-// interrupts are disabled, which `acquire` asserts.
+// SAFETY: `SpinLock::acquire` and `SpinLock::release_raw` enforce mutual exclusion on `SpinLock`
+// when interrupts are disabled, which `acquire` asserts.
 unsafe impl LockPolicy<SpinLock> for NoIrqSavePolicy {
     type AcquireArgs = ();
     type GuardState = ();
@@ -642,10 +664,29 @@ unsafe impl LockPolicy<SpinLock> for NoIrqSavePolicy {
     }
 
     #[inline]
-    unsafe fn release(lock: &SpinLock, _state: &mut Self::GuardState) {
-        // SAFETY: The caller guarantees that `lock` is held by the current CPU, with interrupts
-        // disabled.
-        unsafe { lock.release() };
+    unsafe fn release(lock: &SpinLock, state: &mut Self::GuardState) {
+        // SAFETY: The caller guarantees that `lock` is held by the current CPU with interrupts
+        // disabled and no outstanding borrows protected by this acquisition, and borrows `lock`
+        // (ruling out teardown or `&mut` aliasing) for the whole call. Holding `lock` across the
+        // unlock store is sound because concurrent acquisitions only mutate the interior-mutable
+        // `spinlock` atomic.
+        unsafe { Self::release_raw(NonNull::from(lock), state) };
+    }
+
+    /// Holds no reference to `*lock` across the unlock store. After the unlock store is published,
+    /// another CPU may immediately acquire, release, and destroy the spinlock.
+    ///
+    /// # Safety
+    ///
+    /// As for [`LockPolicy::release_raw`], except that `*lock` only needs to remain valid until
+    /// the unlock store is published.
+    #[inline]
+    unsafe fn release_raw(lock: NonNull<SpinLock>, _state: &mut Self::GuardState) {
+        // SAFETY: The caller guarantees that `lock` is properly aligned, initialized, free of
+        // `&mut` aliases, live until the unlock store is published, and currently held by the
+        // calling CPU with interrupts disabled and no outstanding borrows protected by this
+        // acquisition.
+        unsafe { SpinLock::release_raw(lock.as_ptr()) };
     }
 }
 
@@ -666,8 +707,8 @@ pub struct MonitoredSpinlockGuardState {
 }
 
 // SAFETY: `MonitoredSpinLock::acquire_irq_save` (or saving interrupt state and
-// `MonitoredSpinLock::acquire`) and `MonitoredSpinLock::release_irq_restore` enforce mutual
-// exclusion on `MonitoredSpinLock`.
+// `MonitoredSpinLock::acquire`) and `MonitoredSpinLock::release_raw` followed by
+// `arch_interrupt_restore` enforce mutual exclusion on `MonitoredSpinLock`.
 unsafe impl LockPolicy<MonitoredSpinLock> for IrqSavePolicy {
     type AcquireArgs = SourceTag;
     type GuardState = MonitoredSpinlockGuardState;
@@ -725,16 +766,39 @@ unsafe impl LockPolicy<MonitoredSpinLock> for IrqSavePolicy {
     #[inline]
     unsafe fn release(lock: &MonitoredSpinLock, state: &mut Self::GuardState) {
         // SAFETY: The caller guarantees that `lock` is held by the current CPU with saved
-        // interrupt state `state.interrupt_state`.
-        unsafe { lock.release_irq_restore(state.interrupt_state) };
+        // interrupt state `state.interrupt_state`, a balanced lockup critical section entry, and
+        // no outstanding borrows protected by this acquisition, and borrows `lock` (ruling out
+        // teardown or `&mut` aliasing) for the whole call. Holding `lock` across the unlock store
+        // is sound because concurrent acquisitions only mutate the interior-mutable `spinlock`
+        // atomic.
+        unsafe { Self::release_raw(NonNull::from(lock), state) };
+    }
+
+    /// Holds no reference to `*lock` across the unlock store, `lockup_end()`, or interrupt
+    /// restore. After the unlock store is published, another CPU may immediately acquire, release,
+    /// and destroy the spinlock.
+    ///
+    /// # Safety
+    ///
+    /// As for [`LockPolicy::release_raw`], except that `*lock` only needs to remain valid until
+    /// the unlock store is published.
+    #[inline]
+    unsafe fn release_raw(lock: NonNull<MonitoredSpinLock>, state: &mut Self::GuardState) {
+        // SAFETY: The caller guarantees that `lock` is properly aligned, initialized, free of
+        // `&mut` aliases, live until the unlock store is published, and currently held by the
+        // calling CPU with interrupts disabled (since `state.interrupt_state` was saved), a
+        // balanced lockup critical section entry, and no outstanding borrows protected by this
+        // acquisition.
+        unsafe { MonitoredSpinLock::release_raw(lock.as_ptr()) };
+        arch_interrupt_restore(state.interrupt_state);
     }
 }
 
 // SAFETY: `IrqSavePolicy` enforces exclusive mutual exclusion on `MonitoredSpinLock`.
 unsafe impl ExclusiveLockPolicy<MonitoredSpinLock> for IrqSavePolicy {}
 
-// SAFETY: `MonitoredSpinLock::acquire` and `MonitoredSpinLock::release` enforce mutual exclusion
-// on `MonitoredSpinLock` when interrupts are disabled, which `acquire` asserts.
+// SAFETY: `MonitoredSpinLock::acquire` and `MonitoredSpinLock::release_raw` enforce mutual
+// exclusion on `MonitoredSpinLock` when interrupts are disabled, which `acquire` asserts.
 unsafe impl LockPolicy<MonitoredSpinLock> for NoIrqSavePolicy {
     type AcquireArgs = SourceTag;
     type GuardState = SourceTag;
@@ -759,10 +823,29 @@ unsafe impl LockPolicy<MonitoredSpinLock> for NoIrqSavePolicy {
     }
 
     #[inline]
-    unsafe fn release(lock: &MonitoredSpinLock, _state: &mut Self::GuardState) {
-        // SAFETY: The caller guarantees that `lock` is held by the current CPU, with interrupts
-        // disabled.
-        unsafe { lock.release() };
+    unsafe fn release(lock: &MonitoredSpinLock, state: &mut Self::GuardState) {
+        // SAFETY: The caller guarantees that `lock` is held by the current CPU with interrupts
+        // disabled, a balanced lockup critical section entry, and no outstanding borrows
+        // protected by this acquisition, and borrows `lock` (ruling out teardown or `&mut`
+        // aliasing) for the whole call. Holding `lock` across the unlock store is sound because
+        // concurrent acquisitions only mutate the interior-mutable `spinlock` atomic.
+        unsafe { Self::release_raw(NonNull::from(lock), state) };
+    }
+
+    /// Holds no reference to `*lock` across the unlock store or `lockup_end()`. After the unlock
+    /// store is published, another CPU may immediately acquire, release, and destroy the spinlock.
+    ///
+    /// # Safety
+    ///
+    /// As for [`LockPolicy::release_raw`], except that `*lock` only needs to remain valid until
+    /// the unlock store is published.
+    #[inline]
+    unsafe fn release_raw(lock: NonNull<MonitoredSpinLock>, _state: &mut Self::GuardState) {
+        // SAFETY: The caller guarantees that `lock` is properly aligned, initialized, free of
+        // `&mut` aliases, live until the unlock store is published, and currently held by the
+        // calling CPU with interrupts disabled, a balanced lockup critical section entry, and no
+        // outstanding borrows protected by this acquisition.
+        unsafe { MonitoredSpinLock::release_raw(lock.as_ptr()) };
     }
 }
 
@@ -959,12 +1042,15 @@ pub unsafe extern "C" fn rust_monitored_spinlock_release(lock: *const MonitoredS
 #[cfg(ktest)]
 #[unittest::suite(name = "spinlock")]
 mod tests {
-    use super::{MonitoredSpinLock, SpinLock, TryAcquireResult};
-    use crate::arch_rs::{InterruptDisableGuard, InterruptSavedState};
+    use super::{
+        IrqSavePolicy, MonitoredSpinLock, MonitoredSpinlockGuardState, NoIrqSavePolicy, SpinLock,
+        TryAcquireResult,
+    };
+    use crate::arch_rs::{InterruptDisableGuard, InterruptSavedState, ints_disabled};
     use crate::lockup_detector::current_critical_section_depth_and_name;
     use core::pin::Pin;
-    use core::ptr;
-    use ksync::{KMutex, SourceTag};
+    use core::ptr::{self, NonNull};
+    use ksync::{KMutex, LockPolicy, SourceTag};
     use pin_init::{PinInit, pin_init, stack_pin_init};
     use unittest::{expect_eq, expect_false, expect_true};
 
@@ -1193,6 +1279,170 @@ mod tests {
         expect_true!(
             current_critical_section_depth_and_name() == (0, ptr::null()),
             "critical section depth and name"
+        );
+    }
+
+    /// Verifies `LockPolicy::release_raw` for `SpinLock` policies.
+    #[test]
+    fn spinlock_policy_release_raw() {
+        stack_pin_init!(let spinlock = SpinLock::new());
+        expect_false!(ints_disabled(), "interrupts initially enabled");
+
+        // `IrqSavePolicy` with interrupts initially enabled restores interrupts on `release_raw`.
+        let mut irq_state = InterruptSavedState::default();
+        // SAFETY: `spinlock` is not held on the current CPU, `irq_state` stays pinned until
+        // released, and the acquisition is balanced by `release_raw` below.
+        unsafe { <IrqSavePolicy as LockPolicy<SpinLock>>::acquire(&spinlock, &mut irq_state, ()) };
+        expect_true!(spinlock.is_held(), "SpinLock held under IrqSavePolicy");
+        expect_true!(ints_disabled(), "interrupts disabled while holding IrqSavePolicy");
+        // SAFETY: `spinlock` is stack-pinned, live, aligned, free of `&mut` aliases, and held on
+        // the current CPU with `irq_state` from `acquire` above and no protected borrows.
+        unsafe {
+            <IrqSavePolicy as LockPolicy<SpinLock>>::release_raw(
+                NonNull::from(&*spinlock),
+                &mut irq_state,
+            );
+        }
+        expect_true!(spinlock.is_unlocked(), "SpinLock released by IrqSavePolicy::release_raw");
+        expect_false!(ints_disabled(), "interrupts restored by IrqSavePolicy::release_raw");
+
+        // With interrupts already disabled, both `IrqSavePolicy::release_raw` and
+        // `NoIrqSavePolicy::release_raw` release the lock while preserving disabled interrupts.
+        let _interrupt_guard = InterruptDisableGuard::new();
+        // SAFETY: `spinlock` is not held on the current CPU and is released below.
+        unsafe { <IrqSavePolicy as LockPolicy<SpinLock>>::acquire(&spinlock, &mut irq_state, ()) };
+        expect_true!(spinlock.is_held(), "SpinLock held under IrqSavePolicy with IRQs disabled");
+        // SAFETY: `spinlock` is stack-pinned, live, aligned, free of `&mut` aliases, and held on
+        // the current CPU with `irq_state` from `acquire` above and no protected borrows.
+        unsafe {
+            <IrqSavePolicy as LockPolicy<SpinLock>>::release_raw(
+                NonNull::from(&*spinlock),
+                &mut irq_state,
+            );
+        }
+        expect_false!(spinlock.is_held(), "SpinLock released with IRQs disabled");
+        expect_true!(ints_disabled(), "IrqSavePolicy::release_raw preserves disabled IRQs");
+
+        let mut no_irq_state = ();
+        // SAFETY: Interrupts are disabled by `_interrupt_guard`, `spinlock` is not held, and it
+        // is released below before `_interrupt_guard` drops.
+        unsafe {
+            <NoIrqSavePolicy as LockPolicy<SpinLock>>::acquire(&spinlock, &mut no_irq_state, ());
+        }
+        expect_true!(spinlock.is_held(), "SpinLock held under NoIrqSavePolicy");
+        // SAFETY: `spinlock` is stack-pinned, live, aligned, free of `&mut` aliases, and held on
+        // the current CPU with interrupts disabled and no protected borrows.
+        unsafe {
+            <NoIrqSavePolicy as LockPolicy<SpinLock>>::release_raw(
+                NonNull::from(&*spinlock),
+                &mut no_irq_state,
+            );
+        }
+        expect_false!(spinlock.is_held(), "SpinLock released by NoIrqSavePolicy::release_raw");
+        expect_true!(ints_disabled(), "NoIrqSavePolicy::release_raw preserves disabled IRQs");
+    }
+
+    /// Verifies `LockPolicy::release_raw` for `MonitoredSpinLock` policies.
+    #[test]
+    fn monitored_spinlock_policy_release_raw() {
+        stack_pin_init!(let spinlock = MonitoredSpinLock::new());
+        const TAG: SourceTag = SourceTag::from_cstr(c"monitored_spinlock_policy_release_raw");
+        expect_false!(ints_disabled(), "interrupts initially enabled");
+
+        // `IrqSavePolicy` with interrupts initially enabled exits lockup tracking and restores
+        // interrupts on `release_raw`.
+        let mut irq_state = MonitoredSpinlockGuardState::default();
+        // SAFETY: `spinlock` is not held on the current CPU and is released below.
+        unsafe {
+            <IrqSavePolicy as LockPolicy<MonitoredSpinLock>>::acquire(
+                &spinlock,
+                &mut irq_state,
+                TAG,
+            );
+        }
+        expect_true!(spinlock.is_held(), "MonitoredSpinLock held under IrqSavePolicy");
+        expect_true!(ints_disabled(), "interrupts disabled while holding IrqSavePolicy");
+        expect_true!(
+            current_critical_section_depth_and_name() == (1, TAG.as_ptr()),
+            "critical section entered by IrqSavePolicy::acquire"
+        );
+        // SAFETY: `spinlock` is stack-pinned, live, aligned, free of `&mut` aliases, and held on
+        // the current CPU with `irq_state` from `acquire` above, a balanced lockup entry, and no
+        // protected borrows.
+        unsafe {
+            <IrqSavePolicy as LockPolicy<MonitoredSpinLock>>::release_raw(
+                NonNull::from(&*spinlock),
+                &mut irq_state,
+            );
+        }
+        expect_true!(spinlock.is_unlocked(), "MonitoredSpinLock released by IrqSavePolicy");
+        expect_false!(ints_disabled(), "interrupts restored by IrqSavePolicy::release_raw");
+
+        // With interrupts already disabled, both `IrqSavePolicy::release_raw` and
+        // `NoIrqSavePolicy::release_raw` exit lockup tracking and preserve disabled interrupts.
+        let _interrupt_guard = InterruptDisableGuard::new();
+        expect_true!(
+            current_critical_section_depth_and_name() == (0, ptr::null()),
+            "critical section exited by IrqSavePolicy::release_raw"
+        );
+        // SAFETY: `spinlock` is not held on the current CPU and is released below.
+        unsafe {
+            <IrqSavePolicy as LockPolicy<MonitoredSpinLock>>::acquire(
+                &spinlock,
+                &mut irq_state,
+                TAG,
+            );
+        }
+        expect_true!(spinlock.is_held(), "MonitoredSpinLock held with IRQs disabled");
+        expect_true!(
+            current_critical_section_depth_and_name() == (1, TAG.as_ptr()),
+            "critical section entered with IRQs disabled"
+        );
+        // SAFETY: `spinlock` is stack-pinned, live, aligned, free of `&mut` aliases, and held on
+        // the current CPU with `irq_state` from `acquire` above, a balanced lockup entry, and no
+        // protected borrows.
+        unsafe {
+            <IrqSavePolicy as LockPolicy<MonitoredSpinLock>>::release_raw(
+                NonNull::from(&*spinlock),
+                &mut irq_state,
+            );
+        }
+        expect_false!(spinlock.is_held(), "MonitoredSpinLock released with IRQs disabled");
+        expect_true!(ints_disabled(), "IrqSavePolicy::release_raw preserves disabled IRQs");
+        expect_true!(
+            current_critical_section_depth_and_name() == (0, ptr::null()),
+            "critical section exited by IrqSavePolicy::release_raw with IRQs disabled"
+        );
+
+        let mut no_irq_state = SourceTag::default();
+        // SAFETY: Interrupts are disabled by `_interrupt_guard`, `spinlock` is not held, and it
+        // is released below before `_interrupt_guard` drops.
+        unsafe {
+            <NoIrqSavePolicy as LockPolicy<MonitoredSpinLock>>::acquire(
+                &spinlock,
+                &mut no_irq_state,
+                TAG,
+            );
+        }
+        expect_true!(spinlock.is_held(), "MonitoredSpinLock held under NoIrqSavePolicy");
+        expect_true!(
+            current_critical_section_depth_and_name() == (1, TAG.as_ptr()),
+            "critical section entered by NoIrqSavePolicy::acquire"
+        );
+        // SAFETY: `spinlock` is stack-pinned, live, aligned, free of `&mut` aliases, and held on
+        // the current CPU with interrupts disabled, a balanced lockup entry, and no protected
+        // borrows.
+        unsafe {
+            <NoIrqSavePolicy as LockPolicy<MonitoredSpinLock>>::release_raw(
+                NonNull::from(&*spinlock),
+                &mut no_irq_state,
+            );
+        }
+        expect_false!(spinlock.is_held(), "MonitoredSpinLock released by NoIrqSavePolicy");
+        expect_true!(ints_disabled(), "NoIrqSavePolicy::release_raw preserves disabled IRQs");
+        expect_true!(
+            current_critical_section_depth_and_name() == (0, ptr::null()),
+            "critical section exited by NoIrqSavePolicy::release_raw"
         );
     }
 }
