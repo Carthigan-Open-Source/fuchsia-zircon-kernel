@@ -61,11 +61,6 @@
 #define VMAR_CAN_RWX_FLAGS \
   (VMAR_FLAG_CAN_MAP_READ | VMAR_FLAG_CAN_MAP_WRITE | VMAR_FLAG_CAN_MAP_EXECUTE)
 
-enum class VmAddressRegionOpChildren : bool {
-  Yes,
-  No,
-};
-
 // forward declarations
 class VmAddressRegionOrMapping;
 class VmAddressRegion;
@@ -123,21 +118,9 @@ inline size_t VmAddressRegionOrMapping::size() const {
 class VmAddressRegion final : public fbl::RefCounted<VmAddressRegion>,
                               public fbl::Recyclable<VmAddressRegion> {
  public:
-  // Recursively destroy child VMARs and transition to the DEAD state.
-  //
-  // Returns ZX_OK on success, ZX_ERR_BAD_STATE if already dead, and other
-  // values on error (typically unmap failure).
-  zx_status_t Destroy();
-
   // accessors
-  vaddr_t base() const;
-  size_t size() const;
-  uint32_t flags() const;
   const fbl::RefPtr<VmAspace>& aspace() const;
 
-  // Creates a subregion of this region
-  zx_status_t CreateSubVmar(size_t offset, size_t size, uint8_t align_pow2, uint32_t vmar_flags,
-                            const char* name, fbl::RefPtr<VmAddressRegion>* out);
   // Creates a VmMapping within this region. To avoid leaks, this should be paired with a call to
   // VmMapping::Destroy if desired; dropping `MapResult::mapping` will *not* destroy the mapping.
   struct MapResult {
@@ -152,14 +135,6 @@ class VmAddressRegion final : public fbl::RefCounted<VmAddressRegion>,
                                         uint64_t vmo_offset, arch_mmu_flags_t arch_mmu_flags,
                                         const char* name);
 
-  // Change protections on a subset of the region of memory in the containing
-  // address space. If the requested range overlaps with a subregion and op_children is No,
-  // Protect() will fail, otherwise the mapping permissions in the sub-region may only be reduced.
-  zx_status_t Protect(vaddr_t base, size_t size, arch_mmu_flags_t new_arch_mmu_flags,
-                      VmAddressRegionOpChildren op_children);
-
-  bool has_parent() const;
-
  private:
   VmAddressRegion() = delete;
   ~VmAddressRegion() = delete;
@@ -171,16 +146,7 @@ class VmAddressRegion final : public fbl::RefCounted<VmAddressRegion>,
 };
 
 extern "C" {
-zx_status_t rust_vm_address_region_destroy(VmAddressRegion* vmar);
-vaddr_t rust_vm_address_region_base(const VmAddressRegion* vmar);
-size_t rust_vm_address_region_size(const VmAddressRegion* vmar);
-uint32_t rust_vm_address_region_flags(const VmAddressRegion* vmar);
 const fbl::RefPtr<VmAspace>* rust_vm_address_region_aspace(const VmAddressRegion* vmar);
-bool rust_vm_address_region_has_parent(const VmAddressRegion* vmar);
-zx_status_t rust_vm_address_region_create_sub_vmar(VmAddressRegion* vmar, size_t offset,
-                                                   size_t size, uint8_t align_pow2,
-                                                   uint32_t vmar_flags, const char* name,
-                                                   VmAddressRegion** out);
 zx_status_t rust_vm_address_region_create_vm_mapping(VmAddressRegion* vmar, size_t mapping_offset,
                                                      size_t size, uint8_t align_pow2,
                                                      uint32_t vmar_flags, VmObject* vmo,
@@ -188,30 +154,11 @@ zx_status_t rust_vm_address_region_create_vm_mapping(VmAddressRegion* vmar, size
                                                      arch_mmu_flags_t arch_mmu_flags,
                                                      vaddr_t* out_base, VmMapping** out_mapping);
 void rust_vm_address_region_recycle(VmAddressRegion* vmar);
-zx_status_t rust_vm_address_region_protect(VmAddressRegion* vmar, vaddr_t base, size_t size,
-                                           arch_mmu_flags_t new_arch_mmu_flags,
-                                           VmAddressRegionOpChildren op_children);
 }
 
 inline void VmAddressRegion::fbl_recycle() { rust_vm_address_region_recycle(this); }
-inline zx_status_t VmAddressRegion::Destroy() { return rust_vm_address_region_destroy(this); }
-inline vaddr_t VmAddressRegion::base() const { return rust_vm_address_region_base(this); }
-inline size_t VmAddressRegion::size() const { return rust_vm_address_region_size(this); }
-inline uint32_t VmAddressRegion::flags() const { return rust_vm_address_region_flags(this); }
 inline const fbl::RefPtr<VmAspace>& VmAddressRegion::aspace() const {
   return *rust_vm_address_region_aspace(this);
-}
-inline zx_status_t VmAddressRegion::CreateSubVmar(size_t offset, size_t size, uint8_t align_pow2,
-                                                  uint32_t vmar_flags, const char* name,
-                                                  fbl::RefPtr<VmAddressRegion>* out) {
-  VmAddressRegion* vmar;
-  zx_status_t status = rust_vm_address_region_create_sub_vmar(this, offset, size, align_pow2,
-                                                              vmar_flags, name, &vmar);
-  if (status != ZX_OK) {
-    return status;
-  }
-  *out = fbl::ImportFromRawPtr(vmar);
-  return ZX_OK;
 }
 inline zx::result<VmAddressRegion::MapResult> VmAddressRegion::CreateVmMapping(
     size_t mapping_offset, size_t size, uint8_t align_pow2, uint32_t vmar_flags,
@@ -227,12 +174,6 @@ inline zx::result<VmAddressRegion::MapResult> VmAddressRegion::CreateVmMapping(
   }
   return zx::ok(MapResult{.mapping = fbl::ImportFromRawPtr(mapping), .base = base});
 }
-inline zx_status_t VmAddressRegion::Protect(vaddr_t base, size_t size,
-                                            arch_mmu_flags_t new_arch_mmu_flags,
-                                            VmAddressRegionOpChildren op_children) {
-  return rust_vm_address_region_protect(this, base, size, new_arch_mmu_flags, op_children);
-}
-inline bool VmAddressRegion::has_parent() const { return rust_vm_address_region_has_parent(this); }
 
 // A representation of the mapping of a VMO into the address space
 class VmMapping final : public fbl::RefCounted<VmMapping>, public fbl::Recyclable<VmMapping> {

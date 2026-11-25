@@ -476,7 +476,6 @@ kernel_bindgen_crate("vm-address-region-bindings") {
   ]
   type_allowlist = [
     "VmAddressRegionObserverState",
-    "VmAddressRegionOpChildren",
     "VmAddressRegionOrMapping",
     "VmAddressRegionSubregions",
     "VmAddressRegionSubregionsCursor",
@@ -497,10 +496,7 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "VmMappingProtectionRanges",
     "VmMappingProtectionRangesCursor",
   ]
-  rustified_enum = [
-    "VmAddressRegionOpChildren",
-    "VmMapping_UnmapOptions",
-  ]
+  rustified_enum = [ "VmMapping_UnmapOptions" ]
   function_blocklist = [ "VmAddressRegionOrMapping_.*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
 

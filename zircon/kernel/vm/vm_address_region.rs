@@ -34,7 +34,7 @@ use crate::userabi::vdso::VDso;
 use ::page as kernel_page;
 use core::alloc::Layout;
 use core::cell::UnsafeCell;
-use core::ffi::{CStr, c_char};
+use core::ffi::CStr;
 use core::hint;
 use core::mem::{ManuallyDrop, MaybeUninit, offset_of};
 use core::ops::Deref;
@@ -51,7 +51,7 @@ use vm_constants_rs as constants;
 use zx_status::Status;
 use zx_types::{
     ZX_CACHE_POLICY_UNCACHED, ZX_CACHE_POLICY_UNCACHED_DEVICE, ZX_CACHE_POLICY_WRITE_COMBINING,
-    ZX_MAX_NAME_LEN, zx_status_t,
+    ZX_MAX_NAME_LEN,
 };
 
 const LOCAL_TRACE: u32 = 0;
@@ -127,23 +127,11 @@ pub(super) enum LifeCycleState {
     Dead = 2,
 }
 
-#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmAddressRegionOpChildren {
-    Yes = 0,
-    No = 1,
+    Yes,
+    No,
 }
-
-zr::static_assert!(
-    core::mem::size_of::<VmAddressRegionOpChildren>()
-        == core::mem::size_of::<bindings::VmAddressRegionOpChildren>()
-);
-zr::static_assert!(
-    VmAddressRegionOpChildren::Yes as u8 == bindings::VmAddressRegionOpChildren::Yes as u8
-);
-zr::static_assert!(
-    VmAddressRegionOpChildren::No as u8 == bindings::VmAddressRegionOpChildren::No as u8
-);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeOpType {
@@ -3195,15 +3183,6 @@ pub(crate) mod region_list {
         }
     }
 
-    /// # Safety
-    ///
-    /// The aspace lock or the region lock is held.
-    #[inline]
-    unsafe fn is_empty_raw(vmar: &VmAddressRegion) -> bool {
-        // SAFETY: `vmar` is live and the aspace lock or the region lock is held.
-        unsafe { bindings::cpp_vm_address_region_subregions_is_empty(subregions(vmar)) }
-    }
-
     /// Find the region that covers `addr`, returns `None` if not found.
     #[inline]
     pub(crate) fn find_region<'a>(
@@ -3372,8 +3351,8 @@ pub(crate) mod region_list {
         vmar: &VmAddressRegion,
         _token: &LockToken<'_, VmAspaceLockClass>,
     ) -> bool {
-        // SAFETY: The aspace lock is held.
-        unsafe { is_empty_raw(vmar) }
+        // SAFETY: `vmar` is live and the aspace lock is held.
+        unsafe { bindings::cpp_vm_address_region_subregions_is_empty(subregions(vmar)) }
     }
 
     /// Returns the first element of the list.
@@ -3910,81 +3889,8 @@ pub extern "C" fn rust_vm_address_region_or_mapping_size(this: &RegionOrMappingC
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_destroy(this: &VmAddressRegion) -> Result<(), Status> {
-    this.destroy()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_base(this: &VmAddressRegion) -> usize {
-    this.base().0
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_size(this: &VmAddressRegion) -> usize {
-    this.size()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_flags(this: &VmAddressRegion) -> u32 {
-    this.flags()
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_address_region_aspace(this: &VmAddressRegion) -> &RefPtr<VmAspace> {
     this.aspace()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_has_parent(this: &VmAddressRegion) -> bool {
-    this.has_parent()
-}
-
-/// # Safety
-///
-/// The virtual address range `[base, base + size)`, and the rest of any page it partly covers, may
-/// have its permissions changed. Nothing may access that memory, or the rest of any large page it
-/// partly covers, in a way that relies on it staying mapped, and no Rust reference into it may be
-/// live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_protect(
-    this: &VmAddressRegion,
-    base: usize,
-    size: usize,
-    new_arch_mmu_flags: ArchMmuFlags,
-    op_children: VmAddressRegionOpChildren,
-) -> zx_status_t {
-    // SAFETY: The virtual address range `[base, base + size)`, and the rest of any page it partly
-    // covers, may have its permissions changed. Nothing relies on that memory, or on the rest of
-    // any large page it partly covers, staying mapped, and no Rust reference into it is live.
-    Status::result_into_raw(unsafe {
-        this.protect(VAddr(base), size, new_arch_mmu_flags, op_children)
-    })
-}
-
-/// # Safety
-///
-/// The caller must ensure that `name` is either null or points to a valid NUL-terminated C string
-/// within a single allocation that is not mutated for the duration of the call, and that `this`
-/// and `out` are valid, aligned, non-null pointers.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_create_sub_vmar(
-    this: &VmAddressRegion,
-    offset: usize,
-    size: usize,
-    align_pow2: u8,
-    vmar_flags: u32,
-    name: *const c_char,
-    out: &mut MaybeUninit<RefPtr<VmAddressRegion>>,
-) -> Result<(), Status> {
-    let name = if name.is_null() {
-        c""
-    } else {
-        // SAFETY: `name` is non-null, and the caller guarantees it points to a valid
-        // NUL-terminated string that is not mutated during this call.
-        unsafe { CStr::from_ptr(name) }
-    };
-    out.write(this.create_sub_vmar(offset, size, align_pow2, vmar_flags, name.to_bytes())?);
-    Ok(())
 }
 
 /// # Safety

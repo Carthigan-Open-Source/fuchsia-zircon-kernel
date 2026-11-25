@@ -857,23 +857,6 @@ impl VmMapping {
         unsafe { ProtectionRangesMut::from_raw(self.rest_protection_ranges.as_ffi_ptr()) }
     }
 
-    /// # Safety
-    ///
-    /// `other` is not `self`.
-    #[inline]
-    unsafe fn rest_protection_ranges_mut_and_other_locked<'a>(
-        &'a self,
-        other: &'a VmMapping,
-        _aspace_token: &'a mut LockToken<'_, VmAspaceLockClass>,
-        _object_token: &'a mut LockToken<'_, VmObjectLockClass>,
-    ) -> (ProtectionRangesMut<'a>, &'a ProtectionRanges) {
-        // SAFETY: `self.rest_protection_ranges` is live for `'a`, and nothing else accesses it
-        // during `'a`.
-        let ranges =
-            unsafe { ProtectionRangesMut::from_raw(self.rest_protection_ranges.as_ffi_ptr()) };
-        (ranges, &other.rest_protection_ranges)
-    }
-
     /// Returns mutable handles to the protection ranges of both `self` and `other` under a single
     /// borrow of the lock tokens.
     ///
@@ -1643,7 +1626,7 @@ impl VmMapping {
         let right_first_flags = right.first_region_arch_mmu_flags_locked(aspace_token);
         // SAFETY: `right` is not `self`.
         let (mut rest_protection_ranges, right_rest_protection_ranges) = unsafe {
-            self.rest_protection_ranges_mut_and_other_locked(right, aspace_token, object_token)
+            self.rest_protection_ranges_pair_mut_locked(right, aspace_token, object_token)
         };
         // Lookup the flags for the end of the range.
         let mut it = rest_protection_ranges.end_mut();
