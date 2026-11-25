@@ -19,7 +19,7 @@ use crate::vm::attribution::{AttributionCounts, FractionalBytes};
 use crate::vm::vm_address_region::{VmAddressRegion, VmAspaceGuard, VmEnumerator};
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_mapping::{FlagsRange, VmMapping};
-use crate::vm::vm_object::VmObject;
+use crate::vm::vm_object::{VmObject, VmObjectInterface};
 use core::ffi::{CStr, c_char};
 use core::pin::Pin;
 use fbl::{RefPtr, SinglyLinkedList, SinglyLinkedListContainable, SinglyLinkedListNode, UniquePtr};

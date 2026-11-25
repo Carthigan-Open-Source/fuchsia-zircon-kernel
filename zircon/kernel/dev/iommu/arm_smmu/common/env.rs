@@ -15,6 +15,8 @@ use zx_status::Status;
 
 use super::constants::{ArmSmmuMode, BtiPageLeakReason, InterruptPolarity, InterruptTriggerMode};
 use super::smmu_mode::get_smmu_mode_bytes;
+#[cfg(is_kernel)]
+use crate::vm::vm_object::VmObjectInterface;
 
 /// Raw spinlock type alias: uses the kernel's `TrackedSpinlock` in the kernel and
 /// `ksync::RawMutex` in host tests (since `TrackedSpinlock` is only available in the kernel).

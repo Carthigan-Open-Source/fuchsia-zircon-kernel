@@ -21,6 +21,7 @@
 #include <vm/vm.h>
 #include <vm/vm_address_region.h>
 #include <vm/vm_object_paged.h>
+#include <vm/vm_object_physical.h>
 
 #include "vm_priv.h"
 
@@ -70,6 +71,80 @@ VmObject::~VmObject() {
 
   DEBUG_ASSERT(mapping_list_.is_empty());
   DEBUG_ASSERT(children_list_.is_empty());
+}
+
+void VmObject::fbl_recycle() {
+  if (is_paged()) {
+    delete VmObjectPaged::FromVmObject(this);
+  } else {
+    delete VmObjectPhysical::FromVmObject(this);
+  }
+}
+
+Lock<CriticalMutex>* VmObject::lock() const {
+  if (is_paged()) {
+    return VmObjectPaged::FromVmObject(this)->lock();
+  }
+  return VmObjectPhysical::FromVmObject(this)->lock();
+}
+
+Lock<CriticalMutex>& VmObject::lock_ref() const {
+  if (is_paged()) {
+    return VmObjectPaged::FromVmObject(this)->lock_ref();
+  }
+  return VmObjectPhysical::FromVmObject(this)->lock_ref();
+}
+
+// The static analysis cannot prove that the concrete type's lock() is the same capability as
+// VmObject::lock(), so analysis is disabled for this dispatcher.
+uint64_t VmObject::size_locked() const TA_NO_THREAD_SAFETY_ANALYSIS {
+  if (is_paged()) {
+    return VmObjectPaged::FromVmObject(this)->size_locked();
+  }
+  return VmObjectPhysical::FromVmObject(this)->size_locked();
+}
+
+VmObject::AttributionCounts VmObject::GetAttributedMemoryInRange(uint64_t offset_bytes,
+                                                                 uint64_t len_bytes) const {
+  if (is_paged()) {
+    return VmObjectPaged::FromVmObject(this)->GetAttributedMemoryInRange(offset_bytes, len_bytes);
+  }
+  return AttributionCounts{};
+}
+
+zx_status_t VmObject::Read(void* ptr, uint64_t offset, size_t len) {
+  if (is_paged()) {
+    return VmObjectPaged::FromVmObject(this)->Read(ptr, offset, len);
+  }
+  return ZX_ERR_NOT_SUPPORTED;
+}
+
+zx_status_t VmObject::Write(const void* ptr, uint64_t offset, size_t len) {
+  if (is_paged()) {
+    return VmObjectPaged::FromVmObject(this)->Write(ptr, offset, len);
+  }
+  return ZX_ERR_NOT_SUPPORTED;
+}
+
+uint64_t VmObject::parent_user_id() const {
+  if (is_paged()) {
+    return VmObjectPaged::FromVmObject(this)->parent_user_id();
+  }
+  return VmObjectPhysical::FromVmObject(this)->parent_user_id();
+}
+
+uint32_t VmObject::DebugLookupDepth() const {
+  if (is_paged()) {
+    return VmObjectPaged::FromVmObject(this)->DebugLookupDepth();
+  }
+  return 0;
+}
+
+VmObject::ChildType VmObject::child_type() const {
+  if (is_paged()) {
+    return VmObjectPaged::FromVmObject(this)->child_type();
+  }
+  return VmObjectPhysical::FromVmObject(this)->child_type();
 }
 
 void VmObject::AddToGlobalList() {
@@ -273,25 +348,6 @@ void VmObject::CacheOpPhys(paddr_t pa, uint64_t len, CacheOpType type,
       cm.SyncAddr(va, len);
       break;
   }
-}
-
-zx_status_t VmObject::GetPageBlocking(uint64_t offset, uint pf_flags, vm_page_t** page,
-                                      paddr_t* pa) {
-  zx_status_t status = ZX_OK;
-  // TOOD(https://fxbug.dev/42175933): Enforce no locks held as this might wait whilst holding a
-  // lock.
-  __UNINITIALIZED MultiPageRequest page_request;
-  do {
-    status = GetPage(offset, pf_flags, &page_request, page, pa);
-    if (status == ZX_ERR_SHOULD_WAIT) {
-      zx_status_t st = page_request.Wait();
-      if (st != ZX_OK) {
-        return st;
-      }
-    }
-  } while (status == ZX_ERR_SHOULD_WAIT);
-
-  return status;
 }
 
 ktl::optional<ktl::pair<uint64_t, uint64_t>> VmObject::GetMaximalMappedRange() const {

@@ -22,7 +22,7 @@ use super::vm_aspace::{
     VmAspaceRegionMutex,
 };
 use super::vm_mapping::{Mergeable, VmMapping};
-use super::vm_object::{EvictionHint, VmObject, VmObjectLockClass};
+use super::vm_object::{EvictionHint, VmObject, VmObjectInterface, VmObjectLockClass};
 use super::vm_object_paged::VmObjectPaged;
 use crate::arch_rs::curr_cpu_num;
 use crate::counters::define_kcounter;
@@ -1537,7 +1537,7 @@ impl VmAddressRegion {
         // Status::NOT_SUPPORTED.
         debug_assert!(
             vmar_flags & flag::FAULT_BEYOND_STREAM_SIZE == 0
-                || (vmo.is_paged() && !vmo.is_contiguous())
+                || vmo.as_paged().is_some_and(|p| !p.is_contiguous())
         );
 
         // If we're mapping it with a specific permission, we should allow
@@ -2771,7 +2771,7 @@ impl VmAddressRegion {
         // change below caused by protect.
         let vmo = VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 0)?;
         let name = name.to_bytes();
-        let _ = vmo.set_name(name);
+        let _ = vmo.vmo().set_name(name);
 
         // Set the cache policy on the VMO to match arch_mmu_flags to squelch a warning elsewhere
         // when the mapping is created.

@@ -10,7 +10,6 @@ use crate::vm::vm_mapping::VmMapping;
 use crate::vm::vm_object_physical::VmObjectPhysical;
 use acpi_lite::{AcpiParser, PhysMemReader};
 use core::pin::Pin;
-use core::ptr::NonNull;
 use fbl::{RefPtr, SinglyLinkedList, SinglyLinkedListContainable, SinglyLinkedListNode, UniquePtr};
 use ksync::{KMutex, guarded, lock};
 use lazy_init::LazyInit;
@@ -86,15 +85,8 @@ impl PhysMemReader for ZirconPhysmemReader {
             }
         }
 
-        let vmo = VmObjectPhysical::create(PAddr(paddr_base), size)?;
-        let vmo = unsafe {
-            RefPtr::from_raw(
-                VmObjectPhysical::cast(NonNull::new_unchecked(
-                    RefPtr::into_raw(vmo) as *mut VmObjectPhysical
-                ))
-                .as_ptr(),
-            )
-        };
+        let vmo =
+            VmObjectPhysical::into_vm_object(VmObjectPhysical::create(PAddr(paddr_base), size)?);
 
         let root_vmar = kernel_aspace.root_vmar().ok_or(Status::BAD_STATE)?;
 

@@ -36,6 +36,7 @@ mod mmu_tests {
     use crate::vm::vm_address_region::flag as vmar_flag;
     use crate::vm::vm_aspace::{Type, VmAspace};
     use crate::vm::vm_cow_pages::{DeferredOps, RangeChangeOp, VmCowRange};
+    use crate::vm::vm_object::VmObjectInterface;
     use crate::vm::vm_object_paged::VmObjectPaged;
 
     const PAGE_SIZE: usize = page::SIZE;

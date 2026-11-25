@@ -20,6 +20,7 @@ use crate::object_cache::{ObjectCache, UniquePtr};
 use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
 use crate::vm::page::object::MAX_PIN_COUNT;
 use crate::vm::vm_aspace::VmAspace;
+use crate::vm::vm_object::VmObjectInterface;
 use crate::vm::vm_object_paged::VmObjectPaged;
 use core::convert::Infallible;
 use core::mem::{DropGuard, align_of, size_of};

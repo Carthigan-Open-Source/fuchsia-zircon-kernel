@@ -49,8 +49,14 @@ KCOUNTER(vmo_attribution_queries, "vm.attributed_memory.object.queries")
 }  // namespace
 
 VmObjectPaged::VmObjectPaged(uint32_t options, fbl::RefPtr<VmCowPages> cow_pages, VmCowRange range)
-    : VmObject(options | kPaged), cow_pages_(ktl::move(cow_pages)), cow_range_(range) {
+    : VmObject(options | VmObject::kPaged), cow_pages_(ktl::move(cow_pages)), cow_range_(range) {
   LTRACEF("%p\n", this);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+  static_assert(offsetof(VmObjectPaged, canary_) == offsetof(VmObject, canary_),
+                "VmObject base subobject must be at offset 0 of VmObjectPaged");
+#pragma GCC diagnostic pop
+  rust_vm_object_expose_provenance(this);
 }
 
 VmObjectPaged::VmObjectPaged(uint32_t options, fbl::RefPtr<VmCowPages> cow_pages)
@@ -136,16 +142,16 @@ void VmObjectPaged::RehomeChildrenOnDestroy() {
 
   // Re-home all our children with any parent that we have.
   {
-    Guard<CriticalMutex> child_guard{ChildListLock::Get()};
+    Guard<CriticalMutex> child_guard{VmObject::ChildListLock::Get()};
     while (!children_list_.is_empty()) {
       VmObject* c = &children_list_.front();
       children_list_.pop_front();
-      VmObjectPaged* child = reinterpret_cast<VmObjectPaged*>(c);
+      VmObjectPaged* child = VmObjectPaged::FromVmObject(c);
       child->parent_ = parent_;
       if (parent_) {
         // Ignore the return since 'this' is a child so we know we are not transitioning from 0->1
         // children.
-        [[maybe_unused]] bool notify = parent_->AddChildLocked(child);
+        [[maybe_unused]] bool notify = parent_->AddChildLocked(c);
         DEBUG_ASSERT(!notify);
       }
     }
@@ -170,7 +176,7 @@ void VmObjectPaged::RehomeChildrenOnDestroy() {
     // As we constructed a RefPtr to our parent, and we are in our own destructor, there is now
     // the potential for recursive destruction if we need to delete the parent due to holding the
     // last ref, hit this same path, etc.
-    VmDeferredDeleter::DoDeferredDelete(ktl::move(maybe_parent));
+    VmDeferredDeleter::DoDeferredDelete(VmObjectPaged::into_vm_object(ktl::move(maybe_parent)));
   }
 }
 
@@ -307,7 +313,7 @@ zx_status_t VmObjectPaged::CreateCommon(uint32_t pmm_alloc_flags, uint32_t optio
   if (!IsPageRounded(size)) {
     return ZX_ERR_INVALID_ARGS;
   }
-  if (size > MAX_SIZE) {
+  if (size > VmObject::MAX_SIZE) {
     return ZX_ERR_OUT_OF_RANGE;
   }
 
@@ -378,7 +384,7 @@ zx_status_t VmObjectPaged::CreateContiguous(uint32_t pmm_alloc_flags, uint64_t s
   if (!IsPageRounded(size)) {
     return ZX_ERR_INVALID_ARGS;
   }
-  if (size > MAX_SIZE) {
+  if (size > VmObject::MAX_SIZE) {
     return ZX_ERR_OUT_OF_RANGE;
   }
 
@@ -521,7 +527,7 @@ zx_status_t VmObjectPaged::CreateExternal(fbl::RefPtr<PageSource> src, uint32_t 
   if (!IsPageRounded(size)) {
     return ZX_ERR_INVALID_ARGS;
   }
-  if (size > MAX_SIZE) {
+  if (size > VmObject::MAX_SIZE) {
     return ZX_ERR_OUT_OF_RANGE;
   }
 
@@ -593,7 +599,7 @@ zx_status_t VmObjectPaged::CreateChildSlice(uint64_t offset, uint64_t size, bool
   if (!IsPageRounded(size)) {
     return ZX_ERR_INVALID_ARGS;
   }
-  if (size > MAX_SIZE) {
+  if (size > VmObject::MAX_SIZE) {
     return ZX_ERR_OUT_OF_RANGE;
   }
 
@@ -703,7 +709,7 @@ zx_status_t VmObjectPaged::CreateChildReferenceCommon(uint32_t options, VmCowRan
     [&vmo, cache_policy = GetMappingCachePolicyLocked()]() TA_REQ(vmo->lock())
         TA_NO_THREAD_SAFETY_ANALYSIS { vmo->cache_policy_ = cache_policy; }();
     {
-      Guard<CriticalMutex> child_guard{ChildListLock::Get()};
+      Guard<CriticalMutex> child_guard{VmObject::ChildListLock::Get()};
       vmo->parent_ = this;
       const bool first = AddChildLocked(vmo.get());
       if (first_child) {
@@ -738,7 +744,7 @@ zx_status_t VmObjectPaged::CreateChildReferenceCommon(uint32_t options, VmCowRan
   // Add to the global list now that fully initialized.
   vmo->AddToGlobalList();
 
-  *child_vmo = ktl::move(vmo);
+  *child_vmo = VmObjectPaged::into_vm_object(ktl::move(vmo));
 
   return ZX_OK;
 }
@@ -764,7 +770,7 @@ zx_status_t VmObjectPaged::CreateClone(Resizability resizable, SnapshotType type
   if (!IsPageRounded(size)) {
     return ZX_ERR_INVALID_ARGS;
   }
-  if (size > MAX_SIZE) {
+  if (size > VmObject::MAX_SIZE) {
     return ZX_ERR_OUT_OF_RANGE;
   }
   auto cow_range = GetCowRange(offset, size);
@@ -821,7 +827,7 @@ zx_status_t VmObjectPaged::CreateClone(Resizability resizable, SnapshotType type
 
     // Install the parent.
     {
-      Guard<CriticalMutex> list_guard{ChildListLock::Get()};
+      Guard<CriticalMutex> list_guard{VmObject::ChildListLock::Get()};
       vmo->parent_ = this;
 
       // add the new vmo as a child before we do anything, since its
@@ -840,7 +846,7 @@ zx_status_t VmObjectPaged::CreateClone(Resizability resizable, SnapshotType type
   // Add to the global list now that fully initialized.
   vmo->AddToGlobalList();
 
-  *child_vmo = ktl::move(vmo);
+  *child_vmo = VmObjectPaged::into_vm_object(ktl::move(vmo));
 
   return ZX_OK;
 }
@@ -853,7 +859,7 @@ void VmObjectPaged::DumpLocked(uint depth, bool verbose) const {
   // dropped, but we can still print out its value.
   void* parent;
   {
-    Guard<CriticalMutex> guard{ChildListLock::Get()};
+    Guard<CriticalMutex> guard{VmObject::ChildListLock::Get()};
     parent = parent_;
     if (parent_) {
       parent_id = parent_->user_id();
@@ -1288,7 +1294,7 @@ zx_status_t VmObjectPaged::Resize(uint64_t s) {
   if (!IsPageRounded(s)) {
     return ZX_ERR_INVALID_ARGS;
   }
-  if (s > MAX_SIZE) {
+  if (s > VmObject::MAX_SIZE) {
     return ZX_ERR_OUT_OF_RANGE;
   }
 
@@ -1530,7 +1536,7 @@ zx_status_t VmObjectPaged::CacheOp(uint64_t offset, uint64_t len, CacheOpType ty
         DEBUG_ASSERT(end > start);
         const uint64_t op_len = end - start;
 
-        CacheOpPhys(pa + op_start_offset, op_len, type, sync_cm);
+        VmObject::CacheOpPhys(pa + op_start_offset, op_len, type, sync_cm);
         return ZX_ERR_NEXT;
       });
 }
@@ -1812,7 +1818,7 @@ zx_status_t VmObjectPaged::SetMappingCachePolicy(const arch_mmu_flags_t cache_po
   // new child happens under that lock as well since the creation path must, in a single lock
   // acquisition, be checking the cache_policy_ and creating the child.
   {
-    Guard<CriticalMutex> child_guard{ChildListLock::Get()};
+    Guard<CriticalMutex> child_guard{VmObject::ChildListLock::Get()};
 
     if (!children_list_.is_empty()) {
       return ZX_ERR_BAD_STATE;

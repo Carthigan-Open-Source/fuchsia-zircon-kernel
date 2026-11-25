@@ -311,7 +311,7 @@ pub fn alloc_user(
     }
 
     let vmo = VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, size as u64)?;
-    let _ = vmo.set_name(name);
+    let _ = vmo.vmo().set_name(name);
     let mapping = aspace.root_vmar().unwrap().create_vm_mapping_no_overwrite(
         0,
         size,

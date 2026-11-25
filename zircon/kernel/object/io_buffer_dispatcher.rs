@@ -25,7 +25,7 @@ use crate::vm::pmm;
 use crate::vm::vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING;
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_mapping::VmMapping;
-use crate::vm::vm_object::{Resizability, VmObject, VmObjectChildObserver};
+use crate::vm::vm_object::{Resizability, VmObject, VmObjectChildObserver, VmObjectInterface};
 use crate::vm::vm_object_paged::VmObjectPaged;
 use core::convert::Infallible;
 use core::pin::Pin;
@@ -580,7 +580,7 @@ impl IoBufferDispatcher {
                 // need to know the actual size of the VMO to later return if asked.
                 region_config.size = stats.size;
                 let vmo_user_id = koid::generate();
-                created_vmo.set_user_id(vmo_user_id);
+                created_vmo.vmo().set_user_id(vmo_user_id);
                 let vmo = VmObjectPaged::into_vm_object(created_vmo);
                 (vmo, vmo_user_id, None)
             }

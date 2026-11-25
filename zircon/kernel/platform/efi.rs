@@ -14,6 +14,7 @@ use crate::vm::arch_vm_aspace::{
 };
 use crate::vm::vm_address_region::flag as vmar_flag;
 use crate::vm::vm_aspace::{Type, VmAspace};
+use crate::vm::vm_object::VmObjectInterface;
 use crate::vm::vm_object_physical::VmObjectPhysical;
 use crate::vm::vmm;
 use core::mem::{DropGuard, align_of, size_of};

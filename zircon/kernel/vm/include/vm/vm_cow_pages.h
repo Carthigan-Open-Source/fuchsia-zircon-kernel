@@ -382,18 +382,12 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
 
   VmObjectPaged* get_paged_backlink_locked() const TA_REQ(lock()) { return paged_ref_; }
 
-  uint64_t HeapAllocationBytesLocked() const TA_REQ(lock());
-
   uint64_t ReclamationEventCountLocked() const TA_REQ(lock());
-
-  void DetachSource();
-
-  ktl::optional<zx_koid_t> GetPageSourceKoid() const;
 
   // Resizes the range of this cow pages. |size| must be a multiple of the page size.
   zx_status_t Resize(uint64_t size) TA_EXCL(lock());
 
-  // See VmObject::Lookup
+  // See VmObjectPaged::Lookup
   zx_status_t LookupLocked(VmCowRange range, VmObject::LookupFunction lookup_fn) TA_REQ(lock());
 
   // Similar to LookupLocked, but enumerate all readable pages in the hierarchy within the requested
@@ -407,7 +401,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   zx_status_t LookupReadableLocked(VmCowRange range, LookupReadableFunction lookup_fn)
       TA_REQ(lock());
 
-  // See VmObject::TakePages
+  // See VmObjectPaged::TakePages
   //
   // May return ZX_ERR_SHOULD_WAIT if the |page_request| is filled out and needs waiting on. In this
   // case |taken_len| might be populated with a value less than |len|.
@@ -425,7 +419,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // TODO(sagebarred): handle InitializeVmPage from PhysicalPageProvider here.
   zx_status_t ProcessPagesForSupply(VmPageSpliceList* pages);
 
-  // See VmObject::SupplyPages
+  // See VmObjectPaged::SupplyPages
   //
   // Should never return ZX_ERR_SHOULD_WAIT, waiting on page requests is managed by
   // ProcessPagesForSupply.
@@ -433,7 +427,7 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
                                 DeferredOps& deferred, MultiPageRequest* page_request)
       TA_REQ(lock());
 
-  // See VmObject::FailPageRequests
+  // See VmObjectPaged::FailPageRequests
   zx_status_t FailPageRequestsLocked(VmCowRange range, zx_status_t error_status) TA_REQ(lock());
 
   // Used to track dirty_state in the vm_page_t.
@@ -476,28 +470,25 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
     return PageQueues::IsPageReclaimable(page);
   }
 
-  // See VmObject::DirtyPages. |page_request| is required to support delayed PMM allocations; if
-  // ZX_ERR_SHOULD_WAIT is returned the caller should wait on |page_request|. |alloc_list| will hold
-  // any pages that were allocated but not used in case of delayed PMM allocations, so that it can
-  // be reused across multiple successive calls whilst ensuring forward progress.
+  // See VmObjectPaged::DirtyPages. |page_request| is required to support delayed PMM allocations;
+  // if ZX_ERR_SHOULD_WAIT is returned the caller should wait on |page_request|. |alloc_list| will
+  // hold any pages that were allocated but not used in case of delayed PMM allocations, so that it
+  // can be reused across multiple successive calls whilst ensuring forward progress.
   zx_status_t DirtyPages(VmCowRange range, VmPageDoublyLinkedList* alloc_list,
                          AnonymousPageRequest* page_request);
 
   using DirtyRangeEnumerateFunction = VmObject::DirtyRangeEnumerateFunction;
-  // See VmObject::EnumerateDirtyRanges
+  // See VmObjectPaged::EnumerateDirtyRanges
   zx_status_t EnumerateDirtyRangesLocked(VmCowRange range,
                                          DirtyRangeEnumerateFunction&& dirty_range_fn)
       TA_REQ(lock());
 
-  // Query pager VMO |stats|, and reset them too if |reset| is set to true.
-  zx_status_t QueryPagerVmoStatsLocked(bool reset, zx_pager_vmo_stats_t* stats) TA_REQ(lock());
-
   void ResetPagerVmoStatsLocked() TA_REQ(lock());
 
-  // See VmObject::WritebackBegin
+  // See VmObjectPaged::WritebackBegin
   zx_status_t WritebackBeginLocked(VmCowRange range, bool is_zero_range) TA_REQ(lock());
 
-  // See VmObject::WritebackEnd
+  // See VmObjectPaged::WritebackEnd
   zx_status_t WritebackEndLocked(VmCowRange range) TA_REQ(lock());
 
   // Tries to prepare the range [offset, offset + len) for writing by marking pages dirty or
@@ -613,14 +604,14 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // to replace any loaned pages beforehand if required.
   zx_status_t PinRangeLocked(VmCowRange range) TA_REQ(lock());
 
-  // See VmObject::Unpin
+  // See VmObjectPaged::Unpin
   // An optional |DeferredOps| can be provided for the purposes of performing extra debugging
   // checks, but otherwise has no functional requirement. The debug checks are optional as call
   // sites may not be able to satisfy the locking requirements to construct a DeferredOps, and may
   // know (due to be undoing a pin they themselves had started), that no checks need to be done.
   void UnpinLocked(VmCowRange range, DeferredOps* deferred) TA_REQ(lock());
 
-  // See VmObject::DebugIsRangePinned
+  // See VmObjectPaged::DebugIsRangePinned
   bool DebugIsRangePinnedLocked(VmCowRange range) TA_REQ(lock());
 
   // Returns true if a page is not currently committed, and if the offset were to be read from, it
@@ -1863,7 +1854,6 @@ __PURE uint64_t rust_vm_cow_pages_root_parent_offset_locked(const VmCowPages* co
 void rust_vm_cow_pages_set_root_parent_offset_locked(const VmCowPages* cow, uint64_t v);
 VmPageList* rust_vm_cow_pages_page_list_locked(const VmCowPages* cow);
 AttributionTracker* rust_vm_cow_pages_continuous_attribution_tracker_locked(const VmCowPages* cow);
-__PURE uint64_t rust_vm_cow_pages_heap_allocation_bytes_locked(const VmCowPages* cow);
 __PURE uint32_t rust_vm_cow_pages_children_list_len_locked(const VmCowPages* cow);
 void rust_vm_cow_pages_set_children_list_len_locked(const VmCowPages* cow, uint32_t v);
 uint32_t rust_vm_cow_pages_pending_child_range_updates_locked(const VmCowPages* cow);
@@ -1887,8 +1877,6 @@ void rust_vm_cow_pages_transition_to_alive_locked(const VmCowPages* cow);
 void rust_vm_cow_pages_reset_pager_vmo_stats_locked(const VmCowPages* cow);
 __PURE bool rust_vm_cow_pages_is_hidden(const VmCowPages* cow);
 __PURE bool rust_vm_cow_pages_can_decommit_zero_pages(const VmCowPages* cow);
-zx_status_t rust_vm_cow_pages_query_pager_vmo_stats_locked(const VmCowPages* cow, bool reset,
-                                                           zx_pager_vmo_stats_t* stats);
 void rust_vm_cow_pages_move_to_not_pinned_locked(VmCowPages* cow, vm_page_t* page, uint64_t offset);
 void rust_vm_cow_pages_set_not_pinned_locked(VmCowPages* cow, vm_page_t* page, uint64_t offset);
 void rust_vm_cow_pages_update_dirty_state_locked(VmCowPages* cow, vm_page_t* page, uint64_t offset,
@@ -2001,7 +1989,6 @@ zx_status_t rust_vm_cow_pages_fail_page_requests_locked(VmCowPages* cow, VmCowRa
 zx_status_t rust_vm_cow_pages_writeback_begin_locked(VmCowPages* cow, VmCowRange range,
                                                      bool is_zero_range);
 zx_status_t rust_vm_cow_pages_writeback_end_locked(VmCowPages* cow, VmCowRange range);
-void rust_vm_cow_pages_detach_source(VmCowPages* cow);
 zx_status_t rust_vm_cow_pages_unmap_and_free_pages_locked(VmCowPages* cow, uint64_t offset,
                                                           uint64_t len,
                                                           VmCowPages::DeferredOps* deferred,
@@ -2025,7 +2012,6 @@ __PURE bool rust_vm_cow_pages_can_borrow(const VmCowPages* cow);
 __PURE bool rust_vm_cow_pages_is_dirty_tracked(const VmCowPages* cow);
 void rust_vm_cow_pages_mark_modified_locked(VmCowPages* cow);
 VmCowPages* rust_vm_cow_pages_debug_get_parent(const VmCowPages* cow);
-zx_koid_t rust_vm_cow_pages_get_page_source_koid(const VmCowPages* cow);
 uint32_t rust_vm_cow_pages_debug_lookup_depth_locked(const VmCowPages* cow);
 void rust_vm_cow_pages_release_owned_pages_range_locked(VmCowPages* cow, uint64_t offset,
                                                         uint64_t len, VmCowPages* parent,
@@ -2096,9 +2082,6 @@ inline AttributionTracker& VmCowPages::continuous_attribution_tracker_locked() {
 inline const AttributionTracker& VmCowPages::continuous_attribution_tracker_locked() const {
   return *rust_vm_cow_pages_continuous_attribution_tracker_locked(this);
 }
-inline uint64_t VmCowPages::HeapAllocationBytesLocked() const {
-  return rust_vm_cow_pages_heap_allocation_bytes_locked(this);
-}
 inline void VmCowPages::set_root_parent_offset_locked(uint64_t v) {
   rust_vm_cow_pages_set_root_parent_offset_locked(this, v);
 }
@@ -2151,9 +2134,6 @@ inline void VmCowPages::ResetPagerVmoStatsLocked() {
 inline bool VmCowPages::is_hidden() const { return rust_vm_cow_pages_is_hidden(this); }
 inline bool VmCowPages::can_decommit_zero_pages() const {
   return rust_vm_cow_pages_can_decommit_zero_pages(this);
-}
-inline zx_status_t VmCowPages::QueryPagerVmoStatsLocked(bool reset, zx_pager_vmo_stats_t* stats) {
-  return rust_vm_cow_pages_query_pager_vmo_stats_locked(this, reset, stats);
 }
 inline void VmCowPages::MoveToNotPinnedLocked(vm_page_t* page, uint64_t offset) {
   rust_vm_cow_pages_move_to_not_pinned_locked(this, page, offset);
@@ -2384,7 +2364,6 @@ inline zx_status_t VmCowPages::WritebackBeginLocked(VmCowRange range, bool is_ze
 inline zx_status_t VmCowPages::WritebackEndLocked(VmCowRange range) {
   return rust_vm_cow_pages_writeback_end_locked(this, range);
 }
-inline void VmCowPages::DetachSource() { rust_vm_cow_pages_detach_source(this); }
 inline zx::result<uint64_t> VmCowPages::UnmapAndFreePagesLocked(uint64_t offset, uint64_t len,
                                                                 DeferredOps& deferred) {
   uint64_t freed_count = 0;
@@ -2436,13 +2415,6 @@ inline bool VmCowPages::is_dirty_tracked() const {
 inline void VmCowPages::mark_modified_locked() { rust_vm_cow_pages_mark_modified_locked(this); }
 inline fbl::RefPtr<VmCowPages> VmCowPages::DebugGetParent() const {
   return fbl::ImportFromRawPtr(rust_vm_cow_pages_debug_get_parent(this));
-}
-inline ktl::optional<zx_koid_t> VmCowPages::GetPageSourceKoid() const {
-  const zx_koid_t koid = rust_vm_cow_pages_get_page_source_koid(this);
-  if (koid == ZX_KOID_INVALID) {
-    return ktl::nullopt;
-  }
-  return koid;
 }
 inline uint32_t VmCowPages::DebugLookupDepthLocked() const {
   return rust_vm_cow_pages_debug_lookup_depth_locked(this);

@@ -50,8 +50,6 @@ use crate::iommu::{
 #[cfg(ktest)]
 use crate::vm::pinned_vm_object::PinnedVmObject;
 #[cfg(ktest)]
-use crate::vm::vm_object::VmObject;
-#[cfg(ktest)]
 use crate::vm::vm_object_paged::VmObjectPaged;
 
 // Lightweight boolean assertion macros for the in-kernel `#[ktest]` harness, where panicking on failure is undesirable.
@@ -969,7 +967,7 @@ impl Drop for TestUnitSmmu {
 fn pin_test_vmo(pages: u64) -> Option<SmmuPinnedVmo> {
     let size = pages * PAGE_SIZE;
     let vmo_paged = VmObjectPaged::create(0, 0, size).ok()?;
-    let vmo: RefPtr<VmObject> = RefPtr::from_ref(&vmo_paged);
+    let vmo = VmObjectPaged::into_vm_object(vmo_paged);
     PinnedVmObject::create(vmo, 0, size, true).ok().map(SmmuPinnedVmo::from_kernel_pinned_vmo)
 }
 

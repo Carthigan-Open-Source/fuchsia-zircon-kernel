@@ -11,6 +11,7 @@ use crate::object::{
 };
 use crate::user_copy::UserOutPtr;
 use crate::vm::pmm;
+use crate::vm::vm_object::VmObjectInterface;
 use debug::ltracef;
 use syscalls_macro::syscall;
 use zx_status::Status;

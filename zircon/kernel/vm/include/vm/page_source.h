@@ -50,7 +50,7 @@
 //  # As an optional path, if the PageRequest was not Waited on for some reason, the PageRequest
 //    will also inform the PageSource that this request is no longer needed and can be canceled.
 // For the other side, while the Wait is happening some other thread will
-//  * Call a VMO operation, such as VmObject::SupplyPages
+//  * Call a VMO operation, such as VmObjectPaged::SupplyPages
 //  * VMO will perform the operation, and then let the PageSource know by the corresponding
 //    interface method, such as OnPagesSupplied.
 //  * PageSource will update request tracking, and notify any PageRequests that were waiting and can

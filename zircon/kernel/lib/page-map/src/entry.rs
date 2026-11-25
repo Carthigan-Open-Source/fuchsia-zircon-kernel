@@ -6,6 +6,7 @@
 
 use super::{PageMap, PageMapLockClass};
 use crate::vm::vm_mapping::VmMapping;
+use crate::vm::vm_object::VmObjectInterface;
 use crate::vm::vm_object_paged::VmObjectPaged;
 use core::ptr::NonNull;
 use fbl::{RefPtr, WavlTreeContainable, WavlTreeKeyable, WavlTreeNode};

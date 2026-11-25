@@ -11,8 +11,10 @@
 #include <lib/page/size.h>
 #include <lib/user_copy/user_ptr.h>
 #include <lib/zircon-internal/thread_annotations.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <zircon/errors.h>
+#include <zircon/syscalls-next.h>
 #include <zircon/types.h>
 
 #include <fbl/array.h>
@@ -24,6 +26,7 @@
 #include <kernel/ffi.h>
 #include <kernel/mutex.h>
 #include <kernel/range_check.h>
+#include <ktl/type_traits.h>
 #include <vm/page_source.h>
 #include <vm/pmm.h>
 #include <vm/stream_size_manager.h>
@@ -37,10 +40,20 @@ extern "C" const VmCowPages* cpp_vm_object_paged_cow_pages(const VmObjectPaged* 
 extern "C" bool cpp_vm_object_paged_get_cow_range(const VmObjectPaged* vmo, uint64_t offset,
                                                   uint64_t len,
                                                   ffi::Uninitialized<VmCowRange>* out);
+extern "C" void cpp_vm_object_paged_free(VmObjectPaged* vmo);
 
 // the main VM object type, based on a copy-on-write set of pages.
-class VmObjectPaged final : public VmObject {
+class VmObjectPaged final : private VmObject {
  public:
+  using VmObject::AttributionCounts;
+  using VmObject::CacheOpType;
+  using VmObject::ChildType;
+  using VmObject::DirtyRangeEnumerateFunction;
+  using VmObject::EvictionHint;
+  using VmObject::LookupFunction;
+  using VmObject::OnWriteBytesTransferredCallback;
+  using VmObject::RangeChangeOp;
+
   // |VmObject::options_| bitmask is extended with:
   static constexpr uint32_t kResizable = (1u << 1);
   static constexpr uint32_t kContiguous = (1u << 2);
@@ -50,10 +63,35 @@ class VmObjectPaged final : public VmObject {
   static constexpr uint32_t kReference = (1u << 6);
   static constexpr uint32_t kCanBlockOnPageRequests = (1u << 31);
 
-  Lock<CriticalMutex>* lock() const override TA_RET_CAP(cow_pages_->lock_ref()) {
+  // Reference counting is inherited from the private `VmObject` base, so
+  // `fbl::RefPtr<VmObjectPaged>` and `fbl::RefPtr<VmObject>` share a single reference count.
+  using VmObject::AddRef;
+  using VmObject::AddRefMaybeInDestructor;
+  using VmObject::Adopt;
+  using VmObject::ref_count_debug;
+  using VmObject::Release;
+
+  VmObject& vmo() { return *this; }
+  const VmObject& vmo() const { return *this; }
+  static fbl::RefPtr<VmObject> into_vm_object(fbl::RefPtr<VmObjectPaged> vmo) {
+    if (vmo) {
+      return fbl::ImportFromRawPtr(static_cast<VmObject*>(fbl::ExportToRawPtr(&vmo)));
+    }
+    return nullptr;
+  }
+  static VmObjectPaged* FromVmObject(VmObject* vmo) {
+    DEBUG_ASSERT(vmo && vmo->is_paged());
+    return static_cast<VmObjectPaged*>(vmo);
+  }
+  static const VmObjectPaged* FromVmObject(const VmObject* vmo) {
+    DEBUG_ASSERT(vmo && vmo->is_paged());
+    return static_cast<const VmObjectPaged*>(vmo);
+  }
+
+  Lock<CriticalMutex>* lock() const TA_RET_CAP(cow_pages_->lock_ref()) {
     return cow_pages_->lock();
   }
-  Lock<CriticalMutex>& lock_ref() const override TA_RET_CAP(cow_pages_->lock_ref()) {
+  Lock<CriticalMutex>& lock_ref() const TA_RET_CAP(cow_pages_->lock_ref()) {
     return cow_pages_->lock_ref();
   }
   uint64_t lock_order() const { return cow_pages_->lock_order(); }
@@ -87,12 +125,16 @@ class VmObjectPaged final : public VmObject {
   static zx_status_t CreateExternal(fbl::RefPtr<PageSource> src, uint32_t options, uint64_t size,
                                     fbl::RefPtr<VmObjectPaged>* vmo);
 
-  zx_status_t Resize(uint64_t size) override;
+  zx_status_t Resize(uint64_t size);
 
-  uint64_t size_locked() const override TA_REQ(lock()) {
+  uint64_t size_locked() const TA_REQ(lock()) {
     // If this VmObject has a limit to the pages it references from |cow_pages_|, then that limit
     // determines the size of this object rather than the size of the whole |cow_pages_| object.
     return ktl::min(cow_pages_locked()->size_locked(), cow_range_.len);
+  }
+  uint64_t size() const TA_EXCL(lock()) {
+    Guard<CriticalMutex> guard{lock()};
+    return size_locked();
   }
 
   // Queries the user defined stream size, which is distinct from the VMO size. Stream size is
@@ -126,20 +168,22 @@ class VmObjectPaged final : public VmObject {
     return RoundUpPageSize(user_stream_size);
   }
 
-  bool is_contiguous() const override { return (options_ & kContiguous); }
-  bool is_resizable() const override { return (options_ & kResizable); }
-  bool is_discardable() const override { return (options_ & kDiscardable); }
-  bool is_user_pager_backed() const override {
-    return cow_pages_->is_root_source_user_pager_backed();
-  }
-  bool is_dirty_tracked() const override { return cow_pages_->is_dirty_tracked(); }
-  // Streams are not supported on physical or contiguous VMOs.
-  bool is_stream_compatible() const override { return is_paged() && !is_contiguous(); }
+  // Returns true if the object is backed by a contiguous range of physical
+  // memory.
+  bool is_contiguous() const { return (options_ & kContiguous); }
+  // Returns true if the object size can be changed.
+  bool is_resizable() const { return (options_ & kResizable); }
+  // Returns true if the object's pages are discardable by the kernel.
+  bool is_discardable() const { return (options_ & kDiscardable); }
+  // Returns true if the VMO was created via CreatePagerVmo().
+  bool is_user_pager_backed() const { return cow_pages_->is_root_source_user_pager_backed(); }
+  // Returns true if the VMO's pages require dirty bit tracking.
+  bool is_dirty_tracked() const { return cow_pages_->is_dirty_tracked(); }
 
-  void mark_modified_locked() override TA_REQ(lock()) {
-    return cow_pages_locked()->mark_modified_locked();
-  }
-  ChildType child_type() const override {
+  // Marks the VMO as modified if the VMO tracks modified state (only supported for pager-backed
+  // VMOs).
+  void mark_modified_locked() TA_REQ(lock()) { cow_pages_locked()->mark_modified_locked(); }
+  ChildType child_type() const {
     // Slices are implemented as references internally so for the purposes of reporting the
     // expected type back to the user the slice check must be done before the plain reference check.
     if (is_slice()) {
@@ -148,37 +192,27 @@ class VmObjectPaged final : public VmObject {
     if (is_reference()) {
       return ChildType::kReference;
     }
-    Guard<CriticalMutex> guard{ChildListLock::Get()};
+    Guard<CriticalMutex> guard{VmObject::ChildListLock::Get()};
     return parent_ ? ChildType::kCowClone : ChildType::kNotChild;
   }
   bool is_slice() const { return options_ & kSlice; }
   bool is_reference() const { return (options_ & kReference); }
-  uint64_t parent_user_id() const override TA_NO_THREAD_SAFETY_ANALYSIS {
-    Guard<CriticalMutex> guard{ChildListLock::Get()};
+  uint64_t parent_user_id() const TA_NO_THREAD_SAFETY_ANALYSIS {
+    Guard<CriticalMutex> guard{VmObject::ChildListLock::Get()};
     if (parent_) {
       return parent_->user_id();
     }
     return 0;
   }
 
-  uint64_t HeapAllocationBytes() const override {
-    Guard<CriticalMutex> guard{lock()};
-    return cow_pages_locked()->HeapAllocationBytesLocked();
-  }
-
-  uint64_t ReclamationEventCount() const override {
-    Guard<CriticalMutex> guard{lock()};
-
-    return cow_pages_locked()->ReclamationEventCountLocked();
-  }
-
-  AttributionCounts GetAttributedMemoryInRange(uint64_t offset_bytes,
-                                               uint64_t len_bytes) const override {
+  AttributionCounts GetAttributedMemoryInRange(uint64_t offset_bytes, uint64_t len_bytes) const {
     Guard<CriticalMutex> guard{lock()};
     return GetAttributedMemoryInRangeLocked(offset_bytes, len_bytes);
   }
 
-  AttributionCounts GetAttributedMemoryInReferenceOwner() const override {
+  // Returns the number of physical bytes currently attributed to this VMO's parent when this VMO
+  // is a reference.
+  AttributionCounts GetAttributedMemoryInReferenceOwner() const {
     DEBUG_ASSERT(is_reference());
     Guard<CriticalMutex> guard{lock()};
     auto cow_range = GetCowRange(0, size_locked());
@@ -210,18 +244,38 @@ class VmObjectPaged final : public VmObject {
     return reference_list_.is_empty() && cow_pages_locked()->has_no_children_locked();
   }
 
-  zx_status_t CommitRange(uint64_t offset, uint64_t len) override {
+  // find physical pages to back the range of the object
+  // May block on user pager requests and must be called without locks held.
+  zx_status_t CommitRange(uint64_t offset, uint64_t len) {
     return CommitRangeInternal(offset, len, /*pin=*/false, /*write=*/false);
   }
-  zx_status_t CommitRangePinned(uint64_t offset, uint64_t len, bool write) override {
+
+  // find physical pages to back the range of the object and pin them.
+  // |len| must be non-zero. |write| indicates whether the range is being pinned for a write or a
+  // read.
+  // May block on user pager requests and must be called without locks held.
+  zx_status_t CommitRangePinned(uint64_t offset, uint64_t len, bool write) {
     return CommitRangeInternal(offset, len, /*pin=*/true, write);
   }
-  zx_status_t PrefetchRange(uint64_t offset, uint64_t len) override;
-  zx_status_t DecommitRange(uint64_t offset, uint64_t len) override;
-  zx_status_t ZeroRange(uint64_t offset, uint64_t len) override {
+
+  // Fetches content in the given range of the object. This should operate logically equivalent to
+  // reading such that future reads are quicker.
+  // May block on user pager requests and must be called without locks held.
+  zx_status_t PrefetchRange(uint64_t offset, uint64_t len);
+
+  // free a range of the vmo back to the default state
+  zx_status_t DecommitRange(uint64_t offset, uint64_t len);
+
+  // Zero a range of the VMO. May release physical pages in the process.
+  // May block on user pager requests and must be called without locks held.
+  zx_status_t ZeroRange(uint64_t offset, uint64_t len) {
     return ZeroRangeInternal(offset, len, /*dirty_track=*/true);
   }
-  zx_status_t ZeroRangeUntracked(uint64_t offset, uint64_t len) override {
+
+  // Zero a range of the VMO and also untrack it from any kind of dirty tracking. For committed
+  // pages, this means that they are released. And any kind of zero markers or intervals that are
+  // inserted will not subscribe to dirty tracking.
+  zx_status_t ZeroRangeUntracked(uint64_t offset, uint64_t len) {
     // We don't expect any committed pages to remain at the end of this call, so we should be
     // operating on whole pages.
     if (!IsPageRounded(offset) || !IsPageRounded(len)) {
@@ -230,7 +284,10 @@ class VmObjectPaged final : public VmObject {
     return ZeroRangeInternal(offset, len, /*dirty_track=*/false);
   }
 
-  void Unpin(uint64_t offset, uint64_t len) override {
+  // Unpin the given range of the vmo. This asserts if it tries to unpin a
+  // page that is already not pinned (do not expose this function to
+  // usermode).
+  void Unpin(uint64_t offset, uint64_t len) {
     __UNINITIALIZED VmCowPages::DeferredOps deferred(cow_pages_.get());
     Guard<CriticalMutex> guard{lock()};
     auto cow_range = GetCowRange(offset, len);
@@ -238,8 +295,9 @@ class VmObjectPaged final : public VmObject {
     cow_pages_locked()->UnpinLocked(*cow_range, &deferred);
   }
 
-  // See VmObject::DebugIsRangePinned
-  bool DebugIsRangePinned(uint64_t offset, uint64_t len) override {
+  // Checks if all pages in the provided range are pinned.
+  // This is only intended to be used for debugging checks.
+  bool DebugIsRangePinned(uint64_t offset, uint64_t len) {
     Guard<CriticalMutex> guard{lock()};
     if (auto cow_range = GetCowRange(offset, len)) {
       return cow_pages_locked()->DebugIsRangePinnedLocked(*cow_range);
@@ -247,25 +305,71 @@ class VmObjectPaged final : public VmObject {
     return false;
   }
 
-  zx_status_t LockRange(uint64_t offset, uint64_t len,
-                        zx_vmo_lock_state_t* lock_state_out) override;
-  zx_status_t TryLockRange(uint64_t offset, uint64_t len) override;
-  zx_status_t UnlockRange(uint64_t offset, uint64_t len) override;
-  zx_status_t Read(void* ptr, uint64_t offset, size_t len) override;
-  zx_status_t Write(const void* ptr, uint64_t offset, size_t len) override;
-  zx_status_t Lookup(uint64_t offset, uint64_t len, VmObject::LookupFunction lookup_fn) override;
-  zx_status_t LookupContiguous(uint64_t offset, uint64_t len, paddr_t* out_paddr) override;
+  // Lock a range from being discarded by the kernel. Guaranteed to succeed. |lock_state_out| is
+  // populated with relevant information about the locked and discarded ranges.
+  zx_status_t LockRange(uint64_t offset, uint64_t len, zx_vmo_lock_state_t* lock_state_out);
+  // Lock a range from being discarded by the kernel. Can fail if the range was already discarded.
+  zx_status_t TryLockRange(uint64_t offset, uint64_t len);
+  // Unlock a range, making it available for the kernel to discard. The range could have been locked
+  // either by |TryLockRange| or |LockRange|.
+  zx_status_t UnlockRange(uint64_t offset, uint64_t len);
 
+  // read/write operators against kernel pointers only
+  // May block on user pager requests and must be called without locks held.
+  zx_status_t Read(void* ptr, uint64_t offset, size_t len);
+  zx_status_t Write(const void* ptr, uint64_t offset, size_t len);
+
+  // execute lookup_fn on a given range of physical addresses within the vmo. Only pages that are
+  // present and writable in this VMO will be enumerated. Any copy-on-write pages in our parent
+  // will not be enumerated. The physical addresses given to the lookup_fn should not be retained in
+  // any way unless the range has also been pinned by the caller. Offsets provided will be in
+  // relation to the object being queried, even if pages are actually from a parent object where
+  // this is a slice.
+  // Ranges of length zero are considered invalid and will return ZX_ERR_INVALID_ARGS. The lookup_fn
+  // can terminate iteration early by returning ZX_ERR_STOP.
+  zx_status_t Lookup(uint64_t offset, uint64_t len, VmObject::LookupFunction lookup_fn);
+
+  // Attempts to lookup the given range in the VMO. If it exists and is physically contiguous
+  // returns the paddr of the start of the range. The offset must be page aligned.
+  // Ranges of length zero are considered invalid and will return ZX_ERR_INVALID_ARGS.
+  // A null |paddr| may be passed to just check for contiguity.
+  zx_status_t LookupContiguous(uint64_t offset, uint64_t len, paddr_t* out_paddr);
+
+  // read/write operators against user space pointers only
+  //
+  // The number of bytes successfully processed is always returned, even upon error. This allows for
+  // callers to still pass on this bytes transferred if a particular error was expected.
+  //
+  // May block on user pager requests and must be called without locks held.
+  //
+  // Bytes are guaranteed to be transferred in order from low to high offset.
   ktl::pair<zx_status_t, size_t> ReadUser(user_out_ptr<char> ptr, uint64_t offset, size_t len,
-                                          VmObjectReadWriteOptions options) override;
+                                          VmObjectReadWriteOptions options);
+
+  // |OnWriteBytesTransferredCallback| is guaranteed to be called after bytes have been successfully
+  // transferred from the user source to the VMO and will be called before the VMO lock is dropped.
+  // As a result, operations performed within the callback should not take any other locks or be
+  // long-running.
   ktl::pair<zx_status_t, size_t> WriteUser(
       user_in_ptr<const char> ptr, uint64_t offset, size_t len, VmObjectReadWriteOptions options,
-      const OnWriteBytesTransferredCallback& on_bytes_transferred) override;
+      const OnWriteBytesTransferredCallback& on_bytes_transferred);
 
-  zx_status_t TakePages(uint64_t offset, uint64_t len, VmPageSpliceList* pages) override;
+  // Removes the pages from this vmo in the range [offset, offset + len) and returns
+  // them in pages.  This vmo must be a paged vmo with no parent, and it cannot have any
+  // pinned pages in the source range. |offset| and |len| must be page aligned.
+  zx_status_t TakePages(uint64_t offset, uint64_t len, VmPageSpliceList* pages);
+
+  // Supplies this vmo with pages for the range [offset, offset + len). If this vmo
+  // already has pages in the target range, the |options| field will dictate what happens:
+  // If options is SupplyOptions::TransferData, the pages in the target range will be overwritten,
+  // Otherwise, the corresponding pages in |pages| will be freed.
+  // |offset| and |len| must be page aligned.
   zx_status_t SupplyPages(uint64_t offset, uint64_t len, VmPageSpliceList* pages,
-                          SupplyOptions options) override;
-  zx_status_t FailPageRequests(uint64_t offset, uint64_t len, zx_status_t error_status) override {
+                          SupplyOptions options);
+
+  // Indicates that page requests in the range [offset, offset + len) could not be fulfilled.
+  // |error_status| specifies the error encountered. |offset| and |len| must be page aligned.
+  zx_status_t FailPageRequests(uint64_t offset, uint64_t len, zx_status_t error_status) {
     Guard<CriticalMutex> guard{lock()};
     if (auto cow_range = GetCowRange(offset, len)) {
       return cow_pages_locked()->FailPageRequestsLocked(*cow_range, error_status);
@@ -273,28 +377,40 @@ class VmObjectPaged final : public VmObject {
     return ZX_ERR_OUT_OF_RANGE;
   }
 
-  zx_status_t DirtyPages(uint64_t offset, uint64_t len) override;
-  zx_status_t EnumerateDirtyRanges(uint64_t offset, uint64_t len,
-                                   DirtyRangeEnumerateFunction&& dirty_range_fn) override;
+  // Dirties pages in the vmo in the range [offset, offset + len).
+  zx_status_t DirtyPages(uint64_t offset, uint64_t len);
 
-  zx_status_t QueryPagerVmoStats(bool reset, zx_pager_vmo_stats_t* stats) override {
-    Guard<CriticalMutex> guard{lock()};
-    return cow_pages_locked()->QueryPagerVmoStatsLocked(reset, stats);
-  }
+  // Enumerates dirty ranges in the range [offset, offset + len) in ascending order, updating any
+  // relevant VMO internal state required to perform the enumeration, and calls |dirty_range_fn| on
+  // each dirty range (spanning [range_offset, range_offset + range_len) where |range_is_zero|
+  // indicates whether the range is all zeros). |dirty_range_fn| can return ZX_ERR_NEXT to continue
+  // with the enumeration, ZX_ERR_STOP to terminate the enumeration successfully, and any other
+  // error code to terminate the enumeration early with that error code.
+  zx_status_t EnumerateDirtyRanges(uint64_t offset, uint64_t len,
+                                   DirtyRangeEnumerateFunction&& dirty_range_fn);
 
   void ResetPagerVmoStats() {
     Guard<CriticalMutex> guard{lock()};
     cow_pages_locked()->ResetPagerVmoStatsLocked();
   }
 
-  zx_status_t WritebackBegin(uint64_t offset, uint64_t len, bool is_zero_range) override {
+  // Indicates start of writeback for the range [offset, offset + len). Any Dirty pages in the range
+  // are transitioned to AwaitingClean, in preparation for transition to Clean when the writeback is
+  // done (See VmCowPages::DirtyState for details of these states). |offset| and |len| must be page
+  // aligned. |is_zero_range| specifies whether the caller intends to write back the specified range
+  // as zeros.
+  zx_status_t WritebackBegin(uint64_t offset, uint64_t len, bool is_zero_range) {
     Guard<CriticalMutex> guard{lock()};
     if (auto cow_range = GetCowRange(offset, len)) {
       return cow_pages_locked()->WritebackBeginLocked(*cow_range, is_zero_range);
     }
     return ZX_ERR_OUT_OF_RANGE;
   }
-  zx_status_t WritebackEnd(uint64_t offset, uint64_t len) override {
+
+  // Indicates end of writeback for the range [offset, offset + len). Any AwaitingClean pages in the
+  // range are transitioned to Clean (See VmCowPages::DirtyState for details of these states).
+  // |offset| and |len| must be page aligned.
+  zx_status_t WritebackEnd(uint64_t offset, uint64_t len) {
     Guard<CriticalMutex> guard{lock()};
     if (auto cow_range = GetCowRange(offset, len)) {
       return cow_pages_locked()->WritebackEndLocked(*cow_range);
@@ -302,24 +418,40 @@ class VmObjectPaged final : public VmObject {
     return ZX_ERR_OUT_OF_RANGE;
   }
 
-  // See VmObject::SetUserStreamSize
-  void SetUserStreamSize(fbl::RefPtr<StreamSizeManager> ssm) override {
+  // Provides the VMO with a user defined queryable byte aligned size. This provided size can then
+  // be referenced in other operations, but otherwise has no effect. The VMO will never read or act
+  // on this value unless instructed by user operations, and it is therefore the responsibility of
+  // the user to ensure any synchronization of the reported value with the operation being
+  // requested.
+  void SetUserStreamSize(fbl::RefPtr<StreamSizeManager> ssm) {
     Guard<CriticalMutex> guard{lock()};
     user_stream_size_ = ktl::move(ssm);
   }
 
-  void Dump(uint depth, bool verbose) override {
+  void Dump(uint depth, bool verbose) const {
     Guard<CriticalMutex> guard{lock()};
     DumpLocked(depth, verbose);
   }
 
-  uint32_t DebugLookupDepth() const override {
+  uint32_t DebugLookupDepth() const {
     Guard<CriticalMutex> guard{lock()};
     return cow_pages_locked()->DebugLookupDepthLocked();
   }
 
+  // Get a pointer to the page structure and/or physical address at the specified offset.
+  // valid flags are VMM_PF_FLAG_*.
+  //
+  // |page_request| must be non-null if any flags in VMM_PF_FLAG_FAULT_MASK are set.
+  //
+  // Returns ZX_ERR_SHOULD_WAIT if the caller should try again after waiting on the
+  // PageRequest.
+  //
+  // Returns ZX_ERR_NEXT if |page_request| supports batching and the current request
+  // can be batched. The caller should continue to make successive GetPage requests
+  // until this returns ZX_ERR_SHOULD_WAIT. If the caller runs out of requests, it
+  // should finalize the request with PageSource::FinalizeRequest.
   zx_status_t GetPage(uint64_t offset, uint pf_flags, MultiPageRequest* page_request,
-                      vm_page_t** page, paddr_t* pa) override;
+                      vm_page_t** page, paddr_t* pa);
 
   // Gets a reference to a LookupCursor for the specified range in the VMO. The returned cursor and
   // all the items returned by the cursor are only valid as long as the lock is contiguous held.
@@ -338,31 +470,27 @@ class VmObjectPaged final : public VmObject {
     return zx::error{ZX_ERR_OUT_OF_RANGE};
   }
 
+  // create a copy-on-write clone vmo at the page-aligned offset and length
+  // note: it's okay to start or extend past the size of the parent
   zx_status_t CreateClone(Resizability resizable, SnapshotType type, uint64_t offset, uint64_t size,
-                          bool copy_name, fbl::RefPtr<VmObject>* child_vmo) override;
+                          bool copy_name, fbl::RefPtr<VmObject>* child_vmo);
 
-  zx_status_t CacheOp(uint64_t offset, uint64_t len, CacheOpType type) override;
+  // perform a cache maintenance operation against the vmo.
+  zx_status_t CacheOp(uint64_t offset, uint64_t len, CacheOpType type);
 
   arch_mmu_flags_t GetMappingCachePolicyLocked() const TA_REQ(lock()) {
     return self_locked()->GetMappingCachePolicyLocked();
   }
-  zx_status_t SetMappingCachePolicy(arch_mmu_flags_t cache_policy) override;
-
-  void DetachSource() override { cow_pages_->DetachSource(); }
-
-  ktl::optional<zx_koid_t> GetPageSourceKoid() const override {
-    if (is_reference()) {
-      return ktl::nullopt;
-    }
-    return cow_pages_->GetPageSourceKoid();
-  }
+  zx_status_t SetMappingCachePolicy(arch_mmu_flags_t cache_policy);
 
   zx_status_t CreateChildSlice(uint64_t offset, uint64_t size, bool copy_name,
-                               fbl::RefPtr<VmObject>* child_vmo) override;
+                               fbl::RefPtr<VmObject>* child_vmo);
 
+  // TODO(adanis): use a zx::result return instead of multiple out parameters and be consistent with
+  // the other Create* methods.
   zx_status_t CreateChildReference(Resizability resizable, uint64_t offset, uint64_t size,
                                    bool copy_name, bool* first_child,
-                                   fbl::RefPtr<VmObject>* child_vmo) override;
+                                   fbl::RefPtr<VmObject>* child_vmo);
 
   // Returns whether or not zero pages can be safely deduped from this VMO. Zero pages cannot be
   // deduped if the VMO is in use for kernel mappings, or if the pages cannot be accessed from the
@@ -401,9 +529,20 @@ class VmObjectPaged final : public VmObject {
 
   // Hint how the specified range is intended to be used, so that the hint can be taken into
   // consideration when reclaiming pages under memory pressure (if applicable).
-  zx_status_t HintRange(uint64_t offset, uint64_t len, EvictionHint hint) override;
+  // May block on user pager requests and must be called without locks held.
+  zx_status_t HintRange(uint64_t offset, uint64_t len, EvictionHint hint);
 
-  void CommitHighPriorityPages(uint64_t offset, uint64_t len) override;
+  // Performs any page commits necessary for a VMO with high memory priority over the given range.
+  // This method is always safe to call as it will internally check the memory priority status and
+  // skip if necessary, so the caller does not need to worry about races with the VMO no longer
+  // being high priority.
+  // As this may need to acquire the lock even to check the memory priority, if the caller knows
+  // they have not caused this VMO to become high priority (i.e. they have not called
+  // ChangeHighPriorityCountLocked with a positive value), then calling this should be skipped for
+  // performance.
+  // This method has no return value as it is entirely best effort and no part of its operation is
+  // needed for correctness.
+  void CommitHighPriorityPages(uint64_t offset, uint64_t len);
 
   // See the comments on |PriorityChanger| for how to use this object.
   PriorityChanger MakePriorityChanger(int64_t delta) {
@@ -425,9 +564,11 @@ class VmObjectPaged final : public VmObject {
                                             uint32_t options, uint64_t size,
                                             fbl::RefPtr<VmObjectPaged>* obj);
 
-  // private destructor, only called from refptr
-  ~VmObjectPaged() override;
+  // private destructor, only called from refptr / VmObject::fbl_recycle
+  ~VmObjectPaged();
   friend fbl::RefPtr<VmObjectPaged>;
+  friend class VmObject;
+  friend void ::cpp_vm_object_paged_free(VmObjectPaged* vmo);
   friend const VmCowPages* ::cpp_vm_object_paged_cow_pages(const VmObjectPaged* vmo);
   friend bool ::cpp_vm_object_paged_get_cow_range(const VmObjectPaged* vmo, uint64_t offset,
                                                   uint64_t len,
@@ -523,7 +664,7 @@ class VmObjectPaged final : public VmObject {
 
   // parent pointer (may be null). This is a raw pointer as we have no need to hold our parent alive
   // once they want to go away.
-  VmObjectPaged* parent_ TA_GUARDED(ChildListLock::Get()) = nullptr;
+  VmObjectPaged* parent_ TA_GUARDED(VmObject::ChildListLock::Get()) = nullptr;
 
   const fbl::RefPtr<VmCowPages> cow_pages_;
 
@@ -533,8 +674,10 @@ class VmObjectPaged final : public VmObject {
   const VmCowRange cow_range_;
 
   // A user supplied stream size that can be queried. By itself this has no semantic meaning and is
-  // only read and used specifically when requested by the user. See VmObject::SetUserStreamSize.
+  // only read and used specifically when requested by the user. See SetUserStreamSize().
   fbl::RefPtr<StreamSizeManager> user_stream_size_ TA_GUARDED(lock());
 };
+
+static_assert(!ktl::is_polymorphic_v<VmObjectPaged>, "VmObjectPaged must not have a vtable");
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_OBJECT_PAGED_H_

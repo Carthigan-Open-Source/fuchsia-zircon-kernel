@@ -6,6 +6,7 @@
 
 use crate::object::{HandleValue, ProcessDispatcher, StreamDispatcher, VmObjectDispatcher};
 use crate::user_copy::{UserInPtr, UserOutPtr, make_user_in_iovec, make_user_out_iovec};
+use crate::vm::vm_object::VmObjectInterface;
 use debug::ltracef;
 use syscalls_macro::syscall;
 use zx_status::Status;

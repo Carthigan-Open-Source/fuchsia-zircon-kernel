@@ -263,7 +263,7 @@ unsafe fn create_phys_vmo(phys_vmo: &PhysVmo) -> RefPtr<VmObject> {
     assert!(status.is_ok());
     let vmo = status.unwrap();
 
-    let status = vmo.set_name(name.as_bytes());
+    let status = vmo.vmo().set_name(name.as_bytes());
     debug_assert!(status.is_ok());
 
     phys_vmo.log(c"VM");

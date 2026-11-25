@@ -9,7 +9,8 @@ use crate::kernel::thread;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::UserOutPtr;
 use crate::vm::page_source::PageSource;
-use crate::vm::vm_object::VmObject;
+use crate::vm::vm_object::{VmObjectInterface, VmObjectInterfaceExt};
+use crate::vm::vm_object_paged::VmObjectPaged;
 use core::pin::Pin;
 use fbl::{Canary, DoublyLinkedList, DoublyLinkedListContainable, RefPtr};
 use ksync::{KMutex, LockToken, guarded, kcell_init};
@@ -214,7 +215,7 @@ impl PagerDispatcher {
     pub fn range_op(
         &self,
         op: u32,
-        vmo: &VmObject,
+        vmo: &VmObjectPaged,
         offset: u64,
         length: u64,
         data: u64,
@@ -259,7 +260,7 @@ impl PagerDispatcher {
     #[allow(clippy::too_many_arguments)]
     pub fn query_dirty_ranges(
         &self,
-        vmo: &VmObject,
+        vmo: &VmObjectPaged,
         offset: u64,
         length: u64,
         buffer: UserOutPtr<u8>,
@@ -415,7 +416,7 @@ impl PagerDispatcher {
     /// May block on page requests and must be called without locks held.
     pub fn query_pager_vmo_stats(
         &self,
-        vmo: &VmObject,
+        vmo: &VmObjectPaged,
         mut options: u32,
         buffer: UserOutPtr<u8>,
         buffer_size: usize,

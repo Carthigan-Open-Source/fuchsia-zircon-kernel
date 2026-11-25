@@ -17,7 +17,7 @@ use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRIT
 use crate::vm::pmm::{ALLOC_FLAG_ANY, ALLOC_FLAG_CAN_WAIT};
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_mapping::VmMapping;
-use crate::vm::vm_object::VmObject;
+use crate::vm::vm_object::{VmObject, VmObjectInterface};
 use crate::vm::vm_object_paged::VmObjectPaged;
 use core::convert::Infallible;
 use core::mem::{MaybeUninit, size_of, size_of_val};
@@ -151,7 +151,7 @@ impl IoBufferSharedRegionDispatcher {
                 )
             })
         }?;
-        handle.dispatcher().state().vmo.set_user_id(handle.dispatcher().get_koid());
+        handle.dispatcher().state().vmo.vmo().set_user_id(handle.dispatcher().get_koid());
 
         Ok((handle, ZX_DEFAULT_IOB_SHARED_REGION_RIGHTS))
     }

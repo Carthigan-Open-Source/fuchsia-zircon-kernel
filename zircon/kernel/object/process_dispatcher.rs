@@ -2107,6 +2107,7 @@ mod process_dispatcher_tests {
         ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
     };
     use crate::vm::scanner::AutoVmScannerDisable;
+    use crate::vm::vm_object::VmObjectInterface;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use page::SIZE as PAGE_SIZE;
     use unittest::{assert_true, expect_eq, unwrap_ok};

@@ -29,6 +29,7 @@ use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRIT
 use crate::vm::pmm::ALLOC_FLAG_ANY;
 use crate::vm::vm_address_region::flag as vmar_flag;
 use crate::vm::vm_aspace::VmAspace;
+use crate::vm::vm_object::VmObjectInterface;
 use crate::vm::vm_object_paged::VmObjectPaged;
 
 const TSS_DESC_BUSY_BIT: u64 = 1u64 << 41;

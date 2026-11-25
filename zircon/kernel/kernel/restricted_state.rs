@@ -9,7 +9,7 @@ use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRIT
 use crate::vm::pmm::{ALLOC_FLAG_ANY, ALLOC_FLAG_CAN_WAIT};
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_mapping::VmMapping;
-use crate::vm::vm_object::VmObject;
+use crate::vm::vm_object::{VmObject, VmObjectInterface};
 use crate::vm::vm_object_paged::VmObjectPaged;
 use core::ptr::{self, NonNull};
 use debug::ltracef;
@@ -54,8 +54,7 @@ fn create_vmo_mapping() -> Result<VmoMapping, Status> {
     let kernel_vmar =
         VmAspace::kernel_aspace().root_vmar().expect("kernel aspace root VMAR must be initialized");
 
-    // SAFETY: VmObjectPaged inherits from VmObject, so casting its RefPtr to RefPtr<VmObject> is sound.
-    let base_vmo = unsafe { vmo.clone().cast::<VmObject>() };
+    let base_vmo = VmObjectPaged::into_vm_object(vmo.clone());
     let arch_mmu_flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
 
     let map_result = kernel_vmar
@@ -198,7 +197,7 @@ impl RestrictedState {
 
     /// Returns a shared reference to the VMO backing the shared mapping.
     pub fn vmo(&self) -> &VmObject {
-        &self.vmo
+        self.vmo.vmo()
     }
 }
 

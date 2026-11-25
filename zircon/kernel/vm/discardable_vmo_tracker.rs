@@ -1234,6 +1234,7 @@ mod tests {
     use crate::vm::pmm;
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_cow_pages::{EvictionAction, VmCowPages, VmCowPagesLockClass};
+    use crate::vm::vm_object::VmObjectInterface;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use core::ffi::c_void;
     use core::pin::{Pin, pin};

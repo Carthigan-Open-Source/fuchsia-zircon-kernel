@@ -204,7 +204,7 @@ void DumpOrphanedMappedVmos(pretty::SizeUnit format_unit) {
     if (auto paged = DownCastVmObject<VmObjectPaged>(vmo)) {
       // If the VMO has handles, it will have a dispatcher, which is also the child observer. So
       // check for a null child observer.
-      if (paged->IsMappedByUser() && !vmo->is_child_observer_valid()) {
+      if (vmo->IsMappedByUser() && !vmo->is_child_observer_valid()) {
         // - If this is a reference or slice, then check if the parent is alive, because only then
         // could the reference be the only one keeping the parent's VmCowPages alive. (Note that we
         // do not account for sibling references of the same parent, so there is some duplication
@@ -246,7 +246,7 @@ void DumpOrphanedMappedVmos(pretty::SizeUnit format_unit) {
           }
 
           orphaned[type]++;
-          if (paged->num_children() == 0) {
+          if (vmo->num_children() == 0) {
             childless[type]++;
           }
           if (paged->is_user_pager_backed()) {
@@ -363,12 +363,12 @@ void DumpVmObjectCowTree(zx_koid_t id) {
   fbl::RefPtr<VmCowPages> cow_pages;
   zx_status_t status = VmObject::ForEach([id, &cow_pages = cow_pages](const VmObject& vmo) {
     if (vmo.user_id() == id) {
-      if (!vmo.is_paged()) {
+      const VmObjectPaged* paged_vmo = DownCastVmObject<VmObjectPaged>(&vmo);
+      if (!paged_vmo) {
         printf("vmo %" PRIu64 " is not paged\n", id);
         return ZX_ERR_STOP;
       }
-      const auto& paged_vmo = static_cast<const VmObjectPaged&>(vmo);
-      cow_pages = paged_vmo.DebugGetCowPages();
+      cow_pages = paged_vmo->DebugGetCowPages();
       if (!cow_pages) {
         printf("vmo %" PRIu64 " is not fully initialized\n", id);
       }

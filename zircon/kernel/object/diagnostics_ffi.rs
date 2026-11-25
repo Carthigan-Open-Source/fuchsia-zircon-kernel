@@ -26,14 +26,30 @@ pub extern "C" fn rust_diagnostics_dump_aspace_vm_objects(
 }
 
 unsafe extern "C" {
-    #[link_name = "cpp_dump_vm_object"]
-    pub(super) safe fn dump_vm_object(
-        vmo: &VmObject,
+    fn cpp_dump_vm_object(
+        vmo: *const VmObject,
         format_unit: c_char,
         handle: zx_handle_t,
         rights: zx_rights_t,
         koid: zx_koid_t,
     );
+}
+
+/// Dumps diagnostic information for `vmo` using `format_unit`.
+pub(super) fn dump_vm_object(
+    vmo: &VmObject,
+    format_unit: c_char,
+    handle: zx_handle_t,
+    rights: zx_rights_t,
+    koid: zx_koid_t,
+) {
+    // SAFETY: `vmo.as_raw()` returns a non-null, properly aligned pointer (required for C++
+    // `const VmObject&`) to the live `VmObject` carrying full enclosing allocation provenance
+    // (required because `DumpVmObject` calls `VmObject` methods such as `size()`,
+    // `GetAttributedMemory()`, `child_type()`, `parent_user_id()`, `get_name()`,
+    // `DebugLookupDepth()`, `num_mappings()`, and `share_count()` that internally downcast via
+    // `FromVmObject()`).
+    unsafe { cpp_dump_vm_object(vmo.as_raw().cast(), format_unit, handle, rights, koid) };
 }
 
 #[cfg(console_enabled)]

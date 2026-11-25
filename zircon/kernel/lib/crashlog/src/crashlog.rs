@@ -501,7 +501,7 @@ mod console {
 
     use super::RecoveredCrashlogState;
     use crate::console::{CMD_AVAIL_ALWAYS, CmdArgs, static_command};
-    use crate::vm::vm_object::VmObject;
+    use crate::vm::vm_object::{VmObject, VmObjectInterface};
 
     /// Returns the previously stashed recovered crashlog, or `None`.
     fn crashlog_get_stashed() -> Option<RefPtr<VmObject>> {

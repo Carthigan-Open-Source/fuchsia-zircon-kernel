@@ -33,7 +33,7 @@
 //!    will also inform the PageSource that this request is no longer needed and can be canceled.
 //!
 //! For the other side, while the wait is happening some other thread will
-//!  * Call a VMO operation, such as VmObject::SupplyPages
+//!  * Call a VMO operation, such as `VmObjectInterface::supply_pages`
 //!  * VMO will perform the operation, and then let the PageSource know by the corresponding
 //!    interface method, such as `on_pages_supplied`.
 //!  * PageSource will update request tracking, and notify any PageRequests that were waiting and

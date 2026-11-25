@@ -27,7 +27,7 @@ use crate::object::{
 use crate::platform_rs::crashlog::PlatformCrashlog;
 use crate::platform_rs::timer::{current_mono_time, timer_current_mono_ticks};
 use crate::vm::pmm::{ALLOC_FLAG_ANY, ALLOC_FLAG_CAN_WAIT};
-use crate::vm::vm_object::VmObject;
+use crate::vm::vm_object::{VmObject, VmObjectInterface};
 use crate::vm::vm_object_paged::VmObjectPaged;
 use boot_options::BootOptions;
 use core::cmp::min;
@@ -104,8 +104,8 @@ impl VmoBuffer {
         todo as i32
     }
 
-    fn vmo(&self) -> &RefPtr<VmObjectPaged> {
-        &self.vmo
+    fn vmo(&self) -> &VmObject {
+        self.vmo.vmo()
     }
 
     fn stream_size(&self) -> usize {
@@ -233,7 +233,7 @@ impl Userboot {
     ) -> Result<usize, Status> {
         let stack_vmo =
             VmObjectPaged::create(ALLOC_FLAG_ANY | ALLOC_FLAG_CAN_WAIT, 0, stack_size as u64)?;
-        let _ = stack_vmo.set_name(STACK_VMO_NAME);
+        let _ = stack_vmo.vmo().set_name(STACK_VMO_NAME);
 
         let vmar_size = stack_size + PAGE_SIZE;
         let (vmar_handle, _vmar_rights) = root_vmar.allocate(
@@ -264,8 +264,11 @@ impl Userboot {
         let width = hex_width(stack_base) + 3 + hex_width(sp);
         dprintf!(SPEW, "userboot: {:<31} @ {:#width$x}\n", "sp", sp, width = width);
 
-        let (_vmo_handle, _vmo_rights) =
-            VmObjectDispatcher::create(&stack_vmo, stack_size as u64, InitialMutability::Mutable)?;
+        let (_vmo_handle, _vmo_rights) = VmObjectDispatcher::create(
+            stack_vmo.vmo(),
+            stack_size as u64,
+            InitialMutability::Mutable,
+        )?;
 
         Ok(sp)
     }
@@ -310,7 +313,7 @@ fn crashlog_to_vmo() -> Result<(RefPtr<VmObject>, usize), Status> {
         }
     }
 
-    let _ = crashlog_vmo.set_name(CRASHLOG_VMO_NAME);
+    let _ = crashlog_vmo.vmo().set_name(CRASHLOG_VMO_NAME);
 
     // Stash the recovered crashlog so that it may be inspected later from the
     // kernel console.
@@ -378,7 +381,7 @@ fn bootstrap_vmos(
         }
         // SAFETY: `setup_entropy_vmo` initializes `ENTROPY_VMO` at `LK_INIT_LEVEL_VM + 1` before
         // `userboot_init` runs, and never mutates it afterwards.
-        let entropy_vmo = unsafe { (*ENTROPY_VMO.0.get()).as_deref().map(Deref::deref) };
+        let entropy_vmo = unsafe { (*ENTROPY_VMO.0.get()).as_deref().map(VmObjectPaged::vmo) };
         let entropy_handle = get_vmo_handle(
             entropy_vmo,
             true,
@@ -389,9 +392,9 @@ fn bootstrap_vmos(
 
     // kcounters names table
     let kcountdesc_vmo = VmObjectPaged::create_from_wired_pages(CounterDesc.vmo_data(), true)?;
-    let _ = kcountdesc_vmo.set_name(DESCRIPTOR_VMO_NAME);
+    let _ = kcountdesc_vmo.vmo().set_name(DESCRIPTOR_VMO_NAME);
     let kcountdesc_handle =
-        get_vmo_handle(Some(&kcountdesc_vmo), true, CounterDesc.vmo_stream_size() as u64)?;
+        get_vmo_handle(Some(kcountdesc_vmo.vmo()), true, CounterDesc.vmo_stream_size() as u64)?;
     push_handle(kcountdesc_handle);
 
     // kcounters live data
@@ -399,9 +402,9 @@ fn bootstrap_vmos(
     // Leak a reference to the kcounters VMO so that the kcounters memory always
     // remains valid, even if userspace closes the last handle.
     mem::forget(kcounters_vmo.clone());
-    let _ = kcounters_vmo.set_name(ARENA_VMO_NAME);
+    let _ = kcounters_vmo.vmo().set_name(ARENA_VMO_NAME);
     let kcounters_handle =
-        get_vmo_handle(Some(&kcounters_vmo), true, CounterArena.vmo_stream_size() as u64)?;
+        get_vmo_handle(Some(kcounters_vmo.vmo()), true, CounterArena.vmo_stream_size() as u64)?;
     push_handle(kcounters_handle);
 
     // midr.txt

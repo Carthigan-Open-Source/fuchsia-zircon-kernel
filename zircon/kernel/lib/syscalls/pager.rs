@@ -9,7 +9,7 @@ use crate::object::{
     VmObjectDispatcher,
 };
 use crate::user_copy::UserOutPtr;
-use crate::vm::vm_object::SupplyOptions;
+use crate::vm::vm_object::{SupplyOptions, VmObjectInterface};
 use crate::vm::vm_object_paged::VmObjectPaged;
 use crate::vm::vm_page_list::VmPageSpliceList;
 use pin_init::stack_pin_init;
@@ -94,7 +94,7 @@ pub fn sys_pager_create_vmo(
     let vmo = VmObjectPaged::create_external(src, stats.flags, stats.size)?;
 
     let (kernel_handle, rights) =
-        VmObjectDispatcher::create(&vmo, size, InitialMutability::Mutable)?;
+        VmObjectDispatcher::create(vmo.vmo(), size, InitialMutability::Mutable)?;
 
     // As part of VMO creation some initial zeroing might have happened, placing the VMO in a
     // modified state. However, as the zeroing as part of the initialization, we do not want to
@@ -122,11 +122,14 @@ pub fn sys_pager_detach_vmo(pager: HandleValue, vmo: HandleValue) -> Result<(), 
         ZX_RIGHT_WRITE,
     )?;
 
-    if vmo_dispatcher.pager_koid() != pager_dispatcher.get_koid() {
+    let Some(paged) = vmo_dispatcher.vmo().as_paged() else {
+        return Err(Status::INVALID_ARGS);
+    };
+    if paged.get_page_source_koid() != Some(pager_dispatcher.get_koid()) {
         return Err(Status::INVALID_ARGS);
     }
 
-    vmo_dispatcher.vmo().detach_source();
+    paged.detach_source();
     Ok(())
 }
 
@@ -160,7 +163,10 @@ pub fn sys_pager_supply_pages(
         ZX_RIGHT_WRITE,
     )?;
 
-    if pager_vmo_dispatcher.pager_koid() != pager_dispatcher.get_koid() {
+    let Some(pager_vmo) = pager_vmo_dispatcher.vmo().as_paged() else {
+        return Err(Status::INVALID_ARGS);
+    };
+    if pager_vmo.get_page_source_koid() != Some(pager_dispatcher.get_koid()) {
         return Err(Status::INVALID_ARGS);
     }
 
@@ -170,15 +176,14 @@ pub fn sys_pager_supply_pages(
         ZX_RIGHT_READ | ZX_RIGHT_WRITE,
     )?;
 
-    stack_pin_init!(let pages = VmPageSpliceList::new());
-    aux_vmo_dispatcher.vmo().take_pages(aux_offset, size, pages.as_mut())?;
+    let Some(aux_vmo) = aux_vmo_dispatcher.vmo().as_paged() else {
+        return Err(Status::NOT_SUPPORTED);
+    };
 
-    pager_vmo_dispatcher.vmo().supply_pages(
-        offset,
-        size,
-        pages.as_mut(),
-        SupplyOptions::PagerSupply,
-    )
+    stack_pin_init!(let pages = VmPageSpliceList::new());
+    aux_vmo.take_pages(aux_offset, size, pages.as_mut())?;
+
+    pager_vmo.supply_pages(offset, size, pages.as_mut(), SupplyOptions::PagerSupply)
 }
 
 // zx_status_t zx_pager_op_range
@@ -208,11 +213,14 @@ pub fn sys_pager_op_range(
         ZX_RIGHT_WRITE,
     )?;
 
-    if pager_vmo_dispatcher.pager_koid() != pager_dispatcher.get_koid() {
+    let Some(pager_vmo) = pager_vmo_dispatcher.vmo().as_paged() else {
+        return Err(Status::INVALID_ARGS);
+    };
+    if pager_vmo.get_page_source_koid() != Some(pager_dispatcher.get_koid()) {
         return Err(Status::INVALID_ARGS);
     }
 
-    pager_dispatcher.range_op(op, pager_vmo_dispatcher.vmo(), offset, length, data)
+    pager_dispatcher.range_op(op, pager_vmo, offset, length, data)
 }
 
 // zx_status_t zx_pager_query_dirty_ranges
@@ -241,12 +249,15 @@ pub fn sys_pager_query_dirty_ranges(
         ZX_RIGHT_READ,
     )?;
 
-    if pager_vmo_dispatcher.pager_koid() != pager_dispatcher.get_koid() {
+    let Some(pager_vmo) = pager_vmo_dispatcher.vmo().as_paged() else {
+        return Err(Status::INVALID_ARGS);
+    };
+    if pager_vmo.get_page_source_koid() != Some(pager_dispatcher.get_koid()) {
         return Err(Status::INVALID_ARGS);
     }
 
     pager_dispatcher.query_dirty_ranges(
-        pager_vmo_dispatcher.vmo(),
+        pager_vmo,
         offset,
         length,
         buffer,
@@ -278,11 +289,14 @@ pub fn sys_pager_query_vmo_stats(
         ZX_RIGHT_READ,
     )?;
 
-    if pager_vmo_dispatcher.pager_koid() != pager_dispatcher.get_koid() {
+    let Some(pager_vmo) = pager_vmo_dispatcher.vmo().as_paged() else {
+        return Err(Status::INVALID_ARGS);
+    };
+    if pager_vmo.get_page_source_koid() != Some(pager_dispatcher.get_koid()) {
         return Err(Status::INVALID_ARGS);
     }
 
-    pager_dispatcher.query_pager_vmo_stats(pager_vmo_dispatcher.vmo(), options, buffer, buffer_size)
+    pager_dispatcher.query_pager_vmo_stats(pager_vmo, options, buffer, buffer_size)
 }
 
 /// Kernel unit tests for pager syscalls.

@@ -87,7 +87,7 @@ ktl::unique_ptr<UserMemory> UserMemory::Create(size_t size) {
     unittest_printf("VmObjectPaged::Create failed: %d\n", status);
     return nullptr;
   }
-  return Create(ktl::move(vmo));
+  return Create(VmObjectPaged::into_vm_object(ktl::move(vmo)));
 }
 
 }  // namespace testing

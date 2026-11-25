@@ -19,7 +19,7 @@ use super::vm_address_region::{
     flag as vmar_flag, free_exposed,
 };
 use super::vm_mapping::VmMapping;
-use super::vm_object::VmObject;
+use super::vm_object::{VmObject, VmObjectInterface};
 use super::vm_object_paged::VmObjectPaged;
 use super::vm_object_physical::VmObjectPhysical;
 use crate::arch_rs::{
@@ -1621,7 +1621,7 @@ impl VmAspace {
 
         // create a vm object to back it
         let vmo = VmObjectPhysical::create(paddr, size)?;
-        let _ = vmo.set_name(name);
+        let _ = vmo.vmo().set_name(name);
 
         // force it to be mapped up front
         // TODO: add new flag to precisely mean pre-map
@@ -1693,7 +1693,7 @@ impl VmAspace {
 
         // create a vm object to back it
         let vmo = VmObjectPaged::create_contiguous(pmm::ALLOC_FLAG_ANY, size as u64, align_pow2)?;
-        let _ = vmo.set_name(name);
+        let _ = vmo.vmo().set_name(name);
 
         // SAFETY: Creating a mapping with the specified range and flags is sound.
         unsafe {

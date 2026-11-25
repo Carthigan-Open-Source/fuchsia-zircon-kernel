@@ -17,7 +17,7 @@ mod tests {
     use crate::vm::vm_cow_pages::{
         CanOverwriteSlot, DeferredOps, EvictionAction, VmCowPages, VmCowRange,
     };
-    use crate::vm::vm_object::{Resizability, SnapshotType, VmObject};
+    use crate::vm::vm_object::{Resizability, SnapshotType, VmObject, VmObjectInterface};
     use crate::vm::vm_object_paged::VmObjectPaged;
     use crate::vm::vm_page_list::VmPageSpliceList;
     use crate::vm_unittests::test_helper::{
@@ -186,7 +186,7 @@ mod tests {
         }
 
         // Write a non-zero value to the first two pages.
-        assert_ok!(write_non_zero_pages(&vmo, 2));
+        assert_ok!(write_non_zero_pages(vmo.vmo(), 2));
 
         {
             let cow_pages = vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages");
@@ -246,7 +246,7 @@ mod tests {
             unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 3 * PAGE_SIZE));
 
         // Write a non-zero value to the first two pages.
-        assert_ok!(write_non_zero_pages(&vmo, 2));
+        assert_ok!(write_non_zero_pages(vmo.vmo(), 2));
 
         // Create a bidirectional clone.
         let child = unwrap_ok!(vmo.create_clone(
@@ -317,7 +317,7 @@ mod tests {
         let cow_pages = vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages");
 
         // Write a non-zero value to the first two pages.
-        assert_ok!(write_non_zero_pages(&vmo, 2));
+        assert_ok!(write_non_zero_pages(vmo.vmo(), 2));
 
         expect_eq!(2u32, cow_pages.debug_get_populated_slots_count());
 
@@ -412,7 +412,7 @@ mod tests {
             unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 3 * PAGE_SIZE));
 
         // Write a non-zero value to the first two pages.
-        assert_ok!(write_non_zero_pages(&child1, 2));
+        assert_ok!(write_non_zero_pages(child1.vmo(), 2));
 
         // Create a bidirectional clone.
         let child2 = unwrap_ok!(child1.create_clone(

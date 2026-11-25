@@ -15,29 +15,13 @@
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 extern "C" {
 
+FFI_ALWAYS_INLINE void cpp_vm_object_physical_free(VmObjectPhysical* vmo) { delete vmo; }
+
 FFI_ALWAYS_INLINE VmObjectPhysical* cpp_vm_object_physical_create(paddr_t base, size_t size,
                                                                   zx_status_t* out_status) {
   fbl::RefPtr<VmObjectPhysical> vmo;
   *out_status = VmObjectPhysical::Create(base, size, &vmo);
   return fbl::ExportToRawPtr(&vmo);
-}
-
-FFI_ALWAYS_INLINE VmObject* cpp_vm_object_physical_as_vm_object(VmObjectPhysical* vmo) {
-  return static_cast<VmObject*>(vmo);
-}
-
-FFI_ALWAYS_INLINE VmObjectPhysical* cpp_vm_object_as_vm_object_physical(VmObject* vmo) {
-  return DownCastVmObject<VmObjectPhysical>(vmo);
-}
-
-FFI_ALWAYS_INLINE arch_mmu_flags_t cpp_vm_object_physical_get_mapping_cache_policy_locked(
-    const VmObjectPhysical* vmo) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return vmo->GetMappingCachePolicyLocked();
-}
-
-FFI_ALWAYS_INLINE uint32_t cpp_vm_object_physical_num_mappings_locked(const VmObjectPhysical* vmo)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return vmo->num_mappings_locked();
 }
 
 // Note: We return the `ShouldClear` timeslice extension state as a boolean back to Rust,
@@ -62,6 +46,15 @@ FFI_ALWAYS_INLINE bool cpp_vm_object_physical_has_children_locked(const VmObject
 FFI_ALWAYS_INLINE void cpp_vm_object_physical_set_cache_policy_locked(
     VmObjectPhysical* vmo, arch_mmu_flags_t cache_policy) TA_NO_THREAD_SAFETY_ANALYSIS {
   vmo->set_cache_policy_locked(cache_policy);
+}
+
+FFI_ALWAYS_INLINE VmObject* cpp_vm_object_physical_create_child_slice(VmObjectPhysical* vmo,
+                                                                      uint64_t offset,
+                                                                      uint64_t size, bool copy_name,
+                                                                      zx_status_t* out_status) {
+  fbl::RefPtr<VmObject> child;
+  *out_status = vmo->CreateChildSlice(offset, size, copy_name, &child);
+  return fbl::ExportToRawPtr(&child);
 }
 
 }  // extern "C"

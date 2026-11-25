@@ -17,6 +17,7 @@ use zx_types::{ZX_MAX_NAME_LEN, ZX_RIGHT_WRITE, zx_rights_t};
 use crate::object::{HandleOwner, InitialMutability, KernelHandle, VmObjectDispatcher};
 use crate::top::boot_constants::kernel_debug_ident;
 use crate::vm::pmm;
+use crate::vm::vm_object::VmObjectInterface;
 use crate::vm::vm_object_paged::VmObjectPaged;
 
 use super::InstrumentationDataVmo;
@@ -125,7 +126,7 @@ impl SymbolizerFile {
         // (rather than initializing the stream size to `0` and calling `set_stream_size(self.pos)`,
         // which would zero `[0, self.pos)` under RFC-0238).
         let status =
-            VmObjectDispatcher::create(&self.vmo, self.pos as u64, InitialMutability::Mutable);
+            VmObjectDispatcher::create(self.vmo.vmo(), self.pos as u64, InitialMutability::Mutable);
         assert!(status.is_ok());
         let (handle, rights) = status.unwrap();
         let status = handle.dispatcher().set_name(Self::VMO_NAME);
@@ -219,7 +220,7 @@ impl InstrumentationData {
                 let vmo = VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 0);
                 assert!(vmo.is_ok());
                 let status =
-                    VmObjectDispatcher::create(&vmo.unwrap(), 0, InitialMutability::Mutable);
+                    VmObjectDispatcher::create(vmo.unwrap().vmo(), 0, InitialMutability::Mutable);
                 assert!(status.is_ok());
                 let (new_handle, new_rights) = status.unwrap();
                 handle = Some(new_handle);
@@ -325,7 +326,7 @@ mod tests {
         // Populated `InstrumentationDataVmo` should emit formatted dumpfile line with scaled size.
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, page::SIZE as u64));
         let (khandle, rights) =
-            unwrap_ok!(VmObjectDispatcher::create(&vmo, 64, InitialMutability::Mutable));
+            unwrap_ok!(VmObjectDispatcher::create(vmo.vmo(), 64, InitialMutability::Mutable));
         expect_ok!(khandle.dispatcher().set_name(b"data/test.vmo"));
         let handle = HandleOwner::make(khandle, rights & !ZX_RIGHT_WRITE);
 

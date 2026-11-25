@@ -35,10 +35,16 @@ unsafe extern "C" {
 ///
 /// # Safety
 ///
-/// `state` must point to uninitialized memory of at least `VmObjectDispatcherState` size and
-/// alignment. `vmo` must be a valid non-null pointer with ownership of one `RefPtr` count
-/// transferred, and `stream_size_mgr` must be either null or a valid pointer with ownership of one
-/// `RefPtr` count transferred.
+/// - `state` must be non-null, properly aligned for `VmObjectDispatcherState`, and point to
+///   uninitialized memory of at least `size_of::<VmObjectDispatcherState>()` bytes with exclusive
+///   write access for the duration of the call, and must remain pinned until destroyed.
+/// - `vmo` must be a non-null pointer upholding [`VmObject::from_raw`]'s `# Safety` contract
+///   (properly aligned for its concrete enclosing subtype, pointing to the offset-0 `VmObject`
+///   base subobject of a live C++-heap-allocated `VmObjectPaged` / `VmObjectPhysical` whose
+///   enclosing allocation provenance was exposed at construction and that is recyclable via
+///   `cpp_vm_object_free`, with ownership of one reference count transferred).
+/// - `stream_size_mgr` must be either null or a valid aligned pointer with ownership of one
+///   `RefPtr` count transferred.
 #[allow(improper_ctypes_definitions)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_vm_object_dispatcher_state_init(
@@ -48,11 +54,11 @@ pub unsafe extern "C" fn rust_vm_object_dispatcher_state_init(
     stream_size_mgr: *mut StreamSizeManager,
     initial_mutability: InitialMutability,
 ) {
-    // SAFETY: The C++ constructor passes an uninitialized `opaque_storage_` buffer of sufficient
-    // size and alignment, along with an exported `RefPtr` pointer for `vmo` and an optional
-    // exported `RefPtr` pointer for `stream_size_mgr`.
+    // SAFETY: Caller upholds the `# Safety` contract above for `state`, `vmo`, and
+    // `stream_size_mgr` (passing an uninitialized `opaque_storage_` buffer of sufficient size and
+    // alignment and transferring ownership of the exported `RefPtr` reference counts).
     unsafe {
-        let vmo = RefPtr::from_raw(vmo);
+        let vmo = VmObject::from_raw(VmObject::cast_raw(vmo)).expect("vmo must not be null");
         let stream_size_mgr = RefPtr::try_from_raw(stream_size_mgr);
         let _ = pin_init::PinInit::__pinned_init(
             VmObjectDispatcherState::init(dispatcher, vmo, stream_size_mgr, initial_mutability),

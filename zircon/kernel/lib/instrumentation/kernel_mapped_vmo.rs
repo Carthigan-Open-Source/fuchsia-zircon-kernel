@@ -114,6 +114,7 @@ impl Drop for KernelMappedVmo {
 mod tests {
     use crate::vm::pmm::ALLOC_FLAG_ANY;
     use crate::vm::scanner::AutoVmScannerDisable;
+    use crate::vm::vm_object::VmObjectInterface;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use core::mem::MaybeUninit;
     use unittest::{

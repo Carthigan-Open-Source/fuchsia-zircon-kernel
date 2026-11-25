@@ -62,8 +62,8 @@ use vm_cow_pages_bindings as bindings;
 use zr::{Opaque, pin_init_ffi, unsafe_pinned_drop_ffi};
 use zx_status::Status;
 use zx_types::{
-    ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_MASK, ZX_KOID_INVALID, ZX_PAGER_VMO_STATS_MODIFIED,
-    zx_koid_t, zx_paddr_t, zx_pager_vmo_stats_t, zx_status_t, zx_vmo_lock_state_t,
+    ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_MASK, ZX_PAGER_VMO_STATS_MODIFIED, zx_koid_t,
+    zx_paddr_t, zx_pager_vmo_stats_t, zx_status_t, zx_vmo_lock_state_t,
 };
 
 const LOCAL_TRACE: u32 = 0;
@@ -2627,7 +2627,7 @@ impl<'a> LookupCursor<'a> {
         // cache operation is pointless.
         // The paged_ref could be null if the VmObjectPaged has been destroyed.
         if let Some(paged) = target.get_paged_backlink_locked(&self.token)
-            && paged.get_mapping_cache_policy_locked(&self.token) != ARCH_MMU_FLAG_CACHED
+            && paged.vmo().get_mapping_cache_policy_locked(&self.token) != ARCH_MMU_FLAG_CACHED
         {
             core::hint::cold_path();
             // SAFETY: Two operations. `out_page.paddr()`: `out_page` was just added to `target`,
@@ -2727,9 +2727,9 @@ impl<'a> LookupCursor<'a> {
         // the parent VmObjectPaged has gone away, so paged_ref could be null. Let the page source
         // handle any failures requesting the pages.
         if let Some(paged) = owner.get_paged_backlink_locked(owner_token) {
-            vmo_debug_info.vmo_id = paged.user_id();
+            vmo_debug_info.vmo_id = paged.vmo().user_id();
             // Write the name in place, rather than into a second buffer that is then copied.
-            paged.get_name_locked(
+            paged.vmo().get_name_locked(
                 zerocopy::IntoBytes::as_mut_bytes(&mut vmo_debug_info.vmo_name),
                 owner_token,
             );
@@ -5136,7 +5136,7 @@ impl VmCowPages {
         }
     }
 
-    /// See `VmObject::get_attributed_memory_in_range`.
+    /// See `VmObjectInterface::get_attributed_memory_in_range`.
     #[inline]
     pub fn get_attributed_memory_in_range_locked(
         &self,
@@ -6358,9 +6358,9 @@ impl VmCowPages {
         // parent VmObjectPaged has gone away, so paged_ref could be null. Let the page source
         // handle any failures requesting the dirty transition.
         if let Some(paged_ref) = self.get_paged_backlink_locked(token) {
-            vmo_debug_info.vmo_id = paged_ref.user_id();
+            vmo_debug_info.vmo_id = paged_ref.vmo().user_id();
             // Write the name in place, rather than into a second buffer that is then copied.
-            paged_ref.get_name_locked(
+            paged_ref.vmo().get_name_locked(
                 zerocopy::IntoBytes::as_mut_bytes(&mut vmo_debug_info.vmo_name),
                 token,
             );
@@ -7232,7 +7232,7 @@ impl VmCowPages {
         Ok(())
     }
 
-    /// See `VmObject::fail_page_requests`.
+    /// See `VmObjectInterface::fail_page_requests`.
     ///
     /// This is a transient operation used only to fail currently outstanding page requests. It
     /// does not alter the state of the VMO, or any pages that might have already been populated
@@ -7276,7 +7276,7 @@ impl VmCowPages {
         Ok(())
     }
 
-    /// See `VmObject::writeback_begin`.
+    /// See `VmObjectInterface::writeback_begin`.
     pub fn writeback_begin_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
@@ -7467,7 +7467,7 @@ impl VmCowPages {
         Ok(())
     }
 
-    /// See `VmObject::writeback_end`.
+    /// See `VmObjectInterface::writeback_end`.
     pub fn writeback_end_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
@@ -8702,7 +8702,7 @@ impl VmCowPages {
         }
     }
 
-    /// See `VmObject::supply_pages`.
+    /// See `VmObjectInterface::supply_pages`.
     ///
     /// Should never return `Err(Status::SHOULD_WAIT)`, waiting on page requests is managed by
     /// `ProcessPagesForSupply`.
@@ -9080,7 +9080,8 @@ impl VmCowPages {
                     // typically used by drivers and tends to back large buffers, so avoid wasted
                     // work.
                     if !cannot_reclaim && let Some(paged) = self.get_paged_backlink_locked(token) {
-                        cannot_reclaim = (paged.get_mapping_cache_policy_locked(token) as u32
+                        cannot_reclaim = (paged.vmo().get_mapping_cache_policy_locked(token)
+                            as u32
                             & ZX_CACHE_POLICY_MASK)
                             != ZX_CACHE_POLICY_CACHED;
                     }
@@ -9176,7 +9177,8 @@ impl VmCowPages {
                     // typically used by drivers and tends to back large buffers, so avoid wasted
                     // work.
                     if !cannot_reclaim && let Some(paged) = self.get_paged_backlink_locked(token) {
-                        cannot_reclaim = (paged.get_mapping_cache_policy_locked(token) as u32
+                        cannot_reclaim = (paged.vmo().get_mapping_cache_policy_locked(token)
+                            as u32
                             & ZX_CACHE_POLICY_MASK)
                             != ZX_CACHE_POLICY_CACHED;
                     }
@@ -9380,7 +9382,7 @@ impl VmCowPages {
         });
     }
 
-    /// See `VmObject::debug_is_range_pinned`.
+    /// See `VmObjectInterface::debug_is_range_pinned`.
     pub fn debug_is_range_pinned_locked(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
@@ -9502,7 +9504,7 @@ impl VmCowPages {
         status
     }
 
-    /// See `VmObject::unpin`.
+    /// See `VmObjectInterface::unpin`.
     /// An optional `DeferredOps` can be provided for the purposes of performing extra debugging
     /// checks, but otherwise has no functional requirement. The debug checks are optional as call
     /// sites may not be able to satisfy the locking requirements to construct a `DeferredOps`, and
@@ -9624,7 +9626,7 @@ impl VmCowPages {
         range.offset == 0 && range.len == self.size_locked(token)
     }
 
-    /// See `VmObject::lock_range`.
+    /// See `VmObjectInterface::lock_range`.
     pub fn lock_range_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
@@ -9683,7 +9685,7 @@ impl VmCowPages {
         Ok(())
     }
 
-    /// See `VmObject::try_lock_range`.
+    /// See `VmObjectInterface::try_lock_range`.
     pub fn try_lock_range_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
@@ -9726,7 +9728,7 @@ impl VmCowPages {
         Ok(())
     }
 
-    /// See `VmObject::unlock_range`.
+    /// See `VmObjectInterface::unlock_range`.
     pub fn unlock_range_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
@@ -9809,7 +9811,7 @@ impl VmCowPages {
         found_pinned
     }
 
-    /// See `VmObject::lookup`.
+    /// See `VmObjectInterface::lookup_pages`.
     ///
     /// `lookup_fn` is called while the page list of `self` is being traversed and must not modify
     /// it.
@@ -9852,7 +9854,7 @@ impl VmCowPages {
         )
     }
 
-    /// See `VmObject::enumerate_dirty_ranges`.
+    /// See `VmObjectInterface::enumerate_dirty_ranges_raw`.
     ///
     /// `dirty_range_fn` is called while the page list of `self` is being traversed and must not
     /// modify it.
@@ -11429,43 +11431,10 @@ unsafe extern "C" fn rust_vm_cow_pages_continuous_attribution_tracker_locked(
 /// * `this` must point to a valid `VmCowPages`.
 /// * The C++ caller must hold `lock()`.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_heap_allocation_bytes_locked(this: &VmCowPages) -> u64 {
-    // SAFETY: the C++ caller holds the lock (TA_REQ).
-    let token = unsafe { LockToken::new() };
-    this.heap_allocation_bytes_locked(&token)
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-/// * The C++ caller must hold `lock()`.
-#[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_set_root_parent_offset_locked(this: &VmCowPages, v: u64) {
     // SAFETY: the C++ caller holds the lock (TA_REQ).
     let mut token = unsafe { LockToken::new() };
     this.set_root_parent_offset_locked(&mut token, v)
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-/// * `stats` must be non-null, aligned and valid for a write of `zx_pager_vmo_stats_t`; it may
-///   point to uninitialised memory (it is only written, and only on `ZX_OK`).
-/// * The C++ caller must hold `lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_query_pager_vmo_stats_locked(
-    this: &VmCowPages,
-    reset: bool,
-    stats: *mut zx_pager_vmo_stats_t,
-) -> zx_status_t {
-    debug_assert!(!stats.is_null());
-    // SAFETY: the C++ caller holds the lock (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    Status::result_into_raw(this.query_pager_vmo_stats_locked(&mut token, reset).map(|value| {
-        // SAFETY: `stats` is valid for writes per `# Safety`; `ptr::write` does not read or drop
-        // the (possibly uninitialised) previous contents.
-        unsafe { stats.write(value) };
-    }))
 }
 
 /// # Safety
@@ -11578,7 +11547,7 @@ fn vmo_name_locked<'a>(
     buf: &'a mut [u8; zx_types::ZX_MAX_NAME_LEN],
 ) -> &'a str {
     if let Some(paged) = cow.get_paged_backlink_locked(token) {
-        paged.get_name_locked(buf, token);
+        paged.vmo().get_name_locked(buf, token);
     }
     let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     let slice = &buf[..len];
@@ -11607,7 +11576,7 @@ unsafe extern "C" fn rust_vm_cow_pages_trace_evict_range_locked(
     vm_ktrace_instant!(
         1,
         "evict_range",
-        "vmo_id" => cow.get_paged_backlink_locked(&token).map_or(0, |p| p.user_id()),
+        "vmo_id" => cow.get_paged_backlink_locked(&token).map_or(0, |p| p.vmo().user_id()),
         "offset" => offset,
         "length" => length as u64,
         "num_pages" => num_evicted_pages,
@@ -11632,7 +11601,7 @@ unsafe extern "C" fn rust_vm_cow_pages_trace_evict_loaned_page_locked(
     vm_ktrace_instant!(
         1,
         "evict_loaned_page",
-        "vmo_id" => cow.get_paged_backlink_locked(&token).map_or(0, |p| p.user_id()),
+        "vmo_id" => cow.get_paged_backlink_locked(&token).map_or(0, |p| p.vmo().user_id()),
         "offset" => offset,
         "vmo_name" => vmo_name_locked(
             cow,
@@ -12485,14 +12454,6 @@ unsafe extern "C" fn rust_vm_cow_pages_writeback_end_locked(
 
 /// # Safety
 ///
-/// * `this` must point to a valid `VmCowPages`, and `this.lock()` must not be held.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_detach_source(this: &VmCowPages) {
-    this.detach_source();
-}
-
-/// # Safety
-///
 /// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
 /// * `deferred` must be a `DeferredOps` for `this`.
 #[unsafe(no_mangle)]
@@ -12740,16 +12701,6 @@ unsafe extern "C" fn rust_vm_cow_pages_debug_get_parent(
         Some(parent) => RefPtr::into_raw(parent).cast_mut().cast::<bindings::VmCowPages>(),
         None => ptr::null_mut(),
     }
-}
-
-/// Returns `ZX_KOID_INVALID` if `cow` has no page source, or its page provider has no koid.
-///
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_get_page_source_koid(cow: &VmCowPages) -> zx_koid_t {
-    cow.get_page_source_koid().unwrap_or(ZX_KOID_INVALID)
 }
 
 /// # Safety
@@ -13098,7 +13049,9 @@ mod vm_cow_pages_rs {
     use crate::vm::pmm;
     use crate::vm::pmm_node::PmmOptDelayReuse;
     use crate::vm::scanner::AutoVmScannerDisable;
-    use crate::vm::vm_object::{Resizability, SnapshotType, VmObject};
+    use crate::vm::vm_object::{
+        Resizability, SnapshotType, VmObject, VmObjectInterface, VmObjectInterfaceExt,
+    };
     use crate::vm::vm_object_paged::VmObjectPaged;
     use crate::vm::vm_page_list::VmPageSpliceList;
     use core::mem::MaybeUninit;

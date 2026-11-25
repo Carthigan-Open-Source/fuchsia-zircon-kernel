@@ -61,7 +61,7 @@ pub fn sys_vmo_create_contiguous(
 
     // create a Vm Object dispatcher
     let (kernel_handle, rights) =
-        VmObjectDispatcher::create(&vmo, size as u64, InitialMutability::Mutable)?;
+        VmObjectDispatcher::create(vmo.vmo(), size as u64, InitialMutability::Mutable)?;
 
     // create a handle and attach the dispatcher to it
     *out = up.make_and_add_handle(kernel_handle, rights)?;
@@ -98,11 +98,8 @@ pub fn sys_vmo_create_physical(
     let vmo = VmObjectPhysical::create(PAddr(paddr), size)?;
 
     // create a Vm Object dispatcher
-    let (kernel_handle, rights) = VmObjectDispatcher::create(
-        &VmObjectPhysical::into_vm_object(vmo),
-        size as u64,
-        InitialMutability::Mutable,
-    )?;
+    let (kernel_handle, rights) =
+        VmObjectDispatcher::create(vmo.vmo(), size as u64, InitialMutability::Mutable)?;
 
     // create a handle and attach the dispatcher to it
     *out = up.make_and_add_handle(kernel_handle, rights)?;

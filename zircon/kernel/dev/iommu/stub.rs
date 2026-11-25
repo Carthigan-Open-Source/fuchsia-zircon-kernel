@@ -24,6 +24,7 @@ use crate::iommu::{
 };
 use crate::ksync_kernel::TrackedSpinlock;
 use crate::vm::pinned_vm_object::PinnedVmObject;
+use crate::vm::vm_object::VmObjectInterface;
 
 /// Stub IOMMU controller that performs no hardware address translation.
 #[fbl::ref_counted]
@@ -789,8 +790,8 @@ impl StubPmt {
 
         // If we are no longer active, then we have no pinned+mapped addresses to report. Extract
         // the `VmObject` reference and offset under `collection_lock` so we can call
-        // `lookup_contiguous` outside the spinlock (`VmObject::lookup_contiguous` acquires a
-        // `VmObject` mutex).
+        // `lookup_contiguous` outside the spinlock (`VmObjectInterface::lookup_contiguous`
+        // acquires the VMO mutex).
         let (vmo, vmo_offset) = {
             ksync::lock!(let guard = self.owner.lock_collection_lock());
             // SAFETY: `guard` holds `self.owner.collection_lock`, which is the lock guarding

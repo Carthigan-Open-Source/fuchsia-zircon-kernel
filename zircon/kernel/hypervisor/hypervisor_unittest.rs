@@ -17,6 +17,7 @@ use crate::vm::arch_vm_aspace::{
 };
 use crate::vm::pmm;
 use crate::vm::vm_address_region::{VmAddressRegion, flag as vmar_flag};
+use crate::vm::vm_object::VmObjectInterface;
 use crate::vm::vm_object_paged::VmObjectPaged;
 
 /// Default read/write/execute stage-2 MMU permissions used by hypervisor unit tests.

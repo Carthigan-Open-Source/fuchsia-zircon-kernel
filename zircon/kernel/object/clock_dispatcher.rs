@@ -13,7 +13,7 @@ use crate::platform_rs::timer::{
 };
 use crate::vm::physmap::{is_physmap_phys_addr, paddr_to_physmap};
 use crate::vm::pmm::{ALLOC_FLAG_ANY, ALLOC_FLAG_CAN_WAIT};
-use crate::vm::vm_object::VmObject;
+use crate::vm::vm_object::{VmObject, VmObjectInterface};
 use crate::vm::vm_object_paged::VmObjectPaged;
 use affine::{Exact, Ratio, Round, Saturate, Transform};
 use concurrent::{SeqLock, SeqLockPayload, WriteGuard};
@@ -685,7 +685,7 @@ impl ClockDispatcherState {
             // Set the user-id of our VMO to be the same as our KOID.  This way, when a
             // mapped clock is enumerated in a diagnostic info call, the KOID of this
             // clock will be what gets reported in the info record.
-            vmo.set_user_id(dispatcher.get_koid());
+            vmo.vmo().set_user_id(dispatcher.get_koid());
 
             // Clocks (as kernel objects) currently don't have names, so we cannot use a
             // similar trick to apply a name to how our mapped clock is reported.  For
@@ -693,7 +693,7 @@ impl ClockDispatcherState {
             // it will be clear to someone looking at diagnostic info that the mapping
             // is for a clock.
             const DEFAULT_NAME: &[u8] = b"kernel-clock";
-            let _ = vmo.set_name(DEFAULT_NAME);
+            let _ = vmo.vmo().set_name(DEFAULT_NAME);
 
             Some(core::ptr::with_exposed_provenance_mut::<MaybeUninit<ClockTransformation>>(
                 paddr_to_physmap(pa).0,

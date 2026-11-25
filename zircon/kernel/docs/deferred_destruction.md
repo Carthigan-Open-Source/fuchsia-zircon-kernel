@@ -101,10 +101,17 @@ When the last reference to a `Dispatcher` or `VmObject` is dropped from either
 C++ (`fbl::RefPtr<T>`, `KernelHandle<T>`) or Rust (`fbl::RefPtr<T>`),
 `fbl_recycle()` invokes `DeferredDeleter::EnqueueDispatcher` or
 `DeferredDeleter::EnqueueVmObject`. All C++ `Dispatcher` subclasses (verified at
-compile time by `DISPATCHER_VERIFY_OFFSET`) and `VmObject` subclasses
-(`VmObjectPaged`, `VmObjectPhysical`) inherit `fbl::Recyclable<Derived>` and
-forward `fbl_recycle()` to the base class so typed `RefPtr<Derived>` drops
-always route through deferred recycling.
+compile time by `DISPATCHER_VERIFY_OFFSET`) inherit `fbl::Recyclable<Derived>`
+and forward `fbl_recycle()` to the base class so typed `RefPtr<Derived>` drops
+always route through deferred recycling. For `VmObject`, `VmObjectPaged` and
+`VmObjectPhysical` inherit privately (non-virtually) from `VmObject` (whose
+`~VmObject()` is private and non-virtual) and share its single reference count;
+because private inheritance does not expose `fbl::Recyclable<VmObject>` to typed
+`RefPtr<VmObjectPaged>` / `RefPtr<VmObjectPhysical>`, both concrete types must
+also inherit `fbl::Recyclable<Derived>` (forwarding `fbl_recycle()` to
+`DeferredDeleter::EnqueueVmObject`, along with their Rust `Recyclable` free
+shims) once `VmObject` migrates to `DeferredDeleter` so typed derived drops
+enqueue rather than calling `delete` directly.
 
 Because only the `1 -> 0` reference-count transition enqueues an object, the
 caller holds unique ownership of the object and its `DeferredDeleteNode`.
@@ -133,8 +140,10 @@ from `head` one by one while keeping the scope registered on `Thread`:
 
 1. Unlink the head node and reset its `next` field to `UNQUEUED` (updating
    `tail` back to `&head` if the queue becomes empty).
-2. Dispatch destruction (`delete disp` or `delete vmo`) based on the pointer's
-   `DeferredDeleteKind` tag.
+2. Dispatch destruction (`delete disp`, or concrete `VmObjectPaged` /
+   `VmObjectPhysical` deletion via a separate non-enqueuing `VmObject` deletion
+   helper that dispatches on `is_paged()`, rather than re-entering
+   `VmObject::fbl_recycle()`) based on the pointer's `DeferredDeleteKind` tag.
 3. Any child or peer references dropped by that destructor append to `tail` and
    are processed by subsequent iterations of the same flat loop.
 

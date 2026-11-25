@@ -9,6 +9,7 @@ use crate::iommu::{Pmt, RequireContiguousMapping};
 pub use crate::iommu::{QueryAddressResult, dev_vaddr_t};
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::vm::pinned_vm_object::PinnedVmObject;
+use crate::vm::vm_object::VmObjectInterface;
 use debug::ltrace_entry;
 use fbl::{Canary, RefPtr};
 use ksync::{KMutex, guarded};
@@ -201,7 +202,6 @@ mod tests {
     use super::BusTransactionInitiatorDispatcher;
     use crate::object::{IOMMU_FLAG_PERM_READ, IommuDispatcher};
     use crate::vm::pmm;
-    use crate::vm::vm_object::VmObject;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use unittest::{expect_eq, expect_err, expect_false, expect_true, unwrap_ok};
     use zx_status::Status;
@@ -223,7 +223,7 @@ mod tests {
 
         let vmo_paged =
             VmObjectPaged::create(0, 0, page::SIZE as u64).expect("failed to create paged VMO");
-        let vmo: fbl::RefPtr<VmObject> = fbl::RefPtr::from_ref(&vmo_paged);
+        let vmo = VmObjectPaged::into_vm_object(vmo_paged);
 
         // 1. Pre-handoff drop: dropping the `KernelHandle` before `clear_kernel_cleanup_needed()`
         //    must unpin the PMT without quarantining it or faulting the BTI.
@@ -283,7 +283,7 @@ mod tests {
 
         let vmo_paged =
             VmObjectPaged::create(0, 0, page::SIZE as u64).expect("failed to create paged VMO");
-        let vmo: fbl::RefPtr<VmObject> = fbl::RefPtr::from_ref(&vmo_paged);
+        let vmo = VmObjectPaged::into_vm_object(vmo_paged);
 
         // 1. Orphaned BTI with only an active (non-quarantined) PMT: dropping the BTI handle
         //    orphans `StubBti` without emitting `DRIVER OOPS`; a late `release_quarantine` must
@@ -382,7 +382,7 @@ mod tests {
 
         let vmo_paged = VmObjectPaged::create_contiguous(pmm::ALLOC_FLAG_ANY, VMO_SIZE, 0)
             .expect("failed to create contiguous VMO");
-        let vmo: fbl::RefPtr<VmObject> = fbl::RefPtr::from_ref(&vmo_paged);
+        let vmo = VmObjectPaged::into_vm_object(vmo_paged);
         let base_paddr = u64::from(unwrap_ok!(vmo.lookup_contiguous(0, VMO_SIZE)));
 
         let (pmt_handle, _pmt_rights) =

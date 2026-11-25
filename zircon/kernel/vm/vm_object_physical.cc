@@ -28,13 +28,6 @@
 
 #define LOCAL_TRACE VM_GLOBAL_TRACE(0)
 
-// LookupContiguousResult maps to the Rust FFI type LookupContiguousResult.
-// This allows returning both status and physical address by value from FFI
-// without needing raw out pointers.
-struct LookupContiguousResult {
-  zx_status_t status;
-  paddr_t paddr;
-};
 // ValidateChildSliceResult maps to the Rust FFI type ValidateChildSliceResult.
 // This allows returning both status and physical address base by value from FFI
 // without needing raw out pointers.
@@ -54,22 +47,11 @@ uint64_t rust_vm_object_physical_state_get_parent_user_id(const void* state);
 VmObjectPhysical* rust_vm_object_physical_state_get_parent_locked(const void* state);
 void rust_vm_object_physical_state_set_parent_locked(void* state, VmObjectPhysical* parent);
 
-LookupContiguousResult rust_vm_object_physical_state_lookup_contiguous_locked(const void* state,
-                                                                              uint64_t offset,
-                                                                              uint64_t len);
-zx_status_t rust_vm_object_physical_state_commit_range_pinned(const void* state, uint64_t offset,
-                                                              uint64_t len);
-zx_status_t rust_vm_object_physical_state_prefetch_range(const void* state, uint64_t offset,
-                                                         uint64_t len);
-zx_status_t rust_vm_object_physical_state_lookup(const void* state, uint64_t offset, uint64_t len,
-                                                 const VmObject::LookupFunction* lookup_fn);
 zx_status_t rust_vm_object_physical_set_mapping_cache_policy(VmObjectPhysical* vmo,
                                                              arch_mmu_flags_t cache_policy);
 ValidateChildSliceResult rust_vm_object_physical_validate_child_slice_args(const void* state,
                                                                            uint64_t offset,
                                                                            uint64_t size);
-void rust_vm_object_physical_dump(const void* state, uint32_t depth, uintptr_t cpp_vmo_addr,
-                                  int32_t ref_count);
 }
 
 VmObjectPhysical::VmObjectPhysical(paddr_t base, uint64_t size, bool is_slice,
@@ -77,8 +59,12 @@ VmObjectPhysical::VmObjectPhysical(paddr_t base, uint64_t size, bool is_slice,
     : VmObject(0) {
   LTRACEF("%p, size %#" PRIx64 "\n", this, size);
 
+  rust_vm_object_expose_provenance(this);
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"
+  static_assert(offsetof(VmObjectPhysical, canary_) == offsetof(VmObject, canary_),
+                "VmObject base subobject must be at offset 0 of VmObjectPhysical");
   static_assert(
       offsetof(VmObjectPhysical, opaque_storage_) == kVmObjectPhysicalStateOffset,
       "kVmObjectPhysicalStateOffset must match offsetof(VmObjectPhysical, opaque_storage_)");
@@ -87,15 +73,15 @@ VmObjectPhysical::VmObjectPhysical(paddr_t base, uint64_t size, bool is_slice,
   DEBUG_ASSERT(IsPageRounded(size));
 
   rust_vm_object_physical_state_init(&opaque_storage_, base, size, is_slice, parent_user_id);
-  AddToGlobalList();
 }
 
 VmObjectPhysical::~VmObjectPhysical() {
   canary_.Assert();
   LTRACEF("%p\n", this);
+  RemoveFromGlobalList();
 
   {
-    Guard<CriticalMutex> guard{ChildListLock::Get()};
+    Guard<CriticalMutex> guard{VmObject::ChildListLock::Get()};
     fbl::RefPtr<VmObjectPhysical> parent_ptr = parent_locked();
     if (parent_ptr) {
       // Clear state.parent while ChildListLock is still held and parent_ptr keeps the parent
@@ -104,11 +90,10 @@ VmObjectPhysical::~VmObjectPhysical() {
       parent_ptr->RemoveChild(this, guard.take());
       // Avoid recursing destructors when we delete our parent by using the deferred deletion
       // method.
-      VmDeferredDeleter::DoDeferredDelete(ktl::move(parent_ptr));
+      VmDeferredDeleter::DoDeferredDelete(VmObjectPhysical::into_vm_object(ktl::move(parent_ptr)));
     }
   }
 
-  RemoveFromGlobalList();
   rust_vm_object_physical_state_destroy(&opaque_storage_);
 }
 
@@ -158,6 +143,7 @@ zx_status_t VmObjectPhysical::Create(paddr_t base, uint64_t size,
 
   // Physical VMOs should default to uncached access.
   vmo->SetMappingCachePolicy(ARCH_MMU_FLAG_UNCACHED);
+  vmo->AddToGlobalList();
 
   *obj = ktl::move(vmo);
 
@@ -178,13 +164,8 @@ zx_status_t VmObjectPhysical::CreateChildSlice(uint64_t offset, uint64_t size, b
     return ZX_ERR_INVALID_ARGS;
   }
 
-  if (size > MAX_SIZE) {
+  if (size > VmObject::MAX_SIZE) {
     return ZX_ERR_OUT_OF_RANGE;
-  }
-
-  // Forbid creating children of resizable VMOs. This restriction may be lifted in the future.
-  if (is_resizable()) {
-    return ZX_ERR_NOT_SUPPORTED;
   }
 
   ValidateChildSliceResult result =
@@ -209,60 +190,25 @@ zx_status_t VmObjectPhysical::CreateChildSlice(uint64_t offset, uint64_t size, b
     Guard<CriticalMutex> guard{lock()};
 
     // Inherit the current cache policy
-    vmo->cache_policy_ = cache_policy_;
-    // Initialize parent
-    vmo->set_parent_locked(fbl::RefPtr(this));
-
-    // add the new vmo as a child.
-    AddChild(vmo.get());
+    vmo->cache_policy_ = self_locked()->GetMappingCachePolicyLocked();
+    {
+      Guard<CriticalMutex> child_guard{VmObject::ChildListLock::Get()};
+      // Initialize parent
+      vmo->set_parent_locked(fbl::RefPtr(this));
+      // add the new vmo as a child.
+      AddChildLocked(vmo.get());
+    }
 
     if (copy_name) {
       vmo->name_ = name_;
     }
   }
 
-  *child_vmo = ktl::move(vmo);
+  vmo->AddToGlobalList();
+
+  *child_vmo = VmObjectPhysical::into_vm_object(ktl::move(vmo));
 
   return ZX_OK;
-}
-
-void VmObjectPhysical::Dump(uint depth, bool verbose) {
-  canary_.Assert();
-
-  rust_vm_object_physical_dump(state(), depth, reinterpret_cast<uintptr_t>(this),
-                               ref_count_debug());
-}
-
-zx_status_t VmObjectPhysical::Lookup(uint64_t offset, uint64_t len,
-                                     VmObject::LookupFunction lookup_fn) {
-  canary_.Assert();
-  return rust_vm_object_physical_state_lookup(state(), offset, len, &lookup_fn);
-}
-
-zx_status_t VmObjectPhysical::CommitRangePinned(uint64_t offset, uint64_t len, bool write) {
-  canary_.Assert();
-  return rust_vm_object_physical_state_commit_range_pinned(state(), offset, len);
-}
-
-zx_status_t VmObjectPhysical::PrefetchRange(uint64_t offset, uint64_t len) {
-  canary_.Assert();
-  return rust_vm_object_physical_state_prefetch_range(state(), offset, len);
-}
-
-zx_status_t VmObjectPhysical::LookupContiguous(uint64_t offset, uint64_t len, paddr_t* out_paddr) {
-  Guard<CriticalMutex> guard{lock()};
-  return LookupContiguousLocked(offset, len, out_paddr);
-}
-
-zx_status_t VmObjectPhysical::LookupContiguousLocked(uint64_t offset, uint64_t len,
-                                                     paddr_t* out_paddr) {
-  canary_.Assert();
-  LookupContiguousResult result =
-      rust_vm_object_physical_state_lookup_contiguous_locked(state(), offset, len);
-  if (result.status == ZX_OK && out_paddr != nullptr) {
-    *out_paddr = result.paddr;
-  }
-  return result.status;
 }
 
 zx_status_t VmObjectPhysical::SetMappingCachePolicy(arch_mmu_flags_t cache_policy) {

@@ -22,7 +22,9 @@ use super::vm_address_region::{
 };
 use super::vm_aspace::{VmAspace, VmAspaceLockClass, VmAspaceRegionLockClass};
 use super::vm_cow_pages::DeferredOps;
-use super::vm_object::{Resizability, SnapshotType, VmObject, VmObjectLockClass};
+use super::vm_object::{
+    Resizability, SnapshotType, VmObject, VmObjectInterface, VmObjectLockClass,
+};
 use super::vm_object_paged::VmObjectPaged;
 use super::vm_object_physical::VmObjectPhysical;
 use crate::counters::define_kcounter;
@@ -146,6 +148,10 @@ pub struct VmMapping {
     /// The `object` cannot be immutable, as it gets reset, but logically it is a constant value
     /// from construction until it gets reset, and then it stays `None` until the mapping is
     /// destructed.
+    // Safety invariant: when `Some(vmo)`, `vmo` carries the full enclosing `VmObjectPaged` /
+    // `VmObjectPhysical` allocation provenance (established via `VmObject::widen_ref_ptr` in
+    // `VmMapping::new`), so C++ callers reading this slot via `rust_vm_mapping_object` may
+    // soundly downcast to the enclosing concrete subtype.
     object: ManuallyDrop<UnsafeCell<Option<RefPtr<VmObject>>>>,
     object_offset: u64,
     /// Pointer to a `CurrentlyFaulting` object if the mapping is presently handling a page fault.
@@ -675,6 +681,10 @@ impl VmMapping {
         arch_mmu_flags: ArchMmuFlags,
         mergeable: Mergeable,
     ) -> impl PinInit<Self> {
+        // Widen `vmo` to full enclosing `VmObjectPaged` / `VmObjectPhysical` allocation provenance
+        // before storing it in `self.object`, which `rust_vm_mapping_object` exposes directly to
+        // C++ (`VmMapping::object_locked()`).
+        let vmo = VmObject::widen_ref_ptr(vmo);
         pin_init!(Self {
             // SAFETY: The result is stored as the `common` field of this `VmMapping`, and
             // `is_mapping` is `true`.
@@ -1011,7 +1021,7 @@ impl VmMapping {
         if end > self.size() {
             return Err(Status::OUT_OF_RANGE);
         }
-        // `VmObject::decommit_range` will typically call back into our instance's
+        // `VmObjectInterface::decommit_range` will typically call back into our instance's
         // `VmMapping::aspace_unmap_locked_object`.
         let object = self.object_locked(token).as_ref().unwrap();
         object.decommit_range(self.object_offset() + offset as u64, len as u64)
@@ -2105,7 +2115,9 @@ impl VmMapping {
                     right.as_region_or_mapping(),
                 )?
             };
-            if let Err(status) = object.add_mapping_locked(object_token, right) {
+            // SAFETY: `right` is a heap-allocated `RefPtr<VmMapping>` (pinned at its address) that
+            // will be unlinked via `remove_mapping_locked` on rollback below or upon destruction.
+            if let Err(status) = unsafe { object.add_mapping_locked(object_token, right) } {
                 hint::cold_path();
                 // SAFETY: `right` is a child of `parent` and is kept alive by another reference.
                 unsafe { region_list::remove_region(parent, region_token, aspace_token, right) };
@@ -2113,7 +2125,10 @@ impl VmMapping {
             }
         }
         if let Some(left) = &left {
-            if let Err(status) = object.add_mapping_locked(object_token, left) {
+            // SAFETY: `left` is a heap-allocated `RefPtr<VmMapping>` (pinned at its address) that
+            // transitions to `Alive` below and will be unlinked via `remove_mapping_locked` before
+            // being destroyed.
+            if let Err(status) = unsafe { object.add_mapping_locked(object_token, left) } {
                 hint::cold_path();
                 if let Some(right) = &right {
                     object.remove_mapping_locked(object_token, right);
@@ -2380,7 +2395,9 @@ impl VmMapping {
             let object_token = guard.as_mut().token_mut();
 
             debug_assert!(new_mapping.object_lock_is_held(aspace_token));
-            if object.add_mapping_locked(object_token, &new_mapping).is_err() {
+            // SAFETY: `new_mapping` is a heap-allocated `RefPtr<VmMapping>` (pinned at its address)
+            // that is removed via `remove_mapping_locked` on rollback below or upon destruction.
+            if unsafe { object.add_mapping_locked(object_token, &new_mapping) }.is_err() {
                 hint::cold_path();
                 return None;
             }
@@ -2677,7 +2694,10 @@ impl VmMapping {
             };
 
             let object = self.object_locked(aspace_token).as_ref().unwrap();
-            if let Err(status) = object.add_mapping_locked(object_token, self) {
+            // SAFETY: `self` is a heap-allocated `VmMapping` (pinned at its address) that
+            // transitions to `Alive` below and will be unlinked via `remove_mapping_locked` before
+            // being destroyed.
+            if let Err(status) = unsafe { object.add_mapping_locked(object_token, self) } {
                 hint::cold_path();
                 // SAFETY: `self` is a child of `parent` and is kept alive by another owning
                 // reference for the duration of the call.
@@ -2885,7 +2905,7 @@ impl VmMapping {
             if priority == MemoryPriority::High {
                 pc.as_mut().prepare_may_not_already_be_high_priority();
             }
-            ksync::lock!(let guard = ksync::aliased_lock(object.lock_ref(), pc.lock()));
+            ksync::lock!(let guard = ksync::aliased_lock(paged.lock_ref(), pc.lock()));
             let (_, cow_token) = guard.tokens();
             pc.as_mut().change_high_priority_count_locked(cow_token);
         }
@@ -3094,7 +3114,7 @@ impl VmMapping {
                     // grab the lock for the vmo
                     stack_pin_init!(let deferred = paged.make_deferred_ops());
                     #[rustfmt::skip]
-                    ksync::lock!(let mut object_guard = object
+                    ksync::lock!(let mut object_guard = paged
                         .lock_ref()
                         .lock_policy_with::<CriticalMutexOrderedPolicy>(
                             paged.lock_order() as usize,
@@ -3202,7 +3222,7 @@ impl VmMapping {
                 } else if let Some(phys) = object.as_physical() {
                     hint::cold_path();
                     // grab the lock for the vmo
-                    ksync::lock!(let object_guard = object.lock_ref().lock());
+                    ksync::lock!(let object_guard = phys.lock_ref().lock());
                     // SAFETY: `object_guard` is never released.
                     let object_token = unsafe { object_guard.token_unchecked() };
                     // Physical VMOs are never resizable, so do not need to worry about trimming the
@@ -3850,14 +3870,14 @@ impl VmMapping {
                 // A physical VMO cannot be cloned and so we cannot make this safe, just allow the
                 // write.
                 let object = this.object_locked(aspace_token).as_deref().unwrap();
-                if !object.is_paged() {
+                let Some(paged) = object.as_paged() else {
                     return Ok(None);
-                }
+                };
 
                 // Create a clone of our VMO that covers the size of our mapping.
                 let writable;
                 {
-                    let clone = object.create_clone(
+                    let clone = paged.create_clone(
                         Resizability::NonResizable,
                         SnapshotType::OnWrite,
                         this.object_offset(),
@@ -3865,12 +3885,9 @@ impl VmMapping {
                         true,
                     )?;
                     if this.flags() & flag::FAULT_BEYOND_STREAM_SIZE != 0 {
-                        let paged = object.as_paged();
-                        debug_assert!(paged.is_some());
-                        let paged = paged.unwrap();
                         let original_stream_size;
                         {
-                            ksync::lock!(let object_guard = object.lock_ref().lock());
+                            ksync::lock!(let object_guard = paged.lock_ref().lock());
                             let stream_size = paged.user_stream_size_locked(object_guard.token());
                             debug_assert!(stream_size.is_some());
                             original_stream_size = stream_size.unwrap();
@@ -3932,7 +3949,11 @@ impl VmMapping {
                     let writable_object = unsafe { writable_object.as_ref() };
                     ksync::lock!(let mut object_guard = writable_object.lock_ref().lock());
                     let object_token = object_guard.as_mut().token_mut();
-                    if let Err(status) = writable_object.add_mapping_locked(object_token, &writable)
+                    // SAFETY: `writable` is a heap-allocated `RefPtr<VmMapping>` (pinned at its
+                    // address) that transitions to `Alive` below and will be unlinked via
+                    // `remove_mapping_locked` before being destroyed.
+                    if let Err(status) =
+                        unsafe { writable_object.add_mapping_locked(object_token, &writable) }
                     {
                         hint::cold_path();
                         writable.set_memory_priority_default_locked_object::<true>(
@@ -4000,19 +4021,18 @@ impl VmMapping {
 ///
 /// # Safety
 ///
-/// `as_paged_object` and `as_physical_object` return `None` or `self`.
-unsafe trait PageFaultObject {
-    fn size_locked(&self, token: &LockToken<'_, VmObjectLockClass>) -> u64;
+/// - `as_paged_object` and `as_physical_object` return `None` or `self`.
+/// - `VmObjectInterface::size_locked` returns the VMO's actual size while its lock is held, as
+///   `page_fault_locked_object` uses it to bound page lookups and physical mappings.
+unsafe trait PageFaultObject: VmObjectInterface {
     fn as_paged_object(&self) -> Option<&VmObjectPaged>;
     fn as_physical_object(&self) -> Option<&VmObjectPhysical>;
 }
 
 // SAFETY: `as_paged_object` returns `self` and `as_physical_object` returns `None`.
+// `size_locked` returns the size tracked by the C++ `VmObjectPaged`, which is the VMO's actual size
+// while the lock is held.
 unsafe impl PageFaultObject for VmObjectPaged {
-    #[inline(always)]
-    fn size_locked(&self, token: &LockToken<'_, VmObjectLockClass>) -> u64 {
-        VmObjectPaged::size_locked(self, token)
-    }
     #[inline(always)]
     fn as_paged_object(&self) -> Option<&VmObjectPaged> {
         Some(self)
@@ -4024,11 +4044,8 @@ unsafe impl PageFaultObject for VmObjectPaged {
 }
 
 // SAFETY: `as_paged_object` returns `None` and `as_physical_object` returns `self`.
+// `size_locked` returns the immutable size of the physical range backing the VMO.
 unsafe impl PageFaultObject for VmObjectPhysical {
-    #[inline(always)]
-    fn size_locked(&self, token: &LockToken<'_, VmObjectLockClass>) -> u64 {
-        VmObjectPhysical::size_locked(self, token)
-    }
     #[inline(always)]
     fn as_paged_object(&self) -> Option<&VmObjectPaged> {
         None
@@ -4384,6 +4401,11 @@ pub extern "C" fn rust_vm_mapping_aspace(this: &VmMapping) -> &RefPtr<VmAspace> 
     this.aspace()
 }
 
+/// Returns a pointer to the `Option<RefPtr<VmObject>>` slot of `this`.
+///
+/// Whenever `Some`, the stored `RefPtr<VmObject>` carries full enclosing `VmObjectPaged` /
+/// `VmObjectPhysical` allocation provenance (established via `VmObject::widen_ref_ptr` in
+/// `VmMapping::new`), so C++ `VmMapping::object_locked()` may soundly downcast it.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_mapping_object(this: &VmMapping) -> *const Option<RefPtr<VmObject>> {
     this.object.get()

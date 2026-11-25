@@ -26,6 +26,7 @@ use crate::vm::pinned_vm_object::PinnedVmObject;
 use crate::vm::vm_address_region::{VmAddressRegion, VmAddressRegionOpChildren, flag as vmar_flag};
 use crate::vm::vm_aspace::{Type, VmAspace, VmAspaceLockClass};
 use crate::vm::vm_mapping::VmMapping;
+use crate::vm::vm_object::VmObjectInterface;
 use crate::vm::vm_object_physical::VmObjectPhysical;
 
 const INTERRUPT_MMU_FLAGS: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;

@@ -31,7 +31,7 @@ use crate::top::boot_constants::system_version_string;
 use crate::vm::pmm;
 use crate::vm::vm_aspace::VmAspaceLockClass;
 use crate::vm::vm_mapping::VmMapping;
-use crate::vm::vm_object::VmObject;
+use crate::vm::vm_object::{VmObject, VmObjectInterface};
 use affine::Ratio;
 use boot_options::BootOptions;
 use core::mem::{MaybeUninit, align_of, offset_of, size_of};

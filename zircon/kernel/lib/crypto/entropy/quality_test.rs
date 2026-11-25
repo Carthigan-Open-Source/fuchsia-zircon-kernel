@@ -26,6 +26,7 @@ mod enabled {
     use crate::crypto::entropy::jitterentropy_collector::JitterentropyCollector;
     use crate::platform_rs::timer::current_mono_time;
     use crate::vm::pmm::ALLOC_FLAG_ANY;
+    use crate::vm::vm_object::VmObjectInterface;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use boot_options::{BootOptions, EntropyTestSource};
     use core::cell::UnsafeCell;
@@ -96,7 +97,7 @@ mod enabled {
         ENTROPY_VMO_STREAM_SIZE.store(entropy_len, Ordering::Relaxed);
 
         const NAME: &[u8] = b"debug/entropy.bin";
-        if entropy_vmo.set_name(NAME).is_err() {
+        if entropy_vmo.vmo().set_name(NAME).is_err() {
             // The name is needed because devmgr uses it to add the VMO as a file in
             // the /boot filesystem.
             kprintln!("entropy-boot-test: could not name entropy_vmo (data lost)");

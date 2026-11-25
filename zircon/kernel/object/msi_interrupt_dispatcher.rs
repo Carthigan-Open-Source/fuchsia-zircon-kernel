@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use core::ffi::c_void;
-use core::mem::size_of;
+use core::mem::{align_of, size_of};
 use core::ptr::{NonNull, fn_addr_eq, read_volatile, with_exposed_provenance_mut, write_volatile};
 use debug::ltracef;
 use fbl::RefPtr;
@@ -25,7 +25,7 @@ use crate::dev_interrupt::{
 use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_mapping::VmMapping;
-use crate::vm::vm_object::VmObject;
+use crate::vm::vm_object::{VmObject, VmObjectInterface};
 use crate::wake_vector::Diagnostics;
 use libarch::device_memory_barrier;
 
@@ -190,9 +190,12 @@ impl MsiInterruptDispatcher {
         let is_msix = (options & ZX_MSI_MODE_MSI_X) == ZX_MSI_MODE_MSI_X;
         options &= !ZX_MSI_MODE_MSI_X;
 
-        if vmo.is_paged()
-            || !vmo.is_contiguous()
-            || vmo_offset as u64 >= vmo.size()
+        // Physical VMOs are statically guaranteed to be contiguous and non-resizable.
+        let Some(phys) = vmo.as_physical() else {
+            return Err(Status::INVALID_ARGS);
+        };
+        let vmo_size = phys.size();
+        if vmo_offset as u64 >= vmo_size
             || options != 0
             || u32::from(vmo.get_mapping_cache_policy()) != ZX_CACHE_POLICY_UNCACHED_DEVICE
         {
@@ -229,7 +232,7 @@ impl MsiInterruptDispatcher {
         let vector = base_irq_id + msi_id;
         let mapping_result = match vmar.create_vm_mapping_no_overwrite(
             0,
-            vmo.size() as usize,
+            vmo_size as usize,
             0,
             0,
             vmo.clone(),
@@ -244,7 +247,7 @@ impl MsiInterruptDispatcher {
         };
         let mapping = mapping_result.mapping;
 
-        if let Err(status) = mapping.map_range(0, vmo.size() as usize, true, false) {
+        if let Err(status) = mapping.map_range(0, vmo_size as usize, true, false) {
             ltracef!("Falled to MapRange for the mapping: {}\n", status.into_raw());
             return Err(status);
         }
@@ -253,7 +256,7 @@ impl MsiInterruptDispatcher {
             "Mapping mapped at {:#x}, size {:x}, vmo size {:x}, vmo_offset = {:#x}\n",
             mapping_result.base,
             mapping.size(),
-            vmo.size(),
+            vmo_size,
             vmo_offset
         );
 
@@ -266,9 +269,10 @@ impl MsiInterruptDispatcher {
             // Most validation for MSI-X is done in the PCI driver since it can confirm that the
             // Table Structure is appropriately large for the number of interrupts, and the
             // allocation by now has already been made.
-            if vmo_offset
-                .checked_add(msix_table_offset(msi_id + 1))
-                .is_none_or(|add_result| add_result as u64 > vmo.size())
+            if !vmo_offset.is_multiple_of(align_of::<MsixTableEntry>())
+                || vmo_offset
+                    .checked_add(msix_table_offset(msi_id + 1))
+                    .is_none_or(|add_result| add_result as u64 > vmo_size)
             {
                 return Err(Status::INVALID_ARGS);
             }
@@ -287,22 +291,30 @@ impl MsiInterruptDispatcher {
             // or 4096 bytes. But in most cases the VMO containing config space is going to be at
             // least the size of a full PCI bus's worth of devices, and physical VMOs cannot be
             // sliced into children. We can validate that the capability fits within the offset
-            // given, but otherwise cannot rely on the VMO's size for validation.
-            if vmo_offset
-                .checked_add(size_of::<MsiCapability>())
-                .is_none_or(|add_result| add_result as u64 > vmo.size())
+            // given and is properly aligned, but otherwise cannot rely on the VMO's size for
+            // validation.
+            if !vmo_offset.is_multiple_of(align_of::<MsiCapability>())
+                || vmo_offset
+                    .checked_add(size_of::<MsiCapability>())
+                    .is_none_or(|add_result| add_result as u64 > vmo_size)
             {
                 return Err(Status::INVALID_ARGS);
             }
 
             let cap =
                 with_exposed_provenance_mut::<MsiCapability>(mapping_result.base + vmo_offset);
-            // SAFETY: `vmo_offset + size_of::<MsiCapability>() <= vmo.size()` was verified above.
+            // SAFETY: `mapping_result.base` is page-aligned and `vmo_offset` is aligned to
+            // `align_of::<MsiCapability>()`, so `cap` and its fields are properly aligned.
+            // `vmo_offset + size_of::<MsiCapability>() <= vmo_size` was verified above, `vmo` is
+            // physical (downcast via `as_physical()` above) so its size cannot change from
+            // `vmo_size`, and `mapping` covers all `vmo_size` bytes of `vmo`.
             if unsafe { read_volatile(&raw const (*cap).id) } != MSI_CAPABILITY_ID {
                 return Err(Status::INVALID_ARGS);
             }
 
-            // SAFETY: `vmo_offset + size_of::<MsiCapability>() <= vmo.size()` was verified above.
+            // SAFETY: As above, `cap` is aligned for `MsiCapability` (so `&raw const (*cap).control`
+            // is aligned for `u16`), `vmo_offset + size_of::<MsiCapability>() <= vmo_size`, `vmo`
+            // is physical so its size cannot change, and `mapping` covers all `vmo_size` bytes.
             let ctrl_val: u16 = unsafe { read_volatile(&raw const (*cap).control) };
             let has_pvm = (ctrl_val & MSI_PVM_SUPPORTED) != 0;
             let has_64bit = (ctrl_val & MSI_64BIT_SUPPORTED) != 0;

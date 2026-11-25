@@ -13,7 +13,7 @@ use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING,
 };
 use crate::vm::pmm::{ALLOC_FLAG_ANY, ALLOC_FLAG_CAN_WAIT};
-use crate::vm::vm_object::{SupplyOptions, VmObject};
+use crate::vm::vm_object::{SupplyOptions, VmObject, VmObjectInterface};
 use crate::vm::vm_object_paged::VmObjectPaged;
 use crate::vm::vm_page_list::VmPageSpliceList;
 use debug::ltracef;
@@ -51,7 +51,7 @@ pub fn sys_vmo_create(size: u64, options: u32, out: &mut HandleValue) -> Result<
 
     // create a Vm Object dispatcher
     let (kernel_handle, rights) =
-        VmObjectDispatcher::create(&vmo, size, InitialMutability::Mutable)?;
+        VmObjectDispatcher::create(vmo.vmo(), size, InitialMutability::Mutable)?;
 
     // create a handle and attach the dispatcher to it
     *out = kernel_handle.make_and_add_handle(rights)?;
@@ -156,15 +156,17 @@ pub fn sys_vmo_transfer_data(
         return Ok(());
     }
 
-    stack_pin_init!(let pages = VmPageSpliceList::new());
-    src_vmo_dispatcher.vmo().take_pages(src_offset, length, pages.as_mut())?;
+    let Some(src_vmo) = src_vmo_dispatcher.vmo().as_paged() else {
+        return Err(Status::NOT_SUPPORTED);
+    };
+    let Some(dst_vmo) = dst_vmo_dispatcher.vmo().as_paged() else {
+        return Err(Status::NOT_SUPPORTED);
+    };
 
-    dst_vmo_dispatcher.vmo().supply_pages(
-        offset,
-        length,
-        pages.as_mut(),
-        SupplyOptions::TransferData,
-    )?;
+    stack_pin_init!(let pages = VmPageSpliceList::new());
+    src_vmo.take_pages(src_offset, length, pages.as_mut())?;
+
+    dst_vmo.supply_pages(offset, length, pages.as_mut(), SupplyOptions::TransferData)?;
     Ok(())
 }
 
@@ -282,7 +284,12 @@ pub fn sys_vmo_set_cache_policy(handle: HandleValue, cache_policy: u32) -> Resul
         up.handle_table().get_dispatcher_with_rights::<VmObjectDispatcher>(up, handle, ZX_RIGHT_MAP)
     })?;
 
-    vmo.set_mapping_cache_policy(cache_policy)?;
+    // SAFETY: `VmObjectPaged` enforces physmap cache maintenance and rejects pinned, discardable,
+    // and pager-backed VMOs; physical VMO handles are only minted after privileged MMIO resource
+    // validation, trusting the holder to select hardware-valid cache attributes for the region.
+    // Both types reject invalid policy bits and policy changes on VMOs with existing mappings,
+    // children, or parents (with matching policies on physical VMOs treated as a no-op).
+    unsafe { vmo.set_mapping_cache_policy(cache_policy)? };
     Ok(())
 }
 

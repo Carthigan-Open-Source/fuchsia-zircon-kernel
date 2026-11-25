@@ -95,6 +95,9 @@ using std::is_move_assignable_v;
 using std::is_pod;
 using std::is_pod_v;
 
+using std::is_polymorphic;
+using std::is_polymorphic_v;
+
 using std::is_same;
 using std::is_same_v;
 

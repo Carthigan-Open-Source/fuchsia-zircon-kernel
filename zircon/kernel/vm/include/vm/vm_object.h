@@ -9,10 +9,8 @@
 
 #include <lib/fit/function.h>
 #include <lib/page/size.h>
-#include <lib/user_copy/user_ptr.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <stdint.h>
-#include <zircon/syscalls-next.h>
 #include <zircon/types.h>
 
 #include <arch/aspace.h>
@@ -23,11 +21,13 @@
 #include <fbl/intrusive_single_list.h>
 #include <fbl/macros.h>
 #include <fbl/name.h>
+#include <fbl/recycler.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_counted_upgradeable.h>
 #include <fbl/ref_ptr.h>
 #include <kernel/lockdep.h>
 #include <kernel/mutex.h>
+#include <ktl/type_traits.h>
 #include <ktl/utility.h>
 #include <vm/attribution.h>
 #include <vm/page.h>
@@ -35,9 +35,7 @@
 #include <vm/vm_mapping_observer.h>
 #include <vm/vm_page_list.h>
 
-class StreamSizeManager;
 class VmMapping;
-class MultiPageRequest;
 class VmObjectPaged;
 class VmObjectPhysical;
 class VmAspace;
@@ -122,23 +120,31 @@ enum class VmObjectReadWriteOptions : uint8_t {
 FBL_ENABLE_ENUM_BITS(VmObjectReadWriteOptions)
 
 extern "C" void cpp_vm_object_free(VmObject* vmo);
+extern "C" void cpp_vm_object_assert_canary(const VmObject* vmo);
+extern "C" void rust_vm_object_expose_provenance(void* vmo);
 
-// The base vm object that holds a range of bytes of data
+// Common VMO base class privately inherited (at offset 0, non-virtually) by `VmObjectPaged` and
+// `VmObjectPhysical`; public methods dispatch on `is_paged()`.
+//
+// Invariant: every `VmObject` is the private base subobject of a live `VmObjectPaged` if
+// `is_paged()`, and of a live `VmObjectPhysical` otherwise. `FromVmObject()`, `fbl_recycle()`,
+// and the Rust downcasts rely on this, which is why the constructor and destructor are private
+// (only the two final derived classes are friends).
 //
 // Can be created without mapping and used as a container of data, or mappable
 // into an address space via VmAddressRegion::CreateVmMapping
+// NOLINTNEXTLINE(misc-multiple-inheritance)
 class VmObject : public fbl::ContainableBaseClasses<
                      fbl::TaggedDoublyLinkedListable<VmObject*, internal::ChildListTag>,
                      fbl::TaggedDoublyLinkedListable<VmObject*, internal::GlobalListTag>>,
-                 public fbl::RefCountedUpgradeable<VmObject> {
+                 public fbl::RefCountedUpgradeable<VmObject>,
+                 public fbl::Recyclable<VmObject> {
  public:
   // public API
-  virtual zx_status_t Resize(uint64_t size) { return ZX_ERR_NOT_SUPPORTED; }
+  Lock<CriticalMutex>* lock() const;
+  Lock<CriticalMutex>& lock_ref() const;
 
-  virtual Lock<CriticalMutex>* lock() const = 0;
-  virtual Lock<CriticalMutex>& lock_ref() const = 0;
-
-  virtual uint64_t size_locked() const TA_REQ(lock()) = 0;
+  uint64_t size_locked() const TA_REQ(lock());
   uint64_t size() const TA_EXCL(lock()) {
     Guard<CriticalMutex> guard{lock()};
     return size_locked();
@@ -147,239 +153,40 @@ class VmObject : public fbl::ContainableBaseClasses<
   // Returns true if the object is backed by RAM and this object can be cast to a VmObjectPaged, if
   // false this is a VmObjectPhysical.
   bool is_paged() const { return options_ & kPaged; }
-  // Returns true if the object is backed by a contiguous range of physical
-  // memory.
-  virtual bool is_contiguous() const { return false; }
-  // Returns true if the object size can be changed.
-  virtual bool is_resizable() const { return false; }
-  // Returns true if the object's pages are discardable by the kernel.
-  virtual bool is_discardable() const { return false; }
-  // Returns true if the VMO was created via CreatePagerVmo().
-  virtual bool is_user_pager_backed() const { return false; }
-  // Returns true if the VMO's pages require dirty bit tracking.
-  virtual bool is_dirty_tracked() const { return false; }
-  // Returns true if streams are supported on the VMO.
-  virtual bool is_stream_compatible() const { return false; }
-  // Marks the VMO as modified if the VMO tracks modified state (only supported for pager-backed
-  // VMOs).
-  virtual void mark_modified_locked() TA_REQ(lock()) {}
+  uint32_t options() const { return options_; }
 
   using AttributionCounts = struct vm::AttributionCounts;
 
   // Returns the number of physical bytes currently attributed to a range of this VMO.
   // The range is `[offset_bytes, offset_bytes+len_bytes)`.
-  virtual AttributionCounts GetAttributedMemoryInRange(uint64_t offset_bytes,
-                                                       uint64_t len_bytes) const {
-    return AttributionCounts{};
-  }
-
-  // Returns the number of physical bytes currently attributed to this VMO's parent when this VMO
-  // is a reference.
-  virtual AttributionCounts GetAttributedMemoryInReferenceOwner() const {
-    return AttributionCounts{};
-  }
+  AttributionCounts GetAttributedMemoryInRange(uint64_t offset_bytes, uint64_t len_bytes) const;
 
   // Returns the number of physical bytes currently attributed to this VMO.
-  AttributionCounts GetAttributedMemory() const { return GetAttributedMemoryInRange(0, size()); }
-
-  // find physical pages to back the range of the object
-  // May block on user pager requests and must be called without locks held.
-  virtual zx_status_t CommitRange(uint64_t offset, uint64_t len) { return ZX_ERR_NOT_SUPPORTED; }
-
-  // Fetches content in the given range of the object. This should operate logically equivalent to
-  // reading such that future reads are quicker.
-  // May block on user pager requests and must be called without locks held.
-  virtual zx_status_t PrefetchRange(uint64_t offset, uint64_t len) = 0;
-
-  // find physical pages to back the range of the object and pin them.
-  // |len| must be non-zero. |write| indicates whether the range is being pinned for a write or a
-  // read.
-  // May block on user pager requests and must be called without locks held.
-  virtual zx_status_t CommitRangePinned(uint64_t offset, uint64_t len, bool write) = 0;
-
-  // free a range of the vmo back to the default state
-  virtual zx_status_t DecommitRange(uint64_t offset, uint64_t len) { return ZX_ERR_NOT_SUPPORTED; }
-
-  // Zero a range of the VMO. May release physical pages in the process.
-  // May block on user pager requests and must be called without locks held.
-  virtual zx_status_t ZeroRange(uint64_t offset, uint64_t len) { return ZX_ERR_NOT_SUPPORTED; }
-
-  // Zero a range of the VMO and also untrack it from any kind of dirty tracking. For committed
-  // pages, this means that they are released. And any kind of zero markers or intervals that are
-  // inserted will not subscribe to dirty tracking.
-  virtual zx_status_t ZeroRangeUntracked(uint64_t offset, uint64_t len) {
-    return ZX_ERR_NOT_SUPPORTED;
+  AttributionCounts GetAttributedMemory() const {
+    return GetAttributedMemoryInRange(0, UINT64_MAX);
   }
-
-  // Unpin the given range of the vmo.  This asserts if it tries to unpin a
-  // page that is already not pinned (do not expose this function to
-  // usermode).
-  virtual void Unpin(uint64_t offset, uint64_t len) = 0;
-
-  // Checks if all pages in the provided range are pinned.
-  // This is only intended to be used for debugging checks.
-  virtual bool DebugIsRangePinned(uint64_t offset, uint64_t len) = 0;
-
-  // Lock a range from being discarded by the kernel. Can fail if the range was already discarded.
-  virtual zx_status_t TryLockRange(uint64_t offset, uint64_t len) { return ZX_ERR_NOT_SUPPORTED; }
-
-  // Lock a range from being discarded by the kernel. Guaranteed to succeed. |lock_state_out| is
-  // populated with relevant information about the locked and discarded ranges.
-  virtual zx_status_t LockRange(uint64_t offset, uint64_t len,
-                                zx_vmo_lock_state_t* lock_state_out) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  // Unlock a range, making it available for the kernel to discard. The range could have been locked
-  // either by |TryLockRange| or |LockRange|.
-  virtual zx_status_t UnlockRange(uint64_t offset, uint64_t len) { return ZX_ERR_NOT_SUPPORTED; }
 
   // read/write operators against kernel pointers only
   // May block on user pager requests and must be called without locks held.
+  zx_status_t Read(void* ptr, uint64_t offset, size_t len);
+  zx_status_t Write(const void* ptr, uint64_t offset, size_t len);
 
-  virtual zx_status_t Read(void* ptr, uint64_t offset, size_t len) { return ZX_ERR_NOT_SUPPORTED; }
-  virtual zx_status_t Write(const void* ptr, uint64_t offset, size_t len) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  // execute lookup_fn on a given range of physical addresses within the vmo. Only pages that are
-  // present and writable in this VMO will be enumerated. Any copy-on-write pages in our parent
-  // will not be enumerated. The physical addresses given to the lookup_fn should not be retained in
-  // any way unless the range has also been pinned by the caller. Offsets provided will be in
-  // relation to the object being queried, even if pages are actually from a parent object where
-  // this is a slice.
-  // Ranges of length zero are considered invalid and will return ZX_ERR_INVALID_ARGS. The lookup_fn
-  // can terminate iteration early by returning ZX_ERR_STOP.
+  // Callback type for VmObjectPaged::Lookup().
   using LookupFunction =
       fit::inline_function<zx_status_t(uint64_t offset, paddr_t pa), 4 * sizeof(void*)>;
-  virtual zx_status_t Lookup(uint64_t offset, uint64_t len, LookupFunction lookup_fn) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
 
-  // Attempts to lookup the given range in the VMO. If it exists and is physically contiguous
-  // returns the paddr of the start of the range. The offset must be page aligned.
-  // Ranges of length zero are considered invalid and will return ZX_ERR_INVALID_ARGS.
-  // A null |paddr| may be passed to just check for contiguity.
-  virtual zx_status_t LookupContiguous(uint64_t offset, uint64_t len, paddr_t* out_paddr) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  // read/write operators against user space pointers only
-  //
-  // The number of bytes successfully processed is always returned, even upon error. This allows for
-  // callers to still pass on this bytes transferred if a particular error was expected.
-  //
-  // May block on user pager requests and must be called without locks held.
-  //
-  // Bytes are guaranteed to be transferred in order from low to high offset.
-  virtual ktl::pair<zx_status_t, size_t> ReadUser(user_out_ptr<char> ptr, uint64_t offset,
-                                                  size_t len, VmObjectReadWriteOptions options) {
-    return {ZX_ERR_NOT_SUPPORTED, 0};
-  }
-
-  // |OnWriteBytesTransferredCallback| is guaranteed to be called after bytes have been successfully
-  // transferred from the user source to the VMO and will be called before the VMO lock is dropped.
-  // As a result, operations performed within the callback should not take any other locks or be
-  // long-running.
+  // Callback type for VmObjectPaged::WriteUser().
   using OnWriteBytesTransferredCallback = fit::inline_function<void(uint64_t offset, size_t len)>;
-  virtual ktl::pair<zx_status_t, size_t> WriteUser(
-      user_in_ptr<const char> ptr, uint64_t offset, size_t len, VmObjectReadWriteOptions options,
-      const OnWriteBytesTransferredCallback& on_bytes_transferred) {
-    return {ZX_ERR_NOT_SUPPORTED, 0};
-  }
 
-  // Removes the pages from this vmo in the range [offset, offset + len) and returns
-  // them in pages.  This vmo must be a paged vmo with no parent, and it cannot have any
-  // pinned pages in the source range. |offset| and |len| must be page aligned.
-  virtual zx_status_t TakePages(uint64_t offset, uint64_t len, VmPageSpliceList* pages) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  // Supplies this vmo with pages for the range [offset, offset + len). If this vmo
-  // already has pages in the target range, the |options| field will dictate what happens:
-  // If options is SupplyOptions::TransferData, the pages in the target range will be overwritten,
-  // Otherwise, the corresponding pages in |pages| will be freed.
-  // |offset| and |len| must be page aligned.
-  virtual zx_status_t SupplyPages(uint64_t offset, uint64_t len, VmPageSpliceList* pages,
-                                  SupplyOptions options) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  // Indicates that page requests in the range [offset, offset + len) could not be fulfilled.
-  // |error_status| specifies the error encountered. |offset| and |len| must be page aligned.
-  virtual zx_status_t FailPageRequests(uint64_t offset, uint64_t len, zx_status_t error_status) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  // Dirties pages in the vmo in the range [offset, offset + len).
-  virtual zx_status_t DirtyPages(uint64_t offset, uint64_t len) { return ZX_ERR_NOT_SUPPORTED; }
-
+  // Callback type for VmObjectPaged::EnumerateDirtyRanges().
   using DirtyRangeEnumerateFunction = fit::inline_function<zx_status_t(
       uint64_t range_offset, uint64_t range_len, bool range_is_zero)>;
-  // Enumerates dirty ranges in the range [offset, offset + len) in ascending order, updating any
-  // relevant VMO internal state required to perform the enumeration, and calls |dirty_range_fn| on
-  // each dirty range (spanning [range_offset, range_offset + range_len) where |range_is_zero|
-  // indicates whether the range is all zeros). |dirty_range_fn| can return ZX_ERR_NEXT to continue
-  // with the enumeration, ZX_ERR_STOP to terminate the enumeration successfully, and any other
-  // error code to terminate the enumeration early with that error code.
-  virtual zx_status_t EnumerateDirtyRanges(uint64_t offset, uint64_t len,
-                                           DirtyRangeEnumerateFunction&& dirty_range_fn) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
 
-  // Query pager relevant VMO stats, e.g. whether the VMO has been modified. If |reset| is set to
-  // true, the queried stats are reset as well, potentially affecting the queried state returned by
-  // future calls to this function.
-  virtual zx_status_t QueryPagerVmoStats(bool reset, zx_pager_vmo_stats_t* stats) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  // Indicates start of writeback for the range [offset, offset + len). Any Dirty pages in the range
-  // are transitioned to AwaitingClean, in preparation for transition to Clean when the writeback is
-  // done (See VmCowPages::DirtyState for details of these states). |offset| and |len| must be page
-  // aligned. |is_zero_range| specifies whether the caller intends to write back the specified range
-  // as zeros.
-  virtual zx_status_t WritebackBegin(uint64_t offset, uint64_t len, bool is_zero_range) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  // Indicates end of writeback for the range [offset, offset + len). Any AwaitingClean pages in the
-  // range are transitioned to Clean (See VmCowPages::DirtyState for details of these states).
-  // |offset| and |len| must be page aligned.
-  virtual zx_status_t WritebackEnd(uint64_t offset, uint64_t len) { return ZX_ERR_NOT_SUPPORTED; }
-
+  // Hint type for VmObjectPaged::HintRange().
   enum EvictionHint {
     DontNeed,
     AlwaysNeed,
   };
-  // Hint how the specified range is intended to be used, so that the hint can be taken into
-  // consideration when reclaiming pages under memory pressure (if applicable).
-  // May block on user pager requests and must be called without locks held.
-  virtual zx_status_t HintRange(uint64_t offset, uint64_t len, EvictionHint hint) {
-    // Hinting trivially succeeds for unsupported VMO types.
-    return ZX_OK;
-  }
-
-  // Performs any page commits necessary for a VMO with high memory priority over the given range.
-  // This method is always safe to call as it will internally check the memory priority status and
-  // skip if necessary, so the caller does not need to worry about races with the VMO no longer
-  // being high priority.
-  // As this may need to acquire the lock even to check the memory priority, if the caller knows
-  // they have not caused this VMO to become high priority (i.e. they have not called
-  // ChangeHighPriorityCountLocked with a positive value), then calling this should be skipped for
-  // performance.
-  // This method has no return value as it is entirely best effort and no part of its operation is
-  // needed for correctness.
-  virtual void CommitHighPriorityPages(uint64_t offset, uint64_t len) TA_EXCL(lock()) {
-    // This does nothing by default.
-  }
-
-  // Provides the VMO with a user defined queryable byte aligned size. This provided size can then
-  // be referenced in other operations, but otherwise has no effect. The VMO will never read or act
-  // on this value unless instructed by user operations, and it is therefore the responsibility of
-  // the user to ensure any synchronization of the reported value with the operation being
-  // requested.
-  virtual void SetUserStreamSize(fbl::RefPtr<StreamSizeManager> ssm) = 0;
 
   // The associated VmObjectDispatcher will set an observer to notify user mode.
   void SetChildObserver(VmObjectChildObserver* child_observer);
@@ -404,7 +211,7 @@ class VmObject : public fbl::ContainableBaseClasses<
 
   // Returns the parent's user_id() if this VMO has a parent,
   // otherwise returns zero.
-  virtual uint64_t parent_user_id() const = 0;
+  uint64_t parent_user_id() const;
 
   // Sets the value returned by |user_id()|. May only be called once.
   void set_user_id(uint64_t user_id);
@@ -412,81 +219,27 @@ class VmObject : public fbl::ContainableBaseClasses<
   // Returns the maximum possible size of a VMO.
   static size_t max_size() { return MAX_SIZE; }
 
-  virtual void Dump(uint depth, bool verbose) = 0;
-
   // Returns the number of lookup steps that might be done by operations on this VMO. This would
   // typically be the depth of a parent chain and represent how many parents might need to be
   // traversed to find a page.
   // What this returns is imprecise and not well defined, and so is for debug / diagnostic usage
   // only.
-  virtual uint32_t DebugLookupDepth() const { return 0; }
+  uint32_t DebugLookupDepth() const;
 
-  // perform a cache maintenance operation against the vmo.
+  // Cache maintenance operation type for VmObjectPaged::CacheOp().
   enum class CacheOpType { Invalidate, Clean, CleanInvalidate, Sync };
-  virtual zx_status_t CacheOp(uint64_t offset, uint64_t len, CacheOpType type) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
 
   arch_mmu_flags_t GetMappingCachePolicyLocked() const TA_REQ(lock()) { return cache_policy_; }
   arch_mmu_flags_t GetMappingCachePolicy() const {
     Guard<CriticalMutex> guard{lock()};
     return GetMappingCachePolicyLocked();
   }
-  virtual zx_status_t SetMappingCachePolicy(arch_mmu_flags_t cache_policy) = 0;
-
-  // create a copy-on-write clone vmo at the page-aligned offset and length
-  // note: it's okay to start or extend past the size of the parent
-  virtual zx_status_t CreateClone(Resizability resizable, SnapshotType type, uint64_t offset,
-                                  uint64_t size, bool copy_name, fbl::RefPtr<VmObject>* child_vmo) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  virtual zx_status_t CreateChildSlice(uint64_t offset, uint64_t size, bool copy_name,
-                                       fbl::RefPtr<VmObject>* child_vmo) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  // TODO: use a zx::result return instead of multiple out parameters and be consistent with the
-  // other Create* methods.
-  virtual zx_status_t CreateChildReference(Resizability resizable, uint64_t offset, uint64_t size,
-                                           bool copy_name, bool* first_child,
-                                           fbl::RefPtr<VmObject>* child_vmo) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
 
   // Extend this enum when new child types are supported with zx_vmo_create_child().
   // All SNAPSHOT* types are reported as kCowClone, because they all implement CoW semantics, albeit
   // in different ways to provide different guarantees.
   enum ChildType { kNotChild, kCowClone, kSlice, kReference };
-  virtual ChildType child_type() const = 0;
-
-  virtual uint64_t HeapAllocationBytes() const { return 0; }
-
-  // Number of times pages have been evicted over the lifetime of this VMO. Evicted counts for any
-  // decommit style event such as user pager eviction or zero page merging. One eviction event
-  // could count for multiple pages being evicted, if those pages were evicted as a group.
-  virtual uint64_t ReclamationEventCount() const { return 0; }
-
-  // Get a pointer to the page structure and/or physical address at the specified offset.
-  // valid flags are VMM_PF_FLAG_*.
-  //
-  // |page_request| must be non-null if any flags in VMM_PF_FLAG_FAULT_MASK are set, unless
-  // the caller knows that the vm object is not paged.
-  //
-  // Returns ZX_ERR_SHOULD_WAIT if the caller should try again after waiting on the
-  // PageRequest.
-  //
-  // Returns ZX_ERR_NEXT if |page_request| supports batching and the current request
-  // can be batched. The caller should continue to make successive GetPage requests
-  // until this returns ZX_ERR_SHOULD_WAIT. If the caller runs out of requests, it
-  // should finalize the request with PageSource::FinalizeRequest.
-  virtual zx_status_t GetPage(uint64_t offset, uint pf_flags, MultiPageRequest* page_request,
-                              vm_page_t** page, paddr_t* pa) = 0;
-
-  // Helper variant of GetPage that will retry the operation after waiting on a PageRequest if
-  // required.
-  // Must not be called with any locks held.
-  zx_status_t GetPageBlocking(uint64_t offset, uint pf_flags, vm_page_t** page, paddr_t* pa);
+  ChildType child_type() const;
 
   // Attempt to add a new mapping to the mapping list of this object. Can fail with
   // ZX_ERR_OUT_OF_MEMORY.
@@ -558,13 +311,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   // If this VMO has any mappings, return the maximal range spanning all the mappings.
   ktl::optional<ktl::pair<uint64_t, uint64_t>> GetMaximalMappedRange() const;
 
-  // Detaches the underlying page source, if present. Can be called multiple times.
-  virtual void DetachSource() {}
-
-  // If this VMO has a backing page source, and that page source has a koid, then it is returned.
-  // Otherwise returns a nullopt.
-  virtual ktl::optional<zx_koid_t> GetPageSourceKoid() const { return ktl::nullopt; }
-
   // Different operations that RangeChangeUpdate* can perform against any VmMappings that are found.
   enum class RangeChangeOp {
     Unmap,
@@ -604,14 +350,26 @@ class VmObject : public fbl::ContainableBaseClasses<
       btree::BTree<MappingKey, VmMapping*, VmMappingObserver, btree::GlobalSlabAllocator,
                    btree::DefaultTypeTraits<VmMapping*>, 512>;
 
- protected:
+ private:
+  // Only constructed as the private base subobject of a VmObjectPaged (with kPaged set) or a
+  // VmObjectPhysical (with kPaged clear); see the invariant above.
   explicit VmObject(uint32_t options);
 
-  // private destructor, only called from refptr
-  virtual ~VmObject();
-  friend fbl::RefPtr<VmObject>;
+  // Private destructor; runs as the base subobject destructor of the derived subtype, whose
+  // deletion is driven by `fbl_recycle()`.
+  ~VmObject();
+  // Deletes the enclosing VmObjectPaged or VmObjectPhysical. This must stay equivalent to
+  // `cpp_vm_object_paged_free` and `cpp_vm_object_physical_free` (and to the plain `delete` done by
+  // `fbl::RefPtr<VmObjectPaged>` / `fbl::RefPtr<VmObjectPhysical>`), which destroy the concrete
+  // type directly. Kept out of line so that the (cold) last-reference path does not bloat every
+  // RefPtr<VmObject> release site, in C++ or (via cross-language LTO) in Rust.
+  [[gnu::noinline]] void fbl_recycle();
+  friend class fbl::Recyclable<VmObject>;
   friend void ::cpp_vm_object_free(VmObject*);
+  friend void ::cpp_vm_object_assert_canary(const VmObject*);
   friend class VmDeferredDeleter;
+  friend class VmObjectPaged;
+  friend class VmObjectPhysical;
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmObject);
 
@@ -627,7 +385,8 @@ class VmObject : public fbl::ContainableBaseClasses<
   // magic value
   fbl::Canary<fbl::magic("VMO_")> canary_;
 
-  // Options is extensible by any derived classes. VmObject only defines one bit:
+  // Options is extended by the embedding subtypes (see `VmObjectPaged::k*`). VmObject only defines
+  // one bit:
   static constexpr uint32_t kPaged = (1u << 0);
   const uint32_t options_;
 
@@ -666,7 +425,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   static_assert(MAX_SIZE <= RoundDownPageSize(UINT64_MAX) - kPageSize);
   static_assert(MAX_SIZE % kPageSize == 0);
 
- private:
   // Usage of this lock happens on VmObject creation/deletion in situations where we are also either
   // manipulating the heap and/or the AllVmosList lock. As such this lock does not end up receiving
   // any contention, due to both being an infrequent operation and already effectively serialized by
@@ -685,6 +443,8 @@ class VmObject : public fbl::ContainableBaseClasses<
   static GlobalList all_vmos_ TA_GUARDED(AllVmosLock::Get());
 };
 
+static_assert(!ktl::is_polymorphic_v<VmObject>, "VmObject must not have a vtable");
+
 namespace internal {
 template <typename T>
 struct VmObjectTypeTag;
@@ -700,16 +460,24 @@ struct VmObjectTypeTag<VmObjectPhysical> {
 
 template <typename T>
 fbl::RefPtr<T> DownCastVmObject(fbl::RefPtr<VmObject> vmo) {
-  if (likely(internal::VmObjectTypeTag<T>::PAGED == vmo->is_paged())) {
-    return fbl::RefPtr<T>::Downcast(ktl::move(vmo));
+  if (vmo && likely(internal::VmObjectTypeTag<T>::PAGED == vmo->is_paged())) {
+    return fbl::ImportFromRawPtr(T::FromVmObject(fbl::ExportToRawPtr(&vmo)));
   }
   return nullptr;
 }
 
 template <typename T>
 inline T* DownCastVmObject(VmObject* vmo) {
-  if (likely(internal::VmObjectTypeTag<T>::PAGED == vmo->is_paged())) {
-    return static_cast<T*>(vmo);
+  if (vmo && likely(internal::VmObjectTypeTag<T>::PAGED == vmo->is_paged())) {
+    return T::FromVmObject(vmo);
+  }
+  return nullptr;
+}
+
+template <typename T>
+inline const T* DownCastVmObject(const VmObject* vmo) {
+  if (vmo && likely(internal::VmObjectTypeTag<T>::PAGED == vmo->is_paged())) {
+    return T::FromVmObject(vmo);
   }
   return nullptr;
 }

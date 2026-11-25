@@ -53,7 +53,10 @@ mod aspace_rs {
         VmAspaceLockClass, VmAspaceMutex, VmAspaceRegionLockClass, VmUsage, vmm_flag,
     };
     use crate::vm::vm_mapping::VmMapping;
-    use crate::vm::vm_object::{Resizability, SnapshotType, VmObject, VmObjectReadWriteOptions};
+    use crate::vm::vm_object::{
+        Resizability, SnapshotType, VmObject, VmObjectInterface, VmObjectInterfaceExt,
+        VmObjectReadWriteOptions,
+    };
     use crate::vm::vm_object_paged::VmObjectPaged;
     use crate::vm::{pmm, vmm};
     use crate::vm_unittests::test_helper::{
@@ -1692,7 +1695,7 @@ mod aspace_rs {
         ));
 
         expect_true!(vmo.get_attributed_memory() == AttributionCounts::default());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         // Map the left half of the VMO.
         expect_eq!(aspace.is_user(), true);
@@ -1709,7 +1712,7 @@ mod aspace_rs {
         .mapping;
 
         expect_true!(vmo.get_attributed_memory() == AttributionCounts::default());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
         expect_true!(mapping.get_attributed_memory() == AttributionCounts::default());
 
         // Commit pages a little into the mapping, and past it.
@@ -1726,7 +1729,7 @@ mod aspace_rs {
         let status = vmo.decommit_range(4 * PAGE_SIZE, 8 * PAGE_SIZE);
         assert_ok!(status);
         expect_true!(vmo.get_attributed_memory() == AttributionCounts::default());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
         expect_true!(mapping.get_attributed_memory() == AttributionCounts::default());
 
         // Commit some pages in the VMO again.
@@ -1735,7 +1738,7 @@ mod aspace_rs {
         expect_true!(
             vmo.get_attributed_memory() == make_private_attribution_counts(10 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 10 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 10 * PAGE_SIZE));
         expect_true!(
             mapping.get_attributed_memory() == make_private_attribution_counts(8 * PAGE_SIZE, 0)
         );
@@ -1746,7 +1749,7 @@ mod aspace_rs {
         expect_true!(
             vmo.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 2 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
         expect_true!(mapping.get_attributed_memory() == AttributionCounts::default());
 
         // Destroy the mapping.
@@ -1755,7 +1758,7 @@ mod aspace_rs {
         expect_true!(
             vmo.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 2 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
         expect_true!(AttributionCounts::default() == mapping.get_attributed_memory());
 
         // Free the test address space.
@@ -1783,7 +1786,7 @@ mod aspace_rs {
         ));
 
         expect_true!(vmo.get_attributed_memory() == AttributionCounts::default());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         // Map the left half of the VMO.
         expect_eq!(aspace.is_user(), true);
@@ -1800,7 +1803,7 @@ mod aspace_rs {
         .mapping;
 
         expect_true!(vmo.get_attributed_memory() == AttributionCounts::default());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
         expect_true!(mapping.get_attributed_memory() == AttributionCounts::default());
 
         // Commit pages in the vmo via the mapping.
@@ -1809,7 +1812,7 @@ mod aspace_rs {
         expect_true!(
             vmo.get_attributed_memory() == make_private_attribution_counts(8 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 8 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 8 * PAGE_SIZE));
         expect_true!(
             mapping.get_attributed_memory() == make_private_attribution_counts(8 * PAGE_SIZE, 0)
         );
@@ -1830,7 +1833,7 @@ mod aspace_rs {
         expect_true!(
             vmo.get_attributed_memory() == make_private_attribution_counts(8 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 8 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 8 * PAGE_SIZE));
         expect_true!(
             mapping.get_attributed_memory() == make_private_attribution_counts(7 * PAGE_SIZE, 0)
         );
@@ -1848,7 +1851,7 @@ mod aspace_rs {
         expect_true!(
             vmo.get_attributed_memory() == make_private_attribution_counts(8 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 8 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 8 * PAGE_SIZE));
         expect_true!(
             mapping.get_attributed_memory() == make_private_attribution_counts(4 * PAGE_SIZE, 0)
         );
@@ -1865,7 +1868,7 @@ mod aspace_rs {
         expect_true!(
             vmo.get_attributed_memory() == make_private_attribution_counts(8 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 8 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 8 * PAGE_SIZE));
         expect_true!(
             mapping.get_attributed_memory() == make_private_attribution_counts(3 * PAGE_SIZE, 0)
         );
@@ -1897,7 +1900,7 @@ mod aspace_rs {
         ));
 
         expect_true!(vmo.get_attributed_memory() == AttributionCounts::default());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         // Create some contiguous mappings, marked unmergeable (default behavior) to begin with.
         #[derive(Default)]
@@ -1921,7 +1924,7 @@ mod aspace_rs {
             ));
             mapping_entry.ref_ = Some(mapping_result.mapping);
             expect_true!(vmo.get_attributed_memory() == AttributionCounts::default());
-            expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
             expect_true!(
                 unwrap_some!(mapping_entry.ref_.as_ref()).get_attributed_memory()
                     == mapping_entry.expected_attribution_counts

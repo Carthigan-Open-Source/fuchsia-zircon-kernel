@@ -9,7 +9,7 @@ use crate::object::{HandleValue, JobDispatcher, ProcessDispatcher, ThreadDispatc
 use crate::user_copy::{UserInPtr, UserOutPtr};
 use crate::userabi::VDso;
 use crate::vm::vm_mapping::VmMapping;
-use crate::vm::vm_object::VmObjectReadWriteOptions;
+use crate::vm::vm_object::{VmObjectInterfaceExt, VmObjectReadWriteOptions};
 use boot_options::BootOptions;
 use core::mem::MaybeUninit;
 use debug::ltracef;

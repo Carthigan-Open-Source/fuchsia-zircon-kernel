@@ -23,7 +23,7 @@ use crate::vm::scanner::AutoVmScannerDisable;
 use crate::vm::vm_address_region::{self, VmAddressRegion};
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_mapping::VmMapping;
-use crate::vm::vm_object::VmObject;
+use crate::vm::vm_object::{VmObject, VmObjectInterface};
 use crate::vm::vm_object_paged::VmObjectPaged;
 use page::{is_aligned, round_up};
 

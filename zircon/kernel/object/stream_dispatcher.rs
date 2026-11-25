@@ -18,6 +18,7 @@ use zx_types::{
 
 use crate::user_copy::{UserInIovec, UserOutIovec};
 use crate::vm::stream_size_manager::{Operation as StreamSizeManagerOperation, StreamSizeManager};
+use crate::vm::vm_object::{VmObject, VmObjectInterface};
 use crate::vm::vm_object_paged::VmObjectPaged;
 
 use object_constants_rs as object_constants;
@@ -163,7 +164,7 @@ impl StreamDispatcher {
             rights |= ZX_RIGHT_WRITE;
         }
         let ssm = vmo_dispatcher.stream_size_manager()?;
-        let vmo = crate::vm::vm_object::VmObject::downcast_paged(vmo_dispatcher.vmo().clone())
+        let vmo = VmObject::downcast_paged(vmo_dispatcher.vmo().clone())
             .expect("stream VMO must be paged");
         // SAFETY: `vmo` and `ssm` transfer ownership of one RefPtr count to C++, and
         // `cpp_stream_dispatcher_create` initializes `handle` on success.

@@ -34,7 +34,10 @@ mod vmo_rs {
     use crate::vm::vm_cow_pages::{
         DeferredOps, EvictionAction, RangeChangeOp, VmCowPages, VmCowRange, VmCowReclaimFailure,
     };
-    use crate::vm::vm_object::{EvictionHint, Resizability, SnapshotType, SupplyOptions, VmObject};
+    use crate::vm::vm_object::{
+        EvictionHint, Resizability, SnapshotType, SupplyOptions, VmObject, VmObjectInterface,
+        VmObjectInterfaceExt,
+    };
     use crate::vm::vm_object_paged::VmObjectPaged;
     use crate::vm::vm_object_physical::VmObjectPhysical;
     use crate::vm::vm_page_list::VmPageSpliceList;
@@ -230,9 +233,9 @@ mod vmo_rs {
         // committing vm object
         expect_ok!(ret);
         expect_true!(make_private_attribution_counts(alloc_size, 0) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, alloc_size));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), alloc_size));
         // SAFETY: Pages remain attached to `vmo` during assertion.
-        expect_true!(unsafe { pages_in_any_anonymous_queue(&vmo, 0, alloc_size) });
+        expect_true!(unsafe { pages_in_any_anonymous_queue(vmo.vmo(), 0, alloc_size) });
     }
 
     /// Checks that VMOs must be page aligned sizes.
@@ -266,7 +269,7 @@ mod vmo_rs {
         let ret = vmo.commit_range(0, alloc_size);
         expect_ok!(ret, "committing vm object\n");
         expect_true!(make_private_attribution_counts(alloc_size, 0) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, alloc_size));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), alloc_size));
 
         expect_true!(
             AttributionCounts::zero() == vmo_reference.get_attributed_memory(),
@@ -289,7 +292,7 @@ mod vmo_rs {
 
         // vmobject creation
         let vmo = unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE));
-        let cache_policy = vmo.get_mapping_cache_policy();
+        let cache_policy = vmo.vmo().get_mapping_cache_policy();
         // check initial cache policy
         expect_eq!(ARCH_MMU_FLAG_UNCACHED, cache_policy);
         // check contiguous
@@ -357,7 +360,7 @@ mod vmo_rs {
         // Contiguous VMOs are not pinned, but they are notionally wired as they will not be
         // automatically manipulated by the kernel.
         // SAFETY: Test owns `vmo` and pages remain attached during check.
-        expect_true!(unsafe { pages_in_wired_queue(&vmo, 0, alloc_size) });
+        expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), 0, alloc_size) });
 
         let mut last_pa = PAddr(0);
         let lookup_func = |offset, pa: PAddr, last_pa: &mut PAddr| {
@@ -416,7 +419,7 @@ mod vmo_rs {
             // pinning range
             expect_ok!(vmo.commit_range_pinned(PAGE_SIZE, 3 * PAGE_SIZE, false));
             // SAFETY: Test owns vmo and pages remain attached during check.
-            expect_true!(unsafe { pages_in_wired_queue(&vmo, PAGE_SIZE, 3 * PAGE_SIZE) });
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), PAGE_SIZE, 3 * PAGE_SIZE) });
 
             // decommitting pinned range
             expect_eq!(
@@ -436,7 +439,9 @@ mod vmo_rs {
 
             vmo.unpin(PAGE_SIZE, 3 * PAGE_SIZE);
             // SAFETY: Test owns vmo and pages remain attached during check.
-            expect_true!(unsafe { pages_in_any_anonymous_queue(&vmo, PAGE_SIZE, 3 * PAGE_SIZE) });
+            expect_true!(unsafe {
+                pages_in_any_anonymous_queue(vmo.vmo(), PAGE_SIZE, 3 * PAGE_SIZE)
+            });
 
             // decommitting unpinned range
             expect_ok!(vmo.decommit_range(PAGE_SIZE, 3 * PAGE_SIZE));
@@ -444,7 +449,7 @@ mod vmo_rs {
             // pinning range after decommit
             expect_ok!(vmo.commit_range_pinned(PAGE_SIZE, 3 * PAGE_SIZE, false));
             // SAFETY: Test owns vmo and pages remain attached during check.
-            expect_true!(unsafe { pages_in_wired_queue(&vmo, PAGE_SIZE, 3 * PAGE_SIZE) });
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), PAGE_SIZE, 3 * PAGE_SIZE) });
 
             // resizing pinned range
             expect_eq!(Status::result_into_raw(vmo.resize(0)), Status::BAD_STATE.into_raw());
@@ -482,7 +487,7 @@ mod vmo_rs {
             // pinning range
             expect_ok!(vmo.commit_range_pinned(PAGE_SIZE, 3 * PAGE_SIZE, false));
             // SAFETY: Test owns vmo and pages remain attached during check.
-            expect_true!(unsafe { pages_in_wired_queue(&vmo, PAGE_SIZE, 3 * PAGE_SIZE) });
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), PAGE_SIZE, 3 * PAGE_SIZE) });
 
             // decommitting pinned range
             let status = vmo.decommit_range(PAGE_SIZE, 3 * PAGE_SIZE);
@@ -506,7 +511,7 @@ mod vmo_rs {
 
             vmo.unpin(PAGE_SIZE, 3 * PAGE_SIZE);
             // SAFETY: Test owns vmo and pages remain attached during check.
-            expect_true!(unsafe { pages_in_wired_queue(&vmo, PAGE_SIZE, 3 * PAGE_SIZE) });
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), PAGE_SIZE, 3 * PAGE_SIZE) });
 
             // decommitting unpinned range
             let status = vmo.decommit_range(PAGE_SIZE, 3 * PAGE_SIZE);
@@ -519,7 +524,7 @@ mod vmo_rs {
             // pinning range after decommit
             expect_ok!(vmo.commit_range_pinned(PAGE_SIZE, 3 * PAGE_SIZE, false));
             // SAFETY: Test owns vmo and pages remain attached during check.
-            expect_true!(unsafe { pages_in_wired_queue(&vmo, PAGE_SIZE, 3 * PAGE_SIZE) });
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), PAGE_SIZE, 3 * PAGE_SIZE) });
 
             vmo.unpin(PAGE_SIZE, 3 * PAGE_SIZE);
         }
@@ -541,11 +546,11 @@ mod vmo_rs {
             // pinning whole range
             expect_ok!(vmo.commit_range_pinned(0, alloc_size, false));
             // SAFETY: Test owns vmo and pages remain attached during check.
-            expect_true!(unsafe { pages_in_wired_queue(&vmo, 0, alloc_size) });
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), 0, alloc_size) });
             // pinning subrange
             expect_ok!(vmo.commit_range_pinned(PAGE_SIZE, 4 * PAGE_SIZE, false));
             // SAFETY: Test owns vmo and pages remain attached during check.
-            expect_true!(unsafe { pages_in_wired_queue(&vmo, 0, alloc_size) });
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), 0, alloc_size) });
 
             for _ in 1..crate::vm::page::object::MAX_PIN_COUNT {
                 // pinning first page max times
@@ -559,10 +564,10 @@ mod vmo_rs {
 
             vmo.unpin(0, alloc_size);
             // SAFETY: Test owns vmo and pages remain attached during check.
-            expect_true!(unsafe { pages_in_wired_queue(&vmo, PAGE_SIZE, 4 * PAGE_SIZE) });
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), PAGE_SIZE, 4 * PAGE_SIZE) });
             // SAFETY: Test owns vmo and pages remain attached during check.
             expect_true!(unsafe {
-                pages_in_any_anonymous_queue(&vmo, 5 * PAGE_SIZE, alloc_size - 5 * PAGE_SIZE)
+                pages_in_any_anonymous_queue(vmo.vmo(), 5 * PAGE_SIZE, alloc_size - 5 * PAGE_SIZE)
             });
             // decommitting pinned range
             expect_eq!(
@@ -606,11 +611,11 @@ mod vmo_rs {
             // pinning whole range
             expect_ok!(vmo.commit_range_pinned(0, alloc_size, false));
             // SAFETY: Test owns vmo and pages remain attached during check.
-            expect_true!(unsafe { pages_in_wired_queue(&vmo, 0, alloc_size) });
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), 0, alloc_size) });
             // pinning subrange
             expect_ok!(vmo.commit_range_pinned(PAGE_SIZE, 4 * PAGE_SIZE, false));
             // SAFETY: Test owns vmo and pages remain attached during check.
-            expect_true!(unsafe { pages_in_wired_queue(&vmo, 0, alloc_size) });
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), 0, alloc_size) });
 
             for _ in 1..crate::vm::page::object::MAX_PIN_COUNT {
                 // pinning first page max times
@@ -624,10 +629,10 @@ mod vmo_rs {
 
             vmo.unpin(0, alloc_size);
             // SAFETY: Test owns vmo and pages remain attached during check.
-            expect_true!(unsafe { pages_in_wired_queue(&vmo, PAGE_SIZE, 4 * PAGE_SIZE) });
+            expect_true!(unsafe { pages_in_wired_queue(vmo.vmo(), PAGE_SIZE, 4 * PAGE_SIZE) });
             // SAFETY: Test owns vmo and pages remain attached during check.
             expect_true!(unsafe {
-                pages_in_wired_queue(&vmo, 5 * PAGE_SIZE, alloc_size - 5 * PAGE_SIZE)
+                pages_in_wired_queue(vmo.vmo(), 5 * PAGE_SIZE, alloc_size - 5 * PAGE_SIZE)
             });
 
             let status = vmo.decommit_range(PAGE_SIZE, 4 * PAGE_SIZE);
@@ -1002,11 +1007,11 @@ mod vmo_rs {
         {
             let vmo =
                 unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE), "vmobject creation\n");
-            let mut cache_policy_get = vmo.get_mapping_cache_policy();
+            let mut cache_policy_get = vmo.vmo().get_mapping_cache_policy();
             expect_ne!(cache_policy, cache_policy_get, "check initial cache policy");
             // SAFETY: `vmo` has no future mappings.
             expect_ok!(unsafe { vmo.set_mapping_cache_policy(cache_policy) }, "try set");
-            cache_policy_get = vmo.get_mapping_cache_policy();
+            cache_policy_get = vmo.vmo().get_mapping_cache_policy();
             expect_eq!(cache_policy, cache_policy_get, "compare flags");
         }
 
@@ -1150,7 +1155,7 @@ mod vmo_rs {
             "committing vm object\n"
         );
         expect_true!(
-            verify_continuous_attribution_bytes(&vmo, PAGE_SIZE),
+            verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE),
             "committing vm object\n"
         );
 
@@ -1184,7 +1189,7 @@ mod vmo_rs {
             "committing vm object\n"
         );
         expect_true!(
-            verify_continuous_attribution_bytes(&vmo, alloc_size),
+            verify_continuous_attribution_bytes(vmo.vmo(), alloc_size),
             "committing vm object\n"
         );
 
@@ -1242,7 +1247,7 @@ mod vmo_rs {
         // vmobject creation
         let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, alloc_size));
 
-        vmo.set_user_id(ZX_KOID_KERNEL);
+        vmo.vmo().set_user_id(ZX_KOID_KERNEL);
 
         // Commit the whole original VMO and the first and last page of the clone.
         // vmobject creation
@@ -1437,10 +1442,10 @@ mod vmo_rs {
 
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 4 * PAGE_SIZE));
         // Fake user id to keep the cloning code happy.
-        vmo.set_user_id(0xff);
+        vmo.vmo().set_user_id(0xff);
 
         expect_true!(vmo.get_attributed_memory() == AttributionCounts::zero());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         // Commit the first two pages.
         let status = vmo.commit_range(0, 2 * PAGE_SIZE);
@@ -1448,7 +1453,7 @@ mod vmo_rs {
         expect_true!(
             vmo.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 2 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
 
         // Create a clone that sees the second and third pages.
         let clone = unwrap_ok!(vmo.create_clone(
@@ -1470,7 +1475,7 @@ mod vmo_rs {
                     ..AttributionCounts::zero()
                 }
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 2 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
 
         expect_true!(
             clone.get_attributed_memory()
@@ -1491,7 +1496,7 @@ mod vmo_rs {
         expect_true!(
             clone.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 2 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
         expect_true!(verify_continuous_attribution_bytes(&clone, 2 * PAGE_SIZE));
 
         // Commit the last page in the original vmo.
@@ -1500,7 +1505,7 @@ mod vmo_rs {
         expect_true!(
             vmo.get_attributed_memory() == make_private_attribution_counts(3 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 3 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 3 * PAGE_SIZE));
 
         // Create a slice that sees all four pages of the original vmo.
         let slice = unwrap_ok!(vmo.create_child_slice(0, 4 * PAGE_SIZE, true));
@@ -1512,7 +1517,7 @@ mod vmo_rs {
         expect_true!(
             clone.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 3 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 3 * PAGE_SIZE));
         expect_true!(verify_continuous_attribution_bytes(&clone, 2 * PAGE_SIZE));
         expect_true!(slice.get_attributed_memory() == AttributionCounts::zero());
 
@@ -1522,7 +1527,7 @@ mod vmo_rs {
         expect_true!(
             vmo.get_attributed_memory() == make_private_attribution_counts(3 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 3 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 3 * PAGE_SIZE));
 
         // Committing the remaining 3 pages in the slice will commit pages in the original vmo.
         let status = slice.commit_range(0, 4 * PAGE_SIZE);
@@ -1533,7 +1538,7 @@ mod vmo_rs {
         expect_true!(
             clone.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 4 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 4 * PAGE_SIZE));
         expect_true!(verify_continuous_attribution_bytes(&clone, 2 * PAGE_SIZE));
         expect_true!(slice.get_attributed_memory() == AttributionCounts::zero());
 
@@ -1541,14 +1546,14 @@ mod vmo_rs {
         expect_true!(
             vmo.get_attributed_memory() == make_private_attribution_counts(4 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 4 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 4 * PAGE_SIZE));
         expect_true!(slice.get_attributed_memory() == AttributionCounts::zero());
 
         drop(slice);
         expect_true!(
             vmo.get_attributed_memory() == make_private_attribution_counts(4 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 4 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 4 * PAGE_SIZE));
     }
 
     /// Tests memory attribution under various operations.
@@ -1573,37 +1578,37 @@ mod vmo_rs {
             let mut expected_attribution_counts = AttributionCounts::zero();
             expected_attribution_counts.uncompressed_bytes = 0;
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
-            expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
             let status = vmo.commit_range(0, 4 * PAGE_SIZE);
             assert_ok!(status);
             expected_attribution_counts = make_private_attribution_counts(4 * PAGE_SIZE, 0);
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
-            expect_true!(verify_continuous_attribution_bytes(&vmo, 4 * PAGE_SIZE));
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 4 * PAGE_SIZE));
 
             // Committing the same range again will be a no-op.
             let status = vmo.commit_range(0, 4 * PAGE_SIZE);
             assert_ok!(status);
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
-            expect_true!(verify_continuous_attribution_bytes(&vmo, 4 * PAGE_SIZE));
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 4 * PAGE_SIZE));
 
             let status = vmo.decommit_range(0, 4 * PAGE_SIZE);
             assert_ok!(status);
             expected_attribution_counts = make_private_attribution_counts(0, 0);
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
-            expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
             let status = vmo.commit_range(0, 4 * PAGE_SIZE);
             assert_ok!(status);
             expected_attribution_counts = make_private_attribution_counts(4 * PAGE_SIZE, 0);
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
-            expect_true!(verify_continuous_attribution_bytes(&vmo, 4 * PAGE_SIZE));
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 4 * PAGE_SIZE));
 
             let status = vmo.decommit_range(0, 4 * PAGE_SIZE);
             assert_ok!(status);
             expected_attribution_counts = make_private_attribution_counts(0, 0);
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
-            expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
             let mut buf = Vector::<MaybeUninit<u8>>::new();
             assert_true!(buf.resize_with(2 * PAGE_SIZE_USIZE, MaybeUninit::uninit).is_ok());
@@ -1613,34 +1618,34 @@ mod vmo_rs {
             // Since these are zero pages being read, this won't commit any pages in
             // the vmo.
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
-            expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
             // Write the first two pages, committing them.
             let status = vmo.write(0, data);
             assert_ok!(status);
             expected_attribution_counts = make_private_attribution_counts(2 * PAGE_SIZE, 0);
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
-            expect_true!(verify_continuous_attribution_bytes(&vmo, 2 * PAGE_SIZE));
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
 
             // Write the last two pages, committing them.
             let status = vmo.write(2 * PAGE_SIZE, data);
             assert_ok!(status);
             expected_attribution_counts = make_private_attribution_counts(4 * PAGE_SIZE, 0);
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
-            expect_true!(verify_continuous_attribution_bytes(&vmo, 4 * PAGE_SIZE));
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 4 * PAGE_SIZE));
 
             let status = vmo.resize(2 * PAGE_SIZE);
             assert_ok!(status);
             expected_attribution_counts = make_private_attribution_counts(2 * PAGE_SIZE, 0);
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
-            expect_true!(verify_continuous_attribution_bytes(&vmo, 2 * PAGE_SIZE));
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
 
             // Zero'ing the range will decommit pages.
             let status = vmo.zero_range(0, 2 * PAGE_SIZE);
             assert_ok!(status);
             expected_attribution_counts = make_private_attribution_counts(0, 0);
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
-            expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
         }
     }
 
@@ -1663,7 +1668,7 @@ mod vmo_rs {
             let mut expected_attribution_counts = make_private_attribution_counts(4 * PAGE_SIZE, 0);
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
             expect_true!(verify_continuous_attribution_bytes(
-                &vmo,
+                vmo.vmo(),
                 expected_attribution_counts.total_bytes() as u64
             ));
 
@@ -1671,7 +1676,7 @@ mod vmo_rs {
             assert_ok!(status);
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
             expect_true!(verify_continuous_attribution_bytes(
-                &vmo,
+                vmo.vmo(),
                 expected_attribution_counts.total_bytes() as u64
             ));
 
@@ -1680,7 +1685,7 @@ mod vmo_rs {
             assert_ok!(status);
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
             expect_true!(verify_continuous_attribution_bytes(
-                &vmo,
+                vmo.vmo(),
                 expected_attribution_counts.total_bytes() as u64
             ));
 
@@ -1698,7 +1703,7 @@ mod vmo_rs {
             }
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
             expect_true!(verify_continuous_attribution_bytes(
-                &vmo,
+                vmo.vmo(),
                 expected_attribution_counts.total_bytes() as u64
             ));
 
@@ -1715,7 +1720,7 @@ mod vmo_rs {
             }
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
             expect_true!(verify_continuous_attribution_bytes(
-                &vmo,
+                vmo.vmo(),
                 expected_attribution_counts.total_bytes() as u64
             ));
 
@@ -1734,7 +1739,7 @@ mod vmo_rs {
             }
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
             expect_true!(verify_continuous_attribution_bytes(
-                &vmo,
+                vmo.vmo(),
                 expected_attribution_counts.total_bytes() as u64
             ));
 
@@ -1755,7 +1760,7 @@ mod vmo_rs {
             }
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
             expect_true!(verify_continuous_attribution_bytes(
-                &vmo,
+                vmo.vmo(),
                 expected_attribution_counts.total_bytes() as u64
             ));
 
@@ -1773,7 +1778,7 @@ mod vmo_rs {
             }
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
             expect_true!(verify_continuous_attribution_bytes(
-                &vmo,
+                vmo.vmo(),
                 expected_attribution_counts.total_bytes() as u64
             ));
 
@@ -1784,7 +1789,7 @@ mod vmo_rs {
             // Zeroing doesn't decommit pages of contiguous VMOs (nor does it commit pages).
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
             expect_true!(verify_continuous_attribution_bytes(
-                &vmo,
+                vmo.vmo(),
                 expected_attribution_counts.total_bytes() as u64
             ));
 
@@ -1802,7 +1807,7 @@ mod vmo_rs {
             }
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
             expect_true!(verify_continuous_attribution_bytes(
-                &vmo,
+                vmo.vmo(),
                 expected_attribution_counts.total_bytes() as u64
             ));
 
@@ -1814,7 +1819,7 @@ mod vmo_rs {
             // The attribution counts should remain unchanged.
             expect_true!(vmo.get_attributed_memory() == expected_attribution_counts);
             expect_true!(verify_continuous_attribution_bytes(
-                &vmo,
+                vmo.vmo(),
                 expected_attribution_counts.total_bytes() as u64
             ));
         }
@@ -1833,10 +1838,10 @@ mod vmo_rs {
             NUM_PAGES, /*trap_dirty=*/ false, /*resizable=*/ false
         ));
         // Fake user id to keep the cloning code happy.
-        vmo.set_user_id(0xff);
+        vmo.vmo().set_user_id(0xff);
 
         expect_true!(vmo.get_attributed_memory() == AttributionCounts::zero());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         // Create an aux VMO to transfer pages into the pager-backed vmo.
         let aux_vmo = unwrap_ok!(VmObjectPaged::create(
@@ -1846,14 +1851,14 @@ mod vmo_rs {
         ));
 
         expect_true!(aux_vmo.get_attributed_memory() == AttributionCounts::zero());
-        expect_true!(verify_continuous_attribution_bytes(&aux_vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(aux_vmo.vmo(), 0));
 
         let status = aux_vmo.commit_range(0, alloc_size);
         assert_ok!(status);
         expect_true!(
             aux_vmo.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&aux_vmo, 2 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(aux_vmo.vmo(), 2 * PAGE_SIZE));
 
         stack_pin_init!(let page_list = VmPageSpliceList::new());
         let status = aux_vmo.take_pages(0, PAGE_SIZE, page_list.as_mut());
@@ -1861,18 +1866,18 @@ mod vmo_rs {
         expect_true!(
             aux_vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&aux_vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(aux_vmo.vmo(), PAGE_SIZE));
         expect_true!(vmo.get_attributed_memory() == AttributionCounts::zero());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         let status = vmo.supply_pages(0, PAGE_SIZE, page_list.as_mut(), SupplyOptions::PagerSupply);
         assert_ok!(status);
         expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0));
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
         expect_true!(
             aux_vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&aux_vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(aux_vmo.vmo(), PAGE_SIZE));
 
         drop(aux_vmo);
 
@@ -1887,14 +1892,14 @@ mod vmo_rs {
         clone.set_user_id(0xfc);
 
         expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0));
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
         expect_true!(clone.get_attributed_memory() == AttributionCounts::zero());
         expect_true!(verify_continuous_attribution_bytes(&clone, 0));
 
         let status = clone.commit_range(0, PAGE_SIZE);
         assert_ok!(status);
         expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0));
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
         expect_true!(
             clone.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0)
         );
@@ -1902,7 +1907,7 @@ mod vmo_rs {
 
         drop(clone);
         expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0));
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
     }
 
     /// Tests that memory attribution behaves as expected when zero pages are deduped.
@@ -1915,13 +1920,13 @@ mod vmo_rs {
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
 
         expect_true!(vmo.get_attributed_memory() == AttributionCounts::zero());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         assert_ok!(vmo.commit_range(0, 2 * PAGE_SIZE));
         expect_true!(
             vmo.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 2 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
 
         let (page, _pa) = unwrap_ok!(vmo.get_page_blocking(0, 0));
 
@@ -1929,20 +1934,20 @@ mod vmo_rs {
         let cow = vmo.debug_get_cow_pages().unwrap();
         assert_true!(cow.dedup_zero_page(page, 0));
         expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0));
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
 
         // Dedupe the second page.
         let (page, _pa) = unwrap_ok!(vmo.get_page_blocking(PAGE_SIZE, 0));
         assert_true!(cow.dedup_zero_page(page, PAGE_SIZE));
         expect_true!(vmo.get_attributed_memory() == AttributionCounts::zero());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         // Commit the range again.
         assert_ok!(vmo.commit_range(0, 2 * PAGE_SIZE));
         expect_true!(
             vmo.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 2 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
     }
 
     /// Tests parent merging and user ID updates when VMO hierarchies collapse.
@@ -1953,7 +1958,7 @@ mod vmo_rs {
         // being held open.
         let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
         // Set a user ID for testing.
-        vmo.set_user_id(42);
+        vmo.vmo().set_user_id(42);
 
         let child = unwrap_ok!(vmo.create_clone(
             Resizability::NonResizable,
@@ -1965,7 +1970,7 @@ mod vmo_rs {
         child.set_user_id(43);
 
         expect_eq!(vmo.parent_user_id(), 0);
-        expect_eq!(vmo.user_id(), 42);
+        expect_eq!(vmo.vmo().user_id(), 42);
         expect_eq!(child.user_id(), 43);
         expect_eq!(child.parent_user_id(), 42);
 
@@ -1979,7 +1984,7 @@ mod vmo_rs {
         // Recreate a more interesting 3 level hierarchy with vmo->child->(child2,child3)
 
         let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
-        vmo.set_user_id(42);
+        vmo.vmo().set_user_id(42);
         let child = unwrap_ok!(vmo.create_clone(
             Resizability::NonResizable,
             SnapshotType::Full,
@@ -3546,11 +3551,11 @@ mod vmo_rs {
 
         // Evicting a loaned page should drop the number of committed pages.
         expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo2.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo2, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo2.vmo(), PAGE_SIZE));
         // SAFETY: `page2` is associated with `vmo2`.
         assert_true!(unsafe { evict_loaned_page(&vmo2, page2, 0) });
         expect_true!(AttributionCounts::zero() == vmo2.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo2, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo2.vmo(), 0));
 
         // Pinned pages should not be evictable.
         expect_ok!(vmo.commit_range_pinned(0, PAGE_SIZE, false));
@@ -3663,11 +3668,11 @@ mod vmo_rs {
 
         // Reclamation should drop the number of committed pages.
         expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
         // SAFETY: It is sound to reclaim `page` at offset 0.
         assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 1);
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
         expect_gt!(vmo.reclamation_event_count(), 0);
 
         // Pinned pages should not be reclaimable.
@@ -3862,7 +3867,7 @@ mod vmo_rs {
 
         // No committed pages remaining.
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         // Write to the page making it dirty.
         let data = 0xffu8;
@@ -3876,7 +3881,7 @@ mod vmo_rs {
         // We should not be able to dedup the page.
         expect_false!(vmo.debug_get_cow_pages().unwrap().dedup_zero_page(page, 0));
         expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
     }
 
     /// Tests that snapshot modified behaves as expected
@@ -3891,7 +3896,7 @@ mod vmo_rs {
         let (vmo, _pages) = unwrap_ok!(make_committed_pager_vmo::<NUM_PAGES>(
             /*trap_dirty=*/ false, /*resizable=*/ false
         ));
-        vmo.set_user_id(42);
+        vmo.vmo().set_user_id(42);
 
         // Snapshot-modified all 3 pages of root.
         let clone = unwrap_ok!(
@@ -3922,7 +3927,7 @@ mod vmo_rs {
         // Ensures all pages are attributed to the root VMO, and not the clones, as the root VMO is
         // not a hidden node.
         expect_true!(make_private_attribution_counts(alloc_size, 0) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, alloc_size));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), alloc_size));
         expect_true!(AttributionCounts::zero() == clone.get_attributed_memory());
         expect_true!(verify_continuous_attribution_bytes(&clone, 0));
         expect_true!(AttributionCounts::zero() == clone2.get_attributed_memory());
@@ -3988,7 +3993,7 @@ mod vmo_rs {
         slice.set_user_id(45);
 
         // The oot VMO should have 3 children at this point.
-        assert_eq!(vmo.num_children(), 3);
+        assert_eq!(vmo.vmo().num_children(), 3);
 
         // Snapshot-modified of root-slice should work.
         let slicesnapshot = unwrap_ok!(
@@ -4004,7 +4009,7 @@ mod vmo_rs {
         slicesnapshot.set_user_id(46);
 
         // At the VMO level, the slice should see the snapshot as a child.
-        assert_eq!(vmo.num_children(), 3);
+        assert_eq!(vmo.vmo().num_children(), 3);
         assert_eq!(slice.num_children(), 1);
 
         // The cow pages, however, should be hung off the root VMO.
@@ -4064,7 +4069,7 @@ mod vmo_rs {
 
         // Tests that SnapshotModified will be upgraded to Snapshot when used on an anonymous VMO.
         let anon_vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size));
-        anon_vmo.set_user_id(0x49);
+        anon_vmo.vmo().set_user_id(0x49);
 
         let anon_clone = unwrap_ok!(anon_vmo.create_clone(
             Resizability::NonResizable,
@@ -4279,7 +4284,7 @@ mod vmo_rs {
         let vmo = unwrap_ok!(make_uncommitted_pager_vmo(
             NUM_PAGES, /*trap_dirty=*/ false, /*resizable=*/ false,
         ));
-        vmo.set_user_id(0x42);
+        vmo.vmo().set_user_id(0x42);
 
         // Supply pager VMO with 2 pages of random data.
         let mut buf_rand1 = Vector::<MaybeUninit<u8>>::new();
@@ -4594,7 +4599,7 @@ mod vmo_rs {
         // Create a parent VMO.
         let parent = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size));
 
-        parent.set_user_id(42);
+        parent.vmo().set_user_id(42);
 
         // Commit the whole parent VMO.
         assert_ok!(parent.commit_range(0, alloc_size));
@@ -4924,7 +4929,7 @@ mod vmo_rs {
         // Give VMO a user-defined stream size of 2 pages.
         let ssm =
             unwrap_ok!(crate::vm::stream_size_manager::StreamSizeManager::create(2 * PAGE_SIZE));
-        vmo.set_user_stream_size(ssm);
+        vmo.set_user_stream_size(Some(ssm));
 
         {
             ksync::lock!(let vmo_guard = vmo.lock());
@@ -4955,9 +4960,9 @@ mod vmo_rs {
         expect_true!(
             make_private_attribution_counts(PAGES * PAGE_SIZE, 0) == vmo.get_attributed_memory()
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGES * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGES * PAGE_SIZE));
         // SAFETY: Pages remain attached to `vmo` during assertion.
-        expect_true!(unsafe { pages_in_any_anonymous_queue(&vmo, 0, PAGES * PAGE_SIZE) });
+        expect_true!(unsafe { pages_in_any_anonymous_queue(vmo.vmo(), 0, PAGES * PAGE_SIZE) });
 
         // Lookup and compress each page;
         for i in 0..PAGES {
@@ -4986,7 +4991,7 @@ mod vmo_rs {
             make_private_attribution_counts(0, (PAGES - 1) * PAGE_SIZE)
                 == vmo.get_attributed_memory()
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, (PAGES - 1) * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), (PAGES - 1) * PAGE_SIZE));
 
         // Now use commit again, this should decompress things.
         assert_ok!(vmo.commit_range(0, PAGES * PAGE_SIZE));
@@ -4994,9 +4999,9 @@ mod vmo_rs {
         expect_true!(
             make_private_attribution_counts(PAGES * PAGE_SIZE, 0) == vmo.get_attributed_memory()
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGES * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGES * PAGE_SIZE));
         // SAFETY: Pages remain attached to `vmo` during assertion.
-        expect_true!(unsafe { pages_in_any_anonymous_queue(&vmo, 0, PAGES * PAGE_SIZE) });
+        expect_true!(unsafe { pages_in_any_anonymous_queue(vmo.vmo(), 0, PAGES * PAGE_SIZE) });
     }
 
     /// Creates a vm object, maps it, demand paged.
@@ -5061,7 +5066,7 @@ mod vmo_rs {
         // Create a VMO and make one of its pages compressed.
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
         // Set ids so that attribution can work correctly.
-        vmo.set_user_id(42);
+        vmo.vmo().set_user_id(42);
 
         expect_ok!(vmo.commit_range(0, PAGE_SIZE));
 
@@ -5070,7 +5075,7 @@ mod vmo_rs {
         expect_ok!(vmo.write(0, &data.to_ne_bytes()));
 
         expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
 
         let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
         {
@@ -5083,7 +5088,7 @@ mod vmo_rs {
             expect_eq!(reclaimed, 1);
         }
         expect_true!(make_private_attribution_counts(0, PAGE_SIZE) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
 
         // Creating a clone should keep the page compressed.
         let clone = unwrap_ok!(vmo.create_clone(
@@ -5101,7 +5106,7 @@ mod vmo_rs {
                 ..AttributionCounts::zero()
             }) == vmo.get_attributed_memory()
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
         expect_true!(
             (AttributionCounts {
                 compressed_bytes: PAGE_SIZE as usize,
@@ -5117,7 +5122,7 @@ mod vmo_rs {
         expect_true!(
             make_private_attribution_counts(PAGE_SIZE, 0) == clone.get_attributed_memory()
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
         expect_true!(verify_continuous_attribution_bytes(&clone, PAGE_SIZE));
 
         // Compress the parent page again by reaching into the hidden VMO parent.
@@ -5143,14 +5148,14 @@ mod vmo_rs {
         expect_true!(
             make_private_attribution_counts(PAGE_SIZE, 0) == clone.get_attributed_memory()
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
         expect_true!(verify_continuous_attribution_bytes(&clone, PAGE_SIZE));
 
         // Closing the child VMO should allow the now merged VMO to just have the compressed page
         // without causing it to be decompressed.
         drop(clone);
         expect_true!(make_private_attribution_counts(0, PAGE_SIZE) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
     }
 
     /// Tests that CoW clones mapped into the kernel behave correctly when parent pages compress.
@@ -5250,7 +5255,7 @@ mod vmo_rs {
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
 
         expect_true!(vmo.get_attributed_memory() == AttributionCounts::zero());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         let mut reclamation_count = vmo.reclamation_event_count();
 
@@ -5259,7 +5264,7 @@ mod vmo_rs {
         expect_true!(
             vmo.get_attributed_memory() == make_private_attribution_counts(2 * PAGE_SIZE, 0)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 2 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
         expect_eq!(reclamation_count, vmo.reclamation_event_count());
 
         let val: u64 = 42;
@@ -5288,7 +5293,7 @@ mod vmo_rs {
         expect_true!(
             vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, PAGE_SIZE)
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 2 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
         {
             let new_reclamation_count = vmo.reclamation_event_count();
             expect_gt!(new_reclamation_count, reclamation_count);
@@ -5314,7 +5319,7 @@ mod vmo_rs {
             );
         }
         expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(0, PAGE_SIZE));
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
         {
             let new_reclamation_count = vmo.reclamation_event_count();
             expect_gt!(new_reclamation_count, reclamation_count);
@@ -5324,13 +5329,13 @@ mod vmo_rs {
         // Attempting to read the first page will require a decompress.
         let _ = unwrap_ok!(vmo.get_page_blocking(0, fault::flag::HW_FAULT));
         expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0));
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
         expect_eq!(reclamation_count, vmo.reclamation_event_count());
 
         // Reading the second page will just get the zero page.
         let _ = unwrap_ok!(vmo.get_page_blocking(PAGE_SIZE, fault::flag::HW_FAULT));
         expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0));
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
         expect_eq!(reclamation_count, vmo.reclamation_event_count());
     }
 
@@ -5354,7 +5359,7 @@ mod vmo_rs {
         let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
         expect_eq!(size, vmo.size());
         expect_true!(make_private_attribution_counts(size, 0) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, size));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), size));
 
         // Cannot discard when locked.
         let cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
@@ -5362,7 +5367,7 @@ mod vmo_rs {
         let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
         expect_true!(reclaimed.is_err());
         expect_true!(make_private_attribution_counts(size, 0) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, size));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), size));
 
         // Unlock.
         expect_ok!(vmo.unlock_range(0, size));
@@ -5385,7 +5390,7 @@ mod vmo_rs {
         assert_true!(reclaimed.is_ok());
         expect_eq!(size / PAGE_SIZE, reclaimed.unwrap().num_pages);
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
         expect_gt!(vmo.reclamation_event_count(), reclamation_count);
         // Verify that the size is not affected.
         expect_eq!(size, vmo.size());
@@ -5395,19 +5400,19 @@ mod vmo_rs {
         expect_ok!(vmo.resize(new_size));
         expect_eq!(new_size, vmo.size());
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         // Lock the vmo.
         let _lock_state = unwrap_ok!(vmo.lock_range(0, new_size));
         expect_eq!(new_size, vmo.size());
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         // Commit and pin some pages, then unlock.
         expect_ok!(vmo.commit_range_pinned(0, size, false));
         let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
         expect_true!(make_private_attribution_counts(size, 0) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, size));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), size));
         expect_ok!(vmo.unlock_range(0, new_size));
 
         // Page is pinned, so not in the reclaim queue, but in the wired queue.
@@ -5424,7 +5429,7 @@ mod vmo_rs {
         expect_true!(reclaimed.is_err());
         expect_eq!(new_size, vmo.size());
         expect_true!(make_private_attribution_counts(size, 0) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, size));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), size));
         expect_eq!(reclamation_count, vmo.reclamation_event_count());
 
         // Unpin the pages. Should be able to discard now.
@@ -5442,7 +5447,7 @@ mod vmo_rs {
         expect_eq!(size / PAGE_SIZE, reclaimed.unwrap().num_pages);
         expect_eq!(new_size, vmo.size());
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
         expect_gt!(vmo.reclamation_event_count(), reclamation_count);
 
         // Lock and commit pages, this time by writing them through a user mapping.
@@ -5501,7 +5506,7 @@ mod vmo_rs {
         expect_ok!(vmo.try_lock_range(0, size));
         expect_ok!(vmo.write(0, fill_init));
         expect_true!(make_private_attribution_counts(size, 0) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, size));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), size));
         let buf_init = unwrap_ok!(vmo.read(0, &mut buf[..size_usize]));
         expect_true!(fill_init == buf_init);
 
@@ -5547,7 +5552,7 @@ mod vmo_rs {
         assert_true!(reclaimed.is_ok());
         expect_eq!(size / PAGE_SIZE, reclaimed.unwrap().num_pages);
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
         expect_eq!(size, vmo.size());
 
         // Reads, writes, commits and pins should fail now.
@@ -5556,32 +5561,32 @@ mod vmo_rs {
             Status::NOT_FOUND.into_raw()
         );
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
         // SAFETY: All elements of `buf` were initialized with `MaybeUninit::new(0)`.
         let buf_slice = unsafe { buf[..size_usize].assume_init_ref() };
         expect_eq!(Status::result_into_raw(vmo.write(0, buf_slice)), Status::NOT_FOUND.into_raw());
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
         expect_eq!(
             Status::result_into_raw(vmo.commit_range(0, size)),
             Status::NOT_FOUND.into_raw()
         );
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
         expect_eq!(
             Status::result_into_raw(vmo.commit_range_pinned(0, size, false)),
             Status::NOT_FOUND.into_raw()
         );
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         // Decommit and ZeroRange should trivially succeed.
         expect_ok!(vmo.decommit_range(0, size));
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
         expect_ok!(vmo.zero_range(0, size));
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         // Creating a mapping succeeds.
         let mapping2_result =
@@ -5595,12 +5600,12 @@ mod vmo_rs {
                 ARCH_RW_USER_FLAGS,
             ));
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         // Lock the vmo again.
         let _lock_state = unwrap_ok!(vmo.lock_range(0, size));
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
         expect_eq!(size, vmo.size());
 
         // Should be able to read now. Verify that previous contents are lost and zeros are read.
@@ -5608,13 +5613,13 @@ mod vmo_rs {
         fill_init.fill(0);
         expect_true!(fill_init == buf_init);
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         // Write should succeed as well.
         let fill_init = fill_region(0x99, &mut fill[..size_usize]);
         expect_ok!(vmo.write(0, fill_init));
         expect_true!(make_private_attribution_counts(size, 0) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, size));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), size));
 
         // Verify contents via the mapping.
         fill_region_user(0xaa, uptr, map_size_usize);
@@ -5648,7 +5653,7 @@ mod vmo_rs {
         let data: u64 = 42;
         expect_ok!(vmo.write(0, &data.to_ne_bytes()));
         expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
 
         // Compress the page.
         let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
@@ -5670,21 +5675,21 @@ mod vmo_rs {
             );
         }
         expect_true!(make_private_attribution_counts(0, PAGE_SIZE) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
 
         // Looking up the page for read or write, without it being a fault, should fail and not
         // cause the page to get decompressed.
         expect_true!(vmo.get_page_blocking(0, 0).is_err());
         expect_true!(make_private_attribution_counts(0, PAGE_SIZE) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
         expect_true!(vmo.get_page_blocking(0, fault::flag::WRITE).is_err());
         expect_true!(make_private_attribution_counts(0, PAGE_SIZE) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
 
         // Read or write faults should decompress.
         let _ = unwrap_ok!(vmo.get_page_blocking(0, fault::flag::HW_FAULT));
         expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
         let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
         {
             stack_pin_init!(let compressor = compression.acquire_compressor());
@@ -5704,13 +5709,13 @@ mod vmo_rs {
             );
         }
         expect_true!(make_private_attribution_counts(0, PAGE_SIZE) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
 
         expect_ok!(
             vmo.get_page_blocking(0, fault::flag::WRITE | fault::flag::SW_FAULT).map(|_| ())
         );
         expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
     }
 
     /// Tests updating dirty state of a high priority VMO.
@@ -5801,18 +5806,18 @@ mod vmo_rs {
             );
         }
         expect_true!(make_private_attribution_counts(0, PAGE_SIZE) == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
 
         // Taking the pages should work.
         stack_pin_init!(let pl = VmPageSpliceList::new());
         expect_ok!(vmo.take_pages(0, PAGE_SIZE, pl.as_mut()));
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 0));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
         // After being supplied the pager backed VMO should not have compressed pages.
         expect_ok!(vmop.supply_pages(0, PAGE_SIZE, pl.as_mut(), SupplyOptions::PagerSupply));
         expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmop.get_attributed_memory());
-        expect_true!(verify_continuous_attribution_bytes(&vmop, PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmop.vmo(), PAGE_SIZE));
     }
 
     /// Test that attempting to reclaim pages from a high priority VMO will not work.
@@ -5913,7 +5918,7 @@ mod vmo_rs {
         expect_true!(
             make_private_attribution_counts(2 * PAGE_SIZE, 0) == vmo.get_attributed_memory()
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 2 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
 
         // Compress the second page.
         let (page, _) = unwrap_ok!(vmo.get_page_blocking(PAGE_SIZE, 0));
@@ -5936,7 +5941,7 @@ mod vmo_rs {
         expect_true!(
             make_private_attribution_counts(PAGE_SIZE, PAGE_SIZE) == vmo.get_attributed_memory()
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 2 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
 
         // Prefetch the entire VMO.
         expect_ok!(vmo.prefetch_range(0, PAGE_SIZE * 2));
@@ -5945,7 +5950,7 @@ mod vmo_rs {
         expect_true!(
             make_private_attribution_counts(2 * PAGE_SIZE, 0) == vmo.get_attributed_memory()
         );
-        expect_true!(verify_continuous_attribution_bytes(&vmo, 2 * PAGE_SIZE));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 2 * PAGE_SIZE));
     }
 
     /// Tests that loaned pages in a parent VMO are reclaimed when a child becomes high priority.
@@ -6193,7 +6198,7 @@ mod vmo_rs {
         ));
         // SAFETY: `pinned_slab` keeps all pages in `[0, SLAB_SIZE)` pinned and attached to
         // `slab_vmo` for the duration of this check.
-        expect_true!(unsafe { pages_in_wired_queue(&slab_vmo, 0, SLAB_SIZE) });
+        expect_true!(unsafe { pages_in_wired_queue(slab_vmo.vmo(), 0, SLAB_SIZE) });
 
         for i in 0..SLAB_PAGES {
             let page_pa = unwrap_ok!(slab_vmo.lookup_contiguous(i * PAGE_SIZE, PAGE_SIZE));

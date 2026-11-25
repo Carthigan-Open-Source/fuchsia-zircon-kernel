@@ -17,7 +17,7 @@ pub use crate::vm::vm_address_region::MemoryPriority;
 use crate::vm::vm_address_region::{
     MapResult, RangeOpType, VmAddressRegion, VmAddressRegionOpChildren, flag as vmar_flag,
 };
-use crate::vm::vm_object::VmObject;
+use crate::vm::vm_object::{VmObject, VmObjectInterface};
 use fbl::{Canary, RefPtr};
 use ksync::{KMutex, guarded};
 use object_constants_rs as object_constants;

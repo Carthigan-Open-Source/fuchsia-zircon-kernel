@@ -13,6 +13,7 @@ use crate::kernel::thread::ThreadPtr;
 use crate::object::{HandleValue, ProcessDispatcher, ThreadDispatcher, VmObjectDispatcher};
 use crate::page_map::{Accessor, PageMap};
 use crate::user_copy::{UserInPtr, UserOutPtr};
+use crate::vm::vm_object::VmObjectInterface;
 use boot_options::BootOptions;
 use core::mem::MaybeUninit;
 use debug::{ltrace_entry, ltracef};

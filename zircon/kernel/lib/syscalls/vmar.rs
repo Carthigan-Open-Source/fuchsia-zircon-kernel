@@ -11,7 +11,7 @@ use crate::object::{
 };
 use crate::user_copy::{UserInOutPtr, UserOutPtr};
 use crate::vm::vm_mapping::VmMapping;
-use crate::vm::vm_object::VmObject;
+use crate::vm::vm_object::{VmObject, VmObjectInterface, VmObjectInterfaceExt};
 use core::mem::DropGuard;
 use fbl::RefPtr;
 use syscalls_macro::syscall;
@@ -491,7 +491,7 @@ mod tests {
         // Bounded paged VMO (`stream_size == vmo_size`) defers creating a `StreamSizeManager`.
         let paged = unwrap_ok!(VmObjectPaged::create(0, 0, page::SIZE as u64));
         let (vmo_handle, vmo_rights) = unwrap_ok!(VmObjectDispatcher::create(
-            &paged,
+            paged.vmo(),
             page::SIZE as u64,
             InitialMutability::Mutable,
         ));
@@ -583,7 +583,7 @@ mod tests {
 
         let paged = unwrap_ok!(VmObjectPaged::create(0, 0, page::SIZE as u64));
         let (vmo_handle, vmo_rights) = unwrap_ok!(VmObjectDispatcher::create(
-            &paged,
+            paged.vmo(),
             page::SIZE as u64,
             InitialMutability::Mutable,
         ));
@@ -657,7 +657,7 @@ mod tests {
 
         let contig_vmo = unwrap_ok!(VmObjectPaged::create_contiguous(0, page::SIZE as u64, 0));
         let (contig_handle, contig_rights) = unwrap_ok!(VmObjectDispatcher::create(
-            &contig_vmo,
+            contig_vmo.vmo(),
             page::SIZE as u64,
             InitialMutability::Mutable,
         ));
@@ -711,7 +711,7 @@ mod tests {
 
         let phys_vmo = unwrap_ok!(VmObjectPhysical::create(pa, page::SIZE));
         let (phys_handle, phys_rights) = unwrap_ok!(VmObjectDispatcher::create(
-            &phys_vmo,
+            phys_vmo.vmo(),
             page::SIZE as u64,
             InitialMutability::Mutable,
         ));

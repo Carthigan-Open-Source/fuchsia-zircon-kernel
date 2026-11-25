@@ -15,8 +15,8 @@ use crate::user_copy::{UserInOutPtr, UserInPtr, UserOutPtr};
 use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::stream_size_manager::{Operation as StreamSizeManagerOperation, StreamSizeManager};
 use crate::vm::vm_object::{
-    CacheOpType, ChildType, EvictionHint, Resizability, SnapshotType, VmObject,
-    VmObjectReadWriteOptions, zx_vmo_lock_state_t,
+    CacheOpType, ChildType, EvictionHint, Resizability, SnapshotType, VmObject, VmObjectInterface,
+    VmObjectInterfaceExt, VmObjectReadWriteOptions, VmObjectRef, zx_vmo_lock_state_t,
 };
 use crate::vm::vm_object_paged::VmObjectPaged;
 use boot_options::BootOptions;
@@ -152,34 +152,49 @@ pub fn vmo_to_info_entry(
     let mut entry = zx_info_vmo_t::default();
     entry.koid = vmo.user_id();
     vmo.get_name(&mut entry.name);
-    entry.size_bytes = vmo.size();
-    entry.parent_koid = vmo.parent_user_id();
     entry.num_children = vmo.num_children() as usize;
     entry.num_mappings = vmo.num_mappings() as usize;
     entry.share_count = vmo.share_count() as usize;
-    entry.flags = (if vmo.is_paged() { ZX_INFO_VMO_TYPE_PAGED } else { ZX_INFO_VMO_TYPE_PHYSICAL })
-        | (if vmo.is_resizable() { ZX_INFO_VMO_RESIZABLE } else { 0 })
-        | (if vmo.is_discardable() { ZX_INFO_VMO_DISCARDABLE } else { 0 })
-        | (if vmo.is_user_pager_backed() { ZX_INFO_VMO_PAGER_BACKED } else { 0 })
-        | (if vmo.is_contiguous() { ZX_INFO_VMO_CONTIGUOUS } else { 0 });
-    // As an implementation detail, both ends of an IOBuffer keep a child reference to a shared
-    // parent which is dropped. Since references aren't normally attributed memory otherwise, we
-    // specifically request their attribution counts.
-    let counts = if ownership == VmoOwnership::IoBuffer {
-        vmo.get_attributed_memory_in_reference_owner()
-    } else {
-        vmo.get_attributed_memory()
-    };
-    let total_scaled_bytes = counts.total_scaled_bytes();
-    entry.committed_bytes = counts.uncompressed_bytes as u64;
-    entry.populated_bytes = counts.total_bytes() as u64;
-    entry.committed_private_bytes = counts.private_uncompressed_bytes as u64;
-    entry.populated_private_bytes = counts.total_private_bytes() as u64;
-    entry.committed_scaled_bytes = counts.scaled_uncompressed_bytes.integral as u64;
-    entry.populated_scaled_bytes = total_scaled_bytes.integral as u64;
-    entry.committed_fractional_scaled_bytes = counts.scaled_uncompressed_bytes.fractional;
-    entry.populated_fractional_scaled_bytes = total_scaled_bytes.fractional;
     entry.cache_policy = vmo.get_mapping_cache_policy() as u32;
+    match vmo.as_typed() {
+        VmObjectRef::Paged(paged) => {
+            entry.size_bytes = paged.size();
+            entry.parent_koid = paged.parent_user_id();
+            entry.flags = ZX_INFO_VMO_TYPE_PAGED
+                | (if paged.is_resizable() { ZX_INFO_VMO_RESIZABLE } else { 0 })
+                | (if paged.is_discardable() { ZX_INFO_VMO_DISCARDABLE } else { 0 })
+                | (if paged.is_user_pager_backed() { ZX_INFO_VMO_PAGER_BACKED } else { 0 })
+                | (if paged.is_contiguous() { ZX_INFO_VMO_CONTIGUOUS } else { 0 });
+            // As an implementation detail, both ends of an IOBuffer keep a child reference to a
+            // shared parent which is dropped. Since references aren't normally attributed memory
+            // otherwise, we specifically request their attribution counts.
+            let counts = if ownership == VmoOwnership::IoBuffer {
+                paged.get_attributed_memory_in_reference_owner()
+            } else {
+                paged.get_attributed_memory()
+            };
+            let total_scaled_bytes = counts.total_scaled_bytes();
+            entry.committed_bytes = counts.uncompressed_bytes as u64;
+            entry.populated_bytes = counts.total_bytes() as u64;
+            entry.committed_private_bytes = counts.private_uncompressed_bytes as u64;
+            entry.populated_private_bytes = counts.total_private_bytes() as u64;
+            entry.committed_scaled_bytes = counts.scaled_uncompressed_bytes.integral as u64;
+            entry.populated_scaled_bytes = total_scaled_bytes.integral as u64;
+            entry.committed_fractional_scaled_bytes = counts.scaled_uncompressed_bytes.fractional;
+            entry.populated_fractional_scaled_bytes = total_scaled_bytes.fractional;
+            if paged.child_type() == ChildType::kCowClone {
+                entry.flags |= ZX_INFO_VMO_IS_COW_CLONE;
+            }
+            entry.metadata_bytes = paged.heap_allocation_bytes() as u64;
+            // Only events that change committed pages are different kinds of reclamation.
+            entry.committed_change_events = paged.reclamation_event_count();
+        }
+        VmObjectRef::Physical(phys) => {
+            entry.size_bytes = phys.size();
+            entry.parent_koid = phys.parent_user_id();
+            entry.flags = ZX_INFO_VMO_TYPE_PHYSICAL | ZX_INFO_VMO_CONTIGUOUS;
+        }
+    }
     match ownership {
         VmoOwnership::Handle => {
             entry.flags |= ZX_INFO_VMO_VIA_HANDLE;
@@ -193,12 +208,6 @@ pub fn vmo_to_info_entry(
             entry.handle_rights = handle_rights;
         }
     }
-    if vmo.child_type() == ChildType::kCowClone {
-        entry.flags |= ZX_INFO_VMO_IS_COW_CLONE;
-    }
-    entry.metadata_bytes = vmo.heap_allocation_bytes() as u64;
-    // Only events that change committed pages are different kinds of reclamation.
-    entry.committed_change_events = vmo.reclamation_event_count();
     entry
 }
 
@@ -219,16 +228,12 @@ impl VmObjectDispatcher {
             Some(ssm) => RefPtr::into_raw(ssm).cast_mut(),
             None => core::ptr::null_mut(),
         };
-        // SAFETY: `vmo_ref` and `raw_ssm` transfer ownership of their reference counts to
+        let raw_vmo = VmObject::into_raw(vmo_ref).cast();
+        // SAFETY: `raw_vmo` and `raw_ssm` transfer ownership of their reference counts to
         // `cpp_vm_object_dispatcher_create`, which initializes `handle_out` on `ZX_OK`.
         let new_handle = unsafe {
             KernelHandle::create(|handle_out| {
-                cpp_vm_object_dispatcher_create(
-                    RefPtr::into_raw(vmo_ref).cast_mut(),
-                    raw_ssm,
-                    initial_mutability,
-                    handle_out,
-                )
+                cpp_vm_object_dispatcher_create(raw_vmo, raw_ssm, initial_mutability, handle_out)
             })
         }?;
 
@@ -581,10 +586,14 @@ impl VmObjectDispatcher {
     }
 
     /// Sets the mapping cache policy for the underlying VMO.
-    pub fn set_mapping_cache_policy(&self, cache_policy: u32) -> Result<(), Status> {
+    ///
+    /// # Safety
+    ///
+    /// Caller must uphold [`VmObjectInterface::set_mapping_cache_policy`]'s `# Safety` contract.
+    pub unsafe fn set_mapping_cache_policy(&self, cache_policy: u32) -> Result<(), Status> {
         let cache_policy =
             ArchMmuFlags::try_from(cache_policy).map_err(|_| Status::INVALID_ARGS)?;
-        // SAFETY: `set_mapping_cache_policy` delegates validation to the underlying VMO.
+        // SAFETY: Forwarded from caller.
         unsafe { self.vmo().set_mapping_cache_policy(cache_policy) }
     }
 
@@ -596,11 +605,14 @@ impl VmObjectDispatcher {
         if let Some(ssm) = ssm_opt {
             return Ok(ssm.clone());
         }
-        if !state.vmo.is_stream_compatible() {
+        let Some(paged) = state.vmo.as_paged() else {
+            return Err(Status::NOT_SUPPORTED);
+        };
+        if !paged.is_stream_compatible() {
             return Err(Status::NOT_SUPPORTED);
         }
-        let ssm = StreamSizeManager::create(state.vmo.size())?;
-        state.vmo.set_user_stream_size(Some(ssm.clone()));
+        let ssm = StreamSizeManager::create(paged.size())?;
+        paged.set_user_stream_size(Some(ssm.clone()));
         *ssm_opt = Some(ssm.clone());
         Ok(ssm)
     }
@@ -851,7 +863,7 @@ const fn round_down_page_size(val: u64) -> u64 {
 #[cfg(ktest)]
 #[unittest::suite(name = "vm_object_dispatcher_tests")]
 mod tests {
-    use super::{InitialMutability, VmObjectDispatcher, VmoOwnership, vmo_to_info_entry};
+    use super::{InitialMutability, VmObject, VmObjectDispatcher, VmoOwnership, vmo_to_info_entry};
     use crate::user_copy::UserInOutPtr;
     use crate::vm::stream_size_manager::StreamSizeManager;
     use crate::vm::vm_object_paged::VmObjectPaged;
@@ -872,7 +884,7 @@ mod tests {
         unittest::expect_eq!(vmo_size, page::SIZE as u64);
 
         let (handle, rights) =
-            VmObjectDispatcher::create(&paged_vmo, vmo_size, InitialMutability::Mutable)
+            VmObjectDispatcher::create(paged_vmo.vmo(), vmo_size, InitialMutability::Mutable)
                 .expect("failed to create VmObjectDispatcher");
         unittest::expect_true!(rights != 0);
 
@@ -886,9 +898,12 @@ mod tests {
     fn test_vm_object_dispatcher_size_and_stream_size() {
         let paged_vmo =
             VmObjectPaged::create(0, 0, page::SIZE as u64).expect("failed to create paged VMO");
-        let (handle, _) =
-            VmObjectDispatcher::create(&paged_vmo, page::SIZE as u64, InitialMutability::Mutable)
-                .expect("failed to create VmObjectDispatcher");
+        let (handle, _) = VmObjectDispatcher::create(
+            paged_vmo.vmo(),
+            page::SIZE as u64,
+            InitialMutability::Mutable,
+        )
+        .expect("failed to create VmObjectDispatcher");
         let disp = handle.dispatcher();
 
         let size = disp.get_size().expect("failed to get size");
@@ -918,7 +933,7 @@ mod tests {
 
         let stats = VmObjectDispatcher::parse_create_syscall_flags(zx_types::ZX_VMO_UNBOUNDED, 0)
             .expect("parse flags unbounded");
-        unittest::expect_eq!(stats.size, crate::vm::vm_object::VmObject::MAX_SIZE);
+        unittest::expect_eq!(stats.size, VmObject::MAX_SIZE);
     }
 
     /// Tests child creation and child dispatcher creation.
@@ -926,9 +941,12 @@ mod tests {
     fn test_vm_object_dispatcher_create_child() {
         let paged_vmo =
             VmObjectPaged::create(0, 0, page::SIZE as u64).expect("failed to create paged VMO");
-        let (handle, _) =
-            VmObjectDispatcher::create(&paged_vmo, page::SIZE as u64, InitialMutability::Mutable)
-                .expect("failed to create VmObjectDispatcher");
+        let (handle, _) = VmObjectDispatcher::create(
+            paged_vmo.vmo(),
+            page::SIZE as u64,
+            InitialMutability::Mutable,
+        )
+        .expect("failed to create VmObjectDispatcher");
         let disp = handle.dispatcher();
 
         // Test snapshot child.
@@ -978,10 +996,10 @@ mod tests {
         let paged_vmo = VmObjectPaged::create(0, VmObjectPaged::RESIZABLE, 8192)
             .expect("failed to create paged VMO");
         let ssm = StreamSizeManager::create(4096).expect("failed to create StreamSizeManager");
-        paged_vmo.set_user_stream_size(ssm.clone());
+        paged_vmo.set_user_stream_size(Some(ssm.clone()));
 
         let (handle, _rights) =
-            VmObjectDispatcher::create(&paged_vmo, 4096, InitialMutability::Mutable)
+            VmObjectDispatcher::create(paged_vmo.vmo(), 4096, InitialMutability::Mutable)
                 .expect("failed to create VmObjectDispatcher");
         let disp = handle.dispatcher();
 
@@ -999,7 +1017,7 @@ mod tests {
             .expect("failed to create paged VMO");
         let ssm = StreamSizeManager::create(4096).expect("failed to create StreamSizeManager");
         let (handle, _rights) =
-            VmObjectDispatcher::create(&paged_vmo, 4096, InitialMutability::Mutable)
+            VmObjectDispatcher::create(paged_vmo.vmo(), 4096, InitialMutability::Mutable)
                 .expect("failed to create VmObjectDispatcher");
         let disp = handle.dispatcher();
 
@@ -1012,9 +1030,12 @@ mod tests {
     fn test_vm_object_dispatcher_info_name_and_range_op() {
         let paged_vmo =
             VmObjectPaged::create(0, 0, page::SIZE as u64).expect("failed to create paged VMO");
-        let (handle, rights) =
-            VmObjectDispatcher::create(&paged_vmo, page::SIZE as u64, InitialMutability::Immutable)
-                .expect("failed to create VmObjectDispatcher");
+        let (handle, rights) = VmObjectDispatcher::create(
+            paged_vmo.vmo(),
+            page::SIZE as u64,
+            InitialMutability::Immutable,
+        )
+        .expect("failed to create VmObjectDispatcher");
         let disp = handle.dispatcher();
 
         unittest::assert_ok!(disp.set_name(b"test-vmo"));
@@ -1036,12 +1057,15 @@ mod tests {
 
         // Verify set_mapping_cache_policy rejects invalid flags and updates cache_policy on valid
         // flags.
-        let bad_policy = disp.set_mapping_cache_policy(u32::MAX);
+        // SAFETY: `paged_vmo` is an unmapped, childless RAM-backed paged VMO created in this test.
+        let bad_policy = unsafe { disp.set_mapping_cache_policy(u32::MAX) };
         unittest::expect_eq!(Status::result_into_raw(bad_policy), Status::INVALID_ARGS.into_raw());
-        unittest::assert_ok!(disp.set_mapping_cache_policy(ZX_CACHE_POLICY_UNCACHED));
+        // SAFETY: As above, `paged_vmo` is an unmapped, childless RAM-backed paged VMO.
+        unittest::assert_ok!(unsafe { disp.set_mapping_cache_policy(ZX_CACHE_POLICY_UNCACHED) });
         let updated_info = disp.get_vmo_info(rights);
         unittest::expect_eq!(updated_info.cache_policy, ZX_CACHE_POLICY_UNCACHED);
-        unittest::assert_ok!(disp.set_mapping_cache_policy(ZX_CACHE_POLICY_CACHED));
+        // SAFETY: As above, `paged_vmo` is an unmapped, childless RAM-backed paged VMO.
+        unittest::assert_ok!(unsafe { disp.set_mapping_cache_policy(ZX_CACHE_POLICY_CACHED) });
 
         // Commit, zero, and decommit via range_op.
         let null_buf = UserInOutPtr::new(core::ptr::null_mut());

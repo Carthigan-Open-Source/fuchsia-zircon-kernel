@@ -325,7 +325,7 @@ impl KernelStack {
             }
         };
         const KERNEL_STACK_NAME: &[u8] = b"kernel-stack";
-        let _ = stack_vmo.set_name(KERNEL_STACK_NAME);
+        let _ = stack_vmo.vmo().set_name(KERNEL_STACK_NAME);
 
         let mut vmo_offset: u64 = 0;
         map(&SAFE, &stack_vmo, &mut vmo_offset, &mut self.main_map)?;

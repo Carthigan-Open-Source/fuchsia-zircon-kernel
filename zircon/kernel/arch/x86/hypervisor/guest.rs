@@ -262,6 +262,7 @@ mod tests {
     };
     use crate::vm::pmm;
     use crate::vm::vm_address_region::flag as vmar_flag;
+    use crate::vm::vm_object::VmObjectInterface;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use core::ffi::c_void;
     use pin_init::{stack_pin_init, stack_try_pin_init};
