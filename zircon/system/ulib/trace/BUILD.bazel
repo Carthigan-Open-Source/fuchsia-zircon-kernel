@@ -2,12 +2,87 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_static_library_zx.bzl", "fx_cc_static_library_zx")
+load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library", "idk_cc_source_library_zx")
 
 package(default_applicable_licenses = ["//:license"])
 
-cc_library(
+idk_cc_source_library(
+    name = "trace-headersonly",
+    hdrs = [
+        "include/lib/trace/event.h",
+        "include/lib/trace/event_args.h",
+        "include/lib/trace/observer.h",
+    ],
+    api_area = "Diagnostics",
+    category = "partner",
+    hdrs_for_internal_use = [
+        "include/lib/trace/internal/event_args.h",
+        "include/lib/trace/internal/event_common.h",
+        "include/lib/trace/internal/event_internal.h",
+        "include/lib/trace/internal/pairs_internal.h",
+        "include/lib/trace/internal/string_traits.h",
+    ],
+    idk_name = "trace-headersonly",
+    public_configs = [":trace_include"],  # For bazel2gn conversion only.
+    stable = True,
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit",
+        "//zircon/system/ulib/trace-engine:trace-engine-headersonly",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+# The default version for the normal case, and for the SDK.
+# TODO(https://fxbug.dev/42097099): libtrace-engine.so is getting linked into places it shouldn't.
+idk_cc_source_library_zx(
     name = "trace",
+    srcs = [
+        "event.cc",
+        "observer.cc",
+    ],
+    hdrs = [
+        "include/lib/trace/event.h",
+        "include/lib/trace/event_args.h",
+        "include/lib/trace/internal/event_args.h",
+        "include/lib/trace/internal/event_common.h",
+        "include/lib/trace/internal/event_internal.h",
+        "include/lib/trace/internal/pairs_internal.h",
+        "include/lib/trace/internal/string_traits.h",
+        "include/lib/trace/observer.h",
+    ],
+    api_area = "Diagnostics",
+    api_file_path = "//sdk/lib/trace:trace.api",
+    category = "partner",
+    idk_name = "trace",
+    stable = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    # Header dependencies, not including the trace engine.
+    # <trace/internal/event_internal.h> has #include
+    # <trace-engine/instrumentation.h>.
+    deps = [
+        ":trace-headersonly",
+        # <trace/observer.h> has #include <trace-engine/instrumentation.h>
+        # (already covered, <lib/async/cpp/wait.h>, <fit/function.h>, and
+        # <lib/zx/event.h>.
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit",
+        "//zircon/system/ulib/trace-engine",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+# A stripped down version of trace engine indented to be statically linked into
+# magma. See the comment on
+# //zircon/system/ulib/trace-provider:trace-provider-with-static-engine for
+# details.
+fx_cc_static_library_zx(
+    name = "trace-with-static-engine",
     srcs = [
         "event.cc",
         "observer.cc",
@@ -24,12 +99,19 @@ cc_library(
     ],
     includes = ["include"],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = ["//visibility:public"],
+    visibility = ["//:__subpackages__"],
+    # Header dependencies, not including the trace engine.
+    # <trace/internal/event_internal.h> has #include
+    # <trace-engine/instrumentation.h>.
     deps = [
+        ":trace-headersonly",
+        # <trace/observer.h> has #include <trace-engine/instrumentation.h>
+        # (already covered, <lib/async/cpp/wait.h>, <fit/function.h>, and
+        # <lib/zx/event.h>.
         "//sdk/lib/async",
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/fit",
-        "//zircon/system/ulib/trace-engine",
+        "//zircon/system/ulib/trace-engine:trace-engine-static",
         "//zircon/system/ulib/zx",
     ],
 )
