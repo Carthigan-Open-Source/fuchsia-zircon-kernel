@@ -13,13 +13,13 @@ use object_constants_rs as object_constants;
 use crate::top::boot_constants::kernel_debug_ident;
 
 mod backtrace_ffi;
-#[cfg(target_arch = "x86_64")]
 mod cpu_context_exchange;
 #[cfg(ktest)]
 mod tests;
 
 #[cfg(target_arch = "x86_64")]
-pub use cpu_context_exchange::{CpuContext, GLOBAL_CPU_CONTEXT_EXCHANGE, GlobalCpuContextExchange};
+pub use cpu_context_exchange::GLOBAL_CPU_CONTEXT_EXCHANGE;
+pub use cpu_context_exchange::{CpuContext, CpuContextExchange};
 
 const FORMAT: &CStr = c"{{{bt:%zu:%p:%s}}}\n";
 const RA: &CStr = c"ra";

@@ -183,6 +183,14 @@ if (toolchain_base_environment == "kernel") {
       "eq",
       "partialeq",
     ]
+    auto_derive_traits = [ [
+          "iframe_t",
+          [
+            "Copy",
+            "Clone",
+            "Debug",
+          ],
+        ] ]
     expect_lints = [ "non_camel_case_types" ]
   }
 

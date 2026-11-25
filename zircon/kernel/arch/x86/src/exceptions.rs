@@ -518,10 +518,16 @@ pub(super) unsafe fn nmi_handler(frame: &Iframe) {
     if unsafe { !(*mp::get_percpu()).high_level_percpu.is_null() } {
         EXCEPTIONS_NMI.add(1);
     }
+    // SAFETY: `frame` is a valid, aligned `&Iframe` reference.
+    let fp = if unsafe { is_from_user(frame) } { 0 } else { frame.rbp as usize };
     // SAFETY: Discharged by this function's `# Safety` contract: CPL == 0, interrupts are disabled
-    // in NMI context with `%gs.base` and `current_thread` stack preconditions satisfied.
+    // in NMI context with `%gs.base` and `current_thread` stack preconditions satisfied, and
+    // `GLOBAL_CPU_CONTEXT_EXCHANGE`'s invariant that `handle_request` may only be called from
+    // `nmi_handler` together with hardware NMI masking until `IRET` (with no interrupts enabled,
+    // faults taken, or `IRET` executed here) prevents same-CPU reentrancy on
+    // `GLOBAL_CPU_CONTEXT_EXCHANGE`.
     unsafe {
-        crate::backtrace::GLOBAL_CPU_CONTEXT_EXCHANGE.handle_request(frame.rbp as usize, frame);
+        crate::backtrace::GLOBAL_CPU_CONTEXT_EXCHANGE.handle_request(fp, frame);
     }
     debug_assert!(ints_disabled());
 }

@@ -444,7 +444,7 @@ pub mod console {
             // `target < PerCpu::processor_count()`.
             unsafe {
                 GLOBAL_CPU_CONTEXT_EXCHANGE
-                    .request_context(target, DurationMono::from_millis(timeout_ms as i64).0)
+                    .request_context(target, DurationMono::from_millis(timeout_ms as i64))
             }
         };
         let context = match result {

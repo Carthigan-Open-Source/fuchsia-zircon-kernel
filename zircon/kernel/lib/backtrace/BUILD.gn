@@ -17,6 +17,7 @@ source_set("ffi") {
   sources = [ "backtrace_ffi.cc" ]
   deps = [
     ":headers",
+    "//zircon/kernel/lib/ktl:headers",
     "//zircon/kernel/lib/object-constants:headers",
   ]
 }
@@ -24,42 +25,30 @@ source_set("ffi") {
 kernel_rust_mod("backtrace-rs") {
   sources = [
     "src/backtrace_ffi.rs",
+    "src/cpu_context_exchange.rs",
     "src/mod.rs",
     "src/tests.rs",
   ]
   deps = [
     ":ffi",
+    "//sdk/rust/zx-status",
     "//src/lib/zr",
+    "//zircon/kernel/lib/arch:arch-rs",
 
     # Provides crate `libc`, for libc::stdio::{FILE, fprintf, stdout}.
     "//zircon/kernel/lib/libc:rust",
     "//zircon/kernel/lib/object-constants:object-constants-rs",
   ]
-  if (current_cpu == "x64") {
-    sources += [ "src/cpu_context_exchange.rs" ]
-    deps += [
-      "//sdk/rust/zx-status",
-      "//sdk/rust/zx-types",
-    ]
-  }
-  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+  test_deps = [
+    "//sdk/rust/zx-types",
+    "//src/lib/kprint",
+    "//third_party/rust_crates:pin-init",
+    "//zircon/kernel/lib/unittest:unittest-rs",
+  ]
 }
 
 library_headers("headers") {
   headers = []
-
-  public_deps = [
-    "//zircon/kernel/lib/arch:headers",
-    "//zircon/kernel/lib/ktl:headers",
-
-    # <lib/backtrace/cpu_context_exchange.h> has #include <lib/affine/ratio.h>.
-    "//zircon/system/ulib/affine:headers",
-  ]
-
-  if (current_cpu == "x64") {
-    # Needed by global_cpu_context_exchange.h.
-    public_deps += [ "//zircon/kernel/arch/x86:headers" ]
-  }
 }
 
 group("tests") {

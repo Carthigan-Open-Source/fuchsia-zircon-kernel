@@ -6,10 +6,7 @@
 
 source_set("tests") {
   testonly = true
-  sources = [
-    "backtrace_tests.cc",
-    "cpu_context_exchange_tests.cc",
-  ]
+  sources = [ "backtrace_tests.cc" ]
 
   deps = [
     "//zircon/kernel/lib/backtrace",

@@ -39,7 +39,7 @@ use crate::kernel::types::{INVALID_CPU, cpu_mask_t, cpu_num_to_mask, remove_cpu_
 #[cfg(target_arch = "aarch64")]
 use crate::kernel::types::{PAddr, VAddr};
 #[cfg(target_arch = "x86_64")]
-use crate::platform_rs::timer::zx_msec;
+use crate::platform_rs::timer::DurationMono;
 
 /// How bad the condition being reported is: an [`Oops`](Self::Oops) is logged, while a
 /// [`Fatal`](Self::Fatal) condition is written to the crashlog before the system reboots.
@@ -190,8 +190,8 @@ pub unsafe fn dump_registers_and_backtrace(
 
 /// A value <= 0 means the diagnostic query is disabled.
 #[cfg(target_arch = "x86_64")]
-fn get_timeout() -> i64 {
-    zx_msec(BootOptions::get().lockup_detector_diagnostic_query_timeout_ms as i64)
+fn get_timeout() -> DurationMono {
+    DurationMono::from_millis(BootOptions::get().lockup_detector_diagnostic_query_timeout_ms as i64)
 }
 
 /// Returns true if the system has the ability to dump the state of another CPU.
@@ -202,7 +202,7 @@ fn get_timeout() -> i64 {
 /// course, even if this function returns true, [`dump_registers_and_backtrace`] may still fail.
 #[cfg(target_arch = "x86_64")]
 pub fn can_dump_registers_and_backtrace() -> bool {
-    get_timeout() > 0
+    get_timeout() > DurationMono::ZERO
 }
 
 /// Attempt to dump the registers and backtrace of the target `cpu`.
@@ -249,7 +249,7 @@ pub unsafe fn dump_registers_and_backtrace(
     output_target: *mut FILE,
 ) -> Result<(), Status> {
     let timeout = get_timeout();
-    if timeout == 0 {
+    if timeout == DurationMono::ZERO {
         // SAFETY: The caller guarantees `output_target` is a valid `FILE`.
         unsafe { fprintf(output_target, c"diagnostic query disabled (timeout is 0)\n".as_ptr()) };
         return Err(Status::NOT_SUPPORTED);
