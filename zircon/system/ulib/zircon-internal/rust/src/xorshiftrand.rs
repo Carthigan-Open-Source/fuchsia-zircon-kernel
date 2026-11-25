@@ -20,6 +20,7 @@ impl Rand32 {
         Self { n: seed }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> u32 {
         let mut n = self.n;
         n ^= n << 13;
@@ -39,6 +40,7 @@ impl Rand64 {
         Self { n: seed }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> u64 {
         let mut n = self.n;
         n ^= n << 13;

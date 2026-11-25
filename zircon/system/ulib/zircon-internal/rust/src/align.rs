@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 pub fn round_up(a: usize, b: usize) -> usize {
-    (a + b - 1) / b * b
+    a.div_ceil(b) * b
 }
 
 pub use round_up as align;

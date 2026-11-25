@@ -8,7 +8,7 @@ pub const FNV32_OFFSET_BASIS: u32 = 2166136261;
 pub fn fnv1a32(data: &[u8]) -> u32 {
     let mut hash = FNV32_OFFSET_BASIS;
     for &byte in data {
-        hash = hash ^ (byte as u32);
+        hash ^= byte as u32;
         hash = hash.wrapping_mul(FNV32_PRIME);
     }
     hash
@@ -20,7 +20,7 @@ pub const FNV64_OFFSET_BASIS: u64 = 14695981039346656037;
 pub fn fnv1a64(data: &[u8]) -> u64 {
     let mut hash = FNV64_OFFSET_BASIS;
     for &byte in data {
-        hash = hash ^ (byte as u64);
+        hash ^= byte as u64;
         hash = hash.wrapping_mul(FNV64_PRIME);
     }
     hash
