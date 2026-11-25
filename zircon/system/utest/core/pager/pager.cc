@@ -1805,6 +1805,9 @@ TEST(Pager, InvalidPagerSupplyPages) {
   enum PagerViolation {
     kFromPager = 0,
     kHasPinned,
+    kUncached,
+    kUncachedDevice,
+    kWriteCombining,
     kViolationCount,
   };
   for (uint32_t i = 0; i < kViolationCount; i++) {
@@ -1837,6 +1840,14 @@ TEST(Pager, InvalidPagerSupplyPages) {
     } else {
       ASSERT_EQ(aux_vmo.op_range(ZX_VMO_OP_COMMIT, 0, zx_system_get_page_size(), nullptr, 0),
                 ZX_OK);
+    }
+
+    if (i == kUncached) {
+      ASSERT_OK(aux_vmo.set_cache_policy(ZX_CACHE_POLICY_UNCACHED));
+    } else if (i == kUncachedDevice) {
+      ASSERT_OK(aux_vmo.set_cache_policy(ZX_CACHE_POLICY_UNCACHED_DEVICE));
+    } else if (i == kWriteCombining) {
+      ASSERT_OK(aux_vmo.set_cache_policy(ZX_CACHE_POLICY_WRITE_COMBINING));
     }
 
     zx::iommu iommu;

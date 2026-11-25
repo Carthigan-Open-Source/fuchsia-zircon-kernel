@@ -2894,6 +2894,12 @@ zx_status_t VmCowPages::TakePages(VmCowRange range, uint64_t splice_offset, VmPa
     return ZX_ERR_BAD_STATE;
   }
 
+  if (paged_ref_ &&
+      paged_backlink_locked(this)->GetMappingCachePolicyLocked() != ARCH_MMU_FLAG_CACHED) {
+    pages->Finalize();
+    return ZX_ERR_BAD_STATE;
+  }
+
   // On the assumption of success, unamp the entire range we are going to process. This ensures that
   // in the unlikely event of a failure mid way through the unmap of the portion that was modified
   // is not lost.
@@ -3178,10 +3184,17 @@ zx_status_t VmCowPages::SupplyPagesLocked(VmCowRange range, VmPageSpliceList* pa
     if (AnyPagesPinnedLocked(range.offset, range.len)) {
       return ZX_ERR_BAD_STATE;
     }
+    if (paged_ref_ &&
+        paged_backlink_locked(this)->GetMappingCachePolicyLocked() != ARCH_MMU_FLAG_CACHED) {
+      return ZX_ERR_BAD_STATE;
+    }
     // Unmap the destination range upfront before overwriting slots or releasing hidden ancestor
     // share counts. Otherwise a sibling observing a decremented share_count could free or mutate a
     // physical page while this node still has live hardware mappings to it.
     RangeChangeUpdateLocked(range, RangeChangeOp::Unmap, &deferred);
+  } else if (options == SupplyOptions::PagerSupply) {
+    DEBUG_ASSERT(!paged_ref_ || paged_backlink_locked(this)->GetMappingCachePolicyLocked() ==
+                                    ARCH_MMU_FLAG_CACHED);
   }
 
   if (page_source() && page_source()->is_detached()) {

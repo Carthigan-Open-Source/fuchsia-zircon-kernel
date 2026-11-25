@@ -456,6 +456,19 @@ TEST(VmoTransferDataTestCase, InvalidInputs) {
   EXPECT_EQ(ZX_ERR_OUT_OF_RANGE,
             dst_vmo.transfer_data(0, kPageSize * 6, kPageSize, &src_vmo, 3 * kPageSize));
 
+  // Verify that providing a non-cached VMO as either the destination or the source fails.
+  for (uint32_t policy : {
+           ZX_CACHE_POLICY_UNCACHED,
+           ZX_CACHE_POLICY_UNCACHED_DEVICE,
+           ZX_CACHE_POLICY_WRITE_COMBINING,
+       }) {
+    zx::vmo uncached_vmo;
+    ASSERT_OK(zx::vmo::create(kSize, 0, &uncached_vmo));
+    ASSERT_OK(uncached_vmo.set_cache_policy(policy));
+    EXPECT_EQ(ZX_ERR_BAD_STATE, uncached_vmo.transfer_data(0, kPageSize, kPageSize, &src_vmo, 0));
+    EXPECT_EQ(ZX_ERR_BAD_STATE, dst_vmo.transfer_data(0, kPageSize, kPageSize, &uncached_vmo, 0));
+  }
+
   // Verify that providing a physical, contiguous, or pinned VMO as either the destination or the
   // source fails.
   zx::unowned_resource system_resource = maybe_standalone::GetSystemResource();

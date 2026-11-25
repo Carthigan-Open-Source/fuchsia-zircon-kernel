@@ -7638,4 +7638,39 @@ mod vmo_rs {
         expect_eq!(UPDATED, unwrap_ok!(user_memory.get::<u64>(0)));
         expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
     }
+
+    /// Tests that `take_pages` and `supply_pages(TransferData)` reject non-cached VMOs.
+    #[test]
+    fn vmo_transfer_data_uncached_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        for policy in
+            [ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING]
+        {
+            let cached = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            assert_ok!(cached.commit_range(0, PAGE_SIZE));
+
+            let uncached = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            assert_ok!(uncached.commit_range(0, PAGE_SIZE));
+            // SAFETY: `uncached` is never mapped, so it has no future mappings.
+            assert_ok!(unsafe { uncached.set_mapping_cache_policy(policy) });
+
+            // Taking from an uncached VMO must fail with `BAD_STATE`.
+            stack_pin_init!(let take_list = VmPageSpliceList::new());
+            expect_err!(uncached.take_pages(0, PAGE_SIZE, take_list.as_mut()), Status::BAD_STATE);
+
+            // Supplying into an uncached VMO via `TransferData` must fail with `BAD_STATE`.
+            stack_pin_init!(let supply_list = VmPageSpliceList::new());
+            assert_ok!(cached.take_pages(0, PAGE_SIZE, supply_list.as_mut()));
+            expect_err!(
+                uncached.supply_pages(
+                    0,
+                    PAGE_SIZE,
+                    supply_list.as_mut(),
+                    SupplyOptions::TransferData,
+                ),
+                Status::BAD_STATE
+            );
+        }
+    }
 }
