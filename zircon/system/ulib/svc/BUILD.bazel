@@ -55,7 +55,6 @@ fx_cc_source_library_zx(
         "//src/devices/block/drivers/sdmmc:__subpackages__",
         "//src/devices/board/lib/acpi:__subpackages__",
         "//src/devices/i2c/drivers/i2c:__subpackages__",
-        "//src/devices/mcu/drivers/chromiumos-ec-core:__pkg__",
         "//src/devices/pci/drivers/pci:__subpackages__",
         "//src/devices/testing/mock-ddk:__subpackages__",
         "//src/devices/tests/fidl-protocol:__subpackages__",

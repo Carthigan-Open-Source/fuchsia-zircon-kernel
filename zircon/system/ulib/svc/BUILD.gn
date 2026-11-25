@@ -53,7 +53,6 @@ zx_library("svc") {
     "//src/devices/block/drivers/sdmmc/*",
     "//src/devices/board/lib/acpi/*",
     "//src/devices/i2c/drivers/i2c/*",
-    "//src/devices/mcu/drivers/chromiumos-ec-core:*",
     "//src/devices/pci/drivers/pci/*",
     "//src/devices/testing/mock-ddk/*",
     "//src/devices/tests/fidl-protocol/*",
