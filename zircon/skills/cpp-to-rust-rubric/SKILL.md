@@ -1,8 +1,11 @@
 ---
 name: cpp-to-rust-rubric
 description: >
-  Unified rubric, guidelines, patterns, evaluation criteria, and review
-  guidelines for porting Zircon C++ code to Rust and reviewing converted code.
+  Unified rubric, safety proof rules, patterns, and evaluation criteria for
+  porting Zircon C++ code to Rust and reviewing Zircon Rust code. Use when
+  authoring or reviewing Rust ports, FFI boundaries, or unsafe Rust in Zircon.
+  Don't use for non-Zircon userspace components or general FIDL services
+  outside Zircon.
 ---
 
 # Zircon C++ to Rust Porting Rubric & Guidelines
@@ -540,7 +543,8 @@ Ok(())
 - **Doc Comments (`///`) Above Declarations**: Convert C++ declaration comments
   above functions, types, fields, and constants (including `pub(crate)` and
   private items) to `///` doc comments rather than leaving them as plain `//`
-  comments.
+  comments (except plain `// Safety invariant:` comments placed below any `///`
+  docs on private fields, per Section 3.18).
 - **Preserve Comments Documenting Behavior**: Preserve all inline comments (`//
   ...`) from C++ source and header files (`.cc` and `.h`) documenting behavior
   in the corresponding Rust code; it does not matter what behavior is being
@@ -596,32 +600,68 @@ Ok(())
   that path. Use RAII (`RefPtr`, guards, `zr::defer`) so an error path cannot
   leak a reference.
 
-### 3.18. Soundness at the FFI Boundary
+### 3.18. Soundness and unsafe proof obligations
 
 - **Shared Mutable State**: Memory that C++ code or another CPU can write must
   be reached through `UnsafeCell` or atomics, never through a plain `&T`.
 - **Exclusive References**: Never hold a `&mut` across a call that can reach the
   same object again, such as a C++ getter returning the state already borrowed.
-- **Guards Before UB**: A `debug_assert!` is never the only check standing
-  between a safe function and undefined behavior.
-- **Unsafe Traits and Functions**: A trait whose correct implementation the
-  code's soundness depends on is an `unsafe trait`. A function whose callers
-  must uphold preconditions is an `unsafe fn` with a `# Safety` section.
+- **Guards Before UB & Safety-Usable Invariants**: A `debug_assert!` is never
+  the only check standing between a safe function and undefined behavior
+  (`ptr.add`, `get_unchecked`, unchecked casts). Enforce bounds in release
+  builds (safe indexing, `.get(...)`, or `assert!`), or--when soundness relies
+  on a separate safe validation helper--document its guaranteed postconditions
+  under `/// # Safety-usable invariant` on that helper (and a plain `// Safety
+  invariant:` comment below any `///` docs on private fields, exempt from
+  Pitfall 53) and cite that contract in `// SAFETY:` rather than relying on
+  another function's body.
+- **Unsafe Traits, `# Safety` Preconditions, & Caller Sync**: A trait whose
+  correct implementation soundness depends on is an `unsafe trait`. A function
+  whose callers must uphold preconditions is an `unsafe fn` whose `# Safety`
+  names the responsible party, temporal scope (e.g., valid and unmodified for
+  `'a`), non-nullness, alignment, single allocated object, `len * size_of::<T>()
+  <= isize::MAX` / no address-space wraparound, and--when viewing structs or
+  buffers as `&[u8]`--that all bytes **including any padding** are initialized.
+  Whenever `# Safety` is added or tightened, search for and update `// SAFETY:`
+  at every call site across the tree.
 - **Lifetimes**: Derive a returned reference's lifetime from a `LockToken` or an
   owning object, never from a raw pointer.
-- **Send and Sync**: `unsafe impl Send`/`Sync` must carry the bounds that make
-  it true.
+- **Send and Sync**: Because `unsafe impl Send`/`Sync` bypasses compiler
+  auto-trait checks for the entire type, its trait bounds and `// SAFETY:` proof
+  (or `const` bound assertions) must cover **every** field type (not only raw
+  pointer fields), cross-thread `Drop` / allocator deallocation (e.g.,
+  `kalloc::DefaultAllocator`) for `Send`, and **every** value constructible via
+  safe APIs (`Default`, `new()`, empty states), not only instances inside an
+  initialized container.
 - **Address Sensitivity**: C++ objects whose address others hold (intrusive
   container members, objects registered by pointer) are `!Unpin`
   (`PhantomPinned`).
-- **Casts**: Do not use `.cast()` or `as` to convert between unrelated types.
-  Route FFI pointer conversions through audited `as_ffi`/`from_ffi` helpers.
+- **Casts & Layout Equivalence**: Do not use `.cast()` or `as` to convert
+  between unrelated types; route FFI pointer conversions through audited
+  `as_ffi`/`from_ffi` helpers. Equal `size_of` and `align_of` alone never
+  justify reinterpreting `*const A` as `*const B` or transmuting: cite an
+  authoritative `#[repr(C)]`, `#[repr(transparent)]`, `zerocopy`, or
+  standard-library/Reference layout guarantee (for example, `NonNull<T>` has the
+  same layout and bit validity as `*mut T` except null, matching thin `&'a T`
+  memory layout for `T: Sized`), plus pointee validity and aliasing for `B`.
+- **Documented Dependency Contracts (`LazyInit`, etc.)**: Discharge a callee's
+  documented `# Safety` contract, never undocumented internals read from its
+  implementation. In particular, `lazy_init::LazyInit::init` and `init_pin`
+  unconditionally require external caller serialization against concurrent reads
+  and `init` calls regardless of `Policy` (`NoCheck`, `BasicCheck`, or
+  `AtomicCheck`); do not cite internal `Acquire`/`Release` check-state orderings
+  as synchronizing concurrent access, and preserve explicit C++ `LazyInit`
+  `CheckType` choices rather than upgrading to `AtomicCheck`.
 - **Minimal Unsafe**: Use the safe form where one exists, and scope each
   `unsafe` block to the single operation that needs it.
-- **SAFETY Comments**: A `// SAFETY:` comment states why the operation is sound,
-  meaning the obligation and the fact that discharges it, not what the code
-  does. It names any lock the caller must hold. It never asserts a check or
-  caller guarantee the author has not verified.
+- **SAFETY Comments**: A `// SAFETY:` comment names each unsafe operation and
+  discharges **every** obligation of its contract (for example, for
+  `slice::from_raw_parts[_mut]`: non-null and aligned even when `len == 0`,
+  single allocated object, `len * size_of::<T>() <= isize::MAX`, initialized
+  valid `T` values, and aliasing/immutability for `'a`), naming any lock held
+  and why checked premises still hold at the call. Never assert unverified
+  checks or write vague claims like "pointer is valid" or "caller guarantees
+  this".
 
 ---
 
@@ -636,9 +676,13 @@ Reviewers and Coders must audit code against this checklist:
     pollute user-facing statistics counters.
 3.  [ ] **Hardcoded Constants**: Named constants in C++ are preserved as `pub
     const` in Rust rather than literal numbers.
-4.  [ ] **Safety Comment Accuracy**: `// SAFETY:` comments explain why each
-    operation is sound, name the locks the caller must hold, accurately reflect
-    conditionally held locks, and claim no unverified checks.
+4.  [ ] **Incomplete or Unverified `// SAFETY:` Proofs**: `// SAFETY:` comments
+    discharge every precondition of the callee (for example, non-null and
+    aligned even when empty, single allocation, and `<= isize::MAX` for
+    `slice::from_raw_parts[_mut]`), name required locks, rely only on documented
+    `# Safety` or `# Safety-usable invariant` contracts (never another
+    function's body), and are updated at every call site when a callee's `#
+    Safety` is tightened.
 5.  [ ] **Manual Trait Implementations**: `SinglyLinkedListContainable`,
     `DoublyLinkedListContainable`, and `Recyclable` use derive macros rather
     than manual implementations.
@@ -706,11 +750,13 @@ Reviewers and Coders must audit code against this checklist:
 29.  [ ] **Manual Deferred Cleanup**: C++ `fit::defer` cleanup guards are
      translated to `zr::defer` rather than manually duplicating cleanup logic
      before every early return.
-30.  [ ] **LazyInit vs. Ad-hoc Statics**: Translation of bare C++ global
-     variables should use the Rust port of `LazyInit` rather than ad-hoc
-     `MaybeUninit`/`UnsafeCell`/`AtomicPtr` statics.  Note also when `LazyInit`
-     implements `Deref` and avoid introducing redundant `get_foo()` wrappers in
-     those cases.
+30.  [ ] **`LazyInit` Misuse or Ad-Hoc Statics**: Bare C++ globals and C++
+     `LazyInit` statics translate to `LazyInit` (preserving explicit C++
+     `CheckType` choices rather than upgrading to `AtomicCheck`, and using
+     `Deref` where available instead of redundant `get_foo()` wrappers) rather
+     than ad-hoc `MaybeUninit`/`UnsafeCell`/`AtomicPtr` statics, and callers of
+     `LazyInit::init` / `init_pin` prove external serialization rather than
+     relying on undocumented `AtomicCheck` internals.
 31.  [ ] **Mixing `impl_opaque_ref_counted_facade!` with Bindgen Types**: C++
      `fbl::RefCounted` types with a `bindgen`-generated struct (`bindings::T`)
      do not use `fbl::impl_opaque_ref_counted_facade!` (which makes the Rust
@@ -734,13 +780,23 @@ Reviewers and Coders must audit code against this checklist:
      them.
 38.  [ ] **Shared State Behind `&T`**: State that C++ or other CPUs mutate is
      reached through `UnsafeCell` or atomics.
-39.  [ ] **Debug-Only UB Guards**: No safe function relies on `debug_assert!`
-     alone to prevent undefined behavior.
-40.  [ ] **Unsafe Traits and Functions**: Traits and functions with soundness
-     obligations are declared `unsafe` and document them.
+39.  [ ] **Debug-Only UB Guards or Undocumented Validation Helpers**: No safe
+     function relies on `debug_assert!` or an undocumented helper body to
+     prevent undefined behavior (e.g., `ptr.add`, `get_unchecked`); bounds are
+     checked in release builds or backed by a `/// # Safety-usable invariant`
+     contract cited in `// SAFETY:`.
+40.  [ ] **Incomplete `# Safety` Contracts or `Send`/`Sync` Proofs**: `unsafe`
+     traits and functions document complete preconditions (including temporal
+     scope, single allocation, no wraparound, and initialized padding bytes for
+     `&[u8]` views), and `unsafe impl Send`/`Sync` proofs cover all field types,
+     cross-thread allocator `Drop`, and all safe constructors (`Default`,
+     `new()`).
 41.  [ ] **Invented Lifetimes**: No reference lifetime is derived from a raw
      pointer; lifetimes come from tokens or owners.
-42.  [ ] **Blind Casts**: No `.cast()` or `as` between unrelated pointer types.
+42.  [ ] **Blind Casts or Size/Align-Only Layout Claims**: No `.cast()` or `as`
+     between unrelated pointer types, and pointer reinterprets/transmutes cite
+     `#[repr(transparent)]`, `#[repr(C)]`, `zerocopy`, or std/Reference layout
+     guarantees rather than `size_of`/`align_of` equality alone.
 43.  [ ] **Inline Assembly Options**: `asm!` options are no weaker than the C++
      `asm volatile` and clobbers.
 44.  [ ] **Invented Tests**: Tests without a C++ counterpart cover behavior
@@ -780,7 +836,8 @@ Reviewers and Coders must audit code against this checklist:
 53.  [ ] **Plain `//` Comments Above Item Declarations**: Declaration comments
      above functions, types, fields, and constants (including `pub(crate)` and
      private items not covered by `missing_docs`) use `///` doc comments rather
-     than plain `//` comments.
+     than plain `//` comments (except `// Safety invariant:` comments placed
+     below any `///` docs on private fields).
 54.  [ ] **Using `core::hint::spin_loop` Instead of `libarch::r#yield`**: Kernel
      code never calls `core::hint::spin_loop()`; C++ `arch::Yield()` and
      spin-wait loops use `libarch::r#yield()`
@@ -827,11 +884,12 @@ Reviewers and Coders must audit code against this checklist:
       between kernel targets, C callbacks implemented in Rust, or crate-level
       attributes, say so in the report so the first CQ dry run includes those
       builders.
-5.  **Self-Check**: Audit your implementation against Section 4 (Common
-    Pitfalls) before reporting back, including a side-by-side verification of
-    inline implementation comments and `///` doc comments against C++ source and
-    header files (`.cc` and `.h`) and verifying that changed identifier names
-    have been updated.
+5.  **Self-Check**: Audit your implementation against Section 3.18 and Section 4
+    (Common Pitfalls) before reporting back, including a side-by-side
+    verification of inline implementation comments and `///` doc comments
+    against C++ source and header files (`.cc` and `.h`), verifying that changed
+    identifier names have been updated, and verifying that every `# Safety` /
+    `// SAFETY:` proof and caller call site is complete and synchronized.
 6.  **Run `babeldiff`**: Build and run `babeldiff`
     (`zircon/skills/babeldiff/SKILL.md`) on your changes, starting with
     `--summary --issues-only` and following up with `--layout stacked
@@ -873,14 +931,16 @@ Reviewers and Coders must audit code against this checklist:
     doc comments rather than plain `//` comments. Public Rustdoc alone does NOT
     satisfy comment parity.
 5.  **Scrutinize Unsafe, Provenance, & Concurrency**: Actively question every
-    `unsafe` block, raw pointer conversion (checking that `*mut T` preserves
-    write provenance and is never cast from `&T`), lock acquisition, atomic
-    memory ordering (matching C++ and justifying any ordering weaker than
-    `SeqCst`), spin-wait loops (forbidding `core::hint::spin_loop()` in favor of
-    `libarch::r#yield()`), and cross-CPU data structure alignment (preserving
-    cache-line alignment and padding to avoid false sharing). Insist on safe
-    Rust alternatives if possible. Ensure `// SAFETY:` comments are complete and
-    accurate.
+    `unsafe` block, `unsafe fn`, `unsafe trait`, and `unsafe impl` against
+    Section 3.18, checking raw pointer conversions (`*mut T` preserves write
+    provenance and is never cast from `&T`; pointer reinterprets cite `repr` or
+    std/Reference layout guarantees rather than size/alignment alone),
+    `Send`/`Sync` bounds across all fields/allocators/constructors, `LazyInit`
+    caller serialization, lock acquisitions, atomic memory orderings (matching
+    C++ and justifying any ordering weaker than `SeqCst`), spin-wait loops
+    (forbidding `core::hint::spin_loop()` in favor of `libarch::r#yield()`), and
+    cross-CPU cache-line alignment. Insist on safe Rust alternatives where
+    possible, and verify callers are updated whenever `# Safety` is tightened.
 6.  **Evaluate against Rubric & Formatting**: Verify every item in Section 3 and
     Section 4, including checking for lines exceeding 100 characters in
     comments, strings, or macros.
