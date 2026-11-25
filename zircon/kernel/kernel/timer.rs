@@ -25,6 +25,10 @@
 //! alignment (so that timers can be embedded in C++ objects and constructed in static storage) and
 //! forwards to the `rust_*` functions at the bottom of this file.
 
+// TODO(https://fxbug.dev/581987928): Remove `#![coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#![coverage(off)]
+
 use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
 use core::fmt::Write;

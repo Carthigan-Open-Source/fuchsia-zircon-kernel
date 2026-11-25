@@ -73,6 +73,9 @@ rustc_library("affine") {
     "//src/lib/zr",
     "//third_party/rust_crates:zerocopy",
   ]
+  if (toolchain_environment == "kernel") {
+    features = [ "kernel" ]
+  }
 }
 
 rustc_test("affine_test") {

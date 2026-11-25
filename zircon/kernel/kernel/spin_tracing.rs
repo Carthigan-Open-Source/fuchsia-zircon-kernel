@@ -6,6 +6,10 @@
 
 //! Kernel lock spin tracing and lock name storage.
 
+// TODO(https://fxbug.dev/581987928): Remove `#![coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#![coverage(off)]
+
 use core::ffi::c_void;
 use core::mem::{align_of, size_of};
 use core::sync::atomic::{AtomicU64, Ordering};

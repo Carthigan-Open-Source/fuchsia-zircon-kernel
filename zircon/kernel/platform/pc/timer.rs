@@ -160,12 +160,18 @@ const LOCAL_TRACE: u32 = 0;
 /// Legacy ISA IRQ number for the Programmable Interval Timer (PIT).
 const ISA_IRQ_PIT: u8 = 0;
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline]
 fn current_ticks_rdtsc() -> zx_ticks_t {
     // SAFETY: `_rdtsc` is always safe to execute in ring 0 on x86_64.
     unsafe { _rdtsc() as zx_ticks_t }
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline]
 fn current_ticks_rdtscp() -> zx_ticks_t {
     let mut unused: u32 = 0;
@@ -173,10 +179,16 @@ fn current_ticks_rdtscp() -> zx_ticks_t {
     unsafe { __rdtscp(&mut unused) as zx_ticks_t }
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 fn current_ticks_hpet() -> zx_ticks_t {
     hpet_get_value() as zx_ticks_t
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 fn current_ticks_pit() -> zx_ticks_t {
     // Relaxed ordering is sufficient because PIT_TICKS is a standalone monotonic counter and
     // callers do not synchronize other memory accesses through it.
@@ -184,6 +196,9 @@ fn current_ticks_pit() -> zx_ticks_t {
 }
 
 /// Reads a platform-specific ticks counter synchronized according to `FLAGS`.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline]
 pub fn platform_current_raw_ticks_synchronized<const FLAGS: u8>() -> zx_ticks_t {
     // SAFETY: `WALL_CLOCK` is initialized once during single-threaded boot in `pc_init_timer`
@@ -254,6 +269,9 @@ pub fn platform_current_raw_ticks_synchronized<const FLAGS: u8>() -> zx_ticks_t 
 }
 
 /// Reads the current raw ticks counter without additional synchronization barriers.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline]
 pub fn platform_current_raw_ticks() -> zx_ticks_t {
     platform_current_raw_ticks_synchronized::<{ GET_TICKS_SYNC_FLAG_NONE }>()
@@ -267,6 +285,9 @@ macro_rules! expand_platform_current_raw_ticks_synchronized {
             stringify!($flags),
             "."
         )]
+        // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+        // control atomic coverage counter updates.
+        #[coverage(off)]
         #[unsafe(no_mangle)]
         pub extern "C" fn $name() -> zx_ticks_t {
             platform_current_raw_ticks_synchronized::<{ $flags }>()
@@ -344,6 +365,9 @@ extern "C" fn pit_timer_tick(_cookie: *mut c_void) {
 ///
 /// # Safety
 /// Must only be called from the APIC timer interrupt handler with interrupts disabled.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn platform_handle_apic_timer_tick() {
     // SAFETY: Caller guarantees we are in the APIC timer interrupt handler with interrupts
@@ -969,6 +993,9 @@ fn pc_init_timer(_level: init::LkInitLevel) {
 init::lk_init_hook!(timer, pc_init_timer, init::LkInitLevel(init::LK_INIT_LEVEL_VM.0 + 3));
 
 /// Converts the given duration's units from the platform's selected tick source to APIC ticks.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 fn apic_ticks_from_platform_ticks(interval: zx_duration_t) -> u64 {
     // SAFETY: `WALL_CLOCK` and `REFERENCE_TIMER_TICKS_TO_APIC_TICKS` are initialized once during
     // single-threaded boot in `pc_init_timer` and are read-only thereafter.
@@ -979,6 +1006,9 @@ fn apic_ticks_from_platform_ticks(interval: zx_duration_t) -> u64 {
 }
 
 /// Programs the local APIC oneshot timer to fire at the given `deadline` in raw ticks.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 pub fn platform_set_oneshot_timer(mut deadline: zx_ticks_t) -> Result<(), Status> {
     debug_assert!(ints_disabled());
     // We use 1 tick as the minimum deadline here because we want a deadline that immediately fires
@@ -1048,6 +1078,9 @@ pub fn platform_set_oneshot_timer(mut deadline: zx_ticks_t) -> Result<(), Status
 }
 
 /// Stops the calling CPU's hardware oneshot timer.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 pub fn platform_stop_timer() {
     // Enable interrupt mode that will stop the decreasing counter of the PIT
     // outp(I8253_CONTROL_REG, 0x30);

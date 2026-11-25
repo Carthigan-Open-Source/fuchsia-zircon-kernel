@@ -10720,6 +10720,9 @@ impl Scheduler {
 /// The caller must ensure that this is called from the preemption timer
 /// interrupt handler on the current CPU with interrupts disabled, while the
 /// current thread is valid.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 pub(crate) unsafe fn timer_tick() {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_timer_tick");
     // Called from the local CPU's preemption timer interrupt handler.

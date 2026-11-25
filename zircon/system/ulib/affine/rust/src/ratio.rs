@@ -62,10 +62,16 @@ impl Ratio {
         self.denominator
     }
 
+    // TODO(https://fxbug.dev/581987928): Remove `#[cfg_attr(feature = "kernel", coverage(off))]`
+    // once compiler options can control atomic coverage counter updates.
+    #[cfg_attr(feature = "kernel", coverage(off))]
     pub const fn invertible(&self) -> bool {
         self.numerator != 0
     }
 
+    // TODO(https://fxbug.dev/581987928): Remove `#[cfg_attr(feature = "kernel", coverage(off))]`
+    // once compiler options can control atomic coverage counter updates.
+    #[cfg_attr(feature = "kernel", coverage(off))]
     pub const fn inverse(&self) -> Self {
         debug_assert!(self.invertible());
         Ratio { numerator: self.denominator, denominator: self.numerator }
@@ -175,6 +181,9 @@ impl Ratio {
     ///
     /// Returns a saturated value (`OVERFLOW` or `UNDERFLOW`) on overflow/underflow.
     /// The rounding behavior is determined by the `ROUND` const generic.
+    // TODO(https://fxbug.dev/581987928): Remove `#[cfg_attr(feature = "kernel", coverage(off))]`
+    // once compiler options can control atomic coverage counter updates.
+    #[cfg_attr(feature = "kernel", coverage(off))]
     pub fn scale_with_round<const ROUND: u8>(value: i64, numerator: u32, denominator: u32) -> i64 {
         assert!(denominator != 0);
 
@@ -219,6 +228,9 @@ impl Ratio {
     ///
     /// Returns a saturated value (`OVERFLOW` or `UNDERFLOW`) on overflow/underflow.
     /// The rounding behavior is determined by the `ROUND` const generic.
+    // TODO(https://fxbug.dev/581987928): Remove `#[cfg_attr(feature = "kernel", coverage(off))]`
+    // once compiler options can control atomic coverage counter updates.
+    #[cfg_attr(feature = "kernel", coverage(off))]
     pub fn scale<const ROUND: u8>(&self, value: i64) -> i64 {
         Self::scale_with_round::<ROUND>(value, self.numerator, self.denominator)
     }
@@ -266,6 +278,9 @@ fn binary_gcd(mut a: u64, mut b: u64) -> u64 {
 
 // Scales a u64 value by the ratio of two u32 values. If ROUND_UP is true, the
 // result is rounded up rather than down. Saturates at LIMIT on overflow.
+// TODO(https://fxbug.dev/581987928): Remove `#[cfg_attr(feature = "kernel", coverage(off))]`
+// once compiler options can control atomic coverage counter updates.
+#[cfg_attr(feature = "kernel", coverage(off))]
 fn scale_unsigned<const ROUND_UP: bool, const LIMIT: u64>(
     value: u64,
     numerator: u32,

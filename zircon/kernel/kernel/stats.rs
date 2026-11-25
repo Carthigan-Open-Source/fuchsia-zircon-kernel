@@ -397,12 +397,18 @@ pub fn inc_interrupts() {
 }
 
 /// Increment the timer interrupt counter for the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn inc_timer_ints() {
     cpu_stats_inc!(timer_ints);
 }
 
 /// Increment the timer callback counter for the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn inc_timers() {
     cpu_stats_inc!(timers);

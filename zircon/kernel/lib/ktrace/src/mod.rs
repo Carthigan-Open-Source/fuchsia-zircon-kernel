@@ -58,6 +58,9 @@ impl KTraceState {
         Self { categories_bitmask: AtomicU32::new(0), writes_enabled: AtomicBool::new(false) }
     }
 
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline]
     pub fn is_category_enabled(&self, category: &InternedCategory) -> bool {
         const { assert!(InternedCategory::INVALID_INDEX > u32::BITS) };
@@ -472,6 +475,9 @@ pub struct DisabledKTraceScope<'a, const N: usize = 0>(core::marker::PhantomData
 // without triggering `clippy::drop_non_drop`, while matching `Option<KTraceScope<'a, N>>` drop
 // borrow checking.
 impl<'a, const N: usize> Drop for DisabledKTraceScope<'a, N> {
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     fn drop(&mut self) {}
 }
@@ -512,6 +518,9 @@ pub trait CondScopeStorage<'a, const N: usize> {
 impl<'a, const N: usize> CondScopeStorage<'a, N> for TraceCond<false> {
     type Scope = DisabledKTraceScope<'a, N>;
 
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     fn make_scope(_f: impl FnOnce() -> Option<KTraceScope<'a, N>>) -> Self::Scope {
         DisabledKTraceScope(core::marker::PhantomData)
@@ -521,6 +530,9 @@ impl<'a, const N: usize> CondScopeStorage<'a, N> for TraceCond<false> {
 impl<'a, const N: usize> CondScopeStorage<'a, N> for TraceCond<true> {
     type Scope = Option<KTraceScope<'a, N>>;
 
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     fn make_scope(f: impl FnOnce() -> Option<KTraceScope<'a, N>>) -> Self::Scope {
         f()
@@ -533,11 +545,17 @@ pub trait OptionalKTraceScope<'a, const N: usize> {
 }
 
 impl<'a, const N: usize> OptionalKTraceScope<'a, N> for DisabledKTraceScope<'a, N> {
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     fn end_with(self, _f: impl FnOnce(&mut KTraceScope<'a, N>)) {}
 }
 
 impl<'a, const N: usize> OptionalKTraceScope<'a, N> for Option<KTraceScope<'a, N>> {
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     fn end_with(self, f: impl FnOnce(&mut KTraceScope<'a, N>)) {
         if let Some(mut scope) = self {
@@ -798,7 +816,10 @@ impl KTrace {
     }
 
     /// Returns the current thread's test override instance, if one is set.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
     #[cfg(ktest)]
+    #[coverage(off)]
     #[inline]
     fn thread_local_override() -> Option<NonNull<Self>> {
         if ACTIVE_THREAD_LOCAL_OVERRIDES.load(Ordering::Relaxed) == 0 {
@@ -816,7 +837,10 @@ impl KTrace {
         NonNull::new(ptr)
     }
 
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
     #[cfg(ktest)]
+    #[coverage(off)]
     #[inline]
     fn with_override<R>(f: impl FnOnce(&Self) -> R) -> Option<R> {
         let ptr = Self::thread_local_override()?;
@@ -827,6 +851,9 @@ impl KTrace {
     }
 
     /// Returns true if the given category is enabled in the active KTrace state.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline]
     pub fn category_enabled(category: &InternedCategory) -> bool {
         #[cfg(ktest)]
@@ -891,6 +918,9 @@ impl KTrace {
     }
 
     /// Returns true if the given category is enabled.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     pub fn is_category_enabled(&self, category: &InternedCategory) -> bool {
         self.state().is_category_enabled(category)
     }

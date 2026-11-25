@@ -101,6 +101,9 @@ unsafe extern "C" {
 ///
 /// # Safety
 /// Caller must ensure that writing `val` to `CSR` is valid for the current processor state.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub unsafe fn riscv64_csr_write<const CSR: u16>(val: u64) {
     // SAFETY: Assembly instruction csrw writes register val to CSR constant.
@@ -119,6 +122,9 @@ pub unsafe fn riscv64_csr_write<const CSR: u16>(val: u64) {
 ///
 /// # Safety
 /// Caller must ensure reading `CSR` is valid for the current processor state.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub unsafe fn riscv64_csr_read<const CSR: u16>() -> u64 {
     let val: u64;
@@ -139,6 +145,9 @@ pub unsafe fn riscv64_csr_read<const CSR: u16>() -> u64 {
 ///
 /// # Safety
 /// Caller must ensure setting `val` in `CSR` is valid.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub unsafe fn riscv64_csr_set<const CSR: u16>(val: u64) {
     // SAFETY: Assembly instruction csrs sets bits in CSR constant.
@@ -157,6 +166,9 @@ pub unsafe fn riscv64_csr_set<const CSR: u16>(val: u64) {
 ///
 /// # Safety
 /// Caller must ensure clearing `val` in `CSR` is valid.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub unsafe fn riscv64_csr_clear<const CSR: u16>(val: u64) {
     // SAFETY: Assembly instruction csrc clears bits in CSR constant.
@@ -184,6 +196,9 @@ pub fn arch_yield() {
 }
 
 /// Query whether interrupts are disabled on the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn arch_ints_disabled() -> bool {
     // SAFETY: Reading SSTATUS CSR to inspect the Supervisor Interrupt Enable (SIE) bit.

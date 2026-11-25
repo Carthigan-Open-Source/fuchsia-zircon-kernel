@@ -537,6 +537,9 @@ impl PreemptionState {
 
     /// Returns true if preemption is enabled for this thread: both counts are zero and there is
     /// no runtime extension.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline]
     pub fn preempt_is_enabled(&self) -> bool {
         let state = self.state.load();
@@ -958,6 +961,9 @@ impl PreemptionState {
     /// interrupt handler while interrupts and preemption are disabled, between
     /// PreemptDisable() and PreemptReenable(). It is similar to Reschedule(),
     /// except that it does not need to be called with thread's lock held.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     pub fn preempt_set_pending(&self, reschedule_mask: cpu_mask_t) {
         debug_assert!(crate::arch_rs::ints_disabled());
         debug_assert!(crate::arch_rs::blocking_disallowed());
@@ -983,6 +989,9 @@ impl PreemptionState {
     /// expiring it as necessary.
     ///
     /// Returns whether preemption is enabled.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline]
     pub fn evaluate_timeslice_extension(&self) -> bool {
         let old_state = self.state.load();
@@ -996,6 +1005,9 @@ impl PreemptionState {
     /// The uncommon remainder of [`Self::evaluate_timeslice_extension`], after the inline
     /// fast-path check; `old_state` is the `state` value just loaded. Kept out of line so that the
     /// hot entry point stays small enough to inline.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[cold]
     #[inline(never)]
     fn evaluate_timeslice_extension_slow(&self, old_state: u32) -> bool {
@@ -1061,15 +1073,24 @@ impl PreemptionState {
         state & Self::PREEMPT_DISABLE_MASK
     }
 
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     const fn has_timeslice_extension(state: u32) -> bool {
         (state & Self::TIMESLICE_EXTENSION_PRESENT) != 0
     }
 
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     const fn has_active_timeslice_extension(state: u32) -> bool {
         (state & Self::TIMESLICE_EXTENSION_ACTIVE) != 0
     }
 
     /// Sets the preemption timer when a timeslice has been extended.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     fn set_preemption_timer_for_extension(deadline: zx_instant_mono_t) {
         // Interrupts must be disabled when calling PreemptReset.
         let _interrupt_disable = crate::arch_rs::InterruptDisableGuard::new();
@@ -1087,6 +1108,9 @@ impl PreemptionState {
     /// it and returns true.
     ///
     /// Should only be called when there is an active timeslice extension.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     fn clear_active_timeslice_extension_if_expired(&self) -> bool {
         // Has the extension expired?
         //
@@ -2448,6 +2472,9 @@ impl Thread {
     /// # Safety
     ///
     /// `this` must point to a valid, live [`Thread`].
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline]
     pub(super) unsafe fn assert_canary_ptr(this: *const Self) {
         // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
@@ -2724,6 +2751,9 @@ impl Thread {
     /// # Safety
     ///
     /// `this` must point to a valid, live [`Thread`].
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline]
     unsafe fn set_signals_ptr(this: *const Self, bits: u32) {
         // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
@@ -7396,6 +7426,9 @@ unsafe fn current_do_suspend() {
 ///
 /// The calling CPU's current `Thread` pointer must have been initialized (i.e., after
 /// `ConstructFirstThread` on the calling CPU).
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline]
 pub unsafe fn current_preemption_state() -> *const PreemptionState {
     let current = current_get();
@@ -8013,6 +8046,9 @@ pub fn eager_resched_disable_count() -> u32 {
 /// lock held.
 ///
 /// Supplies the C++ default argument `cpu_num_to_mask(arch_curr_cpu_num())`.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline]
 pub fn preempt_set_pending() {
     // SAFETY: As in `preempt_disable`.
@@ -8731,6 +8767,9 @@ pub unsafe fn accessed_fault(va: usize) -> Result<(), Status> {
 }
 
 /// Returns the raw pointer to the current thread.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline]
 pub fn current_get() -> *mut Thread {
     // SAFETY: `cpp_thread_current_get` returns either null (before `ConstructFirstThread`) or a
@@ -8858,6 +8897,9 @@ pub unsafe fn dump_current_stack() {
 /// - Interrupts must be disabled (`ints_disabled()`).
 /// - The calling CPU must have a valid, initialized current [`Thread`].
 /// - This must be called at most once per firing of the current CPU's `sampling_timer` callback.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 pub unsafe extern "C" fn signal_sample_stack(
     _timer: *mut Timer,
     _now: zx_instant_mono_t,

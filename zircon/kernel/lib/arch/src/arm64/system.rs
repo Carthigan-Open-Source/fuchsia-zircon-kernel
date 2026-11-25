@@ -7,18 +7,27 @@ use regio::arm64::{SysReg, spec};
 
 use super::PhysicalAddressSize;
 
-/// [arm/sysreg]/currentel: CurrentEL, Current Exception Level
-pub const CURRENT_EL: SysReg<spec::CurrentEL, CurrentEl> = SysReg::new();
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+mod current_el {
+    use bitrs::layout;
+    use regio::arm64::{SysReg, spec};
 
-layout!({
-    /// The layout of [`CURRENT_EL`].
-    pub struct CurrentEl(u64);
-    {
-        let __ @ 63..4;
-        let el @ 3..2;
-        let __ @ 1..0;
-    }
-});
+    /// [arm/sysreg]/currentel: CurrentEL, Current Exception Level
+    pub const CURRENT_EL: SysReg<spec::CurrentEL, CurrentEl> = SysReg::new();
+
+    layout!({
+        /// The layout of [`CURRENT_EL`].
+        pub struct CurrentEl(u64);
+        {
+            let __ @ 63..4;
+            let el @ 3..2;
+            let __ @ 1..0;
+        }
+    });
+}
+pub use current_el::{CURRENT_EL, CurrentEl};
 
 /// [arm/sysreg]/midr_el1: Main ID Register
 pub const MIDR_EL1: SysReg<spec::MIDR_EL1, MainIdRegister> = SysReg::new();

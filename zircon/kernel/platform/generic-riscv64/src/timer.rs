@@ -31,6 +31,9 @@ const GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES: u8 = 1 << 3;
 ///
 /// This function is required to return zero if it is invoked before the timer
 /// hardware is initialized (see <platform/timer.h>).
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 fn platform_current_raw_ticks_synchronized<const FLAGS: u8>() -> zx_ticks_t {
     if !timer_is_initialized() {
@@ -87,6 +90,9 @@ fn platform_current_raw_ticks_synchronized<const FLAGS: u8>() -> zx_ticks_t {
 macro_rules! define_raw_ticks_exports {
     ($($name:ident = $flags:expr;)*) => {$(
         #[doc = concat!("`platform_current_raw_ticks_synchronized` for flags ", stringify!($flags), ".")]
+        // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+        // control atomic coverage counter updates.
+        #[coverage(off)]
         #[unsafe(no_mangle)]
         pub extern "C" fn $name() -> zx_ticks_t {
             platform_current_raw_ticks_synchronized::<{ $flags }>()
@@ -112,12 +118,18 @@ pub fn platform_convert_early_ticks(sample: libarch::EarlyTicks) -> zx_instant_m
 }
 
 /// Arms the oneshot timer of the current CPU to fire at `deadline` raw ticks.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 pub fn platform_set_oneshot_timer(deadline: zx_ticks_t) -> Result<(), Status> {
     debug_assert!(timer_is_initialized());
     riscv_sbi_set_oneshot_timer(deadline)
 }
 
 /// Stops the timer of the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 pub fn platform_stop_timer() {
     debug_assert!(timer_is_initialized());
     let _ = riscv_sbi_timer_stop();

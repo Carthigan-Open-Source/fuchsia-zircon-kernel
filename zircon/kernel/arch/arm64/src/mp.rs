@@ -121,6 +121,9 @@ pub(super) unsafe trait PercpuField: Copy {
 // SAFETY: Each method is one `ldr w`/`str w` at `x20 + OFFSET`, and its `asm!` options are only
 // `nostack` and `preserves_flags`, so it is neither `pure`, `nomem` nor `readonly`.
 unsafe impl PercpuField for u32 {
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     unsafe fn read<const OFFSET: usize>() -> Self {
         let value: u32;
@@ -138,6 +141,9 @@ unsafe impl PercpuField for u32 {
         value
     }
 
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     unsafe fn write<const OFFSET: usize>(value: Self) {
         // SAFETY: As in `read`, the store hits the calling CPU's `u32` field at `OFFSET`. The
@@ -172,6 +178,9 @@ unsafe impl PercpuField for u32 {
 // SAFETY: Each method is one `ldrb`/`strb` at `x20 + OFFSET`, and its `asm!` options are only
 // `nostack` and `preserves_flags`, so it is neither `pure`, `nomem` nor `readonly`.
 unsafe impl PercpuField for bool {
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     unsafe fn read<const OFFSET: usize>() -> Self {
         let value: u32;
@@ -190,6 +199,9 @@ unsafe impl PercpuField for bool {
         value != 0
     }
 
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     unsafe fn write<const OFFSET: usize>(value: Self) {
         // SAFETY: As in `read`, the store hits the calling CPU's `bool` field at `OFFSET`. The
@@ -212,6 +224,9 @@ unsafe impl PercpuField for bool {
 ///
 /// `OFFSET` must be the offset of the field that `_field` projects to, and x20 must point at the
 /// calling CPU's `arm64_percpu` (see `PercpuField::read`).
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub(super) unsafe fn arm64_read_percpu_field<T: PercpuField, const OFFSET: usize>(
     _field: fn(&Arm64Percpu) -> &T,
@@ -231,6 +246,9 @@ pub(super) unsafe fn arm64_read_percpu_field<T: PercpuField, const OFFSET: usize
 /// calling CPU's `arm64_percpu` (see `PercpuField::read`). `value` must be valid for that field:
 /// C++ and assembly read it and rely on what it holds (C++ indexes per-CPU arrays with `cpu_num`,
 /// for example). No Rust reference to the field may be live.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub(super) unsafe fn arm64_write_percpu_field<T: PercpuField, const OFFSET: usize>(
     _field: fn(&Arm64Percpu) -> &T,

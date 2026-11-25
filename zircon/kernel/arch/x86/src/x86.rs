@@ -179,6 +179,9 @@ pub unsafe fn read_msr32(msr_id: u32) -> u32 {
 /// The caller must ensure that `msr_id` is a valid MSR supported by the current CPU and that `val`
 /// contains valid configuration bits for that MSR. Writing invalid values or writing to an
 /// unsupported MSR will cause a General Protection Fault (#GP) or undefined behavior.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub unsafe fn write_msr(msr_id: u32, val: u64) {
     let low = val as u32;

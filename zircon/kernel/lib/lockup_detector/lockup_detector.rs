@@ -9,6 +9,10 @@
 //!
 //! Documentation for this library can be found in kernel/lib/lockup_detector/README.md.
 
+// TODO(https://fxbug.dev/581987928): Remove `#![coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#![coverage(off)]
+
 #[path = "diagnostics.rs"]
 mod diagnostics;
 #[path = "inline_impl.rs"]

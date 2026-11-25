@@ -115,6 +115,9 @@ enum SbiExtension {
 static SUPPORTED_EXTENSIONS: AtomicU32 = AtomicU32::new(0);
 
 /// Safely decode an SBI error code to `RiscvSbiError` without transmute UB.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 fn decode_sbi_error(err: i64) -> RiscvSbiError {
     match err {
@@ -165,6 +168,9 @@ unsafe fn sbi_call_0(eid: u64, fid: u64) -> RiscvSbiRet {
 /// SBI functions can stop a hart, reset the machine, or fence another hart's
 /// address space. The caller must pick a function whose effects are sound at the
 /// call site. The trap itself is register-only, per the SBI calling convention.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 unsafe fn sbi_call_1(eid: u64, fid: u64, arg0: u64) -> RiscvSbiRet {
     let mut a0: i64;
@@ -429,6 +435,9 @@ pub fn riscv64_sbi_init() {
 }
 
 /// Set the next timer interrupt deadline via SBI Timer extension.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn sbi_set_timer(stime_value: u64) -> RiscvSbiRet {
     // SAFETY: SBI Timer extension call.

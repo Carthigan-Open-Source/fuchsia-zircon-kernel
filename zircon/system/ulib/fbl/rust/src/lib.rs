@@ -5,6 +5,10 @@
 // https://opensource.org/licenses/MIT
 
 #![no_std]
+// TODO(https://fxbug.dev/581987928): Remove `#![cfg_attr(feature = "kernel", ...)]` once compiler
+// options can control atomic coverage counter updates.
+#![cfg_attr(feature = "kernel", feature(coverage_attribute))]
+#![cfg_attr(feature = "kernel", coverage(off))]
 
 extern crate self as fbl;
 

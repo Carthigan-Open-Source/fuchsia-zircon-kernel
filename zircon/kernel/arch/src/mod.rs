@@ -117,24 +117,36 @@ pub fn with_frame_pointers() -> bool {
 ///
 /// arch_blocking_disallowed() should only be true when interrupts are
 /// disabled.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn blocking_disallowed() -> bool {
     unsafe { cpp_arch_blocking_disallowed() }
 }
 
 /// Returns true if interrupts are disabled on the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn ints_disabled() -> bool {
     unsafe { cpp_arch_ints_disabled() }
 }
 
 /// Disable interrupts on the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn disable_ints() {
     unsafe { cpp_arch_disable_ints() }
 }
 
 /// Enable interrupts on the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn enable_ints() {
     unsafe { cpp_arch_enable_ints() }
@@ -163,12 +175,18 @@ zr::static_assert_size_and_align!(InterruptSavedState, 1, 1);
 
 /// Save the current interrupt state (specifically, whether interrupts are enabled)
 /// and disable interrupts on the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn arch_interrupt_save() -> InterruptSavedState {
     unsafe { cpp_arch_interrupt_save() }
 }
 
 /// Restore the interrupt state on the current CPU to a previously saved state.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn arch_interrupt_restore(state: InterruptSavedState) {
     unsafe { cpp_arch_interrupt_restore(state) }
@@ -184,6 +202,9 @@ pub struct InterruptDisableGuard {
 
 impl InterruptDisableGuard {
     /// Saves the current interrupt state and disables interrupts on the current CPU.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     pub fn new() -> Self {
         Self { state: arch_interrupt_save(), _not_send_sync: core::marker::PhantomData }
@@ -191,6 +212,9 @@ impl InterruptDisableGuard {
 }
 
 impl Drop for InterruptDisableGuard {
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     fn drop(&mut self) {
         arch_interrupt_restore(self.state);
@@ -207,12 +231,18 @@ pub fn curr_cpu_num() -> u32 {
 }
 
 /// Returns the maximum number of CPUs in the system.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn max_num_cpus() -> u32 {
     unsafe { cpp_arch_max_num_cpus() }
 }
 
 /// Return a reference to the high-level percpu struct for the calling CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn get_curr_percpu() -> &'static PerCpu {
     // SAFETY: `cpp_arch_get_curr_percpu` returns a valid, non-null, 64-byte-aligned `'static`
@@ -426,6 +456,9 @@ pub unsafe fn arch_copy_to_user_capture_faults(
 }
 
 /// Sets whether the current thread is allowed to block.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn set_blocking_disallowed(value: bool) {
     unsafe { cpp_arch_set_blocking_disallowed(value) }

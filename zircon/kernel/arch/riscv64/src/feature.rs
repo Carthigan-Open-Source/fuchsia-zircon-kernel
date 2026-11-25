@@ -27,6 +27,9 @@ static RISCV_CBOZ_SIZE: AtomicU32 = AtomicU32::new(64);
 static RISCV_VLENB: AtomicU64 = AtomicU64::new(0);
 
 /// Check if a feature is supported on the current system.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 fn has_feature(feature: RiscvFeature) -> bool {
     let bits = RISCV_FEATURES_BITS.load(Ordering::Relaxed);
@@ -52,6 +55,9 @@ pub fn has_zicboz() -> bool {
 }
 
 /// Check if the Supervisor Timer (Sstc) extension is supported.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn has_sstc() -> bool {
     has_feature(RiscvFeature::Sstc)

@@ -153,6 +153,9 @@ fn lapic_reg_read(offset: usize) -> u32 {
     }
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 fn lapic_reg_write(offset: usize, val: u32) {
     // SAFETY: X2APIC_ENABLED is initialized during local APIC init on BSP.
     if unsafe { X2APIC_ENABLED } {
@@ -476,6 +479,9 @@ pub extern "C" fn apic_send_mask_ipi(vector: u8, mask: u32, dm: ApicInterruptDel
 ///   service context, and `%gs.base` points to the calling CPU's `x86_percpu`.
 /// - Local APIC initialization (`apic_vm_init` and `apic_local_init`) has completed on the calling
 ///   CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 pub unsafe fn apic_issue_eoi() {
     if pv::PvEoi::get().eoi() {
         return;
@@ -486,6 +492,9 @@ pub unsafe fn apic_issue_eoi() {
 
 // If this function returns an error, timer state will not have
 // been changed.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 fn apic_timer_set_divide_value(v: u8) -> Result<(), Status> {
     let new_value = match v {
         1 => 0xb,
@@ -546,6 +555,9 @@ pub extern "C" fn apic_timer_unmask() {
     lapic_reg_and(LAPIC_REG_LVT_TIMER, !LVT_MASKED);
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[unsafe(no_mangle)]
 pub extern "C" fn apic_timer_stop() {
     let _irqd = InterruptDisableGuard::new();
@@ -557,6 +569,9 @@ pub extern "C" fn apic_timer_stop() {
     }
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[unsafe(no_mangle)]
 pub extern "C" fn apic_timer_set_oneshot(
     count: u32,
@@ -577,6 +592,9 @@ pub extern "C" fn apic_timer_set_oneshot(
     Ok(())
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[unsafe(no_mangle)]
 pub extern "C" fn apic_timer_set_tsc_deadline(deadline: u64) {
     debug_assert!(feature::x86_feature_test(feature::X86_FEATURE_TSC_DEADLINE));
@@ -593,6 +611,9 @@ pub extern "C" fn apic_timer_set_tsc_deadline(deadline: u64) {
 /// - CPL is 0, interrupts are disabled in the APIC timer interrupt handler, and `%gs.base` and
 ///   `PerCpu` are initialized on the calling CPU.
 /// - `TimerLock` is not currently held on the calling CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 pub(super) unsafe fn apic_timer_interrupt_handler() {
     // SAFETY: Discharged by this function's `# Safety` contract: called from the APIC timer
     // interrupt handler with interrupts disabled, `PerCpu` initialized, and `TimerLock` not held.

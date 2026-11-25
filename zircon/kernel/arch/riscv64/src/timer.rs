@@ -27,6 +27,9 @@ const _: () = assert!(core::mem::size_of::<DcfgRiscvGenericTimerDriver>() == 8);
 const _: () = assert!(core::mem::align_of::<DcfgRiscvGenericTimerDriver>() == 4);
 
 /// Read the current architectural timer ticks from the `time` CSR.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn riscv_sbi_current_ticks() -> zx_ticks_t {
     // SAFETY: Reading the time CSR has no side effects and returns the hardware timebase counter.
@@ -34,6 +37,9 @@ pub fn riscv_sbi_current_ticks() -> zx_ticks_t {
 }
 
 /// Program the next oneshot timer deadline in ticks.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 pub fn riscv_sbi_set_oneshot_timer(mut deadline: zx_ticks_t) -> Result<(), Status> {
     debug_assert!(arch_ints_disabled());
 
@@ -58,6 +64,9 @@ pub fn riscv_sbi_set_oneshot_timer(mut deadline: zx_ticks_t) -> Result<(), Statu
 }
 
 /// Stop the hardware timer interrupt on the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 pub fn riscv_sbi_timer_stop() -> Result<(), Status> {
     // SAFETY: Disabling supervisor timer interrupt in SIE CSR.
     unsafe { riscv64_csr_clear::<RISCV64_CSR_SIE>(RISCV64_CSR_SIE_STIE) };
@@ -73,6 +82,9 @@ pub fn riscv_sbi_timer_shutdown() -> Result<(), Status> {
 }
 
 /// Interrupt handler called when a supervisor timer exception occurs.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[unsafe(no_mangle)]
 pub extern "C" fn riscv64_timer_exception() {
     // SAFETY: Acknowledging timer interrupt by masking STIE in SIE CSR.
@@ -87,6 +99,9 @@ static TIMER_INITIALIZED: core::sync::atomic::AtomicBool =
 /// Returns true once the timer driver has completed early initialization: the
 /// ticks-to-time ratio and the initial ticks are set, so a raw ticks read can be
 /// placed on the timelines.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn timer_is_initialized() -> bool {
     TIMER_INITIALIZED.load(core::sync::atomic::Ordering::Relaxed)

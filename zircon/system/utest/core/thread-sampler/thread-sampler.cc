@@ -309,12 +309,6 @@ TEST(ThreadSampler, NonRunningThread) {
 }
 
 TEST(ThreadSampler, HighFrequency) {
-#if defined(SKIP_HIGH_FREQUENCY_SAMPLER_TEST)
-  // TODO(https://fxbug.dev/579382913): Re-enable once high-frequency sampling
-  // with coverage-instrumented kernel spinlocks no longer stalls cuckoo tests.
-  ZXTEST_SKIP("Skipping HighFrequency under coverage (https://fxbug.dev/579382913)");
-#endif
-
   // Start the thread sampler a large number of threads at a high frequency to stress the sampler.
 
   // We use a larger buffer size than the other tests. We need enough buffer room that the buffers

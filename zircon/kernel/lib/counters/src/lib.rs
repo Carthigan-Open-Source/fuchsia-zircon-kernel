@@ -91,11 +91,17 @@ unsafe extern "C" {
 pub struct CounterDesc;
 
 impl CounterDesc {
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     pub const fn new() -> Self {
         Self
     }
 
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     pub fn begin(&self) -> *const Descriptor {
         ptr::addr_of!(kcountdesc_begin)
@@ -175,6 +181,9 @@ impl Counter {
         Self { descriptor }
     }
 
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     fn index(self) -> usize {
         let desc_addr = self.descriptor as usize;
@@ -182,6 +191,9 @@ impl Counter {
         desc_addr.wrapping_sub(begin_addr) / size_of::<Descriptor>()
     }
 
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     fn slot_for_cpu(self, p: &PerCpu) -> &AtomicI64 {
         // SAFETY: `p.counters` points to this CPU's slice of the counters arena,
@@ -189,6 +201,9 @@ impl Counter {
         unsafe { &*p.counters.wrapping_add(self.index()).cast::<AtomicI64>() }
     }
 
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     fn slot(self) -> &'static AtomicI64 {
         self.slot_for_cpu(PerCpu::get_current())
@@ -225,18 +240,27 @@ impl Counter {
     }
 
     /// Return the value of the calling cpu's slot for this counter.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     pub fn value_curr_cpu(self) -> i64 {
         self.slot().load(Ordering::Relaxed)
     }
 
     /// Set the value of calling cpu's slot to `value`. No memory order is implied.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     pub fn set(self, value: u64) {
         self.slot().store(value as i64, Ordering::Relaxed);
     }
 
     /// Add the given delta value to the calling CPU's counter slot.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     pub fn add(self, delta: i64) {
         let slot = self.slot();
@@ -245,6 +269,9 @@ impl Counter {
 
     /// Update the calling CPU's counter slot to the minimum of its current value and the given
     /// value.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     pub fn min(self, value: i64) {
         let slot = self.slot();
@@ -256,6 +283,9 @@ impl Counter {
 
     /// Update the calling CPU's counter slot to the maximum of its current value and the given
     /// value.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     pub fn max(self, value: i64) {
         let slot = self.slot();

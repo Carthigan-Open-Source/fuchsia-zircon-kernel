@@ -80,6 +80,9 @@ impl<T> BootStatic<T> {
         Self(UnsafeCell::new(val))
     }
 
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     const fn get(&self) -> *mut T {
         self.0.get()
@@ -483,6 +486,9 @@ x86_cpuid_bit! {X86_FEATURE_INVLPGB, ExtAddressSizes, 1, 3}
 ///
 /// The caller must ensure that `leaf_val <= MAX_SUPPORTED_CPUID` and that for `leaf_val != 6`
 /// (`ThermalAndPower`), no concurrent write to `CPUID[leaf_val as usize]` races with this read.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 unsafe fn read_standard_cpuid_leaf(leaf_val: u32) -> CpuidLeaf {
     debug_assert!(leaf_val <= MAX_SUPPORTED_CPUID);
@@ -530,6 +536,9 @@ fn write_cpuid_leaf_6(leaf: CpuidLeaf) {
 }
 
 /// Returns the cached [`CpuidLeaf`] for `leaf_val` (`x86_get_cpuid_leaf`).
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 fn x86_get_cpuid_leaf_raw(leaf_val: u32) -> Option<CpuidLeaf> {
     // SAFETY: `MAX_*_CPUID`, `G_CPUID_READY`, `CPUID_HYP`, and `CPUID_EXT` are populated on CPU 0
@@ -576,6 +585,9 @@ pub fn x86_get_cpuid_leaf(leaf: X86CpuidLeafNum) -> Option<CpuidLeaf> {
 }
 
 /// Tests whether the CPUID feature `bit` is set in the cached CPUID tables (`x86_feature_test`).
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn x86_feature_test(bit: X86CpuidBit) -> bool {
     debug_assert!(bit.word <= 3 && bit.bit <= 31);

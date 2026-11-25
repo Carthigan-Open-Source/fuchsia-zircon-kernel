@@ -171,6 +171,9 @@ impl PvEoi {
     }
 
     /// Get the current CPU's PvEoi instance.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     pub fn get() -> &'static Self {
         let cpu = arch::curr_cpu_num() as usize;
         debug_assert!(cpu < SMP_MAX_CPUS);
@@ -208,6 +211,9 @@ impl PvEoi {
     /// Attempt to acknowledge and signal an end-of-interrupt (EOI) for the current CPU via a
     /// paravirtual interface. If a fast acknowledge was not available, the function returns
     /// false and the caller must signal an EOI via the legacy mechanism.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     pub fn eoi(&self) -> bool {
         if !self.enabled.load(Ordering::Relaxed) {
             return false;

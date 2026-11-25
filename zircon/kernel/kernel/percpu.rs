@@ -419,6 +419,9 @@ impl PerCpu {
     /// # Safety
     ///
     /// The caller must guarantee that `(cpu_num as usize) < Self::processor_count()`.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline]
     pub unsafe fn get(cpu_num: cpu_num_t) -> &'static Self {
         debug_assert!((cpu_num as usize) < Self::processor_count());
@@ -434,12 +437,18 @@ impl PerCpu {
     ///
     /// This is the preferred accessor when the current CPU is meant, as it reads the architecture
     /// per-CPU pointer directly without indexing `PROCESSOR_INDEX`.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     pub fn get_current() -> &'static Self {
         crate::arch_rs::get_curr_percpu()
     }
 
     /// Returns the number of percpu instances.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     pub fn processor_count() -> usize {
         // `Ordering::Relaxed` suffices because `PROCESSOR_COUNT` is written once on CPU 0 before
@@ -629,6 +638,9 @@ impl PerCpu {
 
     /// Returns the currently active [`ChainLockTransaction`] pointer on this CPU, or null if none
     /// is active.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     pub fn active_cl_transaction(&self) -> *mut ChainLockTransaction {
         // `Ordering::Relaxed` suffices because `active_cl_transaction` is only accessed on the
@@ -647,6 +659,9 @@ impl PerCpu {
     ///   [`ChainLockTransaction`] owned by the current execution context that remains valid,
     ///   pinned, and not mutably aliased (with interrupts disabled) until cleared or replaced by a
     ///   subsequent call to `set_active_cl_transaction`.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     pub unsafe fn set_active_cl_transaction(&self, ptr: *mut ChainLockTransaction) {
         // `Ordering::Relaxed` suffices because `active_cl_transaction` is only accessed on the

@@ -73,6 +73,9 @@ pub const SMP_MAX_CPUS: usize =
 /// Returns `true` if `num` names a CPU the kernel was built to support.
 ///
 /// Mirrors `is_valid_cpu_num()` from `zircon/kernel/include/kernel/cpu.h`.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline]
 pub const fn is_valid_cpu_num(num: cpu_num_t) -> bool {
     (num as usize) < SMP_MAX_CPUS
@@ -82,6 +85,9 @@ pub const fn is_valid_cpu_num(num: cpu_num_t) -> bool {
 /// number.
 ///
 /// Mirrors `cpu_num_to_mask()` from `zircon/kernel/include/kernel/cpu.h`.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline]
 pub const fn cpu_num_to_mask(num: cpu_num_t) -> cpu_mask_t {
     if !is_valid_cpu_num(num) {

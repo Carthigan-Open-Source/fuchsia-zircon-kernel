@@ -78,6 +78,9 @@ pub fn riscv64_read_percpu_ptr() -> *mut Riscv64Percpu {
 }
 
 /// Reads a 32-bit field directly from the `s11` per-CPU pointer register.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 unsafe fn read_percpu_u32<const OFFSET: usize>() -> u32 {
     let val: u32;
@@ -94,6 +97,9 @@ unsafe fn read_percpu_u32<const OFFSET: usize>() -> u32 {
 }
 
 /// Writes a 32-bit field directly to the `s11` per-CPU pointer register.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 unsafe fn write_percpu_u32<const OFFSET: usize>(val: u32) {
     // SAFETY: Single-instruction sw relative to s11 percpu pointer.

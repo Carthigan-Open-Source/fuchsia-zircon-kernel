@@ -57,6 +57,11 @@ rustc_library("fbl") {
 
   if (is_kernel) {
     features = [ "kernel" ]
+
+    # TODO(https://fxbug.dev/581987928): Remove once compiler options can control
+    # atomic coverage counter updates without `#![feature(coverage_attribute)]`.
+    configs += [ "//build/config/rust:no_features" ]
+    configs -= [ "//build/config/rust:no_features" ]
   }
 }
 

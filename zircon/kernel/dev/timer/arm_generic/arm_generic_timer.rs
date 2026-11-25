@@ -101,6 +101,9 @@ fn read_cntps_ctl() -> u32 {
     TIMER_REG_CNTPS_CTL.read() as u32
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 fn write_cntp_ctl(val: u32) {
     ltracef_level!(3, "cntp_ctl: 0x{:x} {:x}\n", val, read_cntp_ctl());
     if libarch::arm64::CURRENT_EL.read().el() == 2 {
@@ -111,6 +114,9 @@ fn write_cntp_ctl(val: u32) {
     libarch::arm64::isb();
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 fn write_cntv_ctl(val: u32) {
     ltracef_level!(3, "cntv_ctl: 0x{:x} {:x}\n", val, read_cntv_ctl());
     if libarch::arm64::CURRENT_EL.read().el() == 2 {
@@ -121,12 +127,18 @@ fn write_cntv_ctl(val: u32) {
     libarch::arm64::isb();
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 fn write_cntps_ctl(val: u32) {
     ltracef_level!(3, "cntps_ctl: 0x{:x} {:x}\n", val, read_cntps_ctl());
     TIMER_REG_CNTPS_CTL.write(val as u64);
     libarch::arm64::isb();
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 fn write_cntp_cval(val: u64) {
     ltracef_level!(3, "cntp_cval: 0x{:016x}, {}\n", val, val);
     if libarch::arm64::CURRENT_EL.read().el() == 2 {
@@ -137,6 +149,9 @@ fn write_cntp_cval(val: u64) {
     libarch::arm64::isb();
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 fn write_cntv_cval(val: u64) {
     ltracef_level!(3, "cntv_cval: 0x{:016x}, {}\n", val, val);
     if libarch::arm64::CURRENT_EL.read().el() == 2 {
@@ -147,6 +162,9 @@ fn write_cntv_cval(val: u64) {
     libarch::arm64::isb();
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 fn write_cntps_cval(val: u64) {
     ltracef_level!(3, "cntps_cval: 0x{:016x}, {}\n", val, val);
     TIMER_REG_CNTPS_CVAL.write(val);
@@ -157,6 +175,9 @@ fn read_zero() -> u64 {
     0
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 fn read_cntpct_a73() -> u64 {
     // Workaround for Cortex-A73 erratum 858921.
     // Fix will be applied to all cores, as two consecutive reads should be
@@ -167,6 +188,9 @@ fn read_cntpct_a73() -> u64 {
     if (((old_read ^ new_read) >> 32) & 1) != 0 { old_read } else { new_read }
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 fn read_cntvct_a73() -> u64 {
     // Workaround for Cortex-A73 erratum 858921.
     // Fix will be applied to all cores, as two consecutive reads should be
@@ -177,10 +201,16 @@ fn read_cntvct_a73() -> u64 {
     if (((old_read ^ new_read) >> 32) & 1) != 0 { old_read } else { new_read }
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 fn read_cntpct() -> u64 {
     TIMER_REG_CNTPCT.read()
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 fn read_cntvct() -> u64 {
     TIMER_REG_CNTVCT.read()
 }
@@ -218,6 +248,9 @@ impl AtomicReadArmCounter {
         Self(AtomicPtr::new(func as *mut ()))
     }
 
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline]
     fn load(&self, order: Ordering) -> ReadArmCounterFunc {
         // SAFETY: `self.0` is only ever initialized or updated with valid `ReadArmCounterFunc`
@@ -261,6 +294,9 @@ impl AtomicReadArmCounter {
 //
 static READ_ARM_COUNTER: AtomicReadArmCounter = AtomicReadArmCounter::new(read_zero);
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline]
 fn reg_procs() -> &'static TimerRegProcs {
     match TIMER_ASSIGNMENT.load(Ordering::Relaxed) {
@@ -270,16 +306,25 @@ fn reg_procs() -> &'static TimerRegProcs {
     }
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline]
 fn write_ctl(val: u32) {
     (reg_procs().write_ctl)(val);
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline]
 fn write_cval(val: u64) {
     (reg_procs().write_cval)(val);
 }
 
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 extern "C" fn platform_tick(_cookie: *mut c_void) {
     write_ctl(0);
     // SAFETY: `platform_tick` is registered as the timer interrupt handler and only invoked
@@ -306,6 +351,9 @@ const GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES: u8 = 0b1000;
 /// monotonic ticks value provided by timer_current_mono_ticks. This ticks value is the raw counter
 /// adjusted by a constant used to make the ticks timeline start ticking from 0 when the system
 /// boots.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn platform_current_raw_ticks_synchronized<const FLAGS: u8>() -> zx_ticks_t {
     // Make certain that any reads of the raw system timer are guaranteed to take
@@ -433,6 +481,9 @@ macro_rules! define_raw_ticks_exports {
     ($( $name:ident => $flags:expr ),* $(,)?) => {
         $(
             /// FFI entry point for synchronized raw tick reads.
+            // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options
+            // can control atomic coverage counter updates.
+            #[coverage(off)]
             #[unsafe(no_mangle)]
             pub extern "C" fn $name() -> zx_ticks_t {
                 platform_current_raw_ticks_synchronized::<$flags>()
@@ -458,6 +509,9 @@ pub fn platform_convert_early_ticks(sample: EarlyTicks) -> zx_ticks_t {
 }
 
 /// API to set/clear a hardware timer that is responsible for calling timer_tick() when it fires.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 pub fn platform_set_oneshot_timer(mut deadline: zx_ticks_t) -> Result<(), Status> {
     debug_assert!(ints_disabled());
 
@@ -475,6 +529,9 @@ pub fn platform_set_oneshot_timer(mut deadline: zx_ticks_t) -> Result<(), Status
 }
 
 /// Stops the hardware timer on the calling CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 pub fn platform_stop_timer() {
     write_ctl(0);
     PLATFORM_TIMER_CANCEL_COUNTER.add(1);
