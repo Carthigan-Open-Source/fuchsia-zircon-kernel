@@ -6924,4 +6924,213 @@ mod vmo_rs {
         drop(anon_clone2);
         drop(anon_vmo);
     }
+
+    struct HiddenMarkerFixture {
+        _root: RefPtr<VmObjectPaged>,
+        c1: RefPtr<VmObjectPaged>,
+        c2: RefPtr<VmObjectPaged>,
+        hidden: RefPtr<VmCowPages>,
+    }
+
+    /// Builds a pager-backed hierarchy whose hidden parent holds `Marker(1)` at offset 0 shared by
+    /// the two returned children.
+    fn make_pager_hidden_marker() -> Result<HiddenMarkerFixture, Status> {
+        let (root, _) =
+            make_committed_pager_vmo::<1>(/*trap_dirty=*/ false, /*resizable=*/ false)?;
+        let c1 = root.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            true,
+        )?;
+        c1.zero_range(0, PAGE_SIZE)?;
+        let c2 = c1.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            true,
+        )?;
+        let c1_paged = VmObject::downcast_paged(c1).ok_or(Status::INTERNAL)?;
+        let c2_paged = VmObject::downcast_paged(c2).ok_or(Status::INTERNAL)?;
+        let hidden = c1_paged
+            .debug_get_cow_pages()
+            .and_then(|cow| cow.debug_get_parent())
+            .ok_or(Status::INTERNAL)?;
+        Ok(HiddenMarkerFixture { _root: root, c1: c1_paged, c2: c2_paged, hidden })
+    }
+
+    /// Builds an anonymous hierarchy whose hidden parent holds `Marker(1)` at offset 0 (via zero
+    /// page dedup) shared by the two returned children.
+    fn make_anon_hidden_marker() -> Result<HiddenMarkerFixture, Status> {
+        let val: u32 = 42;
+        let root = VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE)?;
+        root.write(0, &val.to_ne_bytes())?;
+        let c1 = root.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            true,
+        )?;
+        c1.write(0, &0u32.to_ne_bytes())?;
+        let c2 = c1.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            true,
+        )?;
+        let c1_paged = VmObject::downcast_paged(c1).ok_or(Status::INTERNAL)?;
+        let c2_paged = VmObject::downcast_paged(c2).ok_or(Status::INTERNAL)?;
+        let hidden = c1_paged
+            .debug_get_cow_pages()
+            .and_then(|cow| cow.debug_get_parent())
+            .ok_or(Status::INTERNAL)?;
+        let page = hidden.debug_get_page(0).ok_or(Status::INTERNAL)?;
+        if !hidden.dedup_zero_page(page, 0) {
+            return Err(Status::INTERNAL);
+        }
+        Ok(HiddenMarkerFixture { _root: root, c1: c1_paged, c2: c2_paged, hidden })
+    }
+
+    /// Tests that `zero_range` decrements and removes hidden ancestor zero markers.
+    #[test]
+    fn vmo_zero_decrements_hidden_marker_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        for fixture in
+            [unwrap_ok!(make_pager_hidden_marker()), unwrap_ok!(make_anon_hidden_marker())]
+        {
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(1u32, fixture.hidden.debug_get_marker_share_count(0));
+
+            assert_ok!(fixture.c1.zero_range(0, PAGE_SIZE));
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(0u32, fixture.hidden.debug_get_marker_share_count(0));
+
+            assert_ok!(fixture.c2.zero_range(0, PAGE_SIZE));
+            assert_true!(fixture.hidden.debug_is_empty(0));
+        }
+    }
+
+    /// Tests that `commit_range` decrements and removes hidden ancestor zero markers.
+    #[test]
+    fn vmo_commit_decrements_hidden_marker_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        for fixture in
+            [unwrap_ok!(make_pager_hidden_marker()), unwrap_ok!(make_anon_hidden_marker())]
+        {
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(1u32, fixture.hidden.debug_get_marker_share_count(0));
+
+            // Commit disables zero-fork queue placement and still forks/decrements the marker.
+            assert_ok!(fixture.c1.commit_range(0, PAGE_SIZE));
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(0u32, fixture.hidden.debug_get_marker_share_count(0));
+            if pmm::page_queues().reclaim_is_only_pager_backed() {
+                let page =
+                    unwrap_some!(unwrap_some!(fixture.c1.debug_get_cow_pages()).debug_get_page(0));
+                // SAFETY: `page` is owned by `fixture.c1` (in the page queues) while it is live.
+                assert_false!(unsafe {
+                    pmm::page_queues().debug_page_is_anonymous_zero_fork(page)
+                });
+            }
+
+            // Writing forks with `zero_fork = true` and removes the last share of the marker.
+            assert_ok!(fixture.c2.write(0, &0u32.to_ne_bytes()));
+            assert_true!(fixture.hidden.debug_is_empty(0));
+            if pmm::page_queues().reclaim_is_only_pager_backed() {
+                let page =
+                    unwrap_some!(unwrap_some!(fixture.c2.debug_get_cow_pages()).debug_get_page(0));
+                // SAFETY: `page` is owned by `fixture.c2` (in the page queues) while it is live.
+                assert_true!(unsafe { pmm::page_queues().debug_page_is_anonymous_zero_fork(page) });
+            }
+        }
+    }
+
+    /// Tests that `supply_pages(TransferData)` decrements and removes hidden ancestor zero markers.
+    #[test]
+    fn vmo_supply_decrements_hidden_marker_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        fn supply_page(dst: &RefPtr<VmObjectPaged>) -> Result<(), Status> {
+            let aux = VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE)?;
+            aux.commit_range(0, PAGE_SIZE)?;
+            stack_pin_init!(let pages = VmPageSpliceList::new());
+            aux.take_pages(0, PAGE_SIZE, pages.as_mut())?;
+            dst.supply_pages(0, PAGE_SIZE, pages.as_mut(), SupplyOptions::TransferData)
+        }
+
+        for fixture in
+            [unwrap_ok!(make_pager_hidden_marker()), unwrap_ok!(make_anon_hidden_marker())]
+        {
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(1u32, fixture.hidden.debug_get_marker_share_count(0));
+
+            assert_ok!(supply_page(&fixture.c1));
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(0u32, fixture.hidden.debug_get_marker_share_count(0));
+
+            assert_ok!(supply_page(&fixture.c2));
+            assert_true!(fixture.hidden.debug_is_empty(0));
+        }
+    }
+
+    /// Tests hidden zero marker share-count behavior when cloning in anonymous and pager trees.
+    #[test]
+    fn vmo_clone_hidden_marker_share_count_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let val: u32 = 42;
+
+        // Anonymous (PCM) tree: cloning c1 gives a3 an empty slot (no ParentContent marker), so a3
+        // does not share `hidden`'s marker and its share count stays 1.
+        let anon = unwrap_ok!(make_anon_hidden_marker());
+        assert_true!(anon.hidden.tree_has_parent_content_markers());
+        assert_eq!(1u32, anon.hidden.debug_get_marker_share_count(0));
+
+        let a3 = unwrap_ok!(anon.c1.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            true,
+        ));
+        assert_eq!(1u32, anon.hidden.debug_get_marker_share_count(0));
+
+        assert_ok!(anon.c1.write(0, &val.to_ne_bytes()));
+        assert_eq!(0u32, anon.hidden.debug_get_marker_share_count(0));
+        assert_ok!(anon.c2.write(0, &val.to_ne_bytes()));
+        assert_true!(anon.hidden.debug_is_empty(0));
+
+        let mut read_buf = [MaybeUninit::<u8>::uninit(); 4];
+        let bytes = unwrap_ok!(a3.read(0, &mut read_buf));
+        let mut word = [0u8; 4];
+        word.copy_from_slice(bytes);
+        assert_eq!(0u32, u32::from_ne_bytes(word));
+
+        // Pager-backed (non-PCM) tree: cloning c1 gives p3 an empty slot that sees `hidden`'s
+        // marker, so its share count increments to 2 and drops back to empty after all 3 fork.
+        let pager = unwrap_ok!(make_pager_hidden_marker());
+        assert_false!(pager.hidden.tree_has_parent_content_markers());
+        assert_eq!(1u32, pager.hidden.debug_get_marker_share_count(0));
+
+        let p3 = unwrap_ok!(pager.c1.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            true,
+        ));
+        assert_eq!(2u32, pager.hidden.debug_get_marker_share_count(0));
+
+        assert_ok!(pager.c1.write(0, &val.to_ne_bytes()));
+        assert_eq!(1u32, pager.hidden.debug_get_marker_share_count(0));
+        assert_ok!(pager.c2.write(0, &val.to_ne_bytes()));
+        assert_eq!(0u32, pager.hidden.debug_get_marker_share_count(0));
+        assert_ok!(p3.write(0, &val.to_ne_bytes()));
+        assert_true!(pager.hidden.debug_is_empty(0));
+    }
 }

@@ -983,10 +983,9 @@ void VmCowPages::DeadTransitionRootLocked() {
     freed_list.FreePages(this);
     DEBUG_ASSERT(page_list_locked().IsEmpty());
   } else {
-    // Hidden nodes might have markers left in them (due to markers not being ref counted), but all
-    // pages and references should have been cleaned up when its children went away. Clear out any
-    // such markers, as would have happened if this node had been merged with its child.
-    DEBUG_ASSERT(page_list_locked().HasNoPageOrRef());
+    // All pages, references, and markers should have been cleaned up when this hidden node's
+    // children went away (or merged into its remaining child).
+    DEBUG_ASSERT(page_list_locked().HasNoPageRefOrMarker());
     page_list_locked().Clear();
   }
 
@@ -1031,10 +1030,9 @@ fbl::RefPtr<VmCowPages> VmCowPages::DeadTransitionLocked(const LockedPtr& parent
     freed_list.FreePages(this);
     DEBUG_ASSERT(page_list_locked().IsEmpty());
   } else {
-    // Hidden nodes might have markers left in them (due to markers not being ref counted), but all
-    // pages and references should have been cleaned up when its children went away. Clear out any
-    // such markers, as would have happened if this node had been merged with its child.
-    DEBUG_ASSERT(page_list_locked().HasNoPageOrRef());
+    // All pages, references, and markers should have been cleaned up when this hidden node's
+    // children went away (or merged into its remaining child).
+    DEBUG_ASSERT(page_list_locked().HasNoPageRefOrMarker());
     page_list_locked().Clear();
   }
 
@@ -1455,7 +1453,7 @@ VmCowPages::ParentAndRange VmCowPages::FindParentAndRangeForCloneLocked(
 }
 
 zx::result<VmCowPages::LockedRefPtr> VmCowPages::CloneNewHiddenParentLocked(
-    uint64_t offset, uint64_t limit, uint64_t size, VmPageList&& initial_page_list,
+    uint64_t offset, uint64_t limit, uint64_t size, VmPageList& initial_page_list,
     AttributionTracker&& initial_page_list_tracker, const LockedPtr& parent) {
   AssertCanary();
 
@@ -1658,7 +1656,7 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CloneNewHiddenParentLocked(
 }
 
 zx::result<VmCowPages::LockedRefPtr> VmCowPages::CloneChildLocked(
-    uint64_t offset, uint64_t limit, uint64_t size, VmPageList&& initial_page_list,
+    uint64_t offset, uint64_t limit, uint64_t size, VmPageList& initial_page_list,
     AttributionTracker&& initial_page_list_tracker, const LockedPtr& parent) {
   AssertCanary();
 
@@ -1781,9 +1779,10 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CreateCloneLocked(SnapshotType 
 
   if (unidirectional) {
     ParentAndRange child_range = FindParentAndRangeForCloneLocked(range.offset, range.len, false);
+    VmPageList empty_page_list;
 
     return child_range.parent.locked_or(this).CloneChildLocked(
-        child_range.parent_offset, child_range.parent_limit, child_range.size, VmPageList(),
+        child_range.parent_offset, child_range.parent_limit, child_range.size, empty_page_list,
         AttributionTracker(), child_range.grandparent);
   }
 
@@ -1812,7 +1811,7 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CreateCloneLocked(SnapshotType 
   // To account for any errors that result in needing to roll back we remember the range we have
   // processed the share counts for.
   uint64_t shared_end = range.offset;
-  auto rollback = fit::defer([this, &range, &shared_end, compression]() {
+  auto rollback = fit::defer([this, &range, &shared_end, &page_list, compression]() {
     AssertHeld(lock_ref());
 
     // Decrement the share count on all pages. As every page we can see is also owned by this, and
@@ -1829,8 +1828,16 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CreateCloneLocked(SnapshotType 
             DEBUG_ASSERT(share_count > 0);
             compression->SetMetadata(p->Reference(), share_count - 1);
           } else if (p->IsMarker()) {
-            DEBUG_ASSERT(p->GetMarkerShareCount() > 0);
-            p->DecrementMarkerShareCount();
+            // In non-PCM trees, all visible markers had their share count incremented below. In
+            // PCM trees, a slot that was already a marker was not incremented, but a Page or
+            // Reference that we incremented (and recorded as ParentContent in `page_list`) may
+            // have been concurrently converted into a Marker by zero-page dedup or compression
+            // while the ancestor's lock was dropped.
+            if (!tree_has_parent_content_markers() ||
+                page_list.Lookup(this_offset - range.offset) != nullptr) {
+              DEBUG_ASSERT(p->GetMarkerShareCount() > 0);
+              p->DecrementMarkerShareCount();
+            }
           }
           return ZX_ERR_NEXT;
         },
@@ -1862,7 +1869,11 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CreateCloneLocked(SnapshotType 
           } else if (p->IsReference()) {
             VmPageOrMarker::ReferenceValue ref = p->Reference();
             compression->SetMetadata(ref, compression->GetMetadata(ref) + 1);
-          } else if (p->IsMarker()) {
+          } else if (p->IsMarker() && !tree_has_parent_content_markers()) {
+            // Only increment marker share counts when the clone will actually see the marker.
+            // When `tree_has_parent_content_markers()` is true, we did not insert a ParentContent
+            // marker in the clone's page list above, so the clone's empty slot already represents
+            // zero and does not reference this hidden ancestor's marker.
             p.IncrementMarkerShareCount();
           }
           shared_end = cow_clone_offset + kPageSize;
@@ -1890,14 +1901,13 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CreateCloneLocked(SnapshotType 
 
   // If we found a hidden node to be our parent, then we can just hang a new node under that,
   // otherwise we need to also create a new hidden node to place this and the new child under.
-  auto result =
-      child_range.parent.locked_or(this).is_hidden()
-          ? child_range.parent.locked().CloneChildLocked(
-                child_range.parent_offset, child_range.parent_limit, child_range.size,
-                ktl::move(page_list), ktl::move(page_list_tracker), child_range.grandparent)
-          : child_range.parent.locked_or(this).CloneNewHiddenParentLocked(
-                child_range.parent_offset, child_range.parent_limit, child_range.size,
-                ktl::move(page_list), ktl::move(page_list_tracker), child_range.grandparent);
+  auto result = child_range.parent.locked_or(this).is_hidden()
+                    ? child_range.parent.locked().CloneChildLocked(
+                          child_range.parent_offset, child_range.parent_limit, child_range.size,
+                          page_list, ktl::move(page_list_tracker), child_range.grandparent)
+                    : child_range.parent.locked_or(this).CloneNewHiddenParentLocked(
+                          child_range.parent_offset, child_range.parent_limit, child_range.size,
+                          page_list, ktl::move(page_list_tracker), child_range.grandparent);
   // If everything went well then we can finally cancel the rollback and let the clone own the
   // content we added the share counts for.
   if (result.is_ok()) {
@@ -2034,13 +2044,13 @@ bool VmCowPages::MergeContentWithChildLocked() {
   __UNINITIALIZED BatchPQUpdateBacklink page_backlink_updater(&child);
   bool all_merged = page_list_locked().MergeRangeOnto(
       [&](VmPageOrMarker* src, VmPageOrMarker* dst, uint64_t off) __ALWAYS_INLINE {
-        // Never overwrite any actual content in the destination.
-        if (dst->IsPageOrRef()) {
+        // Never overwrite any actual content or zero marker in the destination.
+        if (dst->IsPageOrRef() || dst->IsMarker()) {
           return;
         }
 
         // Account for the edits we will make to the page list.
-        DEBUG_ASSERT(!src->IsParentContent() && !dst->IsPageOrRef());
+        DEBUG_ASSERT(!src->IsParentContent() && !dst->IsPageOrRef() && !dst->IsMarker());
         const bool src_populated = src->IsPageOrRef();
         const bool dst_populated = dst->IsParentContent();
         if (src_populated) {
@@ -2054,19 +2064,19 @@ bool VmCowPages::MergeContentWithChildLocked() {
         }
 
         // If using parent content markers then any marker we are moving from src can become an
-        // empty slot in the destination. We already know that dst does not have any page or ref so
-        // clearing dst is guaranteed to not delete content.
+        // empty slot in the destination. We already know that dst does not have any page, ref, or
+        // marker so clearing dst is guaranteed to not delete content.
         if (src->IsMarker() && child.node_has_parent_content_markers()) {
           DEBUG_ASSERT(dst->IsEmpty() || dst->IsParentContent());
+          DEBUG_ASSERT(src->GetMarkerShareCount() == 0);
           *dst = VmPageOrMarker::Empty();
+          *src = VmPageOrMarker::Empty();
           return;
         }
 
-        // Either moving some content that the child was referring to in the parent from the parent
-        // into the child, or both parent and child ended up with a marker, in which case the move
-        // is a safe no-op.
-        DEBUG_ASSERT(dst->IsEmpty() || dst->IsParentContent() ||
-                     (dst->IsMarker() && src->IsMarker()));
+        // Moving content that the child was referring to in the parent from the parent into the
+        // child.
+        DEBUG_ASSERT(dst->IsEmpty() || dst->IsParentContent());
         if (src->IsReference()) {
           // A regular reference we can move, a temporary reference we need to turn back into its
           // page so we can move it. To determine if we have a temporary reference we can just
@@ -2085,6 +2095,7 @@ bool VmCowPages::MergeContentWithChildLocked() {
         if (src->IsPage()) {
           page_backlink_updater.Push(src->Page(), off);
         }
+        DEBUG_ASSERT(child.is_hidden() || GetShareCount(src) == 0);
         *dst = ktl::move(*src);
       },
       child.page_list_locked(), merge_start_offset, merge_end_offset);
@@ -2119,7 +2130,9 @@ bool VmCowPages::MergeContentWithChildLocked() {
     });
   }
 
-  // If the merge was successful then clear out any remaining markers etc that might have remained.
+  // All pages, references, and markers should have been merged into the child or already removed;
+  // clear any remaining empty page list nodes.
+  DEBUG_ASSERT(page_list_locked().HasNoPageRefOrMarker());
   page_list_locked().Clear();
 
   // Merge any cursors into the remaining child only after the merge is guaranteed to succeed, and
@@ -2240,7 +2253,7 @@ void VmCowPages::DecrementCowContentShareCount(const VmPageOrMarker& content, ui
   // Only hidden nodes have content with a non-zero share count.
   DEBUG_ASSERT(is_hidden());
 
-  // Release the reference we held to the forked page.
+  // Release the reference we held to the forked content.
   if (content.IsPage()) {
     vm_page_t* page = content.Page();
     if (page->object.share_count > 0) {
@@ -2257,8 +2270,7 @@ void VmCowPages::DecrementCowContentShareCount(const VmPageOrMarker& content, ui
 
       list.List()->push_back(page);
     }
-  } else {
-    DEBUG_ASSERT(content.IsReference());
+  } else if (content.IsReference()) {
     uint32_t prev = compression->GetMetadata(content.Reference());
     if (prev > 0) {
       compression->SetMetadata(content.Reference(), prev - 1);
@@ -2266,6 +2278,16 @@ void VmCowPages::DecrementCowContentShareCount(const VmPageOrMarker& content, ui
       VmPageOrMarker removed = page_list_locked().RemoveContent(offset);
       compression->Free(removed.ReleaseReference());
       continuous_attribution_tracker_locked().Decrement(1);
+    }
+  } else {
+    DEBUG_ASSERT(content.IsMarker());
+    if (content.GetMarkerShareCount() > 0) {
+      VmPageOrMarkerRef slot = page_list_locked().LookupMutable(offset);
+      DEBUG_ASSERT(slot && slot->IsMarker());
+      slot.DecrementMarkerShareCount();
+    } else {
+      [[maybe_unused]] VmPageOrMarker removed = page_list_locked().RemoveContent(offset);
+      DEBUG_ASSERT(removed.IsMarker());
     }
   }
 }
@@ -3188,7 +3210,8 @@ zx_status_t VmCowPages::SupplyPagesLocked(VmCowRange range, VmPageSpliceList* pa
       // comment on |tree_has_parent_content_markers|), in which case there is no initial content.
       DEBUG_ASSERT(node_has_parent_content_markers());
       PageLookup lookup_info = FindInitialPageContentLocked(offset);
-      if (lookup_info.cursor.current() && lookup_info.cursor.current()->IsPageOrRef()) {
+      if (lookup_info.cursor.current() && (lookup_info.cursor.current()->IsPageOrRef() ||
+                                           lookup_info.cursor.current()->IsMarker())) {
         DEBUG_ASSERT(lookup_info.owner);
         lookup_info.owner.locked().DecrementCowContentShareCount(
             *lookup_info.cursor.current(), lookup_info.owner_offset, deferred.FreedList(this),
@@ -3196,10 +3219,12 @@ zx_status_t VmCowPages::SupplyPagesLocked(VmCowRange range, VmPageSpliceList* pa
       }
     } else if (!node_has_parent_content_markers() && old_page->IsEmpty() &&
                is_parent_hidden_locked()) {
-      // If we have supplied a page into an empty slot, check if there is a page in our ancestor
+      // If we have supplied a page into an empty slot, check if there is content in our ancestor
       // chain that we will no longer see. If we find one, decrement the share count.
       PageLookup lookup_info = FindInitialPageContentLocked(offset);
-      if (lookup_info.cursor.current() && lookup_info.cursor.current()->IsPageOrRef() &&
+      if (lookup_info.cursor.current() &&
+          (lookup_info.cursor.current()->IsPageOrRef() ||
+           lookup_info.cursor.current()->IsMarker()) &&
           lookup_info.owner->is_hidden()) {
         lookup_info.owner.locked().DecrementCowContentShareCount(
             *lookup_info.cursor.current(), lookup_info.owner_offset, deferred.FreedList(this),

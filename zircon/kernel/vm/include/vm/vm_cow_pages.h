@@ -1278,10 +1278,11 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   //
   // If there is a parent_ then the passed in |parent| is a locked ptr to it.
   // An |initial_page_list| may be passed in to populate the clone's page list with any parent
-  // content markers if needed. In this case, |initial_page_list_tracker| must be tracking the
-  // number of populated slots in |initial_page_list|.
+  // content markers if needed. It is only moved from on success, leaving it intact for caller
+  // rollback on error. In this case, |initial_page_list_tracker| must be tracking the number of
+  // populated slots in |initial_page_list|.
   zx::result<LockedRefPtr> CloneNewHiddenParentLocked(
-      uint64_t offset, uint64_t limit, uint64_t size, VmPageList&& initial_page_list,
+      uint64_t offset, uint64_t limit, uint64_t size, VmPageList& initial_page_list,
       AttributionTracker&& initial_page_list_tracker, const LockedPtr& parent) TA_REQ(lock());
 
   // Helper function for |CreateCloneLocked|.
@@ -1293,10 +1294,11 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   //
   // If there is a parent_ then the passed in |parent| is a locked ptr to it.
   // An |initial_page_list| may be passed in to populate the clone's page list with any parent
-  // content markers if needed. In this case, |initial_page_list_tracker| must be tracking the
-  // number of populated slots in |initial_page_list|.
+  // content markers if needed. It is only moved from on success, leaving it intact for caller
+  // rollback on error. In this case, |initial_page_list_tracker| must be tracking the number of
+  // populated slots in |initial_page_list|.
   zx::result<LockedRefPtr> CloneChildLocked(uint64_t offset, uint64_t limit, uint64_t size,
-                                            VmPageList&& initial_page_list,
+                                            VmPageList& initial_page_list,
                                             AttributionTracker&& initial_page_list_tracker,
                                             const LockedPtr& parent) TA_REQ(lock());
 

@@ -1728,14 +1728,15 @@ impl<'a> LookupCursor<'a> {
                 return Err(status);
             }
 
-            // If there is a marker in a hidden node not owned by the target and we will write, fork
-            // the marker.
+            // If there is a marker in a hidden node not owned by the target, fork the marker so its
+            // share count is decremented (or it is removed) now that `target` will own a page
+            // shadowing it.
             if let Some(marker) = self.owner_cursor
                 && self.cursor_is_marker()
                 && !self.target_is_owner()
-                && will_write
                 && self.owner_info.owner.locked_or(self.target, &self.token).0.is_hidden()
             {
+                let zero_fork = self.zero_fork;
                 let this = self.as_mut().project();
                 let target: &VmCowPages = this.target;
                 let owner_info = this.owner_info.project();
@@ -1764,6 +1765,7 @@ impl<'a> LookupCursor<'a> {
                         owner_token,
                         marker,
                         owner_offset,
+                        zero_fork,
                         deferred,
                         anonymous,
                     )
@@ -4872,16 +4874,20 @@ impl VmCowPages {
 
     /// Forks the zero marker `marker`, which is in `marker_owner` at offset `owner_offset`, into
     /// `offset` of the current node, which must be a visible node, and returns the new page.
-    /// `marker_owner` must be a hidden node. If `Err(Status::SHOULD_WAIT)` is returned then this
-    /// indicates a transient allocation failure that should be resolved by waiting on the
-    /// `page_request` and retrying.
+    /// `marker_owner` must be a hidden node. If `zero_fork` is true and `self` is not discardable,
+    /// the newly allocated page is moved to the anonymous zero-fork page queue. If
+    /// `Err(Status::SHOULD_WAIT)` is returned then this indicates a transient allocation failure
+    /// that should be resolved by waiting on the `page_request` and retrying.
     ///
     /// # Safety
     ///
-    /// * `marker` must point to the slot at `owner_offset` of the page list of `marker_owner`,
-    ///   whose lock `owner_token` proves is held, the slot must hold a marker, and no reference to
-    ///   the slot may be live. No reference or cursor into that page list may be used after this
-    ///   returns successfully (the marker may have been removed from it).
+    /// * `token` must be for the lock of `self`.
+    /// * `marker` must be valid for writes (carry mutable provenance, not derived from a shared
+    ///   reference) and point to the slot at `owner_offset` of the page list of `marker_owner`,
+    ///   whose lock `owner_token` proves is held. The slot must hold a marker, and no reference to
+    ///   `marker_owner`'s page list, nodes, or slots may be live across the call. No reference or
+    ///   cursor into that page list may be used after this returns successfully (the marker may
+    ///   have been removed from it).
     /// * `marker_owner` must not be `self`.
     /// * Any page in `alloc_list` must be a valid `VmPage` in the `ALLOC` state that the caller
     ///   conceptually owns.
@@ -4896,6 +4902,7 @@ impl VmCowPages {
         owner_token: &mut LockToken<'_, VmCowPagesLockClass>,
         mut marker: NonNull<VmPageOrMarker>,
         owner_offset: u64,
+        zero_fork: bool,
         deferred: Pin<&mut DeferredOps<'_>>,
         page_request: &mut AnonymousPageRequest,
     ) -> Result<VmPagePtr, Status> {
@@ -4966,7 +4973,7 @@ impl VmCowPages {
         );
 
         // Move to the correct queue.
-        if self.is_discardable() {
+        if zero_fork && !self.is_discardable() {
             // SAFETY: `out_page` was just added to `self`, which placed it in the page queues.
             unsafe { pmm_page_queues().move_anonymous_to_anonymous_zero_fork(out_page) };
         }
@@ -4997,15 +5004,16 @@ impl VmCowPages {
     /// # Safety
     ///
     /// * `token` must be for the lock of `self`.
-    /// * `content` must point to the live `VmPageOrMarker` slot at `offset` in `self.page_list`,
+    /// * `content` must be valid for writes (carry mutable provenance, not derived from a shared
+    ///   reference) and point to the live `VmPageOrMarker` slot at `offset` in `self.page_list`,
     ///   and no reference to `self.page_list`, to one of its nodes or to one of its slots may be
-    ///   live across the call. `content` is a raw pointer because, when the share count is zero,
-    ///   this takes `&mut self.page_list` and `remove_content` empties `*content` and may free its
-    ///   node.
-    /// * The slot must hold a page or a compressed reference. A page must be a valid `VmPage` in
-    ///   the `OBJECT` state that is in the page queues and is not loaned (only `debug_assert!`ed).
-    ///   A reference must be a valid compressed reference that belongs to the `VmCompression`
-    ///   given in `compression` (with `None` this panics).
+    ///   live across the call. `content` is a raw pointer because a marker with non-zero share
+    ///   count is decremented in place through it and, when the share count is zero, this takes
+    ///   `&mut self.page_list` and `remove_content` empties `*content` and may free its node.
+    /// * The slot must hold a page, a compressed reference, or a zero marker. A page must be a
+    ///   valid `VmPage` in the `OBJECT` state that is in the page queues and is not loaned (only
+    ///   `debug_assert!`ed). A reference must be a valid compressed reference that belongs to the
+    ///   `VmCompression` given in `compression` (with `None` this panics).
     /// * `self` must be a hidden node (only `debug_assert!`ed), and the caller must be giving up a
     ///   reference to the content that its share count accounts for: a share count of zero means
     ///   that it was the last one, and the content is then removed from `self` and freed.
@@ -5014,7 +5022,7 @@ impl VmCowPages {
     unsafe fn decrement_cow_content_share_count(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
-        content: NonNull<VmPageOrMarker>,
+        mut content: NonNull<VmPageOrMarker>,
         offset: u64,
         list: Pin<&mut ScopedPageFreedList>,
         compression: Option<&VmCompression>,
@@ -5024,11 +5032,11 @@ impl VmCowPages {
         debug_assert!(self.is_hidden());
 
         // SAFETY: Per `# Safety`, `content` points to a live slot in `self.page_list` and no other
-        // reference to it is live. This shared borrow is last used to read the page or reference
-        // out of the slot, before any `remove_content` mutation below.
+        // reference to it is live. This shared borrow is last used before any mutation or
+        // `remove_content` call below.
         let content_ref = unsafe { content.as_ref() };
 
-        // Release the reference we held to the forked page.
+        // Release the reference we held to the forked content.
         if content_ref.is_page() {
             let page = content_ref.page();
             // SAFETY: Per `# Safety`, `page` is in `self.page_list` in the `OBJECT` state and
@@ -5054,8 +5062,7 @@ impl VmCowPages {
                 // against `self`'s hierarchy.
                 unsafe { list.list().push_back_raw(page.as_non_null()) };
             }
-        } else {
-            debug_assert!(content_ref.is_reference());
+        } else if content_ref.is_reference() {
             let reference = content_ref.reference();
             let compression = compression.expect("reference requires page compression");
             // SAFETY: Per `# Safety`, `reference` is a valid compressed reference of `compression`
@@ -5071,6 +5078,17 @@ impl VmCowPages {
                 // used again.
                 unsafe { compression.free(removed.release_reference()) };
                 self.continuous_attribution_tracker_locked_mut(token).decrement(1);
+            }
+        } else {
+            debug_assert!(content_ref.is_marker());
+            if content_ref.marker_share_count() > 0 {
+                // SAFETY: Per `# Safety`, `content` points to a live slot in `self.page_list` with
+                // no other reference live (`content_ref` is no longer used), and `token` is
+                // exclusively borrowed.
+                unsafe { content.as_mut() }.decrement_marker_share_count();
+            } else {
+                let removed = self.page_list_locked_mut(token).remove_content(offset);
+                debug_assert!(removed.is_marker());
             }
         }
     }
@@ -6552,10 +6570,9 @@ impl VmCowPages {
                          owner: &VmCowPages,
                          _this_offset: u64,
                          _owner_offset: u64| {
-            // Explicitly handle this case separately since although we would naturally find these
-            // to have a share_count of 0 and free them, we would always like to free any markers,
-            // however we can only free markers that are precisely in `self` since markers have no
-            // refcount.
+            // Handle slots directly in `self` separately: because `self` is a visible node, all
+            // content in `self` is exclusively owned (share_count == 0) and can be removed directly
+            // without checking share counts, including any markers and parent content markers.
             if ptr::eq(self, owner) {
                 if p.is_page_or_ref() || p.is_parent_content() {
                     populated_slots_removed_from_this
@@ -8086,9 +8103,9 @@ impl VmCowPages {
         debug_assert!(status.is_ok());
     }
 
-    /// Decrements the cow share count on the owner of the content at `offset`. If there is no
-    /// content, or if the content isn't associated with a refcount (i.e. it's a marker), this
-    /// function does nothing.
+    /// Decrements the CoW share count on the hidden ancestor owning the content (page, compressed
+    /// reference, or zero marker) at `offset`, removing it if its share count is zero. If there is
+    /// no content, or if the owner is not a hidden node, this function does nothing.
     ///
     /// # Safety
     ///
@@ -8096,7 +8113,7 @@ impl VmCowPages {
     /// * `offset` must be page-aligned and within `self`'s size, and the walk to find content at
     ///   `offset` must pass `self` (the slot in `self` is empty in a pager-backed hierarchy, or a
     ///   parent content marker in an anonymous hierarchy), so `self` holds a counted CoW share on
-    ///   any page or reference owned by a hidden ancestor at `offset`.
+    ///   any page, reference, or zero marker owned by a hidden ancestor at `offset`.
     /// * `deferred` must have been constructed for `self`.
     /// * `self` must be `LifeCycle::Alive` and must not be a hidden node.
     /// * The conditions of `get_lookup_cursor_locked` for acquiring the locks of the ancestors of
@@ -8129,14 +8146,14 @@ impl VmCowPages {
         // Caller promises that `offset` references content in a parent or ancestor of the current
         // node, so the following assertion is valid.
         debug_assert!(cursor.is_cursor_valid() && !cursor.target_is_owner());
-        let has_ref_count = cursor.cursor_is_page() || cursor.cursor_is_reference();
+        let Some(owner_cursor) = cursor.owner_cursor else {
+            return Ok(());
+        };
+        let has_ref_count =
+            cursor.cursor_is_page() || cursor.cursor_is_reference() || cursor.cursor_is_marker();
         if !has_ref_count {
             return Ok(());
         }
-        // We know that `cursor.owner_cursor` is non-empty, since we either have a page or a
-        // reference. We know that `cursor.owner_info.owner` exists, because we're not the owner.
-        let owner_cursor = cursor.owner_cursor;
-        debug_assert!(owner_cursor.is_some() && !cursor.target_is_owner());
         let this_cursor = cursor.as_mut().project();
         let owner_info = this_cursor.owner_info.project();
         let owner_offset = *owner_info.owner_offset;
@@ -8145,18 +8162,20 @@ impl VmCowPages {
             return Ok(());
         }
         // SAFETY: `owner_token` comes from the `LockedPtr` that holds `owner`'s lock.
-        // `has_ref_count` is true, so `owner_cursor` is `Some` and points to the page or reference
-        // slot at `owner_offset` in `owner`'s page list; no reference into that page list is live,
-        // and `cursor` is only dropped after this call. A page in a locked node's page list is in
-        // the `OBJECT` state and in the page queues, and a reference belongs to `pmm::node()`'s
-        // `VmCompression`. `owner.is_hidden()` was checked above, and loaned pages are restricted
-        // by `can_borrow` to direct user-pager root VMOs, so a page in a hidden node is never
-        // loaned. Per `# Safety`, `self` holds a counted CoW share on `owner`'s content at
-        // `offset`, and `deferred` was constructed for `self` in the same hierarchy as `owner`.
+        // `owner_cursor` carries mutable provenance from `VmPageListCursor::current_ptr()` and
+        // points to the page, reference, or zero marker slot (checked by `has_ref_count`) at
+        // `owner_offset` in `owner`'s page list; no reference into that page list is live, and
+        // `cursor` is dropped immediately after this call without reusing the slot. A page in a
+        // locked node's page list is in the `OBJECT` state and in the page queues, and a reference
+        // belongs to `pmm::node()`'s `VmCompression`. `owner.is_hidden()` was checked above, and
+        // loaned pages are restricted by `can_borrow` to direct user-pager root VMOs, so a page in
+        // a hidden node is never loaned. Per `# Safety`, `self` holds a counted CoW share on
+        // `owner`'s content at `offset`, and `deferred` was constructed for `self` in the same
+        // hierarchy as `owner`.
         unsafe {
             owner.decrement_cow_content_share_count(
                 owner_token,
-                owner_cursor.unwrap_unchecked(),
+                owner_cursor,
                 owner_offset,
                 deferred.as_mut().freed_list(self),
                 pmm::node().get_page_compression(),
@@ -8491,7 +8510,8 @@ impl VmCowPages {
                         }
                     };
 
-                    // Decrement the share count on the potential ancestor page/reference.
+                    // Decrement the share count on the potential ancestor page, reference, or
+                    // marker.
                     // SAFETY: Per `# Safety`, `token` is for `self`'s lock, `deferred` was
                     // constructed for `self`, `self` is alive and not hidden, and ancestor
                     // lock-acquisition conditions hold. `offset` is a page-aligned gap offset

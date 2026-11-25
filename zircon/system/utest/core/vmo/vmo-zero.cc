@@ -8,6 +8,7 @@
 #include <lib/zx/bti.h>
 #include <lib/zx/iommu.h>
 #include <lib/zx/pager.h>
+#include <lib/zx/port.h>
 #include <lib/zx/vmar.h>
 #include <lib/zx/vmo.h>
 #include <limits.h>
@@ -628,6 +629,94 @@ TEST(VmoZeroTestCase, ResizeOverHiddenMarkers) {
   // Writing to the sibling should commit a fresh zero page due to the marker, and should not
   // attempt to refork the page from the root.
   VmoWrite(sibling, 1, 0);
+}
+
+namespace {
+
+// Helper for testing that merging hidden parent H1 into hidden child H2 (holding Marker(1)) never
+// overwrites H2's marker or leaves a stale Marker(0) in H1 after `detach_s1(s1)` causes s1 to stop
+// referencing H1's zero marker.
+template <typename DetachFn>
+void TestHiddenMergeStaleZeroMarkerUaf(DetachFn detach_s1) {
+  const size_t page_size = zx_system_get_page_size();
+  constexpr uint32_t kRoot = 0x99999999;
+  constexpr uint32_t kSentinel = 0x11223344;
+  constexpr uint32_t kChild = 0x55555555;
+  constexpr uint32_t kUnrelated = 0xdeadbeef;
+
+  zx::pager pager;
+  zx::port port;
+  zx::vmo root, aux, s0, s1, c1, c2, unrelated;
+  ASSERT_OK(zx::pager::create(0, &pager));
+  ASSERT_OK(zx::port::create(0, &port));
+  ASSERT_OK(pager.create_vmo(0, port, 0, page_size, &root));
+  ASSERT_OK(zx::vmo::create(page_size, 0, &aux));
+  VmoWrite(aux, kRoot);
+  ASSERT_OK(pager.supply_pages(root, 0, page_size, aux, 0));
+
+  ASSERT_OK(root.create_child(ZX_VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE, 0, page_size, &s0));
+  VmoWrite(s0, kSentinel);
+  ASSERT_OK(s0.create_child(ZX_VMO_CHILD_SNAPSHOT_MODIFIED, 0, page_size, &s1));
+
+  Mapping s0_map;
+  ASSERT_OK(s0_map.Init(s0, page_size));
+  const volatile uint32_t *s0_ptr = s0_map.ptr();
+  ASSERT_EQ(kSentinel, *s0_ptr);
+
+  // Drop s1's share on s0's page and build H2(Marker(1)) -> {c1, c2}.
+  ASSERT_OK(s1.op_range(ZX_VMO_OP_ZERO, 0, page_size, nullptr, 0));
+  ASSERT_OK(s1.create_child(ZX_VMO_CHILD_SNAPSHOT_MODIFIED, 0, page_size, &c1));
+  VmoWrite(c1, kSentinel);
+  ASSERT_OK(c1.op_range(ZX_VMO_OP_ZERO, 0, page_size, nullptr, 0));
+  ASSERT_OK(c1.create_child(ZX_VMO_CHILD_SNAPSHOT_MODIFIED, 0, page_size, &c2));
+
+  // Cause s1 to stop referencing H1's zero marker, then close s1 to merge H1 into H2.
+  ASSERT_NO_FATAL_FAILURE(detach_s1(s1, page_size));
+  s1.reset();
+
+  // Write c1 to fork H2's marker; capture c2 leak, live PTE alias, and s0.read() fallthrough.
+  VmoWrite(c1, kSentinel);
+  const uint32_t c2_val = VmoRead(c2);
+  VmoWrite(c2, kChild);
+  const uint32_t aliased = *s0_ptr;
+  const uint32_t s0_val = VmoRead(s0);
+  c2.reset();
+
+  // Reclaim the freed page via an unrelated VMO (256 pages covers the 64-page cache + refill).
+  constexpr size_t kUnrelatedPages = 256;
+  ASSERT_OK(zx::vmo::create(kUnrelatedPages * page_size, 0, &unrelated));
+  for (size_t i = 0; i < kUnrelatedPages && *s0_ptr != kUnrelated; ++i) {
+    VmoWrite(unrelated, kUnrelated, i * page_size);
+  }
+  const uint32_t observed = *s0_ptr;
+
+  EXPECT_EQ(0u, c2_val, "c2 leaked 0x%08x", c2_val);
+  EXPECT_EQ(kSentinel, aliased, "s0 map mutated to 0x%08x", aliased);
+  EXPECT_EQ(kSentinel, s0_val, "s0.read returned 0x%08x", s0_val);
+  ASSERT_EQ(kSentinel, observed, "s0 map read 0x%08x after unrelated VMO write", observed);
+}
+
+}  // namespace
+
+TEST(VmoZeroTestCase, HiddenMergeStaleZeroMarkerUaf) {
+  TestHiddenMergeStaleZeroMarkerUaf([](zx::vmo &s1, size_t page_size) {
+    ASSERT_OK(s1.op_range(ZX_VMO_OP_ZERO, 0, page_size, nullptr, 0));
+  });
+}
+
+TEST(VmoZeroTestCase, HiddenMergeCommitStaleZeroMarkerUaf) {
+  TestHiddenMergeStaleZeroMarkerUaf([](zx::vmo &s1, size_t page_size) {
+    ASSERT_OK(s1.op_range(ZX_VMO_OP_COMMIT, 0, page_size, nullptr, 0));
+  });
+}
+
+TEST(VmoZeroTestCase, HiddenMergeTransferDataStaleZeroMarkerUaf) {
+  TestHiddenMergeStaleZeroMarkerUaf([](zx::vmo &s1, size_t page_size) {
+    zx::vmo src;
+    ASSERT_OK(zx::vmo::create(page_size, 0, &src));
+    VmoWrite(src, 0xabcdef01);
+    ASSERT_OK(s1.transfer_data(0, 0, page_size, &src, 0));
+  });
 }
 
 }  // namespace vmo_test
