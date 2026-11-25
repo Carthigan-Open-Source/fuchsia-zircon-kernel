@@ -97,7 +97,6 @@ kernel_bindgen_crate("percpu-bindings") {
   non_rust_deps = [ ":kernel" ]
   cpp = true
 
-  edition = "2024"
   notice_year = 2026
 
   function_blocklist = [ ".*" ]
@@ -115,14 +114,11 @@ kernel_bindgen_crate("percpu-bindings") {
     "vm_page_counts",
     "vm_page_counts_t",
     "PerCpuStdoutState",
-    "ChainLockTransaction",
   ]
   type_blocklist = [
     "zx_duration_mono_t",
     "zx_instant_mono_t",
     "Scheduler_.*",
-    "PerCpuStdoutState_.*",
-    "ChainLockTransaction_.*",
   ]
   opaque_types = [
     "OpaqueStorage",
@@ -132,7 +128,6 @@ kernel_bindgen_crate("percpu-bindings") {
     "ktl::atomic",
     "std::atomic",
     "vm_page_counts",
-    "ChainLockTransaction",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   deps = [ "//sdk/rust/zx-types" ]

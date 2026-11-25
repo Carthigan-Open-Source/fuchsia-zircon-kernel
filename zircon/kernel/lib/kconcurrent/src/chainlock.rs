@@ -20,7 +20,7 @@ use super::chainlock_transaction::KernelTransactionHooks;
 pub const CLT_TRACING_ENABLED: bool = cfg!(scheduler_lock_spin_tracing_enabled);
 
 /// Enable debug lock accounting and state assertions when `LK_DEBUGLEVEL >= 2`.
-pub const CLT_DEBUG_CHECKS_ENABLED: bool = cfg!(lk_debuglevel = "2");
+pub const CLT_DEBUG_CHECKS_ENABLED: bool = cfg!(any(lk_debuglevel = "2", lk_debuglevel_gt2));
 
 /// Stores callsite info for the current transaction used in debugging and tracing.
 #[repr(C)]
@@ -40,11 +40,6 @@ impl core::fmt::Debug for CallsiteInfo {
             .finish()
     }
 }
-
-zr::static_assert!(size_of::<CallsiteInfo>() == 16);
-zr::static_assert!(align_of::<CallsiteInfo>() == 8);
-zr::static_assert!(offset_of!(CallsiteInfo, label) == 0);
-zr::static_assert!(offset_of!(CallsiteInfo, line_number) == 8);
 
 /// Returns a [`CallsiteInfo`] instance for the given string literal label at the current source
 /// location.
@@ -73,6 +68,24 @@ pub type ChainLock = concurrent::ChainLock<ChainLockTransaction>;
 
 /// Concrete kernel `ChainLockGuard` type.
 pub type ChainLockGuard<'a> = concurrent::ChainLockGuard<'a, ChainLockTransaction>;
+
+// Layout contract shared with C++ `::ChainLockTransaction` while C++ and Rust both access live
+// transactions through `PerCpu::active_cl_transaction`.
+// LINT.IfChange(ChainLockTransactionLayout)
+zr::static_assert!(
+    size_of::<ChainLockTransaction>()
+        == 32
+            + if CLT_DEBUG_CHECKS_ENABLED { 8 } else { 0 }
+            + if CLT_TRACING_ENABLED { 24 } else { 0 }
+);
+zr::static_assert!(align_of::<ChainLockTransaction>() == 8);
+zr::static_assert!(size_of::<CallsiteInfo>() == 16);
+zr::static_assert!(align_of::<CallsiteInfo>() == 8);
+zr::static_assert!(offset_of!(CallsiteInfo, label) == 0);
+zr::static_assert!(offset_of!(CallsiteInfo, line_number) == 8);
+// LINT.ThenChange(
+//   //zircon/kernel/lib/kconcurrent/chainlock_transaction.cc:ChainLockTransactionLayout
+// )
 
 zr::static_assert!(size_of::<SavedState>() == 16);
 zr::static_assert!(align_of::<SavedState>() == 8);

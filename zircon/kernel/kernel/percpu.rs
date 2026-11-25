@@ -352,13 +352,6 @@ zr::static_assert!(
         == bindings::PerCpuStdoutStateLayout_kFlushDepthOffset
 );
 
-zr::static_assert!(
-    size_of::<ChainLockTransaction>() == size_of::<bindings::ChainLockTransaction>()
-);
-zr::static_assert!(
-    align_of::<ChainLockTransaction>() == align_of::<bindings::ChainLockTransaction>()
-);
-
 impl PerCpu {
     /// Returns an in-place initializer for the [`PerCpu`] instance of `cpu_num`.
     ///
@@ -638,6 +631,14 @@ impl PerCpu {
 
     /// Returns the currently active [`ChainLockTransaction`] pointer on this CPU, or null if none
     /// is active.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When `self` is the current CPU's [`PerCpu`] instance and interrupts are disabled on the
+    /// current CPU, a non-null return value points to a valid, initialized, stack-pinned
+    /// [`ChainLockTransaction`] owned by the current execution context that remains live and free
+    /// of mutable aliases while interrupts remain disabled and until unregistered (via
+    /// [`Self::set_active_cl_transaction`] or C++ `ChainLockTransaction::SetActive`).
     // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
     // control atomic coverage counter updates.
     #[coverage(off)]
@@ -653,6 +654,7 @@ impl PerCpu {
     /// # Safety
     ///
     /// The caller must ensure that:
+    ///
     /// - `self` is the current CPU's [`PerCpu`] instance and interrupts are disabled on the
     ///   current CPU.
     /// - `ptr` is either null or points to a valid, initialized, stack-pinned

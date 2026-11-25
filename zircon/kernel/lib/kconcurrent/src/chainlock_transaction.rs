@@ -46,12 +46,6 @@ define_kcounter!(CHAINLOCK_CONTENTION_NS, "chainlock.contention_ns", Sum);
 define_kcounter!(CHAINLOCK_CONTENTION_NS_MAX, "chainlock.contention_ns_max", Max);
 
 #[inline]
-fn on_backoff_counters(backoff_count: u64) {
-    CHAINLOCK_BACKOFFS.add(1);
-    CHAINLOCK_BACKOFFS_MAX.max(backoff_count as i64);
-}
-
-#[inline]
 fn update_contention_counters(contention_ticks: DurationMonoTicks) {
     let ticks_to_time = timer_get_ticks_to_time_ratio();
     let contention_ns = ticks_to_time * contention_ticks.0;
@@ -84,23 +78,15 @@ fn record_finalized_contention(
     ));
 }
 
-/// FFI entry point called by C++ `ChainLockTransaction::OnBackoff()`.
-// SAFETY:
-// - `rust_chainlock_on_backoff` is a globally unique symbol name in the kernel image, declared
-//   only in `zircon/kernel/lib/kconcurrent/chainlock_transaction.cc`.
-// - The `extern "C" fn(u64)` signature matches the C++ `extern "C" void
-//   rust_chainlock_on_backoff(uint64_t)` declaration.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_chainlock_on_backoff(backoff_count: u64) {
-    on_backoff_counters(backoff_count);
-}
-
 /// FFI entry point called by C++ `ChainLockTransaction::OnFinalized()`.
 ///
 /// # Safety
 ///
-/// `label` must either be null or point to a valid, aligned [`InternedString`] with `'static`
-/// storage duration in the `__fxt_interned_string_table` linker section.
+/// The caller must ensure that `label` is either null or points to a valid, initialized, aligned,
+/// immutable `'static` [`InternedString`] in the `__fxt_interned_string_table` linker section whose
+/// payload is a valid NUL-terminated static string and is never mutated.
+// TODO(https://fxbug.dev/562695392): Remove once remaining C++ `ChainLockTransaction` callers are
+// ported to Rust.
 // SAFETY:
 // - `rust_chainlock_on_finalized` is a globally unique symbol name in the kernel image, declared
 //   only in `zircon/kernel/lib/kconcurrent/chainlock_transaction.cc`.
@@ -109,7 +95,7 @@ pub extern "C" fn rust_chainlock_on_backoff(backoff_count: u64) {
 //   field, verified by `static_assert` in `chainlock_transaction.cc`), so the `extern "C"`
 //   signature matches the C++ declaration.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_chainlock_on_finalized(
+unsafe extern "C" fn rust_chainlock_on_finalized(
     contention_start_ticks: InstantMonoTicks,
     label: *const InternedString,
     line_number: u32,
@@ -118,8 +104,9 @@ pub unsafe extern "C" fn rust_chainlock_on_finalized(
     let label = if label.is_null() {
         None
     } else {
-        // SAFETY: By `# Safety`, a non-null `label` points to a valid, aligned `'static`
-        // `InternedString` in `__fxt_interned_string_table`.
+        // SAFETY: The null check above guarantees `label` is non-null, and by `# Safety` it
+        // points to a valid, initialized, aligned, immutable `'static` `InternedString` in
+        // `__fxt_interned_string_table`.
         Some(unsafe { &*label })
     };
     record_finalized_contention(
@@ -134,12 +121,12 @@ pub unsafe extern "C" fn rust_chainlock_on_finalized(
 ///
 /// Layout-compatible with C++ `ChainLockTransaction::ContentionState` (`ktl::atomic<cpu_mask_t>`),
 /// which C++ code uses for the same word of the same locks.
-// Safety invariant: every set bit is `cpu_num_to_mask(cpu)` for a CPU number
-// `cpu < PerCpu::processor_count()`, written only by `KernelContentionState::add_contender`
-// (`cpu_num_to_mask(curr_cpu_num())`) and C++ `ChainLockTransaction::RecordBackoffOrRetry`
-// (`cpu_num_to_mask(arch_curr_cpu_num())`). The field is private, which is what enforces this:
-// code outside this module can only create an empty state (`INIT` or `Default`) and cannot set
-// bits itself.
+// Safety invariant: every set bit index `b` in `self.0` satisfies
+// `(b as usize) < PerCpu::processor_count()`; bits are set only by
+// `KernelContentionState::add_contender` (`cpu_num_to_mask(curr_cpu_num())`), and cleared to `0`
+// by `take_contenders` or C++ `ChainLockTransaction::ReleaseAndNotify`. The field is private,
+// which is what enforces this: code outside this module can only create an empty state (`INIT` or
+// `Default`) and cannot set bits itself.
 #[repr(transparent)]
 #[derive(Debug, Default)]
 pub struct KernelContentionState(AtomicU32);
@@ -155,6 +142,10 @@ impl KernelContentionState {
     /// Adds the calling CPU to the contenders to notify on release.
     #[inline]
     fn add_contender(&self) {
+        // Preserves `KernelContentionState`'s safety invariant: `curr_cpu_num()` returns a valid
+        // CPU number `< PerCpu::processor_count()`, so `cpu_num_to_mask` sets only bit index
+        // `b = curr_cpu_num()`.
+        //
         // `AcqRel` orders the prior `chain_lock_conflict_id` `Acquire` load before setting the
         // contender bit and orders setting the bit before re-checking `lock_state` in
         // `record_backoff_or_retry`, pairing with `take_contenders`.
@@ -162,8 +153,17 @@ impl KernelContentionState {
     }
 
     /// Clears the contention state, returning the mask of contenders it held.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Every set bit index `b` in the returned mask satisfies
+    /// `(b as usize) < PerCpu::processor_count()`.
     #[inline]
     fn take_contenders(&self) -> u32 {
+        // By `KernelContentionState`'s safety invariant, every set bit index `b` in `self.0`
+        // satisfies `(b as usize) < PerCpu::processor_count()`, and swapping in `0` preserves the
+        // invariant.
+        //
         // `AcqRel` synchronizes with `add_contender` (`Acquire`) and orders clearing the mask
         // before the subsequent lock release in `release_and_notify` (`Release`).
         self.0.swap(0, Ordering::AcqRel)
@@ -205,6 +205,7 @@ unsafe impl TransactionHooks for KernelTransactionHooks {
     /// # Safety
     ///
     /// The caller must ensure that:
+    ///
     /// - Interrupts are disabled on the current CPU (`ints_disabled()`).
     /// - `transaction` is either `None` or points to a valid, initialized, stack-pinned
     ///   [`ChainLockTransaction`] owned by the current execution context that remains valid and
@@ -294,7 +295,8 @@ unsafe impl TransactionHooks for KernelTransactionHooks {
 
     #[inline]
     fn on_backoff(transaction: &ChainLockTransaction) {
-        on_backoff_counters(transaction.backoff_count());
+        CHAINLOCK_BACKOFFS.add(1);
+        CHAINLOCK_BACKOFFS_MAX.max(transaction.backoff_count() as i64);
     }
 
     #[inline]
@@ -340,12 +342,9 @@ unsafe impl TransactionHooks for KernelTransactionHooks {
 
         // Use the sampled contention state to poke any backed-off contenders.
         if wake_mask != 0 {
-            // SAFETY: `wake_mask` comes from `KernelContentionState::take_contenders`, and by the
-            // safety invariant on `KernelContentionState` its only set bits are
-            // `cpu_num_to_mask(curr_cpu_num())` from `KernelContentionState::add_contender` and
-            // `cpu_num_to_mask(arch_curr_cpu_num())` from C++
-            // `ChainLockTransaction::RecordBackoffOrRetry` in `chainlock_transaction.h`, so every
-            // set bit is `< PerCpu::processor_count()`.
+            // SAFETY: By `KernelContentionState::take_contenders`'s `# Safety-usable invariant`,
+            // every set bit index `b` in `wake_mask` satisfies
+            // `(b as usize) < PerCpu::processor_count()`.
             unsafe { notify_contenders(wake_mask) };
         }
     }

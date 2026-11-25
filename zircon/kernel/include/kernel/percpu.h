@@ -26,9 +26,6 @@
 #include <ktl/utility.h>
 #include <vm/page_state.h>
 
-// Fwd decl.  Concrete definition is in lib/kconcurrent/chainlock_transaction.h
-class ChainLockTransaction;
-
 // Per-CPU line and flush staging state for kernel stdout (`lib/io`).
 struct PerCpuStdoutState {
   // Number of per-CPU staging buffers. Deeper nested flushes use the stack.
@@ -123,13 +120,16 @@ struct percpu {
 #endif
 
   // The state of the currently active chain-lock transaction if any, nullptr
-  // otherwise.
+  // otherwise. Owned and typed as `AtomicPtr<ChainLockTransaction>` by Rust
+  // `PerCpu`; C++ `ChainLockTransaction` accesses this slot via
+  // `ktl::atomic_ref<void*>` and only ever stores a `ChainLockTransaction*` or
+  // nullptr.
   //
   // This field and chain_lock_conflict_id are written by this CPU on every
   // chain-lock transaction, while other CPUs take scheduler.queue_lock_ and
   // touch the rest of |scheduler| under it.  Start a new cache line here so
   // that none of |scheduler| shares a line with them.  See AssertLayout.
-  __CPU_ALIGN ChainLockTransaction* active_cl_transaction{nullptr};
+  __CPU_ALIGN void* active_cl_transaction{nullptr};
 
   // The chainlock conflict ID generator for this CPU.  This field is used by
   // threads to know when to retry a ChainLockTransaction when a conflict is

@@ -6,78 +6,48 @@
 #define ZIRCON_KERNEL_LIB_KCONCURRENT_INCLUDE_LIB_KCONCURRENT_CHAINLOCK_TRANSACTION_H_
 
 #include <assert.h>
-#include <lib/arch/intrin.h>
-#include <lib/concurrent/chainlock_transaction.h>
 #include <lib/kconcurrent/chainlock.h>
 #include <lib/zircon-internal/thread_annotations.h>
 
-#include <arch/arch_interrupt.h>
 #include <arch/ops.h>
 #include <kernel/cpu.h>
 #include <kernel/percpu.h>
-#include <kernel/preempt_disabled_token.h>
-#include <kernel/thread.h>
 #include <ktl/atomic.h>
 #include <ktl/functional.h>
-#include <ktl/type_traits.h>
 #include <platform/timer.h>
 
-// Implementations of the methods and member types of ChainLockTransactin declared in
-// lib/kconcurrent/chainlock.h. This separation avoids circular dependencies with kernel/thread.h,
-// which uses these types and also provides some of the facilities the following definitions use.
+// Implementations of the methods and member types of ChainLockTransaction declared in
+// lib/kconcurrent/chainlock.h. This separation avoids circular dependencies with kernel/percpu.h
+// (which includes kernel/thread.h, a user of the types declared in chainlock.h).
 
-// While not strictly necessary, the constructors and destructor are defined inline here to make it
+// While not strictly necessary, the constructor and destructor are defined inline here to make it
 // easy to add trace instrumentation as needed.
 inline ChainLockTransaction::ChainLockTransaction(CallsiteInfo callsite_info)
     : Base{callsite_info} {}
 
-inline ChainLockTransaction::ChainLockTransaction(CallsiteInfo callsite_info, uint32_t locks_held,
-                                                  bool finalized)
-    : Base{callsite_info, locks_held, finalized} {}
-
 inline ChainLockTransaction::~ChainLockTransaction() {}
+
+static_assert(ktl::atomic_ref<void*>::is_always_lock_free);
 
 inline ChainLockTransaction* ChainLockTransaction::Active() {
   DEBUG_ASSERT(arch_ints_disabled());
-  return arch_get_curr_percpu()->active_cl_transaction;
+  // `ktl::memory_order_relaxed` suffices because `active_cl_transaction` is only accessed on the
+  // local CPU while interrupts are disabled.
+  return static_cast<ChainLockTransaction*>(
+      ktl::atomic_ref<void*>(arch_get_curr_percpu()->active_cl_transaction)
+          .load(ktl::memory_order_relaxed));
 }
 
 inline void ChainLockTransaction::SetActive(ChainLockTransaction* transaction) {
   DEBUG_ASSERT(arch_ints_disabled());
-  arch_get_curr_percpu()->active_cl_transaction = transaction;
-}
-
-inline ChainLockTransaction::Token ChainLockTransaction::AllocateReservedToken() {
-  DEBUG_ASSERT(arch_ints_disabled());
-  return ReservedToken(arch_curr_cpu_num());
+  // `ktl::memory_order_relaxed` suffices because `active_cl_transaction` is only accessed on the
+  // local CPU while interrupts are disabled.
+  ktl::atomic_ref<void*>(arch_get_curr_percpu()->active_cl_transaction)
+      .store(transaction, ktl::memory_order_relaxed);
 }
 
 inline zx_instant_mono_ticks_t ChainLockTransaction::GetCurrentTicks() {
   return current_mono_ticks();
-}
-
-inline bool ChainLockTransaction::RecordBackoffOrRetry(Token observed_token,
-                                                       ktl::atomic<Token>& lock_state,
-                                                       ContentionState& contention_state) {
-  percpu* percpu = arch_get_curr_percpu();
-  const cpu_num_t current_cpu = arch_curr_cpu_num();
-  const cpu_mask_t current_cpu_mask = cpu_num_to_mask(current_cpu);
-
-  // Observe the conflict id for the current cpu and add this cpu to the contention state of the
-  // chain lock instigating the backoff operation.
-  const uint64_t conflict_id = percpu->chain_lock_conflict_id.load(ktl::memory_order_acquire);
-  contention_state.fetch_or(current_cpu_mask, ktl::memory_order_acq_rel);
-
-  // If the lock state has the same token after observing the conflict id, this transaction needs to
-  // wait until the conflict is (potentially) resolved by the owner incrementing the conflict id
-  // when releasing the lock.
-  const Token current_token = lock_state.load(ktl::memory_order_acquire);
-  if (current_token == observed_token) {
-    conflict_id_ = conflict_id;
-    return true;
-  }
-
-  return false;
 }
 
 template <typename Callable>
@@ -100,108 +70,8 @@ inline void ChainLockTransaction::ReleaseAndNotify(ContentionState& contention_s
   }
 }
 
-inline void ChainLockTransaction::WaitForConflictResolution(percpu* percpu) {
-  if (conflict_id_ != 0) {
-    // Wait for the contention to be resolved on the CPU where the contention by this transaction
-    // was originally observed. That might be a different CPU than the current thread is on, since
-    // the thread might be able to migrate during the relax phase of transaction backoff.
-    do {
-      arch::Yield();
-    } while (percpu->chain_lock_conflict_id.load(ktl::memory_order_acquire) == conflict_id_);
-    conflict_id_ = 0;
-  } else {
-    arch::Yield();
-  }
-}
-
 template <>
-struct ChainLockTransaction::StateSaver<ChainLockTransaction::StateOptions::NoIrqSave> {
-  void Relax(ChainLockTransaction& transaction) {
-    transaction.WaitForConflictResolution(arch_get_curr_percpu());
-  }
-};
-
-template <>
-struct ChainLockTransaction::StateSaver<ChainLockTransaction::StateOptions::IrqSave> {
-  StateSaver() : interrupt_state{arch_interrupt_save()} {}
-  ~StateSaver() { arch_interrupt_restore(interrupt_state); }
-
-  void Relax(ChainLockTransaction& transaction) {
-    // Must be latched before enabling interrupts so that the correct contention state is monitored,
-    // even if the thread migrates during relax.
-    percpu* percpu = arch_get_curr_percpu();
-
-    transaction.Unregister();
-    arch_interrupt_restore(interrupt_state);
-
-    transaction.WaitForConflictResolution(percpu);
-
-    interrupt_state = arch_interrupt_save();
-    transaction.Register();
-  }
-
-  interrupt_saved_state_t interrupt_state;
-};
-
-template <>
-struct ChainLockTransaction::StateSaver<ChainLockTransaction::StateOptions::PreemptDisable> {
-  StateSaver() TA_ACQ(preempt_disabled_token) {
-    Thread::Current::preemption_state().PreemptDisable();
-    interrupt_state = arch_interrupt_save();
-  }
-  ~StateSaver() TA_REL(preempt_disabled_token) {
-    arch_interrupt_restore(interrupt_state);
-    Thread::Current::preemption_state().PreemptReenable();
-  }
-
-  void Relax(ChainLockTransaction& transaction) {
-    // Must be latched before enabling interrupts/preemption so that the correct contention state is
-    // monitored, even if the thread migrates during relax.
-    percpu* percpu = arch_get_curr_percpu();
-
-    transaction.Unregister();
-    arch_interrupt_restore(interrupt_state);
-    Thread::Current::preemption_state().PreemptReenable();
-
-    transaction.WaitForConflictResolution(percpu);
-
-    Thread::Current::preemption_state().PreemptDisable();
-    interrupt_state = arch_interrupt_save();
-    transaction.Register();
-  }
-
-  interrupt_saved_state_t interrupt_state;
-};
-
-template <>
-struct ChainLockTransaction::StateSaver<ChainLockTransaction::StateOptions::EagerReschedDisable> {
-  StateSaver() TA_ACQ(preempt_disabled_token) {
-    Thread::Current::preemption_state().EagerReschedDisable();
-    interrupt_state = arch_interrupt_save();
-  }
-  ~StateSaver() TA_REL(preempt_disabled_token) {
-    arch_interrupt_restore(interrupt_state);
-    Thread::Current::preemption_state().EagerReschedReenable();
-  }
-
-  void Relax(ChainLockTransaction& transaction) {
-    // Must be latched before enabling interrupts/eager resched so that the correct contention state
-    // is monitored, even if the thread migrates during relax.
-    percpu* percpu = arch_get_curr_percpu();
-
-    transaction.Unregister();
-    arch_interrupt_restore(interrupt_state);
-    Thread::Current::preemption_state().EagerReschedReenable();
-
-    transaction.WaitForConflictResolution(percpu);
-
-    Thread::Current::preemption_state().EagerReschedDisable();
-    interrupt_state = arch_interrupt_save();
-    transaction.Register();
-  }
-
-  interrupt_saved_state_t interrupt_state;
-};
+struct ChainLockTransaction::StateSaver<ChainLockTransaction::StateOptions::NoIrqSave> {};
 
 template <ChainLockTransaction::StateOptions option>
 class TA_SCOPED_CAP SingleChainLockGuard {

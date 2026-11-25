@@ -11,9 +11,10 @@ library_headers("headers") {
   headers = [ "lib/kconcurrent/chainlock.h" ]
 
   public_deps = [
+    # Transitive provider of <lib/fxt/interned_string.h> (fxt:headers is
+    # visibility-restricted).
     "//src/lib/lockdep:headers",
     "//zircon/system/ulib/concurrent:headers",
-    "//zircon/system/ulib/fbl:headers",
   ]
 }
 
@@ -39,10 +40,7 @@ source_set("kconcurrent") {
   public_deps = [ ":headers" ]
   deps = [
     ":kconcurrent_rs",
-    "//src/lib/lockdep",
     "//zircon/kernel/lib/arch",
-    "//zircon/kernel/lib/counters",
-    "//zircon/system/ulib/affine",
     "//zircon/system/ulib/concurrent",
   ]
 }
