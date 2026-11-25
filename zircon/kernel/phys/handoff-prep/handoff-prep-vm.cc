@@ -63,11 +63,9 @@ namespace {
 constexpr size_t k1MiB = 0x0010'0000;
 constexpr size_t k1GiB = 0x4000'0000;
 
-constexpr bool IsPageAligned(uintptr_t p) { return p % AddressSpace::kPageSize == 0; }
-constexpr uintptr_t PageAlignDown(uintptr_t p) {
-  return fbl::round_down(p, AddressSpace::kPageSize);
-}
-constexpr uintptr_t PageAlignUp(uintptr_t p) { return fbl::round_up(p, AddressSpace::kPageSize); }
+bool IsPageAligned(uintptr_t p) { return p % AddressSpace::PageSize() == 0; }
+uintptr_t PageAlignDown(uintptr_t p) { return fbl::round_down(p, AddressSpace::PageSize()); }
+uintptr_t PageAlignUp(uintptr_t p) { return fbl::round_up(p, AddressSpace::PageSize()); }
 
 constexpr arch::AccessPermissions ToAccessPermissions(PhysMapping::Permissions perms) {
   return {
@@ -102,7 +100,7 @@ HandoffPrep::VirtualAddressAllocator::TemporaryHandoffDataAllocator(const ElfIma
 HandoffPrep::VirtualAddressAllocator
 HandoffPrep::VirtualAddressAllocator::PermanentHandoffDataAllocator(const ElfImage& kernel) {
   return {
-      /*start=*/kernel.load_address() - AddressSpace::kPageSize,
+      /*start=*/kernel.load_address() - AddressSpace::PageSize(),
       /*strategy=*/HandoffPrep::VirtualAddressAllocator::Strategy::kDown,
       /*boundary=*/kernel.load_address() - k1GiB,
   };
@@ -120,7 +118,7 @@ HandoffPrep::VirtualAddressAllocator::FirstClassMappingAllocator(const ElfImage&
   }
   return {
       /*start=*/kernel.load_address() + kernel.aligned_memory_image().size_bytes() +
-          AddressSpace::kPageSize,
+          AddressSpace::PageSize(),
       /*strategy=*/HandoffPrep::VirtualAddressAllocator::Strategy::kUp,
       /*boundary=*/boundary,
   };
@@ -214,7 +212,7 @@ ktl::span<ktl::byte> HandoffPrep::PublishStackVmar(ZirconAbiSpec::Stack stack,
   uintptr_t base = first_class_mapping_allocator_.AllocatePages(vmar_size);
   auto prep = PrepareVmarAt(name, base, vmar_size);
   uint64_t paddr =
-      Allocation::GetPool().Allocate(type, stack.size_bytes, AddressSpace::kPageSize).value();
+      Allocation::GetPool().Allocate(type, stack.size_bytes, AddressSpace::PageSize()).value();
   PhysMapping mapping{
       name,                                 //
       PhysMapping::Type::kNormal,           //

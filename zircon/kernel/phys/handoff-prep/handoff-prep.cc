@@ -65,7 +65,7 @@ void FindTestRamReservation(RamReservation& ram) {
     --it;
     if (it->type == memalloc::Type::kFreeRam && it->size >= ram.size) {
       uint64_t aligned_start =
-          (it->addr + it->size - ram.size) & -uint64_t{AddressSpace::kPageSize};
+          (it->addr + it->size - ram.size) & -uint64_t{AddressSpace::PageSize()};
       uint64_t aligned_end = aligned_start + ram.size;
       if (aligned_start >= it->addr && aligned_end <= aligned_start + ram.size) {
         if (pool.UpdateRamSubranges(memalloc::Type::kTestRamReserve, aligned_start, ram.size)
@@ -182,7 +182,7 @@ HandoffPrep::HandoffPrep(ElfImage kernel, AddressSpace aspace)
   }
 
   // Check that this isn't clearly garbled data somehow.
-  abi_spec_->AssertValid<AddressSpace::kPageSize, AddressSpace::kUpperVirtualAddressRangeStart>();
+  abi_spec_->AssertValid(AddressSpace::PageSize(), AddressSpace::kUpperVirtualAddressRangeStart);
 
   // With a validated ABI spec we can now properly initialize the temporary
   // data and first-class mapping allocators.
@@ -214,11 +214,11 @@ HandoffPrep::HandoffPrep(ElfImage kernel, AddressSpace aspace)
 
 PhysVmo HandoffPrep::MakePhysVmo(ktl::span<const ktl::byte> data, ktl::string_view name,
                                  size_t stream_size, bool known_zero) {
+  const size_t page_size = AddressSpace::PageSize();
   uintptr_t addr = reinterpret_cast<uintptr_t>(data.data());
-  ZX_ASSERT((addr % AddressSpace::kPageSize) == 0);
-  ZX_ASSERT((data.size_bytes() % AddressSpace::kPageSize) == 0);
-  ZX_ASSERT(((stream_size + AddressSpace::kPageSize - 1) & -AddressSpace::kPageSize) ==
-            data.size_bytes());
+  ZX_ASSERT((addr % page_size) == 0);
+  ZX_ASSERT((data.size_bytes() % page_size) == 0);
+  ZX_ASSERT(((stream_size + page_size - 1) & -page_size) == data.size_bytes());
 
   // Any space past the stream_size could be uninitialized.
   // Don't let garbage values leak into the VMO's last page.
@@ -262,12 +262,11 @@ void HandoffPrep::SetInstrumentation() {
 
   PhysVmo::Name phys_vmo_name =
       instrumentation::DebugdataVmoName(kSinkName, self.name(), kSuffix, /*is_static=*/true);
-  const size_t aligned_size =
-      (stream_size + AddressSpace::kPageSize - 1) & -AddressSpace::kPageSize;
+  const size_t page_size = AddressSpace::PageSize();
+  const size_t aligned_size = (stream_size + page_size - 1) & -page_size;
   fbl::AllocChecker ac;
   ktl::span contents =
-      Allocation::New(ac, memalloc::Type::kPhysDebugdata, aligned_size, AddressSpace::kPageSize)
-          .release();
+      Allocation::New(ac, memalloc::Type::kPhysDebugdata, aligned_size, page_size).release();
   ZX_ASSERT_MSG(ac.check(), "cannot allocate %zu bytes for instrumentation phys VMO", aligned_size);
   PublishExtraVmo(MakePhysVmo(contents, VmoNameString(phys_vmo_name), stream_size));
 
@@ -450,14 +449,14 @@ void HandoffPrep::PublishLog(ktl::string_view name, Log&& log) {
 
 void HandoffPrep::UsePackageFiles(KernelStorage::Bootfs kernel_package) {
   auto& pool = Allocation::GetPool();
+  const size_t page_size = AddressSpace::PageSize();
   const ktl::string_view userboot = BootOptions::Get()->userboot.data();
   for (auto it = kernel_package.begin(); it != kernel_package.end(); ++it) {
     ktl::span data = it->data;
     uintptr_t start = reinterpret_cast<uintptr_t>(data.data());
     // These are decompressed BOOTFS payloads, so there is only padding up to
     // the next page boundary.
-    ktl::span aligned_data{
-        data.data(), (data.size_bytes() + AddressSpace::kPageSize - 1) & -AddressSpace::kPageSize};
+    ktl::span aligned_data{data.data(), (data.size_bytes() + page_size - 1) & -page_size};
     if (it->name == userboot) {
       ZX_ASSERT(
           pool.UpdateRamSubranges(memalloc::Type::kUserboot, start, aligned_data.size()).is_ok());

@@ -50,11 +50,10 @@ extern constinit volatile bool gDebugBootSpinReady;
 // To make it simple to find
 struct ZirconAbiSpec {
   struct Stack {
-    template <size_t PageSize>
-    constexpr void AssertValid() const {
-      ZX_ASSERT(size_bytes == (size_bytes & -PageSize));
-      ZX_ASSERT(lower_guard_size_bytes == (lower_guard_size_bytes & -PageSize));
-      ZX_ASSERT(upper_guard_size_bytes == (upper_guard_size_bytes & -PageSize));
+    constexpr void AssertValid(size_t page_size) const {
+      ZX_ASSERT(size_bytes == (size_bytes & -page_size));
+      ZX_ASSERT(lower_guard_size_bytes == (lower_guard_size_bytes & -page_size));
+      ZX_ASSERT(upper_guard_size_bytes == (upper_guard_size_bytes & -page_size));
     }
 
     // The size of the stack. Must be page-aligned.
@@ -70,19 +69,18 @@ struct ZirconAbiSpec {
   };
 
   // Validates the ABI spec for a given system paging configuration. The paging
-  // configuration is supplied through the constants of page size and the
-  // minimal, hardware-prescribed kernel virtual address space base address.
-  template <size_t PageSize, uint64_t HwKernelAspaceBase>
-  constexpr void AssertValid() const {
+  // configuration is supplied through the page size and the minimal,
+  // hardware-prescribed kernel virtual address space base address.
+  constexpr void AssertValid(size_t page_size, uint64_t hw_kernel_aspace_base) const {
     ZX_ASSERT(magic == kMagic);
-    machine_stack.AssertValid<PageSize>();
-    shadow_call_stack.AssertValid<PageSize>();
-    unsafe_stack.AssertValid<PageSize>();
+    machine_stack.AssertValid(page_size);
+    shadow_call_stack.AssertValid(page_size);
+    unsafe_stack.AssertValid(page_size);
     ZX_ASSERT(entry);
     ZX_ASSERT(boot_constants);
-    ZX_ASSERT(kernel_aspace_base % PageSize == 0);
-    ZX_ASSERT(kernel_aspace_base >= HwKernelAspaceBase);
-    ZX_ASSERT(kernel_aspace_size % PageSize == 0);
+    ZX_ASSERT(kernel_aspace_base % page_size == 0);
+    ZX_ASSERT(kernel_aspace_base >= hw_kernel_aspace_base);
+    ZX_ASSERT(kernel_aspace_size % page_size == 0);
     ZX_ASSERT(kernel_aspace_size > 0);
     ZX_ASSERT(kernel_aspace_size - 1 <= ktl::numeric_limits<uint64_t>::max() - kernel_aspace_base);
   }

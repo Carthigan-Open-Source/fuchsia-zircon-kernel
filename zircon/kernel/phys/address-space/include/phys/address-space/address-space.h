@@ -108,9 +108,6 @@ class AddressSpace {
   static_assert(LowerPaging::kExecuteOnlyAllowed == UpperPaging::kExecuteOnlyAllowed);
   static constexpr bool kExecuteOnlyAllowed = LowerPaging::kExecuteOnlyAllowed;
 
-  static_assert(LowerPaging::kPageSize == UpperPaging::kPageSize);
-  static constexpr size_t kPageSize = LowerPaging::kPageSize;
-
   static size_t PageSize() { return kPageSize; }
 
   static constexpr uint64_t kLowerVirtualAddressRangeEnd =
@@ -222,6 +219,9 @@ class AddressSpace {
   }
 
  private:
+  static_assert(LowerPaging::kPageSize == UpperPaging::kPageSize);
+  static constexpr size_t kPageSize = LowerPaging::kPageSize;
+
   void AllocateRootPageTables();
 
   // The architecture-specific subroutine of Install().

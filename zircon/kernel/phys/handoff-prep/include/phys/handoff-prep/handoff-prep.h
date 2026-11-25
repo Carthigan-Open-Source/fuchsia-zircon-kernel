@@ -260,13 +260,13 @@ class HandoffPrep {
       return mappings_->size();
     }
 
-    size_t page_size() const { return AddressSpace::kPageSize; }
+    size_t page_size() const { return AddressSpace::PageSize(); }
 
     [[nodiscard]] ktl::pair<void*, Capability> Allocate(size_t size) {
       ZX_DEBUG_ASSERT(mappings_);
 
       fbl::AllocChecker ac;
-      Allocation pages = Allocation::New(ac, Type, size, AddressSpace::kPageSize);
+      Allocation pages = Allocation::New(ac, Type, size, page_size());
       if (!ac.check()) {
         return {};
       }

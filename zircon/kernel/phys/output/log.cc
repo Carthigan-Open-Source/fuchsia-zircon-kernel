@@ -20,12 +20,13 @@ int Log::Write(ktl::string_view str) {
 
     // Expand (or initially allocate) the buffer if it's too small.
     // The buffer is always allocated in whole pages.
-    const size_t expand_size = (needed + AddressSpace::kPageSize - 1) & -AddressSpace::kPageSize;
+    const size_t page_size = AddressSpace::PageSize();
+    const size_t expand_size = (needed + page_size - 1) & -page_size;
     fbl::AllocChecker ac;
     if (buffer_) {
       buffer_.Resize(ac, buffer_.size_bytes() + expand_size);
     } else {
-      buffer_ = Allocation::New(ac, memalloc::Type::kPhysLog, expand_size, AddressSpace::kPageSize);
+      buffer_ = Allocation::New(ac, memalloc::Type::kPhysLog, expand_size, page_size);
     }
     if (!ac.check()) {
       ZX_PANIC("failed to increase phys log from %#zx to %#zx bytes", buffer_.size_bytes(),

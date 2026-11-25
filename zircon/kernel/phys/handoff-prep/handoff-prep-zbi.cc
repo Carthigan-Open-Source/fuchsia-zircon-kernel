@@ -34,10 +34,10 @@
 #include <ktl/enforce.h>
 
 void HandoffPrep::SummarizeMiscZbiItems(ktl::span<ktl::byte> zbi) {
+  const size_t page_size = AddressSpace::PageSize();
   size_t zbi_size = zbi.size_bytes();
   handoff_->zbi =
-      MakePhysVmo({zbi.data(), (zbi_size + AddressSpace::kPageSize - 1) & -AddressSpace::kPageSize},
-                  "zbi"sv, zbi_size);
+      MakePhysVmo({zbi.data(), (zbi_size + page_size - 1) & -page_size}, "zbi"sv, zbi_size);
 
   fbl::AllocChecker ac;
   EntropyHandoff entropy;
