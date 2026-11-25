@@ -399,7 +399,10 @@ mod tests {
         state: &'a TestState,
     }
 
-    impl<'a> Allocator for TestAllocator<'a> {
+    // SAFETY: `TestAllocator` delegates all live allocations, reallocations, and deallocations to
+    // `DefaultAllocator` (leaving existing allocations untouched on simulated failures), clones
+    // share `&'a TestState`, and `Cell<usize>` makes `TestAllocator<'a>: !Send + !Sync`.
+    unsafe impl<'a> Allocator for TestAllocator<'a> {
         fn allocate(&self, layout: core::alloc::Layout) -> Result<NonNull<[u8]>, AllocError> {
             let current = self.state.alloc_count.get();
             self.state.alloc_count.set(current + 1);
