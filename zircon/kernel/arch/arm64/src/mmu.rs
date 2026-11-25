@@ -703,7 +703,7 @@ fn physmap_mapped_va(pa: u64) -> Option<usize> {
 
 /// Returns true if the given physical page address is mapped in the kernel
 /// physmap. Non-RAM physical pages (such as reserved firmware runtime regions)
-/// are excluded from the physmap even when they fall below gPhysmapSize.
+/// are excluded from the physmap even when they fall below `physmap_size()`.
 fn is_physmap_page_mapped(pa: u64) -> bool {
     physmap_mapped_va(pa).is_some()
 }
@@ -4334,6 +4334,7 @@ zr::static_assert_size_and_align!(
 #[unittest::suite(name = "arm64_mmu")]
 mod tests {
     use super::super::{USER_ASPACE_BASE, USER_ASPACE_SIZE};
+    use crate::vm::physmap::physmap_size;
     use unittest::{
         assert_false, assert_ne, assert_ok, assert_true, expect_eq, expect_ok, expect_true, subtest,
     };
@@ -4454,8 +4455,7 @@ mod tests {
         // Choose a physical address outside the physmap range to verify that cache maintenance
         // during executable mappings does not attempt to dereference an unmapped physmap virtual
         // address.
-        // SAFETY: `gPhysmapSize` is a boot-initialized read-only global variable.
-        let pa = page::round_up(unsafe { bindings::gPhysmapSize }) as u64;
+        let pa = page::round_up(physmap_size()) as u64;
         let pa_typed = PAddr(pa as usize);
         assert_false!(is_physmap_phys_addr(pa_typed));
 
@@ -4515,9 +4515,7 @@ mod tests {
         // Align `pa0` to `2 * page::SIZE` outside the physmap so `pa1 = pa0 | page::SIZE` toggles
         // bit 12 without carry, guaranteeing opposite popcount parities (`MMU_PTE_RES_PARITY` set
         // on exactly one of the two leaf PTEs).
-        // SAFETY: `gPhysmapSize` is a boot-initialized read-only global variable.
-        let pa0 = ((page::round_up(unsafe { bindings::gPhysmapSize }) + page::SIZE)
-            & !(2 * page::SIZE - 1)) as u64;
+        let pa0 = ((page::round_up(physmap_size()) + page::SIZE) & !(2 * page::SIZE - 1)) as u64;
         let pa1 = pa0 | (page::SIZE as u64);
         assert_ne!(pa0.count_ones() % 2, pa1.count_ones() % 2);
         let pa0_typed = PAddr(pa0 as usize);

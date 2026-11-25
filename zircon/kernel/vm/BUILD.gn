@@ -21,7 +21,6 @@ source_set("vm") {
     "compressor.cc",
     "page_source_ffi.cc",
     "physical_page_provider.cc",
-    "physmap_ffi.cc",
     "pmm_node.cc",
     "scanner.cc",
     "vm_address_region_ffi.cc",
@@ -117,35 +116,6 @@ kernel_bindgen_crate("vm-constants-rs") {
   expect_lints = [ "non_upper_case_globals" ]
 
   raw_lines = [ "#![no_std]" ]
-}
-
-kernel_bindgen_crate("physmap-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/physmap_ffi.h" ]
-  non_rust_deps = [ ":vm" ]
-  output_name = "physmap_bindings.rs"
-  cpp = true
-
-  notice_year = 2026
-  function_allowlist = [
-    "cpp_is_physmap_addr",
-    "cpp_is_physmap_phys_addr",
-    "cpp_paddr_to_physmap",
-    "cpp_physmap_to_paddr",
-  ]
-  type_blocklist = [
-    "zx_paddr_t",
-    "zx_vaddr_t",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [ "//sdk/rust/zx-types" ]
-
-  edition = "2024"
-
-  raw_lines = [
-    "#![no_std]",
-    "pub use zx_types::{zx_paddr_t, zx_vaddr_t};",
-  ]
 }
 
 kernel_bindgen_crate("pmm-checker-bindings") {
@@ -1242,7 +1212,6 @@ kernel_rust_mod("vm-rs") {
     ":compressor-bindings",
     ":page-bindings",
     ":page-source-bindings",
-    ":physmap-bindings",
     ":pmm-arena-bindings",
     ":pmm-checker-bindings",
     ":pmm-node-bindings",

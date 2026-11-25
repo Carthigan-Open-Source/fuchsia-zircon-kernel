@@ -160,7 +160,6 @@ if (toolchain_environment == "kernel.phys" ||
       "include/arch/arm64/mmu.h",
       "include/arch/aspace.h",
       "../../phys/handoff/include/phys/handoff/handoff.h",
-      "../../vm/include/vm/physmap.h",
     ]
     cpp = true
     non_rust_deps = [
@@ -195,7 +194,6 @@ if (toolchain_environment == "kernel.phys" ||
       "USER_ASPACE_BASE",
       "USER_ASPACE_SIZE",
       "USER_RESTRICTED_ASPACE_SIZE",
-      "gPhysmapSize",
       "kArm64ArchVmAspaceStateAlign",
       "kArm64ArchVmAspaceStateSize",
       "kArm64VmICacheConsistencyManagerStateAlign",
