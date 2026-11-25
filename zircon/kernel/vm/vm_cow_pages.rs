@@ -31,6 +31,8 @@ use crate::kernel::types::PAddr;
 use crate::ksync_kernel::{CriticalMutexOrderedPolicy, TrackedCriticalMutex, TrackedMutex};
 use crate::page_cache::{PageCache, PageList};
 use crate::vm::compression::VmCompression;
+#[cfg(ktest)]
+use crate::vm::compressor::PageAndMetadata;
 use crate::vm::compressor::VmCompressor;
 use crate::vm::discardable_vmo_tracker::{DiscardableState, DiscardableVmoTracker};
 use crate::vm::pmm_node::{FreeLoanedPagesHolder, PmmOptDelayReuse};
@@ -4081,6 +4083,73 @@ impl VmCowPages {
         debug_assert!(::page::is_page_rounded(offset as usize));
         ksync::lock!(let guard = self.lock());
         self.page_list_locked(guard.token()).lookup(offset).is_some_and(|p| p.is_page())
+    }
+
+    /// Returns whether the slot at `offset` holds a compressed reference.
+    #[cfg(ktest)]
+    pub fn debug_is_reference(&self, offset: u64) -> bool {
+        self.assert_canary();
+        debug_assert!(::page::is_page_rounded(offset as usize));
+        ksync::lock!(let guard = self.lock());
+        self.page_list_locked(guard.token()).lookup(offset).is_some_and(|p| p.is_reference())
+    }
+
+    /// Simulates the first half of `ReclaimPageForCompression` by swapping the resident page at
+    /// `offset` for `compressor`'s temporary reference and removing the page from the page queues.
+    ///
+    /// # Safety
+    ///
+    /// * `compressor` must belong to the global PMM `VmCompression` instance
+    ///   (`pmm::node().get_page_compression()`), be armed (`State::Ready`), and be exclusively
+    ///   owned by the caller.
+    /// * `self` must have no active mappings, no copy-on-write children mapping `offset`, and no
+    ///   pinned or loaned page at `offset`.
+    /// * If `Some(page)` is returned, the caller must keep `page` valid, readable, and unmodified
+    ///   until `compressor.finalize()` completes, complete the `compressor` lifecycle (`compress`
+    ///   / `finalize`), and free `page` afterward.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Some(page)`, `page` is a valid, non-loaned `VmPage` in the `OBJECT` state that has been
+    /// removed from `self`'s page list and the page queues and is exclusively owned by the caller
+    /// (subject to `compressor`'s read-only access until `compressor.finalize()`).
+    #[cfg(ktest)]
+    pub unsafe fn debug_swap_page_for_temp_ref(
+        &self,
+        offset: u64,
+        compressor: &VmCompressor,
+    ) -> Option<VmPagePtr> {
+        self.assert_canary();
+        debug_assert!(::page::is_page_rounded(offset as usize));
+        ksync::lock!(let mut guard = self.lock());
+        let mut slot = self.page_list_locked_mut(guard.as_mut().token_mut()).lookup_mut(offset)?;
+        if !slot.is_page() {
+            return None;
+        }
+        let page = slot.page();
+        // SAFETY: Three operations on `page`, which is in `self`'s page list in the `OBJECT` state
+        // while `guard` holds `self`'s lock:
+        // 1. `page.get_pin_count()`: `OBJECT` is the active union variant and `self`'s lock
+        //    serializes `pin_count` access.
+        // 2. `page.is_loaned()`: `page` is owned by `self` under `self`'s lock, so its loaned
+        //    state cannot change concurrently.
+        // 3. `page.get_share_count()`: `OBJECT` is the active union variant and `self`'s lock
+        //    guards `share_count`.
+        let metadata = unsafe {
+            debug_assert_eq!(page.get_pin_count(), 0);
+            debug_assert!(!page.is_loaned());
+            page.get_share_count()
+        };
+        // SAFETY: Per `# Safety`, the caller exclusively owns `compressor` in `State::Ready` and
+        // guarantees `page` remains valid, readable, and unmodified until `compressor.finalize()`
+        // completes; `guard` holds `self`'s lock for the duration of `start`.
+        let temp_ref = unsafe { compressor.start(PageAndMetadata { page: Some(page), metadata }) };
+        let swapped = slot.swap_page_for_reference(temp_ref);
+        debug_assert!(swapped == page);
+        // SAFETY: `page` was owned by `self` in `self`'s page list and therefore assigned to this
+        // `PageQueues`, and `guard` holds `self`'s lock; `remove` unlinks `page`'s `queue_node`.
+        unsafe { pmm_page_queues().remove(page) };
+        Some(page)
     }
 
     /// Returns whether this VmCowPages is marked high memory priority.
@@ -9118,6 +9187,8 @@ impl VmCowPages {
 
     /// Places a newly added, not yet pinned, page into the appropriate page queue.
     ///
+    /// Does not access `self`'s page list, so callers may hold an exclusive page list borrow.
+    ///
     /// # Safety
     ///
     /// `page` must be a valid `VmPage` in the `OBJECT` state owned by `self` and not currently in
@@ -9367,11 +9438,18 @@ impl VmCowPages {
     }
 
     /// The `VmObjectPaged` is changing its cache mapping policy. Clean / invalidate all existing
-    /// pages and update page queues if required.
-    pub fn finish_cache_policy_transition_locked(
+    /// pages, resolve any in-flight temporary compression reference, and update page queues if
+    /// required.
+    ///
+    /// # Safety
+    ///
+    /// `token` must be the lock token for `self`'s own lock (which must remain held for the
+    /// duration of this call).
+    unsafe fn finish_cache_policy_transition_locked(
         &self,
-        token: &LockToken<'_, VmCowPagesLockClass>,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
     ) {
+        debug_assert!(self.lock_is_held());
         debug_assert!(!self.has_parent_locked(token));
         debug_assert!(self.has_no_children_locked(token));
         // No need to perform clean/invalidate if size is zero because there can be no pages.
@@ -9379,18 +9457,76 @@ impl VmCowPages {
             return;
         }
 
-        let _ = self.page_list_locked(token).for_every_page(move |p, off| {
-            if !p.is_page() {
+        // Lazily fetch the global compression instance only if a reference slot is encountered,
+        // avoiding an unnecessary acquisition of `PmmNode::compression_lock` on uncompressed VMOs.
+        let mut compression = None;
+        // SAFETY: Per `# Safety`, `token` proves `self`'s own lock is held for the duration of the
+        // call. The traversal below is the only page list access until it returns; the callback
+        // reaches `token` only via `move_to_not_pinned_locked` and `set_not_pinned_locked`, both
+        // of which document that they do not access `self`'s page list.
+        let page_list = unsafe { &mut *self.page_list_locked_ptr(token) };
+        let token = &*token;
+        let _ = page_list.for_every_page_ref(move |mut p, off| {
+            let page = if p.is_page() {
+                let page = p.page();
+                // SAFETY: Two operations on `page`, which is in `self`'s page list in the `OBJECT`
+                // state and already assigned to a page queue while `self`'s lock is held:
+                // 1. `page.get_pin_count()`: `OBJECT` is the active union variant and `self`'s
+                //    lock serializes `pin_count` access.
+                // 2. `move_to_not_pinned_locked`: `page` is a valid `OBJECT`-state page owned by
+                //    `self` and already in a page queue.
+                unsafe {
+                    debug_assert_eq!(page.get_pin_count(), 0);
+                    // Refreshing the page queue will move the page to an unreclaimable one if
+                    // applicable.
+                    self.move_to_not_pinned_locked(token, page, off);
+                }
+                page
+            } else if p.is_reference() {
+                // Regular compressed references can stay compressed (decompression will clean and
+                // invalidate if needed). A temporary reference represents an in-flight
+                // `ReclaimPageForCompression` that dropped the VMO lock; convert it back to a real
+                // page via `move_reference` so it is cleaned/invalidated now and the concurrent
+                // compression discards its result upon reacquiring the lock.
+                let compression = compression.get_or_insert_with(|| {
+                    pmm::node().get_page_compression().expect("compression must be present")
+                });
+                // SAFETY: `p` is a live reference slot in `self`'s page list and per `# Safety`
+                // `self`'s lock is held for the duration of this call; if `p.reference()` is the
+                // temporary reference, it is currently in use and owned by `self`.
+                let Some(page_and_meta) = (unsafe { compression.move_reference(p.reference()) })
+                else {
+                    return Status::NEXT;
+                };
+                let page = page_and_meta.page.expect("move_reference must return a page");
+                // SAFETY: Two operations on `page`:
+                // 1. `initialize_vm_page(page)`: per `VmCompression::move_reference`'s
+                //    postcondition, `page` is an exclusively owned `ALLOC`-state `VmPage` not in
+                //    any list or container.
+                // 2. `page.set_share_count(...)`: `initialize_vm_page` just transitioned `page` to
+                //    the `OBJECT` state (making `object` the active union variant), and `page` is
+                //    still exclusively owned here prior to insertion into the page list.
+                unsafe {
+                    initialize_vm_page(page);
+                    page.set_share_count(page_and_meta.metadata);
+                }
+                let old_ref = p.swap_reference_for_page(page);
+                assert!(compression.is_temp_reference(old_ref));
+                // SAFETY: `page` is an initialized `OBJECT`-state page owned by `self` at `off`
+                // that is not yet in any page queue.
+                unsafe {
+                    self.set_not_pinned_locked(token, page, off);
+                }
+                page
+            } else {
                 return Status::NEXT;
-            }
-            let page = p.page();
-            // SAFETY: `page` is in `self`'s page list in the `OBJECT` state while `self`'s lock is
-            // held, and `vaddr` is its valid physmap virtual address of length `::page::SIZE`.
+            };
+            // SAFETY: Two operations:
+            // 1. `page.paddr()`: `page` is a live `OBJECT`-state page in `self`'s page list while
+            //    `self`'s lock is held.
+            // 2. `arch_clean_invalidate_cache_range`: `vaddr` is the physmap address of `page`, so
+            //    `[vaddr, vaddr + page::SIZE)` is a valid mapped range that does not wrap.
             unsafe {
-                debug_assert_eq!(page.get_pin_count(), 0);
-                // Refreshing the page queue will move the page to an unreclaimable one if
-                // applicable.
-                self.move_to_not_pinned_locked(token, page, off);
                 let paddr = page.paddr();
                 let vaddr = paddr_to_physmap(paddr);
                 arch_clean_invalidate_cache_range(vaddr.0, ::page::SIZE);
@@ -10766,11 +10902,30 @@ impl VmCowPages {
         unsafe { self.make_page_from_reference(page_or_mark, page_request)? };
         // Add the new page to the page queues for tracking. References are by definition not
         // pinned, so we know this is not wired.
+        let page = page_or_mark.page();
         // SAFETY: Per `make_page_from_reference`'s postcondition, `page_or_mark` now holds an
         // initialized `OBJECT`-state page owned by `self` at `offset` that is not yet in any page
         // queue.
         unsafe {
-            self.set_not_pinned_locked(token, page_or_mark.page(), offset);
+            self.set_not_pinned_locked(token, page, offset);
+        }
+        // `make_page_from_reference` decompressed into `page` through the cached physmap. If this
+        // VMO has a non-cached mapping policy (e.g. transitioned via `SetMappingCachePolicy` while
+        // compressed), clean and invalidate `page` so uncached mappings observe the decompressed
+        // contents instead of stale physical DRAM and dirty physmap cache lines cannot later
+        // clobber uncached writes.
+        if let Some(paged) = self.get_paged_backlink_locked(token)
+            && paged.vmo().get_mapping_cache_policy_locked(token) != ARCH_MMU_FLAG_CACHED
+        {
+            core::hint::cold_path();
+            // SAFETY: Two operations. `page.paddr()`: `page` is in `self`'s page list while `token`
+            // proves `self`'s lock is held, so it is a live `OBJECT`-state page safe to inspect.
+            // `arch_clean_invalidate_cache_range`: `vaddr` is the physmap address of `page`, so
+            // `[vaddr, vaddr + page::SIZE)` is a valid mapped range that does not wrap.
+            unsafe {
+                let vaddr = paddr_to_physmap(page.paddr());
+                arch_clean_invalidate_cache_range(vaddr.0, ::page::SIZE);
+            }
         }
         Ok(())
     }
@@ -11518,12 +11673,15 @@ unsafe extern "C" fn rust_vm_cow_pages_update_dirty_state_locked(
 /// # Safety
 ///
 /// * `this` must point to a valid `VmCowPages`.
-/// * The C++ caller must hold `lock()`.
+/// * The C++ caller must hold `this->lock()` exclusively for the entire duration of the call, with
+///   no other live Rust `LockToken` or `&mut` borrow of `this`'s lock-guarded state.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_finish_cache_policy_transition_locked(this: &VmCowPages) {
-    // SAFETY: the C++ caller holds the lock (TA_REQ).
-    let token = unsafe { LockToken::new() };
-    this.finish_cache_policy_transition_locked(&token);
+    // SAFETY: Per `# Safety`, the C++ caller holds `this->lock()` exclusively for the full call
+    // with no aliasing token, bounding `token`'s lifetime strictly within that lock hold.
+    let mut token = unsafe { LockToken::new() };
+    // SAFETY: `token` was just minted for `this->lock()`, which remains held for this call.
+    unsafe { this.finish_cache_policy_transition_locked(&mut token) };
 }
 
 /// # Safety

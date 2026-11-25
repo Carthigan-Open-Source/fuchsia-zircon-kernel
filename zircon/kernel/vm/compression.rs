@@ -800,6 +800,13 @@ impl VmCompression {
     /// The caller must ensure that the VMO lock for the VMO that owns `reference` is held for the
     /// duration of this call, and if `reference` is the temporary reference, that it is currently
     /// in use and owned by that VMO.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When `Some(PageAndMetadata { page, .. })` is returned, `reference` was the temporary
+    /// reference and has been returned to the compressor, and `page` is `Some(p)` where `p` is an
+    /// exclusively owned `VmPage` in the `ALLOC` state, not in any list or container, populated
+    /// with a copy of the source page's contents.
     #[inline]
     pub unsafe fn move_reference(&self, reference: CompressedRef) -> Option<PageAndMetadata> {
         if self.is_temp_reference(reference) {

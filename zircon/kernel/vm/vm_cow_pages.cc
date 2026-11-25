@@ -4117,6 +4117,16 @@ VmCowReclaimResult VmCowPages::ReclaimPageForCompression(vm_page_t* page, uint64
         // it from ever being tried again. As compression might succeed if the contents changes, we
         // should consider moving the page out of this queue if it is modified.
         pmm_page_queues()->CompressFailed(page);
+        // Defensively clean and invalidate if the VMO transitioned to a non-cached policy while
+        // the lock was dropped (FinishCachePolicyTransitionLocked should have already resolved the
+        // temporary reference under the VMO lock).
+        DEBUG_ASSERT(!paged_ref_ || paged_backlink_locked(this)->GetMappingCachePolicyLocked() ==
+                                        ARCH_MMU_FLAG_CACHED);
+        if (unlikely(paged_ref_ && paged_backlink_locked(this)->GetMappingCachePolicyLocked() !=
+                                       ARCH_MMU_FLAG_CACHED)) {
+          arch_clean_invalidate_cache_range(
+              reinterpret_cast<vaddr_t>(paddr_to_physmap(page->paddr())), kPageSize);
+        }
         // Page stays owned by the VMO.
         vm_reclaim_compress_fail.Add(1);
         page = nullptr;

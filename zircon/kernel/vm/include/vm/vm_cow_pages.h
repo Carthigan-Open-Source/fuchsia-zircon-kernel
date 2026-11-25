@@ -720,8 +720,8 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   void RangeChangeUpdateMappingsLocked(VmObjectPaged& paged, VmCowRange range, RangeChangeOp op)
       TA_REQ(lock());
 
-  // The VmObjectPaged is changing its cache mapping policy. Clean / invalidate all existing pages
-  // and update page queues if required.
+  // The VmObjectPaged is changing its cache mapping policy. Clean / invalidate all existing pages,
+  // resolve any in-flight temporary compression reference, and update page queues if required.
   void FinishCachePolicyTransitionLocked() TA_REQ(lock());
 
   // Promote pages in the specified range for reclamation under memory pressure. |offset| will be

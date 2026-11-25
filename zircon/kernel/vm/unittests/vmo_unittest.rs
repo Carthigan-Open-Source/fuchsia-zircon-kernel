@@ -8,6 +8,7 @@
 #[cfg(ktest)]
 #[unittest::suite]
 mod vmo_rs {
+    use crate::arch_rs::cache::arch_clean_invalidate_cache_range;
     use crate::kernel::thread::{self, ThreadPtr};
     use crate::kernel::types::PAddr;
     use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
@@ -16,10 +17,10 @@ mod vmo_rs {
     use crate::vm::arch_vm_aspace::{
         ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_READ,
         ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED,
-        ARCH_MMU_FLAG_UNCACHED_DEVICE,
+        ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING,
     };
     use crate::vm::attribution::{AttributionCounts, FractionalBytes};
-    use crate::vm::compressor::VmCompressor;
+    use crate::vm::compressor::{CompressResult, VmCompressor};
     use crate::vm::discardable_vmo_tracker::{DiscardablePageCounts, DiscardableVmoTracker};
     use crate::vm::page::VmPagePtr;
     use crate::vm::page_queues::PageQueues;
@@ -7389,5 +7390,252 @@ mod vmo_rs {
             // pages), and `DebugCompressor`.
             expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(write_page) }.is_some());
         }
+    }
+
+    /// Tests compressed pages transitioned to uncached clean/invalidate caches on decompression.
+    #[test]
+    fn vmo_set_cache_policy_compressed_decompress_test() {
+        let Some(compression) = pmm::node().get_page_compression() else {
+            kprintln!("No compression, skipping");
+            return true;
+        };
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const NUM_PAGES: u64 = 2;
+        const VMO_SIZE: u64 = NUM_PAGES * PAGE_SIZE;
+        const DATA0: u64 = 0x1122_3344_5566_7788;
+        const DATA1: u64 = 0x8877_6655_4433_2211;
+        const UPDATED0: u64 = 0xAABB_CCDD_EEFF_0011;
+        const UPDATED1: u64 = 0x5566_7788_99AA_BBCC;
+        const POISON: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        const PAGE1_U64_IDX: usize = PAGE_SIZE_USIZE / core::mem::size_of::<u64>();
+
+        for policy in
+            [ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING]
+        {
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, VMO_SIZE));
+            assert_ok!(vmo.write(0, &DATA0.to_ne_bytes()));
+            assert_ok!(vmo.write(PAGE_SIZE, &DATA1.to_ne_bytes()));
+
+            let cow = unwrap_some!(vmo.debug_get_cow_pages());
+            for i in 0..NUM_PAGES {
+                let offset = i * PAGE_SIZE;
+                let page = unwrap_some!(cow.debug_get_page(offset));
+                stack_pin_init!(let compressor = compression.acquire_compressor());
+                assert_ok!(compressor.as_mut().get().arm());
+                // SAFETY: `page` is at `offset` in `vmo` and `compressor` is armed and exclusively
+                // owned here.
+                let reclaimed = unsafe {
+                    compress_page(
+                        &vmo,
+                        page,
+                        offset,
+                        EvictionAction::FollowHint,
+                        compressor.as_mut().get(),
+                    )
+                };
+                expect_eq!(reclaimed, 1u64);
+                assert_true!(cow.debug_is_reference(offset));
+            }
+
+            expect_true!(
+                make_private_attribution_counts(0, VMO_SIZE) == vmo.get_attributed_memory()
+            );
+
+            // Transition to the non-cached policy while pages are compressed.
+            // SAFETY: `vmo` has no active mappings and `policy` is a valid cache policy.
+            assert_ok!(unsafe { vmo.set_mapping_cache_policy(policy) });
+
+            // Populate a temporary VMO with `POISON`, flush its pages to physical DRAM via an
+            // uncached policy transition, and drop it so `NUM_PAGES` distinct DRAM-poisoned pages
+            // sit at the head of `VmCowPages`'s per-CPU page cache when decompression allocates.
+            {
+                let poison_vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, VMO_SIZE));
+                for i in 0..NUM_PAGES {
+                    assert_ok!(poison_vmo.write(i * PAGE_SIZE, &POISON.to_ne_bytes()));
+                }
+                // SAFETY: `poison_vmo` has no active mappings and `ARCH_MMU_FLAG_UNCACHED` is
+                // valid.
+                assert_ok!(unsafe { poison_vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
+            }
+
+            // Decompress page 1 via `prefetch_range` (`DecompressInRange`).
+            assert_ok!(vmo.prefetch_range(PAGE_SIZE, PAGE_SIZE));
+            assert_true!(cow.debug_is_page(PAGE_SIZE));
+
+            // Map uncached and read page 0 (decompresses on read fault) and page 1 (already
+            // decompressed by prefetch).
+            let user_memory = unwrap_some!(UserMemory::create_from_vmo(
+                VmObjectPaged::into_vm_object(vmo.clone()),
+                0,
+                0,
+            ));
+            expect_eq!(DATA0, unwrap_ok!(user_memory.get::<u64>(0)));
+            expect_eq!(DATA1, unwrap_ok!(user_memory.get::<u64>(PAGE1_U64_IDX)));
+            assert_true!(cow.debug_is_page(0));
+
+            // Deterministically verify no dirty physmap cache lines remain on either page: write
+            // updated values via the uncached mapping, force writeback of any cached physmap lines
+            // via `arch_clean_invalidate_cache_range`, and confirm the uncached writes were not
+            // clobbered.
+            assert_ok!(user_memory.put::<u64>(UPDATED0, 0));
+            assert_ok!(user_memory.put::<u64>(UPDATED1, PAGE1_U64_IDX));
+            for i in 0..NUM_PAGES {
+                let page = unwrap_some!(cow.debug_get_page(i * PAGE_SIZE));
+                // SAFETY: Two operations on `page`:
+                // 1. `page.paddr()`: `page` is owned by live `vmo` and no concurrent reclamation
+                //    runs (scanner disabled, `vmo` is uncached and mapped).
+                // 2. `arch_clean_invalidate_cache_range`: `vaddr` is `page`'s valid physmap
+                //    virtual address, so `[vaddr, vaddr + PAGE_SIZE_USIZE)` is mapped and does not
+                //    wrap.
+                unsafe {
+                    let vaddr = paddr_to_physmap(page.paddr());
+                    arch_clean_invalidate_cache_range(vaddr.0, PAGE_SIZE_USIZE);
+                }
+            }
+            expect_eq!(UPDATED0, unwrap_ok!(user_memory.get::<u64>(0)));
+            expect_eq!(UPDATED1, unwrap_ok!(user_memory.get::<u64>(PAGE1_U64_IDX)));
+
+            expect_true!(
+                make_private_attribution_counts(VMO_SIZE, 0) == vmo.get_attributed_memory()
+            );
+            expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), VMO_SIZE));
+        }
+
+        // Also verify round-tripping `CACHED -> UNCACHED -> CACHED` while compressed keeps pages
+        // intact upon later decompression.
+        {
+            let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+            assert_ok!(vmo.write(0, &DATA0.to_ne_bytes()));
+            let cow = unwrap_some!(vmo.debug_get_cow_pages());
+            let page = unwrap_some!(cow.debug_get_page(0));
+            {
+                stack_pin_init!(let compressor = compression.acquire_compressor());
+                assert_ok!(compressor.as_mut().get().arm());
+                // SAFETY: `page` is at offset 0 in `vmo` and `compressor` is armed and owned here.
+                let reclaimed = unsafe {
+                    compress_page(
+                        &vmo,
+                        page,
+                        0,
+                        EvictionAction::FollowHint,
+                        compressor.as_mut().get(),
+                    )
+                };
+                expect_eq!(reclaimed, 1u64);
+            }
+            assert_true!(cow.debug_is_reference(0));
+            // SAFETY: `vmo` has no active mappings and both policies are valid.
+            assert_ok!(unsafe { vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
+            // SAFETY: As above.
+            assert_ok!(unsafe { vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_CACHED) });
+            let mut buf = [MaybeUninit::<u8>::uninit(); core::mem::size_of::<u64>()];
+            let read = unwrap_ok!(vmo.read(0, &mut buf));
+            expect_true!(DATA0.to_ne_bytes().as_slice() == read);
+        }
+    }
+
+    /// Tests that `set_mapping_cache_policy` resolves an in-flight temporary compression reference.
+    #[test]
+    fn vmo_set_cache_policy_temp_ref_test() {
+        let Some(compression) = pmm::node().get_page_compression() else {
+            kprintln!("No compression, skipping");
+            return true;
+        };
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        const DATA: u64 = 0x1234_5678_9ABC_DEF0;
+        const UPDATED: u64 = 0x0FED_CBA9_8765_4321;
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        assert_ok!(vmo.write(0, &DATA.to_ne_bytes()));
+        let cow = unwrap_some!(vmo.debug_get_cow_pages());
+
+        {
+            stack_pin_init!(let compressor_guard = compression.acquire_compressor());
+            let compressor = compressor_guard.get();
+            assert_ok!(compressor.arm());
+
+            // Simulate `ReclaimPageForCompression` installing `temp_ref` and dropping the VMO lock.
+            // SAFETY: `compressor` belongs to the global PMM `VmCompression`, is armed, and is
+            // exclusively owned here; `vmo` has no mappings, children, or pinned/loaned pages; and
+            // we keep `orig_page` valid and unmodified until `compressor.finalize()` below and
+            // free it afterward.
+            let orig_page =
+                unwrap_some!(unsafe { cow.debug_swap_page_for_temp_ref(0, compressor) });
+
+            // Use non-short-circuiting `expect_*!` checks between `debug_swap_page_for_temp_ref`
+            // and `finalize()` so a test failure never drops `compressor_guard` in a non-idle
+            // state or leaks `orig_page`.
+            expect_true!(cow.debug_is_reference(0));
+
+            // Transition cache policy while `temp_ref` is in flight.
+            // SAFETY: `vmo` has no active mappings and `ARCH_MMU_FLAG_UNCACHED` is valid.
+            expect_ok!(unsafe { vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
+
+            // `FinishCachePolicyTransitionLocked` must have resolved `temp_ref` into a real page
+            // and returned `temp_ref` to the compressor.
+            expect_true!(cow.debug_is_page(0));
+            if let Some(new_page) = cow.debug_get_page(0) {
+                expect_true!(orig_page != new_page);
+            }
+
+            // Complete the simulated concurrent compression; acquire `cow.lock()` around
+            // `is_temp_reference_in_use()` and `take_compression_result()` to satisfy their
+            // `# Safety` contracts.
+            // SAFETY: `compressor` is owned in `State::Started`, `orig_page` remains valid and
+            // unmodified until `finalize()`, no VMO locks or chain-lock transactions are held, and
+            // we run in ordinary blocking thread context.
+            unsafe { compressor.compress() };
+            let res = {
+                ksync::lock!(let _guard = cow.lock());
+                // SAFETY: `compressor` is owned by this test and `_guard` holds `cow.lock()`.
+                let temp_still_in_use = unsafe { compressor.is_temp_reference_in_use() };
+                expect_false!(temp_still_in_use);
+                // SAFETY: `compressor` is owned in `State::Compressed` after `compress()` above,
+                // and `_guard` holds `cow.lock()`.
+                unsafe { compressor.take_compression_result() }
+            };
+            if let CompressResult::CompressedRef(r) = res {
+                // SAFETY: `r` is a valid, owned non-temporary compressed reference produced by
+                // `compressor` above and is not used again.
+                unsafe { compressor.free(r) };
+            }
+            // If a regression left `temp_ref` installed, decompress it before `finalize()` so the
+            // teardown does not panic the kernel on `assert!(!is_temp_reference_in_use())`.
+            if cow.debug_is_reference(0) {
+                let _ = vmo.prefetch_range(0, PAGE_SIZE);
+            }
+            // SAFETY: `compressor` is owned after `compress()` and `temp_ref` has been returned
+            // (either by `set_mapping_cache_policy` or by the fallback `prefetch_range` above).
+            unsafe { compressor.finalize() };
+            // SAFETY: Per `debug_swap_page_for_temp_ref`'s postcondition, `orig_page` is a valid,
+            // non-loaned page unlinked from the page list and page queues, exclusively owned by
+            // this test, and `compressor.finalize()` has completed.
+            unsafe { pmm::node().free_page(orig_page, PmmOptDelayReuse::Default) };
+        }
+
+        // Verify the resolved page is readable with the expected data through an uncached mapping
+        // and has no remaining dirty physmap cache lines.
+        let user_memory = unwrap_some!(UserMemory::create_from_vmo(
+            VmObjectPaged::into_vm_object(vmo.clone()),
+            0,
+            0,
+        ));
+        expect_eq!(DATA, unwrap_ok!(user_memory.get::<u64>(0)));
+        assert_ok!(user_memory.put::<u64>(UPDATED, 0));
+        let page = unwrap_some!(cow.debug_get_page(0));
+        // SAFETY: Two operations on `page`:
+        // 1. `page.paddr()`: `page` is owned by live `vmo` and no concurrent reclamation runs.
+        // 2. `arch_clean_invalidate_cache_range`: `vaddr` is `page`'s valid physmap virtual
+        //    address, so `[vaddr, vaddr + PAGE_SIZE_USIZE)` is mapped and does not wrap.
+        unsafe {
+            let vaddr = paddr_to_physmap(page.paddr());
+            arch_clean_invalidate_cache_range(vaddr.0, PAGE_SIZE_USIZE);
+        }
+        expect_eq!(UPDATED, unwrap_ok!(user_memory.get::<u64>(0)));
+        expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
     }
 }
