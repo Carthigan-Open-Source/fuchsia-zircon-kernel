@@ -14,6 +14,8 @@ use core::mem::MaybeUninit;
 use core::ptr;
 use debug::dprintf::{SPEW, dprintf_enabled};
 use debug::{dprintf, ltracef};
+use handoff::PhysHandoff;
+use memalloc::{NormalizedRangeIterator, NormalizedRangeUncheckedIterator};
 use pin_init::{InPlaceWrite as _, PinInit, pin_data, pin_init};
 use region_alloc::{AllowOverlap, RegionSpan, TestRegionSet};
 use zx_types::{ZX_RSRC_KIND_MMIO, zx_rsrc_kind_t};
@@ -26,13 +28,6 @@ type RegionAllocator = region_alloc::RegionAllocator<crate::ksync_kernel::Tracke
 const LOCAL_TRACE: u32 = 0;
 
 define_kcounter!(RESOURCE_RANGES_DENIED, "resource.denied_ranges", Sum);
-
-unsafe extern "C" {
-    fn cpp_root_resource_filter_populate_finalized_ranges(
-        context: *const core::ffi::c_void,
-        callback: unsafe extern "C" fn(filter: &RootResourceFilter, base: u64, size: u64),
-    );
-}
 
 /// The `RootResourceFilter` tracks the regions of the various resource address
 /// spaces we may never grant access to, even if the user has access to the root
@@ -54,7 +49,6 @@ unsafe extern "C" {
 /// be a large number of regions, and once established it will never change.
 /// There is no good reason to partition the bookkeeping allocations into their
 /// own separate slab allocated pool.
-#[repr(C)]
 #[pin_data]
 pub struct RootResourceFilter {
     #[pin]
@@ -145,29 +139,64 @@ impl RootResourceFilter {
             .unwrap_or(true)
     }
 
-    /// Called just before going to user-mode. This will add to the filter all
-    /// of the areas known to the PMM at the time, and finally subtract out any
-    /// regions present in the ZBI memory config which are flagged as "reserved".
-    pub fn finalize(&self) {
-        // SAFETY: Callback passed to C++ `cpp_root_resource_filter_populate_finalized_ranges`.
-        // `filter` receives the context pointer passed below, which is a valid reference to `self`.
-        unsafe extern "C" fn add_range_cb(filter: &RootResourceFilter, base: u64, size: u64) {
-            let status = filter.mmio_deny.add_region(RegionSpan { base, size }, AllowOverlap::No);
+    /// Populates `mmio_deny` with normalized RAM ranges from `memory` and explicit non-RAM deny
+    /// ranges from `mmio_deny`.
+    fn populate_finalized_ranges(
+        &self,
+        memory: impl NormalizedRangeIterator,
+        mmio_deny: &[RegionSpan],
+    ) {
+        let add_region = |span: RegionSpan| {
+            let status = self.mmio_deny.add_region(span, AllowOverlap::No);
             // If we cannot add the range to our set of regions to deny, it can only be
             // because we failed a heap allocation which should be impossible at this
             // point. If it does happen, panic. We cannot run if we cannot enforce the
             // deny list.
             assert_eq!(status, Ok(()));
+        };
+
+        // Add all (normalized) RAM ranges to the set of regions to deny.
+        let filter_for_ram = |ty: memalloc::Type| -> Option<memalloc::Type> {
+            // Treat reserved test RAM as MMIO.
+            if ty == memalloc::Type::TestRamReserve || !ty.is_ram() {
+                return None;
+            }
+            Some(memalloc::Type::FreeRam)
+        };
+        for range in memory.filter_map_ranges(filter_for_ram) {
+            add_region(RegionSpan { base: range.addr(), size: range.size() });
         }
 
-        // SAFETY: `cpp_root_resource_filter_populate_finalized_ranges` invokes the callback
-        // synchronously.
-        unsafe {
-            cpp_root_resource_filter_populate_finalized_ranges(
-                ptr::from_ref(self).cast(),
-                add_range_cb,
-            );
+        // Also handle any special non-RAM ranges mapped by physboot.
+        for &region in mmio_deny {
+            add_region(region);
         }
+    }
+
+    /// Called just before going to user-mode. This will add to the filter all
+    /// of the areas known to the PMM at the time, and finally subtract out any
+    /// regions present in the ZBI memory config which are flagged as "reserved".
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `post_handoff_bootstrap` has initialized `gPhysHandoff` from
+    /// `physboot`, `end_handoff` has not yet begun, and the temporary hand-off memory referenced by
+    /// `gPhysHandoff` remains mapped and unmodified for the duration of this call.
+    pub unsafe fn finalize(&self) {
+        // SAFETY: The caller guarantees `post_handoff_bootstrap` has initialized `gPhysHandoff`
+        // and `end_handoff` has not yet begun, and `handoff` is not held past this call.
+        let handoff = unsafe { PhysHandoff::get() };
+        // SAFETY: The caller guarantees `handoff` was initialized by `physboot` and that its
+        // backing temporary hand-off memory remains mapped and unmodified for this call.
+        let memory = unsafe { handoff.memory() };
+        // SAFETY: `PhysHandoff::memory`'s postcondition guarantees that the returned slice is
+        // normalized (lexicographically sorted on endpoint, mutually disjoint, and maximally
+        // contiguous).
+        let memory = unsafe { NormalizedRangeUncheckedIterator::new(memory.iter().copied()) };
+        // SAFETY: The caller guarantees `handoff` was initialized by `physboot` and that its
+        // backing temporary hand-off memory remains mapped and unmodified for this call.
+        let mmio_deny = unsafe { handoff.mmio_deny() };
+        self.populate_finalized_ranges(memory, mmio_deny);
 
         // Dump the deny list at spew level for debugging purposes.
         if dprintf_enabled(SPEW) {
@@ -241,7 +270,11 @@ pub fn root_resource_filter_can_access_region(
 }
 
 fn finalize_root_resource_filter(_level: init::LkInitLevel) {
-    RootResourceFilter::global().finalize();
+    // SAFETY: `finalize_root_resource_filter` is registered at `LK_INIT_LEVEL_USER - 1`, which
+    // runs on the boot CPU in `bootstrap2` after `post_handoff_bootstrap` has initialized
+    // `gPhysHandoff` from `physboot` and before `end_handoff` begins, while temporary hand-off
+    // memory remains mapped and unmodified.
+    unsafe { RootResourceFilter::global().finalize() };
 }
 
 init::lk_init_hook!(
@@ -255,7 +288,10 @@ init::lk_init_hook!(
 #[unittest::suite(name = "root_resource_filter_rust")]
 mod tests {
     use super::RootResourceFilter;
+    use memalloc::testing::NormalizedRangeCheckingIterator;
+    use memalloc::{Range, Type};
     use pin_init::stack_pin_init;
+    use region_alloc::RegionSpan;
     use unittest::{expect_eq, expect_false, expect_true};
     use zr::static_assert;
     use zx_types::{
@@ -423,5 +459,62 @@ mod tests {
             ZX_RSRC_KIND_MMIO
         ));
         expect_false!(filter.is_region_allowed(0x0, PAGE_SIZE_X4, ZX_RSRC_KIND_MMIO));
+    }
+
+    /// Test finalized RAM normalization and hand-off MMIO deny regions.
+    #[test]
+    fn test_populate_finalized_ranges() {
+        stack_pin_init!(let filter = RootResourceFilter::init());
+
+        // Normalized hand-off memory layout:
+        //   [0x0000, 0x1000) FreeRam          \
+        //   [0x1000, 0x2000) Kernel            > coalesced into [0x0000, 0x3000) denied
+        //   [0x2000, 0x3000) DataZbi          /
+        //   [0x3000, 0x4000) TestRamReserve   -> treated as MMIO (allowed)
+        //   [0x4000, 0x5000) PoolBookkeeping  -> denied
+        //   [0x5000, 0x6000) (gap)            -> allowed
+        //   [0x6000, 0x7000) Peripheral       -> allowed
+        //   [0x7000, 0x8000) Reserved         -> allowed
+        //   [0x8000, 0x9000) FreeRam          -> denied
+        let memory = NormalizedRangeCheckingIterator::new([
+            Range::new(0x0000, 0x1000, Type::FreeRam),
+            Range::new(0x1000, 0x1000, Type::Kernel),
+            Range::new(0x2000, 0x1000, Type::DataZbi),
+            Range::new(0x3000, 0x1000, Type::TestRamReserve),
+            Range::new(0x4000, 0x1000, Type::PoolBookkeeping),
+            Range::new(0x6000, 0x1000, Type::Peripheral),
+            Range::new(0x7000, 0x1000, Type::Reserved),
+            Range::new(0x8000, 0x1000, Type::FreeRam),
+        ]);
+        let mmio_deny = [RegionSpan { base: 0xa000, size: 0x2000 }];
+
+        filter.populate_finalized_ranges(memory, &mmio_deny);
+
+        // Coalesced RAM run [0x0000, 0x3000), including ranges straddling original boundaries.
+        expect_false!(filter.is_region_allowed(0x0000, 0x3000, ZX_RSRC_KIND_MMIO));
+        expect_false!(filter.is_region_allowed(0x0800, 0x1000, ZX_RSRC_KIND_MMIO));
+        expect_false!(filter.is_region_allowed(0x1800, 0x1000, ZX_RSRC_KIND_MMIO));
+        expect_false!(filter.is_region_allowed(0x2ff0, 0x0020, ZX_RSRC_KIND_MMIO));
+
+        // `TestRamReserve` is exempted so tests can map reserved RAM as MMIO.
+        expect_true!(filter.is_region_allowed(0x3000, 0x1000, ZX_RSRC_KIND_MMIO));
+
+        // Allocated RAM after `TestRamReserve` is denied.
+        expect_false!(filter.is_region_allowed(0x4000, 0x1000, ZX_RSRC_KIND_MMIO));
+
+        // Unlisted gap, `Peripheral`, and `Reserved` ranges remain allowed.
+        expect_true!(filter.is_region_allowed(0x5000, 0x3000, ZX_RSRC_KIND_MMIO));
+
+        // Trailing `FreeRam` is denied.
+        expect_false!(filter.is_region_allowed(0x8000, 0x1000, ZX_RSRC_KIND_MMIO));
+
+        // Handed-off `mmio_deny` range is denied while neighboring gaps remain allowed.
+        expect_true!(filter.is_region_allowed(0x9000, 0x1000, ZX_RSRC_KIND_MMIO));
+        expect_false!(filter.is_region_allowed(0xa000, 0x2000, ZX_RSRC_KIND_MMIO));
+        expect_false!(filter.is_region_allowed(0xb000, 0x1000, ZX_RSRC_KIND_MMIO));
+        expect_true!(filter.is_region_allowed(0xc000, 0x1000, ZX_RSRC_KIND_MMIO));
+
+        // Non-MMIO resource domains are unaffected by finalized MMIO/RAM ranges.
+        expect_true!(filter.is_region_allowed(0x0000, 0x1000, ZX_RSRC_KIND_IOPORT));
     }
 }

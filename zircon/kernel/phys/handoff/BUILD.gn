@@ -214,6 +214,8 @@ kernel_rust_crate("handoff-rs") {
     "//src/lib/zr",
     "//zircon/kernel/bin/rustenv_path",
     "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/phys/lib/memalloc:memalloc-rs",
+    "//zircon/system/ulib/region-alloc/rust:region-alloc",
   ]
   if (current_cpu == "arm64") {
     deps += [ "//sdk/rust/zbi" ]

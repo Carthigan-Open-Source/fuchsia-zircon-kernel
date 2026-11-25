@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::efi_ffi::{cpp_phys_handoff_efi_memory_attributes, cpp_phys_handoff_memory};
+use super::efi_ffi::cpp_phys_handoff_efi_memory_attributes;
 use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
 use crate::kernel::types::PAddr;
 use crate::kernel::{scheduler, thread};
@@ -55,12 +55,14 @@ static EFI_ASPACE: AtomicPtr<VmAspace> = AtomicPtr::new(ptr::null_mut());
 
 fn efi_init_hook(_level: init::LkInitLevel) {
     // Attempt to initialize EFI.
-    // SAFETY: `gPhysHandoff` stays valid until `EndHandoff` clears it, which is after the
-    // `LK_INIT_LEVEL_PLATFORM - 1` hook runs.
+    // SAFETY: `efi_init_hook` runs at `LK_INIT_LEVEL_PLATFORM - 1`, after
+    // `post_handoff_bootstrap` has initialized `gPhysHandoff` from `physboot` and before
+    // `end_handoff` begins, while temporary hand-off memory remains mapped and unmodified.
     let efi_system_table = Option::from(unsafe { PhysHandoff::get() }.efi_system_table);
     if let Some(efi_system_table) = efi_system_table {
-        // SAFETY: `gPhysHandoff` and the hand-off memory it references stay valid and unmodified
-        // until `EndHandoff` clears it, which runs after `LK_INIT_LEVEL_PLATFORM - 1`.
+        // SAFETY: As above, `post_handoff_bootstrap` has initialized `gPhysHandoff` from
+        // `physboot`, `end_handoff` has not yet begun, and temporary hand-off memory remains
+        // mapped and unmodified during this call.
         let status = unsafe { init_efi_services(efi_system_table) };
         if let Err(status) = status {
             dprintf!(INFO, "Unable to initialize EFI services: {}\n", status.into_raw());
@@ -83,8 +85,9 @@ init::lk_init_hook!(efi_init, efi_init_hook, init::LkInitLevel(init::LK_INIT_LEV
 /// - Nothing accesses `[aspace.base() + base.0, aspace.base() + base.0 + size)` in `aspace`, or
 ///   the rest of any page (including any large page) it partly covers, in a way that relies on it
 ///   staying mapped, and no Rust reference into that memory is live.
-/// - `gPhysHandoff` and the hand-off memory it references remain valid and unmodified during the
-///   call.
+/// - `post_handoff_bootstrap` has initialized `gPhysHandoff` from `physboot`, `end_handoff` has
+///   not yet begun, and the hand-off memory referenced by `gPhysHandoff` remains mapped and
+///   unmodified during the call.
 unsafe fn map_unaligned_region(
     aspace: &VmAspace,
     base: PAddr,
@@ -114,14 +117,15 @@ unsafe fn map_unaligned_region(
             reserved = aligned_end.0 as u64 <= ram.addr();
             false
         };
-        let mut count = 0usize;
-        // SAFETY: The caller guarantees that `gPhysHandoff` and its hand-off memory are valid and
-        // unmodified during this call, so `cpp_phys_handoff_memory` returns a valid `Range` span
-        // of length `count` (or null when `count == 0`, handled by `zr::slice_from_raw_parts`).
-        let memory =
-            unsafe { zr::slice_from_raw_parts(cpp_phys_handoff_memory(&mut count), count) };
-        // SAFETY: `PhysHandoff::memory` is documented as a normalized accounting of RAM: maximally
-        // contiguous ranges in sorted order (`phys/handoff/include/phys/handoff/handoff.h`).
+        // SAFETY: The caller guarantees `post_handoff_bootstrap` has initialized `gPhysHandoff`,
+        // `end_handoff` has not yet begun, and `handoff` is not held past this call.
+        let handoff = unsafe { PhysHandoff::get() };
+        // SAFETY: The caller guarantees `handoff` was initialized by `physboot` and its backing
+        // temporary hand-off memory remains mapped and unmodified during this call.
+        let memory = unsafe { handoff.memory() };
+        // SAFETY: `PhysHandoff::memory`'s postcondition guarantees that the returned slice is
+        // normalized (lexicographically sorted on endpoint, mutually disjoint, and maximally
+        // contiguous).
         let ram = unsafe { NormalizedRangeUncheckedIterator::new(memory.iter().copied()) };
         for range in ram.filter_map_ram() {
             if !check_intersection_with_ram(&range) {
@@ -225,8 +229,9 @@ pub(super) fn for_each_memory_attribute_entry_safe(
 ///
 /// # Safety
 ///
-/// The caller must ensure that `gPhysHandoff` and the hand-off memory it references remain valid
-/// and unmodified for the duration of this call.
+/// The caller must ensure that `post_handoff_bootstrap` has initialized `gPhysHandoff` from
+/// `physboot`, `end_handoff` has not yet begun, and the hand-off memory referenced by
+/// `gPhysHandoff` remains mapped and unmodified for the duration of this call.
 #[sanitize(address = "off")]
 unsafe fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
     assert!(!EFI_SYSTEM_TABLE_SET.load(Ordering::Relaxed));

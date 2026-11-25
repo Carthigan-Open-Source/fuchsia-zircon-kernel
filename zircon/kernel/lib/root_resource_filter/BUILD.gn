@@ -6,6 +6,10 @@
 
 import("//zircon/kernel/kernel_rust_mod.gni")
 
+group("root_resource_filter") {
+  public_deps = [ ":root_resource_filter_rs" ]
+}
+
 kernel_rust_mod("root_resource_filter_rs") {
   output_name = "root_resource_filter"
   source_root = "src/mod.rs"
@@ -17,19 +21,11 @@ kernel_rust_mod("root_resource_filter_rs") {
     "//zircon/kernel/lib/debug",
     "//zircon/kernel/lib/init:init_rust",
     "//zircon/kernel/lib/page:page-rs",
+    "//zircon/kernel/phys/handoff:handoff-rs",
+    "//zircon/kernel/phys/lib/memalloc:memalloc-rs",
     "//zircon/system/ulib/region-alloc/rust:region-alloc",
   ]
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
-}
-
-static_library("root_resource_filter") {
-  sources = [ "root_resource_filter_ffi.cc" ]
-  deps = [
-    ":root_resource_filter_rs",
-    "//zircon/kernel/phys/handoff",
-    "//zircon/kernel/phys/lib/memalloc",
-    "//zircon/system/ulib/region-alloc:headers",
-  ]
 }
 
 group("tests") {

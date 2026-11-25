@@ -19,6 +19,7 @@ pub use sys::*;
 
 use core::ffi::{CStr, c_char};
 use core::mem::MaybeUninit;
+use region_alloc::RegionSpan;
 
 unsafe extern "C" {
     // Matches the `kBootConstants` label defined in `.rodata.kBootConstants`
@@ -36,6 +37,8 @@ unsafe extern "C" {
         handoff: *const PhysHandoff,
         count: *mut usize,
     ) -> *const PhysVmo;
+    fn cpp_phys_handoff_memory(handoff: &PhysHandoff, count: &mut usize) -> *const memalloc::Range;
+    fn cpp_phys_handoff_mmio_deny(handoff: &PhysHandoff, count: &mut usize) -> *const RegionSpan;
     fn cpp_phys_handoff_vmars(handoff: &PhysHandoff, count: &mut usize) -> *const PhysVmar;
     fn cpp_phys_handoff_temporary_vmar(handoff: &PhysHandoff) -> *const PhysVmar;
     fn cpp_phys_handoff_heap_vmar(handoff: &PhysHandoff) -> *const PhysVmar;
@@ -292,6 +295,57 @@ impl PhysHandoff {
         // remains mapped.
         unsafe { cpp_phys_handoff_temporary_vmar(self).as_ref() }
             .expect("PhysHandoff::temporary_vmar is non-null")
+    }
+
+    /// Returns the normalized accounting of RAM and peripheral ranges.
+    ///
+    /// It consists of ranges that are maximally contiguous and in sorted order, and features
+    /// allocations that are of interest to the kernel.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `self` is a valid `PhysHandoff` initialized by `physboot`, and
+    /// that the temporary hand-off memory backing `self.memory` remains mapped and unmodified for
+    /// the lifetime of the returned slice.
+    ///
+    /// If these preconditions hold, the returned slice is guaranteed to be normalized
+    /// (lexicographically sorted on endpoint, mutually disjoint, and maximally contiguous; see
+    /// [`memalloc::NormalizedRangeIterator`]).
+    #[inline]
+    pub unsafe fn memory(&self) -> &[memalloc::Range] {
+        let mut count = 0;
+        // SAFETY: The caller guarantees `self` is a valid `PhysHandoff` initialized by `physboot`,
+        // and `count` is a live writable local out-parameter.
+        let ptr = unsafe { cpp_phys_handoff_memory(self, &mut count) };
+        // SAFETY: The caller guarantees the temporary hand-off memory backing `self.memory`
+        // remains mapped and unmodified for the lifetime of the returned slice. Rust
+        // `memalloc::Range` is `#[repr(C)]` and layout-verified against C++ `memalloc::Range`, and
+        // `physboot` (`HandoffMemoryType`) populates every element with an initialized valid Rust
+        // `memalloc::Type` discriminant, so `ptr` is aligned and valid for reads of `count`
+        // elements (or null when `count == 0`, handled by `zr::slice_from_raw_parts`).
+        unsafe { zr::slice_from_raw_parts(ptr, count) }
+    }
+
+    /// Returns special physical memory ranges (not normal RAM known to the PMM) reserved for
+    /// kernel use and not available for user-level drivers to map.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `self` is a valid `PhysHandoff` initialized by `physboot`, and
+    /// that the temporary hand-off memory backing `self.mmio_deny` remains mapped and unmodified
+    /// for the lifetime of the returned slice.
+    #[inline]
+    pub unsafe fn mmio_deny(&self) -> &[RegionSpan] {
+        let mut count = 0;
+        // SAFETY: The caller guarantees `self` is a valid `PhysHandoff` initialized by `physboot`,
+        // and `count` is a live writable local out-parameter.
+        let ptr = unsafe { cpp_phys_handoff_mmio_deny(self, &mut count) };
+        // SAFETY: The caller guarantees the temporary hand-off memory backing `self.mmio_deny`
+        // remains mapped and unmodified for the lifetime of the returned slice. `RegionSpan` is
+        // `#[repr(C)]` and layout-verified against `ralloc_region_t` with `u64` fields valid for
+        // all initialized bit patterns, so `ptr` is aligned and valid for reads of `count`
+        // elements (or null when `count == 0`, handled by `zr::slice_from_raw_parts`).
+        unsafe { zr::slice_from_raw_parts(ptr, count) }
     }
 }
 

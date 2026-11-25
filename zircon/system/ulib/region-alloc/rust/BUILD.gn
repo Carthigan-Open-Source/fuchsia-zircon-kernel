@@ -3,7 +3,30 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
+import("//build/rust/rustc_bindgen.gni")
 import("//build/rust/rustc_library.gni")
+
+rustc_bindgen("region-alloc-bindings.bindgen") {
+  visibility = [ ":*" ]
+  headers = [ "../include/region-alloc/region.h" ]
+  deps = [ "//zircon/system/ulib/region-alloc:headers" ]
+  cpp = true
+  output_name = "region_alloc_bindings.rs"
+  type_allowlist = [ "ralloc_region_t" ]
+  layout_tests = false
+  explicit_padding = false
+  use_core = true
+  notice_year = 2026
+  raw_lines = [ "#![no_std]" ]
+}
+
+rustc_library("region-alloc-bindings") {
+  visibility = [ ":*" ]
+  edition = "2024"
+  source_root = "$target_gen_dir/region_alloc_bindings.rs"
+  sources = [ "$target_gen_dir/region_alloc_bindings.rs" ]
+  deps = [ ":region-alloc-bindings.bindgen" ]
+}
 
 rustc_library("region-alloc") {
   name = "region_alloc"
@@ -17,9 +40,11 @@ rustc_library("region-alloc") {
   ]
 
   deps = [
+    ":region-alloc-bindings",
     "//sdk/rust/zx-status",
     "//src/lib/kalloc",
     "//src/lib/ksync",
+    "//src/lib/zr",
     "//third_party/rust_crates:pin-init",
     "//zircon/system/ulib/fbl/rust:fbl",
   ]

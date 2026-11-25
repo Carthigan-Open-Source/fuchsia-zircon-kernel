@@ -8,6 +8,7 @@
 #include <lib/boot-options/boot-options.h>
 #include <lib/elfldltl/init-fini.h>
 #include <lib/thread-stack/abi.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <zircon/assert.h>
 
@@ -20,6 +21,7 @@
 #include <phys/handoff/boot-constants.h>
 #include <phys/handoff/handoff.h>
 #include <phys/handoff/zircon-abi-spec.h>
+#include <region-alloc/region.h>
 
 // NOLINTNEXTLINE(bugprone-reserved-identifier)
 extern arch::AsmLabel __text_start;  // Defined by the linker script.
@@ -135,8 +137,9 @@ FFI_ALWAYS_INLINE const zbi_topology_node_t* cpp_phys_handoff_cpu_topology(size_
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE const memalloc::Range* cpp_phys_handoff_memory(size_t* count) {
-  std::span<const memalloc::Range> memory = gPhysHandoff->memory.get();
+FFI_ALWAYS_INLINE const memalloc::Range* cpp_phys_handoff_memory(const PhysHandoff& handoff,
+                                                                 size_t* count) {
+  std::span<const memalloc::Range> memory = handoff.memory.get();
   *count = memory.size();
   return memory.data();
 }
@@ -154,6 +157,14 @@ FFI_ALWAYS_INLINE const MappedMmioRange* cpp_phys_handoff_periph_ranges(size_t* 
   std::span<const MappedMmioRange> periph_ranges = gPhysHandoff->periph_ranges.get();
   *count = periph_ranges.size();
   return periph_ranges.data();
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE const ralloc_region_t* cpp_phys_handoff_mmio_deny(const PhysHandoff& handoff,
+                                                                    size_t* count) {
+  std::span<const ralloc_region_t> mmio_deny = handoff.mmio_deny.get();
+  *count = mmio_deny.size();
+  return mmio_deny.data();
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

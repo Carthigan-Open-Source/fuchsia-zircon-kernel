@@ -67,6 +67,7 @@ use core::ffi::c_void;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use debug::{dprintf, ltracef};
+use handoff::PhysHandoff;
 use kprint::kprint;
 use lazy_init::{LazyInit, NoCheck};
 use zx_status::Status;
@@ -86,7 +87,6 @@ unsafe extern "C" {
     // TODO(https://fxbug.dev/543468018): Expose these from the `handoff` crate, whose header
     // declares them.
     fn cpp_phys_handoff_cpu_topology(count: &mut usize) -> *const zbi::TopologyNode;
-    fn cpp_phys_handoff_memory(count: &mut usize) -> *const memalloc::Range;
     fn cpp_phys_handoff_nvram(size: &mut usize) -> *mut u8;
 }
 
@@ -815,8 +815,12 @@ unsafe fn allocate_persistent_ram(range: &'static mut [u8]) {
 ///
 /// # Safety
 ///
-/// Must be called once, on the boot CPU during single-threaded early boot, after
-/// `arm64_feature_init` and before any CPU reaches the start, halt or suspend paths in this file.
+/// The caller must ensure this is called once, on the boot CPU during single-threaded early boot,
+/// after `post_handoff_bootstrap` has initialized `gPhysHandoff` from `physboot`,
+/// `arm64_feature_init`, and `LK_INIT_LEVEL_PLATFORM_EARLY - 1` hooks (`pmm_node_init`) have run,
+/// while `end_handoff` has not begun and hand-off memory remains mapped and unmodified, and before
+/// the PMM or kernel console is used or any CPU reaches the start, halt or suspend paths in this
+/// file.
 pub unsafe fn platform_early_init() {
     // SAFETY: The caller runs this once, on the boot CPU, before anything uses `CONTROL_REGION`.
     let Ok(()) = unsafe { Pin::static_ref(&CONTROL_REGION).init_pin(ControlRegion::init()) };
@@ -834,17 +838,19 @@ pub unsafe fn platform_early_init() {
     }
 
     // Initialize the PmmChecker now that the cmdline has been parsed.
-    // SAFETY: The caller runs this during single-threaded early boot.
+    // SAFETY: The caller runs this during single-threaded early boot before the kernel console is
+    // used.
     unsafe { pmm::pmm_checker_init_from_cmdline() };
 
-    let mut range_count = 0usize;
-    // SAFETY: `range_count` is a live local that the callee fills in.
-    let ranges = unsafe { cpp_phys_handoff_memory(&mut range_count) };
-    // SAFETY: `ranges` and `range_count` describe the memory map physboot handed off, which stays
-    // valid until the handoff ends, after this call.
-    let ranges = unsafe { zr::slice_from_raw_parts(ranges, range_count) };
-    // SAFETY: The caller runs this once, during single-threaded early boot, so this is the only
-    // call to `pmm::init`, and `ranges` is the system's physical memory map.
+    // SAFETY: The caller guarantees `post_handoff_bootstrap` has initialized `gPhysHandoff`,
+    // `end_handoff` has not begun, and `handoff` is not held past this call.
+    let handoff = unsafe { PhysHandoff::get() };
+    // SAFETY: The caller guarantees `handoff` was initialized by `physboot` and its backing
+    // temporary hand-off memory remains mapped and unmodified during this call.
+    let ranges = unsafe { handoff.memory() };
+    // SAFETY: The caller runs this once during single-threaded early boot after `pmm_node_init`
+    // and before the PMM is used, and `PhysHandoff::memory`'s postcondition guarantees `ranges` is
+    // the normalized physical memory map from `physboot`.
     assert!(unsafe { pmm::init(ranges) }.is_ok());
 
     // give the mmu code a chance to do some bookkeeping

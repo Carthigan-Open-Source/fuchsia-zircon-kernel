@@ -40,6 +40,7 @@ source_set("handoff") {
     "//zircon/kernel/lib/code-patching:self-test",
     "//zircon/kernel/lib/thread-stack",
     "//zircon/kernel/phys/handoff",
+    "//zircon/system/ulib/region-alloc:headers",
   ]
 }
 

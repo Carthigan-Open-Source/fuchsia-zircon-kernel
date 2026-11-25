@@ -120,6 +120,7 @@
 
 #![no_std]
 
+use core::mem::offset_of;
 use core::ptr::NonNull;
 use fbl::{
     Recyclable, RefPtr, TrackingSize, UniquePtr, WavlTree, WavlTreeContainable, WavlTreeKeyable,
@@ -127,16 +128,30 @@ use fbl::{
 };
 use kalloc::{AllocError, Box};
 use ksync::{ExclusiveLockPolicy, KMutex, RawLock, guarded, kcell_init, lock};
+use zr::static_assert;
 use zx_status::Status;
 
 /// The slab size used by a `RegionPool`'s slab allocator.
 pub const REGION_POOL_SLAB_SIZE: usize = 4096;
 
+/// A half-open 64-bit address range `[base, base + size)`, layout-compatible with
+/// `ralloc_region_t` in `<region-alloc/region.h>`.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegionSpan {
     pub base: u64,
     pub size: u64,
 }
+
+// Ensure `RegionSpan` has the same layout as `ralloc_region_t`.
+static_assert!(size_of::<RegionSpan>() == size_of::<region_alloc_bindings::ralloc_region_t>());
+static_assert!(align_of::<RegionSpan>() == align_of::<region_alloc_bindings::ralloc_region_t>());
+static_assert!(
+    offset_of!(RegionSpan, base) == offset_of!(region_alloc_bindings::ralloc_region_t, base)
+);
+static_assert!(
+    offset_of!(RegionSpan, size) == offset_of!(region_alloc_bindings::ralloc_region_t, size)
+);
 
 impl RegionSpan {
     pub fn end(&self) -> Result<u64, Status> {

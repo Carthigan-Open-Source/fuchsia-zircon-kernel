@@ -28,7 +28,6 @@ kernel_rust_mod("generic-riscv64-rs") {
     "//zircon/kernel/lib/debug",
     "//zircon/kernel/lib/init:init_rust",
     "//zircon/kernel/phys/handoff:handoff-rs",
-    "//zircon/kernel/phys/lib/memalloc:memalloc-rs",
     "//zircon/system/ulib/fbl/rust:fbl",
   ]
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]

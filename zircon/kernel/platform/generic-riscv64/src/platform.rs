@@ -46,6 +46,7 @@ use core::ffi::CStr;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use debug::{dprintf, tracef};
+use handoff::PhysHandoff;
 use kprint::kprint;
 use lazy_init::{LazyInit, NoCheck};
 #[cfg(ktest)]
@@ -85,7 +86,6 @@ zr::static_assert!(TARGET_PERSISTENT_DEBUGLOG_SIZE <= u32::MAX as usize);
 
 unsafe extern "C" {
     fn cpp_phys_handoff_cpu_topology(count: &mut usize) -> *const zbi::TopologyNode;
-    fn cpp_phys_handoff_memory(count: &mut usize) -> *const memalloc::Range;
     fn cpp_phys_handoff_nvram(size: &mut usize) -> *mut u8;
     fn cpp_phys_handoff_platform_id(out: &mut zbi::PlatformId) -> bool;
 }
@@ -536,8 +536,11 @@ fn allocate_persistent_ram(range: &'static mut [u8]) {
 ///
 /// # Safety
 ///
-/// Must be called once on the boot CPU during single-threaded early boot while the physboot
-/// handoff remains valid.
+/// The caller must ensure this is called once on the boot CPU during single-threaded early boot
+/// after `post_handoff_bootstrap` has initialized `gPhysHandoff` from `physboot` and
+/// `LK_INIT_LEVEL_PLATFORM_EARLY - 1` hooks (`pmm_node_init`) have run, while `end_handoff` has
+/// not begun and hand-off memory remains mapped and unmodified, and before the PMM or kernel
+/// console is used.
 pub unsafe fn platform_early_init() {
     let mut nvram_size = 0usize;
     // SAFETY: `nvram_size` is a live local that the callee fills in.
@@ -555,14 +558,15 @@ pub unsafe fn platform_early_init() {
     // the PMM checker.
     unsafe { pmm::pmm_checker_init_from_cmdline() };
 
-    let mut range_count = 0usize;
-    // SAFETY: `range_count` is a live local that the callee fills in.
-    let ranges = unsafe { cpp_phys_handoff_memory(&mut range_count) };
-    // SAFETY: `ranges` and `range_count` describe the memory ranges physboot
-    // handed off, which stay valid until the handoff ends, after this call.
-    let ranges = unsafe { zr::slice_from_raw_parts(ranges, range_count) };
-    // SAFETY: This runs once during single-threaded early boot with the normalized physical memory
-    // map from physboot.
+    // SAFETY: The caller guarantees `post_handoff_bootstrap` has initialized `gPhysHandoff`,
+    // `end_handoff` has not begun, and `handoff` is not held past this call.
+    let handoff = unsafe { PhysHandoff::get() };
+    // SAFETY: The caller guarantees `handoff` was initialized by `physboot` and its backing
+    // temporary hand-off memory remains mapped and unmodified during this call.
+    let ranges = unsafe { handoff.memory() };
+    // SAFETY: The caller runs this once during single-threaded early boot after `pmm_node_init`
+    // and before the PMM is used, and `PhysHandoff::memory`'s postcondition guarantees `ranges` is
+    // the normalized physical memory map from `physboot`.
     assert!(unsafe { pmm::init(ranges) }.is_ok());
 }
 
