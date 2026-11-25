@@ -26,9 +26,13 @@ const INITIAL_TOKEN_VALUE: u64 = RESERVED_TOKEN_VALUES + 1;
 const MAX_TOKEN_VALUE: u64 = u64::MAX;
 
 // SAFETY: `concurrent_chainlock_transaction_token_generator` is defined in
-// `chainlock_transaction_common.cc` with C linkage (`extern "C"`) as a lock-free
-// `std::atomic<uint64_t>` with static storage duration, verified by `static_assert` in C++ to have
-// the exact size and alignment of `u64` / `AtomicU64`.
+// `chainlock_transaction_common.cc` with C linkage (`extern "C"`) and static storage duration as
+// an initialized `std::atomic<uint64_t>`. Compile-time `static_assert`s in
+// `chainlock_transaction_common.cc` verify that `std::atomic<uint64_t>` is lock-free, its size
+// equals `sizeof(uint64_t)`, its declared type alignment equals `alignof(uint64_t)` (matching
+// `AtomicU64`), and in `_KERNEL` builds `__CPU_ALIGN_EXCLUSIVE` aligns the variable itself to at
+// least `MAX_CACHE_LINE` (`>= align_of::<AtomicU64>()`). All C++ and Rust accesses are 64-bit
+// lock-free atomic operations.
 unsafe extern "C" {
     // Shared global atomic token generator defined in `chainlock_transaction_common.cc` so that
     // C++ and Rust transactions allocate tokens from the same monotonic generator and can

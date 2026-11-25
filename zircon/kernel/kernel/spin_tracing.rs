@@ -14,6 +14,7 @@ use core::ffi::c_void;
 use core::mem::{align_of, size_of};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::kernel::align::cpu_align_exclusive;
 use crate::ktrace_rs::{
     ArgValue, Argument, Context, EventType, InstantBootTicks, InternedString, KTrace,
     resolve_category, resolve_string,
@@ -234,13 +235,15 @@ zr::static_assert!(align_of::<EncodedLockId>() == 8);
 /// Monotonically increasing lock ID generator.
 pub struct LockIdGenerator;
 
-static LOCK_ID_GENERATOR: AtomicU64 = AtomicU64::new(1);
+cpu_align_exclusive! {
+    static LOCK_ID_GENERATOR: AtomicU64 = AtomicU64::new(1);
+}
 
 impl LockIdGenerator {
     /// Generates a globally unique 64-bit lock ID with relaxed ordering.
     #[inline]
     pub fn create_id() -> u64 {
-        LOCK_ID_GENERATOR.fetch_add(1, Ordering::Relaxed)
+        LOCK_ID_GENERATOR.get().fetch_add(1, Ordering::Relaxed)
     }
 }
 
@@ -1186,5 +1189,13 @@ mod tests {
             EncodedLockId::INVALID,
             SpinTracingTimestamp::<true>::new(),
         );
+    }
+
+    /// Verifies `LOCK_ID_GENERATOR` cache-line isolation in `.data.cpu_align_exclusive`.
+    #[test]
+    fn test_lock_id_generator_placement() {
+        expect_true!(crate::kernel::align::is_in_cpu_align_exclusive(ptr::from_ref(
+            LOCK_ID_GENERATOR.get()
+        )));
     }
 }

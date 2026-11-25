@@ -13,6 +13,7 @@ use super::pager_dispatcher_ffi::{
 use super::port_dispatcher::{PortAllocator, PortDispatcher, PortPacket};
 use super::thread_dispatcher::{AutoBlocked, Blocked};
 use crate::counters::define_kcounter;
+use crate::flow_id;
 use crate::kernel::deadline::{Deadline, TimerSlack};
 use crate::kernel::event::Event;
 use crate::kernel::thread::{ScopedMemoryStall, THREAD_SIGNAL_SUSPEND, ThreadPtr};

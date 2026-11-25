@@ -4,8 +4,9 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//zircon/kernel/kernel_rust_crate.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
 
-kernel_rust_crate("flow-id") {
+kernel_rust_mod("flow-id") {
   sources = [ "src/lib.rs" ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }

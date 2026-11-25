@@ -24,11 +24,11 @@ use crate::kconcurrent::{
     ChainLockTransactionToken, DONE, IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION, RecordBackoff,
     SavedState, TransactionResult, assert_transaction_active, clt_tag, single_chain_lock_guard,
 };
-use crate::ktrace_rs;
 use crate::platform_rs::timer::InstantMono;
 use crate::power_management::{
     ControlInterface, PowerDomainSet, PowerLevelUpdateRequest, PowerState,
 };
+use crate::{flow_id, ktrace_rs};
 use core::fmt::Write;
 use core::mem::MaybeUninit;
 use core::pin::Pin;

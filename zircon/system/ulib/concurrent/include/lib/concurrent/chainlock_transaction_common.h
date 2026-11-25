@@ -14,7 +14,15 @@
 #include <type_traits>
 #include <variant>
 
-extern "C" std::atomic<uint64_t> concurrent_chainlock_transaction_token_generator;
+#ifdef _KERNEL
+#include <align.h>
+#endif
+
+extern "C" std::atomic<uint64_t> concurrent_chainlock_transaction_token_generator
+#ifdef _KERNEL
+    __CPU_ALIGN_EXCLUSIVE
+#endif
+    ;
 
 namespace concurrent {
 

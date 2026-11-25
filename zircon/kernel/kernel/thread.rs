@@ -6,6 +6,7 @@
 
 use crate::arch_rs::enable_ints;
 pub use crate::backtrace::Backtrace;
+use crate::flow_id;
 use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_void};

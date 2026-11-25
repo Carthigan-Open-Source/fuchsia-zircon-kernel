@@ -93,6 +93,9 @@ pub mod debuglog_rs;
 #[path = "lib/fbl/gparena.rs"]
 pub mod gparena;
 
+#[path = "lib/flow-id/src/lib.rs"]
+pub mod flow_id;
+
 #[path = "lib/instrumentation/mod.rs"]
 pub mod instrumentation;
 
@@ -336,7 +339,6 @@ pub mod test_mod;
 pub mod kernel_tests;
 
 // Force linking of extern crates that provide C entry points:
-use flow_id as _;
 use init as _;
 use relaxed_atomic as _;
 #[cfg(ktest)]

@@ -7,6 +7,8 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_ALIGN_H_
 #define ZIRCON_KERNEL_INCLUDE_ALIGN_H_
 
+#include <zircon/compiler.h>
+
 #include <arch/defines.h>
 
 #define ROUNDUP(a, b) (((a) + ((b) - 1)) & ~((b) - 1))
@@ -16,5 +18,10 @@
 
 // Use to align structures on cache lines to avoid cpu aliasing.
 #define __CPU_ALIGN __ALIGNED(MAX_CACHE_LINE)
+
+// Similar to above, but put in a special section to make sure no other
+// variable shares the same cache line.
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+#define __CPU_ALIGN_EXCLUSIVE __CPU_ALIGN __SECTION(".data.cpu_align_exclusive")
 
 #endif  // ZIRCON_KERNEL_INCLUDE_ALIGN_H_
