@@ -79,8 +79,7 @@ library_headers("headers") {
       # <phys/address-space/address-space.h>.
       "//zircon/kernel/phys/address-space",
 
-      # <phys/linuxboot-runtime/devicetree.h> has #include
-      # <phys/allocation/new.h> and calls Allocation::GetPool().
+      # <phys/linuxboot-runtime/devicetree.h> calls Allocation::GetPool().
       "//zircon/kernel/phys/allocation",
 
       # <phys/linuxboot-runtime/devicetree.h> has #include
@@ -102,7 +101,8 @@ library_headers("headers") {
       # <lib/memalloc/range.h> and calls memalloc::Pool methods.
       "//zircon/kernel/phys/lib/memalloc",
 
-      # <phys/linuxboot-runtime/devicetree.h> has #include <phys/memory/init.h>.
+      # <phys/linuxboot-runtime/devicetree.h> has #include <phys/memory/init.h>
+      # and #include <phys/memory/new.h>.
       "//zircon/kernel/phys/memory:headers",
 
       # <phys/linuxboot-runtime/devicetree.h> has #include

@@ -16,8 +16,6 @@
 
 #include <fbl/algorithm.h>
 #include <ktl/byte.h>
-#include <phys/address-space/address-space.h>
-#include <phys/runtime/main.h>
 
 #include <ktl/enforce.h>
 
@@ -249,15 +247,16 @@ fit::result<BootZbi::Error> FixedAddressBootZbi::Load(uint32_t extra_data_capaci
   ZbiBoot(KernelEntryAddress(), data_dst.data());
 }
 
-fit::result<FixedAddressBootZbi::Error> FixedAddressBootZbi::Init(InputZbi zbi) {
-  auto res = BootZbi::Init(zbi);
+fit::result<FixedAddressBootZbi::Error> FixedAddressBootZbi::Init(InputZbi zbi, size_t page_size) {
+  auto res = BootZbi::Init(zbi, page_size);
   SetKernelAddresses();
   return res;
 }
 
 fit::result<FixedAddressBootZbi::Error> FixedAddressBootZbi::Init(InputZbi zbi,
-                                                                  InputZbi::iterator kernel_item) {
-  auto res = BootZbi::Init(zbi, kernel_item);
+                                                                  InputZbi::iterator kernel_item,
+                                                                  size_t page_size) {
+  auto res = BootZbi::Init(zbi, kernel_item, page_size);
   SetKernelAddresses();
   return res;
 }

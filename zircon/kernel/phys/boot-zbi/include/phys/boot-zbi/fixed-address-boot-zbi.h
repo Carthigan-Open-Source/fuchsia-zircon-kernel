@@ -22,8 +22,8 @@ class FixedAddressBootZbi : public BootZbi {
 
   // Inits a default constructed object. Just like |BootZbi::*| but performs additional
   // initialization depending on the zbi format. (Fixed or position independent entry address).
-  fit::result<Error> Init(InputZbi zbi);
-  fit::result<Error> Init(InputZbi zbi, InputZbi::iterator kernel_item);
+  fit::result<Error> Init(InputZbi zbi, size_t page_size);
+  fit::result<Error> Init(InputZbi zbi, InputZbi::iterator kernel_item, size_t page_size);
 
   uint64_t KernelEntryAddress() const { return kernel_entry_address_; }
 

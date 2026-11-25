@@ -8,10 +8,22 @@ import("//build/cpp/library_headers.gni")
 import("//build/zircon/zircon_cpu.gni")
 
 library_headers("headers") {
-  headers = [ "phys/memory/init.h" ]
+  headers = [
+    "phys/memory/init.h",
+    "phys/memory/new.h",
+  ]
 
   public_deps = [
     "//zircon/kernel/lib/ktl:headers",
+
+    # <phys/memory/new.h> has #include <lib/trivial-allocator/new.h>.
+    "//src/lib/trivial-allocator",
+
+    # <phys/memory/new.h> has #include <phys/address-space/address-space.h>.
+    "//zircon/kernel/phys/address-space:headers",
+
+    # <phys/memory/new.h> has #include <phys/allocation/allocation.h>.
+    "//zircon/kernel/phys/allocation:headers",
 
     # <phys/memory/init.h> has #include <lib/memalloc/range.h>.
     "//zircon/kernel/phys/lib/memalloc:range.headers",

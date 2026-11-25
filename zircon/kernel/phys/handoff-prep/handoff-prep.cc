@@ -22,7 +22,6 @@
 #include <ktl/utility.h>
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
-#include <phys/allocation/new.h>
 #include <phys/boot-options.h>
 #include <phys/elf/image.h>
 #include <phys/handoff-prep/handoff-prep.h>

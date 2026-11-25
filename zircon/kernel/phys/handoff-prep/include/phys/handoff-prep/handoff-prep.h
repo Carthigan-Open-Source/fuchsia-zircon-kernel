@@ -25,13 +25,13 @@
 #include <ktl/tuple.h>
 #include <ktl/utility.h>
 #include <phys/address-space/address-space.h>
-#include <phys/allocation/new.h>
 #include <phys/allocation/zbitl.h>
 #include <phys/elf/image.h>
 #include <phys/handoff/handoff.h>
 #include <phys/handoff/ptr.h>
 #include <phys/handoff/zircon-abi-spec.h>
 #include <phys/kernel-package/kernel-package.h>
+#include <phys/memory/new.h>
 #include <phys/output/uart.h>
 
 struct ArchPatchInfo;
@@ -156,7 +156,7 @@ class HandoffPrep {
     static HandoffVmObject* New(VmObject obj) {
       fbl::AllocChecker ac;
       HandoffVmObject* handoff_obj =
-          new (gPhysNew<memalloc::Type::kPhysScratch>, ac) HandoffVmObject;
+          new (PhysNew<memalloc::Type::kPhysScratch>(), ac) HandoffVmObject;
       ZX_ASSERT_MSG(ac.check(), "cannot allocate %zu scratch bytes for hand-off VM object",
                     sizeof(*handoff_obj));
       handoff_obj->object = ktl::move(obj);

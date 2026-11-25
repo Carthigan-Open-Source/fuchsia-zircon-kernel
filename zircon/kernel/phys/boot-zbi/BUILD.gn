@@ -46,17 +46,18 @@ source_set("boot-zbi") {
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/phys/lib/memalloc:headers",
+    "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/pretty",
   ]
+
+  if (zircon_cpu == "riscv64") {
+    deps += [ "../runtime:headers" ]
+  }
 
   # UEFI has its own allocation story, so FixedAddressBootZbi (which relies
   # on the phys Allocation pool) is not built in that environment.
   if (!is_efi_toolchain) {
     sources += [ "fixed-address-boot-zbi.cc" ]
-    deps += [
-      "../address-space",
-      "//zircon/kernel/phys/lib/memalloc",
-      "//zircon/system/ulib/fbl",
-    ]
+    deps += [ "//zircon/kernel/phys/lib/memalloc" ]
   }
 }

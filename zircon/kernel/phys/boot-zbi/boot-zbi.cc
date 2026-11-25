@@ -14,7 +14,11 @@
 #include <lib/zbitl/item.h>
 #include <lib/zbitl/items/kernel.h>
 #include <stdio.h>
+#include <zircon/assert.h>
 
+#include <fbl/algorithm.h>
+#include <fbl/alloc_checker.h>
+#include <ktl/bit.h>
 #include <ktl/byte.h>
 #include <ktl/optional.h>
 #include <ktl/string_view.h>
@@ -132,8 +136,8 @@ void BootZbi::InitData(Allocation data) {
   data_ = Zbi{data_buffer_.data()};
 }
 
-fit::result<BootZbi::Error> BootZbi::Init(InputZbi arg_zbi) {
-  InitZbi(arg_zbi);
+fit::result<BootZbi::Error> BootZbi::Init(InputZbi arg_zbi, size_t page_size) {
+  InitZbi(arg_zbi, page_size);
   auto it = zbi_.begin();
   if (it == zbi_.end()) {
     return EmptyZbi(zbi_.take_error());
@@ -169,8 +173,9 @@ fit::result<BootZbi::Error> BootZbi::Init(InputZbi arg_zbi) {
       it == zbi_.end() ? static_cast<uint32_t>(sizeof(zbi_header_t)) : it.item_offset());
 }
 
-fit::result<BootZbi::Error> BootZbi::Init(InputZbi arg_zbi, InputZbi::iterator kernel_item) {
-  InitZbi(arg_zbi);
+fit::result<BootZbi::Error> BootZbi::Init(InputZbi arg_zbi, InputZbi::iterator kernel_item,
+                                          size_t page_size) {
+  InitZbi(arg_zbi, page_size);
 
   kernel_item_ = zbi_.begin();
   while (true) {
@@ -393,7 +398,7 @@ fit::result<BootZbi::Error> BootZbi::Load(uint32_t extra_data_capacity,
     fbl::AllocChecker ac;
 
     size_t new_size =
-        fbl::round_up((data_address + data_required_size) - input_address, Allocation::PageSize());
+        fbl::round_up((data_address + data_required_size) - input_address, page_size_);
     // Extend the allocation to fit this space.
     zbi_alloc_.Extend(ac, new_size);
 
@@ -499,15 +504,34 @@ void BootZbi::LogBoot(const char* program_name, uint64_t entry) {
   printf("%s:     Entry @  " ADDR "  Booting...\n", program_name, entry);
 }
 
-void BootZbi::InitZbi(BootZbi::InputZbi input_zbi) {
+void BootZbi::InitZbi(BootZbi::InputZbi input_zbi, size_t page_size) {
+  ZX_ASSERT(ktl::has_single_bit(page_size));
+  page_size_ = page_size;
   zbi_ = ktl::move(input_zbi);
 
-  ZX_ASSERT(reinterpret_cast<uintptr_t>(input_zbi.storage().data()) % Allocation::PageSize() == 0);
+  const uint64_t addr = reinterpret_cast<uint64_t>(input_zbi.storage().data());
+  ZX_ASSERT(addr % page_size == 0);
+
   // Take ownership of the allocation containing the zbi.
-  zbi_alloc_ = Allocation::Adopt(memalloc::Range{
-      // ZBI MUST be page aligned.
-      .addr = reinterpret_cast<uint64_t>(input_zbi.storage().data()),
-      .size = input_zbi.storage().size_bytes(),
-      // Force it to be `kDataZbi`
-      .type = memalloc::Type::kDataZbi});
+  zbi_alloc_ = Allocation::Adopt(
+      memalloc::Range{
+          // ZBI MUST be page aligned.
+          .addr = addr,
+          .size = input_zbi.storage().size_bytes(),
+          // Force it to be `kDataZbi`
+          .type = memalloc::Type::kDataZbi,
+      },
+      page_size);
+
+  // Try to extend to bounding page.
+  if (zbi_alloc_->size_bytes() % page_size != 0) {
+    // This allows payloads to be extended in place and updates the book keeping to reflect that.
+    fbl::AllocChecker ac;
+    zbi_alloc_.Extend(ac, fbl::round_up(zbi_alloc_->size_bytes(), page_size));
+
+    // Adopted ranges should NOT be sharing pages with other payloads.
+    if (!ac.check()) {
+      printf("Warning: Adopted allocation cannot be extended to page boundary.\n");
+    }
+  }
 }

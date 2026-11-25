@@ -116,7 +116,7 @@ ktl::optional<Allocation> ShrinkZbiToFit(Allocation& zbi_alloc, bool round_to_pa
 
   fbl::AllocChecker ac;
   size_t zbi_size_bytes =
-      round_to_page ? fbl::round_up(zbi.size_bytes(), Allocation::PageSize()) : zbi.size_bytes();
+      round_to_page ? fbl::round_up(zbi.size_bytes(), AddressSpace::PageSize()) : zbi.size_bytes();
 
   zbi_alloc.Resize(ac, zbi_size_bytes);
   ZX_ASSERT_MSG(
@@ -151,7 +151,7 @@ BootZbi BootZbiInitAndLoad(BootZbi::InputZbi input_zbi, uint32_t extra_bytes) {
     ZX_ASSERT(data_item_it != input_zbi.end());
   }
   BootZbi boot_zbi;
-  ZX_ASSERT(boot_zbi.Init(input_zbi).is_ok());
+  ZX_ASSERT(boot_zbi.Init(input_zbi, AddressSpace::PageSize()).is_ok());
   ZX_ASSERT(boot_zbi.Load(extra_bytes).is_ok());
   return boot_zbi;
 }
@@ -170,14 +170,14 @@ bool CannotLoadKernelInPlaceDataZbiFitsWithinAllocation(InputZbi zbi) {
   Allocation zbi_alloc;
   // Prepend 1 discard item of 1 byte long, so the kernel item is no longer aligned, and forces
   // relocation.
-  zbi_alloc = AllocateZbiForTest(zbi, Allocation::PageSize(), zbitl::kKernelAlignment, 1);
+  zbi_alloc = AllocateZbiForTest(zbi, AddressSpace::PageSize(), zbitl::kKernelAlignment, 1);
   // No allocation should be returned, since we did not request the trailing bytes to be allocated.
   ZX_ASSERT(!ShrinkZbiToFit(zbi_alloc, true).has_value());
   // `zbi_alloc` contains a valid ZBI whose current allocation capacity should allow it to include
   // at most one extra page.
   zbitl::Image<ktl::span<ktl::byte>> image(zbi_alloc.data());
   // At most PageSize() - 1 extra bytes.
-  ASSERT_TRUE(zbi_alloc->size_bytes() - image.size_bytes() < Allocation::PageSize());
+  ASSERT_TRUE(zbi_alloc->size_bytes() - image.size_bytes() < AddressSpace::PageSize());
   ASSERT_TRUE(zbi_alloc->size_bytes() >= image.size_bytes());
   // Before any modifications are applied to input zbi.
   auto image_cleanup = zbitl_cleanup(image);
@@ -188,7 +188,7 @@ bool CannotLoadKernelInPlaceDataZbiFitsWithinAllocation(InputZbi zbi) {
 
   ktl::byte* input_zbi_data_address = input_data_it->payload.data();
   // From the start of the data item, there this many bytes left.
-  size_t input_alloc_end = fbl::round_up(alloc_end(zbi_alloc), Allocation::PageSize());
+  size_t input_alloc_end = fbl::round_up(alloc_end(zbi_alloc), AddressSpace::PageSize());
 
   // Loading the ZBI and asking for at least an extra page, should not result in a reallocation,
   // meaning the data zbi should be in place, with proper container headers added, etc.
@@ -220,7 +220,7 @@ bool CannotLoadKernelInPlaceDataZbiDoesNotFitsWithinAllocation(InputZbi zbi) {
   Allocation zbi_alloc;
   // Prepend 1 discard item of 1 byte long, so the kernel item is no longer aligned, and forces
   // relocation.
-  zbi_alloc = AllocateZbiForTest(zbi, 2 * Allocation::PageSize(), zbitl::kKernelAlignment, 1);
+  zbi_alloc = AllocateZbiForTest(zbi, 2 * AddressSpace::PageSize(), zbitl::kKernelAlignment, 1);
   // No allocation should be returned, since we did not request the trailing bytes to be allocated.
   ZX_ASSERT(!ShrinkZbiToFit(zbi_alloc, true));
 
@@ -228,7 +228,7 @@ bool CannotLoadKernelInPlaceDataZbiDoesNotFitsWithinAllocation(InputZbi zbi) {
   // at most one extra page.
   zbitl::Image<ktl::span<ktl::byte>> image(zbi_alloc.data());
   // At most PageSize() - 1 extra bytes.
-  ASSERT_TRUE(zbi_alloc->size_bytes() - image.size_bytes() < Allocation::PageSize());
+  ASSERT_TRUE(zbi_alloc->size_bytes() - image.size_bytes() < AddressSpace::PageSize());
   ASSERT_TRUE(zbi_alloc->size_bytes() >= image.size_bytes());
   // Before any modifications are applied to input zbi.
   auto image_cleanup = zbitl_cleanup(image);
@@ -239,12 +239,12 @@ bool CannotLoadKernelInPlaceDataZbiDoesNotFitsWithinAllocation(InputZbi zbi) {
 
   ktl::byte* input_zbi_data_address = input_data_it->payload.data();
   // From the start of the data item, there this many bytes left.
-  size_t input_alloc_end = fbl::round_up(alloc_end(zbi_alloc), Allocation::PageSize());
+  size_t input_alloc_end = fbl::round_up(alloc_end(zbi_alloc), AddressSpace::PageSize());
 
   // Loading the ZBI and asking for at least an extra page, should not result in a reallocation,
   // meaning the data zbi should be in place, with proper container headers added, etc.
   BootZbi boot_zbi = BootZbiInitAndLoad(BootZbi::InputZbi{zbi_alloc.release()},
-                                        static_cast<uint32_t>(2 * Allocation::PageSize()));
+                                        static_cast<uint32_t>(2 * AddressSpace::PageSize()));
 
   // Check the kernel if the kernel is relocated, outside the Data ZBI.
   auto input_zbi = boot_zbi.input_zbi();
@@ -265,7 +265,7 @@ bool CannotLoadKernelInPlaceDataZbiDoesNotFitsWithinAllocation(InputZbi zbi) {
 
   // The zbi_alloc must not increase beyond the containing page bound plus the two extra pages
   // allcated at the end, as requested for `BootZbiInitAndLoad`.
-  ASSERT_TRUE(alloc_end(loaded_zbi.storage()) == input_alloc_end + 2 * Allocation::PageSize());
+  ASSERT_TRUE(alloc_end(loaded_zbi.storage()) == input_alloc_end + 2 * AddressSpace::PageSize());
   END_TEST;
 }
 
@@ -277,7 +277,7 @@ bool CannotLoadKernelInPlaceDataZbiDoesNotFitInPlace(InputZbi zbi) {
   Allocation zbi_alloc;
   // Prepend 1 discard item of 1 byte long, so the kernel item is no longer aligned, and forces
   // relocation.
-  zbi_alloc = AllocateZbiForTest(zbi, 2 * Allocation::PageSize(), zbitl::kKernelAlignment, 1);
+  zbi_alloc = AllocateZbiForTest(zbi, 2 * AddressSpace::PageSize(), zbitl::kKernelAlignment, 1);
   // By allocating the tail, we will fail to allocate in place (at least PageSize extra bytes)
   // and the data should be reallocated as well.
   ktl::optional tail = ShrinkZbiToFit(zbi_alloc, true, true);
@@ -286,7 +286,7 @@ bool CannotLoadKernelInPlaceDataZbiDoesNotFitInPlace(InputZbi zbi) {
   // at most one extra page.
   zbitl::Image<ktl::span<ktl::byte>> image(zbi_alloc.data());
   // At most PageSize() - 1 extra bytes.
-  ASSERT_TRUE(zbi_alloc->size_bytes() - image.size_bytes() < Allocation::PageSize());
+  ASSERT_TRUE(zbi_alloc->size_bytes() - image.size_bytes() < AddressSpace::PageSize());
   ASSERT_TRUE(zbi_alloc->size_bytes() >=
               image.size_bytes());  // Before any modifications are applied to input zbi.
   auto image_cleanup = zbitl_cleanup(image);
@@ -299,7 +299,7 @@ bool CannotLoadKernelInPlaceDataZbiDoesNotFitInPlace(InputZbi zbi) {
   // Loading the ZBI and asking for at least an extra page, should not result in a reallocation,
   // meaning the data zbi should be in place, with proper container headers added, etc.
   BootZbi boot_zbi = BootZbiInitAndLoad(BootZbi::InputZbi{zbi_alloc.release()},
-                                        static_cast<uint32_t>(Allocation::PageSize()));
+                                        static_cast<uint32_t>(AddressSpace::PageSize()));
 
   // Check the kernel if the kernel is relocated, outside the Data ZBI.
   auto input_zbi = boot_zbi.input_zbi();
@@ -345,7 +345,7 @@ bool CanLoadKernelInPlaceDataZbiDoesNotFitInPlace(InputZbi zbi) {
         reinterpret_cast<zbi_kernel_t*>(kernel_it->payload.data())->reserve_memory_size);
   }
 
-  zbi_alloc = AllocateZbiForTest(zbi, kernel_reserved_memory_size + Allocation::PageSize(),
+  zbi_alloc = AllocateZbiForTest(zbi, kernel_reserved_memory_size + AddressSpace::PageSize(),
                                  zbitl::kKernelAlignment);
 
   {
@@ -370,7 +370,7 @@ bool CanLoadKernelInPlaceDataZbiDoesNotFitInPlace(InputZbi zbi) {
   // at most one extra page.
   zbitl::Image<ktl::span<ktl::byte>> image(zbi_alloc.data());
   // At most PageSize() - 1 extra bytes.
-  ASSERT_TRUE(zbi_alloc->size_bytes() - image.size_bytes() < Allocation::PageSize());
+  ASSERT_TRUE(zbi_alloc->size_bytes() - image.size_bytes() < AddressSpace::PageSize());
   ASSERT_TRUE(zbi_alloc->size_bytes() >=
               image.size_bytes());  // Before any modifications are applied to input zbi.
   auto image_cleanup = zbitl_cleanup(image);
@@ -384,7 +384,7 @@ bool CanLoadKernelInPlaceDataZbiDoesNotFitInPlace(InputZbi zbi) {
 
   BootZbi boot_zbi = BootZbiInitAndLoad(
       BootZbi::InputZbi{zbi_alloc.release()},
-      static_cast<uint32_t>(kernel_reserved_memory_size + Allocation::PageSize()));
+      static_cast<uint32_t>(kernel_reserved_memory_size + AddressSpace::PageSize()));
 
   // Check the kernel is loaded in place.
   auto& loaded_zbi = boot_zbi.DataZbi();
@@ -426,7 +426,7 @@ bool CanLoadKernelInPlaceDataZbiDoesFitInPlaceDataZbiIsSmaller(InputZbi zbi) {
         reinterpret_cast<zbi_kernel_t*>(kernel_it->payload.data())->reserve_memory_size);
   }
 
-  zbi_alloc = AllocateZbiForTest(zbi, kernel_reserved_memory_size + Allocation::PageSize(),
+  zbi_alloc = AllocateZbiForTest(zbi, kernel_reserved_memory_size + AddressSpace::PageSize(),
                                  zbitl::kKernelAlignment);
 
   {
@@ -450,7 +450,7 @@ bool CanLoadKernelInPlaceDataZbiDoesFitInPlaceDataZbiIsSmaller(InputZbi zbi) {
   // at most one extra page.
   zbitl::Image<ktl::span<ktl::byte>> image(zbi_alloc.data());
   // At most PageSize() - 1 extra bytes.
-  ASSERT_TRUE(zbi_alloc->size_bytes() - image.size_bytes() < Allocation::PageSize());
+  ASSERT_TRUE(zbi_alloc->size_bytes() - image.size_bytes() < AddressSpace::PageSize());
   ASSERT_TRUE(zbi_alloc->size_bytes() >= image.size_bytes());
   // Before any modifications are applied to input zbi.
   auto image_cleanup = zbitl_cleanup(image);
@@ -510,7 +510,7 @@ bool CanLoadKernelInPlaceDataZbiDoesFitInPlaceDataZbiIsBigger(InputZbi zbi) {
   }
 
   zbi_alloc =
-      AllocateZbiForTest(zbi, kernel_reserved_memory_size + kernel_size + Allocation::PageSize(),
+      AllocateZbiForTest(zbi, kernel_reserved_memory_size + kernel_size + AddressSpace::PageSize(),
                          zbitl::kKernelAlignment);
 
   {
@@ -535,7 +535,7 @@ bool CanLoadKernelInPlaceDataZbiDoesFitInPlaceDataZbiIsBigger(InputZbi zbi) {
   // at most one extra page.
   zbitl::Image<ktl::span<ktl::byte>> image(zbi_alloc.data());
   // At most PageSize() - 1 extra bytes.
-  ASSERT_TRUE(zbi_alloc->size_bytes() - image.size_bytes() < Allocation::PageSize());
+  ASSERT_TRUE(zbi_alloc->size_bytes() - image.size_bytes() < AddressSpace::PageSize());
   ASSERT_TRUE(zbi_alloc->size_bytes() >= image.size_bytes());
 
   // Before any modifications are applied to input zbi.
@@ -545,7 +545,7 @@ bool CanLoadKernelInPlaceDataZbiDoesFitInPlaceDataZbiIsBigger(InputZbi zbi) {
   ktl::byte* input_kernel_address = input_kernel_it->payload.data();
   auto input_data_it = ktl::next(input_kernel_it);
   ASSERT_TRUE(input_data_it != image.end());
-  size_t input_alloc_end = fbl::round_up(alloc_end(zbi_alloc), Allocation::PageSize());
+  size_t input_alloc_end = fbl::round_up(alloc_end(zbi_alloc), AddressSpace::PageSize());
 
   ktl::byte* input_zbi_data_address = input_data_it->payload.data();
 

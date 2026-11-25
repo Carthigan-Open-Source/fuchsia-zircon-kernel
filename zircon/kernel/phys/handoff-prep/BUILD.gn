@@ -42,9 +42,11 @@ library_headers("headers") {
     "//zircon/kernel/phys/output:headers",
 
     # <phys/handoff-prep/handoff-prep.h> has #include
-    # <phys/allocation/zbitl-allocation.h> <phys/handoff-prep/handoff-prep.h>
-    # has #include <phys/allocation/new.h>
+    # <phys/allocation/zbitl.h>
     "//zircon/kernel/phys/allocation",
+
+    # <phys/handoff-prep/handoff-prep.h> has #include <phys/memory/new.h>
+    "//zircon/kernel/phys/memory:headers",
 
     # <phys/handoff-prep/handoff-prep.h> has #include <phys/handoff/handoff.h>
     # <phys/handoff-prep/handoff-prep.h> has #include <phys/handoff/ptr.h>

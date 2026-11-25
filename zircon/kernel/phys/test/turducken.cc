@@ -175,7 +175,8 @@ void TurduckenTestBase::Load(TurduckenTestBase::Zbi::iterator kernel_item,
 void TurduckenTestBase::Boot() {
   FixedAddressBootZbi boot;
 
-  auto result = boot.Init(BootZbi::InputZbi(ktl::as_bytes(loaded_.data())));
+  auto result =
+      boot.Init(BootZbi::InputZbi(ktl::as_bytes(loaded_.data())), AddressSpace::PageSize());
   if (result.is_error()) {
     printf("%s: cannot handle embedded ZBI: ", test_name());
     zbitl::PrintViewCopyError(result.error_value());

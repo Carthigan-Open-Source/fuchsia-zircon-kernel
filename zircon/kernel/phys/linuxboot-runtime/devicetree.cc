@@ -29,6 +29,7 @@
 #include <phys/boot-options.h>
 #include <phys/linuxboot-embed/linuxboot-embed.h>
 #include <phys/memory/init.h>
+#include <phys/memory/new.h>
 #include <phys/output/stdout.h>
 #include <phys/output/uart.h>
 #include <phys/runtime/main.h>
@@ -75,7 +76,7 @@ linux_boot_config::LinuxBootConfig GetBootConfig(ktl::span<const ktl::byte> ramd
   fbl::AllocChecker ac;
 
   // Leaking kPhysScratch allocations is OK, these are not maintained across different boot stages.
-  auto boot_config_view = ktl::span(new (gPhysNew<memalloc::Type::kPhysScratch>, ac)
+  auto boot_config_view = ktl::span(new (PhysNew<memalloc::Type::kPhysScratch>(), ac)
                                         ktl::byte[boot_config->size_bytes()],
                                     boot_config->size_bytes());
 
@@ -273,7 +274,7 @@ BootZbi::InputZbi GetDevicetreeBootZbi(const char* shim_name, ktl::string_view z
   //    re-allocate and copy anyway.
   fbl::AllocChecker ac;
   Allocation zbi_alloc =
-      Allocation::New(ac, memalloc::Type::kDataZbi, found.size_bytes(), Allocation::PageSize());
+      Allocation::New(ac, memalloc::Type::kDataZbi, found.size_bytes(), AddressSpace::PageSize());
   if (!ac.check()) {
     printf("%s: Failed to allocate %zu bytes for zbi.boot '%.*s'.\n", shim_name, found.size_bytes(),
            static_cast<int>(zbi_boot.size()), zbi_boot.data());

@@ -10,9 +10,10 @@
 #include <lib/fit/result.h>
 #include <lib/memalloc/pool.h>
 #include <lib/memalloc/range.h>
-#include <stdio.h>
+#include <zircon/assert.h>
 
 #include <fbl/alloc_checker.h>
+#include <ktl/bit.h>
 #include <ktl/byte.h>
 #include <ktl/optional.h>
 #include <ktl/span.h>
@@ -53,30 +54,12 @@ class Allocation {
 
   // Turns `range` into an allocation object, taking ownership of the allocation.
   //
-  // The range's base addr MUST BE page aligned, such that caller is required to guarantee
-  // that the entire page belongs to the same allocation.
-  //
   // It is the caller's responsibility to ensure that there is not more than a single owner.
-  [[nodiscard]] static Allocation Adopt(memalloc::Range range) {
-    ZX_ASSERT(range.addr % PageSize() == 0);
-
+  [[nodiscard]] static Allocation Adopt(memalloc::Range range, size_t alignment = 1) {
     Allocation alloc;
-    alloc.type_ = range.type;
     alloc.data_ = {reinterpret_cast<ktl::byte*>(range.addr), static_cast<size_t>(range.size)};
-    alloc.alignment_ = PageSize();
-
-    // Try to extend to bounding page.
-    if (alloc->size_bytes() % PageSize() != 0) {
-      // This allows payloads to be extended in place and updates the book keeping to reflect that.
-      fbl::AllocChecker ac;
-      alloc.Extend(ac, fbl::round_up(alloc->size_bytes(), PageSize()));
-
-      // Adopted ranges should NOT be sharing pages with other payloads.
-      if (!ac.check()) {
-        printf("Warning: Adopted allocation cannot be extended to page boundary.\n");
-      }
-    }
-
+    alloc.alignment_ = alignment;
+    alloc.type_ = range.type;
     return alloc;
   }
 
@@ -91,9 +74,6 @@ class Allocation {
   // Every call returns the same object.  Note that a separate `#include
   // <lib/memalloc/pool.h>` is necessary to use the instance.
   [[gnu::const]] static memalloc::Pool& GetPool();
-
-  // Size of pages used by the underlying allocator.
-  [[gnu::const]] static size_t PageSize();
 
   ktl::span<ktl::byte> data() const { return data_; }
 
@@ -142,7 +122,11 @@ class AllocationMemory {
  public:
   using Capability = Allocation;
 
-  size_t page_size() const { return Allocation::PageSize(); }
+  constexpr explicit AllocationMemory(size_t page_size) : page_size_(page_size) {
+    ZX_ASSERT(ktl::has_single_bit(page_size_));
+  }
+
+  size_t page_size() const { return page_size_; }
 
   template <memalloc::Type MemoryType>
   std::pair<void*, Capability> Allocate(size_t size) {
@@ -161,12 +145,17 @@ class AllocationMemory {
   void Release(Capability capability, void* address, size_t size) {
     ktl::ignore = capability.release();
   }
+
+ private:
+  size_t page_size_ = 0;
 };
 
-// Helper tor templating only on `Allocate` method.
+// Helper for templating only on `Allocate` method.
 template <memalloc::Type MemoryType>
 class TypedMemoryAllocation : public AllocationMemory {
  public:
+  using AllocationMemory::AllocationMemory;
+
   std::pair<void*, Capability> Allocate(size_t size) {
     return AllocationMemory::template Allocate<MemoryType>(size);
   }

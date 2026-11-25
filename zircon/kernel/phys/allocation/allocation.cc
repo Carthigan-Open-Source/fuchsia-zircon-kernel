@@ -13,8 +13,6 @@
 #include <ktl/byte.h>
 #include <ktl/string_view.h>
 #include <ktl/utility.h>
-#include <phys/address-space/address-space.h>
-#include <phys/runtime/main.h>
 
 #include <ktl/enforce.h>
 
@@ -111,5 +109,3 @@ void Allocation::Extend(fbl::AllocChecker& ac, size_t new_size) {
   data_ = {data_.data(), new_size};
   ac.arm(extend_size, true);
 }
-
-size_t Allocation::PageSize() { return AddressSpace::kPageSize; }

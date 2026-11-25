@@ -61,10 +61,10 @@ class BootZbi {
   // be used before calling Init() or being moved-into from a BootZbi object on
   // which Init() has been called.  The initialized object describes the kernel
   // image in place before loading.
-  fit::result<Error> Init(InputZbi zbi);
+  fit::result<Error> Init(InputZbi zbi, size_t page_size);
 
   // This does the same, but with a preselected kernel item.
-  fit::result<Error> Init(InputZbi zbi, InputZbi::iterator kernel_item);
+  fit::result<Error> Init(InputZbi zbi, InputZbi::iterator kernel_item, size_t page_size);
 
   // Load the kernel and data ZBIs from the input ZBI.  The data ZBI will have
   // at least extra_data_capacity bytes of space available to Append() items to
@@ -145,7 +145,7 @@ class BootZbi {
   void InitKernelFromItem();
 
   // Initializes `zbi_` and `zbi_alloc_` taking ownership of the underlying allocation.
-  void InitZbi(InputZbi zbi);
+  void InitZbi(InputZbi zbi, size_t page_size);
 
   // Allocation owning the zbi range.
   Allocation zbi_alloc_;
@@ -153,6 +153,7 @@ class BootZbi {
   // These are set on construction by Init().
   InputZbi zbi_;
   InputZbi::iterator kernel_item_;
+  size_t page_size_ = 0;
 
   // These are set by Load().
   Allocation kernel_buffer_, data_buffer_;

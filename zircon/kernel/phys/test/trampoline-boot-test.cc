@@ -28,8 +28,8 @@
 #include <ktl/string_view.h>
 #include <ktl/unique_ptr.h>
 #include <phys/allocation/allocation.h>
-#include <phys/allocation/new.h>
 #include <phys/boot-zbi/boot-zbi.h>
+#include <phys/memory/new.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
@@ -77,7 +77,7 @@ struct RangeCollection {
   RangeCollection() = delete;
   explicit RangeCollection(size_t capacity) : capacity(capacity) {
     fbl::AllocChecker ac;
-    data = new (gPhysNew<memalloc::Type::kPhysScratch>, ac) memalloc::Range[capacity];
+    data = new (PhysNew<memalloc::Type::kPhysScratch>(), ac) memalloc::Range[capacity];
     ZX_ASSERT(ac.check());
   }
 

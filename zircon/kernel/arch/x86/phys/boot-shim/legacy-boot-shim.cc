@@ -93,7 +93,7 @@ void CppPhysMain(void* ptr, arch::EarlyTicks boot_ticks) {
 }
 
 bool LegacyBootShim::Load(BootZbi& boot) {
-  return Check("Not a bootable ZBI", boot.Init(input_zbi())) &&
+  return Check("Not a bootable ZBI", boot.Init(input_zbi(), AddressSpace::PageSize())) &&
          Check("Failed to load ZBI", boot.Load(static_cast<uint32_t>(size_bytes()))) &&
          Check("Failed to append boot loader items to data ZBI", AppendItems(boot.DataZbi()));
 }

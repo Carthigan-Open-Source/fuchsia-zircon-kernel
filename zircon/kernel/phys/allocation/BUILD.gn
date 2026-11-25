@@ -13,7 +13,6 @@ library_headers("headers") {
     "phys/allocation/$zircon_cpu/bounds.h",
     "phys/allocation/allocation.h",
     "phys/allocation/bounds.h",
-    "phys/allocation/new.h",
     "phys/allocation/zbitl.h",
   ]
 
@@ -31,9 +30,6 @@ library_headers("headers") {
     # <phys/allocation/allocation.h> and <phys/allocation/zbitl.h>
     # have #include <lib/fit/result.h>.
     "//zircon/system/ulib/zx",
-
-    # <phys/allocation/new.h> has #include <lib/trivial-allocator/new.h>.
-    "//src/lib/trivial-allocator",
 
     # <phys/allocation/zbitl.h> has #include
     # <lib/zbitl/storage-traits.h>.
@@ -57,6 +53,5 @@ static_library("allocation") {
       "allocation-init.cc",
       "allocation.cc",
     ]
-    deps += [ "//zircon/kernel/phys/address-space:headers" ]
   }
 }

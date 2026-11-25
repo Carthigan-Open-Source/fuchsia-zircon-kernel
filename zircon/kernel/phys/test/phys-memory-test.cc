@@ -14,8 +14,8 @@
 #include <ktl/span.h>
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
-#include <phys/allocation/new.h>
 #include <phys/memory/init.h>
+#include <phys/memory/new.h>
 
 #include "test-main.h"
 
@@ -101,7 +101,7 @@ int TestMain(void* bootloader_data, ktl::optional<EarlyBootZbi> zbi, arch::Early
   printf("Testing memory allocation...\n");
 
   fbl::AllocChecker ac;
-  int* x = new (gPhysNew<memalloc::Type::kZbiTestPayload>, ac) int{17};
+  int* x = new (PhysNew<memalloc::Type::kZbiTestPayload>(), ac) int{17};
   ZX_ASSERT(ac.check());
   ZX_ASSERT(x != nullptr);
   ZX_ASSERT(*x == 17);

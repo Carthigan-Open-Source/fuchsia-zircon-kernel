@@ -28,9 +28,9 @@
 #include <ktl/string_view.h>
 #include <ktl/type_traits.h>
 #include <phys/address-space/address-space.h>
-#include <phys/allocation/new.h>
 #include <phys/boot-zbi/boot-zbi.h>
 #include <phys/memory/init.h>
+#include <phys/memory/new.h>
 #include <phys/output/uart.h>
 #include <phys/runtime/info.h>
 #include <phys/runtime/main.h>
@@ -204,7 +204,7 @@ class BootShimHelper {
       zbi_boot_ = *zbi_boot;
     }
     shim_.set_allocator([](size_t size, size_t align, fbl::AllocChecker& ac) -> void* {
-      return new (ktl::align_val_t{align}, gPhysNew<memalloc::Type::kPhysScratch>, ac)
+      return new (ktl::align_val_t{align}, PhysNew<memalloc::Type::kPhysScratch>(), ac)
           uint8_t[size];
     });
 
@@ -241,7 +241,7 @@ class BootShimHelper {
     BootZbi::InputZbi zbi_view = GetDevicetreeBootZbi(shim_.shim_name(), zbi_boot_);
     BootZbi boot;
 
-    if (shim_.Check("Not a bootable ZBI", boot.Init(zbi_view))) {
+    if (shim_.Check("Not a bootable ZBI", boot.Init(zbi_view, AddressSpace::PageSize()))) {
       BootPostInit();
       if (shim_.Check("Failed to load ZBI", boot.Load(static_cast<uint32_t>(shim_.size_bytes()))) &&
           shim_.Check("Failed to append boot loader items to data ZBI",
