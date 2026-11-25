@@ -15,7 +15,8 @@ mod vmo_rs {
     use crate::user_memory::UserMemory;
     use crate::vm::arch_vm_aspace::{
         ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_READ,
-        ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE,
+        ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED,
+        ARCH_MMU_FLAG_UNCACHED_DEVICE,
     };
     use crate::vm::attribution::{AttributionCounts, FractionalBytes};
     use crate::vm::compressor::VmCompressor;
@@ -7132,5 +7133,133 @@ mod vmo_rs {
         assert_eq!(0u32, pager.hidden.debug_get_marker_share_count(0));
         assert_ok!(p3.write(0, &val.to_ne_bytes()));
         assert_true!(pager.hidden.debug_is_empty(0));
+    }
+
+    /// Tests that read-only map_range(commit=true) decrements hidden zero markers.
+    #[test]
+    fn vmo_map_range_commit_decrements_hidden_marker_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // `VmMapping::map_range(..., commit=true)` requires a VMO that cannot return
+        // `Status::SHOULD_WAIT` (i.e. not pager-backed / `PMM_ALLOC_FLAG_CAN_WAIT`).
+        let fixture = unwrap_ok!(make_anon_hidden_marker());
+        assert_true!(fixture.hidden.debug_is_marker(0));
+        assert_eq!(1u32, fixture.hidden.debug_get_marker_share_count(0));
+
+        let aspace = unwrap_some!(VmAspace::create(Type::User, b"test aspace"));
+        let destroy_ok = Cell::new(false);
+        {
+            let aspace = DropGuard::new(aspace, |aspace| {
+                destroy_ok.set(aspace.destroy().is_ok());
+            });
+            let root_vmar = unwrap_some!(aspace.root_vmar());
+
+            let map1 = unwrap_ok!(root_vmar.create_vm_mapping_no_overwrite(
+                0,
+                PAGE_SIZE_USIZE,
+                0,
+                0,
+                VmObjectPaged::into_vm_object(fixture.c1.clone()),
+                0,
+                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+            ));
+            assert_ok!(map1.mapping.map_range(0, PAGE_SIZE_USIZE, true, false));
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(0u32, fixture.hidden.debug_get_marker_share_count(0));
+
+            let map2 = unwrap_ok!(root_vmar.create_vm_mapping_no_overwrite(
+                0,
+                PAGE_SIZE_USIZE,
+                0,
+                0,
+                VmObjectPaged::into_vm_object(fixture.c2.clone()),
+                0,
+                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+            ));
+            assert_ok!(map2.mapping.map_range(0, PAGE_SIZE_USIZE, true, false));
+            assert_true!(fixture.hidden.debug_is_empty(0));
+        }
+        assert_true!(destroy_ok.get());
+    }
+
+    /// Tests that supply_pages with an empty gap decrements hidden zero markers.
+    #[test]
+    fn vmo_supply_gap_decrements_hidden_marker_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        fn supply_empty_gap(dst: &RefPtr<VmObjectPaged>) -> Result<(), Status> {
+            let aux = VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE)?;
+            stack_pin_init!(let pages = VmPageSpliceList::new());
+            aux.take_pages(0, PAGE_SIZE, pages.as_mut())?;
+            dst.supply_pages(0, PAGE_SIZE, pages.as_mut(), SupplyOptions::TransferData)
+        }
+
+        for fixture in
+            [unwrap_ok!(make_pager_hidden_marker()), unwrap_ok!(make_anon_hidden_marker())]
+        {
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(1u32, fixture.hidden.debug_get_marker_share_count(0));
+
+            assert_ok!(supply_empty_gap(&fixture.c1));
+            assert_true!(fixture.hidden.debug_is_marker(0));
+            assert_eq!(0u32, fixture.hidden.debug_get_marker_share_count(0));
+
+            assert_ok!(supply_empty_gap(&fixture.c2));
+            assert_true!(fixture.hidden.debug_is_empty(0));
+        }
+    }
+
+    /// Tests that repeated clone cycles do not leak hidden zero marker share counts.
+    #[test]
+    fn vmo_repeated_clone_hidden_marker_no_leak_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let val: u32 = 42;
+
+        // Path A (anonymous PCM): repeated snapshot clone + drop must not inflate `hidden`'s marker.
+        {
+            let anon = unwrap_ok!(make_anon_hidden_marker());
+            assert_eq!(1u32, anon.hidden.debug_get_marker_share_count(0));
+            for _ in 0..16 {
+                let clone = unwrap_ok!(anon.c1.create_clone(
+                    Resizability::NonResizable,
+                    SnapshotType::Full,
+                    0,
+                    PAGE_SIZE,
+                    false,
+                ));
+                assert_eq!(1u32, anon.hidden.debug_get_marker_share_count(0));
+                drop(clone);
+                assert_eq!(1u32, anon.hidden.debug_get_marker_share_count(0));
+            }
+            assert_ok!(anon.c1.write(0, &val.to_ne_bytes()));
+            assert_eq!(0u32, anon.hidden.debug_get_marker_share_count(0));
+            assert_ok!(anon.c2.write(0, &val.to_ne_bytes()));
+            assert_true!(anon.hidden.debug_is_empty(0));
+        }
+
+        // Path B (pager): repeated snapshot clone + commit + drop must not inflate `hidden`'s
+        // marker.
+        {
+            let pager = unwrap_ok!(make_pager_hidden_marker());
+            assert_eq!(1u32, pager.hidden.debug_get_marker_share_count(0));
+            for _ in 0..16 {
+                let clone = unwrap_ok!(pager.c1.create_clone(
+                    Resizability::NonResizable,
+                    SnapshotType::Modified,
+                    0,
+                    PAGE_SIZE,
+                    false,
+                ));
+                assert_eq!(2u32, pager.hidden.debug_get_marker_share_count(0));
+                assert_ok!(clone.commit_range(0, PAGE_SIZE));
+                assert_eq!(1u32, pager.hidden.debug_get_marker_share_count(0));
+                drop(clone);
+                assert_eq!(1u32, pager.hidden.debug_get_marker_share_count(0));
+            }
+            assert_ok!(pager.c1.write(0, &val.to_ne_bytes()));
+            assert_eq!(0u32, pager.hidden.debug_get_marker_share_count(0));
+            assert_ok!(pager.c2.write(0, &val.to_ne_bytes()));
+            assert_true!(pager.hidden.debug_is_empty(0));
+        }
     }
 }

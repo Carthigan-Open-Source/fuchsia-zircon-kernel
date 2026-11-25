@@ -240,7 +240,8 @@ impl VmPageOrMarker {
     const INTERVAL_TYPE: u32 = kVmPageListIntervalType;
     const PARENT_CONTENT_TYPE: u32 = kVmPageListParentContentType;
 
-    const MARKER_SHARE_COUNT_MASK: u32 = !Self::TYPE_MASK;
+    /// Maximum share count representable in a zero marker's upper bits.
+    pub const MAX_MARKER_SHARE_COUNT: u32 = u32::MAX >> Self::TYPE_BITS;
     const MARKER_SHARE_COUNT_STEP: u32 = 1 << Self::TYPE_BITS;
 
     // In addition to storing the type for an interval, we also need to track the type of interval
@@ -312,10 +313,8 @@ impl VmPageOrMarker {
 
     /// Creates a marker `VmPageOrMarker` with a share count.
     pub fn marker_with_share_count(share_count: u32) -> Self {
-        Self {
-            raw: Self::ZERO_MARKER_TYPE
-                | ((share_count << Self::TYPE_BITS) & Self::MARKER_SHARE_COUNT_MASK),
-        }
+        assert!(share_count <= Self::MAX_MARKER_SHARE_COUNT);
+        Self { raw: Self::ZERO_MARKER_TYPE | (share_count << Self::TYPE_BITS) }
     }
 
     /// Creates a parent content `VmPageOrMarker`.
@@ -382,13 +381,14 @@ impl VmPageOrMarker {
     /// Sets the marker share count.
     pub fn set_marker_share_count(&mut self, share_count: u32) {
         debug_assert!(self.is_marker());
-        self.raw = (self.raw & !Self::MARKER_SHARE_COUNT_MASK)
-            | ((share_count << Self::TYPE_BITS) & Self::MARKER_SHARE_COUNT_MASK);
+        assert!(share_count <= Self::MAX_MARKER_SHARE_COUNT);
+        self.raw = Self::ZERO_MARKER_TYPE | (share_count << Self::TYPE_BITS);
     }
 
     /// Increments the marker share count.
     pub fn increment_marker_share_count(&mut self) {
         debug_assert!(self.is_marker());
+        assert!(self.marker_share_count() < Self::MAX_MARKER_SHARE_COUNT);
         self.raw += Self::MARKER_SHARE_COUNT_STEP;
     }
 
@@ -396,7 +396,7 @@ impl VmPageOrMarker {
     pub fn decrement_marker_share_count(&mut self) {
         debug_assert!(self.is_marker());
         // It is invalid to decrement marker share count from zero.
-        debug_assert!(self.marker_share_count() > 0);
+        assert!(self.marker_share_count() > 0);
         self.raw -= Self::MARKER_SHARE_COUNT_STEP;
     }
 
@@ -5321,6 +5321,21 @@ mod vm_page_list_rs {
         let pm_shared = VmPageOrMarker::marker_with_share_count(5);
         expect_true!(pm_shared.is_marker());
         expect_eq!(pm_shared.marker_share_count(), 5);
+
+        expect_eq!(VmPageOrMarker::MAX_MARKER_SHARE_COUNT, (1u32 << 29) - 1);
+        let pm_max =
+            VmPageOrMarker::marker_with_share_count(VmPageOrMarker::MAX_MARKER_SHARE_COUNT);
+        expect_true!(pm_max.is_marker());
+        expect_eq!(pm_max.marker_share_count(), VmPageOrMarker::MAX_MARKER_SHARE_COUNT);
+
+        pm.set_marker_share_count(VmPageOrMarker::MAX_MARKER_SHARE_COUNT - 1);
+        expect_eq!(pm.marker_share_count(), VmPageOrMarker::MAX_MARKER_SHARE_COUNT - 1);
+        pm.increment_marker_share_count();
+        expect_true!(pm.is_marker());
+        expect_eq!(pm.marker_share_count(), VmPageOrMarker::MAX_MARKER_SHARE_COUNT);
+        pm.decrement_marker_share_count();
+        expect_true!(pm.is_marker());
+        expect_eq!(pm.marker_share_count(), VmPageOrMarker::MAX_MARKER_SHARE_COUNT - 1);
     }
 
     /// Tests parent content state properties.

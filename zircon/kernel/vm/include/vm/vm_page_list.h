@@ -142,6 +142,8 @@ class VmPageOrMarker {
     return old;
   }
 
+  static constexpr uint32_t kMaxMarkerShareCount = UINT32_MAX >> kVmPageListTypeBits;
+
   uint32_t GetMarkerShareCount() const {
     DEBUG_ASSERT(IsMarker());
     return raw_ >> kMarkerShareCountShift;
@@ -149,15 +151,16 @@ class VmPageOrMarker {
 
   void IncrementMarkerShareCount() {
     DEBUG_ASSERT(IsMarker());
-    raw_ += (1 << (kMarkerShareCountShift));
+    ASSERT(GetMarkerShareCount() < kMaxMarkerShareCount);
+    raw_ += (1u << kMarkerShareCountShift);
   }
 
   void DecrementMarkerShareCount() {
     DEBUG_ASSERT(IsMarker());
     // It is invalid to decrement marker share count from zero.
-    DEBUG_ASSERT(GetMarkerShareCount() > 0);
+    ASSERT(GetMarkerShareCount() > 0);
 
-    raw_ -= (1 << (kMarkerShareCountShift));
+    raw_ -= (1u << kMarkerShareCountShift);
   }
 
   [[nodiscard]] VmPageOrMarker Swap(VmPageOrMarker&& other) {
@@ -192,7 +195,8 @@ class VmPageOrMarker {
   static VmPageOrMarker Empty() { return VmPageOrMarker{kPageType}; }
   static VmPageOrMarker Marker() { return VmPageOrMarker{kZeroMarkerType}; }
   static VmPageOrMarker Marker(uint32_t share_count) {
-    return VmPageOrMarker{kZeroMarkerType | (share_count << (kMarkerShareCountShift))};
+    ASSERT(share_count <= kMaxMarkerShareCount);
+    return VmPageOrMarker{kZeroMarkerType | (share_count << kMarkerShareCountShift)};
   }
   static VmPageOrMarker ParentContent() { return VmPageOrMarker{kParentContentType}; }
 
@@ -263,6 +267,7 @@ class VmPageOrMarker {
   static constexpr uint32_t kParentContentType = 0b100;
 
   static constexpr uint32_t kMarkerShareCountShift = kTypeBits;
+  static_assert(kMarkerShareCountShift == kVmPageListTypeBits);
 
   // Ensure the reference values have alignment such the type bits can be set without overlapping
   // actual ref being stored. Unlike the page type, which does not allow the 0 value to be stored, a

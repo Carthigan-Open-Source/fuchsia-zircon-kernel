@@ -1832,9 +1832,13 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CreateCloneLocked(SnapshotType 
             // PCM trees, a slot that was already a marker was not incremented, but a Page or
             // Reference that we incremented (and recorded as ParentContent in `page_list`) may
             // have been concurrently converted into a Marker by zero-page dedup or compression
-            // while the ancestor's lock was dropped.
-            if (!tree_has_parent_content_markers() ||
-                page_list.Lookup(this_offset - range.offset) != nullptr) {
+            // while the ancestor's lock was dropped. Note that `Lookup()` returns a non-null empty
+            // slot whenever another offset in the same page list node was populated, so we must
+            // explicitly check `IsParentContent()`.
+            const VmPageOrMarker* slot = tree_has_parent_content_markers()
+                                             ? page_list.Lookup(this_offset - range.offset)
+                                             : nullptr;
+            if (!tree_has_parent_content_markers() || (slot && slot->IsParentContent())) {
               DEBUG_ASSERT(p->GetMarkerShareCount() > 0);
               p->DecrementMarkerShareCount();
             }
@@ -1865,10 +1869,13 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CreateCloneLocked(SnapshotType 
             *slot = VmPageOrMarker::ParentContent();
           }
           if (p->IsPage()) {
+            ASSERT(p->Page()->object.share_count < VmPageOrMarker::kMaxMarkerShareCount);
             p->Page()->object.share_count++;
           } else if (p->IsReference()) {
             VmPageOrMarker::ReferenceValue ref = p->Reference();
-            compression->SetMetadata(ref, compression->GetMetadata(ref) + 1);
+            const uint32_t share_count = compression->GetMetadata(ref);
+            ASSERT(share_count < VmPageOrMarker::kMaxMarkerShareCount);
+            compression->SetMetadata(ref, share_count + 1);
           } else if (p->IsMarker() && !tree_has_parent_content_markers()) {
             // Only increment marker share counts when the clone will actually see the marker.
             // When `tree_has_parent_content_markers()` is true, we did not insert a ParentContent
