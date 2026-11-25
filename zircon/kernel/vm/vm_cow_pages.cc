@@ -3145,6 +3145,10 @@ zx_status_t VmCowPages::SupplyPagesLocked(VmCowRange range, VmPageSpliceList* pa
     if (AnyPagesPinnedLocked(range.offset, range.len)) {
       return ZX_ERR_BAD_STATE;
     }
+    // Unmap the destination range upfront before overwriting slots or releasing hidden ancestor
+    // share counts. Otherwise a sibling observing a decremented share_count could free or mutate a
+    // physical page while this node still has live hardware mappings to it.
+    RangeChangeUpdateLocked(range, RangeChangeOp::Unmap, &deferred);
   }
 
   if (page_source() && page_source()->is_detached()) {
@@ -3210,6 +3214,7 @@ zx_status_t VmCowPages::SupplyPagesLocked(VmCowRange range, VmPageSpliceList* pa
     }
 
     if (likely(status == ZX_ERR_ALREADY_EXISTS)) {
+      DEBUG_ASSERT(options != SupplyOptions::TransferData);
       // We hit the end of a run of absent pages, so notify the page source
       // of any new pages that were added and reset the tracking variables.
       if (new_pages_len) {
@@ -3334,8 +3339,10 @@ zx_status_t VmCowPages::SupplyPagesLocked(VmCowRange range, VmPageSpliceList* pa
   DEBUG_ASSERT((start + supplied_pages_len) == end || status != ZX_OK);
 
   if (new_pages_len) {
-    RangeChangeUpdateLocked(VmCowRange(new_pages_start, new_pages_len), RangeChangeOp::Unmap,
-                            &deferred);
+    if (options != SupplyOptions::TransferData) {
+      RangeChangeUpdateLocked(VmCowRange(new_pages_start, new_pages_len), RangeChangeOp::Unmap,
+                              &deferred);
+    }
     if (PageSource* ps = page_source()) {
       ps->OnPagesSupplied(new_pages_start, new_pages_len);
     }

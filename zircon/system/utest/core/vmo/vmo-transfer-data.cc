@@ -2,14 +2,21 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/fit/defer.h>
 #include <lib/maybe-standalone-test/maybe-standalone.h>
 #include <lib/zx/bti.h>
 #include <lib/zx/iommu.h>
 #include <lib/zx/pager.h>
+#include <lib/zx/port.h>
+#include <lib/zx/time.h>
 #include <lib/zx/vmo.h>
 #include <zircon/syscalls.h>
 #include <zircon/syscalls/iommu.h>
+#include <zircon/types.h>
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <thread>
 #include <vector>
 
@@ -552,6 +559,134 @@ TEST(VmoTransferDataTestCase, EmptyOverwritesParentContent) {
   // The destination should have been zeroed and no longer see the parent content.
   EXPECT_OK(dst_vmo.read(&data, 0, sizeof(data)));
   EXPECT_EQ(data, 0u);
+}
+
+enum class PendingUnmapRaceKind {
+  // Anonymous SNAPSHOT tree where src overwrites ParentContent slots via handle_add_page_result().
+  kAnonOverwrite,
+  // Anonymous SNAPSHOT tree where src has a gap on [0, kTargetPages) via
+  // ReleaseOwnedPagesRangeLocked().
+  kAnonGap,
+  // Pager-backed SNAPSHOT_MODIFIED tree (R -> H -> {sib, c3, dst}) where closing sib frees H's
+  // pages without acquiring page_source_lock or dst->lock().
+  kPagerClone,
+};
+
+// Test that SupplyPagesLocked unmaps dst's hardware mappings before decrementing hidden ancestor
+// share counts. Otherwise a concurrent sibling operation can free H's pages to the PMM while dst
+// still holds live read-only PTEs pointing at them.
+void RunSupplyPagesPendingUnmapUafRace(PendingUnmapRaceKind kind) {
+  const size_t page_size = zx_system_get_page_size();
+  const size_t words_per_page = page_size / sizeof(uint32_t);
+  constexpr size_t kTargetPages = 128;
+  constexpr size_t kPadPages = 4096;
+  constexpr size_t kTotalPages = kTargetPages + kPadPages;
+  constexpr uint32_t kSentinel = 0x11111111;
+  constexpr uint32_t kSrcVal = 0x22222222;
+  constexpr uint32_t kUnrelated = 0xdeadbeef;
+  const uint32_t expected_after = kind == PendingUnmapRaceKind::kAnonGap ? 0u : kSrcVal;
+
+  zx::pager pager;
+  zx::port port;
+  if (kind == PendingUnmapRaceKind::kPagerClone) {
+    ASSERT_OK(zx::pager::create(0, &pager));
+    ASSERT_OK(zx::port::create(0, &port));
+  }
+
+  for (vmo_test::TestLimiter limiter(8, zx::sec(15)); !limiter.Finished(); limiter.next()) {
+    zx::vmo root, dst, sib, c3, src, unrelated;
+    if (kind == PendingUnmapRaceKind::kPagerClone) {
+      ASSERT_OK(pager.create_vmo(0, port, 0, kTotalPages * page_size, &root));
+      {
+        zx::vmo aux;
+        ASSERT_OK(zx::vmo::create(kTotalPages * page_size, 0, &aux));
+        ASSERT_OK(pager.supply_pages(root, 0, kTotalPages * page_size, aux, 0));
+      }
+      ASSERT_OK(
+          root.create_child(ZX_VMO_CHILD_SNAPSHOT_MODIFIED, 0, kTotalPages * page_size, &dst));
+      for (size_t i = 0; i <= kTargetPages; ++i) {
+        vmo_test::VmoWrite(dst, kSentinel, i * page_size);
+      }
+      // Create c3 first at [kTargetPages, kTargetPages+1) so hidden parent H holds page
+      // kTargetPages and has children [c3, dst]. Then create sib at [0, kTargetPages) so H has
+      // [sib, c3, dst]: sib's right sibling is c3 (not dst), so closing sib frees H's
+      // [0, kTargetPages) pages without acquiring dst->lock() or page_source_lock.
+      ASSERT_OK(dst.create_child(ZX_VMO_CHILD_SNAPSHOT_MODIFIED, kTargetPages * page_size,
+                                 page_size, &c3));
+      ASSERT_OK(
+          dst.create_child(ZX_VMO_CHILD_SNAPSHOT_MODIFIED, 0, kTargetPages * page_size, &sib));
+    } else {
+      ASSERT_OK(zx::vmo::create(kTotalPages * page_size, 0, &dst));
+      for (size_t i = 0; i < kTargetPages; ++i) {
+        vmo_test::VmoWrite(dst, kSentinel, i * page_size);
+      }
+      ASSERT_OK(dst.create_child(ZX_VMO_CHILD_SNAPSHOT, 0, kTargetPages * page_size, &sib));
+    }
+
+    // Pre-fault dst's read-only hardware PTEs pointing to hidden parent H's physical pages.
+    vmo_test::Mapping dst_map;
+    ASSERT_OK(dst_map.Init(dst, kTargetPages * page_size));
+    const volatile uint32_t* dst_ptr = dst_map.ptr();
+    for (size_t i = 0; i < kTargetPages; ++i) {
+      ASSERT_EQ(kSentinel, dst_ptr[i * words_per_page]);
+    }
+
+    // Commit non-zero padding pages in src to widen the SupplyPagesLocked loop window.
+    // For kAnonGap, leave [0, kTargetPages) empty to exercise ReleaseOwnedPagesRangeLocked().
+    ASSERT_OK(zx::vmo::create(kTotalPages * page_size, 0, &src));
+    {
+      vmo_test::Mapping src_map;
+      ASSERT_OK(src_map.Init(src, kTotalPages * page_size));
+      const size_t start_page = kind == PendingUnmapRaceKind::kAnonGap ? kTargetPages : 0;
+      for (size_t i = start_page; i < kTotalPages; ++i) {
+        src_map.ptr()[i * words_per_page] = kSrcVal;
+      }
+    }
+
+    ASSERT_OK(zx::vmo::create(kTargetPages * 2 * page_size, 0, &unrelated));
+
+    std::atomic<bool> done{false};
+    std::thread transfer_thread([&] {
+      EXPECT_OK(dst.transfer_data(0, 0, kTotalPages * page_size, &src, 0));
+      done.store(true, std::memory_order_release);
+    });
+    auto join_transfer = fit::defer([&] { transfer_thread.join(); });
+
+    // Wait for transfer_thread to drop H's share_count (1 -> 0) on sib's range.
+    while (!done.load(std::memory_order_acquire) &&
+           vmo_test::VmoPopulatedBytes(sib) < kTargetPages * page_size) {
+      std::this_thread::yield();
+    }
+
+    // Free H's pages while transfer_thread is still inserting the trailing pad pages.
+    if (kind == PendingUnmapRaceKind::kPagerClone) {
+      sib.reset();
+    } else {
+      ASSERT_OK(sib.op_range(ZX_VMO_OP_ZERO, 0, kTargetPages * page_size, nullptr, 0));
+    }
+
+    // Reclaim freed pages into an unrelated VMO and check for UAF reads via dst's mapping.
+    for (size_t i = 0; i < kTargetPages * 2 && !done.load(std::memory_order_acquire); ++i) {
+      vmo_test::VmoWrite(unrelated, kUnrelated, i * page_size);
+    }
+    for (size_t i = 0; i < kTargetPages; ++i) {
+      const uint32_t val = dst_ptr[i * words_per_page];
+      ASSERT_TRUE(val == kSentinel || val == expected_after,
+                  "dst[%zu] read 0x%08x from an unrelated VMO's page mid-transfer", i, val);
+    }
+  }
+}
+
+TEST(VmoTransferDataTestCase, SupplyPagesPendingUnmapUafRace) {
+  ASSERT_NO_FATAL_FAILURE(RunSupplyPagesPendingUnmapUafRace(PendingUnmapRaceKind::kAnonOverwrite));
+}
+
+TEST(VmoTransferDataTestCase, SupplyPagesGapPendingUnmapUafRace) {
+  ASSERT_NO_FATAL_FAILURE(RunSupplyPagesPendingUnmapUafRace(PendingUnmapRaceKind::kAnonGap));
+}
+
+TEST(VmoTransferDataTestCase, SupplyPagesPagerClonePendingUnmapUafRace) {
+  ASSERT_NO_FATAL_FAILURE(RunSupplyPagesPendingUnmapUafRace(PendingUnmapRaceKind::kPagerClone));
 }
 
 }  // namespace
