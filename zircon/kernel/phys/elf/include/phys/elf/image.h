@@ -61,13 +61,16 @@ class ElfImage {
   // An ELF image is found at "dir/name". That can be an ELF file or a subtree.
   // The subtree should contain "image.elf", "code-patches.bin", etc.  A
   // singleton file will be treated as the image with no patches to apply.
-  fit::result<Error> Init(BootfsDir dir, ktl::string_view name, bool relocated);
+  fit::result<Error> Init(BootfsDir dir, ktl::string_view name, bool relocated, size_t page_size);
 
   // This does the same with a singleton file already located in the BootfsDir.
-  fit::result<Error> InitFromFile(BootfsDir::iterator file, bool relocated);
+  fit::result<Error> InitFromFile(BootfsDir::iterator file, bool relocated, size_t page_size);
 
   // This does the same with an ELF image subdirectory already located.
-  fit::result<Error> InitFromDir(BootfsDir subdir, ktl::string_view name, bool relocated);
+  fit::result<Error> InitFromDir(BootfsDir subdir, ktl::string_view name, bool relocated,
+                                 size_t page_size);
+
+  size_t page_size() const { return page_size_; }
 
   ktl::string_view name() const { return name_; }
 
@@ -154,9 +157,10 @@ class ElfImage {
   }
 
   // Return true if the memory within the BOOTFS image for this file is
-  // sufficient to be used in place as the load image.
+  // sufficient and aligned to be used in place as the load image.
   bool CanLoadInPlace() const {
-    return load_info_.vaddr_size() <= ZBI_BOOTFS_PAGE_ALIGN(image_.image().size_bytes());
+    return reinterpret_cast<uintptr_t>(image_.image().data()) % page_size_ == 0 &&
+           load_info_.vaddr_size() <= ZBI_BOOTFS_PAGE_ALIGN(image_.image().size_bytes());
   }
 
   // Rewrite the load_info().segments() list after Init() so that each
@@ -190,7 +194,7 @@ class ElfImage {
   // Set the virtual address where the image will be loaded.
   // This is the address Relocate() adjusts things for.
   void set_load_address(uint64_t address) {
-    ZX_ASSERT(address % AddressSpace::kPageSize == 0);
+    ZX_ASSERT(address % page_size_ == 0);
     load_bias_ = address - load_info_.vaddr_start();
   }
 
@@ -221,7 +225,8 @@ class ElfImage {
 
   // Set up state to describe the running phys executable.
   void InitSelf(ktl::string_view name, elfldltl::DirectMemory& memory, uintptr_t load_bias,
-                const Elf::Phdr& load_segment, ktl::span<const ktl::byte> build_id_note);
+                const Elf::Phdr& load_segment, ktl::span<const ktl::byte> build_id_note,
+                size_t page_size);
 
   // Removes [start, end) from the image's description of itself: those
   // addresses are no longer considered part of the image.  This is only
@@ -273,6 +278,7 @@ class ElfImage {
   code_patching::Patcher patcher_;
   ktl::optional<uintptr_t> load_bias_;
   ktl::optional<size_type> stack_size_;
+  size_t page_size_ = 0;
 };
 
 #endif  // ZIRCON_KERNEL_PHYS_ELF_INCLUDE_PHYS_ELF_IMAGE_H_

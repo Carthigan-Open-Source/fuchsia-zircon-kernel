@@ -10,6 +10,7 @@
 
 #include <fbl/no_destructor.h>
 #include <ktl/byte.h>
+#include <phys/address-space/address-space.h>
 #include <phys/elf/image.h>
 #include <phys/runtime/symbolize.h>
 
@@ -45,7 +46,8 @@ void InitSelf(const char* name) {
   load_segment.flags = Phdr::kRead | Phdr::kWrite | Phdr::kExecute;
 
   MutableSelf().InitSelf(name, memory, bias, load_segment,
-                         {__start_note_gnu_build_id, __stop_note_gnu_build_id});
+                         {__start_note_gnu_build_id, __stop_note_gnu_build_id},
+                         AddressSpace::PageSize());
 }
 
 const ElfImage& Self() { return MutableSelf(); }

@@ -64,7 +64,7 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
 
   printf("Loading %.*s...\n", static_cast<int>(kGetInt.size()), kGetInt.data());
   ElfImage elf;
-  if (auto result = elf.Init(bootfs, kGetInt, true); result.is_error()) {
+  if (auto result = elf.Init(bootfs, kGetInt, true, AddressSpace::PageSize()); result.is_error()) {
     zbitl::PrintBootfsError(result.error_value());
     return 1;
   }

@@ -80,6 +80,7 @@ if (toolchain_environment == "kernel.phys") {
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
       "//zircon/kernel/phys:boot-options",
+      "//zircon/kernel/phys/address-space:headers",
       "//zircon/kernel/phys/elf",
       "//zircon/kernel/phys/output",
       "//zircon/system/ulib/fbl",

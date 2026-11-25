@@ -493,7 +493,7 @@ void HandoffPrep::UsePackageFiles(KernelStorage::Bootfs kernel_package) {
 PhysElfImage HandoffPrep::MakePhysElfImage(KernelStorage::Bootfs::iterator file,
                                            ktl::string_view name) {
   ElfImage elf;
-  if (auto result = elf.InitFromFile(file, false); result.is_error()) {
+  if (auto result = elf.InitFromFile(file, false, AddressSpace::PageSize()); result.is_error()) {
     elf.Printf(result.error_value());
     abort();
   }

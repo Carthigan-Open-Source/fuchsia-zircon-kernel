@@ -79,6 +79,8 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
 
   constexpr uint64_t kValue = 42;
 
+  const size_t page_size = AddressSpace::PageSize();
+
   // Test that unpatched add-one loads and behaves as expected.
   // Note this keeps the Allocation alive after the test so its
   // pages won't be reused for the second test, since that could
@@ -87,7 +89,7 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
   printf("%s: Testing unpatched add-one...\n", symbolize.name());
   {
     static fbl::NoDestructor<ElfImage> add_one;
-    if (auto result = add_one->Init(bootfs, kAddOne, true); result.is_error()) {
+    if (auto result = add_one->Init(bootfs, kAddOne, true, page_size); result.is_error()) {
       zbitl::PrintBootfsError(result.error_value());
       return 1;
     }
@@ -109,7 +111,7 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
   printf("%s: Testing patched add-one...\n", symbolize.name());
   {
     static fbl::NoDestructor<ElfImage> add_one;
-    if (auto result = add_one->Init(bootfs, kAddOne, true); result.is_error()) {
+    if (auto result = add_one->Init(bootfs, kAddOne, true, page_size); result.is_error()) {
       zbitl::PrintBootfsError(result.error_value());
       return 1;
     }
@@ -147,7 +149,7 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
   printf("%s: Testing hermetic blob (alternative 1)...\n", symbolize.name());
   {
     static fbl::NoDestructor<ElfImage> multiply;
-    if (auto result = multiply->Init(bootfs, kMultiply, true); result.is_error()) {
+    if (auto result = multiply->Init(bootfs, kMultiply, true, page_size); result.is_error()) {
       zbitl::PrintBootfsError(result.error_value());
       return 1;
     }
@@ -186,7 +188,7 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
   printf("%s: Testing hermetic blob (alternative 2)...\n", symbolize.name());
   {
     static fbl::NoDestructor<ElfImage> multiply;
-    if (auto result = multiply->Init(bootfs, kMultiply, true); result.is_error()) {
+    if (auto result = multiply->Init(bootfs, kMultiply, true, page_size); result.is_error()) {
       zbitl::PrintBootfsError(result.error_value());
       return 1;
     }
@@ -228,7 +230,7 @@ int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTi
     printf("%s: Testing multiversion hermetic blob (%.*s)...\n", symbolize.name(),
            static_cast<int>(alternative.size()), alternative.data());
     ElfImage image;
-    if (auto result = image.Init(bootfs, kAddValue, true); result.is_error()) {
+    if (auto result = image.Init(bootfs, kAddValue, true, page_size); result.is_error()) {
       zbitl::PrintBootfsError(result.error_value());
       return false;
     }

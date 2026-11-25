@@ -19,10 +19,10 @@
 
 #include <ktl/algorithm.h>
 #include <ktl/atomic.h>
+#include <ktl/bit.h>
 #include <ktl/span.h>
 #include <ktl/utility.h>
 #include <ktl/variant.h>
-#include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
 
 #include <ktl/enforce.h>
@@ -60,11 +60,11 @@ void PruneSegment(auto& segment, ElfImage::size_type memsz) {
 }  // namespace
 
 fit::result<ElfImage::Error> ElfImage::Init(ElfImage::BootfsDir dir, ktl::string_view name,
-                                            bool relocated) {
+                                            bool relocated, size_t page_size) {
   if (auto found = dir.find(name); found != dir.end()) {
     // Singleton ELF file, no patches.
     dir.ignore_error();
-    auto result = InitFromFile(found, relocated);
+    auto result = InitFromFile(found, relocated, page_size);
     package_ = dir.directory();
     name_ = name;
     return result;
@@ -74,11 +74,12 @@ fit::result<ElfImage::Error> ElfImage::Init(ElfImage::BootfsDir dir, ktl::string
   if (subdir.is_error()) {
     return subdir.take_error();
   }
-  return InitFromDir(*subdir, name, relocated);
+  return InitFromDir(*subdir, name, relocated, page_size);
 }
 
 fit::result<ElfImage::Error> ElfImage::InitFromDir(ElfImage::BootfsDir subdir,
-                                                   ktl::string_view name, bool relocated) {
+                                                   ktl::string_view name, bool relocated,
+                                                   size_t page_size) {
   // Find the ELF file in the directory.
   auto it = subdir.find(kImageName);
   if (it == subdir.end()) {
@@ -97,13 +98,16 @@ fit::result<ElfImage::Error> ElfImage::InitFromDir(ElfImage::BootfsDir subdir,
     return result.take_error();
   }
 
-  auto result = InitFromFile(it, relocated);
+  auto result = InitFromFile(it, relocated, page_size);
   name_ = name;
   return result;
 }
 
 fit::result<ElfImage::Error> ElfImage::InitFromFile(ElfImage::BootfsDir::iterator file,
-                                                    bool relocated) {
+                                                    bool relocated, size_t page_size) {
+  ZX_ASSERT(ktl::has_single_bit(page_size));
+  ZX_ASSERT(page_size >= ZBI_BOOTFS_PAGE_SIZE);
+  page_size_ = page_size;
   package_ = file.view().directory();
   name_ = file->name;
   image_.set_image(file->data);
@@ -119,7 +123,7 @@ fit::result<ElfImage::Error> ElfImage::InitFromFile(ElfImage::BootfsDir::iterato
 
   ktl::optional<Elf::Phdr> relro, dynamic, interp;
   elfldltl::DecodePhdrs(  //
-      diagnostics, phdrs, load_info_.GetPhdrObserver(AddressSpace::kPageSize),
+      diagnostics, phdrs, load_info_.GetPhdrObserver(page_size_),
       elfldltl::PhdrFileNoteObserver(  //
           Elf(), image_, elfldltl::NoArrayFromFile<ktl::byte>(),
           elfldltl::ObserveBuildIdNote(build_id_)),
@@ -132,7 +136,7 @@ fit::result<ElfImage::Error> ElfImage::InitFromFile(ElfImage::BootfsDir::iterato
     // In the phys context, all the relocations are done in place before the
     // image is considered "loaded".  Update the load segments to indicate
     // RELRO protections have already been applied.
-    load_info_.ApplyRelro(diagnostics, relro, AddressSpace::kPageSize, true);
+    load_info_.ApplyRelro(diagnostics, relro, page_size_, true);
   }
 
   if (dynamic) {
@@ -189,7 +193,7 @@ Allocation ElfImage::Load(memalloc::Type type, EmitMarkupFunction emit_markup,
   }
 
   fbl::AllocChecker ac;
-  Allocation image = Allocation::New(ac, type, load_info_.vaddr_size(), AddressSpace::kPageSize);
+  Allocation image = Allocation::New(ac, type, load_info_.vaddr_size(), page_size_);
   if (!ac.check()) {
     ZX_PANIC("cannot allocate phys ELF load image of %#zx bytes",
              static_cast<size_t>(load_info_.vaddr_size()));
@@ -284,13 +288,16 @@ void ElfImage::AssertInterpMatchesBuildId(ktl::string_view prefix,
 }
 
 void ElfImage::InitSelf(ktl::string_view name, elfldltl::DirectMemory& memory, uintptr_t load_bias,
-                        const Elf::Phdr& load_segment, ktl::span<const ktl::byte> build_id_note) {
+                        const Elf::Phdr& load_segment, ktl::span<const ktl::byte> build_id_note,
+                        size_t page_size) {
+  ZX_ASSERT(ktl::has_single_bit(page_size));
+  page_size_ = page_size;
   image_.set_image(memory.image());
   image_.set_base(memory.base());
   load_bias_ = load_bias;
 
   auto diag = PanicDiagnostics(name);
-  ZX_ASSERT(load_info_.AddSegment(diag, AddressSpace::kPageSize, load_segment));
+  ZX_ASSERT(load_info_.AddSegment(diag, page_size_, load_segment));
 
   elfldltl::ElfNoteSegment<> notes(build_id_note);
   ZX_DEBUG_ASSERT(notes.begin() != notes.end());
@@ -339,11 +346,11 @@ fit::result<ElfImage::Error> ElfImage::SeparateZeroFill() {
       continue;
     }
 
-    size_t partial_page = segment->filesz() % AddressSpace::kPageSize;
+    size_t partial_page = segment->filesz() % page_size_;
     if (partial_page > 0) {
       // Zero the partial page that is part of the zero-fill area but will
       // remain in the original segment transformed into plain DataSegment.
-      partial_page = AddressSpace::kPageSize - partial_page;
+      partial_page = page_size_ - partial_page;
       size_t fill_start = segment->offset() + segment->filesz();
       ktl::span fill_bytes = image_.image().subspan(fill_start, partial_page);
       memset(fill_bytes.data(), 0, fill_bytes.size_bytes());

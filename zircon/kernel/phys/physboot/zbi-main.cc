@@ -98,7 +98,8 @@ void RelocateElfKernel(ElfImage& kernel) {
 
   ElfImage kernel;
   printf("%s: Locating ELF kernel in kernel package...\n", gSymbolize->name());
-  if (auto result = kernel.Init(package, kElfPhysKernel, true); result.is_error()) {
+  if (auto result = kernel.Init(package, kElfPhysKernel, true, AddressSpace::PageSize());
+      result.is_error()) {
     printf("%s: Cannot load ELF kernel \"%.*s/%.*s\" from STORAGE_KERNEL item BOOTFS: ",
            gSymbolize->name(), static_cast<int>(package.directory().size()),
            package.directory().data(), static_cast<int>(kElfPhysKernel.size()),
