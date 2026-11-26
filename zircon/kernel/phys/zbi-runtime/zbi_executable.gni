@@ -26,7 +26,6 @@ import("//zircon/kernel/phys/phys_executable.gni")
 template("zbi_executable") {
   phys_executable(target_name) {
     deps = []
-    ldflags = []
     forward_variables_from(invoker,
                            "*",
                            [
@@ -35,10 +34,7 @@ template("zbi_executable") {
                            ])
     forward_variables_from(invoker, [ "visibility" ])
 
-    # zbi-header.S needs this linker script.
-    ldflags += [ "-Wl,-T," +
-                 rebase_path("//zircon/kernel/phys/zbi-runtime/zbi-header.ld",
-                             root_build_dir) ]
+    configs += [ "//zircon/kernel/phys/zbi-runtime:zbi-header.ld" ]
     deps += [ "//zircon/kernel/phys/zbi-runtime" ]
 
     if (!defined(output_dir)) {

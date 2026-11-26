@@ -501,7 +501,6 @@ group("phys-test") {
     "code-patching",
     "elf-loading",
     "linux-boot-config:tests",
-    "//zircon/kernel/arch/$zircon_cpu/phys:tests",
   ]
 
   if (have_devicetree) {

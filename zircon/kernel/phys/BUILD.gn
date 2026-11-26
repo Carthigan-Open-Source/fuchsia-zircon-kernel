@@ -9,6 +9,7 @@ import("//build/config/zircon/standard.gni")
 import("//build/cpp/library_headers.gni")
 import("//build/info/info.gni")
 import("//build/toolchain/toolchain_environment.gni")
+import("//build/toolchain/variant.gni")
 import("//build/toolchain/zircon/zircon_toolchain_suite.gni")
 import("//build/zbi/kernel_cmdline.gni")
 import("//build/zircon/zircon_cpu.gni")
@@ -70,11 +71,14 @@ if (current_toolchain == default_toolchain) {
     }
   }
 } else if (toolchain_environment == "kernel.phys") {
-  config("phys_config") {
-    configs = [
+  variant("phys_config") {
+    compiler_configs = [
       "//zircon/kernel/switch:standalone",
-      "//zircon/kernel/switch:warnings",
       "//zircon/kernel/arch/$zircon_cpu:abi",
+    ]
+
+    configs = [
+      "//zircon/kernel/switch:warnings",
       ":defines",
 
       "//build/config:no-finite-loops",
@@ -87,32 +91,21 @@ if (current_toolchain == default_toolchain) {
       # any bug to be unusually dangerous.  So compile with minimal
       # undefined behavior checking in all builds, regardless of variant.
       "//build/config/zircon/instrumentation:ubsan-trap",
+
+      # Always enable frame pointers.
+      "//build/config:frame_pointers",
     ]
 
-    # Always enable frame pointers.
-    configs += [ "//build/config:frame_pointers" ]
+    deps = [
+      ":ubsan-runtime",
+      "//src/lib/trivial-allocator:panic-delete",
+    ]
   }
 }
 
 if (toolchain_environment == "kernel.phys" ||
     toolchain_environment == "kernel.efi") {
   # All the code gets built here in the phys environment.
-
-  group("phys_config_deps") {
-    deps = [
-      ":ubsan-runtime",
-      "//src/lib/trivial-allocator:panic-delete",
-    ]
-  }
-
-  group("phys_config_executable_deps") {
-  }
-
-  group("phys_config_link_deps") {
-  }
-
-  group("phys_config_source_deps") {
-  }
 
   config("defines") {
     # Always enable tests and asserts in phys code.
@@ -122,6 +115,12 @@ if (toolchain_environment == "kernel.phys" ||
   compiler_config("load-pic") {
     # ZBI executables can be loaded anywhere, so they are linked at 0.
     linker_flags = [ "-defsym=PHYS_LOAD_ADDRESS=0" ]
+  }
+
+  # The linker script for every phys_executable().
+  compiler_config("phys.ld") {
+    inputs = [ "phys.ld" ]
+    linker_flags = [ "-T" + rebase_path(inputs[0], root_build_dir) ]
   }
 
   # This is used implicitly by phys_executable() targets,
@@ -155,7 +154,10 @@ if (toolchain_environment == "kernel.phys" ||
   # are run directly as QEMU kernels.
   source_set("qemu-header") {
     deps = [ ":raw-header" ]
-    public_configs = [ "$arch_phys:qemu.config" ]
+
+    # Like ZBI executables, those can be loaded anywhere, so they are linked at
+    # 0.
+    public_configs = [ ":load-pic" ]
   }
 
   source_set("raw-header") {

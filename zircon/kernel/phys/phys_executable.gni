@@ -66,8 +66,6 @@ template("phys_executable") {
     executable(executable_target) {
       visibility = [ ":*" ]
       deps = []
-      inputs = []
-      ldflags = []
       forward_variables_from(invoker,
                              "*",
                              [
@@ -81,8 +79,7 @@ template("phys_executable") {
                                "emulator_support_aib",
                              ])
       deps += [ "//zircon/kernel/phys:phys_executable.deps" ]
-      inputs += [ "//zircon/kernel/phys/phys.ld" ]
-      ldflags += [ "-Wl,-T," + rebase_path(inputs[0], root_build_dir) ]
+      configs += [ "//zircon/kernel/phys:phys.ld" ]
     }
 
     # This is the main target of the template, a raw binary load image file.
