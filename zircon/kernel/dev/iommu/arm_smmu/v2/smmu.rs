@@ -1544,7 +1544,13 @@ impl SmmuV2 {
         // Allocate storage for our global and context interrupts based on the values
         // passed to us, and make copies of the configuration.
         self.allocate_global_irqs(global_irqs)?;
-        self.allocate_context_irqs(context_irqs, idr1.numcb())?;
+        // One for each context bank we hand out, and no more. The boot data may list a line for
+        // every bank the hardware has; lines for banks beyond `total_os_cbs`
+        // (`num_context_banks_override`) belong with their banks, to whoever limited the count,
+        // and we neither configure nor mask them, nor put a handler on them. (Because
+        // `num_cbs == total_os_cbs.min(context_irqs.len())`, any line in `context_irqs` at index
+        // `>= num_cbs` can only be for a bank beyond `total_os_cbs`.)
+        self.allocate_context_irqs(context_irqs, num_cbs)?;
 
         // Reserve our registers so that they cannot be accessed by user mode.
         SmmuEnv::root_resource_filter_add_deny_region(
@@ -1785,11 +1791,13 @@ impl SmmuV2 {
         Ok(())
     }
 
-    fn allocate_context_irqs(&self, src: &[ZbiDcfgArmSmmuIrq], numcb: u32) -> Result<(), Status> {
+    fn allocate_context_irqs(&self, src: &[ZbiDcfgArmSmmuIrq], num_cbs: u32) -> Result<(), Status> {
         if src.is_empty() {
+            debug_assert_eq!(num_cbs, 0);
             return Ok(());
         }
-        let num_vectors = (src.len() as u32).min(numcb) as usize;
+        debug_assert!(num_cbs as usize <= src.len());
+        let num_vectors = num_cbs as usize;
         let mut arr = Array::<ContextIrqVector>::try_new(num_vectors).map_err(|_| {
             dprintf!(
                 INFO,
@@ -1832,6 +1840,7 @@ impl SmmuV2 {
 
         ksync::lock!(let mut irq_guard = self.lock_irq_lock());
         *irq_guard.as_mut().context_irqs_mut() = arr;
+        debug_assert_eq!(irq_guard.context_irqs().len(), self.num_cbs() as usize);
         Ok(())
     }
 

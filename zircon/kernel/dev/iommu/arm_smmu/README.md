@@ -996,6 +996,7 @@ register groups and context banks beyond `num_smr_override` and `num_context_ban
 belong to whoever limited them: a hypervisor, or Secure firmware. The driver never reads or
 writes their registers (the console's register dump apart, which prints every stream match
 register the hardware has), does not keep them, and does not put them back after a power cycle.
+Nor does it configure, mask, or put a handler on their context interrupt lines.
 
 The register code does not know this. It uses `SmmuMmio` handles as before; an `SmmuV2`'s
 handles carry a hook through which the shadow sees every access. So a read-modify-write in the
