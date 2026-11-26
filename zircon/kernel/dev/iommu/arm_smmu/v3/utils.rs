@@ -8,6 +8,8 @@
 
 use zx_status::Status;
 
+pub(super) use crate::arm_smmu::common::utils::poll_until;
+
 /// The largest number of StreamID bits this driver supports. StreamIDs at or above
 /// `1 << MAX_STREAM_ID_BITS` are rejected when a BTI is created, and aborted by the hardware.
 ///

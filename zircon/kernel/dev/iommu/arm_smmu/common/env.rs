@@ -737,6 +737,26 @@ impl SmmuEnv {
         }
     }
 
+    /// Discards the CPU's cached copy of `[start, start + len)` (no-op when `len == 0`), so that
+    /// later loads observe what a non-coherent device has written to memory.
+    ///
+    /// # Safety
+    /// If `len != 0`, the outward range aligned to the cache writeback granule (`CTR_EL0.CWG`, up
+    /// to 2 KiB and at least `arm64_dcache_size`) covering `[start, start + len)` must be a valid
+    /// mapped kernel virtual address range (or the mock physmap equivalent in host tests) without
+    /// wrapping `usize`, and no concurrent or uncleaned CPU writes may share any cache line in
+    /// that outward range (`dc ivac` discards dirty data). (`len == 0` is a no-op.)
+    #[inline]
+    pub unsafe fn invalidate_dcache_range(start: usize, len: usize) {
+        #[cfg(is_kernel)]
+        {
+            // SAFETY: Guaranteed by the caller.
+            unsafe {
+                crate::arch_rs::invalidate_dcache_range(start, len);
+            }
+        }
+    }
+
     /// Tells the host simulation hardware model about a store into memory which the SMMU
     /// hardware reads, before the store is made. Compiles to a zero-cost no-op in production
     /// kernel builds.

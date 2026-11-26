@@ -23,6 +23,20 @@ unsafe extern "C" {
     /// `[start, start + len)` must be a valid mapped virtual address range.
     pub fn arch_clean_invalidate_cache_range(start: usize, len: usize);
 
+    /// Invalidate the data cache to the Point of Coherency (PoC) over a range of memory without
+    /// writing dirty lines back.
+    ///
+    /// Implemented in assembly (`zircon/kernel/arch/arm64/cache-ops.S`).
+    ///
+    /// # Safety
+    /// The outward range aligned to the cache writeback granule (`CTR_EL0.CWG`, up to 2 KiB and at
+    /// least `arm64_dcache_size`) covering `[start, start + len)` must be a valid mapped virtual
+    /// address range without wrapping `usize`, and no concurrent or uncleaned CPU writes may share
+    /// any line in that outward range (`dc ivac` discards dirty data). Because the assembly loop
+    /// is do-while, `len == 0` still invalidates the line containing `start`; callers should use
+    /// [`invalidate_dcache_range`] instead.
+    fn arch_invalidate_cache_range(start: usize, len: usize);
+
     /// Clean the data cache to the Point of Unification (PoU) over a range of memory.
     ///
     /// Implemented in assembly (`zircon/kernel/arch/arm64/cache-ops.S`).
@@ -44,12 +58,41 @@ unsafe extern "C" {
 ///
 /// # Safety
 ///
-/// `[start, start + len)` must be a valid mapped kernel virtual address range (or `len == 0`).
+/// If `len != 0`, `[start, start + len)` must be a valid mapped kernel virtual address range
+/// without wrapping `usize`. (`len == 0` is a no-op.)
 #[inline]
 pub unsafe fn clean_dcache_range(start: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
     // SAFETY: Caller guarantees `[start, start + len)` is a valid mapped kernel address range.
     unsafe {
         arch_clean_cache_range(start, len);
+    }
+}
+
+/// Invalidates the data cache over `[start, start + len)` without writing dirty lines back.
+///
+/// Used to discard stale cached copies of memory which a non-coherent device has written.
+/// Because `dc ivac` invalidates the containing line at each cache level to PoC, any dirty bytes
+/// within the outward span aligned to the cache writeback granule (`CTR_EL0.CWG`, up to 2 KiB and
+/// at least `arm64_dcache_size`) are also discarded.
+///
+/// # Safety
+///
+/// If `len != 0`, the outward range aligned to the cache writeback granule (`CTR_EL0.CWG`, up to
+/// 2 KiB and at least `arm64_dcache_size`) covering `[start, start + len)` must be a valid mapped
+/// kernel virtual address range without wrapping `usize`, and no concurrent or uncleaned CPU
+/// writes may share any cache line in that outward range. (`len == 0` is a no-op.)
+#[inline]
+pub unsafe fn invalidate_dcache_range(start: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees the cache-line-aligned range covering `[start, start + len)` is a
+    // valid mapped kernel address range with no uncleaned writes to preserve.
+    unsafe {
+        arch_invalidate_cache_range(start, len);
     }
 }
 

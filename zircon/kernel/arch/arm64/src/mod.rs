@@ -43,7 +43,7 @@ pub const MAX_CACHE_LINE: usize = 64;
 pub struct CpuAlignMarker;
 
 pub use arch::{arm64_allow_pct_in_el0, arm64_get_boot_el};
-pub use cache::clean_dcache_range;
+pub use cache::{clean_dcache_range, invalidate_dcache_range};
 pub use debugger::{arch_get_instruction_pointer, arch_set_return_instruction_pointer};
 pub use exceptions::{
     ArchExceptionContext, arch_dispatch_user_policy_exception, arch_install_exception_context,
