@@ -25,8 +25,6 @@ extern "C" {
 
 FFI_ALWAYS_INLINE void cpp_vm_object_free(VmObject* vmo) { vmo->fbl_recycle(); }
 
-FFI_ALWAYS_INLINE void cpp_vm_object_add_to_global_list(VmObject* vmo) { vmo->AddToGlobalList(); }
-
 FFI_ALWAYS_INLINE void* cpp_vm_object_child_list_lock() {
   return static_cast<Lock<CriticalMutex>*>(VmObject::ChildListLock::Get());
 }

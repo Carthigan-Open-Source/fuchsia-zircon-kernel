@@ -25,6 +25,7 @@
 #include <fbl/ref_counted.h>
 #include <fbl/ref_counted_upgradeable.h>
 #include <fbl/ref_ptr.h>
+#include <kernel/ffi.h>
 #include <kernel/lockdep.h>
 #include <kernel/mutex.h>
 #include <ktl/type_traits.h>
@@ -76,7 +77,6 @@ enum class SupplyOptions : uint8_t {
 
 namespace internal {
 struct ChildListTag {};
-struct GlobalListTag {};
 }  // namespace internal
 
 extern "C" Lock<CriticalMutex>* rust_vm_deferred_deleter_lock();
@@ -123,10 +123,13 @@ enum class VmObjectReadWriteOptions : uint8_t {
 FBL_ENABLE_ENUM_BITS(VmObjectReadWriteOptions)
 
 extern "C" void cpp_vm_object_free(VmObject* vmo);
-extern "C" void cpp_vm_object_add_to_global_list(VmObject* vmo);
 extern "C" void* cpp_vm_object_child_list_lock();
 extern "C" void cpp_vm_object_copy_name_locked(VmObject* dst, const VmObject* src);
 extern "C" void rust_vm_object_expose_provenance(void* vmo);
+extern "C" {
+using VmObjectForEachCallback = zx_status_t (*)(VmObject* vmo, void* ctx);
+zx_status_t rust_vm_object_for_each(VmObjectForEachCallback cb, void* ctx);
+}
 
 // Common VMO base class privately inherited (at offset 0, non-virtually) by `VmObjectPaged` and
 // `VmObjectPhysical`; public methods dispatch on `is_paged()`.
@@ -141,8 +144,7 @@ extern "C" void rust_vm_object_expose_provenance(void* vmo);
 // LINT.IfChange
 // NOLINTNEXTLINE(misc-multiple-inheritance)
 class VmObject : public fbl::ContainableBaseClasses<
-                     fbl::TaggedDoublyLinkedListable<VmObject*, internal::ChildListTag>,
-                     fbl::TaggedDoublyLinkedListable<VmObject*, internal::GlobalListTag>>,
+                     fbl::TaggedDoublyLinkedListable<VmObject*, internal::ChildListTag>>,
                  public fbl::RefCountedUpgradeable<VmObject>,
                  public fbl::Recyclable<VmObject> {
   // LINT.ThenChange(
@@ -293,29 +295,29 @@ class VmObject : public fbl::ContainableBaseClasses<
   // Calls the provided |func(const VmObject&)| on every VMO in the system,
   // from oldest to newest. Stops if |func| returns an error, returning the
   // error value.
+  //
+  // Requires post-LK_INIT_LEVEL_EARLIEST boot phase and holds the Rust-owned
+  // global VMO list lock (`AllVmosList::lock`) across all invocations; see
+  // ForEachRef for callback rules.
   template <typename T>
   static zx_status_t ForEach(T func) {
-    Guard<CriticalMutex> guard{AllVmosLock::Get()};
-    for (const auto& iter : all_vmos_) {
-      zx_status_t s = func(iter);
-      if (s != ZX_OK) {
-        return s;
-      }
-    }
-    return ZX_OK;
+    return ForEachRef([&func](VmObject* vmo) { return func(static_cast<const VmObject&>(*vmo)); });
   }
 
-  // Same as ForEach but works with VmObject*.
+  // Same as ForEach but passes VmObject*.
+  //
+  // Must be called after LK_INIT_LEVEL_EARLIEST in blockable thread context
+  // without holding `AllVmosList::lock` or any lock ordered after it. |func|
+  // must not re-enter `AllVmosList::lock`, must not call AddRef (yielded VMOs
+  // may have refcount 0 while entering destruction), and must not drop an
+  // upgraded RefPtr before ForEachRef returns.
   template <typename T>
   static zx_status_t ForEachRef(T func) {
-    Guard<CriticalMutex> guard{AllVmosLock::Get()};
-    for (auto& iter : all_vmos_) {
-      zx_status_t s = func(&iter);
-      if (s != ZX_OK) {
-        return s;
-      }
-    }
-    return ZX_OK;
+    auto cb = [](VmObject* vmo, void* ctx) -> zx_status_t {
+      auto& f = *static_cast<T*>(ctx);
+      return f(vmo);
+    };
+    return rust_vm_object_for_each(cb, &func);
   }
 
   // If this VMO has any mappings, return the maximal range spanning all the mappings.
@@ -376,7 +378,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   [[gnu::noinline]] void fbl_recycle();
   friend class fbl::Recyclable<VmObject>;
   friend void ::cpp_vm_object_free(VmObject*);
-  friend void ::cpp_vm_object_add_to_global_list(VmObject*);
   friend void* ::cpp_vm_object_child_list_lock();
   friend void ::cpp_vm_object_copy_name_locked(VmObject*, const VmObject*);
   friend class VmDeferredDeleter;
@@ -387,9 +388,11 @@ class VmObject : public fbl::ContainableBaseClasses<
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmObject);
 
+  // Adds or removes this VMO from the Rust-owned global VMO list (`AllVmosList`). Both acquire
+  // `AllVmosList::lock` (ordered before `lock()`, `ChildListLock`, and `ChildObserverLock`) and
+  // must be called in blockable thread context without holding any of those locks.
   void AddToGlobalList();
   void RemoveFromGlobalList();
-  bool InGlobalList() const { return fbl::InContainer<internal::GlobalListTag>(*this); }
 
   // Performs the requested cache op against a physical address range. The requested physical range
   // must be accessible via the physmap.
@@ -451,15 +454,14 @@ class VmObject : public fbl::ContainableBaseClasses<
   VmObjectChildObserver* child_observer_ TA_GUARDED(ChildObserverLock::Get()) = nullptr;
 
   VmDeferredDeleter deferred_deleter_;
+
+  // Node for the Rust-owned global VMO list (`AllVmosList` in //zircon/kernel/vm/vm_object.rs),
+  // initialized and destroyed in Rust.
+  [[maybe_unused]] OpaqueStorage<2 * sizeof(void*), alignof(void*)> global_list_node_;
   // LINT.ThenChange(
   //   //zircon/kernel/vm/include/vm/vm_object_layout.h:VmObjectLayout,
   //   //zircon/kernel/vm/vm_object.rs:VmObjectLayout,
   // )
-
-  using GlobalList = fbl::TaggedDoublyLinkedList<VmObject*, internal::GlobalListTag>;
-
-  DECLARE_SINGLETON_CRITICAL_MUTEX(AllVmosLock);
-  static GlobalList all_vmos_ TA_GUARDED(AllVmosLock::Get());
 };
 
 static_assert(!ktl::is_polymorphic_v<VmObject>, "VmObject must not have a vtable");

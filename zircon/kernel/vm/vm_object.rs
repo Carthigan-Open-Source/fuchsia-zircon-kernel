@@ -24,12 +24,15 @@ use core::marker::{PhantomData, PhantomPinned};
 use core::mem::{MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::ptr::NonNull;
-use fbl::{HasRefCount, Recyclable, RefPtr};
+use fbl::{
+    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount, Recyclable,
+    RefPtr,
+};
 use kalloc::AllocError;
 use ksync::{KCell, KMutex, KMutexGuard, LockClass, LockToken};
 use lazy_init::{LazyInit, NoCheck};
 use page;
-use pin_init::{PinInit, pin_data};
+use pin_init::{PinInit, pin_data, pin_init};
 use vm_object_bindings as bindings;
 use zx_status::Status;
 use zx_types::{ZX_CACHE_POLICY_MASK, zx_koid_t};
@@ -661,7 +664,7 @@ const VMO_MAGIC: u32 = fbl::magic(b"VMO_");
 /// Lock class mirroring the C++ `VmObject::ChildListLock` singleton critical mutex.
 ///
 /// Usage of this lock happens on `VmObject` creation/deletion in situations where we are also
-/// either manipulating the heap and/or the `AllVmosLock`. As such this lock does not end up
+/// either manipulating the heap and/or `ALL_VMOS.lock`. As such this lock does not end up
 /// receiving any contention, due to both being an infrequent operation and already effectively
 /// serialized by the aforementioned other global locks.
 ///
@@ -687,19 +690,160 @@ pub(super) type VmObjectChildListMutex = KMutex<VmObjectChildListLockClass, Trac
 zr::static_assert!(size_of::<VmObjectChildListMutex>() == bindings::kVmDeferredDeleteLockSize);
 zr::static_assert!(align_of::<VmObjectChildListMutex>() == bindings::kVmDeferredDeleteLockAlign);
 
-/// Lock class marker mirroring the C++ `VmObject::AllVmosLock` singleton critical mutex.
+/// Lock class for the singleton `ALL_VMOS.lock` critical mutex (registered with lockdep as
+/// `"VmObject::AllVmosLock"`).
 ///
 /// This lock is expected to be acquired before the VMO lock, `ChildListLock`, and
 /// `ChildObserverLock`.
+#[derive(Debug, Copy, Clone)]
+struct VmObjectAllVmosLockClass;
+
+ksync::declare_interned_string!(ALL_VMOS_LOCK_STRING_REG, "VmObject::AllVmosLock");
+
+// SAFETY: `kernel.ld` places `KEEP(*(rust_lock_classes))` in writable `.data`;
+// `LockClassRegistration` matches `RustLockClassRegistrar`'s expected layout and alignment
+// (asserted in `lockdep`), with interior-mutable `state_storage` for C++ placement-new during
+// `call_constructors()`, and `ALL_VMOS_LOCK_STRING_REG` is a `'static` `InternedString`.
+#[unsafe(link_section = "rust_lock_classes")]
+#[used]
+static ALL_VMOS_LOCK_REGISTRATION: ksync::LockClassRegistration =
+    ksync::LockClassRegistration::with_flags(
+        ALL_VMOS_LOCK_STRING_REG,
+        <VmObjectAllVmosLockClass as LockClass>::FLAGS,
+    );
+
+impl LockClass for VmObjectAllVmosLockClass {
+    const ID: *mut c_void = ALL_VMOS_LOCK_REGISTRATION.get();
+    const FLAGS: ksync::LockFlags =
+        TrackedCriticalMutex::LOCK_FLAGS | ksync::LOCK_FLAGS_SINGLETON_LOCK;
+}
+
+/// Tag for the global list of all VMOs (`AllVmosList`).
 ///
-/// The lock itself is owned by C++ and is not acquirable from Rust; this uninhabited marker only
-/// exists so that `VmObject` fields can declare that they are guarded by it.
-enum VmObjectAllVmosLockClass {}
+/// # Invariants
+///
+/// Private to this module and used exclusively by the singleton `ALL_VMOS.list` (no other list may
+/// use `GlobalListTag`, so `global_list_node.in_container()` under `ALL_VMOS.lock` proves
+/// membership in `ALL_VMOS.list`).
+struct GlobalListTag;
+
+/// Unmanaged, shared-only pointer wrapper for entries in `AllVmosList`.
+///
+/// Intentionally does not implement `fbl::MutPtr`, so `AllVmosList::list` cannot expose mutable
+/// element accessors (`front_mut`, `iter_mut`, etc.) that would alias concurrent `&VmObject` or
+/// `RefPtr<VmObject>` handles.
+#[repr(transparent)]
+struct GlobalVmoPtr(NonNull<VmObject>);
+
+// SAFETY: `GlobalVmoPtr` is a transparent wrapper around `NonNull<VmObject>` with identity
+// `into_raw`/`from_raw` conversions, no lifecycle management (`IS_MANAGED = false`), and
+// shared-only `get_ref`.
+unsafe impl fbl::PtrTraits for GlobalVmoPtr {
+    type Target = VmObject;
+    const IS_MANAGED: bool = false;
+    #[inline]
+    fn into_raw(self) -> *mut VmObject {
+        self.0.as_ptr()
+    }
+    #[inline]
+    unsafe fn from_raw(raw: *mut VmObject) -> Self {
+        // SAFETY: Per `PtrTraits::from_raw`, `raw` was returned by `Self::into_raw`, which always
+        // returns a non-null pointer from `NonNull<VmObject>`.
+        Self(unsafe { NonNull::new_unchecked(raw) })
+    }
+    #[inline]
+    fn get_ref(&self) -> &VmObject {
+        // SAFETY: `AllVmosList::list`'s safety invariant guarantees every entry points to a live,
+        // initialized `VmObject` with no conflicting mutable borrows while `ALL_VMOS.lock` is held.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+/// Singleton container holding the global list of all VMOs and its guarding lock.
+///
+/// # Invariants
+///
+/// Only ever instantiated once in the singleton `ALL_VMOS` static; no other `AllVmosList` or
+/// `KMutex<VmObjectAllVmosLockClass, _>` instance may be created.
+#[ksync::guarded]
+struct AllVmosList {
+    #[mutex(VmObjectAllVmosLockClass)]
+    lock: KMutex<TrackedCriticalMutex>,
+
+    /// All live VMOs in creation order (oldest to newest).
+    // Safety invariant: Every entry points to the offset-0 `VmObject` base subobject of a live,
+    // pinned, fully initialized C++-heap-allocated `VmObjectPaged` or `VmObjectPhysical` carrying
+    // full enclosing allocation provenance (exposed via `rust_vm_object_expose_provenance`), and is
+    // removed from this list before any of its fields or storage are destroyed. `GlobalVmoPtr`
+    // does not implement `fbl::MutPtr`, so no mutable element references are ever handed out.
+    #[pin]
+    #[guarded_by(lock)]
+    list: DoublyLinkedList<GlobalVmoPtr, GlobalListTag>,
+}
+
+// Compile-time check that every non-list field of `AllVmosList` is `Sync`.
+const _: fn(&AllVmosList) = |a| {
+    fn assert_sync<T: Sync>(_: &T) {}
+    let AllVmosList { lock, list: _ } = a;
+    assert_sync(lock);
+};
+
+// SAFETY: `AllVmosList` is private to this module and only constructed once in `ALL_VMOS`. Its
+// `lock` field is `Sync` (asserted above), and all accesses to `list` (and to each linked
+// `VmObject`'s `global_list_node`) are serialized by acquiring `lock`. Every `GlobalVmoPtr` stored
+// in `list` points to a live, pinned `VmObject` whose live-mutated fields, along with those of its
+// enclosing concrete subtype (`VmObjectPaged` / `VmObjectPhysical`), are internally synchronized
+// through locks or atomics.
+unsafe impl Sync for AllVmosList {}
+
+/// Singleton list of all VMOs in the system.
+///
+/// # Invariants
+///
+/// Initialized at `LK_INIT_LEVEL_EARLIEST` by `vm_all_vmos_list_init`, before SMP bringup or any
+/// `VmObject` creation or enumeration.
+static ALL_VMOS: LazyInit<AllVmosList, NoCheck> = LazyInit::uninit();
+
+impl AllVmosList {
+    /// Returns a shared reference to the initialized global VMO list singleton.
+    ///
+    /// # Safety
+    ///
+    /// `ALL_VMOS` must have been initialized (i.e. this call runs after `LK_INIT_LEVEL_EARLIEST`
+    /// completes).
+    #[inline]
+    unsafe fn get() -> &'static Self {
+        // SAFETY: Per `# Safety`, `ALL_VMOS` has already been initialized at
+        // `LK_INIT_LEVEL_EARLIEST` by `vm_all_vmos_list_init`.
+        unsafe { ALL_VMOS.get_unchecked() }
+    }
+}
+
+const _: () = {
+    fn initialize_all_vmos_list(_level: init::LkInitLevel) {
+        let init = pin_init!(AllVmosList {
+            lock <- KMutex::init(),
+            list <- KCell::pin_init(DoublyLinkedList::new()),
+        });
+        // SAFETY: `vm_all_vmos_list_init` is unreachable outside this anonymous const block and
+        // runs once on the boot CPU with interrupts disabled at `LK_INIT_LEVEL_EARLIEST` (after
+        // `call_constructors()` registers `rust_lock_classes` and before SMP bringup or any
+        // `VmObject` creation or enumeration), so initialization is strictly serialized against
+        // all other accesses.
+        let Ok(()) = unsafe { Pin::static_ref(&ALL_VMOS).init_pin(init) };
+    }
+
+    init::lk_init_hook!(
+        vm_all_vmos_list_init,
+        initialize_all_vmos_list,
+        init::LK_INIT_LEVEL_EARLIEST
+    );
+};
 
 /// Lock class marker mirroring the C++ `VmObject::ChildObserverLock` singleton mutex.
 ///
 /// Usage of this lock happens on `VmObject` creation/deletion in situations where we are also
-/// either manipulating the heap and/or the `AllVmosLock`. As such this lock does not end up
+/// either manipulating the heap and/or `ALL_VMOS.lock`. As such this lock does not end up
 /// receiving any contention, due to both being an infrequent operation and already effectively
 /// serialized by the aforementioned other global locks.
 ///
@@ -715,18 +859,20 @@ enum VmObjectChildObserverLockClass {}
 /// into an address space via `VmAddressRegion::create_vm_mapping`.
 ///
 /// Same layout as the C++ `VmObject` (asserted against `bindings::VmObject` and `VmObjectLayout`
-/// below). Instances are only ever constructed, mutated through their C++-managed members, and
-/// destroyed by C++, so every field that C++ may write while the object is live uses interior
-/// mutability (`KCell` or atomics). `canary`, `options`, and struct padding are immutable while
-/// live; `VmObject::recycle` and `VmObject::into_raw` recover exposed allocation provenance after
-/// all `&VmObject` borrows end so C++ teardown (`~Canary()`, `operator delete`) cannot conflict
-/// with narrowed `&VmObject`-derived references.
+/// below). Instances are allocated and destroyed by C++, which delegates `global_list_node`
+/// initialization and destruction to Rust via FFI while managing the remaining base fields in C++.
+/// Every field mutated while the object is live uses interior mutability (`KCell`,
+/// `DoublyLinkedListNode`'s internal `UnsafeCell`s, or atomics). `canary`, `options`, and struct
+/// padding are immutable while live; `VmObject::recycle` and `VmObject::into_raw` recover exposed
+/// allocation provenance after all `&VmObject` borrows end so C++ teardown (`~Canary()`,
+/// `operator delete`) cannot conflict with narrowed `&VmObject`-derived references.
 ///
 /// None of the locks guarding `VmObject` state are stored in it: the VMO lock is owned by the
 /// enclosing subtype (see `VmObjectInterface::lock_ref`) and the rest are singletons. Each guarded
 /// field is therefore wrapped in a `KCell<_, LockClass>` (or, for `deferred_deleter`, a
-/// [`VmDeferredDeleter`] wrapping its own `KCell`) so that the Rust type system mirrors the C++
-/// `TA_GUARDED` annotations while keeping `VmObject` FFI-safe.
+/// [`VmDeferredDeleter`] wrapping its own `KCell`, and for `global_list_node`, a private
+/// `DoublyLinkedListNode` accessed only under `VmObjectAllVmosLockClass`) so that the Rust type
+/// system mirrors the C++ `TA_GUARDED` annotations while keeping `VmObject` FFI-safe.
 ///
 /// # Invariants
 ///
@@ -739,21 +885,16 @@ enum VmObjectChildObserverLockClass {}
 ///
 /// Both `VmObjectPaged::VmObjectPaged` and `VmObjectPhysical::VmObjectPhysical` expose the full
 /// enclosing allocation provenance via `rust_vm_object_expose_provenance` before the object is
-/// published. Every field of `VmObject` mutated while live resides inside `UnsafeCell` (`KCell` or
-/// atomics), while `canary`, `options`, and struct padding bytes are immutable for the lifetime of
-/// the object, so recovering full enclosing allocation provenance via
-/// `core::ptr::with_exposed_provenance` does not conflict with active shared references.
+/// published. Every field of `VmObject` mutated while live resides inside `UnsafeCell` (`KCell`,
+/// `DoublyLinkedListNode`, or atomics), while `canary`, `options`, and struct padding bytes are
+/// immutable for the lifetime of the object, so recovering full enclosing allocation provenance
+/// via `core::ptr::with_exposed_provenance` does not conflict with active shared references.
 // LINT.IfChange(VmObjectLayout)
+#[derive(DoublyLinkedListContainable)]
 #[repr(C)]
 pub struct VmObject {
-    /// Node for the parent's `children_list_` (first element of `fbl::ContainableBaseClasses<>`).
-    /// Only C++ manipulates this list; verify `ContainableBaseClasses`'s `std::tuple` element
-    /// order (see `vm_object_layout.h`) before accessing this node directly from Rust.
-    child_list_node: KCell<fbl::DoublyLinkedListNode<VmObject>, VmObjectChildListLockClass>,
-    /// Node for the global VMO list (second element of `fbl::ContainableBaseClasses<>`). Only C++
-    /// manipulates this list; verify `ContainableBaseClasses`'s `std::tuple` element order (see
-    /// `vm_object_layout.h`) before accessing this node directly from Rust.
-    global_list_node: KCell<fbl::DoublyLinkedListNode<VmObject>, VmObjectAllVmosLockClass>,
+    /// Node for the parent's `children_list_` (`fbl::ContainableBaseClasses<>`).
+    child_list_node: KCell<DoublyLinkedListNode<VmObject>, VmObjectChildListLockClass>,
     /// The `fbl::RefCountedUpgradeable<VmObject>` base.
     ref_count: fbl::RefCounted,
     /// Structure guard (`"VMO_"` while live, zeroed on destruction by C++ `~Canary()`).
@@ -790,6 +931,13 @@ pub struct VmObject {
     child_observer: KCell<*mut VmObjectChildObserver, VmObjectChildObserverLockClass>,
     /// Deferred deletion state, guarded internally by `DeferredDeleteLockClass`.
     deferred_deleter: VmDeferredDeleter,
+    /// Node for the global VMO list (`AllVmosList`), guarded by `VmObjectAllVmosLockClass`.
+    // Safety invariant: All reads and writes to `global_list_node` (including `in_container()`)
+    // must occur while holding `VmObjectAllVmosLockClass`, except initialization in
+    // `rust_vm_object_global_list_node_init` and destruction in
+    // `rust_vm_object_global_list_node_destroy` (when exclusively owned and unlinked).
+    #[dll_node(tag = GlobalListTag)]
+    global_list_node: DoublyLinkedListNode<VmObject>,
 }
 // LINT.ThenChange(
 //   //zircon/kernel/vm/include/vm/vm_object.h:VmObjectLayout,
@@ -818,16 +966,6 @@ zr::static_assert!(
 );
 zr::static_assert!(
     field_align(|v: &VmObject| &v.child_list_node) == bindings::VmObjectLayout_kChildListNodeAlign
-);
-zr::static_assert!(
-    offset_of!(VmObject, global_list_node) == bindings::VmObjectLayout_kChildListNodeSize
-);
-zr::static_assert!(
-    field_size(|v: &VmObject| &v.global_list_node) == bindings::VmObjectLayout_kGlobalListNodeSize
-);
-zr::static_assert!(
-    field_align(|v: &VmObject| &v.global_list_node)
-        == bindings::VmObjectLayout_kGlobalListNodeAlign
 );
 zr::static_assert!(
     offset_of!(VmObject, ref_count) == bindings::VmObjectLayout_kContainableBasesSize
@@ -920,6 +1058,16 @@ zr::static_assert!(
     field_align(|v: &VmObject| &v.deferred_deleter)
         == bindings::VmObjectLayout_kDeferredDeleterAlign
 );
+zr::static_assert!(
+    offset_of!(VmObject, global_list_node) == bindings::VmObjectLayout_kGlobalListNodeOffset
+);
+zr::static_assert!(
+    field_size(|v: &VmObject| &v.global_list_node) == bindings::VmObjectLayout_kGlobalListNodeSize
+);
+zr::static_assert!(
+    field_align(|v: &VmObject| &v.global_list_node)
+        == bindings::VmObjectLayout_kGlobalListNodeAlign
+);
 zr::static_assert!(VMO_MAGIC == bindings::VmObjectLayout_kMagic);
 zr::static_assert!(VmObject::PAGED == bindings::VmObjectLayout_kPaged);
 
@@ -936,6 +1084,156 @@ zr::static_assert!(align_of::<VmObject>() <= align_of::<VmObjectPhysical>());
 #[unsafe(no_mangle)]
 extern "C" fn rust_vm_object_expose_provenance(ptr: *mut c_void) {
     let _ = ptr.expose_provenance();
+}
+
+/// Initializes `(*vmo).global_list_node` in place during `VmObject::VmObject`, leaving it
+/// initialized and unlinked from the global VMO list.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+///
+/// - `vmo` is non-null, properly aligned for `VmObject`, and points to a single live allocation of
+///   at least `size_of::<VmObject>()` bytes valid for writes to `(*vmo).global_list_node`.
+/// - `(*vmo).global_list_node` is uninitialized and no other thread or reference accesses it for
+///   the duration of this call.
+/// - The allocation remains pinned at its address (never moved, overwritten, repurposed, or
+///   deallocated) until [`rust_vm_object_global_list_node_destroy`] completes.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/vm/vm_object.cc`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_object_global_list_node_init(vmo: *mut VmObject) {
+    // SAFETY: Per `# Safety`, `vmo` is non-null, aligned, and points to a single live allocation
+    // of at least `size_of::<VmObject>()` bytes exclusively write-valid for
+    // `(*vmo).global_list_node`, which remains pinned until
+    // `rust_vm_object_global_list_node_destroy` completes.
+    unsafe {
+        (&raw mut (*vmo).global_list_node).write(DoublyLinkedListNode::new());
+    }
+}
+
+/// Destroys `(*vmo).global_list_node` in place during `VmObject::~VmObject`, leaving it dropped
+/// and uninitialized.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+///
+/// - `vmo` is non-null, properly aligned for `VmObject`, and points to a single live allocation of
+///   at least `size_of::<VmObject>()` bytes valid for reads and writes of
+///   `(*vmo).global_list_node`, which was initialized by [`rust_vm_object_global_list_node_init`]
+///   and has not yet been destroyed.
+/// - `vmo` is not in the global VMO list, and the caller has exclusive teardown access to
+///   `(*vmo).global_list_node` with no concurrent readers or writers, and does not access or
+///   destroy it again after this call returns.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/vm/vm_object.cc`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_object_global_list_node_destroy(vmo: *mut VmObject) {
+    // SAFETY: Per `# Safety`, `vmo` is non-null, aligned, and points to a single live allocation
+    // of at least `size_of::<VmObject>()` bytes with an initialized, exclusively-owned,
+    // read/write-valid `global_list_node` that is no longer in the global VMO list.
+    unsafe {
+        core::ptr::drop_in_place(&raw mut (*vmo).global_list_node);
+    }
+}
+
+/// Adds `vmo` to the global VMO list for C++.
+///
+/// Must be called in blockable thread context with no spinlocks held, no active
+/// `ChainLockTransaction` on the current CPU, and without holding `ALL_VMOS.lock`
+/// (`VmObjectAllVmosLockClass`) or any lock ordered after it (`VmObject::lock`,
+/// `VmObject::ChildListLock`, or `VmObject::ChildObserverLock`).
+///
+/// # Safety
+///
+/// The caller must uphold [`VmObject::add_to_global_list`]'s `# Safety` contract (and `vmo` must
+/// satisfy `VmObject`'s `# Invariants`).
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/vm/vm_object.cc`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_object_add_to_global_list(vmo: &VmObject) {
+    // SAFETY: Per `# Safety`, `vmo` satisfies `VmObject`'s `# Invariants`, is not already in the
+    // global VMO list with no concurrent addition, remains pinned and live until removed during
+    // destruction, and is fully initialized with no subsequent unsynchronized mutations.
+    unsafe {
+        vmo.add_to_global_list();
+    }
+}
+
+/// Removes `vmo` from the global VMO list for C++.
+///
+/// Must be called in blockable thread context with no spinlocks held, no active
+/// `ChainLockTransaction` on the current CPU, and without holding `ALL_VMOS.lock`
+/// (`VmObjectAllVmosLockClass`) or any lock ordered after it.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/vm/vm_object.cc`.
+#[unsafe(no_mangle)]
+extern "C" fn rust_vm_object_remove_from_global_list(vmo: &VmObject) {
+    vmo.remove_from_global_list();
+}
+
+/// Callback signature invoked by [`rust_vm_object_for_each`] for each VMO in the global list.
+type VmObjectForEachCallback =
+    unsafe extern "C" fn(vmo: *mut bindings::VmObject, ctx: *mut c_void) -> zx_types::zx_status_t;
+
+/// Calls `cb(vmo, ctx)` on every VMO in the global list, from oldest to newest, while holding
+/// `ALL_VMOS.lock` (`VmObjectAllVmosLockClass`). Stops if `cb` returns a non-`ZX_OK` status,
+/// returning that status.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+///
+/// - `ALL_VMOS` has been initialized (i.e. this call runs after `LK_INIT_LEVEL_EARLIEST`
+///   completes).
+/// - This call runs in blockable thread context with no spinlocks held, no active
+///   `ChainLockTransaction` on the current CPU, and without holding `ALL_VMOS.lock`
+///   (`VmObjectAllVmosLockClass`) or any lock ordered after it.
+/// - `cb` is a valid, non-null `extern "C"` function pointer safe to invoke zero or more times
+///   with `(vmo, ctx)` while `ALL_VMOS.lock` is held, where `vmo` is a non-null, aligned pointer
+///   carrying full enclosing allocation provenance to a live `VmObject` valid for the duration of
+///   the `cb` call.
+/// - `cb` does not acquire a strong `RefPtr` (`AddRef`) on any yielded VMO (a dying VMO waiting on
+///   `ALL_VMOS.lock` may have a zero reference count, where release-build `AddRef` causes
+///   double-free or use-after-free), and does not drop any upgraded `RefPtr<VmObject>` before
+///   returning (which would deadlock on `ALL_VMOS.lock`).
+/// - `cb` does not re-enter any operation that acquires `ALL_VMOS.lock` or mutates `AllVmosList`
+///   or any VMO's `global_list_node`.
+/// - `cb` does not write to `canary_`, `options_`, or `VmObject` struct padding bytes (even with
+///   synchronization, as `&VmObject` is live across `cb`), does not perform any unsynchronized
+///   mutation of `vmo` or its enclosing concrete subtype (`VmObjectPaged` / `VmObjectPhysical`),
+///   does not retain `vmo` past the return of `cb`, does not destroy `vmo`, and does not unwind
+///   across FFI.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/vm/include/vm/vm_object.h`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_object_for_each(
+    cb: VmObjectForEachCallback,
+    ctx: *mut c_void,
+) -> zx_types::zx_status_t {
+    let invoke = |vmo: &VmObject| {
+        // SAFETY: Per `# Safety`, `cb` is a valid callback safe to call with
+        // `(vmo.as_raw(), ctx)` while `ALL_VMOS.lock` is held, does not call `AddRef` or drop an
+        // upgraded `RefPtr<VmObject>`, does not re-enter `ALL_VMOS.lock` or mutate `AllVmosList`
+        // or any VMO's `global_list_node`, does not write `canary_`/`options_`/padding or perform
+        // unsynchronized mutations on `vmo` or its enclosing subtype, does not retain or destroy
+        // `vmo`, and does not unwind across FFI. `vmo.as_raw()` recovers the full enclosing
+        // `VmObjectPaged` / `VmObjectPhysical` allocation provenance exposed at construction
+        // (needed because C++ callbacks may downcast via `DownCastVmObject` / `FromVmObject`), and
+        // `vmo` remains live and pinned with all fields intact for the entire callback invocation
+        // because `ALL_VMOS.lock` prevents removal or teardown.
+        let status = unsafe { cb(vmo.as_raw(), ctx) };
+        Status::ok(status)
+    };
+    // SAFETY: Per `# Safety`, `ALL_VMOS` has been initialized (after `LK_INIT_LEVEL_EARLIEST`);
+    // this call runs in blockable thread context with no spinlocks held, no active
+    // `ChainLockTransaction`, and without holding `ALL_VMOS.lock` or any lock ordered after it;
+    // and `invoke` delegates solely to `cb`, which does not re-enter `ALL_VMOS.lock`, mutate
+    // `AllVmosList` or any `global_list_node`, acquire a strong `RefPtr` (`AddRef`) on a yielded
+    // VMO, or drop an upgraded `RefPtr<VmObject>` before returning.
+    let res = unsafe { VmObject::for_each(invoke) };
+    Status::result_into_raw(res)
 }
 
 /// Typed view of a [`VmObject`] after a single [`VmObject::is_paged`] check.
@@ -1316,31 +1614,144 @@ impl VmObject {
         }
     }
 
+    /// Calls `func` on every VMO in the system, from oldest to newest. Stops if `func` returns an
+    /// error, returning the error value.
+    ///
+    /// Acquires and holds `ALL_VMOS.lock` (`VmObjectAllVmosLockClass`) across all `func`
+    /// invocations. Yielded VMOs may concurrently have a reference count of zero while entering
+    /// destruction and waiting on `ALL_VMOS.lock` in their destructor (before any fields are torn
+    /// down).
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `ALL_VMOS` has been initialized (i.e. this call runs after `LK_INIT_LEVEL_EARLIEST`
+    ///   completes).
+    /// - This call runs in blockable thread context with no spinlocks held, no active
+    ///   `ChainLockTransaction` on the current CPU, and without holding `ALL_VMOS.lock`
+    ///   (`VmObjectAllVmosLockClass`) or any lock ordered after it.
+    /// - `func` does not re-enter any operation that acquires `ALL_VMOS.lock` or mutates
+    ///   `AllVmosList` or any VMO's `global_list_node`.
+    /// - `func` does not acquire a strong [`RefPtr`] (`RefPtr::from_ref` / `add_ref`) on any
+    ///   yielded VMO (a dying VMO waiting on `ALL_VMOS.lock` may have a zero reference count,
+    ///   panicking in debug builds or causing double-free/use-after-free in release builds), and
+    ///   does not drop any upgraded `RefPtr<VmObject>` before `for_each` returns (which would
+    ///   self-deadlock on `ALL_VMOS.lock` if it drops the final reference).
+    pub unsafe fn for_each<F>(mut func: F) -> Result<(), Status>
+    where
+        F: FnMut(&VmObject) -> Result<(), Status>,
+    {
+        // SAFETY: Per `# Safety`, `ALL_VMOS` has been initialized (after
+        // `LK_INIT_LEVEL_EARLIEST`).
+        let all_vmos = unsafe { AllVmosList::get() };
+        ksync::lock!(let guard = all_vmos.lock_lock());
+        for vmo in guard.list().forward_iter() {
+            if let Err(err) = func(vmo) {
+                core::hint::cold_path();
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     /// Adds this VMO to the global VMO list.
     ///
-    /// Acquires `VmObject::AllVmosLock`, so the caller must be in blockable thread context and
-    /// must not hold `AllVmosLock` or any lock ordered after it (`VmObject::lock`,
+    /// Must be called in blockable thread context with no spinlocks held, no active
+    /// `ChainLockTransaction` on the current CPU, and without holding `ALL_VMOS.lock`
+    /// (`VmObjectAllVmosLockClass`) or any lock ordered after it (`VmObject::lock`,
     /// `VmObject::ChildListLock`, or `VmObject::ChildObserverLock`).
     ///
     /// # Safety
     ///
     /// The caller must ensure that:
     ///
-    /// - `self` is not already in the global VMO list (`!InGlobalList()`), and remains pinned and
-    ///   live at its address until removed via `RemoveFromGlobalList()` during destruction.
+    /// - `self` is not already in the global VMO list, no concurrent call adds `self` to the
+    ///   global VMO list, and `self` remains pinned and live at its address until removed via
+    ///   [`Self::remove_from_global_list`] during destruction.
     /// - All fields of `self` and its enclosing concrete subtype are fully initialized prior to
     ///   this call, with no subsequent unsynchronized mutations, because concurrent
-    ///   `VmObject::ForEach` / `ForEachRef` readers may inspect `self` as soon as `AllVmosLock` is
-    ///   released.
+    ///   [`Self::for_each`] / C++ `ForEach` / `ForEachRef` readers may inspect `self` as soon as
+    ///   `ALL_VMOS.lock` is released.
     #[inline]
     pub(super) unsafe fn add_to_global_list(&self) {
-        // SAFETY: `self.as_raw()` returns a valid `VmObject` pointer carrying full enclosing
-        // allocation provenance (required because `ForEach`/`ForEachRef` may downcast entries via
-        // `FromVmObject()`). Per `# Safety`, `self` is fully initialized and not already in the
-        // global list, and remains pinned and live until removed during destruction.
+        // Recover full enclosing allocation provenance exposed at `VmObjectPaged` /
+        // `VmObjectPhysical` construction (per `VmObject`'s `# Invariants`) so the pointer stored
+        // in `AllVmosList` carries full read/write provenance over the enclosing object.
+        let ptr =
+            GlobalVmoPtr(NonNull::<Self>::with_exposed_provenance(NonNull::from(self).addr()));
+        // SAFETY: Every `&VmObject` points to a C++-heap-allocated VMO (see `VmObject`'s
+        // `# Invariants`), which can only exist after `LK_INIT_LEVEL_HEAP` >
+        // `LK_INIT_LEVEL_EARLIEST`, so `ALL_VMOS` is initialized.
+        let all_vmos = unsafe { AllVmosList::get() };
+        ksync::lock!(let mut guard = all_vmos.lock_lock());
+        // SAFETY: Per `# Safety` and `VmObject`'s `# Invariants`, `ptr` carries full enclosing
+        // allocation provenance for a pinned, fully initialized `VmObject` that is not currently
+        // in the global list (the only list `GlobalListTag` is used with) with no concurrent
+        // addition, and remains live at this address until removed via `remove_from_global_list`
+        // before destruction. `GlobalVmoPtr` does not implement `fbl::MutPtr`, so `AllVmosList`
+        // never hands out mutable element references. Links `self` at the tail of `ALL_VMOS.list`.
         unsafe {
-            bindings::cpp_vm_object_add_to_global_list(self.as_raw());
+            guard.as_mut().list_mut().push_back_raw(ptr);
         }
+    }
+
+    /// Removes this VMO from the global VMO list.
+    fn remove_from_global_list(&self) {
+        // SAFETY: Every `&VmObject` points to a C++-heap-allocated VMO (see `VmObject`'s
+        // `# Invariants`), which can only exist after `LK_INIT_LEVEL_HEAP` >
+        // `LK_INIT_LEVEL_EARLIEST`, so `ALL_VMOS` is initialized.
+        let all_vmos = unsafe { AllVmosList::get() };
+        ksync::lock!(let mut guard = all_vmos.lock_lock());
+        // SAFETY: `guard` holds the singleton `ALL_VMOS.lock`.
+        let in_list = unsafe { self.in_global_list_locked(guard.token()) };
+        debug_assert!(in_list);
+        // Keep a release-build guard for soundness so safe callers cannot call `erase` on an
+        // unlinked node.
+        if !in_list {
+            core::hint::cold_path();
+            return;
+        }
+        // SAFETY: By `in_global_list_locked`'s `# Safety-usable invariant`, `in_list == true`
+        // proves `self` is linked in `guard.list()` (`ALL_VMOS.list`). Unlinks `self` (leaving
+        // `!global_list_node.in_container()`) and discards the unmanaged `GlobalVmoPtr`.
+        unsafe {
+            guard.as_mut().list_mut().erase(self);
+        }
+    }
+
+    /// Returns true if this VMO is currently in the global VMO list while `ALL_VMOS.lock` is held.
+    ///
+    /// # Safety
+    ///
+    /// `_token` must witness ownership of the singleton `ALL_VMOS.lock` (not another
+    /// `KMutex<VmObjectAllVmosLockClass, _>` instance).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Because `GlobalListTag` is private to this module and used exclusively by `ALL_VMOS.list`,
+    /// returning `true` guarantees `self` is currently linked in `ALL_VMOS.list`.
+    #[inline]
+    unsafe fn in_global_list_locked(
+        &self,
+        _token: &LockToken<'_, VmObjectAllVmosLockClass>,
+    ) -> bool {
+        self.global_list_node.in_container()
+    }
+
+    /// Returns true if this VMO is currently in the global VMO list.
+    ///
+    /// Acquires `ALL_VMOS.lock` to avoid data races with concurrent list insertions and removals
+    /// updating neighboring node links.
+    #[cfg(ktest)]
+    fn in_global_list(&self) -> bool {
+        // SAFETY: Every `&VmObject` points to a C++-heap-allocated VMO (see `VmObject`'s
+        // `# Invariants`), which can only exist after `LK_INIT_LEVEL_HEAP` >
+        // `LK_INIT_LEVEL_EARLIEST`, so `ALL_VMOS` is initialized.
+        let all_vmos = unsafe { AllVmosList::get() };
+        ksync::lock!(let guard = all_vmos.lock_lock());
+        // SAFETY: `guard` holds the singleton `ALL_VMOS.lock`.
+        unsafe { self.in_global_list_locked(guard.token()) }
     }
 
     /// Adds `child` to this VMO's child list and returns true if the dispatcher matching `user_id`
@@ -2220,7 +2631,7 @@ impl VmDeferredDeleter {
 mod tests {
     use super::{
         ChildType, VmDeferredDeleter, VmObject, VmObjectInterface, VmObjectPaged, VmObjectPhysical,
-        VmObjectReadWriteOptions,
+        VmObjectReadWriteOptions, bindings, rust_vm_object_for_each,
     };
     use crate::kernel::types::PAddr;
     use crate::user_memory::UserMemory;
@@ -2235,7 +2646,8 @@ mod tests {
     use fbl::{HasRefCount, RefPtr};
     use page::SIZE as PAGE_SIZE_USIZE;
     use unittest::{
-        expect_eq, expect_err, expect_false, expect_ok, expect_true, unwrap_ok, unwrap_some,
+        assert_false, expect_eq, expect_err, expect_false, expect_lt, expect_ok, expect_true,
+        unwrap_ok, unwrap_some,
     };
     use zx_status::Status;
     use zx_types::ZX_MAX_NAME_LEN;
@@ -2623,5 +3035,338 @@ mod tests {
         );
         expect_eq!(Status::result_into_raw(res), Status::OUT_OF_RANGE.into_raw());
         expect_eq!(actual, 0);
+    }
+
+    /// Tests global VMO list membership, ordering, early exit, and add/remove behavior.
+    #[test]
+    fn vmo_global_list_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+        let _page_guard = DropGuard::new(vm_page, |page| {
+            // SAFETY: `page` was allocated via `alloc_page` above and declared before `vmo2`, so
+            // LIFO drop order guarantees `vmo2` is destroyed before `page` is freed.
+            unsafe { pmm::free_page(page) };
+        });
+
+        // Create three VMOs in sequence so they are appended oldest-to-newest.
+        let vmo1 = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        let vmo2 = unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE));
+        let vmo3 = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        const VMO2_TEST_USER_ID: u64 = 0x564d_4f5f_474c_5354;
+        const VMO3_TEST_USER_ID: u64 = 0x564d_4f5f_5047_4433;
+        vmo2.vmo().set_user_id(VMO2_TEST_USER_ID);
+        vmo3.vmo().set_user_id(VMO3_TEST_USER_ID);
+
+        expect_true!(vmo1.vmo().in_global_list());
+        expect_true!(vmo2.vmo().in_global_list());
+        expect_true!(vmo3.vmo().in_global_list());
+
+        // Verify `for_each` visits all three VMOs once in oldest-to-newest order and preserves
+        // subtype downcasting (including enclosing subtype field access) on each `&VmObject`.
+        let mut step = 0usize;
+        let mut idx1 = None;
+        let mut idx2 = None;
+        let mut idx3 = None;
+        let mut count1 = 0usize;
+        let mut count2 = 0usize;
+        let mut count3 = 0usize;
+        let mut vmo1_is_paged = false;
+        let mut vmo2_is_physical = false;
+        let mut vmo3_is_paged = false;
+        // SAFETY: Kernel unit tests run post-`LK_INIT_LEVEL_EARLIEST` in blockable thread context
+        // with no spinlocks, no active `ChainLockTransaction`, and no `ALL_VMOS.lock` (or later
+        // lock) held. The callback only compares pointers and calls `as_paged`/`as_physical` and
+        // `size` without re-entering `ALL_VMOS.lock`, mutating the list, calling
+        // `RefPtr::from_ref`/`add_ref`, or dropping any `RefPtr<VmObject>`.
+        let res = unsafe {
+            VmObject::for_each(|vmo| {
+                if core::ptr::eq(vmo, vmo1.vmo()) {
+                    idx1 = Some(step);
+                    count1 += 1;
+                    vmo1_is_paged = vmo.as_paged().is_some_and(|p| p.size() == PAGE_SIZE);
+                } else if core::ptr::eq(vmo, vmo2.vmo()) {
+                    idx2 = Some(step);
+                    count2 += 1;
+                    vmo2_is_physical = vmo.as_physical().is_some_and(|p| p.size() == PAGE_SIZE);
+                } else if core::ptr::eq(vmo, vmo3.vmo()) {
+                    idx3 = Some(step);
+                    count3 += 1;
+                    vmo3_is_paged = vmo.as_paged().is_some_and(|p| p.size() == PAGE_SIZE);
+                }
+                step += 1;
+                Ok(())
+            })
+        };
+        expect_ok!(res);
+        expect_eq!(count1, 1);
+        expect_eq!(count2, 1);
+        expect_eq!(count3, 1);
+        expect_true!(vmo1_is_paged);
+        expect_true!(vmo2_is_physical);
+        expect_true!(vmo3_is_paged);
+        let i1 = unwrap_some!(idx1);
+        let i2 = unwrap_some!(idx2);
+        let i3 = unwrap_some!(idx3);
+        expect_lt!(i1, i2);
+        expect_lt!(i2, i3);
+
+        // Verify early exit stops iteration immediately and propagates the error status.
+        let mut saw1 = false;
+        let mut saw2 = false;
+        let mut saw3 = false;
+        // SAFETY: Post-`LK_INIT_LEVEL_EARLIEST` blockable thread context with no locks or
+        // `ChainLockTransaction` held; the callback only compares pointers without re-entering
+        // `ALL_VMOS.lock`, acquiring a strong `RefPtr`, or dropping any `RefPtr<VmObject>`.
+        let res = unsafe {
+            VmObject::for_each(|vmo| {
+                if core::ptr::eq(vmo, vmo1.vmo()) {
+                    saw1 = true;
+                    return Err(Status::STOP);
+                }
+                if core::ptr::eq(vmo, vmo2.vmo()) {
+                    saw2 = true;
+                }
+                if core::ptr::eq(vmo, vmo3.vmo()) {
+                    saw3 = true;
+                }
+                Ok(())
+            })
+        };
+        expect_err!(res, Status::STOP);
+        expect_true!(saw1);
+        expect_false!(saw2);
+        expect_false!(saw3);
+
+        let mut saw1 = false;
+        let mut saw2 = false;
+        let mut saw3 = false;
+        // SAFETY: Post-`LK_INIT_LEVEL_EARLIEST` blockable thread context with no locks or
+        // `ChainLockTransaction` held; the callback only compares pointers without re-entering
+        // `ALL_VMOS.lock`, acquiring a strong `RefPtr`, or dropping any `RefPtr<VmObject>`.
+        let res = unsafe {
+            VmObject::for_each(|vmo| {
+                if core::ptr::eq(vmo, vmo1.vmo()) {
+                    saw1 = true;
+                } else if core::ptr::eq(vmo, vmo2.vmo()) {
+                    saw2 = true;
+                    return Err(Status::INTERNAL);
+                } else if core::ptr::eq(vmo, vmo3.vmo()) {
+                    saw3 = true;
+                }
+                Ok(())
+            })
+        };
+        expect_err!(res, Status::INTERNAL);
+        expect_true!(saw1);
+        expect_true!(saw2);
+        expect_false!(saw3);
+
+        // Exercise the C FFI `rust_vm_object_for_each` trampoline directly for both `ZX_OK` full
+        // traversal and non-`ZX_OK` early exit.
+        struct FfiForEachState {
+            target1: *const bindings::VmObject,
+            target2: *const bindings::VmObject,
+            target3: *const bindings::VmObject,
+            stop_on_target2: bool,
+            step: usize,
+            idx1: Option<usize>,
+            idx2: Option<usize>,
+            idx3: Option<usize>,
+        }
+        /// Test callback for [`rust_vm_object_for_each`].
+        ///
+        /// # Safety
+        ///
+        /// `ctx` must be a non-null, properly aligned pointer to a live, initialized
+        /// `FfiForEachState` exclusively accessible for writes for the duration of this call.
+        unsafe extern "C" fn ffi_cb(
+            vmo: *mut bindings::VmObject,
+            ctx: *mut core::ffi::c_void,
+        ) -> zx_types::zx_status_t {
+            // SAFETY: Per `# Safety`, `ctx` points to a live, aligned, exclusively accessible
+            // `FfiForEachState` valid for the duration of this synchronous callback.
+            let state = unsafe { &mut *ctx.cast::<FfiForEachState>() };
+            let cur = state.step;
+            state.step += 1;
+            if core::ptr::eq(vmo, state.target1) {
+                state.idx1 = Some(cur);
+            } else if core::ptr::eq(vmo, state.target2) {
+                state.idx2 = Some(cur);
+                if state.stop_on_target2 {
+                    return Status::STOP.into_raw();
+                }
+            } else if core::ptr::eq(vmo, state.target3) {
+                state.idx3 = Some(cur);
+            }
+            zx_types::ZX_OK
+        }
+        let mut ffi_full_state = FfiForEachState {
+            target1: core::ptr::from_ref(vmo1.vmo()).cast(),
+            target2: core::ptr::from_ref(vmo2.vmo()).cast(),
+            target3: core::ptr::from_ref(vmo3.vmo()).cast(),
+            stop_on_target2: false,
+            step: 0,
+            idx1: None,
+            idx2: None,
+            idx3: None,
+        };
+        // SAFETY: Kernel unit tests run well after `LK_INIT_LEVEL_EARLIEST` (so `ALL_VMOS` is
+        // initialized) in blockable thread context with no locks or `ChainLockTransaction` held;
+        // `ffi_cb` is a valid `extern "C"` callback; `ctx` points to the live, aligned,
+        // exclusively owned local `ffi_full_state` for the synchronous duration of
+        // `rust_vm_object_for_each`; `ffi_cb` only compares `vmo` addresses without retaining,
+        // dereferencing, or mutating `vmo` (or its enclosing subtype / `global_list_node`), never
+        // re-enters `ALL_VMOS.lock`, and cannot unwind across FFI (Zircon builds with
+        // `panic = "abort"`).
+        let raw_status = unsafe {
+            rust_vm_object_for_each(ffi_cb, core::ptr::from_mut(&mut ffi_full_state).cast())
+        };
+        expect_eq!(raw_status, zx_types::ZX_OK);
+        let fi1 = unwrap_some!(ffi_full_state.idx1);
+        let fi2 = unwrap_some!(ffi_full_state.idx2);
+        let fi3 = unwrap_some!(ffi_full_state.idx3);
+        expect_lt!(fi1, fi2);
+        expect_lt!(fi2, fi3);
+
+        let mut ffi_stop_state = FfiForEachState {
+            target1: core::ptr::from_ref(vmo1.vmo()).cast(),
+            target2: core::ptr::from_ref(vmo2.vmo()).cast(),
+            target3: core::ptr::from_ref(vmo3.vmo()).cast(),
+            stop_on_target2: true,
+            step: 0,
+            idx1: None,
+            idx2: None,
+            idx3: None,
+        };
+        // SAFETY: Same preconditions as the full-traversal `rust_vm_object_for_each` call above,
+        // with `ctx` pointing to the live, aligned, exclusively owned local `ffi_stop_state`.
+        let raw_status = unsafe {
+            rust_vm_object_for_each(ffi_cb, core::ptr::from_mut(&mut ffi_stop_state).cast())
+        };
+        expect_eq!(raw_status, Status::STOP.into_raw());
+        expect_lt!(unwrap_some!(ffi_stop_state.idx1), unwrap_some!(ffi_stop_state.idx2));
+        expect_true!(ffi_stop_state.idx3.is_none());
+
+        // Dropping `vmo2` (`VmObjectPhysical`) removes it from the global list while keeping
+        // `vmo1` and `vmo3` ordered.
+        let vmo2_addr = core::ptr::from_ref(vmo2.vmo()).addr();
+        drop(vmo2);
+
+        let mut step = 0usize;
+        let mut idx1 = None;
+        let mut idx3 = None;
+        let mut saw_dropped = false;
+        // SAFETY: Post-`LK_INIT_LEVEL_EARLIEST` blockable thread context with no locks or
+        // `ChainLockTransaction` held; the callback only inspects pointers/flags/`user_id` without
+        // re-entering `ALL_VMOS.lock`, acquiring a strong `RefPtr`, or dropping any
+        // `RefPtr<VmObject>`.
+        let res = unsafe {
+            VmObject::for_each(|vmo| {
+                if core::ptr::from_ref(vmo).addr() == vmo2_addr
+                    && !vmo.is_paged()
+                    && vmo.user_id() == VMO2_TEST_USER_ID
+                {
+                    saw_dropped = true;
+                }
+                if core::ptr::eq(vmo, vmo1.vmo()) {
+                    idx1 = Some(step);
+                } else if core::ptr::eq(vmo, vmo3.vmo()) {
+                    idx3 = Some(step);
+                }
+                step += 1;
+                Ok(())
+            })
+        };
+        expect_ok!(res);
+        expect_false!(saw_dropped);
+        expect_lt!(unwrap_some!(idx1), unwrap_some!(idx3));
+
+        // Explicitly remove and re-add `vmo1` so it moves to the tail (newer than `vmo3`), using
+        // `zr::defer` so `vmo1` is always re-linked before `~VmObjectPaged()` runs.
+        {
+            vmo1.vmo().remove_from_global_list();
+            assert_false!(vmo1.vmo().in_global_list());
+            let _readd = zr::defer(|| {
+                // SAFETY: `assert_false!` above confirmed `vmo1` is not in the global list, no
+                // other thread can add `vmo1` concurrently, `vmo1` is pinned and live on the C++
+                // heap until `~VmObjectPaged()` removes it again, and it is fully initialized with
+                // no unsynchronized mutations.
+                unsafe {
+                    vmo1.vmo().add_to_global_list();
+                }
+            });
+            expect_true!(vmo3.vmo().in_global_list());
+
+            let mut saw1 = false;
+            let mut saw3 = false;
+            // SAFETY: Post-`LK_INIT_LEVEL_EARLIEST` blockable thread context with no locks or
+            // `ChainLockTransaction` held; the callback only compares pointers without re-entering
+            // `ALL_VMOS.lock`, acquiring a strong `RefPtr`, or dropping any `RefPtr<VmObject>`.
+            let res = unsafe {
+                VmObject::for_each(|vmo| {
+                    if core::ptr::eq(vmo, vmo1.vmo()) {
+                        saw1 = true;
+                    } else if core::ptr::eq(vmo, vmo3.vmo()) {
+                        saw3 = true;
+                    }
+                    Ok(())
+                })
+            };
+            expect_ok!(res);
+            expect_false!(saw1);
+            expect_true!(saw3);
+        }
+
+        // After `_readd` runs, `vmo1` is back in the global list after `vmo3`.
+        expect_true!(vmo1.vmo().in_global_list());
+        let mut step = 0usize;
+        let mut idx1 = None;
+        let mut idx3 = None;
+        // SAFETY: Post-`LK_INIT_LEVEL_EARLIEST` blockable thread context with no locks or
+        // `ChainLockTransaction` held; the callback only compares pointers without re-entering
+        // `ALL_VMOS.lock`, acquiring a strong `RefPtr`, or dropping any `RefPtr<VmObject>`.
+        let res = unsafe {
+            VmObject::for_each(|vmo| {
+                if core::ptr::eq(vmo, vmo1.vmo()) {
+                    idx1 = Some(step);
+                } else if core::ptr::eq(vmo, vmo3.vmo()) {
+                    idx3 = Some(step);
+                }
+                step += 1;
+                Ok(())
+            })
+        };
+        expect_ok!(res);
+        expect_lt!(unwrap_some!(idx3), unwrap_some!(idx1));
+
+        // Explicitly drop `vmo3` (`VmObjectPaged`) and verify `~VmObjectPaged()` ->
+        // `DestructorHelper()` -> `RemoveFromGlobalList()` unlinked it in release builds too.
+        let vmo3_addr = core::ptr::from_ref(vmo3.vmo()).addr();
+        drop(vmo3);
+
+        let mut saw1 = false;
+        let mut saw_dropped_paged = false;
+        // SAFETY: Post-`LK_INIT_LEVEL_EARLIEST` blockable thread context with no locks or
+        // `ChainLockTransaction` held; the callback only inspects pointers/flags/`user_id` without
+        // re-entering `ALL_VMOS.lock`, acquiring a strong `RefPtr`, or dropping any
+        // `RefPtr<VmObject>`.
+        let res = unsafe {
+            VmObject::for_each(|vmo| {
+                if core::ptr::from_ref(vmo).addr() == vmo3_addr
+                    && vmo.is_paged()
+                    && vmo.user_id() == VMO3_TEST_USER_ID
+                {
+                    saw_dropped_paged = true;
+                }
+                if core::ptr::eq(vmo, vmo1.vmo()) {
+                    saw1 = true;
+                }
+                Ok(())
+            })
+        };
+        expect_ok!(res);
+        expect_false!(saw_dropped_paged);
+        expect_true!(saw1);
     }
 }

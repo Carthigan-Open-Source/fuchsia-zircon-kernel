@@ -29,7 +29,6 @@ constexpr size_t kVmDeferredDeleteLockAlign = alignof(Lock<CriticalMutex>);
 __BEGIN_CDECLS
 
 FFI_ALWAYS_INLINE void cpp_vm_object_free(VmObject* vmo);
-FFI_ALWAYS_INLINE void cpp_vm_object_add_to_global_list(VmObject* vmo);
 FFI_ALWAYS_INLINE void* cpp_vm_object_child_list_lock();
 FFI_ALWAYS_INLINE bool cpp_vm_object_add_child_locked(VmObject* vmo, VmObject* child);
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_set_name(VmObject* vmo, const char* name, size_t len);

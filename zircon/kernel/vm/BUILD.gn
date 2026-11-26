@@ -660,7 +660,6 @@ kernel_bindgen_crate("vm-object-bindings") {
     "cpp_vm_deferred_deleter_do_deferred_delete",
     "cpp_vm_object_add_child_locked",
     "cpp_vm_object_add_mapping_locked",
-    "cpp_vm_object_add_to_global_list",
     "cpp_vm_object_child_list_lock",
     "cpp_vm_object_copy_name_locked",
     "cpp_vm_object_free",
@@ -698,7 +697,6 @@ kernel_bindgen_crate("vm-object-bindings") {
     "zx_status_t",
     "VmObject_AttributionCounts",
     "VmObject_ChildObserverLock",
-    "VmObject_GlobalList",
     "VmObject_MappingKey",
     "VmObject_MappingTree",
   ]

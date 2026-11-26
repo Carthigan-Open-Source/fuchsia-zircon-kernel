@@ -42,8 +42,7 @@ struct VmObjectNameStorage {
 // LINT.IfChange(VmObjectLayout)
 struct VmObjectLayout {
   using ChildListNode = fbl::TaggedDoublyLinkedListable<VmObject*, internal::ChildListTag>;
-  using GlobalListNode = fbl::TaggedDoublyLinkedListable<VmObject*, internal::GlobalListTag>;
-  using ContainableBases = fbl::ContainableBaseClasses<ChildListNode, GlobalListNode>;
+  using ContainableBases = fbl::ContainableBaseClasses<ChildListNode>;
   using RefCountedBase = fbl::RefCountedUpgradeable<VmObject>;
 
   static constexpr size_t kSize = sizeof(VmObject);
@@ -52,21 +51,16 @@ struct VmObjectLayout {
   // Base class subobjects cannot be named directly by offsetof, except via public members such as
   // ContainableBases::contained_nodes_. Pinning contained_nodes_ to offset 0, asserting that
   // Recyclable<VmObject> is empty (EBO), and requiring kCanaryOffset == kContainableBasesSize +
-  // kRefCountedSize forces ContainableBases into [0, kContainableBasesSize) and RefCountedBase
-  // into [kContainableBasesSize, kCanaryOffset). Within ContainableBases, ChildListNode and
-  // GlobalListNode live inside a std::tuple whose element order is standard-library-defined
-  // (declaration order in libc++; Rust does not access either node directly yet, and any future
-  // Rust access must explicitly verify their relative offsets).
+  // kRefCountedSize forces ContainableBases (which holds only ChildListNode) into
+  // [0, kContainableBasesSize) and RefCountedBase into [kContainableBasesSize, kCanaryOffset).
   static constexpr size_t kChildListNodeSize = sizeof(ChildListNode);
   static constexpr size_t kChildListNodeAlign = alignof(ChildListNode);
-  static constexpr size_t kGlobalListNodeSize = sizeof(GlobalListNode);
-  static constexpr size_t kGlobalListNodeAlign = alignof(GlobalListNode);
   static constexpr size_t kContainableBasesSize = sizeof(ContainableBases);
   static constexpr size_t kRefCountedSize = sizeof(RefCountedBase);
   static constexpr size_t kRefCountedAlign = alignof(RefCountedBase);
   static_assert(ktl::is_empty_v<fbl::Recyclable<VmObject>>);
   static_assert(offsetof(VmObject, contained_nodes_) == 0);
-  static_assert(kContainableBasesSize == kChildListNodeSize + kGlobalListNodeSize);
+  static_assert(kContainableBasesSize == kChildListNodeSize);
   static_assert(kRefCountedSize == sizeof(int32_t));
   static_assert(kRefCountedAlign == alignof(int32_t));
 
@@ -83,6 +77,7 @@ struct VmObjectLayout {
   static constexpr size_t kNameOffset = offsetof(VmObject, name_);
   static constexpr size_t kChildObserverOffset = offsetof(VmObject, child_observer_);
   static constexpr size_t kDeferredDeleterOffset = offsetof(VmObject, deferred_deleter_);
+  static constexpr size_t kGlobalListNodeOffset = offsetof(VmObject, global_list_node_);
 
   // Member sizes and alignments checked against the Rust VmObject fields.
   static constexpr size_t kCanarySize = sizeof(VmObject::canary_);
@@ -107,6 +102,8 @@ struct VmObjectLayout {
   static constexpr size_t kChildObserverAlign = alignof(decltype(VmObject::child_observer_));
   static constexpr size_t kDeferredDeleterSize = sizeof(VmObject::deferred_deleter_);
   static constexpr size_t kDeferredDeleterAlign = alignof(decltype(VmObject::deferred_deleter_));
+  static constexpr size_t kGlobalListNodeSize = sizeof(VmObject::global_list_node_);
+  static constexpr size_t kGlobalListNodeAlign = alignof(decltype(VmObject::global_list_node_));
 
   static_assert(sizeof(VmObjectNameStorage) == kNameSize);
   static_assert(alignof(VmObjectNameStorage) == kNameAlign);

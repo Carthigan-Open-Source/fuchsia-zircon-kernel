@@ -29,7 +29,12 @@
 
 #define LOCAL_TRACE VM_GLOBAL_TRACE(0)
 
-VmObject::GlobalList VmObject::all_vmos_ = {};
+extern "C" {
+void rust_vm_object_global_list_node_init(VmObject* vmo);
+void rust_vm_object_global_list_node_destroy(VmObject* vmo);
+void rust_vm_object_add_to_global_list(VmObject* vmo);
+void rust_vm_object_remove_from_global_list(VmObject* vmo);
+}
 
 fbl::SinglyLinkedListCustomTraits<fbl::RefPtr<VmObject>, VmDeferredDeleter::ListTraits>
     VmDeferredDeleter::delete_list_;
@@ -61,16 +66,20 @@ void VmDeferredDeleter::DoDeferredDelete(fbl::RefPtr<VmObject> vmo) {
   }
 }
 
-VmObject::VmObject(uint32_t options) : options_(options) { LTRACEF("%p\n", this); }
+VmObject::VmObject(uint32_t options) : options_(options) {
+  LTRACEF("%p\n", this);
+  rust_vm_object_global_list_node_init(this);
+}
 
 VmObject::~VmObject() {
   canary_.Assert();
   LTRACEF("%p\n", this);
 
-  DEBUG_ASSERT(!InGlobalList());
-
   DEBUG_ASSERT(mapping_list_.is_empty());
   DEBUG_ASSERT(children_list_.is_empty());
+  // Asserts `!in_container()` via `DoublyLinkedListNode::drop` without re-acquiring
+  // `AllVmosList::lock`.
+  rust_vm_object_global_list_node_destroy(this);
 }
 
 void VmObject::fbl_recycle() {
@@ -147,16 +156,9 @@ VmObject::ChildType VmObject::child_type() const {
   return VmObjectPhysical::FromVmObject(this)->child_type();
 }
 
-void VmObject::AddToGlobalList() {
-  Guard<CriticalMutex> guard{AllVmosLock::Get()};
-  all_vmos_.push_back(this);
-}
+void VmObject::AddToGlobalList() { rust_vm_object_add_to_global_list(this); }
 
-void VmObject::RemoveFromGlobalList() {
-  Guard<CriticalMutex> guard{AllVmosLock::Get()};
-  DEBUG_ASSERT(InGlobalList());
-  all_vmos_.erase(*this);
-}
+void VmObject::RemoveFromGlobalList() { rust_vm_object_remove_from_global_list(this); }
 
 void VmObject::get_name(char* out_name, size_t len) const {
   canary_.Assert();

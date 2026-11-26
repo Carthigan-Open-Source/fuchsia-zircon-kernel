@@ -68,9 +68,7 @@ VmObjectPaged::~VmObjectPaged() {
   LTRACEF("%p\n", this);
 
   // VmObjectPaged initialize must always complete and is not allowed to fail, as such it should
-  // always end up in the global list.
-  DEBUG_ASSERT(InGlobalList());
-
+  // always end up in the global list (asserted by RemoveFromGlobalList() in DestructorHelper()).
   DestructorHelper();
 }
 

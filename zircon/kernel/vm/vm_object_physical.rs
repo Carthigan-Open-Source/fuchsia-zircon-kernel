@@ -103,23 +103,24 @@ zr::static_assert!(
 //   `vmo.ref_count()`, whose `RefCounted::release` performs a `Release` atomic decrement paired
 //   with an `Acquire` fence on the last reference so all prior accesses on other threads
 //   happen-before `VmObjectPhysical::recycle`. `recycle` calls `cpp_vm_object_physical_free`
-//   (`delete vmo`), which unlinks under `AllVmosLock` and `ChildListLock`, transfers any `parent`
-//   to `VmDeferredDeleter::DoDeferredDelete`, runs `rust_vm_object_physical_destroy` and
-//   `~VmObject()`, and frees the C++ kernel heap allocation, all of which are valid on any kernel
-//   thread in thread context.
+//   (`delete vmo`), which unlinks under `ALL_VMOS.lock` (`VmObjectAllVmosLockClass`) and
+//   `ChildListLock`, transfers any `parent` to `VmDeferredDeleter::DoDeferredDelete`, runs
+//   `rust_vm_object_physical_destroy` and `~VmObject()`, and frees the C++ kernel heap allocation,
+//   all of which are valid on any kernel thread in thread context.
 unsafe impl Send for VmObjectPhysical {}
 
 // SAFETY: Sharing `&VmObjectPhysical` concurrently across multiple kernel threads cannot cause data
 // races or unsynchronized interior mutation:
 // - `vmo`: `canary`, `options`, and struct padding are immutable while live; `ref_count`
-//   (`fbl::RefCounted`) and `user_id` (`RelaxedAtomicU64`) use atomic operations; and every
-//   remaining field mutated while live (`cache_policy`, `mapping_list_root`, `mapping_list_len`,
-//   and `name` under this VMO's `lock`; `child_list_node`, `children_list_head`, and
-//   `children_list_len` under the singleton `VmObject::ChildListLock`; `global_list_node` under the
-//   singleton `VmObject::AllVmosLock`; `child_observer` under the singleton
-//   `VmObject::ChildObserverLock`; and `deferred_deleter` under the singleton
-//   `DEFERRED_DELETE_LOCK`) lives inside `KCell` (`UnsafeCell`) and is accessed only while holding
-//   its respective mutex.
+//   (`fbl::RefCounted`) and `user_id` (`RelaxedAtomicU64`) use atomic operations;
+//   `global_list_node` is a private `DoublyLinkedListNode` (internal `UnsafeCell`s, private
+//   `GlobalListTag`) accessed only under the singleton `ALL_VMOS.lock`
+//   (`VmObjectAllVmosLockClass`); and every remaining field mutated while live (`cache_policy`,
+//   `mapping_list_root`, `mapping_list_len`, and `name` under this VMO's `lock`;
+//   `child_list_node`, `children_list_head`, and `children_list_len` under the singleton
+//   `VmObject::ChildListLock`; `child_observer` under the singleton `VmObject::ChildObserverLock`;
+//   and `deferred_deleter` under the singleton `DEFERRED_DELETE_LOCK`) lives inside `KCell`
+//   (`UnsafeCell`) and is accessed only while holding its respective mutex.
 // - `lock`: `KMutex<VmObjectPhysicalLockClass, TrackedCriticalMutex>` is `Sync`
 //   (`TrackedCriticalMutex: Sync`), internally synchronizing concurrent lock acquisitions across
 //   Rust and C++.
@@ -242,7 +243,8 @@ impl VmObjectPhysical {
         unsafe {
             Self::init_cache_policy(&mut vmo, ARCH_MMU_FLAG_UNCACHED);
         }
-        // SAFETY: `vmo` is fully initialized, not yet in the global VMO list (`!InGlobalList()`),
+        // SAFETY: `vmo` is fully initialized with no subsequent unsynchronized mutations, is not
+        // yet in the global VMO list with no concurrent addition (unpublished local allocation),
         // and remains pinned and live on the C++ heap until `~VmObjectPhysical()` removes it via
         // `RemoveFromGlobalList()`.
         unsafe {
@@ -596,9 +598,10 @@ impl VmObjectInterface for VmObjectPhysical {
             }
         }
 
-        // SAFETY: `vmo` is fully initialized, not yet in the global VMO list (`!InGlobalList()`),
-        // and remains pinned and live on the C++ heap until `~VmObjectPhysical()` removes it via
-        // `RemoveFromGlobalList()`.
+        // SAFETY: `vmo` is fully initialized with no subsequent unsynchronized mutations, is not
+        // yet in the global VMO list with no concurrent addition (only this constructor calls
+        // `add_to_global_list` on `vmo`), and remains pinned and live on the C++ heap until
+        // `~VmObjectPhysical()` removes it via `RemoveFromGlobalList()`.
         unsafe {
             vmo.vmo.add_to_global_list();
         }
