@@ -499,22 +499,21 @@ impl DeviceAspace {
             unsafe {
                 if self.tt_helper.current_page_entry_valid() {
                     self.tt_helper.assign_page_entry(0);
-                    let advance_res = self.tt_helper.advance(
-                        self.aspace_start,
-                        self.aspace_len,
-                        &self.avail_regions,
-                        &mut self.page_cache,
-                    );
-                    // Advance during an unmap can never fail.
-                    //
-                    // With one exception which cannot be reached: after the very last page of the
-                    // address space, there is nowhere to advance to (the level 0 index wraps), and
-                    // `advance` reports that. It is called after every entry including the last of
-                    // the mapping, so a mapping which ended exactly at the top of the 48-bit space
-                    // would trip this (debug builds only; nothing depends on the result). The
-                    // allocator would have to hand out the final page of `[2 MiB, 2^48)` for that.
-                    debug_assert_eq!(advance_res, Ok(()));
                     addr += PAGE_SIZE;
+                    // Move on to the next page of the mapping, if there is one. We never advance
+                    // past our own mapping (nor does `map`): the tables this mapping used are
+                    // flushed and reclaimed by `finish_operation` below, and there is nothing to
+                    // step to after a mapping which ends at the very top of the address space.
+                    if addr < last {
+                        let advance_res = self.tt_helper.advance(
+                            self.aspace_start,
+                            self.aspace_len,
+                            &self.avail_regions,
+                            &mut self.page_cache,
+                        );
+                        // Advance during an unmap can never fail.
+                        debug_assert_eq!(advance_res, Ok(()));
+                    }
                 } else {
                     break;
                 }

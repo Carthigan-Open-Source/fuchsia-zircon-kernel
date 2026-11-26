@@ -1312,6 +1312,27 @@ pub fn test_device_aspace_map_at_specific_location() -> bool {
     // Unmap and revalidate the page tables once again.
     aspace.unmap(alloc, &mut inval);
     check!(verify_allocated_regions(&aspace, &[]));
+
+    // The last pages of the address space: the mapping ends where the address space does, and
+    // there is nothing after it to step to, on the way in or on the way out.
+    let top_vaddr: u64 = aspace_end - 4 * PAGE_SIZE;
+    let Ok(alloc) = aspace.map(&vmo, perms, &mut inval, Some(top_vaddr)) else {
+        return false;
+    };
+    check_eq!(alloc.base(), top_vaddr);
+    let expected =
+        [ExpectedRegion { vaddr: top_vaddr, paddr: segments[0].0, len: segments[0].1, perms }];
+    check!(verify_allocated_regions(&aspace, &expected));
+    aspace.unmap(alloc, &mut inval);
+    check!(verify_allocated_regions(&aspace, &[]));
+    // And again, to see that the tables it used were given back and can be had again.
+    let Ok(alloc) = aspace.map(&vmo, perms, &mut inval, Some(top_vaddr)) else {
+        return false;
+    };
+    check!(verify_allocated_regions(&aspace, &expected));
+    aspace.unmap(alloc, &mut inval);
+    check!(verify_allocated_regions(&aspace, &[]));
+
     aspace.free_translation_tables(&mut inval);
     true
 }
