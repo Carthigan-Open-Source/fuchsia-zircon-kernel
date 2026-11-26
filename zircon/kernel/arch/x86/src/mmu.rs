@@ -2104,12 +2104,6 @@ impl X86ArchVmAspace {
         if self.initialized.load(Ordering::Relaxed) { self.pt.phys() } else { PAddr(0) }
     }
 
-    /// Returns the physical address of the root translation table.
-    #[inline]
-    pub(super) fn pt_phys(&self) -> PAddr {
-        self.pt.phys()
-    }
-
     /// Switches the active user address space hardware context on the current CPU.
     ///
     /// # Safety
@@ -2137,7 +2131,7 @@ impl X86ArchVmAspace {
             // Switching to another user aspace.
             aspace.canary.assert();
 
-            let phys = aspace.pt_phys();
+            let phys = aspace.pt.phys();
             ltracef_level!(3, "switching to aspace {:p}, pt {:#X}\n", aspace, phys.0);
 
             if let Some(old_aspace) = old_aspace {
@@ -2479,5 +2473,381 @@ pub(super) unsafe fn percpu_init() {
         let mut efer_msr = read_msr(X86_MSR_IA32_EFER);
         efer_msr |= X86_EFER_NXE;
         write_msr(X86_MSR_IA32_EFER, efer_msr);
+    }
+}
+
+#[cfg(ktest)]
+/// x86 mmu tests
+#[unittest::suite(name = "x86_mmu")]
+mod tests {
+    use kprint::kformat;
+    use pin_init::stack_pin_init;
+    use unittest::{
+        assert_ok, expect_eq, expect_err, expect_false, expect_ok, expect_true, unwrap_ok,
+    };
+
+    use super::super::USER_ASPACE_BASE;
+    use crate::kernel::bits::bits_shift;
+    use crate::top::handoff::{physmap_base, physmap_size};
+    use crate::vm::arch_vm_aspace::ARCH_UNMAP_OPTION_ENLARGE;
+    use crate::vm::pmm;
+    use crate::vm::vm_aspace::VmAspace;
+
+    /// One gibibyte in bytes.
+    const GB: usize = 1024 * 1024 * 1024;
+    /// Bit shift of the PML4 page table level.
+    const PML4_SHIFT: usize = aspace_bindings::kX86Pml4Shift;
+    /// Physical frame mask for 4 KiB pages and non-terminal page table entries.
+    const X86_PG_FRAME: u64 = aspace_bindings::kX86PgFrame;
+
+    /// # Safety
+    ///
+    /// `pml4` must point to a valid `NO_OF_PT_ENTRIES`-entry PML4 page table in the physmap.
+    /// Every present non-leaf entry along the walk for `va` must be non-large
+    /// (`X86_MMU_PG_PS == 0`) and point to a valid `NO_OF_PT_ENTRIES`-entry page table in the
+    /// physmap, and all visited page tables must remain live for the duration of the walk.
+    unsafe fn check_virtual_address_mapped(pml4: *const AtomicU64, va: usize) -> bool {
+        const PAGE_TABLE_LEVELS: usize = 4;
+
+        // Virtual Address is split at [47:39], [38:30], [29:21], [20:12]
+        let va64 = va as u64;
+        let offsets: [usize; PAGE_TABLE_LEVELS] = [
+            bits_shift(va64, 47, 39) as usize,
+            bits_shift(va64, 38, 30) as usize,
+            bits_shift(va64, 29, 21) as usize,
+            bits_shift(va64, 20, 12) as usize,
+        ];
+        let mut current_level = pml4;
+        for (i, &index) in offsets.iter().enumerate() {
+            // SAFETY: Caller guarantees `current_level` points to a valid `NO_OF_PT_ENTRIES`-entry
+            // page table in the physmap, and `index < NO_OF_PT_ENTRIES` (9-bit slice). Acquire
+            // synchronizes-with Release child page-table publication (and lowers to a plain `mov`
+            // on x86-64).
+            let pte = unsafe { (*current_level.add(index)).load(Ordering::Acquire) };
+            if (pte & X86_MMU_PG_P) == 0 {
+                return false;
+            }
+
+            if i + 1 < PAGE_TABLE_LEVELS {
+                current_level = paddr_to_physmap_ptr(PAddr((pte & X86_PG_FRAME) as usize));
+            }
+        }
+        true
+    }
+
+    /// user-aspace page table tests
+    #[test]
+    fn user_aspace_page_table_tests() {
+        const PT_PER_PAGE_TABLE: usize = page::SIZE / size_of::<u64>();
+        const USER_PT_PER_PAGE_TABLE: usize = PT_PER_PAGE_TABLE / 2;
+        {
+            const TEST_ASPACE_SIZE: usize = 4 * 1024 * 1024 * 1024;
+            const TEST_VIRTUAL_ADDRESS: usize = TEST_ASPACE_SIZE - page::SIZE;
+            // Basic test - make an aspace, map something, query it, check page tables, unmap
+            // SAFETY: `[0, TEST_ASPACE_SIZE)` is a valid non-empty (`size > 0`), non-overflowing,
+            // non-aliased canonical lower-half user range for `mmu_flags == 0`, and `test_paf` is
+            // `None`.
+            let aspace_init =
+                unsafe { X86ArchVmAspace::new_init(VAddr(0), TEST_ASPACE_SIZE, 0, None) };
+            stack_pin_init!(let aspace = aspace_init);
+            let mut destroy_aspace = zr::defer(|| {
+                // SAFETY: `aspace` is a local, standalone, inactive aspace with no concurrent
+                // operations and no unified aspaces referencing it; early exit only happens before
+                // `map` (if `init` or `pmm::alloc_page` fails), so no mappings remain.
+                let _ = unsafe { aspace.destroy() };
+            });
+            // SAFETY: `aspace` is a freshly constructed, pinned, non-kernel (`flags == 0`) user
+            // aspace with non-empty canonical range `[0, TEST_ASPACE_SIZE)`, initialized once with
+            // no concurrent accesses after `early_init`, and kept pinned/live until after
+            // `aspace.destroy()` completes (directly or via `destroy_aspace`).
+            assert_ok!(unsafe { aspace.init() });
+            let pml4: *const AtomicU64 = paddr_to_physmap_ptr(aspace.arch_table_phys());
+            // Expect no user mode mappings in an empty address space.
+            for i in 0..USER_PT_PER_PAGE_TABLE {
+                // SAFETY: `aspace` was initialized above so `pml4` points to a valid
+                // `NO_OF_PT_ENTRIES`-entry PML4 page table in the physmap, and
+                // `i < USER_PT_PER_PAGE_TABLE < NO_OF_PT_ENTRIES`. Relaxed suffices: `aspace` is
+                // local and inactive, and atomic load avoids data races on page table memory.
+                let entry = unsafe { (*pml4.add(i)).load(Ordering::Relaxed) };
+                expect_eq!(0u64, entry);
+            }
+
+            let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+            // SAFETY: `aspace` is initialized, non-unified, and local/inactive in the booted
+            // kernel (CPL 0 after MMU init); `pa` is a valid PMM-allocated physical page owned by
+            // this test; `1 * page::SIZE` does not overflow; and
+            // `[TEST_VIRTUAL_ADDRESS, TEST_ASPACE_SIZE)` lies within `aspace`'s owned non-aliased
+            // canonical range `[0, TEST_ASPACE_SIZE)`.
+            expect_ok!(unsafe {
+                aspace.map(
+                    VAddr(TEST_VIRTUAL_ADDRESS),
+                    &[pa],
+                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                    ExistingEntryAction::Error,
+                )
+            });
+            // Directly examine page tables to ensure there's a mapping.
+            // SAFETY: `pml4` is the live root PML4 table in the physmap of the local, inactive
+            // `aspace`; only a single 4 KiB page was mapped above, so every present non-leaf entry
+            // along the walk for `TEST_VIRTUAL_ADDRESS` is non-large (`X86_MMU_PG_PS == 0`) and
+            // points to a live physmap-backed page table for the duration of the walk.
+            expect_true!(unsafe { check_virtual_address_mapped(pml4, TEST_VIRTUAL_ADDRESS) });
+
+            // Use `query()` interface to find a mapping.
+            let mut retrieved_pa = MaybeUninit::<PAddr>::uninit();
+            let mut mmu_flags = MaybeUninit::<ArchMmuFlags>::uninit();
+            let query_res = aspace.query(
+                VAddr(TEST_VIRTUAL_ADDRESS),
+                Some(&mut retrieved_pa),
+                Some(&mut mmu_flags),
+            );
+            expect_ok!(query_res);
+            if query_res.is_ok() {
+                // SAFETY: `query` returned `Ok(())`, initializing `retrieved_pa`.
+                let retrieved_pa = unsafe { retrieved_pa.assume_init() };
+                expect_eq!(pa.0, retrieved_pa.0);
+            }
+
+            // SAFETY: `aspace` is initialized, non-unified, and local/inactive in the booted
+            // kernel (CPL 0 after MMU init); `1 * page::SIZE` does not overflow;
+            // `[TEST_VIRTUAL_ADDRESS, TEST_ASPACE_SIZE)` lies within `aspace`'s owned non-aliased
+            // canonical range `[0, TEST_ASPACE_SIZE)`; and `ARCH_UNMAP_OPTION_ENLARGE` does not
+            // set `ARCH_UNMAP_OPTION_HARVEST`.
+            expect_ok!(unsafe {
+                aspace.unmap(VAddr(TEST_VIRTUAL_ADDRESS), 1, ARCH_UNMAP_OPTION_ENLARGE)
+            });
+            // SAFETY: `pml4` is the live root PML4 table in the physmap of the local, inactive
+            // `aspace`; all user mappings were unmapped above so the walk terminates at the empty
+            // PML4 entry while `pml4` remains live.
+            expect_false!(unsafe { check_virtual_address_mapped(pml4, TEST_VIRTUAL_ADDRESS) });
+            // Expect no user mode mappings after the user mapping was removed.
+            for i in 0..USER_PT_PER_PAGE_TABLE {
+                // SAFETY: `pml4` points to a valid `NO_OF_PT_ENTRIES`-entry PML4 page table in the
+                // physmap, and `i < USER_PT_PER_PAGE_TABLE < NO_OF_PT_ENTRIES`. Relaxed suffices:
+                // `aspace` is local and inactive, and atomic load avoids data races on page table
+                // memory.
+                let entry = unsafe { (*pml4.add(i)).load(Ordering::Relaxed) };
+                expect_eq!(0u64, entry);
+            }
+            // SAFETY: `vm_page` was freshly allocated by `pmm::alloc_page` (non-loaned, not in any
+            // page queue), exclusively owned by this test, unmapped above, and freed once here.
+            unsafe { pmm::free_page(vm_page) };
+
+            destroy_aspace.cancel();
+            // SAFETY: `aspace` is a local, standalone, inactive aspace with no concurrent
+            // operations, no unified aspaces referencing it, and all mappings unmapped above.
+            expect_ok!(unsafe { aspace.destroy() });
+        }
+    }
+
+    /// Returns `(ok, pte, step)` where `ok` is true if there was a valid translation or if the
+    /// page was not present and the translation path had a safe `phys_addr`.
+    ///
+    /// Returns the terminal page table entry in `pte` and amount to increment address to get the
+    /// next page table entry in `step`.
+    ///
+    /// # Safety
+    ///
+    /// `pml4` must point to a valid `NO_OF_PT_ENTRIES`-entry PML4 page table in the physmap.
+    /// Every present non-large (`X86_MMU_PG_PS == 0`) non-leaf entry along the walk for `va` must
+    /// point to a valid `NO_OF_PT_ENTRIES`-entry page table in the physmap, and all visited page
+    /// tables must remain live for the duration of the walk.
+    unsafe fn check_virtual_address_l1tf_invariant(
+        pml4: *const AtomicU64,
+        va: usize,
+    ) -> (bool, u64, usize) {
+        const PAGE_TABLE_LEVELS: usize = 4;
+
+        // Virtual Address is split at [47:39], [38:30], [29:21], [20:12]
+        let va64 = va as u64;
+        let offsets: [usize; PAGE_TABLE_LEVELS] = [
+            bits_shift(va64, 47, 39) as usize,
+            bits_shift(va64, 38, 30) as usize,
+            bits_shift(va64, 29, 21) as usize,
+            bits_shift(va64, 20, 12) as usize,
+        ];
+        let mut current_level = pml4;
+        let mut next_step: usize = 512 * GB;
+        let mut last_pte: u64 = 0;
+        let mut last_step: usize = 0;
+        // Walk the page tables down for address `va` until we hit a leaf PTE or a not-present PTE.
+        for (i, &index) in offsets.iter().enumerate() {
+            // SAFETY: Caller guarantees `current_level` points to a valid `NO_OF_PT_ENTRIES`-entry
+            // page table in the physmap, and `index < NO_OF_PT_ENTRIES` (9-bit slice). Acquire
+            // synchronizes-with Release child page-table publication (and lowers to a plain `mov`
+            // on x86-64).
+            let pte = unsafe { (*current_level.add(index)).load(Ordering::Acquire) };
+
+            last_pte = pte;
+            last_step = next_step;
+            // L1TF Invariant: If P == 0, then the address must be zero or some safe address.
+            if (pte & X86_MMU_PG_P) == 0 {
+                return ((pte & X86_PG_FRAME) == 0, last_pte, last_step);
+            }
+            if i == 0 {
+                debug_assert!((pte & X86_MMU_PG_PS) == 0); // No 512 GB pages.
+            }
+            // On finding a large page, terminate the walk early.
+            if (pte & X86_MMU_PG_PS) != 0 {
+                return (true, last_pte, last_step);
+            }
+
+            if i + 1 < PAGE_TABLE_LEVELS {
+                current_level = paddr_to_physmap_ptr(PAddr((pte & X86_PG_FRAME) as usize));
+                next_step >>= ADDR_OFFSET; // next_step steps by the address space under this PTE
+            }
+        }
+        (true, last_pte, last_step)
+    }
+
+    /// l1tf test
+    #[test]
+    fn l1tf_test() {
+        // Mitigating L1TF requires that no PTE with the present bit set to false points to a page
+        // frame. Check the page tables for the kernel physmap and for the bottom 512 GB of the
+        // user address space of the current address space.
+        //
+        // A complete check would check every valid address of every address space, which could
+        // take too long to be included in a kernel unit test; based on examination of code and
+        // this unit test, we have some confidence the kernel is not breaking this invariant.
+        const USER_MEMORY_TO_CHECK: usize = 512 * GB;
+
+        // Check all page tables for the physmap, to make sure there are no page table entries with
+        // a valid address but the present bit not set.
+        let pml4: *const AtomicU64 =
+            paddr_to_physmap_ptr(VmAspace::kernel_aspace().arch_aspace().arch_table_phys());
+        let mut addr = physmap_base();
+        let physmap_end = addr + physmap_size();
+        while addr < physmap_end {
+            // SAFETY: `pml4` is the live kernel PML4 table in the physmap; every present non-large
+            // non-leaf entry along the physmap walk points to a valid `NO_OF_PT_ENTRIES`-entry
+            // kernel page table in the physmap that remains live for the kernel's lifetime.
+            let (ok, pte, step) = unsafe { check_virtual_address_l1tf_invariant(pml4, addr) };
+            debug_assert!(step > 0);
+            if !ok {
+                let mut error_address = [0u8; 64];
+                let msg =
+                    core::str::from_utf8(kformat!(&mut error_address, "{addr:#x} pte={pte:x}"))
+                        .unwrap_or("");
+                expect_true!(ok, msg);
+            }
+            addr += step;
+        }
+
+        // Check `USER_MEMORY_TO_CHECK` addresses, to make sure there are no page tables with a
+        // valid address but with the present bit not set.
+        let mut addr = USER_ASPACE_BASE;
+        let user_end = USER_ASPACE_BASE + USER_MEMORY_TO_CHECK;
+        while addr < user_end {
+            // SAFETY: `pml4` is the live kernel PML4 table in the physmap; `early_init` clears the
+            // boot identity map (`PML4[0]`) and `kernel_aspace` has no lower-half mappings (nor
+            // dynamically freed page tables), so no non-leaf entries are present in this range and
+            // `pml4` remains live for the kernel's lifetime.
+            let (ok, pte, step) = unsafe { check_virtual_address_l1tf_invariant(pml4, addr) };
+            if !ok {
+                let mut error_address = [0u8; 64];
+                let msg =
+                    core::str::from_utf8(kformat!(&mut error_address, "{addr:#x} pte={pte:x}"))
+                        .unwrap_or("");
+                expect_true!(ok, msg);
+            }
+            addr += step;
+        }
+    }
+
+    /// Ensure the physmap is marked no-execute.
+    #[test]
+    fn physmap_nx() {
+        let kernel_arch_aspace = VmAspace::kernel_aspace().arch_aspace();
+        let base = physmap_base();
+        let end = base + physmap_size();
+        for addr in (base..end).step_by(page::SIZE) {
+            let res = kernel_arch_aspace.query(addr);
+            if let Ok((_paddr, mmu_flags)) = res {
+                expect_eq!(0, mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE);
+            } else {
+                expect_err!(res, Status::NOT_FOUND);
+            }
+        }
+    }
+
+    // TODO(https://fxbug.dev/42083004): Move this to the arch-agnostic tests in
+    // zircon/kernel/tests/mmu_tests.rs once unified aspaces are supported on all architectures.
+    /// Ensure that `destroy` works on unified aspaces without triggering lockdep.
+    #[test]
+    fn destroy_unified() {
+        // Create a shared and restricted aspace that do not share a PML4 entry.
+        const TEST_ASPACE_SIZE: usize = 4 * page::SIZE;
+        const TEST_SHARED_ASPACE_BASE: usize = 1usize << PML4_SHIFT;
+        // SAFETY: `[0, TEST_ASPACE_SIZE)` is a valid non-empty (`size > 0`), non-overflowing,
+        // non-aliased canonical lower-half user range for `mmu_flags == 0`, and `test_paf` is
+        // `None`.
+        let restricted_init =
+            unsafe { X86ArchVmAspace::new_init(VAddr(0), TEST_ASPACE_SIZE, 0, None) };
+        stack_pin_init!(let restricted = restricted_init);
+        let mut destroy_restricted = zr::defer(|| {
+            // SAFETY: `restricted` is local, inactive, empty, has no concurrent operations, and
+            // any unified aspace referencing it is destroyed first by LIFO drop order.
+            let _ = unsafe { restricted.destroy() };
+        });
+        // SAFETY: `restricted` is a freshly constructed, pinned user aspace (`flags == 0`) with
+        // non-empty canonical range `[0, TEST_ASPACE_SIZE)`, initialized once with no concurrent
+        // accesses after `early_init`, and kept pinned/live until after `restricted.destroy()`
+        // completes (directly or via `destroy_restricted`).
+        assert_ok!(unsafe { restricted.init_restricted() });
+        // SAFETY: `[TEST_SHARED_ASPACE_BASE, TEST_SHARED_ASPACE_BASE + TEST_ASPACE_SIZE)` is a
+        // valid non-empty (`size > 0`), non-overflowing, non-aliased canonical lower-half user
+        // range (PML4 index 1) for `mmu_flags == 0`, and `test_paf` is `None`.
+        let shared_init = unsafe {
+            X86ArchVmAspace::new_init(VAddr(TEST_SHARED_ASPACE_BASE), TEST_ASPACE_SIZE, 0, None)
+        };
+        stack_pin_init!(let shared = shared_init);
+        let mut destroy_shared = zr::defer(|| {
+            // SAFETY: `shared` is local, inactive, empty, has no concurrent operations, any
+            // unified aspace referencing it is destroyed first by LIFO drop order, and its
+            // immutable `(base, size)` matches what `init_shared` used.
+            let _ = unsafe { shared.destroy() };
+        });
+        // SAFETY: `shared` is a freshly constructed, pinned user aspace (`flags == 0`) with
+        // non-empty canonical range `[TEST_SHARED_ASPACE_BASE, TEST_SHARED_ASPACE_BASE +
+        // TEST_ASPACE_SIZE)`, initialized once with no concurrent accesses after `early_init`, and
+        // kept pinned/live until after `shared.destroy()` completes (directly or via
+        // `destroy_shared`).
+        assert_ok!(unsafe { shared.init_shared() });
+
+        // Create a unified aspace consisting of the above aspaces.
+        // SAFETY: `[0, TEST_ASPACE_SIZE)` is a valid non-empty (`size > 0`), non-overflowing,
+        // non-aliased canonical lower-half user range for `mmu_flags == 0`, and `test_paf` is
+        // `None`.
+        let unified_init =
+            unsafe { X86ArchVmAspace::new_init(VAddr(0), TEST_ASPACE_SIZE, 0, None) };
+        stack_pin_init!(let unified = unified_init);
+        let mut destroy_unified = zr::defer(|| {
+            // SAFETY: `unified` is local, inactive, and has no concurrent operations; no unified
+            // aspace references it, and `shared`/`restricted` remain live until after this defer
+            // runs in LIFO drop order.
+            let _ = unsafe { unified.destroy() };
+        });
+        // SAFETY: `unified` is a freshly constructed, pinned user aspace (`flags == 0`)
+        // initialized once with no concurrent accesses after `early_init`; `shared` and
+        // `restricted` were initialized via `init_shared`/`init_restricted` with non-zero sizes
+        // and disjoint PML4 ranges (`restricted` in PML4[0] < `shared` in PML4[1]); `restricted`
+        // is empty and not attached to any other unified aspace; and all three remain pinned/live
+        // until `unified.destroy()` completes before `restricted`/`shared` are destroyed.
+        assert_ok!(unsafe { unified.init_unified(&shared, &restricted) });
+
+        // Destroy all 3 and make sure it succeeds.
+        destroy_unified.cancel();
+        // SAFETY: `unified` is local, inactive, and has no concurrent operations, and its
+        // constituent `shared` and `restricted` aspaces are still live.
+        expect_ok!(unsafe { unified.destroy() });
+        destroy_restricted.cancel();
+        // SAFETY: `restricted` is local, inactive, empty, has no concurrent operations, and
+        // `unified` was destroyed above.
+        expect_ok!(unsafe { restricted.destroy() });
+        destroy_shared.cancel();
+        // SAFETY: `shared` is local, inactive, empty, has no concurrent operations, `unified` was
+        // destroyed above, and its immutable `(base, size)` matches what `init_shared` used.
+        expect_ok!(unsafe { shared.destroy() });
     }
 }

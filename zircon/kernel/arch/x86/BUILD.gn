@@ -162,11 +162,7 @@ config("kernel") {
   # TODO(digit): Once the dependencies below have been migrated to the Fuchsia
   # build, only use configs to add the include paths.
   include_dirs += [
-    # <arch/x86/mmu.h> has #include <arch/x86/page_tables/constants.h>.
-    "page_tables/include",
-
-    # <arch/x86/page_tables/constants.h> has #include
-    # <page_tables/x86/constants.h>.
+    # <arch/x86/mmu.h> has #include <page_tables/x86/constants.h>.
     "//zircon/system/ulib/page_tables/include",
 
     # <arch/x86/idle_states.h> has #include <kernel/ffi.h> -> <ktl/byte.h>.
@@ -227,6 +223,9 @@ library_headers("headers") {
 
     # <arch/aspace.h> has #include <vm/arch_vm_aspace.h>.
     "//zircon/kernel/vm:headers",
+
+    # <arch/x86/mmu.h> has #include <page_tables/x86/constants.h>.
+    "//zircon/system/ulib/page_tables:headers",
   ]
 }
 
@@ -260,7 +259,7 @@ kernel_bindgen_crate("arch-x86-aspace-bindings") {
   cpp = true
   non_rust_deps = [
     ":headers",
-    "page_tables:headers",
+    "//zircon/system/ulib/page_tables:headers",
   ]
   raw_lines = [ "#![no_std]" ]
   var_allowlist = [
@@ -539,19 +538,8 @@ kernel_rust_mod("arch-x86-rs") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-source_set("tests") {
-  testonly = true
-  sources = [ "mmu_tests.cc" ]
-  deps = [
-    ":headers",
-    "//zircon/kernel/lib/page",
-    "//zircon/kernel/lib/unittest",
-  ]
-}
-
 group("kernel-tests") {
   testonly = true
-  deps = [ ":tests" ]
 }
 
 group("boot_tests") {

@@ -9,6 +9,7 @@
 
 #include <zircon/compiler.h>
 
+#include <arch/kernel_aspace.h>
 #include <arch/x86.h>
 #include <arch/x86/mmu.h>
 

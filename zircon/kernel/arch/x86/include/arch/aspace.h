@@ -16,9 +16,6 @@
 #include <kernel/ffi.h>
 #include <vm/arch_vm_aspace.h>
 
-// TODO(https://fxbug.dev/565800638): Remove once mmu_tests.cc is ported to Rust.
-using ArchUnmapOptions = ArchVmAspaceInterface::ArchUnmapOptions;
-
 using X86AspaceState = OpaqueStorage<kX86ArchVmAspaceStateSize, kX86ArchVmAspaceStateAlign>;
 using X86ICacheState = OpaqueStorage<kX86VmICacheConsistencyManagerStateSize,
                                      kX86VmICacheConsistencyManagerStateAlign>;
@@ -54,8 +51,6 @@ zx_status_t rust_x86_aspace_harvest_accessed(
     ArchVmAspaceInterface::TerminalAction terminal_action);
 bool rust_x86_aspace_accessed_since_last_check(const X86AspaceState& aspace, bool clear);
 paddr_t rust_x86_aspace_arch_table_phys(const X86AspaceState& aspace);
-// TODO(https://fxbug.dev/565800638): Remove once mmu_tests.cc is ported to Rust.
-paddr_t rust_x86_aspace_pt_phys(const X86AspaceState& aspace);
 void rust_x86_aspace_context_switch(const X86AspaceState* from, const X86AspaceState* to);
 
 void rust_x86_icache_sync_addr(X86ICacheState& state, vaddr_t start, size_t len);
@@ -147,8 +142,6 @@ class X86ArchVmAspace final : public ArchVmAspaceInterface {
   }
 
   paddr_t arch_table_phys() const override { return rust_x86_aspace_arch_table_phys(rust_aspace_); }
-  // TODO(https://fxbug.dev/565800638): Remove once mmu_tests.cc is ported to Rust.
-  paddr_t pt_phys() const { return rust_x86_aspace_pt_phys(rust_aspace_); }
 
   const X86AspaceState& rust_aspace() const { return rust_aspace_; }
 

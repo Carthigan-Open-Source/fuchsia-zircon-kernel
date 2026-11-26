@@ -9,7 +9,7 @@
 #ifndef ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_MMU_H_
 #define ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_MMU_H_
 
-#include <arch/x86/page_tables/constants.h>
+#include <page_tables/x86/constants.h>
 
 /* top level defines for the x86 mmu */
 /* NOTE: the top part can be included from assembly */

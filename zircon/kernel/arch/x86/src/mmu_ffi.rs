@@ -296,14 +296,6 @@ extern "C" fn rust_x86_aspace_arch_table_phys(aspace: &X86ArchVmAspace) -> usize
     aspace.arch_table_phys().0
 }
 
-// TODO(https://fxbug.dev/565800638): Remove once mmu_tests.cc is ported to Rust.
-/// Returns the root physical translation table address of `aspace`.
-// SAFETY: `rust_x86_aspace_pt_phys` is a unique linker symbol matching `<arch/aspace.h>`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_x86_aspace_pt_phys(aspace: &X86ArchVmAspace) -> usize {
-    aspace.pt_phys().0
-}
-
 /// Switches the active user address space hardware context on the current CPU.
 ///
 /// # Safety
