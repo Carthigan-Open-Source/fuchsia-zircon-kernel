@@ -188,6 +188,9 @@ devicetree::ScanState ArmDevicetreeSmmuItem::OnNode(const devicetree::NodePath& 
 
   // Start by recording our base address.
   item.mmio_phys = *base_address;
+  if (std::optional size = (*reg_prop)[0].size(); size && *size != 0) {
+    (*mmio_observer_)(MmioRange{.address = *base_address, .size = static_cast<size_t>(*size)});
+  }
 
   // Look for the optional tags which instruct our driver to limit the number of
   // context banks and SMRs to use in operation.

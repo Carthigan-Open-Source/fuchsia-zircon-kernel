@@ -1375,6 +1375,7 @@ class ArmDevicetreeSmmuItem : public DevicetreeItemBase<ArmDevicetreeSmmuItem, 3
   void Init(const Shim& shim) {
     DevicetreeItemBase::Init(shim);
     allocator_ = &shim.allocator();
+    mmio_observer_ = &shim.mmio_observer();
   }
 
   devicetree::ScanState OnNode(const devicetree::NodePath& path,
@@ -1456,6 +1457,7 @@ class ArmDevicetreeSmmuItem : public DevicetreeItemBase<ArmDevicetreeSmmuItem, 3
   void SetIrqs(size_t index);
 
   const Allocator* allocator_{nullptr};
+  const DevicetreeBootShimMmioObserver* mmio_observer_{nullptr};
   std::span<zbi_dcfg_arm_smmu_v2_driver_t> data_;
   // One per entry of `data_`: its "interrupts", until they have been resolved.
   std::span<DevicetreeIrqResolver> irq_resolvers_;

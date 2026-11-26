@@ -422,4 +422,29 @@ TEST_F(ArmDevicetreeSmmuItemTest, SmmuV1NotDescribed) {
   EXPECT_EQ(smmu_7000000_warnings, 1u);
 }
 
+// Each emitted SMMUv2 instance reports its devicetree `reg` frame once to the
+// shim's MMIO observer (skipping disabled and SMMUv1 nodes).
+TEST_F(ArmDevicetreeSmmuItemTest, ReportsMmioRanges) {
+  DTResult maybe_devtree = LoadDevicetree("smmu_power.dtb");
+  ASSERT_TRUE(maybe_devtree.is_ok(), "%s", maybe_devtree.error_value().c_str());
+
+  std::array<std::byte, 16384> image_buffer;
+  zbitl::Image<std::span<std::byte>> image(image_buffer);
+  ASSERT_TRUE(image.clear().is_ok());
+
+  boot_shim::DevicetreeBootShim<boot_shim::ArmDevicetreeSmmuItem> shim("test",
+                                                                       maybe_devtree->fdt());
+  shim.set_allocator(TestAllocator());
+  std::vector<boot_shim::MmioRange> ranges;
+  shim.set_mmio_observer([&ranges](boot_shim::MmioRange range) { ranges.push_back(range); });
+
+  ASSERT_TRUE(shim.Init());
+  auto clear_errors = fit::defer([&]() { image.ignore_error(); });
+  ASSERT_TRUE(shim.AppendItems(image).is_ok());
+
+  ASSERT_EQ(ranges.size(), 1u);
+  EXPECT_EQ(ranges[0].address, 0x2000000u);
+  EXPECT_EQ(ranges[0].size, 0x80000u);
+}
+
 }  // namespace
