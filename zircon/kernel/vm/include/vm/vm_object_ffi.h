@@ -27,11 +27,7 @@ constexpr size_t kVmDeferredDeleteLockAlign = alignof(Lock<CriticalMutex>);
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 __BEGIN_CDECLS
 
-FFI_ALWAYS_INLINE void* cpp_vm_object_get_ref_counted(const VmObject* vmo);
 FFI_ALWAYS_INLINE void cpp_vm_object_free(VmObject* vmo);
-FFI_ALWAYS_INLINE void cpp_vm_object_assert_canary(const VmObject* vmo);
-FFI_ALWAYS_INLINE bool cpp_vm_object_is_paged(const VmObject* vmo);
-FFI_ALWAYS_INLINE uint32_t cpp_vm_object_options(const VmObject* vmo);
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_set_name(VmObject* vmo, const char* name, size_t len);
 FFI_ALWAYS_INLINE void cpp_vm_object_get_name(const VmObject* vmo, char* out_name, size_t len);
 FFI_ALWAYS_INLINE void cpp_vm_object_get_name_locked(const VmObject* vmo, char* out_name,
@@ -43,8 +39,6 @@ FFI_ALWAYS_INLINE arch_mmu_flags_t
 cpp_vm_object_get_mapping_cache_policy_locked(const VmObject* vmo);
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_add_mapping_locked(VmObject* vmo, VmMapping* mapping);
 FFI_ALWAYS_INLINE void cpp_vm_object_remove_mapping_locked(VmObject* vmo, VmMapping* mapping);
-FFI_ALWAYS_INLINE void cpp_vm_object_set_user_id(VmObject* vmo, uint64_t user_id);
-FFI_ALWAYS_INLINE uint64_t cpp_vm_object_user_id(const VmObject* vmo);
 FFI_ALWAYS_INLINE uint32_t cpp_vm_object_num_children(const VmObject* vmo);
 FFI_ALWAYS_INLINE uint32_t cpp_vm_object_num_mappings(const VmObject* vmo);
 FFI_ALWAYS_INLINE uint32_t cpp_vm_object_num_mappings_locked(const VmObject* vmo);

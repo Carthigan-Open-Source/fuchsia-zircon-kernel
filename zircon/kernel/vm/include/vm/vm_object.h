@@ -123,7 +123,6 @@ enum class VmObjectReadWriteOptions : uint8_t {
 FBL_ENABLE_ENUM_BITS(VmObjectReadWriteOptions)
 
 extern "C" void cpp_vm_object_free(VmObject* vmo);
-extern "C" void cpp_vm_object_assert_canary(const VmObject* vmo);
 extern "C" void rust_vm_object_expose_provenance(void* vmo);
 
 // Common VMO base class privately inherited (at offset 0, non-virtually) by `VmObjectPaged` and
@@ -136,12 +135,17 @@ extern "C" void rust_vm_object_expose_provenance(void* vmo);
 //
 // Can be created without mapping and used as a container of data, or mappable
 // into an address space via VmAddressRegion::CreateVmMapping
+// LINT.IfChange
 // NOLINTNEXTLINE(misc-multiple-inheritance)
 class VmObject : public fbl::ContainableBaseClasses<
                      fbl::TaggedDoublyLinkedListable<VmObject*, internal::ChildListTag>,
                      fbl::TaggedDoublyLinkedListable<VmObject*, internal::GlobalListTag>>,
                  public fbl::RefCountedUpgradeable<VmObject>,
                  public fbl::Recyclable<VmObject> {
+  // LINT.ThenChange(
+  //   //zircon/kernel/vm/include/vm/vm_object_layout.h:VmObjectLayout,
+  //   //zircon/kernel/vm/vm_object.rs:VmObjectLayout,
+  // )
  public:
   // public API
   Lock<CriticalMutex>* lock() const;
@@ -369,10 +373,11 @@ class VmObject : public fbl::ContainableBaseClasses<
   [[gnu::noinline]] void fbl_recycle();
   friend class fbl::Recyclable<VmObject>;
   friend void ::cpp_vm_object_free(VmObject*);
-  friend void ::cpp_vm_object_assert_canary(const VmObject*);
   friend class VmDeferredDeleter;
   friend class VmObjectPaged;
   friend class VmObjectPhysical;
+  // The Rust `VmObject` mirrors this layout (see vm_object_layout.h).
+  friend struct VmObjectLayout;
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmObject);
 
@@ -386,6 +391,7 @@ class VmObject : public fbl::ContainableBaseClasses<
                           ArchVmICacheConsistencyManager& cm);
 
   // magic value
+  // LINT.IfChange(VmObjectLayout)
   fbl::Canary<fbl::magic("VMO_")> canary_;
 
   // Options is extended by the embedding subtypes (see `VmObjectPaged::k*`). VmObject only defines
@@ -439,6 +445,10 @@ class VmObject : public fbl::ContainableBaseClasses<
   VmObjectChildObserver* child_observer_ TA_GUARDED(ChildObserverLock::Get()) = nullptr;
 
   VmDeferredDeleter deferred_deleter_;
+  // LINT.ThenChange(
+  //   //zircon/kernel/vm/include/vm/vm_object_layout.h:VmObjectLayout,
+  //   //zircon/kernel/vm/vm_object.rs:VmObjectLayout,
+  // )
 
   using GlobalList = fbl::TaggedDoublyLinkedList<VmObject*, internal::GlobalListTag>;
 

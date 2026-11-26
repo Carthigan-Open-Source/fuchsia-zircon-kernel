@@ -651,7 +651,10 @@ kernel_bindgen_crate("vm-page-list-bindings") {
 
 kernel_bindgen_crate("vm-object-bindings") {
   visibility = [ ":*" ]
-  headers = [ "include/vm/vm_object_ffi.h" ]
+  headers = [
+    "include/vm/vm_object_ffi.h",
+    "include/vm/vm_object_layout.h",
+  ]
   non_rust_deps = [ ":vm" ]
   cpp = true
 
@@ -659,24 +662,18 @@ kernel_bindgen_crate("vm-object-bindings") {
   function_allowlist = [
     "cpp_vm_deferred_deleter_do_deferred_delete",
     "cpp_vm_object_add_mapping_locked",
-    "cpp_vm_object_assert_canary",
     "cpp_vm_object_free",
     "cpp_vm_object_get_mapping_cache_policy",
     "cpp_vm_object_get_mapping_cache_policy_locked",
     "cpp_vm_object_get_name",
     "cpp_vm_object_get_name_locked",
-    "cpp_vm_object_get_ref_counted",
-    "cpp_vm_object_is_paged",
     "cpp_vm_object_num_children",
     "cpp_vm_object_num_mappings",
     "cpp_vm_object_num_mappings_locked",
-    "cpp_vm_object_options",
     "cpp_vm_object_remove_mapping_locked",
     "cpp_vm_object_set_child_observer",
     "cpp_vm_object_set_name",
-    "cpp_vm_object_set_user_id",
     "cpp_vm_object_share_count",
-    "cpp_vm_object_user_id",
   ]
   type_allowlist = [
     "EvictionHint",
@@ -690,6 +687,7 @@ kernel_bindgen_crate("vm-object-bindings") {
     "VmObject_ChildType",
     "VmObject_RangeChangeOp",
     "VmObjectChildObserver",
+    "VmObjectNameStorage",
     "VmObjectReadWriteOptions",
     "arch_mmu_flags_t",
   ]
@@ -723,10 +721,11 @@ kernel_bindgen_crate("vm-object-bindings") {
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
 
-  # vm_object.rs asserts that its VmDeferredDeleter matches the layout of this
-  # binding, so check the binding against the C++ layout.
+  # vm_object.rs asserts that its VmObject and VmDeferredDeleter match the
+  # layouts of these bindings, so check the bindings against the C++ layout.
   layout_tests = true
   var_allowlist = [
+    "VmObjectLayout_k.*",
     "VmObjectReadWriteOptions_.*",
     "VmObject_MAX_SIZE",
     "kVmDeferredDeleteLock.*",

@@ -17,18 +17,7 @@
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 extern "C" {
 
-FFI_ALWAYS_INLINE void* cpp_vm_object_get_ref_counted(const VmObject* vmo) {
-  return const_cast<fbl::RefCountedUpgradeable<VmObject>*>(
-      static_cast<const fbl::RefCountedUpgradeable<VmObject>*>(vmo));
-}
-
 FFI_ALWAYS_INLINE void cpp_vm_object_free(VmObject* vmo) { vmo->fbl_recycle(); }
-
-FFI_ALWAYS_INLINE void cpp_vm_object_assert_canary(const VmObject* vmo) { vmo->canary_.Assert(); }
-
-FFI_ALWAYS_INLINE bool cpp_vm_object_is_paged(const VmObject* vmo) { return vmo->is_paged(); }
-
-FFI_ALWAYS_INLINE uint32_t cpp_vm_object_options(const VmObject* vmo) { return vmo->options(); }
 
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_set_name(VmObject* vmo, const char* name, size_t len) {
   return vmo->set_name(name, len);
@@ -66,12 +55,6 @@ FFI_ALWAYS_INLINE void cpp_vm_object_remove_mapping_locked(VmObject* vmo, VmMapp
     TA_NO_THREAD_SAFETY_ANALYSIS {
   vmo->RemoveMappingLocked(mapping);
 }
-
-FFI_ALWAYS_INLINE void cpp_vm_object_set_user_id(VmObject* vmo, uint64_t user_id) {
-  vmo->set_user_id(user_id);
-}
-
-FFI_ALWAYS_INLINE uint64_t cpp_vm_object_user_id(const VmObject* vmo) { return vmo->user_id(); }
 
 FFI_ALWAYS_INLINE uint32_t cpp_vm_object_num_children(const VmObject* vmo) {
   return vmo->num_children();
