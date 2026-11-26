@@ -1311,7 +1311,8 @@ class ArmDevicetreeQcomRngItem
 // Reference: https://www.kernel.org/doc/Documentation/devicetree/bindings/iommu/arm%2Csmmu.txt
 //
 // Parses the following properties of an SMMUv2 node whose "status" is okay (a node which is
-// disabled is not handed to the kernel at all):
+// disabled is not handed to the kernel at all, and nor is one which is an SMMUv1, which is
+// logged):
 //
 //   * "reg": the register frame.
 //   * "interrupts" and "#global-interrupts": the global fault interrupts, then one interrupt per
@@ -1319,6 +1320,23 @@ class ArmDevicetreeQcomRngItem
 //   * "qcom,num-context-banks-override", "qcom,num-smr-override", "qcom,handoff-smrs" (optional).
 class ArmDevicetreeSmmuItem : public DevicetreeItemBase<ArmDevicetreeSmmuItem, 3>, public ItemBase {
  public:
+  // SMMUv1 `compatible` strings included in `kCompatibleDevices` below: these are not SMMUv2
+  // implementations, and the kernel's SMMUv2 driver does not support them. They are matched all
+  // the same, on purpose: nothing else would claim them, and a line in the log saying that the
+  // instance is an SMMUv1 and will not be used is better than a device whose DMA goes unmanaged
+  // with nothing said. Support for them, if it ever comes, belongs in that driver.
+  //
+  // The line is logged here, and such a node is **not** described to the kernel. It has to be
+  // decided here: no register of an SMMU gives the version of the architecture it implements,
+  // so the kernel could not tell. SMMU_IDR7 holds the implementation's own revision (an MMU-500
+  // r0p0, an SMMUv2, reads 0.0 there; an MMU-401, an SMMUv1, 0.1), and an MMU-401's other ID
+  // registers are ones an SMMUv2 could have. Only the tree says, in `compatible`.
+  static constexpr auto kSmmuV1CompatibleDevices = std::to_array<std::string_view>({
+      "arm,smmu-v1",
+      "arm,mmu-400",
+      "arm,mmu-401",
+  });
+
   static constexpr auto kCompatibleDevices = std::to_array({
       // clang-format off
       "arm,smmu-v1",
@@ -1334,6 +1352,24 @@ class ArmDevicetreeSmmuItem : public DevicetreeItemBase<ArmDevicetreeSmmuItem, 3
       "qcom,qsmmu-v500",
       // clang-format on
   });
+
+  static_assert(
+      []() constexpr {
+        for (std::string_view v1 : kSmmuV1CompatibleDevices) {
+          bool found = false;
+          for (std::string_view compat : kCompatibleDevices) {
+            if (compat == v1) {
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            return false;
+          }
+        }
+        return true;
+      }(),
+      "Every entry in kSmmuV1CompatibleDevices must appear in kCompatibleDevices");
 
   template <typename Shim>
   void Init(const Shim& shim) {

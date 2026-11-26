@@ -139,6 +139,18 @@ devicetree::ScanState ArmDevicetreeSmmuItem::OnNode(const devicetree::NodePath& 
     return devicetree::ScanState::kActive;
   }
 
+  // Which version of the architecture this is, only the tree can say, and the kernel has no
+  // driver for an SMMUv1: see `kSmmuV1CompatibleDevices`. Said once, on the first pass.
+  if (std::find_first_of(compatible->begin(), compatible->end(), kSmmuV1CompatibleDevices.begin(),
+                         kSmmuV1CompatibleDevices.end()) != compatible->end()) {
+    if (pass_cnt_ == 0) {
+      const std::string_view name = path.back();
+      Log("WARNING - The SMMU at \"%.*s\" is an SMMUv1, which is not supported. It will not be "
+          "used, and DMA by the devices behind it is not managed.\n",
+          static_cast<int>(name.size()), name.data());
+    }
+    return devicetree::ScanState::kDoneWithSubtree;
+  }
   // Look for the base address register definition.  This is an _absolute_
   // minimum for this node to be a valid SMMU.
   auto [reg, phandle] = decoder.FindProperties("reg", "phandle");

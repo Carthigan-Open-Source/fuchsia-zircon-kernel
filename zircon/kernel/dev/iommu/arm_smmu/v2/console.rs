@@ -185,7 +185,8 @@ impl SmmuV2 {
         let st = self.init_state();
 
         dprintf!(ALWAYS, "Dumping configuration for {}\n", self.name());
-        dprintf!(ALWAYS, "Version    : {}.{}\n", st.idr7.major(), st.idr7.minor());
+        // (`SMMU_IDR7`: the revision of the implementation, not the version of the architecture.)
+        dprintf!(ALWAYS, "Revision   : {}.{}\n", st.idr7.major(), st.idr7.minor());
         dprintf!(ALWAYS, "User-Bound : {}\n", if *guard.user_mode_bound() { "Yes" } else { "No" });
 
         let idr0 = Idr0::read_from(&gr0_base);
@@ -502,7 +503,8 @@ impl SmmuV2 {
         let st = self.init_state();
 
         dprintf!(ALWAYS, "Dumping configuration for {}\n", self.name());
-        dprintf!(ALWAYS, "Version    : {}.{}\n", st.idr7.major(), st.idr7.minor());
+        // (`SMMU_IDR7`: the revision of the implementation, not the version of the architecture.)
+        dprintf!(ALWAYS, "Revision   : {}.{}\n", st.idr7.major(), st.idr7.minor());
         dprintf!(ALWAYS, "User-Bound : {}\n", if *guard.user_mode_bound() { "Yes" } else { "No" });
         dprintf!(ALWAYS, "OpMode     : {}\n", arm_smmu_mode_to_string(st.op_mode));
         dprintf!(ALWAYS, "BTI Count  : {}\n", guard.bti_list().len());

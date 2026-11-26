@@ -1138,9 +1138,7 @@ impl SmmuV2 {
         // `Smmu` only issues read-only ID register probes through this initial `gr0_base`.
         let gr0_base = unsafe { SmmuMmio::new(reg_vaddr) };
 
-        // Read and cache our ID registers. Check the version number to be sure we
-        // recognize the hardware. Stash our initial count of context banks and
-        // compute our friendly name as we go.
+        // Read and cache our ID registers, and compute our friendly name as we go.
         let idr0 = Idr0::read_from(&gr0_base);
         let idr1 = Idr1::read_from(&gr0_base);
         let idr2 = Idr2::read_from(&gr0_base);
@@ -1159,18 +1157,30 @@ impl SmmuV2 {
             st.idr7 = idr7;
         }
 
-        if idr7.major() != 2 {
-            dprintf!(
-                INFO,
-                "{} (v{}.{}) is not supported\n",
-                self.name(),
-                idr7.major(),
-                idr7.minor()
-            );
-            return Err(Status::INVALID_ARGS);
-        } else {
-            dprintf!(INFO, "Found {} (v{}.{})\n", self.name(), idr7.major(), idr7.minor());
-        }
+        // **`SMMU_IDR7` is not tested**, even though `SMMU_IDR7.MAJOR` might look like an
+        // architecture version check. That field is "the major part
+        // of the implementation version number" (section 9.6.1): the revision of the product,
+        // not of the architecture. An Arm MMU-500 at product revision r0p0, an SMMUv2, reads
+        // 0.0 there, and one at r2p1 reads 2.1; an MMU-401, an SMMUv1, reads 0.1. Checking it
+        // would turn away real SMMUv2s and keep SMMUv1s out only by coincidence. So the value is
+        // logged for what it is, and nothing is decided by it.
+        //
+        // What decides is what the instance can do, which the checks below read from the other
+        // ID registers. They do **not** tell an SMMUv1 from an SMMUv2, and no register does: an
+        // MMU-401's ID registers are ones an SMMUv2 could have (stream matching; `NUMIRPT == 1`,
+        // which there means one interrupt for all its context banks to share; bit 12 of
+        // `SMMU_IDR2`, which there means something else). Which version of the architecture an
+        // instance implements is for whoever describes it to us to know, and to keep an SMMUv1
+        // from us: the devicetree boot shim does, going by `compatible`, and says so in the log
+        // (`ArmDevicetreeSmmuItem::kCompatibleDevices`). Whatever we are given, we take to be
+        // an SMMUv2.
+        dprintf!(
+            INFO,
+            "Found {} (implementation revision {}.{})\n",
+            self.name(),
+            idr7.major(),
+            idr7.minor()
+        );
 
         // Figure out how many context banks and SMRs we are allowed to use. This is
         // based on how many are still available to us after the secure side of things

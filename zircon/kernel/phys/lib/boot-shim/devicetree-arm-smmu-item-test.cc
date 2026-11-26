@@ -7,6 +7,7 @@
 #include <lib/boot-shim/devicetree-boot-shim.h>
 #include <lib/boot-shim/devicetree.h>
 #include <lib/boot-shim/testing/devicetree-test-fixture.h>
+#include <lib/boot-shim/testing/test-helper.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/result.h>
 
@@ -327,8 +328,8 @@ TEST_F(ArmDevicetreeSmmuItemTest, Multi) {
   DoBasicTest("smmu_multi.dtb", {&kFirst, &kSecond});
 }
 
-// SMMUs which are disabled (pruned by `devicetree::Match` via `kMatchOkNodesOnly`), or have
-// four-cell interrupts on a later controller.
+// SMMUs which are disabled (pruned by `devicetree::Match` via `kMatchOkNodesOnly`), have
+// four-cell interrupts on a later controller, or are not SMMUv2s.
 TEST_F(ArmDevicetreeSmmuItemTest, DisabledAndFourCellIrqs) {
   // The disabled one, at 0x1000000, is not here.
 
@@ -352,7 +353,73 @@ TEST_F(ArmDevicetreeSmmuItemTest, DisabledAndFourCellIrqs) {
       .handoff_smrs{},
   };
 
+  // The two SMMUv1s, at 0x6000000 and 0x7000000, are not here either: which version of the
+  // architecture an instance implements is something only the tree says, so it is the shim
+  // which keeps them from the kernel, and says so in the log.
+
   DoBasicTest("smmu_power.dtb", {&kFourCellIrqs});
+}
+
+TEST_F(ArmDevicetreeSmmuItemTest, SmmuV1NotDescribed) {
+  DTResult maybe_devtree = LoadDevicetree("smmu_power.dtb");
+  ASSERT_TRUE(maybe_devtree.is_ok(), "%s", maybe_devtree.error_value().c_str());
+
+  // TODO(https://fxbug.dev/590662273): Switch back to boot_shim::testing::TestHelper::LogLines()
+  // once it flushes and reads the open_memstream buffer directly on Fuchsia (musl).
+  char* log_buffer = nullptr;
+  size_t log_buffer_size = 0;
+  FILE* log = open_memstream(&log_buffer, &log_buffer_size);
+  ASSERT_NE(log, nullptr);
+  auto close_log = fit::defer([&]() {
+    fclose(log);
+    free(log_buffer);
+  });
+
+  std::array<std::byte, 16384> image_buffer;
+  zbitl::Image<std::span<std::byte>> image(image_buffer);
+  ASSERT_TRUE(image.clear().is_ok());
+
+  boot_shim::DevicetreeBootShim<boot_shim::ArmDevicetreeSmmuItem> shim("test", maybe_devtree->fdt(),
+                                                                       log);
+  shim.set_allocator(TestAllocator());
+
+  ASSERT_TRUE(shim.Init());
+  auto clear_errors = fit::defer([&]() { image.ignore_error(); });
+  ASSERT_TRUE(shim.AppendItems(image).is_ok());
+
+  for (auto [header, payload] : image) {
+    if (header->type == ZBI_TYPE_KERNEL_DRIVER && header->extra == ZBI_KERNEL_DRIVER_ARM_SMMU_V2) {
+      const auto* items = reinterpret_cast<const zbi_dcfg_arm_smmu_v2_driver_t*>(payload.data());
+      const size_t avail = payload.size_bytes() / sizeof(zbi_dcfg_arm_smmu_v2_driver_t);
+      for (size_t i = 0; i < avail; ++i) {
+        EXPECT_NE(items[i].mmio_phys, 0x6000000u);
+        EXPECT_NE(items[i].mmio_phys, 0x7000000u);
+      }
+    }
+  }
+
+  ASSERT_EQ(fflush(log), 0);
+  size_t smmu_6000000_warnings = 0;
+  size_t smmu_7000000_warnings = 0;
+  std::string_view remaining(log_buffer, log_buffer_size);
+  while (!remaining.empty()) {
+    size_t nl = remaining.find('\n');
+    std::string_view line = remaining.substr(0, nl);
+    if (line.find("is an SMMUv1, which is not supported") != std::string_view::npos) {
+      if (line.find("test-smmu@6000000") != std::string_view::npos) {
+        ++smmu_6000000_warnings;
+      }
+      if (line.find("test-smmu@7000000") != std::string_view::npos) {
+        ++smmu_7000000_warnings;
+      }
+    }
+    if (nl == std::string_view::npos) {
+      break;
+    }
+    remaining.remove_prefix(nl + 1);
+  }
+  EXPECT_EQ(smmu_6000000_warnings, 1u);
+  EXPECT_EQ(smmu_7000000_warnings, 1u);
 }
 
 }  // namespace
