@@ -4,12 +4,13 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::arch_vm_aspace::ArchMmuFlags;
+use super::arch_vm_aspace::{ARCH_MMU_FLAG_UNCACHED, ArchMmuFlags};
 use super::page::VmPagePtr;
 use super::page_source::MultiPageRequest;
 use super::stream_size_manager::StreamSizeManager;
 use super::vm_object::{
-    ChildType, VmObject, VmObjectInterface, VmObjectLockClass, VmObjectMutex, sealed,
+    ChildType, VmObject, VmObjectChildListLockClass, VmObjectInterface, VmObjectLockClass,
+    VmObjectMutex, sealed,
 };
 use crate::kernel::types::PAddr;
 use crate::ksync_kernel::TrackedCriticalMutex;
@@ -23,67 +24,12 @@ use ksync::{KCell, KMutex, LockClass, LockToken, guarded};
 use vm_object_physical_bindings as phys_bindings;
 use zr::ToMutPtr;
 use zx_status::Status;
-use zx_types::{ZX_CACHE_POLICY_MASK, zx_status_t};
+use zx_types::ZX_CACHE_POLICY_MASK;
 
 const PAGE_SIZE: u64 = kernel_page::SIZE as u64;
 
 const fn in_range(offset: u64, len: u64, size: u64) -> bool {
     if let Some(end) = offset.checked_add(len) { end <= size } else { false }
-}
-
-/// FFI-safe result structure returned by `rust_vm_object_physical_validate_child_slice_args`.
-#[repr(C)]
-struct ValidateChildSliceResult {
-    /// The status of the validation operation.
-    status: Result<(), Status>,
-    /// The physical address retrieved, valid only if `status` is `Ok(())`.
-    base: PAddr,
-}
-
-enum ChildListLockClass {}
-
-/// RAII guard that manages the acquisition and release of the child list lock.
-struct ChildListLockGuard {
-    should_clear: bool,
-    token: LockToken<'static, ChildListLockClass>,
-}
-
-impl ChildListLockGuard {
-    /// Acquires `VmObject::ChildListLock`.
-    ///
-    /// # Safety
-    ///
-    /// The caller must be in blockable thread context, hold no spinlocks, have no
-    /// `ChainLockTransaction` active on the current CPU, and not already hold
-    /// `VmObject::ChildListLock`.
-    #[inline(always)]
-    unsafe fn new() -> Self {
-        // TODO(https://fxbug.dev/539633525): Figure out lockdep validation for
-        // ChildListLock instead of bypassing it via C++ FFI wrappers.
-        // SAFETY: Forwarded from `# Safety` (`CriticalMutex::Acquire` / `Mutex::acquire`).
-        let should_clear: bool =
-            unsafe { phys_bindings::cpp_vm_object_physical_child_list_lock_acquire() };
-        // SAFETY: The child list lock is held by the current thread until the guard drops, and
-        // the token is only lent out for borrows of the guard.
-        let token: LockToken<'static, ChildListLockClass> = unsafe { LockToken::new() };
-        Self { should_clear, token }
-    }
-
-    #[inline(always)]
-    fn token(&self) -> &LockToken<'_, ChildListLockClass> {
-        &self.token
-    }
-}
-
-impl Drop for ChildListLockGuard {
-    #[inline(always)]
-    fn drop(&mut self) {
-        // SAFETY: The child list lock is held by the current thread, and `self.should_clear` is
-        // the value its acquisition returned.
-        unsafe {
-            phys_bindings::cpp_vm_object_physical_child_list_lock_release(self.should_clear);
-        }
-    }
 }
 
 /// VMO representing a physical range of memory.
@@ -115,7 +61,7 @@ pub struct VmObjectPhysical {
     parent_user_id: u64,
 
     /// Parent physical VMO for slices. Guarded by `VmObject::ChildListLock`.
-    parent: KCell<Option<RefPtr<VmObjectPhysical>>, ChildListLockClass>,
+    parent: KCell<Option<RefPtr<VmObjectPhysical>>, VmObjectChildListLockClass>,
 }
 // LINT.ThenChange(//zircon/kernel/vm/include/vm/vm_object_physical.h:VmObjectPhysicalLayout)
 
@@ -133,8 +79,8 @@ zr::static_assert!(
 
 // Manual `Send` and `Sync` impls are required because `vmo: VmObject` contains raw-pointer `KCell`
 // fields, and even when `VmObject: Send + Sync`, `parent: KCell<Option<RefPtr<VmObjectPhysical>>,
-// ChildListLockClass>` is self-referential through `RefPtr`'s manual `where T: Send + Sync` impls,
-// which prevents auto-trait coinduction.
+// VmObjectChildListLockClass>` is self-referential through `RefPtr`'s manual `where T: Send + Sync`
+// impls, which prevents auto-trait coinduction.
 //
 // SAFETY: Transferring ownership of, or destroying, a `VmObjectPhysical` (including via
 // `RefPtr<VmObjectPhysical>`) across kernel threads is sound because neither the object nor its C++
@@ -149,10 +95,10 @@ zr::static_assert!(
 //   requires only unlocked thread context rather than running on the constructing thread.
 // - `size`, `base`, `is_slice`, `parent_user_id`: Plain `Copy` metadata (`u64`, `PAddr`, `bool`)
 //   with no thread affinity (`Send`).
-// - `parent`: `KCell<Option<RefPtr<VmObjectPhysical>>, ChildListLockClass>` holds at most an
-//   owning pointer to an ancestor `VmObjectPhysical` on the kernel heap (forming a finite acyclic
-//   slice-parent chain); moving or dropping that pointer on another thread has no thread affinity
-//   for the same reasons.
+// - `parent`: `KCell<Option<RefPtr<VmObjectPhysical>>, VmObjectChildListLockClass>` holds at most
+//   an owning pointer to an ancestor `VmObjectPhysical` on the kernel heap (forming a finite
+//   acyclic slice-parent chain); moving or dropping that pointer on another thread has no thread
+//   affinity for the same reasons.
 // - Atomic refcounting and cross-thread `recycle`: `HasRefCount::ref_count` delegates to
 //   `vmo.ref_count()`, whose `RefCounted::release` performs a `Release` atomic decrement paired
 //   with an `Acquire` fence on the last reference so all prior accesses on other threads
@@ -179,11 +125,11 @@ unsafe impl Send for VmObjectPhysical {}
 //   Rust and C++.
 // - `size`, `base`, `is_slice`, `parent_user_id`: Plain `Copy + Sync` metadata initialized in place
 //   by `rust_vm_object_physical_init` before publication and never mutated while live.
-// - `parent`: Wrapped in `KCell<Option<RefPtr<VmObjectPhysical>>, ChildListLockClass>`
+// - `parent`: Wrapped in `KCell<Option<RefPtr<VmObjectPhysical>>, VmObjectChildListLockClass>`
 //   (`UnsafeCell`), with every shared or mutable access (`set_mapping_cache_policy`,
-//   `rust_vm_object_physical_set_parent_locked`, `rust_vm_object_physical_take_parent_locked`)
-//   serialized exclusively by the singleton `VmObject::ChildListLock`; any stored
-//   `RefPtr<VmObjectPhysical>` only shares `&VmObjectPhysical` or updates its atomic `ref_count`.
+//   `create_child_slice`, `rust_vm_object_physical_take_parent_locked`) serialized exclusively by
+//   the singleton `VmObject::ChildListLock`; any stored `RefPtr<VmObjectPhysical>` only shares
+//   `&VmObjectPhysical` or updates its atomic `ref_count`.
 // - Atomic refcounting and cross-thread `recycle`: Concurrent `RefPtr::from_ref`, `Clone`, and
 //   `Drop` operations across threads synchronize via `vmo.ref_count()`'s atomic counter, ensuring
 //   `VmObjectPhysical::recycle` runs only after the final reference is released and all shared
@@ -210,36 +156,100 @@ const _: () = {
 };
 
 impl VmObjectPhysical {
-    /// Returns a raw pointer to this `VmObjectPhysical` carrying its full enclosing allocation
-    /// provenance.
-    #[inline]
-    fn as_raw(&self) -> *mut phys_bindings::VmObjectPhysical {
-        // Recover the C++ allocation's exposed provenance (exposed at `VmObjectPhysical`
-        // construction) so C++ FFI helpers can mutate `UnsafeCell`-backed fields or form
-        // `fbl::RefPtr(this)` (e.g., `CreateChildSlice`) without inheriting `&self`'s `Freeze`
-        // read-only provenance.
-        core::ptr::with_exposed_provenance_mut(core::ptr::from_ref(self).addr())
-    }
-
     /// Returns a reference to the `VmObject` private base subobject.
     #[inline]
     pub fn vmo(&self) -> &VmObject {
         &self.vmo
     }
 
+    /// Allocates and constructs a `VmObjectPhysical` via C++, returning `None` if memory is
+    /// exhausted.
+    ///
+    /// Allocates from the kernel heap and must be called in a context where heap allocation is
+    /// permitted.
+    ///
+    /// When `Some(vmo)` is returned, `vmo` is the sole, unpublished reference to a freshly
+    /// C++-heap-allocated, pinned `VmObjectPhysical` (carrying full enclosing write provenance)
+    /// that is not in the global VMO list or any child list and has `parent == None`, no children,
+    /// and no mappings.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `size` is page-rounded (`kernel_page::is_page_rounded(size as usize)`).
+    /// - Whenever `Some(vmo)` is returned, `vmo` is added to the global VMO list via
+    ///   `vmo.vmo.add_to_global_list()` before `vmo` can be dropped (with no fallible returns or
+    ///   unwinding in between), because `~VmObjectPhysical()` unconditionally calls
+    ///   `RemoveFromGlobalList()`.
+    #[must_use]
+    unsafe fn alloc(
+        base: PAddr,
+        size: u64,
+        is_slice: bool,
+        parent_user_id: u64,
+    ) -> Option<RefPtr<Self>> {
+        // SAFETY: Per `# Safety`, `size` is page-rounded. `cpp_vm_object_physical_alloc` allocates
+        // and constructs a `VmObjectPhysical` on the C++ heap (exposing its enclosing allocation
+        // provenance via `rust_vm_object_expose_provenance`) and returns null on OOM or a
+        // non-null, aligned pointer to a live, initialized `VmObjectPhysical` carrying one owned,
+        // already-adopted reference count.
+        let raw: *mut phys_bindings::VmObjectPhysical = unsafe {
+            phys_bindings::cpp_vm_object_physical_alloc(base.0, size, is_slice, parent_user_id)
+        };
+        // SAFETY: `VmObjectPhysical` has the exact layout and alignment of
+        // `phys_bindings::VmObjectPhysical` (asserted above). When non-null, `raw` is properly
+        // aligned, points to a live initialized `VmObjectPhysical`, and transfers ownership of its
+        // single already-adopted reference count (compatible with `VmObjectPhysical::recycle`) to
+        // the returned `RefPtr`; per `# Safety` the caller adds it to the global list before it
+        // can be dropped.
+        unsafe { RefPtr::try_from_raw(raw.cast::<Self>()) }
+    }
+
     /// Create a new physical VMO for the given physical region.
     pub fn create(base: PAddr, size: usize) -> Result<RefPtr<VmObjectPhysical>, Status> {
-        let mut status: zx_status_t = 0;
-        // SAFETY: The pointer derived from `&mut status` is valid for writing.
-        let raw: *mut phys_bindings::VmObjectPhysical =
-            unsafe { phys_bindings::cpp_vm_object_physical_create(base.0, size, &mut status) };
-        Status::ok(status)?;
-        // SAFETY: `VmObjectPhysical` has the exact layout and alignment of
-        // `phys_bindings::VmObjectPhysical` (asserted above). On `ZX_OK`,
-        // `cpp_vm_object_physical_create` exports a non-null, aligned pointer to a freshly
-        // C++-heap-allocated `VmObjectPhysical` carrying one owned, already-adopted reference
-        // count compatible with `VmObjectPhysical::recycle`.
-        Ok(unsafe { RefPtr::from_raw(raw.cast::<Self>()) })
+        if !kernel_page::is_page_rounded(base.0) || !kernel_page::is_page_rounded(size) || size == 0
+        {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // check that base + size is a valid range
+        if base.0.checked_add(size - 1).is_none() {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // SAFETY: `size` was verified page-rounded above, and all subsequent operations before
+        // `vmo.vmo.add_to_global_list()` have no early returns (and Zircon builds with
+        // `panic = "abort"` so no unwinding can drop `vmo` early).
+        let vmo = unsafe {
+            Self::alloc(base, size as u64, /*is_slice=*/ false, /*parent_user_id=*/ 0)
+        };
+        let Some(mut vmo) = vmo else {
+            core::hint::cold_path();
+            return Err(Status::NO_MEMORY);
+        };
+
+        // Physical VMOs should default to uncached access.
+        const {
+            assert!((ARCH_MMU_FLAG_UNCACHED & !(ZX_CACHE_POLICY_MASK as ArchMmuFlags)) == 0);
+        }
+        // SAFETY: `vmo` is the sole, unpublished reference just returned by `Self::alloc`
+        // (carrying full enclosing write provenance); `ARCH_MMU_FLAG_UNCACHED` is asserted within
+        // `ZX_CACHE_POLICY_MASK` above and is the default unmapped cache policy for new physical
+        // VMOs.
+        unsafe {
+            Self::init_cache_policy(&mut vmo, ARCH_MMU_FLAG_UNCACHED);
+        }
+        // SAFETY: `vmo` is fully initialized, not yet in the global VMO list (`!InGlobalList()`),
+        // and remains pinned and live on the C++ heap until `~VmObjectPhysical()` removes it via
+        // `RemoveFromGlobalList()`.
+        unsafe {
+            vmo.vmo.add_to_global_list();
+        }
+
+        Ok(vmo)
     }
 
     /// Converts a `RefPtr<VmObjectPhysical>` into a base `RefPtr<VmObject>`.
@@ -276,49 +286,30 @@ impl VmObjectPhysical {
         Ok(PAddr(self.base.0 + (offset as usize)))
     }
 
-    /// Validates child slice arguments and computes the slice's physical base address.
-    fn validate_child_slice_args(&self, offset: u64, size: u64) -> Result<PAddr, Status> {
-        // `self.size` is immutable after initialization, but we still acquire the VMO lock to
-        // uphold lockdep checks consistently with `lookup_contiguous` before dropping the lock
-        // prior to child VMO allocation on the C++ side.
-        ksync::lock!(let _guard = self.lock_lock());
-
-        // Slice must be wholly contained.
-        if !in_range(offset, size, self.size) {
-            core::hint::cold_path();
-            return Err(Status::INVALID_ARGS);
-        }
-
-        Ok(PAddr(self.base.0 + offset as usize))
-    }
-
-    #[inline]
-    fn has_children_locked(&self, _token: &LockToken<'_, ChildListLockClass>) -> bool {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPhysical` and the singleton child list
-        // lock is held.
-        unsafe { phys_bindings::cpp_vm_object_physical_has_children_locked(self.as_raw()) }
-    }
-
-    /// Updates `vmo.cache_policy` while `self`'s object lock is held.
+    /// Initializes `vmo.cache_policy` on a newly constructed, unpublished `VmObjectPhysical`.
     ///
     /// # Safety
     ///
-    /// `_token` must witness that `self.lock_ref()` (this VMO's own lock) is currently held
-    /// exclusively by the calling thread.
+    /// The caller must ensure that:
+    ///
+    /// - `this` is the sole, unpublished `RefPtr<Self>` returned by [`Self::alloc`] (carrying full
+    ///   enclosing write provenance, not yet linked into any child list or global list, and
+    ///   inaccessible to any other thread).
+    /// - `cache_policy` contains only bits within `ZX_CACHE_POLICY_MASK`.
+    /// - `cache_policy` upholds `VmObject::cache_policy`'s invariant (either the default unmapped
+    ///   policy for a newly created physical VMO, or a policy already authorized for `this`'s
+    ///   physical range).
     #[inline]
-    unsafe fn set_cache_policy_locked(
-        &self,
-        _token: &mut LockToken<'_, VmObjectLockClass>,
-        cache_policy: ArchMmuFlags,
-    ) {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPhysical` whose `vmo.cache_policy`
-        // lives inside an `UnsafeCell` (`KCell`), and per `# Safety` `self`'s object lock is held
-        // exclusively by the current thread.
+    unsafe fn init_cache_policy(this: &mut RefPtr<Self>, cache_policy: ArchMmuFlags) {
+        let raw: *mut Self = RefPtr::as_ptr(this).cast_mut();
+        // SAFETY: Per `# Safety`, `raw` was returned by `Self::alloc` (non-null, aligned, live,
+        // initialized `VmObjectPhysical` carrying full enclosing write provenance). `vmo` is at
+        // offset 0 of `VmObjectPhysical`, so `&raw mut (*raw).vmo` is in-bounds and aligned for
+        // `VmObject` without forming `&mut Self`. `&mut RefPtr<Self>` plus `# Safety` guarantee
+        // exclusive unpublished access with no overlapping borrows of `cache_policy`. The
+        // `cache_policy` mask and invariant preconditions are forwarded from `# Safety`.
         unsafe {
-            phys_bindings::cpp_vm_object_physical_set_cache_policy_locked(
-                self.as_raw(),
-                cache_policy,
-            )
+            VmObject::init_cache_policy(&raw mut (*raw).vmo, cache_policy);
         }
     }
 }
@@ -475,26 +466,34 @@ impl VmObjectInterface for VmObjectPhysical {
             return Ok(());
         }
 
-        // SAFETY: Acquiring `self.lock_ref()` above succeeded, so we are in blockable thread
-        // context with no spinlocks or active `ChainLockTransaction`, and lock ordering places
-        // `VmObject::lock` before `VmObject::ChildListLock`.
-        let child_list_guard = unsafe { ChildListLockGuard::new() };
-        // SAFETY: `child_list_guard` holds the singleton `VmObject::ChildListLock` that guards
-        // `self.parent`.
-        let has_parent = unsafe { self.parent.get(child_list_guard.token()) }.is_some();
-
-        // If this VMO is mapped already it is not safe to allow its caching policy to change.
-        if self.vmo.num_mappings_locked(guard.token()) != 0
-            || self.has_children_locked(child_list_guard.token())
-            || has_parent
-        {
+        // If this VMO is mapped already or is a slice, it is not safe to allow its caching policy
+        // to change.
+        if self.is_slice || self.vmo.num_mappings_locked(guard.token()) != 0 {
             core::hint::cold_path();
             return Err(Status::BAD_STATE);
         }
 
-        // SAFETY: `guard` holds `self.lock_ref()` exclusively on the current thread.
+        {
+            ksync::lock!(let child_list_guard = self.vmo.child_list_lock().lock());
+            // SAFETY: `child_list_guard` holds the singleton `VmObject::ChildListLock` obtained
+            // from `self.vmo.child_list_lock()`, which guards `self.parent` and
+            // `self.vmo.children_list_len`.
+            let has_parent = unsafe { self.parent.get(child_list_guard.token()) }.is_some();
+            // SAFETY: `child_list_guard` witnesses the singleton `VmObject::ChildListLock`.
+            let has_children = unsafe { self.vmo.has_children_locked(child_list_guard.token()) };
+            if has_children || has_parent {
+                core::hint::cold_path();
+                return Err(Status::BAD_STATE);
+            }
+        }
+
+        // SAFETY: `guard` holds `self.lock_ref()` exclusively on the current thread,
+        // `cache_policy` was verified to contain only `ZX_CACHE_POLICY_MASK` bits above, we
+        // verified above that `self` has no active mappings, children, or parent (and no child or
+        // mapping can be added while `self.lock_ref()` is held), and mapping-attribute safety is
+        // forwarded from `# Safety`.
         unsafe {
-            self.set_cache_policy_locked(guard.as_mut().token_mut(), cache_policy);
+            self.vmo.set_cache_policy_locked(guard.as_mut().token_mut(), cache_policy);
         }
         Ok(())
     }
@@ -505,26 +504,106 @@ impl VmObjectInterface for VmObjectPhysical {
         size: u64,
         copy_name: bool,
     ) -> Result<RefPtr<VmObject>, Status> {
-        let mut status: zx_status_t = 0;
-        // SAFETY: `self.as_raw()` points to this live, C++-heap-allocated `VmObjectPhysical` with
-        // full exposed provenance (needed because `CreateChildSlice` constructs `fbl::RefPtr(this)`
-        // and stores it in the child's `parent` field), and `status` is valid for writing.
-        let raw = unsafe {
-            phys_bindings::cpp_vm_object_physical_create_child_slice(
-                self.as_raw(),
-                offset,
-                size,
-                copy_name,
-                &mut status,
-            )
+        self.vmo.assert_canary();
+
+        // Offset must be page aligned.
+        if !kernel_page::is_page_rounded(offset as usize) {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // Make sure size is page aligned.
+        if !kernel_page::is_page_rounded(size as usize) {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        if size > VmObject::MAX_SIZE {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        // Slice must be wholly contained. `self.size` and `self.base` are immutable after
+        // initialization, so no lock is needed to validate the range before allocating the child.
+        if !in_range(offset, size, self.size) {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+        // A zero-length slice at `offset == self.size` of a VMO reaching the end of the 64-bit
+        // physical address space (`base + size == 2^64`) wraps to `0` and has no addressable
+        // pages.
+        let child_base = PAddr(self.base.0.wrapping_add(offset as usize));
+
+        // To mimic a slice we can just create a physical vmo with the correct region. This works
+        // since nothing is resizable and the slice must be wholly contained.
+        // We can read and store the user_id here since for a slice to be being created the
+        // dispatcher side of this object must have completed, and hence the user_id has been set.
+        // SAFETY: `size` was verified page-rounded above, and all subsequent operations before
+        // `vmo.vmo.add_to_global_list()` have no early returns (and Zircon builds with
+        // `panic = "abort"` so no unwinding can drop `vmo` early).
+        let vmo = unsafe {
+            Self::alloc(child_base, size, /*is_slice=*/ true, self.vmo.user_id())
         };
-        Status::ok(status)?;
-        // SAFETY: On `ZX_OK`, `cpp_vm_object_physical_create_child_slice` exports a non-null,
-        // properly aligned pointer to the offset-0 `VmObject` base subobject of a live, fully
-        // initialized C++-heap-allocated `VmObjectPhysical` (whose enclosing provenance was
-        // exposed at construction) and transfers ownership of one already-adopted reference count.
-        let slice = unsafe { VmObject::from_raw(raw) };
-        Ok(slice.expect("create_child_slice returned ZX_OK; must be non-null"))
+        let Some(mut vmo) = vmo else {
+            core::hint::cold_path();
+            return Err(Status::NO_MEMORY);
+        };
+
+        {
+            ksync::lock!(let guard = self.lock_ref().lock());
+
+            // Inherit the current cache policy
+            let cache_policy = self.vmo.get_mapping_cache_policy_locked(guard.token());
+            // SAFETY: `vmo` is the sole, unpublished reference just returned by `Self::alloc`
+            // (carrying full enclosing write provenance). By `get_mapping_cache_policy_locked`'s
+            // `# Safety-usable invariant`, `cache_policy` contains only `ZX_CACHE_POLICY_MASK`
+            // bits and is already authorized for `self`'s enclosing physical range (of which `vmo`
+            // is a subrange).
+            unsafe {
+                Self::init_cache_policy(&mut vmo, cache_policy);
+            }
+
+            if copy_name {
+                // SAFETY: `guard` holds `self.lock_ref()` (with no active Rust `&mut` borrow of
+                // `self.vmo.name`), and `vmo` has not yet been published to any child list, global
+                // list, or caller, so this thread has exclusive access to `vmo.vmo.name` with no
+                // overlapping Rust borrows.
+                unsafe {
+                    vmo.vmo.copy_name_locked(&self.vmo, guard.token());
+                }
+            }
+
+            {
+                ksync::lock!(let mut child_guard = self.vmo.child_list_lock().lock());
+                // Initialize parent
+                // SAFETY: `child_guard` holds the singleton `VmObject::ChildListLock` exclusively
+                // with no overlapping borrows of `vmo.parent`. `vmo` was freshly allocated with
+                // `parent == None`, so replacing it cannot drop a parent reference while
+                // `ChildListLock` is held.
+                let prev = unsafe { vmo.parent.get_mut(child_guard.as_mut().token_mut()) }
+                    .replace(RefPtr::from_ref(self));
+                debug_assert!(prev.is_none());
+                // add the new vmo as a child.
+                // SAFETY: `child_guard` holds the singleton `VmObject::ChildListLock` obtained
+                // from `self.vmo.child_list_lock()`. Both `self` and `vmo` are `VmObjectPhysical`
+                // (`!is_paged()`) and distinct allocations; `vmo` was freshly allocated and is not
+                // in any child list; both `self` and `vmo` remain pinned and live on the C++ heap,
+                // and `vmo.parent` holds a strong `RefPtr` to `self` so `~VmObjectPhysical()`
+                // removes `vmo` from `self`'s child list before either object is destroyed.
+                let _ = unsafe {
+                    self.vmo.add_child_locked(child_guard.as_mut().token_mut(), &vmo.vmo)
+                };
+            }
+        }
+
+        // SAFETY: `vmo` is fully initialized, not yet in the global VMO list (`!InGlobalList()`),
+        // and remains pinned and live on the C++ heap until `~VmObjectPhysical()` removes it via
+        // `RemoveFromGlobalList()`.
+        unsafe {
+            vmo.vmo.add_to_global_list();
+        }
+
+        Ok(VmObjectPhysical::into_vm_object(vmo))
     }
 
     fn child_type(&self) -> ChildType {
@@ -740,7 +819,7 @@ unsafe extern "C" fn rust_vm_object_physical_take_parent_locked(
     // SAFETY: Per `# Safety`, the current thread exclusively holds the singleton
     // `VmObject::ChildListLock` for the duration of this call with no overlapping borrows of
     // `vmo.parent`.
-    let mut token = unsafe { LockToken::<ChildListLockClass>::new() };
+    let mut token = unsafe { LockToken::<VmObjectChildListLockClass>::new() };
     // SAFETY: `token` represents exclusive access to `vmo.parent` with no overlapping borrows.
     let parent = unsafe { vmo.parent.get_mut(&mut token) }.take();
     match parent {
@@ -750,78 +829,5 @@ unsafe extern "C" fn rust_vm_object_physical_take_parent_locked(
             core::ptr::with_exposed_provenance_mut(RefPtr::into_raw(ref_ptr).addr())
         }
         None => core::ptr::null_mut(),
-    }
-}
-
-/// Sets `vmo`'s parent reference, taking ownership of the reference carried by `parent` (if
-/// non-null).
-///
-/// # Safety
-///
-/// The caller must ensure that:
-///
-/// - The current thread exclusively holds `VmObject::ChildListLock` for the duration of this call.
-/// - No other `&` or `&mut` borrow of `vmo.parent` is live on the current thread during this call.
-/// - `parent` is null or a properly aligned pointer to a live, fully initialized,
-///   C++-heap-allocated `VmObjectPhysical` whose allocation provenance was exposed at construction,
-///   carrying one owned, already-adopted reference count transferred to this function (the caller
-///   must not release or reuse it).
-/// - Replacing any previously stored `Some(old_parent)` will not drop the final reference to
-///   `old_parent` (because `~VmObjectPhysical()` acquires `VmObject::ChildListLock` and would
-///   recursively deadlock).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `vm_object_physical.cc`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_object_physical_set_parent_locked(
-    vmo: &VmObjectPhysical,
-    parent: *mut VmObjectPhysical,
-) {
-    let parent_ref = if parent.is_null() {
-        None
-    } else {
-        let parent = core::ptr::with_exposed_provenance_mut::<VmObjectPhysical>(parent.addr());
-        // SAFETY: Per `# Safety`, `parent` is non-null, aligned, points to a live, fully
-        // initialized, C++-heap-allocated `VmObjectPhysical` with exposed allocation provenance,
-        // and transfers ownership of one already-adopted reference count.
-        Some(unsafe { RefPtr::from_raw(parent) })
-    };
-    // SAFETY: Per `# Safety`, the current thread exclusively holds `VmObject::ChildListLock` for
-    // the duration of this call with no overlapping borrows of `vmo.parent`.
-    let mut token = unsafe { LockToken::<ChildListLockClass>::new() };
-    // SAFETY: `token` represents exclusive access to `vmo.parent` with no overlapping borrows.
-    let old_parent = core::mem::replace(unsafe { vmo.parent.get_mut(&mut token) }, parent_ref);
-    // Per `# Safety`, dropping `old_parent` will not release its final reference.
-    drop(old_parent);
-}
-
-/// Sets the mapping cache policy of `vmo` for C++.
-///
-/// # Safety
-///
-/// The caller must ensure that mapping `vmo`'s memory with `cache_policy` satisfies
-/// [`VmObjectInterface::set_mapping_cache_policy`]'s `# Safety` contract.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `vm_object_physical.cc`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_object_physical_set_mapping_cache_policy(
-    vmo: &VmObjectPhysical,
-    cache_policy: ArchMmuFlags,
-) -> Result<(), Status> {
-    // SAFETY: Forwarded from `# Safety`.
-    unsafe { vmo.set_mapping_cache_policy(cache_policy) }
-}
-
-/// Validates child slice arguments and computes the slice's physical base address.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `vm_object_physical.cc`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_object_physical_validate_child_slice_args(
-    vmo: &VmObjectPhysical,
-    offset: u64,
-    size: u64,
-) -> ValidateChildSliceResult {
-    match vmo.validate_child_slice_args(offset, size) {
-        Ok(base) => ValidateChildSliceResult { status: Ok(()), base },
-        Err(err) => ValidateChildSliceResult { status: Err(err), base: PAddr(0) },
     }
 }

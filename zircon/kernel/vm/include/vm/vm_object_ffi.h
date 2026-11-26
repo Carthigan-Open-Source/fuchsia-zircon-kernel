@@ -19,8 +19,9 @@
 
 #include "vm/vm_object.h"
 
-// Size and alignment of the singleton `VmDeferredDeleter` lock owned by Rust (vm_object.rs),
-// which C++ uses as `Lock<CriticalMutex>`. Rust asserts both values.
+// Size and alignment of `Lock<CriticalMutex>`, asserted by Rust for singleton
+// `Lock<CriticalMutex>` instances shared across FFI (`VmDeferredDeleter` and
+// `VmObject::ChildListLock`).
 constexpr size_t kVmDeferredDeleteLockSize = sizeof(Lock<CriticalMutex>);
 constexpr size_t kVmDeferredDeleteLockAlign = alignof(Lock<CriticalMutex>);
 
@@ -28,10 +29,14 @@ constexpr size_t kVmDeferredDeleteLockAlign = alignof(Lock<CriticalMutex>);
 __BEGIN_CDECLS
 
 FFI_ALWAYS_INLINE void cpp_vm_object_free(VmObject* vmo);
+FFI_ALWAYS_INLINE void cpp_vm_object_add_to_global_list(VmObject* vmo);
+FFI_ALWAYS_INLINE void* cpp_vm_object_child_list_lock();
+FFI_ALWAYS_INLINE bool cpp_vm_object_add_child_locked(VmObject* vmo, VmObject* child);
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_set_name(VmObject* vmo, const char* name, size_t len);
 FFI_ALWAYS_INLINE void cpp_vm_object_get_name(const VmObject* vmo, char* out_name, size_t len);
 FFI_ALWAYS_INLINE void cpp_vm_object_get_name_locked(const VmObject* vmo, char* out_name,
                                                      size_t len);
+FFI_ALWAYS_INLINE void cpp_vm_object_copy_name_locked(VmObject* dst, const VmObject* src);
 FFI_ALWAYS_INLINE void cpp_vm_object_set_child_observer(VmObject* vmo,
                                                         VmObjectChildObserver* child_observer);
 FFI_ALWAYS_INLINE arch_mmu_flags_t cpp_vm_object_get_mapping_cache_policy(const VmObject* vmo);

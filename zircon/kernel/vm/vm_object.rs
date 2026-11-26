@@ -32,7 +32,7 @@ use page;
 use pin_init::{PinInit, pin_data};
 use vm_object_bindings as bindings;
 use zx_status::Status;
-use zx_types::zx_koid_t;
+use zx_types::{ZX_CACHE_POLICY_MASK, zx_koid_t};
 pub use zx_types::{zx_pager_vmo_stats_t, zx_vmo_lock_state_t};
 
 pub use bindings::{
@@ -658,7 +658,7 @@ impl<T: VmObjectInterface + ?Sized> VmObjectInterfaceExt for T {}
 /// Canary magic value of a live `VmObject`.
 const VMO_MAGIC: u32 = fbl::magic(b"VMO_");
 
-/// Lock class marker mirroring the C++ `VmObject::ChildListLock` singleton critical mutex.
+/// Lock class mirroring the C++ `VmObject::ChildListLock` singleton critical mutex.
 ///
 /// Usage of this lock happens on `VmObject` creation/deletion in situations where we are also
 /// either manipulating the heap and/or the `AllVmosLock`. As such this lock does not end up
@@ -667,9 +667,25 @@ const VMO_MAGIC: u32 = fbl::magic(b"VMO_");
 ///
 /// This lock is expected to be acquired after the VMO lock.
 ///
-/// The lock itself is owned by C++ and is not acquirable from Rust; this uninhabited marker only
-/// exists so that `VmObject` fields can declare that they are guarded by it.
-enum VmObjectChildListLockClass {}
+/// The singleton `Lock<CriticalMutex>` instance itself is owned by C++ and accessed via
+/// [`VmObject::child_list_lock`]; `LockdepTracked` reads the C++-initialized `LockClassId`
+/// directly from that instance.
+#[derive(Debug, Copy, Clone)]
+pub(super) struct VmObjectChildListLockClass;
+
+impl LockClass for VmObjectChildListLockClass {
+    const ID: *mut c_void = core::ptr::null_mut();
+    const FLAGS: ksync::LockFlags =
+        TrackedCriticalMutex::LOCK_FLAGS | ksync::LOCK_FLAGS_SINGLETON_LOCK;
+}
+
+/// Type alias for the singleton `VmObject::ChildListLock` mutex bridged from C++.
+pub(super) type VmObjectChildListMutex = KMutex<VmObjectChildListLockClass, TrackedCriticalMutex>;
+
+// Compile-time layout assertions against C++ `Lock<CriticalMutex>` for
+// `cpp_vm_object_child_list_lock`.
+zr::static_assert!(size_of::<VmObjectChildListMutex>() == bindings::kVmDeferredDeleteLockSize);
+zr::static_assert!(align_of::<VmObjectChildListMutex>() == bindings::kVmDeferredDeleteLockAlign);
 
 /// Lock class marker mirroring the C++ `VmObject::AllVmosLock` singleton critical mutex.
 ///
@@ -746,6 +762,10 @@ pub struct VmObject {
     /// extends it (see `VmObjectPaged::RESIZABLE` etc.).
     options: u32,
     /// `arch_mmu_flags_t` cache policy to use for mappings.
+    ///
+    /// Safety invariant: only ever contains bits within `ZX_CACHE_POLICY_MASK`, and any stored
+    /// policy is authorized for this VMO's backing memory (either the default unmapped policy set
+    /// at construction or a policy validated via `set_mapping_cache_policy`).
     cache_policy: KCell<ArchMmuFlags, VmObjectLockClass>,
     /// `btree::BTree` of every mapping, represented by its root node pointer.
     mapping_list_root: KCell<*mut c_void, VmObjectLockClass>,
@@ -1183,6 +1203,181 @@ impl VmObject {
         }
     }
 
+    /// Returns a reference to the singleton `VmObject::ChildListLock` mutex owned by C++.
+    #[inline]
+    pub(super) fn child_list_lock(&self) -> &'static VmObjectChildListMutex {
+        // SAFETY: Holding `&self` proves at least one live `VmObject` exists on the C++ heap,
+        // which strictly happens after `call_constructors()` has initialized the statically
+        // allocated `VmObject::ChildListLock` singleton (`'static` storage duration, non-null,
+        // aligned). `cpp_vm_object_child_list_lock` upcasts to `Lock<CriticalMutex>*`, whose
+        // layout, alignment, and lockdep semantics match `VmObjectChildListMutex` (size and
+        // alignment asserted above, and layout verified in `ksync`); its `class_id` field is
+        // immutable after static construction and its inner `Mutex` storage is interior-mutable.
+        unsafe { &*bindings::cpp_vm_object_child_list_lock().cast::<VmObjectChildListMutex>() }
+    }
+
+    /// Returns whether this VMO currently has any children.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `token` witnesses ownership of the singleton
+    /// `VmObject::ChildListLock` (obtained from [`VmObject::child_list_lock`], not another
+    /// `KMutex<VmObjectChildListLockClass, _>` instance).
+    #[inline]
+    pub(super) unsafe fn has_children_locked(
+        &self,
+        token: &LockToken<'_, VmObjectChildListLockClass>,
+    ) -> bool {
+        // SAFETY: Per `# Safety`, `token` witnesses the singleton `VmObject::ChildListLock`
+        // guarding `self.children_list_len`.
+        *unsafe { self.children_list_len.get(token) } != 0
+    }
+
+    /// Updates `self.cache_policy` while `self`'s object lock is held.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `token` witnesses exclusive ownership of `self`'s own object lock (not another VMO's).
+    /// - `cache_policy` contains only bits within `ZX_CACHE_POLICY_MASK`.
+    /// - Either `cache_policy` matches `self`'s existing cache policy, or `self` currently has no
+    ///   active mappings, children, or parent (this helper does not re-check those conditions).
+    /// - Mapping `self`'s memory with `cache_policy` satisfies
+    ///   [`VmObjectInterface::set_mapping_cache_policy`]'s `# Safety` contract (no conflicting
+    ///   memory attributes).
+    #[inline]
+    pub(super) unsafe fn set_cache_policy_locked(
+        &self,
+        token: &mut LockToken<'_, VmObjectLockClass>,
+        cache_policy: ArchMmuFlags,
+    ) {
+        debug_assert_eq!(cache_policy & !(ZX_CACHE_POLICY_MASK as ArchMmuFlags), 0);
+        // SAFETY: Per `# Safety`, `token` belongs to `self`'s own object lock guarding
+        // `self.cache_policy`.
+        *unsafe { self.cache_policy.get_mut(token) } = cache_policy;
+    }
+
+    /// Initializes `cache_policy` on a newly constructed, unpublished `VmObject`.
+    ///
+    /// Takes `*mut Self` rather than `Pin<&mut Self>` so only the `cache_policy` field is mutably
+    /// borrowed, avoiding retagging any other fields of `VmObject` (such as `children_list_head`'s
+    /// C++-initialized sentinel pointer).
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `this` is non-null, aligned for `VmObject`, points into a single live allocation covering
+    ///   at least `size_of::<VmObject>()` bytes, carries write provenance covering
+    ///   `(*this).cache_policy`, and points to an initialized `VmObject` that has not yet been
+    ///   published to any other thread, with no active Rust borrows of `(*this).cache_policy`.
+    /// - `cache_policy` contains only bits within `ZX_CACHE_POLICY_MASK`.
+    /// - `cache_policy` upholds `VmObject::cache_policy`'s invariant (either the default unmapped
+    ///   policy for a newly created VMO, or a policy authorized for `this`'s backing memory).
+    #[inline]
+    pub(super) unsafe fn init_cache_policy(this: *mut Self, cache_policy: ArchMmuFlags) {
+        debug_assert_eq!(cache_policy & !(ZX_CACHE_POLICY_MASK as ArchMmuFlags), 0);
+        // SAFETY: Per `# Safety`, `this` is aligned for `VmObject`, in bounds of a single live
+        // allocation, and valid for writes to `(*this).cache_policy` with exclusive unpublished
+        // access and no overlapping borrows. Field projection `&mut (*this).cache_policy` only
+        // borrows the `cache_policy` place without forming `&mut Self`.
+        let cell = unsafe { &mut (*this).cache_policy };
+        *cell.get_inner_mut() = cache_policy;
+    }
+
+    /// Copies `src`'s name into `self` while `src`'s object lock is held.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `_src_token` witnesses that `src`'s own object lock is currently held by the calling
+    ///   thread (with no active Rust `&mut` borrow of `src.name`).
+    /// - The calling thread has exclusive access to `self.name` (either by holding `self`'s own
+    ///   object lock or because `self` has not yet been published to any other thread), with no
+    ///   active Rust `&` or `&mut` borrow of `self.name`.
+    #[inline]
+    pub(super) unsafe fn copy_name_locked(
+        &self,
+        src: &VmObject,
+        _src_token: &LockToken<'_, VmObjectLockClass>,
+    ) {
+        // SAFETY: `self.base_raw()` and `core::ptr::from_ref(src)` point to live `VmObject`s whose
+        // `name` fields reside inside `UnsafeCell` (`KCell`). `cpp_vm_object_copy_name_locked`
+        // only reads `src->name_` and writes `self->name_`, and per `# Safety` `src`'s object lock
+        // is held and this thread has exclusive access to `self.name` with no overlapping Rust
+        // borrows.
+        unsafe {
+            bindings::cpp_vm_object_copy_name_locked(
+                self.base_raw(),
+                core::ptr::from_ref(src).cast(),
+            );
+        }
+    }
+
+    /// Adds this VMO to the global VMO list.
+    ///
+    /// Acquires `VmObject::AllVmosLock`, so the caller must be in blockable thread context and
+    /// must not hold `AllVmosLock` or any lock ordered after it (`VmObject::lock`,
+    /// `VmObject::ChildListLock`, or `VmObject::ChildObserverLock`).
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `self` is not already in the global VMO list (`!InGlobalList()`), and remains pinned and
+    ///   live at its address until removed via `RemoveFromGlobalList()` during destruction.
+    /// - All fields of `self` and its enclosing concrete subtype are fully initialized prior to
+    ///   this call, with no subsequent unsynchronized mutations, because concurrent
+    ///   `VmObject::ForEach` / `ForEachRef` readers may inspect `self` as soon as `AllVmosLock` is
+    ///   released.
+    #[inline]
+    pub(super) unsafe fn add_to_global_list(&self) {
+        // SAFETY: `self.as_raw()` returns a valid `VmObject` pointer carrying full enclosing
+        // allocation provenance (required because `ForEach`/`ForEachRef` may downcast entries via
+        // `FromVmObject()`). Per `# Safety`, `self` is fully initialized and not already in the
+        // global list, and remains pinned and live until removed during destruction.
+        unsafe {
+            bindings::cpp_vm_object_add_to_global_list(self.as_raw());
+        }
+    }
+
+    /// Adds `child` to this VMO's child list and returns true if the dispatcher matching `user_id`
+    /// should be notified about the first child being added.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `_token` witnesses exclusive ownership of the singleton `VmObject::ChildListLock`
+    ///   (obtained from [`VmObject::child_list_lock`], not another
+    ///   `KMutex<VmObjectChildListLockClass, _>` instance).
+    /// - `self` and `child` have the same concrete subtype (`self.is_paged() == child.is_paged()`),
+    ///   because `VmObjectPaged::RehomeChildrenOnDestroy()` downcasts every entry in
+    ///   `children_list_` via `VmObjectPaged::FromVmObject()`.
+    /// - `child` is distinct from `self` (`!core::ptr::eq(self, child)`), is not currently in any
+    ///   VMO's child list, and remains pinned and live at its address until removed via
+    ///   `RemoveChild` / `DropChildLocked`.
+    /// - `child` is removed from `self`'s child list before `self` is destroyed, and `self`
+    ///   remains pinned and live at its address until then (the intrusive list stores a sentinel
+    ///   derived from `&self.children_list_head`).
+    #[inline]
+    pub(super) unsafe fn add_child_locked(
+        &self,
+        _token: &mut LockToken<'_, VmObjectChildListLockClass>,
+        child: &VmObject,
+    ) -> bool {
+        // SAFETY: `self.base_raw()` points to a live `VmObject` (sufficient because
+        // `AddChildLocked` only reads `canary_` and mutates `UnsafeCell`-backed `children_list_`
+        // and `children_list_len_`, never downcasting `self`) and `child.as_raw()` carries full
+        // enclosing allocation provenance. Per `# Safety`, `_token` witnesses exclusive ownership
+        // of the singleton `VmObject::ChildListLock`, `self` and `child` are distinct instances of
+        // the same concrete subtype, `child` is not already in any child list, both remain pinned
+        // and live until `child` is removed, and `child` is removed before `self` is destroyed.
+        unsafe { bindings::cpp_vm_object_add_child_locked(self.base_raw(), child.as_raw()) }
+    }
+
     /// Sets the child observer for the VMO.
     ///
     /// The associated VmObjectDispatcher will set an observer to notify user mode.
@@ -1207,6 +1402,12 @@ impl VmObject {
         unsafe { bindings::cpp_vm_object_get_mapping_cache_policy(self.as_raw()) }
     }
 
+    /// Returns the mapping cache policy of the VMO while its object lock is held.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// The returned value satisfies `VmObject::cache_policy`'s safety invariant: it contains only
+    /// bits within `ZX_CACHE_POLICY_MASK` and is authorized for `self`'s backing memory.
     pub(super) fn get_mapping_cache_policy_locked(
         &self,
         _token: &LockToken<'_, VmObjectLockClass>,
@@ -2021,16 +2222,23 @@ mod tests {
         ChildType, VmDeferredDeleter, VmObject, VmObjectInterface, VmObjectPaged, VmObjectPhysical,
         VmObjectReadWriteOptions,
     };
+    use crate::kernel::types::PAddr;
     use crate::user_memory::UserMemory;
-    use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER};
+    use crate::vm::arch_vm_aspace::{
+        ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_UNCACHED,
+        ARCH_MMU_FLAG_UNCACHED_DEVICE,
+    };
     use crate::vm::pmm::{self, ALLOC_FLAG_ANY};
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_aspace::{Type as AspaceType, VmAspace};
     use core::mem::DropGuard;
     use fbl::{HasRefCount, RefPtr};
     use page::SIZE as PAGE_SIZE_USIZE;
-    use unittest::{expect_eq, expect_false, expect_ok, expect_true, unwrap_ok, unwrap_some};
+    use unittest::{
+        expect_eq, expect_err, expect_false, expect_ok, expect_true, unwrap_ok, unwrap_some,
+    };
     use zx_status::Status;
+    use zx_types::ZX_MAX_NAME_LEN;
     const PAGE_SIZE: u64 = PAGE_SIZE_USIZE as u64;
 
     /// Tests native `VmObject` accessors, `downcast_paged`, and `RefPtr::from_ref` lifecycle.
@@ -2149,6 +2357,119 @@ mod tests {
         expect_true!(
             vmo.lookup_contiguous(PAGE_SIZE, PAGE_SIZE).err() == Some(Status::OUT_OF_RANGE)
         );
+    }
+
+    /// Tests `VmObjectPhysical::create` and `create_child_slice` validation and inheritance.
+    #[test]
+    fn vm_object_physical_create_and_slice_test() {
+        // `create` argument validation.
+        expect_err!(VmObjectPhysical::create(PAddr(1), PAGE_SIZE_USIZE), Status::INVALID_ARGS);
+        expect_err!(
+            VmObjectPhysical::create(PAddr(PAGE_SIZE_USIZE), PAGE_SIZE_USIZE + 1),
+            Status::INVALID_ARGS
+        );
+        expect_err!(VmObjectPhysical::create(PAddr(PAGE_SIZE_USIZE), 0), Status::INVALID_ARGS);
+        expect_err!(
+            VmObjectPhysical::create(PAddr(usize::MAX - PAGE_SIZE_USIZE + 1), 2 * PAGE_SIZE_USIZE),
+            Status::INVALID_ARGS
+        );
+
+        // Two-page physical range (never mapped, so physical addresses are never accessed).
+        let base = PAddr(4 * PAGE_SIZE_USIZE);
+        let parent = unwrap_ok!(VmObjectPhysical::create(base, 2 * PAGE_SIZE_USIZE));
+        expect_eq!(parent.vmo().get_mapping_cache_policy(), ARCH_MMU_FLAG_UNCACHED);
+        expect_eq!(parent.child_type(), ChildType::kNotChild);
+        expect_eq!(parent.parent_user_id(), 0);
+        parent.vmo().set_user_id(0x4242);
+        expect_ok!(parent.vmo().set_name(b"phys-parent"));
+        // SAFETY: Neither `parent` nor any child slice created from it is ever mapped.
+        expect_ok!(unsafe { parent.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED_DEVICE) });
+
+        // `create_child_slice` argument validation and error precedence: alignment checks precede
+        // `MAX_SIZE` (`OUT_OF_RANGE`), which in turn precedes `in_range` (`INVALID_ARGS`).
+        expect_err!(parent.create_child_slice(1, PAGE_SIZE, false), Status::INVALID_ARGS);
+        expect_err!(parent.create_child_slice(0, 1, false), Status::INVALID_ARGS);
+        expect_err!(
+            parent.create_child_slice(1, VmObject::MAX_SIZE + PAGE_SIZE, false),
+            Status::INVALID_ARGS
+        );
+        expect_err!(
+            parent.create_child_slice(0, VmObject::MAX_SIZE + 1, false),
+            Status::INVALID_ARGS
+        );
+        expect_err!(
+            parent.create_child_slice(0, VmObject::MAX_SIZE + PAGE_SIZE, false),
+            Status::OUT_OF_RANGE
+        );
+        expect_err!(
+            parent.create_child_slice(PAGE_SIZE, 2 * PAGE_SIZE, false),
+            Status::INVALID_ARGS
+        );
+        expect_err!(parent.create_child_slice(3 * PAGE_SIZE, 0, false), Status::INVALID_ARGS);
+        expect_err!(
+            parent.create_child_slice(u64::MAX - PAGE_SIZE + 1, PAGE_SIZE, false),
+            Status::INVALID_ARGS
+        );
+
+        // Non-zero offset slice with `copy_name = true` inherits cache policy, name, and user_id.
+        let slice = unwrap_ok!(parent.create_child_slice(PAGE_SIZE, PAGE_SIZE, true));
+        expect_false!(slice.is_paged());
+        expect_eq!(slice.size(), PAGE_SIZE);
+        expect_eq!(slice.child_type(), ChildType::kSlice);
+        expect_eq!(slice.parent_user_id(), 0x4242);
+        expect_eq!(slice.get_mapping_cache_policy(), ARCH_MMU_FLAG_UNCACHED_DEVICE);
+        expect_eq!(parent.vmo().num_children(), 1);
+        expect_true!(
+            unwrap_ok!(slice.lookup_contiguous(0, PAGE_SIZE)) == PAddr(base.0 + PAGE_SIZE_USIZE)
+        );
+        let mut name_buf = [0u8; ZX_MAX_NAME_LEN];
+        slice.get_name(&mut name_buf);
+        expect_true!(&name_buf[..11] == b"phys-parent");
+        expect_eq!(name_buf[11], 0);
+
+        // Neither parent (has child) nor slice (has parent) may change cache policy.
+        // SAFETY: Neither VMO is ever mapped; per `set_mapping_cache_policy`'s contract both calls
+        // fail with `BAD_STATE` without modifying the cache policy.
+        expect_err!(
+            unsafe { parent.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) },
+            Status::BAD_STATE
+        );
+        // SAFETY: Neither VMO is ever mapped; per `set_mapping_cache_policy`'s contract both calls
+        // fail with `BAD_STATE` without modifying the cache policy.
+        expect_err!(
+            unsafe { slice.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) },
+            Status::BAD_STATE
+        );
+
+        // Zero-length slice with `copy_name = false` leaves name empty.
+        let empty_slice = unwrap_ok!(parent.create_child_slice(2 * PAGE_SIZE, 0, false));
+        expect_eq!(empty_slice.size(), 0);
+        expect_eq!(empty_slice.child_type(), ChildType::kSlice);
+        expect_eq!(parent.vmo().num_children(), 2);
+        let mut empty_name = [0xffu8; ZX_MAX_NAME_LEN];
+        empty_slice.get_name(&mut empty_name);
+        expect_eq!(empty_name[0], 0);
+
+        drop(empty_slice);
+        drop(slice);
+        expect_eq!(parent.vmo().num_children(), 0);
+        // Once all children are dropped, `parent` may change its cache policy again.
+        // SAFETY: `parent` is never mapped.
+        expect_ok!(unsafe { parent.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
+        expect_eq!(parent.vmo().get_mapping_cache_policy(), ARCH_MMU_FLAG_UNCACHED);
+
+        // Top-of-address-space VMO (`base + size == 2^64`) and a zero-length slice at
+        // `offset == size` exercise wrapping child-base calculation without overflow.
+        let top = unwrap_ok!(VmObjectPhysical::create(
+            PAddr(usize::MAX - PAGE_SIZE_USIZE + 1),
+            PAGE_SIZE_USIZE
+        ));
+        let top_empty_slice = unwrap_ok!(top.create_child_slice(PAGE_SIZE, 0, false));
+        expect_eq!(top_empty_slice.size(), 0);
+        expect_eq!(top_empty_slice.child_type(), ChildType::kSlice);
+        expect_err!(top_empty_slice.lookup_contiguous(0, PAGE_SIZE), Status::OUT_OF_RANGE);
+        drop(top_empty_slice);
+        drop(top);
     }
 
     /// Tests downcasting and recycling `RefPtr<VmObject>` created via `RefPtr::from_ref`.

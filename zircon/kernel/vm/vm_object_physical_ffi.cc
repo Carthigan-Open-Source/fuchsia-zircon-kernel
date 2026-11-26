@@ -6,8 +6,11 @@
 
 #include "vm/vm_object_physical_ffi.h"
 
-#include <zircon/types.h>
+#include <stdint.h>
+#include <sys/types.h>
 
+#include <fbl/alloc_checker.h>
+#include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
 
 #include "vm/vm_object_physical.h"
@@ -17,44 +20,16 @@ extern "C" {
 
 FFI_ALWAYS_INLINE void cpp_vm_object_physical_free(VmObjectPhysical* vmo) { delete vmo; }
 
-FFI_ALWAYS_INLINE VmObjectPhysical* cpp_vm_object_physical_create(paddr_t base, size_t size,
-                                                                  zx_status_t* out_status) {
-  fbl::RefPtr<VmObjectPhysical> vmo;
-  *out_status = VmObjectPhysical::Create(base, size, &vmo);
+FFI_ALWAYS_INLINE VmObjectPhysical* cpp_vm_object_physical_alloc(paddr_t base, uint64_t size,
+                                                                 bool is_slice,
+                                                                 uint64_t parent_user_id) {
+  fbl::AllocChecker ac;
+  auto vmo = fbl::AdoptRef<VmObjectPhysical>(
+      new (&ac) VmObjectPhysical(base, size, is_slice, parent_user_id));
+  if (!ac.check()) {
+    return nullptr;
+  }
   return fbl::ExportToRawPtr(&vmo);
-}
-
-// Note: We return the `ShouldClear` timeslice extension state as a boolean back to Rust,
-// and receive it back on release. This avoids using a `thread_local` variable to store the
-// token, which would trigger page faults during early boot before TLS is initialized.
-FFI_ALWAYS_INLINE bool cpp_vm_object_physical_child_list_lock_acquire()
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return VmObjectPhysical::ChildListLockAcquire() == CriticalMutex::ShouldClear::Yes;
-}
-
-FFI_ALWAYS_INLINE void cpp_vm_object_physical_child_list_lock_release(bool should_clear)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  VmObjectPhysical::ChildListLockRelease(should_clear ? CriticalMutex::ShouldClear::Yes
-                                                      : CriticalMutex::ShouldClear::No);
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_object_physical_has_children_locked(const VmObjectPhysical* vmo)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return vmo->has_children_locked();
-}
-
-FFI_ALWAYS_INLINE void cpp_vm_object_physical_set_cache_policy_locked(
-    VmObjectPhysical* vmo, arch_mmu_flags_t cache_policy) TA_NO_THREAD_SAFETY_ANALYSIS {
-  vmo->set_cache_policy_locked(cache_policy);
-}
-
-FFI_ALWAYS_INLINE VmObject* cpp_vm_object_physical_create_child_slice(VmObjectPhysical* vmo,
-                                                                      uint64_t offset,
-                                                                      uint64_t size, bool copy_name,
-                                                                      zx_status_t* out_status) {
-  fbl::RefPtr<VmObject> child;
-  *out_status = vmo->CreateChildSlice(offset, size, copy_name, &child);
-  return fbl::ExportToRawPtr(&child);
 }
 
 }  // extern "C"

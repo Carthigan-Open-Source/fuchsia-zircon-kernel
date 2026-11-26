@@ -123,6 +123,9 @@ enum class VmObjectReadWriteOptions : uint8_t {
 FBL_ENABLE_ENUM_BITS(VmObjectReadWriteOptions)
 
 extern "C" void cpp_vm_object_free(VmObject* vmo);
+extern "C" void cpp_vm_object_add_to_global_list(VmObject* vmo);
+extern "C" void* cpp_vm_object_child_list_lock();
+extern "C" void cpp_vm_object_copy_name_locked(VmObject* dst, const VmObject* src);
 extern "C" void rust_vm_object_expose_provenance(void* vmo);
 
 // Common VMO base class privately inherited (at offset 0, non-virtually) by `VmObjectPaged` and
@@ -373,6 +376,9 @@ class VmObject : public fbl::ContainableBaseClasses<
   [[gnu::noinline]] void fbl_recycle();
   friend class fbl::Recyclable<VmObject>;
   friend void ::cpp_vm_object_free(VmObject*);
+  friend void ::cpp_vm_object_add_to_global_list(VmObject*);
+  friend void* ::cpp_vm_object_child_list_lock();
+  friend void ::cpp_vm_object_copy_name_locked(VmObject*, const VmObject*);
   friend class VmDeferredDeleter;
   friend class VmObjectPaged;
   friend class VmObjectPhysical;

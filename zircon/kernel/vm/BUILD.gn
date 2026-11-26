@@ -658,7 +658,11 @@ kernel_bindgen_crate("vm-object-bindings") {
   notice_year = 2026
   function_allowlist = [
     "cpp_vm_deferred_deleter_do_deferred_delete",
+    "cpp_vm_object_add_child_locked",
     "cpp_vm_object_add_mapping_locked",
+    "cpp_vm_object_add_to_global_list",
+    "cpp_vm_object_child_list_lock",
+    "cpp_vm_object_copy_name_locked",
     "cpp_vm_object_free",
     "cpp_vm_object_get_mapping_cache_policy",
     "cpp_vm_object_get_mapping_cache_policy_locked",
@@ -882,21 +886,11 @@ kernel_bindgen_crate("vm-object-physical-bindings") {
 
   notice_year = 2026
   function_allowlist = [
-    "cpp_vm_object_physical_child_list_lock_acquire",
-    "cpp_vm_object_physical_child_list_lock_release",
-    "cpp_vm_object_physical_create",
-    "cpp_vm_object_physical_create_child_slice",
+    "cpp_vm_object_physical_alloc",
     "cpp_vm_object_physical_free",
-    "cpp_vm_object_physical_has_children_locked",
-    "cpp_vm_object_physical_set_cache_policy_locked",
   ]
   type_allowlist = [ "VmObjectPhysical" ]
-  type_blocklist = [
-    "VmObject",
-    "arch_mmu_flags_t",
-    "paddr_t",
-    "zx_status_t",
-  ]
+  type_blocklist = [ "paddr_t" ]
   opaque_types = [ "VmObjectPhysical" ]
   function_blocklist = [ "VmObjectPhysical_.*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
@@ -904,17 +898,11 @@ kernel_bindgen_crate("vm-object-physical-bindings") {
   # vm_object_physical.rs asserts that its VmObjectPhysical matches the layout
   # of this binding, so check the binding against the C++ layout.
   layout_tests = true
-  deps = [
-    ":vm-object-bindings",
-    "//sdk/rust/zx-types",
-  ]
+  deps = [ "//sdk/rust/zx-types" ]
 
   raw_lines = [
     "#![no_std]",
-    "use vm_object_bindings::VmObject;",
-    "use vm_object_bindings::arch_mmu_flags_t;",
     "use zx_types::zx_paddr_t as paddr_t;",
-    "use zx_types::zx_status_t;",
   ]
 }
 
