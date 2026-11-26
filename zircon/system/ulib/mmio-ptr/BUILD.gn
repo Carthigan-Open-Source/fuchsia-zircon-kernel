@@ -44,6 +44,9 @@ zx_library("mmio-ptr") {
   stable = true
   visibility = [ "//*" ]
   sdk = "source"
+  if (is_kernel) {
+    public_deps = [ "//zircon/kernel/lib/libc:headers" ]
+  }
 }
 
 source_set("wrappers") {

@@ -10,9 +10,20 @@
 #include <zircon/assert.h>
 
 #include <bitset>
+#include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 namespace arch {
+
+namespace internal {
+
+// TODO(https://fxbug.dev/576429543): Remove once C++ RiscvFeatures callers are ported to Rust.
+extern "C" void rust_arch_riscv_features_set_many(uint64_t& bits, uint16_t& cbom_size_inout,
+                                                  uint16_t& cboz_size_inout, const uint8_t* isa_ptr,
+                                                  size_t isa_len);
+
+}  // namespace internal
 
 // An enumeration of RISC-V features.
 //
@@ -67,7 +78,14 @@ class RiscvFeatures {
   }
 
   // Sets all features referenced in an ISA string.
-  RiscvFeatures& SetMany(std::string_view isa_string);
+  RiscvFeatures& SetMany(std::string_view isa_string) {
+    uint64_t bits = bits_.to_ullong();
+    internal::rust_arch_riscv_features_set_many(bits, cbom_size_, cboz_size_,
+                                                reinterpret_cast<const uint8_t*>(isa_string.data()),
+                                                isa_string.size());
+    bits_ = std::bitset<static_cast<size_t>(RiscvFeature::kMax)>(bits);
+    return *this;
+  }
 
   uint16_t cbom_size() const { return cbom_size_; }
   uint16_t cboz_size() const { return cboz_size_; }

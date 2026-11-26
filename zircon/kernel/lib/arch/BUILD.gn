@@ -7,6 +7,8 @@
 import("//build/config/zircon/standard.gni")
 import("//build/cpp/library_headers.gni")
 import("//build/rust/rustc_library.gni")
+import("//build/rust/rustc_staticlib.gni")
+import("//build/toolchain/toolchain_environment.gni")
 import("//build/zircon/zircon_cpu.gni")
 import("//zircon/system/ulib/hwreg/hwreg_asm_header.gni")
 
@@ -66,14 +68,26 @@ static_library("arch") {
 
   complete_static_lib = true
 
-  sources = [
-    "cpuid.cc",
-    "riscv64-features.cc",
-  ]
+  sources = [ "cpuid.cc" ]
 
   if (is_fuchsia || is_kernel) {
     deps = [ zircon_cpu ]
   }
+
+  if (toolchain_environment == "kernel.phys" || is_host ||
+      (is_fuchsia && zircon_toolchain == false)) {
+    public_deps += [ ":arch-staticlib" ]
+    public_configs = [ ":arch-staticlib.config" ]
+  }
+}
+
+# `complete_static_lib = true` targets (such as `:arch` and
+# `//zircon/kernel/phys/runtime`) only repackage `.o` object files and do not
+# propagate `static_library` (including `rustc_staticlib`) link inputs to
+# dependents, so expose the archive via `libs` in `public_configs`.
+config("arch-staticlib.config") {
+  visibility = [ ":*" ]
+  libs = [ "$target_out_dir/lib_arch_staticlib_rustc_static.a" ]
 }
 
 group("tests") {
@@ -212,4 +226,15 @@ rustc_library("arch-rs") {
   # spin-wait intrinsics (`arch::yield`) can use `#[coverage(off)]`.
   configs += [ "//build/config/rust:no_features" ]
   configs -= [ "//build/config/rust:no_features" ]
+}
+
+rustc_staticlib("arch-staticlib") {
+  edition = "2024"
+  dynamic_libstd = false
+  source_root = "src/ffi.rs"
+  sources = [ "src/ffi.rs" ]
+  deps = [ ":arch-rs" ]
+  if (is_kernel) {
+    features = [ "no_std_panic" ]
+  }
 }
