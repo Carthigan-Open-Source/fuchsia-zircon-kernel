@@ -6,7 +6,7 @@
 
 //! ARM64 hypervisor support.
 
-mod el2_cpu_state_ffi;
+mod el2_cpu_state;
 pub mod gic;
 pub mod guest;
 mod guest_ffi;

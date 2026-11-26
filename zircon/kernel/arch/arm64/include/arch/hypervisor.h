@@ -27,10 +27,8 @@
 
 static constexpr uint8_t kNumGroups = 2;
 // See CoreLink GIC-400, Section 2.3.2 PPIs.
-static constexpr uint32_t kMaintenanceVector = 25;
 static constexpr uint32_t kTimerVector = 27;
 static constexpr uint16_t kNumInterrupts = 256;
-static_assert(kMaintenanceVector < kNumInterrupts, "Maintenance vector is out of range");
 static_assert(kTimerVector < kNumInterrupts, "Timer vector is out of range");
 
 typedef struct zx_port_packet zx_port_packet_t;

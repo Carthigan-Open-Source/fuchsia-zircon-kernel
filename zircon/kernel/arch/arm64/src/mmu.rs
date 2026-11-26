@@ -3677,6 +3677,17 @@ impl ArmArchVmAspace {
         if !self.is_shared() && !self.is_unified() {
             let locked = LockedAspace::new(self, &a);
             locked.assert_empty_locked();
+            if self.aspace_type == ArmAspaceType::kGuest
+                && self.asid.load(Ordering::Relaxed) != MMU_ARM64_UNUSED_ASID
+            {
+                // Flush any remaining Stage-2 TLB entries for this VMID and detach the VMID before
+                // the caller releases it via `free_vmid`, even if a `VmAddressRegion` still keeps
+                // the `VmAspace` alive past `Guest`'s drop.
+                dsb_ish();
+                locked.flush_asid();
+                dsb_ish();
+                self.asid.store(MMU_ARM64_UNUSED_ASID, Ordering::Relaxed);
+            }
         }
     }
 
@@ -3725,14 +3736,16 @@ impl ArmArchVmAspace {
 
         locked.assert_empty_locked();
 
-        // Need a DSB to synchronize any page table updates prior to flushing the TLBs.
-        dsb_ish();
+        if self.asid.load(Ordering::Relaxed) != MMU_ARM64_UNUSED_ASID {
+            // Need a DSB to synchronize any page table updates prior to flushing the TLBs.
+            dsb_ish();
 
-        // Flush the ASID or VMID associated with this aspace
-        locked.flush_asid();
+            // Flush the ASID or VMID associated with this aspace
+            locked.flush_asid();
 
-        // Need a DSB to ensure all other cpus have fully processed the TLB flush.
-        dsb_ish();
+            // Need a DSB to ensure all other cpus have fully processed the TLB flush.
+            dsb_ish();
+        }
 
         // Free any ASID.
         if self.aspace_type == ArmAspaceType::kUser {

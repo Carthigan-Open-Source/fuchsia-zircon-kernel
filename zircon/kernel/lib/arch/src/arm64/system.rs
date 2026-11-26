@@ -447,8 +447,7 @@ layout!({
         let hwu61 @ 27;
         let hwu60 @ 26;
         let hwu59 @ 25;
-        let __ @ 24;
-        let __ @ 23 = 1;
+        let __ @ 24..23;
         let hd @ 22;
         let ha @ 21;
         let __ @ 20;
@@ -1058,5 +1057,12 @@ mod tests {
         let mpidr =
             *MultiprocessorAffinityRegister::new().set_aff0(1).set_aff1(2).set_aff2(3).set_aff3(4);
         assert_eq!(mpidr.affinity(), 0x04_0003_0201);
+    }
+
+    #[test]
+    fn virtualization_translation_control_register() {
+        assert_eq!(VirtualizationTranslationControlRegister::new().bits(), 1 << 31);
+        assert_eq!(VirtualizationTranslationControlRegister::RSVD1_MASK, 1 << 31);
+        assert_eq!(VirtualizationTranslationControlRegister::RSVD1_MASK & (1 << 23), 0);
     }
 }

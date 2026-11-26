@@ -9,7 +9,6 @@
 pub mod aspace;
 mod aspace_ffi;
 pub mod cpu;
-mod cpu_ffi;
 #[cfg(ktest)]
 pub mod hypervisor_unittest;
 pub mod interrupt_tracker;

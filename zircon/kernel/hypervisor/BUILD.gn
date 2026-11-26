@@ -39,7 +39,6 @@ kernel_rust_mod("hypervisor-rs") {
     "aspace.rs",
     "aspace_ffi.rs",
     "cpu.rs",
-    "cpu_ffi.rs",
     "hypervisor_unittest.rs",
     "interrupt_tracker.rs",
     "interrupt_tracker_ffi.rs",

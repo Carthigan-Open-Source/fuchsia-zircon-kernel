@@ -19,7 +19,7 @@ use zr::static_assert;
 use zx_status::Status;
 use zx_types::{ZX_GUEST_TRAP_BELL, ZX_GUEST_TRAP_IO, ZX_GUEST_TRAP_MEM, zx_gpaddr_t, zx_vaddr_t};
 
-use super::el2_cpu_state_ffi::{alloc_vmid, free_vmid};
+use super::el2_cpu_state::{alloc_vmid, free_vmid};
 use crate::arch_rs::arm64::{arm64_get_boot_el, arm64_mmu_features_vhe};
 use crate::arch_rs::ops::num_spinlocks_held;
 use crate::arch_rs::{blocking_disallowed, ints_disabled};
@@ -86,9 +86,10 @@ static_assert!(align_of::<VpidAllocator>() == align_of::<bindings::VpidAllocator
 /// C++ `Vcpu` accesses its guest. C++ must only mutate the guest through Rust exports that take
 /// shared references and rely on interior mutability, as Rust may hold a `&Guest` concurrently.
 ///
-/// Dropping a guest drops `gpa` (calling `VmAspace::destroy()` to unmap and flush Stage-2
-/// mappings, and destroying `ArmArchVmAspace` immediately if no `VmAddressRegion` handle outlives
-/// the guest) before freeing `vmid` (`free_vmid`) and dropping the remaining fields.
+/// Dropping a guest drops `gpa` (calling `VmAspace::destroy()` ->
+/// `ArmArchVmAspace::disable_updates()` to unmap Stage-2 mappings and flush/detach `vmid` even if
+/// a `VmAddressRegion` handle outlives the guest) before freeing `vmid` (`free_vmid`) and dropping
+/// the remaining fields.
 ///
 /// # Safety-usable invariant
 ///
@@ -97,7 +98,7 @@ static_assert!(align_of::<VpidAllocator>() == align_of::<bindings::VpidAllocator
 /// - The kernel is executing at EL2 with `FEAT_VHE` enabled (`arm64_get_boot_el() >= 2 &&
 ///   arm64_mmu_features_vhe()`).
 /// - `El2CpuState` is active with `VTCR_EL2` (including `VTCR_EL2.VS` matching `vmid`'s width)
-///   configured and `kMaintenanceVector` unmasked on all CPUs online at creation (and on all
+///   configured and `MAINTENANCE_VECTOR` unmasked on all CPUs online at creation (and on all
 ///   online CPUs provided no CPU hotplug or cold secondary-CPU bringup occurs while guests are
 ///   active; see TODO on `alloc_vmid`), and remains active until `Guest` is dropped.
 /// - A GIC hardware interface is registered (`arm_gic_hw_interface_register`).
@@ -143,7 +144,7 @@ impl Guest {
     ///
     /// On `Ok(guest)`, `guest` satisfies the [`Guest`] type invariants: the kernel is executing at
     /// EL2 with `FEAT_VHE` enabled, `El2CpuState` is active with `VTCR_EL2` (matching `vmid`'s
-    /// width) and `kMaintenanceVector` configured on all CPUs online at creation (assuming no CPU
+    /// width) and `MAINTENANCE_VECTOR` configured on all CPUs online at creation (assuming no CPU
     /// hotplug or cold secondary-CPU bringup while guests are active; see TODO on `alloc_vmid`), a
     /// GIC hardware interface is registered, and `gpa.arch_aspace()` is assigned a valid, unique
     /// non-zero VMID.
@@ -154,17 +155,13 @@ impl Guest {
         }
         assert!(!ints_disabled() && !blocking_disallowed() && num_spinlocks_held() == 0);
 
-        // SAFETY:
-        // - `arm64_get_boot_el() >= 2 && arm64_mmu_features_vhe()` was checked above.
-        // - The assertion above guarantees a normal thread context (`!ints_disabled()`,
-        //   `!blocking_disallowed()`, and no spinlocks held).
-        // - `Guest::create` is only invoked from userspace syscalls or kernel unit tests after
-        //   `platform_driver_handoff_early` / `platform_driver_handoff_post_vm` (which register
-        //   the GIC with `pdev_interrupt` and `arm_gic_hw_interface_register`) and
-        //   `LK_INIT_LEVEL_SMP_READY` have completed so all boot CPUs are online (CPU hotplug and
-        //   cold secondary-CPU bringup are not used while guests are active; see TODO on
-        //   `alloc_vmid`).
-        let vmid = unsafe { alloc_vmid() }?;
+        // `arm64_get_boot_el() >= 2 && arm64_mmu_features_vhe()` was checked above, the assertion
+        // above guarantees a normal thread context, and `Guest::create` is only invoked from
+        // userspace syscalls or kernel unit tests after `platform_driver_handoff_early` /
+        // `platform_driver_handoff_post_vm` and `LK_INIT_LEVEL_SMP_READY` have completed so all
+        // boot CPUs are online (CPU hotplug and cold secondary-CPU bringup are not used while
+        // guests are active; see TODO on `alloc_vmid`).
+        let vmid = alloc_vmid()?;
         let guest = (|| {
             let gpa = GuestPhysicalAspace::create()?;
             // SAFETY:
@@ -174,13 +171,13 @@ impl Guest {
             //   `gpa.arch_aspace()`.
             // - `arm64_get_boot_el() >= 2 && arm64_mmu_features_vhe()` checked above guarantees the
             //   kernel is executing at EL2 with `FEAT_VHE` enabled.
-            // - By `alloc_vmid()`'s postconditions, `vmid` is a freshly allocated, non-zero VMID
-            //   within the active hardware VMID width (`VTCR_EL2.VS`).
+            // - By `alloc_vmid()`'s `# Safety-usable invariant`, `vmid` is a freshly allocated,
+            //   non-zero VMID within the active hardware VMID width (`VTCR_EL2.VS`).
             // - `vmid` is not reassigned to another guest until `gpa` is dropped (either on early
             //   error return or in `PinnedDrop::drop` before `free_vmid`), which runs
-            //   `VmAspace::destroy()` to unmap and flush all Stage-2 mappings before `vmid` can be
-            //   reused (deferred `ArmArchVmAspace::destroy()` if a `VmAddressRegion` handle
-            //   outlives `Guest` only runs a benign redundant `arm64_el2_tlbi_vmid` on `vmid`).
+            //   `VmAspace::destroy()` -> `ArmArchVmAspace::disable_updates()` to unmap, flush, and
+            //   detach `vmid` before `vmid` can be reused (even if a `VmAddressRegion` handle
+            //   outlives `Guest`).
             unsafe { gpa.arch_aspace().arch_set_asid(vmid) };
 
             kalloc::Box::try_pin_init(Self::init(vmid, gpa))
@@ -278,15 +275,15 @@ impl PinnedDrop for Guest {
         let vmid = *this.vmid;
         // Destroy and release `gpa` before freeing `vmid`. Assigning
         // `GuestPhysicalAspace::default()` drops the live `GuestPhysicalAspace`
-        // (`VmAspace::destroy()`), unmapping and flushing Stage-2 mappings via
-        // `ConsistencyManager` before returning; `ArmArchVmAspace::destroy()`
-        // (`arm64_el2_tlbi_vmid`) runs in `VmAspace::drop`, either immediately or once the last
-        // `RefPtr<VmAspace>` drops if a `VmAddressRegion` handle outlives `Guest`.
+        // (`VmAspace::destroy()`), unmapping Stage-2 mappings and calling
+        // `ArmArchVmAspace::disable_updates()` to flush `vmid` and detach it
+        // (`MMU_ARM64_UNUSED_ASID`) even if a `VmAddressRegion` handle outlives `Guest`.
         *this.gpa = GuestPhysicalAspace::default();
         // SAFETY: `vmid` was allocated by `alloc_vmid` in `Guest::create`, has not yet been freed,
-        // `gpa` has been destroyed above, `crate::object::Vcpu::create`'s `# Safety` contract
-        // requires all `Vcpu`s referencing this `Guest` to be destroyed before `Guest` is dropped,
-        // and the assertion above verified normal thread context.
+        // `gpa`'s `ArchVmAspace` has flushed and detached `vmid` above,
+        // `crate::object::Vcpu::create`'s `# Safety` contract requires all `Vcpu`s referencing this
+        // `Guest` to be destroyed before `Guest` is dropped, and the assertion above verified
+        // normal thread context.
         unsafe { free_vmid(vmid) }.expect("failed to free VMID");
     }
 }

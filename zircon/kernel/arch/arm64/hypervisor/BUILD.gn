@@ -10,7 +10,6 @@ import("//zircon/kernel/kernel_rust_mod.gni")
 source_set("hypervisor") {
   sources = [
     "el2.S",
-    "el2_cpu_state.cc",
     "gic/el2.S",
     "vcpu.cc",
     "vcpu_ffi.cc",
@@ -20,7 +19,6 @@ source_set("hypervisor") {
     "//sdk/lib/fit",
     "//zircon/kernel/dev/interrupt/gic/common",
     "//zircon/kernel/hypervisor:headers",
-    "//zircon/kernel/lib/id_allocator",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/page",
   ]
@@ -88,7 +86,7 @@ kernel_bindgen_crate("hypervisor-bindings") {
 
 kernel_rust_mod("hypervisor-rs") {
   sources = [
-    "el2_cpu_state_ffi.rs",
+    "el2_cpu_state.rs",
     "gic/gicv2.rs",
     "gic/gicv3.rs",
     "gic/mod.rs",
@@ -104,6 +102,7 @@ kernel_rust_mod("hypervisor-rs") {
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/kalloc",
+    "//src/lib/ksync",
     "//src/lib/lazy_init:lazy_init_rs",
     "//src/lib/regio",
     "//src/lib/zr",
@@ -116,6 +115,7 @@ kernel_rust_mod("hypervisor-rs") {
     "//zircon/kernel/lib/arch:arch-rs",
     "//zircon/kernel/lib/debug",
     "//zircon/kernel/lib/id_allocator:id-allocator-rs",
+    "//zircon/kernel/lib/init:init_rust",
     "//zircon/kernel/lib/page:page-rs",
     "//zircon/system/ulib/affine/rust:affine",
     "//zircon/system/ulib/fbl/rust:fbl",
@@ -125,25 +125,19 @@ kernel_rust_mod("hypervisor-rs") {
 
 kernel_bindgen_crate("guest-bindings") {
   visibility = [ ":*" ]
-  headers = [
-    "//zircon/kernel/arch/arm64/include/arch/hypervisor.h",
-    "el2_cpu_state_priv.h",
-  ]
+  headers = [ "//zircon/kernel/arch/arm64/include/arch/hypervisor.h" ]
   non_rust_deps = [
     "//zircon/kernel/arch/arm64:headers",
     "//zircon/kernel/hypervisor:headers",
-    "//zircon/kernel/lib/id_allocator:headers",
   ]
   cpp = true
 
   notice_year = 2026
 
-  # Layout contract and temporary VMID FFI bindings: the Rust `Guest` asserts
-  # its size, alignment and field offsets against the C++ `Guest`. The
-  # remaining field types are opaque C++ facades over Rust types, so only their
-  # sizes and alignments are taken from C++. `cpp_alloc_vmid` and
-  # `cpp_free_vmid` provide temporary FFI bindings until `el2_cpu_state.cc` is
-  # ported to Rust.
+  # Layout contract: the Rust `Guest` asserts its size, alignment and field
+  # offsets against the C++ `Guest`. The remaining field types are opaque C++
+  # facades over Rust types, so only their sizes and alignments are taken from
+  # C++.
   type_allowlist = [
     "Guest",
     "VpidAllocator",
@@ -157,23 +151,12 @@ kernel_bindgen_crate("guest-bindings") {
   ]
 
   # bindgen still emits nested types of allowlisted opaque classes.
-  type_blocklist = [
-    "hypervisor::TrapMap_LockType",
-    "zx_status_t",
-  ]
-  function_allowlist = [
-    "cpp_alloc_vmid",
-    "cpp_free_vmid",
-  ]
-  function_blocklist = [ ".*::.*" ]
+  type_blocklist = [ "hypervisor::TrapMap_LockType" ]
+  function_blocklist = [ ".*" ]
   var_allowlist = [ "Guest_kMaxGuestVcpus" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [ "//sdk/rust/zx-types" ]
   expect_lints = [ "non_upper_case_globals" ]
-  raw_lines = [
-    "#![no_std]",
-    "pub use zx_types::zx_status_t;",
-  ]
+  raw_lines = [ "#![no_std]" ]
 }
 
 group("kernel-tests") {

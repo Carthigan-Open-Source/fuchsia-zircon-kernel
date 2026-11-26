@@ -219,6 +219,9 @@ zr::static_assert!(
 /// size due to the 40-bit physical address range on Cortex-A53.
 pub const MMU_GUEST_SIZE_SHIFT: usize = aspace_bindings::MMU_GUEST_SIZE_SHIFT as usize;
 
+/// Default `VTCR_EL2` flags for Stage-2 guest translation (`MMU_VTCR_EL2_FLAGS` in `mmu.h`).
+pub const MMU_VTCR_EL2_FLAGS: u64 = aspace_bindings::kMmuVtcrEl2Flags;
+
 // Submodule names the rest of the kernel resolves directly under `arch::arm64`: the arch API
 // contract checked by `assert_arch_signatures!` in //zircon/kernel/arch/src/api.rs, and
 // `arch_curr_cpu_num`, as riscv64 has it.

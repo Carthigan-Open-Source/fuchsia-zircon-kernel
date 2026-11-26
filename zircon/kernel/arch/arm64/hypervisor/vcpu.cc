@@ -15,14 +15,13 @@
 #include <dev/interrupt/arm_gic_common.h>
 #include <dev/interrupt/arm_gic_hw_interface.h>
 #include <hypervisor/aspace.h>
-#include <hypervisor/cpu.h>
 #include <hypervisor/ktrace.h>
+#include <kernel/mp.h>
 #include <kernel/stats.h>
 #include <ktl/utility.h>
 #include <vm/physmap.h>
 #include <vm/pmm.h>
 
-#include "el2_cpu_state_priv.h"
 #include "vmexit_priv.h"
 
 static constexpr uint32_t kGichHcrEn = 1u << 0;

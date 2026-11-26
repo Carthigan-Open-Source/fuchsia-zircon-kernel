@@ -40,6 +40,7 @@ constexpr uint64_t kMmuTcrTbi0 = MMU_TCR_TBI0;
 constexpr uint64_t kMmuTcrFlagsKernel = MMU_TCR_FLAGS_KERNEL;
 constexpr uint64_t kMmuTcrFlagsUser = MMU_TCR_FLAGS_USER;
 constexpr uint64_t kMmuTcrFlagsUserRestricted = MMU_TCR_FLAGS_USER_RESTRICTED;
+constexpr uint64_t kMmuVtcrEl2Flags = MMU_VTCR_EL2_FLAGS;
 
 constexpr uint64_t kMmuPteValid = MMU_PTE_VALID;
 constexpr uint64_t kMmuPteDescriptorInvalid = MMU_PTE_DESCRIPTOR_INVALID;
