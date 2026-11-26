@@ -20,7 +20,8 @@ use crate::kernel::thread::{ScopedMemoryStall, THREAD_SIGNAL_SUSPEND, ThreadPtr}
 use crate::ksync_kernel::TrackedMutex;
 use crate::platform_rs::timer::{DurationMono, current_mono_time};
 use crate::vm::page_source::{
-    PageProvider, PageProviderTag, PageRequest, PageRequestType, PageSource, PageSourceProperties,
+    OwnedPageProvider, PageProvider, PageProviderTag, PageRequest, PageRequestType, PageSource,
+    PageSourceProperties,
 };
 use crate::vm::vm::{vm_ktrace_duration, vm_ktrace_flow_begin, vm_ktrace_flow_end};
 use boot_options::BootOptions;
@@ -113,12 +114,17 @@ impl PagerProxy {
         Ok(unsafe { RefPtr::from_raw(out_proxy) })
     }
 
-    /// Converts a reference to `proxy` into a reference to its `PageProvider` base.
-    pub fn as_page_provider(proxy: RefPtr<Self>) -> RefPtr<PageProvider> {
+    /// Converts a reference to `proxy` into an owned handle to its `PageProvider` base.
+    pub fn as_page_provider(proxy: RefPtr<Self>) -> OwnedPageProvider {
         let raw = RefPtr::into_raw(proxy).cast_mut();
-        // SAFETY: `raw` is an owned reference to a live `PagerProxy`. The `PageProvider` base
-        // shares the `PagerProxy`'s reference count, so the owned reference is transferred.
-        unsafe { RefPtr::from_raw(cpp_pager_proxy_as_page_provider(raw)) }
+        // SAFETY: `raw` is an owned reference to a live, initialized, C++-heap-allocated
+        // `PagerProxy` carrying full `PagerProxy` allocation provenance.
+        // `cpp_pager_proxy_as_page_provider` upcasts `PagerProxy*` to its `PageProvider` base
+        // subobject while preserving that provenance. The `PageProvider` base shares the
+        // `PagerProxy`'s adopted reference count and is deallocatable via
+        // `cpp_page_provider_free`, transferring ownership of one reference to
+        // `OwnedPageProvider::from_raw`.
+        unsafe { OwnedPageProvider::from_raw(cpp_pager_proxy_as_page_provider(raw)) }
     }
 
     /// Returns a reference to the underlying state object.

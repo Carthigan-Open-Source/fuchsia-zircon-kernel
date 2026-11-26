@@ -10,7 +10,7 @@ use crate::vm::arch_vm_aspace::{
 };
 use crate::vm::attribution::{AttributionCounts, FractionalBytes};
 use crate::vm::page::VmPagePtr;
-use crate::vm::page_source::{PageProvider, PageSource};
+use crate::vm::page_source::{OwnedPageProvider, PageProvider, PageSource};
 use crate::vm::pmm;
 use crate::vm::scanner::AutoVmScannerDisable;
 use crate::vm::vm_aspace::VmAspace;
@@ -45,9 +45,10 @@ unsafe extern "C" {
     /// [`crate::kernel::thread::current_memory_allocation_state_is_enabled`] is `true`).
     ///
     /// On return, the pointer is either null on allocation failure, or a non-null, aligned pointer
-    /// to a live C++-heap-allocated `PageProvider` whose `fbl::RefCounted` base has been adopted
-    /// with a reference count of 1 transferred to the caller and that is deallocatable via
-    /// `<PageProvider as Recyclable>::recycle`.
+    /// to the `PageProvider` base subobject of a live, initialized, C++-heap-allocated
+    /// `StubPageProvider` carrying full derived-object allocation provenance, whose
+    /// `fbl::RefCounted` base has been adopted with a reference count of 1 transferred to the
+    /// caller and that is deallocatable via `cpp_page_provider_free`.
     fn cpp_create_stub_page_provider(trap_dirty: bool, ignore_requests: bool) -> *mut PageProvider;
 }
 
@@ -91,10 +92,11 @@ pub fn make_partially_committed_pager_vmo<const C: usize>(
     // that blocking and memory allocation are permitted on the current thread.
     let raw_pager = unsafe { cpp_create_stub_page_provider(trap_dirty, ignore_requests) };
     // SAFETY: By `cpp_create_stub_page_provider`'s postcondition, `raw_pager` is either null or a
-    // non-null, aligned pointer to a live `PageProvider` with an already-adopted reference count
-    // of 1 transferred to this caller and deallocatable via
-    // `<PageProvider as Recyclable>::recycle`, satisfying `RefPtr::try_from_raw`.
-    let pager = unsafe { RefPtr::try_from_raw(raw_pager) }.ok_or(Status::NO_MEMORY)?;
+    // non-null, aligned pointer to the `PageProvider` base subobject of a live, initialized,
+    // C++-heap-allocated `StubPageProvider` carrying full derived-object allocation provenance,
+    // with an already-adopted reference count of 1 transferred to this caller and allocation
+    // deallocatable via `cpp_page_provider_free`, satisfying `OwnedPageProvider::try_from_raw`.
+    let pager = unsafe { OwnedPageProvider::try_from_raw(raw_pager) }.ok_or(Status::NO_MEMORY)?;
 
     let src = PageSource::create(pager)?;
 

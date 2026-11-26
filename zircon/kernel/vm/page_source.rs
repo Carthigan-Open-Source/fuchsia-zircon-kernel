@@ -639,46 +639,17 @@ impl PageRequest {
 /// This is a facade for the C++ `PageProvider` interface, whose virtual methods are reached
 /// through the `cpp_page_provider_*` shims in `page_source_ffi.cc`. The object is owned by C++,
 /// and Rust only ever observes it through pointers handed over the FFI boundary.
+///
+/// `PageProvider` intentionally does not implement `HasRefCount` or `Recyclable`, so callers
+/// cannot form `RefPtr<PageProvider>` directly or narrow pointer provenance via `&PageProvider` +
+/// `RefPtr::from_ref`. Owned references are held via [`OwnedPageProvider`] instead.
 #[repr(C)]
 pub struct PageProvider {
     raw: Opaque<bindings::PageProvider>,
     phantom: PhantomData<PhantomPinned>,
 }
 
-impl HasRefCount for PageProvider {
-    fn ref_count(&self) -> &RefCounted {
-        // SAFETY: `self.as_raw()` points to an initialized C++ `PageProvider`, and
-        // `cpp_page_provider_get_ref_counted` returns a valid pointer to its `fbl::RefCounted`
-        // base.
-        unsafe {
-            &*(bindings::cpp_page_provider_get_ref_counted(self.as_raw()).cast::<RefCounted>())
-        }
-    }
-}
-
-// SAFETY: `PageProvider` is a C++ `fbl::RefCounted` object freed via `cpp_page_provider_free`.
-unsafe impl Recyclable for PageProvider {
-    unsafe fn recycle(ptr: NonNull<Self>) {
-        // SAFETY: Caller guarantees `ptr` points to a valid `PageProvider` with zero remaining
-        // references.
-        unsafe {
-            bindings::cpp_page_provider_free(ptr.as_ptr().cast());
-        }
-    }
-}
-
-// SAFETY: `PageProvider` implementations are internally synchronized and may be used from any
-// thread.
-unsafe impl Send for PageProvider {}
-// SAFETY: See the `Send` implementation above.
-unsafe impl Sync for PageProvider {}
-
 impl PageProvider {
-    /// Domain-specific conversion: returns raw pointer for `PageProvider`.
-    fn as_raw(&self) -> *mut bindings::PageProvider {
-        self.raw.get()
-    }
-
     // Methods a PageProvider implementation can use to retrieve fields from a PageRequest.
 
     /// Returns the type of `request`.
@@ -717,16 +688,138 @@ impl PageProvider {
         debug_assert!(request.is_provider_owned());
         request.vmo_id.load(Ordering::Relaxed)
     }
+}
 
-    /// The returned properties can assumed to be const and never change. As such the caller may
-    /// cache them.
+/// Private ref-counted facade for the C++ `PageProvider` base subobject.
+///
+/// Kept module-private so code outside `page_source` cannot obtain `&PageProviderInner` or call
+/// `RefPtr::from_ref` (which would narrow provenance to `size_of::<bindings::PageProvider>()` and
+/// invalidate derived-subclass accesses across virtual dispatch and `delete`). Every
+/// `RefPtr<PageProviderInner>` is constructed via [`OwnedPageProvider::from_raw`] (or cloned from
+/// one) and carries full derived-object allocation provenance.
+#[repr(transparent)]
+struct PageProviderInner(PageProvider);
+
+impl HasRefCount for PageProviderInner {
+    fn ref_count(&self) -> &RefCounted {
+        // SAFETY: `self.0.raw.get()` points to an initialized C++ `PageProvider` base subobject
+        // (which contains the `fbl::RefCounted<PageProvider>` base within `size_of::<Self>()`),
+        // and `cpp_page_provider_get_ref_counted` returns a valid pointer to that `fbl::RefCounted`
+        // base. Because `Opaque` wraps `UnsafeCell`, forming `&PageProviderInner` inside
+        // `RefPtr::clone`/`Drop` does not freeze the base subobject or invalidate the enclosing
+        // `RefPtr`'s full derived-object provenance.
+        unsafe {
+            &*(bindings::cpp_page_provider_get_ref_counted(self.0.raw.get()).cast::<RefCounted>())
+        }
+    }
+}
+
+// SAFETY: `allocate` is not overridden (defaulting to `Err(AllocError)`), so Rust cannot allocate
+// a bare `PageProviderInner`. `PageProviderInner` is module-private and every
+// `RefPtr<PageProviderInner>` is constructed via `OwnedPageProvider::{from_raw, try_from_raw}`
+// (never `RefPtr::from_ref`) from an owned C++ `PageProvider*` carrying full derived-object
+// allocation provenance and deallocatable via `cpp_page_provider_free`. On last release,
+// `RefPtr::drop` passes its stored un-narrowed `NonNull<PageProviderInner>` directly to `recycle`.
+unsafe impl Recyclable for PageProviderInner {
+    unsafe fn recycle(ptr: NonNull<Self>) {
+        // SAFETY: By `Recyclable::recycle`'s contract and `OwnedPageProvider`'s invariant, `ptr`
+        // points to a live, initialized concrete C++ `PageProvider` subclass with full
+        // derived-object allocation provenance, zero remaining references, and an allocation
+        // deallocatable via `cpp_page_provider_free`.
+        unsafe {
+            bindings::cpp_page_provider_free(ptr.as_ptr().cast());
+        }
+    }
+}
+
+// SAFETY: `PageProvider` implementations are internally synchronized and may be used from any
+// thread.
+unsafe impl Send for PageProviderInner {}
+// SAFETY: See the `Send` implementation above.
+unsafe impl Sync for PageProviderInner {}
+
+/// Reference-counted handle to a C++ `PageProvider` implementation.
+///
+/// Wraps `RefPtr<PageProviderInner>` without implementing `Deref`, so safe code cannot obtain
+/// `&PageProviderInner` (whose provenance is narrowed to the 16-byte C++ `PageProvider` base
+/// subobject) or construct a narrowed `RefPtr` via `RefPtr::from_ref`. Every `OwnedPageProvider`
+/// therefore preserves full derived-subclass allocation provenance across FFI virtual dispatch and
+/// `delete`.
+#[derive(Clone)]
+#[repr(transparent)]
+pub struct OwnedPageProvider(
+    // Safety invariant: points to the `PageProvider` base subobject of a live, initialized,
+    // C++-heap-allocated concrete `PageProvider` subclass, carrying the provenance of that whole
+    // derived object (never narrowed via `RefPtr::from_ref` on a base-subobject reference) and
+    // deallocatable via `cpp_page_provider_free`.
+    RefPtr<PageProviderInner>,
+);
+
+impl OwnedPageProvider {
+    /// Constructs an `OwnedPageProvider` from an owned raw C++ `PageProvider*`.
     ///
     /// # Safety
     ///
-    /// `self` must point to a valid, initialized C++ `PageProvider`.
-    unsafe fn properties(&self) -> PageSourceProperties {
-        // SAFETY: The caller guarantees `self.as_raw()` points to an initialized C++
-        // `PageProvider`.
+    /// The caller must ensure that:
+    ///
+    /// - `ptr` is non-null, properly aligned for `PageProvider`, and points to the `PageProvider`
+    ///   base subobject of a live, initialized, C++-heap-allocated concrete `PageProvider`
+    ///   subclass.
+    /// - `ptr` carries the full allocation provenance of that derived C++ object (not narrowed to
+    ///   the `PageProvider` base subobject), so virtual dispatch and `delete` may validly access
+    ///   derived fields past `size_of::<PageProvider>()`.
+    /// - The object's `fbl::RefCounted<PageProvider>` base has already been adopted, and ownership
+    ///   of one reference count is transferred to the returned `OwnedPageProvider` (the caller must
+    ///   not release that reference again).
+    /// - The object was allocated such that calling `cpp_page_provider_free` (`delete`) when the
+    ///   reference count reaches zero is valid.
+    pub unsafe fn from_raw(ptr: *mut PageProvider) -> Self {
+        // SAFETY: `PageProviderInner` is `#[repr(transparent)]` over `PageProvider`, so the pointer
+        // cast preserves alignment and provenance. By the caller's `# Safety` preconditions, `ptr`
+        // is non-null, aligned, points to a live, initialized concrete `PageProvider` subclass with
+        // full derived-object allocation provenance, has one adopted reference transferred to this
+        // call, and is deallocatable via `PageProviderInner::recycle` (`cpp_page_provider_free`).
+        // This establishes `OwnedPageProvider`'s field safety invariant.
+        Self(unsafe { RefPtr::from_raw(ptr.cast::<PageProviderInner>()) })
+    }
+
+    /// Constructs an `OwnedPageProvider` from a possibly-null owned raw C++ `PageProvider*`.
+    ///
+    /// Returns `None` if `ptr` is null.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `ptr` is either null or satisfies all safety preconditions of
+    /// [`OwnedPageProvider::from_raw`].
+    pub unsafe fn try_from_raw(ptr: *mut PageProvider) -> Option<Self> {
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `ptr` is non-null (checked above), so by the caller's `# Safety`
+            // precondition it satisfies all preconditions of `OwnedPageProvider::from_raw`.
+            Some(unsafe { Self::from_raw(ptr) })
+        }
+    }
+
+    /// Returns a raw pointer for the C++ `PageProvider` directly from the inner `RefPtr` without
+    /// dereferencing to `&PageProviderInner`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// By `OwnedPageProvider`'s field safety invariant, the returned pointer is non-null, aligned,
+    /// points to the `PageProvider` base subobject of a live, initialized concrete `PageProvider`
+    /// subclass for at least the lifetime of `&self`, and carries the full derived-subclass
+    /// allocation provenance required for C++ virtual dispatch via the `cpp_page_provider_*` shims.
+    #[inline]
+    fn as_raw(&self) -> *mut bindings::PageProvider {
+        RefPtr::as_ptr(&self.0).cast_mut().cast()
+    }
+
+    /// The returned properties can assumed to be const and never change. As such the caller may
+    /// cache them.
+    fn properties(&self) -> PageSourceProperties {
+        // SAFETY: By `Self::as_raw`'s safety-usable invariant, `self.as_raw()` points to a live,
+        // initialized C++ `PageProvider` with full derived-object provenance.
         unsafe { bindings::cpp_page_provider_properties(self.as_raw()) }
     }
 
@@ -735,11 +828,13 @@ impl PageProvider {
     ///
     /// # Safety
     ///
-    /// This provider must not have been detached or closed. `request` must not currently be in any
-    /// `PageProviderTag` list, and must remain valid and owned by this provider until cleared or
-    /// swapped out (or the provider closes).
+    /// The caller must ensure that this provider has not been detached or closed, and that
+    /// `request` is not currently in any `PageProviderTag` list and remains valid and owned by this
+    /// provider until cleared or swapped out (or the provider closes).
     unsafe fn send_async_request(&self, request: &PageRequest) {
-        // SAFETY: `self.as_raw()` points to an initialized C++ `PageProvider` and the caller
+        // SAFETY: By `Self::as_raw`'s safety-usable invariant, `self.as_raw()` points to a live,
+        // initialized C++ `PageProvider` with full derived-object provenance. By this function's
+        // `# Safety` preconditions, the provider is neither detached nor closed and the caller
         // upholds the ownership and lifetime invariants for `request`.
         unsafe { bindings::cpp_page_provider_send_async_request(self.as_raw(), request.as_raw()) }
     }
@@ -749,11 +844,14 @@ impl PageProvider {
     ///
     /// # Safety
     ///
-    /// This provider must not have been closed, and `request` must currently be owned by this
-    /// provider (sent via `send_async_request` or `swap_async_request` and not yet cleared).
+    /// The caller must ensure that this provider has not been closed, and that `request` is
+    /// currently owned by this provider (sent via `send_async_request` or `swap_async_request` and
+    /// not yet cleared).
     unsafe fn clear_async_request(&self, request: &PageRequest) {
-        // SAFETY: `self.as_raw()` points to an initialized C++ `PageProvider` and the caller
-        // guarantees `request` is currently owned by this provider.
+        // SAFETY: By `Self::as_raw`'s safety-usable invariant, `self.as_raw()` points to a live,
+        // initialized C++ `PageProvider` with full derived-object provenance. By this function's
+        // `# Safety` preconditions, the provider is not closed and `request` is currently owned by
+        // this provider.
         unsafe { bindings::cpp_page_provider_clear_async_request(self.as_raw(), request.as_raw()) }
     }
 
@@ -762,12 +860,14 @@ impl PageProvider {
     ///
     /// # Safety
     ///
-    /// This provider must not have been closed. `old` must currently be owned by this provider,
-    /// and `new_req` must not be in any `PageProviderTag` list and must remain valid and owned by
-    /// this provider until cleared or swapped out (or the provider closes).
+    /// The caller must ensure that this provider has not been closed, that `old` is currently
+    /// owned by this provider, and that `new_req` is not in any `PageProviderTag` list and remains
+    /// valid and owned by this provider until cleared or swapped out (or the provider closes).
     unsafe fn swap_async_request(&self, old: &PageRequest, new_req: &PageRequest) {
-        // SAFETY: `self.as_raw()` points to an initialized C++ `PageProvider` and the caller
-        // upholds the ownership and lifetime invariants for `old` and `new_req`.
+        // SAFETY: By `Self::as_raw`'s safety-usable invariant, `self.as_raw()` points to a live,
+        // initialized C++ `PageProvider` with full derived-object provenance. By this function's
+        // `# Safety` preconditions, the provider is not closed and the caller upholds the
+        // ownership and lifetime invariants for `old` and `new_req`.
         unsafe {
             bindings::cpp_page_provider_swap_async_request(
                 self.as_raw(),
@@ -783,13 +883,15 @@ impl PageProvider {
     ///
     /// # Safety
     ///
-    /// `pages` must contain valid pages owned by this provider's VMO, the owning `VmCowPages` must
-    /// be live, and the current thread must hold the associated `PageSource`'s `paged_vmo_lock`.
+    /// The caller must ensure that `pages` contains valid pages owned by this provider's VMO, that
+    /// the owning `VmCowPages` is live, and that the current thread holds the associated
+    /// `PageSource`'s `paged_vmo_lock`.
     unsafe fn free_pages(&self, pages: Pin<&mut VmPageDoublyLinkedList>) {
-        // SAFETY: `self.as_raw()` points to an initialized C++ `PageProvider`, and the caller
-        // guarantees `pages` contains valid pages owned by this provider's VMO with the VMO live
-        // and `paged_vmo_lock` held. `PageProvider::FreePages` implementations only move elements
-        // out of the list in place and never move the list header.
+        // SAFETY: By `Self::as_raw`'s safety-usable invariant, `self.as_raw()` points to a live,
+        // initialized C++ `PageProvider` with full derived-object provenance. By this function's
+        // `# Safety` preconditions, `pages` contains valid pages owned by this provider's VMO with
+        // the VMO live and `paged_vmo_lock` held. `PageProvider::FreePages` implementations only
+        // move elements out of the list in place and never move the list header.
         unsafe {
             bindings::cpp_page_provider_free_pages(
                 self.as_raw(),
@@ -806,10 +908,12 @@ impl PageProvider {
     ///
     /// # Safety
     ///
-    /// `page` must point to a valid `vm_page_t`.
+    /// The caller must ensure that `page` points to a valid `vm_page_t` for the duration of the
+    /// call.
     unsafe fn debug_is_page_ok(&self, page: *mut vm_page_t, offset: u64) -> bool {
-        // SAFETY: `self.as_raw()` points to an initialized C++ `PageProvider`, and the caller
-        // guarantees `page` is valid.
+        // SAFETY: By `Self::as_raw`'s safety-usable invariant, `self.as_raw()` points to a live,
+        // initialized C++ `PageProvider` with full derived-object provenance. By this function's
+        // `# Safety` precondition, `page` points to a valid `vm_page_t` for the call duration.
         unsafe { bindings::cpp_page_provider_debug_is_page_ok(self.as_raw(), page, offset) }
     }
 
@@ -818,11 +922,13 @@ impl PageProvider {
     ///
     /// # Safety
     ///
-    /// Must be called at most once, before `on_close`, after all `send_async_request` calls have
-    /// completed, and with the owning `VmCowPages` live (and its lock held if initialized).
+    /// The caller must ensure that `on_detach` is called at most once, before `on_close`, after
+    /// all `send_async_request` calls have completed, and with the owning `VmCowPages` live (and
+    /// its lock held if initialized).
     unsafe fn on_detach(&self) {
-        // SAFETY: `self.as_raw()` points to an initialized C++ `PageProvider` and the caller
-        // upholds the `on_detach` lifecycle invariants.
+        // SAFETY: By `Self::as_raw`'s safety-usable invariant, `self.as_raw()` points to a live,
+        // initialized C++ `PageProvider` with full derived-object provenance. By this function's
+        // `# Safety` preconditions, the caller upholds the `on_detach` lifecycle invariants.
         unsafe { bindings::cpp_page_provider_on_detach(self.as_raw()) }
     }
 
@@ -830,11 +936,13 @@ impl PageProvider {
     ///
     /// # Safety
     ///
-    /// Must be called at most once, after `on_detach`, and no provider methods other than
-    /// `wait_on_event`, `dump`, `get_koid`, or `get_debug_name` may be called afterwards.
+    /// The caller must ensure that `on_close` is called at most once, after `on_detach`, and that
+    /// no provider methods other than `wait_on_event`, `dump`, `get_koid`, or `get_debug_name` are
+    /// called afterwards.
     unsafe fn on_close(&self) {
-        // SAFETY: `self.as_raw()` points to an initialized C++ `PageProvider` and the caller
-        // upholds the `on_close` lifecycle invariants.
+        // SAFETY: By `Self::as_raw`'s safety-usable invariant, `self.as_raw()` points to a live,
+        // initialized C++ `PageProvider` with full derived-object provenance. By this function's
+        // `# Safety` preconditions, the caller upholds the `on_close` lifecycle invariants.
         unsafe { bindings::cpp_page_provider_on_close(self.as_raw()) }
     }
 
@@ -843,11 +951,13 @@ impl PageProvider {
     ///
     /// # Safety
     ///
-    /// `event` must be a valid `Event` associated with a request on this provider, and the caller
-    /// must be in a blockable thread context with no locks held.
+    /// The caller must ensure that `event` is a valid `Event` associated with a request on this
+    /// provider and that the caller is in a blockable thread context with no locks held.
     unsafe fn wait_on_event(&self, event: &Event, suspendable: bool) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` points to an initialized C++ `PageProvider` and `event` is a
-        // live `Event`.
+        // SAFETY: By `Self::as_raw`'s safety-usable invariant, `self.as_raw()` points to a live,
+        // initialized C++ `PageProvider` with full derived-object provenance. `event` is a live
+        // `Event`, and by this function's `# Safety` preconditions it is associated with a request
+        // on this provider and the calling thread is blockable with no locks held.
         Status::ok(unsafe {
             bindings::cpp_page_provider_wait_on_event(self.as_raw(), event.as_raw(), suspendable)
         })
@@ -855,36 +965,25 @@ impl PageProvider {
 
     /// Dumps relevant state for debugging purposes. The `max_items` parameter should be used to
     /// cap the number of elements printed from any kind of variable sized list to prevent spam.
-    ///
-    /// # Safety
-    ///
-    /// `self` must point to a valid, initialized C++ `PageProvider`.
-    unsafe fn dump(&self, depth: u32, max_items: u32) {
-        // SAFETY: The caller guarantees `self.as_raw()` points to an initialized C++
-        // `PageProvider`.
+    fn dump(&self, depth: u32, max_items: u32) {
+        // SAFETY: By `Self::as_raw`'s safety-usable invariant, `self.as_raw()` points to a live,
+        // initialized C++ `PageProvider` with full derived-object provenance.
         unsafe { bindings::cpp_page_provider_dump(self.as_raw(), depth, max_items) }
     }
 
     /// Retrieves the koid for this page provider, if it has one.
-    ///
-    /// # Safety
-    ///
-    /// `self` must point to a valid, initialized C++ `PageProvider`.
-    unsafe fn get_koid(&self) -> Option<zx_koid_t> {
-        // SAFETY: The caller guarantees `self.as_raw()` points to an initialized C++
-        // `PageProvider`.
+    fn get_koid(&self) -> Option<zx_koid_t> {
+        // SAFETY: By `Self::as_raw`'s safety-usable invariant, `self.as_raw()` points to a live,
+        // initialized C++ `PageProvider` with full derived-object provenance.
         let koid = unsafe { bindings::cpp_page_provider_get_koid(self.as_raw()) };
         if koid == ZX_KOID_INVALID { None } else { Some(koid) }
     }
 
     /// Retrieves the debug name for this page provider, if it has one.
-    ///
-    /// # Safety
-    ///
-    /// `self` must point to a valid, initialized C++ `PageProvider`.
-    unsafe fn get_debug_name(&self, name: &mut [u8; ZX_MAX_NAME_LEN]) {
-        // SAFETY: `self.as_raw()` points to an initialized C++ `PageProvider` and `name` is a
-        // valid, writable buffer of `ZX_MAX_NAME_LEN` bytes. `[u8; ZX_MAX_NAME_LEN]` and
+    fn get_debug_name(&self, name: &mut [u8; ZX_MAX_NAME_LEN]) {
+        // SAFETY: By `Self::as_raw`'s safety-usable invariant, `self.as_raw()` points to a live,
+        // initialized C++ `PageProvider` with full derived-object provenance. `name` is a valid,
+        // writable buffer of `ZX_MAX_NAME_LEN` bytes, and `[u8; ZX_MAX_NAME_LEN]` and
         // `[c_char; ZX_MAX_NAME_LEN]` have identical layout.
         unsafe {
             bindings::cpp_page_provider_get_debug_name(
@@ -974,7 +1073,7 @@ pub struct PageSource {
 
     /// PageProvider instance that will provide pages asynchronously (e.g. a userspace pager, see
     /// PagerProxy for details).
-    page_provider: RefPtr<PageProvider>,
+    page_provider: OwnedPageProvider,
 }
 
 // SAFETY: All mutable state of a `PageSource` is protected by its `page_source_mtx`, and the
@@ -995,9 +1094,8 @@ impl PinnedDrop for PageSource {
 
 impl PageSource {
     /// Creates a `PageSource` that forwards page requests to `page_provider`.
-    pub fn create(page_provider: RefPtr<PageProvider>) -> Result<RefPtr<Self>, Status> {
-        // SAFETY: `page_provider` is a valid `RefPtr` to an initialized `PageProvider`.
-        let page_provider_properties = unsafe { page_provider.properties() };
+    pub fn create(page_provider: OwnedPageProvider) -> Result<RefPtr<Self>, Status> {
+        let page_provider_properties = page_provider.properties();
         let src = fbl::pin_make_ref_counted!(Self {
             canary: Canary::new(),
             paged_vmo_mutex <- KMutex::init(),
@@ -1094,8 +1192,7 @@ impl PageSource {
 
     /// Retrieves the debug name of the backing page provider, if any.
     fn get_provider_debug_name(&self, name: &mut [u8; ZX_MAX_NAME_LEN]) {
-        // SAFETY: `self.page_provider` is a valid, initialized `PageProvider`.
-        unsafe { self.page_provider.get_debug_name(name) };
+        self.page_provider.get_debug_name(name);
     }
 
     /// Sends a request to the backing source to provide the requested page at `offset`.
@@ -1350,8 +1447,7 @@ impl PageSource {
     /// printed is capped by `max_items`.
     pub fn dump(&self, depth: u32, max_items: u32) {
         self.dump_self(depth, max_items);
-        // SAFETY: `self.page_provider` is a valid, initialized `PageProvider`.
-        unsafe { self.page_provider.dump(depth, max_items) };
+        self.page_provider.dump(depth, max_items);
     }
 
     /// Similar to `dump`, but only dumps information about this exact object, and will not forward
@@ -1408,8 +1504,7 @@ impl PageSource {
     /// Retrieves any koid for the linked page provider.
     #[inline]
     pub fn get_provider_koid(&self) -> Option<zx_koid_t> {
-        // SAFETY: `self.page_provider` is a valid, initialized `PageProvider`.
-        unsafe { self.page_provider.get_koid() }
+        self.page_provider.get_koid()
     }
 
     /// Helper to perform early waking on a request and any overlapping requests. The provided
@@ -2284,15 +2379,19 @@ impl MultiPageRequest {
 ///
 /// # Safety
 ///
-/// `page_provider` must be a valid pointer to a C++ `PageProvider` with an owned reference, which
-/// is transferred to this function.
+/// The caller must ensure that `page_provider` satisfies all safety preconditions of
+/// [`OwnedPageProvider::from_raw`] (non-null, properly aligned, points to a live, initialized
+/// C++-heap-allocated `PageProvider` subclass carrying full derived-object allocation provenance
+/// and deallocatable via `cpp_page_provider_free`, with ownership of one adopted reference
+/// transferred to this function).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_page_source_create(
     page_provider: *mut PageProvider,
     out: &mut *mut PageSource,
 ) -> zx_status_t {
-    // SAFETY: The caller transfers an owned reference to a valid `PageProvider`.
-    let page_provider = unsafe { RefPtr::from_raw(page_provider) };
+    // SAFETY: By this function's `# Safety` precondition, `page_provider` satisfies all
+    // preconditions of `OwnedPageProvider::from_raw`.
+    let page_provider = unsafe { OwnedPageProvider::from_raw(page_provider) };
     match PageSource::create(page_provider) {
         Ok(src) => {
             *out = RefPtr::into_raw(src).cast_mut();
