@@ -214,7 +214,12 @@ impl Operation {
         *guard.size_mut() = new_size;
     }
 
-    /// Commits the operation's effects on the stream size.
+    /// Commits the operation's effects on the stream size and dequeues it.
+    ///
+    /// Only `OperationType::SetSize` updates `stream_size` here. Expanding `Write` and `Append`
+    /// operations must already have published size growth up to the operation's final size via
+    /// [`Operation::update_stream_size_from_progress`] (shrinking `self` via
+    /// [`Operation::shrink_size_locked`] if fewer bytes were transferred) before committing.
     ///
     /// Note:
     ///  * This may only be called on a valid operation.
@@ -264,9 +269,13 @@ impl Operation {
         debug_assert!(new_stream_size <= *guard.size());
     }
 
-    /// Updates the stream size when progress is made from the operation. Once this has been called
-    /// it is invalid to call `cancel_locked` or to call `shrink_size_locked` with a size less than
-    /// the stream size provided here.
+    /// Updates the stream size when progress is made from an expanding `Write` or `Append`
+    /// operation. Callers of expanding `Write` and `Append` operations must publish all stream size
+    /// growth via this method (shrinking the operation via [`Operation::shrink_size_locked`] if
+    /// fewer bytes are transferred) before calling [`Operation::commit_locked`], which does not
+    /// modify `stream_size` for `Write` or `Append`. Once this has been called it is invalid to
+    /// call `cancel_locked` or to call `shrink_size_locked` with a size less than the stream size
+    /// provided here.
     ///
     /// Note:
     ///  * This may only be called on a valid `Append` or `Write` operation.
@@ -700,16 +709,31 @@ impl StreamSizeManager {
         }
 
         match op.get_type_locked(token) {
-            OperationType::Write => {
-                let token_ref = &*token;
-                self.set_stream_size(core::cmp::max(
-                    op.get_size_locked(token_ref),
-                    self.get_stream_size(),
-                ));
+            op_type @ (OperationType::Write | OperationType::Append) => {
+                #[cfg(not(debug_assertions))]
+                let _ = op_type;
+
+                // Expanding `Write` and `Append` operations advance `stream_size` incrementally via
+                // `Operation::update_stream_size_from_progress` as bytes are transferred into the
+                // VMO (and shrink `op` if fewer bytes are transferred), while non-expanding `Write`
+                // operations do not modify `stream_size`.
+                #[cfg(debug_assertions)]
+                {
+                    let op_size = op.get_size_locked(token);
+                    debug_assert!(self.get_stream_size() >= op_size);
+
+                    // `Relaxed` suffices because `committed_stream_size` is only written and read
+                    // by the operation's owning thread.
+                    let committed = op.committed_stream_size.load(Ordering::Relaxed);
+                    if op_type == OperationType::Append {
+                        debug_assert!(committed == op_size);
+                    } else {
+                        debug_assert!(committed == 0 || committed == op_size);
+                    }
+                }
             }
-            OperationType::Append | OperationType::SetSize => {
-                let token_ref = &*token;
-                self.set_stream_size(op.get_size_locked(token_ref));
+            OperationType::SetSize => {
+                self.set_stream_size(op.get_size_locked(token));
             }
             OperationType::Read => {
                 // No-op
@@ -838,6 +862,12 @@ pub unsafe extern "C" fn rust_stream_size_manager_get_stream_size(
 #[unittest::suite(name = "stream_size_manager")]
 mod tests {
     use super::{Operation, StreamSizeManager};
+    use crate::kernel::loop_limiter::LoopLimiter;
+    use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority, r#yield as thread_yield};
+    use crate::platform_rs::timer::{DurationMono, InstantMono};
+    use core::ffi::{c_int, c_void};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use fbl::RefPtr;
     use unittest::{assert_ok, expect_eq, expect_false, expect_true, unwrap_ok};
 
     /// Tests creating a StreamSizeManager and querying its initial size.
@@ -876,12 +906,31 @@ mod tests {
         expect_true!(op.is_valid_locked(guard.token()));
         expect_eq!(op.get_size_locked(guard.token()), 500);
 
+        op.update_stream_size_from_progress(300);
         op.shrink_size_locked(guard.as_mut().token_mut(), 300);
         expect_eq!(op.get_size_locked(guard.token()), 300);
 
         op.commit_locked(guard.as_mut().token_mut());
         expect_false!(op.is_valid_locked(guard.token()));
         expect_eq!(ssm.get_stream_size(), 300);
+    }
+
+    /// Tests shrinking an expanding write operation to `<= initial_size` without progress updates.
+    #[test]
+    fn write_and_shrink_to_initial_size_without_progress() {
+        let ssm = unwrap_ok!(StreamSizeManager::create(100));
+        pin_init::stack_pin_init!(let op = Operation::init(&ssm));
+
+        ksync::lock!(let mut guard = ssm.lock().lock());
+        let prev = ssm.begin_write_locked(&mut guard, 500, &op);
+        expect_true!(prev == Some(100));
+
+        op.shrink_size_locked(guard.as_mut().token_mut(), 80);
+        expect_eq!(op.get_size_locked(guard.token()), 80);
+
+        op.commit_locked(guard.as_mut().token_mut());
+        expect_false!(op.is_valid_locked(guard.token()));
+        expect_eq!(ssm.get_stream_size(), 100);
     }
 
     /// Tests cancelling a write operation.
@@ -910,6 +959,7 @@ mod tests {
         expect_true!(op.is_valid_locked(guard.token()));
         expect_eq!(op.get_size_locked(guard.token()), 150);
 
+        op.update_stream_size_from_progress(150);
         op.commit_locked(guard.as_mut().token_mut());
         expect_false!(op.is_valid_locked(guard.token()));
         expect_eq!(ssm.get_stream_size(), 150);
@@ -943,7 +993,128 @@ mod tests {
         op.update_stream_size_from_progress(250);
         expect_eq!(ssm.get_stream_size(), 250);
 
+        op.update_stream_size_from_progress(500);
+        expect_eq!(ssm.get_stream_size(), 500);
+
         op.commit_locked(guard.as_mut().token_mut());
         expect_eq!(ssm.get_stream_size(), 500);
+    }
+
+    /// Tests concurrent progress updates racing against non-expanding write commits.
+    #[test]
+    fn concurrent_progress_and_non_expanding_write_commits() {
+        const INITIAL_SIZE: u64 = 100;
+        const MAX_TARGET_SIZE: u64 = u64::MAX / 2;
+        const NUM_WRITERS: usize = 2;
+
+        struct SharedState {
+            ssm: RefPtr<StreamSizeManager>,
+            commits: AtomicU64,
+            done: AtomicBool,
+            regressed: AtomicBool,
+        }
+
+        extern "C" fn non_expanding_writer(arg: *mut c_void) -> c_int {
+            // SAFETY: `arg` points to `state` on the test thread's stack, which outlives this
+            // worker thread because the test asserts `worker.join(InstantMono::INFINITE).is_ok()`
+            // before `state` goes out of scope.
+            let state = unsafe { &*arg.cast::<SharedState>() };
+
+            while !state.done.load(Ordering::Relaxed) && !state.regressed.load(Ordering::Relaxed) {
+                pin_init::stack_pin_init!(let op = Operation::init(&state.ssm));
+                ksync::lock!(let mut guard = state.ssm.lock().lock());
+                if state.ssm.begin_write_locked(&mut guard, 50, &op).is_some() {
+                    state.regressed.store(true, Ordering::Relaxed);
+                }
+                op.commit_locked(guard.as_mut().token_mut());
+                state.commits.fetch_add(1, Ordering::Relaxed);
+            }
+            0
+        }
+
+        let ssm = unwrap_ok!(StreamSizeManager::create(INITIAL_SIZE));
+        pin_init::stack_pin_init!(let op_expand = Operation::init(&ssm));
+        {
+            ksync::lock!(let mut guard = ssm.lock().lock());
+            expect_true!(
+                ssm.begin_write_locked(&mut guard, MAX_TARGET_SIZE, &op_expand)
+                    == Some(INITIAL_SIZE)
+            );
+        }
+
+        let state = SharedState {
+            ssm: ssm.clone(),
+            commits: AtomicU64::new(0),
+            done: AtomicBool::new(false),
+            regressed: AtomicBool::new(false),
+        };
+
+        let workers: [_; NUM_WRITERS] = core::array::from_fn(|_| {
+            // SAFETY: `non_expanding_writer` is a valid C entry point, and `state` outlives each
+            // worker thread because all workers are joined below (with `assert!`) before `state` is
+            // dropped.
+            let worker = unsafe {
+                create_with_priority(
+                    c"ssm-non-expanding-writer".as_ptr(),
+                    non_expanding_writer,
+                    core::ptr::from_ref(&state).cast_mut().cast(),
+                    DEFAULT_PRIORITY,
+                )
+            }
+            .unwrap();
+
+            // SAFETY: `worker` was just created and has not been resumed or joined yet.
+            unsafe {
+                worker.resume();
+            }
+            worker
+        });
+
+        // Wait until at least one worker commit has executed before starting the bounded race
+        // window so scheduling delay (or a single-CPU target) cannot skip the race.
+        while state.commits.load(Ordering::Relaxed) == 0 {
+            thread_yield();
+        }
+
+        let mut progress = INITIAL_SIZE;
+        let mut limiter = LoopLimiter::<1024>::with_duration(DurationMono::from_millis(50));
+        while !limiter.exceeded() && progress < MAX_TARGET_SIZE {
+            progress += 1;
+            op_expand.update_stream_size_from_progress(progress);
+            libarch::r#yield();
+            if ssm.get_stream_size() != progress {
+                state.regressed.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+
+        state.done.store(true, Ordering::Relaxed);
+
+        for worker in workers {
+            // SAFETY:
+            // * `worker` was created above without detaching, forgetting, or prior join, and only
+            //   this loop joins it.
+            // * The current test thread is not `worker`, holds no `&Thread` reference to `worker`,
+            //   and does not use `worker` after `join` returns `Ok`.
+            // * Blocking is permitted here: no `worker` lock, `Thread::get_list_lock()`, spinlock,
+            //   or active `ChainLockTransaction` is held.
+            let join_status = unsafe { worker.join(InstantMono::INFINITE) };
+            assert!(join_status.is_ok(), "failed to join worker thread: {join_status:?}");
+        }
+
+        {
+            ksync::lock!(let mut guard = ssm.lock().lock());
+            if ssm.get_stream_size() < progress {
+                op_expand.update_stream_size_from_progress(progress);
+            }
+            if progress < MAX_TARGET_SIZE {
+                op_expand.shrink_size_locked(guard.as_mut().token_mut(), progress);
+            }
+            op_expand.commit_locked(guard.as_mut().token_mut());
+        }
+
+        expect_false!(state.regressed.load(Ordering::Relaxed));
+        expect_true!(state.commits.load(Ordering::Relaxed) > 0);
+        expect_eq!(ssm.get_stream_size(), progress);
     }
 }
