@@ -753,11 +753,10 @@ as long as the hardware normally takes (100 microseconds), then sleep with
 bounded exponential backoff (50 microseconds up to 1 millisecond) between polls,
 and panic if the hardware has still not answered after 10 seconds.
 
-`irq_lock` is the only spinlock protecting per-instance SMMUv2 state, alongside
-the module-singleton `FaultBufferLock` spinlock held briefly while formatting
-and emitting a fault report.  (The global fault interrupt handler runs in IRQ
-context: it masks its line, reads and acknowledges the global fault status, and
-waits for nothing.)
+`irq_lock` is the only spinlock in the SMMUv2 driver (`FaultBufferLock`, held
+across formatting and emitting a context fault report, is a mutex).  (The global
+fault interrupt handler runs in IRQ context: it masks its line, reads and
+acknowledges the global fault status, and waits for nothing.)
 
 #### Smmu Locks
 

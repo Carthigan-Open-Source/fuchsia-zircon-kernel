@@ -105,20 +105,18 @@ impl SmmuV2InstanceLock {
 }
 
 #[cfg(is_kernel)]
-fn smmu_v2_instance_lock_init(_level: init::LkInitLevel) {
+fn smmu_v2_locks_init(_level: init::LkInitLevel) {
     // SAFETY: lk init hooks run once during single-threaded early boot before `SmmuV2InstanceLock`
-    // can be accessed.
+    // or `FaultBufferLock` can be accessed.
     unsafe {
         let Ok(()) = Pin::static_ref(&SMMU_V2_INSTANCE_LOCK)
             .init_pin(pin_init::pin_init!(SmmuV2InstanceMutex { lock <- ksync::KMutex::init() }));
+        let Ok(()) = Pin::static_ref(&FAULT_BUFFER_LOCK)
+            .init_pin(pin_init::pin_init!(FaultBufferMutex { lock <- ksync::KMutex::init() }));
     }
 }
 #[cfg(is_kernel)]
-init::lk_init_hook!(
-    smmu_v2_instance_lock,
-    smmu_v2_instance_lock_init,
-    init::LK_INIT_LEVEL_EARLIEST
-);
+init::lk_init_hook!(smmu_v2_locks, smmu_v2_locks_init, init::LK_INIT_LEVEL_EARLIEST);
 
 pub(crate) struct GlobalInstanceList {
     initialized: core::cell::UnsafeCell<bool>,
@@ -184,10 +182,39 @@ pub(super) enum ReenableReason {
     ConsoleLockdown,
 }
 
-// Lock protecting `FAULT_BUFFER`. This is a spinlock in the kernel (held briefly while formatting
-// and emitting one report to keep lines from concurrent SMMU instances un-interleaved) and a
-// spinlock mock in host tests.
-ksync::declare_singleton_lock!(FaultBufferLock, SmmuRawSpinLock);
+// Lock protecting `FAULT_BUFFER`. A mutex: context fault reports are written by the fault worker
+// and by the power-off path, both of them threads holding nothing but mutexes, and the lock is
+// held across the console write of a whole report. (It was a spinlock while reports were
+// written at hard IRQ time. The global fault handler, which still runs there, does not use the
+// buffer.)
+#[cfg(is_kernel)]
+#[ksync::guarded]
+struct FaultBufferMutex {
+    #[mutex]
+    lock: ksync::KMutex<SmmuRawMutex>,
+}
+
+#[cfg(is_kernel)]
+type FaultBufferLock = FaultBufferMutexLockClass;
+
+#[cfg(is_kernel)]
+static FAULT_BUFFER_LOCK: lazy_init::LazyInit<FaultBufferMutex, lazy_init::NoCheck> =
+    lazy_init::LazyInit::uninit();
+
+#[cfg(is_kernel)]
+impl FaultBufferLock {
+    #[inline]
+    fn get() -> &'static ksync::KMutex<Self, SmmuRawMutex> {
+        // SAFETY: `FAULT_BUFFER_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST` before
+        // `FaultBufferLock` can be accessed.
+        &unsafe { FAULT_BUFFER_LOCK.get_unchecked() }.lock
+    }
+
+    #[inline]
+    fn lock() -> impl PinInit<KMutexGuard<'static, Self, SmmuRawMutex>, Infallible> {
+        Self::get().lock()
+    }
+}
 
 /// Size in bytes of the global buffer used to render context fault reports.
 const FAULT_BUFFER_LEN: usize = 1024;
@@ -2042,6 +2069,13 @@ impl SmmuV2 {
             // log, for as long as that device kept going. With no way yet to tell user mode about
             // a global fault, or to stop the device, the first report is the useful one.
             //
+            // One consequence, also by design for now: **any driver can use the one report
+            // up.** A driver which closes its BTI while its device is still running leaves that
+            // device's stream matching nothing, its next transaction is an unidentified stream
+            // fault, and that is the report. So a global fault which is not in the log after
+            // the first one says nothing: not that the SMMU saw no other, and not that every
+            // other stream is behaving.
+            //
             // TODO(johngro): Figure out a better approach to this if a first fault ever hides
             // later ones that need to be seen:
             //
@@ -2433,7 +2467,8 @@ impl SmmuV2 {
         {
             // Render our report into the global fault buffer while holding the global fault buffer
             // lock, then emit it with a single console write so that the lines of one report
-            // cannot be interleaved with other output without needing a 1 KiB stack buffer.
+            // cannot be interleaved with other output. Sharing a global fault buffer allows us to
+            // render the string without needing a large stack allocation.
             //
             // It is assumed that systems will not be taking large numbers of concurrent SMMU
             // faults, meaning that this lock should never be anything resembling a significant
