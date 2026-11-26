@@ -184,19 +184,22 @@ impl PowerLevelController for PDevPowerLevelController {
 
 /// Unit tests for `PDevPowerLevelController`.
 #[cfg(ktest)]
-#[unittest::suite(name = "pm_controller_rust")]
+#[unittest::suite(name = "pdev_power_level_controller")]
 mod tests {
     use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-    use unittest::{assert_eq, assert_true, expect_eq, expect_err, expect_false, expect_true};
-
-    use super::super::pdev_power_level_controller_ffi::{
-        cpp_restore_power_domains_for_test, cpp_save_and_clear_power_domains_for_test,
+    use fbl::Vector;
+    use unittest::{
+        assert_eq, assert_true, expect_eq, expect_err, expect_false, expect_true, unwrap_ok,
     };
+
+    use super::super::energy_model::PowerDomainSet;
     use super::{
         ControlInterface, PDevPowerLevelController, PowerLevelController, PowerLevelUpdateRequest,
         Status,
     };
+    use crate::kernel::mp::{self, MpIpiTarget};
+    use crate::kernel::percpu::PerCpu;
     use crate::pdev_power::{PdevPowerOps, pdev_swap_power_for_test};
 
     static MOCK_OPP_SET_STATUS: AtomicI32 = AtomicI32::new(0);
@@ -296,23 +299,39 @@ mod tests {
     }
 
     /// RAII guard that saves and clears per-CPU `PowerDomainSet`s for the duration of a test.
-    struct RestorePowerDomains;
+    struct RestorePowerDomains {
+        saved: Vector<PowerDomainSet>,
+    }
 
     impl RestorePowerDomains {
-        fn new() -> Self {
-            // SAFETY: Single-threaded test setup saving and clearing per-CPU `PowerDomainSet`s.
-            unsafe {
-                cpp_save_and_clear_power_domains_for_test();
+        fn new() -> Result<Self, Status> {
+            let mut saved = Vector::new();
+            saved.reserve(PerCpu::processor_count()).map_err(|_| Status::NO_MEMORY)?;
+            let mut guard = Self { saved };
+            for (_cpu_num, percpu) in PerCpu::iter() {
+                guard.saved.push_back(PowerDomainSet::new()).map_err(|_| Status::NO_MEMORY)?;
+                let idx = guard.saved.len() - 1;
+                guard.saved[idx] =
+                    percpu.scheduler.exchange_power_domain_set(PowerDomainSet::new());
             }
-            Self
+            // Wait for all online CPUs to pass an interrupt-enabled quiescent point so any
+            // in-flight `cpp_scheduler_power_state_post_update_request` (which runs with
+            // interrupts disabled and `queue_lock_` temporarily released) finishes before the
+            // caller swaps `POWER_OPS` or mutates mock state.
+            //
+            // SAFETY: `target` is `MpIpiTarget::All` (not `MpIpiTarget::AllButLocal`), so
+            // `mp::sync_exec` does not require interrupts to be disabled on the calling CPU.
+            unsafe {
+                mp::sync_exec(MpIpiTarget::All, 0, || {});
+            }
+            Ok(guard)
         }
     }
 
     impl Drop for RestorePowerDomains {
         fn drop(&mut self) {
-            // SAFETY: Restores the per-CPU `PowerDomainSet`s saved by `RestorePowerDomains::new`.
-            unsafe {
-                cpp_restore_power_domains_for_test();
+            for (saved, (_cpu_num, percpu)) in self.saved.iter_mut().zip(PerCpu::iter()) {
+                percpu.scheduler.exchange_power_domain_set(core::mem::take(saved));
             }
         }
     }
@@ -323,7 +342,7 @@ mod tests {
         // Save and clear the power domain set for all CPUs to prevent scheduler interference
         // and ensure consistent test behavior across architectures (e.g. even if the test
         // thread migrates to another CPU).
-        let _restore_state = RestorePowerDomains::new();
+        let _restore_state = unwrap_ok!(RestorePowerDomains::new());
 
         PDevPowerLevelController::reset_for_test();
         let _mock = AutoMockPowerOps::new();

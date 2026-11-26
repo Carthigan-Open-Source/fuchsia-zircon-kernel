@@ -127,14 +127,6 @@ unsafe extern "C" {
         controller: *mut CppPowerLevelController,
     ) -> *const PowerDomain;
 
-    /// Forwards `domain_set` to `Scheduler::SetPowerDomainSet`.
-    ///
-    /// # Safety
-    ///
-    /// `domain_set` must reference a valid initialized `PowerDomainSet`.
-    #[cfg(not(feature = "userspace"))]
-    pub fn cpp_power_management_set_power_domain_set(domain_set: &mut PowerDomainSet);
-
     /// Creates a fake `PowerDomain` for unit testing, returning a raw pointer exported via
     /// `fbl::ExportToRawPtr` with an acquired reference count that must be adopted by the caller
     /// (e.g., via `RefPtr::try_from_raw`) to avoid leaking the test domain, or null on allocation
@@ -198,7 +190,7 @@ pub unsafe extern "C" fn rust_energy_model_destroy(model: *mut EnergyModel) {
 }
 
 /// FFI entry point for [`EnergyModel::create_for_test`].
-#[cfg(any(ktest, feature = "userspace"))]
+#[cfg(feature = "userspace")]
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_energy_model_create_for_test(
     idle_states: usize,
@@ -251,6 +243,7 @@ pub extern "C" fn rust_energy_model_find_active_power_level_for_rate(
 }
 
 /// FFI entry point for [`PowerDomainSet::create_for_test`].
+#[cfg(feature = "userspace")]
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_power_domain_set_create_for_test(
     domain: &Option<RefPtr<PowerDomain>>,

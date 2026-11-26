@@ -83,23 +83,4 @@ unsafe extern "C" {
         domain_id: u32,
         out_controller: &mut *mut CppPowerLevelController,
     ) -> zx_status_t;
-
-    /// Saves and clears the per-CPU `PowerDomainSet`s across all CPUs for unit testing.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure no concurrent test is accessing `g_saved_power_domains` and must pair
-    /// this call with [`cpp_restore_power_domains_for_test`].
-    #[cfg(ktest)]
-    pub(super) fn cpp_save_and_clear_power_domains_for_test();
-
-    /// Restores the per-CPU `PowerDomainSet`s previously saved by
-    /// [`cpp_save_and_clear_power_domains_for_test`].
-    ///
-    /// # Safety
-    ///
-    /// Must only be called after a matching call to [`cpp_save_and_clear_power_domains_for_test`]
-    /// with no concurrent access to `g_saved_power_domains`.
-    #[cfg(ktest)]
-    pub(super) fn cpp_restore_power_domains_for_test();
 }

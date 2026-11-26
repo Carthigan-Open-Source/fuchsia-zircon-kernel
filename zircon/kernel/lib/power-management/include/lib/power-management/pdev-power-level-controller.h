@@ -101,13 +101,6 @@ extern "C" zx_status_t cpp_pdev_power_level_controller_get(
     uint32_t domain_id, power_management::PowerLevelController** out_controller);
 #endif
 
-#ifdef UNITTESTS_ENABLED
-extern "C" {
-void cpp_save_and_clear_power_domains_for_test();
-void cpp_restore_power_domains_for_test();
-}  // extern "C"
-#endif
-
 }  // namespace power_management
 
 #endif  // ZIRCON_KERNEL_LIB_POWER_MANAGEMENT_INCLUDE_LIB_POWER_MANAGEMENT_PDEV_POWER_LEVEL_CONTROLLER_H_

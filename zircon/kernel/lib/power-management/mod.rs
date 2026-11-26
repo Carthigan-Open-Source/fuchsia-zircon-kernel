@@ -15,6 +15,10 @@ pub mod pdev_power_level_controller;
 #[cfg(not(feature = "userspace"))]
 mod pdev_power_level_controller_ffi;
 pub mod power_level_controller;
+#[cfg(all(ktest, not(feature = "userspace")))]
+mod power_management_tests;
+#[cfg(all(ktest, not(feature = "userspace")))]
+mod power_management_tests_ffi;
 pub mod power_state;
 mod power_state_ffi;
 

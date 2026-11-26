@@ -12,11 +12,6 @@
 #include <kernel/ffi.h>
 #include <ktl/utility.h>
 
-#ifdef UNITTESTS_ENABLED
-#include <kernel/percpu.h>
-#include <kernel/scheduler.h>
-#endif
-
 namespace power_management {
 
 static_assert(sizeof(ControlInterface) == 8);
@@ -35,12 +30,6 @@ static_assert(offsetof(PowerLevelUpdateRequest, control) == 8);
 static_assert(offsetof(PowerLevelUpdateRequest, control_argument) == 16);
 static_assert(offsetof(PowerLevelUpdateRequest, options) == 24);
 
-#ifdef UNITTESTS_ENABLED
-namespace {
-PowerDomainSet g_saved_power_domains[SMP_MAX_CPUS];
-}  // namespace
-#endif
-
 extern "C" {
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
@@ -54,20 +43,6 @@ cpp_pdev_power_level_controller_get(uint32_t domain_id, PowerLevelController** o
   }
   return result.status_value();
 }
-
-#ifdef UNITTESTS_ENABLED
-void cpp_save_and_clear_power_domains_for_test() {
-  percpu::ForEach([](cpu_num_t cpu_num, percpu* percpu) {
-    g_saved_power_domains[cpu_num] = percpu->scheduler.ExchangePowerDomainSet(PowerDomainSet{});
-  });
-}
-
-void cpp_restore_power_domains_for_test() {
-  percpu::ForEach([](cpu_num_t cpu_num, percpu* percpu) {
-    percpu->scheduler.ExchangePowerDomainSet(ktl::move(g_saved_power_domains[cpu_num]));
-  });
-}
-#endif
 
 }  // extern "C"
 

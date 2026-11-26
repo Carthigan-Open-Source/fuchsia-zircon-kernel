@@ -60,8 +60,6 @@ bool rust_energy_model_find_active_power_level_for_rate(
     const power_management::EnergyModel* model, power_management::ProcessingRate processing_rate,
     uint8_t* out_level);
 
-void rust_power_domain_set_create_for_test(const fbl::RefPtr<power_management::PowerDomain>& domain,
-                                           power_management::PowerDomainSet* out_set);
 power_management::PowerDomain* rust_power_domain_set_find_by_domain_id(
     const power_management::PowerDomainSet* set, uint32_t domain_id);
 uint64_t rust_power_domain_set_lookup_power_cost(const power_management::PowerDomainSet* set,
@@ -88,15 +86,13 @@ const std::atomic<int64_t>* cpp_power_domain_total_normalized_utilization_ptr(
 power_management::PowerDomain* cpp_power_domain_create(
     uint32_t domain_id, uint64_t cpu_mask, power_management::EnergyModel* model,
     power_management::PowerLevelController* controller);
-void cpp_power_management_set_power_domain_set(power_management::PowerDomainSet* domain_set);
-#endif
-
-#if !defined(_KERNEL) || defined(UNITTESTS_ENABLED)
-void rust_energy_model_create_for_test(size_t idle_states, size_t active_levels,
-                                       power_management::EnergyModel* out_model);
 #endif
 
 #ifndef _KERNEL
+void rust_energy_model_create_for_test(size_t idle_states, size_t active_levels,
+                                       power_management::EnergyModel* out_model);
+void rust_power_domain_set_create_for_test(const fbl::RefPtr<power_management::PowerDomain>& domain,
+                                           power_management::PowerDomainSet* out_set);
 // Creates a test `PowerDomain` with a no-op `PowerLevelController` and returns a raw pointer
 // exported via `fbl::ExportToRawPtr` with an acquired reference count that must be adopted by the
 // caller (e.g., via `RefPtr::try_from_raw` in Rust) to avoid leaking the test domain, or `nullptr`
@@ -123,7 +119,7 @@ class EnergyModel {
  public:
   static constexpr size_t kStorageSize = 104;
 
-#if !defined(_KERNEL) || defined(UNITTESTS_ENABLED)
+#ifndef _KERNEL
   // Creates a synthetic energy model with `idle_states` idle states and `active_levels` active
   // operating points (`control_argument == level_index`) for C++ tests.
   static EnergyModel CreateForTest(size_t idle_states, size_t active_levels) {
@@ -270,12 +266,14 @@ class PowerDomainSet {
   PowerDomainSet& operator=(PowerDomainSet&&) = default;
   ~PowerDomainSet() = default;
 
+#ifndef _KERNEL
   // Creates a PowerDomainSet with the given PowerDomain as its only entry for testing.
   static PowerDomainSet CreateForTest(const fbl::RefPtr<PowerDomain>& domain) {
     PowerDomainSet set;
     rust_power_domain_set_create_for_test(domain, &set);
     return set;
   }
+#endif
 
   // Returns a borrowed pointer to the power domain with the given id, or nullptr if there isn't
   // one. Returns a raw pointer to avoid unnecessary ref count changes in contexts where the set is

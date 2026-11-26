@@ -26,12 +26,6 @@ Scheduler* Scheduler::Get() { return Get(arch_curr_cpu_num()); }
 
 Scheduler* Scheduler::Get(cpu_num_t cpu) { return &percpu::Get(cpu).scheduler; }
 
-void Scheduler::SetPowerDomainSet(PowerDomainSet power_domain_set) {
-  percpu::ForEach([&power_domain_set](cpu_num_t cpu_num, percpu* percpu) {
-    percpu->scheduler.ExchangePowerDomainSet(power_domain_set);
-  });
-}
-
 zx::result<cpu_mask_t> Scheduler::UpdatePowerLevel(uint32_t domain_id, uint64_t controller_id,
                                                    power_management::ControlInterface interface,
                                                    uint64_t arg) {
@@ -106,9 +100,9 @@ FFI_ALWAYS_INLINE cpu_mask_t cpp_scheduler_power_state_post_update_request(
     const power_management::PowerLevelUpdateRequest* req) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Latch a reference to the domain's controller while queue_lock_ is still
   // held. power_state is guarded by queue_lock_, and a concurrent
-  // ExchangePowerDomainSet on another CPU could otherwise replace or clear the
-  // domain while the lock is dropped below. Only the controller is needed to
-  // post the request.
+  // Scheduler::exchange_power_domain_set on another CPU could otherwise replace
+  // or clear the domain while the lock is dropped below. Only the controller is
+  // needed to post the request.
   fbl::RefPtr<power_management::PowerLevelController> controller =
       sched->rust_tail_.power_state.domain()->controller();
   DEBUG_ASSERT(controller != nullptr);

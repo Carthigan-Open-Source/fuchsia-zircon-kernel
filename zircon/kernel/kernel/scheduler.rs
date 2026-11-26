@@ -25,6 +25,8 @@ use crate::kconcurrent::{
     SavedState, TransactionResult, assert_transaction_active, clt_tag, single_chain_lock_guard,
 };
 use crate::platform_rs::timer::InstantMono;
+#[cfg(ktest)]
+use crate::power_management::PowerDomain;
 use crate::power_management::{
     ControlInterface, PowerDomainSet, PowerLevelUpdateRequest, PowerState,
 };
@@ -33,6 +35,8 @@ use core::fmt::Write;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::NonNull;
+#[cfg(ktest)]
+use fbl::RefPtr;
 use fbl::{
     Cursor, DefaultObjectTag, TrackingSize, WavlTree, WavlTreeAugmentedInvariantObserver,
     WavlTreeAugmentedInvariantObserverTraits, WavlTreeContainable, WavlTreeKeyable, WavlTreeNode,
@@ -3158,9 +3162,9 @@ pub struct RustSchedulerState {
     pub total_expected_runtime_ns: SchedDuration,
 
     /// The CPU this scheduler instance is associated with.
-    /// NOTE: This member is not initialized to prevent clobbering the value set
-    /// by `sched_early_init()`, which is called before the global ctors that
-    /// initialize the rest of the members of this class.
+    ///
+    /// Initialized to `INVALID_CPU` by `Scheduler::init`, set once during `PerCpu::init` via
+    /// `Scheduler::set_this_cpu` before shared references exist, and immutable thereafter.
     // TODO(eieio): Figure out a better long-term solution to determine which
     // CPU is associated with each instance of this class. This is needed by
     // non-static methods that are called from arbitrary CPUs, namely `insert()`.
@@ -3293,6 +3297,10 @@ const CPP_SCHEDULER_QUEUE_LOCK_BYTES: usize = core::mem::size_of::<percpu_bindin
 /// per-CPU state.
 #[repr(C)]
 pub struct Scheduler {
+    // Safety invariant: `&mut RustSchedulerState` is never formed; accesses project to individual
+    // fields via raw pointers (`self.state.get()`) under each field's synchronization contract
+    // (for example, `this_cpu` is read lock-free via raw pointer once initialized by
+    // `PerCpu::init`).
     pub state: core::cell::UnsafeCell<RustSchedulerState>,
     _cpp_queue_lock:
         core::cell::UnsafeCell<core::mem::MaybeUninit<[u8; CPP_SCHEDULER_QUEUE_LOCK_BYTES]>>,
@@ -3545,8 +3553,7 @@ impl Scheduler {
                     (*self.state.get()).active_thread,
                 )
             };
-            // SAFETY: `this_cpu` is initialized during early boot.
-            let this_cpu = unsafe { self.this_cpu() };
+            let this_cpu = self.this_cpu();
             // TODO(johngro): Come back here and remove the `thread == active_thread`
             // clause once other system-wide invariants have been cleaned up. See
             // https://fxbug.dev/340551498 for details.
@@ -3583,8 +3590,7 @@ impl Scheduler {
                     (*Thread::scheduler_queue_state_raw(thread)).in_queue(),
                 )
             };
-            // SAFETY: `this_cpu` is initialized during early boot.
-            let this_cpu = unsafe { self.this_cpu() };
+            let this_cpu = self.this_cpu();
             debug_assert!(
                 curr_cpu == this_cpu && in_queue,
                 "Thread {} expected to be in run queue of scheduler {}, curr_cpu={}, in_queue={}",
@@ -3884,12 +3890,12 @@ impl Scheduler {
     }
 
     /// Returns the number of the CPU this scheduler instance is associated with.
-    ///
-    /// # Safety
-    /// `this_cpu` must have been initialized by `sched_early_init`.
-    unsafe fn this_cpu(&self) -> CpuNum {
-        // SAFETY: `this_cpu` is initialized once during early boot before any
-        // scheduler operations and is immutable thereafter.
+    #[inline]
+    pub fn this_cpu(&self) -> CpuNum {
+        // SAFETY: `this_cpu` is initialized by `Scheduler::init` (`INVALID_CPU`), set once during
+        // `PerCpu::init` via `set_this_cpu` before shared references exist, and immutable
+        // thereafter. `Scheduler` never forms `&mut RustSchedulerState`, so reading the field
+        // directly via raw pointer cannot alias a mutable reference.
         unsafe { (*self.state.get()).this_cpu }
     }
 
@@ -4945,15 +4951,12 @@ impl Scheduler {
         }
     }
 
-    /// # Safety
-    /// `this_cpu` must have been initialized by `sched_early_init`.
-    unsafe fn trace_processing_rate(
+    fn trace_processing_rate(
         &self,
         rate: SchedProcessingRate,
         boot_ticks: zx_types::zx_instant_boot_ticks_t,
     ) {
-        // SAFETY: `this_cpu` is initialized during early boot.
-        let cpu = unsafe { self.this_cpu() };
+        let cpu = self.this_cpu();
         ktrace_rs::cpu_counter_timestamp!(
             "kernel:power",
             "Rate",
@@ -5178,8 +5181,7 @@ impl Scheduler {
     ///
     /// The caller must hold this scheduler's `queue_lock_`.
     unsafe fn pend_power_level_request(&self, power_level: u8) -> bool {
-        // SAFETY: `this_cpu_` is initialized and immutable after early boot.
-        let cpu = unsafe { self.this_cpu() };
+        let cpu = self.this_cpu();
         let _trace = local_ktrace_begin_scope!(
             QUEUE,
             "sched_req_power_level",
@@ -5408,18 +5410,12 @@ impl Scheduler {
     /// # Safety
     ///
     /// The caller must hold this scheduler's `queue_lock_`.
-    pub unsafe fn on_power_domain_set_updated(
-        &self,
-        active_rate: SchedProcessingRate,
-        domain_max_rate: SchedProcessingRate,
-        has_domain: bool,
-    ) {
-        // SAFETY: `queue_lock_` is held by the caller, and no mutable access to `power_state`
-        // occurs while `power_state` is live.
-        let (active_power_coefficient_nw, idle_power_nw) = unsafe {
-            let power_state = &(*self.tail_ptr()).power_state;
-            (power_state.active_power_coefficient_nw(), power_state.idle_power_nw())
-        };
+    unsafe fn on_power_domain_set_updated(&self, power_state: &PowerState) {
+        let active_power_coefficient_nw = power_state.active_power_coefficient_nw();
+        let idle_power_nw = power_state.idle_power_nw();
+        let active_rate = power_state.active_processing_rate();
+        let domain_max_rate = power_state.max_processing_rate();
+        let has_domain = power_state.is_enabled();
         // SAFETY: `queue_lock_` is held by the caller, serializing mutable access
         // to `power_level_control` and `exported_max_processing_rate`.
         unsafe {
@@ -5468,8 +5464,7 @@ impl Scheduler {
         let trace = local_ktrace_begin_scope!(
             COMMON,
             "UpdateActivePowerLevel",
-            // SAFETY: `this_cpu_` is initialized and immutable after early boot.
-            "cpu" => unsafe { self.this_cpu() },
+            "cpu" => self.this_cpu(),
             "power_level" => power_level as u32,
         );
 
@@ -5671,12 +5666,54 @@ impl Scheduler {
         unsafe { &(*self.tail_ptr()).power_state }
     }
 
+    /// Sets the power domain set for this scheduler instance, returning the previous set.
+    pub fn exchange_power_domain_set(&self, mut domain_set: PowerDomainSet) -> PowerDomainSet {
+        ksync::lock!(let _guard = self.queue_lock().lock_with(ksync::source_tag!()));
+        let this_cpu = self.this_cpu();
+        // SAFETY: `_guard` holds `self.queue_lock_` with interrupts disabled, serializing access
+        // to `power_state` and `power_level_control`. `tail_ptr()` points to `self`'s initialized
+        // `RustSchedulerTail`, no other reference to `power_state` exists during this block, and
+        // the temporary `&mut PowerState` borrow ends before `&*power_state` is passed to
+        // `on_power_domain_set_updated`.
+        unsafe {
+            let power_state = &raw mut (*self.tail_ptr()).power_state;
+            (*power_state).update_power_domain_set(&mut domain_set, this_cpu);
+            self.on_power_domain_set_updated(&*power_state);
+        }
+        domain_set
+    }
+
+    /// Sets the power domain set for all CPUs.
+    pub fn set_power_domain_set(power_domain_set: &PowerDomainSet) {
+        for (_cpu_num, percpu) in PerCpu::iter() {
+            percpu.scheduler.exchange_power_domain_set(power_domain_set.clone());
+        }
+    }
+
     /// Returns the current active power level, if any.
     pub fn get_active_power_level(&self) -> Option<u8> {
         ksync::lock!(let guard = self.queue_lock().lock_with(ksync::source_tag!()));
         // SAFETY: `guard.token()` was obtained from `self.queue_lock()`, and no mutable access to
         // `power_state` occurs while the shared reference is live.
         unsafe { self.power_state(guard.token()) }.active_power_level()
+    }
+
+    /// Returns the current power domain for this scheduler instance.
+    #[cfg(ktest)]
+    pub fn get_power_domain_for_testing(&self) -> Option<RefPtr<PowerDomain>> {
+        ksync::lock!(let guard = self.queue_lock().lock_with(ksync::source_tag!()));
+        // SAFETY: `guard.token()` was obtained from `self.queue_lock()`, and no mutable access to
+        // `power_state` occurs while the shared reference is live.
+        unsafe { self.power_state(guard.token()) }.domain().clone()
+    }
+
+    /// Returns the steady-state idle power in nanowatts latched by the last reschedule on this CPU.
+    /// Updates from [`Self::update_active_power_level`] are reflected after the next reschedule.
+    #[cfg(ktest)]
+    pub fn get_idle_power_nw_for_testing(&self) -> u64 {
+        ksync::lock!(let _guard = self.queue_lock().lock_with(ksync::source_tag!()));
+        // SAFETY: `_guard` holds `self.queue_lock_`, which protects `self.state`.
+        unsafe { (*self.state.get()).power_level_control.idle_power_nw }
     }
 
     /// Returns the current power domain set for this scheduler instance.
@@ -6683,12 +6720,12 @@ impl Scheduler {
     /// requires scheduling the idle/power thread instead of eligible work.
     ///
     /// # Safety
-    /// `self` must be a valid `Scheduler` whose `this_cpu_` field has been
-    /// initialized by `sched_early_init` (`< PerCpu::processor_count()`).
+    /// `self` must be a valid `Scheduler` whose `this_cpu` field has been
+    /// initialized by `PerCpu::init` (`< PerCpu::processor_count()`).
     #[inline]
     unsafe fn has_pending_power_work(&self) -> bool {
-        // SAFETY: The caller guarantees `self.this_cpu_` has been initialized by
-        // `sched_early_init`, which sets it to a CPU number `< PerCpu::processor_count()`.
+        // SAFETY: The caller guarantees `self`'s `this_cpu` has been initialized by
+        // `PerCpu::init`, which sets it to a CPU number `< PerCpu::processor_count()`.
         let pending_work =
             unsafe { PerCpu::get(self.this_cpu()) }.idle_power_thread.pending_power_work();
         if pending_work.is_pending() {
@@ -6707,7 +6744,7 @@ impl Scheduler {
     /// Evaluates the schedule and returns the thread that should execute.
     ///
     /// # Safety
-    /// `self` must have an initialized `this_cpu_` (`< PerCpu::processor_count()`),
+    /// `self` must have an initialized `this_cpu` (`< PerCpu::processor_count()`),
     /// `current_thread` must point to a valid `Thread`, and the caller must hold
     /// both `queue_lock_` and `current_thread`'s lock exclusively.
     unsafe fn evaluate_next_thread(
@@ -6718,7 +6755,7 @@ impl Scheduler {
     ) -> EvaluateResult {
         let _trace = local_ktrace_begin_scope!(DETAILED, "find_thread");
 
-        // SAFETY: `self.this_cpu_` is initialized by `sched_early_init` (so
+        // SAFETY: `self`'s `this_cpu` is initialized by `PerCpu::init` (so
         // `(self.this_cpu() as usize) < PerCpu::processor_count()`), `current_thread` is valid,
         // and both `queue_lock_` and `current_thread`'s lock are held exclusively by the caller.
         // We use `state_ptr` rather than holding `&SchedulerState` across `update_activation` and
@@ -7198,7 +7235,6 @@ impl Scheduler {
     /// - `state` is the `SchedulerState` of a valid, initialized `Thread`.
     /// - An active `ChainLockTransaction` holds that thread's lock
     ///   (`TA_REQ(chainlock_transaction_token, thread->get_lock())`).
-    /// - `self.this_cpu()` has been initialized.
     #[inline]
     unsafe fn needs_migration_local(&self, state: *const SchedulerState) -> bool {
         // SAFETY: `state` belongs to a thread locked by the caller.
@@ -7218,8 +7254,7 @@ impl Scheduler {
 
         // We need to migrate if the set of CPUs this thread can run on does not
         // include the current CPU.
-        // SAFETY: `this_cpu` is initialized per the caller's contract.
-        let current_cpu_mask = cpu_num_to_mask(unsafe { self.this_cpu() });
+        let current_cpu_mask = cpu_num_to_mask(self.this_cpu());
         (state.get_effective_cpu_mask(active_mask) & current_cpu_mask) == 0
     }
 
@@ -7807,7 +7842,7 @@ impl Scheduler {
             if !stolen.thread.is_null() {
                 next_thread_result = EvaluateResult::selected(stolen);
             } else {
-                // SAFETY: `self.this_cpu_` is initialized by `sched_early_init` for any active
+                // SAFETY: `self`'s `this_cpu` is initialized by `PerCpu::init` for any active
                 // `Scheduler`, so `(self.this_cpu() as usize) < PerCpu::processor_count()`.
                 next_thread_result = EvaluateResult::selected(DequeueResult {
                     thread: unsafe { PerCpu::get(self.this_cpu()) }.idle_power_thread.thread_ptr(),
@@ -10425,8 +10460,7 @@ impl Scheduler {
 
         if SCHEDULER_QUEUE_TRACING_ENABLED {
             let arg0: u64 = 0;
-            // SAFETY: `self` is valid and `this_cpu` is initialized during early boot.
-            let arg1: u64 = core::cmp::min(unsafe { self.this_cpu() } as u64, 0xF) << 16;
+            let arg1: u64 = core::cmp::min(self.this_cpu() as u64, 0xF) << 16;
             ktrace_rs::instant!(
                 "kernel:probe",
                 "tqe_afinish",
@@ -10511,8 +10545,7 @@ impl Scheduler {
         let mut trace = local_ktrace_begin_scope!(DETAILED, "reschedule_common");
         debug_assert_eq!(current_thread, super::thread::current_get());
         let current_cpu = crate::arch_rs::curr_cpu_num();
-        // SAFETY: `self` is valid and `this_cpu` is initialized.
-        debug_assert_eq!(current_cpu, unsafe { self.this_cpu() });
+        debug_assert_eq!(current_cpu, self.this_cpu());
 
         // No spinlocks should be held as we come into a reschedule operation. Only
         // the current thread's lock should be held.
@@ -10602,10 +10635,7 @@ impl Scheduler {
         // and forward projecting idle or normalized busy time. If there is transition
         // to/from idle or the processing rate changed while non-idle, advance the CPU
         // stats to cover the segment since the initial update.
-        // SAFETY: `queue_lock_` is held.
-        unsafe {
-            self.set_idle(next_is_idle);
-        }
+        self.set_idle(next_is_idle);
         if next_is_idle != curr_is_idle || (!curr_is_idle && processing_rate_updated) {
             // SAFETY: `queue_lock_` is held.
             unsafe {
@@ -12373,11 +12403,10 @@ impl Scheduler {
     /// Sets or clears this scheduler's bit in the global idle state mask; similar
     /// to the active state mask.
     ///
-    /// # Safety
-    /// `this_cpu` must have been initialized by `sched_early_init`.
-    pub unsafe fn set_idle(&self, is_idle: bool) {
-        // SAFETY: Forwarded from the caller.
-        let mask = cpu_num_to_mask(unsafe { self.this_cpu() });
+    /// Callers outside early boot should hold this scheduler's `queue_lock_` so that
+    /// `IDLE_SCHEDULERS` stays coherent with `cpu_stats` and processing-rate updates.
+    pub fn set_idle(&self, is_idle: bool) {
+        let mask = cpu_num_to_mask(self.this_cpu());
         if is_idle {
             IDLE_SCHEDULERS.fetch_or(mask, core::sync::atomic::Ordering::Relaxed);
         } else {
@@ -12399,11 +12428,9 @@ impl Scheduler {
     ///
     /// # Safety
     /// `self` must be the current CPU's scheduler (`set_blocking_disallowed`
-    /// operates on the current CPU), `this_cpu` must have been initialized by
-    /// `sched_early_init`, and the caller must hold `queue_lock_`.
+    /// operates on the current CPU), and the caller must hold `queue_lock_`.
     unsafe fn set_is_active(&self, is_active: bool) {
-        // SAFETY: Forwarded from the caller.
-        let this_cpu = unsafe { self.this_cpu() };
+        let this_cpu = self.this_cpu();
         debug_assert_eq!(this_cpu, crate::arch_rs::curr_cpu_num());
         let mask = cpu_num_to_mask(this_cpu);
         if is_active {
@@ -12682,8 +12709,7 @@ impl Scheduler {
         processing_rate: SchedProcessingRate,
     ) -> DequeueResult {
         let _trace = local_ktrace_begin_scope!(DETAILED, "StealWork");
-        // SAFETY: `this_cpu` is initialized during early boot.
-        let current_cpu = unsafe { self.this_cpu() };
+        let current_cpu = self.this_cpu();
         let current_cpu_mask = cpu_num_to_mask(current_cpu);
         let active_cpu_mask = peek_active_mask();
         let variable_demand_enabled = variable_demand_placement_enabled();
@@ -13005,11 +13031,9 @@ impl Scheduler {
     /// drop the lock.
     ///
     /// # Safety
-    /// `this_cpu` must have been initialized by `sched_early_init`, and the caller
-    /// must hold `queue_lock_`.
+    /// The caller must hold `queue_lock_`.
     pub unsafe fn is_scheduler_active_locked(&self) -> bool {
-        // SAFETY: Forwarded from the caller.
-        peek_is_active(unsafe { self.this_cpu() })
+        peek_is_active(self.this_cpu())
     }
 
     /// Returns whether `self`'s CPU is currently deactivating in
@@ -15262,8 +15286,7 @@ impl Scheduler {
     /// The caller must hold `queue_lock_`.
     #[inline]
     unsafe fn fair_starvation_state(&self) -> &'static FairStarvationCpuState {
-        // SAFETY: `this_cpu` is initialized during early boot and is less than `SMP_MAX_CPUS`.
-        &FAIR_STARVATION_STATE[unsafe { self.this_cpu() } as usize]
+        &FAIR_STARVATION_STATE[self.this_cpu() as usize]
     }
 
     /// Returns true if this CPU has a relief cool-down armed. See `FairStarvationGates`.
@@ -15272,8 +15295,7 @@ impl Scheduler {
     /// The caller must hold `queue_lock_`.
     #[inline(always)]
     unsafe fn fair_relief_armed(&self) -> bool {
-        // SAFETY: `this_cpu` is initialized during early boot and is less than `SMP_MAX_CPUS`.
-        let bit = 1u64 << unsafe { self.this_cpu() };
+        let bit = 1u64 << self.this_cpu();
         FAIR_STARVATION_GATES.relief_cpus.load(core::sync::atomic::Ordering::Relaxed) & bit != 0
     }
 
@@ -15327,8 +15349,7 @@ impl Scheduler {
     /// # Safety
     /// The caller must hold `queue_lock_`.
     unsafe fn clear_fair_relief_armed(&self) {
-        // SAFETY: `this_cpu` is initialized during early boot and is less than `SMP_MAX_CPUS`.
-        let bit = 1u64 << unsafe { self.this_cpu() };
+        let bit = 1u64 << self.this_cpu();
         FAIR_STARVATION_GATES.relief_cpus.fetch_and(!bit, core::sync::atomic::Ordering::Relaxed);
     }
 
@@ -15880,19 +15901,6 @@ pub extern "C" fn rust_scheduler_peek_active_mask() -> CpuMask {
 }
 
 /// # Safety
-/// `sched` must be valid and its `queue_lock_` must be held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_scheduler_on_power_domain_set_updated(
-    sched: *mut Scheduler,
-    active_rate: SchedProcessingRate,
-    max_rate: SchedProcessingRate,
-    has_domain: bool,
-) {
-    // SAFETY: Forwarded from the caller.
-    unsafe { (*sched).on_power_domain_set_updated(active_rate, max_rate, has_domain) };
-}
-
-/// # Safety
 /// `sched` must be valid and its `queue_lock_` must NOT be held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_scheduler_update_active_power_level(
@@ -15901,17 +15909,6 @@ pub unsafe extern "C" fn rust_scheduler_update_active_power_level(
 ) -> zx_types::zx_status_t {
     // SAFETY: Forwarded from the caller.
     unsafe { (*sched).update_active_power_level(power_level) }
-}
-
-/// # Safety
-/// `sched` must be valid and its `queue_lock_` must NOT be held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_scheduler_request_power_level_for_testing(
-    sched: *mut Scheduler,
-    power_level: u8,
-) -> bool {
-    // SAFETY: Forwarded from the caller.
-    unsafe { (*sched).request_power_level_for_testing(power_level) }
 }
 
 /// Blocks `current_thread` in the scheduler.

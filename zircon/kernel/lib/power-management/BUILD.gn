@@ -36,6 +36,7 @@ source_set("power-management") {
     sources = [
       "energy_model_ffi.cc",
       "pdev_power_level_controller_ffi.cc",
+      "power_management_tests_ffi.cc",
     ]
     deps = [
       ":power-management-rs",
@@ -60,6 +61,8 @@ if (is_kernel) {
       "pdev_power_level_controller.rs",
       "pdev_power_level_controller_ffi.rs",
       "power_level_controller.rs",
+      "power_management_tests.rs",
+      "power_management_tests_ffi.rs",
       "power_state.rs",
       "power_state_ffi.rs",
     ]
@@ -132,13 +135,8 @@ group("boot_tests") {
 }
 
 if (is_kernel) {
-  source_set("kernel-tests") {
+  group("kernel-tests") {
     testonly = true
-    sources = [ "power-management-tests.cc" ]
-    deps = [
-      ":power-management",
-      "//zircon/kernel/lib/unittest",
-    ]
   }
 
   group("phys-tests") {

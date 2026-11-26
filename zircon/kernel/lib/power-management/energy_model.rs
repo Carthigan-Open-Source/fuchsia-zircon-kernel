@@ -34,7 +34,7 @@ use super::energy_model_ffi::{
 use super::{ControlInterface, ProcessingRate, Utilization};
 #[cfg(not(feature = "userspace"))]
 use {
-    super::energy_model_ffi::{cpp_power_domain_create, cpp_power_management_set_power_domain_set},
+    super::energy_model_ffi::cpp_power_domain_create,
     super::pdev_power_level_controller_ffi::cpp_pdev_power_level_controller_get,
     super::power_level_controller::to_string as control_interface_to_string,
     crate::kernel::mp::SMP_MAX_CPUS,
@@ -1283,6 +1283,7 @@ impl PowerDomainSet {
     }
 
     /// Creates a PowerDomainSet with the given PowerDomain as its only entry for testing.
+    #[cfg(any(test, ktest, feature = "userspace"))]
     #[inline]
     pub fn create_for_test(domain: Option<&RefPtr<PowerDomain>>) -> Self {
         let mut domains = [const { None }; MAX_POWER_DOMAINS];
@@ -1433,7 +1434,7 @@ impl PowerDomainSet {
 pub fn register_domains(domains: &[PowerDomainConfig<'_>]) -> Result<(), Status> {
     #[cfg(not(feature = "userspace"))]
     {
-        let mut domain_set = match PowerDomainSet::create_from_configs(domains) {
+        let domain_set = match PowerDomainSet::create_from_configs(domains) {
             Ok(set) => set,
             Err(status) => {
                 dprintf!(
@@ -1445,10 +1446,7 @@ pub fn register_domains(domains: &[PowerDomainConfig<'_>]) -> Result<(), Status>
             }
         };
 
-        // SAFETY: `domain_set` is a valid initialized `PowerDomainSet`.
-        unsafe {
-            cpp_power_management_set_power_domain_set(&mut domain_set);
-        }
+        Scheduler::set_power_domain_set(&domain_set);
         dprintf!(INFO, "POWER: Registered power domains in scheduler\n");
         Ok(())
     }

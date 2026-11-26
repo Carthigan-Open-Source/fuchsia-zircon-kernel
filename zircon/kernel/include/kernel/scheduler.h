@@ -53,10 +53,7 @@ cpu_mask_t cpp_scheduler_power_state_post_update_request(
     Scheduler* sched, const power_management::PowerLevelUpdateRequest* req);
 
 cpu_mask_t rust_scheduler_peek_active_mask();
-void rust_scheduler_on_power_domain_set_updated(Scheduler* sched, SchedProcessingRate active_rate,
-                                                SchedProcessingRate max_rate, bool has_domain);
 zx_status_t rust_scheduler_update_active_power_level(Scheduler* sched, uint8_t power_level);
-bool rust_scheduler_request_power_level_for_testing(Scheduler* sched, uint8_t power_level);
 
 void rust_kernel_scheduler_initialize_thread(Thread* thread,
                                              const SchedulerState::BaseProfile* profile);
@@ -88,9 +85,6 @@ class Scheduler {
   Scheduler(const Scheduler&) = delete;
   Scheduler& operator=(const Scheduler&) = delete;
 
-  // Returns the number of the CPU this scheduler instance is associated with.
-  cpu_num_t this_cpu() const TA_NO_THREAD_SAFETY_ANALYSIS { return rust_state_.this_cpu; }
-
   // Public entry points.
 
   // See the comment in create_etc (kernel/thread.rs) for why InitializeThread
@@ -115,23 +109,6 @@ class Scheduler {
   using PowerDomain = power_management::PowerDomain;
   using PowerDomainSet = power_management::PowerDomainSet;
 
-  // Sets the power domain set for this scheduler instance, returning the previous set.
-  PowerDomainSet ExchangePowerDomainSet(PowerDomainSet domain_set) TA_EXCL(queue_lock_) {
-    Guard<MonitoredSpinLock, IrqSave> guard{&queue_lock_, SOURCE_TAG};
-    PowerDomainSet previous =
-        rust_tail_.power_state.UpdatePowerDomainSet(ktl::move(domain_set), this_cpu());
-    const SchedProcessingRate active_rate = rust_tail_.power_state.active_processing_rate();
-    const bool has_domain = static_cast<bool>(rust_tail_.power_state.domain());
-    const SchedProcessingRate max_rate =
-        has_domain ? rust_tail_.power_state.domain()->model().max_processing_rate()
-                   : SchedProcessingRate{0};
-    rust_scheduler_on_power_domain_set_updated(this, active_rate, max_rate, has_domain);
-    return previous;
-  }
-
-  // Sets the power domain set for all CPUs.
-  static void SetPowerDomainSet(PowerDomainSet power_domain_set);
-
   // Updates the current power level with the value reported by the power level
   // controller.
   static zx::result<cpu_mask_t> UpdatePowerLevel(uint32_t domain_id, uint64_t controller_id,
@@ -142,34 +119,6 @@ class Scheduler {
   // controller. Called by kernel tests and sys_system_set_processor_power_state.
   zx::result<> UpdateActivePowerLevel(uint8_t power_level) TA_EXCL(queue_lock_) {
     return zx::make_result(rust_scheduler_update_active_power_level(this, power_level));
-  }
-
-  // Returns the current active power level, if any.
-  ktl::optional<uint8_t> GetActivePowerLevel() const TA_EXCL(queue_lock_) {
-    Guard<MonitoredSpinLock, IrqSave> guard{&queue_lock_, SOURCE_TAG};
-    return rust_tail_.power_state.active_power_level();
-  }
-
-  // Sends a power level request through this scheduler's power level controller for testing. This
-  // method is called from thread and IRQ context to ensure that the underlying machinery can be
-  // safely called within Block, Unblock, and other scheduling operations.
-  //
-  // Returns true if the request was sent, false otherwise.
-  bool RequestPowerLevelForTesting(uint8_t power_level) TA_EXCL(queue_lock_) {
-    return rust_scheduler_request_power_level_for_testing(this, power_level);
-  }
-
-  // Returns the current power domain for this scheduler instance.
-  fbl::RefPtr<PowerDomain> GetPowerDomainForTesting() const TA_EXCL(queue_lock_) {
-    Guard<MonitoredSpinLock, IrqSave> guard{&queue_lock_, SOURCE_TAG};
-    return rust_tail_.power_state.domain();
-  }
-
-  // Returns the steady-state idle power in nanowatts latched by the last reschedule on this CPU.
-  // Updates from UpdateActivePowerLevel() are reflected after the next reschedule.
-  uint64_t GetIdlePowerNwForTesting() const TA_EXCL(queue_lock_) {
-    Guard<MonitoredSpinLock, IrqSave> guard{&queue_lock_, SOURCE_TAG};
-    return rust_state_.power_level_control.idle_power_nw;
   }
 
   // Const accessor for static analysis.
@@ -318,7 +267,7 @@ class Scheduler {
     SchedTime start_of_current_time_slice_ns{0};
     SchedTime target_preemption_time_ns{ZX_TIME_INFINITE};
     SchedDuration total_expected_runtime_ns{0};
-    cpu_num_t this_cpu;
+    cpu_num_t this_cpu{INVALID_CPU};
     size_t cluster{0};
     ktl::atomic<bool> cpu_deactivating{false};
     // Total weight of the fair threads runnable on this CPU. Owned and

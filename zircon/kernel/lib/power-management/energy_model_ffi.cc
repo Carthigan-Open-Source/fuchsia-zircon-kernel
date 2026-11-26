@@ -22,7 +22,6 @@
 
 #ifdef _KERNEL
 #include <kernel/ffi.h>
-#include <kernel/scheduler.h>
 #include <ktl/utility.h>
 #else
 #include <utility>
@@ -147,12 +146,6 @@ FFI_ALWAYS_INLINE power_management::PowerDomain* cpp_power_domain_create(
     return nullptr;
   }
   return fbl::ExportToRawPtr(&domain);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_power_management_set_power_domain_set(
-    power_management::PowerDomainSet* domain_set) {
-  Scheduler::SetPowerDomainSet(ktl::move(*domain_set));
 }
 
 #endif

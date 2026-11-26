@@ -7886,9 +7886,7 @@ pub unsafe fn current_become_idle() -> ! {
 
         // Cpu must be marked active by now, indicate that it is idle as well.
         debug_assert!(scheduler::peek_is_active(curr_cpu));
-        // SAFETY: `PerCpu::get_current().scheduler` has had `this_cpu` initialized during early
-        // boot and interrupts are disabled.
-        unsafe { PerCpu::get_current().scheduler.set_idle(true) };
+        PerCpu::get_current().scheduler.set_idle(true);
 
         // Pend a preemption to ensure a reschedule.
         crate::arch_rs::set_blocking_disallowed(true);
