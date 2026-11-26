@@ -264,11 +264,10 @@ void HandoffPrep::ArchSummarizeMiscZbiItem(const zbi_header_t& header,
           const size_t num_ele = payload.size() / elem_size;
           ZX_ASSERT_MSG(
               payload.size() % elem_size == 0,
-              "Payload size of ZBI_KERNEL_DRIVER_ARM_PSCI_CPU_SUSPEND was %zu, must be multiple of %zu",
+              "Payload size of ZBI_KERNEL_DRIVER_ARM_SMMU_V2 was %zu, must be multiple of %zu",
               payload.size(), elem_size);
           ktl::span buffer = New(arch_handoff.arm_smmu_drivers, ac, num_ele);
-          ZX_ASSERT_MSG(ac.check(),
-                        "cannot allocate %zu bytes for ZBI_KERNEL_DRIVER_ARM_PSCI_CPU_SUSPEND",
+          ZX_ASSERT_MSG(ac.check(), "cannot allocate %zu bytes for ZBI_KERNEL_DRIVER_ARM_SMMU_V2",
                         payload.size());
           memcpy(buffer.data(), payload.data(), payload.size_bytes());
       }
