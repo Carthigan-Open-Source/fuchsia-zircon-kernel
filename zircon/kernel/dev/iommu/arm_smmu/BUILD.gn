@@ -24,6 +24,7 @@ kernel_rust_mod("arm_smmu_rs") {
     "v2/console.rs",
     "v2/context_bank.rs",
     "v2/mod.rs",
+    "v2/reg_shadow.rs",
     "v2/registers.rs",
     "v2/smmu.rs",
     "v2/smmu_bti.rs",

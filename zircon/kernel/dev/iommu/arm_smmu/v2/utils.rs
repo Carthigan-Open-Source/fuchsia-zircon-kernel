@@ -407,6 +407,6 @@ impl SmmuController for SmmuParams<'_> {
     #[inline]
     fn get_cb_base(&self, cb_ndx: u32) -> SmmuMmio {
         debug_assert!(cb_ndx < self.num_cbs);
-        self.cb0_base.sub_bank((cb_ndx as usize) * self.reg_page_size, self.reg_page_size)
+        self.cb0_base.sub_bank((cb_ndx as usize) * self.reg_page_size, self.reg_page_size, cb_ndx)
     }
 }

@@ -71,6 +71,7 @@ use crate::arm_smmu::common::{
     ArmSmmuMode, DEFAULT_TCR_T0SZ, DEFAULT_TTBR0_ADDR_SPACE_SZ, DeviceAspace, PAGE_MASK,
     PAGE_SHIFT, PAGE_SIZE, SmmuEnv, TlbInvalidator,
 };
+use crate::arm_smmu::v2::reg_shadow::RegShadow;
 use crate::arm_smmu::v2::registers::gr1::{
     Cba2r, Cba2rVa64, Cbar, CbarS1TS2Bypass, CbarType, Cbfrsynra,
 };
@@ -754,8 +755,10 @@ impl ContextBank {
         // Set up a 48-bit address space with 4k pages, once again whether or not we are going to
         // actually perform translation. Note that we can ask for this configuration all that we
         // want, but both the HW and the Hypervisor/Secure Monitor might choose to override our
-        // decision. When attempting to determine the actual address space configuration, be sure
-        // to read back the register values instead of assuming that they stuck.
+        // decision. Reading the register here would not show it: a read through `cb_base` is
+        // answered from the register shadow, with what was written. What the hardware took is
+        // read from the hardware itself, once, when the bank starts translating
+        // (`check_address_space_honored`).
         Tcr64Bit::read_from(&self.cb_base)
             .set_tg0(TcrTg0::Granule4KB) // TTBR0 uses 4k pages
             .set_t0sz(DEFAULT_TCR_T0SZ) // TTBR0 has a 48-bit address space.
@@ -839,6 +842,7 @@ impl ContextBank {
                     .set_base_addr_from_value(self.ttbrs[0].ttbr_paddr)
                     .write_to(&self.cb_base);
                 Tcr64Bit::read_from(&self.cb_base).set_epd0(0).set_epd1(1).write_to(&self.cb_base);
+                self.check_address_space_honored(smmu_name);
                 Sctlr::from_value(0)
                     .set_m(1) // - MMU Enabled
                     // - Process subsequent valid transactions independently of a pending fault IRQ
@@ -879,6 +883,41 @@ impl ContextBank {
         }
 
         self.mode = target_mode;
+    }
+
+    /// Checks that the hardware took the address space we asked for: `TCR.T0SZ` and `TCR.TG0`
+    /// read back as written. Called when a bank is programmed for translation with the hardware
+    /// in use; does nothing otherwise.
+    ///
+    /// The size of a BTI's address space is reported, and its device addresses are handed out,
+    /// from what the driver wrote (the register shadow answers the read in
+    /// `aspace_size_for_mode`), so that a BTI gives the same answers whether or not the hardware
+    /// had power when it was created. That is only right if the hardware does what was written.
+    pub(crate) fn check_address_space_honored(&self, smmu_name: &str) {
+        if !RegShadow::in_use(&self.cb_base) {
+            return;
+        }
+        let wanted = Tcr64Bit::read_from(&self.cb_base);
+        let got = Tcr64Bit::read_from(&self.cb_base.raw());
+        if got.t0sz() != wanted.t0sz() || got.tg0() != wanted.tg0() {
+            // The hardware, or a hypervisor in front of it, did not take the translation
+            // granule or the address space size the driver wrote. Every device address this
+            // driver hands out for the bank assumes them, so there is nothing to carry on
+            // with: a device would be given addresses which the hardware does not translate,
+            // or translates to something else.
+            //
+            // No SMMUv2 this driver has run on does this. If one turns up, the driver has to
+            // learn to configure itself from what the hardware accepts, as the address space
+            // code is not written to today; this panic is where that is found out.
+            panic!(
+                "{} : context bank {} did not take its address space configuration (TCR \
+                 written {:#010x}, reads {:#010x})",
+                smmu_name,
+                self.cb_ndx,
+                wanted.reg_value(),
+                got.reg_value()
+            );
+        }
     }
 
     /// Clears latched fault syndrome (`SMMU_CBFRSYNRAn`, `SMMU_CBn_FAR`, `SMMU_CBn_FSYNR0`) and

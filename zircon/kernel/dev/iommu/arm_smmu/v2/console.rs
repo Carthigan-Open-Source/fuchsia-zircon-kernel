@@ -180,8 +180,8 @@ impl SmmuV2 {
     pub(crate) fn cmd_dump_regs(&self) {
         ksync::lock!(let guard = self.lock_lock());
 
-        let gr0_base = self.gr0_base();
-        let gr1_base = self.gr1_base();
+        let gr0_base = self.gr0_base().raw();
+        let gr1_base = self.gr1_base().raw();
         let st = self.init_state();
 
         dprintf!(ALWAYS, "Dumping configuration for {}\n", self.name());
@@ -376,7 +376,7 @@ impl SmmuV2 {
                 0,
             );
 
-            let cb_base = self.get_cb_base(i);
+            let cb_base = self.get_cb_base(i).raw();
             if cbar.cbar_type() != CbarType::S2Translation {
                 dump_reg(
                     fmt_tag!("SCTLR({})", i),
@@ -494,6 +494,59 @@ impl SmmuV2 {
                             0,
                         );
                     }
+                }
+            }
+        }
+
+        if let Some(shadow) = self.shadow() {
+            let mut log_mismatch = |what: &str, ndx: u32, shad: u64, hw: u64| {
+                dprintf!(
+                    ALWAYS,
+                    "WARNING: shadow of {}[{}] is {:#x}, hardware has {:#x}\n",
+                    what,
+                    ndx,
+                    shad,
+                    hw
+                );
+            };
+            shadow.compare_globals_with_hardware(&gr0_base, &mut log_mismatch);
+
+            // Compare each active BTI's owned SMRGs and context bank under its own lock
+            // (`SmmuV2::lock -> SmmuV2Bti::lock`), then compare unowned SMRGs/CBs under
+            // `SmmuV2::lock` alone.
+            let mut owned_smrgs = Bitmask128::new();
+            let mut owned_cbs = Bitmask128::new();
+            for bti in guard.bti_list().iter() {
+                ksync::lock!(let bti_guard = bti.lock_lock());
+                for smrg in bti_guard.smrg_list().iter() {
+                    let ndx = smrg.smrg_ndx();
+                    owned_smrgs.set_bit(ndx);
+                    shadow.compare_smrg_with_hardware(&gr0_base, ndx, &mut log_mismatch);
+                }
+                if let Some(cb) = bti_guard.context_bank().as_ref() {
+                    let ndx = cb.cb_ndx();
+                    owned_cbs.set_bit(ndx);
+                    shadow.compare_bank_with_hardware(
+                        &gr1_base,
+                        &self.any_cb_base(ndx),
+                        ndx,
+                        &mut log_mismatch,
+                    );
+                }
+            }
+            for ndx in 0..shadow.num_smrgs() {
+                if !owned_smrgs.test_bit(ndx) {
+                    shadow.compare_smrg_with_hardware(&gr0_base, ndx, &mut log_mismatch);
+                }
+            }
+            for ndx in 0..shadow.num_cbs() {
+                if !owned_cbs.test_bit(ndx) {
+                    shadow.compare_bank_with_hardware(
+                        &gr1_base,
+                        &self.any_cb_base(ndx),
+                        ndx,
+                        &mut log_mismatch,
+                    );
                 }
             }
         }

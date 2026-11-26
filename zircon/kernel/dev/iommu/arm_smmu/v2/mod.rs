@@ -12,6 +12,7 @@
 
 pub(crate) mod console;
 pub(crate) mod context_bank;
+pub(crate) mod reg_shadow;
 pub(crate) mod registers;
 pub(crate) mod smmu;
 pub(crate) mod smmu_bti;

@@ -39,6 +39,7 @@ use crate::arm_smmu::common::{
 #[cfg(ktest)]
 use crate::arm_smmu::common::{DRIVER_TEST_OOPS_BANNER, PAGE_SIZE_USIZE};
 use crate::arm_smmu::v2::context_bank::ContextBank;
+use crate::arm_smmu::v2::reg_shadow::{RegShadow, SPACE_CB0, SPACE_GR0, SPACE_GR1};
 use crate::arm_smmu::v2::registers::SmmuMmio;
 use crate::arm_smmu::v2::registers::gr0::{
     ClientPd, Cr0, Cr2, ExidEnable, Gfar, Gfsr, Gfsynr0, Gfsynr1, Idr0, Idr1, Idr2, Idr7, S2cr,
@@ -391,6 +392,13 @@ pub struct SmmuV2 {
     /// interrupt handler.
     #[pin]
     pub(crate) fault_worker: SmmuWorker,
+
+    /// The copy in memory of every register which holds state, through which every register
+    /// access of this instance goes (`reg_shadow`). Like `init_state`, written once in `init()`
+    /// and immutable from then on; `None` for an instance in disabled mode, whose hardware the
+    /// driver only ever looks at. Placed last so it is dropped after all fields that may hold
+    /// hooked `SmmuMmio` handles referencing it.
+    shadow: core::cell::UnsafeCell<Option<kalloc::Box<RegShadow>>>,
 }
 
 // Manual implementation because `#[pin_data]` copies field attributes onto its internal
@@ -591,6 +599,40 @@ impl SmmuV2 {
         unsafe { &*self.init_state.get() }
     }
 
+    /// Returns the register shadow, if this instance has one (it does unless it is in disabled
+    /// mode).
+    #[inline]
+    pub(crate) fn shadow(&self) -> Option<&RegShadow> {
+        // SAFETY: `shadow` is only written inside `init()`, before `self` is published.
+        unsafe { (*self.shadow.get()).as_deref() }
+    }
+
+    /// Compares every register the shadow has a value for with the hardware, logging each
+    /// difference. Returns whether there was none. For tests: with the hardware in use, the two
+    /// are equal whenever no operation is in progress.
+    #[cfg(ktest)]
+    pub fn shadow_matches_hardware_for_test(&self) -> bool {
+        let Some(shadow) = self.shadow() else {
+            return true;
+        };
+        shadow.compare_with_hardware(
+            &self.gr0_base(),
+            &self.gr1_base(),
+            |ndx| self.any_cb_base(ndx),
+            |what, ndx, shadow, hw| {
+                dprintf!(
+                    INFO,
+                    "{} : shadow of {}[{}] is {:#x}, hardware has {:#x}\n",
+                    self.name(),
+                    what,
+                    ndx,
+                    shadow,
+                    hw
+                );
+            },
+        )
+    }
+
     /// Returns the human-readable instance name (e.g. `"SMMU@0x09000000"`).
     #[inline]
     pub fn name(&self) -> &str {
@@ -667,8 +709,15 @@ impl SmmuV2 {
     #[inline]
     pub(in crate::arm_smmu) fn get_cb_base(&self, ndx: u32) -> SmmuMmio {
         debug_assert!(ndx < self.num_cbs());
+        self.any_cb_base(ndx)
+    }
+
+    /// As `get_cb_base`, for any context bank the register shadow covers. That includes banks the
+    /// boot data gave us and which we locked down but do not hand out, for want of an interrupt.
+    #[inline]
+    pub(in crate::arm_smmu) fn any_cb_base(&self, ndx: u32) -> SmmuMmio {
         let page_sz = self.reg_page_size();
-        self.cb0_base().sub_bank(page_sz * (ndx as usize), page_sz)
+        self.cb0_base().sub_bank(page_sz * (ndx as usize), page_sz, ndx)
     }
 
     /// Builds an [`SmmuParams`] view implementing `SmmuController` while holding `guard`.
@@ -740,6 +789,7 @@ impl SmmuV2 {
             list_node: DoublyLinkedListNode::new(),
             phys_reg_base,
             init_state: core::cell::UnsafeCell::new(init_state),
+            shadow: core::cell::UnsafeCell::new(None),
             global_irq_cookies: core::cell::UnsafeCell::new(Array::new()),
             context_irq_cookies: core::cell::UnsafeCell::new(Array::new()),
             lock <- KMutex::init(),
@@ -856,16 +906,11 @@ impl SmmuV2 {
             guard.as_mut().available_smrgs_mut().set_lowest_n_bits(Self::TEST_NUM_SMRGS);
             guard.as_mut().available_cbs_mut().set_lowest_n_bits(num_cbs);
             let params = instance.controller_params(&guard);
-            let page_sz = instance.reg_page_size();
             for i in 0..Self::TEST_NUM_SMRGS {
                 StreamMatchRegGroup::disable_at(&params, i);
             }
             for i in 0..Self::TEST_NUM_CBS {
-                ContextBank::disable_for_lockdown_at(
-                    gr1_base,
-                    cb0_base.sub_bank(page_sz * (i as usize), page_sz),
-                    i,
-                );
+                ContextBank::disable_for_lockdown_at(gr1_base, instance.any_cb_base(i), i);
             }
         }
 
@@ -1200,20 +1245,6 @@ impl SmmuV2 {
 
         // Compute the base address of the other register banks we plan to use. See
         // Section 8.1 for the details of the register address space.
-        let page_size = self.reg_page_size();
-        let reg_size = page_size * self.reg_page_cnt();
-        // SAFETY: `reg_vaddr` is the peripheral-map virtual address of `self.phys_reg_base`,
-        // `[reg_vaddr, reg_vaddr + 2 * reg_size)` is the SMMUv2 global and context register space,
-        // and `Smmu` retains exclusive ownership of these handles to uphold SMMU/DMA register
-        // invariants across all writes.
-        let (gr0_base, gr1_base, cb0_base) = unsafe {
-            (
-                SmmuMmio::with_size(reg_vaddr, page_size),
-                SmmuMmio::with_size(reg_vaddr + page_size, page_size),
-                SmmuMmio::with_size(reg_vaddr + reg_size, reg_size),
-            )
-        };
-
         // Figure out what our operating mode should be based on our address and the
         // Zircon boot option.
         let mut op_mode = SmmuEnv::boot_option_smmu_mode(Some(self.phys_reg_base));
@@ -1228,6 +1259,46 @@ impl SmmuV2 {
                 self.name()
             );
             op_mode = ArmSmmuMode::Passthru;
+        }
+
+        let page_size = self.reg_page_size();
+        let reg_size = page_size * self.reg_page_cnt();
+        // SAFETY: `reg_vaddr` is the 8-byte-aligned (page-aligned) peripheral-map virtual address
+        // of `self.phys_reg_base`, which remains mapped for the kernel's lifetime; the arm64
+        // peripheral map covers `[reg_vaddr, reg_vaddr + 2 * reg_size)` for this SMMU's global
+        // and context bank register aperture, and all register writes issued through these handles
+        // uphold SMMU hardware/DMA invariants.
+        let (mut gr0_base, mut gr1_base, mut cb0_base) = unsafe {
+            (
+                SmmuMmio::with_size(reg_vaddr, page_size),
+                SmmuMmio::with_size(reg_vaddr + page_size, page_size),
+                SmmuMmio::with_size(reg_vaddr + reg_size, reg_size),
+            )
+        };
+
+        // Unless we are disabled, every register access from here on goes through the register
+        // shadow: what we read is what we, or the bootloader before us, last wrote, and it is
+        // kept. See `reg_shadow`.
+        if op_mode != ArmSmmuMode::Disabled {
+            let shadow = RegShadow::new_boxed()?;
+            // What is ours. Stream match register groups and context banks beyond the counts
+            // the boot data gives us (`num_smr_override`, `num_context_banks_override`) belong
+            // to whoever limited them: a hypervisor, or Secure firmware. We never read or write
+            // their registers (the console's register dump apart, which prints every stream
+            // match register the hardware has, as it always did), and do not know what they
+            // hold.
+            shadow.set_limits(num_smrgs, total_os_cbs);
+            // SAFETY: `self` has not been published yet and we hold `self.lock`. Storing `shadow`
+            // in `self.shadow` first ensures the `Box<RegShadow>` is never moved after deriving
+            // hooked handles, no `&mut RegShadow` is ever created while handles are live, and
+            // `shadow` is the last field of `SmmuV2` so it outlives all other fields.
+            unsafe {
+                *self.shadow.get() = Some(shadow);
+                let shadow = (*self.shadow.get()).as_deref().unwrap();
+                gr0_base = shadow.hooked(gr0_base, SPACE_GR0);
+                gr1_base = shadow.hooked(gr1_base, SPACE_GR1);
+                cb0_base = shadow.hooked(cb0_base, SPACE_CB0);
+            }
         }
 
         // This code currently depends on stream-matching support and does not support
@@ -2242,8 +2313,6 @@ impl SmmuV2 {
     ) {
         let gr0_base = self.gr0_base();
         let gr1_base = self.gr1_base();
-        let reg_page_sz = self.reg_page_size();
-        let cb0_base = self.cb0_base();
         let params = self.controller_params(guard);
 
         // Go over all of the stream match register groups and make sure that they are
@@ -2275,8 +2344,7 @@ impl SmmuV2 {
                             tag1 = arm_cbar_type_to_string(
                                 Cbar::read_at(&gr1_base, cb_ndx).cbar_type(),
                             );
-                            let cb_base =
-                                cb0_base.sub_bank(reg_page_sz * (cb_ndx as usize), reg_page_sz);
+                            let cb_base = self.any_cb_base(cb_ndx);
 
                             // We know that this is the stage 1 version of SCTLR because we know
                             // that this context bank was not adopted, and because we never
@@ -2312,11 +2380,7 @@ impl SmmuV2 {
                 dprintf!(INFO, "{} : Lockdown skipping locked CB {}\n", self.name(), i);
                 continue;
             }
-            ContextBank::disable_for_lockdown_at(
-                gr1_base,
-                cb0_base.sub_bank(reg_page_sz * (i as usize), reg_page_sz),
-                i,
-            );
+            ContextBank::disable_for_lockdown_at(gr1_base, self.any_cb_base(i), i);
         }
         SmmuEnv::device_memory_barrier();
     }

@@ -970,6 +970,45 @@ create or configure a BTI with a SID which is currently part of an Adopted BTI
 will be rejected.  Adopted BTIs cannot be managed by user-mode code, they simply
 maintain the configuration they were given by the early stages of system boot.
 
+### The register shadow
+
+An SMMUv2's configuration is its registers, and the driver does not choose all of it. It sets
+the fields it cares about by read-modify-write and inherits the rest from whatever a bootloader
+or firmware left: memory attribute overrides in `SMMU_sCR0`, walk attributes in `TCR`, all of
+`MAIRn`, and the IMPLEMENTATION DEFINED `SMMU_sACR` and `ACTLR`, which it never writes at all.
+
+`v2/reg_shadow.rs` keeps a copy in memory of every register which holds state (`SMR`, `S2CR`;
+`CBAR`, `CBA2R` and nine registers of each context bank; `SMMU_sCR0`, `sCR2`, `sACR`), and the
+copy, not the hardware, is what the driver reads:
+
+- A write goes to the shadow and to the hardware.
+- A read is answered from the shadow. The exception is the first read of a register which was
+  never written, which goes to the hardware and is kept: that is where the inherited fields come
+  from. So booting makes the reads it always made, less the repeats.
+
+**The shadow covers what the boot data gave the driver, and nothing else.** Stream match
+register groups and context banks beyond `num_smr_override` and `num_context_banks_override`
+belong to whoever limited them: a hypervisor, or Secure firmware. The driver never reads or
+writes their registers (the console's register dump apart, which prints every stream match
+register the hardware has), and does not keep them.
+
+The register code does not know this. It uses `SmmuMmio` handles as before; an `SmmuV2`'s
+handles carry a hook through which the shadow sees every access. So a read-modify-write in the
+driver is a change to the shadow followed by a write of the whole register, and **the driver no
+longer depends on any register reading back as it was written.** Registers which hold no state
+(fault status and syndromes, TLB maintenance, the ID registers) are not shadowed.
+
+One read-back is made on purpose: when a context bank is programmed for translation, `TCR` is
+read from the hardware and its granule and address space size compared with what was written
+(`ContextBank::check_address_space_honored`). A BTI's address space size is reported from what
+the driver wrote, and its device addresses assume it; hardware, or a hypervisor in front of it,
+which did not take the write is a panic.
+
+The host tests check, after every operation of every model-based sequence, that each shadowed
+register equals its shadow.
+
+An instance in `disabled` mode has no shadow: the driver only ever looks at its hardware.
+
 ### The kernel debug console
 
 A small debug console is implemented by the driver in engineering builds which

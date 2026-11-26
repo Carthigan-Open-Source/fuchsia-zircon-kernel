@@ -1465,8 +1465,7 @@ pub fn test_smmu_v2_hardening() -> bool {
 
         let gr0_base = smmu.gr0_base();
         let gr1_base = smmu.gr1_base();
-        let page_sz = smmu.reg_page_size();
-        let cb4_base = smmu.cb0_base().sub_bank(4 * page_sz, page_sz);
+        let cb4_base = smmu.any_cb_base(4);
 
         gr0::Smr::from_value(0).set_valid(1).set_id(0x0050).write_at(&gr0_base, 0);
         gr0::S2crType0::from_value(0)
@@ -1537,6 +1536,277 @@ pub fn test_smmu_v2_hardening() -> bool {
     true
 }
 
+// ============================================================================
+// 6. Register shadow
+// ============================================================================
+
+/// Tests `RegShadow` through hooked `SmmuMmio` handles over ordinary memory: that the first
+/// read of a register is kept, that later reads are answered from the shadow, that a write goes
+/// to both, and that nothing reaches the "hardware" while it is marked as not in use.
+pub fn test_reg_shadow() -> bool {
+    use super::reg_shadow::{
+        BankReg, GlobalReg, RegShadow, SPACE_CB0, SPACE_GR0, SPACE_GR1, SmrgReg,
+    };
+    dprintf!(INFO, "[Backend: Rust->Rust] RegShadow\n");
+
+    let (Ok(mut fake_gr0), Ok(mut fake_gr1), Ok(mut fake_cb)) = (
+        fbl::Array::<u64>::try_new(512),
+        fbl::Array::<u64>::try_new(512),
+        fbl::Array::<u64>::try_new(512),
+    ) else {
+        return false;
+    };
+    let Ok(shadow) = RegShadow::new_boxed() else {
+        return false;
+    };
+    // Eight stream match register groups and six context banks are ours.
+    shadow.set_limits(8, 6);
+    // SAFETY: `fake_gr0`, `fake_gr1`, and `fake_cb` are exclusively owned, 8-byte-aligned
+    // 4096-byte heap buffers (writing them cannot cause UB), and `shadow` is a `Box<RegShadow>`
+    // at a stable heap address with no `&mut RegShadow` created while `gr0`, `gr1`, and `cb` are
+    // live, all outliving those handles.
+    let (gr0, gr1, cb) = unsafe {
+        (
+            shadow.hooked(SmmuMmio::from_mut_ptr(fake_gr0.as_mut_ptr(), 4096), SPACE_GR0),
+            shadow.hooked(SmmuMmio::from_mut_ptr(fake_gr1.as_mut_ptr(), 4096), SPACE_GR1),
+            // Context bank 5.
+            shadow.hooked(SmmuMmio::from_mut_ptr(fake_cb.as_mut_ptr(), 4096), SPACE_CB0 + 5),
+        )
+    };
+    check!(RegShadow::in_use(&gr0) && RegShadow::in_use(&cb));
+    check!(RegShadow::in_use(&gr0.raw()));
+
+    // What a "bootloader" left is picked up by the first read, and kept.
+    gr0::Cr2::from_value(0x21).write_to(&gr0.raw());
+    check_eq!(shadow.global(GlobalReg::Cr2), None);
+    check_eq!(gr0::Cr2::read_from(&gr0).reg_value(), 0x21);
+    check_eq!(shadow.global(GlobalReg::Cr2), Some(0x21));
+    // From then on the shadow answers, whatever the hardware would say.
+    gr0::Cr2::from_value(0).write_to(&gr0.raw());
+    check_eq!(gr0::Cr2::read_from(&gr0).reg_value(), 0x21);
+    // A write goes to both.
+    gr0::Cr2::from_value(0x1).write_to(&gr0);
+    check_eq!(gr0::Cr2::read_from(&gr0.raw()).reg_value(), 0x1);
+    check_eq!(shadow.global(GlobalReg::Cr2), Some(0x1));
+
+    // Indexed registers land in the slot of their index; a bank's registers in Global Register
+    // Space 1 are kept with the bank.
+    gr0::Smr::from_value(0).set_valid(1).set_id(0x45).write_at(&gr0, 7);
+    check_eq!(shadow.smrg(7, SmrgReg::Smr), Some(gr0::Smr::read_at(&gr0.raw(), 7).reg_value()));
+    check_eq!(shadow.smrg(6, SmrgReg::Smr), None);
+    check_eq!(shadow.smrg(7, SmrgReg::S2cr), None);
+    gr1::Cbar::from_value(0).set_cbar_type(CbarType::S1TS2Bypass).write_at(&gr1, 5);
+    check_eq!(
+        shadow.bank(5, BankReg::Cbar),
+        Some(u64::from(gr1::Cbar::read_at(&gr1, 5).reg_value()))
+    );
+    check_eq!(shadow.bank(4, BankReg::Cbar), None);
+    // A 64-bit register, and its low half as the 32-bit formats access it.
+    s1cbr::Ttbr0_64Bit::from_value(0x5a05_0000_8000_1000).write_to(&cb);
+    check_eq!(shadow.bank(5, BankReg::Ttbr0), Some(0x5a05_0000_8000_1000));
+    check_eq!(s1cbr::Ttbr0_32Bit::read_from(&cb).reg_value(), 0x8000_1000);
+    // A 64-bit register first seen through its low half is not known until its high half is:
+    // a value with a made-up high half must never be written back to the hardware.
+    s1cbr::Ttbr1_64Bit::from_value(0x1234_5678_9abc_d000).write_to(&cb.raw());
+    check_eq!(s1cbr::Ttbr1_32Bit::read_from(&cb).reg_value(), 0x9abc_d000);
+    check_eq!(shadow.bank(5, BankReg::Ttbr1), None);
+    check_eq!(s1cbr::Ttbr1_64Bit::read_from(&cb).reg_value(), 0x1234_5678_9abc_d000);
+    check_eq!(shadow.bank(5, BankReg::Ttbr1), Some(0x1234_5678_9abc_d000));
+    // A write of the low half alone keeps the high half.
+    s1cbr::Ttbr1_32Bit::from_value(0x1111_0000).write_to(&cb);
+    check_eq!(shadow.bank(5, BankReg::Ttbr1), Some(0x1234_5678_1111_0000));
+    check_eq!(s1cbr::Ttbr1_64Bit::read_from(&cb.raw()).reg_value() >> 32, 0x1234_5678);
+
+    // What is beyond the counts we were given is not ours: an access goes straight to the
+    // hardware, and nothing is kept of it.
+    gr0::Smr::from_value(0).set_valid(1).set_id(0x7).write_at(&gr0.raw(), 8);
+    check_eq!(gr0::Smr::read_at(&gr0, 8).id(), 0x7);
+    check_eq!(shadow.smrg(8, SmrgReg::Smr), None);
+    gr0::Smr::from_value(0).write_at(&gr0.raw(), 8);
+    check_eq!(gr0::Smr::read_at(&gr0, 8).reg_value(), 0);
+    gr1::Cbar::from_value(0).set_cbar_type(CbarType::S1TS2Fault).write_at(&gr1, 6);
+    check_eq!(shadow.bank(6, BankReg::Cbar), None);
+    check_eq!(gr1::Cbar::read_at(&gr1.raw(), 6).cbar_type(), CbarType::S1TS2Fault);
+
+    // A register which is not shadowed goes to the hardware each time.
+    s1cbr::Fsr::from_value(0x2).write_to(&cb.raw());
+    check_eq!(s1cbr::Fsr::read_from(&cb).reg_value(), 0x2);
+    s1cbr::Fsr::from_value(0).write_to(&cb.raw());
+    check_eq!(s1cbr::Fsr::read_from(&cb).reg_value(), 0);
+
+    // Bank 5 not in use: writes change the shadow only, a register which is not shadowed reads
+    // as zero and is not written, and the other pages are unaffected.
+    shadow.set_bank_live(5, false);
+    check!(!RegShadow::in_use(&cb) && RegShadow::in_use(&gr0));
+    let hw_sctlr = s1cbr::Sctlr::read_from(&cb.raw()).reg_value();
+    s1cbr::Sctlr::from_value(0).set_m(1).write_to(&cb);
+    check_eq!(s1cbr::Sctlr::read_from(&cb.raw()).reg_value(), hw_sctlr);
+    check_eq!(s1cbr::Sctlr::read_from(&cb).m(), 1);
+    gr1::Cbar::from_value(0).set_cbar_type(CbarType::S1TS2Fault).write_at(&gr1, 5);
+    check_eq!(gr1::Cbar::read_at(&gr1.raw(), 5).cbar_type(), CbarType::S1TS2Bypass);
+    check_eq!(gr1::Cbar::read_at(&gr1, 5).cbar_type(), CbarType::S1TS2Fault);
+    s1cbr::Fsr::from_value(0x2).write_to(&cb.raw());
+    check_eq!(s1cbr::Fsr::read_from(&cb).reg_value(), 0);
+    s1cbr::Fsr::from_value(0x2).write_to(&cb);
+    s1cbr::Tlbsync::from_value(0).write_to(&cb);
+    check_eq!(s1cbr::Tlbstatus::read_from(&cb).sactive(), 0);
+    gr0::Cr2::from_value(0x3).write_to(&gr0);
+    check_eq!(gr0::Cr2::read_from(&gr0.raw()).reg_value(), 0x3);
+
+    // A register never read or written, of a page not in use, reads as zero and is not marked
+    // as known.
+    check_eq!(s1cbr::Mair0::read_from(&cb).reg_value(), 0);
+    check_eq!(shadow.bank(5, BankReg::Mair0), None);
+
+    // In use again: the shadow is what it was left as. Putting it back into the hardware is
+    // the caller's business.
+    shadow.set_bank_live(5, true);
+    check_eq!(s1cbr::Sctlr::read_from(&cb).m(), 1);
+    check_eq!(s1cbr::Sctlr::read_from(&cb.raw()).reg_value(), hw_sctlr);
+
+    // The comparison with the hardware finds exactly what differs.
+    let mut diffs = 0;
+    let mut matched_expected = false;
+    // (Of the stream match register groups only: bank 5 was left differing above, on purpose.)
+    shadow.set_limits(8, 0);
+    let same = shadow.compare_with_hardware(&gr0, &gr1, |_| cb, |_, _, _, _| diffs += 1);
+    check!(same);
+    check_eq!(diffs, 0);
+    gr0::Smr::from_value(0).write_at(&gr0.raw(), 7);
+    let same = shadow.compare_with_hardware(
+        &gr0,
+        &gr1,
+        |_| cb,
+        |what, ndx, _, _| {
+            diffs += 1;
+            if what == "SMR" && ndx == 7 {
+                matched_expected = true;
+            }
+        },
+    );
+    check!(!same);
+    check_eq!(diffs, 1);
+    check!(matched_expected);
+
+    // Out-of-range `smrg()` / `bank()` queries (including `>= MAX_SHADOWED`) return `None`.
+    check_eq!(shadow.smrg(8, SmrgReg::Smr), None);
+    check_eq!(shadow.smrg(200, SmrgReg::Smr), None);
+    check_eq!(shadow.bank(0, BankReg::Cbar), None);
+    check_eq!(shadow.bank(200, BankReg::Cbar), None);
+
+    // `set_global_live` and `set_smrg_live` suppress hardware writes while updating the shadow.
+    shadow.set_global_live(false);
+    check!(!RegShadow::in_use(&gr0));
+    let hw_cr2 = gr0::Cr2::read_from(&gr0.raw()).reg_value();
+    gr0::Cr2::from_value(0x77).write_to(&gr0);
+    check_eq!(gr0::Cr2::read_from(&gr0.raw()).reg_value(), hw_cr2);
+    check_eq!(gr0::Cr2::read_from(&gr0).reg_value(), 0x77);
+    shadow.set_global_live(true);
+    check!(RegShadow::in_use(&gr0));
+
+    shadow.set_smrg_live(7, false);
+    let hw_smr7 = gr0::Smr::read_at(&gr0.raw(), 7).reg_value();
+    gr0::Smr::from_value(0).set_valid(1).set_id(0x99).write_at(&gr0, 7);
+    check_eq!(gr0::Smr::read_at(&gr0.raw(), 7).reg_value(), hw_smr7);
+    check_eq!(gr0::Smr::read_at(&gr0, 7).id(), 0x99);
+    shadow.set_smrg_live(7, true);
+
+    // 32-bit upper-half `TTBRn` accesses (`0x24`/`0x2c`, `Part::High`), half-known 64-bit read
+    // merging, `fill_all` preserving already-filled and half-filled `TTBRn`, and context-bank
+    // `compare_with_hardware`.
+    let Ok(mut fake_cb0) = fbl::Array::<u64>::try_new(512) else {
+        return false;
+    };
+    let Ok(shadow2) = RegShadow::new_boxed() else {
+        return false;
+    };
+    shadow2.set_limits(2, 1);
+    // SAFETY: `fake_gr0`, `fake_gr1`, and `fake_cb0` are exclusively owned, 8-byte-aligned
+    // 4096-byte heap buffers, and `shadow2` is a `Box<RegShadow>` with no `&mut RegShadow`.
+    let (gr0_2, gr1_2, cb0) = unsafe {
+        (
+            shadow2.hooked(SmmuMmio::from_mut_ptr(fake_gr0.as_mut_ptr(), 4096), SPACE_GR0),
+            shadow2.hooked(SmmuMmio::from_mut_ptr(fake_gr1.as_mut_ptr(), 4096), SPACE_GR1),
+            shadow2.hooked(SmmuMmio::from_mut_ptr(fake_cb0.as_mut_ptr(), 4096), SPACE_CB0),
+        )
+    };
+    // Configure bank 0 as Stage-1 (`S1TS2Bypass`) so Stage-1 registers (`TTBR1`, `MAIR0`) are
+    // filled and compared. Seed hardware TTBR0 and TTBR1, then write only TTBR0's high half
+    // (`0x24`) while bank 0 is not live so the hardware still has the old high half. A subsequent
+    // 64-bit read with bank 0 live must merge the known shadow high half with the hardware low
+    // half and return the merged value (not the raw hardware value).
+    gr1::Cbar::from_value(0).set_cbar_type(CbarType::S1TS2Bypass).write_at(&gr1_2.raw(), 0);
+    s1cbr::Ttbr0_64Bit::from_value(0xaaaa_bbbb_1111_2220).write_to(&cb0.raw());
+    shadow2.set_bank_live(0, false);
+    cb0.write32(regio::Offset::<u32, regio::RwUnsafe>::new(0x24), 0xdead_beef);
+    check_eq!(cb0.read32(regio::Offset::<u32, regio::RwUnsafe>::new(0x24)), 0xdead_beef);
+    check_eq!(shadow2.bank(0, BankReg::Ttbr0), None);
+    shadow2.set_bank_live(0, true);
+    let merged_ttbr0 = s1cbr::Ttbr0_64Bit::read_from(&cb0).reg_value();
+    check_eq!(merged_ttbr0, 0xdead_beef_1111_2220);
+    check_eq!(shadow2.bank(0, BankReg::Ttbr0), Some(0xdead_beef_1111_2220));
+
+    // Seed TTBR1 in hardware, write only its low half while not live, then run `fill_all` while
+    // live: `fill_all` must preserve the already-written low half and fill the unknown high half
+    // (and preserve already-filled TTBR0 without clobbering it).
+    s1cbr::Ttbr1_64Bit::from_value(0x5555_6666_7777_8880).write_to(&cb0.raw());
+    shadow2.set_bank_live(0, false);
+    s1cbr::Ttbr1_32Bit::from_value(0x3333_4440).write_to(&cb0);
+    shadow2.set_bank_live(0, true);
+    // Before `fill_all`, `compare_with_hardware` checks only filled registers (TTBR0 differs from
+    // hardware; unfilled registers are not probed/reported).
+    let mut cb_diffs = 0;
+    let mut saw_ttbr0 = false;
+    let same = shadow2.compare_with_hardware(
+        &gr0_2,
+        &gr1_2,
+        |_| cb0,
+        |what, ndx, _, _| {
+            cb_diffs += 1;
+            if what == "TTBR0" && ndx == 0 {
+                saw_ttbr0 = true;
+            }
+        },
+    );
+    check!(!same);
+    check_eq!(cb_diffs, 1);
+    check!(saw_ttbr0);
+
+    // Run `fill_all`: TTBR0 stays `0xdead_beef_1111_2220`, TTBR1 merges to `0x5555_6666_3333_4440`,
+    // and previously untouched registers like `sACR` and `MAIR0` become filled.
+    s1cbr::Mair0::from_value(0x1234_00ff).write_to(&cb0.raw());
+    shadow2.fill_all(&gr0_2, &gr1_2, |_| cb0);
+    check_eq!(shadow2.bank(0, BankReg::Ttbr0), Some(0xdead_beef_1111_2220));
+    check_eq!(shadow2.bank(0, BankReg::Ttbr1), Some(0x5555_6666_3333_4440));
+    check_eq!(shadow2.bank(0, BankReg::Mair0), Some(0x1234_00ff));
+    check_eq!(cb0.read32(regio::Offset::<u32, regio::RwUnsafe>::new(0x2c)), 0x5555_6666);
+
+    // Sync hardware TTBR0 and TTBR1 to match shadow, then mutate MAIR0 in hardware and verify
+    // `compare_with_hardware` detects the context-bank diff.
+    s1cbr::Ttbr0_64Bit::from_value(0xdead_beef_1111_2220).write_to(&cb0.raw());
+    s1cbr::Ttbr1_64Bit::from_value(0x5555_6666_3333_4440).write_to(&cb0.raw());
+    check!(shadow2.compare_with_hardware(&gr0_2, &gr1_2, |_| cb0, |_, _, _, _| {}));
+    s1cbr::Mair0::from_value(0).write_to(&cb0.raw());
+    let mut mair_diffs = 0;
+    let mut saw_mair0 = false;
+    let same = shadow2.compare_with_hardware(
+        &gr0_2,
+        &gr1_2,
+        |_| cb0,
+        |what, ndx, _, _| {
+            mair_diffs += 1;
+            if what == "MAIR0" && ndx == 0 {
+                saw_mair0 = true;
+            }
+        },
+    );
+    check!(!same);
+    check_eq!(mair_diffs, 1);
+    check!(saw_mair0);
+
+    true
+}
+
 /// In-kernel `k ut arm_smmu_v2` suite of the SMMUv2 component unit tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "arm_smmu_v2")]
@@ -1575,5 +1845,11 @@ mod ktest_suite {
     #[test]
     fn smmu_v2_hardening() {
         unittest::assert_true!(super::test_smmu_v2_hardening());
+    }
+
+    /// Tests the register shadow.
+    #[test]
+    fn reg_shadow() {
+        unittest::assert_true!(super::test_reg_shadow());
     }
 }

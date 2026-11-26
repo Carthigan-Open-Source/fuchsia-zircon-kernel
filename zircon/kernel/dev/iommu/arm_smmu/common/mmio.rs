@@ -27,6 +27,12 @@ pub(in crate::arm_smmu) const SMMU_MMIO_DEFAULT_BANK_SIZE: usize = 0x10000;
 /// Wraps a mapped virtual base address (`0` when uninitialized or disabled) and bank size in
 /// bytes. Delegates to [`MmioBank`] (`MmioLe`) and [`Offset`] volatile loads and stores.
 ///
+/// A handle may carry an [`MmioHook`], through which whoever made the handle sees, and may
+/// answer or suppress, every access made with it. The SMMUv2 driver uses that to keep a copy in
+/// memory of every register which holds state, and to keep every path of the driver off the
+/// registers while the hardware has no power (`v2::reg_shadow`). A handle without a hook goes
+/// straight to the hardware.
+///
 /// # Invariants
 /// Either `base == 0 && size == 0` (the null/disabled handle), or `[base, base + size)` is a
 /// valid, 8-byte-aligned mapped SMMU MMIO region (or a valid host test MMIO region / buffer with
@@ -34,6 +40,11 @@ pub(in crate::arm_smmu) const SMMU_MMIO_DEFAULT_BANK_SIZE: usize = 0x10000;
 /// **and** the constructor caller attests that all register writes issued through this handle (and
 /// any sub-banks derived from it) uphold SMMU hardware/DMA invariants so that no write causes
 /// undefined behavior.
+///
+/// Additionally, if `hook` is `Some(h)`, calling `(h.ops.read)`, `(h.ops.record)`, and
+/// `(h.ops.write)` with `h.ctx`, any `space` reachable from `h.space` via [`SmmuMmio::sub_bank`],
+/// any `offset`, and `width` in `{4, 8}` is sound—including concurrently from multiple threads—for
+/// as long as this handle or any copy or sub-bank of it is used.
 ///
 /// # Safety Design Note (Capability-Token Trust Boundary vs. Per-Write `unsafe fn`)
 /// SMMU register writes use `regio::RwUnsafe` because misconfiguring DMA/translation registers can
@@ -53,13 +64,86 @@ pub(in crate::arm_smmu) const SMMU_MMIO_DEFAULT_BANK_SIZE: usize = 0x10000;
 pub(in crate::arm_smmu) struct SmmuMmio {
     base: usize,
     size: usize,
+    hook: Option<MmioHook>,
+}
+
+// SAFETY: A handle is an address, a size, and optionally a hook. Accesses through it are as
+// thread-safe as the MMIO region it names, as they were before it could carry a hook; and
+// whoever attaches a hook promises (`SmmuMmio::with_hook`) that the hook's context may be used
+// from any thread.
+unsafe impl Send for SmmuMmio {}
+// SAFETY: As above.
+unsafe impl Sync for SmmuMmio {}
+
+/// What an [`MmioHook`] wants done about a read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::arm_smmu) enum HookRead {
+    /// The read is answered with this value. The hardware is not touched.
+    Value(u64),
+    /// Read the hardware.
+    Hardware,
+    /// Read the hardware, and tell the hook what was read ([`MmioHookOps::record`]).
+    HardwareThenRecord,
+}
+
+/// The functions of an [`MmioHook`]. `space` is the hook's own name for the register page the
+/// handle addresses, `offset` the byte offset within it, and `width` the size of the access in
+/// bytes (4 or 8).
+pub(in crate::arm_smmu) struct MmioHookOps {
+    /// Called before a read.
+    ///
+    /// # Safety
+    /// The caller must satisfy this hook implementation's safety preconditions for `(ctx, space,
+    /// offset, width)` (as guaranteed by [`SmmuMmio::with_hook`]).
+    pub(in crate::arm_smmu) read:
+        unsafe fn(ctx: *const (), space: u32, offset: usize, width: usize) -> HookRead,
+    /// Called after a read for which `read` returned [`HookRead::HardwareThenRecord`]. Returns the
+    /// authoritative value to return to the caller (e.g., merged with an already-known half of a
+    /// 64-bit register in the shadow, or `val` unchanged when unshadowed).
+    ///
+    /// # Safety
+    /// The caller must satisfy this hook implementation's safety preconditions for `(ctx, space,
+    /// offset, width)` (as guaranteed by [`SmmuMmio::with_hook`]).
+    pub(in crate::arm_smmu) record:
+        unsafe fn(ctx: *const (), space: u32, offset: usize, width: usize, val: u64) -> u64,
+    /// Called before a write. Returns whether the hardware is to be written too.
+    ///
+    /// # Safety
+    /// The caller must satisfy this hook implementation's safety preconditions for `(ctx, space,
+    /// offset, width)` (as guaranteed by [`SmmuMmio::with_hook`]).
+    pub(in crate::arm_smmu) write:
+        unsafe fn(ctx: *const (), space: u32, offset: usize, width: usize, val: u64) -> bool,
+}
+
+/// See [`SmmuMmio`].
+#[derive(Clone, Copy)]
+pub(in crate::arm_smmu) struct MmioHook {
+    ctx: *const (),
+    space: u32,
+    ops: &'static MmioHookOps,
+}
+
+impl PartialEq for MmioHook {
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::eq(self.ctx, other.ctx)
+            && self.space == other.space
+            && core::ptr::eq(self.ops, other.ops)
+    }
+}
+
+impl Eq for MmioHook {}
+
+impl core::fmt::Debug for MmioHook {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MmioHook").field("ctx", &self.ctx).field("space", &self.space).finish()
+    }
 }
 
 impl SmmuMmio {
     /// Returns a null (uninitialized/disabled) [`SmmuMmio`] handle (`base == 0`).
     #[inline]
     pub(in crate::arm_smmu) const fn null() -> Self {
-        Self { base: 0, size: 0 }
+        Self { base: 0, size: 0, hook: None }
     }
 
     /// Constructs an [`SmmuMmio`] handle for `base` with [`SMMU_MMIO_DEFAULT_BANK_SIZE`] bytes
@@ -77,7 +161,7 @@ impl SmmuMmio {
     pub(in crate::arm_smmu) const unsafe fn new(base: usize) -> Self {
         assert!(base.is_multiple_of(align_of::<u64>()), "SmmuMmio base must be 8-byte aligned");
         let size = if base == 0 { 0 } else { SMMU_MMIO_DEFAULT_BANK_SIZE };
-        Self { base, size }
+        Self { base, size, hook: None }
     }
 
     /// Constructs an [`SmmuMmio`] handle for `base` with an explicit `size` in bytes (or `0` bytes
@@ -95,7 +179,7 @@ impl SmmuMmio {
     pub(in crate::arm_smmu) const unsafe fn with_size(base: usize, size: usize) -> Self {
         assert!(base.is_multiple_of(align_of::<u64>()), "SmmuMmio base must be 8-byte aligned");
         let size = if base == 0 { 0 } else { size };
-        Self { base, size }
+        Self { base, size, hook: None }
     }
 
     /// Constructs an [`SmmuMmio`] handle backed by a mutable memory buffer `(buf, size)` (or
@@ -106,11 +190,11 @@ impl SmmuMmio {
     /// If `buf` is non-null:
     /// - `buf` must be 8-byte aligned and valid for reads and writes of `size` bytes (or a
     ///   registered host test MMIO region) with no aliasing violations for as long as the returned
-    ///   handle or any sub-bank derived from it is used.
+    ///   handle or any copy or [`SmmuMmio::sub_bank`] of it is used.
     /// - The caller must ensure that all register writes performed through the returned handle (or
-    ///   any sub-bank derived from it) cannot cause undefined behavior. (See the `# Safety Design
-    ///   Note` on [`SmmuMmio`].)
-    #[allow(dead_code)]
+    ///   any copy or [`SmmuMmio::sub_bank`] of it) cannot cause undefined behavior. (See the
+    ///   `# Safety Design Note` on [`SmmuMmio`].)
+    #[cfg(any(ktest, not(is_kernel)))]
     #[inline]
     pub(in crate::arm_smmu) unsafe fn from_mut_ptr<T>(buf: *mut T, size: usize) -> Self {
         // SAFETY: Caller upholds `Self::with_size`'s alignment, validity, lifetime, and
@@ -119,23 +203,102 @@ impl SmmuMmio {
         unsafe { Self::with_size(buf.expose_provenance(), size) }
     }
 
-    /// Derives a bounds-checked sub-bank at `[offset, offset + size)` within `self`, or returns
+    /// Returns this handle with every access made through it shown to `ops` first, with `ctx`
+    /// and `space`.
+    ///
+    /// # Safety
+    /// For as long as the returned handle or any copy or [`SmmuMmio::sub_bank`] derived from it is
+    /// used, calling `(ops.read)`, `(ops.record)`, and `(ops.write)` with `ctx`, any `space`
+    /// reachable via `space + space_delta` from [`SmmuMmio::sub_bank`], any `offset` (hooks run
+    /// before [`MmioBank::at`] bounds-checks `offset`), and `width` in `{4, 8}` must be sound,
+    /// including under concurrent calls from multiple threads.
+    #[inline]
+    pub(in crate::arm_smmu) const unsafe fn with_hook(
+        self,
+        ctx: *const (),
+        space: u32,
+        ops: &'static MmioHookOps,
+    ) -> Self {
+        Self { base: self.base, size: self.size, hook: Some(MmioHook { ctx, space, ops }) }
+    }
+
+    /// Returns this handle without its hook: accesses made with the result go straight to the
+    /// hardware.
+    #[inline]
+    pub(in crate::arm_smmu) const fn raw(self) -> Self {
+        Self { base: self.base, size: self.size, hook: None }
+    }
+
+    /// Returns a handle for the `size` bytes which start `offset` bytes into this one's, with
+    /// this one's hook (if any) and a `space` which is this one's plus `space_delta`, or returns
     /// [`Self::null()`] if `self` is null.
     ///
     /// Panics if `self` is non-null and `[offset, offset + size)` exceeds `self.size` or is not
     /// 8-byte aligned.
     #[inline]
-    pub(in crate::arm_smmu) const fn sub_bank(self, offset: usize, size: usize) -> Self {
+    pub(in crate::arm_smmu) const fn sub_bank(
+        self,
+        offset: usize,
+        size: usize,
+        space_delta: u32,
+    ) -> Self {
         if self.base == 0 {
-            Self::null()
-        } else {
-            assert!(offset <= self.size && size <= self.size - offset);
-            let sub_base = self.base + offset;
-            assert!(
-                sub_base.is_multiple_of(align_of::<u64>()),
-                "SmmuMmio sub-bank base must be 8-byte aligned"
-            );
-            Self { base: sub_base, size }
+            return Self::null();
+        }
+        assert!(
+            offset <= self.size && size <= self.size - offset,
+            "SmmuMmio::sub_bank out of bounds"
+        );
+        let sub_base = self.base + offset;
+        assert!(
+            sub_base.is_multiple_of(align_of::<u64>()),
+            "SmmuMmio sub-bank base must be 8-byte aligned"
+        );
+        let hook = match self.hook {
+            Some(hook) => {
+                Some(MmioHook { ctx: hook.ctx, space: hook.space + space_delta, ops: hook.ops })
+            }
+            None => None,
+        };
+        Self { base: sub_base, size, hook }
+    }
+
+    /// Returns the context and space of this handle's hook, if it has one and the hook's
+    /// functions are `ops`.
+    #[inline]
+    pub(in crate::arm_smmu) fn hook_of(
+        &self,
+        ops: &'static MmioHookOps,
+    ) -> Option<(*const (), u32)> {
+        self.hook.filter(|hook| core::ptr::eq(hook.ops, ops)).map(|hook| (hook.ctx, hook.space))
+    }
+
+    // Asks the hook, if there is one, what to do about a read.
+    #[inline]
+    fn hook_read(&self, offset: usize, width: usize) -> HookRead {
+        match self.hook {
+            // SAFETY: `SmmuMmio::with_hook`'s caller guarantees `hook.ctx` is valid for `hook.ops`.
+            Some(hook) => unsafe { (hook.ops.read)(hook.ctx, hook.space, offset, width) },
+            None => HookRead::Hardware,
+        }
+    }
+
+    #[inline]
+    fn hook_record(&self, offset: usize, width: usize, val: u64) -> u64 {
+        match self.hook {
+            // SAFETY: `SmmuMmio::with_hook`'s caller guarantees `hook.ctx` is valid for `hook.ops`.
+            Some(hook) => unsafe { (hook.ops.record)(hook.ctx, hook.space, offset, width, val) },
+            None => val,
+        }
+    }
+
+    // Tells the hook, if there is one, of a write. Returns whether to write the hardware.
+    #[inline]
+    fn hook_write(&self, offset: usize, width: usize, val: u64) -> bool {
+        match self.hook {
+            // SAFETY: `SmmuMmio::with_hook`'s caller guarantees `hook.ctx` is valid for `hook.ops`.
+            Some(hook) => unsafe { (hook.ops.write)(hook.ctx, hook.space, offset, width, val) },
+            None => true,
         }
     }
 
@@ -164,6 +327,24 @@ impl SmmuMmio {
             self.base != 0 && self.base.is_multiple_of(align_of::<u32>()),
             "MMIO read32 on null or unaligned SmmuMmio"
         );
+        let how = self.hook_read(offset.value, 4);
+        if let HookRead::Value(val) = how {
+            return val as u32;
+        }
+        let val = self.hw_read32(offset);
+        if how == HookRead::HardwareThenRecord {
+            core::hint::cold_path();
+            return self.hook_record(offset.value, 4, u64::from(val)) as u32;
+        }
+        val
+    }
+
+    #[inline]
+    fn hw_read32(&self, offset: Offset<u32, RwUnsafe>) -> u32 {
+        assert!(
+            self.base != 0 && self.base.is_multiple_of(align_of::<u32>()),
+            "MMIO read32 on null or unaligned SmmuMmio"
+        );
         #[cfg(is_kernel)]
         {
             // SAFETY: By `SmmuMmio`'s type invariant and the assertion above, `self.base` is a
@@ -186,6 +367,9 @@ impl SmmuMmio {
             self.base != 0 && self.base.is_multiple_of(align_of::<u32>()),
             "MMIO write32 on null or unaligned SmmuMmio"
         );
+        if !self.hook_write(offset.value, 4, u64::from(val)) {
+            return;
+        }
         #[cfg(is_kernel)]
         {
             // SAFETY: By `SmmuMmio`'s type invariant (established at
@@ -212,6 +396,24 @@ impl SmmuMmio {
             self.base != 0 && self.base.is_multiple_of(align_of::<u64>()),
             "MMIO read64 on null or unaligned SmmuMmio"
         );
+        let how = self.hook_read(offset.value, 8);
+        if let HookRead::Value(val) = how {
+            return val;
+        }
+        let val = self.hw_read64(offset);
+        if how == HookRead::HardwareThenRecord {
+            core::hint::cold_path();
+            return self.hook_record(offset.value, 8, val);
+        }
+        val
+    }
+
+    #[inline]
+    fn hw_read64(&self, offset: Offset<u64, RwUnsafe>) -> u64 {
+        assert!(
+            self.base != 0 && self.base.is_multiple_of(align_of::<u64>()),
+            "MMIO read64 on null or unaligned SmmuMmio"
+        );
         #[cfg(is_kernel)]
         {
             // SAFETY: By `SmmuMmio`'s type invariant and the assertion above, `self.base` is a
@@ -234,6 +436,9 @@ impl SmmuMmio {
             self.base != 0 && self.base.is_multiple_of(align_of::<u64>()),
             "MMIO write64 on null or unaligned SmmuMmio"
         );
+        if !self.hook_write(offset.value, 8, val) {
+            return;
+        }
         #[cfg(is_kernel)]
         {
             // SAFETY: By `SmmuMmio`'s type invariant (established at
