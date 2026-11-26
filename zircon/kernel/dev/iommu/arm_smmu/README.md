@@ -1004,11 +1004,20 @@ driver is a change to the shadow followed by a write of the whole register, and 
 longer depends on any register reading back as it was written.** Registers which hold no state
 (fault status and syndromes, TLB maintenance, the ID registers) are not shadowed.
 
-One read-back is made on purpose: when a context bank is programmed for translation, `TCR` is
-read from the hardware and its granule and address space size compared with what was written
-(`ContextBank::check_address_space_honored`). A BTI's address space size is reported from what
-the driver wrote, and its device addresses assume it; hardware, or a hypervisor in front of it,
-which did not take the write is a panic.
+Read-backs are made on purpose in two places, both from the hardware itself and only while it
+is in use:
+
+- When a context bank is programmed for translation, `TCR` is read and its granule and address
+  space size compared with what was written (`ContextBank::check_address_space_honored`). A
+  BTI's address space size is reported from what the driver wrote, and its device addresses
+  assume it. A bank which was programmed while the hardware was not in use is checked when
+  `reinit_after_power_on` writes it.
+- When a context bank is made to fault everything, `TCR`, `SCTLR` and `CBAR` are read and
+  checked to say so (`ContextBank::check_faulting_honored`). A bank which was put into fault
+  mode while the hardware was not in use is checked when `reinit_after_power_on` writes it.
+
+Hardware, or a hypervisor in front of it, which did not take the write is a panic in both. (A
+third read-back, of `ACTLR` after a power cycle, is only logged; see Power.)
 
 
 An instance in `disabled` mode has no shadow: the driver only ever looks at its hardware.

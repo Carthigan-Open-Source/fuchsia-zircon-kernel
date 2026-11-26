@@ -768,46 +768,12 @@ impl ContextBank {
 
         // Finally, set up for our new mode of operation.
         match target_mode {
-            // In theory, we _should_ already be configured for faulting since `disable_regs` tried
-            // to put us into S1TS2Fault mode. That said, systems sometimes do not allow us to
-            // configure for this mode. Either the HW or the Hypervisor can block such requests.
-            //
-            // So, if we are not in S2Fault mode, do this instead. Enable the MMU, but leave page
-            // table walking for both of the TTBRs disabled, and configure for S1TS2Bypass.
-            // Basically, we are in translate mode, but page table walking is disabled, so all
-            // accesses _should_ end up faulting, even though the HW is in translation mode. Said
-            // another way, Fault mode is Translate mode but with no valid PTEs.
-            BtiMode::Fault => {
-                // Nothing more needs to be written. Read TCR, SCTLR and CBAR back to check that
-                // the faulting configuration took. The reads exist only to feed the assertions,
-                // so they are made only in builds with debug assertions; in other builds the
-                // registers are not touched here.
-                if cfg!(debug_assertions) {
-                    let tcr = Tcr64Bit::read_from(&self.cb_base);
-                    debug_assert!(
-                        tcr.epd0() == 1 && tcr.epd1() == 1,
-                        "Failed to disable page table walking in TCR (0x{:08x}) for Context Bank #{}",
-                        tcr.reg_value(),
-                        self.cb_ndx
-                    );
-
-                    let sctlr = Sctlr::read_from(&self.cb_base);
-                    debug_assert!(
-                        sctlr.m() == 1,
-                        "Failed to enable MMU in SCTLR (0x{:08x}) for Context Bank #{}",
-                        sctlr.reg_value(),
-                        self.cb_ndx
-                    );
-
-                    let cbar = Cbar::read_at(&self.gr1_base, self.cb_ndx);
-                    debug_assert!(
-                        cbar.cbar_type() == CbarType::S1TS2Bypass,
-                        "Failed to configure for S1TS2Bypass CBAR (0x{:08x}) for Context Bank #{}",
-                        cbar.reg_value(),
-                        self.cb_ndx
-                    );
-                }
-            }
+            // `disable_regs` has left us faulting everything: stage 1 translation with the MMU
+            // on and translation table walks disabled for both TTBRs, which is translation with
+            // no valid entry anywhere. (Not `CBAR` type `S1TS2Fault`: that needs stage 2, and
+            // hardware or a hypervisor may refuse it.) Nothing more to write; check that it
+            // took.
+            BtiMode::Fault => self.check_faulting_honored(smmu_name),
 
             // We are shutting down, and will not become enabled again. Our registers now belong to
             // our top-level SMMU instance, so go ahead and zero out the base addresses here so
@@ -916,6 +882,50 @@ impl ContextBank {
                 self.cb_ndx,
                 wanted.reg_value(),
                 got.reg_value()
+            );
+        }
+    }
+
+    /// Checks that the hardware took the faulting configuration: `TCR.EPD0` and `TCR.EPD1` set,
+    /// `SCTLR.M` set, and `CBAR` a stage 1 context. Called when a bank is put into fault mode
+    /// with the hardware in use, and again when `reinit_after_power_on` replays it; does nothing
+    /// if the hardware is not in use.
+    ///
+    /// Read from the hardware itself. A read through `cb_base` or `gr1_base` is answered by the
+    /// register shadow with what the driver last wrote, which would be checking the driver
+    /// against itself.
+    pub(crate) fn check_faulting_honored(&self, smmu_name: &str) {
+        if !RegShadow::in_use(&self.cb_base) {
+            return;
+        }
+        let tcr = Tcr64Bit::read_from(&self.cb_base.raw());
+        let sctlr = Sctlr::read_from(&self.cb_base.raw());
+        let cbar = Cbar::read_at(&self.gr1_base.raw(), self.cb_ndx);
+        if tcr.epd0() != 1
+            || tcr.epd1() != 1
+            || sctlr.m() != 1
+            || cbar.cbar_type() != CbarType::S1TS2Bypass
+        {
+            // The hardware, or a hypervisor in front of it, did not take the configuration
+            // under which this bank's streams fault. Fault mode is what stands between a
+            // device and memory it must no longer reach: a device which has faulted, a device
+            // whose pinned memory was leaked and has been given back to the system (in
+            // passthru mode nothing else protects it), a bank being set up before it has
+            // tables. A bank which will not fault when told to cannot be made safe by anything
+            // this driver can do next, so there is nothing to carry on with, in a release
+            // build either.
+            //
+            // No SMMUv2 this driver has run on does this. If one turns up, this panic is
+            // where that is found out, and the driver needs another way to stop a stream
+            // there (invalidating its stream match registers, for one).
+            panic!(
+                "{} : context bank {} did not take its faulting configuration (TCR reads {:#010x}, \
+                 SCTLR {:#010x}, CBAR {:#010x})",
+                smmu_name,
+                self.cb_ndx,
+                tcr.reg_value(),
+                sctlr.reg_value(),
+                cbar.reg_value()
             );
         }
     }

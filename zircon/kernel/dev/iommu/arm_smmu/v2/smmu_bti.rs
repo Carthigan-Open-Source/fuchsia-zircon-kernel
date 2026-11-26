@@ -525,6 +525,8 @@ impl SmmuV2Bti {
             smmu.log_actlr_difference(shadow, ndx);
             if cb.mode() == BtiMode::Translation {
                 cb.check_address_space_honored(smmu.name());
+            } else if cb.mode() == BtiMode::Fault {
+                cb.check_faulting_honored(smmu.name());
             }
         }
         for smrg in guard.smrg_list().iter() {
