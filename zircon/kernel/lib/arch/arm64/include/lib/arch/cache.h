@@ -75,6 +75,16 @@
 
 namespace arch {
 
+namespace internal {
+// TODO(https://fxbug.dev/576429543): Remove once C++ GlobalCacheConsistencyContext callers are
+// ported to Rust.
+extern "C" {
+void rust_arch_arm64_global_cache_consistency_context_destroy(bool possible_aliasing);
+void rust_arch_arm64_global_cache_consistency_context_sync_range(bool possible_aliasing,
+                                                                 uintptr_t vaddr, size_t size);
+}  // extern "C"
+}  // namespace internal
+
 // Ensures that the instruction and data caches are in coherence after the
 // modification of provided address ranges. The caches are regarded as coherent
 // - with respect to the ranges passed to SyncRange() - only after the
@@ -92,10 +102,15 @@ class GlobalCacheConsistencyContext {
   GlobalCacheConsistencyContext() = default;
 
   // Ensures consistency on destruction.
-  ~GlobalCacheConsistencyContext();
+  ~GlobalCacheConsistencyContext() {
+    internal::rust_arch_arm64_global_cache_consistency_context_destroy(possible_aliasing_);
+  }
 
   // Records a virtual address range that should factor into consistency.
-  void SyncRange(uintptr_t vaddr, size_t size);
+  void SyncRange(uintptr_t vaddr, size_t size) {  // NOLINT(readability-make-member-function-const)
+    internal::rust_arch_arm64_global_cache_consistency_context_sync_range(possible_aliasing_, vaddr,
+                                                                          size);
+  }
 
  private:
   bool possible_aliasing_ = ArmCacheTypeEl0::Read().l1_ip() == ArmL1ICachePolicy::VIPT;

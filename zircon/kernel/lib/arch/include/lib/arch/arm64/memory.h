@@ -190,16 +190,17 @@ struct ArmMemoryAttrIndirectionRegister
       return ArmMairNormalAttribute{.inner = *inner, .outer = *outer};
     }
 
+    // FEAT_XS (XS = 0) Normal memory encodings (Arm ARM MAIR_EL1 Attr<n>).
     if (value == 0b0100'0000) {
       return ArmMairNormalAttribute{
-          .inner = Cacheability::kWriteThroughReadAllocate,
-          .outer = Cacheability::kWriteThroughReadAllocate,
+          .inner = Cacheability::kNonCacheable,
+          .outer = Cacheability::kNonCacheable,
       };
     }
     if (value == 0b1010'0000) {
       return ArmMairNormalAttribute{
-          .inner = Cacheability::kWriteBackReadWriteAllocate,
-          .outer = Cacheability::kWriteBackReadWriteAllocate,
+          .inner = Cacheability::kWriteThroughReadAllocate,
+          .outer = Cacheability::kWriteThroughReadAllocate,
       };
     }
     return {};

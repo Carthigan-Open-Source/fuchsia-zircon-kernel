@@ -1,4 +1,4 @@
-// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Copyright 2021 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
@@ -1064,5 +1064,37 @@ mod tests {
         assert_eq!(VirtualizationTranslationControlRegister::new().bits(), 1 << 31);
         assert_eq!(VirtualizationTranslationControlRegister::RSVD1_MASK, 1 << 31);
         assert_eq!(VirtualizationTranslationControlRegister::RSVD1_MASK & (1 << 23), 0);
+    }
+
+    #[test]
+    fn zcr_el1() {
+        let mut zcr = SveControlRegister::new();
+        assert_eq!(zcr.bits(), 0);
+
+        zcr.set_len(0xf);
+        assert_eq!(zcr.bits(), 0xf);
+        assert_eq!(zcr.len(), 0xf);
+
+        zcr.set_impdef(0x1f);
+        assert_eq!(zcr.bits(), 0x1ff);
+        assert_eq!(zcr.impdef(), 0x1f);
+    }
+
+    #[test]
+    fn cpacr_el1() {
+        let mut cpacr = ArchitecturalFeatureAccessControlRegister::new();
+        assert_eq!(cpacr.bits(), 0);
+
+        cpacr.set_zen(CpacrTrap::None);
+        assert_eq!(cpacr.bits(), 3u64 << 16);
+        assert_eq!(cpacr.zen(), CpacrTrap::None);
+
+        cpacr.set_fpen(CpacrTrap::El0);
+        assert_eq!(cpacr.bits(), (1u64 << 20) | (3u64 << 16));
+        assert_eq!(cpacr.fpen(), CpacrTrap::El0);
+
+        cpacr.set_smen(CpacrTrap::AllAlt);
+        assert_eq!(cpacr.bits(), (2u64 << 24) | (1u64 << 20) | (3u64 << 16));
+        assert_eq!(cpacr.smen(), CpacrTrap::AllAlt);
     }
 }

@@ -96,16 +96,4 @@ pub unsafe fn invalidate_dcache_range(start: usize, len: usize) {
     }
 }
 
-/// Invalidate the entire instruction cache.
-#[inline]
-pub fn invalidate_global_instruction_cache() {
-    // Instruction cache: invalidate all ("iall") inner-sharable ("is") caches
-    // to point of unification ("u").
-    // SAFETY: `ic ialluis` and `dsb ish` synchronize instruction cache invalidation across the
-    // inner-shareable domain without affecting Rust memory safety invariants.
-    unsafe {
-        core::arch::asm!("ic ialluis", options(nostack, preserves_flags));
-        core::arch::asm!("dsb ish", options(nostack, preserves_flags));
-    }
-    libarch::arm64::isb();
-}
+pub use libarch::arm64::invalidate_global_instruction_cache;

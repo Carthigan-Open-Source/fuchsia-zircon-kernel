@@ -181,6 +181,7 @@ rustc_library("arch-rs") {
     "src/arm64/intrin.rs",
     "src/arm64/memory.rs",
     "src/arm64/mod.rs",
+    "src/arm64/smccc.rs",
     "src/arm64/system.rs",
     "src/arm64/ticks.rs",
     "src/lib.rs",

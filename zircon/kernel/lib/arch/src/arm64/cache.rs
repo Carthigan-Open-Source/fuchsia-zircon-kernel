@@ -1,4 +1,4 @@
-// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Copyright 2021 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
@@ -271,6 +271,187 @@ impl CacheSizeSelectionRegister {
     }
 }
 
+/// Calls `op` once for each `line_size`-aligned address covering `[vaddr, vaddr + size)`.
+///
+/// Does nothing when `size == 0`. Panics if `vaddr + (size - 1)` overflows `usize`.
+#[cfg(any(target_arch = "aarch64", test))]
+#[inline]
+fn for_each_cache_line(vaddr: usize, size: usize, line_size: usize, mut op: impl FnMut(usize)) {
+    debug_assert!(line_size.is_power_of_two());
+    if size == 0 {
+        return;
+    }
+    let last_byte = vaddr.checked_add(size - 1).expect("cache sync range overflow");
+    // Ensure alignment with the cache line size (a power of two).
+    let line_mask = !(line_size - 1);
+    let mut line = vaddr & line_mask;
+    let last_line = last_byte & line_mask;
+    loop {
+        op(line);
+        if line == last_line {
+            break;
+        }
+        line = line.wrapping_add(line_size);
+    }
+}
+
+/// Ensures that the instruction and data caches are in coherence after the
+/// modification of provided address ranges. The caches are regarded as coherent
+/// (with respect to the ranges passed to [`Self::sync_range`]) only after the
+/// associated object is destroyed.
+///
+/// Note: when `!CTR_EL0.DIC` and `possible_aliasing` is `true`, dropping this
+/// context executes `ic ialluis`, which requires EL1 or higher and raises
+/// `UNDEFINED` at EL0.
+#[cfg(target_arch = "aarch64")]
+#[must_use]
+#[derive(Debug)]
+pub struct GlobalCacheConsistencyContext {
+    possible_aliasing: bool,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl GlobalCacheConsistencyContext {
+    /// Constructs a `GlobalCacheConsistencyContext` with an expectation around
+    /// whether virtual address aliasing is possible among the address ranges to
+    /// be recorded.
+    #[inline]
+    pub const fn with_possible_aliasing(possible_aliasing: bool) -> Self {
+        Self { possible_aliasing }
+    }
+
+    /// Defaults to the general assumption that aliasing among the address
+    /// ranges to be recorded is possible if the instruction cache is VIPT.
+    #[inline]
+    pub fn new() -> Self {
+        Self { possible_aliasing: CTR_EL0.read().l1_ip() == L1ICachePolicy::Vipt }
+    }
+
+    /// Records a virtual address range that should factor into consistency.
+    ///
+    /// # Safety
+    ///
+    /// When `size > 0`:
+    /// - `vaddr + (size - 1)` must not overflow `usize`, and the inclusive virtual address range
+    ///   `[vaddr, vaddr + (size - 1)]` must remain mapped and readable for the duration of this
+    ///   call (`Drop` does not re-access recorded ranges).
+    /// - If the range overlaps a Rust-managed allocation, its provenance must have been exposed
+    ///   (e.g., via `pointer::expose_provenance`) before calling this method.
+    pub unsafe fn sync_range(&mut self, vaddr: usize, size: usize) {
+        let ctr = CTR_EL0.read();
+
+        // If CTR_EL0.IDC is unset, cleaning the data cache to the PoU is required
+        // for instruction-to-data cache coherence.
+        if !ctr.idc() {
+            for_each_cache_line(vaddr, size, ctr.dcache_line_size(), |line| {
+                // SAFETY: Caller guarantees `[vaddr, vaddr + (size - 1)]` does not overflow
+                // `usize`, remains mapped and readable for the duration of this call, and has
+                // exposed provenance if it overlaps a Rust-managed allocation. `dc cvau` cleans
+                // the line to PoU without touching the stack or flags (`nostack,
+                // preserves_flags`), and omitting `nomem` orders prior stores before cache
+                // maintenance.
+                unsafe {
+                    core::arch::asm!(
+                        "dc cvau, {0}",
+                        in(reg) line,
+                        options(nostack, preserves_flags),
+                    );
+                }
+            });
+        }
+
+        // Regardless of if we had flushed or not we need to at least make sure all of
+        // the pending writes to this range have entered the cache system for any pending
+        // icache flushes.
+        super::dsb(super::BarrierOption::Ish);
+
+        // A continuation of the comment on a similar block in the destructor. If
+        // CTR_EL0.DIC is unset, then we must invalidate - and if there is not
+        // aliasing, then we can rely on invalidation by virtual address.
+        if !ctr.dic() && !self.possible_aliasing {
+            for_each_cache_line(vaddr, size, ctr.icache_line_size(), |line| {
+                // SAFETY: Caller guarantees `[vaddr, vaddr + (size - 1)]` does not overflow
+                // `usize`, remains mapped and readable for the duration of this call, and has
+                // exposed provenance if it overlaps a Rust-managed allocation. `ic ivau`
+                // invalidates the line to PoU without touching the stack or flags (`nostack,
+                // preserves_flags`), and omitting `nomem` orders cache maintenance relative to
+                // surrounding memory operations.
+                unsafe {
+                    core::arch::asm!(
+                        "ic ivau, {0}",
+                        in(reg) line,
+                        options(nostack, preserves_flags),
+                    );
+                }
+            });
+            super::dsb(super::BarrierOption::Ish);
+            super::isb();
+        } else if ctr.dic() {
+            // If CTR_EL0.DIC is set then we do not need to flush any icache, however we still
+            // need to add an instruction barrier to keep the cpu from prefetching any invalid
+            // instructions before the DSB is issued above.
+            // The ideal code sequence for a cpu with IDC & DIC == 1 is DSB ISH + ISB.
+            super::isb();
+        }
+    }
+
+    /// Records a byte slice that should factor into consistency.
+    #[inline]
+    pub fn sync_slice(&mut self, bytes: &[u8]) {
+        // SAFETY: When `bytes` is non-empty, `bytes` is a valid mapped readable slice for the
+        // duration of this call (`vaddr + (size - 1)` cannot overflow `usize`), and
+        // `expose_provenance()` exposes its provenance so LLVM does not eliminate prior stores
+        // before the `dc cvau`/`ic ivau` inline assembly. When `bytes` is empty, `bytes.as_ptr()`
+        // is a non-null pointer (such as `NonNull::dangling()` for `&[]`), which is safe to pass
+        // to `expose_provenance()` and vacuously satisfies `sync_range` because `size == 0` skips
+        // both `asm!` loops.
+        unsafe { self.sync_range(bytes.as_ptr().expose_provenance(), bytes.len()) };
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Default for GlobalCacheConsistencyContext {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Drop for GlobalCacheConsistencyContext {
+    /// Ensures consistency on destruction.
+    #[inline]
+    fn drop(&mut self) {
+        // If CTR_EL0.DIC is unset, invalidating the instruction cache to the PoU
+        // is required for data-to-instruction cache coherence. Furthermore, if there
+        // is possible aliasing then we cannot rely on invalidation by virtual
+        // address and must resort to invalidating the entirety of the instruction
+        // cache.
+        if !CTR_EL0.read().dic() && self.possible_aliasing {
+            invalidate_global_instruction_cache();
+        }
+    }
+}
+
+/// Invalidate the entire instruction cache.
+///
+/// Executes `ic ialluis`, which requires EL1 or higher and raises `UNDEFINED`
+/// at EL0.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub fn invalidate_global_instruction_cache() {
+    // Instruction cache: invalidate all ("iall") inner-shareable ("is") caches
+    // to point of unification ("u").
+    // SAFETY: `ic ialluis` invalidates instruction caches to PoU without touching the stack or
+    // `PSTATE.NZCV` (`nostack, preserves_flags`); omitting `nomem` orders cache maintenance
+    // relative to surrounding memory operations.
+    unsafe {
+        core::arch::asm!("ic ialluis", options(nostack, preserves_flags));
+    }
+    super::dsb(super::BarrierOption::Ish);
+    super::isb();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +513,64 @@ mod tests {
         assert_eq!(csselr.bits(), 0b101);
         assert_eq!(csselr.level(), 2);
         assert!(csselr.ind());
+    }
+
+    #[test]
+    fn for_each_cache_line_empty() {
+        for vaddr in [0usize, 1, 63, 64, usize::MAX] {
+            let mut visited = Vec::new();
+            for_each_cache_line(vaddr, 0, 64, |line| visited.push(line));
+            assert!(visited.is_empty(), "vaddr={vaddr:#x}");
+        }
+    }
+
+    #[test]
+    fn for_each_cache_line_straddling() {
+        let mut visited = Vec::new();
+        for_each_cache_line(1, 1, 64, |line| visited.push(line));
+        assert_eq!(visited, vec![0]);
+
+        visited.clear();
+        for_each_cache_line(64, 128, 64, |line| visited.push(line));
+        assert_eq!(visited, vec![64, 128]);
+
+        visited.clear();
+        for_each_cache_line(63, 2, 64, |line| visited.push(line));
+        assert_eq!(visited, vec![0, 64]);
+
+        visited.clear();
+        for_each_cache_line(63, 66, 64, |line| visited.push(line));
+        assert_eq!(visited, vec![0, 64, 128]);
+    }
+
+    #[test]
+    fn for_each_cache_line_top_of_address_space() {
+        let mut visited = Vec::new();
+        for_each_cache_line(usize::MAX - 0xfff, 0x1000, 64, |line| visited.push(line));
+        assert_eq!(visited.len(), 0x1000 / 64);
+        assert_eq!(visited.first(), Some(&(usize::MAX - 0xfff)));
+        assert_eq!(visited.last(), Some(&(usize::MAX - 63)));
+        for pair in visited.windows(2) {
+            assert_eq!(pair[1], pair[0] + 64);
+        }
+
+        visited.clear();
+        for_each_cache_line(usize::MAX, 1, 64, |line| visited.push(line));
+        assert_eq!(visited, vec![usize::MAX - 63]);
+    }
+
+    #[test]
+    #[should_panic(expected = "cache sync range overflow")]
+    fn for_each_cache_line_overflow() {
+        for_each_cache_line(usize::MAX - 0xfff, 0x1001, 64, |_| {});
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn global_cache_consistency_context_sync_slice() {
+        let mut ctx = GlobalCacheConsistencyContext::with_possible_aliasing(false);
+        ctx.sync_slice(&[]);
+        let buf = [0u8; 128];
+        ctx.sync_slice(&buf);
     }
 }

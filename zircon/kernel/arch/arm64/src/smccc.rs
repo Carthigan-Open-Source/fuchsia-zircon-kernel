@@ -30,49 +30,7 @@ zr::static_assert!(core::mem::offset_of!(ArmSmcccResult, x2) == 16);
 zr::static_assert!(core::mem::offset_of!(ArmSmcccResult, x3) == 24);
 zr::static_assert!(core::mem::offset_of!(ArmSmcccResult, x6) == 32);
 
-/// SMCCC Function Identifiers: the values of `arch::ArmSmcccFunction` in
-/// `<lib/arch/arm64/smccc.h>`.
-#[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(clippy::enum_variant_names)] // The names follow the C++ enumerators.
-#[allow(dead_code)] // The whole C++ table; Rust passes only some of these.
-pub(super) enum ArmSmcccFunction {
-    // [arm/smccc] 7: Arm Architecture Calls
-    SmcccVersion = 0x8000_0000,
-    SmcccArchFeatures = 0x8000_0001,
-    SmcccArchSocId = 0x8000_0002,
-    SmcccArchWorkaround1 = 0x8000_8000,
-    SmcccArchWorkaround2 = 0x8000_7fff,
-    SmcccArchWorkaround3 = 0x8000_3fff,
-
-    // [arm/psci] 5.1: Function prototypes
-    // 0x8400_0000 - 0x8400_001f and their SMC64 counterparts at
-    // 0xc400_0000 - 0xc400_001f are reserved by [arm/smccc] for PSCI.
-    //
-    // These are the SMC64 versions when both SMC32 and SMC64 versions are
-    // defined.
-    PsciPsciVersion = 0x8400_0000,
-    PsciCpuSuspend = 0xc400_0001,
-    PsciCpuOff = 0x8400_0002,
-    PsciCpuOn = 0xc400_0003,
-    PsciAffinityInfo = 0xc400_0004,
-    PsciMigrate = 0xc400_0005,
-    PsciMigrateInfoType = 0x8400_0006,
-    PsciMigrateInfoUpCpu = 0xc400_0007,
-    PsciSystemOff = 0x8400_0008,
-    PsciSystemReset = 0x8400_0009,
-    PsciSystemReset2 = 0xc400_0012,
-    PsciMemProtect = 0x8400_0013,
-    PsciMemProtectCheckRange = 0xc400_0014,
-    PsciPsciFeatures = 0x8400_000a,
-    PsciCpuFreeze = 0x8400_000b,
-    PsciCpuDefaultSuspend = 0x8400_000c,
-    PsciNodeHwState = 0x8400_000d,
-    PsciSystemSuspend = 0xc400_000e,
-    PsciPsciSetSuspendMode = 0x8400_000f,
-    PsciPsciStatResidency = 0xc400_0010,
-    PsciPsciStatCount = 0xc400_0011,
-}
+pub(super) use libarch::arm64::ArmSmcccFunction;
 
 unsafe extern "C" {
     /// Calls the low-level SMC assembly routine (`arm_smccc_smc_internal`).
