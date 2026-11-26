@@ -10486,8 +10486,8 @@ mod tests {
     use kprint::kprintln;
     use pin_init::{PinInit, pin_data, pinned_drop};
     use unittest::{
-        assert_eq, assert_gt, assert_ne, assert_true, expect_eq, expect_err, expect_false,
-        expect_ge, expect_ne, expect_ok, expect_true, unwrap_ok, unwrap_some,
+        assert_eq, assert_false, assert_gt, assert_ne, assert_true, expect_eq, expect_err,
+        expect_false, expect_ge, expect_ne, expect_ok, expect_true, unwrap_ok, unwrap_some,
     };
     use zx_status::Status;
     use zx_types::{ZX_ERR_BAD_STATE, ZX_ERR_TIMED_OUT, ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_OK};
@@ -10531,14 +10531,16 @@ mod tests {
         {
             // SAFETY: `current` points to the valid current thread, which outlives `lock`.
             let lock = unsafe { current.get_lock() };
-            let held = SingleChainLockGuard::scope(
+            let (held, tx_token) = SingleChainLockGuard::scope(
                 IRQ_SAVE_OPTION,
                 lock,
                 clt_tag!("thread_rust_test"),
-                |guard| lock.is_held(guard.token()),
+                |guard| (lock.is_held(guard.token()), guard.transaction().token()),
             );
             assert_true!(held);
-            assert_true!(lock.is_unlocked());
+            // Another CPU may transiently acquire the live running thread's lock once released, so
+            // verify our transaction's unique token no longer holds it rather than `is_unlocked()`.
+            assert_false!(lock.is_held_by_token(tx_token));
         }
     }
 
@@ -10546,12 +10548,12 @@ mod tests {
     #[test]
     fn thread_lock_proof_and_owner_guard() {
         let current_ptr = current_get();
-        // SAFETY: `current_get()` returns a valid pointer to the running thread, which stays alive
-        // for the duration of this test.
-        let current: &Thread = unsafe { &*current_ptr };
-        expect_true!(current.lock().is_unlocked());
+        // SAFETY: `current_ptr` is non-null, aligned, and points to the live running `Thread` for
+        // the duration of this test. `Thread::lock_ptr` projects only the interior-mutable
+        // `ClassedChainLock` field without forming a whole-struct `&Thread`.
+        let current_lock = unsafe { &*Thread::lock_ptr(current_ptr) };
 
-        {
+        let (guard_thread, guard_token, guard_held, guard_owner_matches) = {
             thread_lock_guard!(
                 guard,
                 // SAFETY: `current_ptr` stays live past this scope, no CLT is active, and we do
@@ -10560,60 +10562,109 @@ mod tests {
                     ThreadLockGuard::target(current_ptr, clt_tag!("thread_lock_guard_proof"))
                 }
             );
-            expect_eq!(guard.thread(), current_ptr);
-            expect_false!(current.lock().is_unlocked());
-            let proof = guard.proof();
-            expect_true!(core::ptr::eq(proof.owner(), current));
-        }
-        expect_true!(current.lock().is_unlocked());
+            let thread = guard.thread();
+            // SAFETY: `thread_lock_guard!` disables interrupts and registers its stack-pinned
+            // `ChainLockTransaction` as active on this CPU; by `PerCpu::set_active_cl_transaction`
+            // contract, the returned pointer is aligned, initialized, dereferenceable, and free of
+            // mutable aliases while interrupts remain disabled.
+            let tx_token =
+                ChainLockTransaction::active().map(|active| unsafe { active.as_ref().token() });
+            let held = tx_token.is_some_and(|tok| current_lock.is_held_by_token(tok));
+            let owner_matches = core::ptr::eq(guard.proof().owner(), current_ptr);
+            (thread, tx_token, held, owner_matches)
+        };
+        let guard_token = unwrap_some!(guard_token);
+        expect_eq!(guard_thread, current_ptr);
+        expect_true!(guard_held);
+        expect_true!(guard_owner_matches);
+        // Another CPU may transiently acquire the live running thread's lock once released, so
+        // verify our transaction's unique token no longer holds it rather than `is_unlocked()`.
+        expect_false!(current_lock.is_held_by_token(guard_token));
 
-        {
+        let (scope_held, scope_owner_matches, scope_token) = {
+            let _preempt = AutoPreemptDisabler::new();
+            // SAFETY: `current_ptr` is non-null, aligned, and points to the initialized, live
+            // running `Thread` with no `&mut Thread` aliases. Preemption is disabled by
+            // `_preempt`, nothing in this block enters the scheduler, and `current` does not
+            // escape this block, so no whole-struct `&Thread` is live across a scheduler entry.
+            let current: &Thread = unsafe { &*current_ptr };
             single_chain_lock_guard_owned!(
                 scope,
                 current,
                 IRQ_SAVE_OPTION,
                 clt_tag!("thread_owned_scope")
             );
-            expect_true!(current.lock().is_held(scope.token()));
-            let proof = scope.proof();
-            expect_true!(core::ptr::eq(proof.owner(), current));
-        }
-        expect_true!(current.lock().is_unlocked());
+            let held = current.lock().is_held(scope.token());
+            let tx_token = scope.transaction().token();
+            let owner_matches = core::ptr::eq(scope.proof().owner(), current_ptr);
+            (held, owner_matches, tx_token)
+        };
+        expect_true!(scope_held);
+        expect_true!(scope_owner_matches);
+        expect_false!(current_lock.is_held_by_token(scope_token));
 
         let mut held = false;
         let mut owner_matches = false;
+        let mut released_in_tx = false;
         ChainLockTransaction::until_done(
             IRQ_SAVE_OPTION,
             clt_tag!("thread_owner_guard"),
             |token| {
-                let mut guard = OwnerGuard::new(current, token);
-                ChainLockTransaction::finalize(token);
-                held = guard.is_held() && current.lock().is_held(token);
-                let proof = guard.proof();
-                owner_matches = core::ptr::eq(proof.owner(), current);
-                guard.release();
+                {
+                    // SAFETY: `current_ptr` is non-null, aligned, and points to the initialized,
+                    // live running `Thread` with no `&mut Thread` aliases. Interrupts are disabled
+                    // by `IRQ_SAVE_OPTION` and nothing here enters the scheduler, while `current`
+                    // is re-formed on each `until_done` attempt and ends before the closure
+                    // returns, so no whole-struct `&Thread` is live across a scheduler entry or
+                    // across the IRQ-enabled `relax()` between attempts.
+                    let current: &Thread = unsafe { &*current_ptr };
+                    let mut guard = OwnerGuard::new(current, token);
+                    ChainLockTransaction::finalize(token);
+                    held = guard.is_held() && current.lock().is_held(token);
+                    owner_matches = core::ptr::eq(guard.proof().owner(), current_ptr);
+                    guard.release();
+                }
+                // Check release against this transaction's token rather than `is_unlocked()`,
+                // since another CPU may transiently acquire the running thread's lock once free.
+                released_in_tx = !current_lock.is_held(token);
                 DONE
             },
         );
         expect_true!(held);
         expect_true!(owner_matches);
-        expect_true!(current.lock().is_unlocked());
+        expect_true!(released_in_tx);
     }
 
     /// Verifies the `ChainLockProof<'_, Thread>` accessors on the (unblocked) running thread.
     #[test]
     fn thread_proof_guarded_fields() {
         let current_ptr = current_get();
-        // SAFETY: `current_get()` returns a valid pointer to the running thread, which stays alive
-        // for the duration of this test.
-        let current: &Thread = unsafe { &*current_ptr };
+        // SAFETY: `current_ptr` is non-null, aligned, and points to the live running `Thread` for
+        // the duration of this test. `Thread::lock_ptr` projects only the interior-mutable
+        // `ClassedChainLock` field without forming a whole-struct `&Thread`.
+        let current_lock = unsafe { &*Thread::lock_ptr(current_ptr) };
         // The lock is the `ChainLockable` base subobject, so it lives at the thread's address.
-        expect_eq!(core::ptr::from_ref(current.lock()).addr(), current_ptr.addr());
-        expect_true!(current.canary.valid());
-        current.assert_canary();
-        expect_true!(current.check_kill_or_suspend_signal().is_ok());
-        expect_true!(current.check_kill_or_suspend_signal_mask(0).is_ok());
-        expect_true!(current.check_kill_or_suspend_signal_mask(u32::MAX).is_ok());
+        expect_eq!(core::ptr::from_ref(current_lock).addr(), current_ptr.addr());
+        let (canary_valid, sig_ok, sig_mask0_ok, sig_mask_max_ok) = {
+            let _preempt = AutoPreemptDisabler::new();
+            // SAFETY: `current_ptr` is non-null, aligned, and points to the initialized, live
+            // running `Thread` with no `&mut Thread` aliases. Preemption is disabled by
+            // `_preempt`, nothing in this block enters the scheduler, and `current` does not
+            // escape this block, so no whole-struct `&Thread` is live across a scheduler entry.
+            let current: &Thread = unsafe { &*current_ptr };
+            let canary_valid = current.canary.valid();
+            current.assert_canary();
+            (
+                canary_valid,
+                current.check_kill_or_suspend_signal().is_ok(),
+                current.check_kill_or_suspend_signal_mask(0).is_ok(),
+                current.check_kill_or_suspend_signal_mask(u32::MAX).is_ok(),
+            )
+        };
+        expect_true!(canary_valid);
+        expect_true!(sig_ok);
+        expect_true!(sig_mask0_ok);
+        expect_true!(sig_mask_max_ok);
 
         let mut running = false;
         let mut state_transitions_match = false;
@@ -10626,59 +10677,72 @@ mod tests {
         let mut policy_exception = (u32::MAX, u32::MAX);
         let mut scheduler_state_matches = false;
         let mut wait_queue_state_matches = false;
+        let mut released_in_tx = false;
         ChainLockTransaction::until_done(
             IRQ_SAVE_OPTION,
             clt_tag!("thread_proof_guarded_fields"),
             |token| {
-                let mut guard = OwnerGuard::new(current, token);
-                ChainLockTransaction::finalize(token);
-                let mut proof = guard.proof();
+                {
+                    // SAFETY: `current_ptr` is non-null, aligned, and points to the initialized,
+                    // live running `Thread` with no `&mut Thread` aliases. Interrupts are disabled
+                    // by `IRQ_SAVE_OPTION` and nothing here enters the scheduler, while `current`
+                    // is re-formed on each `until_done` attempt and ends before the closure
+                    // returns, so no whole-struct `&Thread` is live across a scheduler entry or
+                    // across the IRQ-enabled `relax()` between attempts.
+                    let current: &Thread = unsafe { &*current_ptr };
+                    let mut guard = OwnerGuard::new(current, token);
+                    ChainLockTransaction::finalize(token);
+                    let mut proof = guard.proof();
 
-                let orig_state = proof.state();
-                running = orig_state == ThreadStateKind::Running;
-                proof.set_blocked();
-                let blocked_ok = proof.state() == ThreadStateKind::Blocked;
-                proof.set_blocked_read_lock();
-                let blocked_read_ok = proof.state() == ThreadStateKind::BlockedReadLock;
-                proof.set_sleeping();
-                let sleeping_ok = proof.state() == ThreadStateKind::Sleeping;
-                proof.set_state(orig_state);
-                state_transitions_match =
-                    blocked_ok && blocked_read_ok && sleeping_ok && proof.state() == orig_state;
+                    let orig_state = proof.state();
+                    running = orig_state == ThreadStateKind::Running;
+                    proof.set_blocked();
+                    let blocked_ok = proof.state() == ThreadStateKind::Blocked;
+                    proof.set_blocked_read_lock();
+                    let blocked_read_ok = proof.state() == ThreadStateKind::BlockedReadLock;
+                    proof.set_sleeping();
+                    let sleeping_ok = proof.state() == ThreadStateKind::Sleeping;
+                    proof.set_state(orig_state);
+                    state_transitions_match =
+                        blocked_ok && blocked_read_ok && sleeping_ok && proof.state() == orig_state;
 
-                // `ThreadState` members (wait_queue.rs accessors).
-                let wq_state = proof.wait_queue_state();
-                not_blocked = !wq_state.in_wait_queue(proof.token())
-                    && wq_state.blocking_wait_queue(proof.token()).is_none();
-                // `blocked_status` keeps the last wake status until the next block, so only check
-                // that it reads back.
-                let _ = wq_state.blocked_status(proof.token());
-                interruptible = wq_state.interruptible(proof.token());
+                    // `ThreadState` members (wait_queue.rs accessors).
+                    let wq_state = proof.wait_queue_state();
+                    not_blocked = !wq_state.in_wait_queue(proof.token())
+                        && wq_state.blocking_wait_queue(proof.token()).is_none();
+                    // `blocked_status` keeps the last wake status until the next block, so only
+                    // check that it reads back.
+                    let _ = wq_state.blocked_status(proof.token());
+                    interruptible = wq_state.interruptible(proof.token());
 
-                // `Thread` members.
-                no_owned_wait_queues = proof.owned_wait_queues().is_empty()
-                    && proof.owned_wait_queues_mut().is_empty();
-                can_own_wait_queues = proof.can_own_wait_queues();
-                user_state_saved = proof.user_state_saved();
-                migrate_pending = proof.migrate_pending();
-                policy_exception =
-                    (proof.extra_policy_exception_code(), proof.extra_policy_exception_data());
+                    // `Thread` members.
+                    no_owned_wait_queues = proof.owned_wait_queues().is_empty()
+                        && proof.owned_wait_queues_mut().is_empty();
+                    can_own_wait_queues = proof.can_own_wait_queues();
+                    user_state_saved = proof.user_state_saved();
+                    migrate_pending = proof.migrate_pending();
+                    policy_exception =
+                        (proof.extra_policy_exception_code(), proof.extra_policy_exception_data());
 
-                // Writing the current values back through the `_mut` accessors leaves the thread
-                // unchanged.
-                *proof.extra_policy_exception_code_mut() = policy_exception.0;
-                *proof.extra_policy_exception_data_mut() = policy_exception.1;
-                *proof.can_own_wait_queues_mut() = can_own_wait_queues;
-                *proof.user_state_saved_mut() = user_state_saved;
-                *proof.migrate_pending_mut() = migrate_pending;
+                    // Writing the current values back through the `_mut` accessors leaves the
+                    // thread unchanged.
+                    *proof.extra_policy_exception_code_mut() = policy_exception.0;
+                    *proof.extra_policy_exception_data_mut() = policy_exception.1;
+                    *proof.can_own_wait_queues_mut() = can_own_wait_queues;
+                    *proof.user_state_saved_mut() = user_state_saved;
+                    *proof.migrate_pending_mut() = migrate_pending;
 
-                // The proof's `SchedulerState` facade and `ThreadState` sit over the members at
-                // the offsets `<kernel/thread_layout.h>` declares.
-                scheduler_state_matches = core::ptr::from_ref(proof.scheduler_state()).addr()
-                    == current_ptr.addr() + layout::ThreadLayout_kSchedulerStateOffset;
-                wait_queue_state_matches = core::ptr::from_ref(proof.wait_queue_state()).addr()
-                    == current_ptr.addr() + layout::ThreadLayout_kWaitQueueStateOffset;
-                guard.release();
+                    // The proof's `SchedulerState` facade and `ThreadState` sit over the members
+                    // at the offsets `<kernel/thread_layout.h>` declares.
+                    scheduler_state_matches = core::ptr::from_ref(proof.scheduler_state()).addr()
+                        == current_ptr.addr() + layout::ThreadLayout_kSchedulerStateOffset;
+                    wait_queue_state_matches = core::ptr::from_ref(proof.wait_queue_state()).addr()
+                        == current_ptr.addr() + layout::ThreadLayout_kWaitQueueStateOffset;
+                    guard.release();
+                }
+                // Check release against this transaction's token rather than `is_unlocked()`,
+                // since another CPU may transiently acquire the running thread's lock once free.
+                released_in_tx = !current_lock.is_held(token);
                 DONE
             },
         );
@@ -10694,7 +10758,7 @@ mod tests {
         expect_eq!(policy_exception.1, 0);
         expect_true!(scheduler_state_matches);
         expect_true!(wait_queue_state_matches);
-        expect_true!(current.lock().is_unlocked());
+        expect_true!(released_in_tx);
     }
 
     /// Verifies WAVL tree traits and `MinRelativeDeadlineTraits` on an unqueued `Thread`.
