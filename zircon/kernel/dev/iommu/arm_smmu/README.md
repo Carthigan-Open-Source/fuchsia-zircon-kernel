@@ -761,21 +761,24 @@ waits for nothing.)
 
 #### Smmu Locks
 
-The top level `SmmuV2` object contains four locks.  From outermost to innermost,
+The top level `SmmuV2` object contains five locks.  From outermost to innermost,
 they are:
 
 + The `SmmuV2InstanceLock`.  A singleton mutex used to protect the global
   collection of Smmus instances as they are created, and as users attempt to
   create Iommu dispatchers representing specific Smmu instances.  When needed,
   this lock must be held before any other locks.
++ The `power_lock`.  A mutex that serializes `prepare_power_off` and
+  `reinit_after_power_on` (`power_lock -> lock -> fault_lock`).
 + The main lock, or just `lock`.  Also a mutex, the main Smmu lock needs to be
   held for the duration of most user-facing operations. Binding a specific SMMU
   to a dispatcher instance, creating or destroying BTIs, and allocating
   SMRG/Context-Bank objects to use with BTIs are all operations which require
   holding the main SMMU lock.
 + The `fault_lock`.  A mutex that serializes context-bank fault processing
-  (`process_context_faults_bounded`) across `fault_worker` turns and preserves a
-  round-robin scan cursor across bounded DPC slices.
+  (`process_context_faults_bounded` / `drain_context_faults`) across
+  `fault_worker` turns and `prepare_power_off`, and preserves a round-robin scan
+  cursor across bounded DPC slices.
 + The `irq_lock`.  A spinlock which is used to protect IRQ vector state during
   IRQ dispatch, association/disassociation, and fault-worker handoff.  See
   [below](#the-irq-lock-and-context-bank-interrupts) for more details.
@@ -984,13 +987,15 @@ copy, not the hardware, is what the driver reads:
 - A write goes to the shadow and to the hardware.
 - A read is answered from the shadow. The exception is the first read of a register which was
   never written, which goes to the hardware and is kept: that is where the inherited fields come
-  from. So booting makes the reads it always made, less the repeats.
+  from. So booting makes the reads it always made, less the repeats. Registers the driver never
+  touches at all are read once, when they are about to be lost (`prepare_power_off`), and not at
+  boot.
 
 **The shadow covers what the boot data gave the driver, and nothing else.** Stream match
 register groups and context banks beyond `num_smr_override` and `num_context_banks_override`
 belong to whoever limited them: a hypervisor, or Secure firmware. The driver never reads or
 writes their registers (the console's register dump apart, which prints every stream match
-register the hardware has), and does not keep them.
+register the hardware has), does not keep them, and does not put them back after a power cycle.
 
 The register code does not know this. It uses `SmmuMmio` handles as before; an `SmmuV2`'s
 handles carry a hook through which the shadow sees every access. So a read-modify-write in the
@@ -1004,10 +1009,196 @@ read from the hardware and its granule and address space size compared with what
 the driver wrote, and its device addresses assume it; hardware, or a hypervisor in front of it,
 which did not take the write is a panic.
 
-The host tests check, after every operation of every model-based sequence, that each shadowed
-register equals its shadow.
 
 An instance in `disabled` mode has no shadow: the driver only ever looks at its hardware.
+
+### Power
+
+Some SMMUs are in a power domain which can be switched off. Power is managed in user mode. The
+driver has one function for each thing it has to be told; nothing calls them yet (there is no
+syscall):
+
+- `SmmuV2::prepare_power_off()`: the instance is about to lose power.
+- `SmmuV2::reinit_after_power_on()`: the instance has power again.
+
+**For power control to work as intended, every cooperating driver must really have stopped its
+device's DMA** before `prepare_power_off` is called, and must not start it again until
+`reinit_after_power_on` has returned. That includes devices on handoff streams: from the one
+call until the other has finished, the driver faults every transaction of every stream it
+controls, handoff streams included. A device which is still doing DMA then, in whatever power
+domain it is, has its transactions fail. That is a failure of whoever was to stop it, not of
+this driver.
+
+**This does not relax what the driver defends against.** A hostile or buggy driver may make its
+device issue transactions at any moment, and none of it may reach memory it should not. But
+such a driver is not owed working DMA during the interval: the guarantee to it is only that
+nothing it does gets through.
+
+**Neither function has run on hardware or under an emulator.** There is no emulator of an
+SMMUv2 to run them under. They are covered by in-kernel unit tests over fake registers (and
+host model tests), and say so where they are defined. What has not been checked against any
+hardware is listed there too: whether a reset needs more than the architecture's TLB
+invalidation, and whether IMPLEMENTATION DEFINED registers other than `SMMU_sACR` and `ACTLR`
+need restoring.
+
+#### What the platform and the hardware design must guarantee
+
+**An SMMUv2 comes out of reset letting every transaction through, untranslated.**
+`SMMU_sCR0.CLIENTPD` resets to 1 (table 9-2 of the specification). That is not an option of the
+implementation, as the equivalent is for SMMUv3, and nothing in the kernel can change it before
+`reinit_after_power_on` runs. Nor can that function close it in its first write: the stream match
+registers and context banks reset to UNKNOWN values and the TLB to an UNPREDICTABLE state, and
+all of them have to be made harmless before `CLIENTPD` is cleared (section 2.5.2). That takes a
+write for every stream match register and a TLB invalidation.
+
+So, for every device behind an SMMUv2 which can lose power:
+
+- From before the SMMU loses power until `reinit_after_power_on` has returned, the device must
+  be unable to issue transactions: without power itself (in the SMMU's power domain, or one
+  which is only on while the SMMU's is), or held in reset.
+- Its driver must not be given control of it before then.
+- What a transaction does when it arrives at an SMMU without power is UNPREDICTABLE, and must be
+  made impossible by the same means.
+
+With those in place, the length and order of the re-initialization sequence do not weigh on
+protection against a hostile or buggy driver: there is nothing for it to drive.
+
+**Whoever owns the stream match registers and context banks the driver was not given must
+have put them in the state it wants** before `reinit_after_power_on` is called. They have been
+through the same reset, hold UNKNOWN values, and may match streams; the driver does not touch
+them, and clears `CLIENTPD` assuming they are safe.
+
+Where the SMMU has a Secure side, **Secure firmware must have restored it** before
+`reinit_after_power_on` is called. How many stream match registers and context banks Non-secure
+software is given is Secure configuration, lost with everything else. The driver's only check is
+that the ID registers read as they did at boot; if not, it panics.
+
+#### How it works
+
+The register shadow (above) is what makes it possible: it holds every register which carries
+state, including what the driver inherited and never chose.
+
+While the hardware is not in use, **nothing reaches a register**, and no path of the driver has
+to remember that. Each stream match register group, each context bank and the global registers
+have a "live" flag in the shadow. While one is clear, a write through a hooked handle changes
+the shadow only, a write to a register which is not shadowed (a TLB invalidation, say) is
+dropped, and a read of one returns zero, which reads as "idle" or "nothing to report" wherever
+the driver asks. So a BTI's holder can pin, unpin, create and close BTIs and release quarantines
+throughout; the result is in the shadow, and is put into the hardware by the re-initialization.
+Dropping a TLB invalidation is sound because the hardware translates nothing meanwhile, and its
+TLB is invalidated whole before it does again.
+
+A flag is read, and changed, under the lock of whoever owns the registers it speaks for:
+
+- A stream match register group or a context bank which a BTI holds: that BTI's lock.
+- One which no BTI holds: `SmmuV2::lock`. (The fault worker does not touch a bank which no BTI
+  holds. The flags of unheld banks are nevertheless changed with `irq_lock` held as well, along
+  with `irq_live`.)
+- The global registers: `SmmuV2::lock`, or `irq_lock` for the interrupt paths. Their flag
+  changes together with `irq_live`, under `irq_lock`.
+
+`irq_live` is what the interrupt handlers go by. Each checks it under `irq_lock` and makes its
+register accesses, if any, before releasing the lock; with it clear a handler masks its line and
+returns, so that no handler ever returns leaving a line unmasked which could still be asserted.
+While `irq_live` is clear every line is masked, and what the driver would otherwise unmask (a new
+BTI's fault line, a released quarantine's) is only recorded as wanted.
+
+`SmmuV2::power_lock` serializes the two functions; it is taken before every other per-instance
+lock (`power_lock -> lock -> fault_lock`) and by nothing a BTI's holder can call.
+
+**A context bank is enabled in the hardware only while its BTI's register code is live.** While
+the hardware is not in use a BTI goes on changing its translation tables and freeing their
+pages, and its TLB invalidations go nowhere. No stream can reach the bank, but an enabled bank
+is one whose tables the hardware may walk when it likes. So table walks and fault interrupts are
+first stopped in the hardware (`TCR.EPD0 = 1, EPD1 = 1` and `SCTLR.CFIE = 0`, keeping `SCTLR.M = 1`
+on a translating stage-1 bank so any in-flight transaction that matched just before stream
+invalidation faults rather than bypassing stage 1; the shadow keeps the real values), the TLB is
+emptied of the bank's entries and that invalidation completed (waiting out any in-flight
+transactions on the bank), and `SCTLR = 0` is written before the BTI's register code stops
+reaching the hardware (before the BTI can unpin memory without invalidating anything). The bank
+is enabled again only once the BTI's register code reaches the hardware again.
+
+`prepare_power_off`:
+
+1. Unshadowed global registers are filled into the shadow under `SmmuV2::lock`. Each BTI's stream
+   match registers are filled into the shadow and then made invalid **in the hardware only**, under
+   the BTI's lock; the shadow keeps them. With `SMMU_sCR0.USFCFG` set, as it has been since boot, a
+   transaction which matches nothing faults. An SMMUv2 has no single register which does this.
+   From here on a BTI's stream match register code changes the shadow only, so nothing it does
+   can make a stream match again. (A stream which firmware routes through a stream match
+   register of its own, beyond those the driver was given, is not the driver's to stop.) Unowned
+   stream match register groups are filled and their flags cleared here too, followed by a device
+   memory barrier.
+2. Under `irq_lock`: all registered global and context interrupt lines are masked,
+   `CR0_FAULT_INTERRUPT_ENABLES` are cleared in `SMMU_sCR0` (with a device memory barrier), and
+   `irq_live` is cleared so no new interrupt can mark a bank pending while faults are drained.
+3. Context faults already handed to the fault worker are drained in a single deterministic pass
+   without unmasking lines: what they lead to (a BTI in fault mode) is state which must not be
+   lost.
+4. Each BTI's context bank, under the BTI's lock, which waits out whatever the BTI has in
+   progress, a TLB invalidation and its sync included: any unshadowed bank registers are filled; a
+   fault the bank has recorded and whose interrupt has not been taken is captured and acknowledged
+   (with logging deferred until after `bti.lock` drops); table walks and fault interrupts are
+   stopped in the hardware (`TCR.EPD0 = 1, EPD1 = 1`, `SCTLR.CFIE = 0`); the TLB entries of its
+   ASID are invalidated and the invalidation completed; the bank is disabled (`SCTLR = 0`); its
+   flag is cleared. (All under one hold of the lock. A thread which is waiting for the lock to
+   unpin memory gets it with the flag clear, and releases the memory with no invalidation of
+   its own. Adopted banks wait for step 5's global invalidation before clearing `SCTLR = 0`.)
+   Unowned context banks are filled under `SmmuV2::lock`.
+5. Every TLB entry is invalidated and the invalidation completed (section 9.3), and adopted banks
+   are disabled (`SCTLR = 0`), followed by a device memory barrier. Nothing can start another
+   invalidation after it.
+6. Under `irq_lock`: the remaining flags (the global registers', and those of the context banks no
+   BTI holds) are cleared.
+
+`reinit_after_power_on`:
+
+1. The ID registers are read and compared with those cached at boot. A difference is a panic:
+   they describe fixed silicon and what Secure firmware has handed over, so it means the
+   instance was re-initialized before it was ready, or is not the one which was powered. Nothing
+   has been written at that point.
+2. Every stream match register the driver was given is written invalid.
+3. `SMMU_sACR` from the shadow, before any context bank (see `ACTLR` below).
+4. Every context bank which no BTI holds is written from the shadow: `CBA2R` and `CBAR` first,
+   its enables last, its stale fault status cleared. Every bank which a BTI holds is disabled,
+   and nothing else.
+5. `SMMU_sCR2` from the shadow; the global fault status and syndrome cleared; every TLB entry
+   invalidated.
+6. `SMMU_sCR0` from the shadow, fault interrupt enables held off. **The bypass closes here**:
+   `CLIENTPD == 0` hands every transaction to stream match registers none of which is valid.
+7. Each BTI, under its lock: its bank from the shadow, enables last; its bank's flag set; then
+   its stream match registers, and their flags. The bank has been disabled since before the TLB
+   was emptied, so the TLB holds nothing of it. Handoff BTIs the same way: the bootloader's
+   configuration comes back register for register. Then the stream match register groups which
+   no BTI holds are written from the shadow (invalid, as `init` left them) and their flags set.
+8. Under `irq_lock`: the remaining flags (the global registers', and those of the context banks no
+   BTI holds) and `irq_live` set; each interrupt line unmasked if it is wanted (a global fault line
+   the handler had masked stays masked; a context fault line is wanted if a BTI holds its bank and
+   the interrupt handler has not masked it for a fault which is still to be released); then the
+   global fault interrupt enables. The lines were masked throughout, so a fault which a stream
+   raised between steps 7 and 8 is a pending interrupt, and is taken now.
+
+**`ACTLR`.** A context bank's `ACTLR` is IMPLEMENTATION DEFINED, and what it takes to write it
+can be too. On an Arm MMU-500 it can be written only while `SMMU_sACR.CACHE_LOCK` (bit 26) is
+clear; that is why step 3 comes before step 4. The driver does not clear the bit itself: step 3
+puts `SMMU_sACR` back as it was first read (and for an instance which was off at boot, whose
+`SMMU_sACR` was never read, writes nothing), so `ACTLR` can be written after a power cycle only
+if it could be at boot. Whether the bit resets set, and whether Non-secure software may clear
+it, are not things the driver knows: Linux's MMU-500 code clears it explicitly and remarks that
+this "may not be enough", and that firmware may have to. **On
+such hardware, firmware must leave `ACTLR` writable (or written) before `reinit_after_power_on`
+is called.** After writing each bank the driver reads its `ACTLR` back and logs a difference. It
+does nothing about one: the register need not read as written.
+
+A BTI working on another thread during step 7 either finished before its turn, having changed
+only the shadow, or waits on its lock and then writes live hardware.
+
+The hardware is not assumed to have lost its state, nor to have kept it, and no register is read
+to find out which. So this also undoes a `prepare_power_off` after which the power was not removed.
+
+Two things a translating handoff bank depends on, neither of them new: the bootloader's page
+tables must still be intact, and whatever the bootloader configured outside the shadowed
+registers is not restored.
 
 ### The kernel debug console
 

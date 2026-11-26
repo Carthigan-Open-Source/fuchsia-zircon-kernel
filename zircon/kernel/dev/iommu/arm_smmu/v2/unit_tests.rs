@@ -1804,6 +1804,147 @@ pub fn test_reg_shadow() -> bool {
     check_eq!(mair_diffs, 1);
     check!(saw_mair0);
 
+    // Stage-2 context bank (`CbarType::S2Translation`): `fill_bank`/`fill_all`, `hw_replay_bank`,
+    // and `compare_with_hardware` skip Stage-1-only registers (`TCR2`, `TTBR1`, `CONTEXTIDR`,
+    // `MAIR0`, `MAIR1`), and `hw_replay_bank` clears `s2cbr::Ipafar` (`0x70`) before `SCTLR`.
+    let Ok(mut fake_s2_cb) = fbl::Array::<u64>::try_new(512) else {
+        return false;
+    };
+    let Ok(shadow_s2) = RegShadow::new_boxed() else {
+        return false;
+    };
+    shadow_s2.set_limits(1, 1);
+    // SAFETY: `fake_gr0`, `fake_gr1`, and `fake_s2_cb` are exclusively owned, 8-byte-aligned
+    // 4096-byte heap buffers, and `shadow_s2` is a `Box<RegShadow>` with no `&mut RegShadow`.
+    let (_gr0_s2, gr1_s2, cb_s2) = unsafe {
+        (
+            shadow_s2.hooked(SmmuMmio::from_mut_ptr(fake_gr0.as_mut_ptr(), 4096), SPACE_GR0),
+            shadow_s2.hooked(SmmuMmio::from_mut_ptr(fake_gr1.as_mut_ptr(), 4096), SPACE_GR1),
+            shadow_s2.hooked(SmmuMmio::from_mut_ptr(fake_s2_cb.as_mut_ptr(), 4096), SPACE_CB0),
+        )
+    };
+    gr1::Cbar::from_value(0).set_cbar_type(CbarType::S2Translation).write_at(&gr1_s2.raw(), 0);
+    s1cbr::Sctlr::from_value(0).set_m(1).write_to(&cb_s2.raw());
+    s1cbr::Tcr::from_value(0x1234).write_to(&cb_s2.raw());
+    s1cbr::Ttbr0_64Bit::from_value(0x0000_0000_8000_0000).write_to(&cb_s2.raw());
+    // Seed non-zero sentinels in Stage-1-only offsets and `IPAFAR` (`0x70`).
+    s1cbr::Mair0::from_value(0xbeef_cafe).write_to(&cb_s2.raw());
+    s1cbr::Ttbr1_64Bit::from_value(0x1122_3344_5566_7788).write_to(&cb_s2.raw());
+    cb_s2.raw().write64(regio::Offset::<u64, regio::RwUnsafe>::new(0x70), 0xdead_0000_beef_0000);
+
+    shadow_s2.fill_bank(&gr1_s2, &cb_s2, 0);
+    check_eq!(shadow_s2.bank(0, BankReg::Mair0), None);
+    check_eq!(shadow_s2.bank(0, BankReg::Ttbr1), None);
+    check_eq!(shadow_s2.bank(0, BankReg::Tcr2), None);
+    check_eq!(shadow_s2.bank(0, BankReg::Contextidr), None);
+    check_eq!(shadow_s2.bank(0, BankReg::Mair1), None);
+    check_eq!(shadow_s2.bank(0, BankReg::Tcr), Some(0x1234));
+    check_eq!(shadow_s2.bank(0, BankReg::Ttbr0), Some(0x0000_0000_8000_0000));
+
+    // Replay into hardware: `IPAFAR` (`0x70`) must be cleared, and Stage-1-only offsets untouched.
+    shadow_s2.hw_replay_bank(&gr1_s2, &cb_s2, 0);
+    check_eq!(cb_s2.raw().read64(regio::Offset::<u64, regio::RwUnsafe>::new(0x70)), 0);
+    check_eq!(s1cbr::Mair0::read_from(&cb_s2.raw()).reg_value(), 0xbeef_cafe);
+    check_eq!(s1cbr::Ttbr1_64Bit::read_from(&cb_s2.raw()).reg_value(), 0x1122_3344_5566_7788);
+    check!(shadow_s2.compare_bank_with_hardware(&gr1_s2, &cb_s2, 0, |_, _, _, _| {}));
+
+    true
+}
+
+/// Tests `SmmuV2::prepare_power_off` and `SmmuV2::reinit_after_power_on` over fake registers:
+/// `BAD_STATE` while `On`, idempotent power-off, `Disabled` mode, simulated register loss across
+/// power-off with off-state BTI lifecycle operations, `shadow_matches_hardware_for_test()`, and
+/// latched context fault harvesting in `power_stop_bank`.
+#[cfg(ktest)]
+pub fn test_v2_power_off_and_reinit() -> bool {
+    use super::registers::ClientPd;
+    use super::smmu::SmmuV2;
+    use crate::arm_smmu::common::ArmSmmuMode;
+    use crate::arm_smmu::v2::BtiMode;
+
+    dprintf!(INFO, "[Backend: Rust->Rust] SMMUv2 power-off and re-init\n");
+
+    // 1. Disabled mode: `reinit_after_power_on` returns `BAD_STATE` while `On`; `prepare_power_off`
+    //    is idempotent; `reinit_after_power_on` succeeds from `Off`.
+    {
+        let Ok(smmu) =
+            SmmuV2::create_for_unit_test_with_params(ArmSmmuMode::Disabled, 0x0920_0000, 2, false)
+        else {
+            return false;
+        };
+        let smmu = TestUnitSmmu(Some(smmu));
+        check_eq!(smmu.reinit_after_power_on(), Err(Status::BAD_STATE));
+        check_eq!(smmu.prepare_power_off(), Ok(()));
+        check_eq!(smmu.prepare_power_off(), Ok(()));
+        check_eq!(smmu.reinit_after_power_on(), Ok(()));
+        check_eq!(smmu.reinit_after_power_on(), Err(Status::BAD_STATE));
+    }
+
+    // 2. Enforced mode: power-off, simulated register loss (clobbering SMR/CB registers while
+    //    preserving ID registers), off-state BTI create/quarantine/release/shutdown, re-init,
+    //    `shadow_matches_hardware_for_test()`, and latched-fault harvesting in `power_stop_bank`.
+    {
+        let Ok(smmu) =
+            SmmuV2::create_for_unit_test_with_params(ArmSmmuMode::Enforced, 0x0921_0000, 3, false)
+        else {
+            return false;
+        };
+        let smmu = TestUnitSmmu(Some(smmu));
+
+        check_eq!(smmu.reinit_after_power_on(), Err(Status::BAD_STATE));
+
+        // Create a BTI while `On`, then power off.
+        let Ok(bti_on) = smmu.create_bti(0x0010) else {
+            return false;
+        };
+        let cb_on = bti_on.cb_ndx();
+        check!(cb_on < smmu.num_cbs());
+        check!(smmu.shadow_matches_hardware_for_test());
+
+        // Latch a synthetic fault in `bti_on`'s context bank before `prepare_power_off` to verify
+        // `power_stop_bank` harvests it and puts `bti_on` into `Fault` mode.
+        s1cbr::Fsr::from_value(1 << 1).write_to(&smmu.get_cb_base(cb_on).raw());
+        check_eq!(smmu.prepare_power_off(), Ok(()));
+        check_eq!(smmu.prepare_power_off(), Ok(()));
+        {
+            ksync::lock!(let bti_guard = bti_on.lock_lock());
+            check_eq!(*bti_guard.mode(), BtiMode::Fault);
+        }
+
+        // Simulate power loss on programmable registers (keeping ID registers intact): corrupt
+        // `sCR0` (reset `CLIENTPD = Disabled`), SMRs, and context bank `SCTLR`.
+        let gr0_raw = smmu.gr0_base().raw();
+        gr0::Cr0::from_value(0).set_clientpd(ClientPd::Disabled).write_to(&gr0_raw);
+        gr0::Smr::from_value(0xdead_beef).write_at(&gr0_raw, 0);
+        s1cbr::Sctlr::from_value(0).write_to(&smmu.get_cb_base(cb_on).raw());
+
+        // While off, release quarantine on `bti_on`, create a second BTI `bti_off`, and create +
+        // shut down a third transient BTI.
+        bti_on.release_quarantine();
+        {
+            ksync::lock!(let bti_guard = bti_on.lock_lock());
+            check_eq!(*bti_guard.mode(), BtiMode::Translation);
+        }
+        let Ok(bti_off) = smmu.create_bti(0x0020) else {
+            return false;
+        };
+        let Ok(bti_transient) = smmu.create_bti(0x0030) else {
+            return false;
+        };
+        bti_transient.on_dispatcher_zero_handles();
+        drop(bti_transient);
+
+        // Re-initialize after power-on: shadow must be replayed and match hardware.
+        check_eq!(smmu.reinit_after_power_on(), Ok(()));
+        check!(smmu.shadow_matches_hardware_for_test());
+        check_eq!(gr0::Cr0::read_from(&gr0_raw).clientpd(), ClientPd::Enabled);
+
+        bti_off.on_dispatcher_zero_handles();
+        bti_on.on_dispatcher_zero_handles();
+        drop(bti_off);
+        drop(bti_on);
+    }
+
     true
 }
 
@@ -1851,5 +1992,11 @@ mod ktest_suite {
     #[test]
     fn reg_shadow() {
         unittest::assert_true!(super::test_reg_shadow());
+    }
+
+    /// Tests `SmmuV2::prepare_power_off` and `SmmuV2::reinit_after_power_on`.
+    #[test]
+    fn power_off_and_reinit() {
+        unittest::assert_true!(super::test_v2_power_off_and_reinit());
     }
 }

@@ -29,7 +29,9 @@ use crate::arm_smmu::v2::registers::s1cbr::{
     Sctlr, Tcr, Tcr2, Tcr32Bit, Tcr64Bit, TcrExt32Bit, Ttbr0_32Bit, Ttbr0_64Bit, Ttbr0Ext32Bit,
     Ttbr1_32Bit, Ttbr1_64Bit, Ttbr1Ext32Bit,
 };
-use crate::arm_smmu::v2::smmu::{INSTANCES, SmmuV2, SmmuV2InstanceLock, SmmuV2LockGuard, TagBuf};
+use crate::arm_smmu::v2::smmu::{
+    INSTANCES, PowerState, SmmuV2, SmmuV2InstanceLock, SmmuV2LockGuard, TagBuf,
+};
 use crate::arm_smmu::v2::smmu_bti::SmmuV2Bti;
 use crate::arm_smmu::v2::smmu_pmt::SmmuV2Pmt;
 use crate::arm_smmu::v2::utils::{
@@ -178,11 +180,25 @@ fn find_optional_u32(args: &[ConsoleArg<'_>], option: &str) -> Result<Option<u32
 impl SmmuV2 {
     /// Dumps raw register information for this SMMU (`smmuv2 dumpregs`).
     pub(crate) fn cmd_dump_regs(&self) {
+        // Held while the registers are read, so that the instance cannot be prepared for
+        // power-off meanwhile. Most of what follows would be answered from the register
+        // shadow if it were; the ID registers, the status registers, and everything of an
+        // instance in disabled mode, which has no shadow, would not.
+        ksync::lock!(let power_guard = self.lock_power_lock());
+        if *power_guard.power_state() != PowerState::On {
+            dprintf!(
+                ALWAYS,
+                "{} : is powered off, or has not been re-initialized since; its registers cannot \
+                 be read\n",
+                self.name()
+            );
+            return;
+        }
+        let st = self.init_state();
         ksync::lock!(let guard = self.lock_lock());
 
         let gr0_base = self.gr0_base().raw();
         let gr1_base = self.gr1_base().raw();
-        let st = self.init_state();
 
         dprintf!(ALWAYS, "Dumping configuration for {}\n", self.name());
         // (`SMMU_IDR7`: the revision of the implementation, not the version of the architecture.)

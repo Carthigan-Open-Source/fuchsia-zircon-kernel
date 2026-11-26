@@ -39,7 +39,7 @@ use crate::arm_smmu::common::{
 #[cfg(ktest)]
 use crate::arm_smmu::common::{DRIVER_TEST_OOPS_BANNER, PAGE_SIZE_USIZE};
 use crate::arm_smmu::v2::context_bank::ContextBank;
-use crate::arm_smmu::v2::reg_shadow::{RegShadow, SPACE_CB0, SPACE_GR0, SPACE_GR1};
+use crate::arm_smmu::v2::reg_shadow::{GlobalReg, RegShadow, SPACE_CB0, SPACE_GR0, SPACE_GR1};
 use crate::arm_smmu::v2::registers::SmmuMmio;
 use crate::arm_smmu::v2::registers::gr0::{
     ClientPd, Cr0, Cr2, ExidEnable, Gfar, Gfsr, Gfsynr0, Gfsynr1, Idr0, Idr1, Idr2, Idr7, S2cr,
@@ -171,6 +171,10 @@ pub(super) enum ReenableReason {
     /// `deliver_context_fault` observed `FSR == 0` (excluding `FORMAT`) after masking the line at
     /// hard IRQ time.
     NoFaultRecorded,
+    /// `deliver_context_fault` observed `FSR == 0` during `drain_context_faults` in
+    /// `prepare_power_off`: restore `SCTLR.CFIE` and `vec.enabled` for `reinit_after_power_on`
+    /// without unmasking a line that `prepare_power_off` is about to mask.
+    NoFaultRecordedDuringDrain,
     /// `SmmuV2Bti::release_quarantine` transitioned the BTI out of `Fault` mode and wants prior
     /// latched `FSR` bits discarded before re-arming `SCTLR.CFIE` and the interrupt line.
     QuarantineReleased,
@@ -255,11 +259,17 @@ pub(crate) struct IrqCookie {
     ndx: u32,
 }
 
+/// `SMMU_sCR0.GFIE` and `SMMU_sCR0.GCFGFIE`: the global fault interrupt enables.
+const CR0_FAULT_INTERRUPT_ENABLES: u32 = (1 << 2) | (1 << 5);
+
 /// Global fault interrupt vector state.
 #[derive(Default)]
 pub(crate) struct GlobalIrqVector {
     pub(crate) irq_def: IrqDef,
     pub(crate) registered: bool,
+    // The handler has masked the line while the hardware was in use (it does so every time it
+    // runs, and nothing unmasks the line). Kept so that a power cycle does not undo that.
+    pub(crate) masked_by_fault: bool,
 }
 
 // What a context bank recorded of a fault.
@@ -270,10 +280,25 @@ pub(super) struct ContextFault {
     cbfrsynra: Cbfrsynra,
 }
 
+/// Whether the hardware has power, as far as the driver has been told.
+///
+/// While the state is not `On`, nothing in the driver touches a register. That is not left to
+/// each path to remember: every register access goes through the register shadow
+/// (`reg_shadow`), which answers it from memory instead. BTIs keep working; what they do is put
+/// into the hardware by `reinit_after_power_on`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PowerState {
+    /// Off, or about to be.
+    Off,
+    /// Powered and programmed.
+    On,
+}
+
 /// Context bank fault interrupt vector state.
 #[derive(Default)]
 pub(crate) struct ContextIrqVector {
     pub(crate) irq_def: IrqDef,
+    // The line is wanted unmasked. It is unmasked whenever this is set and `irq_live` is.
     pub(crate) enabled: bool,
     pub(crate) registered: bool,
     pub(crate) in_flight: bool,
@@ -336,6 +361,16 @@ pub struct SmmuV2 {
     global_irq_cookies: core::cell::UnsafeCell<Array<IrqCookie>>,
     context_irq_cookies: core::cell::UnsafeCell<Array<IrqCookie>>,
 
+    // Serializes `prepare_power_off` and `reinit_after_power_on`. Taken before every other lock
+    // of this SMMU, and by nothing a BTI's holder can call.
+    #[mutex]
+    pub(crate) power_lock: KMutex<SmmuRawMutex>,
+    #[guarded_by(power_lock)]
+    pub(crate) power_state: PowerState,
+    // Whether a request to re-initialize an instance which is on has been remarked on.
+    #[guarded_by(power_lock)]
+    pub(crate) reinit_while_on_logged: bool,
+
     #[mutex]
     pub(crate) lock: KMutex<SmmuRawMutex>,
     /// Set while user mode holds this SMMU, given to it by `zx_iommu_create` (`fetch`); a second
@@ -361,7 +396,8 @@ pub struct SmmuV2 {
     pub(crate) available_cbs: Bitmask128,
 
     /// Serializes context-bank fault processing (`process_context_faults_bounded`), ordered
-    /// `SmmuV2::lock -> fault_lock -> SmmuV2Bti::pmt_lock -> SmmuV2Bti::lock -> irq_lock`.
+    /// `SmmuV2InstanceLock -> power_lock -> SmmuV2::lock -> fault_lock -> SmmuV2Bti::pmt_lock ->
+    /// SmmuV2Bti::lock -> irq_lock`.
     #[mutex]
     pub(crate) fault_lock: KMutex<SmmuRawMutex>,
     /// Next context bank index to inspect first on a bounded `fault_worker` DPC turn so high-index
@@ -375,6 +411,13 @@ pub struct SmmuV2 {
     pub(crate) global_irqs: Array<GlobalIrqVector>,
     #[guarded_by(irq_lock)]
     pub(crate) context_irqs: Array<ContextIrqVector>,
+    // The hardware has power and is programmed, as far as its interrupts go: a fault interrupt
+    // means that there is fault status to read. Clear from the end of `prepare_power_off` to
+    // the end of `reinit_after_power_on`, with every line masked. The register shadow's flag
+    // for the global registers changes with it, under this lock, so that an interrupt handler
+    // which has found this set may use those registers for as long as it holds the lock.
+    #[guarded_by(irq_lock)]
+    pub(crate) irq_live: bool,
 
     /// Signaled by `process_context_faults_bounded` after clearing `in_flight` on a bank whose
     /// `in_flight_waiter` flag was set by `shutdown_context_bank_irq`. At most one waiter exists at
@@ -385,6 +428,9 @@ pub struct SmmuV2 {
     /// Whether a context fault interrupt with no fault recorded in `FSR` has already been logged
     /// on this SMMU instance.
     context_irq_without_fault_logged: AtomicBool,
+    /// Whether a global fault interrupt with no fault recorded in `GFSR` has already been logged
+    /// on this SMMU instance.
+    global_irq_without_fault_logged: AtomicBool,
 
     /// Runs `fault_worker_thunk` in thread context (via a general DPC in the kernel) when a
     /// context fault interrupt handler asks. Handling a fault can mean rewriting a context bank's
@@ -790,6 +836,9 @@ impl SmmuV2 {
             phys_reg_base,
             init_state: core::cell::UnsafeCell::new(init_state),
             shadow: core::cell::UnsafeCell::new(None),
+            power_lock <- KMutex::init(),
+            power_state: KCell::new(PowerState::On),
+            reinit_while_on_logged: KCell::new(false),
             global_irq_cookies: core::cell::UnsafeCell::new(Array::new()),
             context_irq_cookies: core::cell::UnsafeCell::new(Array::new()),
             lock <- KMutex::init(),
@@ -802,8 +851,10 @@ impl SmmuV2 {
             irq_lock <- KMutex::init(),
             global_irqs: KCell::new(Array::new()),
             context_irqs: KCell::new(Array::new()),
+            irq_live: KCell::new(true),
             in_flight_event <- SmmuWaitEvent::init(),
             context_irq_without_fault_logged: AtomicBool::new(false),
+            global_irq_without_fault_logged: AtomicBool::new(false),
             fault_worker <- SmmuWorker::init(),
         })
         .map_err(|_| Status::NO_MEMORY)
@@ -901,6 +952,54 @@ impl SmmuV2 {
         };
         let instance = Self::allocate_empty(phys_reg_base, init_state)?;
         free_raw_regs.cancel();
+
+        // Seed ID registers into `fake_regs` so `reinit_after_power_on` sees consistent hardware
+        // IDs, and install/hook `RegShadow` for non-`Disabled` modes before initial lockdown.
+        gr0_base.write32(
+            regio::Offset::<u32, regio::RwUnsafe>::new(Idr0::OFFSET as usize),
+            idr0.reg_value(),
+        );
+        gr0_base.write32(
+            regio::Offset::<u32, regio::RwUnsafe>::new(Idr1::OFFSET as usize),
+            idr1.reg_value(),
+        );
+        gr0_base.write32(
+            regio::Offset::<u32, regio::RwUnsafe>::new(Idr2::OFFSET as usize),
+            idr2.reg_value(),
+        );
+        gr0_base.write32(
+            regio::Offset::<u32, regio::RwUnsafe>::new(Idr7::OFFSET as usize),
+            idr7.reg_value(),
+        );
+
+        let (gr0_base, gr1_base) = if op_mode != ArmSmmuMode::Disabled {
+            let shadow = RegShadow::new_boxed()?;
+            shadow.set_limits(Self::TEST_NUM_SMRGS, Self::TEST_NUM_CBS);
+            // SAFETY: `instance` has not been published yet; storing `shadow` in
+            // `instance.shadow` first keeps the `Box<RegShadow>` at a stable address for the
+            // lifetime of `instance` with no `&mut RegShadow`, and `shadow` drops last.
+            let (hooked_gr0, hooked_gr1, hooked_cb0) = unsafe {
+                *instance.shadow.get() = Some(shadow);
+                let shadow = (*instance.shadow.get()).as_deref().unwrap();
+                let h_gr0 = shadow.hooked(gr0_base, SPACE_GR0);
+                let h_gr1 = shadow.hooked(gr1_base, SPACE_GR1);
+                let h_cb0 = shadow.hooked(cb0_base, SPACE_CB0);
+                let st = &mut *instance.init_state.get();
+                st.gr0_base = h_gr0;
+                st.gr1_base = h_gr1;
+                st.cb0_base = h_cb0;
+                (h_gr0, h_gr1, h_cb0)
+            };
+            let _ = hooked_cb0;
+            // Seed `sCR0` through the hooked handle so both `fake_regs` and `RegShadow` record
+            // the active boot configuration (`USFCFG = 1`, `CLIENTPD = Enabled`).
+            Cr0::from_value(0).set_usfcfg(1).set_clientpd(ClientPd::Enabled).write_to(&hooked_gr0);
+            (hooked_gr0, hooked_gr1)
+        } else {
+            (gr0_base, gr1_base)
+        };
+        let _ = gr0_base;
+
         {
             ksync::lock!(let mut guard = instance.lock_lock());
             guard.as_mut().available_smrgs_mut().set_lowest_n_bits(Self::TEST_NUM_SMRGS);
@@ -1284,9 +1383,10 @@ impl SmmuV2 {
             // What is ours. Stream match register groups and context banks beyond the counts
             // the boot data gives us (`num_smr_override`, `num_context_banks_override`) belong
             // to whoever limited them: a hypervisor, or Secure firmware. We never read or write
-            // their registers (the console's register dump apart, which prints every stream
-            // match register the hardware has, as it always did), and do not know what they
-            // hold.
+            // their registers, at boot or after a power cycle (the console's register dump
+            // apart, which prints every stream match register the hardware has, as it always
+            // did), and do not know what they hold. See `reinit_after_power_on` for what that
+            // asks of their owner.
             shadow.set_limits(num_smrgs, total_os_cbs);
             // SAFETY: `self` has not been published yet and we hold `self.lock`. Storing `shadow`
             // in `self.shadow` first ensures the `Box<RegShadow>` is never moved after deriving
@@ -1429,6 +1529,11 @@ impl SmmuV2 {
         // reserving some of them because they were flagged as "Early init" contexts.
         guard.as_mut().available_smrgs_mut().set_lowest_n_bits(self.num_smrgs());
         guard.as_mut().available_cbs_mut().set_lowest_n_bits(self.num_cbs());
+
+        {
+            ksync::lock!(let mut irq_guard = self.lock_irq_lock());
+            *irq_guard.as_mut().irq_live_mut() = true;
+        }
 
         // If our mode is "disabled", don't go any further. We don't want to actually
         // claim any hardware, or change any of the existing HW configuration.
@@ -1661,7 +1766,11 @@ impl SmmuV2 {
         })?;
 
         for (i, item) in src.iter().enumerate() {
-            arr[i] = GlobalIrqVector { irq_def: IrqDef::from_zbi(*item), registered: false };
+            arr[i] = GlobalIrqVector {
+                irq_def: IrqDef::from_zbi(*item),
+                registered: false,
+                masked_by_fault: false,
+            };
             cookies[i] = IrqCookie { smmu: self as *const SmmuV2, ndx: i as u32 };
         }
 
@@ -1898,7 +2007,15 @@ impl SmmuV2 {
     }
 
     fn handle_global_irq(&self, ndx: u32) {
-        {
+        // The register accesses are made with `irq_lock` held, having found `irq_live` set
+        // under it: a power transition takes this lock to stop us, so the hardware cannot be
+        // on its way out from under them. The logging comes after the lock is released.
+        let gr0_base = self.gr0_base();
+        let Some((gfsr, gfar, gfsynr0, gfsynr1)) = ({
+            ksync::lock!(let mut irq_guard = self.lock_irq_lock());
+            debug_assert!((ndx as usize) < irq_guard.global_irqs().len());
+            let live = *irq_guard.irq_live();
+            let vec = &mut irq_guard.as_mut().global_irqs_mut()[ndx as usize];
             // Mask the top level interrupt to prevent an unknown device from spamming
             // the global IRQ handler with interrupts.
             //
@@ -1913,19 +2030,49 @@ impl SmmuV2 {
             // 2) If we receive a global config interrupt, consider panicking. There is
             //    no good reason we should ever have a bad configuration, and we should
             //    consider this to be a bug.
-            ksync::lock!(let irq_guard = self.lock_irq_lock());
-            debug_assert!((ndx as usize) < irq_guard.global_irqs().len());
-            let _ = SmmuEnv::mask_interrupt(irq_guard.global_irqs()[ndx as usize].irq_def.num);
-        }
+            let _ = SmmuEnv::mask_interrupt(vec.irq_def.num);
+            if !live {
+                // The hardware is not in use, so this is no fault of ours and there is no
+                // status to read. Our lines are masked for as long, and this one is again now,
+                // whoever unmasked it: `reinit_after_power_on` unmasks it when there is
+                // something behind it.
+                return;
+            }
+            vec.masked_by_fault = true;
 
-        // Start by reading the global fault status register to see what caused the
-        // interrupt. A value of zero means that we have processed everything and
-        // are finished.
-        let gr0_base = self.gr0_base();
-        let gfsr = Gfsr::read_from(&gr0_base);
-        if gfsr.reg_value() == 0 {
+            // Start by reading the global fault status register to see what caused the
+            // interrupt. A value of zero means that nothing is recorded; leave `masked_by_fault`
+            // set so a stuck global line cannot storm, and log once outside `irq_lock`.
+            let gfsr = Gfsr::read_from(&gr0_base);
+            if gfsr.reg_value() == 0 {
+                None
+            } else {
+                let gfar = Gfar::read_from(&gr0_base);
+                let gfsynr0 = Gfsynr0::read_from(&gr0_base);
+                let gfsynr1 = Gfsynr1::read_from(&gr0_base);
+
+                // Zero all of the fault-detail registers, then ack the fault(s) in the status
+                // register (GFSR) by writing back the defined W1C bits we read at the start of
+                // processing (`Gfsr::CLEAR_ALL` leaves reserved UNK/SBZP bits zero; section
+                // 9.6.15).
+                Gfar::from_value(0).write_to(&gr0_base);
+                Gfsynr0::from_value(0).write_to(&gr0_base);
+                Gfsynr1::from_value(0).write_to(&gr0_base);
+                Gfsr::from_value(gfsr.reg_value() & Gfsr::CLEAR_ALL).write_to(&gr0_base);
+                Some((gfsr, gfar, gfsynr0, gfsynr1))
+            }
+        }) else {
+            if !self.global_irq_without_fault_logged.swap(true, Ordering::Relaxed) {
+                dprintf!(
+                    INFO,
+                    "{} : global IRQ (index {}) with no fault recorded in GFSR; leaving line \
+                     masked. (Logged once.)\n",
+                    self.name(),
+                    ndx
+                );
+            }
             return;
-        }
+        };
 
         // If the MULTI bit is set, it means that there was at least one more fault
         // which occurred before we were able to service the first fault. When this
@@ -1953,10 +2100,6 @@ impl SmmuV2 {
             "Unsupported upstream transaction", // bit 8, UUT
         ];
 
-        let gfar = Gfar::read_from(&gr0_base);
-        let gfsynr0 = Gfsynr0::read_from(&gr0_base);
-        let gfsynr1 = Gfsynr1::read_from(&gr0_base);
-
         let fault_ndx = gfsr.reg_value().trailing_zeros() as usize;
         let fault_name = FAULT_NAMES.get(fault_ndx).copied().unwrap_or("Unknown");
         dprintf!(
@@ -1979,14 +2122,6 @@ impl SmmuV2 {
             if gfsynr0.ats() != 0 { "address translation " } else { "" },
             gfsynr0.reg_value()
         );
-
-        // Zero all of the fault-detail registers, then ack the fault(s) in the status
-        // register (GFSR) by writing back the defined W1C bits we read at the start of
-        // processing (`Gfsr::CLEAR_ALL` leaves reserved UNK/SBZP bits zero; section 9.6.15).
-        Gfar::from_value(0).write_to(&gr0_base);
-        Gfsynr0::from_value(0).write_to(&gr0_base);
-        Gfsynr1::from_value(0).write_to(&gr0_base);
-        Gfsr::from_value(gfsr.reg_value() & Gfsr::CLEAR_ALL).write_to(&gr0_base);
     }
 
     /// Handles a hard context fault interrupt for context bank `cb_ndx`.
@@ -1999,8 +2134,15 @@ impl SmmuV2 {
         {
             ksync::lock!(let mut irq_guard = self.lock_irq_lock());
             debug_assert!((cb_ndx as usize) < irq_guard.context_irqs().len());
+            let live = *irq_guard.irq_live();
             let vec = &mut irq_guard.as_mut().context_irqs_mut()[cb_ndx as usize];
             let _ = SmmuEnv::mask_interrupt(vec.irq_def.num);
+            if !live {
+                // As for the global fault interrupt: not a fault, and masked again. The line
+                // is unmasked by `reinit_after_power_on` if it is wanted (`vec.enabled`, which
+                // this leaves alone).
+                return;
+            }
             vec.pending = true;
             if vec.bti.is_some() {
                 // From here until the worker is done with it, a BTI being shut down waits
@@ -2018,10 +2160,14 @@ impl SmmuV2 {
     /// from `fault_scan_cursor` so a single DPC turn stays bounded and high-index banks cannot be
     /// starved by repeated bursts on low-index banks, returning `true` if any bank remains pending
     /// afterwards so `fault_worker_thunk` reschedules `fault_worker`. When `max_deliveries` is
-    /// `None`, drains until no bank is pending.
+    /// `None` (`drain_context_faults` during `prepare_power_off`), `prepare_power_off` has already
+    /// masked all IRQ lines and cleared `irq_live` under `irq_lock`, so no new vector can become
+    /// pending and every pending vector is drained in a single deterministic pass without
+    /// unmasking any line.
     fn process_context_faults_bounded(&self, max_deliveries: Option<usize>) -> bool {
         ksync::lock!(let mut fault_guard = self.lock_fault_lock());
-        let mut start_cursor = *fault_guard.fault_scan_cursor();
+        let for_power_off = max_deliveries.is_none();
+        let start_cursor = if for_power_off { 0 } else { *fault_guard.fault_scan_cursor() };
         let mut scanned = 0usize;
         let mut deliveries = 0usize;
         let mut prev_idx: Option<usize> = None;
@@ -2084,11 +2230,6 @@ impl SmmuV2 {
 
             let Some((idx, irq_num, target)) = found else {
                 *fault_guard.as_mut().fault_scan_cursor_mut() = new_cursor;
-                if more_pending && max_deliveries.is_none() {
-                    start_cursor = 0;
-                    scanned = 0;
-                    continue;
-                }
                 return more_pending;
             };
 
@@ -2096,7 +2237,7 @@ impl SmmuV2 {
             let cb_ndx = idx as u32;
 
             if let Some(bti) = target {
-                self.deliver_context_fault(cb_ndx, &bti);
+                self.deliver_context_fault(cb_ndx, &bti, for_power_off);
                 // Give up our reference while `in_flight` is still set (until the next loop turn's
                 // `irq_lock` acquisition). A BTI being shut down waits for `in_flight` to clear,
                 // holding references of its own until it has, so this cannot be the last one.
@@ -2140,10 +2281,17 @@ impl SmmuV2 {
         DRIVER_OOPS_BANNER
     }
 
+    /// Drains pending context-bank fault interrupts in a single pass under `fault_lock` before
+    /// power-off, without unmasking lines that `prepare_power_off` is about to mask.
+    fn drain_context_faults(&self) {
+        let _ = self.process_context_faults_bounded(None);
+    }
+
     /// Delivers a context fault interrupt of bank `cb_ndx` to `bti`, releasing `bti.lock` before
-    /// formatting and printing the fault report under `FaultBufferLock`.
-    fn deliver_context_fault(&self, cb_ndx: u32, bti: &RefPtr<SmmuV2Bti>) {
-        let taken = {
+    /// formatting and printing the fault report under `FaultBufferLock` and emitting the BTI
+    /// fault-mode log lines.
+    fn deliver_context_fault(&self, cb_ndx: u32, bti: &RefPtr<SmmuV2Bti>, for_power_off: bool) {
+        let (name_buf, fault, mode_log) = {
             ksync::lock!(let mut bti_guard = bti.lock_lock());
             // The bank's registers belong to `bti` only while it still owns `cb_ndx`. If `bti` has
             // been shut down since the interrupt fired, the bank is back in the pool (or reassigned)
@@ -2153,12 +2301,18 @@ impl SmmuV2 {
             }
 
             // Is there a fault? An interrupt with nothing recorded in `FSR` (excluding `FORMAT`) is
-            // spurious or was already cleared when quarantine was released: leave `bti` in its
-            // current mode and re-arm the interrupt line if appropriate.
+            // spurious, or one whose fault has already been dealt with since it was taken (by
+            // quarantine release, or by `prepare_power_off` via `SmmuV2Bti::power_stop_bank`, after
+            // which this read is answered with zero): leave `bti` in its current mode and re-arm
+            // the interrupt line if appropriate.
             let mut fsr_check = Fsr::read_from(&self.get_cb_base(cb_ndx));
             fsr_check.set_format(0);
             if fsr_check.reg_value() == 0 {
-                if !self.context_irq_without_fault_logged.swap(true, Ordering::Relaxed) {
+                // Log once per SMMU only while the bank is live in hardware (`prepare_power_off`
+                // reading zero from a stopped bank is expected).
+                if self.shadow().is_none_or(|shadow| shadow.bank_live(cb_ndx))
+                    && !self.context_irq_without_fault_logged.swap(true, Ordering::Relaxed)
+                {
                     dprintf!(
                         INFO,
                         "{} : context IRQ for context bank {} with no fault recorded; ignored. \
@@ -2168,30 +2322,38 @@ impl SmmuV2 {
                     );
                 }
                 // Whatever the bank records from here on is kept: if the device faulted after our
-                // `FSR` read above, unmasking the line delivers that fault immediately.
+                // `FSR` read above, unmasking the line (when `irq_live` is set and not draining for
+                // power-off) delivers that fault immediately.
                 self.reenable_context_bank_irq_locked(
                     bti,
                     &bti_guard,
-                    ReenableReason::NoFaultRecorded,
+                    if for_power_off {
+                        ReenableReason::NoFaultRecordedDuringDrain
+                    } else {
+                        ReenableReason::NoFaultRecorded
+                    },
                 );
                 return;
             }
 
             // Take the fault syndrome and immediately place `bti` into `Fault` mode under
             // `bti.lock` so rogue DMA is stopped before spending time formatting/printing the
-            // diagnostic report, and drop `bti.lock` before acquiring `FaultBufferLock`.
+            // diagnostic report, then drop `bti.lock` before acquiring `FaultBufferLock` or
+            // emitting console output.
             {
                 ksync::lock!(let mut irq_guard = self.lock_irq_lock());
                 irq_guard.as_mut().context_irqs_mut()[cb_ndx as usize].consecutive_no_fault = 0;
             }
             let name_buf = *bti_guard.name();
             let fault = self.take_context_fault(cb_ndx);
-            bti.handle_fault_locked(&mut bti_guard);
-            (name_buf, fault)
+            let mode_log = bti.enter_fault_mode_locked(&mut bti_guard);
+            (name_buf, fault, mode_log)
         };
 
-        let (name_buf, fault) = taken;
         self.report_context_fault(cb_ndx, &fault, Some(SmmuV2Bti::name_display(&name_buf)));
+        if let Some(ref log) = mode_log {
+            SmmuV2Bti::log_fault_mode(self.name(), log);
+        }
     }
 
     /// Reads context bank `cb_ndx`'s fault status and syndrome, disables its fault interrupt at
@@ -2305,6 +2467,26 @@ impl SmmuV2 {
         }
     }
 
+    /// Power transition, for `SmmuV2Bti::power_stop_bank`, which holds the BTI's lock: if
+    /// context bank `cb_ndx` has recorded a fault, captures and acknowledges it without logging
+    /// (so the caller can defer `report_context_fault` until after `bti.lock` drops) and returns
+    /// `Some(fault)`.
+    pub(super) fn power_take_context_fault(&self, cb_ndx: u32) -> Option<ContextFault> {
+        let mut fsr_check = Fsr::read_from(&self.get_cb_base(cb_ndx));
+        fsr_check.set_format(0);
+        if fsr_check.reg_value() == 0 {
+            return None;
+        }
+        {
+            ksync::lock!(let mut irq_guard = self.lock_irq_lock());
+            if let Some(vec) = irq_guard.as_mut().context_irqs_mut().get_mut(cb_ndx as usize) {
+                vec.enabled = false;
+                vec.consecutive_no_fault = 0;
+            }
+        }
+        Some(self.take_context_fault(cb_ndx))
+    }
+
     pub(super) fn lockdown(
         &self,
         guard: &SmmuV2LockGuard<'_>,
@@ -2385,17 +2567,401 @@ impl SmmuV2 {
         SmmuEnv::device_memory_barrier();
     }
 
-    fn invalidate_all_tlb_entries(&self) {
+    /// Prepares this instance for losing power: makes the hardware fault every transaction,
+    /// finishes what it has in progress, and stops the driver from using its registers. On
+    /// return the instance may be powered off.
+    ///
+    /// For power control to work as intended, **every cooperating driver must really have
+    /// stopped its device's DMA before this is called**, and must not start it again until
+    /// `reinit_after_power_on` has returned; devices on handoff streams included. From here
+    /// until then every transaction of every stream this driver controls faults, and a device
+    /// which is still doing DMA has its transactions fail. That is a failure of whoever was to
+    /// stop it. It relaxes nothing about what is defended against: a hostile or buggy driver
+    /// may make its device issue transactions at any moment, and none of it gets through. Such
+    /// a driver is just not owed working DMA meanwhile.
+    ///
+    /// Everything a BTI's holder can do keeps working afterwards, on the register shadow
+    /// alone. The hardware is given the result by `reinit_after_power_on`. Calling this again
+    /// before then does nothing, and touches no register: the power may be gone.
+    ///
+    /// See `reinit_after_power_on` for what the platform must guarantee around the two calls.
+    /// Must be called from thread context with no lock held.
+    ///
+    /// **Not run on hardware, nor under an emulator** (there is none of an SMMUv2 to run it
+    /// under): covered by in-kernel unit tests over fake registers (and host model tests).
+    pub fn prepare_power_off(&self) -> Result<(), Status> {
+        ksync::lock!(let mut power_guard = self.lock_power_lock());
+        if *power_guard.power_state() != PowerState::On {
+            return Ok(());
+        }
+        let Some(shadow) = self.shadow() else {
+            // Disabled mode: we never programmed it. All there is to do is to stop looking.
+            *power_guard.as_mut().power_state_mut() = PowerState::Off;
+            return Ok(());
+        };
+        // No BTI is created or shut down while this runs.
+        ksync::lock!(let guard = self.lock_lock());
         let gr0_base = self.gr0_base();
+        let gr1_base = self.gr1_base();
+
+        // Fill any unshadowed global registers under `SmmuV2::lock`; each BTI's SMRGs and context
+        // bank are filled under `bti.lock` below so `RegShadow`'s single-owner lock invariant is
+        // preserved.
+        shadow.fill_global(&gr0_base);
+
+        // First, make every transaction of a stream we control fault. An SMMUv2 has no one
+        // register for that. What does it is there being no valid stream match register:
+        // `SMMU_sCR0.USFCFG` has been set since `init`, so a transaction which matches nothing
+        // faults. From here on a BTI's stream match register code changes the shadow only, so
+        // nothing it does (a quarantine released, say) can make a stream match again. The
+        // shadow keeps the registers as they were, for `reinit_after_power_on` to put back.
+        // This goes for handoff streams too.
+        for bti in guard.bti_list().iter() {
+            bti.power_stop_streams(shadow, &gr0_base);
+        }
+        for ndx in 0..self.num_smrgs() {
+            if guard.available_smrgs().test_bit(ndx) {
+                // Nobody's, and invalid since `init`. Whoever takes it takes `lock` first,
+                // which we hold.
+                shadow.fill_smrg(&gr0_base, ndx);
+                shadow.set_smrg_live(ndx, false);
+            }
+        }
+        SmmuEnv::device_memory_barrier();
+
+        // Mask all registered interrupts, clear the global fault interrupt enables, and clear
+        // `irq_live` under `irq_lock` before draining pending context faults so no new interrupt
+        // can mark a bank pending while `drain_context_faults` and `power_stop_bank` run.
+        // `global_live` and unowned `bank_live` stay set until after `invalidate_all_tlb_entries`
+        // and `power_disable_adopted_bank` complete below.
+        {
+            ksync::lock!(let mut irq_guard = self.lock_irq_lock());
+            for vec in irq_guard.global_irqs().iter().filter(|v| v.registered) {
+                let _ = SmmuEnv::mask_interrupt(vec.irq_def.num);
+            }
+            for vec in irq_guard.context_irqs().iter().filter(|v| v.registered) {
+                let _ = SmmuEnv::mask_interrupt(vec.irq_def.num);
+            }
+            shadow.hw_replay_global(&gr0_base, GlobalReg::Cr0, CR0_FAULT_INTERRUPT_ENABLES);
+            SmmuEnv::device_memory_barrier();
+            *irq_guard.as_mut().irq_live_mut() = false;
+        }
+
+        // A context fault raised before the streams were stopped leads to state which must
+        // not be lost with the power (a BTI in fault mode), so drain whatever the interrupt
+        // handler has already passed on under `fault_lock`, as the fault worker would. Because
+        // IRQs are already masked and `irq_live` is clear, this completes in a single
+        // deterministic pass. The context banks are still live for this: `drain_context_faults`
+        // reads their fault status.
+        self.drain_context_faults();
+
+        // Now the context banks, each under its BTI's lock: the lock the BTI's own register
+        // code holds, so this waits out whatever the BTI has in progress, a TLB invalidation
+        // and its sync included. Any unshadowed bank registers are filled and any latched fault
+        // not yet seen by the interrupt handler is captured here. Then walks and fault interrupts
+        // are stopped (`hw_stop_bank_walks`), the TLB is emptied of the bank's entries
+        // (`tlb_invalidate_by_asid`), the bank is disabled (`hw_disable_bank`, deferred to
+        // `power_disable_adopted_bank` for `Adopted` BTIs until after global `TLBIALLNSNH`), and
+        // `set_bank_live(ndx, false)` stops the BTI's register code from reaching the hardware.
+        //
+        // The rule is that **a context bank is enabled in the hardware only while its BTI's
+        // register code is live.** From here on the BTI changes its translation tables, and
+        // frees their pages, with its TLB invalidations dropped. No stream can reach the bank,
+        // but an enabled bank is one whose table the hardware may walk whenever it likes; a
+        // disabled one it does not read through at all.
+        for bti in guard.bti_list().iter() {
+            bti.power_stop_bank(self, shadow);
+        }
+        for ndx in 0..shadow.num_cbs() {
+            if ndx >= self.num_cbs() || guard.available_cbs().test_bit(ndx) {
+                shadow.fill_bank(&gr1_base, &self.any_cb_base(ndx), ndx);
+            }
+        }
+
+        // Every TLB invalidation has completed, as must be before power-down (section 9.3):
+        // each BTI's own completed under its lock above, and nothing can start one now.
+        self.invalidate_all_tlb_entries();
+        for bti in guard.bti_list().iter() {
+            bti.power_disable_adopted_bank(self);
+        }
+        SmmuEnv::device_memory_barrier();
+
+        // From here on, nothing of ours touches a register. The global registers and the context
+        // banks no BTI holds are used under `lock`, which we hold, or under `irq_lock`.
+        {
+            ksync::lock!(let _irq_guard = self.lock_irq_lock());
+            shadow.set_global_live(false);
+            for ndx in 0..shadow.num_cbs() {
+                if ndx >= self.num_cbs() || guard.available_cbs().test_bit(ndx) {
+                    shadow.set_bank_live(ndx, false);
+                }
+            }
+        }
+
+        *power_guard.as_mut().power_state_mut() = PowerState::Off;
+        dprintf!(INFO, "{} : prepared for power-off\n", self.name());
+        Ok(())
+    }
+
+    /// Brings this instance, which has just been given power, from whatever state its hardware
+    /// is in to the state the driver holds for it: every register which holds state is written
+    /// from the register shadow.
+    ///
+    /// The hardware is not assumed to have lost its state, nor to have kept it, and no register
+    /// is read to find out which. So this is also what undoes a `prepare_power_off` after which
+    /// the power was not removed.
+    ///
+    /// # What the platform and the hardware design must guarantee
+    ///
+    /// **An SMMUv2 comes out of reset letting every transaction through, untranslated.**
+    /// `SMMU_sCR0.CLIENTPD` resets to 1 (IHI 0062D.c table 9-2), and that is not an option of
+    /// the implementation, as the equivalent is for SMMUv3. Nothing in the kernel can change
+    /// it before this function runs, and this function cannot close it in its first write
+    /// either: the stream match registers and the context banks reset to UNKNOWN values, the
+    /// TLB to an UNPREDICTABLE state, and all of them have to be made harmless before
+    /// `CLIENTPD` is cleared (section 2.5.2, and the description of `SMMU_sCR0`). That takes a
+    /// write for every stream match register and a TLB invalidation.
+    ///
+    /// So, for every device behind an SMMUv2 which can lose power:
+    ///
+    /// - From before the SMMU loses power until this function has returned, the device must
+    ///   be unable to issue transactions: without power itself (in the SMMU's power domain, or
+    ///   one which is only on while the SMMU's is), or held in reset.
+    /// - Its driver must be kept from making it do so for as long: a driver is not to be given
+    ///   control of the device before this has returned.
+    /// - What a transaction does when it arrives at an SMMU without power is UNPREDICTABLE,
+    ///   and must be made impossible by the same means.
+    ///
+    /// With those in place, the length and order of what follows do not weigh on protection
+    /// against a hostile or buggy driver: there is nothing for it to drive.
+    ///
+    /// Drivers which cooperate must, for their part, not have started their devices' DMA
+    /// again before this returns (see `prepare_power_off`): until the last BTI has been
+    /// written back, a transaction of a stream which has not been faults.
+    ///
+    /// Where the SMMU has a Secure side, Secure firmware must have restored it before this is
+    /// called: how many stream match registers and context banks Non-secure software is given
+    /// is Secure configuration, and is lost with the power like everything else. The check
+    /// below that the ID registers read as they did at boot is the only sign of it this driver
+    /// can see.
+    ///
+    /// The same goes for whatever decides which IMPLEMENTATION DEFINED registers Non-secure
+    /// software may write. On an Arm MMU-500, a context bank's `ACTLR` can be written only
+    /// while `SMMU_sACR.CACHE_LOCK` (bit 26) is clear. This function writes `SMMU_sACR` from
+    /// the shadow before it writes any bank, which is all that Non-secure software can do
+    /// about it; Linux's driver for the MMU-500 notes of the same write that it "may not be
+    /// enough" and that the bit may have to be cleared by firmware. If the `ACTLR` writes do
+    /// not take, a line is logged for each bank, and the bank runs with what its `ACTLR` reset
+    /// to.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BAD_STATE` if the instance is not off as far as the driver knows. Must be
+    /// called from thread context with no lock held.
+    ///
+    /// **Not run on hardware, nor under an emulator** (there is none of an SMMUv2 to run it
+    /// under): covered by in-kernel unit tests over fake registers (and host model tests). In
+    /// particular, whether hardware needs more than the architecture's TLB invalidation after a
+    /// reset (section 2.5.2 allows an implementation to require a routine of its own), and whether
+    /// IMPLEMENTATION DEFINED registers other than `SMMU_sACR` and `ACTLR` need restoring, is
+    /// not known for any hardware.
+    pub fn reinit_after_power_on(&self) -> Result<(), Status> {
+        ksync::lock!(let mut power_guard = self.lock_power_lock());
+        if *power_guard.power_state() == PowerState::On {
+            // If the power really was cut without `prepare_power_off`, whatever was in
+            // progress was not completed first, and the caller has a bug worth hearing of.
+            // Once: a caller which has it wrong has it wrong every time.
+            if !*power_guard.reinit_while_on_logged() {
+                *power_guard.as_mut().reinit_while_on_logged_mut() = true;
+                dprintf!(
+                    INFO,
+                    "{} : WARNING - asked to re-initialize, but it was never prepared for \
+                     power-off.\n",
+                    self.name()
+                );
+            }
+            return Err(Status::BAD_STATE);
+        }
+        ksync::lock!(let guard = self.lock_lock());
+        let st = self.init_state();
+        let gr0_base = self.gr0_base();
+        let gr0_raw = gr0_base.raw();
+
+        let Some(shadow) = self.shadow() else {
+            // Disabled mode: we do not program it, and hold nothing which was built from what
+            // it is. So there is nothing here to check it against, and no state it could be
+            // in which is ours to object to.
+            *power_guard.as_mut().power_state_mut() = PowerState::On;
+            return Ok(());
+        };
+
+        // Is this the hardware we knew, and is it ready? Reads only: nothing is written to
+        // hardware which is not what we think it is.
+        let now = [
+            Idr0::read_from(&gr0_raw).reg_value(),
+            Idr1::read_from(&gr0_raw).reg_value(),
+            Idr2::read_from(&gr0_raw).reg_value(),
+            Idr7::read_from(&gr0_raw).reg_value(),
+        ];
+        let cached =
+            [st.idr0.reg_value(), st.idr1.reg_value(), st.idr2.reg_value(), st.idr7.reg_value()];
+        if now != cached {
+            // The ID registers describe fixed silicon, and what Secure firmware has given
+            // Non-secure software of it. On working hardware they read the same after every
+            // power cycle. A difference means that the registers were read before the
+            // instance's power, clock or reset had settled; or that Secure firmware has not
+            // restored its side; or that a different power domain was brought up, and these
+            // are the registers of an instance which is still off; or that the hardware
+            // returns bad data. Each is a bug in power sequencing or firmware, or a hardware
+            // fault, and none is a state to continue from: every index the driver holds was
+            // chosen for the hardware it cached. Nothing has been written to the hardware.
+            //
+            // Once a system's power sequencing is right, the chance of this panic in
+            // production is essentially nil.
+            panic!(
+                "{} : ID registers changed across a power cycle (IDR0 {:#010x} -> {:#010x}, \
+                 IDR1 {:#010x} -> {:#010x}, IDR2 {:#010x} -> {:#010x}, IDR7 {:#010x} -> \
+                 {:#010x}). It was re-initialized before it was ready, or is not the instance \
+                 which was powered.",
+                self.name(),
+                cached[0],
+                now[0],
+                cached[1],
+                now[1],
+                cached[2],
+                now[2],
+                cached[3],
+                now[3]
+            );
+        }
+
+        // Make our stream match registers harmless. They reset to UNKNOWN values, and some of
+        // those are valid.
+        //
+        // Ours only: stream match register groups and context banks beyond the counts the boot
+        // data gave us are someone else's (see `init`), and we do not touch them here either.
+        // They have been through the same reset, hold UNKNOWN values, and may match streams.
+        // **Their owner must have put them in the state it wants before this function is
+        // called**; we clear `sCR0.CLIENTPD` below assuming that it has.
+        for ndx in 0..shadow.num_smrgs() {
+            RegShadow::hw_invalidate_smrg(&gr0_base, ndx);
+        }
+        // `SMMU_sACR` before any context bank: where it governs whether a bank's `ACTLR` may
+        // be written (see above), it has to say so first.
+        shadow.hw_replay_global(&gr0_base, GlobalReg::Acr, 0);
+        // Our context banks. One which no BTI holds is written as the shadow has it: locked
+        // down, as `init` left it. One which a BTI holds is disabled and nothing more: its BTI
+        // may be changing its translation tables at this moment, with the TLB invalidations
+        // dropped, and the bank is not enabled until that BTI's register code is live again
+        // (below, under the BTI's lock).
+        for ndx in 0..shadow.num_cbs() {
+            let cb_base = self.any_cb_base(ndx);
+            if ndx >= self.num_cbs() || guard.available_cbs().test_bit(ndx) {
+                shadow.hw_replay_bank(&self.gr1_base(), &cb_base, ndx);
+                self.log_actlr_difference(shadow, ndx);
+            } else {
+                RegShadow::hw_disable_bank(&cb_base);
+            }
+        }
+        // The rest of the global configuration other than `SMMU_sCR0`, and a defined (empty)
+        // TLB.
+        shadow.hw_replay_global(&gr0_base, GlobalReg::Cr2, 0);
+        // Whatever the global fault status and syndrome came up holding is not a fault.
+        Self::clear_global_fault_regs(&gr0_raw);
+        Self::invalidate_all_tlb_entries_at(self.name(), &gr0_raw);
+
+        // Now the bypass closes: `CLIENTPD == 0` hands every transaction to the stream match
+        // registers, none of which is valid, and `USFCFG == 1` makes that a fault. The fault
+        // interrupt enables stay off until the end.
+        shadow.hw_replay_global(&gr0_base, GlobalReg::Cr0, CR0_FAULT_INTERRUPT_ENABLES);
+        SmmuEnv::device_memory_barrier();
+
+        // Each BTI: its bank, then its streams, from the shadow, and its register code back on
+        // the hardware. Whatever it did while the hardware was not in use is what the hardware
+        // now does. A BTI working on another thread either finished before its turn here, having
+        // changed only the shadow, or waits on its lock and then writes live hardware.
+        //
+        // The bank has been disabled since before the TLB was invalidated, so the TLB holds
+        // nothing of it, and it is written while disabled, enables last.
+        for bti in guard.bti_list().iter() {
+            bti.power_replay(self, shadow);
+        }
+        // The stream match register groups no BTI holds: locked down, as `init` left them.
+        for ndx in 0..shadow.num_smrgs() {
+            if guard.available_smrgs().test_bit(ndx) {
+                shadow.hw_replay_smrg(&gr0_base, ndx);
+                shadow.set_smrg_live(ndx, true);
+            }
+        }
+        SmmuEnv::device_memory_barrier();
+
+        // Interrupts, last. Our lines have been masked since `prepare_power_off` (or since
+        // boot), so a fault which a stream replayed above has already raised is a pending
+        // interrupt, taken when its line is unmasked here: each line as it is wanted, then the
+        // global fault interrupt enables.
+        {
+            ksync::lock!(let mut irq_guard = self.lock_irq_lock());
+            for ndx in 0..shadow.num_cbs() {
+                // (Banks beyond `num_cbs()` are ours but have no interrupt and are never
+                // handed out: they stay locked down.)
+                if ndx >= self.num_cbs() || guard.available_cbs().test_bit(ndx) {
+                    shadow.set_bank_live(ndx, true);
+                }
+            }
+            shadow.set_global_live(true);
+            *irq_guard.as_mut().irq_live_mut() = true;
+            for vec in irq_guard.global_irqs().iter().filter(|v| v.registered && !v.masked_by_fault)
+            {
+                let _ = SmmuEnv::unmask_interrupt(vec.irq_def.num);
+            }
+            for vec in irq_guard.context_irqs().iter().filter(|v| v.registered && v.enabled) {
+                let _ = SmmuEnv::unmask_interrupt(vec.irq_def.num);
+            }
+            shadow.hw_replay_global(&gr0_base, GlobalReg::Cr0, 0);
+            SmmuEnv::device_memory_barrier();
+        }
+
+        *power_guard.as_mut().power_state_mut() = PowerState::On;
+        dprintf!(INFO, "{} : re-initialized after power-on\n", self.name());
+        Ok(())
+    }
+
+    /// Power transition: after context bank `ndx` has been written from the shadow, says so
+    /// if its `ACTLR` does not read as written. Nothing is done about it. `ACTLR` is
+    /// IMPLEMENTATION DEFINED and need not read back, so a difference proves nothing; but on
+    /// hardware where the write was refused (see `reinit_after_power_on`), this is the only
+    /// place anyone would find out.
+    pub(crate) fn log_actlr_difference(&self, shadow: &RegShadow, ndx: u32) {
+        if let Some((want, has)) = shadow.hw_actlr_difference(&self.any_cb_base(ndx), ndx) {
+            dprintf!(
+                INFO,
+                "{} : context bank {} ACTLR reads {:#010x} after {:#010x} was written to it. If \
+                 the write was refused, firmware must permit it (on an MMU-500, by clearing \
+                 sACR.CACHE_LOCK).\n",
+                self.name(),
+                ndx,
+                has,
+                want
+            );
+        }
+    }
+
+    fn invalidate_all_tlb_entries(&self) {
+        Self::invalidate_all_tlb_entries_at(self.name(), &self.gr0_base());
+    }
+
+    // Invalidates every Non-secure, non-hypervisor TLB entry through `gr0_base`, and waits for
+    // that to complete.
+    fn invalidate_all_tlb_entries_at(name: &str, gr0_base: &SmmuMmio) {
         // Invalidate all TLB entries tagged as Non-secure, Non-hyp.
-        Tlbiallnsnh::from_value(0).write_to(&gr0_base);
-        Tlbgsync::from_value(0).write_to(&gr0_base);
+        Tlbiallnsnh::from_value(0).write_to(gr0_base);
+        Tlbgsync::from_value(0).write_to(gr0_base);
         // Bounded, as in `ContextBank::tlb_sync_invalidate_operation`.
-        if !poll_until(|| Tlbgstatus::read_from(&gr0_base).gsactive() == 0) {
+        if !poll_until(|| Tlbgstatus::read_from(gr0_base).gsactive() == 0) {
             panic!(
                 "{} : global TLB sync did not complete (TLBGSTATUS {:#x})",
-                self.name(),
-                Tlbgstatus::read_from(&gr0_base).reg_value()
+                name,
+                Tlbgstatus::read_from(gr0_base).reg_value()
             );
         }
 
@@ -2479,6 +3045,7 @@ impl SmmuV2 {
             return;
         }
 
+        let live = *irq_guard.irq_live();
         let vec = &mut irq_guard.as_mut().context_irqs_mut()[idx];
         debug_assert!(vec.bti.is_none());
         debug_assert!(vec.registered);
@@ -2490,7 +3057,11 @@ impl SmmuV2 {
         vec.consecutive_no_fault = 0;
         vec.bti = Some(bti.clone());
         vec.enabled = true;
-        let _ = SmmuEnv::unmask_interrupt(vec.irq_def.num);
+        // While the hardware is not in use its lines stay masked. `reinit_after_power_on`
+        // unmasks the ones which are wanted.
+        if live {
+            let _ = SmmuEnv::unmask_interrupt(vec.irq_def.num);
+        }
     }
 
     /// Masks and disassociates the context bank interrupt at `cb_ndx`, waiting on
@@ -2588,6 +3159,7 @@ impl SmmuV2 {
             // `SmmuV2::lock` and `irq_lock` before `SmmuV2Bti::shutdown` takes `bti.lock` to return
             // `cb_ndx` to the pool, so `vec.bti` is either `None` (shutdown is underway and the
             // interrupt must stay disabled) or points to `bti`.
+            let live = *irq_guard.irq_live();
             let vec = &mut irq_guard.as_mut().context_irqs_mut()[idx];
             debug_assert!(vec.bti.as_deref().is_none_or(|v| core::ptr::eq(v, bti)));
             if !vec.registered || vec.bti.is_none() {
@@ -2595,11 +3167,17 @@ impl SmmuV2 {
             }
 
             let cb_base = self.get_cb_base(cb_ndx);
+            let unmask_now = live && reason != ReenableReason::NoFaultRecordedDuringDrain;
             match (*bti_guard.mode(), reason) {
-                (BtiMode::Bypass | BtiMode::Translation, ReenableReason::NoFaultRecorded) => {
-                    vec.consecutive_no_fault = vec.consecutive_no_fault.saturating_add(1);
-                    if vec.consecutive_no_fault > MAX_NO_FAULT_REARMS {
-                        break 'locked Some(vec.irq_def.num);
+                (
+                    BtiMode::Bypass | BtiMode::Translation,
+                    ReenableReason::NoFaultRecorded | ReenableReason::NoFaultRecordedDuringDrain,
+                ) => {
+                    if unmask_now {
+                        vec.consecutive_no_fault = vec.consecutive_no_fault.saturating_add(1);
+                        if vec.consecutive_no_fault > MAX_NO_FAULT_REARMS {
+                            break 'locked Some(vec.irq_def.num);
+                        }
                     }
                     // Re-arm the masked interrupt line for an operational BTI without touching
                     // `FSR` so any fault latched after `deliver_context_fault` read `FSR == 0`
@@ -2615,7 +3193,10 @@ impl SmmuV2 {
                     Fsr::from_value(Fsr::CLEAR_ALL).write_to(&cb_base);
                     Sctlr::read_from(&cb_base).set_cfie(1).write_to(&cb_base);
                 }
-                (BtiMode::Adopted | BtiMode::Fault, ReenableReason::NoFaultRecorded) => {
+                (
+                    BtiMode::Adopted | BtiMode::Fault,
+                    ReenableReason::NoFaultRecorded | ReenableReason::NoFaultRecordedDuringDrain,
+                ) => {
                     // Adopted BTIs enable `SCTLR.CFIE = 1` on creation (clearing `SCTLR.CFIE` and
                     // the bank's fault status/syndrome if a fault occurs, while leaving stream and
                     // translation registers untouched); a BTI in `Fault` mode normally has
@@ -2626,18 +3207,23 @@ impl SmmuV2 {
                     if Sctlr::read_from(&cb_base).cfie() == 0 {
                         return;
                     }
-                    vec.consecutive_no_fault = vec.consecutive_no_fault.saturating_add(1);
-                    if vec.consecutive_no_fault > MAX_NO_FAULT_REARMS {
-                        break 'locked Some(vec.irq_def.num);
+                    if unmask_now {
+                        vec.consecutive_no_fault = vec.consecutive_no_fault.saturating_add(1);
+                        if vec.consecutive_no_fault > MAX_NO_FAULT_REARMS {
+                            break 'locked Some(vec.irq_def.num);
+                        }
                     }
                 }
                 _ => return,
             }
-            // Order any SMMU MMIO writes above (`FSR` clear / `SCTLR.CFIE = 1`) before unmasking
-            // the GIC interrupt line.
-            SmmuEnv::device_memory_barrier();
-            let _ = SmmuEnv::unmask_interrupt(vec.irq_def.num);
             vec.enabled = true;
+            // As in `associate_bti_irq`.
+            if live && unmask_now {
+                // Order any SMMU MMIO writes above (`FSR` clear / `SCTLR.CFIE = 1`) before
+                // unmasking the GIC interrupt line.
+                SmmuEnv::device_memory_barrier();
+                let _ = SmmuEnv::unmask_interrupt(vec.irq_def.num);
+            }
             None
         };
         if let Some(irq_num) = exhausted_irq_num {

@@ -23,6 +23,8 @@ use crate::arm_smmu::common::{
     TlbInvalidator, ZX_MAX_NAME_LEN, is_page_rounded,
 };
 use crate::arm_smmu::v2::context_bank::ContextBank;
+use crate::arm_smmu::v2::reg_shadow::RegShadow;
+use crate::arm_smmu::v2::registers::SmmuMmio;
 use crate::arm_smmu::v2::registers::gr0::S2crType;
 use crate::arm_smmu::v2::smmu::{ReenableReason, SmmuV2, SmmuV2LockGuard};
 use crate::arm_smmu::v2::smmu_pmt::{SmmuPmtState, SmmuV2Pmt};
@@ -71,12 +73,13 @@ use crate::arm_smmu::v2::utils::{BtiMode, SmrValue};
 /// ### Lock Hierarchy
 ///
 /// Locks must be acquired from outermost to innermost in the following order:
-/// 1. `SmmuV2::lock` (`KMutex`)
-/// 2. `SmmuV2::fault_lock` (`KMutex`)
-/// 3. `SmmuV2Bti::pmt_lock` (`KMutex`, shared with child `SmmuV2Pmt` instances via
+/// 1. `SmmuV2::power_lock` (`KMutex`)
+/// 2. `SmmuV2::lock` (`KMutex`)
+/// 3. `SmmuV2::fault_lock` (`KMutex`)
+/// 4. `SmmuV2Bti::pmt_lock` (`KMutex`, shared with child `SmmuV2Pmt` instances via
 ///    `SmmuV2BtiPmtLockClass`)
-/// 4. `SmmuV2Bti::lock` (`KMutex`)
-/// 5. `SmmuV2::irq_lock` (`KMutex<SmmuRawSpinLock>`, IRQ-saving spinlock)
+/// 5. `SmmuV2Bti::lock` (`KMutex`)
+/// 6. `SmmuV2::irq_lock` (`KMutex<SmmuRawSpinLock>`, IRQ-saving spinlock)
 #[ksync::guarded]
 #[fbl::ref_counted]
 #[pin_data(PinnedDrop)]
@@ -172,6 +175,15 @@ struct NoOpTlbInvalidator;
 impl TlbInvalidator for NoOpTlbInvalidator {
     #[inline]
     fn invalidate(&mut self, _base: u64, _size: u64) {}
+}
+
+/// Deferred log payload returned by [`SmmuV2Bti::enter_fault_mode_locked`] so callers can release
+/// `bti.lock` before formatting/printing console output.
+pub(crate) struct FaultModeLog {
+    missing_cb: bool,
+    was_adopted: bool,
+    sid_buf: [u8; 128],
+    sid_len: usize,
 }
 
 #[pinned_drop]
@@ -411,6 +423,114 @@ impl SmmuV2Bti {
         }
 
         Ok(bti)
+    }
+
+    /// Power transition, `SmmuV2::prepare_power_off`: fills any unshadowed SMRG registers under
+    /// this BTI's lock, makes the hardware match none of this BTI's streams, and stops this BTI's
+    /// stream match register code from writing to the hardware. The shadow keeps what the
+    /// registers held.
+    pub(in crate::arm_smmu) fn power_stop_streams(&self, shadow: &RegShadow, gr0: &SmmuMmio) {
+        ksync::lock!(let guard = self.lock_lock());
+        for smrg in guard.smrg_list().iter() {
+            let ndx = smrg.smrg_ndx();
+            shadow.fill_smrg(gr0, ndx);
+            RegShadow::hw_invalidate_smrg(gr0, ndx);
+            shadow.set_smrg_live(ndx, false);
+        }
+    }
+
+    /// Power transition, `SmmuV2::prepare_power_off`: fills any unshadowed bank registers under
+    /// this BTI's lock, deals with a fault this BTI's context bank has recorded and nobody has
+    /// seen, disables the bank in the hardware, and stops this BTI's context bank code from
+    /// touching the hardware. The shadow keeps what the bank's registers held.
+    ///
+    /// Taking the lock waits out whatever this BTI has in progress. In that order because a
+    /// bank is enabled in the hardware only while its BTI's register code is live: once it is
+    /// not, the BTI's TLB invalidations go nowhere, and the hardware must not be reading
+    /// through a translation table the BTI is free to change, nor holding a translation to
+    /// memory the BTI is free to release.
+    pub(crate) fn power_stop_bank(&self, smmu: &SmmuV2, shadow: &RegShadow) {
+        let fault_report = {
+            ksync::lock!(let mut guard = self.lock_lock());
+            let Some(ndx) = guard.context_bank().as_ref().map(|cb| cb.cb_ndx()) else {
+                return;
+            };
+            let cb_base = smmu.get_cb_base(ndx);
+            shadow.fill_bank(&smmu.gr1_base(), &cb_base, ndx);
+            // The fault interrupt's handler may not have run yet, and its line is already masked.
+            // A fault is not lost for that: capture and acknowledge it under `bti.lock`, put the
+            // BTI into fault mode, and defer logging until after `bti.lock` drops.
+            let name_buf = *guard.name();
+            let fault = smmu.power_take_context_fault(ndx);
+            let mode_log =
+                if fault.is_some() { self.enter_fault_mode_locked(&mut guard) } else { None };
+            // Stop table walks (`TCR.EPD0 = 1, EPD1 = 1`) and fault interrupts (`SCTLR.CFIE = 0`)
+            // while keeping `SCTLR.M = 1` on a translating stage-1 bank, so any in-flight
+            // transaction that matched a stream match register just before `power_stop_streams`
+            // faults rather than bypassing stage 1 (`IHI 0062D.c` section 16.2).
+            //
+            // Once `tlb_invalidate_by_asid()` (`TLBIASID` + `TLBSYNC`) completes, all
+            // pre-invalidation transactions on this bank have finished and its cached TLB/walk
+            // entries are gone; it is then safe to clear `SCTLR = 0` before releasing `bti.lock`
+            // (after which another thread may unpin and release memory with TLB invalidations
+            // suppressed). Adopted banks never unpin memory and may use firmware-chosen ASID
+            // widths or stage 2, so their `SCTLR = 0` waits until `prepare_power_off`'s global
+            // `TLBIALLNSNH` + `TLBGSYNC` (`power_disable_adopted_bank`).
+            shadow.hw_stop_bank_walks(&cb_base, ndx);
+            if let Some(cb) = guard.context_bank().as_ref()
+                && cb.mode() != BtiMode::Adopted
+            {
+                cb.tlb_invalidate_by_asid();
+                RegShadow::hw_disable_bank(&cb_base);
+            }
+            shadow.set_bank_live(ndx, false);
+            fault.map(|f| (ndx, name_buf, f, mode_log))
+        };
+
+        if let Some((ndx, name_buf, fault, mode_log)) = fault_report {
+            smmu.report_context_fault(ndx, &fault, Some(Self::name_display(&name_buf)));
+            if let Some(ref log) = mode_log {
+                Self::log_fault_mode(smmu.name(), log);
+            }
+        }
+    }
+
+    /// Power transition, `SmmuV2::prepare_power_off`: finishes disabling an `Adopted` BTI's
+    /// context bank (`SCTLR = 0`) after global `TLBIALLNSNH` + `TLBGSYNC` has completed.
+    pub(crate) fn power_disable_adopted_bank(&self, smmu: &SmmuV2) {
+        ksync::lock!(let guard = self.lock_lock());
+        if let Some(cb) = guard.context_bank().as_ref()
+            && cb.mode() == BtiMode::Adopted
+        {
+            RegShadow::hw_disable_bank(&smmu.get_cb_base(cb.cb_ndx()));
+        }
+    }
+
+    /// Power transition, `SmmuV2::reinit_after_power_on`: writes this BTI's context bank, and
+    /// then its stream match register groups, back to the hardware from the shadow, and lets
+    /// this BTI's register code use the hardware again. The caller has made sure that no
+    /// stream match register is valid, that this bank is disabled, and that the TLB has been
+    /// emptied since.
+    ///
+    /// All under one hold of this BTI's lock: whatever this BTI did while the hardware was not
+    /// in use changed the shadow only, and is in the hardware when the lock is released.
+    pub(crate) fn power_replay(&self, smmu: &SmmuV2, shadow: &RegShadow) {
+        ksync::lock!(let guard = self.lock_lock());
+        if let Some(cb) = guard.context_bank().as_ref() {
+            let ndx = cb.cb_ndx();
+            // Enables last, and the BTI's register code live before the lock is released: no
+            // change to its translation tables goes without its invalidation from here on.
+            shadow.hw_replay_bank(&smmu.gr1_base(), &smmu.get_cb_base(ndx), ndx);
+            shadow.set_bank_live(ndx, true);
+            smmu.log_actlr_difference(shadow, ndx);
+            if cb.mode() == BtiMode::Translation {
+                cb.check_address_space_honored(smmu.name());
+            }
+        }
+        for smrg in guard.smrg_list().iter() {
+            shadow.hw_replay_smrg(&smmu.gr0_base(), smrg.smrg_ndx());
+            shadow.set_smrg_live(smrg.smrg_ndx(), true);
+        }
     }
 
     /// Maps a pinned VMO into this BTI and returns the resulting `SmmuV2Pmt`.
@@ -1153,9 +1273,13 @@ impl SmmuV2Bti {
         Ok(())
     }
 
-    /// Places this BTI into `Fault` mode under `guard` when the fault worker delivers a context
-    /// fault.
-    pub(crate) fn handle_fault_locked(&self, guard: &mut Pin<&mut SmmuV2BtiLockGuard<'_>>) {
+    /// Places this BTI into `Fault` mode under `guard` (or leaves an `Adopted` BTI's stream and
+    /// translation state untouched) and returns a [`FaultModeLog`] to print via
+    /// [`Self::log_fault_mode`].
+    pub(crate) fn enter_fault_mode_locked(
+        &self,
+        guard: &mut Pin<&mut SmmuV2BtiLockGuard<'_>>,
+    ) -> Option<FaultModeLog> {
         // TODO(johngro): Currently, the only thing for us to do here is to enter
         // "Fault" mode. Some day, we'd like to define a signal that we can raise on
         // our BTI object so that user-mode is aware that this has happened. See the
@@ -1164,7 +1288,7 @@ impl SmmuV2Bti {
         //
         // There should be nothing for us to do if we are already shut down.
         if *guard.mode() == BtiMode::Shutdown || guard.smmu().is_none() {
-            return;
+            return None;
         }
 
         // The only way this should ever be the case is if we have adopted hardware
@@ -1172,26 +1296,30 @@ impl SmmuV2Bti {
         // actually had one which was configured using virtualized register
         // techniques by the system at either EL2/sEL3. In theory, we can promote
         // this to an ASSERT, but for now it is just a warning.
-        if guard.context_bank().is_none() {
-            let smmu_name = guard.smmu().as_ref().expect("checked above").name();
-            dprintf!(
-                INFO,
-                "{}: WARNING - Context fault received, but BTI has no associated context \
-                 bank.\n",
-                smmu_name
-            );
-        }
-
+        let missing_cb = guard.context_bank().is_none();
         let was_adopted = *guard.mode() == BtiMode::Adopted;
         if !was_adopted {
             let res = self.set_mode_locked(guard, BtiMode::Fault);
             debug_assert!(res.is_ok());
         }
 
-        let smmu_name = guard.smmu().as_ref().expect("checked above").name();
         let mut sid_buf = [0u8; 128];
-        let sid_str = Self::render_sid_list_locked(guard, &mut sid_buf);
-        if was_adopted {
+        let sid_len = Self::render_sid_list_locked(guard, &mut sid_buf).len();
+        Some(FaultModeLog { missing_cb, was_adopted, sid_buf, sid_len })
+    }
+
+    /// Emits the console diagnostic lines captured by [`Self::enter_fault_mode_locked`].
+    pub(crate) fn log_fault_mode(smmu_name: &str, log: &FaultModeLog) {
+        if log.missing_cb {
+            dprintf!(
+                INFO,
+                "{}: WARNING - Context fault received, but BTI has no associated context bank.\n",
+                smmu_name
+            );
+        }
+
+        let sid_str = core::str::from_utf8(&log.sid_buf[..log.sid_len]).unwrap_or("");
+        if log.was_adopted {
             // Adopted BTIs never rewrite their stream or translation state (`set_mode_locked`
             // refuses `Adopted`). The fault report has been logged and `SCTLR.CFIE` cleared on
             // the bank so further faults on this adopted bank do not storm the CPU.
@@ -1209,6 +1337,15 @@ impl SmmuV2Bti {
                 smmu_name,
                 sid_str
             );
+        }
+    }
+
+    /// Places this BTI into `Fault` mode under `guard` and logs the transition.
+    pub(crate) fn handle_fault_locked(&self, guard: &mut Pin<&mut SmmuV2BtiLockGuard<'_>>) {
+        if let Some(log) = self.enter_fault_mode_locked(guard) {
+            let smmu_name =
+                guard.smmu().as_ref().expect("checked in enter_fault_mode_locked").name();
+            Self::log_fault_mode(smmu_name, &log);
         }
     }
 

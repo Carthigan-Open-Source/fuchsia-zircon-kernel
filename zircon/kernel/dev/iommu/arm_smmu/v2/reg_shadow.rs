@@ -41,26 +41,37 @@
 //! flag. While it is clear, nothing reaches the hardware through a hooked handle: a write
 //! changes the shadow only (or, for a register which is not shadowed, is dropped), and a read of
 //! a register which is not shadowed returns zero, which reads as "idle" or "nothing to report"
-//! wherever the driver asks. The flags are all set from the start; a follow-up CL will introduce
-//! `SmmuV2::prepare_power_off` to clear them and `SmmuV2::reinit_after_power_on` to set them
-//! again after writing the shadow back to the hardware.
+//! wherever the driver asks. The flags are all set from the start; `SmmuV2::prepare_power_off`
+//! clears them and `SmmuV2::reinit_after_power_on` sets them again, each as the shadow of what
+//! it speaks for is written back to the hardware.
 //!
 //! # Who may touch what
 //!
 //! The shadow of a group or bank has one writer at a time, as its registers always had: the BTI
 //! which holds it, under the BTI's lock, or the `SmmuV2` under `SmmuV2::lock` while nobody holds
 //! it. Its live flag is read under the same lock, and a power transition takes that lock to
-//! change it. `SmmuV2::handle_global_irq` also reads `global_live` without `SmmuV2::lock` when
-//! accessing unshadowed `GR0` fault registers through the hooked `gr0_base`, so power-off
-//! transitions must synchronize global IRQs before clearing `global_live`. The values are atomics
-//! only so that they can be written through a shared reference; nothing relies on them for
-//! synchronization.
+//! change it: each BTI's in turn for what the BTI holds, never all flags at once.
+//!
+//! One path has no such lock to hold, and uses `SmmuV2::irq_lock` instead: the global fault
+//! interrupt handler, for the global fault registers. (A context bank's fault is read by the
+//! fault worker under the lock of the BTI which holds the bank; a bank which no BTI holds is
+//! not touched.) It goes by `SmmuV2::irq_live`, which a power transition changes under
+//! `irq_lock` together with the flag of the global registers and the flags of the banks no BTI
+//! holds. So whoever finds a flag set, under the lock which goes with it, may use the hardware
+//! until it releases that lock.
+//!
+//! The values are atomics only so that they can be written through a shared reference; nothing
+//! relies on them for synchronization.
 
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
+use regio::{Offset, RwUnsafe};
 use zx_status::Status;
 
+use crate::arm_smmu::common::SmmuEnv;
 use crate::arm_smmu::common::mmio::{HookRead, MmioHookOps, SmmuMmio};
+use crate::arm_smmu::v2::registers::gr1::{Cba2r, Cba2rVa64, Cbar, CbarType};
+use crate::arm_smmu::v2::registers::s1cbr::{Fsr, Sctlr, Tcr64Bit};
 
 /// The most stream match register groups, and the most context banks, an instance can have.
 pub const MAX_SHADOWED: usize = 128;
@@ -82,15 +93,21 @@ const GR0_S2CR: usize = 0xc00;
 const GR1_CBAR: usize = 0x000;
 const GR1_CBFRSYNRA: usize = 0x400;
 const GR1_CBA2R: usize = 0x800;
+// A context bank's fault status, fault address and fault syndrome registers.
+const CB_FSR: usize = 0x58;
+const CB_FAR: usize = 0x60;
+const CB_FSYNR0: usize = 0x68;
+const CB_IPAFAR: usize = 0x70;
+// `SMMU_S2CRn` with `TYPE == 0b10`: a matching transaction faults.
+const S2CR_TYPE_FAULT: u32 = 0b10 << 16;
 // The span of each of the per-index register arrays above.
 const INDEXED_SPAN: usize = MAX_SHADOWED * 4;
 
 /// A shadowed register of a context bank, in the order [`RegShadow`] writes them back.
 ///
-/// `CBA2R` and `CBAR` come first: they select the bank's format and stage (so writing `CBAR`
-/// before the `CBn_*` registers ensures Stage-1 vs Stage-2 bank layout is established first).
-/// `SCTLR` comes last: it holds the bank's enables. `CBAR` and `CBA2R`, which are in Global
-/// Register Space 1, are counted with the bank they configure.
+/// `CBA2R` and `CBAR` come first: they say what kind of bank it is, and so what its other
+/// registers mean. `SCTLR` comes last: it holds the bank's enables. (The two first are in Global
+/// Register Space 1, and are counted with the bank they configure.)
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BankReg {
@@ -154,6 +171,12 @@ impl BankReg {
 
     const fn is_64bit(self) -> bool {
         matches!(self, Self::Ttbr0 | Self::Ttbr1)
+    }
+
+    /// Returns whether this register exists only on Stage-1 context banks (Reserved/unimplemented
+    /// on `CbarType::S2Translation` banks).
+    const fn is_stage1_only(self) -> bool {
+        matches!(self, Self::Tcr2 | Self::Ttbr1 | Self::Contextidr | Self::Mair0 | Self::Mair1)
     }
 
     // Returns the register at `offset` of a bank's page, and whether `offset` is that of the
@@ -597,7 +620,9 @@ impl RegShadow {
         this.live(target)
     }
 
-    /// Sets every live flag.
+    /// Sets every live flag. For an instance which nothing else can see yet (`SmmuV2::init`)
+    /// only: once it is published, each flag is changed under the lock of whoever owns the
+    /// registers it speaks for, one at a time.
     pub fn set_all_live(&self, live: bool) {
         self.global_live.store(live, ORD);
         for smrg in self.smrgs.iter() {
@@ -630,6 +655,12 @@ impl RegShadow {
     #[inline]
     pub fn set_bank_live(&self, ndx: u32, live: bool) {
         self.banks[ndx as usize].live.store(live, ORD);
+    }
+
+    /// Returns whether context bank `ndx` is in use.
+    #[inline]
+    pub fn bank_live(&self, ndx: u32) -> bool {
+        self.banks[ndx as usize].live.load(ORD)
     }
 
     /// Returns the shadowed value of a global register, if there is one.
@@ -667,50 +698,203 @@ impl RegShadow {
         })
     }
 
+    /// Writes `SMR = 0` (no stream matches) and an `S2CR` of type "fault" to stream match
+    /// register group `ndx` of the hardware. The shadow is not changed.
+    pub(in crate::arm_smmu) fn hw_invalidate_smrg(gr0: &SmmuMmio, ndx: u32) {
+        let gr0 = gr0.raw();
+        let at = (ndx as usize) * 4;
+        // `SMR` first: once it is invalid, nothing uses the `S2CR`.
+        gr0.write32(Offset::<u32, RwUnsafe>::new(GR0_SMR + at), 0);
+        gr0.write32(Offset::<u32, RwUnsafe>::new(GR0_S2CR + at), S2CR_TYPE_FAULT);
+    }
+
+    /// Writes the shadowed `S2CR` and then `SMR` of stream match register group `ndx` to the
+    /// hardware. A register the shadow has no value for is written as the invalid, faulting
+    /// value [`RegShadow::hw_invalidate_smrg`] writes.
+    pub(in crate::arm_smmu) fn hw_replay_smrg(&self, gr0: &SmmuMmio, ndx: u32) {
+        let gr0 = gr0.raw();
+        let at = (ndx as usize) * 4;
+        // `S2CR` first: `SMR` is what makes the group match, and what it matches must be routed
+        // where the shadow says by then.
+        gr0.write32(
+            Offset::<u32, RwUnsafe>::new(GR0_S2CR + at),
+            self.smrg(ndx, SmrgReg::S2cr).unwrap_or(S2CR_TYPE_FAULT),
+        );
+        gr0.write32(
+            Offset::<u32, RwUnsafe>::new(GR0_SMR + at),
+            self.smrg(ndx, SmrgReg::Smr).unwrap_or(0),
+        );
+    }
+
+    /// Writes every shadowed register of context bank `ndx` to the hardware, `SCTLR` (which
+    /// holds the bank's enables) last, and clears the bank's fault status before that.
+    /// `cb` is the bank's own page. A register the shadow has no value for is not written, and
+    /// Stage-1-only registers are skipped when `CBAR.TYPE == CbarType::S2Translation`.
+    pub(in crate::arm_smmu) fn hw_replay_bank(&self, gr1: &SmmuMmio, cb: &SmmuMmio, ndx: u32) {
+        let (gr1, cb) = (gr1.raw(), cb.raw());
+        let is_stage2 = self
+            .bank(ndx, BankReg::Cbar)
+            .is_some_and(|v| Cbar::from_value(v as u32).cbar_type() == CbarType::S2Translation);
+        for reg in BANK_REGS {
+            if is_stage2 && reg.is_stage1_only() {
+                continue;
+            }
+            let Some(val) = self.bank(ndx, reg) else {
+                continue;
+            };
+            if reg == BankReg::Sctlr {
+                // Whatever the fault status and syndrome registers came up holding is not a
+                // fault. The syndrome is zeroed, as the fault handler leaves it; the status
+                // bits are cleared by writing ones to them.
+                gr1.write32(Offset::<u32, RwUnsafe>::new(GR1_CBFRSYNRA + (ndx as usize) * 4), 0);
+                cb.write64(Offset::<u64, RwUnsafe>::new(CB_FAR), 0);
+                cb.write32(Offset::<u32, RwUnsafe>::new(CB_FSYNR0), 0);
+                if is_stage2 {
+                    cb.write64(Offset::<u64, RwUnsafe>::new(CB_IPAFAR), 0);
+                }
+                cb.write32(Offset::<u32, RwUnsafe>::new(CB_FSR), Fsr::CLEAR_ALL);
+            }
+            match reg.place() {
+                (offset, false) => gr1
+                    .write32(Offset::<u32, RwUnsafe>::new(offset + (ndx as usize) * 4), val as u32),
+                (offset, true) if reg.is_64bit() => {
+                    cb.write64(Offset::<u64, RwUnsafe>::new(offset), val);
+                }
+                (offset, true) => cb.write32(Offset::<u32, RwUnsafe>::new(offset), val as u32),
+            }
+        }
+    }
+
+    /// Stops translation table walks and fault interrupts in the hardware of context bank `ndx`
+    /// without turning off stage-1 translation (`SCTLR.M` stays set on a translating stage-1
+    /// bank, with `TCR.EPD0 = 1` and `EPD1 = 1`), so an in-flight transaction that matched a
+    /// stream match register just before `hw_invalidate_smrg` faults rather than bypassing stage 1
+    /// (`IHI 0062D.c` section 16.2). Follow with `TLBIASID` + `TLBSYNC` (or `TLBGSYNC`) and then
+    /// [`Self::hw_disable_bank`] once in-flight transactions have completed. The shadow is not
+    /// changed.
+    pub(in crate::arm_smmu) fn hw_stop_bank_walks(&self, cb: &SmmuMmio, ndx: u32) {
+        let cb_raw = cb.raw();
+        let Some(sctlr_val) = self.bank(ndx, BankReg::Sctlr) else {
+            return;
+        };
+        let sctlr = Sctlr::from_value(sctlr_val as u32);
+        if sctlr.m() == 0 {
+            if sctlr.cfie() != 0 {
+                let mut stopped = sctlr;
+                stopped.set_cfie(0).write_to(&cb_raw);
+            }
+            return;
+        }
+        let is_s1 = self
+            .bank(ndx, BankReg::Cbar)
+            .is_some_and(|v| Cbar::from_value(v as u32).cbar_type() != CbarType::S2Translation);
+        let is_va64 = self
+            .bank(ndx, BankReg::Cba2r)
+            .is_some_and(|v| Cba2r::from_value(v as u32).va64() == Cba2rVa64::Va64);
+        if is_s1
+            && is_va64
+            && let Some(tcr_val) = self.bank(ndx, BankReg::Tcr)
+        {
+            Tcr64Bit::from_value(tcr_val as u32).set_epd0(1).set_epd1(1).write_to(&cb_raw);
+        }
+        let mut stopped = sctlr;
+        stopped.set_cfie(0).write_to(&cb_raw);
+        SmmuEnv::device_memory_barrier();
+    }
+
+    /// Writes `SCTLR = 0` to the hardware of the context bank whose page is `cb`: translation
+    /// and its fault interrupt off, so that the hardware reads nothing through the bank's
+    /// translation table base. The shadow is not changed.
+    pub(in crate::arm_smmu) fn hw_disable_bank(cb: &SmmuMmio) {
+        cb.raw().write32(Offset::<u32, RwUnsafe>::new(BankReg::Sctlr.place().0), 0);
+    }
+
+    /// Reads `ACTLR` of context bank `ndx` from the hardware, and returns the shadow's value
+    /// and the hardware's if they differ. For a log line, and nothing else: `ACTLR` is
+    /// IMPLEMENTATION DEFINED, and need not read as written.
+    pub(in crate::arm_smmu) fn hw_actlr_difference(
+        &self,
+        cb: &SmmuMmio,
+        ndx: u32,
+    ) -> Option<(u32, u32)> {
+        let want = self.bank(ndx, BankReg::Actlr)? as u32;
+        let has = cb.raw().read32(Offset::<u32, RwUnsafe>::new(BankReg::Actlr.place().0));
+        (want != has).then_some((want, has))
+    }
+
+    /// Writes the shadowed value of global register `reg` to the hardware, with the bits of
+    /// `clear` cleared. Does nothing if the shadow has no value for it.
+    pub(in crate::arm_smmu) fn hw_replay_global(&self, gr0: &SmmuMmio, reg: GlobalReg, clear: u32) {
+        if let Some(val) = self.global(reg) {
+            gr0.raw().write32(Offset::<u32, RwUnsafe>::new(reg.offset()), val & !clear);
+        }
+    }
+
+    /// Reads every shadowed global register (`sCR0`, `sCR2`, `sACR`) that the shadow has no value
+    /// for yet through `gr0`. Caller must hold `SmmuV2::lock`.
+    pub(in crate::arm_smmu) fn fill_global(&self, gr0: &SmmuMmio) {
+        for reg in [GlobalReg::Cr0, GlobalReg::Cr2, GlobalReg::Acr] {
+            let _ = gr0.read32(Offset::<u32, RwUnsafe>::new(reg.offset()));
+        }
+    }
+
+    /// Reads the shadowed registers (`SMR`, `S2CR`) of stream match register group `ndx` that the
+    /// shadow has no value for yet through `gr0`. Caller must hold the owner's lock (`bti.lock`
+    /// for an owned SMRG, or `SmmuV2::lock` for an unowned SMRG).
+    pub(in crate::arm_smmu) fn fill_smrg(&self, gr0: &SmmuMmio, ndx: u32) {
+        let at = (ndx as usize) * 4;
+        let _ = gr0.read32(Offset::<u32, RwUnsafe>::new(GR0_SMR + at));
+        let _ = gr0.read32(Offset::<u32, RwUnsafe>::new(GR0_S2CR + at));
+    }
+
+    /// Reads the shadowed registers of context bank `ndx` that the shadow has no value for yet
+    /// through `gr1` and `cb`, skipping Stage-1-only registers when `CBAR.TYPE ==
+    /// CbarType::S2Translation`. Caller must hold the owner's lock (`bti.lock` for an owned bank,
+    /// or `SmmuV2::lock` for an unowned bank).
+    pub(in crate::arm_smmu) fn fill_bank(&self, gr1: &SmmuMmio, cb: &SmmuMmio, ndx: u32) {
+        let mut is_stage2 = false;
+        for reg in BANK_REGS {
+            if is_stage2 && reg.is_stage1_only() {
+                continue;
+            }
+            match reg.place() {
+                (offset, false) => {
+                    let val = gr1.read32(Offset::<u32, RwUnsafe>::new(offset + (ndx as usize) * 4));
+                    if reg == BankReg::Cbar
+                        && Cbar::from_value(val).cbar_type() == CbarType::S2Translation
+                    {
+                        is_stage2 = true;
+                    }
+                }
+                (offset, true) if reg.is_64bit() => {
+                    let _ = cb.read64(Offset::<u64, RwUnsafe>::new(offset));
+                }
+                (offset, true) => {
+                    let _ = cb.read32(Offset::<u32, RwUnsafe>::new(offset));
+                }
+            }
+        }
+    }
+
     /// Reads, through `gr0`, `gr1` and the context bank handle `cb(n)`, every register the
     /// shadow covers and has no value for yet, so that it has one for each.
     ///
-    /// For the moment the hardware is about to lose its values. Most registers have been
-    /// read or written long before. What is left is what the driver never touches, which
-    /// is therefore the same then as it was at boot: the IMPLEMENTATION DEFINED registers,
-    /// `CONTEXTIDR`, and the memory attribute registers of banks which have never
-    /// translated. `SmmuV2::init` does not call this: it would then read registers it
-    /// never read before there was a shadow.
-    ///
     /// Callers must hold `SmmuV2::lock` and synchronize with active BTI locks so no BTI
     /// concurrently mutates the SMRGs or context banks being filled.
+    #[cfg(any(ktest, not(is_kernel)))]
     pub(in crate::arm_smmu) fn fill_all(
         &self,
         gr0: &SmmuMmio,
         gr1: &SmmuMmio,
         cb: impl Fn(u32) -> SmmuMmio,
     ) {
-        use regio::{Offset, RwUnsafe};
-        let (num_smrgs, num_cbs) = (self.num_smrgs(), self.num_cbs());
-        let read32 =
-            |mmio: &SmmuMmio, offset: usize| mmio.read32(Offset::<u32, RwUnsafe>::new(offset));
-        for reg in [GlobalReg::Cr0, GlobalReg::Cr2, GlobalReg::Acr] {
-            let _ = read32(gr0, reg.offset());
+        self.fill_global(gr0);
+        for ndx in 0..self.num_smrgs() {
+            self.fill_smrg(gr0, ndx);
         }
-        for ndx in 0..num_smrgs as usize {
-            let _ = read32(gr0, GR0_SMR + ndx * 4);
-            let _ = read32(gr0, GR0_S2CR + ndx * 4);
-        }
-        for ndx in 0..num_cbs {
+        for ndx in 0..self.num_cbs() {
             let bank = cb(ndx);
-            for reg in BANK_REGS {
-                match reg.place() {
-                    (offset, false) => {
-                        let _ = read32(gr1, offset + (ndx as usize) * 4);
-                    }
-                    (offset, true) if reg.is_64bit() => {
-                        let _ = bank.read64(Offset::<u64, RwUnsafe>::new(offset));
-                    }
-                    (offset, true) => {
-                        let _ = read32(&bank, offset);
-                    }
-                }
-            }
+            self.fill_bank(gr1, &bank, ndx);
         }
     }
 
@@ -769,7 +953,8 @@ impl RegShadow {
     }
 
     /// Compares every shadowed register of context bank `ndx` which has a value with the hardware,
-    /// read through `gr1.raw()` and `cb.raw()`. Calls `mismatch` for each differing register and
+    /// read through `gr1.raw()` and `cb.raw()`, skipping Stage-1-only registers when
+    /// `CBAR.TYPE == CbarType::S2Translation`. Calls `mismatch` for each differing register and
     /// returns whether none did.
     pub(in crate::arm_smmu) fn compare_bank_with_hardware(
         &self,
@@ -778,10 +963,15 @@ impl RegShadow {
         ndx: u32,
         mut mismatch: impl FnMut(&str, u32, u64, u64),
     ) -> bool {
-        use regio::{Offset, RwUnsafe};
         let (gr1, bank) = (gr1.raw(), cb.raw());
+        let is_stage2 = self
+            .bank(ndx, BankReg::Cbar)
+            .is_some_and(|v| Cbar::from_value(v as u32).cbar_type() == CbarType::S2Translation);
         let mut ok = true;
         for reg in BANK_REGS {
+            if is_stage2 && reg.is_stage1_only() {
+                continue;
+            }
             let Some(shadow) = self.bank(ndx, reg) else {
                 continue;
             };
