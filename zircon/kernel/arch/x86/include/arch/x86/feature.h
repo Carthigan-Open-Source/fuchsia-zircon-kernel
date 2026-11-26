@@ -286,10 +286,8 @@ enum x86_microarch_list {
 extern "C" {
 // Pre-computed complex features to test for or features that are tested extremely
 // regularly in the system.
-extern bool g_x86_feature_invpcid;
 // Combination of both PCID & INVLPCID features present, and enabled by kernel cmdline option.
 extern bool g_x86_feature_pcid_enabled;
-extern bool g_x86_feature_has_smap;
 extern bool g_hypervisor_has_pv_clock;
 }
 

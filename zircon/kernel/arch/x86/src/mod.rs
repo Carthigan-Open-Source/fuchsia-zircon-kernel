@@ -38,8 +38,9 @@ pub mod ioapic;
 mod ioport;
 mod ioport_ffi;
 pub mod lapic;
+pub mod mmu;
+mod mmu_ffi;
 mod mmu_mem_types;
-mod mmu_mem_types_ffi;
 pub mod mp;
 mod mp_ffi;
 #[cfg(any(console_enabled, ktest))]
@@ -76,6 +77,7 @@ pub use debugger::{
     set_return_instruction_pointer as arch_set_return_instruction_pointer,
 };
 pub use ioport::IoBitmap;
+pub use mmu::handoff_page_tables_from_physboot;
 pub use mp::{arch_curr_cpu_num, arch_get_restricted_flag};
 pub use restricted::{
     ArchSavedNormalState, dump, enter_full, enter_restricted,
@@ -258,46 +260,6 @@ zr::static_assert!(
 );
 
 pub const MMU_GUEST_SIZE_SHIFT: usize = aspace_bindings::MMU_GUEST_SIZE_SHIFT as usize;
-
-/// x86-64 page table constants and helpers shared with `<arch/x86/mmu.h>` and
-/// `<page_tables/x86/constants.h>`.
-pub mod mmu {
-    use core::ptr;
-
-    use crate::kernel::types::PAddr;
-    use crate::vm::physmap::paddr_to_physmap;
-
-    use super::aspace_bindings;
-
-    pub const NO_OF_PT_ENTRIES: usize = aspace_bindings::NO_OF_PT_ENTRIES as usize;
-    pub const PDP_SHIFT: usize = aspace_bindings::PDP_SHIFT as usize;
-    pub const PD_SHIFT: usize = aspace_bindings::PD_SHIFT as usize;
-    pub const PT_SHIFT: usize = aspace_bindings::PT_SHIFT as usize;
-    pub const ADDR_OFFSET: usize = aspace_bindings::ADDR_OFFSET as usize;
-
-    pub const X86_MMU_PG_P: u64 = aspace_bindings::X86_MMU_PG_P as u64;
-    pub const X86_MMU_PG_RW: u64 = aspace_bindings::X86_MMU_PG_RW as u64;
-    pub const X86_MMU_PG_G: u64 = aspace_bindings::X86_MMU_PG_G as u64;
-    pub const X86_MMU_PG_NX: u64 = aspace_bindings::X86_MMU_PG_NX as u64;
-    pub const X86_FLAGS_MASK: u64 = aspace_bindings::X86_FLAGS_MASK as u64;
-
-    pub const X86_KERNEL_KASAN_RW_PT_FLAGS: u64 =
-        aspace_bindings::X86_KERNEL_KASAN_RW_PT_FLAGS as u64;
-    pub const X86_KERNEL_KASAN_PD_FLAGS: u64 = aspace_bindings::X86_KERNEL_KASAN_PD_FLAGS as u64;
-
-    unsafe extern "C" {
-        static upper_512gib_page_table_phys: usize;
-    }
-
-    /// Returns a pointer to the upper 512 GiB PDP table in the physmap.
-    #[cfg_attr(sanitize = "address", sanitize(address = "off"))]
-    pub fn x86_upper_512gib_page_table() -> *mut u64 {
-        // SAFETY: `upper_512gib_page_table_phys` is initialized once in `start.S` before any C or
-        // Rust code runs and never modified thereafter.
-        let phys = unsafe { upper_512gib_page_table_phys };
-        ptr::with_exposed_provenance_mut::<u64>(paddr_to_physmap(PAddr(phys)).0)
-    }
-}
 
 #[cfg(ktest)]
 /// Architecture unit tests for x86.

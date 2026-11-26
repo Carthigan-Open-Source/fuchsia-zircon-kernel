@@ -65,18 +65,20 @@ const CPUID_EXT_LEN: usize =
 const EMPTY_CPUID_LEAF: CpuidLeaf = CpuidLeaf { a: 0, b: 0, c: 0, d: 0 };
 
 /// Wrapper around `UnsafeCell<T>` for globals written exclusively on the boot CPU during
-/// single-threaded early boot (`early_init_percpu` / `cpu_feature_init`) prior to SMP bringup,
-/// and read-only thereafter (except leaf `0x6` of `CPUID`, whose 32-bit registers are accessed via
-/// `AtomicU32::from_ptr` during `cpu_feature_late_init_percpu`).
+/// single-threaded early boot (e.g. `start.S`, `early_init_percpu`, `cpu_feature_init`, or
+/// `mmu::early_init`) prior to SMP bringup, and read-only thereafter (except leaf `0x6` of
+/// `CPUID`, whose 32-bit registers are accessed via `AtomicU32::from_ptr` during
+/// `cpu_feature_late_init_percpu`). Shared with `mmu`.
 ///
 /// Statics exported to C++ and assembly via `#[unsafe(export_name)]` follow the same protocol: C++
-/// (`arch/x86/feature.h`) and assembly only read them after the single-threaded boot writes, never
-/// store to them, and access `_cpuid[6]` exclusively through `ktl::atomic_ref<uint32_t>`.
+/// (`arch/x86/feature.h`) and assembly only read them after the single-threaded boot writes (or
+/// write once in `start.S` before any Rust code runs), and access `_cpuid[6]` exclusively through
+/// `ktl::atomic_ref<uint32_t>`.
 #[repr(transparent)]
-struct BootStatic<T>(UnsafeCell<T>);
+pub(super) struct BootStatic<T>(UnsafeCell<T>);
 
 impl<T> BootStatic<T> {
-    const fn new(val: T) -> Self {
+    pub(super) const fn new(val: T) -> Self {
         Self(UnsafeCell::new(val))
     }
 
@@ -84,17 +86,18 @@ impl<T> BootStatic<T> {
     // control atomic coverage counter updates.
     #[coverage(off)]
     #[inline(always)]
-    const fn get(&self) -> *mut T {
+    pub(super) const fn get(&self) -> *mut T {
         self.0.get()
     }
 }
 
-// SAFETY: `BootStatic<T>` is a module-private wrapper whose only `&self` method (`get`) returns
-// `*mut T` without dereferencing it, so safe code cannot perform unsynchronized reads or writes
-// through `&BootStatic<T>`. All `unsafe` dereferences in this module uphold single-threaded
-// early-boot initialization before SMP bringup (or `AtomicU32` synchronization for `CPUID` leaf
-// `0x6`). `T: Send` permits values written on CPU 0 to be read by value on other CPUs, and
-// `T: Sync` permits shared references formed after initialization to be used across threads.
+// SAFETY: `BootStatic<T>` is an `arch::x86`-internal wrapper whose only `&self` method (`get`)
+// returns `*mut T` without dereferencing it, so safe code cannot perform unsynchronized reads or
+// writes through `&BootStatic<T>`. All `unsafe` dereferences in `feature` and `mmu` uphold
+// single-threaded early-boot initialization before SMP bringup (or `AtomicU32` synchronization
+// for `CPUID` leaf `0x6`). `T: Send` permits values written on CPU 0 to be read by value on other
+// CPUs, and `T: Sync` permits shared references formed after initialization to be used across
+// threads.
 unsafe impl<T: Send + Sync> Sync for BootStatic<T> {}
 
 // SAFETY: `_cpuid` is a globally unique linker symbol matching the `extern "C"` array declaration
@@ -178,9 +181,7 @@ static MODEL_INFO: BootStatic<X86ModelInfo> = BootStatic::new(X86ModelInfo {
 /// Whether the FSGSBASE instructions are supported.
 static G_X86_FEATURE_FSGSBASE: BootStatic<bool> = BootStatic::new(false);
 
-// SAFETY: `g_x86_feature_invpcid` is a globally unique linker symbol matching `extern bool` in
-// `arch/x86/feature.h`.
-#[unsafe(export_name = "g_x86_feature_invpcid")]
+/// Whether the `INVPCID` instruction is supported.
 static G_X86_FEATURE_INVPCID: BootStatic<bool> = BootStatic::new(false);
 
 /// Combination of both PCID & INVPCID features present, and enabled by kernel cmdline option.
@@ -189,9 +190,7 @@ static G_X86_FEATURE_INVPCID: BootStatic<bool> = BootStatic::new(false);
 #[unsafe(export_name = "g_x86_feature_pcid_enabled")]
 static G_X86_FEATURE_PCID_ENABLED: BootStatic<bool> = BootStatic::new(false);
 
-// SAFETY: `g_x86_feature_has_smap` is a globally unique linker symbol matching `extern bool` in
-// `arch/x86/feature.h`.
-#[unsafe(export_name = "g_x86_feature_has_smap")]
+/// Whether Supervisor Mode Access Prevention (SMAP) is supported.
 static G_X86_FEATURE_HAS_SMAP: BootStatic<bool> = BootStatic::new(false);
 
 static G_HAS_MELTDOWN: BootStatic<bool> = BootStatic::new(false);
@@ -760,6 +759,20 @@ pub fn x86_feature_has_smap() -> bool {
 pub fn x86_feature_fsgsbase() -> bool {
     // SAFETY: Written once on CPU 0 in `early_init_percpu` before secondary CPUs start.
     unsafe { G_X86_FEATURE_FSGSBASE.get().read() }
+}
+
+/// Returns whether the CPU supports the `INVPCID` instruction.
+#[inline]
+pub(super) fn x86_feature_invpcid() -> bool {
+    // SAFETY: Written once on CPU 0 in `early_init_percpu` before secondary CPUs start.
+    unsafe { G_X86_FEATURE_INVPCID.get().read() }
+}
+
+/// Returns whether PCID and INVPCID are both supported and enabled by kernel boot options.
+#[inline]
+pub(super) fn x86_feature_pcid_enabled() -> bool {
+    // SAFETY: Written once on CPU 0 in `cpu_feature_init` before secondary CPUs start.
+    unsafe { G_X86_FEATURE_PCID_ENABLED.get().read() }
 }
 
 /// Retrieve the specified subleaf. This function is not cached.

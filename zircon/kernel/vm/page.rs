@@ -671,6 +671,35 @@ impl VmPage {
         // are thread-safe.
         unsafe { &(*self.object_ptr()).page_queue_priv }
     }
+
+    /// Returns a raw pointer to the `mmu` union variant.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `mmu` is the currently active union variant (the page is in
+    /// [`VmPageState::MMU`] state).
+    #[inline]
+    unsafe fn mmu_ptr(&self) -> *mut VmPageMmuState {
+        // SAFETY: Projecting a raw pointer through the `UnsafeCell` to the active union variant
+        // creates no reference.
+        unsafe { &raw mut (*self.state_union.get()).mmu }
+    }
+
+    /// Sets the number of valid mappings tracked in this page table page.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `mmu` is the currently active union variant (the page is in
+    /// [`VmPageState::MMU`] state), and that no other thread can access `mmu.num_mappings` for
+    /// the duration of the call: either the caller exclusively owns the page, or the caller holds
+    /// the address space lock protecting `mmu.num_mappings`.
+    #[inline]
+    pub unsafe fn set_num_mappings(&self, count: u32) {
+        // SAFETY: The caller guarantees `mmu` is the active union variant and either exclusive
+        // ownership or holding the address space lock protecting `mmu.num_mappings`; the field is
+        // written through a raw unaligned projection (see `mmu_ptr`).
+        unsafe { (&raw mut (*self.mmu_ptr()).num_mappings).write_unaligned(count) };
+    }
 }
 
 impl Default for VmPage {
@@ -1056,6 +1085,23 @@ impl VmPagePtr {
     pub unsafe fn is_always_need(self) -> bool {
         // SAFETY: Safety deferred to caller per function safety preconditions.
         unsafe { self.as_ref().is_always_need() }
+    }
+
+    /// Sets the number of valid mappings tracked in this page table page.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `self` points to a valid, live [`VmPage`], that `mmu` is the
+    /// currently active union variant (the page is in [`VmPageState::MMU`] state), and that no
+    /// other thread can access `mmu.num_mappings` for the duration of the call: either the caller
+    /// exclusively owns the page, or the caller holds the address space lock protecting
+    /// `mmu.num_mappings`.
+    #[inline]
+    pub unsafe fn set_num_mappings(self, count: u32) {
+        // SAFETY: The caller guarantees `self` points to a valid, live `VmPage` and upholds
+        // `VmPage::set_num_mappings`'s preconditions (active `mmu` variant, exclusive ownership
+        // or holding the address space lock protecting `mmu.num_mappings`).
+        unsafe { self.as_ref().set_num_mappings(count) }
     }
 
     /// Return the current VmPageState of this page.

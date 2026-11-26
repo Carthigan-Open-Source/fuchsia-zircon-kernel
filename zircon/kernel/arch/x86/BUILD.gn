@@ -205,7 +205,6 @@ source_set("x86") {
     "//zircon/kernel/lib/counters",
     "//zircon/kernel/lib/debuglog",
     "//zircon/kernel/lib/fbl",
-    "//zircon/kernel/lib/id_allocator",
     "//zircon/kernel/lib/init",
     "//zircon/kernel/lib/instrumentation",
     "//zircon/kernel/lib/ktl",
@@ -254,7 +253,10 @@ kernel_bindgen_crate("arch-x86-vm-bindings") {
   cpp = true
   non_rust_deps = [ ":headers" ]
   raw_lines = [ "#![no_std]" ]
-  var_allowlist = [ "kX86CanonicalAddressMask" ]
+  var_allowlist = [
+    "kX86CanonicalAddressMask",
+    "kX86VAddrBits",
+  ]
   expect_lints = [ "non_upper_case_globals" ]
   notice_year = 2026
 }
@@ -469,8 +471,9 @@ kernel_rust_mod("arch-x86-rs") {
     "src/ioport.rs",
     "src/ioport_ffi.rs",
     "src/lapic.rs",
+    "src/mmu.rs",
+    "src/mmu_ffi.rs",
     "src/mmu_mem_types.rs",
-    "src/mmu_mem_types_ffi.rs",
     "src/mod.rs",
     "src/mp.rs",
     "src/mp_ffi.rs",
@@ -519,6 +522,7 @@ kernel_rust_mod("arch-x86-rs") {
     "//zircon/kernel/lib/arch:arch-rs",
     "//zircon/kernel/lib/boot-options:boot-options-rs",
     "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/id_allocator:id-allocator-rs",
     "//zircon/kernel/lib/init:init_rust",
     "//zircon/kernel/lib/libc:rust",
     "//zircon/kernel/lib/page:page-rs",

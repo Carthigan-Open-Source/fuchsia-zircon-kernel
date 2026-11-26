@@ -5,15 +5,11 @@
 // https://opensource.org/licenses/MIT
 #include "arch/x86/mmu.h"
 
-#include <align.h>
 #include <assert.h>
 #include <lib/arch/sysreg.h>
-#include <lib/arch/x86/boot-cpuid.h>
 #include <lib/arch/x86/system.h>
 #include <lib/counters.h>
-#include <lib/id_allocator.h>
 #include <lib/page/size.h>
-#include <lib/zircon-internal/macros.h>
 #include <trace.h>
 #include <zircon/errors.h>
 #include <zircon/types.h>
@@ -24,10 +20,7 @@
 #include <arch/x86/feature.h>
 #include <arch/x86/hypervisor/invalidate.h>
 #include <arch/x86/hypervisor/vmx_state.h>
-#include <arch/x86/mmu_mem_types.h>
 #include <kernel/mp.h>
-#include <ktl/span.h>
-#include <phys/handoff/handoff.h>
 #include <vm/arch_vm_aspace.h>
 #include <vm/physmap.h>
 #include <vm/pmm.h>
@@ -54,183 +47,35 @@ KCOUNTER(context_switches_pcid, "mmu.context_switches_pcid")
 
 static_assert(X86_PAGE_SIZE == kPageSize);
 
-/* Default address width including virtual/physical address.
- * newer versions fetched below */
-static uint8_t g_max_vaddr_width = 48;
-extern "C" uint8_t g_max_paddr_width = 32;
-
-/* True if the system supports 1GB pages */
-static bool supports_huge_pages = false;
-
-/* a global bitmap to track which PCIDs are in use */
-using PCIDAllocator = id_allocator::IdAllocator<uint16_t, 4096, 1>;
-static lazy_init::LazyInit<PCIDAllocator> pcid_allocator;
-
-// The physical address of the root page table, initialized in start.S.
-paddr_t root_page_table_phys;
+// TODO(https://fxbug.dev/565800638): Remove these temporary FFI declarations once
+// X86PageTableMmu, X86PageTableEpt, and X86ArchVmAspace are ported to Rust.
+extern "C" {
+extern paddr_t root_page_table_phys;
+bool rust_x86_mmu_check_vaddr(vaddr_t vaddr);
+bool rust_x86_mmu_supports_huge_pages();
+uint64_t rust_x86_num_handoff_mmu_pages();
+zx_status_t rust_x86_pcid_try_alloc(uint16_t* out_pcid);
+zx_status_t rust_x86_pcid_free(uint16_t pcid);
+void rust_x86_invlpg(vaddr_t addr);
+void rust_x86_invpcid_va_pcid(vaddr_t addr, uint16_t pcid);
+void rust_x86_tlb_nonglobal_invalidate(uint16_t pcid);
+void rust_x86_tlb_global_invalidate();
+}
 
 static pt_entry_t* root_page_table() {
   return reinterpret_cast<pt_entry_t*>(paddr_to_physmap(root_page_table_phys));
 }
-
-// The physical address of the last entry of the root page table, which covers
-// the upper 512 GiB of the address space.
-paddr_t upper_512gib_page_table_phys;
-
-#if __has_feature(address_sanitizer)
-volatile pt_entry_t kasan_shadow_pt[NO_OF_PT_ENTRIES] __ALIGNED(kPageSize);  // Leaf page tables
-volatile pt_entry_t kasan_shadow_pd[NO_OF_PT_ENTRIES] __ALIGNED(kPageSize);  // Page directories
-// TODO(https://fxbug.dev/42104852): Share this with the vm::zero_page
-volatile uint8_t kasan_zero_page[kPageSize] __ALIGNED(kPageSize);
-#endif
-
-// The number of pages occupied by page tables handed off from physboot. This
-// is incremented in X86ArchVmAspace::HandoffPageTablesFromPhysboot() below.
-static uint64_t num_handoff_mmu_pages = 0;
 
 // When this bit is set in the source operand of a MOV CR3, TLB entries and paging structure
 // caches for the active PCID may be preserved. If the bit is clear, entries will be cleared.
 // See Intel Volume 3A, 4.10.4.1
 #define X86_PCID_CR3_SAVE_ENTRIES (63)
 
-/**
- * @brief  check if the virtual address is canonical
- */
-bool x86_is_vaddr_canonical(vaddr_t vaddr) {
-  // If N is the number of address bits in use for a virtual address, then the
-  // address is canonical if bits [N - 1, 63] are all either 0 (the low half of
-  // the valid addresses) or 1 (the high half).
-  return ((vaddr & kX86CanonicalAddressMask) == 0) ||
-         ((vaddr & kX86CanonicalAddressMask) == kX86CanonicalAddressMask);
-}
-
-/**
- * @brief  check if the virtual address is aligned and canonical
- */
-static bool x86_mmu_check_vaddr(vaddr_t vaddr) {
-  /* Check to see if the address is PAGE aligned */
-  if (!IS_ROUNDED(vaddr, kPageSize))
-    return false;
-
-  return x86_is_vaddr_canonical(vaddr);
-}
-
-/**
- * @brief  check if the physical address is valid and aligned
- */
-bool x86_mmu_check_paddr(paddr_t paddr) {
-  uint64_t max_paddr;
-
-  /* Check to see if the address is PAGE aligned */
-  if (!IS_ROUNDED(paddr, kPageSize))
-    return false;
-
-  max_paddr = ((uint64_t)1ull << g_max_paddr_width) - 1;
-
-  return paddr <= max_paddr;
-}
-
-static void invlpg(vaddr_t addr) {
-  __asm__ volatile("invlpg %0" ::"m"(*reinterpret_cast<uint8_t*>(addr)));
-}
-
-struct InvpcidDescriptor {
-  uint64_t pcid{};
-  uint64_t address{};
-};
-
-static void invpcid(InvpcidDescriptor desc, uint64_t mode) {
-  __asm__ volatile("invpcid %0, %1" ::"m"(desc), "r"(mode));
-}
-
-static void invpcid_va_pcid(vaddr_t addr, uint16_t pcid) {
-  // Mode 0 of INVPCID takes both the virtual address + pcid and locally shoots
-  // down non global pages with it on the current cpu.
-  uint64_t mode = 0;
-  InvpcidDescriptor desc = {
-      .pcid = pcid,
-      .address = addr,
-  };
-
-  invpcid(desc, mode);
-}
-
-static void invpcid_pcid_all(uint16_t pcid) {
-  // Mode 1 of INVPCID takes only the pcid and locally shoots down all non global
-  // pages tagged with it on the current cpu.
-  uint64_t mode = 1;
-  InvpcidDescriptor desc = {
-      .pcid = pcid,
-      .address = 0,
-  };
-
-  invpcid(desc, mode);
-}
-
-static void invpcid_all_including_global() {
-  // Mode 2 of INVPCID shoots down all tlb entries in all pcids including global pages
-  // on the current cpu.
-  uint64_t mode = 2;
-  InvpcidDescriptor desc = {
-      .pcid = 0,
-      .address = 0,
-  };
-
-  invpcid(desc, mode);
-}
-
-static void invpcid_all_excluding_global() {
-  // Mode 3 of INVPCID shoots down all tlb entries in all pcids excluding global pages
-  // on the current cpu.
-  uint64_t mode = 3;
-  InvpcidDescriptor desc = {
-      .pcid = 0,
-      .address = 0,
-  };
-
-  invpcid(desc, mode);
-}
-
-/**
- * @brief  invalidate all TLB entries for the given PCID, excluding global entries
- */
-static void x86_tlb_nonglobal_invalidate(uint16_t pcid) {
-  if (g_x86_feature_invpcid) {
-    // If using PCID, make sure we invalidate all entries in all PCIDs.
-    // If just using INVPCID, take advantage of the fancier instruction.
-    if (pcid != MMU_X86_UNUSED_PCID) {
-      invpcid_pcid_all(pcid);
-    } else {
-      invpcid_all_excluding_global();
-    }
-  } else {
-    // Read CR3 and immediately write it back.
-    arch::X86Cr3::Read().Write();
-  }
-}
-
-/**
- * @brief  invalidate all TLB entries for all contexts, including global entries
- */
-static void x86_tlb_global_invalidate() {
-  if (g_x86_feature_invpcid) {
-    // If using PCID, make sure we invalidate all entries in all PCIDs.
-    // If just using INVPCID, take advantage of the fancier instruction.
-    invpcid_all_including_global();
-  } else {
-    // See Intel 3A section 4.10.4.1
-    auto cr4 = arch::X86Cr4::Read();
-    DEBUG_ASSERT(cr4.pge());  // Global pages *must* be enabled.
-    cr4.set_pge(false).Write();
-    cr4.set_pge(true).Write();
-  }
-}
-
 // X86PageTableMmu
 
 bool X86PageTableMmu::check_paddr(paddr_t paddr) { return x86_mmu_check_paddr(paddr); }
 
-bool X86PageTableMmu::check_vaddr(vaddr_t vaddr) { return x86_mmu_check_vaddr(vaddr); }
+bool X86PageTableMmu::check_vaddr(vaddr_t vaddr) { return rust_x86_mmu_check_vaddr(vaddr); }
 
 bool X86PageTableMmu::supports_page_size(PageTableLevel level) {
   DEBUG_ASSERT(level != PageTableLevel::PT_L);
@@ -238,7 +83,7 @@ bool X86PageTableMmu::supports_page_size(PageTableLevel level) {
     case PageTableLevel::PD_L:
       return true;
     case PageTableLevel::PDP_L:
-      return supports_huge_pages;
+      return rust_x86_mmu_supports_huge_pages();
     case PageTableLevel::PML4_L:
       return false;
     default:
@@ -452,7 +297,7 @@ void X86PageTableMmu::TlbInvalidate(const PendingTlbInvalidation* pending) {
     if (context->pending->full_shootdown || context->is_shared) {
       if (context->pending->contains_global) {
         kcounter_add(tlb_invalidations_full_global_received, 1);
-        x86_tlb_global_invalidate();
+        rust_x86_tlb_global_invalidate();
       } else {
         kcounter_add(tlb_invalidations_full_nonglobal_received, 1);
         if (context->is_shared || !g_x86_feature_pcid_enabled) {
@@ -460,15 +305,15 @@ void X86PageTableMmu::TlbInvalidate(const PendingTlbInvalidation* pending) {
           // * We are invalidating an entry from a shared aspace, which runs under many different
           //   PCIDs.
           // * PCIDs are disabled.
-          x86_tlb_nonglobal_invalidate(MMU_X86_UNUSED_PCID);
+          rust_x86_tlb_nonglobal_invalidate(MMU_X86_UNUSED_PCID);
         } else {
           if (curr_cpu_bit & context->target_mask) {
-            x86_tlb_nonglobal_invalidate(context->pcid);
+            rust_x86_tlb_nonglobal_invalidate(context->pcid);
           }
           if (curr_cpu_bit & context->target_unified_mask) {
             DEBUG_ASSERT(context->unified_pcid != MMU_X86_UNUSED_PCID);
             // If there's an associated unified PCID, invalidate that PCID too.
-            x86_tlb_nonglobal_invalidate(context->unified_pcid);
+            rust_x86_tlb_nonglobal_invalidate(context->unified_pcid);
           }
         }
       }
@@ -490,7 +335,7 @@ void X86PageTableMmu::TlbInvalidate(const PendingTlbInvalidation* pending) {
           if (item.is_global() || context->pcid == MMU_X86_UNUSED_PCID) {
             // If this is a global page or does not belong to a special PCID, then use an invlpg
             // instruction to invalidate the address of the page.
-            invlpg(item.addr());
+            rust_x86_invlpg(item.addr());
           } else {
             // This item does not contain a global page and has a valid PCID.
             // Start by invalidating the target PCID if it is running (or has run) on this CPU.
@@ -498,12 +343,12 @@ void X86PageTableMmu::TlbInvalidate(const PendingTlbInvalidation* pending) {
               if (context->target_root_ptable == current_root_ptable) {
                 // If the CPU we're running on is running the target aspace, then run an invlpg to
                 // flush the address from our TLB.
-                invlpg(item.addr());
+                rust_x86_invlpg(item.addr());
               } else {
                 // In this case, the target aspace is not actively running on this CPU, but we know
                 // that the CPU ran this aspace in the past. Therefore, we have to flush this PCID
                 // using an invpcid.
-                invpcid_va_pcid(item.addr(), context->pcid);
+                rust_x86_invpcid_va_pcid(item.addr(), context->pcid);
               }
             }
 
@@ -512,13 +357,13 @@ void X86PageTableMmu::TlbInvalidate(const PendingTlbInvalidation* pending) {
               if (context->target_unified_ptable == current_root_ptable) {
                 // If the unified aspace is currently active on this CPU, then just run an invlpg to
                 // flush the entry.
-                invlpg(item.addr());
+                rust_x86_invlpg(item.addr());
               } else {
                 DEBUG_ASSERT(context->unified_pcid != MMU_X86_UNUSED_PCID);
                 // In this case, a unified aspace exists but is not currently active on this CPU.
                 // However, we know that this CPU has ran the unified aspace in the past, so flush
                 // its PCID using an invpcid.
-                invpcid_va_pcid(item.addr(), context->unified_pcid);
+                rust_x86_invpcid_va_pcid(item.addr(), context->unified_pcid);
               }
             }
           }
@@ -586,7 +431,7 @@ bool X86PageTableEpt::allowed_flags(arch_mmu_flags_t flags) {
 
 bool X86PageTableEpt::check_paddr(paddr_t paddr) { return x86_mmu_check_paddr(paddr); }
 
-bool X86PageTableEpt::check_vaddr(vaddr_t vaddr) { return x86_mmu_check_vaddr(vaddr); }
+bool X86PageTableEpt::check_vaddr(vaddr_t vaddr) { return rust_x86_mmu_check_vaddr(vaddr); }
 
 bool X86PageTableEpt::supports_page_size(PageTableLevel level) {
   DEBUG_ASSERT(level != PageTableLevel::PT_L);
@@ -700,7 +545,7 @@ zx_status_t X86PageTableMmu::InitKernel(void* ctx,
   virt_ = (pt_entry_t*)X86_PHYS_TO_VIRT(root_page_table_phys);
   page_ = Pmm::Node().PaddrToPage(root_page_table_phys);
   ctx_ = ctx;
-  pages_ = num_handoff_mmu_pages;
+  pages_ = rust_x86_num_handoff_mmu_pages();
   use_global_mappings_ = true;
   return ZX_OK;
 }
@@ -874,13 +719,14 @@ zx_status_t X86ArchVmAspace::InitUnified(ArchVmAspaceInterface& shared,
 
 zx_status_t X86ArchVmAspace::AllocatePCID() {
   DEBUG_ASSERT(g_x86_feature_pcid_enabled);
-  zx::result<uint16_t> result = pcid_allocator->TryAlloc();
-  if (result.is_error()) {
+  uint16_t pcid = MMU_X86_UNUSED_PCID;
+  zx_status_t status = rust_x86_pcid_try_alloc(&pcid);
+  if (status != ZX_OK) {
     // TODO(https://fxbug.dev/42075323): Implement some kind of PCID recycling.
     LTRACEF("X86: ran out of PCIDs when assigning new aspace\n");
     return ZX_ERR_NO_RESOURCES;
   }
-  pcid_ = result.value();
+  pcid_ = pcid;
   DEBUG_ASSERT(pcid_ != MMU_X86_UNUSED_PCID && pcid_ < 4096);
 
   // Start off with all cpus marked as dirty so the first context switch on any cpu
@@ -906,8 +752,8 @@ zx_status_t X86ArchVmAspace::Destroy() {
     } else {
       static_cast<X86PageTableMmu*>(pt_)->Destroy(base_, size_);
       if (pcid_ != MMU_X86_UNUSED_PCID) {
-        auto result = pcid_allocator->Free(pcid_);
-        DEBUG_ASSERT(result.is_ok());
+        [[maybe_unused]] zx_status_t status = rust_x86_pcid_free(pcid_);
+        DEBUG_ASSERT(status == ZX_OK);
       }
     }
   }
@@ -1096,109 +942,4 @@ vaddr_t X86ArchVmAspace::PickSpot(vaddr_t base, vaddr_t end, vaddr_t align, size
                                   arch_mmu_flags_t mmu_flags) {
   canary_.Assert();
   return RoundUpPageSize(base);
-}
-
-void X86ArchVmAspace::HandoffPageTablesFromPhysboot(VmPageDoublyLinkedList* mmu_pages) {
-  while (vm_page_t* page = mmu_pages->pop_front()) {
-    page->set_state(vm_page_state::MMU);
-
-    ktl::span entries{
-        reinterpret_cast<pt_entry_t*>(paddr_to_physmap(page->paddr())),
-        kPageSize / sizeof(pt_entry_t),
-    };
-    page->mmu.num_mappings = 0;
-    for (pt_entry_t entry : entries) {
-      if ((entry & X86_MMU_PG_P) != 0) {
-        page->mmu.num_mappings++;
-      }
-    }
-    page->set_state(vm_page_state::MMU);
-    ++num_handoff_mmu_pages;
-  }
-}
-
-uint32_t arch_address_tagging_features() { return 0; }
-
-void x86_mmu_early_init() {
-  root_page_table_phys = arch::X86Cr3::Read().base();
-
-  x86_mmu_percpu_init();
-
-  x86_mmu_mem_type_init();
-
-  // Unmap the lower identity mapping.
-  root_page_table()[0] = 0;
-
-  // As we are still in early init code we cannot use the general page invalidation mechanisms,
-  // specifically ones that might use mp_sync_exec or kcounters, so just drop the entire tlb.
-  x86_tlb_global_invalidate();
-
-  /* get the address width from the CPU */
-  auto vaddr_width =
-      static_cast<uint8_t>(arch::BootCpuid<arch::CpuidAddressSizeInfo>().linear_addr_bits());
-  auto paddr_width =
-      static_cast<uint8_t>(arch::BootCpuid<arch::CpuidAddressSizeInfo>().phys_addr_bits());
-
-  supports_huge_pages = x86_feature_test(X86_FEATURE_HUGE_PAGE);
-
-  /* if we got something meaningful, override the defaults.
-   * some combinations of cpu on certain emulators seems to return
-   * nonsense paddr widths (1), so trim it. */
-  if (paddr_width > g_max_paddr_width) {
-    g_max_paddr_width = paddr_width;
-  }
-
-  if (vaddr_width > g_max_vaddr_width) {
-    g_max_vaddr_width = vaddr_width;
-  }
-
-  LTRACEF("paddr_width %u vaddr_width %u\n", g_max_paddr_width, g_max_vaddr_width);
-
-  pcid_allocator.Initialize();
-}
-
-void x86_mmu_init() {
-  printf("MMU: max physical address bits %u max virtual address bits %u\n", g_max_paddr_width,
-         g_max_vaddr_width);
-  if (g_x86_feature_pcid_enabled) {
-    printf("MMU: Using PCID + INVPCID\n");
-  } else if (g_x86_feature_invpcid) {
-    printf("MMU: Using INVPCID\n");
-  }
-
-  ASSERT_MSG(g_max_vaddr_width >= kX86VAddrBits,
-             "Maximum number of virtual address bits (%u) is less than the assumed number of bits"
-             " being used (%u)\n",
-             g_max_vaddr_width, kX86VAddrBits);
-}
-
-void x86_mmu_prevm_init() {
-  // Use of PCID is detected late and on the boot cpu is this happens after x86_mmu_percpu_init
-  // and so we enable it again here. For other CPUs, and when coming in and out of suspend, it
-  // will happen correctly in x86_mmu_percpu_init.
-  arch::X86Cr4 cr4 = arch::X86Cr4::Read();
-  cr4.set_pcide(g_x86_feature_pcid_enabled);
-  cr4.Write();
-}
-
-void x86_mmu_percpu_init() {
-  arch::X86Cr0::Read()
-      .set_wp(true)   // Set write protect.
-      .set_nw(false)  // Clear not-write-through.
-      .set_cd(false)  // Clear cache-disable.
-      .Write();
-
-  // Set or clear the SMEP & SMAP & PCIDE bits in CR4 based on features we've detected.
-  // Make sure global pages are enabled.
-  arch::X86Cr4 cr4 = arch::X86Cr4::Read();
-  cr4.set_smep(x86_feature_test(X86_FEATURE_SMEP));
-  cr4.set_smap(g_x86_feature_has_smap);
-  cr4.set_pcide(g_x86_feature_pcid_enabled);
-  cr4.set_pge(true);
-  cr4.Write();
-
-  // Set NXE bit in X86_MSR_IA32_EFER.
-  uint64_t efer_msr = read_msr(X86_MSR_IA32_EFER);
-  efer_msr |= X86_EFER_NXE;
-  write_msr(X86_MSR_IA32_EFER, efer_msr);
 }

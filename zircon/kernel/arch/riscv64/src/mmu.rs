@@ -407,8 +407,7 @@ pub unsafe extern "C" fn arch_zero_page(ptr: *mut core::ffi::c_void) {
 }
 
 /// Query hardware address tagging capabilities. Returns 0 for RISC-V 64.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_address_tagging_features() -> u32 {
+pub fn arch_address_tagging_features() -> u32 {
     0
 }
 

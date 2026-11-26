@@ -16,9 +16,7 @@ use init::{LK_INIT_LEVEL_EARLIEST, LK_INIT_LEVEL_THREADING, LkInitFlags, LkInitL
 use kprint::kprintln;
 use libc::stdio::FILE;
 
-use super::arch_ffi::{
-    x86_mmu_early_init, x86_mmu_init, x86_mmu_percpu_init, x86_mmu_prevm_init, x86_uspace_entry,
-};
+use super::arch_ffi::x86_uspace_entry;
 #[cfg(sanitize = "safestack")]
 use super::mp::ZX_TLS_UNSAFE_SP_OFFSET;
 use super::mp::{
@@ -29,7 +27,7 @@ use super::registers::{
 };
 use super::vm::{is_kernel_address, is_valid_user_pc};
 use super::x86::{read_msr, write_msr, x86_cli, x86_get_cr0, x86_hlt};
-use super::{Iframe, USER_CODE_64_SELECTOR, USER_DATA_SELECTOR, UserEntryState, feature};
+use super::{Iframe, USER_CODE_64_SELECTOR, USER_DATA_SELECTOR, UserEntryState, feature, mmu};
 use crate::kernel::mp;
 use crate::kernel::thread::{self, Thread};
 use crate::top::main::lk_secondary_cpu_entry;
@@ -41,12 +39,26 @@ const LOCAL_TRACE: u32 = 0;
 ///
 /// # Safety
 ///
-/// The caller must ensure that this function is called once on CPU 0 during early boot before the
-/// VM and heap are initialized.
+/// The caller must ensure that:
+/// - This function is called once on CPU 0 during single-threaded early boot before the VM, heap,
+///   or SMP bringup, and before any concurrent access to MMU globals or the PCID allocator.
+/// - The current privilege level is CPL 0 and interrupts are disabled (`ints_disabled()`).
+/// - `post_handoff_bootstrap` (establishing the physmap covering `CR3.base()` and initializing
+///   `%gs.base`) and `feature::early_init_percpu` (populating the boot CPUID cache) have
+///   completed, and this runs before `feature::cpu_feature_init` (so PCID is still disabled and
+///   `cpu_feature_init` is not running concurrently).
+/// - Architectural MTRR and PAT MSRs are accessible on CPU 0.
+/// - No executing code, active stack, or live Rust references reside in the lower 512 GiB
+///   identity mapping (`PML4[0]`).
 #[inline]
 pub unsafe fn early_init() {
-    // SAFETY: Caller guarantees single-CPU early boot context on CPU 0.
-    unsafe { x86_mmu_early_init() };
+    // SAFETY: Caller guarantees one-time single-threaded early boot on CPU 0 at CPL 0 with
+    // interrupts disabled (`ints_disabled()`) before SMP bringup or concurrent MMU/PCID accesses,
+    // after `post_handoff_bootstrap` (physmap covering `CR3.base()` and `%gs.base`) and
+    // `feature::early_init_percpu` and before `feature::cpu_feature_init` (so PCID is still
+    // disabled and `cpu_feature_init` is not running concurrently), with MTRR/PAT MSRs accessible
+    // and no executing code, stack, or live Rust references in `PML4[0]`.
+    unsafe { mmu::early_init() };
 
     // Mark the boot cpu as online here after global constructors have run.
     mp::set_curr_cpu_online();
@@ -56,18 +68,21 @@ pub unsafe fn early_init() {
 ///
 /// # Safety
 ///
-/// The caller must ensure that this function is called once at CPL 0 on CPU 0 during single-CPU
-/// pre-VM boot with interrupts disabled, after `post_handoff_bootstrap` and [`early_init`] have
-/// initialized `%gs.base` and early CPUID state and before any secondary CPUs start.
+/// The caller must ensure that this function is called once at CPL 0 in 64-bit mode on CPU 0
+/// during single-CPU pre-VM boot with interrupts disabled (`ints_disabled()`) and
+/// `CR3[11:0] == 0`, after `post_handoff_bootstrap` and [`early_init`] have initialized `%gs.base`
+/// and early CPUID state and before any secondary CPUs start.
 #[inline]
 pub unsafe fn prevm_init() {
-    // SAFETY: Caller guarantees CPL 0 single-CPU pre-VM boot context on CPU 0 with interrupts
-    // disabled and `%gs.base` and `early_init_percpu` initialized.
+    // SAFETY: Caller guarantees CPL 0 in 64-bit mode on CPU 0 with interrupts disabled
+    // (`ints_disabled()`) and `CR3[11:0] == 0` during single-CPU pre-VM boot after
+    // `post_handoff_bootstrap` and `early_init`. `mmu::prevm_init` runs immediately after
+    // `feature::cpu_feature_init` completes.
     unsafe {
         feature::cpu_feature_init();
         // Perform some MMU initialization that is dependent on having done the previous feature
         // init.
-        x86_mmu_prevm_init();
+        mmu::prevm_init();
     }
 }
 
@@ -96,10 +111,11 @@ pub unsafe fn init() {
 
     feature::feature_debug();
 
+    mmu::init();
+
     // SAFETY: Caller guarantees single-CPU `arch_init` context on CPU 0 after early feature and
     // VM initialization.
     unsafe {
-        x86_mmu_init();
         super::descriptor::gdt_setup();
         super::idt::idt_setup_readonly();
     }
@@ -221,9 +237,18 @@ pub unsafe fn enter_uspace(iframe: *const Iframe) -> ! {
 
 /// # Safety
 ///
-/// The caller must ensure that `%gs.base` and `x86_init_percpu(cpu_num)` have been initialized on
-/// `cpu_num`, `aps_still_booting` points to the active bootstrap bitmask until this CPU's bit is
-/// cleared, and `thread` points to the secondary CPU's live (not freed) bootstrap `Thread`.
+/// The caller must ensure that:
+/// - This function is called at CPL 0 in 64-bit mode with interrupts disabled (`ints_disabled()`)
+///   on a newly started Application Processor (`cpu_num > 0`) after CPU 0 has finalized feature
+///   and MTRR/PAT state (`feature::early_init_percpu`, `mmu::early_init` / `mmu_mem_type_init`,
+///   and `feature::cpu_feature_init`), with no concurrent hot-unplug of this CPU or mutation of
+///   that shared state. (Other APs may bring up concurrently: `mmu::percpu_init` only writes this
+///   CPU's CR0/CR4/EFER and reads CPU-0-finalized feature state, and `pat_sync(cpu_mask)` takes
+///   the self-only path.)
+/// - `CR3[11:0] == 0` (the AP is executing on the page-aligned kernel PML4).
+/// - `%gs.base` and `init_percpu(cpu_num)` have been initialized on `cpu_num`,
+///   `aps_still_booting` points to the active bootstrap bitmask until this CPU's bit is cleared,
+///   and `thread` points to the secondary CPU's live (not freed) bootstrap `Thread`.
 #[inline(never)]
 unsafe fn finish_secondary_entry(
     aps_still_booting: *const AtomicU32,
@@ -257,12 +282,21 @@ unsafe fn finish_secondary_entry(
         // AP init.
         // SAFETY: Called at CPL 0 on the secondary CPU during bootstrap.
         debug_assert!((unsafe { x86_get_cr0() } & X86_CR0_CD) != 0);
-        // SAFETY: Configures per-CPU MMU settings on the newly online secondary CPU.
-        unsafe { x86_mmu_percpu_init() };
+        // SAFETY: Caller guarantees CPL 0 in 64-bit mode with interrupts disabled
+        // (`ints_disabled()`) and `CR3[11:0] == 0`, and CPU 0 already completed
+        // `feature::early_init_percpu` and `feature::cpu_feature_init` before AP bringup. APs run
+        // this path concurrently, which is safe because `mmu::percpu_init` only writes this CPU's
+        // CR0/CR4/EFER and reads CPU-0-finalized feature state.
+        unsafe { mmu::percpu_init() };
 
         // Load the appropriate PAT/MTRRs. This must happen after init_percpu, so
         // that this CPU is considered online.
-        // SAFETY: `cpu_num` has completed `x86_init_percpu` and is marked online.
+        // SAFETY: Caller guarantees CPL 0, no concurrent hot-unplug of this CPU or mutation of
+        // shared MTRR/PAT state, and that CPU 0 completed `mmu::early_init` (populating
+        // `THE_MTRRS` and `NUM_VARIABLE` via `mmu_mem_type_init`). `cpu_num` has completed
+        // `init_percpu`, is marked online, and `mmu::percpu_init` cleared `CR0.CD`/`CR0.NW`.
+        // Passing only `cpu_mask` takes `pat_sync`'s self-only path without IPIs, so concurrent
+        // AP bringup is safe.
         unsafe { super::mmu_mem_types::pat_sync(cpu_mask) };
 
         // Run early secondary cpu init routines up to the threading level.
@@ -288,9 +322,15 @@ unsafe fn finish_secondary_entry(
 
 /// # Safety
 ///
-/// The caller must ensure that this function is called at CPL 0 on a newly started Application
-/// Processor with `aps_still_booting` pointing to a valid `AtomicU32` bitmask and `thread`
-/// pointing to this AP's live (not freed) bootstrap `Thread`.
+/// The caller must ensure that this function is called at CPL 0 in 64-bit mode with interrupts
+/// disabled (`ints_disabled()`) and `CR3[11:0] == 0` on a newly started Application Processor
+/// after CPU 0 has finalized feature and MTRR/PAT state (`feature::early_init_percpu`,
+/// `mmu::early_init` / `mmu_mem_type_init`, and `feature::cpu_feature_init`), with no concurrent
+/// hot-unplug of this CPU or mutation of that shared state, `aps_still_booting` pointing to a
+/// valid `AtomicU32` bitmask, and `thread` pointing to this AP's live (not freed) bootstrap
+/// `Thread`. (APs may bring up concurrently: `mmu::percpu_init` only writes this CPU's
+/// CR0/CR4/EFER and reads CPU-0-finalized feature state, and `pat_sync(cpu_mask)` takes the
+/// self-only path.)
 ///
 /// 1. Nothing may access `%gs` before the `write_msr(X86_MSR_IA32_GS_BASE, ...)` call below.
 ///    INIT resets GS base to 0, so any percpu access dereferences linear address 0 + offset
@@ -350,7 +390,14 @@ pub unsafe fn secondary_entry(aps_still_booting: *const AtomicU32, thread: *mut 
         }
     }
 
-    // SAFETY: `%gs.base`, `stack_guard`, and `kernel_unsafe_sp` are initialized for `cpu_num`.
+    // SAFETY: Caller guarantees CPL 0 in 64-bit mode with interrupts disabled (`ints_disabled()`),
+    // `CR3[11:0] == 0`, finalized boot CPU feature and MTRR/PAT state (`mmu::early_init`), no
+    // concurrent hot-unplug of this CPU or mutation of that shared state, and valid
+    // `aps_still_booting`/`thread` pointers; `%gs.base`, `stack_guard`, and `kernel_unsafe_sp` are
+    // initialized for `cpu_num`, and `init_percpu(cpu_num)` runs immediately before
+    // `finish_secondary_entry` (which is safe under concurrent AP bringup because
+    // `mmu::percpu_init` only writes this CPU's CR0/CR4/EFER and `pat_sync(cpu_mask)` takes the
+    // self-only path).
     unsafe {
         init_percpu(cpu_num);
 

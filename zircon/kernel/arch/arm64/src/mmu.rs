@@ -4312,8 +4312,7 @@ pub unsafe fn arm64_mmu_early_init() {
 
 /// Reports supported user address tagging hardware features
 /// (`ZX_ARM64_FEATURE_ADDRESS_TAGGING_TBI`).
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_address_tagging_features() -> u32 {
+pub fn arch_address_tagging_features() -> u32 {
     zr::static_assert!((MMU_TCR_FLAGS_USER & MMU_TCR_TBI0) != 0);
     ZX_ARM64_FEATURE_ADDRESS_TAGGING_TBI
 }

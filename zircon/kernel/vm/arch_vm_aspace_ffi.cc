@@ -110,9 +110,11 @@ FFI_ALWAYS_INLINE vaddr_t cpp_arch_vm_aspace_next_user_page_table_offset(vaddr_t
 FFI_ALWAYS_INLINE void cpp_arch_vm_aspace_context_switch(ArchVmAspace* from, ArchVmAspace* to) {
   ArchVmAspace::ContextSwitch(from, to);
 }
+#ifndef __x86_64__
 FFI_ALWAYS_INLINE void cpp_arch_vm_aspace_handoff_page_tables_from_physboot(
     VmPageDoublyLinkedList* mmu_pages) {
   ArchVmAspace::HandoffPageTablesFromPhysboot(mmu_pages);
 }
+#endif
 
 }  // extern "C"

@@ -25,8 +25,6 @@ cpu_num_t arch_curr_cpu_num();
 uint arch_max_num_cpus();
 uint arch_cpu_features();
 
-extern "C" uint32_t arch_address_tagging_features();
-
 // Usually implemented in or called from assembly.
 extern "C" {
 void arch_clean_cache_range(vaddr_t start, size_t len);

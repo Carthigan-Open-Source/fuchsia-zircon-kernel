@@ -104,6 +104,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+#include <arch/x86.h>
 #include <arch/x86/page_tables/page_tables.h>
 
 struct map_range {
@@ -112,16 +113,18 @@ struct map_range {
   size_t size;
 };
 
-bool x86_is_vaddr_canonical(vaddr_t vaddr);
-bool x86_mmu_check_paddr(paddr_t paddr);
-
-extern "C" {
-void x86_mmu_percpu_init();
-void x86_mmu_early_init();
-void x86_mmu_init();
-// Called once on the BSP after CPU init has been completed.
-void x86_mmu_prevm_init();
+/**
+ * @brief  check if the virtual address is canonical
+ */
+inline bool x86_is_vaddr_canonical(vaddr_t vaddr) {
+  // If N is the number of address bits in use for a virtual address, then the
+  // address is canonical if bits [N - 1, 63] are all either 0 (the low half of
+  // the valid addresses) or 1 (the high half).
+  return ((vaddr & kX86CanonicalAddressMask) == 0) ||
+         ((vaddr & kX86CanonicalAddressMask) == kX86CanonicalAddressMask);
 }
+
+extern "C" bool x86_mmu_check_paddr(paddr_t paddr);
 
 #endif  // !__ASSEMBLER__
 

@@ -20,12 +20,6 @@ unsafe extern "C" {
     fn cpp_arch_icache_line_size() -> u32;
 }
 
-// These are implemented in C++ on x86; arm64 and riscv64 call the Rust implementations directly.
-#[cfg(target_arch = "x86_64")]
-unsafe extern "C" {
-    fn arch_address_tagging_features() -> u32;
-}
-
 /// Arch optimized version of a page zero routine against a page aligned buffer.
 /// Usually implemented in or called from assembly.
 ///
@@ -96,9 +90,7 @@ pub fn get_hw_watchpoint_count() -> u8 {
 pub fn address_tagging_features() -> u32 {
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: The declaration matches the C++ `uint32_t arch_address_tagging_features()`,
-        // which has no preconditions.
-        unsafe { arch_address_tagging_features() }
+        super::x86::mmu::arch_address_tagging_features()
     }
     #[cfg(target_arch = "aarch64")]
     {

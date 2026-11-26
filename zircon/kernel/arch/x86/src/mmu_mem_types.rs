@@ -331,7 +331,7 @@ mod console {
     use zx_status::Status;
     use zx_types::ZX_OK;
 
-    use super::super::mmu_mem_types_ffi::G_MAX_PADDR_WIDTH;
+    use super::super::mmu::max_paddr_width;
     use super::{
         IA32_MTRR_NUM_FIX4K, IA32_MTRR_NUM_FIX16K, Ordering, SUPPORTS_FIXED_RANGE,
         X86_MSR_IA32_MTRR_DEF_TYPE, X86_MSR_IA32_MTRR_FIX64K_00000, X86_MSR_IA32_PAT,
@@ -346,14 +346,6 @@ mod console {
     #[inline]
     fn mmu_supports_fixed_range() -> bool {
         SUPPORTS_FIXED_RANGE.load(Ordering::Relaxed)
-    }
-
-    /// Returns the maximum physical address width (`g_max_paddr_width`) on the CPU.
-    #[inline]
-    fn mmu_max_paddr_width() -> u8 {
-        // SAFETY: `g_max_paddr_width` is initialized once during single-threaded early boot
-        // before console commands can run.
-        unsafe { G_MAX_PADDR_WIDTH }
     }
 
     /// Global enable flag for MTRRs.
@@ -375,7 +367,7 @@ mod console {
 
     #[inline]
     fn mtrr_physbase_base(x: u64) -> u64 {
-        let width = mmu_max_paddr_width();
+        let width = max_paddr_width();
         x & !((1u64 << 12) - 1) & ((1u64 << width) - 1)
     }
 
@@ -386,7 +378,7 @@ mod console {
 
     #[inline]
     fn mtrr_physmask_mask(x: u64) -> u64 {
-        let width = mmu_max_paddr_width();
+        let width = max_paddr_width();
         x & !((1u64 << 12) - 1) & ((1u64 << width) - 1)
     }
 

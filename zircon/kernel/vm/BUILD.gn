@@ -290,7 +290,6 @@ kernel_bindgen_crate("arch-vm-aspace-bindings") {
     "cpp_arch_vm_aspace_destroy",
     "cpp_arch_vm_aspace_destruct",
     "cpp_arch_vm_aspace_disable_updates",
-    "cpp_arch_vm_aspace_handoff_page_tables_from_physboot",
     "cpp_arch_vm_aspace_harvest_accessed",
     "cpp_arch_vm_aspace_init",
     "cpp_arch_vm_aspace_init_restricted",
@@ -308,6 +307,10 @@ kernel_bindgen_crate("arch-vm-aspace-bindings") {
   ]
   if (zircon_cpu == "arm64") {
     function_allowlist += [ "cpp_arch_vm_aspace_arch_set_asid" ]
+  }
+  if (zircon_cpu != "x86") {
+    function_allowlist +=
+        [ "cpp_arch_vm_aspace_handoff_page_tables_from_physboot" ]
   }
   var_allowlist = [
     "ARCH_ASPACE_FLAG_.*",
