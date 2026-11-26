@@ -35,6 +35,7 @@ struct PixelFormatAndModifier {
   fuchsia_images2::PixelFormatModifier pixel_format_modifier;
 };
 
+// LINT.IfChange(pixel_format_and_modifier_from)
 inline PixelFormatAndModifier PixelFormatAndModifierFromConstraints(
     const fuchsia_sysmem2::ImageFormatConstraints& constraints) {
   ZX_ASSERT(constraints.pixel_format().has_value());
@@ -65,6 +66,7 @@ inline PixelFormatAndModifier PixelFormatAndModifierFromImageFormat(
   return PixelFormatAndModifier(image_format.pixel_format(), pixel_format_modifier);
 }
 #endif  // FUCHSIA_API_LEVEL_AT_LEAST(19)
+// LINT.ThenChange(//zircon/system/ulib/sysmem-version/rust/src/lib.rs:pixel_format_and_modifier_from)
 
 namespace sysmem {
 

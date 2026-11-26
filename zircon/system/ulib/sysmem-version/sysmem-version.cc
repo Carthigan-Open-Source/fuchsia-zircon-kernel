@@ -253,6 +253,7 @@ class UnusedArena : public fidl::AnyArena {
   }
 };
 
+// LINT.IfChange(v2_from_v1_arrays)
 template <size_t N>
 fpromise::result<std::vector<fuchsia_sysmem2::Heap>> V2CopyFromV1HeapPermittedArrayNatural(
     const std::array<fuchsia_sysmem::HeapType, N>& v1a, const uint32_t v1_count) {
@@ -443,9 +444,11 @@ fpromise::result<> V2CopyFromV1BufferCollectionConstraintsMain(
 }
 
 #endif  // FUCHSIA_API_LEVEL_AT_LEAST(19)
+// LINT.ThenChange(//zircon/system/ulib/sysmem-version/rust/src/lib.rs:v2_from_v1_arrays)
 
 }  // namespace
 
+// LINT.IfChange(v2_from_v1_pixel_format_type_and_modifier)
 fuchsia_images2::PixelFormat V2CopyFromV1PixelFormatType(
     const fuchsia_sysmem::PixelFormatType& v1) {
   return static_cast<fuchsia_images2::PixelFormat>(static_cast<uint32_t>(v1));
@@ -458,7 +461,9 @@ fuchsia_images2::PixelFormatModifier V2ConvertFromV1PixelFormatModifier(
   }
   return static_cast<fuchsia_images2::PixelFormatModifier>(v1_pixel_format_modifier);
 }
+// LINT.ThenChange(//zircon/system/ulib/sysmem-version/rust/src/lib.rs:v2_from_v1_pixel_format_type_and_modifier)
 
+// LINT.IfChange(v1_from_v2_pixel_format_modifier)
 uint64_t V1ConvertFromV2PixelFormatModifier(
     fuchsia_images2::PixelFormatModifier v2_pixel_format_modifier) {
   if (v2_pixel_format_modifier == fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal) {
@@ -466,7 +471,9 @@ uint64_t V1ConvertFromV2PixelFormatModifier(
   }
   return fidl::ToUnderlying(v2_pixel_format_modifier);
 }
+// LINT.ThenChange(//zircon/system/ulib/sysmem-version/rust/src/lib.rs:v1_from_v2_pixel_format_modifier)
 
+// LINT.IfChange(v2_from_v1_pixel_format_and_color_space)
 PixelFormatAndModifier V2CopyFromV1PixelFormat(const fuchsia_sysmem::PixelFormat& v1) {
   PixelFormatAndModifier v2b;
   v2b.pixel_format = V2CopyFromV1PixelFormatType(v1.type());
@@ -496,7 +503,9 @@ fuchsia_images2::wire::ColorSpace V2CopyFromV1ColorSpace(
 }
 
 #endif  // FUCHSIA_API_LEVEL_AT_LEAST(19)
+// LINT.ThenChange(//zircon/system/ulib/sysmem-version/rust/src/lib.rs:v2_from_v1_pixel_format_and_color_space)
 
+// LINT.IfChange(v2_from_v1_conversions)
 fpromise::result<fuchsia_sysmem2::ImageFormatConstraints> V2CopyFromV1ImageFormatConstraints(
     const fuchsia_sysmem::ImageFormatConstraints& v1) {
   fuchsia_sysmem2::ImageFormatConstraints v2b;
@@ -868,7 +877,9 @@ fpromise::result<fuchsia_sysmem2::wire::BufferCollectionInfo> V2MoveFromV1Buffer
   }
   return fpromise::ok(v2b);
 }
+// LINT.ThenChange(//zircon/system/ulib/sysmem-version/rust/src/lib.rs:v2_from_v1_conversions)
 
+// LINT.IfChange(v1_from_v2_heap_type)
 fpromise::result<fuchsia_sysmem::HeapType> V1CopyFromV2HeapType(const std::string& heap_type) {
   const static std::unordered_map<std::string, fuchsia_sysmem::HeapType> kTable = {
       {bind_fuchsia_sysmem_heap::HEAP_TYPE_SYSTEM_RAM, fuchsia_sysmem::HeapType::kSystemRam},
@@ -898,7 +909,9 @@ fpromise::result<fuchsia_sysmem::wire::HeapType> V1WireCopyFromV2HeapType(
   auto v1_wire_heap_type = static_cast<fuchsia_sysmem::wire::HeapType>(result.value());
   return fpromise::ok(v1_wire_heap_type);
 }
+// LINT.ThenChange(//zircon/system/ulib/sysmem-version/rust/src/lib.rs:v1_from_v2_heap_type)
 
+// LINT.IfChange(v2_from_v1_heap_type)
 fpromise::result<std::string> V2CopyFromV1HeapType(fuchsia_sysmem::HeapType heap_type) {
   const static std::unordered_map<fuchsia_sysmem::HeapType, std::string> kTable = {
       {fuchsia_sysmem::HeapType::kSystemRam, bind_fuchsia_sysmem_heap::HEAP_TYPE_SYSTEM_RAM},
@@ -927,7 +940,9 @@ fpromise::result<std::string> V2CopyFromV1WireHeapType(fuchsia_sysmem::wire::Hea
   }
   return result.take_ok_result();
 }
+// LINT.ThenChange(//zircon/system/ulib/sysmem-version/rust/src/lib.rs:v2_from_v1_heap_type)
 
+// LINT.IfChange(v1_from_v2_conversions)
 fpromise::result<std::optional<fuchsia_sysmem::BufferCollectionConstraints>>
 V1CopyFromV2BufferCollectionConstraints(const fuchsia_sysmem2::BufferCollectionConstraints& v2) {
   fuchsia_sysmem::BufferCollectionConstraints v1;
@@ -1614,6 +1629,7 @@ fpromise::result<fuchsia_sysmem::wire::BufferCollectionInfo2> V1MoveFromV2Buffer
   v1.settings = settings_result.take_value();
   return fpromise::ok(std::move(v1));
 }
+// LINT.ThenChange(//zircon/system/ulib/sysmem-version/rust/src/lib.rs:v1_from_v2_conversions)
 
 fuchsia_sysmem2::wire::BufferMemorySettings V2CloneBufferMemorySettings(
     fidl::AnyArena& allocator, const fuchsia_sysmem2::wire::BufferMemorySettings& src) {
@@ -1642,6 +1658,7 @@ fuchsia_sysmem2::wire::SingleBufferSettings V2CloneSingleBufferSettings(
   return fidl::ToWire(allocator, src_natural);
 }
 
+// LINT.IfChange(v2_clone)
 fpromise::result<fuchsia_sysmem2::VmoBuffer, zx_status_t> V2CloneVmoBuffer(
     const fuchsia_sysmem2::VmoBuffer& src, uint32_t vmo_rights_mask) {
   if (vmo_rights_mask == ZX_RIGHT_SAME_RIGHTS) {
@@ -1765,6 +1782,7 @@ V2CloneBufferCollectionInfo(fidl::AnyArena& allocator,
   }
   return fpromise::ok(buffer_collection_info);
 }
+// LINT.ThenChange(//zircon/system/ulib/sysmem-version/rust/src/lib.rs:v2_clone)
 
 fuchsia_sysmem2::wire::BufferCollectionConstraints V2CloneBufferCollectionConstraints(
     fidl::AnyArena& allocator, const fuchsia_sysmem2::wire::BufferCollectionConstraints& src) {
@@ -1793,6 +1811,7 @@ fuchsia_sysmem2::wire::BufferMemoryConstraints V2CloneBufferMemoryConstraints(
   return fidl::ToWire(allocator, src_natural);
 }
 
+// LINT.IfChange(error_translation)
 zx_status_t V1CopyFromV2Error(fuchsia_sysmem2::Error error) {
   // Caller must specify a valid error code. This translates to ZX_ERR_INTERNAL
   // in release, but asserts in debug.
@@ -1848,13 +1867,16 @@ fuchsia_sysmem2::Error V2CopyFromV1Error(zx_status_t error) {
       return fuchsia_sysmem2::Error::kInvalid;
   }
 }
+// LINT.ThenChange(//zircon/system/ulib/sysmem-version/rust/src/lib.rs:error_translation)
 
+// LINT.IfChange(make_heap)
 fuchsia_sysmem2::Heap MakeHeap(std::string heap_type, uint64_t heap_id) {
   fuchsia_sysmem2::Heap heap;
   heap.heap_type() = std::move(heap_type);
   heap.id() = heap_id;
   return heap;
 }
+// LINT.ThenChange(//zircon/system/ulib/sysmem-version/rust/src/lib.rs:make_heap)
 
 #endif  // FUCHSIA_API_LEVEL_AT_LEAST(19)
 
