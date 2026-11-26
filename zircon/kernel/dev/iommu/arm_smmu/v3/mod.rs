@@ -51,8 +51,12 @@
 //! and otherwise ignores it.
 
 pub(crate) mod command_queue;
+pub(crate) mod context_descriptor;
+pub(crate) mod context_table;
 pub(crate) mod event_queue;
 pub(crate) mod registers;
+pub(crate) mod stream_group;
+pub(crate) mod stream_table;
 pub(crate) mod structures;
 #[cfg(ktest)]
 pub(crate) mod unit_tests;
@@ -61,6 +65,14 @@ pub(crate) mod utils;
 #[allow(unused_imports)]
 pub(crate) use command_queue::{CMDQ_MAX_LOG2SIZE, CmdqError, CommandQueue};
 #[allow(unused_imports)]
+pub(crate) use context_descriptor::ContextDescriptor;
+#[allow(unused_imports)]
+pub(crate) use context_table::{ContextTable, MAX_CONTEXTS};
+#[allow(unused_imports)]
 pub(crate) use event_queue::{EVENTQ_MAX_LOG2SIZE, EventQueue};
+#[allow(unused_imports)]
+pub(crate) use stream_group::StreamGroup;
+#[allow(unused_imports)]
+pub(crate) use stream_table::StreamTable;
 #[allow(unused_imports)]
 pub(crate) use utils::{MAX_STREAM_ID_BITS, MAX_STREAMS_PER_BTI, StreamIdSet, StreamIdSetIter};

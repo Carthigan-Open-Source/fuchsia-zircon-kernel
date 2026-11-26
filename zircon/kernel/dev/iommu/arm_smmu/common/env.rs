@@ -639,8 +639,9 @@ impl SmmuEnv {
     /// Returns a single unlinked physical page to the PMM.
     ///
     /// # Safety
-    /// `page` must have been allocated via [`SmmuEnv::alloc_page`], must not be linked into any
-    /// intrusive list, and must no longer be referenced by any active translation table or IOTLB.
+    /// `page` must have been allocated via [`SmmuEnv::alloc_page`] or [`SmmuEnv::alloc_contiguous`],
+    /// must not be linked into any intrusive list, and must no longer be referenced by any live CPU
+    /// reference, active translation table, or IOTLB.
     #[inline]
     pub unsafe fn free_page(page: SmmuPage) {
         #[cfg(is_kernel)]
@@ -681,6 +682,56 @@ impl SmmuEnv {
                 }
             }
             // SAFETY: Caller guarantees every page now on `list` is a valid allocated PMM page
+            // owned by us. `free_list` drains `list`, leaving it empty.
+            unsafe {
+                crate::vm::pmm::free_list(list);
+            }
+        }
+    }
+
+    /// Allocates `count` physically contiguous pages aligned to `1 << align_log2` bytes and
+    /// returns the physical address of the first.
+    pub fn alloc_contiguous(count: usize, align_log2: u8) -> Result<u64, Status> {
+        if count == 0 || align_log2 > 31 {
+            return Err(Status::INVALID_ARGS);
+        }
+        #[cfg(is_kernel)]
+        {
+            pin_init::stack_pin_init!(let list = crate::vm::page::VmPageDoublyLinkedList::new());
+            let pa = crate::vm::pmm::alloc_contiguous(count, 0, align_log2, list.as_mut())?;
+            // The pages are tracked by their physical address from here on, and are handed back
+            // as a batch by `free_contiguous`, so take them off the list.
+            while list.as_mut().pop_front().is_some() {}
+            Ok(pa.0 as u64)
+        }
+    }
+
+    /// Returns `count` pages starting at physical address `pa`, as allocated by
+    /// [`SmmuEnv::alloc_contiguous`], to the PMM.
+    ///
+    /// # Safety
+    /// - `pa` must be page-aligned and `[pa, pa + count * PAGE_SIZE)` must be the exact range
+    ///   returned by a single [`SmmuEnv::alloc_contiguous`] call.
+    /// - The caller must have exclusive ownership of all `count` pages (no double-free), with no
+    ///   live CPU references, intrusive list links, or concurrent hardware accesses.
+    pub unsafe fn free_contiguous(pa: u64, count: usize) {
+        if count == 0 {
+            return;
+        }
+        #[cfg(is_kernel)]
+        {
+            pin_init::stack_pin_init!(let list = crate::vm::page::VmPageDoublyLinkedList::new());
+            for i in 0..count {
+                let page_pa = pa + (i as u64) * super::constants::PAGE_SIZE;
+                let page = Self::paddr_to_page(page_pa)
+                    .expect("free_contiguous: invalid page physical address");
+                // SAFETY: Caller guarantees every page in `[pa, pa + count * PAGE_SIZE)` is
+                // uniquely owned, unlinked, and valid; `list` is stack-pinned and never moved.
+                unsafe {
+                    list.as_mut().push_back_raw(page.ptr.as_non_null());
+                }
+            }
+            // SAFETY: Caller guarantees every page on `list` is a valid allocated PMM page
             // owned by us. `free_list` drains `list`, leaving it empty.
             unsafe {
                 crate::vm::pmm::free_list(list);

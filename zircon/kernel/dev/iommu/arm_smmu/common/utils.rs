@@ -86,7 +86,8 @@ pub(crate) fn poll_until_with(
 /// (up to 128 SMRGs) and Context Banks (up to 128 CBs), and for SMMUv3 context descriptor slots.
 ///
 /// Uses native `u128` bit intrinsics (`count_ones`, `trailing_zeros`, `trailing_ones`) in a single
-/// word because the SMMUv2 architectural maximum for both SMRGs and Context Banks is 128.
+/// word because the architectural maximum for SMRGs, Context Banks, and context descriptor slots is
+/// 128.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Bitmask128(u128);
