@@ -5,11 +5,9 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/cpp/library_headers.gni")
-import("//build/rust/rustc_bindgen.gni")
 import("//build/zircon/zircon_cpu.gni")
 import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-import("//zircon/kernel/params.gni")
 
 source_set("vm") {
   public_deps = [ ":headers" ]
@@ -102,7 +100,6 @@ kernel_bindgen_crate("vm-constants-rs") {
 
   notice_year = 2026
   var_allowlist = [
-    "kVmObjectPhysicalState.*",
     "kRefCountedAdoptionValidator",
     "kVmCowPagesState.*",
     "kPhysicalPageProviderState.*",
@@ -881,10 +878,8 @@ kernel_bindgen_crate("vm-object-physical-bindings") {
   visibility = [ ":*" ]
   headers = [ "include/vm/vm_object_physical_ffi.h" ]
   non_rust_deps = [ ":vm" ]
-  output_name = "vm_object_physical_bindings.rs"
   cpp = true
 
-  edition = "2024"
   notice_year = 2026
   function_allowlist = [
     "cpp_vm_object_physical_child_list_lock_acquire",
@@ -898,7 +893,6 @@ kernel_bindgen_crate("vm-object-physical-bindings") {
   type_allowlist = [ "VmObjectPhysical" ]
   type_blocklist = [
     "VmObject",
-    "VmObjectPhysical_.*",
     "arch_mmu_flags_t",
     "paddr_t",
     "zx_status_t",
@@ -906,6 +900,10 @@ kernel_bindgen_crate("vm-object-physical-bindings") {
   opaque_types = [ "VmObjectPhysical" ]
   function_blocklist = [ "VmObjectPhysical_.*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
+
+  # vm_object_physical.rs asserts that its VmObjectPhysical matches the layout
+  # of this binding, so check the binding against the C++ layout.
+  layout_tests = true
   deps = [
     ":vm-object-bindings",
     "//sdk/rust/zx-types",

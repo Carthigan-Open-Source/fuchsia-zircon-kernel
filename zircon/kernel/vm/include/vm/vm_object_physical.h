@@ -8,22 +8,15 @@
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_VM_OBJECT_PHYSICAL_H_
 
 #include <assert.h>
-#include <lib/user_copy/user_ptr.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <stdint.h>
 #include <zircon/types.h>
 
-#include <fbl/array.h>
-#include <fbl/canary.h>
-#include <fbl/intrusive_double_list.h>
 #include <fbl/macros.h>
-#include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
 #include <kernel/mutex.h>
 #include <ktl/type_traits.h>
-#include <vm/vm.h>
-#include <vm/vm_constants.h>
 #include <vm/vm_object.h>
 
 class VmObjectPhysical;
@@ -34,7 +27,7 @@ class VmObjectPhysical final : private VmObject {
  public:
   using VmObject::ChildType;
 
-  static zx_status_t Create(paddr_t base, uint64_t size, fbl::RefPtr<VmObjectPhysical>* vmo);
+  static zx_status_t Create(paddr_t base, uint64_t size, fbl::RefPtr<VmObjectPhysical>* obj);
 
   // Reference counting is inherited from the private `VmObject` base, so
   // `fbl::RefPtr<VmObjectPhysical>` and `fbl::RefPtr<VmObject>` share a single reference count.
@@ -78,10 +71,6 @@ class VmObjectPhysical final : private VmObject {
 
   zx_status_t SetMappingCachePolicy(arch_mmu_flags_t cache_policy);
 
-  // Helper functions for FFI access
-  const void* state() const { return &opaque_storage_; }
-  void* state() { return &opaque_storage_; }
-
   static CriticalMutex::ShouldClear ChildListLockAcquire() TA_NO_THREAD_SAFETY_ANALYSIS {
     return VmObject::ChildListLock::Get()->lock().Acquire();
   }
@@ -102,7 +91,7 @@ class VmObjectPhysical final : private VmObject {
 
  private:
   // private constructor (use Create())
-  VmObjectPhysical(paddr_t base, uint64_t size, bool is_slice_, uint64_t parent_user_id);
+  VmObjectPhysical(paddr_t base, uint64_t size, bool is_slice, uint64_t parent_user_id);
 
   // private destructor, only called from refptr / VmObject::fbl_recycle
   ~VmObjectPhysical();
@@ -113,12 +102,19 @@ class VmObjectPhysical final : private VmObject {
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmObjectPhysical);
 
   // parent pointer FFI helpers
-  fbl::RefPtr<VmObjectPhysical> parent_locked() const TA_REQ(VmObject::ChildListLock::Get());
+  fbl::RefPtr<VmObjectPhysical> take_parent_locked() TA_REQ(VmObject::ChildListLock::Get());
   void set_parent_locked(fbl::RefPtr<VmObjectPhysical> parent)
       TA_REQ(VmObject::ChildListLock::Get());
 
   // members
-  OpaqueStorage<kVmObjectPhysicalStateSize, kVmObjectPhysicalStateAlign> opaque_storage_;
+  // LINT.IfChange(VmObjectPhysicalLayout)
+  // Opaque storage for the Rust-owned fields of `VmObjectPhysical` (see
+  // //zircon/kernel/vm/vm_object_physical.rs): a `KMutex<_, TrackedCriticalMutex>` (matching
+  // `Lock<CriticalMutex>`) followed by `size`, `base`, `is_slice` (plus 7 bytes of padding),
+  // `parent_user_id`, and `parent` (40 bytes total). Exact size, alignment, and offset parity
+  // with the Rust `VmObjectPhysical` are asserted at compile time.
+  OpaqueStorage<sizeof(Lock<CriticalMutex>) + 40, alignof(Lock<CriticalMutex>)> opaque_storage_;
+  // LINT.ThenChange(//zircon/kernel/vm/vm_object_physical.rs:VmObjectPhysicalLayout)
 };
 
 static_assert(!ktl::is_polymorphic_v<VmObjectPhysical>, "VmObjectPhysical must not have a vtable");

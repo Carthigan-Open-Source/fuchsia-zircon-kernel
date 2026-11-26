@@ -1115,9 +1115,9 @@ impl VmObject {
         // non-null, properly aligned for `VmObjectPhysical`, and points to the offset-0 private
         // base subobject of a live `VmObjectPhysical` valid for the lifetime of `self`, whose full
         // enclosing allocation provenance was exposed at construction. Every field of `VmObject`
-        // mutated while live uses interior mutability (`UnsafeCell`), `canary`, `options`, and
-        // struct padding are immutable while live, and `VmObjectPhysical` wraps its entire storage
-        // in `Opaque` (`UnsafeCell`).
+        // and `VmObjectPhysical` mutated while live uses interior mutability (`UnsafeCell`), and
+        // their remaining fields (including `canary`, `options`, and struct padding) are immutable
+        // while live.
         unsafe { ptr.as_ref_unchecked() }
     }
 
@@ -1855,7 +1855,7 @@ unsafe impl Recyclable for VmObject {
         // the C++ heap as the offset-0 private base subobject of a `VmObjectPaged` or
         // `VmObjectPhysical`. Recovering exposed provenance restores full enclosing-object
         // read/write/dealloc provenance for `cpp_vm_object_free` (`VmObject::fbl_recycle`),
-        // including re-entering Rust via `rust_vm_object_physical_state_destroy`.
+        // including re-entering Rust via `rust_vm_object_physical_destroy`.
         unsafe {
             bindings::cpp_vm_object_free(raw);
         }
@@ -2073,16 +2073,23 @@ mod tests {
         expect_eq!(from_ref.ref_count().ref_count_debug(), 1);
         drop(from_ref);
 
-        // Physical VMO.
+        // Physical VMO: also exercise recycling through a `RefPtr::from_ref`-derived pointer.
         let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
         let _page_guard = DropGuard::new(vm_page, |page| {
             // SAFETY: `page` is a valid, exclusively owned, non-loaned PMM page allocated via
             // `alloc_page` above and not in any page queue (`VmObjectPhysical` does not take PMM
-            // ownership or enqueue the page). `_page_guard` is declared before `physical` and
-            // `vmo`, so LIFO drop order guarantees the physical VMO is dropped before `page` is
-            // freed, even on early return.
+            // ownership or enqueue the page). `_page_guard` is declared before any
+            // `VmObjectPhysical` created from `pa`, so LIFO drop order guarantees every physical
+            // VMO is dropped before `page` is freed, even on early return.
             unsafe { pmm::free_page(page) };
         });
+        let physical = unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE));
+        let physical_from_ref = RefPtr::from_ref(&*physical);
+        expect_eq!(physical.ref_count().ref_count_debug(), 2);
+        drop(physical);
+        expect_eq!(physical_from_ref.ref_count().ref_count_debug(), 1);
+        drop(physical_from_ref);
+
         let physical = unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE));
         let vmo = VmObjectPhysical::into_vm_object(physical);
         expect_false!(vmo.is_paged());
@@ -2092,6 +2099,7 @@ mod tests {
         vmo.set_user_id(0x9abc_def0);
         expect_eq!(vmo.user_id(), 0x9abc_def0);
         expect_eq!(vmo.ref_count().ref_count_debug(), 1);
+        expect_true!(vmo.as_physical().is_some());
         expect_true!(VmObject::downcast_paged(vmo).is_none());
     }
 
@@ -2182,7 +2190,7 @@ mod tests {
 
         // Physical VMO: form a `RefPtr<VmObject>` from `&VmObject`, drop the original so the last
         // reference recycles through `VmObject::recycle` -> `~VmObjectPhysical()` ->
-        // `rust_vm_object_physical_state_destroy`.
+        // `rust_vm_object_physical_destroy`.
         let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
         let _page_guard = DropGuard::new(vm_page, |page| {
             // SAFETY: `page` was allocated via `alloc_page` above and declared before `physical`

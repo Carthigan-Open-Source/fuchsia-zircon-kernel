@@ -7,26 +7,22 @@
 
 #include <assert.h>
 #include <inttypes.h>
-#include <lib/console.h>
 #include <lib/page/size.h>
-#include <stdlib.h>
-#include <string.h>
 #include <trace.h>
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
 #include <fbl/alloc_checker.h>
 #include <ktl/utility.h>
-#include <vm/physmap.h>
 #include <vm/vm.h>
-#include <vm/vm_address_region.h>
-#include <vm/vm_constants.h>
 
 #include "vm_priv.h"
 
 #include <ktl/enforce.h>
 
 #define LOCAL_TRACE VM_GLOBAL_TRACE(0)
+
+namespace {
 
 // ValidateChildSliceResult maps to the Rust FFI type ValidateChildSliceResult.
 // This allows returning both status and physical address base by value from FFI
@@ -36,22 +32,23 @@ struct ValidateChildSliceResult {
   paddr_t base;
 };
 
+}  // namespace
+
 extern "C" {
-void rust_vm_object_physical_state_init(void* state, paddr_t base, uint64_t size, bool is_slice,
-                                        uint64_t parent_user_id);
-void rust_vm_object_physical_state_destroy(void* state);
-Lock<CriticalMutex>* rust_vm_object_physical_state_get_lock(const void* state);
-uint64_t rust_vm_object_physical_state_get_size(const void* state);
-bool rust_vm_object_physical_state_get_is_slice(const void* state);
-uint64_t rust_vm_object_physical_state_get_parent_user_id(const void* state);
-VmObjectPhysical* rust_vm_object_physical_state_get_parent_locked(const void* state);
-void rust_vm_object_physical_state_set_parent_locked(void* state, VmObjectPhysical* parent);
+void rust_vm_object_physical_init(VmObjectPhysical* vmo, paddr_t base, uint64_t size, bool is_slice,
+                                  uint64_t parent_user_id);
+void rust_vm_object_physical_destroy(VmObjectPhysical* vmo);
+Lock<CriticalMutex>* rust_vm_object_physical_get_lock(const VmObjectPhysical* vmo);
+uint64_t rust_vm_object_physical_get_size(const VmObjectPhysical* vmo);
+bool rust_vm_object_physical_get_is_slice(const VmObjectPhysical* vmo);
+uint64_t rust_vm_object_physical_get_parent_user_id(const VmObjectPhysical* vmo);
+VmObjectPhysical* rust_vm_object_physical_take_parent_locked(VmObjectPhysical* vmo);
+void rust_vm_object_physical_set_parent_locked(VmObjectPhysical* vmo, VmObjectPhysical* parent);
 
 zx_status_t rust_vm_object_physical_set_mapping_cache_policy(VmObjectPhysical* vmo,
                                                              arch_mmu_flags_t cache_policy);
-ValidateChildSliceResult rust_vm_object_physical_validate_child_slice_args(const void* state,
-                                                                           uint64_t offset,
-                                                                           uint64_t size);
+ValidateChildSliceResult rust_vm_object_physical_validate_child_slice_args(
+    const VmObjectPhysical* vmo, uint64_t offset, uint64_t size);
 }
 
 VmObjectPhysical::VmObjectPhysical(paddr_t base, uint64_t size, bool is_slice,
@@ -59,20 +56,18 @@ VmObjectPhysical::VmObjectPhysical(paddr_t base, uint64_t size, bool is_slice,
     : VmObject(0) {
   LTRACEF("%p, size %#" PRIx64 "\n", this, size);
 
-  rust_vm_object_expose_provenance(this);
-
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"
   static_assert(offsetof(VmObjectPhysical, canary_) == offsetof(VmObject, canary_),
                 "VmObject base subobject must be at offset 0 of VmObjectPhysical");
-  static_assert(
-      offsetof(VmObjectPhysical, opaque_storage_) == kVmObjectPhysicalStateOffset,
-      "kVmObjectPhysicalStateOffset must match offsetof(VmObjectPhysical, opaque_storage_)");
+  static_assert(offsetof(VmObjectPhysical, opaque_storage_) == sizeof(VmObject),
+                "opaque_storage_ must immediately follow VmObject base");
 #pragma GCC diagnostic pop
 
   DEBUG_ASSERT(IsPageRounded(size));
 
-  rust_vm_object_physical_state_init(&opaque_storage_, base, size, is_slice, parent_user_id);
+  rust_vm_object_physical_init(this, base, size, is_slice, parent_user_id);
+  rust_vm_object_expose_provenance(this);
 }
 
 VmObjectPhysical::~VmObjectPhysical() {
@@ -82,11 +77,8 @@ VmObjectPhysical::~VmObjectPhysical() {
 
   {
     Guard<CriticalMutex> guard{VmObject::ChildListLock::Get()};
-    fbl::RefPtr<VmObjectPhysical> parent_ptr = parent_locked();
+    fbl::RefPtr<VmObjectPhysical> parent_ptr = take_parent_locked();
     if (parent_ptr) {
-      // Clear state.parent while ChildListLock is still held and parent_ptr keeps the parent
-      // alive, so DoDeferredDelete below handles any final reference drop.
-      set_parent_locked(nullptr);
       parent_ptr->RemoveChild(this, guard.take());
       // Avoid recursing destructors when we delete our parent by using the deferred deletion
       // method.
@@ -94,31 +86,27 @@ VmObjectPhysical::~VmObjectPhysical() {
     }
   }
 
-  rust_vm_object_physical_state_destroy(&opaque_storage_);
+  rust_vm_object_physical_destroy(this);
 }
 
 Lock<CriticalMutex>* VmObjectPhysical::get_lock() const {
-  return rust_vm_object_physical_state_get_lock(state());
+  return rust_vm_object_physical_get_lock(this);
 }
 
-bool VmObjectPhysical::is_slice() const {
-  return rust_vm_object_physical_state_get_is_slice(state());
-}
+bool VmObjectPhysical::is_slice() const { return rust_vm_object_physical_get_is_slice(this); }
 
 uint64_t VmObjectPhysical::parent_user_id() const {
-  return rust_vm_object_physical_state_get_parent_user_id(state());
+  return rust_vm_object_physical_get_parent_user_id(this);
 }
 
-uint64_t VmObjectPhysical::size_locked() const {
-  return rust_vm_object_physical_state_get_size(state());
-}
+uint64_t VmObjectPhysical::size_locked() const { return rust_vm_object_physical_get_size(this); }
 
-fbl::RefPtr<VmObjectPhysical> VmObjectPhysical::parent_locked() const {
-  return fbl::ImportFromRawPtr(rust_vm_object_physical_state_get_parent_locked(state()));
+fbl::RefPtr<VmObjectPhysical> VmObjectPhysical::take_parent_locked() {
+  return fbl::ImportFromRawPtr(rust_vm_object_physical_take_parent_locked(this));
 }
 
 void VmObjectPhysical::set_parent_locked(fbl::RefPtr<VmObjectPhysical> parent) {
-  rust_vm_object_physical_state_set_parent_locked(state(), fbl::ExportToRawPtr(&parent));
+  rust_vm_object_physical_set_parent_locked(this, fbl::ExportToRawPtr(&parent));
 }
 
 zx_status_t VmObjectPhysical::Create(paddr_t base, uint64_t size,
@@ -169,7 +157,7 @@ zx_status_t VmObjectPhysical::CreateChildSlice(uint64_t offset, uint64_t size, b
   }
 
   ValidateChildSliceResult result =
-      rust_vm_object_physical_validate_child_slice_args(state(), offset, size);
+      rust_vm_object_physical_validate_child_slice_args(this, offset, size);
   if (result.status != ZX_OK) {
     return result.status;
   }

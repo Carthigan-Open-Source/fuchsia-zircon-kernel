@@ -15,36 +15,6 @@
 // These values must match the exact size and alignment of their corresponding Rust structs,
 // which is enforced by static_asserts in both Rust and C++.
 
-// Size, alignment, and offset for VmObjectPhysicalState.
-//
-// 1. The state size is conditional because VmObjectPhysicalState contains a ksync::KMutex
-//    which wraps a lockdep-instrumented raw lock. When WITH_LOCK_DEP is enabled, the lock
-//    contains a lock class ID pointer (class_id_), which increases the state size by 8 bytes.
-//    Additionally, lock name tracing (when enabled via GN parameters) can increase the lock
-//    size by another 8 bytes. To support all build variants robustly, we use sizing limits
-//    (80 with lockdep, 72 without) that accommodate lock name tracing.
-//
-// 2. The offset is conditional because VmObjectPhysical privately inherits from VmObject at offset
-//    0, which contains an fbl::Name member (name_). fbl::Name has a lockdep-instrumented lock
-//    member (lock_).
-//    - When lockdep is disabled, lock_ is empty and uses [[no_unique_address]], occupying
-//      0 bytes. This makes fbl::Name 32 bytes, placing child_observer_ at offset 112, and resulting
-//      in an opaque_storage_ offset of 128 bytes.
-//    - When lockdep is enabled, lock_ is 16 bytes (aligned to 8), making fbl::Name 48 bytes,
-//      placing child_observer_ at offset 128, and resulting in an opaque_storage_ offset of
-//      144 bytes.
-#if WITH_LOCK_DEP
-constexpr size_t kVmObjectPhysicalStateSize = 80;
-#else
-constexpr size_t kVmObjectPhysicalStateSize = 72;
-#endif
-constexpr size_t kVmObjectPhysicalStateAlign = 8;
-#if WITH_LOCK_DEP
-constexpr size_t kVmObjectPhysicalStateOffset = 144;
-#else
-constexpr size_t kVmObjectPhysicalStateOffset = 128;
-#endif
-
 // Whether fbl::RefCounted starts at its pre-adopt sentinel and validates adoption. The Rust
 // fbl::RefCounted in RegionOrMappingCommon and in VmAspace must make the same choice.
 constexpr bool kRefCountedAdoptionValidator = ZX_DEBUG_ASSERT_IMPLEMENTED;
