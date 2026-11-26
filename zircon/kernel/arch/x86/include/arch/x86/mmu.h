@@ -105,13 +105,6 @@
 #include <sys/types.h>
 
 #include <arch/x86.h>
-#include <arch/x86/page_tables/page_tables.h>
-
-struct map_range {
-  vaddr_t start_vaddr;
-  paddr_t start_paddr; /* Physical address in the PAE mode is 32 bits wide */
-  size_t size;
-};
 
 /**
  * @brief  check if the virtual address is canonical
@@ -123,8 +116,6 @@ inline bool x86_is_vaddr_canonical(vaddr_t vaddr) {
   return ((vaddr & kX86CanonicalAddressMask) == 0) ||
          ((vaddr & kX86CanonicalAddressMask) == kX86CanonicalAddressMask);
 }
-
-extern "C" bool x86_mmu_check_paddr(paddr_t paddr);
 
 #endif  // !__ASSEMBLER__
 

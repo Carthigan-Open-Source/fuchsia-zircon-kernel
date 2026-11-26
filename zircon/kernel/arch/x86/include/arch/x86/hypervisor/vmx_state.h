@@ -31,13 +31,4 @@
 #define GS_CR2 (GS_R15 + 8)
 // LINT.ThenChange(//zircon/kernel/arch/x86/hypervisor/vmx_state.rs:vmx_state_offsets)
 
-#ifndef __ASSEMBLER__
-
-// Implemented in Rust in arch/x86/hypervisor/vmx_cpu_state.rs; exported from vmx_cpu_state_ffi.rs.
-extern "C" bool rust_vmx_ept_supports_large_pages();
-
-inline bool vmx_ept_supports_large_pages() { return rust_vmx_ept_supports_large_pages(); }
-
-#endif  // __ASSEMBLER__
-
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_HYPERVISOR_VMX_STATE_H_

@@ -694,7 +694,7 @@ mod tests {
                 #[cfg(target_arch = "x86_64")]
                 // Additionally, all virtual addresses (including virtual mode user addresses) must
                 // be "canonical" addresses.  For machines with 48 bit virtual addresses (an
-                // assumption currently validated in "kernel/arch/x86/mmu.cc"), this means that
+                // assumption currently validated in "kernel/arch/x86/src/mmu.rs"), this means that
                 // virtual addresses in the range from [0x0000'8000'0000'0000,
                 // 0xFFFF'8000'0000'0000) are considered to be "non-canonical" and will generate a
                 // GPF if they are accessed.  See https://en.wikipedia.org/wiki/X86-64 "Canonical

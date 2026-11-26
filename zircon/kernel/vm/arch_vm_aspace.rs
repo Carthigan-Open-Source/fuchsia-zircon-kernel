@@ -634,6 +634,22 @@ impl ArchVmAspace {
         unsafe { bindings::cpp_arch_vm_aspace_arch_set_asid(self.as_ffi_ptr(), asid) }
     }
 
+    // TODO(https://fxbug.dev/565800638): Remove this temporary bridge once `ArchVmAspace` is
+    // ported to Rust.
+    /// Returns a raw pointer to the inline `X86AspaceState` backing `self`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `x86_64`, the returned pointer is guaranteed to be non-null, aligned to
+    /// `align_of::<X86ArchVmAspace>()`, and pointing to the live, initialized, structurally
+    /// pinned inline `X86ArchVmAspace` subobject valid for the lifetime of `&self`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub fn x86_state_ptr(&self) -> *const core::ffi::c_void {
+        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace` (`X86ArchVmAspace`).
+        unsafe { bindings::cpp_x86_arch_aspace_state(self.as_ffi_ptr()) }
+    }
+
     #[inline(always)]
     pub fn next_user_page_table_offset(va: usize) -> usize {
         // SAFETY: This has no preconditions.

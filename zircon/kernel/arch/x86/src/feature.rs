@@ -185,9 +185,6 @@ static G_X86_FEATURE_FSGSBASE: BootStatic<bool> = BootStatic::new(false);
 static G_X86_FEATURE_INVPCID: BootStatic<bool> = BootStatic::new(false);
 
 /// Combination of both PCID & INVPCID features present, and enabled by kernel cmdline option.
-// SAFETY: `g_x86_feature_pcid_enabled` is a globally unique linker symbol matching `extern bool`
-// in `arch/x86/feature.h`.
-#[unsafe(export_name = "g_x86_feature_pcid_enabled")]
 static G_X86_FEATURE_PCID_ENABLED: BootStatic<bool> = BootStatic::new(false);
 
 /// Whether Supervisor Mode Access Prevention (SMAP) is supported.

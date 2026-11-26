@@ -18,14 +18,12 @@ kernel_rust_mod("hypervisor-rs") {
   sources = [
     "guest.rs",
     "invalidate.rs",
-    "invalidate_ffi.rs",
     "mod.rs",
     "pv.rs",
     "vcpu.rs",
     "vmcs.rs",
     "vmexit.rs",
     "vmx_cpu_state.rs",
-    "vmx_cpu_state_ffi.rs",
     "vmx_state.rs",
   ]
   deps = [

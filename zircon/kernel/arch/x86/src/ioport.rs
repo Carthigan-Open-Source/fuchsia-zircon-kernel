@@ -5,10 +5,8 @@
 // https://opensource.org/licenses/MIT
 
 use core::convert::Infallible;
-use core::mem::{align_of, size_of};
 use core::pin::Pin;
 
-use crate::ksync_kernel::{NoIrqSavePolicy, TrackedSpinlock};
 use bitmap::{FreeList, RleBitmap, RleBitmapElement};
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_init};
@@ -18,6 +16,7 @@ use super::descriptor::{IO_BITMAP_BITS, with_curr_tss_bitmap_mut};
 use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
 use crate::kernel::mp::{self, MpIpiTarget};
 use crate::kernel::thread;
+use crate::ksync_kernel::{NoIrqSavePolicy, TrackedSpinlock};
 
 /// Sets `bitlen` bits starting at `bitoff` (`[bitoff, bitoff + bitlen)`) to `1` in `bytes`.
 #[inline]
@@ -104,15 +103,14 @@ unsafe fn clear_tss_io_bitmap_rle(bitmap: &RleBitmap) {
     }
 }
 
-/// Clears the I/O port permissions of `io_bitmap` from the current CPU's TSS I/O bitmap
-/// (`x86_clear_tss_io_bitmap`).
+/// Clears the I/O port permissions of `io_bitmap` from the current CPU's TSS I/O bitmap.
 ///
 /// # Safety
 ///
 /// The caller must ensure that `%gs.base` is initialized for the current CPU and interrupts are
 /// disabled (`ints_disabled()`).
 #[inline]
-pub unsafe fn clear_tss_io_bitmap(io_bitmap: &IoBitmap) {
+pub(super) unsafe fn clear_tss_io_bitmap(io_bitmap: &IoBitmap) {
     ksync::lock!(let guard = io_bitmap.lock_lock_policy::<NoIrqSavePolicy>());
     let Some(bitmap) = guard.fields().bitmap.as_ref() else {
         return;
@@ -142,15 +140,14 @@ unsafe fn set_tss_io_bitmap_rle(bitmap: &RleBitmap) {
     }
 }
 
-/// Applies the I/O port permissions of `io_bitmap` to the current CPU's TSS I/O bitmap
-/// (`x86_set_tss_io_bitmap`).
+/// Applies the I/O port permissions of `io_bitmap` to the current CPU's TSS I/O bitmap.
 ///
 /// # Safety
 ///
 /// The caller must ensure that `%gs.base` is initialized for the current CPU and interrupts are
 /// disabled (`ints_disabled()`).
 #[inline]
-pub unsafe fn set_tss_io_bitmap(io_bitmap: &IoBitmap) {
+pub(super) unsafe fn set_tss_io_bitmap(io_bitmap: &IoBitmap) {
     ksync::lock!(let guard = io_bitmap.lock_lock_policy::<NoIrqSavePolicy>());
     let Some(bitmap) = guard.fields().bitmap.as_ref() else {
         return;
@@ -161,36 +158,22 @@ pub unsafe fn set_tss_io_bitmap(io_bitmap: &IoBitmap) {
 
 /// Per-address-space x86 I/O permission bitmap (`IoBitmap`).
 #[guarded]
-#[repr(C)]
 pub struct IoBitmap {
     #[mutex]
     lock: KMutex<TrackedSpinlock>,
     #[guarded_by(lock)]
     bitmap: Option<Pin<kalloc::Box<RleBitmap>>>,
-    #[pin]
-    _pin: core::marker::PhantomData<core::marker::PhantomPinned>,
 }
-
-zr::static_assert!(core::mem::offset_of!(IoBitmap, lock) == 0);
-zr::static_assert!(
-    core::mem::offset_of!(IoBitmap, bitmap) == size_of::<TrackedSpinlock>().next_multiple_of(8)
-);
-
-zr::static_assert!(
-    size_of::<IoBitmap>() == size_of::<TrackedSpinlock>().next_multiple_of(8) + size_of::<usize>()
-);
-zr::static_assert!(align_of::<IoBitmap>() == 8);
 
 // SAFETY: All access to `IoBitmap::bitmap` is synchronized through `IoBitmap::lock`.
 unsafe impl Sync for IoBitmap {}
 
 impl IoBitmap {
     /// Creates an in-place pinned initializer for [`IoBitmap`].
-    pub fn init() -> impl PinInit<Self, Infallible> {
+    pub(super) fn init() -> impl PinInit<Self, Infallible> {
         pin_init!(Self {
             lock <- KMutex::init(),
             bitmap: None.into(),
-            _pin: core::marker::PhantomData,
         })
     }
 
@@ -204,16 +187,11 @@ impl IoBitmap {
         // valid because switching the current thread's active `VmAspace` cannot happen while
         // `f` executes.
         let aspace = unsafe { thread::current_active_aspace()? };
-        let arch_aspace = aspace.arch_aspace();
-        // SAFETY: `arch_aspace` is a valid `X86ArchVmAspace` whose embedded `io_bitmap_` lives
-        // for the duration of `aspace` remaining active on the current thread while `f` executes.
-        let ptr = unsafe { super::ioport_ffi::x86_arch_aspace_io_bitmap(arch_aspace) };
-        // SAFETY: `ptr` is non-null, properly aligned, and points to the live (not freed)
-        // `IoBitmap` of the current active `VmAspace`, which remains pinned and valid for the
-        // duration of `f`.
-        let bitmap = unsafe { ptr.as_ref()? };
-        // SAFETY: The `IoBitmap` is pinned in the `VmAspace`.
-        Some(f(unsafe { Pin::new_unchecked(bitmap) }))
+        // SAFETY: `aspace.arch_aspace()` is structurally pinned inside the active `VmAspace`,
+        // which remains pinned and live for the duration of `f`.
+        let arch_aspace = unsafe { Pin::new_unchecked(aspace.arch_aspace()) };
+        let x86_aspace = super::mmu::X86ArchVmAspace::from_arch_aspace(arch_aspace);
+        Some(f(x86_aspace.io_bitmap()))
     }
 
     /// Task used for updating IO permissions on each CPU.

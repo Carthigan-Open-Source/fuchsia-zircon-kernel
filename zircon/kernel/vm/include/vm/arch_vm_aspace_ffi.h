@@ -61,6 +61,9 @@ void cpp_arch_vm_aspace_context_switch(ArchVmAspace* from, ArchVmAspace* to);
 #ifndef __x86_64__
 void cpp_arch_vm_aspace_handoff_page_tables_from_physboot(VmPageDoublyLinkedList* mmu_pages);
 #endif
+#ifdef __x86_64__
+const void* cpp_x86_arch_aspace_state(const ArchVmAspace* aspace);
+#endif
 
 __END_CDECLS
 

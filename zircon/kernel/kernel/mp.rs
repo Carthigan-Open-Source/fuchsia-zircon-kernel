@@ -575,7 +575,8 @@ pub unsafe fn sync_exec_raw(
 /// If [`MpIpiTarget::All`] or [`MpIpiTarget::AllButLocal`] is the target, the online CPU mask
 /// will be used to determine actual targets.
 ///
-/// `f` will always be called with [`blocking_disallowed()`] set to true and preemption disabled.
+/// `f` will always be called with interrupts disabled ([`ints_disabled()`]),
+/// [`blocking_disallowed()`] set to true, and preemption disabled.
 ///
 /// # Safety
 ///

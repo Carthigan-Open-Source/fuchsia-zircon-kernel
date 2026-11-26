@@ -162,16 +162,10 @@ config("kernel") {
   # TODO(digit): Once the dependencies below have been migrated to the Fuchsia
   # build, only use configs to add the include paths.
   include_dirs += [
-    # <arch/aspace.h> has #include <arch/x86/page_tables/constants.h>.
+    # <arch/x86/mmu.h> has #include <arch/x86/page_tables/constants.h>.
     "page_tables/include",
 
-    # <arch/x86/page_tables/page_tables.h> has #include <hwreg/bitfields.h>.
-    "//zircon/system/ulib/hwreg/include",
-
-    # <hwreg/mmio.h> has #include <lib//mmio-ptr/mmio-ptr.h>.
-    "//zircon/system/ulib/mmio-ptr/include",
-
-    # <arch/x86/page_tables/page_tables.h> has #include
+    # <arch/x86/page_tables/constants.h> has #include
     # <page_tables/x86/constants.h>.
     "//zircon/system/ulib/page_tables/include",
 
@@ -188,7 +182,6 @@ source_set("x86") {
     "asm.S",
     "exceptions.S",
     "gdt.S",
-    "mmu.cc",
     "ops.S",
     "start.S",
     "start16.S",
@@ -226,9 +219,6 @@ library_headers("headers") {
     # <arch/aspace.h> has #include <lib/page/size.h>
     "//zircon/kernel/lib/page:headers",
 
-    # <arch/aspace.h> uses various fbl things
-    "//zircon/system/ulib/fbl:headers",
-
     # <arch/x86/idle_states.h> has #include <kernel/ffi.h> -> <ktl/byte.h>.
     "//zircon/kernel/lib/ktl:headers",
 
@@ -264,6 +254,7 @@ kernel_bindgen_crate("arch-x86-vm-bindings") {
 kernel_bindgen_crate("arch-x86-aspace-bindings") {
   headers = [
     "include/arch/kernel_aspace.h",
+    "include/arch/x86/aspace-constants.h",
     "include/arch/x86/mmu.h",
   ]
   cpp = true
@@ -273,23 +264,33 @@ kernel_bindgen_crate("arch-x86-aspace-bindings") {
   ]
   raw_lines = [ "#![no_std]" ]
   var_allowlist = [
-    "ADDR_OFFSET",
     "KERNEL_ASPACE_BASE",
     "KERNEL_ASPACE_SIZE",
     "MMU_GUEST_SIZE_SHIFT",
-    "NO_OF_PT_ENTRIES",
-    "PDP_SHIFT",
-    "PD_SHIFT",
     "PFEX_.*",
-    "PT_SHIFT",
     "USER_ASPACE_BASE",
     "USER_ASPACE_SIZE",
     "USER_RESTRICTED_ASPACE_SIZE",
-    "X86_FLAGS_MASK",
-    "X86_KERNEL_KASAN_.*",
-    "X86_MMU_PG_.*",
     "X86_PAT_.*",
+    "kX86AddrOffset",
+    "kX86ArchVmAspaceState.*",
+    "kX86Ept.*",
+    "kX86FlagsMask",
+    "kX86HugePageFrame",
+    "kX86KernelKasan.*",
+    "kX86LargeFlagsMask",
+    "kX86LargePageFrame",
+    "kX86Mmu.*",
+    "kX86NoOfPtEntries",
+    "kX86PageOffsetMask.*",
+    "kX86PdShift",
+    "kX86PdpShift",
+    "kX86PgFrame",
+    "kX86Pml4Shift",
+    "kX86PtShift",
+    "kX86VmICacheConsistencyManagerState.*",
   ]
+  expect_lints = [ "non_upper_case_globals" ]
   notice_year = 2026
 }
 
@@ -469,7 +470,6 @@ kernel_rust_mod("arch-x86-rs") {
     "src/interrupts.rs",
     "src/ioapic.rs",
     "src/ioport.rs",
-    "src/ioport_ffi.rs",
     "src/lapic.rs",
     "src/mmu.rs",
     "src/mmu_ffi.rs",
@@ -480,6 +480,7 @@ kernel_rust_mod("arch-x86-rs") {
     "src/msr.rs",
     "src/msr_bench.rs",
     "src/mwait_monitor.rs",
+    "src/page_tables.rs",
     "src/platform_access.rs",
     "src/platform_tests.rs",
     "src/pv.rs",
@@ -509,10 +510,12 @@ kernel_rust_mod("arch-x86-rs") {
     "//sdk/rust/zbi",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
+    "//src/lib/bitrs",
     "//src/lib/kalloc",
     "//src/lib/kprint",
     "//src/lib/ksync",
     "//src/lib/lazy_init:lazy_init_rs",
+    "//src/lib/lockdep/rust:lockdep",
     "//src/lib/regio",
     "//src/lib/zr",
     "//third_party/rust_crates:pin-init",

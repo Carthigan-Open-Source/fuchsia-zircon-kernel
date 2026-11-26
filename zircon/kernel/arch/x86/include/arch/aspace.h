@@ -8,138 +8,154 @@
 #ifndef ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_ASPACE_H_
 #define ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_ASPACE_H_
 
-#include <lib/arch/intrin.h>
 #include <lib/page/size.h>
-#include <zircon/compiler.h>
 #include <zircon/types.h>
 
-#include <arch/x86/ioport.h>
+#include <arch/x86/aspace-constants.h>
 #include <arch/x86/mmu.h>
-#include <arch/x86/page_tables/page_tables.h>
-#include <fbl/algorithm.h>
-#include <fbl/canary.h>
-#include <ktl/atomic.h>
+#include <kernel/ffi.h>
 #include <vm/arch_vm_aspace.h>
-#include <vm/pmm.h>
 
-constexpr uint16_t MMU_X86_UNUSED_PCID = 0;
+// TODO(https://fxbug.dev/565800638): Remove once mmu_tests.cc is ported to Rust.
+using ArchUnmapOptions = ArchVmAspaceInterface::ArchUnmapOptions;
 
-// Implementation of page tables used by x86-64 CPUs.
-class X86PageTableMmu final : public X86PageTableImpl<X86PageTableMmu> {
- public:
-  using X86PageTableBase::Init;
-  using X86PageTableImpl::Destroy;
-  using X86PageTableImpl::InitRestricted;
-  using X86PageTableImpl::InitShared;
-  using X86PageTableImpl::InitUnified;
+using X86AspaceState = OpaqueStorage<kX86ArchVmAspaceStateSize, kX86ArchVmAspaceStateAlign>;
+using X86ICacheState = OpaqueStorage<kX86VmICacheConsistencyManagerStateSize,
+                                     kX86VmICacheConsistencyManagerStateAlign>;
 
-  // Initialize the kernel page table, assigning the given context to it.
-  // This X86PageTable will be special in that its mappings will all have
-  // the G (global) bit set, and are expected to be aliased across all page
-  // tables used in the normal MMU.  See |AliasKernelMappings|.
-  zx_status_t InitKernel(void* ctx, page_alloc_fn_t test_paf);
+extern "C" {
 
-  // Used for normal MMU page tables so they can share the high kernel mapping
-  zx_status_t AliasKernelMappings();
+void rust_x86_aspace_construct(X86AspaceState* aspace, vaddr_t base, size_t size,
+                               arch_mmu_flags_t mmu_flags,
+                               ArchVmAspaceInterface::page_alloc_fn_t paf);
+void rust_x86_aspace_destruct(X86AspaceState* aspace);
+zx_status_t rust_x86_aspace_init(const X86AspaceState& aspace);
+zx_status_t rust_x86_aspace_init_restricted(const X86AspaceState& aspace);
+zx_status_t rust_x86_aspace_init_shared(const X86AspaceState& aspace);
+zx_status_t rust_x86_aspace_init_unified(const X86AspaceState& aspace, const X86AspaceState& shared,
+                                         const X86AspaceState& restricted);
+zx_status_t rust_x86_aspace_destroy(const X86AspaceState& aspace);
+zx_status_t rust_x86_aspace_map(const X86AspaceState& aspace, vaddr_t vaddr, const paddr_t* phys,
+                                size_t count, arch_mmu_flags_t mmu_flags,
+                                ArchVmAspaceInterface::ExistingEntryAction existing_action);
+zx_status_t rust_x86_aspace_map_contiguous(const X86AspaceState& aspace, vaddr_t vaddr,
+                                           paddr_t paddr, size_t count, arch_mmu_flags_t mmu_flags);
+zx_status_t rust_x86_aspace_unmap(const X86AspaceState& aspace, vaddr_t vaddr, size_t count,
+                                  uint8_t enlarge);
+zx_status_t rust_x86_aspace_protect(const X86AspaceState& aspace, vaddr_t vaddr, size_t count,
+                                    arch_mmu_flags_t mmu_flags, uint8_t enlarge);
+zx_status_t rust_x86_aspace_query(const X86AspaceState& aspace, vaddr_t vaddr, paddr_t* paddr,
+                                  arch_mmu_flags_t* mmu_flags);
+vaddr_t rust_x86_aspace_pick_spot(const X86AspaceState& aspace, vaddr_t base, vaddr_t end,
+                                  vaddr_t align, size_t size, arch_mmu_flags_t mmu_flags);
+zx_status_t rust_x86_aspace_harvest_accessed(
+    const X86AspaceState& aspace, vaddr_t vaddr, size_t count,
+    ArchVmAspaceInterface::NonTerminalAction non_terminal_action,
+    ArchVmAspaceInterface::TerminalAction terminal_action);
+bool rust_x86_aspace_accessed_since_last_check(const X86AspaceState& aspace, bool clear);
+paddr_t rust_x86_aspace_arch_table_phys(const X86AspaceState& aspace);
+// TODO(https://fxbug.dev/565800638): Remove once mmu_tests.cc is ported to Rust.
+paddr_t rust_x86_aspace_pt_phys(const X86AspaceState& aspace);
+void rust_x86_aspace_context_switch(const X86AspaceState* from, const X86AspaceState* to);
 
-  PageTableLevel top_level() { return PageTableLevel::PML4_L; }
-  bool allowed_flags(arch_mmu_flags_t flags) { return (flags & ARCH_MMU_FLAG_PERM_READ); }
-  bool check_paddr(paddr_t paddr);
-  bool check_vaddr(vaddr_t vaddr);
-  bool supports_page_size(PageTableLevel level);
-  IntermediatePtFlags intermediate_flags();
-  PtFlags terminal_flags(PageTableLevel level, arch_mmu_flags_t flags);
-  PtFlags split_flags(PageTableLevel level, PtFlags flags);
-  void TlbInvalidate(const PendingTlbInvalidation* pending);
-  arch_mmu_flags_t pt_flags_to_mmu_flags(PtFlags flags, PageTableLevel level);
-  bool needs_cache_flushes() { return false; }
+void rust_x86_icache_sync_addr(X86ICacheState& state, vaddr_t start, size_t len);
+void rust_x86_icache_finish(X86ICacheState& state);
 
-  // If true, all mappings will have the global bit set.
-  bool use_global_mappings_ = false;
-};
+}  // extern "C"
 
-// Implementation of Intel's Extended Page Tables, for use in virtualization.
-class X86PageTableEpt final : public X86PageTableImpl<X86PageTableEpt> {
- public:
-  using X86PageTableBase::Init;
-  using X86PageTableImpl::Destroy;
-
-  PageTableLevel top_level() { return PageTableLevel::PML4_L; }
-  bool allowed_flags(arch_mmu_flags_t flags);
-  bool check_paddr(paddr_t paddr);
-  bool check_vaddr(vaddr_t vaddr);
-  bool supports_page_size(PageTableLevel level);
-  IntermediatePtFlags intermediate_flags();
-  PtFlags terminal_flags(PageTableLevel level, arch_mmu_flags_t flags);
-  PtFlags split_flags(PageTableLevel level, PtFlags flags);
-  void TlbInvalidate(const PendingTlbInvalidation* pending);
-  arch_mmu_flags_t pt_flags_to_mmu_flags(PtFlags flags, PageTableLevel level);
-  bool needs_cache_flushes() { return false; }
-};
+// The Rust side mirrors these as `#[repr(u8)]` enums / `u8` flags: the action enums are passed
+// across the FFI boundary unconverted, and `ArchUnmapOptions` (`enlarge`) is cast to `uint8_t`,
+// so all four widths are part of the ABI.
+static_assert(sizeof(ArchVmAspaceInterface::ExistingEntryAction) == 1);
+static_assert(sizeof(ArchVmAspaceInterface::NonTerminalAction) == 1);
+static_assert(sizeof(ArchVmAspaceInterface::TerminalAction) == 1);
+static_assert(sizeof(ArchVmAspaceInterface::ArchUnmapOptions) == 1);
 
 class X86ArchVmAspace final : public ArchVmAspaceInterface {
  public:
   X86ArchVmAspace(vaddr_t base, size_t size, arch_mmu_flags_t mmu_flags,
-                  page_alloc_fn_t test_paf = nullptr);
-  virtual ~X86ArchVmAspace();
+                  page_alloc_fn_t test_paf = nullptr) {
+    rust_x86_aspace_construct(&rust_aspace_, base, size, mmu_flags, test_paf);
+  }
+  ~X86ArchVmAspace() override { rust_x86_aspace_destruct(&rust_aspace_); }
+
+  X86ArchVmAspace(const X86ArchVmAspace&) = delete;
+  X86ArchVmAspace& operator=(const X86ArchVmAspace&) = delete;
 
   using ArchVmAspaceInterface::page_alloc_fn_t;
 
-  zx_status_t Init() override;
-  zx_status_t InitRestricted() override;
-  zx_status_t InitShared() override;
+  zx_status_t Init() override { return rust_x86_aspace_init(rust_aspace_); }
+  zx_status_t InitRestricted() override { return rust_x86_aspace_init_restricted(rust_aspace_); }
+  zx_status_t InitShared() override { return rust_x86_aspace_init_shared(rust_aspace_); }
   zx_status_t InitUnified(ArchVmAspaceInterface& shared,
-                          ArchVmAspaceInterface& restricted) override;
+                          ArchVmAspaceInterface& restricted) override {
+    return rust_x86_aspace_init_unified(rust_aspace_,
+                                        static_cast<X86ArchVmAspace&>(shared).rust_aspace_,
+                                        static_cast<X86ArchVmAspace&>(restricted).rust_aspace_);
+  }
 
   void DisableUpdates() final {
     // This method is no-op on x86 as the feature is only needed on arm64.  See
     // https://fxbug.dev/42159319.
   }
 
-  zx_status_t Destroy() override;
+  zx_status_t Destroy() override { return rust_x86_aspace_destroy(rust_aspace_); }
 
   // main methods
   zx_status_t MapContiguous(vaddr_t vaddr, paddr_t paddr, size_t count,
-                            arch_mmu_flags_t mmu_flags) override;
+                            arch_mmu_flags_t mmu_flags) override {
+    return rust_x86_aspace_map_contiguous(rust_aspace_, vaddr, paddr, count, mmu_flags);
+  }
   using ArchUnmapOptions = ArchVmAspaceInterface::ArchUnmapOptions;
   zx_status_t Map(vaddr_t vaddr, paddr_t* phys, size_t count, arch_mmu_flags_t mmu_flags,
-                  ExistingEntryAction existing_action) override;
-  zx_status_t Unmap(vaddr_t vaddr, size_t count, ArchUnmapOptions enlarge) override;
+                  ExistingEntryAction existing_action) override {
+    return rust_x86_aspace_map(rust_aspace_, vaddr, phys, count, mmu_flags, existing_action);
+  }
+  zx_status_t Unmap(vaddr_t vaddr, size_t count, ArchUnmapOptions enlarge) override {
+    return rust_x86_aspace_unmap(rust_aspace_, vaddr, count, static_cast<uint8_t>(enlarge));
+  }
   // x86 may generate duplicate TLB entries if changing the translation size of mapping, but this
-  // does not lead to any incorrectness as long as the we invalidate the TLB (which we do),
+  // does not lead to any incorrectness as long as we invalidate the TLB (which we do),
   // therefore unmap is safe to split large pages without enlarging.
   bool UnmapOnlyEnlargeOnOom() const override { return true; }
   zx_status_t Protect(vaddr_t vaddr, size_t count, arch_mmu_flags_t mmu_flags,
-                      ArchUnmapOptions enlarge) override;
-  zx_status_t Query(vaddr_t vaddr, paddr_t* paddr, arch_mmu_flags_t* mmu_flags) override;
+                      ArchUnmapOptions enlarge) override {
+    return rust_x86_aspace_protect(rust_aspace_, vaddr, count, mmu_flags,
+                                   static_cast<uint8_t>(enlarge));
+  }
+  zx_status_t Query(vaddr_t vaddr, paddr_t* paddr, arch_mmu_flags_t* mmu_flags) override {
+    return rust_x86_aspace_query(rust_aspace_, vaddr, paddr, mmu_flags);
+  }
 
   vaddr_t PickSpot(vaddr_t base, vaddr_t end, vaddr_t align, size_t size,
-                   arch_mmu_flags_t mmu_flags) override;
+                   arch_mmu_flags_t mmu_flags) override {
+    return rust_x86_aspace_pick_spot(rust_aspace_, base, end, align, size, mmu_flags);
+  }
 
   // On x86 the hardware can always set the accessed bit so we do not need to support the software
   // fault method.
   zx_status_t MarkAccessed(vaddr_t vaddr, size_t count) override { return ZX_ERR_NOT_SUPPORTED; }
 
   zx_status_t HarvestAccessed(vaddr_t vaddr, size_t count, NonTerminalAction non_terminal_action,
-                              TerminalAction terminal_action) override;
+                              TerminalAction terminal_action) override {
+    return rust_x86_aspace_harvest_accessed(rust_aspace_, vaddr, count, non_terminal_action,
+                                            terminal_action);
+  }
 
-  bool AccessedSinceLastCheck(bool clear) override;
+  bool AccessedSinceLastCheck(bool clear) override {
+    return rust_x86_aspace_accessed_since_last_check(rust_aspace_, clear);
+  }
 
-  paddr_t arch_table_phys() const override { return pt_ ? pt_->phys() : 0; }
-  paddr_t pt_phys() const { return pt_->phys(); }
-  size_t pt_pages() const { return pt_->pages(); }
-  uint16_t pcid() const { return pcid_; }
+  paddr_t arch_table_phys() const override { return rust_x86_aspace_arch_table_phys(rust_aspace_); }
+  // TODO(https://fxbug.dev/565800638): Remove once mmu_tests.cc is ported to Rust.
+  paddr_t pt_phys() const { return rust_x86_aspace_pt_phys(rust_aspace_); }
 
-  // Note: these load/fetch_or calls use the seq_cst memory ordering. Although some of the call
-  // sites of these methods *may* be able to tolerate more relaxed orderings, most of them require
-  // strong orderings and this should not be changed.
-  cpu_mask_t active_cpus() const { return active_cpus_.load(); }
-  cpu_mask_t pcid_dirty_cpus() const { return pcid_dirty_cpus_.load(); }
-  cpu_mask_t MarkPcidDirtyCpus(cpu_mask_t mask) { return pcid_dirty_cpus_.fetch_or(mask); }
+  const X86AspaceState& rust_aspace() const { return rust_aspace_; }
 
-  const IoBitmap& io_bitmap() const { return io_bitmap_; }
-
-  static void ContextSwitch(X86ArchVmAspace* from, X86ArchVmAspace* to);
+  static void ContextSwitch(X86ArchVmAspace* from, X86ArchVmAspace* to) {
+    rust_x86_aspace_context_switch(from ? &from->rust_aspace_ : nullptr,
+                                   to ? &to->rust_aspace_ : nullptr);
+  }
 
   static constexpr vaddr_t NextUserPageTableOffset(vaddr_t va) {
     // This logic only works for 'regular' page sizes that match the hardware page sizes.
@@ -151,48 +167,10 @@ class X86ArchVmAspace final : public ArchVmAspaceInterface {
   }
 
  private:
-  // Test the vaddr against the address space's range.
-  bool IsValidVaddr(vaddr_t vaddr) const { return (vaddr >= base_ && vaddr <= base_ + size_ - 1); }
-
-  // Helper method to allocate a PCID for this ArchVmAspace.
-  zx_status_t AllocatePCID();
-
-  bool IsUnified() const { return pt_->IsUnified(); }
-
-  fbl::Canary<fbl::magic("VAAS")> canary_;
-  IoBitmap io_bitmap_;
-
-  // Embedded storage for the object pointed to by |pt_|.
-  union {
-    alignas(X86PageTableMmu) char mmu[sizeof(X86PageTableMmu)];
-    alignas(X86PageTableEpt) char ept[sizeof(X86PageTableEpt)];
-  } page_table_storage_;
-
-  // Page allocate function, if set will be used instead of the default allocator
-  const page_alloc_fn_t test_page_alloc_func_ = nullptr;
-
-  // This will be either a normal page table or an EPT, depending on whether
-  // flags_ includes ARCH_ASPACE_FLAG_GUEST.
-  X86PageTableBase* pt_ = nullptr;
-
-  // PCID assigned to the aspace. Defaults to unused if PCIDs are not being used.
-  uint16_t pcid_ = MMU_X86_UNUSED_PCID;
-
-  const arch_mmu_flags_t flags_ = 0;
-
-  // Range of address space.
-  const vaddr_t base_ = 0;
-  const size_t size_ = 0;
-
-  // CPUs that are currently executing in this aspace.
-  ktl::atomic<cpu_mask_t> active_cpus_{0};
-
-  // Whether not this has been accessed since |AccessedSinceLastCheck| was called.
-  ktl::atomic<bool> accessed_since_last_check_ = false;
-
-  // A bitmap of cpus where the current PCID that was assigned is now dirty and should
-  // be flushed on the next context switch.
-  ktl::atomic<cpu_mask_t> pcid_dirty_cpus_{0};
+  // The Rust `X86ArchVmAspace` that backs this object, constructed in place by
+  // the constructor and dropped by the destructor. Opaque to C++: every
+  // operation forwards to `rust_x86_aspace_*`.
+  X86AspaceState rust_aspace_;
 };
 
 class X86VmICacheConsistencyManager final : public ArchVmICacheConsistencyManagerInterface {
@@ -200,25 +178,22 @@ class X86VmICacheConsistencyManager final : public ArchVmICacheConsistencyManage
   X86VmICacheConsistencyManager() = default;
   ~X86VmICacheConsistencyManager() override { Finish(); }
 
-  void SyncAddr(vaddr_t start, size_t len) override { serialize_ = true; }
+  X86VmICacheConsistencyManager(const X86VmICacheConsistencyManager&) = delete;
+  X86VmICacheConsistencyManager& operator=(const X86VmICacheConsistencyManager&) = delete;
+  X86VmICacheConsistencyManager(X86VmICacheConsistencyManager&&) = delete;
+  X86VmICacheConsistencyManager& operator=(X86VmICacheConsistencyManager&&) = delete;
 
-  void Finish() override {
-    if (!serialize_) {
-      return;
-    }
-    arch::SerializeInstructions();
-    serialize_ = false;
+  void SyncAddr(vaddr_t start, size_t len) override {
+    rust_x86_icache_sync_addr(rust_state_, start, len);
   }
 
+  void Finish() override { rust_x86_icache_finish(rust_state_); }
+
  private:
-  bool serialize_ = false;
+  X86ICacheState rust_state_ = {};
 };
 
 using ArchVmAspace = X86ArchVmAspace;
 using ArchVmICacheConsistencyManager = X86VmICacheConsistencyManager;
-
-extern "C" {
-const IoBitmap* cpp_x86_arch_aspace_io_bitmap(const X86ArchVmAspace* aspace);
-}
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_ASPACE_H_

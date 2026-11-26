@@ -36,7 +36,6 @@ mod intel;
 pub mod interrupts;
 pub mod ioapic;
 mod ioport;
-mod ioport_ffi;
 pub mod lapic;
 pub mod mmu;
 mod mmu_ffi;
@@ -48,6 +47,7 @@ mod msr;
 #[cfg(console_enabled)]
 mod msr_bench;
 mod mwait_monitor;
+mod page_tables;
 pub mod platform_access;
 #[cfg(ktest)]
 mod platform_tests;

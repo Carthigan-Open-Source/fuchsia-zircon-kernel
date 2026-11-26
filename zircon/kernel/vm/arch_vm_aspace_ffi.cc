@@ -116,5 +116,10 @@ FFI_ALWAYS_INLINE void cpp_arch_vm_aspace_handoff_page_tables_from_physboot(
   ArchVmAspace::HandoffPageTablesFromPhysboot(mmu_pages);
 }
 #endif
+#ifdef __x86_64__
+FFI_ALWAYS_INLINE const void* cpp_x86_arch_aspace_state(const ArchVmAspace* aspace) {
+  return &aspace->rust_aspace();
+}
+#endif
 
 }  // extern "C"

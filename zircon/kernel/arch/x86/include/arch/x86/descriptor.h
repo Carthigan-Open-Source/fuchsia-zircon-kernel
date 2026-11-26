@@ -44,15 +44,7 @@
 
 #include <zircon/compiler.h>
 
-#include <arch/aspace.h>
 #include <arch/x86.h>
-#include <arch/x86/ioport.h>
-#include <arch/x86/ioport_ffi.h>
-
-inline void x86_set_tss_io_bitmap(const IoBitmap& bitmap) { rust_x86_set_tss_io_bitmap(bitmap); }
-inline void x86_clear_tss_io_bitmap(const IoBitmap& bitmap) {
-  rust_x86_clear_tss_io_bitmap(bitmap);
-}
 
 typedef uint16_t seg_sel_t;
 

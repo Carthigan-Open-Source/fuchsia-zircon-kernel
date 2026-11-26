@@ -685,6 +685,22 @@ impl VmPage {
         unsafe { &raw mut (*self.state_union.get()).mmu }
     }
 
+    /// Returns the number of valid mappings tracked in this page table page.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `mmu` is the currently active union variant (the page is in
+    /// [`VmPageState::MMU`] state), and that the address space lock protecting `mmu.num_mappings`
+    /// is held (or the caller otherwise has exclusive access) so reading this subfield does not
+    /// race with concurrent writes.
+    #[inline]
+    pub unsafe fn get_num_mappings(&self) -> u32 {
+        // SAFETY: The caller guarantees `mmu` is the active union variant and that reading
+        // `mmu.num_mappings` does not race with concurrent writes; the field is read through a raw
+        // unaligned projection (see `mmu_ptr`).
+        unsafe { (&raw const (*self.mmu_ptr()).num_mappings).read_unaligned() }
+    }
+
     /// Sets the number of valid mappings tracked in this page table page.
     ///
     /// # Safety
@@ -1085,6 +1101,22 @@ impl VmPagePtr {
     pub unsafe fn is_always_need(self) -> bool {
         // SAFETY: Safety deferred to caller per function safety preconditions.
         unsafe { self.as_ref().is_always_need() }
+    }
+
+    /// Returns the number of valid mappings tracked in this page table page.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `self` points to a valid, live [`VmPage`], that `mmu` is the
+    /// currently active union variant (the page is in [`VmPageState::MMU`] state), and that the
+    /// address space lock protecting `mmu.num_mappings` is held (or the caller otherwise has
+    /// exclusive access) so reading this subfield does not race with concurrent writes.
+    #[inline]
+    pub unsafe fn get_num_mappings(self) -> u32 {
+        // SAFETY: The caller guarantees `self` points to a valid, live `VmPage` and upholds
+        // `VmPage::get_num_mappings`'s preconditions (active `mmu` variant, exclusive access or
+        // holding the address space lock protecting `mmu.num_mappings`).
+        unsafe { self.as_ref().get_num_mappings() }
     }
 
     /// Sets the number of valid mappings tracked in this page table page.
