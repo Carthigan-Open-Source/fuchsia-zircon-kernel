@@ -13334,11 +13334,13 @@ mod preempt_disable_tests {
     use crate::kernel::event::Event;
     use crate::kernel::interrupt::{IntHandlerSavedState, int_handler_finish, int_handler_start};
     use crate::kernel::mp::CPU_MASK_ALL;
+    use crate::kernel::mutex::CriticalMutex;
     use crate::kernel::scheduler;
     use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
     use crate::kernel::types::{BOOT_CPU_ID, cpu_mask_t, cpu_num_to_mask};
     use crate::platform_rs::timer::{DurationMono, InstantMono, zx_usec};
     use core::ffi::c_void;
+    use core::ptr::NonNull;
     use core::sync::atomic::{AtomicBool, Ordering};
     use pin_init::{pin_init, stack_pin_init};
     use unittest::{
@@ -13937,13 +13939,6 @@ mod preempt_disable_tests {
         expect_eq!(preemption_state.preempts_pending(), 0);
     }
 
-    /// Holder for the `CriticalMutex` of `test_apd_in_critical_mutex`.
-    #[ksync::guarded]
-    struct CriticalMutexHolder {
-        #[mutex]
-        mutex: ksync::KMutex<crate::ksync_kernel::TrackedCriticalMutex>,
-    }
-
     /// An AutoPreemptDisabler inside a CriticalMutex does not clear the mutex's extension.
     //
     // Verify that an AutoPreemptDisabler inside a CriticalMutex with a non-expired
@@ -13954,14 +13949,29 @@ mod preempt_disable_tests {
         // `PreemptionState` is all relaxed atomics; no `&Thread` is formed.
         let preemption_state = unsafe { &*current_preemption_state() };
 
-        stack_pin_init!(let holder = pin_init!(CriticalMutexHolder {
-            mutex <- ksync::KMutex::init(),
-        }));
+        let mutex = CriticalMutex::new();
+        expect_true!(preemption_state.preempt_is_enabled());
 
         {
-            // `KMutex<TrackedCriticalMutex>`'s guard is the `Acquire`/`Release(should_clear)` pair.
-            ksync::lock!(let _guard = holder.lock_mutex());
+            // Use an infinite timeslice extension so a preemption request and slow execution
+            // (e.g. under emulation or sanitizers) cannot expire the extension mid-test.
+            //
+            // SAFETY: Kernel unit tests run in blockable thread context with no spinlocks held
+            // and no `ChainLockTransaction` active, `mutex` is not held, and `_release` releases
+            // it before `mutex` is dropped.
+            let should_clear = unsafe { mutex.acquire(DurationMono::INFINITE) };
+            let _release = zr::defer(|| {
+                // SAFETY: Nothing in this block releases `mutex`, enters a non-blockable context,
+                // or starts a `ChainLockTransaction`, so when `_release` drops `mutex` is still
+                // held by the current thread with `should_clear` from `acquire` above. `mutex`
+                // lives in the enclosing scope and is dropped only after `release` returns, and
+                // holding `&mutex` across `release` is sound because `CriticalMutex` is
+                // `#[repr(transparent)]` over `Mutex`, which has no `Freeze` bytes.
+                unsafe { CriticalMutex::release(NonNull::from(&mutex), should_clear) };
+            });
 
+            expect_true!(should_clear);
+            mutex.assert_held();
             expect_false!(preemption_state.preempt_is_enabled());
             expect_false!(preemption_state.evaluate_timeslice_extension());
             expect_false!(preemption_state.preempt_is_enabled());
@@ -13972,30 +13982,77 @@ mod preempt_disable_tests {
                 expect_false!(preemption_state.evaluate_timeslice_extension());
                 expect_false!(preemption_state.preempt_is_enabled());
             }
+
+            // Dropping `_apd` must not clear the mutex's non-expired timeslice extension.
+            expect_false!(preemption_state.preempt_is_enabled());
         }
+        expect_true!(preemption_state.preempt_is_enabled());
     }
 
-    /// Releasing a `CriticalMutex` clears the timeslice extension set by acquiring it.
+    /// Holder for the `KMutex<TrackedCriticalMutex>` check in
+    /// `test_critical_mutex_release_clears_timeslice_extension`.
+    #[ksync::guarded]
+    struct CriticalMutexHolder {
+        #[mutex]
+        mutex: ksync::KMutex<crate::ksync_kernel::TrackedCriticalMutex>,
+    }
+
+    /// Releasing a `CriticalMutex` clears its own timeslice extension and preserves an outer one.
     #[test]
     fn test_critical_mutex_release_clears_timeslice_extension() {
         // SAFETY: The current thread stays alive for the duration of this test, and
         // `PreemptionState` is all relaxed atomics; no `&Thread` is formed.
         let preemption_state = unsafe { &*current_preemption_state() };
 
-        stack_pin_init!(let holder = pin_init!(CriticalMutexHolder {
-            mutex <- ksync::KMutex::init(),
-        }));
+        let mutex = CriticalMutex::new();
 
         expect_true!(preemption_state.preempt_is_enabled());
-        // Acquire twice, to check that the first release left no extension behind that would
-        // prevent the second acquisition from setting its own.
+        // Acquire twice with an infinite timeslice extension so a preemption request and slow
+        // execution cannot expire the extension mid-test, and check that the first release left
+        // no extension behind that would prevent the second acquisition from setting its own.
         for _ in 0..2 {
             {
-                ksync::lock!(let _guard = holder.lock_mutex());
+                // SAFETY: Kernel unit tests run in blockable thread context with no spinlocks
+                // held and no `ChainLockTransaction` active, `mutex` is not held, and `_release`
+                // releases it before the next iteration or dropping `mutex`.
+                let should_clear = unsafe { mutex.acquire(DurationMono::INFINITE) };
+                let _release = zr::defer(|| {
+                    // SAFETY: Nothing in this block releases `mutex`, enters a non-blockable
+                    // context, or starts a `ChainLockTransaction`, so when `_release` drops
+                    // `mutex` is still held by the current thread with `should_clear` from
+                    // `acquire` above. `mutex` lives outside the loop and is dropped only after
+                    // `release` returns, and holding `&mutex` across `release` is sound because
+                    // `CriticalMutex` is `#[repr(transparent)]` over `Mutex` (no `Freeze` bytes).
+                    unsafe { CriticalMutex::release(NonNull::from(&mutex), should_clear) };
+                });
+                expect_true!(should_clear);
                 expect_false!(preemption_state.preempt_is_enabled());
             }
             expect_true!(preemption_state.preempt_is_enabled());
         }
+
+        // Acquiring and releasing a `KMutex<TrackedCriticalMutex>` while a timeslice extension is
+        // already present must preserve the outer extension (`should_clear == false`).
+        stack_pin_init!(let holder = pin_init!(CriticalMutexHolder {
+            mutex <- ksync::KMutex::init(),
+        }));
+        {
+            let _ext = AutoExpiringPreemptDisabler::new(DurationMono::INFINITE);
+            {
+                ksync::lock!(let _guard = holder.lock_mutex());
+                expect_false!(preemption_state.preempt_is_enabled());
+            }
+            expect_false!(preemption_state.preempt_is_enabled());
+        }
+        expect_true!(preemption_state.preempt_is_enabled());
+
+        // Acquiring and releasing a `KMutex<TrackedCriticalMutex>` without an outer extension must
+        // not leave a timeslice extension behind. Do not assert `!preempt_is_enabled()` while
+        // holding `_guard`, as its 150 us extension could expire under emulation.
+        {
+            ksync::lock!(let _guard = holder.lock_mutex());
+        }
+        expect_true!(preemption_state.preempt_is_enabled());
     }
 
     /// Mirror of C++ `test_flush_race`: reenabling with an inactive timeslice extension in place.
