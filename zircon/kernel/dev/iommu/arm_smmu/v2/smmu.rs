@@ -178,6 +178,10 @@ pub(super) enum ReenableReason {
     /// `SmmuV2Bti::release_quarantine` transitioned the BTI out of `Fault` mode and wants prior
     /// latched `FSR` bits discarded before re-arming `SCTLR.CFIE` and the interrupt line.
     QuarantineReleased,
+    /// `SmmuV2Bti::cmd_lock` (`k smmuv2 lock`) placed the BTI into `Fault` mode by hand and wants
+    /// prior latched `FSR` bits discarded and the interrupt line re-armed so the next access
+    /// reports a fault.
+    ConsoleLockdown,
 }
 
 // Lock protecting `FAULT_BUFFER`. This is a spinlock in the kernel (held briefly while formatting
@@ -1998,8 +2002,8 @@ impl SmmuV2 {
         // 2) When associating or disassociating a context interrupt and an `SmmuV2Bti`, where we
         //    also hold the top-level `lock` mutex.
         // 3) When re-enabling a context bank interrupt (`reenable_context_bank_irq_locked`),
-        //    where we hold `bti.lock` -> `irq_lock` without `lock`, and return early whenever
-        //    `vec.bti` is `None`.
+        //    where we hold `bti.lock` -> `irq_lock` (with or without `lock`), and return early
+        //    whenever `vec.bti` is `None`.
         //
         // Dropping `irq_lock` around `unregister_int_handler` synchronizes with any in-flight
         // interrupt dispatch before we re-lock and mutate the table. And `unregister_interrupts`
@@ -3193,12 +3197,16 @@ impl SmmuV2 {
                     // fires at once.
                     Sctlr::read_from(&cb_base).set_cfie(1).write_to(&cb_base);
                 }
-                (BtiMode::Bypass | BtiMode::Translation, ReenableReason::QuarantineReleased) => {
+                (BtiMode::Bypass | BtiMode::Translation, ReenableReason::QuarantineReleased)
+                | (BtiMode::Fault, ReenableReason::ConsoleLockdown) => {
                     vec.consecutive_no_fault = 0;
                     // Discard whatever faults were recorded while the BTI was in its fault state:
                     // the device may have carried on issuing transactions, each of which sets `FSR`
                     // again, and the interrupt is asserted for as long as `FSR` is non-zero. (`FSR`
-                    // fault bits are write-one-to-clear.)
+                    // fault bits are write-one-to-clear.) For `ConsoleLockdown`, clearing `FSR` can
+                    // also discard a racing unreported fault latched just before `k smmuv2 lock`
+                    // (before `fault_worker` takes `bti.lock`), which is accepted for a debug
+                    // console command.
                     Fsr::from_value(Fsr::CLEAR_ALL).write_to(&cb_base);
                     Sctlr::read_from(&cb_base).set_cfie(1).write_to(&cb_base);
                 }
@@ -3209,10 +3217,10 @@ impl SmmuV2 {
                     // Adopted BTIs enable `SCTLR.CFIE = 1` on creation (clearing `SCTLR.CFIE` and
                     // the bank's fault status/syndrome if a fault occurs, while leaving stream and
                     // translation registers untouched); a BTI in `Fault` mode normally has
-                    // `SCTLR.CFIE == 0` and stays masked, unless an external/debug configuration
-                    // intentionally left `SCTLR.CFIE == 1` to continue observing faults. Re-arm the
-                    // line if and only if the context bank itself still has `CFIE` enabled, without
-                    // rewriting `SCTLR` here.
+                    // `SCTLR.CFIE == 0` and stays masked, unless `k smmuv2 lock` intentionally set
+                    // `SCTLR.CFIE == 1` to observe the next fault. Re-arm the line if and only if
+                    // the context bank itself still has `CFIE` enabled, without rewriting `SCTLR`
+                    // here.
                     if Sctlr::read_from(&cb_base).cfie() == 0 {
                         return;
                     }

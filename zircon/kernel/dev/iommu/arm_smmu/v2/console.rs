@@ -30,7 +30,7 @@ use crate::arm_smmu::v2::registers::s1cbr::{
     Ttbr1_32Bit, Ttbr1_64Bit, Ttbr1Ext32Bit,
 };
 use crate::arm_smmu::v2::smmu::{
-    INSTANCES, PowerState, SmmuV2, SmmuV2InstanceLock, SmmuV2LockGuard, TagBuf,
+    INSTANCES, PowerState, ReenableReason, SmmuV2, SmmuV2InstanceLock, SmmuV2LockGuard, TagBuf,
 };
 use crate::arm_smmu::v2::smmu_bti::SmmuV2Bti;
 use crate::arm_smmu::v2::smmu_pmt::SmmuV2Pmt;
@@ -1417,12 +1417,15 @@ impl SmmuV2Bti {
             match res {
                 Ok(()) => {
                     // We are forcing our BTI into fault mode from the debug console as opposed
-                    // to in reaction to an interrupt. Re-enable the context fault interrupt,
-                    // so that the console user can see a fault exception during the next access
-                    // in response to the lockdown command issued from the console.
-                    if let Some(ref mut cb) = *guard.as_mut().context_bank_mut() {
-                        cb.enable_fault_interrupt();
-                    }
+                    // to in reaction to an interrupt. Re-arm both `SCTLR.CFIE` and the interrupt
+                    // line (which the handler masked if this BTI had already taken a fault), so
+                    // that the console user can observe a fault on the next access. Setting
+                    // `SCTLR.CFIE` alone would leave the line masked.
+                    smmu.reenable_context_bank_irq_locked(
+                        self,
+                        &guard,
+                        ReenableReason::ConsoleLockdown,
+                    );
                     dprintf!(
                         ALWAYS,
                         "{}: BTI index #{} (\"{}\") set to mode FAULT.\n",
