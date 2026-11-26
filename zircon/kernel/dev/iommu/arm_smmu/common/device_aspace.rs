@@ -461,9 +461,10 @@ impl DeviceAspace {
         let mut addr = base;
         drop(alloc);
 
-        // We don't permit mappings larger than 2^32 pages (and even that would be
-        // pretty extreme).
-        debug_assert!((size >> PAGE_SHIFT) < (u32::MAX as u64));
+        // We don't permit mappings of 2^32 pages or more (and even that would be
+        // pretty extreme). `map` refuses anything above `u32::MAX` pages, so nothing larger can
+        // be here to unmap.
+        debug_assert!((size >> PAGE_SHIFT) <= (u32::MAX as u64));
 
         let root_tt_page = self.root_tt_page.expect("root_tt_page must be valid during unmap");
         // SAFETY: `root_tt_page` and all intermediate table pages reachable from it are valid,
@@ -504,7 +505,15 @@ impl DeviceAspace {
                         &self.avail_regions,
                         &mut self.page_cache,
                     );
-                    debug_assert_eq!(advance_res, Ok(())); // Advance during an unmap can never fail.
+                    // Advance during an unmap can never fail.
+                    //
+                    // With one exception which cannot be reached: after the very last page of the
+                    // address space, there is nowhere to advance to (the level 0 index wraps), and
+                    // `advance` reports that. It is called after every entry including the last of
+                    // the mapping, so a mapping which ended exactly at the top of the 48-bit space
+                    // would trip this (debug builds only; nothing depends on the result). The
+                    // allocator would have to hand out the final page of `[2 MiB, 2^48)` for that.
+                    debug_assert_eq!(advance_res, Ok(()));
                     addr += PAGE_SIZE;
                 } else {
                     break;
@@ -582,6 +591,14 @@ impl DeviceAspace {
                     // This is a level 2 entry pointing to a level 3 page. We are not going
                     // to walk every entry in the level 3 page, so explicitly zero out the
                     // level 3 page before proceeding.
+                    //
+                    // `PageCache::return_page` requires (`# Safety`) that every returned page be
+                    // zeroed and cleaned to the Point of Coherency so the cache can hand it out
+                    // again as-is. In this teardown path every page goes straight back to the PMM
+                    // in `free_translation_tables` after TLB invalidation (so nothing is reused
+                    // from the cache here), and no table page is freed before that invalidation;
+                    // the zero and clean are kept to uphold `return_page`'s safety precondition
+                    // without carving out an exception.
                     debug_assert_eq!(level, 2);
                     // SAFETY: `next_va` is the valid physmap virtual address of an L3 page table
                     // page.

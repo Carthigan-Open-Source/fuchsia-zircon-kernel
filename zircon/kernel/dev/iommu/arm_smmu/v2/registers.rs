@@ -651,15 +651,8 @@ pub mod gr0 {
         }
     }
 
-    define_smmu_reg! {
-        /// TLB Invalidate All EL3 (`SMMU_STLBIALLM`, offset `0xbc`).
-        pub struct Tlbiiallm(u32) @ 0xbc => {
-            31:0 => [rsvdz];
-        }
-    }
-
-    /// Alias for [`Tlbiiallm`].
-    pub type Tlbiallm = Tlbiiallm;
+    // `SMMU_STLBIALLM`, offset `0xbc` (IHI 0062D.c section 9.6.27): Secure-monitor TLB
+    // invalidate-all register. Omitted because the driver runs Non-secure and never uses it.
 
     define_smmu_reg! {
         /// TLB Invalidate by VA, Hyp 64-bit (`SMMU_TLBIVAH64`, offset `0xc0`).

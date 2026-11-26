@@ -272,7 +272,8 @@ pub(crate) struct GlobalIrqVector {
     pub(crate) irq_def: IrqDef,
     pub(crate) registered: bool,
     // The handler has masked the line while the hardware was in use (it does so every time it
-    // runs, and nothing unmasks the line). Kept so that a power cycle does not undo that.
+    // runs, and nothing unmasks the line: see `handle_global_irq` for why that is intended, for
+    // now). Kept so that a power cycle does not undo that.
     pub(crate) masked_by_fault: bool,
 }
 
@@ -2032,14 +2033,21 @@ impl SmmuV2 {
             // Mask the top level interrupt to prevent an unknown device from spamming
             // the global IRQ handler with interrupts.
             //
-            // TODO(johngro): Figure out a better approach to this.
+            // **Nothing unmasks it again, and that is intentional for now.** So after the first
+            // global interrupt on this line (even one with nothing in GFSR), nothing more from it
+            // is seen. A global fault is not something a working system produces in the course of
+            // business (an unidentified stream, a stream match conflict, an access to a context
+            // bank which is not there), and the device which caused one will usually cause it
+            // again at once: a line which was unmasked after each would have the handler run, and
+            // log, for as long as that device kept going. With no way yet to tell user mode about
+            // a global fault, or to stop the device, the first report is the useful one.
             //
-            // 1) If there is a device we have never created a BTI for which is getting
-            //    blocked by us, we'd like to know about it, but we need a way to stop
-            //    the device from spamming the global IRQ handler with faults. Look
-            //    into either force-stalling the device, or perhaps disabling global
-            //    _fault_ interrupts (but not global config error interrupts) and
-            //    re-enabling them later on using a timer or a DPC.
+            // TODO(johngro): Figure out a better approach to this if a first fault ever hides
+            // later ones that need to be seen:
+            //
+            // 1) For unowned/faulting devices, consider force-stalling the device, counting
+            //    instead of logging, or disabling global _fault_ interrupts (but not global
+            //    config error interrupts) and re-enabling them later via a timer or DPC.
             // 2) If we receive a global config interrupt, consider panicking. There is
             //    no good reason we should ever have a bad configuration, and we should
             //    consider this to be a bug.
