@@ -8,10 +8,6 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# TODO(https://fxbug.dev/456186319): The kernel build is not yet supported in
-# Bazel, so the kernel-only `//zircon/kernel/lib/libc:headers` dependency is
-# emitted in GN via raw_attribute.
-# @bazel2gn:raw_attribute:if (is_kernel) { public_deps = [ "//zircon/kernel/lib/libc:headers" ] }
 idk_cc_source_library_zx(
     name = "mmio-ptr",
     hdrs = [

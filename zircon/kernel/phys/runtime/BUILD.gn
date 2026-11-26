@@ -58,10 +58,7 @@ if (toolchain_environment == "kernel.phys") {
   static_library("runtime") {
     complete_static_lib = true
 
-    public_deps = [
-      ":headers",
-      "//zircon/kernel/lib/arch",
-    ]
+    public_deps = [ ":headers" ]
 
     sources = [
       "$zircon_cpu/reset.cc",
@@ -78,6 +75,7 @@ if (toolchain_environment == "kernel.phys") {
       "//sdk/lib/zbi-format",
       "//src/lib/elfldltl",
       "//src/lib/zbitl",
+      "//zircon/kernel/lib/arch",
       "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
