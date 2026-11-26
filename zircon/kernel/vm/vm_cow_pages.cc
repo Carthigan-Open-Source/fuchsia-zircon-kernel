@@ -1869,8 +1869,9 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CreateCloneLocked(SnapshotType 
             *slot = VmPageOrMarker::ParentContent();
           }
           if (p->IsPage()) {
-            ASSERT(p->Page()->object.share_count < VmPageOrMarker::kMaxMarkerShareCount);
-            p->Page()->object.share_count++;
+            vm_page_t* page = p->Page();
+            ASSERT(page->object.share_count < VmPageOrMarker::kMaxMarkerShareCount);
+            page->object.share_count++;
           } else if (p->IsReference()) {
             VmPageOrMarker::ReferenceValue ref = p->Reference();
             const uint32_t share_count = compression->GetMetadata(ref);
