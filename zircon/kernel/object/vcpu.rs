@@ -21,12 +21,18 @@ mod facade {
         zx_info_vcpu_t, zx_port_packet_t, zx_status_t, zx_vaddr_t, zx_vcpu_io_t, zx_vcpu_state_t,
     };
 
+    // On arm64, `Guest` is a Rust type containing fields that are not FFI-safe. It is only passed
+    // by pointer, and C++ accesses it through the layout-compatible C++ `Guest`.
+    #[cfg_attr(target_arch = "aarch64", allow(improper_ctypes))]
     unsafe extern "C" {
         fn cpp_vcpu_create(
             guest: *mut Guest,
             entry: zx_vaddr_t,
             vcpu_out: *mut *mut Vcpu,
         ) -> zx_status_t;
+    }
+
+    unsafe extern "C" {
         fn cpp_vcpu_destroy(vcpu: *mut Vcpu);
         fn cpp_vcpu_enter(vcpu: *mut Vcpu, packet: *mut zx_port_packet_t) -> zx_status_t;
         fn cpp_vcpu_kick(vcpu: *mut Vcpu);

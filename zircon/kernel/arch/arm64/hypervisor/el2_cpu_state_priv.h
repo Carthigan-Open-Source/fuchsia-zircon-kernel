@@ -9,6 +9,7 @@
 
 #include <lib/arch/arm64/system.h>
 #include <lib/id_allocator.h>
+#include <zircon/types.h>
 
 #include <kernel/cpu.h>
 #include <kernel/mp.h>
@@ -36,7 +37,10 @@ class El2CpuState {
 };
 
 // Allocate and free virtual machine IDs.
-zx::result<uint16_t> alloc_vmid();
-zx::result<> free_vmid(uint16_t id);
+// TODO(https://fxbug.dev/572853263): Remove once el2_cpu_state.cc is ported to Rust.
+extern "C" {
+zx_status_t cpp_alloc_vmid(uint16_t* out);
+zx_status_t cpp_free_vmid(uint16_t id);
+}  // extern "C"
 
 #endif  // ZIRCON_KERNEL_ARCH_ARM64_HYPERVISOR_EL2_CPU_STATE_PRIV_H_

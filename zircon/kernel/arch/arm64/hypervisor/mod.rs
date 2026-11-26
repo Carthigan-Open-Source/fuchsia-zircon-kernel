@@ -6,6 +6,9 @@
 
 //! ARM64 hypervisor support.
 
+mod el2_cpu_state_ffi;
 pub mod gic;
+pub mod guest;
+mod guest_ffi;
 pub mod vmexit;
 mod vmexit_ffi;

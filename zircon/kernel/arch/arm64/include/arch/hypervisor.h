@@ -7,18 +7,22 @@
 #ifndef ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_HYPERVISOR_H_
 #define ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_HYPERVISOR_H_
 
-#include <lib/id_allocator.h>
+#include <lib/object-constants.h>
+#include <lib/zx/result.h>
 #include <zircon/syscalls/hypervisor.h>
 #include <zircon/syscalls/object.h>
 #include <zircon/types.h>
 
 #include <arch/arm64/hypervisor/el2_state.h>
-#include <fbl/ref_ptr.h>
+#include <bitmap/raw-bitmap.h>
+#include <bitmap/storage.h>
 #include <hypervisor/aspace.h>
 #include <hypervisor/interrupt_tracker.h>
 #include <hypervisor/page.h>
 #include <hypervisor/trap_map.h>
 #include <kernel/auto_preempt_disabler.h>
+#include <kernel/ffi.h>
+#include <kernel/mutex.h>
 #include <ktl/unique_ptr.h>
 
 static constexpr uint8_t kNumGroups = 2;
@@ -29,41 +33,87 @@ static constexpr uint16_t kNumInterrupts = 256;
 static_assert(kMaintenanceVector < kNumInterrupts, "Maintenance vector is out of range");
 static_assert(kTimerVector < kNumInterrupts, "Timer vector is out of range");
 
-// Maximum VCPUs per guest.
-constexpr size_t kMaxGuestVcpus = 8;
-
 typedef struct zx_port_packet zx_port_packet_t;
-class PortDispatcher;
 enum class InterruptState : uint8_t;
+class VpidAllocator;
+
+extern "C" {
+// TODO(https://fxbug.dev/572853263): Remove once vcpu.cc is ported to Rust.
+zx_status_t rust_vpid_allocator_try_alloc(VpidAllocator* allocator, uint16_t* out);
+zx_status_t rust_vpid_allocator_free(VpidAllocator* allocator, uint16_t vpid);
+}  // extern "C"
+
+// Allocates the VPIDs of a guest's VCPUs.
+//
+// This is a facade over the Rust `VpidAllocator` in arch/arm64/hypervisor/guest.rs, which is stored
+// in place in `storage_`.
+class VpidAllocator {
+ public:
+  VpidAllocator() = delete;
+  ~VpidAllocator() = delete;
+
+  // The Rust `VpidAllocator` is pinned in place in `storage_`, so it must never be copied or moved.
+  VpidAllocator(const VpidAllocator&) = delete;
+  VpidAllocator(VpidAllocator&&) = delete;
+  VpidAllocator& operator=(const VpidAllocator&) = delete;
+  VpidAllocator& operator=(VpidAllocator&&) = delete;
+
+  zx::result<uint16_t> TryAlloc() {
+    uint16_t vpid = 0;
+    if (zx_status_t status = rust_vpid_allocator_try_alloc(this, &vpid); status != ZX_OK) {
+      return zx::error(status);
+    }
+    return zx::ok(vpid);
+  }
+  zx::result<> Free(uint16_t vpid) { return zx::make_result(rust_vpid_allocator_free(this, vpid)); }
+
+ private:
+  // The number of `usize` words in the Rust bitmap, which holds a bit for each VPID in
+  // [0, Guest::kMaxGuestVcpus). The size and alignment of `VpidAllocator` are asserted against the
+  // Rust type in arch/arm64/hypervisor/guest.rs.
+  static constexpr size_t kBitmapWords = 1;
+
+  // The Rust `VpidAllocator` holds a lockdep-tracked `Mutex` (prefixed by a lock class ID when
+  // lockdep is enabled), a `usize` search hint, and a bitmap of a `usize` size and `kBitmapWords`
+  // `usize` words.
+  static constexpr size_t kStorageSize =
+      kLockClassIdSize + sizeof(Mutex) + sizeof(size_t) + ((1 + kBitmapWords) * sizeof(size_t));
+
+  [[maybe_unused]] OpaqueStorage<kStorageSize, 8> storage_{};
+};
+
+static_assert(alignof(VpidAllocator) == 8);
 
 // Represents a guest within the hypervisor.
+//
+// This is a layout-compatible view of the Rust `Guest` in arch/arm64/hypervisor/guest.rs, which
+// creates and destroys guests. As Rust may hold a shared reference to the guest concurrently, C++
+// must only mutate it through Rust exports that take shared references (e.g. the
+// `GuestPhysicalAspace`, `TrapMap` and `VpidAllocator` facade methods).
 class Guest {
  public:
-  static zx::result<ktl::unique_ptr<Guest>> Create();
-  ~Guest();
+  // Maximum VCPUs per guest.
+  static constexpr size_t kMaxGuestVcpus = 8;
 
-  Guest(Guest&&) = delete;
-  Guest& operator=(Guest&&) = delete;
+  Guest() = delete;
   Guest(const Guest&) = delete;
+  Guest(Guest&&) = delete;
   Guest& operator=(const Guest&) = delete;
+  Guest& operator=(Guest&&) = delete;
 
-  zx::result<> SetTrap(uint32_t kind, zx_vaddr_t addr, size_t len, fbl::RefPtr<PortDispatcher> port,
-                       uint64_t key);
+  ~Guest() = delete;
 
   hypervisor::GuestPhysicalAspace& AddressSpace() { return gpa_; }
-  fbl::RefPtr<VmAddressRegion> RootVmar() const { return gpa_.RootVmar(); }
   hypervisor::TrapMap& Traps() { return traps_; }
 
   zx::result<uint16_t> AllocVpid() { return vpid_allocator_.TryAlloc(); }
   zx::result<> FreeVpid(uint16_t id) { return vpid_allocator_.Free(id); }
 
  private:
-  uint16_t vmid_;
+  [[maybe_unused]] uint16_t vmid_;
   hypervisor::GuestPhysicalAspace gpa_;
   hypervisor::TrapMap traps_;
-  id_allocator::IdAllocator<uint16_t, kMaxGuestVcpus, 0> vpid_allocator_;
-
-  explicit Guest(uint16_t vmid);
+  VpidAllocator vpid_allocator_;
 };
 
 // Stores the state of the GICH across VM exits.

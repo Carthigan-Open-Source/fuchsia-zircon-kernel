@@ -4,14 +4,16 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// On x86, guests are implemented in Rust.
+// On arm64 and x86, guests are implemented in Rust.
+#[cfg(target_arch = "aarch64")]
+pub use crate::arch_rs::arm64::hypervisor::guest::Guest;
 #[cfg(target_arch = "x86_64")]
 pub use crate::arch_rs::x86::hypervisor::guest::Guest;
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub use facade::Guest;
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod facade {
     use crate::object::port_dispatcher::PortDispatcher;
     use crate::vm::vm_address_region::VmAddressRegion;

@@ -10,6 +10,7 @@
 #include <fbl/alloc_checker.h>
 #include <hypervisor/cpu.h>
 #include <kernel/cpu.h>
+#include <kernel/ffi.h>
 #include <kernel/mutex.h>
 #include <ktl/utility.h>
 
@@ -22,6 +23,38 @@ namespace {
 DECLARE_SINGLETON_MUTEX(GuestMutex);
 size_t num_guests TA_GUARDED(GuestMutex::Get()) = 0;
 ktl::unique_ptr<El2CpuState> el2_cpu_state TA_GUARDED(GuestMutex::Get());
+
+zx::result<uint16_t> alloc_vmid() {
+  Guard<Mutex> guard(GuestMutex::Get());
+  if (num_guests == 0) {
+    auto cpu_state = El2CpuState::Create();
+    if (cpu_state.is_error()) {
+      return cpu_state.take_error();
+    }
+    el2_cpu_state = ktl::move(*cpu_state);
+  }
+  auto vmid = el2_cpu_state->AllocVmid();
+  if (vmid.is_error()) {
+    if (num_guests == 0) {
+      el2_cpu_state.reset();
+    }
+    return vmid.take_error();
+  }
+  num_guests++;
+  return vmid;
+}
+
+zx::result<> free_vmid(uint16_t id) {
+  Guard<Mutex> guard(GuestMutex::Get());
+  if (auto result = el2_cpu_state->FreeVmid(id); result.is_error()) {
+    return result.take_error();
+  }
+  num_guests--;
+  if (num_guests == 0) {
+    el2_cpu_state.reset();
+  }
+  return zx::ok();
+}
 
 }  // namespace
 
@@ -68,34 +101,20 @@ zx::result<uint16_t> El2CpuState::AllocVmid() { return vmid_allocator_.TryAlloc(
 
 zx::result<> El2CpuState::FreeVmid(uint16_t id) { return vmid_allocator_.Free(id); }
 
-zx::result<uint16_t> alloc_vmid() {
-  Guard<Mutex> guard(GuestMutex::Get());
-  if (num_guests == 0) {
-    auto cpu_state = El2CpuState::Create();
-    if (cpu_state.is_error()) {
-      return cpu_state.take_error();
-    }
-    el2_cpu_state = ktl::move(*cpu_state);
-  }
-  auto vmid = el2_cpu_state->AllocVmid();
+// TODO(https://fxbug.dev/572853263): Remove once el2_cpu_state.cc is ported to Rust.
+extern "C" {
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE zx_status_t cpp_alloc_vmid(uint16_t* out) {
+  auto vmid = alloc_vmid();
   if (vmid.is_error()) {
-    if (num_guests == 0) {
-      el2_cpu_state.reset();
-    }
-    return vmid.take_error();
+    return vmid.status_value();
   }
-  num_guests++;
-  return vmid;
+  *out = *vmid;
+  return ZX_OK;
 }
 
-zx::result<> free_vmid(uint16_t id) {
-  Guard<Mutex> guard(GuestMutex::Get());
-  if (auto result = el2_cpu_state->FreeVmid(id); result.is_error()) {
-    return result.take_error();
-  }
-  num_guests--;
-  if (num_guests == 0) {
-    el2_cpu_state.reset();
-  }
-  return zx::ok();
-}
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE zx_status_t cpp_free_vmid(uint16_t id) { return free_vmid(id).status_value(); }
+
+}  // extern "C"

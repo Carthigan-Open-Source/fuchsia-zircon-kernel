@@ -129,9 +129,10 @@ if (toolchain_environment == "kernel.phys" ||
   }
 
   library_headers("headers") {
-    headers = [
-      # <arch/arm64/hypervisor.h> has #include <lib/id_allocator.h>.
-      "//zircon/kernel/lib/id_allocator:headers",
+    headers = []
+    public_deps = [
+      # <arch/hypervisor.h> has #include <lib/object-constants.h>.
+      "//zircon/kernel/lib/object-constants:headers",
 
       # <arch/arm64/hypervisor/el2_state.h> has #include <lib/page/size.h>
       "//zircon/kernel/lib/page:headers",
