@@ -81,9 +81,10 @@ kernel_rust_mod("percpu_writer-rs") {
   deps = [
     ":percpu_writer-bindings",
     "//sdk/rust/zx-status",
-    "//sdk/rust/zx-types",
+    "//src/lib/kalloc",
     "//src/lib/kstring",
     "//src/lib/zr",
+    "//src/performance/lib/fxt/rust:fxt-layout",
     "//third_party/rust_crates:zerocopy",
     "//zircon/kernel/lib/page:page-rs",
     "//zircon/kernel/lib/spsc_buffer:spsc-buffer-rs",

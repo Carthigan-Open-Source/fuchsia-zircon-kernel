@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! Kernel address space allocator for `percpu_writer` buffers.
+//! Kernel address space allocator and per-CPU ring buffer for trace writing.
 
 mod allocator_ffi;
 pub mod buffer;
@@ -13,34 +13,75 @@ pub use buffer::{
     Buffer, DroppedRecordDurationEvent, DroppedRecordStats, Reservation, serialize_drop_stats,
 };
 
+use core::alloc::Layout;
+use core::num::NonZero;
+use core::ptr::NonNull;
+
+use kalloc::{AllocError, Allocator};
+
 use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
 use crate::vm::pmm::{ALLOC_FLAG_ANY, ALLOC_FLAG_CAN_WAIT};
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_object::VmObjectInterface;
 use crate::vm::vm_object_paged::VmObjectPaged;
-use core::ptr::{NonNull, with_exposed_provenance_mut};
 
-/// `SpscBuffer` requires us to specify how the underlying memory is managed -- it abstracts over a
-/// buffer provided by userspace or the kernel. Since we're writing to buffers in the kernel, we
-/// provide an allocator backed by a `VmAspace`.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KernelAspaceAllocator;
+/// Kernel virtual address space allocator backed by pinned [`VmObjectPaged`] mappings in the
+/// kernel root VMAR.
+#[derive(Clone, Copy, Default)]
+struct KernelAspaceAllocator;
 
 impl KernelAspaceAllocator {
-    /// Allocates and maps a pinned region of `size` bytes (rounded up to a page multiple) in the
-    /// kernel address space.
-    pub fn allocate(size: u32) -> Option<NonNull<u8>> {
-        let rounded_size = page::round_up(size as usize);
-        if size == 0 {
-            return None;
+    /// Unmaps and unpins a non-zero region previously allocated in the kernel root VMAR by
+    /// [`Self`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `ptr` is the base address of a live, non-zero-sized mapping in
+    /// the kernel root VMAR created by [`Self::allocate`] or [`Self::allocate_zeroed`] that has not
+    /// yet been freed, and that no references or accesses to that mapping remain or occur
+    /// concurrently or afterwards.
+    unsafe fn free_region(ptr: NonNull<u8>) {
+        let kaspace = VmAspace::kernel_aspace();
+        // SAFETY: By `# Safety`, `ptr` lies in a live mapping of the kernel root VMAR whose entire
+        // VMO range was pinned by `allocate_zeroed` (a pin owned by this allocation) and nothing
+        // accesses that mapping any more, satisfying `VmAspace::free_region`.
+        let _ = unsafe { kaspace.free_region(ptr.addr().get()) };
+    }
+}
+
+// SAFETY: Zero-sized allocations return an aligned dangling zero-length slice
+// (`without_provenance_mut(layout.align())`) and `deallocate` is a no-op for them; non-zero
+// allocations reject `layout.align() > page::SIZE` and map fresh, disjoint, zero-initialized,
+// page-aligned pinned VMOs in the kernel root VMAR (`page::round_up(layout.size())` cannot wrap
+// because `Layout` guarantees `size <= isize::MAX` and `page::SIZE == 4096`); `grow` and `shrink`
+// return `Err(AllocError)` without modifying existing mappings; `KernelAspaceAllocator` is a
+// stateless ZST; and `VmAspace::kernel_aspace()` is globally shared and internally synchronized
+// across all CPUs and threads, satisfying the `Send` and `Sync` clauses.
+unsafe impl Allocator for KernelAspaceAllocator {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        // `VmObjectPaged::create` + `commit_range_pinned` always zero-initializes newly committed
+        // pages, so `allocate` and `allocate_zeroed` share the same implementation.
+        self.allocate_zeroed(layout)
+    }
+
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if layout.size() == 0 {
+            // SAFETY: `Layout::align()` is guaranteed to be a non-zero power of two.
+            let ptr = unsafe {
+                NonNull::new_unchecked(core::ptr::without_provenance_mut(layout.align()))
+            };
+            return Ok(NonNull::slice_from_raw_parts(ptr, 0));
         }
-        let Ok(vmo) =
+        if layout.align() > page::SIZE {
+            return Err(AllocError);
+        }
+
+        let rounded_size = page::round_up(layout.size());
+        let vmo =
             VmObjectPaged::create(ALLOC_FLAG_ANY | ALLOC_FLAG_CAN_WAIT, 0, rounded_size as u64)
-        else {
-            return None;
-        };
+                .map_err(|_| AllocError)?;
         if vmo.commit_range_pinned(0, rounded_size as u64, true).is_err() {
-            return None;
+            return Err(AllocError);
         }
         let kaspace = VmAspace::kernel_aspace();
 
@@ -58,28 +99,45 @@ impl KernelAspaceAllocator {
             )
         else {
             vmo.unpin(0, rounded_size as u64);
-            return None;
+            return Err(AllocError);
         };
         if r.mapping.map_range(0, rounded_size, true, true).is_err() {
             let _ = r.mapping.destroy();
             vmo.unpin(0, rounded_size as u64);
-            return None;
+            return Err(AllocError);
         }
-        NonNull::new(with_exposed_provenance_mut(r.base))
+        let ptr = NonZero::new(r.base)
+            .map(NonNull::with_exposed_provenance)
+            .expect("kernel aspace mapping base must be non-null");
+        Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
     }
 
-    /// Frees a kernel address space region previously allocated by [`Self::allocate`].
-    ///
-    /// # Safety
-    ///
-    /// If `ptr` is `Some`, it is the base address of a region allocated by [`Self::allocate`] in
-    /// the kernel address space and not freed since, and nothing uses that region any more.
-    pub unsafe fn free(ptr: Option<NonNull<u8>>) {
-        if let Some(ptr) = ptr {
-            let kaspace = VmAspace::kernel_aspace();
-            // SAFETY: `ptr` is in a mapping of the root VMAR whose whole VMO range is pinned by a
-            // pin this code owns, and nothing uses that mapping any more.
-            let _ = unsafe { kaspace.free_region(ptr.addr().get()) };
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        if layout.size() == 0 {
+            return;
         }
+        // SAFETY: `layout.size() > 0`, and by `Allocator::deallocate`'s `# Safety` contract `ptr`
+        // denotes a currently allocated block returned by `Self::allocate` or
+        // `Self::allocate_zeroed` with matching `layout` and no remaining accesses, discharging
+        // `Self::free_region`.
+        unsafe { Self::free_region(ptr) };
+    }
+
+    unsafe fn grow(
+        &self,
+        _ptr: NonNull<u8>,
+        _old_layout: Layout,
+        _new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        Err(AllocError)
+    }
+
+    unsafe fn shrink(
+        &self,
+        _ptr: NonNull<u8>,
+        _old_layout: Layout,
+        _new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        Err(AllocError)
     }
 }

@@ -515,7 +515,7 @@ impl ThreadSampler {
                     return Err(Status::INVALID_ARGS);
                 };
                 for i in 0..num_cpus {
-                    let buf = Buffer::new(buffer_size, 0, i as u64)?;
+                    let buf = Buffer::new(buffer_size, i as u64)?;
                     buffers.push_back(buf).map_err(|_| Status::NO_MEMORY)?;
                 }
                 buffers.try_into_array().map_err(|_| Status::NO_MEMORY)
@@ -915,7 +915,11 @@ impl ThreadSampler {
                     ptr.byte_offset(bytes_read.wrapping_add(byte_offset as usize) as isize);
                 out_ptr.copy_slice_to_user(src)
             };
-            match buf.read(copy_fn, buf.size()) {
+            // SAFETY: `_consumer_guard` (`ReadConsumerGuard::try_acquire(&self.reading)`)
+            // guarantees single-consumer exclusivity across `read_user` callers, `per_cpu_buffers`
+            // has no `drain` callers, and `copy_fn` only copies into user memory without
+            // reentrantly calling `read` or `drain` on `buf`.
+            match unsafe { buf.read(copy_fn, buf.size()) } {
                 Ok(read) => {
                     bytes_read = bytes_read.wrapping_add(read as usize);
                 }
@@ -1059,9 +1063,10 @@ mod tests {
     use fxt_layout::ProfilerRecordType;
     use page::SIZE as PAGE_SIZE;
     use unittest::{
-        assert_eq, assert_false, assert_ok, assert_true, expect_eq, expect_ge, expect_le,
+        assert_eq, assert_false, assert_ok, assert_true, expect_eq, expect_ge, expect_le, unwrap_ok,
     };
     use zerocopy::IntoBytes;
+    use zx_status::Status;
     use zx_types::{zx_koid_t, zx_sampler_config_t};
 
     use super::{
@@ -1117,6 +1122,41 @@ mod tests {
         hdr.bits() | ((ProfilerRecordType::Backtrace as u64) << 16) | (num_frames << 28)
     }
 
+    fn read_record_words<const N: usize>(
+        sampler: &ThreadSampler,
+        cpu_index: usize,
+    ) -> Result<[u64; N], Status> {
+        let read_token = sampler.get_buffer_ref_for_reading().ok_or(Status::BAD_STATE)?;
+        let Some(_consumer_guard) = ReadConsumerGuard::try_acquire(&sampler.reading) else {
+            return Err(Status::BAD_STATE);
+        };
+        let buf = read_token.get().get(cpu_index).ok_or(Status::OUT_OF_RANGE)?;
+        let mut record = [0u64; N];
+        let record_bytes_len = size_of::<[u64; N]>();
+        let max_len = u32::try_from(record_bytes_len).map_err(|_| Status::INVALID_ARGS)?;
+        // SAFETY: `_consumer_guard` (`ReadConsumerGuard::try_acquire(&sampler.reading)`)
+        // guarantees single-consumer exclusivity across `read_user` and test readers,
+        // `per_cpu_buffers` has no `drain` callers, and the closure only copies into stack-local
+        // `record` without reentrantly calling `read` or `drain` on `buf`.
+        let bytes_read = unsafe {
+            buf.read(
+                |offset, data| {
+                    let dst = record.as_mut_bytes();
+                    let start = offset as usize;
+                    let end = start.checked_add(data.len()).ok_or(Status::OUT_OF_RANGE)?;
+                    let slot = dst.get_mut(start..end).ok_or(Status::BUFFER_TOO_SMALL)?;
+                    slot.copy_from_slice(data);
+                    Ok(())
+                },
+                max_len,
+            )
+        }?;
+        if bytes_read as usize != record_bytes_len {
+            return Err(Status::BAD_STATE);
+        }
+        Ok(record)
+    }
+
     /// Repeatedly sets up, starts, stops, and destroys the global thread sampler.
     #[test]
     fn repeat_start_stop_test() {
@@ -1156,25 +1196,11 @@ mod tests {
         assert_ok!(test_state.stop());
 
         let num_cpus = PerCpu::processor_count();
-        let read_token = test_state.get_buffer_ref_for_reading().unwrap();
-        let buffers = read_token.get();
-        for (i, buf) in buffers.iter().enumerate().take(num_cpus) {
+        for i in 0..num_cpus {
             /// `num_words` = 64 backtrace + 1 header + 1 ts + 1 pid + 1 tid = 68.
             const NUM_WORDS: usize = 68;
             let expected_header = expected_backtrace_header(NUM_WORDS as u16, 64);
-            let mut record = [0u64; NUM_WORDS];
-            let record_bytes_len = size_of::<[u64; NUM_WORDS]>();
-            let read_result = buf.read(
-                |offset, data| {
-                    let dst = record.as_mut_bytes();
-                    let start = offset as usize;
-                    dst[start..start + data.len()].copy_from_slice(data);
-                    Ok(())
-                },
-                record_bytes_len as u32,
-            );
-            assert_true!(read_result.is_ok());
-            assert_eq!(read_result.unwrap() as usize, record_bytes_len);
+            let record = unwrap_ok!(read_record_words::<NUM_WORDS>(test_state, i));
 
             expect_eq!(expected_header, record[0]);
             expect_ge!(record[1], before);
@@ -1185,7 +1211,6 @@ mod tests {
                 expect_eq!(record[4 + frame], frame as u64);
             }
         }
-        drop(read_token);
         assert_ok!(test_state.destroy());
     }
 
@@ -1587,22 +1612,8 @@ mod tests {
             )
         });
 
-        let read_token = sampler.get_buffer_ref_for_reading().unwrap();
-        let cpu_buffer = &read_token.get()[BOOT_CPU_ID as usize];
         {
-            let mut record = [0u64; 7];
-            let record_bytes_len = size_of::<[u64; 7]>();
-            let read_result = cpu_buffer.read(
-                |offset, data| {
-                    let dst = record.as_mut_bytes();
-                    let start = offset as usize;
-                    dst[start..start + data.len()].copy_from_slice(data);
-                    Ok(())
-                },
-                record_bytes_len as u32,
-            );
-            assert_true!(read_result.is_ok());
-            assert_eq!(record_bytes_len, read_result.unwrap() as usize);
+            let record = unwrap_ok!(read_record_words::<7>(sampler, BOOT_CPU_ID as usize));
             expect_eq!(LEAF_PC as u64, record[4]);
             expect_eq!(CALLER1_PC as u64, record[5]);
             expect_eq!(CALLER2_PC as u64, record[6]);
@@ -1628,19 +1639,7 @@ mod tests {
             )
         });
         {
-            let mut record = [0u64; 5];
-            let record_bytes_len = size_of::<[u64; 5]>();
-            let read_result = cpu_buffer.read(
-                |offset, data| {
-                    let dst = record.as_mut_bytes();
-                    let start = offset as usize;
-                    dst[start..start + data.len()].copy_from_slice(data);
-                    Ok(())
-                },
-                record_bytes_len as u32,
-            );
-            assert_true!(read_result.is_ok());
-            assert_eq!(record_bytes_len, read_result.unwrap() as usize);
+            let record = unwrap_ok!(read_record_words::<5>(sampler, BOOT_CPU_ID as usize));
             expect_eq!(LEAF_PC as u64, record[4]);
         }
     }
