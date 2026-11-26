@@ -8,7 +8,6 @@
 
 mod accessor;
 mod entry;
-mod ffi;
 
 pub use accessor::{Accessor, read_field, write_field};
 pub use entry::Entry;

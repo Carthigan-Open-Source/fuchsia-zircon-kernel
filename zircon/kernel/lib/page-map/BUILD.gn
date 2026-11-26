@@ -4,14 +4,16 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
+
+group("page-map") {
+  public_deps = [ ":page-map-rs" ]
+}
 
 kernel_rust_mod("page-map-rs") {
   sources = [
     "src/accessor.rs",
     "src/entry.rs",
-    "src/ffi.rs",
     "src/lib.rs",
   ]
   deps = [
@@ -26,22 +28,6 @@ kernel_rust_mod("page-map-rs") {
     "//zircon/system/ulib/fbl/rust:fbl",
   ]
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
-}
-
-library_headers("headers") {
-  headers = [ "lib/page-map/accessor.h" ]
-  public_deps = [
-    # <lib/page-map/accessor.h> has #include <lib/user_copy/internal.h>.
-    "//zircon/kernel/lib/user_copy:headers",
-
-    # <lib/page-map/accessor.h> has #include <ktl/utility.h>.
-    "//zircon/kernel/lib/ktl:headers",
-  ]
-}
-
-source_set("page-map") {
-  public_deps = [ ":headers" ]
-  deps = [ ":page-map-rs" ]
 }
 
 group("tests") {

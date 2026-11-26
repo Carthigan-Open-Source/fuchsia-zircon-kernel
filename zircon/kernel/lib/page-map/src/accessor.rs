@@ -7,7 +7,6 @@
 use super::{Entry, PageMap};
 use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::mem::{align_of, offset_of, size_of};
 use core::ptr::NonNull;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
@@ -18,10 +17,6 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 /// The `read()` and `write()` methods (and the `read_field!` and `write_field!` macros) provide
 /// TOCTOU-safe access to an object or its fields by copying to/from the object (or fields) and
 /// then issuing a compiler barrier to prevent copy elision.  See also `barrier_after_copy_to`.
-///
-/// `Accessor` has the same layout as the C++ `page_map::Accessor` in `<lib/page-map/accessor.h>`,
-/// so C++ types embedding an `Accessor` field can release it in their destructor with
-/// `rust_page_map_release_entry`.
 ///
 /// Instances of `Accessor` are not safe for concurrent use (i.e. not thread-safe).
 #[repr(C)]
@@ -39,13 +34,6 @@ pub struct Accessor<'a, T: FromBytes + IntoBytes + Immutable + KnownLayout> {
     /// The `PageMap` that owns `entry` must outlive this `Accessor`.
     _page_map: PhantomData<&'a PageMap>,
 }
-
-// Keep layout and field order in sync with C++ `page_map::Accessor` in
-// `//zircon/kernel/lib/page-map/include/lib/page-map/accessor.h`.
-zr::static_assert!(size_of::<Accessor<'static, u64>>() == 2 * size_of::<usize>());
-zr::static_assert!(align_of::<Accessor<'static, u64>>() == align_of::<usize>());
-zr::static_assert!(offset_of!(Accessor<'static, u64>, entry) == 0);
-zr::static_assert!(offset_of!(Accessor<'static, u64>, object) == size_of::<usize>());
 
 // SAFETY: An `Accessor` only refers to its `Entry` and object through raw pointers, and releasing
 // its `Entry` (see `Entry::release`) synchronizes through the owning `PageMap`'s `lock`, so an

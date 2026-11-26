@@ -99,6 +99,7 @@ kernel_rust_mod("syscalls-rs") {
     "//zircon/kernel/lib/debug",
     "//zircon/kernel/lib/ktrace:ktrace-rs",
     "//zircon/kernel/lib/page:page-rs",
+    "//zircon/kernel/lib/page-map:page-map-rs",
     "//zircon/kernel/lib/wake-vector:wake-vector-rs",
     "//zircon/system/ulib/explicit-memory:explicit-memory-rs",
     "//zircon/system/ulib/fbl/rust:fbl",

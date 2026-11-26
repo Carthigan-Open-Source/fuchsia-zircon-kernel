@@ -6549,7 +6549,7 @@ impl ThreadPtr {
     }
 }
 
-// The C++ `page_map::Accessor<zx_rseq_t>` is two pointers.
+// C++ `Thread::rseq_accessor_` is `OpaqueStorage<2 * sizeof(void*), alignof(void*)>`.
 static_assert!(
     size_of::<crate::page_map::Accessor<'static, zx_rseq_t>>() == 2 * size_of::<usize>()
 );

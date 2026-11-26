@@ -12,12 +12,10 @@
 #include <lib/concurrent/capability_token.h>
 #include <lib/fxt/thread_ref.h>
 #include <lib/kconcurrent/chainlock.h>
-#include <lib/page-map/accessor.h>
 #include <lib/relaxed_atomic.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <sys/types.h>
 #include <zircon/compiler.h>
-#include <zircon/syscalls/rseq.h>
 #include <zircon/types.h>
 
 #include <arch/arch_thread.h>
@@ -781,16 +779,10 @@ struct Thread : public ChainLockable {
   OpaqueStorage<kCallbackSize, kCallbackAlign> context_switch_fn_ TA_GUARDED(get_lock());
 
   // An Accessor for the thread's restartable sequence structure, if any.
-  //
-  // This is used to detect when a thread is preempted or enters a waiting state
-  // while in a restartable sequence.  When this happens, the restartable sequence
-  // is interrupted, and the thread will restart the sequence when it resumes.
-  //
-  // Kernel threads do not use restartable sequences, so this will always be !IsValid() for kernel
-  // threads.
+  // Rust-owned `page_map::Accessor<'static, zx_rseq_t>`, initialized and dropped in Rust.
   //
   // Must be accessed only by the current thread.
-  page_map::Accessor<zx_rseq_t> rseq_accessor_;
+  [[maybe_unused]] OpaqueStorage<2 * sizeof(void*), alignof(void*)> rseq_accessor_;
 
   // The sampling session this thread is associated with.
   static constexpr uint64_t kInvalidSamplingSession = -1;

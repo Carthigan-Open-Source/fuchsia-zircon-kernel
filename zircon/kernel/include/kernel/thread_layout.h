@@ -122,8 +122,8 @@ struct ThreadLayout {
   static_assert(alignof(decltype(Thread::migrate_fn_)) == alignof(ThreadCallbackStorage));
   static_assert(sizeof(decltype(Thread::context_switch_fn_)) == sizeof(ThreadCallbackStorage));
   static_assert(alignof(decltype(Thread::context_switch_fn_)) == alignof(ThreadCallbackStorage));
-  static_assert(sizeof(page_map::Accessor<zx_rseq_t>) == 2 * sizeof(void*));
-  static_assert(alignof(page_map::Accessor<zx_rseq_t>) == alignof(void*));
+  static_assert(sizeof(decltype(Thread::rseq_accessor_)) == 2 * sizeof(void*));
+  static_assert(alignof(decltype(Thread::rseq_accessor_)) == alignof(void*));
 
   // Members that Rust models as RelaxedAtomicU32 / RelaxedAtomicU64 must match in size and align.
   static_assert(sizeof(ktl::atomic<uint32_t>) == sizeof(uint32_t));
