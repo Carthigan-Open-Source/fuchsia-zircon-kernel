@@ -89,6 +89,7 @@ source_set("test-common") {
     "image-format-coverage-golden-pixel-format-properties.inc",
     "image-format-coverage-golden-zbi.inc",
     "image-format-coverage-test.cc",
+    "image-format-fields-test.cc",
     "image-format-test.cc",
     "intel-image-formats.cc",
   ]
