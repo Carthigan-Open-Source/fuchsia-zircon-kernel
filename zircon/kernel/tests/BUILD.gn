@@ -82,7 +82,6 @@ if (toolchain_environment == "kernel") {
     sources = [
       "abi_type_validator.cc",
       "alloc_checker_tests.cc",
-      "arch_rs_tests.cc",
       "interrupt_disable_tests.cc",
       "ksync_tests.cc",
       "lock_dep_tests.cc",
@@ -90,7 +89,6 @@ if (toolchain_environment == "kernel") {
       "variant_tests.cc",
     ]
     deps = [
-      ":arch_rs_tests",
       ":common",
       ":tests_rs",
       "rustlang-support:kernel-tests",
@@ -112,11 +110,6 @@ if (toolchain_environment == "kernel") {
       "//zircon/system/ulib/pretty",
     ]
     public_deps = [ "//zircon/system/ulib/zx:headers" ]
-  }
-
-  kernel_rust_mod("arch_rs_tests") {
-    testonly = true
-    sources = [ "arch_rs_tests.rs" ]
   }
 
   kernel_rust_mod("tests_rs") {

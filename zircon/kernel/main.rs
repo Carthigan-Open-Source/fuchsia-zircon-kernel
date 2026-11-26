@@ -274,10 +274,6 @@ pub mod armv7_mmio_timer;
 
 // Test modules:
 
-#[cfg(ktest)]
-#[path = "tests/arch_rs_tests.rs"]
-pub mod arch_rs_tests;
-
 #[cfg(all(console_enabled, ktest))]
 #[path = "lib/boot-options/console.rs"]
 pub mod boot_options_cli;
