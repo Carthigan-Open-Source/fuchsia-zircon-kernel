@@ -15,7 +15,7 @@ __BEGIN_CDECLS
 struct IchState;
 
 extern void arm64_el2_gicv3_read_gich_state(IchState* state);
-extern void arm64_el2_gicv3_write_gich_state(IchState* state, uint32_t hcr);
+extern void arm64_el2_gicv3_write_gich_state(const IchState* state, uint64_t hcr);
 extern uint32_t arm64_el2_gicv3_read_gich_vtr();
 
 __END_CDECLS

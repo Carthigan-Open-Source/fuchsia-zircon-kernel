@@ -11,6 +11,7 @@ mod gicv2m;
 mod gicv2m_msi;
 mod regs;
 
+use crate::arch_rs::arm64::hypervisor::gic::gicv2::gicv2_hw_interface_register;
 use crate::arch_rs::arm64::wfi;
 use crate::arch_rs::{Iframe, curr_cpu_num, disable_ints, ints_disabled};
 use crate::gic_common::{
@@ -31,6 +32,7 @@ use crate::vm::arch_vm_aspace::{
 };
 use crate::vm::vm_aspace::VmAspace;
 use core::ffi::c_void;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use debug::{dprintf, ltracef, ltracef_level, tracef};
 use kprint::{kprint, kprintln};
@@ -638,10 +640,6 @@ Successful operation is unlikely!",
     }
 }
 
-unsafe extern "C" {
-    fn gicv2_hw_interface_register();
-}
-
 extern "C" fn sgi_generic_handler(_: *mut c_void) {
     // SAFETY: SGI handlers execute in hard-IRQ context with interrupts and preemption disabled.
     unsafe { mbx_generic_irq() };
@@ -716,8 +714,10 @@ pub unsafe fn arm_gicv2_init_early(config: &DcfgArmGicV2Driver) {
 ///
 /// # Safety
 ///
-/// Must only be called once during boot, after the VM system is ready and before secondary CPUs
-/// are brought up.
+/// Must only be called at most once across all GIC drivers (no prior or concurrent GICv2 or GICv3
+/// initialization) during single-threaded boot, after `arm_gicv2_init_early` and after the VM
+/// system is ready, before secondary CPUs are brought up, and before any `gic_*` hardware
+/// interface calls run.
 pub unsafe fn arm_gicv2_init_post_vm(config: &DcfgArmGicV2Driver) {
     // Compute the total size of the mmio region by finding the farthest offset and adding its size,
     // assuming all of the space between is part of the same mmio interface.
@@ -852,8 +852,11 @@ pub unsafe fn arm_gicv2_init_post_vm(config: &DcfgArmGicV2Driver) {
     };
     debug_assert!(status.is_ok());
 
-    // SAFETY: Registers the hypervisor's GICv2 hardware interface ops, which is safe to call
-    // once the GIC has been initialized.
+    // SAFETY: Caller guarantees `arm_gicv2_init_early` ran, no other GIC driver has initialized or
+    // registered, and this function runs at most once during single-threaded post-VM boot before
+    // secondary CPUs are brought up and before any `gic_*` hardware interface calls run;
+    // `GIC_BASE`, `GIC_MMIO_SIZE`, `GICH_OFFSET`, and `GICV_OFFSET` were initialized above with a
+    // permanent kernel MMIO mapping.
     unsafe {
         gicv2_hw_interface_register();
     }
@@ -907,29 +910,91 @@ pub unsafe fn arm_gicv2_init_late(_config: &DcfgArmGicV2Driver) {
     }
 }
 
-/// Returns the virtual address of the GICV (virtual CPU interface) aperture, or null if the
-/// platform does not implement it.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_arm_gicv2_gicv_address() -> *mut c_void {
-    let gicv_offset = GICV_OFFSET.load(Ordering::Relaxed);
-    if gicv_offset == 0 {
-        return core::ptr::null_mut();
+/// Size of the GICH (virtual interface control) register aperture in bytes.
+pub const GICH_REG_SIZE: usize = regs::GICH_REG_SIZE;
+
+/// Pure bounds-checked calculation of a GICv2 register aperture address at `offset` within `base`.
+fn aperture_address_in(
+    base: *mut u32,
+    mmio_size: u64,
+    offset: u64,
+    size: usize,
+) -> Option<NonNull<u32>> {
+    let offset = usize::try_from(offset).ok()?;
+    if offset == 0 {
+        return None;
     }
-    GIC_BASE.load(Ordering::Relaxed).wrapping_byte_add(gicv_offset as usize).cast()
+    let mmio_size = usize::try_from(mmio_size).ok()?;
+    if offset.checked_add(size)? > mmio_size {
+        return None;
+    }
+    let base = NonNull::new(base)?;
+    NonNull::new(base.as_ptr().wrapping_byte_add(offset))
 }
 
-/// Returns the virtual address of the GICH (virtual interface control) aperture.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_arm_gicv2_gich_address() -> *mut c_void {
-    let gich_offset = GICH_OFFSET.load(Ordering::Relaxed);
-    GIC_BASE.load(Ordering::Relaxed).wrapping_byte_add(gich_offset as usize).cast()
+/// Computes the virtual address of a GICv2 register aperture at `offset` within `GIC_BASE` if it is
+/// non-zero, `GIC_BASE` is mapped, and `[offset, offset + size)` fits within `GIC_MMIO_SIZE`.
+///
+/// # Safety-usable invariant
+///
+/// When `Some(ptr)` is returned, `GIC_BASE` is non-null, `*offset` is non-zero,
+/// `*offset + size <= GIC_MMIO_SIZE`, and `ptr` preserves `GIC_BASE`'s provenance covering
+/// `[GIC_BASE + *offset, GIC_BASE + *offset + size)` within the mapped GICv2 MMIO region.
+fn aperture_address(offset: &AtomicU64, size: usize) -> Option<NonNull<u32>> {
+    // `offset`, `GIC_MMIO_SIZE`, and `GIC_BASE` are written once during single-threaded boot
+    // initialization (`arm_gicv2_init_early` / `arm_gicv2_init_post_vm`) before secondary CPUs
+    // start and remain read-only thereafter, so `Relaxed` loads suffice.
+    aperture_address_in(
+        GIC_BASE.load(Ordering::Relaxed),
+        GIC_MMIO_SIZE.load(Ordering::Relaxed),
+        offset.load(Ordering::Relaxed),
+        size,
+    )
+}
+
+/// Returns the virtual address of the GICV (virtual CPU interface) aperture, or `None` if the
+/// platform does not implement it, `GIC_BASE` has not been mapped, or the aperture does not fit
+/// within the mapped GICv2 region.
+///
+/// # Safety-usable invariant
+///
+/// When `Some(ptr)` is returned, `ptr` is the base virtual address of a permanently mapped,
+/// uncached-device GICV MMIO aperture of `GICV_REG_SIZE` bytes.
+pub fn gicv_address() -> Option<NonNull<c_void>> {
+    Some(aperture_address(&GICV_OFFSET, regs::GICV_REG_SIZE)?.cast())
+}
+
+/// Returns an [`MmioPtr`] to the base of the GICH (virtual interface control) aperture, or `None`
+/// if the platform does not implement it, `GIC_BASE` has not been mapped, or the aperture does
+/// not fit within the mapped GICv2 region.
+///
+/// # Safety-usable invariant
+///
+/// When `Some(ptr)` is returned, `ptr` is the 4-byte aligned base pointer of a permanently
+/// mapped, uncached-device, per-CPU hardware-banked GICH MMIO aperture of [`GICH_REG_SIZE`] bytes
+/// where 32-bit volatile accesses never trap and arbitrary `u32` writes cannot cause memory-safety
+/// undefined behavior (`SafeWrite`).
+///
+/// # Panics
+///
+/// Panics if the computed GICH aperture pointer is not 4-byte aligned.
+pub fn gich_address() -> Option<MmioPtr<u32, RwSafe>> {
+    let gich = aperture_address(&GICH_OFFSET, regs::GICH_REG_SIZE)?;
+    assert!(gich.is_aligned(), "GICH aperture pointer is not 4-byte aligned");
+    // SAFETY: `GIC_BASE` was mapped in `arm_gicv2_init_post_vm` as a permanent uncached-device
+    // MMIO region of `GIC_MMIO_SIZE` bytes; by `aperture_address`'s `# Safety-usable invariant`,
+    // `gich` preserves `GIC_BASE` provenance and `[gich, gich + GICH_REG_SIZE)` lies inside that
+    // mapping. `gich` was verified to be 4-byte aligned for 32-bit GICH register accesses,
+    // accesses to mapped GICH device memory never trap, and `SafeWrite` (`RwSafe`) is sound because
+    // arbitrary `u32` writes to `GICH` registers cannot cause memory-safety undefined behavior.
+    Some(unsafe { MmioPtr::<u32, RwSafe>::new(gich.as_ptr()) })
 }
 
 /// ARM GICv2 driver kernel tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "gicv2")]
 mod tests {
-    use unittest::assert_eq;
+    use unittest::{assert_eq, assert_true};
 
     /// Set and lookup translations.
     #[test]
@@ -993,5 +1058,25 @@ mod tests {
                 })
             );
         }
+    }
+
+    /// Tests `aperture_address_in` boundary, overflow, zero-offset, and null-base cases.
+    #[test]
+    fn test_aperture_address_in() {
+        let mut backing: [u32; 4] = [0; 4];
+        let base = backing.as_mut_ptr();
+
+        // `offset == 0` is rejected.
+        assert_true!(aperture_address_in(base, 0x2000, 0, 0x1000).is_none());
+        // Null `GIC_BASE` is rejected.
+        assert_true!(aperture_address_in(core::ptr::null_mut(), 0x2000, 0x1000, 0x1000).is_none());
+        // Region extending past `mmio_size` is rejected.
+        assert_true!(aperture_address_in(base, 0x1fff, 0x1000, 0x1000).is_none());
+        // `offset.checked_add(size)` overflow is rejected.
+        assert_true!(aperture_address_in(base, u64::MAX, usize::MAX as u64, 1).is_none());
+        // Exact upper bound (`offset + size == mmio_size`) succeeds and preserves `base` offset.
+        let actual = aperture_address_in(base, 0x2000, 0x1000, 0x1000);
+        assert_true!(actual.is_some());
+        assert_eq!(base.wrapping_byte_add(0x1000).addr(), actual.unwrap().as_ptr().addr());
     }
 }

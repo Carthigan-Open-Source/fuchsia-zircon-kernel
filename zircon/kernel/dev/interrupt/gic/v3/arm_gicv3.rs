@@ -9,6 +9,7 @@
 
 mod regs;
 
+use crate::arch_rs::arm64::hypervisor::gic::gicv3::gicv3_hw_interface_register;
 use crate::arch_rs::arm64::{
     cpu_num_to_mpidr, device_memory_barrier, isb, thread_memory_barrier, wfi,
 };
@@ -1865,10 +1866,6 @@ impl InterruptControllerOps for Gicv3 {
     }
 }
 
-unsafe extern "C" {
-    fn gicv3_hw_interface_register();
-}
-
 extern "C" fn sgi_generic_handler(_: *mut c_void) {
     // SAFETY: SGI handlers execute in hard-IRQ context with interrupts and preemption disabled.
     unsafe { mbx_generic_irq() };
@@ -1918,8 +1915,10 @@ pub unsafe fn arm_gicv3_init_early(config: &DcfgArmGicV3Driver) {
 ///
 /// # Safety
 ///
-/// Must only be called once during boot, after the VM system is ready and before secondary CPUs
-/// are brought up.
+/// Must only be called at most once across all GIC drivers (no prior or concurrent GICv2 or GICv3
+/// initialization) during single-threaded boot, after `arm_gicv3_init_early` and after the VM
+/// system is ready, before secondary CPUs are brought up, and before any `gic_*` hardware
+/// interface calls run.
 pub unsafe fn arm_gicv3_init_post_vm(config: &DcfgArmGicV3Driver) {
     if gic_init().is_err() {
         if config.optional != 0 {
@@ -1980,8 +1979,9 @@ pub unsafe fn arm_gicv3_init_post_vm(config: &DcfgArmGicV3Driver) {
     };
     debug_assert!(status.is_ok());
 
-    // SAFETY: Registers the hypervisor's GICv3 hardware interface ops, which is safe to call
-    // once the GIC has been initialized.
+    // SAFETY: Caller guarantees no other GIC driver has initialized or registered and this runs at
+    // most once during single-threaded post-VM boot before secondary CPUs are brought up and before
+    // any `gic_*` hardware interface calls run; `gic_init()` succeeded for GICv3/v4 above.
     unsafe {
         gicv3_hw_interface_register();
     }

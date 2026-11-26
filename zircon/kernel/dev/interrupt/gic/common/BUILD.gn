@@ -10,14 +10,19 @@ import("//zircon/kernel/kernel_rust_mod.gni")
 kernel_rust_mod("gic-common-rs") {
   output_name = "gic_common"
   source_root = "gic_common.rs"
-  sources = [ "gic_common.rs" ]
-  deps = [ "//sdk/rust/zx-status" ]
+  sources = [
+    "gic_common.rs",
+    "gic_hw_interface_ffi.rs",
+  ]
+  deps = [
+    "//sdk/rust/zx-status",
+    "//sdk/rust/zx-types",
+    "//src/lib/lazy_init:lazy_init_rs",
+  ]
 }
 
-source_set("common") {
+group("common") {
   public_deps = [ ":headers" ]
-
-  sources = [ "arm_gic_hw_interface.cc" ]
   deps = [
     ":gic-common-rs",
     "//zircon/kernel/dev/interrupt",

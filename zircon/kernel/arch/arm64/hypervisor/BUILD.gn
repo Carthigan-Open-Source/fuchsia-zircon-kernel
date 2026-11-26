@@ -12,8 +12,6 @@ source_set("hypervisor") {
     "el2.S",
     "el2_cpu_state.cc",
     "gic/el2.S",
-    "gic/gicv2.cc",
-    "gic/gicv3.cc",
     "guest.cc",
     "vcpu.cc",
     "vcpu_ffi.cc",
@@ -22,23 +20,24 @@ source_set("hypervisor") {
     ":hypervisor-rs",
     "//sdk/lib/fit",
     "//zircon/kernel/dev/interrupt/gic/common",
-    "//zircon/kernel/dev/interrupt/gic/v2",
-    "//zircon/kernel/dev/interrupt/gic/v3",
     "//zircon/kernel/hypervisor:headers",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/page",
   ]
 }
 
-kernel_bindgen_crate("vmexit-bindings") {
+kernel_bindgen_crate("hypervisor-bindings") {
   visibility = [ ":*" ]
   headers = [
     "//zircon/kernel/arch/arm64/include/arch/arm64/hypervisor/el2_state.h",
+    "//zircon/kernel/arch/arm64/include/arch/arm64/hypervisor/gic/el2.h",
     "//zircon/kernel/arch/arm64/include/arch/hypervisor.h",
   ]
   non_rust_deps = [
     "//zircon/kernel/arch/arm64:headers",
     "//zircon/kernel/hypervisor:headers",
+    "//zircon/kernel/lib/arch:headers",
+    "//zircon/kernel/lib/page:headers",
   ]
   cpp = true
   notice_year = 2026
@@ -46,28 +45,37 @@ kernel_bindgen_crate("vmexit-bindings") {
   # Layout and constant contract: `vmexit.rs` (`FpState`, `SystemState`, and
   # `GuestState`) asserts its sizes, alignments, and field offsets against C++
   # `el2_state.h`, wraps `GichState` as a layout facade over `InterruptTracker`
-  # and opaque `lr_tracker_`, and shares `kTimerVector` / `kNumInterrupts` with
-  # `arch/hypervisor.h`.
+  # and opaque `lr_tracker_`, shares `kTimerVector` / `kNumInterrupts` with
+  # `arch/hypervisor.h`, and `gic/mod.rs` shares `IchState`, `IS_*` offsets,
+  # and `arm64_el2_gicv3_*` assembly entrypoints with `el2_state.h` and
+  # `gic/el2.h`.
   type_allowlist = [
     "FpState",
     "GichState",
     "GuestState",
+    "IchState",
     "SystemState",
     "__uint128_t",
     "algn32_t",
   ]
   opaque_types = [
+    "IchState",
     "bitmap::RawBitmapGeneric",
     "hypervisor::InterruptTracker",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  function_blocklist = [ ".*" ]
+  function_allowlist = [ "arm64_el2_gicv3_.*" ]
+
+  # Suppress C++ methods on `GichState` (in `type_allowlist`), which
+  # `function_allowlist` does not filter.
+  function_blocklist = [ "GichState.*" ]
   var_allowlist = [
     "FS_FPCR",
     "FS_FPSR",
     "FS_NUM_REGS",
     "FS_Q0",
     "GS_NUM_REGS",
+    "IS_.*",
     "kNumInterrupts",
     "kTimerVector",
   ]
@@ -80,16 +88,23 @@ kernel_bindgen_crate("vmexit-bindings") {
 
 kernel_rust_mod("hypervisor-rs") {
   sources = [
+    "gic/gicv2.rs",
+    "gic/gicv3.rs",
+    "gic/mod.rs",
     "mod.rs",
     "vmexit.rs",
     "vmexit_ffi.rs",
   ]
   deps = [
-    ":vmexit-bindings",
+    ":hypervisor-bindings",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
+    "//src/lib/lazy_init:lazy_init_rs",
+    "//src/lib/regio",
     "//src/lib/zr",
     "//third_party/rust_crates:zerocopy",
+    "//zircon/kernel/dev/interrupt/gic/common:gic-common-rs",
+    "//zircon/kernel/dev/interrupt/gic/v2:gicv2-rs",
     "//zircon/kernel/dev/psci:psci-rs",
     "//zircon/kernel/hypervisor:hypervisor-rs",
     "//zircon/kernel/lib/arch:arch-rs",

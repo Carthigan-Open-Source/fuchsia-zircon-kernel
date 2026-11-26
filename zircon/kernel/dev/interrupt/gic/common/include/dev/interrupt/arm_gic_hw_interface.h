@@ -11,6 +11,7 @@
 #include <sys/types.h>
 #include <zircon/types.h>
 
+// Must match `InterruptState` in `zircon/kernel/dev/interrupt/gic/common/gic_common.rs`.
 enum class InterruptState : uint8_t {
   INACTIVE = 0,
   PENDING = 1,
@@ -20,17 +21,7 @@ enum class InterruptState : uint8_t {
 
 struct IchState;
 
-// GIC HW interface
-struct arm_gic_hw_interface_ops {
-  zx_status_t (*get_gicv)(paddr_t* gicv_paddr);
-  void (*read_gich_state)(IchState* state);
-  void (*write_gich_state)(IchState* state, uint32_t hcr);
-  uint32_t (*default_gich_vmcr)();
-  uint64_t (*get_lr_from_vector)(uint8_t prio, InterruptState state, uint32_t vector);
-  uint32_t (*get_vector_from_lr)(uint64_t lr, InterruptState* state);
-  uint8_t (*get_num_pres)();
-  uint8_t (*get_num_lrs)();
-};
+extern "C" {
 
 // Get the GICV physical address.
 zx_status_t gic_get_gicv(paddr_t* gicv_paddr);
@@ -39,7 +30,7 @@ zx_status_t gic_get_gicv(paddr_t* gicv_paddr);
 void gic_read_gich_state(IchState* state);
 
 // Writes the GICH state.
-void gic_write_gich_state(IchState* state, uint32_t hcr);
+void gic_write_gich_state(const IchState* state, uint32_t hcr);
 
 // Returns the default GICH_VMCR value. Used to initialize GICH_VMCR.
 uint32_t gic_default_gich_vmcr();
@@ -56,7 +47,6 @@ uint8_t gic_get_num_pres();
 // Returns the number of list registers.
 uint8_t gic_get_num_lrs();
 
-// Registers the ops of the GIC driver initialized with HW interface layer.
-void arm_gic_hw_interface_register(const arm_gic_hw_interface_ops* ops);
+}  // extern "C"
 
 #endif  // ZIRCON_KERNEL_DEV_INTERRUPT_GIC_COMMON_INCLUDE_DEV_INTERRUPT_ARM_GIC_HW_INTERFACE_H_

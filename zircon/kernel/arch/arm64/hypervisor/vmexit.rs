@@ -11,6 +11,7 @@ use core::mem::{MaybeUninit, align_of, offset_of, size_of};
 
 use affine::Round;
 use debug::{dprintf, ltracef};
+use hypervisor_bindings as bindings;
 use libarch::arm64::{
     ExceptionClass, ExceptionSyndromeRegister, HypervisorConfigurationRegister, ID_AA64DFR0_EL1,
     ID_AA64ISAR0_EL1, ID_AA64ISAR1_EL1, ID_AA64ISAR2_EL1, ID_AA64MMFR0_EL1, ID_AA64MMFR1_EL1,
@@ -20,7 +21,6 @@ use libarch::arm64::{
     IdAa64Pfr1El1Mte, IdAa64Pfr1El1MteFrac, IdAa64Pfr1El1Mtex, IdAa64Pfr1El1Sme, IdAa64Pfr1El1The,
     SystemControlRegisterEl1,
 };
-use vmexit_bindings as bindings;
 use zerocopy::{Immutable, IntoBytes};
 use zr::static_assert;
 use zx_status::Status;

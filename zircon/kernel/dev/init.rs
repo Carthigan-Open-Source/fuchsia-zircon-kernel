@@ -40,12 +40,14 @@ pub unsafe fn driver_handoff_early(handoff: &PhysHandoff) {
 ///
 /// # Safety
 ///
-/// Must be called once during post-VM kernel boot, on the boot CPU after the VM system is ready
-/// and before secondary CPUs are started, with the valid physboot `handoff` reference.
+/// Must be called once during post-VM kernel boot, on the boot CPU after [`driver_handoff_early`]
+/// has run (passed the same valid physboot `handoff` reference) and after the VM system is ready,
+/// before secondary CPUs are started, and before any `gic_*` hardware interface calls run.
 pub unsafe fn driver_handoff_post_vm(handoff: &PhysHandoff) {
     uart_driver_handoff_post_vm(&handoff.uart);
-    // SAFETY: Caller upholds the one-time post-VM boot contract on the boot CPU after VM setup and
-    // before secondary CPUs start, with a valid `handoff`.
+    // SAFETY: Caller upholds the one-time post-VM boot contract on the boot CPU after
+    // `driver_handoff_early` (with the same valid `handoff`), after VM setup, before secondary CPUs
+    // start, and before any `gic_*` hardware interface calls run.
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     unsafe {
         #[cfg(target_arch = "aarch64")]

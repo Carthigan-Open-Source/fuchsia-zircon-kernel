@@ -93,17 +93,25 @@ pub unsafe fn platform_driver_handoff_early(arch_handoff: &ArchPhysHandoff) {
 ///
 /// # Safety
 ///
-/// Must be called once during post-VM boot, on the boot CPU after the VM system is ready and
-/// before secondary CPUs are brought up, with the valid physboot `arch_handoff`.
+/// Must be called once during post-VM boot, on the boot CPU after
+/// [`platform_driver_handoff_early`] has run with the same valid physboot `arch_handoff` and
+/// after the VM system is ready, before secondary CPUs are brought up, and before any `gic_*`
+/// hardware interface calls run.
 pub unsafe fn platform_driver_handoff_post_vm(arch_handoff: &ArchPhysHandoff) {
     // Initialize the GIC post VM so it can map its own mmio registers
     match arch_handoff.gic_driver() {
         Some(ArmGicDriver::V2(config)) => {
-            // SAFETY: The caller upholds the one-time post-VM boot contract.
+            // SAFETY: The caller upholds the one-time post-VM boot contract after
+            // `platform_driver_handoff_early` (which initialized GICv2 early, with no prior GICv3
+            // initialization) and before secondary CPUs or any `gic_*` hardware interface calls
+            // run.
             unsafe { arm_gicv2_init_post_vm(config) };
         }
         Some(ArmGicDriver::V3(config)) => {
-            // SAFETY: The caller upholds the one-time post-VM boot contract.
+            // SAFETY: The caller upholds the one-time post-VM boot contract after
+            // `platform_driver_handoff_early` (which initialized GICv3 early, with no prior GICv2
+            // initialization) and before secondary CPUs or any `gic_*` hardware interface calls
+            // run.
             unsafe { arm_gicv3_init_post_vm(config) };
         }
         None => {}

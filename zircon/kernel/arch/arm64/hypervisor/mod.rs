@@ -6,5 +6,6 @@
 
 //! ARM64 hypervisor support.
 
+pub mod gic;
 pub mod vmexit;
 mod vmexit_ffi;

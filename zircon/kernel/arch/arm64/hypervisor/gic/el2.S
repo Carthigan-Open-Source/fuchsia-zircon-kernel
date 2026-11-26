@@ -47,6 +47,7 @@
 
 // Temporary registers to use.
 reg_xa  .req x11
+reg_wa  .req w11
 reg_xb  .req x12
 reg_wb  .req w12
 reg_xc  .req x13
@@ -122,10 +123,12 @@ FUNCTION(arm64_el2_gicv3_read_gich_state)
     ret
 END_FUNCTION(arm64_el2_gicv3_read_gich_state)
 
-// void arm64_el2_gicv3_write_gich_state(IchState* state, uint32_t hcr)
+// void arm64_el2_gicv3_write_gich_state(const IchState* state, uint64_t hcr)
 FUNCTION(arm64_el2_gicv3_write_gich_state)
     msr ICH_HCR_EL2, x1
-    write_sysreg ICH_VMCR_EL2, IS_VMCR
+    // Zero-extend the 32-bit `vmcr` value so RES0 bits [63:32] are written as 0.
+    ldr reg_wa, [x0, IS_VMCR]
+    msr ICH_VMCR_EL2, reg_xa
 
     gic_index 4, IS_NUM_APRS
     gic_jump .Lwrite_ap0r
