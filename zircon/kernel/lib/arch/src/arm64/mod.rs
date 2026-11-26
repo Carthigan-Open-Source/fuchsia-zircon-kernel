@@ -8,7 +8,6 @@ mod feature;
 #[cfg(target_arch = "aarch64")]
 mod intrin;
 mod memory;
-mod smccc;
 mod system;
 mod ticks;
 
@@ -18,6 +17,5 @@ pub use feature::*;
 #[cfg(target_arch = "aarch64")]
 pub use intrin::*;
 pub use memory::*;
-pub use smccc::*;
 pub use system::*;
 pub use ticks::*;

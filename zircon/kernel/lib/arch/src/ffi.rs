@@ -44,49 +44,6 @@ pub unsafe extern "C" fn rust_arch_riscv_features_set_many(
     (*bits, *cbom_size_inout, *cboz_size_inout) = features.into_raw();
 }
 
-/// C FFI entry point for `arch::GlobalCacheConsistencyContext::~GlobalCacheConsistencyContext`.
-// TODO(https://fxbug.dev/576429543): Remove once C++ GlobalCacheConsistencyContext callers are
-// ported to Rust.
-#[cfg(target_arch = "aarch64")]
-// SAFETY: `rust_arch_arm64_global_cache_consistency_context_destroy` is the unique FFI symbol
-// declared in `<lib/arch/cache.h>`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_arch_arm64_global_cache_consistency_context_destroy(
-    possible_aliasing: bool,
-) {
-    drop(libarch::arm64::GlobalCacheConsistencyContext::with_possible_aliasing(possible_aliasing));
-}
-
-/// C FFI entry point for `arch::GlobalCacheConsistencyContext::SyncRange`.
-///
-/// # Safety
-///
-/// When `size > 0`:
-/// - `vaddr + (size - 1)` must not overflow `usize`, and the inclusive virtual address range
-///   `[vaddr, vaddr + (size - 1)]` must remain mapped and readable for the duration of this call
-///   (`Drop` does not re-access recorded ranges).
-/// - If the range overlaps a Rust-managed allocation, its provenance must have been exposed
-///   (e.g., via `pointer::expose_provenance`) before calling this function.
-// TODO(https://fxbug.dev/576429543): Remove once C++ GlobalCacheConsistencyContext callers are
-// ported to Rust.
-#[cfg(target_arch = "aarch64")]
-// SAFETY: `rust_arch_arm64_global_cache_consistency_context_sync_range` is the unique FFI symbol
-// declared in `<lib/arch/cache.h>`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arch_arm64_global_cache_consistency_context_sync_range(
-    possible_aliasing: bool,
-    vaddr: usize,
-    size: usize,
-) {
-    let mut ctx = core::mem::ManuallyDrop::new(
-        libarch::arm64::GlobalCacheConsistencyContext::with_possible_aliasing(possible_aliasing),
-    );
-    // SAFETY: Caller guarantees that when `size > 0`, `vaddr + (size - 1)` does not overflow
-    // `usize`, `[vaddr, vaddr + (size - 1)]` remains mapped and readable for the duration of this
-    // call, and any overlapping Rust-managed allocation has exposed provenance.
-    unsafe { ctx.sync_range(vaddr, size) };
-}
-
 #[cfg(all(feature = "no_std_panic", not(test)))]
 mod panic_support {
     use core::ffi::c_char;

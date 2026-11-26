@@ -151,57 +151,6 @@ TEST(Arm64System, MairAttributeTranslation) {
           << test.name;
     }
   }
-
-  // One-way FEAT_XS (XS = 0) decodings for Device and Normal memory.
-  constexpr struct {
-    const char* name;
-    std::optional<arch::ArmMairAttribute> attr;
-    uint8_t value;
-  } kFeatXsTestCases[] = {
-      {
-          .name = "nGnRnE (XS = 0)",
-          .attr = arch::ArmDeviceMemory::kNonGatheringNonReorderingNoEarlyAck,
-          .value = 0b0000'0001,
-      },
-      {
-          .name = "nGnRE (XS = 0)",
-          .attr = arch::ArmDeviceMemory::kNonGatheringNonReorderingEarlyAck,
-          .value = 0b0000'0101,
-      },
-      {
-          .name = "nGRE (XS = 0)",
-          .attr = arch::ArmDeviceMemory::kNonGatheringReorderingEarlyAck,
-          .value = 0b0000'1001,
-      },
-      {
-          .name = "GRE (XS = 0)",
-          .attr = arch::ArmDeviceMemory::kGatheringReorderingEarlyAck,
-          .value = 0b0000'1101,
-      },
-      {
-          .name = "inner/outer kNonCacheable (XS = 0)",
-          .attr =
-              arch::ArmMairNormalAttribute{
-                  .inner = arch::ArmCacheabilityAttribute::kNonCacheable,
-                  .outer = arch::ArmCacheabilityAttribute::kNonCacheable,
-              },
-          .value = 0b0100'0000,
-      },
-      {
-          .name = "inner/outer kWriteThroughReadAllocate (XS = 0)",
-          .attr =
-              arch::ArmMairNormalAttribute{
-                  .inner = arch::ArmCacheabilityAttribute::kWriteThroughReadAllocate,
-                  .outer = arch::ArmCacheabilityAttribute::kWriteThroughReadAllocate,
-              },
-          .value = 0b1010'0000,
-      },
-  };
-
-  for (const auto& test : kFeatXsTestCases) {
-    EXPECT_EQ(test.attr, arch::ArmMemoryAttrIndirectionRegister::AttributeFromValue(test.value))
-        << test.name;
-  }
 }
 
 TEST(Arm64System, ZcrEl1) {

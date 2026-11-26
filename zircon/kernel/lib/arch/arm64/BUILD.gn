@@ -34,6 +34,7 @@ static_library("arm64") {
   if (is_kernel) {
     sources += [
       "cache-ops.S",
+      "cache.cc",
       "drop-el.S",
     ]
 
