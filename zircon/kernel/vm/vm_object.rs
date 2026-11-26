@@ -25,9 +25,10 @@ use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{HasRefCount, Recyclable, RefPtr};
 use kalloc::AllocError;
-use ksync::{KMutex, KMutexGuard, LockToken};
+use ksync::{KCell, KMutex, KMutexGuard, LockClass, LockToken};
+use lazy_init::{LazyInit, NoCheck};
 use page;
-use pin_init::PinInit;
+use pin_init::{PinInit, pin_data};
 use vm_object_bindings as bindings;
 use zr::Opaque;
 use zx_status::Status;
@@ -1623,12 +1624,161 @@ unsafe impl Recyclable for VmObject {
     }
 }
 
+/// Lock class for the singleton [`VmDeferredDeleter`] lock shared with C++.
+#[derive(Debug, Copy, Clone)]
+struct DeferredDeleteLockClass;
+
+type DeferredDeleteMutex = KMutex<DeferredDeleteLockClass, TrackedCriticalMutex>;
+
+ksync::declare_interned_string!(
+    DEFERRED_DELETE_LOCK_STRING_REG,
+    "VmDeferredDeleter::DeferredDeleteLock"
+);
+
+// SAFETY: `kernel.ld` places `KEEP(*(rust_lock_classes))` in writable `.data`;
+// `LockClassRegistration` matches `RustLockClassRegistrar`'s expected layout and alignment
+// (asserted in `lockdep`), with interior-mutable `state_storage` for C++ placement-new during
+// `call_constructors()`, and `DEFERRED_DELETE_LOCK_STRING_REG` is a `'static` `InternedString`.
+#[unsafe(link_section = "rust_lock_classes")]
+#[used]
+static DEFERRED_DELETE_LOCK_REGISTRATION: ksync::LockClassRegistration =
+    ksync::LockClassRegistration::with_flags(
+        DEFERRED_DELETE_LOCK_STRING_REG,
+        <DeferredDeleteLockClass as LockClass>::FLAGS,
+    );
+
+impl LockClass for DeferredDeleteLockClass {
+    const ID: *mut c_void = DEFERRED_DELETE_LOCK_REGISTRATION.get();
+    const FLAGS: ksync::LockFlags =
+        TrackedCriticalMutex::LOCK_FLAGS | ksync::LOCK_FLAGS_SINGLETON_LOCK;
+}
+
+// Compile-time layout assertions against C++ `Lock<CriticalMutex>` for
+// `rust_vm_deferred_deleter_lock`.
+zr::static_assert!(
+    core::mem::size_of::<DeferredDeleteMutex>() == bindings::kVmDeferredDeleteLockSize
+);
+zr::static_assert!(
+    core::mem::align_of::<DeferredDeleteMutex>() == bindings::kVmDeferredDeleteLockAlign
+);
+
+/// Singleton lock guarding `VmDeferredDeleter` state, shared with C++ via
+/// `rust_vm_deferred_deleter_lock`.
+///
+/// # Safety
+///
+/// Initialized at `LK_INIT_LEVEL_EARLIEST` by `vm_deferred_delete_lock_init`, before SMP bringup
+/// or any `VmObject` / `VmDeferredDeleter` use.
+static DEFERRED_DELETE_LOCK: LazyInit<DeferredDeleteMutex, NoCheck> = LazyInit::uninit();
+
+const _: () = {
+    fn initialize_deferred_delete_lock(_level: init::LkInitLevel) {
+        // SAFETY: `vm_deferred_delete_lock_init` is unreachable outside this anonymous const
+        // block and runs once on the boot CPU with interrupts disabled at
+        // `LK_INIT_LEVEL_EARLIEST` (after `call_constructors()` registers `rust_lock_classes`
+        // and before SMP bringup or any `VmObject` / deferred delete use), so initialization is
+        // strictly serialized with respect to all other accesses.
+        let Ok(()) =
+            unsafe { Pin::static_ref(&DEFERRED_DELETE_LOCK).init_pin(DeferredDeleteMutex::init()) };
+    }
+
+    init::lk_init_hook!(
+        vm_deferred_delete_lock_init,
+        initialize_deferred_delete_lock,
+        init::LK_INIT_LEVEL_EARLIEST
+    );
+};
+
+/// Returns a pointer to the singleton [`VmDeferredDeleter`] lock for C++.
+///
+/// # Safety
+///
+/// The caller must ensure `LK_INIT_LEVEL_EARLIEST` has initialized `DEFERRED_DELETE_LOCK`.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/vm/include/vm/vm_object.h`. `DeferredDeleteMutex` matches C++
+// `Lock<CriticalMutex>` in layout, alignment, and lockdep semantics (size/align asserted above
+// and layout verified in `ksync`); `LazyInit::as_ptr` returns `*mut DeferredDeleteMutex` from
+// `UnsafeCell::get()` with full mutable provenance, its `class_id` field is immutable after
+// `LK_INIT_LEVEL_EARLIEST`, and its inner `Mutex` storage is interior-mutable, so C++
+// acquiring/releasing through `*mut DeferredDeleteMutex` is sound.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_deferred_deleter_lock() -> *mut DeferredDeleteMutex {
+    DEFERRED_DELETE_LOCK.as_ptr()
+}
+
+/// Helper for opting a `VmObject` into a deferred deletion strategy that allows for object chains
+/// to be deleted without causing unbounded recursion due to dropping `RefPtr`s in destructors.
+///
+/// The layout matches `bindings::VmDeferredDeleter` (checked below), which is embedded in the C++
+/// `VmObject` as `deferred_deleter_`. The deferred delete algorithm, the global delete list, and
+/// the `running_delete_` flag are owned by C++, while the singleton lock is owned and initialized
+/// by Rust during early boot and shared with C++ via `rust_vm_deferred_deleter_lock`.
+/// [`VmDeferredDeleter::do_deferred_delete`] calls `cpp_vm_deferred_deleter_do_deferred_delete`.
+#[pin_data]
+#[repr(C)]
+pub struct VmDeferredDeleter {
+    /// The C++ `DeferredDeleteState` node that links the owning `VmObject` into the C++ delete
+    /// list, guarded by the singleton [`DeferredDeleteLockClass`] lock shared with C++.
+    deferred_delete_state:
+        KCell<bindings::VmDeferredDeleter_DeferredDeleteState, DeferredDeleteLockClass>,
+    /// C++ links the address of this object into an intrusive list, so it must not move.
+    #[pin]
+    phantom: PhantomData<PhantomPinned>,
+}
+
+// Compile-time layout assertions against the C++ VmDeferredDeleter type via bindgen.
+zr::static_assert!(
+    core::mem::size_of::<VmDeferredDeleter>()
+        == core::mem::size_of::<bindings::VmDeferredDeleter>()
+);
+zr::static_assert!(
+    core::mem::align_of::<VmDeferredDeleter>()
+        == core::mem::align_of::<bindings::VmDeferredDeleter>()
+);
+zr::static_assert!(
+    core::mem::offset_of!(VmDeferredDeleter, deferred_delete_state)
+        == core::mem::offset_of!(bindings::VmDeferredDeleter, deferred_delete_state_)
+);
+
+impl VmDeferredDeleter {
+    /// Returns a reference to the singleton lock guarding `VmDeferredDeleter` state.
+    #[cfg(ktest)]
+    #[inline]
+    fn lock() -> &'static DeferredDeleteMutex {
+        // SAFETY: `DEFERRED_DELETE_LOCK` is initialized at `LK_INIT_LEVEL_EARLIEST` by
+        // `vm_deferred_delete_lock_init`, before any `VmObject` or `VmDeferredDeleter` use.
+        unsafe { DEFERRED_DELETE_LOCK.get_unchecked() }
+    }
+
+    /// Drops the `RefPtr` to the given `VmObject` by either placing it on the deferred delete list
+    /// for another thread already running deferred delete to drop, or dropping it itself.
+    ///
+    /// This can be used to avoid unbounded recursion when dropping chained `RefPtr`s, as found in
+    /// VMO `parent_` refs. Acquires the deferred delete lock; must not be called with it held.
+    pub fn do_deferred_delete(vmo: RefPtr<VmObject>) {
+        let raw = VmObject::into_raw(vmo);
+        // SAFETY:
+        // - `vmo: RefPtr<VmObject>` is a live, C++-heap-allocated `VmObject` (its existence
+        //   guarantees post-`LK_INIT_LEVEL_HEAP` boot phase, strictly after
+        //   `LK_INIT_LEVEL_EARLIEST` initialized `DEFERRED_DELETE_LOCK`) and satisfies
+        //   `VmObject`'s `# Invariants` (offset-0 private base subobject of a live
+        //   `VmObjectPaged` or `VmObjectPhysical` with exposed enclosing allocation provenance).
+        // - `VmObject::into_raw` consumes `vmo`, recovers the full enclosing allocation
+        //   provenance (in case `vmo` was created via `RefPtr::from_ref(&vmo)` and
+        //   `DoDeferredDelete` drops the final reference), and returns a non-null, aligned
+        //   pointer carrying the single owned reference count, which
+        //   `cpp_vm_deferred_deleter_do_deferred_delete` adopts once via
+        //   `fbl::ImportFromRawPtr`.
+        unsafe { bindings::cpp_vm_deferred_deleter_do_deferred_delete(raw) }
+    }
+}
+
 /// Kernel unit tests for `VmObject`.
 #[cfg(ktest)]
 #[unittest::suite(name = "vm_object_tests")]
 mod tests {
     use super::{
-        ChildType, VmObject, VmObjectInterface, VmObjectPaged, VmObjectPhysical,
+        ChildType, VmDeferredDeleter, VmObject, VmObjectInterface, VmObjectPaged, VmObjectPhysical,
         VmObjectReadWriteOptions,
     };
     use crate::user_memory::UserMemory;
@@ -1747,6 +1897,48 @@ mod tests {
         let mut name_buf = [0u8; 8];
         from_ref_phys.get_name(&mut name_buf);
         expect_true!(VmObject::downcast_paged(from_ref_phys).is_none());
+    }
+
+    /// Tests non-final, narrowed-provenance, and chained deletes via `do_deferred_delete`.
+    #[test]
+    fn vmo_deferred_delete_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        {
+            ksync::lock!(let _guard = VmDeferredDeleter::lock().lock());
+        }
+        // Delete twice to check that a completed deferred delete leaves the deleter reusable.
+        let parent = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        for _ in 0..2 {
+            let child = unwrap_ok!(parent.create_child_slice(0, PAGE_SIZE, false));
+            expect_eq!(parent.vmo().num_children(), 1);
+            let extra = child.clone();
+            VmDeferredDeleter::do_deferred_delete(extra);
+            expect_eq!(parent.vmo().num_children(), 1);
+            VmDeferredDeleter::do_deferred_delete(child);
+            expect_eq!(parent.vmo().num_children(), 0);
+        }
+        // Drop a narrowed-provenance `RefPtr::from_ref` as the final reference to exercise
+        // enclosing allocation provenance recovery through `do_deferred_delete`.
+        let from_ref = fbl::RefPtr::from_ref(parent.vmo());
+        drop(parent);
+        VmDeferredDeleter::do_deferred_delete(from_ref);
+
+        // Cascading final deletion of a multi-level slice chain (`root -> child -> grandchild`),
+        // where each physical slice holds a strong `RefPtr` to its parent.
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+        let _page_guard = DropGuard::new(vm_page, |page| {
+            // SAFETY: `page` was allocated via `alloc_page` above and declared before the VMOs,
+            // so LIFO drop order guarantees all physical slices are destroyed before freeing.
+            unsafe { pmm::free_page(page) };
+        });
+        let root = unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE));
+        let child = unwrap_ok!(root.create_child_slice(0, PAGE_SIZE, false));
+        let grandchild = unwrap_ok!(child.create_child_slice(0, PAGE_SIZE, false));
+        expect_eq!(root.vmo().num_children(), 1);
+        expect_eq!(child.num_children(), 1);
+        drop(root);
+        drop(child);
+        VmDeferredDeleter::do_deferred_delete(grandchild);
     }
 
     /// Tests that `read_user` respects `TRIM_LENGTH` when straddling the end of a VMO.

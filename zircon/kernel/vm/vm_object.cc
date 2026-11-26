@@ -41,7 +41,7 @@ fbl::SinglyLinkedListNodeState<fbl::RefPtr<VmObject>>& VmDeferredDeleter::ListTr
 }
 
 void VmDeferredDeleter::DoDeferredDelete(fbl::RefPtr<VmObject> vmo) {
-  Guard<CriticalMutex> guard{DeferredDeleteLock::Get()};
+  Guard<CriticalMutex> guard{DeferredDeleteLock()};
   // If a parent has multiple children then it's possible for a given object to already be
   // queued for deletion.
   if (!vmo->deferred_deleter_.deferred_delete_state_.InContainer()) {

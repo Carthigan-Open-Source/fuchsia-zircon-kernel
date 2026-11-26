@@ -653,12 +653,11 @@ kernel_bindgen_crate("vm-object-bindings") {
   visibility = [ ":*" ]
   headers = [ "include/vm/vm_object_ffi.h" ]
   non_rust_deps = [ ":vm" ]
-  output_name = "vm_object_bindings.rs"
   cpp = true
 
-  edition = "2024"
   notice_year = 2026
   function_allowlist = [
+    "cpp_vm_deferred_deleter_do_deferred_delete",
     "cpp_vm_object_add_mapping_locked",
     "cpp_vm_object_assert_canary",
     "cpp_vm_object_free",
@@ -684,6 +683,8 @@ kernel_bindgen_crate("vm-object-bindings") {
     "Resizability",
     "SnapshotType",
     "SupplyOptions",
+    "VmDeferredDeleter",
+    "VmDeferredDeleter_DeferredDeleteState",
     "VmObject",
     "VmObject_CacheOpType",
     "VmObject_ChildType",
@@ -693,6 +694,7 @@ kernel_bindgen_crate("vm-object-bindings") {
     "arch_mmu_flags_t",
   ]
   type_blocklist = [
+    "VmDeferredDeleter_ListTraits",
     "VmMapping",
     "zx_status_t",
     "VmObject_AttributionCounts",
@@ -702,6 +704,7 @@ kernel_bindgen_crate("vm-object-bindings") {
     "VmObject_MappingTree",
   ]
   opaque_types = [
+    "VmDeferredDeleter_DeferredDeleteState",
     "VmObject",
     "VmObjectChildObserver",
   ]
@@ -714,12 +717,21 @@ kernel_bindgen_crate("vm-object-bindings") {
     "VmObject_EvictionHint",
     "VmObject_RangeChangeOp",
   ]
-  function_blocklist = [ "VmObject_.*" ]
+  function_blocklist = [
+    "VmDeferredDeleter_.*",
+    "VmObject_.*",
+  ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
+
+  # vm_object.rs asserts that its VmDeferredDeleter matches the layout of this
+  # binding, so check the binding against the C++ layout.
+  layout_tests = true
   var_allowlist = [
     "VmObjectReadWriteOptions_.*",
     "VmObject_MAX_SIZE",
+    "kVmDeferredDeleteLock.*",
   ]
+  var_blocklist = [ "VmDeferredDeleter_.*" ]
   deps = [ "//sdk/rust/zx-types" ]
   raw_lines = [
     "#![no_std]",

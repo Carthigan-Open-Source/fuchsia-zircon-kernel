@@ -79,6 +79,8 @@ struct ChildListTag {};
 struct GlobalListTag {};
 }  // namespace internal
 
+extern "C" Lock<CriticalMutex>* rust_vm_deferred_deleter_lock();
+
 // Helper for opting a VmObject into a deferred deletion strategy that allows for object chains to
 // be deleted without causing unbounded recursion due to dropping refptrs in destructors.
 class VmDeferredDeleter {
@@ -98,16 +100,17 @@ class VmDeferredDeleter {
     static fbl::SinglyLinkedListNodeState<fbl::RefPtr<VmObject>>& node_state(VmObject& vmo);
   };
 
-  // Mutex that protects the global delete list.
-  DECLARE_SINGLETON_CRITICAL_MUTEX(DeferredDeleteLock);
+  // Mutex that protects the global delete list. Owned and initialized in Rust during early boot
+  // (`vm_object.rs`) and shared with C++ via `rust_vm_deferred_deleter_lock()`.
+  static Lock<CriticalMutex>* DeferredDeleteLock() { return rust_vm_deferred_deleter_lock(); }
 
   static fbl::SinglyLinkedListCustomTraits<fbl::RefPtr<VmObject>, ListTraits> delete_list_
-      TA_GUARDED(DeferredDeleteLock::Get());
+      TA_GUARDED(DeferredDeleteLock());
 
-  static bool running_delete_ TA_GUARDED(DeferredDeleteLock::Get());
+  static bool running_delete_ TA_GUARDED(DeferredDeleteLock());
 
   using DeferredDeleteState = fbl::SinglyLinkedListNodeState<fbl::RefPtr<VmObject>>;
-  DeferredDeleteState deferred_delete_state_ TA_GUARDED(DeferredDeleteLock::Get());
+  DeferredDeleteState deferred_delete_state_ TA_GUARDED(DeferredDeleteLock());
 };
 
 enum class VmObjectReadWriteOptions : uint8_t {
