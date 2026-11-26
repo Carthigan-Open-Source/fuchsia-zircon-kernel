@@ -199,11 +199,14 @@ for a "valid" bit in the 32-bit SMR, and so the bit needs to be moved to a spare
 bit in the S2CR.  The layout of these registers is determined by whether or not
 extended matching is enabled via the CR0.EXIDENABLE bit.
 
-The Zircon driver does not currently support extended stream matching, and will
-always disable it if the feature is present in the hardware.  It is likely that
-support will need to be added the first time a device with an SMMU which has
-PCI/PCIe needs to be supported.  Stream IDs used by PCI devices tend to be the
-BDF (bus-device-function) address of the PCI device, and these addresses are 16
+The Zircon driver does not currently support extended stream matching.  If the
+feature is present and a bootloader left it enabled (`CR0.EXIDENABLE` set), the
+driver refuses the instance with `ZX_ERR_NOT_SUPPORTED`, in every mode;
+otherwise it keeps the feature disabled.  (An extended set of SMRG registers
+which was left enabled is refused the same way.)  It is likely that support will
+need to be added the first time a device with an SMMU which has PCI/PCIe needs
+to be supported.  Stream IDs used by PCI devices tend to be the BDF
+(bus-device-function) address of the PCI device, and these addresses are 16
 bits.
 
 ##### Extended SMRG registers
@@ -333,11 +336,12 @@ policy, even if that policy could be implemented at the SMRG level, is that
 using a context bank allows faults to be reported as context bank specific
 faults instead of global faults.  This allows a dedicated set of context bank
 registers to be used for fault handing, meaning that we will have access to the
-faulting address and transaction type, and that we can stall the entire context
-bank and never miss a fault.  When faults occur in the global context, there are
-limited registers for reporting faults meaning that it is possible for a second
-fault to be missed as the registers used for recording the fault may already be
-in use because of a previous first fault.
+faulting address and transaction type, and that the entire context bank could be
+stalled so that no fault is missed (the driver does not use stalling today, see
+[Context bank faults](#context-bank-faults)).  When faults occur in the global
+context, there are limited registers for reporting faults meaning that it is
+possible for a second fault to be missed as the registers used for recording the
+fault may already be in use because of a previous first fault.
 
 ##### Stage 1 translation
 
@@ -491,10 +495,14 @@ details, however the most critical of these are:
    configured to grant access to these SIDs, and care must be taken by the
    zircon drivers to preserve this access during operation.
 
-When successfully initialized, the MMIO ranges and IRQs described by the ZBI
-become claimed by the driver layer.  User-mode drivers will not be allowed to
-create physical VMOs which intersect the MMIO ranges, nor will they be able to
-create interrupt objects using the same IRQs.
+When successfully initialized in passthru or enforced mode (see below), the MMIO
+ranges and IRQs described by the ZBI become claimed by the driver layer.
+User-mode drivers will not be allowed to create physical VMOs which intersect
+the MMIO ranges, nor will they be able to create interrupt objects using the
+same IRQs.  The exception is the interrupts listed for context banks beyond
+those the driver uses (`IDR1.NUMCB`, further limited by
+`num_context_banks_override`): the driver neither configures, masks nor
+registers them.
 
 When user-mode wishes to access an SMMU instance, it makes a syscall to
 `zx_iommu_create` passing a `zx_iommu_desc_arm_smmu_t` instance which contains
@@ -508,21 +516,32 @@ and the driver instance is returned to the global pool.
 ### Operational Modes
 
 The Zircon SMMU driver subsystem can be configured to operate in one of three
-modes based on the value via the `kernel.arm-smmu-mode` boot argument.  These
-are:
+modes based on the value of the `kernel.arm-smmu-mode` boot argument.  The
+argument gives a default mode, and may then override it for specific instances
+by the base address of their registers (`<mode>,<base address>=<mode>,...`).
+The default, when the argument is absent, is disabled.  The modes are:
 
 #### Disabled
 
 The drivers are _functionally_ disabled.  Driver instances will still be created
 based on ZBI information, however no resources will be claimed, and the SMMU
-hardware configuration will not be changed.  Any attempt by user-mode to create
-an IOMMU Dispatcher backed by an SMMU will succeed, however an instance of the
-stub IOMMU (`../stub.rs`) will be substituted instead and stub-iommu behavior
-will be in effect.  No checking for base address validity or collision will be
-made, and user-mode drivers will be allowed to access both MMIO and IRQ
-resources which would otherwise be reserved for the kernel driver.  The primary
-purpose of "disabled" mode is to provide a bringup path where the kernel driver
-can be checked in while still delegating SMMU control to the user-mode driver
+hardware configuration will not be changed.  (The hardware is still read, unless
+it is off at boot, and an instance whose configuration the driver refuses
+outright — for example no stream matching, `IDR0.NUMIRPT != 1`,
+`EXIDENABLE`/`EXSMRG` left enabled, bad IRQ counts, or undefined `params` bits
+— is not created even in this mode.)  Any attempt by user-mode to create an
+IOMMU Dispatcher backed by a disabled SMMU will succeed, however an instance of
+the stub IOMMU (`../stub.rs`) will be substituted instead and stub-iommu
+behavior will be in effect.  When disabled is the default mode, a request which
+is malformed or whose base address matches no instance gets a stub IOMMU; if an
+instance is found, its own mode decides (so with `disabled,<base>=passthru`, a
+request for `<base>` binds the real `SmmuV2` and a second request fails with
+`ZX_ERR_ALREADY_BOUND`).  When only a specific instance has been disabled, a
+request must still be well formed and name an instance the kernel knows.
+User-mode drivers will be allowed to access both MMIO and IRQ resources which
+would otherwise be reserved for the kernel driver.  The primary purpose of
+"disabled" mode is to provide a bringup path where the kernel driver can be
+checked in while still delegating SMMU control to the user-mode driver
 framework.  A secondary benefit is that it lets the kernel SMMU console examine
 SMMU register state while the hardware is under user-mode control.
 
@@ -553,11 +572,12 @@ enabled (but with no valid TTBRs) ensuring that translation table walks will now
 always fail. This allows the pinned memory which was leaked to be immediately
 returned to the central pool instead of needing to linger in a quarantined
 state.  Driver code can recover from this always-fault state by following the
-quarantine protocol, the same way as is done when using a passthru driver.
+quarantine protocol, the same way as is done when using a stub driver.
 
 When operating in passthru mode, the kernel claims all of the hardware resources
-associated with the SMMU instance.  User mode will not be able to access either
-the MMIO registers, nor any of the assigned SMMU IRQs.
+associated with the SMMU instance (except as noted under Initialization).  User
+mode will not be able to access either the MMIO registers, nor any of the
+assigned SMMU IRQs.
 
 #### Enforced
 
@@ -585,12 +605,13 @@ memory will now always be contiguous, thanks to the active re-mapping being done
 by the MMU.
 
 When operating in enforced mode, the kernel claims all of the hardware resources
-associated with the SMMU instance.  User mode will not be able to access either
-the MMIO registers, nor any of the assigned SMMU IRQs.
+associated with the SMMU instance (except as noted under Initialization).  User
+mode will not be able to access either the MMIO registers, nor any of the
+assigned SMMU IRQs.
 
-NOTE: At the time of this writing, enforced mode has not been implemented yet. A
-request to operate in enforced mode will currently result in the system
-configuring itself for passthru mode instead.
+NOTE: Enforced mode needs stage 1 translation.  If it is requested for an SMMU
+which does not implement stage 1 (`IDR0.S1TS == 0`), the driver logs a warning
+and operates that instance in passthru mode instead.
 
 ### Kernel Driver Internals
 
@@ -641,22 +662,27 @@ SMMU BTIs are constructed during a call to `create_bti` on the `SmmuV2`.  A
 single `bus_txn_id` argument is provided by user-mode and specifies the Stream
 ID(s) to be assigned to this BTI instance.  Currently, the parameter carries the
 mask and value fields used to program an SMR, with the value packed into bits
-0-15 and the mask packed into bits 16-31.
+0-15 and the mask packed into bits 16-31.  Each field may only use as many bits
+as the hardware has stream ID bits (`IDR0.NUMSIDB`, at most 15); a `bus_txn_id`
+with any other bit set is rejected with `ZX_ERR_INVALID_ARGS`.  (BTIs are also
+constructed during initialization, for streams handed off by the bootloader;
+see [Initial Lock-down and Adopted
+Hardware](#initial-lock-down-and-adopted-hardware).)
 
 Any attempt to create a new BTI which shares any Stream IDs with a currently
 active BTI will fail.  Each SID must always map to exactly one policy, or none
 at all.
 
-Each `SmmuV2Bti` instance logically owns at least one
-`StreamMatchRegGroup`, and exactly one `ContextBank`
-object.  Currently, the only way for a BTI instance to have _more_ than one SMRG
-object in its collection would be for it to adopt that configuration from one
-handed off from the bootloaders, however in the future it may be necessary to
-extend the user-facing APIs with SMMU extensions which allow driver framework
-code to add additional SMRG definitions to BTIs after creation as it is
-perfectly legal for a system designer to group together multiple stream IDs into
-one logical device which cannot be represented using a single SMR value/mask
-pair.
+Each `SmmuV2Bti` instance logically owns at least one `StreamMatchRegGroup`, and
+exactly one `ContextBank` object (an adopted BTI whose streams the bootloader
+did not route to a context bank has none).  Currently, the only way for a BTI
+instance to have _more_ than one SMRG object in its collection would be for it
+to adopt that configuration from one handed off from the bootloaders, however in
+the future it may be necessary to extend the user-facing APIs with SMMU
+extensions which allow driver framework code to add additional SMRG definitions
+to BTIs after creation as it is perfectly legal for a system designer to group
+together multiple stream IDs into one logical device which cannot be represented
+using a single SMR value/mask pair.
 
 The primary user-facing purpose of a BTI object is to manage the "mapping"
 portion of a `zx_bti_pin` operation.  Higher level code is responsible for
@@ -710,24 +736,25 @@ memory still in a pinned state and with their hardware potentially still
 initiating transactions to access that pinned memory.
 
 In this situation, PMTs work with their owner BTIs to cause the BTI to enter its
-fault state, removing *all* access that the BTI's Stream IDs have been granted
-and denying requests to pin new memory until the driver has signaled that it has
-regained control of its hardware by calling `release_quarantine` on its BTI
-instance (typically after a driver restart).
+fault state, denying requests to pin new memory until the driver has signaled
+that it has regained control of its hardware by calling `release_quarantine` on
+its BTI instance (typically after a driver restart).  In passthru mode this
+removes *all* access that the BTI's Stream IDs have been granted.  In enforced
+mode only the leaked PMT's mappings are removed; the BTI's other pinned memory
+stays mapped and usable.
 
 Note: Strictly speaking, a BTI does not *have* to enter a fault state when a PMT
 is leaked if it is operating in fully enforced mode.  Unlike when operating in
 passthru mode, where enforcement is an all-addresses-or-no-addresses thing,
-access to the _specific_ pages which were leaked _could_ be revoked without
+access to the _specific_ pages which were leaked can be (and is) revoked without
 affecting other grants.  This said, a conscious design decision was made to put
-the entire BTI into a faulted state and revoke all access (when operating in
-passthru mode) anyway.  Drivers need to be portable and ready to run on any
-Iommu, whether it is the stub implementation, an "SMMU" implementation running
-in an arbitrary mode, or something totally different.  It is important that the
-driver consistently follow the explicit pinning and unpinning rules at all
-times, and consistently enforce these rules (even it they don't need to be
-enforced to ensure security) is seen as an important part of helping them to do
-so.
+the BTI into a faulted state, in which it refuses new pins, anyway.  Drivers
+need to be portable and ready to run on any Iommu, whether it is the stub
+implementation, an "SMMU" implementation running in an arbitrary mode, or
+something totally different.  It is important that the driver consistently
+follow the explicit pinning and unpinning rules at all times, and consistently
+enforce these rules (even if they don't need to be enforced to ensure security)
+is seen as an important part of helping them to do so.
 
 ### Locking
 
@@ -760,15 +787,20 @@ acknowledges the global fault status, and waits for nothing.)
 
 #### Smmu Locks
 
-The top level `SmmuV2` object contains five locks.  From outermost to innermost,
-they are:
+The top level `SmmuV2` object contains four locks, and there are two more which
+belong to no instance.  In the order in which they are taken (note that the
+BTI's `pmt_lock` and `lock` sit between `fault_lock` and the leaf locks below,
+and `irq_lock` and `FaultBufferLock` are unordered siblings that are never held
+together), they are:
 
 + The `SmmuV2InstanceLock`.  A singleton mutex used to protect the global
   collection of Smmus instances as they are created, and as users attempt to
   create Iommu dispatchers representing specific Smmu instances.  When needed,
   this lock must be held before any other locks.
-+ The `power_lock`.  A mutex that serializes `prepare_power_off` and
-  `reinit_after_power_on` (`power_lock -> lock -> fault_lock`).
++ The `power_lock`.  A mutex which serializes `prepare_power_off`,
+  `reinit_after_power_on`, `init`, and the console's `dumpregs` (see
+  [Power](#power)).  It is taken before the per-instance locks below
+  (`power_lock -> lock -> fault_lock`), and by nothing a BTI's holder can call.
 + The main lock, or just `lock`.  Also a mutex, the main Smmu lock needs to be
   held for the duration of most user-facing operations. Binding a specific SMMU
   to a dispatcher instance, creating or destroying BTIs, and allocating
@@ -781,22 +813,38 @@ they are:
 + The `irq_lock`.  A spinlock which is used to protect IRQ vector state during
   IRQ dispatch, association/disassociation, and fault-worker handoff.  See
   [below](#the-irq-lock-and-context-bank-interrupts) for more details.
++ The `FaultBufferLock`.  A singleton mutex around the buffer in which the fault
+  worker or power-off path composes its report of a context fault.  Nothing else
+  is taken with it held.
 
 
 ##### The IRQ Lock and Context Bank Interrupts
 
 The interrupts owned by the SMMU come in two flavors, global interrupts and
-context bank interrupts.  During initialization, the SMMU will register all of
-its interrupts with the Zircon interrupt driver (using `registger_int_handler`),
-specifying the dispatch target and masking the interrupts in the process.  This
+context bank interrupts.  During initialization in passthru or enforced mode,
+the SMMU will register its global interrupts, and the interrupt of each context
+bank it manages (every bank it may hand out), with the Zircon interrupt driver
+(using `register_int_handler`), specifying the dispatch target and masking the
+interrupts in the process.  This
 registration lasts for the life of the system, and prevents user-mode from
-claiming the interrupts.  The Zircon interrupt drivers serialize calls to
+claiming the interrupts.  (An SMMU in disabled mode registers none, and the
+interrupts of context banks beyond the number the driver was given are left
+untouched.)  The Zircon interrupt drivers serialize calls to
 `register_int_handler`, `unregister_int_handler`, and the dispatching of
 interrupts using an internal spinlock.  Other interrupt operations (such as
 masking and unmasking) are _not protected by this internal spinlock_.
 
-Global interrupts are unmasked at the end of `SmmuV2::init` and will be handled
-by the top level `SmmuV2` class.
+Global interrupts are unmasked at the end of `SmmuV2::init` (for an instance
+which is off at boot, by its first `reinit_after_power_on`), and again by each
+`reinit_after_power_on` for any line not marked `masked_by_fault`.  They are
+handled per line by the top level `SmmuV2` object.  The handler masks its line:
+if `irq_live` is false it leaves `masked_by_fault` clear so the next
+`reinit_after_power_on` unmasks it; otherwise it sets `masked_by_fault` (even
+when `GFSR` reads 0) and nothing unmasks that line again.
+
+No interrupt line is unmasked while the hardware is not in use (see
+[Power](#power)).  Where this section says a line is unmasked, it is then only
+recorded as wanted, and unmasked by `reinit_after_power_on`.
 
 When a BTI is created, it needs to associate its instance with the specific
 interrupt, and unmask the interrupt so that it can fire.  When it is time for
@@ -871,13 +919,15 @@ SMMU's `irq_lock`, the BTI's lock must be acquired first.  Currently, this only
 needs to happen while:
 
 1) Associating a new BTI with its context bank interrupt, and enabling it.
-2) Re-enabling the interrupt: when a BTI is released from its fault state
-   (without holding the SMMU's main `lock`; a release of a BTI which is not in
-   its fault state leaves the interrupt, and any fault the bank has recorded,
-   alone: the fault worker is yet to hear of that fault, and acts on it), and
-   after an interrupt for which the context bank had recorded no fault.
-3) Resetting `consecutive_no_fault` in `deliver_context_fault` when a real
-   fault is observed on the context bank.
+2) Re-enabling the interrupt: when a BTI is released from its fault state (a
+   release of one which is not in it leaves the interrupt, and any fault the
+   bank has recorded, alone: the fault worker is yet to hear of that fault, and
+   acts on it), after an interrupt for which the context bank had recorded no
+   fault (including under the SMMU's main `lock` when reached from
+   `prepare_power_off`'s `drain_context_faults`), and from the console's `lock`
+   command (for passthru BTIs, also under the SMMU's main `lock`).
+3) Updating `consecutive_no_fault` in `deliver_context_fault` or
+   `power_take_context_fault` when a real fault is observed on the context bank.
 
 (Removing the association during shutdown is done under the SMMU's main lock and
 the `irq_lock`, without the BTI's lock.)
@@ -901,13 +951,14 @@ A BTI's `pmt_lock` is used:
 
 #### PMT Locks
 
-The `SmmuV2Pmt` object currently does not have any lock members.  Instead, all
-`SmmuV2Pmt` hold a reference to their owning `SmmuV2Bti` object which is valid
-for the entire life of the `SmmuV2Pmt` object, released only when the
-`SmmuV2Pmt` is finally destroyed.  `SmmuV2Pmt` state is protected using their
-owning `SmmuV2Bti`'s `pmt_lock`: a method which touches that state takes the
-`LockToken` of the owner's `pmt_lock` as an argument, so it cannot be called
-without the lock held.
+The `SmmuV2Pmt` object currently does not have any lock of its own.  (Its
+`pmt_lock` member takes no space and locks nothing: it gives the type the lock
+class of its owner's `pmt_lock`.)  Instead, all `SmmuV2Pmt` hold a reference to
+their owning `SmmuV2Bti` object which is valid for the entire life of the
+`SmmuV2Pmt` object, released only when the `SmmuV2Pmt` is finally destroyed.
+`SmmuV2Pmt` state is protected using their owning `SmmuV2Bti`'s `pmt_lock`: a
+method which touches that state takes the `LockToken` of the owner's `pmt_lock`
+as an argument, so it cannot be called without the lock held.
 
 ### Resource ownership
 
@@ -919,23 +970,33 @@ themselves are not protected with individual locks at this level as doing so can
 easily lead to a very complex locking structure with a great deal of potential
 for lock ordering issues leading to deadlock.
 
-Instead, post-initialization, resource ownership is managed logically using an
-ownership pattern, but not strictly enforced with a formal unique object
-ownership structure in code.  When SMRG/CB registers are not in active use, they
-are logically owned by the SMMU instance and are protected by the SMMU's main
-lock.
+Instead, post-initialization, resource ownership is managed using an ownership
+pattern.  When SMRG/CB registers are not in active use, they are logically owned
+by the SMMU instance and are protected by the SMMU's main lock; there is then no
+`StreamMatchRegGroup` or `ContextBank` object for them, only a bit in the SMMU's
+masks of what is available.
 
 During successful BTI initialization, available SMRG and CB instances are
 identified, a BTI object is constructed, and ownership of the SMRG/CB registers
 is transferred to the newly created BTI object.  While the BTI exists, the
 SMRG/CB registers are owned by the BTI and protected by the BTI's main lock,
-which must be held any time that registers are to be accessed, including during
-context-bank specific IRQ handling.  At the end of the BTI's life, register
-ownership is logically transferred back to the SMMU instance making the hardware
-available for reuse by a new BTI instance in the future.
+which must be held any time that registers are to be accessed, including by the
+fault worker.  (The objects are held in members of the BTI which are guarded by
+that lock, so this much is checked when the driver is compiled.)  There are
+three exceptions, all under `power_lock` and the SMMU's main lock:
+`prepare_power_off`'s `RegShadow::fill_all` reads slots that have never been
+written yet (recording into the shadow only when the slot is still unfilled, so
+a concurrent BTI write always wins); `reinit_after_power_on` invalidates stream
+match registers and disables context banks which BTIs hold, at a time when the
+BTIs' own accesses reach only the register shadow; and the console's register
+dump reads the raw hardware registers directly.  At the end of the BTI's life,
+register ownership is logically transferred back to the SMMU instance making the
+hardware available for reuse by a new BTI instance in the future.
 
 Global fault syndrome registers are *always* owned by an SMMU instance, and are
-protected by the SMMU's `irq_lock`.
+protected by the SMMU's `irq_lock`.  (`init` and `reinit_after_power_on` clear
+them under the `power_lock` and the main lock instead, while no interrupt
+handler touches a register.)
 
 ### Initial Lock-down and Adopted Hardware
 
@@ -953,17 +1014,24 @@ configured state.  In other words, some of the SMMU configuration present when
 the HLOS takes over is supposed to be simply kept as is.  This is signaled to
 the HLOS via device-tree entries which provide a set of SIDs using SMR
 value/mask notation.  The device-tree property used to signal this is
-`qcom,handoff-smrs`.
+`qcom,handoff-smrs`.  The kernel driver does not read the device tree: the boot
+shim passes up to 16 of these value/mask entries in the SMMU's ZBI item
+(`handoff_smrs`, `handoff_smr_cnt`).
 
 Before locking everything down, the zircon driver goes looking for these
 "handoff" SID values in the current hardware configuration.  It will proceed to
 synthesize BTIs from the hardware state by:
 
-1) Finding all SMRGs which intersect any of the handed-off SIDs.
+1) Finding all valid SMRGs which intersect any of the handed-off SIDs.
 2) Grouping all of the SMRGs together which share a target context bank into a
    single BTI which owns the set of SMRGs as well as the context bank.
-3) Creating an independent BTI with no context bank for any SMRGs which do not
-   have any valid context bank configured.
+3) Creating an independent BTI with no context bank for any SMRG which is not
+   configured to use a context bank at all (bypass, or fault).
+
+An SMRG which cannot be adopted (its S2CR type is reserved, its stream IDs
+overlap a group already adopted, or the context bank it names is out of range or
+cannot be adopted) is not adopted.  It is disabled, and locked down with the
+rest.
 
 The BTIs created this way are considered to be in the "Adopted" state.  Adopted
 BTIs are the only BTIs in the driver who can exist without a context bank, and
@@ -1211,18 +1279,20 @@ registers is not restored.
 
 ### The kernel debug console
 
-A small debug console is implemented by the driver in engineering builds which
-have the kernel console enabled.  It can be accessed using the `k smmuv2`
-command.  It allows developers to enumerate the discovered SMMUs and the BTIs
-which currently exist along with their state.  Additionally, it can be used to
-dump the low level register state of the SMMUs and provides physical register
-addresses so that developers can more easily directly manipulate the register
-state using `k pm` commands.  Finally, it can be used to force lockdown of
-non-adopted BTI hardware, either at the context bank level or the SMRG level.
-Revoking access at the context bank level while hardware is still attempting to
-perform accesses results in CB faults, while force-disabling the SMRs will
-result in a global fault due to a sudden inability to match a transaction's
-Stream ID.
+A small debug console is implemented by the driver in kernels which are built
+with the kernel console enabled (`LK_DEBUGLEVEL > 0`).  It can be accessed using
+the `k smmuv2` command.  It allows developers to enumerate the discovered SMMUs
+and the BTIs which currently exist along with their state.  Additionally, it can
+be used to dump the low level register state of the SMMUs and provides physical
+register addresses so that developers can more easily directly manipulate the
+register state using `k pm` commands.  Finally, it can be used to force lockdown
+of non-adopted BTI hardware, either at the context bank level (`lock`) or the
+SMRG level (`isids`).  For a BTI of an SMMU in enforced mode, `lock` does not
+change the context bank: it removes the mappings of all of the BTI's pinned
+memory instead.  Revoking access at the context bank level while hardware is
+still attempting to perform accesses results in CB faults, while force-disabling
+the SMRs will result in a global fault due to a sudden inability to match a
+transaction's Stream ID.
 
 Extreme care should be taken when using the console to perform any modification
 to SMMU state using the console.  Do not be surprised if attempts to modify a
@@ -1305,9 +1375,26 @@ are three main behaviors which can be implemented.
   happens from here will depend on the initiator and how it responds to an
   ABORT.
 
-Currently, the default behavior of the SMMU driver is to implement no-ABORT
-RAZ/WI behavior.  This may not always be the appropriate behavior for some
-hardware and systems.
+Currently, the default behavior of the SMMUv2 driver for a fault in a context
+bank which the driver set up (a handoff stream's bank keeps whatever the
+bootloader configured) is to implement no-ABORT RAZ/WI behavior
+(`SCTLR.CFRE = 0`), while transactions from streams which no BTI owns raise
+global faults terminated with an ABORT (`sCR0.USFCFG = 1, GFRE = 1,
+GCFGFRE = 1`) and the SMMUv3 driver sets `CD.A = 1` (Bus ABORT, which SMMUv3
+hardware with `IDR0.TERM_MODEL == 1` requires because `CD.A == 0` is rejected
+with `C_BAD_CD`).
+
+Keeping `SCTLR.CFRE = 0` on SMMUv2 is motivated by SoCs where EL3 firmware or
+interconnect error-handling treats a Context Bank AXI `SLVERR` response
+(`SCTLR.CFRE = 1`) on an application TBU as a fatal interconnect error and
+triggers an immediate hardware cold reset before any non-secure SMMU or client
+DMA interrupt can run, whereas `SCTLR.CFRE = 0` lets the context fault interrupt
+fire cleanly and lets Zircon quarantine only the faulting BTI (see
+https://fxbug.dev/590124345).  Note the contrast with global faults: the driver
+still sets `sCR0.GFRE = 1` (ABORT) for global faults (unowned streams,
+power-cycling windows, and console `isids`), so global faults do still terminate
+with a bus abort.  On hardware and systems whose interconnect delivers `SLVERR`
+non-fatally to the DMA initiator, RAZ/WI may not always be the preferred policy.
 
 Consider a block device driver which is attempting to load code via DMA into
 system memory.  If the target buffer has not been properly pinned, a fault might
@@ -1339,15 +1426,21 @@ locks up the MMIO interface which (in turn) locks up an AP attempting to access
 the hardware's registers.
 
 So generally speaking, there are a few different policies which could be
-implemented, but which policy *should* be implemented is not something for which
-there is always an obvious default.  Control of this policy should be given to
-user-mode drivers, likely via a set/get property topic which is specific to SMMU
-BITs and would return `NOT_SUPPORTED` for anything else.  This would give the
-platform bus level of the driver-stack the ability to configure the proper
-behavior for the system on a per-BTI basis before handing the BTIs out to the
-driver-user.
+implemented, and no single fixed policy fits every SoC and DMA initiator:
 
-This would be an SMMU specific extension to BTIs.
++ **Per-controller configuration:** For SoCs whose interconnect and firmware
+  handle context-fault bus aborts non-fatally and prefer parity with SMMUv3's
+  `CD.A = 1`, `SCTLR.CFRE` could be selected per SMMUv2 controller by a new bit
+  in the `params` field of `zbi_dcfg_arm_smmu_v2_driver_t` (kernels which do not
+  know a set bit refuse the instance) or by a kernel boot option, defaulting to
+  `CFRE = 0` on controllers whose firmware cold-resets on TBU `SLVERR` (see
+  https://fxbug.dev/590124345).
++ **Per-BTI configuration:** Control of this policy could also be given to
+  user-mode drivers, likely via a set/get property topic which is specific to
+  SMMU BTIs and would return `NOT_SUPPORTED` for anything else.  This would
+  give the platform bus level of the driver stack the ability to configure the
+  proper behavior for each device on a per-BTI basis before handing the BTIs
+  out to client drivers.
 
 ### Drivers should be able to add additional SMRGs to a BTI.
 
@@ -1375,7 +1468,12 @@ security state, and stream ID.  These are things like the memory attributes and
 cache properties of the transaction.  The SMMU can override these properties
 when desired, or it can simply leave them as-is.
 
-Right now, the default behavior is to leave the properties as-is.  Someday,
+Right now, the default behavior is to leave the properties as-is, with two
+exceptions for the streams of BTIs the driver sets up (handoff streams keep the
+bootloader's settings): every transaction is treated as unprivileged, and a
+transaction which is translated (enforced mode) takes its memory type,
+shareability, and allocation hints from the translation table (see [The register
+shadow](#the-register-shadow)).  Someday,
 however, it may be important for a system to be able to override these
 properties, for any of a number of reasons.  Adding another property to BTIs is
 likely to be the proper way to do this, however the precise shape of this API
