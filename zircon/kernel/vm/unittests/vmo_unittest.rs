@@ -3257,7 +3257,7 @@ mod vmo_rs {
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory_in_range(0, PAGE_SIZE));
 
         // Re-supply pages.
-        let mut pages = unwrap_ok!(supply_pager_vmo_pages::<2>(&vmo, 0, 2));
+        let mut pages = unwrap_ok!(supply_pager_vmo_pages::<2>(&vmo, 0));
 
         // Hint that second page is always needed.
         assert_ok!(vmo.hint_range(PAGE_SIZE, PAGE_SIZE, EvictionHint::AlwaysNeed));
@@ -3411,7 +3411,7 @@ mod vmo_rs {
         );
 
         // Re supply the second page, in case it was evicted.
-        let [second_page] = unwrap_ok!(supply_pager_vmo_pages(&vmo, 1, 1));
+        let [second_page] = unwrap_ok!(supply_pager_vmo_pages(&vmo, 1));
         pages[1] = second_page;
 
         // SAFETY: `pages[1]` is attached to `vmo`.

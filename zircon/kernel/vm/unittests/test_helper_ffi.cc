@@ -6,58 +6,65 @@
 
 #include "test_helper_ffi.h"
 
+#include <assert.h>
+#include <debug.h>
+#include <stdint.h>
+#include <sys/types.h>
 #include <zircon/types.h>
 
+#include <fbl/alloc_checker.h>
+#include <fbl/ref_ptr.h>
+#include <kernel/event.h>
 #include <kernel/ffi.h>
+#include <vm/page.h>
+#include <vm/page_source.h>
 
-#include "test_helper.h"
+namespace {
+
+// Stubbed page provider that is intended to be allowed to create a vmo that believes it is backed
+// by a user pager, but is incapable of actually providing pages.
+class StubPageProvider : public PageProvider {
+ public:
+  StubPageProvider(bool trap_dirty, bool ignore_requests)
+      : trap_dirty_(trap_dirty), ignore_requests_(ignore_requests) {}
+  ~StubPageProvider() override = default;
+
+ private:
+  PageSourceProperties properties() const override {
+    return PageSourceProperties{
+        .is_user_pager = true,
+        .supports_request_type = {true, trap_dirty_, false},
+    };
+  }
+  void SendAsyncRequest(PageRequest* request) override { ASSERT(ignore_requests_); }
+  void ClearAsyncRequest(PageRequest* request) override { ASSERT(ignore_requests_); }
+  void SwapAsyncRequest(PageRequest* old, PageRequest* new_req) override {
+    ASSERT(ignore_requests_);
+  }
+  bool DebugIsPageOk(vm_page_t* page, uint64_t offset) override { return true; }
+  void OnDetach() override {}
+  void OnClose() override {}
+  zx_status_t WaitOnEvent(Event* event, bool suspendable) override { panic("Not implemented\n"); }
+  void Dump(uint depth, uint32_t max_items) override {}
+
+  const bool trap_dirty_ = false;
+  const bool ignore_requests_ = false;
+};
+
+}  // namespace
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 extern "C" {
 
-FFI_ALWAYS_INLINE zx_status_t cpp_make_committed_pager_vmo(size_t num_pages, bool trap_dirty,
-                                                           bool resizable, vm_page_t** out_pages,
-                                                           VmObjectPaged** out_vmo) {
-  fbl::RefPtr<VmObjectPaged> vmo;
-  zx_status_t status =
-      vm_unittest::make_committed_pager_vmo(num_pages, trap_dirty, resizable, out_pages, &vmo);
-  *out_vmo = fbl::ExportToRawPtr(&vmo);
-  return status;
+FFI_ALWAYS_INLINE PageProvider* cpp_create_stub_page_provider(bool trap_dirty,
+                                                              bool ignore_requests) {
+  fbl::AllocChecker ac;
+  fbl::RefPtr<PageProvider> pager =
+      fbl::MakeRefCountedChecked<StubPageProvider>(&ac, trap_dirty, ignore_requests);
+  if (!ac.check()) {
+    return nullptr;
+  }
+  return fbl::ExportToRawPtr(&pager);
 }
-
-FFI_ALWAYS_INLINE zx_status_t cpp_make_partially_committed_pager_vmo(
-    size_t num_pages, size_t committed_pages, bool trap_dirty, bool resizable, bool ignore_requests,
-    vm_page_t** out_pages, VmObjectPaged** out_vmo) {
-  fbl::RefPtr<VmObjectPaged> vmo;
-  zx_status_t status = vm_unittest::make_partially_committed_pager_vmo(
-      num_pages, committed_pages, trap_dirty, resizable, ignore_requests, out_pages, &vmo);
-  *out_vmo = fbl::ExportToRawPtr(&vmo);
-  return status;
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_supply_pager_vmo_pages(VmObjectPaged* vmo, uint64_t page_offset,
-                                                         uint64_t num_pages,
-                                                         vm_page_t** out_pages) {
-  return vm_unittest::supply_pager_vmo_pages(vmo, page_offset, num_pages, out_pages);
-}
-
-FFI_ALWAYS_INLINE bool cpp_verify_continuous_attribution_bytes(VmObject* vmo,
-                                                               uint64_t expected_bytes) {
-  return vm_unittest::verify_continuous_attribution_bytes(*vmo, expected_bytes);
-}
-
-FFI_ALWAYS_INLINE void cpp_change_vmo_high_priority_count(VmObjectPaged* vmo, int64_t delta) {
-  vm_unittest::change_vmo_high_priority_count(*vmo, delta);
-}
-
-FFI_ALWAYS_INLINE void cpp_fill_region(uintptr_t seed, void* ptr, size_t len) {
-  vm_unittest::fill_region(seed, ptr, len);
-}
-
-FFI_ALWAYS_INLINE bool cpp_test_region(uintptr_t seed, void* ptr, size_t len) {
-  return vm_unittest::test_region(seed, ptr, len);
-}
-
-FFI_ALWAYS_INLINE uint32_t cpp_test_rand(uint32_t seed) { return vm_unittest::test_rand(seed); }
 
 }  // extern "C"

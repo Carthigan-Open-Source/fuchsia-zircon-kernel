@@ -1228,49 +1228,6 @@ kernel_rust_mod("vm-rs") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-kernel_bindgen_crate("test-helper-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "unittests/test_helper_ffi.h" ]
-  non_rust_deps = [ ":vm" ]
-  output_name = "test_helper_bindings.rs"
-  cpp = true
-
-  edition = "2024"
-  notice_year = 2026
-  function_allowlist = [
-    "cpp_change_vmo_high_priority_count",
-    "cpp_fill_region",
-    "cpp_make_committed_pager_vmo",
-    "cpp_make_partially_committed_pager_vmo",
-    "cpp_supply_pager_vmo_pages",
-    "cpp_test_rand",
-    "cpp_test_region",
-    "cpp_verify_continuous_attribution_bytes",
-  ]
-  type_blocklist = [
-    "VmObject",
-    "VmObjectPaged",
-    "vm_page_t",
-    "zx_status_t",
-  ]
-
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-
-  raw_lines = [
-    "#![no_std]",
-    "use page_bindings::vm_page_t;",
-    "use vm_object_bindings::VmObject;",
-    "use vm_object_paged_bindings::VmObjectPaged;",
-    "use zx_types::zx_status_t;",
-  ]
-  deps = [
-    ":page-bindings",
-    ":vm-object-bindings",
-    ":vm-object-paged-bindings",
-    "//sdk/rust/zx-types",
-  ]
-}
-
 kernel_rust_mod("vm-rs-unittests") {
   output_name = "vm_unittests"
   testonly = true
@@ -1286,7 +1243,6 @@ kernel_rust_mod("vm-rs-unittests") {
     "unittests/vmpl_unittest.rs",
   ]
   deps = [
-    ":test-helper-bindings",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/kalloc",
@@ -1298,22 +1254,15 @@ kernel_rust_mod("vm-rs-unittests") {
     "//zircon/kernel/lib/page:page-rs",
     "//zircon/system/ulib/fbl/rust:fbl",
   ]
-  test_deps = [
-    ":test-helper-bindings",
-    "//zircon/kernel/lib/unittest:unittest-rs",
-  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
 source_set("tests") {
   testonly = true
-  sources = [
-    "unittests/test_helper.cc",
-    "unittests/test_helper_ffi.cc",
-  ]
+  sources = [ "unittests/test_helper_ffi.cc" ]
   deps = [
+    ":vm",
     ":vm-rs-unittests",
-    "//zircon/kernel/lib/page",
-    "//zircon/kernel/lib/unittest",
   ]
 }
 

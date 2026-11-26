@@ -1,4 +1,4 @@
-// Copyright 2026 The Fuchsia Authors
+// Copyright 2020 The Fuchsia Authors
 //
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file or at
@@ -10,10 +10,13 @@ use crate::vm::arch_vm_aspace::{
 };
 use crate::vm::attribution::{AttributionCounts, FractionalBytes};
 use crate::vm::page::VmPagePtr;
+use crate::vm::page_source::{PageProvider, PageSource};
 use crate::vm::pmm;
+use crate::vm::scanner::AutoVmScannerDisable;
 use crate::vm::vm_aspace::VmAspace;
-use crate::vm::vm_object::VmObject;
+use crate::vm::vm_object::{ChildType, SupplyOptions, VmObject, VmObjectInterface};
 use crate::vm::vm_object_paged::VmObjectPaged;
+use crate::vm::vm_page_list::VmPageSpliceList;
 use core::convert::Infallible;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
@@ -21,55 +24,107 @@ use core::num::NonZeroI64;
 use core::ptr;
 use fbl::RefPtr;
 use kprint::kprintln;
+use pin_init::stack_pin_init;
 use rand::TryRng;
 use rand::rand_core::utils;
-use test_helper_bindings as bindings;
 use zx_status::Status;
 
+// TODO(https://fxbug.dev/549878149): Remove this temporary FFI shim once `PageProvider` is ported
+// to Rust.
+// SAFETY: Matches the `extern "C"` declaration in `test_helper_ffi.h`; `PageProvider` is a
+// `#[repr(C)]` opaque facade for the C++ `PageProvider` base class.
+unsafe extern "C" {
+    /// Allocates a C++ `StubPageProvider` and exports ownership of one adopted reference.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that the kernel heap has been initialized, the calling CPU has an
+    /// initialized current `Thread`, `TheHeapLock` is not held on the current thread, and the
+    /// current thread is in a context where blocking and heap allocation are permitted (i.e.,
+    /// [`crate::arch_rs::blocking_disallowed`] is `false` and
+    /// [`crate::kernel::thread::current_memory_allocation_state_is_enabled`] is `true`).
+    ///
+    /// On return, the pointer is either null on allocation failure, or a non-null, aligned pointer
+    /// to a live C++-heap-allocated `PageProvider` whose `fbl::RefCounted` base has been adopted
+    /// with a reference count of 1 transferred to the caller and that is deallocatable via
+    /// `<PageProvider as Recyclable>::recycle`.
+    fn cpp_create_stub_page_provider(trap_dirty: bool, ignore_requests: bool) -> *mut PageProvider;
+}
+
+/// Read-write MMU permission flags for kernel mappings.
 pub const ARCH_RW_FLAGS: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+
+/// Read-write MMU permission flags for user mappings.
 pub const ARCH_RW_USER_FLAGS: ArchMmuFlags = ARCH_RW_FLAGS | ARCH_MMU_FLAG_PERM_USER;
 
-/// Creates a committed pager-backed VMO with `N` pages, returning `(vmo, initialized_pages_array)`.
-pub fn make_committed_pager_vmo<const N: usize>(
+/// Creates a pager-backed VMO with size equal to `num_pages` pages, and commits `C` of its pages.
+///
+/// `trap_dirty` controls whether modifications to pages must be trapped in order to generate DIRTY
+/// page requests. `resizable` controls whether the created VMO is resizable. Returns the VMO along
+/// with pointers to the committed pages so that tests can examine their state. Allows tests to
+/// work with pager-backed VMOs without blocking on page faults. The `ignore_requests` flag can be
+/// set if attempts at sending page faults should be ignored, or result in a panic.
+///
+/// # Safety-usable invariant
+///
+/// On `Ok((vmo, pages))`, each `pages[i]` is a valid `VmPagePtr` that was supplied to and owned by
+/// `vmo` (and assigned to the PMM's `PageQueues`) at page offset `i` prior to returning. The
+/// returned pages are not pinned and any internal [`AutoVmScannerDisable`] guard is dropped before
+/// this function returns, so callers relying on continued attachment or ownership (for example,
+/// when calling `unsafe` `PageQueues` methods) must independently prevent eviction, decommit,
+/// replacement, or destruction of `vmo` (e.g., by holding their own [`AutoVmScannerDisable`]).
+pub fn make_partially_committed_pager_vmo<const C: usize>(
+    num_pages: usize,
     trap_dirty: bool,
     resizable: bool,
-) -> Result<(RefPtr<VmObjectPaged>, [VmPagePtr; N]), Status> {
-    let mut raw_vmo = core::ptr::null_mut();
-    let mut page_ptrs = [core::ptr::null_mut(); N];
+    ignore_requests: bool,
+) -> Result<(RefPtr<VmObjectPaged>, [VmPagePtr; C]), Status> {
+    // Create a pager backed VMO and jump through some hoops to pre-fill pages for it so we do not
+    // actually take any page faults.
+    assert!(!crate::arch_rs::blocking_disallowed());
+    assert!(crate::kernel::thread::current_memory_allocation_state_is_enabled());
+    // SAFETY: `test_helper` is only invoked from the post-boot kernel unittest harness, where the
+    // calling CPU has an initialized current `Thread` and the kernel heap has been initialized
+    // (matching the ambient post-boot kernel conventions relied on by `PageSource::create` and
+    // `VmObjectPaged::create_external` below). `TheHeapLock` is inaccessible outside
+    // `crate::heap`, so it is not held on the current thread. The `assert!` checks above verify
+    // that blocking and memory allocation are permitted on the current thread.
+    let raw_pager = unsafe { cpp_create_stub_page_provider(trap_dirty, ignore_requests) };
+    // SAFETY: By `cpp_create_stub_page_provider`'s postcondition, `raw_pager` is either null or a
+    // non-null, aligned pointer to a live `PageProvider` with an already-adopted reference count
+    // of 1 transferred to this caller and deallocatable via
+    // `<PageProvider as Recyclable>::recycle`, satisfying `RefPtr::try_from_raw`.
+    let pager = unsafe { RefPtr::try_from_raw(raw_pager) }.ok_or(Status::NO_MEMORY)?;
 
-    // SAFETY: page_ptrs.as_mut_ptr() is valid for writing N pointers, and raw_vmo is a
-    // valid out-pointer.
-    let status = unsafe {
-        bindings::cpp_make_committed_pager_vmo(
-            page_ptrs.len(),
-            trap_dirty,
-            resizable,
-            page_ptrs.as_mut_ptr(),
-            &mut raw_vmo,
-        )
+    let src = PageSource::create(pager)?;
+
+    let size = num_pages.checked_mul(page::SIZE).ok_or(Status::OUT_OF_RANGE)? as u64;
+    let options = if resizable { VmObjectPaged::RESIZABLE } else { 0 };
+    let vmo = VmObjectPaged::create_external(src, options, size)?;
+
+    let pages = if C > 0 {
+        supply_pager_vmo_pages(&vmo, 0)?
+    } else {
+        core::array::from_fn(|_| unreachable!())
     };
-    Status::ok(status)?;
-
-    // SAFETY: When cpp_make_committed_pager_vmo returns ZX_OK, raw_vmo is a valid exported
-    // VmObjectPaged pointer.
-    let vmo = unsafe { VmObjectPaged::from_raw(raw_vmo) };
-    // Based on cpp_make_committed_pager_vmo returning ZX_OK, raw_vmo is guaranteed to be non-null
-    // and valid.
-    let vmo = vmo.unwrap();
-
-    let pages = page_ptrs.map(|ptr| {
-        // SAFETY: When cpp_make_committed_pager_vmo returns ZX_OK, ptr is a valid pointer to a
-        //kernel page.
-        let ptr = unsafe { VmPagePtr::from_ffi(ptr) };
-        // Based on cpp_make_committed_pager_vmo returning ZX_OK, all page pointers are guaranteed
-        // to be non-null and available.
-        ptr.unwrap()
-    });
 
     Ok((vmo, pages))
 }
 
-/// Same as make_committed_pager_vmo but does not commit any pages in the VMO.
+/// Convenience wrapper for [`make_partially_committed_pager_vmo`] that commits all pages.
+///
+/// # Safety-usable invariant
+///
+/// Inherits the `# Safety-usable invariant` of [`make_partially_committed_pager_vmo`] for all `N`
+/// returned pages.
+pub fn make_committed_pager_vmo<const N: usize>(
+    trap_dirty: bool,
+    resizable: bool,
+) -> Result<(RefPtr<VmObjectPaged>, [VmPagePtr; N]), Status> {
+    make_partially_committed_pager_vmo(N, trap_dirty, resizable, false)
+}
+
+/// Same as [`make_committed_pager_vmo`] but does not commit any pages in the VMO.
 pub fn make_uncommitted_pager_vmo(
     num_pages: usize,
     trap_dirty: bool,
@@ -79,69 +134,58 @@ pub fn make_uncommitted_pager_vmo(
     Ok(vmo)
 }
 
-/// Creates a partially committed pager-backed VMO with `num_pages` virtual
-/// pages and `C` committed pages.
-pub fn make_partially_committed_pager_vmo<const C: usize>(
-    num_pages: usize,
-    trap_dirty: bool,
-    resizable: bool,
-    ignore_requests: bool,
-) -> Result<(RefPtr<VmObjectPaged>, [VmPagePtr; C]), Status> {
-    assert!(C <= num_pages, "committed_pages ({C}) cannot exceed num_pages ({num_pages})");
-    let mut raw_vmo = core::ptr::null_mut();
-    let mut page_ptrs = [core::ptr::null_mut(); C];
-
-    // SAFETY: The page pointer array and output VMO reference are valid for
-    // their respective writes.
-    let status = unsafe {
-        bindings::cpp_make_partially_committed_pager_vmo(
-            num_pages,
-            C,
-            trap_dirty,
-            resizable,
-            ignore_requests,
-            page_ptrs.as_mut_ptr(),
-            &mut raw_vmo,
-        )
-    };
-    Status::ok(status)?;
-
-    // SAFETY: When cpp_make_partially_committed_pager_vmo returns ZX_OK, raw_vmo is a valid
-    // exported VmObjectPaged pointer.
-    let vmo = unsafe { VmObjectPaged::from_raw(raw_vmo) }.expect("vmo pointer is non-null");
-    let pages = page_ptrs.map(|ptr| {
-        // SAFETY: When cpp_make_partially_committed_pager_vmo returns ZX_OK, ptr is a valid
-        // pointer to a page.
-        unsafe { VmPagePtr::from_ffi(ptr) }.expect("page pointer is non-null")
-    });
-
-    Ok((vmo, pages))
-}
-
-/// Re-supplies `num_pages` to `vmo` starting at `page_offset`, returning the updated pages array.
+/// Supplies pages to empty slots in `vmo` across `[page_offset, page_offset + N)` and returns
+/// pointers to the pages attached at each offset.
+///
+/// Because this uses [`SupplyOptions::PagerSupply`], already-populated slots are preserved and
+/// their existing attached page is returned.
+///
+/// # Safety-usable invariant
+///
+/// On `Ok(pages)`, each `pages[i]` is a valid `VmPagePtr` that was attached to and owned by `vmo`
+/// (either newly supplied or already present in that slot) and assigned to the PMM's `PageQueues`
+/// at page offset `page_offset + i` when queried. The returned pages are not pinned and the
+/// internal [`AutoVmScannerDisable`] guard is dropped before returning, so callers relying on
+/// continued attachment or ownership (for example, when calling `unsafe` `PageQueues` methods)
+/// must independently prevent eviction, decommit, replacement, or destruction of `vmo` (e.g., by
+/// holding their own [`AutoVmScannerDisable`]).
 pub fn supply_pager_vmo_pages<const N: usize>(
     vmo: &VmObjectPaged,
     page_offset: u64,
-    num_pages: u64,
 ) -> Result<[VmPagePtr; N], Status> {
-    let mut pages = [core::ptr::null_mut(); N];
-    // SAFETY: `vmo.as_raw()` is a valid pointer to a live `VmObjectPaged`. `pages.as_mut_ptr()`
-    // points to a stack array of length `N`.
-    let status = unsafe {
-        bindings::cpp_supply_pager_vmo_pages(
-            vmo.as_raw(),
-            page_offset,
-            num_pages,
-            pages.as_mut_ptr(),
-        )
-    };
-    Status::ok(status)?;
-    let pages = pages.map(|page| {
-        // SAFETY: When `cpp_supply_pager_vmo_pages` returns ZX_OK, `page` is guaranteed
-        // to be a valid pointer to a page.
-        unsafe { VmPagePtr::from_ffi(page) }.expect("page pointer is non-null")
-    });
-    Ok(pages)
+    // Disable the scanner so we can safely submit our aux vmo and query pages without eviction
+    // happening.
+    let _scanner_disable = AutoVmScannerDisable::new();
+
+    let len = (N as u64).checked_mul(page::SIZE as u64).ok_or(Status::OUT_OF_RANGE)?;
+    let offset = page_offset.checked_mul(page::SIZE as u64).ok_or(Status::OUT_OF_RANGE)?;
+    offset.checked_add(len).ok_or(Status::OUT_OF_RANGE)?;
+
+    let aux_vmo = VmObjectPaged::create(0, 0, len)?;
+
+    aux_vmo.commit_range(0, len)?;
+
+    stack_pin_init!(let splice_list = VmPageSpliceList::new());
+    aux_vmo.take_pages(0, len, splice_list.as_mut())?;
+
+    vmo.supply_pages(offset, len, splice_list.as_mut(), SupplyOptions::PagerSupply)?;
+
+    let mut pages = [const { MaybeUninit::<VmPagePtr>::uninit() }; N];
+    for (i, slot) in pages.iter_mut().enumerate() {
+        let cur_offset = page_offset
+            .checked_add(i as u64)
+            .and_then(|p| p.checked_mul(page::SIZE as u64))
+            .ok_or(Status::OUT_OF_RANGE)?;
+        // SAFETY: `pf_flags` is `0` (no `fault::flag::FAULT_MASK` bits are set), so
+        // `VmObjectInterface::get_page` permits `page_request` to be `None`.
+        let (page, _paddr) = unsafe { vmo.get_page(cur_offset, 0, None) }?;
+        slot.write(page);
+    }
+
+    // SAFETY: Every element of `pages` in `0..N` was initialized via `MaybeUninit::write` in the
+    // loop above (any early `?` return exited before reaching this point), and `VmPagePtr` has no
+    // drop glue.
+    Ok(pages.map(|slot| unsafe { slot.assume_init() }))
 }
 
 /// Helper function used by `vm_mapping_page_fault_optimisation_test`.
@@ -184,14 +228,33 @@ pub unsafe fn verify_mapped_page_range(
     run()
 }
 
-/// Verifies that `vmo` has `expected_bytes` tracked by continuous attribution.
+/// Verifies that `vmo` has `expected_bytes` tracked by the continuous attribution system.
+///
+/// This test helper must only be called on paged, non-slice VMOs.
 pub fn verify_continuous_attribution_bytes(vmo: &VmObject, expected_bytes: u64) -> bool {
-    // SAFETY: `vmo.as_raw()` points to a live `VmObjectPaged`.
-    unsafe { bindings::cpp_verify_continuous_attribution_bytes(vmo.as_raw(), expected_bytes) }
+    let run = unittest::subtest!(|| {
+        let paged = unittest::unwrap_some!(
+            vmo.as_paged(),
+            "only paged VMOs have a continuously tracked populated bytes count"
+        );
+        unittest::expect_ne!(
+            ChildType::kSlice,
+            paged.child_type(),
+            "slice VMOs do not have a continuously tracked populated bytes count"
+        );
+
+        if cfg!(feature = "experimental_continuous_per_vmo_attribution_enabled") {
+            let cow_pages = unittest::unwrap_some!(paged.debug_get_cow_pages());
+            let tracked_slots = cow_pages.debug_get_populated_slots_count() as u64;
+            let tracked_bytes = (page::SIZE as u64) * tracked_slots;
+            unittest::expect_eq!(expected_bytes, tracked_bytes);
+        }
+    });
+    run()
 }
 
-/// Helper function that produces a filled out AttributionCounts for testing simple VMOs that just
-/// have private and no shared content.
+/// Helper function that produces a filled out [`AttributionCounts`] for testing simple VMOs that
+/// just have private and no shared content.
 pub fn make_private_attribution_counts(uncompressed: u64, compressed: u64) -> AttributionCounts {
     AttributionCounts {
         uncompressed_bytes: uncompressed as usize,
@@ -204,37 +267,81 @@ pub fn make_private_attribution_counts(uncompressed: u64, compressed: u64) -> At
 }
 
 /// Changes `vmo`'s high priority count by `delta`, taking care of the prepare and locking steps
-/// required by the C++ `PriorityChanger`.
+/// required by [`PriorityChanger`](crate::vm::vm_cow_pages::PriorityChanger).
 ///
 /// The count may never go negative, so callers must only subtract what they have already added,
-/// and must remove any additions before `vmo` is destroyed. Violating either trips a kernel
-/// `DEBUG_ASSERT`.
+/// and must remove any additions before `vmo` is destroyed.
 pub fn change_vmo_high_priority_count(vmo: &VmObjectPaged, delta: NonZeroI64) {
-    // SAFETY: `vmo.as_raw()` points to a live `VmObjectPaged`.
-    unsafe { bindings::cpp_change_vmo_high_priority_count(vmo.as_raw(), delta.get()) }
+    stack_pin_init!(let pc = vmo.make_priority_changer(delta.get()));
+    if delta.get() > 0 {
+        pc.as_mut().prepare_may_not_already_be_high_priority();
+    }
+    ksync::lock!(let guard = ksync::aliased_lock(vmo.lock_ref(), pc.lock()));
+    let (_, cow_token) = guard.tokens();
+    pc.change_high_priority_count_locked(cow_token);
 }
 
-/// fill a region of memory with a pattern based on the address of the region
-pub fn fill_region(seed: usize, buf: &mut [MaybeUninit<u8>]) -> &mut [u8] {
-    let ptr: *mut MaybeUninit<u8> = buf.as_mut_ptr();
-    let ptr: *mut c_void = ptr.cast();
+/// Simple linear congruential generator used by VM unit tests.
+const fn test_rand(seed: u32) -> u32 {
+    seed.wrapping_mul(1664525).wrapping_add(1013904223)
+}
 
-    // SAFETY: `ptr` points to `buf.len()` bytes of valid memory allocated for writing.
-    unsafe { bindings::cpp_fill_region(seed, ptr, buf.len()) };
-    // SAFETY: `cpp_fill_region` initializes all `buf.len()` bytes of `buf`.
+/// Fills a region of memory with a pattern based on the address of the region.
+pub fn fill_region(seed: usize, buf: &mut [MaybeUninit<u8>]) -> &mut [u8] {
+    let mut val = seed as u32;
+    val ^= (seed >> 32) as u32;
+    let (chunks, remainder) = buf.as_chunks_mut::<4>();
+    for chunk in chunks {
+        chunk.write_copy_of_slice(&val.to_ne_bytes());
+        val = test_rand(val);
+    }
+    remainder.write_copy_of_slice(&val.to_ne_bytes()[..remainder.len()]);
+
+    // SAFETY: `buf.as_chunks_mut::<4>()` partitions the entire `buf` slice into `chunks` (each of
+    // length 4) and `remainder` (with `remainder.len() < 4`). Every chunk is initialized via
+    // `write_copy_of_slice(&val.to_ne_bytes())` and `remainder` is initialized via
+    // `write_copy_of_slice(&val.to_ne_bytes()[..remainder.len()])`, so every `MaybeUninit<u8>`
+    // element of `buf` is initialized.
     unsafe { buf.assume_init_mut() }
 }
 
-/// test a region of memory against a known pattern
+/// Tests a region of memory against a known pattern.
 pub fn test_region(seed: usize, buf: &[u8]) -> bool {
-    let ptr: *const u8 = buf.as_ptr();
-    let ptr: *mut u8 = ptr.cast_mut();
-    let ptr: *mut c_void = ptr.cast();
+    let mut val = seed as u32;
+    val ^= (seed >> 32) as u32;
+    let (chunks, remainder) = buf.as_chunks::<4>();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let actual = u32::from_ne_bytes(*chunk);
+        if actual != val {
+            kprintln!(
+                "value at {:p} ({}) is incorrect: {:#x} vs {:#x}",
+                chunk.as_ptr(),
+                i,
+                actual,
+                val
+            );
+            return false;
+        }
 
-    // SAFETY: `ptr` points to `buf.len()` bytes of valid memory.
-    unsafe { bindings::cpp_test_region(seed, ptr, buf.len()) }
+        val = test_rand(val);
+    }
+    for (j, (actual, expected)) in remainder.iter().zip(val.to_ne_bytes()).enumerate() {
+        if *actual != expected {
+            kprintln!(
+                "byte at {:p} (byte {}) is incorrect: {:#x} vs {:#x}",
+                ptr::from_ref(actual),
+                chunks.len() * 4 + j,
+                *actual,
+                expected
+            );
+            return false;
+        }
+    }
+
+    true
 }
 
+/// Fills `buf` with a pattern seeded by its address and verifies it reads back.
 pub fn fill_and_test(buf: &mut [MaybeUninit<u8>]) -> (&mut [u8], bool) {
     let seed = buf.as_ptr().addr();
     let buf = fill_region(seed, buf);
@@ -242,12 +349,10 @@ pub fn fill_and_test(buf: &mut [MaybeUninit<u8>]) -> (&mut [u8], bool) {
     (buf, result)
 }
 
-pub fn test_rand(seed: u32) -> u32 {
-    // SAFETY: `cpp_test_rand` has no preconditions.
-    unsafe { bindings::cpp_test_rand(seed) }
-}
-
-/// just like [`fill_region`], but for user memory
+/// Just like [`fill_region`], but for user memory.
+///
+/// Unlike [`fill_region`], `ptr` must be 4-byte aligned (asserted) and any trailing `len % 4`
+/// bytes are not filled.
 pub fn fill_region_user(seed: usize, ptr: UserInOutPtr<c_void>, len: usize) {
     let ptr = ptr.reinterpret::<u32>();
     assert!(ptr.as_ptr().addr().is_multiple_of(4));
@@ -260,7 +365,10 @@ pub fn fill_region_user(seed: usize, ptr: UserInOutPtr<c_void>, len: usize) {
     }
 }
 
-/// just like [`test_region`], but for user memory
+/// Just like [`test_region`], but for user memory.
+///
+/// Unlike [`test_region`], `ptr` must be 4-byte aligned (asserted) and any trailing `len % 4`
+/// bytes are not checked.
 pub fn test_region_user(seed: usize, ptr: UserInOutPtr<c_void>, len: usize) -> bool {
     let ptr = ptr.reinterpret::<u32>();
     assert!(ptr.as_ptr().addr().is_multiple_of(4));
@@ -286,7 +394,10 @@ pub fn test_region_user(seed: usize, ptr: UserInOutPtr<c_void>, len: usize) -> b
     true
 }
 
-/// just like [`fill_and_test`], but for user memory
+/// Just like [`fill_and_test`], but for user memory.
+///
+/// Unlike [`fill_and_test`], `ptr` must be 4-byte aligned (asserted) and any trailing `len % 4`
+/// bytes are neither filled nor checked.
 pub fn fill_and_test_user(ptr: UserInOutPtr<c_void>, len: usize) -> bool {
     let seed = ptr.as_ptr().addr();
 
@@ -325,12 +436,14 @@ pub fn alloc_user(
     Ok(UserInOutPtr::new(ptr::with_exposed_provenance_mut(mapping.base)))
 }
 
+/// Deterministic pseudo-random number generator implementing [`TryRng`] for VM unit tests.
 #[derive(Debug)]
 pub struct TestRand {
     state: u32,
 }
 
 impl TestRand {
+    /// Creates a new [`TestRand`] initialized with `init`.
     pub const fn new(init: u32) -> Self {
         Self { state: init }
     }
