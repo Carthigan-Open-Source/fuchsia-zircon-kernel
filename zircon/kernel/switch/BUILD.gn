@@ -538,10 +538,7 @@ compiler_config("kernel_executable.config") {
     linker_flags += [ "-defsym=$assignment" ]
   }
 
-  configs = [
-    "//build/config/zircon:static-pie-compile",
-    "//build/config/zircon:static-pie-link",
-  ]
+  configs = [ "//build/config/zircon:static-pie-link" ]
 }
 
 # Enables unit tests in both the C++ and Rust parts of the kernel.

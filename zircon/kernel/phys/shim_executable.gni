@@ -5,7 +5,6 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/images/args.gni")
-import("//build/zircon/zircon_cpu.gni")
 import("//zircon/kernel/phys/phys_executable.gni")
 import("//zircon/kernel/phys/qemu.gni")
 
@@ -65,10 +64,7 @@ template("shim_executable") {
   }
 }
 
-_phys_import = {
-  import("//zircon/kernel/arch/$zircon_cpu/phys/phys.gni")
-}
-
 set_defaults("shim_executable") {
-  configs = default_executable_configs + _phys_import.phys_zbi_configs
+  # Shims can be loaded anywhere, so they are linked at 0.
+  configs = default_executable_configs + [ "//zircon/kernel/phys:load-pic" ]
 }

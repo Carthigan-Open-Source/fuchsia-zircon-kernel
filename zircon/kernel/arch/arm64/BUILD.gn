@@ -4,6 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
+import("//build/config/compiler.gni")
 import("//build/config/compiler_config.gni")
 import("//build/cpp/library_headers.gni")
 import("//build/toolchain/toolchain_environment.gni")
@@ -31,6 +32,29 @@ if (toolchain_environment == "kernel.phys" ||
     } else {
       compiler_configs += [ "//build/config/arm64:no-outline-atomics" ]
     }
+
+    if (toolchain_environment == "kernel.phys") {
+      # These affect code generation in ways rustc considers ABI-relevant, so
+      # they must be reached from here to be applied to the Rust custom target
+      # as well as to C++.
+      compiler_configs += [ ":strict-align" ]
+      if (optimize != "none" && optimize != "coverage" &&
+          optimize != "profile" && optimize != "sanitizer") {
+        # All phys executables should be small enough for the tiny code model,
+        # but instrumented builds are not.
+        compiler_configs += [ "//build/config/zircon:tiny" ]
+      }
+    }
+  }
+
+  # With the MMU and caches disabled, misaligned accesses always fault.  Tell
+  # the compilers to emit only aligned accesses, assuming the code obeys the
+  # language's alignment rules.  The "strict-align" toolchain tag advertises
+  # this (see //zircon/kernel/phys/BUILD.gn) and can be matched to exclude
+  # assembly code that does unaligned accesses.
+  compiler_config("strict-align") {
+    cflags = [ "-mstrict-align" ]
+    rust_target_features = [ "+strict-align" ]
   }
 
   # Call the helper functions defined in outline-atomics/ for atomic

@@ -27,11 +27,6 @@ not_needed([ "arch_phys" ])  # Not used in all toolchains.
 if (current_toolchain == default_toolchain) {
   # Default toolchain (current_cpu == "") just defines the phys environment.
   foreach(cpu, standard_fuchsia_cpus) {
-    kernel_cpu = cpu
-    if (kernel_cpu == "x64") {
-      kernel_cpu = "x86"
-    }
-
     zircon_toolchain_suite("kernel.phys_$cpu") {
       cpu = cpu
       os = "fuchsia"
@@ -43,9 +38,23 @@ if (current_toolchain == default_toolchain) {
         "kernel",
         "no-floating-point",
         "standalone",
-      ]
 
-      configs = [ "//zircon/kernel/phys:phys_config" ]
+        # Linked as a position-independent executable; see below.
+        "static-pie",
+      ]
+      if (cpu == "arm64") {
+        # See //zircon/kernel/arch/arm64:strict-align, which :abi applies in
+        # this environment.
+        toolchain_tags += [ "strict-align" ]
+      }
+
+      configs = [
+        "//zircon/kernel/phys:phys_config",
+
+        # Link as a position-independent executable.  The code will apply its
+        # own fixups during initialization.
+        "//build/config/zircon:static-pie-link",
+      ]
 
       # Always enable frame pointers. This works because frame_pointers
       # is added as part of :phys_config below.
@@ -58,18 +67,6 @@ if (current_toolchain == default_toolchain) {
         # There is no possibility of fancy runtimes like ASan for phys.
         "instrumentation-runtime",
       ]
-
-      # Append the arch-specific lists.  The phys/phys.gni file in each arch
-      # subdirectory defines phys_* lists to append to the parameters.  Since
-      # this is evaluated in the default toolchain where current_cpu is not
-      # necessarily the same as the cpu we're defining for, import the right
-      # phys.gni file only into a local scope.
-      phys = {
-        import("//zircon/kernel/arch/$kernel_cpu/phys/phys.gni")
-      }
-      configs += phys.phys_configs
-      toolchain_tags += phys.phys_tags
-      exclude_variant_tags += phys.phys_exclude_variant_tags
     }
   }
 } else if (toolchain_environment == "kernel.phys") {

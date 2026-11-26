@@ -4,7 +4,6 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/zircon/zircon_cpu.gni")
 import("//zircon/kernel/phys/phys_executable.gni")
 
 # Build a standalone ZBI kernel in the phys environment.
@@ -74,10 +73,7 @@ template("zbi_executable") {
   }
 }
 
-_phys_import = {
-  import("//zircon/kernel/arch/$zircon_cpu/phys/phys.gni")
-}
-
 set_defaults("zbi_executable") {
-  configs = default_executable_configs + _phys_import.phys_zbi_configs
+  # ZBI executables can be loaded anywhere, so they are linked at 0.
+  configs = default_executable_configs + [ "//zircon/kernel/phys:load-pic" ]
 }
