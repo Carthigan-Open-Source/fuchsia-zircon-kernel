@@ -12,7 +12,6 @@ use super::mmu::{
 };
 use crate::kernel::types::PAddr;
 use crate::vm::arch_vm_aspace::{ExistingEntryAction, NonTerminalAction, TerminalAction};
-use crate::vm::page::VmPageDoublyLinkedList;
 use zx_status::Status;
 
 /// Initializes an `ArmArchVmAspace` in place with an explicit address space type.
@@ -320,23 +319,6 @@ unsafe extern "C" fn rust_arm64_aspace_context_switch(
 ) {
     // SAFETY: Caller upholds `ArmArchVmAspace::context_switch` preconditions on the current CPU.
     unsafe { ArmArchVmAspace::context_switch(from, to) };
-}
-
-/// Transfers ownership of physboot-constructed kernel page tables to the MMU subsystem.
-///
-/// # Safety
-/// `mmu_pages` must be non-null, aligned, and point to a pinned `VmPageDoublyLinkedList` of
-/// physmap-mapped boot MMU page table pages exclusively owned during single-threaded kernel
-/// handoff.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_arm64_aspace_handoff_page_tables_from_physboot(
-    mmu_pages: *mut VmPageDoublyLinkedList,
-) {
-    // SAFETY: Caller guarantees `mmu_pages` points to a valid pinned list of boot MMU pages.
-    unsafe {
-        let pinned = core::pin::Pin::new_unchecked(&mut *mmu_pages);
-        ArmArchVmAspace::handoff_page_tables_from_physboot(pinned);
-    }
 }
 
 /// Cleans/invalidates caches across kernel virtual range `[start, start + len)`.

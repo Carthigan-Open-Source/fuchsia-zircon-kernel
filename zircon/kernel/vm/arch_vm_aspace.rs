@@ -692,21 +692,11 @@ impl ArchVmAspace {
     pub unsafe fn handoff_page_tables_from_physboot(
         mmu_pages: core::pin::Pin<&mut VmPageDoublyLinkedList>,
     ) {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: Caller guarantees every page in `mmu_pages` is a valid physmap-mapped boot page
-        // table page exclusively owned during single-threaded early boot handoff before SMP
-        // bringup and before any call to `num_handoff_mmu_pages`.
+        // SAFETY: Caller guarantees every page in `mmu_pages` is a valid, physmap-mapped boot page
+        // table page exclusively owned and handed off from physboot during single-threaded early
+        // boot before SMP bringup and before kernel aspace initialization.
         unsafe {
-            crate::arch_rs::x86::handoff_page_tables_from_physboot(mmu_pages);
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        // SAFETY: `VmPageDoublyLinkedList` is binary layout compatible with C++'s
-        // `DoublyLinkedList`, so a typecast here is fine.  The called function also does not move
-        // the mmu_pages list, so the pinned invariant is maintained.
-        unsafe {
-            bindings::cpp_arch_vm_aspace_handoff_page_tables_from_physboot(
-                (mmu_pages.get_unchecked_mut() as *mut VmPageDoublyLinkedList).cast(),
-            );
+            crate::arch_rs::handoff_page_tables_from_physboot(mmu_pages);
         }
     }
 

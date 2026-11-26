@@ -415,24 +415,6 @@ const fn is_rounded(val: usize, align: usize) -> bool {
     (val & (align - 1)) == 0
 }
 
-/// # Safety
-/// Caller must own `page` or hold the address space lock protecting its MMU state union.
-#[inline(always)]
-unsafe fn get_page_num_mappings(page: VmPagePtr) -> u32 {
-    // SAFETY: Caller owns or holds the lock protecting the MMU page's `mmu.num_mappings` field.
-    unsafe { (&raw const (*page.as_ref().state_union.get()).mmu.num_mappings).read_unaligned() }
-}
-
-/// # Safety
-/// Caller must own `page` or hold the address space lock protecting its MMU state union.
-#[inline(always)]
-unsafe fn set_page_num_mappings(page: VmPagePtr, count: u32) {
-    // SAFETY: Caller owns or holds the lock protecting the MMU page's `mmu.num_mappings` field.
-    unsafe {
-        (&raw mut (*page.as_ref().state_union.get()).mmu.num_mappings).write_unaligned(count);
-    }
-}
-
 /// Calculates the parity of the given pte. Return value of true indicates it has odd parity, which
 /// is the goal.
 #[inline(always)]
@@ -1307,7 +1289,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
             // SAFETY: We just allocated `page` and own its state and `mmu.num_mappings` field.
             unsafe {
                 page.set_state(VmPageState(vm_page_state::MMU));
-                set_page_num_mappings(page, 0);
+                page.set_num_mappings(0);
             }
             self.aspace.pt_pages.fetch_add(1, Ordering::Relaxed);
             VM_MMU_PAGE_TABLE_ALLOC.add(1);
@@ -1341,7 +1323,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
 
         debug_assert_eq!(page.state(), VmPageState(vm_page_state::MMU));
         // SAFETY: `self.aspace.lock` protects `page`'s MMU mapping count.
-        debug_assert_eq!(unsafe { get_page_num_mappings(page) }, 0);
+        debug_assert_eq!(unsafe { page.get_num_mappings() }, 0);
         cm.free_page(page);
 
         self.aspace.pt_pages.fetch_sub(1, Ordering::Relaxed);
@@ -1409,7 +1391,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
             mapped_paddr += next_size;
         }
         // SAFETY: `page` is owned here under `self.aspace.lock`.
-        unsafe { set_page_num_mappings(page, MMU_KERNEL_PAGE_TABLE_ENTRIES as u32) };
+        unsafe { page.set_num_mappings(MMU_KERNEL_PAGE_TABLE_ENTRIES as u32) };
 
         if ALLOW_BBM.load(Ordering::Relaxed) {
             // As we are changing the block size of a translation we must do a break-before-make in
@@ -1625,10 +1607,10 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                         .expect("page table paddr must have VmPage");
                     // SAFETY: `self.aspace.lock` protects `lp`'s MMU mapping count.
                     unsafe {
-                        let cur = get_page_num_mappings(lp);
+                        let cur = lp.get_num_mappings();
                         debug_assert!(cur >= lower_unmapped);
                         let new_count = cur - lower_unmapped;
-                        set_page_num_mappings(lp, new_count);
+                        lp.set_num_mappings(new_count);
                         unmap_lower = new_count == 0;
                     }
                     lower_page = Some(lp);
@@ -1918,7 +1900,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                     let lp = lower_page.unwrap();
                     // SAFETY: `self.aspace.lock` protects `lp`'s MMU mapping count.
                     unsafe {
-                        set_page_num_mappings(lp, get_page_num_mappings(lp) + lower_mapped);
+                        lp.set_num_mappings(lp.get_num_mappings() + lower_mapped);
                     }
                 }
                 if let Err(err) = ret {
@@ -2180,7 +2162,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                         pmm::paddr_to_vm_page(pt_pa).expect("page table paddr must have VmPage");
 
                     // SAFETY: `self.aspace.lock` protects `lp`'s MMU mapping count.
-                    do_unmap = unsafe { get_page_num_mappings(lp) } == 0;
+                    do_unmap = unsafe { lp.get_num_mappings() } == 0;
                     lower_page = Some(lp);
 
                     // We cannot clear the AF bit for top level page table entries in shared
@@ -2232,11 +2214,11 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                     });
                     // SAFETY: `self.aspace.lock` protects both `lp` and `table_page` counts.
                     unsafe {
-                        let cur = get_page_num_mappings(lp);
+                        let cur = lp.get_num_mappings();
                         debug_assert_eq!(cur, lower_unmapped);
-                        set_page_num_mappings(lp, cur - lower_unmapped);
+                        lp.set_num_mappings(cur - lower_unmapped);
                         update_pte(&table[index], MMU_PTE_DESCRIPTOR_INVALID, Ordering::Relaxed);
-                        set_page_num_mappings(table_page, get_page_num_mappings(table_page) - 1);
+                        table_page.set_num_mappings(table_page.get_num_mappings() - 1);
                     }
 
                     // We can safely defer TLB flushing as the consistency manager will not return
@@ -2857,7 +2839,7 @@ impl ArmArchVmAspace {
             let tt_page = self.tt_page_ptr().expect("tt_page must be initialized");
             // SAFETY: `self.lock` protects `tt_page`'s MMU mapping count.
             unsafe {
-                set_page_num_mappings(tt_page, get_page_num_mappings(tt_page) + lower_mapped);
+                tt_page.set_num_mappings(tt_page.get_num_mappings() + lower_mapped);
             }
             if !self.accessed_since_last_check.load(Ordering::Relaxed) {
                 self.accessed_since_last_check.store(true, Ordering::Relaxed);
@@ -2881,7 +2863,7 @@ impl ArmArchVmAspace {
                     debug_assert!(unmap_status.is_ok());
                     // SAFETY: `self.lock` protects `tt_page`'s MMU mapping count.
                     unsafe {
-                        set_page_num_mappings(tt_page, get_page_num_mappings(tt_page) - unmapped);
+                        tt_page.set_num_mappings(tt_page.get_num_mappings() - unmapped);
                     }
                 }
                 return Err(err);
@@ -3003,7 +2985,7 @@ impl ArmArchVmAspace {
             let tt_page = self.tt_page_ptr().expect("tt_page must be initialized");
             // SAFETY: `self.lock` protects `tt_page`'s MMU mapping count.
             unsafe {
-                set_page_num_mappings(tt_page, get_page_num_mappings(tt_page) + lower_mapped);
+                tt_page.set_num_mappings(tt_page.get_num_mappings() + lower_mapped);
             }
             if !self.accessed_since_last_check.load(Ordering::Relaxed) {
                 self.accessed_since_last_check.store(true, Ordering::Relaxed);
@@ -3027,7 +3009,7 @@ impl ArmArchVmAspace {
                     debug_assert!(unmap_status.is_ok());
                     // SAFETY: `self.lock` protects `tt_page`'s MMU mapping count.
                     unsafe {
-                        set_page_num_mappings(tt_page, get_page_num_mappings(tt_page) - unmapped);
+                        tt_page.set_num_mappings(tt_page.get_num_mappings() - unmapped);
                     }
                 }
                 return Err(err);
@@ -3107,7 +3089,7 @@ impl ArmArchVmAspace {
         let tt_page = self.tt_page_ptr().expect("tt_page must be initialized");
         // SAFETY: `self.lock` protects `tt_page`'s MMU mapping count.
         unsafe {
-            set_page_num_mappings(tt_page, get_page_num_mappings(tt_page) - lower_unmapped);
+            tt_page.set_num_mappings(tt_page.get_num_mappings() - lower_unmapped);
         }
 
         debug_assert!(cursor.size() == 0 || ret.is_err());
@@ -3955,43 +3937,6 @@ impl ArmArchVmAspace {
         }
     }
 
-    /// Initializes parity bits and `num_mappings` counts on boot page table pages handed off from
-    /// physboot.
-    ///
-    /// # Safety
-    /// Every page in `mmu_pages` must be a valid physmap-mapped boot page table page exclusively
-    /// owned by early boot handoff.
-    pub(super) unsafe fn handoff_page_tables_from_physboot(
-        mut mmu_pages: Pin<&mut VmPageDoublyLinkedList>,
-    ) {
-        while let Some(page_nn) = mmu_pages.as_mut().pop_front() {
-            let page = VmPagePtr::new(page_nn);
-            // SAFETY: Single-threaded physboot handoff owns all boot MMU pages in `mmu_pages`;
-            // live `TTBR1_EL1` entries are accessed atomically through `&[Pte]`.
-            unsafe {
-                page.set_state(VmPageState(vm_page_state::MMU));
-
-                let pt_ptr: *const Pte =
-                    core::ptr::with_exposed_provenance(paddr_to_physmap(page.paddr()).0);
-                assert!(!pt_ptr.is_null());
-                let entries =
-                    core::slice::from_raw_parts(pt_ptr, page::SIZE / core::mem::size_of::<Pte>());
-                let mut num_mappings: u32 = 0;
-                for entry in entries {
-                    let pte = entry.load(Ordering::Relaxed);
-                    let with_parity = add_parity(pte);
-                    if with_parity != pte {
-                        entry.store(with_parity, Ordering::Relaxed);
-                    }
-                    if (with_parity & MMU_PTE_VALID) != 0 {
-                        num_mappings += 1;
-                    }
-                }
-                set_page_num_mappings(page, num_mappings);
-            }
-        }
-    }
-
     /// Walks the guest stage-2 page tables under [`Self::lock`], cleaning and invalidating data
     /// caches to PoC for all normal-memory mappings in the kernel physmap.
     ///
@@ -4062,6 +4007,44 @@ impl ArmArchVmAspace {
             debug_assert!(cleaned <= remaining_size);
             remaining_size -= cleaned;
             current_vaddr_rel += cleaned;
+        }
+    }
+}
+
+/// Initializes parity bits and `num_mappings` counts on boot page table pages handed off from
+/// physboot.
+///
+/// # Safety
+///
+/// Every page in `mmu_pages` must be a valid physmap-mapped boot page table page exclusively
+/// owned by early boot handoff.
+pub unsafe fn handoff_page_tables_from_physboot(mut mmu_pages: Pin<&mut VmPageDoublyLinkedList>) {
+    while let Some(page_nn) = mmu_pages.as_mut().pop_front() {
+        let page = VmPagePtr::new(page_nn);
+        // SAFETY: Single-threaded physboot handoff owns all boot MMU pages in `mmu_pages`;
+        // live `TTBR1_EL1` entries are accessed atomically through `&[Pte]`.
+        unsafe {
+            page.set_state(VmPageState(vm_page_state::MMU));
+
+            let pt_ptr: *const Pte =
+                core::ptr::with_exposed_provenance(paddr_to_physmap(page.paddr()).0);
+            assert!(!pt_ptr.is_null());
+            let entries =
+                core::slice::from_raw_parts(pt_ptr, page::SIZE / core::mem::size_of::<Pte>());
+            let mut num_mappings: u32 = 0;
+            for entry in entries {
+                // Relaxed suffices: boot page tables are single-threaded during handoff and
+                // atomic accesses only prevent data races with hardware page table walks.
+                let pte = entry.load(Ordering::Relaxed);
+                let with_parity = add_parity(pte);
+                if with_parity != pte {
+                    entry.store(with_parity, Ordering::Relaxed);
+                }
+                if (with_parity & MMU_PTE_VALID) != 0 {
+                    num_mappings += 1;
+                }
+            }
+            page.set_num_mappings(num_mappings);
         }
     }
 }

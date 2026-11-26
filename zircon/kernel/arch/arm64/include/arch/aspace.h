@@ -73,7 +73,6 @@ paddr_t rust_arm64_aspace_arch_table_phys(const ArmAspaceState& aspace);
 uint16_t rust_arm64_aspace_arch_asid(const ArmAspaceState& aspace);
 void rust_arm64_aspace_arch_set_asid(const ArmAspaceState& aspace, uint16_t asid);
 void rust_arm64_aspace_context_switch(const ArmAspaceState* from, const ArmAspaceState* to);
-void rust_arm64_aspace_handoff_page_tables_from_physboot(VmPageDoublyLinkedList* mmu_pages);
 
 void rust_arm64_icache_sync_addr(ArmICacheState& state, vaddr_t start, size_t len);
 void rust_arm64_icache_finish(ArmICacheState& state);
@@ -173,10 +172,6 @@ class ArmArchVmAspace final : public ArchVmAspaceInterface {
   static void ContextSwitch(ArmArchVmAspace* from, ArmArchVmAspace* to) {
     rust_arm64_aspace_context_switch(from ? &from->rust_aspace_ : nullptr,
                                      to ? &to->rust_aspace_ : nullptr);
-  }
-
-  static void HandoffPageTablesFromPhysboot(VmPageDoublyLinkedList* mmu_pages) {
-    rust_arm64_aspace_handoff_page_tables_from_physboot(mmu_pages);
   }
 
   static constexpr vaddr_t NextUserPageTableOffset(vaddr_t va) {

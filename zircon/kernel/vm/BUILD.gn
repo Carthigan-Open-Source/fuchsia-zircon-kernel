@@ -310,9 +310,6 @@ kernel_bindgen_crate("arch-vm-aspace-bindings") {
   }
   if (zircon_cpu == "x86") {
     function_allowlist += [ "cpp_x86_arch_aspace_state" ]
-  } else {
-    function_allowlist +=
-        [ "cpp_arch_vm_aspace_handoff_page_tables_from_physboot" ]
   }
   var_allowlist = [
     "ARCH_ASPACE_FLAG_.*",
@@ -333,7 +330,6 @@ kernel_bindgen_crate("arch-vm-aspace-bindings") {
   function_blocklist = [ "ArchVmAspace_.*" ]
   type_blocklist = [
     "ArchVmAspace_.*",
-    "VmPageDoublyLinkedList",
     "paddr_t",
     "vaddr_t",
     "vm_page",
@@ -356,7 +352,6 @@ kernel_bindgen_crate("arch-vm-aspace-bindings") {
     "#![no_std]",
     "pub use page_bindings::vm_page_t as vm_page;",
     "pub use zx_types::{zx_paddr_t as paddr_t, zx_status_t, zx_vaddr_t as vaddr_t};",
-    "pub type VmPageDoublyLinkedList = core::ffi::c_void;",
   ]
   expect_lints = [
     "non_camel_case_types",

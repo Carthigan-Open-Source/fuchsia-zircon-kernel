@@ -16,8 +16,10 @@ use crate::counters;
 use crate::kernel::types::PAddr;
 use crate::top::handoff::{KernelPhysicalAddressOf, physmap_base, physmap_size};
 use crate::vm::arch_vm_aspace::*;
-use crate::vm::page::VmPageDoublyLinkedList;
-use crate::vm::physmap::is_physmap_phys_addr;
+use crate::vm::page::{VmPageDoublyLinkedList, VmPagePtr};
+use crate::vm::page_state::VmPageState;
+use crate::vm::physmap::{is_physmap_phys_addr, paddr_to_physmap_ptr};
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use debug::dprintf;
 use ksync::lock;
@@ -2691,23 +2693,8 @@ pub extern "C" fn rust_riscv64_aspace_type_from_flags(mmu_flags: u8) -> AspaceTy
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_riscv64_mmu_early_init() {
-    riscv64_mmu_early_init();
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_riscv64_mmu_early_init_percpu() {
     riscv64_mmu_early_init_percpu();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_riscv64_mmu_prevm_init() {
-    riscv64_mmu_prevm_init();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_riscv64_mmu_init() {
-    riscv64_mmu_init();
 }
 
 #[unsafe(no_mangle)]
@@ -3070,7 +3057,7 @@ fn commit_init(aspace: &Riscv64ArchVmAspace, info: &AspaceInitInfo, role: Aspace
 }
 
 // C FFI exports: the `rust_riscv64_aspace_*` entry points `Riscv64ArchVmAspace`
-// (mmu.cc) forwards to.  Each takes the C++ object's `rust_aspace_`.  A
+// (`<arch/aspace.h>`) forwards to.  Each takes the C++ object's `rust_aspace_`.  A
 // `Result<(), Status>` return is ABI-identical to `zx_status_t`.
 
 /// Constructs the aspace in the C++ object's `rust_aspace_` storage.
@@ -3620,6 +3607,50 @@ pub unsafe extern "C" fn rust_riscv64_aspace_context_switch(
     // SAFETY: both pointers are either null or live aspaces C++ still owns.
     let (old, new) = unsafe { (old.as_ref(), new.as_ref()) };
     aspace_context_switch(old, new);
+}
+
+/// Transfers ownership of physboot-constructed kernel page tables to the MMU subsystem, setting
+/// each page's state to `MMU` and populating its `num_mappings` count.
+///
+/// # Safety
+///
+/// Every page in `mmu_pages` must be a valid physmap-mapped boot page table page exclusively
+/// owned during single-threaded early boot handoff.
+pub unsafe fn handoff_page_tables_from_physboot(mut mmu_pages: Pin<&mut VmPageDoublyLinkedList>) {
+    // This must drain `mmu_pages`: `PmmNode::init_reserved_range()` destroys the list
+    // immediately afterwards and it is an error to destroy a non-empty list of
+    // unmanaged pointers.
+    while let Some(page_nn) = mmu_pages.as_mut().pop_front() {
+        let page = VmPagePtr::new(page_nn);
+        // SAFETY: Caller guarantees exclusive ownership of every page in `mmu_pages` during
+        // single-threaded early boot handoff.
+        unsafe { page.set_state(VmPageState::MMU) };
+
+        // SAFETY: Caller guarantees `page` is a valid `VmPage` owned during early boot handoff.
+        let paddr = unsafe { page.paddr() };
+        let pt_ptr: *const AtomicU64 = paddr_to_physmap_ptr(paddr);
+        assert!(!pt_ptr.is_null());
+        // SAFETY: `pt_ptr` was checked non-null above, and caller guarantees `page` is a valid
+        // physmap-mapped `page::SIZE`-byte boot page table page, so `pt_ptr` is 8-byte aligned and
+        // valid for reading `page::SIZE / size_of::<AtomicU64>()` entries. Using `&[AtomicU64]`
+        // prevents data races with hardware page table walker A/D updates on the live boot page
+        // tables.
+        let entries = unsafe {
+            core::slice::from_raw_parts(pt_ptr, page::SIZE / core::mem::size_of::<AtomicU64>())
+        };
+        let mut num_mappings: u32 = 0;
+        for entry in entries {
+            // Relaxed suffices: valid bits in boot page tables are immutable during handoff
+            // and atomic loads only prevent data races with hardware A/D updates.
+            if (entry.load(Ordering::Relaxed) & RISCV64_PTE_V) != 0 {
+                num_mappings += 1;
+            }
+        }
+        // SAFETY: Caller guarantees `page` is a valid, live `VmPage` exclusively owned during
+        // early boot handoff, and its state was set to `MMU` above so `mmu` is the active
+        // `state_union` variant.
+        unsafe { page.set_num_mappings(num_mappings) };
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<AspaceInitInfo>() == 24);

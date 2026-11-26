@@ -122,6 +122,7 @@ pub use arch::{
     arch_early_init, arch_enter_idle_state, arch_init, arch_late_init_percpu, arch_prevm_init,
 };
 pub use debugger::{arch_get_instruction_pointer, arch_set_return_instruction_pointer};
+pub use mmu::handoff_page_tables_from_physboot;
 pub use mp::{
     arch_curr_cpu_num, arch_flush_state_and_halt, arch_get_restricted_flag, arch_mp_cpu_hotplug,
 };

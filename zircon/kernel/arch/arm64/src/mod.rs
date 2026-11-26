@@ -52,7 +52,9 @@ pub use exceptions::{
 pub use feature::{MPIDR_EL1_RAW, arm64_print_midr_cpu_name};
 pub use libarch::arm64::{device_memory_barrier, isb, thread_memory_barrier, wfi, r#yield};
 pub(crate) use mmu::arch_address_tagging_features;
-pub use mmu::{ArmArchVmAspace, arm64_mmu_early_init, arm64_mmu_translate};
+pub use mmu::{
+    ArmArchVmAspace, arm64_mmu_early_init, arm64_mmu_translate, handoff_page_tables_from_physboot,
+};
 /// Translates a CPU number back to the MPIDR of that CPU.
 pub use mp::arch_cpu_num_to_mpidr as cpu_num_to_mpidr;
 pub use mp::{
