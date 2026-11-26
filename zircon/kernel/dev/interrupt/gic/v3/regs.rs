@@ -27,6 +27,10 @@ pub(super) const GITS_REG_SIZE: usize = 0x20000;
 /// Offset of the SGI/PPI register frame within a redistributor's stride.
 const GICR_SGI_BASE: usize = 0x10000;
 
+/// Exclusive upper bound on valid SPI INTIDs (`1020..=1023` are special INTIDs per Arm GICv3
+/// `IHI 0069H` §2.2.1 and §12.9.38).
+pub(super) const MAX_SPI_INT: u32 = 1020;
+
 //
 // Distributor registers.
 //
@@ -71,6 +75,14 @@ pub(super) fn gicd_icactiver(n: u32) -> Offset<u32, RwSafe> {
     Offset::new(0x0380 + (n as usize) * 4)
 }
 
+/// GICD_IPRIORITYR<n>: Interrupt Priority Registers (`n = intid / 4`, 4 interrupts per 32-bit
+/// register, valid `n < 255`; `n = 255` at `0x07fc` is RESERVED for special INTIDs `1020..=1023`
+/// per Arm GICv3 `IHI 0069H` §12.8 Table 12-25 and §12.9.20).
+pub(super) fn gicd_ipriorityr(n: u32) -> Offset<u32, RwSafe> {
+    assert!(n < MAX_SPI_INT / 4);
+    Offset::new(0x0400 + (n as usize) * 4)
+}
+
 /// GICD_ICFGR<n>: Interrupt Configuration Registers.
 pub(super) fn gicd_icfgr(n: u32) -> Offset<u32, RwSafe> {
     Offset::new(0x0c00 + (n as usize) * 4)
@@ -81,8 +93,11 @@ pub(super) fn gicd_igrpmodr(n: u32) -> Offset<u32, RwSafe> {
     Offset::new(0x0d00 + (n as usize) * 4)
 }
 
-/// GICD_IROUTER<n>: Interrupt Routing Registers. 64 bits wide.
+/// GICD_IROUTER<n>: Interrupt Routing Registers (`n` is an SPI INTID in `32..1020`; `0..32` and
+/// `1020..=1023` are RESERVED per Arm GICv3 `IHI 0069H` §12.8 Table 12-25 and §12.9.22). 64 bits
+/// wide.
 pub(super) fn gicd_irouter(n: u32) -> Offset<u64, RwSafe> {
+    assert!((32..MAX_SPI_INT).contains(&n));
     Offset::new(0x6000 + (n as usize) * 8)
 }
 
@@ -98,6 +113,9 @@ pub(super) fn gicd_pidr2() -> Offset<u32, RwSafe> {
 pub(super) const CTLR_ENABLE_G0: u32 = 1 << 0;
 pub(super) const CTLR_ENABLE_G1NS: u32 = 1 << 1;
 pub(super) const CTLR_ARE_S: u32 = 1 << 4;
+/// Disable Security: `RAO/WI` `1` in single-Security-state view, `RES0` `0` in Non-secure
+/// two-Security-state view (`IHI 0069H` §12.9.4).
+pub(super) const GICD_CTLR_DS: u32 = 1 << 6;
 pub(super) const GICD_CTLR_RWP: u32 = 1 << 31;
 
 //

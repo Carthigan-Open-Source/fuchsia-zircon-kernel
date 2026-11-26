@@ -67,7 +67,9 @@ const ARM64_MPIDR_MASK: u64 = MultiprocessorAffinityRegister::AFF3_MASK
     | MultiprocessorAffinityRegister::AFF1_MASK
     | MultiprocessorAffinityRegister::AFF0_MASK;
 
-// Base and stride of the mapped apertures.
+// Base, stride, and configuration of the mapped apertures. Written once during single-threaded
+// early/post-VM boot before secondary CPUs start and never mutated afterward, so `Relaxed` loads
+// after boot are sufficient.
 static GICD_BASE: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
 static GICR_BASE: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
 static GITS_BASE: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
@@ -79,6 +81,17 @@ static GIC_MMIO_PHYS: AtomicU64 = AtomicU64::new(0);
 static IPI_BASE: AtomicU32 = AtomicU32::new(0);
 static GIC_MAX_INT: AtomicU32 = AtomicU32::new(0);
 
+/// Default unmasked interrupt priority for SGIs, PPIs, SPIs, and LPIs.
+///
+/// In Non-secure state with `GICD_CTLR.DS == 0`, writing `0xa0` stores `(0xa0 >> 1) | 0x80 = 0xd0`,
+/// which uses only mandatory bits `[7:4]`, reads back as `0xa0` across all architectural priority
+/// widths (5-8 Secure / 4-7 NS bits, `IHI 0069H` §4.8.7), and is strictly higher priority than
+/// `ICC_PMR_EL1 = 0xff` (§4.8.6).
+const DEFAULT_IRQ_PRIORITY: u8 = 0xa0;
+
+/// Four copies of [`DEFAULT_IRQ_PRIORITY`] packed for 32-bit `*_IPRIORITYR` writes.
+const DEFAULT_IRQ_PRIORITY_WORD: u32 = u32::from_le_bytes([DEFAULT_IRQ_PRIORITY; 4]);
+
 const LPI_BASE: u32 = 8192;
 const MAX_LPIS: u32 = 256;
 const MAX_ITS_PCI_SLOTS: u32 = 32;
@@ -86,7 +99,7 @@ const ITS_TABLE_SIZE: usize = 0x10000; // 64 KiB
 const ITS_TABLE_PAGES: usize = ITS_TABLE_SIZE / page::SIZE;
 const ITS_TABLE_ALIGN_LOG2: u8 = 16; // 64 KiB alignment
 
-const LPI_PROP_DEFAULT_PRIO: u8 = 0xa0;
+const LPI_PROP_DEFAULT_PRIO: u8 = DEFAULT_IRQ_PRIORITY;
 const LPI_PROP_GROUP1: u8 = 1 << 1;
 const LPI_PROP_ENABLED: u8 = 1 << 0;
 
@@ -174,6 +187,26 @@ fn kernel_ipi_sgi_mask() -> u32 {
 
 fn reserved_user_sgis() -> u32 {
     reserved_user_sgis_for(IPI_BASE.load(Ordering::Relaxed))
+}
+
+/// Computes the exclusive upper bound on valid INTIDs (`32..=1020`) from `GICD_TYPER`.
+///
+/// Per Arm GICv3 (`IHI 0069H` §2.2.1, §12.8 Table 12-25, and §12.9.38), `ITLinesNumber` (`[4:0]`)
+/// encodes up to `32 * (N + 1)` INTIDs, but `1020..=1023` are special INTIDs whose
+/// `GICD_IPRIORITYR[255]` (`0x07fc`) and `GICD_IROUTER[1020..=1023]` (`0x7fe0..=0x7ff8`) offsets
+/// are RESERVED.
+const fn gic_max_int_from_typer(typer: u32) -> u32 {
+    let max_int = ((typer & 0x1f) + 1) * 32;
+    if max_int < regs::MAX_SPI_INT { max_int } else { regs::MAX_SPI_INT }
+}
+
+/// Formats a CPU MPIDR value for `GICD_IROUTER<n>` in specific-PE mode (`IRM == 0`).
+///
+/// Defensively masks to `ARM64_MPIDR_MASK` (`Aff3..Aff0`) so non-affinity `MPIDR_EL1` bits -
+/// `RES1` (bit 31, aliasing `GICD_IROUTER.Interrupt_Routing_Mode`), `U` (bit 30), and `MT`
+/// (bit 24) - and `RES0` bits `[63:40]` / `[30:24]` are always zero (`IHI 0069H` §12.9.22).
+const fn spi_irouter_value(mpidr: u64) -> u64 {
+    mpidr & ARM64_MPIDR_MASK
 }
 
 // ============================================================================
@@ -1087,7 +1120,10 @@ fn gic_init() -> Result<(), Status> {
     );
 
     let typer = gicd_read32(regs::gicd_typer());
-    let gic_max_int = ((typer & 0x1f) + 1) * 32;
+    // Per Arm GICv3 (`IHI 0069H` §2.2.1, §12.8 Table 12-25, and §12.9.38), valid SPI INTIDs stop
+    // at 1019 (`1020..=1023` are special INTIDs, and `GICD_IPRIORITYR[255]` /
+    // `GICD_IROUTER[1020..=1023]` are RESERVED).
+    let gic_max_int = gic_max_int_from_typer(typer);
     GIC_MAX_INT.store(gic_max_int, Ordering::Relaxed);
 
     kprintln!("GICv3 detected: rev {}, max interrupts {}, TYPER {:#x}", rev, gic_max_int, typer);
@@ -1108,6 +1144,15 @@ fn gic_init() -> Result<(), Status> {
     }
     gicd_wait_for_rwp();
 
+    // Configure default unmasked priority (`0xa0`) for all SPIs, matching `gicr_ipriorityr` in
+    // `gic_init_percpu_early`. Per `IHI 0069H` §12.9.20 `GICD_IPRIORITYR<n>` resets to `0`, which
+    // places Non-secure Group 1 SPIs in the Secure priority half (`bit[7] == 0`, discouraged by
+    // §4.8.7 when `DS == 0`), and prior boot firmware can leave SPIs at an arbitrary or masked
+    // priority (such as `0xff`, masked by `ICC_PMR_EL1 = 0xff` per §4.8.6).
+    for n in (32 / 4)..(gic_max_int / 4) {
+        gicd_write32(regs::gicd_ipriorityr(n), DEFAULT_IRQ_PRIORITY_WORD);
+    }
+
     // enable distributor with ARE, group 1 enable
     gicd_write32(
         regs::gicd_ctlr(),
@@ -1116,14 +1161,17 @@ fn gic_init() -> Result<(), Status> {
     gicd_wait_for_rwp();
 
     // ensure we're running on cpu 0
-    debug_assert!(curr_cpu_num() == 0);
+    debug_assert!(curr_cpu_num() == BOOT_CPU_ID);
 
-    // set spi to target cpu 0 and its associated affinity. must do this after ARE enable
-    let max_cpu = (typer >> 5) & 0x7;
-    if max_cpu > 0 {
-        for i in 32..gic_max_int {
-            gicd_write64(regs::gicd_irouter(i), cpu_num_to_mpidr(0));
-        }
+    // Route all SPIs to CPU 0 (`IRM == 0` specific-PE mode) after enabling affinity routing
+    // (`ARE_NS` in Non-secure `DS == 0` view / `ARE` in `DS == 1` view, bit 4, named
+    // `regs::CTLR_ARE_S` above). Per `IHI 0069H` §12.9.38, `GICD_TYPER.CPUNumber` (`[7:5]`)
+    // reports legacy non-ARE PEs minus 1 and reads `0b000` when `ARE == 0` is unsupported (or for
+    // 1 PE), while `GICD_IROUTER<n>` resets/transitions to `UNKNOWN` when `ARE` is enabled
+    // (§12.9.22), so write all SPIs unconditionally and mask to affinity fields defensively.
+    let boot_cpu_aff = spi_irouter_value(cpu_num_to_mpidr(BOOT_CPU_ID));
+    for i in 32..gic_max_int {
+        gicd_write64(regs::gicd_irouter(i), boot_cpu_aff);
     }
 
     GICV3_DRIVER.init_percpu_early();
@@ -1252,7 +1300,7 @@ fn gic_init_percpu_early(init: PercpuInit) {
 
     // redistributor config: configure default unmasked priority (0xa0) for SGIs and PPIs.
     for n in 0..8 {
-        gicr_write32(cpu, regs::gicr_ipriorityr(n), 0xa0a0a0a0);
+        gicr_write32(cpu, regs::gicr_ipriorityr(n), DEFAULT_IRQ_PRIORITY_WORD);
     }
 
     gic_init_percpu_lpi(cpu, init);
@@ -2032,7 +2080,10 @@ pub unsafe fn arm_gicv3_init_late(_config: &DcfgArmGicV3Driver) {
 #[unittest::suite(name = "gicv3")]
 mod tests {
     use crate::pdev_interrupt::is_interrupt_registered;
-    use unittest::{assert_true, expect_eq, expect_err, expect_false, expect_ok, expect_true};
+    use unittest::{
+        assert_eq, assert_le, assert_true, expect_eq, expect_err, expect_false, expect_ok,
+        expect_true,
+    };
 
     /// Returns true if `vector` (an SGI or PPI) is pending on `cpu`.
     fn is_sgi_ppi_pending(cpu: cpu_num_t, vector: u32) -> bool {
@@ -2342,5 +2393,96 @@ mod tests {
         expect_ok!(suspend_result);
         expect_ok!(resume_result);
         expect_eq!(before, after);
+    }
+
+    /// Verifies boot SPI affinity routing and default priority initialization.
+    #[test]
+    fn test_spi_routing_and_priority() {
+        // Pure helper assertions for `ITLinesNumber` clamping (including `31 -> 1020`) and
+        // defensive `MPIDR_EL1` masking (`[63:40]`, `RES1` bit 31, `U` bit 30, `MT` bit 24).
+        expect_eq!(32, gic_max_int_from_typer(0));
+        expect_eq!(288, gic_max_int_from_typer(8));
+        expect_eq!(992, gic_max_int_from_typer(30));
+        expect_eq!(regs::MAX_SPI_INT, gic_max_int_from_typer(31));
+        expect_eq!(regs::MAX_SPI_INT, gic_max_int_from_typer(0xffff_ff1f));
+        expect_eq!(0x0000_00ab_0012_3456, spi_irouter_value(0xffff_ffab_c112_3456));
+
+        if GICR_BASE.load(Ordering::Relaxed).is_null() {
+            kprintln!("GICv3 is not in use, skipping hardware checks");
+        } else {
+            let typer = gicd_read32(regs::gicd_typer());
+            let gic_max_int = GIC_MAX_INT.load(Ordering::Relaxed);
+            assert_le!(gic_max_int, regs::MAX_SPI_INT);
+            expect_eq!(gic_max_int_from_typer(typer), gic_max_int);
+
+            let boot_cpu_aff = spi_irouter_value(cpu_num_to_mpidr(BOOT_CPU_ID));
+            let expected_prio = u32::from(DEFAULT_IRQ_PRIORITY);
+            let single_security = (gicd_read32(regs::gicd_ctlr()) & regs::GICD_CTLR_DS) != 0;
+            let mut igroupr = 0u32;
+            let mut isenabler = 0u32;
+            let mut prio_word = 0u32;
+            let mut checked = 0u32;
+
+            for i in 32..gic_max_int {
+                let bit = 1u32 << (i % 32);
+                if (i % 32) == 0 {
+                    igroupr = gicd_read32(regs::gicd_igroupr(i / 32));
+                    if !single_security {
+                        isenabler = gicd_read32(regs::gicd_isenabler(i / 32));
+                    }
+                }
+                if (i % 4) == 0 && (!single_security || (igroupr & (0xfu32 << (i % 32))) != 0) {
+                    prio_word = gicd_read32(regs::gicd_ipriorityr(i / 4));
+                }
+                let prio_byte = (prio_word >> ((i % 4) * 8)) & 0xff;
+                if single_security {
+                    // When `GICD_CTLR.DS == 1`, `GICD_IGROUPR` is RW and was set to `!0` in
+                    // `gic_init`, so `0` bits correspond to unimplemented SPIs.
+                    if (igroupr & bit) == 0 {
+                        continue;
+                    }
+                } else {
+                    // When `GICD_CTLR.DS == 0`, `GICD_IGROUPR<n>` is wholly RAZ/WI from Non-secure
+                    // state (`IHI 0069H` §12.9.13), while Secure and unimplemented SPIs are
+                    // strictly RAZ/WI (`0`) in `GICD_ISENABLER<n>` (§12.9.26) and
+                    // `GICD_IPRIORITYR<n>` (§12.9.20; no `GICD_NSACR` override per §12.9.31).
+                    // Because this test is read-only, an unregistered, disabled NS SPI left at
+                    // priority `0x00` is indistinguishable from a Secure/unimplemented SPI, whereas
+                    // any full priority-init skip fails via registered/enabled SPIs or
+                    // `checked > 0` below. Assumes no fixed-RO-priority or NMI NS SPIs.
+                    if (igroupr & bit) == 0
+                        && (isenabler & bit) == 0
+                        && prio_byte == 0
+                        && !is_interrupt_registered(i)
+                    {
+                        continue;
+                    }
+                }
+
+                let router = gicd_read64(regs::gicd_irouter(i));
+                if router != boot_cpu_aff {
+                    kprintln!(
+                        "SPI {}: GICD_IROUTER={:#x}, expected {:#x}",
+                        i,
+                        router,
+                        boot_cpu_aff
+                    );
+                }
+                assert_eq!(boot_cpu_aff, router);
+                if prio_byte != expected_prio {
+                    kprintln!(
+                        "SPI {}: GICD_IPRIORITYR={:#x}, expected {:#x}",
+                        i,
+                        prio_byte,
+                        expected_prio
+                    );
+                }
+                assert_eq!(expected_prio, prio_byte);
+                checked += 1;
+            }
+            if gic_max_int > 32 {
+                expect_true!(checked > 0);
+            }
+        }
     }
 }
