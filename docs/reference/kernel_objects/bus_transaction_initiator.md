@@ -26,19 +26,23 @@ may fail and the issuing device may need a reset in order to continue functionin
 A BTI tracks quarantined Pinned Memory Tokens (PMTs) and enters a fault state
 whenever a PMT created with [`zx_bti_pin()`] has its last handle closed without
 [`zx_pmt_unpin()`] being called first. On a hardware IOMMU enforcing translation
-(such as ARM SMMUv2 in enforced mode), a BTI also enters a fault state when the
-IOMMU observes a DMA translation or permission fault on the BTI's streams:
+(such as ARM SMMUv2/SMMUv3 in enforced mode), a BTI also enters a fault state
+when the IOMMU observes a DMA translation or permission fault on the BTI's
+streams. On ARM SMMUv3, unexpected protocol or configuration stream faults
+(such as unexpected ATS or SubstreamID transactions, or configuration/fetch
+aborts) also enter the fault state and abort all DMA on the BTI's streams until
+[`zx_bti_release_quarantine()`]:
 
 - **Stub IOMMU:** closing the last handle of a PMT which was not unpinned
   retains its underlying physical pages pinned until
   [`zx_bti_release_quarantine()`] so rogue DMA cannot reach memory that has been
   reallocated.
-- **Hardware IOMMU in passthru mode (ARM SMMUv2):** closing the last handle of a
-  PMT which was not unpinned switches the BTI's streams to fault mode and
-  returns the underlying physical pages to the system immediately; the BTI's
-  quarantine count still increases and new pins are refused until
-  [`zx_bti_release_quarantine()`].
-- **Hardware IOMMU enforcing per-page translation (such as ARM SMMUv2 in
+- **Hardware IOMMU in passthru mode (such as ARM SMMUv2/SMMUv3):** closing the
+  last handle of a PMT which was not unpinned switches the BTI's streams to
+  fault mode and returns the underlying physical pages to the system
+  immediately; the BTI's quarantine count still increases and new pins are
+  refused until [`zx_bti_release_quarantine()`].
+- **Hardware IOMMU enforcing per-page translation (such as ARM SMMUv2/SMMUv3 in
   enforced mode):** closing the last handle of a PMT which was not unpinned
   immediately unmaps its IOVA range, invalidates the IOMMU TLB, and returns its
   physical pages to the system; the BTI's other pins continue working, while the
