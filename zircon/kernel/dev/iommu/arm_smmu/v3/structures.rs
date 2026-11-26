@@ -304,18 +304,24 @@ define_smmu_reg! {
 }
 
 impl SteDw1 {
-    /// The one value of doubleword 1 this driver ever writes. It is valid for an entry in any
-    /// of the abort, bypass and stage 1 configurations, which is what allows an entry to move
-    /// between them with a single store to doubleword 0.
+    /// Returns the baseline doubleword 1 value written to every stream table entry. It is valid
+    /// for an entry in any of the abort, bypass and stage 1 configurations, which is what allows
+    /// an entry to move between them with a single store to doubleword 0.
+    ///
+    /// Note that when `SMMU_IDR1.ATTR_TYPES_OVR != 0` and an SMMU starts disabled (`SMMUEN == 0`)
+    /// with `SMMU_GBPA.MTCFG != 0`, `SmmuV3::init` copies the bootloader's `SMMU_GBPA` bypass
+    /// attribute overrides (`MTCFG`, `MemAttr`, `ALLOCCFG`, `SHCFG`) onto the value returned here
+    /// before initializing the stream table.
     ///
     /// - Context descriptor fetches are Write-Back cacheable and Inner Shareable.
     /// - Every transaction is treated as unprivileged, which is what the access permissions
     ///   built by `common::vmsav8_64` assume, where the hardware can override the privilege a
     ///   device presents (`force_unprivileged` is `true` when `SMMU_IDR1.ATTR_PERMS_OVR` is set;
     ///   `PRIVCFG` is reserved otherwise, and the device's own attribute is used).
-    /// - Bypassed transactions keep their incoming memory type and Shareability (`attr_types_ovr`
-    ///   is `true` when `SMMU_IDR1.ATTR_TYPES_OVR` is set; `SHCFG` is `RES0` otherwise and
-    ///   incoming Shareability is used automatically).
+    /// - By default, bypassed transactions keep their incoming memory type and Shareability
+    ///   (`attr_types_ovr` is `true` when `SMMU_IDR1.ATTR_TYPES_OVR` is set; `SHCFG` is `RES0`
+    ///   otherwise and incoming Shareability is used automatically, unless `SmmuV3::init` copies
+    ///   `SMMU_GBPA` overrides as noted above).
     /// - Stage 1 stalling is disabled where that is configurable (`stall_disable` is `true` when
     ///   `SMMU_IDR0.STALL_MODEL` reports that both fault models are supported; `S1STALLD` is
     ///   reserved otherwise).

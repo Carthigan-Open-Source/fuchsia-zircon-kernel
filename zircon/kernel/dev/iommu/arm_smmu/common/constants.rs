@@ -6,12 +6,13 @@
 
 //! Common constants, permission flags, and operating mode enumerations for ARM SMMU drivers.
 
+#[cfg(all(is_kernel, ktest))]
+pub use crate::iommu::IOMMU_FLAG_PERM_EXECUTE;
 #[cfg(is_kernel)]
 pub use crate::iommu::{
-    ALL_PERM_FLAGS, BtiPageLeakReason, INVALID_PADDR, QueryAddressResult, RequireContiguousMapping,
+    ALL_PERM_FLAGS, BtiPageLeakReason, INVALID_PADDR, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE,
+    QueryAddressResult, RequireContiguousMapping,
 };
-#[cfg(all(is_kernel, ktest))]
-pub use crate::iommu::{IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE};
 
 /// We currently assume and only support 4k pages.
 pub const PAGE_SHIFT: u32 = 12;

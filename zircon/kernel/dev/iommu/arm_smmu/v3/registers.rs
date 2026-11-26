@@ -47,6 +47,8 @@ pub const STRTAB_FMT_2LEVEL: u32 = 0b01;
 pub const CR1_CACHE_WB: u32 = 0b01;
 /// `SMMU_CR1` shareability value: Inner Shareable.
 pub const CR1_SH_INNER: u32 = 0b11;
+/// `SMMU_GBPA.SHCFG` encoding: use the shareability of the incoming transaction.
+pub const GBPA_SHCFG_USE_INCOMING: u32 = 0b01;
 
 /// `SMMU_CMDQ_CONS.ERR` value: the command at `RD` is illegal.
 pub const CMDQ_ERR_ILL: u32 = 1;

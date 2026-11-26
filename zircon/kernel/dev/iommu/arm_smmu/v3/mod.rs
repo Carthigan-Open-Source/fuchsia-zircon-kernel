@@ -55,6 +55,9 @@ pub(crate) mod context_descriptor;
 pub(crate) mod context_table;
 pub(crate) mod event_queue;
 pub(crate) mod registers;
+pub(crate) mod smmu;
+pub(crate) mod smmu_bti;
+pub(crate) mod smmu_pmt;
 pub(crate) mod stream_group;
 pub(crate) mod stream_table;
 pub(crate) mod structures;
@@ -70,6 +73,15 @@ pub(crate) use context_descriptor::ContextDescriptor;
 pub(crate) use context_table::{ContextTable, MAX_CONTEXTS};
 #[allow(unused_imports)]
 pub(crate) use event_queue::{EVENTQ_MAX_LOG2SIZE, EventQueue};
+#[allow(unused_imports)]
+pub(crate) use smmu::{
+    SmmuV3, ZBI_ARM_SMMU_V3_FLAGS_COMBINED_IRQ, ZBI_ARM_SMMU_V3_MAX_HANDOFF_STREAM_IDS,
+    ZbiDcfgArmSmmuV3Driver, ZxIommuDescArmSmmu,
+};
+#[allow(unused_imports)]
+pub(crate) use smmu_bti::SmmuV3Bti;
+#[allow(unused_imports)]
+pub(crate) use smmu_pmt::SmmuV3Pmt;
 #[allow(unused_imports)]
 pub(crate) use stream_group::StreamGroup;
 #[allow(unused_imports)]

@@ -165,11 +165,14 @@ Two things keep streams apart which are easy to get wrong and which QEMU does no
 
 ```text
 SmmuV3InstanceLock
-  -> SmmuV3::lock          mutex     stream table, context table, slot bitmap, BTI list
-    -> SmmuV3Bti::pmt_lock mutex     PMT lists, DeviceAspace
-      -> SmmuV3Bti::lock   mutex     mode, StreamGroup, ContextDescriptor
-        -> SmmuV3::cmdq_lock  mutex     command queue
-SmmuV3::irq_lock           spinlock  interrupt vectors, event queue, records set aside for the worker
+  -> SmmuV3::event_lock        mutex     serializes `process_events` / `drain_events_bounded`
+                                         across the event worker, `release_quarantine`, and
+                                         `shutdown_bti`
+    -> SmmuV3::lock            mutex     stream table, context table, slot bitmap, BTI list
+      -> SmmuV3Bti::pmt_lock   mutex     PMT lists, DeviceAspace
+        -> SmmuV3Bti::lock     mutex     mode, StreamGroup, ContextDescriptor
+          -> SmmuV3::cmdq_lock mutex     command queue
+SmmuV3::irq_lock               spinlock  interrupt vectors, event queue, records set aside for the worker
 ```
 
 `irq_lock` is the only spinlock, and the only lock taken at interrupt level. Nothing is done
@@ -196,16 +199,22 @@ overlapping StreamID sets and hands out each context descriptor slot once.
 
 The event queue interrupt handler cannot act on an event: acting means changing a BTI's mode,
 which means commands. It moves up to 32 records out of the hardware's queue to where the event
-worker will find them, and wakes the worker, a thread of the `SmmuV3`. If 32 are waiting it also
-masks the interrupt, so that a device cannot hold a CPU at interrupt level by producing events as
-fast as they are taken. The worker logs each record, finds the BTI which owns its stream in the
-`SmmuV3`'s list, and tells it. When it has nothing left it takes whatever is still in the
-hardware's queue, and when that is empty it unmasks the interrupt.
+worker will find them, and schedules the `SmmuV3`'s event worker (`SmmuWorker`, running in thread
+context on Zircon's `QueueType::General` DPC queue). If 32 are waiting it also masks the
+interrupt, so that a device cannot hold a CPU at interrupt level by producing events as fast as
+they are taken. Event draining holds `SmmuV3::event_lock` across the drain-and-dispatch loop,
+serializing `event_worker` and `SmmuV3Bti::release_quarantine` so batches are dispatched in order
+and quarantine release cannot overtake a batch popped after `irq_lock` was dropped. Each DPC turn
+dispatches at most four 32-record batches (one full 128-record `EVENTQ`) before yielding back to
+the DPC queue if more remain. For each record, the worker logs it, finds the BTI which owns its
+stream in the `SmmuV3`'s list, and tells it. When it has nothing left it takes whatever is still
+in the hardware's queue, and when that is empty it unmasks the interrupt.
 
 So a fault takes effect a little after the event rather than inside the interrupt handler, and a
-few more events may be recorded in between. Shutting a BTI down needs no synchronization with
-the worker beyond the BTI's own lock: a fault delivered to a BTI which has been shut down is
-ignored.
+few more events may be recorded in between. When shutting a BTI down, `shutdown_bti` keeps the
+shut-down BTI in `bti_list` while draining pending events under `event_lock` so stale events are
+not attributed to a new BTI reusing its StreamIDs; any fault delivered to a BTI which has been
+shut down is ignored under the BTI's own lock.
 
 ## Bootloader handoff
 
@@ -213,21 +222,6 @@ Stream IDs which a bootloader left performing DMA are named in the ZBI item (typ
 by a board-specific boot shim, as the upstream devicetree binding has no equivalent property). The
 driver gives those stream IDs bypass entries before it enables the SMMU and never changes them; a
 BTI cannot be created for one.
-
-## Console
-
-`k smmuv3 help` lists the debug commands: `list`, `show`, `dumpregs`, `ste <sid>` and `cd <ndx>`.
-They are separate from the SMMUv2 driver's `k smmuv2` command.
-
-## Testing
-
-In-kernel unit tests (`k ut arm_smmu_v3` in `unit_tests.rs`) verify structure encoding,
-stream/context table management, queue mechanics, power-state comparison helpers, and
-(via the `hardware` test) BTI and pin lifecycles on the machine's SMMUv3 when present.
-Under QEMU (`-machine virt,iommu=smmuv3`), QEMU decodes and validates every command the
-driver issues; an illegal command is fatal. Because no DMA-capable endpoint is driven in
-that test, end-to-end DMA translation, fault events, and true power removal are not
-exercised in the kernel suite.
 
 ## Differences from SMMUv2 behavior
 
