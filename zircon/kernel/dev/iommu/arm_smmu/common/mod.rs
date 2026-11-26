@@ -23,13 +23,11 @@ pub(crate) use crate::iommu::EscapedName;
 pub(crate) use constants::{
     ALL_PERM_FLAGS, ArmSmmuMode, BtiPageLeakReason, DEFAULT_TCR_T0SZ, DEFAULT_TTBR0_ADDR_SPACE_SZ,
     INVALID_PADDR, InterruptPolarity, InterruptTriggerMode, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE,
-    QueryAddressResult, RequireContiguousMapping, ZX_MAX_NAME_LEN, ZX_RSRC_KIND_MMIO,
-    is_page_rounded, round_up_page_size,
+    PAGE_SIZE_USIZE, QueryAddressResult, RequireContiguousMapping, ZX_MAX_NAME_LEN,
+    ZX_RSRC_KIND_MMIO, is_page_rounded, round_up_page_size,
 };
 #[cfg(any(ktest, not(is_kernel)))]
-pub(crate) use constants::{
-    IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, PAGE_SIZE_USIZE,
-};
+pub(crate) use constants::{IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE};
 pub(crate) use device_aspace::{
     DEFAULT_MAX_PAGE_CACHE_ENTRIES, DeviceAspace, MappedPin, MappingAllocation, TlbInvalidator,
 };

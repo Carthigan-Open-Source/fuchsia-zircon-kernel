@@ -31,6 +31,11 @@ kernel_rust_mod("arm_smmu_rs") {
     "v2/stream_match_reg.rs",
     "v2/unit_tests.rs",
     "v2/utils.rs",
+    "v3/mod.rs",
+    "v3/registers.rs",
+    "v3/structures.rs",
+    "v3/unit_tests.rs",
+    "v3/utils.rs",
   ]
   deps = [
     "//sdk/rust/zbi",

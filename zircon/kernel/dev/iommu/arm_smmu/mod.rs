@@ -11,12 +11,15 @@
 //!   boot mode parsing, and `SmmuEnv` environment abstractions reusable by both SMMUv2 and SMMUv3.
 //! - [`v2`]: ARM SMMUv2 controller, context bank, stream matching register group, BTI, PMT, and
 //!   register definitions.
+//! - [`v3`]: ARM SMMUv3 controller, stream table, context descriptors, queues, BTI, PMT, and
+//!   register and structure definitions.
 //! - [`unit_tests`]: Native Rust component unit tests for the in-kernel `#[ktest]` suite.
 
 pub(crate) mod common;
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) mod unit_tests;
 pub(crate) mod v2;
+pub(crate) mod v3;
 
 /// Validates `"kernel.arm-smmu-mode"` and creates, initializes, and registers all [`v2::SmmuV2`]
 /// instances described by `v2_configs`.

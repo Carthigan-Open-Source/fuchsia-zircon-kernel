@@ -1,0 +1,359 @@
+// Copyright 2026 The Fuchsia Authors
+//
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT
+
+//! Native Rust unit tests for the ARM SMMUv3 driver components.
+//!
+//! Like `arm_smmu/unit_tests.rs`, this module is shared between the standalone host test binary
+//! and the in-kernel `#[cfg(ktest)]` suite, so tests return `bool` rather than panicking.
+//!
+//! The expected values of the structure layout tests are written out as raw numbers worked out
+//! by hand from the tables in Arm IHI 0070H.a, not built from the driver's own field accessors.
+
+use debug::dprintf;
+use zx_status::Status;
+
+use super::registers::page1::{EventqCons, EventqProd};
+use super::registers::{
+    Aidr, CmdqBase, CmdqCons, CmdqProd, Cr0, Cr0Ack, Cr1, Cr2, EventqBase, EventqIrqCfg0, Gbpa,
+    Gerror, GerrorIrqCfg0, GerrorN, Idr0, Idr1, Idr3, Idr5, IrqCtrl, IrqCtrlAck, StrtabBase,
+    StrtabBaseCfg, oas_bits,
+};
+use super::structures::{
+    CdDw0, CdDw1, Cmd, EVT_F_PERMISSION, EVT_F_TRANSLATION, EventRecord, L1Std, SteConfig, SteDw0,
+    SteDw1, event_code_to_string,
+};
+use super::utils::{MAX_STREAMS_PER_BTI, StreamIdSet};
+
+macro_rules! check {
+    ($cond:expr) => {
+        if !($cond) {
+            dprintf!(INFO, "UNIT TEST FAILURE at {}:{}: {}\n", file!(), line!(), stringify!($cond));
+            return false;
+        }
+    };
+}
+
+macro_rules! check_eq {
+    ($left:expr, $right:expr) => {
+        match (&($left), &($right)) {
+            (left_val, right_val) => {
+                if !(*left_val == *right_val) {
+                    dprintf!(
+                        INFO,
+                        "UNIT TEST FAILURE at {}:{}: {} != {}\n",
+                        file!(),
+                        line!(),
+                        stringify!($left),
+                        stringify!($right)
+                    );
+                    return false;
+                }
+            }
+        }
+    };
+}
+
+/// Tests register offsets and a sample of field positions against IHI 0070H.a section 6.3.
+pub fn test_v3_registers() -> bool {
+    check_eq!(Idr0::OFFSET, 0x00);
+    check_eq!(Idr1::OFFSET, 0x04);
+    check_eq!(Idr3::OFFSET, 0x0c);
+    check_eq!(Idr5::OFFSET, 0x14);
+    check_eq!(Aidr::OFFSET, 0x1c);
+    check_eq!(Cr0::OFFSET, 0x20);
+    check_eq!(Cr0Ack::OFFSET, 0x24);
+    check_eq!(Cr1::OFFSET, 0x28);
+    check_eq!(Cr2::OFFSET, 0x2c);
+    check_eq!(Gbpa::OFFSET, 0x44);
+    check_eq!(IrqCtrl::OFFSET, 0x50);
+    check_eq!(IrqCtrlAck::OFFSET, 0x54);
+    check_eq!(Gerror::OFFSET, 0x60);
+    check_eq!(GerrorN::OFFSET, 0x64);
+    check_eq!(GerrorIrqCfg0::OFFSET, 0x68);
+    check_eq!(StrtabBase::OFFSET, 0x80);
+    check_eq!(StrtabBaseCfg::OFFSET, 0x88);
+    check_eq!(CmdqBase::OFFSET, 0x90);
+    check_eq!(CmdqProd::OFFSET, 0x98);
+    check_eq!(CmdqCons::OFFSET, 0x9c);
+    check_eq!(EventqBase::OFFSET, 0xa0);
+    check_eq!(EventqProd::OFFSET, 0xa8);
+    check_eq!(EventqCons::OFFSET, 0xac);
+    check_eq!(EventqIrqCfg0::OFFSET, 0xb0);
+
+    // IDR0: ST_LEVEL[28:27] = 1, STALL_MODEL[25:24] = 2, ASID16[12], COHACC[4], TTF[3:2] = 2,
+    // S1P[1].
+    let idr0 = Idr0::from_value((1 << 27) | (2 << 24) | (1 << 12) | (1 << 4) | (2 << 2) | (1 << 1));
+    check_eq!(idr0.st_level(), 1);
+    check_eq!(idr0.stall_model(), 2);
+    check_eq!(idr0.asid16(), 1);
+    check_eq!(idr0.cohacc(), 1);
+    check_eq!(idr0.ttf(), 2);
+    check_eq!(idr0.s1p(), 1);
+    check_eq!(idr0.s2p(), 0);
+
+    // IDR1: CMDQS[25:21] = 8, EVENTQS[20:16] = 7, SIDSIZE[5:0] = 16.
+    let idr1 = Idr1::from_value((8 << 21) | (7 << 16) | 16);
+    check_eq!(idr1.cmdqs(), 8);
+    check_eq!(idr1.eventqs(), 7);
+    check_eq!(idr1.sidsize(), 16);
+    check_eq!(idr1.tables_preset(), 0);
+
+    check_eq!(Idr3::from_value(1 << 10).ril(), 1);
+    check_eq!(Idr5::from_value((1 << 4) | 5).gran4k(), 1);
+    check_eq!(Idr5::from_value((1 << 4) | 5).oas(), 5);
+    check_eq!(oas_bits(5), Some(48));
+    check_eq!(oas_bits(0), Some(32));
+
+    let mut cr0 = Cr0::from_value(0);
+    cr0.set_smmuen(1).set_eventqen(1).set_cmdqen(1);
+    check_eq!(cr0.reg_value(), 0b1101);
+
+    let mut cr1 = Cr1::from_value(0);
+    cr1.set_table_sh(3).set_table_oc(1).set_table_ic(1).set_queue_sh(3).set_queue_oc(1);
+    cr1.set_queue_ic(1);
+    check_eq!(cr1.reg_value(), 0xd75);
+
+    let mut cr2 = Cr2::from_value(0);
+    cr2.set_ptm(1);
+    check_eq!(cr2.reg_value(), 0x4);
+
+    let mut gbpa = Gbpa::from_value(0);
+    gbpa.set_update(1).set_abort(1);
+    check_eq!(gbpa.reg_value(), 0x8010_0000);
+
+    let mut cfg = StrtabBaseCfg::from_value(0);
+    cfg.set_fmt(1).set_split(6).set_log2size(16);
+    check_eq!(cfg.reg_value(), (1 << 16) | (6 << 6) | 16);
+
+    let mut base = StrtabBase::from_value(0);
+    base.set_ra(1).set_addr(0x1234_5000 >> 6);
+    check_eq!(base.reg_value(), (1u64 << 62) | 0x1234_5000);
+
+    let mut cmdq = CmdqBase::from_value(0);
+    cmdq.set_ra(1).set_addr(0x8000_3000 >> 5).set_log2size(8);
+    check_eq!(cmdq.reg_value(), (1u64 << 62) | 0x8000_3000 | 8);
+
+    let cons = CmdqCons::from_value((2 << 24) | 0x1ff);
+    check_eq!(cons.err(), 2);
+    check_eq!(cons.rd(), 0x1ff);
+
+    let prod = EventqProd::from_value((1 << 31) | 0x85);
+    check_eq!(prod.ovflg(), 1);
+    check_eq!(prod.wr(), 0x85);
+    true
+}
+
+/// Tests the stream table entry, context descriptor, and level 1 descriptor encodings.
+pub fn test_v3_config_structures() -> bool {
+    // L1STD: L2Ptr[55:6], Span[4:0] = SPLIT + 1 = 7.
+    let l1 = L1Std::for_leaf(0x8765_4000);
+    check_eq!(l1.reg_value(), 0x8765_4007);
+    check!(l1.is_valid());
+    check_eq!(l1.leaf_paddr(), 0x8765_4000);
+    check!(!L1Std::from_value(0).is_valid());
+
+    // STE doubleword 0: V[0], Config[3:1], S1Fmt[5:4], S1ContextPtr[55:6], S1CDMax[63:59].
+    check_eq!(SteDw0::quiet_abort().reg_value(), 0x1);
+    check_eq!(SteDw0::bypass().reg_value(), 0x9);
+    let s1 = SteDw0::stage1(0x1_2345_6040);
+    check_eq!(s1.reg_value(), 0x1_2345_604b);
+    check_eq!(s1.cd_paddr(), 0x1_2345_6040);
+    check_eq!(s1.config(), SteConfig::Stage1);
+    check_eq!(s1.s1fmt(), 0);
+    check_eq!(s1.s1cdmax(), 0);
+    check!(s1.v());
+    // Every reserved `0b0xx` Config value behaves as abort.
+    check_eq!(SteDw0::from_value(0x7).config(), SteConfig::Abort);
+
+    // STE doubleword 1 (structure bit n is at bit n - 64): S1CIR[67:66] = 1, S1COR[69:68] = 1,
+    // S1CSH[71:70] = 3, S1STALLD[91], STRW[95:94] = 0, SHCFG[109:108] = 1, PRIVCFG[113:112] = 2.
+    check_eq!(SteDw1::driver_constant(true, true, true).reg_value(), 0x0002_1000_0800_00d4);
+    check_eq!(SteDw1::driver_constant(false, true, true).reg_value(), 0x0002_1000_0000_00d4);
+    // Without the privilege override, `PRIVCFG` is reserved and left zero.
+    check_eq!(SteDw1::driver_constant(false, false, true).reg_value(), 0x0000_1000_0000_00d4);
+    // Without the attribute-types override, `SHCFG` is also `RES0` and left zero.
+    check_eq!(SteDw1::driver_constant(false, false, false).reg_value(), 0x0000_0000_0000_00d4);
+
+    // CD doubleword 0: T0SZ[5:0] = 16, TG0[7:6] = 0, IR0[9:8] = 1, OR0[11:10] = 1,
+    // SH0[13:12] = 3, EPD0[14] = 0, T1SZ[21:16] = 16, TG1[23:22] = 2, EPD1[30], V[31],
+    // IPS[34:32] = 5, AA64[41], S[44] = 0, R[45], A[46], ASET[47], ASID[63:48].
+    let cd = CdDw0::stage1(0x5a03, 5, 16, true);
+    check_eq!(cd.reg_value(), 0x5a03_e205_c090_3510);
+    let quiet = CdDw0::stage1(0x5a03, 5, 16, false);
+    // Only R (bit 45) differs between the recording and the quiet form.
+    check_eq!(cd.reg_value() ^ quiet.reg_value(), 1 << 45);
+    check!(!quiet.r());
+    check!(quiet.v());
+    check!(!quiet.epd0());
+    check!(quiet.epd1());
+    check!(!quiet.ha());
+    check!(!quiet.hd());
+
+    // CD doubleword 1: TTB0[119:68] holds address bits [55:4].
+    let ttb = CdDw1::for_root(0x4_5678_9000);
+    check_eq!(ttb.reg_value(), 0x4_5678_9000);
+    check_eq!(ttb.root_paddr(), 0x4_5678_9000);
+    true
+}
+
+/// Tests command encodings against IHI 0070H.a chapter 4.
+pub fn test_v3_commands() -> bool {
+    let cmd = Cmd::cfgi_ste(0x1234, true);
+    check_eq!(cmd.dw0.reg_value(), 0x0000_1234_0000_0003);
+    check_eq!(cmd.dw1.reg_value(), 1);
+    check_eq!(cmd.dw0.stream_id(), 0x1234);
+    let cmd = Cmd::cfgi_ste(0xffff, false);
+    check_eq!(cmd.dw0.reg_value(), 0x0000_ffff_0000_0003);
+    check_eq!(cmd.dw1.reg_value(), 0);
+
+    let cmd = Cmd::cfgi_all();
+    check_eq!(cmd.dw0.reg_value(), 0x04);
+    check_eq!(cmd.dw1.reg_value(), 31);
+
+    let cmd = Cmd::tlbi_nh_asid(0x5a01);
+    check_eq!(cmd.dw0.reg_value(), 0x5a01_0000_0000_0011);
+    check_eq!(cmd.dw1.reg_value(), 0);
+
+    // Address[63:12] is at command bits [127:76], Leaf at bit 64.
+    let cmd = Cmd::tlbi_nh_va(0x5a01, 0x20_3000, false);
+    check_eq!(cmd.dw0.reg_value(), 0x5a01_0000_0000_0012);
+    check_eq!(cmd.dw1.reg_value(), 0x20_3000);
+    let cmd = Cmd::tlbi_nh_va(0x5a01, 0x20_3000, true);
+    check_eq!(cmd.dw1.reg_value(), 0x20_3001);
+
+    // Range form: SCALE[24:20], NUM[16:12], TG[75:74] = 1.
+    let cmd = Cmd::tlbi_nh_va_range(0x5a01, 0x20_3000, 3, 4, true);
+    check_eq!(cmd.dw0.reg_value(), 0x5a01_0000_0030_4012);
+    check_eq!(cmd.dw1.reg_value(), 0x20_3401);
+
+    check_eq!(Cmd::tlbi_nsnh_all().dw0.reg_value(), 0x30);
+    check_eq!(Cmd::tlbi_nsnh_all().dw1.reg_value(), 0);
+    check_eq!(Cmd::sync().dw0.reg_value(), 0x46);
+    check_eq!(Cmd::sync().dw1.reg_value(), 0);
+    true
+}
+
+/// Tests event record decoding against IHI 0070H.a section 7.3.
+pub fn test_v3_event_records() -> bool {
+    // F_PERMISSION (0x13) for StreamID 0x77: a read (RnW, bit 99), data (InD clear, bit 98),
+    // unprivileged (PnU clear, bit 97), stage 1 (S2 clear, bit 103), at input address 0x1234000.
+    let rec = EventRecord { dw: [(0x77u64 << 32) | 0x13, 1 << 35, 0x123_4000, 0] };
+    check_eq!(rec.code(), EVT_F_PERMISSION);
+    check_eq!(rec.stream_id(), 0x77);
+    check_eq!(rec.input_addr(), 0x123_4000);
+    check!(rec.syndrome().rnw());
+    check!(!rec.syndrome().ind());
+    check!(!rec.syndrome().pnu());
+    check!(!rec.syndrome().s2());
+    check!(rec.is_translation_fault());
+
+    let rec = EventRecord { dw: [(0xabcdu64 << 32) | 0x10, (1 << 34) | (1 << 33), 0, 0] };
+    check_eq!(rec.code(), EVT_F_TRANSLATION);
+    check_eq!(rec.stream_id(), 0xabcd);
+    check!(!rec.syndrome().rnw());
+    check!(rec.syndrome().ind());
+    check!(rec.syndrome().pnu());
+
+    let rec = EventRecord { dw: [0x0a, 0, 0, 0] };
+    check!(!rec.is_translation_fault());
+    check_eq!(event_code_to_string(rec.code()), "C_BAD_CD");
+    check_eq!(event_code_to_string(0x10), "F_TRANSLATION");
+    check_eq!(event_code_to_string(0xee), "UNKNOWN");
+    true
+}
+
+/// Tests [`StreamIdSet`] decoding, membership, intersection, and iteration.
+pub fn test_v3_stream_id_set() -> bool {
+    let single = StreamIdSet::from_bti_id(0x42, 16);
+    check!(single.is_ok());
+    let single = single.unwrap();
+    check_eq!(single.num_streams(), 1);
+    check!(single.contains(0x42));
+    check!(!single.contains(0x43));
+    check_eq!(single.value(), 0x42);
+    let mut it = single.iter();
+    check_eq!(it.next(), Some(0x42));
+    check_eq!(it.next(), None);
+
+    // Mask 0b101 over ID 0x15: masked `id` bits are canonicalized to zero (0x15 & !0x5 == 0x10),
+    // yielding {0x10, 0x11, 0x14, 0x15} in increasing order and canonical `value()` encoding.
+    let set = StreamIdSet::from_bti_id((0x5u64 << 32) | 0x15, 16);
+    check!(set.is_ok());
+    let set = set.unwrap();
+    check_eq!(set.id(), 0x10);
+    check_eq!(set.mask(), 0x5);
+    check_eq!(set.value(), (0x5u64 << 32) | 0x10);
+    check_eq!(set.num_streams(), 4);
+    let mut seen = [0u32; 4];
+    let mut count = 0;
+    for sid in set {
+        check!(count < seen.len());
+        seen[count] = sid;
+        count += 1;
+    }
+    check_eq!(count, 4);
+    check_eq!(seen, [0x10, 0x11, 0x14, 0x15]);
+    for sid in seen {
+        check!(set.contains(sid));
+    }
+    check!(!set.contains(0x12));
+    check!(!set.contains(0x18));
+
+    check!(set.intersects(StreamIdSet::single(0x14)));
+    check!(!set.intersects(StreamIdSet::single(0x16)));
+    check!(set.intersects(StreamIdSet::new(0x10, 0xf)));
+    check!(!set.intersects(StreamIdSet::new(0x20, 0xf)));
+    check!(StreamIdSet::new(0x12, 0x1).intersects(StreamIdSet::new(0x13, 0x0)));
+
+    // Bits at or above the SMMU's StreamID width are rejected, in the ID or the mask.
+    check_eq!(StreamIdSet::from_bti_id(0x1_0000, 16).err(), Some(Status::INVALID_ARGS));
+    check_eq!(StreamIdSet::from_bti_id(0x1_0000u64 << 32, 16).err(), Some(Status::INVALID_ARGS));
+    check!(StreamIdSet::from_bti_id(0xffff, 16).is_ok());
+    check_eq!(StreamIdSet::from_bti_id(0x100, 8).err(), Some(Status::INVALID_ARGS));
+
+    // At most 64 StreamIDs per BTI.
+    let max = StreamIdSet::from_bti_id(0x3fu64 << 32, 16);
+    check!(max.is_ok());
+    check_eq!(max.unwrap().num_streams(), MAX_STREAMS_PER_BTI);
+    check_eq!(max.unwrap().iter().count(), MAX_STREAMS_PER_BTI);
+    check_eq!(StreamIdSet::from_bti_id(0x7fu64 << 32, 16).err(), Some(Status::NOT_SUPPORTED));
+    true
+}
+
+/// In-kernel `k ut arm_smmu_v3` suite of the SMMUv3 tests which need no simulated hardware.
+#[cfg(ktest)]
+#[unittest::suite(name = "arm_smmu_v3")]
+mod ktest_suite {
+    /// Tests register offsets and field positions.
+    #[test]
+    fn registers() {
+        unittest::assert_true!(super::test_v3_registers());
+    }
+
+    /// Tests stream table entry and context descriptor encodings.
+    #[test]
+    fn config_structures() {
+        unittest::assert_true!(super::test_v3_config_structures());
+    }
+
+    /// Tests command encodings.
+    #[test]
+    fn commands() {
+        unittest::assert_true!(super::test_v3_commands());
+    }
+
+    /// Tests event record decoding.
+    #[test]
+    fn event_records() {
+        unittest::assert_true!(super::test_v3_event_records());
+    }
+
+    /// Tests StreamID set decoding and iteration.
+    #[test]
+    fn stream_id_set() {
+        unittest::assert_true!(super::test_v3_stream_id_set());
+    }
+}
