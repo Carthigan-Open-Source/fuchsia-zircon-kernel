@@ -4,7 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! SMMUv3 utility types: [`StreamIdSet`], the set of StreamIDs named by a BTI ID.
+//! SMMUv3 utility types: [`StreamIdSet`] (the set of StreamIDs named by a BTI ID) and
+//! [`LogLimiter`] (token-bucket rate limiter for unowned-stream event logging).
 
 use zx_status::Status;
 
@@ -148,5 +149,61 @@ impl IntoIterator for StreamIdSet {
     #[inline]
     fn into_iter(self) -> StreamIdSetIter {
         self.iter()
+    }
+}
+
+/// A limit on how often something is logged: a burst of [`LogLimiter::BURST`] messages at any
+/// rate, and one per [`LogLimiter::INTERVAL_NS`] after that. The allowance builds back up, one
+/// message per interval, while it is not being used.
+///
+/// It is a token bucket worked out from the time of each call, so it needs no timer.
+#[derive(Debug)]
+pub struct LogLimiter {
+    tokens: u32,
+    // The time up to which `tokens` has been topped up, or `None` before the first call.
+    filled_to_ns: Option<i64>,
+    suppressed: u64,
+}
+
+impl Default for LogLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LogLimiter {
+    /// How many messages may be logged in quick succession.
+    pub const BURST: u32 = 100;
+    /// How long it takes to earn one more.
+    pub const INTERVAL_NS: i64 = 1_000_000_000;
+
+    /// Constructs a limiter with its whole burst available.
+    pub const fn new() -> Self {
+        Self { tokens: Self::BURST, filled_to_ns: None, suppressed: 0 }
+    }
+
+    /// Asks to log one message at time `now_ns`. Returns `None` if it must be dropped, and
+    /// otherwise the number of messages dropped since the last one which was allowed.
+    #[must_use]
+    pub fn allow(&mut self, now_ns: i64) -> Option<u64> {
+        let filled_to_ns = *self.filled_to_ns.get_or_insert(now_ns);
+        let earned = now_ns.saturating_sub(filled_to_ns) / Self::INTERVAL_NS;
+        if earned > 0 {
+            let room = (Self::BURST - self.tokens) as i64;
+            if earned >= room {
+                // Full again. Time spent full earns nothing more.
+                self.tokens = Self::BURST;
+                self.filled_to_ns = Some(now_ns);
+            } else {
+                self.tokens += earned as u32;
+                self.filled_to_ns = Some(filled_to_ns + earned * Self::INTERVAL_NS);
+            }
+        }
+        if self.tokens == 0 {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return None;
+        }
+        self.tokens -= 1;
+        Some(core::mem::take(&mut self.suppressed))
     }
 }

@@ -47,7 +47,7 @@ use crate::arm_smmu::v3::structures::{
     Cmd, EventRecord, STRTAB_SPLIT, SteDw1, event_code_to_string,
 };
 use crate::arm_smmu::v3::utils::{
-    MAX_STREAM_ID_BITS, MAX_STREAMS_PER_BTI, StreamIdSet, poll_until,
+    LogLimiter, MAX_STREAM_ID_BITS, MAX_STREAMS_PER_BTI, StreamIdSet, poll_until,
 };
 
 /// Maximum number of handoff StreamID sets in [`ZbiDcfgArmSmmuV3Driver::handoff_stream_ids`].
@@ -286,6 +286,9 @@ pub struct SmmuV3 {
     /// dispatched in order and never race with quarantine release. Ordered before `lock`.
     #[mutex]
     pub(crate) event_lock: KMutex<SmmuRawMutex>,
+    // Limits the logging of events for streams which no BTI owns. See `dispatch_event`.
+    #[guarded_by(event_lock)]
+    pub(crate) unowned_event_log: LogLimiter,
 
     #[mutex]
     pub(crate) lock: KMutex<SmmuRawMutex>,
@@ -533,6 +536,7 @@ impl SmmuV3 {
             init_state: core::cell::UnsafeCell::new(SmmuInitState::default()),
             irq_cookies: core::cell::UnsafeCell::new([IrqCookie::default(); NUM_IRQS]),
             event_lock <- KMutex::init(),
+            unowned_event_log: KCell::new(LogLimiter::new()),
             lock <- KMutex::init(),
             user_mode_bound: KCell::new(false),
             hw_enabled: KCell::new(false),
@@ -1585,7 +1589,7 @@ impl SmmuV3 {
     /// `eventq_masked` untouched and returning `true` so the caller can re-schedule another DPC
     /// turn.
     fn process_events_bounded(&self, max_batches: Option<usize>) -> bool {
-        ksync::lock!(let _event_guard = self.lock_event_lock());
+        ksync::lock!(let mut event_guard = self.lock_event_lock());
         let mut batches_dispatched = 0usize;
         loop {
             let mut records = [EventRecord::default(); EVENT_RING_SIZE];
@@ -1661,14 +1665,18 @@ impl SmmuV3 {
                 return false;
             }
             for record in &records[..count] {
-                self.dispatch_event(record);
+                self.dispatch_event(&mut event_guard, record);
             }
             batches_dispatched += 1;
         }
     }
 
     /// Tells the BTI which owns the stream of an event record about it.
-    fn dispatch_event(&self, record: &EventRecord) {
+    fn dispatch_event(
+        &self,
+        event_guard: &mut core::pin::Pin<&mut SmmuV3EventLockGuard<'_>>,
+        record: &EventRecord,
+    ) {
         let target = {
             ksync::lock!(let guard = self.lock_lock());
             guard
@@ -1702,8 +1710,24 @@ impl SmmuV3 {
             // What is left is an event recorded just before its BTI was shut down (harmless),
             // or a sign that the stream table is not what we believe it to be (`C_BAD_STE`,
             // `F_STE_FETCH`). Because none of this can be driven by a device, short of `F_UUT`
-            // on hardware which reports it this way, these are logged every time, with no limit.
-            // If such hardware turns up, this is the place to add one.
+            // on hardware which reports it this way, a flood of these is not expected. The
+            // logging is limited all the same, for that hardware and for whatever else was not
+            // foreseen: the first hundred are logged as they come, and one a second after that.
+            // There is no stream to abort and nobody to quarantine, so limiting what is said is
+            // all there is to do.
+            let Some(not_logged) =
+                event_guard.as_mut().unowned_event_log_mut().allow(SmmuEnv::monotonic_ns())
+            else {
+                return;
+            };
+            if not_logged != 0 {
+                dprintf!(
+                    INFO,
+                    "{} : WARNING - {} event(s) for stream IDs no BTI owns were not logged.\n",
+                    self.name(),
+                    not_logged
+                );
+            }
             dprintf!(
                 INFO,
                 "{} : WARNING - received an event for stream ID {:#x}, but no BTI owns it.\n",

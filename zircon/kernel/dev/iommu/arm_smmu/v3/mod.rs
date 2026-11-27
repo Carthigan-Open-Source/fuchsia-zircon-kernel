@@ -47,8 +47,8 @@
 //!    pointer to it has completed.
 //!
 //! Every stream table entry which no BTI owns aborts its transactions without recording an
-//! event, so an event for a stream which no BTI owns is not expected. The event worker logs one
-//! and otherwise ignores it.
+//! event, so an event for a stream which no BTI owns is not expected. The event worker logs such
+//! events at a limited rate and otherwise ignores them.
 
 pub(crate) mod command_queue;
 pub(crate) mod context_descriptor;

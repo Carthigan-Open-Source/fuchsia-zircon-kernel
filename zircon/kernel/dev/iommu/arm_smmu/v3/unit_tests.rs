@@ -25,7 +25,7 @@ use super::structures::{
     CdDw0, CdDw1, Cmd, EVT_F_PERMISSION, EVT_F_TRANSLATION, EventRecord, L1Std, SteConfig, SteDw0,
     SteDw1, event_code_to_string,
 };
-use super::utils::{MAX_STREAMS_PER_BTI, StreamIdSet};
+use super::utils::{LogLimiter, MAX_STREAMS_PER_BTI, StreamIdSet};
 
 macro_rules! check {
     ($cond:expr) => {
@@ -323,6 +323,57 @@ pub fn test_v3_stream_id_set() -> bool {
     true
 }
 
+/// Tests [`LogLimiter`] burst, suppression, fractional refill, idle cap, and extreme timestamps.
+pub fn test_v3_log_limiter() -> bool {
+    let interval = LogLimiter::INTERVAL_NS;
+    let burst = LogLimiter::BURST;
+
+    // 1. Initial burst of `BURST` calls all succeed with 0 suppressed.
+    let mut lim = LogLimiter::new();
+    let t0 = 10_000_000_000i64;
+    for _ in 0..burst {
+        check_eq!(lim.allow(t0), Some(0));
+    }
+
+    // 2. Suppression before `INTERVAL_NS`, then recovery with suppressed count reported and reset.
+    check_eq!(lim.allow(t0), None);
+    check_eq!(lim.allow(t0 + interval - 1), None);
+    check_eq!(lim.allow(t0 + interval), Some(2));
+    check_eq!(lim.allow(t0 + interval), None);
+    check_eq!(lim.allow(t0 + 2 * interval), Some(1));
+
+    // 3. Partial refill preserves fractional remainder (1.5 intervals earns 1 token; another 0.5
+    //    intervals earns the next token).
+    let t1 = t0 + 2 * interval;
+    check_eq!(lim.allow(t1 + interval + interval / 2), Some(0));
+    check_eq!(lim.allow(t1 + interval + interval / 2), None);
+    check_eq!(lim.allow(t1 + 2 * interval), Some(1));
+
+    // 4. Idle refill caps at `BURST` without carrying excess credit.
+    let t2 = t1 + 1_000 * interval;
+    for _ in 0..burst {
+        check_eq!(lim.allow(t2), Some(0));
+    }
+    check_eq!(lim.allow(t2), None);
+
+    // 5. Non-monotonic (`now_ns < prev`) and extreme (`i64::MIN`, `i64::MAX`) timestamps.
+    check_eq!(lim.allow(t2 - interval), None);
+    let mut min_lim = LogLimiter::new();
+    for _ in 0..burst {
+        check_eq!(min_lim.allow(i64::MIN), Some(0));
+    }
+    check_eq!(min_lim.allow(i64::MIN), None);
+    check_eq!(min_lim.allow(i64::MIN + interval), Some(1));
+
+    let mut max_lim = LogLimiter::new();
+    for _ in 0..burst {
+        check_eq!(max_lim.allow(i64::MAX), Some(0));
+    }
+    check_eq!(max_lim.allow(i64::MAX), None);
+    check_eq!(max_lim.allow(i64::MAX - interval), None);
+    true
+}
+
 /// In-kernel `k ut arm_smmu_v3` suite of the SMMUv3 tests which need no simulated hardware.
 #[cfg(ktest)]
 #[unittest::suite(name = "arm_smmu_v3")]
@@ -355,5 +406,11 @@ mod ktest_suite {
     #[test]
     fn stream_id_set() {
         unittest::assert_true!(super::test_v3_stream_id_set());
+    }
+
+    /// Tests token-bucket event log rate limiting.
+    #[test]
+    fn log_limiter() {
+        unittest::assert_true!(super::test_v3_log_limiter());
     }
 }

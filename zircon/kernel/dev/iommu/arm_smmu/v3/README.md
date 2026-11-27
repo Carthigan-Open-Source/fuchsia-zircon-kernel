@@ -151,8 +151,8 @@ contrast, a translating BTI in fault mode (`CD.R == 0` with `STE.Config == 0b101
 ordinary stage-1 translation faults while still recording configuration/protocol events on that
 stream (`C_BAD_SUBSTREAMID`, `F_BAD_ATS_TREQ`, `F_TRANSL_FORBIDDEN`), which the BTI then handles by
 aborting its streams (`Config == 0b000`). Any event arriving for a stream no BTI owns (for
-instance, one recorded just before its BTI was shut down, or `F_UUT`) is logged and otherwise
-ignored.
+instance, one recorded just before its BTI was shut down, or `F_UUT`) is rate-limited in the log
+and otherwise ignored.
 
 Two things keep streams apart which are easy to get wrong and which QEMU does not check:
 
@@ -169,7 +169,7 @@ Two things keep streams apart which are easy to get wrong and which QEMU does no
 SmmuV3InstanceLock
   -> SmmuV3::event_lock        mutex     serializes `process_events` / `drain_events_bounded`
                                          across the event worker, `release_quarantine`, and
-                                         `shutdown_bti`
+                                         `shutdown_bti`; `unowned_event_log`
     -> SmmuV3::lock            mutex     stream table, context table, slot bitmap, BTI list
       -> SmmuV3Bti::pmt_lock   mutex     PMT lists, DeviceAspace
         -> SmmuV3Bti::lock     mutex     mode, StreamGroup, ContextDescriptor
@@ -208,11 +208,13 @@ they are taken. Event draining holds `SmmuV3::event_lock` across the drain-and-d
 serializing `event_worker` and `SmmuV3Bti::release_quarantine` so batches are dispatched in order
 and quarantine release cannot overtake a batch popped after `irq_lock` was dropped. Each DPC turn
 dispatches at most four 32-record batches (one full 128-record `EVENTQ`) before yielding back to
-the DPC queue if more remain. For each record, `dispatch_event` (called from `process_events_bounded`) finds the BTI
-which owns its stream in the `SmmuV3`'s list and hands it the record; the BTI logs it and acts on
-it. (A record for a BTI which has been shut down since, whose handoff events are muted, or whose
-streams are aborted already is dropped without a log line.) When it has nothing left it takes
-whatever is still in the hardware's queue, and when that is empty it unmasks the interrupt.
+the DPC queue if more remain. For each record, `dispatch_event` (called from
+`process_events_bounded`) finds the BTI which owns its stream in the `SmmuV3`'s list and hands it
+the record; the BTI logs it and acts on it. (A record for a BTI which has been shut down since,
+whose handoff events are muted, or whose streams are aborted already is dropped without a log
+line, and records for a stream no BTI owns are logged at a limited rate.) When it has nothing left
+it takes whatever is still in the hardware's queue, and when that is empty it unmasks the
+interrupt.
 
 What a BTI does about an event depends on the event (`SmmuV3Bti::handle_event_locked`):
 
