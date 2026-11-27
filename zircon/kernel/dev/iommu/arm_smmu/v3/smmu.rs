@@ -24,7 +24,7 @@ use pin_init::{pin_data, pinned_drop};
 use zx_status::Status;
 
 use crate::arm_smmu::common::env::SmmuWorker;
-use crate::arm_smmu::common::irq::{IrqDef, ZbiDcfgArmSmmuIrq};
+use crate::arm_smmu::common::irq::{IrqDef, ZbiDcfgArmSmmuIrq, configure_failure_hint};
 use crate::arm_smmu::common::utils::{Bitmask128, BtiMode};
 use crate::arm_smmu::common::{
     ArmSmmuMode, EscapedName, SmmuEnv, SmmuRawMutex, SmmuRawSpinLock, ZX_RSRC_KIND_MMIO,
@@ -1351,11 +1351,12 @@ impl SmmuV3 {
                 {
                     dprintf!(
                         INFO,
-                        "{} : Failed to configure IRQ num {:#04x} (flags {:#04x}, err {}).\n",
+                        "{} : Failed to configure IRQ num {:#04x} (flags {:#04x}, err {}). {}\n",
                         self.name(),
                         def.num,
                         def.flags,
-                        status.into_raw()
+                        status.into_raw(),
+                        configure_failure_hint(status)
                     );
                     return Err(status);
                 }

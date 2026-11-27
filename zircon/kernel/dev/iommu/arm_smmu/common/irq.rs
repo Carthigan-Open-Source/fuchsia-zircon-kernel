@@ -6,6 +6,8 @@
 
 //! ZBI interrupt descriptors and the parsed [`IrqDef`] shared by the SMMUv2 and SMMUv3 drivers.
 
+use zx_status::Status;
+
 use crate::arm_smmu::common::{InterruptPolarity, InterruptTriggerMode};
 
 /// ZBI ARM SMMU IRQ flag indicating rising-edge trigger (`ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE`).
@@ -32,6 +34,28 @@ pub struct IrqDef {
     pub num: u32,
     /// Interrupt flags (`ZBI_ARM_SMMU_IRQ_FLAGS_*`).
     pub flags: u32,
+}
+
+/// Returns the suffix for a log line when `configure_interrupt` fails.
+///
+/// Active-low and falling-edge are both "low", and an interrupt controller need not take them:
+/// Zircon's GIC drivers (v2 and v3) refuse any polarity but high (`ZX_ERR_NOT_SUPPORTED` from
+/// `configure_interrupt`), since a GIC only senses active-high levels and rising edges and a line
+/// of the other sense is inverted before it gets there. Boot data which describes an SMMU
+/// interrupt as active-low or falling-edge therefore makes that SMMU fail to initialize, and it is
+/// not created. The flags are passed on as given rather than "corrected": whether the line really
+/// is inverted on the way is the boot data's to say, and not something to guess.
+///
+/// Only `Status::NOT_SUPPORTED` gets the trigger-mode/polarity explanation; other errors (such as
+/// `Status::INVALID_ARGS` for a bad vector) just report that the SMMU will not be used.
+pub fn configure_failure_hint(status: Status) -> &'static str {
+    if status == Status::NOT_SUPPORTED {
+        "The interrupt controller did not accept its trigger mode or polarity \
+        (a GIC takes active-high and rising-edge only; check the flags in the boot data). \
+        This SMMU will not be used."
+    } else {
+        "This SMMU will not be used."
+    }
 }
 
 impl IrqDef {
@@ -63,7 +87,8 @@ impl IrqDef {
         }
     }
 
-    /// Returns the [`InterruptPolarity`] for this IRQ.
+    /// Returns the [`InterruptPolarity`] for this IRQ: [`InterruptPolarity::High`] for
+    /// rising-edge or active-high, and [`InterruptPolarity::Low`] otherwise.
     #[inline]
     pub const fn polarity(&self) -> InterruptPolarity {
         if (self.flags & (ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE | ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH))

@@ -30,6 +30,7 @@ use crate::arm_smmu::common::env::{SmmuWaitEvent, SmmuWorker};
 pub(crate) use crate::arm_smmu::common::irq::{
     IrqDef, ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH, ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW,
     ZBI_ARM_SMMU_IRQ_FLAGS_FALLING_EDGE, ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE, ZbiDcfgArmSmmuIrq,
+    configure_failure_hint,
 };
 use crate::arm_smmu::common::utils::poll_until;
 use crate::arm_smmu::common::{
@@ -1621,6 +1622,26 @@ impl SmmuV2 {
         // `>= num_cbs` can only be for a bank beyond `total_os_cbs`.)
         self.allocate_context_irqs(context_irqs, num_cbs)?;
 
+        // Register all of our interrupts, with their lines masked. If anything goes wrong after
+        // this, be sure to give them all back.
+        //
+        // This comes before the first write to the hardware, and before its registers are
+        // reserved, on purpose. Registering can fail: the boot data may describe an interrupt in
+        // a way the interrupt controller does not take (`configure_failure_hint`). An SMMU we then do
+        // not create must be left exactly as it was found, for whoever has to make do without
+        // us; it used to be left with `SMMU_sCR0` rewritten to fault every unmatched stream and
+        // nobody behind it.
+        let mut cleanup_irqs = zr::defer(|| self.unregister_interrupts());
+        self.register_global_irqs()?;
+        // The context fault interrupt handlers defer their work to `fault_worker`.
+        // SAFETY: `self` is pinned on the heap, and `unregister_interrupts` stops the worker
+        // before `self` can be dropped. Only `init` and teardown start and stop it, and never
+        // concurrently.
+        unsafe {
+            self.fault_worker.start(fault_worker_thunk, core::ptr::from_ref(self).cast());
+        }
+        self.register_context_irqs()?;
+
         // Reserve our registers so that they cannot be accessed by user mode.
         SmmuEnv::root_resource_filter_add_deny_region(
             self.phys_reg_base,
@@ -1663,19 +1684,6 @@ impl SmmuV2 {
             .set_compindexenable(0) // Disabled compressed StreamID matching (eg; use the SMRs)
             .write_to(&gr0_base);
         SmmuEnv::device_memory_barrier();
-
-        // Register all of our interrupts. If anything goes wrong after this, be sure
-        // to give them all back.
-        let mut cleanup_irqs = zr::defer(|| self.unregister_interrupts());
-        self.register_global_irqs()?;
-        // The context fault interrupt handlers defer their work to `fault_worker`.
-        // SAFETY: `self` is pinned on the heap, and `unregister_interrupts` stops the worker
-        // before `self` can be dropped. Only `init` and teardown start and stop it, and never
-        // concurrently.
-        unsafe {
-            self.fault_worker.start(fault_worker_thunk, core::ptr::from_ref(self).cast());
-        }
-        self.register_context_irqs()?;
 
         // Go over the list of "handoff stream IDs" passed to us and adopt all of the
         // associated stream match register groups and context banks so that they are
@@ -1948,12 +1956,13 @@ impl SmmuV2 {
             {
                 dprintf!(
                     INFO,
-                    "{} : Failed to configure {} IRQ num {:#04x} (flags {:#04x}, err {}).\n",
+                    "{} : Failed to configure {} IRQ num {:#04x} (flags {:#04x}, err {}). {}\n",
                     self.name(),
                     V::KIND,
                     def.num,
                     def.flags,
-                    status.into_raw()
+                    status.into_raw(),
+                    configure_failure_hint(status)
                 );
                 return Err(status);
             }
