@@ -1172,9 +1172,8 @@ impl KTrace {
 
     /// Starts, stops, or rewinds the global ktrace buffer according to `action`.
     ///
-    /// When `action` is `KTRACE_ACTION_START` or `KTRACE_ACTION_START_CIRCULAR`, `options`
-    /// specifies the category group bitmask (`0` selects `KTRACE_GRP_ALL`); otherwise `options` is
-    /// ignored.
+    /// When `action == KTRACE_ACTION_START`, `options` specifies the category group bitmask (`0`
+    /// selects `KTRACE_GRP_ALL`); otherwise `options` is ignored.
     pub fn control(action: u32, options: u32) -> Result<(), Status> {
         GLOBAL_KTRACE.control_impl(action, options)
     }
@@ -1208,7 +1207,7 @@ impl KTrace {
 
     fn control_impl(&self, action: u32, options: u32) -> Result<(), Status> {
         match action {
-            KTRACE_ACTION_START | KTRACE_ACTION_START_CIRCULAR => {
+            KTRACE_ACTION_START => {
                 let categories = if options != 0 { options } else { KTRACE_GRP_ALL };
                 self.start_impl(categories)
             }

@@ -64,7 +64,6 @@ zx_library("svc") {
     "//src/sys/component_manager/tests/rights/*",
     "//src/sys/component_manager/tests/security_policy/capability_allowlist/*",
     "//src/virtualization/packages/*",
-    "//zircon/system/ulib/ktrace/*",
     "//zircon/system/ulib/profile/*",
   ]
   public_deps = [

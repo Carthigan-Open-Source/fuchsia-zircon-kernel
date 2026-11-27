@@ -38,4 +38,3 @@ pub const KTRACE_GRP_SCHEDULER_DEMAND: u32 = 1 << KTRACE_GRP_SCHEDULER_DEMAND_BI
 pub const KTRACE_ACTION_START: u32 = 1; // options = grpmask, 0 = all
 pub const KTRACE_ACTION_STOP: u32 = 2; // options ignored
 pub const KTRACE_ACTION_REWIND: u32 = 3; // options ignored
-pub const KTRACE_ACTION_START_CIRCULAR: u32 = 5; // options = grpmask, 0 = all

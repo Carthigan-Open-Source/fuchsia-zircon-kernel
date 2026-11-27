@@ -66,7 +66,6 @@ fx_cc_source_library_zx(
         "//src/sys/component_manager/tests/rights:__subpackages__",
         "//src/sys/component_manager/tests/security_policy/capability_allowlist:__subpackages__",
         "//src/virtualization/packages:__subpackages__",
-        "//zircon/system/ulib/ktrace:__subpackages__",
         "//zircon/system/ulib/profile:__subpackages__",
     ],
     deps = [
