@@ -844,10 +844,12 @@ mod ktrace_tests {
         assert_eq!(2, init_hdr.record_size());
         assert_eq!(ticks_per_second() as u64, init_payload[0]);
 
-        // SAFETY: LLD synthesizes the `__fxt_interned_string_table` bounds (anchored by
-        // `EMPTY_SECTION_ANCHOR`, with relocations applied by `physboot`), all non-empty entries
-        // are immutable `'static` `InternedString`s under the ELF/LLVM `#[used]`
-        // (`SHF_GNU_RETAIN`) linker-section TCB premise, and `-asan-globals=0` /
+        // SAFETY: `zircon/kernel/kernel.ld` aligns the table start with `ALIGN(8)`, retains all
+        // entries via `KEEP(*(__fxt_interned_string_table))`, and places the table in
+        // `.data.rel.ro` (`PT_GNU_RELRO`, relocated and hardware write-protected by `physboot`).
+        // All contributors (`intern_string!`, `declare_interned_string!`, C++
+        // `FXT_INTERNED_STRING_SECTION`) emit initialized, immutable `'static` `InternedString`s
+        // aligned to 8 bytes with no overaligned inputs, and `-asan-globals=0` /
         // `no_sanitize("address")` prevents sanitizer redzone padding.
         let expected_strings = unsafe { InternedString::iter_section() }
             .filter(|s| {

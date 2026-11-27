@@ -1347,18 +1347,19 @@ impl KTrace {
 
         // 3. Interned string records.
         // SAFETY:
-        // - LLD synthesizes `[__start___fxt_interned_string_table,
-        //   __stop___fxt_interned_string_table)` for the orphan `__fxt_interned_string_table`
-        //   section anchored by `EMPTY_SECTION_ANCHOR` (`zircon/kernel/kernel.ld`), and `physboot`
-        //   applies all kernel ELF relocations before `lk_main`.
+        // - `zircon/kernel/kernel.ld` aligns the table start with `ALIGN(8)`, retains all entries
+        //   via `KEEP(*(__fxt_interned_string_table))`, and defines
+        //   `[__start___fxt_interned_string_table, __stop___fxt_interned_string_table)` inside
+        //   `.data.rel.ro`. `physboot` applies all kernel ELF relocations before `lk_main` and
+        //   hardware write-protects `PT_GNU_RELRO`, preventing any mutable aliases.
         // - All non-empty `__fxt_interned_string_table` entries in the kernel come from
         //   `intern_string!`, `declare_interned_string!`, or C++ `FXT_INTERNED_STRING_SECTION`,
-        //   emitting contiguous, initialized, immutable `'static` `InternedString`s under the
-        //   ELF/LLVM `#[used]` (`SHF_GNU_RETAIN`) linker-section TCB premise with no mutable
-        //   aliases.
+        //   each emitting an initialized, immutable `'static` `InternedString` with alignment
+        //   `align_of::<InternedString>() == 8` and no overaligned inputs, so entries are packed
+        //   contiguously with no inter-entry padding.
         // - Kernel KASAN builds pass `-asan-globals=0`
         //   (`//zircon/kernel/lib/instrumentation/asan:kasan`), and C++ `SPECIAL_SECTION` sets
-        //   `no_sanitize("address")`.
+        //   `no_sanitize("address")`, preventing sanitizer global redzone padding.
         for interned_string in unsafe { InternedString::iter_section() } {
             let id = interned_string.id();
             if id == InternedString::INVALID_ID || id > InternedString::MAX_ID {
