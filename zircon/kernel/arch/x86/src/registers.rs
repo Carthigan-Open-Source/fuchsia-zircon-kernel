@@ -46,6 +46,7 @@ pub const X86_EFER_SCE: u64 = 0x00000001; /* enable SYSCALL */
 pub const X86_EFER_LME: u64 = 0x00000100; /* long mode enable */
 pub const X86_EFER_LMA: u64 = 0x00000400; /* long mode active */
 pub const X86_EFER_NXE: u64 = 0x00000800; /* to enable execute disable bit */
+pub const X86_EFER_SVME: u64 = 0x00001000; /* enable SVM */
 pub const X86_MSR_IA32_PLATFORM_ID: u32 = 0x00000017; /* platform id */
 pub const X86_MSR_IA32_APIC_BASE: u32 = 0x0000001b; /* APIC base physical address */
 pub const X86_MSR_IA32_TSC_ADJUST: u32 = 0x0000003b; /* TSC adjust */
@@ -149,6 +150,10 @@ pub const X86_MSR_IA32_TSC_AUX: u32 = 0xc0000103; /* TSC aux */
 pub const X86_MSR_IA32_PM_ENABLE: u32 = 0x00000770; /* enable/disable HWP */
 pub const X86_MSR_IA32_HWP_CAPABILITIES: u32 = 0x00000771; /* HWP performance range enumeration */
 pub const X86_MSR_IA32_HWP_REQUEST: u32 = 0x00000774; /* power manage control hints */
+pub const X86_MSR_AMD_VM_CR: u32 = 0xc0010114; /* AMD SVM control register */
+pub const X86_MSR_AMD_VM_CR_LOCK: u64 = 1 << 3; /* Lock SVMDIS and LOCK bits until reset */
+pub const X86_MSR_AMD_VM_CR_SVMDIS: u64 = 1 << 4; /* Disable SVM */
+pub const X86_MSR_AMD_VM_HSAVE_PA: u32 = 0xc0010117; /* AMD SVM host state-save area phys addr */
 pub const X86_MSR_AMD_VIRT_SPEC_CTRL: u32 = 0xc001011f; /* AMD speculative execution controls */
 /* See IA32_SPEC_CTRL */
 pub const X86_CR4_PSE: u64 = 0xffffffef; /* Disabling PSE bit in the CR4 */
@@ -177,8 +182,11 @@ pub const X86_MSR_AMD_LS_CFG: u32 = 0xc0011020; /* Load/store unit configuration
 pub const X86_AMD_LS_CFG_F15H_SSBD: u64 = 1 << 54;
 pub const X86_AMD_LS_CFG_F16H_SSBD: u64 = 1 << 33;
 pub const X86_AMD_LS_CFG_F17H_SSBD: u64 = 1 << 10;
+pub const X86_MSR_AMD_SYSCFG: u32 = 0xc0010010; /* AMD System Configuration */
 pub const X86_MSR_K7_HWCR: u32 = 0xc0010015; /* AMD Hardware Configuration */
 pub const X86_MSR_K7_HWCR_CPB_DISABLE: u64 = 1 << 25; /* Set to disable turbo ('boost') */
+pub const X86_MSR_AMD_TOP_MEM: u32 = 0xc001001a; /* AMD Top of Memory */
+pub const X86_MSR_AMD_TOP_MEM2: u32 = 0xc001001d; /* AMD Top of Memory 2 */
 
 // KVM MSRs
 pub const X86_MSR_KVM_PV_EOI_EN: u32 = 0x4b564d04; /* Enable paravirtual fast APIC EOI */

@@ -6,15 +6,16 @@
 
 //! Pages of physical memory used by the hypervisor.
 
+use core::array;
 use core::mem::{align_of, size_of};
 use core::ops::{Deref, DerefMut};
 use core::ptr::{self, NonNull};
-use pin_init::Init;
+use pin_init::{Init, stack_pin_init};
 use zr::static_assert;
 use zx_status::Status;
 
 use crate::kernel::types::PAddr;
-use crate::vm::page::VmPagePtr;
+use crate::vm::page::{VmPageDoublyLinkedList, VmPagePtr};
 use crate::vm::page_state::VmPageState;
 use crate::vm::{physmap, pmm};
 
@@ -255,12 +256,207 @@ impl<T> Drop for PagePtr<T> {
     }
 }
 
-/// Unit tests for `Page` and `PagePtr`.
+/// A wired, physically contiguous run of `N` pages of physical memory, which is freed when dropped.
+///
+/// AMD SVM hardware strictly requires physically contiguous memory for guest permission maps:
+/// the VMCB points to the 12 KiB (3-page) I/O permission map via a single 4-KiB-aligned physical
+/// base address (`IOPM_BASE_PA` at offset `0x040`) and to the 8 KiB (2-page) MSR permission map
+/// via a single 4-KiB-aligned physical base address (`MSRPM_BASE_PA` at offset `0x048`), which
+/// the CPU indexes directly in physical memory without virtual or scatter-gather mappings (AMD
+/// APM Vol. 2, Sections 15.10 and 15.11). Single-page structures (such as VMCBs, HSAVE areas,
+/// and Intel VMX bitmaps) should continue to use [`Page`] or [`PagePtr`].
+///
+/// `ContiguousPages<N>` stores `[VmPagePtr; N]` inline (`8 * N` bytes) and constructs and returns
+/// itself by value on the kernel stack, so it is intended only for small `N` (such as `2` and `3`).
+#[derive(Debug)]
+pub struct ContiguousPages<const N: usize> {
+    /// The `N` allocated pages in strictly ascending physical address order.
+    // Safety invariant: All `N` entries are distinct (`pages[i].paddr() == pa + i * page::SIZE`)
+    // pointers to valid, live, allocated (unfreed), non-loaned PMM `VmPage`s in the `WIRED` state
+    // that are not in any page queue or intrusive list and are exclusively owned by this
+    // `ContiguousPages` until freed once in `Drop::drop`.
+    pages: [VmPagePtr; N],
+    /// The physical address of the first page in the contiguous run.
+    // Safety invariant: `N >= 2`, `N * page::SIZE <= isize::MAX as usize`, `pa` is non-zero and
+    // `page::SIZE`-aligned, `pa.0 + N * page::SIZE` does not overflow `usize`, and
+    // `[pa, pa + N * page::SIZE)` is a physically contiguous RAM run whose kernel physmap range
+    // `[paddr_to_physmap(pa), paddr_to_physmap(pa) + N * page::SIZE)` is valid, non-null,
+    // `page::SIZE`-aligned, and does not wrap `usize`.
+    pa: PAddr,
+}
+
+// SAFETY: `pa` (`PAddr`) is `Send`. Every `VmPagePtr` in `pages` points to permanently resident,
+// non-thread-bound PMM arena bookkeeping exclusively owned by `self`, and `Drop` frees the pages
+// via `pmm::free_list`, which synchronizes deallocation into the global PMM from any thread.
+unsafe impl<const N: usize> Send for ContiguousPages<N> {}
+// SAFETY: `pa` (`PAddr`) is `Sync`, neither field has interior mutability or is mutated through
+// `&ContiguousPages<N>`, and `#[derive(Debug)]` formats `VmPagePtr` addresses without
+// dereferencing `VmPage`. Accesses to the mapped page memory go through raw pointers from
+// `virtual_address`, which callers must synchronize externally.
+unsafe impl<const N: usize> Sync for ContiguousPages<N> {}
+
+impl<const N: usize> ContiguousPages<N> {
+    /// Total size of the contiguous run in bytes (`N * page::SIZE`).
+    ///
+    /// Evaluating this constant enforces `N >= 2` (single-page allocations should use [`Page`] or
+    /// [`PagePtr`]) and `N * page::SIZE <= isize::MAX as usize` at compile time.
+    pub const SIZE: usize = {
+        assert!(N >= 2);
+        assert!(N <= (isize::MAX as usize) / page::SIZE);
+        N * page::SIZE
+    };
+
+    /// Allocates `N` wired, physically contiguous pages and fills them with `fill`.
+    ///
+    /// Returns `Err(Status::NO_MEMORY)` if no contiguous run of `N` free pages is available
+    /// (mapping `Status::NOT_FOUND` from `pmm::alloc_contiguous` for consistency with
+    /// [`Page::alloc`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pmm::alloc_contiguous` returns an unaligned, zero, overflowing, or
+    /// non-physmap-backed physical address range, a null or unaligned physmap address, a loaned
+    /// page, or a non-contiguous page list whose length does not equal `N`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When this returns `Ok(pages)`, `0 < Self::SIZE <= isize::MAX as usize`, `pages` exclusively
+    /// owns a physically contiguous run of `N` wired, non-loaned pages at
+    /// `[pages.physical_address(), pages.physical_address() + Self::SIZE)` that remain live,
+    /// wired, and mapped in the kernel physmap until `pages` is dropped, and all `Self::SIZE`
+    /// bytes at `pages.virtual_address()` are initialized to `fill`.
+    pub fn alloc(fill: u8) -> Result<Self, Status> {
+        let _ = Self::SIZE;
+
+        stack_pin_init!(let list = VmPageDoublyLinkedList::new());
+        let pa =
+            pmm::alloc_contiguous(N, 0, page::SHIFT as u8, list.as_mut()).map_err(|status| {
+                if status == Status::NOT_FOUND { Status::NO_MEMORY } else { status }
+            })?;
+        assert!(
+            pa.0 != 0 && page::is_page_rounded(pa.0),
+            "pmm::alloc_contiguous returned invalid physical address {:#x}",
+            pa.0
+        );
+        let end_pa =
+            pa.0.checked_add(Self::SIZE)
+                .expect("pmm::alloc_contiguous physical range overflowed usize");
+        assert!(
+            physmap::is_physmap_phys_addr(PAddr(end_pa - 1))
+                && physmap::physmap_base().checked_add(end_pa).is_some(),
+            "pmm::alloc_contiguous physical range [{:#x}, {:#x}) is outside valid physmap",
+            pa.0,
+            end_pa
+        );
+        let va = physmap::paddr_to_physmap(pa);
+        assert!(
+            va.0 != 0 && page::is_page_rounded(va.0),
+            "pmm::alloc_contiguous physmap address {:#x} is null or unaligned",
+            va.0
+        );
+
+        let pages = array::from_fn(|i| {
+            let page_nn = list
+                .as_mut()
+                .pop_front()
+                .expect("pmm::alloc_contiguous returned fewer than N pages");
+            let page = VmPagePtr::new(page_nn);
+            // SAFETY: `page` was just popped from `list` as a valid, live PMM `VmPage` exclusively
+            // owned by this function, so inspecting its physical address is safe.
+            let page_pa = unsafe { page.paddr() };
+            // `pa.0 + Self::SIZE` did not overflow above and `i < N`, so `pa.0 + i * page::SIZE`
+            // cannot overflow.
+            assert_eq!(page_pa.0, pa.0 + i * page::SIZE);
+            // SAFETY: `page` is a valid, live PMM `VmPage` exclusively owned by this function, so
+            // inspecting its loaned flag is safe.
+            let is_loaned = unsafe { page.is_loaned() };
+            assert!(!is_loaned, "pmm::alloc_contiguous returned a loaned page");
+            // SAFETY: `page` is a valid, live PMM `VmPage` exclusively owned by this function;
+            // transitioning it to `VmPageState::WIRED` establishes the `WIRED` state postcondition.
+            unsafe { page.set_state(VmPageState::WIRED) };
+            page
+        });
+        assert!(list.is_empty(), "pmm::alloc_contiguous returned more than N pages");
+
+        let dst: *mut u8 = physmap::paddr_to_physmap_mut(pa);
+        // SAFETY: `dst` has address `va`, which is verified above to be non-null and
+        // `page::SIZE`-aligned (and therefore aligned for `u8`). By the physmap bounds and
+        // overflow checks above, `[dst, dst + Self::SIZE)` lies within a single non-wrapping
+        // kernel physmap mapping of the `N` newly allocated pages, with
+        // `2 * page::SIZE <= Self::SIZE <= isize::MAX as usize` (enforced by `Self::SIZE`). No
+        // other reference exists before `Self` is returned, so we have exclusive write access, and
+        // after this call all `Self::SIZE` bytes are initialized to `fill`.
+        unsafe { ptr::write_bytes(dst, fill, Self::SIZE) };
+
+        Ok(Self { pages, pa })
+    }
+
+    /// Returns the address of the first page in the kernel physmap.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Returns a non-null, `page::SIZE`-aligned pointer to the start of a single non-wrapping
+    /// contiguous kernel physmap mapping of `Self::SIZE` bytes (`0 < Self::SIZE <= isize::MAX as
+    /// usize`), corresponding to `[self.physical_address(), self.physical_address() +
+    /// Self::SIZE)`. The memory is valid for both reads and writes and remains live, wired, and
+    /// mapped until `self` is dropped. Callers accessing this memory through `&self` must
+    /// synchronize concurrent reads and writes externally.
+    #[inline]
+    pub fn virtual_address<T>(&self) -> *mut T {
+        physmap::paddr_to_physmap_mut(self.pa)
+    }
+
+    /// Returns the physical address of the first page.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Returns a non-zero, `page::SIZE`-aligned physical address `pa` such that `pa.0 + Self::SIZE`
+    /// does not overflow `usize`, `0 < Self::SIZE <= isize::MAX as usize`, and
+    /// `[pa, pa + Self::SIZE)` is a physically contiguous run of `N` wired, non-loaned RAM pages
+    /// mapped in the kernel physmap that remain live and wired until `self` is dropped.
+    #[inline]
+    pub fn physical_address(&self) -> PAddr {
+        self.pa
+    }
+}
+
+impl<const N: usize> Drop for ContiguousPages<N> {
+    fn drop(&mut self) {
+        stack_pin_init!(let list = VmPageDoublyLinkedList::new());
+        for &page in &self.pages {
+            // SAFETY: By `self.pages`'s safety invariant, every `page` points to a valid, live
+            // `VmPage` outliving `list` that is not in any page queue or intrusive list; all `N`
+            // entries in `self.pages` are distinct (strictly ascending physical addresses), so no
+            // earlier iteration pushed the same page onto `list`; by `VmPage`'s documented
+            // VM-wide invariant (`zircon/kernel/vm/page.rs`), `&mut VmPage` is never formed; and
+            // `VmPage` is statically arena-resident and never moved or dropped.
+            unsafe { list.as_mut().push_back_raw(page.as_non_null()) };
+        }
+        // SAFETY: `list` started empty and now holds only the `N` valid, allocated (unfreed),
+        // non-loaned PMM pages exclusively owned by `self`, none of which are in any page queue;
+        // `Drop::drop` runs at most once, transferring exclusive ownership to `pmm::free_list`,
+        // which empties `list` before `list`'s `PinnedDrop` runs.
+        unsafe { pmm::free_list(list) };
+    }
+}
+
+/// Unit tests for `Page`, `PagePtr`, and `ContiguousPages`.
 #[cfg(ktest)]
 #[unittest::suite(name = "hypervisor_page")]
 mod tests {
-    use super::{Page, PagePtr};
-    use unittest::{assert_ok, expect_eq, expect_false, expect_ne, expect_true};
+    use super::{ContiguousPages, Page, PagePtr};
+    use crate::kernel::types::{PAddr, VAddr};
+    use crate::vm::page_state::VmPageState;
+    use crate::vm::{physmap, pmm};
+    use unittest::{
+        assert_ok, expect_eq, expect_false, expect_ne, expect_true, unwrap_ok, unwrap_some,
+    };
+
+    const _: () = {
+        const fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ContiguousPages<2>>();
+        assert_send_sync::<ContiguousPages<3>>();
+    };
 
     #[repr(C)]
     #[derive(pin_init::Zeroable)]
@@ -306,5 +502,58 @@ mod tests {
         assert_ok!(init_ptr.alloc_init(pin_init::init!(TestStruct { a: 123, b: 456 })));
         expect_eq!(init_ptr.a, 123);
         expect_eq!(init_ptr.b, 456);
+    }
+
+    fn verify_contiguous_pages<const N: usize>(fill: u8) -> bool {
+        unittest::subtest!(|| {
+            let pages = unwrap_ok!(ContiguousPages::<N>::alloc(fill));
+
+            let base_pa = pages.physical_address();
+            expect_ne!(0, base_pa.0);
+            expect_eq!(0, base_pa.0 % page::SIZE);
+
+            let va = pages.virtual_address::<u8>();
+            expect_eq!(0, va.addr() % page::SIZE);
+            expect_eq!(physmap::physmap_to_paddr(VAddr(va.addr())).0, base_pa.0);
+
+            // Verify every page in the run is physically contiguous and in the `WIRED` state.
+            for i in 0..N {
+                let expected_pa = PAddr(base_pa.0 + i * page::SIZE);
+                let vm_page = unwrap_some!(pmm::paddr_to_vm_page(expected_pa));
+                // SAFETY: `pages` exclusively owns the `N` wired pages in
+                // `[base_pa, base_pa + ContiguousPages::<N>::SIZE)`, so `vm_page` is a valid, live
+                // PMM `VmPage` owned by `pages` and inspecting its physical address is safe.
+                let actual_pa = unsafe { vm_page.paddr() };
+                expect_eq!(actual_pa.0, expected_pa.0);
+                expect_true!(vm_page.state() == VmPageState::WIRED);
+            }
+
+            // Verify the entire `N * page::SIZE` range was initialized with `fill`.
+            // SAFETY: By `ContiguousPages::alloc` and `ContiguousPages::virtual_address`'s
+            // safety-usable invariants, `va` is non-null and aligned for `u8` (align 1), points to
+            // a single non-wrapping contiguous allocation of `ContiguousPages::<N>::SIZE <=
+            // isize::MAX as usize` bytes initialized to `fill` and valid for reads, nothing else
+            // mutates this memory, and `bytes` is dropped before `drop(pages)`.
+            let bytes = unsafe { core::slice::from_raw_parts(va, ContiguousPages::<N>::SIZE) };
+            expect_true!(bytes.iter().all(|&b| b == fill));
+
+            drop(pages);
+        })()
+    }
+
+    /// Verifies `ContiguousPages<2>` allocation, fill, contiguity, alignment, and drop cleanup.
+    #[test]
+    fn contiguous_pages_two() {
+        for fill in [0x00, 0xff, 0xa5] {
+            expect_true!(verify_contiguous_pages::<2>(fill));
+        }
+    }
+
+    /// Verifies `ContiguousPages<3>` allocation, fill, contiguity, alignment, and drop cleanup.
+    #[test]
+    fn contiguous_pages_three() {
+        for fill in [0x00, 0xff, 0x5a] {
+            expect_true!(verify_contiguous_pages::<3>(fill));
+        }
     }
 }

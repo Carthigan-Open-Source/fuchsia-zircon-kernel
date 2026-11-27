@@ -336,6 +336,8 @@ pub enum X86CpuidLeafNum {
     ExtPowerManagement = 0x8000_0007,
     /// Virtual and Physical Address Sizes (`0x80000008`).
     ExtAddressSizes = 0x8000_0008,
+    /// AMD SVM Revision and Feature Identification (`0x8000000a`).
+    SvmFeatures = 0x8000_000a,
     /// AMD Processor Topology leaf (`0x8000001e`).
     AmdTopology = x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_AMD_TOPOLOGY,
 }
@@ -466,6 +468,7 @@ x86_cpuid_bit! {X86_FEATURE_KVM_PV_CLOCK, KvmFeatures, 0, 3}
 x86_cpuid_bit! {X86_FEATURE_KVM_PV_EOI, KvmFeatures, 0, 6}
 x86_cpuid_bit! {X86_FEATURE_KVM_PV_IPI, KvmFeatures, 0, 11}
 x86_cpuid_bit! {X86_FEATURE_KVM_PV_CLOCK_STABLE, KvmFeatures, 0, 24}
+x86_cpuid_bit! {X86_FEATURE_SVM, ExtModelFeatures, 2, 2}
 x86_cpuid_bit! {X86_FEATURE_AMD_TOPO, ExtModelFeatures, 2, 22}
 x86_cpuid_bit! {X86_FEATURE_SYSCALL, ExtModelFeatures, 3, 11}
 x86_cpuid_bit! {X86_FEATURE_NX, ExtModelFeatures, 3, 20}
@@ -473,6 +476,16 @@ x86_cpuid_bit! {X86_FEATURE_HUGE_PAGE, ExtModelFeatures, 3, 26}
 x86_cpuid_bit! {X86_FEATURE_RDTSCP, ExtModelFeatures, 3, 27}
 x86_cpuid_bit! {X86_FEATURE_INVAR_TSC, ExtPowerManagement, 3, 8}
 x86_cpuid_bit! {X86_FEATURE_INVLPGB, ExtAddressSizes, 1, 3}
+// Leaf `0x8000_000a` (`SvmFeatures`) is reserved when `X86_FEATURE_SVM` is 0 (AMD APM Vol. 3,
+// Section E.4.9); callers must gate on `x86_feature_test(X86_FEATURE_SVM)` before testing these.
+x86_cpuid_bit! {X86_FEATURE_SVM_NP, SvmFeatures, 3, 0}
+x86_cpuid_bit! {X86_FEATURE_SVM_NRIPS, SvmFeatures, 3, 3}
+x86_cpuid_bit! {X86_FEATURE_SVM_VMCB_CLEAN, SvmFeatures, 3, 5}
+x86_cpuid_bit! {X86_FEATURE_SVM_FLUSH_BY_ASID, SvmFeatures, 3, 6}
+x86_cpuid_bit! {X86_FEATURE_SVM_DECODE_ASSISTS, SvmFeatures, 3, 7}
+x86_cpuid_bit! {X86_FEATURE_SVM_PAUSE_FILTER, SvmFeatures, 3, 10}
+x86_cpuid_bit! {X86_FEATURE_SVM_PAUSE_FILTER_THRESHOLD, SvmFeatures, 3, 12}
+x86_cpuid_bit! {X86_FEATURE_SVM_VNMI, SvmFeatures, 3, 25}
 
 /// Reads standard `CPUID` leaf `leaf_val` (`<= MAX_SUPPORTED_CPUID`), using relaxed 32-bit atomic
 /// loads for leaf `0x6` (`ThermalAndPower`) because CPU 0 refreshes leaf `0x6` in
@@ -2211,7 +2224,7 @@ pub(super) unsafe fn cpu_maybe_l1d_flush(syscall_return: zx_status_t) {
 #[cfg(ktest)]
 #[unittest::suite(name = "x86_feature")]
 mod tests {
-    use unittest::{expect_eq, expect_true};
+    use unittest::{expect_eq, expect_true, unwrap_some};
 
     use super::super::cpuid::tests::{
         CPU_ID_AMD_A4_9120C, CPU_ID_CELERON_J3455, CPU_ID_CORE_I5_6260U, CPU_ID_EPYC_7B13,
@@ -2285,5 +2298,38 @@ mod tests {
         let ext_base = x86_get_cpuid_leaf(X86CpuidLeafNum::ExtBase);
         expect_true!(ext_base.is_some_and(|leaf| leaf.a >= X86CpuidLeafNum::ExtBase as u32));
         expect_true!(get_cpuid_subleaf_raw(0x7fff_ffff, 0).is_none());
+    }
+
+    /// Verify `X86_FEATURE_SVM` and leaf `0x8000_000A` feature descriptors against direct CPUID.
+    #[test]
+    fn test_svm_feature_bits() {
+        zr::static_assert!(MAX_SUPPORTED_CPUID_EXT >= X86CpuidLeafNum::SvmFeatures as u32);
+        let hw_svm = x86_get_cpuid_leaf(X86CpuidLeafNum::ExtBase)
+            .is_some_and(|l| l.a >= X86CpuidLeafNum::ExtModelFeatures as u32)
+            && (DirectCpuid {}.read_raw(X86CpuidLeafNum::ExtModelFeatures as u32, 0).ecx
+                & (1 << 2))
+                != 0;
+        expect_eq!(x86_feature_test(X86_FEATURE_SVM), hw_svm);
+
+        if x86_feature_test(X86_FEATURE_SVM) {
+            let leaf = unwrap_some!(x86_get_cpuid_leaf(X86CpuidLeafNum::SvmFeatures));
+            let raw = DirectCpuid {}.read_raw(X86CpuidLeafNum::SvmFeatures as u32, 0);
+            expect_eq!(leaf.a, raw.eax);
+            expect_eq!(leaf.b, raw.ebx);
+            expect_eq!(leaf.c, raw.ecx);
+            expect_eq!(leaf.d, raw.edx);
+            for (feature, bit) in [
+                (X86_FEATURE_SVM_NP, 0),
+                (X86_FEATURE_SVM_NRIPS, 3),
+                (X86_FEATURE_SVM_VMCB_CLEAN, 5),
+                (X86_FEATURE_SVM_FLUSH_BY_ASID, 6),
+                (X86_FEATURE_SVM_DECODE_ASSISTS, 7),
+                (X86_FEATURE_SVM_PAUSE_FILTER, 10),
+                (X86_FEATURE_SVM_PAUSE_FILTER_THRESHOLD, 12),
+                (X86_FEATURE_SVM_VNMI, 25),
+            ] {
+                expect_eq!(x86_feature_test(feature), (raw.edx & (1u32 << bit)) != 0);
+            }
+        }
     }
 }
