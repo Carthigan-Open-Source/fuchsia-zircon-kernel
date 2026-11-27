@@ -378,6 +378,13 @@ impl core::fmt::Display for ThreadName {
     }
 }
 
+impl<'a> From<&'a ThreadName> for crate::ktrace_rs::StringRef<'a> {
+    #[inline]
+    fn from(name: &'a ThreadName) -> Self {
+        Self::from_bytes(name.as_bytes())
+    }
+}
+
 /// Tag type for a [`Thread`]'s membership in the global migrate list (`migrate_list_node`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MigrateListTag;
@@ -4441,11 +4448,10 @@ pub unsafe fn ktrace_report_live_threads() {
         } else {
             0
         };
-        let name = t.name();
         crate::ktrace_rs::kernel_object_always!(
             t.tid(),
             ZX_OBJ_TYPE_THREAD,
-            name.as_bytes(),
+            &t.name(),
             "process" => crate::ktrace_rs::Koid(t.pid()),
             "job" => crate::ktrace_rs::Koid(job_koid)
         );
@@ -5301,7 +5307,7 @@ impl ThreadPtr {
                         "kernel:meta",
                         this.tid(),
                         ZX_OBJ_TYPE_THREAD,
-                        this.name().as_bytes(),
+                        &this.name(),
                         "process" => crate::ktrace_rs::Koid(this.pid()),
                         "job" => crate::ktrace_rs::Koid(job_koid()),
                     );

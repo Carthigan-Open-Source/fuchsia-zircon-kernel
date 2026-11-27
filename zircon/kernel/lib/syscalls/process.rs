@@ -67,9 +67,6 @@ pub fn sys_process_create(
         sp,
         "job" => crate::ktrace_rs::Koid(new_proc.dispatcher().job().get_koid()),
     );
-    // GCC workaround - in the GCC config the ktrace_rs::kernel_object!() macro is disabled
-    // so the parameters are not used and GCC complains that ZX_OBJ_TYPE_PROCESS is unused.
-    let _ = ZX_OBJ_TYPE_PROCESS;
 
     let (p_handle, v_handle) = ProcessDispatcher::with_current(|up| -> Result<_, Status> {
         let p = up.make_and_add_handle(new_proc, proc_rights)?;

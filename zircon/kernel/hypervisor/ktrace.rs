@@ -4,15 +4,11 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! Hypervisor ktrace helpers mirroring `<hypervisor/ktrace.h>`.
+//! Hypervisor ktrace helpers.
 
-use core::mem::{align_of, size_of};
-use zr::static_assert;
-
-use crate::ktrace_rs::{InternedString, declare_interned_string, duration_begin, duration_end};
+use crate::ktrace_rs::{duration_begin, duration_end, resolve_string};
 
 /// Metadata categories for VCPU blocking operations.
-#[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum VcpuMeta {
     /// Waiting for an interrupt.
@@ -21,42 +17,37 @@ pub enum VcpuMeta {
     Port = 1,
 }
 
-const VCPU_META_COUNT: usize = 2;
-
-static_assert!(size_of::<VcpuMeta>() == size_of::<u8>());
-static_assert!(align_of::<VcpuMeta>() == align_of::<u8>());
-
 /// VCPU exit reasons.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum VcpuExit {
     /// GIC underflow maintenance interrupt (arm64).
     #[cfg(target_arch = "aarch64")]
-    UnderflowMaintenanceInterrupt,
+    UnderflowMaintenanceInterrupt = 0,
     /// Physical interrupt (arm64).
     #[cfg(target_arch = "aarch64")]
-    PhysicalInterrupt,
+    PhysicalInterrupt = 1,
     /// WFI instruction trap (arm64).
     #[cfg(target_arch = "aarch64")]
-    WfiInstruction,
+    WfiInstruction = 2,
     /// WFE instruction trap (arm64).
     #[cfg(target_arch = "aarch64")]
-    WfeInstruction,
+    WfeInstruction = 3,
     /// SMC instruction trap (arm64).
     #[cfg(target_arch = "aarch64")]
-    SmcInstruction,
+    SmcInstruction = 4,
     /// System register access trap (arm64).
     #[cfg(target_arch = "aarch64")]
-    SystemInstruction,
+    SystemInstruction = 5,
     /// Stage-2 instruction abort (arm64).
     #[cfg(target_arch = "aarch64")]
-    InstructionAbort,
+    InstructionAbort = 6,
     /// Stage-2 data abort (arm64).
     #[cfg(target_arch = "aarch64")]
-    DataAbort,
+    DataAbort = 7,
     /// SError interrupt (arm64).
     #[cfg(target_arch = "aarch64")]
-    SerrorInterrupt,
+    SerrorInterrupt = 8,
 
     /// Exception or non-maskable interrupt (x86_64).
     #[cfg(target_arch = "x86_64")]
@@ -107,121 +98,48 @@ pub enum VcpuExit {
     Failure,
 }
 
-const VCPU_EXIT_COUNT: usize = VcpuExit::Failure as usize + 1;
+#[cfg(target_arch = "aarch64")]
+zr::static_assert!(VcpuExit::Failure as u8 == 10);
 
-static_assert!(size_of::<VcpuExit>() == size_of::<u8>());
-static_assert!(align_of::<VcpuExit>() == align_of::<u8>());
+#[cfg(target_arch = "aarch64")]
+impl VcpuExit {
+    /// Converts a raw `u8` C++ `VcpuExit` discriminant from `<hypervisor/ktrace.h>`.
+    #[inline]
+    pub(super) const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            x if x == Self::UnderflowMaintenanceInterrupt as u8 => {
+                Some(Self::UnderflowMaintenanceInterrupt)
+            }
+            x if x == Self::PhysicalInterrupt as u8 => Some(Self::PhysicalInterrupt),
+            x if x == Self::WfiInstruction as u8 => Some(Self::WfiInstruction),
+            x if x == Self::WfeInstruction as u8 => Some(Self::WfeInstruction),
+            x if x == Self::SmcInstruction as u8 => Some(Self::SmcInstruction),
+            x if x == Self::SystemInstruction as u8 => Some(Self::SystemInstruction),
+            x if x == Self::InstructionAbort as u8 => Some(Self::InstructionAbort),
+            x if x == Self::DataAbort as u8 => Some(Self::DataAbort),
+            x if x == Self::SerrorInterrupt as u8 => Some(Self::SerrorInterrupt),
+            x if x == Self::NotSupported as u8 => Some(Self::NotSupported),
+            x if x == Self::Failure as u8 => Some(Self::Failure),
+            _ => None,
+        }
+    }
+}
 
 /// VCPU block/unblock operation type.
-#[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum VcpuBlockOp {
     /// VCPU begins blocking.
-    Block = 0,
+    Block,
     /// VCPU finishes blocking.
-    Unblock = 1,
-}
-
-static_assert!(size_of::<VcpuBlockOp>() == size_of::<u8>());
-static_assert!(align_of::<VcpuBlockOp>() == align_of::<u8>());
-
-declare_interned_string!(WAIT_INTERRUPT, "wait:interrupt");
-declare_interned_string!(WAIT_PORT, "wait:port");
-declare_interned_string!(VCPU_META_FALLBACK, "vcpu meta");
-
-static VCPU_META: [&InternedString; VCPU_META_COUNT] = [WAIT_INTERRUPT, WAIT_PORT];
-
-#[cfg(target_arch = "aarch64")]
-mod exit_strings {
-    use super::VCPU_EXIT_COUNT;
-    use crate::ktrace_rs::{InternedString, declare_interned_string};
-
-    declare_interned_string!(
-        UNDERFLOW_MAINTENANCE_INTERRUPT,
-        "exit:underflow_maintenance_interrupt"
-    );
-    declare_interned_string!(PHYSICAL_INTERRUPT, "exit:physical_interrupt");
-    declare_interned_string!(WFI_INSTRUCTION, "exit:wfi_instruction");
-    declare_interned_string!(WFE_INSTRUCTION, "exit:wfe_instruction");
-    declare_interned_string!(SMC_INSTRUCTION, "exit:smc_instruction");
-    declare_interned_string!(SYSTEM_INSTRUCTION, "exit:system_instruction");
-    declare_interned_string!(INSTRUCTION_ABORT, "exit:instruction_abort");
-    declare_interned_string!(DATA_ABORT, "exit:data_abort");
-    declare_interned_string!(SERROR_INTERRUPT, "exit:serror_interrupt");
-    declare_interned_string!(NOT_SUPPORTED, "exit:not_supported");
-    declare_interned_string!(FAILURE, "exit:failure");
-
-    pub(super) static VCPU_EXIT: [&InternedString; VCPU_EXIT_COUNT] = [
-        UNDERFLOW_MAINTENANCE_INTERRUPT,
-        PHYSICAL_INTERRUPT,
-        WFI_INSTRUCTION,
-        WFE_INSTRUCTION,
-        SMC_INSTRUCTION,
-        SYSTEM_INSTRUCTION,
-        INSTRUCTION_ABORT,
-        DATA_ABORT,
-        SERROR_INTERRUPT,
-        NOT_SUPPORTED,
-        FAILURE,
-    ];
-}
-
-#[cfg(target_arch = "x86_64")]
-mod exit_strings {
-    use super::VCPU_EXIT_COUNT;
-    use crate::ktrace_rs::{InternedString, declare_interned_string};
-
-    declare_interned_string!(EXCEPTION_OR_NMI, "exit:exception_or_nmi");
-    declare_interned_string!(EXTERNAL_INTERRUPT, "exit:external_interrupt");
-    declare_interned_string!(INTERRUPT_WINDOW, "exit:interrupt_window");
-    declare_interned_string!(CPUID, "exit:cpuid");
-    declare_interned_string!(HLT, "exit:hlt");
-    declare_interned_string!(CONTROL_REGISTER_ACCESS, "exit:control_register_access");
-    declare_interned_string!(IO_INSTRUCTION, "exit:io_instruction");
-    declare_interned_string!(RDMSR, "exit:rdmsr");
-    declare_interned_string!(WRMSR, "exit:wrmsr");
-    declare_interned_string!(VM_ENTRY_FAILURE, "exit:vm_entry_failure");
-    declare_interned_string!(EPT_VIOLATION, "exit:ept_violation");
-    declare_interned_string!(XSETBV, "exit:xsetbv");
-    declare_interned_string!(PAUSE, "exit:pause");
-    declare_interned_string!(VMCALL, "exit:vmcall");
-    declare_interned_string!(NOT_SUPPORTED, "exit:not_supported");
-    declare_interned_string!(FAILURE, "exit:failure");
-
-    pub(super) static VCPU_EXIT: [&InternedString; VCPU_EXIT_COUNT] = [
-        EXCEPTION_OR_NMI,
-        EXTERNAL_INTERRUPT,
-        INTERRUPT_WINDOW,
-        CPUID,
-        HLT,
-        CONTROL_REGISTER_ACCESS,
-        IO_INSTRUCTION,
-        RDMSR,
-        WRMSR,
-        VM_ENTRY_FAILURE,
-        EPT_VIOLATION,
-        XSETBV,
-        PAUSE,
-        VMCALL,
-        NOT_SUPPORTED,
-        FAILURE,
-    ];
-}
-
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-mod exit_strings {
-    use super::VCPU_EXIT_COUNT;
-    use crate::ktrace_rs::{InternedString, declare_interned_string};
-
-    declare_interned_string!(NOT_SUPPORTED, "exit:not_supported");
-    declare_interned_string!(FAILURE, "exit:failure");
-
-    pub(super) static VCPU_EXIT: [&InternedString; VCPU_EXIT_COUNT] = [NOT_SUPPORTED, FAILURE];
+    Unblock,
 }
 
 /// Records a VCPU block or unblock ktrace duration event.
 pub fn ktrace_vcpu(block_op: VcpuBlockOp, meta: VcpuMeta) {
-    let name = VCPU_META.get(meta as usize).copied().unwrap_or(VCPU_META_FALLBACK);
+    let name = match meta {
+        VcpuMeta::Interrupt => resolve_string!("wait:interrupt"),
+        VcpuMeta::Port => resolve_string!("wait:port"),
+    };
     match block_op {
         VcpuBlockOp::Block => {
             duration_begin!("kernel:arch", name, "meta #" => meta as u32);
@@ -240,19 +158,64 @@ pub fn ktrace_vcpu_enter() {
 
 /// Records a VCPU exit ktrace duration end event.
 pub fn ktrace_vcpu_exit(exit: VcpuExit, exit_address: u64) {
-    if let Some(&exit_type) = exit_strings::VCPU_EXIT.get(exit as usize) {
-        duration_end!(
-            "kernel:arch",
-            "vcpu",
-            "exit_address" => exit_address,
-            "exit_type" => exit_type,
-        );
-    } else {
-        duration_end!(
-            "kernel:arch",
-            "vcpu",
-            "exit_address" => exit_address,
-            "exit_type" => exit as u32,
-        );
-    }
+    let exit_type = match exit {
+        #[cfg(target_arch = "aarch64")]
+        VcpuExit::UnderflowMaintenanceInterrupt => {
+            resolve_string!("exit:underflow_maintenance_interrupt")
+        }
+        #[cfg(target_arch = "aarch64")]
+        VcpuExit::PhysicalInterrupt => resolve_string!("exit:physical_interrupt"),
+        #[cfg(target_arch = "aarch64")]
+        VcpuExit::WfiInstruction => resolve_string!("exit:wfi_instruction"),
+        #[cfg(target_arch = "aarch64")]
+        VcpuExit::WfeInstruction => resolve_string!("exit:wfe_instruction"),
+        #[cfg(target_arch = "aarch64")]
+        VcpuExit::SmcInstruction => resolve_string!("exit:smc_instruction"),
+        #[cfg(target_arch = "aarch64")]
+        VcpuExit::SystemInstruction => resolve_string!("exit:system_instruction"),
+        #[cfg(target_arch = "aarch64")]
+        VcpuExit::InstructionAbort => resolve_string!("exit:instruction_abort"),
+        #[cfg(target_arch = "aarch64")]
+        VcpuExit::DataAbort => resolve_string!("exit:data_abort"),
+        #[cfg(target_arch = "aarch64")]
+        VcpuExit::SerrorInterrupt => resolve_string!("exit:serror_interrupt"),
+
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::ExceptionOrNmi => resolve_string!("exit:exception_or_nmi"),
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::ExternalInterrupt => resolve_string!("exit:external_interrupt"),
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::InterruptWindow => resolve_string!("exit:interrupt_window"),
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::Cpuid => resolve_string!("exit:cpuid"),
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::Hlt => resolve_string!("exit:hlt"),
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::ControlRegisterAccess => resolve_string!("exit:control_register_access"),
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::IoInstruction => resolve_string!("exit:io_instruction"),
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::Rdmsr => resolve_string!("exit:rdmsr"),
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::Wrmsr => resolve_string!("exit:wrmsr"),
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::VmEntryFailure => resolve_string!("exit:vm_entry_failure"),
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::EptViolation => resolve_string!("exit:ept_violation"),
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::Xsetbv => resolve_string!("exit:xsetbv"),
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::Pause => resolve_string!("exit:pause"),
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::Vmcall => resolve_string!("exit:vmcall"),
+
+        VcpuExit::NotSupported => resolve_string!("exit:not_supported"),
+        VcpuExit::Failure => resolve_string!("exit:failure"),
+    };
+    duration_end!(
+        "kernel:arch",
+        "vcpu",
+        "exit_address" => exit_address,
+        "exit_type" => exit_type,
+    );
 }

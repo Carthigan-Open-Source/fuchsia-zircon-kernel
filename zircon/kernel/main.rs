@@ -23,9 +23,6 @@
 #![feature(link_llvm_intrinsics)]
 #![feature(sanitize)]
 
-#[allow(unused_imports)]
-#[macro_use]
-extern crate ktrace_macro;
 // `libarch` uses `output_prefix_override` (`libarch.rlib`), so resolve its
 // `--extern` path in `cstore` before submodules load transitive dependents.
 use libarch as _;

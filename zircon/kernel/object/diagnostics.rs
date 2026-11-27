@@ -1029,7 +1029,7 @@ pub fn ktrace_report_live_processes() {
         kernel_object_always!(
             process.get_koid(),
             ZX_OBJ_TYPE_PROCESS,
-            c_name(&name).to_bytes(),
+            c_name(&name),
             "job" => Koid(process.job().get_koid())
         );
     });

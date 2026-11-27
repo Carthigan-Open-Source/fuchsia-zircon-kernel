@@ -16,8 +16,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::kernel::align::cpu_align_exclusive;
 use crate::ktrace_rs::{
-    ArgValue, Argument, Context, EventType, InstantBootTicks, InternedString, KTrace,
-    resolve_category, resolve_string,
+    ArgValue, InstantBootTicks, InternedString, KTrace, category_enabled, complete_timestamp,
+    resolve_string,
 };
 
 pub const SCHEDULER_LOCK_SPIN_TRACING_ENABLED: bool = cfg!(scheduler_lock_spin_tracing_enabled);
@@ -891,8 +891,7 @@ impl Tracer<true> {
     /// Completes the spin trace event using the current `KTrace::timestamp()` as the end time.
     #[inline]
     pub fn finish(&self, finish_type: FinishType, elid: EncodedLockId) {
-        let category = resolve_category!("kernel:sched");
-        if !KTrace::category_enabled(category) {
+        if !category_enabled!("kernel:sched") {
             return;
         }
         self.finish_with_timestamp(finish_type, elid, SpinTracingTimestamp::<true>::new());
@@ -906,43 +905,32 @@ impl Tracer<true> {
         elid: EncodedLockId,
         end_time: SpinTracingTimestamp<true>,
     ) {
-        let category = resolve_category!("kernel:sched");
-        if !KTrace::category_enabled(category) {
-            return;
-        }
-
-        let class_name = if elid.class_name() != IdStringRef::INVALID_ID {
-            elid.class_name()
-        } else {
-            resolve_string!("<unknown>").id()
+        let class_name = || {
+            let id = if elid.class_name() != IdStringRef::INVALID_ID {
+                elid.class_name()
+            } else {
+                resolve_string!("<unknown>").id()
+            };
+            IdStringRef::new(id)
         };
 
-        let name = resolve_string!("lock_spin");
-        let lock_class_key = resolve_string!("lock_class");
-
         if !SCHEDULER_LOCK_SPIN_TRACING_COMPRESSED {
-            let lock_id = elid.id();
-            let lock_type = if elid.lock_type() == LockType::Spinlock {
-                resolve_string!("Spinlock")
-            } else {
-                resolve_string!("Mutex")
+            let lock_type = || {
+                if elid.lock_type() == LockType::Spinlock {
+                    resolve_string!("Spinlock")
+                } else {
+                    resolve_string!("Mutex")
+                }
             };
-            let blocked_after = finish_type == FinishType::Blocked;
-
-            KTrace::emit_event(
-                EventType::DurationComplete,
-                category,
-                name,
+            complete_timestamp!(
+                "kernel:sched",
+                "lock_spin",
                 self.data,
-                Context::Thread,
-                Some(end_time.value().0 as u64),
-                &[
-                    Argument::new(resolve_string!("lock_id"), lock_id),
-                    Argument::new(lock_class_key, IdStringRef::new(class_name)),
-                    Argument::new(resolve_string!("lock_type"), lock_type),
-                    Argument::new(resolve_string!("blocked_after"), blocked_after),
-                ],
-                &[],
+                end_time.value(),
+                "lock_id" => elid.id(),
+                "lock_class" => class_name(),
+                "lock_type" => lock_type(),
+                "blocked_after" => finish_type == FinishType::Blocked,
             );
         } else {
             // TODO(johngro): We could compress this even more if we omitted the
@@ -951,18 +939,13 @@ impl Tracer<true> {
             // the native FXT format. Currently, it depends on conversion to JSON
             // before processing, which strips the string table from the data
             // (embedding it directly into the JSON instead).
-            KTrace::emit_event(
-                EventType::DurationComplete,
-                category,
-                name,
+            complete_timestamp!(
+                "kernel:sched",
+                "lock_spin",
                 self.data,
-                Context::Thread,
-                Some(end_time.value().0 as u64),
-                &[
-                    Argument::new(lock_class_key, IdStringRef::new(class_name)),
-                    Argument::new(resolve_string!("elid"), elid.finished_value(finish_type)),
-                ],
-                &[],
+                end_time.value(),
+                "lock_class" => class_name(),
+                "elid" => elid.finished_value(finish_type),
             );
         }
     }

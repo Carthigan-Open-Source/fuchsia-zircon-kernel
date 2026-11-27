@@ -21,12 +21,14 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use core::{fmt, ptr, slice};
 use debug::dprintf;
+#[doc(hidden)]
+pub use fxt_layout::EventType;
 use fxt_layout::{
     ArgumentHeader, ArgumentType, ContextSwitchRecordHeader, EventRecordHeader,
     KernelObjectRecordHeader, MAGIC_VALUE, MetadataType, StringRecordHeader, StringRefHeader,
     ThreadWakeupRecordHeader,
 };
-pub use fxt_layout::{EventType, RecordHeader, RecordType};
+pub use fxt_layout::{RecordHeader, RecordType};
 use kalloc::Box;
 pub use kstring::interned_string::InternedString;
 pub use kstring::{declare_interned_string, intern_string};
@@ -36,9 +38,8 @@ use zircon_internal::ktrace::*;
 use zx_status::Status;
 use zx_types::ZX_OBJ_TYPE_THREAD;
 
-// Re-export the ktrace macros from the sub-crate.
-#[allow(unused_imports)]
-pub use ktrace_macro::*;
+mod macros;
+pub(crate) use macros::*;
 
 #[cfg(ktest)]
 mod tests;
@@ -289,6 +290,36 @@ pub enum Context {
     Cpu = 1,
 }
 
+/// Typed event payload descriptor for timestamped FXT event emission.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub enum EventKind {
+    DurationBegin,
+    DurationEnd,
+    DurationComplete { end_time: InstantBootTicks },
+    Counter { id: u64 },
+    FlowBegin { id: u64 },
+    FlowStep { id: u64 },
+    FlowEnd { id: u64 },
+}
+
+impl EventKind {
+    #[inline]
+    const fn into_wire(self) -> (EventType, Option<u64>) {
+        match self {
+            Self::DurationBegin => (EventType::DurationBegin, None),
+            Self::DurationEnd => (EventType::DurationEnd, None),
+            Self::DurationComplete { end_time } => {
+                (EventType::DurationComplete, Some(end_time.0 as u64))
+            }
+            Self::Counter { id } => (EventType::Counter, Some(id)),
+            Self::FlowBegin { id } => (EventType::FlowBegin, Some(id)),
+            Self::FlowStep { id } => (EventType::FlowStep, Some(id)),
+            Self::FlowEnd { id } => (EventType::FlowEnd, Some(id)),
+        }
+    }
+}
+
 /// The value of a trace argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgValue<'a> {
@@ -506,7 +537,6 @@ pub struct KTraceScope<'a, const N: usize> {
     timestamp: InstantBootTicks,
     context: Context,
     args: [Argument<'a>; N],
-    ended: bool,
 }
 
 impl<'a, const N: usize> KTraceScope<'a, N> {
@@ -523,34 +553,18 @@ impl<'a, const N: usize> KTraceScope<'a, N> {
     ) -> Self {
         let args = make_args();
         let timestamp = KTrace::timestamp();
-        Self { category, name, timestamp, context, args, ended: false }
+        Self { category, name, timestamp, context, args }
     }
 
     #[doc(hidden)]
     #[inline]
-    pub const fn is_ended(&self) -> bool {
-        self.ended
-    }
-
-    #[inline]
-    pub fn end(&mut self) {
-        if !self.ended {
-            core::hint::cold_path();
-            self.finish_drop();
-        }
-    }
-
-    #[doc(hidden)]
-    #[inline]
-    pub fn end_at_with_args(&mut self, end_time: InstantBootTicks, end_args: &[Argument<'_>]) {
-        self.ended = true;
-        KTrace::emit_event(
-            EventType::DurationComplete,
+    pub fn end_at_with_args(&self, end_time: InstantBootTicks, end_args: &[Argument<'_>]) {
+        KTrace::emit_scope_complete(
             self.category,
             self.name,
             self.timestamp,
+            end_time,
             self.context,
-            Some(end_time.0 as u64),
             &self.args,
             end_args,
         );
@@ -558,7 +572,7 @@ impl<'a, const N: usize> KTraceScope<'a, N> {
 
     #[inline(never)]
     #[cold]
-    fn finish_drop(&mut self) {
+    fn finish_drop(&self) {
         let end_time = KTrace::timestamp();
         self.end_at_with_args(end_time, &[]);
     }
@@ -567,21 +581,15 @@ impl<'a, const N: usize> KTraceScope<'a, N> {
 impl<'a, const N: usize> Drop for KTraceScope<'a, N> {
     #[inline]
     fn drop(&mut self) {
-        self.end();
+        self.finish_drop();
     }
 }
 
-/// Type-erased interface for ending an active trace scope early across function boundaries without
-/// monomorphizing the callee over the argument count `N`.
+/// Type-erased interface for ending an active `Option<KTraceScope<'a, N>>` early across function
+/// boundaries without monomorphizing the callee over the argument count `N` (used by the scheduler
+/// to end an outer trace scope before context switching).
 pub trait ErasedScope {
     fn end(&mut self);
-}
-
-impl<'a, const N: usize> ErasedScope for KTraceScope<'a, N> {
-    #[inline]
-    fn end(&mut self) {
-        Self::end(self);
-    }
 }
 
 impl<'a, const N: usize> ErasedScope for Option<KTraceScope<'a, N>> {
@@ -609,21 +617,6 @@ impl<'a, const N: usize> Drop for DisabledKTraceScope<'a, N> {
 }
 
 impl<'a, const N: usize> DisabledKTraceScope<'a, N> {
-    #[inline(always)]
-    pub const fn is_some(&self) -> bool {
-        false
-    }
-
-    #[inline(always)]
-    pub const fn is_none(&self) -> bool {
-        true
-    }
-
-    #[inline(always)]
-    pub fn as_mut(&mut self) -> Option<&mut KTraceScope<'a, N>> {
-        None
-    }
-
     #[inline(always)]
     pub fn take(&mut self) -> Option<KTraceScope<'a, N>> {
         None
@@ -673,7 +666,7 @@ pub trait OptionalKTraceScope<'a, const N: usize> {
     fn as_erased(&mut self) -> Option<&mut dyn ErasedScope>;
 
     #[doc(hidden)]
-    fn end_with(self, f: impl FnOnce(&mut KTraceScope<'a, N>));
+    fn end_with(self, f: impl FnOnce(&KTraceScope<'a, N>));
 }
 
 impl<'a, const N: usize> OptionalKTraceScope<'a, N> for DisabledKTraceScope<'a, N> {
@@ -689,7 +682,7 @@ impl<'a, const N: usize> OptionalKTraceScope<'a, N> for DisabledKTraceScope<'a, 
     // control atomic coverage counter updates.
     #[coverage(off)]
     #[inline(always)]
-    fn end_with(self, _f: impl FnOnce(&mut KTraceScope<'a, N>)) {}
+    fn end_with(self, _f: impl FnOnce(&KTraceScope<'a, N>)) {}
 }
 
 impl<'a, const N: usize> OptionalKTraceScope<'a, N> for Option<KTraceScope<'a, N>> {
@@ -698,19 +691,19 @@ impl<'a, const N: usize> OptionalKTraceScope<'a, N> for Option<KTraceScope<'a, N
     #[coverage(off)]
     #[inline]
     fn as_erased(&mut self) -> Option<&mut dyn ErasedScope> {
-        if self.as_ref().is_some_and(|s| !s.is_ended()) { Some(self) } else { None }
+        if self.is_some() { Some(self) } else { None }
     }
 
     // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
     // control atomic coverage counter updates.
     #[coverage(off)]
     #[inline(always)]
-    fn end_with(self, f: impl FnOnce(&mut KTraceScope<'a, N>)) {
+    fn end_with(self, f: impl FnOnce(&KTraceScope<'a, N>)) {
         const { assert!(!core::mem::needs_drop::<[Argument<'static>; 1]>()) };
         if let Some(scope) = self {
             core::hint::cold_path();
-            let mut scope = ManuallyDrop::new(scope);
-            f(&mut scope);
+            let scope = ManuallyDrop::new(scope);
+            f(&scope);
         }
     }
 }
@@ -1557,13 +1550,12 @@ impl KTrace {
     #[doc(hidden)]
     #[inline(never)]
     #[cold]
-    pub fn emit_kernel_object_outlined<'a>(
+    pub fn emit_kernel_object(
         koid: u64,
         obj_type: u32,
-        name: impl Into<StringRef<'a>>,
+        name: StringRef<'_>,
         args: &[Argument<'_>],
     ) {
-        let name = name.into();
         Self::with_instance(|ktrace| {
             let irqd = InterruptDisableGuard::new();
             // SAFETY: `irqd` is locally scoped and never re-enables interrupts before `buf` drops,
@@ -1575,78 +1567,183 @@ impl KTrace {
         });
     }
 
-    /// Out-of-line helper to write an FXT event record.
-    #[doc(hidden)]
+    /// Writes an FXT event record into the current CPU's trace buffer.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `irqd` disables interrupts on the current CPU for the duration of this call (interrupts
+    ///   are not re-enabled via `arch_rs::enable_ints` / `arch_interrupt_restore` or non-LIFO drop
+    ///   of `irqd`).
+    /// - No uncommitted [`Reservation`] for the current CPU's buffer in `self` is live when this
+    ///   method is called, and no concurrent or NMI/exception-reentrant producer operation overlaps
+    ///   on the current CPU's buffer in `self`.
     #[allow(clippy::too_many_arguments)]
-    #[inline(never)]
-    #[cold]
-    pub fn emit_event(
+    unsafe fn write_event(
+        &self,
+        irqd: &InterruptDisableGuard,
         event_type: EventType,
+        context: Context,
         category: &Category,
         name: &InternedString,
         timestamp: InstantBootTicks,
+        trailing_word: Option<u64>,
+        args1: &[Argument<'_>],
+        args2: &[Argument<'_>],
+    ) {
+        // SAFETY: Upheld directly by this method's `# Safety` contract.
+        let Ok(mut buf) = (unsafe { self.active_cpu_buffer(irqd) }) else {
+            return;
+        };
+
+        let (process_koid, thread_koid) = match context {
+            Context::Thread => {
+                let raw_thread = current_get();
+                if raw_thread.is_null() {
+                    return;
+                }
+                // SAFETY: Interrupts are disabled (`irqd`), pinning execution to the current CPU,
+                // and `active_cpu_buffer` verified `mp::is_cpu_online`:
+                // - On `BOOT_CPU_ID`, `thread::init_early` installs the bootstrap `Thread` before
+                //   CPU 0 is marked online.
+                // - On secondary CPUs, `aarch64` and `riscv64` set `is_cpu_online` only after
+                //   `secondary_cpu_init_early` installs an initialized `Thread`. On `x86_64`,
+                //   initial AP bringup keeps `current_get()` null until
+                //   `secondary_cpu_init_early` installs an initialized `Thread`, while CPU
+                //   hot-replug (`finish_secondary_entry`) does not clear `%gs`'s `current_thread`
+                //   on unplug, so between `mp::set_curr_cpu_online()` and
+                //   `secondary_cpu_init_early`, `current_get()` points to that CPU's permanently
+                //   live `'static` `idle_power_thread` from the prior online epoch.
+                // - On CPU hot-unplug, `is_cpu_online` is cleared before thread teardown.
+                // Thus non-null `raw_thread` points to a valid, live `Thread` on this CPU.
+                let Some(thread) = (unsafe { ThreadPtr::from_raw(raw_thread) }) else {
+                    return;
+                };
+                // SAFETY: `thread` points to the current CPU's valid, live `Thread` for the
+                // duration of `irqd`.
+                let FxtRef { pid, tid } = unsafe { thread.fxt_ref() };
+                (pid, tid)
+            }
+            Context::Cpu => (NO_PROCESS_KOID, buf.thread_koid()),
+        };
+
+        buf.write_record(
+            &[timestamp.0 as u64, process_koid, thread_koid],
+            &[],
+            args1,
+            args2,
+            trailing_word,
+            |total_words, arg_count| {
+                let mut header = EventRecordHeader::default();
+                header
+                    .set_record_size(total_words)
+                    .set_event_type(event_type)
+                    .set_arg_count(arg_count)
+                    .set_category_ref(category.label().id())
+                    .set_name_ref(name.id());
+                header.bits()
+            },
+        );
+    }
+
+    /// Out-of-line 6-register helper for simple FXT events (`Instant`, `DurationBegin`,
+    /// `DurationEnd`), sampling the timestamp inside `InterruptDisableGuard`.
+    #[doc(hidden)]
+    #[inline(never)]
+    #[cold]
+    pub fn emit_simple_event(
+        event_type: EventType,
         context: Context,
-        content: Option<u64>,
+        category: &Category,
+        name: &InternedString,
+        args: &[Argument<'_>],
+    ) {
+        Self::with_instance(|ktrace| {
+            let irqd = InterruptDisableGuard::new();
+            let timestamp = Self::timestamp();
+            // SAFETY: `irqd` is locally scoped and never re-enables interrupts during this call,
+            // `ActiveCpuBuffer::write_record` commits every `Reservation` before returning, and no
+            // NMI/exception handler invokes ktrace producers.
+            unsafe {
+                ktrace.write_event(
+                    &irqd,
+                    event_type,
+                    context,
+                    category,
+                    name,
+                    timestamp,
+                    None,
+                    args,
+                    &[],
+                );
+            }
+        });
+    }
+
+    /// Out-of-line helper for FXT events carrying an explicit timestamp and/or trailing payload.
+    #[doc(hidden)]
+    #[inline(never)]
+    #[cold]
+    pub fn emit_event(
+        kind: EventKind,
+        context: Context,
+        category: &Category,
+        name: &InternedString,
+        timestamp: InstantBootTicks,
+        args: &[Argument<'_>],
+    ) {
+        let (event_type, trailing_word) = kind.into_wire();
+        Self::with_instance(|ktrace| {
+            let irqd = InterruptDisableGuard::new();
+            // SAFETY: `irqd` is locally scoped and never re-enables interrupts during this call,
+            // `ActiveCpuBuffer::write_record` commits every `Reservation` before returning, and no
+            // NMI/exception handler invokes ktrace producers.
+            unsafe {
+                ktrace.write_event(
+                    &irqd,
+                    event_type,
+                    context,
+                    category,
+                    name,
+                    timestamp,
+                    trailing_word,
+                    args,
+                    &[],
+                );
+            }
+        });
+    }
+
+    #[inline(never)]
+    #[cold]
+    fn emit_scope_complete(
+        category: &Category,
+        name: &InternedString,
+        start_time: InstantBootTicks,
+        end_time: InstantBootTicks,
+        context: Context,
         args1: &[Argument<'_>],
         args2: &[Argument<'_>],
     ) {
         Self::with_instance(|ktrace| {
             let irqd = InterruptDisableGuard::new();
-            // SAFETY: `irqd` is locally scoped and never re-enables interrupts before `buf` drops,
+            // SAFETY: `irqd` is locally scoped and never re-enables interrupts during this call,
             // `ActiveCpuBuffer::write_record` commits every `Reservation` before returning, and no
             // NMI/exception handler invokes ktrace producers.
-            let Ok(mut buf) = (unsafe { ktrace.active_cpu_buffer(&irqd) }) else {
-                return;
-            };
-
-            let (process_koid, thread_koid) = match context {
-                Context::Thread => {
-                    let raw_thread = current_get();
-                    if raw_thread.is_null() {
-                        return;
-                    }
-                    // SAFETY: Interrupts are disabled (`irqd`), pinning execution to the current
-                    // CPU, and `active_cpu_buffer` verified `mp::is_cpu_online`:
-                    // - On `BOOT_CPU_ID`, `thread::init_early` installs the bootstrap `Thread`
-                    //   before CPU 0 is marked online.
-                    // - On secondary CPUs, `aarch64` and `riscv64` set `is_cpu_online` only after
-                    //   `secondary_cpu_init_early` installs an initialized `Thread`. On `x86_64`,
-                    //   initial AP bringup keeps `current_get()` null until
-                    //   `secondary_cpu_init_early` installs an initialized `Thread`, while CPU
-                    //   hot-replug (`finish_secondary_entry`) does not clear `%gs`'s
-                    //   `current_thread` on unplug, so between `mp::set_curr_cpu_online()` and
-                    //   `secondary_cpu_init_early`, `current_get()` points to that CPU's
-                    //   permanently live `'static` `idle_power_thread` from the prior online epoch.
-                    // - On CPU hot-unplug, `is_cpu_online` is cleared before thread teardown.
-                    // Thus non-null `raw_thread` points to a valid, live `Thread` on this CPU.
-                    let Some(thread) = (unsafe { ThreadPtr::from_raw(raw_thread) }) else {
-                        return;
-                    };
-                    // SAFETY: `thread` points to the current CPU's valid, live `Thread` for the
-                    // duration of `irqd`.
-                    let FxtRef { pid, tid } = unsafe { thread.fxt_ref() };
-                    (pid, tid)
-                }
-                Context::Cpu => (NO_PROCESS_KOID, buf.thread_koid()),
-            };
-
-            buf.write_record(
-                &[timestamp.0 as u64, process_koid, thread_koid],
-                &[],
-                args1,
-                args2,
-                content,
-                |total_words, arg_count| {
-                    let mut header = EventRecordHeader::default();
-                    header
-                        .set_record_size(total_words)
-                        .set_event_type(event_type)
-                        .set_arg_count(arg_count)
-                        .set_category_ref(category.label().id())
-                        .set_name_ref(name.id());
-                    header.bits()
-                },
-            );
+            unsafe {
+                ktrace.write_event(
+                    &irqd,
+                    EventType::DurationComplete,
+                    context,
+                    category,
+                    name,
+                    start_time,
+                    Some(end_time.0 as u64),
+                    args1,
+                    args2,
+                );
+            }
         });
     }
 

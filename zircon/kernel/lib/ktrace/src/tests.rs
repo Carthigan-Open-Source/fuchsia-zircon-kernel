@@ -251,9 +251,7 @@ mod ktrace_tests {
         cpu_instant!("kernel:sched", "rust_cpu_instant", "val" => 100u32);
         duration_begin!("kernel:meta", "rust_duration", "val" => 102u32);
         duration_end!("kernel:meta", "rust_duration", "val" => 103u32);
-        counter!("kernel:meta", "rust_counter", 104u64, "val" => 105u32);
         flow_begin!("kernel:meta", "rust_flow", 106u64, "val" => 107u32);
-        flow_step!("kernel:meta", "rust_flow", 106u64, "val" => 108u32);
         flow_step_timestamp!(
             "kernel:meta",
             "rust_flow_ts",
@@ -263,6 +261,13 @@ mod ktrace_tests {
         );
         flow_end!("kernel:meta", "rust_flow", 106u64, "val" => 109u32);
         complete!("kernel:meta", "rust_complete", InstantBootTicks(110), "val" => 111u32);
+        complete_timestamp!(
+            "kernel:meta",
+            "rust_complete_ts",
+            InstantBootTicks(1100),
+            InstantBootTicks(1200),
+            "val" => 1110u32,
+        );
         kernel_object!("kernel:meta", 112u64, 1u32, "rust_kernel_obj", "val" => 113u32);
         kernel_object_always!(114u64, 2u32, "rust_kernel_obj_always", "val" => 115u32);
         kernel_object!("kernel:meta", 116u64, 1u32, &b"dynamic_proc"[..], "job" => Koid(117u64));
@@ -270,13 +275,6 @@ mod ktrace_tests {
         let scope = cpu_begin_scope_cond!(true, "kernel:sched", "find_target", "cpu" => 0u32);
         end_scope!(scope, "last_cpu" => 1u32, "target_cpu" => 2u32);
 
-        counter_timestamp!(
-            "kernel:meta",
-            "rust_counter_ts",
-            InstantBootTicks(130),
-            131u64,
-            "val" => 132u32
-        );
         cpu_counter!("kernel:sched", "rust_cpu_counter", 133u64, "val" => 134u32);
         cpu_counter_timestamp!(
             "kernel:sched",
@@ -351,7 +349,7 @@ mod ktrace_tests {
         assert_true!(assert_control_state(&ktrace, page_u32, true, true, 0x20));
         assert_eq!(1, ktrace.report_metadata_count());
 
-        assert_ok!(ktrace.control_impl(KTRACE_ACTION_START_CIRCULAR, 0));
+        assert_ok!(ktrace.control_impl(KTRACE_ACTION_START, 0));
         assert_true!(assert_control_state(&ktrace, page_u32, true, true, KTRACE_GRP_ALL));
 
         assert_err!(ktrace.control_impl(999, 0), Status::INVALID_ARGS);
@@ -724,12 +722,11 @@ mod ktrace_tests {
             (EventType::Instant, None, Some(cpu_tid), 100, Trailing::None),
             (EventType::DurationBegin, None, None, 102, Trailing::None),
             (EventType::DurationEnd, None, None, 103, Trailing::None),
-            (EventType::Counter, None, None, 105, Trailing::Exact(104)),
             (EventType::FlowBegin, None, None, 107, Trailing::Exact(106)),
-            (EventType::FlowStep, None, None, 108, Trailing::Exact(106)),
             (EventType::FlowStep, Some(1080), None, 1081, Trailing::Exact(106)),
             (EventType::FlowEnd, None, None, 109, Trailing::Exact(106)),
             (EventType::DurationComplete, Some(110), None, 111, Trailing::AnyNonZero),
+            (EventType::DurationComplete, Some(1100), None, 1110, Trailing::Exact(1200)),
         ] {
             assert_true!(check_u32_event(&mut iter, spec));
         }
@@ -779,7 +776,6 @@ mod ktrace_tests {
         assert_ne!(0, sc_payload[6]);
 
         for spec in [
-            (EventType::Counter, Some(130), None, 132, Trailing::Exact(131)),
             (EventType::Counter, None, Some(cpu_tid), 134, Trailing::Exact(133)),
             (EventType::Counter, Some(135), Some(cpu_tid), 137, Trailing::Exact(136)),
             (EventType::FlowBegin, None, Some(cpu_tid), 139, Trailing::Exact(138)),
@@ -1133,10 +1129,6 @@ mod ktrace_tests {
                 );
                 expect_eq!(size_of_val(&scope), 0);
                 expect_false!(begin_evaluated);
-                expect_false!(scope.is_some());
-                expect_true!(scope.is_none());
-                expect_true!(scope.as_mut().is_none());
-                expect_true!(scope.take().is_none());
                 expect_true!(scope.as_erased().is_none());
                 end_scope!(scope, "end_arg" => mark(&mut end_evaluated, 2));
                 expect_false!(end_evaluated);
@@ -1160,7 +1152,7 @@ mod ktrace_tests {
                 expect_true!(erased_scope.is_none());
                 expect_true!(erased_scope.as_erased().is_none());
 
-                let enabled_scope = begin_scope_cond!(
+                let mut enabled_scope = begin_scope_cond!(
                     true,
                     CAT_META,
                     "enabled_scope",
@@ -1168,7 +1160,7 @@ mod ktrace_tests {
                 );
                 expect_true!(size_of_val(&enabled_scope) > 0);
                 expect_true!(begin_evaluated);
-                expect_true!(enabled_scope.is_some());
+                expect_true!(enabled_scope.as_erased().is_some());
                 end_scope!(enabled_scope, "end_arg" => mark(&mut end_evaluated, 2));
                 expect_true!(end_evaluated);
             }))

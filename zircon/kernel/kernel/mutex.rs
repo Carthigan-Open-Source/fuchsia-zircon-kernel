@@ -53,8 +53,7 @@ use crate::kernel::types::{INVALID_CPU, cpu_num_t, cpu_num_to_mask};
 use crate::kernel::wait_queue::{ForceInheritance, Interruptible, ResourceOwnership};
 use crate::ksync_kernel::NoIrqSavePolicy;
 use crate::ktrace_rs::{
-    ArgValue, Argument, Context, EventType, InstantBootTicks, InternedString, KTrace,
-    resolve_category, resolve_string,
+    ArgValue, InstantBootTicks, InternedString, KTrace, complete_timestamp, resolve_string,
 };
 use crate::platform_rs::timer::{
     DurationMono, InstantMonoTicks, timer_current_mono_ticks, timer_get_ticks_to_time_ratio,
@@ -169,38 +168,27 @@ impl KTracer {
         thread: Option<&Thread>,
         waiter_count: u32,
     ) {
-        let category = resolve_category!("kernel:sched");
-        if KTrace::category_enabled(category) {
-            let is_kernel_thread = |thread: &Thread| {
+        let tid_type = || match thread {
+            None => resolve_string!("none"),
+            Some(thread) => {
                 // SAFETY: `thread` is a live `Thread`.
-                unsafe { ThreadPtr::from(thread).user_thread_raw() }.is_null()
-            };
-            let tid_type = match thread {
-                None => resolve_string!("none"),
-                Some(thread) if is_kernel_thread(thread) => resolve_string!("kernel_mode"),
-                Some(_) => resolve_string!("user_mode"),
-            };
-
-            let mutex_id_arg =
-                Argument::new(resolve_string!("mutex_id"), ArgValue::Pointer(mutex_id.addr()));
-            let tid_name_arg = Argument::new(
-                resolve_string!("tid"),
-                ArgValue::Koid(thread.map_or(ZX_KOID_INVALID, |thread| thread.tid())),
-            );
-            let tid_type_arg = Argument::new(resolve_string!("tid_type"), tid_type);
-            let wait_count_arg = Argument::new(resolve_string!("waiter_count"), waiter_count);
-
-            KTrace::emit_event(
-                EventType::DurationComplete,
-                category,
-                event_name,
-                self.ts,
-                Context::Thread,
-                Some((self.ts.0 + KERNEL_MUTEX_TRACE_EVENT_DURATION_TICKS) as u64),
-                &[mutex_id_arg, tid_name_arg, tid_type_arg, wait_count_arg],
-                &[],
-            );
-        }
+                if unsafe { ThreadPtr::from(thread).user_thread_raw() }.is_null() {
+                    resolve_string!("kernel_mode")
+                } else {
+                    resolve_string!("user_mode")
+                }
+            }
+        };
+        complete_timestamp!(
+            "kernel:sched",
+            event_name,
+            self.ts,
+            InstantBootTicks(self.ts.0 + KERNEL_MUTEX_TRACE_EVENT_DURATION_TICKS),
+            "mutex_id" => ArgValue::Pointer(mutex_id.addr()),
+            "tid" => ArgValue::Koid(thread.map_or(ZX_KOID_INVALID, |thread| thread.tid())),
+            "tid_type" => tid_type(),
+            "waiter_count" => waiter_count,
+        );
     }
 }
 

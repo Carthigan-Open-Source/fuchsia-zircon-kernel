@@ -28,7 +28,7 @@ use crate::kernel::thread::{
     eager_resched_disable, eager_resched_reenable, preempt_disable, preempt_reenable,
 };
 use crate::kernel::types::cpu_num_to_mask;
-use crate::ktrace_rs::{InstantBootTicks, InternedString};
+use crate::ktrace_rs::{InstantBootTicks, InternedString, complete, resolve_string};
 use crate::platform_rs::timer::{
     DurationMonoTicks, InstantMonoTicks, timer_current_mono_ticks, timer_get_ticks_to_time_ratio,
 };
@@ -62,15 +62,15 @@ fn record_finalized_contention(
     // Note: `get_current_ticks()` returns monotonic ticks (`InstantMonoTicks`), which is
     // intentionally wrapped here as `InstantBootTicks` to match C++
     // `ChainLockTransaction::GetCurrentTicks()` / `OnFinalized()`.
-    ktrace_macro::complete!(
+    complete!(
         "kernel:sched",
         "lock_spin",
         InstantBootTicks(contention_start_ticks),
         "lock_id" => callsite_info.line_number,
         "lock_class" => callsite_info
             .label
-            .unwrap_or_else(|| ktrace_macro::resolve_string!("<unnamed>")),
-        "lock_type" => ktrace_macro::resolve_string!("ChainLockTransaction"),
+            .unwrap_or_else(|| resolve_string!("<unnamed>")),
+        "lock_type" => resolve_string!("ChainLockTransaction"),
         "backoff_count" => backoff_count_fn(),
     );
     update_contention_counters(DurationMonoTicks(

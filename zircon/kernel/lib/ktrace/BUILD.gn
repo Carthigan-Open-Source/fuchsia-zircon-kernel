@@ -12,11 +12,11 @@ group("ktrace") {
 
 kernel_rust_mod("ktrace-rs") {
   sources = [
+    "src/macros.rs",
     "src/mod.rs",
     "src/tests.rs",
   ]
   deps = [
-    "macro:ktrace-macro",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/kalloc",

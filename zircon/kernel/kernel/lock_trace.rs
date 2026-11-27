@@ -23,24 +23,6 @@ macro_rules! lock_trace_duration {
 }
 pub use lock_trace_duration;
 
-/// Emits a `kernel:contention` duration begin event.
-#[macro_export]
-macro_rules! lock_trace_duration_begin {
-    ($label:tt $(, $key:tt => $val:expr)* $(,)?) => {
-        $crate::ktrace_rs::duration_begin!("kernel:contention", $label $(, $key => $val)*)
-    };
-}
-pub use lock_trace_duration_begin;
-
-/// Emits a `kernel:contention` duration end event.
-#[macro_export]
-macro_rules! lock_trace_duration_end {
-    ($label:tt $(, $key:tt => $val:expr)* $(,)?) => {
-        $crate::ktrace_rs::duration_end!("kernel:contention", $label $(, $key => $val)*)
-    };
-}
-pub use lock_trace_duration_end;
-
 /// Emits a `kernel:contention` flow begin event associated with the current thread.
 #[macro_export]
 macro_rules! lock_trace_flow_begin {
@@ -49,15 +31,6 @@ macro_rules! lock_trace_flow_begin {
     };
 }
 pub use lock_trace_flow_begin;
-
-/// Emits a `kernel:contention` flow step event associated with the current thread.
-#[macro_export]
-macro_rules! lock_trace_flow_step {
-    ($label:tt, $flow_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
-        $crate::ktrace_rs::flow_step!("kernel:contention", $label, $flow_id $(, $key => $val)*)
-    };
-}
-pub use lock_trace_flow_step;
 
 /// Emits a `kernel:contention` flow end event associated with the current thread.
 #[macro_export]

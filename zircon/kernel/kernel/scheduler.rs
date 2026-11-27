@@ -24,6 +24,7 @@ use crate::kconcurrent::{
     ChainLockTransactionToken, DONE, IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION, RecordBackoff,
     SavedState, TransactionResult, assert_transaction_active, clt_tag, single_chain_lock_guard,
 };
+use crate::ktrace_rs::OptionalKTraceScope;
 use crate::platform_rs::timer::InstantMono;
 #[cfg(ktest)]
 use crate::power_management::PowerDomain;
@@ -333,7 +334,6 @@ macro_rules! local_ktrace_flow_step {
     };
 }
 
-#[allow(unused_macros)]
 macro_rules! local_ktrace_flow_end {
     ($level:ident, $label:tt, $flow_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
         if local_ktrace_level_enabled!($level) {
@@ -342,7 +342,6 @@ macro_rules! local_ktrace_flow_end {
     };
 }
 
-#[allow(unused_macros)]
 macro_rules! local_ktrace_counter {
     ($level:ident, $label:tt, $counter_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
         if local_ktrace_level_enabled!($level) {
@@ -3520,10 +3519,9 @@ impl Scheduler {
                     | ((if eligible { 1u64 } else { 0u64 }) << 29)
                     | ((if is_idle { 1u64 } else { 0u64 }) << 30);
 
-                ktrace_rs::instant!(
+                ktrace_rs::cpu_instant!(
                     "kernel:probe",
                     name,
-                    ktrace_rs::Context::Cpu,
                     "arg0" => arg0,
                     "arg1" => arg1
                 );
@@ -10461,10 +10459,9 @@ impl Scheduler {
         if SCHEDULER_QUEUE_TRACING_ENABLED {
             let arg0: u64 = 0;
             let arg1: u64 = core::cmp::min(self.this_cpu() as u64, 0xF) << 16;
-            ktrace_rs::instant!(
+            ktrace_rs::cpu_instant!(
                 "kernel:probe",
                 "tqe_afinish",
-                ktrace_rs::Context::Cpu,
                 "arg0" => arg0,
                 "arg1" => arg1,
             );
@@ -13901,7 +13898,7 @@ pub enum PreemptType {
 /// - Interrupts must be disabled, and no scheduler's `queue_lock_` may be held
 ///   (`TA_EXCL(queue_lock_)`).
 unsafe fn unblock_raw(thread: *mut Thread) {
-    let mut trace = local_ktrace_begin_scope!(COMMON, "sched_unblock");
+    let trace = local_ktrace_begin_scope!(COMMON, "sched_unblock");
     // SAFETY: The caller guarantees an active `ChainLockTransaction` on the current CPU.
     let token = unsafe { ChainLockTransaction::assert_active() };
     ChainLockTransaction::active_ref(&token).assert_finalized();
@@ -13913,9 +13910,7 @@ unsafe fn unblock_raw(thread: *mut Thread) {
     let lock = unsafe { thread_get_lock(thread) };
     // SAFETY: `lock` is a valid pointer to `ChainLock` and was held by the caller.
     unsafe { (*lock).release(&token) };
-    if let Some(t) = trace.as_mut() {
-        t.end();
-    }
+    drop(trace);
     // SAFETY: `Scheduler::reschedule_mask` is safe to call after releasing `thread`'s lock.
     unsafe { Scheduler::reschedule_mask(targets.mask()) };
 }
@@ -13930,7 +13925,7 @@ unsafe fn unblock_raw(thread: *mut Thread) {
 ///   (`TA_REQ(chainlock_transaction_token)`).
 /// - Interrupts must be disabled.
 unsafe fn unblock_list_raw(mut list: Pin<&mut UnblockList>) {
-    let mut trace = local_ktrace_begin_scope!(COMMON, "sched_unblock_list");
+    let trace = local_ktrace_begin_scope!(COMMON, "sched_unblock_list");
     // SAFETY: The caller guarantees an active `ChainLockTransaction` on the current CPU.
     let token = unsafe { ChainLockTransaction::assert_active() };
     ChainLockTransaction::active_ref(&token).assert_finalized();
@@ -13950,9 +13945,7 @@ unsafe fn unblock_list_raw(mut list: Pin<&mut UnblockList>) {
         // SAFETY: `lock` is valid and held in `token`.
         unsafe { (*lock).release(&token) };
     }
-    if let Some(t) = trace.as_mut() {
-        t.end();
-    }
+    drop(trace);
     // SAFETY: All unblocked threads' locks have been released.
     unsafe { Scheduler::reschedule_mask(reschedule_mask) };
 }
@@ -13996,7 +13989,7 @@ unsafe fn unblock_list_raw(mut list: Pin<&mut UnblockList>) {
 /// - Interrupts must be disabled, and no scheduler's `queue_lock_` may be held
 ///   (`TA_EXCL(queue_lock_)`).
 unsafe fn unblock_synchronous_raw(thread: *mut Thread) {
-    let mut trace = local_ktrace_begin_scope!(COMMON, "sched_unblock_sync");
+    let trace = local_ktrace_begin_scope!(COMMON, "sched_unblock_sync");
     // SAFETY: The caller guarantees an active `ChainLockTransaction` on the current CPU.
     let token = unsafe { ChainLockTransaction::assert_active() };
     ChainLockTransaction::active_ref(&token).assert_finalized();
@@ -14008,9 +14001,7 @@ unsafe fn unblock_synchronous_raw(thread: *mut Thread) {
     let lock = unsafe { thread_get_lock(thread) };
     // SAFETY: `lock` is valid and held by the caller.
     unsafe { (*lock).release(&token) };
-    if let Some(t) = trace.as_mut() {
-        t.end();
-    }
+    drop(trace);
 
     // If there was a power level change we need to account for, reschedule those CPUs. But do not
     // reschedule the target CPU, if it is the current CPU.
@@ -14113,10 +14104,7 @@ pub unsafe fn yield_thread(current_thread: *mut Thread) {
         // lock is the sole lock held in the active `ChainLockTransaction` with no
         // conflicting `ChainLockProof` or live borrow of its lock-protected state.
         unsafe {
-            (*sched).reschedule_common(
-                current_thread,
-                trace.as_mut().map(|s| s as &mut dyn ktrace_rs::ErasedScope),
-            );
+            (*sched).reschedule_common(current_thread, trace.as_erased());
         }
     }
 }
@@ -14191,10 +14179,7 @@ unsafe fn preempt_locked(current_thread: *mut Thread, preempt_type: PreemptType)
     // is the sole lock held in the active `ChainLockTransaction` with no
     // conflicting `ChainLockProof` or live borrow of its lock-protected state.
     unsafe {
-        (*sched).reschedule_common(
-            current_thread,
-            trace.as_mut().map(|s| s as &mut dyn ktrace_rs::ErasedScope),
-        );
+        (*sched).reschedule_common(current_thread, trace.as_erased());
     }
 }
 
@@ -14246,10 +14231,7 @@ pub unsafe fn reschedule(current_thread: *mut Thread) {
     // is the sole lock held in the active `ChainLockTransaction` with no
     // conflicting `ChainLockProof` or live borrow of its lock-protected state.
     unsafe {
-        (*sched).reschedule_common(
-            current_thread,
-            trace.as_mut().map(|s| s as &mut dyn ktrace_rs::ErasedScope),
-        );
+        (*sched).reschedule_common(current_thread, trace.as_erased());
     }
 }
 
@@ -14297,10 +14279,7 @@ unsafe fn reschedule_internal_raw(current_thread: *mut Thread) {
     // is the sole lock held in the active `ChainLockTransaction` with no
     // conflicting `ChainLockProof` or live borrow of its lock-protected state.
     unsafe {
-        (*sched).reschedule_common(
-            current_thread,
-            trace.as_mut().map(|s| s as &mut dyn ktrace_rs::ErasedScope),
-        );
+        (*sched).reschedule_common(current_thread, trace.as_erased());
     }
 }
 
@@ -15943,10 +15922,7 @@ pub unsafe fn block(
     // `ChainLockProof` or `KCell` borrow is live across the call.
     unsafe {
         let sched = scheduler_get(crate::arch_rs::curr_cpu_num());
-        (*sched).reschedule_common(
-            current_thread_ptr,
-            trace.as_mut().map(|s| s as &mut dyn ktrace_rs::ErasedScope),
-        );
+        (*sched).reschedule_common(current_thread_ptr, trace.as_erased());
     }
 }
 
