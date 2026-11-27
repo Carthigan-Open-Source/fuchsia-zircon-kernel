@@ -1667,10 +1667,8 @@ impl SmmuV3 {
         }
     }
 
-    /// Logs one event record and tells the BTI which owns its stream.
+    /// Tells the BTI which owns the stream of an event record about it.
     fn dispatch_event(&self, record: &EventRecord) {
-        // Only a BTI with a context descriptor translates, and so only its streams fault in the
-        // ordinary way.
         let target = {
             ksync::lock!(let guard = self.lock_lock());
             guard
@@ -1678,29 +1676,37 @@ impl SmmuV3 {
                 .iter()
                 .find(|bti| bti.stream_ids().contains(record.stream_id()))
                 .map(RefPtr::from_ref)
-        }
-        .filter(|bti| bti.ctx_ndx() != u32::MAX);
+        };
 
         if let Some(bti) = target {
-            // Enter our target's lock, print our fault details, then inform our BTI of the
-            // fault so it can go into lockdown mode. That also stops its context descriptor
-            // recording further faults, which is what ends a stream of events from a device
-            // which keeps faulting.
-            //
-            // The BTI may have been shut down since we found it; it then ignores the fault.
+            // What the BTI does about it, and what it logs, depends on the event and on the
+            // BTI. It may have been shut down since we found it; it then ignores the event.
             ksync::lock!(let mut bti_guard = bti.lock_lock());
-            let name_buf = *bti_guard.name();
-            self.print_event(record, Some(SmmuV3Bti::name_display(&name_buf)));
-            bti.handle_fault_locked(&mut bti_guard);
+            bti.handle_event_locked(&mut bti_guard, self, record);
         } else {
-            // No translating BTI owns the stream. Its transactions are aborted or bypassed
-            // without an event being recorded, so this is an event for a BTI which has just
-            // been shut down, a configuration error, or one of the few events which are
-            // recorded whatever the stream's configuration (see the README).
+            // No BTI owns the stream, which should not happen, for these reasons:
+            //
+            // - Every stream table entry which no BTI owns rests in the abort state
+            //   (`V == 1, Config == 0b000`), in which "incoming traffic is terminated without
+            //   recording an event" (section 7.3.7). That covers ordinary transactions, ATS
+            //   Translated transactions and translation requests (sections 3.9.1.2, 3.9.1.3),
+            //   and transactions with a SubstreamID.
+            // - A StreamID with no stream table entry at all (beyond the table, or under an
+            //   invalid level 1 descriptor) would record `C_BAD_STREAMID`, and we have that
+            //   switched off (`SMMU_CR2.RECINVSID == 0`).
+            //
+            // So a device cannot cause this by anything it sends, with one exception the
+            // architecture leaves open: `F_UUT`, an unsupported transaction type, is recorded
+            // for IMPLEMENTATION DEFINED reasons and may not depend on the stream's entry.
+            //
+            // What is left is an event recorded just before its BTI was shut down (harmless),
+            // or a sign that the stream table is not what we believe it to be (`C_BAD_STE`,
+            // `F_STE_FETCH`). Because none of this can be driven by a device, short of `F_UUT`
+            // on hardware which reports it this way, these are logged every time, with no limit.
+            // If such hardware turns up, this is the place to add one.
             dprintf!(
                 INFO,
-                "{} : WARNING - received an event for stream ID {:#x}, but no translating BTI \
-                 owns it.\n",
+                "{} : WARNING - received an event for stream ID {:#x}, but no BTI owns it.\n",
                 self.name(),
                 record.stream_id()
             );
@@ -1708,7 +1714,7 @@ impl SmmuV3 {
         }
     }
 
-    fn print_event(&self, record: &EventRecord, bti_name: Option<EscapedName<'_>>) {
+    pub(crate) fn print_event(&self, record: &EventRecord, bti_name: Option<EscapedName<'_>>) {
         match bti_name {
             Some(name) => dprintf!(
                 INFO,

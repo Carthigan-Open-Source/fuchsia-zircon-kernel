@@ -144,13 +144,15 @@ For memory written by the SMMU and read by the CPU (the event queue):
 4. Before writing `SMMU_EVENTQ_CONS` to release the slots back to the hardware, a barrier orders
    the event record loads before the register write.
 
-Every stream table entry in a reachable leaf that no BTI owns is `V == 1, Config == 0b000`: an
-ordinary transaction is aborted and no event is recorded (§5.2). That is not a promise that the
-event queue only ever names streams a BTI translates. `CD.R` and `Config == 0b000` silence the
-faults of ordinary transactions, but a stream can still have events recorded for things outside
-them: a transaction with a SubstreamID on a stream without substreams (`C_BAD_SUBSTREAMID`), or
-an ATS request where ATS is not enabled (`F_BAD_ATS_TREQ`, `F_TRANSL_FORBIDDEN`). The event
-handler logs those and otherwise ignores an event for a stream no BTI owns.
+Every stream table entry in a reachable leaf that no BTI owns is `V == 1, Config == 0b000`:
+incoming traffic is terminated without recording an event (§5.2, §7.3.7), except `F_UUT` where an
+implementation records unsupported transaction types before consulting the stream table. By
+contrast, a translating BTI in fault mode (`CD.R == 0` with `STE.Config == 0b101`) silences
+ordinary stage-1 translation faults while still recording configuration/protocol events on that
+stream (`C_BAD_SUBSTREAMID`, `F_BAD_ATS_TREQ`, `F_TRANSL_FORBIDDEN`), which the BTI then handles by
+aborting its streams (`Config == 0b000`). Any event arriving for a stream no BTI owns (for
+instance, one recorded just before its BTI was shut down, or `F_UUT`) is logged and otherwise
+ignored.
 
 Two things keep streams apart which are easy to get wrong and which QEMU does not check:
 
@@ -206,9 +208,26 @@ they are taken. Event draining holds `SmmuV3::event_lock` across the drain-and-d
 serializing `event_worker` and `SmmuV3Bti::release_quarantine` so batches are dispatched in order
 and quarantine release cannot overtake a batch popped after `irq_lock` was dropped. Each DPC turn
 dispatches at most four 32-record batches (one full 128-record `EVENTQ`) before yielding back to
-the DPC queue if more remain. For each record, the worker logs it, finds the BTI which owns its
-stream in the `SmmuV3`'s list, and tells it. When it has nothing left it takes whatever is still
-in the hardware's queue, and when that is empty it unmasks the interrupt.
+the DPC queue if more remain. For each record, `dispatch_event` (called from `process_events_bounded`) finds the BTI
+which owns its stream in the `SmmuV3`'s list and hands it the record; the BTI logs it and acts on
+it. (A record for a BTI which has been shut down since, whose handoff events are muted, or whose
+streams are aborted already is dropped without a log line.) When it has nothing left it takes
+whatever is still in the hardware's queue, and when that is empty it unmasks the interrupt.
+
+What a BTI does about an event depends on the event (`SmmuV3Bti::handle_event_locked`):
+
+- **A translation fault** (an address with no mapping, or the wrong kind of access) puts the BTI
+  in fault mode. On an enforced SMMU that stops further faults being recorded (`CD.R == 0`) and
+  leaves the BTI's mappings working.
+- **Anything else aborts every stream of the BTI**, on the first occurrence, until
+  `zx_bti_release_quarantine`. These are events fault mode does not silence, and none of them can
+  come from a device which is behaving: an ATS transaction when no stream has ATS enabled, a
+  SubstreamID when no stream has substreams, or a sign that the configuration itself is broken.
+  On an enforced SMMU this takes away mappings which were working, on purpose: the penalty for
+  doing what must never be done has to be large enough to be noticed.
+- **A handoff stream is never aborted.** Its first event is logged, with a note that it is the
+  last which will be, and the rest are dropped. The system may be using that device to report
+  its state before a reboot, and aborting it would make bringing up new hardware harder.
 
 So a fault takes effect a little after the event rather than inside the interrupt handler, and a
 few more events may be recorded in between. When shutting a BTI down, `shutdown_bti` keeps the

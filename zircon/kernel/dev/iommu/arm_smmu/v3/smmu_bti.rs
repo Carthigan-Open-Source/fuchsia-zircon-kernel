@@ -26,16 +26,16 @@ use zx_status::Status;
 use crate::arm_smmu::common::utils::BtiMode;
 use crate::arm_smmu::common::{
     ALL_PERM_FLAGS, ArmSmmuMode, BtiPageLeakReason, DEFAULT_MAX_PAGE_CACHE_ENTRIES,
-    DEFAULT_TTBR0_ADDR_SPACE_SZ, DeviceAspace, EscapedName, IOMMU_FLAG_PERM_READ,
-    IOMMU_FLAG_PERM_WRITE, MappedPin, MappingAllocation, PAGE_SIZE, PinnedVmoSource,
-    RequireContiguousMapping, SmmuEnv, SmmuPinnedVmo, TlbInvalidator, ZX_MAX_NAME_LEN,
-    is_page_rounded,
+    DEFAULT_TTBR0_ADDR_SPACE_SZ, DRIVER_OOPS_BANNER, DeviceAspace, EscapedName,
+    IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, MappedPin, MappingAllocation, PAGE_SIZE,
+    PinnedVmoSource, RequireContiguousMapping, SmmuEnv, SmmuPinnedVmo, TlbInvalidator,
+    ZX_MAX_NAME_LEN, is_page_rounded,
 };
 use crate::arm_smmu::v3::context_descriptor::ContextDescriptor;
 use crate::arm_smmu::v3::smmu::{SmmuV3, SmmuV3LockGuard};
 use crate::arm_smmu::v3::smmu_pmt::{SmmuPmtState, SmmuV3Pmt};
 use crate::arm_smmu::v3::stream_group::StreamGroup;
-use crate::arm_smmu::v3::structures::Cmd;
+use crate::arm_smmu::v3::structures::{Cmd, EventRecord, SteConfig, event_code_to_string};
 use crate::arm_smmu::v3::utils::StreamIdSet;
 
 /// The largest region, in pages, which is invalidated one page at a time. Anything larger (or
@@ -109,6 +109,10 @@ pub struct SmmuV3Bti {
     pub(crate) smmu: Option<RefPtr<SmmuV3>>,
     #[guarded_by(lock)]
     pub(crate) name: [u8; ZX_MAX_NAME_LEN],
+    // Set once we have said that we will not log this BTI's events any more. Only an adopted
+    // BTI gets there; see `handle_event_locked`.
+    #[guarded_by(lock)]
+    pub(crate) events_muted: bool,
 }
 
 // Manual implementation because `#[pin_data]` copies field attributes onto its internal
@@ -326,6 +330,7 @@ impl SmmuV3Bti {
             context: KCell::new(None),
             smmu: KCell::new(Some(RefPtr::from_ref(smmu))),
             name: KCell::new([0u8; ZX_MAX_NAME_LEN]),
+            events_muted: KCell::new(false),
         }) {
             Ok(bti) => bti,
             Err(_) => {
@@ -1110,9 +1115,177 @@ impl SmmuV3Bti {
         Ok(())
     }
 
-    /// Handles a fault recorded in the event queue for one of this BTI's streams, under `guard`.
+    /// Handles an event recorded in the event queue for one of this BTI's streams, under `guard`.
     /// Called in thread context by the event worker or by synchronous drains (`release_quarantine`,
     /// `shutdown_bti`): it issues commands.
+    ///
+    /// # Translation faults
+    ///
+    /// The device accessed an address it has no mapping for, or not that kind of access to. The
+    /// BTI enters fault mode (`handle_fault_locked`), which on an enforced SMMU stops further
+    /// faults being recorded and leaves the BTI's mappings working, as in SMMUv2.
+    ///
+    /// # Everything else: the streams are aborted
+    ///
+    /// Any other event is one which fault mode does not silence, so a device could repeat it
+    /// without limit, and each repeat costs an interrupt and a pass of the event worker. The
+    /// first one aborts every stream of the BTI: all of its DMA is terminated, silently, until
+    /// `zx_bti_release_quarantine`.
+    ///
+    /// One is enough, with no counting and no time window, because none of these can come from a
+    /// device which is behaving:
+    ///
+    /// - `F_TRANSL_FORBIDDEN` and `F_BAD_ATS_TREQ` are ATS transactions. This driver never
+    ///   enables ATS for a stream (`STE.EATS == 0`), so a correct endpoint never sends one.
+    /// - `C_BAD_SUBSTREAMID` is a transaction with a SubstreamID (a PCIe PASID). This driver
+    ///   never configures substreams (`STE.S1CDMax == 0`), so a correct endpoint never sends one.
+    /// - The rest (`C_BAD_STE`, `C_BAD_CD`, a fetch or walk abort, a TLB or configuration
+    ///   conflict) mean that the configuration this driver wrote is wrong or that the hardware
+    ///   cannot read it. Abort is the safe state for those too.
+    ///
+    /// On an enforced SMMU this takes away mappings which were working, which plain fault mode
+    /// does not. That penalizes a driver which is otherwise partly working, and is meant to: the
+    /// driver, or the device it is responsible for, did something it must never do, and the
+    /// consequence has to be large enough to be noticed and fixed.
+    ///
+    /// A driver may call `zx_bti_release_quarantine` and carry on without being restarted. It is
+    /// better for it to give up and be restarted: whatever led its device to do this has
+    /// probably not gone away.
+    ///
+    /// # Handoff streams are not aborted
+    ///
+    /// An adopted BTI holds streams a bootloader left doing DMA. They are never aborted, whatever
+    /// they do: the first event is logged with a complaint that it is the last we will say about
+    /// it, and after that the BTI's events are dropped without a word. The policy differs
+    /// because:
+    ///
+    /// - The system may already be using such a device to report or dump its state on the way to
+    ///   a reboot (a display, a debug channel). That must not be cut off.
+    /// - Aborting them would make bringing up new hardware harder, for want of a reason good
+    ///   enough to justify it: the bootloader's configuration is the one thing a new board can
+    ///   be counted on to have working.
+    ///
+    /// The event queue interrupt handler bounds its own work whatever a device does, so what a
+    /// flooding handoff stream costs is thread time in the event worker.
+    pub(crate) fn handle_event_locked(
+        &self,
+        guard: &mut Pin<&mut SmmuV3BtiLockGuard<'_>>,
+        smmu: &SmmuV3,
+        record: &EventRecord,
+    ) {
+        // There is nothing to do for a BTI which has been shut down since the event.
+        let mode = *guard.mode();
+        if mode == BtiMode::Shutdown || guard.smmu().is_none() {
+            return;
+        }
+
+        if mode == BtiMode::Adopted {
+            if !*guard.events_muted() {
+                let name_buf = *guard.name();
+                let mut sid_buf = [0u8; 128];
+                let sid_str = self.render_sid_list(&mut sid_buf);
+                smmu.print_event(record, Some(Self::name_display(&name_buf)));
+                dprintf!(
+                    INFO,
+                    "{}: WARNING - handoff StreamID(s) [{}] caused {} ({:#04x}). Handoff streams \
+                     are never aborted. This is the last event which will be logged for them.\n",
+                    smmu.name(),
+                    sid_str,
+                    event_code_to_string(record.code()),
+                    record.code()
+                );
+                *guard.as_mut().events_muted_mut() = true;
+            }
+            return;
+        }
+
+        // Our streams may be aborted already, by an earlier event or because this is a passthru
+        // BTI in fault mode. Then this record was in the queue before that took effect, and
+        // there is nothing more to do or to say.
+        if guard.streams().as_ref().is_none_or(|streams| streams.config() == SteConfig::Abort) {
+            return;
+        }
+
+        if record.is_translation_fault() {
+            let name_buf = *guard.name();
+            smmu.print_event(record, Some(Self::name_display(&name_buf)));
+            self.handle_fault_locked(guard);
+            return;
+        }
+
+        let name_buf = *guard.name();
+        let mut sid_buf = [0u8; 128];
+        let sid_str = self.render_sid_list(&mut sid_buf);
+        smmu.print_event(record, Some(Self::name_display(&name_buf)));
+        // TODO(https://fxbug.dev/563107403): Consider attributing the event to the driver process
+        // and terminating it. Cutting off the device's access to memory through its BTI is enough
+        // for now.
+        self.abort_streams_locked(guard);
+
+        struct OopsReportWriter<'a> {
+            buf: &'a mut [u8],
+            len: usize,
+        }
+        impl core::fmt::Write for OopsReportWriter<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let avail = self.buf.len() - self.len;
+                let mut to_copy = s.len().min(avail);
+                while !s.is_char_boundary(to_copy) {
+                    to_copy -= 1;
+                }
+                self.buf[self.len..self.len + to_copy].copy_from_slice(&s.as_bytes()[..to_copy]);
+                self.len += to_copy;
+                Ok(())
+            }
+        }
+
+        let mut report_buf = [0u8; 512];
+        let mut writer = OopsReportWriter { buf: &mut report_buf, len: 0 };
+        let _ = core::fmt::Write::write_fmt(
+            &mut writer,
+            format_args!(
+                "{}{}: BTI \"{}\" controlling StreamID(s) [{}] caused {} ({:#04x}), which no \
+                 correctly operating device or driver can. ALL DMA THROUGH THIS BTI IS NOW \
+                 ABORTED, including through its existing pins, until zx_bti_release_quarantine. \
+                 The driver should stop its device and be restarted.\n",
+                DRIVER_OOPS_BANNER,
+                smmu.name(),
+                Self::name_display(&name_buf),
+                sid_str,
+                event_code_to_string(record.code()),
+                record.code()
+            ),
+        );
+        let report_len = writer.len;
+        // SAFETY: `OopsReportWriter::write_str` only ever appends whole UTF-8 characters to
+        // `report_buf[..report_len]`.
+        let report = unsafe { core::str::from_utf8_unchecked(&report_buf[..report_len]) };
+        SmmuEnv::print_driver_oops_report(report);
+    }
+
+    // Enters fault mode and aborts every stream of this BTI. See `handle_event_locked`.
+    fn abort_streams_locked(&self, guard: &mut Pin<&mut SmmuV3BtiLockGuard<'_>>) {
+        // On a passthru SMMU, fault mode is exactly this.
+        let res = self.set_mode_locked(guard, BtiMode::Fault);
+        debug_assert!(res.is_ok());
+
+        // On an enforced SMMU, fault mode leaves the stream table entries translating. Put them
+        // to rest in the same steps, and for the same reasons, as shutting down does: the
+        // entries first, and the TLB entries under our ASID only once the hardware has forgotten
+        // the entries which could add to them. The context descriptor and the translation tables
+        // stay as they are, so that leaving fault mode has only to point the entries back.
+        let Some(asid) = guard.context().as_ref().map(|ctx| ctx.asid()) else {
+            return;
+        };
+        let smmu = guard.smmu().as_ref().expect("active BTI must have SMMU").clone();
+        let streams = guard.as_mut().streams_mut().as_mut().expect("BTI has streams");
+        streams.disable();
+        smmu.issue_cmds(streams.cfgi_cmds(), true);
+        smmu.issue_cmds([Cmd::tlbi_nh_asid(asid)], true);
+    }
+
+    /// Handles a translation fault of one of this BTI's streams, under `guard`. See
+    /// `handle_event_locked`.
     pub(crate) fn handle_fault_locked(&self, guard: &mut Pin<&mut SmmuV3BtiLockGuard<'_>>) {
         // TODO(https://fxbug.dev/563107403): Currently, the only thing for us to do here is to
         // enter "Fault" mode. Some day, we'd like to define a signal that we can raise on our BTI
