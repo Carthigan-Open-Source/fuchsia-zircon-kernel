@@ -102,7 +102,8 @@ pub struct ConsoleArg<'a> {
 static DEFAULT_SMMU_NDX: AtomicU32 = AtomicU32::new(0);
 
 fn usage(ret: i32) -> i32 {
-    dprintf!(ALWAYS, "Usage: smmuv2 <cmd>\n");
+    dprintf!(ALWAYS, "Usage: smmuv2 <cmd> [<tgt> | <id>] [--id <N>] [-v] [-pmts]\n");
+    dprintf!(ALWAYS, "Options may be given anywhere on the line.\n");
     dprintf!(ALWAYS, "Valid commands are:\n");
     dprintf!(ALWAYS, "  help     : show this message\n");
     dprintf!(
@@ -133,6 +134,43 @@ fn usage(ret: i32) -> i32 {
     );
     dprintf!(ALWAYS, "  [-pmts] : Show detailed PMT status when using the show command\n");
     ret
+}
+
+/// Reorders console arguments so options come after positional arguments.
+///
+/// Options may be given anywhere, as for `smmuv3`: before the command, between it and its target,
+/// or after. Everything in [`SmmuV2::console_cmd`] finds the command and its target by position,
+/// so put the arguments in the one order it understands first: `args[0]` (the console command's
+/// own name, `smmuv2`), then whatever is not an option, in the order given, then the options. An
+/// option is a token which starts with `-`; `--id` keeps the token after it.
+pub(super) fn order_args<'a, 'b>(
+    args: &[ConsoleArg<'a>],
+    out: &'b mut [ConsoleArg<'a>],
+) -> Result<&'b [ConsoleArg<'a>], Status> {
+    if args.is_empty() || args.len() > out.len() {
+        return Err(Status::INVALID_ARGS);
+    }
+    let ordered = &mut out[..args.len()];
+    ordered[0] = args[0];
+    let mut next = 1;
+    for options in [false, true] {
+        let mut i = 1;
+        while i < args.len() {
+            let is_option = args[i].str_val.starts_with('-');
+            let takes_value = args[i].str_val == "--id" && i + 1 < args.len();
+            if is_option == options {
+                ordered[next] = args[i];
+                next += 1;
+                if takes_value {
+                    ordered[next] = args[i + 1];
+                    next += 1;
+                }
+            }
+            i += if is_option && takes_value { 2 } else { 1 };
+        }
+    }
+    debug_assert_eq!(next, args.len());
+    Ok(ordered)
 }
 
 fn find_optional_flag(args: &[ConsoleArg<'_>], option: &str) -> bool {
@@ -706,6 +744,19 @@ impl SmmuV2 {
             return usage(Status::INVALID_ARGS.into_raw());
         }
 
+        // Reorder arguments so `args[0]` is followed by all positional tokens and then all
+        // options. Allocate the scratch buffer on the heap (matching `cmd_smmuv2`) to avoid a
+        // large array on the kernel stack.
+        let Ok(mut ordered_buf) =
+            kalloc::Box::try_new([ConsoleArg { str_val: "", u: 0 }; MAX_CONSOLE_ARGS])
+        else {
+            return Status::NO_MEMORY.into_raw();
+        };
+        let Ok(args) = order_args(args, &mut *ordered_buf) else {
+            dprintf!(ALWAYS, "Too many arguments ({}).\n\n", args.len());
+            return usage(Status::INVALID_ARGS.into_raw());
+        };
+
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Cmd {
             Invalid,
@@ -728,29 +779,21 @@ impl SmmuV2 {
             ("isids", Cmd::InvalidateSids),
         ];
 
-        // Find command in the argument list, and remember its index so that the
-        // command handler can parse its positional arguments. The command is the
-        // first entry in the argument list which does not start with a "-".
-        let mut cmd_ndx = 0usize;
+        // `order_args` places all non-option tokens before all options, so any command is
+        // guaranteed to be at `args[1]`.
+        let cmd_ndx = 1usize;
+        if args[cmd_ndx].str_val.starts_with('-') {
+            dprintf!(ALWAYS, "Missing command!\n");
+            return usage(Status::INVALID_ARGS.into_raw());
+        }
         let mut cmd = Cmd::Invalid;
-        for (i, arg) in args.iter().enumerate().skip(1) {
-            if !arg.str_val.starts_with('-') {
-                cmd_ndx = i;
-                for &(name, val) in CMD_MAP {
-                    if arg.str_val == name {
-                        cmd = val;
-                    }
-                }
-                if cmd == Cmd::Invalid {
-                    dprintf!(ALWAYS, "Invalid command \"{}\"\n", arg.str_val);
-                    return usage(Status::INVALID_ARGS.into_raw());
-                }
-                break;
+        for &(name, val) in CMD_MAP {
+            if args[cmd_ndx].str_val == name {
+                cmd = val;
             }
         }
-
-        if cmd_ndx == 0 {
-            dprintf!(ALWAYS, "Missing command!\n");
+        if cmd == Cmd::Invalid {
+            dprintf!(ALWAYS, "Invalid command \"{}\"\n", args[cmd_ndx].str_val);
             return usage(Status::INVALID_ARGS.into_raw());
         }
 

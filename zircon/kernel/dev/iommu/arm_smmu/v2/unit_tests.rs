@@ -2014,6 +2014,61 @@ pub fn test_v2_power_off_and_reinit() -> bool {
     true
 }
 
+/// Tests `console::order_args` option reordering for `k smmuv2`.
+pub fn test_console_order_args() -> bool {
+    use super::console::{ConsoleArg, MAX_CONSOLE_ARGS, order_args};
+
+    let check_case = |input: &[&str], expected: &[&str]| -> bool {
+        let mut in_buf = [ConsoleArg { str_val: "", u: 0 }; MAX_CONSOLE_ARGS];
+        for (i, &tok) in input.iter().enumerate() {
+            in_buf[i] = ConsoleArg { str_val: tok, u: i as u64 };
+        }
+        let mut out_buf = [ConsoleArg { str_val: "", u: 0 }; MAX_CONSOLE_ARGS];
+        let Ok(ordered) = order_args(&in_buf[..input.len()], &mut out_buf) else {
+            return false;
+        };
+        check_eq!(ordered.len(), expected.len());
+        for (got, &want) in ordered.iter().zip(expected.iter()) {
+            check_eq!(got.str_val, want);
+        }
+        true
+    };
+
+    check!(check_case(
+        &["smmuv2", "--id", "1", "show", "all"],
+        &["smmuv2", "show", "all", "--id", "1"]
+    ));
+    check!(check_case(
+        &["smmuv2", "show", "--id", "1", "all"],
+        &["smmuv2", "show", "all", "--id", "1"]
+    ));
+    check!(check_case(&["smmuv2", "show", "-v", "all"], &["smmuv2", "show", "all", "-v"]));
+    check!(check_case(
+        &["smmuv2", "show", "bti", "-v", "3"],
+        &["smmuv2", "show", "bti", "3", "-v"]
+    ));
+    check!(check_case(&["smmuv2", "show", "all", "--id"], &["smmuv2", "show", "all", "--id"]));
+    check!(check_case(
+        &["smmuv2", "--id", "--id", "3", "show"],
+        &["smmuv2", "3", "show", "--id", "--id"]
+    ));
+    check!(check_case(
+        &["smmuv2", "--id", "1", "show", "--id", "2", "all"],
+        &["smmuv2", "show", "all", "--id", "1", "--id", "2"]
+    ));
+
+    // Buffer too small (`args.len() > out.len()`) must fail with `INVALID_ARGS`.
+    let in_args = [
+        ConsoleArg { str_val: "smmuv2", u: 0 },
+        ConsoleArg { str_val: "show", u: 0 },
+        ConsoleArg { str_val: "all", u: 0 },
+    ];
+    let mut small_out = [ConsoleArg { str_val: "", u: 0 }; 2];
+    check_eq!(order_args(&in_args, &mut small_out).err(), Some(Status::INVALID_ARGS));
+
+    true
+}
+
 /// In-kernel `k ut arm_smmu_v2` suite of the SMMUv2 component unit tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "arm_smmu_v2")]
@@ -2064,5 +2119,11 @@ mod ktest_suite {
     #[test]
     fn power_off_and_reinit() {
         unittest::assert_true!(super::test_v2_power_off_and_reinit());
+    }
+
+    /// Tests `console::order_args`.
+    #[test]
+    fn console_order_args() {
+        unittest::assert_true!(super::test_console_order_args());
     }
 }
