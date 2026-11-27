@@ -209,6 +209,26 @@ const fn spi_irouter_value(mpidr: u64) -> u64 {
     mpidr & ARM64_MPIDR_MASK
 }
 
+/// Computes the `GICD_CTLR` value to disable all group enables (and `E1NWF`/`nASSGIreq`) while
+/// preserving `ARE_NS`/`ARE` and `DS`. Clearing `ARE_NS`/`ARE` from 1 to 0 is `UNPREDICTABLE`
+/// (`IHI 0069H` §2.3.3 and §12.9.4).
+const fn gicd_ctlr_disable_value(current: u32) -> u32 {
+    current & (regs::GICD_CTLR_ARE_NS | regs::GICD_CTLR_DS)
+}
+
+/// Computes the `GICD_CTLR` value to enable affinity routing (`ARE_NS`/`ARE`) alone with all group
+/// enables still cleared, preserving `DS` (`IHI 0069H` §2.3.3 and §12.9.4).
+const fn gicd_ctlr_are_value(current: u32) -> u32 {
+    gicd_ctlr_disable_value(current) | regs::GICD_CTLR_ARE_NS
+}
+
+/// Computes the `GICD_CTLR` value to enable affinity-routed Group 1 interrupts (`EnableGrp1A` /
+/// `EnableGrp1`) once `ARE_NS`/`ARE` is already 1, without setting bit 0 (`RES0` when
+/// `ARE_NS == 1` in Non-secure `DS == 0`, or `EnableGrp0` in `DS == 1`; `IHI 0069H` §12.9.4).
+const fn gicd_ctlr_enable_g1a_value(current: u32) -> u32 {
+    gicd_ctlr_are_value(current) | regs::GICD_CTLR_ENABLE_G1A
+}
+
 // ============================================================================
 // Non-Kernel SGI (Software Generated Interrupt) & Doorbell Mechanics
 // ============================================================================
@@ -1128,10 +1148,24 @@ fn gic_init() -> Result<(), Status> {
 
     kprintln!("GICv3 detected: rev {}, max interrupts {}, TYPER {:#x}", rev, gic_max_int, typer);
 
-    // disable the distributor
-    gicd_write32(regs::gicd_ctlr(), 0);
+    // Disable distributor forwarding without clearing `ARE_NS`/`ARE` (`1 -> 0` is UNPREDICTABLE
+    // per Arm GICv3 `IHI 0069H` §2.3.3 and §12.9.4).
+    let ctlr_disabled = gicd_ctlr_disable_value(gicd_read32(regs::gicd_ctlr()));
+    gicd_write32(regs::gicd_ctlr(), ctlr_disabled);
     gicd_wait_for_rwp();
     isb();
+
+    // Ensure affinity routing (`ARE_NS` in Non-secure `DS == 0` / `ARE` in `DS == 1`) is enabled
+    // before touching `GICD_IGRPMODR`/`GICD_IROUTER` or enabling Group 1 forwarding. Per `IHI
+    // 0069H` §2.3.3 and §12.9.4, `ARE` `0 -> 1` requires group enables to already be 0 (`RWP ==
+    // 0`), and remaining bits in a write that changes `ARE` use the pre-write layout.
+    let ctlr_are = gicd_ctlr_are_value(ctlr_disabled);
+    if (ctlr_disabled & regs::GICD_CTLR_ARE_NS) == 0 {
+        gicd_write32(regs::gicd_ctlr(), ctlr_are);
+        gicd_wait_for_rwp();
+        let ctlr_after = gicd_read32(regs::gicd_ctlr());
+        debug_assert!((ctlr_after & regs::GICD_CTLR_ARE_NS) != 0);
+    }
 
     // distributor config: mask and clear all spis, set group 1.
     let mut i = 32;
@@ -1153,26 +1187,24 @@ fn gic_init() -> Result<(), Status> {
         gicd_write32(regs::gicd_ipriorityr(n), DEFAULT_IRQ_PRIORITY_WORD);
     }
 
-    // enable distributor with ARE, group 1 enable
-    gicd_write32(
-        regs::gicd_ctlr(),
-        regs::CTLR_ENABLE_G0 | regs::CTLR_ENABLE_G1NS | regs::CTLR_ARE_S,
-    );
-    gicd_wait_for_rwp();
-
     // ensure we're running on cpu 0
     debug_assert!(curr_cpu_num() == BOOT_CPU_ID);
 
-    // Route all SPIs to CPU 0 (`IRM == 0` specific-PE mode) after enabling affinity routing
-    // (`ARE_NS` in Non-secure `DS == 0` view / `ARE` in `DS == 1` view, bit 4, named
-    // `regs::CTLR_ARE_S` above). Per `IHI 0069H` §12.9.38, `GICD_TYPER.CPUNumber` (`[7:5]`)
-    // reports legacy non-ARE PEs minus 1 and reads `0b000` when `ARE == 0` is unsupported (or for
-    // 1 PE), while `GICD_IROUTER<n>` resets/transitions to `UNKNOWN` when `ARE` is enabled
-    // (§12.9.22), so write all SPIs unconditionally and mask to affinity fields defensively.
+    // Route all SPIs to CPU 0 (`IRM == 0` specific-PE mode) after enabling affinity routing and
+    // configuring interrupt groups, before enabling Group 1 forwarding. Per `IHI 0069H` §12.9.38,
+    // `GICD_TYPER.CPUNumber` (`[7:5]`) reports legacy non-ARE PEs minus 1 and reads `0b000` when
+    // `ARE == 0` is unsupported (or for 1 PE), while `GICD_IROUTER<n>` resets/transitions to
+    // `UNKNOWN` when `ARE` is enabled or interrupt group changes (§12.9.22), so write all SPIs
+    // unconditionally and mask to affinity fields defensively.
     let boot_cpu_aff = spi_irouter_value(cpu_num_to_mpidr(BOOT_CPU_ID));
     for i in 32..gic_max_int {
         gicd_write64(regs::gicd_irouter(i), boot_cpu_aff);
     }
+
+    // Enable affinity-routed Group 1 interrupts at the distributor (`EnableGrp1A` / `EnableGrp1`),
+    // without setting bit 0 (`RES0` in Non-secure `DS == 0` / `EnableGrp0` in `DS == 1`).
+    gicd_write32(regs::gicd_ctlr(), gicd_ctlr_enable_g1a_value(ctlr_are));
+    gicd_wait_for_rwp();
 
     GICV3_DRIVER.init_percpu_early();
 
@@ -1627,8 +1659,11 @@ impl InterruptControllerOps for Gicv3 {
     }
 
     fn shutdown(&self) {
-        // Turn off all GIC0 interrupts at the distributor.
-        gicd_write32(regs::gicd_ctlr(), 0);
+        // Disable distributor interrupt forwarding without clearing `ARE_NS`/`ARE`
+        // (`1 -> 0` is UNPREDICTABLE per Arm GICv3 `IHI 0069H` §2.3.3 and §12.9.4).
+        let ctlr_disabled = gicd_ctlr_disable_value(gicd_read32(regs::gicd_ctlr()));
+        gicd_write32(regs::gicd_ctlr(), ctlr_disabled);
+        gicd_wait_for_rwp();
     }
 
     fn shutdown_cpu(&self) {
@@ -2483,6 +2518,50 @@ mod tests {
             if gic_max_int > 32 {
                 expect_true!(checked > 0);
             }
+        }
+    }
+
+    /// Verifies `GICD_CTLR` affinity-routing transitions and post-init control register state.
+    #[test]
+    fn test_distributor_ctlr_transitions() {
+        // Non-secure `DS == 0`, `ARE_NS == 1`, `EnableGrp1A == 1`: preserve `ARE_NS`, never set
+        // `RES0` bit 0.
+        expect_eq!(0x10, gicd_ctlr_disable_value(0x12));
+        expect_eq!(0x10, gicd_ctlr_are_value(0x10));
+        expect_eq!(0x12, gicd_ctlr_enable_g1a_value(0x10));
+
+        // Non-secure `DS == 0`, `ARE_NS == 0`, `EnableGrp1 == 1`: clear group enable first, then
+        // set `ARE_NS` alone, then `EnableGrp1A`.
+        expect_eq!(0x00, gicd_ctlr_disable_value(0x01));
+        expect_eq!(0x10, gicd_ctlr_are_value(0x00));
+        expect_eq!(0x12, gicd_ctlr_enable_g1a_value(0x10));
+
+        // Single-Security-state `DS == 1`, `ARE == 0`, `EnableGrp0 | EnableGrp1`: preserve `DS`,
+        // transition `ARE` alone, and enable Group 1 only (bit 0 `EnableGrp0` remains clear).
+        expect_eq!(0x40, gicd_ctlr_disable_value(0x43));
+        expect_eq!(0x50, gicd_ctlr_are_value(0x40));
+        expect_eq!(0x52, gicd_ctlr_enable_g1a_value(0x50));
+
+        // Single-Security-state `DS == 1`, `ARE == 1`, `EnableGrp1`: preserve `DS | ARE`.
+        expect_eq!(0x50, gicd_ctlr_disable_value(0x52));
+        expect_eq!(0x50, gicd_ctlr_are_value(0x50));
+        expect_eq!(0x52, gicd_ctlr_enable_g1a_value(0x50));
+
+        // Upper RO/optional bits (`RWP` bit 31, `nASSGIreq` bit 8, `E1NWF` bit 7) are stripped.
+        expect_eq!(0x40, gicd_ctlr_disable_value(0x8000_01c3));
+        expect_eq!(0x50, gicd_ctlr_are_value(0x8000_01c3));
+        expect_eq!(0x52, gicd_ctlr_enable_g1a_value(0x8000_01c3));
+        expect_eq!(0x10, gicd_ctlr_disable_value(0x8000_0012));
+        expect_eq!(0x10, gicd_ctlr_are_value(0x8000_0012));
+        expect_eq!(0x12, gicd_ctlr_enable_g1a_value(0x8000_0012));
+
+        if GICR_BASE.load(Ordering::Relaxed).is_null() {
+            kprintln!("GICv3 is not in use, skipping hardware checks");
+        } else {
+            let ctlr = gicd_read32(regs::gicd_ctlr());
+            expect_true!((ctlr & regs::GICD_CTLR_ARE_NS) != 0);
+            expect_true!((ctlr & regs::GICD_CTLR_ENABLE_G1A) != 0);
+            expect_eq!(0, ctlr & 1);
         }
     }
 }

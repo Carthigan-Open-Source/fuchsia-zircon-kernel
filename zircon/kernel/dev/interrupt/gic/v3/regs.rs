@@ -107,15 +107,24 @@ pub(super) fn gicd_pidr2() -> Offset<u32, RwSafe> {
 }
 
 //
-// GICD_CTLR bit definitions.
+// GICD_CTLR bit definitions (Arm GICv3 `IHI 0069H` §12.9.4).
+//
+// Zircon accesses `GICD_CTLR` in either the Non-secure view (`DS == 0`) or the single Security
+// state view (`DS == 1`). Bit 0 (`EnableGrp1` when `ARE_NS == 0` / `RES0` when `ARE_NS == 1` in
+// Non-secure `DS == 0`, and `EnableGrp0` in `DS == 1`) is intentionally omitted so affinity-routed
+// Group 1 enable writes never set a `RES0` or Group 0 bit.
 //
 
-pub(super) const CTLR_ENABLE_G0: u32 = 1 << 0;
-pub(super) const CTLR_ENABLE_G1NS: u32 = 1 << 1;
-pub(super) const CTLR_ARE_S: u32 = 1 << 4;
+/// Enable affinity-routed Group 1 interrupts: `EnableGrp1A` in Non-secure `DS == 0` view (when
+/// `ARE_NS == 1`) and `EnableGrp1` in `DS == 1` view.
+pub(super) const GICD_CTLR_ENABLE_G1A: u32 = 1 << 1;
+/// Affinity Routing Enable: `ARE_NS` in Non-secure `DS == 0` view, `ARE` in `DS == 1` view.
+pub(super) const GICD_CTLR_ARE_NS: u32 = 1 << 4;
 /// Disable Security: `RAO/WI` `1` in single-Security-state view, `RES0` `0` in Non-secure
 /// two-Security-state view (`IHI 0069H` §12.9.4).
 pub(super) const GICD_CTLR_DS: u32 = 1 << 6;
+/// Register Write Pending: read-only status bit tracking `GICD_CTLR[2:0]` (`1 -> 0`),
+/// `GICD_CTLR[7:4]`, and `GICD_ICENABLER<n>` writes.
 pub(super) const GICD_CTLR_RWP: u32 = 1 << 31;
 
 //
