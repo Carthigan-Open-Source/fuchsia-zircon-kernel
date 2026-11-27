@@ -9,36 +9,33 @@
 // refers to the kernel's tracing module.
 #![allow(clippy::crate_in_macro_def)]
 
-/// Resolves a string parameter to a reference to an `InternedString`.
-/// If a string literal is provided, it is statically interned at compile-time.
+/// Resolves a string parameter to a reference to an `InternedString` (for literals and
+/// identifiers) or passes dynamic expressions through unchanged.
 #[macro_export]
 macro_rules! resolve_string {
     ($string:ident) => {
         $string
     };
-    ($string:literal) => {{
-        #[unsafe(link_section = "__fxt_interned_string_table")]
-        #[used]
-        static STRING: crate::ktrace_rs::InternedString =
-            unsafe { crate::ktrace_rs::InternedString::new_raw(concat!($string, "\0").as_ptr()) };
-        &STRING
-    }};
+    ($string:literal) => {
+        crate::ktrace_rs::intern_string!($string)
+    };
+    (($string:expr)) => {
+        $string
+    };
     ($string:expr) => {
         $string
     };
 }
 
-/// Resolves a category parameter to a reference to an `InternedCategory`.
-/// If a string literal is provided, it is declared as an external category.
+/// Resolves a category literal or identifier to `&'static Category` at compile time.
 #[macro_export]
 macro_rules! resolve_category {
     ($category:ident) => {
-        $category
+        &$category
     };
-    ($category:literal) => {{
-        crate::ktrace_rs::declare_interned_category!(CATEGORY, $category, extern);
-        CATEGORY
-    }};
+    ($category:literal) => {
+        const { crate::ktrace_rs::Category::lookup_const($category) }
+    };
 }
 
 /// Returns true if the given trace category is currently enabled.

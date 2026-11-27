@@ -14,61 +14,21 @@ use core::mem::{align_of, size_of};
 use fxt_layout::{
     ArgumentHeader, ArgumentType, EventRecordHeader, EventType, RecordHeader, RecordType,
 };
-use kstring::{declare_interned_category, declare_interned_string};
+use kstring::intern_string;
+use kstring::interned_string::InternedString;
 use spsc_buffer::{Buffer as SpscBuffer, Reservation as SpscReservation};
 use zerocopy::IntoBytes;
 use zx_status::Status;
 
-pub use percpu_writer_bindings::{DroppedRecordDurationEvent, DroppedRecordStats};
-
 use super::KernelAspaceAllocator;
+use super::buffer_types::{DroppedRecordDurationEvent, DroppedRecordStats};
 use crate::arch_rs::{InterruptDisableGuard, ints_disabled};
+use crate::ktrace_rs::CAT_META;
 use crate::platform_rs::timer::timer_current_boot_ticks;
 
-declare_interned_category!(META_CAT, "kernel:meta", extern);
-declare_interned_string!(DROP_STATS_REF, "drop_stats", extern);
-declare_interned_string!(NUM_RECORDS_REF, "num_records", extern);
-declare_interned_string!(NUM_BYTES_REF, "num_bytes", extern);
-
-/// Serializes `stats` into a [`DroppedRecordDurationEvent`].
-#[inline]
-pub fn serialize_drop_stats(
-    stats: &DroppedRecordStats,
-    thread_ref: u8,
-    process_koid: u64,
-    thread_koid: u64,
-) -> DroppedRecordDurationEvent {
-    debug_assert!(stats.has_dropped());
-    debug_assert!(stats.last_dropped != 0);
-
-    let record_size_words = (size_of::<DroppedRecordDurationEvent>() / size_of::<u64>()) as u16;
-    let mut header = EventRecordHeader::default();
-    header
-        .set_record_size(record_size_words)
-        .set_event_type(EventType::DurationComplete)
-        .set_arg_count(2)
-        .set_thread_ref(thread_ref)
-        .set_category_ref(META_CAT.label().id())
-        .set_name_ref(DROP_STATS_REF.id());
-
-    let mut num_dropped_arg =
-        ArgumentHeader::for_argument(NUM_RECORDS_REF.id(), 1, ArgumentType::Uint32);
-    num_dropped_arg.set_value_bits(stats.num_dropped);
-
-    let mut bytes_dropped_arg =
-        ArgumentHeader::for_argument(NUM_BYTES_REF.id(), 1, ArgumentType::Uint32);
-    bytes_dropped_arg.set_value_bits(stats.bytes_dropped);
-
-    DroppedRecordDurationEvent {
-        header: header.bits(),
-        start: stats.first_dropped,
-        process_id: process_koid,
-        thread_id: thread_koid,
-        num_dropped_arg: num_dropped_arg.bits(),
-        bytes_dropped_arg: bytes_dropped_arg.bits(),
-        end: stats.last_dropped,
-    }
-}
+static DROP_STATS_REF: &InternedString = intern_string!("drop_stats");
+static NUM_RECORDS_REF: &InternedString = intern_string!("num_records");
+static NUM_BYTES_REF: &InternedString = intern_string!("num_bytes");
 
 /// Serializes `stats` into `res` as a [`DroppedRecordDurationEvent`] with an inline
 /// `(process_id = 0, thread_id)` reference (`thread_ref == 0`) and resets `stats`.
@@ -79,7 +39,36 @@ fn write_and_reset_drop_stats(
     thread_koid: u64,
     res: &mut SpscReservation<'_>,
 ) {
-    let record = serialize_drop_stats(stats, 0, 0, thread_koid);
+    debug_assert!(stats.has_dropped());
+    debug_assert!(stats.last_dropped != 0);
+
+    let record_size_words = (size_of::<DroppedRecordDurationEvent>() / size_of::<u64>()) as u16;
+    let mut header = EventRecordHeader::default();
+    header
+        .set_record_size(record_size_words)
+        .set_event_type(EventType::DurationComplete)
+        .set_arg_count(2)
+        .set_thread_ref(0)
+        .set_category_ref(CAT_META.label().id())
+        .set_name_ref(DROP_STATS_REF.id());
+
+    let mut num_dropped_arg =
+        ArgumentHeader::for_argument(NUM_RECORDS_REF.id(), 1, ArgumentType::Uint32);
+    num_dropped_arg.set_value_bits(stats.num_dropped);
+
+    let mut bytes_dropped_arg =
+        ArgumentHeader::for_argument(NUM_BYTES_REF.id(), 1, ArgumentType::Uint32);
+    bytes_dropped_arg.set_value_bits(stats.bytes_dropped);
+
+    let record = DroppedRecordDurationEvent {
+        header: header.bits(),
+        start: stats.first_dropped,
+        process_id: 0,
+        thread_id: thread_koid,
+        num_dropped_arg: num_dropped_arg.bits(),
+        bytes_dropped_arg: bytes_dropped_arg.bits(),
+        end: stats.last_dropped,
+    };
     let status = res.write(record.as_bytes());
     debug_assert!(status.is_ok());
     stats.reset();
@@ -485,7 +474,7 @@ mod tests {
         rust_percpu_writer_kernel_aspace_allocator_free,
     };
     use super::{
-        Buffer, DROP_STATS_REF, DroppedRecordDurationEvent, KernelAspaceAllocator, META_CAT,
+        Buffer, CAT_META, DROP_STATS_REF, DroppedRecordDurationEvent, KernelAspaceAllocator,
         NUM_BYTES_REF, NUM_RECORDS_REF, Reservation, timer_current_boot_ticks,
     };
     use crate::arch_rs::InterruptDisableGuard;
@@ -594,7 +583,7 @@ mod tests {
         assert_eq!(unwrap_some!(hdr.try_event_type().ok()), EventType::DurationComplete);
         assert_eq!(hdr.arg_count(), 2);
         assert_eq!(hdr.thread_ref(), 0);
-        assert_eq!(hdr.category_ref(), META_CAT.label().id());
+        assert_eq!(hdr.category_ref(), CAT_META.label().id());
         assert_eq!(hdr.name_ref(), DROP_STATS_REF.id());
 
         expect_ge!(record.start, drop_start_time);
@@ -757,7 +746,7 @@ mod tests {
         assert_eq!(unwrap_some!(hdr.try_event_type().ok()), EventType::DurationComplete);
         assert_eq!(hdr.arg_count(), 2);
         assert_eq!(hdr.thread_ref(), 0);
-        assert_eq!(hdr.category_ref(), META_CAT.label().id());
+        assert_eq!(hdr.category_ref(), CAT_META.label().id());
         assert_eq!(hdr.name_ref(), DROP_STATS_REF.id());
         expect_ge!(record.start, drop_start_time);
         expect_le!(record.end, drop_end_time);

@@ -159,13 +159,16 @@ pub fn sys_debug_send_command(
 pub fn sys_ktrace_read(
     handle: HandleValue,
     data: UserOutPtr<u8>,
-    offset: u32,
+    _offset: u32,
     len: usize,
     out_actual: UserOutPtr<usize>,
 ) -> Result<(), Status> {
     validate_system_resource(handle, ZX_RSRC_SYSTEM_TRACING_BASE)?;
 
-    let actual = KTrace::read_user(data, offset, len)?;
+    // SAFETY: Syscall handlers execute in blockable kernel thread context on a valid, initialized
+    // user `Thread` (whose `ProcessDispatcher` user `VmAspace` is resolved by `current_fault`),
+    // and no locks are held on entry to `KTrace::read_user`.
+    let actual = unsafe { KTrace::read_user(data, len) }?;
     out_actual.copy_to_user(&actual)?;
     Ok(())
 }

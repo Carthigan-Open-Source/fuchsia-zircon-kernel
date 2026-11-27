@@ -7,11 +7,12 @@
 //! Kernel address space allocator and per-CPU ring buffer for trace writing.
 
 mod allocator_ffi;
-pub mod buffer;
+mod buffer;
+mod buffer_types;
 
-pub use buffer::{
-    Buffer, DroppedRecordDurationEvent, DroppedRecordStats, Reservation, serialize_drop_stats,
-};
+pub use buffer::{Buffer, Reservation};
+#[cfg(ktest)]
+pub(crate) use buffer_types::DroppedRecordDurationEvent;
 
 use core::alloc::Layout;
 use core::num::NonZero;

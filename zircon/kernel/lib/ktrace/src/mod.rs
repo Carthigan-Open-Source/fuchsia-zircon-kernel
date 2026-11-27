@@ -4,100 +4,285 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num, ints_disabled};
-use crate::kernel::thread::{FxtRef, ThreadPtr};
+use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num, max_num_cpus};
+use crate::kernel::mp::{self, MpIpiTarget, cpu_num_to_mask, sync_exec};
+use crate::kernel::thread::{FxtRef, ThreadPtr, current_get};
+use crate::kernel::types::BOOT_CPU_ID;
 pub use crate::kernel::types::Koid;
+use crate::percpu_writer::{Buffer, Reservation};
 pub use crate::platform_rs::timer::InstantBootTicks;
-use crate::platform_rs::timer::timer_current_boot_ticks;
-use core::mem::size_of;
-use core::ptr::NonNull;
-#[cfg(ktest)]
-use core::sync::atomic::AtomicUsize;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
-use core::{ffi, ptr, slice};
-pub use fxt_layout::{
-    ArgumentHeader, ArgumentType, ContextSwitchRecordHeader, EventRecordHeader, EventType,
-    KernelObjectRecordHeader, LargeRecordHeader, RecordHeader, RecordType, SchedulerEventType,
-    StringRefHeader, ThreadWakeupRecordHeader,
-};
-use kalloc::Box;
-use kstring::interned_category::InternedCategory;
-pub use kstring::interned_string::InternedString;
-pub use kstring::{declare_interned_category, declare_interned_string};
-use spsc_buffer::{Buffer, NoOpAllocator, Reservation};
-use zx_status::Status;
-use zx_types::zx_status_t;
-
+use crate::platform_rs::timer::{ticks_per_second, timer_current_boot_ticks};
 use crate::user_copy::UserOutPtr;
-
-unsafe extern "C" {
-    fn cpp_ktrace_read_user(
-        ptr: UserOutPtr<u8>,
-        offset: u32,
-        len: usize,
-        out_actual: *mut usize,
-    ) -> zx_status_t;
-    fn cpp_ktrace_control(action: u32, options: u32) -> zx_status_t;
-}
+use boot_options::BootOptions;
+use core::convert::Infallible;
+use core::ffi::CStr;
+use core::mem::ManuallyDrop;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use core::{fmt, ptr, slice};
+use debug::dprintf;
+use fxt_layout::{
+    ArgumentHeader, ArgumentType, ContextSwitchRecordHeader, EventRecordHeader,
+    KernelObjectRecordHeader, MAGIC_VALUE, MetadataType, StringRecordHeader, StringRefHeader,
+    ThreadWakeupRecordHeader,
+};
+pub use fxt_layout::{EventType, RecordHeader, RecordType};
+use kalloc::Box;
+pub use kstring::interned_string::InternedString;
+pub use kstring::{declare_interned_string, intern_string};
+use lazy_init::LazyInit;
+use pin_init::{PinInit, pin_init};
+use zircon_internal::ktrace::*;
+use zx_status::Status;
+use zx_types::ZX_OBJ_TYPE_THREAD;
 
 // Re-export the ktrace macros from the sub-crate.
 #[allow(unused_imports)]
 pub use ktrace_macro::*;
 
-// LINT.IfChange(KTraceState)
-#[repr(C)]
-pub struct KTraceState {
-    pub categories_bitmask: AtomicU32,
-    pub writes_enabled: AtomicBool,
-}
-const _: () = assert!(size_of::<KTraceState>() == 8);
-// LINT.ThenChange(//zircon/kernel/include/lib/ktrace.h:KTraceState)
+#[cfg(ktest)]
+mod tests;
 
-impl KTraceState {
-    pub const fn new() -> Self {
-        Self { categories_bitmask: AtomicU32::new(0), writes_enabled: AtomicBool::new(false) }
+/// Special KOID signifying the lack of an associated process or job.
+const NO_PROCESS_KOID: u64 = 0;
+
+/// Maximum number of FXT arguments per record (`4`-bit `arg_count` field).
+const MAX_ARGS: usize = 15;
+
+/// Maximum FXT standard record size in 64-bit words (`12`-bit `record_size` field).
+const MAX_RECORD_WORDS: usize = 0xfff;
+
+/// Maximum FXT inline string byte length (`15`-bit length field).
+const MAX_INLINE_STRING_LEN: usize = 0x7fff;
+
+/// Maximum FXT blob argument byte length (`12`-bit `size_words` field minus 1 header word).
+const MAX_BLOB_LEN: usize = (MAX_RECORD_WORDS - 1) * 8;
+
+/// Pre-computed FXT magic number record header word (`fxt::WriteMagicNumberRecord`).
+const MAGIC_RECORD_HEADER: u64 =
+    (1u64 << 4) | ((MetadataType::TraceInfo as u64) << 16) | ((MAGIC_VALUE as u64) << 24);
+zr::static_assert!(MAGIC_RECORD_HEADER == 0x0016_5478_4604_0010);
+
+/// Metadata for a statically defined `kernel:*` trace category.
+#[derive(Debug, Clone, Copy)]
+pub struct Category {
+    name: &'static str,
+    mask: u32,
+    id: CategoryId,
+}
+
+impl Category {
+    /// Returns the interned FXT string entry for this category's name.
+    #[inline]
+    pub fn label(&self) -> &'static InternedString {
+        CATEGORY_LABELS[self.id as usize]
+    }
+}
+
+macro_rules! declare_categories {
+    ($(($ident:ident, $name:literal, $mask:expr)),+ $(,)?) => {
+        #[allow(non_camel_case_types)]
+        #[derive(Debug, Clone, Copy)]
+        #[repr(u8)]
+        enum CategoryId {
+            $($ident,)+
+        }
+
+        $(
+            #[doc = concat!("Trace category descriptor for `", $name, "`.")]
+            pub const $ident: Category = Category {
+                name: $name,
+                mask: $mask,
+                id: CategoryId::$ident,
+            };
+        )+
+
+        mod category_bytes {
+            $(pub const $ident: &[u8] = $name.as_bytes();)+
+        }
+
+        impl Category {
+            /// Resolves a `"kernel:*"` string literal to its static [`Category`] at compile time.
+            #[doc(hidden)]
+            pub const fn lookup_const(name: &str) -> &'static Self {
+                match name.as_bytes() {
+                    $(category_bytes::$ident => &$ident,)+
+                    _ => panic!("Unknown ktrace category"),
+                }
+            }
+        }
+
+        const CATEGORIES: [Category; KTRACE_GRP_NEXT_UNUSED_BIT as usize] = [$($ident),+];
+        static CATEGORY_LABELS: [&InternedString; KTRACE_GRP_NEXT_UNUSED_BIT as usize] =
+            [$(intern_string!($name)),+];
+    };
+}
+
+// Canonical definitions of all 14 `kernel:*` trace categories.
+declare_categories!(
+    (CAT_META, "kernel:meta", KTRACE_GRP_META),
+    (CAT_MEMORY, "kernel:memory", KTRACE_GRP_MEMORY),
+    (CAT_SCHEDULER, "kernel:sched", KTRACE_GRP_SCHEDULER),
+    (CAT_CONTENTION, "kernel:contention", KTRACE_GRP_CONTENTION),
+    (CAT_IPC, "kernel:ipc", KTRACE_GRP_IPC),
+    (CAT_IRQ, "kernel:irq", KTRACE_GRP_IRQ),
+    (CAT_PROBE, "kernel:probe", KTRACE_GRP_PROBE),
+    (CAT_ARCH, "kernel:arch", KTRACE_GRP_ARCH),
+    (CAT_SYSCALL, "kernel:syscall", KTRACE_GRP_SYSCALL),
+    (CAT_VM, "kernel:vm", KTRACE_GRP_VM),
+    (CAT_RESTRICTED, "kernel:restricted", KTRACE_GRP_RESTRICTED),
+    (CAT_POWER, "kernel:power", KTRACE_GRP_POWER),
+    (CAT_OOM, "kernel:oom", KTRACE_GRP_OOM),
+    (CAT_SCHEDULER_DEMAND, "kernel:sched-demand", KTRACE_GRP_SCHEDULER_DEMAND),
+);
+
+// Interned argument names used by CPU kernel-object metadata records.
+static PROCESS_STR: &InternedString = intern_string!("process");
+static JOB_STR: &InternedString = intern_string!("job");
+
+/// Write-once heap slice with lock-free `Acquire` reads (`get`) for IRQ-disabled hot paths.
+struct OnceSlice<T> {
+    // Safety invariant:
+    // - While `ptr` is null: if `claimed` is `false`, neither `ptr` nor `len` has been written;
+    //   if `claimed` is `true`, the unique caller that transitioned `claimed` from `false` to
+    //   `true` has exclusive permission to write `len` (`Relaxed`) and then publish a non-null
+    //   `ptr` (`Release`) obtained from `Box::into_raw(boxed).cast::<T>()` (`DefaultAllocator`)
+    //   with exact slice length `len` (`len * size_of::<T>() <= isize::MAX`).
+    // - Once `ptr` transitions to non-null, neither `ptr` nor `len` is ever modified again, and
+    //   the owned allocation remains live and unmutated (outside `UnsafeCell`s within `T`) until
+    //   `Drop::drop` reclaims it with exclusive `&mut self`.
+    ptr: AtomicPtr<T>,
+    len: AtomicUsize,
+    claimed: AtomicBool,
+}
+
+// SAFETY: `OnceSlice<T>` exclusively owns its heap-allocated `[T]` slice (allocated with
+// `DefaultAllocator: Send`), so transferring `OnceSlice<T>` across threads transfers ownership of
+// its `T` elements and is sound when `T: Send`.
+unsafe impl<T: Send> Send for OnceSlice<T> {}
+
+// SAFETY: Shared `&OnceSlice<T>` references allow lock-free `&[T]` reads via `get` (synchronized
+// by `Release`/`Acquire` on `self.ptr`, requiring `T: Sync`) and one-time publication of a
+// `Box<[T]>` via `set_once` for eventual destruction in `Drop::drop` on whichever thread drops
+// `OnceSlice<T>` (requiring `T: Send`).
+unsafe impl<T: Send + Sync> Sync for OnceSlice<T> {}
+
+impl<T> OnceSlice<T> {
+    const fn new() -> Self {
+        Self {
+            ptr: AtomicPtr::new(ptr::null_mut()),
+            len: AtomicUsize::new(0),
+            claimed: AtomicBool::new(false),
+        }
     }
 
     // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
     // control atomic coverage counter updates.
     #[coverage(off)]
     #[inline]
-    pub fn is_category_enabled(&self, category: &InternedCategory) -> bool {
-        const { assert!(InternedCategory::INVALID_INDEX > u32::BITS) };
-        let category_index = category.index();
-        if category_index >= u32::BITS {
-            return false;
+    fn get(&self) -> Option<&[T]> {
+        let ptr = self.ptr.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
         }
-        let bitmask = self.categories_bitmask.load(Ordering::Acquire);
-        (bitmask & (1u32 << category_index)) != 0
+        let len = self.len.load(Ordering::Relaxed);
+        // SAFETY: `ptr` is non-null; by `OnceSlice`'s safety invariant, the `Acquire` load of
+        // `self.ptr` synchronizes-with the single `Release` store in `set_once`, establishing that
+        // `ptr` is properly aligned and points to `len` consecutive initialized `T` values within
+        // one live `Box<[T]>` allocation (`len * size_of::<T>() <= isize::MAX`), and neither `len`
+        // nor the `[T]` elements (outside internal `UnsafeCell`s) are mutated or freed while
+        // `&self` is live.
+        Some(unsafe { slice::from_raw_parts(ptr.cast_const(), len) })
+    }
+
+    fn set_once(&self, boxed: Box<[T]>) -> Result<(), Box<[T]>> {
+        // `Relaxed` suffices: modification-order coherence on `claimed` selects a unique winner,
+        // and `self.ptr` (`Release`/`Acquire`) synchronizes publication of `len` and `[T]`.
+        if self.claimed.swap(true, Ordering::Relaxed) {
+            return Err(boxed);
+        }
+        let len = boxed.len();
+        let raw_ptr = Box::into_raw(boxed).cast::<T>();
+        debug_assert!(!raw_ptr.is_null());
+        // Maintains `OnceSlice`'s safety invariant: we won the unique `false -> true` transition
+        // on `self.claimed`, write `len` before publishing non-null `raw_ptr` with `Release`, and
+        // never modify `len` or `ptr` afterwards.
+        self.len.store(len, Ordering::Relaxed);
+        self.ptr.store(raw_ptr, Ordering::Release);
+        Ok(())
     }
 }
 
-#[unsafe(no_mangle)]
-pub static GLOBAL_KTRACE_STATE: KTraceState = KTraceState::new();
+impl<T> Drop for OnceSlice<T> {
+    fn drop(&mut self) {
+        let ptr = *self.ptr.get_mut();
+        if !ptr.is_null() {
+            let len = *self.len.get_mut();
+            let raw_slice = ptr::slice_from_raw_parts_mut(ptr, len);
+            // SAFETY: `ptr` is non-null, so by `OnceSlice`'s safety invariant it was produced by
+            // `Box::into_raw(boxed).cast::<T>()` with length `len` and `DefaultAllocator`,
+            // preserving mutable provenance over the entire slice allocation. `&mut self`
+            // guarantees no `&[T]` borrows from `get` remain live, and `Drop::drop` reclaims the
+            // allocation only once.
+            unsafe {
+                drop(Box::from_raw(raw_slice));
+            }
+        }
+    }
+}
 
-/// The `KTrace` instance owned by the global C++ `KTrace` singleton, or null if it has not been
-/// initialized.
-///
-/// Published by `rust_ktrace_set_active`, which C++ calls only for the global singleton, from
-/// `KTrace::Init` once `rust_ktrace_init` has fully constructed the instance. The singleton is
-/// never destroyed (`KTrace::~KTrace` asserts this), so a published instance is never freed. Test
-/// instances created by `rust_ktrace_init` are never published here.
-///
-/// The store is `Release` and the load in `KTrace::with_instance` is `Acquire`, matching the C++
-/// `KTrace::rust_ktrace_` accesses. That is enough: the non-atomic fields of `KTrace` are written
-/// only by `rust_ktrace_init`, before publication, and the release/acquire pair makes those writes
-/// visible to any reader that sees the pointer. Everything changed after publication (the shared
-/// state and the per-CPU buffer pointers) is atomic and carries its own ordering.
-static ACTIVE_KTRACE: AtomicPtr<KTrace> = AtomicPtr::new(ptr::null_mut());
+#[ksync::guarded]
+struct KTraceControl {
+    #[mutex]
+    lock: ksync::KMutex<crate::ksync_kernel::TrackedMutex>,
+    /// Power-of-two size in bytes of each per-CPU buffer (set once during `init`).
+    #[guarded_by(lock)]
+    buffer_size: u32,
+    /// Base KOID for CPU trace contexts (`[cpu_koid_base, cpu_koid_base + max_cpus)`).
+    #[guarded_by(lock)]
+    cpu_koid_base: u64,
+}
 
-/// Number of threads currently holding a non-null thread-local test `KTrace` override.
-///
-/// Maintained by `rust_ktrace_set_thread_local_override` so `KTrace::thread_local_override` can
-/// skip reading the thread pointer at every tracepoint when no test override is active.
+impl KTraceControl {
+    fn init() -> impl PinInit<Self, Infallible> {
+        pin_init!(Self {
+            lock <- ksync::KMutex::init(),
+            buffer_size: 0u32.into(),
+            cpu_koid_base: 0u64.into(),
+        })
+    }
+}
+
+static GLOBAL_KTRACE_CONTROL: LazyInit<KTraceControl> = LazyInit::uninit();
+
 #[cfg(ktest)]
-static ACTIVE_THREAD_LOCAL_OVERRIDES: AtomicUsize = AtomicUsize::new(0);
+struct TestInstance {
+    control: Pin<Box<KTraceControl>>,
+    report_metadata_count: AtomicU32,
+}
 
+/// Global kernel tracing singleton.
+///
+/// Hot-path fields (`categories_bitmask`, `writes_enabled`, `buffers`) are `const`-initialized in
+/// static memory so tracepoints may safely query `GLOBAL_KTRACE` at any point during early boot.
+static GLOBAL_KTRACE: KTrace = KTrace::new_global();
+
+/// Address of the [`Thread`](crate::kernel::thread::Thread) currently running a scoped `ktest`
+/// `KTrace` override, or `0` when no test override is active.
+#[cfg(ktest)]
+static TEST_OVERRIDE_THREAD_ADDR: AtomicUsize = AtomicUsize::new(0);
+
+/// Pointer to the active test `KTrace` instance owned by the thread at
+/// [`TEST_OVERRIDE_THREAD_ADDR`], or null while setting up / tearing down.
+#[cfg(ktest)]
+static TEST_OVERRIDE_KTRACE: zr::AtomicConstPtr<KTrace> = zr::AtomicConstPtr::new(ptr::null());
+
+#[inline]
+const fn cpu_koid_from_base(cpu_koid_base: u64, cpu_num: u32) -> u64 {
+    cpu_koid_base.wrapping_add(cpu_num as u64)
+}
+
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Context {
     Thread = 0,
@@ -105,276 +290,218 @@ pub enum Context {
 }
 
 /// The value of a trace argument.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgValue<'a> {
-    Null,
     Bool(bool),
     Int32(i32),
     Uint32(u32),
     Int64(i64),
     Uint64(u64),
-    Double(f64),
     String(&'a str),
-    InternedString(&'static InternedString),
     StringId(u16),
     Pointer(usize),
     Koid(u64),
     Blob(&'a [u8]),
 }
 
-impl<'a> From<bool> for ArgValue<'a> {
-    fn from(v: bool) -> Self {
-        ArgValue::Bool(v)
-    }
+macro_rules! impl_arg_from {
+    ($($ty:ty => $variant:ident),+ $(,)?) => {
+        $(impl From<$ty> for ArgValue<'_> {
+            #[inline]
+            fn from(v: $ty) -> Self {
+                Self::$variant(v)
+            }
+        })+
+    };
 }
-impl<'a> From<i32> for ArgValue<'a> {
-    fn from(v: i32) -> Self {
-        ArgValue::Int32(v)
-    }
-}
-impl<'a> From<u32> for ArgValue<'a> {
-    fn from(v: u32) -> Self {
-        ArgValue::Uint32(v)
-    }
-}
-impl<'a> From<i64> for ArgValue<'a> {
-    fn from(v: i64) -> Self {
-        ArgValue::Int64(v)
-    }
-}
-impl<'a> From<u64> for ArgValue<'a> {
-    fn from(v: u64) -> Self {
-        ArgValue::Uint64(v)
-    }
-}
-impl<'a> From<f64> for ArgValue<'a> {
-    fn from(v: f64) -> Self {
-        ArgValue::Double(v)
-    }
-}
+impl_arg_from!(bool => Bool, i32 => Int32, u32 => Uint32, i64 => Int64, u64 => Uint64);
 impl<'a> From<&'a str> for ArgValue<'a> {
     fn from(v: &'a str) -> Self {
-        ArgValue::String(v)
+        Self::String(v)
     }
 }
 impl<'a> From<&'a [u8]> for ArgValue<'a> {
     fn from(v: &'a [u8]) -> Self {
-        ArgValue::Blob(v)
+        Self::Blob(v)
     }
 }
-impl<'a> From<&'static InternedString> for ArgValue<'a> {
+impl From<&'static InternedString> for ArgValue<'_> {
+    #[inline]
     fn from(v: &'static InternedString) -> Self {
-        ArgValue::InternedString(v)
+        Self::StringId(v.id())
     }
 }
-/// A wrapper for KOID values passed as trace arguments.
-impl<'a> From<Koid> for ArgValue<'a> {
+impl From<Koid> for ArgValue<'_> {
     fn from(v: Koid) -> Self {
-        ArgValue::Koid(v.0)
+        Self::Koid(v.0)
     }
 }
 
-/// Represents an FXT string reference that can either be an interned string or an inline string byte slice.
-#[derive(Clone, Copy)]
-pub enum StringRef<'a> {
+enum ArgPayload<'a> {
+    Inline,
+    Word(u64),
+    Bytes(&'a [u8]),
+}
+
+impl ArgPayload<'_> {
+    #[inline]
+    const fn size_words(&self) -> usize {
+        match self {
+            Self::Inline => 0,
+            Self::Word(_) => 1,
+            Self::Bytes(b) => b.len().div_ceil(8),
+        }
+    }
+}
+
+impl<'a> ArgValue<'a> {
+    #[inline]
+    fn encode(&self) -> (ArgumentType, u32, ArgPayload<'a>) {
+        match *self {
+            Self::Bool(v) => (ArgumentType::Bool, u32::from(v), ArgPayload::Inline),
+            Self::Int32(v) => (ArgumentType::Int32, v as u32, ArgPayload::Inline),
+            Self::Uint32(v) => (ArgumentType::Uint32, v, ArgPayload::Inline),
+            Self::Int64(v) => (ArgumentType::Int64, 0, ArgPayload::Word(v as u64)),
+            Self::Uint64(v) => (ArgumentType::Uint64, 0, ArgPayload::Word(v)),
+            Self::Pointer(v) => (ArgumentType::Pointer, 0, ArgPayload::Word(v as u64)),
+            Self::Koid(v) => (ArgumentType::Koid, 0, ArgPayload::Word(v)),
+            Self::StringId(id) => (
+                ArgumentType::String,
+                u32::from(StringRefHeader::indexed(id).bits()),
+                ArgPayload::Inline,
+            ),
+            Self::String(s) => {
+                let bytes = &s.as_bytes()[..s.len().min(MAX_INLINE_STRING_LEN)];
+                (
+                    ArgumentType::String,
+                    u32::from(StringRefHeader::inline(bytes.len() as u16).bits()),
+                    ArgPayload::Bytes(bytes),
+                )
+            }
+            Self::Blob(b) => {
+                let bytes = &b[..b.len().min(MAX_BLOB_LEN)];
+                (ArgumentType::Blob, bytes.len() as u32, ArgPayload::Bytes(bytes))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum StringRefInner<'a> {
     Interned(&'static InternedString),
     Inline(&'a [u8]),
 }
 
-impl<'a> From<&'static InternedString> for StringRef<'a> {
+/// Represents an FXT string reference backed either by an interned string table entry or a
+/// pre-truncated NUL-free inline byte slice.
+#[derive(Debug, Clone, Copy)]
+pub struct StringRef<'a>(StringRefInner<'a>);
+
+impl From<&'static InternedString> for StringRef<'_> {
+    #[inline]
     fn from(s: &'static InternedString) -> Self {
-        StringRef::Interned(s)
+        Self(StringRefInner::Interned(s))
     }
 }
 
 impl<'a> From<&'a [u8]> for StringRef<'a> {
+    #[inline]
     fn from(s: &'a [u8]) -> Self {
-        StringRef::Inline(StringRef::inline_bytes(s))
+        Self::from_bytes(s)
     }
 }
 
 impl<'a> From<&'a str> for StringRef<'a> {
+    #[inline]
     fn from(s: &'a str) -> Self {
-        StringRef::Inline(StringRef::inline_bytes(s.as_bytes()))
+        Self::from_bytes(s.as_bytes())
+    }
+}
+
+impl<'a> From<&'a CStr> for StringRef<'a> {
+    #[inline]
+    fn from(s: &'a CStr) -> Self {
+        let bytes = s.to_bytes();
+        Self(StringRefInner::Inline(&bytes[..bytes.len().min(MAX_INLINE_STRING_LEN)]))
     }
 }
 
 impl<'a> StringRef<'a> {
-    /// Returns the effective inline byte slice, truncated at the first NUL byte and capped at
-    /// the FXT inline string maximum length (`0x7fff`), matching `fxt::StringRef`.
-    fn inline_bytes(b: &[u8]) -> &[u8] {
-        let max = b.len().min(0x7fff);
-        let len = b[..max].iter().position(|&c| c == 0).unwrap_or(max);
-        &b[..len]
+    /// Creates an inline `StringRef` from `bytes`, truncating at the first NUL byte and capping at
+    /// the FXT inline string maximum length (`0x7fff`).
+    #[inline]
+    pub fn from_bytes(bytes: &'a [u8]) -> Self {
+        let max = bytes.len().min(MAX_INLINE_STRING_LEN);
+        let len = bytes[..max].iter().position(|&c| c == 0).unwrap_or(max);
+        Self(StringRefInner::Inline(&bytes[..len]))
     }
 
-    /// Returns the FXT header entry for this string reference.
-    pub fn header_entry(&self) -> u16 {
-        match self {
-            StringRef::Interned(s) => {
-                let mut hdr = StringRefHeader::new();
-                hdr.set_id_or_len(s.id());
-                hdr.bits()
-            }
-            StringRef::Inline(b) => {
-                let len = Self::inline_bytes(b).len() as u16;
-                let mut hdr = StringRefHeader::new();
-                hdr.set_is_inline(true).set_id_or_len(len);
-                hdr.bits()
-            }
-        }
-    }
-
-    /// Returns the payload size in 64-bit words required to store this string inline.
-    pub fn payload_words(&self) -> usize {
-        match self {
-            StringRef::Interned(_) => 0,
-            StringRef::Inline(b) => Self::inline_bytes(b).len().div_ceil(8),
-        }
-    }
-
-    /// Writes the inline string payload if applicable.
-    pub fn write(&self, res: &mut KTraceReservation<'_>) -> Result<(), Status> {
-        match self {
-            StringRef::Interned(_) => Ok(()),
-            StringRef::Inline(b) => res.write_bytes(Self::inline_bytes(b)),
+    #[inline]
+    fn into_parts(self) -> (u16, &'a [u8]) {
+        match self.0 {
+            StringRefInner::Interned(s) => (StringRefHeader::indexed(s.id()).bits(), &[]),
+            StringRefInner::Inline(b) => (StringRefHeader::inline(b.len() as u16).bits(), b),
         }
     }
 }
-/// Runs `f` out of line.
-///
-/// The trace macros build their `Argument` arrays inside a closure passed here, so the arrays
-/// occupy this helper's frame instead of the instrumented function's frame. The compiler reserves
-/// stack for those arrays whether or not the category is enabled, which matters for functions on
-/// paths that run on arbitrary thread stacks, such as interrupt handling and preemption.
+
+/// Runs `f` out of line so trace argument arrays occupy this cold helper's stack frame instead of
+/// the instrumented caller's frame.
+#[doc(hidden)]
 #[inline(never)]
 #[cold]
 pub fn outlined<F: FnOnce()>(f: F) {
     f()
 }
 
-#[derive(Clone, Copy)]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
 pub struct Argument<'a> {
     name: &'static InternedString,
     value: ArgValue<'a>,
 }
 
 impl<'a> Argument<'a> {
+    #[doc(hidden)]
+    #[inline]
     pub fn new(name: &'static InternedString, value: impl Into<ArgValue<'a>>) -> Self {
         Self { name, value: value.into() }
     }
 
-    /// Returns the size of this argument in 64-bit words.
+    #[inline]
     fn size_words(&self) -> usize {
-        match &self.value {
-            ArgValue::Null | ArgValue::Bool(_) | ArgValue::Int32(_) | ArgValue::Uint32(_) => 1,
-            ArgValue::Int64(_)
-            | ArgValue::Uint64(_)
-            | ArgValue::Double(_)
-            | ArgValue::Pointer(_)
-            | ArgValue::Koid(_) => 2,
-            ArgValue::String(s) => 1 + s.len().min(0x7fff).div_ceil(8),
-            ArgValue::InternedString(_) | ArgValue::StringId(_) => 1,
-            ArgValue::Blob(b) => 1 + b.len().div_ceil(8).min(0x7fff),
+        match self.value {
+            ArgValue::Bool(_)
+            | ArgValue::Int32(_)
+            | ArgValue::Uint32(_)
+            | ArgValue::StringId(_) => 1,
+            ArgValue::Int64(_) | ArgValue::Uint64(_) | ArgValue::Pointer(_) | ArgValue::Koid(_) => {
+                2
+            }
+            ArgValue::String(s) => 1 + s.len().min(MAX_INLINE_STRING_LEN).div_ceil(8),
+            ArgValue::Blob(b) => 1 + b.len().min(MAX_BLOB_LEN).div_ceil(8),
         }
     }
 
-    fn write(&self, res: &mut KTraceReservation<'_>) -> Result<(), Status> {
-        let name_id = self.name.id();
-        let size_words = self.size_words() as u16;
-
-        match &self.value {
-            ArgValue::Null => {
-                let header = ArgumentHeader::for_argument(name_id, size_words, ArgumentType::Null);
-                res.write_word(header.bits())?;
-            }
-            ArgValue::Int32(v) => {
-                let mut header =
-                    ArgumentHeader::for_argument(name_id, size_words, ArgumentType::Int32);
-                header.set_value_bits(*v as u32);
-                res.write_word(header.bits())?;
-            }
-            ArgValue::Uint32(v) => {
-                let mut header =
-                    ArgumentHeader::for_argument(name_id, size_words, ArgumentType::Uint32);
-                header.set_value_bits(*v);
-                res.write_word(header.bits())?;
-            }
-            ArgValue::Int64(v) => {
-                let header = ArgumentHeader::for_argument(name_id, size_words, ArgumentType::Int64);
-                res.write_word(header.bits())?;
-                res.write_word(*v as u64)?;
-            }
-            ArgValue::Uint64(v) => {
-                let header =
-                    ArgumentHeader::for_argument(name_id, size_words, ArgumentType::Uint64);
-                res.write_word(header.bits())?;
-                res.write_word(*v)?;
-            }
-            ArgValue::Double(v) => {
-                let header =
-                    ArgumentHeader::for_argument(name_id, size_words, ArgumentType::Double);
-                res.write_word(header.bits())?;
-                res.write_word(v.to_bits())?;
-            }
-            ArgValue::String(s) => {
-                let mut header =
-                    ArgumentHeader::for_argument(name_id, size_words, ArgumentType::String);
-                let string_len = s.len().min(0x7fff) as u16;
-                let mut str_ref = StringRefHeader::new();
-                str_ref.set_is_inline(true).set_id_or_len(string_len);
-                header.set_value_bits(str_ref.bits() as u32);
-                res.write_word(header.bits())?;
-                res.write_bytes(&s.as_bytes()[..string_len as usize])?;
-            }
-            ArgValue::InternedString(s) => {
-                let mut header =
-                    ArgumentHeader::for_argument(name_id, size_words, ArgumentType::String);
-                let mut str_ref = StringRefHeader::new();
-                str_ref.set_is_inline(false).set_id_or_len(s.id());
-                header.set_value_bits(str_ref.bits() as u32);
-                res.write_word(header.bits())?;
-            }
-            ArgValue::StringId(id) => {
-                let mut header =
-                    ArgumentHeader::for_argument(name_id, size_words, ArgumentType::String);
-                let mut str_ref = StringRefHeader::new();
-                str_ref.set_is_inline(false).set_id_or_len(*id);
-                header.set_value_bits(str_ref.bits() as u32);
-                res.write_word(header.bits())?;
-            }
-            ArgValue::Pointer(v) => {
-                let header =
-                    ArgumentHeader::for_argument(name_id, size_words, ArgumentType::Pointer);
-                res.write_word(header.bits())?;
-                res.write_word(*v as u64)?;
-            }
-            ArgValue::Koid(v) => {
-                let header = ArgumentHeader::for_argument(name_id, size_words, ArgumentType::Koid);
-                res.write_word(header.bits())?;
-                res.write_word(*v)?;
-            }
-            ArgValue::Bool(v) => {
-                let mut header =
-                    ArgumentHeader::for_argument(name_id, size_words, ArgumentType::Bool);
-                header.set_value_bits(*v as u32);
-                res.write_word(header.bits())?;
-            }
-            ArgValue::Blob(b) => {
-                let mut header =
-                    ArgumentHeader::for_argument(name_id, size_words, ArgumentType::Blob);
-                let byte_len = b.len().min((size_words as usize - 1) * 8);
-                header.set_value_bits(byte_len as u32);
-                res.write_word(header.bits())?;
-                res.write_bytes(&b[..byte_len])?;
-            }
+    #[inline]
+    fn write(&self, res: &mut Reservation<'_>) {
+        let (arg_type, val_bits, payload) = self.value.encode();
+        let size_words = (1 + payload.size_words()) as u16;
+        let mut header = ArgumentHeader::for_argument(self.name.id(), size_words, arg_type);
+        header.set_value_bits(val_bits);
+        res.write_word(header.bits());
+        match payload {
+            ArgPayload::Inline => {}
+            ArgPayload::Word(w) => res.write_word(w),
+            ArgPayload::Bytes(b) => res.write_bytes(b),
         }
-        Ok(())
     }
 }
 
+/// Active duration scope guard returned by `begin_scope!` / `begin_scope_cond!`.
+#[derive(Debug)]
 pub struct KTraceScope<'a, const N: usize> {
-    category: &'static InternedCategory,
+    category: &'static Category,
     name: &'static InternedString,
     timestamp: InstantBootTicks,
     context: Context,
@@ -389,7 +516,7 @@ impl<'a, const N: usize> KTraceScope<'a, N> {
     #[inline(never)]
     #[cold]
     pub fn begin(
-        category: &'static InternedCategory,
+        category: &'static Category,
         name: &'static InternedString,
         context: Context,
         make_args: impl FnOnce() -> [Argument<'a>; N],
@@ -399,6 +526,7 @@ impl<'a, const N: usize> KTraceScope<'a, N> {
         Self { category, name, timestamp, context, args, ended: false }
     }
 
+    #[doc(hidden)]
     #[inline]
     pub const fn is_ended(&self) -> bool {
         self.ended
@@ -408,17 +536,7 @@ impl<'a, const N: usize> KTraceScope<'a, N> {
     pub fn end(&mut self) {
         if !self.ended {
             core::hint::cold_path();
-            let end_time = KTrace::timestamp();
-            self.finish_drop(end_time);
-        }
-    }
-
-    #[inline]
-    pub fn end_with_args(&mut self, end_args: &[Argument<'_>]) {
-        if !self.ended {
-            core::hint::cold_path();
-            let end_time = KTrace::timestamp();
-            self.end_at_with_args(end_time, end_args);
+            self.finish_drop();
         }
     }
 
@@ -440,7 +558,8 @@ impl<'a, const N: usize> KTraceScope<'a, N> {
 
     #[inline(never)]
     #[cold]
-    fn finish_drop(&mut self, end_time: InstantBootTicks) {
+    fn finish_drop(&mut self) {
+        let end_time = KTrace::timestamp();
         self.end_at_with_args(end_time, &[]);
     }
 }
@@ -452,16 +571,23 @@ impl<'a, const N: usize> Drop for KTraceScope<'a, N> {
     }
 }
 
-/// Type-erased interface for ending a `KTraceScope<'a, N>` early across function boundaries
-/// without monomorphizing the callee over the argument count `N` (used by the scheduler to end
-/// an outer trace scope before context switching).
+/// Type-erased interface for ending an active trace scope early across function boundaries without
+/// monomorphizing the callee over the argument count `N`.
 pub trait ErasedScope {
     fn end(&mut self);
 }
 
 impl<'a, const N: usize> ErasedScope for KTraceScope<'a, N> {
+    #[inline]
     fn end(&mut self) {
-        KTraceScope::end(self);
+        Self::end(self);
+    }
+}
+
+impl<'a, const N: usize> ErasedScope for Option<KTraceScope<'a, N>> {
+    #[inline]
+    fn end(&mut self) {
+        *self = None;
     }
 }
 
@@ -506,6 +632,7 @@ impl<'a, const N: usize> DisabledKTraceScope<'a, N> {
 
 /// Type-level selector mapping a compile-time `bool` trace condition to its scope guard storage.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct TraceCond<const ENABLED: bool>;
 
 #[doc(hidden)]
@@ -539,12 +666,25 @@ impl<'a, const N: usize> CondScopeStorage<'a, N> for TraceCond<true> {
     }
 }
 
-#[doc(hidden)]
+/// Operations shared by enabled (`Option<KTraceScope<'a, N>>`) and compile-time disabled
+/// (`DisabledKTraceScope<'a, N>`) trace scope guards.
 pub trait OptionalKTraceScope<'a, const N: usize> {
+    /// Borrows this scope as a type-erased `&mut dyn ErasedScope` if currently active.
+    fn as_erased(&mut self) -> Option<&mut dyn ErasedScope>;
+
+    #[doc(hidden)]
     fn end_with(self, f: impl FnOnce(&mut KTraceScope<'a, N>));
 }
 
 impl<'a, const N: usize> OptionalKTraceScope<'a, N> for DisabledKTraceScope<'a, N> {
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
+    #[inline(always)]
+    fn as_erased(&mut self) -> Option<&mut dyn ErasedScope> {
+        None
+    }
+
     // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
     // control atomic coverage counter updates.
     #[coverage(off)]
@@ -556,318 +696,327 @@ impl<'a, const N: usize> OptionalKTraceScope<'a, N> for Option<KTraceScope<'a, N
     // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
     // control atomic coverage counter updates.
     #[coverage(off)]
+    #[inline]
+    fn as_erased(&mut self) -> Option<&mut dyn ErasedScope> {
+        if self.as_ref().is_some_and(|s| !s.is_ended()) { Some(self) } else { None }
+    }
+
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
     #[inline(always)]
     fn end_with(self, f: impl FnOnce(&mut KTraceScope<'a, N>)) {
-        if let Some(mut scope) = self {
+        const { assert!(!core::mem::needs_drop::<[Argument<'static>; 1]>()) };
+        if let Some(scope) = self {
             core::hint::cold_path();
+            let mut scope = ManuallyDrop::new(scope);
             f(&mut scope);
-            core::mem::forget(scope);
         }
     }
 }
 
-// KTraceBuffer wraps per-CPU buffers allocated by the C++ ktrace subsystem, which tracks
-// dropped records using percpu_writer's DroppedRecordStats across the FFI boundary.
-use crate::percpu_writer::{DroppedRecordDurationEvent, DroppedRecordStats, serialize_drop_stats};
-
-/// A Rust implementation of `percpu_writer::Buffer` that wraps an existing
-/// `spsc_buffer::Buffer` and tracks dropped trace records.
-pub struct KTraceBuffer {
-    // We use `NonNull` raw pointers instead of `&'static mut` because the underlying memory is
-    // allocated and owned by the C++ layer. Holding long-lived `&mut` references would assert
-    // perpetual exclusive ownership (`noalias`), violating Rust's aliasing rules across the FFI
-    // boundary. `NonNull` allows us to create bounded, localized references only when accessed
-    // with interrupts disabled.
-    buffer: NonNull<Buffer<NoOpAllocator>>,
-    drop_stats: NonNull<DroppedRecordStats>,
-    cpu_ref_header_entry: u16,
-    pub process_koid: u64,
-    pub thread_koid: u64,
+/// Per-CPU trace buffer handle scoped to an active [`InterruptDisableGuard`] on an online CPU
+/// while tracing writes are enabled.
+struct ActiveCpuBuffer<'a> {
+    // Safety invariant:
+    // - `irqd` disables interrupts on the current CPU (`cpu_num`) for the full lifetime `'a`.
+    // - `buf` points to `self.buffers[cpu_num]` of a `KTrace` instance whose `writes_enabled()`
+    //   and `mp::is_cpu_online(cpu_num)` were both verified `true` while `irqd` was held, so
+    //   neither `KTrace::quiesce_writes` (`emit_drop_stats` / `reset_drop_stats`) nor CPU offline
+    //   teardown can complete on `buf` until `'a` ends.
+    // - No uncommitted `Reservation` on `buf` outlives any method call on `ActiveCpuBuffer`, and
+    //   no ktrace producer runs from NMI or synchronous exception handlers while `irqd` is held.
+    buf: &'a Buffer,
+    irqd: &'a InterruptDisableGuard,
 }
 
-// SAFETY: Access to the per-CPU buffers is synchronized by the caller (typically via disabling
-// interrupts).
-unsafe impl Send for KTraceBuffer {}
-unsafe impl Sync for KTraceBuffer {}
-
-impl KTraceBuffer {
-    /// Constructs a `KTraceBuffer` from raw pointers to an existing `spsc_buffer::Buffer`,
-    /// `DroppedRecordStats`, and its metadata.
-    pub fn new(
-        buffer: NonNull<Buffer<NoOpAllocator>>,
-        drop_stats: NonNull<DroppedRecordStats>,
-        cpu_ref_header_entry: u16,
-        process_koid: u64,
-        thread_koid: u64,
-    ) -> Self {
-        Self { buffer, drop_stats, cpu_ref_header_entry, process_koid, thread_koid }
+impl<'a> ActiveCpuBuffer<'a> {
+    #[inline]
+    fn thread_koid(&self) -> u64 {
+        self.buf.thread_koid()
     }
 
-    #[inline(always)]
-    fn buffer(&self) -> &Buffer<NoOpAllocator> {
-        unsafe { self.buffer.as_ref() }
-    }
+    fn write_record(
+        &mut self,
+        leading_words: &[u64],
+        inline_bytes: &[u8],
+        args1: &[Argument<'_>],
+        args2: &[Argument<'_>],
+        trailing_word: Option<u64>,
+        make_header: impl FnOnce(u16, u8) -> u64,
+    ) -> bool {
+        let args1 = &args1[..args1.len().min(MAX_ARGS)];
+        let args2 = &args2[..args2.len().min(MAX_ARGS - args1.len())];
+        let total_args = args1.len() + args2.len();
+        let args_words: usize = args1.iter().map(Argument::size_words).sum::<usize>()
+            + args2.iter().map(Argument::size_words).sum::<usize>();
+        let total_words = 1
+            + leading_words.len()
+            + inline_bytes.len().div_ceil(8)
+            + args_words
+            + usize::from(trailing_word.is_some());
+        if total_words > MAX_RECORD_WORDS {
+            return false;
+        }
 
-    #[inline(always)]
-    fn buffer_mut<'a>(&mut self) -> &'a mut Buffer<NoOpAllocator> {
-        unsafe { &mut *self.buffer.as_ptr() }
-    }
-
-    #[inline(always)]
-    pub fn drop_stats(&self) -> &DroppedRecordStats {
-        unsafe { self.drop_stats.as_ref() }
-    }
-
-    #[inline(always)]
-    pub fn drop_stats_mut<'a>(&mut self) -> &'a mut DroppedRecordStats {
-        unsafe { &mut *self.drop_stats.as_ptr() }
-    }
-
-    /// Returns the size of the backing storage.
-    pub fn size(&self) -> u32 {
-        self.buffer().size()
-    }
-
-    /// Drains the underlying Buffer.
-    pub fn drain(&self) -> Result<(), Status> {
-        self.buffer().drain()
-    }
-
-    /// Copies `len` bytes out of the buffer using the provided `copy_fn`.
-    pub fn read<F>(&self, copy_fn: F, len: u32) -> Result<u32, Status>
-    where
-        F: FnMut(u32, &[u8]) -> Result<(), Status>,
-    {
-        self.buffer().read(copy_fn, len)
-    }
-
-    /// Reserves a block of the given size in the buffer, interposing to write dropped record
-    /// statistics if any were tracked.
-    pub fn reserve(&mut self, header: u64) -> Result<KTraceReservation<'_>, Status> {
-        debug_assert!(ints_disabled());
-        // Compute the number of bytes we need to reserve from the provided fxt header.
-        let rec_hdr = RecordHeader::from(header);
-        let num_words = if rec_hdr.record_type() == RecordType::LargeBlob {
-            // Large record
-            LargeRecordHeader::from(header).record_size()
-        } else {
-            // Normal record
-            rec_hdr.record_size() as u32
+        let header = make_header(total_words as u16, total_args as u8);
+        // SAFETY:
+        // - By `ActiveCpuBuffer`'s safety invariant, `self.irqd` disables interrupts on the
+        //   current CPU for `'a`, pinning execution to the CPU that owns `self.buf`, while
+        //   `writes_enabled()` and `mp::is_cpu_online` prevent `quiesce_writes()`
+        //   (`emit_drop_stats` / `reset_drop_stats`) and CPU offline teardown from overlapping on
+        //   `self.buf`.
+        // - `make_header` completed before `reserve`, `&mut self` prevents overlapping calls on
+        //   this handle, only passive kernel slices are copied below (no page faults or callbacks),
+        //   no NMI handler invokes ktrace producers, and `res` is committed before returning.
+        let Ok(mut res) = (unsafe { self.buf.reserve(self.irqd, header) }) else {
+            return false;
         };
-        let size = num_words.checked_mul(8).ok_or(Status::INVALID_ARGS)?;
-
-        let mut total_size = size;
-        let event = if self.drop_stats().has_dropped() {
-            total_size += size_of::<DroppedRecordDurationEvent>() as u32;
-            Some(self.serialize_drop_stats())
-        } else {
-            None
-        };
-
-        match self.buffer_mut().reserve(total_size) {
-            Err(status) => {
-                let now = KTrace::timestamp();
-                self.drop_stats_mut().track(now.0, size);
-                Err(status)
-            }
-            Ok(mut res) => {
-                if let Some(event) = event {
-                    // SAFETY: DroppedRecordDurationEvent is repr(C) and has a defined binary
-                    // layout.
-                    let event_bytes = unsafe {
-                        slice::from_raw_parts(
-                            ptr::from_ref(&event).cast::<u8>(),
-                            size_of::<DroppedRecordDurationEvent>(),
-                        )
-                    };
-                    res.write(event_bytes)?;
-                    self.drop_stats_mut().reset();
-                }
-                KTraceReservation::new(res, header)
-            }
+        for &word in leading_words {
+            res.write_word(word);
         }
+        if !inline_bytes.is_empty() {
+            res.write_bytes(inline_bytes);
+        }
+        for arg in args1 {
+            arg.write(&mut res);
+        }
+        for arg in args2 {
+            arg.write(&mut res);
+        }
+        if let Some(word) = trailing_word {
+            res.write_word(word);
+        }
+        res.commit();
+        true
     }
 
-    /// Emit the dropped record stats to the trace buffer if we're currently tracking them.
-    pub fn emit_drop_stats(&mut self) -> Result<(), Status> {
-        debug_assert!(ints_disabled());
-        if !self.drop_stats().has_dropped() {
-            return Ok(());
-        }
-
-        // Serialize the event first so we release the borrow on self before calling reserve.
-        let event = self.serialize_drop_stats();
-
-        let mut res = self.buffer_mut().reserve(size_of::<DroppedRecordDurationEvent>() as u32)?;
-        // SAFETY: DroppedRecordDurationEvent is repr(C) and has a defined binary layout.
-        let event_bytes = unsafe {
-            slice::from_raw_parts(
-                ptr::from_ref(&event).cast::<u8>(),
-                size_of::<DroppedRecordDurationEvent>(),
-            )
-        };
-        res.write(event_bytes)?;
-        res.commit()?;
-
-        self.drop_stats_mut().reset();
-        Ok(())
+    #[inline]
+    fn write_raw(&mut self, header: u64, words: &[u64], bytes: &[u8]) -> bool {
+        self.write_record(words, bytes, &[], &[], None, |_, _| header)
     }
 
-    fn serialize_drop_stats(&self) -> DroppedRecordDurationEvent {
-        serialize_drop_stats(
-            self.drop_stats(),
-            self.cpu_ref_header_entry as u8,
-            self.process_koid,
-            self.thread_koid,
-        )
+    fn write_kernel_object(
+        &mut self,
+        koid: u64,
+        obj_type: u32,
+        name: StringRef<'_>,
+        args: &[Argument<'_>],
+    ) {
+        let (name_ref, name_bytes) = name.into_parts();
+        self.write_record(&[koid], name_bytes, args, &[], None, |total_words, arg_count| {
+            let mut header = KernelObjectRecordHeader::default();
+            header
+                .set_record_size(total_words)
+                .set_obj_type(obj_type as u8)
+                .set_name_ref(name_ref)
+                .set_arg_count(arg_count);
+            header.bits()
+        });
     }
 }
 
-/// KTraceReservation encapsulates a pending write to the buffer.
-#[derive(Debug)]
-pub struct KTraceReservation<'a> {
-    reservation: Reservation<'a>,
-}
-
-impl<'a> KTraceReservation<'a> {
-    fn new(reservation: Reservation<'a>, header: u64) -> Result<Self, Status> {
-        let mut this = Self { reservation };
-        if let Err(e) = this.write_word(header) {
-            this.reservation.cancel();
-            return Err(e);
-        }
-        Ok(this)
-    }
-
-    /// Writes a single 64-bit word into the reservation.
-    pub fn write_word(&mut self, word: u64) -> Result<(), Status> {
-        debug_assert!(ints_disabled());
-        self.reservation.write(&word.to_ne_bytes())
-    }
-
-    /// Writes a byte slice into the reservation, padding to an 8-byte boundary.
-    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Status> {
-        debug_assert!(ints_disabled());
-        self.reservation.write(bytes)?;
-        let num_bytes = bytes.len();
-        let aligned_bytes = (num_bytes + 7) & !7;
-        let num_zeros_to_write = aligned_bytes - num_bytes;
-        if num_zeros_to_write > 0 {
-            let zero = [0u8; 8];
-            self.reservation.write(&zero[..num_zeros_to_write])?;
-        }
-        Ok(())
-    }
-
-    /// Commits the reservation, making it visible to the reader.
-    pub fn commit(self) -> Result<(), Status> {
-        debug_assert!(ints_disabled());
-        self.reservation.commit()
-    }
-}
-
-/// A pure Rust implementation of KTrace.
+/// Pure-Rust kernel trace subsystem (`KTrace`).
 pub struct KTrace {
-    /// Pointer to the shared C++ KTraceState.
-    ///
-    /// We use `NonNull` rather than `&'static KTraceState` because test instances created via
-    /// `rust_ktrace_init` may point to stack-allocated state that lives only until the matching
-    /// `rust_ktrace_free` call.
-    // TODO(https://fxbug.dev/517305548): This should be made a direct allocation, and not a
-    // pointer, once the C++ implementation is removed.
-    state: NonNull<KTraceState>,
-
-    /// A heap-allocated slice of atomic pointers to per-CPU buffers.
-    /// Allocated once at initialization time, and accessed completely lock-free on the hot path
-    /// by CPU ID.
-    buffers: Box<[AtomicPtr<KTraceBuffer>]>,
+    categories_bitmask: AtomicU32,
+    writes_enabled: AtomicBool,
+    buffers: OnceSlice<Buffer>,
+    #[cfg(ktest)]
+    test: Option<TestInstance>,
 }
 
-// SAFETY: KTrace state fields are accessed via atomics and remain valid for the lifetime of the
-// KTrace instance. Access to the per-CPU buffers is synchronized via atomic pointers and
-// interrupt-disabled critical sections.
-unsafe impl Sync for KTrace {}
-unsafe impl Send for KTrace {}
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<KTrace>();
+};
+
+impl fmt::Debug for KTrace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KTrace")
+            .field("writes_enabled", &self.writes_enabled())
+            .field("categories_bitmask", &self.categories_bitmask())
+            .finish_non_exhaustive()
+    }
+}
 
 impl KTrace {
-    /// Executes `f` with a reference to the active instance of KTrace, if initialized.
+    const fn new_global() -> Self {
+        Self {
+            categories_bitmask: AtomicU32::new(0),
+            writes_enabled: AtomicBool::new(false),
+            buffers: OnceSlice::new(),
+            #[cfg(ktest)]
+            test: None,
+        }
+    }
+
+    #[cfg(ktest)]
+    fn new_for_test() -> Option<Self> {
+        let control = Box::try_pin_init(KTraceControl::init()).ok()?;
+        Some(Self {
+            categories_bitmask: AtomicU32::new(0),
+            writes_enabled: AtomicBool::new(false),
+            buffers: OnceSlice::new(),
+            test: Some(TestInstance { control, report_metadata_count: AtomicU32::new(0) }),
+        })
+    }
+
+    #[inline]
+    const fn is_test(&self) -> bool {
+        cfg_select! {
+            ktest => self.test.is_some(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn control_state(&self) -> &KTraceControl {
+        #[cfg(ktest)]
+        if let Some(test) = &self.test {
+            return test.control.as_ref().get_ref();
+        }
+        GLOBAL_KTRACE_CONTROL.get()
+    }
+
+    #[cfg(ktest)]
+    fn report_metadata_count(&self) -> u32 {
+        // `report_metadata_count` is only incremented under `KTraceControl::lock` and queried
+        // synchronously on the test thread after `init` / `control_impl` returns, so `Relaxed`
+        // ordering suffices.
+        self.test.as_ref().map_or(0, |t| t.report_metadata_count.load(Ordering::Relaxed))
+    }
+
+    #[cfg(ktest)]
+    fn buffer_size(&self) -> u32 {
+        ksync::lock!(let guard = self.control_state().lock_lock());
+        *guard.fields().buffer_size
+    }
+
+    #[cfg(ktest)]
+    fn cpu_koid_for_test(&self, cpu_num: u32) -> u64 {
+        ksync::lock!(let guard = self.control_state().lock_lock());
+        cpu_koid_from_base(*guard.fields().cpu_koid_base, cpu_num)
+    }
+
+    /// Installs `self` as the current thread's active `KTrace` override for the duration of `f`.
     ///
-    /// Passing a closure rather than returning `&'static Self` ensures the reference cannot
-    /// escape the scope in which the active instance (including any thread-local test override)
-    /// is guaranteed to remain alive.
-    #[inline]
-    pub fn with_instance<R>(f: impl FnOnce(&Self) -> R) -> Option<R> {
-        // A thread-local test override takes precedence over the global instance.
-        #[cfg(ktest)]
-        if let Some(ptr) = Self::thread_local_override() {
-            // SAFETY: The pointer set via `rust_ktrace_set_thread_local_override` points to a
-            // valid `KTrace` instance that remains alive for the duration of this call on the
-            // current thread.
-            return Some(f(unsafe { ptr.as_ref() }));
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - The calling CPU is executing in kernel thread context with a valid, initialized current
+    ///   [`Thread`](crate::kernel::thread::Thread) (`!current_get().is_null()`).
+    /// - `f` does not terminate the current thread (for example via `thread::current_exit`)
+    ///   without returning or unwinding, ensuring `AutoThreadKTraceOverride::drop` clears
+    ///   [`TEST_OVERRIDE_KTRACE`] and [`TEST_OVERRIDE_THREAD_ADDR`] before `&self`'s borrow ends.
+    /// - While this override is active, no secondary CPU in early bringup before per-CPU
+    ///   thread-pointer setup (for example, x86 `%gs.base` initialization in `secondary_entry`)
+    ///   reaches a ktrace tracepoint.
+    #[cfg(ktest)]
+    unsafe fn with_thread_local_override<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct AutoThreadKTraceOverride<'a> {
+            _ktrace: core::marker::PhantomData<&'a KTrace>,
+            _not_send: core::marker::PhantomData<*mut ()>,
         }
-        let ptr = NonNull::new(ACTIVE_KTRACE.load(Ordering::Acquire))?;
-        // SAFETY: A non-null `ACTIVE_KTRACE` was published by `rust_ktrace_set_active` with
-        // `Release` after `rust_ktrace_init` finished constructing it, and this `Acquire` load
-        // makes that construction visible. Only the global C++ singleton's instance is published,
-        // and the singleton is never destroyed (the kernel's `__cxa_atexit` discards static
-        // destructors), so the instance outlives this call. `f` only gets a shared reference,
-        // and every field mutated after construction is atomic.
-        Some(f(unsafe { ptr.as_ref() }))
+
+        impl Drop for AutoThreadKTraceOverride<'_> {
+            fn drop(&mut self) {
+                // Clear `TEST_OVERRIDE_KTRACE` before releasing `TEST_OVERRIDE_THREAD_ADDR` with
+                // `Release` ordering so a subsequent `compare_exchange(..., Acquire, ...)` on
+                // another CPU/thread is guaranteed to observe a null `TEST_OVERRIDE_KTRACE` before
+                // installing its own thread address.
+                TEST_OVERRIDE_KTRACE.store(ptr::null(), Ordering::Release);
+                TEST_OVERRIDE_THREAD_ADDR.store(0, Ordering::Release);
+            }
+        }
+
+        let curr_addr = current_get().addr();
+        assert!(curr_addr != 0, "current_get() is null in with_thread_local_override");
+        assert!(
+            TEST_OVERRIDE_THREAD_ADDR
+                .compare_exchange(0, curr_addr, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok(),
+            "concurrent or nested AutoThreadKTraceOverride is not supported",
+        );
+
+        let _guard = AutoThreadKTraceOverride {
+            _ktrace: core::marker::PhantomData::<&Self>,
+            _not_send: core::marker::PhantomData,
+        };
+        TEST_OVERRIDE_KTRACE.store(ptr::from_ref(self), Ordering::Release);
+        f()
     }
 
-    /// Returns the current thread's test override instance, if one is set.
-    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
-    // control atomic coverage counter updates.
+    /// Cold helper resolving the active `KTrace` instance when a `ktest` thread-local override is
+    /// installed (`override_addr != 0`).
     #[cfg(ktest)]
     #[coverage(off)]
-    #[inline]
-    fn thread_local_override() -> Option<NonNull<Self>> {
-        if ACTIVE_THREAD_LOCAL_OVERRIDES.load(Ordering::Relaxed) == 0 {
-            return None;
+    #[cold]
+    #[inline(never)]
+    fn lookup_test_override(override_addr: usize) -> *const Self {
+        if current_get().addr() == override_addr {
+            let ptr = TEST_OVERRIDE_KTRACE.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                return ptr;
+            }
         }
-        core::hint::cold_path();
-        // SAFETY: `ACTIVE_THREAD_LOCAL_OVERRIDES` is only non-zero while a kernel unit test has an
-        // override installed. Overrides are set and cleared from thread context within a single
-        // sequential ktrace test, during which no CPU is brought online, so every CPU that
-        // reaches this point has a valid current `Thread`.
-        let ptr = unsafe { crate::kernel::thread::current_rust_ktrace_override() }.cast::<Self>();
-        // Pairs with the `compiler_fence(Release)` in `rust_ktrace_set_thread_local_override`:
-        // keeps reads of `*ptr` after the load of the pointer.
-        core::sync::atomic::compiler_fence(Ordering::Acquire);
-        NonNull::new(ptr)
+        &GLOBAL_KTRACE
     }
 
-    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
-    // control atomic coverage counter updates.
+    /// Cold helper evaluating `category_enabled` when a `ktest` thread-local override is installed.
     #[cfg(ktest)]
     #[coverage(off)]
-    #[inline]
-    fn with_override<R>(f: impl FnOnce(&Self) -> R) -> Option<R> {
-        let ptr = Self::thread_local_override()?;
-        // SAFETY: The pointer set via `rust_ktrace_set_thread_local_override` points to a
-        // valid `KTrace` instance that remains alive for the duration of this call on the
-        // current thread.
-        Some(f(unsafe { ptr.as_ref() }))
+    #[cold]
+    #[inline(never)]
+    fn category_enabled_override(override_addr: usize, mask: u32) -> bool {
+        let ptr = Self::lookup_test_override(override_addr);
+        // SAFETY: `lookup_test_override` returns either `&GLOBAL_KTRACE` or the active
+        // thread-local `TEST_OVERRIDE_KTRACE` (synchronized via `Acquire` on the thread holding
+        // `AutoThreadKTraceOverride` on its stack, which cannot drop `_guard` before this returns).
+        (unsafe { &*ptr }.categories_bitmask() & mask) != 0
     }
 
-    /// Returns true if the given category is enabled in the active KTrace state.
+    /// Executes `f` with a shared reference to the active `KTrace` instance.
     // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
     // control atomic coverage counter updates.
     #[coverage(off)]
     #[inline]
-    pub fn category_enabled(category: &InternedCategory) -> bool {
+    fn with_instance<R>(f: impl FnOnce(&Self) -> R) -> R {
         #[cfg(ktest)]
-        if let Some(enabled) = Self::with_override(|ktrace| ktrace.is_category_enabled(category)) {
-            return enabled;
+        {
+            // `Relaxed` suffices: `lookup_test_override` performs an `Acquire` load on
+            // `TEST_OVERRIDE_KTRACE` that synchronizes-with `with_thread_local_override`'s
+            // `Release` store when an override is active.
+            let override_addr = TEST_OVERRIDE_THREAD_ADDR.load(Ordering::Relaxed);
+            if override_addr != 0 {
+                core::hint::cold_path();
+                let ptr = Self::lookup_test_override(override_addr);
+                // SAFETY: `lookup_test_override` returns either `&GLOBAL_KTRACE` or the active
+                // thread-local `TEST_OVERRIDE_KTRACE` synchronized via `Acquire` on the thread
+                // holding `AutoThreadKTraceOverride` on its stack.
+                return f(unsafe { &*ptr });
+            }
         }
-        GLOBAL_KTRACE_STATE.is_category_enabled(category)
+        f(&GLOBAL_KTRACE)
     }
 
-    #[inline(always)]
-    fn state(&self) -> &KTraceState {
-        // SAFETY: `self.state` is guaranteed by `rust_ktrace_init` to point to a valid
-        // `KTraceState` that outlives this `KTrace` instance.
-        unsafe { self.state.as_ref() }
+    /// Returns true if the given category is enabled in the active `KTrace` state.
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
+    #[inline]
+    pub fn category_enabled(category: &Category) -> bool {
+        #[cfg(ktest)]
+        {
+            // `Relaxed` suffices: `category_enabled_override` synchronizes via `Acquire` on
+            // `TEST_OVERRIDE_KTRACE` when an override is active.
+            let override_addr = TEST_OVERRIDE_THREAD_ADDR.load(Ordering::Relaxed);
+            if override_addr != 0 {
+                core::hint::cold_path();
+                return Self::category_enabled_override(override_addr, category.mask);
+            }
+        }
+        GLOBAL_KTRACE.is_category_enabled(category)
     }
 
     /// Returns the current timestamp from the ktrace clock source.
@@ -876,77 +1025,536 @@ impl KTrace {
         timer_current_boot_ticks()
     }
 
-    /// Returns the raw pointer to the KTraceBuffer for the given CPU.
-    pub fn get_buffer(&self, cpu: usize) -> *mut KTraceBuffer {
-        self.buffers[cpu].load(Ordering::Acquire)
+    #[inline]
+    fn buffers(&self) -> Option<&[Buffer]> {
+        self.buffers.get()
     }
 
-    /// Reserves a slot of memory to write a record into.
+    /// Returns an [`ActiveCpuBuffer`] for the current CPU if writes are enabled, the current CPU is
+    /// online, and per-CPU buffers are allocated.
     ///
     /// # Safety
     ///
-    /// This method MUST be invoked with interrupts disabled to enforce the single-writer invariant.
-    pub unsafe fn reserve(&self, header: u64) -> Result<KTraceReservation<'_>, Status> {
-        debug_assert!(ints_disabled());
+    /// The caller must ensure that:
+    ///
+    /// - `irqd` disables interrupts on the current CPU for the full lifetime `'a` (interrupts are
+    ///   not re-enabled via `arch_rs::enable_ints` / `arch_interrupt_restore` or non-LIFO drop of
+    ///   `irqd` while the returned [`ActiveCpuBuffer`] is live).
+    /// - No uncommitted [`Reservation`] for the current CPU's buffer in `self` is live when this
+    ///   method is called, and no concurrent or NMI/exception-reentrant producer operation
+    ///   (`reserve`, `emit_drop_stats`, or `reset_drop_stats`) overlaps on the current CPU's buffer
+    ///   in `self` during `'a`.
+    #[inline]
+    unsafe fn active_cpu_buffer<'a>(
+        &'a self,
+        irqd: &'a InterruptDisableGuard,
+    ) -> Result<ActiveCpuBuffer<'a>, Status> {
         if !self.writes_enabled() {
+            core::hint::cold_path();
             return Err(Status::BAD_STATE);
         }
-
-        let cpu_num = curr_cpu_num() as usize;
-        if cpu_num >= self.buffers.len() {
+        let cpu_num = curr_cpu_num();
+        if !mp::is_cpu_online(cpu_num) {
+            core::hint::cold_path();
             return Err(Status::BAD_STATE);
         }
-
-        let ptr = self.buffers[cpu_num].load(Ordering::Acquire);
-        if ptr.is_null() {
+        let Some(buffers) = self.buffers() else {
+            core::hint::cold_path();
             return Err(Status::BAD_STATE);
-        }
-
-        // SAFETY: ptr is non-null and points to a valid KTraceBuffer for curr_cpu.
-        let buf = unsafe { &mut *ptr };
-        buf.reserve(header)
+        };
+        let Some(buf) = buffers.get(cpu_num as usize) else {
+            core::hint::cold_path();
+            return Err(Status::BAD_STATE);
+        };
+        Ok(ActiveCpuBuffer { buf, irqd })
     }
 
-    /// Returns true if writes are currently enabled.
-    pub fn writes_enabled(&self) -> bool {
-        self.state().writes_enabled.load(Ordering::Acquire)
+    /// Reserves a slot in the current CPU's buffer to write a raw test record into.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `irq_guard` disables interrupts on the current CPU for the full lifetime `'a` (interrupts
+    ///   are not re-enabled via `arch_rs::enable_ints` / `arch_interrupt_restore` or non-LIFO drop
+    ///   of `irq_guard` while the returned [`Reservation`] is live).
+    /// - No uncommitted [`Reservation`] for the current CPU's buffer in `self` is live when this
+    ///   method is called.
+    /// - No concurrent or NMI/exception-reentrant producer operation (`reserve`,
+    ///   `emit_drop_stats`, or `reset_drop_stats`) overlaps on the current CPU's buffer in `self`
+    ///   during `'a`.
+    #[cfg(ktest)]
+    #[inline]
+    unsafe fn reserve<'a>(
+        &'a self,
+        irq_guard: &'a InterruptDisableGuard,
+        header: u64,
+    ) -> Result<Reservation<'a>, Status> {
+        // SAFETY: Upheld directly by this method's `# Safety` contract.
+        let active = unsafe { self.active_cpu_buffer(irq_guard) }?;
+
+        // SAFETY: `active_cpu_buffer` verified `writes_enabled()` and `mp::is_cpu_online` while
+        // `irq_guard` disables interrupts for `'a`, preventing `quiesce_writes()` and CPU offline
+        // teardown from overlapping on `active.buf`. Together with the caller's `# Safety`
+        // guarantees, `active.buf` has exclusive IRQ-disabled single-producer access for `'a` with
+        // no overlapping `Reservation` or reentrancy.
+        unsafe { active.buf.reserve(active.irqd, header) }
     }
 
-    /// Returns the categories bitmask.
-    pub fn categories_bitmask(&self) -> u32 {
-        self.state().categories_bitmask.load(Ordering::Acquire)
+    #[inline]
+    fn writes_enabled(&self) -> bool {
+        // `Acquire` pairs with `start_impl`'s `Release` store so producers observing enabled
+        // writes also observe the initialized per-CPU buffers and reset drop stats.
+        self.writes_enabled.load(Ordering::Acquire)
     }
 
-    /// Returns true if the given category is enabled.
     // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
     // control atomic coverage counter updates.
     #[coverage(off)]
-    pub fn is_category_enabled(&self, category: &InternedCategory) -> bool {
-        self.state().is_category_enabled(category)
+    #[inline]
+    fn categories_bitmask(&self) -> u32 {
+        // `Acquire` pairs with `set_categories_bitmask`'s `Release` store so tracepoints seeing an
+        // enabled category also observe `writes_enabled` and starting metadata emitted by
+        // `start_impl`.
+        self.categories_bitmask.load(Ordering::Acquire)
     }
 
-    /// Reads up to `len` bytes from the global ktrace buffer starting at `offset` into `ptr`.
+    #[inline]
+    fn set_categories_bitmask(&self, new_mask: u32) {
+        // `Release` pairs with `categories_bitmask`'s `Acquire` load.
+        self.categories_bitmask.store(new_mask, Ordering::Release);
+    }
+
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
+    #[inline]
+    fn is_category_enabled(&self, category: &Category) -> bool {
+        (self.categories_bitmask() & category.mask) != 0
+    }
+
+    /// Disables categories and buffer writes, then synchronizes across all online CPUs so zero
+    /// producers remain active or can start on any per-CPU buffer while `KTraceControl::lock` is
+    /// held.
+    fn quiesce_writes(&self) {
+        self.set_categories_bitmask(0);
+        self.writes_enabled.store(false, Ordering::Release);
+        // Both `mp::set_curr_cpu_online` and `mp::sync_exec` serialize under `IpiTaskLock`, and
+        // `active_cpu_buffer` checks both `writes_enabled()` and `mp::is_cpu_online(cpu)` with
+        // interrupts disabled:
+        // - Online CPUs either process this IPI (proving any prior IRQ-disabled write finished) or
+        //   clear `is_cpu_online(cpu)` under `IpiTaskLock` in `set_curr_cpu_offline` after any
+        //   prior IRQ-disabled write finished.
+        // - Offline CPUs cannot enter `active_cpu_buffer`, and any CPU coming online after
+        //   `sync_exec` acquires `IpiTaskLock` observes `writes_enabled == false`.
+        //
+        // SAFETY: `MpIpiTarget::All` does not require caller interrupts to be disabled.
+        unsafe {
+            sync_exec(MpIpiTarget::All, 0, || {});
+        }
+    }
+
+    /// Reads up to `len` bytes from the global ktrace buffer into the user buffer `ptr`.
     ///
-    /// Returns the number of bytes actually read.
-    pub fn read_user(ptr: UserOutPtr<u8>, offset: u32, len: usize) -> Result<usize, Status> {
-        let mut actual = 0usize;
-        // SAFETY: `cpp_ktrace_read_user` reads trace data from the global ktrace buffer into the
-        // user buffer represented by `ptr` and writes the actual count into `actual`.
-        let status = unsafe { cpp_ktrace_read_user(ptr, offset, len, &mut actual) };
-        Status::ok(status)?;
-        Ok(actual)
+    /// May block on user page faults and must be called without any locks held:
+    ///
+    /// - If `ptr` is null, returns the total byte capacity needed to read all per-CPU buffers.
+    /// - Otherwise, returns the number of bytes copied into `ptr` on success, or a `Status` error.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - Interrupts are enabled and blocking is permitted (`!ints_disabled()`), and the calling
+    ///   CPU is executing in blockable kernel thread context with a valid, initialized current
+    ///   [`Thread`](crate::kernel::thread::Thread) that is either a user thread or a kernel thread
+    ///   with an attached initialized, non-unified `Type::User` `VmAspace`.
+    /// - Zero locks of any kind are held by the caller on entry (including untracked spinlocks
+    ///   (`arch_num_spinlocks_held() == 0`), untracked mutexes, and active `ChainLockTransaction`s,
+    ///   not only lockdep-tracked locks checked by `lockdep::assert_no_locks_held()`).
+    pub unsafe fn read_user(ptr: UserOutPtr<u8>, len: usize) -> Result<usize, Status> {
+        // SAFETY: Discharged directly by the caller's `# Safety` preconditions.
+        unsafe { GLOBAL_KTRACE.read_user_impl(ptr, len) }
     }
 
-    /// Performs a control operation on the global ktrace subsystem.
+    /// Starts, stops, or rewinds the global ktrace buffer according to `action`.
+    ///
+    /// When `action` is `KTRACE_ACTION_START` or `KTRACE_ACTION_START_CIRCULAR`, `options`
+    /// specifies the category group bitmask (`0` selects `KTRACE_GRP_ALL`); otherwise `options` is
+    /// ignored.
     pub fn control(action: u32, options: u32) -> Result<(), Status> {
-        // SAFETY: `cpp_ktrace_control` starts, stops, or rewinds tracing using validated action/options.
-        let status = unsafe { cpp_ktrace_control(action, options) };
-        Status::ok(status)
+        GLOBAL_KTRACE.control_impl(action, options)
     }
 
-    /// Low-level helper to write an FXT kernel object record.
+    fn init(&self, bufsize: u32, initial_grpmask: u32) {
+        if bufsize == 0 {
+            return;
+        }
+
+        {
+            ksync::lock!(let mut guard = self.control_state().lock_lock());
+            assert!(*guard.fields().buffer_size == 0, "KTrace::init called twice");
+
+            let num_cpus = max_num_cpus();
+            let raw_percpu_bufsize = bufsize / num_cpus;
+            debug_assert!(raw_percpu_bufsize > 0);
+            if raw_percpu_bufsize == 0 {
+                return;
+            }
+            let buffer_size = 1u32 << raw_percpu_bufsize.ilog2();
+            let base = crate::kernel::koid::generate_range(num_cpus as usize);
+
+            *guard.as_mut().fields_mut().cpu_koid_base = base;
+            *guard.as_mut().fields_mut().buffer_size = buffer_size;
+        }
+
+        if initial_grpmask != 0 {
+            let _ = self.start_impl(initial_grpmask);
+        }
+    }
+
+    fn control_impl(&self, action: u32, options: u32) -> Result<(), Status> {
+        match action {
+            KTRACE_ACTION_START | KTRACE_ACTION_START_CIRCULAR => {
+                let categories = if options != 0 { options } else { KTRACE_GRP_ALL };
+                self.start_impl(categories)
+            }
+            KTRACE_ACTION_STOP => self.stop_impl(),
+            KTRACE_ACTION_REWIND => self.rewind_impl(),
+            _ => Err(Status::INVALID_ARGS),
+        }
+    }
+
+    fn alloc_percpu_buffers(
+        &self,
+        num_cpus: u32,
+        buffer_size: u32,
+        cpu_koid_base: u64,
+    ) -> Result<Box<[Buffer]>, Status> {
+        Box::<[Buffer]>::try_from_fn(num_cpus as usize, |i| {
+            let cpu_koid = cpu_koid_from_base(cpu_koid_base, i as u32);
+            Buffer::new(buffer_size, cpu_koid).map_err(|status| {
+                if !self.is_test() {
+                    dprintf!(INFO, "ktrace: cannot alloc buffer {}: {}\n", i, status.into_raw());
+                }
+                Status::NO_MEMORY
+            })
+        })
+    }
+
+    fn start_impl(&self, categories: u32) -> Result<(), Status> {
+        ksync::lock!(let mut guard = self.control_state().lock_lock());
+
+        let cpu_koid_base = *guard.fields().cpu_koid_base;
+        if self.buffers().is_none() {
+            let buffer_size = *guard.fields().buffer_size;
+            if buffer_size == 0 {
+                return Err(Status::NO_MEMORY);
+            }
+            let num_cpus = max_num_cpus();
+
+            // Allocate per-CPU kernel-aspace buffers without holding `lock`, since VM allocation
+            // may block waiting for memory.
+            let allocated = guard.as_mut().call_unlocked(|| {
+                self.alloc_percpu_buffers(num_cpus, buffer_size, cpu_koid_base)
+            })?;
+
+            // If a concurrent `start_impl` already published buffers while unlocked, release the
+            // losing VMAR mappings outside `KTraceControl::lock`.
+            if let Err(unused) = self.buffers.set_once(allocated) {
+                guard.as_mut().call_unlocked(|| drop(unused));
+            }
+        }
+
+        assert!(self.buffers().is_some());
+
+        // If writes are already enabled, a trace session is already active; just update the
+        // category bitmask.
+        if self.writes_enabled() {
+            self.set_categories_bitmask(categories);
+            return Ok(());
+        }
+
+        self.writes_enabled.store(true, Ordering::Release);
+
+        // Report static metadata before enabling arbitrary categories so general trace traffic
+        // cannot fill the buffer and drop metadata records, which would leave the trace
+        // unreadable.
+        self.report_metadata(cpu_koid_base);
+
+        self.set_categories_bitmask(categories);
+        if !self.is_test() {
+            Self::log_started_categories(categories);
+        }
+
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn log_started_categories(categories: u32) {
+        dprintf!(INFO, "Enabled category mask: 0x{:03x}\n", categories);
+        dprintf!(INFO, "Trace category states:\n");
+        for category in &CATEGORIES {
+            let status = if (categories & category.mask) != 0 { "enabled" } else { "disabled" };
+            dprintf!(INFO, "  {:<20} : 0x{:03x} : {}\n", category.name, category.mask, status);
+        }
+    }
+
+    fn report_metadata(&self, cpu_koid_base: u64) {
+        #[cfg(ktest)]
+        if let Some(test) = &self.test {
+            // Protected by `KTraceControl::lock` in `start_impl`.
+            test.report_metadata_count.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        // Emit the starting FXT metadata records on `BOOT_CPU_ID` to ensure they appear at the
+        // very beginning of CPU 0's trace stream when buffers are read out in CPU order.
+        let target_mask = cpu_num_to_mask(BOOT_CPU_ID);
+        // SAFETY: `MpIpiTarget::Mask` does not require caller interrupts to be disabled.
+        unsafe {
+            sync_exec(MpIpiTarget::Mask, target_mask, || {
+                self.emit_starting_records(cpu_koid_base);
+            });
+        }
+
+        // Emit the names of all live processes and threads into the current CPU's buffer (which
+        // may not be `BOOT_CPU_ID`). Unlike the magic, initialization, and interned-string records
+        // above, FXT process and thread kernel-object records do not need to precede trace events
+        // that reference their inline KOIDs.
+        crate::object::ktrace_report_live_processes();
+        // SAFETY: `!self.is_test()` holds here (`GLOBAL_KTRACE`), and `start_impl` only reaches
+        // `report_metadata` when `buffer_size != 0`, which is only set by `GLOBAL_KTRACE.init` in
+        // `ktrace_init_hook` (`LK_INIT_LEVEL_USER - 1`), long after `thread::init_early`
+        // (`thread_lists_init`) completed during early boot.
+        unsafe {
+            crate::kernel::thread::ktrace_report_live_threads();
+        }
+    }
+
+    fn emit_starting_records(&self, cpu_koid_base: u64) {
+        let irqd = InterruptDisableGuard::new();
+        // SAFETY: `irqd` is locally scoped and never re-enables interrupts before `buf` drops,
+        // `ActiveCpuBuffer::write_record` commits every `Reservation` before returning, and no
+        // NMI/exception handler invokes ktrace producers.
+        let Ok(mut buf) = (unsafe { self.active_cpu_buffer(&irqd) }) else {
+            return;
+        };
+
+        // 1. Magic number record.
+        let magic_ok = buf.write_raw(MAGIC_RECORD_HEADER, &[], &[]);
+        debug_assert!(magic_ok);
+
+        // 2. Initialization record (`ticks_per_second`).
+        let mut init_hdr = RecordHeader::new();
+        init_hdr.set_record_type(RecordType::Initialization).set_record_size(2);
+        let init_ok = buf.write_raw(init_hdr.bits(), &[ticks_per_second() as u64], &[]);
+        debug_assert!(init_ok);
+
+        // 3. Interned string records.
+        // SAFETY:
+        // - LLD synthesizes `[__start___fxt_interned_string_table,
+        //   __stop___fxt_interned_string_table)` for the orphan `__fxt_interned_string_table`
+        //   section anchored by `EMPTY_SECTION_ANCHOR` (`zircon/kernel/kernel.ld`), and `physboot`
+        //   applies all kernel ELF relocations before `lk_main`.
+        // - All non-empty `__fxt_interned_string_table` entries in the kernel come from
+        //   `intern_string!`, `declare_interned_string!`, or C++ `FXT_INTERNED_STRING_SECTION`,
+        //   emitting contiguous, initialized, immutable `'static` `InternedString`s under the
+        //   ELF/LLVM `#[used]` (`SHF_GNU_RETAIN`) linker-section TCB premise with no mutable
+        //   aliases.
+        // - Kernel KASAN builds pass `-asan-globals=0`
+        //   (`//zircon/kernel/lib/instrumentation/asan:kasan`), and C++ `SPECIAL_SECTION` sets
+        //   `no_sanitize("address")`.
+        for interned_string in unsafe { InternedString::iter_section() } {
+            let id = interned_string.id();
+            if id == InternedString::INVALID_ID || id > InternedString::MAX_ID {
+                continue;
+            }
+            let bytes = interned_string.as_c_str().to_bytes();
+            let bytes = &bytes[..bytes.len().min(InternedString::MAX_STRING_LENGTH)];
+            let word_size = 1 + bytes.len().div_ceil(8) as u16;
+            let mut str_hdr = StringRecordHeader::default();
+            str_hdr
+                .set_record_size(word_size)
+                .set_string_index(id)
+                .set_string_len(bytes.len() as u16);
+            buf.write_raw(str_hdr.bits(), &[], bytes);
+        }
+
+        // 4. Per-CPU kernel-object records (`cpu-{i}`).
+        for cpu in 0..max_num_cpus() {
+            Self::emit_cpu_object_record(&mut buf, cpu, cpu_koid_base);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_cpu_object_record(buf: &mut ActiveCpuBuffer<'_>, cpu: u32, cpu_koid_base: u64) {
+        let mut name_buf = [0u8; 16];
+        let name_bytes = kprint::kformat!(&mut name_buf, "cpu-{}", cpu);
+
+        buf.write_kernel_object(
+            cpu_koid_from_base(cpu_koid_base, cpu),
+            ZX_OBJ_TYPE_THREAD,
+            StringRef::from_bytes(name_bytes),
+            &[
+                Argument::new(PROCESS_STR, Koid(NO_PROCESS_KOID)),
+                Argument::new(JOB_STR, Koid(NO_PROCESS_KOID)),
+            ],
+        );
+    }
+
+    fn stop_impl(&self) -> Result<(), Status> {
+        ksync::lock!(let _guard = self.control_state().lock_lock());
+
+        let Some(buffers) = self.buffers() else {
+            return Ok(());
+        };
+
+        self.quiesce_writes();
+        for buf in buffers {
+            let irqd = InterruptDisableGuard::new();
+            // Ignore failure if the trace buffer still lacks space for the drop-stats event.
+            //
+            // SAFETY: `_guard` (`KTraceControl::lock`) serializes all control operations on
+            // `self`, and `quiesce_writes()` above guarantees zero active or future producers on
+            // `buf` across all online, offline, and unplugging CPUs while `writes_enabled` remains
+            // `false`. `irqd` disables interrupts on this CPU for the duration of the call with no
+            // producer reentrancy.
+            let _ = unsafe { buf.emit_drop_stats(&irqd) };
+        }
+
+        Ok(())
+    }
+
+    fn rewind_impl(&self) -> Result<(), Status> {
+        ksync::lock!(let _guard = self.control_state().lock_lock());
+
+        let Some(buffers) = self.buffers() else {
+            return Ok(());
+        };
+
+        self.quiesce_writes();
+        for buf in buffers {
+            // SAFETY: `_guard` (`KTraceControl::lock`) excludes all concurrent `read_user_impl`
+            // and `rewind_impl` consumers on `self`, guaranteeing single-consumer exclusivity on
+            // `buf` with no reentrancy.
+            let _ = unsafe { buf.drain() };
+            let irqd = InterruptDisableGuard::new();
+            // SAFETY: `_guard` serializes control operations, `quiesce_writes()` guarantees zero
+            // active or future producers on `buf` across all CPUs, and `irqd` disables interrupts
+            // on this CPU with no producer reentrancy.
+            unsafe { buf.reset_drop_stats(&irqd) };
+        }
+
+        Ok(())
+    }
+
+    /// # Safety
     ///
-    /// This is not inlined to reduce code size at the instrumentation sites.
+    /// The caller must ensure that:
+    ///
+    /// - Interrupts are enabled and blocking is permitted (`!ints_disabled()`), and the calling
+    ///   CPU is executing in blockable kernel thread context with a valid, initialized current
+    ///   [`Thread`](crate::kernel::thread::Thread) that is either a user thread or a kernel thread
+    ///   with an attached initialized, non-unified `Type::User` `VmAspace`.
+    /// - Zero locks of any kind are held by the caller on entry (including untracked spinlocks
+    ///   (`arch_num_spinlocks_held() == 0`), untracked mutexes, and active `ChainLockTransaction`s,
+    ///   not only lockdep-tracked locks checked by `lockdep::assert_no_locks_held()`).
+    unsafe fn read_user_impl(&self, ptr: UserOutPtr<u8>, len: usize) -> Result<usize, Status> {
+        // User-copy fault resolution may block while holding `KTraceControl::lock` untracked
+        // (an outermost control mutex never acquired on any page-fault path), so ensure the caller
+        // holds no locks on entry.
+        lockdep::assert_no_locks_held();
+
+        ksync::lock!(let mut guard = self.control_state().lock_lock());
+
+        let buffer_size = *guard.fields().buffer_size;
+        let total_size = (buffer_size as usize) * (max_num_cpus() as usize);
+
+        // A null `ptr` queries the buffer size needed to read all per-CPU buffers.
+        if ptr.is_null() {
+            return Ok(total_size);
+        }
+
+        if len > u32::MAX as usize {
+            return Err(Status::INVALID_ARGS);
+        }
+
+        let Some(buffers) = self.buffers() else {
+            return Ok(0);
+        };
+
+        // Eventually, this should support users passing in buffers smaller than the sum of the
+        // size of all per-CPU buffers, but for now we do not allow this.
+        if len < total_size {
+            return Err(Status::INVALID_ARGS);
+        }
+
+        let mut bytes_read: usize = 0;
+
+        for buf in buffers {
+            let copy_fn = |byte_offset: u32, src: &[u8]| -> Result<(), Status> {
+                if src.is_empty() {
+                    return Ok(());
+                }
+
+                // Safe to perform user-copy fault resolution while holding `KTraceControl::lock`
+                // because it is an outermost control mutex never acquired on any page-fault path.
+                guard.as_mut().call_untracked(|_| {
+                    let out_ptr = ptr.element_offset(bytes_read + byte_offset as usize);
+
+                    // Coalesce potential user page faults across this segment into a single bulk
+                    // soft-fault before copying.
+                    // TODO(eieio): Restructure copy-out so the full destination range can be
+                    // soft-faulted in a single operation.
+                    //
+                    // SAFETY: By `# Safety`, interrupts are enabled and blocking is permitted in
+                    // thread context on either a user thread or a kernel thread with an attached
+                    // initialized, non-unified `Type::User` `VmAspace`, holding zero caller locks
+                    // of any kind, and `KTraceControl::lock` is an untracked outer mutex disjoint
+                    // from VM fault and page-request locks.
+                    let _ = unsafe {
+                        crate::kernel::thread::soft_fault_in_range(
+                            out_ptr.as_ptr().addr(),
+                            crate::vm::fault::flag::USER | crate::vm::fault::flag::WRITE,
+                            src.len(),
+                        )
+                    };
+
+                    out_ptr.copy_slice_to_user(src)
+                })
+            };
+
+            // SAFETY: `guard` (`KTraceControl::lock`) is held across the entire read loop
+            // (including `call_untracked` user copies), excluding all concurrent `read_user_impl`
+            // and `rewind_impl` (`drain`) callers on `self`, and `copy_fn` only faults in / copies
+            // user memory without reentrantly calling `read` or `drain` on `buf`.
+            match unsafe { buf.read(copy_fn, buffer_size) } {
+                Ok(read) => {
+                    bytes_read += read as usize;
+                }
+                Err(status) => {
+                    if !self.is_test() {
+                        dprintf!(INFO, "failed to copy out ktrace data: {}\n", status.into_raw());
+                    }
+                    // If we copied some data from a previous buffer, we have to return the fact
+                    // that we did so here. Otherwise, that data will be lost because earlier
+                    // per-CPU ring buffers' read cursors were already advanced.
+                    if bytes_read != 0 {
+                        return Ok(bytes_read);
+                    }
+                    return Err(status);
+                }
+            }
+        }
+
+        Ok(bytes_read)
+    }
+
+    /// Out-of-line helper to write an FXT kernel object record.
+    #[doc(hidden)]
     #[inline(never)]
     #[cold]
     pub fn emit_kernel_object_outlined<'a>(
@@ -955,51 +1563,26 @@ impl KTrace {
         name: impl Into<StringRef<'a>>,
         args: &[Argument<'_>],
     ) {
-        let _ = Self::with_instance(|ktrace| {
-            let _guard = InterruptDisableGuard::new();
-            if !ktrace.writes_enabled() {
-                return;
-            }
-
-            let name = name.into();
-            let base_size = 2; // Header, KOID
-            let name_size = name.payload_words();
-            let args = if args.len() > 15 { &args[..15] } else { args };
-            let args_size: usize = args.iter().map(|a| a.size_words()).sum();
-            let total_size_words = base_size + name_size + args_size;
-
-            if total_size_words > 0xfff {
-                return;
-            }
-
-            let mut header = KernelObjectRecordHeader::default();
-            header
-                .set_record_size(total_size_words as u16)
-                .set_obj_type(obj_type as u8)
-                .set_name_ref(name.header_entry())
-                .set_arg_count(args.len() as u8);
-
-            // SAFETY: Interrupts are disabled by `_guard`, guaranteeing mutual exclusion during reservation.
-            if let Ok(mut res) = unsafe { ktrace.reserve(header.bits()) } {
-                let _ = res.write_word(koid);
-                let _ = name.write(&mut res);
-                for arg in args {
-                    let _ = arg.write(&mut res);
-                }
-                let _ = res.commit();
+        let name = name.into();
+        Self::with_instance(|ktrace| {
+            let irqd = InterruptDisableGuard::new();
+            // SAFETY: `irqd` is locally scoped and never re-enables interrupts before `buf` drops,
+            // `ActiveCpuBuffer::write_record` commits every `Reservation` before returning, and no
+            // NMI/exception handler invokes ktrace producers.
+            if let Ok(mut buf) = unsafe { ktrace.active_cpu_buffer(&irqd) } {
+                buf.write_kernel_object(koid, obj_type, name, args);
             }
         });
     }
 
-    /// Low-level helper to write a generic FXT event record.
-    ///
-    /// This is not inlined to reduce code size at the instrumentation sites.
+    /// Out-of-line helper to write an FXT event record.
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     #[cold]
     pub fn emit_event(
         event_type: EventType,
-        category: &InternedCategory,
+        category: &Category,
         name: &InternedString,
         timestamp: InstantBootTicks,
         context: Context,
@@ -1007,85 +1590,68 @@ impl KTrace {
         args1: &[Argument<'_>],
         args2: &[Argument<'_>],
     ) {
-        let _ = Self::with_instance(|ktrace| {
-            let _guard = InterruptDisableGuard::new();
-            if !ktrace.writes_enabled() {
+        Self::with_instance(|ktrace| {
+            let irqd = InterruptDisableGuard::new();
+            // SAFETY: `irqd` is locally scoped and never re-enables interrupts before `buf` drops,
+            // `ActiveCpuBuffer::write_record` commits every `Reservation` before returning, and no
+            // NMI/exception handler invokes ktrace producers.
+            let Ok(mut buf) = (unsafe { ktrace.active_cpu_buffer(&irqd) }) else {
                 return;
-            }
-
-            // 1. Get the process/thread KOIDs for the context.
-            let (process_koid, thread_koid) = match context {
-                Context::Thread => {
-                    // SAFETY: ktrace is initialized and running after threading has been initialized.
-                    let FxtRef { pid, tid } = unsafe { ThreadPtr::current().fxt_ref() };
-                    (pid, tid)
-                }
-                Context::Cpu => {
-                    let cpu = curr_cpu_num() as usize;
-                    if cpu >= ktrace.buffers.len() {
-                        return;
-                    }
-                    let ptr = ktrace.buffers[cpu].load(Ordering::Acquire);
-                    if ptr.is_null() {
-                        return;
-                    }
-                    // SAFETY: ptr is non-null and points to a valid KTraceBuffer.
-                    let buf = unsafe { &*ptr };
-                    (buf.process_koid, buf.thread_koid)
-                }
             };
 
-            // 2. Calculate the record size.
-            let base_size = 4; // Header, Timestamp, Process KOID, Thread KOID
-            let content_size = if content.is_some() { 1 } else { 0 };
-            let args1_take = args1.len().min(15);
-            let args2_take = (15 - args1_take).min(args2.len());
-            let args1 = &args1[..args1_take];
-            let args2 = &args2[..args2_take];
-            let total_args_count = args1.len() + args2.len();
-            let args_size: usize = args1.iter().map(|a| a.size_words()).sum::<usize>()
-                + args2.iter().map(|a| a.size_words()).sum::<usize>();
-            let total_size_words = base_size + content_size + args_size;
-
-            if total_size_words > 0xfff {
-                return;
-            }
-
-            // 3. Construct the header.
-            let mut header = EventRecordHeader::default();
-            header
-                .set_record_size(total_size_words as u16)
-                .set_event_type(event_type)
-                .set_arg_count(total_args_count as u8)
-                .set_category_ref(category.label().id())
-                .set_name_ref(name.id());
-
-            // 4. Reserve space and write the record.
-            // SAFETY: Interrupts are disabled by InterruptDisableGuard.
-            if let Ok(mut res) = unsafe { ktrace.reserve(header.bits()) } {
-                let _ = res.write_word(timestamp.0 as u64);
-                let _ = res.write_word(process_koid);
-                let _ = res.write_word(thread_koid);
-
-                for arg in args1 {
-                    let _ = arg.write(&mut res);
+            let (process_koid, thread_koid) = match context {
+                Context::Thread => {
+                    let raw_thread = current_get();
+                    if raw_thread.is_null() {
+                        return;
+                    }
+                    // SAFETY: Interrupts are disabled (`irqd`), pinning execution to the current
+                    // CPU, and `active_cpu_buffer` verified `mp::is_cpu_online`:
+                    // - On `BOOT_CPU_ID`, `thread::init_early` installs the bootstrap `Thread`
+                    //   before CPU 0 is marked online.
+                    // - On secondary CPUs, `aarch64` and `riscv64` set `is_cpu_online` only after
+                    //   `secondary_cpu_init_early` installs an initialized `Thread`. On `x86_64`,
+                    //   initial AP bringup keeps `current_get()` null until
+                    //   `secondary_cpu_init_early` installs an initialized `Thread`, while CPU
+                    //   hot-replug (`finish_secondary_entry`) does not clear `%gs`'s
+                    //   `current_thread` on unplug, so between `mp::set_curr_cpu_online()` and
+                    //   `secondary_cpu_init_early`, `current_get()` points to that CPU's
+                    //   permanently live `'static` `idle_power_thread` from the prior online epoch.
+                    // - On CPU hot-unplug, `is_cpu_online` is cleared before thread teardown.
+                    // Thus non-null `raw_thread` points to a valid, live `Thread` on this CPU.
+                    let Some(thread) = (unsafe { ThreadPtr::from_raw(raw_thread) }) else {
+                        return;
+                    };
+                    // SAFETY: `thread` points to the current CPU's valid, live `Thread` for the
+                    // duration of `irqd`.
+                    let FxtRef { pid, tid } = unsafe { thread.fxt_ref() };
+                    (pid, tid)
                 }
-                for arg in args2 {
-                    let _ = arg.write(&mut res);
-                }
+                Context::Cpu => (NO_PROCESS_KOID, buf.thread_koid()),
+            };
 
-                if let Some(c) = content {
-                    let _ = res.write_word(c);
-                }
-
-                let _ = res.commit();
-            }
+            buf.write_record(
+                &[timestamp.0 as u64, process_koid, thread_koid],
+                &[],
+                args1,
+                args2,
+                content,
+                |total_words, arg_count| {
+                    let mut header = EventRecordHeader::default();
+                    header
+                        .set_record_size(total_words)
+                        .set_event_type(event_type)
+                        .set_arg_count(arg_count)
+                        .set_category_ref(category.label().id())
+                        .set_name_ref(name.id());
+                    header.bits()
+                },
+            );
         });
     }
 
-    /// Low-level helper to write an FXT context switch record.
-    ///
-    /// This is not inlined to reduce code size at the instrumentation sites.
+    /// Out-of-line helper to write an FXT context switch record.
+    #[doc(hidden)]
     #[inline(never)]
     #[cold]
     pub fn emit_context_switch(
@@ -1095,1394 +1661,99 @@ impl KTrace {
         incoming_tid: u64,
         args: &[Argument<'_>],
     ) {
-        let _ = Self::with_instance(|ktrace| {
-            let _guard = InterruptDisableGuard::new();
-            if !ktrace.writes_enabled() {
+        Self::with_instance(|ktrace| {
+            let irqd = InterruptDisableGuard::new();
+            // SAFETY: `irqd` is locally scoped and never re-enables interrupts before `buf` drops,
+            // `ActiveCpuBuffer::write_record` commits every `Reservation` before returning, and no
+            // NMI/exception handler invokes ktrace producers.
+            let Ok(mut buf) = (unsafe { ktrace.active_cpu_buffer(&irqd) }) else {
                 return;
-            }
-
-            let base_size = 4; // Header, Timestamp, Outgoing TID, Incoming TID
-            let args = if args.len() > 15 { &args[..15] } else { args };
-            let args_size: usize = args.iter().map(|a| a.size_words()).sum();
-            let total_size_words = base_size + args_size;
-
-            if total_size_words > 0xfff {
-                return;
-            }
-
-            let mut header = ContextSwitchRecordHeader::default();
-            header
-                .set_record_size(total_size_words as u16)
-                .set_arg_count(args.len() as u8)
-                .set_cpu_number(cpu)
-                .set_thread_state((outgoing_thread_state & 0xf) as u8);
-
-            let timestamp = KTrace::timestamp();
-            // SAFETY: Interrupts are disabled by InterruptDisableGuard.
-            if let Ok(mut res) = unsafe { ktrace.reserve(header.bits()) } {
-                let _ = res.write_word(timestamp.0 as u64);
-                let _ = res.write_word(outgoing_tid);
-                let _ = res.write_word(incoming_tid);
-                for arg in args {
-                    let _ = arg.write(&mut res);
-                }
-                let _ = res.commit();
-            }
+            };
+            let timestamp = Self::timestamp();
+            buf.write_record(
+                &[timestamp.0 as u64, outgoing_tid, incoming_tid],
+                &[],
+                args,
+                &[],
+                None,
+                |total_words, arg_count| {
+                    let mut header = ContextSwitchRecordHeader::default();
+                    header
+                        .set_record_size(total_words)
+                        .set_arg_count(arg_count)
+                        .set_cpu_number(cpu)
+                        .set_thread_state((outgoing_thread_state & 0xf) as u8);
+                    header.bits()
+                },
+            );
         });
     }
 
-    /// Low-level helper to write an FXT thread wakeup record.
-    ///
-    /// This is not inlined to reduce code size at the instrumentation sites.
+    /// Out-of-line helper to write an FXT thread wakeup record.
+    #[doc(hidden)]
     #[inline(never)]
     #[cold]
     pub fn emit_thread_wakeup(cpu: u16, incoming_tid: u64, args: &[Argument<'_>]) {
-        let _ = Self::with_instance(|ktrace| {
-            let _guard = InterruptDisableGuard::new();
-            if !ktrace.writes_enabled() {
+        Self::with_instance(|ktrace| {
+            let irqd = InterruptDisableGuard::new();
+            // SAFETY: `irqd` is locally scoped and never re-enables interrupts before `buf` drops,
+            // `ActiveCpuBuffer::write_record` commits every `Reservation` before returning, and no
+            // NMI/exception handler invokes ktrace producers.
+            let Ok(mut buf) = (unsafe { ktrace.active_cpu_buffer(&irqd) }) else {
                 return;
-            }
-
-            let base_size = 3; // Header, Timestamp, Incoming TID
-            let args = if args.len() > 15 { &args[..15] } else { args };
-            let args_size: usize = args.iter().map(|a| a.size_words()).sum();
-            let total_size_words = base_size + args_size;
-
-            if total_size_words > 0xfff {
-                return;
-            }
-
-            let mut header = ThreadWakeupRecordHeader::default();
-            header
-                .set_record_size(total_size_words as u16)
-                .set_arg_count(args.len() as u8)
-                .set_cpu_number(cpu);
-
-            let timestamp = KTrace::timestamp();
-            // SAFETY: Interrupts are disabled by InterruptDisableGuard.
-            if let Ok(mut res) = unsafe { ktrace.reserve(header.bits()) } {
-                let _ = res.write_word(timestamp.0 as u64);
-                let _ = res.write_word(incoming_tid);
-                for arg in args {
-                    let _ = arg.write(&mut res);
-                }
-                let _ = res.commit();
-            }
+            };
+            let timestamp = Self::timestamp();
+            buf.write_record(
+                &[timestamp.0 as u64, incoming_tid],
+                &[],
+                args,
+                &[],
+                None,
+                |total_words, arg_count| {
+                    let mut header = ThreadWakeupRecordHeader::default();
+                    header
+                        .set_record_size(total_words)
+                        .set_arg_count(arg_count)
+                        .set_cpu_number(cpu);
+                    header.bits()
+                },
+            );
         });
     }
 }
 
-/// Initializes a KTrace instance with the given number of CPU buffers.
-///
-/// # Safety
-///
-/// - `state_ptr` must be non-null, properly aligned, and point to a valid `KTraceState` instance
-///   that remains alive and valid for concurrent atomic access until the initialized `KTrace`
-///   instance is freed via `rust_ktrace_free`.
-/// - `out_ktrace` must be non-null, properly aligned, and point to a writable `*mut ffi::c_void`
-///   slot exclusively available to receive ownership of the newly allocated `KTrace` instance
-///   pointer (which must eventually be freed via `rust_ktrace_free`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_ktrace_init(
-    num_buffers: u32,
-    state_ptr: *const ffi::c_void,
-    out_ktrace: *mut *mut ffi::c_void,
-) -> i32 {
-    if num_buffers == 0 || out_ktrace.is_null() {
-        return Status::INVALID_ARGS.into_raw();
-    }
-    let Some(state) = NonNull::new(state_ptr.cast_mut().cast::<KTraceState>()) else {
-        return Status::INVALID_ARGS.into_raw();
-    };
-
-    let buffers = match Box::<[AtomicPtr<KTraceBuffer>]>::try_new_zeroed_slice(num_buffers as usize)
-    {
-        Ok(b) => b,
-        Err(_) => return Status::NO_MEMORY.into_raw(),
-    };
-
-    let ktrace = KTrace { state, buffers };
-
-    let boxed_ktrace = match Box::try_new(ktrace) {
-        Ok(b) => b,
-        Err(_) => return Status::NO_MEMORY.into_raw(),
-    };
-    let raw_ptr = Box::into_raw(boxed_ktrace);
-    // SAFETY: `out_ktrace` is non-null and the caller guarantees it points to a valid writable
-    // pointer slot.
-    unsafe { *out_ktrace = raw_ptr.cast::<ffi::c_void>() };
-
-    zx_status::sys::ZX_OK
+fn ktrace_early_init_hook(_level: init::LkInitLevel) {
+    // SAFETY: Single-threaded initialization on `BOOT_CPU_ID` during early boot at
+    // `LK_INIT_LEVEL_EARLIEST` with interrupts disabled before any secondary CPUs or concurrent
+    // threads exist, so initialization is serialized with respect to all accesses.
+    let Ok(()) = unsafe { Pin::static_ref(&GLOBAL_KTRACE_CONTROL).init_pin(KTraceControl::init()) };
 }
 
-/// Initializes the KTraceBuffer for a specific CPU using a pointer to the C++ SpscBuffer.
-///
-/// # Safety
-///
-/// - `ktrace_ptr` must be non-null and point to a live `KTrace` instance allocated by
-///   `rust_ktrace_init` that is not concurrently being freed.
-/// - `spsc_buffer_ptr` must point to a valid C++ `SpscBuffer` instance which is binary-compatible
-///   with `spsc_buffer::Buffer<NoOpAllocator>` and outlives the `KTrace` instance (or until
-///   replaced).
-/// - `drop_stats_ptr` must point to a valid `DroppedRecordStats` instance that outlives the
-///   `KTrace` instance (or until replaced).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_ktrace_init_cpu_buffer(
-    ktrace_ptr: *mut ffi::c_void,
-    cpu_num: u32,
-    spsc_buffer_ptr: *mut ffi::c_void,
-    drop_stats_ptr: *mut ffi::c_void,
-    process_koid: u64,
-    thread_koid: u64,
-    cpu_ref_header_entry: u16,
-) -> i32 {
-    if ktrace_ptr.is_null() {
-        return Status::INVALID_ARGS.into_raw();
-    }
-    // SAFETY: ktrace_ptr points to a valid KTrace instance.
-    let ktrace = unsafe { &*ktrace_ptr.cast::<KTrace>() };
-    if cpu_num >= ktrace.buffers.len() as u32 {
-        return Status::INVALID_ARGS.into_raw();
+init::lk_init_hook!(ktrace_early, ktrace_early_init_hook, init::LK_INIT_LEVEL_EARLIEST);
+
+fn ktrace_init_hook(_level: init::LkInitLevel) {
+    let opts = BootOptions::get();
+    let bufsize = opts.ktrace_bufsize.wrapping_shl(20);
+    let initial_grpmask = opts.ktrace_grpmask;
+
+    dprintf!(INFO, "ktrace_init: bufsize={} grpmask={:x}\n", bufsize, initial_grpmask);
+
+    if bufsize == 0 {
+        dprintf!(INFO, "ktrace: disabled\n");
+        return;
     }
 
-    let buffer = match NonNull::new(spsc_buffer_ptr.cast::<Buffer<NoOpAllocator>>()) {
-        Some(b) => b,
-        None => return Status::INVALID_ARGS.into_raw(),
-    };
-    let drop_stats = match NonNull::new(drop_stats_ptr.cast::<DroppedRecordStats>()) {
-        Some(d) => d,
-        None => return Status::INVALID_ARGS.into_raw(),
-    };
-
-    // SAFETY: `spsc_buffer_ptr` is verified to be non-null above, and the caller guarantees that it
-    // points to a valid `SpscBuffer` whose memory layout is compatible with
-    // `Buffer<NoOpAllocator>`.
-    if !unsafe { buffer.as_ref().is_valid() } {
-        return Status::BAD_STATE.into_raw();
+    dprintf!(INFO, "Trace categories:\n");
+    for category in &CATEGORIES {
+        dprintf!(INFO, "  {:<20} : 0x{:03x}\n", category.name, category.mask);
     }
 
-    // Allocate the KTraceBuffer on the heap.
-    let buf =
-        KTraceBuffer::new(buffer, drop_stats, cpu_ref_header_entry, process_koid, thread_koid);
-
-    let boxed_buf = match Box::try_new(buf) {
-        Ok(b) => b,
-        Err(_) => return Status::NO_MEMORY.into_raw(),
-    };
-
-    let raw_ptr = Box::into_raw(boxed_buf);
-
-    // Store the pointer atomically.
-    let old_ptr = ktrace.buffers[cpu_num as usize].swap(raw_ptr, Ordering::AcqRel);
-    if !old_ptr.is_null() {
-        // If there was a previous buffer, reclaim and drop it.
-        // SAFETY: old_ptr was previously allocated with Box::into_raw.
-        unsafe {
-            let _ = Box::from_raw(old_ptr);
-        }
+    if initial_grpmask == 0 {
+        dprintf!(INFO, "ktrace: delaying buffer allocation\n");
     }
 
-    zx_status::sys::ZX_OK
+    GLOBAL_KTRACE.init(bufsize, initial_grpmask);
 }
 
-/// Clears and frees all per-CPU buffers associated with a Rust `KTrace` instance without freeing
-/// the `KTrace` instance itself.
-///
-/// # Safety
-///
-/// `ktrace_ptr` must be null or point to a live `KTrace` instance allocated by `rust_ktrace_init`
-/// while writes are disabled and no concurrent readers or writers are accessing its CPU buffers.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_ktrace_clear_cpu_buffers(ktrace_ptr: *mut ffi::c_void) {
-    if !ktrace_ptr.is_null() {
-        // SAFETY: ktrace_ptr points to a valid KTrace instance.
-        let ktrace = unsafe { &*ktrace_ptr.cast::<KTrace>() };
-        for ptr_atomic in ktrace.buffers.iter() {
-            let ptr = ptr_atomic.swap(ptr::null_mut(), Ordering::AcqRel);
-            if !ptr.is_null() {
-                // SAFETY: ptr was allocated with Box::into_raw.
-                unsafe {
-                    let _ = Box::from_raw(ptr);
-                }
-            }
-        }
-    }
-}
-
-/// Frees a Rust KTrace instance and all its associated CPU buffers.
-///
-/// # Safety
-///
-/// `ktrace_ptr` must be a pointer returned by `rust_ktrace_init` and must not be used after this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_ktrace_free(ktrace_ptr: *mut ffi::c_void) {
-    if !ktrace_ptr.is_null() {
-        // SAFETY: ktrace_ptr is a valid KTrace instance being torn down.
-        unsafe { rust_ktrace_clear_cpu_buffers(ktrace_ptr) };
-        // SAFETY: ktrace_ptr was allocated with Box::into_raw.
-        let _ = unsafe { Box::from_raw(ktrace_ptr.cast::<KTrace>()) };
-    }
-}
-
-/// Publishes `ktrace_ptr` as the instance returned by `KTrace::with_instance`.
-///
-/// # Safety
-///
-/// `ktrace_ptr` must be a pointer returned by `rust_ktrace_init` for the global C++ `KTrace`
-/// singleton, and that instance must never be freed: `KTrace::with_instance` may observe it at
-/// any time after this call, and there is no way to unpublish it.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_ktrace_set_active(ktrace_ptr: *mut ffi::c_void) {
-    // `Release` pairs with the `Acquire` load in `KTrace::with_instance`; see `ACTIVE_KTRACE`.
-    ACTIVE_KTRACE.store(ktrace_ptr.cast::<KTrace>(), Ordering::Release);
-}
-
-/// Sets or clears the current thread's test `KTrace` override and maintains
-/// `ACTIVE_THREAD_LOCAL_OVERRIDES`.
-///
-/// # Safety
-///
-/// The caller must ensure that:
-/// - This is called in kernel thread context (`Thread::Current::Get()` is non-null).
-/// - If `ktrace_ptr` is non-null, it points to a valid `KTrace` instance returned by
-///   `rust_ktrace_init` that remains live until cleared on the same thread by passing a null
-///   `ktrace_ptr`.
-/// - While any override is installed (`ACTIVE_THREAD_LOCAL_OVERRIDES > 0`), no CPU without a
-///   valid current `Thread` (for example, one being brought online) reaches a tracepoint:
-///   `KTrace::thread_local_override` then reads the current thread's override without a null
-///   check.
-#[cfg(ktest)]
-// SAFETY: `rust_ktrace_set_thread_local_override` is a unique symbol matched only by the C++ test
-// declaration in `zircon/kernel/lib/ktrace/tests/ktrace-tests.cc` with an identical signature.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_ktrace_set_thread_local_override(ktrace_ptr: *mut ffi::c_void) {
-    use crate::kernel::thread::{current_rust_ktrace_override, current_set_rust_ktrace_override};
-    // SAFETY: The caller guarantees thread context, so the calling CPU has a valid current
-    // `Thread`.
-    let prev = unsafe { current_rust_ktrace_override() };
-    match (prev.is_null(), ktrace_ptr.is_null()) {
-        (true, false) => {
-            // Keep the caller's initialization of `*ktrace_ptr` from being moved past the store
-            // that publishes it to same-CPU interrupts. Interrupts on this CPU observe its stores
-            // in program order, so only the compiler needs to be constrained.
-            core::sync::atomic::compiler_fence(Ordering::Release);
-            // No fence is needed between the store and the increment: if the increment becomes
-            // visible to a same-CPU interrupt before the pointer, the interrupt reads a null
-            // override and uses the global instance.
-            //
-            // SAFETY: As above, and the caller guarantees that `ktrace_ptr` stays live until it is
-            // cleared on this thread.
-            unsafe { current_set_rust_ktrace_override(ktrace_ptr) };
-            ACTIVE_THREAD_LOCAL_OVERRIDES.fetch_add(1, Ordering::Relaxed);
-        }
-        (false, true) => {
-            // Clear the thread-local pointer before decrementing the active counter so an
-            // interrupt on this thread cannot observe a stale pointer while the counter transitions
-            // to zero. Interrupts on this CPU observe its stores in program order, so only the
-            // compiler needs to be kept from reordering them.
-            //
-            // SAFETY: As above; clearing installs no pointer.
-            unsafe { current_set_rust_ktrace_override(ptr::null_mut()) };
-            core::sync::atomic::compiler_fence(Ordering::SeqCst);
-            ACTIVE_THREAD_LOCAL_OVERRIDES.fetch_sub(1, Ordering::Relaxed);
-        }
-        _ => {
-            // As in the install case, keep the initialization of a new `*ktrace_ptr` before the
-            // store that publishes it, and keep the caller's teardown of a replaced `*prev` after
-            // the store that unpublishes it.
-            core::sync::atomic::compiler_fence(Ordering::Release);
-            // SAFETY: As above, and the caller guarantees that `ktrace_ptr` is null or stays live
-            // until it is cleared on this thread.
-            unsafe { current_set_rust_ktrace_override(ktrace_ptr) };
-            core::sync::atomic::compiler_fence(Ordering::SeqCst);
-        }
-    }
-}
-
-/// KTrace tests
-#[cfg(all(not(gcc), ktest))]
-#[unittest::suite(name = "ktrace_rust")]
-mod tests {
-    use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num, max_num_cpus};
-    use crate::kernel::thread::{FxtRef, ThreadPtr};
-    use crate::percpu_writer::buffer::{DROP_STATS_REF, META_CAT, NUM_BYTES_REF, NUM_RECORDS_REF};
-    use core::sync::atomic::Ordering;
-    use core::{ffi, ptr};
-    use spsc_buffer::Buffer;
-    use unittest::{
-        assert_eq, assert_ok, expect_eq, expect_false, expect_ne, expect_true, unwrap_ok,
-    };
-
-    declare_interned_category!(MEMORY_CAT, "kernel:memory", extern);
-    declare_interned_category!(SCHED_CAT, "kernel:sched", extern);
-    declare_interned_category!(CONTENTION_CAT, "kernel:contention", extern);
-    declare_interned_category!(IPC_CAT, "kernel:ipc", extern);
-    declare_interned_category!(IRQ_CAT, "kernel:irq", extern);
-
-    /// Initialization and size/metadata attributes.
-    #[test]
-    fn init_and_size() {
-        let mut storage = [0u8; 256];
-        let mut inner_buf = unsafe { Buffer::from_raw_parts(storage.as_mut_ptr(), storage.len()) };
-        let mut stats = DroppedRecordStats::default();
-        let kbuf = KTraceBuffer::new(
-            NonNull::new(ptr::from_mut(&mut inner_buf)).unwrap(),
-            NonNull::new(ptr::from_mut(&mut stats)).unwrap(),
-            1,
-            100,
-            200,
-        );
-
-        expect_eq!(kbuf.size(), 256);
-        expect_eq!(kbuf.process_koid, 100);
-        expect_eq!(kbuf.thread_koid, 200);
-    }
-
-    // Verifies that constructing or operating on buffers with null or invalid storage fails
-    // gracefully with an error code rather than panicking on slice::from_raw_parts.
-    //
-    /// Buffer operations with null/invalid storage fail gracefully without panicking.
-    #[test]
-    fn invalid_buffer_guards() {
-        let _guard = InterruptDisableGuard::new();
-
-        let local_state = KTraceState::new();
-        let local_state_ptr = ptr::from_ref(&local_state).cast::<ffi::c_void>();
-        let mut ktrace_ptr = ptr::null_mut();
-        let init_res = unsafe { rust_ktrace_init(1, local_state_ptr, &mut ktrace_ptr) };
-        expect_eq!(init_res, 0);
-        expect_false!(ktrace_ptr.is_null());
-
-        // 1. rust_ktrace_init_cpu_buffer with null pointers.
-        let mut stats = DroppedRecordStats::default();
-        let stats_ptr = ptr::from_mut(&mut stats).cast::<ffi::c_void>();
-        let status_null_buf = unsafe {
-            rust_ktrace_init_cpu_buffer(ktrace_ptr, 0, ptr::null_mut(), stats_ptr, 100, 200, 1)
-        };
-        expect_eq!(status_null_buf, Status::INVALID_ARGS.into_raw());
-
-        let mut storage = [0u8; 256];
-        let mut valid_inner =
-            unsafe { Buffer::from_raw_parts(storage.as_mut_ptr(), storage.len()) };
-        let valid_buf_ptr = ptr::from_mut(&mut valid_inner).cast::<ffi::c_void>();
-        let status_null_stats = unsafe {
-            rust_ktrace_init_cpu_buffer(ktrace_ptr, 0, valid_buf_ptr, ptr::null_mut(), 100, 200, 1)
-        };
-        expect_eq!(status_null_stats, Status::INVALID_ARGS.into_raw());
-
-        // 2. rust_ktrace_init_cpu_buffer with invalid backing buffer (null storage / 0 size).
-        let mut invalid_inner = Buffer::<NoOpAllocator>::empty();
-        let invalid_buf_ptr = ptr::from_mut(&mut invalid_inner).cast::<ffi::c_void>();
-        let status_invalid = unsafe {
-            rust_ktrace_init_cpu_buffer(ktrace_ptr, 0, invalid_buf_ptr, stats_ptr, 100, 200, 1)
-        };
-        expect_eq!(status_invalid, Status::BAD_STATE.into_raw());
-
-        let status_null_ktrace = unsafe {
-            rust_ktrace_init_cpu_buffer(ptr::null_mut(), 0, valid_buf_ptr, stats_ptr, 100, 200, 1)
-        };
-        expect_eq!(status_null_ktrace, Status::INVALID_ARGS.into_raw());
-
-        unsafe { rust_ktrace_free(ktrace_ptr) };
-
-        // 3. Operating on KTraceBuffer wrapping an empty/invalid buffer with null storage.
-        let mut kbuf = KTraceBuffer::new(
-            NonNull::new(ptr::from_mut(&mut invalid_inner)).unwrap(),
-            NonNull::new(ptr::from_mut(&mut stats)).unwrap(),
-            1,
-            100,
-            200,
-        );
-
-        let header = 4u64 | (2u64 << 4);
-        expect_true!(kbuf.reserve(header).err() == Some(Status::BAD_STATE));
-        let read_res = kbuf.read(|_, _| Ok(()), 16);
-        expect_true!(read_res.err() == Some(Status::BAD_STATE));
-    }
-
-    /// Reservation, writing words, and committing.
-    #[test]
-    fn test_write() {
-        let _guard = InterruptDisableGuard::new();
-        let mut storage = [0u8; 256];
-        let mut inner_buf = unsafe { Buffer::from_raw_parts(storage.as_mut_ptr(), storage.len()) };
-        let mut stats = DroppedRecordStats::default();
-        let mut kbuf = KTraceBuffer::new(
-            NonNull::new(ptr::from_mut(&mut inner_buf)).unwrap(),
-            NonNull::new(ptr::from_mut(&mut stats)).unwrap(),
-            1,
-            100,
-            200,
-        );
-
-        // Reserve 16 bytes (2 words).
-        let header = 4u64 | (2u64 << 4);
-        let mut res = unwrap_ok!(kbuf.reserve(header));
-
-        // Write a word (8 bytes).
-        assert_ok!(res.write_word(0xabcdef0123456789));
-        assert_ok!(res.commit());
-
-        // Read it back.
-        let mut read_bytes = [0u8; 16];
-        let read_len = unwrap_ok!(kbuf.read(
-            |offset, src| {
-                read_bytes[offset as usize..offset as usize + src.len()].copy_from_slice(src);
-                Ok(())
-            },
-            16,
-        ));
-
-        assert_eq!(read_len, 16);
-        expect_eq!(u64::from_ne_bytes(read_bytes[0..8].try_into().unwrap()), header);
-        expect_eq!(u64::from_ne_bytes(read_bytes[8..16].try_into().unwrap()), 0xabcdef0123456789);
-    }
-
-    // Verifies tracking of dropped records and their subsequent serialization when space becomes
-    // available.
-    //
-    /// Dropped record tracking and serialization.
-    #[test]
-    fn dropped_record_tracking() {
-        let _guard = InterruptDisableGuard::new();
-        let mut storage = [0u8; 128]; // small buffer
-        let mut inner_buf = unsafe { Buffer::from_raw_parts(storage.as_mut_ptr(), storage.len()) };
-        let mut stats = DroppedRecordStats::default();
-        let mut kbuf = KTraceBuffer::new(
-            NonNull::new(ptr::from_mut(&mut inner_buf)).unwrap(),
-            NonNull::new(ptr::from_mut(&mut stats)).unwrap(),
-            1,
-            100,
-            200,
-        );
-
-        // Reserve almost all space.
-        // 128 bytes total. Let's reserve 96 bytes (12 words).
-        let header = 4u64 | (12u64 << 4);
-        let mut res = unwrap_ok!(kbuf.reserve(header));
-        assert_ok!(res.write_bytes(&[0u8; 88]));
-        assert_ok!(res.commit());
-
-        // Now, try to reserve 64 bytes (8 words). This should fail because there are only 32 bytes
-        // left.
-        let header2 = 4u64 | (8u64 << 4);
-        expect_true!(kbuf.reserve(header2).err() == Some(Status::NO_SPACE));
-
-        // This failed reservation should have been tracked!
-        expect_true!(kbuf.drop_stats().has_dropped());
-        expect_eq!(kbuf.drop_stats().num_dropped, 1);
-        expect_eq!(kbuf.drop_stats().bytes_dropped, 64);
-
-        // Now, drain the buffer to free all space.
-        assert_ok!(kbuf.drain());
-
-        // Now, reserve 16 bytes (2 words).
-        // Since first_dropped was set, this reservation should successfully write the 56-byte
-        // dropped records duration event first!
-        let header3 = 4u64 | (2u64 << 4);
-        let mut res3 = unwrap_ok!(kbuf.reserve(header3));
-        assert_ok!(res3.write_bytes(&[0u8; 8]));
-        assert_ok!(res3.commit());
-
-        // The dropped stats should have been reset!
-        expect_false!(kbuf.drop_stats().has_dropped());
-        expect_eq!(kbuf.drop_stats().num_dropped, 0);
-        expect_eq!(kbuf.drop_stats().bytes_dropped, 0);
-
-        // Let's read the buffer content.
-        let mut read_bytes = [0u8; 72];
-        let read_len = unwrap_ok!(kbuf.read(
-            |offset, src| {
-                read_bytes[offset as usize..offset as usize + src.len()].copy_from_slice(src);
-                Ok(())
-            },
-            72,
-        ));
-        expect_eq!(read_len, 72);
-
-        // Verify the DroppedRecordDurationEvent header:
-        let event_header = u64::from_ne_bytes(read_bytes[0..8].try_into().unwrap());
-
-        expect_eq!(event_header & 0xf, 4);
-        expect_eq!((event_header >> 4) & 0xfff, 7);
-        expect_eq!((event_header >> 16) & 0xf, 4);
-        expect_eq!((event_header >> 20) & 0xf, 2);
-        expect_eq!((event_header >> 24) & 0xff, 1);
-        expect_eq!((event_header >> 32) & 0xffff, u64::from(META_CAT.label().id()));
-        expect_eq!((event_header >> 48) & 0xffff, u64::from(DROP_STATS_REF.id()));
-
-        // Verify process_koid (100) and thread_koid (200)
-        expect_eq!(u64::from_ne_bytes(read_bytes[16..24].try_into().unwrap()), 100);
-        expect_eq!(u64::from_ne_bytes(read_bytes[24..32].try_into().unwrap()), 200);
-
-        // Verify the two arguments:
-        let num_dropped_arg = u64::from_ne_bytes(read_bytes[32..40].try_into().unwrap());
-        expect_eq!(num_dropped_arg & 0xf, 2);
-        expect_eq!((num_dropped_arg >> 4) & 0xfff, 1);
-        expect_eq!((num_dropped_arg >> 16) & 0xffff, u64::from(NUM_RECORDS_REF.id()));
-        expect_eq!((num_dropped_arg >> 32) & 0xffffffff, 1);
-
-        let bytes_dropped_arg = u64::from_ne_bytes(read_bytes[40..48].try_into().unwrap());
-        expect_eq!(bytes_dropped_arg & 0xf, 2);
-        expect_eq!((bytes_dropped_arg >> 16) & 0xffff, u64::from(NUM_BYTES_REF.id()));
-        expect_eq!((bytes_dropped_arg >> 32) & 0xffffffff, 64);
-
-        // Verify the reservation header3:
-        let res_header = u64::from_ne_bytes(read_bytes[56..64].try_into().unwrap());
-        expect_eq!(res_header, header3);
-    }
-
-    /// Direct invocation of KTraceBuffer::emit_drop_stats.
-    #[test]
-    fn emit_drop_stats() {
-        let _guard = InterruptDisableGuard::new();
-        let mut storage = [0u8; 128];
-        let mut inner_buf = unsafe { Buffer::from_raw_parts(storage.as_mut_ptr(), storage.len()) };
-        let mut stats = DroppedRecordStats::default();
-        let mut kbuf = KTraceBuffer::new(
-            NonNull::new(ptr::from_mut(&mut inner_buf)).unwrap(),
-            NonNull::new(ptr::from_mut(&mut stats)).unwrap(),
-            1,
-            100,
-            200,
-        );
-
-        // 1. Force a failed reservation to track a dropped record.
-        let header = 4u64 | (32u64 << 4);
-        expect_true!(kbuf.reserve(header).err() == Some(Status::NO_SPACE));
-
-        expect_true!(kbuf.drop_stats().has_dropped());
-        expect_eq!(kbuf.drop_stats().num_dropped, 1);
-        expect_eq!(kbuf.drop_stats().bytes_dropped, 256);
-
-        // 2. Call emit_drop_stats directly.
-        assert_ok!(kbuf.emit_drop_stats());
-
-        expect_false!(kbuf.drop_stats().has_dropped());
-        expect_eq!(kbuf.drop_stats().num_dropped, 0);
-        expect_eq!(kbuf.drop_stats().bytes_dropped, 0);
-
-        // 3. Read and verify the event.
-        let mut read_bytes = [0u8; 56];
-        let read_len = unwrap_ok!(kbuf.read(
-            |offset, src| {
-                read_bytes[offset as usize..offset as usize + src.len()].copy_from_slice(src);
-                Ok(())
-            },
-            56,
-        ));
-
-        expect_eq!(read_len, 56);
-
-        let event_header = u64::from_ne_bytes(read_bytes[0..8].try_into().unwrap());
-        expect_eq!(event_header & 0xf, 4);
-        expect_eq!((event_header >> 4) & 0xfff, 7);
-        expect_eq!((event_header >> 16) & 0xf, 4);
-        expect_eq!((event_header >> 20) & 0xf, 2);
-        expect_eq!((event_header >> 24) & 0xff, 1);
-        expect_eq!((event_header >> 32) & 0xffff, u64::from(META_CAT.label().id()));
-        expect_eq!((event_header >> 48) & 0xffff, u64::from(DROP_STATS_REF.id()));
-
-        expect_eq!(u64::from_ne_bytes(read_bytes[16..24].try_into().unwrap()), 100);
-        expect_eq!(u64::from_ne_bytes(read_bytes[24..32].try_into().unwrap()), 200);
-
-        let num_dropped_arg = u64::from_ne_bytes(read_bytes[32..40].try_into().unwrap());
-        expect_eq!(num_dropped_arg & 0xf, 2);
-        expect_eq!((num_dropped_arg >> 16) & 0xffff, u64::from(NUM_RECORDS_REF.id()));
-        expect_eq!((num_dropped_arg >> 32) & 0xffffffff, 1);
-
-        let bytes_dropped_arg = u64::from_ne_bytes(read_bytes[40..48].try_into().unwrap());
-        expect_eq!(bytes_dropped_arg & 0xf, 2);
-        expect_eq!((bytes_dropped_arg >> 16) & 0xffff, u64::from(NUM_BYTES_REF.id()));
-        expect_eq!((bytes_dropped_arg >> 32) & 0xffffffff, 256);
-    }
-
-    // Verifies the full global lifecycle of KTrace: initialization, category bitmasks, CPU buffer
-    // allocation, and high-level tracing macro execution.
-    //
-    /// Validate full global lifecycle.
-    #[test]
-    fn global_lifecycle() {
-        struct OverrideGuard(*mut ffi::c_void);
-        impl Drop for OverrideGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    rust_ktrace_set_thread_local_override(ptr::null_mut());
-                    rust_ktrace_free(self.0);
-                }
-            }
-        }
-        let _guard = InterruptDisableGuard::new();
-
-        // Initialize indices of the categories we're testing.
-        META_CAT.set_index(0, kstring::interned_category::InternedCategory::INVALID_INDEX);
-        MEMORY_CAT.set_index(1, kstring::interned_category::InternedCategory::INVALID_INDEX);
-        SCHED_CAT.set_index(2, kstring::interned_category::InternedCategory::INVALID_INDEX);
-        CONTENTION_CAT.set_index(3, kstring::interned_category::InternedCategory::INVALID_INDEX);
-        IPC_CAT.set_index(4, kstring::interned_category::InternedCategory::INVALID_INDEX);
-        IRQ_CAT.set_index(5, kstring::interned_category::InternedCategory::INVALID_INDEX);
-
-        // 1. Initialize a test KTrace instance with the system CPU count buffers and a local
-        // mock state.
-        let num_cpus = max_num_cpus();
-        let local_state = KTraceState::new();
-        let local_state_ptr = ptr::from_ref(&local_state).cast::<ffi::c_void>();
-
-        let mut ktrace_ptr = ptr::null_mut();
-        let status = unsafe { rust_ktrace_init(num_cpus, local_state_ptr, &mut ktrace_ptr) };
-        expect_eq!(status, 0);
-        expect_false!(ktrace_ptr.is_null());
-        unsafe { rust_ktrace_set_thread_local_override(ktrace_ptr) };
-        let _override_guard = OverrideGuard(ktrace_ptr);
-
-        let ktrace = unsafe { &*ktrace_ptr.cast::<KTrace>() };
-        expect_true!(KTrace::with_instance(|kt| ptr::eq(kt, ktrace)).unwrap_or(false));
-
-        // 2. Verify initial states.
-        expect_false!(ktrace.writes_enabled());
-        expect_eq!(ktrace.categories_bitmask(), 0);
-        expect_false!(ktrace.is_category_enabled(META_CAT));
-        expect_false!(ktrace.is_category_enabled(IRQ_CAT));
-
-        // 3. Test writes_enabled.
-        local_state.writes_enabled.store(true, Ordering::Release);
-        expect_true!(ktrace.writes_enabled());
-        local_state.writes_enabled.store(false, Ordering::Release);
-        expect_false!(ktrace.writes_enabled());
-
-        // 4. Test categories_bitmask.
-        let mask = (1 << MEMORY_CAT.index()) | (1 << CONTENTION_CAT.index());
-        local_state.categories_bitmask.store(mask, Ordering::Release);
-        expect_eq!(ktrace.categories_bitmask(), mask);
-        expect_false!(ktrace.is_category_enabled(META_CAT));
-        expect_true!(ktrace.is_category_enabled(MEMORY_CAT));
-        expect_false!(ktrace.is_category_enabled(SCHED_CAT));
-        expect_true!(ktrace.is_category_enabled(CONTENTION_CAT));
-        expect_false!(ktrace.is_category_enabled(IPC_CAT));
-
-        // 5. Test CPU buffer initialization and reserve.
-        let mut storage = [0u8; 256];
-        let mut inner_buf = unsafe { Buffer::from_raw_parts(storage.as_mut_ptr(), storage.len()) };
-        let inner_buf_ptr = ptr::from_mut(&mut inner_buf).cast::<ffi::c_void>();
-        let mut stats = DroppedRecordStats::default();
-        let stats_ptr = ptr::from_mut(&mut stats).cast::<ffi::c_void>();
-
-        // Initialize current CPU buffer.
-        let cpu = curr_cpu_num();
-        let init_status = unsafe {
-            rust_ktrace_init_cpu_buffer(
-                ktrace_ptr,
-                cpu, // cpu_num
-                inner_buf_ptr,
-                stats_ptr,
-                100, // process_koid
-                200, // thread_koid
-                1,   // cpu_ref_header_entry
-            )
-        };
-        expect_eq!(init_status, 0);
-
-        // If writes are disabled, reserving should fail.
-        let header = 4u64 | (2u64 << 4); // Event with 2 words
-        expect_true!(unsafe { ktrace.reserve(header) }.err() == Some(Status::BAD_STATE));
-
-        // Enable writes.
-        local_state.writes_enabled.store(true, Ordering::Release);
-
-        // Now reserve should succeed!
-        let mut res = unwrap_ok!(unsafe { ktrace.reserve(header) });
-        assert_ok!(res.write_word(0x1234567890abcdef));
-        assert_ok!(res.commit());
-
-        // Read and verify the written record from the current CPU buffer.
-        let ptr = ktrace.get_buffer(cpu as usize);
-        expect_false!(ptr.is_null());
-        let buf = unsafe { &*ptr };
-
-        let mut read_bytes = [0u8; 16];
-        let read_len = unwrap_ok!(buf.read(
-            |offset, src| {
-                read_bytes[offset as usize..offset as usize + src.len()].copy_from_slice(src);
-                Ok(())
-            },
-            16,
-        ));
-
-        expect_eq!(read_len, 16);
-        expect_eq!(u64::from_ne_bytes(read_bytes[0..8].try_into().unwrap()), header);
-        expect_eq!(u64::from_ne_bytes(read_bytes[8..16].try_into().unwrap()), 0x1234567890abcdef);
-
-        // 6. Test Rust macros!
-        let mask = (1 << META_CAT.index()) | (1 << MEMORY_CAT.index());
-        local_state.categories_bitmask.store(mask, Ordering::Release);
-        expect_true!(ktrace.is_category_enabled(META_CAT));
-
-        // Let's emit an instant event using the macro!
-        instant!(META_CAT, "my_event", "arg1" => 42i32, "arg2" => "hello");
-
-        // Now let's read the record back and verify it!
-        let mut read_bytes = [0u8; 128];
-        let read_len = unwrap_ok!(buf.read(
-            |offset, src| {
-                read_bytes[offset as usize..offset as usize + src.len()].copy_from_slice(src);
-                Ok(())
-            },
-            56,
-        ));
-
-        expect_eq!(read_len, 56);
-
-        // Verify Header Word
-        let header_word = u64::from_ne_bytes(read_bytes[0..8].try_into().unwrap());
-        expect_eq!(header_word & 0xf, 4);
-        expect_eq!((header_word >> 4) & 0xfff, 7);
-        expect_eq!((header_word >> 16) & 0xf, 0);
-        expect_eq!((header_word >> 20) & 0xf, 2);
-        expect_eq!((header_word >> 32) & 0xffff, u64::from(META_CAT.label().id()));
-        let name_id = (header_word >> 48) & 0xffff;
-        expect_ne!(name_id, 0);
-
-        // Verify Timestamp (word 1)
-        let timestamp_word = u64::from_ne_bytes(read_bytes[8..16].try_into().unwrap());
-        expect_ne!(timestamp_word, 0);
-
-        // Verify KOIDs (words 2 & 3)
-        let process_koid = u64::from_ne_bytes(read_bytes[16..24].try_into().unwrap());
-        let thread_koid = u64::from_ne_bytes(read_bytes[24..32].try_into().unwrap());
-        // SAFETY: Tests run after threading has been initialized.
-        let FxtRef { pid: expected_proc, tid: expected_thread } =
-            unsafe { ThreadPtr::current().fxt_ref() };
-        expect_eq!(process_koid, expected_proc);
-        expect_eq!(thread_koid, expected_thread);
-
-        // Verify Argument 1 ("arg1" => 42i32) (word 4)
-        let arg1_header = u64::from_ne_bytes(read_bytes[32..40].try_into().unwrap());
-        expect_eq!(arg1_header & 0xf, 1);
-        expect_eq!((arg1_header >> 4) & 0xfff, 1);
-        expect_eq!((arg1_header >> 32) & 0xffffffff, 42);
-        let arg1_name_id = (arg1_header >> 16) & 0xffff;
-        expect_ne!(arg1_name_id, 0);
-
-        // Verify Argument 2 ("arg2" => "hello") (words 5 & 6)
-        let arg2_header = u64::from_ne_bytes(read_bytes[40..48].try_into().unwrap());
-        expect_eq!(arg2_header & 0xf, 6);
-        expect_eq!((arg2_header >> 4) & 0xfff, 2);
-        expect_eq!((arg2_header >> 32) & 0xffff, 0x8005);
-        let arg2_name_id = (arg2_header >> 16) & 0xffff;
-        expect_ne!(arg2_name_id, 0);
-
-        let arg2_val = &read_bytes[48..56];
-        expect_true!(&arg2_val[0..5] == b"hello");
-        expect_true!(arg2_val[5..8] == [0, 0, 0]);
-
-        // 7. Test kernel_object! macro with dynamic inline name and Koid argument.
-        kernel_object!(META_CAT, 200u64, 1u32, &b"test_proc"[..], "job" => Koid(300u64));
-
-        let mut read_bytes = [0u8; 128];
-        let read_len = unwrap_ok!(buf.read(
-            |offset, src| {
-                read_bytes[offset as usize..offset as usize + src.len()].copy_from_slice(src);
-                Ok(())
-            },
-            48,
-        ));
-
-        expect_eq!(read_len, 48);
-
-        // Verify KernelObject Header (word 0): type=7, size=6 words (48 bytes), obj_type=1, name=0x8009, args=1
-        let ko_header = u64::from_ne_bytes(read_bytes[0..8].try_into().unwrap());
-        expect_eq!(ko_header & 0xf, 7);
-        expect_eq!((ko_header >> 4) & 0xfff, 6);
-        expect_eq!((ko_header >> 16) & 0xff, 1);
-        expect_eq!((ko_header >> 24) & 0xffff, 0x8009);
-        expect_eq!((ko_header >> 40) & 0xf, 1);
-
-        // Verify KOID (word 1)
-        expect_eq!(u64::from_ne_bytes(read_bytes[8..16].try_into().unwrap()), 200);
-
-        // Verify Inline Name (words 2 & 3: 9 bytes padded to 16 bytes)
-        expect_true!(&read_bytes[16..25] == b"test_proc");
-        expect_true!(read_bytes[25..32] == [0; 7]);
-
-        // Verify Koid Argument (words 4 & 5: arg header + koid value)
-        let arg_header = u64::from_ne_bytes(read_bytes[32..40].try_into().unwrap());
-        expect_eq!(arg_header & 0xf, 8); // ArgumentType::kKoid (8)
-        expect_eq!((arg_header >> 4) & 0xfff, 2); // ArgumentSize = 2 words
-        expect_ne!((arg_header >> 16) & 0xffff, 0); // NameStringRef
-        expect_eq!(u64::from_ne_bytes(read_bytes[40..48].try_into().unwrap()), 300);
-    }
-
-    /// Verifies StringRef encoding and payload calculation for interned and inline strings.
-    #[test]
-    fn test_string_ref() {
-        // Interned string ref
-        let interned_ref = StringRef::from(DROP_STATS_REF);
-        expect_eq!(interned_ref.header_entry(), DROP_STATS_REF.id());
-        expect_eq!(interned_ref.payload_words(), 0);
-
-        // Inline string ref from byte slice
-        let inline_bytes_ref = StringRef::from(&b"foo"[..]);
-        expect_eq!(inline_bytes_ref.header_entry(), 0x8003);
-        expect_eq!(inline_bytes_ref.payload_words(), 1);
-
-        let inline_longer_ref = StringRef::from(&b"longer_test_string"[..]);
-        expect_eq!(inline_longer_ref.header_entry(), 0x8012);
-        expect_eq!(inline_longer_ref.payload_words(), 3);
-
-        // Inline string ref from &str
-        let inline_str_ref = StringRef::from("hello_world");
-        expect_eq!(inline_str_ref.header_entry(), 0x800b);
-        expect_eq!(inline_str_ref.payload_words(), 2);
-
-        // NUL-padded inline byte slice (e.g. ZX_MAX_NAME_LEN buffers) truncates at first NUL.
-        let nul_padded_ref = StringRef::from(&b"proc\0\0\0\0\0\0"[..]);
-        expect_eq!(nul_padded_ref.header_entry(), 0x8004);
-        expect_eq!(nul_padded_ref.payload_words(), 1);
-
-        let direct_nul_ref = StringRef::Inline(&b"proc_name\0ignored"[..]);
-        expect_eq!(direct_nul_ref.header_entry(), 0x8009);
-        expect_eq!(direct_nul_ref.payload_words(), 2);
-    }
-
-    /// Verifies Koid argument wrapping and size calculation.
-    #[test]
-    fn test_koid_argument() {
-        let koid_val = Koid(0xfeedface);
-        let arg_val: ArgValue<'_> = koid_val.into();
-        match arg_val {
-            ArgValue::Koid(v) => {
-                expect_eq!(v, 0xfeedface);
-            }
-            _ => panic!("Expected ArgValue::Koid"),
-        }
-
-        let arg = Argument::new(DROP_STATS_REF, koid_val);
-        expect_eq!(arg.size_words(), 2);
-    }
-
-    /// Verifies argument size and header encoding across all argument types.
-    #[test]
-    fn test_all_argument_types() {
-        let _guard = InterruptDisableGuard::new();
-        let mut storage = [0u8; 1024];
-        let mut inner_buf = unsafe { Buffer::from_raw_parts(storage.as_mut_ptr(), storage.len()) };
-        let mut stats = DroppedRecordStats::default();
-        let mut kbuf = KTraceBuffer::new(
-            NonNull::new(ptr::from_mut(&mut inner_buf)).unwrap(),
-            NonNull::new(ptr::from_mut(&mut stats)).unwrap(),
-            1,
-            100,
-            200,
-        );
-
-        // Test each argument type writing via a reservation.
-        let args = [
-            Argument::new(DROP_STATS_REF, ArgValue::Null),
-            Argument::new(DROP_STATS_REF, true),
-            Argument::new(DROP_STATS_REF, -123i32),
-            Argument::new(DROP_STATS_REF, 456u32),
-            Argument::new(DROP_STATS_REF, -789i64),
-            Argument::new(DROP_STATS_REF, 101112u64),
-            Argument::new(DROP_STATS_REF, 123.456f64),
-            Argument::new(DROP_STATS_REF, "hello_world"),
-            Argument::new(DROP_STATS_REF, DROP_STATS_REF),
-            Argument::new(DROP_STATS_REF, ArgValue::Pointer(0x12345678)),
-            Argument::new(DROP_STATS_REF, Koid(9999)),
-            Argument::new(DROP_STATS_REF, &b"blob_payload"[..]),
-        ];
-
-        let total_arg_words: usize = args.iter().map(|a| a.size_words()).sum();
-        let total_words = 1 + total_arg_words; // 1 header + args
-        let header = 4u64 | ((total_words as u64) << 4);
-
-        let mut res = unwrap_ok!(kbuf.reserve(header));
-        for arg in &args {
-            assert_ok!(arg.write(&mut res));
-        }
-        assert_ok!(res.commit());
-
-        let mut read_bytes = [0u8; 1024];
-        let read_len = unwrap_ok!(kbuf.read(
-            |offset, src| {
-                read_bytes[offset as usize..offset as usize + src.len()].copy_from_slice(src);
-                Ok(())
-            },
-            (total_words * 8) as u32,
-        ));
-        expect_eq!(read_len, (total_words * 8) as u32);
-
-        let mut word_idx = 1; // skip record header
-
-        // 0: Null (1 word)
-        let null_hdr =
-            u64::from_ne_bytes(read_bytes[word_idx * 8..(word_idx + 1) * 8].try_into().unwrap());
-        expect_eq!(null_hdr & 0xf, 0); // kNull
-        expect_eq!((null_hdr >> 4) & 0xfff, 1);
-        word_idx += 1;
-
-        // 1: Bool (1 word)
-        let bool_hdr =
-            u64::from_ne_bytes(read_bytes[word_idx * 8..(word_idx + 1) * 8].try_into().unwrap());
-        expect_eq!(bool_hdr & 0xf, 9); // kBool
-        expect_eq!((bool_hdr >> 4) & 0xfff, 1);
-        expect_eq!((bool_hdr >> 32) & 1, 1);
-        word_idx += 1;
-
-        // 2: Int32 (1 word)
-        let i32_hdr =
-            u64::from_ne_bytes(read_bytes[word_idx * 8..(word_idx + 1) * 8].try_into().unwrap());
-        expect_eq!(i32_hdr & 0xf, 1); // kInt32
-        expect_eq!((i32_hdr >> 4) & 0xfff, 1);
-        expect_eq!((i32_hdr >> 32) as u32 as i32, -123);
-        word_idx += 1;
-
-        // 3: Uint32 (1 word)
-        let u32_hdr =
-            u64::from_ne_bytes(read_bytes[word_idx * 8..(word_idx + 1) * 8].try_into().unwrap());
-        expect_eq!(u32_hdr & 0xf, 2); // kUint32
-        expect_eq!((u32_hdr >> 4) & 0xfff, 1);
-        expect_eq!((u32_hdr >> 32) as u32, 456);
-        word_idx += 1;
-
-        // 4: Int64 (2 words)
-        let i64_hdr =
-            u64::from_ne_bytes(read_bytes[word_idx * 8..(word_idx + 1) * 8].try_into().unwrap());
-        expect_eq!(i64_hdr & 0xf, 3); // kInt64
-        expect_eq!((i64_hdr >> 4) & 0xfff, 2);
-        let i64_val = i64::from_ne_bytes(
-            read_bytes[(word_idx + 1) * 8..(word_idx + 2) * 8].try_into().unwrap(),
-        );
-        expect_eq!(i64_val, -789);
-        word_idx += 2;
-
-        // 5: Uint64 (2 words)
-        let u64_hdr =
-            u64::from_ne_bytes(read_bytes[word_idx * 8..(word_idx + 1) * 8].try_into().unwrap());
-        expect_eq!(u64_hdr & 0xf, 4); // kUint64
-        expect_eq!((u64_hdr >> 4) & 0xfff, 2);
-        let u64_val = u64::from_ne_bytes(
-            read_bytes[(word_idx + 1) * 8..(word_idx + 2) * 8].try_into().unwrap(),
-        );
-        expect_eq!(u64_val, 101112);
-        word_idx += 2;
-
-        // 6: Double (2 words)
-        let d_hdr =
-            u64::from_ne_bytes(read_bytes[word_idx * 8..(word_idx + 1) * 8].try_into().unwrap());
-        expect_eq!(d_hdr & 0xf, 5); // kDouble
-        expect_eq!((d_hdr >> 4) & 0xfff, 2);
-        let d_bits = u64::from_ne_bytes(
-            read_bytes[(word_idx + 1) * 8..(word_idx + 2) * 8].try_into().unwrap(),
-        );
-        expect_eq!(d_bits, 123.456f64.to_bits());
-        word_idx += 2;
-
-        // 7: String (1 header + 2 payload words = 3 words)
-        let s_hdr =
-            u64::from_ne_bytes(read_bytes[word_idx * 8..(word_idx + 1) * 8].try_into().unwrap());
-        expect_eq!(s_hdr & 0xf, 6); // kString
-        expect_eq!((s_hdr >> 4) & 0xfff, 3);
-        expect_eq!((s_hdr >> 32) & 0xffff, 0x800b); // 11 bytes inline
-        expect_true!(&read_bytes[(word_idx + 1) * 8..(word_idx + 1) * 8 + 11] == b"hello_world");
-        word_idx += 3;
-
-        // 8: InternedString (1 word)
-        let is_hdr =
-            u64::from_ne_bytes(read_bytes[word_idx * 8..(word_idx + 1) * 8].try_into().unwrap());
-        expect_eq!(is_hdr & 0xf, 6); // kString
-        expect_eq!((is_hdr >> 4) & 0xfff, 1);
-        expect_eq!((is_hdr >> 32) & 0xffff, u64::from(DROP_STATS_REF.id()));
-        word_idx += 1;
-
-        // 9: Pointer (2 words)
-        let ptr_hdr =
-            u64::from_ne_bytes(read_bytes[word_idx * 8..(word_idx + 1) * 8].try_into().unwrap());
-        expect_eq!(ptr_hdr & 0xf, 7); // kPointer
-        expect_eq!((ptr_hdr >> 4) & 0xfff, 2);
-        let ptr_val = usize::from_ne_bytes(
-            read_bytes[(word_idx + 1) * 8..(word_idx + 2) * 8].try_into().unwrap(),
-        );
-        expect_eq!(ptr_val, 0x12345678);
-        word_idx += 2;
-
-        // 10: Koid (2 words)
-        let koid_hdr =
-            u64::from_ne_bytes(read_bytes[word_idx * 8..(word_idx + 1) * 8].try_into().unwrap());
-        expect_eq!(koid_hdr & 0xf, 8); // kKoid
-        expect_eq!((koid_hdr >> 4) & 0xfff, 2);
-        let koid_val = u64::from_ne_bytes(
-            read_bytes[(word_idx + 1) * 8..(word_idx + 2) * 8].try_into().unwrap(),
-        );
-        expect_eq!(koid_val, 9999);
-        word_idx += 2;
-
-        // 11: Blob (1 header + 2 payload words = 3 words)
-        let blob_hdr =
-            u64::from_ne_bytes(read_bytes[word_idx * 8..(word_idx + 1) * 8].try_into().unwrap());
-        expect_eq!(blob_hdr & 0xf, 10); // kBlob
-        expect_eq!((blob_hdr >> 4) & 0xfff, 3);
-        expect_eq!((blob_hdr >> 32) as u32, 12); // 12 bytes
-        expect_true!(&read_bytes[(word_idx + 1) * 8..(word_idx + 1) * 8 + 12] == b"blob_payload");
-        word_idx += 3;
-
-        expect_eq!(word_idx, total_words);
-    }
-
-    /// A scope with arguments can be bound to a local variable.
-    #[test]
-    fn scope_owns_arguments() {
-        struct OverrideGuard(*mut ffi::c_void);
-        impl Drop for OverrideGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    rust_ktrace_set_thread_local_override(ptr::null_mut());
-                    rust_ktrace_free(self.0);
-                }
-            }
-        }
-        let _guard = InterruptDisableGuard::new();
-        META_CAT.set_index(0, kstring::interned_category::InternedCategory::INVALID_INDEX);
-
-        let local_state = KTraceState::new();
-        let local_state_ptr = ptr::from_ref(&local_state).cast::<ffi::c_void>();
-        let mut ktrace_ptr = ptr::null_mut();
-        let status = unsafe { rust_ktrace_init(max_num_cpus(), local_state_ptr, &mut ktrace_ptr) };
-        expect_eq!(status, 0);
-        unsafe { rust_ktrace_set_thread_local_override(ktrace_ptr) };
-        let _override_guard = OverrideGuard(ktrace_ptr);
-
-        let value = KTrace::timestamp().0 as u64;
-        expect_true!(begin_scope!(META_CAT, "scope_owns_arguments", "val" => value).is_none());
-
-        local_state.categories_bitmask.store(1 << META_CAT.index(), Ordering::Release);
-        let scope = begin_scope!(META_CAT, "scope_owns_arguments", "val" => value)
-            .expect("scope should be created when category is enabled");
-
-        expect_ne!(scope.timestamp.0, 0);
-        expect_eq!(scope.args.len(), 1);
-        match scope.args[0].value {
-            ArgValue::Uint64(v) => {
-                expect_eq!(v, value);
-            }
-            _ => panic!("Expected ArgValue::Uint64"),
-        }
-
-        // Dropping `scope` here emits the complete event from the arguments it owns.
-    }
-
-    /// Verifies disabled and enabled compile-time conditional trace scopes.
-    #[test]
-    fn disabled_cond_scope_is_zero_sized() {
-        const DISABLED: bool = false;
-        const ENABLED: bool = true;
-
-        struct OverrideGuard(*mut ffi::c_void);
-        impl Drop for OverrideGuard {
-            fn drop(&mut self) {
-                // SAFETY: Clearing the thread-local override to null ensures no subsequent trace
-                // call on this thread can dereference `self.0`.
-                unsafe { rust_ktrace_set_thread_local_override(ptr::null_mut()) };
-                // SAFETY: `self.0` was allocated by `rust_ktrace_init` and is no longer referenced
-                // after clearing the thread-local override with interrupts disabled.
-                unsafe { rust_ktrace_free(self.0) };
-            }
-        }
-        let _guard = InterruptDisableGuard::new();
-        META_CAT.set_index(0, kstring::interned_category::InternedCategory::INVALID_INDEX);
-
-        let local_state = KTraceState::new();
-        let local_state_ptr = ptr::from_ref(&local_state).cast::<ffi::c_void>();
-        let mut ktrace_ptr = ptr::null_mut();
-        // SAFETY: `local_state_ptr` points to `local_state`, which outlives `_override_guard`
-        // (and thus `ktrace_ptr`), and `&mut ktrace_ptr` is a valid writable out-pointer.
-        let status = unsafe { rust_ktrace_init(max_num_cpus(), local_state_ptr, &mut ktrace_ptr) };
-        assert_eq!(status, 0);
-        // SAFETY: `ktrace_ptr` was initialized by `rust_ktrace_init` and `_override_guard` clears
-        // the thread-local override before freeing `ktrace_ptr`.
-        unsafe { rust_ktrace_set_thread_local_override(ktrace_ptr) };
-        let _override_guard = OverrideGuard(ktrace_ptr);
-
-        // Enable `META_CAT` at runtime first so the `DISABLED` checks below verify that a `false`
-        // compile-time condition suppresses scope creation and argument evaluation even when the
-        // runtime category is active.
-        local_state.categories_bitmask.store(1 << META_CAT.index(), Ordering::Release);
-        expect_true!(KTrace::category_enabled(META_CAT));
-
-        let mut begin_evaluated = false;
-        let mut end_evaluated = false;
-        let local_bytes = *b"borrowed";
-
-        let mut scope = begin_scope_cond!(
-            DISABLED,
-            META_CAT,
-            "disabled_scope",
-            "begin_arg" => {
-                begin_evaluated = true;
-                1u64
-            },
-            "borrowed" => &local_bytes[..],
-        );
-        expect_eq!(core::mem::size_of_val(&scope), 0);
-        expect_false!(begin_evaluated);
-        expect_false!(scope.is_some());
-        expect_true!(scope.is_none());
-        expect_true!(scope.as_mut().is_none());
-        expect_true!(scope.take().is_none());
-        end_scope!(
-            scope,
-            "end_arg" => {
-                end_evaluated = true;
-                2u64
-            },
-        );
-        expect_false!(end_evaluated);
-
-        struct AssocConstCaller;
-        impl AssocConstCaller {
-            const DISABLED: bool = false;
-            fn check() -> usize {
-                let s = begin_scope_cond!(Self::DISABLED, META_CAT, "assoc_disabled");
-                core::mem::size_of_val(&s)
-            }
-        }
-        expect_eq!(AssocConstCaller::check(), 0);
-
-        let cpu_scope = cpu_begin_scope_cond!(DISABLED, META_CAT, "disabled_cpu_scope");
-        expect_eq!(core::mem::size_of_val(&cpu_scope), 0);
-        drop(cpu_scope);
-
-        let enabled_scope = begin_scope_cond!(
-            ENABLED,
-            META_CAT,
-            "enabled_scope",
-            "begin_arg" => {
-                begin_evaluated = true;
-                1u64
-            },
-        );
-        expect_true!(core::mem::size_of_val(&enabled_scope) > 0);
-        expect_true!(begin_evaluated);
-        expect_true!(enabled_scope.is_some());
-        end_scope!(
-            enabled_scope,
-            "end_arg" => {
-                end_evaluated = true;
-                2u64
-            },
-        );
-        expect_true!(end_evaluated);
-    }
-
-    /// Verifies bitfield layout construction and encoding.
-    #[test]
-    fn test_bitfield_layouts() {
-        // RecordHeader
-        let mut rec = RecordHeader::new();
-        rec.set_record_size(12).set_record_type(RecordType::Event);
-        expect_eq!(rec.record_type(), RecordType::Event);
-        expect_eq!(rec.record_size(), 12);
-        let rec_raw = rec.bits();
-        expect_eq!(rec_raw & 0xf, 4);
-        expect_eq!((rec_raw >> 4) & 0xfff, 12);
-
-        // LargeRecordHeader
-        let mut lrec = LargeRecordHeader::default();
-        lrec.set_record_size(0x1000).set_large_type(2);
-        expect_eq!(lrec.record_type(), RecordType::LargeBlob);
-        expect_eq!(lrec.record_size(), 0x1000);
-        expect_eq!(lrec.large_type(), 2);
-        let lrec_raw = lrec.bits();
-        expect_eq!(lrec_raw & 0xf, 15);
-        expect_eq!((lrec_raw >> 4) & 0xffffffff, 0x1000);
-        expect_eq!((lrec_raw >> 36) & 0xf, 2);
-
-        // StringRefHeader
-        let mut interned = StringRefHeader::new();
-        interned.set_id_or_len(42);
-        expect_eq!(interned.id_or_len(), 42);
-        expect_false!(interned.is_inline());
-        expect_eq!(interned.bits(), 42);
-
-        let mut inline = StringRefHeader::new();
-        inline.set_is_inline(true).set_id_or_len(15);
-        expect_true!(inline.is_inline());
-        expect_eq!(inline.id_or_len(), 15);
-        expect_eq!(inline.bits(), 0x800f);
-
-        // KernelObjectRecordHeader
-        let mut ko = KernelObjectRecordHeader::default();
-        ko.set_record_size(6).set_obj_type(1).set_name_ref(0x8009).set_arg_count(1);
-        expect_eq!(ko.record_type(), RecordType::KernelObject);
-        expect_eq!(ko.record_size(), 6);
-        expect_eq!(ko.obj_type(), 1);
-        expect_eq!(ko.name_ref(), 0x8009);
-        expect_eq!(ko.arg_count(), 1);
-        let ko_raw = ko.bits();
-        expect_eq!(ko_raw & 0xf, 7);
-        expect_eq!((ko_raw >> 4) & 0xfff, 6);
-        expect_eq!((ko_raw >> 16) & 0xff, 1);
-        expect_eq!((ko_raw >> 24) & 0xffff, 0x8009);
-        expect_eq!((ko_raw >> 40) & 0xf, 1);
-
-        // EventRecordHeader
-        let mut ev = EventRecordHeader::default();
-        ev.set_record_size(5)
-            .set_event_type(EventType::Instant)
-            .set_arg_count(1)
-            .set_thread_ref(0)
-            .set_category_ref(10)
-            .set_name_ref(20);
-        expect_eq!(ev.record_type(), RecordType::Event);
-        expect_eq!(ev.record_size(), 5);
-        expect_eq!(ev.event_type(), EventType::Instant);
-        expect_eq!(ev.arg_count(), 1);
-        expect_eq!(ev.thread_ref(), 0);
-        expect_eq!(ev.category_ref(), 10);
-        expect_eq!(ev.name_ref(), 20);
-        let ev_raw = ev.bits();
-        expect_eq!(ev_raw & 0xf, 4);
-        expect_eq!((ev_raw >> 4) & 0xfff, 5);
-        expect_eq!((ev_raw >> 16) & 0xf, 0);
-        expect_eq!((ev_raw >> 20) & 0xf, 1);
-        expect_eq!((ev_raw >> 24) & 0xff, 0);
-        expect_eq!((ev_raw >> 32) & 0xffff, 10);
-        expect_eq!((ev_raw >> 48) & 0xffff, 20);
-
-        // ContextSwitchRecordHeader
-        let mut cs = ContextSwitchRecordHeader::default();
-        cs.set_record_size(6).set_arg_count(2).set_cpu_number(0x1234).set_thread_state(3);
-        expect_eq!(cs.record_type(), RecordType::Scheduler);
-        expect_eq!(cs.record_size(), 6);
-        expect_eq!(cs.arg_count(), 2);
-        expect_eq!(cs.cpu_number(), 0x1234);
-        expect_eq!(cs.thread_state(), 3);
-        expect_eq!(cs.event_type(), SchedulerEventType::ContextSwitch);
-        let cs_raw = cs.bits();
-        expect_eq!(cs_raw & 0xf, 8);
-        expect_eq!((cs_raw >> 4) & 0xfff, 6);
-        expect_eq!((cs_raw >> 16) & 0xf, 2);
-        expect_eq!((cs_raw >> 20) & 0xffff, 0x1234);
-        expect_eq!((cs_raw >> 36) & 0xf, 3);
-        expect_eq!((cs_raw >> 60) & 0xf, 1);
-
-        // ThreadWakeupRecordHeader
-        let mut tw = ThreadWakeupRecordHeader::default();
-        tw.set_record_size(4).set_arg_count(1).set_cpu_number(0x5678);
-        expect_eq!(tw.record_type(), RecordType::Scheduler);
-        expect_eq!(tw.record_size(), 4);
-        expect_eq!(tw.arg_count(), 1);
-        expect_eq!(tw.cpu_number(), 0x5678);
-        expect_eq!(tw.event_type(), SchedulerEventType::ThreadWakeup);
-        let tw_raw = tw.bits();
-        expect_eq!(tw_raw & 0xf, 8);
-        expect_eq!((tw_raw >> 4) & 0xfff, 4);
-        expect_eq!((tw_raw >> 16) & 0xf, 1);
-        expect_eq!((tw_raw >> 20) & 0xffff, 0x5678);
-        expect_eq!((tw_raw >> 60) & 0xf, 2);
-    }
-}
-
-//
-// Zircon C++ kernel-tests FFI tests.
-//
-
-/// Test-only FFI helper to write a single word record from Rust.
-///
-/// # Safety
-///
-/// This must be called with interrupts disabled.
-#[cfg(ktest)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_ktrace_test_interop(
-    ktrace_ptr: *mut ffi::c_void,
-    header: u64,
-    val: u64,
-) -> i32 {
-    if ktrace_ptr.is_null() {
-        return -1;
-    }
-    // SAFETY: ktrace_ptr points to a valid KTrace instance.
-    let ktrace = unsafe { &*ktrace_ptr.cast::<KTrace>() };
-    // SAFETY: The caller guarantees interrupts are disabled.
-    if let Ok(mut res) = unsafe { ktrace.reserve(header) } {
-        let _ = res.write_word(val);
-        let _ = res.commit();
-        0
-    } else {
-        -1
-    }
-}
-
-/// Test-only FFI helper to exercise all ktrace macros from Rust.
-///
-/// # Safety
-///
-/// This must be called with interrupts disabled and KTrace active.
-#[cfg(ktest)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_ktrace_test_macros() {
-    // Exercise each macro. We'll write specific, distinguishable events.
-    instant!("kernel:meta", "rust_instant", crate::ktrace_rs::Context::Thread, "val" => 101u32);
-    duration_begin!(
-        "kernel:meta",
-        "rust_duration",
-        crate::ktrace_rs::Context::Thread,
-        "val" => 102u32
-    );
-    duration_end!(
-        "kernel:meta",
-        "rust_duration",
-        crate::ktrace_rs::Context::Thread,
-        "val" => 103u32
-    );
-    counter!("kernel:meta", "rust_counter", 104u64, "val" => 105u32);
-    flow_begin!("kernel:meta", "rust_flow", 106u64, "val" => 107u32);
-    flow_step!("kernel:meta", "rust_flow", 106u64, "val" => 108u32);
-    flow_end!("kernel:meta", "rust_flow", 106u64, "val" => 109u32);
-    complete!(
-        "kernel:meta",
-        "rust_complete",
-        crate::ktrace_rs::InstantBootTicks(110i64),
-        crate::ktrace_rs::Context::Thread,
-        "val" => 111u32
-    );
-    kernel_object!("kernel:meta", 112u64, 1u32, "rust_kernel_obj", "val" => 113u32);
-    kernel_object_always!(114u64, 2u32, "rust_kernel_obj_always", "val" => 115u32);
-    kernel_object!("kernel:meta", 116u64, 1u32, &b"dynamic_proc"[..], "job" => Koid(117u64));
-
-    let scope = cpu_begin_scope_cond!(true, "kernel:sched", "find_target", "cpu" => 0u32);
-    end_scope!(scope, "last_cpu" => 1u32, "target_cpu" => 2u32);
-
-    counter_timestamp!(
-        "kernel:meta",
-        "rust_counter_ts",
-        crate::ktrace_rs::InstantBootTicks(130i64),
-        131u64,
-        "val" => 132u32
-    );
-    cpu_counter!("kernel:sched", "rust_cpu_counter", 133u64, "val" => 134u32);
-    cpu_counter_timestamp!(
-        "kernel:sched",
-        "rust_cpu_counter_ts",
-        crate::ktrace_rs::InstantBootTicks(135i64),
-        136u64,
-        "val" => 137u32
-    );
-    cpu_flow_begin!("kernel:sched", "rust_cpu_flow", 138u64, "val" => 139u32);
-    cpu_flow_step!("kernel:sched", "rust_cpu_flow", 138u64, "val" => 140u32);
-    cpu_flow_end!("kernel:sched", "rust_cpu_flow", 138u64, "val" => 141u32);
-    {
-        let _cpu_scope = cpu_begin_scope!("kernel:sched", "rust_cpu_scope", "val" => 142u32);
-    }
-
-    context_switch!(
-        "kernel:sched",
-        2u16,
-        3u32,
-        120u64,
-        121u64,
-        "outgoing_weight" => 122u32,
-        "incoming_weight" => 123u32
-    );
-    thread_wakeup!("kernel:sched", 5u16, 124u64, "weight" => 125u32);
-}
+// Finish initialization before starting userspace (i.e. before debug syscalls can occur).
+init::lk_init_hook!(ktrace, ktrace_init_hook, init::LkInitLevel(init::LK_INIT_LEVEL_USER.0 - 1));

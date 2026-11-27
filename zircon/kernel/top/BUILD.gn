@@ -54,6 +54,7 @@ group("main") {
     "//zircon/kernel/lib/heap",
     "//zircon/kernel/lib/io",
     "//zircon/kernel/lib/jtrace",
+    "//zircon/kernel/lib/ktrace:ktrace-rs",
     "//zircon/kernel/lib/lockdep:lockdep-rs",
     "//zircon/kernel/lib/lockup_detector",
     "//zircon/kernel/lib/thread_sampler",

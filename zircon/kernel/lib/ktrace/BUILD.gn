@@ -6,39 +6,40 @@
 
 import("//zircon/kernel/kernel_rust_mod.gni")
 
-source_set("ktrace") {
-  public_deps = [ "//src/performance/lib/fxt:headers" ]
-
-  sources = [
-    "ktrace.cc",
-    "ktrace_ffi.cc",
-  ]
-  deps = [
-    ":ktrace-rs",
-    "//zircon/kernel/hypervisor:headers",
-    "//zircon/kernel/lib/boot-options",
-    "//zircon/kernel/lib/init",
-    "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/lib/percpu_writer",
-    "//zircon/kernel/object:headers",
-    "//zircon/system/ulib/zircon-internal",
-  ]
+group("ktrace") {
+  public_deps = [ ":ktrace-rs" ]
 }
 
 kernel_rust_mod("ktrace-rs") {
-  output_name = "ktrace_rs"
-  source_root = "src/mod.rs"
-  sources = [ "src/mod.rs" ]
+  sources = [
+    "src/mod.rs",
+    "src/tests.rs",
+  ]
   deps = [
     "macro:ktrace-macro",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/kalloc",
+    "//src/lib/kprint",
     "//src/lib/kstring",
+    "//src/lib/ksync",
+    "//src/lib/lazy_init:lazy_init_rs",
+    "//src/lib/lockdep/rust:lockdep",
+    "//src/lib/zr",
     "//src/performance/lib/fxt/rust:fxt-layout",
-    "//zircon/kernel/lib/spsc_buffer:spsc-buffer-rs",
+    "//third_party/rust_crates:pin-init",
+    "//zircon/kernel/lib/boot-options:boot-options-rs",
+    "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/init:init_rust",
+    "//zircon/kernel/lib/percpu_writer:percpu_writer-rs",
+    "//zircon/kernel/lib/user_copy:user-copy-rs",
+    "//zircon/system/ulib/zircon-internal/rust:zircon-internal",
   ]
-  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+  test_deps = [
+    "//third_party/rust_crates:zerocopy",
+    "//zircon/kernel/lib/page:page-rs",
+    "//zircon/kernel/lib/unittest:unittest-rs",
+  ]
 }
 
 group("tests") {
@@ -47,7 +48,6 @@ group("tests") {
 
 group("kernel-tests") {
   testonly = true
-  deps = [ "tests" ]
 }
 
 group("phys-tests") {

@@ -4436,10 +4436,12 @@ pub unsafe fn thread_id_to_thread_slow<'a>(
 ///
 /// # Safety
 ///
-/// [`init_early`] must have completed.
+/// The caller must ensure that [`init_early`] (`thread_lists_init`) has completed before calling
+/// this function.
 pub unsafe fn ktrace_report_live_threads() {
     ksync::lock!(let guard = Thread::get_list_lock().lock_policy::<IrqSavePolicy>());
-    // SAFETY: Caller guarantees `init_early()` (`thread_lists_init()`) has completed.
+    // SAFETY: Discharged by the caller's `# Safety` precondition guaranteeing `init_early()`
+    // (`thread_lists_init()`) has completed.
     for t in unsafe { thread_list_ref(guard.token()) }.forward_iter() {
         t.assert_canary();
         let ut = t.user_thread();
@@ -8739,7 +8741,9 @@ pub unsafe fn soft_fault(va: usize, flags: u32) -> Result<(), Status> {
 ///   a user thread or a kernel thread with an attached initialized, non-unified `Type::User`
 ///   `VmAspace` (calling this on a pure kernel thread with no `aspace` for a non-kernel address is
 ///   undefined behavior).
-/// * May block on page requests and must be called without locks held.
+/// * Interrupts must be enabled and blocking must be permitted; may block on page requests and
+///   must not be called with locks held other than an untracked outer mutex disjoint from VM fault
+///   and page-request locks.
 #[inline]
 pub unsafe fn soft_fault_in_range(va: usize, flags: u32, len: usize) -> Result<(), Status> {
     // SAFETY: Upheld by the caller.
