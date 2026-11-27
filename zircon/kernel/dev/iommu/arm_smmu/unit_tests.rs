@@ -2454,6 +2454,56 @@ mod dpc_worker_test {
     }
 }
 
+/// Tests `IrqDef::valid`, `IrqDef::trigger_mode`, and `IrqDef::polarity`.
+pub fn test_irq_def() -> bool {
+    use zbi::{ArmSmmuIrqFlags, DcfgArmSmmuIrq};
+
+    use super::common::irq::IrqDef;
+    use super::common::{InterruptPolarity, InterruptTriggerMode};
+
+    // Valid single-flag cases (using SPI vector numbers >= 32).
+    let rising = IrqDef::from_zbi(DcfgArmSmmuIrq { num: 32, flags: ArmSmmuIrqFlags::RISING_EDGE });
+    check!(rising.valid());
+    check_eq!(rising.trigger_mode(), InterruptTriggerMode::Edge);
+    check_eq!(rising.polarity(), InterruptPolarity::High);
+
+    let falling =
+        IrqDef::from_zbi(DcfgArmSmmuIrq { num: 33, flags: ArmSmmuIrqFlags::FALLING_EDGE });
+    check!(falling.valid());
+    check_eq!(falling.trigger_mode(), InterruptTriggerMode::Edge);
+    check_eq!(falling.polarity(), InterruptPolarity::Low);
+
+    let active_high =
+        IrqDef::from_zbi(DcfgArmSmmuIrq { num: 34, flags: ArmSmmuIrqFlags::ACTIVE_HIGH });
+    check!(active_high.valid());
+    check_eq!(active_high.trigger_mode(), InterruptTriggerMode::Level);
+    check_eq!(active_high.polarity(), InterruptPolarity::High);
+
+    let active_low =
+        IrqDef::from_zbi(DcfgArmSmmuIrq { num: 35, flags: ArmSmmuIrqFlags::ACTIVE_LOW });
+    check!(active_low.valid());
+    check_eq!(active_low.trigger_mode(), InterruptTriggerMode::Level);
+    check_eq!(active_low.polarity(), InterruptPolarity::Low);
+
+    // Invalid flag combinations: empty, multiple trigger/polarity bits.
+    let empty = IrqDef::from_zbi(DcfgArmSmmuIrq { num: 36, flags: ArmSmmuIrqFlags::empty() });
+    check!(!empty.valid());
+
+    let both_edges = IrqDef::from_zbi(DcfgArmSmmuIrq {
+        num: 37,
+        flags: ArmSmmuIrqFlags::RISING_EDGE.union(ArmSmmuIrqFlags::FALLING_EDGE),
+    });
+    check!(!both_edges.valid());
+
+    let edge_and_level = IrqDef::from_zbi(DcfgArmSmmuIrq {
+        num: 38,
+        flags: ArmSmmuIrqFlags::RISING_EDGE.union(ArmSmmuIrqFlags::ACTIVE_HIGH),
+    });
+    check!(!edge_and_level.valid());
+
+    true
+}
+
 /// In-kernel `k ut arm_smmu` test suite wrapping the version-neutral unit tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "arm_smmu")]
@@ -2588,5 +2638,11 @@ mod ktest_suite {
     #[test]
     fn smmu_worker_dpc() {
         unittest::assert_true!(super::dpc_worker_test::test_smmu_worker_dpc());
+    }
+
+    /// Tests `IrqDef::valid`, `IrqDef::trigger_mode`, and `IrqDef::polarity`.
+    #[test]
+    fn irq_def() {
+        unittest::assert_true!(super::test_irq_def());
     }
 }

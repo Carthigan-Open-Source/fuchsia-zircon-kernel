@@ -24,7 +24,7 @@ use pin_init::{pin_data, pinned_drop};
 use zx_status::Status;
 
 use crate::arm_smmu::common::env::SmmuWorker;
-use crate::arm_smmu::common::irq::{IrqDef, ZbiDcfgArmSmmuIrq, configure_failure_hint};
+use crate::arm_smmu::common::irq::{IrqDef, configure_failure_hint};
 use crate::arm_smmu::common::utils::{Bitmask128, BtiMode};
 use crate::arm_smmu::common::{
     ArmSmmuMode, EscapedName, SmmuEnv, SmmuRawMutex, SmmuRawSpinLock, ZX_RSRC_KIND_MMIO,
@@ -64,10 +64,10 @@ pub struct ZbiDcfgArmSmmuV3Driver {
     /// Base physical address of the SMMU's register frame (register Page 0).
     pub mmio_phys: u64,
     /// The event queue interrupt.
-    pub eventq_irq: ZbiDcfgArmSmmuIrq,
+    pub eventq_irq: zbi::DcfgArmSmmuIrq,
     /// The global error interrupt. Ignored if `flags` has
     /// [`ZBI_ARM_SMMU_V3_FLAGS_COMBINED_IRQ`] set.
-    pub gerror_irq: ZbiDcfgArmSmmuIrq,
+    pub gerror_irq: zbi::DcfgArmSmmuIrq,
     /// `ZBI_ARM_SMMU_V3_FLAGS_*`.
     pub flags: u32,
     /// Number of valid entries in `handoff_stream_ids`.
@@ -79,7 +79,7 @@ pub struct ZbiDcfgArmSmmuV3Driver {
 
 impl Default for ZbiDcfgArmSmmuV3Driver {
     fn default() -> Self {
-        let zero_irq = ZbiDcfgArmSmmuIrq { num: 0, flags: zbi::ArmSmmuIrqFlags::empty() };
+        let zero_irq = zbi::DcfgArmSmmuIrq { num: 0, flags: zbi::ArmSmmuIrqFlags::empty() };
         Self {
             mmio_phys: 0,
             eventq_irq: zero_irq,

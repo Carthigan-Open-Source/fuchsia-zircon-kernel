@@ -4,36 +4,31 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! ZBI interrupt descriptors and the parsed [`IrqDef`] shared by the SMMUv2 and SMMUv3 drivers.
+//! Parsed [`IrqDef`] shared by the SMMUv2 and SMMUv3 drivers.
+
+use zbi::{ArmSmmuIrqFlags, DcfgArmSmmuIrq};
 
 use zx_status::Status;
 
 use crate::arm_smmu::common::{InterruptPolarity, InterruptTriggerMode};
 
-/// ZBI ARM SMMU IRQ flag indicating rising-edge trigger (`ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE`).
-pub const ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE: u32 = zbi::ArmSmmuIrqFlags::RISING_EDGE.bits();
-
-/// ZBI ARM SMMU IRQ flag indicating falling-edge trigger (`ZBI_ARM_SMMU_IRQ_FLAGS_FALLING_EDGE`).
-pub const ZBI_ARM_SMMU_IRQ_FLAGS_FALLING_EDGE: u32 = zbi::ArmSmmuIrqFlags::FALLING_EDGE.bits();
-
-/// ZBI ARM SMMU IRQ flag indicating active-high level polarity
-/// (`ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH`).
-pub const ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH: u32 = zbi::ArmSmmuIrqFlags::ACTIVE_HIGH.bits();
-
-/// ZBI ARM SMMU IRQ flag indicating active-low level polarity
-/// (`ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW`).
-pub const ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW: u32 = zbi::ArmSmmuIrqFlags::ACTIVE_LOW.bits();
-
-/// ZBI IRQ descriptor for an ARM SMMU interrupt line.
-pub type ZbiDcfgArmSmmuIrq = zbi::DcfgArmSmmuIrq;
+// Keep the layout of the configuration struct shared with C++ in sync.
+zr::static_assert!(core::mem::size_of::<DcfgArmSmmuIrq>() == 8);
+zr::static_assert!(core::mem::align_of::<DcfgArmSmmuIrq>() == 4);
 
 /// Parsed IRQ definition for an SMMU interrupt line.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IrqDef {
     /// Interrupt vector number.
     pub num: u32,
-    /// Interrupt flags (`ZBI_ARM_SMMU_IRQ_FLAGS_*`).
-    pub flags: u32,
+    /// Interrupt flags.
+    pub flags: ArmSmmuIrqFlags,
+}
+
+impl Default for IrqDef {
+    fn default() -> Self {
+        Self { num: 0, flags: ArmSmmuIrqFlags::empty() }
+    }
 }
 
 /// Returns the suffix for a log line when `configure_interrupt` fails.
@@ -59,27 +54,28 @@ pub fn configure_failure_hint(status: Status) -> &'static str {
 }
 
 impl IrqDef {
-    /// Constructs an [`IrqDef`] from a [`ZbiDcfgArmSmmuIrq`].
+    /// Trigger-mode and polarity bits recognized by [`Self::valid`].
+    const TRIGGER_BITS: ArmSmmuIrqFlags = ArmSmmuIrqFlags::RISING_EDGE
+        .union(ArmSmmuIrqFlags::FALLING_EDGE)
+        .union(ArmSmmuIrqFlags::ACTIVE_HIGH)
+        .union(ArmSmmuIrqFlags::ACTIVE_LOW);
+
+    /// Constructs an [`IrqDef`] from a [`DcfgArmSmmuIrq`].
     #[inline]
-    pub const fn from_zbi(irq: ZbiDcfgArmSmmuIrq) -> Self {
-        Self { num: irq.num, flags: irq.flags.bits() }
+    pub const fn from_zbi(irq: DcfgArmSmmuIrq) -> Self {
+        Self { num: irq.num, flags: irq.flags }
     }
 
     /// Returns `true` if exactly one valid trigger/polarity bit is set in `self.flags`.
     #[inline]
     pub const fn valid(&self) -> bool {
-        const VALID_BITS: u32 = ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE
-            | ZBI_ARM_SMMU_IRQ_FLAGS_FALLING_EDGE
-            | ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH
-            | ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW;
-        (self.flags & VALID_BITS).count_ones() == 1
+        self.flags.intersection(Self::TRIGGER_BITS).bits().count_ones() == 1
     }
 
     /// Returns the [`InterruptTriggerMode`] for this IRQ.
     #[inline]
     pub const fn trigger_mode(&self) -> InterruptTriggerMode {
-        if (self.flags & (ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE | ZBI_ARM_SMMU_IRQ_FLAGS_FALLING_EDGE))
-            != 0
+        if self.flags.intersects(ArmSmmuIrqFlags::RISING_EDGE.union(ArmSmmuIrqFlags::FALLING_EDGE))
         {
             InterruptTriggerMode::Edge
         } else {
@@ -91,9 +87,7 @@ impl IrqDef {
     /// rising-edge or active-high, and [`InterruptPolarity::Low`] otherwise.
     #[inline]
     pub const fn polarity(&self) -> InterruptPolarity {
-        if (self.flags & (ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE | ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH))
-            != 0
-        {
+        if self.flags.intersects(ArmSmmuIrqFlags::RISING_EDGE.union(ArmSmmuIrqFlags::ACTIVE_HIGH)) {
             InterruptPolarity::High
         } else {
             InterruptPolarity::Low

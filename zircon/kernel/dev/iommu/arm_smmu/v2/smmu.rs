@@ -23,15 +23,11 @@ use ksync::{KCell, KMutex, LockToken};
 #[cfg(is_kernel)]
 use pin_init::PinInit;
 use pin_init::{pin_data, pinned_drop};
+use zbi::{DcfgArmSmmuIrq, DcfgArmSmmuV2Driver};
 use zx_status::Status;
 
 use crate::arm_smmu::common::env::{SmmuWaitEvent, SmmuWorker};
-#[allow(unused_imports)]
-pub(crate) use crate::arm_smmu::common::irq::{
-    IrqDef, ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH, ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW,
-    ZBI_ARM_SMMU_IRQ_FLAGS_FALLING_EDGE, ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE, ZbiDcfgArmSmmuIrq,
-    configure_failure_hint,
-};
+use crate::arm_smmu::common::irq::{IrqDef, configure_failure_hint};
 use crate::arm_smmu::common::utils::poll_until;
 use crate::arm_smmu::common::{
     ArmSmmuMode, DRIVER_OOPS_BANNER, EscapedName, SmmuEnv, SmmuRawMutex, SmmuRawSpinLock,
@@ -56,14 +52,9 @@ use crate::arm_smmu::v2::utils::{
     Bitmask128, BtiMode, SmmuParams, SmrValue, arm_cbar_type_to_string, arm_s2cr_type_to_string,
 };
 
-/// Maximum number of IRQ descriptors in [`ZbiDcfgArmSmmuV2Driver::irqs`].
-pub const ZBI_ARM_SMMU_MAX_IRQS: usize = zbi::KERNEL_DRIVER_SMMU_MAX_IRQS as usize;
-
-/// Maximum number of handoff SMR entries in [`ZbiDcfgArmSmmuV2Driver::handoff_smrs`].
-pub const ZBI_ARM_SMMU_MAX_HANDOFF_SMRS: usize = zbi::KERNEL_DRIVER_SMMU_MAX_HANDOFF_SMRS as usize;
-
-/// ZBI driver configuration payload for an ARM SMMUv2 instance.
-pub type ZbiDcfgArmSmmuV2Driver = zbi::DcfgArmSmmuV2Driver;
+// Keep the layout of the configuration struct shared with C++ in sync.
+zr::static_assert!(core::mem::size_of::<DcfgArmSmmuV2Driver>() == 1120);
+zr::static_assert!(core::mem::align_of::<DcfgArmSmmuV2Driver>() == 8);
 
 /// IOMMU descriptor for fetching an ARM SMMUv2 instance via `zx_iommu_create`.
 #[repr(C)]
@@ -890,7 +881,7 @@ impl SmmuV2 {
     }
 
     /// Creates, initializes, and registers a new `SmmuV2` instance from a ZBI driver config.
-    pub fn create(config: &ZbiDcfgArmSmmuV2Driver) -> Result<RefPtr<Self>, Status> {
+    pub fn create(config: &DcfgArmSmmuV2Driver) -> Result<RefPtr<Self>, Status> {
         // It is an error to attempt to create an SMMU instance with registers which
         // have already been used.
         ksync::lock!(let mut instance_guard = SmmuV2InstanceLock::lock());
@@ -1340,7 +1331,7 @@ impl SmmuV2 {
         Ok(bti)
     }
 
-    fn init(&self, config: &ZbiDcfgArmSmmuV2Driver) -> Result<(), Status> {
+    fn init(&self, config: &DcfgArmSmmuV2Driver) -> Result<(), Status> {
         ksync::lock!(let mut guard = self.lock_lock());
 
         // First, find our register bank in the peripheral map and stash our virtual
@@ -1878,7 +1869,7 @@ impl SmmuV2 {
         Ok(())
     }
 
-    fn allocate_global_irqs(&self, src: &[ZbiDcfgArmSmmuIrq]) -> Result<(), Status> {
+    fn allocate_global_irqs(&self, src: &[DcfgArmSmmuIrq]) -> Result<(), Status> {
         if src.is_empty() {
             return Ok(());
         }
@@ -1923,7 +1914,7 @@ impl SmmuV2 {
         Ok(())
     }
 
-    fn allocate_context_irqs(&self, src: &[ZbiDcfgArmSmmuIrq], num_cbs: u32) -> Result<(), Status> {
+    fn allocate_context_irqs(&self, src: &[DcfgArmSmmuIrq], num_cbs: u32) -> Result<(), Status> {
         if src.is_empty() {
             debug_assert_eq!(num_cbs, 0);
             return Ok(());
@@ -1999,7 +1990,7 @@ impl SmmuV2 {
                     INFO,
                     "{} : Invalid IRQ flags ({:#04x}) for {} IRQ num {:#04x}\n",
                     self.name(),
-                    def.flags,
+                    def.flags.bits(),
                     V::KIND,
                     def.num
                 );
@@ -2015,7 +2006,7 @@ impl SmmuV2 {
                     self.name(),
                     V::KIND,
                     def.num,
-                    def.flags,
+                    def.flags.bits(),
                     status.into_raw(),
                     configure_failure_hint(status)
                 );
@@ -2029,7 +2020,7 @@ impl SmmuV2 {
                     self.name(),
                     V::KIND,
                     def.num,
-                    def.flags,
+                    def.flags.bits(),
                     status.into_raw()
                 );
                 return Err(status);
@@ -2055,7 +2046,7 @@ impl SmmuV2 {
                     self.name(),
                     V::KIND,
                     def.num,
-                    def.flags,
+                    def.flags.bits(),
                     status.into_raw()
                 );
                 return Err(status);
@@ -2092,7 +2083,7 @@ impl SmmuV2 {
                         self.name(),
                         V::KIND,
                         def.num,
-                        def.flags,
+                        def.flags.bits(),
                         err.into_raw()
                     );
                 }

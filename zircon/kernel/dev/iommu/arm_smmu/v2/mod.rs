@@ -26,7 +26,7 @@ pub(crate) mod utils;
 pub(crate) use crate::arm_smmu::common::utils::{Bitmask128, BtiMode, bti_mode_to_string};
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) use context_bank::ContextBank;
-pub(crate) use smmu::{SmmuV2, ZbiDcfgArmSmmuV2Driver};
+pub(crate) use smmu::SmmuV2;
 pub(crate) use smmu_bti::SmmuV2Bti;
 pub(crate) use smmu_pmt::SmmuV2Pmt;
 #[cfg(any(ktest, not(is_kernel)))]
