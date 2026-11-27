@@ -126,8 +126,8 @@ pub unsafe fn riscv_generic_timer_init_early(config: &DcfgRiscvGenericTimerDrive
     // SAFETY: the caller upholds the one-time, boot-CPU contract above.
     unsafe {
         timer_set_ticks_to_time_ratio(ticks_to_time);
-        timer_set_initial_ticks(initial_ticks);
     }
+    timer_set_initial_ticks(initial_ticks);
     // Only now is the timer initialized: the ratio and initial ticks are set,
     // so raw ticks may be reported instead of zero.
     TIMER_INITIALIZED.store(true, core::sync::atomic::Ordering::Release);

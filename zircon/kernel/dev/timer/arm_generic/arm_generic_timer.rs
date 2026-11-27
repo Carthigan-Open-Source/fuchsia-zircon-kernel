@@ -18,8 +18,10 @@ use crate::pdev_interrupt::{
     unmask_interrupt,
 };
 use crate::platform_rs::timer::{
-    timer_get_mono_ticks_offset, timer_set_initial_ticks, timer_set_ticks_to_time_ratio,
-    timer_tick, zx_sec,
+    GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS, GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES,
+    GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_LOADS, GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES,
+    GET_TICKS_SYNC_FLAG_NONE, timer_get_mono_ticks_offset, timer_set_initial_ticks,
+    timer_set_ticks_to_time_ratio, timer_tick, zx_sec,
 };
 use affine::Ratio;
 use boot_options::BootOptions;
@@ -334,13 +336,6 @@ extern "C" fn platform_tick(_cookie: *mut c_void) {
     }
 }
 
-// GetTicksSyncFlag bit constants matching C++ `GetTicksSyncFlag` in `<platform/timer.h>`.
-const GET_TICKS_SYNC_FLAG_NONE: u8 = 0b0000;
-const GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS: u8 = 0b0001;
-const GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES: u8 = 0b0010;
-const GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_LOADS: u8 = 0b0100;
-const GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES: u8 = 0b1000;
-
 /// Reads a platform-specific ticks counter.
 ///
 /// This function is required to return zero if it is invoked before the timer hardware is
@@ -474,29 +469,6 @@ pub fn platform_current_raw_ticks_synchronized<const FLAGS: u8>() -> zx_ticks_t 
     }
 
     ret
-}
-
-// Explicit instantiation of all of the forms of synchronized tick access.
-macro_rules! define_raw_ticks_exports {
-    ($( $name:ident => $flags:expr ),* $(,)?) => {
-        $(
-            /// FFI entry point for synchronized raw tick reads.
-            // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options
-            // can control atomic coverage counter updates.
-            #[coverage(off)]
-            #[unsafe(no_mangle)]
-            pub extern "C" fn $name() -> zx_ticks_t {
-                platform_current_raw_ticks_synchronized::<$flags>()
-            }
-        )*
-    };
-}
-
-define_raw_ticks_exports! {
-    rust_platform_current_raw_ticks_synchronized_0 => 0,
-    rust_platform_current_raw_ticks_synchronized_3 => 3,
-    rust_platform_current_raw_ticks_synchronized_5 => 5,
-    rust_platform_current_raw_ticks_synchronized_10 => 10,
 }
 
 /// Convert a sample taken early on to a proper zx_ticks_t, if possible.
@@ -761,10 +733,7 @@ pub unsafe fn arm_generic_timer_init(config: &DcfgArmGenericTimerDriver) {
     // We cannot actually reset the value on the ticks timer, so instead we use
     // the time of clock selection (now) to define the zero point on our ticks
     // timeline moving forward.
-    // SAFETY: The caller upholds the one-time boot-CPU contract of this function.
-    unsafe {
-        timer_set_initial_ticks(READ_ARM_COUNTER.load(Ordering::Relaxed)());
-    }
+    timer_set_initial_ticks(READ_ARM_COUNTER.load(Ordering::Relaxed)());
     libarch::arm64::thread_memory_barrier();
 
     let timer_cntfrq = if config.freq_override == 0 {

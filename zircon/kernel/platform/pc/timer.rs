@@ -39,7 +39,7 @@ use core::arch::asm;
 use core::arch::x86_64::{__rdtscp, _rdtsc};
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering, compiler_fence};
 use debug::ltracef;
 use fixed_point::{Fp3264, fp_32_64_div_32_32};
 use kprint::kprint;
@@ -182,6 +182,7 @@ fn current_ticks_rdtscp() -> zx_ticks_t {
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
+#[cold]
 fn current_ticks_hpet() -> zx_ticks_t {
     hpet_get_value() as zx_ticks_t
 }
@@ -222,6 +223,11 @@ pub fn platform_current_raw_ticks_synchronized<const FLAGS: u8>() -> zx_ticks_t 
         // either execute `LFENCE ; RDTSC` or just `RDTSCP`.
         let ret: zx_ticks_t =
             if (FLAGS & GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS) != GET_TICKS_SYNC_FLAG_NONE {
+                if (FLAGS & GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES) == GET_TICKS_SYNC_FLAG_NONE {
+                    // Prevent the compiler from reordering previous loads across `RDTSCP` when
+                    // this function is inlined, without emitting extra instructions.
+                    compiler_fence(Ordering::SeqCst);
+                }
                 current_ticks_rdtscp()
             } else {
                 current_ticks_rdtsc()
@@ -248,20 +254,42 @@ pub fn platform_current_raw_ticks_synchronized<const FLAGS: u8>() -> zx_ticks_t 
         core::hint::cold_path();
         match wall_clock {
             ClockSource::Unselected => 0,
-            ClockSource::Pit => {
-                // In theory, we should not need anything special to synchronize the
-                // PIT. Right now, the PIT is just a global counter incremented by an
-                // IRQ handler when the interrupt timer fires once per msec, and Intel's
-                // memory model is strongly ordered, implying that no special
-                // synchronization should be required.
-                current_ticks_pit()
-            }
-            ClockSource::Hpet => {
-                // TODO(johngro): Research and apply any barriers required to
-                // synchronize observations of the HPET with the instruction pipeline.
-                // Right now, we almost never use the HPET as our reference, which
-                // somewhat lowers the priority of this issue.
-                current_ticks_hpet()
+            ClockSource::Pit | ClockSource::Hpet => {
+                // On x86-TSO, hardware prevents Load-Load and Load-Store reordering, so reading
+                // the PIT counter or HPET register does not need extra hardware barriers for
+                // load ordering. However, `device_memory_barrier` is still required against
+                // Store-Load reordering (e.g., `MONO_TICKS_MODIFIER = ZX_TIME_INFINITE_PAST` in
+                // `timer_pause_monotonic`) and compiler DSE/reordering, and `compiler_fence` is
+                // required against compiler reordering and load coalescing once inlined.
+                if (FLAGS & GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES) != GET_TICKS_SYNC_FLAG_NONE {
+                    device_memory_barrier();
+                } else if (FLAGS & GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS)
+                    != GET_TICKS_SYNC_FLAG_NONE
+                {
+                    compiler_fence(Ordering::SeqCst);
+                }
+
+                let ret = if wall_clock == ClockSource::Pit {
+                    // Right now, the PIT is just a global counter incremented by an IRQ handler
+                    // when the interrupt timer fires once per msec.
+                    current_ticks_pit()
+                } else {
+                    // TODO(johngro): Research and apply any barriers required to
+                    // synchronize observations of the HPET with the instruction pipeline.
+                    // Right now, we almost never use the HPET as our reference, which
+                    // somewhat lowers the priority of this issue.
+                    current_ticks_hpet()
+                };
+
+                if (FLAGS
+                    & (GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_LOADS
+                        | GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES))
+                    != GET_TICKS_SYNC_FLAG_NONE
+                {
+                    compiler_fence(Ordering::SeqCst);
+                }
+
+                ret
             }
             ClockSource::Tsc => unimplemented!(),
         }
@@ -273,36 +301,8 @@ pub fn platform_current_raw_ticks_synchronized<const FLAGS: u8>() -> zx_ticks_t 
 // atomic coverage counter updates.
 #[coverage(off)]
 #[inline]
-pub fn platform_current_raw_ticks() -> zx_ticks_t {
+fn platform_current_raw_ticks() -> zx_ticks_t {
     platform_current_raw_ticks_synchronized::<{ GET_TICKS_SYNC_FLAG_NONE }>()
-}
-
-/// Explicit instantiation of all of the forms of synchronized tick access.
-macro_rules! expand_platform_current_raw_ticks_synchronized {
-    ($($name:ident = $flags:expr;)*) => {$(
-        #[doc = concat!(
-            "FFI entry point for `platform_current_raw_ticks_synchronized` with flags ",
-            stringify!($flags),
-            "."
-        )]
-        // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
-        // control atomic coverage counter updates.
-        #[coverage(off)]
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $name() -> zx_ticks_t {
-            platform_current_raw_ticks_synchronized::<{ $flags }>()
-        }
-    )*};
-}
-
-expand_platform_current_raw_ticks_synchronized! {
-    rust_platform_current_raw_ticks_synchronized_0 = GET_TICKS_SYNC_FLAG_NONE;
-    rust_platform_current_raw_ticks_synchronized_3 =
-        GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS | GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES;
-    rust_platform_current_raw_ticks_synchronized_5 =
-        GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS | GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_LOADS;
-    rust_platform_current_raw_ticks_synchronized_10 =
-        GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES | GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES;
 }
 
 /// Converts a raw TSC duration in ticks to nanoseconds.
@@ -806,8 +806,8 @@ fn pc_init_timer(_level: init::LkInitLevel) {
         // SAFETY: Single-threaded boot initialization on the boot CPU before secondary CPUs start.
         unsafe {
             timer_set_ticks_to_time_ratio(RDTSC_TICKS_TO_CLOCK_MONOTONIC);
-            timer_set_initial_ticks(current_ticks_rdtsc() as u64);
         }
+        timer_set_initial_ticks(current_ticks_rdtsc() as u64);
 
         // A note about this wrapping negation.  There is a technical risk of
         // signed overflow if -mono_ticks_offset is a value too large to fit
@@ -845,8 +845,8 @@ fn pc_init_timer(_level: init::LkInitLevel) {
             // SAFETY: Single-threaded boot initialization on the boot CPU.
             unsafe {
                 timer_set_ticks_to_time_ratio(HPET_TICKS_TO_CLOCK_MONOTONIC);
-                timer_set_initial_ticks(0);
             }
+            timer_set_initial_ticks(0);
 
             // Explicitly set the value of the HPET to zero, then make sure it is
             // started.  Take a correspondence pair between HPET and TSC by observing
@@ -906,10 +906,7 @@ fn pc_init_timer(_level: init::LkInitLevel) {
             // See the HPET code above.  Observe the value of TSC as we figure out the
             // PIT offset so that we can define a function which maps EarlyTicks to
             // ticks.
-            // SAFETY: Single-threaded boot initialization on the boot CPU.
-            unsafe {
-                timer_set_initial_ticks(current_ticks_pit() as u64);
-            }
+            timer_set_initial_ticks(current_ticks_pit() as u64);
             let tsc_reference: zx_ticks_t = current_ticks_rdtsc();
 
             // SAFETY: `RDTSC_TICKS_TO_CLOCK_MONOTONIC` is initialized during single-threaded boot.

@@ -4,50 +4,48 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! The `<platform/timer.h>` entry points for the generic RISC-V 64 platform,
-//! backed by the SBI timer in `arch_rs::riscv64::timer`.  Raw ticks read as
-//! zero until that timer has been initialized.
+//! The platform timer entry points for the generic RISC-V 64 platform, backed
+//! by the SBI timer in `arch_rs::riscv64::timer`. Raw ticks read as zero until
+//! that timer has been initialized.
 
 use crate::arch_rs::riscv64::feature;
 use crate::arch_rs::riscv64::timer::{
     riscv_sbi_current_ticks, riscv_sbi_set_oneshot_timer, riscv_sbi_timer_shutdown,
     riscv_sbi_timer_stop, timer_is_initialized,
 };
-use crate::platform_rs::timer::timer_get_mono_ticks_offset;
+use crate::platform_rs::timer::{
+    GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS, GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES,
+    GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_LOADS, GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES,
+    GET_TICKS_SYNC_FLAG_NONE, timer_get_mono_ticks_offset,
+};
 use core::arch::asm;
 use zx_status::Status;
 use zx_types::{zx_instant_mono_ticks_t, zx_ticks_t};
-
-// The `GetTicksSyncFlag` bits of <platform/timer.h>: which of the surrounding
-// memory accesses a raw ticks observation must be ordered against.
-const GET_TICKS_SYNC_FLAG_NONE: u8 = 0;
-const GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS: u8 = 1 << 0;
-const GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES: u8 = 1 << 1;
-const GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_LOADS: u8 = 1 << 2;
-const GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES: u8 = 1 << 3;
 
 /// Reads the raw platform ticks, ordered against the surrounding memory
 /// accesses as the `GET_TICKS_SYNC_FLAG_*` bits in `FLAGS` demand.
 ///
 /// This function is required to return zero if it is invoked before the timer
-/// hardware is initialized (see <platform/timer.h>).
+/// hardware is initialized (see
+/// [`crate::platform_rs::timer::platform_current_raw_ticks_synchronized`]).
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
 #[inline(always)]
-fn platform_current_raw_ticks_synchronized<const FLAGS: u8>() -> zx_ticks_t {
+pub fn platform_current_raw_ticks_synchronized<const FLAGS: u8>() -> zx_ticks_t {
     if !timer_is_initialized() {
+        core::hint::cold_path();
         return 0;
     }
 
-    // If the caller requested that the read of the current raw ticks be synchronized with respect to
-    // previous loads and/or stores, ensure that we emit a fence instruction guaranteeing this as
-    // described in section 6.1.1 ("CSR Access Ordering") in "The RISC-V Instruction Set Manual,
+    // If the caller requested that the read of the current raw ticks be synchronized with respect
+    // to previous loads and/or stores, ensure that we emit a fence instruction guaranteeing this
+    // as described in section 6.1.1 ("CSR Access Ordering") in "The RISC-V Instruction Set Manual,
     // Volume I, Unprivileged Architecture" Version 20250508. The specification provides more detail
     // on this approach, but in summary:
     // * The timer is read via a CSR, which is modeled as a device input operation in the RISC-V
     //   memory model. As such, the successor set must consist of the "i" operand.
-    // * Depending on the GetTicksSyncFlag, the predecessor set must be "r", "w", or "rw".
+    // * Depending on `FLAGS`, the predecessor set must be "r", "w", or "rw".
     const AFTER_PREVIOUS_LOADS_AND_STORES: u8 =
         GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS | GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES;
     if FLAGS & AFTER_PREVIOUS_LOADS_AND_STORES == AFTER_PREVIOUS_LOADS_AND_STORES {
@@ -69,7 +67,7 @@ fn platform_current_raw_ticks_synchronized<const FLAGS: u8>() -> zx_ticks_t {
     // to subsequent loads and/or stores, then once again ensure that we emit a fence instruction.
     // Once again, timer reads are modeled as a device input operation, so:
     // * The predecessor set must consist of the "i" operand.
-    // * Depending on the GetTicksSyncFlag, the successor set must be "r", "w", or "rw".
+    // * Depending on `FLAGS`, the successor set must be "r", "w", or "rw".
     const BEFORE_SUBSEQUENT_LOADS_AND_STORES: u8 =
         GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_LOADS | GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES;
     if FLAGS & BEFORE_SUBSEQUENT_LOADS_AND_STORES == BEFORE_SUBSEQUENT_LOADS_AND_STORES {
@@ -83,31 +81,6 @@ fn platform_current_raw_ticks_synchronized<const FLAGS: u8>() -> zx_ticks_t {
         unsafe { asm!("fence i, w", options(nostack)) };
     }
     ticks
-}
-
-// One C ABI entry point per form of synchronized tick access referenced by
-// `platform_current_raw_ticks_synchronized<Flags>()` in <platform/timer.h>.
-macro_rules! define_raw_ticks_exports {
-    ($($name:ident = $flags:expr;)*) => {$(
-        #[doc = concat!("`platform_current_raw_ticks_synchronized` for flags ", stringify!($flags), ".")]
-        // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
-        // control atomic coverage counter updates.
-        #[coverage(off)]
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $name() -> zx_ticks_t {
-            platform_current_raw_ticks_synchronized::<{ $flags }>()
-        }
-    )*};
-}
-
-define_raw_ticks_exports! {
-    rust_platform_current_raw_ticks_synchronized_0 = GET_TICKS_SYNC_FLAG_NONE;
-    rust_platform_current_raw_ticks_synchronized_3 =
-        GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS | GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES;
-    rust_platform_current_raw_ticks_synchronized_5 =
-        GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS | GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_LOADS;
-    rust_platform_current_raw_ticks_synchronized_10 =
-        GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES | GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES;
 }
 
 /// Converts an [`libarch::EarlyTicks`] sample (its `time` field, a raw `rdtime`

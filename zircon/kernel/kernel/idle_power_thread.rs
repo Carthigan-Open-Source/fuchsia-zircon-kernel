@@ -556,18 +556,21 @@ impl IdlePowerThread {
     /// suspend and the first CPU to resume. However, each CPU has its own platform timer that it
     /// must update after the monotonic clock is resumed.
     ///
-    /// # Safety
+    /// Operational preconditions:
     ///
-    /// - Interrupts must be disabled (`ints_disabled()`).
-    /// - `current_cpu` must be the calling CPU (`curr_cpu_num()`).
-    /// - The global `TimerLock` spinlock (`Timer::TimerLock::Get()`) must not be held on the
-    ///   calling CPU.
     /// - If `current_cpu == BOOT_CPU_ID` and `current_state.current == State::Suspend`, the
     ///   monotonic clock must not currently be paused and no concurrent `timer_pause_monotonic` or
     ///   `timer_unpause_monotonic` calls may occur.
     /// - If `current_cpu == BOOT_CPU_ID` and `current_state.current == State::Wakeup`, the
     ///   monotonic clock must currently be paused, raw ticks must not have regressed since pause,
     ///   and no concurrent `timer_pause_monotonic` or `timer_unpause_monotonic` calls may occur.
+    ///
+    /// # Safety
+    ///
+    /// - Interrupts must be disabled (`ints_disabled()`).
+    /// - `current_cpu` must be the calling CPU (`curr_cpu_num()`).
+    /// - The global `TimerLock` spinlock (`Timer::TimerLock::Get()`) must not be held on the
+    ///   calling CPU.
     unsafe fn update_monotonic_clock(current_cpu: cpu_num_t, current_state: StateMachine) {
         // Currently, `update_platform_timer`, called below, requires interrupts to be
         // disabled as an optimization. Since this method, `update_monotonic_clock`,
@@ -580,9 +583,7 @@ impl IdlePowerThread {
         if current_cpu == BOOT_CPU_ID {
             if current_state.current == State::Suspend {
                 // If we are suspending the system, the boot CPU has to pause the monotonic clock.
-                // SAFETY: Caller guarantees the monotonic clock is unpaused and no concurrent
-                // `timer_pause_monotonic` or `timer_unpause_monotonic` calls occur.
-                unsafe { timer_pause_monotonic() };
+                timer_pause_monotonic();
                 return;
             }
 
@@ -590,10 +591,7 @@ impl IdlePowerThread {
                 // If we are resuming the system, the boot CPU has to resume the monotonic clock.
                 // It must also update its platform timer to account for any monotonic timers that
                 // are present.
-                // SAFETY: Caller guarantees the monotonic clock is paused, raw ticks have not
-                // regressed, and no concurrent `timer_pause_monotonic` or
-                // `timer_unpause_monotonic` calls occur.
-                unsafe { timer_unpause_monotonic() };
+                timer_unpause_monotonic();
                 VDso::set_monotonic_ticks_offset(timer_get_mono_ticks_offset());
                 // SAFETY: Caller guarantees interrupts are disabled and `TimerLock` is not held
                 // on the calling CPU, and `PerCpu::get_current()` returns the calling CPU's
@@ -707,11 +705,8 @@ impl IdlePowerThread {
                                 desired.target.as_str(),
                             );
                             state = desired;
-                            // SAFETY: Interrupts are disabled (`AutoInterruptDisable`), `cpu_num`
-                            // is the calling CPU, `TimerLock` is not held, and only the boot CPU's
-                            // idle/power thread pauses (`State::Suspend`) or unpauses
-                            // (`State::Wakeup`) the monotonic clock on successful serialized state
-                            // transitions while raw ticks do not regress.
+                            // SAFETY: Interrupts are disabled (`InterruptDisableGuard`), `cpu_num`
+                            // is the calling CPU, and `TimerLock` is not held on the calling CPU.
                             unsafe { Self::update_monotonic_clock(cpu_num, desired) };
                         } else {
                             core::hint::cold_path();

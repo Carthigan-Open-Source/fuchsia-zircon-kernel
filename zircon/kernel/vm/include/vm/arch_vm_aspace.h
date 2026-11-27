@@ -11,6 +11,7 @@
 #include <sys/types.h>
 #include <zircon/types.h>
 
+#include <fbl/enum_bits.h>
 #include <fbl/macros.h>
 #include <vm/page.h>
 
