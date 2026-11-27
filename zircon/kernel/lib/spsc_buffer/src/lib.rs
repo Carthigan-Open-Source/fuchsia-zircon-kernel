@@ -188,6 +188,19 @@ impl<A: Allocator> Buffer<A> {
         Box::as_ptr(&self.storage).len() as u32
     }
 
+    /// Returns an advisory snapshot of the number of committed unread bytes currently in the
+    /// buffer.
+    ///
+    /// Because concurrent producers or consumers may advance the ring pointers immediately after
+    /// this call, the returned count is only a point-in-time estimate (for example, to size a bulk
+    /// pre-fault before reading).
+    #[inline]
+    pub fn available_bytes(&self) -> u32 {
+        // `Relaxed` suffices because this returns only a point-in-time byte count without
+        // dereferencing buffer storage.
+        RingPointers::from_combined(self.combined_pointers.load(Ordering::Relaxed)).available_data()
+    }
+
     /// Reserves a block of the given size in the buffer.
     ///
     /// Any data written into this block will not be visible to readers until
@@ -973,5 +986,47 @@ mod tests {
         assert_eq!(ring[0], 2);
         assert_eq!(ring[1], 3);
         assert_eq!(ring[2], 4);
+    }
+
+    #[test]
+    fn test_available_bytes() {
+        const STORAGE_SIZE: u32 = 64;
+        let spsc = Buffer::try_new(STORAGE_SIZE).unwrap();
+        assert_eq!(spsc.available_bytes(), 0);
+
+        // SAFETY: `spsc` is owned exclusively on the current thread with no prior or overlapping
+        // `Reservation` until `res` is committed below, and no overlapping `read` or `drain`.
+        let mut res = unsafe { spsc.reserve_shared(24) }.unwrap();
+        res.write(&[0xAB; 24]).unwrap();
+        // Uncommitted reservations are not yet visible to readers.
+        assert_eq!(spsc.available_bytes(), 0);
+        res.commit().unwrap();
+        assert_eq!(spsc.available_bytes(), 24);
+
+        // SAFETY: `spsc` is owned exclusively on the current thread with no active `Reservation`,
+        // no concurrent `read` or `drain`, and the callback does not reenter `spsc`.
+        assert_eq!(unsafe { spsc.read(|_, _| Ok(()), 8) }, Ok(8));
+        assert_eq!(spsc.available_bytes(), 16);
+
+        // Filling the remaining capacity wraps across the ring break so `read_offset == write_offset`
+        // while the buffer is completely full (`STORAGE_SIZE`).
+        let remaining = STORAGE_SIZE - 16;
+        // SAFETY: `spsc` is owned exclusively on the current thread with no prior or overlapping
+        // `Reservation` until `res` is committed below, and no overlapping `read` or `drain`.
+        let mut res = unsafe { spsc.reserve_shared(remaining) }.unwrap();
+        res.write(&[0xCD; (STORAGE_SIZE - 16) as usize]).unwrap();
+        assert_eq!(spsc.available_bytes(), 16);
+        res.commit().unwrap();
+        assert_eq!(spsc.available_bytes(), STORAGE_SIZE);
+
+        // Wrapped 32-bit cursors across `u32::MAX` still report the exact byte count.
+        spsc.combined_pointers
+            .store(RingPointers::new(0xFFFF_FFF4, 0x0000_0008).as_combined(), Ordering::Release);
+        assert_eq!(spsc.available_bytes(), 20);
+
+        // SAFETY: `spsc` is owned exclusively on the current thread with no active `Reservation`
+        // and no concurrent or reentrant `read` or `drain`.
+        unsafe { spsc.drain() }.unwrap();
+        assert_eq!(spsc.available_bytes(), 0);
     }
 }
