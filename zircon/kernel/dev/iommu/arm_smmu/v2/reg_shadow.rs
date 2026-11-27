@@ -7,10 +7,10 @@
 //! A copy in memory of every SMMUv2 register which holds state.
 //!
 //! An SMMUv2's configuration is its registers: which streams it matches, where each goes, and
-//! how each context bank translates. The driver sets the fields it cares about and inherits the
-//! rest, by read-modify-write, from whatever a bootloader or firmware left (memory attribute
-//! overrides in `SMMU_sCR0`, walk attributes in `TCR`, all of `MAIRn`, and the IMPLEMENTATION
-//! DEFINED `SMMU_sACR` and `ACTLR`). None of it survives the SMMU losing power, and what was
+//! how each context bank translates. Some of it the driver does not choose but inherits from
+//! whatever a bootloader or firmware left: memory attribute overrides in `SMMU_sCR0`, the
+//! IMPLEMENTATION DEFINED `SMMU_sACR` and `ACTLR`, and every register of a context bank which
+//! was adopted from a bootloader. None of it survives the SMMU losing power, and what was
 //! inherited cannot be worked out again afterwards.
 //!
 //! So [`RegShadow`] keeps the last value of each such register, and it, not the hardware, is

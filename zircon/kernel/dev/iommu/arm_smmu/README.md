@@ -1051,10 +1051,28 @@ maintain the configuration they were given by the early stages of system boot.
 
 ### The register shadow
 
-An SMMUv2's configuration is its registers, and the driver does not choose all of it. It sets
-the fields it cares about by read-modify-write and inherits the rest from whatever a bootloader
-or firmware left: memory attribute overrides in `SMMU_sCR0`, walk attributes in `TCR`, all of
-`MAIRn`, and the IMPLEMENTATION DEFINED `SMMU_sACR` and `ACTLR`, which it never writes at all.
+An SMMUv2's configuration is its registers, and the driver does not choose all of it. What it
+inherits from whatever a bootloader or firmware left:
+
+- **Global registers, decided one by one.** Today: the memory attribute overrides in
+  `SMMU_sCR0` and the rest of `SMMU_sCR2`, which it changes by read-modify-write, and the
+  IMPLEMENTATION DEFINED `SMMU_sACR`, which it never writes.
+- **Of a context bank it sets up itself: `ACTLR`, and nothing else.** Every other register of
+  such a bank is written whole, from values the driver chose, without being read first
+  (`ContextBank::disable_regs`, which lists each field and why it has the value it has). That
+  includes the 48-bit address space, `TCR2.PASize` (the stage 1 output address size, from
+  `IDR2.OAS`, at most 48 bits), `TCR2.SEP` (no sign extension of input addresses), `TCR2.HA` and
+  `HD` clear (the SMMU never writes to the translation tables), how the tables are read, and
+  the memory attributes. `ACTLR` is the exception because it is IMPLEMENTATION DEFINED: the
+  driver has no value of its own for it, and its reset value carries settings which matter on
+  real hardware.
+- **Of a context bank adopted from a bootloader (a handoff stream): everything.** The opposite
+  rule applies: it is running a device the bootloader set up, and nothing of its stream or
+  translation registers is changed (any stale fault status/syndrome is cleared before setting
+  `SCTLR.CFIE` at adoption to observe faults, and if a fault occurs `SCTLR.CFIE` and the bank's
+  fault status/syndrome registers are cleared while its translation and stream configuration stay
+  as adopted). An adopted BTI can never change mode, so an adopted bank never becomes one the
+  driver sets up, and the two rules never apply to the same bank.
 
 `v2/reg_shadow.rs` keeps a copy in memory of every register which holds state (`SMR`, `S2CR`;
 `CBAR`, `CBA2R` and nine registers of each context bank; `SMMU_sCR0`, `sCR2`, `sACR`), and the

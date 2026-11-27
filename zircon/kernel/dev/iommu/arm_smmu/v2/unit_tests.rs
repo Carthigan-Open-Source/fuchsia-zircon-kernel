@@ -25,7 +25,7 @@ use zx_status::Status;
 use super::context_bank::{INVALIDATE_ALL_PAGE_COUNT_THRESHOLD, UNUSED_ASID};
 use super::registers::{
     Cba2rVa64, CbarType, ClientPd, ExidEnable, FieldDesc, S2crPrivCfg, S2crType, SmmuMmio, Stalld,
-    TcrIrg0, TcrOrg0, TcrSh0, TcrTg0, TcrTg1, gr0, gr1, s1cbr, s2cbr,
+    TcrIps, TcrIrg0, TcrOrg0, TcrSh0, TcrTg0, TcrTg1, gr0, gr1, s1cbr, s2cbr,
 };
 use super::{
     AddrMode, Bitmask128, BtiMode, ContextBank, SmmuController, SmmuParams, SmrValue,
@@ -270,6 +270,7 @@ pub fn test_stream_match_reg_group() -> bool {
         available_cbs: &avail_cbs,
         gr0_base,
         gr1_base: SmmuMmio::null(),
+        pa_size: TcrIps::Bits48,
         cb0_base: SmmuMmio::null(),
         reg_page_size: 4096,
     };
@@ -477,6 +478,7 @@ pub fn test_context_bank() -> bool {
         available_cbs: &avail_cbs,
         gr0_base,
         gr1_base,
+        pa_size: TcrIps::Bits48,
         cb0_base,
         reg_page_size: 4096,
     };
@@ -485,11 +487,24 @@ pub fn test_context_bank() -> bool {
     check_eq!(ContextBank::create_and_lockdown(&smmu, 4).err(), Some(Status::INVALID_ARGS));
     check_eq!(ContextBank::create_and_lockdown(&smmu, 3).err(), Some(Status::ALREADY_BOUND));
 
-    // Pre-populate stale Stage-2 `CBAR`, `CBA2R.MONC`/`VMID16`, and fault status/syndrome on CB #1
-    // to verify `create_and_lockdown` rewrites `CBA2R`/`CBAR` and clears fault registers.
+    // Pre-populate stale Stage-2 `CBAR`, `CBA2R.MONC`/`VMID16`, stale writable CB registers,
+    // an `ACTLR` sentinel, and fault status/syndrome on CB #1 to verify `create_and_lockdown`
+    // rewrites the architectural registers cleanly while leaving `ACTLR` untouched.
+    use super::context_bank::{MAIR_ATTR_NORMAL_WB, TCR2_SEP_UPSTREAM};
+    use super::smmu::SmmuV2;
     let cb1_base = smmu.get_cb_base(1);
+    let actlr_sentinel: u32 = 0xa5a5_5a5a;
     gr1::Cbar::from_value(0).set_cbar_type(CbarType::S2Translation).write_at(&gr1_base, 1);
     gr1::Cba2r::from_value(0).set_monc(1).set_vmid16(0x1234).write_at(&gr1_base, 1);
+    s1cbr::Sctlr::from_value(u32::MAX).write_to(&cb1_base);
+    s1cbr::Actlr::from_value(actlr_sentinel).write_to(&cb1_base);
+    s1cbr::Tcr64Bit::from_value(u32::MAX).write_to(&cb1_base);
+    s1cbr::Tcr2::from_value(u32::MAX).write_to(&cb1_base);
+    s1cbr::Mair0::from_value(u32::MAX).write_to(&cb1_base);
+    s1cbr::Mair1::from_value(u32::MAX).write_to(&cb1_base);
+    s1cbr::ContextidrEae1::from_value(u32::MAX).write_to(&cb1_base);
+    s1cbr::Ttbr0_64Bit::from_value(u64::MAX).write_to(&cb1_base);
+    s1cbr::Ttbr1_64Bit::from_value(u64::MAX).write_to(&cb1_base);
     gr1::Cbfrsynra::from_value(0xdead_beef).write_at(&gr1_base, 1);
     s1cbr::Far::from_value(0xcafe_babe_1234_5678).write_to(&cb1_base);
     s1cbr::Fsynr0::from_value(0x00ff_0573).write_to(&cb1_base);
@@ -505,13 +520,50 @@ pub fn test_context_bank() -> bool {
     check_eq!(gr1::Cba2r::read_at(&gr1_base, 1).va64(), Cba2rVa64::Va64);
     check_eq!(gr1::Cba2r::read_at(&gr1_base, 1).monc(), 0);
     check_eq!(gr1::Cba2r::read_at(&gr1_base, 1).vmid16(), 0);
+    check_eq!(s1cbr::Actlr::read_from(&cb1_base).reg_value(), actlr_sentinel);
     check_eq!(s1cbr::Sctlr::read_from(&cb1_base).hupcf(), 1);
+    let tcr = s1cbr::Tcr64Bit::read_from(&cb1_base);
+    check_eq!(tcr.t0sz(), DEFAULT_TCR_T0SZ);
+    check_eq!(tcr.tg0(), TcrTg0::Granule4KB);
+    check_eq!(tcr.sh0(), TcrSh0::InnerShareable);
+    check_eq!(tcr.orgn0(), TcrOrg0::WriteBackWriteAllocate);
+    check_eq!(tcr.irgn0(), TcrIrg0::WriteBackWriteAllocate);
+    check_eq!(tcr.t1sz(), 39);
+    check_eq!(tcr.tg1(), TcrTg1::Granule4KB);
+    check_eq!(tcr.sh1(), TcrSh0::NonShareable);
+    check_eq!(tcr.orgn1(), TcrOrg0::NonCacheable);
+    check_eq!(tcr.irgn1(), TcrIrg0::NonCacheable);
+    check_eq!(tcr.a1(), 0);
+    let tcr2 = s1cbr::Tcr2::read_from(&cb1_base);
+    check_eq!(tcr2.pa_size(), TcrIps::Bits48);
+    check_eq!(tcr2.as_bit(), 1);
+    check_eq!(tcr2.sep(), TCR2_SEP_UPSTREAM);
+    check_eq!(tcr2.ha(), 0);
+    check_eq!(tcr2.hd(), 0);
+    check_eq!(tcr2.tbi0(), 0);
+    check_eq!(tcr2.tbi1(), 0);
+    check_eq!(tcr2.had0(), 0);
+    check_eq!(tcr2.had1(), 0);
+    check_eq!(s1cbr::Mair0::read_from(&cb1_base).reg_value(), MAIR_ATTR_NORMAL_WB);
+    check_eq!(s1cbr::Mair1::read_from(&cb1_base).reg_value(), 0);
+    check_eq!(s1cbr::ContextidrEae1::read_from(&cb1_base).reg_value(), 0);
+    check_eq!(s1cbr::Ttbr0_64Bit::read_from(&cb1_base).base_addr_value(), 0);
     check_eq!(s1cbr::Ttbr0_64Bit::read_from(&cb1_base).asid(), UNUSED_ASID as u64);
+    check_eq!(s1cbr::Ttbr1_64Bit::read_from(&cb1_base).base_addr_value(), 0);
     check_eq!(s1cbr::Ttbr1_64Bit::read_from(&cb1_base).asid(), UNUSED_ASID as u64);
     check_eq!(gr1::Cbfrsynra::read_at(&gr1_base, 1).reg_value(), 0);
     check_eq!(s1cbr::Far::read_from(&cb1_base).faddr(), 0);
     check_eq!(s1cbr::Fsynr0::read_from(&cb1_base).reg_value(), 0);
     check_eq!(s1cbr::Fsr::read_from(&cb1_base).reg_value(), s1cbr::Fsr::CLEAR_ALL);
+
+    // Verify `SmmuV2::stage1_output_size_from_idr2` clamping and narrower encodings.
+    let mut idr2 = gr0::Idr2::from_value(0);
+    idr2.set_oas(6);
+    check_eq!(SmmuV2::stage1_output_size_from_idr2(idr2), TcrIps::Bits48);
+    idr2.set_oas(5);
+    check_eq!(SmmuV2::stage1_output_size_from_idr2(idr2), TcrIps::Bits48);
+    idr2.set_oas(2);
+    check_eq!(SmmuV2::stage1_output_size_from_idr2(idr2), TcrIps::Bits40);
 
     // Transition to `BtiMode::Fault`, then `BtiMode::Bypass`, then back to `BtiMode::Fault`.
     cb.set_mode(smmu.name, BtiMode::Fault);
@@ -520,6 +572,13 @@ pub fn test_context_bank() -> bool {
     check_eq!(cb.aspace_size(), 0);
     check_eq!(s1cbr::Sctlr::read_from(&cb1_base).m(), 1);
     check_eq!(s1cbr::Sctlr::read_from(&cb1_base).hupcf(), 1);
+    check_eq!(s1cbr::Actlr::read_from(&cb1_base).reg_value(), actlr_sentinel);
+    check_eq!(s1cbr::Tcr2::read_from(&cb1_base).pa_size(), TcrIps::Bits48);
+    check_eq!(s1cbr::Tcr2::read_from(&cb1_base).as_bit(), 1);
+    check_eq!(s1cbr::Tcr2::read_from(&cb1_base).sep(), TCR2_SEP_UPSTREAM);
+    check_eq!(s1cbr::Mair0::read_from(&cb1_base).reg_value(), MAIR_ATTR_NORMAL_WB);
+    check_eq!(s1cbr::Mair1::read_from(&cb1_base).reg_value(), 0);
+    check_eq!(s1cbr::ContextidrEae1::read_from(&cb1_base).reg_value(), 0);
     check_eq!(s1cbr::Tcr64Bit::read_from(&cb1_base).epd0(), 1);
     check_eq!(s1cbr::Tcr64Bit::read_from(&cb1_base).epd1(), 1);
 
@@ -558,6 +617,13 @@ pub fn test_context_bank() -> bool {
     check_eq!(s1cbr::Tcr64Bit::read_from(&cb1_base).epd1(), 1);
     check_eq!(s1cbr::Sctlr::read_from(&cb1_base).m(), 1);
     check_eq!(s1cbr::Sctlr::read_from(&cb1_base).hupcf(), 1);
+    check_eq!(s1cbr::Actlr::read_from(&cb1_base).reg_value(), actlr_sentinel);
+    check_eq!(s1cbr::Tcr2::read_from(&cb1_base).pa_size(), TcrIps::Bits48);
+    check_eq!(s1cbr::Tcr2::read_from(&cb1_base).as_bit(), 1);
+    check_eq!(s1cbr::Tcr2::read_from(&cb1_base).sep(), TCR2_SEP_UPSTREAM);
+    check_eq!(s1cbr::Mair0::read_from(&cb1_base).reg_value(), MAIR_ATTR_NORMAL_WB);
+    check_eq!(s1cbr::Mair1::read_from(&cb1_base).reg_value(), 0);
+    check_eq!(s1cbr::ContextidrEae1::read_from(&cb1_base).reg_value(), 0);
 
     // Fault interrupt toggling (`SCTLR.CFIE`).
     cb.enable_fault_interrupt();
@@ -726,7 +792,7 @@ pub fn test_context_bank() -> bool {
     s1cbr::Far::from_value(0xabcd_0000).write_to(&cb0_page);
     s1cbr::Fsynr0::from_value(0x55).write_to(&cb0_page);
     s1cbr::Fsr::from_value(u32::MAX).write_to(&cb0_page);
-    ContextBank::disable_for_lockdown_at(gr1_base, cb0_page, 0);
+    ContextBank::disable_for_lockdown_at(gr1_base, cb0_page, 0, smmu.stage1_output_size());
     check_eq!(s1cbr::Tlbiasid::read_from(&cb0_page).asid(), 0);
     check_eq!(s1cbr::Ttbr0_64Bit::read_from(&cb0_page).asid(), UNUSED_ASID as u64);
     check_eq!(gr1::Cbfrsynra::read_at(&gr1_base, 0).reg_value(), 0);

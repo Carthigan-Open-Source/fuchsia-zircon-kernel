@@ -13,9 +13,9 @@ use zx_status::Status;
 
 use crate::arm_smmu::common::ArmSmmuMode;
 pub(super) use crate::arm_smmu::common::utils::{Bitmask128, BtiMode, bti_mode_to_string};
-use crate::arm_smmu::v2::registers::SmmuMmio;
 use crate::arm_smmu::v2::registers::gr0::{S2crType, Smr};
 use crate::arm_smmu::v2::registers::gr1::CbarType;
+use crate::arm_smmu::v2::registers::{SmmuMmio, TcrIps};
 
 /// The addressing mode for a context bank determined using values in CBA2R and TCR.
 #[repr(u32)]
@@ -335,6 +335,10 @@ pub(in crate::arm_smmu) trait SmmuController {
 
     /// Returns the MMIO handle for Context Bank `cb_ndx` (`SMMU_CBn_BASE`).
     fn get_cb_base(&self, cb_ndx: u32) -> SmmuMmio;
+
+    /// Returns the output address size to program for stage 1 translation: the hardware's
+    /// (`IDR2.OAS`), and at most the 48 bits our translation tables hold.
+    fn stage1_output_size(&self) -> TcrIps;
 }
 
 /// Lightweight value bundle implementing [`SmmuController`] for both locked production `SmmuV2`
@@ -357,6 +361,8 @@ pub(in crate::arm_smmu) struct SmmuParams<'a> {
     pub gr0_base: SmmuMmio,
     /// MMIO handle for Global Register Space 1 (`GR1`).
     pub gr1_base: SmmuMmio,
+    /// See [`SmmuController::stage1_output_size`].
+    pub pa_size: TcrIps,
     /// MMIO handle for Context Bank 0 (`CB0`).
     pub cb0_base: SmmuMmio,
     /// Size in bytes of each register page (`0x1000` or `0x10000`).
@@ -402,6 +408,11 @@ impl SmmuController for SmmuParams<'_> {
     #[inline]
     fn gr1_base(&self) -> SmmuMmio {
         self.gr1_base
+    }
+
+    #[inline]
+    fn stage1_output_size(&self) -> TcrIps {
+        self.pa_size
     }
 
     #[inline]

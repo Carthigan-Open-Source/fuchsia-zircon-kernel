@@ -253,9 +253,6 @@ BTI cannot be created for one.
 - A faulting BTI on an enforced SMMU is silenced by clearing `CD.R`, not by masking an interrupt
   line. Translation is unchanged by the fault, as in SMMUv2. A BTI put in the fault state by a
   leaked pin has `CD.R` cleared the same way.
-- SMMUv2 leaves the translation table walk attributes and the memory attribute indirection
-  register at their reset values. SMMUv3 context descriptors program write-back cacheable, inner
-  shareable walks and `MAIR0` attribute 0 as normal write-back memory.
 
 ## Limits of the first version
 

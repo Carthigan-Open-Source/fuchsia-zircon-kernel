@@ -40,13 +40,13 @@ use crate::arm_smmu::common::{
 use crate::arm_smmu::common::{DRIVER_TEST_OOPS_BANNER, PAGE_SIZE_USIZE};
 use crate::arm_smmu::v2::context_bank::ContextBank;
 use crate::arm_smmu::v2::reg_shadow::{GlobalReg, RegShadow, SPACE_CB0, SPACE_GR0, SPACE_GR1};
-use crate::arm_smmu::v2::registers::SmmuMmio;
 use crate::arm_smmu::v2::registers::gr0::{
     ClientPd, Cr0, Cr2, ExidEnable, Gfar, Gfsr, Gfsynr0, Gfsynr1, Idr0, Idr1, Idr2, Idr7, S2cr,
     S2crTranslation, S2crType, Smr, Stalld, Tlbgstatus, Tlbgsync, Tlbiallnsnh,
 };
 use crate::arm_smmu::v2::registers::gr1::{Cbar, Cbfrsynra};
 use crate::arm_smmu::v2::registers::s1cbr::{Far, Fsr, Fsynr0, Sctlr};
+use crate::arm_smmu::v2::registers::{SmmuMmio, TcrIps};
 use crate::arm_smmu::v2::smmu_bti::{SmmuV2Bti, SmmuV2BtiLockGuard};
 use crate::arm_smmu::v2::stream_match_reg::StreamMatchRegGroup;
 use crate::arm_smmu::v2::utils::{
@@ -798,6 +798,21 @@ impl SmmuV2 {
         self.cb0_base().sub_bank(page_sz * (ndx as usize), page_sz, ndx)
     }
 
+    /// Computes the stage 1 output address size to program into `TCR2.PASize` from `IDR2.OAS`,
+    /// clamped to the 48 bits our translation tables hold.
+    #[inline]
+    pub(crate) fn stage1_output_size_from_idr2(idr2: Idr2) -> TcrIps {
+        TcrIps::from_raw(idr2.oas().min(TcrIps::Bits48 as u32))
+    }
+
+    /// Returns the stage 1 output address size to program into a context bank's `TCR2.PASize`:
+    /// what the hardware supports (`IDR2.OAS`, which uses the same encoding), and at most the
+    /// 48 bits our translation tables hold.
+    #[inline]
+    pub(crate) fn stage1_output_size(&self) -> TcrIps {
+        Self::stage1_output_size_from_idr2(self.init_state().idr2)
+    }
+
     /// Builds an [`SmmuParams`] view implementing `SmmuController` while holding `guard`.
     #[inline]
     pub(in crate::arm_smmu) fn controller_params<'a>(
@@ -813,6 +828,7 @@ impl SmmuV2 {
             available_cbs: guard.available_cbs(),
             gr0_base: self.gr0_base(),
             gr1_base: self.gr1_base(),
+            pa_size: self.stage1_output_size(),
             cb0_base: self.cb0_base(),
             reg_page_size: self.reg_page_size(),
         }
@@ -1041,7 +1057,12 @@ impl SmmuV2 {
                 StreamMatchRegGroup::disable_at(&params, i);
             }
             for i in 0..Self::TEST_NUM_CBS {
-                ContextBank::disable_for_lockdown_at(gr1_base, instance.any_cb_base(i), i);
+                ContextBank::disable_for_lockdown_at(
+                    gr1_base,
+                    instance.any_cb_base(i),
+                    i,
+                    instance.stage1_output_size(),
+                );
             }
         }
 
@@ -2618,7 +2639,12 @@ impl SmmuV2 {
                 dprintf!(INFO, "{} : Lockdown skipping locked CB {}\n", self.name(), i);
                 continue;
             }
-            ContextBank::disable_for_lockdown_at(gr1_base, self.any_cb_base(i), i);
+            ContextBank::disable_for_lockdown_at(
+                gr1_base,
+                self.any_cb_base(i),
+                i,
+                self.stage1_output_size(),
+            );
         }
         SmmuEnv::device_memory_barrier();
     }
