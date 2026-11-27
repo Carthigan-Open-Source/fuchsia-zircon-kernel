@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::kernel::align::cpu_align_exclusive;
 use crate::ktrace_rs::{
     ArgValue, InstantBootTicks, InternedString, KTrace, category_enabled, complete_timestamp,
-    resolve_string,
+    intern_string,
 };
 
 pub const SCHEDULER_LOCK_SPIN_TRACING_ENABLED: bool = cfg!(scheduler_lock_spin_tracing_enabled);
@@ -277,13 +277,13 @@ impl IdStringRef {
     /// Returns the string reference for disabled tracing (`"[disabled]"`).
     #[inline]
     pub fn disabled() -> Self {
-        Self(resolve_string!("[disabled]").id())
+        Self(intern_string!("[disabled]").id())
     }
 
     /// Returns the string reference for an invalid/unnamed lock (`"[invalid]"`).
     #[inline]
     pub fn invalid() -> Self {
-        Self(resolve_string!("[invalid]").id())
+        Self(intern_string!("[invalid]").id())
     }
 }
 
@@ -909,7 +909,7 @@ impl Tracer<true> {
             let id = if elid.class_name() != IdStringRef::INVALID_ID {
                 elid.class_name()
             } else {
-                resolve_string!("<unknown>").id()
+                intern_string!("<unknown>").id()
             };
             IdStringRef::new(id)
         };
@@ -917,9 +917,9 @@ impl Tracer<true> {
         if !SCHEDULER_LOCK_SPIN_TRACING_COMPRESSED {
             let lock_type = || {
                 if elid.lock_type() == LockType::Spinlock {
-                    resolve_string!("Spinlock")
+                    intern_string!("Spinlock")
                 } else {
-                    resolve_string!("Mutex")
+                    intern_string!("Mutex")
                 }
             };
             complete_timestamp!(
@@ -1094,7 +1094,7 @@ mod tests {
 
         // Verify setting lock class ID from a simulated MetadataLockClassState pointer.
         let mut storage3 = LockNameStorage::<LOCK_TYPE_SPINLOCK, true>::new();
-        let test_interned: &'static InternedString = resolve_string!("test_lock_class");
+        let test_interned: &'static InternedString = intern_string!("test_lock_class");
         let fake_metadata_state: *const InternedString = ptr::from_ref(test_interned);
         // SAFETY: `set_lock_class_id` requires a non-null `lcid` to be aligned for
         // `*const InternedString`, valid for reads of `size_of::<*const InternedString>()` bytes
@@ -1102,7 +1102,7 @@ mod tests {
         // `InternedString` in `__fxt_interned_string_table`. `ptr::from_ref(&fake_metadata_state)`
         // points to the live stack local `fake_metadata_state` with no mutable aliases, and its
         // value points to `test_interned`, a `'static` `InternedString` placed in
-        // `__fxt_interned_string_table` by `resolve_string!`.
+        // `__fxt_interned_string_table` by `intern_string!`.
         unsafe {
             storage3.set_lock_class_id(ptr::from_ref(&fake_metadata_state).cast::<c_void>());
         }
@@ -1164,7 +1164,7 @@ mod tests {
 
         let tracer_enabled = Tracer::<true>::new();
         expect_eq!(size_of_val(&tracer_enabled), 8);
-        let test_spinlock_id = resolve_string!("test_spinlock").id();
+        let test_spinlock_id = intern_string!("test_spinlock").id();
         let elid = EncodedLockId::new(LockType::Spinlock, 7, test_spinlock_id);
         tracer_enabled.finish(FinishType::LockAcquired, elid);
         tracer_enabled.finish_with_timestamp(

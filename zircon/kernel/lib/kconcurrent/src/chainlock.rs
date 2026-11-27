@@ -47,7 +47,7 @@ impl core::fmt::Debug for CallsiteInfo {
 macro_rules! clt_tag {
     ($label:literal) => {{
         $crate::kconcurrent::CallsiteInfo {
-            label: ::core::option::Option::Some($crate::ktrace_rs::resolve_string!($label)),
+            label: ::core::option::Option::Some($crate::ktrace_rs::intern_string!($label)),
             line_number: line!(),
         }
     }};

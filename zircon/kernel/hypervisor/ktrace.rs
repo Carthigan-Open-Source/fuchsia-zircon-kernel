@@ -6,7 +6,7 @@
 
 //! Hypervisor ktrace helpers.
 
-use crate::ktrace_rs::{duration_begin, duration_end, resolve_string};
+use crate::ktrace_rs::{duration_begin, duration_end, intern_string};
 
 /// Metadata categories for VCPU blocking operations.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -137,8 +137,8 @@ pub enum VcpuBlockOp {
 /// Records a VCPU block or unblock ktrace duration event.
 pub fn ktrace_vcpu(block_op: VcpuBlockOp, meta: VcpuMeta) {
     let name = match meta {
-        VcpuMeta::Interrupt => resolve_string!("wait:interrupt"),
-        VcpuMeta::Port => resolve_string!("wait:port"),
+        VcpuMeta::Interrupt => intern_string!("wait:interrupt"),
+        VcpuMeta::Port => intern_string!("wait:port"),
     };
     match block_op {
         VcpuBlockOp::Block => {
@@ -161,56 +161,56 @@ pub fn ktrace_vcpu_exit(exit: VcpuExit, exit_address: u64) {
     let exit_type = match exit {
         #[cfg(target_arch = "aarch64")]
         VcpuExit::UnderflowMaintenanceInterrupt => {
-            resolve_string!("exit:underflow_maintenance_interrupt")
+            intern_string!("exit:underflow_maintenance_interrupt")
         }
         #[cfg(target_arch = "aarch64")]
-        VcpuExit::PhysicalInterrupt => resolve_string!("exit:physical_interrupt"),
+        VcpuExit::PhysicalInterrupt => intern_string!("exit:physical_interrupt"),
         #[cfg(target_arch = "aarch64")]
-        VcpuExit::WfiInstruction => resolve_string!("exit:wfi_instruction"),
+        VcpuExit::WfiInstruction => intern_string!("exit:wfi_instruction"),
         #[cfg(target_arch = "aarch64")]
-        VcpuExit::WfeInstruction => resolve_string!("exit:wfe_instruction"),
+        VcpuExit::WfeInstruction => intern_string!("exit:wfe_instruction"),
         #[cfg(target_arch = "aarch64")]
-        VcpuExit::SmcInstruction => resolve_string!("exit:smc_instruction"),
+        VcpuExit::SmcInstruction => intern_string!("exit:smc_instruction"),
         #[cfg(target_arch = "aarch64")]
-        VcpuExit::SystemInstruction => resolve_string!("exit:system_instruction"),
+        VcpuExit::SystemInstruction => intern_string!("exit:system_instruction"),
         #[cfg(target_arch = "aarch64")]
-        VcpuExit::InstructionAbort => resolve_string!("exit:instruction_abort"),
+        VcpuExit::InstructionAbort => intern_string!("exit:instruction_abort"),
         #[cfg(target_arch = "aarch64")]
-        VcpuExit::DataAbort => resolve_string!("exit:data_abort"),
+        VcpuExit::DataAbort => intern_string!("exit:data_abort"),
         #[cfg(target_arch = "aarch64")]
-        VcpuExit::SerrorInterrupt => resolve_string!("exit:serror_interrupt"),
+        VcpuExit::SerrorInterrupt => intern_string!("exit:serror_interrupt"),
 
         #[cfg(target_arch = "x86_64")]
-        VcpuExit::ExceptionOrNmi => resolve_string!("exit:exception_or_nmi"),
+        VcpuExit::ExceptionOrNmi => intern_string!("exit:exception_or_nmi"),
         #[cfg(target_arch = "x86_64")]
-        VcpuExit::ExternalInterrupt => resolve_string!("exit:external_interrupt"),
+        VcpuExit::ExternalInterrupt => intern_string!("exit:external_interrupt"),
         #[cfg(target_arch = "x86_64")]
-        VcpuExit::InterruptWindow => resolve_string!("exit:interrupt_window"),
+        VcpuExit::InterruptWindow => intern_string!("exit:interrupt_window"),
         #[cfg(target_arch = "x86_64")]
-        VcpuExit::Cpuid => resolve_string!("exit:cpuid"),
+        VcpuExit::Cpuid => intern_string!("exit:cpuid"),
         #[cfg(target_arch = "x86_64")]
-        VcpuExit::Hlt => resolve_string!("exit:hlt"),
+        VcpuExit::Hlt => intern_string!("exit:hlt"),
         #[cfg(target_arch = "x86_64")]
-        VcpuExit::ControlRegisterAccess => resolve_string!("exit:control_register_access"),
+        VcpuExit::ControlRegisterAccess => intern_string!("exit:control_register_access"),
         #[cfg(target_arch = "x86_64")]
-        VcpuExit::IoInstruction => resolve_string!("exit:io_instruction"),
+        VcpuExit::IoInstruction => intern_string!("exit:io_instruction"),
         #[cfg(target_arch = "x86_64")]
-        VcpuExit::Rdmsr => resolve_string!("exit:rdmsr"),
+        VcpuExit::Rdmsr => intern_string!("exit:rdmsr"),
         #[cfg(target_arch = "x86_64")]
-        VcpuExit::Wrmsr => resolve_string!("exit:wrmsr"),
+        VcpuExit::Wrmsr => intern_string!("exit:wrmsr"),
         #[cfg(target_arch = "x86_64")]
-        VcpuExit::VmEntryFailure => resolve_string!("exit:vm_entry_failure"),
+        VcpuExit::VmEntryFailure => intern_string!("exit:vm_entry_failure"),
         #[cfg(target_arch = "x86_64")]
-        VcpuExit::EptViolation => resolve_string!("exit:ept_violation"),
+        VcpuExit::EptViolation => intern_string!("exit:ept_violation"),
         #[cfg(target_arch = "x86_64")]
-        VcpuExit::Xsetbv => resolve_string!("exit:xsetbv"),
+        VcpuExit::Xsetbv => intern_string!("exit:xsetbv"),
         #[cfg(target_arch = "x86_64")]
-        VcpuExit::Pause => resolve_string!("exit:pause"),
+        VcpuExit::Pause => intern_string!("exit:pause"),
         #[cfg(target_arch = "x86_64")]
-        VcpuExit::Vmcall => resolve_string!("exit:vmcall"),
+        VcpuExit::Vmcall => intern_string!("exit:vmcall"),
 
-        VcpuExit::NotSupported => resolve_string!("exit:not_supported"),
-        VcpuExit::Failure => resolve_string!("exit:failure"),
+        VcpuExit::NotSupported => intern_string!("exit:not_supported"),
+        VcpuExit::Failure => intern_string!("exit:failure"),
     };
     duration_end!(
         "kernel:arch",

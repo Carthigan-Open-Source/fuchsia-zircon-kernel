@@ -6289,7 +6289,7 @@ impl Scheduler {
             let queue = if is_critical { critical_queue } else { deadline_queue };
             pin_run_queue(queue).erase_raw(eligible_thread);
             self.trace_thread_queue_event(
-                ktrace_rs::resolve_string!("tqe_deque_deadline"),
+                ktrace_rs::intern_string!("tqe_deque_deadline"),
                 eligible_thread,
             );
             debug_assert_eq!(
@@ -6372,7 +6372,7 @@ impl Scheduler {
             // we are holding `queue_lock_`, and we just found this thread in the scheduler.
             pin_run_queue(fair_queue).erase_raw(eligible_thread);
             self.trace_thread_queue_event(
-                ktrace_rs::resolve_string!("tqe_deque_fair"),
+                ktrace_rs::intern_string!("tqe_deque_fair"),
                 eligible_thread,
             );
             debug_assert_eq!(
@@ -6465,7 +6465,7 @@ impl Scheduler {
                 let fair_queue = self.fair_run_queue_mut();
                 pin_run_queue(fair_queue).erase_raw(eligible_thread);
                 self.trace_thread_queue_event(
-                    ktrace_rs::resolve_string!("tqe_deque_earlier_fair"),
+                    ktrace_rs::intern_string!("tqe_deque_earlier_fair"),
                     eligible_thread,
                 );
                 debug_assert_eq!(
@@ -6518,7 +6518,7 @@ impl Scheduler {
                 };
                 pin_run_queue(queue).erase_raw(eligible_thread);
                 self.trace_thread_queue_event(
-                    ktrace_rs::resolve_string!("tqe_deque_earlier_deadline"),
+                    ktrace_rs::intern_string!("tqe_deque_earlier_deadline"),
                     eligible_thread,
                 );
                 debug_assert_eq!(
@@ -6614,7 +6614,7 @@ impl Scheduler {
             }
 
             if !matches!(placement, Placement::Adjustment) {
-                self.trace_thread_queue_event(ktrace_rs::resolve_string!("tqe_enque"), thread);
+                self.trace_thread_queue_event(ktrace_rs::intern_string!("tqe_enque"), thread);
             }
 
             ktrace_rs::end_scope!(
@@ -7062,20 +7062,15 @@ impl Scheduler {
                 selected_thread = eligible_thread;
             }
 
-            let critical_state = if eligible_is_critical && reference_is_critical {
-                ktrace_rs::resolve_string!("both")
-            } else if eligible_is_critical {
-                ktrace_rs::resolve_string!("contender")
-            } else if reference_is_critical {
-                ktrace_rs::resolve_string!("active")
-            } else {
-                ktrace_rs::resolve_string!("none")
+            let contender = ktrace_rs::intern_string!("contender");
+            let active = ktrace_rs::intern_string!("active");
+            let critical_state = match (eligible_is_critical, reference_is_critical) {
+                (true, true) => ktrace_rs::intern_string!("both"),
+                (true, false) => contender,
+                (false, true) => active,
+                (false, false) => ktrace_rs::intern_string!("none"),
             };
-            let selected_str = if !selected_thread.is_null() {
-                ktrace_rs::resolve_string!("contender")
-            } else {
-                ktrace_rs::resolve_string!("active")
-            };
+            let selected_str = if !selected_thread.is_null() { contender } else { active };
 
             // SAFETY: Both threads are valid for the duration of this call, as above.
             local_ktrace_instant!(
@@ -10676,10 +10671,7 @@ impl Scheduler {
                     "next thread time slice" =>
                         (*Thread::scheduler_state_raw(next_thread)).remaining_time_slice_ns(),
                 );
-                self.trace_thread_queue_event(
-                    ktrace_rs::resolve_string!("tqe_astart"),
-                    next_thread,
-                );
+                self.trace_thread_queue_event(ktrace_rs::intern_string!("tqe_astart"), next_thread);
                 // Release queue lock before context switching.
                 cpp_scheduler_unlock_queue(sched_ptr);
 
@@ -12870,7 +12862,7 @@ impl Scheduler {
                             QueueDisposition::Stolen
                         );
                         (*scheduler).trace_thread_queue_event(
-                            ktrace_rs::resolve_string!("tqe_deque_steal_work"),
+                            ktrace_rs::intern_string!("tqe_deque_steal_work"),
                             thread,
                         );
                     }
@@ -13394,7 +13386,7 @@ impl Scheduler {
                 unsafe {
                     let _queue_guard = QueueLockGuard::acquire(this);
                     (*this).trace_thread_queue_event(
-                        ktrace_rs::resolve_string!("tqe_deque_migrate_unpinned_save_state"),
+                        ktrace_rs::intern_string!("tqe_deque_migrate_unpinned_save_state"),
                         thread,
                     );
                 }
@@ -13504,25 +13496,16 @@ impl Scheduler {
                     }
                 };
 
+                let deadline_tag = ktrace_rs::intern_string!("tqe_deque_migrate_unpinned_deadline");
                 dequeue_from_queue(
                     (*this).fair_run_queue_mut(),
                     true,
-                    ktrace_rs::resolve_string!("tqe_deque_migrate_unpinned_fair"),
+                    ktrace_rs::intern_string!("tqe_deque_migrate_unpinned_fair"),
                 )
                 .or_else(|| {
-                    dequeue_from_queue(
-                        (*this).critical_deadline_queue_mut(),
-                        false,
-                        ktrace_rs::resolve_string!("tqe_deque_migrate_unpinned_deadline"),
-                    )
+                    dequeue_from_queue((*this).critical_deadline_queue_mut(), false, deadline_tag)
                 })
-                .or_else(|| {
-                    dequeue_from_queue(
-                        (*this).deadline_queue_mut(),
-                        false,
-                        ktrace_rs::resolve_string!("tqe_deque_migrate_unpinned_deadline"),
-                    )
-                })
+                .or_else(|| dequeue_from_queue((*this).deadline_queue_mut(), false, deadline_tag))
             };
 
             let Some(dequeue_result) = next_to_migrate else {

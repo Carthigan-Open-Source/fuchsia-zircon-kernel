@@ -28,7 +28,7 @@ use crate::kernel::thread::{
     eager_resched_disable, eager_resched_reenable, preempt_disable, preempt_reenable,
 };
 use crate::kernel::types::cpu_num_to_mask;
-use crate::ktrace_rs::{InstantBootTicks, InternedString, complete, resolve_string};
+use crate::ktrace_rs::{InstantBootTicks, InternedString, complete, intern_string};
 use crate::platform_rs::timer::{
     DurationMonoTicks, InstantMonoTicks, timer_current_mono_ticks, timer_get_ticks_to_time_ratio,
 };
@@ -69,8 +69,8 @@ fn record_finalized_contention(
         "lock_id" => callsite_info.line_number,
         "lock_class" => callsite_info
             .label
-            .unwrap_or_else(|| resolve_string!("<unnamed>")),
-        "lock_type" => resolve_string!("ChainLockTransaction"),
+            .unwrap_or_else(|| intern_string!("<unnamed>")),
+        "lock_type" => intern_string!("ChainLockTransaction"),
         "backoff_count" => backoff_count_fn(),
     );
     update_contention_counters(DurationMonoTicks(

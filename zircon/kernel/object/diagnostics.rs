@@ -1018,7 +1018,7 @@ pub fn ktrace_report_live_processes() {
     kernel_object_always!(
         /* koid */ 0u64,
         ZX_OBJ_TYPE_PROCESS,
-        &b"kernel"[..],
+        "kernel",
         "job" => Koid(0)
     );
 

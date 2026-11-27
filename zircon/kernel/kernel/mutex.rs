@@ -53,7 +53,7 @@ use crate::kernel::types::{INVALID_CPU, cpu_num_t, cpu_num_to_mask};
 use crate::kernel::wait_queue::{ForceInheritance, Interruptible, ResourceOwnership};
 use crate::ksync_kernel::NoIrqSavePolicy;
 use crate::ktrace_rs::{
-    ArgValue, InstantBootTicks, InternedString, KTrace, complete_timestamp, resolve_string,
+    ArgValue, InstantBootTicks, InternedString, KTrace, complete_timestamp, intern_string,
 };
 use crate::platform_rs::timer::{
     DurationMono, InstantMonoTicks, timer_current_mono_ticks, timer_get_ticks_to_time_ratio,
@@ -122,7 +122,7 @@ impl KTracer {
     #[inline(always)]
     fn kernel_mutex_uncontested_acquire(&self, mutex_id: *const c_void) {
         if KERNEL_MUTEX_TRACING_LEVEL == KernelMutexTracingLevel::All {
-            self.kernel_mutex_trace(resolve_string!("mutex_acquire"), mutex_id, None, 0);
+            self.kernel_mutex_trace(intern_string!("mutex_acquire"), mutex_id, None, 0);
         }
     }
 
@@ -134,12 +134,7 @@ impl KTracer {
         waiter_count: u32,
     ) {
         if KERNEL_MUTEX_TRACING_LEVEL != KernelMutexTracingLevel::None {
-            self.kernel_mutex_trace(
-                resolve_string!("mutex_block"),
-                mutex_id,
-                blocker,
-                waiter_count,
-            );
+            self.kernel_mutex_trace(intern_string!("mutex_block"), mutex_id, blocker, waiter_count);
         }
     }
 
@@ -152,7 +147,7 @@ impl KTracer {
     ) {
         if KERNEL_MUTEX_TRACING_LEVEL != KernelMutexTracingLevel::None {
             self.kernel_mutex_trace(
-                resolve_string!("mutex_release"),
+                intern_string!("mutex_release"),
                 mutex_id,
                 new_owner,
                 waiter_count,
@@ -169,13 +164,13 @@ impl KTracer {
         waiter_count: u32,
     ) {
         let tid_type = || match thread {
-            None => resolve_string!("none"),
+            None => intern_string!("none"),
             Some(thread) => {
                 // SAFETY: `thread` is a live `Thread`.
                 if unsafe { ThreadPtr::from(thread).user_thread_raw() }.is_null() {
-                    resolve_string!("kernel_mode")
+                    intern_string!("kernel_mode")
                 } else {
-                    resolve_string!("user_mode")
+                    intern_string!("user_mode")
                 }
             }
         };
@@ -2358,7 +2353,7 @@ mod tests {
     /// Verifies the lock name storage set up by `Mutex` and `CriticalMutex` constructors.
     #[test]
     fn mutex_new_with_name() {
-        let name = resolve_string!("mutex_new_with_name_test");
+        let name = intern_string!("mutex_new_with_name_test");
         let unnamed = Mutex::new();
         let named = Mutex::new_with_name(name);
         let unnamed_critical = CriticalMutex::new();
@@ -2394,7 +2389,7 @@ mod tests {
     /// Verifies `set_lock_class_id` and the `rust_*mutex_*` FFI lifecycle entry points.
     #[test]
     fn mutex_ffi_lifecycle_and_set_lock_class_id() {
-        let class_name = resolve_string!("mutex_ffi_class_name");
+        let class_name = intern_string!("mutex_ffi_class_name");
         let metadata_slot: *const InternedString = ptr::from_ref(class_name);
         let null_metadata_slot: *const InternedString = ptr::null();
 

@@ -18,7 +18,7 @@ use core::ptr::{without_provenance, without_provenance_mut};
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use fbl::{Array, Vector};
-use fxt_layout::ProfilerRecordType;
+use fxt_layout::{ProfilerRecordType, RecordHeader, RecordType};
 use kprint::kprint;
 use ksync::LockToken;
 use lazy_init::{LazyInit, NoCheck};
@@ -32,7 +32,6 @@ use crate::kernel::mp::{MpIpiTarget, sync_exec};
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::thread::{signal_sample_stack, sleep_relative};
 use crate::kernel::types::cpu_num_t;
-use crate::ktrace_rs::{RecordHeader, RecordType};
 use crate::percpu_writer::Buffer;
 use crate::platform_rs::timer::{
     DurationMono, current_mono_time, timer_current_mono_ticks, zx_msec, zx_sec,

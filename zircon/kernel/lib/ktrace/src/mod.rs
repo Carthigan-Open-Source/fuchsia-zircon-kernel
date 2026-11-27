@@ -25,10 +25,9 @@ use debug::dprintf;
 pub use fxt_layout::EventType;
 use fxt_layout::{
     ArgumentHeader, ArgumentType, ContextSwitchRecordHeader, EventRecordHeader,
-    KernelObjectRecordHeader, MAGIC_VALUE, MetadataType, StringRecordHeader, StringRefHeader,
-    ThreadWakeupRecordHeader,
+    KernelObjectRecordHeader, MAGIC_VALUE, MetadataType, RecordHeader, RecordType,
+    StringRecordHeader, StringRefHeader, ThreadWakeupRecordHeader,
 };
-pub use fxt_layout::{RecordHeader, RecordType};
 use kalloc::Box;
 pub use kstring::interned_string::InternedString;
 pub use kstring::{declare_interned_string, intern_string};
@@ -88,6 +87,7 @@ const fn bufsize_mib_to_bytes(bufsize_mib: u32) -> Result<u32, u32> {
 }
 
 /// Metadata for a statically defined `kernel:*` trace category.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub struct Category {
     name: &'static str,
@@ -98,7 +98,7 @@ pub struct Category {
 impl Category {
     /// Returns the interned FXT string entry for this category's name.
     #[inline]
-    pub fn label(&self) -> &'static InternedString {
+    fn label(&self) -> &'static InternedString {
         CATEGORY_LABELS[self.id as usize]
     }
 }
@@ -114,7 +114,7 @@ macro_rules! declare_categories {
 
         $(
             #[doc = concat!("Trace category descriptor for `", $name, "`.")]
-            pub const $ident: Category = Category {
+            const $ident: Category = Category {
                 name: $name,
                 mask: $mask,
                 id: CategoryId::$ident,
@@ -570,6 +570,7 @@ impl<'a, const N: usize> KTraceScope<'a, N> {
     /// Begins a duration scope, evaluating `make_args` in this out-of-line frame before sampling
     /// the start timestamp so argument construction neither inflates the caller's stack frame nor
     /// widens the measured duration window.
+    #[doc(hidden)]
     #[inline(never)]
     #[cold]
     pub fn begin(
@@ -1023,6 +1024,7 @@ impl KTrace {
     /// Returns true if the given category is enabled in the active `KTrace` state.
     // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
     // control atomic coverage counter updates.
+    #[doc(hidden)]
     #[coverage(off)]
     #[inline]
     pub fn category_enabled(category: &Category) -> bool {

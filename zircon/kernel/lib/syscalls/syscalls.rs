@@ -119,6 +119,9 @@ fn sys_invalid_syscall(num: u64, pc: u64, vdso_code_address: usize) -> Status {
 }
 
 /// Records the start of a `kernel:syscall` trace duration for `syscall_num`.
+///
+/// Kept as a by-value `#[cold] #[inline(never)]` wrapper so `duration_begin!`'s non-`move`
+/// `outlined(|| ...)` closure does not capture `&syscall_num` onto SafeStack in `do_syscall_pre`.
 #[cold]
 #[inline(never)]
 fn ktrace_syscall_begin(syscall_num: u64) {
@@ -126,6 +129,9 @@ fn ktrace_syscall_begin(syscall_num: u64) {
 }
 
 /// Records the end of a `kernel:syscall` trace duration for `syscall_num`.
+///
+/// Kept as a by-value `#[cold] #[inline(never)]` wrapper so `duration_end!`'s non-`move`
+/// `outlined(|| ...)` closure does not capture `&syscall_num` onto SafeStack in `do_syscall_post`.
 #[cold]
 #[inline(never)]
 fn ktrace_syscall_end(syscall_num: u64) {

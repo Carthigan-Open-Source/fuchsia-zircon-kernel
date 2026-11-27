@@ -6,6 +6,7 @@
 
 /// Resolves a string parameter to an `&'static InternedString` (for literals and identifiers) or
 /// passes dynamic expressions through unchanged.
+#[doc(hidden)]
 macro_rules! resolve_string {
     ($string:ident) => {
         $string
@@ -521,7 +522,6 @@ pub(crate) use flow_step_timestamp;
 pub(crate) use instant;
 pub(crate) use kernel_object;
 pub(crate) use kernel_object_always;
-pub(crate) use resolve_string;
 pub(crate) use thread_wakeup;
 #[doc(hidden)]
-pub(crate) use {__args, __begin_scope_cond, __emit_event, resolve_category};
+pub(crate) use {__args, __begin_scope_cond, __emit_event, resolve_category, resolve_string};
