@@ -13,6 +13,8 @@ use core::cell::UnsafeCell;
 use core::ops;
 use core::sync::atomic::{AtomicI64, Ordering};
 
+use crate::arch_rs::MAX_CACHE_LINE;
+use crate::kernel::align::cpu_align_exclusive;
 use affine::{Ratio, Round};
 use debug::kernel_oops;
 use kprint::kprintln;
@@ -336,8 +338,9 @@ zr::static_assert!(core::mem::offset_of!(InstantMonoTimeAndBootTicks, boot_ticks
 ///
 /// Static default initialization is used instead of `LazyInit` because early
 /// boot logging (`printf` / `dprintf!`) calls [`current_boot_time`] before
-/// [`timer_set_ticks_to_time_ratio`] is invoked, requiring [`TICKS_TO_TIME`]
-/// to start with a valid `1:1` ratio (`Ratio::const_default()`).
+/// [`timer_set_ticks_to_time_ratio`] is invoked, requiring
+/// `TimerGlobals::ticks_to_time` to start with a valid `1:1` ratio
+/// (`Ratio::const_default()`).
 #[repr(transparent)]
 struct BootInitCell<T>(UnsafeCell<T>);
 
@@ -360,28 +363,50 @@ impl<T> BootInitCell<T> {
 // moved/copied and shared across CPUs.
 unsafe impl<T: Send + Sync> Sync for BootInitCell<T> {}
 
-/// The ratio that defines the relationship between the system's tick counter
-/// and the monotonic/boot nanosecond clocks.
-static TICKS_TO_TIME: BootInitCell<Ratio> = BootInitCell::new(Ratio::const_default());
-
-/// High-precision timer ticks per second.
-static TICKS_PER_SECOND: BootInitCell<u64> = BootInitCell::new(0);
-
-/// A modifier that converts a raw ticks counter value to a point on the monotonic ticks timeline.
-/// This modifier has three different modes of operation.
+/// Read-mostly global timer state grouped into a single exclusive cache line.
 ///
-/// 1. If the value is `ZX_TIME_INFINITE_PAST`, then the modifier is being updated and all attempts
-///    to read it should be retried.
-/// 2. If the value is positive (`> 0`), the monotonic clock is paused and this variable contains
-///    the value of the clock when it was paused.
-/// 3. If the value is non-positive (`<= 0`), the monotonic clock is ticking and this variable
-///    contains the offset between the monotonic ticks and the raw ticks counter.
-static MONO_TICKS_MODIFIER: AtomicI64 = AtomicI64::new(0);
+/// Grouping these fields in `.data.cpu_align_exclusive` prevents cross-CPU false sharing with
+/// unrelated write-heavy locks or allocators in `.data`/`.bss` and allows architectures with
+/// PC-relative addressing to share a single base register when reading multiple timer fields.
+#[repr(C)]
+struct TimerGlobals {
+    /// A modifier that converts a raw ticks counter value to a point on the monotonic ticks
+    /// timeline. This modifier has three different modes of operation:
+    ///
+    /// 1. If the value is `ZX_TIME_INFINITE_PAST`, then the modifier is being updated and all
+    ///    attempts to read it should be retried.
+    /// 2. If the value is positive (`> 0`), the monotonic clock is paused and this variable
+    ///    contains the value of the clock when it was paused.
+    /// 3. If the value is non-positive (`<= 0`), the monotonic clock is ticking and this variable
+    ///    contains the offset between the monotonic ticks and the raw ticks counter.
+    mono_ticks_modifier: AtomicI64,
+
+    /// Offset between the raw ticks counter and the boot ticks timeline.
+    boot_ticks_offset: AtomicI64,
+
+    /// The ratio that defines the relationship between the system's tick counter
+    /// and the monotonic/boot nanosecond clocks.
+    ticks_to_time: BootInitCell<Ratio>,
+
+    /// High-precision timer ticks per second.
+    ticks_per_second: BootInitCell<u64>,
+}
+
+zr::static_assert!(core::mem::size_of::<TimerGlobals>() <= MAX_CACHE_LINE);
+
+cpu_align_exclusive! {
+    static TIMER_GLOBALS: TimerGlobals = TimerGlobals {
+        mono_ticks_modifier: AtomicI64::new(0),
+        boot_ticks_offset: AtomicI64::new(0),
+        ticks_to_time: BootInitCell::new(Ratio::const_default()),
+        ticks_per_second: BootInitCell::new(0),
+    };
+}
 
 /// This threshold detects when the initial ticks offset is set to a value that is "Very Close" to
 /// setting bit 63. This would be a problem because modifying bit 63 would change the sign of the
 /// offset value, which would then break our ability to use the sign as a sentinel that indicates
-/// how the `MONO_TICKS_MODIFIER` value should be interpreted (see the comment around that variable
+/// how `TimerGlobals::mono_ticks_modifier` should be interpreted (see the comment on that field
 /// for more information on how that works).
 ///
 /// "Very Close" in this case means a value that is within approximately 10 years of setting bit
@@ -389,9 +414,6 @@ static MONO_TICKS_MODIFIER: AtomicI64 = AtomicI64::new(0);
 const TICKS_OOPS_THRESHOLD: u64 = 0x8000_0000_0000_0000
     - ((3_652_422 * 10 * 86_400 / 10_000) // 10 years of seconds
         * 10_000_000_000); // 10GHz
-
-/// Offset between the raw ticks counter and the boot ticks timeline.
-static BOOT_TICKS_OFFSET: AtomicI64 = AtomicI64::new(0);
 
 /// Synchronization flag bitmask selecting no extra memory ordering around a raw ticks read.
 pub const GET_TICKS_SYNC_FLAG_NONE: u8 = 0;
@@ -477,9 +499,9 @@ fn pause_monotonic_with(mono_modifier: &AtomicI64, read_raw_ticks: impl FnOnce()
 /// Pauses the monotonic clock.
 ///
 /// This function is safe to call concurrently with [`timer_current_mono_ticks_synchronized`], as
-/// that function will retry its read of the current ticks if the value of `MONO_TICKS_MODIFIER`
-/// is `ZX_TIME_INFINITE_PAST`, which we set it to before our update, or if it notices that the
-/// value has changed during its read.
+/// that function will retry its read of the current ticks if the monotonic modifier is
+/// `ZX_TIME_INFINITE_PAST`, which we set it to before our update, or if it notices that the value
+/// has changed during its read.
 ///
 /// The monotonic clock must not currently be paused (`!timer_is_monotonic_paused()`), and it is
 /// NOT valid to call `timer_pause_monotonic` and [`timer_unpause_monotonic`] concurrently, nor to
@@ -487,7 +509,7 @@ fn pause_monotonic_with(mono_modifier: &AtomicI64, read_raw_ticks: impl FnOnce()
 #[inline]
 pub fn timer_pause_monotonic() {
     pause_monotonic_with(
-        &MONO_TICKS_MODIFIER,
+        &TIMER_GLOBALS.get().mono_ticks_modifier,
         platform_current_raw_ticks_synchronized::<
             {
                 GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS | GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES
@@ -519,8 +541,8 @@ fn unpause_monotonic_with(mono_modifier: &AtomicI64, read_raw_ticks: impl FnOnce
 /// Unpauses the monotonic clock.
 ///
 /// This function is safe to call concurrently with [`timer_current_mono_ticks_synchronized`], as
-/// that function will retry its read of the current ticks if it notices that the value of
-/// `MONO_TICKS_MODIFIER` has changed during its read.
+/// that function will retry its read of the current ticks if it notices that the monotonic
+/// modifier has changed during its read.
 ///
 /// The monotonic clock must currently be paused (`timer_is_monotonic_paused()`), raw ticks must
 /// not have regressed since the clock was paused, and it is NOT valid to call
@@ -528,7 +550,7 @@ fn unpause_monotonic_with(mono_modifier: &AtomicI64, read_raw_ticks: impl FnOnce
 /// concurrently with itself.
 #[inline]
 pub fn timer_unpause_monotonic() {
-    unpause_monotonic_with(&MONO_TICKS_MODIFIER, platform_current_raw_ticks);
+    unpause_monotonic_with(&TIMER_GLOBALS.get().mono_ticks_modifier, platform_current_raw_ticks);
 }
 
 #[inline]
@@ -542,7 +564,7 @@ fn is_monotonic_paused_with(mono_modifier: &AtomicI64) -> bool {
 /// Intended to be used in asserts. Does not synchronize-with anything.
 #[inline]
 pub fn timer_is_monotonic_paused() -> bool {
-    is_monotonic_paused_with(&MONO_TICKS_MODIFIER)
+    is_monotonic_paused_with(&TIMER_GLOBALS.get().mono_ticks_modifier)
 }
 
 pub use crate::kernel::timer::timer_tick;
@@ -627,7 +649,7 @@ pub fn timer_current_mono_ticks_synchronized<const FLAGS: u8>() -> InstantMonoTi
     }
     const LOAD_SYNC: u8 =
         GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS | GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_LOADS;
-    current_mono_ticks_with(&MONO_TICKS_MODIFIER, || {
+    current_mono_ticks_with(&TIMER_GLOBALS.get().mono_ticks_modifier, || {
         match (
             (FLAGS & GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES) != 0,
             (FLAGS & GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES) != 0,
@@ -653,10 +675,12 @@ pub fn timer_current_mono_ticks_synchronized<const FLAGS: u8>() -> InstantMonoTi
 /// High-precision timer ticks per second.
 #[inline]
 pub fn ticks_per_second() -> i64 {
-    // SAFETY: `TICKS_PER_SECOND` is only written at most once in `timer_set_ticks_to_time_ratio`
-    // while running on the boot CPU with interrupts disabled and before secondary CPUs start, so
-    // no interrupt handler or other CPU can run this read concurrently with that write.
-    unsafe { *TICKS_PER_SECOND.as_ptr() as i64 }
+    // SAFETY: `TIMER_GLOBALS.get().ticks_per_second.as_ptr()` points to the initialized, aligned
+    // `u64` inside the static `BootInitCell`. It is written at most once in
+    // `timer_set_ticks_to_time_ratio` on the boot CPU with interrupts disabled before secondary
+    // CPUs start, so no interrupt handler or other CPU can run this read concurrently with that
+    // write.
+    unsafe { *TIMER_GLOBALS.get().ticks_per_second.as_ptr() as i64 }
 }
 
 #[inline]
@@ -665,7 +689,7 @@ fn current_boot_ticks_with(
     mut read_raw_ticks: impl FnMut() -> zx_ticks_t,
 ) -> InstantBootTicks {
     loop {
-        // `Relaxed` suffices because `BOOT_TICKS_OFFSET` is written only once during single-CPU
+        // `Relaxed` suffices because `boot_ticks_offset` is written only once during single-CPU
         // early boot with interrupts disabled before secondary CPUs start. The `off1 == off2`
         // check only brackets the raw ticks read when callers supply load-sync flags; under
         // `GET_TICKS_SYNC_FLAG_NONE`, soundness relies on boot-only initialization.
@@ -689,7 +713,10 @@ pub fn timer_current_boot_ticks_synchronized<const FLAGS: u8>() -> InstantBootTi
     const {
         assert!(FLAGS & !ALL_GET_TICKS_SYNC_FLAGS == 0, "Unsupported GET_TICKS_SYNC_FLAG bits");
     }
-    current_boot_ticks_with(&BOOT_TICKS_OFFSET, platform_current_raw_ticks_synchronized::<FLAGS>)
+    current_boot_ticks_with(
+        &TIMER_GLOBALS.get().boot_ticks_offset,
+        platform_current_raw_ticks_synchronized::<FLAGS>,
+    )
 }
 
 /// Returns the current boot time in ticks.
@@ -755,10 +782,12 @@ pub fn current_mono_time_and_boot_ticks() -> InstantMonoTimeAndBootTicks {
 /// source has been selected and characterized.
 #[inline]
 pub fn timer_get_ticks_to_time_ratio() -> Ratio {
-    // SAFETY: `TICKS_TO_TIME` is only written at most once in `timer_set_ticks_to_time_ratio`
-    // while running on the boot CPU with interrupts disabled and before secondary CPUs start, so
-    // no interrupt handler or other CPU can run this read concurrently with that write.
-    unsafe { *TICKS_TO_TIME.as_ptr() }
+    // SAFETY: `TIMER_GLOBALS.get().ticks_to_time.as_ptr()` points to the initialized, aligned
+    // `Ratio` inside the static `BootInitCell`. It is written at most once in
+    // `timer_set_ticks_to_time_ratio` on the boot CPU with interrupts disabled before secondary
+    // CPUs start, so no interrupt handler or other CPU can run this read concurrently with that
+    // write.
+    unsafe { *TIMER_GLOBALS.get().ticks_to_time.as_ptr() }
 }
 
 /// Access the platform specific offset from the raw ticks timeline to the monotonic ticks
@@ -769,7 +798,7 @@ pub fn timer_get_ticks_to_time_ratio() -> Ratio {
 pub fn timer_get_mono_ticks_offset() -> i64 {
     // `Relaxed` suffices because callers only read this standalone offset while the monotonic
     // clock is not being paused/unpaused concurrently.
-    let offset: zx_ticks_t = MONO_TICKS_MODIFIER.load(Ordering::Relaxed);
+    let offset: zx_ticks_t = TIMER_GLOBALS.get().mono_ticks_modifier.load(Ordering::Relaxed);
     debug_assert!(offset <= 0);
     offset
 }
@@ -777,9 +806,9 @@ pub fn timer_get_mono_ticks_offset() -> i64 {
 /// Access the offset from the raw ticks timeline to the boot ticks timeline.
 #[inline]
 pub fn timer_get_boot_ticks_offset() -> i64 {
-    // `Relaxed` suffices because `BOOT_TICKS_OFFSET` is written once during single-CPU boot and
+    // `Relaxed` suffices because `boot_ticks_offset` is written once during single-CPU boot and
     // is read-only thereafter.
-    BOOT_TICKS_OFFSET.load(Ordering::Relaxed)
+    TIMER_GLOBALS.get().boot_ticks_offset.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -820,9 +849,10 @@ fn current_mono_and_boot_ticks_with(
 /// current value of both timelines.
 #[inline]
 pub fn timer_current_mono_and_boot_ticks() -> CurrentTicksObservation {
+    let globals = TIMER_GLOBALS.get();
     current_mono_and_boot_ticks_with(
-        &BOOT_TICKS_OFFSET,
-        &MONO_TICKS_MODIFIER,
+        &globals.boot_ticks_offset,
+        &globals.mono_ticks_modifier,
         platform_current_raw_ticks_synchronized::<
             {
                 GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS
@@ -845,18 +875,21 @@ pub fn timer_current_mono_and_boot_ticks() -> CurrentTicksObservation {
 /// call.
 #[inline]
 pub unsafe fn timer_set_ticks_to_time_ratio(ticks_to_time: Ratio) {
+    let globals = TIMER_GLOBALS.get();
     // ASSERT that we are not calling this function twice.  Once set, this ratio
     // may not change.
-    // SAFETY: The caller upholds the at-most-once, single-CPU contract with interrupts disabled
-    // before secondary CPUs are started, and ensures no concurrent reader (including interrupt
-    // handlers) accesses `TICKS_TO_TIME` or `TICKS_PER_SECOND` during this call.
+    // SAFETY: `globals.ticks_to_time.as_ptr()` and `globals.ticks_per_second.as_ptr()` point to
+    // initialized, aligned fields inside the static `TIMER_GLOBALS`. The caller upholds the
+    // at-most-once, single-CPU contract with interrupts disabled before secondary CPUs are
+    // started, and ensures no concurrent reader (including interrupt handlers) accesses these
+    // fields during this call.
     unsafe {
-        debug_assert!(*TICKS_PER_SECOND.as_ptr() == 0);
+        debug_assert!(*globals.ticks_per_second.as_ptr() == 0);
         debug_assert!(ticks_to_time.numerator() != 0);
         debug_assert!(ticks_to_time.denominator() != 0);
-        *TICKS_TO_TIME.as_ptr() = ticks_to_time;
-        *TICKS_PER_SECOND.as_ptr() =
-            (*TICKS_TO_TIME.as_ptr()).inverse().scale::<{ Round::DOWN }>(zx_sec(1)) as u64;
+        *globals.ticks_to_time.as_ptr() = ticks_to_time;
+        *globals.ticks_per_second.as_ptr() =
+            (*globals.ticks_to_time.as_ptr()).inverse().scale::<{ Round::DOWN }>(zx_sec(1)) as u64;
     }
 }
 
@@ -928,13 +961,14 @@ pub fn timer_set_initial_ticks(ticks: u64) {
     // Negate the value to yield a signed offset that later be added to an observed counter register
     // value.
     let offset: zx_ticks_t = (ticks as zx_ticks_t).wrapping_neg();
+    let globals = TIMER_GLOBALS.get();
     // `Relaxed` suffices because this runs on the boot CPU with interrupts disabled before
     // secondary CPUs start; secondary CPU startup synchronizes visibility.
-    MONO_TICKS_MODIFIER.store(offset, Ordering::Relaxed);
-    // `Relaxed` suffices for the same single-CPU boot-time reason as `MONO_TICKS_MODIFIER`.
-    BOOT_TICKS_OFFSET.store(offset, Ordering::Relaxed);
+    globals.mono_ticks_modifier.store(offset, Ordering::Relaxed);
+    // `Relaxed` suffices for the same single-CPU boot-time reason as `mono_ticks_modifier`.
+    globals.boot_ticks_offset.store(offset, Ordering::Relaxed);
 
-    // Because `BOOT_TICKS_OFFSET` is used to compute the current time, defer printing until after
+    // Because `boot_ticks_offset` is used to compute the current time, defer printing until after
     // it has been set to ensure the resulting log message timestamp makes sense.
     kprintln!("timer: initial offset is {}", offset);
 }
@@ -959,7 +993,7 @@ fn convert_mono_to_raw_ticks_with(
 /// Returns the raw ticks value if the monotonic clock is not paused, and `None` if it is.
 #[inline]
 pub fn timer_convert_mono_to_raw_ticks(mono_ticks: InstantMonoTicks) -> Option<i64> {
-    convert_mono_to_raw_ticks_with(&MONO_TICKS_MODIFIER, mono_ticks)
+    convert_mono_to_raw_ticks_with(&TIMER_GLOBALS.get().mono_ticks_modifier, mono_ticks)
 }
 
 /// Sets the calling CPU's hardware oneshot timer, which is responsible for calling `timer_tick()`
@@ -1040,22 +1074,30 @@ mod tests {
         AtomicI64, DurationMono, GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS,
         GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES, GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_LOADS,
         GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES, GET_TICKS_SYNC_FLAG_NONE, InstantBoot,
-        InstantMono, InstantMonoTicks, Ordering, Round, TICKS_OOPS_THRESHOLD, ZX_TIME_INFINITE,
-        ZX_TIME_INFINITE_PAST, convert_mono_to_raw_ticks_with, current_boot_ticks,
-        current_boot_ticks_with, current_boot_time, current_mono_and_boot_ticks_with,
-        current_mono_and_boot_time, current_mono_ticks, current_mono_ticks_with, current_mono_time,
-        current_mono_time_and_boot_ticks, is_monotonic_paused_with, pause_monotonic_with,
-        platform_current_raw_ticks, rust_current_boot_ticks, rust_current_boot_time,
-        rust_current_mono_ticks, rust_current_mono_time, rust_ticks_per_second, ticks_per_second,
+        InstantMono, InstantMonoTicks, Ordering, Round, TICKS_OOPS_THRESHOLD, TIMER_GLOBALS,
+        ZX_TIME_INFINITE, ZX_TIME_INFINITE_PAST, convert_mono_to_raw_ticks_with,
+        current_boot_ticks, current_boot_ticks_with, current_boot_time,
+        current_mono_and_boot_ticks_with, current_mono_and_boot_time, current_mono_ticks,
+        current_mono_ticks_with, current_mono_time, current_mono_time_and_boot_ticks,
+        is_monotonic_paused_with, pause_monotonic_with, platform_current_raw_ticks,
+        rust_current_boot_ticks, rust_current_boot_time, rust_current_mono_ticks,
+        rust_current_mono_time, rust_ticks_per_second, ticks_per_second,
         timer_convert_mono_to_raw_ticks, timer_current_boot_ticks_synchronized,
         timer_current_mono_and_boot_ticks, timer_current_mono_ticks_synchronized,
         timer_get_boot_ticks_offset, timer_get_mono_ticks_offset, timer_get_ticks_to_time_ratio,
         timer_is_monotonic_paused, unpause_monotonic_with, zx_sec,
     };
+    use crate::kernel::align::is_in_cpu_align_exclusive;
     use core::sync::atomic::compiler_fence;
     use unittest::{
         assert_eq, assert_false, assert_ge, assert_gt, assert_le, assert_true, unwrap_some,
     };
+
+    /// Test that global timer state occupies an exclusive cache line.
+    #[test]
+    fn test_timer_globals_cache_line_exclusive() {
+        assert_true!(is_in_cpu_align_exclusive(&raw const TIMER_GLOBALS));
+    }
 
     /// Orders barrier-free hardware counter reads against surrounding tick observations on all
     /// architectures (`dsb sy` + `isb` on ARM64, `fence iorw, iorw` + `fence.i` on RISC-V, and

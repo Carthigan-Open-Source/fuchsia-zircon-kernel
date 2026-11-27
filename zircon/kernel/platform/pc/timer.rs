@@ -196,17 +196,47 @@ fn current_ticks_pit() -> zx_ticks_t {
     PIT_TICKS.load(Ordering::Relaxed) as zx_ticks_t
 }
 
+/// Cold fallback for reading non-TSC wall clock sources (`Unselected`, `Pit`, `Hpet`).
+///
+/// Outlined out of [`platform_current_raw_ticks_synchronized`] so hot TSC callers do not duplicate
+/// non-TSC branching or clobber a register to hold `WALL_CLOCK` on the fast path.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[cold]
+#[inline(never)]
+fn platform_current_raw_ticks_non_tsc() -> zx_ticks_t {
+    // SAFETY: `WALL_CLOCK` is initialized at most once during single-threaded boot in
+    // `pc_init_timer` (with interrupts disabled before secondary CPUs start) and is read-only
+    // thereafter; it always holds a valid `ClockSource` variant.
+    match unsafe { WALL_CLOCK } {
+        ClockSource::Unselected => 0,
+        ClockSource::Pit => {
+            // Right now, the PIT is just a global counter incremented by an IRQ handler
+            // when the interrupt timer fires once per msec.
+            current_ticks_pit()
+        }
+        ClockSource::Hpet => {
+            // TODO(johngro): Research and apply any barriers required to
+            // synchronize observations of the HPET with the instruction pipeline.
+            // Right now, we almost never use the HPET as our reference, which
+            // somewhat lowers the priority of this issue.
+            current_ticks_hpet()
+        }
+        ClockSource::Tsc => unimplemented!(),
+    }
+}
+
 /// Reads a platform-specific ticks counter synchronized according to `FLAGS`.
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
 #[inline]
 pub fn platform_current_raw_ticks_synchronized<const FLAGS: u8>() -> zx_ticks_t {
+    // Directly call the ticks functions to avoid the cost of a virtual (indirect) call.
     // SAFETY: `WALL_CLOCK` is initialized once during single-threaded boot in `pc_init_timer`
     // and is read-only thereafter.
-    let wall_clock = unsafe { WALL_CLOCK };
-    // Directly call the ticks functions to avoid the cost of a virtual (indirect) call.
-    if wall_clock == ClockSource::Tsc {
+    if unsafe { WALL_CLOCK } == ClockSource::Tsc {
         // See "Intel® 64 and IA-32 Architectures Software Developer’s Manual Vol.
         // 2B Section 4.3", specifically the entries for RDTSC and RDTSCP for a
         // description of the serialization properties of the instructions which
@@ -252,47 +282,29 @@ pub fn platform_current_raw_ticks_synchronized<const FLAGS: u8>() -> zx_ticks_t 
         ret
     } else {
         core::hint::cold_path();
-        match wall_clock {
-            ClockSource::Unselected => 0,
-            ClockSource::Pit | ClockSource::Hpet => {
-                // On x86-TSO, hardware prevents Load-Load and Load-Store reordering, so reading
-                // the PIT counter or HPET register does not need extra hardware barriers for
-                // load ordering. However, `device_memory_barrier` is still required against
-                // Store-Load reordering (e.g., `MONO_TICKS_MODIFIER = ZX_TIME_INFINITE_PAST` in
-                // `timer_pause_monotonic`) and compiler DSE/reordering, and `compiler_fence` is
-                // required against compiler reordering and load coalescing once inlined.
-                if (FLAGS & GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES) != GET_TICKS_SYNC_FLAG_NONE {
-                    device_memory_barrier();
-                } else if (FLAGS & GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS)
-                    != GET_TICKS_SYNC_FLAG_NONE
-                {
-                    compiler_fence(Ordering::SeqCst);
-                }
-
-                let ret = if wall_clock == ClockSource::Pit {
-                    // Right now, the PIT is just a global counter incremented by an IRQ handler
-                    // when the interrupt timer fires once per msec.
-                    current_ticks_pit()
-                } else {
-                    // TODO(johngro): Research and apply any barriers required to
-                    // synchronize observations of the HPET with the instruction pipeline.
-                    // Right now, we almost never use the HPET as our reference, which
-                    // somewhat lowers the priority of this issue.
-                    current_ticks_hpet()
-                };
-
-                if (FLAGS
-                    & (GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_LOADS
-                        | GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES))
-                    != GET_TICKS_SYNC_FLAG_NONE
-                {
-                    compiler_fence(Ordering::SeqCst);
-                }
-
-                ret
-            }
-            ClockSource::Tsc => unimplemented!(),
+        // On x86-TSO, hardware prevents Load-Load and Load-Store reordering, so reading the
+        // PIT counter or HPET register does not need extra hardware barriers for load
+        // ordering. However, `device_memory_barrier` is still required against Store-Load
+        // reordering (e.g., setting the monotonic modifier to `ZX_TIME_INFINITE_PAST` in
+        // `timer_pause_monotonic`) and compiler DSE/reordering, and `compiler_fence` is
+        // required against compiler reordering and load coalescing across the outlined helper.
+        if (FLAGS & GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_STORES) != GET_TICKS_SYNC_FLAG_NONE {
+            device_memory_barrier();
+        } else if (FLAGS & GET_TICKS_SYNC_FLAG_AFTER_PREVIOUS_LOADS) != GET_TICKS_SYNC_FLAG_NONE {
+            compiler_fence(Ordering::SeqCst);
         }
+
+        let ret = platform_current_raw_ticks_non_tsc();
+
+        if (FLAGS
+            & (GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_LOADS
+                | GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES))
+            != GET_TICKS_SYNC_FLAG_NONE
+        {
+            compiler_fence(Ordering::SeqCst);
+        }
+
+        ret
     }
 }
 
