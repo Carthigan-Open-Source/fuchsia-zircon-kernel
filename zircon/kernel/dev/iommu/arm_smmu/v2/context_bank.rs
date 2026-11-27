@@ -103,6 +103,13 @@ pub const UNUSED_ASID: u16 = 0xFFFF;
 /// `MAIRn` attribute encoding for normal memory, inner and outer write-back cacheable.
 pub const MAIR_ATTR_NORMAL_WB: u32 = 0xff;
 
+/// `CBAR.MemAttr` value with which the stage 2 attribute step of a stage 1 bank changes
+/// nothing: inner and outer write-back, the weakest memory type. See [`ContextBank::cbar_stage1`].
+pub const CBAR_MEMATTR_NO_EFFECT: u32 = 0b1111;
+/// `CBAR.BPSHCFG` value with which the stage 2 attribute step of a stage 1 bank changes
+/// nothing: non-shareable, the weakest. See [`ContextBank::cbar_stage1`].
+pub const CBAR_BPSHCFG_NON_SHAREABLE: u32 = 0b11;
+
 /// `TCR2.SEP` value: take the sign bit of an input address from where the upstream bus has it
 /// (IHI 0062D.c sections 1.6.4 and 16.5.39). See `ContextBank::disable_regs_no_tlbi`.
 pub const TCR2_SEP_UPSTREAM: u32 = 0b111;
@@ -784,11 +791,9 @@ impl ContextBank {
             // the MMU be enabled first. There is no need (just now) to allocate any PTEs or enable
             // any TTBRs. That will happen when we pin our first block of memory.
             BtiMode::Translation => {
-                CbarS1TS2Bypass::from_value(0)
-                    .set_cbar_type(CbarType::S1TS2Bypass) // Bypass mode
-                    .set_bpshcfg(3) // Non-shareable
-                    //.set_irptndx(0) // We only support SMMUv2, which has an interrupt
-                    .write_at(&self.gr1_base, self.cb_ndx); // per context bank, and IRPTNDX is ignored.
+                // (`IRPTNDX` is left at zero: we only support SMMUv2, which has an interrupt per
+                // context bank, and ignores it.)
+                Self::cbar_stage1().write_at(&self.gr1_base, self.cb_ndx);
 
                 debug_assert!(!self.ttbrs[0].enabled);
                 debug_assert_ne!(self.ttbrs[0].ttbr_paddr, 0);
@@ -821,11 +826,9 @@ impl ContextBank {
             }
 
             BtiMode::Bypass => {
-                CbarS1TS2Bypass::from_value(0)
-                    .set_cbar_type(CbarType::S1TS2Bypass) // Bypass mode
-                    .set_bpshcfg(3) // Non-shareable
-                    //.set_irptndx(0) // We only support SMMUv2, which has an interrupt
-                    .write_at(&self.gr1_base, self.cb_ndx); // per context bank, and IRPTNDX is ignored.
+                // (`IRPTNDX` is left at zero: we only support SMMUv2, which has an interrupt per
+                // context bank, and ignores it.)
+                Self::cbar_stage1().write_at(&self.gr1_base, self.cb_ndx);
 
                 Sctlr::from_value(0)
                     //.set_m(0)     // - MMU Disabled
@@ -992,7 +995,7 @@ impl ContextBank {
         // (The global registers are another matter, and are decided one by one: see
         // `SmmuV2::init`.)
         Cba2r::from_value(0).set_va64(Cba2rVa64::Va64).write_at(&gr1_base, cb_ndx);
-        Cbar::from_value(0).set_cbar_type(CbarType::S1TS2Bypass).write_at(&gr1_base, cb_ndx);
+        Self::cbar_stage1().write_at(&gr1_base, cb_ndx);
         SmmuEnv::device_memory_barrier();
 
         // `TCR`, whole. Page table walking is disabled for both TTBRs: if any transaction makes
@@ -1066,9 +1069,9 @@ impl ContextBank {
             .write_to(&cb_base);
 
         // The memory attributes. Every leaf descriptor we write uses attribute index 0
-        // (`vmsav8_64`), so `MAIR0` attribute 0 is the memory type of every transaction the
-        // bank translates: normal, write-back cacheable. The other seven are not used, and are
-        // zero.
+        // (`vmsav8_64`), so `MAIR0` attribute 0 is the stage 1 memory type of every transaction
+        // the bank translates: normal, write-back cacheable. (What leaves the SMMU also depends
+        // on `CBAR`: see `cbar_stage1`.) The other seven are not used, and are zero.
         Mair0::from_value(0).set_attr0(MAIR_ATTR_NORMAL_WB).write_to(&cb_base);
         Mair1::from_value(0).write_to(&cb_base);
 
@@ -1127,6 +1130,41 @@ impl ContextBank {
         // start life in fault mode, with someone else's fault reported under its name. The
         // syndrome is zeroed; the status bits are cleared by writing ones to them.
         Self::clear_fault_regs(gr1_base, cb_base, cb_ndx);
+    }
+
+    /// `SMMU_CBARn` for a bank of ours: a stage 1 context with stage 2 bypass, whose stage 2
+    /// attribute step does nothing.
+    ///
+    /// **The rule is that a device's own transaction attributes go downstream as the device
+    /// presented them, wherever that cannot let the device reach memory it should not.** None of
+    /// memory type, shareability and the allocation hints can do that, so none of them is ours
+    /// to change. (The one attribute we do override is the privilege, in `S2CR`, because it
+    /// decides which permissions apply.)
+    ///
+    /// For this kind of bank the stage 2 memory attributes come from `CBAR` itself, and they
+    /// "can only strengthen memory types" (IHI 0062D.c section 2.4). `MemAttr` at zero, which
+    /// is what an unwritten field holds, is Device-nGnRnE, the strongest type there is: every
+    /// transaction through the bank would leave the SMMU as Device memory, whatever it was.
+    /// The same section says how to make the step do nothing: `MemAttr = 0b1111` (inner and
+    /// outer write-back, the weakest) and `BPSHCFG = 0b11` (non-shareable, the weakest), with
+    /// the allocation hints at their defaults.
+    ///
+    /// What then goes downstream:
+    ///
+    /// - Through a bank which does not translate (passthru; `SCTLR.M == 0`): what the device
+    ///   presented, unchanged. `S2CR` and `SCTLR` are both left at "default" (`MTCFG == 0`).
+    /// - Through a bank which translates (enforced): the memory type, shareability, and
+    ///   allocation hints all come from the stage 1 leaf descriptor and `MAIR0` attribute 0
+    ///   (normal write-back with read/write-allocate, leaf `SH = 0b00` Non-shareable), not from
+    ///   the device. That is the architecture and not a choice made here: "when a stage 1
+    ///   descriptor specifies the attributes, this overrides all attributes except those used for
+    ///   permission checking".
+    fn cbar_stage1() -> CbarS1TS2Bypass {
+        let mut cbar = CbarS1TS2Bypass::from_value(0);
+        cbar.set_cbar_type(CbarType::S1TS2Bypass)
+            .set_mem_attr(CBAR_MEMATTR_NO_EFFECT)
+            .set_bpshcfg(CBAR_BPSHCFG_NON_SHAREABLE);
+        cbar
     }
 
     /// Static helper that validates `cb_ndx` is available in `smmu` and disables its hardware

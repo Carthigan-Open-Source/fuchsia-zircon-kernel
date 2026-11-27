@@ -1066,6 +1066,16 @@ inherits from whatever a bootloader or firmware left:
   the memory attributes. `ACTLR` is the exception because it is IMPLEMENTATION DEFINED: the
   driver has no value of its own for it, and its reset value carries settings which matter on
   real hardware.
+  A device's own transaction attributes (memory type, shareability, allocation hints) are meant
+  to go downstream as the device presented them, since none of them can let it reach memory it
+  should not. `CBAR` is therefore written so that its stage 2 attribute step changes nothing
+  (`MemAttr = 0b1111`, `BPSHCFG = 0b11`; left at zero it would turn every transaction into
+  Device memory). A passthru BTI's transactions then leave the SMMU exactly as they arrived. A
+  translating BTI's cannot: by the architecture a stage 1 translation takes its memory type,
+  shareability, and allocation hints from the translation table descriptor and `MAIR0` (the
+  driver programs normal write-back with read/write-allocate in `MAIR0` attribute 0 and leaf
+  `SH = 0b00`, Non-shareable). The one attribute the driver overrides on purpose is the privilege,
+  which decides which permissions apply.
 - **Of a context bank adopted from a bootloader (a handoff stream): everything.** The opposite
   rule applies: it is running a device the bootloader set up, and nothing of its stream or
   translation registers is changed (any stale fault status/syndrome is cleared before setting

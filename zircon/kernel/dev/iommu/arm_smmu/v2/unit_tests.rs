@@ -490,7 +490,9 @@ pub fn test_context_bank() -> bool {
     // Pre-populate stale Stage-2 `CBAR`, `CBA2R.MONC`/`VMID16`, stale writable CB registers,
     // an `ACTLR` sentinel, and fault status/syndrome on CB #1 to verify `create_and_lockdown`
     // rewrites the architectural registers cleanly while leaving `ACTLR` untouched.
-    use super::context_bank::{MAIR_ATTR_NORMAL_WB, TCR2_SEP_UPSTREAM};
+    use super::context_bank::{
+        CBAR_BPSHCFG_NON_SHAREABLE, CBAR_MEMATTR_NO_EFFECT, MAIR_ATTR_NORMAL_WB, TCR2_SEP_UPSTREAM,
+    };
     use super::smmu::SmmuV2;
     let cb1_base = smmu.get_cb_base(1);
     let actlr_sentinel: u32 = 0xa5a5_5a5a;
@@ -517,6 +519,8 @@ pub fn test_context_bank() -> bool {
     check_eq!(cb.cb_ndx(), 1);
     check_eq!(cb.asid(), ContextBank::UPPER_ASID_BITS | 1);
     check_eq!(gr1::Cbar::read_at(&gr1_base, 1).cbar_type(), CbarType::S1TS2Bypass);
+    check_eq!(gr1::CbarS1TS2Bypass::read_at(&gr1_base, 1).mem_attr(), CBAR_MEMATTR_NO_EFFECT);
+    check_eq!(gr1::CbarS1TS2Bypass::read_at(&gr1_base, 1).bpshcfg(), CBAR_BPSHCFG_NON_SHAREABLE);
     check_eq!(gr1::Cba2r::read_at(&gr1_base, 1).va64(), Cba2rVa64::Va64);
     check_eq!(gr1::Cba2r::read_at(&gr1_base, 1).monc(), 0);
     check_eq!(gr1::Cba2r::read_at(&gr1_base, 1).vmid16(), 0);
@@ -586,6 +590,8 @@ pub fn test_context_bank() -> bool {
     check_eq!(cb.mode(), BtiMode::Bypass);
     check_eq!(cb.aspace_size(), 1u64 << 48);
     check_eq!(gr1::Cbar::read_at(&gr1_base, 1).cbar_type(), CbarType::S1TS2Bypass);
+    check_eq!(gr1::CbarS1TS2Bypass::read_at(&gr1_base, 1).mem_attr(), CBAR_MEMATTR_NO_EFFECT);
+    check_eq!(gr1::CbarS1TS2Bypass::read_at(&gr1_base, 1).bpshcfg(), CBAR_BPSHCFG_NON_SHAREABLE);
     check_eq!(s1cbr::Sctlr::read_from(&cb1_base).m(), 0);
     check_eq!(s1cbr::Sctlr::read_from(&cb1_base).hupcf(), 1);
 
@@ -608,6 +614,9 @@ pub fn test_context_bank() -> bool {
     cb.attach_aspace(&aspace);
     cb.set_mode(smmu.name, BtiMode::Translation);
     check_eq!(cb.mode(), BtiMode::Translation);
+    check_eq!(gr1::Cbar::read_at(&gr1_base, 1).cbar_type(), CbarType::S1TS2Bypass);
+    check_eq!(gr1::CbarS1TS2Bypass::read_at(&gr1_base, 1).mem_attr(), CBAR_MEMATTR_NO_EFFECT);
+    check_eq!(gr1::CbarS1TS2Bypass::read_at(&gr1_base, 1).bpshcfg(), CBAR_BPSHCFG_NON_SHAREABLE);
     check_eq!(cb.aspace_size(), 1u64 << (64 - DEFAULT_TCR_T0SZ));
     check!(cb.ttbrs()[0].enabled);
     check_eq!(cb.ttbrs()[0].ttbr_paddr, aspace.root_tt_paddr());
@@ -1554,6 +1563,14 @@ pub fn test_smmu_v2_hardening() -> bool {
         }
 
         check_eq!(gr1::Cbar::read_at(&gr1_base, 4).cbar_type(), CbarType::S1TS2Bypass);
+        check_eq!(
+            gr1::CbarS1TS2Bypass::read_at(&gr1_base, 4).mem_attr(),
+            super::context_bank::CBAR_MEMATTR_NO_EFFECT
+        );
+        check_eq!(
+            gr1::CbarS1TS2Bypass::read_at(&gr1_base, 4).bpshcfg(),
+            super::context_bank::CBAR_BPSHCFG_NON_SHAREABLE
+        );
         check_eq!(s1cbr::Sctlr::read_from(&cb4_base).m(), 1);
         check_eq!(s1cbr::Sctlr::read_from(&cb4_base).hupcf(), 1);
         check_eq!(s1cbr::Ttbr0_64Bit::read_from(&cb4_base).asid(), UNUSED_ASID as u64);
