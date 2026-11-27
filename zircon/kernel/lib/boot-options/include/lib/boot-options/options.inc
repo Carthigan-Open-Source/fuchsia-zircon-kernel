@@ -606,12 +606,12 @@ When disabled, certain debugging-related syscalls will fail with
 `ZX_ERR_NOT_SUPPORTED`. These are:
 
 * `zx_debug_send_command()`
-* `zx_ktrace_control()`
-* `zx_ktrace_init()`
-* `zx_ktrace_read()`
-* `zx_mtrace_control()`
 * `zx_object_get_property()` with `ZX_PROP_PROCESS_HW_TRACE_CONTEXT_ID`
 * `zx_process_write_memory()`
+* `zx_sampler_create()`
+* `zx_sampler_read()`
+* `zx_sampler_start()`
+* `zx_sampler_stop()`
 * `zx_thread_write_state()` (When using the `ZX_THREAD_STATE_DEBUG_REGS` kind.)
 * `zx_vmo_op_range()` with `ZX_VMO_OP_CACHE_INVALIDATE`
 )""")
@@ -678,8 +678,8 @@ This option specifies the number of megabytes allocated for ktrace records.
 
 DEFINE_OPTION("ktrace.grpmask", uint32_t, ktrace_grpmask, {0x000}, R"""(
 This option specifies what ktrace records are emitted.
-The value is a bitmask of KTRACE\_GRP\_\* values from zircon/ktrace.h.
-Hex values may be specified as 0xnnn.
+The value is a bitmask of KTRACE\_GRP\_\* values from lib/zircon-internal/ktrace.h.
+Hex values may be specified as 0xnnnn.
 )""")
 
 DEFINE_OPTION("kernel.memory-limit-dbg", bool, memory_limit_dbg, {true}, R"""(
