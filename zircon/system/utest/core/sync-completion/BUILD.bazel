@@ -15,6 +15,7 @@ fx_cc_library(
     ],
     configs = ["//build/config:all_source"],
     implementation_deps = [
+        "//sdk/lib/fit",
         "//zircon/system/ulib/sync",
         "//zircon/system/ulib/sync:sync-cpp",
         "//zircon/system/ulib/zxtest",

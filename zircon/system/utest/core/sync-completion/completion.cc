@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/fit/defer.h>
 #include <lib/sync/completion.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/time.h>
@@ -15,6 +16,7 @@
 #include <zircon/threads.h>
 
 #include <array>
+#include <atomic>
 #include <limits>
 
 #include <zxtest/zxtest.h>
@@ -31,9 +33,10 @@ struct TestThread {
     ZX_ASSERT(completion_ == nullptr);
     ZX_ASSERT(completion != nullptr);
 
-    // Remember our deadline, and make sure that our exited flag has been
-    // cleared before starting the thread.
+    // Remember our deadline, and make sure that our entered_wait and exited
+    // flags have been cleared before starting the thread.
     deadline_ = deadline;
+    entered_wait_.store(false);
     exited_.store(false);
 
     auto thunk = [](void* ctx) -> int {
@@ -65,17 +68,37 @@ struct TestThread {
     completion_ = nullptr;
   }
 
+  // Reports whether the thread is blocked on a futex inside of its call to
+  // sync_completion_wait_deadline().
+  //
+  // Observing ZX_THREAD_STATE_BLOCKED_FUTEX alone is not enough to know this.
+  // Before it ever reaches DoBlock(), a new thread may briefly block on futexes
+  // which have nothing to do with our completion (for example, locks taken by
+  // libc or by a sanitizer runtime during thread startup).
+  //
+  // sync_completion_wait_deadline() blocks on no futex other than the one it is
+  // waiting on (the completion's futex, or the futex it was requeued to).  So if
+  // the thread had already set |entered_wait_| before we sampled its state, and
+  // had not yet set |exited_| afterwards, then a BLOCKED_FUTEX state must have
+  // come from inside of the wait operation.  The order of these operations
+  // matters: |entered_wait_| must be loaded before the thread state is sampled,
+  // and |exited_| must be loaded after.
   zx_status_t IsBlockedOnFutex(bool* out_is_blocked) const {
     if (completion_ == nullptr) {
       return ZX_ERR_BAD_STATE;
     }
 
+    const bool entered_wait = entered_wait_.load(std::memory_order_acquire);
+
     zx_info_thread_t info;
     zx_status_t status = zx_object_get_info(thrd_get_zx_handle(thread_), ZX_INFO_THREAD, &info,
                                             sizeof(info), nullptr, nullptr);
-    *out_is_blocked = (info.state == ZX_THREAD_STATE_BLOCKED_FUTEX);
+    if (status != ZX_OK) {
+      return status;
+    }
 
-    return status;
+    *out_is_blocked = entered_wait && (info.state == ZX_THREAD_STATE_BLOCKED_FUTEX) && !exited();
+    return ZX_OK;
   }
 
   zx_status_t status() const { return status_.load(); }
@@ -84,6 +107,7 @@ struct TestThread {
 
  private:
   int DoBlock() {
+    entered_wait_.store(true, std::memory_order_release);
     status_.store(sync_completion_wait_deadline(completion_, deadline_.get()));
     exited_.store(true);
     return 0;
@@ -95,6 +119,7 @@ struct TestThread {
 
   sync_completion_t* completion_ = nullptr;
   std::atomic<zx_status_t> status_;
+  std::atomic<bool> entered_wait_{false};
   std::atomic<bool> exited_{true};
 };
 
@@ -270,6 +295,13 @@ TEST(SyncCompletionTest, SignalRequeue) {
 
   // Move them over to a different futex using the re-queue hook.
   zx_futex_t futex = 0;
+
+  // Once the threads have been requeued, ~TestThread can no longer wake them;
+  // it signals |completion|, but they are now waiting on |futex|.  Make sure
+  // that they are always woken before |threads| is joined, even if one of the
+  // assertions below fails and we return early.
+  auto wake_requeued = fit::defer([&futex] { zx_futex_wake(&futex, UINT32_MAX); });
+
   sync_completion_signal_requeue(&completion, &futex, ZX_HANDLE_INVALID);
 
   // Wait for a bit and make sure no one has woken up yet.  Note that this

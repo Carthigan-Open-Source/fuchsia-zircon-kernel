@@ -36,6 +36,7 @@ if (is_fuchsia) {
     ]
     configs += [ "//build/config:all_source" ]
     deps = [
+      "//sdk/lib/fit",
       "//zircon/system/ulib/sync",
       "//zircon/system/ulib/sync:sync-cpp",
       "//zircon/system/ulib/zxtest",
