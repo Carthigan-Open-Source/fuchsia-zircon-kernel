@@ -574,6 +574,15 @@ returned to the central pool instead of needing to linger in a quarantined
 state.  Driver code can recover from this always-fault state by following the
 quarantine protocol, the same way as is done when using a stub driver.
 
+On SMMUv2, switching a passthru context bank from bypass to faulting is a single
+register write (`SCTLR.M`), and the architecture provides no mechanism to wait
+for a bypassing transaction that was already in flight inside the SMMU when the
+write occurred (IHI 0062D.c section 16.5.29 defines completion synchronization
+only for clearing `SCTLR.M` from `1` to `0`); the leaked pin's pages are
+released after the context bank's `TLBSYNC`, which in practice is long after.
+SMMUv3 provides an architectural completion guarantee via `CMD_CFGI_STE` and
+`CMD_SYNC`.
+
 When operating in passthru mode, the kernel claims all of the hardware resources
 associated with the SMMU instance (except as noted under Initialization).  User
 mode will not be able to access either the MMIO registers, nor any of the
