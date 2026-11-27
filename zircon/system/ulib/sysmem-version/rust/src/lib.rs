@@ -63,7 +63,7 @@ pub enum ConversionError {
 }
 
 /// Convenience result alias for fallible v1 <-> v2 conversions returning [`ConversionError`].
-pub type Result<T> = std::result::Result<T, ConversionError>;
+pub type ConversionResult<T> = std::result::Result<T, ConversionError>;
 
 // LINT.IfChange(pixel_format_and_modifier_from)
 /// Extracts a [`fsysmem2::PixelFormatAndModifier`] from `constraints`, returning `None` if
@@ -119,7 +119,7 @@ fn non_zero_u64(value: u64) -> Option<u64> {
 ///
 /// `None` maps to `0`. `Some(u64::MAX)` saturates to `u32::MAX` (preserving the "unlimited"
 /// sentinel across versions). Any other value exceeding `u32::MAX` fails conversion.
-fn v1_u32_from_v2_u64(field: &'static str, value: Option<u64>) -> Result<u32> {
+fn v1_u32_from_v2_u64(field: &'static str, value: Option<u64>) -> ConversionResult<u32> {
     let Some(value) = value else {
         return Ok(0);
     };
@@ -203,7 +203,7 @@ pub fn v2_copy_from_v1_color_space(v1: &fsysmem::ColorSpace) -> fimages2::ColorS
 fn v2_copy_from_v1_heap_permitted_array(
     v1_heaps: &[fsysmem::HeapType],
     v1_count: u32,
-) -> Result<Vec<fsysmem2::Heap>> {
+) -> ConversionResult<Vec<fsysmem2::Heap>> {
     debug_assert!(v1_count > 0);
     let count = v1_count as usize;
     if count > v1_heaps.len() {
@@ -225,7 +225,7 @@ fn v2_copy_from_v1_heap_permitted_array(
 fn v2_copy_from_v1_color_space_array(
     v1_color_spaces: &[fsysmem::ColorSpace],
     v1_count: u32,
-) -> Result<Vec<fimages2::ColorSpace>> {
+) -> ConversionResult<Vec<fimages2::ColorSpace>> {
     debug_assert!(v1_count > 0);
     let count = v1_count as usize;
     if count > v1_color_spaces.len() {
@@ -246,7 +246,7 @@ fn v2_copy_from_v1_color_space_array(
 fn v2_copy_from_v1_image_format_constraints_array(
     v1_constraints: &[fsysmem::ImageFormatConstraints],
     v1_count: u32,
-) -> Result<Vec<fsysmem2::ImageFormatConstraints>> {
+) -> ConversionResult<Vec<fsysmem2::ImageFormatConstraints>> {
     debug_assert!(v1_count > 0);
     let count = v1_count as usize;
     if count > v1_constraints.len() {
@@ -272,7 +272,7 @@ fn v2_copy_from_v1_image_format_constraints_array(
 /// Converts a v1 [`fsysmem::ImageFormatConstraints`] to [`fsysmem2::ImageFormatConstraints`].
 pub fn v2_copy_from_v1_image_format_constraints(
     v1: &fsysmem::ImageFormatConstraints,
-) -> Result<fsysmem2::ImageFormatConstraints> {
+) -> ConversionResult<fsysmem2::ImageFormatConstraints> {
     let v2_pixel_format = v2_copy_from_v1_pixel_format(&v1.pixel_format);
 
     let color_spaces = if v1.color_spaces_count != 0 {
@@ -394,7 +394,7 @@ pub fn v2_copy_from_v1_buffer_usage(v1: &fsysmem::BufferUsage) -> fsysmem2::Buff
 /// Converts a v1 [`fsysmem::BufferMemoryConstraints`] to [`fsysmem2::BufferMemoryConstraints`].
 pub fn v2_copy_from_v1_buffer_memory_constraints(
     v1: &fsysmem::BufferMemoryConstraints,
-) -> Result<fsysmem2::BufferMemoryConstraints> {
+) -> ConversionResult<fsysmem2::BufferMemoryConstraints> {
     let permitted_heaps = if v1.heap_permitted_count != 0 {
         Some(v2_copy_from_v1_heap_permitted_array(&v1.heap_permitted, v1.heap_permitted_count)?)
     } else {
@@ -422,7 +422,7 @@ pub fn v2_copy_from_v1_buffer_memory_constraints(
 /// If `v1` is `None`, returns `Ok(BufferCollectionConstraints::default())` (an empty v2 table).
 pub fn v2_copy_from_v1_buffer_collection_constraints(
     v1: Option<&fsysmem::BufferCollectionConstraints>,
-) -> Result<fsysmem2::BufferCollectionConstraints> {
+) -> ConversionResult<fsysmem2::BufferCollectionConstraints> {
     let Some(v1) = v1 else {
         return Ok(fsysmem2::BufferCollectionConstraints::default());
     };
@@ -462,7 +462,9 @@ pub fn v2_copy_from_v1_buffer_collection_constraints(
 }
 
 /// Converts a v1 [`fsysmem::ImageFormat2`] to [`fimages2::ImageFormat`].
-pub fn v2_copy_from_v1_image_format(v1: &fsysmem::ImageFormat2) -> Result<fimages2::ImageFormat> {
+pub fn v2_copy_from_v1_image_format(
+    v1: &fsysmem::ImageFormat2,
+) -> ConversionResult<fimages2::ImageFormat> {
     if v1.layers > 1 {
         warn!("v1.layers > 1");
         return Err(ConversionError::UnsupportedLayers(v1.layers));
@@ -538,7 +540,7 @@ pub fn v2_copy_from_v1_buffer_memory_settings(
 /// Converts a v1 [`fsysmem::SingleBufferSettings`] to [`fsysmem2::SingleBufferSettings`].
 pub fn v2_copy_from_v1_single_buffer_settings(
     v1: &fsysmem::SingleBufferSettings,
-) -> Result<fsysmem2::SingleBufferSettings> {
+) -> ConversionResult<fsysmem2::SingleBufferSettings> {
     let buffer_settings = Some(v2_copy_from_v1_buffer_memory_settings(&v1.buffer_settings));
     let image_format_constraints = if v1.has_image_format_constraints {
         Some(v2_copy_from_v1_image_format_constraints(&v1.image_format_constraints)?)
@@ -566,7 +568,7 @@ pub fn v2_move_from_v1_vmo_buffer(v1: fsysmem::VmoBuffer) -> fsysmem2::VmoBuffer
 /// Moves a v1 [`fsysmem::BufferCollectionInfo2`] into a v2 [`fsysmem2::BufferCollectionInfo`].
 pub fn v2_move_from_v1_buffer_collection_info(
     v1: fsysmem::BufferCollectionInfo2,
-) -> Result<fsysmem2::BufferCollectionInfo> {
+) -> ConversionResult<fsysmem2::BufferCollectionInfo> {
     let settings = Some(v2_copy_from_v1_single_buffer_settings(&v1.settings)?);
     let count = v1.buffer_count as usize;
     if count > v1.buffers.len() {
@@ -591,7 +593,7 @@ pub fn v2_move_from_v1_buffer_collection_info(
 
 // LINT.IfChange(v1_from_v2_heap_type)
 /// Converts a v2 bind-string heap type name to a v1 [`fsysmem::HeapType`].
-pub fn v1_copy_from_v2_heap_type(heap_type: &str) -> Result<fsysmem::HeapType> {
+pub fn v1_copy_from_v2_heap_type(heap_type: &str) -> ConversionResult<fsysmem::HeapType> {
     match heap_type {
         sysmem_heap::HEAP_TYPE_SYSTEM_RAM => Ok(fsysmem::HeapType::SystemRam),
         amlogic_heap::HEAP_TYPE_SECURE => Ok(fsysmem::HeapType::AmlogicSecure),
@@ -627,7 +629,7 @@ pub fn v1_convert_from_v2_pixel_format_modifier(
 /// discriminant.
 pub fn v1_copy_from_v2_pixel_format_type(
     v2: fimages2::PixelFormat,
-) -> Result<fsysmem::PixelFormatType> {
+) -> ConversionResult<fsysmem::PixelFormatType> {
     fsysmem::PixelFormatType::from_primitive(v2.into_primitive())
         .ok_or(ConversionError::UnsupportedPixelFormatForV1(v2))
 }
@@ -635,7 +637,7 @@ pub fn v1_copy_from_v2_pixel_format_type(
 /// Converts a v2 [`fsysmem2::PixelFormatAndModifier`] to a v1 [`fsysmem::PixelFormat`].
 pub fn v1_copy_from_v2_pixel_format(
     v2: &fsysmem2::PixelFormatAndModifier,
-) -> Result<fsysmem::PixelFormat> {
+) -> ConversionResult<fsysmem::PixelFormat> {
     Ok(fsysmem::PixelFormat {
         type_: v1_copy_from_v2_pixel_format_type(v2.pixel_format)?,
         has_format_modifier: true,
@@ -646,7 +648,9 @@ pub fn v1_copy_from_v2_pixel_format(
 }
 
 /// Converts a v2 [`fimages2::ColorSpace`] to a v1 [`fsysmem::ColorSpace`].
-pub fn v1_copy_from_v2_color_space(v2: fimages2::ColorSpace) -> Result<fsysmem::ColorSpace> {
+pub fn v1_copy_from_v2_color_space(
+    v2: fimages2::ColorSpace,
+) -> ConversionResult<fsysmem::ColorSpace> {
     let type_ = fsysmem::ColorSpaceType::from_primitive(v2.into_primitive())
         .ok_or(ConversionError::UnsupportedColorSpaceForV1(v2))?;
     Ok(fsysmem::ColorSpace { type_ })
@@ -673,7 +677,6 @@ fn default_v1_buffer_usage() -> fsysmem::BufferUsage {
 
 /// Returns a zero-initialized v1 [`fsysmem::BufferMemoryConstraints`] (matching C++ wire `{}`
 /// rather than `@allow_deprecated_struct_defaults`).
-#[allow(deprecated)]
 #[must_use]
 pub fn default_v1_buffer_memory_constraints() -> fsysmem::BufferMemoryConstraints {
     fsysmem::BufferMemoryConstraints {
@@ -691,7 +694,6 @@ pub fn default_v1_buffer_memory_constraints() -> fsysmem::BufferMemoryConstraint
 }
 
 /// Returns a zero-initialized v1 [`fsysmem::ImageFormatConstraints`].
-#[allow(deprecated)]
 #[must_use]
 pub fn default_v1_image_format_constraints() -> fsysmem::ImageFormatConstraints {
     fsysmem::ImageFormatConstraints {
@@ -723,7 +725,6 @@ pub fn default_v1_image_format_constraints() -> fsysmem::ImageFormatConstraints 
 }
 
 /// Returns a zero-initialized v1 [`fsysmem::BufferCollectionConstraints`].
-#[allow(deprecated)]
 #[must_use]
 pub fn default_v1_buffer_collection_constraints() -> fsysmem::BufferCollectionConstraints {
     fsysmem::BufferCollectionConstraints {
@@ -742,7 +743,6 @@ pub fn default_v1_buffer_collection_constraints() -> fsysmem::BufferCollectionCo
 }
 
 /// Returns a zero-initialized v1 [`fsysmem::BufferCollectionInfo2`] suitable for v1 error replies.
-#[allow(deprecated)]
 #[must_use]
 pub fn default_v1_buffer_collection_info() -> fsysmem::BufferCollectionInfo2 {
     fsysmem::BufferCollectionInfo2 {
@@ -778,16 +778,9 @@ pub fn v1_copy_from_v2_buffer_usage(v2: &fsysmem2::BufferUsage) -> fsysmem::Buff
 /// [`fsysmem::BufferMemoryConstraints`].
 pub fn v1_copy_from_v2_buffer_memory_constraints(
     v2: &fsysmem2::BufferMemoryConstraints,
-) -> Result<fsysmem::BufferMemoryConstraints> {
-    let mut v1 = default_v1_buffer_memory_constraints();
-    v1.min_size_bytes = v1_u32_from_v2_u64("min_size_bytes", v2.min_size_bytes)?;
-    v1.max_size_bytes = v1_u32_from_v2_u64("max_size_bytes", v2.max_size_bytes)?;
-    v1.physically_contiguous_required = v2.physically_contiguous_required.unwrap_or(false);
-    v1.secure_required = v2.secure_required.unwrap_or(false);
-    v1.ram_domain_supported = v2.ram_domain_supported.unwrap_or(false);
-    v1.cpu_domain_supported = v2.cpu_domain_supported.unwrap_or(false);
-    v1.inaccessible_domain_supported = v2.inaccessible_domain_supported.unwrap_or(false);
-
+) -> ConversionResult<fsysmem::BufferMemoryConstraints> {
+    let min_size_bytes = v1_u32_from_v2_u64("min_size_bytes", v2.min_size_bytes)?;
+    let max_size_bytes = v1_u32_from_v2_u64("max_size_bytes", v2.max_size_bytes)?;
     if let Some(permitted_heaps) = &v2.permitted_heaps {
         let max = fsysmem::MAX_COUNT_BUFFER_MEMORY_CONSTRAINTS_HEAP_PERMITTED as usize;
         if permitted_heaps.len() > max {
@@ -800,6 +793,18 @@ pub fn v1_copy_from_v2_buffer_memory_constraints(
                 max,
             });
         }
+    }
+
+    let mut v1 = default_v1_buffer_memory_constraints();
+    v1.min_size_bytes = min_size_bytes;
+    v1.max_size_bytes = max_size_bytes;
+    v1.physically_contiguous_required = v2.physically_contiguous_required.unwrap_or(false);
+    v1.secure_required = v2.secure_required.unwrap_or(false);
+    v1.ram_domain_supported = v2.ram_domain_supported.unwrap_or(false);
+    v1.cpu_domain_supported = v2.cpu_domain_supported.unwrap_or(false);
+    v1.inaccessible_domain_supported = v2.inaccessible_domain_supported.unwrap_or(false);
+
+    if let Some(permitted_heaps) = &v2.permitted_heaps {
         v1.heap_permitted_count = permitted_heaps.len() as u32;
         for (i, heap) in permitted_heaps.iter().enumerate() {
             let Some(heap_type) = heap.heap_type.as_deref() else {
@@ -827,9 +832,25 @@ pub fn v1_copy_from_v2_buffer_memory_constraints(
 /// If `v2` is empty (all fields `None`), returns `Ok(None)`.
 pub fn v1_copy_from_v2_buffer_collection_constraints(
     v2: &fsysmem2::BufferCollectionConstraints,
-) -> Result<Option<fsysmem::BufferCollectionConstraints>> {
+) -> ConversionResult<Option<fsysmem::BufferCollectionConstraints>> {
     if v2 == &fsysmem2::BufferCollectionConstraints::default() {
         return Ok(None);
+    }
+
+    if let Some(v2_ifc_list) = &v2.image_format_constraints {
+        let max =
+            fsysmem::MAX_COUNT_BUFFER_COLLECTION_CONSTRAINTS_IMAGE_FORMAT_CONSTRAINTS as usize;
+        if v2_ifc_list.len() > max {
+            warn!(
+                "v2 image_format_constraints count > v1 \
+                 MAX_COUNT_BUFFER_COLLECTION_CONSTRAINTS_IMAGE_FORMAT_CONSTRAINTS"
+            );
+            return Err(ConversionError::CountExceedsMax {
+                field: "image_format_constraints",
+                count: v2_ifc_list.len(),
+                max,
+            });
+        }
     }
 
     let usage =
@@ -846,19 +867,6 @@ pub fn v1_copy_from_v2_buffer_collection_constraints(
     let mut image_format_constraints = [default_v1_image_format_constraints();
         fsysmem::MAX_COUNT_BUFFER_COLLECTION_CONSTRAINTS_IMAGE_FORMAT_CONSTRAINTS as usize];
     if let Some(v2_ifc_list) = &v2.image_format_constraints {
-        let max =
-            fsysmem::MAX_COUNT_BUFFER_COLLECTION_CONSTRAINTS_IMAGE_FORMAT_CONSTRAINTS as usize;
-        if v2_ifc_list.len() > max {
-            warn!(
-                "v2 image_format_constraints count > v1 \
-                 MAX_COUNT_BUFFER_COLLECTION_CONSTRAINTS_IMAGE_FORMAT_CONSTRAINTS"
-            );
-            return Err(ConversionError::CountExceedsMax {
-                field: "image_format_constraints",
-                count: v2_ifc_list.len(),
-                max,
-            });
-        }
         image_format_constraints_count = v2_ifc_list.len() as u32;
         for (i, ifc) in v2_ifc_list.iter().enumerate() {
             image_format_constraints[i] = v1_copy_from_v2_image_format_constraints(ifc)?;
@@ -884,7 +892,7 @@ pub fn v1_copy_from_v2_buffer_collection_constraints(
 /// `v2.heap` must be set with a v1-convertible `heap_type` and `id == Some(0)`.
 pub fn v1_copy_from_v2_buffer_memory_settings(
     v2: &fsysmem2::BufferMemorySettings,
-) -> Result<fsysmem::BufferMemorySettings> {
+) -> ConversionResult<fsysmem::BufferMemorySettings> {
     let size_bytes = v1_u32_from_v2_u64("size_bytes", v2.size_bytes)?;
     let is_physically_contiguous = v2.is_physically_contiguous.unwrap_or(false);
     let is_secure = v2.is_secure.unwrap_or(false);
@@ -922,15 +930,12 @@ pub fn v1_copy_from_v2_buffer_memory_settings(
 /// [`fsysmem::ImageFormatConstraints`].
 pub fn v1_copy_from_v2_image_format_constraints(
     v2: &fsysmem2::ImageFormatConstraints,
-) -> Result<fsysmem::ImageFormatConstraints> {
+) -> ConversionResult<fsysmem::ImageFormatConstraints> {
     let Some(v2_pixel_format) = pixel_format_and_modifier_from_constraints(v2) else {
         warn!("v2.pixel_format is None");
         return Err(ConversionError::MissingField("pixel_format"));
     };
-
-    let mut v1 = default_v1_image_format_constraints();
-    v1.pixel_format = v1_copy_from_v2_pixel_format(&v2_pixel_format)?;
-
+    let pixel_format = v1_copy_from_v2_pixel_format(&v2_pixel_format)?;
     if let Some(color_spaces) = &v2.color_spaces {
         let max = fsysmem::MAX_COUNT_IMAGE_FORMAT_CONSTRAINTS_COLOR_SPACES as usize;
         if color_spaces.len() > max {
@@ -941,6 +946,12 @@ pub fn v1_copy_from_v2_image_format_constraints(
                 max,
             });
         }
+    }
+
+    let mut v1 = default_v1_image_format_constraints();
+    v1.pixel_format = pixel_format;
+
+    if let Some(color_spaces) = &v2.color_spaces {
         v1.color_spaces_count = color_spaces.len() as u32;
         for (i, &color_space) in color_spaces.iter().enumerate() {
             v1.color_space[i] = v1_copy_from_v2_color_space(color_space)?;
@@ -1073,7 +1084,9 @@ pub fn v1_copy_from_v2_image_format_constraints(
 }
 
 /// Converts a v2 [`fimages2::ImageFormat`] to a v1 [`fsysmem::ImageFormat2`].
-pub fn v1_copy_from_v2_image_format(v2: &fimages2::ImageFormat) -> Result<fsysmem::ImageFormat2> {
+pub fn v1_copy_from_v2_image_format(
+    v2: &fimages2::ImageFormat,
+) -> ConversionResult<fsysmem::ImageFormat2> {
     let Some(v2_pixel_format) = pixel_format_and_modifier_from_image_format(v2) else {
         warn!("v2.pixel_format is None");
         return Err(ConversionError::MissingField("pixel_format"));
@@ -1168,7 +1181,7 @@ pub fn v1_copy_from_v2_image_format(v2: &fimages2::ImageFormat) -> Result<fsysme
 /// Converts a v2 [`fsysmem2::SingleBufferSettings`] to a v1 [`fsysmem::SingleBufferSettings`].
 pub fn v1_copy_from_v2_single_buffer_settings(
     v2: &fsysmem2::SingleBufferSettings,
-) -> Result<fsysmem::SingleBufferSettings> {
+) -> ConversionResult<fsysmem::SingleBufferSettings> {
     let Some(v2_buffer_settings) = &v2.buffer_settings else {
         return Err(ConversionError::MissingField("buffer_settings"));
     };
@@ -1196,15 +1209,8 @@ pub fn v1_move_from_v2_vmo_buffer(v2: fsysmem2::VmoBuffer) -> fsysmem::VmoBuffer
 /// Moves a v2 [`fsysmem2::BufferCollectionInfo`] into a v1 [`fsysmem::BufferCollectionInfo2`].
 pub fn v1_move_from_v2_buffer_collection_info(
     v2: fsysmem2::BufferCollectionInfo,
-) -> Result<fsysmem::BufferCollectionInfo2> {
-    let mut buffer_count = 0u32;
-    let mut buffers = std::array::from_fn::<
-        fsysmem::VmoBuffer,
-        { fsysmem::MAX_COUNT_BUFFER_COLLECTION_INFO_BUFFERS as usize },
-        _,
-    >(|_| fsysmem::VmoBuffer { vmo: None, vmo_usable_start: 0 });
-
-    if let Some(v2_buffers) = v2.buffers {
+) -> ConversionResult<fsysmem::BufferCollectionInfo2> {
+    if let Some(v2_buffers) = &v2.buffers {
         let max = fsysmem::MAX_COUNT_BUFFER_COLLECTION_INFO_BUFFERS as usize;
         if v2_buffers.len() > max {
             warn!("v2.buffers.len() > MAX_COUNT_BUFFER_COLLECTION_INFO_BUFFERS");
@@ -1214,16 +1220,26 @@ pub fn v1_move_from_v2_buffer_collection_info(
                 max,
             });
         }
-        buffer_count = v2_buffers.len() as u32;
-        for (i, buffer) in v2_buffers.into_iter().enumerate() {
-            buffers[i] = v1_move_from_v2_vmo_buffer(buffer);
-        }
     }
 
     let Some(v2_settings) = &v2.settings else {
         return Err(ConversionError::MissingField("settings"));
     };
     let settings = v1_copy_from_v2_single_buffer_settings(v2_settings)?;
+
+    let mut buffer_count = 0u32;
+    let mut buffers = std::array::from_fn::<
+        fsysmem::VmoBuffer,
+        { fsysmem::MAX_COUNT_BUFFER_COLLECTION_INFO_BUFFERS as usize },
+        _,
+    >(|_| fsysmem::VmoBuffer { vmo: None, vmo_usable_start: 0 });
+
+    if let Some(v2_buffers) = v2.buffers {
+        buffer_count = v2_buffers.len() as u32;
+        for (i, buffer) in v2_buffers.into_iter().enumerate() {
+            buffers[i] = v1_move_from_v2_vmo_buffer(buffer);
+        }
+    }
 
     Ok(fsysmem::BufferCollectionInfo2 { buffer_count, settings, buffers })
 }
@@ -1243,30 +1259,45 @@ pub fn v1_move_from_v2_buffer_collection_info(
 /// `vmo_rights_mask` is non-zero) with rights attenuated by `vmo_rights_mask`, and duplicating
 /// `close_weak_asap` (if present) with `zx::Rights::SAME_RIGHTS`.
 ///
-/// Passing `zx::Rights::SAME_RIGHTS` or all bits set (`u32::MAX`) preserves all existing rights on
-/// the source VMO handle directly without querying `basic_info()`. Passing `zx::Rights::NONE` (0)
-/// omits the VMO handle from the clone while preserving `vmo_usable_start` and `close_weak_asap`.
+/// Passing `zx::Rights::SAME_RIGHTS`, `zx::Rights::all()`, or all bits set (`u32::MAX`) preserves
+/// all existing rights on the source VMO handle directly without querying `basic_info()`.
+/// Otherwise, attempts a direct `duplicate_handle(vmo_rights_mask)` first and falls back to
+/// `basic_info()` attenuation only on `ZX_ERR_INVALID_ARGS` (when `vmo_rights_mask` includes
+/// rights not held by the source handle). Passing `zx::Rights::NONE` (0) omits the VMO handle
+/// from the clone while preserving `vmo_usable_start` and `close_weak_asap`.
 pub fn v2_clone_vmo_buffer(
     src: &fsysmem2::VmoBuffer,
     vmo_rights_mask: zx::Rights,
-) -> std::result::Result<fsysmem2::VmoBuffer, zx::Status> {
+) -> Result<fsysmem2::VmoBuffer, zx::Status> {
     let vmo = if let Some(src_vmo) = &src.vmo
         && !src_vmo.is_invalid()
         && !vmo_rights_mask.is_empty()
     {
-        let duplicated = if vmo_rights_mask.bits() == zx::sys::ZX_RIGHT_SAME_RIGHTS
+        let duplicated = if vmo_rights_mask == zx::Rights::SAME_RIGHTS
             || vmo_rights_mask.bits() == u32::MAX
+            || vmo_rights_mask == zx::Rights::all()
         {
             src_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).inspect_err(|status| {
                 warn!("vmo duplicate_handle(SAME_RIGHTS) failed: {status}");
             })?
         } else {
-            let info = src_vmo.basic_info().inspect_err(|status| {
-                warn!("vmo basic_info failed: {status}");
-            })?;
-            src_vmo.duplicate_handle(info.rights & vmo_rights_mask).inspect_err(|status| {
-                warn!("vmo duplicate_handle failed: {status}");
-            })?
+            match src_vmo.duplicate_handle(vmo_rights_mask) {
+                Ok(v) => v,
+                Err(zx::Status::INVALID_ARGS) => {
+                    let info = src_vmo.basic_info().inspect_err(|status| {
+                        warn!("vmo basic_info failed: {status}");
+                    })?;
+                    src_vmo.duplicate_handle(info.rights & vmo_rights_mask).inspect_err(
+                        |status| {
+                            warn!("vmo duplicate_handle failed: {status}");
+                        },
+                    )?
+                }
+                Err(status) => {
+                    warn!("vmo duplicate_handle failed: {status}");
+                    return Err(status);
+                }
+            }
         };
         Some(duplicated)
     } else {
@@ -1296,7 +1327,7 @@ pub fn v2_clone_vmo_buffer(
 pub fn v2_clone_buffer_collection_info(
     src: &fsysmem2::BufferCollectionInfo,
     vmo_rights_mask: zx::Rights,
-) -> std::result::Result<fsysmem2::BufferCollectionInfo, zx::Status> {
+) -> Result<fsysmem2::BufferCollectionInfo, zx::Status> {
     let buffers = match &src.buffers {
         Some(src_buffers) => {
             let mut cloned = Vec::with_capacity(src_buffers.len());
@@ -2410,5 +2441,53 @@ mod tests {
             v2_clone_buffer_collection_info(&bci_none_vmo, zx::Rights::READ).unwrap();
         assert_eq!(cloned_bci_none.buffers.as_ref().unwrap().len(), 1);
         assert!(cloned_bci_none.buffers.unwrap()[0].vmo.is_none());
+    }
+
+    #[fuchsia::test]
+    fn v2_clone_vmo_buffer_rights_fast_path_and_fallback() {
+        let full_vmo = zx::Vmo::create(4096).unwrap();
+        let full_rights = full_vmo.basic_info().unwrap().rights;
+        let ro_vmo = full_vmo
+            .duplicate_handle(zx::Rights::DUPLICATE | zx::Rights::INSPECT | zx::Rights::READ)
+            .unwrap();
+        let ro_buf = fsysmem2::VmoBuffer {
+            vmo: Some(ro_vmo),
+            vmo_usable_start: Some(128),
+            ..Default::default()
+        };
+
+        // Fast path: `Rights::all()` preserves source rights via `SAME_RIGHTS`.
+        let all_clone = v2_clone_vmo_buffer(&ro_buf, zx::Rights::all()).unwrap();
+        assert_eq!(
+            all_clone.vmo.as_ref().unwrap().basic_info().unwrap().rights,
+            zx::Rights::DUPLICATE | zx::Rights::INSPECT | zx::Rights::READ
+        );
+
+        // Fast path: mask is a subset of source rights (single `duplicate_handle` syscall).
+        let subset_clone =
+            v2_clone_vmo_buffer(&ro_buf, zx::Rights::INSPECT | zx::Rights::READ).unwrap();
+        assert_eq!(
+            subset_clone.vmo.as_ref().unwrap().basic_info().unwrap().rights,
+            zx::Rights::INSPECT | zx::Rights::READ
+        );
+
+        // Fallback path: mask includes `WRITE` not held by `ro_vmo`; `duplicate_handle` returns
+        // `INVALID_ARGS` and falls back to `basic_info()` intersection.
+        let fallback_clone = v2_clone_vmo_buffer(
+            &ro_buf,
+            zx::Rights::INSPECT | zx::Rights::READ | zx::Rights::WRITE,
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_clone.vmo.as_ref().unwrap().basic_info().unwrap().rights,
+            zx::Rights::INSPECT | zx::Rights::READ
+        );
+        assert_eq!(fallback_clone.vmo_usable_start, Some(128));
+
+        // Full-rights VMO with `u32::MAX` raw mask preserves all rights.
+        let full_buf = fsysmem2::VmoBuffer { vmo: Some(full_vmo), ..Default::default() };
+        let max_clone =
+            v2_clone_vmo_buffer(&full_buf, zx::Rights::from_bits_retain(u32::MAX)).unwrap();
+        assert_eq!(max_clone.vmo.as_ref().unwrap().basic_info().unwrap().rights, full_rights);
     }
 }
