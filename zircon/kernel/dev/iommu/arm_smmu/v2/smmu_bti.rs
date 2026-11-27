@@ -1444,7 +1444,9 @@ impl SmmuV2Bti {
             let state = *unsafe { pmt.guard_pmt_lock(pmt_guard.token()) }.state();
             if state == SmmuPmtState::Active {
                 debug_assert!(pmt.in_container());
-                // SAFETY: `pmt` was verified to be in `active_pmt_list` above.
+                // SAFETY: The caller promises that `self` owns `pmt`, `state == SmmuPmtState::Active`
+                // was verified above, and every `Active` PMT owned by `self` is linked in
+                // `self.active_pmt_list`.
                 removed_pmt = unsafe { pmt_guard.as_mut().active_pmt_list_mut().erase(pmt) };
                 debug_assert!(removed_pmt.is_some());
                 // SAFETY: The caller promises that `self` owns `pmt`, and `pmt_guard` holds
@@ -1516,7 +1518,9 @@ impl SmmuV2Bti {
 
                 // Remove the PMT from the active set of PMTs and flag it as quarantined.
                 debug_assert!(pmt.in_container());
-                // SAFETY: `pmt` was verified to be in `active_pmt_list` above.
+                // SAFETY: The caller promises that `self` owns `pmt`, `state == SmmuPmtState::Active`
+                // was verified above, and every `Active` PMT owned by `self` is linked in
+                // `self.active_pmt_list`.
                 removed_pmt = unsafe { pmt_guard.as_mut().active_pmt_list_mut().erase(pmt) };
                 debug_assert!(removed_pmt.is_some());
                 // SAFETY: The caller promises that `self` owns `pmt`, and `pmt_guard` holds
