@@ -146,9 +146,6 @@ impl fmt::Debug for Buffer {
     }
 }
 
-// SAFETY: `Buffer` owns its kernel address space backing storage (`self.buffer`) and has no
-// thread-local handles, so transferring ownership across threads is sound.
-unsafe impl Send for Buffer {}
 // SAFETY: Concurrent shared access to `Buffer` is partitioned between:
 // 1. Producer / drop-stats methods (`reserve`, `emit_drop_stats`, `reset_drop_stats`), which are
 //    `unsafe` and require single-producer exclusivity with interrupts disabled, no NMI/exception
@@ -170,7 +167,7 @@ impl Buffer {
 
     /// Returns the configured size of the buffer in bytes.
     #[inline]
-    pub const fn size(&self) -> u32 {
+    pub fn size(&self) -> u32 {
         self.buffer.size()
     }
 
@@ -270,7 +267,11 @@ impl Buffer {
     /// The caller must ensure single-consumer exclusivity on `self`: no concurrent or reentrant
     /// [`Self::read`] or [`Self::drain`] call on `self` may overlap with this call.
     pub unsafe fn drain(&self) -> Result<(), Status> {
-        self.buffer.drain()
+        // SAFETY: By `# Safety`, single-consumer exclusivity holds on `self`, and `self.buffer` is
+        // private so any concurrent producer must enter via `Buffer`'s `unsafe` producer methods
+        // (`reserve`, `emit_drop_stats`), whose `# Safety` contracts require callers to uphold
+        // single-producer exclusivity.
+        unsafe { self.buffer.drain() }
     }
 
     /// Reads from the underlying `SpscBuffer`.
@@ -284,7 +285,11 @@ impl Buffer {
     where
         F: FnMut(u32, &[u8]) -> Result<(), Status>,
     {
-        self.buffer.read(copy_fn, len)
+        // SAFETY: By `# Safety`, single-consumer exclusivity holds on `self` (including across
+        // `copy_fn`), and `self.buffer` is private so any concurrent producer must enter via
+        // `Buffer`'s `unsafe` producer methods (`reserve`, `emit_drop_stats`), whose `# Safety`
+        // contracts require callers to uphold single-producer exclusivity.
+        unsafe { self.buffer.read(copy_fn, len) }
     }
 
     /// Reserves space for a standard FXT record whose 12-bit word size is encoded in `header`,

@@ -6,9 +6,9 @@
 
 #![no_std]
 
+use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicU64, Ordering};
-use core::{cmp, ptr, slice};
-pub use kalloc::NoOpAllocator;
+use core::{cmp, fmt, slice};
 use kalloc::{Allocator, Box, DefaultAllocator};
 use zx_status::Status;
 
@@ -43,10 +43,10 @@ impl RingPointers {
 
 /// A wrapper around a slot of memory in the ring buffer.
 ///
-/// A Reservation has a predetermined size that is determined by the size passed into `reserve`. Any
-/// attempt to write more than this amount of data into the slot is a programming error and will
-/// cause an assertion failure. This class provides a formal way for writers to serialize data in
-/// place in the ring buffer, thus eliminating the need for a temporary serialization buffer.
+/// A `Reservation` has a predetermined size determined by the size passed into `reserve`. Any
+/// attempt to write more than this amount of data into the slot returns an error, and dropping an
+/// uncommitted reservation triggers a debug assertion. This type provides a way for writers to
+/// serialize data in place in the ring buffer without a temporary serialization buffer.
 #[derive(Debug)]
 pub struct Reservation<'a> {
     combined_pointers: &'a AtomicU64,
@@ -55,22 +55,17 @@ pub struct Reservation<'a> {
     region1: &'a mut [u8],
     region2: &'a mut [u8],
     write_offset: u32,
-    committed: bool,
 }
 
-impl<'a> Drop for Reservation<'a> {
+impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        debug_assert!(self.committed, "Reservation dropped without being committed");
+        debug_assert!(false, "Reservation dropped without being committed");
     }
 }
 
-impl<'a> Reservation<'a> {
+impl Reservation<'_> {
     /// Writes the given data into this reservation.
     pub fn write(&mut self, data: &[u8]) -> Result<(), Status> {
-        if self.committed {
-            return Err(Status::BAD_STATE);
-        }
-
         let mut bytes_to_copy = data.len();
         let mut region1_copy_amount = 0;
         let mut write_offset = self.write_offset as usize;
@@ -110,141 +105,127 @@ impl<'a> Reservation<'a> {
         Ok(())
     }
 
-    /// Advances the write pointer of the associated spsc buffer.
+    /// Advances the write pointer of the associated SPSC buffer.
     ///
     /// This makes the written data visible to the reader, and thus can only be called once all
-    /// writes have been completed and the reservation is fully written.
-    pub fn commit(mut self) -> Result<(), Status> {
-        if self.committed {
-            return Err(Status::BAD_STATE);
-        }
-        self.committed = true;
-
+    /// writes have been completed and the reservation is fully written (preventing readers from
+    /// exfiltrating stale data from any unwritten portion of the reserved range).
+    pub fn commit(self) -> Result<(), Status> {
+        let me = ManuallyDrop::new(self);
         let total_len =
-            self.region1.len().checked_add(self.region2.len()).ok_or(Status::BAD_STATE)? as u32;
-        if self.write_offset != total_len {
+            me.region1.len().checked_add(me.region2.len()).ok_or(Status::BAD_STATE)? as u32;
+        if me.write_offset != total_len {
+            core::hint::cold_path();
             return Err(Status::BAD_STATE);
         }
 
         advance_write_pointer(
-            self.combined_pointers,
-            self.storage_len,
-            self.initial_ring_pointers,
+            me.combined_pointers,
+            me.storage_len,
+            me.initial_ring_pointers,
             total_len,
         )
-    }
-
-    /// Cancels this reservation, allowing it to be safely dropped without advancing the write
-    /// pointer.
-    pub fn cancel(mut self) {
-        self.committed = true;
     }
 }
 
 /// A transactional, single-producer, single-consumer ring buffer.
 ///
-/// The caller is responsible for ensuring that there is only one reader and one writer; no internal
-/// synchronization is provided to enforce this constraint.
+/// The caller is responsible for ensuring that there is at most one reader and one writer; no
+/// internal synchronization is provided to enforce single-producer or single-consumer exclusivity.
+/// `Buffer<A>` is automatically `Send + Sync` when `A` is; shared (`Sync`) access is sound only
+/// because every ring-access method taking `&self` ([`Self::reserve_shared`], [`Self::read`],
+/// [`Self::drain`]) is `unsafe` and requires callers to uphold single-producer / single-consumer
+/// exclusivity.
 ///
-/// Backing storage is allocated dynamically during the `init` method. The requested size must be a
-/// power of two for correct functionality.
-// TODO(https://fxbug.dev/517301686): Use bindgen or another systematic way to avoid duplicating
-// this structure and causing drift.
-#[repr(C, align(8))]
-pub struct Buffer<A: Allocator + Default = DefaultAllocator> {
-    // The read and write pointers are stored as the upper and lower halves, respectively, of a
-    // single 64-bit atomic.
+/// Backing storage is allocated dynamically during construction. The requested size must be a
+/// non-zero power of two not exceeding `MAX_STORAGE_SIZE` (2 GiB).
+pub struct Buffer<A: Allocator = DefaultAllocator> {
+    // Safety invariant: The upper 32 bits store `read` and the lower 32 bits store `write`. Both
+    // 32-bit cursors increase monotonically and wrap at `u32::MAX` rather than at `size()` (so
+    // `offset = ptr & (size() - 1)` relies on `size()` being a power of two <= `MAX_STORAGE_SIZE`,
+    // i.e. 2^31). Under the single-producer / single-consumer contracts, `write.wrapping_sub(read)
+    // <= size()`, and every byte in `[read .. write)` has been initialized and published with
+    // `Ordering::Release`.
     combined_pointers: AtomicU64,
-    // The types used for `storage` and `size` must match those of ktl::span.
-    storage: *mut u8,
-    // The size of the backing storage in bytes. This is enforced to be at most
-    // MAX_STORAGE_SIZE (2 GiB), meaning this value will never exceed u32::MAX.
-    size: usize,
-    _phantom: core::marker::PhantomData<A>,
+    // Safety invariant:
+    // - `storage` has a power-of-two byte length in `1..=Self::MAX_STORAGE_SIZE as usize`,
+    //   zero-initialized in `try_new_in` and never replaced or resized until `Buffer` is dropped.
+    // - `self.storage` must not be dereferenced (`self.storage.len()` or `&*self.storage`) while a
+    //   producer or consumer may be active, because `Box::deref` materializes `&[u8]` over the
+    //   entire `[0..size)` ring while a concurrent producer may hold `&mut [u8]` over a disjoint
+    //   writable sub-range, violating Stacked/Tree Borrows. Always project via
+    //   `kalloc::Box::as_ptr(&self.storage)`, which does not materialize a reference and remains
+    //   valid for both reads and writes.
+    storage: Box<[u8], A>,
 }
 
-impl<A: Allocator + Default> Drop for Buffer<A> {
-    fn drop(&mut self) {
-        if !self.storage.is_null() {
-            let slice_ptr = ptr::slice_from_raw_parts_mut(self.storage, self.size);
-            unsafe {
-                let _ = Box::from_raw_in(slice_ptr, A::default());
-            }
-        }
+impl<A: Allocator> fmt::Debug for Buffer<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Buffer").field("size", &self.size()).finish_non_exhaustive()
     }
 }
 
-impl<A: Allocator + Default> Buffer<A> {
+impl<A: Allocator> Buffer<A> {
     /// Maximum size of backing storage buffer (2 GiB).
     const MAX_STORAGE_SIZE: u32 = 1 << 31;
 
-    /// Constructs a new `Buffer` with a dynamically allocated backing storage of the given size,
-    /// using the given allocator.
+    /// Constructs a new `Buffer` with dynamically allocated backing storage of `size` bytes using
+    /// `allocator`.
     pub fn try_new_in(size: u32, allocator: A) -> Result<Self, Status> {
-        if size > Self::MAX_STORAGE_SIZE {
-            return Err(Status::INVALID_ARGS);
-        }
-        if !size.is_power_of_two() {
+        if size > Self::MAX_STORAGE_SIZE || !size.is_power_of_two() {
             return Err(Status::INVALID_ARGS);
         }
 
-        let storage_box = Box::<[u8], A>::try_new_zeroed_slice_in(size as usize, allocator)
+        let storage = Box::<[u8], A>::try_new_zeroed_slice_in(size as usize, allocator)
             .map_err(|_| Status::NO_MEMORY)?;
-        let (storage_ptr, _) = Box::into_raw_with_allocator(storage_box);
 
-        Ok(Self {
-            combined_pointers: AtomicU64::new(0),
-            storage: storage_ptr as *mut u8,
-            size: size as usize,
-            _phantom: core::marker::PhantomData,
-        })
+        Ok(Self { combined_pointers: AtomicU64::new(0), storage })
     }
 
-    /// Returns true if the buffer has valid backing storage (non-null and valid power-of-two size).
-    pub fn is_valid(&self) -> bool {
-        !self.storage.is_null()
-            && self.size > 0
-            && self.size <= Self::MAX_STORAGE_SIZE as usize
-            && self.size.is_power_of_two()
-    }
-
-    /// Returns the size of the backing storage.
+    /// Returns the size of the backing storage in bytes.
     #[inline]
-    pub const fn size(&self) -> u32 {
-        self.size as u32
+    pub fn size(&self) -> u32 {
+        Box::as_ptr(&self.storage).len() as u32
     }
 
     /// Reserves a block of the given size in the buffer.
     ///
-    /// Any data written into this block will not be visible to readers until `commit` is called on
-    /// the returned `Reservation`.
+    /// Any data written into this block will not be visible to readers until
+    /// [`Reservation::commit`] is called on the returned [`Reservation`].
     #[inline]
     pub fn reserve(&mut self, size: u32) -> Result<Reservation<'_>, Status> {
-        // SAFETY: `&mut self` guarantees exclusive producer access.
+        // SAFETY: `&mut self` guarantees exclusive access to `self` for the entire lifetime of the
+        // returned `Reservation`, so no concurrent producer or consumer can overlap with it.
         unsafe { self.reserve_shared(size) }
     }
 
     /// Reserves a block of the given size in the buffer via a shared reference.
     ///
-    /// Any data written into this block will not be visible to readers until `commit` is called on
-    /// the returned `Reservation`.
+    /// Any data written into this block will not be visible to readers until
+    /// [`Reservation::commit`] is called on the returned [`Reservation`].
     ///
     /// # Safety
     ///
-    /// The caller must ensure that there is at most one active producer reservation on `self` at a
-    /// time (no concurrent calls to `reserve` or `reserve_shared`, and no live `Reservation`
-    /// overlapping with another call to `reserve` or `reserve_shared`).
+    /// The caller must ensure that:
+    ///
+    /// - Single-producer exclusivity holds on `self` from entry until the returned
+    ///   [`Reservation`] is committed or dropped: no concurrent or reentrant call to
+    ///   [`Self::reserve`] or [`Self::reserve_shared`] may overlap with this call or with the
+    ///   lifetime of the returned [`Reservation`], and no previously returned [`Reservation`] for
+    ///   `self` is live.
+    /// - Any concurrent consumer on `self` upholds the single-consumer safety contract of
+    ///   [`Self::read`] and [`Self::drain`] (at most one non-reentrant consumer operation at a
+    ///   time).
     pub unsafe fn reserve_shared(&self, size: u32) -> Result<Reservation<'_>, Status> {
         if size == 0 || size > Self::MAX_STORAGE_SIZE {
+            core::hint::cold_path();
             return Err(Status::INVALID_ARGS);
         }
 
-        if self.storage.is_null() {
-            return Err(Status::BAD_STATE);
-        }
-
-        let storage_len = self.size as u32;
+        let raw = Box::as_ptr(&self.storage);
+        let storage_len = raw.len() as u32;
         if size > storage_len {
+            core::hint::cold_path();
             return Err(Status::NO_SPACE);
         }
 
@@ -254,27 +235,36 @@ impl<A: Allocator + Default> Buffer<A> {
             return Err(Status::NO_SPACE);
         }
 
+        let storage_ptr = raw.cast::<u8>();
         let write_offset = self.pointer_to_offset(initial_state.write);
         let ring_break_distance = storage_len - write_offset;
         let bytes_before_break = cmp::min(size, ring_break_distance);
 
-        // SAFETY: The creator of `Buffer` guarantees that `storage` points to a valid memory
-        // region of `self.size` bytes, the caller guarantees single-producer exclusivity, and
-        // `available_space >= size` (loaded with `Ordering::Acquire` from `combined_pointers`)
-        // guarantees that the writable sub-ranges are disjoint from any unread bytes currently
-        // accessed by the consumer.
+        // SAFETY:
+        // - `raw` was projected via `kalloc::Box::as_ptr(&self.storage)`, which does not
+        //   materialize a reference over `[0..raw.len())` and remains valid for reads and writes,
+        //   pointing to a live, initialized allocation of `storage_len` bytes.
+        // - `write_offset < storage_len` and `write_offset + bytes_before_break <= storage_len`,
+        //   so the sub-slice lies within the single `storage` allocation.
+        // - By `# Safety`, single-producer exclusivity prevents overlapping producer reservations,
+        //   and any concurrent consumer obeys single-consumer exclusivity; `available_space >=
+        //   size` (loaded with `Ordering::Acquire`, synchronizing with `advance_read_pointer`'s
+        //   `Ordering::Release`) ensures `[write_offset..write_offset + bytes_before_break)` is
+        //   disjoint from all unread consumer bytes until `commit` publishes the write.
         let region1 = unsafe {
             slice::from_raw_parts_mut(
-                self.storage.add(write_offset as usize),
+                storage_ptr.add(write_offset as usize),
                 bytes_before_break as usize,
             )
         };
 
         let region2 = if bytes_before_break < size {
             let region2_len = size - bytes_before_break;
-            // SAFETY: See above; the wrapped-around prefix `[0..region2_len)` is within
-            // `available_space` and disjoint from `region1` and any unread consumer bytes.
-            unsafe { slice::from_raw_parts_mut(self.storage, region2_len as usize) }
+            // SAFETY: As above; `bytes_before_break == ring_break_distance` and
+            // `size <= available_space <= storage_len`, so `region2_len <= write_offset`, keeping
+            // `[0..region2_len)` in-bounds and disjoint from both `region1` and unread consumer
+            // bytes.
+            unsafe { slice::from_raw_parts_mut(storage_ptr, region2_len as usize) }
         } else {
             &mut []
         };
@@ -286,24 +276,29 @@ impl<A: Allocator + Default> Buffer<A> {
             region1,
             region2,
             write_offset: 0,
-            committed: false,
         })
     }
 
-    /// Copies `len` bytes out of the buffer using the provided `copy_fn`.
+    /// Copies up to `len` bytes out of the buffer using the provided `copy_fn`.
     ///
     /// The copy function has the signature `copy_fn(offset: u32, src: &[u8]) -> Result<(), Status>`
-    /// and may be invoked multiple times.
+    /// and may be invoked up to twice (when unread data wraps around the end of the ring).
     ///
     /// Returns the number of bytes read on success. If `copy_fn` returns an error, that error is
-    /// propagated.
+    /// propagated without advancing the read pointer, leaving all bytes available for subsequent
+    /// reads; note that `copy_fn` may already have processed a prefix (the first region) before
+    /// returning an error on the second invocation, and those bytes remain unread.
     ///
-    /// Importantly, even if an error is returned, `copy_fn` might have already processed a partial
-    /// amount of data (between 0 and `len` bytes). However, these partially processed bytes are
-    /// considered *not read*. Consequently, the internal read pointer of the ring buffer will *not*
-    /// be advanced for these unread bytes, meaning that these same bytes will remain available for
-    /// reading in subsequent calls to `read`.
-    pub fn read<F>(&self, mut copy_fn: F, len: u32) -> Result<u32, Status>
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - Single-consumer exclusivity holds on `self`: no concurrent [`Self::read`] or
+    ///   [`Self::drain`] call on `self` may overlap with this call, and `copy_fn` must not
+    ///   reentrantly invoke [`Self::read`] or [`Self::drain`] on `self`.
+    /// - Any concurrent producer on `self` upholds the single-producer safety contract of
+    ///   [`Self::reserve_shared`].
+    pub unsafe fn read<F>(&self, mut copy_fn: F, len: u32) -> Result<u32, Status>
     where
         F: FnMut(u32, &[u8]) -> Result<(), Status>,
     {
@@ -314,35 +309,42 @@ impl<A: Allocator + Default> Buffer<A> {
             return Ok(0);
         }
 
-        if self.storage.is_null() {
-            return Err(Status::BAD_STATE);
-        }
-
         let initial_state = self.load_pointers();
         let available_data = initial_state.available_data();
         if available_data == 0 {
             return Ok(0);
         }
 
+        let raw = Box::as_ptr(&self.storage);
+        let storage_size = raw.len();
+        let storage_ptr = raw.cast::<u8>().cast_const();
         let amount_to_copy = cmp::min(available_data, len) as usize;
         let read_offset = self.pointer_to_offset(initial_state.read) as usize;
-        let ring_break_distance = self.size - read_offset;
+        let ring_break_distance = storage_size - read_offset;
         let bytes_before_break = cmp::min(amount_to_copy, ring_break_distance);
 
-        // SAFETY: The creator of `Buffer` guarantees that `storage` points to a valid memory
-        // region of `self.size` bytes, and `amount_to_copy <= available_data` (loaded with
-        // `Ordering::Acquire` from `combined_pointers`) guarantees that the readable sub-ranges
-        // have been initialized and committed by the producer and are disjoint from any
-        // concurrent producer reservation until `advance_read_pointer` releases them.
+        // SAFETY:
+        // - `raw` was projected via `kalloc::Box::as_ptr(&self.storage)`, which does not
+        //   materialize a reference over `[0..storage_size)` and remains valid for reads and
+        //   writes, pointing to a live, initialized allocation of `storage_size` bytes.
+        // - `read_offset < storage_size` and `read_offset + bytes_before_break <= storage_size`.
+        // - By `# Safety`, single-consumer exclusivity holds (including across `copy_fn`) and any
+        //   concurrent producer obeys `reserve_shared`; `amount_to_copy <= available_data` (loaded
+        //   with `Ordering::Acquire`, synchronizing with `advance_write_pointer`'s
+        //   `Ordering::Release`) ensures `[read_offset..read_offset + bytes_before_break)` has
+        //   been committed by the producer and remains disjoint from any concurrent producer
+        //   `&mut [u8]` until `advance_read_pointer` releases it below.
         let slice1 =
-            unsafe { slice::from_raw_parts(self.storage.add(read_offset), bytes_before_break) };
+            unsafe { slice::from_raw_parts(storage_ptr.add(read_offset), bytes_before_break) };
         copy_fn(0, slice1)?;
 
         if bytes_before_break < amount_to_copy {
             let bytes_after_break = amount_to_copy - bytes_before_break;
-            // SAFETY: See above; the wrapped-around prefix `[0..bytes_after_break)` is within
-            // `available_data` and disjoint from any concurrent producer reservation.
-            let slice2 = unsafe { slice::from_raw_parts(self.storage, bytes_after_break) };
+            // SAFETY: As above; `amount_to_copy <= available_data <= storage_size` and
+            // `bytes_before_break == ring_break_distance`, so `bytes_after_break <= read_offset <
+            // storage_size`, and `[0..bytes_after_break)` is committed and disjoint from any
+            // concurrent producer reservation until `advance_read_pointer` runs below.
+            let slice2 = unsafe { slice::from_raw_parts(storage_ptr, bytes_after_break) };
             copy_fn(bytes_before_break as u32, slice2)?;
         }
 
@@ -350,11 +352,24 @@ impl<A: Allocator + Default> Buffer<A> {
         Ok(amount_to_copy as u32)
     }
 
-    /// Empties the contents of the buffer.
+    /// Empties the contents of the buffer by advancing the read pointer past all currently
+    /// committed bytes.
     ///
-    /// This is logically a read operation, so a `read` and `drain` cannot be called concurrently.
-    /// Additionally, the behavior of this method is non-deterministic if a write is in-progress.
-    pub fn drain(&self) -> Result<(), Status> {
+    /// If a write is concurrently in progress, the result is non-deterministic (the buffer may be
+    /// emptied only up to the start of the in-flight write); callers requiring a deterministically
+    /// empty buffer must also synchronize with the producer.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - Single-consumer exclusivity holds on `self`: no concurrent or reentrant [`Self::read`] or
+    ///   [`Self::drain`] call on `self` may overlap with this call (otherwise advancing the read
+    ///   pointer could release bytes still borrowed by an in-progress `read` back to a concurrent
+    ///   producer).
+    /// - Any concurrent producer on `self` upholds the single-producer safety contract of
+    ///   [`Self::reserve_shared`].
+    pub unsafe fn drain(&self) -> Result<(), Status> {
         let initial_state = self.load_pointers();
         let available_data = initial_state.available_data();
         if available_data == 0 {
@@ -363,19 +378,20 @@ impl<A: Allocator + Default> Buffer<A> {
         self.advance_read_pointer(initial_state, available_data)
     }
 
-    // Helper function that converts read and write pointers into ring buffer offsets.
-    //
-    // This is logically performing pointer % storage.len(), but because storage.len() is guaranteed
-    // to be a power of two it is equivalent to this logical AND.
+    /// Converts a 32-bit read or write cursor into a ring buffer byte offset.
+    ///
+    /// Because `size()` is guaranteed to be a power of two, `pointer % size()` is equivalent to
+    /// `pointer & (size() - 1)`.
+    #[inline]
     fn pointer_to_offset(&self, pointer: u32) -> u32 {
-        let storage_len = self.size as u32;
+        let storage_len = self.size();
         pointer & (storage_len - 1)
     }
 
     /// Returns the remaining available space in the buffer.
+    #[inline]
     fn available_space(&self, pointers: RingPointers) -> u32 {
-        let storage_len = self.size as u32;
-        storage_len.wrapping_sub(pointers.available_data())
+        self.size().wrapping_sub(pointers.available_data())
     }
 
     /// Loads the current values of the read and write pointers.
@@ -384,16 +400,12 @@ impl<A: Allocator + Default> Buffer<A> {
         RingPointers::from_combined(combined)
     }
 
-    // Adds the given delta to the read half of the combined_pointers.
-    //
-    // Because we store the pointers in a single combined atomic variable, we must update the entire
-    // combined pointer. We perform this update using a compare and exchange to ensure that
-    // concurrent operations to the write half of the combined pointers are preserved. We also check
-    // to ensure reads do not encounter concurrent reads.
-    //
-    // This is a store-release operation that synchronizes with the load-acquire in load_pointers.
-    // By using release semantics, we ensure that if the updated value is seen in load_pointers, all
-    // memory operations that occurred prior to this update are observable.
+    /// Adds `delta` to the read half of `combined_pointers`.
+    ///
+    /// Because both pointers live in a single 64-bit atomic, we use a compare-and-exchange loop to
+    /// preserve concurrent updates to the write half while verifying that no concurrent read
+    /// occurred. `Ordering::Release` synchronizes with the `Ordering::Acquire` load in
+    /// `load_pointers`, ensuring all consumer reads complete before space is reused by a producer.
     fn advance_read_pointer(&self, initial: RingPointers, delta: u32) -> Result<(), Status> {
         if delta > initial.available_data() {
             return Err(Status::INVALID_ARGS);
@@ -427,16 +439,12 @@ impl<A: Allocator + Default> Buffer<A> {
     }
 }
 
-// Adds the given delta to the write half of the combined_pointers.
-//
-// Because we store the pointers in a single combined atomic variable, we must update the entire
-// combined pointer. We perform this update using a compare and exchange to ensure that concurrent
-// operations to the read half of the combined pointers are preserved. We also check to ensure
-// writes do not encounter concurrent writes.
-//
-// This is a store-release operation that synchronizes with the load-acquire in load_pointers. By
-// using release semantics, we ensure that if the updated value is seen in load_pointers, all memory
-// operations that occurred prior to this update are observable.
+/// Adds `delta` to the write half of `combined_pointers`.
+///
+/// Because both pointers live in a single 64-bit atomic, we use a compare-and-exchange loop to
+/// preserve concurrent updates to the read half while verifying that no concurrent write occurred.
+/// `Ordering::Release` synchronizes with the `Ordering::Acquire` load in `load_pointers`, ensuring
+/// all written payload bytes are visible before a consumer observes the updated write pointer.
 fn advance_write_pointer(
     combined_pointers: &AtomicU64,
     storage_len: u32,
@@ -476,58 +484,17 @@ fn advance_write_pointer(
 }
 
 impl Buffer<DefaultAllocator> {
-    /// Constructs a new `Buffer` with a dynamically allocated backing storage of the given size,
-    /// using the default allocator.
+    /// Constructs a new `Buffer` with dynamically allocated backing storage of `size` bytes using
+    /// the default allocator.
     pub fn try_new(size: u32) -> Result<Self, Status> {
         Self::try_new_in(size, DefaultAllocator)
-    }
-}
-
-impl Buffer<NoOpAllocator> {
-    /// Constructs a `Buffer` from raw pointers using a no-op allocator.
-    ///
-    /// The returned buffer does not own the memory and will not deallocate it when dropped.
-    ///
-    /// # Safety
-    ///
-    /// - `storage` must be non-null and point to a valid, initialized slice of bytes whose length
-    ///   is a power of two and does not exceed `MAX_STORAGE_SIZE`.
-    pub unsafe fn from_raw_parts(storage: *mut u8, size: usize) -> Self {
-        assert!(!storage.is_null());
-        assert!(size <= Self::MAX_STORAGE_SIZE as usize);
-        assert!(size.is_power_of_two());
-        Self {
-            combined_pointers: AtomicU64::new(0),
-            storage,
-            size,
-            _phantom: core::marker::PhantomData,
-        }
-    }
-
-    /// Constructs an empty `Buffer` with null storage and zero size (for testing).
-    pub const fn empty() -> Self {
-        Self {
-            combined_pointers: AtomicU64::new(0),
-            storage: core::ptr::null_mut(),
-            size: 0,
-            _phantom: core::marker::PhantomData,
-        }
-    }
-
-    /// Resets the buffer to empty and returns the raw storage pointer and size.
-    #[inline]
-    pub fn take_raw_parts(&mut self) -> (*mut u8, usize) {
-        let storage = self.storage;
-        let size = self.size;
-        self.storage = core::ptr::null_mut();
-        self.size = 0;
-        (storage, size)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kalloc::NoOpAllocator;
 
     #[test]
     fn test_ring_pointers_from_combined() {
@@ -705,7 +672,7 @@ mod tests {
 
             advance_write_pointer(
                 &buffer.combined_pointers,
-                buffer.size as u32,
+                buffer.size(),
                 tc.initial_pointers,
                 tc.delta,
             )
@@ -717,33 +684,19 @@ mod tests {
 
     #[test]
     fn test_try_new() {
-        // Happy case
-        {
-            assert!(Buffer::try_new(256).is_ok());
-        }
-
-        // Calling try_new with too big of a size should fail
-        {
-            assert_eq!(Buffer::try_new(u32::MAX).err().unwrap(), Status::INVALID_ARGS);
-        }
-
-        // Calling try_new with a size that is not a power of two should fail
-        {
-            assert_eq!(Buffer::try_new(100).err().unwrap(), Status::INVALID_ARGS);
-        }
-
-        // try_new should propagate allocation failures
-        {
-            assert_eq!(Buffer::try_new_in(256, NoOpAllocator).err().unwrap(), Status::NO_MEMORY);
-        }
+        assert_eq!(Buffer::try_new(256).unwrap().size(), 256);
+        assert_eq!(Buffer::try_new(0).err(), Some(Status::INVALID_ARGS));
+        assert_eq!(Buffer::try_new(u32::MAX).err(), Some(Status::INVALID_ARGS));
+        assert_eq!(Buffer::try_new(100).err(), Some(Status::INVALID_ARGS));
+        assert_eq!(Buffer::try_new_in(256, NoOpAllocator).err(), Some(Status::NO_MEMORY));
     }
 
     #[test]
     fn test_read_write_single_threaded() {
         const STORAGE_SIZE: usize = 256;
         let mut src = [0u8; STORAGE_SIZE];
-        for i in 0..STORAGE_SIZE {
-            src[i] = (i * 17 + 5) as u8;
+        for (i, byte) in src.iter_mut().enumerate() {
+            *byte = (i * 17 + 5) as u8;
         }
 
         struct TestCase {
@@ -836,7 +789,6 @@ mod tests {
 
         for tc in &test_cases {
             let mut dst = [0u8; STORAGE_SIZE];
-
             let mut spsc = Buffer::try_new(STORAGE_SIZE as u32).unwrap();
 
             let starting_pointers = tc.initial_pointers.as_combined();
@@ -866,9 +818,13 @@ mod tests {
                 |_offset: u32, _src_slice: &[u8]| -> Result<(), Status> { Err(Status::BAD_STATE) };
 
             let read_result = if tc.use_copy_out_err_fn {
-                spsc.read(copy_out_err_fn, tc.read_size)
+                // SAFETY: `spsc` is owned exclusively on the current thread with no active
+                // producer reservation, and `copy_out_err_fn` does not reenter `spsc`.
+                unsafe { spsc.read(copy_out_err_fn, tc.read_size) }
             } else {
-                spsc.read(copy_out_fn, tc.read_size)
+                // SAFETY: `spsc` is owned exclusively on the current thread with no active
+                // producer reservation, and `copy_out_fn` only copies into `dst`.
+                unsafe { spsc.read(copy_out_fn, tc.read_size) }
             };
 
             if let Err(e) = &tc.expected_read_status {
@@ -886,6 +842,52 @@ mod tests {
         }
     }
 
+    /// Test that reading zero bytes from a non-empty buffer returns zero without invoking `copy_fn`
+    /// or advancing the read pointer.
+    #[test]
+    fn test_read_zero_length() {
+        const STORAGE_SIZE: u32 = 64;
+        const WRITE_SIZE: u32 = STORAGE_SIZE / 2;
+        let mut src = [0u8; WRITE_SIZE as usize];
+        for (i, byte) in src.iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+
+        let mut spsc = Buffer::try_new(STORAGE_SIZE).unwrap();
+        let mut reservation = spsc.reserve(WRITE_SIZE).unwrap();
+        reservation.write(&src).unwrap();
+        reservation.commit().unwrap();
+        assert_eq!(spsc.load_pointers().available_data(), WRITE_SIZE);
+
+        let mut copy_fn_called = false;
+        let copy_fn = |_: u32, _: &[u8]| -> Result<(), Status> {
+            copy_fn_called = true;
+            Err(Status::BAD_STATE)
+        };
+
+        // SAFETY: `spsc` is owned exclusively on the current thread with no active reservation,
+        // and `copy_fn` does not reenter `spsc`.
+        let zero_read = unsafe { spsc.read(copy_fn, 0) };
+        assert_eq!(zero_read, Ok(0));
+        assert!(!copy_fn_called);
+        assert_eq!(spsc.load_pointers().available_data(), WRITE_SIZE);
+
+        // Verify all written data remains intact for a subsequent non-zero read.
+        let mut dst = [0u8; WRITE_SIZE as usize];
+        let read_out_fn = |offset: u32, data: &[u8]| -> Result<(), Status> {
+            let start = offset as usize;
+            assert!(start + data.len() <= dst.len());
+            dst[start..start + data.len()].copy_from_slice(data);
+            Ok(())
+        };
+        // SAFETY: `spsc` is owned exclusively on the current thread with no active reservation,
+        // and `read_out_fn` only copies into stack-local `dst`.
+        let full_read = unsafe { spsc.read(read_out_fn, WRITE_SIZE) };
+        assert_eq!(full_read, Ok(WRITE_SIZE));
+        assert_eq!(spsc.load_pointers().available_data(), 0);
+        assert_eq!(dst, src);
+    }
+
     #[test]
     fn test_drain() {
         const STORAGE_SIZE: u32 = 256;
@@ -898,7 +900,9 @@ mod tests {
 
         assert_eq!(spsc.load_pointers().available_data(), STORAGE_SIZE / 2);
 
-        spsc.drain().unwrap();
+        // SAFETY: `spsc` is owned exclusively on the current thread with no concurrent reader or
+        // active reservation.
+        unsafe { spsc.drain().unwrap() };
         assert_eq!(spsc.load_pointers().available_data(), 0);
     }
 
@@ -923,26 +927,7 @@ mod tests {
         // Write more bytes than reserved.
         let write_data = [b'f'; (STORAGE_SIZE / 2) as usize + 1];
         assert_eq!(reservation.write(&write_data), Err(Status::BUFFER_TOO_SMALL));
-        reservation.committed = true;
-    }
-
-    #[test]
-    fn test_from_raw_parts() {
-        let mut mock_storage = [0u8; 256];
-
-        // Safety: Pointers are valid.
-        let mut spsc =
-            unsafe { Buffer::from_raw_parts(mock_storage.as_mut_ptr(), mock_storage.len()) };
-
-        // Verify reserve, write, commit works
-        let mut reservation = spsc.reserve(100).unwrap();
-        let write_data = [b'x'; 100];
-        reservation.write(&write_data).unwrap();
-        reservation.commit().unwrap();
-
-        assert_eq!(spsc.load_pointers().available_data(), 100);
-        assert_eq!(spsc.combined_pointers.load(Ordering::Relaxed) & 0xffffffff, 100); // write pointer is 100
-        assert_eq!(&mock_storage[..100], &write_data[..]);
+        assert_eq!(reservation.commit(), Err(Status::BAD_STATE));
     }
 
     #[test]
@@ -966,27 +951,13 @@ mod tests {
     }
 
     #[test]
-    fn test_reserve_and_read_null_storage() {
-        let mut spsc = Buffer::<NoOpAllocator>::empty();
-
-        assert!(!spsc.is_valid());
-        assert_eq!(spsc.reserve(16).err(), Some(Status::BAD_STATE));
-        let read_result = spsc.read(|_, _| Ok(()), 16);
-        assert_eq!(read_result.err(), Some(Status::BAD_STATE));
-    }
-
-    #[test]
     fn test_reserve_at_break() {
         const STORAGE_SIZE: u32 = 16;
         // read raw = 3, write raw = 15
-        // write_offset = 15 & 15 = 15 (distance to end is exactly 1 byte)
+        // write_offset = 15 & 15 = 15 (distance to end is 1 byte)
         // available data = 15 - 3 = 12 bytes
         // available space = 16 - 12 = 4 bytes
-        let mut mock_storage = [0u8; STORAGE_SIZE as usize];
-
-        // Safety: Pointers are valid.
-        let mut spsc =
-            unsafe { Buffer::from_raw_parts(mock_storage.as_mut_ptr(), mock_storage.len()) };
+        let mut spsc = Buffer::try_new(STORAGE_SIZE).unwrap();
         spsc.combined_pointers.store((3u64 << 32) | 15u64, Ordering::Release);
 
         let mut reservation = spsc.reserve(4).unwrap();
@@ -997,66 +968,10 @@ mod tests {
         reservation.write(&data).unwrap();
         reservation.commit().unwrap();
 
-        assert_eq!(mock_storage[15], 1);
-        assert_eq!(mock_storage[0], 2);
-        assert_eq!(mock_storage[1], 3);
-        assert_eq!(mock_storage[2], 4);
-    }
-
-    #[test]
-    fn test_cpp_rust_integration() {
-        #[link(name = "c++")]
-        unsafe extern "C" {
-            fn cpp_spsc_allocate(size: u32) -> *mut Buffer<NoOpAllocator>;
-            fn cpp_spsc_free(spsc: *mut Buffer<NoOpAllocator>);
-            fn cpp_spsc_write(spsc: *mut Buffer<NoOpAllocator>, data: *const u8, len: u32) -> i32;
-            fn cpp_spsc_read(spsc: *mut Buffer<NoOpAllocator>, dst: *mut u8, len: u32) -> i32;
-        }
-
-        // 1. Allocate on the C++ side.
-        let spsc_ptr = unsafe { cpp_spsc_allocate(256) };
-        assert!(!spsc_ptr.is_null());
-
-        // Convert the raw pointer to a Rust reference to interact with it in-place.
-        let spsc = unsafe { &mut *spsc_ptr };
-
-        // 2. C++ writes, Rust reads.
-        let write_data = b"Hello from C++!";
-        let cpp_write_status =
-            unsafe { cpp_spsc_write(spsc_ptr, write_data.as_ptr(), write_data.len() as u32) };
-        assert_eq!(cpp_write_status, 0); // ZX_OK
-
-        // Rust reads and verifies.
-        let mut read_buf = [0u8; 100];
-        let bytes_read = spsc
-            .read(
-                |_, src| {
-                    read_buf[..src.len()].copy_from_slice(src);
-                    Ok(())
-                },
-                write_data.len() as u32,
-            )
-            .unwrap();
-        assert_eq!(bytes_read, write_data.len() as u32);
-        assert_eq!(&read_buf[..bytes_read as usize], write_data);
-
-        // 3. Rust writes, C++ reads.
-        let rust_write_data = b"Hello from Rust!";
-        let mut reservation = spsc.reserve(rust_write_data.len() as u32).unwrap();
-        reservation.write(rust_write_data).unwrap();
-        reservation.commit().unwrap();
-
-        // C++ reads and verifies.
-        let mut cpp_read_buf = [0u8; 100];
-        let cpp_read_bytes = unsafe {
-            cpp_spsc_read(spsc_ptr, cpp_read_buf.as_mut_ptr(), rust_write_data.len() as u32)
-        };
-        assert_eq!(cpp_read_bytes, rust_write_data.len() as i32);
-        assert_eq!(&cpp_read_buf[..cpp_read_bytes as usize], rust_write_data);
-
-        // 4. Free on the C++ side.
-        unsafe {
-            cpp_spsc_free(spsc_ptr);
-        }
+        let ring = &*spsc.storage;
+        assert_eq!(ring[15], 1);
+        assert_eq!(ring[0], 2);
+        assert_eq!(ring[1], 3);
+        assert_eq!(ring[2], 4);
     }
 }

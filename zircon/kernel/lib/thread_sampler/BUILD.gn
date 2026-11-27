@@ -13,7 +13,6 @@ kernel_rust_mod("thread_sampler-rs") {
     "//sdk/rust/zx-types",
     "//src/lib/kprint",
     "//src/lib/ksync",
-    "//src/lib/lockdep",
     "//third_party/rust_crates:zerocopy",
     "//zircon/kernel/lib/percpu_writer:percpu_writer-rs",
     "//zircon/system/ulib/fbl/rust:fbl",
