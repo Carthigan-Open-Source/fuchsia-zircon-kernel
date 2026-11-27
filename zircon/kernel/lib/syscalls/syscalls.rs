@@ -13,7 +13,7 @@
 
 use super::syscall_numbers::SYSCALL_NAME_REFS;
 use crate::kernel::{stats, thread};
-use crate::ktrace_rs::{InternedString, declare_interned_string};
+use crate::ktrace::{InternedString, declare_interned_string};
 use crate::object::ProcessDispatcher;
 use crate::userabi::valid_syscall_pc as ValidSyscallPC;
 use ::debug::{ltracef, ltracef_level};
@@ -125,7 +125,7 @@ fn sys_invalid_syscall(num: u64, pc: u64, vdso_code_address: usize) -> Status {
 #[cold]
 #[inline(never)]
 fn ktrace_syscall_begin(syscall_num: u64) {
-    crate::ktrace_rs::duration_begin!("kernel:syscall", (syscall_name_ref(syscall_num)));
+    crate::ktrace::duration_begin!("kernel:syscall", (syscall_name_ref(syscall_num)));
 }
 
 /// Records the end of a `kernel:syscall` trace duration for `syscall_num`.
@@ -135,7 +135,7 @@ fn ktrace_syscall_begin(syscall_num: u64) {
 #[cold]
 #[inline(never)]
 fn ktrace_syscall_end(syscall_num: u64) {
-    crate::ktrace_rs::duration_end!("kernel:syscall", (syscall_name_ref(syscall_num)));
+    crate::ktrace::duration_end!("kernel:syscall", (syscall_name_ref(syscall_num)));
 }
 
 /// Shared syscall preamble; returns the address of the vDSO code in the current process.
@@ -152,7 +152,7 @@ fn ktrace_syscall_end(syscall_num: u64) {
 /// Must be called on the syscall path of the current user thread with interrupts disabled.
 #[inline(never)]
 unsafe fn do_syscall_pre(syscall_num: u64) -> usize {
-    if crate::ktrace_rs::category_enabled!("kernel:syscall") {
+    if crate::ktrace::category_enabled!("kernel:syscall") {
         ktrace_syscall_begin(syscall_num);
     }
 
@@ -186,7 +186,7 @@ unsafe fn do_syscall_post(ret: u64, syscall_num: u64) -> SyscallResult {
     // Also, disable interrupts before the `ktrace_syscall_end` call below.
     crate::arch_rs::disable_ints();
 
-    if crate::ktrace_rs::category_enabled!("kernel:syscall") {
+    if crate::ktrace::category_enabled!("kernel:syscall") {
         ktrace_syscall_end(syscall_num);
     }
 

@@ -14,7 +14,7 @@ use zx_types::{
 
 use crate::arch_rs::{Iframe, SyscallRegs};
 use crate::kernel::restricted_state::RestrictedState;
-use crate::ktrace_rs;
+use crate::ktrace;
 use crate::object::ProcessDispatcher;
 use crate::user_copy::UserOutPtr;
 use crate::vm::vmm;
@@ -78,7 +78,7 @@ pub unsafe fn restricted_leave<T>(
     // SAFETY: The process normal aspace remains valid for the current thread.
     unsafe { vmm::set_active_aspace(Some(up.normal_aspace_ptr())) };
 
-    ktrace_rs::duration_end!("kernel:restricted", "restricted mode", "reason" => reason);
+    ktrace::duration_end!("kernel:restricted", "restricted mode", "reason" => reason);
 
     crate::arch_rs::enter_full(rs.arch_normal_state(), rs.vector_ptr(), rs.context(), reason);
 }
@@ -176,7 +176,7 @@ pub unsafe fn restricted_enter(vector_table_ptr: usize, context: usize) -> Resul
     // SAFETY: `ConstructFirstThread` has completed on the calling CPU and interrupts were disabled
     // above.
     if unsafe { crate::kernel::thread::current_check_for_restricted_kick() } {
-        ktrace_rs::duration_end!("kernel:syscall", "restricted_enter");
+        ktrace::duration_end!("kernel:syscall", "restricted_enter");
         crate::arch_rs::enter_full(
             rs.arch_normal_state(),
             vector_table_ptr,
@@ -195,8 +195,8 @@ pub unsafe fn restricted_enter(vector_table_ptr: usize, context: usize) -> Resul
     rs.set_in_restricted(true);
     crate::arch_rs::set_restricted_flag(true);
 
-    ktrace_rs::duration_end!("kernel:syscall", "restricted_enter");
-    ktrace_rs::duration_begin!("kernel:restricted", "restricted mode");
+    ktrace::duration_end!("kernel:syscall", "restricted_enter");
+    ktrace::duration_begin!("kernel:restricted", "restricted mode");
 
     crate::arch_rs::enter_restricted(&state);
 }
@@ -252,7 +252,7 @@ pub unsafe fn redirect_restricted_exception_to_normal_mode(
         assert!(rs.in_restricted());
         let state = rs.state_mut();
 
-        ktrace_rs::duration_end!("kernel:restricted", "restricted mode", "reason" => zx_types::ZX_RESTRICTED_REASON_EXCEPTION);
+        ktrace::duration_end!("kernel:restricted", "restricted mode", "reason" => zx_types::ZX_RESTRICTED_REASON_EXCEPTION);
 
         // SAFETY: Caller guarantees the current user thread is stopped inside
         // `with_exception_context` with saved user state and no active chain lock transaction.

@@ -37,7 +37,7 @@ use crate::kernel::spin_tracing::{
     SpinLockNameStorage,
 };
 use crate::kernel::types::cpu_num_t;
-use crate::ktrace_rs::InternedString;
+use crate::ktrace::InternedString;
 use crate::lockup_detector::{lockup_begin_raw_on_cpu, lockup_end};
 
 /// Returns which CPU holds `lock`, or `INVALID_CPU` if it is not held.

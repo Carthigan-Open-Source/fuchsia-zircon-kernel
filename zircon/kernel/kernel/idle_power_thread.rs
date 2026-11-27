@@ -78,10 +78,10 @@ const SYSTEM_SUSPEND_STATE_SUSPENDED_BIT: u64 = 1u64 << 63;
 /// Bitmask covering the pending wake event counter in `SYSTEM_SUSPEND_STATE`.
 const SYSTEM_SUSPEND_STATE_WAKE_EVENT_PENDING_MASK: u64 = SYSTEM_SUSPEND_STATE_SUSPENDED_BIT - 1;
 
-crate::ktrace_rs::declare_interned_string!(STATE_OFFLINE, "offline");
-crate::ktrace_rs::declare_interned_string!(STATE_SUSPEND, "suspend");
-crate::ktrace_rs::declare_interned_string!(STATE_ACTIVE, "active");
-crate::ktrace_rs::declare_interned_string!(STATE_WAKEUP, "wakeup");
+crate::ktrace::declare_interned_string!(STATE_OFFLINE, "offline");
+crate::ktrace::declare_interned_string!(STATE_SUSPEND, "suspend");
+crate::ktrace::declare_interned_string!(STATE_ACTIVE, "active");
+crate::ktrace::declare_interned_string!(STATE_WAKEUP, "wakeup");
 
 /// The current or target high-level operational state of the CPU. The depth and type of
 /// idle/suspend states depend on inputs from other subsystems, such as timer and run queues and
@@ -117,7 +117,7 @@ impl State {
     }
 
     /// Returns the interned `ktrace` string corresponding to `self`.
-    fn as_interned_string(self) -> &'static crate::ktrace_rs::InternedString {
+    fn as_interned_string(self) -> &'static crate::ktrace::InternedString {
         match self {
             Self::Offline => STATE_OFFLINE,
             Self::Suspend => STATE_SUSPEND,
@@ -671,7 +671,7 @@ impl IdlePowerThread {
             if state.target != state.current {
                 core::hint::cold_path();
                 state_changed = true;
-                let trace = crate::ktrace_rs::cpu_begin_scope_cond!(
+                let trace = crate::ktrace::cpu_begin_scope_cond!(
                     ENABLE_RUNLOOP_TRACING,
                     "kernel:sched",
                     "transition",
@@ -787,7 +787,7 @@ impl IdlePowerThread {
 
                 if state.current == State::Suspend {
                     core::hint::cold_path();
-                    let _trace = crate::ktrace_rs::cpu_begin_scope!("kernel:sched", "suspend");
+                    let _trace = crate::ktrace::cpu_begin_scope!("kernel:sched", "suspend");
 
                     // Make sure our `RESUME_TIMER` has been started if we are the `BOOT_CPU_ID` and
                     // it has a deadline set.
@@ -835,7 +835,7 @@ impl IdlePowerThread {
                         unsafe { enter_idle_state() };
                     }
                 } else {
-                    let _trace = crate::ktrace_rs::cpu_begin_scope_cond!(
+                    let _trace = crate::ktrace::cpu_begin_scope_cond!(
                         ENABLE_RUNLOOP_TRACING,
                         "kernel:sched",
                         "idle",

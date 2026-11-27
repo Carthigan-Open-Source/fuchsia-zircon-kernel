@@ -646,7 +646,7 @@ impl BrwLockEnablePi for enable_pi::Yes {
             );
         }
 
-        if crate::ktrace_rs::category_enabled!("kernel:contention") {
+        if crate::ktrace::category_enabled!("kernel:contention") {
             for thread in unblock_list.iter() {
                 // SAFETY: Every thread in `unblock_list` is locked by the active transaction, so
                 // it cannot be woken, and stays live.
@@ -767,7 +767,7 @@ impl BrwLockEnablePi for enable_pi::No {
         debug_assert!(count > 0);
         debug_assert!(!unblock_list.is_empty());
 
-        if crate::ktrace_rs::category_enabled!("kernel:contention") {
+        if crate::ktrace::category_enabled!("kernel:contention") {
             for thread in unblock_list.iter() {
                 // SAFETY: Every thread in `unblock_list` is locked by the active transaction, so
                 // it cannot be woken, and stays live.

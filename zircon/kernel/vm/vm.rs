@@ -487,7 +487,7 @@ pub use vm_ktrace_level_enabled;
 #[macro_export]
 macro_rules! vm_ktrace_duration {
     ($level:tt, $label:tt $(, $key:tt => $val:expr)* $(,)?) => {
-        let _duration = $crate::ktrace_rs::begin_scope_cond!(
+        let _duration = $crate::ktrace::begin_scope_cond!(
             $crate::vm::vm::vm_ktrace_level_enabled!($level),
             "kernel:vm",
             $label
@@ -502,7 +502,7 @@ pub use vm_ktrace_duration;
 macro_rules! vm_ktrace_instant {
     ($level:tt, $label:tt $(, $key:tt => $val:expr)* $(,)?) => {
         if $crate::vm::vm::vm_ktrace_level_enabled!($level) {
-            $crate::ktrace_rs::instant!("kernel:vm", $label $(, $key => $val)*);
+            $crate::ktrace::instant!("kernel:vm", $label $(, $key => $val)*);
         }
     };
 }
@@ -512,7 +512,7 @@ pub use vm_ktrace_instant;
 macro_rules! vm_ktrace_duration_begin {
     ($level:tt, $label:tt $(, $key:tt => $val:expr)* $(,)?) => {
         if $crate::vm::vm::vm_ktrace_level_enabled!($level) {
-            $crate::ktrace_rs::duration_begin!("kernel:vm", $label $(, $key => $val)*);
+            $crate::ktrace::duration_begin!("kernel:vm", $label $(, $key => $val)*);
         }
     };
 }
@@ -522,7 +522,7 @@ pub use vm_ktrace_duration_begin;
 macro_rules! vm_ktrace_duration_end {
     ($level:tt, $label:tt $(, $key:tt => $val:expr)* $(,)?) => {
         if $crate::vm::vm::vm_ktrace_level_enabled!($level) {
-            $crate::ktrace_rs::duration_end!("kernel:vm", $label $(, $key => $val)*);
+            $crate::ktrace::duration_end!("kernel:vm", $label $(, $key => $val)*);
         }
     };
 }
@@ -533,7 +533,7 @@ pub use vm_ktrace_duration_end;
 macro_rules! vm_ktrace_flow_begin {
     ($level:tt, $label:tt, $flow_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
         if $crate::vm::vm::vm_ktrace_level_enabled!($level) {
-            $crate::ktrace_rs::flow_begin!("kernel:vm", $label, $flow_id $(, $key => $val)*);
+            $crate::ktrace::flow_begin!("kernel:vm", $label, $flow_id $(, $key => $val)*);
         }
     };
 }
@@ -544,7 +544,7 @@ pub use vm_ktrace_flow_begin;
 macro_rules! vm_ktrace_flow_end {
     ($level:tt, $label:tt, $flow_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
         if $crate::vm::vm::vm_ktrace_level_enabled!($level) {
-            $crate::ktrace_rs::flow_end!("kernel:vm", $label, $flow_id $(, $key => $val)*);
+            $crate::ktrace::flow_end!("kernel:vm", $label, $flow_id $(, $key => $val)*);
         }
     };
 }
@@ -565,7 +565,7 @@ pub use vm_ktrace_duration as oom_ktrace_duration;
 #[macro_export]
 macro_rules! oom_ktrace_duration {
     ($level:tt, $label:tt $(, $key:tt => $val:expr)* $(,)?) => {
-        let _duration = $crate::ktrace_rs::begin_scope!("kernel:oom", $label $(, $key => $val)*);
+        let _duration = $crate::ktrace::begin_scope!("kernel:oom", $label $(, $key => $val)*);
     };
 }
 #[cfg(not(vm_tracing_level_at_least_1))]

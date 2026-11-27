@@ -28,7 +28,7 @@ use crate::kernel::thread::{
     eager_resched_disable, eager_resched_reenable, preempt_disable, preempt_reenable,
 };
 use crate::kernel::types::cpu_num_to_mask;
-use crate::ktrace_rs::{InstantBootTicks, InternedString, complete, intern_string};
+use crate::ktrace::{InstantBootTicks, InternedString, complete, intern_string};
 use crate::platform_rs::timer::{
     DurationMonoTicks, InstantMonoTicks, timer_current_mono_ticks, timer_get_ticks_to_time_ratio,
 };

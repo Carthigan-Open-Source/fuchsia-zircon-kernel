@@ -6,7 +6,7 @@
 
 //! Hypervisor ktrace helpers.
 
-use crate::ktrace_rs::{duration_begin, duration_end, intern_string};
+use crate::ktrace::{duration_begin, duration_end, intern_string};
 
 /// Metadata categories for VCPU blocking operations.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

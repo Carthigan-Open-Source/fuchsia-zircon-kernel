@@ -24,14 +24,14 @@ use crate::kconcurrent::{
     ChainLockTransactionToken, DONE, IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION, RecordBackoff,
     SavedState, TransactionResult, assert_transaction_active, clt_tag, single_chain_lock_guard,
 };
-use crate::ktrace_rs::OptionalKTraceScope;
+use crate::ktrace::OptionalKTraceScope;
 use crate::platform_rs::timer::InstantMono;
 #[cfg(ktest)]
 use crate::power_management::PowerDomain;
 use crate::power_management::{
     ControlInterface, PowerDomainSet, PowerLevelUpdateRequest, PowerState,
 };
-use crate::{flow_id, ktrace_rs};
+use crate::{flow_id, ktrace};
 use core::fmt::Write;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
@@ -235,15 +235,15 @@ fn counter_wakeup_add(is_sync: bool, is_local: bool) {
     }
 }
 
-ktrace_rs::declare_interned_string!(PLACEMENT_INSERTION, "Insertion");
-ktrace_rs::declare_interned_string!(PLACEMENT_ADJUSTMENT, "Adjustment");
-ktrace_rs::declare_interned_string!(PLACEMENT_PREEMPTION, "Preemption");
-ktrace_rs::declare_interned_string!(PLACEMENT_MIGRATION, "Migration");
-ktrace_rs::declare_interned_string!(PLACEMENT_ASSOCIATION, "Association");
+ktrace::declare_interned_string!(PLACEMENT_INSERTION, "Insertion");
+ktrace::declare_interned_string!(PLACEMENT_ADJUSTMENT, "Adjustment");
+ktrace::declare_interned_string!(PLACEMENT_PREEMPTION, "Preemption");
+ktrace::declare_interned_string!(PLACEMENT_MIGRATION, "Migration");
+ktrace::declare_interned_string!(PLACEMENT_ASSOCIATION, "Association");
 
-ktrace_rs::declare_interned_string!(PREEMPT_IRQ, "irq");
-ktrace_rs::declare_interned_string!(PREEMPT_FLUSH_PENDING, "flush-pending");
-ktrace_rs::declare_interned_string!(PREEMPT_RESCHEDULE, "reschedule");
+ktrace::declare_interned_string!(PREEMPT_IRQ, "irq");
+ktrace::declare_interned_string!(PREEMPT_FLUSH_PENDING, "flush-pending");
+ktrace::declare_interned_string!(PREEMPT_RESCHEDULE, "reschedule");
 
 const SCHEDULER_TRACING_LEVEL: u32 = if cfg!(scheduler_tracing_level = "1") {
     1
@@ -302,14 +302,14 @@ macro_rules! local_ktrace_level_enabled {
 macro_rules! local_ktrace_instant {
     ($level:ident, $label:tt $(, $key:tt => $val:expr)* $(,)?) => {
         if local_ktrace_level_enabled!($level) {
-            ktrace_rs::cpu_instant!("kernel:sched", $label $(, $key => $val)*);
+            ktrace::cpu_instant!("kernel:sched", $label $(, $key => $val)*);
         }
     };
 }
 
 macro_rules! local_ktrace_begin_scope {
     ($level:ident, $label:tt $(, $key:tt => $val:expr)* $(,)?) => {
-        ktrace_rs::cpu_begin_scope_cond!(
+        ktrace::cpu_begin_scope_cond!(
             local_ktrace_level_enabled!($level),
             "kernel:sched",
             $label
@@ -321,7 +321,7 @@ macro_rules! local_ktrace_begin_scope {
 macro_rules! local_ktrace_flow_begin {
     ($level:ident, $label:tt, $flow_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
         if local_ktrace_level_enabled!($level) {
-            ktrace_rs::cpu_flow_begin!("kernel:sched", $label, $flow_id $(, $key => $val)*);
+            ktrace::cpu_flow_begin!("kernel:sched", $label, $flow_id $(, $key => $val)*);
         }
     };
 }
@@ -329,7 +329,7 @@ macro_rules! local_ktrace_flow_begin {
 macro_rules! local_ktrace_flow_step {
     ($level:ident, $label:tt, $flow_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
         if local_ktrace_level_enabled!($level) {
-            ktrace_rs::cpu_flow_step!("kernel:sched", $label, $flow_id $(, $key => $val)*);
+            ktrace::cpu_flow_step!("kernel:sched", $label, $flow_id $(, $key => $val)*);
         }
     };
 }
@@ -337,7 +337,7 @@ macro_rules! local_ktrace_flow_step {
 macro_rules! local_ktrace_flow_end {
     ($level:ident, $label:tt, $flow_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
         if local_ktrace_level_enabled!($level) {
-            ktrace_rs::cpu_flow_end!("kernel:sched", $label, $flow_id $(, $key => $val)*);
+            ktrace::cpu_flow_end!("kernel:sched", $label, $flow_id $(, $key => $val)*);
         }
     };
 }
@@ -345,7 +345,7 @@ macro_rules! local_ktrace_flow_end {
 macro_rules! local_ktrace_counter {
     ($level:ident, $label:tt, $counter_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
         if local_ktrace_level_enabled!($level) {
-            ktrace_rs::cpu_counter!("kernel:sched", $label, $counter_id $(, $key => $val)*);
+            ktrace::cpu_counter!("kernel:sched", $label, $counter_id $(, $key => $val)*);
         }
     };
 }
@@ -359,7 +359,7 @@ macro_rules! local_ktrace_counter_timestamp {
         $(, $key:tt => $val:expr)* $(,)?
     ) => {
         if local_ktrace_level_enabled!($level) {
-            ktrace_rs::cpu_counter_timestamp!(
+            ktrace::cpu_counter_timestamp!(
                 "kernel:sched",
                 $label,
                 $timestamp,
@@ -410,27 +410,27 @@ pub type SchedProcessingRate = FastFixed<i64, 31>;
 
 // Simplify trace event arguments by automatically converting fixed-point values with zero
 // fractional bits to the corresponding integral records.
-impl<'a> From<FastFixed<i64, 0>> for ktrace_rs::ArgValue<'a> {
+impl<'a> From<FastFixed<i64, 0>> for ktrace::ArgValue<'a> {
     fn from(v: FastFixed<i64, 0>) -> Self {
-        ktrace_rs::ArgValue::Int64(v.raw_value())
+        ktrace::ArgValue::Int64(v.raw_value())
     }
 }
 
-impl<'a> From<FastFixed<u64, 0>> for ktrace_rs::ArgValue<'a> {
+impl<'a> From<FastFixed<u64, 0>> for ktrace::ArgValue<'a> {
     fn from(v: FastFixed<u64, 0>) -> Self {
-        ktrace_rs::ArgValue::Uint64(v.raw_value())
+        ktrace::ArgValue::Uint64(v.raw_value())
     }
 }
 
-impl<'a> From<FastFixed<i32, 0>> for ktrace_rs::ArgValue<'a> {
+impl<'a> From<FastFixed<i32, 0>> for ktrace::ArgValue<'a> {
     fn from(v: FastFixed<i32, 0>) -> Self {
-        ktrace_rs::ArgValue::Int32(v.raw_value())
+        ktrace::ArgValue::Int32(v.raw_value())
     }
 }
 
-impl<'a> From<FastFixed<u32, 0>> for ktrace_rs::ArgValue<'a> {
+impl<'a> From<FastFixed<u32, 0>> for ktrace::ArgValue<'a> {
     fn from(v: FastFixed<u32, 0>) -> Self {
-        ktrace_rs::ArgValue::Uint32(v.raw_value())
+        ktrace::ArgValue::Uint32(v.raw_value())
     }
 }
 
@@ -439,10 +439,10 @@ impl<'a> From<FastFixed<u32, 0>> for ktrace_rs::ArgValue<'a> {
 // i32 for the more compact encoding, since visualized utilization values do
 // not need high precision and will not typically have large integral
 // components.
-impl<'a> From<FastFixed<i64, 31>> for ktrace_rs::ArgValue<'a> {
+impl<'a> From<FastFixed<i64, 31>> for ktrace::ArgValue<'a> {
     fn from(v: FastFixed<i64, 31>) -> Self {
         let scaled: Fixed<i32, 0> = v.into_fixed().mul_to(Fixed::<i64, 0>::from_raw(1000));
-        ktrace_rs::ArgValue::Int32(scaled.raw_value())
+        ktrace::ArgValue::Int32(scaled.raw_value())
     }
 }
 
@@ -3435,7 +3435,7 @@ zr::static_assert!(core::mem::offset_of!(DequeueResult, mono_start_time_ns) == 8
 zr::static_assert!(core::mem::offset_of!(DequeueResult, mono_finish_time_ns) == 16);
 
 /// Returns a tracing string ref for the given placement value.
-fn placement_to_str(placement: Placement) -> &'static ktrace_rs::InternedString {
+fn placement_to_str(placement: Placement) -> &'static ktrace::InternedString {
     match placement {
         Placement::Insertion => PLACEMENT_INSERTION,
         Placement::Adjustment => PLACEMENT_ADJUSTMENT,
@@ -3446,7 +3446,7 @@ fn placement_to_str(placement: Placement) -> &'static ktrace_rs::InternedString 
 }
 
 /// Returns a tracing string ref for the given preemption type.
-fn preempt_type_to_str(t: PreemptType) -> &'static ktrace_rs::InternedString {
+fn preempt_type_to_str(t: PreemptType) -> &'static ktrace::InternedString {
     match t {
         PreemptType::Irq => PREEMPT_IRQ,
         PreemptType::FlushPending => PREEMPT_FLUSH_PENDING,
@@ -3467,7 +3467,7 @@ impl Scheduler {
     /// the caller, and the caller must hold `queue_lock_`.
     unsafe fn trace_thread_queue_event(
         &self,
-        name: &'static ktrace_rs::InternedString,
+        name: &'static ktrace::InternedString,
         thread: *const Thread,
     ) {
         // Traces marking the end of a queue/dequeue operation have arguments encoded
@@ -3519,7 +3519,7 @@ impl Scheduler {
                     | ((if eligible { 1u64 } else { 0u64 }) << 29)
                     | ((if is_idle { 1u64 } else { 0u64 }) << 30);
 
-                ktrace_rs::cpu_instant!(
+                ktrace::cpu_instant!(
                     "kernel:probe",
                     name,
                     "arg0" => arg0,
@@ -3876,7 +3876,7 @@ impl Scheduler {
 
         debug_assert!(state.remaining_time_slice_ns() > 0);
 
-        ktrace_rs::end_scope!(
+        ktrace::end_scope!(
             update_trace,
             "remaining time slice after" => state.remaining_time_slice_ns(),
             "time until finish time" => time_until_finish_time_ns,
@@ -4186,7 +4186,7 @@ impl Scheduler {
                 // If the thread is dying, report its active energy consumption after the
                 // final update to ensure an accurate estimate based on its full runtime.
                 if state.state == ThreadState::Death {
-                    ktrace_rs::instant!(
+                    ktrace::instant!(
                         "kernel:power",
                         "Thread Energy",
                         "estimated energy consumption (nJ)" =>
@@ -4223,12 +4223,12 @@ impl Scheduler {
             local_ktrace_counter_timestamp!(
                 BANDWIDTH,
                 "Energy (nJ)",
-                ktrace_rs::InstantBootTicks(boot_ticks),
+                ktrace::InstantBootTicks(boot_ticks),
                 cpu as u64,
                 "CPU" => total_nj
             );
 
-            ktrace_rs::end_scope!(
+            ktrace::end_scope!(
                 trace,
                 "active_processor_time_ns" => active_processor_time_ns.raw_value(),
                 "idle_processor_time_ns" => idle_processor_time_ns.raw_value(),
@@ -4288,7 +4288,7 @@ impl Scheduler {
             state.time_slice_ns = time_slice_ns;
             state.time_slice_used_ns = SchedDuration::from_raw(0);
             state.activation_count += 1;
-            ktrace_rs::end_scope!(trace, "invalid_period" => true);
+            ktrace::end_scope!(trace, "invalid_period" => true);
             return;
         }
         let old_utilization = SchedUtilization::from(state.time_slice_ns / old_effective_period);
@@ -4311,7 +4311,7 @@ impl Scheduler {
         let period_delta = fair_period - old_effective_period;
         state.start_time = state.finish_time - fair_period;
 
-        ktrace_rs::end_scope!(
+        ktrace::end_scope!(
             trace,
             "r_i" => old_remaining_time_slice_ns,
             "r_i'" => new_remaining_time_slice,
@@ -4874,19 +4874,19 @@ impl Scheduler {
             if let Some(ts) = latched_ts.get() {
                 ts
             } else {
-                let ts = ktrace_rs::KTrace::timestamp();
+                let ts = ktrace::KTrace::timestamp();
                 latched_ts.set(Some(ts));
                 ts
             }
         };
-        ktrace_rs::cpu_counter_timestamp!(
+        ktrace::cpu_counter_timestamp!(
             "kernel:sched-demand",
             "Demand:Variable",
             get_ts(),
             this_cpu as u64,
             "CPU" => Self::round_1000(fair_demand)
         );
-        ktrace_rs::cpu_counter_timestamp!(
+        ktrace::cpu_counter_timestamp!(
             "kernel:sched-demand",
             "Demand:Total",
             get_ts(),
@@ -4914,19 +4914,19 @@ impl Scheduler {
             if let Some(ts) = latched_ts.get() {
                 ts
             } else {
-                let ts = ktrace_rs::KTrace::timestamp();
+                let ts = ktrace::KTrace::timestamp();
                 latched_ts.set(Some(ts));
                 ts
             }
         };
-        ktrace_rs::cpu_counter_timestamp!(
+        ktrace::cpu_counter_timestamp!(
             "kernel:sched-demand",
             "Demand:Constant",
             get_ts(),
             this_cpu as u64,
             "CPU" => Self::round_1000(utilization)
         );
-        ktrace_rs::cpu_counter_timestamp!(
+        ktrace::cpu_counter_timestamp!(
             "kernel:sched-demand",
             "Demand:Total",
             get_ts(),
@@ -4955,10 +4955,10 @@ impl Scheduler {
         boot_ticks: zx_types::zx_instant_boot_ticks_t,
     ) {
         let cpu = self.this_cpu();
-        ktrace_rs::cpu_counter_timestamp!(
+        ktrace::cpu_counter_timestamp!(
             "kernel:power",
             "Rate",
-            ktrace_rs::InstantBootTicks(boot_ticks),
+            ktrace::InstantBootTicks(boot_ticks),
             cpu as u64,
             "CPU" => Self::round_1000(rate)
         );
@@ -5351,7 +5351,7 @@ impl Scheduler {
             )
         };
 
-        ktrace_rs::end_scope!(
+        ktrace::end_scope!(
             trace,
             "cpus_to_reschedule_mask" => cpus_to_reschedule_mask,
         );
@@ -5483,7 +5483,7 @@ impl Scheduler {
         };
         // SAFETY: `_guard` still holds `queue_lock_`, which guards `power_level_control`.
         let power_level_control = unsafe { &(*self.state.get()).power_level_control };
-        ktrace_rs::end_scope!(
+        ktrace::end_scope!(
             trace,
             "processing_rate" => Self::round_1000(power_level_control.processing_rate) as u32,
             "updated_processing_rate" =>
@@ -6289,7 +6289,7 @@ impl Scheduler {
             let queue = if is_critical { critical_queue } else { deadline_queue };
             pin_run_queue(queue).erase_raw(eligible_thread);
             self.trace_thread_queue_event(
-                ktrace_rs::intern_string!("tqe_deque_deadline"),
+                ktrace::intern_string!("tqe_deque_deadline"),
                 eligible_thread,
             );
             debug_assert_eq!(
@@ -6304,7 +6304,7 @@ impl Scheduler {
                 COUNTER_DEADLINE_PAST.add(1);
             }
 
-            ktrace_rs::end_scope!(
+            ktrace::end_scope!(
                 trace,
                 "start time" => start_time,
                 "finish time" => finish_time,
@@ -6372,7 +6372,7 @@ impl Scheduler {
             // we are holding `queue_lock_`, and we just found this thread in the scheduler.
             pin_run_queue(fair_queue).erase_raw(eligible_thread);
             self.trace_thread_queue_event(
-                ktrace_rs::intern_string!("tqe_deque_fair"),
+                ktrace::intern_string!("tqe_deque_fair"),
                 eligible_thread,
             );
             debug_assert_eq!(
@@ -6386,7 +6386,7 @@ impl Scheduler {
             let mono_start_time_ns = self.variable_to_monotonic(var_start_time);
             let mono_finish_time_ns = self.variable_to_monotonic(var_finish_time);
 
-            ktrace_rs::end_scope!(
+            ktrace::end_scope!(
                 trace,
                 "var_start_time" => var_start_time,
                 "var_finish_time" => var_finish_time,
@@ -6465,7 +6465,7 @@ impl Scheduler {
                 let fair_queue = self.fair_run_queue_mut();
                 pin_run_queue(fair_queue).erase_raw(eligible_thread);
                 self.trace_thread_queue_event(
-                    ktrace_rs::intern_string!("tqe_deque_earlier_fair"),
+                    ktrace::intern_string!("tqe_deque_earlier_fair"),
                     eligible_thread,
                 );
                 debug_assert_eq!(
@@ -6518,7 +6518,7 @@ impl Scheduler {
                 };
                 pin_run_queue(queue).erase_raw(eligible_thread);
                 self.trace_thread_queue_event(
-                    ktrace_rs::intern_string!("tqe_deque_earlier_deadline"),
+                    ktrace::intern_string!("tqe_deque_earlier_deadline"),
                     eligible_thread,
                 );
                 debug_assert_eq!(
@@ -6614,10 +6614,10 @@ impl Scheduler {
             }
 
             if !matches!(placement, Placement::Adjustment) {
-                self.trace_thread_queue_event(ktrace_rs::intern_string!("tqe_enque"), thread);
+                self.trace_thread_queue_event(ktrace::intern_string!("tqe_enque"), thread);
             }
 
-            ktrace_rs::end_scope!(
+            ktrace::end_scope!(
                 trace,
                 "start time" => (*state_ptr).start_time,
                 "finish time" => (*state_ptr).finish_time,
@@ -6922,7 +6922,7 @@ impl Scheduler {
         let fair_period = unsafe { self.fair_period() };
         let time_slice_ns = SchedDuration::from(fair_period * fair_utilization);
 
-        ktrace_rs::end_scope!(
+        ktrace::end_scope!(
             trace,
             "fair utilization" => fair_utilization,
             "time slice" => time_slice_ns,
@@ -7062,13 +7062,13 @@ impl Scheduler {
                 selected_thread = eligible_thread;
             }
 
-            let contender = ktrace_rs::intern_string!("contender");
-            let active = ktrace_rs::intern_string!("active");
+            let contender = ktrace::intern_string!("contender");
+            let active = ktrace::intern_string!("active");
             let critical_state = match (eligible_is_critical, reference_is_critical) {
-                (true, true) => ktrace_rs::intern_string!("both"),
+                (true, true) => ktrace::intern_string!("both"),
                 (true, false) => contender,
                 (false, true) => active,
-                (false, false) => ktrace_rs::intern_string!("none"),
+                (false, false) => ktrace::intern_string!("none"),
             };
             let selected_str = if !selected_thread.is_null() { contender } else { active };
 
@@ -7204,7 +7204,7 @@ impl Scheduler {
         let target_preemption_time_ns =
             core::cmp::min(now + scaled_time_slice_ns, state.finish_time);
 
-        ktrace_rs::end_scope!(
+        ktrace::end_scope!(
             trace,
             "scaled time slice" => scaled_time_slice_ns,
             "target preemption time" => target_preemption_time_ns,
@@ -7371,7 +7371,7 @@ impl Scheduler {
             }
         }
 
-        ktrace_rs::instant!(
+        ktrace::instant!(
             "kernel:sched-demand",
             "Thread:DemandMigration",
             "cpu" => this_cpu,
@@ -7522,7 +7522,7 @@ impl Scheduler {
             // demand instead.
             if (*state).effective_profile.is_fair() {
                 let expected_runtime_ns = (*state).expected_runtime_ns;
-                ktrace_rs::instant!(
+                ktrace::instant!(
                     "kernel:sched-demand",
                     "Thread:Variable",
                     "expected_runtime_ns" => expected_runtime_ns,
@@ -8844,7 +8844,7 @@ where
                     actual_runtime_ns,
                 );
             }
-            ktrace_rs::end_scope!(
+            ktrace::end_scope!(
                 trace_update,
                 "mono_now" => now.mono_time,
                 "boot_ticks" => now.boot_ticks,
@@ -10225,7 +10225,7 @@ impl Scheduler {
             };
             debug_assert!(preemption_time_ns <= target);
 
-            ktrace_rs::end_scope!(
+            ktrace::end_scope!(
                 trace_start_preemption,
                 "preemption_time" => preemption_time_ns,
                 "target preemption time" => target,
@@ -10289,7 +10289,7 @@ impl Scheduler {
             };
             debug_assert!(preemption_time_ns <= target);
 
-            ktrace_rs::end_scope!(
+            ktrace::end_scope!(
                 trace_continue,
                 "preemption_time" => preemption_time_ns,
                 "target preemption time" => target,
@@ -10387,8 +10387,8 @@ impl Scheduler {
         current_thread: *mut Thread,
         next_thread: *mut Thread,
         saved_state: &SavedState,
-        end_inner_trace: Option<ktrace_rs::KTraceScope<'static, 0>>,
-        end_outer_trace: Option<&mut dyn ktrace_rs::ErasedScope>,
+        end_inner_trace: Option<ktrace::KTraceScope<'static, 0>>,
+        end_outer_trace: Option<&mut dyn ktrace::ErasedScope>,
     ) {
         // SAFETY: Both `current_thread` and `next_thread` are valid and locked by
         // the caller, and interrupts are disabled on `self`'s CPU.
@@ -10454,7 +10454,7 @@ impl Scheduler {
         if SCHEDULER_QUEUE_TRACING_ENABLED {
             let arg0: u64 = 0;
             let arg1: u64 = core::cmp::min(self.this_cpu() as u64, 0xF) << 16;
-            ktrace_rs::cpu_instant!(
+            ktrace::cpu_instant!(
                 "kernel:probe",
                 "tqe_afinish",
                 "arg0" => arg0,
@@ -10532,7 +10532,7 @@ impl Scheduler {
     unsafe fn reschedule_common(
         &self,
         current_thread: *mut Thread,
-        end_outer_trace: Option<&mut dyn ktrace_rs::ErasedScope>,
+        end_outer_trace: Option<&mut dyn ktrace::ErasedScope>,
     ) {
         let mut trace = local_ktrace_begin_scope!(DETAILED, "reschedule_common");
         debug_assert_eq!(current_thread, super::thread::current_get());
@@ -10671,7 +10671,7 @@ impl Scheduler {
                     "next thread time slice" =>
                         (*Thread::scheduler_state_raw(next_thread)).remaining_time_slice_ns(),
                 );
-                self.trace_thread_queue_event(ktrace_rs::intern_string!("tqe_astart"), next_thread);
+                self.trace_thread_queue_event(ktrace::intern_string!("tqe_astart"), next_thread);
                 // Release queue lock before context switching.
                 cpp_scheduler_unlock_queue(sched_ptr);
 
@@ -12325,7 +12325,7 @@ unsafe fn sched_trace_context_switch(
     // exclusively. Each `SchedulerState` borrow is a non-overlapping temporary expression
     // so `current_thread == next_thread` does not alias.
     unsafe {
-        ktrace_rs::context_switch!(
+        ktrace::context_switch!(
             "kernel:sched",
             current_cpu,
             sched_user_thread_state((*Thread::scheduler_state_raw(current_thread)).state),
@@ -12360,7 +12360,7 @@ unsafe fn sched_trace_wakeup(thread: *mut Thread, target_cpu: CpuNum) {
     // on the current CPU (`is_idle` and `tid` are immutable after thread initialization).
     unsafe {
         if !Thread::is_idle_ptr(current_thread) {
-            ktrace_rs::thread_wakeup!(
+            ktrace::thread_wakeup!(
                 "kernel:sched",
                 target_cpu,
                 Thread::tid_ptr(thread),
@@ -12370,10 +12370,10 @@ unsafe fn sched_trace_wakeup(thread: *mut Thread, target_cpu: CpuNum) {
                     (*Thread::scheduler_state_raw(thread))
                         .get_weight_or_packed_deadline_params()
                 },
-                "waker" => ktrace_rs::Koid(Thread::tid_ptr(current_thread)),
+                "waker" => ktrace::Koid(Thread::tid_ptr(current_thread)),
             );
         } else {
-            ktrace_rs::thread_wakeup!(
+            ktrace::thread_wakeup!(
                 "kernel:sched",
                 target_cpu,
                 Thread::tid_ptr(thread),
@@ -12675,7 +12675,7 @@ impl Scheduler {
         };
         counter_wakeup_add(unblock_type == UnblockType::Synchronous, is_local);
 
-        ktrace_rs::end_scope!(
+        ktrace::end_scope!(
             trace,
             "last_cpu" => demand.woken_thread_last_cpu,
             "target_cpu" => target_queue.cpu,
@@ -12862,7 +12862,7 @@ impl Scheduler {
                             QueueDisposition::Stolen
                         );
                         (*scheduler).trace_thread_queue_event(
-                            ktrace_rs::intern_string!("tqe_deque_steal_work"),
+                            ktrace::intern_string!("tqe_deque_steal_work"),
                             thread,
                         );
                     }
@@ -13386,7 +13386,7 @@ impl Scheduler {
                 unsafe {
                     let _queue_guard = QueueLockGuard::acquire(this);
                     (*this).trace_thread_queue_event(
-                        ktrace_rs::intern_string!("tqe_deque_migrate_unpinned_save_state"),
+                        ktrace::intern_string!("tqe_deque_migrate_unpinned_save_state"),
                         thread,
                     );
                 }
@@ -13449,7 +13449,7 @@ impl Scheduler {
 
                 let dequeue_from_queue = |run_queue: *mut RunQueue,
                                           is_fair: bool,
-                                          trace_tag: &'static ktrace_rs::InternedString|
+                                          trace_tag: &'static ktrace::InternedString|
                  -> Option<DequeueResult> {
                     let mut found: *mut Thread = core::ptr::null_mut();
                     let mut cursor = (&*run_queue).front_cursor();
@@ -13496,11 +13496,11 @@ impl Scheduler {
                     }
                 };
 
-                let deadline_tag = ktrace_rs::intern_string!("tqe_deque_migrate_unpinned_deadline");
+                let deadline_tag = ktrace::intern_string!("tqe_deque_migrate_unpinned_deadline");
                 dequeue_from_queue(
                     (*this).fair_run_queue_mut(),
                     true,
-                    ktrace_rs::intern_string!("tqe_deque_migrate_unpinned_fair"),
+                    ktrace::intern_string!("tqe_deque_migrate_unpinned_fair"),
                 )
                 .or_else(|| {
                     dequeue_from_queue((*this).critical_deadline_queue_mut(), false, deadline_tag)
@@ -13783,7 +13783,7 @@ impl Scheduler {
                         cpus_to_reschedule_mask |= cpu_num_to_mask(target_cpu) | thread_cpu_mask;
                     }
 
-                    ktrace_rs::end_scope!(trace);
+                    ktrace::end_scope!(trace);
                     // SAFETY: `thread_lock` was acquired above in `token`.
                     unsafe { (*thread_lock).release(token) };
                     // SAFETY: Interrupts are disabled and `token` now holds 0 locks.

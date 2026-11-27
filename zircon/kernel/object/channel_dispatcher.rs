@@ -28,7 +28,7 @@ use crate::kernel::thread::{
 };
 use crate::kernel::wait_queue::{ForceInheritance, Interruptible, ResourceOwnership};
 use crate::ksync_kernel::TrackedCriticalMutex;
-use crate::ktrace_rs::{
+use crate::ktrace::{
     KTrace, category_enabled, duration_begin_timestamp, duration_end_timestamp,
     flow_begin_timestamp, flow_end_timestamp, flow_step_timestamp,
 };

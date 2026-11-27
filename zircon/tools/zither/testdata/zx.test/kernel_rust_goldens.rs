@@ -98,20 +98,20 @@ pub mod instrumentation {
 
 #[macro_export]
 #[doc(hidden)]
-macro_rules! __zither_test_resolve_string {
+macro_rules! __zither_test_intern_string {
     ($string:literal) => {{
-        static STRING: crate::ktrace_rs::InternedString = crate::ktrace_rs::InternedString($string);
+        static STRING: crate::ktrace::InternedString = crate::ktrace::InternedString($string);
         &STRING
     }};
 }
 
-/// Minimal stub of `crate::ktrace_rs`.
-pub mod ktrace_rs {
+/// Minimal stub of `crate::ktrace`.
+pub mod ktrace {
     /// Interned string reference used in `SYSCALL_NAME_REFS`.
     pub struct InternedString(pub &'static str);
 
     #[doc(hidden)]
-    pub use crate::__zither_test_resolve_string as resolve_string;
+    pub use crate::__zither_test_intern_string as intern_string;
 }
 
 /// Minimal stub of `crate::kernel`.

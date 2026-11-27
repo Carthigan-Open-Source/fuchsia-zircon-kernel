@@ -1095,7 +1095,7 @@ pub(super) unsafe fn exception_handler(frame: *mut Iframe) {
     // Deliver the interrupt.
     {
         let _trace = if entry_vector != u64::from(X86_INT_PAGE_FAULT.0) {
-            crate::ktrace_rs::cpu_begin_scope!("kernel:irq", "irq", "irq #" => entry_vector)
+            crate::ktrace::cpu_begin_scope!("kernel:irq", "irq", "irq #" => entry_vector)
         } else {
             None
         };

@@ -1010,7 +1010,7 @@ pub unsafe extern "C" fn arm64_irq(iframe: *mut Iframe, exception_flags: u32) {
 pub extern "C" fn arm64_serror_exception(_iframe: *mut Iframe, _exception_flags: u32) {
     // SError is largely implementation defined and may or may not be fatal. For now, just count the
     // occurrences and add a tracer to help analyze possible causes.
-    let _trace = crate::ktrace_rs::cpu_begin_scope!("kernel:irq", "irq", "irq #" => "SError");
+    let _trace = crate::ktrace::cpu_begin_scope!("kernel:irq", "irq", "irq #" => "SError");
     EXCEPTIONS_SERROR.add(1);
 }
 

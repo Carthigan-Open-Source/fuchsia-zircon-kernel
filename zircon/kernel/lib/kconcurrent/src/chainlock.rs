@@ -10,7 +10,7 @@ use core::mem::offset_of;
 
 use concurrent::TransactionOption as Option;
 
-use crate::ktrace_rs::InternedString;
+use crate::ktrace::InternedString;
 
 use super::chainlock_proof::ClassedChainLock;
 use super::chainlock_transaction::KernelTransactionHooks;
@@ -47,7 +47,7 @@ impl core::fmt::Debug for CallsiteInfo {
 macro_rules! clt_tag {
     ($label:literal) => {{
         $crate::kconcurrent::CallsiteInfo {
-            label: ::core::option::Option::Some($crate::ktrace_rs::intern_string!($label)),
+            label: ::core::option::Option::Some($crate::ktrace::intern_string!($label)),
             line_number: line!(),
         }
     }};

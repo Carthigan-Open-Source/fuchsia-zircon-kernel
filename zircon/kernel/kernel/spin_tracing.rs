@@ -15,7 +15,7 @@ use core::mem::{align_of, size_of};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::kernel::align::cpu_align_exclusive;
-use crate::ktrace_rs::{
+use crate::ktrace::{
     ArgValue, InstantBootTicks, InternedString, KTrace, category_enabled, complete_timestamp,
     intern_string,
 };

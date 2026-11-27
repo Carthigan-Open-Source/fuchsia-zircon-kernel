@@ -136,14 +136,14 @@ mod platform {
 
     macro_rules! ktrace_duration_begin {
         ($category:expr, $label:expr $(, $key:expr => $val:expr)*) => {
-            $crate::ktrace_rs::duration_begin!($category, $label $(, $key => $val)*);
+            $crate::ktrace::duration_begin!($category, $label $(, $key => $val)*);
         };
     }
     pub(crate) use ktrace_duration_begin;
 
     macro_rules! ktrace_duration_end {
         ($category:expr, $label:expr $(, $key:expr => $val:expr)*) => {
-            $crate::ktrace_rs::duration_end!($category, $label $(, $key => $val)*);
+            $crate::ktrace::duration_end!($category, $label $(, $key => $val)*);
         };
     }
     pub(crate) use ktrace_duration_end;

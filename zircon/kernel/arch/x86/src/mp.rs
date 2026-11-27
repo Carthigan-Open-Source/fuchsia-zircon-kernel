@@ -860,7 +860,7 @@ pub unsafe extern "C" fn enter_idle_state() {
             let next_state = idle_states.pick_idle_state();
             let mwait_hint = next_state.mwait_hint();
 
-            let _trace = crate::ktrace_rs::cpu_begin_scope_cond!(
+            let _trace = crate::ktrace::cpu_begin_scope_cond!(
                 LOCAL_KTRACE_ENABLE,
                 "kernel:sched",
                 "idle",
@@ -931,7 +931,7 @@ pub unsafe extern "C" fn enter_idle_state() {
         monitor.write(TARGET_STATE_NOT_IDLE);
     } else {
         let _trace =
-            crate::ktrace_rs::cpu_begin_scope_cond!(LOCAL_KTRACE_ENABLE, "kernel:sched", "idle");
+            crate::ktrace::cpu_begin_scope_cond!(LOCAL_KTRACE_ENABLE, "kernel:sched", "idle");
         // Set the halt_interlock flag and spin for a little bit, in case a wakeup happens very
         // shortly before we decide to go to sleep. If the halt_interlock flag is changed, another
         // CPU has woken us, avoid the halt instruction.

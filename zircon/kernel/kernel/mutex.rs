@@ -52,7 +52,7 @@ use crate::kernel::thread::{self, PreemptDisabledToken, Thread, ThreadPtr};
 use crate::kernel::types::{INVALID_CPU, cpu_num_t, cpu_num_to_mask};
 use crate::kernel::wait_queue::{ForceInheritance, Interruptible, ResourceOwnership};
 use crate::ksync_kernel::NoIrqSavePolicy;
-use crate::ktrace_rs::{
+use crate::ktrace::{
     ArgValue, InstantBootTicks, InternedString, KTrace, complete_timestamp, intern_string,
 };
 use crate::platform_rs::timer::{

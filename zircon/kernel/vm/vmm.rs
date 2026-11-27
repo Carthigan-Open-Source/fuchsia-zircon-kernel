@@ -9,7 +9,7 @@ use crate::arch_rs::vm::is_user_accessible;
 use crate::arch_rs::{InterruptDisableGuard, blocking_disallowed, ints_disabled};
 use crate::kernel::task_runtime_timers::PageFaultTimer;
 use crate::kernel::thread::{self, Thread};
-use crate::ktrace_rs::{ArgValue, KTrace};
+use crate::ktrace::{ArgValue, KTrace};
 use crate::platform_rs::timer::timer_current_mono_ticks;
 use crate::vm::arch_vm_aspace::ArchVmAspace;
 use crate::vm::fault::{self, flag};
@@ -158,7 +158,7 @@ pub unsafe fn page_fault_handler(addr: zx_types::zx_vaddr_t, pf_flags: u32) -> R
     // `ArchVmAspace`'s internal lock are held.
     let status = translate_page_fault_status(unsafe { thread::page_fault(addr, flags) }, flags);
 
-    crate::ktrace_rs::complete!(
+    crate::ktrace::complete!(
         "kernel:vm",
         "page_fault",
         trace_start_time,

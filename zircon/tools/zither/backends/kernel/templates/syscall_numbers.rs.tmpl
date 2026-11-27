@@ -23,10 +23,10 @@ pub const ZX_SYS_{{ UpperCaseWithUnderscores . }}: u64 = {{ $count }};
 pub const ZX_SYS_COUNT: usize = {{ $count }};
 
 /// Interned syscall names, indexed by syscall number, for `kernel:syscall` trace events.
-pub static SYSCALL_NAME_REFS: [&crate::ktrace_rs::InternedString; ZX_SYS_COUNT] = [
+pub static SYSCALL_NAME_REFS: [&crate::ktrace::InternedString; ZX_SYS_COUNT] = [
 {{- range . }}
 {{- if not .VdsoCall }}
-    crate::ktrace_rs::resolve_string!("{{ LowerCaseWithUnderscores . }}"),
+    crate::ktrace::intern_string!("{{ LowerCaseWithUnderscores . }}"),
 {{- end }}
 {{- end }}
 ];

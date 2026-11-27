@@ -27,7 +27,7 @@ use crate::kernel::thread::{
 };
 use crate::kernel::wait_queue::{ForceInheritance, Interruptible, ResourceOwnership};
 use crate::ksync_kernel::{NoIrqSavePolicy, TrackedSpinlock};
-use crate::ktrace_rs::{ArgValue, begin_scope_cond};
+use crate::ktrace::{ArgValue, begin_scope_cond};
 use crate::user_copy::{UserInPtr, UserOutPtr};
 use core::mem::{MaybeUninit, size_of};
 use core::pin::Pin;

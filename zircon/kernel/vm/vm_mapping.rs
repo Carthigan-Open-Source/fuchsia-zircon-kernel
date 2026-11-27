@@ -30,7 +30,7 @@ use super::vm_object_physical::VmObjectPhysical;
 use crate::counters::define_kcounter;
 use crate::kernel::types::{PAddr, VAddr};
 use crate::ksync_kernel::CriticalMutexOrderedPolicy;
-use crate::ktrace_rs::ArgValue;
+use crate::ktrace::ArgValue;
 use ::page as kernel_page;
 use bitflags::bitflags;
 use core::cell::{Cell, UnsafeCell};

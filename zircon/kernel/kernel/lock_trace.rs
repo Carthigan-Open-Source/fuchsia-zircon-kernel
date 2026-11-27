@@ -18,7 +18,7 @@
 macro_rules! lock_trace_duration {
     ($label:tt $(, $key:tt => $val:expr)* $(,)?) => {
         let _lock_trace_duration =
-            $crate::ktrace_rs::begin_scope!("kernel:contention", $label $(, $key => $val)*);
+            $crate::ktrace::begin_scope!("kernel:contention", $label $(, $key => $val)*);
     };
 }
 pub use lock_trace_duration;
@@ -27,7 +27,7 @@ pub use lock_trace_duration;
 #[macro_export]
 macro_rules! lock_trace_flow_begin {
     ($label:tt, $flow_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
-        $crate::ktrace_rs::flow_begin!("kernel:contention", $label, $flow_id $(, $key => $val)*)
+        $crate::ktrace::flow_begin!("kernel:contention", $label, $flow_id $(, $key => $val)*)
     };
 }
 pub use lock_trace_flow_begin;
@@ -36,7 +36,7 @@ pub use lock_trace_flow_begin;
 #[macro_export]
 macro_rules! lock_trace_flow_end {
     ($label:tt, $flow_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
-        $crate::ktrace_rs::flow_end!("kernel:contention", $label, $flow_id $(, $key => $val)*)
+        $crate::ktrace::flow_end!("kernel:contention", $label, $flow_id $(, $key => $val)*)
     };
 }
 pub use lock_trace_flow_end;

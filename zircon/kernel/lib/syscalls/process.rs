@@ -60,12 +60,12 @@ pub fn sys_process_create(
     let (new_proc, proc_rights, new_vmar, vmar_rights) =
         ProcessDispatcher::create(job, sp, options)?;
 
-    crate::ktrace_rs::kernel_object!(
+    crate::ktrace::kernel_object!(
         "kernel:meta",
         new_proc.dispatcher().get_koid(),
         ZX_OBJ_TYPE_PROCESS,
         sp,
-        "job" => crate::ktrace_rs::Koid(new_proc.dispatcher().job().get_koid()),
+        "job" => crate::ktrace::Koid(new_proc.dispatcher().job().get_koid()),
     );
 
     let (p_handle, v_handle) = ProcessDispatcher::with_current(|up| -> Result<_, Status> {
@@ -117,12 +117,12 @@ pub fn sys_process_create_shared(
     let (new_proc, proc_rights, new_vmar, vmar_rights) =
         ProcessDispatcher::create_shared(shared_proc, sp, options)?;
 
-    crate::ktrace_rs::kernel_object!(
+    crate::ktrace::kernel_object!(
         "kernel:meta",
         new_proc.dispatcher().get_koid(),
         ZX_OBJ_TYPE_PROCESS,
         sp,
-        "job" => crate::ktrace_rs::Koid(new_proc.dispatcher().job().get_koid()),
+        "job" => crate::ktrace::Koid(new_proc.dispatcher().job().get_koid()),
     );
 
     let (p_handle, v_handle) = ProcessDispatcher::with_current(|up| -> Result<_, Status> {

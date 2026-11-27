@@ -105,11 +105,11 @@ pub mod jtrace;
 #[path = "lib/kconcurrent/src/mod.rs"]
 pub mod kconcurrent;
 
-#[path = "lib/ktrace/src/mod.rs"]
-pub mod ktrace_rs;
-
 #[path = "lib/ksync/mod.rs"]
 pub mod ksync_kernel;
+
+#[path = "lib/ktrace/src/mod.rs"]
+pub mod ktrace;
 
 #[cfg(with_lock_dep)]
 #[path = "lib/lockdep/lock_dep.rs"]

@@ -10,7 +10,7 @@ use super::job_dispatcher::JobEnumerator;
 use super::process_dispatcher::ProcessDispatcher;
 use super::singleton::get_root_job_dispatcher;
 use super::vm_object_dispatcher::{VmObjectDispatcher, VmoOwnership, vmo_to_info_entry};
-use crate::ktrace_rs::{Koid, kernel_object_always};
+use crate::ktrace::{Koid, kernel_object_always};
 use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_INVALID, ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ,
     ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,

@@ -378,7 +378,7 @@ impl core::fmt::Display for ThreadName {
     }
 }
 
-impl<'a> From<&'a ThreadName> for crate::ktrace_rs::StringRef<'a> {
+impl<'a> From<&'a ThreadName> for crate::ktrace::StringRef<'a> {
     #[inline]
     fn from(name: &'a ThreadName) -> Self {
         Self::from_bytes(name.as_bytes())
@@ -4448,12 +4448,12 @@ pub unsafe fn ktrace_report_live_threads() {
         } else {
             0
         };
-        crate::ktrace_rs::kernel_object_always!(
+        crate::ktrace::kernel_object_always!(
             t.tid(),
             ZX_OBJ_TYPE_THREAD,
             &t.name(),
-            "process" => crate::ktrace_rs::Koid(t.pid()),
-            "job" => crate::ktrace_rs::Koid(job_koid)
+            "process" => crate::ktrace::Koid(t.pid()),
+            "job" => crate::ktrace::Koid(job_koid)
         );
     }
 }
@@ -5303,13 +5303,13 @@ impl ThreadPtr {
                             None => 0,
                         }
                     };
-                    crate::ktrace_rs::kernel_object!(
+                    crate::ktrace::kernel_object!(
                         "kernel:meta",
                         this.tid(),
                         ZX_OBJ_TYPE_THREAD,
                         &this.name(),
-                        "process" => crate::ktrace_rs::Koid(this.pid()),
-                        "job" => crate::ktrace_rs::Koid(job_koid()),
+                        "process" => crate::ktrace::Koid(this.pid()),
+                        "job" => crate::ktrace::Koid(job_koid()),
                     );
                 }
 
@@ -8860,13 +8860,13 @@ pub unsafe fn secondary_cpu_init_early(thread: *mut Thread) {
     // SAFETY: `construct_first_thread` just constructed `thread` in place, and this CPU is
     // currently executing on it so it remains live for the duration of this call.
     let this = unsafe { &*thread };
-    crate::ktrace_rs::kernel_object!(
+    crate::ktrace::kernel_object!(
         "kernel:meta",
         this.tid(),
         ZX_OBJ_TYPE_THREAD,
         name,
-        "process" => crate::ktrace_rs::Koid(this.pid()),
-        "job" => crate::ktrace_rs::Koid(0),
+        "process" => crate::ktrace::Koid(this.pid()),
+        "job" => crate::ktrace::Koid(0),
     );
 }
 

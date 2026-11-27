@@ -548,7 +548,7 @@ pub(crate) const WAIT_QUEUE_DEPTH_TRACING_ENABLED: bool = cfg!(wait_queue_depth_
 
 fn wq_trace_depth(collection: *const WaitQueueCollection, depth: u32) {
     if WAIT_QUEUE_DEPTH_TRACING_ENABLED {
-        crate::ktrace_rs::cpu_instant!(
+        crate::ktrace::cpu_instant!(
             "kernel:probe",
             "wq_depth",
             "arg0" => collection.addr() as u64,

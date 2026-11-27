@@ -561,7 +561,7 @@ impl<T> Entry<T> {
         slot: NonNull<Self>,
         init: impl Init<T, E>,
     ) -> Result<NonNull<T>, E> {
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
+        let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_LEVEL >= DETAIL,
             "kernel:sched",
             "Entry::ToObject"
@@ -585,7 +585,7 @@ impl<T> Entry<T> {
     ///
     /// `pointer` must point to a valid slab entry slot whose `T` value has already been dropped.
     unsafe fn to_list_node(pointer: NonNull<T>) -> NonNull<Self> {
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
+        let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_LEVEL >= DETAIL,
             "kernel:sched",
             "Entry::ToListNode"
@@ -667,11 +667,8 @@ unsafe impl<T, A: SlabAllocator> Recyclable for Slab<T, A> {
 #[pinned_drop]
 impl<T, A: SlabAllocator> PinnedDrop for Slab<T, A> {
     fn drop(self: Pin<&mut Self>) {
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
-            TRACE_LEVEL >= DETAIL,
-            "kernel:sched",
-            "Slab::~Slab"
-        );
+        let _trace =
+            crate::ktrace::begin_scope_cond!(TRACE_LEVEL >= DETAIL, "kernel:sched", "Slab::~Slab");
         let entries_start = Self::base_ptr(self.as_ref().get_ref()).cast::<Entry<T>>();
         let mut free_list = self.project().control.project().free_list.get_pinned_mut();
         debug_assert!(Self::is_empty(&free_list));
@@ -726,11 +723,8 @@ impl<T, A: SlabAllocator> Slab<T, A> {
     // Allocates and initializes a new slab for `object_cache`.
     fn try_new(object_cache: NonNull<SingleCache<T, A>>, base: NonNull<u8>) -> RefPtr<Self> {
         let () = Self::_LAYOUT_ASSERT;
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
-            TRACE_LEVEL >= DETAIL,
-            "kernel:sched",
-            "Slab::Slab"
-        );
+        let _trace =
+            crate::ktrace::begin_scope_cond!(TRACE_LEVEL >= DETAIL, "kernel:sched", "Slab::Slab");
         debug_assert_eq!(base.addr().get() & Self::SLAB_ADDR_MASK, 0);
 
         // Expose the full-slab allocation provenance so `base_ptr`, `destroy`, and
@@ -790,7 +784,7 @@ impl<T, A: SlabAllocator> Slab<T, A> {
     ///
     /// `ptr` must point to a valid `Slab` whose last `RefPtr` reference is being released.
     unsafe fn destroy(ptr: NonNull<Self>) {
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
+        let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_LEVEL >= DETAIL,
             "kernel:sched",
             "Slab::Destroy"
@@ -847,7 +841,7 @@ impl<T, A: SlabAllocator> Slab<T, A> {
     }
 
     fn set_orphan(&self) {
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
+        let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_LEVEL >= DETAIL,
             "kernel:sched",
             "Slab::SetOrphan"
@@ -896,7 +890,7 @@ impl<T, A: SlabAllocator> Slab<T, A> {
     // Allocates an entry from the slab and moves the slab to the appropriate
     // list in the cache. The caller must hold a reference to this slab.
     fn allocate(&self) -> Result<NonNull<Entry<T>>, Status> {
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
+        let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_LEVEL >= DETAIL,
             "kernel:sched",
             "Slab::Allocate"
@@ -959,11 +953,8 @@ impl<T, A: SlabAllocator> Slab<T, A> {
     // Returns the given entry to the free list. The caller must hold a
     // reference to the slab.
     fn free(&self, entry: NonNull<Entry<T>>) {
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
-            TRACE_LEVEL >= DETAIL,
-            "kernel:sched",
-            "Slab::Free"
-        );
+        let _trace =
+            crate::ktrace::begin_scope_cond!(TRACE_LEVEL >= DETAIL, "kernel:sched", "Slab::Free");
         let entries_start = Self::base_ptr(self).cast::<Entry<T>>();
         // SAFETY: `ENTRIES_PER_SLAB` entries fit within the slab allocation.
         let entries_end = unsafe { entries_start.add(Self::ENTRIES_PER_SLAB) };
@@ -1100,7 +1091,7 @@ unsafe impl<T: Send, A: SlabAllocator + Send + Sync> Sync for SingleCache<T, A> 
 #[pinned_drop]
 impl<T, A: SlabAllocator> PinnedDrop for SingleCache<T, A> {
     fn drop(self: Pin<&mut Self>) {
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
+        let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_LEVEL >= DETAIL,
             "kernel:sched",
             "ObjectCache::~ObjectCache"
@@ -1170,7 +1161,7 @@ impl<T, A: SlabAllocator> PinnedDrop for SingleCache<T, A> {
 impl<T, A: SlabAllocator> SingleCache<T, A> {
     fn new_with(reserve_slabs: usize, allocator: A) -> impl PinInit<Self, Infallible> {
         let () = Slab::<T, A>::_LAYOUT_ASSERT;
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
+        let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_LEVEL >= DETAIL,
             "kernel:sched",
             "ObjectCache::ObjectCache"
@@ -1192,7 +1183,7 @@ impl<T, A: SlabAllocator> SingleCache<T, A> {
     where
         E: From<Status>,
     {
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
+        let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_LEVEL >= BASIC,
             "kernel:sched",
             "ObjectCache::Allocate"
@@ -1239,7 +1230,7 @@ impl<T, A: SlabAllocator> SingleCache<T, A> {
     /// `pointer` must point to a slot allocated from a `Slab<T, A>` whose `T` value has already
     /// been destroyed.
     unsafe fn delete_raw(pointer: NonNull<T>) {
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
+        let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_LEVEL >= BASIC,
             "kernel:sched",
             "ObjectCache::Release"
@@ -1258,7 +1249,7 @@ impl<T, A: SlabAllocator> SingleCache<T, A> {
     // Returns a reference to a slab with at least one available entry. Allocates
     // a new slab if no slabs have available entries.
     fn get_slab(&self) -> Result<RefPtr<Slab<T, A>>, Status> {
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
+        let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_LEVEL >= DETAIL,
             "kernel:sched",
             "Slab::GetSlab"
@@ -1283,7 +1274,7 @@ impl<T, A: SlabAllocator> SingleCache<T, A> {
         &self,
         fields: &mut SingleCacheLockFieldsMut<'_, T, A>,
     ) -> Result<RefPtr<Slab<T, A>>, Status> {
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
+        let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_LEVEL >= DETAIL,
             "kernel:sched",
             "Slab::AllocateSlab"
@@ -1301,7 +1292,7 @@ impl<T, A: SlabAllocator> SingleCache<T, A> {
 
     // Removes the given slab from this cache.
     fn remove_slab_locked(fields: &mut SingleCacheLockFieldsMut<'_, T, A>, slab: &Slab<T, A>) {
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
+        let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_LEVEL >= DETAIL,
             "kernel:sched",
             "Slab::RemoveSlab"

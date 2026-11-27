@@ -877,7 +877,7 @@ impl ClockDispatcher {
     /// Sets the name of the clock.
     pub fn set_name(&self, name: &[u8]) -> Result<(), Status> {
         self.state().canary.assert();
-        crate::ktrace_rs::kernel_object!("kernel:meta", self.get_koid(), ZX_OBJ_TYPE_CLOCK, name);
+        crate::ktrace::kernel_object!("kernel:meta", self.get_koid(), ZX_OBJ_TYPE_CLOCK, name);
         self.state().name.set(name);
         Ok(())
     }

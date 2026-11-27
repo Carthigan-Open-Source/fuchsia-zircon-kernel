@@ -539,7 +539,7 @@ Successful operation is unlikely!",
             crate::kernel::stats::inc_interrupts();
         }
 
-        let _trace = crate::ktrace_rs::cpu_begin_scope!("kernel:irq", "irq", "irq #" => vector);
+        let _trace = crate::ktrace::cpu_begin_scope!("kernel:irq", "irq", "irq #" => vector);
 
         ltracef_level!(
             2,

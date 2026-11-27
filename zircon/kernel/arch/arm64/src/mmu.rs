@@ -63,7 +63,7 @@ const LOCAL_KTRACE_ENABLE: bool = false;
 macro_rules! local_ktrace {
     ($label:literal $(, $key:literal => $val:expr)*) => {
         if LOCAL_KTRACE_ENABLE {
-            crate::ktrace_rs::cpu_instant!("kernel:probe", $label $(, $key => $val)*);
+            crate::ktrace::cpu_instant!("kernel:probe", $label $(, $key => $val)*);
         }
     };
 }
@@ -2100,7 +2100,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         let table = unsafe { self.page_table_slice(page_table, page_size_shift) };
 
         while size > 0 && *entry_limit > 0 {
-            let _trace = crate::ktrace_rs::begin_scope_cond!(
+            let _trace = crate::ktrace::begin_scope_cond!(
                 LOCAL_KTRACE_ENABLE,
                 "kernel:vm",
                 "page_table_loop"
@@ -3240,7 +3240,7 @@ impl ArmArchVmAspace {
             // Release and re-acquire the lock to let contending threads have a chance
             // to acquire the arch aspace lock between iterations.
             lock!(let guard = self.lock_lock());
-            let _trace = crate::ktrace_rs::begin_scope_cond!(
+            let _trace = crate::ktrace::begin_scope_cond!(
                 LOCAL_KTRACE_ENABLE,
                 "kernel:vm",
                 "harvest_loop",

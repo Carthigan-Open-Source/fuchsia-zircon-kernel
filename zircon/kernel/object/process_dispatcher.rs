@@ -787,12 +787,12 @@ impl ProcessDispatcher {
 
     /// Sets the process name.
     pub fn set_name(&self, name: &[u8]) -> Result<(), Status> {
-        crate::ktrace_rs::kernel_object!(
+        crate::ktrace::kernel_object!(
             "kernel:meta",
             self.get_koid(),
             ZX_OBJ_TYPE_PROCESS,
             name,
-            "job" => crate::ktrace_rs::Koid(self.state().job.get_koid()),
+            "job" => crate::ktrace::Koid(self.state().job.get_koid()),
         );
         self.state().name.set(name);
         Ok(())

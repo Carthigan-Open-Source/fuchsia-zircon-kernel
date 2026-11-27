@@ -1486,14 +1486,14 @@ impl ThreadDispatcher {
         // SAFETY: `core_thread` is the live kernel thread backing this dispatcher.
         unsafe { core_thread.set_name(name) };
         let process = &self.state().process;
-        crate::ktrace_rs::kernel_object!(
+        crate::ktrace::kernel_object!(
             "kernel:meta",
             self.get_koid(),
             ZX_OBJ_TYPE_THREAD,
             // SAFETY: `core_thread` is the live kernel thread backing this dispatcher.
             unsafe { core_thread.name() }.as_bytes(),
-            "process" => crate::ktrace_rs::Koid(process.get_koid()),
-            "job" => crate::ktrace_rs::Koid(process.job().get_koid()),
+            "process" => crate::ktrace::Koid(process.get_koid()),
+            "job" => crate::ktrace::Koid(process.job().get_koid()),
         );
         Ok(())
     }

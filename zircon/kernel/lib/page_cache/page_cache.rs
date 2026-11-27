@@ -221,7 +221,7 @@ impl PageCache {
         alloc_flags: u32,
         out_pages: Pin<&mut PageList>,
     ) -> Result<AvailablePages, Status> {
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
+        let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_ENABLED,
             "kernel:sched",
             "PageCache::Allocate",
@@ -240,7 +240,7 @@ impl PageCache {
     pub fn free(&self, pages: Pin<&mut PageList>) {
         let mut page_list = pages.list_mut();
         let _trace =
-            crate::ktrace_rs::begin_scope_cond!(TRACE_ENABLED, "kernel:sched", "PageCache::Free");
+            crate::ktrace::begin_scope_cond!(TRACE_ENABLED, "kernel:sched", "PageCache::Free");
         debug_assert!(!self.per_cpu_caches.is_empty());
 
         if !page_list.is_empty() {
@@ -381,7 +381,7 @@ impl PageCache {
         alloc_flags: u32,
         out_pages: Pin<&mut PageList>,
     ) -> Result<AvailablePages, Status> {
-        let _trace = crate::ktrace_rs::begin_scope_cond!(
+        let _trace = crate::ktrace::begin_scope_cond!(
             TRACE_ENABLED,
             "kernel:sched",
             "PageCache::AllocatePagesAndFillCache",

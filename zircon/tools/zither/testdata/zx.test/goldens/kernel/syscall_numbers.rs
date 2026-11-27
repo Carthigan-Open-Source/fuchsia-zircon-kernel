@@ -33,17 +33,17 @@ pub const ZX_SYS_SYSCALL_TEST2: u64 = 11;
 pub const ZX_SYS_COUNT: usize = 12;
 
 /// Interned syscall names, indexed by syscall number, for `kernel:syscall` trace events.
-pub static SYSCALL_NAME_REFS: [&crate::ktrace_rs::InternedString; ZX_SYS_COUNT] = [
-    crate::ktrace_rs::resolve_string!("channel_create"),
-    crate::ktrace_rs::resolve_string!("channel_read"),
-    crate::ktrace_rs::resolve_string!("channel_write"),
-    crate::ktrace_rs::resolve_string!("clock_get_monotonic_via_kernel"),
-    crate::ktrace_rs::resolve_string!("handle_close_many"),
-    crate::ktrace_rs::resolve_string!("ktrace_control"),
-    crate::ktrace_rs::resolve_string!("nanosleep"),
-    crate::ktrace_rs::resolve_string!("process_exit"),
-    crate::ktrace_rs::resolve_string!("syscall_next"),
-    crate::ktrace_rs::resolve_string!("syscall_test0"),
-    crate::ktrace_rs::resolve_string!("syscall_test1"),
-    crate::ktrace_rs::resolve_string!("syscall_test2"),
+pub static SYSCALL_NAME_REFS: [&crate::ktrace::InternedString; ZX_SYS_COUNT] = [
+    crate::ktrace::intern_string!("channel_create"),
+    crate::ktrace::intern_string!("channel_read"),
+    crate::ktrace::intern_string!("channel_write"),
+    crate::ktrace::intern_string!("clock_get_monotonic_via_kernel"),
+    crate::ktrace::intern_string!("handle_close_many"),
+    crate::ktrace::intern_string!("ktrace_control"),
+    crate::ktrace::intern_string!("nanosleep"),
+    crate::ktrace::intern_string!("process_exit"),
+    crate::ktrace::intern_string!("syscall_next"),
+    crate::ktrace::intern_string!("syscall_test0"),
+    crate::ktrace::intern_string!("syscall_test1"),
+    crate::ktrace::intern_string!("syscall_test2"),
 ];

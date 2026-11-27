@@ -33,7 +33,7 @@ use crate::kernel::scheduler_state::ThreadStateKind;
 use crate::kernel::thread::{ThreadLockGuard, ThreadPtr, thread_lock_guard};
 use crate::kernel::types::{PAddr, VAddr};
 use crate::ksync_kernel::{TrackedCriticalMutex, TrackedMutex};
-use crate::ktrace_rs::ArgValue;
+use crate::ktrace::ArgValue;
 use crate::userabi::vdso::VDso;
 use crate::vm::pmm;
 use ::page as kernel_page;

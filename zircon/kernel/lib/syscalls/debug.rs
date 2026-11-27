@@ -12,7 +12,7 @@ use syscalls_macro::syscall;
 use zx_status::Status;
 use zx_types::{ZX_RSRC_SYSTEM_DEBUG_BASE, ZX_RSRC_SYSTEM_TRACING_BASE};
 
-use crate::ktrace_rs::KTrace;
+use crate::ktrace::KTrace;
 use crate::object::{HandleValue, validate_system_resource};
 use crate::platform_rs::debug::{platform_dgetc, platform_serial_resume, platform_serial_suspend};
 use crate::user_copy::{UserInOutPtr, UserInPtr, UserOutPtr};
