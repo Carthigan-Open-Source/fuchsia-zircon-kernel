@@ -51,6 +51,7 @@ source_set("cxxabi-dynamic-init") {
   visibility = [
     ":*",
     "//zircon/kernel/kernel:*",
+    "//zircon/kernel/lib:*",
   ]
   public_deps = [ ":headers" ]
 }

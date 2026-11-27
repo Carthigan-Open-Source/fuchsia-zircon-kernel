@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use core::convert::Infallible;
 #[cfg(console_enabled)]
 use core::ffi::c_int;
 use core::ffi::{c_char, c_void};
@@ -21,7 +22,7 @@ use handoff::uart_all_Driver;
 use kprint::kprint;
 use ksync::KMutex;
 use lazy_init::{LazyInit, NoCheck};
-use pin_init::{pin_data, pin_init};
+use pin_init::{PinInit, pin_data, pin_init};
 use zbi::KernelDriverIrqFlags;
 use zx_status::Status;
 #[cfg(console_enabled)]
@@ -131,12 +132,14 @@ enum UartGatePhase {
 ///  - `Suspended`: No one may enter.  Only the thread performing a suspend or
 ///    resume operation (serialized by `UartSuspendResumeLock`) may touch the
 ///    hardware.
+#[pin_data]
 struct UartGate {
     state: AtomicU32,
     /// Signaled by `exit` when the last active user exits while draining.  This
     /// is an `AutounsignalEvent` so that both signaling (`signal`) and consuming a
     /// signal (`wait`) are serialized by the event's lock.
-    drained: LazyInit<AutounsignalEvent>,
+    #[pin]
+    drained: AutounsignalEvent,
 }
 
 impl UartGate {
@@ -148,11 +151,13 @@ impl UartGate {
     /// `exit_without_waking`.
     const DRAIN_POLL_INTERVAL: DurationMono = DurationMono(zx_msec(10));
 
-    const fn new() -> Self {
-        Self {
+    /// Creates an in-place initializer for a `UartGate` in the `Running` phase with no active
+    /// users.
+    fn init() -> impl PinInit<Self, Infallible> {
+        pin_init!(Self {
             state: AtomicU32::new(Self::make_state(UartGatePhase::Running, 0)),
-            drained: LazyInit::uninit(),
-        }
+            drained <- AutounsignalEvent::init_unsignaled(),
+        })
     }
 
     const fn make_state(phase: UartGatePhase, count: u32) -> u32 {
@@ -330,7 +335,7 @@ impl UartGate {
 }
 
 /// Guards all kernel access to the UART hardware so it can be suspended/resumed.
-static G_UART_GATE: UartGate = UartGate::new();
+static G_UART_GATE: LazyInit<UartGate> = LazyInit::uninit();
 
 struct KernelIrqProvider;
 
@@ -883,7 +888,10 @@ pub fn platform_serial_wait_for_resume(interruptible: Interruptible) -> Result<(
 ///
 /// Safe to call from any context, including during a panic.
 pub fn platform_serial_is_suspended() -> bool {
-    G_UART_GATE.phase() != UartGatePhase::Running
+    // `G_UART_GATE` is initialized in `uart_driver_handoff_early` before `cpp_uart_set_driver`;
+    // short-circuiting on `platform_serial_enabled()` keeps early-boot panics before handoff from
+    // dereferencing uninitialized `G_UART_GATE`.
+    platform_serial_enabled() && G_UART_GATE.phase() != UartGatePhase::Running
 }
 
 /// Returns the boot time at which the debug UART was most recently suspended via
@@ -899,15 +907,18 @@ pub fn platform_serial_suspended_at() -> InstantBoot {
 ///
 /// # Safety
 ///
-/// Must be called once during single-threaded early boot.
+/// The caller must ensure this is called once during single-threaded early boot on the boot CPU
+/// with interrupts disabled, before secondary CPUs start and serialized against any concurrent
+/// accesses to the UART statics initialized here.
 pub unsafe fn uart_driver_handoff_early(serial: &uart_all_Driver) {
-    // SAFETY: Called once during single-threaded early boot before any UART operations wait on
-    // events, acquire `UartSuspendResumeLock`, or use the RX queue or poll timer.
+    // SAFETY: Per the caller contract, this runs once during single-threaded early boot with
+    // interrupts disabled, serialized against any concurrent access to these statics and `gUart`.
+    // `G_UART_GATE` must be initialized before `cpp_uart_set_driver(serial)` because
+    // `platform_serial_enabled()` guards `G_UART_GATE` on early-boot panic paths.
     unsafe {
         let _ = Pin::static_ref(&UART_SUSPEND_RESUME_LOCK)
             .init_pin(pin_init!(UartSuspendResumeLock { lock <- KMutex::init() }));
-        let _ =
-            Pin::static_ref(&G_UART_GATE.drained).init_pin(AutounsignalEvent::init_unsignaled());
+        let _ = Pin::static_ref(&G_UART_GATE).init_pin(UartGate::init());
         let _ = Pin::static_ref(&G_UART_RESUMED_EVENT).init_pin(Event::init_signaled());
         let _ = Pin::static_ref(&RX_QUEUE).init_pin(Cbuf::init());
         let _ = Pin::static_ref(&G_UART_POLL_TIMER)
@@ -1715,5 +1726,561 @@ mod tests {
         platform_serial_drain_tx();
         expect_true!(platform_serial_is_suspended());
         assert_ok!(platform_serial_resume());
+    }
+}
+
+/// UartGate tests
+#[cfg(ktest)]
+#[unittest::suite(name = "uart-gate")]
+mod uart_gate_tests {
+    use core::cell::Cell;
+    use core::sync::atomic::AtomicI32;
+
+    use pin_init::stack_pin_init;
+    use unittest::{
+        assert_ok, assert_true, expect_eq, expect_false, expect_ok, expect_true, unwrap_ok,
+    };
+    use zr::defer;
+
+    use crate::kernel::scheduler::BaseProfile;
+    use crate::kernel::thread::{DEFAULT_PRIORITY, ThreadPtr};
+    use crate::platform_rs::timer::InstantMono;
+
+    /// Returns true if the gate's drained event was signaled, consuming the
+    /// signal.  Does not block.
+    fn consume_drained_signal(gate: &UartGate) -> bool {
+        gate.drained.wait(&Deadline::infinite_past()).is_ok()
+    }
+
+    /// Verifies `UartGate` initial phase and entry/exit while running.
+    #[test]
+    fn initial_state() {
+        stack_pin_init!(let gate = UartGate::init());
+        expect_eq!(UartGatePhase::Running, gate.phase());
+
+        assert_true!(gate.try_enter());
+        expect_eq!(UartGatePhase::Running, gate.phase());
+        gate.exit();
+
+        assert_true!(gate.try_enter_unless_suspended());
+        expect_eq!(UartGatePhase::Running, gate.phase());
+        gate.exit();
+    }
+
+    /// Verifies draining, suspending, and resuming with no active users.
+    #[test]
+    fn drain_with_no_active_users() {
+        stack_pin_init!(let gate = UartGate::init());
+        gate.begin_drain();
+        expect_eq!(UartGatePhase::Draining, gate.phase());
+
+        // Normal operations are refused while draining.
+        expect_false!(gate.try_enter());
+
+        // With no active users, waiting for there to be none returns immediately.
+        expect_ok!(gate.wait_for_no_active_users());
+
+        // An operation may enter and exit while draining (e.g. the IRQ handler).
+        // Its exit leaves a pending wakeup, which a subsequent wait consumes.
+        assert_true!(gate.try_enter_unless_suspended());
+        expect_false!(gate.try_finish_drain());
+        gate.exit();
+        expect_ok!(gate.wait_for_no_active_users());
+
+        // With no active users, finishing the drain succeeds immediately.
+        assert_true!(gate.try_finish_drain());
+        expect_eq!(UartGatePhase::Suspended, gate.phase());
+
+        // Once suspended, all operations are refused.
+        expect_false!(gate.try_enter());
+        expect_false!(gate.try_enter_unless_suspended());
+        expect_false!(gate.try_finish_drain());
+
+        // Resuming reopens the gate.
+        gate.resume();
+        expect_eq!(UartGatePhase::Running, gate.phase());
+        assert_true!(gate.try_enter());
+        gate.exit();
+    }
+
+    /// Verifies that draining cannot finish until all active users exit.
+    #[test]
+    fn drain_waits_for_active_users() {
+        stack_pin_init!(let gate = UartGate::init());
+
+        // Enter multiple times before draining starts.
+        assert_true!(gate.try_enter());
+        assert_true!(gate.try_enter());
+        assert_true!(gate.try_enter_unless_suspended());
+
+        gate.begin_drain();
+        expect_eq!(UartGatePhase::Draining, gate.phase());
+
+        // Normal entry is refused while draining, and the drain cannot finish while
+        // active users remain.
+        expect_false!(gate.try_enter());
+        expect_false!(gate.try_finish_drain());
+
+        // Operations required to complete in-flight work may still enter while
+        // draining.
+        assert_true!(gate.try_enter_unless_suspended());
+        expect_false!(gate.try_finish_drain());
+
+        // Exit three of the four active users; one remains.
+        gate.exit();
+        expect_false!(gate.try_finish_drain());
+        gate.exit();
+        expect_false!(gate.try_finish_drain());
+        gate.exit();
+        expect_false!(gate.try_finish_drain());
+
+        // Exiting the final active user allows the drain to finish.
+        gate.exit();
+        assert_true!(gate.try_finish_drain());
+        expect_eq!(UartGatePhase::Suspended, gate.phase());
+
+        expect_false!(gate.try_enter());
+        expect_false!(gate.try_enter_unless_suspended());
+
+        // Verify that the gate can be resumed and suspended again.
+        gate.resume();
+        expect_eq!(UartGatePhase::Running, gate.phase());
+        gate.begin_drain();
+        assert_true!(gate.try_finish_drain());
+        gate.resume();
+        expect_eq!(UartGatePhase::Running, gate.phase());
+    }
+
+    /// Verifies canceling an in-progress drain with and without active users.
+    #[test]
+    fn cancel_drain() {
+        stack_pin_init!(let gate = UartGate::init());
+
+        // Cancel with an active user.  The user is unaffected, and normal entry is
+        // allowed again.
+        assert_true!(gate.try_enter());
+        expect_true!(gate.has_active_users());
+        gate.begin_drain();
+        expect_false!(gate.try_enter());
+        gate.cancel_drain();
+        expect_eq!(UartGatePhase::Running, gate.phase());
+        expect_true!(gate.has_active_users());
+        assert_true!(gate.try_enter());
+        gate.exit();
+        gate.exit();
+        expect_false!(gate.has_active_users());
+
+        // Cancel with no active users.
+        gate.begin_drain();
+        expect_false!(gate.has_active_users());
+        gate.cancel_drain();
+        expect_eq!(UartGatePhase::Running, gate.phase());
+
+        // The gate can still be suspended and resumed afterwards.
+        gate.begin_drain();
+        assert_true!(gate.try_finish_drain());
+        expect_eq!(UartGatePhase::Suspended, gate.phase());
+        gate.resume();
+        expect_eq!(UartGatePhase::Running, gate.phase());
+    }
+
+    /// Verifies that a waiter blocked in `wait_for_no_active_users` is woken by the last exit.
+    // Note that because `wait_for_no_active_users` also polls, this test would pass even
+    // if the last exit did not wake the waiter.  See `last_exit_signals`, which
+    // verifies the signal directly.
+    #[test]
+    fn wait_is_woken_by_last_exit() {
+        #[pin_data]
+        struct TestState {
+            #[pin]
+            gate: UartGate,
+            done: AtomicBool,
+            status: AtomicI32,
+        }
+        stack_pin_init!(let state = pin_init!(TestState {
+            gate <- UartGate::init(),
+            done: AtomicBool::new(false),
+            status: AtomicI32::new(Status::INTERNAL.into_raw()),
+        }));
+        let state = state.into_ref();
+
+        // Two users enter before draining starts.
+        assert_true!(state.gate.try_enter());
+        assert_true!(state.gate.try_enter());
+        state.gate.begin_drain();
+
+        /// # Safety
+        ///
+        /// The caller must ensure `arg` is non-null, aligned for `TestState`, and points to a
+        /// live, initialized `TestState` with no conflicting `&mut TestState` alias for the
+        /// duration of this call.
+        unsafe extern "C" fn waiter(arg: *mut c_void) -> i32 {
+            // SAFETY: By `waiter`'s safety contract, `arg` is non-null, aligned, and points to a
+            // live, initialized `TestState` with no conflicting `&mut TestState` alias for this
+            // call; `TestState` is `Sync` (all fields are `Sync` with interior mutability).
+            let s = unsafe { &*arg.cast_const().cast::<TestState>() };
+            // Relaxed: synchronized with the main thread by the Release store to `done` below and
+            // by `t.join`.
+            s.status.store(
+                Status::result_into_raw(s.gate.wait_for_no_active_users()),
+                Ordering::Relaxed,
+            );
+            // Release: publishes `status` to Acquire loads of `done` on the main thread.
+            s.done.store(true, Ordering::Release);
+            0
+        }
+        // SAFETY: `t` is null (heap-allocated) and `alt_trampoline` is `None`; `arg` is derived
+        // from `&TestState` (live, pinned, initialized, with no `&mut TestState` alias) and
+        // outlives `waiter` because both `cleanup` and the explicit `join` below panic via
+        // `assert!` if `t.join(InstantMono::INFINITE)` fails; and unit tests run in blockable
+        // thread context with no active `ChainLockTransaction`.
+        let t = unsafe {
+            thread::create_etc(
+                ptr::null_mut(),
+                b"uart_gate_test_waiter",
+                Some(waiter),
+                ptr::from_ref(state.get_ref()).cast_mut().cast(),
+                &BaseProfile::new_fair(DEFAULT_PRIORITY),
+                None,
+            )
+        };
+        let t = unwrap_ok!(t);
+        let mut cleanup = defer(|| {
+            // Make sure the waiter can finish, even if we fail part way through.
+            while state.gate.has_active_users() {
+                state.gate.exit();
+            }
+            // SAFETY: `t` is a spawned thread (not the current thread), is non-detached, has not
+            // been joined or forgotten and no other thread concurrently joins/detaches/forgets it
+            // (`cleanup` is canceled before the explicit `join` below), has no live `&Thread`
+            // references, and is not used afterward; neither `t`'s lock nor
+            // `Thread::get_list_lock()` is held, and blocking is permitted with no active
+            // `ChainLockTransaction`.
+            let join_result = unsafe { t.join(InstantMono::INFINITE) };
+            // Soundness requires panicking `assert!`: returning on `Err` would drop stack-pinned
+            // `state` while the waiter thread may still be running and accessing `&TestState`.
+            assert!(join_result.is_ok(), "t.join failed: {join_result:?}");
+        });
+        // SAFETY: `t` is a newly created, non-idle, non-detached, non-destroyed thread that has
+        // not been resumed or joined yet; no spinlocks or `ChainLockTransaction` are held.
+        unsafe { t.resume() };
+
+        // Give the waiter a chance to block.  It must not finish while users remain,
+        // including after a non-final exit.
+        let _ = thread::sleep_relative(DurationMono(zx_msec(1)));
+        // Acquire: pairs with the waiter's Release store to `done`.
+        expect_false!(state.done.load(Ordering::Acquire));
+        state.gate.exit();
+        let _ = thread::sleep_relative(DurationMono(zx_msec(1)));
+        // Acquire: pairs with the waiter's Release store to `done`.
+        expect_false!(state.done.load(Ordering::Acquire));
+
+        // The final exit wakes the waiter.
+        state.gate.exit();
+        cleanup.cancel();
+        // SAFETY: `t` is a spawned thread (not the current thread), is non-detached, has not been
+        // joined or forgotten and no other thread concurrently joins/detaches/forgets it
+        // (`cleanup.cancel()` above prevents double-join), has no live `&Thread` references, and
+        // is not used afterward; neither `t`'s lock nor `Thread::get_list_lock()` is held, and
+        // blocking is permitted with no active `ChainLockTransaction`.
+        let join_result = unsafe { t.join(InstantMono::INFINITE) };
+        // Soundness requires panicking `assert!`: returning on `Err` would drop stack-pinned
+        // `state` while the waiter thread may still be running and accessing `&TestState`.
+        assert!(join_result.is_ok(), "t.join failed: {join_result:?}");
+        // Acquire: pairs with the waiter's Release store to `done`.
+        expect_true!(state.done.load(Ordering::Acquire));
+        // Relaxed: synchronized by `t.join` and the Acquire load of `done` above.
+        expect_ok!(Status::ok(state.status.load(Ordering::Relaxed)));
+
+        assert_true!(state.gate.try_finish_drain());
+        state.gate.resume();
+    }
+
+    /// Verifies only the last draining `exit` (not `exit_without_waking`) signals, without timing.
+    #[test]
+    fn last_exit_signals() {
+        stack_pin_init!(let gate = UartGate::init());
+
+        // Exiting while running does not signal.
+        assert_true!(gate.try_enter());
+        gate.exit();
+        expect_false!(consume_drained_signal(&gate));
+
+        // Only the last exit while draining signals.
+        assert_true!(gate.try_enter());
+        assert_true!(gate.try_enter());
+        gate.begin_drain();
+        gate.exit();
+        expect_false!(consume_drained_signal(&gate));
+        gate.exit();
+        expect_true!(consume_drained_signal(&gate));
+        expect_false!(consume_drained_signal(&gate));
+        gate.cancel_drain();
+
+        // `exit_without_waking` never signals, even as the last exit while draining.
+        assert_true!(gate.try_enter());
+        gate.begin_drain();
+        gate.exit_without_waking();
+        expect_false!(consume_drained_signal(&gate));
+        assert_true!(gate.try_finish_drain());
+        gate.resume();
+    }
+
+    /// Verifies that a waiter notices when the last user exits via `exit_without_waking`.
+    // If the last user exits via `exit_without_waking`, the waiter must still notice (after at
+    // most about one poll interval) rather than blocking indefinitely.
+    #[test]
+    fn wait_notices_last_exit_without_waking() {
+        #[pin_data]
+        struct TestState {
+            #[pin]
+            gate: UartGate,
+            status: AtomicI32,
+        }
+        stack_pin_init!(let state = pin_init!(TestState {
+            gate <- UartGate::init(),
+            status: AtomicI32::new(Status::INTERNAL.into_raw()),
+        }));
+        let state = state.into_ref();
+
+        assert_true!(state.gate.try_enter());
+        state.gate.begin_drain();
+
+        /// # Safety
+        ///
+        /// The caller must ensure `arg` is non-null, aligned for `TestState`, and points to a
+        /// live, initialized `TestState` with no conflicting `&mut TestState` alias for the
+        /// duration of this call.
+        unsafe extern "C" fn waiter(arg: *mut c_void) -> i32 {
+            // SAFETY: By `waiter`'s safety contract, `arg` is non-null, aligned, and points to a
+            // live, initialized `TestState` with no conflicting `&mut TestState` alias for this
+            // call; `TestState` is `Sync` (all fields are `Sync` with interior mutability).
+            let s = unsafe { &*arg.cast_const().cast::<TestState>() };
+            // Relaxed: synchronized with the main thread by `t.join`.
+            s.status.store(
+                Status::result_into_raw(s.gate.wait_for_no_active_users()),
+                Ordering::Relaxed,
+            );
+            0
+        }
+        // SAFETY: `t` is null (heap-allocated) and `alt_trampoline` is `None`; `arg` is derived
+        // from `&TestState` (live, pinned, initialized, with no `&mut TestState` alias) and
+        // outlives `waiter` because `t` is unconditionally joined below with no early returns in
+        // between and `assert!` panics if `t.join` fails; and unit tests run in blockable thread
+        // context with no active `ChainLockTransaction`.
+        let t = unsafe {
+            thread::create_etc(
+                ptr::null_mut(),
+                b"uart_gate_test_waiter",
+                Some(waiter),
+                ptr::from_ref(state.get_ref()).cast_mut().cast(),
+                &BaseProfile::new_fair(DEFAULT_PRIORITY),
+                None,
+            )
+        };
+        let t = unwrap_ok!(t);
+        // SAFETY: `t` is a newly created, non-idle, non-detached, non-destroyed thread that has
+        // not been resumed or joined yet; no spinlocks or `ChainLockTransaction` are held.
+        unsafe { t.resume() };
+
+        // Give the waiter a chance to block, then exit without waking it.
+        let _ = thread::sleep_relative(DurationMono(zx_msec(1)));
+        state.gate.exit_without_waking();
+
+        // SAFETY: `t` is a spawned thread (not the current thread), is non-detached, has not been
+        // joined or forgotten and no other thread concurrently joins/detaches/forgets it, has no
+        // live `&Thread` references, and is not used afterward; neither `t`'s lock nor
+        // `Thread::get_list_lock()` is held, and blocking is permitted with no active
+        // `ChainLockTransaction`.
+        let join_result = unsafe { t.join(InstantMono::INFINITE) };
+        // Soundness requires panicking `assert!`: returning on `Err` would drop stack-pinned
+        // `state` while the waiter thread may still be running and accessing `&TestState`.
+        assert!(join_result.is_ok(), "t.join failed: {join_result:?}");
+        // Relaxed: synchronized by `t.join` above.
+        expect_ok!(Status::ok(state.status.load(Ordering::Relaxed)));
+
+        assert_true!(state.gate.try_finish_drain());
+        state.gate.resume();
+    }
+
+    /// Verifies concurrent gate entry/exit racing with repeated suspend/resume cycles.
+    #[test]
+    fn concurrent_enter_exit_and_suspend_resume() {
+        #[pin_data]
+        struct TestState {
+            #[pin]
+            gate: UartGate,
+            active_count: AtomicU32,
+            suspended: AtomicBool,
+            stop: AtomicBool,
+            saw_violation: AtomicBool,
+        }
+
+        stack_pin_init!(let state = pin_init!(TestState {
+            gate <- UartGate::init(),
+            active_count: AtomicU32::new(0),
+            suspended: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            saw_violation: AtomicBool::new(false),
+        }));
+        let state = state.into_ref();
+
+        fn worker_fn(s: &TestState, unless_suspended: bool) -> i32 {
+            // Relaxed: polling loop termination flag without ordering other writes through it.
+            while !s.stop.load(Ordering::Relaxed) {
+                let entered = if unless_suspended {
+                    s.gate.try_enter_unless_suspended()
+                } else {
+                    s.gate.try_enter()
+                };
+                if entered {
+                    // Relaxed: entry ordering relative to suspend is established by the gate.
+                    s.active_count.fetch_add(1, Ordering::Relaxed);
+                    // Relaxed: `try_enter*` (SeqCst) already synchronizes with `resume` (SeqCst);
+                    // `saw_violation` is read only after joining all workers.
+                    if s.suspended.load(Ordering::Relaxed)
+                        || s.gate.phase() == UartGatePhase::Suspended
+                    {
+                        s.saw_violation.store(true, Ordering::Relaxed);
+                    }
+                    libarch::r#yield();
+                    // Relaxed: same as above.
+                    if s.suspended.load(Ordering::Relaxed)
+                        || s.gate.phase() == UartGatePhase::Suspended
+                    {
+                        s.saw_violation.store(true, Ordering::Relaxed);
+                    }
+                    // Release: pairs with the main thread's Acquire load of `active_count` after
+                    // `try_finish_drain`.
+                    s.active_count.fetch_sub(1, Ordering::Release);
+                    s.gate.exit();
+                }
+                // Spend some time outside the gate so that the drain is not starved by
+                // workers which may enter while draining.
+                let _ = thread::sleep_relative(DurationMono(zx_usec(10)));
+            }
+            0
+        }
+
+        /// # Safety
+        ///
+        /// The caller must ensure `arg` is non-null, aligned for `TestState`, and points to a
+        /// live, initialized `TestState` with no conflicting `&mut TestState` alias for the
+        /// duration of this call.
+        unsafe extern "C" fn normal_worker(arg: *mut c_void) -> i32 {
+            // SAFETY: By `normal_worker`'s safety contract, `arg` is non-null, aligned, and points
+            // to a live, initialized `TestState` with no conflicting `&mut TestState` alias for
+            // this call; `TestState` is `Sync` (all fields are `Sync` with interior mutability).
+            let s = unsafe { &*arg.cast_const().cast::<TestState>() };
+            worker_fn(s, false)
+        }
+        /// # Safety
+        ///
+        /// The caller must ensure `arg` is non-null, aligned for `TestState`, and points to a
+        /// live, initialized `TestState` with no conflicting `&mut TestState` alias for the
+        /// duration of this call.
+        unsafe extern "C" fn drain_worker(arg: *mut c_void) -> i32 {
+            // SAFETY: By `drain_worker`'s safety contract, `arg` is non-null, aligned, and points
+            // to a live, initialized `TestState` with no conflicting `&mut TestState` alias for
+            // this call; `TestState` is `Sync` (all fields are `Sync` with interior mutability).
+            let s = unsafe { &*arg.cast_const().cast::<TestState>() };
+            worker_fn(s, true)
+        }
+
+        const NUM_WORKERS: usize = 4;
+        let workers: [Cell<Option<ThreadPtr>>; NUM_WORKERS] =
+            [const { Cell::new(None) }; NUM_WORKERS];
+        let _cleanup = defer(|| {
+            // Relaxed: workers poll `stop` to exit; `join` below synchronizes termination.
+            state.stop.store(true, Ordering::Relaxed);
+            for slot in &workers {
+                if let Some(t) = slot.take() {
+                    // SAFETY: `t` is a spawned thread (not the current thread), is non-detached,
+                    // is removed from `slot` once so no other code concurrently or previously
+                    // joins/detaches/forgets it, has no live `&Thread` references, and is not used
+                    // afterward; neither `t`'s lock nor `Thread::get_list_lock()` is held, and
+                    // blocking is permitted with no active `ChainLockTransaction`.
+                    let join_result = unsafe { t.join(InstantMono::INFINITE) };
+                    // Soundness requires panicking `assert!`: returning on `Err` would drop
+                    // stack-pinned `state` while the worker may still access `&TestState`.
+                    assert!(join_result.is_ok(), "t.join failed: {join_result:?}");
+                }
+            }
+        });
+
+        for (i, slot) in workers.iter().enumerate() {
+            let entry: unsafe extern "C" fn(*mut c_void) -> i32 =
+                if i % 2 == 0 { normal_worker } else { drain_worker };
+            // SAFETY: `t` is null (heap-allocated) and `alt_trampoline` is `None`; `arg` is
+            // derived from `&TestState` (live, pinned, initialized, with no `&mut TestState`
+            // alias) and outlives every worker because `_cleanup` and the explicit join loop below
+            // panic via `assert!` if `t.join(InstantMono::INFINITE)` fails; and unit tests run in
+            // blockable thread context with no active `ChainLockTransaction`.
+            let t = unsafe {
+                thread::create_etc(
+                    ptr::null_mut(),
+                    b"uart_gate_test_worker",
+                    Some(entry),
+                    ptr::from_ref(state.get_ref()).cast_mut().cast(),
+                    &BaseProfile::new_fair(DEFAULT_PRIORITY),
+                    None,
+                )
+            };
+            let t = unwrap_ok!(t);
+            slot.set(Some(t));
+            // SAFETY: `t` is a newly created, non-idle, non-detached, non-destroyed thread that
+            // has not been resumed or joined yet; no spinlocks or `ChainLockTransaction` are held.
+            unsafe { t.resume() };
+        }
+
+        const NUM_CYCLES: usize = 20;
+        for _cycle in 0..NUM_CYCLES {
+            let _ = thread::sleep_relative(DurationMono(zx_usec(100)));
+
+            state.gate.begin_drain();
+            // A lost wakeup would cause this to hang.
+            loop {
+                assert_ok!(state.gate.wait_for_no_active_users());
+                if state.gate.try_finish_drain() {
+                    break;
+                }
+            }
+
+            expect_eq!(UartGatePhase::Suspended, state.gate.phase());
+            // Acquire: pairs with workers' Release decrements of `active_count`.
+            expect_eq!(0u32, state.active_count.load(Ordering::Acquire));
+
+            // Relaxed: the gate is already `Suspended`, so no worker may enter.
+            state.suspended.store(true, Ordering::Relaxed);
+            let _ = thread::sleep_relative(DurationMono(zx_usec(100)));
+            // Relaxed: no worker is inside the gate while `Suspended`.
+            expect_eq!(0u32, state.active_count.load(Ordering::Relaxed));
+
+            // Release: preserves release ordering before `resume`; visibility to workers' Relaxed
+            // loads of `suspended` is synchronized by `resume` (SeqCst) -> `try_enter*` (SeqCst).
+            state.suspended.store(false, Ordering::Release);
+            state.gate.resume();
+        }
+
+        // Relaxed: workers poll `stop` to exit; `join` below synchronizes their writes.
+        state.stop.store(true, Ordering::Relaxed);
+        for slot in &workers {
+            if let Some(t) = slot.take() {
+                // SAFETY: `t` is a spawned thread (not the current thread), is non-detached, is
+                // removed from `slot` once so `_cleanup` will not join it again and no other
+                // thread concurrently joins/detaches/forgets it, has no live `&Thread` references,
+                // and is not used afterward; neither `t`'s lock nor `Thread::get_list_lock()` is
+                // held, and blocking is permitted with no active `ChainLockTransaction`.
+                let join_result = unsafe { t.join(InstantMono::INFINITE) };
+                // Soundness requires panicking `assert!`: returning on `Err` would drop
+                // stack-pinned `state` while the worker may still access `&TestState`.
+                assert!(join_result.is_ok(), "t.join failed: {join_result:?}");
+            }
+        }
+
+        // Relaxed: all workers have been joined above.
+        expect_false!(state.saw_violation.load(Ordering::Relaxed));
+        // Relaxed: all workers have been joined above.
+        expect_eq!(0u32, state.active_count.load(Ordering::Relaxed));
     }
 }

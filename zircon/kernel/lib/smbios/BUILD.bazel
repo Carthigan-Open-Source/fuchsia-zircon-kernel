@@ -26,6 +26,7 @@ fx_cc_library(
     implementation_deps = ["//zircon/system/ulib/fbl"],
     visibility = [
         "//src/devices/board/lib/smbios:__pkg__",
+        "//zircon/kernel/lib:__pkg__",
         "//zircon/kernel/lib/smbios/test:__pkg__",
     ],
     deps = [":headers"],

@@ -58,6 +58,7 @@ static_library("smbios") {
   visibility = [
     ":*",
     "//src/devices/board/lib/smbios:*",
+    "//zircon/kernel/lib:*",
     "//zircon/kernel/lib/smbios/test:*",
   ]
   public_deps = [ ":headers" ]

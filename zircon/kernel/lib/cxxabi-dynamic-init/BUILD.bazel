@@ -10,7 +10,10 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_library(
     name = "cxxabi-dynamic-init",
     srcs = ["cxxabi-dynamic-init.cc"],
-    visibility = ["//zircon/kernel/kernel:__pkg__"],
+    visibility = [
+        "//zircon/kernel/kernel:__pkg__",
+        "//zircon/kernel/lib:__pkg__",
+    ],
     deps = [":headers"],
     alwayslink = True,
 )
