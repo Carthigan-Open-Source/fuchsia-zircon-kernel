@@ -199,7 +199,7 @@ mod ktrace_tests {
     #[derive(Clone, Copy)]
     enum Trailing {
         None,
-        AnyNonZero,
+        AutoTs,
         Exact(u64),
     }
 
@@ -220,6 +220,8 @@ mod ktrace_tests {
     fn check_u32_event(
         iter: &mut FxtRecordIter<'_>,
         spec: (EventType, Option<u64>, Option<u64>, u32, Trailing),
+        last_auto_ts: &mut u64,
+        ts_upper: u64,
     ) -> bool {
         let (expected_type, expected_ts, expected_cpu_koid, expected_arg_val, trailing) = spec;
         (unittest::subtest!(|| {
@@ -232,21 +234,27 @@ mod ktrace_tests {
             assert_eq!(1, hdr.arg_count());
             if let Some(ts) = expected_ts {
                 assert_eq!(ts, payload[0]);
+            } else {
+                assert_ge!(payload[0], *last_auto_ts);
+                assert_le!(payload[0], ts_upper);
+                *last_auto_ts = payload[0];
             }
             if let Some(cpu_tid) = expected_cpu_koid {
                 assert_eq!(NO_PROCESS_KOID, payload[1]);
                 assert_eq!(cpu_tid, payload[2]);
             }
             assert_true!(check_u32_args(&payload[3..4], &[expected_arg_val]));
-            if let Trailing::AnyNonZero = trailing {
-                assert_ne!(0, payload[4]);
+            if let Trailing::AutoTs = trailing {
+                assert_ge!(payload[4], *last_auto_ts);
+                assert_le!(payload[4], ts_upper);
+                *last_auto_ts = payload[4];
             } else if let Trailing::Exact(val) = trailing {
                 assert_eq!(val, payload[4]);
             }
         }))()
     }
 
-    fn emit_all_test_macros() {
+    fn emit_all_test_macros(complete_start_ts: InstantBootTicks) {
         instant!(CAT_META, "rust_instant", "val" => 101u32);
         cpu_instant!("kernel:sched", "rust_cpu_instant", "val" => 100u32);
         duration_begin!("kernel:meta", "rust_duration", "val" => 102u32);
@@ -260,7 +268,7 @@ mod ktrace_tests {
             "val" => 1081u32
         );
         flow_end!("kernel:meta", "rust_flow", 106u64, "val" => 109u32);
-        complete!("kernel:meta", "rust_complete", InstantBootTicks(110), "val" => 111u32);
+        complete!("kernel:meta", "rust_complete", complete_start_ts, "val" => 111u32);
         complete_timestamp!(
             "kernel:meta",
             "rust_complete_ts",
@@ -328,6 +336,16 @@ mod ktrace_tests {
         ktrace.init((page_u32 + 1723) * max_num_cpus(), 0xff1);
         assert_true!(assert_control_state(&ktrace, page_u32, true, true, 0xff1));
         assert_eq!(1, ktrace.report_metadata_count());
+    }
+
+    /// `ktrace.bufsize` MiB-to-bytes conversion clamps instead of wrapping on `u32` overflow.
+    #[test]
+    fn bufsize_mib_overflow() {
+        assert_true!(bufsize_mib_to_bytes(0) == Ok(0));
+        assert_true!(bufsize_mib_to_bytes(32) == Ok(32 << 20));
+        assert_true!(bufsize_mib_to_bytes(4095) == Ok(4095 << 20));
+        assert_true!(bufsize_mib_to_bytes(4096) == Err(u32::MAX));
+        assert_true!(bufsize_mib_to_bytes(u32::MAX) == Err(u32::MAX));
     }
 
     /// Delayed allocation on init followed by start and stop.
@@ -512,6 +530,9 @@ mod ktrace_tests {
             expected_read_bytes,
             unwrap_ok!(call_read_user(user_mem.user_out::<u8>(), total_bufsize))
         );
+        // Reading again once allocated buffers are empty exercises the `initial_available == 0`
+        // path (skipping `soft_fault_in_range`).
+        assert_eq!(0, unwrap_ok!(call_read_user(user_mem.user_out::<u8>(), total_bufsize)));
 
         let mut dst_uninit =
             unwrap_some!(Box::<[u8]>::try_new_zeroed_uninit_slice(expected_read_bytes).ok());
@@ -700,14 +721,19 @@ mod ktrace_tests {
         let ktrace = unwrap_some!(KTrace::new_for_test());
         ktrace.init((page::SIZE as u32) * max_num_cpus(), KTRACE_GRP_META | KTRACE_GRP_SCHEDULER);
 
+        let t_before_ticks = KTrace::timestamp();
+        let t_before = t_before_ticks.0 as u64;
         let target_cpu = {
             let _irqd = InterruptDisableGuard::new();
             // SAFETY: Kernel unit tests run in post-SMP kernel thread context with a valid current
             // `Thread` and no secondary CPU in early bringup before per-CPU thread-pointer setup;
             // `emit_all_test_macros` returns normally without terminating the current thread.
-            unsafe { ktrace.with_thread_local_override(emit_all_test_macros) };
+            unsafe {
+                ktrace.with_thread_local_override(|| emit_all_test_macros(t_before_ticks));
+            }
             curr_cpu_num()
         };
+        let t_after = KTrace::timestamp().0 as u64;
 
         let buffers = unwrap_some!(ktrace.buffers());
         let mut words_buf = [0u64; 256];
@@ -716,6 +742,7 @@ mod ktrace_tests {
             unwrap_ok!(unsafe { read_test_words(&buffers[target_cpu as usize], &mut words_buf) });
         let cpu_tid = ktrace.cpu_koid_for_test(target_cpu);
         let mut iter = FxtRecordIter(words);
+        let mut last_auto_ts = t_before;
 
         for spec in [
             (EventType::Instant, None, None, 101, Trailing::None),
@@ -725,10 +752,10 @@ mod ktrace_tests {
             (EventType::FlowBegin, None, None, 107, Trailing::Exact(106)),
             (EventType::FlowStep, Some(1080), None, 1081, Trailing::Exact(106)),
             (EventType::FlowEnd, None, None, 109, Trailing::Exact(106)),
-            (EventType::DurationComplete, Some(110), None, 111, Trailing::AnyNonZero),
+            (EventType::DurationComplete, Some(t_before), None, 111, Trailing::AutoTs),
             (EventType::DurationComplete, Some(1100), None, 1110, Trailing::Exact(1200)),
         ] {
-            assert_true!(check_u32_event(&mut iter, spec));
+            assert_true!(check_u32_event(&mut iter, spec, &mut last_auto_ts, t_after));
         }
 
         // KernelObject & KernelObjectAlways with interned names
@@ -772,8 +799,13 @@ mod ktrace_tests {
         assert_eq!(3, sc_hdr.arg_count());
         assert_eq!(NO_PROCESS_KOID, sc_payload[1]);
         assert_eq!(cpu_tid, sc_payload[2]);
+        assert_ge!(sc_payload[0], last_auto_ts);
+        assert_le!(sc_payload[0], t_after);
+        last_auto_ts = sc_payload[0];
         assert_true!(check_u32_args(&sc_payload[3..6], &[0, 1, 2]));
-        assert_ne!(0, sc_payload[6]);
+        assert_ge!(sc_payload[6], last_auto_ts);
+        assert_le!(sc_payload[6], t_after);
+        last_auto_ts = sc_payload[6];
 
         for spec in [
             (EventType::Counter, None, Some(cpu_tid), 134, Trailing::Exact(133)),
@@ -781,9 +813,9 @@ mod ktrace_tests {
             (EventType::FlowBegin, None, Some(cpu_tid), 139, Trailing::Exact(138)),
             (EventType::FlowStep, None, Some(cpu_tid), 140, Trailing::Exact(138)),
             (EventType::FlowEnd, None, Some(cpu_tid), 141, Trailing::Exact(138)),
-            (EventType::DurationComplete, None, Some(cpu_tid), 142, Trailing::AnyNonZero),
+            (EventType::DurationComplete, None, Some(cpu_tid), 142, Trailing::AutoTs),
         ] {
-            assert_true!(check_u32_event(&mut iter, spec));
+            assert_true!(check_u32_event(&mut iter, spec, &mut last_auto_ts, t_after));
         }
 
         // ContextSwitch with 2 arguments

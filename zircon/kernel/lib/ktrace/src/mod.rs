@@ -64,6 +64,29 @@ const MAGIC_RECORD_HEADER: u64 =
     (1u64 << 4) | ((MetadataType::TraceInfo as u64) << 16) | ((MAGIC_VALUE as u64) << 24);
 zr::static_assert!(MAGIC_RECORD_HEADER == 0x0016_5478_4604_0010);
 
+/// Strips TBI top-byte tags from user-accessible `aarch64` addresses before passing them to
+/// `soft_fault_in_range` / `VmAspace`, while leaving kernel addresses untouched so invalid
+/// kernel-address pointers still fast-fail.
+#[inline]
+fn untagged_user_vaddr(ptr: UserOutPtr<u8>) -> usize {
+    let va = ptr.as_ptr().addr();
+    #[cfg(target_arch = "aarch64")]
+    if crate::arch_rs::vm::is_user_accessible(va) {
+        return crate::arch_rs::vm::detag_ptr(va);
+    }
+    va
+}
+
+/// Converts the `ktrace.bufsize` boot option (in MiB) to total byte capacity, returning
+/// `Err(u32::MAX)` if `bufsize_mib * 1 MiB` overflows `u32`.
+#[inline]
+const fn bufsize_mib_to_bytes(bufsize_mib: u32) -> Result<u32, u32> {
+    match bufsize_mib.checked_mul(1 << 20) {
+        Some(bytes) => Ok(bytes),
+        None => Err(u32::MAX),
+    }
+}
+
 /// Metadata for a statically defined `kernel:*` trace category.
 #[derive(Debug, Clone, Copy)]
 pub struct Category {
@@ -297,6 +320,7 @@ pub enum EventKind {
     DurationBegin,
     DurationEnd,
     DurationComplete { end_time: InstantBootTicks },
+    DurationCompleteNow,
     Counter { id: u64 },
     FlowBegin { id: u64 },
     FlowStep { id: u64 },
@@ -305,12 +329,15 @@ pub enum EventKind {
 
 impl EventKind {
     #[inline]
-    const fn into_wire(self) -> (EventType, Option<u64>) {
+    fn into_wire(self) -> (EventType, Option<u64>) {
         match self {
             Self::DurationBegin => (EventType::DurationBegin, None),
             Self::DurationEnd => (EventType::DurationEnd, None),
             Self::DurationComplete { end_time } => {
                 (EventType::DurationComplete, Some(end_time.0 as u64))
+            }
+            Self::DurationCompleteNow => {
+                (EventType::DurationComplete, Some(KTrace::timestamp().0 as u64))
             }
             Self::Counter { id } => (EventType::Counter, Some(id)),
             Self::FlowBegin { id } => (EventType::FlowBegin, Some(id)),
@@ -1485,62 +1512,87 @@ impl KTrace {
             return Err(Status::INVALID_ARGS);
         }
 
-        let mut bytes_read: usize = 0;
-
-        for buf in buffers {
-            let copy_fn = |byte_offset: u32, src: &[u8]| -> Result<(), Status> {
-                if src.is_empty() {
-                    return Ok(());
-                }
-
-                // Safe to perform user-copy fault resolution while holding `KTraceControl::lock`
-                // because it is an outermost control mutex never acquired on any page-fault path.
-                guard.as_mut().call_untracked(|_| {
-                    let out_ptr = ptr.element_offset(bytes_read + byte_offset as usize);
-
-                    // Coalesce potential user page faults across this segment into a single bulk
-                    // soft-fault before copying.
-                    // TODO(eieio): Restructure copy-out so the full destination range can be
-                    // soft-faulted in a single operation.
-                    //
-                    // SAFETY: By `# Safety`, interrupts are enabled and blocking is permitted in
-                    // thread context on either a user thread or a kernel thread with an attached
-                    // initialized, non-unified `Type::User` `VmAspace`, holding zero caller locks
-                    // of any kind, and `KTraceControl::lock` is an untracked outer mutex disjoint
-                    // from VM fault and page-request locks.
-                    let _ = unsafe {
-                        crate::kernel::thread::soft_fault_in_range(
-                            out_ptr.as_ptr().addr(),
-                            crate::vm::fault::flag::USER | crate::vm::fault::flag::WRITE,
-                            src.len(),
-                        )
-                    };
-
-                    out_ptr.copy_slice_to_user(src)
-                })
+        // Coalesce potential user page faults across all currently readable per-CPU data into a
+        // single bulk soft-fault before copying out. Safe to perform user-copy fault resolution
+        // while holding `KTraceControl::lock` because it is an outermost control mutex never
+        // acquired on any page-fault path.
+        let initial_available =
+            buffers.iter().map(|buf| buf.available_bytes() as usize).sum::<usize>().min(len);
+        let (bytes_read, copy_err) = guard.as_mut().call_untracked(|_| {
+            let mut prefaulted_len: usize = 0;
+            let prefault_to = |prefaulted_len: &mut usize, target_len: usize| {
+                let fault_len = target_len - *prefaulted_len;
+                let fault_va = untagged_user_vaddr(ptr.element_offset(*prefaulted_len));
+                // SAFETY: By `# Safety`, interrupts are enabled and blocking is permitted in
+                // thread context on either a user thread or a kernel thread with an attached
+                // initialized, non-unified `Type::User` `VmAspace`, holding zero caller locks of
+                // any kind, and `KTraceControl::lock` is an untracked outer mutex disjoint from VM
+                // fault and page-request locks. `fault_len > 0` because callers ensure
+                // `target_len > *prefaulted_len`.
+                let _ = unsafe {
+                    crate::kernel::thread::soft_fault_in_range(
+                        fault_va,
+                        crate::vm::fault::flag::USER | crate::vm::fault::flag::WRITE,
+                        fault_len,
+                    )
+                };
+                *prefaulted_len = target_len;
             };
 
-            // SAFETY: `guard` (`KTraceControl::lock`) is held across the entire read loop
-            // (including `call_untracked` user copies), excluding all concurrent `read_user_impl`
-            // and `rewind_impl` (`drain`) callers on `self`, and `copy_fn` only faults in / copies
-            // user memory without reentrantly calling `read` or `drain` on `buf`.
-            match unsafe { buf.read(copy_fn, buffer_size) } {
-                Ok(read) => {
-                    bytes_read += read as usize;
-                }
-                Err(status) => {
-                    if !self.is_test() {
-                        dprintf!(INFO, "failed to copy out ktrace data: {}\n", status.into_raw());
+            if initial_available > 0 {
+                prefault_to(&mut prefaulted_len, initial_available);
+            }
+
+            let mut bytes_read: usize = 0;
+            for buf in buffers {
+                let copy_fn = |byte_offset: u32, src: &[u8]| -> Result<(), Status> {
+                    if src.is_empty() {
+                        return Ok(());
                     }
-                    // If we copied some data from a previous buffer, we have to return the fact
-                    // that we did so here. Otherwise, that data will be lost because earlier
-                    // per-CPU ring buffers' read cursors were already advanced.
-                    if bytes_read != 0 {
-                        return Ok(bytes_read);
+
+                    let seg_start = bytes_read + byte_offset as usize;
+                    let seg_end = seg_start + src.len();
+                    // If concurrent producers appended data beyond the initial pre-faulted
+                    // snapshot, bulk-fault only the newly covered tail before copying. Because
+                    // `SpscBuffer::read` advances contiguously from offset 0 and aborts on the
+                    // first error, `seg_start <= prefaulted_len` holds on every call.
+                    if seg_end > prefaulted_len {
+                        core::hint::cold_path();
+                        prefault_to(&mut prefaulted_len, seg_end);
                     }
-                    return Err(status);
+
+                    ptr.element_offset(seg_start).copy_slice_to_user(src)
+                };
+
+                // SAFETY: `guard` (`KTraceControl::lock`) is held across the entire read loop
+                // (including `call_untracked` user copies), excluding all concurrent
+                // `read_user_impl` and `rewind_impl` (`drain`) callers on `self`, and `copy_fn`
+                // only faults in / copies user memory without reentrantly calling `read` or
+                // `drain` on `buf`.
+                match unsafe { buf.read(copy_fn, buffer_size) } {
+                    Ok(read) => {
+                        bytes_read += read as usize;
+                    }
+                    Err(status) => {
+                        return (bytes_read, Some(status));
+                    }
                 }
             }
+
+            (bytes_read, None)
+        });
+
+        if let Some(status) = copy_err {
+            if !self.is_test() {
+                dprintf!(INFO, "failed to copy out ktrace data: {}\n", status.into_raw());
+            }
+            // If we copied some data from a previous buffer, we have to return the fact that we
+            // did so here. Otherwise, that data will be lost because earlier per-CPU ring buffers'
+            // read cursors were already advanced.
+            if bytes_read != 0 {
+                return Ok(bytes_read);
+            }
+            return Err(status);
         }
 
         Ok(bytes_read)
@@ -1681,6 +1733,41 @@ impl KTrace {
         });
     }
 
+    /// Out-of-line helper for FXT events carrying a trailing payload, sampling the timestamp
+    /// inside `InterruptDisableGuard`.
+    #[doc(hidden)]
+    #[inline(never)]
+    #[cold]
+    pub fn emit_event_now(
+        event_type: EventType,
+        trailing_word: u64,
+        context: Context,
+        category: &Category,
+        name: &InternedString,
+        args: &[Argument<'_>],
+    ) {
+        Self::with_instance(|ktrace| {
+            let irqd = InterruptDisableGuard::new();
+            let timestamp = Self::timestamp();
+            // SAFETY: `irqd` is locally scoped and never re-enables interrupts during this call,
+            // `ActiveCpuBuffer::write_record` commits every `Reservation` before returning, and no
+            // NMI/exception handler invokes ktrace producers.
+            unsafe {
+                ktrace.write_event(
+                    &irqd,
+                    event_type,
+                    context,
+                    category,
+                    name,
+                    timestamp,
+                    Some(trailing_word),
+                    args,
+                    &[],
+                );
+            }
+        });
+    }
+
     /// Out-of-line helper for FXT events carrying an explicit timestamp and/or trailing payload.
     #[doc(hidden)]
     #[inline(never)]
@@ -1693,9 +1780,9 @@ impl KTrace {
         timestamp: InstantBootTicks,
         args: &[Argument<'_>],
     ) {
-        let (event_type, trailing_word) = kind.into_wire();
         Self::with_instance(|ktrace| {
             let irqd = InterruptDisableGuard::new();
+            let (event_type, trailing_word) = kind.into_wire();
             // SAFETY: `irqd` is locally scoped and never re-enables interrupts during this call,
             // `ActiveCpuBuffer::write_record` commits every `Reservation` before returning, and no
             // NMI/exception handler invokes ktrace producers.
@@ -1830,7 +1917,18 @@ init::lk_init_hook!(ktrace_early, ktrace_early_init_hook, init::LK_INIT_LEVEL_EA
 
 fn ktrace_init_hook(_level: init::LkInitLevel) {
     let opts = BootOptions::get();
-    let bufsize = opts.ktrace_bufsize.wrapping_shl(20);
+    let bufsize = match bufsize_mib_to_bytes(opts.ktrace_bufsize) {
+        Ok(bytes) => bytes,
+        Err(clamped) => {
+            dprintf!(
+                INFO,
+                "ktrace_init: bufsize {} MiB overflows u32, clamping to {} bytes\n",
+                opts.ktrace_bufsize,
+                clamped,
+            );
+            clamped
+        }
+    };
     let initial_grpmask = opts.ktrace_grpmask;
 
     dprintf!(INFO, "ktrace_init: bufsize={} grpmask={:x}\n", bufsize, initial_grpmask);

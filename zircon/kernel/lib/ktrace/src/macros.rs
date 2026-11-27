@@ -70,6 +70,28 @@ macro_rules! __emit_event {
         }
     }};
     (
+        @now $event_type:ident,
+        $trailing:expr,
+        $context:ident,
+        $category:tt,
+        $label:tt
+        $(, $key:tt => $val:expr)*
+    ) => {{
+        let category = $crate::ktrace_rs::resolve_category!($category);
+        if $crate::ktrace_rs::KTrace::category_enabled(category) {
+            $crate::ktrace_rs::outlined(|| {
+                $crate::ktrace_rs::KTrace::emit_event_now(
+                    $crate::ktrace_rs::EventType::$event_type,
+                    $trailing,
+                    $crate::ktrace_rs::Context::$context,
+                    category,
+                    $crate::ktrace_rs::resolve_string!($label),
+                    &$crate::ktrace_rs::__args!($($key => $val),*),
+                );
+            });
+        }
+    }};
+    (
         @timestamp $kind:expr,
         $context:ident,
         $category:tt,
@@ -190,11 +212,12 @@ macro_rules! cpu_counter_timestamp {
 /// Writes a counter event associated with the current CPU when the category is enabled.
 macro_rules! cpu_counter {
     ($category:tt, $label:tt, $counter_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
-        $crate::ktrace_rs::cpu_counter_timestamp!(
+        $crate::ktrace_rs::__emit_event!(
+            @now Counter,
+            $counter_id as u64,
+            Cpu,
             $category,
-            $label,
-            $crate::ktrace_rs::KTrace::timestamp(),
-            $counter_id
+            $label
             $(, $key => $val)*
         )
     };
@@ -217,11 +240,12 @@ macro_rules! flow_begin_timestamp {
 /// Writes a flow begin event associated with the current thread when the category is enabled.
 macro_rules! flow_begin {
     ($category:tt, $label:tt, $flow_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
-        $crate::ktrace_rs::flow_begin_timestamp!(
+        $crate::ktrace_rs::__emit_event!(
+            @now FlowBegin,
+            $flow_id as u64,
+            Thread,
             $category,
-            $label,
-            $crate::ktrace_rs::KTrace::timestamp(),
-            $flow_id
+            $label
             $(, $key => $val)*
         )
     };
@@ -231,11 +255,11 @@ macro_rules! flow_begin {
 macro_rules! cpu_flow_begin {
     ($category:tt, $label:tt, $flow_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
         $crate::ktrace_rs::__emit_event!(
-            @timestamp $crate::ktrace_rs::EventKind::FlowBegin { id: $flow_id as u64 },
+            @now FlowBegin,
+            $flow_id as u64,
             Cpu,
             $category,
-            $label,
-            $crate::ktrace_rs::KTrace::timestamp()
+            $label
             $(, $key => $val)*
         )
     };
@@ -259,11 +283,11 @@ macro_rules! flow_step_timestamp {
 macro_rules! cpu_flow_step {
     ($category:tt, $label:tt, $flow_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
         $crate::ktrace_rs::__emit_event!(
-            @timestamp $crate::ktrace_rs::EventKind::FlowStep { id: $flow_id as u64 },
+            @now FlowStep,
+            $flow_id as u64,
             Cpu,
             $category,
-            $label,
-            $crate::ktrace_rs::KTrace::timestamp()
+            $label
             $(, $key => $val)*
         )
     };
@@ -286,11 +310,12 @@ macro_rules! flow_end_timestamp {
 /// Writes a flow end event associated with the current thread when the category is enabled.
 macro_rules! flow_end {
     ($category:tt, $label:tt, $flow_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
-        $crate::ktrace_rs::flow_end_timestamp!(
+        $crate::ktrace_rs::__emit_event!(
+            @now FlowEnd,
+            $flow_id as u64,
+            Thread,
             $category,
-            $label,
-            $crate::ktrace_rs::KTrace::timestamp(),
-            $flow_id
+            $label
             $(, $key => $val)*
         )
     };
@@ -300,11 +325,11 @@ macro_rules! flow_end {
 macro_rules! cpu_flow_end {
     ($category:tt, $label:tt, $flow_id:expr $(, $key:tt => $val:expr)* $(,)?) => {
         $crate::ktrace_rs::__emit_event!(
-            @timestamp $crate::ktrace_rs::EventKind::FlowEnd { id: $flow_id as u64 },
+            @now FlowEnd,
+            $flow_id as u64,
             Cpu,
             $category,
-            $label,
-            $crate::ktrace_rs::KTrace::timestamp()
+            $label
             $(, $key => $val)*
         )
     };
@@ -393,11 +418,12 @@ macro_rules! complete_timestamp {
 /// current thread.
 macro_rules! complete {
     ($category:tt, $label:tt, $start_timestamp:expr $(, $key:tt => $val:expr)* $(,)?) => {
-        $crate::ktrace_rs::complete_timestamp!(
+        $crate::ktrace_rs::__emit_event!(
+            @timestamp $crate::ktrace_rs::EventKind::DurationCompleteNow,
+            Thread,
             $category,
             $label,
-            $start_timestamp,
-            $crate::ktrace_rs::KTrace::timestamp()
+            $start_timestamp
             $(, $key => $val)*
         )
     };
