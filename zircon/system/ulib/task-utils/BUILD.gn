@@ -50,7 +50,6 @@ zx_library("task-utils") {
     "//src/memory/*",
     "//src/performance/cpu_profiler:*",
     "//src/sys/bin/psutils:*",
-    "//src/virtualization/tests/lib:*",
     "//zircon/system/utest/*",
   ]
   sdk = "source"

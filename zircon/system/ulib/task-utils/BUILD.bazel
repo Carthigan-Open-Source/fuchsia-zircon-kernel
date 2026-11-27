@@ -29,7 +29,6 @@ fx_cc_source_library_zx(
         "//src/memory:__subpackages__",
         "//src/performance/cpu_profiler:__pkg__",
         "//src/sys/bin/psutils:__pkg__",
-        "//src/virtualization/tests/lib:__pkg__",
         "//zircon/system/utest:__subpackages__",
     ],
 )
