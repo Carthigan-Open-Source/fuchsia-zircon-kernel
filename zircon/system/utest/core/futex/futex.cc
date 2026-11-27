@@ -556,28 +556,39 @@ void log(const char* str) {
 
 class Event {
  public:
-  Event() : signaled_(0) {}
-
   void Wait() {
-    if (signaled_ == 0) {
-      zx_futex_wait(&signaled_, signaled_, ZX_HANDLE_INVALID, ZX_TIME_INFINITE);
+    // Always pass the unsignaled value (0) as the expected futex value rather than re-reading
+    // |signaled_|.  If Signal() runs between the load below and the syscall, the kernel observes
+    // the mismatch and returns ZX_ERR_BAD_STATE instead of blocking after the wake has happened.
+    while (signaled().load(std::memory_order_acquire) == 0) {
+      zx_futex_wait(&signaled_, 0, ZX_HANDLE_INVALID, ZX_TIME_INFINITE);
     }
   }
 
   void Signal() {
-    if (signaled_ == 0) {
-      signaled_ = 1;
+    if (signaled().exchange(1, std::memory_order_release) == 0) {
       zx_futex_wake(&signaled_, kThreadWakeAllCount);
     }
   }
 
  private:
-  int32_t signaled_;
+  std::atomic_ref<zx_futex_t> signaled() { return std::atomic_ref<zx_futex_t>(signaled_); }
+
+  zx_futex_t signaled_ = 0;
 };
 
-void WaitUntilThreadBlockedOnFutex(thrd_t thread) {
+// Waits until |thread| is blocked in the futex wait under test.
+//
+// Observing ZX_THREAD_STATE_BLOCKED_FUTEX alone is not sufficient: before it reaches the futex
+// under test, a thread may block on libc- or sanitizer-internal futexes (e.g. during thread startup
+// or on the stderr lock in log()).  The thread must therefore set |about_to_wait| immediately
+// before its futex wait, and the kernel thread state is only checked after that is observed.
+void WaitUntilThreadBlockedOnFutex(thrd_t thread, const std::atomic<bool>& about_to_wait) {
   zx_handle_t thrd_handle = thrd_get_zx_handle(thread);
   ASSERT_NE(thrd_handle, ZX_HANDLE_INVALID);
+
+  WaitFor([&]() { return about_to_wait.load(std::memory_order_acquire); },
+          []() { printf("Waiting for thread to be about to wait on futex\n"); });
 
   zx_info_thread_t info;
   zx_status_t get_info_res = ZX_ERR_INTERNAL;
@@ -598,44 +609,53 @@ void WaitUntilThreadBlockedOnFutex(thrd_t thread) {
 }
 
 TEST(FutexTest, EventSignaling) {
+  struct SignalThreadArgs {
+    Event* event;
+    std::atomic<bool> about_to_wait{false};
+  };
+
   thrd_t thread1, thread2, thread3;
   Event event;
+  SignalThreadArgs args1{.event = &event}, args2{.event = &event}, args3{.event = &event};
 
   log("starting signal threads\n");
   thrd_create_with_name(
       &thread1,
       [](void* ctx) {
-        Event* event = reinterpret_cast<Event*>(ctx);
+        auto* args = reinterpret_cast<SignalThreadArgs*>(ctx);
         log("thread 1 waiting on event\n");
-        event->Wait();
+        args->about_to_wait.store(true, std::memory_order_release);
+        args->event->Wait();
         log("thread 1 done\n");
         return 0;
       },
-      &event, "thread 1");
+      &args1, "thread 1");
   thrd_create_with_name(
       &thread2,
       [](void* ctx) {
-        Event* event = reinterpret_cast<Event*>(ctx);
+        auto* args = reinterpret_cast<SignalThreadArgs*>(ctx);
         log("thread 2 waiting on event\n");
-        event->Wait();
+        args->about_to_wait.store(true, std::memory_order_release);
+        args->event->Wait();
         log("thread 2 done\n");
         return 0;
       },
-      &event, "thread 2");
+      &args2, "thread 2");
   thrd_create_with_name(
       &thread3,
       [](void* ctx) {
-        Event* event = reinterpret_cast<Event*>(ctx);
+        auto* args = reinterpret_cast<SignalThreadArgs*>(ctx);
         log("thread 3 waiting on event\n");
-        event->Wait();
+        args->about_to_wait.store(true, std::memory_order_release);
+        args->event->Wait();
         log("thread 3 done\n");
         return 0;
       },
-      &event, "thread 3");
+      &args3, "thread 3");
 
-  ASSERT_NO_FATAL_FAILURE(WaitUntilThreadBlockedOnFutex(thread1));
-  ASSERT_NO_FATAL_FAILURE(WaitUntilThreadBlockedOnFutex(thread2));
-  ASSERT_NO_FATAL_FAILURE(WaitUntilThreadBlockedOnFutex(thread3));
+  ASSERT_NO_FATAL_FAILURE(WaitUntilThreadBlockedOnFutex(thread1, args1.about_to_wait));
+  ASSERT_NO_FATAL_FAILURE(WaitUntilThreadBlockedOnFutex(thread2, args2.about_to_wait));
+  ASSERT_NO_FATAL_FAILURE(WaitUntilThreadBlockedOnFutex(thread3, args3.about_to_wait));
 
   log("signaling event\n");
   event.Signal();
@@ -697,16 +717,13 @@ TEST(FutexTest, WaitExitRace) {
 struct WakeCountZeroHelper {
   zx_futex_t futex{};
   zx_futex_t other_futex{};
-  std::thread waiter;
+  TestThread waiter;
 
-  WakeCountZeroHelper() {
-    waiter = std::thread([&]() { zx_futex_wait(&futex, 0, ZX_HANDLE_INVALID, ZX_TIME_INFINITE); });
-    ASSERT_NO_FATAL_FAILURE(WaitUntilThreadBlockedOnFutex(waiter.native_handle()));
-  }
+  WakeCountZeroHelper() { ASSERT_NO_FATAL_FAILURE(waiter.Start(&futex)); }
   ~WakeCountZeroHelper() {
     zx_futex_wake(&futex, kThreadWakeAllCount);
     zx_futex_wake(&other_futex, kThreadWakeAllCount);
-    waiter.join();
+    waiter.Shutdown();
   }
 };
 
