@@ -45,6 +45,9 @@ pub(super) fn gicd_typer() -> Offset<u32, RwSafe> {
     Offset::new(0x0004)
 }
 
+/// Offset of GICD_SETSPI_NSR, the Non-secure SPI Set-Pending MSI doorbell, from the GICD base.
+pub(super) const GICD_SETSPI_NSR_OFFSET: u64 = 0x0040;
+
 /// GICD_IGROUPR<n>: Interrupt Group Registers.
 pub(super) fn gicd_igroupr(n: u32) -> Offset<u32, RwSafe> {
     Offset::new(0x0080 + (n as usize) * 4)
@@ -131,6 +134,7 @@ pub(super) const GICD_CTLR_RWP: u32 = 1 << 31;
 // GICD_TYPER bit definitions.
 //
 
+pub(super) const GICD_TYPER_MBIS: u32 = 1 << 16;
 pub(super) const GICD_TYPER_LPIS: u32 = 1 << 17;
 
 //

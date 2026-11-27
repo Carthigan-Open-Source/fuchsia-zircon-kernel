@@ -13,7 +13,7 @@ use debug as _;
 
 use crate::arch_rs::Iframe;
 use crate::kernel::mp::MpIpi;
-use crate::kernel::types::cpu_mask_t;
+use crate::kernel::types::{PAddr, cpu_mask_t};
 use core::cell::UnsafeCell;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -193,6 +193,14 @@ pub trait InterruptControllerOps: Sync + 'static {
     /// Registers a handler function for a given `msi_id` within an MSI block. Passing an empty
     /// handler will effectively unregister a handler for a given `msi_id` within the block.
     fn msi_register_handler(&self, block: &MsiBlock, msi_id: u32, handler: InterruptHandler);
+
+    /// Returns the physical address of the controller's 32-bit SPI set-pending MSI doorbell
+    /// register (such as `GICD_SETSPI_NSR` on an Arm GICv3 with `GICD_TYPER.MBIS == 1`), where a
+    /// 32-bit device write of `vector` sets that edge-triggered SPI pending, or `None` if direct
+    /// SPI-number MSI writes are not supported.
+    fn msi_setspi_doorbell_paddr(&self) -> Option<PAddr> {
+        None
+    }
 
     /// Returns the `(pending, enabled)` state of the given interrupt vector.
     ///
@@ -651,6 +659,12 @@ pub unsafe extern "C" fn msi_is_supported() -> bool {
     get_driver().msi_is_supported()
 }
 
+/// Returns the physical address of the interrupt controller's 32-bit SPI set-pending MSI doorbell
+/// register (such as `GICD_SETSPI_NSR`), or `None` if not supported.
+pub fn interrupt_get_msi_setspi_doorbell_paddr() -> Option<PAddr> {
+    get_driver().msi_setspi_doorbell_paddr()
+}
+
 /// Checks if MSI supports masking.
 ///
 /// # Safety
@@ -747,6 +761,7 @@ mod tests {
     fn test_pdev_default_ops_fallback() {
         assert_err!(DEFAULT_DRIVER.mask(InterruptVector(0)), Status::NOT_SUPPORTED);
         assert_err!(DEFAULT_DRIVER.unmask(InterruptVector(0)), Status::NOT_SUPPORTED);
+        assert_false!(DEFAULT_DRIVER.msi_setspi_doorbell_paddr().is_some());
     }
 
     /// Test unregistered interrupt vector state query.

@@ -80,6 +80,7 @@ static GICR_OFFSET: AtomicU64 = AtomicU64::new(0);
 static GIC_MMIO_PHYS: AtomicU64 = AtomicU64::new(0);
 static IPI_BASE: AtomicU32 = AtomicU32::new(0);
 static GIC_MAX_INT: AtomicU32 = AtomicU32::new(0);
+static MBIS_SUPPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Default unmasked interrupt priority for SGIs, PPIs, SPIs, and LPIs.
 ///
@@ -227,6 +228,31 @@ const fn gicd_ctlr_are_value(current: u32) -> u32 {
 /// `ARE_NS == 1` in Non-secure `DS == 0`, or `EnableGrp0` in `DS == 1`; `IHI 0069H` §12.9.4).
 const fn gicd_ctlr_enable_g1a_value(current: u32) -> u32 {
     gicd_ctlr_are_value(current) | regs::GICD_CTLR_ENABLE_G1A
+}
+
+/// Returns whether `GICD_TYPER.MBIS` indicates support for message-based SPIs (`GICD_SETSPI_NSR`).
+const fn gicd_typer_has_mbis(typer: u32) -> bool {
+    (typer & regs::GICD_TYPER_MBIS) != 0
+}
+
+/// Computes the physical address of `GICD_SETSPI_NSR` (`+0x0040` from the Distributor base) when
+/// `mbis_supported` is true and the base MMIO address is non-zero and does not overflow.
+const fn gicd_setspi_nsr_paddr(
+    mbis_supported: bool,
+    gic_mmio_phys: u64,
+    gicd_offset: u64,
+) -> Option<PAddr> {
+    if !mbis_supported || gic_mmio_phys == 0 {
+        return None;
+    }
+    let Some(gicd_phys) = gic_mmio_phys.checked_add(gicd_offset) else {
+        return None;
+    };
+    let Some(addr) = gicd_phys.checked_add(regs::GICD_SETSPI_NSR_OFFSET) else {
+        return None;
+    };
+    const { assert!(usize::BITS >= u64::BITS) };
+    Some(PAddr(addr as usize))
 }
 
 // ============================================================================
@@ -1145,6 +1171,7 @@ fn gic_init() -> Result<(), Status> {
     // `GICD_IROUTER[1020..=1023]` are RESERVED).
     let gic_max_int = gic_max_int_from_typer(typer);
     GIC_MAX_INT.store(gic_max_int, Ordering::Relaxed);
+    MBIS_SUPPORTED.store(gicd_typer_has_mbis(typer), Ordering::Relaxed);
 
     kprintln!("GICv3 detected: rev {}, max interrupts {}, TYPER {:#x}", rev, gic_max_int, typer);
 
@@ -1925,6 +1952,14 @@ impl InterruptControllerOps for Gicv3 {
         }
     }
 
+    fn msi_setspi_doorbell_paddr(&self) -> Option<PAddr> {
+        gicd_setspi_nsr_paddr(
+            MBIS_SUPPORTED.load(Ordering::Relaxed),
+            GIC_MMIO_PHYS.load(Ordering::Relaxed),
+            GICD_OFFSET.load(Ordering::Relaxed),
+        )
+    }
+
     fn status(&self, vector: InterruptVector) -> Result<(bool, bool), Status> {
         if vector.0 >= GIC_MAX_INT.load(Ordering::Relaxed) {
             return Err(Status::INVALID_ARGS);
@@ -2562,6 +2597,64 @@ mod tests {
             expect_true!((ctlr & regs::GICD_CTLR_ARE_NS) != 0);
             expect_true!((ctlr & regs::GICD_CTLR_ENABLE_G1A) != 0);
             expect_eq!(0, ctlr & 1);
+        }
+    }
+
+    /// Verifies `GICD_SETSPI_NSR` MSI doorbell calculation and live reporting.
+    #[test]
+    fn test_mbis_doorbell() {
+        // Pure `GICD_TYPER.MBIS` decoding (including `LPIS` bit 17 and full bit-isolation).
+        expect_false!(gicd_typer_has_mbis(0));
+        expect_false!(gicd_typer_has_mbis(regs::GICD_TYPER_LPIS));
+        expect_false!(gicd_typer_has_mbis(!regs::GICD_TYPER_MBIS));
+        expect_true!(gicd_typer_has_mbis(regs::GICD_TYPER_MBIS));
+        expect_true!(gicd_typer_has_mbis(regs::GICD_TYPER_MBIS | regs::GICD_TYPER_LPIS));
+
+        // Pure `GICD_SETSPI_NSR` physical address calculation.
+        expect_true!(gicd_setspi_nsr_paddr(gicd_typer_has_mbis(0), 0x0800_0000, 0).is_none());
+        expect_true!(
+            gicd_setspi_nsr_paddr(gicd_typer_has_mbis(regs::GICD_TYPER_LPIS), 0x0800_0000, 0)
+                .is_none()
+        );
+        expect_true!(gicd_setspi_nsr_paddr(false, 0x0800_0000, 0x1_0000).is_none());
+        expect_true!(
+            gicd_setspi_nsr_paddr(gicd_typer_has_mbis(regs::GICD_TYPER_MBIS), 0x0800_0000, 0)
+                == Some(PAddr(0x0800_0040))
+        );
+        expect_true!(
+            gicd_setspi_nsr_paddr(
+                gicd_typer_has_mbis(regs::GICD_TYPER_MBIS),
+                0x0800_0000,
+                0x1_0000,
+            ) == Some(PAddr(0x0801_0040))
+        );
+        // Zero-base, exact max non-overflowing boundary, and arithmetic-overflow edge cases.
+        expect_true!(gicd_setspi_nsr_paddr(true, 0, 0).is_none());
+        expect_true!(gicd_setspi_nsr_paddr(true, 0, 0x1_0000).is_none());
+        expect_true!(
+            gicd_setspi_nsr_paddr(true, u64::MAX - regs::GICD_SETSPI_NSR_OFFSET, 0)
+                == Some(PAddr(u64::MAX as usize))
+        );
+        expect_true!(gicd_setspi_nsr_paddr(true, u64::MAX, 1).is_none());
+        expect_true!(
+            gicd_setspi_nsr_paddr(true, u64::MAX - regs::GICD_SETSPI_NSR_OFFSET + 1, 0).is_none()
+        );
+        expect_true!(gicd_setspi_nsr_paddr(true, u64::MAX - 0x1_0000, 0x1_0000).is_none());
+
+        if GICR_BASE.load(Ordering::Relaxed).is_null() {
+            kprintln!("GICv3 is not in use, skipping hardware checks");
+        } else {
+            let typer = gicd_read32(regs::gicd_typer());
+            let expected_doorbell = gicd_setspi_nsr_paddr(
+                gicd_typer_has_mbis(typer),
+                GIC_MMIO_PHYS.load(Ordering::Relaxed),
+                GICD_OFFSET.load(Ordering::Relaxed),
+            );
+            expect_true!(GICV3_DRIVER.msi_setspi_doorbell_paddr() == expected_doorbell);
+            expect_true!(
+                crate::pdev_interrupt::interrupt_get_msi_setspi_doorbell_paddr()
+                    == expected_doorbell
+            );
         }
     }
 }
