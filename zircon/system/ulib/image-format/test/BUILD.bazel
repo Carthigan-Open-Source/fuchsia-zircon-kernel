@@ -52,7 +52,7 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# Tests the C++ implementation.
+# Tests //zircon/system/ulib/image-format (the no_std Rust-backed C++ API).
 fx_cc_test_binary(
     name = "image-format-test",
     deps = [

@@ -73,7 +73,7 @@ struct SizeInTiles {
 }
 
 impl SizeInTiles {
-    /// Returns the size of the plane in bytes. The product is 32 bits, to match the C++
+    /// Returns the size of the plane in bytes. The product is 32 bits, to match the legacy C++
     /// implementation.
     fn byte_size(&self) -> Option<u32> {
         self.width.checked_mul(self.height)?.checked_mul(TILE_BYTE_SIZE)

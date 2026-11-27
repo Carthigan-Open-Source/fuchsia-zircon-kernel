@@ -100,7 +100,7 @@ fn non_te_size(image_format: &ImageFormat, pixel_format: &PixelFormatAndModifier
     let block_width = u64::from(layout.block_width);
     let block_height = u64::from(layout.block_height);
     // Evaluated left to right as ((aligned_width / block_width) * aligned_height) / block_height, to
-    // match the C++ implementation.
+    // match the legacy C++ implementation.
     let block_count =
         (aligned_width / block_width).checked_mul(aligned_height).or_overflow()? / block_height;
     let body_size = block_count

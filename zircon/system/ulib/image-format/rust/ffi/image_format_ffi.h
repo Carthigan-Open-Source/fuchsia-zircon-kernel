@@ -8,8 +8,8 @@
 // C ABI for the Rust image-format implementation (//zircon/system/ulib/image-format/rust/core).
 //
 // This is an internal interface for the C++ <lib/image-format/image_format.h> implementation in
-// //zircon/system/ulib/image-format/rust-backed. Other code should use that C++ API (or the Rust
-// crates directly).
+// //zircon/system/ulib/image-format (and //zircon/system/ulib/image-format/rust-backed). Other
+// code should use that C++ API (or the Rust crates directly).
 //
 // Conventions:
 //  * Pixel formats, pixel format modifiers, and color spaces are the underlying values of
@@ -121,6 +121,10 @@ typedef struct image_format_ffi_constrained_image_format {
   bool has_color_space;
 } image_format_ffi_constrained_image_format_t;
 
+// All FFI functions are internal to //zircon/system/ulib/image-format and must not be re-exported
+// by shared libraries or hermetic static libraries (such as magma_client) that link it.
+#pragma GCC visibility push(hidden)
+
 // Pixel format properties.
 
 bool image_format_ffi_is_supported(uint32_t pixel_format, uint64_t pixel_format_modifier);
@@ -170,6 +174,8 @@ image_format_ffi_status_t image_format_ffi_minimum_row_bytes(
 image_format_ffi_status_t image_format_ffi_constraints_to_image_format(
     const image_format_ffi_constraints_t* constraints, uint32_t width, uint32_t height,
     image_format_ffi_constrained_image_format_t* out);
+
+#pragma GCC visibility pop
 
 #ifdef __cplusplus
 }  // extern "C"

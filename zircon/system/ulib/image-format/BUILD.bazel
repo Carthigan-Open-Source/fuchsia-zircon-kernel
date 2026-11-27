@@ -12,11 +12,10 @@ package(default_applicable_licenses = ["//:license"])
 # For targets such as source sets that use the API and leave the choice among
 # implementations to the linkage units (executables or shared libraries) that
 # include them. Each linkage unit using this must also depend on one
-# implementation (`:image-format`,
-# `//zircon/system/ulib/image-format/rust-backed`, or
-# `//zircon/system/ulib/image-format/rust-backed:rust-backed-no-std`); without
-# one it fails to link with undefined symbols, and linking multiple
-# implementations causes duplicate-symbol errors or symbol shadowing.
+# implementation (`:image-format`, or the GN-only
+# `//zircon/system/ulib/image-format/rust-backed`); without one it fails to
+# link with undefined symbols, and linking multiple implementations causes
+# duplicate-symbol errors or symbol shadowing.
 fx_cc_library(
     name = "api",
     hdrs = ["include/lib/image-format/image_format.h"],
@@ -40,16 +39,11 @@ fx_cc_library(
 
 fx_cc_source_library_zx(
     name = "image-format",
-    srcs = ["image_format.cc"],
+    srcs = ["rust-backed/image_format.cc"],
     hdrs = ["include/lib/image-format/image_format.h"],
-    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
-    copts = [
-        "-Wno-conversion",
-    ],  # @bazel2gn:raw_overwrite:[ "//build/config:Wno-conversion" ]
     implementation_deps = [
-        "//sdk/lib/fidl",
-        "//sdk/lib/zbi-format",
-        "//zircon/system/ulib/fbl",
+        "//sdk/lib/zircon-assert",
+        "//zircon/system/ulib/image-format/rust/ffi:ffi_no_std_hermetic",
     ],
     includes = ["include"],
     visibility = ["//:__subpackages__"],

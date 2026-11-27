@@ -2,14 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# An implementation of <lib/image-format/image_format.h> backed by the Rust
-# implementation of image-format (//zircon/system/ulib/image-format/rust/core),
-# via the given FFI library.
+# Explicit Rust-std variant of the Rust-backed <lib/image-format/image_format.h>
+# implementation (//zircon/system/ulib/image-format/rust/core, via
+# //zircon/system/ulib/image-format/rust/ffi).
 #
-# This is an alternative to //zircon/system/ulib/image-format, with the same
-# API. Since the implementations define the same symbols, a binary must link
-# only one of //zircon/system/ulib/image-format, :rust-backed, and
-# :rust-backed-no-std.
+# //zircon/system/ulib/image-format itself uses this same C++ wrapper with
+# :ffi_no_std_hermetic. Since both targets define the same symbols, a binary
+# must link only one of //zircon/system/ulib/image-format and :rust-backed.
 #
 # Parameters
 #
@@ -25,15 +24,7 @@ template("rust_backed_image_format") {
 }
 
 # Uses Rust std (linked dynamically). Use this in binaries that may also contain
-# Rust std.
+# Rust std (and don't transitively depend on //zircon/system/ulib/image-format).
 rust_backed_image_format("rust-backed") {
   ffi = "//zircon/system/ulib/image-format/rust/ffi"
-}
-
-# Doesn't use Rust std. Use this in C/C++-only binaries (to avoid depending on
-# Rust std) and in contexts without Rust std, such as hermetic static libraries.
-# Its Rust code is linked hermetically, so it can also be linked into a binary
-# that contains Rust std, but :rust-backed is smaller there.
-rust_backed_image_format("rust-backed-no-std") {
-  ffi = "//zircon/system/ulib/image-format/rust/ffi:ffi_no_std_hermetic"
 }

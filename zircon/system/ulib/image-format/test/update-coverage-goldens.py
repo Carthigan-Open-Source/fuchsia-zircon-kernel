@@ -3,11 +3,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Updates the image-format coverage goldens from the C++ implementation.
+"""Updates the image-format coverage goldens.
 
-Runs image-format-test, which is linked against the C++ implementation of
-image-format, with `fx test`. For each golden that doesn't match, the test
-writes a replacement image-format-coverage-golden-<name>.inc file to
+Runs image-format-test with `fx test`. For each golden that doesn't match, the
+test writes a replacement image-format-coverage-golden-<name>.inc file to
 /custom_artifacts, which `fx test` copies to its output directory. This copies
 those files over the goldens next to this script.
 

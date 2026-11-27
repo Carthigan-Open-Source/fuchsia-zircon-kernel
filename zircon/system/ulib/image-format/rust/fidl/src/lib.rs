@@ -12,7 +12,7 @@
 //!
 //! New code should use this crate rather than the overlapping functions in
 //! `//src/lib/fuchsia-image-format` (`fuchsia_image_format`), which are a separate implementation
-//! that isn't validated against the C++ implementation.
+//! that isn't validated against `//zircon/system/ulib/image-format` and its coverage goldens.
 
 use fidl_fuchsia_images2::{ColorSpace, ImageFormat, PixelFormat, PixelFormatModifier};
 use fidl_fuchsia_math::{RectU, SizeU};

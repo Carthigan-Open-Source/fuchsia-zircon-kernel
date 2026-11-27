@@ -5,14 +5,14 @@
 // Broad coverage of the image-format API.
 //
 // Besides hand-written expectations, most of the grids here compare against golden values that
-// were generated from the C++ implementation of image-format. The goldens make it possible to
-// validate alternate implementations of the same API (such as a Rust-backed implementation)
-// against the C++ implementation. If a golden comparison fails, the test writes the actual values
+// were originally captured from the legacy C++ implementation to pin the
+// `<lib/image-format/image_format.h>` contract across `image-format-test` and
+// `image-format-rust-backed-test`. If a golden comparison fails, the test writes the actual values
 // as a replacement image-format-coverage-golden-<name>.inc file to /custom_artifacts.
 // update-coverage-goldens.py runs the test and copies those files over the goldens. The
 // `ImageLayout` and `Constraints` tests also write uncompared per-case `.txt` dumps to
 // `/custom_artifacts` on every run so a fingerprint (`all=`) mismatch can be localized by diffing
-// against a C++ run.
+// against a baseline run.
 
 #include <lib/fidl/cpp/wire_natural_conversions.h>
 #include <lib/image-format/image_format.h>
@@ -156,8 +156,9 @@ const NamedColorSpace kAllColorSpaces[] = {
 // To localize an `all=` mismatch without instrumenting the test, `ImageLayout` and `Constraints`
 // write uncompared per-case `.txt` files (`image-format-coverage-image-layout-cases.txt` and
 // `image-format-coverage-constraints-cases.txt`) to `/custom_artifacts` on every run. Run
-// `image-format-test` (C++) and the alternate implementation's test with `fx test --outdir <dir>`
-// and diff the two `.txt` files to see the exact input and result that differed.
+// `image-format-test` and `image-format-rust-backed-test` (or a baseline revision) with
+// `fx test --outdir <dir>` and diff the two `.txt` files to see the exact input and result that
+// differed.
 class Fingerprint {
  public:
   void Add(uint64_t value) {
@@ -224,8 +225,8 @@ void WriteActualGolden(const char* name, const std::vector<std::string>& lines) 
           "// Use of this source code is governed by a BSD-style license that can be\n"
           "// found in the LICENSE file.\n"
           "\n"
-          "// Generated from the C++ image-format implementation; see "
-          "image-format-coverage-test.cc.\n"
+          "// Coverage goldens (originally captured from the legacy C++ implementation to pin the\n"
+          "// <lib/image-format/image_format.h> contract); see image-format-coverage-test.cc.\n"
           "\n"
           "// clang-format off\n");
   for (const auto& line : lines) {
@@ -902,8 +903,9 @@ TEST(ImageFormatCoverage, ConstraintsV1Consistency) {
 // Hand-computed expectations and death tests for specific behaviors, including the width of
 // intermediate arithmetic (where overflow is detected) and whether invalid inputs return invalid /
 // error vs. abort. Where an edge case goes beyond what <lib/image-format/image_format.h> promises,
-// these tests pin the current C++ behavior so a drop-in alternate implementation matches C++ unless
-// an intentional contract change is decided.
+// these tests pin the behavior originally captured from the legacy C++ implementation across
+// `image-format-test` and `image-format-rust-backed-test` unless an intentional contract change is
+// decided.
 
 TEST(ImageFormatCoverage, LinearImageSizeOverflow) {
   fuchsia_images2::ImageFormat image_format;

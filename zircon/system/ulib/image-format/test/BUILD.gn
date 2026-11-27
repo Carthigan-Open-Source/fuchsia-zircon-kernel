@@ -8,7 +8,6 @@ import("//build/test.gni")
 group("test") {
   testonly = true
   deps = [
-    ":image-format-rust-backed-no-std-test-package",
     ":image-format-rust-backed-test-package",
     ":image-format-test-package",
   ]
@@ -44,15 +43,11 @@ template("rust_backed_image_format_test") {
   }
 }
 
-# Tests the Rust implementation, via the C++ API, with the std FFI library.
+# Tests the Rust implementation, via the C++ API, with the std FFI library
+# (:image-format-test below tests //zircon/system/ulib/image-format, which uses
+# the hermetic no_std FFI library).
 rust_backed_image_format_test("image-format-rust-backed-test") {
   image_format_lib = "//zircon/system/ulib/image-format/rust-backed"
-}
-
-# Tests the Rust implementation, via the C++ API, with the no_std FFI library.
-rust_backed_image_format_test("image-format-rust-backed-no-std-test") {
-  image_format_lib =
-      "//zircon/system/ulib/image-format/rust-backed:rust-backed-no-std"
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

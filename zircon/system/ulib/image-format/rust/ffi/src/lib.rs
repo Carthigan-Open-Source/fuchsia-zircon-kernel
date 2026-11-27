@@ -3,7 +3,8 @@
 // found in the LICENSE file.
 
 //! C ABI for `image_format_core`, used by the C++ `<lib/image-format/image_format.h>`
-//! implementation in `//zircon/system/ulib/image-format/rust-backed`.
+//! implementation in `//zircon/system/ulib/image-format` (and
+//! `//zircon/system/ulib/image-format/rust-backed`).
 //!
 //! See `image_format_ffi.h` for the conventions. The structs here mirror the ones in the header.
 //!
@@ -14,9 +15,12 @@
 //!  * `image_format_ffi_no_std` (without the `std` feature): doesn't use Rust std, so it can be
 //!    linked into contexts without Rust std (for example, hermetic static libraries such as the
 //!    SDK's magma_client). It defines its own panic handler, and includes its own copies of `core`
-//!    and `compiler_builtins`. So it's only used via the `ffi_no_std_hermetic` target (see
-//!    `BUILD.gn`), which makes all of its symbols other than the FFI functions local, so that they
-//!    can't conflict with Rust std or another Rust static library in the same binary.
+//!    and `compiler_builtins`. In GN, it's only used via the `ffi_no_std_hermetic`
+//!    `hermetic_source_set` target (see `BUILD.gn`), which makes all of its symbols other than the
+//!    FFI functions local so they can't conflict with Rust std or another Rust static library in
+//!    the same binary. Symbol localization happens only in GN `hermetic_source_set`, so Bazel
+//!    consumers linking `//zircon/system/ulib/image-format` cannot also link Rust `std` or another
+//!    `rustc_staticlib` (see `BUILD.bazel`).
 //!
 //! The FFI functions don't panic either way.
 

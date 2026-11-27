@@ -5,9 +5,9 @@
 //! Checked arithmetic helpers.
 //!
 //! The width of each intermediate value in this crate intentionally matches the width used by the
-//! C++ implementation (which uses `safemath::CheckedNumeric`), so that overflow is detected in the
-//! same situations. In particular, a 32-bit intermediate product can overflow even when the final
-//! 64-bit result would fit.
+//! legacy C++ implementation (which used `safemath::CheckedNumeric`), so that overflow is detected
+//! in the same situations. In particular, a 32-bit intermediate product can overflow even when the
+//! final 64-bit result would fit.
 
 use crate::error::{Error, Result};
 

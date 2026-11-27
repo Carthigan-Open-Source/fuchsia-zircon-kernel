@@ -64,13 +64,11 @@ source_set("api") {
 }
 
 zx_library("image-format") {
-  sources = [ "image_format.cc" ]
+  sources = [ "rust-backed/image_format.cc" ]
   public = [ "include/lib/image-format/image_format.h" ]
-  configs += [ "//build/config:Wno-conversion" ]
   deps = [
-    "//sdk/lib/fidl",
-    "//sdk/lib/zbi-format",
-    "//zircon/system/ulib/fbl",
+    "//sdk/lib/zircon-assert",
+    "//zircon/system/ulib/image-format/rust/ffi:ffi_no_std_hermetic",
   ]
   includes = [ "include" ]
   visibility = [ "//*" ]

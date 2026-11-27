@@ -5,12 +5,6 @@
 // Implementation of <lib/image-format/image_format.h> backed by the Rust implementation of
 // image-format (//zircon/system/ulib/image-format/rust/core), via FFI.
 //
-// Behavior matches the C++ implementation (//zircon/system/ulib/image-format:image-format):
-//  * Where the C++ implementation crashes (ZX_ASSERT, ZX_PANIC, or accessing an unset table
-//    field), this implementation panics.
-//  * Where the C++ implementation fails cleanly (invalid CheckedNumeric, false, or an error), so
-//    does this implementation.
-//
 // Conversions between FIDL binding flavors (wire, natural) and from fuchsia.sysmem (V1) types are
 // done here in C++. The fields of the fuchsia.images2 and fuchsia.sysmem2 types that image-format
 // uses are passed to Rust in plain C structs.
@@ -69,11 +63,11 @@ const char* StatusString(image_format_ffi_status_t status) {
   }
 }
 
-// Panics if |status| is one for which the C++ implementation of image-format crashes, or that
-// indicates a bug in this file.
+// Panics if |status| violates a `<lib/image-format/image_format.h>` precondition or indicates a
+// bug in this wrapper.
 //
-// MISSING_FIELD corresponds to the C++ implementation asserting that a field is set. NULL_POINTER
-// indicates a bug in how this file calls the FFI.
+// `<lib/image-format/image_format.h>` specifies panicking on missing required fields
+// (`MISSING_FIELD`). `NULL_POINTER` indicates a bug in how this wrapper calls the FFI.
 void PanicIfFatal(const char* function, image_format_ffi_status_t status) {
   switch (status) {
     case IMAGE_FORMAT_FFI_ERR_MISSING_FIELD:
@@ -266,8 +260,8 @@ uint64_t ModifierValue(const PixelFormatAndModifier& pixel_format) {
 
 using PixelFormatPropertyFn = image_format_ffi_status_t (*)(uint32_t, uint64_t, uint32_t*);
 
-// Returns a per-pixel-format property. As in the C++ implementation, the pixel format and modifier
-// must be supported (all supported pixel formats have properties).
+// Returns a per-pixel-format property. Per `<lib/image-format/image_format.h>`, panics if the
+// pixel format and modifier are not supported (all supported pixel formats have properties).
 uint32_t PixelFormatProperty(const PixelFormatAndModifier& pixel_format, PixelFormatPropertyFn fn) {
   uint32_t result;
   image_format_ffi_status_t status =
@@ -279,8 +273,8 @@ uint32_t PixelFormatProperty(const PixelFormatAndModifier& pixel_format, PixelFo
   return result;
 }
 
-// Returns the image size, or invalid on overflow. Panics if the pixel format isn't supported, like
-// the C++ implementation.
+// Returns the image size, or invalid on overflow. Per `<lib/image-format/image_format.h>`, panics
+// on missing required fields or if the pixel format isn't supported.
 CheckedNumeric<uint64_t> ImageSize(const image_format_ffi_image_format_t& ffi_image_format) {
   uint64_t size;
   image_format_ffi_status_t status = image_format_ffi_image_size(&ffi_image_format, &size);
@@ -318,6 +312,8 @@ CheckedNumeric<uint32_t> PlaneRowBytes(const image_format_ffi_image_format_t& ff
   return kInvalidCheckedNumeric32;
 }
 
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+
 image_format_ffi_rect_t DisplayRect(const image_format_ffi_image_format_t& ffi_image_format) {
   image_format_ffi_rect_t rect;
   image_format_ffi_status_t status = image_format_ffi_display_rect(&ffi_image_format, &rect);
@@ -335,6 +331,8 @@ image_format_ffi_size_t DisplaySize(const image_format_ffi_image_format_t& ffi_i
   }
   return size;
 }
+
+#endif  // FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
 
 CheckedNumeric<uint32_t> MinimumRowBytes(const image_format_ffi_constraints_t& ffi_constraints,
                                          uint32_t width) {

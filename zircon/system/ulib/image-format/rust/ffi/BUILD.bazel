@@ -1,0 +1,44 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/rust:rustc_staticlib.bzl", "rustc_staticlib")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_staticlib(
+    name = "ffi_no_std",
+    srcs = ["src/lib.rs"],
+    # Off-target builds enable "std" so the no_std panic handler (which calls
+    # __zx_panic) is not used when linking on non-Fuchsia hosts.
+    crate_features = select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": ["std"],
+    }),
+    crate_name = "image_format_ffi_no_std",
+    dynamic_libstd = False,
+    edition = "2024",
+    deps = ["//zircon/system/ulib/image-format/rust/core"],
+)
+
+# These Bazel targets exist to back `//zircon/system/ulib/image-format` in
+# Bazel; the Rust unit tests (`image-format-ffi-tests`) remain in GN.
+#
+# In GN, `ffi_no_std_hermetic` is a `hermetic_source_set()` over `:ffi_no_std`
+# that localizes `core`, `compiler_builtins`, and the panic handler. Expose the
+# C header and `:ffi_no_std` archive under the same target name here so
+# `//zircon/system/ulib/image-format` syncs cleanly via `bazel2gn`.
+# Note: symbol localization happens only in GN `hermetic_source_set`; Bazel
+# does not localize `:ffi_no_std` symbols (`__rustc::rust_begin_unwind`,
+# `core`, `compiler_builtins`), so Bazel binaries linking
+# `//zircon/system/ulib/image-format` cannot also link Rust `std` or another
+# `rustc_staticlib`.
+fx_cc_library(
+    name = "ffi_no_std_hermetic",
+    hdrs = ["image_format_ffi.h"],
+    visibility = [
+        "//zircon/system/ulib/image-format:__pkg__",
+    ],
+    deps = [":ffi_no_std"],
+)

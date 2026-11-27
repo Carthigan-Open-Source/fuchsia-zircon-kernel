@@ -8,12 +8,14 @@ import("//build/toolchain/hermetic_source_set.gni")
 
 # C ABI for the Rust image-format implementation, built two ways (see
 # src/lib.rs). These are only meant to be used by
+# //zircon/system/ulib/image-format and
 # //zircon/system/ulib/image-format/rust-backed.
 #
 # Both define the same symbols, so a binary must not link both.
 
 _visibility = [
   ":*",
+  "//zircon/system/ulib/image-format:*",
   "//zircon/system/ulib/image-format/rust-backed:*",
 ]
 
@@ -43,55 +45,91 @@ rustc_staticlib("ffi_no_std") {
   visibility = [ ":*" ]
 }
 
-# Keeps LLVM's weak hidden counter-bias symbol non-local in coverage builds so
-# the outer link merges it with the profile runtime's symbol instead of leaving
-# a separate zero-initialized local copy. No-op when the symbol isn't present.
-group("keep_profile_counter_bias") {
+# Keeps instrumentation symbols that must remain non-local across the partial
+# link so the outer link merges them properly. Both are no-ops when absent:
+# - `__llvm_profile_counter_bias` (coverage): weak hidden symbol that must merge
+#   with the profile runtime's copy instead of leaving a separate local copy.
+# - `___asan_globals_registered` (ASan, e.g. asan-fuzzer): hidden SHN_COMMON
+#   symbol; localizing a SHN_COMMON symbol turns it into an absolute symbol in
+#   lld (failing PIE PC-relative relocations) and would break per-module
+#   single-registration of asan_globals.
+group("keep_instrumentation_symbols") {
   visibility = [ ":*" ]
   metadata = {
-    hermetic_source_set_objcopy_flags =
-        [ "--keep-global-symbol=__llvm_profile_counter_bias" ]
+    hermetic_source_set_objcopy_flags = [
+      "--keep-global-symbol=__llvm_profile_counter_bias",
+      "--keep-global-symbol=___asan_globals_registered",
+    ]
+  }
+}
+
+_ffi_symbols = [
+  "image_format_ffi_bits_per_pixel",
+  "image_format_ffi_constraints_to_image_format",
+  "image_format_ffi_display_rect",
+  "image_format_ffi_display_size",
+  "image_format_ffi_image_size",
+  "image_format_ffi_is_compatible_with_protected_memory",
+  "image_format_ffi_is_non_tiled_single_plane",
+  "image_format_ffi_is_supported",
+  "image_format_ffi_is_supported_color_space_for_pixel_format",
+  "image_format_ffi_minimum_row_bytes",
+  "image_format_ffi_pixel_format_from_zbi",
+  "image_format_ffi_plane_byte_offset",
+  "image_format_ffi_plane_row_bytes",
+  "image_format_ffi_row_bytes_min_divisor",
+  "image_format_ffi_sample_alignment",
+  "image_format_ffi_stride_bytes_per_width_pixel",
+  "image_format_ffi_surface_height_min_divisor",
+  "image_format_ffi_surface_width_min_divisor",
+]
+
+# Marks all FFI symbols hidden in the hermetic object so downstream hermetic
+# static libraries (such as magma_client, which runs `objcopy --localize-hidden`
+# with `--whole-archive`) localize all 18 symbols even if some (e.g. NEXT-gated
+# entrypoints) are unreferenced at older API levels.
+group("hide_ffi_symbols") {
+  visibility = [ ":*" ]
+  _flags = []
+  foreach(symbol, _ffi_symbols) {
+    _flags += [ "--set-symbol-visibility=$symbol=hidden" ]
+  }
+  metadata = {
+    hermetic_source_set_objcopy_flags = _flags
   }
 }
 
 # :ffi_no_std, partially linked into a single object in which only the FFI
-# functions are global symbols. Its panic handler and its copies of core and
-# compiler_builtins become local, so they can't conflict with (or interpose on)
-# Rust std or another Rust static library in the same binary. The only external
-# references allowed are to libc.
+# functions are global (hidden-visibility) symbols. Its panic handler and its
+# copies of core and compiler_builtins become local, so they can't conflict
+# with (or interpose on) Rust std or another Rust static library in the same
+# binary. In uninstrumented builds, the only external references allowed are to
+# libc.
 hermetic_source_set("ffi_no_std_hermetic") {
   public = [ "image_format_ffi.h" ]
   deps = [
     ":ffi_no_std",
-    ":keep_profile_counter_bias",
+    ":hide_ffi_symbols",
+    ":keep_instrumentation_symbols",
   ]
-  global_symbols = [
-    "image_format_ffi_bits_per_pixel",
-    "image_format_ffi_constraints_to_image_format",
-    "image_format_ffi_display_rect",
-    "image_format_ffi_display_size",
-    "image_format_ffi_image_size",
-    "image_format_ffi_is_compatible_with_protected_memory",
-    "image_format_ffi_is_non_tiled_single_plane",
-    "image_format_ffi_is_supported",
-    "image_format_ffi_is_supported_color_space_for_pixel_format",
-    "image_format_ffi_minimum_row_bytes",
-    "image_format_ffi_pixel_format_from_zbi",
-    "image_format_ffi_plane_byte_offset",
-    "image_format_ffi_plane_row_bytes",
-    "image_format_ffi_row_bytes_min_divisor",
-    "image_format_ffi_sample_alignment",
-    "image_format_ffi_stride_bytes_per_width_pixel",
-    "image_format_ffi_surface_height_min_divisor",
-    "image_format_ffi_surface_width_min_divisor",
-  ]
-  undefined_symbols = [
-    # The panic handler panics the process like ZX_PANIC.
-    "__zx_panic",
-    "memcmp",
-    "memcpy",
-    "memset",
-  ]
+  global_symbols = _ffi_symbols
+  if (toolchain_variant.instrumented) {
+    # Sanitizer, fuzzer, and coverage instrumentation emit external runtime
+    # hooks (e.g. ASan/UBSan/libFuzzer/profile calls) as well as .init_array /
+    # .fini_array constructors and destructors (such as __asan_register_globals
+    # and __asan_unregister_globals).
+    allow_init = true
+    allow_fini = true
+    undefined_symbols = true
+  } else {
+    undefined_symbols = [
+      # The panic handler panics the process like ZX_PANIC.
+      "__zx_panic",
+      "memcmp",
+      "memcpy",
+      "memset",
+    ]
+  }
   visibility = _visibility
 }
 

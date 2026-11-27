@@ -10,8 +10,8 @@
 //! fields of the fuchsia.images2 and fuchsia.sysmem2 FIDL types that image-format uses. Rust code
 //! should normally use the `image_format` crate (`//zircon/system/ulib/image-format/rust/fidl`),
 //! which provides the same API in terms of the FIDL binding types. The C++
-//! `<lib/image-format/image_format.h>` API can be backed by this crate via
-//! `//zircon/system/ulib/image-format/rust-backed`.
+//! `<lib/image-format/image_format.h>` API in `//zircon/system/ulib/image-format` is backed by
+//! this crate via FFI (`//zircon/system/ulib/image-format/rust/ffi`).
 
 #![cfg_attr(not(test), no_std)]
 
