@@ -950,17 +950,17 @@ impl SmmuV2 {
             // failed before `SmmuV2` took ownership.
             unsafe { drop(Array::from_raw(raw_regs)) };
         });
-        let base_vaddr = raw_regs.cast::<u64>().expose_provenance();
+        let base_ptr = raw_regs.cast::<u64>();
         // SAFETY: `raw_regs` is an 8-byte-aligned `TEST_REG_PAGES * PAGE_SIZE_USIZE` heap
-        // allocation with exposed provenance, owned by `SmmuInitState::unit_test_regs` until
-        // `SmmuV2`'s `PinnedDrop::drop` runs after all child BTIs/PMTs have been torn down, and
+        // allocation owned by `SmmuInitState::unit_test_regs` until `SmmuV2`'s `PinnedDrop::drop`
+        // runs after all child BTIs/PMTs have been torn down, split into disjoint sub-slices, and
         // writes to this RAM-backed test buffer cannot cause DMA or hardware UB.
         let (gr0_base, gr1_base, cb0_base) = unsafe {
             (
-                SmmuMmio::with_size(base_vaddr, PAGE_SIZE_USIZE),
-                SmmuMmio::with_size(base_vaddr + PAGE_SIZE_USIZE, PAGE_SIZE_USIZE),
-                SmmuMmio::with_size(
-                    base_vaddr + 2 * PAGE_SIZE_USIZE,
+                SmmuMmio::from_mut_ptr(base_ptr, PAGE_SIZE_USIZE),
+                SmmuMmio::from_mut_ptr(base_ptr.byte_add(PAGE_SIZE_USIZE), PAGE_SIZE_USIZE),
+                SmmuMmio::from_mut_ptr(
+                    base_ptr.byte_add(2 * PAGE_SIZE_USIZE),
                     (Self::TEST_NUM_CBS as usize) * PAGE_SIZE_USIZE,
                 ),
             )

@@ -251,10 +251,9 @@ pub fn test_stream_match_reg_group() -> bool {
     let Ok(mut fake_gr0) = fbl::Array::<u64>::try_new(512) else {
         return false;
     };
-    // SAFETY: `fake_gr0` is a 4096-byte (512 * 8-byte) aligned heap buffer with exposed provenance
-    // valid for the duration of this test, and writes to this RAM-backed test buffer cannot cause
-    // DMA or hardware UB.
-    let gr0_base = unsafe { SmmuMmio::with_size(fake_gr0.as_mut_ptr().expose_provenance(), 4096) };
+    // SAFETY: `fake_gr0` is an 8-byte-aligned 4096-byte heap buffer exclusively owned for the
+    // lifetime of `gr0_base`.
+    let gr0_base = unsafe { SmmuMmio::from_mut_ptr(fake_gr0.as_mut_ptr(), 4096) };
     let mut avail_smrgs = Bitmask128::new();
     avail_smrgs.set_lowest_n_bits(4);
     avail_smrgs.clear_bit(2); // Mark SMRG #2 unavailable (`ALREADY_BOUND`).
@@ -454,14 +453,16 @@ pub fn test_context_bank() -> bool {
     let Ok(mut fake_regs) = fbl::Array::<u64>::try_new(512 * 6) else {
         return false;
     };
-    let base_vaddr = fake_regs.as_mut_ptr().expose_provenance();
-    // SAFETY: `fake_regs` is a 24 KiB (512 * 6 * 8-byte) aligned heap buffer with exposed
-    // provenance valid for the duration of this test; `gr0_base` and `gr1_base` are 4 KiB each,
-    // `cb0_base` covers the remaining 4 * 4 KiB context bank pages (`0..num_cbs`), and writes to
-    // this RAM-backed test buffer cannot cause DMA or hardware UB.
-    let gr0_base = unsafe { SmmuMmio::with_size(base_vaddr, 4096) };
-    let gr1_base = unsafe { SmmuMmio::with_size(base_vaddr + 4096, 4096) };
-    let cb0_base = unsafe { SmmuMmio::with_size(base_vaddr + 8192, 4 * 4096) };
+    let base_ptr = fake_regs.as_mut_ptr();
+    // SAFETY: `fake_regs` is an 8-byte-aligned 6 * 4096-byte heap buffer exclusively owned for
+    // the lifetime of `gr0_base`, `gr1_base`, and `cb0_base`, split into disjoint sub-slices.
+    let (gr0_base, gr1_base, cb0_base) = unsafe {
+        (
+            SmmuMmio::from_mut_ptr(base_ptr, 4096),
+            SmmuMmio::from_mut_ptr(base_ptr.byte_add(4096), 4096),
+            SmmuMmio::from_mut_ptr(base_ptr.byte_add(8192), 4 * 4096),
+        )
+    };
 
     let mut avail_smrgs = Bitmask128::new();
     avail_smrgs.set_lowest_n_bits(4);
@@ -830,10 +831,9 @@ pub fn test_registers_and_bitfields() -> bool {
     let Ok(mut fake_mmio) = fbl::Array::<u64>::try_new(512) else {
         return false;
     };
-    // SAFETY: `fake_mmio` is a 4096-byte (512 * 8-byte) aligned heap buffer with exposed
-    // provenance valid for the duration of this test, and writes to this RAM-backed test buffer
-    // cannot cause DMA or hardware UB.
-    let mmio = unsafe { SmmuMmio::with_size(fake_mmio.as_mut_ptr().expose_provenance(), 4096) };
+    // SAFETY: `fake_mmio` is an 8-byte-aligned 4096-byte heap buffer exclusively owned for the
+    // lifetime of `mmio`.
+    let mmio = unsafe { SmmuMmio::from_mut_ptr(fake_mmio.as_mut_ptr(), 4096) };
 
     // 1. 32-bit fixed-offset register (`gr0::Cr0`) round-trip and `RSVDZ_MASK` stripping on write.
     let mut cr0 = gr0::Cr0::from_value(u32::MAX);

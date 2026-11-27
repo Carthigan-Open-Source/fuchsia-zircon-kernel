@@ -1825,6 +1825,91 @@ pub fn test_non_mmio_bitfields() -> bool {
 }
 
 // ============================================================================
+// `SmmuMmio` Normalization & Bounds Unit Tests
+// ============================================================================
+
+/// Tests `SmmuMmio` null normalization (`base == 0` or `size == 0`), `from_mut_ptr` provenance
+/// exposure, `sub_bank` zero-size normalization (including at `offset == self.size`), and valid
+/// sub-bank 32-bit/64-bit register accesses.
+pub fn test_smmu_mmio_bounds() -> bool {
+    use regio::Offset;
+
+    use super::common::mmio::SmmuMmio;
+
+    dprintf!(INFO, "[Backend: Rust->Rust] SmmuMmioBounds\n");
+
+    // 1. Null base or zero size normalizes to `SmmuMmio::null()` (`base == 0, size == 0`).
+    // SAFETY: `base == 0` and `size == 0` both return `SmmuMmio::null()` without dereferencing.
+    unsafe {
+        let null_new = SmmuMmio::new(0);
+        check!(null_new.is_null());
+        check_eq!(null_new.base(), 0);
+        check_eq!(null_new.size(), 0);
+
+        let null_base = SmmuMmio::with_size(0, 4096);
+        check!(null_base.is_null());
+        check_eq!(null_base.base(), 0);
+        check_eq!(null_base.size(), 0);
+
+        let zero_size = SmmuMmio::with_size(0x1000, 0);
+        check!(zero_size.is_null());
+        check_eq!(zero_size.base(), 0);
+        check_eq!(zero_size.size(), 0);
+
+        let top_zero_size = SmmuMmio::with_size(usize::MAX & !7, 0);
+        check!(top_zero_size.is_null());
+        check_eq!(top_zero_size.base(), 0);
+        check_eq!(top_zero_size.size(), 0);
+
+        let null_ptr = SmmuMmio::from_mut_ptr::<u64>(core::ptr::null_mut(), 4096);
+        check!(null_ptr.is_null());
+        check_eq!(null_ptr.size(), 0);
+    }
+
+    // 2. Buffer-backed bank: zero-size `from_mut_ptr`, zero-size `sub_bank` (including one-past-end
+    //    `sub_bank(self.size, 0, 0)`), null parent `sub_bank`, and valid sub-bank round-trips.
+    let mut backing = [0u64; 8];
+    let byte_len = core::mem::size_of_val(&backing);
+    // SAFETY: `backing` is 8-byte aligned and exclusively owned for the scope of `bank`.
+    let (zero_buf_bank, bank) = unsafe {
+        (
+            SmmuMmio::from_mut_ptr(backing.as_mut_ptr(), 0),
+            SmmuMmio::from_mut_ptr(backing.as_mut_ptr(), byte_len),
+        )
+    };
+    check!(zero_buf_bank.is_null());
+    check!(!bank.is_null());
+    check_eq!(bank.size(), 64);
+
+    let sub_zero_start = bank.sub_bank(0, 0, 0);
+    check!(sub_zero_start.is_null());
+    check_eq!(sub_zero_start.base(), 0);
+    check_eq!(sub_zero_start.size(), 0);
+
+    let sub_zero_end = bank.sub_bank(bank.size(), 0, 0);
+    check!(sub_zero_end.is_null());
+    check_eq!(sub_zero_end.base(), 0);
+    check_eq!(sub_zero_end.size(), 0);
+
+    let null_sub = SmmuMmio::null().sub_bank(4096, 4096, 3);
+    check!(null_sub.is_null());
+
+    let sub = bank.sub_bank(16, 32, 0);
+    check!(!sub.is_null());
+    check_eq!(sub.base(), bank.base() + 16);
+    check_eq!(sub.size(), 32);
+
+    sub.write32(Offset::new(0), 0xdead_beef);
+    sub.write32(Offset::new(4), 0xcafe_babe);
+    sub.write64(Offset::new(24), 0x0123_4567_89ab_cdef);
+    check_eq!(sub.read32(Offset::new(0)), 0xdead_beef);
+    check_eq!(sub.read32(Offset::new(4)), 0xcafe_babe);
+    check_eq!(sub.read64(Offset::new(24)), 0x0123_4567_89ab_cdef);
+
+    true
+}
+
+// ============================================================================
 // 7. `EscapedName` Unit Tests
 // ============================================================================
 
@@ -2479,6 +2564,12 @@ mod ktest_suite {
     #[test]
     fn non_mmio_bitfields() {
         unittest::assert_true!(super::test_non_mmio_bitfields());
+    }
+
+    /// Tests `SmmuMmio` null/zero-size normalization, `from_mut_ptr`, and sub-bank bounds.
+    #[test]
+    fn smmu_mmio_bounds() {
+        unittest::assert_true!(super::test_smmu_mmio_bounds());
     }
 
     /// Tests `EscapedName` NUL termination, printable UTF-8, and control/quote/invalid escaping.

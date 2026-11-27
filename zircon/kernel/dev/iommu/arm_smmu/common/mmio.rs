@@ -16,7 +16,7 @@ use debug::dprintf;
 use regio::{MmioBank, MmioPtr, Ro};
 use regio::{Offset, RwUnsafe};
 
-use super::env::SmmuEnv;
+use crate::arm_smmu::common::SmmuEnv;
 
 /// Default size in bytes of an SMMUv2 MMIO register bank (64 KiB, the maximum SMMUv2 page size).
 pub(in crate::arm_smmu) const SMMU_MMIO_DEFAULT_BANK_SIZE: usize = 0x10000;
@@ -34,12 +34,13 @@ pub(in crate::arm_smmu) const SMMU_MMIO_DEFAULT_BANK_SIZE: usize = 0x10000;
 /// straight to the hardware.
 ///
 /// # Invariants
-/// Either `base == 0 && size == 0` (the null/disabled handle), or `[base, base + size)` is a
-/// valid, 8-byte-aligned mapped SMMU MMIO region (or a valid host test MMIO region / buffer with
-/// exposed provenance) that remains valid for volatile 32-bit and 64-bit register reads and writes,
-/// **and** the constructor caller attests that all register writes issued through this handle (and
-/// any sub-banks derived from it) uphold SMMU hardware/DMA invariants so that no write causes
-/// undefined behavior.
+/// Either `base == 0 && size == 0 && hook.is_none()` (the null/disabled handle), or
+/// `base != 0 && size > 0`, `base + size` does not overflow `usize`, and
+/// `[base, base + size)` is a valid, 8-byte-aligned mapped SMMU MMIO region (or a valid host test
+/// MMIO region / buffer with exposed provenance) that remains valid for volatile 32-bit and 64-bit
+/// register reads and writes, **and** the constructor caller attests that all register writes
+/// issued through this handle (and any copy or [`SmmuMmio::sub_bank`] of it) uphold SMMU
+/// hardware/DMA invariants so that no write causes undefined behavior.
 ///
 /// Additionally, if `hook` is `Some(h)`, calling `(h.ops.read)`, `(h.ops.record)`, and
 /// `(h.ops.write)` with `h.ctx`, any `space` reachable from `h.space` via [`SmmuMmio::sub_bank`],
@@ -147,47 +148,56 @@ impl SmmuMmio {
     }
 
     /// Constructs an [`SmmuMmio`] handle for `base` with [`SMMU_MMIO_DEFAULT_BANK_SIZE`] bytes
-    /// (or `0` bytes if `base == 0`).
+    /// (or [`Self::null()`] if `base == 0`).
+    ///
+    /// Panics if `base` is not 8-byte aligned or if `base != 0` and
+    /// `base + SMMU_MMIO_DEFAULT_BANK_SIZE` overflows `usize`.
     ///
     /// # Safety
     /// If `base != 0`:
     /// - `[base, base + SMMU_MMIO_DEFAULT_BANK_SIZE)` must be a valid, 8-byte-aligned mapped MMIO
     ///   region (or valid host test MMIO region / buffer with exposed provenance) for as long as
-    ///   the returned handle or any sub-bank derived from it is used.
+    ///   the returned handle or any copy or [`SmmuMmio::sub_bank`] of it is used.
     /// - The caller must ensure that all register writes performed through the returned handle (or
-    ///   any sub-bank derived from it) uphold SMMU hardware/DMA invariants and cannot cause
-    ///   undefined behavior. (See the `# Safety Design Note` on [`SmmuMmio`].)
+    ///   any copy or [`SmmuMmio::sub_bank`] of it) uphold SMMU hardware/DMA invariants and cannot
+    ///   cause undefined behavior. (See the `# Safety Design Note` on [`SmmuMmio`].)
     #[inline]
     pub(in crate::arm_smmu) const unsafe fn new(base: usize) -> Self {
-        assert!(base.is_multiple_of(align_of::<u64>()), "SmmuMmio base must be 8-byte aligned");
-        let size = if base == 0 { 0 } else { SMMU_MMIO_DEFAULT_BANK_SIZE };
-        Self { base, size, hook: None }
+        // SAFETY: Caller upholds `Self::with_size`'s safety requirements for
+        // `SMMU_MMIO_DEFAULT_BANK_SIZE` bytes when `base != 0`.
+        unsafe { Self::with_size(base, SMMU_MMIO_DEFAULT_BANK_SIZE) }
     }
 
-    /// Constructs an [`SmmuMmio`] handle for `base` with an explicit `size` in bytes (or `0` bytes
-    /// if `base == 0`).
+    /// Constructs an [`SmmuMmio`] handle for `base` with an explicit `size` in bytes (or
+    /// [`Self::null()`] if `base == 0` or `size == 0`).
+    ///
+    /// Panics if `base` is not 8-byte aligned, or if `base != 0 && size != 0` and
+    /// `base + size` overflows `usize`.
     ///
     /// # Safety
-    /// If `base != 0`:
+    /// If `base != 0 && size != 0`:
     /// - `[base, base + size)` must be a valid, 8-byte-aligned mapped MMIO region (or valid host
     ///   test MMIO region / buffer with exposed provenance) for as long as the returned handle or
-    ///   any sub-bank derived from it is used.
+    ///   any copy or [`SmmuMmio::sub_bank`] of it is used.
     /// - The caller must ensure that all register writes performed through the returned handle (or
-    ///   any sub-bank derived from it) uphold SMMU hardware/DMA invariants and cannot cause
-    ///   undefined behavior. (See the `# Safety Design Note` on [`SmmuMmio`].)
+    ///   any copy or [`SmmuMmio::sub_bank`] of it) uphold SMMU hardware/DMA invariants and cannot
+    ///   cause undefined behavior. (See the `# Safety Design Note` on [`SmmuMmio`].)
     #[inline]
     pub(in crate::arm_smmu) const unsafe fn with_size(base: usize, size: usize) -> Self {
         assert!(base.is_multiple_of(align_of::<u64>()), "SmmuMmio base must be 8-byte aligned");
-        let size = if base == 0 { 0 } else { size };
+        if base == 0 || size == 0 {
+            return Self::null();
+        }
+        assert!(base.checked_add(size).is_some(), "SmmuMmio region overflows address space");
         Self { base, size, hook: None }
     }
 
     /// Constructs an [`SmmuMmio`] handle backed by a mutable memory buffer `(buf, size)` (or
-    /// returns [`Self::null()`] if `buf` is null), exposing `buf`'s pointer provenance for
-    /// subsequent MMIO/buffer accesses.
+    /// returns [`Self::null()`] if `buf` is null or `size == 0`), exposing `buf`'s pointer
+    /// provenance for subsequent MMIO/buffer accesses.
     ///
     /// # Safety
-    /// If `buf` is non-null:
+    /// If `buf` is non-null and `size != 0`:
     /// - `buf` must be 8-byte aligned and valid for reads and writes of `size` bytes (or a
     ///   registered host test MMIO region) with no aliasing violations for as long as the returned
     ///   handle or any copy or [`SmmuMmio::sub_bank`] of it is used.
@@ -204,7 +214,7 @@ impl SmmuMmio {
     }
 
     /// Returns this handle with every access made through it shown to `ops` first, with `ctx`
-    /// and `space`.
+    /// and `space` (or [`Self::null()`] if `self` is null).
     ///
     /// # Safety
     /// For as long as the returned handle or any copy or [`SmmuMmio::sub_bank`] derived from it is
@@ -219,6 +229,9 @@ impl SmmuMmio {
         space: u32,
         ops: &'static MmioHookOps,
     ) -> Self {
+        if self.base == 0 {
+            return Self::null();
+        }
         Self { base: self.base, size: self.size, hook: Some(MmioHook { ctx, space, ops }) }
     }
 
@@ -231,7 +244,7 @@ impl SmmuMmio {
 
     /// Returns a handle for the `size` bytes which start `offset` bytes into this one's, with
     /// this one's hook (if any) and a `space` which is this one's plus `space_delta`, or returns
-    /// [`Self::null()`] if `self` is null.
+    /// [`Self::null()`] if `self` is null or `size == 0`.
     ///
     /// Panics if `self` is non-null and `[offset, offset + size)` exceeds `self.size` or is not
     /// 8-byte aligned.
@@ -254,6 +267,9 @@ impl SmmuMmio {
             sub_base.is_multiple_of(align_of::<u64>()),
             "SmmuMmio sub-bank base must be 8-byte aligned"
         );
+        if size == 0 {
+            return Self::null();
+        }
         let hook = match self.hook {
             Some(hook) => {
                 Some(MmioHook { ctx: hook.ctx, space: hook.space + space_delta, ops: hook.ops })
@@ -350,7 +366,7 @@ impl SmmuMmio {
             // SAFETY: By `SmmuMmio`'s type invariant and the assertion above, `self.base` is a
             // non-null, aligned pointer to a mapped SMMU MMIO region of `self.size` bytes, `Ro`
             // carries no `SafeWrite` claim, and `MmioBank::at` verifies alignment and bounds of
-            // `offset`.
+            // `offset` against `self.size`.
             unsafe {
                 let ptr =
                     MmioPtr::<u32, Ro>::new(core::ptr::with_exposed_provenance::<u32>(self.base));
@@ -376,9 +392,9 @@ impl SmmuMmio {
             // `SmmuMmio::{new, with_size, from_mut_ptr}`) and the assertion above, `self.base` is
             // a non-null, aligned pointer to a mapped SMMU MMIO region of `self.size` bytes,
             // `MmioPtr::<u32, RwUnsafe>` does not claim `SafeWrite`, `MmioBank::at` verifies
-            // alignment and bounds of `offset`, and the constructor's `# Safety` contract
-            // guarantees that writes issued through this handle uphold SMMU hardware/DMA
-            // invariants and will not cause undefined behavior.
+            // alignment and bounds of `offset` against `self.size`, and the constructor's
+            // `# Safety` contract guarantees that writes issued through this handle uphold SMMU
+            // hardware/DMA invariants and will not cause undefined behavior.
             unsafe {
                 let ptr = MmioPtr::<u32, RwUnsafe>::new(core::ptr::with_exposed_provenance_mut::<
                     u32,
@@ -419,7 +435,7 @@ impl SmmuMmio {
             // SAFETY: By `SmmuMmio`'s type invariant and the assertion above, `self.base` is a
             // non-null, aligned pointer to a mapped SMMU MMIO region of `self.size` bytes, `Ro`
             // carries no `SafeWrite` claim, and `MmioBank::at` verifies alignment and bounds of
-            // `offset`.
+            // `offset` against `self.size`.
             unsafe {
                 let ptr =
                     MmioPtr::<u64, Ro>::new(core::ptr::with_exposed_provenance::<u64>(self.base));
@@ -445,9 +461,9 @@ impl SmmuMmio {
             // `SmmuMmio::{new, with_size, from_mut_ptr}`) and the assertion above, `self.base` is
             // a non-null, aligned pointer to a mapped SMMU MMIO region of `self.size` bytes,
             // `MmioPtr::<u64, RwUnsafe>` does not claim `SafeWrite`, `MmioBank::at` verifies
-            // alignment and bounds of `offset`, and the constructor's `# Safety` contract
-            // guarantees that writes issued through this handle uphold SMMU hardware/DMA
-            // invariants and will not cause undefined behavior.
+            // alignment and bounds of `offset` against `self.size`, and the constructor's
+            // `# Safety` contract guarantees that writes issued through this handle uphold SMMU
+            // hardware/DMA invariants and will not cause undefined behavior.
             unsafe {
                 let ptr = MmioPtr::<u64, RwUnsafe>::new(core::ptr::with_exposed_provenance_mut::<
                     u64,
