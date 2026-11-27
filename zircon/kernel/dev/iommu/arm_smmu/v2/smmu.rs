@@ -1454,6 +1454,22 @@ impl SmmuV2 {
             }
         }
 
+        // Every context bank we set up is an AArch64 one with 4KB pages (`CBA2R.VA64`, and the
+        // tables `vmsav8_64` builds). An SMMUv2 need not implement that format: one which has
+        // only the AArch32 formats would ignore `VA64`, and nothing after that would be what
+        // we think it is. Refuse it here, before anything has been written to it. (In
+        // disabled mode we set up no bank, and do not care.)
+        if op_mode != ArmSmmuMode::Disabled && idr2.ptfsv8_4kb() == 0 {
+            dprintf!(
+                INFO,
+                "ERROR - {} does not support the AArch64 translation format with 4KB pages \
+                 (IDR2 {:#010x})\n",
+                self.name(),
+                idr2.reg_value()
+            );
+            return Err(Status::NOT_SUPPORTED);
+        }
+
         // This code currently depends on stream-matching support and does not support
         // the older stream indexing mode.
         if idr0.sms() == 0 {
@@ -1537,8 +1553,8 @@ impl SmmuV2 {
         // has only been read (IDR0, IDR1, IDR2, IDR7, CR0 and CR2): nothing has been written, no
         // interrupt is configured, and there is no lockdown or TLB invalidation, so the SMMU
         // stays exactly as the bootloader left it, as it does for every other configuration
-        // rejected above (unsupported version, no stream matching, and so on). In particular,
-        // stream mappings set up by the bootloader are left in place, not locked down.
+        // rejected above (no AArch64 4KB translation format, no stream matching, and so on). In
+        // particular, stream mappings set up by the bootloader are left in place, not locked down.
         if (config.irq_cnt as usize) > config.irqs.len() || config.global_irq_cnt > config.irq_cnt {
             dprintf!(
                 INFO,
