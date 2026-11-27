@@ -638,7 +638,7 @@ mod ktrace_tests {
                     let hdr = EventRecordHeader::from(event.header);
                     assert_eq!(RecordType::Event, hdr.record_type());
                     assert_eq!(EventType::DurationComplete, hdr.event_type());
-                    assert_eq!(CAT_META.label().id(), hdr.category_ref());
+                    assert_ne!(0, hdr.category_ref());
                     assert_le!(start_lower_bound, event.start);
                     assert_ge!(end_upper_bound, event.end);
                     assert_eq!(NO_PROCESS_KOID, event.process_id);

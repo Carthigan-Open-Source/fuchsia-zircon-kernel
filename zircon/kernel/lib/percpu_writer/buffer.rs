@@ -23,9 +23,9 @@ use zx_status::Status;
 use super::KernelAspaceAllocator;
 use super::buffer_types::{DroppedRecordDurationEvent, DroppedRecordStats};
 use crate::arch_rs::{InterruptDisableGuard, ints_disabled};
-use crate::ktrace_rs::CAT_META;
 use crate::platform_rs::timer::timer_current_boot_ticks;
 
+static DROP_STATS_CATEGORY_REF: &InternedString = intern_string!("kernel:meta");
 static DROP_STATS_REF: &InternedString = intern_string!("drop_stats");
 static NUM_RECORDS_REF: &InternedString = intern_string!("num_records");
 static NUM_BYTES_REF: &InternedString = intern_string!("num_bytes");
@@ -49,7 +49,7 @@ fn write_and_reset_drop_stats(
         .set_event_type(EventType::DurationComplete)
         .set_arg_count(2)
         .set_thread_ref(0)
-        .set_category_ref(CAT_META.label().id())
+        .set_category_ref(DROP_STATS_CATEGORY_REF.id())
         .set_name_ref(DROP_STATS_REF.id());
 
     let mut num_dropped_arg =
@@ -156,6 +156,9 @@ impl fmt::Debug for Buffer {
 //    exclusivity (no concurrent or reentrant `read` or `drain` calls on `self`), never touch
 //    `self.drop_stats`, and synchronize with the producer through `SpscBuffer`'s atomic read/write
 //    cursors.
+// 3. Safe `&self` inspectors (`size`, `available_bytes`, `thread_koid`, `Debug::fmt`), which never
+//    access `self.drop_stats` or ring storage and read only immutable metadata or `SpscBuffer`'s
+//    `AtomicU64` cursors (`Ordering::Relaxed`).
 unsafe impl Sync for Buffer {}
 
 impl Buffer {
@@ -169,6 +172,13 @@ impl Buffer {
     #[inline]
     pub fn size(&self) -> u32 {
         self.buffer.size()
+    }
+
+    /// Returns an advisory snapshot of the number of committed unread bytes currently in the
+    /// buffer.
+    #[inline]
+    pub fn available_bytes(&self) -> u32 {
+        self.buffer.available_bytes()
     }
 
     /// Returns the inline thread KOID associated with this buffer's dropped-record events.
@@ -473,8 +483,9 @@ mod tests {
     use zx_status::Status;
 
     use super::{
-        Buffer, CAT_META, DROP_STATS_REF, DroppedRecordDurationEvent, KernelAspaceAllocator,
-        NUM_BYTES_REF, NUM_RECORDS_REF, Reservation, timer_current_boot_ticks,
+        Buffer, DROP_STATS_CATEGORY_REF, DROP_STATS_REF, DroppedRecordDurationEvent,
+        KernelAspaceAllocator, NUM_BYTES_REF, NUM_RECORDS_REF, Reservation,
+        timer_current_boot_ticks,
     };
     use crate::arch_rs::InterruptDisableGuard;
 
@@ -542,7 +553,9 @@ mod tests {
     fn test_drop_stats() {
         let mut buffer = unwrap_ok!(Buffer::new(128, 0xBB));
         assert_eq!(buffer.thread_koid(), 0xBB);
+        assert_eq!(buffer.available_bytes(), 0);
         assert_ok!(fill_buffer(&mut buffer));
+        assert_eq!(buffer.available_bytes(), 128);
 
         const STRING_RECORD_SIZE: usize = 16;
         let drop_start_time = timer_current_boot_ticks().0;
@@ -582,7 +595,8 @@ mod tests {
         assert_eq!(unwrap_some!(hdr.try_event_type().ok()), EventType::DurationComplete);
         assert_eq!(hdr.arg_count(), 2);
         assert_eq!(hdr.thread_ref(), 0);
-        assert_eq!(hdr.category_ref(), CAT_META.label().id());
+        assert_true!(DROP_STATS_CATEGORY_REF.as_c_str() == c"kernel:meta");
+        assert_eq!(hdr.category_ref(), DROP_STATS_CATEGORY_REF.id());
         assert_eq!(hdr.name_ref(), DROP_STATS_REF.id());
 
         expect_ge!(record.start, drop_start_time);
@@ -745,7 +759,8 @@ mod tests {
         assert_eq!(unwrap_some!(hdr.try_event_type().ok()), EventType::DurationComplete);
         assert_eq!(hdr.arg_count(), 2);
         assert_eq!(hdr.thread_ref(), 0);
-        assert_eq!(hdr.category_ref(), CAT_META.label().id());
+        assert_true!(DROP_STATS_CATEGORY_REF.as_c_str() == c"kernel:meta");
+        assert_eq!(hdr.category_ref(), DROP_STATS_CATEGORY_REF.id());
         assert_eq!(hdr.name_ref(), DROP_STATS_REF.id());
         expect_ge!(record.start, drop_start_time);
         expect_le!(record.end, drop_end_time);

@@ -1,8 +1,8 @@
 # percpu_writer
 
-A library wrapping //zircon/kernel/lib/spsc_buffer with:
+A kernel ring-buffer wrapper around `//zircon/kernel/lib/spsc_buffer` providing:
 
-- Managing one buffer per cpu
-- FXT serialization directly into the buffer
-- Dropped record tracking (Emitting an FXT duration event detailing when records were dropped and
-  how much data was lost).
+- Pinned kernel-aspace backing storage (`KernelAspaceAllocator`)
+- IRQ-disabled `Reservation` helpers for in-place FXT serialization
+- Dropped-record tracking (emitting an FXT `drop_stats` duration event detailing
+  when records were dropped and how much data was lost)
