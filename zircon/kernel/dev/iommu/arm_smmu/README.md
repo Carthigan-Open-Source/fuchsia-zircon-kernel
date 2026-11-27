@@ -765,6 +765,61 @@ follow the explicit pinning and unpinning rules at all times, and consistently
 enforce these rules (even if they don't need to be enforced to ensure security)
 is seen as an important part of helping them to do so.
 
+### A BTI whose last handle is closed
+
+When the last handle to a BTI is closed, the BTI ends at once if it has no
+active PMTs, unless it is a passthru BTI with a quarantine (below).  Otherwise
+it becomes **orphaned**: it stays as it is, in the SMMU's list and holding its
+stream match register groups and context bank, until its last active PMT has
+gone, and then ends (again except for a quarantined passthru BTI).
+
+A **leaked** pin (a PMT whose last handle is closed without `zx_pmt_unpin`) puts
+its BTI into the fault state, and what happens to the memory depends on the mode:
+
+- **Enforced**: the pin's mappings are removed, and its pages given back.  The
+  BTI's other pins stay mapped and usable (with `SCTLR.HUPCF = 1` set so a
+  subsequent fault on the unmapped region does not block valid DMA on hardware
+  implementing hit-under-fault; note that IHI 0062D.c section 3.7.1 permits an
+  implementation to ignore `HUPCF` and treat it as `0`, in which case a second
+  fault while `FSR` is nonzero can still terminate other transactions until
+  `zx_bti_release_quarantine` clears `FSR`); it refuses new pins until its
+  holder calls `zx_bti_release_quarantine`.  If instead the BTI's last handle
+  is closed, nothing is lost: the BTI ends when its remaining PMTs have gone, and
+  a new BTI for the same streams starts with nothing mapped.
+- **Passthru**: there is nothing to remove; access is all of memory or none.  The
+  BTI's context bank is made to fault everything, and the pin's pages are given
+  back to the system straight away, since the device can no longer reach them.
+  `zx_bti_release_quarantine` is the holder saying that its device has stopped,
+  and returns the BTI to bypass.
+
+**A passthru BTI which is orphaned with a quarantine is never ended.**  Its
+streams go on faulting, and `zx_bti_create` for any of them fails with
+`ZX_ERR_ALREADY_EXISTS`, until the system is restarted.  With the last handle
+gone, nobody is left who can say that the device has stopped, and a new BTI in
+passthru mode would mean bypass, immediately, for a device which may still be
+writing to pages that have been freed and reused.  No memory is lost; the device
+is, along with one context bank and its stream match register groups.
+
+That is acceptable because of who holds BTIs above the kernel.  A BTI is created
+and kept by the bus driver, not by the driver of the device: the platform bus
+creates each BTI once, caches it, and hands out duplicates.  A device driver
+which crashes closes only its duplicate.  Its pins are leaked and the BTI faults,
+but the BTI is not orphaned; if the driver is configured with
+`host_restart_on_crash`, the restarted driver is handed the same BTI, stops its
+device, and calls `zx_bti_release_quarantine` before pinning anything (the
+existing convention for a driver at start-up, under any IOMMU).  For any
+non-colocated driver host whose root driver does not set `host_restart_on_crash`
+(including the platform bus, which inherits that default), driver manager reboots
+the system on a host crash.  The last handle only goes if the platform bus's
+process exits or is deliberately stopped.
+
+**Anything else which hands out BTIs for devices behind an SMMU must keep a
+handle in the same way.**  A provider which creates a BTI on request and gives
+it away turns every crash of a device's driver, in passthru mode, into the loss
+of that device until restart.  (It would also find that a second request for the
+same device fails with `ZX_ERR_ALREADY_EXISTS` while the first BTI exists: an
+SMMU refuses a second BTI on a stream.)
+
 ### Locking
 
 The kernel SMMU driver needs to execute operations starting from two primary
@@ -1048,6 +1103,26 @@ only if that was the way they were configured during boot.  Any attempt to
 create or configure a BTI with a SID which is currently part of an Adopted BTI
 will be rejected.  Adopted BTIs cannot be managed by user-mode code, they simply
 maintain the configuration they were given by the early stages of system boot.
+
+In so many words: a handoff stream keeps the routing the bootloader gave it for
+as long as the system runs.  That holds whatever mode the SMMU is operating in.
+An SMMU in enforced mode enforces nothing on a handoff stream; a device on one
+which was left in bypass can reach all of memory.  Listing a stream as handed
+off is vouching for its device for good.
+
+There are limits to this:
+
++ A handoff stream which the bootloader left translating through stage 1 tables
+  of its own is not supported.  A stage 1 context bank can be adopted with its
+  MMU off (bypass), or with its MMU on and both TTBRs disabled (fault).  If the
+  driver finds a translation table enabled in a stage 1 context bank it is
+  adopting, it panics during initialization.  A stage 2 context bank is adopted
+  as it is, translating, with only a warning.
++ Around a power cycle a handoff stream faults like every other, from
+  `prepare_power_off` until `reinit_after_power_on` has put its registers back
+  (see [Power](#power)).
++ An SMMU which is off at boot, or that arrived with `CLIENTPD == 1`, has no
+  handoff streams: any listed for it are ignored with a warning.
 
 ### The register shadow
 

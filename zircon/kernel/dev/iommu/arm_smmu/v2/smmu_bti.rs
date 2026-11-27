@@ -643,13 +643,21 @@ impl SmmuV2Bti {
                 // been pinned has been transferred to our PMT and will be unpinned
                 // automatically as the PMT drops.
                 //
-                // Note that this assumption is predicated on the notion that the Dispatcher
-                // level is holding locks which prevent us from:
+                // Why comparing against the mode we observed is enough, which is to say why the
+                // mode cannot have left and come back in a way that matters:
                 //
-                // 1) Faulting at an IRQ level and having the driver-level BTI enter the fault
-                //    state, then
-                // 2) Recovering from the fault with a syscall call to `release_quarantine` while
-                //    we were creating the PMT object.
+                // 1) Shut down: not during a pin. The dispatcher holds its own lock across the
+                //    whole of a pin and across `on_dispatcher_zero_handles`, and a BTI is only
+                //    shut down after that.
+                // 2) A fault can arrive at any moment (it needs only `lock`), and that is what
+                //    this check is for.
+                // 3) Leaving the fault state takes `release_quarantine`, which (even without
+                //    the dispatcher's lock) takes `pmt_lock` first. We have held
+                //    `pmt_lock` since before the mapping was made. So a fault followed by a
+                //    release can only have run to completion before we took it, with nothing
+                //    of this request in the address space or the PMT list yet, and from there
+                //    on this is a pin made after the release, which is allowed. A fault since
+                //    then is still a fault now.
                 if *guard.mode() != observed_mode {
                     true
                 } else {
@@ -847,6 +855,19 @@ impl SmmuV2Bti {
         // stopped all DMA before pinning any new memory. Failure to do so risks the
         // driver either leaking or corrupting its newly pinned memory because of its
         // out of control DMA.
+        //
+        // So in passthru mode a BTI which is orphaned with a quarantine is never ended: it
+        // keeps its streams faulting, and a BTI cannot be created for them again, until the
+        // system is restarted. That is by design, and it costs less than it sounds, because of
+        // who holds BTIs above the kernel. A BTI is created and kept by the bus driver (the
+        // platform bus caches one per device and hands out duplicates), not by the driver of
+        // the device. A device driver which crashes closes its duplicate and leaks its pins:
+        // the BTI faults, but is not orphaned; if the driver sets `host_restart_on_crash`, the
+        // restarted driver is handed the same BTI, stops its device and releases the quarantine.
+        // Driver manager reboots the system on a crash of any non-colocated driver host whose
+        // root driver does not set `host_restart_on_crash` (the default platform-bus inherits).
+        // Anything else which hands out BTIs for devices behind an SMMU has to keep a handle in
+        // the same way.
         let (was_orphaned, quarantined_page_count, quarantined_pmt_count) = {
             ksync::lock!(let mut pmt_guard = self.lock_pmt_lock());
             ksync::lock!(let guard = self.lock_lock());

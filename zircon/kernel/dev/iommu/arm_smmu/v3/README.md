@@ -49,6 +49,11 @@ they can be compared, and merged later. Making them generic would have meant sta
 the `ksync::guarded`, `fbl::ref_counted`, and `pin_data` macros in a driver that had only just been
 ported.
 
+What a leaked pin and an orphaned BTI mean in each mode is the same here, and is described in
+`../README.md`, "A BTI whose last handle is closed". In particular a passthru BTI which is orphaned
+with a quarantine keeps its streams faulting until the system is restarted, by design, and whoever
+hands out BTIs for devices behind an SMMU must keep a handle to each.
+
 ### D2. BTI ID encoding
 
 `bti_id = (mask << 32) | stream_id`, the 32-bit analog of SMMUv2's `(mask << 16) | id`. A BTI owns

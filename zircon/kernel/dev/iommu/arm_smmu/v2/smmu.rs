@@ -1404,6 +1404,10 @@ impl SmmuV2 {
 
         // If "Enforced" has been selected, but this SMMU instance does not support
         // translation, we will need to downgrade to Bypass mode.
+        //
+        // (Giving less isolation than was asked for, with a warning, rather than refusing the
+        // instance. No hardware which takes this path has been tried yet: every SMMUv2 this
+        // driver has run on has stage 1. Worth deciding again when one turns up.)
         if op_mode == ArmSmmuMode::Enforced && idr0.s1ts() == 0 {
             dprintf!(
                 INFO,
@@ -1688,6 +1692,17 @@ impl SmmuV2 {
         // Go over the list of "handoff stream IDs" passed to us and adopt all of the
         // associated stream match register groups and context banks so that they are
         // not automatically locked down, or claimed by user-mode.
+        //
+        // The intent, stated once: **a handoff stream keeps the routing the bootloader gave
+        // it for as long as the system runs.** Whatever that routing is (bypass, or fault; a
+        // stream left translating through stage-1 tables of the bootloader's is not supported,
+        // and `ContextBank::adopt_register_state` asserts that there is none in a stage 1
+        // context bank, warning if stage 2 translation is enabled), in whatever mode this
+        // SMMU operates (an "enforced" SMMU enforces nothing on a handoff stream), and with no
+        // way for user mode to change it: no BTI can be created for a stream ID an adopted
+        // group matches. Whoever lists a stream as handed off is vouching for its device for
+        // good. (Around a power cycle it faults like every other stream, and is then put back:
+        // `prepare_power_off`, `reinit_after_power_on`.)
         //
         // When `CLIENTPD == 1` on entry (`was_disabled_at_entry`), client transactions were
         // bypassing the SMMU globally and `SMMU_SMRn.VALID` resets to an architecturally UNKNOWN
@@ -3352,6 +3367,9 @@ impl SmmuV2 {
 
     /// Adopts an already-enabled Stream Match Register Group and its associated Context Bank
     /// (if in translation mode) during early-init handoff.
+    ///
+    /// Adopting means leaving alone: the group and its bank keep what the bootloader wrote, for
+    /// as long as the system runs (see the handoff loop in `init` for the intent).
     ///
     /// When adopting SMRG state, if the SMRG configuration references a context bank, one of two
     /// things may end up happening:
