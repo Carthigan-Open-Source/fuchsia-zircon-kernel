@@ -2,30 +2,44 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library_headers(
+    name = "headers",
+    hdrs = ["include/lib/cksum.h"],
+    deps = [
+        # <lib/cksum.h> uses <zircon/compiler.h>. On Fuchsia in Bazel,
+        # <zircon/compiler.h> is provided by the sysroot, whereas depending on
+        # //zircon/system/public shadows sysroot's <zircon/syscalls.h> in
+        # downstream consumers (https://fxbug.dev/457448700).
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+    ],
 )
 
-cc_library(
+# TODO(https://fxbug.dev/456186319): The kernel build is not yet supported in
+# Bazel, so the kernel-only `//zircon/kernel/lib/libc` dependency is emitted in
+# GN via raw_attribute.
+# @bazel2gn:raw_attribute:if (is_kernel) { deps = [ "//zircon/kernel/lib/libc" ] }
+fx_cc_library(
     name = "cksum",
     srcs = [
         "crc32.c",
         "crc32.h",
         "zutil.h",
     ],
-    hdrs = [
-        "include/lib/cksum.h",
+    visibility = [
+        "//src/connectivity:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//src/firmware:__subpackages__",
+        "//src/lib/chunked-compression:__pkg__",
+        "//src/lib/zbitl:__pkg__",
+        "//src/storage:__subpackages__",
+        "//vendor/google:__subpackages__",
+        "//zircon/system:__subpackages__",
+        "//zircon/tools/zbi:__pkg__",
     ],
-    includes = [
-        "include",
-    ],
-    deps = select({
-        "@platforms//os:fuchsia": [],
-        "//conditions:default": [
-            "//zircon/system/public",
-        ],
-    }),
+    deps = [":headers"],
 )
