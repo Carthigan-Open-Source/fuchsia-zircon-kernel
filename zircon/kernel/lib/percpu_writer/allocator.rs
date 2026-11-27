@@ -6,7 +6,6 @@
 
 //! Kernel address space allocator and per-CPU ring buffer for trace writing.
 
-mod allocator_ffi;
 mod buffer;
 mod buffer_types;
 
@@ -30,25 +29,6 @@ use crate::vm::vm_object_paged::VmObjectPaged;
 /// kernel root VMAR.
 #[derive(Clone, Copy, Default)]
 struct KernelAspaceAllocator;
-
-impl KernelAspaceAllocator {
-    /// Unmaps and unpins a non-zero region previously allocated in the kernel root VMAR by
-    /// [`Self`].
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that `ptr` is the base address of a live, non-zero-sized mapping in
-    /// the kernel root VMAR created by [`Self::allocate`] or [`Self::allocate_zeroed`] that has not
-    /// yet been freed, and that no references or accesses to that mapping remain or occur
-    /// concurrently or afterwards.
-    unsafe fn free_region(ptr: NonNull<u8>) {
-        let kaspace = VmAspace::kernel_aspace();
-        // SAFETY: By `# Safety`, `ptr` lies in a live mapping of the kernel root VMAR whose entire
-        // VMO range was pinned by `allocate_zeroed` (a pin owned by this allocation) and nothing
-        // accesses that mapping any more, satisfying `VmAspace::free_region`.
-        let _ = unsafe { kaspace.free_region(ptr.addr().get()) };
-    }
-}
 
 // SAFETY: Zero-sized allocations return an aligned dangling zero-length slice
 // (`without_provenance_mut(layout.align())`) and `deallocate` is a no-op for them; non-zero
@@ -117,11 +97,13 @@ unsafe impl Allocator for KernelAspaceAllocator {
         if layout.size() == 0 {
             return;
         }
+        let kaspace = VmAspace::kernel_aspace();
         // SAFETY: `layout.size() > 0`, and by `Allocator::deallocate`'s `# Safety` contract `ptr`
-        // denotes a currently allocated block returned by `Self::allocate` or
-        // `Self::allocate_zeroed` with matching `layout` and no remaining accesses, discharging
-        // `Self::free_region`.
-        unsafe { Self::free_region(ptr) };
+        // denotes a currently allocated mapping in the kernel root VMAR returned by
+        // `Self::allocate` or `Self::allocate_zeroed` whose entire VMO range was pinned by
+        // `allocate_zeroed` (a pin owned by this allocation) with no remaining accesses,
+        // satisfying `VmAspace::free_region`.
+        let _ = unsafe { kaspace.free_region(ptr.addr().get()) };
     }
 
     unsafe fn grow(

@@ -147,9 +147,6 @@ struct ThreadLayout {
   static constexpr size_t kLockStateOffset = offsetof(Thread, lock_state_);
 #endif
   static constexpr size_t kAspaceOffset = offsetof(Thread, aspace_);
-#ifdef UNITTESTS_ENABLED
-  static constexpr size_t kRustKtraceOverrideOffset = offsetof(Thread, rust_ktrace_override_);
-#endif
   static constexpr size_t kExtraPolicyExceptionCodeOffset =
       offsetof(Thread, extra_policy_exception_code_);
   static constexpr size_t kExtraPolicyExceptionDataOffset =

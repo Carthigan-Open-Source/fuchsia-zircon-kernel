@@ -1672,11 +1672,6 @@ pub struct Thread {
     /// See the comments near active_aspace() for more details.
     aspace: AtomicPtr<VmAspace>,
 
-    // Guard: the owning thread (set and cleared around a ktrace test). Atomic because interrupt
-    // handlers on the owning thread's CPU read it while the thread may be updating it.
-    #[cfg(ktest)]
-    rust_ktrace_override: AtomicPtr<c_void>,
-
     /// Saved by SignalPolicyException() to store the type of policy error, and
     /// passed to exception dispatch in ProcessPendingSignals().
     extra_policy_exception_code: KCell<u32, ThreadLockClass>,
@@ -1864,10 +1859,6 @@ static_assert!(
         == align_of::<layout::ThreadLockStateStorage>()
 );
 static_assert!(offset_of!(Thread, aspace) == layout::ThreadLayout_kAspaceOffset);
-#[cfg(ktest)]
-static_assert!(
-    offset_of!(Thread, rust_ktrace_override) == layout::ThreadLayout_kRustKtraceOverrideOffset
-);
 static_assert!(
     offset_of!(Thread, extra_policy_exception_code)
         == layout::ThreadLayout_kExtraPolicyExceptionCodeOffset
@@ -2211,8 +2202,6 @@ impl Thread {
                 )
             },
             aspace: AtomicPtr::new(ptr::null_mut()),
-            #[cfg(ktest)]
-            rust_ktrace_override: AtomicPtr::new(ptr::null_mut()),
             extra_policy_exception_code: KCell::new(0),
             extra_policy_exception_data: KCell::new(0),
             can_own_wait_queues: KCell::new(true),
@@ -9789,54 +9778,6 @@ pub unsafe fn current_set_restricted_state(raw_rs: *mut RestrictedState) {
     }
 }
 
-/// Returns the current thread's ktrace test override (`Thread::rust_ktrace_override()`), or null
-/// if there is none.
-///
-/// # Safety
-///
-/// The calling CPU must have a valid current [`Thread`] (`current_get()` is not guaranteed to be
-/// null before one is installed).
-#[cfg(ktest)]
-#[inline(always)]
-pub unsafe fn current_rust_ktrace_override() -> *mut c_void {
-    // Uses `cpp_thread_current_get` and `AtomicPtr::from_ptr` instead of `current_get()` and
-    // `(*ptr).load()` so that builds with debug assertions emit no alignment check at each
-    // tracepoint that inlines this read.
-    //
-    // SAFETY: `cpp_thread_current_get` only requires the per-CPU state it reads (for example,
-    // x86 `%gs.base`) to be set up, which a valid current `Thread` implies. The caller guarantees
-    // that it returns the live current `Thread` (so `current_get`'s alignment assertion is not
-    // needed), and `&raw const` projects the `rust_ktrace_override` field place without forming
-    // a reference to the whole `Thread`.
-    let ktrace_override = unsafe { &raw const (*cpp_thread_current_get()).rust_ktrace_override };
-    // SAFETY: `ktrace_override` is the live current `Thread`'s field (see above), which is a
-    // properly aligned `AtomicPtr<c_void>`, and `AtomicPtr<c_void>` has the layout of
-    // `*mut c_void`. Every access to this field (Rust `AtomicPtr`, C++ `RelaxedAtomic<void*>`) is
-    // a pointer-sized atomic.
-    unsafe { AtomicPtr::from_ptr(ktrace_override.cast_mut().cast::<*mut c_void>()) }
-        .load(Ordering::Relaxed)
-}
-
-/// Sets the current thread's ktrace test override.
-///
-/// # Safety
-///
-/// - The calling CPU must have a valid current [`Thread`].
-/// - `ktrace_ptr` must be null or point to a live `KTrace` instance that stays live until it is
-///   replaced or cleared on the current thread: `KTrace` dereferences the installed pointer
-///   whenever thread-local overrides are active.
-#[cfg(ktest)]
-#[inline]
-pub unsafe fn current_set_rust_ktrace_override(ktrace_ptr: *mut c_void) {
-    // SAFETY: The caller guarantees that `current_get()` is the live current `Thread`, and
-    // `&raw const` projects the `rust_ktrace_override` field place without forming a reference
-    // to the whole `Thread`.
-    let ktrace_override = unsafe { &raw const (*current_get()).rust_ktrace_override };
-    // SAFETY: `ktrace_override` is the live current `Thread`'s field (see above), and the caller
-    // guarantees the lifetime of `ktrace_ptr`.
-    unsafe { (*ktrace_override).store(ktrace_ptr, Ordering::Relaxed) };
-}
-
 /// Returns `true` if the current thread has been signaled.
 #[inline(always)]
 pub fn current_is_signaled() -> bool {
@@ -10330,17 +10271,6 @@ pub unsafe extern "C" fn rust_thread_set_migrate_fn_locked(
             .set_migrate_fn_locked(cb, &mut list_token);
         drop(old);
     }
-}
-
-/// Forwards C++ `ktrace_report_live_threads`.
-///
-/// # Safety
-///
-/// [`init_early`] must have completed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_ktrace_report_live_threads() {
-    // SAFETY: Forwarded from C++ `ktrace_report_live_threads` caller.
-    unsafe { ktrace_report_live_threads() };
 }
 
 /// The default trampoline used when running the Thread. This can be

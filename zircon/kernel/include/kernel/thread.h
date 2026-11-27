@@ -10,7 +10,6 @@
 
 #include <lib/backtrace.h>
 #include <lib/concurrent/capability_token.h>
-#include <lib/fxt/thread_ref.h>
 #include <lib/kconcurrent/chainlock.h>
 #include <lib/relaxed_atomic.h>
 #include <lib/zircon-internal/thread_annotations.h>
@@ -446,9 +445,6 @@ struct Thread : public ChainLockable {
   // independent koid for kernel threads.
   zx_koid_t tid() const { return tid_.load(ktl::memory_order_relaxed); }
 
-  // Return the pid/tid of the thread as a tracing thread reference.
-  fxt::ThreadRef<fxt::RefType::kInline> fxt_ref() const { return {pid(), tid()}; }
-
   // Called to mark a thread as schedulable.
   void Resume() TA_EXCL(chainlock_transaction_token) { rust_thread_resume(this); }
   void Forget() TA_EXCL(chainlock_transaction_token) { rust_thread_forget(this); }
@@ -584,9 +580,6 @@ struct Thread : public ChainLockable {
   PreemptionState& preemption_state() { return preemption_state_; }
 
   SchedulerState& scheduler_state() TA_REQ(get_lock()) { return scheduler_state_; }
-#ifdef UNITTESTS_ENABLED
-  void* rust_ktrace_override() const { return rust_ktrace_override_; }
-#endif
 
   WaitQueueCollection::ThreadState& wait_queue_state() TA_REQ(get_lock()) {
     return wait_queue_state_;
@@ -707,11 +700,6 @@ struct Thread : public ChainLockable {
   // This can be null if this is a kernel thread.
   // See the "Rules for the aspace_ member" comment above for more details.
   RelaxedAtomic<VmAspace*> aspace_{nullptr};
-
-#ifdef UNITTESTS_ENABLED
-  // Accessed with relaxed atomics from Rust (Thread::rust_ktrace_override).
-  RelaxedAtomic<void*> rust_ktrace_override_{nullptr};
-#endif
 
   // Saved by SignalPolicyException() to store the type of policy error, and
   // passed to exception disptach in ProcessPendingSignals().

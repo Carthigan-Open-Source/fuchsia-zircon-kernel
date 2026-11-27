@@ -451,11 +451,10 @@ impl Buffer {
 
 /// Unit tests for `percpu_writer::Buffer`.
 #[cfg(ktest)]
-#[unittest::suite(name = "percpu_writer_rust")]
+#[unittest::suite(name = "percpu_writer")]
 mod tests {
     use core::alloc::Layout;
     use core::mem::size_of;
-    use core::ptr;
 
     use fxt_layout::{
         ArgumentHeader, ArgumentType, EventRecordHeader, EventType, LargeRecordHeader, MAGIC_VALUE,
@@ -463,16 +462,11 @@ mod tests {
     };
     use kalloc::{AllocError, Allocator};
     use unittest::{
-        assert_eq, assert_err, assert_null, assert_ok, assert_true, expect_ge, expect_le,
-        unwrap_ok, unwrap_some,
+        assert_eq, assert_err, assert_ok, assert_true, expect_ge, expect_le, unwrap_ok, unwrap_some,
     };
     use zerocopy::FromBytes;
     use zx_status::Status;
 
-    use super::super::allocator_ffi::{
-        rust_percpu_writer_kernel_aspace_allocator_allocate,
-        rust_percpu_writer_kernel_aspace_allocator_free,
-    };
     use super::{
         Buffer, CAT_META, DROP_STATS_REF, DroppedRecordDurationEvent, KernelAspaceAllocator,
         NUM_BYTES_REF, NUM_RECORDS_REF, Reservation, timer_current_boot_ticks,
@@ -820,10 +814,6 @@ mod tests {
 
         use kalloc::{AllocError, Allocator};
 
-        use super::super::super::allocator_ffi::{
-            rust_percpu_writer_kernel_aspace_allocator_allocate,
-            rust_percpu_writer_kernel_aspace_allocator_free,
-        };
         use super::super::KernelAspaceAllocator;
 
         /// Owning RAII guard for a `KernelAspaceAllocator` allocation.
@@ -871,45 +861,9 @@ mod tests {
                 }
             }
         }
-
-        /// Owning RAII guard for a non-null C FFI `KernelAspaceAllocator` allocation.
-        pub(super) struct FfiFreeOnDrop {
-            // Safety invariant: `ptr` is a live, uniquely owned, zero-initialized `len`-byte
-            // mapping returned by `rust_percpu_writer_kernel_aspace_allocator_allocate(len)` that
-            // has not yet been freed.
-            ptr: NonNull<u8>,
-            len: usize,
-        }
-
-        impl FfiFreeOnDrop {
-            pub(super) fn allocate(len: u32) -> Option<Self> {
-                let ptr = NonNull::new(rust_percpu_writer_kernel_aspace_allocator_allocate(len))?;
-                Some(Self { ptr, len: len as usize })
-            }
-
-            pub(super) fn base(&self) -> NonNull<u8> {
-                self.ptr
-            }
-
-            pub(super) fn as_slice_mut(&mut self) -> &mut [u8] {
-                // SAFETY: By `FfiFreeOnDrop`'s safety invariant and `&mut self`, `self.ptr` points
-                // to a live, uniquely owned, zero-initialized `self.len`-byte mapping.
-                unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
-            }
-        }
-
-        impl Drop for FfiFreeOnDrop {
-            fn drop(&mut self) {
-                // SAFETY: By `FfiFreeOnDrop`'s safety invariant, `self.ptr` was returned by the
-                // C FFI allocator shim and `&mut self` in `Drop` guarantees no remaining accesses.
-                unsafe {
-                    rust_percpu_writer_kernel_aspace_allocator_free(self.ptr.as_ptr());
-                }
-            }
-        }
     }
 
-    use owned_alloc::{DeallocateOnDrop, FfiFreeOnDrop};
+    use owned_alloc::DeallocateOnDrop;
 
     /// Verifies `KernelAspaceAllocator`'s `kalloc::Allocator` contract across layout cases.
     #[test]
@@ -972,27 +926,5 @@ mod tests {
         for (i, &byte) in alloc.as_slice().iter().enumerate() {
             assert_eq!(byte, (i as u8) ^ 0x5A);
         }
-    }
-
-    /// Verifies C FFI allocator shims for zero-size, null-free, and non-zero allocations.
-    #[test]
-    fn test_kernel_aspace_allocator_ffi() {
-        assert_null!(rust_percpu_writer_kernel_aspace_allocator_allocate(0));
-        // SAFETY: Passing null is explicitly permitted as a no-op by
-        // `rust_percpu_writer_kernel_aspace_allocator_free`'s `# Safety` contract.
-        unsafe {
-            rust_percpu_writer_kernel_aspace_allocator_free(ptr::null_mut());
-        }
-
-        const FFI_ALLOC_LEN: usize = 64;
-        let mut alloc = unwrap_some!(FfiFreeOnDrop::allocate(FFI_ALLOC_LEN as u32));
-        assert_eq!(alloc.base().as_ptr().addr() % page::SIZE, 0);
-
-        let bytes = alloc.as_slice_mut();
-        assert_true!(bytes.iter().all(|&b| b == 0));
-        bytes[0] = 0xA5;
-        bytes[FFI_ALLOC_LEN - 1] = 0x5A;
-        assert_eq!(bytes[0], 0xA5);
-        assert_eq!(bytes[FFI_ALLOC_LEN - 1], 0x5A);
     }
 }

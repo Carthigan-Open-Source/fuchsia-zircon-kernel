@@ -156,17 +156,13 @@ template("kernel_switchset") {
         "//zircon/system/ulib/uart:headers.config",
         "//zircon/system/ulib/hwreg:headers.config",
 
-        # <lib/ktrace.h> has #include <lib/zircon-internal/ktrace.h>.
+        # <kernel/thread.h> has #include
+        # <lib/zircon-internal/thread_annotations.h>.
         "//zircon/system/ulib/zircon-internal:headers.config",
 
-        # <lib/ktrace.h> has #include <lib/spsc_buffer/spsc_buffer.h>.
-        "//zircon/kernel/lib/spsc_buffer:headers.config",
-
-        # <lib/ktrace.h> has #include <lib/fxt/*.h>.
+        # <kernel/spin_tracing_storage.h> has #include
+        # <lib/fxt/interned_string.h>.
         "//src/performance/lib/fxt:headers.config",
-
-        # <lib/ktrace.h> has #include <lib/percpu_writer/percpu_buffer.h>.
-        "//zircon/kernel/lib/percpu_writer:headers.config",
 
         # <lib/fxt/section_symbols.h> has #include
         # <lib/special-sections/special-sections.h>.

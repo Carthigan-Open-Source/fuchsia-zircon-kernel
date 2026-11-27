@@ -39,13 +39,6 @@ pub fn generate_range(count: usize) -> zx_koid_t {
 pub extern "C" fn rust_koid_generate() -> zx_koid_t {
     generate()
 }
-
-/// FFI entry point for C++ `KernelObjectId::GenerateRange()`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_koid_generate_range(count: usize) -> zx_koid_t {
-    generate_range(count)
-}
-
 #[cfg(ktest)]
 /// KOID generator unit tests.
 #[unittest::suite(name = "koid")]

@@ -4,22 +4,11 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-
-library_headers("headers") {
-  headers = [
-    "lib/percpu_writer/buffer.h",
-    "lib/percpu_writer/buffer_types.h",
-    "lib/percpu_writer/kernel_aspace_allocator.h",
-  ]
-  public_deps = [ "//zircon/kernel/lib/ktl" ]
-}
 
 kernel_rust_mod("percpu_writer-rs") {
   sources = [
     "allocator.rs",
-    "allocator_ffi.rs",
     "buffer.rs",
     "buffer_types.rs",
   ]
@@ -37,13 +26,8 @@ kernel_rust_mod("percpu_writer-rs") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-source_set("percpu_writer") {
-  deps = [ ":percpu_writer-rs" ]
-
-  public_deps = [
-    ":headers",
-    "//src/performance/lib/fxt:headers",
-  ]
+group("percpu_writer") {
+  public_deps = [ ":percpu_writer-rs" ]
 }
 
 group("tests") {
