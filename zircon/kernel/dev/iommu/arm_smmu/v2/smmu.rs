@@ -40,7 +40,9 @@ use crate::arm_smmu::common::{
 #[cfg(ktest)]
 use crate::arm_smmu::common::{DRIVER_TEST_OOPS_BANNER, PAGE_SIZE_USIZE};
 use crate::arm_smmu::v2::context_bank::ContextBank;
-use crate::arm_smmu::v2::reg_shadow::{GlobalReg, RegShadow, SPACE_CB0, SPACE_GR0, SPACE_GR1};
+use crate::arm_smmu::v2::reg_shadow::{
+    GlobalReg, MAX_SHADOWED, RegShadow, SPACE_CB0, SPACE_GR0, SPACE_GR1,
+};
 use crate::arm_smmu::v2::registers::gr0::{
     ClientPd, Cr0, Cr2, ExidEnable, Gfar, Gfsr, Gfsynr0, Gfsynr1, Idr0, Idr1, Idr2, Idr7, S2cr,
     S2crTranslation, S2crType, Smr, Stalld, Tlbgstatus, Tlbgsync, Tlbiallnsnh,
@@ -73,6 +75,35 @@ pub struct ZxIommuDescArmSmmu {
 
 zr::static_assert!(core::mem::size_of::<ZxIommuDescArmSmmu>() == 8);
 zr::static_assert!(core::mem::align_of::<ZxIommuDescArmSmmu>() == 8);
+zr::static_assert!(MAX_SHADOWED as u32 == Bitmask128::NUM_BITS);
+
+/// Computes the effective SMRG and OS context-bank counts after applying optional configuration
+/// overrides and rejects architecturally reserved counts above `Bitmask128::NUM_BITS` (128).
+pub(crate) fn effective_smrg_and_cb_counts(
+    raw_smrgs: u32,
+    raw_cbs: u32,
+    smr_override: u32,
+    cb_override: u32,
+) -> Result<(u32, u32), Status> {
+    let mut num_smrgs = raw_smrgs;
+    if smr_override != 0 && smr_override < num_smrgs {
+        num_smrgs = smr_override;
+    }
+
+    let mut total_os_cbs = raw_cbs;
+    if cb_override != 0 && cb_override < total_os_cbs {
+        total_os_cbs = cb_override;
+    }
+
+    // The SMMUv2 architecture defines values above 128 in IDR0.NUMSMRG and IDR1.NUMCB as
+    // Reserved, and our allocation bitmasks (`Bitmask128`) and register shadow (`MAX_SHADOWED`)
+    // have capacity for at most 128 entries.
+    if num_smrgs > Bitmask128::NUM_BITS || total_os_cbs > Bitmask128::NUM_BITS {
+        return Err(Status::NOT_SUPPORTED);
+    }
+
+    Ok((num_smrgs, total_os_cbs))
+}
 
 // Kernel mutexes cannot be constructed in a `const` context, so in the kernel the singleton's
 // mutex is constructed by an lk init hook.
@@ -1384,17 +1415,26 @@ impl SmmuV2 {
         // based on how many are still available to us after the secure side of things
         // has taken theirs, as well as the artificial limit which might be passed to
         // us by configuration.
-        let mut total_os_cbs = idr1.numcb();
-        if config.num_context_banks_override != 0
-            && config.num_context_banks_override < total_os_cbs
-        {
-            total_os_cbs = config.num_context_banks_override;
-        }
-
-        let mut num_smrgs = idr0.numsmrg();
-        if config.num_smr_override != 0 && config.num_smr_override < num_smrgs {
-            num_smrgs = config.num_smr_override;
-        }
+        let (num_smrgs, total_os_cbs) = match effective_smrg_and_cb_counts(
+            idr0.numsmrg(),
+            idr1.numcb(),
+            config.num_smr_override,
+            config.num_context_banks_override,
+        ) {
+            Ok(counts) => counts,
+            Err(status) => {
+                dprintf!(
+                    INFO,
+                    "ERROR - {} reserved SMRG or context bank count (NUMSMRG={}, NUMCB={}, overrides=({}, {}))\n",
+                    self.name(),
+                    idr0.numsmrg(),
+                    idr1.numcb(),
+                    config.num_smr_override,
+                    config.num_context_banks_override,
+                );
+                return Err(status);
+            }
+        };
 
         // Compute the base address of the other register banks we plan to use. See
         // Section 8.1 for the details of the register address space.

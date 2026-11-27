@@ -2086,6 +2086,28 @@ pub fn test_console_order_args() -> bool {
     true
 }
 
+/// Tests `effective_smrg_and_cb_counts` boundary checks and override clamping.
+pub fn test_effective_smrg_and_cb_counts() -> bool {
+    use super::smmu::effective_smrg_and_cb_counts;
+
+    // 128 is the maximum architecturally valid count for both SMRGs and context banks.
+    check_eq!(effective_smrg_and_cb_counts(128, 128, 0, 0), Ok((128, 128)));
+    check_eq!(effective_smrg_and_cb_counts(16, 8, 0, 0), Ok((16, 8)));
+
+    // Reserved counts (> 128) must be rejected with `Status::NOT_SUPPORTED`.
+    check_eq!(effective_smrg_and_cb_counts(129, 128, 0, 0), Err(Status::NOT_SUPPORTED));
+    check_eq!(effective_smrg_and_cb_counts(128, 129, 0, 0), Err(Status::NOT_SUPPORTED));
+    check_eq!(effective_smrg_and_cb_counts(255, 16, 0, 0), Err(Status::NOT_SUPPORTED));
+    check_eq!(effective_smrg_and_cb_counts(16, 255, 0, 0), Err(Status::NOT_SUPPORTED));
+
+    // Overrides that clamp raw > 128 down to <= 128 are accepted; overrides > 128 are still rejected.
+    check_eq!(effective_smrg_and_cb_counts(200, 200, 128, 64), Ok((128, 64)));
+    check_eq!(effective_smrg_and_cb_counts(200, 16, 129, 0), Err(Status::NOT_SUPPORTED));
+    check_eq!(effective_smrg_and_cb_counts(16, 200, 0, 129), Err(Status::NOT_SUPPORTED));
+
+    true
+}
+
 /// In-kernel `k ut arm_smmu_v2` suite of the SMMUv2 component unit tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "arm_smmu_v2")]
@@ -2142,5 +2164,11 @@ mod ktest_suite {
     #[test]
     fn console_order_args() {
         unittest::assert_true!(super::test_console_order_args());
+    }
+
+    /// Tests `effective_smrg_and_cb_counts`.
+    #[test]
+    fn effective_smrg_and_cb_counts() {
+        unittest::assert_true!(super::test_effective_smrg_and_cb_counts());
     }
 }
