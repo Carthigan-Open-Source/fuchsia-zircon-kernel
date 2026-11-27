@@ -510,9 +510,10 @@ impl SmmuWorker {
     /// Must be called from normal thread context (never from `func` itself or from any general
     /// [`Dpc`] callback, since `stop` blocks on `done` until the current CPU's `QueueType::General`
     /// thread drains `dpc_thunk`), and without holding any lock that `func` acquires. Each worker
-    /// callback bounds its per-turn batch size (`MAX_FAULTS_PER_DPC_TURN`) and TLB/command poll
-    /// timeout (`utils::POLL_TIMEOUT_NS`, 10 s, after which the driver panics); a worker turn can
-    /// hold its CPU's general DPC thread for that long.
+    /// callback bounds its per-turn batch size (`MAX_FAULTS_PER_DPC_TURN` /
+    /// `MAX_BATCHES_PER_DPC_TURN`) and per-poll TLB/command timeout (`utils::POLL_TIMEOUT_NS`,
+    /// 10 s, after which the driver panics); a worker turn can hold its CPU's general DPC thread
+    /// for at least that long.
     ///
     /// # Panics
     /// Panics if called concurrently with another `stop` or `start` on the same `SmmuWorker`.
