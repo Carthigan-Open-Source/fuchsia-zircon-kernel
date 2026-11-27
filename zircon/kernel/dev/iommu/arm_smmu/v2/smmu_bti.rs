@@ -1246,6 +1246,19 @@ impl SmmuV2Bti {
             core::str::from_utf8(&smmu_name_buf[..len]).unwrap_or("")
         };
 
+        // When we are shutting down, disable our stream match registers before taking the context
+        // bank apart. With no stream match register of ours valid, nothing new is routed to the
+        // bank while its registers are rewritten, and a device which is still issuing DMA cannot
+        // latch a new fault in the bank after `clear_fault_regs` clears it.
+        //
+        // (Every other change of mode leaves the streams routed to the bank, because the bank is
+        // either not yet reachable or is not walking a table when its registers are rewritten.)
+        if target_mode == BtiMode::Shutdown {
+            for smrg in guard.as_mut().smrg_list_mut().iter_mut() {
+                smrg.disable_pinned();
+            }
+        }
+
         // We were not adopted, so we should be able to assert that we have a
         // context bank. Do so, then configure our context bank for its new mode.
         let cb_ndx = {
@@ -1258,14 +1271,10 @@ impl SmmuV2Bti {
             cb.cb_ndx()
         };
 
-        for smrg in guard.as_mut().smrg_list_mut().iter_mut() {
-            // Except for when we are shutting down (and we disable access at all
-            // levels), we control all of our enforcement policy through only the
-            // context bank. So, if we are shutting down, disable all of the match
-            // registers, otherwise enable them and point them at our context bank.
-            if target_mode == BtiMode::Shutdown {
-                smrg.disable_pinned();
-            } else {
+        // For every mode other than `Shutdown`, enforcement policy is controlled through the
+        // context bank, so enable all stream match registers and point them at our context bank.
+        if target_mode != BtiMode::Shutdown {
+            for smrg in guard.as_mut().smrg_list_mut().iter_mut() {
                 smrg.enable_for_context_bank_pinned(cb_ndx);
             }
         }

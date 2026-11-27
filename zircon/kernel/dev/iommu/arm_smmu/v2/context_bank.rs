@@ -1096,10 +1096,15 @@ impl ContextBank {
             //.set_uwxn(0)  // - Disabled Unprivileged Writeable Execute Never
             .write_to(&cb_base);
 
-        // Zero out the TTBR address fields and set their ASIDs to a value we will never use
-        // (0xFFFF). We've already disabled the TTBRs at the TCR level of things, but this will
-        // ensure that no matter what, we never manage to have a transaction hit the TLB cache
-        // because the ASIDs will not match.
+        // Zero out the TTBR address fields and set their ASIDs to a value we never give a bank
+        // which translates (0xFFFF). Walks through both are already disabled in `TCR`, above,
+        // so nothing is looked up through these values and no TLB entry is made under that
+        // ASID; it is there so that an entry made under the bank's own ASID cannot be matched
+        // while the bank is disabled.
+        //
+        // Where a bank is given up for good (`SmmuV2Bti::set_mode_locked`, shutdown) its streams
+        // are disabled before we get here so no new transaction is routed to the bank. Where they
+        // are not, the bank was not walking a table to begin with.
         Ttbr0_64Bit::from_value(0).set_asid(UNUSED_ASID as u64).write_to(&cb_base);
         Ttbr1_64Bit::from_value(0).set_asid(UNUSED_ASID as u64).write_to(&cb_base);
     }
@@ -1114,9 +1119,13 @@ impl ContextBank {
         // side effect.
         Self::tlb_invalidate_by_asid_at(Self::asid_for_cb_ndx(cb_ndx), &cb_base);
 
-        // Clear any latched fault syndrome and fault status bits (`Fsr::CLEAR_ALL`) so a disabled
-        // or released bank does not retain an asserted fault interrupt condition or leak prior
-        // fault addresses/stream IDs across reuse.
+        // No fault is recorded in a bank which is being set up. The fault status and syndrome
+        // registers are state like any other, and are not to be inherited either: a bank given
+        // back with a fault still recorded in `FSR` (its last owner's device faulted again
+        // after the first fault was taken, or as the owner let go; or a bootloader left one)
+        // would raise its interrupt the moment the next owner enabled it, and that owner would
+        // start life in fault mode, with someone else's fault reported under its name. The
+        // syndrome is zeroed; the status bits are cleared by writing ones to them.
         Self::clear_fault_regs(gr1_base, cb_base, cb_ndx);
     }
 
