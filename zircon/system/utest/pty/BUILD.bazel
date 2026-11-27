@@ -1,0 +1,75 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":pty-test_test"],
+    visibility = ["//zircon/system/utest:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "pty",
+    srcs = ["pty-test.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.pty:fuchsia.hardware.pty_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fdio-caller",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "pty-test_packaged_bin",
+    testonly = True,
+    binary = ":pty",
+    binary_name = "pty-test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "pty-test-manifest",
+    testonly = True,
+    component_name = "pty-test",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/pty-test.cml",
+)
+
+fx_test_component(
+    name = "pty-test-component",
+    compiled_manifest = ":pty-test-manifest",
+    deps = [":pty-test_packaged_bin"],
+)
+
+fx_package(
+    name = "pty-test",
+    testonly = True,
+    subpackages = ["//src/bringup/bin/ptysvc:package"],
+    test_components = [":pty-test-component"],
+)
+
+fx_test(
+    name = "pty-test_test",
+    package = ":pty-test",
+)

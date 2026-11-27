@@ -24,7 +24,6 @@ group("tests") {
     "inspector:tests",
     "libc:tests",
     "psutils:tests",
-    "pty:tests",
     "thread-safe-deleter:tests",
     "trace:tests",
   ]

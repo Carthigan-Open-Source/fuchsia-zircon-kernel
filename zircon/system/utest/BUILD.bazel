@@ -21,6 +21,7 @@ test_suite(
         "//zircon/system/utest/int-types:int-types-test",
         "//zircon/system/utest/posixio:posixio-test",
         "//zircon/system/utest/psutils:tests",
+        "//zircon/system/utest/pty:tests",
         "//zircon/system/utest/qsort:qsort-test",
         "//zircon/system/utest/stdio:tests",
         "//zircon/system/utest/sysconf:tests",
