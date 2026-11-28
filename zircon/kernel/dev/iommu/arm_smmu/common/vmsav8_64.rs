@@ -33,6 +33,14 @@ pub const TABLE_ENTRY_BIT: u64 = 0x2;
 /// At level 3, all entries are Page entries and should have bit one set.
 pub const PAGE_ENTRY_BIT: u64 = 0x2;
 
+/// Bits `[9:8]`: shareability (`SH`), Inner Shareable (`0b11`). A translated transaction
+/// takes its memory attributes from the leaf descriptor (IHI 0070H.a section 13.4.2,
+/// IHI 0062D.c section 2.4), so this is the shareability every translated transaction
+/// leaves the SMMU with. Normal write-back memory which the CPUs also use is Inner
+/// Shareable; left at zero it would be Non-shareable, and a coherent interconnect need
+/// not snoop the CPU caches for it.
+pub const PAGE_ENTRY_SH_INNER: u64 = 0b11 << 8;
+
 /// Bit `10`: Access Flag (`AF`). Must be set to `1` when hardware access flag updates are disabled.
 pub const PAGE_ENTRY_ACCESS_FLAG_BIT: u64 = 1 << 10;
 
@@ -190,6 +198,7 @@ pub fn make_page_entry(addr: u64, perms: u32) -> u64 {
     (addr & VALID_ADDR_MASK)
         | VALID_ENTRY_BIT
         | PAGE_ENTRY_BIT
+        | PAGE_ENTRY_SH_INNER
         | PAGE_ENTRY_ACCESS_FLAG_BIT
         | PAGE_ENTRY_NOT_GLOBAL_BIT
         | get_page_entry_perms(perms)

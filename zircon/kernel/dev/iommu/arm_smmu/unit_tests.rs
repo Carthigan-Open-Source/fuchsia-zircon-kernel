@@ -401,6 +401,8 @@ pub fn test_vmsav8_64_descriptors() -> bool {
         check_eq!(entry & DBM_BIT, 0);
         // Not global (bit 11) must always be 1: the mapping belongs to one address space.
         check_eq!(entry & (1 << 11), 1 << 11);
+        // Shareability (bits [9:8]) must always be Inner Shareable (0b11).
+        check_eq!(entry & (0b11u64 << 8), 0b11u64 << 8);
         check_eq!(entry & PERM_BITS_MASK, get_page_entry_perms(perms));
         check_eq!(get_page_entry_perms(perms), PERM_LUT[perms as usize]);
 

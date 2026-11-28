@@ -1151,8 +1151,8 @@ inherits from whatever a bootloader or firmware left:
   translating BTI's cannot: by the architecture a stage 1 translation takes its memory type,
   shareability, and allocation hints from the translation table descriptor and `MAIR0` (the
   driver programs normal write-back with read/write-allocate in `MAIR0` attribute 0 and leaf
-  `SH = 0b00`, Non-shareable). The one attribute the driver overrides on purpose is the privilege,
-  which decides which permissions apply.
+  `SH = 0b11`, Inner Shareable). The one attribute the driver overrides on purpose is the
+  privilege, which decides which permissions apply.
 - **Of a context bank adopted from a bootloader (a handoff stream): everything.** The opposite
   rule applies: it is running a device the bootloader set up, and nothing of its stream or
   translation registers is changed (any stale fault status/syndrome is cleared before setting
@@ -1586,8 +1586,8 @@ Right now, the default behavior is to leave the properties as-is, with two
 exceptions for the streams of BTIs the driver sets up (handoff streams keep the
 bootloader's settings): every transaction is treated as unprivileged, and a
 transaction which is translated (enforced mode) takes its memory type,
-shareability, and allocation hints from the translation table (see [The register
-shadow](#the-register-shadow)).  Someday,
+shareability (Inner Shareable), and allocation hints from the translation table
+(see [The register shadow](#the-register-shadow)).  Someday,
 however, it may be important for a system to be able to override these
 properties, for any of a number of reasons.  Adding another property to BTIs is
 likely to be the proper way to do this, however the precise shape of this API

@@ -1155,7 +1155,7 @@ impl ContextBank {
     ///   presented, unchanged. `S2CR` and `SCTLR` are both left at "default" (`MTCFG == 0`).
     /// - Through a bank which translates (enforced): the memory type, shareability, and
     ///   allocation hints all come from the stage 1 leaf descriptor and `MAIR0` attribute 0
-    ///   (normal write-back with read/write-allocate, leaf `SH = 0b00` Non-shareable), not from
+    ///   (normal write-back with read/write-allocate, leaf `SH = 0b11` Inner Shareable), not from
     ///   the device. That is the architecture and not a choice made here: "when a stage 1
     ///   descriptor specifies the attributes, this overrides all attributes except those used for
     ///   permission checking".
