@@ -833,6 +833,31 @@ impl SmmuEnv {
         }
     }
 
+    /// Returns the exclusive upper physical address bound (`base + size`) across all registered
+    /// system PMM RAM arenas (`0` if none).
+    #[inline]
+    pub fn max_ram_paddr_exclusive() -> u64 {
+        #[cfg(is_kernel)]
+        {
+            let num_arenas = crate::vm::pmm::num_arenas();
+            let mut max_end = 0u64;
+            for i in 0..num_arenas {
+                let mut arena =
+                    core::mem::MaybeUninit::<crate::vm::pmm_arena::PmmArenaInfo>::uninit();
+                let Ok([info]) =
+                    crate::vm::pmm::get_arena_info(i, core::slice::from_mut(&mut arena))
+                else {
+                    return u64::MAX;
+                };
+                let end = u64::from(info.base).saturating_add(info.size as u64);
+                if end > max_end {
+                    max_end = end;
+                }
+            }
+            max_end
+        }
+    }
+
     /// Converts a peripheral physical address `paddr` to its mapped virtual address (`0` if
     /// unmapped).
     #[inline]

@@ -39,7 +39,7 @@ use crate::arm_smmu::v3::registers::{
     GBPA_ALLOCCFG_OVR, GBPA_SHCFG_NON_SHAREABLE, GBPA_SHCFG_USE_INCOMING, Gbpa, Gerror,
     GerrorIrqCfg0, GerrorN, IDR0_ST_LEVEL_LINEAR, IDR0_STALL_MODEL_BOTH, IDR0_STALL_MODEL_FORCED,
     IDR0_TTENDIAN_BIG_ONLY, IDR0_TTF_AARCH64, Idr0, Idr1, Idr3, Idr5, IrqCtrl, IrqCtrlAck,
-    SMMU_V3_PAGE1_OFFSET, SMMU_V3_REG_FRAME_SIZE, SMMU_V3_REG_PAGE_SIZE, SmmuMmio,
+    SMMU_V3_PAGE1_OFFSET, SMMU_V3_REG_FRAME_SIZE, SMMU_V3_REG_PAGE_SIZE, SmmuMmio, oas_bits,
 };
 use crate::arm_smmu::v3::smmu_bti::SmmuV3Bti;
 use crate::arm_smmu::v3::stream_group::StreamGroup;
@@ -961,6 +961,35 @@ impl SmmuV3 {
                 idr0.reg_value(),
                 idr1.reg_value(),
                 idr5.reg_value()
+            );
+            return Err(Status::NOT_SUPPORTED);
+        }
+
+        // `SMMU_IDR5.OAS` bounds queue bases, structure pointers, and stage-1 output addresses
+        // (IHI 0070H.a sections 3.4.3, 5.4, and 6.3.6), while this driver builds 48-bit VMSAv8-64
+        // descriptors (`VALID_ADDR_MASK`, without `FEAT_LPA2` / `CD.DS`). Reject up front if any
+        // system PMM RAM arena extends beyond `2^min(oas_bits, 48)`.
+        let Some(oas) = oas_bits(idr5.oas()) else {
+            dprintf!(
+                INFO,
+                "{} is not supported: reserved IDR5.OAS encoding {} (IDR5 {:#010x})\n",
+                self.name(),
+                idr5.oas(),
+                idr5.reg_value()
+            );
+            return Err(Status::NOT_SUPPORTED);
+        };
+        let oas = oas.min(48);
+        let max_ram = SmmuEnv::max_ram_paddr_exclusive();
+        if max_ram > (1u64 << oas) {
+            dprintf!(
+                INFO,
+                "{} is not supported: effective output address size ({} bits, IDR5 {:#010x}) \
+                 cannot address all system PMM RAM (up to {:#x})\n",
+                self.name(),
+                oas,
+                idr5.reg_value(),
+                max_ram
             );
             return Err(Status::NOT_SUPPORTED);
         }

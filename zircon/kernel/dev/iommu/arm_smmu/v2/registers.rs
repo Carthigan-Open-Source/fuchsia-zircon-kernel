@@ -1858,3 +1858,17 @@ pub mod s2cbr {
         }
     }
 }
+
+/// Returns the number of downstream output physical address bits described by an `SMMU_IDR2.OAS`
+/// encoding (IHI 0062D.c section 9.6.1), or `None` for a reserved encoding (`> 5`).
+pub const fn oas_bits(oas: u32) -> Option<u32> {
+    match oas {
+        0 => Some(32),
+        1 => Some(36),
+        2 => Some(40),
+        3 => Some(42),
+        4 => Some(44),
+        5 => Some(48),
+        _ => None,
+    }
+}
