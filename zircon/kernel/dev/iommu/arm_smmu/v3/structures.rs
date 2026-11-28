@@ -309,9 +309,11 @@ impl SteDw1 {
     /// an entry to move between them with a single store to doubleword 0.
     ///
     /// Note that when `SMMU_IDR1.ATTR_TYPES_OVR != 0` and an SMMU starts disabled (`SMMUEN == 0`)
-    /// with `SMMU_GBPA.MTCFG != 0`, `SmmuV3::init` copies the bootloader's `SMMU_GBPA` bypass
-    /// attribute overrides (`MTCFG`, `MemAttr`, `ALLOCCFG`, `SHCFG`) onto the value returned here
-    /// before initializing the stream table.
+    /// with `SMMU_GBPA.ABORT == 0`, `SmmuV3::init` copies the bootloader's `SMMU_GBPA` bypass
+    /// attribute overrides onto the value returned here before initializing the stream table:
+    /// `MTCFG`, `MemAttr`, `ALLOCCFG`, and `SHCFG` when `MTCFG != 0`, or explicit `ALLOCCFG`
+    /// (`(ALLOCCFG & 0b1000) != 0`) and `SHCFG` (`SHCFG != 0b00`, avoiding `0b00` Non-shareable on
+    /// zero-reset hardware) overrides when `MTCFG == 0`.
     ///
     /// - Context descriptor fetches are Write-Back cacheable and Inner Shareable.
     /// - Every transaction is treated as unprivileged, which is what the access permissions

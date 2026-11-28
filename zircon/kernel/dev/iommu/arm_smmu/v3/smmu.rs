@@ -36,10 +36,10 @@ use crate::arm_smmu::v3::context_table::{ContextTable, MAX_CONTEXTS};
 use crate::arm_smmu::v3::event_queue::{EVENTQ_MAX_LOG2SIZE, EventQueue};
 use crate::arm_smmu::v3::registers::{
     Aidr, CR1_CACHE_WB, CR1_SH_INNER, CmdqCons, Cr0, Cr0Ack, Cr1, Cr2, EventqIrqCfg0,
-    GBPA_SHCFG_USE_INCOMING, Gbpa, Gerror, GerrorIrqCfg0, GerrorN, IDR0_ST_LEVEL_LINEAR,
-    IDR0_STALL_MODEL_BOTH, IDR0_STALL_MODEL_FORCED, IDR0_TTENDIAN_BIG_ONLY, IDR0_TTF_AARCH64, Idr0,
-    Idr1, Idr3, Idr5, IrqCtrl, IrqCtrlAck, SMMU_V3_PAGE1_OFFSET, SMMU_V3_REG_FRAME_SIZE,
-    SMMU_V3_REG_PAGE_SIZE, SmmuMmio, oas_bits,
+    GBPA_ALLOCCFG_OVR, GBPA_SHCFG_NON_SHAREABLE, GBPA_SHCFG_USE_INCOMING, Gbpa, Gerror,
+    GerrorIrqCfg0, GerrorN, IDR0_ST_LEVEL_LINEAR, IDR0_STALL_MODEL_BOTH, IDR0_STALL_MODEL_FORCED,
+    IDR0_TTENDIAN_BIG_ONLY, IDR0_TTF_AARCH64, Idr0, Idr1, Idr3, Idr5, IrqCtrl, IrqCtrlAck,
+    SMMU_V3_PAGE1_OFFSET, SMMU_V3_REG_FRAME_SIZE, SMMU_V3_REG_PAGE_SIZE, SmmuMmio,
 };
 use crate::arm_smmu::v3::smmu_bti::SmmuV3Bti;
 use crate::arm_smmu::v3::stream_group::StreamGroup;
@@ -945,8 +945,6 @@ impl SmmuV3 {
             Some("stalling of faults is forced")
         } else if idr1.tables_preset() != 0 || idr1.queues_preset() != 0 {
             Some("table or queue addresses are fixed")
-        } else if oas_bits(idr5.oas()).is_none() {
-            Some("unknown output address size")
         } else if idr1.sidsize() > STRTAB_SPLIT && idr0.st_level() == IDR0_ST_LEVEL_LINEAR {
             // The architecture requires two-level stream tables of any SMMU with more than 64
             // stream IDs, and we rely on that to never need a large linear table.
@@ -1024,10 +1022,17 @@ impl SmmuV3 {
         // context descriptors, and the two queues. None of it is visible to the hardware until
         // we program its address further down.
         // Where the hardware supports attribute overrides (`SMMU_IDR1.ATTR_TYPES_OVR`) and the
-        // bootloader left the SMMU disabled with `SMMU_GBPA` overriding bypass memory type /
-        // shareability attributes, carry those bypass attributes into `SteDw1` so bypassing
-        // streams (handoff and passthru) keep the coherent attributes the bootloader gave them
-        // once `SMMU_CR0.SMMUEN` is enabled.
+        // bootloader left the SMMU disabled (`SMMUEN == 0`) with non-aborting `SMMU_GBPA`
+        // overrides, carry those bypass attributes into `SteDw1` so bypassing streams (handoff and
+        // passthru) keep the coherent attributes the bootloader gave them once `SMMU_CR0.SMMUEN`
+        // is enabled:
+        // - When `MTCFG != 0`, copy `MTCFG`, `MemAttr`, `ALLOCCFG`, and `SHCFG` as a set.
+        // - When `MTCFG == 0`, copy `ALLOCCFG` if its override-enable bit (`0b1000`, IHI 0070H.a
+        //   section 5.2) is set, and copy `SHCFG` if `SHCFG != 0b00` (e.g. Outer or Inner
+        //   Shareable). Do not copy `SHCFG == 0b00` when `MTCFG == 0`: in SMMUv3 `SHCFG == 0b00`
+        //   encodes Non-shareable (whereas "use incoming" is `0b01`, `STE_SHCFG_INCOMING`), and
+        //   `SMMU_GBPA` commonly resets to `0x0000_0000`, so copying `0b00` would clobber
+        //   `STE_SHCFG_INCOMING` to Non-shareable on untouched hardware.
         let stall_disable = idr0.stall_model() == IDR0_STALL_MODEL_BOTH;
         let mut ste_dw1 = SteDw1::driver_constant(
             stall_disable,
@@ -1035,13 +1040,30 @@ impl SmmuV3 {
             idr1.attr_types_ovr() != 0,
         );
         if idr1.attr_types_ovr() != 0 && Cr0::read_from(&page0).smmuen() == 0 {
+            // An in-progress bootloader `SMMU_GBPA` update must settle before we sample it.
+            if !poll_until(|| Gbpa::read_from(&page0).update() == 0) {
+                panic!(
+                    "{} : SMMU_GBPA update did not complete (SMMU_GBPA {:#x})",
+                    self.name(),
+                    Gbpa::read_from(&page0).reg_value()
+                );
+            }
             let gbpa = Gbpa::read_from(&page0);
-            if gbpa.abort() == 0 && gbpa.mtcfg() != 0 {
-                ste_dw1
-                    .set_mtcfg(gbpa.mtcfg() as u64)
-                    .set_memattr(gbpa.memattr() as u64)
-                    .set_alloccfg(gbpa.alloccfg() as u64)
-                    .set_shcfg(gbpa.shcfg() as u64);
+            if gbpa.abort() == 0 {
+                if gbpa.mtcfg() != 0 {
+                    ste_dw1
+                        .set_mtcfg(gbpa.mtcfg() as u64)
+                        .set_memattr(gbpa.memattr() as u64)
+                        .set_alloccfg(gbpa.alloccfg() as u64)
+                        .set_shcfg(gbpa.shcfg() as u64);
+                } else {
+                    if (gbpa.alloccfg() & GBPA_ALLOCCFG_OVR) != 0 {
+                        ste_dw1.set_alloccfg(gbpa.alloccfg() as u64);
+                    }
+                    if gbpa.shcfg() != GBPA_SHCFG_NON_SHAREABLE {
+                        ste_dw1.set_shcfg(gbpa.shcfg() as u64);
+                    }
+                }
             }
         }
         guard.as_mut().stream_table_mut().init(

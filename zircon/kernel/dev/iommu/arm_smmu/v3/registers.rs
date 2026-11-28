@@ -47,6 +47,10 @@ pub const STRTAB_FMT_2LEVEL: u32 = 0b01;
 pub const CR1_CACHE_WB: u32 = 0b01;
 /// `SMMU_CR1` shareability value: Inner Shareable.
 pub const CR1_SH_INNER: u32 = 0b11;
+/// `SMMU_GBPA.ALLOCCFG` bit 3: override incoming allocation hints (`IHI 0070H.a` section 5.2).
+pub const GBPA_ALLOCCFG_OVR: u32 = 0b1000;
+/// `SMMU_GBPA.SHCFG` encoding: Non-shareable.
+pub const GBPA_SHCFG_NON_SHAREABLE: u32 = 0b00;
 /// `SMMU_GBPA.SHCFG` encoding: use the shareability of the incoming transaction.
 pub const GBPA_SHCFG_USE_INCOMING: u32 = 0b01;
 
