@@ -17,6 +17,7 @@ use kalloc::AllocError;
 use zx_status::Status;
 
 use crate::arm_smmu::common::SmmuEnv;
+use crate::arm_smmu::v2::reg_shadow::RegShadow;
 use crate::arm_smmu::v2::registers::SmmuMmio;
 use crate::arm_smmu::v2::registers::gr0::{S2cr, S2crPrivCfg, S2crType, S2crType0, Smr};
 use crate::arm_smmu::v2::utils::{SmmuController, SmrValue};
@@ -289,7 +290,7 @@ impl StreamMatchRegGroup {
     /// Note: Exclusive access is statically enforced because every live [`StreamMatchRegGroup`] is
     /// stored in `SmmuV2Bti::smrg_list` (`#[guarded_by(lock)]`), so obtaining `&mut self` requires
     /// holding the owning BTI's lock.
-    pub fn enable_for_context_bank(&mut self, cb_ndx: u32) {
+    pub fn enable_for_context_bank(&mut self, smmu_name: &str, cb_ndx: u32) {
         debug_assert!((self.mode == S2crType::Invalid) == (self.cb_ndx == Self::INVALID_CB_NDX));
         if self.mode == S2crType::Invalid {
             self.mode = S2crType::Translation;
@@ -326,15 +327,55 @@ impl StreamMatchRegGroup {
                 .write_at(&self.gr0_base, self.smrg_ndx);
 
             SmmuEnv::device_memory_barrier();
+            self.check_smr_honored(smmu_name);
+        }
+    }
+
+    /// Checks that the hardware took the `SMRn` configuration written to it (`VALID`, `MASK`, and
+    /// all unmasked `ID` bits). Called after enabling or replaying a driver-managed SMRG while its
+    /// register group is live in hardware; does nothing otherwise.
+    ///
+    /// Per IHI 0062D.c section 9.6.25, the implemented widths of `SMMU_SMRn.MASK` and
+    /// `SMMU_SMRn.ID` are `IMPLEMENTATION DEFINED` up to `IDR0.NUMSIDB`, with unimplemented bits
+    /// RAZ/WI. Reading back from `.raw()` (bypassing `RegShadow`) catches any unimplemented `MASK`
+    /// or `ID` bit - where an unimplemented `ID` bit would match a different StreamID than
+    /// requested - and clears hardware `SMRn` to `0` before panicking, matching the panic policy
+    /// of `ContextBank::check_address_space_honored` and `ContextBank::check_faulting_honored`.
+    pub(crate) fn check_smr_honored(&self, smmu_name: &str) {
+        if !RegShadow::smrg_in_use(&self.gr0_base, self.smrg_ndx) {
+            return;
+        }
+        let wanted = Smr::read_at(&self.gr0_base, self.smrg_ndx);
+        let got = Smr::read_at(&self.gr0_base.raw(), self.smrg_ndx);
+        if !smr_matches_written(wanted, got) {
+            Smr::from_value(0).write_at(&self.gr0_base.raw(), self.smrg_ndx);
+            SmmuEnv::device_memory_barrier();
+            panic!(
+                "{} : stream match register {} did not take its configuration (SMR written \
+                 {:#010x}, reads {:#010x})",
+                smmu_name,
+                self.smrg_ndx,
+                wanted.reg_value(),
+                got.reg_value()
+            );
         }
     }
 
     /// Pinned wrapper for [`Self::enable_for_context_bank`] when iterating over an intrusive list
     /// of [`StreamMatchRegGroup`]s (`SmmuV2Bti::smrg_list`).
     #[inline]
-    pub fn enable_for_context_bank_pinned(self: Pin<&mut Self>, cb_ndx: u32) {
+    pub fn enable_for_context_bank_pinned(self: Pin<&mut Self>, smmu_name: &str, cb_ndx: u32) {
         // SAFETY: `enable_for_context_bank` only mutates `mode` and `cb_ndx`; it does not move
         // `self` or touch `list_node`.
-        unsafe { self.get_unchecked_mut().enable_for_context_bank(cb_ndx) }
+        unsafe { self.get_unchecked_mut().enable_for_context_bank(smmu_name, cb_ndx) }
     }
+}
+
+/// Returns whether a hardware `SMRn` read-back `got` honors `wanted` (`VALID`, `MASK`, and every
+/// unmasked `ID` bit equal).
+#[inline]
+pub(crate) const fn smr_matches_written(wanted: Smr, got: Smr) -> bool {
+    (got.id() & !wanted.mask()) == (wanted.id() & !wanted.mask())
+        && got.mask() == wanted.mask()
+        && got.valid() == wanted.valid()
 }

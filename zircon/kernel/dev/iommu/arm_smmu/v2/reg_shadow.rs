@@ -367,7 +367,7 @@ impl RegShadow {
     ///
     /// - `self` must remain live at a stable memory address for as long as the returned
     ///   [`SmmuMmio`] handle (or any copy or sub-bank derived from it) may be read, written, or
-    ///   passed to [`RegShadow::in_use`].
+    ///   passed to [`RegShadow::in_use`] or [`RegShadow::smrg_in_use`].
     /// - No `&mut RegShadow` reference to `self` may be created while any returned, copied, or
     ///   sub-bank handle is in use.
     pub(in crate::arm_smmu) unsafe fn hooked(&self, mmio: SmmuMmio, space: u32) -> SmmuMmio {
@@ -386,6 +386,20 @@ impl RegShadow {
         // SAFETY: `ctx` is the `RegShadow` given to `hooked`, which outlives the handle.
         let this = unsafe { &*ctx.cast::<Self>() };
         this.live(if space >= SPACE_CB0 { this.target(space, 0, 4) } else { Target::OtherGlobal })
+    }
+
+    /// Returns whether stream match register group `smrg_ndx` behind `gr0` (`SPACE_GR0`) is in
+    /// use, i.e. whether accesses to `SMRn` / `S2CRn` reach hardware rather than only the shadow.
+    /// A handle without this hook is always in use.
+    pub(in crate::arm_smmu) fn smrg_in_use(gr0: &SmmuMmio, smrg_ndx: u32) -> bool {
+        let Some((ctx, space)) = gr0.hook_of(&SHADOW_OPS) else {
+            return true;
+        };
+        // SAFETY: `ctx` is the `RegShadow` given to `hooked`, which outlives the handle.
+        let this = unsafe { &*ctx.cast::<Self>() };
+        debug_assert_eq!(space, SPACE_GR0);
+        debug_assert!(smrg_ndx < this.num_smrgs());
+        this.live(this.target(space, GR0_SMR + (smrg_ndx as usize) * 4, 4))
     }
 
     /// Says how many stream match register groups and context banks the shadow covers.

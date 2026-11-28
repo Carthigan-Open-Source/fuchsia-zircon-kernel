@@ -299,9 +299,10 @@ pub fn test_stream_match_reg_group() -> bool {
     check_eq!(gr0::Smr::read_at(&gr0_base, 0).valid(), 0);
     check_eq!(gr0::S2cr::read_at(&gr0_base, 0).s2cr_type(), S2crType::Fault);
 
-    // `enable_for_context_bank(1)` programs S2CR[0] (`Translation`, `cbndx = 1`, `privcfg = 2`)
-    // and SMR[0] (`valid = 1`, `id = 0x0123`, written exactly as given, `mask = 0x0003`).
-    smrg.enable_for_context_bank(1);
+    // `enable_for_context_bank(..., 1)` programs S2CR[0] (`Translation`, `cbndx = 1`,
+    // `privcfg = 2`) and SMR[0] (`valid = 1`, `id = 0x0123`, written exactly as given,
+    // `mask = 0x0003`), reading `SMR[0]` back from hardware to verify it took.
+    smrg.enable_for_context_bank(smmu.name, 1);
     check_eq!(smrg.mode(), S2crType::Translation);
     check_eq!(smrg.cb_ndx(), 1);
     let s2cr0 = gr0::S2crType0::from_value(gr0::S2cr::read_at(&gr0_base, 0).reg_value());
@@ -312,6 +313,24 @@ pub fn test_stream_match_reg_group() -> bool {
     check_eq!(smr0.valid(), 1);
     check_eq!(smr0.id(), 0x0123);
     check_eq!(smr0.mask(), 0x0003);
+
+    // Direct tests of `smr_matches_written`: masked `ID` bits may differ (e.g. RAZ/WI under an
+    // implemented `MASK` bit), whereas any difference in `VALID`, `MASK`, or an unmasked `ID` bit
+    // is rejected.
+    {
+        use super::stream_match_reg::smr_matches_written;
+        let mk_smr = |valid: u32, mask: u32, id: u32| {
+            let mut s = gr0::Smr::from_value(0);
+            s.set_valid(valid).set_mask(mask).set_id(id);
+            s
+        };
+        let wanted = mk_smr(1, 0x0003, 0x0123);
+        check!(smr_matches_written(wanted, wanted));
+        check!(smr_matches_written(wanted, mk_smr(1, 0x0003, 0x0120)));
+        check!(!smr_matches_written(wanted, mk_smr(1, 0x0003, 0x0023)));
+        check!(!smr_matches_written(wanted, mk_smr(1, 0x0001, 0x0123)));
+        check!(!smr_matches_written(wanted, mk_smr(0, 0x0003, 0x0123)));
+    }
 
     // `invalidate` and `revalidate` toggle `SMR.VALID` while preserving `ID` and `MASK`.
     smrg.invalidate();
@@ -375,6 +394,63 @@ pub fn test_stream_match_reg_group() -> bool {
     check_eq!(gr0::Smr::read_at(&gr0_base, 3).valid(), 0);
     check_eq!(gr0::S2cr::read_at(&gr0_base, 3).s2cr_type(), S2crType::Fault);
 
+    true
+}
+
+/// Host-test helper verifying that [`StreamMatchRegGroup::check_smr_honored`] clears hardware
+/// `SMRn` to `0` before panicking when a hardware read-back differs from the shadowed `SMRn`.
+#[cfg(not(is_kernel))]
+pub fn smr_readback_mismatch_clears_hardware_smr_then_panics() -> bool {
+    use super::reg_shadow::{RegShadow, SPACE_GR0};
+
+    let mut fake_gr0 = [0u64; 512];
+    // SAFETY: `fake_gr0` is an exclusively owned, 8-byte-aligned 4096-byte buffer in plain RAM
+    // with no concurrent aliases; it is declared before `raw_gr0`, `gr0_base`, and `smrg` so it
+    // outlives every handle derived from it.
+    let raw_gr0 = unsafe { SmmuMmio::from_mut_ptr(fake_gr0.as_mut_ptr(), 4096) };
+    let Ok(shadow) = RegShadow::new_boxed() else {
+        return false;
+    };
+    shadow.set_limits(4, 4);
+    // SAFETY: `shadow` is an immutable heap `Box` declared before `gr0_base` and `smrg`, so its
+    // address remains stable and valid for the entire lifetime of `gr0_base` and `smrg`.
+    let gr0_base = unsafe { shadow.hooked(raw_gr0, SPACE_GR0) };
+    let mut avail_smrgs = Bitmask128::new();
+    avail_smrgs.set_lowest_n_bits(4);
+    let mut avail_cbs = Bitmask128::new();
+    avail_cbs.set_lowest_n_bits(4);
+    let params = SmmuParams {
+        name: "SMMU@smr_panic_test",
+        op_mode: ArmSmmuMode::Enforced,
+        num_smrgs: 4,
+        num_cbs: 4,
+        available_smrgs: &avail_smrgs,
+        available_cbs: &avail_cbs,
+        gr0_base,
+        gr1_base: SmmuMmio::null(),
+        pa_size: TcrIps::Bits48,
+        t0sz: DEFAULT_TCR_T0SZ,
+        cb0_base: SmmuMmio::null(),
+        reg_page_size: 4096,
+    };
+    let Ok(smrg) =
+        StreamMatchRegGroup::create_and_lockdown(&params, 0, SmrValue::new(0x0123, 0x0003))
+    else {
+        return false;
+    };
+    let mut smrg = TestSmrg(smrg);
+    smrg.enable_for_context_bank(params.name, 1);
+
+    // Simulate hardware treating `ID` bit 8 as RAZ/WI while `RegShadow` retains `0x0123`.
+    gr0::Smr::from_value(0).set_valid(1).set_mask(0x0003).set_id(0x0023).write_at(&raw_gr0, 0);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        smrg.check_smr_honored(params.name);
+    }));
+    check!(caught.is_err());
+    // Hardware `SMR0` must be cleared to `0` *before* panicking so no wrong stream stays live.
+    check_eq!(gr0::Smr::read_at(&raw_gr0, 0).reg_value(), 0);
+
+    smrg.disable();
     true
 }
 

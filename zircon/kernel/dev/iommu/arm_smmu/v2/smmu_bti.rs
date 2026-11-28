@@ -529,6 +529,9 @@ impl SmmuV2Bti {
         for smrg in guard.smrg_list().iter() {
             shadow.hw_replay_smrg(&smmu.gr0_base(), smrg.smrg_ndx());
             shadow.set_smrg_live(smrg.smrg_ndx(), true);
+            if *guard.mode() != BtiMode::Adopted {
+                smrg.check_smr_honored(smmu.name());
+            }
         }
     }
 
@@ -1295,7 +1298,7 @@ impl SmmuV2Bti {
         // context bank, so enable all stream match registers and point them at our context bank.
         if target_mode != BtiMode::Shutdown {
             for smrg in guard.as_mut().smrg_list_mut().iter_mut() {
-                smrg.enable_for_context_bank_pinned(cb_ndx);
+                smrg.enable_for_context_bank_pinned(smmu_name, cb_ndx);
             }
         }
 
