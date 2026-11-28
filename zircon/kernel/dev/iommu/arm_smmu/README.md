@@ -618,9 +618,9 @@ associated with the SMMU instance (except as noted under Initialization).  User
 mode will not be able to access either the MMIO registers, nor any of the
 assigned SMMU IRQs.
 
-NOTE: Enforced mode needs stage 1 translation.  If it is requested for an SMMU
-which does not implement stage 1 (`IDR0.S1TS == 0`), the driver logs a warning
-and operates that instance in passthru mode instead.
+NOTE: Both enforced and passthru modes configure stage 1 context banks.  Outside
+`disabled` mode, an SMMUv2 which does not implement stage 1 (`IDR0.S1TS == 0`)
+is refused with `ZX_ERR_NOT_SUPPORTED`.
 
 ### Kernel Driver Internals
 

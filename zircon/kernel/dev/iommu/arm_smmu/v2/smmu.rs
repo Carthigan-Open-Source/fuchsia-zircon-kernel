@@ -1447,28 +1447,26 @@ impl SmmuV2 {
             return Err(Status::NOT_SUPPORTED);
         }
 
-        // Compute the base address of the other register banks we plan to use. See
-        // Section 8.1 for the details of the register address space.
         // Figure out what our operating mode should be based on our address and the
         // Zircon boot option.
-        let mut op_mode = SmmuEnv::boot_option_smmu_mode(Some(self.phys_reg_base));
+        let op_mode = SmmuEnv::boot_option_smmu_mode(Some(self.phys_reg_base));
 
-        // If "Enforced" has been selected, but this SMMU instance does not support
-        // translation, we will need to downgrade to Bypass mode.
-        //
-        // (Giving less isolation than was asked for, with a warning, rather than refusing the
-        // instance. No hardware which takes this path has been tried yet: every SMMUv2 this
-        // driver has run on has stage 1. Worth deciding again when one turns up.)
-        if op_mode == ArmSmmuMode::Enforced && idr0.s1ts() == 0 {
+        // Every context bank this driver sets up — even in `Passthru` mode, via
+        // `ContextBank::set_mode` / `BtiMode::Bypass` — is a stage-1 context bank, so an SMMUv2
+        // without stage-1 translation (`IDR0.S1TS == 0`) is refused outside `Disabled` mode.
+        if op_mode != ArmSmmuMode::Disabled && idr0.s1ts() == 0 {
             dprintf!(
                 INFO,
-                "WARNING - {} does not support Stage 1 Translation, but fully enforced operation \
-                 was requested.  Downgrading to passthru mode.\n",
-                self.name()
+                "ERROR - {} does not support Stage 1 Translation (IDR0 {:#010x}), which this \
+                 driver requires\n",
+                self.name(),
+                idr0.reg_value()
             );
-            op_mode = ArmSmmuMode::Passthru;
+            return Err(Status::NOT_SUPPORTED);
         }
 
+        // Compute the base address of the other register banks we plan to use. See
+        // Section 8.1 for the details of the register address space.
         let page_size = self.reg_page_size();
         let reg_size = page_size * self.reg_page_cnt();
         let frame_size = 2 * reg_size;
@@ -1546,6 +1544,22 @@ impl SmmuV2 {
                  (IDR2 {:#010x})\n",
                 self.name(),
                 idr2.reg_value()
+            );
+            return Err(Status::NOT_SUPPORTED);
+        }
+
+        // Stage-2-only context banks (`IDR1.NUMS2CB`, valid when `IDR0.S2TS != 0`, IHI 0062D.c
+        // sections 2.6.1 and 9.6.1) are grouped together starting at context bank 0. Because this
+        // driver programs every bank from index 0 as a stage-1 AArch64 bank, refuse any SMMUv2
+        // with stage-2-only banks before writing to hardware.
+        if op_mode != ArmSmmuMode::Disabled && idr0.s2ts() != 0 && idr1.nums2cb() != 0 {
+            dprintf!(
+                INFO,
+                "ERROR - {} has {} stage-2-only context bank(s) (IDR1 {:#010x}), which this \
+                 driver does not support\n",
+                self.name(),
+                idr1.nums2cb(),
+                idr1.reg_value()
             );
             return Err(Status::NOT_SUPPORTED);
         }
