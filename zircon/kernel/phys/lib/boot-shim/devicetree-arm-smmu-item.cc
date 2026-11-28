@@ -154,14 +154,9 @@ devicetree::ScanState ArmDevicetreeSmmuItem::OnNode(const devicetree::NodePath& 
   // Look for the base address register definition.  This is an _absolute_
   // minimum for this node to be a valid SMMU.
   auto [reg, phandle] = decoder.FindProperties("reg", "phandle");
-  if (!reg) {
-    OnError("SMMU `reg` property is missing.\n");
-    return devicetree::ScanState::kDoneWithSubtree;
-  }
-
-  auto reg_prop = reg->AsReg(decoder);
-  if (reg_prop->size() < 1) {
-    OnError("SMMU `reg` property is empty.\n");
+  std::optional<devicetree::RegProperty> reg_prop = reg ? reg->AsReg(decoder) : std::nullopt;
+  if (!reg_prop || reg_prop->size() < 1) {
+    OnError("SMMU `reg` property is missing, malformed or empty.\n");
     return devicetree::ScanState::kDoneWithSubtree;
   }
 

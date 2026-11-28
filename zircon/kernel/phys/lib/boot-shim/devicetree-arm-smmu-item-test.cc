@@ -283,6 +283,27 @@ TEST_F(ArmDevicetreeSmmuItemTest, BadIrqIndex) {
   DoBasicTest("smmu_bad_irq.dtb", {&kExpected});
 }
 
+// An SMMU node whose `reg` property does not fit the parent's cell counts is
+// skipped on both passes without affecting valid SMMU nodes that follow it.
+TEST_F(ArmDevicetreeSmmuItemTest, BadReg) {
+  constexpr zbi_dcfg_arm_smmu_v2_driver_t kExpected{
+      .mmio_phys = 0xabcd000,
+      .num_context_banks_override = 0,
+      .num_smr_override = 0,
+      .irq_cnt = 2,
+      .global_irq_cnt = 1,
+      .irqs =
+          {
+              {.num = 0x24, .flags = 0x04},
+              {.num = 0x25, .flags = 0x04},
+          },
+      .handoff_smr_cnt = 0,
+      .handoff_smrs{},
+  };
+
+  DoBasicTest("smmu_bad_reg.dtb", {&kExpected});
+}
+
 // Test a situation where we expect to have multiple SMMUs in the same devicetree.
 TEST_F(ArmDevicetreeSmmuItemTest, Multi) {
   constexpr zbi_dcfg_arm_smmu_v2_driver_t kFirst{
