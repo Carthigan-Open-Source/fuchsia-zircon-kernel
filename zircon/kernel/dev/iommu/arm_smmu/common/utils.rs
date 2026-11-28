@@ -256,9 +256,9 @@ impl IntoIterator for &Bitmask128 {
 /// ------------+-------------+---------+----------+----------+---------------------------------
 /// Translation | S1TS2Bypass |    1    |    0     |    1     | MMU enabled, TTBR0 enabled
 /// Bypass      | S1TS2Bypass |    0    |    1     |    1     | MMU + TTBRs Disabled
-/// Fault       | S1TS2Bypass |    1    |    0     |    0     | MMU enabled, TTBRs disabled
+/// Fault       | S1TS2Bypass |    1    |    1     |    1     | MMU enabled, TTBRs disabled
 /// Adopted     |    ???      |   ???   |   ???    |   ???    | Register config at adoption.
-/// Shutdown    | S1TS2Bypass |    1    |    0     |    0     | Same as fault, deny all access.
+/// Shutdown    | S1TS2Bypass |    1    |    1     |    1     | Same as fault, deny all access.
 /// ```
 ///
 /// Note that all of the modes (except adopted) use Stage 1 Translate, Stage 2 Bypass as their

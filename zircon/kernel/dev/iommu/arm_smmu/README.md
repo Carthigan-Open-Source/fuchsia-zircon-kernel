@@ -1136,11 +1136,13 @@ inherits from whatever a bootloader or firmware left:
   such a bank is written whole, from values the driver chose, without being read first
   (`ContextBank::disable_regs`, which lists each field and why it has the value it has). That
   includes the 48-bit address space, `TCR2.PASize` (the stage 1 output address size, from
-  `IDR2.OAS`, at most 48 bits), `TCR2.SEP` (no sign extension of input addresses), `TCR2.HA` and
-  `HD` clear (the SMMU never writes to the translation tables), how the tables are read, and
-  the memory attributes. `ACTLR` is the exception because it is IMPLEMENTATION DEFINED: the
-  driver has no value of its own for it, and its reset value carries settings which matter on
-  real hardware.
+  `IDR2.OAS`, at most 48 bits), `TCR2.SEP = 0b111`, `TCR2.HA` and `HD` clear (the SMMU never
+  writes to the translation tables), how the tables are read, and the memory attributes. With
+  `TCR2.SEP = 0b111`, the sign bit is taken from where the upstream bus has it — bit 48 on a 49-bit
+  bus, zero-extended on narrower buses, and unchanged on a 64-bit bus — so every
+  `[0, 2^(64 - T0SZ))` address stays in `TTBR0`. `ACTLR` is the exception because it is
+  IMPLEMENTATION DEFINED: the driver has no value of its own for it, and its reset value carries
+  settings which matter on real hardware.
   A device's own transaction attributes (memory type, shareability, allocation hints) are meant
   to go downstream as the device presented them, since none of them can let it reach memory it
   should not. `CBAR` is therefore written so that its stage 2 attribute step changes nothing
