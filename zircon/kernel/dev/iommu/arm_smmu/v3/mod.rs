@@ -76,7 +76,7 @@ pub(crate) use event_queue::{EVENTQ_MAX_LOG2SIZE, EventQueue};
 #[allow(unused_imports)]
 pub(crate) use smmu::{
     SmmuV3, ZBI_ARM_SMMU_V3_FLAGS_COMBINED_IRQ, ZBI_ARM_SMMU_V3_MAX_HANDOFF_STREAM_IDS,
-    ZbiDcfgArmSmmuV3Driver, ZxIommuDescArmSmmu,
+    ZbiDcfgArmSmmuV3Driver, zx_iommu_desc_arm_smmu_t,
 };
 #[allow(unused_imports)]
 pub(crate) use smmu_bti::SmmuV3Bti;

@@ -117,10 +117,15 @@ impl Iommu {
                 }
             }
             #[cfg(target_arch = "aarch64")]
-            zx_types::ZX_IOMMU_TYPE_ARM_SMMU => match crate::arm_smmu::v2::SmmuV2::fetch(desc)? {
-                Some(smmu) => Ok(Self::ArmSmmuV2(smmu)),
-                None => StubIommu::create().map(Self::Stub),
-            },
+            zx_types::ZX_IOMMU_TYPE_ARM_SMMU => {
+                if desc.len() != core::mem::size_of::<zx_types::zx_iommu_desc_arm_smmu_t>() {
+                    return Err(Status::INVALID_ARGS);
+                }
+                match crate::arm_smmu::v2::SmmuV2::fetch(desc)? {
+                    Some(smmu) => Ok(Self::ArmSmmuV2(smmu)),
+                    None => StubIommu::create().map(Self::Stub),
+                }
+            }
             _ => Err(Status::NOT_SUPPORTED),
         }
     }

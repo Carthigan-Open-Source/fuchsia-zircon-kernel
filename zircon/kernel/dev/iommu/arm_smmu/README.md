@@ -532,14 +532,15 @@ outright — for example no stream matching, `IDR0.NUMIRPT != 1`,
 — is not created even in this mode.)  Any attempt by user-mode to create an
 IOMMU Dispatcher backed by a disabled SMMU will succeed, however an instance of
 the stub IOMMU (`../stub.rs`) will be substituted instead and stub-iommu
-behavior will be in effect.  When disabled is the default mode, a request which
-is malformed or whose base address matches no instance gets a stub IOMMU; if an
-instance is found, its own mode decides (so with `disabled,<base>=passthru`, a
-request for `<base>` binds the real `SmmuV2` and a second request fails with
-`ZX_ERR_ALREADY_BOUND`).  When only a specific instance has been disabled, a
-request must still be well formed and name an instance the kernel knows.
-User-mode drivers will be allowed to access both MMIO and IRQ resources which
-would otherwise be reserved for the kernel driver.  The primary purpose of
+behavior will be in effect.  The 8-byte `zx_iommu_desc_arm_smmu_t` descriptor
+size is always validated (`ZX_ERR_INVALID_ARGS`); when disabled is the default
+mode, a well-sized request whose base address matches no instance gets a stub
+IOMMU, while a matching instance's own mode decides (so with
+`disabled,<base>=passthru`, a request for `<base>` binds the real `SmmuV2` and a
+second request fails with `ZX_ERR_ALREADY_BOUND`).  When only a specific
+instance has been disabled, a request must still name an instance the kernel
+knows.  User-mode drivers will be allowed to access both MMIO and IRQ resources
+which would otherwise be reserved for the kernel driver.  The primary purpose of
 "disabled" mode is to provide a bringup path where the kernel driver can be
 checked in while still delegating SMMU control to the user-mode driver
 framework.  A secondary benefit is that it lets the kernel SMMU console examine

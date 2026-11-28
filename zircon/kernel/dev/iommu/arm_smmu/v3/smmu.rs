@@ -95,17 +95,7 @@ impl Default for ZbiDcfgArmSmmuV3Driver {
 zr::static_assert!(core::mem::size_of::<ZbiDcfgArmSmmuV3Driver>() == 160);
 zr::static_assert!(core::mem::align_of::<ZbiDcfgArmSmmuV3Driver>() == 8);
 
-/// IOMMU descriptor for fetching an ARM SMMU instance via `zx_iommu_create`. The same layout
-/// serves SMMUv2 and SMMUv3.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ZxIommuDescArmSmmu {
-    /// Physical base address of the SMMU instance to bind.
-    pub register_base: u64,
-}
-
-zr::static_assert!(core::mem::size_of::<ZxIommuDescArmSmmu>() == 8);
-zr::static_assert!(core::mem::align_of::<ZxIommuDescArmSmmu>() == 8);
+pub use crate::arm_smmu::common::zx_iommu_desc_arm_smmu_t;
 
 // Kernel mutexes cannot be constructed in a `const` context, so the singleton's mutex is
 // constructed by an lk init hook.
@@ -567,27 +557,16 @@ impl SmmuV3 {
         Ok(instance)
     }
 
-    /// Looks up and binds an `SmmuV3` instance matching `desc` (a [`ZxIommuDescArmSmmu`]).
+    /// Looks up and binds an `SmmuV3` instance matching `desc` (a [`zx_iommu_desc_arm_smmu_t`]).
     ///
     /// Returns `Ok(Some(smmu))` when the SMMU is in `Passthru` or `Enforced` mode, or `Ok(None)`
     /// when the global or per-instance SMMU mode is `Disabled` (indicating the caller should
     /// substitute a `StubIommu`).
     pub fn fetch(desc: &[u8]) -> Result<Option<RefPtr<Self>>, Status> {
-        // When SMMUs are disabled by default, a request we cannot match to an instance gets a
-        // stub IOMMU rather than an error: the caller is on a system which, as far as it should
-        // be able to tell, has no SMMU.
-        //
-        // The default does not decide the answer for an instance we do find, though. The mode of
-        // a specific SMMU can be overridden by its base address, in either direction, and it is
-        // the instance's own mode which says whether it is in use (below).
-        let disabled_by_default = SmmuEnv::boot_option_smmu_mode(None) == ArmSmmuMode::Disabled;
-
         // Check our parameters, then go looking for an instance which was created
         // during kernel startup which has not already been bound by user-mode.
-        let Ok(bytes) = <[u8; core::mem::size_of::<ZxIommuDescArmSmmu>()]>::try_from(desc) else {
-            if disabled_by_default {
-                return Ok(None);
-            }
+        let Ok(bytes) = <[u8; core::mem::size_of::<zx_iommu_desc_arm_smmu_t>()]>::try_from(desc)
+        else {
             dprintf!(INFO, "Bad desc when fetching SMMUv3 ({:p}, {})\n", desc.as_ptr(), desc.len());
             return Err(Status::INVALID_ARGS);
         };
@@ -597,6 +576,14 @@ impl SmmuV3 {
         let Some(instance) =
             Self::find_instance(instance_guard.as_mut().token_mut(), register_base)
         else {
+            // When SMMUs are disabled by default, a request we cannot match to an instance gets a
+            // stub IOMMU rather than an error: the caller is on a system which, as far as it
+            // should be able to tell, has no SMMU.
+            //
+            // The default does not decide the answer for an instance we do find, though. The mode
+            // of a specific SMMU can be overridden by its base address, in either direction, and
+            // it is the instance's own mode which says whether it is in use (below).
+            let disabled_by_default = SmmuEnv::boot_option_smmu_mode(None) == ArmSmmuMode::Disabled;
             return if disabled_by_default { Ok(None) } else { Err(Status::NOT_FOUND) };
         };
 

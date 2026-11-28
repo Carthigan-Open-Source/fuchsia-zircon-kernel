@@ -22,6 +22,7 @@ pub(crate) mod vmsav8_64;
 pub(crate) use crate::iommu::EscapedName;
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) use constants::IOMMU_FLAG_PERM_EXECUTE;
+pub use constants::zx_iommu_desc_arm_smmu_t;
 pub(crate) use constants::{
     ALL_PERM_FLAGS, ArmSmmuMode, BtiPageLeakReason, DEFAULT_TCR_T0SZ, DEFAULT_TTBR0_ADDR_SPACE_SZ,
     INVALID_PADDR, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, InterruptPolarity,

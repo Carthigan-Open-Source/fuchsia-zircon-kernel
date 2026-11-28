@@ -60,7 +60,12 @@ pub enum ArmSmmuMode {
 }
 
 #[cfg(is_kernel)]
-pub use zx_types::{ZX_MAX_NAME_LEN, ZX_RSRC_KIND_MMIO};
+pub use zx_types::{ZX_MAX_NAME_LEN, ZX_RSRC_KIND_MMIO, zx_iommu_desc_arm_smmu_t};
+
+#[cfg(is_kernel)]
+zr::static_assert!(core::mem::size_of::<zx_iommu_desc_arm_smmu_t>() == 8);
+#[cfg(is_kernel)]
+zr::static_assert!(core::mem::align_of::<zx_iommu_desc_arm_smmu_t>() == 8);
 
 #[cfg(is_kernel)]
 pub use crate::dev_interrupt::{InterruptPolarity, InterruptTriggerMode};
