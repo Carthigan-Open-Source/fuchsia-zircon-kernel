@@ -2504,6 +2504,49 @@ pub fn test_irq_def() -> bool {
     true
 }
 
+/// Tests `IrqDef::valid` SPI-range (`32 <= num < 1020`) and single-flag trigger/polarity checks.
+pub fn test_irq_def_valid() -> bool {
+    use zbi::ArmSmmuIrqFlags;
+
+    use super::common::irq::IrqDef;
+
+    dprintf!(INFO, "[Backend: Rust->Rust] IrqDefValid\n");
+
+    let single_flags = [
+        ArmSmmuIrqFlags::RISING_EDGE,
+        ArmSmmuIrqFlags::FALLING_EDGE,
+        ArmSmmuIrqFlags::ACTIVE_HIGH,
+        ArmSmmuIrqFlags::ACTIVE_LOW,
+    ];
+
+    for flags in single_flags {
+        for bad_num in [0, 1, 16, 31, 1020, 1023, 1024, u32::MAX] {
+            check!(!IrqDef { num: bad_num, flags }.valid());
+        }
+        for good_num in [32, 33, 100, 1019] {
+            check!(IrqDef { num: good_num, flags }.valid());
+        }
+    }
+
+    check!(!IrqDef { num: 32, flags: ArmSmmuIrqFlags::empty() }.valid());
+    check!(
+        !IrqDef {
+            num: 32,
+            flags: ArmSmmuIrqFlags::RISING_EDGE.union(ArmSmmuIrqFlags::ACTIVE_HIGH),
+        }
+        .valid()
+    );
+    check!(
+        !IrqDef {
+            num: 32,
+            flags: ArmSmmuIrqFlags::RISING_EDGE.union(ArmSmmuIrqFlags::from_bits_retain(1 << 16)),
+        }
+        .valid()
+    );
+
+    true
+}
+
 /// In-kernel `k ut arm_smmu` test suite wrapping the version-neutral unit tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "arm_smmu")]
@@ -2632,6 +2675,12 @@ mod ktest_suite {
     #[test]
     fn poll_until() {
         unittest::assert_true!(super::test_poll_until());
+    }
+
+    /// Tests `IrqDef::valid` SPI-range (`32 <= num < 1020`) and flag checks.
+    #[test]
+    fn irq_def_valid() {
+        unittest::assert_true!(super::test_irq_def_valid());
     }
 
     /// Tests `SmmuWorker` scheduling, coalescing, `RERUN` serialization, and `stop` fencing.

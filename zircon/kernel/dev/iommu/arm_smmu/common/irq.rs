@@ -66,10 +66,15 @@ impl IrqDef {
         Self { num: irq.num, flags: irq.flags }
     }
 
-    /// Returns `true` if exactly one valid trigger/polarity bit is set in `self.flags`.
+    /// Returns `true` if `self.num` is in the GIC SPI INTID range (`32..1020`; numbers below 32
+    /// are SGIs/PPIs/invalid per `DcfgArmSmmuIrq::num`, and `1020..=1023` are special INTIDs) and
+    /// `self.flags` has a single valid trigger/polarity bit set and no unknown bits.
     #[inline]
     pub const fn valid(&self) -> bool {
-        self.flags.intersection(Self::TRIGGER_BITS).bits().count_ones() == 1
+        self.num >= 32
+            && self.num < 1020
+            && (self.flags.bits() & !Self::TRIGGER_BITS.bits()) == 0
+            && self.flags.intersection(Self::TRIGGER_BITS).bits().count_ones() == 1
     }
 
     /// Returns the [`InterruptTriggerMode`] for this IRQ.
