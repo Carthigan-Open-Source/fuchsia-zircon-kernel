@@ -113,6 +113,11 @@ pub struct SmmuV3Bti {
     // BTI gets there; see `handle_event_locked`.
     #[guarded_by(lock)]
     pub(crate) events_muted: bool,
+    /// Set once a hardware translation fault has been logged in the current quarantine epoch so
+    /// additional translation faults already queued before `CD.R` was cleared are dropped silently;
+    /// reset in `release_quarantine`.
+    #[guarded_by(lock)]
+    translation_fault_logged: bool,
 }
 
 // Manual implementation because `#[pin_data]` copies field attributes onto its internal
@@ -129,6 +134,20 @@ impl DoublyLinkedListContainable<Self> for SmmuV3Bti {
 unsafe impl Send for SmmuV3Bti {}
 // SAFETY: Shared references to `SmmuV3Bti` only mutate state under `pmt_lock` or `lock`.
 unsafe impl Sync for SmmuV3Bti {}
+
+/// Deferred console logging returned by [`SmmuV3Bti::handle_event_locked`] so the caller can
+/// emit console I/O after dropping `SmmuV3Bti::lock` (while still holding `SmmuV3::event_lock`).
+pub(crate) enum DeferredEventLog {
+    /// Nothing to log (shut down, already muted/aborted, or duplicate translation fault in the
+    /// current quarantine epoch).
+    None,
+    /// First event on an adopted bootloader handoff stream.
+    AdoptedHandoff { name: [u8; ZX_MAX_NAME_LEN] },
+    /// First hardware translation fault logged in the current quarantine epoch.
+    TranslationFault { name: [u8; ZX_MAX_NAME_LEN], entered_fault_mode: bool },
+    /// Non-translation-fault event that aborted all streams of this BTI.
+    AbortedStreams { name: [u8; ZX_MAX_NAME_LEN] },
+}
 
 struct BtiTlbInvalidator<'a> {
     bti: &'a SmmuV3Bti,
@@ -331,6 +350,7 @@ impl SmmuV3Bti {
             smmu: KCell::new(Some(RefPtr::from_ref(smmu))),
             name: KCell::new([0u8; ZX_MAX_NAME_LEN]),
             events_muted: KCell::new(false),
+            translation_fault_logged: KCell::new(false),
         }) {
             Ok(bti) => bti,
             Err(_) => {
@@ -639,9 +659,11 @@ impl SmmuV3Bti {
         let Some(smmu) = smmu_if_faulted else {
             return;
         };
-        smmu.process_events();
-
-        let smmu = {
+        // Hold `SmmuV3::event_lock` continuously across both the event drain and the
+        // `pmt_lock -> bti.lock` reset + `set_mode_locked` transition so no concurrent
+        // `event_worker` dispatch can race in between and re-enter fault mode or log a stale
+        // event after `translation_fault_logged` is cleared.
+        smmu.process_events_and_then(|| {
             ksync::lock!(let mut pmt_guard = self.lock_pmt_lock());
             ksync::lock!(let mut guard = self.lock_lock());
 
@@ -688,13 +710,12 @@ impl SmmuV3Bti {
                 // Reset our "quarantine" bookkeeping.
                 *pmt_guard.as_mut().quarantined_pmt_count_mut() = 0;
                 *pmt_guard.as_mut().quarantined_page_count_mut() = 0;
+                *guard.as_mut().translation_fault_logged_mut() = false;
 
                 let res = self.set_mode_locked(&mut guard, target_mode);
                 debug_assert!(res.is_ok());
             }
-
-            smmu
-        };
+        });
 
         // Unlike SMMUv2, there is no fault interrupt to re-enable: leaving fault mode restored
         // event recording for our context descriptor.
@@ -1144,7 +1165,12 @@ impl SmmuV3Bti {
     ///
     /// The device accessed an address it has no mapping for, or not that kind of access to. The
     /// BTI enters fault mode (`handle_fault_locked`), which on an enforced SMMU stops further
-    /// faults being recorded and leaves the BTI's mappings working, as in SMMUv2.
+    /// faults being recorded (`CD.R = 0`) and leaves the BTI's mappings working, as in SMMUv2.
+    /// Per-epoch deduplication (`translation_fault_logged`) ensures only the first hardware
+    /// translation fault in each quarantine epoch is logged — including when the BTI was already
+    /// in `BtiMode::Fault` (for example from a leaked-PMT quarantine) before the queued fault was
+    /// dispatched — while additional translation faults already queued before `CD.R = 0` took
+    /// effect are dropped silently until `zx_bti_release_quarantine`.
     ///
     /// # Everything else: the streams are aborted
     ///
@@ -1191,21 +1217,68 @@ impl SmmuV3Bti {
     pub(crate) fn handle_event_locked(
         &self,
         guard: &mut Pin<&mut SmmuV3BtiLockGuard<'_>>,
-        smmu: &SmmuV3,
         record: &EventRecord,
-    ) {
+    ) -> DeferredEventLog {
         // There is nothing to do for a BTI which has been shut down since the event.
         let mode = *guard.mode();
         if mode == BtiMode::Shutdown || guard.smmu().is_none() {
-            return;
+            return DeferredEventLog::None;
         }
 
         if mode == BtiMode::Adopted {
             if !*guard.events_muted() {
-                let name_buf = *guard.name();
+                *guard.as_mut().events_muted_mut() = true;
+                return DeferredEventLog::AdoptedHandoff { name: *guard.name() };
+            }
+            return DeferredEventLog::None;
+        }
+
+        // Our streams may be aborted already, by an earlier event or because this is a passthru
+        // BTI in fault mode. Then this record was in the queue before that took effect, and
+        // there is nothing more to do or to say.
+        if guard.streams().as_ref().is_none_or(|streams| streams.config() == SteConfig::Abort) {
+            return DeferredEventLog::None;
+        }
+
+        if record.is_translation_fault() {
+            if *guard.translation_fault_logged() {
+                return DeferredEventLog::None;
+            }
+            // Quiesce (`CD.R = 0`) before console I/O so a flooding device stops writing new
+            // event-queue records before we print (matching SMMUv2's quiesce-before-log ordering).
+            let entered_fault_mode = if mode != BtiMode::Fault {
+                self.handle_fault_locked(guard);
+                true
+            } else {
+                false
+            };
+            *guard.as_mut().translation_fault_logged_mut() = true;
+            return DeferredEventLog::TranslationFault { name: *guard.name(), entered_fault_mode };
+        }
+
+        let name = *guard.name();
+        // TODO(https://fxbug.dev/563107403): Consider attributing the event to the driver process
+        // and terminating it. Cutting off the device's access to memory through its BTI is enough
+        // for now.
+        self.abort_streams_locked(guard);
+        DeferredEventLog::AbortedStreams { name }
+    }
+
+    /// Emits console output for a hardware transition performed by [`Self::handle_event_locked`].
+    /// Called by [`SmmuV3::dispatch_event`] after dropping `SmmuV3Bti::lock` (while still holding
+    /// `SmmuV3::event_lock`).
+    pub(crate) fn log_deferred_event(
+        &self,
+        smmu: &SmmuV3,
+        record: &EventRecord,
+        deferred: DeferredEventLog,
+    ) {
+        match deferred {
+            DeferredEventLog::None => {}
+            DeferredEventLog::AdoptedHandoff { name } => {
                 let mut sid_buf = [0u8; 128];
                 let sid_str = self.render_sid_list(&mut sid_buf);
-                smmu.print_event(record, Some(Self::name_display(&name_buf)));
+                smmu.print_event(record, Some(Self::name_display(&name)));
                 dprintf!(
                     INFO,
                     "{}: WARNING - handoff StreamID(s) [{}] caused {} ({:#04x}). Handoff streams \
@@ -1215,73 +1288,70 @@ impl SmmuV3Bti {
                     event_code_to_string(record.code()),
                     record.code()
                 );
-                *guard.as_mut().events_muted_mut() = true;
             }
-            return;
-        }
-
-        // Our streams may be aborted already, by an earlier event or because this is a passthru
-        // BTI in fault mode. Then this record was in the queue before that took effect, and
-        // there is nothing more to do or to say.
-        if guard.streams().as_ref().is_none_or(|streams| streams.config() == SteConfig::Abort) {
-            return;
-        }
-
-        if record.is_translation_fault() {
-            let name_buf = *guard.name();
-            smmu.print_event(record, Some(Self::name_display(&name_buf)));
-            self.handle_fault_locked(guard);
-            return;
-        }
-
-        let name_buf = *guard.name();
-        let mut sid_buf = [0u8; 128];
-        let sid_str = self.render_sid_list(&mut sid_buf);
-        smmu.print_event(record, Some(Self::name_display(&name_buf)));
-        // TODO(https://fxbug.dev/563107403): Consider attributing the event to the driver process
-        // and terminating it. Cutting off the device's access to memory through its BTI is enough
-        // for now.
-        self.abort_streams_locked(guard);
-
-        struct OopsReportWriter<'a> {
-            buf: &'a mut [u8],
-            len: usize,
-        }
-        impl core::fmt::Write for OopsReportWriter<'_> {
-            fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                let avail = self.buf.len() - self.len;
-                let mut to_copy = s.len().min(avail);
-                while !s.is_char_boundary(to_copy) {
-                    to_copy -= 1;
+            DeferredEventLog::TranslationFault { name, entered_fault_mode } => {
+                #[cfg(not(is_kernel))]
+                crate::arm_smmu::common::host_env::record_v3_translation_fault_log();
+                smmu.print_event(record, Some(Self::name_display(&name)));
+                if entered_fault_mode {
+                    let mut sid_buf = [0u8; 128];
+                    let sid_str = self.render_sid_list(&mut sid_buf);
+                    dprintf!(
+                        INFO,
+                        "{}: BTI controlling StreamID(s) [{}] has entered fault mode.\n",
+                        smmu.name(),
+                        sid_str
+                    );
                 }
-                self.buf[self.len..self.len + to_copy].copy_from_slice(&s.as_bytes()[..to_copy]);
-                self.len += to_copy;
-                Ok(())
+            }
+            DeferredEventLog::AbortedStreams { name } => {
+                let mut sid_buf = [0u8; 128];
+                let sid_str = self.render_sid_list(&mut sid_buf);
+                smmu.print_event(record, Some(Self::name_display(&name)));
+
+                struct OopsReportWriter<'a> {
+                    buf: &'a mut [u8],
+                    len: usize,
+                }
+                impl core::fmt::Write for OopsReportWriter<'_> {
+                    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                        let avail = self.buf.len() - self.len;
+                        let mut to_copy = s.len().min(avail);
+                        while !s.is_char_boundary(to_copy) {
+                            to_copy -= 1;
+                        }
+                        self.buf[self.len..self.len + to_copy]
+                            .copy_from_slice(&s.as_bytes()[..to_copy]);
+                        self.len += to_copy;
+                        Ok(())
+                    }
+                }
+
+                let mut report_buf = [0u8; 512];
+                let mut writer = OopsReportWriter { buf: &mut report_buf, len: 0 };
+                let _ = core::fmt::Write::write_fmt(
+                    &mut writer,
+                    format_args!(
+                        "{}{}: BTI \"{}\" controlling StreamID(s) [{}] caused {} ({:#04x}), which \
+                         no correctly operating device or driver can. ALL DMA THROUGH THIS BTI IS \
+                         NOW ABORTED, including through its existing pins, until \
+                         zx_bti_release_quarantine. The driver should stop its device and be \
+                         restarted.\n",
+                        DRIVER_OOPS_BANNER,
+                        smmu.name(),
+                        Self::name_display(&name),
+                        sid_str,
+                        event_code_to_string(record.code()),
+                        record.code()
+                    ),
+                );
+                let report_len = writer.len;
+                // SAFETY: `OopsReportWriter::write_str` only ever appends whole UTF-8 characters
+                // to `report_buf[..report_len]`.
+                let report = unsafe { core::str::from_utf8_unchecked(&report_buf[..report_len]) };
+                SmmuEnv::print_driver_oops_report(report);
             }
         }
-
-        let mut report_buf = [0u8; 512];
-        let mut writer = OopsReportWriter { buf: &mut report_buf, len: 0 };
-        let _ = core::fmt::Write::write_fmt(
-            &mut writer,
-            format_args!(
-                "{}{}: BTI \"{}\" controlling StreamID(s) [{}] caused {} ({:#04x}), which no \
-                 correctly operating device or driver can. ALL DMA THROUGH THIS BTI IS NOW \
-                 ABORTED, including through its existing pins, until zx_bti_release_quarantine. \
-                 The driver should stop its device and be restarted.\n",
-                DRIVER_OOPS_BANNER,
-                smmu.name(),
-                Self::name_display(&name_buf),
-                sid_str,
-                event_code_to_string(record.code()),
-                record.code()
-            ),
-        );
-        let report_len = writer.len;
-        // SAFETY: `OopsReportWriter::write_str` only ever appends whole UTF-8 characters to
-        // `report_buf[..report_len]`.
-        let report = unsafe { core::str::from_utf8_unchecked(&report_buf[..report_len]) };
-        SmmuEnv::print_driver_oops_report(report);
     }
 
     // Enters fault mode and aborts every stream of this BTI. See `handle_event_locked`.
@@ -1314,24 +1384,12 @@ impl SmmuV3Bti {
         // Dispatchers should have a 'faulted' signal" in the top-level README.md for more details.
         //
         // There should be nothing for us to do if we are already shut down.
-        if *guard.mode() == BtiMode::Shutdown {
+        if *guard.mode() == BtiMode::Shutdown || guard.smmu().is_none() {
             return;
         }
-        let Some(smmu) = guard.smmu().clone() else {
-            return;
-        };
 
         let res = self.set_mode_locked(guard, BtiMode::Fault);
         debug_assert!(res.is_ok());
-
-        let mut sid_buf = [0u8; 128];
-        let sid_str = self.render_sid_list(&mut sid_buf);
-        dprintf!(
-            INFO,
-            "{}: BTI controlling StreamID(s) [{}] has entered fault mode.\n",
-            smmu.name(),
-            sid_str
-        );
     }
 
     /// Returns the context descriptor slot index under `guard` (or `u32::MAX` if none).

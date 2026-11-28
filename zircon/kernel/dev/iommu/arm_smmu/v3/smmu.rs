@@ -27,7 +27,8 @@ use crate::arm_smmu::common::env::SmmuWorker;
 use crate::arm_smmu::common::irq::{IrqDef, configure_failure_hint};
 use crate::arm_smmu::common::utils::{Bitmask128, BtiMode};
 use crate::arm_smmu::common::{
-    ArmSmmuMode, EscapedName, PAGE_SIZE_USIZE, SmmuEnv, SmmuRawMutex, SmmuRawSpinLock, ZX_RSRC_KIND_MMIO,
+    ArmSmmuMode, EscapedName, PAGE_SIZE_USIZE, SmmuEnv, SmmuRawMutex, SmmuRawSpinLock,
+    ZX_RSRC_KIND_MMIO,
 };
 use crate::arm_smmu::v3::command_queue::CommandQueue;
 use crate::arm_smmu::v3::context_descriptor::ContextDescriptor;
@@ -1620,6 +1621,15 @@ impl SmmuV3 {
         let _ = self.process_events_bounded(None);
     }
 
+    /// Drains every pending event record under `event_lock`, then runs `f` while still holding
+    /// `event_lock` so no concurrent event-worker dispatch can interleave between the drain and
+    /// `f`.
+    pub(crate) fn process_events_and_then<R>(&self, f: impl FnOnce() -> R) -> R {
+        ksync::lock!(let mut event_guard = self.lock_event_lock());
+        let _ = self.process_events_bounded_locked(&mut event_guard, None);
+        f()
+    }
+
     /// Drains up to [`MAX_BATCHES_PER_DPC_TURN`] batches of pending event records under
     /// `event_lock`, re-scheduling `event_worker` if more records remain.
     pub(crate) fn drain_events_bounded(&self) {
@@ -1634,6 +1644,14 @@ impl SmmuV3 {
     /// turn.
     fn process_events_bounded(&self, max_batches: Option<usize>) -> bool {
         ksync::lock!(let mut event_guard = self.lock_event_lock());
+        self.process_events_bounded_locked(&mut event_guard, max_batches)
+    }
+
+    fn process_events_bounded_locked(
+        &self,
+        event_guard: &mut core::pin::Pin<&mut SmmuV3EventLockGuard<'_>>,
+        max_batches: Option<usize>,
+    ) -> bool {
         let mut batches_dispatched = 0usize;
         loop {
             let mut records = [EventRecord::default(); EVENT_RING_SIZE];
@@ -1709,7 +1727,7 @@ impl SmmuV3 {
                 return false;
             }
             for record in &records[..count] {
-                self.dispatch_event(&mut event_guard, record);
+                self.dispatch_event(event_guard, record);
             }
             batches_dispatched += 1;
         }
@@ -1731,10 +1749,15 @@ impl SmmuV3 {
         };
 
         if let Some(bti) = target {
-            // What the BTI does about it, and what it logs, depends on the event and on the
-            // BTI. It may have been shut down since we found it; it then ignores the event.
-            ksync::lock!(let mut bti_guard = bti.lock_lock());
-            bti.handle_event_locked(&mut bti_guard, self, record);
+            // What the BTI does about it depends on the event and on the BTI. It may have been
+            // shut down since we found it; it then ignores the event. Perform the hardware state
+            // transition under `bti.lock`, then emit console I/O after dropping `bti.lock` (while
+            // still holding `event_lock`).
+            let deferred_log = {
+                ksync::lock!(let mut bti_guard = bti.lock_lock());
+                bti.handle_event_locked(&mut bti_guard, record)
+            };
+            bti.log_deferred_event(self, record, deferred_log);
         } else {
             // No BTI owns the stream, which should not happen, for these reasons:
             //

@@ -215,17 +215,21 @@ and quarantine release cannot overtake a batch popped after `irq_lock` was dropp
 dispatches at most four 32-record batches (one full 128-record `EVENTQ`) before yielding back to
 the DPC queue if more remain. For each record, `dispatch_event` (called from
 `process_events_bounded`) finds the BTI which owns its stream in the `SmmuV3`'s list and hands it
-the record; the BTI logs it and acts on it. (A record for a BTI which has been shut down since,
-whose handoff events are muted, or whose streams are aborted already is dropped without a log
-line, and records for a stream no BTI owns are logged at a limited rate.) When it has nothing left
-it takes whatever is still in the hardware's queue, and when that is empty it unmasks the
-interrupt.
+the record; the BTI acts on it under `bti.lock` and then logs it after dropping `bti.lock` (while
+still holding `event_lock`). (A record for a BTI which has been shut down since, whose handoff
+events are muted, whose streams are aborted already, or which is a subsequent translation fault
+after one has already been logged in the current quarantine epoch is dropped without a log line;
+records for a stream no BTI owns are logged at a limited rate.) When it has nothing left it takes
+whatever is still in the hardware's queue, and when that is empty it unmasks the interrupt.
 
 What a BTI does about an event depends on the event (`SmmuV3Bti::handle_event_locked`):
 
 - **A translation fault** (an address with no mapping, or the wrong kind of access) puts the BTI
   in fault mode. On an enforced SMMU that stops further faults being recorded (`CD.R == 0`) and
-  leaves the BTI's mappings working.
+  leaves the BTI's mappings working. Only the first translation fault per quarantine epoch is
+  logged (even if the BTI was already in `BtiMode::Fault`, e.g. from a leaked-PMT quarantine,
+  when a queued translation fault arrives); additional translation faults already queued before
+  `CD.R == 0` took effect are dropped silently until `zx_bti_release_quarantine`.
 - **Anything else aborts every stream of the BTI**, on the first occurrence, until
   `zx_bti_release_quarantine`. These are events fault mode does not silence, and none of them can
   come from a device which is behaving: an ATS transaction when no stream has ATS enabled, a
