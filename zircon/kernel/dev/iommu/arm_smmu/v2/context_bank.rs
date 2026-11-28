@@ -111,7 +111,7 @@ pub const CBAR_MEMATTR_NO_EFFECT: u32 = 0b1111;
 pub const CBAR_BPSHCFG_NON_SHAREABLE: u32 = 0b11;
 
 /// `TCR2.SEP` value: take the sign bit of an input address from where the upstream bus has it
-/// (IHI 0062D.c sections 1.6.4 and 16.5.39). See `ContextBank::disable_regs_no_tlbi`.
+/// (IHI 0062D.c sections 1.6.4 and 16.5.39). See `ContextBank::disable_regs_before_ttbr`.
 pub const TCR2_SEP_UPSTREAM: u32 = 0b111;
 
 /// Fixed upper byte (`0x5A00`) ORed with `cb_ndx` to form a unique 16-bit ASID per Context Bank.
@@ -347,12 +347,17 @@ impl ContextBank {
         SmmuEnv::device_memory_barrier();
     }
 
+    /// Posts, without synchronizing, the invalidation of every TLB entry tagged `asid`.
+    fn tlb_post_invalidate_by_asid_at(asid: u16, cb_base: &SmmuMmio) {
+        Tlbiasid::from_value(0).set_asid(asid as u32).write_to(cb_base);
+    }
+
     /// Invalidates all TLB entries tagged with `asid` via `cb_base` and synchronizes completion.
     fn tlb_invalidate_by_asid_at(asid: u16, cb_base: &SmmuMmio) {
         // Note that the `asid` passed here does not necessarily have to be the same as the ASID
         // assigned to this context bank in the registers pointed to by `cb_base`, however they
         // currently always should be.
-        Tlbiasid::from_value(0).set_asid(asid as u32).write_to(cb_base);
+        Self::tlb_post_invalidate_by_asid_at(asid, cb_base);
         Self::tlb_sync_invalidate_operation(cb_base);
     }
 
@@ -738,10 +743,11 @@ impl ContextBank {
             return;
         }
 
-        // Start by disabling ourselves at the register level. During operation, we expect to only
-        // ever see the following mode transitions:
+        // Start by ensuring the bank is disabled at the register level. During operation, we
+        // expect to only ever see the following mode transitions:
         //
-        // 1) Initial register state (unknown) -> Initial desired mode (fault/bypass/translate)
+        // 1) Initial register state (`Invalid`, already disabled by `create_and_lockdown`) ->
+        //    Initial desired mode (fault/bypass/translate/shutdown)
         // 2) Current mode -> Shutdown
         // 3) Non-faulting mode (bypass/translate) -> Fault mode
         // 4) Fault mode -> Non-faulting mode (bypass/translate)
@@ -750,10 +756,23 @@ impl ContextBank {
         // from quarantine states respectively.
         //
         // In no situation should we ever go from a non-faulting mode to another non-faulting mode.
-        // Because of this, it should always be safe to first unconditionally disable all access at
-        // the register level. This is either already the case (because we are in a faulting mode),
-        // or it needs to become the case (because we are about to switch to a faulting mode).
-        Self::disable_regs(self.gr1_base, self.cb_base, self.cb_ndx, self.pa_size);
+        // When `self.mode` is `Invalid` (just created by `create_and_lockdown`) or `Fault` (which
+        // entered via `disable_regs`), all bank registers and TLBs are already in the clean
+        // disabled state, so only fault status/syndrome needs clearing on exit from `Fault` (a
+        // device may have faulted again while quarantined).
+        if matches!(self.mode, BtiMode::Invalid | BtiMode::Fault) {
+            if self.mode == BtiMode::Fault {
+                // On `Fault -> Shutdown`, also clear `SCTLR.CFIE` (which console lockdown may
+                // have enabled while in `Fault`) so released banks always return to the pool in
+                // the uniform disabled state.
+                if target_mode == BtiMode::Shutdown {
+                    self.disable_fault_interrupt();
+                }
+                Self::clear_fault_regs(self.gr1_base, self.cb_base, self.cb_ndx);
+            }
+        } else {
+            Self::disable_regs(self.gr1_base, self.cb_base, self.cb_ndx, self.pa_size);
+        }
 
         // Our TTBRs are now all disabled.
         for ttbr in &mut self.ttbrs {
@@ -762,8 +781,9 @@ impl ContextBank {
             }
         }
 
-        // `disable_regs` has configured the bank for 64-bit addressing and a 48-bit address
-        // space with 4k pages, whether or not we are going to actually perform translation.
+        // `disable_regs` has configured the bank for 64-bit addressing and a `t0sz`-sized
+        // (`min(IDR2.UBS, 48)`-bit) address space with 4k pages, whether or not we are going to
+        // actually perform translation.
         self.addr_mode = AddrMode::Mode64Bit;
 
         // Finally, set up for our new mode of operation.
@@ -948,9 +968,15 @@ impl ContextBank {
         SmmuEnv::device_memory_barrier();
     }
 
-    /// Disables the hardware registers for context bank `cb_ndx` in `gr1_base` and `cb_base`
-    /// without issuing a per-bank TLB invalidation or clearing fault status.
-    fn disable_regs_no_tlbi(gr1_base: SmmuMmio, cb_base: SmmuMmio, cb_ndx: u32, pa_size: TcrIps) {
+    /// Writes the Stage-1 faulting control registers (`CBA2R`, `CBAR`, `TCR` with `EPD0 = EPD1 =
+    /// 1`, `TCR2` with `AS = 1`, `MAIR0`/`1`, `CONTEXTIDR`, and `SCTLR` with `M = 1`) before
+    /// `TTBR0`/`TTBR1` are zeroed.
+    fn disable_regs_before_ttbr(
+        gr1_base: SmmuMmio,
+        cb_base: SmmuMmio,
+        cb_ndx: u32,
+        pa_size: TcrIps,
+    ) {
         // Make sure we are configured as an AArch64 Stage-1 context (`CBA2R.VA64 = 1`,
         // `CBAR.TYPE = S1TS2Bypass`) before writing Stage-1 `TCR` and `TCR2`: `SMMU_CBn` decodes
         // according to `CBAR.TYPE` and `CBA2R.VA64` (for example, `SMMU_CBn_TCR2` at offset
@@ -1098,29 +1124,65 @@ impl ContextBank {
             //.set_wxn(0)   // - Disabled Writeable Execute Never
             //.set_uwxn(0)  // - Disabled Unprivileged Writeable Execute Never
             .write_to(&cb_base);
+    }
 
-        // Zero out the TTBR address fields and set their ASIDs to a value we never give a bank
-        // which translates (0xFFFF). Walks through both are already disabled in `TCR`, above,
-        // so nothing is looked up through these values and no TLB entry is made under that
-        // ASID; it is there so that an entry made under the bank's own ASID cannot be matched
-        // while the bank is disabled.
-        //
-        // Where a bank is given up for good (`SmmuV2Bti::set_mode_locked`, shutdown) its streams
-        // are disabled before we get here so no new transaction is routed to the bank. Where they
-        // are not, the bank was not walking a table to begin with.
+    /// Zeroes `TTBR0` and `TTBR1` base addresses and assigns `UNUSED_ASID` (`0xFFFF`) so no cached
+    /// TLB entry tagged with the bank's assigned ASID can match while the bank is disabled.
+    fn zero_ttbr_regs(cb_base: SmmuMmio) {
         Ttbr0_64Bit::from_value(0).set_asid(UNUSED_ASID as u64).write_to(&cb_base);
         Ttbr1_64Bit::from_value(0).set_asid(UNUSED_ASID as u64).write_to(&cb_base);
     }
 
-    /// Disables the hardware registers for context bank `cb_ndx` in `gr1_base` and `cb_base`,
-    /// purges any TLB entries tagged with its assigned ASID, and clears any latched fault status.
-    fn disable_regs(gr1_base: SmmuMmio, cb_base: SmmuMmio, cb_ndx: u32, pa_size: TcrIps) {
-        Self::disable_regs_no_tlbi(gr1_base, cb_base, cb_ndx, pa_size);
+    /// Disables the hardware registers for context bank `cb_ndx` in `gr1_base` and `cb_base`
+    /// without issuing a per-bank TLB invalidation or clearing fault status.
+    ///
+    /// Does not synchronize `TCR.EPD0`/`EPD1` before zeroing the TTBRs (IHI 0062D.c section 5.1);
+    /// callers must guarantee no stream is routed to the bank and must follow with a global TLB
+    /// invalidation + sync.
+    fn disable_regs_no_tlbi(
+        gr1_base: SmmuMmio,
+        cb_base: SmmuMmio,
+        cb_ndx: u32,
+        pa_size: TcrIps,
+        ) {
+        Self::disable_regs_before_ttbr(gr1_base, cb_base, cb_ndx, pa_size);
+        Self::zero_ttbr_regs(cb_base);
+    }
 
-        // Purge any TLB entries which _might_ still be around using our assigned ASID. This will
-        // call `SmmuEnv::device_memory_barrier` (which issues a `dsb sy` instruction on ARM) as a
-        // side effect.
-        Self::tlb_invalidate_by_asid_at(Self::asid_for_cb_ndx(cb_ndx), &cb_base);
+    /// Disables the hardware registers for context bank `cb_ndx` in `gr1_base` and `cb_base`,
+    /// purges any TLB entries tagged with its assigned ASID (and `UNUSED_ASID`), and clears any
+    /// latched fault status.
+    fn disable_regs(
+        gr1_base: SmmuMmio,
+        cb_base: SmmuMmio,
+        cb_ndx: u32,
+        pa_size: TcrIps
+    ) {
+        // Follow IHI 0062D.c section 5.1 ("Modifying the configuration of a translation context
+        // bank") and section 5.4.2 ("TLB maintenance operation processing"):
+        //
+        // 1. Write `CBA2R`, `CBAR`, `TCR` (`EPD0 = EPD1 = 1`), `TCR2` (`AS = 1`, before any 16-bit
+        //    ASID is passed to `TLBIASID`), `MAIR0`/`1`, `CONTEXTIDR`, and `SCTLR` (`M = 1`).
+        //    `SCTLR.M` stays `1` rather than clearing `SCTLR.M = 0` as section 5.1 assumes because
+        //    `disable_regs` is also called on `Passthru` `Bypass -> Fault` while `SMR.VALID == 1`,
+        //    where `SCTLR.M = 0` would transiently bypass streams instead of faulting them.
+        // 2. Post `TLBIASID(UNUSED_ASID)` and `TLBIASID(bank_asid)` followed by a single `TLBSYNC`
+        //    *before* zeroing `TTBR0`/`TTBR1`. Per section 5.4.2, a TLB synchronization operation
+        //    ensures that all preceding TLB invalidations are complete and that any translation
+        //    table walk that could allocate a matching entry (`bank_asid`) under the old `TCR`
+        //    has finished before subsequent register writes take effect, so hardware cannot combine
+        //    the old `TCR` (`EPD0 = 0`) with the new `TTBR0` (`base = 0`). `TLBIASID(UNUSED_ASID)`
+        //    is defensive (sharing the same `TLBSYNC` at zero extra sync cost).
+        // 3. Rewrite `TTBR0` and `TTBR1` to `0 | UNUSED_ASID` and issue a device memory barrier.
+        //    Because `EPD0 = EPD1 = 1` is already committed and synchronized, no new walks can
+        //    start under either ASID, so no second `TLBSYNC` is needed.
+        Self::disable_regs_before_ttbr(gr1_base, cb_base, cb_ndx, pa_size);
+        let bank_asid = Self::asid_for_cb_ndx(cb_ndx);
+        Self::tlb_post_invalidate_by_asid_at(UNUSED_ASID, &cb_base);
+        Self::tlb_invalidate_by_asid_at(bank_asid, &cb_base);
+
+        Self::zero_ttbr_regs(cb_base);
+        SmmuEnv::device_memory_barrier();
 
         // No fault is recorded in a bank which is being set up. The fault status and syndrome
         // registers are state like any other, and are not to be inherited either: a bank given
@@ -1418,13 +1480,23 @@ impl ContextBank {
         Ok(())
     }
 
-    /// Forces the internal mode of this context bank to `mode` during test teardown (e.g., to
-    /// transition an `Adopted` context bank to `Fault` before shutting it down).
+    /// Disables an `Adopted` context bank and transitions it directly to `Shutdown` during test
+    /// teardown.
     ///
-    /// Used by `SmmuV2::test_shutdown_and_destroy` (`#[cfg(test)]` / host tests) because `set_mode`
-    /// asserts that an `Adopted` context bank is never transitioned during normal operation.
+    /// Normal operation never transitions an `Adopted` bank (`set_mode` asserts against it), so
+    /// tests that adopt a bootloader bank (including Stage-2 or Ext32Bit banks) use this helper to
+    /// exercise `disable_regs` and cleanly release the bank before `Drop`.
     #[cfg(any(ktest, not(is_kernel)))]
-    pub(crate) fn force_mode_for_test(&mut self, mode: BtiMode) {
-        self.mode = mode;
+    pub(crate) fn release_adopted_for_test(&mut self) {
+        assert_eq!(self.mode, BtiMode::Adopted);
+        Self::disable_regs(self.gr1_base, self.cb_base, self.cb_ndx, self.pa_size);
+        for ttbr in &mut self.ttbrs {
+            ttbr.enabled = false;
+        }
+        self.addr_mode = AddrMode::Mode64Bit;
+        self.gr1_base = SmmuMmio::null();
+        self.cb_base = SmmuMmio::null();
+        self.ttbrs[0].ttbr_paddr = 0;
+        self.mode = BtiMode::Shutdown;
     }
 }

@@ -283,10 +283,9 @@ impl SmmuV2Bti {
     ///    fail) it turns off a stream match which the bootloader had enabled; what follows from
     ///    that is listed in the comment on the context bank failure in `adopt_smrg`.
     /// 2) A context bank which is not adopted goes through `set_mode(Shutdown)`, as it does
-    ///    whenever a BTI is shut down: `ContextBank::disable_regs` writes the whole bank again,
-    ///    with the values `create_and_lockdown` gave it. It ends in the state every released
-    ///    context bank is in: faulting, with table walks disabled. The SMRG is disabled
-    ///    throughout, so no stream can reach the context bank while it is rewritten. An adopted
+    ///    whenever a BTI is shut down: since `create_and_lockdown` already ran `disable_regs`
+    ///    (leaving the bank faulting with table walks disabled and TLBs invalidated), `set_mode`
+    ///    from `Invalid` simply releases the bank handle without rewriting registers. An adopted
     ///    context bank is given up without a register being touched (`abandon_adoption`); it
     ///    is still marked available, so `SmmuV2::lockdown` disables it afterwards.
     ///

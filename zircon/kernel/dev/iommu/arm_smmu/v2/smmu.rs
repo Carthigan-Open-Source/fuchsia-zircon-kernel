@@ -1232,41 +1232,51 @@ impl SmmuV2 {
                 pmt.release_pinned_memory();
             }
 
-            let mut handled_adopted_without_cb = false;
-            {
+            let is_adopted = {
                 ksync::lock!(let mut pmt_guard = bti.lock_pmt_lock());
-                ksync::lock!(let mut bti_guard = bti.lock_lock());
+                ksync::lock!(let bti_guard = bti.lock_lock());
                 *pmt_guard.as_mut().quarantined_pmt_count_mut() = 0;
                 *pmt_guard.as_mut().quarantined_page_count_mut() = 0;
                 *pmt_guard.as_mut().orphaned_mut() = false;
-                if *bti_guard.mode() == BtiMode::Adopted {
-                    if let Some(ref mut cb) = *bti_guard.as_mut().context_bank_mut() {
-                        cb.force_mode_for_test(BtiMode::Fault);
-                        *bti_guard.as_mut().mode_mut() = BtiMode::Fault;
-                    } else {
-                        // Adopted BTI in bypass/fault mode (no ContextBank): disable its SMRGs
-                        // directly.
+                *bti_guard.mode() == BtiMode::Adopted
+            };
+
+            if is_adopted {
+                let (removed, local_cb) = {
+                    ksync::lock!(let mut guard = self.lock_lock());
+                    let maybe_cb_ndx = {
+                        ksync::lock!(let bti_guard = bti.lock_lock());
+                        bti_guard.context_bank().as_ref().map(|cb| cb.cb_ndx())
+                    };
+                    if let Some(cb_ndx) = maybe_cb_ndx {
+                        self.shutdown_context_bank_irq(&guard, cb_ndx);
+                    }
+                    let local_cb = {
+                        ksync::lock!(let mut bti_guard = bti.lock_lock());
                         while let Some(mut smrg) = bti_guard.as_mut().smrg_list_mut().pop_front() {
+                            let ndx = smrg.smrg_ndx();
                             smrg.disable();
+                            guard.as_mut().available_smrgs_mut().set_bit(ndx);
+                        }
+                        let mut cb = bti_guard.as_mut().context_bank_mut().take();
+                        if let Some(ref mut cb) = cb {
+                            cb.release_adopted_for_test();
+                            guard.as_mut().available_cbs_mut().set_bit(cb.cb_ndx());
                         }
                         *bti_guard.as_mut().mode_mut() = BtiMode::Shutdown;
-                        handled_adopted_without_cb = true;
-                    }
-                }
-            }
-
-            if handled_adopted_without_cb {
-                let removed = {
-                    ksync::lock!(let mut guard = self.lock_lock());
+                        cb
+                    };
                     assert!(bti.in_container());
                     // SAFETY: `bti` was obtained from `self.bti_list` (the only list it can be
                     // linked in) and verified `in_container()` under `self.lock`.
-                    unsafe { guard.as_mut().bti_list_mut().erase(&*bti) }
+                    let removed = unsafe { guard.as_mut().bti_list_mut().erase(&*bti) };
+                    (removed, local_cb)
                 };
                 {
                     ksync::lock!(let mut bti_guard = bti.lock_lock());
                     *bti_guard.as_mut().smmu_mut() = None;
                 }
+                drop(local_cb);
                 drop(removed);
             } else {
                 bti.on_end_of_life();
@@ -3107,11 +3117,12 @@ impl SmmuV2 {
         // (below, under the BTI's lock).
         for ndx in 0..shadow.num_cbs() {
             let cb_base = self.any_cb_base(ndx);
+            // Disable `SCTLR` (`M = 0`) on every OS bank first so `CBA2R`/`CBAR`/`TCR2`/`ACTLR`
+            // are never rewritten while a post-reset bank has `SCTLR.M == 1`.
+            RegShadow::hw_disable_bank(&cb_base);
             if ndx >= self.num_cbs() || guard.available_cbs().test_bit(ndx) {
                 shadow.hw_replay_bank(&self.gr1_base(), &cb_base, ndx);
                 self.log_actlr_difference(shadow, ndx);
-            } else {
-                RegShadow::hw_disable_bank(&cb_base);
             }
         }
         // The rest of the global configuration other than `SMMU_sCR0`, and a defined (empty)

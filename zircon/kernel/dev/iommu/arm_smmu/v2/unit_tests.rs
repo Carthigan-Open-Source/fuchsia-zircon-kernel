@@ -403,9 +403,10 @@ impl Drop for TestCb<'_> {
     fn drop(&mut self) {
         if self.0.mode() != BtiMode::Shutdown {
             if self.0.mode() == BtiMode::Adopted {
-                self.0.force_mode_for_test(BtiMode::Fault);
+                self.0.release_adopted_for_test();
+            } else {
+                self.0.set_mode(self.1, BtiMode::Shutdown);
             }
-            self.0.set_mode(self.1, BtiMode::Shutdown);
         }
     }
 }
@@ -704,8 +705,7 @@ pub fn test_context_bank() -> bool {
     check_eq!(adopted_64.ttbrs()[0].first_valid_addr, 0);
     check_eq!(adopted_64.ttbrs()[0].last_valid_addr, (1u64 << 48) - 1);
     check_eq!(adopted_64.ttbrs()[0].ttbr_paddr, 0xabcd_0000);
-    adopted_64.force_mode_for_test(BtiMode::Fault);
-    adopted_64.set_mode(smmu.name, BtiMode::Shutdown);
+    adopted_64.release_adopted_for_test();
     drop(adopted_64);
 
     // (b) Stage-1 Ext32Bit translation (`VA64 = 0`, `TCR.EAE = 1`, `T0SZ = 2`, `T1SZ = 0`).
@@ -728,8 +728,7 @@ pub fn test_context_bank() -> bool {
     check_eq!(adopted_ext32.addr_mode(), AddrMode::Ext32Bit);
     check_eq!(adopted_ext32.ttbrs()[0].last_valid_addr, (1u64 << 30) - 1);
     check_eq!(adopted_ext32.ttbrs()[0].ttbr_paddr, 0x1234_0000);
-    adopted_ext32.force_mode_for_test(BtiMode::Fault);
-    adopted_ext32.set_mode(smmu.name, BtiMode::Shutdown);
+    adopted_ext32.release_adopted_for_test();
     drop(adopted_ext32);
 
     // (c) Stage-1 32-bit short-descriptor translation (`VA64 = 0`, `TCR.EAE = 0`, `T0SZ = 1`).
@@ -748,8 +747,7 @@ pub fn test_context_bank() -> bool {
     check_eq!(adopted_32.ttbrs()[1].first_valid_addr, 1u64 << 31);
     check_eq!(adopted_32.ttbrs()[1].last_valid_addr, 0xFFFF_FFFF);
     check_eq!(adopted_32.ttbrs()[0].ttbr_paddr, 0x5678_0000);
-    adopted_32.force_mode_for_test(BtiMode::Fault);
-    adopted_32.set_mode(smmu.name, BtiMode::Shutdown);
+    adopted_32.release_adopted_for_test();
     drop(adopted_32);
 
     // (d) Stage-2 Ext32Bit translation (`CBAR.TYPE = S2Translation`, `VA64 = 0`, `TCR.EAE = 1`,
@@ -771,8 +769,7 @@ pub fn test_context_bank() -> bool {
     check_eq!(adopted_s2_ext32.ttbrs()[0].first_valid_addr, 0);
     check_eq!(adopted_s2_ext32.ttbrs()[0].last_valid_addr, (1u64 << 40) - 1);
     check_eq!(adopted_s2_ext32.ttbrs()[0].ttbr_paddr, 0x9abc_0000);
-    adopted_s2_ext32.force_mode_for_test(BtiMode::Fault);
-    adopted_s2_ext32.set_mode(smmu.name, BtiMode::Shutdown);
+    adopted_s2_ext32.release_adopted_for_test();
     drop(adopted_s2_ext32);
 
     // (e) Stage-2 Ext32Bit translation with positive 4-bit signed `T0SZ = 0b0111` (`+7` -> 25-bit
@@ -790,8 +787,7 @@ pub fn test_context_bank() -> bool {
     check_eq!(adopted_s2_pos.ttbrs()[0].first_valid_addr, 0);
     check_eq!(adopted_s2_pos.ttbrs()[0].last_valid_addr, (1u64 << 25) - 1);
     check_eq!(adopted_s2_pos.ttbrs()[0].ttbr_paddr, 0xdef0_0000);
-    adopted_s2_pos.force_mode_for_test(BtiMode::Fault);
-    adopted_s2_pos.set_mode(smmu.name, BtiMode::Shutdown);
+    adopted_s2_pos.release_adopted_for_test();
     drop(adopted_s2_pos);
 
     // `ContextBank::disable_for_lockdown_at` skips per-bank `TLBIASID` while clearing fault regs,
@@ -815,6 +811,27 @@ pub fn test_context_bank() -> bool {
     check_eq!(s1cbr::Tlbiasid::read_from(&cb0_page).asid(), ContextBank::asid_for_cb_ndx(0) as u32);
     check_eq!(s1cbr::Ttbr0_64Bit::read_from(&cb0_page).asid(), UNUSED_ASID as u64);
     check_eq!(s1cbr::Fsr::read_from(&cb0_page).reg_value(), s1cbr::Fsr::CLEAR_ALL);
+
+    // Exiting `Fault` skips redundant `disable_regs` / `TLBIASID` while still clearing fault
+    // registers (and clearing `SCTLR.CFIE` on `Fault -> Shutdown`).
+    let Ok(cb_fault) = ContextBank::create_and_lockdown(&smmu, 0) else {
+        return false;
+    };
+    let mut cb_fault = TestCb(cb_fault, smmu.name);
+    cb_fault.set_mode(smmu.name, BtiMode::Bypass);
+    cb_fault.set_mode(smmu.name, BtiMode::Fault);
+    // Simulate a latched fault and console-lockdown `CFIE = 1` while in `Fault`.
+    s1cbr::Tlbiasid::from_value(0).write_to(&cb0_page);
+    s1cbr::Far::from_value(0x1234_0000).write_to(&cb0_page);
+    s1cbr::Fsr::from_value(u32::MAX).write_to(&cb0_page);
+    cb_fault.enable_fault_interrupt();
+    check_eq!(s1cbr::Sctlr::read_from(&cb0_page).cfie(), 1);
+    cb_fault.set_mode(smmu.name, BtiMode::Shutdown);
+    check_eq!(s1cbr::Tlbiasid::read_from(&cb0_page).asid(), 0);
+    check_eq!(s1cbr::Far::read_from(&cb0_page).faddr(), 0);
+    check_eq!(s1cbr::Fsr::read_from(&cb0_page).reg_value(), s1cbr::Fsr::CLEAR_ALL);
+    check_eq!(s1cbr::Sctlr::read_from(&cb0_page).cfie(), 0);
+    drop(cb_fault);
 
     true
 }
