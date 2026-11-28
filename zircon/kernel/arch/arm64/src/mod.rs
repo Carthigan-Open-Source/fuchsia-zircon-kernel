@@ -62,7 +62,7 @@ pub use mp::{
     arch_mp_send_ipi, arch_quirks_needs_arm_erratum_858921_mitigation, arch_register_mpid,
     arch_set_num_cpus, arm64_mpid,
 };
-pub use periphmap::{periph_paddr_to_vaddr, periph_vaddr_to_paddr};
+pub use periphmap::{periph_paddr_range_to_vaddr, periph_paddr_to_vaddr, periph_vaddr_to_paddr};
 pub(crate) use registers::{arm64_hw_breakpoint_count, arm64_hw_watchpoint_count};
 pub use secondary::{
     arm64_create_secondary_stack, arm64_free_secondary_stack, arm64_secondary_resume_start_paddr,

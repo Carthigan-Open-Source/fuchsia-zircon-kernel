@@ -26,15 +26,15 @@ use pin_init::{pin_data, pinned_drop};
 use zbi::{DcfgArmSmmuIrq, DcfgArmSmmuV2Driver};
 use zx_status::Status;
 
+#[cfg(ktest)]
+use crate::arm_smmu::common::DRIVER_TEST_OOPS_BANNER;
 use crate::arm_smmu::common::env::{SmmuWaitEvent, SmmuWorker};
 use crate::arm_smmu::common::irq::{IrqDef, configure_failure_hint};
 use crate::arm_smmu::common::utils::poll_until;
 use crate::arm_smmu::common::{
-    ArmSmmuMode, DRIVER_OOPS_BANNER, EscapedName, SmmuEnv, SmmuRawMutex, SmmuRawSpinLock,
-    ZX_RSRC_KIND_MMIO,
+    ArmSmmuMode, DRIVER_OOPS_BANNER, EscapedName, PAGE_SIZE_USIZE, SmmuEnv, SmmuRawMutex,
+    SmmuRawSpinLock, ZX_RSRC_KIND_MMIO,
 };
-#[cfg(ktest)]
-use crate::arm_smmu::common::{DRIVER_TEST_OOPS_BANNER, PAGE_SIZE_USIZE};
 use crate::arm_smmu::v2::context_bank::ContextBank;
 use crate::arm_smmu::v2::reg_shadow::{
     GlobalReg, MAX_SHADOWED, RegShadow, SPACE_CB0, SPACE_GR0, SPACE_GR1,
@@ -1334,29 +1334,35 @@ impl SmmuV2 {
     fn init(&self, config: &DcfgArmSmmuV2Driver) -> Result<(), Status> {
         ksync::lock!(let mut guard = self.lock_lock());
 
-        // First, find our register bank in the peripheral map and stash our virtual
-        // address to the registers. Then initialize our MMIO base for our global
-        // registers.
-        //
-        // TODO(johngro): this code currently assumes that if the first address
-        // exists, that all of the SMMU pages exist in the peripheral map. Some day
-        // we should:
-        // 1) Extend the peripheral map API to allow us to translate an address while
-        //    simultaneously confirming that at least X bytes exist in the map after
-        //    the translated address.
-        // 2) Start by asking for a single page. Use the ID registers to determine
-        //    the total size of the SMMU register bank.
-        // 3) Then compute how many context banks are available to us, and have not
-        //    been hidden by the secure side of things.
-        // 4) Finally, verify that we can access the subset of register pages that we
-        //    are supposed to be able to access.
-        let reg_vaddr = SmmuEnv::periph_paddr_to_vaddr(self.phys_reg_base);
+        if !self.phys_reg_base.is_multiple_of(8) {
+            dprintf!(
+                INFO,
+                "ERROR - SMMU@{:#010x} : register base is not 8-byte aligned\n",
+                self.phys_reg_base
+            );
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // First, find the initial 4 KiB page of our register bank in the peripheral map so we can
+        // read `IDR0..2`. Once `IDR1` gives the full register page size and count, verify below
+        // that the peripheral map covers the entire `2 * reg_size` aperture.
+        let reg_vaddr = SmmuEnv::periph_paddr_range_to_vaddr(self.phys_reg_base, PAGE_SIZE_USIZE);
         if reg_vaddr == 0 {
+            dprintf!(
+                INFO,
+                "ERROR - SMMU@{:#010x} : peripheral map does not cover initial GR0 page\n",
+                self.phys_reg_base
+            );
             return Err(Status::NO_RESOURCES);
         }
-        // SAFETY: `reg_vaddr` is the peripheral-map virtual address of `self.phys_reg_base`, and
-        // `Smmu` only issues read-only ID register probes through this initial `gr0_base`.
-        let gr0_base = unsafe { SmmuMmio::new(reg_vaddr) };
+        // SAFETY: `self.phys_reg_base` is 8-byte aligned and peripheral mappings preserve
+        // page-offset alignment, so `reg_vaddr` is non-zero and 8-byte aligned. `[reg_vaddr,
+        // reg_vaddr + PAGE_SIZE_USIZE)` lies within a single static/host-region peripheral-map
+        // entry for `self.phys_reg_base` valid for the lifetime of `self`. This handle is only
+        // used for read-only GR0 probes (ID registers at init, and—if retained in `Disabled` mode
+        // when the full frame is unmapped—read-only `Cr0`/`Cr2`, `Smr`/`S2cr`, and ID register
+        // accesses, all within the first `0x1000` bytes).
+        let gr0_base = unsafe { SmmuMmio::with_size(reg_vaddr, PAGE_SIZE_USIZE) };
 
         // Read and cache our ID registers, and compute our friendly name as we go.
         let idr0 = Idr0::read_from(&gr0_base);
@@ -1427,6 +1433,20 @@ impl SmmuV2 {
             }
         };
 
+        // Each context bank occupies one page within `cb0_base` (`reg_page_cnt()` pages).
+        if total_os_cbs > self.reg_page_cnt() as u32 {
+            dprintf!(
+                INFO,
+                "ERROR - {} invalid SMRG or context bank count \
+                 (NUMSMRG={}, NUMCB={}, reg_page_cnt={})\n",
+                self.name(),
+                num_smrgs,
+                total_os_cbs,
+                self.reg_page_cnt()
+            );
+            return Err(Status::NOT_SUPPORTED);
+        }
+
         // Compute the base address of the other register banks we plan to use. See
         // Section 8.1 for the details of the register address space.
         // Figure out what our operating mode should be based on our address and the
@@ -1451,17 +1471,41 @@ impl SmmuV2 {
 
         let page_size = self.reg_page_size();
         let reg_size = page_size * self.reg_page_cnt();
-        // SAFETY: `reg_vaddr` is the 8-byte-aligned (page-aligned) peripheral-map virtual address
-        // of `self.phys_reg_base`, which remains mapped for the kernel's lifetime; the arm64
-        // peripheral map covers `[reg_vaddr, reg_vaddr + 2 * reg_size)` for this SMMU's global
-        // and context bank register aperture, and all register writes issued through these handles
-        // uphold SMMU hardware/DMA invariants.
-        let (mut gr0_base, mut gr1_base, mut cb0_base) = unsafe {
-            (
-                SmmuMmio::with_size(reg_vaddr, page_size),
-                SmmuMmio::with_size(reg_vaddr + page_size, page_size),
-                SmmuMmio::with_size(reg_vaddr + reg_size, reg_size),
-            )
+        let frame_size = 2 * reg_size;
+        let full_vaddr = SmmuEnv::periph_paddr_range_to_vaddr(self.phys_reg_base, frame_size);
+        let (mut gr0_base, mut gr1_base, mut cb0_base) = if full_vaddr != 0 {
+            // SAFETY: `self.phys_reg_base` is 8-byte aligned (validated above) and `page_size` and
+            // `reg_size` are multiples of 4 KiB, so all three base addresses are non-zero and
+            // 8-byte aligned. `[full_vaddr, full_vaddr + 2 * reg_size)` lies within a single
+            // static/host-region peripheral-map entry for `self.phys_reg_base` valid for the
+            // lifetime of `self` (so `full_vaddr + page_size` and `full_vaddr + reg_size` cannot
+            // wrap), `reg_page_cnt() >= 2` ensures `2 * page_size <= reg_size` so `gr1_base` does
+            // not overlap `cb0_base`, and all register writes issued through these handles uphold
+            // SMMU hardware/DMA invariants.
+            unsafe {
+                (
+                    SmmuMmio::with_size(full_vaddr, page_size),
+                    SmmuMmio::with_size(full_vaddr + page_size, page_size),
+                    SmmuMmio::with_size(full_vaddr + reg_size, reg_size),
+                )
+            }
+        } else if op_mode == ArmSmmuMode::Disabled {
+            dprintf!(
+                INFO,
+                "WARNING - {} : peripheral map does not cover its full {:#x}-byte register frame \
+                 (disabled mode)\n",
+                self.name(),
+                frame_size
+            );
+            (gr0_base, SmmuMmio::null(), SmmuMmio::null())
+        } else {
+            dprintf!(
+                INFO,
+                "ERROR - {} : peripheral map does not cover its {:#x}-byte register frame\n",
+                self.name(),
+                frame_size
+            );
+            return Err(Status::NO_RESOURCES);
         };
 
         // Unless we are disabled, every register access from here on goes through the register

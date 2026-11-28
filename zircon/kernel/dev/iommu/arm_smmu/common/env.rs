@@ -844,6 +844,25 @@ impl SmmuEnv {
         }
     }
 
+    /// Converts a peripheral physical range `[paddr, paddr + len)` to its mapped virtual base
+    /// address (`0` if `len == 0`, `paddr + len` wraps, or the entire range is not covered by a
+    /// single peripheral mapping).
+    #[inline]
+    pub fn periph_paddr_range_to_vaddr(paddr: u64, len: usize) -> usize {
+        #[cfg(is_kernel)]
+        {
+            crate::arch_rs::periph_paddr_range_to_vaddr(
+                crate::kernel::types::PAddr::from(paddr),
+                len,
+            )
+            .map_or(0, |v| v.0)
+        }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::periph_paddr_range_to_vaddr(paddr, len)
+        }
+    }
+
     /// Converts a peripheral virtual address `vaddr` back to its physical address (`0` if
     /// unmapped).
     #[inline]

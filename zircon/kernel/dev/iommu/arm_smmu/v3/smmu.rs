@@ -27,7 +27,7 @@ use crate::arm_smmu::common::env::SmmuWorker;
 use crate::arm_smmu::common::irq::{IrqDef, configure_failure_hint};
 use crate::arm_smmu::common::utils::{Bitmask128, BtiMode};
 use crate::arm_smmu::common::{
-    ArmSmmuMode, EscapedName, SmmuEnv, SmmuRawMutex, SmmuRawSpinLock, ZX_RSRC_KIND_MMIO,
+    ArmSmmuMode, EscapedName, PAGE_SIZE_USIZE, SmmuEnv, SmmuRawMutex, SmmuRawSpinLock, ZX_RSRC_KIND_MMIO,
 };
 use crate::arm_smmu::v3::command_queue::CommandQueue;
 use crate::arm_smmu::v3::context_descriptor::ContextDescriptor;
@@ -823,24 +823,67 @@ impl SmmuV3 {
     fn init(&self, config: &ZbiDcfgArmSmmuV3Driver) -> Result<(), Status> {
         ksync::lock!(let mut guard = self.lock_lock());
 
-        // First, find our register frame in the peripheral map and stash our virtual
-        // address to the registers.
-        let reg_vaddr = SmmuEnv::periph_paddr_to_vaddr(self.phys_reg_base);
-        if reg_vaddr == 0 {
-            return Err(Status::NO_RESOURCES);
-        }
-        // SAFETY: `reg_vaddr` is the peripheral-map virtual address of `self.phys_reg_base`. The
-        // resulting `SmmuMmio` handles live only in `init_state` for the lifetime of this
-        // `SmmuV3`, and every MMIO access to this SMMU's register frame goes through this driver.
-        let (page0, page1) = unsafe {
-            (
-                SmmuMmio::with_size(reg_vaddr, SMMU_V3_REG_PAGE_SIZE),
-                SmmuMmio::with_size(reg_vaddr + SMMU_V3_PAGE1_OFFSET, SMMU_V3_REG_PAGE_SIZE),
-            )
-        };
-
         let (name_buf, name_len) = Self::format_smmu_name(self.phys_reg_base);
         let op_mode = SmmuEnv::boot_option_smmu_mode(Some(self.phys_reg_base));
+
+        if !self.phys_reg_base.is_multiple_of(8) {
+            dprintf!(
+                INFO,
+                "ERROR - SMMUv3@{:#010x} : register base is not 8-byte aligned\n",
+                self.phys_reg_base
+            );
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // Find our register frame in the peripheral map and verify that the entire 128 KiB
+        // Page 0 + Page 1 aperture is mapped. In `disabled` mode we never drive the hardware, so
+        // a mapping that covers Page 0's first 4 KiB but stops short of 128 KiB only logs a
+        // warning without failing `init`.
+        let full_vaddr =
+            SmmuEnv::periph_paddr_range_to_vaddr(self.phys_reg_base, SMMU_V3_REG_FRAME_SIZE);
+        let (page0, page1) = if full_vaddr != 0 {
+            // SAFETY: `self.phys_reg_base` is 8-byte aligned (validated above) and
+            // `SMMU_V3_PAGE1_OFFSET` is 64 KiB, so both bases are non-zero and 8-byte aligned.
+            // `[full_vaddr, full_vaddr + SMMU_V3_REG_FRAME_SIZE)` lies within a single
+            // static/host-region peripheral-map entry for `self.phys_reg_base` valid for the
+            // lifetime of `self`. The resulting handles live only in `init_state`, every MMIO
+            // access to this SMMU's register frame goes through this driver, and all register
+            // writes through `page0`/`page1` uphold SMMU hardware/DMA invariants.
+            unsafe {
+                (
+                    SmmuMmio::with_size(full_vaddr, SMMU_V3_REG_PAGE_SIZE),
+                    SmmuMmio::with_size(full_vaddr + SMMU_V3_PAGE1_OFFSET, SMMU_V3_REG_PAGE_SIZE),
+                )
+            }
+        } else if op_mode == ArmSmmuMode::Disabled {
+            let page0_vaddr =
+                SmmuEnv::periph_paddr_range_to_vaddr(self.phys_reg_base, PAGE_SIZE_USIZE);
+            if page0_vaddr == 0 {
+                return Err(Status::NO_RESOURCES);
+            }
+            dprintf!(
+                INFO,
+                "WARNING - SMMUv3@{:#010x} : peripheral map does not cover its full {:#x}-byte \
+                 register frame (disabled mode)\n",
+                self.phys_reg_base,
+                SMMU_V3_REG_FRAME_SIZE
+            );
+            // SAFETY: `self.phys_reg_base` is 8-byte aligned (validated above), so `page0_vaddr`
+            // is non-zero and 8-byte aligned. `[page0_vaddr, page0_vaddr + PAGE_SIZE_USIZE)` lies
+            // within a single static/host-region peripheral-map entry for `self.phys_reg_base`
+            // valid for the lifetime of `self`. The resulting handle lives only in `init_state`
+            // and is used only for read-only debug dumps in disabled mode.
+            unsafe { (SmmuMmio::with_size(page0_vaddr, PAGE_SIZE_USIZE), SmmuMmio::null()) }
+        } else {
+            dprintf!(
+                INFO,
+                "ERROR - SMMUv3@{:#010x} : peripheral map does not cover its {:#x}-byte register \
+                 frame\n",
+                self.phys_reg_base,
+                SMMU_V3_REG_FRAME_SIZE
+            );
+            return Err(Status::NO_RESOURCES);
+        };
 
         // SAFETY: `self` has not been published yet and we hold `self.lock`.
         unsafe {

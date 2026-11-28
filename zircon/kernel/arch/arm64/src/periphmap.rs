@@ -96,6 +96,22 @@ fn record_periph_ranges(_level: init::LkInitLevel) {
 
 init::lk_init_hook!(record_periph_ranges, record_periph_ranges, init::LK_INIT_LEVEL_EARLIEST);
 
+/// Returns `true` if `[addr, addr + len)` is non-empty (`len > 0`), does not wrap, and lies
+/// wholly within `[range_base, range_base + range_len)`.
+#[inline]
+fn contains(range_base: u64, range_len: u64, addr: u64, len: u64) -> bool {
+    if len == 0 || addr < range_base {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let Some(range_end) = range_base.checked_add(range_len) else {
+        return false;
+    };
+    end <= range_end
+}
+
 /// Address translation through the peripheral ranges, from a range's `src` address to its `dst`.
 trait PeriphUtil {
     fn src(r: &MappedMmioRange) -> u64;
@@ -107,26 +123,36 @@ trait PeriphUtil {
         addr.wrapping_sub(Self::src(range)).wrapping_add(Self::dst(range))
     }
 
-    /// Find the index (if any) of the peripheral range which contains the (virt|phys) address
-    /// `addr`.
-    fn lookup_ndx(addr: u64) -> Option<usize> {
+    /// Find the index (if any) of the peripheral range which contains `[addr, addr + len)`.
+    fn lookup_range_ndx(addr: u64, len: u64) -> Option<usize> {
         for (i, range) in periph_ranges().iter().enumerate() {
-            if size_bytes(range) == 0 {
+            let range_len = size_bytes(range) as u64;
+            if range_len == 0 {
                 break;
-            } else if addr >= Self::src(range) {
-                let offset = addr - Self::src(range);
-                if offset < size_bytes(range) as u64 {
-                    return Some(i);
-                }
+            }
+            if contains(Self::src(range), range_len, addr, len) {
+                return Some(i);
             }
         }
         None
     }
 
+    /// Find the index (if any) of the peripheral range which contains the (virt|phys) address
+    /// `addr`.
+    fn lookup_ndx(addr: u64) -> Option<usize> {
+        Self::lookup_range_ndx(addr, 1)
+    }
+
+    /// Map the (virt|phys) peripheral range `[addr, addr + len)` to its (phys|virt) counterpart
+    /// (if wholly contained in a single peripheral range).
+    fn map_range(addr: u64, len: u64) -> Option<u64> {
+        let ndx = Self::lookup_range_ndx(addr, len)?;
+        Some(Self::translate(&periph_ranges()[ndx], addr))
+    }
+
     /// Map the (virt|phys) peripheral provided to its (phys|virt) counterpart (if any).
     fn map(addr: u64) -> Option<u64> {
-        let ndx = Self::lookup_ndx(addr)?;
-        Some(Self::translate(&periph_ranges()[ndx], addr))
+        Self::map_range(addr, 1)
     }
 }
 
@@ -514,6 +540,46 @@ pub extern "C" fn rust_periph_vaddr_to_paddr(vaddr: usize) -> usize {
 #[inline]
 pub fn periph_paddr_to_vaddr(paddr: PAddr) -> Option<VAddr> {
     Phys2Virt::map(paddr.into()).map(VAddr::from)
+}
+
+/// Translates an arm64 peripheral physical range `[paddr, paddr + len)` to its virtual base
+/// address in the kernel periphmap.
+///
+/// Returns `None` if `len == 0`, `paddr + len` overflows, or `[paddr, paddr + len)` is not wholly
+/// contained within a single peripheral mapping.
+#[inline]
+pub fn periph_paddr_range_to_vaddr(paddr: PAddr, len: usize) -> Option<VAddr> {
+    Phys2Virt::map_range(paddr.into(), len as u64).map(VAddr::from)
+}
+
+#[cfg(ktest)]
+/// Unit tests for arm64 peripheral map range containment.
+#[unittest::suite(name = "arm64_periphmap")]
+mod tests {
+    use unittest::{assert_false, assert_true};
+
+    use super::contains;
+
+    /// Tests `contains` inside, at exact bounds, straddling the end, empty, and overflowing.
+    #[test]
+    fn test_contains() {
+        assert_true!(contains(0x1000, 0x4000, 0x1000, 1));
+        assert_true!(contains(0x1000, 0x4000, 0x1000, 0x4000));
+        assert_true!(contains(0x1000, 0x4000, 0x3000, 0x2000));
+        assert_true!(contains(0x1000, 0x4000, 0x4fff, 1));
+
+        assert_false!(contains(0x1000, 0x4000, 0x0fff, 1));
+        assert_false!(contains(0x1000, 0x4000, 0x0fff, 2));
+        assert_false!(contains(0x1000, 0x4000, 0x1000, 0x4001));
+        assert_false!(contains(0x1000, 0x4000, 0x4000, 0x1001));
+        assert_false!(contains(0x1000, 0x4000, 0x5000, 1));
+
+        assert_false!(contains(0x1000, 0x4000, 0x1000, 0));
+        assert_false!(contains(0x1000, 0, 0x1000, 1));
+        assert_false!(contains(0x1000, 0x4000, 0x2000, u64::MAX));
+        assert_false!(contains(u64::MAX - 0x100, 0x200, u64::MAX - 0x100, 1));
+        assert_true!(contains(u64::MAX - 0x100, 0x100, u64::MAX - 0x100, 0x100));
+    }
 }
 
 /// Translates an arm64 peripheral virtual address to a physical address in the kernel periphmap.

@@ -385,6 +385,13 @@ impl SmmuV2 {
         }
 
         // Now dump details about any in-use context banks.
+        if gr1_base.is_null() || self.cb0_base().raw().is_null() {
+            dprintf!(
+                ALWAYS,
+                "  (GR1 and context bank pages are not mapped in the peripheral map)\n"
+            );
+            return;
+        }
         for i in 0..self.num_cbs() {
             if !in_use_cbs.test_bit(i) {
                 continue;
