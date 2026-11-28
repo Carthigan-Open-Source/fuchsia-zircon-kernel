@@ -1645,6 +1645,28 @@ impl SmmuV2 {
             );
             return Err(Status::INVALID_ARGS);
         }
+        if op_mode != ArmSmmuMode::Disabled {
+            if config.irq_cnt == config.global_irq_cnt {
+                dprintf!(
+                    INFO,
+                    "ERROR - {} : the boot data lists no context fault interrupt \
+                     (irq_cnt={}, global_irq_cnt={}; no `interrupts` property, or no interrupt \
+                     parent found); no BTI could be created\n",
+                    self.name(),
+                    config.irq_cnt,
+                    config.global_irq_cnt
+                );
+                return Err(Status::INVALID_ARGS);
+            }
+            if config.global_irq_cnt == 0 {
+                dprintf!(
+                    INFO,
+                    "WARNING - {} : the boot data lists no global fault interrupt; global faults \
+                     will not be reported\n",
+                    self.name()
+                );
+            }
+        }
         let all_irqs = &config.irqs[..config.irq_cnt as usize];
         let global_irqs = &all_irqs[..config.global_irq_cnt as usize];
         let context_irqs = &all_irqs[config.global_irq_cnt as usize..];
@@ -1903,9 +1925,12 @@ impl SmmuV2 {
                 }
             }
 
-            // Enable global fault interrupts while holding `irq_lock`.
-            cr0.set_gcfgfie(1).set_gfie(1).write_to(&gr0_base);
-            SmmuEnv::device_memory_barrier();
+            // Enable global fault interrupts while holding `irq_lock`, if any global fault IRQ
+            // handler was registered.
+            if !irq_guard.global_irqs().is_empty() {
+                cr0.set_gcfgfie(1).set_gfie(1).write_to(&gr0_base);
+                SmmuEnv::device_memory_barrier();
+            }
         }
 
         // Success. Cancel any cleanup operations and we are done.
