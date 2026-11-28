@@ -218,38 +218,42 @@ devicetree::ScanState ArmDevicetreeSmmuItem::OnNode(const devicetree::NodePath& 
   if (handoff_smrs) {
     using SmrElement = devicetree::PropEncodedArrayElement<2>;
     using SmrArray = devicetree::PropEncodedArray<SmrElement>;
+    constexpr size_t kEntryBytes = 2 * sizeof(uint32_t);
+    const devicetree::ByteView bytes = handoff_smrs->AsBytes();
+    if (bytes.size() % kEntryBytes != 0) {
+      Log("WARNING - Ignoring malformed qcom,handoff-smrs (%zu bytes) in SMMU @0x%08" PRIx64 "\n",
+          bytes.size(), item.mmio_phys);
+    } else {
+      SmrArray smrs = SmrArray{bytes, 1, 1};
+      constexpr size_t max = std::extent_v<decltype(item.handoff_smrs)>;
+      static_assert(max <= std::numeric_limits<uint32_t>::max());
 
-    SmrArray smrs = SmrArray{handoff_smrs->AsBytes(), 1, 1};
-    constexpr size_t max = std::extent_v<decltype(item.handoff_smrs)>;
-    static_assert(max <= std::numeric_limits<uint32_t>::max());
-
-    if (smrs.size() > max) {
-      Log("WARNING - Too many handoff SMRs (%zu > %zu) for SMMU @0x%08" PRIx64 "\n", smrs.size(),
-          max, item.mmio_phys);
-    }
-
-    uint32_t found_smrs{0};
-    const uint32_t parse_smr_cnt = static_cast<uint32_t>(std::min(smrs.size(), max));
-    for (uint32_t i = 0; i < parse_smr_cnt; ++i) {
-      const std::optional<uint32_t> value = smrs[i][0];
-      const std::optional<uint32_t> mask = smrs[i][1];
-
-      if (!value || !mask) {
-        Log("WARNING - Skipping malformed handoff-SMR #%" PRIu32 " in SMMU @0x%08" PRIx64 "\n", i,
-            item.mmio_phys);
-        continue;
+      if (smrs.size() > max) {
+        Log("WARNING - Too many handoff SMRs (%zu > %zu) for SMMU @0x%08" PRIx64 "\n", smrs.size(),
+            max, item.mmio_phys);
       }
 
-      if ((*value > 0xFFFF) || (*mask > 0xFFFF)) {
-        Log("WARNING - Skipping bad handoff-SMR #%" PRIu32 " (0x%08" PRIx32 "/0x%08" PRIx32
-            ") in SMMU @0x%08" PRIx64 "\n",
-            i, *value, *mask, item.mmio_phys);
-        continue;
-      }
+      uint32_t found_smrs{0};
+      const uint32_t parse_smr_cnt = static_cast<uint32_t>(std::min(smrs.size(), max));
+      for (uint32_t i = 0; i < parse_smr_cnt; ++i) {
+        // Each field is one 32-bit cell, so both elements are always engaged.
+        const std::optional<uint64_t> maybe_value = smrs[i][0];
+        const std::optional<uint64_t> maybe_mask = smrs[i][1];
+        ZX_ASSERT(maybe_value && maybe_mask);
+        const uint32_t value = static_cast<uint32_t>(*maybe_value);
+        const uint32_t mask = static_cast<uint32_t>(*maybe_mask);
 
-      item.handoff_smrs[found_smrs++] = (*value & 0xFFFF) | (*mask << 16);
+        if ((value > 0xFFFF) || (mask > 0xFFFF)) {
+          Log("WARNING - Skipping bad handoff-SMR #%" PRIu32 " (0x%08" PRIx32 "/0x%08" PRIx32
+              ") in SMMU @0x%08" PRIx64 "\n",
+              i, value, mask, item.mmio_phys);
+          continue;
+        }
+
+        item.handoff_smrs[found_smrs++] = (value & 0xFFFFu) | (mask << 16u);
+      }
+      item.handoff_smr_cnt = found_smrs;
     }
-    item.handoff_smr_cnt = found_smrs;
   }
 
   // We are done with this SMMU now, we don't need to continue to parse anything
