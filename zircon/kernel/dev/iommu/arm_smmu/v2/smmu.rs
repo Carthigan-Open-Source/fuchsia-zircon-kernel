@@ -1836,14 +1836,21 @@ impl SmmuV2 {
                 }
 
                 let early_stream_ids = SmrValue::from_raw(sid, valid_stream_id_mask);
+                let mut intersects_any = false;
                 for i in 0..self.num_smrgs() {
+                    let smr = Smr::read_at(&gr0_base, i);
+                    let reg_stream_ids = SmrValue::from_smr_reg(smr, valid_stream_id_mask);
+                    let matches = smr.valid() != 0 && early_stream_ids.intersects(reg_stream_ids);
+                    if matches {
+                        intersects_any = true;
+                    }
+
                     // A group adopted for an earlier entry of the list stays valid in hardware, and
                     // a later entry may name the same stream IDs, or others it also matches. It is
                     // already ours; adopting it twice would claim it twice.
                     if !guard.available_smrgs().test_bit(i) {
                         continue;
                     }
-                    let smr = Smr::read_at(&gr0_base, i);
 
                     // When attempting to decide whether or not to adopt an SMRG, we compute
                     // the intersection of the SMR mask/value with each member of the
@@ -1862,8 +1869,7 @@ impl SmmuV2 {
                     // approach, that it will become apparent early in platform bringup, and
                     // someone can come back here to tweak the code to handle the newly
                     // discovered quirk.
-                    let reg_stream_ids = SmrValue::from_smr_reg(smr, valid_stream_id_mask);
-                    if smr.valid() != 0 && early_stream_ids.intersects(reg_stream_ids) {
+                    if matches {
                         match self.adopt_smrg(&mut guard, i, reg_stream_ids) {
                             Ok(()) => {
                                 dprintf!(
@@ -1892,6 +1898,15 @@ impl SmmuV2 {
                             }
                         }
                     }
+                }
+                if !intersects_any {
+                    dprintf!(
+                        INFO,
+                        "WARNING: {} early init stream ID {:#010x} matches no valid stream match \
+                         register group; its device will fault\n",
+                        self.name(),
+                        sid
+                    );
                 }
             }
         } else if config.handoff_smr_cnt != 0 {

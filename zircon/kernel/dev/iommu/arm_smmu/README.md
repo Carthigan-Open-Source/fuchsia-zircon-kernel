@@ -1121,8 +1121,12 @@ There are limits to this:
 + Around a power cycle a handoff stream faults like every other, from
   `prepare_power_off` until `reinit_after_power_on` has put its registers back
   (see [Power](#power)).
-+ An SMMU which is off at boot, or that arrived with `CLIENTPD == 1`, has no
-  handoff streams: any listed for it are ignored with a warning.
++ An SMMU which is off at boot has no handoff streams: any listed for it are
+  ignored with a warning.
++ A handoff entry keeps the *stream match register groups the bootloader
+  programmed*.  A stream which got through only because the whole SMMU was
+  bypassing (or which matches no valid stream match register group) is not
+  kept; nothing is adopted from an SMMU found with `SMMU_sCR0.CLIENTPD == 1`.
 
 ### The register shadow
 
