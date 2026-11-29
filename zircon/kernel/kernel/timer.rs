@@ -20,10 +20,6 @@
 //! - [`Timer::cancel`] may spin waiting for a pending timer to complete on another cpu.
 //! - Timers aren't permanently bound to a particular CPU and may fire on a CPU other than the one
 //!   on which they were set.
-//!
-//! The C++ `Timer` class in `kernel/timer.h` reserves opaque storage of the same size and
-//! alignment (so that timers can be embedded in C++ objects and constructed in static storage) and
-//! forwards to the `rust_*` functions at the bottom of this file.
 
 // TODO(https://fxbug.dev/581987928): Remove `#![coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
@@ -32,7 +28,7 @@
 use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
 use core::fmt::Write;
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{align_of, size_of};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -100,6 +96,8 @@ static_assert!(crate::arch_rs::MAX_CACHE_LINE == 64);
 ///
 /// The timer function is declared as:
 ///   `unsafe extern "C" fn callback(timer: *mut Timer, now: i64, arg: *mut c_void) { ... }`
+// TODO(https://fxbug.dev/575806167): Drop `extern "C"` once Rust callers are updated now that
+// `timer.h` and `timer_ffi.cc` are retired.
 pub type Callback = unsafe extern "C" fn(timer: *mut Timer, now: i64, arg: *mut c_void);
 
 const MAGIC: u32 = fbl::magic(b"timr");
@@ -297,16 +295,10 @@ pub struct Timer {
     cancel: TimerSyncVar<AtomicBool>,
 }
 
-// The C++ `Timer` is `OpaqueStorage<72, 8>`, which its `constexpr` constructor fills with the
-// initial state of `Timer::init`: zero bytes, except for `magic`, `clock_id` and `active_cpu`,
-// which it writes at `Timer::kMagicOffset`, `Timer::kClockIdOffset` and `Timer::kActiveCpuOffset`.
-// The `constinit_timer` test checks that the two initializers agree, and `percpu.rs` also checks
-// the size and alignment against the bindgen view of the C++ class.
+// `struct percpu` reserves `OpaqueStorage<72, 8>` for its `Timer` fields; `percpu.rs` also checks
+// this size and alignment against the bindgen view of `struct percpu`.
 static_assert!(size_of::<Timer>() == 72);
 static_assert!(align_of::<Timer>() == 8);
-static_assert!(offset_of!(Timer, magic) == 16);
-static_assert!(offset_of!(Timer, clock_id) == 56);
-static_assert!(offset_of!(Timer, active_cpu) == 60);
 
 // SAFETY: All interior mutability in `Timer` is synchronized across CPUs by `TimerLock`
 // (`node`, `scheduled_time`, `slack`) or atomic operations (`callback`, `arg`, `active_cpu`,
@@ -315,20 +307,24 @@ unsafe impl Send for Timer {}
 
 // SAFETY: All interior mutability accessible through a shared `&Timer` reference is
 // synchronized across CPUs: `scheduled_time` and `slack` are `KCell`s guarded by `TimerLock`;
-// `callback`, `arg`, `active_cpu`, and `cancel` are atomics; and `node` (whose `UnsafeCell`s
-// make `Timer` `!Sync` by default) is only modified or traversed under `TimerLock`. The only
-// access to `node` outside `TimerLock` is in `teardown`, which runs when the `Timer` is being
-// destroyed (`PinnedDrop::drop` or C++ `~Timer()`) and no concurrent references may exist. All
-// safe methods on `&Timer` (`cancel`) therefore synchronize all shared state accesses via
+// `callback`, `arg`, `active_cpu`, and `cancel` are atomics; `magic` and `clock_id` are immutable
+// after initialization; and `node` (whose `UnsafeCell`s make `Timer` `!Sync` by default) is
+// private, with a private `TimerQueueTag` so external code cannot invoke
+// `DoublyLinkedListContainable::get_node(&timer)` to access `node` outside `TimerLock`. Within
+// this module, `node` is only modified or traversed under `TimerLock`, except for the
+// `in_container()` reads during destruction in `PinnedDrop::drop` and the immediately following
+// `DoublyLinkedListNode::drop`. Those drop-time reads cannot race with a remote CPU traversing
+// `node` through a raw `NonNull<Timer>` in a `TimerList` because safe callers cannot link `node`,
+// and `set_deadline`/`set_oneshot`'s `# Safety` contract forbids dropping a scheduled or active
+// `Timer` until `Timer::cancel` called from outside the callback completes (which establishes a
+// happens-before edge from `TimerLock` unlinking and the `active_cpu` Release->Acquire
+// synchronization). All public safe `&Timer` methods (`cancel` and `#[cfg(ktest)]
+// scheduled_time_and_slack_for_test`) therefore synchronize all shared state accesses via
 // `TimerLock` or atomics.
 unsafe impl Sync for Timer {}
 
 impl Timer {
     /// Creates an in-place initializer for a `Timer` on the clock `clock_id`.
-    ///
-    /// The resulting state is identical to the one produced by the C++ `constexpr` constructor,
-    /// which allows timers to be constructed in static storage: an unlinked node is all zero (null
-    /// `next` and `prev`), and so are all other fields but `magic`, `clock_id` and `active_cpu`.
     pub fn init(clock_id: u32) -> impl PinInit<Self, core::convert::Infallible> {
         pin_init!(Self {
             node: DoublyLinkedListNode::new(),
@@ -371,11 +367,8 @@ impl Timer {
     /// deadline passes. The function will be called one time.
     ///
     /// - `deadline`: specifies when the timer should be executed
-    /// - `callback`: the function to call when the timer expires
+    /// - `callback`: the [`Callback`] function to call when the timer expires
     /// - `arg`: the argument to pass to the callback
-    ///
-    /// The timer function is declared as:
-    ///   `void callback(Timer *, zx_time_t now, void *arg) { ... }`
     ///
     /// When the timer fires, `callback` is invoked once for `self` in interrupt context with
     /// interrupts and preemption disabled, [`TimerLock`] not held on the current CPU, and no
@@ -386,24 +379,110 @@ impl Timer {
     /// # Safety
     ///
     /// The caller must ensure that:
-    /// - `self` remains pinned in memory and is not dropped, moved, or deallocated while
-    ///   scheduled; [`Self::cancel`] must be called before `self` is dropped if it may still be
-    ///   scheduled or executing its callback.
-    /// - `callback` is a valid FFI callback that does not cause undefined behavior when executed.
-    /// - `arg` is either a valid pointer or a null pointer, and remains valid to pass to
-    ///   `callback` until either `callback` completes or [`Self::cancel`] returns.
+    ///
+    /// - `self` remains pinned in memory, initialized, live (not dropped, moved, or deallocated),
+    ///   and free of any `&mut Timer` or `Pin<&mut Timer>` aliases either for `'static` or until
+    ///   [`Self::cancel`] called from outside `callback` returns (extending across any re-arming
+    ///   performed from within `callback`). Calling [`Self::cancel`] from inside `callback`
+    ///   returns `false` without waiting for `TimerQueue::tick_internal` to finish clearing
+    ///   `active_cpu` after `callback` returns, so it does not end this obligation.
+    /// - `(callback, arg)` is sound to invoke as `callback(self_ptr, now, arg)` on any CPU in
+    ///   interrupt context when the timer fires (this type never dereferences `arg` and forwards
+    ///   it verbatim). In particular, whatever validity, liveness, alignment, initialization, and
+    ///   cross-CPU synchronization invariants `callback` requires of `arg` must hold whenever
+    ///   `callback` may execute, and `callback` must:
+    ///   - leave interrupts disabled upon return;
+    ///   - not leave [`TimerLock`] held or a [`ChainLockTransaction`] active upon return;
+    ///   - not unwind across the `extern "C"` boundary;
+    ///   - not create an `&mut Timer` reference from `timer`, mutate non-`UnsafeCell` bytes of
+    ///     `timer`, or drop or move `timer`.
     /// - Neither [`Self::set_deadline`], [`Self::set_oneshot`], nor [`Self::cancel`] is called
     ///   concurrently on `self` (except from within `callback` itself).
-    #[inline]
     pub unsafe fn set_deadline(
         self: Pin<&Self>,
         deadline: &Deadline,
         callback: Callback,
         arg: *mut c_void,
     ) {
-        // SAFETY: The caller upholds the pinning, lifetime, callback, and synchronization
-        // requirements of `set`.
-        unsafe { self.get_ref().set(deadline, Some(callback), arg) }
+        let this = self.get_ref();
+        ltracef!(
+            "timer {:p} deadline.when {} deadline.slack.amount {} deadline.slack.mode {} \
+             callback {} arg {:p}\n",
+            this,
+            deadline.when().0,
+            deadline.slack().amount().0,
+            deadline.slack().mode() as u32,
+            PrintfPtr((callback as *const ()).addr()),
+            arg
+        );
+
+        debug_assert!(this.magic == MAGIC);
+        debug_assert!(deadline.slack().mode() as u32 <= SlackMode::Late as u32);
+        debug_assert!(deadline.slack().amount().0 >= 0);
+
+        let latest_deadline = deadline.latest();
+        let earliest_deadline = deadline.earliest();
+
+        ksync::lock!(let mut guard = TimerLock::lock(source_tag!()));
+        let token = guard.as_mut().token_mut();
+
+        if this.node.in_container() {
+            panic!("timer {:p} already in list\n", this);
+        }
+
+        let cpu = curr_cpu_num();
+        let active_cpu = this.active_cpu.load_locked(token);
+
+        let currently_active = active_cpu == cpu;
+        if currently_active {
+            // The timer is active on our own cpu, we must be inside the callback.
+            if this.cancel.load_locked(token) {
+                return;
+            }
+        } else if active_cpu != INVALID_CPU {
+            panic!("timer {:p} currently active on a different cpu {}\n", this, active_cpu);
+        }
+
+        // Set up the structure.
+        this.scheduled_time(token).set(deadline.when());
+        this.callback.store(Some(callback), Ordering::Relaxed);
+        this.arg.store(arg, Ordering::Relaxed);
+        this.cancel.store_locked(false, token);
+        // We don't need to modify active_cpu because it is managed by timer_tick().
+
+        ltracef!("scheduled time {}\n", this.scheduled_time(token).get().0);
+
+        let timer_queue = &PerCpu::get_current().timer_queue;
+        // SAFETY: `this` is not in any list (checked above), and the caller's `# Safety` contract
+        // guarantees that it remains pinned, initialized, live, and free of `&mut Timer` aliases
+        // until `Timer::cancel` called from outside `callback` returns (which cannot happen while
+        // `this` is still linked in a list).
+        unsafe { timer_queue.insert(token, this, earliest_deadline, latest_deadline) };
+
+        match this.clock_id {
+            ZX_CLOCK_MONOTONIC => {
+                let timer_list = TimerQueue::list(&timer_queue.monotonic_timer_list, token);
+                if timer_list.front().is_some_and(|t| ptr::eq(t, this)) {
+                    // SAFETY: `timer_queue` is the current CPU's queue, and holding `TimerLock`
+                    // (acquired with `IrqSavePolicy`) keeps interrupts disabled.
+                    unsafe {
+                        timer_queue.update_platform_timer_mono(InstantMono(deadline.when().0))
+                    };
+                }
+            }
+            ZX_CLOCK_BOOT => {
+                let timer_list = TimerQueue::list(&timer_queue.boot_timer_list, token);
+                if timer_list.front().is_some_and(|t| ptr::eq(t, this)) {
+                    // SAFETY: `timer_queue` is the current CPU's queue, and holding `TimerLock`
+                    // (acquired with `IrqSavePolicy`) keeps interrupts disabled.
+                    unsafe {
+                        timer_queue.update_platform_timer_boot(InstantBoot(deadline.when().0))
+                    };
+                }
+            }
+            _ => {}
+        }
+        TIMER_CREATED_COUNTER.add(1);
     }
 
     /// Equivalent to [`Self::set_deadline`] with no slack.
@@ -427,100 +506,6 @@ impl Timer {
         unsafe {
             self.set_deadline(&dl, callback, arg);
         }
-    }
-
-    /// Set up a timer that executes once
-    ///
-    /// This function specifies a callback function to be run after a specified
-    /// deadline passes. The function will be called one time.
-    ///
-    /// - `deadline`: specifies when the timer should be executed
-    /// - `callback`: the function to call when the timer expires
-    /// - `arg`: the argument to pass to the callback
-    ///
-    /// The timer function is declared as:
-    ///   `void callback(Timer *, zx_time_t now, void *arg) { ... }`
-    ///
-    /// # Safety
-    ///
-    /// Same as [`Self::set_deadline`], and `callback` must be `Some` by the time the timer fires.
-    unsafe fn set(&self, deadline: &Deadline, callback: Option<Callback>, arg: *mut c_void) {
-        ltracef!(
-            "timer {:p} deadline.when {} deadline.slack.amount {} deadline.slack.mode {} \
-             callback {} arg {:p}\n",
-            self,
-            deadline.when().0,
-            deadline.slack().amount().0,
-            deadline.slack().mode() as u32,
-            PrintfPtr(AtomicCallback::to_ptr(callback).addr()),
-            arg
-        );
-
-        debug_assert!(self.magic == MAGIC);
-        debug_assert!(deadline.slack().mode() as u32 <= SlackMode::Late as u32);
-        debug_assert!(deadline.slack().amount().0 >= 0);
-
-        let latest_deadline = deadline.latest();
-        let earliest_deadline = deadline.earliest();
-
-        ksync::lock!(let mut guard = TimerLock::lock(source_tag!()));
-        let token = guard.as_mut().token_mut();
-
-        if self.node.in_container() {
-            panic!("timer {:p} already in list\n", self);
-        }
-
-        let cpu = curr_cpu_num();
-        let active_cpu = self.active_cpu.load_locked(token);
-
-        let currently_active = active_cpu == cpu;
-        if currently_active {
-            // The timer is active on our own cpu, we must be inside the callback.
-            if self.cancel.load_locked(token) {
-                return;
-            }
-        } else if active_cpu != INVALID_CPU {
-            panic!("timer {:p} currently active on a different cpu {}\n", self, active_cpu);
-        }
-
-        // Set up the structure.
-        self.scheduled_time(token).set(deadline.when());
-        self.callback.store(callback, Ordering::Relaxed);
-        self.arg.store(arg, Ordering::Relaxed);
-        self.cancel.store_locked(false, token);
-        // We don't need to modify active_cpu because it is managed by timer_tick().
-
-        ltracef!("scheduled time {}\n", self.scheduled_time(token).get().0);
-
-        let timer_queue = &PerCpu::get_current().timer_queue;
-        // SAFETY: `self` is not in any list (checked above), and the caller guarantees that it
-        // stays pinned and alive until it is canceled or has fired.
-        unsafe { timer_queue.insert(token, self, earliest_deadline, latest_deadline) };
-
-        match self.clock_id {
-            ZX_CLOCK_MONOTONIC => {
-                let timer_list = TimerQueue::list(&timer_queue.monotonic_timer_list, token);
-                if !timer_list.is_empty() && timer_list.front().is_some_and(|t| ptr::eq(t, self)) {
-                    // SAFETY: `timer_queue` is the current CPU's queue, and holding `TimerLock`
-                    // (acquired with `IrqSavePolicy`) keeps interrupts disabled.
-                    unsafe {
-                        timer_queue.update_platform_timer_mono(InstantMono(deadline.when().0))
-                    };
-                }
-            }
-            ZX_CLOCK_BOOT => {
-                let timer_list = TimerQueue::list(&timer_queue.boot_timer_list, token);
-                if !timer_list.is_empty() && timer_list.front().is_some_and(|t| ptr::eq(t, self)) {
-                    // SAFETY: `timer_queue` is the current CPU's queue, and holding `TimerLock`
-                    // (acquired with `IrqSavePolicy`) keeps interrupts disabled.
-                    unsafe {
-                        timer_queue.update_platform_timer_boot(InstantBoot(deadline.when().0))
-                    };
-                }
-            }
-            _ => {}
-        }
-        TIMER_CREATED_COUNTER.add(1);
     }
 
     /// Cancel a pending timer
@@ -696,20 +681,15 @@ impl Timer {
         let token = guard.token();
         (self.scheduled_time(token).get(), self.slack(token).get())
     }
-
-    /// We ensure that timers are not on a list or an active cpu when destroyed.
-    fn teardown(&self) {
-        // Ensure that we are not on any TimerQueue's list.
-        debug_assert!(!self.node.in_container());
-        // Ensure that we are not active on some cpu.
-        debug_assert!(self.active_cpu.load_unlocked() == INVALID_CPU);
-    }
 }
 
 #[pinned_drop]
 impl PinnedDrop for Timer {
     fn drop(self: Pin<&mut Self>) {
-        self.teardown();
+        // Ensure that we are not on any TimerQueue's list.
+        debug_assert!(!self.node.in_container());
+        // Ensure that we are not active on some cpu.
+        debug_assert!(self.active_cpu.load_unlocked() == INVALID_CPU);
     }
 }
 
@@ -1522,40 +1502,6 @@ pub unsafe fn timer_tick() {
     unsafe { PerCpu::get_current().timer_queue.tick(cpu) };
 }
 
-/// C++ FFI entry point for `Timer::~Timer()`.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/timer.h`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_timer_destroy(timer: &Timer) {
-    timer.teardown();
-}
-
-/// C++ FFI entry point for `Timer::Set()`.
-///
-/// # Safety
-///
-/// Same as [`Timer::set_deadline`], and `callback` must not be null by the time the timer fires.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/timer.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_timer_set(
-    timer: &Timer,
-    deadline: &Deadline,
-    callback: Option<Callback>,
-    arg: *mut c_void,
-) {
-    // SAFETY: The caller upholds the requirements of `Timer::set`.
-    unsafe { timer.set(deadline, callback, arg) }
-}
-
-/// C++ FFI entry point for `Timer::Cancel()`.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/timer.h`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_timer_cancel(timer: &Timer) -> bool {
-    timer.cancel()
-}
-
 /// # Safety
 ///
 /// Nothing: `argv` is never dereferenced. The function is `unsafe` only to match the console
@@ -1676,15 +1622,18 @@ mod tests {
     /// Verifies that a scheduled oneshot timer fires and executes its callback.
     #[test]
     fn test_timer_oneshot() {
-        stack_pin_init!(let timer = Timer::init(ZX_CLOCK_MONOTONIC));
         let fired = AtomicBool::new(false);
-        let arg = &fired as *const AtomicBool as *mut core::ffi::c_void;
+        let arg = (&raw const fired).cast_mut().cast();
+        stack_pin_init!(let timer = Timer::init(ZX_CLOCK_MONOTONIC));
+        let timer = timer.into_ref();
 
         // Schedule timer to fire in 1ms (1,000,000 ns) from now.
         let now = current_mono_time().0;
-        // SAFETY: oneshot_cb and arg are valid.
+        // SAFETY: `timer` is pinned on the stack (`Pin<&Timer>`), has no `&mut Timer` aliases, and
+        // is unconditionally canceled below before `timer` or `fired` is dropped. `oneshot_cb`
+        // only performs an atomic store to `fired` and leaves interrupts and lock state unchanged.
         unsafe {
-            timer.as_ref().set_oneshot(now + 1_000_000, oneshot_cb, arg);
+            timer.set_oneshot(now + 1_000_000, oneshot_cb, arg);
         }
 
         // Poll up to 100ms (100 iterations of 1ms sleep) for the timer to fire.
@@ -1697,6 +1646,9 @@ mod tests {
             let _ = crate::kernel::thread::sleep_relative(DurationMono(1_000_000)); // 1ms
         }
 
+        // Wait for `TimerQueue::tick_internal` to finish clearing `active_cpu` (or unlink on
+        // timeout) before `timer` and `fired` are dropped.
+        let _ = timer.cancel();
         unittest::expect_true!(success);
     }
 
@@ -1967,53 +1919,27 @@ mod tests {
     fn boot_timer() {
         let arg = TimerArgs::default();
         stack_pin_init!(let t = Timer::init(ZX_CLOCK_BOOT));
+        let t = t.into_ref();
         let deadline = Deadline::no_slack(current_boot_time().into());
-        // SAFETY: `timer_cb` and `&arg` are valid while `t` is active.
+        // SAFETY: `t` is pinned on the stack (`Pin<&Timer>`), has no `&mut Timer` aliases, and is
+        // canceled below before `t` or `arg` is dropped. `timer_cb` only performs an atomic store
+        // to `arg.timer_fired` and leaves interrupts and lock state unchanged.
         unsafe {
-            t.as_ref().set_deadline(&deadline, timer_cb, (&raw const arg).cast_mut().cast());
+            t.set_deadline(&deadline, timer_cb, (&raw const arg).cast_mut().cast());
         }
         while !arg.timer_fired.load(Ordering::SeqCst) {
             libarch::r#yield();
         }
+        assert_false!(t.cancel());
     }
 
-    unsafe extern "C" {
-        /// Returns a never-set [`ZX_CLOCK_MONOTONIC`] `Timer` whose storage was
-        /// constant-initialized by the C++ `constexpr` `Timer` constructor.
-        fn cpp_timer_constinit_monotonic_timer_for_test() -> *const Timer;
-
-        /// Returns a never-set [`ZX_CLOCK_BOOT`] `Timer` whose storage was constant-initialized by
-        /// the C++ `constexpr` `Timer` constructor.
-        fn cpp_timer_constinit_boot_timer_for_test() -> *const Timer;
-    }
-
-    // Check that a C++ Timer constant-initialized by the constexpr constructor is in the state
-    // produced by `Timer::init`, which validates the offsets that the C++ initializer writes.
-    /// constinit_timer
+    // Check that a never-set timer on either clock can be canceled (returning false) and dropped.
+    /// timer_init
     #[test]
-    fn constinit_timer() {
-        // SAFETY: These functions have no preconditions.
-        let timers = unsafe {
-            [
-                (ZX_CLOCK_MONOTONIC, cpp_timer_constinit_monotonic_timer_for_test()),
-                (ZX_CLOCK_BOOT, cpp_timer_constinit_boot_timer_for_test()),
-            ]
-        };
-        for (clock_id, timer) in timers {
-            assert_false!(timer.is_null());
-            // SAFETY: `timer` is non-null, so it points to a static `Timer`.
-            let timer = unsafe { &*timer };
-
-            assert_eq!(MAGIC, timer.magic);
-            assert_eq!(clock_id, timer.clock_id);
-            assert_eq!(INVALID_CPU, timer.active_cpu.load_unlocked());
-            assert_false!(timer.cancel.load_unlocked());
-            let (scheduled_time, slack) = timer.scheduled_time_and_slack_for_test(clock_id);
-            assert_eq!(0, scheduled_time.0);
-            assert_eq!(0, slack.0);
-            assert_true!(timer.callback.load(Ordering::Relaxed).is_none());
-            assert_true!(timer.arg.load(Ordering::Relaxed).is_null());
-            assert_false!(timer.node.in_container());
+    fn timer_init() {
+        for clock_id in [ZX_CLOCK_MONOTONIC, ZX_CLOCK_BOOT] {
+            stack_pin_init!(let timer = Timer::init(clock_id));
+            assert_false!(timer.cancel());
         }
     }
 

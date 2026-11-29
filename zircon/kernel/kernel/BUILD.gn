@@ -18,7 +18,6 @@ source_set("kernel") {
     "scheduler.cc",
     "scheduler_ffi.cc",
     "thread_ffi.cc",
-    "timer_ffi.cc",
     "wait.cc",
     "wait_ffi.cc",
   ]
