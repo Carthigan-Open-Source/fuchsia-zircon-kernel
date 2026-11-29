@@ -1,0 +1,160 @@
+# Performance and code generation analysis
+
+Step 5 execution and analysis guide.
+
+## Analysis levels
+
+*   **`none`** (default): Skip Step 5.
+*   **`brief`** (requested as "brief" or "performance analysis" without saying
+    "thorough"):
+    *   **Reuse the existing build configuration** (from Step 2, or the current
+        build directory if Step 2 was skipped). Do **not** run `fx set`, change
+        build arguments, or compile additional architectures.
+    *   **At most one additional incremental build (baseline without the CL)**:
+        1.  Using Step 2 output at `HEAD` (or building only the specific
+            affected target(s) at `HEAD` if Step 2 was skipped), disassemble
+            **only** the modified or added functions
+            (`llvm-objdump --disassemble-symbols=<sym>`).
+        2.  If a before/after comparison applies (e.g., modifying existing
+            functions or converting C++ to Rust), verify Step 0 reported a clean
+            working tree and no sibling subagent is reading the tree.
+            Temporarily checkout `HEAD~1`, perform **one** incremental build of
+            only the affected target(s), extract baseline disassembly, and
+            immediately restore the saved branch name (or the Step 0 immutable
+            commit hash if detached). If the working tree was dirty in Step 0,
+            skip the `HEAD~1` checkout and note the limitation.
+    *   **No experimental edits or rebuilds**: Do **not** modify code or data
+        structures to test optimizations; recommend improvements from the source
+        and disassembly.
+*   **`thorough`** (only when explicitly requested):
+    *   Analyze both `x86` and `arm64` objdumps (building both architectures if
+        not already built).
+    *   For behavior-preserving changes (e.g., C++ to Rust conversions),
+        evaluate performance parity against the `HEAD~1` baseline.
+    *   For new logic/behaviors, check whether codegen is obviously suboptimal
+        and whether minor code/data changes improve it, testing candidate edits
+        if needed.
+    *   **Working-tree guard**: Before any `HEAD~1` baseline checkout or
+        experimental candidate edit, verify Step 0 reported a clean working tree
+        and no sibling subagent is reading the tree; immediately revert any
+        candidate edits and restore the saved branch name (or the Step 0
+        immutable commit hash if detached) afterward. If the working tree was
+        dirty in Step 0, skip `HEAD~1` checkouts and candidate edits and note
+        the limitation.
+
+## Kernel-only builds for disassembly
+
+When disassembling `//zircon/kernel` code (at `HEAD` if Step 2 was skipped, at
+`HEAD~1` for a baseline comparison, or across architectures/candidate edits in
+`thorough` mode), build **only** the kernel ELF binary rather than a full
+`fx build` (which unnecessarily compiles userspace packages, ZBIs, and Bazel
+product bundles):
+
+```posix-terminal
+fx [--dir=<build_dir>] build \
+  kernel_<arch>.<switchset>[-<variant>]/<kernel_target>
+```
+
+For example:
+
+```posix-terminal
+fx --dir=out/arm build kernel_arm64.lk_debug_level_2/vmzircon.with-tests
+fx build kernel_x64.lk_debug_level_0/vmzircon
+```
+
+Choose each component to match the build directory and analysis goal:
+
+*   **Build directory (`--dir=<build_dir>`)**: Omit for the default `fx` build
+    directory, or pass `--dir=<build_dir>` for a per-architecture directory
+    (e.g., `out/arm`, `out/x64`).
+*   **Architecture (`<arch>`)**: `x64`, `arm64`, or `riscv64`, matching
+    `<build_dir>`.
+*   **Debug level / switchset (`<switchset>`)**: Reuse the `kernel_*` toolchain
+    directory already populated in `<build_dir>` (when Step 2 ran) and keep it
+    identical between `HEAD` and `HEAD~1`. Common switchsets are
+    `lk_debug_level_2` (`LK_DEBUGLEVEL=2`, debug assertions enabled, standard
+    for `eng`) and `lk_debug_level_0` (`LK_DEBUGLEVEL=0`, debug assertions
+    disabled as in `user`/`userdebug`, useful when `DEBUG_ASSERT` /
+    `debug_assert!` obscure hot-path codegen), plus any active toolchain variant
+    suffix (e.g., `-kasan`). In `thorough` mode (or when a large dispatcher's
+    only other callers are `#[cfg(ktest)]` unit tests), inspect
+    `lk_debug_level_0/vmzircon` as well: when `#[cfg(ktest)]` callers are
+    compiled out, ThinLTO can inline a multi-kilobyte single-caller handler
+    (e.g., `vmexit_handler`) into a thread-blocking loop and pin every cold
+    arm's stack spills across `block`/`HLT` unless marked `#[inline(never)]`.
+    Never use `static-checks` (`kernel_<arch>.static-checks`), which compiles
+    unoptimized (`optimization_mode = "none"`) for static lints only.
+*   **Kernel binary (`<kernel_target>`)**: Use `vmzircon.with-tests` when unit
+    tests are enabled in the switchset (`lk_debug_level_2`, matching `eng` and
+    required for test symbols), or `vmzircon` for a standalone kernel without
+    built-in unit tests (faster to link and required in `lk_debug_level_0`). The
+    build writes the unstripped ELF directly to
+    `<build_dir>/kernel_<arch>.<switchset>[-<variant>]/<kernel_target>` for
+    `llvm-objdump`.
+
+## Two-phase execution
+
+### Phase A: Disassembly collection
+
+Model: `"flash"`.
+
+Run after Step 2 completes. Locate (or minimally build via the kernel-only
+target above) the compiled binary/object files, resolve mangled symbol names for
+the modified/added functions, run `llvm-objdump --disassemble-symbols=<sym>` at
+`HEAD` (and `HEAD~1` if applicable and the tree is clean, restoring the saved
+branch/commit hash immediately), run `fx bazel shutdown` when all builds finish,
+and write the extracted disassembly to `<Artifact Directory Path>/scratch/`.
+
+### Phase B: Assembly and stack analysis
+
+Model: `"inherit"`.
+
+Analyze the scratch disassembly files and source diff in a single pass and write
+the report artifact. Explicitly check for:
+
+*   **Unnecessary or excessive stack usage and SafeStack spills**:
+    *   **Address-taking assertions on hot paths (`lk_debug_level_2`)**: Prefer
+        `debug_assert!(a != b)` / `debug_assert!(a == b)` over
+        `debug_assert_ne!` / `debug_assert_eq!` on hot paths (context switches,
+        page faults, lock operations, VM exits); the `_*_ne!` / `_*_eq!` macros
+        expand to `assert_failed(&a, &b, ...)` and force stack/SafeStack
+        address-taking spills that grow frames and inhibit ThinLTO inlining.
+    *   **`&SmallStruct` SafeStack entry spills**: Pass small `Copy` structs or
+        scalar fields by value rather than `&Struct` to out-of-line helpers
+        called from hot entry paths so callers do not unconditionally spill the
+        struct onto SafeStack just to pass its address.
+    *   **SafeStack tail-call inhibition**: Watch for inlining a helper with a
+        large stack/SafeStack buffer (e.g., `BatchPQRemove`) into a wrapper that
+        otherwise tail-calls a slow path with its own buffer: on `x86_64`
+        (`-fsanitize=safe-stack`), any local SafeStack allocation prevents
+        tail-call optimization and stacks both frames together.
+*   **Cold-path outlining (`core::hint::cold_path()` and cold `dprintf!`)**:
+    Check whether rare, fallback, or diagnostic branches inlined into hot paths
+    need `core::hint::cold_path()` to move cold code out of the hot instruction
+    stream. Inside hot loops and dispatchers, outline cold multi-argument
+    `dprintf!` / `kprintln!` diagnostic blocks into `#[cold] #[inline(never)]`
+    helpers taking scalar arguments so `[core::fmt::rt::Argument; N]` buffers
+    are not allocated in the hot function's SafeStack prologue.
+*   **Struct hot-field ordering, cross-language `asm!` inlining, and duplicate
+    TLS/constant checks**:
+    *   On performance-critical structs containing large aligned arrays/buffers
+        (e.g., `>= 128 B`), check whether `repr(Rust)` places the large buffer
+        at offset `0` and pushes hot scalar/pointer/atomic fields past `+0x7f`
+        (`disp32` on `x86_64`); use `#[repr(C)]` with hot fields first
+        (`+0x00..+0x7f`, `disp8`) and large cold buffers last.
+    *   On tiny hot-path `#[unsafe(no_mangle)] extern "C" fn` FFI shims wrapping
+        inline `asm!`, add `#[inline]` (with `#[expect(unused_attributes)]` if
+        needed) so cross-language ThinLTO emits `inlinehint` and inlines them
+        into C++ callers.
+    *   Avoid re-fetching `thread::current_get()` (and repeating `l2`
+        null/alignment `ub_check`s) across helper calls when `t` was already
+        fetched, and precompute `const` `[u32; N]` arrays instead of calling
+        `.as_chunks::<N>()` at runtime on constant byte slices.
+*   **Rust raw-pointer dereference alignment checks in debug builds**: In Rust,
+    dereferencing a raw pointer (`*ptr`, `&*ptr`, `&mut *ptr`, `(*ptr).field`,
+    `NonNull::as_ref`, etc.) can, in debug builds (such as `lk_debug_level_2`),
+    emit a runtime alignment test and `panic_misaligned_pointer_dereference`
+    branch when the compiler cannot statically prove alignment. Check the
+    disassembly and source for these alignment tests and recommend restructuring
+    where sound (e.g., retaining/passing references or deriving pointers so
+    alignment is statically known).

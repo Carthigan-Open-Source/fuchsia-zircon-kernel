@@ -1,0 +1,136 @@
+# Concurrency and provenance review
+
+Canonical checklists for Step 6 (Concurrency) and Step 7 (Provenance).
+
+## Concurrency review
+
+Evaluate the change and its surrounding concurrency context for:
+
+*   **Minimal locking and contended slow paths**: Avoid redundant lock
+    acquisitions (e.g., when a wrapper makes multiple calls that each acquire
+    the same lock or duplicates bounds checks, consolidate into a single inner
+    call holding the lock once) and avoid redundant atomic operations on
+    known-contended lock paths (e.g., if a trylock or fast-path CAS just failed,
+    call the contended slow-path directly rather than re-attempting a
+    back-to-back CAS on a known-contended lock word).
+*   **Lock scopes, atomic hoisting, and redundant assertions**: Verify lock
+    scopes are not widened across operations (such as `thread.resume()`) that
+    C++ performed outside the lock, atomic loads are not hoisted out of
+    conditional branches, and redundant lock assertions (e.g.,
+    `assert_lock_not_held` immediately after `assert_no_transaction_active`) are
+    avoided.
+*   **Lazy trace argument evaluation**: Runtime trace arguments (such as
+    `PerCpu` or active transaction reads for `ktrace`) must be evaluated lazily
+    inside the trace macro rather than eagerly before checking whether the trace
+    category is enabled.
+*   **Spin-wait loops**: Enforce the blocking ban on `core::hint::spin_loop()` /
+    `std::hint::spin_loop()` in
+    [zircon_checklist.md](zircon_checklist.md#hard-ban-on-spin-loop).
+*   **Manual `UnsafeCell` concurrency and early-boot ordering**: Verify manual
+    concurrency via `UnsafeCell` is sound. In particular, when a `// SAFETY:`
+    comment claims a global or field is written only during single-threaded
+    early boot before secondary CPUs start, verify in the boot init call order
+    that the write actually precedes `platform_init_smp()` / AP bringup (e.g.,
+    `x86_bringup_aps`).
+*   **Zero `Freeze` bytes on concurrent self-destructing types and no live
+    `&Self` across blocking or unlock**: No shared reference (`&Self`) or
+    lifetime-unified lock guard may remain in scope across a thread-blocking
+    call (e.g., `scheduler::block` / `block_etc_postamble`) or lock release
+    after which another CPU or thread may destroy the object. Furthermore, on
+    synchronization primitives (`Mutex`, `Event`, `Semaphore`, `WaitQueue`)
+    where a non-blocking method taking `&self` (e.g., `release(&self)`,
+    `signal(&self)`) performs an atomic state transition after which another CPU
+    can immediately acquire, release, and destroy the object (`~T` / `Drop`,
+    such as zeroing `fbl::Canary` magic) *before* `&self` returns, Stacked
+    Borrows and Tree Borrows function protectors (`LLVM readonly`) make any bare
+    `Freeze` field in `Self` immediate UB: verify **every** field mutated during
+    init or destruction (`Canary` magic, lock-name/spin-tracing storage) is
+    wrapped in `UnsafeCell` (zero `Freeze` bytes), and verify
+    `PinnedDrop::drop(self: Pin<&mut Self>)` does not violate `# Safety`
+    aliasing claims while background threads still hold `&Self`. For unlock
+    methods taking `&self` on synchronization primitives (such as spinlocks),
+    explicitly document in `# Safety` that the backing allocation must remain
+    live until the call returns (so it cannot release a lock guarding its own
+    container's destruction), or provide raw-pointer release helpers if callers
+    require that pattern.
+*   **False contention**: Data structures accessed concurrently across CPUs
+    should be structured to minimize false sharing and contention.
+*   **Atomic memory orderings**: When converting existing C++, memory orderings
+    must match the C++ original. Any memory ordering weaker than `SeqCst` needs
+    a clear justification (note that single-init `swap(true, Ordering::Relaxed)`
+    guards with no paired `Release` store should use `Relaxed` rather than
+    `Acquire`).
+
+## Provenance review
+
+Evaluate changed and interacting code against Rust provenance rules:
+
+*   **No read-only reference round-trips or zero-sized `&OpaqueFacade`
+    coercions**: Never convert a `NonNull<T>` or `*mut T` into a shared
+    reference `&T` and then cast back to `*const T` / `*mut T` (e.g.,
+    `core::ptr::from_ref(x.foo()).cast_mut()`) when the stored pointer can be
+    returned directly via `.as_ptr()`. In particular, never auto-dereference
+    `Pin<UniquePtr<Facade>>` or `RefPtr<Facade>` wrapping a 0-byte
+    `fbl::OpaqueFacade` (`size_of == 0`) to `&Self` and cast
+    `from_ref(self).cast_mut()`, which shrinks provenance to `[addr, addr)` (0
+    bytes) before C++ accesses non-zero offsets or passes embedded Rust
+    subobjects back to Rust under ThinLTO; extract raw pointers directly via
+    `UniquePtr::as_ptr` / `RefPtr::as_ptr`.
+*   **Tagged-pointer atomics and hardware register provenance exposure**: When
+    an atomic state or lock word packs a pointer alongside low-bit state flags
+    (e.g., `Thread* | STATE_FLAG_CONTESTED`), type the field as `AtomicPtr<T>`
+    (using `.map_addr(...)` to set or mask flags) or `zr::AtomicConstPtr<T>`
+    rather than `AtomicUsize`, preserving Strict Provenance without needing
+    `core::ptr::with_exposed_provenance`. Conversely, when writing a Rust
+    pointer (such as `HOST_RSP` or `HOST_IDTR_BASE`) as an integer into a
+    hardware/VMCS register from which the CPU or assembly later restores a
+    register and accesses memory directly, use `.expose_provenance() as u64`
+    rather than `.addr() as u64`.
+*   **Pointer cast hygiene**: Prefer `core::ptr::from_ref(x)` /
+    `core::ptr::from_mut(x)` with `.cast::<T>()`, `.cast_const()`,
+    `.cast_mut()`, `NonNull::from(&mut slot).cast()` (over
+    `NonNull::new_unchecked`),
+    `NonZero::new(addr).map(NonNull::with_exposed_provenance)` (for
+    syscall-mapped addresses), and `MaybeUninit::as_mut_ptr()` over chained
+    `as *const _ as *mut _` casts or `Box::as_ptr(&uninit_box).cast()`. When
+    obtaining a mutable pointer to interior-mutable state from `&self`, call
+    `.get()` directly on the inner `UnsafeCell` or `zr::OpaqueBytes` field
+    rather than casting the outer `&self` via `self as *const _ as *mut _`.
+*   **No `&'static T` materialization before all writes to a `Freeze` global
+    complete**: Returning `&'static T` where `T: Freeze` (contains no
+    `UnsafeCell`) promises LLVM and Stacked/Tree Borrows that all bytes of `T`
+    are immutable for the entire `'static` lifetime; dropping a local binding
+    does **not** end `'static`. Never call a helper that materializes
+    `&'static T` during boot initialization if any field of that global is
+    written afterward; populate a stack-local `T` and write the global once at
+    the end of init, or return `Copy` values via `*STATIC.as_ptr()` /
+    `&raw const`.
+*   **Complete `Pin::as_mut().project()` writes before deriving raw callback
+    pointers**: Never derive a raw pointer for callbacks from `&pinned_box`
+    before calling `pinned_box.as_mut().project()`, because `project()` retags
+    `Unpin` fields as `Unique` (`&mut`), invalidating pointers previously
+    derived from `&Self`. Finish all `as_mut().project()` mutations first, then
+    convert to `UniquePtr`/`Box` and obtain the raw pointer via
+    `UniquePtr::as_ptr(&val)` (without going through `Deref`).
+*   **No `#[derive(Recyclable)]` when concurrent callbacks hold `&Self`**:
+    `#[derive(Recyclable)]` invokes `kalloc::Box::from_non_null(ptr)` (forming
+    `&mut Self` and popping `SharedReadOnly` tags on `Freeze` fields) *before*
+    `PinnedDrop::drop` runs. If `Timer`, IRQ, or `Thread` callbacks may hold
+    `&Self` or `&Subfield` until explicitly unregistered, implement
+    `unsafe impl Recyclable` manually and cancel/unregister all concurrent
+    callbacks through `&Self` or raw pointers *before* calling
+    `Box::from_non_null(ptr)`.
+*   **Borrow lifetimes and function-entry protectors across blocking, unlock,
+    deallocation, and rescheduling**:
+    *   Apply the zero-`Freeze`-bytes and `&Self` lifetime rules in
+        [Concurrency review](#concurrency-review) to every reference
+        materialized from raw pointers in FFI trampolines or blocking helpers.
+    *   Never hold a whole-struct `&Thread` binding across *any* potentially
+        blocking, mutex-acquiring, allocating, or VM-exit call (`KMutex`,
+        `kalloc`, `vmexit_handler`) with preemption/interrupts enabled: even
+        though the `Thread` remains alive, any context switch or CPU migration
+        forms `&mut` subfield borrows from `*mut Thread` in the scheduler,
+        popping `&Thread`'s Stacked Borrows tag before subsequent method calls
+        retag `&Thread`. Keep `*mut Thread` across loop/blocking boundaries and
+        form short-lived `unsafe { &*thread }` temporaries per non-blocking call
+        (or bind `&Thread` only while interrupts and preemption are disabled).
