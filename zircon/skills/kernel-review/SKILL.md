@@ -40,7 +40,9 @@ to the task type (this serves as explicit authorization to override the default
 * **Use `Model: "inherit"` (or `"pro"`)** for deep semantic, safety, and
   assembly reasoning:
     * **Step 3**: C++ -> Rust conversion (`babeldiff`)
-    * **Step 4**: Fuchsia Review (`review`)
+    * **Step 4a**: Upstream Fuchsia Review (`.agents/skills/review/SKILL.md`,
+      which spawns its own nested Round-1/Round-2 subagents)
+    * **Step 4b**: Zircon Kernel Review Checklist
     * **Step 5 (Phase B)**: Performance and assembly/stack analysis
     * **Step 6**: Concurrency analysis
     * **Step 7**: Provenance analysis
@@ -49,10 +51,11 @@ to the task type (this serves as explicit authorization to override the default
 
 **Context & Artifact Efficiency Rules:**
 
-1.  **Pass Step 0 context to downstream subagents**: Include the commit message,
-    changed file paths, and relevant line ranges from Step 0 in every subagent's
-    prompt so `pro` subagents do not spend turns running `git status` or `git
-    log` to discover the commit contents.
+1.  **Pass Step 0 context to downstream subagents**: Include the
+    repository/revision metadata, commit message, changed file paths, and
+    relevant line ranges from Step 0 in every subagent's prompt so `pro`
+    subagents do not spend turns running `git status` or `git log` to discover
+    the commit contents.
 2.  **Write artifacts directly from subagents**: Instruct each subagent that
     produces a report to write its report artifact directly to `<Artifact
     Directory Path>/` (with `UserFacing: true`) and return a concise summary
@@ -62,20 +65,32 @@ to the task type (this serves as explicit authorization to override the default
     build directory or working tree (Step 2 builds, Step 5 `HEAD~1`
     checkout/build, or Step 9 `fx format-code`) must not run concurrently with
     steps reading the working tree during a `HEAD~1` checkout.
+4.  **Do not forbid nested subagents in Step 4a**: Never add "no nested
+    subagents" or "run checks directly without subagents" guardrails to the Step
+    4a prompt. Fuchsia's `.agents/skills/review/SKILL.md` depends on spawning
+    isolated Round-1 reviewer subagents and a separate Round-2 challenger
+    subagent.
 
 ### 0. Pre-flight Commit Triage (`Model: "flash"`)
 
 Spawn a `flash` subagent (or run a single combined inspection if trivial) to
-inspect `HEAD` (`git log -1`, `git show --stat`, and the diff) and return a
-structured summary containing:
+inspect the target commit (`git rev-parse HEAD`, `git log -1`, `git show
+--stat`, and the diff; or the `jj` equivalents if `.jj` is present at the
+repository root) and return a structured summary containing:
 
-1.  The full commit message, subject `[tag]`, `Bug:` footer(s), and `Test:`
+1.  Repository and revision metadata: the target `fuchsia.git` worktree root
+    (`<fuchsia_repo_root>`), the owning repository root, its VCS (`git` or
+    `jj`), the review `--project` (`fuchsia` or `vendor/google`), and the
+    resolved immutable commit hash (e.g., from `git rev-parse HEAD`, not a
+    symbolic ref like `HEAD` or `@-`).
+2.  The full commit message, subject `[tag]`, `Bug:` footer(s), and `Test:`
     footer(s).
-2.  The list of modified files and changed line ranges.
-3.  Required build/test architectures for Step 2 (`x86` always, plus any
+3.  The list of modified files (paths relative to the owning repository root)
+    and changed line ranges.
+4.  Required build/test architectures for Step 2 (`x86` always, plus any
     arch-specific directories modified, plus any user-requested architectures)
     and whether `//zircon/kernel` is modified.
-4.  Applicability flags for conditional steps:
+5.  Applicability flags for conditional steps:
     * **Step 3 (babeldiff)**: Does the commit port existing C++ production code,
       unit/integration tests, or userspace tools/FIDL services to Rust? (If yes,
       list the corresponding C++ and Rust file paths.)
@@ -559,10 +574,73 @@ report on its findings:
 
 ### 4. Fuchsia Review (`Model: "inherit"`)
 
-Spawn a `Model: "inherit"` subagent (passing the changed file list from Step 0)
-to use the standard 'review' skill to perform a code review and forward the
-report on its findings. In addition to the standard review checks, ensure the
-subagent evaluates:
+Run Step 4 as **two parallel `Model: "inherit"` subagents** so the upstream
+Fuchsia `/review` pipeline runs at full multi-agent fidelity without competing
+for context with the Zircon-specific checklist:
+
+#### 4a. Upstream Fuchsia `/review` Pipeline (`Model: "inherit"`)
+
+Spawn a dedicated `Model: "inherit"` subagent (passing `<fuchsia_repo_root>`,
+the owning repository root, its VCS (`git` or `jj`), `--project` (`fuchsia` or
+`vendor/google`), the resolved immutable commit hash, the commit message, and
+the changed file list from Step 0) whose **sole job** is to execute the in-tree
+Fuchsia review skill end-to-end with these `kernel-review` overrides:
+
+* **Explicit Skill & Effort Mode**:
+    * Read and follow `<fuchsia_repo_root>/.agents/skills/review/SKILL.md`
+      end-to-end (do **not** load any other top-level `review` skill outside
+      this checkout or bypass it by cherry-picking domain skills manually).
+    * Run in **`deep`** mode by default unless the user explicitly requested
+      `standard` mode.
+* **Pin Worktree, Script Paths, & Commit Hash**:
+    * Invoke both helper scripts via `<fuchsia_repo_root>`-qualified paths so
+      multi-worktree sessions never run a stale script or read configs from
+      another checkout:
+        * `<fuchsia_repo_root>/.agents/skills/review/scripts/resolve_skills.py`
+          with explicit `--repo_root=<fuchsia_repo_root>` and `--project`.
+        * `<fuchsia_repo_root>/.agents/skills/review/scripts/render_report.py`
+          with explicit `--workspace=<fuchsia_repo_root>`.
+    * Pass the owning repository root, its VCS (`git` or `jj`), and the resolved
+      immutable commit hash (not a symbolic ref) to every nested subagent so all
+      VCS commands and finding `revision` fields target the exact worktree and
+      commit.
+* **Mandatory Multi-Agent Execution (No Single-Agent Shortcut)**:
+    * Whenever `define_subagent` and `invoke_subagent` are available in your
+      toolset, follow the multi-agent execution path in the selected mode skill.
+      Do **not** take its sequential single-agent fallback to save latency,
+      reduce turns, or because the diff appears small; use that fallback only
+      when subagent tools are absent.
+* **Output Handoff Contract (Replacing Interactive User Output)**:
+    * Complete Step 5 of `.agents/skills/review/SKILL.md` using
+      `<fuchsia_repo_root>/.agents/skills/review/scripts/render_report.py` with
+      `--workspace=<fuchsia_repo_root>` (fixing any JSON validation errors until
+      it exits 0).
+    * Instead of printing the Markdown to a user and stopping:
+        1.  Write the rendered Markdown verbatim to `<Artifact Directory
+            Path>/step4a_fuchsia_review.md` (`UserFacing: true`).
+        2.  Copy the validated `review.json` to `<Artifact Directory
+            Path>/scratch/step4a_review.json`.
+        3.  Return to the parent via `send_message`: the decision, blocking and
+            suggestion counts, Round-1 `agent_skills` invoked, challenger stats
+            (`challenger_kept` / `challenger_total`, when Round 2 ran), both
+            output paths (`step4a_fuchsia_review.md` and
+            `scratch/step4a_review.json`), and a concise summary of surviving
+            findings with file/line anchors.
+* **Parent Compliance Check**: When Step 4a finishes, verify that
+  `scratch/step4a_review.json` was validated by `render_report.py` and that
+  nested Round-1 reviewers actually ran (whenever `retained_files` was
+  non-empty). If Step 4a fell back to a single-agent self-review despite
+  subagent tools being available, note the degraded coverage explicitly (or
+  re-dispatch Step 4a).
+
+#### 4b. Zircon Kernel Review Checklist (`Model: "inherit"`)
+
+In parallel with Step 4a, spawn a separate `Model: "inherit"` subagent (passing
+the Step 0 context and changed file list) to evaluate the Zircon-specific checks
+below and write its report directly to `<Artifact Directory
+Path>/step4b_zircon_checklist.md` (`UserFacing: true`). Step 4b does **not**
+need to re-run `.agents/skills/review/SKILL.md` (Step 4a handles that); focus
+solely on verifying these items against the diff and surrounding code:
 
 * **Bug-Fix Regression Tests & Kernel Test Hygiene**:
     * If the commit is a bug fix or behavioral change (rather than a pure
@@ -1144,6 +1222,10 @@ Summarize any issues in a report.
 
 Each of the evaluation steps, if they needed to be run, will have produced their
 own report artifact (written directly by the subagent or by you). Examine all of
-the step reports and provide a summarized version of any issues or actionable
-resolutions along with an overall recommendation on whether this change is ready
-for human review.
+the step reports (including the structured findings in `<Artifact Directory
+Path>/scratch/step4a_review.json` alongside `step4a_fuchsia_review.md` and
+`step4b_zircon_checklist.md`), deduplicate overlapping findings across steps
+(for example between Step 3, Step 4a, Step 4b, and Step 8, preserving
+`[Pre-existing]` tags and concrete file/line anchors), and provide a summarized
+version of any issues or actionable resolutions along with an overall
+recommendation on whether this change is ready for human review.
