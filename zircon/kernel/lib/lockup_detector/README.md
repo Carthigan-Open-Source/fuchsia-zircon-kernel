@@ -134,6 +134,9 @@ reached, so that the starvation stays visible and its cause can be
 fixed.
 Deadline threads on that CPU can miss deadlines during relief.
 
+Manual tests that create this starvation, for trying out these options,
+are in `//src/zircon/tests/fair-starvation`.
+
 ## Future Directions
 
 A future version of this library may add instrumentation for detecting
