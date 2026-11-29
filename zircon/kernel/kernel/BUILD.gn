@@ -347,8 +347,8 @@ kernel_rust_mod("kernel-rs") {
     "//zircon/system/ulib/pretty/rust:pretty",
   ]
   test_deps = [
-    "//sdk/rust/zbi",
     "//third_party/rust_crates:rand",
     "//zircon/kernel/lib/unittest:unittest-rs",
+    "//zircon/kernel/phys/handoff:handoff-rs",
   ]
 }

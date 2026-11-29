@@ -40,7 +40,7 @@ use crate::platform_rs::debug::{
     platform_serial_wait_for_resume,
 };
 use crate::platform_rs::timer::{DurationMono, InstantMono, current_boot_time, zx_msec, zx_sec};
-use crate::top::boot_constants::{bypass_debuglog, kernel_debug_ident};
+use crate::top::boot_constants::kernel_debug_ident;
 
 /// Internal debuglog record header stored in the FIFO ring buffer.
 #[repr(C)]
@@ -146,8 +146,9 @@ zr::static_assert!(DLOG_MAX_RECORD <= DLOG_SIZE);
 zr::static_assert!((DLOG_MAX_RECORD & 3) == 0);
 
 /// Accessor to quickly determine if the debuglog bypass is enabled.
+#[inline]
 pub fn dlog_bypass() -> bool {
-    bypass_debuglog()
+    handoff::BootConstants::get().bypass_debuglog
 }
 
 #[repr(C, align(4))]

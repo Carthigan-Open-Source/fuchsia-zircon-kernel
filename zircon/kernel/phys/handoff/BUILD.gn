@@ -103,6 +103,8 @@ rustc_bindgen("handoff-rs.bindgen") {
   type_blocklist = [
     "arch::EarlyTicks",  # Provided by //zircon/kernel/lib/arch:arch-rs
     "stdbind::optional(_.*)?",  # Ready-made bindings swapped in instead
+    "zbi_hw_reboot_reason_t",  # Provided by //sdk/rust/zbi
+    "zbi_platform_id_t",  # Provided by //sdk/rust/zbi
   ]
   if (current_cpu == "arm64") {
     # Provided by //sdk/rust/zbi (generated from the same FIDL definitions as
@@ -152,6 +154,8 @@ rustc_bindgen("handoff-rs.bindgen") {
   raw_lines = [
     "use libarch::EarlyTicks as arch_EarlyTicks;",
     "use stdbind::Optional as stdbind_optional;",
+    "use zbi::HwRebootReason as zbi_hw_reboot_reason_t;",
+    "use zbi::PlatformId as zbi_platform_id_t;",
   ]
   if (current_cpu == "arm64") {
     raw_lines += [
@@ -210,6 +214,7 @@ kernel_rust_crate("handoff-rs") {
               rebase_path(_bindgen_outputs[0], root_build_dir) ]
   deps = [
     ":handoff-rs.bindgen",
+    "//sdk/rust/zbi",
     "//src/lib/stdbind:stdbind-rs",
     "//src/lib/zr",
     "//zircon/kernel/bin/rustenv_path",
@@ -217,7 +222,4 @@ kernel_rust_crate("handoff-rs") {
     "//zircon/kernel/phys/lib/memalloc:memalloc-rs",
     "//zircon/system/ulib/region-alloc/rust:region-alloc",
   ]
-  if (current_cpu == "arm64") {
-    deps += [ "//sdk/rust/zbi" ]
-  }
 }

@@ -23,9 +23,6 @@ unsafe extern "C" {
 
     /// Returns a pointer to `kBootConstants.elf_build_id` and writes its byte length to `size`.
     fn cpp_boot_constants_elf_build_id(size: &mut usize) -> *const u8;
-
-    /// Returns `kBootConstants.bypass_debuglog`.
-    fn cpp_boot_constants_bypass_debuglog() -> bool;
 }
 
 /// Returns `kBootConstants.kernel_version_ident`: the human-readable prefix of the debug ident.
@@ -75,10 +72,4 @@ pub(crate) fn elf_build_id() -> &'static [u8] {
         let ptr = cpp_boot_constants_elf_build_id(&mut size);
         slice_from_raw_parts(ptr, size)
     }
-}
-
-/// Returns `kBootConstants.bypass_debuglog`.
-pub fn bypass_debuglog() -> bool {
-    // SAFETY: `kBootConstants.bypass_debuglog` is immutable after phys handoff.
-    unsafe { cpp_boot_constants_bypass_debuglog() }
 }

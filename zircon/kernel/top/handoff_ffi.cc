@@ -74,16 +74,6 @@ FFI_ALWAYS_INLINE const uint8_t* cpp_boot_constants_kernel_debug_ident(size_t* s
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE uint32_t cpp_boot_constants_hw_reboot_reason() {
-  return static_cast<uint32_t>(kBootConstants.hw_reboot_reason);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_boot_constants_bypass_debuglog() {
-  return kBootConstants.bypass_debuglog;
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE const uint8_t* cpp_boot_constants_system_version_string(size_t* size) {
   std::string_view version = kBootConstants.system_version_string.get();
   *size = version.size();
@@ -168,11 +158,6 @@ FFI_ALWAYS_INLINE const ralloc_region_t* cpp_phys_handoff_mmio_deny(const PhysHa
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE uint64_t cpp_mapped_mmio_range_paddr(const MappedMmioRange& range) {
-  return range.paddr();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE uintptr_t cpp_mapped_mmio_range_vaddr(const MappedMmioRange& range) {
   return range.vaddr();
 }
@@ -180,16 +165,6 @@ FFI_ALWAYS_INLINE uintptr_t cpp_mapped_mmio_range_vaddr(const MappedMmioRange& r
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE size_t cpp_mapped_mmio_range_size_bytes(const MappedMmioRange& range) {
   return range.size_bytes();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_phys_handoff_platform_id(zbi_platform_id_t* out) {
-  std::optional<zbi_platform_id_t> platform_id = gPhysHandoff->platform_id.to_std();
-  if (!platform_id) {
-    return false;
-  }
-  *out = *platform_id;
-  return true;
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.

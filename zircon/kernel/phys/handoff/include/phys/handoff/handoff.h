@@ -457,7 +457,7 @@ void cpp_phys_handoff_call_init_array(const PhysHandoff* handoff);
 const PhysVmo* cpp_phys_handoff_extra_vmos(const PhysHandoff* handoff, size_t* count);
 
 // Accessors for individual PhysHandoff fields, for Rust callers that cannot see
-// through the PhysHandoffSpan and stdbind::optional templates.
+// through the PhysHandoffSpan, PhysHandoffPtr, and std::optional templates.
 const uint8_t* cpp_phys_handoff_crashlog(size_t* size);
 uint8_t* cpp_phys_handoff_nvram(size_t* size);
 const zbi_topology_node_t* cpp_phys_handoff_cpu_topology(size_t* count);
@@ -468,9 +468,6 @@ const ralloc_region_t* cpp_phys_handoff_mmio_deny(const PhysHandoff& handoff, si
 const PhysVmar* cpp_phys_handoff_vmars(const PhysHandoff& handoff, size_t* count);
 const PhysVmar* cpp_phys_handoff_temporary_vmar(const PhysHandoff& handoff);
 const PhysVmar* cpp_phys_handoff_heap_vmar(const PhysHandoff& handoff);
-// Copies the platform ID into *out and returns true, or returns false if none
-// was handed off.
-bool cpp_phys_handoff_platform_id(zbi_platform_id_t* out);
 // Returns a pointer to the handoff entropy pool in place if present, or nullptr
 // if no pool was handed off.
 const crypto::EntropyPool* cpp_phys_handoff_entropy_pool();
@@ -479,8 +476,7 @@ const crypto::EntropyPool* cpp_phys_handoff_entropy_pool();
 void cpp_phys_handoff_reset_entropy_pool();
 
 // MappedMmioRange accessors, for Rust callers: bindgen leaves the
-// PhysHandoffSpan base opaque, and paddr_ is private.
-uint64_t cpp_mapped_mmio_range_paddr(const MappedMmioRange& range);
+// PhysHandoffSpan base opaque.
 uintptr_t cpp_mapped_mmio_range_vaddr(const MappedMmioRange& range);
 size_t cpp_mapped_mmio_range_size_bytes(const MappedMmioRange& range);
 

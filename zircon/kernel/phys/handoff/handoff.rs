@@ -74,10 +74,19 @@ unsafe extern "C" {
 
 impl BootConstants {
     /// Returns a shared reference to the global `BootConstants` populated by physboot.
+    #[inline]
     pub fn get() -> &'static Self {
         // SAFETY: `BOOT_CONSTANTS` is populated in `.rodata` by physboot before kernel entry
         // and is never mutated afterward.
         unsafe { &BOOT_CONSTANTS }
+    }
+}
+
+impl MappedMmioRange {
+    /// Returns the base physical address of this mapped MMIO range.
+    #[inline]
+    pub const fn paddr(&self) -> u64 {
+        self.paddr_
     }
 }
 

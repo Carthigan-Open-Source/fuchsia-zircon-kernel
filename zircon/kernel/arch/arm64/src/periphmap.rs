@@ -27,14 +27,8 @@ use zx_status::Status;
 
 unsafe extern "C" {
     fn cpp_phys_handoff_periph_ranges(count: &mut usize) -> *const MappedMmioRange;
-    fn cpp_mapped_mmio_range_paddr(range: &MappedMmioRange) -> u64;
     fn cpp_mapped_mmio_range_vaddr(range: &MappedMmioRange) -> usize;
     fn cpp_mapped_mmio_range_size_bytes(range: &MappedMmioRange) -> usize;
-}
-
-fn paddr(range: &MappedMmioRange) -> u64 {
-    // SAFETY: `range` is a live `MappedMmioRange`, and the accessor only reads it.
-    unsafe { cpp_mapped_mmio_range_paddr(range) }
 }
 
 fn vaddr(range: &MappedMmioRange) -> usize {
@@ -49,7 +43,7 @@ fn size_bytes(range: &MappedMmioRange) -> usize {
 
 #[cfg(console_enabled)]
 fn paddr_end(range: &MappedMmioRange) -> u64 {
-    paddr(range).wrapping_add(size_bytes(range) as u64)
+    range.paddr().wrapping_add(size_bytes(range) as u64)
 }
 
 #[cfg(console_enabled)]
@@ -160,7 +154,7 @@ struct Phys2Virt;
 
 impl PeriphUtil for Phys2Virt {
     fn src(r: &MappedMmioRange) -> u64 {
-        paddr(r)
+        r.paddr()
     }
 
     fn dst(r: &MappedMmioRange) -> u64 {
@@ -176,7 +170,7 @@ impl PeriphUtil for Virt2Phys {
     }
 
     fn dst(r: &MappedMmioRange) -> u64 {
-        paddr(r)
+        r.paddr()
     }
 }
 
@@ -448,7 +442,7 @@ unsafe extern "C" fn cmd_peripheral_map(argc: c_int, argv: *const CmdArgs, _flag
             debug_assert!(size_bytes(range) > 0);
             kprint!(
                 "Phys [{:016x}, {:016x}) ==> Virt [{:16p}, {:016x}) (len 0x{:08x})\n",
-                paddr(range),
+                range.paddr(),
                 paddr_end(range),
                 vaddr(range),
                 vaddr_end(range),

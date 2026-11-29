@@ -46,7 +46,7 @@ use core::ffi::CStr;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use debug::{dprintf, tracef};
-use handoff::PhysHandoff;
+use handoff::{Optional, PhysHandoff};
 use kprint::kprint;
 use lazy_init::{LazyInit, NoCheck};
 #[cfg(ktest)]
@@ -87,7 +87,6 @@ zr::static_assert!(TARGET_PERSISTENT_DEBUGLOG_SIZE <= u32::MAX as usize);
 unsafe extern "C" {
     fn cpp_phys_handoff_cpu_topology(count: &mut usize) -> *const zbi::TopologyNode;
     fn cpp_phys_handoff_nvram(size: &mut usize) -> *mut u8;
-    fn cpp_phys_handoff_platform_id(out: &mut zbi::PlatformId) -> bool;
 }
 
 /// The console is compiled out, so the panic shell is a no-op like the
@@ -291,13 +290,10 @@ fn sbi_detect_topology(max_cpus: usize) -> Result<fbl::Vector<zbi::TopologyNode>
 }
 
 /// Whether physboot identified the board as QEMU's riscv64 virt machine.
-fn is_qemu_platform() -> bool {
-    let mut platform_id = zbi::PlatformId { vid: 0, pid: 0, board_name: [0; 32] };
-    // SAFETY: `platform_id` is a live local that the callee fills in when it
-    // returns true.
-    if !unsafe { cpp_phys_handoff_platform_id(&mut platform_id) } {
+fn is_qemu_platform(handoff: &PhysHandoff) -> bool {
+    let Optional::Some(platform_id) = &handoff.platform_id else {
         return false;
-    }
+    };
     CStr::from_bytes_until_nul(&platform_id.board_name).is_ok_and(|name| name == c"qemu-riscv64")
 }
 
@@ -338,7 +334,10 @@ fn init_topology(_level: init::LkInitLevel) {
     if result.is_err() {
         // Only attempt to use the SBI fallback if our global allow define is set and we're
         // running on QEMU.
-        if ENABLE_SBI_TOPOLOGY_DETECT_FALLBACK && is_qemu_platform() {
+        // SAFETY: `init_topology` runs once at `LK_INIT_LEVEL_VM` on the boot CPU before any
+        // secondary CPU starts, after `post_handoff_bootstrap` initializes `gPhysHandoff` and
+        // before `end_handoff` clears it, and the reference is not held past this expression.
+        if ENABLE_SBI_TOPOLOGY_DETECT_FALLBACK && is_qemu_platform(unsafe { PhysHandoff::get() }) {
             kprint!(
                 "SMP: Failed to initialize system topolgy from handoff data, probing for secondary cpus via SBI\n"
             );

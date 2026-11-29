@@ -1826,16 +1826,11 @@ crate::console::static_command!(
 mod tests {
     use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority, sleep_relative};
     use core::ffi::CStr;
+    use handoff::{Optional, PhysHandoff};
     #[cfg(target_arch = "aarch64")]
     use unittest::expect_ne;
     use unittest::{expect_eq, expect_false, expect_ge, expect_le, expect_true, unwrap_ok};
     use zx_types::ZX_TIME_INFINITE_PAST;
-
-    unsafe extern "C" {
-        /// Copies the `ZBI_TYPE_PLATFORM_ID` payload that physboot handed off into `out` and
-        /// returns `true`, or returns `false` if none was handed off.
-        fn cpp_phys_handoff_platform_id(out: &mut zbi::PlatformId) -> bool;
-    }
 
     /// Whether physboot identified the board as Iris via `ZBI_TYPE_PLATFORM_ID`.
     ///
@@ -1847,13 +1842,15 @@ mod tests {
 
     /// Latches [`IS_IRIS_PLATFORM`] from physboot's `ZBI_TYPE_PLATFORM_ID` hand-off item.
     fn latch_is_iris_platform(_level: init::LkInitLevel) {
-        let mut platform_id = zbi::PlatformId { vid: 0, pid: 0, board_name: [0; 32] };
-        // SAFETY: `platform_id` is a live local that the callee fills in when it returns true, and
-        // `LK_INIT_LEVEL_EARLIEST` hooks run after `post_handoff_bootstrap` sets `gPhysHandoff` and
-        // before `end_handoff` clears it.
-        let is_iris = unsafe { cpp_phys_handoff_platform_id(&mut platform_id) }
-            && CStr::from_bytes_until_nul(&platform_id.board_name)
-                .is_ok_and(|name| name == c"iris");
+        // SAFETY: `LK_INIT_LEVEL_EARLIEST` hooks run once on the boot CPU before any secondary CPU
+        // starts, after `post_handoff_bootstrap` sets `gPhysHandoff` and before `end_handoff`
+        // clears it, and the reference is not held past this function.
+        let handoff = unsafe { PhysHandoff::get() };
+        let is_iris = matches!(
+            &handoff.platform_id,
+            Optional::Some(id)
+                if CStr::from_bytes_until_nul(&id.board_name).is_ok_and(|name| name == c"iris")
+        );
         IS_IRIS_PLATFORM.store(is_iris, Ordering::Relaxed);
     }
 

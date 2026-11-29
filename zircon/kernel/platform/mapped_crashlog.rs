@@ -21,6 +21,7 @@ use core::marker::PhantomPinned;
 use core::pin::Pin;
 use core::ptr::{from_mut, from_ref, null, null_mut, slice_from_raw_parts_mut};
 use core::sync::atomic::{AtomicBool, Ordering};
+use handoff::BootConstants;
 use kprint::{kformat, kprint};
 use ksync::{KMutex, guarded};
 use libc::stdio::FILE;
@@ -153,8 +154,6 @@ unsafe extern "C" {
         blen: usize,
         log_out: *mut RecoveredRamCrashlog,
     ) -> zx_status_t;
-
-    fn cpp_boot_constants_hw_reboot_reason() -> u32;
 }
 
 /// # Safety
@@ -349,9 +348,7 @@ unsafe impl Interface for MappedCrashlog {
         let tgt: &FILE = tgt.unwrap_or(&NULL_FILE);
 
         // Create a string representation of the HW reboot reason.
-        // SAFETY: `kBootConstants` is initialized by physboot before kernel entry and remains
-        // read-only for the life of the kernel.
-        let hw_reason = HwRebootReason::from_raw(unsafe { cpp_boot_constants_hw_reboot_reason() });
+        let hw_reason = BootConstants::get().hw_reboot_reason;
         let mut str_hw_reason_buf = [0u8; 16];
         let str_hw_reason: &[u8] = match hw_reason {
             HwRebootReason::UNDEFINED => b"UNKNOWN",

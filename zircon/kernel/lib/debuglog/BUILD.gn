@@ -41,6 +41,7 @@ kernel_rust_mod("debuglog-rs") {
     "//zircon/kernel/lib/init:init_rust",
     "//zircon/kernel/lib/io:io-rs",
     "//zircon/kernel/lib/libc:rust",
+    "//zircon/kernel/phys/handoff:handoff-rs",
     "//zircon/system/ulib/fbl/rust:fbl",
   ]
   test_deps = [
