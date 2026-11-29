@@ -144,9 +144,44 @@ TEST(DebugLogTest, MaxMessageSize) {
   ASSERT_OK(zx_handle_close(log_handle));
 }
 
-TEST(DebugLogTest, DrainAndSignal) {
-  ZXTEST_SKIP("TODO(https://fxbug.dev/555283122): Re-enable this test when it is stable.");
+// Reads records from |log_handle| until the log is empty, then verifies that ZX_LOG_READABLE is
+// deasserted.
+//
+// The debuglog is shared by the whole system, so other writers may append records at any time.
+// In addition, ZX_LOG_READABLE is asserted asynchronously by the kernel's debuglog notifier
+// thread, so a notification for a record that has already been drained may land after the drain
+// completes. Either can legitimately reassert ZX_LOG_READABLE, so drain and check again until the
+// empty, non-readable state is observed.
+void DrainAndExpectNotReadable(zx_handle_t log_handle) {
+  constexpr int kMaxAttempts = 100;
+  alignas(zx_log_record_t) char buf[ZX_LOG_RECORD_MAX];
+  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    while (true) {
+      zx_status_t status = zx_debuglog_read(log_handle, 0, buf, sizeof(buf));
+      if (status == ZX_ERR_SHOULD_WAIT) {
+        break;
+      }
+      ASSERT_GT(status, 0);
+    }
 
+    zx_signals_t pending = 0;
+    zx_status_t status =
+        zx_object_wait_one(log_handle, ZX_LOG_READABLE, ZX_TIME_INFINITE_PAST, &pending);
+    if (!(pending & ZX_LOG_READABLE)) {
+      ASSERT_STATUS(status, ZX_ERR_TIMED_OUT);
+      return;
+    }
+    // ZX_LOG_READABLE was reasserted. Note that |pending| is sampled after the wait completes, so
+    // the wait may have timed out just before the signal was asserted.
+    ASSERT_TRUE(status == ZX_OK || status == ZX_ERR_TIMED_OUT);
+
+    // Give any in-flight notification a chance to be delivered before draining again.
+    ASSERT_OK(zx_nanosleep(zx_deadline_after(ZX_MSEC(1))));
+  }
+  FAIL("ZX_LOG_READABLE still asserted after draining the log %d times", kMaxAttempts);
+}
+
+TEST(DebugLogTest, DrainAndSignal) {
   zx_handle_t log_handle = 0;
   zx::unowned_resource system_resource = standalone::GetSystemResource();
   zx::result<zx::resource> result =
@@ -156,51 +191,29 @@ TEST(DebugLogTest, DrainAndSignal) {
 
   ASSERT_OK(zx_debuglog_create(debuglog_resource.get(), ZX_LOG_FLAG_READABLE, &log_handle));
 
-  // Drain the log.
-  alignas(zx_log_record_t) char buf[ZX_LOG_RECORD_MAX];
-  while (true) {
-    zx_status_t status = zx_debuglog_read(log_handle, 0, buf, sizeof(buf));
-    if (status == ZX_ERR_SHOULD_WAIT) {
-      break;
-    }
-    ASSERT_GT(status, 0);
-  }
-
-  // Verify ZX_LOG_READABLE is NOT asserted.
-  zx_signals_t pending;
-  EXPECT_EQ(zx_object_wait_one(log_handle, ZX_LOG_READABLE, zx_deadline_after(0), &pending),
-            ZX_ERR_TIMED_OUT);
-  EXPECT_FALSE(pending & ZX_LOG_READABLE);
+  // Drain the log and verify ZX_LOG_READABLE is NOT asserted.
+  ASSERT_NO_FATAL_FAILURE(DrainAndExpectNotReadable(log_handle));
 
   // Write a message.
   static const char kMsg[] = "Test message for signaling";
   ASSERT_OK(zx_debuglog_write(log_handle, 0, kMsg, sizeof(kMsg)));
 
   // Verify ZX_LOG_READABLE IS asserted.
-  EXPECT_OK(
-      zx_object_wait_one(log_handle, ZX_LOG_READABLE, zx_deadline_after(ZX_SEC(5)), &pending));
+  zx_signals_t pending = 0;
+  EXPECT_OK(zx_object_wait_one(log_handle, ZX_LOG_READABLE, ZX_TIME_INFINITE, &pending));
   EXPECT_TRUE(pending & ZX_LOG_READABLE);
 
-  // Read it back.
-  zx_status_t status = zx_debuglog_read(log_handle, 0, buf, sizeof(buf));
-  ASSERT_GT(status, 0);
-  zx_log_record_t* record = reinterpret_cast<zx_log_record_t*>(buf);
-  ASSERT_EQ(record->datalen, sizeof(kMsg));
-  EXPECT_BYTES_EQ(record->data, kMsg, record->datalen);
-
-  // Drain again to clear signal.
-  while (true) {
-    status = zx_debuglog_read(log_handle, 0, buf, sizeof(buf));
-    if (status == ZX_ERR_SHOULD_WAIT) {
-      break;
-    }
+  // Read it back. Other writers may have logged records before ours, so skip those. Our record
+  // was written before we started reading, so the log cannot run dry before we find it.
+  alignas(zx_log_record_t) char buf[ZX_LOG_RECORD_MAX];
+  zx_log_record_t* const record = reinterpret_cast<zx_log_record_t*>(buf);
+  do {
+    zx_status_t status = zx_debuglog_read(log_handle, 0, buf, sizeof(buf));
     ASSERT_GT(status, 0);
-  }
+  } while (record->datalen != sizeof(kMsg) || memcmp(record->data, kMsg, sizeof(kMsg)) != 0);
 
-  // Verify it is no longer readable.
-  EXPECT_EQ(zx_object_wait_one(log_handle, ZX_LOG_READABLE, zx_deadline_after(0), &pending),
-            ZX_ERR_TIMED_OUT);
-  EXPECT_FALSE(pending & ZX_LOG_READABLE);
+  // Drain again and verify that clears the signal.
+  ASSERT_NO_FATAL_FAILURE(DrainAndExpectNotReadable(log_handle));
 
   ASSERT_OK(zx_handle_close(log_handle));
 }
