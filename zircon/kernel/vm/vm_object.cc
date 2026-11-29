@@ -30,40 +30,21 @@
 #define LOCAL_TRACE VM_GLOBAL_TRACE(0)
 
 extern "C" {
+void rust_vm_deferred_deleter_init(VmDeferredDeleter* deleter);
+void rust_vm_deferred_deleter_destroy(VmDeferredDeleter* deleter);
+void rust_vm_deferred_deleter_do_deferred_delete(VmObject* vmo);
 void rust_vm_object_global_list_node_init(VmObject* vmo);
 void rust_vm_object_global_list_node_destroy(VmObject* vmo);
 void rust_vm_object_add_to_global_list(VmObject* vmo);
 void rust_vm_object_remove_from_global_list(VmObject* vmo);
 }
 
-fbl::SinglyLinkedListCustomTraits<fbl::RefPtr<VmObject>, VmDeferredDeleter::ListTraits>
-    VmDeferredDeleter::delete_list_;
-bool VmDeferredDeleter::running_delete_ = false;
+VmDeferredDeleter::VmDeferredDeleter() { rust_vm_deferred_deleter_init(this); }
 
-fbl::SinglyLinkedListNodeState<fbl::RefPtr<VmObject>>& VmDeferredDeleter::ListTraits::node_state(
-    VmObject& vmo) {
-  return vmo.deferred_deleter_.deferred_delete_state_;
-}
+VmDeferredDeleter::~VmDeferredDeleter() { rust_vm_deferred_deleter_destroy(this); }
 
 void VmDeferredDeleter::DoDeferredDelete(fbl::RefPtr<VmObject> vmo) {
-  Guard<CriticalMutex> guard{DeferredDeleteLock()};
-  // If a parent has multiple children then it's possible for a given object to already be
-  // queued for deletion.
-  if (!vmo->deferred_deleter_.deferred_delete_state_.InContainer()) {
-    delete_list_.push_front(ktl::move(vmo));
-  } else {
-    // We know a refptr is being held by the container (which we are holding the lock to), so can
-    // safely drop the vmo ref.
-    vmo.reset();
-  }
-  if (!running_delete_) {
-    running_delete_ = true;
-    while (!delete_list_.is_empty()) {
-      fbl::RefPtr<VmObject> ptr = delete_list_.pop_front();
-      guard.CallUnlocked([&ptr] { ptr.reset(); });
-    }
-    running_delete_ = false;
-  }
+  rust_vm_deferred_deleter_do_deferred_delete(fbl::ExportToRawPtr(&vmo));
 }
 
 VmObject::VmObject(uint32_t options) : options_(options) {

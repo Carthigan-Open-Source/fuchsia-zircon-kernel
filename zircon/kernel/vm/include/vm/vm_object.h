@@ -18,7 +18,6 @@
 #include <fbl/canary.h>
 #include <fbl/enum_bits.h>
 #include <fbl/intrusive_double_list.h>
-#include <fbl/intrusive_single_list.h>
 #include <fbl/macros.h>
 #include <fbl/name.h>
 #include <fbl/recycler.h>
@@ -79,14 +78,13 @@ namespace internal {
 struct ChildListTag {};
 }  // namespace internal
 
-extern "C" Lock<CriticalMutex>* rust_vm_deferred_deleter_lock();
-
 // Helper for opting a VmObject into a deferred deletion strategy that allows for object chains to
 // be deleted without causing unbounded recursion due to dropping refptrs in destructors.
+// LINT.IfChange(VmDeferredDeleterLayout)
 class VmDeferredDeleter {
  public:
-  VmDeferredDeleter() = default;
-  ~VmDeferredDeleter() = default;
+  VmDeferredDeleter();
+  ~VmDeferredDeleter();
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmDeferredDeleter);
 
   // Drops the refptr to the given VmObject by either placing it on the deferred delete list for
@@ -96,22 +94,11 @@ class VmDeferredDeleter {
   static void DoDeferredDelete(fbl::RefPtr<VmObject> vmo);
 
  private:
-  struct ListTraits {
-    static fbl::SinglyLinkedListNodeState<fbl::RefPtr<VmObject>>& node_state(VmObject& vmo);
-  };
-
-  // Mutex that protects the global delete list. Owned and initialized in Rust during early boot
-  // (`vm_object.rs`) and shared with C++ via `rust_vm_deferred_deleter_lock()`.
-  static Lock<CriticalMutex>* DeferredDeleteLock() { return rust_vm_deferred_deleter_lock(); }
-
-  static fbl::SinglyLinkedListCustomTraits<fbl::RefPtr<VmObject>, ListTraits> delete_list_
-      TA_GUARDED(DeferredDeleteLock());
-
-  static bool running_delete_ TA_GUARDED(DeferredDeleteLock());
-
-  using DeferredDeleteState = fbl::SinglyLinkedListNodeState<fbl::RefPtr<VmObject>>;
-  DeferredDeleteState deferred_delete_state_ TA_GUARDED(DeferredDeleteLock());
+  // Node state for the Rust-owned deferred delete list (`VmDeferredDeleter` in
+  // //zircon/kernel/vm/vm_object.rs), initialized and destroyed in Rust.
+  [[maybe_unused]] OpaqueStorage<sizeof(void*), alignof(void*)> deferred_delete_state_;
 };
+// LINT.ThenChange(//zircon/kernel/vm/vm_object.rs:VmDeferredDeleterLayout)
 
 enum class VmObjectReadWriteOptions : uint8_t {
   None = 0,
@@ -380,7 +367,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   friend void ::cpp_vm_object_free(VmObject*);
   friend void* ::cpp_vm_object_child_list_lock();
   friend void ::cpp_vm_object_copy_name_locked(VmObject*, const VmObject*);
-  friend class VmDeferredDeleter;
   friend class VmObjectPaged;
   friend class VmObjectPhysical;
   // The Rust `VmObject` mirrors this layout (see vm_object_layout.h).

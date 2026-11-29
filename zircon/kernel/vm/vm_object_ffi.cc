@@ -12,7 +12,6 @@
 #include <zircon/types.h>
 
 #include <arch/aspace.h>
-#include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
 #include <kernel/lockdep.h>
 #include <kernel/mutex.h>
@@ -91,10 +90,6 @@ FFI_ALWAYS_INLINE uint32_t cpp_vm_object_num_mappings_locked(const VmObject* vmo
 
 FFI_ALWAYS_INLINE uint32_t cpp_vm_object_share_count(const VmObject* vmo) {
   return vmo->share_count();
-}
-
-FFI_ALWAYS_INLINE void cpp_vm_deferred_deleter_do_deferred_delete(VmObject* vmo) {
-  VmDeferredDeleter::DoDeferredDelete(fbl::ImportFromRawPtr(vmo));
 }
 
 }  // extern "C"

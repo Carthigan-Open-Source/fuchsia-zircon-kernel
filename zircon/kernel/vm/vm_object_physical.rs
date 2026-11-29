@@ -113,14 +113,16 @@ unsafe impl Send for VmObjectPhysical {}
 // races or unsynchronized interior mutation:
 // - `vmo`: `canary`, `options`, and struct padding are immutable while live; `ref_count`
 //   (`fbl::RefCounted`) and `user_id` (`RelaxedAtomicU64`) use atomic operations;
-//   `global_list_node` is a private `DoublyLinkedListNode` (internal `UnsafeCell`s, private
-//   `GlobalListTag`) accessed only under the singleton `ALL_VMOS.lock`
-//   (`VmObjectAllVmosLockClass`); and every remaining field mutated while live (`cache_policy`,
+//   `global_list_node` (`DoublyLinkedListNode`, private `GlobalListTag`) and `deferred_deleter`
+//   (`SinglyLinkedListNode`, private `DeferredDeleteTag`) are private intrusive list nodes backed
+//   by internal `UnsafeCell`s and accessed only under the singleton `ALL_VMOS.lock`
+//   (`VmObjectAllVmosLockClass`) and `VmDeferredDeleter::DeferredDeleteLock` (`DEFERRED_DELETER`),
+//   respectively; and every remaining field mutated while live (`cache_policy`,
 //   `mapping_list_root`, `mapping_list_len`, and `name` under this VMO's `lock`;
 //   `child_list_node`, `children_list_head`, and `children_list_len` under the singleton
-//   `VmObject::ChildListLock`; `child_observer` under the singleton `VmObject::ChildObserverLock`;
-//   and `deferred_deleter` under the singleton `DEFERRED_DELETE_LOCK`) lives inside `KCell`
-//   (`UnsafeCell`) and is accessed only while holding its respective mutex.
+//   `VmObject::ChildListLock`; and `child_observer` under the singleton
+//   `VmObject::ChildObserverLock`) lives inside `KCell` (`UnsafeCell`) and is accessed only while
+//   holding its respective mutex.
 // - `lock`: `KMutex<VmObjectPhysicalLockClass, TrackedCriticalMutex>` is `Sync`
 //   (`TrackedCriticalMutex: Sync`), internally synchronizing concurrent lock acquisitions across
 //   Rust and C++.

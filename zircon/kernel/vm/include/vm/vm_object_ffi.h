@@ -19,11 +19,10 @@
 
 #include "vm/vm_object.h"
 
-// Size and alignment of `Lock<CriticalMutex>`, asserted by Rust for singleton
-// `Lock<CriticalMutex>` instances shared across FFI (`VmDeferredDeleter` and
-// `VmObject::ChildListLock`).
-constexpr size_t kVmDeferredDeleteLockSize = sizeof(Lock<CriticalMutex>);
-constexpr size_t kVmDeferredDeleteLockAlign = alignof(Lock<CriticalMutex>);
+// Size and alignment of `VmObject::ChildListLock` (`Lock<CriticalMutex>`), bridged from C++ to
+// Rust (`vm_object.rs`) via `cpp_vm_object_child_list_lock()`. Rust asserts both values.
+constexpr size_t kVmObjectChildListLockSize = sizeof(Lock<CriticalMutex>);
+constexpr size_t kVmObjectChildListLockAlign = alignof(Lock<CriticalMutex>);
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 __BEGIN_CDECLS
@@ -47,10 +46,6 @@ FFI_ALWAYS_INLINE uint32_t cpp_vm_object_num_children(const VmObject* vmo);
 FFI_ALWAYS_INLINE uint32_t cpp_vm_object_num_mappings(const VmObject* vmo);
 FFI_ALWAYS_INLINE uint32_t cpp_vm_object_num_mappings_locked(const VmObject* vmo);
 FFI_ALWAYS_INLINE uint32_t cpp_vm_object_share_count(const VmObject* vmo);
-
-// Takes ownership of the reference count carried by |vmo| (as produced by fbl::ExportToRawPtr or
-// Rust's RefPtr::into_raw) and passes it to VmDeferredDeleter::DoDeferredDelete.
-FFI_ALWAYS_INLINE void cpp_vm_deferred_deleter_do_deferred_delete(VmObject* vmo);
 
 __END_CDECLS
 
