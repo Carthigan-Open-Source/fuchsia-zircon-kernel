@@ -2073,6 +2073,7 @@ mod dpc_worker_test {
     use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
     use crate::kernel::dpc::{Dpc, DpcRunner, QueueType};
     use crate::kernel::event::Event;
+    use crate::kernel::interrupt::{IntHandlerSavedState, int_handler_finish, int_handler_start};
     use crate::kernel::thread;
     use crate::platform_rs::timer::{DurationMono, InstantMono};
 
@@ -2089,7 +2090,7 @@ mod dpc_worker_test {
     }
 
     /// Tests `SmmuWorker` on Zircon's `DpcRunner` (`QueueType::General`): no-op `schedule` while
-    /// stopped, coalesced IRQ-disabled burst `schedule`, serialized non-reentrant `RERUN`
+    /// stopped, coalesced hard-IRQ-context burst `schedule`, serialized non-reentrant `RERUN`
     /// tail-re-enqueueing, `stop` dropping queued work and fencing active work, and immediate
     /// destruction of a heap-pinned `SmmuWorker` once `stop` returns.
     pub(super) fn test_smmu_worker_dpc() -> bool {
@@ -2186,8 +2187,10 @@ mod dpc_worker_test {
             check!(!ctx.bad_context_or_reentry.load(Ordering::Acquire));
 
             // 2b. Stop and restart so `worker` is deterministically `Idle`, then burst-schedule
-            //     with interrupts disabled (`IDLE -> QUEUED -> QUEUED`, verifying `schedule` skips
-            //     `AutoPreemptDisabler` when `ints_disabled()`).
+            //     from an emulated hard IRQ context (`IDLE -> QUEUED -> QUEUED` with interrupts
+            //     and preemption disabled and blocking disallowed, as in `handle_context_irq`).
+            //     Disabling interrupts alone would not keep `dpcg-<cpu>` from running mid-burst:
+            //     with a zero preempt disable count, waking it switches to it immediately.
             worker.stop();
             worker_active.set(false);
             check!(done_event.unsignal().is_ok());
@@ -2198,11 +2201,19 @@ mod dpc_worker_test {
             }
             worker_active.set(true);
             {
-                let int_state = crate::arch_rs::arch_interrupt_save();
+                let _irq_disable = crate::arch_rs::InterruptDisableGuard::new();
+                let mut irq_state = IntHandlerSavedState::default();
+                // SAFETY: This thread has interrupts disabled, and calls `int_handler_finish`
+                // with the same `irq_state` below without blocking or enabling interrupts.
+                unsafe { int_handler_start(&mut irq_state) };
                 for _ in 0..16 {
                     worker.schedule();
                 }
-                crate::arch_rs::arch_interrupt_restore(int_state);
+                // SAFETY: Pairs with `int_handler_start` above; interrupts are still disabled,
+                // and no `PreemptDisabledToken` was created in between.
+                if unsafe { int_handler_finish(&mut irq_state) } {
+                    thread::preempt();
+                }
             }
             check!(done_event.wait_infinite().is_ok());
             check_eq!(ctx.runs.load(Ordering::Acquire), 1);

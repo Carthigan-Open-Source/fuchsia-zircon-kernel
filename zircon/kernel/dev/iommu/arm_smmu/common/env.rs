@@ -448,6 +448,10 @@ impl SmmuWorker {
     /// Asks for the worker's function to be run. Safe to call from an interrupt handler, and
     /// before `start` or after `stop`, where it does nothing.
     ///
+    /// As with `Event::signal`, a thread-context caller which has disabled interrupts but not
+    /// preemption (without holding a spinlock) may be switched to the woken DPC thread before
+    /// `schedule()` returns, so such callers must disable preemption first.
+    ///
     /// Callers must synchronize shared work state with `func` using a lock (e.g., `irq_lock`) or
     /// `SeqCst` atomics; `schedule()` uses `Acquire`/`AcqRel` transitions on `state`, which do not
     /// by themselves provide a `SeqCst` Dekker fence against lock-free `Release`/`Acquire` work
@@ -474,15 +478,15 @@ impl SmmuWorker {
                     }
                 }
                 WorkerState::Idle => {
-                    // When interrupts are enabled (thread context), disable preemption across
-                    // `Idle -> Queued` and `DpcRunner::enqueue` so the current CPU's pinned `dpcg`
-                    // thread cannot pop `self.dpc` (and let a concurrent `stop()` drop `self`)
-                    // before `enqueue` returns. When interrupts are already disabled (hard IRQ
-                    // context or under an IRQ-saving spinlock), preemption on this CPU cannot occur
-                    // and `AutoPreemptDisabler::new()` would violate Zircon's preemption-state
-                    // assertions.
-                    let _preempt_disable =
-                        (!crate::arch_rs::ints_disabled()).then(AutoPreemptDisabler::new);
+                    // Disable preemption across `Idle -> Queued` and `DpcRunner::enqueue` so the
+                    // current CPU's pinned `dpcg` thread cannot pop `self.dpc` (and let a
+                    // concurrent `stop()` drop `self`) before `enqueue` returns. Disabled
+                    // interrupts alone are not enough: when `enqueue`'s `Event::signal` wakes
+                    // `dpcg` with a zero preempt disable count, it switches to `dpcg` before
+                    // returning, even with interrupts disabled. In hard IRQ context,
+                    // `int_handler_start` already holds a preempt disable count, so this nests
+                    // without flushing.
+                    let _preempt_disable = AutoPreemptDisabler::new();
                     match self.state.compare_exchange_weak(
                         WorkerState::Idle as u8,
                         WorkerState::Queued as u8,
