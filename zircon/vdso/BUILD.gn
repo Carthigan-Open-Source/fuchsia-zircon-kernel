@@ -21,6 +21,7 @@ group("tests") {
 # This is the zx library used by internal FIDL backends to generate syscall
 # definitions. For the library imported by `using zx;` in regular FIDL
 # libraries, see //zircon/vdso/zx/BUILD.gn.
+# LINT.IfChange(zx)
 fidl("zx") {
   visibility = [
     ":*",
@@ -101,6 +102,8 @@ fidl("zx") {
     }
   }
 }
+
+# LINT.ThenChange(BUILD.bazel:zx)
 
 zither_golden_files("ifs") {
   fidl = ":zx"
