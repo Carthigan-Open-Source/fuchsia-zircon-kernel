@@ -214,10 +214,10 @@ rustc_bindgen("handoff-rs.bindgen") {
       "pub _bindgen_opaque_blob: [::core::mem::MaybeUninit<\\1>; \\2],",
     ],
 
-    # `crypto::global_prng::EarlyBootSeed` moves out of `entropy_pool` in place
-    # during early boot.
+    # `crypto::global_prng::early_boot_seed` borrows and scrubs `entropy_pool`
+    # in place during early boot.
     [
-      "pub entropy_pool: (__BindgenOpaqueArray[0-9]*<[^>]+>),",
+      "pub entropy_pool: (stdbind_optional<[^>]+>),",
       "pub entropy_pool: ::core::cell::UnsafeCell<\\1>,",
     ],
 

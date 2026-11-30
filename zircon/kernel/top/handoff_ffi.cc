@@ -9,9 +9,7 @@
 #include <lib/thread-stack/abi.h>
 
 #include <arch/kernel_aspace.h>
-#include <kernel/ffi.h>
 #include <phys/handoff/boot-constants.h>
-#include <phys/handoff/handoff.h>
 #include <phys/handoff/zircon-abi-spec.h>
 
 // NOLINTNEXTLINE(bugprone-reserved-identifier)
@@ -47,20 +45,3 @@ extern "C" constexpr ZirconAbiSpec kZirconAbiSpec = {
 };
 
 const BootOptions* BootOptions::Get() { return kBootConstants.boot_options.get(); }
-
-extern "C" {
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE const PhysVmar* cpp_phys_handoff_heap_vmar(const PhysHandoff& handoff) {
-  return handoff.heap_vmar.has_value() ? &*handoff.heap_vmar : nullptr;
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE const crypto::EntropyPool* cpp_phys_handoff_entropy_pool() {
-  return gPhysHandoff->entropy_pool.has_value() ? &*gPhysHandoff->entropy_pool : nullptr;
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_phys_handoff_reset_entropy_pool() { gPhysHandoff->entropy_pool.reset(); }
-
-}  // extern "C"

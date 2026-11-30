@@ -311,8 +311,6 @@ unsafe extern "C" {
     // Matches `gPhysHandoff` defined in `zircon/kernel/top/handoff.rs`.
     #[link_name = "gPhysHandoff"]
     static mut PHYS_HANDOFF: *mut PhysHandoff;
-
-    fn cpp_phys_handoff_heap_vmar(handoff: &PhysHandoff) -> *const PhysVmar;
 }
 
 impl BootConstants {
@@ -644,12 +642,17 @@ impl PhysHandoff {
     }
 
     /// Returns the kernel's virtual heap VMAR description, if any.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `self` is a valid `PhysHandoff` initialized by `physboot`, no
+    /// concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
+    /// `self.heap_vmar` remains mapped and unmodified for the lifetime of the returned reference.
     #[inline]
-    pub fn heap_vmar(&self) -> Option<&PhysVmar> {
-        // SAFETY: `self` is a valid `PhysHandoff` reference and `heap_vmar` (`std::optional`) is
-        // stored inline inside `PhysHandoff`, so any non-null pointer returned by
-        // `cpp_phys_handoff_heap_vmar` is valid and aligned for the lifetime of `self`.
-        unsafe { cpp_phys_handoff_heap_vmar(self).as_ref() }
+    pub unsafe fn heap_vmar(&self) -> Option<&PhysVmar> {
+        // SAFETY: Caller guarantees `self` is valid, no concurrent write to `gPhysHandoff` occurs,
+        // and temporary hand-off memory remains mapped and unmodified.
+        unsafe { self.heap_vmar.as_ref() }
     }
 
     /// Returns the permanent VMARs to construct.

@@ -82,6 +82,7 @@ kernel_rust_mod("crypto-rs") {
     "//zircon/kernel/lib/boot-options:boot-options-rs",
     "//zircon/kernel/lib/init:init_rust",
     "//zircon/kernel/lib/object-constants:object-constants-rs",
+    "//zircon/kernel/phys/handoff:handoff-rs",
     "//zircon/system/ulib/explicit-memory:explicit-memory-rs",
     "//zircon/system/ulib/fbl/rust:fbl",
     "//zircon/third_party/lib/jitterentropy",

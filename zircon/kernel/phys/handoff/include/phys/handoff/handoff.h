@@ -30,7 +30,6 @@
 #include <zircon/types.h>
 
 #include <array>
-#include <optional>
 #include <string_view>
 #include <type_traits>
 
@@ -375,7 +374,7 @@ struct PhysHandoff {
   PhysHandoffTemporarySpan<const PhysVmo> extra_vmos;
 
   // Entropy gleaned from ZBI Items such as 'ZBI_TYPE_SECURE_ENTROPY' and/or command line.
-  std::optional<crypto::EntropyPool> entropy_pool;
+  stdbind::optional<crypto::EntropyPool> entropy_pool;
 
   // Architecture-specific content.
   ArchPhysHandoff arch_handoff;
@@ -429,22 +428,9 @@ struct PhysHandoff {
   PhysHandoffPermanentSpan<const MappedMmioRange> periph_ranges;
 
   // The kernel's virtual heap, if any. Otherwise, the heap is managed directly out of the physmap.
-  std::optional<PhysVmar> heap_vmar;
+  PhysHandoffTemporaryPtr<const PhysVmar> heap_vmar;
 };
 static_assert(std::is_default_constructible_v<PhysHandoff>);
-
-extern "C" {
-
-// Accessors for std::optional PhysHandoff fields that bindgen leaves opaque.
-const PhysVmar* cpp_phys_handoff_heap_vmar(const PhysHandoff& handoff);
-// Returns a pointer to the handoff entropy pool in place if present, or nullptr
-// if no pool was handed off.
-const crypto::EntropyPool* cpp_phys_handoff_entropy_pool();
-// Resets the handoff entropy pool in place, running ~EntropyPool() to shred its
-// contents with mandatory_memset.
-void cpp_phys_handoff_reset_entropy_pool();
-
-}  // extern "C"
 
 #endif  // __ASSEMBLER__
 

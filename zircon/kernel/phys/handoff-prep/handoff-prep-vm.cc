@@ -410,10 +410,12 @@ HandoffPrep::ZirconAbi HandoffPrep::ConstructKernelAddressSpace(const UartDriver
   // The kernel's virtual heap (if enabled).
   if (BootOptions::Get()->enable_virtual_heap) {
     constexpr size_t kHeapAlignment = 1u << kArchHeapAlignmentBits;
-    handoff_->heap_vmar = PhysVmar{
-        .base = fbl::round_up(allocated_end, kHeapAlignment),
-        .size = fbl::round_up(BootOptions::Get()->heap_max_size_mb * k1MiB, kHeapAlignment)};
-    handoff_->heap_vmar->set_name("heap"sv);
+    fbl::AllocChecker ac;
+    PhysVmar* heap_vmar = New(handoff_->heap_vmar, ac);
+    ZX_ASSERT(ac.check());
+    heap_vmar->base = fbl::round_up(allocated_end, kHeapAlignment);
+    heap_vmar->size = fbl::round_up(BootOptions::Get()->heap_max_size_mb * k1MiB, kHeapAlignment);
+    heap_vmar->set_name("heap"sv);
   }
 
   // If any mmio_deny regions were collected, transfer them over now.

@@ -290,8 +290,9 @@ pub(crate) unsafe fn vm_init_preheap() {
 
     let vmar: ManuallyDrop<RefPtr<VmAddressRegion>>;
 
-    // SAFETY: The caller guarantees `gPhysHandoff` is valid throughout `vm_init_preheap`.
-    let heap_vmar = unsafe { PhysHandoff::get() }.heap_vmar();
+    // SAFETY: The caller guarantees `gPhysHandoff` is valid and temporary hand-off memory remains
+    // mapped throughout `vm_init_preheap`.
+    let heap_vmar = unsafe { PhysHandoff::get().heap_vmar() };
     if let Some(heap_vmar) = heap_vmar {
         // SAFETY: Temporary hand-off memory backing `heap_vmar` is mapped throughout
         // `vm_init_preheap`.

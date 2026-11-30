@@ -15,21 +15,12 @@ use core::ffi::c_void;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use debug::ltracef;
+use handoff::{Optional, PhysHandoff, crypto_EntropyPool};
 use kprint::kprintln;
 use lazy_init::LazyInit;
 use zx_types::ZX_MAX_NAME_LEN;
 
 const LOCAL_TRACE: u32 = 0;
-
-unsafe extern "C" {
-    /// Returns a pointer to the entropy pool handed off in place by physboot, or null if no pool
-    /// was handed off.
-    fn cpp_phys_handoff_entropy_pool() -> *const EntropyPool;
-
-    /// Resets `gPhysHandoff->entropy_pool` in place, running `~EntropyPool()` to shred its storage
-    /// with `mandatory_memset`.
-    fn cpp_phys_handoff_reset_entropy_pool();
-}
 
 /// Global PRNG singleton initialized during early boot.
 ///
@@ -98,6 +89,11 @@ fn seed_from(collector: &dyn Collector) -> bool {
 /// directly in place and resets/shreds the handoff storage when dropped, avoiding copying secret
 /// bytes through stack temporaries.
 struct HandoffEntropyPool {
+    // Safety invariant: points to the live `gPhysHandoff->entropy_pool` `stdbind::Optional` slot
+    // in temporary handoff memory, exclusively accessed until `Self` is dropped.
+    slot: NonNull<Optional<crypto_EntropyPool>>,
+    // Safety invariant: points to the engaged `EntropyPool` payload inside `slot`, valid and
+    // unmodified until `Drop::drop` shreds it in place.
     pool: NonNull<EntropyPool>,
 }
 
@@ -106,31 +102,56 @@ impl HandoffEntropyPool {
     ///
     /// # Safety
     ///
-    /// Must only be called during single-threaded early boot while `gPhysHandoff` is valid and
-    /// with no other live references to `gPhysHandoff->entropy_pool`.
+    /// The caller must ensure this is called during single-threaded early boot while
+    /// `gPhysHandoff` is initialized and remains live (`end_handoff` is not called) with no other
+    /// live references to `gPhysHandoff->entropy_pool` until the returned `HandoffEntropyPool` is
+    /// dropped, and that `gPhysHandoff->entropy_pool` holds a valid
+    /// `stdbind::Optional<crypto::EntropyPool>` with initialized payload bytes when engaged.
     unsafe fn take() -> Option<Self> {
+        const {
+            assert!(size_of::<crypto_EntropyPool>() == size_of::<EntropyPool>());
+            assert!(align_of::<crypto_EntropyPool>() == align_of::<EntropyPool>());
+        }
         // SAFETY: Caller guarantees `gPhysHandoff` is valid and exclusively accessed on the boot
-        // CPU.
-        NonNull::new(unsafe { cpp_phys_handoff_entropy_pool() }.cast_mut())
-            .map(|pool| Self { pool })
+        // CPU, and `UnsafeCell::get` on a field of a live reference is always non-null.
+        let slot = unsafe { NonNull::new_unchecked(PhysHandoff::get().entropy_pool.get()) };
+        // SAFETY: `slot` points to the live `stdbind::Optional<crypto::EntropyPool>` inside
+        // `gPhysHandoff`, exclusively accessed here and holding a valid discriminant.
+        match unsafe { &mut *slot.as_ptr() } {
+            Optional::None => None,
+            Optional::Some(raw_pool) => {
+                // `crypto::EntropyPool` (C++) and `EntropyPool` (Rust) are both `#[repr(C)]`
+                // single-array `[u8; Prng::MIN_ENTROPY]` wrappers (layout-checked at compile time
+                // above and in `entropy_pool.rs`/`prng.cc`), and physboot initializes all 32 bytes
+                // when populating the engaged optional.
+                let pool = NonNull::from(raw_pool).cast::<EntropyPool>();
+                Some(Self { slot, pool })
+            }
+        }
     }
 
     /// Returns the entropy bytes directly from handoff memory.
     fn contents(&self) -> &[u8; Prng::MIN_ENTROPY] {
-        // SAFETY: `self.pool` points to the live C++ `crypto::EntropyPool` inside
-        // `gPhysHandoff->entropy_pool` (verified layout-identical to `EntropyPool`), which is not
-        // mutated or reset until `self` is dropped.
+        // SAFETY: `self.pool` points to the live, initialized `EntropyPool` payload inside
+        // `gPhysHandoff->entropy_pool`, which is not mutated or reset until `self` is dropped.
         unsafe { self.pool.as_ref().contents() }
     }
 }
 
 impl Drop for HandoffEntropyPool {
     fn drop(&mut self) {
-        // SAFETY: `self` was created during single-threaded early boot while `gPhysHandoff` is
-        // valid, and any slice borrowed via `contents(&self)` has ended before `drop` runs.
-        // Resetting `gPhysHandoff->entropy_pool` runs `~EntropyPool()`, scrubbing the handoff
-        // storage in place with `mandatory_memset`.
-        unsafe { cpp_phys_handoff_reset_entropy_pool() };
+        // SAFETY: `self` was created during single-threaded early boot while `gPhysHandoff`
+        // remains live, and any slice borrowed via `contents(&self)` has ended before `drop` runs:
+        // 1. `drop_in_place` runs `EntropyPool`'s `PinnedDrop`, scrubbing all 32 payload bytes in
+        //    place with `mandatory_memset` before `self.slot` is written (preserving provenance).
+        // 2. Writing `0u64` (`Tag::kNone`) to the leading 8-byte discriminant of
+        //    `stdbind::Optional<crypto_EntropyPool>` (`#[repr(u64)]`, `None = 0`) disengages the
+        //    optional without overwriting the freshly shredded payload bytes with uninitialized
+        //    enum padding.
+        unsafe {
+            core::ptr::drop_in_place(self.pool.as_ptr());
+            self.slot.cast::<u64>().as_ptr().write(0);
+        }
     }
 }
 
