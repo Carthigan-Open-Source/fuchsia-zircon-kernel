@@ -35,7 +35,7 @@ system on chip. Currently accepted values are amlogic-t931g, amlogic-s905d2, aml
 amlogic-a311d.
 )""")
 
-DEFINE_OPTION("kernel.phys.psci-reset", Arm64PhysPsciReset, phys_psci_reset,
+DEFINE_OPTION("kernel.arm64.phys.psci-reset", Arm64PhysPsciReset, arm64_phys_psci_reset,
               {Arm64PhysPsciReset::kReboot}, R"""(
 This option determines what kind of PSCI reset operation (if any)
 the early boot kernel will use if it needs to panic and crash.
