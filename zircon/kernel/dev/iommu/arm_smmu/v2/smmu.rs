@@ -23,7 +23,7 @@ use ksync::{KCell, KMutex, LockToken};
 #[cfg(is_kernel)]
 use pin_init::PinInit;
 use pin_init::{pin_data, pinned_drop};
-use zbi::{DcfgArmSmmuIrq, DcfgArmSmmuV2Driver};
+use zbi::{DcfgArmSmmuIrq, DcfgArmSmmuV2Driver, DcfgArmSmmuV2Params};
 use zx_status::Status;
 
 #[cfg(ktest)]
@@ -53,8 +53,12 @@ use crate::arm_smmu::v2::utils::{
 };
 
 // Keep the layout of the configuration struct shared with C++ in sync.
-zr::static_assert!(core::mem::size_of::<DcfgArmSmmuV2Driver>() == 1120);
+zr::static_assert!(core::mem::size_of::<DcfgArmSmmuV2Params>() == 8);
+zr::static_assert!(core::mem::align_of::<DcfgArmSmmuV2Params>() == 4);
+zr::static_assert!(core::mem::size_of::<DcfgArmSmmuV2Driver>() == 1144);
 zr::static_assert!(core::mem::align_of::<DcfgArmSmmuV2Driver>() == 8);
+zr::static_assert!(core::mem::offset_of!(DcfgArmSmmuV2Driver, params) == 1116);
+zr::static_assert!(core::mem::offset_of!(DcfgArmSmmuV2Driver, reserved) == 1124);
 zr::static_assert!(MAX_SHADOWED as u32 == Bitmask128::NUM_BITS);
 
 /// Computes the effective SMRG and OS context-bank counts after applying optional configuration
