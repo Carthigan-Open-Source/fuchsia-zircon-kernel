@@ -5,7 +5,7 @@
 use bitrs::{bitfield_repr, layout, multilayout};
 use regio::arm64::{SysReg, spec};
 
-use super::PhysicalAddressSize;
+use super::{CacheabilityAttribute, PhysicalAddressSize, ShareabilityAttribute};
 
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
@@ -276,34 +276,6 @@ layout!({
         let ns @ 0;
     }
 });
-
-/// The cache shareability attribute for memory regions, as defined by the
-/// TCR_ELx.SHn fields.
-///
-/// [arm/v8]: D13.2.120 TCR_EL1, Translation Control Register (EL1)
-/// [arm/v8]: D13.2.121 TCR_EL2, Translation Control Register (EL2)
-#[bitfield_repr(u8)]
-#[derive(Clone, Copy)]
-pub enum ShareabilityAttribute {
-    None = 0b00,
-    // 0b01 is reserved.
-    Outer = 0b10,
-    Inner = 0b11,
-}
-
-/// The cacheability attribute of a normal memory regions, as defined by the
-/// TCR_ELx.IRGNn and TCR_ELx.ORGNn fields.
-///
-/// [arm/v8]: D13.2.120 TCR_EL1, Translation Control Register (EL1)
-/// [arm/v8]: D13.2.121 TCR_EL2, Translation Control Register (EL2)
-#[bitfield_repr(u8)]
-#[derive(Clone, Copy)]
-pub enum CacheabilityAttribute {
-    NonCacheable = 0b00,
-    WriteBackReadWriteAllocate = 0b01,
-    WriteThroughReadAllocate = 0b10,
-    WriteBackReadAllocate = 0b11,
-}
 
 /// Granule size values for the TCR_EL1 and TCR_EL2 fields.
 ///
