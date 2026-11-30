@@ -58,8 +58,7 @@ enum class ArmDeviceMemory {
 //
 // This representation flattens any "transience" distinctions (an
 // underspecified, additional, implementation-defined attribute), and by
-// default refers to the non-transient version. Ditto for certain
-// feature-aware configurations.
+// default refers to the non-transient version.
 struct ArmMairNormalAttribute {
   constexpr bool operator==(const ArmMairNormalAttribute& other) const {
     return inner == other.inner && outer == other.outer;
@@ -155,7 +154,9 @@ struct ArmMemoryAttrIndirectionRegister
   static constexpr std::optional<ArmMairAttribute> AttributeFromValue(uint8_t value) {
     using Cacheability = ArmCacheabilityAttribute;
 
-    if ((value & 0b0000'1100) == value || (value & 0b0000'1101) == value) {
+    // Device memory (baseline 0b0000'xx00; FEAT_XS 0b0000'xx01 encodings are
+    // intentionally unsupported).
+    if ((static_cast<unsigned int>(value) & 0b0000'1100u) == value) {
       return static_cast<ArmDeviceMemory>(value >> 2);
     }
 
@@ -179,30 +180,16 @@ struct ArmMemoryAttrIndirectionRegister
       return {};
     };
 
+    // Normal memory requires non-zero outer and inner nibbles. Inner-zero
+    // encodings (FEAT_XS and FEAT_MTE2) are intentionally unsupported.
     uint8_t outer_attr = value >> 4;
     uint8_t inner_attr = value & 0b1111;
-    if (outer_attr != 0 && inner_attr != 0) {
-      std::optional inner = cacheability(inner_attr);
-      std::optional outer = cacheability(outer_attr);
-      if (!inner || !outer) {
-        return {};
-      }
-      return ArmMairNormalAttribute{.inner = *inner, .outer = *outer};
+    std::optional outer = cacheability(outer_attr);
+    std::optional inner = cacheability(inner_attr);
+    if (!outer || !inner) {
+      return {};
     }
-
-    if (value == 0b0100'0000) {
-      return ArmMairNormalAttribute{
-          .inner = Cacheability::kWriteThroughReadAllocate,
-          .outer = Cacheability::kWriteThroughReadAllocate,
-      };
-    }
-    if (value == 0b1010'0000) {
-      return ArmMairNormalAttribute{
-          .inner = Cacheability::kWriteBackReadWriteAllocate,
-          .outer = Cacheability::kWriteBackReadWriteAllocate,
-      };
-    }
-    return {};
+    return ArmMairNormalAttribute{.inner = *inner, .outer = *outer};
   }
 
  private:

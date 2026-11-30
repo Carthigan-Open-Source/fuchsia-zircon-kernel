@@ -132,7 +132,27 @@ TEST(Arm64System, MairAttributeTranslation) {
           .value = 0b1111'1010,
       },
       {
-          .name = "0b1111'0000: invalid",
+          .name = "0b0000'0001: FEAT_XS device unsupported",
+          .attr = std::nullopt,
+          .value = 0b0000'0001,
+      },
+      {
+          .name = "0b0000'1010: outer nibble of zero",
+          .attr = std::nullopt,
+          .value = 0b0000'1010,
+      },
+      {
+          .name = "0b0100'0000: FEAT_XS inner zero unsupported",
+          .attr = std::nullopt,
+          .value = 0b0100'0000,
+      },
+      {
+          .name = "0b1010'0000: FEAT_XS inner zero unsupported",
+          .attr = std::nullopt,
+          .value = 0b1010'0000,
+      },
+      {
+          .name = "0b1111'0000: FEAT_MTE2 inner zero unsupported",
           .attr = std::nullopt,
           .value = 0b1111'0000,
       },
