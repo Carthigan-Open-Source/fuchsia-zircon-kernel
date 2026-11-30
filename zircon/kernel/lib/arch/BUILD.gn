@@ -170,6 +170,7 @@ rustc_library("arch-rs") {
     "src/arm64/system.rs",
     "src/arm64/ticks.rs",
     "src/lib.rs",
+    "src/paging.rs",
     "src/riscv64/feature.rs",
     "src/riscv64/intrin.rs",
     "src/riscv64/mod.rs",
@@ -192,6 +193,7 @@ rustc_library("arch-rs") {
 
   deps = [
     "//src/lib/bitrs",
+    "//third_party/rust_crates:bitflags",
 
     # TODO(https://fxbug.dev/525077555): Make this implicit through bitrs once
     # https://github.com/google/zerocopy/pull/3544 lands in-tree.

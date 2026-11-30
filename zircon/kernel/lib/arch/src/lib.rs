@@ -8,6 +8,7 @@
 #![feature(coverage_attribute)]
 
 pub mod arm64;
+pub mod paging;
 pub mod riscv64;
 pub mod x86;
 
