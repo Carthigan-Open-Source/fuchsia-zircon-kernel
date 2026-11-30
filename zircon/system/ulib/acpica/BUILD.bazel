@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Kept in sync with BUILD.gn via LINT.IfChange instead of bazel2gn because
+# BUILD.gn uses the `acpica_debug_output` GN argument from `acpica.gni`.
+# TODO(https://fxbug.dev/584335219): Add `:acpica-fuchsia` once
+# `//src/devices/pci/lib/pci` is migrated to Bazel.
+# LINT.IfChange
+fx_cc_library_headers(
+    name = "headers",
+    hdrs = ["include/acfuchsia.h"],
+    visibility = [
+        "//src/devices:__subpackages__",
+        "//src/virtualization:__subpackages__",
+        "//third_party/acpica:__pkg__",
+    ],
+    deps = [
+        "//sdk/lib/zircon-assert",
+        "//src/zircon/lib/zircon:headers",
+    ],
+)
+# LINT.ThenChange(BUILD.gn)

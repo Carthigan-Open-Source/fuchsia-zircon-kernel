@@ -4,9 +4,12 @@
 
 import("//zircon/system/ulib/acpica/acpica.gni")
 
+# LINT.IfChange
 config("acpica-config") {
   include_dirs = [ "include" ]
 }
+
+# LINT.ThenChange(BUILD.bazel)
 
 if (is_fuchsia) {
   source_set("acpica-fuchsia") {
