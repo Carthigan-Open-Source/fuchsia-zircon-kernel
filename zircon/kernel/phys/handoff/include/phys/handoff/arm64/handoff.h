@@ -17,9 +17,6 @@
 #include <stddef.h>
 #include <zircon/tls.h>
 
-#include <optional>
-#include <variant>
-
 #include <phys/handoff/ptr.h>
 
 // The minimal memory region needed to encapsulate the C++ compiler thread ABI.
@@ -62,9 +59,13 @@ struct ArchPhysHandoff {
   // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_ARM_GENERIC_TIMER_MMIO) payload.
   stdbind::optional<zbi_dcfg_arm_generic_timer_mmio_driver_t> generic_timer_mmio_driver;
 
-  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_ARM_GIC_V2/ZBI_KERNEL_DRIVER_ARM_GIC_V3) payload.
-  std::variant<std::monostate, zbi_dcfg_arm_gic_v2_driver_t, zbi_dcfg_arm_gic_v3_driver_t>
-      gic_driver;
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_ARM_GIC_V2) payload.
+  // At most one of `gic_v2_driver` and `gic_v3_driver` is set; physboot prefers
+  // v3 when the ZBI contains both.
+  stdbind::optional<zbi_dcfg_arm_gic_v2_driver_t> gic_v2_driver;
+
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_ARM_GIC_V3) payload.
+  stdbind::optional<zbi_dcfg_arm_gic_v3_driver_t> gic_v3_driver;
 
   // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_ARM_PSCI) payload.
   stdbind::optional<zbi_dcfg_arm_psci_driver_t> psci_driver;
@@ -93,12 +94,8 @@ struct ArchPhysHandoff {
 
 extern "C" {
 
-// Accessors for ArchPhysHandoff fields that bindgen leaves opaque (`std::variant` and
-// `PhysHandoffTemporarySpan`), for Rust callers.
-const zbi_dcfg_arm_gic_v2_driver_t* cpp_arch_handoff_gic_v2_driver(
-    const ArchPhysHandoff& arch_handoff);
-const zbi_dcfg_arm_gic_v3_driver_t* cpp_arch_handoff_gic_v3_driver(
-    const ArchPhysHandoff& arch_handoff);
+// Accessors for ArchPhysHandoff fields that bindgen leaves opaque
+// (`PhysHandoffTemporarySpan`), for Rust callers.
 const zbi_dcfg_arm_psci_cpu_suspend_state_t* cpp_arch_handoff_psci_cpu_suspend_driver(
     const ArchPhysHandoff& arch_handoff, size_t* count);
 const zbi_dcfg_arm_smmu_v2_driver_t* cpp_arch_handoff_arm_smmu_drivers(

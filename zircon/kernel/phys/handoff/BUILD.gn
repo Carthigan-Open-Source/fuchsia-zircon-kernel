@@ -127,6 +127,10 @@ rustc_bindgen("handoff-rs.bindgen") {
       "zbi_dcfg_generic32_watchdog_t",
       "zbi_dcfg_qcom_rng_t",
     ]
+  } else if (current_cpu == "riscv64") {
+    type_blocklist += [
+      "arch::RiscvFeatures",  # Provided by //zircon/kernel/lib/arch:arch-rs
+    ]
   }
 
   # This is a ktl::string_view that only physboot uses.
@@ -163,10 +167,15 @@ rustc_bindgen("handoff-rs.bindgen") {
       "use zbi::DcfgAmlogicRngDriver as zbi_dcfg_amlogic_rng_driver_t;",
       "use zbi::DcfgArmGenericTimerDriver as zbi_dcfg_arm_generic_timer_driver_t;",
       "use zbi::DcfgArmGenericTimerMmioDriver as zbi_dcfg_arm_generic_timer_mmio_driver_t;",
+      "use zbi::DcfgArmGicV2Driver as zbi_dcfg_arm_gic_v2_driver_t;",
+      "use zbi::DcfgArmGicV3Driver as zbi_dcfg_arm_gic_v3_driver_t;",
       "use zbi::DcfgArmPsciDriver as zbi_dcfg_arm_psci_driver_t;",
       "use zbi::DcfgGeneric32Watchdog as zbi_dcfg_generic32_watchdog_t;",
       "use zbi::DcfgQcomRng as zbi_dcfg_qcom_rng_t;",
     ]
+  } else if (current_cpu == "riscv64") {
+    raw_lines +=
+        [ "use libarch::riscv64::RiscvFeatures as arch_RiscvFeatures;" ]
   }
 
   replacements = [

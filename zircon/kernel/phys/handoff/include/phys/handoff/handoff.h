@@ -30,7 +30,6 @@
 #include <zircon/types.h>
 
 #include <array>
-#include <bitset>
 #include <optional>
 #include <string_view>
 #include <type_traits>
@@ -140,15 +139,19 @@ struct PhysMapping : public PhysVmObject {
 
   class Permissions {
    public:
-    static Permissions Ro() { return Permissions{}.set_readable(); }
-    static Permissions Rw() { return Permissions{}.set_readable().set_writable(); }
-    static Permissions Rx() { return Permissions{}.set_readable().set_executable(); }
-    static Permissions Xom() { return Permissions{}.set_executable(); }
+    static constexpr uint8_t kReadable = 1u << 0u;
+    static constexpr uint8_t kWritable = 1u << 1u;
+    static constexpr uint8_t kExecutable = 1u << 2u;
+
+    static constexpr Permissions Ro() { return Permissions{}.set_readable(); }
+    static constexpr Permissions Rw() { return Permissions{}.set_readable().set_writable(); }
+    static constexpr Permissions Rx() { return Permissions{}.set_readable().set_executable(); }
+    static constexpr Permissions Xom() { return Permissions{}.set_executable(); }
 
     // This works on anything with .readable(), .writable(), and .executable()
     // methods, which includes this class itself as well as elfldltl::LoadInfo
     // segment types.
-    static Permissions FromSegment(const auto& segment) {
+    static constexpr Permissions FromSegment(const auto& segment) {
       return Permissions{}
           .set_readable(segment.readable())
           .set_writable(segment.writable())
@@ -157,31 +160,17 @@ struct PhysMapping : public PhysVmObject {
 
     constexpr Permissions() = default;
 
-    bool operator==(const Permissions&) const = default;
+    constexpr bool operator==(const Permissions&) const = default;
 
-    constexpr bool readable() const { return perms_[kReadable]; }
-    constexpr bool writable() const { return perms_[kWritable]; }
-    constexpr bool executable() const { return perms_[kExecutable]; }
+    constexpr bool readable() const { return (perms_ & kReadable) != 0; }
+    constexpr bool writable() const { return (perms_ & kWritable) != 0; }
+    constexpr bool executable() const { return (perms_ & kExecutable) != 0; }
 
-    Permissions& set_readable(bool value = true) {
-      perms_.set(kReadable, value);
-      return *this;
-    }
+    constexpr Permissions& set_readable(bool value = true) { return SetBit(kReadable, value); }
 
-    Permissions& set_writable(bool value = true) {
-      perms_.set(kWritable, value);
-      return *this;
-    }
+    constexpr Permissions& set_writable(bool value = true) { return SetBit(kWritable, value); }
 
-    Permissions& set_executable(bool value = true) {
-      perms_.set(kExecutable, value);
-      return *this;
-    }
-
-    Permissions& operator|=(const Permissions& other) {
-      perms_ |= other.perms_;
-      return *this;
-    }
+    constexpr Permissions& set_executable(bool value = true) { return SetBit(kExecutable, value); }
 
     // This returns a NUL-terminated string, always 3 chars long before the NUL.
     constexpr std::array<char, 4> desc() const {
@@ -194,11 +183,16 @@ struct PhysMapping : public PhysVmObject {
     }
 
    private:
-    static constexpr size_t kReadable = 0;
-    static constexpr size_t kWritable = 1;
-    static constexpr size_t kExecutable = 2;
+    constexpr Permissions& SetBit(uint8_t bit, bool value) {
+      if (value) {
+        perms_ |= bit;
+      } else {
+        perms_ &= static_cast<uint8_t>(~bit);
+      }
+      return *this;
+    }
 
-    std::bitset<3> perms_;
+    uint8_t perms_ = 0;
   };
 
   constexpr PhysMapping() = default;
@@ -255,17 +249,6 @@ struct PhysVmar : public PhysVmObject {
   constexpr auto operator<=>(const PhysVmar& other) const { return base <=> other.base; }
 
   constexpr uintptr_t end() const { return base + size; }
-
-#ifdef _KERNEL
-  // The union/OR-ing of all associated mapping permissions.
-  constexpr PhysMapping::Permissions permissions() const {
-    PhysMapping::Permissions perms;
-    for (const auto& mapping : mappings.get()) {
-      perms |= mapping.perms;
-    }
-    return perms;
-  }
-#endif
 
   void Log(const char* prefix) const {
     // This lines up with PhysVmo::Log output.
@@ -480,15 +463,10 @@ void cpp_phys_handoff_reset_entropy_pool();
 uintptr_t cpp_mapped_mmio_range_vaddr(const MappedMmioRange& range);
 size_t cpp_mapped_mmio_range_size_bytes(const MappedMmioRange& range);
 
-// PhysVmar and PhysMapping::Permissions accessors, for Rust callers: bindgen
-// leaves PhysHandoffSpan and std::bitset opaque, and blocks C++ methods.
+// PhysVmar accessors, for Rust callers: bindgen leaves PhysHandoffSpan opaque
+// and blocks C++ methods.
 const PhysMapping* cpp_phys_vmar_mappings(const PhysVmar& vmar, size_t* count);
-// Constructs a `PhysMapping::Permissions` in-place in the uninitialized storage at `out`.
-void cpp_phys_vmar_permissions(const PhysVmar& vmar, PhysMapping::Permissions* out);
 void cpp_phys_vmar_log(const PhysVmar& vmar, const char* prefix);
-bool cpp_phys_mapping_permissions_readable(const PhysMapping::Permissions& perms);
-bool cpp_phys_mapping_permissions_writable(const PhysMapping::Permissions& perms);
-bool cpp_phys_mapping_permissions_executable(const PhysMapping::Permissions& perms);
 
 }  // extern "C"
 

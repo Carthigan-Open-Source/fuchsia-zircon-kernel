@@ -7,6 +7,7 @@
 //! RISC-V 64 architectural initialization, control registers, and CPU lifecycle management.
 
 use debug::dprintf;
+use handoff::ArchPhysHandoff;
 
 #[allow(dead_code)]
 const LOCAL_TRACE: u32 = 0;
@@ -81,19 +82,7 @@ const RISCV64_CSR_SENVCFG_CBIE_INVAL: u64 = 3 << 4;
 const RISCV64_CSR_SENVCFG_CBCFE: u64 = 1 << 6;
 const RISCV64_CSR_SENVCFG_CBZE: u64 = 1 << 7;
 
-/// Opaque handle to the C++ `ArchPhysHandoff` handed off from physboot.
-///
-/// The C++ struct (`phys/handoff/riscv64/handoff.h`) has `std::optional` members
-/// and so cannot be described in Rust; its fields are read through the
-/// `cpp_riscv64_handoff_*` accessors in `arch/riscv64/handoff.cc` instead of by
-/// mirroring the layout here.  All of them are read exactly once at boot.
-#[repr(C)]
-pub struct ArchPhysHandoff {
-    _opaque: [u8; 0],
-}
-
 unsafe extern "C" {
-    pub fn cpp_riscv64_handoff_boot_hart_id(handoff: *const ArchPhysHandoff) -> u64;
     fn Riscv64ExceptionEntry();
 }
 
@@ -252,15 +241,22 @@ pub extern "C" fn riscv64_init_percpu() {
 ///
 /// # Safety
 ///
-/// Must be called once on the boot CPU with interrupts disabled during early handoff, and
-/// `arch_handoff` must point to a valid `ArchPhysHandoff` struct.
+/// The caller must call this once on the boot CPU with interrupts disabled during early handoff,
+/// and `arch_handoff` must be non-null, properly aligned, point to the initialized
+/// `ArchPhysHandoff` populated by physboot for this hardware (including valid `Optional`
+/// discriminants and accurate `cpu_features`), and remain unmodified for the duration of this
+/// call.
 pub(crate) unsafe fn post_handoff_bootstrap(arch_handoff: *const ArchPhysHandoff) {
     debug_assert!(!arch_handoff.is_null());
-    // SAFETY: Caller guarantees `arch_handoff` is non-null and valid.
-    let hart_id = unsafe { cpp_riscv64_handoff_boot_hart_id(arch_handoff) } as u32;
+    // SAFETY: Caller guarantees `arch_handoff` is non-null, properly aligned, initialized, and
+    // unmodified for the duration of this call.
+    let arch_handoff = unsafe { &*arch_handoff };
+    let hart_id = arch_handoff.boot_hart_id as u32;
     riscv64_init_percpu();
     super::mp::riscv64_mp_early_init_percpu(hart_id, 0);
-    // SAFETY: Caller guarantees `arch_handoff` is non-null and valid.
+    // SAFETY: Caller guarantees this runs once on the boot CPU with interrupts disabled during
+    // early handoff, before any other CPU or thread can read the feature globals, and that
+    // `arch_handoff` is the valid `ArchPhysHandoff` populated by physboot for this hardware.
     unsafe { super::feature::riscv64_feature_early_init(arch_handoff) };
 }
 

@@ -16,7 +16,6 @@
 #include <zircon/tls.h>
 
 #include <cstdint>
-#include <optional>
 
 // The minimal memory region needed to encapsulate the C++ compiler thread ABI.
 struct ArchTempThreadAbi {

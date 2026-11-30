@@ -12,9 +12,7 @@
 #include <stdint.h>
 #include <zircon/assert.h>
 
-#include <memory>
 #include <span>
-#include <variant>
 
 #include <arch/kernel_aspace.h>
 #include <kernel/ffi.h>
@@ -193,32 +191,8 @@ FFI_ALWAYS_INLINE const PhysMapping* cpp_phys_vmar_mappings(const PhysVmar& vmar
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_phys_vmar_permissions(const PhysVmar& vmar,
-                                                 PhysMapping::Permissions* out) {
-  std::construct_at(out, vmar.permissions());
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_phys_vmar_log(const PhysVmar& vmar, const char* prefix) {
   vmar.Log(prefix);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_phys_mapping_permissions_readable(
-    const PhysMapping::Permissions& perms) {
-  return perms.readable();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_phys_mapping_permissions_writable(
-    const PhysMapping::Permissions& perms) {
-  return perms.writable();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE bool cpp_phys_mapping_permissions_executable(
-    const PhysMapping::Permissions& perms) {
-  return perms.executable();
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
@@ -230,18 +204,6 @@ FFI_ALWAYS_INLINE const crypto::EntropyPool* cpp_phys_handoff_entropy_pool() {
 FFI_ALWAYS_INLINE void cpp_phys_handoff_reset_entropy_pool() { gPhysHandoff->entropy_pool.reset(); }
 
 #ifdef __aarch64__
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE const zbi_dcfg_arm_gic_v2_driver_t* cpp_arch_handoff_gic_v2_driver(
-    const ArchPhysHandoff& arch_handoff) {
-  return std::get_if<zbi_dcfg_arm_gic_v2_driver_t>(&arch_handoff.gic_driver);
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE const zbi_dcfg_arm_gic_v3_driver_t* cpp_arch_handoff_gic_v3_driver(
-    const ArchPhysHandoff& arch_handoff) {
-  return std::get_if<zbi_dcfg_arm_gic_v3_driver_t>(&arch_handoff.gic_driver);
-}
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE const zbi_dcfg_arm_psci_cpu_suspend_state_t*

@@ -17,7 +17,6 @@
 #include <ktl/optional.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
-#include <ktl/variant.h>
 #include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/handoff.h>
 #include <phys/runtime/arm64/info.h>
@@ -200,14 +199,15 @@ void HandoffPrep::ArchSummarizeMiscZbiItem(const zbi_header_t& header,
         case ZBI_KERNEL_DRIVER_ARM_GIC_V2:
           // Defer to the newer hardware: v3 configs win out over v2.
           ZX_ASSERT(payload.size() >= sizeof(zbi_dcfg_arm_gic_v2_driver_t));
-          if (!ktl::holds_alternative<zbi_dcfg_arm_gic_v3_driver_t>(arch_handoff.gic_driver)) {
-            arch_handoff.gic_driver =
+          if (!arch_handoff.gic_v3_driver.has_value()) {
+            arch_handoff.gic_v2_driver =
                 *reinterpret_cast<const zbi_dcfg_arm_gic_v2_driver_t*>(payload.data());
           }
           break;
         case ZBI_KERNEL_DRIVER_ARM_GIC_V3:
           ZX_ASSERT(payload.size() >= sizeof(zbi_dcfg_arm_gic_v3_driver_t));
-          arch_handoff.gic_driver =
+          arch_handoff.gic_v2_driver = ktl::nullopt;
+          arch_handoff.gic_v3_driver =
               *reinterpret_cast<const zbi_dcfg_arm_gic_v3_driver_t*>(payload.data());
           break;
         case ZBI_KERNEL_DRIVER_ARM_PSCI:

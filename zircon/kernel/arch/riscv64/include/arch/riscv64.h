@@ -175,8 +175,6 @@
     __val;                                                                      \
   })
 
-struct ArchPhysHandoff;
-
 // Register state layout used by riscv64_context_switch().
 struct alignas(16) riscv64_context_switch_frame {
   uint64_t ra;  // return address (x1)

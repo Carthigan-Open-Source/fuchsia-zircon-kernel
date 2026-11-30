@@ -18,7 +18,6 @@ pub use stdbind::Optional;
 pub use sys::*;
 
 use core::ffi::{CStr, c_char};
-use core::mem::MaybeUninit;
 use region_alloc::RegionSpan;
 
 unsafe extern "C" {
@@ -43,21 +42,11 @@ unsafe extern "C" {
     fn cpp_phys_handoff_temporary_vmar(handoff: &PhysHandoff) -> *const PhysVmar;
     fn cpp_phys_handoff_heap_vmar(handoff: &PhysHandoff) -> *const PhysVmar;
     fn cpp_phys_vmar_mappings(vmar: &PhysVmar, count: &mut usize) -> *const PhysMapping;
-    fn cpp_phys_vmar_permissions(vmar: &PhysVmar, out: *mut PhysMapping_Permissions);
     fn cpp_phys_vmar_log(vmar: &PhysVmar, prefix: *const c_char);
-    fn cpp_phys_mapping_permissions_readable(perms: &PhysMapping_Permissions) -> bool;
-    fn cpp_phys_mapping_permissions_writable(perms: &PhysMapping_Permissions) -> bool;
-    fn cpp_phys_mapping_permissions_executable(perms: &PhysMapping_Permissions) -> bool;
 }
 
 #[cfg(target_arch = "aarch64")]
 unsafe extern "C" {
-    fn cpp_arch_handoff_gic_v2_driver(
-        arch_handoff: &ArchPhysHandoff,
-    ) -> *const zbi::DcfgArmGicV2Driver;
-    fn cpp_arch_handoff_gic_v3_driver(
-        arch_handoff: &ArchPhysHandoff,
-    ) -> *const zbi::DcfgArmGicV3Driver;
     fn cpp_arch_handoff_psci_cpu_suspend_driver(
         arch_handoff: &ArchPhysHandoff,
         count: &mut usize,
@@ -144,21 +133,18 @@ impl PhysMapping {
 
 impl PhysMapping_Permissions {
     #[inline]
-    pub fn readable(self) -> bool {
-        // SAFETY: `self` is a valid `PhysMapping::Permissions`.
-        unsafe { cpp_phys_mapping_permissions_readable(&self) }
+    pub const fn readable(self) -> bool {
+        (self.perms_ & PhysMapping_Permissions_kReadable) != 0
     }
 
     #[inline]
-    pub fn writable(self) -> bool {
-        // SAFETY: `self` is a valid `PhysMapping::Permissions`.
-        unsafe { cpp_phys_mapping_permissions_writable(&self) }
+    pub const fn writable(self) -> bool {
+        (self.perms_ & PhysMapping_Permissions_kWritable) != 0
     }
 
     #[inline]
-    pub fn executable(self) -> bool {
-        // SAFETY: `self` is a valid `PhysMapping::Permissions`.
-        unsafe { cpp_phys_mapping_permissions_executable(&self) }
+    pub const fn executable(self) -> bool {
+        (self.perms_ & PhysMapping_Permissions_kExecutable) != 0
     }
 }
 
@@ -190,13 +176,12 @@ impl PhysVmar {
     /// backing `self.mappings` must still be mapped.
     #[inline]
     pub unsafe fn permissions(&self) -> PhysMapping_Permissions {
-        let mut out = MaybeUninit::uninit();
-        // SAFETY: Caller guarantees `self` is a valid `PhysVmar` and temporary hand-off memory is
-        // mapped; `out` is valid writable storage.
-        unsafe {
-            cpp_phys_vmar_permissions(self, out.as_mut_ptr());
-            out.assume_init()
+        let mut perms = 0u8;
+        // SAFETY: Forwarded from caller.
+        for mapping in unsafe { self.mappings() } {
+            perms |= mapping.perms.perms_;
         }
+        PhysMapping_Permissions { perms_: perms }
     }
 
     /// Returns the mappings within this VMAR.
@@ -373,15 +358,13 @@ impl ArchPhysHandoff {
     /// Returns the handed-off ARM GIC driver configuration, if any.
     #[inline]
     pub fn gic_driver(&self) -> Option<ArmGicDriver<'_>> {
-        // SAFETY: `self` is a valid `ArchPhysHandoff` and `gic_driver` (`std::variant`) is stored
-        // inline inside `ArchPhysHandoff`, so any non-null pointer returned by
-        // `cpp_arch_handoff_gic_v{2,3}_driver` is valid and aligned for the lifetime of `self`.
-        unsafe {
-            if let Some(v2) = cpp_arch_handoff_gic_v2_driver(self).as_ref() {
-                Some(ArmGicDriver::V2(v2))
-            } else {
-                cpp_arch_handoff_gic_v3_driver(self).as_ref().map(ArmGicDriver::V3)
+        match (&self.gic_v3_driver, &self.gic_v2_driver) {
+            (Optional::Some(v3), v2) => {
+                debug_assert!(matches!(v2, Optional::None));
+                Some(ArmGicDriver::V3(v3))
             }
+            (Optional::None, Optional::Some(v2)) => Some(ArmGicDriver::V2(v2)),
+            (Optional::None, Optional::None) => None,
         }
     }
 

@@ -9,8 +9,10 @@
 
 #include <zircon/assert.h>
 
-#include <bitset>
+#include <cstddef>
+#include <cstdint>
 #include <string_view>
+#include <type_traits>
 
 namespace arch {
 
@@ -47,13 +49,30 @@ enum class RiscvFeature {
   // No values should appear after kMax.
 };
 
+// The Rust `libarch::riscv64::RiscvFeature` enum uses these discriminants as
+// bit indices in `RiscvFeatures::bits_`, so pin them to catch accidental shifts.
+static_assert(static_cast<size_t>(RiscvFeature::kSstc) == 0);
+static_assert(static_cast<size_t>(RiscvFeature::kSvpbmt) == 1);
+static_assert(static_cast<size_t>(RiscvFeature::kVector) == 2);
+static_assert(static_cast<size_t>(RiscvFeature::kZicbom) == 3);
+static_assert(static_cast<size_t>(RiscvFeature::kZicboz) == 4);
+static_assert(static_cast<size_t>(RiscvFeature::kZicntr) == 5);
+static_assert(static_cast<size_t>(RiscvFeature::kMax) == 6);
+static_assert(static_cast<size_t>(RiscvFeature::kMax) <= 64);
+
 // A simple container abstraction around the set of RISC-V features.
+//
+// The layout is mirrored directly by `libarch::riscv64::RiscvFeatures` in
+// `//zircon/kernel/lib/arch/src/riscv64/feature.rs`.
 class RiscvFeatures {
  public:
   // Whether a given feature is supported.
-  bool operator[](RiscvFeature Feature) const { return bits_[static_cast<size_t>(Feature)]; }
+  constexpr bool operator[](RiscvFeature feature) const {
+    ZX_DEBUG_ASSERT(static_cast<size_t>(feature) < static_cast<size_t>(RiscvFeature::kMax));
+    return (bits_ & (uint64_t{1} << static_cast<size_t>(feature))) != 0;
+  }
 
-  RiscvFeatures& operator&=(const RiscvFeatures& other) {
+  constexpr RiscvFeatures& operator&=(const RiscvFeatures& other) {
     bits_ &= other.bits_;
     cbom_size_ = (cbom_size_ < other.cbom_size_) ? cbom_size_ : other.cbom_size_;
     cboz_size_ = (cboz_size_ < other.cboz_size_) ? cboz_size_ : other.cboz_size_;
@@ -61,16 +80,22 @@ class RiscvFeatures {
   }
 
   // Sets support for a given feature.
-  RiscvFeatures& Set(RiscvFeature Feature, bool supported = true) {
-    bits_.set(static_cast<size_t>(Feature), supported);
+  constexpr RiscvFeatures& Set(RiscvFeature feature, bool supported = true) {
+    ZX_DEBUG_ASSERT(static_cast<size_t>(feature) < static_cast<size_t>(RiscvFeature::kMax));
+    const uint64_t mask = uint64_t{1} << static_cast<size_t>(feature);
+    if (supported) {
+      bits_ |= mask;
+    } else {
+      bits_ &= ~mask;
+    }
     return *this;
   }
 
   // Sets all features referenced in an ISA string.
   RiscvFeatures& SetMany(std::string_view isa_string);
 
-  uint16_t cbom_size() const { return cbom_size_; }
-  uint16_t cboz_size() const { return cboz_size_; }
+  constexpr uint16_t cbom_size() const { return cbom_size_; }
+  constexpr uint16_t cboz_size() const { return cboz_size_; }
 
   RiscvFeatures& SetCbomSize(uint16_t size) {
     ZX_DEBUG_ASSERT((*this)[RiscvFeature::kZicbom]);
@@ -85,10 +110,14 @@ class RiscvFeatures {
   }
 
  private:
-  std::bitset<static_cast<size_t>(RiscvFeature::kMax)> bits_;
+  uint64_t bits_ = 0;
   uint16_t cbom_size_ = 0;
   uint16_t cboz_size_ = 0;
 };
+static_assert(std::is_standard_layout_v<RiscvFeatures>);
+static_assert(std::is_trivially_copyable_v<RiscvFeatures>);
+static_assert(sizeof(RiscvFeatures) == 16);
+static_assert(alignof(RiscvFeatures) == 8);
 
 }  // namespace arch
 

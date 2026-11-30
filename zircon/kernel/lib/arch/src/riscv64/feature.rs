@@ -5,9 +5,7 @@
 //! RISC-V feature set.
 //!
 //! This mirrors `arch::RiscvFeature` / `arch::RiscvFeatures` in
-//! `<lib/arch/riscv64/feature.h>`.  Only the enumerator *order* is shared
-//! between the two: the C++ container's layout is private, and Rust obtains its
-//! contents through accessors rather than by mirroring it.
+//! `<lib/arch/riscv64/feature.h>` with an ABI-compatible `#[repr(C)]` layout.
 
 /// An enumeration of RISC-V features.
 ///
@@ -46,6 +44,9 @@ impl RiscvFeature {
 }
 
 /// A simple container abstraction around the set of RISC-V features.
+///
+/// Layout matches `arch::RiscvFeatures` in `<lib/arch/riscv64/feature.h>`.
+#[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct RiscvFeatures {
     bits: u64,
@@ -53,13 +54,15 @@ pub struct RiscvFeatures {
     cboz_size: u16,
 }
 
-impl RiscvFeatures {
-    /// Constructs a feature set from a raw bitmask, in which bit `n` records
-    /// support for the feature whose discriminant is `n`.
-    pub const fn from_bits(bits: u64) -> Self {
-        Self { bits, cbom_size: 0, cboz_size: 0 }
-    }
+const _: () = {
+    assert!(core::mem::size_of::<RiscvFeatures>() == 16);
+    assert!(core::mem::align_of::<RiscvFeatures>() == 8);
+    assert!(core::mem::offset_of!(RiscvFeatures, bits) == 0);
+    assert!(core::mem::offset_of!(RiscvFeatures, cbom_size) == 8);
+    assert!(core::mem::offset_of!(RiscvFeatures, cboz_size) == 10);
+};
 
+impl RiscvFeatures {
     /// The raw bitmask, in which bit `n` records support for the feature whose
     /// discriminant is `n`.
     pub const fn bits(&self) -> u64 {
@@ -130,6 +133,5 @@ mod tests {
             features.set(feature, true);
         }
         assert_eq!(features.bits(), 0b11_1111);
-        assert_eq!(RiscvFeatures::from_bits(features.bits()), RiscvFeatures::from_bits(0b11_1111));
     }
 }

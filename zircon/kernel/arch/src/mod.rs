@@ -543,7 +543,7 @@ pub unsafe fn post_handoff_bootstrap(arch_handoff: *const ::handoff::ArchPhysHan
     {
         // SAFETY: Forwarded from `post_handoff_bootstrap` on the boot CPU with a valid
         // `arch_handoff`.
-        unsafe { riscv64::arch::post_handoff_bootstrap(arch_handoff.cast()) };
+        unsafe { riscv64::arch::post_handoff_bootstrap(arch_handoff) };
     }
     #[cfg(target_arch = "x86_64")]
     {

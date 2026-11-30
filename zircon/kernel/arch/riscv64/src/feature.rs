@@ -7,18 +7,13 @@
 //! RISC-V 64 CPU feature detection and configuration.
 
 use super::arch::{
-    ArchPhysHandoff, RISCV64_CSR_SSTATUS, RISCV64_CSR_SSTATUS_VS_INITIAL, RISCV64_CSR_VLENB,
-    riscv64_csr_read, riscv64_csr_set, riscv64_csr_write,
+    RISCV64_CSR_SSTATUS, RISCV64_CSR_SSTATUS_VS_INITIAL, RISCV64_CSR_VLENB, riscv64_csr_read,
+    riscv64_csr_set, riscv64_csr_write,
 };
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use debug::dprintf;
-use libarch::riscv64::{RiscvFeature, RiscvFeatures};
-
-unsafe extern "C" {
-    fn cpp_riscv64_handoff_cpu_feature_bits(handoff: *const ArchPhysHandoff) -> u64;
-    fn cpp_riscv64_handoff_cbom_size(handoff: *const ArchPhysHandoff) -> u16;
-    fn cpp_riscv64_handoff_cboz_size(handoff: *const ArchPhysHandoff) -> u16;
-}
+use handoff::ArchPhysHandoff;
+use libarch::riscv64::RiscvFeature;
 
 // Global detected feature state.
 static RISCV_FEATURES_BITS: AtomicU64 = AtomicU64::new(0);
@@ -96,20 +91,18 @@ pub fn vlenb() -> u64 {
 /// Early feature initialization called before MMU/heap.
 ///
 /// # Safety
-/// Caller guarantees `handoff` points to the C++ `ArchPhysHandoff` from physboot.
-pub unsafe fn riscv64_feature_early_init(handoff: *const ArchPhysHandoff) {
-    // SAFETY: The caller guarantees `handoff`; these accessors only read from it.
-    let (bits, handoff_cbom, handoff_cboz) = unsafe {
-        (
-            cpp_riscv64_handoff_cpu_feature_bits(handoff),
-            cpp_riscv64_handoff_cbom_size(handoff),
-            cpp_riscv64_handoff_cboz_size(handoff),
-        )
-    };
-    let mut features = RiscvFeatures::from_bits(bits);
+///
+/// The caller must ensure that:
+/// - This is called once on the boot CPU with interrupts disabled during early handoff, before any
+///   other CPU or thread can read the feature globals.
+/// - `handoff` is the valid `ArchPhysHandoff` populated by physboot for this hardware, so that
+///   `handoff.cpu_features` accurately reflects hardware ISA support (in particular, the V
+///   extension when `RiscvFeature::Vector` is set, which is required to read the `vlenb` CSR).
+pub unsafe fn riscv64_feature_early_init(handoff: &ArchPhysHandoff) {
+    let mut features = handoff.cpu_features;
 
-    let cbom = if handoff_cbom == 0 { 64 } else { handoff_cbom as u32 };
-    let cboz = if handoff_cboz == 0 { 64 } else { handoff_cboz as u32 };
+    let cbom = if features.cbom_size() == 0 { 64 } else { features.cbom_size() as u32 };
+    let cboz = if features.cboz_size() == 0 { 64 } else { features.cboz_size() as u32 };
     RISCV_CBOM_SIZE.store(cbom, Ordering::Relaxed);
     RISCV_CBOZ_SIZE.store(cboz, Ordering::Relaxed);
 
@@ -117,7 +110,10 @@ pub unsafe fn riscv64_feature_early_init(handoff: *const ArchPhysHandoff) {
         // We need vectors to have been enabled in order to read vlenb, but cannot
         // assume that they have been enabled at this point.  Here is as good a place
         // as any to initially turn them on.
-        // SAFETY: Vectors must be enabled in sstatus in order to read vlenb CSR.
+        // SAFETY: By `# Safety`, this runs once on the boot CPU with interrupts disabled and
+        // `handoff.cpu_features` accurately reflects hardware ISA support, so the V extension is
+        // present here. Enabling `VS` in `sstatus` makes reading the `vlenb` CSR valid, and
+        // `sstatus` is restored if `vlenb != 16`.
         unsafe {
             let sstatus_initial = riscv64_csr_read::<RISCV64_CSR_SSTATUS>();
             riscv64_csr_set::<RISCV64_CSR_SSTATUS>(RISCV64_CSR_SSTATUS_VS_INITIAL);
