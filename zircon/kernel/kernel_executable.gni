@@ -205,6 +205,9 @@ template("kernel_executable") {
       # Always do the Clippy checks to be sure that this exact configuration is
       # fully checked.
       ":$clippy_target",
+
+      # Ensures that //docs/gen/boot-options.md is never stale.
+      "//zircon/kernel/lib/boot-options:check-markdown($default_toolchain)",
     ]
 
     # Additionally run Clippy in the static-checks switchset (which maximizes
