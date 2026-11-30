@@ -29,8 +29,6 @@ source_set("vm") {
     "vm_object_ffi.cc",
     "vm_object_paged.cc",
     "vm_object_paged_ffi.cc",
-    "vm_object_physical.cc",
-    "vm_object_physical_ffi.cc",
     "vm_page_list.cc",
     "vm_page_list_ffi.cc",
   ]
@@ -658,10 +656,12 @@ kernel_bindgen_crate("vm-object-bindings") {
     "cpp_vm_object_child_list_lock",
     "cpp_vm_object_child_observer_on_zero_child",
     "cpp_vm_object_mapping_tree_begin",
+    "cpp_vm_object_mapping_tree_construct",
     "cpp_vm_object_mapping_tree_cursor_eq",
     "cpp_vm_object_mapping_tree_cursor_get",
     "cpp_vm_object_mapping_tree_cursor_is_valid",
     "cpp_vm_object_mapping_tree_cursor_next",
+    "cpp_vm_object_mapping_tree_destroy",
     "cpp_vm_object_mapping_tree_erase",
     "cpp_vm_object_mapping_tree_insert",
   ]
@@ -863,34 +863,6 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
     "use vm_object_bindings::{Resizability, SnapshotType, SupplyOptions, VmObject, VmObject_CacheOpType, VmObject_ChildType, VmObject_EvictionHint, VmObject_RangeChangeOp, arch_mmu_flags_t};",
     "use vm_page_list_bindings::VmPageSpliceList;",
     "use zx_types::{zx_paddr_t as paddr_t, zx_status_t, zx_vmo_lock_state_t};",
-  ]
-}
-
-kernel_bindgen_crate("vm-object-physical-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/vm_object_physical_ffi.h" ]
-  non_rust_deps = [ ":vm" ]
-  cpp = true
-
-  notice_year = 2026
-  function_allowlist = [
-    "cpp_vm_object_physical_alloc",
-    "cpp_vm_object_physical_free",
-  ]
-  type_allowlist = [ "VmObjectPhysical" ]
-  type_blocklist = [ "paddr_t" ]
-  opaque_types = [ "VmObjectPhysical" ]
-  function_blocklist = [ "VmObjectPhysical_.*" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-
-  # vm_object_physical.rs asserts that its VmObjectPhysical matches the layout
-  # of this binding, so check the binding against the C++ layout.
-  layout_tests = true
-  deps = [ "//sdk/rust/zx-types" ]
-
-  raw_lines = [
-    "#![no_std]",
-    "use zx_types::zx_paddr_t as paddr_t;",
   ]
 }
 
@@ -1179,7 +1151,6 @@ kernel_rust_mod("vm-rs") {
     ":vm-fault-bindings",
     ":vm-object-bindings",
     ":vm-object-paged-bindings",
-    ":vm-object-physical-bindings",
     ":vm-page-list-bindings",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",

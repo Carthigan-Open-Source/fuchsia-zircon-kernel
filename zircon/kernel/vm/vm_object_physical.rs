@@ -8,23 +8,26 @@ use super::arch_vm_aspace::{ARCH_MMU_FLAG_UNCACHED, ArchMmuFlags};
 use super::page::VmPagePtr;
 use super::page_source::MultiPageRequest;
 use super::stream_size_manager::StreamSizeManager;
+use super::vm_address_region::{allocate_exposed, free_exposed};
 use super::vm_object::{
-    ChildType, VmObject, VmObjectChildListLockClass, VmObjectInterface, VmObjectLockClass,
-    VmObjectMutex, sealed,
+    ChildType, VmDeferredDeleter, VmObject, VmObjectChildListLockClass, VmObjectInterface,
+    VmObjectLockClass, VmObjectMutex, sealed,
 };
 use crate::kernel::types::PAddr;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use ::page as kernel_page;
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{MaybeUninit, offset_of};
 use core::pin::Pin;
 use core::ptr::NonNull;
-use fbl::{HasRefCount, Recyclable, RefPtr};
+use debug::ltracef;
+use fbl::{HasRefCount, Recyclable, RefPtr, UninitRecyclable};
 use kalloc::AllocError;
 use ksync::{KCell, KMutex, LockClass, LockToken, guarded};
-use vm_object_physical_bindings as phys_bindings;
-use zr::ToMutPtr;
+use pin_init::{pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::ZX_CACHE_POLICY_MASK;
+
+const LOCAL_TRACE: u32 = 0;
 
 const PAGE_SIZE: u64 = kernel_page::SIZE as u64;
 
@@ -34,19 +37,19 @@ const fn in_range(offset: u64, len: u64, size: u64) -> bool {
 
 /// VMO representing a physical range of memory.
 ///
-/// Same layout as the C++ `VmObjectPhysical` (asserted against `phys_bindings::VmObjectPhysical`
-/// below): `vmo` is embedded at offset 0 and constructed/destroyed by C++, while the remaining
-/// fields occupy the C++ `opaque_storage_` tail and are initialized/destroyed in place by Rust
-/// via `rust_vm_object_physical_init` and `rust_vm_object_physical_destroy`.
-// LINT.IfChange(VmObjectPhysicalLayout)
+/// Embeds `vmo` (`VmObject`) at offset 0 so `&VmObjectPhysical` / `RefPtr<VmObjectPhysical>` can
+/// upcast to `&VmObject` / `RefPtr<VmObject>`, and `VmObject::as_physical` / `VmObject::recycle`
+/// can downcast back when `!is_paged()`.
 #[guarded]
+#[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct VmObjectPhysical {
-    /// Embedded base VM object at offset 0, constructed and destroyed by C++.
+    /// Embedded base VM object at offset 0.
     #[pin]
     vmo: VmObject,
 
     /// Lock protecting this VMO's state.
+    #[pin]
     #[mutex(flags = ksync::LOCK_FLAGS_NESTABLE)]
     lock: KMutex<TrackedCriticalMutex>,
 
@@ -61,15 +64,12 @@ pub struct VmObjectPhysical {
     parent_user_id: u64,
 
     /// Parent physical VMO for slices. Guarded by `VmObject::ChildListLock`.
+    // Safety invariant: Whenever `Some(p)` (observed under `VmObject::ChildListLock`),
+    // `self.vmo` is currently linked in `p.vmo.children_list`.
     parent: KCell<Option<RefPtr<VmObjectPhysical>>, VmObjectChildListLockClass>,
 }
-// LINT.ThenChange(//zircon/kernel/vm/include/vm/vm_object_physical.h:VmObjectPhysicalLayout)
 
-// Compile-time layout assertions against the C++ `VmObjectPhysical` type via bindgen.
-zr::static_assert!(size_of::<VmObjectPhysical>() == size_of::<phys_bindings::VmObjectPhysical>());
-zr::static_assert!(align_of::<VmObjectPhysical>() == align_of::<phys_bindings::VmObjectPhysical>());
 zr::static_assert!(offset_of!(VmObjectPhysical, vmo) == 0);
-zr::static_assert!(offset_of!(VmObjectPhysical, lock) == size_of::<VmObject>());
 
 // `VmObjectPhysical::lock_ref()` reinterprets `self.lock` as a `VmObjectMutex`, which is only
 // sound while the compile-time flags of both lock classes match.
@@ -77,22 +77,41 @@ zr::static_assert!(
     <VmObjectPhysicalLockClass as LockClass>::FLAGS == <VmObjectLockClass as LockClass>::FLAGS
 );
 
+#[pinned_drop]
+impl PinnedDrop for VmObjectPhysical {
+    fn drop(self: Pin<&mut Self>) {
+        // Unlinking from `ALL_VMOS` and any parent's `children_list` happens in
+        // `VmObjectPhysical::recycle` through a shared reference before `free_exposed` calls
+        // `drop_in_place` (which forms `&mut Self`), preventing aliasing with concurrent
+        // `VmObject::for_each` walkers or sibling `ChildListLock` updates.
+        //
+        // After this runs, fields drop in declaration order (`vmo`, then `lock`, then `parent`).
+        // `VmObject`'s drop only checks its canary, asserts `mapping_list` and `children_list` are
+        // empty, and drops its own fields without touching `self.lock`; `self.lock`'s drop
+        // destroys the mutex without touching `self.vmo`; and `self.parent` is already `None`.
+        let this = self.project();
+        debug_assert!(this.parent.get_inner_mut().is_none());
+    }
+}
+
 // Manual `Send` and `Sync` impls are required because `vmo: VmObject` contains raw-pointer `KCell`
 // fields, and even when `VmObject: Send + Sync`, `parent: KCell<Option<RefPtr<VmObjectPhysical>>,
 // VmObjectChildListLockClass>` is self-referential through `RefPtr`'s manual `where T: Send + Sync`
 // impls, which prevents auto-trait coinduction.
 //
 // SAFETY: Transferring ownership of, or destroying, a `VmObjectPhysical` (including via
-// `RefPtr<VmObjectPhysical>`) across kernel threads is sound because neither the object nor its C++
-// heap allocation has thread-local affinity:
-// - `vmo`: Embedded at offset 0 of a C++-heap-allocated `VmObjectPhysical`. Its `ref_count`
+// `RefPtr<VmObjectPhysical>`) across kernel threads is sound because neither the object nor its
+// kernel heap allocation (`kalloc::DefaultAllocator`) has thread-local affinity (and
+// `VmObjectPhysical` has no `Default` or other safe constructor outside `create` /
+// `create_child_slice`):
+// - `vmo`: Embedded at offset 0 of a heap-allocated `VmObjectPhysical`. Its `ref_count`
 //   (`fbl::RefCounted`) and `user_id` (`RelaxedAtomicU64`) are atomic, `canary` and `options` are
-//   plain data immutable while live, and its intrusive list nodes, raw pointers, metadata, and
-//   `deferred_deleter` reference only kernel-global lists and heap allocations with no per-thread
-//   state.
+//   plain data immutable while live, and its intrusive list nodes, `MappingTree`, raw pointers,
+//   metadata, and `deferred_deleter` reference only kernel-global lists and heap allocations with
+//   no per-thread state.
 // - `lock`: `KMutex<VmObjectPhysicalLockClass, TrackedCriticalMutex>` is `Send`
-//   (`TrackedCriticalMutex: Send`), and `Mutex::destroy` (`rust_vm_object_physical_destroy`)
-//   requires only unlocked thread context rather than running on the constructing thread.
+//   (`TrackedCriticalMutex: Send`), and its `Drop` (`Mutex::destroy`) requires only unlocked
+//   thread context rather than running on the constructing thread.
 // - `size`, `base`, `is_slice`, `parent_user_id`: Plain `Copy` metadata (`u64`, `PAddr`, `bool`)
 //   with no thread affinity (`Send`).
 // - `parent`: `KCell<Option<RefPtr<VmObjectPhysical>>, VmObjectChildListLockClass>` holds at most
@@ -102,11 +121,11 @@ zr::static_assert!(
 // - Atomic refcounting and cross-thread `recycle`: `HasRefCount::ref_count` delegates to
 //   `vmo.ref_count()`, whose `RefCounted::release` performs a `Release` atomic decrement paired
 //   with an `Acquire` fence on the last reference so all prior accesses on other threads
-//   happen-before `VmObjectPhysical::recycle`. `recycle` calls `cpp_vm_object_physical_free`
-//   (`delete vmo`), which unlinks under `ALL_VMOS.lock` (`VmObjectAllVmosLockClass`) and
-//   `ChildListLock`, transfers any `parent` to `VmDeferredDeleter::DoDeferredDelete`, runs
-//   `rust_vm_object_physical_destroy` and `~VmObject()`, and frees the C++ kernel heap allocation,
-//   all of which are valid on any kernel thread in thread context.
+//   happen-before `VmObjectPhysical::recycle`. `recycle` unlinks under `ALL_VMOS.lock`
+//   (`VmObjectAllVmosLockClass`) and `ChildListLock`, transfers any `parent` to
+//   `VmDeferredDeleter::do_deferred_delete`, then runs `free_exposed` (dropping `VmObjectPhysical`,
+//   `VmObject` / `MappingTree`, and `lock`, and deallocating via `kalloc::DefaultAllocator`), all
+//   of which are valid on any kernel thread in thread context.
 unsafe impl Send for VmObjectPhysical {}
 
 // SAFETY: Sharing `&VmObjectPhysical` concurrently across multiple kernel threads cannot cause data
@@ -127,11 +146,11 @@ unsafe impl Send for VmObjectPhysical {}
 //   (`TrackedCriticalMutex: Sync`), internally synchronizing concurrent lock acquisitions across
 //   Rust and C++.
 // - `size`, `base`, `is_slice`, `parent_user_id`: Plain `Copy + Sync` metadata initialized in place
-//   by `rust_vm_object_physical_init` before publication and never mutated while live.
+//   by `VmObjectPhysical::alloc` before publication and never mutated while live.
 // - `parent`: Wrapped in `KCell<Option<RefPtr<VmObjectPhysical>>, VmObjectChildListLockClass>`
 //   (`UnsafeCell`), with every shared or mutable access (`set_mapping_cache_policy`,
-//   `create_child_slice`, `rust_vm_object_physical_take_parent_locked`) serialized exclusively by
-//   the singleton `VmObject::ChildListLock`; any stored `RefPtr<VmObjectPhysical>` only shares
+//   `create_child_slice`, `VmObjectPhysical::recycle`) serialized exclusively by the singleton
+//   `VmObject::ChildListLock`; any stored `RefPtr<VmObjectPhysical>` only shares
 //   `&VmObjectPhysical` or updates its atomic `ref_count`.
 // - Atomic refcounting and cross-thread `recycle`: Concurrent `RefPtr::from_ref`, `Clone`, and
 //   `Drop` operations across threads synchronize via `vmo.ref_count()`'s atomic counter, ensuring
@@ -159,54 +178,59 @@ const _: () = {
 };
 
 impl VmObjectPhysical {
-    /// Returns a reference to the `VmObject` private base subobject.
+    /// Returns a reference to the `VmObject` embedded base subobject.
     #[inline]
     pub fn vmo(&self) -> &VmObject {
         &self.vmo
     }
 
-    /// Allocates and constructs a `VmObjectPhysical` via C++, returning `None` if memory is
+    /// Allocates and constructs a `VmObjectPhysical` on the kernel heap with `cache_policy`
+    /// initialized to the physical default `ARCH_MMU_FLAG_UNCACHED`, returning `None` if memory is
     /// exhausted.
     ///
-    /// Allocates from the kernel heap and must be called in a context where heap allocation is
-    /// permitted.
+    /// Allocates from the kernel heap and must be called after `LK_INIT_LEVEL_HEAP` in a context
+    /// where heap allocation is permitted.
     ///
     /// When `Some(vmo)` is returned, `vmo` is the sole, unpublished reference to a freshly
-    /// C++-heap-allocated, pinned `VmObjectPhysical` (carrying full enclosing write provenance)
-    /// that is not in the global VMO list or any child list and has `parent == None`, no children,
-    /// and no mappings.
+    /// Rust-heap-allocated, pinned `VmObjectPhysical` (carrying full enclosing write provenance
+    /// exposed via `allocate_exposed`) that is not in the global VMO list or any child list and has
+    /// `parent == None`, no children, and no mappings. Callers must add `vmo` to the global VMO
+    /// list via `vmo.vmo.add_to_global_list()` before dropping it (otherwise
+    /// `VmObjectPhysical::recycle` will panic in debug builds inside `remove_from_global_list()`).
     ///
-    /// # Safety
+    /// # Panics
     ///
-    /// The caller must ensure that:
-    ///
-    /// - `size` is page-rounded (`kernel_page::is_page_rounded(size as usize)`).
-    /// - Whenever `Some(vmo)` is returned, `vmo` is added to the global VMO list via
-    ///   `vmo.vmo.add_to_global_list()` before `vmo` can be dropped (with no fallible returns or
-    ///   unwinding in between), because `~VmObjectPhysical()` unconditionally calls
-    ///   `RemoveFromGlobalList()`.
+    /// Panics in debug builds if `size` is not page-rounded.
     #[must_use]
-    unsafe fn alloc(
-        base: PAddr,
-        size: u64,
-        is_slice: bool,
-        parent_user_id: u64,
-    ) -> Option<RefPtr<Self>> {
-        // SAFETY: Per `# Safety`, `size` is page-rounded. `cpp_vm_object_physical_alloc` allocates
-        // and constructs a `VmObjectPhysical` on the C++ heap (exposing its enclosing allocation
-        // provenance via `rust_vm_object_expose_provenance`) and returns null on OOM or a
-        // non-null, aligned pointer to a live, initialized `VmObjectPhysical` carrying one owned,
-        // already-adopted reference count.
-        let raw: *mut phys_bindings::VmObjectPhysical = unsafe {
-            phys_bindings::cpp_vm_object_physical_alloc(base.0, size, is_slice, parent_user_id)
-        };
-        // SAFETY: `VmObjectPhysical` has the exact layout and alignment of
-        // `phys_bindings::VmObjectPhysical` (asserted above). When non-null, `raw` is properly
-        // aligned, points to a live initialized `VmObjectPhysical`, and transfers ownership of its
-        // single already-adopted reference count (compatible with `VmObjectPhysical::recycle`) to
-        // the returned `RefPtr`; per `# Safety` the caller adds it to the global list before it
-        // can be dropped.
-        unsafe { RefPtr::try_from_raw(raw.cast::<Self>()) }
+    fn alloc(base: PAddr, size: u64, is_slice: bool, parent_user_id: u64) -> Option<RefPtr<Self>> {
+        debug_assert!(kernel_page::is_page_rounded(size as usize));
+        // Physical VMOs should default to uncached access.
+        const {
+            assert!((ARCH_MMU_FLAG_UNCACHED & !(ZX_CACHE_POLICY_MASK as ArchMmuFlags)) == 0);
+        }
+        let vmo = RefPtr::pin_init(pin_init!(Self {
+            // SAFETY: `vmo` is at offset 0 of `VmObjectPhysical` (asserted above);
+            // `RefPtr::pin_init` allocates pinned kernel-heap storage (post-`LK_INIT_LEVEL_HEAP`)
+            // via `allocate_exposed::<VmObjectPhysical>()` (`kalloc::DefaultAllocator`, exposing
+            // full enclosing allocation provenance) and adopts `vmo.ref_count` before returning;
+            // `options == 0` has `VmObject::PAGED` clear matching `VmObjectPhysical`;
+            // `ARCH_MMU_FLAG_UNCACHED` is asserted within `ZX_CACHE_POLICY_MASK` above and is the
+            // authorized default unmapped cache policy for physical VMOs; and
+            // `VmObjectPhysical::recycle` unlinks `vmo` from `ALL_VMOS` (guarded against unlinked
+            // nodes in release builds) and any parent's `children_list` before dropping (while
+            // `vmo` cannot have active mappings, children, or a `DEFERRED_DELETER` entry when its
+            // last strong reference drops because each holds a strong `RefPtr`).
+            vmo <- unsafe { VmObject::init(0, ARCH_MMU_FLAG_UNCACHED) },
+            lock <- KMutex::init(),
+            size,
+            base,
+            is_slice,
+            parent_user_id,
+            parent: KCell::new(None),
+        }))
+        .ok()?;
+        ltracef!("{:p}, size {:#x}\n", RefPtr::as_ptr(&vmo), size);
+        Some(vmo)
     }
 
     /// Create a new physical VMO for the given physical region.
@@ -223,32 +247,17 @@ impl VmObjectPhysical {
             return Err(Status::INVALID_ARGS);
         }
 
-        // SAFETY: `size` was verified page-rounded above, and all subsequent operations before
-        // `vmo.vmo.add_to_global_list()` have no early returns (and Zircon builds with
-        // `panic = "abort"` so no unwinding can drop `vmo` early).
-        let vmo = unsafe {
+        let Some(vmo) =
             Self::alloc(base, size as u64, /*is_slice=*/ false, /*parent_user_id=*/ 0)
-        };
-        let Some(mut vmo) = vmo else {
+        else {
             core::hint::cold_path();
             return Err(Status::NO_MEMORY);
         };
 
-        // Physical VMOs should default to uncached access.
-        const {
-            assert!((ARCH_MMU_FLAG_UNCACHED & !(ZX_CACHE_POLICY_MASK as ArchMmuFlags)) == 0);
-        }
-        // SAFETY: `vmo` is the sole, unpublished reference just returned by `Self::alloc`
-        // (carrying full enclosing write provenance); `ARCH_MMU_FLAG_UNCACHED` is asserted within
-        // `ZX_CACHE_POLICY_MASK` above and is the default unmapped cache policy for new physical
-        // VMOs.
-        unsafe {
-            Self::init_cache_policy(&mut vmo, ARCH_MMU_FLAG_UNCACHED);
-        }
         // SAFETY: `vmo` is fully initialized with no subsequent unsynchronized mutations, is not
         // yet in the global VMO list with no concurrent addition (unpublished local allocation),
-        // and remains pinned and live on the C++ heap until `~VmObjectPhysical()` removes it via
-        // `RemoveFromGlobalList()`.
+        // and remains pinned and live on the kernel heap until `VmObjectPhysical::recycle` removes
+        // it via `remove_from_global_list()`.
         unsafe {
             vmo.vmo.add_to_global_list();
         }
@@ -260,11 +269,11 @@ impl VmObjectPhysical {
     #[inline]
     pub fn into_vm_object(this: RefPtr<Self>) -> RefPtr<VmObject> {
         // SAFETY: `vmo` is at offset 0 of `VmObjectPhysical` (asserted above) and shares the exact
-        // same `RefCountedUpgradeable` counter (`VmObjectPhysical::ref_count` forwards to
+        // same `fbl::RefCounted` counter (`VmObjectPhysical::ref_count` forwards to
         // `VmObject::ref_count`). `VmObject::recycle` dispatches directly to
-        // `VmObjectPhysical::recycle` when `!is_paged()`, deleting the derived `VmObjectPhysical`.
-        // `RefPtr::cast` consumes `this` without dereferencing, preserving the full
-        // `VmObjectPhysical` allocation provenance.
+        // `VmObjectPhysical::recycle` when `!is_paged()`, deleting the enclosing
+        // `VmObjectPhysical`. `RefPtr::cast` consumes `this` without dereferencing, preserving the
+        // full `VmObjectPhysical` allocation provenance.
         unsafe { this.cast::<VmObject>() }
     }
 
@@ -293,7 +302,7 @@ impl VmObjectPhysical {
     /// Returns a raw pointer to this physical VMO's object lock (`VmObjectMutex`).
     #[inline]
     pub(super) fn lock_raw(&self) -> *mut VmObjectMutex {
-        self.lock.to_mut_ptr().cast()
+        core::ptr::from_ref(&self.lock).cast_mut().cast()
     }
 
     /// Initializes `vmo.cache_policy` on a newly constructed, unpublished `VmObjectPhysical`.
@@ -339,9 +348,8 @@ impl VmObjectInterface for VmObjectPhysical {
         // SAFETY: `KMutex<Class, TrackedCriticalMutex>` is `#[repr(transparent)]` over
         // `TrackedCriticalMutex`, and the compile-time flags of `VmObjectPhysicalLockClass` and
         // `VmObjectLockClass` are asserted equal above. The runtime lockdep class identity is
-        // bound when the mutex is initialized by `KMutex::init` (via
-        // `rust_vm_object_physical_init`), so viewing it through a different class type does not
-        // change it.
+        // bound when the mutex is initialized by `KMutex::init` (in `VmObjectPhysical::alloc`), so
+        // viewing it through a different class type does not change it.
         unsafe { &*(&raw const self.lock).cast::<VmObjectMutex>() }
     }
 
@@ -550,13 +558,9 @@ impl VmObjectInterface for VmObjectPhysical {
         // since nothing is resizable and the slice must be wholly contained.
         // We can read and store the user_id here since for a slice to be being created the
         // dispatcher side of this object must have completed, and hence the user_id has been set.
-        // SAFETY: `size` was verified page-rounded above, and all subsequent operations before
-        // `vmo.vmo.add_to_global_list()` have no early returns (and Zircon builds with
-        // `panic = "abort"` so no unwinding can drop `vmo` early).
-        let vmo = unsafe {
+        let Some(mut vmo) =
             Self::alloc(child_base, size, /*is_slice=*/ true, self.vmo.user_id())
-        };
-        let Some(mut vmo) = vmo else {
+        else {
             core::hint::cold_path();
             return Err(Status::NO_MEMORY);
         };
@@ -588,7 +592,9 @@ impl VmObjectInterface for VmObjectPhysical {
 
             {
                 ksync::lock!(let mut child_guard = self.vmo.child_list_lock().lock());
-                // Initialize parent
+                // Initialize parent and link `vmo.vmo` into `self.vmo.children_list` in the same
+                // `ChildListLock` critical section, establishing `VmObjectPhysical::parent`'s
+                // safety invariant.
                 // SAFETY: `child_guard` holds the singleton `VmObject::ChildListLock` exclusively
                 // with no overlapping borrows of `vmo.parent`. `vmo` was freshly allocated with
                 // `parent == None`, so replacing it cannot drop a parent reference while
@@ -600,9 +606,10 @@ impl VmObjectInterface for VmObjectPhysical {
                 // SAFETY: `child_guard` holds the singleton `VmObject::ChildListLock` obtained
                 // from `self.vmo.child_list_lock()`. Both `self` and `vmo` are `VmObjectPhysical`
                 // (`!is_paged()`) and distinct allocations; `vmo` was freshly allocated and is not
-                // in any child list; both `self` and `vmo` remain pinned and live on the C++ heap,
-                // and `vmo.parent` holds a strong `RefPtr` to `self` so `~VmObjectPhysical()`
-                // removes `vmo` from `self`'s child list before either object is destroyed.
+                // in any child list; both `self` and `vmo` remain pinned and live on the kernel
+                // heap, and `vmo.parent` holds a strong `RefPtr` to `self` so
+                // `VmObjectPhysical::recycle` removes `vmo` from `self`'s child list before either
+                // object is destroyed.
                 let _ = unsafe {
                     self.vmo.add_child_locked(child_guard.as_mut().token_mut(), &vmo.vmo)
                 };
@@ -611,8 +618,8 @@ impl VmObjectInterface for VmObjectPhysical {
 
         // SAFETY: `vmo` is fully initialized with no subsequent unsynchronized mutations, is not
         // yet in the global VMO list with no concurrent addition (only this constructor calls
-        // `add_to_global_list` on `vmo`), and remains pinned and live on the C++ heap until
-        // `~VmObjectPhysical()` removes it via `RemoveFromGlobalList()`.
+        // `add_to_global_list` on `vmo`), and remains pinned and live on the kernel heap until
+        // `VmObjectPhysical::recycle` removes it via `remove_from_global_list()`.
         unsafe {
             vmo.vmo.add_to_global_list();
         }
@@ -641,170 +648,91 @@ impl HasRefCount for VmObjectPhysical {
     }
 }
 
-// SAFETY: `VmObjectPhysical` instances are only allocated by C++ `new` (`allocate` always fails,
-// so every pointer passed to `recycle` came from C++). `HasRefCount::ref_count` is the single
-// `RefCountedUpgradeable` counter of the private `VmObject` base (`vmo`), shared with every
-// `RefPtr<VmObject>` to it, so all `RefPtr`s to the object agree on which release is the last and
-// `recycle` runs exactly once per object. `ptr` may only carry read-only provenance on `Freeze`
-// fields (e.g., when it came from `RefPtr::from_ref`), so recovering the C++ allocation's exposed
-// provenance before calling `cpp_vm_object_physical_free` allows C++ to soundly destroy and
-// deallocate the object even under cross-language LTO. `cpp_vm_object_physical_free` deletes the
-// complete `VmObjectPhysical`, which is the same path `VmObject::recycle` dispatches to when the
-// last reference is a `RefPtr<VmObject>`.
+// SAFETY: `allocate` is not overridden (returns `Err(AllocError)`). `allocate_uninit` allocates
+// with `allocate_exposed`, `recycle_uninit` frees with `kalloc::Box` through the pointer
+// `allocate_uninit` returned, and `recycle` unlinks the VMO from `ALL_VMOS` and its parent's
+// `children_list` through a shared reference before calling `free_exposed`, so it can soundly
+// destroy and free the object through any pointer regardless of provenance. Every
+// `VmObjectPhysical` is constructed in place by `RefPtr::pin_init` in storage that
+// `allocate_uninit` returned. `HasRefCount::ref_count` is the single `RefCounted` counter of the
+// offset-0 `VmObject` base (`vmo`), shared with every `RefPtr<VmObject>` to it, so all `RefPtr`s
+// to the object agree on which release is the last and `recycle` runs exactly once per allocation.
+// `VmObject::recycle` dispatches directly to `VmObjectPhysical::recycle` when `!is_paged()`.
 unsafe impl Recyclable for VmObjectPhysical {
+    /// Destroys and frees a `VmObjectPhysical` whose final reference has been released.
+    ///
+    /// Kept cold and out of line so destruction is not inlined into every `RefPtr` drop.
+    ///
+    /// # Safety
+    ///
+    /// See [`Recyclable::recycle`]: the final strong reference count on `ptr` was just dropped,
+    /// `ptr` points to a live, initialized `VmObjectPhysical` allocated via [`allocate_exposed`],
+    /// and any concurrent accesses prior to unlinking (such as `ALL_VMOS` enumeration or sibling
+    /// `ChildListLock` updates) use only shared references and synchronized interior-mutable
+    /// fields without mutating immutable fields (`options`, `canary`).
+    #[cold]
+    #[inline(never)]
     unsafe fn recycle(ptr: NonNull<Self>) {
-        let raw = core::ptr::with_exposed_provenance_mut::<phys_bindings::VmObjectPhysical>(
-            ptr.as_ptr().addr(),
-        );
-        // SAFETY: Caller guarantees `ptr` is the last reference to a live `VmObjectPhysical`
-        // allocated on the C++ heap. Recovering exposed provenance restores full read/write and
-        // deallocation provenance for `cpp_vm_object_physical_free`.
-        unsafe {
-            phys_bindings::cpp_vm_object_physical_free(raw);
-        }
-    }
+        let parent_ptr = {
+            // SAFETY: By `Recyclable::recycle`'s contract, `ptr` points to a live, initialized
+            // `VmObjectPhysical` whose final strong reference was just released. Other CPUs
+            // walking `ALL_VMOS` (under `ALL_VMOS.lock`) or updating a parent's `children_list`
+            // (under `ChildListLock`) may concurrently hold shared references or access
+            // synchronized interior-mutable fields until unlinking completes below, which this
+            // shared reference does not conflict with.
+            let this = unsafe { ptr.as_ref() };
+            this.vmo.assert_canary();
+            ltracef!("{:p}\n", this);
+            this.vmo.remove_from_global_list();
 
-    fn allocate(_value: Self) -> Result<NonNull<Self>, AllocError> {
-        Err(AllocError)
+            ksync::lock!(let mut guard = this.vmo.child_list_lock().lock());
+            // SAFETY: `guard` holds the singleton `VmObject::ChildListLock` guarding
+            // `this.parent`. Taking `parent` and immediately unlinking `this.vmo` below preserves
+            // `VmObjectPhysical::parent`'s safety invariant.
+            let parent_ptr = unsafe { this.parent.get_mut(guard.as_mut().token_mut()) }.take();
+            if let Some(ref parent_ptr) = parent_ptr {
+                ksync::lock!(let mut adopt = guard.as_mut().take());
+                // SAFETY: By `VmObjectPhysical::parent`'s safety invariant, `this.vmo` is
+                // currently linked in `parent_ptr.vmo.children_list`.
+                unsafe {
+                    parent_ptr.vmo.remove_child(&this.vmo, adopt.as_mut());
+                }
+            }
+            parent_ptr
+        };
+
+        // SAFETY: `ptr` points to an initialized `VmObjectPhysical` in storage returned by
+        // `allocate_exposed`, has no references left, has been removed from `ALL_VMOS` and its
+        // parent's `children_list` (so no other CPU can reach it), and is not used afterwards.
+        unsafe { free_exposed(ptr) }
+
+        if let Some(parent_ptr) = parent_ptr {
+            // Avoid recursing destructors when we delete our parent by using the deferred
+            // deletion method.
+            VmDeferredDeleter::do_deferred_delete(VmObjectPhysical::into_vm_object(parent_ptr));
+        }
     }
 }
 
-// FFI trampolines for C++ calling into Rust `VmObjectPhysical`.
-
-/// Initializes the Rust-owned fields of a `VmObjectPhysical` whose `vmo` field has already been
-/// constructed by C++.
-///
-/// Upon return, all Rust-owned tail fields (`lock`, `size`, `base`, `is_slice`, `parent_user_id`,
-/// `parent`) are initialized in place.
-///
-/// # Safety
-///
-/// The caller must ensure that:
-///
-/// - `vmo` is non-null, properly aligned for `VmObjectPhysical`, and points to a single live
-///   allocation of at least `size_of::<VmObjectPhysical>()` bytes valid for writes of the
-///   Rust-owned tail fields.
-/// - `(*vmo).vmo` is already initialized, the remaining tail fields (`lock`, `size`, `base`,
-///   `is_slice`, `parent_user_id`, `parent`) are uninitialized (not currently holding an active
-///   pinned `lock`), and no other reference or thread accesses those tail fields for the duration
-///   of this call.
-/// - The allocation remains pinned at its address (never moved, overwritten, repurposed, or
-///   deallocated) until [`rust_vm_object_physical_destroy`] completes.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `vm_object_physical.cc`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_object_physical_init(
-    vmo: *mut VmObjectPhysical,
-    base: PAddr,
-    size: u64,
-    is_slice: bool,
-    parent_user_id: u64,
-) {
-    // Compile-time check that every field of `VmObjectPhysical` is accounted for in
-    // `rust_vm_object_physical_init`.
-    const _: fn(&VmObjectPhysical) = |x| {
-        let VmObjectPhysical {
-            vmo: _,
-            lock: _,
-            size: _,
-            base: _,
-            is_slice: _,
-            parent_user_id: _,
-            parent: _,
-        } = x;
-    };
-
-    // SAFETY: Per `# Safety`, `vmo` points to an aligned, live allocation with uninitialized,
-    // exclusively-accessed, write-valid tail fields that stay pinned until
-    // `rust_vm_object_physical_destroy` completes, so each non-`vmo` field pointer is valid for
-    // writes and pin-initialization in place.
-    unsafe {
-        let Ok(()) = pin_init::PinInit::__pinned_init(KMutex::init(), &raw mut (*vmo).lock);
-        (&raw mut (*vmo).size).write(size);
-        (&raw mut (*vmo).base).write(base);
-        (&raw mut (*vmo).is_slice).write(is_slice);
-        (&raw mut (*vmo).parent_user_id).write(parent_user_id);
-        (&raw mut (*vmo).parent).write(KCell::new(None));
+// SAFETY: As for `Recyclable` above: `allocate_uninit` allocates via `allocate_exposed`
+// (`kalloc::Box::try_new_uninit`), and `recycle_uninit` reclaims that uninitialized `kalloc::Box`
+// without dropping `Self`.
+unsafe impl UninitRecyclable for VmObjectPhysical {
+    fn allocate_uninit() -> Result<NonNull<MaybeUninit<Self>>, AllocError> {
+        allocate_exposed()
     }
-}
 
-/// Destroys the Rust-owned fields of a `VmObjectPhysical` without dropping `vmo` (which C++
-/// destroys via `~VmObject()` after `~VmObjectPhysical()` returns).
-///
-/// Upon return, all Rust-owned tail fields are destroyed and `(*vmo).vmo` remains initialized for
-/// C++ teardown.
-///
-/// # Safety
-///
-/// The caller must ensure that:
-///
-/// - `vmo` is non-null, properly aligned for `VmObjectPhysical`, and points to a single live
-///   allocation valid for reads and writes of the Rust-owned tail fields whose tail fields were
-///   initialized by [`rust_vm_object_physical_init`] and have not yet been destroyed.
-/// - `(*vmo).lock` is unlocked (including not held by the calling thread) and this function runs
-///   in thread context (required by `Mutex::destroy`).
-/// - The caller has exclusive teardown access to the Rust-owned tail fields (`lock`, `size`,
-///   `base`, `is_slice`, `parent_user_id`, `parent`) with no concurrent readers, writers, or
-///   retained lock pointers, and does not access or destroy them again after this call returns.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `vm_object_physical.cc`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_object_physical_destroy(vmo: *mut VmObjectPhysical) {
-    // Compile-time check that every field of `VmObjectPhysical` is either explicitly dropped below
-    // (`parent`, `lock`), destroyed by C++ (`vmo`), or has no drop glue.
-    const fn assert_no_drop<T>(_: &T) {
-        const {
-            assert!(!core::mem::needs_drop::<T>());
-        }
-    }
-    const _: fn(&VmObjectPhysical) = |x| {
-        let VmObjectPhysical { vmo: _, lock: _, parent: _, size, base, is_slice, parent_user_id } =
-            x;
-        assert_no_drop(size);
-        assert_no_drop(base);
-        assert_no_drop(is_slice);
-        assert_no_drop(parent_user_id);
-    };
-
-    // SAFETY: Per `# Safety`, `vmo` points to initialized, exclusively-owned, read/write-valid
-    // Rust tail fields of a `VmObjectPhysical` with `lock` unlocked in thread context. Drop only
-    // the fields with drop glue (`parent` and `lock`); C++ runs `~VmObject()` on `vmo`.
-    unsafe {
-        core::ptr::drop_in_place(&raw mut (*vmo).parent);
-        core::ptr::drop_in_place(&raw mut (*vmo).lock);
-    }
-}
-
-/// Takes and clears `vmo`'s parent reference, returning it as an exported raw pointer (or null).
-///
-/// When non-null, the returned pointer carries full enclosing allocation provenance and transfers
-/// ownership of the stored reference count to the caller, which must adopt (e.g., via
-/// `fbl::ImportFromRawPtr`) or release it.
-///
-/// # Safety
-///
-/// The caller must ensure that:
-///
-/// - The current thread exclusively holds `VmObject::ChildListLock` for the duration of this call.
-/// - No other `&` or `&mut` borrow of `vmo.parent` is live on the current thread during this call.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `vm_object_physical.cc`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_object_physical_take_parent_locked(
-    vmo: &VmObjectPhysical,
-) -> *mut VmObjectPhysical {
-    // SAFETY: Per `# Safety`, the current thread exclusively holds the singleton
-    // `VmObject::ChildListLock` for the duration of this call with no overlapping borrows of
-    // `vmo.parent`.
-    let mut token = unsafe { LockToken::<VmObjectChildListLockClass>::new() };
-    // SAFETY: `token` represents exclusive access to `vmo.parent` with no overlapping borrows.
-    let parent = unsafe { vmo.parent.get_mut(&mut token) }.take();
-    match parent {
-        Some(ref_ptr) => {
-            // Recover full enclosing allocation provenance exposed at construction in case
-            // `ref_ptr` was created from `&VmObjectPhysical` (e.g., `RefPtr::from_ref`).
-            core::ptr::with_exposed_provenance_mut(RefPtr::into_raw(ref_ptr).addr())
-        }
-        None => core::ptr::null_mut(),
+    /// Reclaims uninitialized storage returned by [`Self::allocate_uninit`] without dropping
+    /// `Self`.
+    ///
+    /// # Safety
+    ///
+    /// See [`UninitRecyclable::recycle_uninit`]: `ptr` must have been returned by
+    /// [`Self::allocate_uninit`], must have no remaining references, and must not be used
+    /// afterwards.
+    unsafe fn recycle_uninit(ptr: NonNull<MaybeUninit<Self>>) {
+        // SAFETY: `ptr` was allocated as a `kalloc::Box` by `allocate_uninit`, has no references
+        // left, and is not used afterwards.
+        drop(unsafe { kalloc::Box::from_non_null(ptr) });
     }
 }

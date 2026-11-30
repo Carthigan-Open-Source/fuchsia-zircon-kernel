@@ -36,7 +36,6 @@
 
 class VmMapping;
 class VmObjectPaged;
-class VmObjectPhysical;
 class VmAspace;
 class VmObject;
 
@@ -50,13 +49,13 @@ class VmObjectChildObserver {
 };
 
 // Typesafe enum for resizability arguments.
-enum class Resizability {
+enum class Resizability : uint8_t {
   Resizable,
   NonResizable,
 };
 
 // Argument which specifies the required snapshot semantics for the clone.
-enum class SnapshotType {
+enum class SnapshotType : uint8_t {
   // All pages must appear as if a snapshot is performed at the moment of the clone.
   Full,
   // Only pages already modified in the hierarchy need to appear as if a snapshot is performed at
@@ -104,7 +103,7 @@ enum class VmObjectReadWriteOptions : uint8_t {
 
   // If set, attempts to read past the end of a VMO will not cause a failure and only copy the
   // existing bytes instead (i.e. the requested length will be trimmed to the actual VMO size).
-  TrimLength = (1 << 0),
+  TrimLength = (1u << 0u),
 };
 FBL_ENABLE_ENUM_BITS(VmObjectReadWriteOptions)
 
@@ -115,13 +114,14 @@ using VmObjectForEachCallback = zx_status_t (*)(VmObject* vmo, void* ctx);
 zx_status_t rust_vm_object_for_each(VmObjectForEachCallback cb, void* ctx);
 }
 
-// Common VMO base class privately inherited (at offset 0, non-virtually) by `VmObjectPaged` and
-// `VmObjectPhysical`; public methods dispatch on `is_paged()`.
+// Common VMO base class privately inherited (at offset 0, non-virtually) by C++ `VmObjectPaged`
+// and embedded at offset 0 by the Rust `VmObjectPhysical`
+// (`//zircon/kernel/vm/vm_object_physical.rs`); public methods dispatch on `is_paged()`.
 //
-// Invariant: every `VmObject` is the private base subobject of a live `VmObjectPaged` if
-// `is_paged()`, and of a live `VmObjectPhysical` otherwise. `FromVmObject()`, `fbl_recycle()`,
-// and the Rust downcasts rely on this, which is why the constructor and destructor are private
-// (only the two final derived classes are friends).
+// Invariant: every `VmObject` is the offset-0 private base subobject of a live `VmObjectPaged` if
+// `is_paged()`, and the offset-0 embedded base subobject of a live Rust `VmObjectPhysical`
+// otherwise. `FromVmObject()`, `fbl_recycle()`, and the Rust downcasts rely on this, which is why
+// the C++ constructor and destructor are private (only `VmObjectPaged` is a friend in C++).
 //
 // Can be created without mapping and used as a container of data, or mappable
 // into an address space via VmAddressRegion::CreateVmMapping
@@ -167,7 +167,7 @@ class VmObject : public fbl::ContainableBaseClasses<
       uint64_t range_offset, uint64_t range_len, bool range_is_zero)>;
 
   // Hint type for VmObjectPaged::HintRange().
-  enum EvictionHint {
+  enum EvictionHint : uint8_t {
     DontNeed,
     AlwaysNeed,
   };
@@ -198,14 +198,14 @@ class VmObject : public fbl::ContainableBaseClasses<
   uint32_t DebugLookupDepth() const;
 
   // Cache maintenance operation type for VmObjectPaged::CacheOp().
-  enum class CacheOpType { Invalidate, Clean, CleanInvalidate, Sync };
+  enum class CacheOpType : uint8_t { Invalidate, Clean, CleanInvalidate, Sync };
 
   arch_mmu_flags_t GetMappingCachePolicyLocked() const TA_REQ(lock());
 
   // Extend this enum when new child types are supported with zx_vmo_create_child().
   // All SNAPSHOT* types are reported as kCowClone, because they all implement CoW semantics, albeit
   // in different ways to provide different guarantees.
-  enum ChildType { kNotChild, kCowClone, kSlice, kReference };
+  enum ChildType : uint8_t { kNotChild, kCowClone, kSlice, kReference };
   ChildType child_type() const;
 
   uint32_t num_mappings() const;
@@ -265,7 +265,7 @@ class VmObject : public fbl::ContainableBaseClasses<
   ktl::optional<ktl::pair<uint64_t, uint64_t>> GetMaximalMappedRange() const;
 
   // Different operations that RangeChangeUpdate* can perform against any VmMappings that are found.
-  enum class RangeChangeOp {
+  enum class RangeChangeOp : uint8_t {
     Unmap,
     // Specialized case of Unmap where the caller is stating that it knows that any pages that might
     // need to be unmapped are all read instances of the shared zero page.
@@ -304,23 +304,23 @@ class VmObject : public fbl::ContainableBaseClasses<
                    btree::DefaultTypeTraits<VmMapping*>, 512>;
 
  private:
-  // Only constructed as the private base subobject of a VmObjectPaged (with kPaged set) or a
-  // VmObjectPhysical (with kPaged clear); see the invariant above.
+  // In C++, only constructed as the private base subobject of a `VmObjectPaged` (with `kPaged`
+  // set); Rust `VmObjectPhysical` initializes its offset-0 `VmObject` directly in Rust (with
+  // `kPaged` clear). See the invariant above.
   explicit VmObject(uint32_t options);
 
-  // Private destructor; runs as the base subobject destructor of the derived subtype, whose
+  // Private destructor; in C++, runs as the base subobject destructor of `VmObjectPaged`, whose
   // deletion is driven by `fbl_recycle()`.
   ~VmObject();
-  // Deletes the enclosing VmObjectPaged or VmObjectPhysical. This must stay equivalent to
-  // `cpp_vm_object_paged_free` and `cpp_vm_object_physical_free` (and to the plain `delete` done by
-  // `fbl::RefPtr<VmObjectPaged>` / `fbl::RefPtr<VmObjectPhysical>`), which destroy the concrete
+  // Deletes the enclosing `VmObjectPaged` or Rust `VmObjectPhysical` via `rust_vm_object_recycle`.
+  // This must stay equivalent to `cpp_vm_object_paged_free` (and to the plain `delete` done by
+  // `fbl::RefPtr<VmObjectPaged>`) and Rust `VmObjectPhysical::recycle`, which destroy the concrete
   // type directly. Kept out of line so that the (cold) last-reference path does not bloat every
   // RefPtr<VmObject> release site, in C++ or (via cross-language LTO) in Rust.
   [[gnu::noinline]] void fbl_recycle();
   friend class fbl::Recyclable<VmObject>;
   friend void* ::cpp_vm_object_child_list_lock();
   friend class VmObjectPaged;
-  friend class VmObjectPhysical;
   // The Rust `VmObject` mirrors this layout (see vm_object_layout.h).
   friend struct VmObjectLayout;
 
@@ -346,7 +346,7 @@ class VmObject : public fbl::ContainableBaseClasses<
 
   // Options is extended by the embedding subtypes (see `VmObjectPaged::k*`). VmObject only defines
   // one bit:
-  static constexpr uint32_t kPaged = (1u << 0);
+  static constexpr uint32_t kPaged = (1u << 0u);
   const uint32_t options_;
 
   // Cache policy to use for mappings.

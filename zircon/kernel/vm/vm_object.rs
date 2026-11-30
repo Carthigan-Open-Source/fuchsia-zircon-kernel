@@ -26,6 +26,7 @@ use core::marker::PhantomData;
 use core::mem::{MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::ptr::NonNull;
+use debug::ltracef;
 use fbl::{
     DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount, Recyclable,
     RefPtr,
@@ -34,11 +35,14 @@ use kalloc::AllocError;
 use ksync::{KCell, KMutex, KMutexGuard, LockClass, LockToken};
 use lazy_init::{LazyInit, NoCheck};
 use page;
-use pin_init::{PinInit, pin_init};
+use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use vm_object_bindings as bindings;
+use zr::pin_init_ffi;
 use zx_status::Status;
 use zx_types::{ZX_CACHE_POLICY_MASK, ZX_MAX_NAME_LEN, zx_koid_t, zx_status_t};
 pub use zx_types::{zx_pager_vmo_stats_t, zx_vmo_lock_state_t};
+
+const LOCAL_TRACE: u32 = 0;
 
 pub use bindings::{
     Resizability, SnapshotType, VmObject_CacheOpType as CacheOpType,
@@ -746,10 +750,10 @@ struct GlobalListTag;
 /// element accessors (`front_mut`, `iter_mut`, etc.) that would alias concurrent `&VmObject` or
 /// `RefPtr<VmObject>` handles.
 // Safety invariant: `self.0` points to the offset-0 `VmObject` base subobject of a live, pinned,
-// fully initialized C++-heap-allocated `VmObjectPaged` or `VmObjectPhysical` carrying full
-// enclosing allocation provenance (exposed via `rust_vm_object_expose_provenance`), with no
-// conflicting mutable borrows while the enclosing list's guarding lock (`ALL_VMOS.lock` or
-// `VmObject::ChildListLock`) is held.
+// fully initialized heap-allocated `VmObjectPaged` (C++ heap) or `VmObjectPhysical` (Rust heap)
+// carrying full enclosing allocation provenance (exposed via `rust_vm_object_expose_provenance` or
+// `allocate_exposed`), with no conflicting mutable borrows while the enclosing list's guarding
+// lock (`ALL_VMOS.lock` or `VmObject::ChildListLock`) is held.
 #[repr(transparent)]
 struct UnmanagedVmoPtr(NonNull<VmObject>);
 
@@ -806,10 +810,11 @@ struct AllVmosList {
 
     /// All live VMOs in creation order (oldest to newest).
     // Safety invariant: Every entry points to the offset-0 `VmObject` base subobject of a live,
-    // pinned, fully initialized C++-heap-allocated `VmObjectPaged` or `VmObjectPhysical` carrying
-    // full enclosing allocation provenance (exposed via `rust_vm_object_expose_provenance`), and is
-    // removed from this list before any of its fields or storage are destroyed. `UnmanagedVmoPtr`
-    // does not implement `fbl::MutPtr`, so no mutable element references are ever handed out.
+    // pinned, fully initialized heap-allocated `VmObjectPaged` (C++ heap) or `VmObjectPhysical`
+    // (Rust heap) carrying full enclosing allocation provenance (exposed via
+    // `rust_vm_object_expose_provenance` or `allocate_exposed`), and is removed from this list
+    // before any of its fields or storage are destroyed. `UnmanagedVmoPtr` does not implement
+    // `fbl::MutPtr`, so no mutable element references are ever handed out.
     #[pin]
     #[guarded_by(lock)]
     list: DoublyLinkedList<UnmanagedVmoPtr, GlobalListTag>,
@@ -1079,17 +1084,51 @@ unsafe extern "C" {
 
 /// Rust wrapper around the C++ `VmObject::MappingTree` (`btree::BTree`) embedded in [`VmObject`].
 ///
-/// Construction and destruction remain owned by C++ `VmObject::VmObject` / `VmObject::~VmObject`
-/// (which asserts `mapping_list_.is_empty()`).
+/// Constructed and destroyed by C++ `VmObject::VmObject` / `VmObject::~VmObject` for
+/// `VmObjectPaged`, and by [`MappingTree::new`] / `PinnedDrop` for Rust-allocated
+/// `VmObjectPhysical`.
 // Safety invariant: Every entry stored in `raw` is a non-null, aligned pointer to a live, pinned,
 // initialized `VmMapping` whose `object_offset` does not change while linked, and which is erased
 // via `remove_mapping_locked` before being destroyed.
+#[pin_data(PinnedDrop)]
 #[repr(transparent)]
 struct MappingTree {
+    #[pin]
     raw: zr::Opaque<bindings::VmObjectMappingTree>,
 }
 
+#[pinned_drop]
+impl PinnedDrop for MappingTree {
+    fn drop(self: Pin<&mut Self>) {
+        // SAFETY: `self.raw.get()` is non-null, properly aligned for `VmObjectMappingTree`, points
+        // to an initialized `VmObjectMappingTree` exclusively owned for teardown (via
+        // `Pin<&mut Self>`), and `cpp_vm_object_mapping_tree_destroy` runs `ktl::destroy_at` in
+        // place without moving it or dereferencing any stored `VmMapping*` (the tree is empty at
+        // drop).
+        unsafe {
+            bindings::cpp_vm_object_mapping_tree_destroy(self.raw.get());
+        }
+    }
+}
+
 impl MappingTree {
+    /// Initializes an empty [`MappingTree`] in place.
+    #[inline]
+    fn new() -> impl PinInit<Self> {
+        // SAFETY: `MappingTree` is `#[repr(transparent)]` over
+        // `zr::Opaque<bindings::VmObjectMappingTree>`, `ffi::Uninitialized<VmObjectMappingTree>`
+        // matches `VmObjectMappingTree`'s size and alignment (asserted in `vm_object_ffi.cc`), and
+        // `cpp_vm_object_mapping_tree_construct` infallibly default-initializes an empty tree in
+        // place without moving it.
+        pin_init_ffi!(bindings::cpp_vm_object_mapping_tree_construct)
+    }
+
+    /// Returns `true` if the mapping tree has no entries.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        !self.begin().is_valid()
+    }
+
     /// Inserts `mapping` into the tree. Returns `false` if node allocation fails (OOM).
     ///
     /// # Safety
@@ -1099,13 +1138,14 @@ impl MappingTree {
     /// - `mapping` must remain pinned and live at its current address (with an unchanged
     ///   `object_offset`) until erased from this tree if this call returns `true`.
     #[inline]
-    unsafe fn insert(&mut self, mapping: &VmMapping) -> bool {
-        // SAFETY: `self.raw.get()` is a valid `VmObjectMappingTree`, and the caller guarantees
-        // `mapping` is not already in `self` and remains pinned and live with stable
-        // `object_offset` until removed. `MappingTree` and `VmMappingObserver` only ever read
-        // `mapping`'s immutable `object_offset` and `size` fields (and `MappingTreeCursor::get`
-        // only hands back `&VmMapping`), never mutating through the stored pointer, so
-        // `from_ref(mapping).cast_mut()` preserves valid provenance for all tree accesses.
+    unsafe fn insert(self: Pin<&mut Self>, mapping: &VmMapping) -> bool {
+        // SAFETY: `self.raw.get()` is a valid `VmObjectMappingTree` exclusively borrowed via
+        // `Pin<&mut Self>`, and the caller guarantees `mapping` is not already in `self` and
+        // remains pinned and live with stable `object_offset` until removed. `MappingTree` and
+        // `VmMappingObserver` only ever read `mapping`'s immutable `object_offset` and `size`
+        // fields (and `MappingTreeCursor::get` only hands back `&VmMapping`), never mutating
+        // through the stored pointer, so `from_ref(mapping).cast_mut()` preserves valid provenance
+        // for all tree accesses.
         unsafe {
             bindings::cpp_vm_object_mapping_tree_insert(
                 self.raw.get(),
@@ -1118,9 +1158,9 @@ impl MappingTree {
     /// Looks up `mapping` by `(mapping.object_offset(), mapping)` and erases it if present.
     /// Returns `true` if `mapping` was found and erased, or `false` otherwise.
     #[inline]
-    fn erase(&mut self, mapping: &VmMapping) -> bool {
+    fn erase(self: Pin<&mut Self>, mapping: &VmMapping) -> bool {
         // SAFETY: `self.raw.get()` is a valid `VmObjectMappingTree` exclusively borrowed via
-        // `&mut self`, and `mapping` is passed as `const VmMapping*` used only as an address
+        // `Pin<&mut Self>`, and `mapping` is passed as `const VmMapping*` used only as an address
         // tiebreaker for key comparison without being dereferenced.
         unsafe {
             bindings::cpp_vm_object_mapping_tree_erase(
@@ -1245,20 +1285,23 @@ impl MappingTree {
     }
 }
 
-/// The base vm object state privately inherited at offset 0 by concrete VM object subtypes
-/// (`VmObjectPaged` and `VmObjectPhysical`).
+/// The base vm object state embedded at offset 0 by concrete VM object subtypes (`VmObjectPaged`
+/// via C++ private inheritance and `VmObjectPhysical` via a Rust field).
 ///
 /// Can be created without mapping and used as a container of data, or mappable
 /// into an address space via `VmAddressRegion::create_vm_mapping`.
 ///
 /// Same layout as the C++ `VmObject` (asserted against `bindings::VmObject` and `VmObjectLayout`
-/// below). Instances are allocated and destroyed by C++, which delegates `deferred_deleter` and
-/// `global_list_node` initialization and destruction to Rust via FFI while managing the remaining
-/// base fields in C++. Every field mutated while the object is live uses interior mutability
-/// (`KCell`, intrusive list nodes' internal `UnsafeCell`s, or atomics). `canary`, `options`, and
-/// struct padding are immutable while live; `VmObject::recycle` and `VmObject::into_raw` recover
-/// exposed allocation provenance after all `&VmObject` borrows end so C++ teardown (`~Canary()`,
-/// `operator delete`) cannot conflict with narrowed `&VmObject`-derived references.
+/// below). `VmObjectPaged` instances are allocated and destroyed by C++, which delegates
+/// `deferred_deleter` and `global_list_node` initialization and destruction to Rust via FFI while
+/// managing the remaining base fields in C++; `VmObjectPhysical` instances are allocated and
+/// destroyed entirely in Rust via [`VmObject::init`] and `PinnedDrop`. Every field mutated while
+/// the object is live uses interior mutability (`KCell`, intrusive list nodes' internal
+/// `UnsafeCell`s, or atomics). `canary`, `options`, and struct padding are immutable while live;
+/// `VmObject::recycle` and `VmObject::into_raw` recover exposed allocation provenance after all
+/// `&VmObject` borrows end so concrete-subtype teardown (`VmObjectPaged::recycle` /
+/// `VmObjectPhysical::recycle`, including `Canary` zeroing and deallocation) cannot conflict with
+/// narrowed `&VmObject`-derived references.
 ///
 /// None of the locks guarding `VmObject` state are stored in it: the VMO lock is owned by the
 /// enclosing subtype (see `VmObjectInterface::lock_ref`) and the rest are singletons. Each guarded
@@ -1271,34 +1314,37 @@ impl MappingTree {
 /// # Invariants
 ///
 /// Every `VmObject` is the offset-0 private non-virtual base subobject of a live,
-/// C++-heap-allocated `VmObjectPaged` if `is_paged()`, and of a live `VmObjectPhysical` otherwise.
-/// `options` is immutable, so this holds for the whole lifetime of the object. C++ enforces this
-/// by making the `VmObject` constructor and destructor private (only the two final derived classes
-/// are friends), and Rust never constructs a `VmObject` (`Recyclable::allocate` fails), so every
-/// `&VmObject` points into such an object.
+/// C++-heap-allocated `VmObjectPaged` if `is_paged()`, and the offset-0 embedded base subobject of
+/// a live, Rust-heap-allocated `VmObjectPhysical` otherwise. `options` is immutable, so this holds
+/// for the whole lifetime of the object. C++ enforces this by making `VmObject::VmObject` and
+/// `VmObject::~VmObject` private (only `VmObjectPaged` is a friend in C++), and in Rust
+/// [`VmObject::init`] is `pub(super) unsafe` (called only by `VmObjectPhysical`) while
+/// `<VmObject as Recyclable>::allocate` fails, so every `&VmObject` points into such an object.
 ///
-/// Both `VmObjectPaged::VmObjectPaged` and `VmObjectPhysical::VmObjectPhysical` expose the full
-/// enclosing allocation provenance via `rust_vm_object_expose_provenance` before the object is
-/// published. Every field of `VmObject` mutated while live resides inside `UnsafeCell` (`KCell`,
-/// `SinglyLinkedListNode`, `DoublyLinkedListNode`, or atomics), while `canary`, `options`, and
-/// struct padding bytes are immutable for the lifetime of the object, so recovering full enclosing
-/// allocation provenance via `core::ptr::with_exposed_provenance` does not conflict with active
-/// shared references.
+/// `VmObjectPaged::VmObjectPaged` exposes its full enclosing allocation provenance via
+/// `rust_vm_object_expose_provenance`, and `VmObjectPhysical` exposes its full enclosing
+/// allocation provenance via `allocate_exposed`, before the object is published. Every field of
+/// `VmObject` mutated while live resides inside `UnsafeCell` (`KCell`, `SinglyLinkedListNode`,
+/// `DoublyLinkedListNode`, or atomics), while `canary`, `options`, and struct padding bytes are
+/// immutable for the lifetime of the object, so recovering full enclosing allocation provenance
+/// via `core::ptr::with_exposed_provenance` does not conflict with active shared references.
 // LINT.IfChange(VmObjectLayout)
 #[derive(DoublyLinkedListContainable)]
+#[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct VmObject {
     /// Node for the parent's `children_list` (`fbl::ContainableBaseClasses<>`), guarded by
     /// `VmObject::ChildListLock`.
     // Safety invariant: All reads and writes to `child_list_node` (including `in_container()`)
-    // must occur while holding `VmObject::ChildListLock`, except initialization in
-    // `VmObject::VmObject` and destruction in `VmObject::~VmObject` (when exclusively owned and
-    // unlinked).
+    // must occur while holding `VmObject::ChildListLock`, except initialization
+    // (`VmObject::VmObject` / `VmObject::init`) and destruction (`VmObject::~VmObject` / `VmObject`
+    // drop) when exclusively owned and unlinked.
+    #[pin]
     #[dll_node(tag = ChildListTag)]
     child_list_node: DoublyLinkedListNode<VmObject>,
     /// The `fbl::RefCountedUpgradeable<VmObject>` base.
     ref_count: fbl::RefCounted,
-    /// Structure guard (`"VMO_"` while live, zeroed on destruction by C++ `~Canary()`).
+    /// Structure guard (`"VMO_"` while live, zeroed on destruction by `Canary`'s destructor).
     canary: fbl::Canary<VMO_MAGIC>,
     /// Immutable after construction. `VmObject` only defines `PAGED`; the embedding subtype
     /// extends it (see `VmObjectPaged::RESIZABLE` etc.).
@@ -1309,14 +1355,16 @@ pub struct VmObject {
     // at construction or a policy validated via `set_mapping_cache_policy`).
     cache_policy: KCell<ArchMmuFlags, VmObjectLockClass>,
     /// `btree::BTree` of every mapping.
+    #[pin]
     mapping_list: KCell<MappingTree, VmObjectLockClass>,
     /// `fbl::TaggedDoublyLinkedList` of every child.
     // Safety invariant: Every entry points to the offset-0 `VmObject` base subobject of a live,
-    // pinned, fully initialized C++-heap-allocated `VmObjectPaged` or `VmObjectPhysical` of the
-    // same concrete subtype as `self`, carrying full enclosing allocation provenance (exposed via
-    // `rust_vm_object_expose_provenance`), and is removed from this list before either the child
-    // or `self` is destroyed. `UnmanagedVmoPtr` does not implement `fbl::MutPtr`, so no mutable
-    // element references are ever handed out.
+    // pinned, fully initialized heap-allocated `VmObjectPaged` (C++ heap) or `VmObjectPhysical`
+    // (Rust heap) of the same concrete subtype as `self`, carrying full enclosing allocation
+    // provenance (exposed via `rust_vm_object_expose_provenance` or `allocate_exposed`), and is
+    // removed from this list before either the child or `self` is destroyed. `UnmanagedVmoPtr`
+    // does not implement `fbl::MutPtr`, so no mutable element references are ever handed out.
+    #[pin]
     children_list:
         KCell<DoublyLinkedList<UnmanagedVmoPtr, ChildListTag>, VmObjectChildListLockClass>,
     /// Semi-const user ID (see `set_user_id`): set once, before the VMO becomes publicly visible,
@@ -1340,12 +1388,15 @@ pub struct VmObject {
     // `set_child_observer(null_mut())` or until `self` is destroyed.
     child_observer: KCell<*mut VmObjectChildObserver, VmObjectChildObserverLockClass>,
     /// Deferred deletion state, guarded internally by `DeferredDeleteLockClass`.
+    #[pin]
     deferred_deleter: VmDeferredDeleter,
     /// Node for the global VMO list (`AllVmosList`), guarded by `VmObjectAllVmosLockClass`.
     // Safety invariant: All reads and writes to `global_list_node` (including `in_container()`)
-    // must occur while holding `VmObjectAllVmosLockClass`, except initialization in
-    // `rust_vm_object_global_list_node_init` and destruction in
-    // `rust_vm_object_global_list_node_destroy` (when exclusively owned and unlinked).
+    // must occur while holding `VmObjectAllVmosLockClass`, except initialization
+    // (`rust_vm_object_global_list_node_init` / `VmObject::init`) and destruction
+    // (`rust_vm_object_global_list_node_destroy` / `VmObject` drop) when exclusively owned and
+    // unlinked.
+    #[pin]
     #[dll_node(tag = GlobalListTag)]
     global_list_node: DoublyLinkedListNode<VmObject>,
 }
@@ -1479,15 +1530,31 @@ zr::static_assert!(
 );
 zr::static_assert!(VMO_MAGIC == bindings::VmObjectLayout_kMagic);
 zr::static_assert!(VmObject::PAGED == bindings::VmObjectLayout_kPaged);
+zr::static_assert!(cfg!(debug_assertions) == vm_constants_rs::kRefCountedAdoptionValidator);
 
 zr::static_assert!(size_of::<VmObject>() <= size_of::<VmObjectPaged>());
 zr::static_assert!(align_of::<VmObject>() <= align_of::<VmObjectPaged>());
 zr::static_assert!(size_of::<VmObject>() <= size_of::<VmObjectPhysical>());
 zr::static_assert!(align_of::<VmObject>() <= align_of::<VmObjectPhysical>());
 
-/// Exposes the full allocation provenance of a freshly constructed `VmObjectPaged` or
-/// `VmObjectPhysical` so Rust can later recover it from a narrowed `&VmObject` or
-/// `RefPtr<VmObject>` via `core::ptr::with_exposed_provenance`.
+#[pinned_drop]
+impl PinnedDrop for VmObject {
+    fn drop(self: Pin<&mut Self>) {
+        self.assert_canary();
+        ltracef!("{:p}\n", self.as_ref().get_ref());
+
+        let this = self.project();
+        debug_assert!(this.mapping_list.get_pinned_mut().is_empty());
+        debug_assert!(this.children_list.get_pinned_mut().is_empty());
+        // `global_list_node` is dropped automatically after this method returns, asserting
+        // `!in_container()` via `DoublyLinkedListNode::drop` without re-acquiring
+        // `AllVmosList::lock`.
+    }
+}
+
+/// Exposes the full allocation provenance of a freshly constructed C++ `VmObjectPaged` so Rust can
+/// later recover it from a narrowed `&VmObject` or `RefPtr<VmObject>` via
+/// `core::ptr::with_exposed_provenance`.
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
 // `zircon/kernel/vm/include/vm/vm_object.h`.
 #[unsafe(no_mangle)]
@@ -1658,6 +1725,56 @@ impl VmObject {
     /// The only `options` bit defined by `VmObject` itself: the VMO is a `VmObjectPaged`.
     const PAGED: u32 = 1 << 0;
 
+    /// Initializes a [`VmObject`] base subobject in place.
+    ///
+    /// Leaves `ref_count` unadopted (`fbl::RefCounted::new()`), `cache_policy` set to the given
+    /// `cache_policy`, empty `mapping_list` and `children_list`, zero `user_id` and empty `name`,
+    /// null `child_observer`, and unlinked `child_list_node`, `deferred_deleter`, and
+    /// `global_list_node`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must uphold [`VmObject`]'s `# Invariants`:
+    ///
+    /// - The initialized `VmObject` must be the offset-0 pinned base subobject of a live
+    ///   kernel-heap-allocated (post-`LK_INIT_LEVEL_HEAP`) `VmObjectPaged` allocated via C++
+    ///   `operator new` (if `options & Self::PAGED != 0`) or `VmObjectPhysical` allocated via
+    ///   `allocate_exposed::<VmObjectPhysical>()` / `kalloc::DefaultAllocator` (if
+    ///   `options & Self::PAGED == 0`), matching the deallocator invoked by [`VmObject::recycle`],
+    ///   with `options` containing only valid bits for that enclosing subtype.
+    /// - The full enclosing allocation's provenance must be exposed (via
+    ///   `rust_vm_object_expose_provenance` or `allocate_exposed`) before publishing any
+    ///   `&VmObject` or `RefPtr<VmObject>`.
+    /// - `ref_count` must be adopted (e.g., via `RefPtr::pin_init`) before creating or sharing any
+    ///   `RefPtr`.
+    /// - `cache_policy` must contain only bits within `ZX_CACHE_POLICY_MASK` and uphold
+    ///   `VmObject::cache_policy`'s safety invariant (an authorized policy for this VMO's backing
+    ///   memory, such as the default unmapped policy for the concrete subtype).
+    /// - Before this `VmObject` is dropped, it must have no active mappings or children, and must
+    ///   not be linked in `ALL_VMOS`, any parent's `children_list`, or `DEFERRED_DELETER`.
+    pub(super) unsafe fn init(options: u32, cache_policy: ArchMmuFlags) -> impl PinInit<Self> {
+        debug_assert!(cache_policy & !(ZX_CACHE_POLICY_MASK as ArchMmuFlags) == 0);
+        pin_init!(&this in Self {
+            child_list_node: DoublyLinkedListNode::new(),
+            ref_count: fbl::RefCounted::new(),
+            canary: fbl::Canary::new(),
+            options,
+            cache_policy: KCell::new(cache_policy),
+            mapping_list <- KCell::pin_init(MappingTree::new()),
+            children_list <- KCell::pin_init(DoublyLinkedList::new()),
+            user_id: RelaxedAtomicU64::new(0),
+            mapping_list_len: KCell::new(0),
+            children_list_len: KCell::new(0),
+            name: KCell::new([0; ZX_MAX_NAME_LEN]),
+            child_observer: KCell::new(core::ptr::null_mut()),
+            deferred_deleter: VmDeferredDeleter::new(),
+            global_list_node: {
+                ltracef!("{:p}\n", this.as_ptr());
+                DoublyLinkedListNode::new()
+            },
+        })
+    }
+
     /// Helper to round to the VMO size multiple (which is `page::SIZE`) without overflowing.
     pub fn round_size(size: u64) -> Result<u64, Status> {
         let mask = page::MASK as u64;
@@ -1688,9 +1805,11 @@ impl VmObject {
     ///
     /// - `ptr` is properly aligned for its concrete enclosing subtype (`VmObjectPaged` when
     ///   `is_paged()`, `VmObjectPhysical` otherwise) and points to the offset-0 `VmObject` base
-    ///   subobject of a live, fully initialized C++-heap-allocated instance satisfying `VmObject`'s
-    ///   `# Invariants`, whose enclosing allocation provenance was exposed at construction via
-    ///   `rust_vm_object_expose_provenance` and that is recyclable via [`VmObject::recycle`].
+    ///   subobject of a live, fully initialized heap-allocated instance (`VmObjectPaged` on the
+    ///   C++ heap or `VmObjectPhysical` on the Rust heap) satisfying `VmObject`'s `# Invariants`,
+    ///   whose enclosing allocation provenance was exposed at construction
+    ///   (`rust_vm_object_expose_provenance` or `allocate_exposed`) and that is recyclable via
+    ///   [`VmObject::recycle`].
     /// - Ownership of one already-adopted reference count is transferred to the returned `RefPtr`
     ///   (the caller must not release or reuse that reference after calling `from_raw`).
     pub unsafe fn from_raw(ptr: *mut bindings::VmObject) -> Option<RefPtr<Self>> {
@@ -1738,7 +1857,7 @@ impl VmObject {
     ///
     /// The return value is immutable for the lifetime of `self`. It is `true` if and only if
     /// `self` is the offset-0 private base subobject of a live `VmObjectPaged`, and `false` if and
-    /// only if `self` is the offset-0 private base subobject of a live `VmObjectPhysical`.
+    /// only if `self` is the offset-0 embedded base subobject of a live `VmObjectPhysical`.
     #[inline]
     pub fn is_paged(&self) -> bool {
         self.options & Self::PAGED != 0
@@ -1809,7 +1928,7 @@ impl VmObject {
             core::ptr::from_ref(self).addr(),
         );
         // SAFETY: By `# Safety`, `!self.is_paged()`, so by the `VmObject` invariants `ptr` is
-        // non-null, properly aligned for `VmObjectPhysical`, and points to the offset-0 private
+        // non-null, properly aligned for `VmObjectPhysical`, and points to the offset-0 embedded
         // base subobject of a live `VmObjectPhysical` valid for the lifetime of `self`, whose full
         // enclosing allocation provenance was exposed at construction. Every field of `VmObject`
         // and `VmObjectPhysical` mutated while live uses interior mutability (`UnsafeCell`), and
@@ -1931,7 +2050,7 @@ impl VmObject {
     /// Returns a reference to the initialized singleton `VmObject::ChildObserverLock` mutex.
     #[inline]
     fn child_observer_lock(&self) -> &'static KMutex<VmObjectChildObserverLockClass, TrackedMutex> {
-        // SAFETY: Every `&VmObject` points to a C++-heap-allocated VMO (see `VmObject`'s
+        // SAFETY: Every `&VmObject` points to a heap-allocated VMO (see `VmObject`'s
         // `# Invariants`), which can only exist after `LK_INIT_LEVEL_HEAP` >
         // `LK_INIT_LEVEL_EARLIEST`, so `CHILD_OBSERVER_LOCK` is initialized.
         unsafe { CHILD_OBSERVER_LOCK.get_unchecked() }
@@ -1940,7 +2059,7 @@ impl VmObject {
     /// Returns a reference to the singleton `VmObject::ChildListLock` mutex owned by C++.
     #[inline]
     pub(super) fn child_list_lock(&self) -> &'static VmObjectChildListMutex {
-        // SAFETY: Holding `&self` proves at least one live `VmObject` exists on the C++ heap,
+        // SAFETY: Holding `&self` proves at least one live `VmObject` exists on the kernel heap,
         // which strictly happens after `call_constructors()` has initialized the statically
         // allocated `VmObject::ChildListLock` singleton (`'static` storage duration, non-null,
         // aligned). `cpp_vm_object_child_list_lock` upcasts to `Lock<CriticalMutex>*`, whose
@@ -1996,7 +2115,7 @@ impl VmObject {
     ///
     /// Takes `*mut Self` rather than `Pin<&mut Self>` so only the `cache_policy` field is mutably
     /// borrowed, avoiding retagging any other fields of `VmObject` (such as `children_list`'s
-    /// C++-initialized sentinel pointer).
+    /// self-referential sentinel pointer).
     ///
     /// # Safety
     ///
@@ -2119,7 +2238,7 @@ impl VmObject {
         // `VmObjectPhysical` construction (per `VmObject`'s `# Invariants`) so the pointer stored
         // in `AllVmosList` carries full read/write provenance over the enclosing object.
         let ptr = UnmanagedVmoPtr::from_exposed(self);
-        // SAFETY: Every `&VmObject` points to a C++-heap-allocated VMO (see `VmObject`'s
+        // SAFETY: Every `&VmObject` points to a heap-allocated VMO (see `VmObject`'s
         // `# Invariants`), which can only exist after `LK_INIT_LEVEL_HEAP` >
         // `LK_INIT_LEVEL_EARLIEST`, so `ALL_VMOS` is initialized.
         let all_vmos = unsafe { AllVmosList::get() };
@@ -2136,8 +2255,17 @@ impl VmObject {
     }
 
     /// Removes this VMO from the global VMO list.
-    fn remove_from_global_list(&self) {
-        // SAFETY: Every `&VmObject` points to a C++-heap-allocated VMO (see `VmObject`'s
+    ///
+    /// Must be called in blockable thread context with no spinlocks held, no active
+    /// `ChainLockTransaction` on the current CPU, and without holding `ALL_VMOS.lock`
+    /// (`VmObjectAllVmosLockClass`) or any lock ordered after it (`VmObject::lock`,
+    /// `VmObject::ChildListLock`, or `VmObject::ChildObserverLock`).
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if `self` is not currently in the global VMO list.
+    pub(super) fn remove_from_global_list(&self) {
+        // SAFETY: Every `&VmObject` points to a heap-allocated VMO (see `VmObject`'s
         // `# Invariants`), which can only exist after `LK_INIT_LEVEL_HEAP` >
         // `LK_INIT_LEVEL_EARLIEST`, so `ALL_VMOS` is initialized.
         let all_vmos = unsafe { AllVmosList::get() };
@@ -2184,7 +2312,7 @@ impl VmObject {
     /// updating neighboring node links.
     #[cfg(ktest)]
     fn in_global_list(&self) -> bool {
-        // SAFETY: Every `&VmObject` points to a C++-heap-allocated VMO (see `VmObject`'s
+        // SAFETY: Every `&VmObject` points to a heap-allocated VMO (see `VmObject`'s
         // `# Invariants`), which can only exist after `LK_INIT_LEVEL_HEAP` >
         // `LK_INIT_LEVEL_EARLIEST`, so `ALL_VMOS` is initialized.
         let all_vmos = unsafe { AllVmosList::get() };
@@ -2226,7 +2354,7 @@ impl VmObject {
         let ptr = UnmanagedVmoPtr::from_exposed(child);
         // SAFETY: Per `# Safety`, `token` witnesses exclusive ownership of the singleton
         // `VmObject::ChildListLock` guarding `self.children_list`, and `self` is pinned in place
-        // on the C++ heap (see `VmObject`'s `# Invariants`).
+        // on the kernel heap (see `VmObject`'s `# Invariants`).
         let list = unsafe { self.children_list.get_pinned_mut_locked(token) };
         // SAFETY: Per `# Safety`, `ptr` points to a distinct, live, pinned `VmObject` of the same
         // concrete subtype that is not currently in any child list and remains live until removed
@@ -2264,7 +2392,7 @@ impl VmObject {
         debug_assert!(*unsafe { self.children_list_len.get(token) } > 0);
         // SAFETY: Per `# Safety`, `token` witnesses exclusive ownership of the singleton
         // `VmObject::ChildListLock` guarding `self.children_list`, and `self` is pinned in place
-        // on the C++ heap (see `VmObject`'s `# Invariants`).
+        // on the kernel heap (see `VmObject`'s `# Invariants`).
         let list = unsafe { self.children_list.get_pinned_mut_locked(token) };
         // SAFETY: Per `# Safety`, `child` is currently linked in `self`'s `children_list`.
         let erased = unsafe { list.erase(child) };
@@ -2321,14 +2449,13 @@ impl VmObject {
     /// Removes `child` from this VMO and notifies the child observer if the new child count is
     /// zero. `adopt` must hold `VmObject::ChildListLock`.
     ///
+    /// Must be called without holding any lock ordered after `VmObject::ChildObserverLock`
+    /// (including any VMO object lock), because this method acquires `CHILD_OBSERVER_LOCK` after
+    /// releasing `ChildListLock`.
+    ///
     /// # Safety
     ///
-    /// The caller must ensure that:
-    ///
-    /// - `child` is currently linked in `self`'s `children_list`.
-    /// - No lock ordered after `VmObject::ChildObserverLock` (including any VMO object lock) is
-    ///   held by the calling thread, because this method acquires `CHILD_OBSERVER_LOCK` after
-    ///   releasing `ChildListLock`.
+    /// `child` must currently be linked in `self`'s `children_list`.
     pub(super) unsafe fn remove_child(
         &self,
         child: &VmObject,
@@ -2418,8 +2545,9 @@ impl VmObject {
     ) -> Result<(), Status> {
         self.assert_canary();
         // SAFETY: Per `# Safety`, `token` witnesses exclusive ownership of `self`'s own object lock
-        // guarding `self.mapping_list`.
-        let tree = unsafe { self.mapping_list.get_mut(token) };
+        // guarding `self.mapping_list`, and `self` is pinned in place on the kernel heap (see
+        // `VmObject`'s `# Invariants`).
+        let tree = unsafe { self.mapping_list.get_pinned_mut_locked(token) };
         // SAFETY: Per `# Safety`, `mapping` is not already in `self`'s mapping list and remains
         // pinned and live with stable `object_offset` until removed via `remove_mapping_locked`.
         if !unsafe { tree.insert(mapping) } {
@@ -2448,8 +2576,9 @@ impl VmObject {
     ) {
         self.assert_canary();
         // SAFETY: Per `# Safety`, `token` witnesses exclusive ownership of `self`'s own object lock
-        // guarding `self.mapping_list`.
-        let tree = unsafe { self.mapping_list.get_mut(token) };
+        // guarding `self.mapping_list`, and `self` is pinned in place on the kernel heap (see
+        // `VmObject`'s `# Invariants`).
+        let tree = unsafe { self.mapping_list.get_pinned_mut_locked(token) };
         assert!(tree.erase(mapping), "mapping must be in mapping_list");
         // SAFETY: `token` witnesses exclusive ownership of `self`'s own object lock guarding
         // `self.mapping_list_len`.
@@ -3372,30 +3501,31 @@ impl HasRefCount for VmObject {
     }
 }
 
-// SAFETY: `allocate` always fails (`Err(AllocError)`), so `VmObject` is never allocated by Rust.
-// `VmObject` dispatches destruction directly to `VmObjectPaged::recycle` (when `is_paged()`) or
-// `VmObjectPhysical::recycle` (otherwise). `ptr` may only carry provenance for the `VmObject` base
-// subobject (e.g., when it came from `RefPtr::from_ref`, which carries read-only provenance on
-// `Freeze` bytes such as `canary`, `options`, and struct padding, and spatial bounds of
-// `size_of::<VmObject>()`). Reading `is_paged()` ends its short-lived shared borrow before
-// recovering the C++ allocation's exposed provenance and delegating to the subtype's `recycle`,
-// allowing C++ to soundly destroy and deallocate the enclosing object even under cross-language
-// LTO.
+// SAFETY: `allocate` always fails (`Err(AllocError)`), so standalone `VmObject`s are never
+// allocated. `VmObject` dispatches destruction directly to `VmObjectPaged::recycle` (when
+// `is_paged()`) or `VmObjectPhysical::recycle` (otherwise). `ptr` may only carry provenance for
+// the `VmObject` base subobject (e.g., when it came from `RefPtr::from_ref`, which carries
+// read-only provenance on `Freeze` bytes such as `canary`, `options`, and struct padding, and
+// spatial bounds of `size_of::<VmObject>()`). Reading `is_paged()` ends its short-lived shared
+// borrow before recovering the enclosing allocation's exposed provenance and delegating to the
+// subtype's `recycle`, allowing `VmObjectPaged::recycle` (C++ `delete`) or
+// `VmObjectPhysical::recycle` (Rust `free_exposed`) to soundly destroy and deallocate the
+// enclosing object even under cross-language LTO.
 unsafe impl Recyclable for VmObject {
     /// Deletes the enclosing `VmObjectPaged` or `VmObjectPhysical`. This must stay equivalent to
-    /// `VmObjectPaged::recycle` and `VmObjectPhysical::recycle` (and to the plain `delete` done by
-    /// `fbl::RefPtr<VmObjectPaged>` / `fbl::RefPtr<VmObjectPhysical>`), which destroy the concrete
-    /// type directly. Kept out of line so that the (cold) last-reference path does not bloat every
-    /// `RefPtr<VmObject>` release site, in Rust or (via cross-language LTO) in C++.
+    /// `VmObjectPaged::recycle` (and the plain `delete` done by C++ `fbl::RefPtr<VmObjectPaged>`)
+    /// and `VmObjectPhysical::recycle`, which destroy the concrete type directly. Kept out of line
+    /// so that the (cold) last-reference path does not bloat every `RefPtr<VmObject>` release
+    /// site, in Rust or (via cross-language LTO) in C++.
     ///
     /// # Safety
     ///
     /// See [`Recyclable::recycle`]: the final strong reference count on `ptr` was just dropped,
-    /// `ptr` points to a live, initialized `VmObject` allocated on the C++ heap as the offset-0
-    /// private base subobject of a `VmObjectPaged` or `VmObjectPhysical`, and any concurrent
-    /// accesses prior to subtype destructor unlinking (such as `ALL_VMOS` enumeration or child
-    /// list updates under `ChildListLock`) use only shared references and synchronized
-    /// interior-mutable fields without mutating immutable fields (`options`, `canary`).
+    /// `ptr` points to a live, initialized `VmObject` allocated on the kernel heap as the offset-0
+    /// base subobject of a `VmObjectPaged` or `VmObjectPhysical`, and any concurrent accesses
+    /// prior to subtype destructor unlinking (such as `ALL_VMOS` enumeration or child list updates
+    /// under `ChildListLock`) use only shared references and synchronized interior-mutable fields
+    /// without mutating immutable fields (`options`, `canary`).
     #[cold]
     #[inline(never)]
     unsafe fn recycle(ptr: NonNull<Self>) {
@@ -3429,7 +3559,7 @@ unsafe impl Recyclable for VmObject {
 ///
 /// `vmo` must be non-null, properly aligned for its concrete enclosing subtype (`VmObjectPaged` or
 /// `VmObjectPhysical`), and point to the offset-0 `VmObject` base subobject of a live
-/// C++-heap-allocated VMO whose final strong reference count was just dropped (any remaining
+/// heap-allocated VMO whose final strong reference count was just dropped (any remaining
 /// concurrent accesses before destructor unlinking use only shared references and synchronized
 /// interior-mutable fields without mutating `options` or `canary`).
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
@@ -4064,7 +4194,7 @@ mod deferred_deleter {
 
         /// VMOs queued for deferred deletion.
         // Safety invariant: Every entry owns a strong `RefPtr<VmObject>` to a live, pinned,
-        // C++-heap-allocated `VmObject`; `DeleteList` never exposes mutable element accessors
+        // heap-allocated `VmObject`; `DeleteList` never exposes mutable element accessors
         // (`front_mut`).
         #[guarded_by(lock)]
         delete_list: DeleteList,
@@ -4087,7 +4217,7 @@ mod deferred_deleter {
     // above), and all accesses to `delete_list` (and to each queued `VmObject`'s
     // `deferred_delete_state` node) are serialized by acquiring `lock`. `DeleteList` never exposes
     // mutable element accessors (`front_mut`). Every `RefPtr<VmObject>` stored in `delete_list`
-    // owns a reference count to a live, pinned, C++-heap-allocated `VmObject` whose live-mutated
+    // owns a reference count to a live, pinned, heap-allocated `VmObject` whose live-mutated
     // fields, along with those of its enclosing concrete subtype (`VmObjectPaged` /
     // `VmObjectPhysical`), are internally synchronized through locks or atomics, and whose final
     // destruction (`VmObject::recycle`) is safe to run on any thread.
@@ -4153,8 +4283,9 @@ mod deferred_deleter {
         /// guarded by the singleton `DEFERRED_DELETER.lock`.
         // Safety invariant: All reads and writes to `deferred_delete_state` (including
         // `in_container()`) must occur while holding the singleton `DEFERRED_DELETER.lock`, except
-        // initialization in `rust_vm_deferred_deleter_init` and destruction in
-        // `rust_vm_deferred_deleter_destroy` (when exclusively owned and unlinked).
+        // initialization (`rust_vm_deferred_deleter_init` / `VmDeferredDeleter::new`) and
+        // destruction (`rust_vm_deferred_deleter_destroy` / `VmDeferredDeleter` drop) when
+        // exclusively owned and unlinked.
         deferred_delete_state: SinglyLinkedListNode<VmObject>,
         /// Intrusive links point to the owning `VmObject` while queued, so it must not move
         /// (`!Unpin` while keeping `VmDeferredDeleter` FFI-safe).
@@ -4211,7 +4342,7 @@ mod deferred_deleter {
         /// This can be used to avoid unbounded recursion when dropping chained `RefPtr`s, as found
         /// in VMO parent refs. Acquires the deferred delete lock; must not be called with it held.
         pub fn do_deferred_delete(vmo: RefPtr<VmObject>) {
-            // SAFETY: `vmo: RefPtr<VmObject>` points to a live, C++-heap-allocated `VmObject` (its
+            // SAFETY: `vmo: RefPtr<VmObject>` points to a live, heap-allocated `VmObject` (its
             // existence guarantees post-`LK_INIT_LEVEL_HEAP` boot phase, strictly after
             // `LK_INIT_LEVEL_EARLIEST` initialized `DEFERRED_DELETER`).
             let state = unsafe { DeferredDeleterState::get() };
@@ -4350,7 +4481,7 @@ unsafe extern "C" fn rust_vm_deferred_deleter_destroy(deleter: *mut VmDeferredDe
 ///   `VmDeferredDeleter::DeferredDeleteLock`.
 /// - `vmo` upholds [`VmObject::from_raw`]'s `# Safety` contract (when non-null, aligned for its
 ///   concrete enclosing subtype, pointing to the offset-0 `VmObject` base subobject of a live,
-///   C++-heap-allocated `VmObjectPaged` or `VmObjectPhysical` with exposed enclosing allocation
+///   heap-allocated `VmObjectPaged` or `VmObjectPhysical` with exposed enclosing allocation
 ///   provenance, transferring ownership of one already-adopted reference count).
 ///
 /// # Panics
@@ -4670,8 +4801,8 @@ mod tests {
         drop(downcast);
 
         // Physical VMO: form a `RefPtr<VmObject>` from `&VmObject`, drop the original so the last
-        // reference recycles through `VmObject::recycle` -> `~VmObjectPhysical()` ->
-        // `rust_vm_object_physical_destroy`.
+        // reference recycles through `VmObject::recycle` -> `VmObjectPhysical::recycle` ->
+        // `free_exposed`.
         let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
         let _page_guard = DropGuard::new(vm_page, |page| {
             // SAFETY: `page` was allocated via `alloc_page` above and declared before `physical`
@@ -4793,8 +4924,8 @@ mod tests {
 
         // Cascading final deletion of a multi-level physical slice chain
         // (`root -> child -> grandchild`), where each physical slice holds a strong `RefPtr` to
-        // its parent and exercises C++ `~VmObjectPhysical` ->
-        // `VmDeferredDeleter::DoDeferredDelete`.
+        // its parent and exercises `VmObjectPhysical::recycle` ->
+        // `VmDeferredDeleter::do_deferred_delete`.
         let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
         let _page_guard = DropGuard::new(vm_page, |page| {
             // SAFETY: `page` was allocated via `alloc_page` above, declared before the VMOs, and
@@ -5671,8 +5802,7 @@ mod tests {
         // Removing the first of two remaining children must NOT trigger `OnZeroChild`.
         {
             ksync::lock!(let mut adopt = parent.child_list_lock().lock_adoptable());
-            // SAFETY: `child1` is linked in `parent`'s `children_list`, and no lock ordered after
-            // `VmObject::ChildObserverLock` is held.
+            // SAFETY: `child1` is linked in `parent`'s `children_list`.
             unsafe {
                 parent.remove_child(&child1, adopt.as_mut());
             }
@@ -5684,8 +5814,7 @@ mod tests {
         // `CHILD_OBSERVER_LOCK`, and trigger `OnZeroChild` (re-asserting `ZX_VMO_ZERO_CHILDREN`).
         {
             ksync::lock!(let mut adopt = parent.child_list_lock().lock_adoptable());
-            // SAFETY: `child2` is linked in `parent`'s `children_list`, and no lock ordered after
-            // `VmObject::ChildObserverLock` is held.
+            // SAFETY: `child2` is linked in `parent`'s `children_list`.
             unsafe {
                 parent.remove_child(&child2, adopt.as_mut());
             }
@@ -5706,8 +5835,7 @@ mod tests {
         expect_eq!(parent.num_children(), 1);
         {
             ksync::lock!(let mut adopt = parent.child_list_lock().lock_adoptable());
-            // SAFETY: `child1` is linked in `parent`'s `children_list`, and no lock ordered after
-            // `VmObject::ChildObserverLock` is held.
+            // SAFETY: `child1` is linked in `parent`'s `children_list`.
             unsafe {
                 parent.remove_child(&child1, adopt.as_mut());
             }
@@ -5717,6 +5845,57 @@ mod tests {
         // Dropping the last handle clears the child observer via `set_child_observer(null)`.
         drop(handle);
         expect_false!(parent.is_child_observer_valid());
+
+        // Physical VMO: dropping the last slice through `VmObjectPhysical::recycle` must also
+        // invoke `remove_child` and re-assert `ZX_VMO_ZERO_CHILDREN` on the parent dispatcher.
+        let phys_parent = VmObjectPhysical::into_vm_object(unwrap_ok!(VmObjectPhysical::create(
+            PAddr(4 * PAGE_SIZE_USIZE),
+            2 * PAGE_SIZE_USIZE,
+        )));
+        expect_false!(phys_parent.is_child_observer_valid());
+
+        let (phys_handle, _rights) = unwrap_ok!(VmObjectDispatcher::create(
+            &phys_parent,
+            2 * PAGE_SIZE,
+            InitialMutability::Mutable,
+        ));
+        expect_true!(phys_parent.is_child_observer_valid());
+        expect_eq!(
+            phys_handle.dispatcher().poll_signals() & ZX_VMO_ZERO_CHILDREN,
+            ZX_VMO_ZERO_CHILDREN
+        );
+
+        let phys_slice1 = unwrap_ok!(phys_handle.dispatcher().create_child(
+            ZX_VMO_CHILD_SLICE,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        let phys_slice2 = unwrap_ok!(phys_handle.dispatcher().create_child(
+            ZX_VMO_CHILD_SLICE,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            false,
+        ));
+        expect_eq!(phys_parent.num_children(), 2);
+        expect_eq!(phys_handle.dispatcher().poll_signals() & ZX_VMO_ZERO_CHILDREN, 0);
+
+        // Dropping the first of two slices must not trigger `OnZeroChild`.
+        drop(phys_slice1);
+        expect_eq!(phys_parent.num_children(), 1);
+        expect_eq!(phys_handle.dispatcher().poll_signals() & ZX_VMO_ZERO_CHILDREN, 0);
+
+        // Dropping the final slice recycles it via `VmObjectPhysical::recycle` -> `remove_child`
+        // and re-asserts `ZX_VMO_ZERO_CHILDREN`.
+        drop(phys_slice2);
+        expect_eq!(phys_parent.num_children(), 0);
+        expect_eq!(
+            phys_handle.dispatcher().poll_signals() & ZX_VMO_ZERO_CHILDREN,
+            ZX_VMO_ZERO_CHILDREN
+        );
+
+        drop(phys_handle);
+        expect_false!(phys_parent.is_child_observer_valid());
     }
 
     /// Tests `share_count` estimation past 64 aspaces and `range_change_update_mappings_locked`.

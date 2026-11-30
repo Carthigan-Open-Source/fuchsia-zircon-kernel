@@ -12,6 +12,7 @@
 #include <kernel/ffi.h>
 #include <kernel/lockdep.h>
 #include <kernel/mutex.h>
+#include <ktl/memory.h>
 #include <ktl/type_traits.h>
 
 #include "vm/vm_address_region.h"
@@ -26,6 +27,8 @@ static_assert(sizeof(ffi::Uninitialized<VmObjectMappingTreeCursor>) ==
               sizeof(VmObjectMappingTreeCursor));
 static_assert(alignof(ffi::Uninitialized<VmObjectMappingTreeCursor>) ==
               alignof(VmObjectMappingTreeCursor));
+static_assert(sizeof(ffi::Uninitialized<VmObjectMappingTree>) == sizeof(VmObjectMappingTree));
+static_assert(alignof(ffi::Uninitialized<VmObjectMappingTree>) == alignof(VmObjectMappingTree));
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 extern "C" {
@@ -36,6 +39,15 @@ FFI_ALWAYS_INLINE void* cpp_vm_object_child_list_lock() {
 
 FFI_ALWAYS_INLINE void cpp_vm_object_child_observer_on_zero_child(VmObjectChildObserver* observer) {
   observer->OnZeroChild();
+}
+
+FFI_ALWAYS_INLINE void cpp_vm_object_mapping_tree_construct(
+    ffi::Uninitialized<VmObjectMappingTree>* tree) {
+  tree->Initialize();
+}
+
+FFI_ALWAYS_INLINE void cpp_vm_object_mapping_tree_destroy(VmObjectMappingTree* tree) {
+  ktl::destroy_at(tree);
 }
 
 FFI_ALWAYS_INLINE bool cpp_vm_object_mapping_tree_insert(VmObjectMappingTree* tree,

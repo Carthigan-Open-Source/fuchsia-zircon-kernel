@@ -36,6 +36,9 @@ __BEGIN_CDECLS
 FFI_ALWAYS_INLINE void* cpp_vm_object_child_list_lock();
 FFI_ALWAYS_INLINE void cpp_vm_object_child_observer_on_zero_child(VmObjectChildObserver* observer);
 
+FFI_ALWAYS_INLINE void cpp_vm_object_mapping_tree_construct(
+    ffi::Uninitialized<VmObjectMappingTree>* tree);
+FFI_ALWAYS_INLINE void cpp_vm_object_mapping_tree_destroy(VmObjectMappingTree* tree);
 FFI_ALWAYS_INLINE bool cpp_vm_object_mapping_tree_insert(VmObjectMappingTree* tree,
                                                          uint64_t object_offset,
                                                          VmMapping* mapping);

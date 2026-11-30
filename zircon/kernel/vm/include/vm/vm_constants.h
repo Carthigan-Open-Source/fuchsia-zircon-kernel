@@ -16,7 +16,7 @@
 // which is enforced by static_asserts in both Rust and C++.
 
 // Whether fbl::RefCounted starts at its pre-adopt sentinel and validates adoption. The Rust
-// fbl::RefCounted in RegionOrMappingCommon and in VmAspace must make the same choice.
+// fbl::RefCounted in RegionOrMappingCommon, VmAspace, and VmObject must make the same choice.
 constexpr bool kRefCountedAdoptionValidator = ZX_DEBUG_ASSERT_IMPLEMENTED;
 
 // Size and alignment for VmCowPages state stored in C++ OpaqueStorage.

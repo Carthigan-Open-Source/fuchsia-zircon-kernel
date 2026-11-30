@@ -40,10 +40,10 @@ unsafe extern "C" {
 ///   write access for the duration of the call, and must remain pinned until destroyed.
 /// - `vmo` must be a non-null pointer upholding [`VmObject::from_raw`]'s `# Safety` contract
 ///   (properly aligned for its concrete enclosing subtype, pointing to the offset-0 `VmObject`
-///   base subobject of a live C++-heap-allocated `VmObjectPaged` / `VmObjectPhysical` whose
-///   enclosing allocation provenance was exposed at construction and that is recyclable via
-///   [`VmObject::recycle`](crate::vm::vm_object::VmObject), with ownership of one reference count
-///   transferred).
+///   base subobject of a live heap-allocated `VmObjectPaged` (C++ heap) or `VmObjectPhysical`
+///   (Rust heap) whose enclosing allocation provenance was exposed at construction and that is
+///   recyclable via [`VmObject::recycle`](crate::vm::vm_object::VmObject), with ownership of one
+///   reference count transferred).
 /// - `stream_size_mgr` must be either null or a valid aligned pointer with ownership of one
 ///   `RefPtr` count transferred.
 #[allow(improper_ctypes_definitions)]

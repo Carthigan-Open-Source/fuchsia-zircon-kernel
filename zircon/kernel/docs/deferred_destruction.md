@@ -103,15 +103,16 @@ C++ (`fbl::RefPtr<T>`, `KernelHandle<T>`) or Rust (`fbl::RefPtr<T>`),
 `DeferredDeleter::EnqueueVmObject`. All C++ `Dispatcher` subclasses (verified at
 compile time by `DISPATCHER_VERIFY_OFFSET`) inherit `fbl::Recyclable<Derived>`
 and forward `fbl_recycle()` to the base class so typed `RefPtr<Derived>` drops
-always route through deferred recycling. For `VmObject`, `VmObjectPaged` and
-`VmObjectPhysical` inherit privately (non-virtually) from `VmObject` (whose
-`~VmObject()` is private and non-virtual) and share its single reference count;
-because private inheritance does not expose `fbl::Recyclable<VmObject>` to typed
-`RefPtr<VmObjectPaged>` / `RefPtr<VmObjectPhysical>`, both concrete types must
-also inherit `fbl::Recyclable<Derived>` (forwarding `fbl_recycle()` to
-`DeferredDeleter::EnqueueVmObject`, along with their Rust `Recyclable` free
-shims) once `VmObject` migrates to `DeferredDeleter` so typed derived drops
-enqueue rather than calling `delete` directly.
+always route through deferred recycling. For `VmObject`, C++ `VmObjectPaged`
+inherits privately (non-virtually) from `VmObject` (whose `~VmObject()` is
+private and non-virtual) and Rust `VmObjectPhysical` embeds `VmObject` at
+offset 0, both sharing its single reference count; because private inheritance
+does not expose `fbl::Recyclable<VmObject>` to typed `RefPtr<VmObjectPaged>` in
+C++, `VmObjectPaged` must also inherit `fbl::Recyclable<VmObjectPaged>`
+(forwarding `fbl_recycle()` to `DeferredDeleter::EnqueueVmObject`), and both
+concrete types' Rust `Recyclable` implementations must route through
+`DeferredDeleter` once `VmObject` migrates so typed derived drops enqueue
+rather than destroying directly.
 
 Because only the `1 -> 0` reference-count transition enqueues an object, the
 caller holds unique ownership of the object and its `DeferredDeleteNode`.
