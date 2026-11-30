@@ -317,7 +317,8 @@ impl From<VmCowReclaimSuccess> for bindings::VmCowReclaimSuccess {
     fn from(value: VmCowReclaimSuccess) -> Self {
         Self {
             type_: value.type_.into(),
-            __bindgen_padding_0: [0; 7],
+            // SAFETY: Padding bytes are validly zero.
+            __bindgen_padding_0: unsafe { mem::zeroed() },
             num_pages: value.num_pages,
             num_loaned_pages: value.num_loaned_pages,
         }
@@ -12977,13 +12978,15 @@ fn require_result_into_ffi(
             page: result.page.as_ffi().expose_provenance(),
             status: Status::result_into_raw(Ok(())),
             writable: result.writable,
-            __bindgen_padding_0: [0; 3],
+            // SAFETY: Padding bytes are validly zero.
+            __bindgen_padding_0: unsafe { mem::zeroed() },
         },
         Err(status) => bindings::VmCowPagesLookupCursorRequireResult {
             page: 0,
             status: status.into_raw(),
             writable: false,
-            __bindgen_padding_0: [0; 3],
+            // SAFETY: Padding bytes are validly zero.
+            __bindgen_padding_0: unsafe { mem::zeroed() },
         },
     }
 }
@@ -13213,7 +13216,8 @@ unsafe extern "C" fn rust_vm_cow_pages_zero_pages_locked(
         unsafe { cow.zero_pages_locked(&mut token, range, dirty_track, deferred, page_request) };
     bindings::VmCowPagesZeroPagesResult {
         status: Status::result_into_raw(status),
-        __bindgen_padding_0: [0; 4],
+        // SAFETY: Padding bytes are validly zero.
+        __bindgen_padding_0: unsafe { mem::zeroed() },
         zeroed_len,
     }
 }

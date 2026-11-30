@@ -8,6 +8,7 @@
 
 use crate::kernel::mp::{MpIpi, MpIpiTarget, MpUnplugEvent, SMP_MAX_CPUS};
 use crate::kernel::types::{cpu_mask_t, cpu_num_t};
+use core::mem;
 use core::sync::atomic::{AtomicU32, Ordering};
 use zx_status::Status;
 
@@ -51,7 +52,8 @@ pub static mut RISCV64_PERCPU_ARRAY: [Riscv64Percpu; SMP_MAX_CPUS] = [const {
         num_spinlocks: 0,
         high_level_percpu: core::ptr::null_mut(),
         in_restricted_mode: 0,
-        __bindgen_padding_0: [0; 9],
+        // SAFETY: Padding bytes are validly zero.
+        __bindgen_padding_0: unsafe { mem::zeroed() },
         ipi_data: AtomicU32::new(0),
     }
 }; SMP_MAX_CPUS];
