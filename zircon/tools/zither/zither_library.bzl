@@ -494,6 +494,42 @@ def _zither_syscall_docs_impl(
         visibility = visibility,
     )
 
+def _zither_zxgen_curry_files_impl(
+        name,
+        output_dir,
+        fidl_ir_json,
+        formatter,
+        testonly,
+        visibility):
+    """Implementation of the _zither_zxgen_curry_files() macro."""
+    zither_target = name + ".gen"
+
+    # Work around Bazel symbolic macro naming limitations. See _zither_c_family_library_impl().
+    output_dir = paths.join(zither_target + ".out", output_dir)
+
+    _zither(
+        name = zither_target,
+        backend = "zxgen_curry",
+        fidl_ir_json = fidl_ir_json,
+        output_dir = output_dir,
+        generated_files = [
+            paths.join(output_dir, "vx_types_gen.rs"),
+            paths.join(output_dir, "vx_sys_gen.rs"),
+            paths.join(output_dir, "vx_vdso_gen.rs"),
+            paths.join(output_dir, "zx_abi.json"),
+        ],
+        formatter = formatter,
+        testonly = testonly,
+        visibility = ["//visibility:private"],
+    )
+
+    native.filegroup(
+        name = name,
+        srcs = [":" + zither_target, ":" + zither_target + ".check"],
+        testonly = testonly,
+        visibility = visibility,
+    )
+
 _zither_c_family_library = macro(
     doc = "Internal C family library helper() macro.",
     implementation = _zither_c_family_library_impl,
@@ -542,6 +578,12 @@ _zither_syscall_docs = macro(
     doc = "Internal syscall docs helper macro.",
     implementation = _zither_syscall_docs_impl,
     attrs = _COMMON_BACKEND_ATTRS,
+)
+
+_zither_zxgen_curry_files = macro(
+    doc = "Internal zxgen_curry files helper macro.",
+    implementation = _zither_zxgen_curry_files_impl,
+    attrs = _COMMON_BACKEND_ATTRS | _FORMATTER_ATTR,
 )
 
 # Information on supported Zither backends.
@@ -677,6 +719,14 @@ _SUPPORTED_ZITHER_BACKEND_INFO = {
     "syscall_docs": {
         "output_namespace": {},
         "_library_template": _zither_syscall_docs,
+    },
+    # Direct-vDSO Rust bindings and ABI summary for //sdk/vx.
+    "zxgen_curry": {
+        # TODO(https://fxbug.dev/454449781): Restrict `_RUSTFMT` to the Rust
+        # outputs once it is available, mirroring zither_library.gni.
+        "formatter": _RUSTFMT,
+        "output_namespace": {},
+        "_library_template": _zither_zxgen_curry_files,
     },
 }
 

@@ -25,6 +25,7 @@ import (
 	"go.fuchsia.dev/fuchsia/zircon/tools/zither/backends/rust_syscall"
 	"go.fuchsia.dev/fuchsia/zircon/tools/zither/backends/syscall_docs"
 	"go.fuchsia.dev/fuchsia/zircon/tools/zither/backends/zircon_ifs"
+	"go.fuchsia.dev/fuchsia/zircon/tools/zither/backends/zxgen_curry"
 )
 
 const (
@@ -37,6 +38,7 @@ const (
 	legacySyscallCDeclBackend string = "legacy_syscall_cdecl"
 	rustSyscallBackend        string = "rust_syscall"
 	syscallDocsBackend        string = "syscall_docs"
+	zxgenCurryBackend         string = "zxgen_curry"
 )
 
 var supportedBackends = []string{
@@ -49,6 +51,7 @@ var supportedBackends = []string{
 	legacySyscallCDeclBackend,
 	rustSyscallBackend,
 	syscallDocsBackend,
+	zxgenCurryBackend,
 }
 
 // Flag values, grouped into a struct to be kept out of the global namespace.
@@ -63,6 +66,7 @@ var flags struct {
 	formatterArgs     flagmisc.StringsValue
 	rustFormatter     string
 	rustFormatterArgs flagmisc.StringsValue
+	syscalls          string
 }
 
 func init() {
@@ -105,6 +109,11 @@ applies to the non-Rust outputs`)
 
 	flag.Var(&flags.rustFormatterArgs, "rust-formatter-args",
 		`Arguments to pass to the Rust formatter`)
+
+	flag.StringVar(&flags.syscalls, "syscalls", "",
+		`A comma-separated list of the syscalls (e.g., "zx_handle_close,zx_channel_read") for which
+the zxgen_curry backend should generate bindings, in dispatch table order. By default, bindings
+are generated for all non-internal syscalls, in lexicographic order`)
 }
 
 func main() {
@@ -147,6 +156,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Only the zxgen_curry backend supports a syscall allowlist.
+	if flags.syscalls != "" && flags.backend != zxgenCurryBackend {
+		logger.Errorf(ctx, "backend %q does not support `-syscalls` (%q)",
+			flags.backend, flags.syscalls)
+		os.Exit(1)
+	}
+
 	var gen generator
 	switch flags.backend {
 	case cBackend:
@@ -176,6 +192,13 @@ func main() {
 	case syscallDocsBackend:
 		assertNoNamespace()
 		gen = syscall_docs.NewGenerator(f)
+	case zxgenCurryBackend:
+		assertNoNamespace()
+		var syscalls []string
+		if flags.syscalls != "" {
+			syscalls = strings.Split(flags.syscalls, ",")
+		}
+		gen = zxgen_curry.NewGenerator(f, syscalls)
 	default:
 		logger.Errorf(ctx, "unrecognized `-backend` value: %q", flags.backend)
 		os.Exit(1)

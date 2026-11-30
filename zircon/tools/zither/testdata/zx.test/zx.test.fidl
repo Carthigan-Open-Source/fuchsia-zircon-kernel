@@ -22,6 +22,42 @@ resource_definition Handle : uint32 {
     };
 };
 
+const CHANNEL_MAX_MSG_BYTES uint32 = 0x10000;
+
+type Rights = strict bits : uint32 {
+    DUPLICATE = 0x1;
+    TRANSFER = 0x2;
+};
+
+const RIGHTS_BASIC Rights = Rights.TRANSFER | Rights.DUPLICATE;
+
+type HandleInfo = resource struct {
+    handle Handle;
+    type Subtype;
+    rights Rights;
+    unused uint32;
+};
+
+type Iovec = struct {
+    @voidptr
+    buffer experimental_pointer<byte>;
+    capacity usize64;
+};
+
+// An empty struct, standing in for a C type not yet expressible in FIDL.
+type ChannelCallArgs = resource struct {};
+
+type PacketUser = strict union {
+    1: u64 array<uint64, 4>;
+};
+
+// A struct standing in for one with an anonymous C union, whose union member
+// is not summarized by zither.
+type PortPacket = struct {
+    key uint64;
+    user PacketUser;
+};
+
 @transport("Syscall")
 closed protocol Channel {
     // A syscall returning handles, so that the kernel backend goldens cover

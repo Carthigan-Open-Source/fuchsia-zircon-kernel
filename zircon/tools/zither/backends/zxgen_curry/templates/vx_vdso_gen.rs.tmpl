@@ -1,0 +1,173 @@
+{{/*
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+*/}}
+{{- define "PcRelAddr" }}
+/// PC-relative address of [`{{ .Sym }}`] via explicit `adrp`/`add` (zero GOT/relocs).
+#[inline(always)]
+fn {{ .Fn }}() -> {{ .Type }} {
+    let ptr: {{ .Type }};
+    unsafe {
+        core::arch::asm!(
+            "adrp {p}, {sym}",
+            "add {p}, {p}, :lo12:{sym}",
+            p = out(reg) ptr,
+            sym = sym {{ .Sym }},
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    ptr
+}
+{{- end }}
+
+{{- define "GenerateVxVdso" -}}
+{{ template "Header" . }}
+
+//! Direct-vDSO dispatch table, O(1) loop-based `vx_vdso_init`, and
+//! 4-instruction naked AArch64 syscall trampolines for the Zircon syscalls
+//! modeled by FIDL library `{{ .Library }}`.
+//!
+//! Zero dynamic relocations (`CURRY_VDSO_NAMES` + `CURRY_VDSO_LENS` hold no
+//! pointers), zero panics, zero `x18` use.
+
+#![no_std]
+{{ if .Imports }}
+{{ template "Imports" . }}
+{{- end }}
+use {{ .VdsoCrate }}::vx_vdso_lookup_symbol;
+
+/// Number of Zircon syscalls in [`VdsoDispatchTable`].
+pub const VDSO_DISPATCH_COUNT: usize = {{ len .Syscalls }};
+{{ range .Syscalls }}
+pub const SLOT_{{ .UpperName }}: usize = {{ .Slot }};
+{{- end }}
+
+/// Byte size of one dispatch slot (`usize` on AArch64).
+const SLOT_SIZE: usize = core::mem::size_of::<usize>();
+
+/// Direct-vDSO Zircon syscall dispatch table, holding one resolved address
+/// per slot (8-byte aligned, even when empty).
+#[repr(C, align(8))]
+#[derive(Copy, Clone)]
+pub struct VdsoDispatchTable {
+{{- range .Syscalls }}
+    pub {{ .CName }}: usize,
+{{- end }}
+}
+
+const _: () = assert!(core::mem::size_of::<VdsoDispatchTable>() == VDSO_DISPATCH_COUNT * SLOT_SIZE);
+const _: () = assert!(core::mem::align_of::<VdsoDispatchTable>() == SLOT_SIZE);
+{{- range .Syscalls }}
+const _: () = assert!(core::mem::offset_of!(VdsoDispatchTable, {{ .CName }}) == SLOT_{{ .UpperName }} * SLOT_SIZE);
+{{- end }}
+
+impl VdsoDispatchTable {
+    /// Zero-initialized (unresolved) dispatch table.
+    pub const ZEROED: Self = Self {
+{{- range .Syscalls }}
+        {{ .CName }}: 0,
+{{- end }}
+    };
+
+    /// Raw pointer to the contiguous `usize` dispatch slots.
+    #[inline(always)]
+    pub fn as_mut_ptr(&mut self) -> *mut usize {
+        self as *mut Self as *mut usize
+    }
+{{- range .Syscalls }}
+
+    /// Invokes the resolved `{{ .CName }}`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn call_{{ .ShortSuffix }}(&self{{ range .Params }}, {{ .Name }}: {{ .RustType }}{{ end }}){{ .RetSuffix }} {
+        // No local bindings, lest they be shadowed by parameters.
+        unsafe {
+            core::mem::transmute::<usize, unsafe extern "C" fn({{ range $i, $param := .Params }}{{ if $i }}, {{ end }}{{ $param.RustType }}{{ end }}){{ .RetSuffix }}>(self.{{ .CName }})({{ range $i, $param := .Params }}{{ if $i }}, {{ end }}{{ $param.Name }}{{ end }})
+        }
+    }
+{{- end }}
+}
+
+/// Process-global direct-vDSO dispatch table (`.bss`), populated by [`vx_vdso_init`].
+#[unsafe(no_mangle)]
+pub static mut CURRY_VDSO_TABLE: VdsoDispatchTable = VdsoDispatchTable::ZEROED;
+
+/// Flat concatenated ASCII bytes of all Zircon symbol names in slot order.
+/// Contains zero pointers so `-pie` binaries emit zero `R_AARCH64_RELATIVE` relocations.
+#[unsafe(no_mangle)]
+pub static CURRY_VDSO_NAMES: [u8; {{ len .VdsoNames }}] = *b"{{ .VdsoNames }}";
+
+/// Per-slot byte lengths corresponding to [`CURRY_VDSO_NAMES`] in slot order.
+#[unsafe(no_mangle)]
+pub static CURRY_VDSO_LENS: [u8; {{ len .Syscalls }}] = [{{ range $i, $len := .VdsoLens }}{{ if $i }}, {{ end }}{{ $len }}{{ end }}];
+{{ template "PcRelAddr" (PcRelAddr "pc_rel_table" "*mut usize" "CURRY_VDSO_TABLE") }}
+{{ template "PcRelAddr" (PcRelAddr "pc_rel_names" "*const u8" "CURRY_VDSO_NAMES") }}
+{{ template "PcRelAddr" (PcRelAddr "pc_rel_lens" "*const u8" "CURRY_VDSO_LENS") }}
+
+/// Generic O(1)-code-size vDSO resolution loop over flat packed `.rodata` name/length tables.
+///
+/// Iterates `i = 0..count`, calling `vx_vdso_lookup_symbol(vdso_base, vdso_max_len, name_ptr, lens[i])`,
+/// writing every resolved address (or `0`) into `tbl[i]`, advancing `name_ptr += lens[i]`,
+/// and returning `1` iff all `count` symbols resolved to non-zero addresses (`0` otherwise).
+/// Machine code is 100% independent of `VDSO_DISPATCH_COUNT`.
+#[curry::verified(c)]
+pub unsafe fn vx_vdso_init_loop(
+    vdso_base: usize,
+    vdso_max_len: usize,
+    mut tbl: *mut usize,
+    mut name_ptr: *const u8,
+    mut len_ptr: *const u8,
+    mut rem: usize,
+) -> u32 {
+    let mut ok: u32 = 1;
+    while rem != 0 {
+        let name_len = unsafe { *len_ptr } as usize;
+        let resolved = unsafe {
+            vx_vdso_lookup_symbol(vdso_base as *const u8, vdso_max_len, name_ptr, name_len)
+        };
+        unsafe {
+            *tbl = resolved;
+            tbl = tbl.add(1);
+            name_ptr = name_ptr.add(name_len);
+            len_ptr = len_ptr.add(1);
+        }
+        ok &= (resolved != 0) as u32;
+        rem -= 1;
+    }
+    ok
+}
+
+/// Resolves all Zircon syscalls from the mapped vDSO image
+/// `vdso_base[0..vdso_max_len]` into [`CURRY_VDSO_TABLE`] by tail-calling
+/// [`vx_vdso_init_loop`] with PC-relative pointers to [`CURRY_VDSO_TABLE`],
+/// [`CURRY_VDSO_NAMES`], and [`CURRY_VDSO_LENS`] (zero dynamic relocations).
+#[curry::verified(c)]
+pub unsafe fn vx_vdso_init(vdso_base: usize, vdso_max_len: usize) -> u32 {
+    unsafe {
+        vx_vdso_init_loop(
+            vdso_base,
+            vdso_max_len,
+            pc_rel_table(),
+            pc_rel_names(),
+            pc_rel_lens(),
+            VDSO_DISPATCH_COUNT,
+        )
+    }
+}
+{{- range .Syscalls }}
+
+/// Naked 4-instruction direct-vDSO trampoline for `{{ .CName }}` (slot {{ .Slot }}).
+#[curry::verified(naked)]
+pub unsafe fn {{ .CName }}() {
+    core::arch::naked_asm!(
+        "adrp x16, {tbl}",
+        "add x16, x16, :lo12:{tbl}",
+        "ldr x16, [x16, #{off}]",
+        "br x16",
+        tbl = sym CURRY_VDSO_TABLE,
+        off = const SLOT_{{ .UpperName }} * SLOT_SIZE,
+    );
+}
+{{- end }}
+{{ end }}

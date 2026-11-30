@@ -1,0 +1,31 @@
+{{/*
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+*/}}
+{{- define "Imports" -}}
+use {{ .TypesCrate }}::{ {{- range $i, $name := .Imports }}{{ if $i }}, {{ end }}{{ $name }}{{ end -}} };
+{{- end }}
+
+{{- define "ParamList" -}}
+{{ range $i, $param := .Params }}{{ if $i }}, {{ end }}{{ $param.Name }}: {{ $param.RustType }}{{ end }}
+{{- end }}
+
+{{- define "GenerateVxSys" -}}
+{{ template "Header" . }}
+
+//! Raw FFI declarations of the Zircon vDSO syscalls, as modeled by FIDL
+//! library `{{ .Library }}`.
+
+#![no_std]
+{{- if .Imports }}
+
+{{ template "Imports" . }}
+{{- end }}
+
+unsafe extern "C" {
+{{- range .Syscalls }}
+    pub fn {{ .CName }}({{ template "ParamList" . }}){{ .RetSuffix }};
+{{- end }}
+}
+{{ end }}

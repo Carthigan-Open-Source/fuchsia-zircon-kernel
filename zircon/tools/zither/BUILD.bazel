@@ -48,6 +48,7 @@ go_library(
         "//zircon/tools/zither/backends/rust_syscall",
         "//zircon/tools/zither/backends/syscall_docs",
         "//zircon/tools/zither/backends/zircon_ifs",
+        "//zircon/tools/zither/backends/zxgen_curry",
     ],
 )
 
@@ -57,6 +58,7 @@ go_binary_host_tool(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//:__pkg__",
+        "//build/vx:__pkg__",
         "//sdk:__pkg__",
         "//sdk/fidl/zbi:__pkg__",
         "//zircon/tools/zither:__subpackages__",

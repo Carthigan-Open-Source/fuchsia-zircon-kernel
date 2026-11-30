@@ -18,6 +18,7 @@ group("tests") {
   deps = [
     # basic unit tests
     ":zither-unittests($host_toolchain)",
+    "backends/zxgen_curry:zxgen_curry_test($host_toolchain)",
 
     # golden testing
     ":aliases",
@@ -32,6 +33,7 @@ group("tests") {
     ":zx.test",
     ":zx_test_kernel_rust_goldens",
     ":zx_test_kernel_rust_goldens_test($host_toolchain)",
+    ":zx_test_zxgen_curry_sys_goldens",
   ]
 }
 
@@ -320,7 +322,8 @@ template("zither_golden_test") {
     } else if (case.backend == "rust" || case.backend == "kernel" ||
                case.backend == "legacy_syscall_cdecl" ||
                case.backend == "rust_syscall" ||
-               case.backend == "syscall_docs") {
+               case.backend == "syscall_docs" ||
+               case.backend == "zxgen_curry") {
       # The generated rust library targets should already enforce compilation.
       #
       # The kernel and syscall-related backends generate sources that rely on a
@@ -328,6 +331,8 @@ template("zither_golden_test") {
       # the fact the singular use-case for these sources will be exercised in
       # any default build invocation, it is neither worthwhile nor all that
       # practical to do a compilation check here.
+      #
+      # (The zxgen_curry goldens of zx.test are compiled below.)
       group(compilation_check_target) {
         visibility = [ ":*" ]
         testonly = true
@@ -651,7 +656,39 @@ zither_golden_test("zx.test") {
       backend = "syscall_docs"
       files = "*"
     },
+    {
+      backend = "zxgen_curry"
+      files = [
+        "vx_types_gen.rs",
+        "vx_sys_gen.rs",
+        "vx_vdso_gen.rs",
+        "zx_abi.json",
+      ]
+    },
   ]
+}
+
+# Compiles the self-contained Rust goldens of the zxgen_curry backend, under the
+# crate names they expect. (vx_vdso_gen.rs further depends on the //sdk/vx
+# runtime and is not compiled here.)
+rustc_library("zx_test_zxgen_curry_types_goldens") {
+  visibility = [ ":*" ]
+  testonly = true
+  edition = "2024"
+  crate_name = "vx_types"
+  source_root = "testdata/zx.test/goldens/zxgen_curry/vx_types_gen.rs"
+  sources = [ source_root ]
+  deps = [ ":_zither_golden_test.zx.test-zxgen_curry.zither_golden_files" ]
+}
+
+rustc_library("zx_test_zxgen_curry_sys_goldens") {
+  visibility = [ ":*" ]
+  testonly = true
+  edition = "2024"
+  crate_name = "vx_sys"
+  source_root = "testdata/zx.test/goldens/zxgen_curry/vx_sys_gen.rs"
+  sources = [ source_root ]
+  deps = [ ":zx_test_zxgen_curry_types_goldens" ]
 }
 
 # Compiles the Rust goldens of the kernel backend against a stubbed kernel
@@ -795,6 +832,7 @@ if (is_host) {
       "//zircon/tools/zither/backends/rust_syscall",
       "//zircon/tools/zither/backends/syscall_docs",
       "//zircon/tools/zither/backends/zircon_ifs",
+      "//zircon/tools/zither/backends/zxgen_curry",
     ]
   }
 }
@@ -804,6 +842,7 @@ if (is_host) {
     visibility = [
       ":*",
       "//:*",
+      "//build/vx:*",
       "//sdk:*",
       "//sdk/fidl/zbi:*",
       "//zircon/tools/zither/*",

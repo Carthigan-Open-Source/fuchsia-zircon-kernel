@@ -1,0 +1,76 @@
+{{/*
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+*/}}
+{{- define "Header" -}}
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+// DO NOT EDIT. Generated from FIDL library {{ .Library }} by zither, a Fuchsia
+// platform tool.
+{{- end }}
+
+{{- define "Comments" }}
+{{- range . }}
+///{{ . }}
+{{- end }}
+{{- end }}
+
+{{- define "ScalarDecl" }}
+{{ template "Comments" .Comments }}
+pub type {{ .RustName }} = {{ .RustType }};
+#[allow(non_camel_case_types)]
+pub type {{ .AliasName }} = {{ .RustName }};
+{{- range .Members }}
+{{- template "Comments" .Comments }}
+pub const {{ .Name }}: {{ .RustType }} = {{ .RustValue }};
+{{- end }}
+{{ end }}
+
+{{- define "GenerateVxTypes" -}}
+{{ template "Header" . }}
+
+//! Zircon ABI types and constants, as modeled by FIDL library `{{ .Library }}`.
+//!
+//! Structs that the library does not yet fully model (e.g., empty structs
+//! standing in for C types not yet expressible in FIDL) are omitted.
+
+#![no_std]
+{{ range .Aliases }}
+{{- template "ScalarDecl" . }}
+{{- end }}
+{{- range .Bits }}
+{{- template "ScalarDecl" . }}
+{{- end }}
+{{- range .Enums }}
+{{- template "ScalarDecl" . }}
+{{- end }}
+{{- range .Consts }}
+{{ template "Comments" .Comments }}
+pub const {{ .Name }}: {{ .RustType }} = {{ .RustValue }};
+{{- end }}
+{{ range .Structs }}
+{{- $struct := . }}
+{{ template "Comments" .Comments }}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct {{ .RustName }} {
+{{- range .Fields }}
+{{- range .Comments }}
+    ///{{ . }}
+{{- end }}
+    pub {{ .RustName }}: {{ .RustType }},
+{{- end }}
+}
+#[allow(non_camel_case_types)]
+pub type {{ .AliasName }} = {{ .RustName }};
+
+const _: () = assert!(core::mem::size_of::<{{ .RustName }}>() == {{ .Size }});
+const _: () = assert!(core::mem::align_of::<{{ .RustName }}>() == {{ .Alignment }});
+{{- range .Fields }}
+const _: () = assert!(core::mem::offset_of!({{ $struct.RustName }}, {{ .RustName }}) == {{ .Offset }});
+{{- end }}
+{{ end }}
+{{ end }}
