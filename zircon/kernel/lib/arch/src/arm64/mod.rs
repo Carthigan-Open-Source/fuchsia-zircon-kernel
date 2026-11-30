@@ -8,6 +8,7 @@ mod feature;
 #[cfg(target_arch = "aarch64")]
 mod intrin;
 mod memory;
+pub mod paging;
 mod system;
 mod ticks;
 
