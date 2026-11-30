@@ -36,7 +36,10 @@ mod slab_rs {
         freed: usize,
     }
 
-    impl SlabProvider for TestSlabProvider {
+    // SAFETY: Delegates all slab allocation and deallocation directly to `BaseSlabProvider`, which
+    // satisfies `SlabProvider`'s validity, exclusivity, and cross-thread `Send` requirements, and
+    // only maintains `usize` counters on `self`.
+    unsafe impl SlabProvider for TestSlabProvider {
         fn alloc_slab(self: Pin<&mut Self>) -> Result<NonNull<VmPage>, SlabAllocationError> {
             let this = self.get_mut();
             let slab = Pin::new(&mut this.base).alloc_slab()?;
