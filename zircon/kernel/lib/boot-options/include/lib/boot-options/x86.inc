@@ -16,6 +16,12 @@ If set, disables all speculative execution information leak mitigations.
 If unset, the per-mitigation defaults will be used.
 )""")
 
+DEFINE_OPTION("kernel.x86.enable_pcid", bool, x86_enable_pcid, {true}, R"""(
+This option controls whether PCIDs are used, if there is sufficient CPU support.
+If this option is enabled and there is not sufficient CPU support, then this
+option has no effect.
+)""")
+
 DEFINE_OPTION("kernel.x86.hwp", bool, x86_hwp, {true}, R"""(
 This settings enables HWP (hardware P-states) on supported chips. This feature
 lets Intel CPUs automatically scale their own clock speed.
@@ -82,12 +88,6 @@ electrical budget. This may provide improved interactive performance at the cost
 of performance variability. Some workloads may benefit from disabling Turbo; if
 this command line flag is set to false, turbo is disabled for all CPUs in the
 system.
-)""")
-
-DEFINE_OPTION("kernel.x86.enable_pcid", bool, x86_enable_pcid, {true}, R"""(
-This option controls whether PCIDs are used, if there is sufficient CPU support.
-If this option is enabled and there is not sufficient CPU support, then this
-option has no effect.
 )""")
 
 DEFINE_OPTION("kernel.x86.wallclock", X86WallclockType, x86_wallclock,

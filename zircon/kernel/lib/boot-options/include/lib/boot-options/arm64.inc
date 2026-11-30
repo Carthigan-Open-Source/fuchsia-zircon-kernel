@@ -9,47 +9,6 @@
 //
 // These are the arm64-specific boot options.
 
-DEFINE_OPTION("kernel.arm64.disable_spec_mitigations", bool, arm64_disable_spec_mitigations,
-              {false}, R"""(
-If set, disables all speculative execution information leak mitigations.
-
-If unset, the per-mitigation defaults will be used.
-)""")
-
-DEFINE_OPTION("kernel.arm64.event-stream.enable", bool, arm64_event_stream_enabled, {true}, R"""(
-When enabled, each ARM cpu will enable an event stream generator, which per-cpu
-sets the hidden event flag at a particular rate. This has the effect of kicking
-cpus out of any WFE states they may be sitting in.
-)""")
-
-DEFINE_OPTION("kernel.arm64.event-stream.freq-hz", uint32_t, arm64_event_stream_freq_hz, {10000},
-              R"""(
-If the event stream is enabled, specifies the frequency at which it will attempt
-to run. The resolution is limited, so the driver will only be able to pick the
-nearest power of 2 from the cpu timer counter.
-)""")
-
-DEFINE_OPTION("kernel.arm64.debug.dap-rom-soc", SmallString, arm64_debug_dap_rom_soc, {""}, R"""(
-If set, tries to initialize the dap debug aperture at a hard coded address for the particular
-system on chip. Currently accepted values are amlogic-t931g, amlogic-s905d2, amlogic-s905d3g, and
-amlogic-a311d.
-)""")
-
-DEFINE_OPTION("kernel.arm64.phys.psci-reset", Arm64PhysPsciReset, arm64_phys_psci_reset,
-              {Arm64PhysPsciReset::kReboot}, R"""(
-This option determines what kind of PSCI reset operation (if any)
-the early boot kernel will use if it needs to panic and crash.
-If this is "disabled", the machine may enter an infinite loop on panic.
-)""")
-
-DEFINE_OPTION("kernel.arm64.phys.mmu", bool, arm64_phys_mmu, {true}, R"""(
-This enables use of the MMU and caches during the kernel's early boot phase.
-)""")
-
-DEFINE_OPTION("kernel.arm64.enable-asid", bool, arm64_enable_asid, {true}, R"""(
-This enables use of ASIDs. True by default if the underlying hardware supports 16-bit ASIDs.
-)""")
-
 DEFINE_OPTION("kernel.arm64.alternate-vbar", Arm64AlternateVbar, arm64_alternate_vbar,
               {Arm64AlternateVbar::kAuto}, R"""(
 This selects the alternate exception vector implementation used to work around
@@ -102,6 +61,37 @@ store-exclusive loops.  Values can be:
    Cortex-A55).  Panic if the boot CPU doesn't support FEAT_LSE.
  * `llsc` - Use load-exclusive / store-exclusive loops.
 )""")
+
+DEFINE_OPTION("kernel.arm64.debug.dap-rom-soc", SmallString, arm64_debug_dap_rom_soc, {""}, R"""(
+If set, tries to initialize the dap debug aperture at a hard coded address for the particular
+system on chip. Currently accepted values are amlogic-t931g, amlogic-s905d2, amlogic-s905d3g, and
+amlogic-a311d.
+)""")
+
+DEFINE_OPTION("kernel.arm64.disable_spec_mitigations", bool, arm64_disable_spec_mitigations,
+              {false}, R"""(
+If set, disables all speculative execution information leak mitigations.
+
+If unset, the per-mitigation defaults will be used.
+)""")
+
+DEFINE_OPTION("kernel.arm64.enable-asid", bool, arm64_enable_asid, {true}, R"""(
+This enables use of ASIDs. True by default if the underlying hardware supports 16-bit ASIDs.
+)""")
+
+DEFINE_OPTION("kernel.arm64.event-stream.enable", bool, arm64_event_stream_enabled, {true}, R"""(
+When enabled, each ARM cpu will enable an event stream generator, which per-cpu
+sets the hidden event flag at a particular rate. This has the effect of kicking
+cpus out of any WFE states they may be sitting in.
+)""")
+
+DEFINE_OPTION("kernel.arm64.event-stream.freq-hz", uint32_t, arm64_event_stream_freq_hz, {10000},
+              R"""(
+If the event stream is enabled, specifies the frequency at which it will attempt
+to run. The resolution is limited, so the driver will only be able to pick the
+nearest power of 2 from the cpu timer counter.
+)""")
+
 DEFINE_OPTION("kernel.arm64.force-pct", bool, arm64_force_pct, {false}, R"""(
 By default, the kernel will select the ARM virtual counter (VCT) to use as the
 time reference for the system.  It will only choose the physical counter (PCT)
@@ -110,6 +100,17 @@ timer hardware.  When the force-pct option is set, the kernel will _always_
 choose to use the PCT as the time reference, even if a VCT IRQ is offered in the
 ZBI.  Please note, setting force-pct on a target which has no defined PCT IRQ
 will result in a panic during early boot.
+)""")
+
+DEFINE_OPTION("kernel.arm64.phys.mmu", bool, arm64_phys_mmu, {true}, R"""(
+This enables use of the MMU and caches during the kernel's early boot phase.
+)""")
+
+DEFINE_OPTION("kernel.arm64.phys.psci-reset", Arm64PhysPsciReset, arm64_phys_psci_reset,
+              {Arm64PhysPsciReset::kReboot}, R"""(
+This option determines what kind of PSCI reset operation (if any)
+the early boot kernel will use if it needs to panic and crash.
+If this is "disabled", the machine may enter an infinite loop on panic.
 )""")
 
 DEFINE_OPTION("kernel.arm64.smccc-qcom", bool, arm64_smccc_qcom, {false}, R"""(

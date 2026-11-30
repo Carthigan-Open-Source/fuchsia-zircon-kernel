@@ -8,26 +8,18 @@
 // Any type backing a non-test option should have an option here to exercise it
 // in tests.
 
-// The basic integer and bool types are what most options use.
-DEFINE_OPTION("test.option.uint32", uint32_t, test_uint32, {123}, R"""(
-Test of a 32-bit integer boot option.  Not used by the kernel.
+DEFINE_OPTION("test.option.auto-or-uint32", AutoOr<uint32_t>, test_auto_or_uint32, {}, R"""(
+Test of an \"auto\"-or-uint32 integer boot option.  Not used by the kernel.
 )""")
 
-// This declares a member `bool test_uint64{456};`, i.e. init must use braces.
-DEFINE_OPTION("test.option.uint64", uint64_t, test_uint64, {456}, R"""(
-Test of a 64-bit integer boot option.  Not used by the kernel.
+DEFINE_OPTION("test.option.auto-or-uint64", AutoOr<uint64_t>, test_auto_or_uint64, {}, R"""(
+Test of an \"auto\"-or-uint64 integer boot option.  Not used by the kernel.
 )""")
 
 // A bool is parsed as true for mere presence, and as false only if it exactly
 // matches "0", "false", or "off".
 DEFINE_OPTION("test.option.bool", bool, test_bool, {false}, R"""(
 Test of a Boolean boot option.  Not used by the kernel.
-)""")
-
-// This is just a C string of fixed maximum size.
-DEFINE_OPTION("test.option.smallstring", SmallString, test_smallstring, {"test-default-value"},
-              R"""(
-Test of a string-valued boot option.  Not used by the kernel.
 )""")
 
 // A multiple-choice option type can be defined in boot-options.h with a
@@ -39,20 +31,28 @@ DEFINE_OPTION("test.option.enum", TestEnum, test_enum, {TestEnum::kDefault},
 Test of a multiple-choice boot option.  Not used by the kernel.
 )""")
 
+DEFINE_OPTION("test.option.redacted_hex", RedactedHex, test_redacted_hex, {}, R"""(
+Test of an option backed by RedactedHex.  Not used by the kernel.
+)""")
+
+// This is just a C string of fixed maximum size.
+DEFINE_OPTION("test.option.smallstring", SmallString, test_smallstring, {"test-default-value"},
+              R"""(
+Test of a string-valued boot option.  Not used by the kernel.
+)""")
+
 // Special cases can have hand-written explicit parsing and printing functions.
 DEFINE_OPTION("test.option.struct", TestStruct, test_struct, {}, R"""(
 Test of a special-case boot option.  Not used by the kernel.
 The value must be exactly "test" or "{}", or a warning will be printed.
 )""")
 
-DEFINE_OPTION("test.option.redacted_hex", RedactedHex, test_redacted_hex, {}, R"""(
-Test of an option backed by RedactedHex.  Not used by the kernel.
+// The basic integer and bool types are what most options use.
+DEFINE_OPTION("test.option.uint32", uint32_t, test_uint32, {123}, R"""(
+Test of a 32-bit integer boot option.  Not used by the kernel.
 )""")
 
-DEFINE_OPTION("test.option.auto-or-uint32", AutoOr<uint32_t>, test_auto_or_uint32, {}, R"""(
-Test of an \"auto\"-or-uint32 integer boot option.  Not used by the kernel.
-)""")
-
-DEFINE_OPTION("test.option.auto-or-uint64", AutoOr<uint64_t>, test_auto_or_uint64, {}, R"""(
-Test of an \"auto\"-or-uint64 integer boot option.  Not used by the kernel.
+// This declares a member `bool test_uint64{456};`, i.e. init must use braces.
+DEFINE_OPTION("test.option.uint64", uint64_t, test_uint64, {456}, R"""(
+Test of a 64-bit integer boot option.  Not used by the kernel.
 )""")
