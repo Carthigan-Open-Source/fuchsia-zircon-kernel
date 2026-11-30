@@ -5,28 +5,10 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/components.gni")
-import("//build/cpp/library_headers.gni")
 import("//build/rust/rustc_library.gni")
 
 group("id_allocator") {
-  public_deps = [ ":headers" ]
-}
-
-library_headers("headers") {
-  headers = [ "lib/id_allocator.h" ]
-  public_deps = [
-    "//zircon/system/ulib/bitmap",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-source_set("kernel-tests") {
-  testonly = true
-  sources = [ "id_allocator_tests.cc" ]
-  deps = [
-    ":headers",
-    "//zircon/kernel/lib/unittest",
-  ]
+  public_deps = [ ":id-allocator-rs" ]
 }
 
 rustc_library("id-allocator-rs") {
@@ -55,6 +37,10 @@ group("tests") {
     ":id-allocator-rs_test($host_toolchain)",
     ":id-allocator-rust-test-pkg",
   ]
+}
+
+group("kernel-tests") {
+  testonly = true
 }
 
 group("phys-tests") {

@@ -24,6 +24,9 @@ use zx_status::Status;
 /// `M` is the raw lock type of the allocator's mutex. There is no default since the kernel's
 /// `TrackedMutex` is not visible to this crate; the kernel supplies its `TrackedMutex`.
 #[guarded]
+// TODO(https://fxbug.dev/572853263): Remove `#[repr(C)]` once `arm64/hypervisor/vcpu.cc` is ported
+// to Rust (needed while `arm64/hypervisor` embeds `VpidAllocator` in `OpaqueStorage` and passes
+// `&VpidAllocator` across `extern "C"`).
 #[repr(C)]
 pub struct IdAllocator<
     T: Copy + Ord + TryFrom<usize> + TryInto<usize> + 'static,
@@ -35,8 +38,7 @@ pub struct IdAllocator<
     #[mutex]
     mutex: KMutex<M>,
 
-    /// Hint for where the next search starts.  Held as a `usize` because it is
-    /// only ever a bitmap index; the C++ holds a `T` and widens it implicitly.
+    /// Hint for where the next search starts, held as a `usize` bitmap index.
     #[guarded_by(mutex)]
     next: usize,
 
@@ -83,6 +85,7 @@ where
         }? Status)
     }
 
+    /// Resets the allocator and sets a new `max_id`, where `MIN_ID < max_id <= MAX_ID`.
     pub fn reset(&self, max_id: T) -> Result<(), Status> {
         let max_id_usize = max_id.try_into().map_err(|_| Status::OUT_OF_RANGE)?;
         if max_id_usize <= MIN_ID || max_id_usize > MAX_ID {
@@ -114,7 +117,7 @@ where
         // The bitmap returned this index as unset, so this should not fail.
         fields.bitmap.set_one(first_unset)?;
         // Unreachable: `first_unset` is below `MAX_ID` and `init()` checked that
-        // `MAX_ID - 1` fits in `T`.  The C++ uses an infallible `static_cast`.
+        // `MAX_ID - 1` fits in `T`.
         let val = T::try_from(first_unset).map_err(|_| Status::OUT_OF_RANGE)?;
 
         // Update next

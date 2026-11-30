@@ -177,9 +177,6 @@ template("kernel_switchset") {
         # <reg.h> has #include <lib/mmio-ptr/mmio-ptr.h>.
         "//zircon/system/ulib/mmio-ptr:headers.config",
 
-        # <arch/*/hypervisor.h> has #include <lib/id_allocator.h>.
-        "//zircon/kernel/lib/id_allocator:headers.config",
-
         "//zircon/kernel/lib/instrumentation:headers.config",
 
         # Everywhere has #include <lib/fit/result.h>
