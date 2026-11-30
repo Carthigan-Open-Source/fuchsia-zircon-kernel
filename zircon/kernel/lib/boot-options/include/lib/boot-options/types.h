@@ -99,14 +99,6 @@ enum class RootJobBehavior : uint8_t {
   kShutdown,
 };
 
-// Wallclock options.
-enum class WallclockType : uint8_t {
-  kAutoDetect,
-  kTsc,
-  kPit,
-  kHpet,
-};
-
 enum class ScannerLruAction : uint8_t {
   kNone,
   kEvictOnly,

@@ -448,14 +448,6 @@ void BootOptions::PrintValue(const RootJobBehavior& value, FILE* out) {
   Enum<RootJobBehavior>(EnumPrinter{value, out});
 }
 
-bool BootOptions::Parse(std::string_view value, WallclockType BootOptions::* member) {
-  return Enum<WallclockType>(EnumParser{value, &(this->*member)}).Check();
-}
-
-void BootOptions::PrintValue(const WallclockType& value, FILE* out) {
-  Enum<WallclockType>(EnumPrinter{value, out});
-}
-
 bool BootOptions::Parse(std::string_view value, ScannerLruAction BootOptions::* member) {
   return Enum<ScannerLruAction>(EnumParser{value, &(this->*member)}).Check();
 }
@@ -591,6 +583,14 @@ bool BootOptions::Parse(std::string_view value, IntelHwpPolicy BootOptions::* me
 
 void BootOptions::PrintValue(const IntelHwpPolicy& value, FILE* out) {
   Enum<IntelHwpPolicy>(EnumPrinter{value, out});
+}
+
+bool BootOptions::Parse(std::string_view value, X86WallclockType BootOptions::* member) {
+  return Enum<X86WallclockType>(EnumParser{value, &(this->*member)}).Check();
+}
+
+void BootOptions::PrintValue(const X86WallclockType& value, FILE* out) {
+  Enum<X86WallclockType>(EnumPrinter{value, out});
 }
 
 #endif  // BOOT_OPTIONS_GENERATOR || defined(__x86_64__)

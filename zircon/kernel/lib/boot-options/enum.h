@@ -79,15 +79,6 @@ inline constexpr auto Enum<RootJobBehavior> = [](auto&& Switch) {
 };
 
 template <>
-inline constexpr auto Enum<WallclockType> = [](auto&& Switch) {
-  return Switch  //
-      .Case("auto", WallclockType::kAutoDetect)
-      .Case("tsc", WallclockType::kTsc)
-      .Case("pit", WallclockType::kPit)
-      .Case("hpet", WallclockType::kHpet);
-};
-
-template <>
 inline constexpr auto Enum<ScannerLruAction> = [](auto&& Switch) {
   return Switch  //
       .Case("none", ScannerLruAction::kNone)
@@ -169,6 +160,15 @@ inline constexpr auto Enum<IntelHwpPolicy> = [](auto&& Switch) {
       .Case("balanced", IntelHwpPolicy::kBalanced)
       .Case("power-save", IntelHwpPolicy::kPowerSave)
       .Case("stable-performance", IntelHwpPolicy::kStablePerformance);
+};
+
+template <>
+inline constexpr auto Enum<X86WallclockType> = [](auto&& Switch) {
+  return Switch  //
+      .Case("auto", X86WallclockType::kAutoDetect)
+      .Case("tsc", X86WallclockType::kTsc)
+      .Case("pit", X86WallclockType::kPit)
+      .Case("hpet", X86WallclockType::kHpet);
 };
 
 #endif  // BOOT_OPTIONS_GENERATOR || defined(__x86_64__)

@@ -90,6 +90,7 @@ If this option is enabled and there is not sufficient CPU support, then this
 option has no effect.
 )""")
 
-DEFINE_OPTION("kernel.wallclock", WallclockType, x86_wallclock, {WallclockType::kAutoDetect}, R"""(
+DEFINE_OPTION("kernel.x86.wallclock", X86WallclockType, x86_wallclock,
+              {X86WallclockType::kAutoDetect}, R"""(
 This option can be used to force the selection of a particular wall clock on pc builds.
 )""")

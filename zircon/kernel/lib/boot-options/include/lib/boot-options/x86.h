@@ -13,8 +13,6 @@
 // See kernel/lib/boot-options/README.md for full details and constraints.
 // It should avoid other kernel header dependencies.
 
-// TODO(53594): Wallclock
-
 enum class IntelHwpPolicy : uint8_t {
   // Use BIOS-specified settings if available, falling back to balanced.
   kBiosSpecified,
@@ -29,6 +27,16 @@ enum class IntelHwpPolicy : uint8_t {
   kStablePerformance,
 };
 
-#define X86_OPTION_TYPES(OPTION_TYPE) OPTION_TYPE(IntelHwpPolicy);
+// Wallclock options.
+enum class X86WallclockType : uint8_t {
+  kAutoDetect,
+  kTsc,
+  kPit,
+  kHpet,
+};
+
+#define X86_OPTION_TYPES(OPTION_TYPE) \
+  OPTION_TYPE(IntelHwpPolicy);        \
+  OPTION_TYPE(X86WallclockType);
 
 #endif  // ZIRCON_KERNEL_LIB_BOOT_OPTIONS_INCLUDE_LIB_BOOT_OPTIONS_X86_H_

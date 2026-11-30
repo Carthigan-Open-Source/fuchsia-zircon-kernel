@@ -34,7 +34,7 @@ use crate::platform_rs::timer::{
     timer_set_initial_ticks, timer_set_ticks_to_time_ratio, timer_tick, zx_msec,
 };
 use affine::{Exact, Ratio, Round, Saturate, Transform};
-use boot_options::{BootOptions, WallclockType};
+use boot_options::{BootOptions, X86WallclockType};
 use core::arch::asm;
 use core::arch::x86_64::{__rdtscp, _rdtsc};
 use core::ffi::c_void;
@@ -783,9 +783,9 @@ fn pc_init_timer(_level: init::LkInitLevel) {
         }
     }
 
-    let force_wallclock = BootOptions::get().x86_wallclock != WallclockType::AutoDetect;
+    let force_wallclock = BootOptions::get().x86_wallclock != X86WallclockType::AutoDetect;
     let use_invariant_tsc = invariant_tsc
-        && (!force_wallclock || BootOptions::get().x86_wallclock == WallclockType::Tsc);
+        && (!force_wallclock || BootOptions::get().x86_wallclock == X86WallclockType::Tsc);
 
     let use_tsc_deadline = use_invariant_tsc && x86_feature_test(X86_FEATURE_TSC_DEADLINE);
     // SAFETY: Single-threaded boot initialization in `pc_init_timer`.
@@ -850,7 +850,8 @@ fn pc_init_timer(_level: init::LkInitLevel) {
             calibrate_tsc(has_pv_clock);
         }
 
-        if has_hpet && (!force_wallclock || BootOptions::get().x86_wallclock == WallclockType::Hpet)
+        if has_hpet
+            && (!force_wallclock || BootOptions::get().x86_wallclock == X86WallclockType::Hpet)
         {
             // Set up our wall clock to the HPET, and stash the initial
             // transformation from ticks to clock monotonic.
@@ -894,8 +895,8 @@ fn pc_init_timer(_level: init::LkInitLevel) {
                 WALL_CLOCK = wall_clock;
             }
         } else {
-            if force_wallclock && BootOptions::get().x86_wallclock != WallclockType::Pit {
-                panic!("Could not satisfy kernel.wallclock choice\n");
+            if force_wallclock && BootOptions::get().x86_wallclock != X86WallclockType::Pit {
+                panic!("Could not satisfy kernel.x86.wallclock choice\n");
             }
 
             // Set up our wall clock to pit, and stash the initial
