@@ -21,14 +21,19 @@ _visibility = [
 
 # Uses Rust std (linked dynamically). For binaries that may also contain Rust
 # std.
-rustc_staticlib("ffi") {
+rustc_staticlib("ffi_staticlib") {
   name = "image_format_ffi"
   edition = "2024"
   with_unit_tests = true
-  public = [ "image_format_ffi.h" ]
   sources = [ "src/lib.rs" ]
   features = [ "std" ]
   deps = [ "//zircon/system/ulib/image-format/rust/core" ]
+  visibility = [ ":*" ]
+}
+
+source_set("ffi") {
+  public = [ "image_format_ffi.h" ]
+  public_deps = [ ":ffi_staticlib" ]
   visibility = _visibility
 }
 
@@ -38,7 +43,6 @@ rustc_staticlib("ffi") {
 rustc_staticlib("ffi_no_std") {
   name = "image_format_ffi_no_std"
   edition = "2024"
-  public = [ "image_format_ffi.h" ]
   sources = [ "src/lib.rs" ]
   dynamic_libstd = false
   deps = [ "//zircon/system/ulib/image-format/rust/core" ]
@@ -134,7 +138,7 @@ hermetic_source_set("ffi_no_std_hermetic") {
 }
 
 fuchsia_unittest_package("image-format-ffi-tests") {
-  deps = [ ":ffi_test" ]
+  deps = [ ":ffi_staticlib_test" ]
 }
 
 group("tests") {
