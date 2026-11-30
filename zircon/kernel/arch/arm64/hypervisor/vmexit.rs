@@ -6,12 +6,10 @@
 
 //! ARM64 hypervisor VM exit syndrome decoding and exit handling.
 
-use core::marker::PhantomData;
-use core::mem::{MaybeUninit, align_of, offset_of, size_of};
+use core::mem::{offset_of, size_of};
 
 use affine::Round;
 use debug::{dprintf, ltracef};
-use hypervisor_bindings as bindings;
 use libarch::arm64::{
     ExceptionClass, ExceptionSyndromeRegister, HypervisorConfigurationRegister, ID_AA64DFR0_EL1,
     ID_AA64ISAR0_EL1, ID_AA64ISAR1_EL1, ID_AA64ISAR2_EL1, ID_AA64MMFR0_EL1, ID_AA64MMFR1_EL1,
@@ -30,13 +28,16 @@ use zx_types::{
     zx_packet_guest_vcpu_t, zx_packet_guest_vcpu_type_t, zx_packet_type_t, zx_port_packet_t,
 };
 
+use super::TIMER_VECTOR;
+use super::el2_state::GuestState;
+use super::vcpu::GichState;
 use crate::arch_rs::arm64::cache::invalidate_global_instruction_cache;
 use crate::arch_rs::arm64::mp::arch_curr_cpu_num;
 use crate::hypervisor::aspace::GuestPhysicalAspace;
-use crate::hypervisor::interrupt_tracker::InterruptTracker;
 use crate::hypervisor::ktrace::{VcpuExit, ktrace_vcpu_exit};
 use crate::hypervisor::trap_map::TrapMap;
 use crate::kernel::bits::{bit_set, bit_shift, bits, bits_shift};
+use crate::kernel::stats::guest_stats_inc;
 use crate::kernel::thread::{ZX_ERR_INTERNAL_INTR_KILLED, ZX_ERR_INTERNAL_INTR_RETRY};
 use crate::platform_rs::timer::{
     InstantMono, InstantMonoTicks, timer_current_mono_ticks, timer_get_mono_ticks_offset,
@@ -48,300 +49,6 @@ use crate::psci::{
 };
 
 const LOCAL_TRACE: u32 = 0;
-
-/// Number of 128-bit SIMD&FP registers in [`FpState`] (`FS_NUM_REGS` in `el2_state.h`).
-const FS_NUM_REGS: usize = 32;
-static_assert!(FS_NUM_REGS == bindings::FS_NUM_REGS as usize);
-
-/// Number of saved general-purpose registers `x0..x30` in [`GuestState`] (`GS_NUM_REGS`).
-const GS_NUM_REGS: usize = 31;
-static_assert!(GS_NUM_REGS == bindings::GS_NUM_REGS as usize);
-
-/// Number of GICH interrupt vectors tracked (`kNumInterrupts` in `<arch/hypervisor.h>`).
-const NUM_INTERRUPTS: usize = bindings::kNumInterrupts as usize;
-const TIMER_VECTOR: u32 = bindings::kTimerVector;
-static_assert!((TIMER_VECTOR as usize) < NUM_INTERRUPTS);
-
-/// 128-bit SIMD&FP register (`__uint128_t` in `FpState`), represented as an aligned `[u64; 2]`
-/// pair so [`GuestState`] is FFI-safe in `extern "C"` signatures.
-#[repr(C, align(16))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FpReg(pub [u64; 2]);
-
-static_assert!(size_of::<FpReg>() == 16);
-static_assert!(align_of::<FpReg>() == 16);
-
-/// 8-byte-aligned 32-bit register slot (`algn32_t` in `el2_state.h`), accessed via 64-bit
-/// loads/stores in `el2.S`.
-///
-/// `_pad` is `MaybeUninit<u32>` so C++ callers (whose `algn32_t` has 4 bytes of implicit padding)
-/// need not initialize the upper 32 bits, and `PartialEq`/`Eq`/`Debug` ignore upper bits (such as
-/// ARMv8.7+ `ESR_EL2.ISS2` written by `el2.S`'s 64-bit `str`). Rust constructors zero `_pad` so
-/// writes do not leave uninitialized data in hardware RES0 bits `[63:32]`.
-#[repr(C, align(8))]
-#[derive(Clone, Copy)]
-pub struct Algn32 {
-    pub value: u32,
-    _pad: MaybeUninit<u32>,
-}
-
-impl Algn32 {
-    /// Creates an 8-byte-aligned 32-bit register slot with explicit zeroed upper padding.
-    #[cfg(ktest)]
-    #[inline]
-    const fn new(value: u32) -> Self {
-        Self { value, _pad: MaybeUninit::new(0) }
-    }
-}
-
-impl Default for Algn32 {
-    #[inline]
-    fn default() -> Self {
-        Self { value: 0, _pad: MaybeUninit::new(0) }
-    }
-}
-
-impl PartialEq for Algn32 {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.value == other.value
-    }
-}
-
-impl Eq for Algn32 {}
-
-impl core::fmt::Debug for Algn32 {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Algn32").field("value", &self.value).finish()
-    }
-}
-
-static_assert!(size_of::<Algn32>() == 8);
-static_assert!(align_of::<Algn32>() == 8);
-static_assert!(offset_of!(Algn32, value) == 0);
-
-/// Saved SIMD&FP register state (`struct FpState` in `el2_state.h`).
-#[repr(C)]
-#[derive(Debug)]
-pub struct FpState {
-    pub q: [FpReg; FS_NUM_REGS],
-    pub fpsr: Algn32,
-    pub fpcr: Algn32,
-}
-
-static_assert!(size_of::<FpState>() == size_of::<bindings::FpState>());
-static_assert!(align_of::<FpState>() == align_of::<bindings::FpState>());
-static_assert!(offset_of!(FpState, q) == offset_of!(bindings::FpState, q));
-static_assert!(offset_of!(FpState, fpsr) == offset_of!(bindings::FpState, fpsr));
-// Note: `bindgen` lowers `typedef uint32_t __ALIGNED(8) algn32_t` to `type algn32_t = u32`,
-// omitting the 4-byte alignment padding between `fpsr` and `fpcr` in `bindings::FpState`;
-// `el2_state.h` statically asserts `offsetof(FpState, fpcr) == FS_FPCR` (`520`).
-static_assert!(offset_of!(FpState, q) == bindings::FS_Q0 as usize);
-static_assert!(offset_of!(FpState, fpsr) == bindings::FS_FPSR as usize);
-static_assert!(offset_of!(FpState, fpcr) == bindings::FS_FPCR as usize);
-
-/// Saved guest EL0/EL1/EL2 system registers (`struct SystemState` in `el2_state.h`).
-#[repr(C)]
-#[derive(Debug)]
-pub struct SystemState {
-    pub sp_el0: u64,
-    pub tpidr_el0: u64,
-    pub tpidrro_el0: u64,
-
-    pub cntkctl_el1: u64,
-    pub contextidr_el1: u64,
-    pub cpacr_el1: u64,
-    pub csselr_el1: u64,
-    pub elr_el1: u64,
-    pub esr_el1: u64,
-    pub far_el1: u64,
-    pub afsr0_el1: u64,
-    pub afsr1_el1: u64,
-    pub mair_el1: u64,
-    pub mdscr_el1: u64,
-    pub par_el1: u64,
-    pub sctlr_el1: u64,
-    pub sp_el1: u64,
-    pub spsr_el1: u64,
-    pub tcr_el1: u64,
-    pub tpidr_el1: u64,
-    pub ttbr0_el1: u64,
-    pub ttbr1_el1: u64,
-    pub vbar_el1: u64,
-    pub amair_el1: u64,
-
-    pub elr_el2: u64,
-    pub spsr_el2: u64,
-}
-
-static_assert!(size_of::<SystemState>() == size_of::<bindings::SystemState>());
-static_assert!(align_of::<SystemState>() == align_of::<bindings::SystemState>());
-static_assert!(offset_of!(SystemState, sp_el0) == offset_of!(bindings::SystemState, sp_el0));
-static_assert!(offset_of!(SystemState, tpidr_el0) == offset_of!(bindings::SystemState, tpidr_el0));
-static_assert!(
-    offset_of!(SystemState, tpidrro_el0) == offset_of!(bindings::SystemState, tpidrro_el0)
-);
-static_assert!(
-    offset_of!(SystemState, cntkctl_el1) == offset_of!(bindings::SystemState, cntkctl_el1)
-);
-static_assert!(
-    offset_of!(SystemState, contextidr_el1) == offset_of!(bindings::SystemState, contextidr_el1)
-);
-static_assert!(offset_of!(SystemState, cpacr_el1) == offset_of!(bindings::SystemState, cpacr_el1));
-static_assert!(
-    offset_of!(SystemState, csselr_el1) == offset_of!(bindings::SystemState, csselr_el1)
-);
-static_assert!(offset_of!(SystemState, elr_el1) == offset_of!(bindings::SystemState, elr_el1));
-static_assert!(offset_of!(SystemState, esr_el1) == offset_of!(bindings::SystemState, esr_el1));
-static_assert!(offset_of!(SystemState, far_el1) == offset_of!(bindings::SystemState, far_el1));
-static_assert!(offset_of!(SystemState, afsr0_el1) == offset_of!(bindings::SystemState, afsr0_el1));
-static_assert!(offset_of!(SystemState, afsr1_el1) == offset_of!(bindings::SystemState, afsr1_el1));
-static_assert!(offset_of!(SystemState, mair_el1) == offset_of!(bindings::SystemState, mair_el1));
-static_assert!(offset_of!(SystemState, mdscr_el1) == offset_of!(bindings::SystemState, mdscr_el1));
-static_assert!(offset_of!(SystemState, par_el1) == offset_of!(bindings::SystemState, par_el1));
-static_assert!(offset_of!(SystemState, sctlr_el1) == offset_of!(bindings::SystemState, sctlr_el1));
-static_assert!(offset_of!(SystemState, sp_el1) == offset_of!(bindings::SystemState, sp_el1));
-static_assert!(offset_of!(SystemState, spsr_el1) == offset_of!(bindings::SystemState, spsr_el1));
-static_assert!(offset_of!(SystemState, tcr_el1) == offset_of!(bindings::SystemState, tcr_el1));
-static_assert!(offset_of!(SystemState, tpidr_el1) == offset_of!(bindings::SystemState, tpidr_el1));
-static_assert!(offset_of!(SystemState, ttbr0_el1) == offset_of!(bindings::SystemState, ttbr0_el1));
-static_assert!(offset_of!(SystemState, ttbr1_el1) == offset_of!(bindings::SystemState, ttbr1_el1));
-static_assert!(offset_of!(SystemState, vbar_el1) == offset_of!(bindings::SystemState, vbar_el1));
-static_assert!(offset_of!(SystemState, amair_el1) == offset_of!(bindings::SystemState, amair_el1));
-static_assert!(offset_of!(SystemState, elr_el2) == offset_of!(bindings::SystemState, elr_el2));
-static_assert!(offset_of!(SystemState, spsr_el2) == offset_of!(bindings::SystemState, spsr_el2));
-
-/// Saved guest execution and VM-exit state (`struct GuestState` in `el2_state.h`).
-#[repr(C)]
-#[derive(Debug)]
-pub struct GuestState {
-    pub x: [u64; GS_NUM_REGS],
-    pub fp_state: FpState,
-    pub system_state: SystemState,
-
-    // Exit state.
-    pub cntv_ctl_el0: Algn32,
-    pub cntv_cval_el0: u64,
-    pub esr_el2: Algn32,
-    pub far_el2: u64,
-    pub hpfar_el2: u64,
-    pub vmpidr_el2: u64,
-}
-
-static_assert!(size_of::<GuestState>() == size_of::<bindings::GuestState>());
-static_assert!(align_of::<GuestState>() == align_of::<bindings::GuestState>());
-static_assert!(offset_of!(GuestState, x) == offset_of!(bindings::GuestState, x));
-static_assert!(offset_of!(GuestState, fp_state) == offset_of!(bindings::GuestState, fp_state));
-static_assert!(
-    offset_of!(GuestState, system_state) == offset_of!(bindings::GuestState, system_state)
-);
-static_assert!(
-    offset_of!(GuestState, cntv_ctl_el0) == offset_of!(bindings::GuestState, cntv_ctl_el0)
-);
-static_assert!(
-    offset_of!(GuestState, cntv_cval_el0) == offset_of!(bindings::GuestState, cntv_cval_el0)
-);
-static_assert!(offset_of!(GuestState, esr_el2) == offset_of!(bindings::GuestState, esr_el2));
-static_assert!(offset_of!(GuestState, far_el2) == offset_of!(bindings::GuestState, far_el2));
-static_assert!(offset_of!(GuestState, hpfar_el2) == offset_of!(bindings::GuestState, hpfar_el2));
-static_assert!(offset_of!(GuestState, vmpidr_el2) == offset_of!(bindings::GuestState, vmpidr_el2));
-
-impl GuestState {
-    /// Returns the guest's exception level (`SPSR_EL2.M[3:2]`).
-    ///
-    /// We only expect guests to be running in EL0 or EL1, though the status bits support up to
-    /// EL2.
-    #[inline]
-    fn el(&self) -> u32 {
-        bits_shift(self.system_state.spsr_el2, 3, 2) as u32
-    }
-}
-
-// TODO(https://fxbug.dev/572853263): Remove this FFI declaration and shim once `GichState` and
-// `vcpu.cc` are ported to Rust.
-unsafe extern "C" {
-    /// Returns whether any GICH list register bit is set in `gich_state->lr_tracker_`.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that `gich_state` is non-null, 8-byte aligned, and points to a live,
-    /// initialized, pinned C++ `GichState` whose `lr_tracker_` bitmap is not concurrently mutated
-    /// for the duration of this call.
-    fn cpp_gich_state_is_using_list_register(gich_state: *const bindings::GichState) -> bool;
-}
-
-const LR_TRACKER_SIZE: usize =
-    size_of::<bindings::GichState>() - offset_of!(bindings::GichState, lr_tracker_);
-
-#[repr(C, align(8))]
-struct LrTrackerStorage([u8; LR_TRACKER_SIZE]);
-
-/// Stores the state of the GICH across VM exits (`class GichState` in `<arch/hypervisor.h>`).
-///
-/// Exposes `interrupt_tracker` directly as [`InterruptTracker`] (`!Unpin`) while keeping
-/// `lr_tracker` opaque (`zr::Opaque`, `!Sync + !Freeze`) and marking `GichState` `!Send` via
-/// `_not_send: PhantomData<*mut ()>` while `vcpu.cc` remains in C++; `Vcpu::Kick` and
-/// `Vcpu::Interrupt` may concurrently mutate `GichState::interrupt_tracker_` across threads while
-/// `Vcpu::Enter` blocks in [`Self::wait`].
-///
-/// # Invariants
-///
-/// Every `&GichState` must point to a non-null, live, initialized, 8-byte-aligned, pinned C++
-/// `GichState` instance covering `size_of::<GichState>()` bytes, with no concurrent
-/// `&mut GichState`, move, or destruction for the duration of the borrow.
-// TODO(https://fxbug.dev/572853263): Remove the opaque `lr_tracker` field and C++ FFI shim once
-// `GichState` and `vcpu.cc` are ported to Rust.
-#[repr(C)]
-pub struct GichState {
-    /// Tracks pending interrupts.
-    interrupt_tracker: InterruptTracker<NUM_INTERRUPTS>,
-    /// Tracks interrupts in list registers.
-    // Safety invariant: `lr_tracker` is owned and mutated only by C++ `GichState` methods in
-    // `<arch/hypervisor.h>` / `vcpu.cc` while `vcpu.cc` remains in C++.
-    lr_tracker: zr::Opaque<LrTrackerStorage>,
-    _not_send: PhantomData<*mut ()>,
-}
-
-static_assert!(size_of::<GichState>() == size_of::<bindings::GichState>());
-static_assert!(align_of::<GichState>() == align_of::<bindings::GichState>());
-static_assert!(align_of::<GichState>() >= 8);
-static_assert!(
-    offset_of!(GichState, interrupt_tracker) == offset_of!(bindings::GichState, interrupt_tracker_)
-);
-static_assert!(
-    offset_of!(bindings::GichState, lr_tracker_) == size_of::<InterruptTracker<NUM_INTERRUPTS>>()
-);
-static_assert!(offset_of!(GichState, lr_tracker) == offset_of!(bindings::GichState, lr_tracker_));
-
-impl GichState {
-    /// Returns `true` if any interrupt is currently tracked as active/pending in a GICH list
-    /// register.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that `self`'s `lr_tracker_` bitmap is not concurrently mutated for
-    /// the duration of this call.
-    #[inline]
-    unsafe fn is_using_list_register(&self) -> bool {
-        // SAFETY: By `GichState`'s type invariant, `core::ptr::from_ref(self).cast()` points to a
-        // non-null, live, initialized, 8-byte-aligned, pinned C++ `GichState` covering the full
-        // C++ object, and the caller guarantees `lr_tracker_` is not concurrently mutated for the
-        // duration of this call.
-        unsafe { cpp_gich_state_is_using_list_register(core::ptr::from_ref(self).cast()) }
-    }
-
-    /// Blocks until an interrupt is signaled on this VCPU or `deadline` expires.
-    #[inline]
-    fn wait(&self, deadline: InstantMono) -> Result<(), Status> {
-        self.interrupt_tracker.wait(deadline, None)
-    }
-
-    /// Marks compile-time validated interrupt `VECTOR` as pending in the VCPU's interrupt tracker.
-    #[inline]
-    fn track_const<const VECTOR: u32>(&self) {
-        self.interrupt_tracker.track_const::<VECTOR>();
-    }
-}
 
 const PSCI_MAJOR_VERSION: u32 = 0;
 const PSCI_MINOR_VERSION: u32 = 2;
@@ -583,23 +290,8 @@ impl TimerControl {
     const ISTATUS: u32 = 1 << 2;
 }
 
-/// Increments the named per-CPU `gstats.arch` counter.
-///
-/// `Ordering::Relaxed` is sufficient for independent per-CPU telemetry counters that do not
-/// synchronize access to any other memory; preemption need not be disabled (a rare migration only
-/// credits the new CPU's counter without losing increments).
-macro_rules! guest_stats_inc {
-    ($field:ident) => {
-        $crate::kernel::percpu::PerCpu::get_current()
-            .gstats
-            .arch
-            .$field
-            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    };
-}
-
-// Prove `zx_port_packet_t` has no implicit padding bytes so `MaybeUninit::write` initializes all
-// 48 bytes without leaking uninitialized stack or prior-packet bytes.
+// Prove `zx_port_packet_t` has no implicit padding bytes so full struct assignment overwrites all
+// 48 bytes without leaking prior-packet bytes.
 static_assert!(size_of::<zx_port_packet_t>() == 48);
 static_assert!(
     size_of::<zx_port_packet_t>()
@@ -704,12 +396,12 @@ static_assert!(offset_of!(PacketGuestMem, data) == offset_of!(zx_packet_guest_me
 /// Populates `packet` as a zero-padded `ZX_PKT_GUEST_VCPU_STARTUP` packet.
 #[inline]
 fn write_guest_vcpu_startup_packet(
-    packet: &mut MaybeUninit<zx_port_packet_t>,
+    packet: &mut zx_port_packet_t,
     target: u64,
     entry: zx_gpaddr_t,
     context: u64,
 ) {
-    packet.write(zx_port_packet_t {
+    *packet = zx_port_packet_t {
         key: 0,
         packet_type: zx_packet_type_t::ZX_PKT_TYPE_GUEST_VCPU,
         status: 0,
@@ -720,17 +412,13 @@ fn write_guest_vcpu_startup_packet(
             entry,
             context,
         }),
-    });
+    };
 }
 
 /// Populates `packet` as a zero-padded `ZX_PKT_GUEST_VCPU_INTERRUPT` packet.
 #[inline]
-fn write_guest_vcpu_interrupt_packet(
-    packet: &mut MaybeUninit<zx_port_packet_t>,
-    mask: u64,
-    vector: u8,
-) {
-    packet.write(zx_port_packet_t {
+fn write_guest_vcpu_interrupt_packet(packet: &mut zx_port_packet_t, mask: u64, vector: u8) {
+    *packet = zx_port_packet_t {
         key: 0,
         packet_type: zx_packet_type_t::ZX_PKT_TYPE_GUEST_VCPU,
         status: 0,
@@ -741,35 +429,31 @@ fn write_guest_vcpu_interrupt_packet(
             vector,
             _pad1: [0; 15],
         }),
-    });
+    };
 }
 
 /// Populates `packet` as a zero-padded `ZX_PKT_TYPE_GUEST_BELL` packet so repeated exits within a
-/// single `Vcpu::Enter` loop never leak stale bytes from a previous packet into userspace.
+/// single `Vcpu::enter` loop never leak stale bytes from a previous packet into userspace.
 #[inline]
-fn write_guest_bell_packet(
-    packet: &mut MaybeUninit<zx_port_packet_t>,
-    key: u64,
-    addr: zx_gpaddr_t,
-) -> &mut zx_port_packet_t {
-    packet.write(zx_port_packet_t {
+fn write_guest_bell_packet(packet: &mut zx_port_packet_t, key: u64, addr: zx_gpaddr_t) {
+    *packet = zx_port_packet_t {
         key,
         packet_type: zx_packet_type_t::ZX_PKT_TYPE_GUEST_BELL,
         status: 0,
         union: zerocopy::transmute!(PacketGuestBell { addr, _pad0: [0; 3] }),
-    })
+    };
 }
 
 /// Populates `packet` as a zero-padded `ZX_PKT_TYPE_GUEST_MEM` packet.
 #[inline]
 fn write_guest_mem_packet(
-    packet: &mut MaybeUninit<zx_port_packet_t>,
+    packet: &mut zx_port_packet_t,
     key: u64,
     addr: zx_gpaddr_t,
     data_abort: DataAbort,
     data: u64,
 ) {
-    packet.write(zx_port_packet_t {
+    *packet = zx_port_packet_t {
         key,
         packet_type: zx_packet_type_t::ZX_PKT_TYPE_GUEST_MEM,
         status: 0,
@@ -783,7 +467,7 @@ fn write_guest_mem_packet(
             data,
             _pad1: 0,
         }),
-    });
+    };
 }
 
 /// Note: This function assumes that the timer being used by the host is the
@@ -805,20 +489,23 @@ fn next_pc(guest_state: &mut GuestState) {
 
 #[inline]
 fn timer_enabled(guest_state: &GuestState) -> bool {
-    let enabled = (guest_state.cntv_ctl_el0.value & TimerControl::ENABLE) != 0;
-    let masked = (guest_state.cntv_ctl_el0.value & TimerControl::IMASK) != 0;
+    let enabled = (guest_state.cntv_ctl_el0.0 & TimerControl::ENABLE) != 0;
+    let masked = (guest_state.cntv_ctl_el0.0 & TimerControl::IMASK) != 0;
     enabled && !masked
 }
 
 /// # Safety
 ///
 /// The caller must ensure that:
+///
 /// - `gich_state` remains live and pinned with no concurrent `&mut GichState`, move, or destruction
-///   for the entire duration of this call (including while blocked), and its list-register bitmap
-///   (`lr_tracker_`) is not concurrently mutated.
-/// - The calling thread is a running thread where blocking is permitted (`!arch_ints_disabled()`,
-///   `!arch_blocking_disallowed()`, preemption enabled), with no spinlocks held and no active
-///   `ChainLockTransaction`.
+///   for the entire duration of this call (including while blocked), and its list-register tracking
+///   is not concurrently mutated and is ordered by a `happens-before` edge after any prior
+///   `GichState::track_all_list_registers` call.
+/// - The calling thread is a running thread where blocking is permitted (`!ints_disabled()`,
+///   `!blocking_disallowed()`, preemption enabled with `preempt_disable_count() == 0 &&
+///   eager_resched_disable_count() == 0`, which intentionally permits a timeslice extension), with
+///   no spinlocks held and no active `ChainLockTransaction`.
 unsafe fn handle_wfi_wfe_instruction(
     iss: u32,
     guest_state: &mut GuestState,
@@ -833,8 +520,9 @@ unsafe fn handle_wfi_wfe_instruction(
     ktrace_vcpu_exit(VcpuExit::WfiInstruction, guest_state.system_state.elr_el2);
 
     // If a list register is in use, then we have an active interrupt.
-    // SAFETY: The caller guarantees `gich_state.lr_tracker_` is not concurrently mutated, and no
-    // intervening operation between function entry and this call mutates `lr_tracker_`.
+    // SAFETY: The caller guarantees non-concurrent access ordered by a `happens-before` edge
+    // after any prior `GichState::track_all_list_registers` call, and no intervening operation
+    // between function entry and this call mutates list-register tracking.
     if unsafe { gich_state.is_using_list_register() } {
         return Ok(());
     }
@@ -883,14 +571,10 @@ fn log_unhandled_data_abort(guest_paddr: zx_gpaddr_t) {
     dprintf!(CRITICAL, "hypervisor: Unhandled guest data abort {:#x}\n", guest_paddr);
 }
 
-/// # Safety-usable invariant
-///
-/// When this returns `Err(Status::NEXT)`, `packet` has been fully initialized (with all struct
-/// and union padding bytes zeroed) via `MaybeUninit::write`.
 fn handle_smc_instruction(
     iss: u32,
     guest_state: &mut GuestState,
-    packet: &mut MaybeUninit<zx_port_packet_t>,
+    packet: &mut zx_port_packet_t,
 ) -> Result<(), Status> {
     let smc_instruction = SmcInstruction::new(iss);
     if smc_instruction.imm != SMC_PSCI {
@@ -933,17 +617,13 @@ fn handle_smc_instruction(
     }
 }
 
-/// # Safety-usable invariant
-///
-/// When this returns `Err(Status::NEXT)`, `packet` has been fully initialized (with all struct
-/// and union padding bytes zeroed) via `MaybeUninit::write`.
 #[inline]
 fn handle_system_instruction(
     iss: u32,
     hcr: &mut u64,
     guest_state: &mut GuestState,
     gpa: &GuestPhysicalAspace,
-    packet: &mut MaybeUninit<zx_port_packet_t>,
+    packet: &mut zx_port_packet_t,
 ) -> Result<(), Status> {
     let system_instruction = SystemInstruction::new(iss);
     let reg = guest_state.x.get(usize::from(system_instruction.xt)).copied().unwrap_or(0);
@@ -1199,19 +879,13 @@ fn handle_instruction_abort(
     result
 }
 
-/// # Safety-usable invariant
-///
-/// When `traps` already contains a trap matching `guest_state.hpfar_el2` on entry (since
-/// `TrapMap` never removes traps until drop) and this returns `Ok(())` or `Err(Status::NEXT)`,
-/// `packet` has been fully initialized (with all struct and union padding bytes zeroed) via
-/// `MaybeUninit::write`.
 #[inline]
 fn handle_data_abort(
     iss: u32,
     guest_state: &mut GuestState,
     gpa: &GuestPhysicalAspace,
     traps: &TrapMap,
-    packet: &mut MaybeUninit<zx_port_packet_t>,
+    packet: &mut zx_port_packet_t,
 ) -> Result<(), Status> {
     if !hpfar_iss_valid(iss) {
         core::hint::cold_path();
@@ -1245,12 +919,12 @@ fn handle_data_abort(
                 core::hint::cold_path();
                 return Err(Status::NOT_SUPPORTED);
             }
-            let bell_packet = write_guest_bell_packet(packet, trap.key(), guest_paddr);
+            write_guest_bell_packet(packet, trap.key(), guest_paddr);
             if !trap.has_port() {
                 core::hint::cold_path();
                 return Err(Status::BAD_STATE);
             }
-            trap.queue(bell_packet, None)
+            trap.queue(packet, None)
         }
         ZX_GUEST_TRAP_MEM => {
             if !data_abort.valid {
@@ -1323,6 +997,7 @@ fn handle_serror_interrupt(guest_state: &GuestState, iss: u32) {
     );
 }
 
+#[cold]
 #[inline(never)]
 fn track_timer_interrupt(gich_state: &GichState) {
     gich_state.track_const::<TIMER_VECTOR>();
@@ -1364,67 +1039,69 @@ fn log_vmexit_error(esr: ExceptionSyndromeRegister, guest_state: &GuestState, er
 /// # Safety
 ///
 /// The caller must ensure that:
-/// - `gich_state` remains live and pinned with no concurrent `&mut GichState`, move, or destruction
-///   for the entire duration of this call (including while blocked), and its list-register bitmap
-///   (`lr_tracker_`) is not concurrently mutated.
-/// - The calling thread is a running thread where blocking is permitted (`!arch_ints_disabled()`,
-///   `!arch_blocking_disallowed()`, preemption enabled), with no spinlocks held and no active
-///   `ChainLockTransaction`.
 ///
-/// Postconditions on `packet`:
-/// - When returning `Err(Status::NEXT)` (from `PSCI64_CPU_ON`, `ICC_SGI1R_EL1`, or
-///   `ZX_GUEST_TRAP_MEM`), `packet` is fully initialized with all struct and union padding bytes
-///   zeroed.
-/// - On `ZX_GUEST_TRAP_BELL` traps, `packet` is also fully initialized (with all padding bytes
-///   zeroed) before queuing to the port (including if `!trap.has_port()` returns
-///   `Err(Status::BAD_STATE)`).
-/// - On all other return paths, `packet` may remain uninitialized.
+/// - `gich_state` remains live and pinned with no concurrent `&mut GichState`, move, or destruction
+///   for the entire duration of this call (including while blocked), and its list-register tracking
+///   is not concurrently mutated and is ordered by a `happens-before` edge after any prior
+///   `GichState::track_all_list_registers` call.
+/// - The calling thread is a running thread where blocking is permitted (`!ints_disabled()`,
+///   `!blocking_disallowed()`, preemption enabled with `preempt_disable_count() == 0 &&
+///   eager_resched_disable_count() == 0`, which intentionally permits a timeslice extension), with
+///   no spinlocks held and no active `ChainLockTransaction`.
+///
+/// As safety postconditions for subsequent `arm64_el2_enter` iterations, this function preserves
+/// `HCR_EL2.{E2H,TGE,RW,VM}` in `*hcr` (toggling only `TVM` and `DC`) and leaves
+/// `guest_state.system_state.spsr_el2` untouched.
+#[inline(never)]
 pub unsafe fn vmexit_handler(
     hcr: &mut u64,
     guest_state: &mut GuestState,
     gich_state: &GichState,
     gpa: &GuestPhysicalAspace,
     traps: &TrapMap,
-    packet: &mut MaybeUninit<zx_port_packet_t>,
+    packet: &mut zx_port_packet_t,
 ) -> Result<(), Status> {
     ltracef!("guest esr_el1: {:#x}\n", guest_state.system_state.esr_el1);
-    ltracef!("guest esr_el2: {:#x}\n", guest_state.esr_el2.value);
+    ltracef!("guest esr_el2: {:#x}\n", guest_state.esr_el2.0);
     ltracef!("guest elr_el2: {:#x}\n", guest_state.system_state.elr_el2);
     ltracef!("guest spsr_el2: {:#x}\n", guest_state.system_state.spsr_el2);
 
-    let esr = ExceptionSyndromeRegister::from(u64::from(guest_state.esr_el2.value));
+    let esr = ExceptionSyndromeRegister::from(u64::from(guest_state.esr_el2.0));
     let iss = esr.iss();
     let result = match esr.try_ec() {
         Ok(ExceptionClass::Wf) => {
             ltracef!("handling wfi/wfe instruction, iss {:#x}\n", iss);
-            guest_stats_inc!(wfi_wfe_instructions);
+            guest_stats_inc!(arch.wfi_wfe_instructions);
             // SAFETY: The caller guarantees `gich_state` remains live and pinned across blocking,
-            // `gich_state.lr_tracker_` is not concurrently mutated, and the calling thread is a
-            // running thread where blocking is permitted with no spinlocks held and no active
+            // list-register tracking is accessed non-concurrently with a `happens-before` edge
+            // after any prior `GichState::track_all_list_registers` call, and the calling thread
+            // is a running thread where blocking is permitted (`!ints_disabled()`,
+            // `!blocking_disallowed()`, preemption enabled with `preempt_disable_count() == 0 &&
+            // eager_resched_disable_count() == 0`) with no spinlocks held and no active
             // `ChainLockTransaction`.
             unsafe { handle_wfi_wfe_instruction(iss, guest_state, gich_state) }
         }
         Ok(ExceptionClass::Smc64) => {
             ltracef!("handling smc instruction, iss {:#x} func {:#x}\n", iss, guest_state.x[0]);
-            guest_stats_inc!(smc_instructions);
+            guest_stats_inc!(arch.smc_instructions);
             ktrace_vcpu_exit(VcpuExit::SmcInstruction, guest_state.system_state.elr_el2);
             handle_smc_instruction(iss, guest_state, packet)
         }
         Ok(ExceptionClass::Msr) => {
             ltracef!("handling system instruction\n");
-            guest_stats_inc!(system_instructions);
+            guest_stats_inc!(arch.system_instructions);
             ktrace_vcpu_exit(VcpuExit::SystemInstruction, guest_state.system_state.elr_el2);
             handle_system_instruction(iss, hcr, guest_state, gpa, packet)
         }
         Ok(ExceptionClass::InstructionAbortLowerEl) => {
             ltracef!("handling instruction abort at {:#x}\n", guest_state.hpfar_el2);
-            guest_stats_inc!(instruction_aborts);
+            guest_stats_inc!(arch.instruction_aborts);
             ktrace_vcpu_exit(VcpuExit::InstructionAbort, guest_state.system_state.elr_el2);
             handle_instruction_abort(iss, guest_state, gpa)
         }
         Ok(ExceptionClass::DataAbortLowerEl) => {
             ltracef!("handling data abort at {:#x}\n", guest_state.hpfar_el2);
-            guest_stats_inc!(data_aborts);
+            guest_stats_inc!(arch.data_aborts);
             ktrace_vcpu_exit(VcpuExit::DataAbort, guest_state.system_state.elr_el2);
             handle_data_abort(iss, guest_state, gpa, traps, packet)
         }
@@ -1468,6 +1145,7 @@ pub unsafe fn vmexit_handler(
 #[cfg(ktest)]
 #[unittest::suite(name = "arm64_vmexit")]
 mod tests {
+    use super::super::el2_state::Algn32;
     use crate::hypervisor::hypervisor_unittest::{
         MMU_FLAGS, create_mapping, create_vmo, hypervisor_supported,
     };
@@ -1533,16 +1211,16 @@ mod tests {
         ])
     }
 
-    fn fill_packet_ff(packet: &mut MaybeUninit<zx_port_packet_t>) {
-        // Write `0xff` across the entire buffer so tests can verify packet writers overwrite all
-        // fields and padding bytes (`zx_port_packet_t` is `#[repr(C)]` with no padding).
-        //
-        // SAFETY: `packet: &mut MaybeUninit<zx_port_packet_t>` yields a non-null, 1-byte-aligned
-        // `u8` pointer valid for exclusive writes of `size_of::<zx_port_packet_t>()` bytes within
-        // a single live allocation, and `MaybeUninit<zx_port_packet_t>` permits any byte pattern.
-        unsafe {
-            packet.as_mut_ptr().cast::<u8>().write_bytes(0xff, size_of::<zx_port_packet_t>());
-        }
+    fn fill_packet_ff(packet: &mut zx_port_packet_t) {
+        // Write `0xff` across all payload/scalar fields so tests can verify packet writers
+        // overwrite every field and padding byte (`zx_port_packet_t` is `#[repr(C)]` with no
+        // padding).
+        *packet = zx_port_packet_t {
+            key: u64::MAX,
+            packet_type: zx_packet_type_t::ZX_PKT_TYPE_USER,
+            status: -1,
+            union: [0xff; 32],
+        };
     }
 
     /// Verifies `ExceptionSyndromeRegister` and `exception_class_name` for known and unknown ECs.
@@ -1726,9 +1404,9 @@ mod tests {
         expect_eq!(guest_state.system_state.elr_el2, 0);
 
         expect_false!(timer_enabled(&guest_state));
-        guest_state.cntv_ctl_el0 = Algn32::new(TimerControl::ENABLE);
+        guest_state.cntv_ctl_el0 = Algn32(TimerControl::ENABLE);
         expect_true!(timer_enabled(&guest_state));
-        guest_state.cntv_ctl_el0 = Algn32::new(TimerControl::ENABLE | TimerControl::IMASK);
+        guest_state.cntv_ctl_el0 = Algn32(TimerControl::ENABLE | TimerControl::IMASK);
         expect_false!(timer_enabled(&guest_state));
 
         // Wrap-around on guest-controlled `cntv_cval_el0` must not panic.
@@ -1751,7 +1429,7 @@ mod tests {
     #[test]
     fn smc_psci_dispatch() {
         let mut guest_state = boxed_guest_state!();
-        let mut packet = MaybeUninit::<zx_port_packet_t>::uninit();
+        let mut packet = zx_port_packet_t::default();
 
         // PSCI_VERSION -> 0.2, PC + 4.
         guest_state.system_state.elr_el2 = 0x1000;
@@ -1770,21 +1448,17 @@ mod tests {
         assert_err!(handle_smc_instruction(0, &mut guest_state, &mut packet), Status::NEXT);
         expect_eq!(guest_state.x[0], PSCI_SUCCESS as u64);
         expect_eq!(guest_state.system_state.elr_el2, 0x1008);
-        // SAFETY: `handle_smc_instruction` returned `Err(Status::NEXT)`, so its `# Safety-usable
-        // invariant` guarantees `packet` is fully initialized, and no other reference to `packet`
-        // exists, satisfying `MaybeUninit::assume_init_ref`'s contract.
-        let pkt = unsafe { packet.assume_init_ref() };
-        expect_eq!(pkt.key, 0);
-        expect_eq!(pkt.status, 0);
-        expect_eq!(pkt.packet_type, zx_packet_type_t::ZX_PKT_TYPE_GUEST_VCPU);
+        expect_eq!(packet.key, 0);
+        expect_eq!(packet.status, 0);
+        expect_eq!(packet.packet_type, zx_packet_type_t::ZX_PKT_TYPE_GUEST_VCPU);
         expect_eq!(
-            read_u32(&pkt.union, 0),
+            read_u32(&packet.union, 0),
             zx_packet_guest_vcpu_type_t::ZX_PKT_GUEST_VCPU_STARTUP as u32
         );
-        expect_eq!(read_u32(&pkt.union, 4), 0);
-        expect_eq!(read_u64(&pkt.union, 8), 0x01);
-        expect_eq!(read_u64(&pkt.union, 16), 0x4000_0000);
-        expect_eq!(read_u64(&pkt.union, 24), 0xdead_beef);
+        expect_eq!(read_u32(&packet.union, 4), 0);
+        expect_eq!(read_u64(&packet.union, 8), 0x01);
+        expect_eq!(read_u64(&packet.union, 16), 0x4000_0000);
+        expect_eq!(read_u64(&packet.union, 24), 0xdead_beef);
 
         // PSCI_CPU_OFF, PSCI_SYSTEM_OFF, PSCI_SYSTEM_RESET.
         guest_state.x[0] = u64::from(PSCI64_CPU_OFF);
@@ -1813,7 +1487,7 @@ mod tests {
     fn system_instruction_handling() {
         let gpa = GuestPhysicalAspace::default();
         let mut guest_state = boxed_guest_state!();
-        let mut packet = MaybeUninit::<zx_port_packet_t>::uninit();
+        let mut packet = zx_port_packet_t::default();
         let mut hcr =
             HypervisorConfigurationRegister::TVM_MASK | HypervisorConfigurationRegister::DC_MASK;
 
@@ -1925,21 +1599,17 @@ mod tests {
                 ),
                 Status::NEXT
             );
-            // SAFETY: `handle_system_instruction` returned `Err(Status::NEXT)`, so its
-            // `# Safety-usable invariant` guarantees `packet` is fully initialized, and no other
-            // reference to `packet` exists, satisfying `MaybeUninit::assume_init_ref`'s contract.
-            let pkt = unsafe { packet.assume_init_ref() };
-            expect_eq!(pkt.key, 0);
-            expect_eq!(pkt.status, 0);
-            expect_eq!(pkt.packet_type, zx_packet_type_t::ZX_PKT_TYPE_GUEST_VCPU);
+            expect_eq!(packet.key, 0);
+            expect_eq!(packet.status, 0);
+            expect_eq!(packet.packet_type, zx_packet_type_t::ZX_PKT_TYPE_GUEST_VCPU);
             expect_eq!(
-                read_u32(&pkt.union, 0),
+                read_u32(&packet.union, 0),
                 zx_packet_guest_vcpu_type_t::ZX_PKT_GUEST_VCPU_INTERRUPT as u32
             );
-            expect_eq!(read_u32(&pkt.union, 4), 0);
-            expect_eq!(read_u64(&pkt.union, 8), expected_mask);
-            expect_eq!(pkt.union[16], expected_vector);
-            expect_true!(pkt.union[17..].iter().all(|&byte| byte == 0));
+            expect_eq!(read_u32(&packet.union, 4), 0);
+            expect_eq!(read_u64(&packet.union, 8), expected_mask);
+            expect_eq!(packet.union[16], expected_vector);
+            expect_true!(packet.union[17..].iter().all(|&byte| byte == 0));
         }
 
         // Feature ID register (`ID_AA64PFR0_EL1`) masks CSV2, AMU, MPAM, and SVE; write rejected.
@@ -2066,7 +1736,7 @@ mod tests {
         expect_ok!(traps.insert_trap(ZX_GUEST_TRAP_BELL, 0x5000, 0x1000, None, 0x33));
 
         let mut guest_state = boxed_guest_state!();
-        let mut packet = MaybeUninit::<zx_port_packet_t>::uninit();
+        let mut packet = zx_port_packet_t::default();
 
         // 4-byte MMIO store from `x7` at IPA `0x1000 + 0x248`.
         guest_state.hpfar_el2 = 0x1000;
@@ -2078,20 +1748,15 @@ mod tests {
             handle_data_abort(store_iss, &mut guest_state, &gpa, &traps, &mut packet),
             Status::NEXT
         );
-        // SAFETY: `guest_state.hpfar_el2` (`0x1000`) already matches the `ZX_GUEST_TRAP_MEM` trap
-        // in `traps` on entry and `handle_data_abort` returned `Err(Status::NEXT)`, so its
-        // `# Safety-usable invariant` guarantees `packet` is fully initialized, and no other
-        // reference to `packet` exists, satisfying `MaybeUninit::assume_init_ref`'s contract.
-        let pkt = unsafe { packet.assume_init_ref() };
-        expect_eq!(pkt.key, 0x11);
-        expect_eq!(pkt.status, 0);
-        expect_eq!(pkt.packet_type, zx_packet_type_t::ZX_PKT_TYPE_GUEST_MEM);
-        expect_eq!(read_u64(&pkt.union, 0), 0x1248);
-        expect_eq!(pkt.union[8], 4);
-        expect_eq!(pkt.union[9], 0);
-        expect_eq!(pkt.union[10], 7);
-        expect_eq!(pkt.union[11], 0);
-        expect_eq!(read_u64(&pkt.union, 16), 0x89ab_cdef);
+        expect_eq!(packet.key, 0x11);
+        expect_eq!(packet.status, 0);
+        expect_eq!(packet.packet_type, zx_packet_type_t::ZX_PKT_TYPE_GUEST_MEM);
+        expect_eq!(read_u64(&packet.union, 0), 0x1248);
+        expect_eq!(packet.union[8], 4);
+        expect_eq!(packet.union[9], 0);
+        expect_eq!(packet.union[10], 7);
+        expect_eq!(packet.union[11], 0);
+        expect_eq!(read_u64(&packet.union, 16), 0x89ab_cdef);
 
         // 2-byte sign-extending MMIO load into `x9` zero-fills `data` and all padding even when
         // `packet` holds stale bytes from a previous exit.
@@ -2101,20 +1766,15 @@ mod tests {
             handle_data_abort(mem_load_iss, &mut guest_state, &gpa, &traps, &mut packet),
             Status::NEXT
         );
-        // SAFETY: `guest_state.hpfar_el2` (`0x1000`) already matches the `ZX_GUEST_TRAP_MEM` trap
-        // in `traps` on entry and `handle_data_abort` returned `Err(Status::NEXT)`, so its
-        // `# Safety-usable invariant` guarantees `packet` is fully initialized, and no other
-        // reference to `packet` exists, satisfying `MaybeUninit::assume_init_ref`'s contract.
-        let pkt = unsafe { packet.assume_init_ref() };
-        expect_eq!(pkt.key, 0x11);
-        expect_eq!(pkt.status, 0);
-        expect_eq!(pkt.packet_type, zx_packet_type_t::ZX_PKT_TYPE_GUEST_MEM);
-        expect_eq!(read_u64(&pkt.union, 0), 0x1248);
-        expect_eq!(pkt.union[8], 2);
-        expect_eq!(pkt.union[9], 1);
-        expect_eq!(pkt.union[10], 9);
-        expect_eq!(pkt.union[11], 1);
-        expect_true!(pkt.union[12..].iter().all(|&byte| byte == 0));
+        expect_eq!(packet.key, 0x11);
+        expect_eq!(packet.status, 0);
+        expect_eq!(packet.packet_type, zx_packet_type_t::ZX_PKT_TYPE_GUEST_MEM);
+        expect_eq!(read_u64(&packet.union, 0), 0x1248);
+        expect_eq!(packet.union[8], 2);
+        expect_eq!(packet.union[9], 1);
+        expect_eq!(packet.union[10], 9);
+        expect_eq!(packet.union[11], 1);
+        expect_true!(packet.union[12..].iter().all(|&byte| byte == 0));
 
         // Invalid `ISV == 0` syndrome on `ZX_GUEST_TRAP_MEM` returns `Status::IO_DATA_INTEGRITY`.
         expect_err!(
@@ -2133,16 +1793,11 @@ mod tests {
         );
         fill_packet_ff(&mut packet);
         assert_ok!(handle_data_abort(store_iss, &mut guest_state, &gpa, &traps, &mut packet));
-        // SAFETY: `guest_state.hpfar_el2` (`0x3000`) already matches the `ZX_GUEST_TRAP_BELL` trap
-        // in `traps` on entry and `handle_data_abort` returned `Ok(())`, so its
-        // `# Safety-usable invariant` guarantees `packet` is fully initialized, and no other
-        // reference to `packet` exists, satisfying `MaybeUninit::assume_init_ref`'s contract.
-        let pkt = unsafe { packet.assume_init_ref() };
-        expect_eq!(pkt.key, 0x22);
-        expect_eq!(pkt.status, 0);
-        expect_eq!(pkt.packet_type, zx_packet_type_t::ZX_PKT_TYPE_GUEST_BELL);
-        expect_eq!(read_u64(&pkt.union, 0), 0x3018);
-        expect_true!(pkt.union[8..].iter().all(|&byte| byte == 0));
+        expect_eq!(packet.key, 0x22);
+        expect_eq!(packet.status, 0);
+        expect_eq!(packet.packet_type, zx_packet_type_t::ZX_PKT_TYPE_GUEST_BELL);
+        expect_eq!(read_u64(&packet.union, 0), 0x3018);
+        expect_true!(packet.union[8..].iter().all(|&byte| byte == 0));
         expect_ok!(port.cancel_key(0x22));
 
         guest_state.hpfar_el2 = 0x5000;
@@ -2225,7 +1880,7 @@ mod tests {
 
         // Data abort with no matching trap faults in mapped uncached page at `page::SIZE`.
         stack_pin_init!(let traps = TrapMap::new());
-        let mut packet = MaybeUninit::<zx_port_packet_t>::uninit();
+        let mut packet = zx_port_packet_t::default();
         expect_err!(
             handle_data_abort(0b01_0000, &mut guest_state, &gpa, &traps, &mut packet),
             Status::NOT_SUPPORTED

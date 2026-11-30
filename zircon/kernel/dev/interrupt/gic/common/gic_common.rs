@@ -7,10 +7,6 @@
 // https://opensource.org/licenses/MIT
 
 //! Definitions and hypervisor hardware interface dispatch shared between ARM GICv2 and GICv3.
-//! Keep in sync with `<dev/interrupt/arm_gic_common.h>` and
-//! `<dev/interrupt/arm_gic_hw_interface.h>`.
-
-mod gic_hw_interface_ffi;
 
 use crate::arch_rs::arm64::hypervisor::gic::IchState;
 use crate::kernel::types::PAddr;
@@ -19,8 +15,6 @@ use lazy_init::LazyInit;
 use zx_status::Status;
 
 /// Virtual interrupt state in a GIC list register.
-///
-/// Must match `enum class InterruptState : uint8_t` in `<dev/interrupt/arm_gic_hw_interface.h>`.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InterruptState {

@@ -102,6 +102,7 @@
 #ifndef __ASSEMBLER__
 
 #include <lib/page/size.h>
+#include <stddef.h>
 #include <zircon/types.h>
 
 typedef uint32_t __ALIGNED(8) algn32_t;
@@ -262,11 +263,26 @@ static_assert(offsetof(IchState, apr[IS_MAX_APR_GROUPS - 1][IS_MAX_APRS - 1]) ==
 static_assert(offsetof(IchState, lr) == IS_LR0);
 static_assert(offsetof(IchState, lr[IS_MAX_LRS - 1]) == IS_LR(IS_MAX_LRS - 1));
 
+// Assembly offset macros expanding function-like macros (`GS_X`, `HS_X`,
+// `IS_APR`) are skipped by bindgen; export them as constants for Rust
+// layout assertions.
+static constexpr size_t kGsFpStateOffset = GS_FP_STATE;
+static constexpr size_t kGsSystemStateOffset = GS_SYSTEM_STATE;
+static constexpr size_t kGsCntvCtlEl0Offset = GS_CNTV_CTL_EL0;
+static constexpr size_t kGsCntvCvalEl0Offset = GS_CNTV_CVAL_EL0;
+static constexpr size_t kGsEsrEl2Offset = GS_ESR_EL2;
+static constexpr size_t kGsFarEl2Offset = GS_FAR_EL2;
+static constexpr size_t kGsHpfarEl2Offset = GS_HPFAR_EL2;
+static constexpr size_t kGsVmpidrEl2Offset = GS_VMPIDR_EL2;
+static constexpr size_t kHsXregsOffset = HS_XREGS;
+static constexpr size_t kHsFpStateOffset = HS_FP_STATE;
+static constexpr size_t kHsSystemStateOffset = HS_SYSTEM_STATE;
+static constexpr size_t kIsLr0Offset = IS_LR0;
+
 __BEGIN_CDECLS
 
 extern zx_status_t arm64_el2_tlbi_ipa(uint64_t vttbr, zx_vaddr_t addr, bool terminal);
 extern zx_status_t arm64_el2_tlbi_vmid(uint64_t vttbr);
-extern zx_status_t arm64_el2_enter(uint64_t vttbr, El2State* state, uint64_t hcr);
 
 __END_CDECLS
 

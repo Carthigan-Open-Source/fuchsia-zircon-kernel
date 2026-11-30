@@ -158,10 +158,13 @@ mod tests {
             "Failed to set trap"
         );
 
-        // SAFETY: `vcpu` is declared after `guest` (so it is dropped first), neither `guest` nor
-        // `vcpu` is accessed via `&mut`, and this ktest runs in normal, blocking-permitted thread
-        // context after `LK_INIT_LEVEL_KERNEL` with no spinlocks, scheduler `queue_lock_`, or
-        // active `ChainLockTransaction` held.
+        // SAFETY: `guest` was created via `Guest::create` (whose `# Safety-usable invariant`
+        // guarantees `LK_INIT_LEVEL_KERNEL` / `thread::init_early()` / `thread_lists_init()`
+        // completed during early boot before kernel unit tests run), `vcpu` is declared after
+        // `guest` so it is dropped before `guest` and before this bound test thread exits, neither
+        // `guest` nor `vcpu` is accessed via `&mut`, and this ktest runs in normal,
+        // blocking-permitted thread context (`!ints_disabled()`, `!blocking_disallowed()`, and no
+        // spinlocks, scheduler `queue_lock_`, or active `ChainLockTransaction` held).
         let vcpu = match unsafe { Vcpu::create(&guest, ENTRY_ADDR) } {
             Err(Status::NOT_SUPPORTED) => return true,
             vcpu => unwrap_ok!(vcpu, "Failed to create Vcpu"),
@@ -254,10 +257,13 @@ mod tests {
             "Failed to map guest code into GPA"
         );
 
-        // SAFETY: `vcpu` is declared after `guest` (so it is dropped first), neither `guest` nor
-        // `vcpu` is accessed via `&mut`, and this ktest runs in normal, blocking-permitted thread
-        // context after `LK_INIT_LEVEL_KERNEL` with no spinlocks, scheduler `queue_lock_`, or
-        // active `ChainLockTransaction` held.
+        // SAFETY: `guest` was created via `Guest::create` (whose `# Safety-usable invariant`
+        // guarantees `LK_INIT_LEVEL_KERNEL` / `thread::init_early()` / `thread_lists_init()`
+        // completed during early boot before kernel unit tests run), `vcpu` is declared after
+        // `guest` so it is dropped before `guest` and before this bound test thread exits, neither
+        // `guest` nor `vcpu` is accessed via `&mut`, and this ktest runs in normal,
+        // blocking-permitted thread context (`!ints_disabled()`, `!blocking_disallowed()`, and no
+        // spinlocks, scheduler `queue_lock_`, or active `ChainLockTransaction` held).
         let vcpu = match unsafe { Vcpu::create(&guest, ENTRY_ADDR) } {
             Err(Status::NOT_SUPPORTED) => return true,
             vcpu => unwrap_ok!(vcpu, "Failed to create Vcpu"),

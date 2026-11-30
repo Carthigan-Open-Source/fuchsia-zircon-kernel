@@ -31,7 +31,7 @@ zr::static_assert!(
 
 /// Maintenance interrupt vector (PPI). See CoreLink GIC-400, Section 2.3.2 PPIs.
 const MAINTENANCE_VECTOR: u32 = 25;
-zr::static_assert!((MAINTENANCE_VECTOR as usize) < hypervisor_bindings::kNumInterrupts as usize);
+zr::static_assert!((MAINTENANCE_VECTOR as usize) < super::NUM_INTERRUPTS);
 
 const MAX_VMID: usize = u16::MAX as usize;
 const MIN_VMID: usize = 1;

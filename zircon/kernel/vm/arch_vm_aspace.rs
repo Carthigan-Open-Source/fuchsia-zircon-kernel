@@ -654,6 +654,12 @@ impl ArchVmAspace {
         unsafe { bindings::cpp_x86_arch_aspace_state(self.as_ffi_ptr()) }
     }
 
+    /// Returns the ASID or VMID associated with this address space.
+    #[cfg(target_arch = "aarch64")]
+    pub fn arch_asid(&self) -> u16 {
+        self.arm_aspace().arch_asid()
+    }
+
     #[inline(always)]
     pub fn next_user_page_table_offset(va: usize) -> usize {
         // SAFETY: This has no preconditions.

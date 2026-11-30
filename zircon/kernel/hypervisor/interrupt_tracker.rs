@@ -4,15 +4,13 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! Hypervisor virtual interrupt bitmap and tracker (`<hypervisor/interrupt_tracker.h>`).
+//! Hypervisor virtual interrupt bitmap and tracker.
 
 use crate::ksync_kernel::TrackedSpinlock;
 use bitmap::{Bitmap, FixedStorage, RawBitmapGeneric};
 use core::convert::Infallible;
-use core::mem::{align_of, size_of};
 use ksync::{KCell, KMutex};
 use pin_init::{Init, PinInit, init, pin_init};
-use zr::static_assert;
 use zx_status::Status;
 
 use super::ktrace::{VcpuBlockOp, VcpuMeta, ktrace_vcpu};
@@ -32,16 +30,12 @@ const fn bitmap_words(n: usize) -> usize {
 /// Bitmap of `N` interrupt vectors, backed by `WORDS` words of inline storage
 /// (`WORDS == bitmap_words(N)`).
 #[derive(Debug)]
-#[repr(C)]
 struct InterruptBitmap<
     const N: usize = DEFAULT_INTERRUPT_VECTORS,
     const WORDS: usize = { bitmap_words(DEFAULT_INTERRUPT_VECTORS) },
 > {
     bitmap: RawBitmapGeneric<FixedStorage<WORDS>>,
 }
-
-static_assert!(size_of::<InterruptBitmap>() == 40);
-static_assert!(align_of::<InterruptBitmap>() == 8);
 
 impl<const N: usize, const WORDS: usize> InterruptBitmap<N, WORDS> {
     /// Creates an in-place initializer for a cleared `InterruptBitmap<N, WORDS>`.
@@ -105,7 +99,6 @@ impl<const N: usize, const WORDS: usize> InterruptBitmap<N, WORDS> {
 // Note: `#[ksync::guarded]` expands to `#[pin_init::pin_data]`, so `#[pin]` on `event` makes
 // `InterruptTracker` `!Unpin` and structurally pins `event`.
 #[ksync::guarded]
-#[repr(C)]
 pub struct InterruptTracker<
     const N: usize = DEFAULT_INTERRUPT_VECTORS,
     const WORDS: usize = { bitmap_words(DEFAULT_INTERRUPT_VECTORS) },
@@ -117,14 +110,6 @@ pub struct InterruptTracker<
     #[guarded_by(lock)]
     bitmap: InterruptBitmap<N, WORDS>,
 }
-
-static_assert!(
-    size_of::<InterruptTracker>()
-        == size_of::<AutounsignalEvent>()
-            + size_of::<TrackedSpinlock>().next_multiple_of(8)
-            + size_of::<InterruptBitmap>()
-);
-static_assert!(align_of::<InterruptTracker>() == 8);
 
 impl<const N: usize, const WORDS: usize> InterruptTracker<N, WORDS> {
     /// Creates an in-place pinned initializer for `InterruptTracker<N, WORDS>`.

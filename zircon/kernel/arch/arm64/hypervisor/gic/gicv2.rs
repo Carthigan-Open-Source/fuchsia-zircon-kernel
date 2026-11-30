@@ -128,9 +128,9 @@ unsafe fn read_gich_state_from(base: MmioPtr<u32, RwSafe>, state: &mut IchState)
     // non-trapping, `SafeWrite`-sound GICH MMIO or exclusive RAM; `MmioBank::at` verifies bounds.
     unsafe { gich.at(GICH_HCR) }.write(0);
     // SAFETY: As above, and `GICH_VMCR` is initialized when RAM-backed.
-    state.vmcr.value = unsafe { gich.at(GICH_VMCR) }.read();
+    state.vmcr.0 = unsafe { gich.at(GICH_VMCR) }.read();
     // SAFETY: As above, and `GICH_MISR` is initialized when RAM-backed.
-    state.misr.value = unsafe { gich.at(GICH_MISR) }.read();
+    state.misr.0 = unsafe { gich.at(GICH_MISR) }.read();
     // SAFETY: As above, and `GICH_ELRSR0` is initialized when RAM-backed.
     let elrsr0 = unsafe { gich.at(GICH_ELRSR0) }.read();
     // SAFETY: As above, and `GICH_ELRSR1` is initialized when RAM-backed.
@@ -168,7 +168,7 @@ unsafe fn write_gich_state_to(base: MmioPtr<u32, RwSafe>, state: &IchState, hcr:
     // non-trapping, `SafeWrite`-sound GICH MMIO or exclusive RAM; `MmioBank::at` verifies bounds.
     unsafe { gich.at(GICH_HCR) }.write(hcr);
     // SAFETY: As above.
-    unsafe { gich.at(GICH_VMCR) }.write(state.vmcr.value);
+    unsafe { gich.at(GICH_VMCR) }.write(state.vmcr.0);
     // SAFETY: As above.
     unsafe { gich.at(GICH_APR) }.write(state.apr[0][0] as u32);
     for (i, &lr) in state.lr.iter().take(num_lrs).enumerate() {
@@ -371,15 +371,14 @@ mod tests {
 
         let mut buf = unwrap_ok!(Box::<[u32]>::try_new_zeroed_slice(WORDS));
         let uninit_state = unwrap_ok!(Box::<IchState>::try_new_zeroed());
-        // SAFETY: `IchState` is a `#[repr(C, align(8))]` struct of integers, `Algn32`, and
-        // `MaybeUninit<u8>` padding, so all-zeroes is valid.
+        // SAFETY: `IchState: Zeroable`, so all-zeroes is valid.
         let mut state = unsafe { uninit_state.assume_init() };
         let uninit_out_state = unwrap_ok!(Box::<IchState>::try_new_zeroed());
-        // SAFETY: As above, all-zeroes is valid for `IchState`.
+        // SAFETY: `IchState: Zeroable`, so all-zeroes is valid for `IchState`.
         let mut out_state = unsafe { uninit_out_state.assume_init() };
 
         state.num_aprs = 1;
-        state.vmcr.value = 0xf800_0001;
+        state.vmcr.0 = 0xf800_0001;
         state.apr[0][0] = 0xdead_beef_1234_5678;
         for (i, lr) in state.lr.iter_mut().enumerate() {
             *lr = 0xaaaa_0000_1000_0000 | (i as u64);
@@ -446,8 +445,8 @@ mod tests {
             }
 
             expect_eq!(0u32, buf[GICH_HCR.value / 4]);
-            expect_eq!(0xa5a5_5a5au32, out_state.vmcr.value);
-            expect_eq!(0x2u32, out_state.misr.value);
+            expect_eq!(0xa5a5_5a5au32, out_state.vmcr.0);
+            expect_eq!(0x2u32, out_state.misr.0);
             expect_eq!(0x0123_4567_89ab_cdefu64, out_state.elrsr);
             expect_eq!(0xfeed_faceu64, out_state.apr[0][0]);
             for (i, &lr) in out_state.lr[..lr_count].iter().enumerate() {

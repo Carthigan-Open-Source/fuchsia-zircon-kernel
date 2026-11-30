@@ -11,7 +11,6 @@ use core::mem::{align_of, size_of};
 use core::ops::{Deref, DerefMut};
 use core::ptr::{self, NonNull};
 use pin_init::{Init, stack_pin_init};
-use zr::static_assert;
 use zx_status::Status;
 
 use crate::kernel::types::PAddr;
@@ -20,10 +19,7 @@ use crate::vm::page_state::VmPageState;
 use crate::vm::{physmap, pmm};
 
 /// A wired page of physical memory, which is freed when dropped.
-///
-/// The C++ `hypervisor::Page` in `<hypervisor/page.h>` is a facade over this type.
 #[derive(Debug)]
-#[repr(C)]
 pub struct Page {
     /// The allocated page, or `None` if no page has been allocated.
     // Safety invariant: If `Some`, the page was allocated from the PMM without allowing loaned
@@ -36,9 +32,6 @@ pub struct Page {
     // kernel physmap.
     pa: PAddr,
 }
-
-static_assert!(size_of::<Page>() == 16);
-static_assert!(align_of::<Page>() == 8);
 
 // SAFETY: `Page` uniquely owns its page, so it may be dropped (freeing the page) on any thread.
 unsafe impl Send for Page {}
@@ -137,7 +130,6 @@ impl Drop for Page {
 
 /// Owns a wired physical page containing an in-place initialized value of type `T`.
 #[derive(Debug)]
-#[repr(C)]
 pub struct PagePtr<T> {
     page: Page,
     // Safety invariant: If `Some(ptr)`, `self.page` is allocated and `ptr` points to a valid,
@@ -145,9 +137,6 @@ pub struct PagePtr<T> {
     // physmap mapping.
     ptr: Option<NonNull<T>>,
 }
-
-static_assert!(size_of::<PagePtr<u8>>() == 24);
-static_assert!(align_of::<PagePtr<u8>>() == 8);
 
 // SAFETY: `PagePtr<T>` exclusively owns the backing page and `T` instance.
 unsafe impl<T: Send> Send for PagePtr<T> {}

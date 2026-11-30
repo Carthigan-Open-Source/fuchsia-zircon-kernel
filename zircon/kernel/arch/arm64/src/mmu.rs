@@ -404,8 +404,9 @@ fn paddr_to_pte_ptr(pa: u64) -> *mut Pte {
     core::ptr::with_exposed_provenance_mut(paddr_to_physmap(PAddr(pa as usize)).0)
 }
 
+/// Encodes `vmid` and translation table base physical address `baddr` into a `VTTBR_EL2` value.
 #[inline(always)]
-fn arm64_vttbr(vmid: u16, baddr: u64) -> u64 {
+pub fn arm64_vttbr(vmid: u16, baddr: u64) -> u64 {
     ((vmid as u64) << 48) | baddr
 }
 
@@ -2711,7 +2712,7 @@ impl ArmArchVmAspace {
     }
 
     /// Returns the ASID or VMID currently assigned to this address space.
-    pub(super) fn arch_asid(&self) -> u16 {
+    pub fn arch_asid(&self) -> u16 {
         self.asid.load(Ordering::Relaxed)
     }
 

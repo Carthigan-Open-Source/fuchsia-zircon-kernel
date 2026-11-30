@@ -437,3 +437,19 @@ pub fn inc_reschedule_ipis() {
 pub fn inc_generic_ipis() {
     cpu_stats_inc!(generic_ipis);
 }
+
+/// Increments a per-CPU guest statistic counter (`GUEST_STATS_INC`).
+///
+/// Uses `Ordering::Relaxed` matching C++ `__ATOMIC_RELAXED`, as these diagnostic telemetry counters
+/// do not synchronize access to any other memory.
+#[macro_export]
+macro_rules! guest_stats_inc {
+    ($($field:ident).+) => {{
+        $crate::kernel::percpu::PerCpu::get_current()
+            .gstats
+            .$($field).+
+            .fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
+    }};
+}
+
+pub use guest_stats_inc;

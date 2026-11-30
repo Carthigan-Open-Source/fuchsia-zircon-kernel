@@ -7,6 +7,7 @@
 use crate::arch_rs::ops::num_spinlocks_held;
 use crate::arch_rs::{blocking_disallowed, ints_disabled};
 use crate::counters::define_kcounter;
+use crate::kernel::thread::current_get;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use core::pin::Pin;
 use fbl::{Canary, RefPtr, UniquePtr};
@@ -112,20 +113,33 @@ impl VcpuDispatcher {
     }
 
     /// Creates a new `VcpuDispatcher` within `guest_dispatcher`, entering at `entry`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called from a non-detached thread, with interrupts or blocking disabled, or while
+    /// holding a spinlock.
     pub fn create(
         guest_dispatcher: RefPtr<GuestDispatcher>,
         entry: zx_vaddr_t,
     ) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
         assert!(!ints_disabled() && !blocking_disallowed() && num_spinlocks_held() == 0);
-        // SAFETY: The guest outlives the VCPU, as the `VcpuDispatcherState` that owns the VCPU
-        // holds a reference to the guest dispatcher, which owns the guest, and drops the VCPU
-        // first. If creating the dispatcher fails, the VCPU is dropped before the reference.
-        // Neither `GuestDispatcher` nor `VcpuDispatcherState` exposes `&mut Guest` or `&mut Vcpu`.
-        // Holding a live `GuestDispatcher` guarantees `LK_INIT_LEVEL_KERNEL` has completed (via
-        // `Guest`'s `# Safety-usable invariant`), and the runtime `assert!` above dynamically
-        // verifies `!ints_disabled()`, `!blocking_disallowed()`, and `num_spinlocks_held() == 0`
-        // (ruling out spinlocks, scheduler `queue_lock_`, and active `ChainLockTransaction`s,
-        // which disable interrupts).
+        let current = current_get();
+        // SAFETY: Holding a live `guest_dispatcher: RefPtr<GuestDispatcher>` guarantees
+        // `LK_INIT_LEVEL_KERNEL` (`thread::init_early()`) has completed (via `Guest`'s
+        // `# Safety-usable invariant`), so `!ints_disabled()` and `!current.is_null()` ensure
+        // `current` points to the live, initialized calling `Thread`, which cannot exit while
+        // executing this check.
+        assert!(!current.is_null() && unsafe { &*current }.detached());
+        // SAFETY: `guest_dispatcher` holds a `Guest` created via `Guest::create` and outlives
+        // `vcpu` because `VcpuDispatcherState` declares `vcpu` before `guest_dispatcher` (and the
+        // error path below drops `vcpu_raw` before `guest_dispatcher_raw`). Neither
+        // `GuestDispatcher` nor `VcpuDispatcherState` exposes `&mut Guest` or `&mut Vcpu`. Holding
+        // a live `GuestDispatcher` guarantees `LK_INIT_LEVEL_KERNEL` (including
+        // `thread::init_early()` / `thread_lists_init()`) has completed (via `Guest`'s
+        // `# Safety-usable invariant`), and the runtime `assert!`s above guarantee a detached,
+        // normal running kernel thread with `!ints_disabled()`, `!blocking_disallowed()`, and
+        // `num_spinlocks_held() == 0` (ruling out spinlocks, scheduler `queue_lock_`, and active
+        // `ChainLockTransaction`s, which disable interrupts).
         let vcpu = unsafe { Vcpu::create(guest_dispatcher.guest(), entry) }?;
 
         // SAFETY: The VCPU stays pinned, as ownership is only passed through C++ to
@@ -159,36 +173,42 @@ impl VcpuDispatcher {
     }
 
     /// Kicks the VCPU out of the guest.
+    #[inline]
     pub fn kick(&self) {
         self.state().canary.assert();
         Vcpu::kick(&self.state().vcpu)
     }
 
     /// Raises an interrupt on the VCPU.
+    #[inline]
     pub fn interrupt(&self, vector: u32) -> Result<(), Status> {
         self.state().canary.assert();
         Vcpu::interrupt(&self.state().vcpu, vector)
     }
 
     /// Reads the VCPU's register state.
+    #[inline]
     pub fn read_state(&self) -> Result<zx_vcpu_state_t, Status> {
         self.state().canary.assert();
         Vcpu::read_state(&self.state().vcpu)
     }
 
     /// Writes the VCPU's register state.
+    #[inline]
     pub fn write_state(&self, vcpu_state: &zx_vcpu_state_t) -> Result<(), Status> {
         self.state().canary.assert();
         Vcpu::write_state(&self.state().vcpu, vcpu_state)
     }
 
     /// Writes the VCPU's pending I/O state.
+    #[inline]
     pub fn write_io_state(&self, io_state: &zx_vcpu_io_t) -> Result<(), Status> {
         self.state().canary.assert();
         Vcpu::write_io_state(&self.state().vcpu, io_state)
     }
 
     /// Returns information about the VCPU.
+    #[inline]
     pub fn get_info(&self) -> zx_info_vcpu_t {
         self.state().canary.assert();
         Vcpu::get_info(&self.state().vcpu)

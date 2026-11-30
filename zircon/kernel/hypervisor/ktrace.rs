@@ -18,36 +18,35 @@ pub enum VcpuMeta {
 }
 
 /// VCPU exit reasons.
-#[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum VcpuExit {
     /// GIC underflow maintenance interrupt (arm64).
     #[cfg(target_arch = "aarch64")]
-    UnderflowMaintenanceInterrupt = 0,
+    UnderflowMaintenanceInterrupt,
     /// Physical interrupt (arm64).
     #[cfg(target_arch = "aarch64")]
-    PhysicalInterrupt = 1,
+    PhysicalInterrupt,
     /// WFI instruction trap (arm64).
     #[cfg(target_arch = "aarch64")]
-    WfiInstruction = 2,
+    WfiInstruction,
     /// WFE instruction trap (arm64).
     #[cfg(target_arch = "aarch64")]
-    WfeInstruction = 3,
+    WfeInstruction,
     /// SMC instruction trap (arm64).
     #[cfg(target_arch = "aarch64")]
-    SmcInstruction = 4,
+    SmcInstruction,
     /// System register access trap (arm64).
     #[cfg(target_arch = "aarch64")]
-    SystemInstruction = 5,
+    SystemInstruction,
     /// Stage-2 instruction abort (arm64).
     #[cfg(target_arch = "aarch64")]
-    InstructionAbort = 6,
+    InstructionAbort,
     /// Stage-2 data abort (arm64).
     #[cfg(target_arch = "aarch64")]
-    DataAbort = 7,
+    DataAbort,
     /// SError interrupt (arm64).
     #[cfg(target_arch = "aarch64")]
-    SerrorInterrupt = 8,
+    SerrorInterrupt,
 
     /// Exception or non-maskable interrupt (x86_64).
     #[cfg(target_arch = "x86_64")]
@@ -96,33 +95,6 @@ pub enum VcpuExit {
     NotSupported,
     /// Internal hypervisor failure handling VCPU exit.
     Failure,
-}
-
-#[cfg(target_arch = "aarch64")]
-zr::static_assert!(VcpuExit::Failure as u8 == 10);
-
-#[cfg(target_arch = "aarch64")]
-impl VcpuExit {
-    /// Converts a raw `u8` C++ `VcpuExit` discriminant from `<hypervisor/ktrace.h>`.
-    #[inline]
-    pub(super) const fn from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            x if x == Self::UnderflowMaintenanceInterrupt as u8 => {
-                Some(Self::UnderflowMaintenanceInterrupt)
-            }
-            x if x == Self::PhysicalInterrupt as u8 => Some(Self::PhysicalInterrupt),
-            x if x == Self::WfiInstruction as u8 => Some(Self::WfiInstruction),
-            x if x == Self::WfeInstruction as u8 => Some(Self::WfeInstruction),
-            x if x == Self::SmcInstruction as u8 => Some(Self::SmcInstruction),
-            x if x == Self::SystemInstruction as u8 => Some(Self::SystemInstruction),
-            x if x == Self::InstructionAbort as u8 => Some(Self::InstructionAbort),
-            x if x == Self::DataAbort as u8 => Some(Self::DataAbort),
-            x if x == Self::SerrorInterrupt as u8 => Some(Self::SerrorInterrupt),
-            x if x == Self::NotSupported as u8 => Some(Self::NotSupported),
-            x if x == Self::Failure as u8 => Some(Self::Failure),
-            _ => None,
-        }
-    }
 }
 
 /// VCPU block/unblock operation type.

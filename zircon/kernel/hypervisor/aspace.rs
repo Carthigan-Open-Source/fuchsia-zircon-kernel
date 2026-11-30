@@ -4,14 +4,13 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! Guest physical address space management (`<hypervisor/aspace.h>`).
+//! Guest physical address space management.
 
-use core::mem::{align_of, size_of};
+use core::mem::size_of;
 use core::ptr::with_exposed_provenance_mut;
 use fbl::RefPtr;
 use ksync::LockToken;
 use range_check::in_range_max;
-use zr::static_assert;
 use zx_status::Status;
 use zx_types::{zx_gpaddr_t, zx_vaddr_t};
 
@@ -77,14 +76,10 @@ impl Drop for GuestPtr {
 
 /// Manages the guest physical address space (`VmAspace::Type::GuestPhysical`) for a hypervisor
 /// guest.
-#[repr(C)]
 #[derive(Default)]
 pub struct GuestPhysicalAspace {
     physical_aspace: Option<RefPtr<VmAspace>>,
 }
-
-static_assert!(size_of::<GuestPhysicalAspace>() == size_of::<usize>());
-static_assert!(align_of::<GuestPhysicalAspace>() == align_of::<usize>());
 
 impl GuestPhysicalAspace {
     /// Creates a new `GuestPhysicalAspace`.

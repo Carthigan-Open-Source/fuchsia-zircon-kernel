@@ -5,14 +5,9 @@
 // https://opensource.org/licenses/MIT
 
 //! ARM64 hypervisor `Guest` implementation.
-//!
-//! Layouts shared with the C++ `<arch/hypervisor.h>` header are asserted at compile time against
-//! the definitions bindgen generates (the `guest_bindings` crate).
 
-use core::mem::{align_of, offset_of, size_of};
 use core::pin::Pin;
 use fbl::{Recyclable, RefPtr, UniquePtr};
-use guest_bindings as bindings;
 use id_allocator::IdAllocator;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zr::static_assert;
@@ -33,34 +28,8 @@ use crate::vm::vm_address_region::VmAddressRegion;
 const GICV_ADDRESS: zx_gpaddr_t = 0x8_0000_1000;
 const GICV_SIZE: usize = 0x2000;
 
-/// Returns the size in bytes of the field projected from `S` by `f`.
-const fn field_size<S, T>(_: fn(&S) -> &T) -> usize {
-    size_of::<T>()
-}
-
-/// Returns the alignment in bytes of the field projected from `S` by `f`.
-const fn field_align<S, T>(_: fn(&S) -> &T) -> usize {
-    align_of::<T>()
-}
-
-/// Asserts that the field `$field` of the Rust struct `$ty` has the same offset, size and
-/// alignment as the field `$cpp_field` of the bindgen-generated struct `$cpp_ty`.
-macro_rules! static_assert_field_layout {
-    ($ty:ty, $field:ident, $cpp_ty:ty, $cpp_field:ident) => {
-        static_assert!(offset_of!($ty, $field) == offset_of!($cpp_ty, $cpp_field));
-        static_assert!(
-            field_size::<$ty, _>(|s| &s.$field) == field_size::<$cpp_ty, _>(|s| &s.$cpp_field)
-        );
-        static_assert!(
-            field_align::<$ty, _>(|s| &s.$field) == field_align::<$cpp_ty, _>(|s| &s.$cpp_field)
-        );
-    };
-}
-
 /// Maximum VCPUs per guest.
 pub const MAX_GUEST_VCPUS: usize = 8;
-
-static_assert!(MAX_GUEST_VCPUS == bindings::Guest_kMaxGuestVcpus);
 
 /// VPIDs of a guest's VCPUs are allocated in the range [`MIN_VPID`, `MAX_VPID`).
 const MIN_VPID: usize = 0;
@@ -68,23 +37,12 @@ const MAX_VPID: usize = MAX_GUEST_VCPUS;
 const VPID_BITMAP_WORDS: usize = MAX_VPID.div_ceil(usize::BITS as usize);
 
 /// Allocates the VPIDs of a guest's VCPUs.
-///
-/// The C++ `VpidAllocator` in `<arch/hypervisor.h>` is a facade over this type.
-pub(super) type VpidAllocator =
-    IdAllocator<u16, TrackedMutex, MAX_VPID, MIN_VPID, VPID_BITMAP_WORDS>;
+type VpidAllocator = IdAllocator<u16, TrackedMutex, MAX_VPID, MIN_VPID, VPID_BITMAP_WORDS>;
 
 // `VpidAllocator::init` only fails if the largest VPID does not fit in a `u16`.
 static_assert!(MAX_VPID - 1 <= u16::MAX as usize);
 
-// The C++ `VpidAllocator` facade stores the Rust `VpidAllocator` in place.
-static_assert!(size_of::<VpidAllocator>() == size_of::<bindings::VpidAllocator>());
-static_assert!(align_of::<VpidAllocator>() == align_of::<bindings::VpidAllocator>());
-
 /// Represents a guest within the hypervisor.
-///
-/// The C++ `Guest` in `<arch/hypervisor.h>` is a layout-compatible view of this type, through which
-/// C++ `Vcpu` accesses its guest. C++ must only mutate the guest through Rust exports that take
-/// shared references and rely on interior mutability, as Rust may hold a `&Guest` concurrently.
 ///
 /// Dropping a guest drops `gpa` (calling `VmAspace::destroy()` ->
 /// `ArmArchVmAspace::disable_updates()` to unmap Stage-2 mappings and flush/detach `vmid` even if
@@ -104,9 +62,11 @@ static_assert!(align_of::<VpidAllocator>() == align_of::<bindings::VpidAllocator
 /// - A GIC hardware interface is registered (`arm_gic_hw_interface_register`).
 /// - `gpa.arch_aspace()` is an initialized guest Stage-2 (`ARCH_ASPACE_FLAG_GUEST`) `ArchVmAspace`
 ///   assigned a valid, unique non-zero VMID (`vmid`).
+/// - `LK_INIT_LEVEL_KERNEL` initialization (`thread::init_early()` / `thread_lists_init()`) has
+///   completed (pre-existing assumption of `Guest::create`, which is only invoked from userspace
+///   syscalls or kernel unit tests).
 #[pin_data(PinnedDrop)]
 #[derive(Recyclable)]
-#[repr(C)]
 pub struct Guest {
     // Safety invariant: Holds a currently allocated, unfreed VMID returned by `alloc_vmid()` that
     // is assigned exclusively to `gpa` and freed only in `PinnedDrop::drop` after `gpa` is
@@ -120,13 +80,6 @@ pub struct Guest {
     #[pin]
     vpid_allocator: VpidAllocator,
 }
-
-static_assert!(size_of::<Guest>() == size_of::<bindings::Guest>());
-static_assert!(align_of::<Guest>() == align_of::<bindings::Guest>());
-static_assert_field_layout!(Guest, vmid, bindings::Guest, vmid_);
-static_assert_field_layout!(Guest, gpa, bindings::Guest, gpa_);
-static_assert_field_layout!(Guest, traps, bindings::Guest, traps_);
-static_assert_field_layout!(Guest, vpid_allocator, bindings::Guest, vpid_allocator_);
 
 impl Guest {
     fn init(vmid: u16, gpa: GuestPhysicalAspace) -> impl PinInit<Self, Status> {
@@ -146,8 +99,9 @@ impl Guest {
     /// EL2 with `FEAT_VHE` enabled, `El2CpuState` is active with `VTCR_EL2` (matching `vmid`'s
     /// width) and `MAINTENANCE_VECTOR` configured on all CPUs online at creation (assuming no CPU
     /// hotplug or cold secondary-CPU bringup while guests are active; see TODO on `alloc_vmid`), a
-    /// GIC hardware interface is registered, and `gpa.arch_aspace()` is assigned a valid, unique
-    /// non-zero VMID.
+    /// GIC hardware interface is registered, `gpa.arch_aspace()` is assigned a valid, unique
+    /// non-zero VMID, and `LK_INIT_LEVEL_KERNEL` initialization (`thread::init_early()` /
+    /// `thread_lists_init()`) has completed (pre-existing assumption of `Guest::create`).
     pub fn create() -> Result<Pin<UniquePtr<Guest>>, Status> {
         // Check that the CPU supports VHE.
         if arm64_get_boot_el() < 2 || !arm64_mmu_features_vhe() {
@@ -248,22 +202,29 @@ impl Guest {
         self.traps.insert_trap(kind, addr, len, port, key)
     }
 
+    /// Returns the guest physical address space.
+    pub fn address_space(&self) -> &GuestPhysicalAspace {
+        &self.gpa
+    }
+
     /// Returns the root `VmAddressRegion` of the guest physical address space.
     pub fn root_vmar(&self) -> RefPtr<VmAddressRegion> {
         self.gpa.root_vmar()
     }
 
-    /// Returns a mutable raw pointer to this `Guest`, for passing to `cpp_vcpu_create`.
-    ///
-    /// C++ never writes to the guest directly: it only reads its fields, or mutates its state
-    /// through Rust exports that take shared references and rely on interior mutability.
-    // TODO(https://fxbug.dev/572853263): Remove once `vcpu.cc` is ported to Rust.
-    #[inline]
-    pub fn as_ffi_mut(this: &Pin<UniquePtr<Self>>) -> *mut Self {
-        // SAFETY: `Pin<P>` is `#[repr(transparent)]` over `P`, and `UniquePtr::as_ptr` only
-        // reads the raw pointer without moving or dereferencing the pinned `UniquePtr<Self>`.
-        UniquePtr::as_ptr(unsafe { &*core::ptr::from_ref(this).cast::<UniquePtr<Self>>() })
-            .cast_mut()
+    /// Returns the traps of the guest.
+    pub fn traps(&self) -> &TrapMap {
+        &self.traps
+    }
+
+    /// Allocates a VPID for a VCPU of the guest.
+    pub fn try_alloc_vpid(&self) -> Result<u16, Status> {
+        self.vpid_allocator.try_alloc()
+    }
+
+    /// Frees a VPID allocated by `try_alloc_vpid`.
+    pub fn free_vpid(&self, vpid: u16) -> Result<(), Status> {
+        self.vpid_allocator.free(vpid)
     }
 }
 

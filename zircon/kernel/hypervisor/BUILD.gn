@@ -4,55 +4,45 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//build/zircon/zircon_cpu.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 source_set("hypervisor") {
-  public_deps = [ ":headers" ]
-
   sources = []
 
-  # On arm64 and x86, guests are implemented in Rust
-  # (arch/$zircon_cpu/hypervisor/guest.rs).
+  # On arm64 and x86, guests and VCPUs are implemented in Rust
+  # (arch/$zircon_cpu/hypervisor/), and no C++ code uses trap maps.
   if (current_cpu != "arm64" && current_cpu != "x64") {
-    sources += [ "guest_ffi.cc" ]
-  }
-
-  # On x86, VCPUs are implemented in Rust, and no C++ code uses trap maps.
-  if (current_cpu != "x64") {
     sources += [
-      "trap_map_ffi.cc",
+      "guest_ffi.cc",
       "vcpu_ffi.cc",
     ]
   }
   deps = [
     ":hypervisor-rs",
     "//zircon/kernel/arch/$zircon_cpu/hypervisor",
-    "//zircon/kernel/lib/fbl",
-    "//zircon/kernel/lib/ktl",
   ]
+  if (current_cpu != "arm64" && current_cpu != "x64") {
+    deps += [
+      "//zircon/kernel/lib/fbl",
+      "//zircon/kernel/lib/ktl",
+      "//zircon/kernel/object:headers",
+    ]
+  }
 }
 
 kernel_rust_mod("hypervisor-rs") {
   sources = [
     "aspace.rs",
-    "aspace_ffi.rs",
     "cpu.rs",
     "hypervisor_unittest.rs",
     "interrupt_tracker.rs",
-    "interrupt_tracker_ffi.rs",
     "ktrace.rs",
-    "ktrace_ffi.rs",
     "mod.rs",
     "page.rs",
-    "page_ffi.rs",
     "state_invalidator.rs",
     "trap_map.rs",
   ]
-  if (current_cpu != "x64") {
-    sources += [ "trap_map_ffi.rs" ]
-  }
   deps = [
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
@@ -70,22 +60,6 @@ kernel_rust_mod("hypervisor-rs") {
     "//zircon/kernel/lib/arch:arch-rs",
     "//zircon/kernel/lib/unittest:unittest-rs",
   ]
-}
-
-library_headers("headers") {
-  headers = []
-  public_deps = [
-    # <hypervisor/trap_map.h> has #include <object/port_dispatcher.h>.
-    "//zircon/kernel/object:headers",
-
-    # <hypervisor/aspace.h> has #include <vm/vm_aspace.h>.
-    "//zircon/kernel/vm:headers",
-  ]
-  if (zircon_cpu == "arm64") {
-    # <arch/arm64/include/arch/hypervisor.h> embeds
-    # bitmap::RawBitmapGeneric (`lr_tracker_`).
-    public_deps += [ "//zircon/system/ulib/bitmap" ]
-  }
 }
 
 group("kernel-tests") {

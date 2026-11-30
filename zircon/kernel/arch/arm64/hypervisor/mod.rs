@@ -7,8 +7,14 @@
 //! ARM64 hypervisor support.
 
 mod el2_cpu_state;
+pub mod el2_state;
 pub mod gic;
 pub mod guest;
-mod guest_ffi;
+pub mod vcpu;
 pub mod vmexit;
-mod vmexit_ffi;
+
+/// Virtual timer interrupt vector (PPI). See CoreLink GIC-400, Section 2.3.2 PPIs.
+pub const TIMER_VECTOR: u32 = 27;
+/// Number of virtual interrupt vectors tracked per VCPU.
+pub const NUM_INTERRUPTS: usize = 256;
+zr::static_assert!((TIMER_VECTOR as usize) < NUM_INTERRUPTS);

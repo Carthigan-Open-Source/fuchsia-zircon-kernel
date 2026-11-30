@@ -10,8 +10,6 @@ use crate::ksync_kernel::{KSpinlock, TrackedSpinlock};
 use core::convert::Infallible;
 use core::ffi::c_void;
 use core::mem::offset_of;
-#[cfg(not(target_arch = "x86_64"))]
-use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 use fbl::{
     Recyclable, RefPtr, UniquePtr, WavlTree, WavlTreeContainable, WavlTreeKeyable, WavlTreeNode,
@@ -62,7 +60,7 @@ fn valid_range(kind: u32, addr: zx_gpaddr_t, len: usize) -> bool {
 /// Blocks on allocation if all `MAX_PACKETS_PER_RANGE` packets are outstanding.
 #[pin_data]
 #[repr(C)]
-pub struct BlockingPortAllocator {
+struct BlockingPortAllocator {
     allocator: PortAllocator,
     #[pin]
     semaphore: Semaphore,
@@ -74,7 +72,7 @@ static_assert!(offset_of!(BlockingPortAllocator, allocator) == 0);
 
 impl BlockingPortAllocator {
     /// Creates an in-place pinned initializer for `BlockingPortAllocator`.
-    pub fn new() -> impl PinInit<Self, Infallible> {
+    fn new() -> impl PinInit<Self, Infallible> {
         pin_init!(Self {
             allocator: PortAllocator::new(Self::free_packet),
             semaphore <- Semaphore::new(MAX_PACKETS_PER_RANGE as i64),
@@ -102,7 +100,7 @@ impl BlockingPortAllocator {
     }
 
     /// Waits on the semaphore and allocates a `PortPacket` from the cache.
-    pub fn alloc_blocking(&self) -> Option<NonNull<PortPacket>> {
+    fn alloc_blocking(&self) -> Option<NonNull<PortPacket>> {
         ktrace_vcpu(VcpuBlockOp::Block, VcpuMeta::Port);
         let result = self.semaphore.wait(&Deadline::infinite());
         ktrace_vcpu(VcpuBlockOp::Unblock, VcpuMeta::Port);
@@ -113,7 +111,7 @@ impl BlockingPortAllocator {
     }
 
     /// Allocates a `PortPacket` from the cache without waiting on the semaphore.
-    pub(super) fn alloc(&self) -> Option<NonNull<PortPacket>> {
+    fn alloc(&self) -> Option<NonNull<PortPacket>> {
         let this = NonNull::from(self);
         // `this` is both the packet's identity token (`handle`) and its `PortAllocator`.
         // `BlockingPortAllocator` cancels all queued packets in `Trap::recycle` before being
@@ -143,7 +141,7 @@ impl BlockingPortAllocator {
     /// `port_packet` must have been allocated by this `BlockingPortAllocator` and not yet freed,
     /// must not be linked in any list, must be exclusively owned by the caller, and must not be
     /// accessed again afterwards.
-    pub unsafe fn free(&self, port_packet: NonNull<PortPacket>) {
+    unsafe fn free(&self, port_packet: NonNull<PortPacket>) {
         // SAFETY: The caller guarantees `port_packet` was returned by `alloc` (which leaked it
         // from an `object_cache::UniquePtr<PortPacket>` allocated from `self.cache`), has not yet
         // been freed, is unlinked and exclusively owned, and is not accessed again, so dropping
@@ -231,14 +229,6 @@ impl Trap {
             key,
             port_allocator <- BlockingPortAllocator::new(),
         })
-    }
-
-    /// Returns the root heap allocation pointer for `self` without narrowing provenance through a
-    /// shared reference.
-    #[cfg(not(target_arch = "x86_64"))]
-    #[inline]
-    pub(super) fn as_mut_ptr(&self) -> *mut Self {
-        self.self_ptr.as_ptr()
     }
 
     /// Queues `packet` on the trap's port, optionally invalidating `invalidator` first.
@@ -334,9 +324,6 @@ impl LockClass for TrapMapLockClass {
 
 /// Contains all the traps within a guest.
 #[pin_data]
-// On architectures other than x86, the C++ `hypervisor::TrapMap` in `<hypervisor/trap_map.h>`
-// stores a `TrapMap` in place, so its layout must match the C++ storage.
-#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
 pub struct TrapMap {
     #[pin]
     lock: KSpinlock<TrapMapLockClass>,
@@ -347,14 +334,14 @@ pub struct TrapMap {
     io_traps: KCell<TrapTree, TrapMapLockClass>,
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-static_assert!(offset_of!(TrapMap, lock) == 0);
-#[cfg(not(target_arch = "x86_64"))]
-static_assert!(offset_of!(TrapMap, mem_traps) == size_of::<TrackedSpinlock>().next_multiple_of(8));
-#[cfg(not(target_arch = "x86_64"))]
-static_assert!(size_of::<TrapMap>() == size_of::<TrackedSpinlock>().next_multiple_of(8) + 24);
-#[cfg(not(target_arch = "x86_64"))]
-static_assert!(align_of::<TrapMap>() == 8);
+// SAFETY: `TrapMap` uniquely owns all `UniquePtr<Trap>` entries in `mem_traps` (and `io_traps` on
+// x86_64), where `Trap: Send + Sync` and `Trap::recycle` frees via `kalloc`'s cross-thread
+// allocator after thread-safe `PortDispatcher` cancellation; `KSpinlock` is `Send + Sync`.
+unsafe impl Send for TrapMap {}
+// SAFETY: Shared references synchronize all `mem_traps`/`io_traps` accesses via `self.lock`, and
+// `find_trap` only projects `&Trap` (`Trap: Sync`) for entries that remain live and unremoved
+// until `TrapMap` is exclusively dropped.
+unsafe impl Sync for TrapMap {}
 
 impl TrapMap {
     /// Creates an in-place pinned initializer for `TrapMap`.

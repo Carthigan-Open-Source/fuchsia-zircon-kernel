@@ -4,14 +4,17 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// On x86, VCPUs are implemented in Rust.
+// On x86 and arm64, VCPUs are implemented in Rust.
 #[cfg(target_arch = "x86_64")]
 pub use crate::arch_rs::x86::hypervisor::vcpu::Vcpu;
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+pub use crate::arch_rs::arm64::hypervisor::vcpu::Vcpu;
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub use facade::Vcpu;
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod facade {
     use crate::object::guest::Guest;
     use core::pin::Pin;
@@ -21,18 +24,12 @@ mod facade {
         zx_info_vcpu_t, zx_port_packet_t, zx_status_t, zx_vaddr_t, zx_vcpu_io_t, zx_vcpu_state_t,
     };
 
-    // On arm64, `Guest` is a Rust type containing fields that are not FFI-safe. It is only passed
-    // by pointer, and C++ accesses it through the layout-compatible C++ `Guest`.
-    #[cfg_attr(target_arch = "aarch64", allow(improper_ctypes))]
     unsafe extern "C" {
         fn cpp_vcpu_create(
             guest: *mut Guest,
             entry: zx_vaddr_t,
             vcpu_out: *mut *mut Vcpu,
         ) -> zx_status_t;
-    }
-
-    unsafe extern "C" {
         fn cpp_vcpu_destroy(vcpu: *mut Vcpu);
         fn cpp_vcpu_enter(vcpu: *mut Vcpu, packet: *mut zx_port_packet_t) -> zx_status_t;
         fn cpp_vcpu_kick(vcpu: *mut Vcpu);
@@ -71,18 +68,24 @@ mod facade {
         ///
         /// # Safety
         ///
-        /// The caller must ensure that `guest`'s pointee outlives the returned `Vcpu`, which
-        /// refers to it, and that this is called in a normal thread context (`!ints_disabled()`,
-        /// `!blocking_disallowed()`, and no spinlocks or active `ChainLockTransaction` held on
-        /// the calling thread).
+        /// The caller must ensure:
+        ///
+        /// - `guest` was created via [`Guest::create`], its pointee outlives the returned `Vcpu`,
+        ///   and no conflicting `&mut Guest` references exist while the returned `Vcpu` is alive.
+        /// - This function is called in a normal running kernel thread context (`!ints_disabled()`,
+        ///   `!blocking_disallowed()`, and no spinlocks or active `ChainLockTransaction` held on
+        ///   the calling thread).
+        /// - Either the calling thread is detached, or the returned `Vcpu` is dropped before the
+        ///   calling thread exits.
         pub unsafe fn create(
             guest: &Pin<UniquePtr<Guest>>,
             entry: zx_vaddr_t,
         ) -> Result<Pin<UniquePtr<Self>>, Status> {
             let mut vcpu_raw = core::ptr::null_mut();
             // SAFETY: `Guest::as_ffi_mut(guest)` is a valid `Guest` pointer for the lifetime of
-            // `guest`'s pointee, and `vcpu_raw` is a valid out-pointer to receive the created
-            // `Vcpu*` on `ZX_OK`.
+            // `guest`'s pointee, `vcpu_raw` is a valid out-pointer to receive the created `Vcpu*`
+            // on `ZX_OK`, and the caller guarantees a normal running kernel thread context where
+            // either the thread is detached or the returned `Vcpu` is dropped before thread exit.
             let status = unsafe { cpp_vcpu_create(Guest::as_ffi_mut(guest), entry, &mut vcpu_raw) };
             Status::ok(status)?;
             // SAFETY: `cpp_vcpu_create` succeeded and returned a non-null owning `Vcpu*` released
