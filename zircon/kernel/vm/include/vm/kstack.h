@@ -40,7 +40,6 @@ class KernelStack {
   // Returns the stack to its pre-Init() state.
   zx_status_t Teardown();
 
-  vaddr_t base() const;
   vaddr_t top() const;
 #if __has_feature(safe_stack)
   vaddr_t unsafe_base() const;
@@ -48,7 +47,6 @@ class KernelStack {
 #endif
 #if __has_feature(shadow_call_stack)
   vaddr_t shadow_call_base() const;
-  vaddr_t shadow_call_top() const;
 #endif
 
  private:
@@ -76,7 +74,6 @@ void rust_kernel_stack_destroy(KernelStack* stack);
 zx_status_t rust_kernel_stack_init(KernelStack* stack);
 void rust_kernel_stack_dump_info(const KernelStack* stack, int debug_level);
 zx_status_t rust_kernel_stack_teardown(KernelStack* stack);
-vaddr_t rust_kernel_stack_base(const KernelStack* stack);
 vaddr_t rust_kernel_stack_top(const KernelStack* stack);
 #if __has_feature(safe_stack)
 vaddr_t rust_kernel_stack_unsafe_base(const KernelStack* stack);
@@ -84,7 +81,6 @@ vaddr_t rust_kernel_stack_unsafe_top(const KernelStack* stack);
 #endif
 #if __has_feature(shadow_call_stack)
 vaddr_t rust_kernel_stack_shadow_call_base(const KernelStack* stack);
-vaddr_t rust_kernel_stack_shadow_call_top(const KernelStack* stack);
 #endif
 
 }  // extern "C"
@@ -101,8 +97,6 @@ inline void KernelStack::DumpInfo(int debug_level) const {
 
 inline zx_status_t KernelStack::Teardown() { return rust_kernel_stack_teardown(this); }
 
-inline vaddr_t KernelStack::base() const { return rust_kernel_stack_base(this); }
-
 inline vaddr_t KernelStack::top() const { return rust_kernel_stack_top(this); }
 
 #if __has_feature(safe_stack)
@@ -114,10 +108,6 @@ inline vaddr_t KernelStack::unsafe_top() const { return rust_kernel_stack_unsafe
 #if __has_feature(shadow_call_stack)
 inline vaddr_t KernelStack::shadow_call_base() const {
   return rust_kernel_stack_shadow_call_base(this);
-}
-
-inline vaddr_t KernelStack::shadow_call_top() const {
-  return rust_kernel_stack_shadow_call_top(this);
 }
 #endif
 

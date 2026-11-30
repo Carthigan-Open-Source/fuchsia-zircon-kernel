@@ -9,6 +9,10 @@
 // A kernel compiled with the `kubsan` variant should be able to detect
 // each of them.
 //
+// These helpers remain in C++ because they test Clang's `kubsan` instrumentation
+// (`-fsanitize=undefined`, `-fsanitize=nullability`, `-fsanitize=implicit-integer-truncation`),
+// which `rustc` does not support.
+//
 // Most of the functions use inline assembly as an attempt to avoid the compiler
 // from optimizing the operations away or throwing warnings.
 

@@ -45,6 +45,14 @@ unsafe extern "C" {
     /// `[start, start + len)` must be a valid mapped virtual address range.
     pub fn arm64_clean_cache_range_pou(start: usize, len: usize);
 
+    /// Synchronize the instruction and data caches over a range of memory.
+    ///
+    /// Implemented in assembly (`zircon/kernel/arch/arm64/cache-ops.S`).
+    ///
+    /// # Safety
+    /// `[start, start + len)` must be a valid mapped virtual address range.
+    pub fn arch_sync_cache_range(start: usize, len: usize);
+
     /// Invalidate the instruction cache over a virtual address range.
     ///
     /// Implemented in assembly (`zircon/kernel/lib/arch/arm64/cache-ops.S`).

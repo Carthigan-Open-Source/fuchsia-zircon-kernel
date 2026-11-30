@@ -9453,6 +9453,26 @@ pub unsafe fn get_shadow_call_base(thread: *const Thread) -> usize {
     }
 }
 
+/// Returns the shadow call stack top for `thread`, or 0 if shadow call stacks are disabled.
+///
+/// # Safety
+///
+/// As for [`get_stack_top`].
+#[inline(always)]
+pub unsafe fn get_shadow_call_top(thread: *const Thread) -> usize {
+    #[cfg(sanitize = "shadow-call-stack")]
+    {
+        // SAFETY: The caller guarantees `thread` is valid and that the requirements of
+        // `Thread::stack` hold.
+        unsafe { Thread::stack(thread) }.shadow_call_top()
+    }
+    #[cfg(not(sanitize = "shadow-call-stack"))]
+    {
+        let _ = thread;
+        0
+    }
+}
+
 /// Returns the unsafe stack top for `thread`, or 0 if safe-stack is disabled.
 ///
 /// # Safety

@@ -7,15 +7,8 @@
 #ifndef ZIRCON_KERNEL_DEBUGCOMMANDS_DEBUGCOMMANDS_FFI_H_
 #define ZIRCON_KERNEL_DEBUGCOMMANDS_DEBUGCOMMANDS_FFI_H_
 
-#include <stdint.h>
-
 extern "C" {
 
-void cpp_before_stack_overflow(const char* what);
-int cpp_crash_stackstomp();
-int cpp_crash_shadow_call_stack_stomp();
-uint8_t cpp_read_byte(const uint8_t* p);
-int cpp_crash_assert();
 int cpp_crash_stack_guard();
 
 #if __has_feature(undefined_behavior_sanitizer)

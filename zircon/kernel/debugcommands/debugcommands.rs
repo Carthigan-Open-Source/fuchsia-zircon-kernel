@@ -11,22 +11,26 @@
 mod debugcommands_ffi;
 mod undefined_behavior;
 
-use core::ffi::{CStr, c_int, c_void};
+use core::ffi::{c_char, c_int, c_void};
+use core::mem::MaybeUninit;
 use core::ptr::{with_exposed_provenance, with_exposed_provenance_mut};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use kprint::{kprint, kprintln};
 use zx_status::Status;
 
+use crate::arch_rs::ops::sync_cache_range;
+use crate::arch_rs::{ZX_TLS_STACK_GUARD_OFFSET, get_current_compiler_thread_pointer};
 use crate::console::{CMD_AVAIL_ALWAYS, CMD_AVAIL_NORMAL, CmdArgs, static_command};
-use crate::debugcommands::debugcommands_ffi::{
-    arch_sync_cache_range, cpp_before_stack_overflow, cpp_crash_assert,
-    cpp_crash_shadow_call_stack_stomp, cpp_crash_stack_guard, cpp_crash_stackstomp,
-};
-use crate::kernel::thread::{sleep_relative, spawn};
+use crate::debugcommands::debugcommands_ffi::cpp_crash_stack_guard;
+use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
+#[cfg(sanitize = "shadow-call-stack")]
+use crate::kernel::thread::get_shadow_call_top;
+use crate::kernel::thread::{current_get, get_stack_base, get_stack_top, sleep_relative, spawn};
 use crate::kernel::types::PAddr;
 use crate::platform_rs::timer::{DurationMono, InstantMono};
-use crate::top::debug::rust_debug_crash_panic;
+use crate::thread_stack::internal::MACHINE_STACK_SIZE;
+use crate::top::debug::{assert_fail_msg, get_frame, rust_debug_crash_panic};
 use crate::user_memory::UserMemory;
 use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER,
@@ -429,15 +433,57 @@ fn recurse() -> c_int {
     self_fn().wrapping_add(1)
 }
 
-fn before_stack_overflow(what: &CStr) {
-    // SAFETY: `what.as_ptr()` is a valid NUL-terminated C string.
-    unsafe {
-        cpp_before_stack_overflow(what.as_ptr());
-    }
+// The stack guard slot at `ZX_TLS_STACK_GUARD_OFFSET` from the thread pointer holds a `usize`, so
+// the offset must keep that slot `usize`-aligned.
+zr::static_assert!(
+    ZX_TLS_STACK_GUARD_OFFSET.unsigned_abs().is_multiple_of(core::mem::align_of::<usize>())
+);
+
+/// Prints the current stack bounds, thread pointer, and stack guard before a deliberate stack
+/// overflow.
+///
+/// # Safety
+///
+/// Must be called from a constructed kernel thread (after `ConstructFirstThread`), so that
+/// `current_get()` returns a live `Thread` whose stack is not concurrently initialized or torn
+/// down, and whose thread pointer locates an initialized stack guard slot.
+unsafe fn before_stack_overflow(what: &str) {
+    let thread = current_get();
+    // SAFETY: The caller guarantees `thread` is the live, constructed current `Thread`, so its
+    // stack is not concurrently initialized or torn down while `get_stack_base` and
+    // `get_stack_top` read its bounds.
+    let (stack_base, stack_top) = unsafe { (get_stack_base(thread), get_stack_top(thread)) };
+    let (tp, stack_guard) = {
+        let _preempt_disable = AutoPreemptDisabler::new();
+        let tp = get_current_compiler_thread_pointer();
+        // SAFETY: Preemption is disabled via `AutoPreemptDisabler`, so on x86_64 this thread cannot
+        // migrate CPUs (and its CPU cannot go offline) while dereferencing the per-CPU pointer.
+        // The caller guarantees a constructed thread, so `ZX_TLS_STACK_GUARD_OFFSET` from `tp`
+        // locates the non-null, initialized `usize` stack guard slot, which is `usize`-aligned
+        // (asserted above) and is not written while this thread runs on an online CPU, so no
+        // concurrent write can race with this read.
+        let stack_guard = unsafe {
+            *tp.wrapping_byte_offset(ZX_TLS_STACK_GUARD_OFFSET).cast_const().cast::<usize>()
+        };
+        (tp, stack_guard)
+    };
+    kprintln!(
+        "{:s} from {:p} in [{:#x}, {:#x}) $tp {:p} stack_guard {:#x}...",
+        what,
+        get_frame!(),
+        stack_base,
+        stack_top,
+        tp,
+        stack_guard,
+    );
 }
 
-fn crash_recurse() -> c_int {
-    before_stack_overflow(c"Recursing");
+/// # Safety
+///
+/// As for [`before_stack_overflow`].
+unsafe fn crash_recurse() -> c_int {
+    // SAFETY: The caller guarantees this runs on a constructed kernel thread.
+    unsafe { before_stack_overflow("Recursing") };
 
     recurse();
 
@@ -446,14 +492,86 @@ fn crash_recurse() -> c_int {
     0
 }
 
-fn crash_stackstomp() -> c_int {
-    // SAFETY: Intentionally overflows the kernel stack in test-only crash command.
-    unsafe { cpp_crash_stackstomp() }
+/// Size of each stack chunk that `stomp_stack` fills. It is well under the 4 KiB guard page, yet
+/// large enough that recursion exhausts the machine stack long before the 4 KiB shadow call stack.
+const STOMP_CHUNK_SIZE: usize = 256;
+
+/// Fills `size` bytes of stack with `0xdb`, in `STOMP_CHUNK_SIZE`-byte frames, then sleeps.
+#[inline(never)]
+fn stomp_stack(size: usize) {
+    let mut death = [MaybeUninit::<u8>::uninit(); STOMP_CHUNK_SIZE];
+    let fill = size.min(STOMP_CHUNK_SIZE);
+    death[..fill].fill(MaybeUninit::new(0xdb));
+    // Hide the buffer from the optimizer, which would otherwise delete the dead stores.
+    core::hint::black_box(&mut death);
+    if size > STOMP_CHUNK_SIZE {
+        stomp_stack(size - STOMP_CHUNK_SIZE);
+    } else {
+        let _ = sleep_relative(DurationMono::from_micros(1));
+    }
+    // Keep the buffer live after the call so the compiler cannot delete the stores or tail-call
+    // optimize `stomp_stack`.
+    core::hint::black_box(&mut death);
 }
 
-fn crash_shadow_call_stack_stomp() -> c_int {
-    // SAFETY: Intentionally overflows the shadow call stack in test-only crash command.
-    unsafe { cpp_crash_shadow_call_stack_stomp() }
+/// # Safety
+///
+/// As for [`before_stack_overflow`].
+unsafe fn crash_stackstomp() -> c_int {
+    // SAFETY: The caller guarantees this runs on a constructed kernel thread.
+    unsafe { before_stack_overflow("Stomping stack") };
+
+    for i in 0..(MACHINE_STACK_SIZE as usize * 2) {
+        stomp_stack(i);
+    }
+
+    kprintln!("survived.");
+
+    0
+}
+
+/// # Safety
+///
+/// As for [`before_stack_overflow`]. When shadow call stacks are in use, this permanently
+/// corrupts the platform-reserved shadow call stack register, so it must only be called to
+/// deliberately crash the kernel.
+unsafe fn crash_shadow_call_stack_stomp() -> c_int {
+    #[cfg(not(sanitize = "shadow-call-stack"))]
+    {
+        kprintln!("Shadow call stack not in use.");
+        -1
+    }
+    #[cfg(sanitize = "shadow-call-stack")]
+    {
+        // SAFETY: The caller guarantees this runs on a constructed kernel thread.
+        unsafe { before_stack_overflow("Overflowing shadow call stack") };
+
+        // Just warp it straight to the edge so the next spill will overflow.
+        // SAFETY: The caller guarantees `current_get()` is the live, constructed current
+        // `Thread`, whose stack is not concurrently initialized or torn down during this call.
+        let top = unsafe { get_shadow_call_top(current_get()) };
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: Intentionally warps the shadow call stack pointer (`x18`) to the top of the
+        // shadow call stack in this test-only crash command so the next spill overflows.
+        unsafe {
+            core::arch::asm!("mov x18, {}", in(reg) top);
+        }
+        #[cfg(target_arch = "riscv64")]
+        // SAFETY: Intentionally warps the shadow call stack pointer (`gp`) to the top of the
+        // shadow call stack in this test-only crash command so the next spill overflows.
+        unsafe {
+            core::arch::asm!("mv gp, {}", in(reg) top);
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+        compile_error!("Unsupported architecture for shadow call stack");
+
+        // Cause some calls that definitely use the shadow call stack.
+        let _ = sleep_relative(DurationMono::from_micros(1));
+
+        kprintln!("survived.");
+
+        0
+    }
 }
 
 fn has_user_code_execution_protection() -> bool {
@@ -587,11 +705,11 @@ fn crash_user_execute() -> c_int {
 
     // SAFETY: `mem.base()..mem.base() + USER_MEMORY_SIZE` is a valid mapped user page.
     unsafe {
-        arch_sync_cache_range(mem.base(), USER_MEMORY_SIZE);
+        sync_cache_range(mem.base(), USER_MEMORY_SIZE);
     }
 
     kprintln!("about to crash..");
-    // SAFETY: `p` was checked to be non-null at line 583; intentionally jumps to a userspace
+    // SAFETY: `p` was checked to be non-null above; intentionally jumps to a userspace
     // address from kernel context to trigger a SMEP/PXN/SUM execution fault.
     unsafe {
         let user_func = core::mem::transmute::<*const u8, unsafe extern "C" fn()>(p);
@@ -599,6 +717,25 @@ fn crash_user_execute() -> c_int {
     }
     kprintln!("executed userspace code from a kernel context; did not crash.");
     0
+}
+
+/// Marked with `#[sanitize(address = "off")]` (and `#[inline(never)]`) because this will be called
+/// with a pointer to user memory.
+///
+/// # Safety
+///
+/// The caller must pass a non-null `pointer` that is either valid to read a `u8` from, or (in a
+/// fault-injection test) a user address whose read from kernel context is expected to fault.
+#[cfg(not(target_arch = "aarch64"))]
+#[sanitize(address = "off")]
+#[inline(never)]
+unsafe fn read_byte(pointer: *const u8) -> u8 {
+    // Dereference directly rather than calling `core::ptr::read_volatile`, which carries KASAN
+    // instrumentation under `-Zsanitizer=address` and is not inlined into this unsanitized
+    // function, so its shadow-memory check would fault on the user address first.
+    // SAFETY: The caller guarantees `pointer` is non-null and either valid to read or a user
+    // address whose read is intended to fault.
+    unsafe { *pointer }
 }
 
 fn crash_user_read() -> c_int {
@@ -630,7 +767,7 @@ fn crash_user_read() -> c_int {
         kprintln!("about to crash..");
         // SAFETY: Intentionally reads a userspace address directly from kernel context to trigger a
         // SMAP/PAN/SUM read fault.
-        let b = unsafe { crate::debugcommands::debugcommands_ffi::cpp_read_byte(p) };
+        let b = unsafe { read_byte(p) };
 
         kprintln!("read {:02x}; did not crash.", b);
         -1
@@ -676,9 +813,19 @@ fn crash_pmm_use_after_free() -> c_int {
     -1
 }
 
-fn crash_assert() -> c_int {
-    // SAFETY: Intentionally triggers a C++ `ASSERT_MSG` failure.
-    unsafe { cpp_crash_assert() }
+fn crash_assert() -> ! {
+    const VALUE: c_int = 42;
+    // SAFETY: `file`, `expression`, and `fmt` are valid non-null NUL-terminated C strings, and
+    // `VALUE` (`c_int`) matches the `%d` format specifier in `fmt`.
+    unsafe {
+        assert_fail_msg(
+            concat!(file!(), "\0").as_ptr().cast::<c_char>(),
+            line!() as c_int,
+            c"VALUE == 0".as_ptr(),
+            c"value %d\n".as_ptr(),
+            VALUE,
+        )
+    }
 }
 
 fn crash_stack_guard() -> c_int {
@@ -745,7 +892,8 @@ fn crash_syscall_instruction() -> c_int {
 
 /// # Safety
 ///
-/// `argv` must point to `argc` valid `CmdArgs` elements.
+/// `argv` must point to `argc` valid `CmdArgs` elements, and this must be called from a
+/// constructed kernel thread (as the console dispatcher does for `CMD_AVAIL_NORMAL` commands).
 unsafe extern "C" fn cmd_crash(argc: c_int, argv: *const CmdArgs, _flags: u32) -> c_int {
     // SAFETY: The console dispatcher guarantees `argv` points to `argc` valid `CmdArgs` elements.
     let args = unsafe { core::slice::from_raw_parts(argv, argc as usize) };
@@ -798,9 +946,13 @@ unsafe extern "C" fn cmd_crash(argc: c_int, argv: *const CmdArgs, _flags: u32) -
                 crash_deref(false)
             }
         }
-        "stackstomp" => crash_stackstomp(),
-        "shadow_call_stack_stomp" => crash_shadow_call_stack_stomp(),
-        "recurse" => crash_recurse(),
+        // SAFETY: This function's caller guarantees a constructed kernel thread.
+        "stackstomp" => unsafe { crash_stackstomp() },
+        // SAFETY: This function's caller guarantees a constructed kernel thread, and this command
+        // exists to deliberately crash the kernel.
+        "shadow_call_stack_stomp" => unsafe { crash_shadow_call_stack_stomp() },
+        // SAFETY: This function's caller guarantees a constructed kernel thread.
+        "recurse" => unsafe { crash_recurse() },
         "user_read" => crash_user_read(),
         "user_execute" => crash_user_execute(),
         "pmm_use_after_free" => crash_pmm_use_after_free(),

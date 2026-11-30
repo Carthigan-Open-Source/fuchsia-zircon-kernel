@@ -92,8 +92,7 @@ pub extern "C" fn arch_invalidate_cache_range(start: usize, len: usize) {
 }
 
 /// Synchronize the instruction and data cache across all CPUs.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_sync_cache_range(start: usize, len: usize) {
+pub fn arch_sync_cache_range(start: usize, len: usize) {
     if super::vm::is_kernel_address(start) {
         arch_clean_cache_range(start, len);
     }

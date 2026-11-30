@@ -4,17 +4,10 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use core::ffi::{c_char, c_int};
+use core::ffi::c_int;
 
 unsafe extern "C" {
-    pub(super) fn cpp_before_stack_overflow(what: *const c_char);
-    pub(super) fn cpp_crash_stackstomp() -> c_int;
-    pub(super) fn cpp_crash_shadow_call_stack_stomp() -> c_int;
-    #[cfg(not(target_arch = "aarch64"))]
-    pub(super) fn cpp_read_byte(p: *const u8) -> u8;
-    pub(super) fn cpp_crash_assert() -> c_int;
     pub(super) fn cpp_crash_stack_guard() -> c_int;
-    pub(super) fn arch_sync_cache_range(start: usize, len: usize);
 }
 
 #[cfg(ubsan)]

@@ -132,6 +132,29 @@ pub unsafe fn clean_cache_range(start: *const u8, len: usize) {
     }
 }
 
+/// Synchronizes the instruction and data caches for `[start, start + len)`.
+///
+/// # Safety
+///
+/// `[start, start + len)` must be a valid mapped virtual address range in the current address
+/// space for the duration of the call.
+#[inline(always)]
+pub unsafe fn sync_cache_range(start: usize, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        super::x86::cache::arch_sync_cache_range(start, len);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: The caller guarantees `[start, start + len)` is a valid mapped range.
+        unsafe { super::arm64::cache::arch_sync_cache_range(start, len) };
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        super::riscv64::cache::arch_sync_cache_range(start, len);
+    }
+}
+
 /// Returns the architecture-specific VM feature flags (`ZX_VM_FEATURE_*`).
 #[inline(always)]
 pub fn arch_vm_features() -> u32 {

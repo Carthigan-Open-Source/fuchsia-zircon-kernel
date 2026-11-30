@@ -18,12 +18,6 @@ pub extern "C" fn arch_icache_line_size() -> u32 {
     cache::arch_icache_line_size()
 }
 
-/// FFI wrapper for `arch_sync_cache_range`.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_sync_cache_range(start: usize, len: usize) {
-    cache::arch_sync_cache_range(start, len);
-}
-
 /// FFI wrapper for `arch_invalidate_cache_range`.
 #[unsafe(no_mangle)]
 pub extern "C" fn arch_invalidate_cache_range(start: usize, len: usize) {

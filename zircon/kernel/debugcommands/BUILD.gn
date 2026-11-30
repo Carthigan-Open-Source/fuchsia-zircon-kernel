@@ -22,11 +22,8 @@ source_set("debugcommands") {
   public_deps = [ ":debugcommands-rs" ]
   deps = [
     "//zircon/kernel/lib/boot-options:boot-options-cli",
-    "//zircon/kernel/lib/console",
-    "//zircon/kernel/lib/page",
-    "//zircon/kernel/lib/thread-stack",
-    "//zircon/kernel/lib/unittest",
-    "//zircon/system/ulib/zircon-internal",
+    "//zircon/kernel/lib/libc:headers",
+    "//zircon/system/public",
   ]
 }
 
@@ -43,6 +40,9 @@ kernel_rust_mod("debugcommands-rs") {
     "//src/lib/zr",
     "//third_party/rust_crates:pin-init",
     "//zircon/kernel/lib/boot-options:boot-options-rs",
-    "//zircon/kernel/lib/page",
+    "//zircon/kernel/lib/console:console_rs",
+    "//zircon/kernel/lib/page:page-rs",
+    "//zircon/kernel/lib/thread-stack:thread-stack-rs",
+    "//zircon/kernel/lib/unittest:user-memory-rs",
   ]
 }

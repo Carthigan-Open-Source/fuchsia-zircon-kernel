@@ -459,12 +459,6 @@ extern "C" fn rust_kernel_stack_teardown(stack: &mut KernelStack) -> zx_status_t
     Status::result_into_raw(stack.teardown())
 }
 
-/// Forwards `KernelStack::base`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_kernel_stack_base(stack: &KernelStack) -> usize {
-    stack.base()
-}
-
 /// Forwards `KernelStack::top`.
 #[unsafe(no_mangle)]
 extern "C" fn rust_kernel_stack_top(stack: &KernelStack) -> usize {
@@ -490,11 +484,4 @@ extern "C" fn rust_kernel_stack_unsafe_top(stack: &KernelStack) -> usize {
 #[unsafe(no_mangle)]
 extern "C" fn rust_kernel_stack_shadow_call_base(stack: &KernelStack) -> usize {
     stack.shadow_call_base()
-}
-
-/// Forwards `KernelStack::shadow_call_top`.
-#[cfg(sanitize = "shadow-call-stack")]
-#[unsafe(no_mangle)]
-extern "C" fn rust_kernel_stack_shadow_call_top(stack: &KernelStack) -> usize {
-    stack.shadow_call_top()
 }
