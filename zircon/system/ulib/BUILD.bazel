@@ -12,6 +12,7 @@ test_suite(
         "//zircon/system/ulib/affine/rust:tests",
         "//zircon/system/ulib/affine/test:tests",
         "//zircon/system/ulib/bitmap/test:tests",
+        "//zircon/system/ulib/concurrent/rust:tests",
         "//zircon/system/ulib/concurrent/tests",
         "//zircon/system/ulib/debugdata/test:tests",
         "//zircon/system/ulib/fbl/test:tests",
@@ -49,6 +50,7 @@ test_suite(
 test_suite(
     name = "host_tests",
     tests = [
+        "//zircon/system/ulib/concurrent/rust:host_tests",
         "//zircon/system/ulib/concurrent/tests:host_tests",
         "//zircon/system/ulib/fbl/test:host_tests",
         "//zircon/system/ulib/hwreg/test:host_tests",

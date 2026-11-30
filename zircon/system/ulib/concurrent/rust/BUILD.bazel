@@ -1,0 +1,71 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":concurrent-rust-test-pkg"],
+    visibility = ["//zircon/system/ulib:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [":concurrent_host_test"],
+    visibility = ["//zircon/system/ulib:__pkg__"],
+)
+
+# TODO(https://fxbug.dev/570694755): The kernel build is not yet supported in
+# Bazel, so the kernel-only feature and `//zircon/kernel/arch:ffi` dependency
+# are emitted in GN via raw_attribute.
+# Provides `cpp_arch_yield`, the FFI shim for `arch::Yield()`.
+# @bazel2gn:raw_attribute:if (is_kernel) { features = [ "kernel" ] deps += [ "//zircon/kernel/arch:ffi" ] }
+rustc_library(
+    name = "concurrent",
+    srcs = [
+        "src/chainlock.rs",
+        "src/chainlock_guard.rs",
+        "src/chainlock_transaction.rs",
+        "src/common.rs",
+        "src/copy.rs",
+        "src/lib.rs",
+        "src/seqlock.rs",
+        "src/seqlock_payload.rs",
+    ],
+    edition = "2024",
+    link_deps = ["//zircon/system/ulib/concurrent"],
+    # Keep this in sync with the set of in-tree clients of libconcurrent.
+    visibility = [
+        "//zircon/kernel/lib/fasttime:__subpackages__",
+        "//zircon/kernel/lib/kconcurrent:__subpackages__",
+        "//zircon/kernel/object:__subpackages__",
+        "//zircon/system/ulib/concurrent:__subpackages__",
+    ],
+    deps = [
+        "//src/lib/zr",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "concurrent_test",
+    crate = ":concurrent",
+    tags = ["manual"],
+)
+
+wrap_host_rust_test(
+    name = "concurrent_host_test",
+    binary_name = "concurrent_test",
+)
+
+fx_unittest_package(
+    name = "concurrent-rust-test-pkg",
+    package_name = "concurrent-rust-test",
+    unit_tests = [":concurrent_test"],
+)
