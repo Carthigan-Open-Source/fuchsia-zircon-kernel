@@ -1300,7 +1300,11 @@ impl VmMapping {
     /// trimmed to these lengths as it should not be considered an error to call `map_range` past
     /// the VMO size in a resizable VMO or past the page containing the stream size in a
     /// `FAULT_BEYOND_STREAM_SIZE` VMO.
-    fn trimmed_object_range_locked(
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `object_token` witnesses ownership of this mapping's VMO's own lock.
+    unsafe fn trimmed_object_range_locked(
         &self,
         aspace_token: &LockToken<'_, VmAspaceLockClass>,
         object_token: &LockToken<'_, VmObjectLockClass>,
@@ -1309,7 +1313,8 @@ impl VmMapping {
     ) -> u64 {
         let vmo_offset = self.object_offset() + offset;
         let object = self.object_locked(aspace_token).as_ref().unwrap();
-        let vmo_size = object.size_locked(object_token);
+        // SAFETY: Per `# Safety`, `object_token` witnesses ownership of `object`'s own VMO lock.
+        let vmo_size = unsafe { object.size_locked(object_token) };
         if vmo_offset >= vmo_size {
             return 0;
         }
@@ -1317,12 +1322,11 @@ impl VmMapping {
         let mut trim_len = vmo_size - vmo_offset;
 
         if (self.flags() & flag::FAULT_BEYOND_STREAM_SIZE) != 0 {
-            let paged = object.as_paged();
-            debug_assert!(paged.is_some());
-            // SAFETY: `paged` is `Some`.
-            let paged = unsafe { paged.unwrap_unchecked() };
+            hint::cold_path();
+            let paged = object.as_paged().expect("FAULT_BEYOND_STREAM_SIZE requires a paged VMO");
             debug_assert!(paged.lock_is_held());
-            let stream_size_res = paged.saturating_stream_size_locked(object_token);
+            // SAFETY: Per `# Safety`, `object_token` witnesses ownership of `paged`'s own VMO lock.
+            let stream_size_res = unsafe { paged.saturating_stream_size_locked(object_token) };
             // Creating a fault-beyond-stream-size mapping should have allocated a SSM.
             debug_assert!(stream_size_res.is_some());
             let stream_size = stream_size_res.unwrap();
@@ -3131,12 +3135,16 @@ impl VmMapping {
                     // Trim our range to the current VMO size. Our mapping might exceed the VMO in
                     // the case where the VMO is resizable, and this should not be considered an
                     // error.
-                    let len = self.trimmed_object_range_locked(
-                        token,
-                        object_token,
-                        map_offset,
-                        len as u64,
-                    ) as usize;
+                    // SAFETY: `object_token` witnesses ownership of `paged`'s own VMO lock
+                    // (acquired above as `object_guard`).
+                    let len = unsafe {
+                        self.trimmed_object_range_locked(
+                            token,
+                            object_token,
+                            map_offset,
+                            len as u64,
+                        )
+                    } as usize;
                     if len == 0 {
                         return Err(Status::STOP);
                     }
@@ -3444,7 +3452,8 @@ impl VmMapping {
         //  * our object == `Some(paged)` since it's not `None`
         //  * our object cannot transition to `None` since we hold its lock.
         //
-        // SAFETY: `paged` is this mapping's object, and this mapping has no other
+        // SAFETY: `paged` is this mapping's object, `object_token` witnesses ownership of
+        // `paged`'s own lock (acquired above as `guard`), and this mapping has no other
         // `CurrentlyFaulting`. `va` is page-aligned and within this mapping, `additional_pages` is
         // less than `usize::MAX`, `deferred` was made for `paged`, and `page_request` does not hold
         // an active request. This mapping's aspace is a user or guest-physical aspace.
@@ -3486,10 +3495,11 @@ impl VmMapping {
         }
         // See comment in `page_fault_paged` for explanation.
         //
-        // SAFETY: `phys` is this mapping's object, and this mapping has no other
-        // `CurrentlyFaulting`. `va` is page-aligned and within this mapping, `additional_pages` is
-        // less than `usize::MAX`, and `phys` is not paged. This mapping's aspace is a user or
-        // guest-physical aspace.
+        // SAFETY: `phys` is this mapping's object, `object_token` witnesses ownership of `phys`'s
+        // own lock (acquired above as `guard`), and this mapping has no other `CurrentlyFaulting`.
+        // `va` is page-aligned and within this mapping, `additional_pages` is less than
+        // `usize::MAX`, and `phys` is not paged. This mapping's aspace is a user or guest-physical
+        // aspace.
         unsafe {
             self.page_fault_locked_object(
                 object_token,
@@ -3539,10 +3549,11 @@ impl VmMapping {
     ///
     /// # Safety
     ///
-    /// `object` is this mapping's object and this mapping has no other `CurrentlyFaulting`. `va` is
-    /// page-aligned and within this mapping, and `additional_pages` is less than `usize::MAX`. If
-    /// `object` is paged, `deferred` is `Some` and was made for it, and `page_request` does not
-    /// hold an active request. `self.aspace()` is a user or guest-physical aspace.
+    /// `object` is this mapping's object, `token` witnesses ownership of `object`'s own VMO lock,
+    /// and this mapping has no other `CurrentlyFaulting`. `va` is page-aligned and within this
+    /// mapping, and `additional_pages` is less than `usize::MAX`. If `object` is paged, `deferred`
+    /// is `Some` and was made for it, and `page_request` does not hold an active request.
+    /// `self.aspace()` is a user or guest-physical aspace.
     #[inline(always)]
     #[expect(clippy::too_many_arguments)]
     unsafe fn page_fault_locked_object<T: PageFaultObject>(
@@ -3624,13 +3635,15 @@ impl VmMapping {
         let num_protection_range_pages =
             range.region_top.wrapping_sub(va as u64) as usize / kernel_page::SIZE;
 
-        let mut vmo_size = object.size_locked(token);
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `object`'s own VMO lock.
+        let mut vmo_size = unsafe { object.size_locked(token) };
         if let Some(paged) = object.as_paged_object() {
             // If fault-beyond-stream-size is set, throw exception on memory accesses past the page
             // containing the user defined stream size.
             if (self.flags() & flag::FAULT_BEYOND_STREAM_SIZE) != 0 {
                 hint::cold_path();
-                if let Some(size) = paged.saturating_stream_size_locked(token) {
+                // SAFETY: Per `# Safety`, `token` witnesses ownership of `paged`'s own VMO lock.
+                if let Some(size) = unsafe { paged.saturating_stream_size_locked(token) } {
                     vmo_size = size;
                 }
             }
@@ -3734,10 +3747,14 @@ impl VmMapping {
 
                     // We looked up in order to write. Mark as modified. Only need to do this once.
                     if write && offset == 0 {
-                        // SAFETY: `mark_modified_locked` does not change the page lists, parent
-                        // links, parent limits, or sizes of the VMO hierarchy of `cursor`, or
-                        // acquire ancestor locks in that hierarchy.
-                        paged.mark_modified_locked(unsafe { cursor.as_mut().token_mut() });
+                        // SAFETY: `cursor` was created for `paged`, so `cursor.as_mut().token_mut()`
+                        // witnesses ownership of `paged`'s own VMO lock, and `mark_modified_locked`
+                        // does not change the page lists, parent links, parent limits, or sizes of
+                        // the VMO hierarchy of `cursor`, or acquire ancestor locks in that
+                        // hierarchy.
+                        unsafe {
+                            paged.mark_modified_locked(cursor.as_mut().token_mut());
+                        }
                     }
 
                     // If we read faulted, and lookup didn't say that this is always writable, then
@@ -3891,13 +3908,9 @@ impl VmMapping {
                         true,
                     )?;
                     if this.flags() & flag::FAULT_BEYOND_STREAM_SIZE != 0 {
-                        let original_stream_size;
-                        {
-                            ksync::lock!(let object_guard = paged.lock_ref().lock());
-                            let stream_size = paged.user_stream_size_locked(object_guard.token());
-                            debug_assert!(stream_size.is_some());
-                            original_stream_size = stream_size.unwrap();
-                        }
+                        let stream_size = paged.user_stream_size();
+                        debug_assert!(stream_size.is_some());
+                        let original_stream_size = stream_size.unwrap();
                         let stream_size_over_offset =
                             max(original_stream_size, this.object_offset()) - this.object_offset();
                         let stream_size_limited_by_map_size =
@@ -4039,8 +4052,8 @@ unsafe trait PageFaultObject: VmObjectInterface {
 }
 
 // SAFETY: `as_paged_object` returns `self` and `as_physical_object` returns `None`.
-// `size_locked` returns the size tracked by the C++ `VmObjectPaged`, which is the VMO's actual size
-// while the lock is held.
+// `size_locked` computes the size from `self.cow_pages.size_locked(token)` bounded by
+// `self.cow_range.len`, which is the VMO's actual size while the lock is held.
 unsafe impl PageFaultObject for VmObjectPaged {
     #[inline(always)]
     fn as_paged_object(&self) -> Option<&VmObjectPaged> {

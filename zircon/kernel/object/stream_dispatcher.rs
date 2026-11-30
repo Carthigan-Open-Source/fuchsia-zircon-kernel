@@ -172,7 +172,7 @@ impl StreamDispatcher {
             KernelHandle::create(|out| {
                 cpp_stream_dispatcher_create(
                     options.bits(),
-                    RefPtr::into_raw(vmo).cast_mut(),
+                    VmObjectPaged::into_raw(vmo),
                     RefPtr::into_raw(ssm).cast_mut(),
                     seek,
                     out,

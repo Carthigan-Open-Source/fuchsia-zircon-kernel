@@ -64,7 +64,7 @@ impl WavlTreeKeyable<Key> for Entry {
     /// immutable.
     unsafe fn get_key(&self) -> Key {
         Key {
-            vm_object_paged: self.vmo.as_raw().addr(),
+            vm_object_paged: core::ptr::from_ref(&*self.vmo).addr(),
             page_offset_in_vmo: self.mapping.object_offset() as usize,
         }
     }

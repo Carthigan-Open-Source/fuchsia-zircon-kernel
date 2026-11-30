@@ -2655,20 +2655,14 @@ impl VmAddressRegion {
         // property & not guaranteed atomic to the VMO.
         if mapping.flags() & flag::FAULT_BEYOND_STREAM_SIZE != 0 {
             let paged = vmo.as_paged().expect("vmo must be paged");
-            {
-                ksync::lock!(let vmo_guard = paged.lock_ref().lock());
-
-                let stream_size = paged
-                    .saturating_stream_size_locked(vmo_guard.token())
-                    .expect("stream_size must be set");
-                if vmo_offset > stream_size {
-                    hint::cold_path();
-                    return Err(Status::OUT_OF_RANGE);
-                }
-                if size as u64 > stream_size - vmo_offset {
-                    hint::cold_path();
-                    return Err(Status::OUT_OF_RANGE);
-                }
+            let stream_size = paged.saturating_stream_size().expect("stream_size must be set");
+            if vmo_offset > stream_size {
+                hint::cold_path();
+                return Err(Status::OUT_OF_RANGE);
+            }
+            if size as u64 > stream_size - vmo_offset {
+                hint::cold_path();
+                return Err(Status::OUT_OF_RANGE);
             }
         }
         match op {

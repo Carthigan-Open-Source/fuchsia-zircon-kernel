@@ -2510,8 +2510,9 @@ impl<'a> LookupCursor<'a> {
             // The object directly owns the page.
             debug_assert!(self.target_is_owner());
 
-            // SAFETY: `allocate_copy_page` returned `out_page` in the `OBJECT` state, and it is
-            // about to be added to `target` at `offset`.
+            // SAFETY: `self.token` witnesses ownership of `target`'s lock, and
+            // `allocate_copy_page` returned `out_page` in the `OBJECT` state about to be added to
+            // `target` at `offset`.
             unsafe {
                 target.update_dirty_state_locked(
                     &self.token,
@@ -2599,12 +2600,15 @@ impl<'a> LookupCursor<'a> {
         };
         debug_assert!(!old.is_page_or_ref());
         if unmap_zero_page {
-            target.range_change_update_locked(
-                &self.token,
-                VmCowRange::new(offset, ::page::SIZE as u64),
-                RangeChangeOp::UnmapZeroPage,
-                Some(deferred.as_mut()),
-            );
+            // SAFETY: `self.token` witnesses ownership of `target`'s own lock.
+            unsafe {
+                target.range_change_update_locked(
+                    &self.token,
+                    VmCowRange::new(offset, ::page::SIZE as u64),
+                    RangeChangeOp::UnmapZeroPage,
+                    Some(deferred.as_mut()),
+                );
+            }
         }
 
         // If asked to explicitly mark zero forks, and this is actually fork of the zero page, move
@@ -2629,7 +2633,9 @@ impl<'a> LookupCursor<'a> {
         // it could with no children and no paged_ref the pages cannot actually be referenced so any
         // cache operation is pointless.
         // The paged_ref could be null if the VmObjectPaged has been destroyed.
-        if let Some(paged) = target.get_paged_backlink_locked(&self.token)
+        // SAFETY: `self.token` witnesses ownership of `target`'s lock, and we only read the
+        // mapping cache policy without calling `RefPtr::from_ref` or `RefPtr::add_ref`.
+        if let Some(paged) = unsafe { target.get_paged_backlink_locked(&self.token) }
             // SAFETY: `paged` is `target`'s paged backlink so it shares `target`'s object lock,
             // which `self.token` witnesses.
             && unsafe { paged.vmo().get_mapping_cache_policy_locked(&self.token) }
@@ -2732,7 +2738,10 @@ impl<'a> LookupCursor<'a> {
         // could have been destroyed. We could be looking up a page via a lookup in a child after
         // the parent VmObjectPaged has gone away, so paged_ref could be null. Let the page source
         // handle any failures requesting the pages.
-        if let Some(paged) = owner.get_paged_backlink_locked(owner_token) {
+        // SAFETY: `owner_token` witnesses ownership of `owner`'s lock, and we only inspect
+        // borrowed metadata (`user_id` and `get_name_locked`) without calling `RefPtr::from_ref`
+        // or `RefPtr::add_ref`.
+        if let Some(paged) = unsafe { owner.get_paged_backlink_locked(owner_token) } {
             vmo_debug_info.vmo_id = paged.vmo().user_id();
             // Write the name in place, rather than into a second buffer that is then copied.
             // SAFETY: `paged` is `owner`'s paged backlink so it shares `owner`'s object lock,
@@ -2816,11 +2825,14 @@ impl<'a> LookupCursor<'a> {
 
         // As we know `target` is the owner there is no need to trim the requested range to any kind
         // of visible range, so just attempt to dirty the entire range.
-        let dirty_len = self.target.prepare_for_write_locked(
-            &self.token,
-            VmCowRange::new(self.offset, (::page::SIZE as u64) * max_request_pages),
-            page_request,
-        )?;
+        // SAFETY: `self.token` witnesses ownership of `self.target`'s own lock.
+        let dirty_len = unsafe {
+            self.target.prepare_for_write_locked(
+                &self.token,
+                VmCowRange::new(self.offset, (::page::SIZE as u64) * max_request_pages),
+                page_request,
+            )
+        }?;
         // If success is claimed then it must be the case that at least one page was dirtied,
         // allowing us to make progress.
         debug_assert!(dirty_len != 0 && dirty_len <= max_request_pages * (::page::SIZE as u64));
@@ -4293,6 +4305,7 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
+    /// * `token` must witness ownership of `self`'s own `VmCowPages` lock.
     /// * Every page in `pages` must be a live `VmPage` in the `ALLOC` state that is exclusively
     ///   owned by the caller and is not in any page queue or container.
     /// * If `zero` is true, each page's physical frame must be writable in the physmap with no
@@ -4341,12 +4354,15 @@ impl VmCowPages {
 
         if let Some(deferred) = deferred {
             // other mappings may have covered this offset into the vmo, so unmap those ranges
-            self.range_change_update_locked(
-                token,
-                VmCowRange::new(start_offset, offset - start_offset),
-                RangeChangeOp::Unmap,
-                Some(deferred),
-            );
+            // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+            unsafe {
+                self.range_change_update_locked(
+                    token,
+                    VmCowRange::new(start_offset, offset - start_offset),
+                    RangeChangeOp::Unmap,
+                    Some(deferred),
+                );
+            }
         }
 
         self.continuous_attribution_validation_assert(token);
@@ -4606,6 +4622,7 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
+    /// * `token` must witness ownership of `self`'s own `VmCowPages` lock.
     /// * `transaction` was returned by `begin_add_page_locked` or `begin_add_page_with_slot_locked`
     ///   on `self` while the lock proven by `token` was held, is still active (not completed,
     ///   cancelled, or moved from), and no mutating page-list operation on `self` other than
@@ -4645,9 +4662,10 @@ impl VmCowPages {
                 unsafe { ps.debug_is_page_ok(page, transaction.offset()) }
             }));
             // Since this is a real page, we need to place it into the appropriate queue.
-            // SAFETY: Per `# Safety`, `page` is a valid `VmPage` in the `OBJECT` state being added
-            // to `self` and not yet in any page queue (freshly initialized by
-            // `complete_add_new_page_locked` or released from a slot).
+            // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock and `page`
+            // is a valid `VmPage` in the `OBJECT` state being added to `self` and not yet in any
+            // page queue (freshly initialized by `complete_add_new_page_locked` or released from a
+            // slot).
             unsafe {
                 debug_assert_eq!(page.as_ref().state(), VmPageState::OBJECT);
                 debug_assert_eq!(page.get_pin_count(), 0);
@@ -4699,12 +4717,15 @@ impl VmCowPages {
                 } else {
                     // other mappings may have covered this offset into the vmo, so unmap those
                     // ranges.
-                    self.range_change_update_locked(
-                        token,
-                        VmCowRange::new(transaction.offset(), ::page::SIZE as u64),
-                        RangeChangeOp::Unmap,
-                        Some(deferred),
-                    );
+                    // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+                    unsafe {
+                        self.range_change_update_locked(
+                            token,
+                            VmCowRange::new(transaction.offset(), ::page::SIZE as u64),
+                            RangeChangeOp::Unmap,
+                            Some(deferred),
+                        );
+                    }
                 }
             }
         }
@@ -4748,6 +4769,7 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
+    /// * `token` must witness ownership of `self`'s own `VmCowPages` lock.
     /// * `page` must be a valid `VmPage` in the `ALLOC` state, exclusively owned by the caller and
     ///   not in any page queue or container.
     /// * If `zero` is true, `page`'s physical frame must be writable in the physmap with no other
@@ -4780,6 +4802,7 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
+    /// * `token` must witness ownership of `self`'s own `VmCowPages` lock.
     /// * `transaction` was begun on `self` under the lock proven by `token`, is still active (not
     ///   completed, cancelled, or moved from), and no mutating page-list operation on `self` other
     ///   than through `transaction` has been performed since.
@@ -4820,7 +4843,8 @@ impl VmCowPages {
                     unsafe { is_zero_page(page) }
                 }
             );
-            // SAFETY: `page` is in the `OBJECT` state and being added at `transaction.offset()`.
+            // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and `page`
+            // is in the `OBJECT` state and being added at `transaction.offset()`.
             unsafe {
                 self.update_dirty_state_locked(
                     token,
@@ -5090,12 +5114,15 @@ impl VmCowPages {
         } else {
             RangeChangeOp::UnmapZeroPage
         };
-        self.range_change_update_locked(
-            token,
-            VmCowRange::new(offset, ::page::SIZE as u64),
-            op,
-            Some(deferred),
-        );
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+        unsafe {
+            self.range_change_update_locked(
+                token,
+                VmCowRange::new(offset, ::page::SIZE as u64),
+                op,
+                Some(deferred),
+            );
+        }
 
         // If asked to explicitly mark zero forks, move to the correct queue. Discardable pages are
         // not considered zero forks as they are always in the reclaimable page queues.
@@ -6077,8 +6104,11 @@ impl VmCowPages {
             return Err(Status::INVALID_ARGS);
         }
 
-        self.unmap_and_free_pages_locked(token, range.offset, range.len, deferred.as_mut())
-            .map(|_| ())
+        // SAFETY: `guard` holds `self`'s own lock.
+        unsafe {
+            self.unmap_and_free_pages_locked(token, range.offset, range.len, deferred.as_mut())
+        }
+        .map(|_| ())
     }
 
     /// Unmaps and frees all the committed pages in the specified range.
@@ -6088,7 +6118,11 @@ impl VmCowPages {
     /// Unlike `decommit_range()`, this function only operates on `self`, which must have no
     /// parent. `offset` must be page aligned. `len` must be less than or equal to `size - offset`.
     /// If `len` is less than `size - offset` it must be page aligned.
-    fn unmap_and_free_pages_locked(
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    unsafe fn unmap_and_free_pages_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
         offset: u64,
@@ -6117,12 +6151,15 @@ impl VmCowPages {
         debug_assert!(!self.has_parent_locked(token));
 
         // unmap all of the pages in this range on all the mapping regions
-        self.range_change_update_locked(
-            token,
-            VmCowRange::new(offset, len),
-            RangeChangeOp::Unmap,
-            Some(deferred.as_mut()),
-        );
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+        unsafe {
+            self.range_change_update_locked(
+                token,
+                VmCowRange::new(offset, len),
+                RangeChangeOp::Unmap,
+                Some(deferred.as_mut()),
+            );
+        }
 
         let mut populated_slots_removed: u32 = 0;
         let freed_count = {
@@ -6169,7 +6206,11 @@ impl VmCowPages {
     /// transitions to be trapped, `Ok(dirty_len)` is returned.
     ///
     /// `offset` and `len` should be page-aligned.
-    pub fn prepare_for_write_locked(
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    pub unsafe fn prepare_for_write_locked(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
         range: VmCowRange,
@@ -6450,7 +6491,10 @@ impl VmCowPages {
         // been destroyed. We could be looking up a page via a lookup in a child (slice) after the
         // parent VmObjectPaged has gone away, so paged_ref could be null. Let the page source
         // handle any failures requesting the dirty transition.
-        if let Some(paged_ref) = self.get_paged_backlink_locked(token) {
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and we only
+        // inspect borrowed metadata (`user_id` and `get_name_locked`) without calling
+        // `RefPtr::from_ref` or `RefPtr::add_ref`.
+        if let Some(paged_ref) = unsafe { self.get_paged_backlink_locked(token) } {
             vmo_debug_info.vmo_id = paged_ref.vmo().user_id();
             // Write the name in place, rather than into a second buffer that is then copied.
             // SAFETY: `paged_ref` is `self`'s paged backlink so it shares `self`'s object lock,
@@ -7156,12 +7200,15 @@ impl VmCowPages {
                 }
 
                 // unmap all of the pages in this range on all the mapping regions
-                self.range_change_update_locked(
-                    token,
-                    VmCowRange::new(start, len),
-                    RangeChangeOp::Unmap,
-                    Some(deferred.as_mut()),
-                );
+                // SAFETY: `guard` holds `self`'s own lock.
+                unsafe {
+                    self.range_change_update_locked(
+                        token,
+                        VmCowRange::new(start, len),
+                        RangeChangeOp::Unmap,
+                        Some(deferred.as_mut()),
+                    );
+                }
 
                 // Resolve any outstanding page requests tracked by the page source that are now
                 // out-of-bounds.
@@ -7278,12 +7325,15 @@ impl VmCowPages {
                 let len = end - start;
 
                 // inform all our children or mapping that there's new bits
-                self.range_change_update_locked(
-                    token,
-                    VmCowRange::new(start, len),
-                    RangeChangeOp::Unmap,
-                    Some(deferred.as_mut()),
-                );
+                // SAFETY: `guard` holds `self`'s own lock.
+                unsafe {
+                    self.range_change_update_locked(
+                        token,
+                        VmCowRange::new(start, len),
+                        RangeChangeOp::Unmap,
+                        Some(deferred.as_mut()),
+                    );
+                }
 
                 // If pager-backed, need to insert a dirty zero interval beyond the old size.
                 if self.page_source_type() == PageSourceType::UserPager {
@@ -7374,7 +7424,11 @@ impl VmCowPages {
     }
 
     /// See `VmObjectInterface::writeback_begin`.
-    pub fn writeback_begin_locked(
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    pub unsafe fn writeback_begin_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
         range: VmCowRange,
@@ -7556,7 +7610,10 @@ impl VmCowPages {
         // AwaitingClean and Clean states will already have their write permission removed, so this
         // is a no-op for them.
         let range_update = VmCowRange::new(start_offset, end_offset - start_offset);
-        self.range_change_update_locked(token, range_update, RangeChangeOp::RemoveWrite, None);
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+        unsafe {
+            self.range_change_update_locked(token, range_update, RangeChangeOp::RemoveWrite, None);
+        }
         // No range change needs to be processed for the children since children, by virtue of
         // being copy-on-write, cannot have a writable mapping.
 
@@ -7565,7 +7622,11 @@ impl VmCowPages {
     }
 
     /// See `VmObjectInterface::writeback_end`.
-    pub fn writeback_end_locked(
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    pub unsafe fn writeback_end_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
         range: VmCowRange,
@@ -7765,12 +7826,15 @@ impl VmCowPages {
         // presumably much larger than page faults to update hardware page table mappings for
         // resident pages.
         let size = self.size_locked(token);
-        self.range_change_update_locked(
-            token,
-            VmCowRange::new(0, size),
-            RangeChangeOp::Unmap,
-            Some(deferred.as_mut()),
-        );
+        // SAFETY: `guard` holds `self`'s own lock.
+        unsafe {
+            self.range_change_update_locked(
+                token,
+                VmCowRange::new(0, size),
+                RangeChangeOp::Unmap,
+                Some(deferred.as_mut()),
+            );
+        }
 
         let mut populated_slots_removed: u32 = 0;
         {
@@ -7931,12 +7995,15 @@ impl VmCowPages {
         // regions. We do this on the assumption we are going to be able to free pages either
         // completely or by turning them into markers and it's more efficient to unmap once in bulk
         // here.
-        self.range_change_update_locked(
-            token,
-            range,
-            RangeChangeOp::Unmap,
-            Some(deferred.as_mut()),
-        );
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+        unsafe {
+            self.range_change_update_locked(
+                token,
+                range,
+                RangeChangeOp::Unmap,
+                Some(deferred.as_mut()),
+            );
+        }
 
         // Inserting zero intervals can modify the page list such that new nodes are added and
         // deleted. So we cannot safely insert zero intervals while iterating the page list. The
@@ -8459,12 +8526,15 @@ impl VmCowPages {
                 // Let's apply the range change to the entire remaining range, which may be more
                 // efficient than repeatedly unmapping smaller ranges (and doing the associated
                 // mapping walk).
-                self.range_change_update_locked(
-                    token,
-                    range.trimmed_from_start(zeroed_len),
-                    RangeChangeOp::Unmap,
-                    Some(deferred.as_mut()),
-                );
+                // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+                unsafe {
+                    self.range_change_update_locked(
+                        token,
+                        range.trimmed_from_start(zeroed_len),
+                        RangeChangeOp::Unmap,
+                        Some(deferred.as_mut()),
+                    );
+                }
             }
         };
 
@@ -8838,11 +8908,17 @@ impl VmCowPages {
     /// `deferred`. If the caller knows that no `DeferredOps` is needed (e.g. the VMO has no
     /// children and is not pager backed) then `None` can be provided.
     ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock (not
+    /// another `VmCowPages`'s), and that `range` expanded to page alignment satisfies
+    /// `VmObjectPaged::range_change_update_locked`'s safety preconditions.
+    ///
     /// # Safety-usable invariant
     ///
     /// Does not modify `self`'s page list, remove pages from `pmm_page_queues()`, or release
     /// `self`'s lock.
-    pub fn range_change_update_locked(
+    pub unsafe fn range_change_update_locked(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
         mut range: VmCowRange,
@@ -8863,11 +8939,19 @@ impl VmCowPages {
                 debug_assert_eq!(op, RangeChangeOp::RemoveWrite);
             }
         }
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and per
+        // `range_change_update_mappings_locked`'s `# Safety-usable invariant` (backed by
+        // `VmObjectPaged::range_change_update_locked`'s `# Safety-usable invariant`), nothing
+        // calls `RefPtr::from_ref` or `RefPtr::add_ref` on `paged_ref`.
         if !range.is_empty()
-            && let Some(paged_ref) = self.get_paged_backlink_locked(token)
+            && let Some(paged_ref) = unsafe { self.get_paged_backlink_locked(token) }
         {
             range = range.expand_till_page_aligned();
-            self.range_change_update_mappings_locked(token, paged_ref, range, op);
+            // SAFETY: `paged_ref` is `self`'s paged backlink so it shares `self`'s lock, which
+            // `token` witnesses per `# Safety`, and `range` was just expanded to page alignment.
+            unsafe {
+                self.range_change_update_mappings_locked(token, paged_ref, range, op);
+            }
         }
     }
 
@@ -8878,7 +8962,19 @@ impl VmCowPages {
     ///
     /// Differs from `range_change_update_locked` in that this method does not apply the
     /// operation to copy-on-write children.
-    pub fn range_change_update_mappings_locked(
+    ///
+    /// # Safety
+    ///
+    /// - The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock and
+    ///   that `paged` shares that same lock (i.e. `paged` is an alias for `self`).
+    /// - `range` must be page-aligned and satisfy `VmObjectPaged::range_change_update_locked`'s
+    ///   safety preconditions.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Does not call `RefPtr::from_ref` or `RefPtr::add_ref` on `paged`, and does not modify
+    /// `self`'s page list, remove pages from `pmm_page_queues()`, or release `self`'s lock.
+    pub unsafe fn range_change_update_mappings_locked(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
         paged: &VmObjectPaged,
@@ -8891,7 +8987,11 @@ impl VmCowPages {
         debug_assert!(range.is_page_aligned());
 
         if self.pinned_page_count_locked(token) == 0 {
-            paged.range_change_update_locked(range, op, token);
+            // SAFETY: Per `# Safety`, `token` witnesses `paged`'s own lock and `range` satisfies
+            // `VmObjectPaged::range_change_update_locked`'s preconditions.
+            unsafe {
+                paged.range_change_update_locked(range, op, token);
+            }
         } else {
             core::hint::cold_path();
             // The operation is permitted for any page unless it is mapped within the kernel address
@@ -8913,11 +9013,16 @@ impl VmCowPages {
                     // iteration offset.
                     let unpinned_portion_len = offset - maybe_unpinned_start;
                     if unpinned_portion_len > 0 {
-                        paged.range_change_update_locked(
-                            VmCowRange::new(maybe_unpinned_start, unpinned_portion_len),
-                            op,
-                            token,
-                        );
+                        // SAFETY: Per `# Safety`, `token` witnesses `paged`'s own lock and this
+                        // page-aligned subrange of `range` satisfies
+                        // `VmObjectPaged::range_change_update_locked`'s preconditions.
+                        unsafe {
+                            paged.range_change_update_locked(
+                                VmCowRange::new(maybe_unpinned_start, unpinned_portion_len),
+                                op,
+                                token,
+                            );
+                        }
                     }
                     maybe_unpinned_start = offset + (::page::SIZE as u64);
                     Status::NEXT
@@ -8928,11 +9033,16 @@ impl VmCowPages {
             // `maybe_unpinned_start` is at most `range.end()`.
             let unpinned_portion_len = range.end() - maybe_unpinned_start;
             if unpinned_portion_len > 0 {
-                paged.range_change_update_locked(
-                    VmCowRange::new(maybe_unpinned_start, unpinned_portion_len),
-                    op,
-                    token,
-                );
+                // SAFETY: Per `# Safety`, `token` witnesses `paged`'s own lock and this
+                // page-aligned subrange of `range` satisfies
+                // `VmObjectPaged::range_change_update_locked`'s preconditions.
+                unsafe {
+                    paged.range_change_update_locked(
+                        VmCowRange::new(maybe_unpinned_start, unpinned_portion_len),
+                        op,
+                        token,
+                    );
+                }
             }
         }
     }
@@ -9038,19 +9148,37 @@ impl VmCowPages {
         self.state().page_source.as_deref()
     }
 
+    /// Returns a reference to the `VmObjectPaged` backlink currently associated with `self` while
+    /// holding `self`'s lock.
+    ///
+    /// # Safety
+    ///
+    /// - The caller must ensure `_token` witnesses ownership of `self`'s own `VmCowPages` lock
+    ///   (not another `VmCowPages`'s).
+    /// - The returned `VmObjectPaged` may already be entering `~VmObjectPaged()` with a zero
+    ///   reference count while blocked waiting to acquire `self`'s lock to clear its backlink;
+    ///   the caller must ensure nothing calls `RefPtr::from_ref` or `RefPtr::add_ref` on the
+    ///   returned `&VmObjectPaged`.
     #[inline]
-    fn get_paged_backlink_locked<'a>(
+    unsafe fn get_paged_backlink_locked<'a>(
         &'a self,
         _token: &'a LockToken<'_, VmCowPagesLockClass>,
     ) -> Option<&'a VmObjectPaged> {
-        // SAFETY: `self.as_raw()` is a valid `VmCowPages` pointer and the lock is held.
+        // SAFETY: `self.as_raw()` is a valid `VmCowPages` pointer and per `# Safety`, `_token`
+        // witnesses ownership of `self`'s lock.
         let ptr = unsafe { bindings::cpp_vm_cow_pages_get_paged_backlink_locked(self.as_raw()) };
         if ptr.is_null() {
             None
         } else {
-            // SAFETY: `ptr` is `paged_ref_`, a `VmObjectPaged*` that `vm_cow_pages_bindings` types
-            // as `c_void` only to avoid a bindgen dependency cycle, so the cast is to its real
-            // type. The backlink is live for as long as the lock is held, i.e. for `_token`.
+            // SAFETY: `ptr` is `paged_ref_`, a non-null, properly aligned `VmObjectPaged*` (typed
+            // as `c_void` in `vm_cow_pages_bindings` only to avoid a bindgen dependency cycle)
+            // pointing to a C++-heap-allocated `VmObjectPaged` whose full enclosing allocation
+            // provenance was exposed at construction via `rust_vm_object_expose_provenance` and
+            // that is recyclable via `cpp_vm_object_paged_free`. Because clearing `paged_ref_`
+            // requires holding `self`'s own `VmCowPages` lock (guaranteed by `_token` per
+            // `# Safety`), the pointee remains live and initialized for `'a` with no conflicting
+            // mutable borrows or writes to immutable fields, and per `# Safety` the caller ensures
+            // nothing calls `RefPtr::from_ref` or `RefPtr::add_ref` on the returned reference.
             Some(unsafe {
                 VmObjectPaged::from_raw_ref(ptr.cast::<vm_object_paged_bindings::VmObjectPaged>())
             })
@@ -9112,8 +9240,9 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
-    /// `page` must be a valid `VmPage` in the `OBJECT` state owned by `self` and already in a page
-    /// queue.
+    /// * `token` must witness ownership of `self`'s own `VmCowPages` lock.
+    /// * `page` must be a valid `VmPage` in the `OBJECT` state owned by `self` and already in a
+    ///   page queue.
     unsafe fn move_to_not_pinned_locked(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
@@ -9181,7 +9310,12 @@ impl VmCowPages {
                     // is tolerant to this and will skip the page anyway, but uncached memory is
                     // typically used by drivers and tends to back large buffers, so avoid wasted
                     // work.
-                    if !cannot_reclaim && let Some(paged) = self.get_paged_backlink_locked(token) {
+                    // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and
+                    // we only read the mapping cache policy without calling `RefPtr::from_ref` or
+                    // `RefPtr::add_ref`.
+                    if !cannot_reclaim
+                        && let Some(paged) = unsafe { self.get_paged_backlink_locked(token) }
+                    {
                         // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object
                         // lock, which `token` witnesses.
                         cannot_reclaim =
@@ -9209,8 +9343,9 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
-    /// `page` must be a valid `VmPage` in the `OBJECT` state owned by `self` and not currently in
-    /// any page queue.
+    /// * `token` must witness ownership of `self`'s own `VmCowPages` lock.
+    /// * `page` must be a valid `VmPage` in the `OBJECT` state owned by `self` and not currently in
+    ///   any page queue.
     unsafe fn set_not_pinned_locked(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
@@ -9282,7 +9417,12 @@ impl VmCowPages {
                     // is tolerant to this and will skip the page anyway, but uncached memory is
                     // typically used by drivers and tends to back large buffers, so avoid wasted
                     // work.
-                    if !cannot_reclaim && let Some(paged) = self.get_paged_backlink_locked(token) {
+                    // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and
+                    // we only read the mapping cache policy without calling `RefPtr::from_ref` or
+                    // `RefPtr::add_ref`.
+                    if !cannot_reclaim
+                        && let Some(paged) = unsafe { self.get_paged_backlink_locked(token) }
+                    {
                         // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object
                         // lock, which `token` witnesses.
                         cannot_reclaim =
@@ -9326,9 +9466,10 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
-    /// `page` must be a valid `VmPage` in the `OBJECT` state that is either owned by `self` and
-    /// already in `self`'s page list (`is_pending_add == false`), or exclusively owned by the
-    /// caller and about to be added to `self` (`is_pending_add == true`).
+    /// * `token` must witness ownership of `self`'s own `VmCowPages` lock.
+    /// * `page` must be a valid `VmPage` in the `OBJECT` state that is either owned by `self` and
+    ///   already in `self`'s page list (`is_pending_add == false`), or exclusively owned by the
+    ///   caller and about to be added to `self` (`is_pending_add == true`).
     unsafe fn update_dirty_state_locked(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
@@ -9450,9 +9591,10 @@ impl VmCowPages {
             // get moved to the MRU pager backed queue and will age as normal.
             // TODO(rashaeqbal): We might want age tracking for the Dirty queue in the future
             // when the kernel generates writeback pager requests.
-            // SAFETY: `update_page_queues` implies `!is_pending_add`, i.e. `page` is already in
-            // `self`'s page list and therefore assigned to a page queue, as
-            // `move_to_not_pinned_locked` requires.
+            // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and
+            // `update_page_queues` implies `!is_pending_add`, i.e. `page` is already in `self`'s
+            // page list and therefore assigned to a page queue, as `move_to_not_pinned_locked`
+            // requires.
             unsafe { self.move_to_not_pinned_locked(token, page, offset) };
         }
     }
@@ -9493,8 +9635,9 @@ impl VmCowPages {
                 // state and already assigned to a page queue while `self`'s lock is held:
                 // 1. `page.get_pin_count()`: `OBJECT` is the active union variant and `self`'s
                 //    lock serializes `pin_count` access.
-                // 2. `move_to_not_pinned_locked`: `page` is a valid `OBJECT`-state page owned by
-                //    `self` and already in a page queue.
+                // 2. `move_to_not_pinned_locked`: per `# Safety`, `token` witnesses ownership of
+                //    `self`'s own lock, and `page` is a valid `OBJECT`-state page owned by `self`
+                //    and already in a page queue.
                 unsafe {
                     debug_assert_eq!(page.get_pin_count(), 0);
                     // Refreshing the page queue will move the page to an unreclaimable one if
@@ -9532,8 +9675,9 @@ impl VmCowPages {
                 }
                 let old_ref = p.swap_reference_for_page(page);
                 assert!(compression.is_temp_reference(old_ref));
-                // SAFETY: `page` is an initialized `OBJECT`-state page owned by `self` at `off`
-                // that is not yet in any page queue.
+                // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and
+                // `page` is an initialized `OBJECT`-state page owned by `self` at `off` that is
+                // not yet in any page queue.
                 unsafe {
                     self.set_not_pinned_locked(token, page, off);
                 }
@@ -9586,7 +9730,11 @@ impl VmCowPages {
     /// The `offset` and `len` are assumed to be page aligned and within the range of `size`.
     /// All pages in the specified range are assumed to be non-loaned pages, so the caller is
     /// expected to replace any loaned pages beforehand if required.
-    pub fn pin_range_locked(
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    pub unsafe fn pin_range_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
         range: VmCowRange,
@@ -9668,11 +9816,14 @@ impl VmCowPages {
         // Should any errors occur we need to unpin everything.
         core::hint::cold_path();
         if next_offset > range.offset {
-            self.unpin_locked(
-                token,
-                VmCowRange::new(range.offset, next_offset.wrapping_sub(range.offset)),
-                None,
-            );
+            // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+            unsafe {
+                self.unpin_locked(
+                    token,
+                    VmCowRange::new(range.offset, next_offset.wrapping_sub(range.offset)),
+                    None,
+                );
+            }
         }
         status
     }
@@ -9683,7 +9834,11 @@ impl VmCowPages {
     /// sites may not be able to satisfy the locking requirements to construct a `DeferredOps`, and
     /// may know (due to be undoing a pin they themselves had started), that no checks need to be
     /// done.
-    pub fn unpin_locked(
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    pub unsafe fn unpin_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
         range: VmCowRange,
@@ -9725,8 +9880,9 @@ impl VmCowPages {
                 // concurrent writers of the packed `flags` byte.
                 unsafe { p.set_pin_count(new_pin_count) };
                 if new_pin_count == 0 {
-                    // SAFETY: `p` is in `self`'s page list in the `OBJECT` state and already in a
-                    // page queue.
+                    // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and
+                    // `p` is in `self`'s page list in the `OBJECT` state and already in a page
+                    // queue.
                     unsafe { self.move_to_not_pinned_locked(token, p, off) };
                     #[cfg(debug_assertions)]
                     {
@@ -9740,12 +9896,16 @@ impl VmCowPages {
                             {
                                 let range_update =
                                     VmCowRange::new(completely_unpin_start, completely_unpin_len);
-                                self.range_change_update_locked(
-                                    token,
-                                    range_update,
-                                    RangeChangeOp::DebugUnpin,
-                                    Some(deferred.as_mut()),
-                                );
+                                // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s
+                                // own lock.
+                                unsafe {
+                                    self.range_change_update_locked(
+                                        token,
+                                        range_update,
+                                        RangeChangeOp::DebugUnpin,
+                                        Some(deferred.as_mut()),
+                                    );
+                                }
                             }
                             completely_unpin_start = off;
                             completely_unpin_len = ::page::SIZE as u64;
@@ -9774,12 +9934,15 @@ impl VmCowPages {
             && let Some(deferred) = deferred
         {
             let range_update = VmCowRange::new(completely_unpin_start, completely_unpin_len);
-            self.range_change_update_locked(
-                token,
-                range_update,
-                RangeChangeOp::DebugUnpin,
-                Some(deferred),
-            );
+            // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+            unsafe {
+                self.range_change_update_locked(
+                    token,
+                    range_update,
+                    RangeChangeOp::DebugUnpin,
+                    Some(deferred),
+                );
+            }
         }
 
         let old_pinned_count = self.pinned_page_count_locked(token);
@@ -9800,7 +9963,11 @@ impl VmCowPages {
     }
 
     /// See `VmObjectInterface::lock_range`.
-    pub fn lock_range_locked(
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    pub unsafe fn lock_range_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
         range: VmCowRange,
@@ -9839,8 +10006,9 @@ impl VmCowPages {
                     // is held via `token`, excluding all concurrent writers of the packed `flags`
                     // byte.
                     if unsafe { page.get_pin_count() } == 0 {
-                        // SAFETY: `page` is owned by `self` (`OBJECT` state) and already in a page
-                        // queue.
+                        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own
+                        // lock, and `page` is owned by `self` (`OBJECT` state) and already in a
+                        // page queue.
                         unsafe { self.move_to_not_pinned_locked(token, page, offset) };
                     }
                 }
@@ -9859,7 +10027,11 @@ impl VmCowPages {
     }
 
     /// See `VmObjectInterface::try_lock_range`.
-    pub fn try_lock_range_locked(
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    pub unsafe fn try_lock_range_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
         range: VmCowRange,
@@ -9889,8 +10061,9 @@ impl VmCowPages {
                     // is held via `token`, excluding all concurrent writers of the packed `flags`
                     // byte.
                     if unsafe { page.get_pin_count() } == 0 {
-                        // SAFETY: `page` is owned by `self` (`OBJECT` state) and already in a page
-                        // queue.
+                        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own
+                        // lock, and `page` is owned by `self` (`OBJECT` state) and already in a
+                        // page queue.
                         unsafe { self.move_to_not_pinned_locked(token, page, offset) };
                     }
                 }
@@ -9902,7 +10075,11 @@ impl VmCowPages {
     }
 
     /// See `VmObjectInterface::unlock_range`.
-    pub fn unlock_range_locked(
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    pub unsafe fn unlock_range_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
         range: VmCowRange,
@@ -9934,8 +10111,9 @@ impl VmCowPages {
                     // is held via `token`, excluding all concurrent writers of the packed `flags`
                     // byte.
                     if unsafe { page.get_pin_count() } == 0 {
-                        // SAFETY: `page` is owned by `self` (`OBJECT` state) and already in a page
-                        // queue.
+                        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own
+                        // lock, and `page` is owned by `self` (`OBJECT` state) and already in a
+                        // page queue.
                         unsafe { self.move_to_not_pinned_locked(token, page, offset) };
                     }
                 }
@@ -10902,8 +11080,9 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
-    /// `page_or_mark` must be a slot of `self`'s page list at `offset` that currently holds a
-    /// valid, live compressed reference belonging to the PMM's `VmCompression` instance.
+    /// * `token` must witness ownership of `self`'s own `VmCowPages` lock.
+    /// * `page_or_mark` must be a slot of `self`'s page list at `offset` that currently holds a
+    ///   valid, live compressed reference belonging to the PMM's `VmCompression` instance.
     ///
     /// # Safety-usable invariant
     ///
@@ -10923,9 +11102,9 @@ impl VmCowPages {
         // Add the new page to the page queues for tracking. References are by definition not
         // pinned, so we know this is not wired.
         let page = page_or_mark.page();
-        // SAFETY: Per `make_page_from_reference`'s postcondition, `page_or_mark` now holds an
-        // initialized `OBJECT`-state page owned by `self` at `offset` that is not yet in any page
-        // queue.
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and per
+        // `make_page_from_reference`'s postcondition, `page_or_mark` now holds an initialized
+        // `OBJECT`-state page owned by `self` at `offset` that is not yet in any page queue.
         unsafe {
             self.set_not_pinned_locked(token, page, offset);
         }
@@ -10934,7 +11113,9 @@ impl VmCowPages {
         // compressed), clean and invalidate `page` so uncached mappings observe the decompressed
         // contents instead of stale physical DRAM and dirty physmap cache lines cannot later
         // clobber uncached writes.
-        if let Some(paged) = self.get_paged_backlink_locked(token)
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and we only
+        // read the mapping cache policy without calling `RefPtr::from_ref` or `RefPtr::add_ref`.
+        if let Some(paged) = unsafe { self.get_paged_backlink_locked(token) }
             // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object lock, which
             // `token` witnesses.
             && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } != ARCH_MMU_FLAG_CACHED
@@ -11735,21 +11916,32 @@ unsafe extern "C" fn rust_vm_cow_pages_debug_is_range_pinned_locked(
     this.debug_is_range_pinned_locked(&token, range)
 }
 
-/// Formats `cow`'s VMO name into `buf` and returns the valid UTF-8 prefix up to the first
-/// NUL byte. Used for `vm_ktrace_instant!` trace events.
+/// Copies `cow`'s VMO name into a NUL-padded buffer. Used for `vm_ktrace_instant!` trace events.
+///
+/// # Safety
+///
+/// The caller must ensure `token` witnesses ownership of `cow`'s own `VmCowPages` lock.
 #[inline(always)]
-fn vmo_name_locked<'a>(
+unsafe fn copy_vmo_name_locked(
     cow: &VmCowPages,
     token: &LockToken<'_, VmCowPagesLockClass>,
-    buf: &'a mut [u8; zx_types::ZX_MAX_NAME_LEN],
-) -> &'a str {
-    if let Some(paged) = cow.get_paged_backlink_locked(token) {
+) -> [u8; zx_types::ZX_MAX_NAME_LEN] {
+    let mut buf = [0u8; zx_types::ZX_MAX_NAME_LEN];
+    // SAFETY: Per `# Safety`, `token` witnesses ownership of `cow`'s own lock, and we only copy
+    // the VMO name without calling `RefPtr::from_ref` or `RefPtr::add_ref`.
+    if let Some(paged) = unsafe { cow.get_paged_backlink_locked(token) } {
         // SAFETY: `paged` is `cow`'s paged backlink so it shares `cow`'s object lock, which
         // `token` witnesses.
         unsafe {
-            paged.vmo().get_name_locked(buf, token);
+            paged.vmo().get_name_locked(&mut buf, token);
         }
     }
+    buf
+}
+
+/// Returns the valid UTF-8 prefix of `buf` up to the first NUL byte.
+#[inline(always)]
+fn vmo_name_str(buf: &[u8; zx_types::ZX_MAX_NAME_LEN]) -> &str {
     let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     let slice = &buf[..len];
     match core::str::from_utf8(slice) {
@@ -11777,12 +11969,15 @@ unsafe extern "C" fn rust_vm_cow_pages_trace_evict_range_locked(
     vm_ktrace_instant!(
         1,
         "evict_range",
-        "vmo_id" => cow.get_paged_backlink_locked(&token).map_or(0, |p| p.vmo().user_id()),
+        // SAFETY: `token` witnesses `cow.lock()` per `# Safety`, and we only read `user_id()`
+        // without calling `RefPtr::from_ref` or `RefPtr::add_ref`.
+        "vmo_id" => unsafe { cow.get_paged_backlink_locked(&token) }.map_or(0, |p| p.vmo().user_id()),
         "offset" => offset,
         "length" => length as u64,
         "num_pages" => num_evicted_pages,
         "num_loaned_pages" => num_evicted_loaned,
-        "vmo_name" => vmo_name_locked(cow, &token, &mut [0u8; zx_types::ZX_MAX_NAME_LEN]),
+        // SAFETY: `token` witnesses `cow.lock()` per `# Safety`.
+        "vmo_name" => vmo_name_str(&unsafe { copy_vmo_name_locked(cow, &token) }),
     );
 }
 
@@ -11802,13 +11997,12 @@ unsafe extern "C" fn rust_vm_cow_pages_trace_evict_loaned_page_locked(
     vm_ktrace_instant!(
         1,
         "evict_loaned_page",
-        "vmo_id" => cow.get_paged_backlink_locked(&token).map_or(0, |p| p.vmo().user_id()),
+        // SAFETY: `token` witnesses `cow.lock()` per `# Safety`, and we only read `user_id()`
+        // without calling `RefPtr::from_ref` or `RefPtr::add_ref`.
+        "vmo_id" => unsafe { cow.get_paged_backlink_locked(&token) }.map_or(0, |p| p.vmo().user_id()),
         "offset" => offset,
-        "vmo_name" => vmo_name_locked(
-            cow,
-            &token,
-            &mut [0u8; zx_types::ZX_MAX_NAME_LEN],
-        ),
+        // SAFETY: `token` witnesses `cow.lock()` per `# Safety`.
+        "vmo_name" => vmo_name_str(&unsafe { copy_vmo_name_locked(cow, &token) }),
     );
 }
 
@@ -12103,8 +12297,8 @@ unsafe extern "C" fn rust_vm_cow_pages_replace_reference_with_page_locked(
     // SAFETY: `page_request` is either null or a valid `AnonymousPageRequest` that no other
     // code accesses for the duration of the call.
     let req = unsafe { page_request.as_mut() };
-    // SAFETY: The caller upholds `replace_reference_with_page_locked`'s slot precondition (see
-    // above).
+    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()` and the caller upholds
+    // `replace_reference_with_page_locked`'s slot precondition (see above).
     unsafe { this.replace_reference_with_page_locked(&token, &mut page_or_mark, offset, req) }
 }
 
@@ -12294,7 +12488,10 @@ unsafe extern "C" fn rust_vm_cow_pages_range_change_update_locked(
     // SAFETY: `deferred` is either null or a valid pinned `DeferredOps` exclusively accessed by
     // the caller for this call, so `as_mut()` minting `&mut DeferredOps` is sound.
     let deferred = unsafe { deferred.as_mut().map(|d| Pin::new_unchecked(d)) };
-    this.range_change_update_locked(&token, range, op, deferred);
+    // SAFETY: Per `# Safety`, the caller holds `this.lock()`, which `token` witnesses.
+    unsafe {
+        this.range_change_update_locked(&token, range, op, deferred);
+    }
 }
 
 /// # Safety
@@ -12310,7 +12507,10 @@ unsafe extern "C" fn rust_vm_cow_pages_range_change_update_mappings_locked(
 ) {
     // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
     let token = unsafe { LockToken::new() };
-    this.range_change_update_mappings_locked(&token, paged, range, op);
+    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`, which `paged` shares.
+    unsafe {
+        this.range_change_update_mappings_locked(&token, paged, range, op);
+    }
 }
 
 /// `slot` is received as the raw slot pointer (the C++ `VmPageOrMarkerRef` is a trivially copyable
@@ -12598,7 +12798,8 @@ unsafe extern "C" fn rust_vm_cow_pages_prepare_for_write_locked(
 ) -> Result<(), Status> {
     // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
     let token = unsafe { LockToken::new() };
-    match this.prepare_for_write_locked(&token, range, page_request) {
+    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
+    match unsafe { this.prepare_for_write_locked(&token, range, page_request) } {
         Ok(dirty_len) => {
             dirty_len_out.write(dirty_len);
             Ok(())
@@ -12637,7 +12838,8 @@ unsafe extern "C" fn rust_vm_cow_pages_writeback_begin_locked(
 ) -> Result<(), Status> {
     // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
     let mut token = unsafe { LockToken::new() };
-    this.writeback_begin_locked(&mut token, range, is_zero_range)
+    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
+    unsafe { this.writeback_begin_locked(&mut token, range, is_zero_range) }
 }
 
 /// # Safety
@@ -12650,7 +12852,8 @@ unsafe extern "C" fn rust_vm_cow_pages_writeback_end_locked(
 ) -> Result<(), Status> {
     // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
     let mut token = unsafe { LockToken::new() };
-    this.writeback_end_locked(&mut token, range)
+    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
+    unsafe { this.writeback_end_locked(&mut token, range) }
 }
 
 /// # Safety
@@ -12667,7 +12870,8 @@ unsafe extern "C" fn rust_vm_cow_pages_unmap_and_free_pages_locked(
 ) -> Result<(), Status> {
     // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
     let mut token = unsafe { LockToken::new() };
-    this.unmap_and_free_pages_locked(&mut token, offset, len, deferred).map(|count| {
+    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
+    unsafe { this.unmap_and_free_pages_locked(&mut token, offset, len, deferred) }.map(|count| {
         *out_freed_count = count;
     })
 }
@@ -12682,7 +12886,8 @@ unsafe extern "C" fn rust_vm_cow_pages_pin_range_locked(
 ) -> Result<(), Status> {
     // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
     let mut token = unsafe { LockToken::new() };
-    this.pin_range_locked(&mut token, range)
+    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
+    unsafe { this.pin_range_locked(&mut token, range) }
 }
 
 /// # Safety
@@ -12699,7 +12904,10 @@ unsafe extern "C" fn rust_vm_cow_pages_unpin_locked(
 ) {
     // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
     let mut token = unsafe { LockToken::new() };
-    this.unpin_locked(&mut token, range, deferred);
+    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
+    unsafe {
+        this.unpin_locked(&mut token, range, deferred);
+    }
 }
 
 /// # Safety
@@ -12713,7 +12921,8 @@ unsafe extern "C" fn rust_vm_cow_pages_lock_range_locked(
 ) -> Result<(), Status> {
     // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
     let mut token = unsafe { LockToken::new() };
-    this.lock_range_locked(&mut token, range, lock_state_out)
+    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
+    unsafe { this.lock_range_locked(&mut token, range, lock_state_out) }
 }
 
 /// # Safety
@@ -12726,7 +12935,8 @@ unsafe extern "C" fn rust_vm_cow_pages_try_lock_range_locked(
 ) -> Result<(), Status> {
     // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
     let mut token = unsafe { LockToken::new() };
-    this.try_lock_range_locked(&mut token, range)
+    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
+    unsafe { this.try_lock_range_locked(&mut token, range) }
 }
 
 /// # Safety
@@ -12739,7 +12949,8 @@ unsafe extern "C" fn rust_vm_cow_pages_unlock_range_locked(
 ) -> Result<(), Status> {
     // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
     let mut token = unsafe { LockToken::new() };
-    this.unlock_range_locked(&mut token, range)
+    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
+    unsafe { this.unlock_range_locked(&mut token, range) }
 }
 
 /// # Safety
@@ -13806,12 +14017,15 @@ mod vm_cow_pages_rs {
                     {
                         ksync::lock!(let guard = LockedPtr::new(cow));
                         let (cow_ref, token) = guard.as_mut().locked_mut();
-                        let freed = unwrap_ok!(cow_ref.unmap_and_free_pages_locked(
-                            token,
-                            0,
-                            page_size,
-                            deferred.as_mut(),
-                        ));
+                        // SAFETY: `guard` holds `cow_ref`'s own lock, witnessed by `token`.
+                        let freed = unwrap_ok!(unsafe {
+                            cow_ref.unmap_and_free_pages_locked(
+                                token,
+                                0,
+                                page_size,
+                                deferred.as_mut(),
+                            )
+                        });
                         expect_eq!(freed, 1);
                         expect_eq!(deferred.freed_list.delay_reuse, pin);
                         expect_false!(deferred.freed_list.list.is_empty());

@@ -110,12 +110,18 @@ pub trait VmObjectInterface: sealed::Sealed {
     fn lock_ref(&self) -> &VmObjectMutex;
 
     /// Returns the size of the VMO in bytes while holding the VMO lock.
-    fn size_locked(&self, token: &LockToken<'_, VmObjectLockClass>) -> u64;
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own VMO lock (not another
+    /// VMO's).
+    unsafe fn size_locked(&self, token: &LockToken<'_, VmObjectLockClass>) -> u64;
 
     /// Returns the size of the VMO in bytes.
     fn size(&self) -> u64 {
         ksync::lock!(let guard = self.lock_ref().lock());
-        self.size_locked(guard.token())
+        // SAFETY: `guard` holds `self`'s own VMO lock.
+        unsafe { self.size_locked(guard.token()) }
     }
 
     /// Returns whether the VMO is resizable.
@@ -743,21 +749,22 @@ impl LockClass for VmObjectAllVmosLockClass {
 /// membership in `ALL_VMOS.list`).
 struct GlobalListTag;
 
-/// Unmanaged, shared-only pointer wrapper for entries in `AllVmosList::list` and
-/// `VmObject::children_list` (distinguished by `GlobalListTag` and `ChildListTag`).
+/// Unmanaged, shared-only pointer wrapper for entries in VMO intrusive lists
+/// (`AllVmosList::list`, `VmObject::children_list`, and `VmObjectPaged::reference_list`).
 ///
-/// Intentionally does not implement `fbl::MutPtr`, so neither intrusive list can expose mutable
-/// element accessors (`front_mut`, `iter_mut`, etc.) that would alias concurrent `&VmObject` or
-/// `RefPtr<VmObject>` handles.
-// Safety invariant: `self.0` points to the offset-0 `VmObject` base subobject of a live, pinned,
-// fully initialized heap-allocated `VmObjectPaged` (C++ heap) or `VmObjectPhysical` (Rust heap)
-// carrying full enclosing allocation provenance (exposed via `rust_vm_object_expose_provenance` or
-// `allocate_exposed`), with no conflicting mutable borrows while the enclosing list's guarding
-// lock (`ALL_VMOS.lock` or `VmObject::ChildListLock`) is held.
+/// Intentionally does not implement `fbl::MutPtr`, so intrusive lists cannot expose mutable
+/// element accessors (`front_mut`, `iter_mut`, etc.) that would alias concurrent `&T` or
+/// `RefPtr<T>` handles.
+// Safety invariant: `self.0` points to a live, pinned, fully initialized heap-allocated `T`
+// (either an offset-0 `VmObject` base subobject of a `VmObjectPaged` / `VmObjectPhysical`, or a
+// `VmObjectPaged`) carrying full enclosing allocation provenance (exposed via
+// `rust_vm_object_expose_provenance` or `allocate_exposed`), with no conflicting mutable borrows
+// while the enclosing list's guarding lock (`ALL_VMOS.lock`, `VmObject::ChildListLock`, or the
+// shared `VmCowPages` lock) is held.
 #[repr(transparent)]
-struct UnmanagedVmoPtr(NonNull<VmObject>);
+pub(super) struct UnmanagedVmoPtr<T = VmObject>(NonNull<T>);
 
-impl UnmanagedVmoPtr {
+impl UnmanagedVmoPtr<VmObject> {
     /// Wraps `vmo` in an [`UnmanagedVmoPtr`] carrying the full enclosing `VmObjectPaged` /
     /// `VmObjectPhysical` allocation provenance exposed at construction.
     #[inline]
@@ -766,33 +773,36 @@ impl UnmanagedVmoPtr {
     }
 }
 
-// SAFETY: `UnmanagedVmoPtr` is a transparent wrapper around `NonNull<VmObject>` with identity
+// SAFETY: `UnmanagedVmoPtr<T>` is a transparent wrapper around `NonNull<T>` with identity
 // `into_raw`/`from_raw` conversions, no lifecycle management (`IS_MANAGED = false`), and
 // shared-only `get_ref`.
-unsafe impl fbl::PtrTraits for UnmanagedVmoPtr {
-    type Target = VmObject;
+unsafe impl<T> fbl::PtrTraits for UnmanagedVmoPtr<T> {
+    type Target = T;
     const IS_MANAGED: bool = false;
     #[inline]
-    fn into_raw(self) -> *mut VmObject {
+    fn into_raw(self) -> *mut T {
         self.0.as_ptr()
     }
     /// Reconstructs an [`UnmanagedVmoPtr`] from a raw pointer previously returned by
-    /// [`Self::into_raw`].
+    /// [`Self::into_raw`] or inserted into the list by C++.
     ///
     /// # Safety
     ///
-    /// `raw` must have been returned by [`Self::into_raw`] (and therefore be non-null).
+    /// The caller must ensure `raw` is non-null and either was returned by [`Self::into_raw`] or
+    /// was inserted into the enclosing intrusive list by C++ with exposed full enclosing
+    /// allocation provenance upholding `UnmanagedVmoPtr`'s safety invariant.
     #[inline]
-    unsafe fn from_raw(raw: *mut VmObject) -> Self {
-        // SAFETY: Per `PtrTraits::from_raw`, `raw` was returned by `Self::into_raw`, which always
-        // returns a non-null pointer from `NonNull<VmObject>`.
+    unsafe fn from_raw(raw: *mut T) -> Self {
+        // SAFETY: Per `# Safety`, `raw` is non-null and upholds `UnmanagedVmoPtr`'s safety
+        // invariant.
         Self(unsafe { NonNull::new_unchecked(raw) })
     }
     #[inline]
-    fn get_ref(&self) -> &VmObject {
-        // SAFETY: `UnmanagedVmoPtr`'s safety invariant (upheld by `AllVmosList::list` and
-        // `VmObject::children_list`) guarantees `self.0` points to a live, initialized `VmObject`
-        // with no conflicting mutable borrows while the list's guarding lock is held.
+    fn get_ref(&self) -> &T {
+        // SAFETY: `UnmanagedVmoPtr`'s safety invariant (upheld by `AllVmosList::list`,
+        // `VmObject::children_list`, and `VmObjectPaged::reference_list`) guarantees `self.0`
+        // points to a live, initialized `T` with no conflicting mutable borrows while the
+        // enclosing list's guarding lock is held.
         unsafe { self.0.as_ref() }
     }
 }
@@ -1406,12 +1416,12 @@ pub struct VmObject {
 // )
 
 /// Compile-time helper returning the size of a struct field's exact declared type.
-const fn field_size<S, T>(_: fn(&S) -> &T) -> usize {
+pub(super) const fn field_size<S, T>(_: fn(&S) -> &T) -> usize {
     size_of::<T>()
 }
 
 /// Compile-time helper returning the alignment of a struct field's exact declared type.
-const fn field_align<S, T>(_: fn(&S) -> &T) -> usize {
+pub(super) const fn field_align<S, T>(_: fn(&S) -> &T) -> usize {
     align_of::<T>()
 }
 
@@ -1906,9 +1916,9 @@ impl VmObject {
             // non-null, properly aligned for `VmObjectPaged`, and points to the offset-0 private
             // base subobject of a live `VmObjectPaged` valid for the lifetime of `self`, whose
             // full enclosing allocation provenance was exposed at construction. Every field of
-            // `VmObject` mutated while live uses interior mutability (`UnsafeCell`), `canary`,
-            // `options`, and struct padding are immutable while live, and `VmObjectPaged` wraps
-            // its entire storage in `Opaque` (`UnsafeCell`).
+            // `VmObject` and `VmObjectPaged` mutated while live uses interior mutability
+            // (`UnsafeCell`), and their remaining fields (including `canary`, `options`,
+            // `cow_pages`, `cow_range`, and struct padding) are immutable while live.
             Some(unsafe { ptr.as_ref_unchecked() })
         } else {
             None
@@ -2995,8 +3005,17 @@ impl VmObjectInterface for VmObject {
     }
 
     #[inline]
-    fn size_locked(&self, token: &LockToken<'_, VmObjectLockClass>) -> u64 {
-        dispatch_vmo_interface!(self, size_locked(token))
+    unsafe fn size_locked(&self, token: &LockToken<'_, VmObjectLockClass>) -> u64 {
+        if let Some(paged) = self.as_paged() {
+            // SAFETY: Forwarded from `# Safety`; `token` witnesses ownership of `self`'s own VMO
+            // lock.
+            unsafe { paged.size_locked(token) }
+        } else {
+            core::hint::cold_path();
+            // SAFETY: `self.as_paged()` returned `None`, so `!self.is_paged()`, and `token`
+            // witnesses ownership of `self`'s own VMO lock per `# Safety`.
+            unsafe { self.as_physical_unchecked().size_locked(token) }
+        }
     }
 
     #[inline]
@@ -4538,10 +4557,19 @@ mod tests {
     fn vmo_native_fields_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
 
-        // Non-resizable paged VMO.
+        // Non-resizable paged VMO: also exercise `as_paged()` and recycling `VmObjectPaged`
+        // through a `RefPtr::from_ref`-derived pointer.
+        let paged = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        let paged_from_ref = RefPtr::from_ref(&*paged);
+        expect_eq!(paged.ref_count().ref_count_debug(), 2);
+        drop(paged);
+        expect_eq!(paged_from_ref.ref_count().ref_count_debug(), 1);
+        drop(paged_from_ref);
+
         let paged = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
         let vmo = VmObjectPaged::into_vm_object(paged);
         expect_true!(vmo.is_paged());
+        expect_true!(vmo.as_paged().is_some());
         expect_eq!(vmo.options(), VmObject::PAGED);
         vmo.assert_canary();
         expect_eq!(vmo.user_id(), 0);
@@ -4623,7 +4651,8 @@ mod tests {
         let paged = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
         let vmo = VmObjectPaged::into_vm_object(paged);
         ksync::lock!(let guard = vmo.lock());
-        expect_eq!(vmo.size_locked(guard.token()), PAGE_SIZE);
+        // SAFETY: `guard` holds `vmo`'s own VMO lock.
+        expect_eq!(unsafe { vmo.size_locked(guard.token()) }, PAGE_SIZE);
         let _ = vmo.lock_ref();
     }
 
@@ -4640,7 +4669,8 @@ mod tests {
         let vmo = VmObjectPhysical::into_vm_object(physical);
         {
             ksync::lock!(let guard = vmo.lock());
-            expect_eq!(vmo.size_locked(guard.token()), PAGE_SIZE);
+            // SAFETY: `guard` holds `vmo`'s own VMO lock.
+            expect_eq!(unsafe { vmo.size_locked(guard.token()) }, PAGE_SIZE);
         }
         expect_eq!(vmo.size(), PAGE_SIZE);
         expect_true!(vmo.is_contiguous());

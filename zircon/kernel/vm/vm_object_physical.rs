@@ -354,7 +354,7 @@ impl VmObjectInterface for VmObjectPhysical {
     }
 
     #[inline]
-    fn size_locked(&self, _token: &LockToken<'_, VmObjectLockClass>) -> u64 {
+    unsafe fn size_locked(&self, _token: &LockToken<'_, VmObjectLockClass>) -> u64 {
         self.size
     }
 

@@ -844,19 +844,6 @@ pub unsafe extern "C" fn rust_stream_size_manager_recycle(
     }
 }
 
-/// Returns the current stream size of `StreamSizeManager`.
-///
-/// # Safety
-///
-/// `stream_size_manager` must point to a live `StreamSizeManager` instance.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_stream_size_manager_get_stream_size(
-    stream_size_manager: *const StreamSizeManager,
-) -> u64 {
-    // SAFETY: `stream_size_manager` is valid and non-null.
-    unsafe { (*stream_size_manager).get_stream_size() }
-}
-
 #[cfg(ktest)]
 /// Unit tests for `StreamSizeManager`.
 #[unittest::suite(name = "stream_size_manager")]

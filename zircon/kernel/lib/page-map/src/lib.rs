@@ -120,7 +120,7 @@ impl PageMap {
     /// be destroyed while holding another lock.
     ///
     /// For the purposes of mapping reuse, VMO "sameness" is determined by the VMO's address in
-    /// memory (i.e. `vmo.as_raw()`).
+    /// memory (i.e. `core::ptr::from_ref(&*vmo).addr()`).
     ///
     /// The object must have an alignment requirements of one page or less, and must be naturally
     /// aligned within the VMO.
@@ -164,7 +164,7 @@ impl PageMap {
         let object_offset_in_page = object_offset_in_vmo
             .checked_sub(page_offset_in_vmo)
             .expect("object offset is within its page");
-        let key = Key { vm_object_paged: vmo.as_raw().addr(), page_offset_in_vmo };
+        let key = Key { vm_object_paged: core::ptr::from_ref(&*vmo).addr(), page_offset_in_vmo };
 
         // Do we already have an entry for this page?
         {

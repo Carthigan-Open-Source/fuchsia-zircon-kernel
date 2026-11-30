@@ -23,7 +23,6 @@
 #include <fbl/macros.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
-#include <kernel/ffi.h>
 #include <kernel/mutex.h>
 #include <kernel/range_check.h>
 #include <ktl/type_traits.h>
@@ -36,14 +35,15 @@
 #include <vm/vm_object.h>
 
 class VmObjectPaged;
-extern "C" const VmCowPages* cpp_vm_object_paged_cow_pages(const VmObjectPaged* vmo);
-extern "C" bool cpp_vm_object_paged_get_cow_range(const VmObjectPaged* vmo, uint64_t offset,
-                                                  uint64_t len,
-                                                  ffi::Uninitialized<VmCowRange>* out);
 extern "C" void cpp_vm_object_paged_free(VmObjectPaged* vmo);
 
 // the main VM object type, based on a copy-on-write set of pages.
+// LINT.IfChange
 class VmObjectPaged final : private VmObject {
+  // LINT.ThenChange(
+  //   //zircon/kernel/vm/include/vm/vm_object_paged_layout.h:VmObjectPagedLayout,
+  //   //zircon/kernel/vm/vm_object_paged.rs:VmObjectPagedLayout,
+  // )
  public:
   using VmObject::AttributionCounts;
   using VmObject::CacheOpType;
@@ -135,37 +135,6 @@ class VmObjectPaged final : private VmObject {
   uint64_t size() const TA_EXCL(lock()) {
     Guard<CriticalMutex> guard{lock()};
     return size_locked();
-  }
-
-  // Queries the user defined stream size, which is distinct from the VMO size. Stream size is
-  // byte-aligned and is not guaranteed to be in the range of the VMO. The lock does not not guard
-  // the user changing the value via a syscall, so multiple calls under the same lock acquisition
-  // can have different results.
-  ktl::optional<uint64_t> user_stream_size_locked() TA_REQ(lock()) {
-    if (!user_stream_size_) {
-      return ktl::nullopt;
-    }
-
-    return user_stream_size_->GetStreamSize();
-  }
-
-  // Calculates the minimum of the VMO size and the page-aligned user stream size.
-  ktl::optional<uint64_t> saturating_stream_size_locked() TA_REQ(lock()) {
-    if (!user_stream_size_) {
-      return ktl::nullopt;
-    }
-
-    uint64_t user_stream_size = user_stream_size_->GetStreamSize();
-    uint64_t vmo_size = size_locked();
-
-    // If user stream size is larger, trim to the VMO.
-    // TODO(https://fxbug.dev/380960681): remove check when stream size <= VMO size invariant is
-    // enforced.
-    if (user_stream_size > vmo_size) {
-      return vmo_size;
-    }
-
-    return RoundUpPageSize(user_stream_size);
   }
 
   // Returns true if the object is backed by a contiguous range of physical
@@ -418,16 +387,6 @@ class VmObjectPaged final : private VmObject {
     return ZX_ERR_OUT_OF_RANGE;
   }
 
-  // Provides the VMO with a user defined queryable byte aligned size. This provided size can then
-  // be referenced in other operations, but otherwise has no effect. The VMO will never read or act
-  // on this value unless instructed by user operations, and it is therefore the responsibility of
-  // the user to ensure any synchronization of the reported value with the operation being
-  // requested.
-  void SetUserStreamSize(fbl::RefPtr<StreamSizeManager> ssm) {
-    Guard<CriticalMutex> guard{lock()};
-    user_stream_size_ = ktl::move(ssm);
-  }
-
   void Dump(uint depth, bool verbose) const {
     Guard<CriticalMutex> guard{lock()};
     DumpLocked(depth, verbose);
@@ -564,10 +523,8 @@ class VmObjectPaged final : private VmObject {
   friend fbl::RefPtr<VmObjectPaged>;
   friend class VmObject;
   friend void ::cpp_vm_object_paged_free(VmObjectPaged* vmo);
-  friend const VmCowPages* ::cpp_vm_object_paged_cow_pages(const VmObjectPaged* vmo);
-  friend bool ::cpp_vm_object_paged_get_cow_range(const VmObjectPaged* vmo, uint64_t offset,
-                                                  uint64_t len,
-                                                  ffi::Uninitialized<VmCowRange>* out);
+  // The Rust `VmObjectPaged` mirrors this layout (see vm_object_paged_layout.h).
+  friend struct VmObjectPagedLayout;
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmObjectPaged);
 
@@ -644,6 +601,7 @@ class VmObjectPaged final : private VmObject {
   // page sources.
   bool can_block_on_page_requests() const { return options_ & kCanBlockOnPageRequests; }
 
+  // LINT.IfChange(VmObjectPagedLayout)
   using ReferenceListNodeState = fbl::DoublyLinkedListNodeState<VmObjectPaged*>;
   struct ReferenceListTraits {
     static ReferenceListNodeState& node_state(VmObjectPaged& vmo) {
@@ -669,8 +627,13 @@ class VmObjectPaged final : private VmObject {
   const VmCowRange cow_range_;
 
   // A user supplied stream size that can be queried. By itself this has no semantic meaning and is
-  // only read and used specifically when requested by the user. See SetUserStreamSize().
+  // only read and used specifically when requested by the user. See Rust
+  // VmObjectPaged::set_user_stream_size().
   fbl::RefPtr<StreamSizeManager> user_stream_size_ TA_GUARDED(lock());
+  // LINT.ThenChange(
+  //   //zircon/kernel/vm/include/vm/vm_object_paged_layout.h:VmObjectPagedLayout,
+  //   //zircon/kernel/vm/vm_object_paged.rs:VmObjectPagedLayout,
+  // )
 };
 
 static_assert(!ktl::is_polymorphic_v<VmObjectPaged>, "VmObjectPaged must not have a vtable");

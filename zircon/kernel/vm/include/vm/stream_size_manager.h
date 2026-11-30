@@ -22,7 +22,6 @@ __BEGIN_CDECLS
 
 zx_status_t rust_stream_size_manager_create(uint64_t stream_size, StreamSizeManager** out_ptr);
 void rust_stream_size_manager_recycle(StreamSizeManager* stream_size_manager);
-uint64_t rust_stream_size_manager_get_stream_size(const StreamSizeManager* stream_size_manager);
 
 __END_CDECLS
 
@@ -41,11 +40,6 @@ class StreamSizeManager : public fbl::RefCounted<StreamSizeManager>,
 
   // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
   FFI_ALWAYS_INLINE void fbl_recycle() { rust_stream_size_manager_recycle(this); }
-
-  // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-  FFI_ALWAYS_INLINE uint64_t GetStreamSize() const {
-    return rust_stream_size_manager_get_stream_size(this);
-  }
 
  private:
   StreamSizeManager() = default;

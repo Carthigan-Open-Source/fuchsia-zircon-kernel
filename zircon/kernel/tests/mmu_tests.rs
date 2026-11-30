@@ -916,12 +916,15 @@ mod mmu_tests {
             let cow = unwrap_some!(vmo.debug_get_cow_pages());
             stack_pin_init!(let deferred = DeferredOps::new(&cow));
             ksync::lock!(let guard = cow.lock());
-            cow.range_change_update_locked(
-                guard.token(),
-                VmCowRange::new(0, SMALL_PAGES_U64 * PAGE_SIZE_U64),
-                RangeChangeOp::Unmap,
-                Some(deferred),
-            );
+            // SAFETY: `guard` holds `cow`'s own lock, and the range is page-aligned for user mappings.
+            unsafe {
+                cow.range_change_update_locked(
+                    guard.token(),
+                    VmCowRange::new(0, SMALL_PAGES_U64 * PAGE_SIZE_U64),
+                    RangeChangeOp::Unmap,
+                    Some(deferred),
+                );
+            }
 
             for i in 0..SMALL_PAGES {
                 expect_err!(arch_aspace.query(va + i * PAGE_SIZE), Status::NOT_FOUND);
@@ -959,12 +962,15 @@ mod mmu_tests {
             let cow = unwrap_some!(vmo.debug_get_cow_pages());
             stack_pin_init!(let deferred = DeferredOps::new(&cow));
             ksync::lock!(let guard = cow.lock());
-            cow.range_change_update_locked(
-                guard.token(),
-                VmCowRange::new(0, SMALL_PAGES_U64 * PAGE_SIZE_U64),
-                RangeChangeOp::Unmap,
-                Some(deferred),
-            );
+            // SAFETY: `guard` holds `cow`'s own lock, and the range is page-aligned for user mappings.
+            unsafe {
+                cow.range_change_update_locked(
+                    guard.token(),
+                    VmCowRange::new(0, SMALL_PAGES_U64 * PAGE_SIZE_U64),
+                    RangeChangeOp::Unmap,
+                    Some(deferred),
+                );
+            }
 
             for i in 0..SMALL_PAGES {
                 expect_ok!(arch_aspace.query(va + i * PAGE_SIZE).map(|_| ()));
@@ -1004,12 +1010,15 @@ mod mmu_tests {
             stack_pin_init!(let deferred = DeferredOps::new(&cow));
             ksync::lock!(let guard = cow.lock());
             // Note: Large len here. This is okay.
-            cow.range_change_update_locked(
-                guard.token(),
-                VmCowRange::new(0, EXTRA_UNMAP_PAGES * PAGE_SIZE_U64),
-                RangeChangeOp::Unmap,
-                Some(deferred),
-            );
+            // SAFETY: `guard` holds `cow`'s own lock, and the range is page-aligned for user mappings.
+            unsafe {
+                cow.range_change_update_locked(
+                    guard.token(),
+                    VmCowRange::new(0, EXTRA_UNMAP_PAGES * PAGE_SIZE_U64),
+                    RangeChangeOp::Unmap,
+                    Some(deferred),
+                );
+            }
 
             #[expect(clippy::erasing_op, clippy::identity_op)]
             {
@@ -1057,12 +1066,15 @@ mod mmu_tests {
             let cow = unwrap_some!(vmo.debug_get_cow_pages());
             stack_pin_init!(let deferred = DeferredOps::new(&cow));
             ksync::lock!(let guard = cow.lock());
-            cow.range_change_update_locked(
-                guard.token(),
-                VmCowRange::new(0, ALT_PAGES_U64 * PAGE_SIZE_U64),
-                RangeChangeOp::Unmap,
-                Some(deferred),
-            );
+            // SAFETY: `guard` holds `cow`'s own lock, and the range is page-aligned for user mappings.
+            unsafe {
+                cow.range_change_update_locked(
+                    guard.token(),
+                    VmCowRange::new(0, ALT_PAGES_U64 * PAGE_SIZE_U64),
+                    RangeChangeOp::Unmap,
+                    Some(deferred),
+                );
+            }
 
             for i in 0..ALT_PAGES {
                 if i % 2 == 0 {

@@ -7,7 +7,6 @@
 use super::clock_dispatcher::{ClockDispatcher, ClockDispatcherState};
 use super::handle::KernelHandle;
 use crate::vm::vm_object_paged::VmObjectPaged;
-use fbl::RefPtr;
 use zx_types::{zx_status_t, zx_time_t};
 
 // C++ FFI declarations
@@ -15,10 +14,11 @@ unsafe extern "C" {
     /// Allocates and constructs a C++ `ClockDispatcher` facade around a Rust
     /// `ClockDispatcherState`.
     ///
-    /// Neither `KernelHandle<ClockDispatcher>` nor `VmObjectPaged` (which holds
-    /// a `PhantomPinned`) has a layout Rust considers FFI-safe, so the lint has
-    /// to be silenced here; both are opaque handles onto objects whose
-    /// definitions live in C++, and only their addresses cross the boundary.
+    /// Neither `KernelHandle<ClockDispatcher>` (an opaque C++-backed handle)
+    /// nor `VmObjectPaged` (a `#[repr(C)]` Rust mirror of C++ `VmObjectPaged`
+    /// containing Rust wrappers such as `KCell` and `RefPtr`) has a layout
+    /// Rust considers FFI-safe, so the lint has to be silenced here; only raw
+    /// pointers to these objects cross the C ABI boundary.
     ///
     /// # Safety
     ///
@@ -41,8 +41,12 @@ unsafe extern "C" {
 ///
 /// # Safety
 ///
-/// `ptr` must point to uninitialized memory of at least `size_of::<ClockDispatcherState>()`
-/// bytes with proper alignment.
+/// - `ptr` must point to uninitialized memory of at least `size_of::<ClockDispatcherState>()`
+///   bytes with proper alignment.
+/// - If `vmo` is non-null, it must satisfy [`VmObjectPaged::from_raw`]'s safety contract (a
+///   properly aligned pointer to a live, fully initialized C++-heap-allocated `VmObjectPaged`
+///   with exposed allocation provenance, transferring ownership of one already-adopted reference
+///   count).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_clock_dispatcher_state_init(
     ptr: *mut ClockDispatcherState,
@@ -51,12 +55,9 @@ pub unsafe extern "C" fn rust_clock_dispatcher_state_init(
     backstop_time: zx_time_t,
     vmo: *mut VmObjectPaged,
 ) {
-    let vmo_ref = if vmo.is_null() {
-        None
-    } else {
-        // SAFETY: `vmo` was exported from an active `RefPtr<VmObjectPaged>`.
-        Some(unsafe { RefPtr::from_raw(vmo) })
-    };
+    // SAFETY: Forwarded from `# Safety`; `vmo` is either null or satisfies
+    // `VmObjectPaged::from_raw`'s contract.
+    let vmo_ref = unsafe { VmObjectPaged::from_raw(vmo) };
     // SAFETY: `ptr` is valid uninitialized memory for `ClockDispatcherState`.
     unsafe {
         let _ = pin_init::PinInit::__pinned_init(

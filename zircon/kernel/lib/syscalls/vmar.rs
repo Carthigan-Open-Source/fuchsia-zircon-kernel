@@ -11,7 +11,7 @@ use crate::object::{
 };
 use crate::user_copy::{UserInOutPtr, UserOutPtr};
 use crate::vm::vm_mapping::VmMapping;
-use crate::vm::vm_object::{VmObject, VmObjectInterface, VmObjectInterfaceExt};
+use crate::vm::vm_object::{VmObject, VmObjectInterface};
 use core::mem::DropGuard;
 use fbl::RefPtr;
 use syscalls_macro::syscall;
@@ -188,8 +188,7 @@ fn vmar_map_common(
                 let Some(paged) = vmo.as_paged() else {
                     return Err(Status::INVALID_ARGS);
                 };
-                ksync::lock!(let guard = paged.lock());
-                if paged.user_stream_size_locked(guard.token()).is_none() {
+                if paged.user_stream_size().is_none() {
                     return Err(Status::INVALID_ARGS);
                 }
             }
@@ -472,8 +471,7 @@ mod tests {
 
     /// Returns whether `paged` currently has an attached `StreamSizeManager`.
     fn has_user_stream_size(paged: &VmObjectPaged) -> bool {
-        ksync::lock!(let guard = paged.lock());
-        paged.user_stream_size_locked(guard.token()).is_some()
+        paged.user_stream_size().is_some()
     }
 
     /// Verifies SSM allocation is deferred until rights and mapping options are validated.

@@ -391,14 +391,24 @@ fn bootstrap_vmos(
     }
 
     // kcounters names table
-    let kcountdesc_vmo = VmObjectPaged::create_from_wired_pages(CounterDesc.vmo_data(), true)?;
+    // SAFETY: `userboot_init` runs once at boot; `CounterDesc.vmo_data()` is the static,
+    // page-aligned wired boot-image region `[k_counter_desc_vmo_begin, k_counter_desc_vmo_end)`
+    // not previously wrapped in a VMO, and no kernel code dereferences those pages once unmapped
+    // (`vmo_stream_size()` only subtracts linker-symbol addresses).
+    let kcountdesc_vmo =
+        unsafe { VmObjectPaged::create_from_wired_pages(CounterDesc.vmo_data(), true) }?;
     let _ = kcountdesc_vmo.vmo().set_name(DESCRIPTOR_VMO_NAME);
     let kcountdesc_handle =
         get_vmo_handle(Some(kcountdesc_vmo.vmo()), true, CounterDesc.vmo_stream_size() as u64)?;
     push_handle(kcountdesc_handle);
 
     // kcounters live data
-    let kcounters_vmo = VmObjectPaged::create_from_wired_pages(CounterArena.vmo_data(), false)?;
+    // SAFETY: `userboot_init` runs once at boot; `CounterArena.vmo_data()` is the static,
+    // page-aligned wired boot-image region `[kcounters_arena, kcounters_arena_page_end)` not
+    // previously wrapped in a VMO. `exclusive` is false so the kernel mapping remains valid, and
+    // we leak a `RefPtr` below so the VMO is never dropped and its pages are never freed.
+    let kcounters_vmo =
+        unsafe { VmObjectPaged::create_from_wired_pages(CounterArena.vmo_data(), false) }?;
     // Leak a reference to the kcounters VMO so that the kcounters memory always
     // remains valid, even if userspace closes the last handle.
     mem::forget(kcounters_vmo.clone());

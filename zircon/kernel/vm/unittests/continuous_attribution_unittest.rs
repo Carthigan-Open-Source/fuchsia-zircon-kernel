@@ -795,7 +795,8 @@ mod tests {
             });
 
             expect_err!(
-                // SAFETY: `list` holds freshly allocated `ALLOC`-state pages exclusively
+                // SAFETY: `guard` holds `vmo_cow`'s own lock, `deferred` was constructed for
+                // `vmo_cow`, and `list` holds freshly allocated `ALLOC`-state pages exclusively
                 // owned by this test and not in any page queue.
                 unsafe {
                     vmo_cow.add_new_pages_locked(

@@ -31,21 +31,27 @@ unsafe extern "C" {
 ///
 /// # Safety
 ///
-/// `state` must point to uninitialized memory of at least `StreamDispatcherState` size and align.
-/// `vmo` and `stream_size_manager` must be valid pointers with ownership of one RefPtr count
-/// transferred.
+/// - `state` must point to uninitialized memory of at least `StreamDispatcherState` size and align.
+/// - `vmo` must be a non-null, properly aligned pointer to a live, fully initialized
+///   C++-heap-allocated `VmObjectPaged` whose offset-0 allocation provenance was exposed at
+///   construction via `rust_vm_object_expose_provenance` and that is recyclable via
+///   `cpp_vm_object_paged_free`, transferring ownership of one already-adopted reference count.
+/// - `stream_size_manager` must be a valid non-null `StreamSizeManager` pointer transferring
+///   ownership of one `RefPtr` count.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_stream_dispatcher_state_init(
+unsafe extern "C" fn rust_stream_dispatcher_state_init(
     state: *mut StreamDispatcherState,
     options: u32,
     seek: zx_off_t,
     vmo: *mut VmObjectPaged,
     stream_size_manager: *mut StreamSizeManager,
 ) {
-    // SAFETY: The C++ constructor passes an uninitialized `opaque_storage_` buffer of sufficient
-    // size and alignment, along with exported `RefPtr` pointers for vmo and stream_size_manager.
+    // SAFETY: Forwarded from `# Safety`: `state` points to an uninitialized `opaque_storage_`
+    // buffer of sufficient size and alignment; `vmo` is a non-null, aligned, live, fully
+    // initialized C++-heap-allocated `VmObjectPaged` with exposed allocation provenance and one
+    // transferred already-adopted refcount; and `stream_size_manager` is an exported `RefPtr`.
     unsafe {
-        let vmo = VmObjectPaged::from_raw(vmo.cast()).expect("vmo must not be null");
+        let vmo = VmObjectPaged::from_raw(vmo).expect("vmo must not be null");
         let stream_size_manager = RefPtr::try_from_raw(stream_size_manager)
             .expect("stream_size_manager must not be null");
         let _ = pin_init::PinInit::__pinned_init(

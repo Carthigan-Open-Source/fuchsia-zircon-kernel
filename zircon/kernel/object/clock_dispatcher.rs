@@ -830,7 +830,7 @@ impl ClockDispatcher {
             None
         };
 
-        let raw_vmo = vmo.map(|v| RefPtr::into_raw(v).cast_mut()).unwrap_or(core::ptr::null_mut());
+        let raw_vmo = vmo.map(VmObjectPaged::into_raw).unwrap_or(core::ptr::null_mut());
         // SAFETY: `cpp_clock_dispatcher_create` initializes `out` on ZX_OK.
         let handle = unsafe {
             KernelHandle::create(|out| {

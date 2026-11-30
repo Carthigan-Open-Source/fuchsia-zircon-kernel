@@ -55,24 +55,6 @@ FFI_ALWAYS_INLINE VmObjectPaged* cpp_vm_object_paged_create_from_wired_pages(
   return fbl::ExportToRawPtr(&vmo);
 }
 
-FFI_ALWAYS_INLINE uint64_t cpp_vm_object_paged_size_locked(const VmObjectPaged* vmo)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return vmo->size_locked();
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_object_paged_lock_is_held(const VmObjectPaged* vmo) {
-  return vmo->lock_ref().lock().IsHeld();
-}
-
-FFI_ALWAYS_INLINE VmCowPages* cpp_vm_object_paged_debug_get_cow_pages(VmObjectPaged* vmo) {
-  fbl::RefPtr<VmCowPages> cow = vmo->DebugGetCowPages();
-  return fbl::ExportToRawPtr(&cow);
-}
-
-FFI_ALWAYS_INLINE const VmCowPages* cpp_vm_object_paged_cow_pages(const VmObjectPaged* vmo) {
-  return vmo->cow_pages_.get();
-}
-
 FFI_ALWAYS_INLINE vm_page_t* cpp_vm_object_paged_debug_get_page(VmObjectPaged* vmo,
                                                                 uint64_t offset) {
   return vmo->DebugGetPage(offset);
@@ -103,41 +85,10 @@ FFI_ALWAYS_INLINE void cpp_vm_object_paged_unmap_and_call(VmObjectPaged* vmo, ui
   }
 }
 
-FFI_ALWAYS_INLINE void cpp_vm_object_paged_set_user_stream_size(VmObjectPaged* vmo,
-                                                                StreamSizeManager* ssm) {
-  vmo->SetUserStreamSize(fbl::ImportFromRawPtr(ssm));
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_object_paged_user_stream_size_locked(
-    VmObjectPaged* vmo, uint64_t* out_stream_size) TA_NO_THREAD_SAFETY_ANALYSIS {
-  auto result = vmo->user_stream_size_locked();
-  if (result.has_value()) {
-    *out_stream_size = result.value();
-    return true;
-  }
-  return false;
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_object_paged_get_cow_range(const VmObjectPaged* vmo, uint64_t offset,
-                                                         uint64_t len,
-                                                         ffi::Uninitialized<VmCowRange>* out) {
-  auto cow_range = vmo->GetCowRange(offset, len);
-  if (cow_range.has_value()) {
-    out->Initialize(cow_range.value());
-    return true;
-  }
-  return false;
-}
-
 FFI_ALWAYS_INLINE void cpp_vm_object_paged_range_change_update_locked(
     VmObjectPaged* vmo, uint64_t offset, uint64_t len,
     VmObject::RangeChangeOp op) TA_NO_THREAD_SAFETY_ANALYSIS {
   vmo->RangeChangeUpdateLocked(VmCowRange(offset, len), op);
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_object_paged_can_dedup_zero_pages_locked(VmObjectPaged* vmo)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return vmo->CanDedupZeroPagesLocked();
 }
 
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_commit_range(VmObjectPaged* vmo, uint64_t offset,
@@ -340,14 +291,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_get_page(VmObjectPaged* vmo, u
                                                            MultiPageRequest* page_request,
                                                            vm_page_t** out_page, paddr_t* out_pa) {
   return vmo->GetPage(offset, pf_flags, page_request, out_page, out_pa);
-}
-
-FFI_ALWAYS_INLINE VmObject::ChildType cpp_vm_object_paged_child_type(const VmObjectPaged* vmo) {
-  return vmo->child_type();
-}
-
-FFI_ALWAYS_INLINE uint64_t cpp_vm_object_paged_parent_user_id(const VmObjectPaged* vmo) {
-  return vmo->parent_user_id();
 }
 
 FFI_ALWAYS_INLINE void cpp_vm_object_paged_get_attributed_memory_in_range(

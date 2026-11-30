@@ -17,7 +17,6 @@
 #include <vm/attribution.h>
 #include <vm/page.h>
 #include <vm/page_source.h>
-#include <vm/vm_cow_pages.h>
 #include <vm/vm_page_list.h>
 
 #include "vm/vm_object_paged.h"
@@ -39,10 +38,6 @@ VmObjectPaged* cpp_vm_object_paged_create_external(PageSource* src, uint32_t opt
 void cpp_vm_object_paged_reset_pager_vmo_stats(VmObjectPaged* vmo);
 VmObjectPaged* cpp_vm_object_paged_create_from_wired_pages(const void* data, size_t size,
                                                            bool exclusive, zx_status_t* out_status);
-VmCowPages* cpp_vm_object_paged_debug_get_cow_pages(VmObjectPaged* vmo);
-uint64_t cpp_vm_object_paged_size_locked(const VmObjectPaged* vmo);
-bool cpp_vm_object_paged_lock_is_held(const VmObjectPaged* vmo);
-const VmCowPages* cpp_vm_object_paged_cow_pages(const VmObjectPaged* vmo);
 vm_page_t* cpp_vm_object_paged_debug_get_page(VmObjectPaged* vmo, uint64_t offset);
 
 zx_status_t cpp_vm_object_paged_zero_range(VmObjectPaged* vmo, uint64_t offset, uint64_t length);
@@ -51,14 +46,9 @@ zx_status_t cpp_vm_object_paged_zero_range_untracked(VmObjectPaged* vmo, uint64_
 zx_status_t cpp_vm_object_paged_resize(VmObjectPaged* vmo, uint64_t size);
 void cpp_vm_object_paged_unmap_and_call(VmObjectPaged* vmo, uint64_t offset, uint64_t len,
                                         void (*call_fn)(void* ctx), void* call_ctx);
-void cpp_vm_object_paged_set_user_stream_size(VmObjectPaged* vmo, StreamSizeManager* ssm);
-bool cpp_vm_object_paged_user_stream_size_locked(VmObjectPaged* vmo, uint64_t* out_stream_size);
-bool cpp_vm_object_paged_get_cow_range(const VmObjectPaged* vmo, uint64_t offset, uint64_t len,
-                                       ffi::Uninitialized<VmCowRange>* out);
 
 void cpp_vm_object_paged_range_change_update_locked(VmObjectPaged* vmo, uint64_t offset,
                                                     uint64_t len, VmObject::RangeChangeOp op);
-bool cpp_vm_object_paged_can_dedup_zero_pages_locked(VmObjectPaged* vmo);
 
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_commit_range(VmObjectPaged* vmo, uint64_t offset,
                                                                uint64_t len);
@@ -140,8 +130,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_get_page(VmObjectPaged* vmo, u
                                                            uint32_t pf_flags,
                                                            MultiPageRequest* page_request,
                                                            vm_page_t** out_page, paddr_t* out_pa);
-FFI_ALWAYS_INLINE VmObject::ChildType cpp_vm_object_paged_child_type(const VmObjectPaged* vmo);
-FFI_ALWAYS_INLINE uint64_t cpp_vm_object_paged_parent_user_id(const VmObjectPaged* vmo);
 FFI_ALWAYS_INLINE void cpp_vm_object_paged_get_attributed_memory_in_range(
     const VmObjectPaged* vmo, uint64_t offset, uint64_t len, vm::AttributionCounts* out_counts);
 FFI_ALWAYS_INLINE void cpp_vm_object_paged_get_attributed_memory_in_reference_owner(

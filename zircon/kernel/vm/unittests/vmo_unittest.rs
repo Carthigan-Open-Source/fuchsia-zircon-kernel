@@ -4921,9 +4921,11 @@ mod vmo_rs {
 
         {
             ksync::lock!(let vmo_guard = vmo.lock());
-            expect_eq!(vmo.size_locked(vmo_guard.token()), 4 * PAGE_SIZE);
+            // SAFETY: `vmo_guard` holds `vmo`'s own VMO lock.
+            expect_eq!(unsafe { vmo.size_locked(vmo_guard.token()) }, 4 * PAGE_SIZE);
             // Should not have an allocated stream size.
-            let result = vmo.user_stream_size_locked(vmo_guard.token());
+            // SAFETY: `vmo_guard` holds `vmo`'s own VMO lock.
+            let result = unsafe { vmo.user_stream_size_locked(vmo_guard.token()) };
             expect_false!(result.is_some());
         }
 
@@ -4934,12 +4936,14 @@ mod vmo_rs {
 
         {
             ksync::lock!(let vmo_guard = vmo.lock());
-            let result = vmo.user_stream_size_locked(vmo_guard.token());
+            // SAFETY: `vmo_guard` holds `vmo`'s own VMO lock.
+            let result = unsafe { vmo.user_stream_size_locked(vmo_guard.token()) };
             let stream_size = unwrap_some!(result);
             expect_eq!(stream_size, 2 * PAGE_SIZE);
 
             // VMO size should be unchanged.
-            expect_eq!(vmo.size_locked(vmo_guard.token()), 4 * PAGE_SIZE);
+            // SAFETY: `vmo_guard` holds `vmo`'s own VMO lock.
+            expect_eq!(unsafe { vmo.size_locked(vmo_guard.token()) }, 4 * PAGE_SIZE);
         }
     }
 
@@ -6288,12 +6292,15 @@ mod vmo_rs {
                 ksync::lock!(let guard = hidden_parent.lock());
                 let range_update =
                     VmCowRange::new(range.page_start * PAGE_SIZE, range.num_pages * PAGE_SIZE);
-                hidden_parent.range_change_update_locked(
-                    guard.token(),
-                    range_update,
-                    RangeChangeOp::Unmap,
-                    Some(deferred),
-                );
+                // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                unsafe {
+                    hidden_parent.range_change_update_locked(
+                        guard.token(),
+                        range_update,
+                        RangeChangeOp::Unmap,
+                        Some(deferred),
+                    );
+                }
             }
             // Check all the mappings are either there or not there as expected.
             let mut expected = [true; NUM_PAGES as usize];
@@ -6390,12 +6397,15 @@ mod vmo_rs {
                 stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
                 {
                     ksync::lock!(let guard = hidden_parent.lock());
-                    hidden_parent.range_change_update_locked(
-                        guard.token(),
-                        VmCowRange::new(0, PAGE_SIZE),
-                        RangeChangeOp::Unmap,
-                        Some(deferred.as_mut()),
-                    );
+                    // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                    unsafe {
+                        hidden_parent.range_change_update_locked(
+                            guard.token(),
+                            VmCowRange::new(0, PAGE_SIZE),
+                            RangeChangeOp::Unmap,
+                            Some(deferred.as_mut()),
+                        );
+                    }
                 }
                 // Closing the sibling would ordinarily merge `hidden_parent` into `direct_child`,
                 // which must not cause the deferred range update to skip `vmo`.
@@ -6470,12 +6480,15 @@ mod vmo_rs {
             stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
             {
                 ksync::lock!(let guard = hidden_parent.lock());
-                hidden_parent.range_change_update_locked(
-                    guard.token(),
-                    VmCowRange::new(0, PAGE_SIZE),
-                    RangeChangeOp::Unmap,
-                    Some(deferred.as_mut()),
-                );
+                // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                unsafe {
+                    hidden_parent.range_change_update_locked(
+                        guard.token(),
+                        VmCowRange::new(0, PAGE_SIZE),
+                        RangeChangeOp::Unmap,
+                        Some(deferred.as_mut()),
+                    );
+                }
             }
             drop(sibling);
         }
@@ -6527,12 +6540,15 @@ mod vmo_rs {
                 stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
                 {
                     ksync::lock!(let guard = hidden_parent.lock());
-                    hidden_parent.range_change_update_locked(
-                        guard.token(),
-                        VmCowRange::new(0, PAGE_SIZE),
-                        RangeChangeOp::UnmapAndHarvest,
-                        Some(deferred.as_mut()),
-                    );
+                    // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                    unsafe {
+                        hidden_parent.range_change_update_locked(
+                            guard.token(),
+                            VmCowRange::new(0, PAGE_SIZE),
+                            RangeChangeOp::UnmapAndHarvest,
+                            Some(deferred.as_mut()),
+                        );
+                    }
                 }
                 // Dropping `sibling` skips the merge and drops the page's share count to 0.
                 drop(sibling);
@@ -6583,12 +6599,15 @@ mod vmo_rs {
                 stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
                 {
                     ksync::lock!(let guard = hidden_parent.lock());
-                    hidden_parent.range_change_update_locked(
-                        guard.token(),
-                        VmCowRange::new(0, PAGE_SIZE),
-                        RangeChangeOp::Unmap,
-                        Some(deferred.as_mut()),
-                    );
+                    // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                    unsafe {
+                        hidden_parent.range_change_update_locked(
+                            guard.token(),
+                            VmCowRange::new(0, PAGE_SIZE),
+                            RangeChangeOp::Unmap,
+                            Some(deferred.as_mut()),
+                        );
+                    }
                 }
                 if write_fault {
                     // Exercises `fork_marker_locked` with `CurrentlyFaulting` active.
@@ -6634,12 +6653,15 @@ mod vmo_rs {
                 stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
                 {
                     ksync::lock!(let guard = hidden_parent.lock());
-                    hidden_parent.range_change_update_locked(
-                        guard.token(),
-                        VmCowRange::new(0, PAGE_SIZE),
-                        RangeChangeOp::Unmap,
-                        Some(deferred.as_mut()),
-                    );
+                    // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                    unsafe {
+                        hidden_parent.range_change_update_locked(
+                            guard.token(),
+                            VmCowRange::new(0, PAGE_SIZE),
+                            RangeChangeOp::Unmap,
+                            Some(deferred.as_mut()),
+                        );
+                    }
                 }
                 drop(sibling);
             }
