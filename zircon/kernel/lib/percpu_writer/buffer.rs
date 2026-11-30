@@ -472,8 +472,8 @@ mod tests {
     use core::mem::size_of;
 
     use fxt_layout::{
-        ArgumentHeader, ArgumentType, EventRecordHeader, EventType, LargeRecordHeader, MAGIC_VALUE,
-        MetadataType, RecordHeader, RecordType, StringRecordHeader,
+        ArgumentHeader, ArgumentType, EventRecordHeader, EventType, LargeRecordHeader,
+        MAGIC_RECORD_HEADER, RecordHeader, RecordType, StringRecordHeader,
     };
     use kalloc::{AllocError, Allocator};
     use unittest::{
@@ -493,13 +493,9 @@ mod tests {
         buffer: &mut Buffer,
         irqd: &InterruptDisableGuard,
     ) -> Result<(), Status> {
-        let mut hdr = RecordHeader::new();
-        hdr.set_record_type(RecordType::Metadata).set_record_size(1);
-        let header =
-            hdr.bits() | ((MetadataType::TraceInfo as u64) << 16) | (u64::from(MAGIC_VALUE) << 24);
         // SAFETY: `&mut Buffer` statically proves exclusive access on the current thread with
         // `irqd` disabling interrupts for the reservation lifetime and no live `Reservation`.
-        let res = unsafe { buffer.reserve(irqd, header) }?;
+        let res = unsafe { buffer.reserve(irqd, MAGIC_RECORD_HEADER) }?;
         res.commit();
         Ok(())
     }

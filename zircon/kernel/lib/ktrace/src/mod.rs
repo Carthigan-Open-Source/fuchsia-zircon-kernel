@@ -25,8 +25,8 @@ use debug::dprintf;
 pub use fxt_layout::EventType;
 use fxt_layout::{
     ArgumentHeader, ArgumentType, ContextSwitchRecordHeader, EventRecordHeader,
-    KernelObjectRecordHeader, MAGIC_VALUE, MetadataType, RecordHeader, RecordType,
-    StringRecordHeader, StringRefHeader, ThreadWakeupRecordHeader,
+    KernelObjectRecordHeader, MAGIC_RECORD_HEADER, RecordHeader, RecordType, StringRecordHeader,
+    StringRefHeader, ThreadWakeupRecordHeader,
 };
 use kalloc::Box;
 pub use kstring::interned_string::InternedString;
@@ -57,11 +57,6 @@ const MAX_INLINE_STRING_LEN: usize = 0x7fff;
 
 /// Maximum FXT blob argument byte length (`12`-bit `size_words` field minus 1 header word).
 const MAX_BLOB_LEN: usize = (MAX_RECORD_WORDS - 1) * 8;
-
-/// Pre-computed FXT magic number record header word (`fxt::WriteMagicNumberRecord`).
-const MAGIC_RECORD_HEADER: u64 =
-    (1u64 << 4) | ((MetadataType::TraceInfo as u64) << 16) | ((MAGIC_VALUE as u64) << 24);
-zr::static_assert!(MAGIC_RECORD_HEADER == 0x0016_5478_4604_0010);
 
 /// Strips TBI top-byte tags from user-accessible `aarch64` addresses before passing them to
 /// `soft_fault_in_range` / `VmAspace`, while leaving kernel addresses untouched so invalid
