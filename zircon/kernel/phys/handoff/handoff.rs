@@ -20,13 +20,13 @@ pub use sys::*;
 use core::ffi::{CStr, c_char};
 use core::fmt;
 use core::marker::PhantomData;
+use core::ptr::null_mut;
 use kprint::kprintln;
 use region_alloc::RegionSpan;
 
 /// Rust counterpart of `PhysHandoffPtr<T, Lifetime>` in `<phys/handoff/ptr.h>`.
 ///
-/// Safety invariant: instances are constructed only by physboot/FFI with pointers valid for
-/// lifetime `L` (or null).
+/// Safety invariant: `ptr` is either null or a properly aligned pointer valid for lifetime `L`.
 #[repr(C)]
 pub struct PhysHandoffPtr<T, L> {
     ptr: *mut T,
@@ -49,6 +49,12 @@ impl<T, L> fmt::Debug for PhysHandoffPtr<T, L> {
 }
 
 impl<T, L> PhysHandoffPtr<T, L> {
+    /// Constructs a null handoff pointer.
+    #[inline]
+    pub const fn null() -> Self {
+        Self { ptr: null_mut(), _lifetime: PhantomData }
+    }
+
     /// Returns the raw pointer as `*const T` without dereferencing it.
     #[inline]
     const fn as_raw(&self) -> *const T {
@@ -105,6 +111,18 @@ impl<T> PhysHandoffPtr<T, PhysHandoffPermanentLifetime> {
 }
 
 impl<T> PhysHandoffPtr<T, PhysHandoffKernelImageLifetime> {
+    /// Constructs a kernel-image handoff pointer from a pointer into the kernel's own load image.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `ptr` is non-null, properly aligned for `T`, and points inside the
+    /// kernel's own load image (RODATA, RELRO, text, or BSS) that physboot relocates before
+    /// kernel entry.
+    #[inline]
+    pub const unsafe fn new_kernel_image(ptr: *const T) -> Self {
+        Self { ptr: ptr.cast_mut(), _lifetime: PhantomData }
+    }
+
     /// Returns the underlying kernel-image pointer.
     #[inline]
     pub const fn as_ptr(&self) -> *const T {
