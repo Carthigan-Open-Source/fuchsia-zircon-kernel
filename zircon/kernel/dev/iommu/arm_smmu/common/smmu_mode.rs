@@ -57,7 +57,7 @@ fn parse_mode_token(token: &[u8]) -> Option<ArmSmmuMode> {
     }
 }
 
-/// Parses the `<base_addr>` of a `"kernel.arm-smmu-mode"` segment: an unsigned 64-bit integer,
+/// Parses the `<base_addr>` of a `"kernel.arm64.smmu-mode"` segment: an unsigned 64-bit integer,
 /// all of `token`, in a deliberately narrow grammar.
 ///
 /// `token` must already have leading and trailing ASCII whitespace removed.
@@ -215,34 +215,34 @@ pub unsafe fn get_smmu_mode_cstr(
     get_smmu_mode_bytes(bytes, base_addr)
 }
 
-/// Returns `true` if `mode_bytes` is a syntactically valid `"kernel.arm-smmu-mode"` specification.
+/// Returns `true` if `mode_bytes` is a syntactically valid `"kernel.arm64.smmu-mode"` specification.
 pub fn validate_smmu_mode_bytes(mode_bytes: &[u8]) -> bool {
     parse_smmu_mode_common(mode_bytes, None, ParseBehavior::Validate).is_some()
 }
 
-/// Returns `true` if `mode_string` is a syntactically valid `"kernel.arm-smmu-mode"` specification.
+/// Returns `true` if `mode_string` is a syntactically valid `"kernel.arm64.smmu-mode"` specification.
 pub fn validate_smmu_mode_string(mode_string: &str) -> bool {
     validate_smmu_mode_bytes(mode_string.as_bytes())
 }
 
-/// Checks the `"kernel.arm-smmu-mode"` boot option configured in [`boot_options::BootOptions`]
+/// Checks the `"kernel.arm64.smmu-mode"` boot option configured in [`boot_options::BootOptions`]
 /// and logs a warning if it contains any parse errors.
 ///
 /// The SMMU drivers tolerate parse errors by falling back to default operational modes, so this
 /// function is diagnostic only.
 pub fn warn_on_invalid_boot_options() {
-    let mode_bytes = &boot_options::BootOptions::get().arm_smmu_mode;
+    let mode_bytes = &boot_options::BootOptions::get().arm64_smmu_mode;
     if !validate_smmu_mode_bytes(mode_bytes) {
         debug::dprintf!(
             INFO,
-            "WARNING - Parse errors present in kernel.arm-smmu-mode string \"{}\"\n",
+            "WARNING - Parse errors present in kernel.arm64.smmu-mode string \"{}\"\n",
             super::EscapedName::new(mode_bytes)
         );
     }
 }
 
 /// Returns `true` if the NUL-terminated C string `mode_string` is a syntactically valid
-/// `"kernel.arm-smmu-mode"` specification.
+/// `"kernel.arm64.smmu-mode"` specification.
 ///
 /// # Safety
 ///

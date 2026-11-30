@@ -46,7 +46,7 @@ pub const fn round_up_page_size(val: u64) -> u64 {
     val.wrapping_add(PAGE_MASK) & !PAGE_MASK
 }
 
-/// Operating mode for an ARM SMMU instance (`kernel.arm-smmu-mode`).
+/// Operating mode for an ARM SMMU instance (`kernel.arm64.smmu-mode`).
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ArmSmmuMode {

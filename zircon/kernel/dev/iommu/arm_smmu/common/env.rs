@@ -947,13 +947,13 @@ impl SmmuEnv {
         }
     }
 
-    /// Queries `BootOptions::get().arm_smmu_mode` (or the host test `arm_smmu_mode` setting) and
+    /// Queries `BootOptions::get().arm64_smmu_mode` (or the host test `arm_smmu_mode` setting) and
     /// parses the mode for `base_addr`, falling back to [`ArmSmmuMode::Disabled`] if the boot
     /// option string is invalid.
     pub fn boot_option_smmu_mode(base_addr: Option<u64>) -> ArmSmmuMode {
         #[cfg(is_kernel)]
         {
-            get_smmu_mode_bytes(&boot_options::BootOptions::get().arm_smmu_mode, base_addr)
+            get_smmu_mode_bytes(&boot_options::BootOptions::get().arm64_smmu_mode, base_addr)
                 .unwrap_or(ArmSmmuMode::Disabled)
         }
     }

@@ -516,7 +516,7 @@ and the driver instance is returned to the global pool.
 ### Operational Modes
 
 The Zircon SMMU driver subsystem can be configured to operate in one of three
-modes based on the value of the `kernel.arm-smmu-mode` boot argument.  The
+modes based on the value of the `kernel.arm64.smmu-mode` boot argument.  The
 argument gives a default mode, and may then override it for specific instances
 by the base address of their registers (`<mode>,<base address>=<mode>,...`).
 The default, when the argument is absent, is disabled.  The modes are:

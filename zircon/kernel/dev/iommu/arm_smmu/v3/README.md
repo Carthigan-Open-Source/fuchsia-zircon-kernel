@@ -271,7 +271,7 @@ BTI cannot be created for one.
   device BTI created from devicetree `iommus` with `#iommu-cells = <1>` (`<id>`) or `<2>`
   (`<id mask>`) reaches this driver.) Once
   this driver enables an SMMU, the DMA of every device behind it is aborted until a BTI is created
-  for its stream ID, so an SMMUv3 should stay in `disabled` mode (`kernel.arm-smmu-mode`) on a
+  for its stream ID, so an SMMUv3 should stay in `disabled` mode (`kernel.arm64.smmu-mode`) on a
   system whose devices need DMA until that support exists.
 
 - Wired interrupts only; `CMD_SYNC` completion is polled.

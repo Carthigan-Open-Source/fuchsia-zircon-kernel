@@ -21,7 +21,7 @@ pub(crate) mod unit_tests;
 pub(crate) mod v2;
 pub(crate) mod v3;
 
-/// Validates `"kernel.arm-smmu-mode"` and creates, initializes, and registers all [`v2::SmmuV2`]
+/// Validates `"kernel.arm64.smmu-mode"` and creates, initializes, and registers all [`v2::SmmuV2`]
 /// instances described by `v2_configs`.
 pub fn init(v2_configs: &[zbi::DcfgArmSmmuV2Driver]) {
     if v2_configs.is_empty() {
