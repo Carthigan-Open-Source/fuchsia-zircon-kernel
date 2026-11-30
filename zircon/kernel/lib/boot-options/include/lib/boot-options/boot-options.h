@@ -119,6 +119,7 @@ struct BootOptions {
   OPTION_TYPE(uint8_t);
   OPTION_TYPE(SmallString);
   OPTION_TYPE(RedactedHex);
+  OPTION_TYPE(AutoOr<uint32_t>);
   OPTION_TYPE(AutoOr<uint64_t>);
   OPTION_TYPE(OomBehavior);
   OPTION_TYPE(EntropyTestSource);
@@ -172,8 +173,6 @@ struct BootOptions {
 #include "x86.inc"
 #endif
 #undef DEFINE_OPTION
-
-  uint32_t smp_max_cpus = 0;
 };
 
 #endif  // ZIRCON_KERNEL_LIB_BOOT_OPTIONS_INCLUDE_LIB_BOOT_OPTIONS_BOOT_OPTIONS_H_

@@ -57,6 +57,11 @@ RedactedHex GetValue<RedactedHex>(const BootOptions& options) {
 }
 
 template <>
+AutoOr<uint32_t> GetValue<AutoOr<uint32_t>>(const BootOptions& options) {
+  return options.test_auto_or_uint32;
+}
+
+template <>
 AutoOr<uint64_t> GetValue<AutoOr<uint64_t>>(const BootOptions& options) {
   return options.test_auto_or_uint64;
 }
@@ -106,6 +111,11 @@ void SetManyValue<TestStruct>(BootOptions* options, TestStruct value) {
 template <>
 void SetManyValue<RedactedHex>(BootOptions* options, RedactedHex value) {
   options->test_redacted_hex = value;
+}
+
+template <>
+void SetManyValue<AutoOr<uint32_t>>(BootOptions* options, AutoOr<uint32_t> value) {
+  options->test_auto_or_uint32 = value;
 }
 
 template <>
@@ -420,6 +430,44 @@ TEST(UnparsingTests, BasicRedatedHexValue) {
 TEST(UnparsingTests, EmptyRedatedHexValue) {
   ASSERT_NO_FATAL_FAILURE(
       TestUnparsing<RedactedHex>("test.option.redacted_hex", {}, "test.option.redacted_hex=\n"));
+}
+
+TEST(ParsingTests, AutoOrUint32Default) {
+  ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint32_t>>("test.option.auto-or-uint32", "", {}));
+}
+
+TEST(ParsingTests, AutoOrUint32Auto) {
+  ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint32_t>>("test.option.auto-or-uint32",
+                                                        "test.option.auto-or-uint32=auto", {}));
+}
+
+TEST(ParsingTests, AutoOrUint32BasicValue) {
+  ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint32_t>>(
+      "test.option.auto-or-uint32", "test.option.auto-or-uint32=123", AutoOr<uint32_t>{123}));
+}
+
+TEST(ParsingTests, AutoOrUint32Unparsable) {
+  // We expect no change if an unparsable value.
+  ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint32_t>>(
+      "test.option.auto-or-uint32", "test.option.auto-or-uint32=neither-auto-nor-int", {}));
+
+  ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint32_t>>(
+      "test.option.auto-or-uint32", "test.option.auto-or-uint32=123", AutoOr<uint32_t>{123}));
+
+  // And we expect a formerly set value to be reset with an unparsable one.
+  ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint32_t>>(
+      "test.option.auto-or-uint32", "test.option.auto-or-uint32=neither-auto-nor-int",
+      AutoOr<uint32_t>{}));
+}
+
+TEST(UnparsingTests, AutoOrUint32Auto) {
+  ASSERT_NO_FATAL_FAILURE(TestUnparsing<AutoOr<uint32_t>>(
+      "test.option.auto-or-uint32", AutoOr<uint32_t>{}, "test.option.auto-or-uint32=auto\n"));
+}
+
+TEST(UnparsingTests, AutoOrUint32BasicValue) {
+  ASSERT_NO_FATAL_FAILURE(TestUnparsing<AutoOr<uint32_t>>(
+      "test.option.auto-or-uint32", AutoOr<uint32_t>{123}, "test.option.auto-or-uint32=0x7b\n"));
 }
 
 TEST(ParsingTests, AutoOrUint64Default) {

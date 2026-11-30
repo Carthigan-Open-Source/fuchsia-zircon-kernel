@@ -14,6 +14,7 @@ import sys
 # This map is used to map the type of the boot-option
 # to a string suitable for markdown documentation about the option.
 SPECIAL_TYPES = {
+    "AutoOr<uint32_t>": r"\[auto | \<uint32>\]",
     "AutoOr<uint64_t>": r"\[auto | \<uint64>\]",
     "SmallString": r"\<string>",
     "RedactedHex": r"\<hexadecimal>",

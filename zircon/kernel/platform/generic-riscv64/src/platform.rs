@@ -298,10 +298,8 @@ fn init_topology(_level: init::LkInitLevel) {
     let (handoff, handoff_count) = unsafe { PhysHandoff::get().cpu_topology_raw() };
 
     // Read the max cpu count from the command line and clamp it to reasonable values.
-    let mut max_cpus = BootOptions::get().smp_max_cpus as usize;
-    if max_cpus != SMP_MAX_CPUS {
-        dprintf!(INFO, "SMP: command line setting maximum cpus to {}\n", max_cpus);
-    }
+    let mut max_cpus =
+        Option::from(BootOptions::get().smp_max_cpus).map_or(SMP_MAX_CPUS, |n: u32| n as usize);
     if max_cpus > SMP_MAX_CPUS || max_cpus == 0 {
         kprint!(
             "SMP: invalid kernel.smp.maxcpus value ({}), clamping to {}\n",

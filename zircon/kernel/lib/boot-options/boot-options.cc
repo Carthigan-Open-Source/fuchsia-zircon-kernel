@@ -235,15 +235,6 @@ void BootOptions::SetMany(std::string_view cmdline, FILE* complain) {
       }
     }
   }
-
-// Set smp_max_cpus to the arch specific value.
-#if defined(__x86_64__)
-  smp_max_cpus = x86_smp_max_cpus;
-#elif defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
-  smp_max_cpus = arm64_smp_max_cpus;
-#elif defined(__riscv)
-  smp_max_cpus = riscv64_smp_max_cpus;
-#endif
 }
 
 int BootOptions::Show(std::string_view key, bool defaults, FILE* out) const {
@@ -279,6 +270,29 @@ bool ParseIntValue(std::string_view value, T& result) {
     return true;
   }
   return false;
+}
+
+template <typename T>
+bool ParseAutoOr(std::string_view value, AutoOr<T>& result) {
+  if (value == "auto"sv) {
+    result = {};
+    return true;
+  }
+  T parsed;
+  if (!ParseIntValue(value, parsed)) {
+    return false;
+  }
+  result = AutoOr<T>{parsed};
+  return true;
+}
+
+template <typename T>
+void PrintAutoOr(const AutoOr<T>& value, FILE* out) {
+  if (std::optional set = value.to_std()) {
+    BootOptions::PrintValue(*set, out);
+  } else {
+    fprintf(out, "auto");
+  }
 }
 
 template <typename... Config>
@@ -358,26 +372,17 @@ void BootOptions::PrintValue(const RedactedHex& value, FILE* out) {
   }
 }
 
-bool BootOptions::Parse(std::string_view value, AutoOr<uint64_t> BootOptions::* member) {
-  if (value == "auto"sv) {
-    this->*member = {};
-    return true;
-  }
-  uint64_t result;
-  if (!ParseIntValue(value, result)) {
-    return false;
-  }
-  this->*member = AutoOr<uint64_t>{result};
-  return true;
+bool BootOptions::Parse(std::string_view value, AutoOr<uint32_t> BootOptions::* member) {
+  return ParseAutoOr(value, this->*member);
 }
 
-void BootOptions::PrintValue(const AutoOr<uint64_t>& value, FILE* out) {
-  if (value) {
-    PrintValue(*value.to_std(), out);
-  } else {
-    fprintf(out, "auto");
-  }
+void BootOptions::PrintValue(const AutoOr<uint32_t>& value, FILE* out) { PrintAutoOr(value, out); }
+
+bool BootOptions::Parse(std::string_view value, AutoOr<uint64_t> BootOptions::* member) {
+  return ParseAutoOr(value, this->*member);
 }
+
+void BootOptions::PrintValue(const AutoOr<uint64_t>& value, FILE* out) { PrintAutoOr(value, out); }
 
 bool BootOptions::Parse(std::string_view value, uart::all::Config<> BootOptions::* member) {
   if (std::optional config = uart::all::Config<>::Match(value)) {

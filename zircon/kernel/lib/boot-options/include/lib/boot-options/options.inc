@@ -980,6 +980,13 @@ DEFINE_OPTION("kernel.smp.ht", bool, smp_ht_enabled, {true}, R"""(
 This option specifies whether the HyperThreading (HT) logical CPUs should be enabled or not.
 )""")
 
+DEFINE_OPTION("kernel.smp.maxcpus", AutoOr<uint32_t>, smp_max_cpus, {}, R"""(
+This option caps the number of CPUs to initialize.  It cannot be greater than *SMP\_MAX\_CPUS*
+for a specific architecture.
+
+The default "auto" value represents an architecture-specific default.
+)""")
+
 DEFINE_OPTION("kernel.test.ram.reserve", stdbind::optional<RamReservation>, test_ram_reserve, {}, R"""(
 Specifies a range of physical RAM to be reserved for testing purposes.
 This should be written as just SIZE (an integer byte quantity, which should

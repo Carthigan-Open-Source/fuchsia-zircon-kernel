@@ -245,7 +245,8 @@ fn traverse_topology(_level: init::LkInitLevel) {
     }
 
     // Find the CPU count limit
-    let mut max_cpus = BootOptions::get().smp_max_cpus as usize;
+    let mut max_cpus =
+        Option::from(BootOptions::get().smp_max_cpus).map_or(SMP_MAX_CPUS, |n: u32| n as usize);
     if max_cpus > SMP_MAX_CPUS || max_cpus == 0 {
         kprint!("invalid kernel.smp.maxcpus value, defaulting to {}\n", SMP_MAX_CPUS);
         max_cpus = SMP_MAX_CPUS;

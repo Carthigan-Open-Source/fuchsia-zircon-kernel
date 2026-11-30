@@ -49,6 +49,10 @@ DEFINE_OPTION("test.option.redacted_hex", RedactedHex, test_redacted_hex, {}, R"
 Test of an option backed by RedactedHex.  Not used by the kernel.
 )""")
 
+DEFINE_OPTION("test.option.auto-or-uint32", AutoOr<uint32_t>, test_auto_or_uint32, {}, R"""(
+Test of an \"auto\"-or-uint32 integer boot option.  Not used by the kernel.
+)""")
+
 DEFINE_OPTION("test.option.auto-or-uint64", AutoOr<uint64_t>, test_auto_or_uint64, {}, R"""(
 Test of an \"auto\"-or-uint64 integer boot option.  Not used by the kernel.
 )""")
