@@ -101,6 +101,23 @@ if (current_toolchain == default_toolchain) {
       "//src/lib/trivial-allocator:panic-delete",
     ]
   }
+
+  # This is always in phys_config_deps, but it only does anything in a
+  # toolchain that enables ubsan, which will be via ubsan-custom since phys
+  # environments are standalone.
+  source_set("ubsan-runtime") {
+    visibility = [ ":phys_config_deps" ]
+    if (is_ubsan) {
+      sources = [ "ubsan-runtime.cc" ]
+      deps = [
+        "runtime:headers",
+        "//src/lib/ubsan-custom:handlers",
+        "//zircon/kernel/lib/boot-options",
+        "//zircon/kernel/lib/ktl",
+        "//zircon/kernel/lib/libc",
+      ]
+    }
+  }
 }
 
 if (toolchain_environment == "kernel.phys" ||
@@ -162,26 +179,6 @@ if (toolchain_environment == "kernel.phys" ||
 
   source_set("raw-header") {
     sources = [ "raw-header.S" ]
-  }
-
-  # This is always in phys_config_deps, but it only does anything in a
-  # toolchain that enables ubsan, which will be via ubsan-custom since phys
-  # environments are standalone.
-  source_set("ubsan-runtime") {
-    visibility = [
-      ":phys_config_deps",
-      "//src/firmware/gigaboot/cpp:efi_config_deps",
-    ]
-    if (is_ubsan) {
-      sources = [ "ubsan-runtime.cc" ]
-      deps = [
-        "runtime:headers",
-        "//src/lib/ubsan-custom:handlers",
-        "//zircon/kernel/lib/boot-options",
-        "//zircon/kernel/lib/ktl",
-        "//zircon/kernel/lib/libc",
-      ]
-    }
   }
 }
 
