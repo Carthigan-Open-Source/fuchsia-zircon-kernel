@@ -8,24 +8,27 @@ mod cache;
 pub mod cpuid;
 mod extension;
 mod feature;
-#[cfg(target_arch = "x86_64")]
-mod intrin;
+pub mod paging;
 mod power;
 mod speculation;
 mod system;
 mod ticks;
+
+#[cfg(target_arch = "x86_64")]
+mod intrin;
 
 pub use apic_id::*;
 pub use bug::*;
 pub use cache::*;
 pub use extension::*;
 pub use feature::*;
-#[cfg(target_arch = "x86_64")]
-pub use intrin::*;
 pub use power::*;
 pub use speculation::*;
 pub use system::*;
 pub use ticks::*;
+
+#[cfg(target_arch = "x86_64")]
+pub use intrin::*;
 
 /// Enumeration of vendors.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
