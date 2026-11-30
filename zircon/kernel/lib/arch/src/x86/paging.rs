@@ -4,7 +4,9 @@
 
 use bitrs::layout;
 
-use crate::paging::{AccessPermissions, PageTableEntry, PagingSettings};
+use crate::paging::{
+    AccessPermissions, PageTableEntry, PagingScheme, PagingSettings, VirtualAddressExtension,
+};
 
 /// The levels of 4- and 5-level long mode paging, from the root down.
 ///
@@ -21,12 +23,55 @@ pub enum PagingLevel {
     PageTable,
 }
 
+const ALL_LEVELS: [PagingLevel; 5] = [
+    PagingLevel::Pml5Table,
+    PagingLevel::Pml4Table,
+    PagingLevel::PageDirectoryPointerTable,
+    PagingLevel::PageDirectory,
+    PagingLevel::PageTable,
+];
+
 /// The system state influencing x86 paging.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SystemPagingState {
-    /// Whether 1GiB pages are supported.
+    /// Whether 1GiB pages may be mapped.
     pub page1gb: bool,
 }
+
+/// Implements [`PagingScheme`] for a scheme differing from the others only in
+/// the levels it walks.
+macro_rules! impl_paging_scheme {
+    ($scheme:ty, $levels:expr) => {
+        impl PagingScheme for $scheme {
+            type Entry = PagingStructureEntry;
+
+            const LEVELS: &'static [PagingLevel] = $levels;
+            const MAX_PHYSICAL_ADDRESS_SIZE: u32 = 52;
+            const TABLE_ALIGNMENT_LOG2: u32 = 12;
+            const NUM_TABLE_ENTRIES_LOG2: u32 = 9;
+            const EXECUTE_ONLY_ALLOWED: bool = false;
+            const NON_TERMINAL_ACCESS_PERMISSIONS: bool = true;
+            const VIRTUAL_ADDRESS_EXTENSION: VirtualAddressExtension =
+                VirtualAddressExtension::Canonical;
+
+            fn level_can_be_terminal(level: PagingLevel, state: &SystemPagingState) -> bool {
+                match level {
+                    PagingLevel::Pml5Table | PagingLevel::Pml4Table => false,
+                    PagingLevel::PageDirectoryPointerTable => state.page1gb,
+                    PagingLevel::PageDirectory | PagingLevel::PageTable => true,
+                }
+            }
+        }
+    };
+}
+
+/// 4-level long mode paging, with 48-bit virtual addresses.
+pub struct FourLevelPaging;
+impl_paging_scheme!(FourLevelPaging, ALL_LEVELS.split_at(1).1);
+
+/// 5-level long mode paging, with 57-bit virtual addresses.
+pub struct FiveLevelPaging;
+impl_paging_scheme!(FiveLevelPaging, &ALL_LEVELS);
 
 layout!({
     /// A paging structure entry at any level.
@@ -327,13 +372,40 @@ layout!({
 mod tests {
     use super::*;
 
-    const ALL_LEVELS: [PagingLevel; 5] = [
-        PagingLevel::Pml5Table,
-        PagingLevel::Pml4Table,
-        PagingLevel::PageDirectoryPointerTable,
-        PagingLevel::PageDirectory,
-        PagingLevel::PageTable,
-    ];
+    #[test]
+    fn paging_scheme() {
+        use PagingLevel::{
+            PageDirectory, PageDirectoryPointerTable, PageTable, Pml4Table, Pml5Table,
+        };
+
+        assert_eq!(FiveLevelPaging::LEVELS, &ALL_LEVELS);
+        assert_eq!(FourLevelPaging::LEVELS, &ALL_LEVELS[1..]);
+        assert_eq!(FourLevelPaging::PAGE_SIZE, 0x1000);
+        assert_eq!(FourLevelPaging::TABLE_SIZE, 0x1000);
+        assert_eq!(FourLevelPaging::NUM_TABLE_ENTRIES, 512);
+        assert_eq!(FourLevelPaging::VIRTUAL_ADDRESS_SIZE, 48);
+        assert_eq!(FiveLevelPaging::VIRTUAL_ADDRESS_SIZE, 57);
+
+        assert_eq!(FourLevelPaging::MAX_PHYSICAL_ADDRESS_SIZE, 52);
+        assert_eq!(FiveLevelPaging::MAX_PHYSICAL_ADDRESS_SIZE, 52);
+        assert!(!FourLevelPaging::EXECUTE_ONLY_ALLOWED);
+        assert!(!FiveLevelPaging::EXECUTE_ONLY_ALLOWED);
+        assert!(FourLevelPaging::NON_TERMINAL_ACCESS_PERMISSIONS);
+        assert!(FiveLevelPaging::NON_TERMINAL_ACCESS_PERMISSIONS);
+        assert_eq!(FourLevelPaging::VIRTUAL_ADDRESS_EXTENSION, VirtualAddressExtension::Canonical);
+        assert_eq!(FiveLevelPaging::VIRTUAL_ADDRESS_EXTENSION, VirtualAddressExtension::Canonical);
+
+        let state = SystemPagingState { page1gb: false };
+        assert!(!FiveLevelPaging::level_can_be_terminal(Pml5Table, &state));
+        assert!(!FourLevelPaging::level_can_be_terminal(Pml4Table, &state));
+        assert!(!FourLevelPaging::level_can_be_terminal(PageDirectoryPointerTable, &state));
+        assert!(FourLevelPaging::level_can_be_terminal(
+            PageDirectoryPointerTable,
+            &SystemPagingState { page1gb: true }
+        ));
+        assert!(FourLevelPaging::level_can_be_terminal(PageDirectory, &state));
+        assert!(FourLevelPaging::level_can_be_terminal(PageTable, &state));
+    }
 
     #[test]
     fn ignored_bits_are_decodable() {

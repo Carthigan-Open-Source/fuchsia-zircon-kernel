@@ -19,7 +19,9 @@ use super::{
     CurrentEl, HypervisorConfigurationRegister, MairAttribute, MemoryAttrIndirectionRegister,
     ShareabilityAttribute,
 };
-use crate::paging::{AccessPermissions, PageTableEntry, PagingSettings};
+use crate::paging::{
+    AccessPermissions, PageTableEntry, PagingScheme, PagingSettings, VirtualAddressExtension,
+};
 
 /// [arm/v8]: D5.2  The VMSAv8-64 address translation system
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -471,6 +473,14 @@ mod sealed {
 ///
 /// [arm/v8]: D5.2.4  Memory translation granule size
 pub trait Granule: sealed::Sealed {
+    /// The log2 size of the granule, which is the size and alignment of a
+    /// translation table and the smallest page.
+    const SIZE_LOG2: u32;
+
+    /// The log2 number of descriptors in a translation table.
+    const NUM_TABLE_ENTRIES_LOG2: u32 =
+        Self::SIZE_LOG2 - (size_of::<RawDescriptor>() as u32).ilog2();
+
     /// Whether a table descriptor is valid at `level`.
     fn table_valid(level: AddressTranslationLevel) -> bool;
 
@@ -569,6 +579,8 @@ pub struct Granule4K;
 impl sealed::Sealed for Granule4K {}
 
 impl Granule for Granule4K {
+    const SIZE_LOG2: u32 = 12;
+
     fn table_valid(level: AddressTranslationLevel) -> bool {
         use AddressTranslationLevel::{L0, L1, L2};
         matches!(level, L0 | L1 | L2)
@@ -922,6 +934,93 @@ impl<G: Granule> PageTableEntry for Descriptor<G> {
     }
 }
 
+/// Translation levels valid with a 48-bit maximum virtual address width, from
+/// the root down.
+const LEVELS_48BIT: [AddressTranslationLevel; 4] = [
+    AddressTranslationLevel::L0,
+    AddressTranslationLevel::L1,
+    AddressTranslationLevel::L2,
+    AddressTranslationLevel::L3,
+];
+
+/// One of the two virtual address ranges, which are configured separately:
+/// the lower (0-extended) range by TCR_ELx.T0SZ and the upper (1-extended)
+/// range by TCR_EL1.T1SZ (or TCR_EL2.T1SZ when HCR_EL2.E2H == 1). Single-EL
+/// regimes (EL2 when HCR_EL2.E2H == 0, or EL3) have only the lower range and
+/// no T1SZ field.
+pub trait VirtualAddressRange {
+    /// How unaddressable virtual address bits are extended in this range.
+    const EXTENSION: VirtualAddressExtension;
+}
+
+/// The lower virtual address range; see [`VirtualAddressRange`]. This is the
+/// only range that exists in single-EL regimes (e.g., EL2 when
+/// HCR_EL2.E2H == 0).
+pub struct Lower;
+
+impl VirtualAddressRange for Lower {
+    const EXTENSION: VirtualAddressExtension = VirtualAddressExtension::Zero;
+}
+
+/// The upper virtual address range; see [`VirtualAddressRange`]. This range
+/// exists only in dual-EL regimes.
+pub struct Upper;
+
+impl VirtualAddressRange for Upper {
+    const EXTENSION: VirtualAddressExtension = VirtualAddressExtension::One;
+}
+
+/// A stage 1 paging scheme with a 48-bit maximum virtual address width, given
+/// by a granule, a number of levels, and a virtual address range. The named
+/// configurations are given by the type aliases below.
+pub struct ArmPaging<G: Granule, const NUM_LEVELS: usize, R: VirtualAddressRange>(
+    PhantomData<(G, R)>,
+);
+
+impl<G: Granule, const NUM_LEVELS: usize, R: VirtualAddressRange> PagingScheme
+    for ArmPaging<G, NUM_LEVELS, R>
+{
+    type Entry = Descriptor<G>;
+
+    const LEVELS: &'static [AddressTranslationLevel] = {
+        assert!(
+            1 <= NUM_LEVELS && NUM_LEVELS <= LEVELS_48BIT.len(),
+            "NUM_LEVELS must be in 1..=4 for a 48-bit maximum virtual address width"
+        );
+        // Absent FEAT_TTST and FEAT_LPA2, TnSZ ranges over 16..=39, giving
+        // virtual address widths of 25 through 48 bits.
+        let virtual_address_size = G::SIZE_LOG2 + G::NUM_TABLE_ENTRIES_LOG2 * NUM_LEVELS as u32;
+        assert!(
+            25 <= virtual_address_size && virtual_address_size <= 48,
+            "granule and NUM_LEVELS must give a virtual address width in 25..=48"
+        );
+        LEVELS_48BIT.split_at(LEVELS_48BIT.len() - NUM_LEVELS).1
+    };
+    const MAX_PHYSICAL_ADDRESS_SIZE: u32 = 48;
+    const TABLE_ALIGNMENT_LOG2: u32 = G::SIZE_LOG2;
+    const NUM_TABLE_ENTRIES_LOG2: u32 = G::NUM_TABLE_ENTRIES_LOG2;
+    const EXECUTE_ONLY_ALLOWED: bool = false;
+    const NON_TERMINAL_ACCESS_PERMISSIONS: bool = true;
+    const VIRTUAL_ADDRESS_EXTENSION: VirtualAddressExtension = R::EXTENSION;
+
+    fn level_can_be_terminal(level: AddressTranslationLevel, _state: &SystemPagingState) -> bool {
+        G::block_valid(level) || G::page_valid(level)
+    }
+}
+
+/// Lower range, 4KiB pages, 2 levels of paging: 30-bit virtual addresses.
+pub type Lower4K30Bit = ArmPaging<Granule4K, 2, Lower>;
+/// Lower range, 4KiB pages, 3 levels of paging: 39-bit virtual addresses.
+pub type Lower4K39Bit = ArmPaging<Granule4K, 3, Lower>;
+/// Lower range, 4KiB pages, 4 levels of paging: 48-bit virtual addresses.
+pub type Lower4K48Bit = ArmPaging<Granule4K, 4, Lower>;
+/// Upper range, 4KiB pages, 2 levels of paging: 30-bit virtual addresses.
+pub type Upper4K30Bit = ArmPaging<Granule4K, 2, Upper>;
+/// Upper range, 4KiB pages, 3 levels of paging: 39-bit virtual addresses.
+pub type Upper4K39Bit = ArmPaging<Granule4K, 3, Upper>;
+/// Upper range, 4KiB pages, 4 levels of paging: 48-bit virtual addresses.
+pub type Upper4K48Bit = ArmPaging<Granule4K, 4, Upper>;
+
 #[cfg(test)]
 mod tests {
     use regio::testing::ExpectationReg;
@@ -936,6 +1035,46 @@ mod tests {
         AddressTranslationLevel::L2,
         AddressTranslationLevel::L3,
     ];
+
+    #[test]
+    fn paging_scheme() {
+        use AddressTranslationLevel::{L0, L1, L2, L3};
+
+        assert_eq!(Lower4K48Bit::LEVELS, &LEVELS_48BIT);
+        assert_eq!(Lower4K39Bit::LEVELS, &[L1, L2, L3]);
+        assert_eq!(Lower4K30Bit::LEVELS, &[L2, L3]);
+        assert_eq!(Lower4K48Bit::PAGE_SIZE, 0x1000);
+        assert_eq!(Lower4K48Bit::TABLE_SIZE, 0x1000);
+        assert_eq!(Lower4K48Bit::NUM_TABLE_ENTRIES, 512);
+        assert_eq!(Lower4K48Bit::VIRTUAL_ADDRESS_SIZE, 48);
+        assert_eq!(Lower4K39Bit::VIRTUAL_ADDRESS_SIZE, 39);
+        assert_eq!(Lower4K30Bit::VIRTUAL_ADDRESS_SIZE, 30);
+
+        assert_eq!(Upper4K48Bit::LEVELS, &LEVELS_48BIT);
+        assert_eq!(Upper4K39Bit::LEVELS, &[L1, L2, L3]);
+        assert_eq!(Upper4K30Bit::LEVELS, &[L2, L3]);
+        assert_eq!(Upper4K48Bit::VIRTUAL_ADDRESS_SIZE, 48);
+        assert_eq!(Upper4K39Bit::VIRTUAL_ADDRESS_SIZE, 39);
+        assert_eq!(Upper4K30Bit::VIRTUAL_ADDRESS_SIZE, 30);
+
+        assert_eq!(Lower4K48Bit::VIRTUAL_ADDRESS_EXTENSION, VirtualAddressExtension::Zero);
+        assert_eq!(Upper4K48Bit::VIRTUAL_ADDRESS_EXTENSION, VirtualAddressExtension::One);
+        assert_eq!(Lower4K48Bit::MAX_PHYSICAL_ADDRESS_SIZE, 48);
+        assert!(!Lower4K48Bit::EXECUTE_ONLY_ALLOWED);
+        assert!(Lower4K48Bit::NON_TERMINAL_ACCESS_PERMISSIONS);
+
+        let state = SystemPagingState {
+            mair: MemoryAttrIndirectionRegister::new(),
+            shareability: ShareabilityAttribute::None,
+            regime: TranslationRegime::DualEl,
+        };
+        assert!(!Lower4K48Bit::level_can_be_terminal(L0, &state));
+        assert!(Lower4K48Bit::level_can_be_terminal(L1, &state));
+        assert!(Lower4K48Bit::level_can_be_terminal(L2, &state));
+        assert!(Lower4K48Bit::level_can_be_terminal(L3, &state));
+        assert!(Lower4K39Bit::level_can_be_terminal(L1, &state));
+        assert!(Lower4K30Bit::level_can_be_terminal(L2, &state));
+    }
 
     #[test]
     fn resolve() {

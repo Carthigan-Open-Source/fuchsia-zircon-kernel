@@ -5,7 +5,9 @@
 use bitrs::{bitfield_repr, layout};
 use regio::riscv64::{Csr, encoding};
 
-use crate::paging::{AccessPermissions, PageTableEntry, PagingSettings};
+use crate::paging::{
+    AccessPermissions, PageTableEntry, PagingScheme, PagingSettings, VirtualAddressExtension,
+};
 
 /// The width of the page offset of an address; a PPN is an address with this
 /// many low bits dropped.
@@ -43,6 +45,49 @@ pub enum PagingLevel {
     L1 = 1,
     L0 = 0,
 }
+
+const ALL_LEVELS: [PagingLevel; 5] =
+    [PagingLevel::L4, PagingLevel::L3, PagingLevel::L2, PagingLevel::L1, PagingLevel::L0];
+
+/// Implements [`PagingScheme`] for a scheme differing from the others only in
+/// the levels it walks.
+macro_rules! impl_paging_scheme {
+    ($scheme:ty, $levels:expr) => {
+        impl PagingScheme for $scheme {
+            type Entry = Pte;
+
+            const LEVELS: &'static [PagingLevel] = $levels;
+            const MAX_PHYSICAL_ADDRESS_SIZE: u32 = MAX_PHYSICAL_ADDRESS_SIZE;
+            const TABLE_ALIGNMENT_LOG2: u32 = PAGE_OFFSET_BITS;
+            const NUM_TABLE_ENTRIES_LOG2: u32 = VPN_FIELD_BITS;
+            const EXECUTE_ONLY_ALLOWED: bool = true;
+            const NON_TERMINAL_ACCESS_PERMISSIONS: bool = false;
+            const VIRTUAL_ADDRESS_EXTENSION: VirtualAddressExtension =
+                VirtualAddressExtension::Canonical;
+
+            fn level_can_be_terminal(_level: PagingLevel, _state: &()) -> bool {
+                true
+            }
+        }
+    };
+}
+
+/// Sv39: 3 levels of paging with 39-bit virtual addresses.
+pub struct Sv39;
+impl_paging_scheme!(Sv39, ALL_LEVELS.split_at(2).1);
+
+/// Sv48: 4 levels of paging with 48-bit virtual addresses.
+pub struct Sv48;
+impl_paging_scheme!(Sv48, ALL_LEVELS.split_at(1).1);
+
+/// Sv57: 5 levels of paging with 57-bit virtual addresses.
+pub struct Sv57;
+impl_paging_scheme!(Sv57, &ALL_LEVELS);
+
+/// The widest physical address a PTE can reference: its PPN plus the page
+/// offset.
+const MAX_PHYSICAL_ADDRESS_SIZE: u32 =
+    PAGE_OFFSET_BITS + (Pte::PPN_MASK >> Pte::PPN_SHIFT).count_ones();
 
 layout!({
     /// The layout of [`SATP`].
@@ -242,6 +287,27 @@ impl PageTableEntry for Pte {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paging_scheme() {
+        assert_eq!(Sv57::LEVELS, &ALL_LEVELS);
+        assert_eq!(Sv48::LEVELS, &ALL_LEVELS[1..]);
+        assert_eq!(Sv39::LEVELS, &ALL_LEVELS[2..]);
+        assert_eq!(Sv39::PAGE_SIZE, 0x1000);
+        assert_eq!(Sv39::TABLE_SIZE, 0x1000);
+        assert_eq!(Sv39::NUM_TABLE_ENTRIES, 512);
+        assert_eq!(Sv39::VIRTUAL_ADDRESS_SIZE, 39);
+        assert_eq!(Sv48::VIRTUAL_ADDRESS_SIZE, 48);
+        assert_eq!(Sv57::VIRTUAL_ADDRESS_SIZE, 57);
+        assert_eq!(Sv39::MAX_PHYSICAL_ADDRESS_SIZE, 56);
+        assert!(Sv39::EXECUTE_ONLY_ALLOWED);
+        assert!(!Sv39::NON_TERMINAL_ACCESS_PERMISSIONS);
+        assert_eq!(Sv39::VIRTUAL_ADDRESS_EXTENSION, VirtualAddressExtension::Canonical);
+
+        for level in ALL_LEVELS {
+            assert!(Sv57::level_can_be_terminal(level, &()));
+        }
+    }
 
     #[test]
     fn satp() {

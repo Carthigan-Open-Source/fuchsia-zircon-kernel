@@ -9,6 +9,8 @@
 //! behind a uniform API, enabling generic approaches to address translation
 //! and page mapping.
 
+use core::fmt;
+
 use bitflags::bitflags;
 
 bitflags! {
@@ -90,7 +92,7 @@ pub trait PageTableEntry: Copy + Default + From<u64> + Into<u64> {
     ///   * architectures that do label levels with numbers have inconsistent
     ///     conventions: ARM paging levels range from -1 up to 3, while
     ///     RISC-V's range from 4 down to 0.
-    type Level: Copy + Eq;
+    type Level: Copy + Eq + fmt::Debug + 'static;
 
     /// Describes 'memory' configuration (both RAM and MMIO). This might
     /// encode cache coherence policy or similar architecture-specific
@@ -204,4 +206,111 @@ pub trait PageTableEntry: Copy + Default + From<u64> + Into<u64> {
         state: &Self::SystemState,
         settings: &PagingSettings<Self::MemoryType>,
     ) -> &mut Self;
+}
+
+/// Parameterizes the unaddressable bits of a virtual address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VirtualAddressExtension {
+    /// Sign-extended (commonly referred to as "canonical"): each unaddressable
+    /// bit must match the highest addressable bit.
+    ///
+    /// Conventionally used in paging schemes that configure the upper and
+    /// lower spaces together: the subspace that is sign-extended as 0
+    /// represents the lower, while the subspace that is sign-extended as 1
+    /// represents the upper.
+    Canonical,
+
+    /// All unaddressable bits are 0.
+    ///
+    /// Conventionally used for describing the lower address space in paging
+    /// schemes that configure the upper and lower spaces separately.
+    Zero,
+
+    /// All unaddressable bits are 1.
+    ///
+    /// Conventionally used for describing the upper address space in paging
+    /// schemes that configure the upper and lower spaces separately.
+    One,
+}
+
+/// A paging scheme: a particular configuration of a CPU architecture's (or
+/// IOMMU's) address translation, parameterizing the creation of virtual
+/// memory spaces. Each is expected to be a zero-sized marker type.
+///
+/// The required items describe the scheme; the provided constants derive basic
+/// quantities from them.
+pub trait PagingScheme {
+    /// The page table entry.
+    type Entry: PageTableEntry;
+
+    /// The ordered sequence of paging levels walked by a translation, from
+    /// the root down. It is a suffix of the levels that [`Self::Entry`]
+    /// knows of.
+    const LEVELS: &'static [<Self::Entry as PageTableEntry>::Level];
+
+    /// The maximum number of addressable physical address bits permitted by
+    /// the hardware.
+    const MAX_PHYSICAL_ADDRESS_SIZE: u32;
+
+    /// The required log2 alignment of each page table's physical address.
+    const TABLE_ALIGNMENT_LOG2: u32;
+
+    /// The log2 number of page table entries for a given level, currently
+    /// assumed to be the same across all levels.
+    const NUM_TABLE_ENTRIES_LOG2: u32;
+
+    /// Whether the hardware permits execute-only mappings.
+    const EXECUTE_ONLY_ALLOWED: bool;
+
+    /// Whether access permissions may be set on non-terminal entries so as to
+    /// narrow access for later levels. If false, then access permissions are
+    /// only applicable to terminal entries, and those provided to
+    /// [`PageTableEntry::set`] for non-terminal entries must be maximally
+    /// permissive.
+    const NON_TERMINAL_ACCESS_PERMISSIONS: bool;
+
+    /// Parameterizes the unaddressable virtual address space bits.
+    const VIRTUAL_ADDRESS_EXTENSION: VirtualAddressExtension;
+
+    /// Whether the given level can generally feature terminal entries.
+    fn level_can_be_terminal(
+        level: <Self::Entry as PageTableEntry>::Level,
+        state: &<Self::Entry as PageTableEntry>::SystemState,
+    ) -> bool;
+
+    //
+    // Derived constants.
+    //
+
+    /// A page table's physical alignment at any level.
+    const TABLE_ALIGNMENT: u64 = {
+        assert!(Self::TABLE_ALIGNMENT_LOG2 < 64);
+        1 << Self::TABLE_ALIGNMENT_LOG2
+    };
+
+    /// The number of page table entries at a given level.
+    const NUM_TABLE_ENTRIES: u64 = {
+        assert!(Self::NUM_TABLE_ENTRIES_LOG2 > 0 && Self::NUM_TABLE_ENTRIES_LOG2 < 64);
+        1 << Self::NUM_TABLE_ENTRIES_LOG2
+    };
+
+    /// The size in bytes of an entry.
+    const ENTRY_SIZE: u64 = size_of::<Self::Entry>() as u64;
+
+    /// The size in bytes of a page table at any level.
+    const TABLE_SIZE: u64 = Self::ENTRY_SIZE * Self::NUM_TABLE_ENTRIES;
+
+    /// The size of a page mapped at the last level; the smallest page size.
+    const PAGE_SIZE: u64 = Self::TABLE_ALIGNMENT;
+
+    /// The number of addressable bits in a virtual address (i.e., its
+    /// "size"), currently the maximum possible.
+    const VIRTUAL_ADDRESS_SIZE: u32 = {
+        assert!(!Self::LEVELS.is_empty());
+        assert!(Self::NUM_TABLE_ENTRIES_LOG2 > 0);
+        let size =
+            Self::TABLE_ALIGNMENT_LOG2 + Self::NUM_TABLE_ENTRIES_LOG2 * Self::LEVELS.len() as u32;
+        assert!(size <= 64);
+        size
+    };
 }
