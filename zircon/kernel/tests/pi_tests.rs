@@ -3164,33 +3164,28 @@ mod pi_tests {
     /// fair to deadline or deadline to deadline base profile transition (b/579442184)
     #[test]
     fn pi_test_base_profile_transition_to_deadline_with_future_start_time() {
-        // Verifies that transitioning a fair or deadline thread (and a downstream
-        // target inheriting from it) to a shorter-period deadline base profile
-        // accomplishes the following:
+        // Verifies that transitioning a fair thread to deadline, or a deadline thread
+        // to a shorter-period deadline base profile (along with a downstream target
+        // inheriting from it), accomplishes the following:
         //
         // - Re-anchors dynamic deadline parameters (`start_time`, `finish_time`,
-        //   `time_slice_ns`) at the current monotonic time rather than leaving
-        //   `start_time = finish_time - period` in the future
+        //   `time_slice_ns`) at the current monotonic time rather than keeping the
+        //   prior activation or leaving `start_time = finish_time - period` in the future
         // - Carries over the consumed time-slice fraction, i.e. budget accounting
         //   is not reset to 0 despite changing profiles
         //
         // This is a regression test for b/579442184.
 
-        let _pboost = AutoProfileBooster::new();
-        stack_pin_init!(let owq = LockedOwnedWaitQueue::init());
-        let owq: &LockedOwnedWaitQueue = owq.into_ref().get_ref();
-        let pressure_thread = TestThread::default();
-        let blocking_thread = TestThread::default();
+        const RETRY_LIMIT: usize = 100;
 
-        let _cleanup = zr::defer(|| {
-            TestThread::clear_shutdown_barrier();
-            owq.release_all_threads();
-            let _ = pressure_thread.reset(false);
-            let _ = blocking_thread.reset(false);
-        });
+        let _pboost = AutoProfileBooster::new();
 
         let long_capacity: zx_duration_mono_t = zx_msec(2);
-        let long_period: zx_duration_mono_t = zx_msec(8);
+        // The short transition must happen while `finish_time - short_period` is still in the
+        // future, i.e. within `long_period - short_period` of the long transition. Under
+        // emulation with sanitizers, checking the long transition alone has been seen to take
+        // more than 6ms, so leave a wide window; the loop below retries if it is missed anyway.
+        let long_period: zx_duration_mono_t = zx_msec(100);
         let short_capacity: zx_duration_mono_t = zx_msec(1);
         let short_period: zx_duration_mono_t = zx_msec(2);
         let fair_profile = FairProfile::create(TEST_DEFAULT_WEIGHT, InheritableProfile::Yes);
@@ -3204,11 +3199,6 @@ mod pi_tests {
         let long_deadline_profile = long_deadline_profile.unwrap();
         let short_deadline_profile = short_deadline_profile.unwrap();
 
-        TestThread::reset_shutdown_barrier();
-
-        assert_true!(blocking_thread.create(fair_profile.clone()));
-        assert_true!(pressure_thread.create(fair_profile));
-
         // Have each fair thread spin for `long_capacity` (2ms) before blocking so that
         // some of its fair time slice is consumed and proportional time-slice carryover
         // is distinguishable from both resetting `time_slice_used_ns` to zero and leaving
@@ -3216,76 +3206,158 @@ mod pi_tests {
         //
         // How much of the slice the spin consumes is not fixed: a fair thread's slice and
         // used time are rescaled whenever the CPU's fair bandwidth changes
-        // (`adjust_fair_bandwidth`), and on a single CPU this test's own thread shares
-        // the fair queue with the workers, so the carried fraction can be anywhere in
-        // (0, 1). The checks below therefore only require that it is carried (remaining
-        // strictly between zero and the capacity) and that the second transition
-        // carries the same fraction as the first, which is deterministic.
-        let spin = || {
+        // (`adjust_fair_bandwidth`), and on a single CPU the boosted deadline test runner
+        // preempts the workers (e.g. via `wait_for` polling once `spin()` drops
+        // `_eager_resched_disabler`), so the carried fraction can be anywhere in [0, 1].
+        // The checks below therefore retry if the fraction is too close to either end to
+        // observe, and otherwise only require that it is carried (remaining strictly
+        // between zero and the capacity) and that the second transition carries the same
+        // fraction as the first, which is deterministic.
+        let spin = move || {
             let _eager_resched_disabler = AnnotatedAutoEagerReschedDisabler::new();
             let spin_until = current_mono_time().0 + long_capacity;
             while current_mono_time().0 < spin_until {}
         };
 
-        // SAFETY: `spin` captures only `long_capacity` by value.
-        assert_true!(unsafe { blocking_thread.run_op(spin) });
-        assert_true!(blocking_thread.wait_for(TestThreadCondition::Blocked));
+        let mut completed = false;
+        let mut carryover_retries: usize = 0;
+        let mut deadline_retries: usize = 0;
+        'attempt: for _ in 0..RETRY_LIMIT {
+            stack_pin_init!(let owq = LockedOwnedWaitQueue::init());
+            let owq: &LockedOwnedWaitQueue = owq.into_ref().get_ref();
+            let blocking_thread = TestThread::default();
+            let pressure_thread = TestThread::default();
 
-        // SAFETY: `owq`, `blocking_thread`, and `spin` outlive `pressure_thread`,
-        // which is joined in `_cleanup` before any local is dropped, and preemption
-        // is disabled by `_eager_resched_disabler` before `block_and_assign_owner`.
-        assert_true!(unsafe {
-            pressure_thread.run_op(|| {
+            // On any early exit `pressure_thread` may not have entered `block_and_assign_owner`
+            // yet, so kill it (`reset(true)`) before joining `blocking_thread`; joining
+            // `blocking_thread` afterward ensures `OwnedWaitQueue::disown_all_queues` runs in
+            // `Thread::exit` before `owq` drops.
+            let _cleanup = zr::defer(|| {
+                TestThread::clear_shutdown_barrier();
+                owq.release_all_threads();
+                let _ = pressure_thread.reset(true);
+                let _ = blocking_thread.reset(false);
+            });
+
+            TestThread::reset_shutdown_barrier();
+
+            assert_true!(blocking_thread.create(fair_profile.clone()));
+            assert_true!(pressure_thread.create(fair_profile.clone()));
+
+            // SAFETY: `spin` captures only `long_capacity` by value (no references, `'static`).
+            assert_true!(unsafe { blocking_thread.run_op(spin) });
+            assert_true!(blocking_thread.wait_for(TestThreadCondition::Blocked));
+
+            let blocking_thrd = blocking_thread.thread();
+            let pressure_op = move || {
                 spin();
-                let _eager_resched_disabler = AnnotatedAutoEagerReschedDisabler::new();
-                let preempt_disabled = PreemptDisabledToken::new();
-                let _ = owq.block_and_assign_owner(
-                    &Deadline::infinite(),
-                    Some(blocking_thread.thread()),
-                    ResourceOwnership::Normal,
-                    Interruptible::Yes,
-                    &preempt_disabled,
-                );
-            })
-        });
-        assert_true!(pressure_thread.wait_for(TestThreadCondition::Blocked));
+                let eager_resched_disabler = AnnotatedAutoEagerReschedDisabler::new();
+                // SAFETY:
+                // - No `ChainLockTransaction` is active on this worker thread.
+                // - The worker thread is in `THREAD_RUNNING` and holds no spinlocks.
+                // - `owq` was initialized in place via `stack_pin_init!` and remains live at its
+                //   pinned address, and `blocking_thrd` remains alive and pinned, until `_cleanup`
+                //   joins `pressure_thread` before joining `blocking_thread` and dropping `owq`.
+                let _ = unsafe {
+                    owq.block_and_assign_owner(
+                        &Deadline::infinite(),
+                        Some(blocking_thrd),
+                        ResourceOwnership::Normal,
+                        Interruptible::Yes,
+                        eager_resched_disabler.token(),
+                    )
+                };
+            };
+            // SAFETY: `pressure_op` captures `spin` (by value, `'static`), `owq`, and
+            // `blocking_thrd`. Both `owq` and `blocking_thread` are declared before
+            // `pressure_thread` and `_cleanup`, and `_cleanup` joins `pressure_thread` before
+            // resetting `blocking_thread` and before `owq` drops, so every captured reference
+            // remains valid until `pressure_thread` finishes `pressure_op` and is joined.
+            assert_true!(unsafe { pressure_thread.run_op(pressure_op) });
+            assert_true!(pressure_thread.wait_for(TestThreadCondition::Blocked));
 
-        // 1. Fair -> Deadline (8ms period) transition, and
-        // 2. Deadline (8ms period) -> Deadline (2ms period) transition where
-        //    `finish_time - 2ms > mono_now`.
-        //
-        // Remaining time slice after the long transition, per thread, to check that the
-        // short transition carries the same consumed fraction.
-        let mut long_remaining: [zx_duration_mono_t; 2] = [0; 2];
-        for (profile, capacity, period) in [
-            (&long_deadline_profile, long_capacity, long_period),
-            (&short_deadline_profile, short_capacity, short_period),
-        ] {
-            let before_apply: zx_instant_mono_t = current_mono_time().0;
-            profile.apply(pressure_thread.thread());
-            let after_apply: zx_instant_mono_t = current_mono_time().0;
-
-            for (i, t) in [&pressure_thread, &blocking_thread].into_iter().enumerate() {
+            // On emulated single-CPU targets, a worker's fair slice can be nearly empty or
+            // already exhausted by the time it blocks, leaving 0ns of `short_capacity` after
+            // carryover (or leaving nearly all of it unused on the other end). Require a
+            // comfortable 1us (0.1% of `short_capacity`) margin on both ends so proportional
+            // carryover is clearly observable past fixed-point rounding; the fair activation
+            // itself is not what this test is about, so retry with fresh threads instead.
+            let carryover_observable = [&pressure_thread, &blocking_thread].into_iter().all(|t| {
                 let snap = t.snapshot();
-                expect_ge!(snap.start_time.raw_value(), before_apply);
-                expect_le!(snap.start_time.raw_value(), after_apply);
-                expect_eq!(snap.finish_time.raw_value() - snap.start_time.raw_value(), period);
-                expect_eq!(snap.time_slice_ns.raw_value(), capacity);
-                // Carried, not reset to the full capacity and not left unscaled (which
-                // would leave nothing of a capacity no larger than the spin).
+                let slice = snap.time_slice_ns.raw_value();
                 let remaining = snap.remaining_time_slice_ns.raw_value();
-                expect_gt!(remaining, 0);
-                expect_lt!(remaining, capacity);
-                if capacity == long_capacity {
-                    long_remaining[i] = remaining;
-                } else {
-                    // The same fraction of the short capacity remains as of the long one,
-                    // up to fixed-point rounding of the fraction.
-                    let expected = long_remaining[i] * short_capacity / long_capacity;
-                    expect_le!((remaining - expected).abs(), zx_usec(1));
+                let margin = slice * zx_usec(1) / short_capacity;
+                remaining > margin && slice - remaining > margin
+            });
+            if !carryover_observable {
+                carryover_retries += 1;
+                continue;
+            }
+
+            // 1. Fair -> Deadline (100ms period) transition, and
+            // 2. Deadline (100ms period) -> Deadline (2ms period) transition where
+            //    `finish_time - 2ms > mono_now`.
+            //
+            // The long transition re-anchors both threads at or after now, so their
+            // `finish_time - short_period` is no earlier than `future_start_deadline`.
+            // If the short transition does not complete before then (e.g. the VM lost
+            // time), the scheduler may legitimately keep the long activation's finish
+            // time, so retry.
+            let future_start_deadline: zx_instant_mono_t =
+                current_mono_time().0 + long_period - short_period;
+            // Remaining time slice after the long transition, per thread, to check that
+            // the short transition carries the same consumed fraction.
+            let mut long_remaining: [zx_duration_mono_t; 2] = [0; 2];
+            for (profile, capacity, period) in [
+                (&long_deadline_profile, long_capacity, long_period),
+                (&short_deadline_profile, short_capacity, short_period),
+            ] {
+                let before_apply: zx_instant_mono_t = current_mono_time().0;
+                profile.apply(pressure_thread.thread());
+                let after_apply: zx_instant_mono_t = current_mono_time().0;
+
+                if capacity == short_capacity && after_apply >= future_start_deadline {
+                    deadline_retries += 1;
+                    continue 'attempt;
+                }
+
+                for (i, t) in [&pressure_thread, &blocking_thread].into_iter().enumerate() {
+                    let snap = t.snapshot();
+                    expect_ge!(snap.start_time.raw_value(), before_apply);
+                    expect_le!(snap.start_time.raw_value(), after_apply);
+                    expect_eq!(snap.finish_time.raw_value() - snap.start_time.raw_value(), period);
+                    expect_eq!(snap.time_slice_ns.raw_value(), capacity);
+                    // Carried, not reset to the full capacity and not left unscaled
+                    // (which would leave nothing of a capacity no larger than the spin).
+                    let remaining = snap.remaining_time_slice_ns.raw_value();
+                    expect_gt!(remaining, 0);
+                    expect_lt!(remaining, capacity);
+                    if capacity == long_capacity {
+                        long_remaining[i] = remaining;
+                    } else {
+                        // The same fraction of the short capacity remains as of the long
+                        // one, up to fixed-point rounding of the fraction.
+                        let expected = long_remaining[i] * short_capacity / long_capacity;
+                        expect_le!((remaining - expected).abs(), zx_usec(1));
+                    }
                 }
             }
+
+            completed = true;
+            break;
         }
+        if !completed {
+            kprintln!(
+                "Reached retry limit ({}): carryover_retries={}, deadline_retries={}",
+                RETRY_LIMIT,
+                carryover_retries,
+                deadline_retries,
+            );
+        }
+        assert_true!(
+            completed,
+            "Reached retry limit due to unobservable fair carryover or missed future-start window"
+        );
     }
 
     /// deadline to fair split preserves waiter period
