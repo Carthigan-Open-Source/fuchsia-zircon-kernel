@@ -2101,9 +2101,14 @@ bool VmCowPages::MergeContentWithChildLocked() {
         // Not an else-if to intentionally perform this if the previous block turned a reference
         // into a page.
         if (src->IsPage()) {
-          page_backlink_updater.Push(src->Page(), off);
+          // Look up the vm_page_t once. Page() is an out-of-line call in some configurations, so
+          // calling it again for the share count assertion adds a per-page call to this hot loop.
+          vm_page_t* page = src->Page();
+          DEBUG_ASSERT(child.is_hidden() || page->object.share_count == 0);
+          page_backlink_updater.Push(page, off);
+        } else {
+          DEBUG_ASSERT(child.is_hidden() || GetShareCount(src) == 0);
         }
-        DEBUG_ASSERT(child.is_hidden() || GetShareCount(src) == 0);
         *dst = ktl::move(*src);
       },
       child.page_list_locked(), merge_start_offset, merge_end_offset);
