@@ -7,7 +7,7 @@
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use debug::dprintf;
-use handoff::MappedMmioRange;
+use handoff::{MappedMmioRange, PhysHandoff};
 
 use crate::kernel::types::{PAddr, VAddr};
 
@@ -25,30 +25,14 @@ use mmio_ptr as _;
 #[cfg(console_enabled)]
 use zx_status::Status;
 
-unsafe extern "C" {
-    fn cpp_phys_handoff_periph_ranges(count: &mut usize) -> *const MappedMmioRange;
-    fn cpp_mapped_mmio_range_vaddr(range: &MappedMmioRange) -> usize;
-    fn cpp_mapped_mmio_range_size_bytes(range: &MappedMmioRange) -> usize;
-}
-
-fn vaddr(range: &MappedMmioRange) -> usize {
-    // SAFETY: `range` is a live `MappedMmioRange`, and the accessor only reads it.
-    unsafe { cpp_mapped_mmio_range_vaddr(range) }
-}
-
-fn size_bytes(range: &MappedMmioRange) -> usize {
-    // SAFETY: `range` is a live `MappedMmioRange`, and the accessor only reads it.
-    unsafe { cpp_mapped_mmio_range_size_bytes(range) }
-}
-
 #[cfg(console_enabled)]
 fn paddr_end(range: &MappedMmioRange) -> u64 {
-    range.paddr().wrapping_add(size_bytes(range) as u64)
+    range.paddr().wrapping_add(range.size_bytes() as u64)
 }
 
 #[cfg(console_enabled)]
 fn vaddr_end(range: &MappedMmioRange) -> usize {
-    vaddr(range).wrapping_add(size_bytes(range))
+    range.vaddr().wrapping_add(range.size_bytes())
 }
 
 // Backed by permanent hand-off memory.
@@ -73,12 +57,11 @@ fn periph_ranges() -> &'static [MappedMmioRange] {
 fn record_periph_ranges(_level: init::LkInitLevel) {
     const EXPECTED_MAX: usize = 4;
 
-    let mut count = 0usize;
     // SAFETY: `gPhysHandoff` stays valid until `end_handoff` clears it, which is after the
-    // `LK_INIT_LEVEL_EARLIEST` hooks run, and `count` is a live local that the callee fills in.
-    let ranges = unsafe { cpp_phys_handoff_periph_ranges(&mut count) };
-    PERIPH_RANGES.store(ranges.cast_mut(), Ordering::Relaxed);
-    PERIPH_RANGES_COUNT.store(count, Ordering::Relaxed);
+    // `LK_INIT_LEVEL_EARLIEST` hooks run.
+    let ranges = unsafe { PhysHandoff::get() }.periph_ranges();
+    PERIPH_RANGES.store(ranges.as_ptr().cast_mut(), Ordering::Relaxed);
+    PERIPH_RANGES_COUNT.store(ranges.len(), Ordering::Relaxed);
     if periph_ranges().len() > EXPECTED_MAX {
         dprintf!(
             INFO,
@@ -120,7 +103,7 @@ trait PeriphUtil {
     /// Find the index (if any) of the peripheral range which contains `[addr, addr + len)`.
     fn lookup_range_ndx(addr: u64, len: u64) -> Option<usize> {
         for (i, range) in periph_ranges().iter().enumerate() {
-            let range_len = size_bytes(range) as u64;
+            let range_len = range.size_bytes() as u64;
             if range_len == 0 {
                 break;
             }
@@ -158,7 +141,7 @@ impl PeriphUtil for Phys2Virt {
     }
 
     fn dst(r: &MappedMmioRange) -> u64 {
-        vaddr(r) as u64
+        r.vaddr() as u64
     }
 }
 
@@ -166,7 +149,7 @@ struct Virt2Phys;
 
 impl PeriphUtil for Virt2Phys {
     fn src(r: &MappedMmioRange) -> u64 {
-        vaddr(r) as u64
+        r.vaddr() as u64
     }
 
     fn dst(r: &MappedMmioRange) -> u64 {
@@ -439,14 +422,14 @@ unsafe extern "C" fn cmd_peripheral_map(argc: c_int, argv: *const CmdArgs, _flag
     let arg1 = unsafe { CStr::from_ptr(args[1].arg_str) }.to_bytes();
     if arg1 == b"dump" {
         for range in periph_ranges() {
-            debug_assert!(size_bytes(range) > 0);
+            debug_assert!(range.size_bytes() > 0);
             kprint!(
                 "Phys [{:016x}, {:016x}) ==> Virt [{:16p}, {:016x}) (len 0x{:08x})\n",
                 range.paddr(),
                 paddr_end(range),
-                vaddr(range),
+                range.vaddr(),
                 vaddr_end(range),
-                size_bytes(range)
+                range.size_bytes()
             );
         }
         kprint!("Dumped {:u} defined peripheral map ranges\n", periph_ranges().len());

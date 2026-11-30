@@ -67,7 +67,6 @@ kernel_rust_mod("platform-rs") {
     "efi.rs",
     "efi_bootbyte.rs",
     "efi_crashlog.rs",
-    "efi_ffi.rs",
     "efi_test.rs",
     "halt_helper.rs",
     "halt_token.rs",

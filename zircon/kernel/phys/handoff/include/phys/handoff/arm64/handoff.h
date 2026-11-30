@@ -92,17 +92,4 @@ struct ArchPhysHandoff {
   Arm64AlternateVbar alternate_vbar = Arm64AlternateVbar::kNone;
 };
 
-extern "C" {
-
-// Accessors for ArchPhysHandoff fields that bindgen leaves opaque
-// (`PhysHandoffTemporarySpan`), for Rust callers.
-const zbi_dcfg_arm_psci_cpu_suspend_state_t* cpp_arch_handoff_psci_cpu_suspend_driver(
-    const ArchPhysHandoff& arch_handoff, size_t* count);
-const zbi_dcfg_arm_smmu_v2_driver_t* cpp_arch_handoff_arm_smmu_drivers(
-    const ArchPhysHandoff& arch_handoff, size_t* count);
-const zbi_cpu_energy_model_domain_t* cpp_arch_handoff_iris_power_driver(
-    const ArchPhysHandoff& arch_handoff, size_t* count);
-
-}  // extern "C"
-
 #endif  // ZIRCON_KERNEL_PHYS_HANDOFF_INCLUDE_PHYS_HANDOFF_ARM64_HANDOFF_H_

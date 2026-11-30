@@ -435,21 +435,7 @@ static_assert(std::is_default_constructible_v<PhysHandoff>);
 
 extern "C" {
 
-void cpp_phys_vmo_log(const PhysVmo* vmo, const char* prefix);
-void cpp_phys_handoff_call_init_array(const PhysHandoff* handoff);
-const PhysVmo* cpp_phys_handoff_extra_vmos(const PhysHandoff* handoff, size_t* count);
-
-// Accessors for individual PhysHandoff fields, for Rust callers that cannot see
-// through the PhysHandoffSpan, PhysHandoffPtr, and std::optional templates.
-const uint8_t* cpp_phys_handoff_crashlog(size_t* size);
-uint8_t* cpp_phys_handoff_nvram(size_t* size);
-const zbi_topology_node_t* cpp_phys_handoff_cpu_topology(size_t* count);
-const memalloc::Range* cpp_phys_handoff_memory(const PhysHandoff& handoff, size_t* count);
-const uint8_t* cpp_phys_handoff_efi_memory_attributes(size_t* size);
-const MappedMmioRange* cpp_phys_handoff_periph_ranges(size_t* count);
-const ralloc_region_t* cpp_phys_handoff_mmio_deny(const PhysHandoff& handoff, size_t* count);
-const PhysVmar* cpp_phys_handoff_vmars(const PhysHandoff& handoff, size_t* count);
-const PhysVmar* cpp_phys_handoff_temporary_vmar(const PhysHandoff& handoff);
+// Accessors for std::optional PhysHandoff fields that bindgen leaves opaque.
 const PhysVmar* cpp_phys_handoff_heap_vmar(const PhysHandoff& handoff);
 // Returns a pointer to the handoff entropy pool in place if present, or nullptr
 // if no pool was handed off.
@@ -457,16 +443,6 @@ const crypto::EntropyPool* cpp_phys_handoff_entropy_pool();
 // Resets the handoff entropy pool in place, running ~EntropyPool() to shred its
 // contents with mandatory_memset.
 void cpp_phys_handoff_reset_entropy_pool();
-
-// MappedMmioRange accessors, for Rust callers: bindgen leaves the
-// PhysHandoffSpan base opaque.
-uintptr_t cpp_mapped_mmio_range_vaddr(const MappedMmioRange& range);
-size_t cpp_mapped_mmio_range_size_bytes(const MappedMmioRange& range);
-
-// PhysVmar accessors, for Rust callers: bindgen leaves PhysHandoffSpan opaque
-// and blocks C++ methods.
-const PhysMapping* cpp_phys_vmar_mappings(const PhysVmar& vmar, size_t* count);
-void cpp_phys_vmar_log(const PhysVmar& vmar, const char* prefix);
 
 }  // extern "C"
 

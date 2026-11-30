@@ -7,7 +7,6 @@ pub mod debug;
 pub mod efi;
 pub mod efi_bootbyte;
 pub mod efi_crashlog;
-mod efi_ffi;
 #[cfg(ktest)]
 mod efi_test;
 pub mod halt_helper;

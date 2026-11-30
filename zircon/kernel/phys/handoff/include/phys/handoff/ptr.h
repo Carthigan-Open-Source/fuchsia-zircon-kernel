@@ -15,8 +15,10 @@
 #include <stdint.h>
 #include <zircon/assert.h>
 
+#include <concepts>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 struct PhysHandoff;
@@ -51,53 +53,54 @@ extern PhysHandoff* gPhysHandoff;
 //    which ends once EndHandoff() is called.  This data resides on pages that
 //    the PMM may be told to reuse after handoff.
 //
-enum class PhysHandoffPtrLifetime {
-  // In normal RAM handed off as mempool::Type::kTemporaryPhysHandoff.  These
-  // are normal pages (mapped in the physmap as well as this virtual mapping).
-  // But the kernel will reclaim them in EndHandoff, so they are referenced
-  // only in PhysHandoff and not in BootConstants.
-  kTemporary,
+// Lifetime marker types (used as type parameters rather than non-type enum
+// parameters so bindgen can map `PhysHandoffPtr`/`PhysHandoffSpan` directly
+// to generic Rust wrappers).
 
-  // In normal RAM handed off as mempool::Type::kPermanentPhysHandoff.  These
-  // are normal pages (mapped in the physmap as well as this virtual mapping),
-  // but wired forever in the kernel.  These pointers can live anywhere.
-  kPermanent,
+// In normal RAM handed off as mempool::Type::kTemporaryPhysHandoff.  These
+// are normal pages (mapped in the physmap as well as this virtual mapping).
+// But the kernel will reclaim them in EndHandoff, so they are referenced
+// only in PhysHandoff and not in BootConstants.
+struct PhysHandoffTemporaryLifetime {};
 
-  // In the kernel's own ELF load image.  This is not quite normal RAM!  Its
-  // pages are handed off as mempool::Type::kKernel and managed by the VM
-  // system (and wired forever).  But it is kept out of the physmap, so in the
-  // kernel proper it's only directly accessible through protected mappings.
-  kKernelImage,
+// In normal RAM handed off as mempool::Type::kPermanentPhysHandoff.  These
+// are normal pages (mapped in the physmap as well as this virtual mapping),
+// but wired forever in the kernel.  These pointers can live anywhere.
+struct PhysHandoffPermanentLifetime {};
 
-  // This represents a mapping to physical pages (whether normal or MMIO) that
-  // is outside the VM system's management of physical pages (PMM).  These
-  // mappings stay wired forever in the kernel; the pointers can live anywhere.
-  kPhysical,
-};
+// In the kernel's own ELF load image.  This is not quite normal RAM!  Its
+// pages are handed off as mempool::Type::kKernel and managed by the VM
+// system (and wired forever).  But it is kept out of the physmap, so in the
+// kernel proper it's only directly accessible through protected mappings.
+struct PhysHandoffKernelImageLifetime {};
+
+// This represents a mapping to physical pages (whether normal or MMIO) that
+// is outside the VM system's management of physical pages (PMM).  These
+// mappings stay wired forever in the kernel; the pointers can live anywhere.
+struct PhysHandoffPhysicalLifetime {};
+
+template <typename Lifetime>
+concept PhysHandoffPtrLifetime = std::same_as<Lifetime, PhysHandoffTemporaryLifetime> ||
+                                 std::same_as<Lifetime, PhysHandoffPermanentLifetime> ||
+                                 std::same_as<Lifetime, PhysHandoffKernelImageLifetime> ||
+                                 std::same_as<Lifetime, PhysHandoffPhysicalLifetime>;
 
 // Forward declaration; see below.
 template <typename T, PhysHandoffPtrLifetime Lifetime>
 class PhysHandoffSpan;
 
-// Forward declaration; see below.
 template <typename T, PhysHandoffPtrLifetime Lifetime>
-class PhysHandoffSpan;
-
-template <typename T>
-consteval bool PhysHandoffPtrValidType(PhysHandoffPtrLifetime Lifetime) {
-  switch (Lifetime) {
-    case PhysHandoffPtrLifetime::kTemporary:
-    case PhysHandoffPtrLifetime::kPermanent:
-      // Handoff "heap" pointers are always pointers to const.
-      return std::is_const_v<T>;
-
-    case PhysHandoffPtrLifetime::kKernelImage:
-      return true;
-
-    case PhysHandoffPtrLifetime::kPhysical:
-      // Physical pointers are never const: the virtual mappings are always
-      // writable, so they can be dereferenced freely in phys as in the kernel proper.
-      return !std::is_const_v<T>;
+consteval bool PhysHandoffPtrValidType() {
+  if constexpr (std::same_as<Lifetime, PhysHandoffTemporaryLifetime> ||
+                std::same_as<Lifetime, PhysHandoffPermanentLifetime>) {
+    // Handoff "heap" pointers are always pointers to const.
+    return std::is_const_v<T>;
+  } else if constexpr (std::same_as<Lifetime, PhysHandoffKernelImageLifetime>) {
+    return true;
+  } else {
+    // Physical pointers are never const: the virtual mappings are always
+    // writable, so they can be dereferenced freely in phys as in the kernel proper.
+    return !std::is_const_v<T>;
   }
 }
 
@@ -113,13 +116,13 @@ constexpr bool kPhysHandoffPtrCanDeref =
     ;
 
 template <typename T, PhysHandoffPtrLifetime Lifetime>
-  requires(PhysHandoffPtrValidType<T>(Lifetime))
+  requires(PhysHandoffPtrValidType<T, Lifetime>())
 class PhysHandoffPtr {
  public:
   using value_type = T;
 
   static constexpr bool kCanDeref =
-      kPhysHandoffPtrCanDeref || Lifetime == PhysHandoffPtrLifetime::kPhysical;
+      kPhysHandoffPtrCanDeref || std::same_as<Lifetime, PhysHandoffPhysicalLifetime>;
 
   // Default-constructible, movable but not copyable (use .get() instead).
   constexpr PhysHandoffPtr() = default;
@@ -132,7 +135,7 @@ class PhysHandoffPtr {
   // In the kernel proper, pointers that are definitely into the image itself
   // can be initialized as constinit.
   consteval explicit PhysHandoffPtr(T& ref)
-    requires(kCanDeref && Lifetime == PhysHandoffPtrLifetime::kKernelImage)
+    requires(kCanDeref && std::same_as<Lifetime, PhysHandoffKernelImageLifetime>)
       : ptr_{&ref} {}
 
   constexpr PhysHandoffPtr& operator=(PhysHandoffPtr&& other) noexcept {
@@ -151,7 +154,7 @@ class PhysHandoffPtr {
   constexpr value_type* get() const
     requires(kCanDeref)
   {
-    if constexpr (Lifetime == PhysHandoffPtrLifetime::kTemporary) {
+    if constexpr (std::same_as<Lifetime, PhysHandoffTemporaryLifetime>) {
       ZX_ASSERT_MSG(gPhysHandoff, "Pointer no longer valid; phys hand-off has already ended!");
     }
     return ptr_;
@@ -206,7 +209,7 @@ class PhysHandoffPtr {
   friend class HandoffPrep;
   friend class PhysHandoffSpan<T, Lifetime>;
   template <typename Other, PhysHandoffPtrLifetime OtherLifetime>
-    requires(PhysHandoffPtrValidType<Other>(OtherLifetime))
+    requires(PhysHandoffPtrValidType<Other, OtherLifetime>())
   friend class PhysHandoffPtr;
 
   value_type* ptr_ = nullptr;
@@ -315,37 +318,37 @@ class PhysHandoffString : public PhysHandoffSpan<const char, Lifetime> {
 // Convenience aliases used in the PhysHandoff declaration.
 
 template <typename T>
-using PhysHandoffTemporaryPtr = PhysHandoffPtr<const T, PhysHandoffPtrLifetime::kTemporary>;
+using PhysHandoffTemporaryPtr = PhysHandoffPtr<const T, PhysHandoffTemporaryLifetime>;
 
 template <typename T>
-using PhysHandoffTemporarySpan = PhysHandoffSpan<const T, PhysHandoffPtrLifetime::kTemporary>;
+using PhysHandoffTemporarySpan = PhysHandoffSpan<const T, PhysHandoffTemporaryLifetime>;
 
-using PhysHandoffTemporaryString = PhysHandoffString<PhysHandoffPtrLifetime::kTemporary>;
-
-template <typename T>
-using PhysHandoffPermanentPtr = PhysHandoffPtr<const T, PhysHandoffPtrLifetime::kPermanent>;
+using PhysHandoffTemporaryString = PhysHandoffString<PhysHandoffTemporaryLifetime>;
 
 template <typename T>
-using PhysHandoffPermanentSpan = PhysHandoffSpan<const T, PhysHandoffPtrLifetime::kPermanent>;
-
-using PhysHandoffPermanentString = PhysHandoffString<PhysHandoffPtrLifetime::kPermanent>;
+using PhysHandoffPermanentPtr = PhysHandoffPtr<const T, PhysHandoffPermanentLifetime>;
 
 template <typename T>
-using PhysHandoffKernelImagePtr = PhysHandoffPtr<T, PhysHandoffPtrLifetime::kKernelImage>;
+using PhysHandoffPermanentSpan = PhysHandoffSpan<const T, PhysHandoffPermanentLifetime>;
+
+using PhysHandoffPermanentString = PhysHandoffString<PhysHandoffPermanentLifetime>;
 
 template <typename T>
-using PhysHandoffKernelImageSpan = PhysHandoffSpan<T, PhysHandoffPtrLifetime::kKernelImage>;
-
-using PhysHandoffKernelImageString = PhysHandoffString<PhysHandoffPtrLifetime::kKernelImage>;
+using PhysHandoffKernelImagePtr = PhysHandoffPtr<T, PhysHandoffKernelImageLifetime>;
 
 template <typename T>
-using PhysHandoffPhysicalPtr = PhysHandoffPtr<T, PhysHandoffPtrLifetime::kPhysical>;
+using PhysHandoffKernelImageSpan = PhysHandoffSpan<T, PhysHandoffKernelImageLifetime>;
+
+using PhysHandoffKernelImageString = PhysHandoffString<PhysHandoffKernelImageLifetime>;
 
 template <typename T>
-using PhysHandoffPhysicalSpan = PhysHandoffSpan<T, PhysHandoffPtrLifetime::kPhysical>;
+using PhysHandoffPhysicalPtr = PhysHandoffPtr<T, PhysHandoffPhysicalLifetime>;
 
-// A mapped MMIO region is a kPhysical span that also carries its paddr.
-class MappedMmioRange : public PhysHandoffPhysicalSpan<volatile std::byte> {
+template <typename T>
+using PhysHandoffPhysicalSpan = PhysHandoffSpan<T, PhysHandoffPhysicalLifetime>;
+
+// A mapped MMIO region is a `PhysHandoffPhysicalLifetime` span that also carries its paddr.
+class MappedMmioRange {
  public:
   constexpr MappedMmioRange() = default;
 
@@ -355,6 +358,16 @@ class MappedMmioRange : public PhysHandoffPhysicalSpan<volatile std::byte> {
 
   // Sort only by paddr.
   constexpr auto operator<=>(const MappedMmioRange& other) const { return paddr_ <=> other.paddr_; }
+
+  constexpr volatile std::byte* data() const { return span_.data(); }
+
+  constexpr size_t size() const { return span_.size(); }
+
+  constexpr size_t size_bytes() const { return span_.size_bytes(); }
+
+  constexpr bool empty() const { return span_.empty(); }
+
+  constexpr std::span<volatile std::byte> get() const { return span_.get(); }
 
   constexpr uint64_t paddr() const { return paddr_; }
 
@@ -375,10 +388,7 @@ class MappedMmioRange : public PhysHandoffPhysicalSpan<volatile std::byte> {
  private:
   friend class HandoffPrep;
 
-  using Base = PhysHandoffPhysicalSpan<volatile std::byte>;
-
-  using Base::operator=;
-
+  PhysHandoffPhysicalSpan<volatile std::byte> span_;
   uint64_t paddr_ = 0;
 };
 

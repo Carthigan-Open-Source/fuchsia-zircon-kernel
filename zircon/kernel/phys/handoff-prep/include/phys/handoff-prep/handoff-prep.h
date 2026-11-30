@@ -50,10 +50,10 @@ class HandoffPrep {
   // This returns new T(args...) using the temporary handoff allocator and
   // fills in the handoff_ptr to point to it.
   template <typename T, PhysHandoffPtrLifetime Lifetime, typename... Args>
-    requires(Lifetime != PhysHandoffPtrLifetime::kKernelImage)
+    requires(!ktl::same_as<Lifetime, PhysHandoffKernelImageLifetime>)
   T* New(PhysHandoffPtr<const T, Lifetime>& handoff_ptr, fbl::AllocChecker& ac, Args&&... args) {
     T* ptr;
-    if constexpr (Lifetime == PhysHandoffPtrLifetime::kTemporary) {
+    if constexpr (ktl::same_as<Lifetime, PhysHandoffTemporaryLifetime>) {
       ptr = new (temporary_data_allocator_, ac) T(ktl::forward<Args>(args)...);
     } else {
       ptr = new (permanent_data_allocator_, ac) T(ktl::forward<Args>(args)...);
@@ -66,12 +66,12 @@ class HandoffPrep {
 
   // Similar but for new T[n] using spans instead of pointers.
   template <typename T, PhysHandoffPtrLifetime Lifetime>
-    requires(Lifetime != PhysHandoffPtrLifetime::kKernelImage)
+    requires(!ktl::same_as<Lifetime, PhysHandoffKernelImageLifetime>)
   ktl::span<T> New(PhysHandoffSpan<const T, Lifetime>& handoff_span, fbl::AllocChecker& ac,
                    size_t n) {
     ZX_DEBUG_ASSERT(n > 0);
     T* ptr;
-    if constexpr (Lifetime == PhysHandoffPtrLifetime::kTemporary) {
+    if constexpr (ktl::same_as<Lifetime, PhysHandoffTemporaryLifetime>) {
       ptr = new (temporary_data_allocator_, ac) T[n];
     } else {
       ptr = new (permanent_data_allocator_, ac) T[n];
@@ -85,7 +85,7 @@ class HandoffPrep {
   }
 
   template <PhysHandoffPtrLifetime Lifetime>
-    requires(Lifetime != PhysHandoffPtrLifetime::kKernelImage)
+    requires(!ktl::same_as<Lifetime, PhysHandoffKernelImageLifetime>)
   ktl::string_view New(PhysHandoffString<Lifetime>& handoff_string, fbl::AllocChecker& ac,
                        ktl::string_view str) {
     ZX_DEBUG_ASSERT(!str.empty());
@@ -449,8 +449,8 @@ class HandoffPrep {
     ktl::span vaddr_range = PublishSingleMappingVmar(name, PhysMapping::Type::kMmio, addr, size,
                                                      PhysMapping::Permissions::Rw());
     MappedMmioRange result;
-    result.ptr_.ptr_ = vaddr_range.data();
-    result.size_ = vaddr_range.size_bytes();
+    result.span_.ptr_.ptr_ = vaddr_range.data();
+    result.span_.size_ = vaddr_range.size_bytes();
     result.paddr_ = addr;
     return result;
   }

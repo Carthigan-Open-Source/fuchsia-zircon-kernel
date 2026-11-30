@@ -102,9 +102,18 @@ rustc_bindgen("handoff-rs.bindgen") {
   ]
   type_blocklist = [
     "arch::EarlyTicks",  # Provided by //zircon/kernel/lib/arch:arch-rs
+    "memalloc::Range",  # Provided by
+                        # //zircon/kernel/phys/lib/memalloc:memalloc-rs
+    "PhysHandoffPtr(_.*)?",  # Ready-made generic bindings in handoff.rs
+    "PhysHandoffSpan(_.*)?",  # Ready-made generic bindings in handoff.rs
+    "PhysHandoffString(_.*)?",  # Ready-made generic bindings in handoff.rs
+    "ralloc_region_t",  # Provided by
+                        # //zircon/system/ulib/region-alloc/rust:region-alloc
+    "std::byte",  # Mapped to u8
     "stdbind::optional(_.*)?",  # Ready-made bindings swapped in instead
     "zbi_hw_reboot_reason_t",  # Provided by //sdk/rust/zbi
     "zbi_platform_id_t",  # Provided by //sdk/rust/zbi
+    "zbi_topology_node_t",  # Provided by //sdk/rust/zbi
   ]
   if (current_cpu == "arm64") {
     # Provided by //sdk/rust/zbi (generated from the same FIDL definitions as
@@ -156,20 +165,28 @@ rustc_bindgen("handoff-rs.bindgen") {
       ] ]
 
   raw_lines = [
+    "use super::{PhysHandoffPtr, PhysHandoffSpan, PhysHandoffString};",
     "use libarch::EarlyTicks as arch_EarlyTicks;",
+    "use memalloc::Range as memalloc_Range;",
+    "use region_alloc::RegionSpan as ralloc_region_t;",
     "use stdbind::Optional as stdbind_optional;",
     "use zbi::HwRebootReason as zbi_hw_reboot_reason_t;",
     "use zbi::PlatformId as zbi_platform_id_t;",
+    "use zbi::TopologyNode as zbi_topology_node_t;",
+    "use core::primitive::u8 as std_byte;",
   ]
   if (current_cpu == "arm64") {
     raw_lines += [
+      "use zbi::CpuEnergyModelDomain as zbi_cpu_energy_model_domain_t;",
       "use zbi::DcfgAmlogicHdcpDriver as zbi_dcfg_amlogic_hdcp_driver_t;",
       "use zbi::DcfgAmlogicRngDriver as zbi_dcfg_amlogic_rng_driver_t;",
       "use zbi::DcfgArmGenericTimerDriver as zbi_dcfg_arm_generic_timer_driver_t;",
       "use zbi::DcfgArmGenericTimerMmioDriver as zbi_dcfg_arm_generic_timer_mmio_driver_t;",
       "use zbi::DcfgArmGicV2Driver as zbi_dcfg_arm_gic_v2_driver_t;",
       "use zbi::DcfgArmGicV3Driver as zbi_dcfg_arm_gic_v3_driver_t;",
+      "use zbi::DcfgArmPsciCpuSuspendState as zbi_dcfg_arm_psci_cpu_suspend_state_t;",
       "use zbi::DcfgArmPsciDriver as zbi_dcfg_arm_psci_driver_t;",
+      "use zbi::DcfgArmSmmuV2Driver as zbi_dcfg_arm_smmu_v2_driver_t;",
       "use zbi::DcfgGeneric32Watchdog as zbi_dcfg_generic32_watchdog_t;",
       "use zbi::DcfgQcomRng as zbi_dcfg_qcom_rng_t;",
     ]
@@ -224,6 +241,7 @@ kernel_rust_crate("handoff-rs") {
   deps = [
     ":handoff-rs.bindgen",
     "//sdk/rust/zbi",
+    "//src/lib/kprint",
     "//src/lib/stdbind:stdbind-rs",
     "//src/lib/zr",
     "//zircon/kernel/bin/rustenv_path",

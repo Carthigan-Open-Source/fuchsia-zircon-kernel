@@ -4,7 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::efi_ffi::cpp_phys_handoff_efi_memory_attributes;
 use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
 use crate::kernel::types::PAddr;
 use crate::kernel::{scheduler, thread};
@@ -246,19 +245,10 @@ unsafe fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
     // This is safe for now, because we call the efi_init_hook at LK_INIT_LEVEL_PLATFORM, which is
     // before userboot runs.
     // There are plans to change this in the future, at which point we may need to revisit this.
-    let mut size = 0usize;
-    // SAFETY: The caller guarantees `gPhysHandoff` and its hand-off memory are valid, and `size` is
-    // a live local that the callee fills in.
-    let efi_memory_attributes = unsafe { cpp_phys_handoff_efi_memory_attributes(&mut size) };
-    if size == 0 {
-        dprintf!(CRITICAL, "EFI did not provide memory table, cannot map runtime services.\n");
-        return Err(Status::NOT_SUPPORTED);
-    }
-
-    // Map in the system table.
-    let efi_memory_table = efi_memory_attributes;
-
-    if efi_memory_table.is_null() {
+    // SAFETY: The caller guarantees `gPhysHandoff` and its temporary hand-off memory are valid and
+    // unmodified for the duration of this call.
+    let efi_memory_attributes = unsafe { PhysHandoff::get().efi_memory_attributes() };
+    if efi_memory_attributes.is_empty() {
         dprintf!(CRITICAL, "EFI did not provide memory table, cannot map runtime services.\n");
         return Err(Status::NOT_SUPPORTED);
     }
@@ -271,9 +261,6 @@ unsafe fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
         let _ = efi_aspace.destroy();
     });
 
-    // SAFETY: `efi_memory_attributes` is non-null and points to `size` bytes of hand-off memory
-    // that stay mapped and unwritten for the duration of this call.
-    let efi_memory_attributes = unsafe { zr::slice_from_raw_parts(efi_memory_attributes, size) };
     for_each_memory_attribute_entry_safe(efi_memory_attributes, |desc| {
         if desc.Attribute & EFI_MEMORY_RUNTIME == 0 {
             return Ok(());

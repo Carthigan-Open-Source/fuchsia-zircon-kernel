@@ -84,11 +84,6 @@ zr::static_assert!(
 );
 zr::static_assert!(TARGET_PERSISTENT_DEBUGLOG_SIZE <= u32::MAX as usize);
 
-unsafe extern "C" {
-    fn cpp_phys_handoff_cpu_topology(count: &mut usize) -> *const zbi::TopologyNode;
-    fn cpp_phys_handoff_nvram(size: &mut usize) -> *mut u8;
-}
-
 /// The console is compiled out, so the panic shell is a no-op like the
 /// `<lib/console.h>` stub.
 #[cfg(not(console_enabled))]
@@ -298,18 +293,9 @@ fn is_qemu_platform(handoff: &PhysHandoff) -> bool {
 }
 
 fn init_topology(_level: init::LkInitLevel) {
-    let mut handoff_count = 0usize;
-    // SAFETY: `handoff_count` is a live local that the callee fills in.
-    let handoff_ptr = unsafe { cpp_phys_handoff_cpu_topology(&mut handoff_count) };
-    let handoff: &[zbi::TopologyNode] = if handoff_ptr.is_null() || handoff_count == 0 {
-        &[]
-    } else {
-        // SAFETY: the check above keeps an empty span's null pointer out;
-        // otherwise `handoff_ptr` and `handoff_count` describe the topology
-        // nodes physboot handed off, which stay valid until the handoff ends,
-        // after this hook.
-        unsafe { core::slice::from_raw_parts(handoff_ptr, handoff_count) }
-    };
+    // SAFETY: This `LK_INIT_LEVEL_VM` hook runs once on the boot CPU before any secondary CPU
+    // starts, after `post_handoff_bootstrap` and before `end_handoff`.
+    let (handoff, handoff_count) = unsafe { PhysHandoff::get().cpu_topology_raw() };
 
     // Read the max cpu count from the command line and clamp it to reasonable values.
     let mut max_cpus = BootOptions::get().smp_max_cpus as usize;
@@ -328,9 +314,15 @@ fn init_topology(_level: init::LkInitLevel) {
     // TODO-rvbringup: clamp the topology tree passed from the bootloader to max_cpus.
 
     // Try to initialize the system topology from a tree passed from the bootloader.
-    // SAFETY: This `LK_INIT_LEVEL_VM` hook runs once on the boot CPU before any secondary CPU
-    // starts and before anything accesses the system topology.
-    let mut result = unsafe { topology::Graph::initialize_system_topology(handoff) };
+    // SAFETY:
+    // - This `LK_INIT_LEVEL_VM` hook runs once on the boot CPU before any secondary CPU starts and
+    //   before anything accesses the system topology.
+    // - If `handoff` is non-null and `handoff_count > 0`, physboot allocated the temporary handoff
+    //   `cpu_topology` span as a single contiguous region of mapped RAM without wrapping around the
+    //   address space, with all bytes initialized, and it stays valid and unmodified until handoff
+    //   ends after this hook. The callee validates node encodings.
+    let mut result =
+        unsafe { topology::Graph::initialize_system_topology_from_raw(handoff, handoff_count) };
     if result.is_err() {
         // Only attempt to use the SBI fallback if our global allow define is set and we're
         // running on QEMU.
@@ -541,14 +533,13 @@ fn allocate_persistent_ram(range: &'static mut [u8]) {
 /// not begun and hand-off memory remains mapped and unmodified, and before the PMM or kernel
 /// console is used.
 pub unsafe fn platform_early_init() {
-    let mut nvram_size = 0usize;
-    // SAFETY: `nvram_size` is a live local that the callee fills in.
-    let nvram = unsafe { cpp_phys_handoff_nvram(&mut nvram_size) };
-    if nvram_size != 0 {
-        // SAFETY: physboot hands off `nvram_size` bytes of persistent RAM at
-        // `nvram`, mapped and wired for the life of the kernel, and this is the
-        // only place that ever takes a reference to them.
-        let range = unsafe { core::slice::from_raw_parts_mut(nvram, nvram_size) };
+    // SAFETY: The caller guarantees `post_handoff_bootstrap` has initialized `gPhysHandoff`,
+    // `end_handoff` has not begun, and `handoff` is not held past this call.
+    let handoff = unsafe { PhysHandoff::get() };
+    // SAFETY: The caller runs this once during single-threaded early boot, and this is the only
+    // place that takes a reference to the permanent writable NVRAM range.
+    let range = unsafe { handoff.nvram() };
+    if !range.is_empty() {
         allocate_persistent_ram(range);
     }
 
@@ -557,9 +548,6 @@ pub unsafe fn platform_early_init() {
     // the PMM checker.
     unsafe { pmm::pmm_checker_init_from_cmdline() };
 
-    // SAFETY: The caller guarantees `post_handoff_bootstrap` has initialized `gPhysHandoff`,
-    // `end_handoff` has not begun, and `handoff` is not held past this call.
-    let handoff = unsafe { PhysHandoff::get() };
     // SAFETY: The caller guarantees `handoff` was initialized by `physboot` and its backing
     // temporary hand-off memory remains mapped and unmodified during this call.
     let ranges = unsafe { handoff.memory() };

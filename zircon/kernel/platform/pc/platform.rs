@@ -34,18 +34,22 @@ use zx_status::Status;
 static MAPPED_CRASHLOG: LazyInit<MappedCrashlog, NoCheck> = LazyInit::uninit();
 static EFI_CRASHLOG: EfiCrashlog = EfiCrashlog::new();
 
-unsafe extern "C" {
-    fn cpp_phys_handoff_crashlog(size: &mut usize) -> *const u8;
-    fn cpp_phys_handoff_nvram(size: &mut usize) -> *mut u8;
-}
-
 /// Preserves crashlog and NVRAM locations handed off from physboot before handoff memory is
 /// reclaimed.
-fn platform_save_bootloader_data() {
+///
+/// # Safety
+///
+/// The caller must call this at most once on the boot CPU during single-threaded early boot after
+/// `post_handoff_bootstrap` has initialized `gPhysHandoff` and before `end_handoff` begins, with
+/// no other code borrowing the handed-off NVRAM range.
+unsafe fn platform_save_bootloader_data() {
+    // SAFETY: `platform_save_bootloader_data` runs once during single-threaded early boot after
+    // `post_handoff_bootstrap` and before `end_handoff`.
+    let handoff = unsafe { PhysHandoff::get() };
+
     // Record any previous crashlog.
-    let mut crashlog_size = 0usize;
-    // SAFETY: `crashlog_size` is a live local that the callee fills in.
-    let crashlog_ptr = unsafe { cpp_phys_handoff_crashlog(&mut crashlog_size) };
+    // SAFETY: `gPhysHandoff` is valid and not concurrently mutated.
+    let (crashlog_ptr, crashlog_size) = unsafe { handoff.crashlog_raw() };
     if !crashlog_ptr.is_null() && crashlog_size != 0 {
         // SAFETY: `crashlog_ptr` and `crashlog_size` describe the crashlog byte slice handed off by
         // physboot, which remains valid for all subsequent calls to `recover`.
@@ -59,16 +63,14 @@ fn platform_save_bootloader_data() {
     // crashlog implementation, use the NVRAM location to back a
     // MappedCrashlog implementation and configure the generic platform
     // layer to use it.
-    let mut nvram_size = 0usize;
-    // SAFETY: `nvram_size` is a live local that the callee fills in.
-    let nvram_ptr = unsafe { cpp_phys_handoff_nvram(&mut nvram_size) };
-    if nvram_size != 0 && !PlatformCrashlog::has_non_trivial_impl() {
-        // SAFETY: `nvram_ptr` and `nvram_size` describe the 8-byte aligned persistent RAM range
-        // handed off by physboot, which stays mapped and exclusively owned by `MAPPED_CRASHLOG`
-        // for the life of the kernel, and `platform_save_bootloader_data` runs at most once during
-        // single-threaded early boot.
+    // SAFETY: `platform_save_bootloader_data` runs at most once during single-threaded early boot,
+    // and this is the only place that borrows the permanent writable NVRAM range.
+    let range = unsafe { handoff.nvram() };
+    if !range.is_empty() && !PlatformCrashlog::has_non_trivial_impl() {
+        // SAFETY: `range` is the 8-byte aligned persistent RAM range handed off by physboot, which
+        // stays mapped and exclusively owned by `MAPPED_CRASHLOG` for the life of the kernel, and
+        // `platform_save_bootloader_data` runs at most once during single-threaded early boot.
         unsafe {
-            let range = zr::slice_from_raw_parts_mut(nvram_ptr, nvram_size);
             let _ = Pin::static_ref(&MAPPED_CRASHLOG).init_pin(MappedCrashlog::new(range));
             let _ = PlatformCrashlog::bind(MAPPED_CRASHLOG.get_unchecked());
         }
@@ -99,7 +101,11 @@ fn platform_init_crashlog() {
 pub unsafe fn platform_early_init() {
     /* extract bootloader data while still accessible */
     /* this includes debug uart config, etc. */
-    platform_save_bootloader_data();
+    // SAFETY: The caller guarantees single-call single-threaded early-boot execution after
+    // `post_handoff_bootstrap` and before `end_handoff`.
+    unsafe {
+        platform_save_bootloader_data();
+    }
 
     /* initialize physical memory arenas */
     // SAFETY: The caller guarantees `post_handoff_bootstrap` has initialized `gPhysHandoff`,
