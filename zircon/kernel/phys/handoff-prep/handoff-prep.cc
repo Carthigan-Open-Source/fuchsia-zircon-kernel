@@ -584,8 +584,8 @@ PhysElfImage HandoffPrep::MakePhysElfImage(KernelStorage::Bootfs::iterator file,
     }
 
     uintptr_t vaddr = abi_spec_->debug_boot_spin_ready.address();
-    auto query = AddressSpace::UpperPaging::Query(aspace_.upper_root_paddr(),
-                                                  AddressSpace::GetPageTableDirectIo, vaddr);
+    auto query = AddressSpace::UpperPaging::Query(
+        aspace_.upper_root_paddr(), AddressSpace::GetPageTableDirectIo, aspace_.state(), vaddr);
     ZX_ASSERT(query.is_ok());
     printf(
         "%s: Kernel will spin until `true` stored in %.*s @"

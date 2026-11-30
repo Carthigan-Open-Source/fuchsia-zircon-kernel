@@ -175,11 +175,12 @@ struct ExamplePagingTraits {
     /// permissions constrain how the *supervisor* may access associated pages.
     /// These permissions do not a priori indicate how usermode may access them
     /// when `user_accessible()` is true; rather, the latter only indicates
-    /// usermode may access them in some fashion.
+    /// usermode may access them in some fashion. Determining executability or
+    /// user accessibility may require access to system state.
     constexpr bool readable() const { return false; }
     constexpr bool writable() const { return false; }
-    constexpr bool executable() const { return false; }
-    constexpr bool user_accessible() const { return false; }
+    constexpr bool executable(const SystemState& state) const { return false; }
+    constexpr bool user_accessible(const SystemState& state) const { return false; }
 
     /// If terminal, whether the associated page was read from, written to, or
     /// executed. If non-terminal, this *may* for certain implementations
@@ -195,8 +196,9 @@ struct ExamplePagingTraits {
     /// designated as such prevents its TLB entries from being affected by
     /// normal TLB invalidations. This is useful in the case of mappings that
     /// are expected to exist within different page table trees being switched
-    /// between. If non-terminal, this is expected to return false.
-    constexpr bool global() const { return false; }
+    /// between. If non-terminal, this is expected to return false. Determining
+    /// whether an entry is global may require access to system state.
+    constexpr bool global(const SystemState& state) const { return false; }
 
     /// Returns the memory type of the associated page, which may require
     /// access to system state to decode.
@@ -215,8 +217,10 @@ struct ExamplePagingTraits {
     ///
     /// If `settings.present` is false, all other settings should be ignored.
     ///
-    /// Once a setting is applied, the corresponding getter should return
-    /// reflect that identically.
+    /// Once a setting is applied, the corresponding getter should reflect that
+    /// identically, except where `state` fixes or disallows a setting (e.g.,
+    /// non-global mappings or user accessibility in single-EL regimes), in
+    /// which case the getter reflects the effective architectural behavior.
     ///
     /// If `settings.terminal` is true, then it is the responsibility of the
     /// user to check that the provided access permissions are valid (e.g.,
@@ -467,8 +471,9 @@ class Paging : public PagingTraits {
   template <typename PaddrToTableIo>
   static fit::result<fit::failed, PagingQueryResult> Query(uint64_t root_paddr,
                                                            PaddrToTableIo&& paddr_to_io,
+                                                           const SystemState& state,
                                                            uint64_t vaddr) {
-    ReadonlyTerminalVisitor visitor([vaddr](const auto& terminal) {
+    ReadonlyTerminalVisitor visitor([&state, vaddr](const auto& terminal) {
       return PagingQueryResult{
           .paddr = TerminalAddress(terminal, vaddr),
           .page = PageInfo(terminal),
@@ -476,8 +481,8 @@ class Paging : public PagingTraits {
               AccessPermissions{
                   .readable = terminal.readable(),
                   .writable = terminal.writable(),
-                  .executable = terminal.executable(),
-                  .user_accessible = terminal.user_accessible(),
+                  .executable = terminal.executable(state),
+                  .user_accessible = terminal.user_accessible(state),
               },
       };
     });

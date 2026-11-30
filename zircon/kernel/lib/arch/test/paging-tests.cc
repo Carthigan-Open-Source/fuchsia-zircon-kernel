@@ -6,6 +6,7 @@
 
 #include <inttypes.h>
 #include <lib/arch/arm64/paging-traits.h>
+#include <lib/arch/arm64/system.h>
 #include <lib/arch/paging.h>
 #include <lib/arch/riscv64/paging-traits.h>
 #include <lib/arch/x86/paging-traits.h>
@@ -301,7 +302,7 @@ void TestRiscvGetSetExecutable() {
   for (bool r : kBools) {
     for (bool x : kBools) {
       entry.set_reg_value(0).set_r(r).set_x(x);
-      EXPECT_EQ(entry.executable(), x || (!r && !x)) << "r=" << r << ", x=" << x;
+      EXPECT_EQ(entry.executable({}), x || (!r && !x)) << "r=" << r << ", x=" << x;
     }
   }
 
@@ -316,7 +317,7 @@ void TestRiscvGetSetExecutable() {
                   },
           });
   EXPECT_FALSE(entry.x());
-  EXPECT_FALSE(entry.executable());
+  EXPECT_FALSE(entry.executable({}));
 
   entry.set_reg_value(0).Set({}, RiscvPagingSettings{
                                      .present = true,
@@ -324,7 +325,7 @@ void TestRiscvGetSetExecutable() {
                                      .access = AccessPermissions{.executable = true},
                                  });
   EXPECT_TRUE(entry.x());
-  EXPECT_TRUE(entry.executable());
+  EXPECT_TRUE(entry.executable({}));
 
   entry.set_reg_value(0).Set({}, RiscvPagingSettings{
                                      .present = true,
@@ -332,7 +333,7 @@ void TestRiscvGetSetExecutable() {
                                      .access = kRWXU,
                                  });
   EXPECT_FALSE(entry.x());
-  EXPECT_TRUE(entry.executable());
+  EXPECT_TRUE(entry.executable({}));
 }
 
 TEST(RiscvPagingTraitTests, GetSetExecutable) {
@@ -356,7 +357,7 @@ void TestRiscvGetSetUserAccesible() {
     for (bool x : kBools) {
       for (bool u : kBools) {
         entry.set_reg_value(0).set_r(r).set_x(x).set_u(u);
-        EXPECT_EQ(entry.user_accessible(), u || (!r && !x))
+        EXPECT_EQ(entry.user_accessible({}), u || (!r && !x))
             << "r=" << r << ", x=" << x << ", u=" << u;
       }
     }
@@ -372,7 +373,7 @@ void TestRiscvGetSetUserAccesible() {
                                          },
                                  });
   EXPECT_FALSE(entry.u());
-  EXPECT_FALSE(entry.user_accessible());
+  EXPECT_FALSE(entry.user_accessible({}));
 
   entry.set_reg_value(0).Set({}, RiscvPagingSettings{
                                      .present = true,
@@ -384,7 +385,7 @@ void TestRiscvGetSetUserAccesible() {
                                          },
                                  });
   EXPECT_TRUE(entry.u());
-  EXPECT_TRUE(entry.user_accessible());
+  EXPECT_TRUE(entry.user_accessible({}));
 
   //
   // There are no intermediate knobs to disable permissions.
@@ -396,7 +397,7 @@ void TestRiscvGetSetUserAccesible() {
                                      .access = kRWXU,
                                  });
   EXPECT_FALSE(entry.u());
-  EXPECT_TRUE(entry.user_accessible());
+  EXPECT_TRUE(entry.user_accessible({}));
 }
 
 TEST(RiscvPagingTraitTests, GetSetUserAccesible) {
@@ -691,7 +692,7 @@ void TestRiscvGetSetGlobal() {
   for (bool t : kBools) {
     for (bool g : kBools) {
       entry.set_reg_value(0).set_r(t).set_g(g);
-      EXPECT_EQ(t && g, entry.global());
+      EXPECT_EQ(t && g, entry.global({}));
 
       entry.set_reg_value(0).Set({}, RiscvPagingSettings{
                                          .present = true,
@@ -699,7 +700,7 @@ void TestRiscvGetSetGlobal() {
                                          .access = {.readable = true},
                                          .global = g,
                                      });
-      EXPECT_EQ(t && g, entry.global());
+      EXPECT_EQ(t && g, entry.global({}));
     }
   }
 }
@@ -858,10 +859,10 @@ void TestX86GetSetExecutable() {
   arch::X86PagingStructure<Level> entry;
 
   entry.set_reg_value(0).set_xd(true);
-  EXPECT_FALSE(entry.executable());
+  EXPECT_FALSE(entry.executable({}));
 
   entry.set_reg_value(0).set_xd(false);
-  EXPECT_TRUE(entry.executable());
+  EXPECT_TRUE(entry.executable({}));
 
   if constexpr (kX86LevelCanBeNonTerminal<Level>) {
     entry.set_reg_value(0).set_xd(false).Set(
@@ -871,7 +872,7 @@ void TestX86GetSetExecutable() {
                 .access = AccessPermissions{.readable = true, .executable = false},
             });
     EXPECT_TRUE(entry.xd());
-    EXPECT_FALSE(entry.executable());
+    EXPECT_FALSE(entry.executable({}));
 
     entry.set_reg_value(0).set_xd(false).Set({}, X86PagingSettings{
                                                      .present = true,
@@ -889,7 +890,7 @@ void TestX86GetSetExecutable() {
                 .access = AccessPermissions{.readable = true, .executable = false},
             });
     EXPECT_TRUE(entry.xd());
-    EXPECT_FALSE(entry.executable());
+    EXPECT_FALSE(entry.executable({}));
 
     entry.set_reg_value(0).set_xd(false).Set({}, X86PagingSettings{
                                                      .present = true,
@@ -897,7 +898,7 @@ void TestX86GetSetExecutable() {
                                                      .access = kRX,
                                                  });
     EXPECT_FALSE(entry.xd());
-    EXPECT_TRUE(entry.executable());
+    EXPECT_TRUE(entry.executable({}));
   }
 }
 
@@ -918,10 +919,10 @@ void TestX86GetSetUserAccessible() {
   arch::X86PagingStructure<Level> entry;
 
   entry.set_reg_value(0).set_u_s(false);
-  EXPECT_FALSE(entry.user_accessible());
+  EXPECT_FALSE(entry.user_accessible({}));
 
   entry.set_reg_value(0).set_u_s(true);
-  EXPECT_TRUE(entry.user_accessible());
+  EXPECT_TRUE(entry.user_accessible({}));
 
   if constexpr (kX86LevelCanBeNonTerminal<Level>) {
     entry.set_reg_value(0).set_u_s(true).Set(
@@ -933,7 +934,7 @@ void TestX86GetSetUserAccessible() {
                 AccessPermissions{.readable = true, .executable = true, .user_accessible = false},
         });
     EXPECT_FALSE(entry.u_s());
-    EXPECT_FALSE(entry.user_accessible());
+    EXPECT_FALSE(entry.user_accessible({}));
 
     entry.set_reg_value(0).Set({}, X86PagingSettings{
                                        .present = true,
@@ -943,7 +944,7 @@ void TestX86GetSetUserAccessible() {
                                                                    .user_accessible = true},
                                    });
     EXPECT_TRUE(entry.u_s());
-    EXPECT_TRUE(entry.user_accessible());
+    EXPECT_TRUE(entry.user_accessible({}));
   }
 
   if constexpr (kX86LevelCanBeTerminal<Level>) {
@@ -956,7 +957,7 @@ void TestX86GetSetUserAccessible() {
                 AccessPermissions{.readable = true, .executable = true, .user_accessible = false},
         });
     EXPECT_FALSE(entry.u_s());
-    EXPECT_FALSE(entry.user_accessible());
+    EXPECT_FALSE(entry.user_accessible({}));
 
     entry.set_reg_value(0).Set({}, X86PagingSettings{
                                        .present = true,
@@ -969,7 +970,7 @@ void TestX86GetSetUserAccessible() {
                                            },
                                    });
     EXPECT_TRUE(entry.u_s());
-    EXPECT_TRUE(entry.user_accessible());
+    EXPECT_TRUE(entry.user_accessible({}));
   }
 }
 
@@ -1130,12 +1131,12 @@ void TestX86GetSetGlobal() {
     entry.set_reg_value(0)
         .Set({}, X86PagingSettings{.present = true, .terminal = false, .access = kR})
         .set_g(false);
-    EXPECT_FALSE(entry.global());
+    EXPECT_FALSE(entry.global({}));
 
     entry.set_reg_value(0)
         .Set({}, X86PagingSettings{.present = true, .terminal = false, .access = kR})
         .set_g(true);
-    EXPECT_FALSE(entry.global());
+    EXPECT_FALSE(entry.global({}));
 
     entry.set_reg_value(0).Set({}, X86PagingSettings{
                                        .present = true,
@@ -1143,7 +1144,7 @@ void TestX86GetSetGlobal() {
                                        .access = kR,
                                        .global = false,
                                    });
-    EXPECT_FALSE(entry.global());
+    EXPECT_FALSE(entry.global({}));
 
     entry.set_reg_value(0).Set({}, X86PagingSettings{
                                        .present = true,
@@ -1151,19 +1152,19 @@ void TestX86GetSetGlobal() {
                                        .access = kR,
                                        .global = true,
                                    });
-    EXPECT_FALSE(entry.global());
+    EXPECT_FALSE(entry.global({}));
   }
 
   if constexpr (kX86LevelCanBeTerminal<Level>) {
     entry.set_reg_value(0)
         .Set({}, X86PagingSettings{.present = true, .terminal = true, .access = kR})
         .set_g(false);
-    EXPECT_FALSE(entry.global());
+    EXPECT_FALSE(entry.global({}));
 
     entry.set_reg_value(0)
         .Set({}, X86PagingSettings{.present = true, .terminal = true, .access = kR})
         .set_g(true);
-    EXPECT_TRUE(entry.global());
+    EXPECT_TRUE(entry.global({}));
 
     entry.set_reg_value(0).Set({}, X86PagingSettings{
                                        .present = true,
@@ -1171,7 +1172,7 @@ void TestX86GetSetGlobal() {
                                        .access = kR,
                                        .global = false,
                                    });
-    EXPECT_FALSE(entry.global());
+    EXPECT_FALSE(entry.global({}));
 
     entry.set_reg_value(0).Set({}, X86PagingSettings{
                                        .present = true,
@@ -1179,7 +1180,7 @@ void TestX86GetSetGlobal() {
                                        .access = kR,
                                        .global = true,
                                    });
-    EXPECT_TRUE(entry.global());
+    EXPECT_TRUE(entry.global({}));
   }
 }
 
@@ -1350,119 +1351,164 @@ void TestArmGetSetWritableOrUserAccessible() {
   using ArmAccessPermissions = arch::ArmAddressTranslationAccessPermissions;
   using ArmTableAccessPermissions = arch::ArmAddressTranslationTableAccessPermissions;
 
+  const ArmSystemState kDualEl = {.regime = arch::ArmTranslationRegime::kDualEl};
+  const ArmSystemState kSingleEl = {.regime = arch::ArmTranslationRegime::kSingleEl};
+
   ArmTableEntry<Level> entry;
 
   if constexpr (kArmLevelCanBeTable<Level>) {
     entry.set_reg_value(0).SetAsTable().set_ap_table(ArmTableAccessPermissions::kNoEffect);
     EXPECT_TRUE(entry.writable());
-    EXPECT_TRUE(entry.user_accessible());
+    EXPECT_TRUE(entry.user_accessible(kDualEl));
+    EXPECT_FALSE(entry.user_accessible(kSingleEl));
 
     entry.set_reg_value(0).SetAsTable().set_ap_table(ArmTableAccessPermissions::kNoEl0Access);
     EXPECT_TRUE(entry.writable());
-    EXPECT_FALSE(entry.user_accessible());
+    EXPECT_FALSE(entry.user_accessible(kDualEl));
+    EXPECT_FALSE(entry.user_accessible(kSingleEl));
 
     entry.set_reg_value(0).SetAsTable().set_ap_table(ArmTableAccessPermissions::kNoWriteAccess);
     EXPECT_FALSE(entry.writable());
-    EXPECT_TRUE(entry.user_accessible());
+    EXPECT_TRUE(entry.user_accessible(kDualEl));
+    EXPECT_FALSE(entry.user_accessible(kSingleEl));
 
     entry.set_reg_value(0).SetAsTable().set_ap_table(
         ArmTableAccessPermissions::kNoWriteOrEl0Access);
     EXPECT_FALSE(entry.writable());
-    EXPECT_FALSE(entry.user_accessible());
+    EXPECT_FALSE(entry.user_accessible(kDualEl));
+    EXPECT_FALSE(entry.user_accessible(kSingleEl));
   }
 
   if constexpr (kArmLevelCanBePage<Level>) {
     entry.set_reg_value(0).SetAsPage().set_ap(ArmAccessPermissions::kSupervisorReadWrite);
     EXPECT_TRUE(entry.writable());
-    EXPECT_FALSE(entry.user_accessible());
+    EXPECT_FALSE(entry.user_accessible(kDualEl));
+    EXPECT_FALSE(entry.user_accessible(kSingleEl));
 
     entry.set_reg_value(0).SetAsPage().set_ap(ArmAccessPermissions::kReadWrite);
     EXPECT_TRUE(entry.writable());
-    EXPECT_TRUE(entry.user_accessible());
+    EXPECT_TRUE(entry.user_accessible(kDualEl));
+    EXPECT_FALSE(entry.user_accessible(kSingleEl));
 
     entry.set_reg_value(0).SetAsPage().set_ap(ArmAccessPermissions::kSupervisorReadOnly);
     EXPECT_FALSE(entry.writable());
-    EXPECT_FALSE(entry.user_accessible());
+    EXPECT_FALSE(entry.user_accessible(kDualEl));
+    EXPECT_FALSE(entry.user_accessible(kSingleEl));
 
     entry.set_reg_value(0).SetAsPage().set_ap(ArmAccessPermissions::kReadOnly);
     EXPECT_FALSE(entry.writable());
-    EXPECT_TRUE(entry.user_accessible());
+    EXPECT_TRUE(entry.user_accessible(kDualEl));
+    EXPECT_FALSE(entry.user_accessible(kSingleEl));
   }
 
   if constexpr (kArmLevelCanBeBlock<Level>) {
     entry.set_reg_value(0).SetAsBlock().set_ap(ArmAccessPermissions::kSupervisorReadWrite);
     EXPECT_TRUE(entry.writable());
-    EXPECT_FALSE(entry.user_accessible());
+    EXPECT_FALSE(entry.user_accessible(kDualEl));
+    EXPECT_FALSE(entry.user_accessible(kSingleEl));
 
     entry.set_reg_value(0).SetAsBlock().set_ap(ArmAccessPermissions::kReadWrite);
     EXPECT_TRUE(entry.writable());
-    EXPECT_TRUE(entry.user_accessible());
+    EXPECT_TRUE(entry.user_accessible(kDualEl));
+    EXPECT_FALSE(entry.user_accessible(kSingleEl));
 
     entry.set_reg_value(0).SetAsBlock().set_ap(ArmAccessPermissions::kSupervisorReadOnly);
     EXPECT_FALSE(entry.writable());
-    EXPECT_FALSE(entry.user_accessible());
+    EXPECT_FALSE(entry.user_accessible(kDualEl));
+    EXPECT_FALSE(entry.user_accessible(kSingleEl));
 
     entry.set_reg_value(0).SetAsBlock().set_ap(ArmAccessPermissions::kReadOnly);
     EXPECT_FALSE(entry.writable());
-    EXPECT_TRUE(entry.user_accessible());
+    EXPECT_TRUE(entry.user_accessible(kDualEl));
+    EXPECT_FALSE(entry.user_accessible(kSingleEl));
   }
 
   if constexpr (kArmLevelCanBeNonTerminal<Level>) {
-    entry.set_reg_value(0).Set({}, ArmPagingSettings{
-                                       .present = true,
-                                       .terminal = false,
-                                       .access =
-                                           AccessPermissions{
-                                               .readable = true,
-                                               .writable = false,
-                                               .user_accessible = false,
-                                           },
-                                   });
+    entry.set_reg_value(0).Set(kDualEl, ArmPagingSettings{
+                                            .present = true,
+                                            .terminal = false,
+                                            .access =
+                                                AccessPermissions{
+                                                    .readable = true,
+                                                    .writable = false,
+                                                    .user_accessible = false,
+                                                },
+                                        });
     EXPECT_FALSE(entry.writable());
-    EXPECT_FALSE(entry.user_accessible());
+    EXPECT_FALSE(entry.user_accessible(kDualEl));
     EXPECT_EQ(entry.AsTable().ap_table(), ArmTableAccessPermissions::kNoWriteOrEl0Access);
 
-    entry.set_reg_value(0).Set({}, ArmPagingSettings{
-                                       .present = true,
-                                       .terminal = false,
-                                       .access =
-                                           AccessPermissions{
-                                               .readable = true,
-                                               .writable = false,
-                                               .user_accessible = true,
-                                           },
-                                   });
+    entry.set_reg_value(0).Set(kDualEl, ArmPagingSettings{
+                                            .present = true,
+                                            .terminal = false,
+                                            .access =
+                                                AccessPermissions{
+                                                    .readable = true,
+                                                    .writable = false,
+                                                    .user_accessible = true,
+                                                },
+                                        });
     EXPECT_FALSE(entry.writable());
-    EXPECT_TRUE(entry.user_accessible());
+    EXPECT_TRUE(entry.user_accessible(kDualEl));
     EXPECT_EQ(entry.AsTable().ap_table(), ArmTableAccessPermissions::kNoWriteAccess);
 
-    entry.set_reg_value(0).Set({}, ArmPagingSettings{
-                                       .present = true,
-                                       .terminal = false,
-                                       .access =
-                                           AccessPermissions{
-                                               .readable = true,
-                                               .writable = true,
-                                               .user_accessible = false,
-                                           },
-                                   });
+    entry.set_reg_value(0).Set(kDualEl, ArmPagingSettings{
+                                            .present = true,
+                                            .terminal = false,
+                                            .access =
+                                                AccessPermissions{
+                                                    .readable = true,
+                                                    .writable = true,
+                                                    .user_accessible = false,
+                                                },
+                                        });
     EXPECT_TRUE(entry.writable());
-    EXPECT_FALSE(entry.user_accessible());
+    EXPECT_FALSE(entry.user_accessible(kDualEl));
     EXPECT_EQ(entry.AsTable().ap_table(), ArmTableAccessPermissions::kNoEl0Access);
 
-    entry.set_reg_value(0).Set({}, ArmPagingSettings{
-                                       .present = true,
-                                       .terminal = false,
-                                       .access =
-                                           AccessPermissions{
-                                               .readable = true,
-                                               .writable = true,
-                                               .user_accessible = true,
-                                           },
-                                   });
+    entry.set_reg_value(0).Set(kDualEl, ArmPagingSettings{
+                                            .present = true,
+                                            .terminal = false,
+                                            .access =
+                                                AccessPermissions{
+                                                    .readable = true,
+                                                    .writable = true,
+                                                    .user_accessible = true,
+                                                },
+                                        });
     EXPECT_TRUE(entry.writable());
-    EXPECT_TRUE(entry.user_accessible());
+    EXPECT_TRUE(entry.user_accessible(kDualEl));
     EXPECT_EQ(entry.AsTable().ap_table(), ArmTableAccessPermissions::kNoEffect);
+
+    for (bool u : kBools) {
+      entry.set_reg_value(0).Set(kSingleEl, ArmPagingSettings{
+                                                .present = true,
+                                                .terminal = false,
+                                                .access =
+                                                    AccessPermissions{
+                                                        .readable = true,
+                                                        .writable = false,
+                                                        .user_accessible = u,
+                                                    },
+                                            });
+      EXPECT_FALSE(entry.writable());
+      EXPECT_FALSE(entry.user_accessible(kSingleEl));
+      EXPECT_EQ(entry.AsTable().ap_table(), ArmTableAccessPermissions::kNoWriteAccess);
+
+      entry.set_reg_value(0).Set(kSingleEl, ArmPagingSettings{
+                                                .present = true,
+                                                .terminal = false,
+                                                .access =
+                                                    AccessPermissions{
+                                                        .readable = true,
+                                                        .writable = true,
+                                                        .user_accessible = u,
+                                                    },
+                                            });
+      EXPECT_TRUE(entry.writable());
+      EXPECT_FALSE(entry.user_accessible(kSingleEl));
+      EXPECT_EQ(entry.AsTable().ap_table(), ArmTableAccessPermissions::kNoEffect);
+    }
   }
 
   if constexpr (kArmLevelCanBeTerminal<Level>) {
@@ -1473,60 +1519,88 @@ void TestArmGetSetWritableOrUserAccessible() {
       return entry.AsBlock().ap();
     };
 
-    entry.set_reg_value(0).Set({}, ArmPagingSettings{
-                                       .present = true,
-                                       .terminal = true,
-                                       .access =
-                                           AccessPermissions{
-                                               .readable = true,
-                                               .writable = false,
-                                               .user_accessible = false,
-                                           },
-                                   });
+    entry.set_reg_value(0).Set(kDualEl, ArmPagingSettings{
+                                            .present = true,
+                                            .terminal = true,
+                                            .access =
+                                                AccessPermissions{
+                                                    .readable = true,
+                                                    .writable = false,
+                                                    .user_accessible = false,
+                                                },
+                                        });
     EXPECT_FALSE(entry.writable());
-    EXPECT_FALSE(entry.user_accessible());
+    EXPECT_FALSE(entry.user_accessible(kDualEl));
     EXPECT_EQ(get_ap(entry), ArmAccessPermissions::kSupervisorReadOnly);
 
-    entry.set_reg_value(0).Set({}, ArmPagingSettings{
-                                       .present = true,
-                                       .terminal = true,
-                                       .access =
-                                           AccessPermissions{
-                                               .readable = true,
-                                               .writable = false,
-                                               .user_accessible = true,
-                                           },
-                                   });
+    entry.set_reg_value(0).Set(kDualEl, ArmPagingSettings{
+                                            .present = true,
+                                            .terminal = true,
+                                            .access =
+                                                AccessPermissions{
+                                                    .readable = true,
+                                                    .writable = false,
+                                                    .user_accessible = true,
+                                                },
+                                        });
     EXPECT_FALSE(entry.writable());
-    EXPECT_TRUE(entry.user_accessible());
+    EXPECT_TRUE(entry.user_accessible(kDualEl));
     EXPECT_EQ(get_ap(entry), ArmAccessPermissions::kReadOnly);
 
-    entry.set_reg_value(0).Set({}, ArmPagingSettings{
-                                       .present = true,
-                                       .terminal = true,
-                                       .access =
-                                           AccessPermissions{
-                                               .readable = true,
-                                               .writable = true,
-                                               .user_accessible = false,
-                                           },
-                                   });
+    entry.set_reg_value(0).Set(kDualEl, ArmPagingSettings{
+                                            .present = true,
+                                            .terminal = true,
+                                            .access =
+                                                AccessPermissions{
+                                                    .readable = true,
+                                                    .writable = true,
+                                                    .user_accessible = false,
+                                                },
+                                        });
     EXPECT_TRUE(entry.writable());
-    EXPECT_FALSE(entry.user_accessible());
+    EXPECT_FALSE(entry.user_accessible(kDualEl));
     EXPECT_EQ(get_ap(entry), ArmAccessPermissions::kSupervisorReadWrite);
 
-    entry.set_reg_value(0).Set({}, ArmPagingSettings{
-                                       .present = true,
-                                       .terminal = true,
-                                       .access =
-                                           AccessPermissions{
-                                               .readable = true,
-                                               .writable = true,
-                                               .user_accessible = true,
-                                           },
-                                   });
+    entry.set_reg_value(0).Set(kDualEl, ArmPagingSettings{
+                                            .present = true,
+                                            .terminal = true,
+                                            .access =
+                                                AccessPermissions{
+                                                    .readable = true,
+                                                    .writable = true,
+                                                    .user_accessible = true,
+                                                },
+                                        });
     EXPECT_TRUE(entry.writable());
-    EXPECT_TRUE(entry.user_accessible());
+    EXPECT_TRUE(entry.user_accessible(kDualEl));
+    EXPECT_EQ(get_ap(entry), ArmAccessPermissions::kReadWrite);
+
+    entry.set_reg_value(0).Set(kSingleEl, ArmPagingSettings{
+                                              .present = true,
+                                              .terminal = true,
+                                              .access =
+                                                  AccessPermissions{
+                                                      .readable = true,
+                                                      .writable = false,
+                                                      .user_accessible = false,
+                                                  },
+                                          });
+    EXPECT_FALSE(entry.writable());
+    EXPECT_FALSE(entry.user_accessible(kSingleEl));
+    EXPECT_EQ(get_ap(entry), ArmAccessPermissions::kReadOnly);
+
+    entry.set_reg_value(0).Set(kSingleEl, ArmPagingSettings{
+                                              .present = true,
+                                              .terminal = true,
+                                              .access =
+                                                  AccessPermissions{
+                                                      .readable = true,
+                                                      .writable = true,
+                                                      .user_accessible = false,
+                                                  },
+                                          });
+    EXPECT_TRUE(entry.writable());
+    EXPECT_FALSE(entry.user_accessible(kSingleEl));
     EXPECT_EQ(get_ap(entry), ArmAccessPermissions::kReadWrite);
   }
 }
@@ -1543,74 +1617,84 @@ void TestArmGetSetExecutable() {
   ArmTableEntry<Level> entry;
 
   //
-  // `executable()` gives supervisor executability and so should be
-  // independent of UXN/UXN_TABLE.
+  // `executable()` gives supervisor executability: PXN/PXNTable in dual-EL
+  // regimes (independent of UXN/UXNTable), and UXN/UXNTable (XN/XNTable) in
+  // single-EL regimes (independent of PXN/PXNTable).
   //
 
-  if constexpr (kArmLevelCanBeTable<Level>) {
-    for (bool u : kBools) {
-      entry.set_reg_value(0).SetAsTable().set_pxn_table(false).set_uxn_table(u);
-      EXPECT_TRUE(entry.executable());
+  const ArmSystemState kDualEl = {.regime = arch::ArmTranslationRegime::kDualEl};
+  const ArmSystemState kSingleEl = {.regime = arch::ArmTranslationRegime::kSingleEl};
 
-      entry.set_reg_value(0).SetAsTable().set_pxn_table(true).set_uxn_table(u);
-      EXPECT_FALSE(entry.executable());
+  if constexpr (kArmLevelCanBeTable<Level>) {
+    for (bool b : kBools) {
+      entry.set_reg_value(0).SetAsTable().set_pxn_table(false).set_uxn_table(b);
+      EXPECT_TRUE(entry.executable(kDualEl));
+      EXPECT_EQ(entry.executable(kSingleEl), !b);
+
+      entry.set_reg_value(0).SetAsTable().set_pxn_table(true).set_uxn_table(b);
+      EXPECT_FALSE(entry.executable(kDualEl));
+      EXPECT_EQ(entry.executable(kSingleEl), !b);
     }
   }
 
   if constexpr (kArmLevelCanBePage<Level>) {
-    for (bool u : kBools) {
-      entry.set_reg_value(0).SetAsPage().set_pxn(false).set_uxn(u);
-      EXPECT_TRUE(entry.executable());
+    for (bool b : kBools) {
+      entry.set_reg_value(0).SetAsPage().set_pxn(false).set_uxn(b);
+      EXPECT_TRUE(entry.executable(kDualEl));
+      EXPECT_EQ(entry.executable(kSingleEl), !b);
 
-      entry.set_reg_value(0).SetAsPage().set_pxn(true).set_uxn(u);
-      EXPECT_FALSE(entry.executable());
+      entry.set_reg_value(0).SetAsPage().set_pxn(true).set_uxn(b);
+      EXPECT_FALSE(entry.executable(kDualEl));
+      EXPECT_EQ(entry.executable(kSingleEl), !b);
     }
   }
 
   if constexpr (kArmLevelCanBeBlock<Level>) {
-    for (bool u : kBools) {
-      entry.set_reg_value(0).SetAsBlock().set_pxn(false).set_uxn(u);
-      EXPECT_TRUE(entry.executable());
+    for (bool b : kBools) {
+      entry.set_reg_value(0).SetAsBlock().set_pxn(false).set_uxn(b);
+      EXPECT_TRUE(entry.executable(kDualEl));
+      EXPECT_EQ(entry.executable(kSingleEl), !b);
 
-      entry.set_reg_value(0).SetAsBlock().set_pxn(true).set_uxn(u);
-      EXPECT_FALSE(entry.executable());
+      entry.set_reg_value(0).SetAsBlock().set_pxn(true).set_uxn(b);
+      EXPECT_FALSE(entry.executable(kDualEl));
+      EXPECT_EQ(entry.executable(kSingleEl), !b);
     }
   }
 
   //
-  // Post-Set() values of UXN/UXN_TABLE should be 1, as user-executable pages
-  // are not yet supported.
+  // Post-Set() execute-never bits:
+  //   * In dual-EL regimes, UXN/UXNTable is 1 (user-executable pages are not
+  //     supported) and PXN/PXNTable is !executable.
+  //   * In single-EL regimes, UXN/UXNTable is XN/XNTable (!executable) and
+  //     PXN/PXNTable is RES0 (0).
   //
 
   if constexpr (kArmLevelCanBeNonTerminal<Level>) {
     for (bool u : kBools) {
-      entry.set_reg_value(0).Set({}, ArmPagingSettings{
-                                         .present = true,
-                                         .terminal = false,
-                                         .access =
-                                             AccessPermissions{
-                                                 .readable = true,
-                                                 .executable = false,
-                                                 .user_accessible = u,
-                                             },
-                                     });
-      EXPECT_FALSE(entry.executable());
-      EXPECT_TRUE(entry.AsTable().pxn_table());
-      EXPECT_TRUE(entry.AsTable().uxn_table());
+      for (bool x : kBools) {
+        const ArmPagingSettings settings = {
+            .present = true,
+            .terminal = false,
+            .access =
+                AccessPermissions{
+                    .readable = true,
+                    .executable = x,
+                    .user_accessible = u,
+                },
+        };
 
-      entry.set_reg_value(0).Set({}, ArmPagingSettings{
-                                         .present = true,
-                                         .terminal = false,
-                                         .access =
-                                             AccessPermissions{
-                                                 .readable = true,
-                                                 .executable = true,
-                                                 .user_accessible = u,
-                                             },
-                                     });
-      EXPECT_TRUE(entry.executable());
-      EXPECT_FALSE(entry.AsTable().pxn_table());
-      EXPECT_TRUE(entry.AsTable().uxn_table());
+        entry.set_reg_value(0).Set(kDualEl, settings);
+        EXPECT_EQ(entry.executable(kDualEl), x);
+        EXPECT_EQ(entry.AsTable().pxn_table(), !x);
+        EXPECT_TRUE(entry.AsTable().uxn_table());
+
+        // Pre-set PXNTable to verify that Set() actively clears it.
+        entry.set_reg_value(0).SetAsTable().set_pxn_table(true);
+        entry.Set(kSingleEl, settings);
+        EXPECT_EQ(entry.executable(kSingleEl), x);
+        EXPECT_FALSE(entry.AsTable().pxn_table());
+        EXPECT_EQ(entry.AsTable().uxn_table(), !x);
+      }
     }
   }
 
@@ -1628,34 +1712,47 @@ void TestArmGetSetExecutable() {
       return entry.AsBlock().uxn();
     };
 
-    for (bool u : kBools) {
-      entry.set_reg_value(0).Set({}, ArmPagingSettings{
-                                         .present = true,
-                                         .terminal = true,
-                                         .access =
-                                             AccessPermissions{
-                                                 .readable = true,
-                                                 .executable = false,
-                                                 .user_accessible = u,
-                                             },
-                                     });
-      EXPECT_FALSE(entry.executable());
-      EXPECT_TRUE(get_pxn(entry));
-      EXPECT_TRUE(get_uxn(entry));
+    for (bool x : kBools) {
+      for (bool u : kBools) {
+        const ArmPagingSettings settings = {
+            .present = true,
+            .terminal = true,
+            .access =
+                AccessPermissions{
+                    .readable = true,
+                    .executable = x,
+                    .user_accessible = u,
+                },
+        };
 
-      entry.set_reg_value(0).Set({}, ArmPagingSettings{
-                                         .present = true,
-                                         .terminal = true,
-                                         .access =
-                                             AccessPermissions{
-                                                 .readable = true,
-                                                 .executable = true,
-                                                 .user_accessible = u,
-                                             },
-                                     });
-      EXPECT_TRUE(entry.executable());
+        entry.set_reg_value(0).Set(kDualEl, settings);
+        EXPECT_EQ(entry.executable(kDualEl), x);
+        EXPECT_EQ(get_pxn(entry), !x);
+        EXPECT_TRUE(get_uxn(entry));
+      }
+
+      const ArmPagingSettings single_el_settings = {
+          .present = true,
+          .terminal = true,
+          .access =
+              AccessPermissions{
+                  .readable = true,
+                  .executable = x,
+                  .user_accessible = false,
+              },
+      };
+
+      // Pre-set PXN to verify that Set() actively clears it.
+      entry.set_reg_value(0);
+      if constexpr (kArmLevelCanBePage<Level>) {
+        entry.SetAsPage().set_pxn(true);
+      } else {
+        entry.SetAsBlock().set_pxn(true);
+      }
+      entry.Set(kSingleEl, single_el_settings);
+      EXPECT_EQ(entry.executable(kSingleEl), x);
       EXPECT_FALSE(get_pxn(entry));
-      EXPECT_TRUE(get_uxn(entry));
+      EXPECT_EQ(get_uxn(entry), !x);
     }
   }
 }
@@ -1665,6 +1762,47 @@ TEST(ArmPagingTraitTests, GetSetExecutable) {
   TestArmGetSetExecutable<ArmPagingLevel::k1>();
   TestArmGetSetExecutable<ArmPagingLevel::k2>();
   TestArmGetSetExecutable<ArmPagingLevel::k3>();
+}
+
+TEST(ArmPagingTraitTests, SystemStateCreate) {
+  struct El1 {
+    static arch::ArmCurrentEl Read() { return arch::ArmCurrentEl::Get().FromValue(0).set_el(1); }
+  };
+  struct El2 {
+    static arch::ArmCurrentEl Read() { return arch::ArmCurrentEl::Get().FromValue(0).set_el(2); }
+  };
+  struct El3 {
+    static arch::ArmCurrentEl Read() { return arch::ArmCurrentEl::Get().FromValue(0).set_el(3); }
+  };
+  struct HcrE2h0 {
+    static auto Read() { return arch::ArmHcrEl2::Get().FromValue(0).set_e2h(false); }
+  };
+  struct HcrE2h1 {
+    static auto Read() { return arch::ArmHcrEl2::Get().FromValue(0).set_e2h(true); }
+  };
+  struct HcrUnreachable {
+    static arch::ArmHypervisorConfigurationRegister Read() {
+      ZX_PANIC("HCR_EL2 should not be read");
+    }
+  };
+
+  EXPECT_EQ(ArmSystemState{}.regime, arch::ArmTranslationRegime::kDualEl);
+
+  const auto mair = arch::ArmMemoryAttrIndirectionRegister::Get().FromValue(0).SetAttribute(
+      0, arch::ArmDeviceMemory::kNonGatheringNonReorderingEarlyAck);
+  const auto sh = arch::ArmShareabilityAttribute::kInner;
+
+  auto check = [&](const ArmSystemState& state, arch::ArmTranslationRegime expected_regime) {
+    EXPECT_EQ(state.mair.reg_value(), mair.reg_value());
+    EXPECT_EQ(state.shareability, sh);
+    EXPECT_EQ(state.regime, expected_regime);
+  };
+
+  check(ArmSystemState::Create<El1, HcrUnreachable>(mair, sh), arch::ArmTranslationRegime::kDualEl);
+  check(ArmSystemState::Create<El2, HcrE2h1>(mair, sh), arch::ArmTranslationRegime::kDualEl);
+  check(ArmSystemState::Create<El2, HcrE2h0>(mair, sh), arch::ArmTranslationRegime::kSingleEl);
+  check(ArmSystemState::Create<El3, HcrUnreachable>(mair, sh),
+        arch::ArmTranslationRegime::kSingleEl);
 }
 
 template <ArmPagingLevel Level>
@@ -1858,62 +1996,83 @@ TEST(ArmPagingTraitTests, SetImpliesAccessed) {
 
 template <ArmPagingLevel Level>
 void TestArmGetSetGlobal() {
+  const ArmSystemState kDualEl = {.regime = arch::ArmTranslationRegime::kDualEl};
+  const ArmSystemState kSingleEl = {.regime = arch::ArmTranslationRegime::kSingleEl};
+
   ArmTableEntry<Level> entry;
 
   if constexpr (kArmLevelCanBeTable<Level>) {
     entry.set_reg_value(0).SetAsTable();
-    EXPECT_FALSE(entry.global());
+    EXPECT_FALSE(entry.global(kDualEl));
+    EXPECT_FALSE(entry.global(kSingleEl));
   }
   if constexpr (kArmLevelCanBePage<Level>) {
     entry.set_reg_value(0).SetAsPage().set_ng(true);
-    EXPECT_FALSE(entry.global());
+    EXPECT_FALSE(entry.global(kDualEl));
+    EXPECT_TRUE(entry.global(kSingleEl));
 
     entry.set_reg_value(0).SetAsPage().set_ng(false);
-    EXPECT_TRUE(entry.global());
+    EXPECT_TRUE(entry.global(kDualEl));
+    EXPECT_TRUE(entry.global(kSingleEl));
   }
   if constexpr (kArmLevelCanBeBlock<Level>) {
     entry.set_reg_value(0).SetAsBlock().set_ng(true);
-    EXPECT_FALSE(entry.global());
+    EXPECT_FALSE(entry.global(kDualEl));
+    EXPECT_TRUE(entry.global(kSingleEl));
 
     entry.set_reg_value(0).SetAsBlock().set_ng(false);
-    EXPECT_TRUE(entry.global());
+    EXPECT_TRUE(entry.global(kDualEl));
+    EXPECT_TRUE(entry.global(kSingleEl));
   }
 
   // Non-terminal entries never report 'global'.
   if constexpr (kArmLevelCanBeNonTerminal<Level>) {
-    entry.set_reg_value(0).Set({}, ArmPagingSettings{
-                                       .present = true,
-                                       .terminal = false,
-                                       .access = {.readable = true},
-                                       .global = false,
-                                   });
-    EXPECT_FALSE(entry.global());
+    for (bool g : kBools) {
+      const ArmPagingSettings settings = {
+          .present = true,
+          .terminal = false,
+          .access = {.readable = true},
+          .global = g,
+      };
+      entry.set_reg_value(0).Set(kDualEl, settings);
+      EXPECT_FALSE(entry.global(kDualEl));
 
-    entry.set_reg_value(0).Set({}, ArmPagingSettings{
-                                       .present = true,
-                                       .terminal = false,
-                                       .access = {.readable = true},
-                                       .global = true,
-                                   });
-    EXPECT_FALSE(entry.global());
+      entry.set_reg_value(0).Set(kSingleEl, settings);
+      EXPECT_FALSE(entry.global(kSingleEl));
+    }
   }
 
   if constexpr (kArmLevelCanBeTerminal<Level>) {
-    entry.set_reg_value(0).Set({}, ArmPagingSettings{
-                                       .present = true,
-                                       .terminal = true,
-                                       .access = {.readable = true},
-                                       .global = false,
-                                   });
-    EXPECT_FALSE(entry.global());
+    auto get_ng = [](auto& entry) {
+      if (entry.IsPage()) {
+        return entry.AsPage().ng();
+      }
+      return entry.AsBlock().ng();
+    };
 
-    entry.set_reg_value(0).Set({}, ArmPagingSettings{
-                                       .present = true,
-                                       .terminal = true,
-                                       .access = {.readable = true},
-                                       .global = true,
-                                   });
-    EXPECT_TRUE(entry.global());
+    for (bool g : kBools) {
+      const ArmPagingSettings settings = {
+          .present = true,
+          .terminal = true,
+          .access = {.readable = true},
+          .global = g,
+      };
+
+      entry.set_reg_value(0).Set(kDualEl, settings);
+      EXPECT_EQ(entry.global(kDualEl), g);
+      EXPECT_EQ(get_ng(entry), !g);
+
+      // Pre-set nG to verify that Set() actively clears it.
+      entry.set_reg_value(0);
+      if constexpr (kArmLevelCanBePage<Level>) {
+        entry.SetAsPage().set_ng(true);
+      } else {
+        entry.SetAsBlock().set_ng(true);
+      }
+      entry.Set(kSingleEl, settings);
+      EXPECT_TRUE(entry.global(kSingleEl));
+      EXPECT_FALSE(get_ng(entry));
+    }
   }
 }
 
@@ -2034,13 +2193,19 @@ TEST(PagingTests, Compilation) {
   TEST_FOR_RISCV(name)            \
   TEST_FOR_X86(name)
 
+// NOLINTBEGIN(bugprone-macro-parentheses)
 #define TEST_FOR_ARM(name)                                                    \
   TEST(PagingTests, ArmLower##name) {                                         \
     name<ArmLowerPagingTraits, /*VaddrHighBits=*/0x0000'0000'0000'0000u>({}); \
   }                                                                           \
+  TEST(PagingTests, ArmLowerSingleEl##name) {                                 \
+    name<ArmLowerPagingTraits, /*VaddrHighBits=*/0x0000'0000'0000'0000u>(     \
+        {.regime = arch::ArmTranslationRegime::kSingleEl});                   \
+  }                                                                           \
   TEST(PagingTests, ArmUpper##name) {                                         \
     name<ArmUpperPagingTraits, /*VaddrHighBits=*/0xffff'0000'0000'0000u>({}); \
   }
+// NOLINTEND(bugprone-macro-parentheses)
 
 #define TEST_FOR_RISCV(name) \
   TEST(PagingTests, RiscvSv48##name) { name<arch::RiscvSv48PagingTraits>({}); }
@@ -2059,6 +2224,25 @@ bool OneGibPagesAllowed(const SystemState& state) {
 }
 
 bool OneGibPagesAllowed(const X86SystemState& state) { return state.page1gb; }
+
+template <typename SystemState>
+bool UserAccessAllowed(const SystemState& state) {
+  return true;
+}
+
+bool UserAccessAllowed(const ArmSystemState& state) {
+  return state.regime == arch::ArmTranslationRegime::kDualEl;
+}
+
+template <typename SystemState>
+AccessPermissions MaxTerminalAccess(const SystemState& state) {
+  return {
+      .readable = true,
+      .writable = true,
+      .executable = true,
+      .user_accessible = UserAccessAllowed(state),
+  };
+}
 
 template <class PagingTraits, uint64_t VaddrHighBits = 0>
 void TranslationWith4KiBPages(const typename PagingTraits::SystemState& state) {
@@ -2104,17 +2288,18 @@ void TranslationWith4KiBPages(const typename PagingTraits::SystemState& state) {
     third.Set(entry.reg_value(), 0b010101010);
   }
   {
-    auto entry = helper.template NewTableEntry<3>().Set(state, PagingSettings{
-                                                                   .address = kPagePaddr,
-                                                                   .present = true,
-                                                                   .terminal = true,
-                                                                   .access = kRWXU,
-                                                               });
+    auto entry =
+        helper.template NewTableEntry<3>().Set(state, PagingSettings{
+                                                          .address = kPagePaddr,
+                                                          .present = true,
+                                                          .terminal = true,
+                                                          .access = MaxTerminalAccess(state),
+                                                      });
     fourth.Set(entry.reg_value(), 0b100100100);
   }
 
   {
-    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), kPageVaddr);
+    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), state, kPageVaddr);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2124,10 +2309,10 @@ void TranslationWith4KiBPages(const typename PagingTraits::SystemState& state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
   {
-    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), kPageVaddr | 0xabc);
+    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), state, kPageVaddr | 0xabcu);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2137,10 +2322,10 @@ void TranslationWith4KiBPages(const typename PagingTraits::SystemState& state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
   {
-    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), kPageVaddr | 0xfff);
+    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), state, kPageVaddr | 0xfffu);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2150,7 +2335,7 @@ void TranslationWith4KiBPages(const typename PagingTraits::SystemState& state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
 }
 TEST_FOR_ALL_TRAITS(TranslationWith4KiBPages)
@@ -2189,17 +2374,18 @@ void TranslationWith2MiBPages(const typename PagingTraits::SystemState& state) {
     second.Set(entry.reg_value(), 0b101010101);
   }
   {
-    auto entry = helper.template NewTableEntry<2>().Set(state, PagingSettings{
-                                                                   .address = kPagePaddr,
-                                                                   .present = true,
-                                                                   .terminal = true,
-                                                                   .access = kRWXU,
-                                                               });
+    auto entry =
+        helper.template NewTableEntry<2>().Set(state, PagingSettings{
+                                                          .address = kPagePaddr,
+                                                          .present = true,
+                                                          .terminal = true,
+                                                          .access = MaxTerminalAccess(state),
+                                                      });
     third.Set(entry.reg_value(), 0b010101010);
   }
 
   {
-    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), kPageVaddr);
+    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), state, kPageVaddr);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2209,10 +2395,11 @@ void TranslationWith2MiBPages(const typename PagingTraits::SystemState& state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
   {
-    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), kPageVaddr | 0xabcde);
+    auto result =
+        Paging::Query(first.paddr(), helper.MakePaddrToIo(), state, kPageVaddr | 0xabcdeu);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2222,10 +2409,11 @@ void TranslationWith2MiBPages(const typename PagingTraits::SystemState& state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
   {
-    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), kPageVaddr | 0x1f'ffff);
+    auto result =
+        Paging::Query(first.paddr(), helper.MakePaddrToIo(), state, kPageVaddr | 0x1f'ffffu);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2235,7 +2423,7 @@ void TranslationWith2MiBPages(const typename PagingTraits::SystemState& state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
 }
 TEST_FOR_ALL_TRAITS(TranslationWith2MiBPages)
@@ -2264,17 +2452,18 @@ void TranslationWith1GiBPages(const typename PagingTraits::SystemState& state) {
     first.Set(entry.reg_value(), 0b111111111);
   }
   {
-    auto entry = helper.template NewTableEntry<1>().Set(state, PagingSettings{
-                                                                   .address = kPagePaddr,
-                                                                   .present = true,
-                                                                   .terminal = true,
-                                                                   .access = kRWXU,
-                                                               });
+    auto entry =
+        helper.template NewTableEntry<1>().Set(state, PagingSettings{
+                                                          .address = kPagePaddr,
+                                                          .present = true,
+                                                          .terminal = true,
+                                                          .access = MaxTerminalAccess(state),
+                                                      });
     second.Set(entry.reg_value(), 0b101010101);
   }
 
   {
-    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), kPageVaddr);
+    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), state, kPageVaddr);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2284,10 +2473,11 @@ void TranslationWith1GiBPages(const typename PagingTraits::SystemState& state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
   {
-    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), kPageVaddr | 0xabc'def0);
+    auto result =
+        Paging::Query(first.paddr(), helper.MakePaddrToIo(), state, kPageVaddr | 0xabc'def0u);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2297,10 +2487,11 @@ void TranslationWith1GiBPages(const typename PagingTraits::SystemState& state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
   {
-    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), kPageVaddr | 0x3fff'ffff);
+    auto result =
+        Paging::Query(first.paddr(), helper.MakePaddrToIo(), state, kPageVaddr | 0x3fff'ffffu);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2310,7 +2501,7 @@ void TranslationWith1GiBPages(const typename PagingTraits::SystemState& state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
 }
 TEST_FOR_ALL_TRAITS(TranslationWith1GiBPages)
@@ -2344,7 +2535,7 @@ void TranslationFault(const typename PagingTraits::SystemState& state) {
   //
 
   {
-    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), kPageVaddr);
+    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), state, kPageVaddr);
     EXPECT_TRUE(result.is_error());
   }
 
@@ -2359,7 +2550,7 @@ void TranslationFault(const typename PagingTraits::SystemState& state) {
   }
 
   {
-    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), kPageVaddr);
+    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), state, kPageVaddr);
     EXPECT_TRUE(result.is_error());
   }
 
@@ -2374,7 +2565,7 @@ void TranslationFault(const typename PagingTraits::SystemState& state) {
   }
 
   {
-    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), kPageVaddr);
+    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), state, kPageVaddr);
     EXPECT_TRUE(result.is_error());
   }
 
@@ -2389,24 +2580,25 @@ void TranslationFault(const typename PagingTraits::SystemState& state) {
   }
 
   {
-    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), kPageVaddr);
+    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), state, kPageVaddr);
     EXPECT_TRUE(result.is_error());
   }
 
   {
-    auto entry = helper.template NewTableEntry<3>().Set(state, PagingSettings{
-                                                                   .address = kPagePaddr,
-                                                                   .present = true,
-                                                                   .terminal = true,
-                                                                   .access = kRWXU,
-                                                               });
+    auto entry =
+        helper.template NewTableEntry<3>().Set(state, PagingSettings{
+                                                          .address = kPagePaddr,
+                                                          .present = true,
+                                                          .terminal = true,
+                                                          .access = MaxTerminalAccess(state),
+                                                      });
     fourth.Set(entry.reg_value(), 0b100100100);
   }
 
   // All entries are filled in and point to kPagePaddr, so we should no longer
   // see a fault.
   {
-    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), kPageVaddr);
+    auto result = Paging::Query(first.paddr(), helper.MakePaddrToIo(), state, kPageVaddr);
     ASSERT_TRUE(result.is_ok());
     EXPECT_EQ(kPagePaddr, result->paddr);
   }
@@ -2424,28 +2616,20 @@ void Mapped4KiBPage(typename PagingTraits::SystemState state) {
       VaddrHighBits | 0b111111111'101010101'010101010'100100100'000000000000;
   constexpr uint64_t kPagePaddr = 0xffff'ffff'1000;
 
-  constexpr MapSettings kSettings = {
-      .access =
-          AccessPermissions{
-              .readable = true,
-              .writable = true,
-              .executable = true,
-              .user_accessible = true,
-          },
-  };
+  const MapSettings settings = {.access = MaxTerminalAccess(state)};
 
   PagingHelper<PagingTraits> helper;
   Table& root = helper.NewTable();
 
   {
     auto result = Paging::Map(root.paddr(), helper.MakePaddrToIo(), helper.MakeAllocator(), state,
-                              kPageVaddr, 0x1000, kPagePaddr, kSettings);
+                              kPageVaddr, 0x1000, kPagePaddr, settings);
     ASSERT_TRUE(result.is_ok());
   }
 
   // We can test Map() against the previously-tested Query()
   {
-    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), kPageVaddr);
+    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kPageVaddr);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2458,10 +2642,10 @@ void Mapped4KiBPage(typename PagingTraits::SystemState state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
   {
-    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), kPageVaddr | 0xabc);
+    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kPageVaddr | 0xabcu);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2474,10 +2658,10 @@ void Mapped4KiBPage(typename PagingTraits::SystemState state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
   {
-    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), kPageVaddr | 0xfff);
+    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kPageVaddr | 0xfffu);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2490,10 +2674,54 @@ void Mapped4KiBPage(typename PagingTraits::SystemState state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
 }
 TEST_FOR_ALL_TRAITS(Mapped4KiBPage)
+
+template <class PagingTraits, uint64_t VaddrHighBits = 0>
+void MappedNonExecutable4KiBPage(typename PagingTraits::SystemState state) {
+  using Paging = arch::Paging<PagingTraits>;
+  using MapSettings = Paging::MapSettings;
+
+  //                                |---9---| |---9---| |---9---| |---9---| |----12----|
+  constexpr uint64_t kPageVaddr =
+      VaddrHighBits | 0b111111111'101010101'010101010'100100100'000000000000ull;
+  constexpr uint64_t kPagePaddr = 0xffff'ffff'1000;
+
+  const MapSettings settings = {
+      .access =
+          {
+              .readable = true,
+              .writable = true,
+              .executable = false,
+              .user_accessible = UserAccessAllowed(state),
+          },
+  };
+
+  PagingHelper<PagingTraits> helper;
+  Table& root = helper.NewTable();
+
+  {
+    auto result = Paging::Map(root.paddr(), helper.MakePaddrToIo(), helper.MakeAllocator(), state,
+                              kPageVaddr, 0x1000, kPagePaddr, settings);
+    ASSERT_TRUE(result.is_ok());
+  }
+  {
+    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kPageVaddr);
+    ASSERT_TRUE(result.is_ok());
+
+    auto [paddr, page, access] = std::move(result).value();
+    EXPECT_EQ(kPagePaddr, paddr);
+    EXPECT_EQ(kPagePaddr, page.paddr);
+    EXPECT_EQ(0x1000u, page.size);
+    EXPECT_TRUE(access.readable);
+    EXPECT_TRUE(access.writable);
+    EXPECT_FALSE(access.executable);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
+  }
+}
+TEST_FOR_ALL_TRAITS(MappedNonExecutable4KiBPage)
 
 template <class PagingTraits, uint64_t VaddrHighBits = 0>
 void Mapped2MiBPage(typename PagingTraits::SystemState state) {
@@ -2505,28 +2733,20 @@ void Mapped2MiBPage(typename PagingTraits::SystemState state) {
       VaddrHighBits | 0b111111111'101010101'010101010'000000000000000000000;
   constexpr uint64_t kPagePaddr = 0xffff'ff20'0000;
 
-  constexpr MapSettings kSettings = {
-      .access =
-          {
-              .readable = true,
-              .writable = true,
-              .executable = true,
-              .user_accessible = true,
-          },
-  };
+  const MapSettings settings = {.access = MaxTerminalAccess(state)};
 
   PagingHelper<PagingTraits> helper;
   Table& root = helper.NewTable();
 
   {
     auto result = Paging::Map(root.paddr(), helper.MakePaddrToIo(), helper.MakeAllocator(), state,
-                              kPageVaddr, 0x20'0000, kPagePaddr, kSettings);
+                              kPageVaddr, 0x20'0000, kPagePaddr, settings);
     ASSERT_TRUE(result.is_ok());
   }
 
   // We can test Map() against the previously-tested Query()
   {
-    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), kPageVaddr);
+    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kPageVaddr);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2539,10 +2759,11 @@ void Mapped2MiBPage(typename PagingTraits::SystemState state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
   {
-    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), kPageVaddr | 0xa'bcde);
+    auto result =
+        Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kPageVaddr | 0xa'bcdeu);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2555,10 +2776,11 @@ void Mapped2MiBPage(typename PagingTraits::SystemState state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
   {
-    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), kPageVaddr | 0x1f'ffff);
+    auto result =
+        Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kPageVaddr | 0x1f'ffffu);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2571,7 +2793,7 @@ void Mapped2MiBPage(typename PagingTraits::SystemState state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
 }
 TEST_FOR_ALL_TRAITS(Mapped2MiBPage)
@@ -2586,28 +2808,20 @@ void Mapped1GiBPage(typename PagingTraits::SystemState state) {
       VaddrHighBits | 0b111111111'101010101'000000000000000000000000000000;
   constexpr uint64_t kPagePaddr = 0xffff'4000'0000;
 
-  constexpr MapSettings kSettings = {
-      .access =
-          {
-              .readable = true,
-              .writable = true,
-              .executable = true,
-              .user_accessible = true,
-          },
-  };
+  const MapSettings settings = {.access = MaxTerminalAccess(state)};
 
   PagingHelper<PagingTraits> helper;
   Table& root = helper.NewTable();
 
   {
     auto result = Paging::Map(root.paddr(), helper.MakePaddrToIo(), helper.MakeAllocator(), state,
-                              kPageVaddr, 0x4000'0000, kPagePaddr, kSettings);
+                              kPageVaddr, 0x4000'0000, kPagePaddr, settings);
     ASSERT_TRUE(result.is_ok());
   }
 
   // We can test Map() against the previously-tested Query()
   {
-    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), kPageVaddr);
+    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kPageVaddr);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2626,10 +2840,11 @@ void Mapped1GiBPage(typename PagingTraits::SystemState state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
   {
-    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), kPageVaddr | 0xabc'def0);
+    auto result =
+        Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kPageVaddr | 0xabc'def0u);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2648,10 +2863,11 @@ void Mapped1GiBPage(typename PagingTraits::SystemState state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
   {
-    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), kPageVaddr | 0x3fff'ffff);
+    auto result =
+        Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kPageVaddr | 0x3fff'ffffu);
     ASSERT_TRUE(result.is_ok());
 
     auto [paddr, page, access] = std::move(result).value();
@@ -2670,7 +2886,7 @@ void Mapped1GiBPage(typename PagingTraits::SystemState state) {
     EXPECT_TRUE(access.readable);
     EXPECT_TRUE(access.writable);
     EXPECT_TRUE(access.executable);
-    EXPECT_TRUE(access.user_accessible);
+    EXPECT_EQ(UserAccessAllowed(state), access.user_accessible);
   }
 }
 TEST_FOR_ALL_TRAITS(Mapped1GiBPage)
@@ -2684,15 +2900,7 @@ void DoubleMapping(typename PagingTraits::SystemState state) {
   using Paging = arch::Paging<PagingTraits>;
   using MapSettings = typename Paging::MapSettings;
 
-  constexpr MapSettings kSettings = {
-      .access =
-          {
-              .readable = true,
-              .writable = true,
-              .executable = true,
-              .user_accessible = true,
-          },
-  };
+  const MapSettings settings = {.access = MaxTerminalAccess(state)};
 
   {
     constexpr uint64_t kPagePaddr = 0xffff'ffff'1000;
@@ -2702,11 +2910,11 @@ void DoubleMapping(typename PagingTraits::SystemState state) {
     Table& root = helper.NewTable();
 
     auto result1 = Paging::Map(root.paddr(), helper.MakePaddrToIo(), helper.MakeAllocator(), state,
-                               kPageVaddr, 0x1000, kPagePaddr, kSettings);
+                               kPageVaddr, 0x1000, kPagePaddr, settings);
     ASSERT_TRUE(result1.is_ok());
 
     auto result2 = Paging::Map(root.paddr(), helper.MakePaddrToIo(), helper.MakeAllocator(), state,
-                               kPageVaddr, 0x1000, kPagePaddr, kSettings);
+                               kPageVaddr, 0x1000, kPagePaddr, settings);
     ASSERT_TRUE(result2.is_error());
     auto error = std::move(result2).error_value();
     EXPECT_EQ(arch::MapError::Type::kAlreadyMapped, error.type);
@@ -2720,11 +2928,11 @@ void DoubleMapping(typename PagingTraits::SystemState state) {
     Table& root = helper.NewTable();
 
     auto result1 = Paging::Map(root.paddr(), helper.MakePaddrToIo(), helper.MakeAllocator(), state,
-                               kPageVaddr, 0x20'0000, kPagePaddr, kSettings);
+                               kPageVaddr, 0x20'0000, kPagePaddr, settings);
     ASSERT_TRUE(result1.is_ok());
 
     auto result2 = Paging::Map(root.paddr(), helper.MakePaddrToIo(), helper.MakeAllocator(), state,
-                               kPageVaddr, 0x20'0000, kPagePaddr, kSettings);
+                               kPageVaddr, 0x20'0000, kPagePaddr, settings);
     ASSERT_TRUE(result2.is_error());
     auto error = std::move(result2).error_value();
     EXPECT_EQ(arch::MapError::Type::kAlreadyMapped, error.type);
@@ -2738,11 +2946,11 @@ void DoubleMapping(typename PagingTraits::SystemState state) {
     Table& root = helper.NewTable();
 
     auto result1 = Paging::Map(root.paddr(), helper.MakePaddrToIo(), helper.MakeAllocator(), state,
-                               kPageVaddr, 0x4000'0000, kPagePaddr, kSettings);
+                               kPageVaddr, 0x4000'0000, kPagePaddr, settings);
     ASSERT_TRUE(result1.is_ok());
 
     auto result2 = Paging::Map(root.paddr(), helper.MakePaddrToIo(), helper.MakeAllocator(), state,
-                               kPageVaddr, 0x4000'0000, kPagePaddr, kSettings);
+                               kPageVaddr, 0x4000'0000, kPagePaddr, settings);
     ASSERT_TRUE(result2.is_error());
     auto error = std::move(result2).error_value();
     EXPECT_EQ(arch::MapError::Type::kAlreadyMapped, error.type);
@@ -2759,15 +2967,7 @@ void MapAllocationFailure(typename PagingTraits::SystemState state) {
   constexpr uint64_t kVaddr = 0xffff'ffff'1000;
   constexpr uint64_t kPaddr = 0x0000'0000'1000;
 
-  constexpr MapSettings kSettings = {
-      .access =
-          {
-              .readable = true,
-              .writable = true,
-              .executable = true,
-              .user_accessible = true,
-          },
-  };
+  const MapSettings settings = {.access = MaxTerminalAccess(state)};
 
   // If we fail on the i'th allocation for i=0,1,2, then the whole map attempt
   // should fail (as we were unable to allocate any of the three levels of
@@ -2784,7 +2984,7 @@ void MapAllocationFailure(typename PagingTraits::SystemState state) {
       return {};
     };
     auto result = Paging::Map(root.paddr(), helper.MakePaddrToIo(), allocator, state, kVaddr,
-                              0x1000, kPaddr, kSettings);
+                              0x1000, kPaddr, settings);
     ASSERT_TRUE(result.is_error());
     auto error = std::move(result).error_value();
     EXPECT_EQ(arch::MapError::Type::kAllocationFailure, error.type);
@@ -2814,27 +3014,19 @@ void MappedRegionWithMultipleMappings(typename PagingTraits::SystemState state) 
   constexpr uint64_t kVaddr = VaddrHighBits | kPaddr;
   constexpr uint64_t kSize = 2 * k1GiB + 3 * k2MiB + 9 * k4KiB;
 
-  constexpr MapSettings kSettings = {
-      .access =
-          {
-              .readable = true,
-              .writable = true,
-              .executable = true,
-              .user_accessible = true,
-          },
-  };
+  const MapSettings settings = {.access = MaxTerminalAccess(state)};
 
   PagingHelper<PagingTraits> helper;
   Table& root = helper.NewTable();
 
   {
     auto result = Paging::Map(root.paddr(), helper.MakePaddrToIo(), helper.MakeAllocator(), state,
-                              kVaddr, kSize, kPaddr, kSettings);
+                              kVaddr, kSize, kPaddr, settings);
     ASSERT_TRUE(result.is_ok());
   }
 
   {
-    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), kVaddr);
+    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kVaddr);
     ASSERT_TRUE(result.is_ok());
 
     auto& page = result->page;
@@ -2843,7 +3035,7 @@ void MappedRegionWithMultipleMappings(typename PagingTraits::SystemState state) 
   }
   {
     constexpr uint64_t kOffset = 0x1000u;
-    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), kVaddr + kOffset);
+    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kVaddr + kOffset);
     ASSERT_TRUE(result.is_ok());
 
     auto& page = result->page;
@@ -2853,7 +3045,7 @@ void MappedRegionWithMultipleMappings(typename PagingTraits::SystemState state) 
   if (OneGibPagesAllowed(state)) {
     for (size_t j = 0; j < 2; ++j) {
       uint64_t offset = 0x1000u + 0x20'0000u + j * 0x4000'0000u;
-      auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), kVaddr + offset);
+      auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kVaddr + offset);
       ASSERT_TRUE(result.is_ok());
 
       auto& page = result->page;
@@ -2864,7 +3056,7 @@ void MappedRegionWithMultipleMappings(typename PagingTraits::SystemState state) 
     for (size_t j = 0; j < 1024; ++j) {
       uint64_t offset = 0x1000u + 0x20'0000u + j * 0x20'0000u;
 
-      auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), kVaddr + offset);
+      auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kVaddr + offset);
       ASSERT_TRUE(result.is_ok());
 
       auto& page = result->page;
@@ -2875,7 +3067,7 @@ void MappedRegionWithMultipleMappings(typename PagingTraits::SystemState state) 
   for (size_t j = 0; j < 2; ++j) {
     uint64_t offset = 0x1000u + 0x20'0000u + 2 * 0x4000'0000u + j * 0x20'0000u;
 
-    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), kVaddr + offset);
+    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kVaddr + offset);
     ASSERT_TRUE(result.is_ok());
 
     auto& page = result->page;
@@ -2885,7 +3077,7 @@ void MappedRegionWithMultipleMappings(typename PagingTraits::SystemState state) 
   for (size_t j = 0; j < 8; ++j) {
     uint64_t offset = 0x1000u + 0x20'0000u + 2 * 0x4000'0000u + 2 * 0x20'0000u + j * 0x1000u;
 
-    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), kVaddr + offset);
+    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kVaddr + offset);
     ASSERT_TRUE(result.is_ok());
 
     auto& page = result->page;
@@ -2912,20 +3104,20 @@ void MappedRegionWithDifferentlyAlignedPhysicalRange(typename PagingTraits::Syst
   constexpr uint64_t kVaddr = VaddrHighBits | k2MiB;
   constexpr uint64_t kSize = k1GiB;
 
-  constexpr MapSettings kSettings = {.access = kRWXU};
+  const MapSettings settings = {.access = MaxTerminalAccess(state)};
 
   PagingHelper<PagingTraits> helper;
   Table& root = helper.NewTable();
 
   {
     auto result = Paging::Map(root.paddr(), helper.MakePaddrToIo(), helper.MakeAllocator(), state,
-                              kVaddr, kSize, kPaddr, kSettings);
+                              kVaddr, kSize, kPaddr, settings);
     ASSERT_TRUE(result.is_ok());
   }
 
   for (size_t i = 0; i < 0x40000; ++i) {
     uint64_t offset = i * k4KiB;
-    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), kVaddr + offset);
+    auto result = Paging::Query(root.paddr(), helper.MakePaddrToIo(), state, kVaddr + offset);
     ASSERT_TRUE(result.is_ok());
 
     auto& page = result->page;

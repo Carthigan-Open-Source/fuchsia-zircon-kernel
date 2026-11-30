@@ -218,14 +218,14 @@ class RiscvPagingTraitsBase::TableEntry
 
   constexpr bool readable() const { return terminal() ? r() : true; }
   constexpr bool writable() const { return terminal() ? w() : true; }
-  constexpr bool executable() const { return terminal() ? x() : true; }
-  constexpr bool user_accessible() const { return terminal() ? u() : true; }
+  constexpr bool executable(const SystemState& state) const { return terminal() ? x() : true; }
+  constexpr bool user_accessible(const SystemState& state) const { return terminal() ? u() : true; }
 
   constexpr RiscvMemoryType Memory(const SystemState& state) const { return pbmt(); }
 
   constexpr bool accessed() const { return terminal() ? a() : false; }
 
-  constexpr bool global() const { return terminal() ? g() : false; }
+  constexpr bool global(const SystemState& state) const { return terminal() ? g() : false; }
 
   constexpr SelfType& Set(const SystemState& state, const PagingSettings& settings) {
     set_v(settings.present);

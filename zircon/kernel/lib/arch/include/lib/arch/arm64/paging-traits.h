@@ -7,6 +7,7 @@
 #ifndef ZIRCON_KERNEL_LIB_ARCH_INCLUDE_LIB_ARCH_ARM64_PAGING_TRAITS_H_
 #define ZIRCON_KERNEL_LIB_ARCH_INCLUDE_LIB_ARCH_ARM64_PAGING_TRAITS_H_
 
+#include <inttypes.h>
 #include <lib/arch/arm64/system.h>
 #include <lib/arch/paging.h>
 #include <zircon/assert.h>
@@ -140,22 +141,51 @@ class ArmAddressTranslationDescriptor;
 // Specifies the upper or lower virtual address range (i.e., the
 // 1- or 0- extended ranges, respectively), which are configured separately.
 enum class ArmVirtualAddressRange {
-  // Configured by TCR_EL1.T0SZ.
+  // Configured by TCR_ELx.T0SZ (the only range in single-EL regimes).
   kLower,
 
-  // Configured by TCR_EL1.T1SZ.
+  // Configured by TCR_EL1.T1SZ (or TCR_EL2.T1SZ when HCR_EL2.E2H == 1); dual-EL
+  // regimes only.
   kUpper,
 };
 
+// Classifies a stage 1 translation regime by whether it applies to two
+// Exception levels (EL0 and a higher EL) or a single Exception level.
+//
+// [arm/v8]: D5.1  About the VMSAv8-64 address translation system
+enum class ArmTranslationRegime : uint8_t {
+  // Applies to EL0 and a higher Exception level (EL1&0, or EL2&0 when
+  // HCR_EL2.E2H == 1).
+  kDualEl,
+
+  // Applies to a single Exception level (EL2 when HCR_EL2.E2H == 0, or EL3).
+  kSingleEl,
+};
+
 struct ArmSystemPagingState {
+  // Constructs paging state for the active stage 1 translation regime,
+  // determining `regime` from CurrentEL and (at EL2) HCR_EL2.E2H.
   template <class CurrentEl, class HcrEl2 = ArmHcrEl2>
   static ArmSystemPagingState Create(ArmMemoryAttrIndirectionRegister mair,
                                      ArmShareabilityAttribute sh) {
     const uint64_t el = CurrentEl::Read().el();
+    const ArmTranslationRegime regime = [el] {
+      switch (el) {
+        case 1:
+          return ArmTranslationRegime::kDualEl;
+        case 2:
+          return HcrEl2::Read().e2h() ? ArmTranslationRegime::kDualEl
+                                      : ArmTranslationRegime::kSingleEl;
+        case 3:
+          return ArmTranslationRegime::kSingleEl;
+        default:
+          ZX_PANIC("unsupported exception level: %" PRIu64, el);
+      }
+    }();
     return {
         .mair = mair,
         .shareability = sh,
-        .el1 = el == 1 || (el == 2 && HcrEl2::Read().e2h()),
+        .regime = regime,
     };
   }
 
@@ -163,10 +193,7 @@ struct ArmSystemPagingState {
   ArmMemoryAttrIndirectionRegister mair =
       ArmMemoryAttrIndirectionRegister::Get().FromValue(0).SetAttribute(0, {});
   ArmShareabilityAttribute shareability = ArmShareabilityAttribute::kNone;
-
-  // TODO(https://fxbug.dev/42081692): This is included only to account for the
-  // associated bug.
-  bool el1 = true;
+  ArmTranslationRegime regime = ArmTranslationRegime::kDualEl;
 };
 
 using ArmPagingSettings = internal::PagingSettings<ArmMairAttribute>;
@@ -280,16 +307,32 @@ template <ArmAddressTranslationLevel Level,             //
           ArmMaximumVirtualAddressWidth MaxVaddrWidth>  //
 class ArmAddressTranslationBlockDescriptor;
 
-// [arm/v8]: Table D5-29 Data access permissions for stage 1 translations
+// [arm/v8]: Table D5-28  Data access permissions for stage 1 translations
+// [arm/v8]: Table D5-29  Data access permissions for stage 1 translations
 //
-// Access permission for page table entries.
+// Data access permissions for terminal entries. Single-EL regimes have no EL0;
+// the kSupervisor* encodings are reserved in single-EL regimes, where
+// kReadWrite and kReadOnly encode supervisor read/write and read-only.
 enum class ArmAddressTranslationAccessPermissions : uint8_t {
-  kSupervisorReadWrite = 0b00,  // EL1+ can read/write, EL0 no access.
-  kReadWrite = 0b01,            // All levels can read/write.
-  kSupervisorReadOnly = 0b10,   // EL1+ can read, EL0 no access.
-  kReadOnly = 0b11,             // All levels can read.
+  // Dual-EL regimes: supervisor read/write, EL0 no access.
+  // Single-EL regimes: reserved.
+  kSupervisorReadWrite = 0b00,
+  // Dual-EL regimes: supervisor and EL0 read/write.
+  // Single-EL regimes: read/write.
+  kReadWrite = 0b01,
+  // Dual-EL regimes: supervisor read-only, EL0 no access.
+  // Single-EL regimes: reserved.
+  kSupervisorReadOnly = 0b10,
+  // Dual-EL regimes: supervisor and EL0 read-only.
+  // Single-EL regimes: read-only.
+  kReadOnly = 0b11,
 };
 
+// [arm/v8]: D5.4.5  Hierarchical control of data access permissions
+//
+// Hierarchical data access restrictions for table entries. Single-EL regimes
+// have no EL0, so only kNoEffect and kNoWriteAccess are valid; the *El0Access
+// encodings are reserved.
 enum class ArmAddressTranslationTableAccessPermissions : uint8_t {
   kNoEffect = 0b00,
   kNoEl0Access = 0b01,
@@ -433,38 +476,82 @@ class ArmAddressTranslationDescriptor
            ap_table == ArmTableAccessPermissions::kNoEl0Access;
   }
 
-  constexpr bool executable() const {
+  // Returns whether the entry permits supervisor execution under `state.regime`.
+  //
+  // [arm/v8]: Table D5-33  Stage 1 access permissions for instruction execution
+  // for a translation regime that applies to a single Exception level
+  // [arm/v8]: Table D5-34  Stage 1 access permissions for instruction execution
+  // for a translation regime that applies to EL0 and a higher Exception level
+  constexpr bool executable(const ArmSystemPagingState& state) const {
     if (terminal()) {
-      if (IsBlock()) {
-        return !AsBlock().pxn();
-      }
-      return !AsPage().pxn();
+      auto get_xn = [regime = state.regime](const auto& desc) {
+        switch (regime) {
+          case ArmTranslationRegime::kDualEl:
+            // PXN governs supervisor execution; UXN governs EL0.
+            return desc.pxn();
+          case ArmTranslationRegime::kSingleEl:
+            // UXN is XN; PXN is RES0.
+            return desc.uxn();
+        }
+        __UNREACHABLE;
+      };
+      return !(IsBlock() ? get_xn(AsBlock()) : get_xn(AsPage()));
     }
-    return !AsTable().pxn_table();
+    switch (state.regime) {
+      case ArmTranslationRegime::kDualEl:
+        // PXNTable governs supervisor execution; UXNTable governs EL0.
+        return !AsTable().pxn_table();
+      case ArmTranslationRegime::kSingleEl:
+        // UXNTable is XNTable; PXNTable is RES0.
+        return !AsTable().uxn_table();
+    }
+    __UNREACHABLE;
   }
 
-  constexpr bool user_accessible() const {
-    if (terminal()) {
-      ArmAccessPermissions ap = [&]() {
-        if (IsPage()) {
-          return AsPage().ap();
+  // Returns whether the entry permits EL0 access under `state.regime`.
+  //
+  // [arm/v8]: Table D5-28  Data access permissions for stage 1 translations
+  // [arm/v8]: Table D5-29  Data access permissions for stage 1 translations
+  // [arm/v8]: D5.4.5  Hierarchical control of data access permissions
+  constexpr bool user_accessible(const ArmSystemPagingState& state) const {
+    switch (state.regime) {
+      case ArmTranslationRegime::kDualEl: {
+        if (terminal()) {
+          ArmAccessPermissions ap = IsPage() ? AsPage().ap() : AsBlock().ap();
+          return ap == ArmAccessPermissions::kReadWrite || ap == ArmAccessPermissions::kReadOnly;
         }
-        return AsBlock().ap();
-      }();
-      return ap == ArmAccessPermissions::kReadWrite || ap == ArmAccessPermissions::kReadOnly;
+        ArmTableAccessPermissions ap_table = AsTable().ap_table();
+        return ap_table == ArmTableAccessPermissions::kNoEffect ||
+               ap_table == ArmTableAccessPermissions::kNoWriteAccess;
+      }
+      case ArmTranslationRegime::kSingleEl:
+        // Single-EL regimes have no EL0.
+        return false;
     }
-
-    ArmTableAccessPermissions ap_table = AsTable().ap_table();
-    return ap_table == ArmTableAccessPermissions::kNoEffect ||
-           ap_table == ArmTableAccessPermissions::kNoWriteAccess;
+    __UNREACHABLE;
   }
 
   constexpr bool accessed() const {
     return IsPage() ? AsPage().af() : IsBlock() ? AsBlock().af() : false;
   }
 
-  constexpr bool global() const {
-    return IsPage() ? !AsPage().ng() : IsBlock() ? !AsBlock().ng() : false;
+  // Returns whether a terminal entry is global under `state.regime`.
+  //
+  // [arm/v8]: D5.3.3  Memory attribute fields in the VMSAv8-64 Translation
+  // Table format descriptors
+  constexpr bool global(const ArmSystemPagingState& state) const {
+    if (!terminal()) {
+      return false;
+    }
+    switch (state.regime) {
+      case ArmTranslationRegime::kDualEl:
+        return !(IsPage() ? AsPage().ng() : AsBlock().ng());
+      case ArmTranslationRegime::kSingleEl:
+        // Single-EL regimes have no ASIDs; nG is RES0 and all translations are
+        // global.
+        return true;
+    }
+    __UNREACHABLE;
   }
 
   constexpr ArmMairAttribute Memory(const ArmSystemPagingState& state) const {
@@ -496,7 +583,19 @@ class ArmAddressTranslationDescriptor
       }
 
       auto set_terminal = [&](auto& desc) {
-        desc.set_af(true).set_ng(!settings.global).set_sh(state.shareability);
+        // [arm/v8]: D5.3.3  Memory attribute fields in the VMSAv8-64
+        // Translation Table format descriptors
+        // In single-EL regimes, nG is RES0 (there are no ASIDs).
+        const bool ng = [&] {
+          switch (state.regime) {
+            case ArmTranslationRegime::kDualEl:
+              return !settings.global;
+            case ArmTranslationRegime::kSingleEl:
+              return false;
+          }
+          __UNREACHABLE;
+        }();
+        desc.set_af(true).set_ng(ng).set_sh(state.shareability);
         std::optional<unsigned int> index = state.mair.GetIndex(settings.memory);
         ZX_DEBUG_ASSERT_MSG(index,
                             "memory attribute %#" PRIx8 " not configured in MAIR (%#" PRIx64 ")",
@@ -547,25 +646,45 @@ class ArmAddressTranslationDescriptor
   constexpr SelfType& Set(const ArmSystemPagingState& state, const AccessPermissions& access) {
     if (terminal()) {
       ZX_DEBUG_ASSERT(access.readable);
-
+      // [arm/v8]: Table D5-28  Data access permissions for stage 1 translations
+      // [arm/v8]: Table D5-29  Data access permissions for stage 1 translations
       ArmAccessPermissions ap = [&]() {
-        if (access.writable) {
-          if (access.user_accessible) {
-            return ArmAccessPermissions::kReadWrite;
-          }
-          return ArmAccessPermissions::kSupervisorReadWrite;
+        switch (state.regime) {
+          case ArmTranslationRegime::kDualEl:
+            if (access.writable) {
+              return access.user_accessible ? ArmAccessPermissions::kReadWrite
+                                            : ArmAccessPermissions::kSupervisorReadWrite;
+            }
+            return access.user_accessible ? ArmAccessPermissions::kReadOnly
+                                          : ArmAccessPermissions::kSupervisorReadOnly;
+          case ArmTranslationRegime::kSingleEl:
+            // Single-EL regimes have no EL0; kSupervisor* encodings are
+            // reserved, so kReadWrite and kReadOnly are used instead.
+            ZX_DEBUG_ASSERT(!access.user_accessible);
+            return access.writable ? ArmAccessPermissions::kReadWrite
+                                   : ArmAccessPermissions::kReadOnly;
         }
-        if (access.user_accessible) {
-          return ArmAccessPermissions::kReadOnly;
-        }
-        return ArmAccessPermissions::kSupervisorReadOnly;
+        __UNREACHABLE;
       }();
 
       auto set_xn = [&](auto& desc) {
-        // We do not need to support user-executable pages at this time.
-        //
-        // TODO(https://fxbug.dev/42081692): set UXN to false always.
-        desc.set_uxn(state.el1).set_pxn(!access.executable);
+        // [arm/v8]: Table D5-33  Stage 1 access permissions for instruction
+        // execution for a translation regime that applies to a single
+        // Exception level
+        // [arm/v8]: Table D5-34  Stage 1 access permissions for instruction
+        // execution for a translation regime that applies to EL0 and a higher
+        // Exception level
+        switch (state.regime) {
+          case ArmTranslationRegime::kDualEl:
+            // Set UXN to disallow EL0 execution; user-executable pages are not
+            // supported.
+            desc.set_uxn(true).set_pxn(!access.executable);
+            break;
+          case ArmTranslationRegime::kSingleEl:
+            // In single-EL regimes, UXN is XN and PXN is RES0.
+            desc.set_uxn(!access.executable).set_pxn(false);
+            break;
+        }
       };
 
       if (IsPage()) {
@@ -574,26 +693,42 @@ class ArmAddressTranslationDescriptor
         set_xn(AsBlock().set_ap(ap));
       }
     } else {
+      // [arm/v8]: D5.4.5  Hierarchical control of data access permissions
       ArmTableAccessPermissions ap_table = [&]() {
-        if (access.writable) {
-          if (access.user_accessible) {
-            return ArmTableAccessPermissions::kNoEffect;
-          }
-          return ArmTableAccessPermissions::kNoEl0Access;
+        switch (state.regime) {
+          case ArmTranslationRegime::kDualEl:
+            if (access.writable) {
+              return access.user_accessible ? ArmTableAccessPermissions::kNoEffect
+                                            : ArmTableAccessPermissions::kNoEl0Access;
+            }
+            return access.user_accessible ? ArmTableAccessPermissions::kNoWriteAccess
+                                          : ArmTableAccessPermissions::kNoWriteOrEl0Access;
+          case ArmTranslationRegime::kSingleEl:
+            // Single-EL regimes have no EL0; *El0Access encodings are reserved.
+            return access.writable ? ArmTableAccessPermissions::kNoEffect
+                                   : ArmTableAccessPermissions::kNoWriteAccess;
         }
-        if (access.user_accessible) {
-          return ArmTableAccessPermissions::kNoWriteAccess;
-        }
-        return ArmTableAccessPermissions::kNoWriteOrEl0Access;
+        __UNREACHABLE;
       }();
 
-      AsTable()
-          .set_ap_table(ap_table)
-          // We do not need to support user-executable pages at this time.
-          //
-          // TODO(https://fxbug.dev/42081692): set UXN_TABLE to false always.
-          .set_uxn_table(state.el1)
-          .set_pxn_table(!access.executable);
+      auto& table = AsTable().set_ap_table(ap_table);
+      // [arm/v8]: Table D5-33  Stage 1 access permissions for instruction
+      // execution for a translation regime that applies to a single Exception
+      // level
+      // [arm/v8]: Table D5-34  Stage 1 access permissions for instruction
+      // execution for a translation regime that applies to EL0 and a higher
+      // Exception level
+      switch (state.regime) {
+        case ArmTranslationRegime::kDualEl:
+          // Set UXNTable to disallow EL0 execution; user-executable pages are
+          // not supported.
+          table.set_uxn_table(true).set_pxn_table(!access.executable);
+          break;
+        case ArmTranslationRegime::kSingleEl:
+          // In single-EL regimes, UXNTable is XNTable and PXNTable is RES0.
+          table.set_uxn_table(!access.executable).set_pxn_table(false);
+          break;
+      }
     }
 
     return *this;
@@ -630,8 +765,10 @@ class ArmAddressTranslationTableDescriptor
   DEF_BIT(63, ns_table);  // Non-Secure, for Tables
   DEF_ENUM_FIELD(ArmAddressTranslationTableAccessPermissions, 62, 61,
                  ap_table);  // Access Permissions, for Tables
-  DEF_BIT(60, uxn_table);    // Unprivileged eXecute Never, for Tables
-  DEF_BIT(59, pxn_table);    // Privileged eXecute Never, for Tables
+  // Unprivileged eXecute Never (or XNTable in single-EL regimes), for Tables
+  DEF_BIT(60, uxn_table);
+  // Privileged eXecute Never (or RES0 in single-EL regimes), for Tables
+  DEF_BIT(59, pxn_table);
 
   // Bits [49:12] conditionally represent the table address field; it is
   // handled manually below.
@@ -694,8 +831,8 @@ class ArmAddressTranslationPageDescriptor
   DEF_FIELD(62, 59, pbha);  // Page-Based Hardware Attributes
   // Bits [58:55] are reserved.
 
-  DEF_BIT(54, uxn);  // Unprivileged eXecute Never
-  DEF_BIT(53, pxn);  // Privileged eXecute Never
+  DEF_BIT(54, uxn);  // Unprivileged eXecute Never (or XN in single-EL regimes)
+  DEF_BIT(53, pxn);  // Privileged eXecute Never (or RES0 in single-EL regimes)
 
   DEF_BIT(52, contiguous);
   DEF_BIT(51, dbm);  // Dirty Bit Modifier
@@ -705,7 +842,7 @@ class ArmAddressTranslationPageDescriptor
   // Bits [49:12] conditionally represent the output address field, which is
   // handled manually below.
 
-  DEF_BIT(11, ng);  // Not Global
+  DEF_BIT(11, ng);  // Not Global (RES0 in single-EL regimes)
   DEF_BIT(10, af);  // Access Flag
 
   DEF_COND_ENUM_FIELD(ArmShareabilityAttribute, 9, 8, sh, kWidth48);  // SHareability
@@ -800,8 +937,8 @@ class ArmAddressTranslationBlockDescriptor
   DEF_FIELD(62, 59, pbha);  // Page-Based Hardware Attributes
   // Bits [58:55] are reserved.
 
-  DEF_BIT(54, uxn);  // Unprivileged eXecute Never
-  DEF_BIT(53, pxn);  // Privileged eXecute Never
+  DEF_BIT(54, uxn);  // Unprivileged eXecute Never (or XN in single-EL regimes)
+  DEF_BIT(53, pxn);  // Privileged eXecute Never (or RES0 in single-EL regimes)
 
   DEF_BIT(52, contiguous);
   DEF_BIT(51, dbm);  // Dirty Bit Modifier
@@ -813,7 +950,7 @@ class ArmAddressTranslationBlockDescriptor
 
   DEF_BIT(16, nt);  // Block translation entry
 
-  DEF_BIT(11, ng);  // Not Global
+  DEF_BIT(11, ng);  // Not Global (RES0 in single-EL regimes)
   DEF_BIT(10, af);  // Access Flag
 
   DEF_COND_ENUM_FIELD(ArmShareabilityAttribute, 9, 8, sh, kWidth48);  // SHareability

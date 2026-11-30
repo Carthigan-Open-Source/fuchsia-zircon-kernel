@@ -249,14 +249,14 @@ class X86PagingTraitsBase::TableEntry
 
   constexpr bool readable() const { return true; }
   constexpr bool writable() const { return r_w(); }
-  constexpr bool executable() const { return !xd(); }
-  constexpr bool user_accessible() const { return u_s(); }
+  constexpr bool executable(const SystemState& state) const { return !xd(); }
+  constexpr bool user_accessible(const SystemState& state) const { return u_s(); }
 
   constexpr MemoryType Memory(const SystemState& state) const { return {}; }
 
   constexpr bool accessed() const { return a(); }
 
-  constexpr bool global() const { return terminal() ? g() : false; }
+  constexpr bool global(const SystemState& state) const { return terminal() ? g() : false; }
 
   constexpr SelfType& Set(const SystemState& state, const PagingSettings& settings) {
     set_p(settings.present);
