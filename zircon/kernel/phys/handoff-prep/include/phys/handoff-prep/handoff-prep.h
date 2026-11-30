@@ -400,9 +400,10 @@ class HandoffPrep {
   // Defined in //zircon/kernel/arch/$cpu/phys/arch-handoff-prep-zbi.cc.
   void ArchSummarizeMiscZbiItem(const zbi_header_t& header, ktl::span<const ktl::byte> payload);
 
-  // Fills in handoff()->boot_options and returns the mutable reference to
-  // update its fields later so that `.serial` can be transferred last.
-  BootOptions& SetBootOptions(const BootOptions& boot_options);
+  // Fills in the kernel's BootConstants::boot_options with a copy of the given
+  // options and returns a mutable reference to that copy so that it can be
+  // further fixed up for the kernel.
+  BootOptions& HandoffBootOptions(const BootOptions& boot_options);
 
   // Fetch things to be handed off from other files in the kernel package.
   void UsePackageFiles(KernelStorage::Bootfs kernel_package);
@@ -411,8 +412,9 @@ class HandoffPrep {
   // Summarizes the provided data ZBI's miscellaneous simple items for the
   // kernel, filling in corresponding handoff()->item fields.  Certain fields,
   // may be cleaned after consumption for security considerations, such as
-  // 'ZBI_TYPE_SECURE_ENTROPY'.
-  void SummarizeMiscZbiItems(ktl::span<ktl::byte> zbi);
+  // 'ZBI_TYPE_SECURE_ENTROPY'.  Likewise, entropy consumed from the handed-off
+  // boot options is redacted there.
+  void SummarizeMiscZbiItems(ktl::span<ktl::byte> zbi, BootOptions& handoff_options);
 
   // Add physboot's own instrumentation data to the handoff.  After this, the
   // live instrumented physboot code is updating the handoff data directly up

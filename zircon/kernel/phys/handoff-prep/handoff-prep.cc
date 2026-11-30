@@ -22,7 +22,6 @@
 #include <ktl/utility.h>
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
-#include <phys/boot-options.h>
 #include <phys/elf/image.h>
 #include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/boot-constants.h>
@@ -418,7 +417,7 @@ void HandoffPrep::FinishVm() {
   memalloc::PrintRanges(handoff_ranges, ProgramName());
 }
 
-BootOptions& HandoffPrep::SetBootOptions(const BootOptions& boot_options) {
+BootOptions& HandoffPrep::HandoffBootOptions(const BootOptions& boot_options) {
   fbl::AllocChecker ac;
   BootOptions* handoff_options = New(boot_constants_->boot_options, ac, boot_options);
   ZX_ASSERT_MSG(ac.check(), "cannot allocate handoff BootOptions!");
@@ -539,17 +538,14 @@ PhysElfImage HandoffPrep::MakePhysElfImage(KernelStorage::Bootfs::iterator file,
 [[noreturn]] void HandoffPrep::DoHandoff(UartDriver& uart, ktl::span<ktl::byte> zbi,
                                          const KernelStorage::Bootfs& kernel_package,
                                          const ArchPatchInfo& patch_info, PhysBootTimes& times) {
-  // Hand off the boot options first, which don't really change.  But keep a
-  // mutable reference to update boot_options.serial later to include live
-  // driver state and not just configuration like other BootOptions members do.
-  BootOptions& handoff_options = SetBootOptions(*BootOptions::Get());
-
-  // Use the updated copy from now on.
-  InstallBootOptions(&handoff_options);
+  // Hand off a copy of the boot options first.  The copy is prepared for the
+  // kernel alone: fix-ups made to it need not be reflected in the instance
+  // that BootOptions::Get() continues to return here.
+  BootOptions& handoff_options = HandoffBootOptions(*BootOptions::Get());
 
   UsePackageFiles(kernel_package);
 
-  SummarizeMiscZbiItems(zbi);
+  SummarizeMiscZbiItems(zbi, handoff_options);
   times.SampleNow(PhysBootTimes::kZbiDone);
 
   SetInstrumentation();
