@@ -24,7 +24,12 @@ use zr::static_assert;
 use zx_status::Status;
 use zx_types::zx_vaddr_t;
 
-use crate::arch_rs::x86::pv::{KVM_SYSTEM_TIME_STABLE, pv_clock_boot_time, pv_clock_system_time};
+use crate::arch_rs::x86::feature::{
+    X86_FEATURE_INVAR_TSC, x86_feature_test, x86_hypervisor_has_pv_clock,
+};
+use crate::arch_rs::x86::pv::{
+    KVM_SYSTEM_TIME_STABLE, pv_clock_boot_time, pv_clock_is_stable, pv_clock_system_time,
+};
 use crate::hypervisor::aspace::{GuestPhysicalAspace, GuestPtr};
 use crate::platform_rs::timer::{current_boot_time, current_mono_time, ticks_per_second, zx_sec};
 
@@ -33,7 +38,7 @@ use crate::platform_rs::timer::{current_boot_time, current_mono_time, ticks_per_
 /// System time is time since boot time, and boot time is some fixed point in the
 /// past.
 #[derive(Default)]
-pub struct PvClockState {
+pub(in super::super) struct PvClockState {
     is_stable: bool,
     version: u32,
     /// Safety invariant: `system_time` is either `None` or points to a `pv_clock_system_time`
@@ -43,9 +48,15 @@ pub struct PvClockState {
 }
 
 impl PvClockState {
-    /// Sets whether the clock is stable, which is reported to the guest.
-    pub fn set_is_stable(&mut self, is_stable: bool) {
-        self.is_stable = is_stable;
+    /// Creates a `PvClockState` with clock stability initialized from host hypervisor/TSC
+    /// capabilities.
+    pub(in super::super) fn new() -> Self {
+        let is_stable = if x86_hypervisor_has_pv_clock() {
+            pv_clock_is_stable()
+        } else {
+            x86_feature_test(X86_FEATURE_INVAR_TSC)
+        };
+        Self { is_stable, ..Self::default() }
     }
 }
 
@@ -114,7 +125,7 @@ fn calculate_scale_factor(tsc_freq: u64) -> (u32, i8) {
 }
 
 /// Updates guest boot time.
-pub fn pv_clock_update_boot_time(
+pub(super) fn pv_clock_update_boot_time(
     gpa: &GuestPhysicalAspace,
     guest_paddr: zx_vaddr_t,
 ) -> Result<(), Status> {
@@ -135,7 +146,7 @@ pub fn pv_clock_update_boot_time(
 
 /// Remembers guest physical address for KVM clock system time structure and enables updates
 /// to guest system time.
-pub fn pv_clock_reset_clock(
+pub(super) fn pv_clock_reset_clock(
     pv_clock: &mut PvClockState,
     gpa: &GuestPhysicalAspace,
     guest_paddr: zx_vaddr_t,
@@ -163,7 +174,7 @@ pub fn pv_clock_reset_clock(
 }
 
 /// Updates guest system time. If updates disabled does nothing.
-pub fn pv_clock_update_system_time(pv_clock: &mut PvClockState) {
+pub(in super::super) fn pv_clock_update_system_time(pv_clock: &mut PvClockState) {
     let Some(system_time) = pv_clock.system_time else {
         return;
     };
@@ -233,14 +244,14 @@ unsafe fn store_guest_version(ptr: *mut u32, value: u32) {
 }
 
 /// Disables updates to guest system time.
-pub fn pv_clock_stop_clock(pv_clock: &mut PvClockState) {
+pub(super) fn pv_clock_stop_clock(pv_clock: &mut PvClockState) {
     pv_clock.system_time = None;
     pv_clock.guest_ptr.reset();
 }
 
 /// Populates mapping between TSC and wall time per guest request. `guest_paddr` contains
 /// physical address of `PvClockOffset` structure where the result should be stored.
-pub fn pv_clock_populate_offset(
+pub(super) fn pv_clock_populate_offset(
     gpa: &GuestPhysicalAspace,
     guest_paddr: zx_vaddr_t,
 ) -> Result<(), Status> {

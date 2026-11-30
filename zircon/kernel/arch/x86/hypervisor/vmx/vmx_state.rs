@@ -11,7 +11,7 @@
 use core::mem::offset_of;
 use zr::static_assert;
 
-use crate::kernel::bits::bits_shift;
+use super::super::common::regs::{edx_eax, split_edx_eax};
 
 // LINT.IfChange(vmx_state_offsets)
 const VS_RESUME: usize = 0;
@@ -107,14 +107,13 @@ impl GuestState {
     ///
     /// The top bits of RAX and RDX are ignored (c.f. Volume 2C, WRMSR).
     pub fn edx_eax(&self) -> u64 {
-        (u64::from(self.edx()) << 32) | u64::from(self.eax())
+        edx_eax(self.edx(), self.eax())
     }
 
     /// Sets EDX:EAX to `value`, clearing the top bits of RAX and RDX to match the behavior of
     /// x86_64 instructions such as `rdmsr` (c.f. Volume 2C, RDMSR).
     pub fn set_edx_eax(&mut self, value: u64) {
-        self.rax = bits_shift(value, 31, 0);
-        self.rdx = bits_shift(value, 63, 32);
+        (self.rax, self.rdx) = split_edx_eax(value);
     }
 }
 

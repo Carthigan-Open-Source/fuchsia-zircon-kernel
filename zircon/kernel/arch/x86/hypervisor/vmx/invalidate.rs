@@ -32,10 +32,13 @@ use super::vmx_cpu_state::VMX_MEMORY_TYPE_WRITE_BACK;
 ///   VPIDs) as well.
 #[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InvVpid {
+pub(super) enum InvVpid {
+    #[expect(dead_code, reason = "architectural INVVPID encoding (Intel SDM Vol. 3C, Sec. 30.3)")]
     IndividualAddress = 0,
     SingleContext = 1,
+    #[expect(dead_code, reason = "architectural INVVPID encoding (Intel SDM Vol. 3C, Sec. 30.3)")]
     AllContexts = 2,
+    #[expect(dead_code, reason = "architectural INVVPID encoding (Intel SDM Vol. 3C, Sec. 30.3)")]
     SingleContextRetainGlobals = 3,
 }
 
@@ -45,7 +48,7 @@ pub enum InvVpid {
 ///
 /// Panics if the instruction fails (VMfailInvalid or VMfailValid). Executing outside VMX root
 /// operation faults.
-pub fn invvpid(invalidation: InvVpid, vpid: u16, address: zx_vaddr_t) {
+pub(super) fn invvpid(invalidation: InvVpid, vpid: u16, address: zx_vaddr_t) {
     let err: u8;
     let descriptor: [u64; 2] = [u64::from(vpid), address as u64];
 
@@ -80,7 +83,7 @@ pub fn invvpid(invalidation: InvVpid, vpid: u16, address: zx_vaddr_t) {
 ///   invalidates mappings associated with all EPTPs.
 #[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InvEpt {
+pub(super) enum InvEpt {
     SingleContext = 1,
     Global = 2,
 }
@@ -91,7 +94,7 @@ pub enum InvEpt {
 ///
 /// Panics if the instruction fails (VMfailInvalid or VMfailValid). Executing outside VMX root
 /// operation faults.
-pub fn invept(invalidation: InvEpt, eptp: u64) {
+pub(super) fn invept(invalidation: InvEpt, eptp: u64) {
     let err: u8;
     let descriptor: [u64; 2] = [eptp, 0];
 
@@ -116,7 +119,7 @@ pub fn invept(invalidation: InvEpt, eptp: u64) {
 }
 
 /// Returns an EPT pointer based on an EPT PML4 address.
-pub fn ept_pointer_from_pml4(ept_pml4: zx_paddr_t) -> u64 {
+pub(in super::super::super) fn ept_pointer_from_pml4(ept_pml4: zx_paddr_t) -> u64 {
     // Physical address of the PML4 page, page aligned.
     ept_pml4 as u64
         // Use write-back memory type for paging structures.

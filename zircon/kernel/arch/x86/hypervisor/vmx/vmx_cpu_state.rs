@@ -36,19 +36,19 @@ const X86_MSR_IA32_FEATURE_CONTROL: u32 = 0x003a;
 /// Basic info.
 const X86_MSR_IA32_VMX_BASIC: u32 = 0x0480;
 /// CR0 bits fixed to 1 in VMX (if 1).
-pub const X86_MSR_IA32_VMX_CR0_FIXED0: u32 = 0x0486;
+pub(super) const X86_MSR_IA32_VMX_CR0_FIXED0: u32 = 0x0486;
 /// CR0 bits fixed to 0 in VMX (if 0).
-pub const X86_MSR_IA32_VMX_CR0_FIXED1: u32 = 0x0487;
+pub(super) const X86_MSR_IA32_VMX_CR0_FIXED1: u32 = 0x0487;
 /// CR4 bits fixed to 1 in VMX (if 1).
-pub const X86_MSR_IA32_VMX_CR4_FIXED0: u32 = 0x0488;
+pub(super) const X86_MSR_IA32_VMX_CR4_FIXED0: u32 = 0x0488;
 /// CR4 bits fixed to 0 in VMX (if 0).
-pub const X86_MSR_IA32_VMX_CR4_FIXED1: u32 = 0x0489;
+pub(super) const X86_MSR_IA32_VMX_CR4_FIXED1: u32 = 0x0489;
 /// VPID and EPT Capabilities.
 const X86_MSR_IA32_VMX_EPT_VPID_CAP: u32 = 0x048c;
 
 // X86_MSR_IA32_VMX_BASIC flags
 /// Write back.
-pub const VMX_MEMORY_TYPE_WRITE_BACK: u64 = 0x06;
+pub(super) const VMX_MEMORY_TYPE_WRITE_BACK: u64 = 0x06;
 
 // X86_MSR_IA32_FEATURE_CONTROL flags
 /// Locked.
@@ -58,12 +58,12 @@ const X86_MSR_IA32_FEATURE_CONTROL_VMXON: u64 = 1 << 2;
 
 /// Stores VMX info from the IA32_VMX_BASIC MSR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VmxInfo {
-    pub revision_id: u32,
-    pub region_size: u16,
-    pub write_back: bool,
-    pub io_exit_info: bool,
-    pub vmx_controls: bool,
+pub(super) struct VmxInfo {
+    pub(super) revision_id: u32,
+    pub(super) region_size: u16,
+    pub(super) write_back: bool,
+    pub(super) io_exit_info: bool,
+    pub(super) vmx_controls: bool,
 }
 
 impl VmxInfo {
@@ -72,7 +72,7 @@ impl VmxInfo {
     /// # Safety
     ///
     /// The current CPU must support VMX (`X86_FEATURE_VMX`), so that IA32_VMX_BASIC exists.
-    pub unsafe fn new() -> Self {
+    pub(super) unsafe fn new() -> Self {
         // From Volume 3, Appendix A.1.
         // SAFETY: The caller guarantees that the CPU supports VMX, and so has IA32_VMX_BASIC.
         let basic_info = unsafe { read_msr(X86_MSR_IA32_VMX_BASIC) };
@@ -161,17 +161,17 @@ unsafe fn ept_vpid_cap_exists() -> bool {
 
 /// VMX region to be used with both VMXON and VMCS.
 #[repr(C)]
-pub struct VmxRegion {
-    pub revision_id: u32,
+pub(super) struct VmxRegion {
+    pub(super) revision_id: u32,
 }
 
 /// A page of memory used by VMX, such as a VMXON region, an MSR bitmap or a VMCS.
 #[derive(Default)]
-pub struct VmxPage(Page);
+pub(super) struct VmxPage(Page);
 
 impl VmxPage {
     /// Allocates a page suitable for VMX, and fills it with `fill`.
-    pub fn alloc(&mut self, vmx_info: &VmxInfo, fill: u8) -> Result<(), Status> {
+    pub(super) fn alloc(&mut self, vmx_info: &VmxInfo, fill: u8) -> Result<(), Status> {
         // From Volume 3, Appendix A.1: Bits 44:32 report the number of bytes that
         // software should allocate for the VMXON region and any VMCS region. It is
         // a value greater than 0 and at most 4096 (bit 44 is set if and only if
@@ -482,7 +482,7 @@ unsafe fn vmxoff_task() {
 
 /// Performs CPU invalidations of the EPT TLB state using the given EPT pointer.
 /// This invalidates on all necessary CPUs and will perform IPIs.
-pub fn broadcast_invept(eptp: u64) {
+pub(in super::super::super) fn broadcast_invept(eptp: u64) {
     // If there are no guests then do not perform the invept, since vmx will not be on and we will
     // fault. When vmx is turned back on we will perform a global context invalidation anyway, so
     // this is safe. The reason ept invalidations might occur after vmx has been turned off is that
@@ -512,9 +512,17 @@ pub fn broadcast_invept(eptp: u64) {
 /// `LK_INIT_LEVEL_KERNEL` initialization must have completed (`init_vmx_cpu_state`), and no CPU
 /// may be unplugged while `alloc_vmx_state` runs or, if it returns `Ok(())`, until the matching
 /// call to `free_vmx_state` completes.
+///
+/// Postconditions:
+///
+/// - On `Ok(())`, every CPU supports VMX (`x86_feature_test(X86_FEATURE_VMX)`), VMXON is active on
+///   all online CPUs (remaining active until the matching `free_vmx_state` drops `NUM_GUESTS` to
+///   zero, assuming no CPU unplug per the precondition above), and every CPU has verified
+///   `VmxInfo::vmx_controls`, `VmxInfo::io_exit_info`, and `EptInfo` (4-level EPT, write-back,
+///   `INVEPT`, and `INVVPID`).
 // TODO(https://fxbug.dev/576430432): Coordinate VMX operation with `HotplugLock` / CPU unplug so
 // this can be safe once guest lifetime is managed in Rust.
-pub unsafe fn alloc_vmx_state() -> Result<(), Status> {
+pub(super) unsafe fn alloc_vmx_state() -> Result<(), Status> {
     ksync::lock!(let mut guard = GuestState::get().lock_lock());
     if NUM_GUESTS.load(Ordering::SeqCst) == 0 {
         // Callers check this before creating a guest, but it is required for the MSR reads below.
@@ -568,7 +576,7 @@ pub unsafe fn alloc_vmx_state() -> Result<(), Status> {
 /// prior successful call to `alloc_vmx_state`, only after any VMCSs used under that guest have been
 /// `VMCLEAR`ed and will not be used again without re-initializing, and while no CPUs have been
 /// unplugged since VMX was enabled or are being unplugged concurrently.
-pub unsafe fn free_vmx_state() {
+pub(super) unsafe fn free_vmx_state() {
     ksync::lock!(let mut guard = GuestState::get().lock_lock());
     let prev_guests = NUM_GUESTS.fetch_sub(1, Ordering::SeqCst);
     debug_assert!(prev_guests != 0);
@@ -593,7 +601,7 @@ pub unsafe fn free_vmx_state() {
 ///
 /// The current CPU must support VMX (`X86_FEATURE_VMX`), and `fixed0_msr` and `fixed1_msr` must be
 /// the IA32_VMX_CR0_FIXED0/1 or IA32_VMX_CR4_FIXED0/1 MSRs.
-pub unsafe fn cr_is_invalid(cr_value: u64, fixed0_msr: u32, fixed1_msr: u32) -> bool {
+pub(super) unsafe fn cr_is_invalid(cr_value: u64, fixed0_msr: u32, fixed1_msr: u32) -> bool {
     // SAFETY: The caller guarantees that the CPU supports VMX, and so has these MSRs.
     let fixed0 = unsafe { read_msr(fixed0_msr) };
     // SAFETY: As above.
@@ -603,7 +611,7 @@ pub unsafe fn cr_is_invalid(cr_value: u64, fixed0_msr: u32, fixed1_msr: u32) -> 
 
 /// Returns whether every CPU supports large pages in EPT.
 #[inline]
-pub fn vmx_ept_supports_large_pages() -> bool {
+pub(in super::super::super) fn vmx_ept_supports_large_pages() -> bool {
     EPT_SUPPORTS_LARGE_PAGES.load(Ordering::SeqCst)
 }
 

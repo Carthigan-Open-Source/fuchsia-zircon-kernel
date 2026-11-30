@@ -154,8 +154,8 @@ impl<const N: usize, const WORDS: usize> InterruptTracker<N, WORDS> {
     #[inline]
     pub fn try_pop(&self, vector: u32) -> bool {
         // TODO(https://fxbug.dev/572853263): Combine the `X86_INT_NMI` check and priority `pop`
-        // under one spinlock acquisition in `local_apic_maybe_interrupt`
-        // (`arch/x86/hypervisor/vcpu.rs`).
+        // under one spinlock acquisition in `LocalApicState::pop_next_interrupt`
+        // (`arch/x86/hypervisor/common/local_apic.rs`).
         if (vector as usize) >= N {
             core::hint::cold_path();
             return false;

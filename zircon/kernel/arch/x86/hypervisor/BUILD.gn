@@ -7,7 +7,7 @@
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 source_set("hypervisor") {
-  sources = [ "vmx.S" ]
+  sources = [ "vmx/vmx.S" ]
   deps = [
     ":hypervisor-rs",
     "//zircon/kernel/arch/x86:headers",
@@ -16,15 +16,27 @@ source_set("hypervisor") {
 
 kernel_rust_mod("hypervisor-rs") {
   sources = [
+    "common/cpuid.rs",
+    "common/hypercall.rs",
+    "common/local_apic.rs",
+    "common/mod.rs",
+    "common/msr.rs",
+    "common/pv.rs",
+    "common/regs.rs",
+    "common/trap.rs",
+    "common/vcpu_common.rs",
+    "common/xcr.rs",
     "guest.rs",
-    "invalidate.rs",
     "mod.rs",
-    "pv.rs",
     "vcpu.rs",
-    "vmcs.rs",
-    "vmexit.rs",
-    "vmx_cpu_state.rs",
-    "vmx_state.rs",
+    "vmx/guest.rs",
+    "vmx/invalidate.rs",
+    "vmx/mod.rs",
+    "vmx/vcpu.rs",
+    "vmx/vmcs.rs",
+    "vmx/vmexit.rs",
+    "vmx/vmx_cpu_state.rs",
+    "vmx/vmx_state.rs",
   ]
   deps = [
     "//sdk/rust/zx-status",

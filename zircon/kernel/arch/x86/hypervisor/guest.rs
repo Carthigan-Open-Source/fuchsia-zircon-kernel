@@ -9,98 +9,81 @@
 use core::pin::Pin;
 use fbl::{Recyclable, RefPtr, UniquePtr};
 use id_allocator::IdAllocator;
-use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
+use pin_init::{PinInit, pin_data, pin_init};
 use zr::static_assert;
 use zx_status::Status;
 use zx_types::{ZX_GUEST_TRAP_BELL, ZX_GUEST_TRAP_IO, ZX_GUEST_TRAP_MEM, zx_vaddr_t};
 
-use super::invalidate::ept_pointer_from_pml4;
-use super::vmx_cpu_state::{VmxInfo, VmxPage, alloc_vmx_state, broadcast_invept, free_vmx_state};
+use super::vmx::guest::VmxGuestState;
 use crate::arch_rs::x86::feature::{X86_FEATURE_VMX, x86_feature_test};
-use crate::arch_rs::x86::registers::{
-    X86_MSR_IA32_EFER, X86_MSR_IA32_FMASK, X86_MSR_IA32_FS_BASE, X86_MSR_IA32_GS_BASE,
-    X86_MSR_IA32_KERNEL_GS_BASE, X86_MSR_IA32_LSTAR, X86_MSR_IA32_PAT, X86_MSR_IA32_STAR,
-    X86_MSR_IA32_SYSENTER_CS, X86_MSR_IA32_SYSENTER_EIP, X86_MSR_IA32_SYSENTER_ESP,
-    X86_MSR_IA32_TSC_AUX,
-};
 use crate::hypervisor::aspace::GuestPhysicalAspace;
 use crate::hypervisor::trap_map::TrapMap;
-use crate::kernel::types::PAddr;
 use crate::ksync_kernel::TrackedMutex;
 use crate::object::PortDispatcher;
 use crate::vm::vm_address_region::VmAddressRegion;
 
 /// Maximum VCPUs per guest.
-pub const MAX_GUEST_VCPUS: usize = 64;
+pub(super) const MAX_GUEST_VCPUS: usize = 64;
 
-/// VPIDs of a guest's VCPUs are allocated in the range [`MIN_VPID`, `MAX_VPID`). VPID 0 is
-/// reserved for the host.
+/// VCPU IDs (used as VPIDs on VMX) of a guest's VCPUs are allocated in the range
+/// [`MIN_VPID`, `MAX_VPID`). ID 0 is reserved for the host.
 const MIN_VPID: usize = 1;
 const MAX_VPID: usize = MAX_GUEST_VCPUS + 1;
 const VPID_BITMAP_WORDS: usize = MAX_VPID.div_ceil(usize::BITS as usize);
 
-/// Allocates the VPIDs of a guest's VCPUs.
+/// Allocates the 1-based VCPU IDs / VPIDs of a guest's VCPUs.
 type VpidAllocator = IdAllocator<u16, TrackedMutex, MAX_VPID, MIN_VPID, VPID_BITMAP_WORDS>;
 
 // `VpidAllocator::init` only fails if the largest VPID does not fit in a `u16`.
 static_assert!(MAX_VPID - 1 <= u16::MAX as usize);
 
-/// Clears the bits for `msr` in the MSR bitmaps, so that guest reads and writes of `msr` do not
-/// cause VM exits.
-///
-/// # Safety
-///
-/// `msr_bitmaps` must point to an allocated 4KiB MSR bitmaps page (valid for reads and writes of
-/// 4KiB within a single allocation), with exclusive access for the duration of the call.
-unsafe fn ignore_msr(mut msr_bitmaps: *mut u8, msr: u32) {
-    // From Volume 3, Section 24.6.9.
-    if msr >= 0xc0000000 {
-        msr_bitmaps = msr_bitmaps.wrapping_add(1 << 10);
-    }
-
-    let msr_low = (msr & 0x1fff) as u16;
-    let msr_byte = usize::from(msr_low / 8);
-    let msr_bit = (msr_low % 8) as u8;
-
-    // Ignore reads to the MSR.
-    // SAFETY: The caller guarantees that `msr_bitmaps` is valid for reads and writes of 4KiB with
-    // exclusive access. Its read bitmaps are the first 2KiB and write bitmaps the second 2KiB;
-    // `msr_low` is at most 0x1fff, so `msr_byte` is less than 1KiB, and the largest offset
-    // accessed is 1KiB + 2KiB + 1023 < 4KiB.
-    unsafe { *msr_bitmaps.add(msr_byte) &= !(1u8 << msr_bit) };
-
-    // Ignore writes to the MSR.
-    msr_bitmaps = msr_bitmaps.wrapping_add(2 << 10);
-    // SAFETY: As above.
-    unsafe { *msr_bitmaps.add(msr_byte) &= !(1u8 << msr_bit) };
-}
-
 /// Represents a guest within the hypervisor.
 ///
-/// Dropping a guest frees the VMX state (`free_vmx_state`) before dropping its fields. The fields
-/// are independent of each other, so their drop order does not matter.
-#[pin_data(PinnedDrop)]
+/// `vmx` is declared first so that dropping a guest tears down its VMX state (`free_vmx_state`)
+/// before dropping `gpa`, `traps`, and `vpid_allocator`.
+///
+/// # Safety-usable invariant
+///
+/// Any live `Guest` returned by [`Guest::create`] guarantees:
+///
+/// - Every CPU supports VMX (`x86_feature_test(X86_FEATURE_VMX)`).
+/// - `vmx` holds an active reference on the per-CPU VMX state, keeping VMXON active on all online
+///   CPUs (assuming no CPU hotplug while guests are active; see TODO on `alloc_vmx_state`) with
+///   `VmxInfo::vmx_controls` verified, and owns an allocated 4-KiB MSR bitmaps page, until `Guest`
+///   is dropped.
+/// - `LK_INIT_LEVEL_KERNEL` initialization has completed (pre-existing assumption of
+///   `Guest::create`, which is only invoked from userspace syscalls or kernel unit tests).
+#[pin_data]
 #[derive(Recyclable)]
 pub struct Guest {
+    vmx: VmxGuestState,
     gpa: GuestPhysicalAspace,
     #[pin]
     traps: TrapMap,
     #[pin]
     vpid_allocator: VpidAllocator,
-    msr_bitmaps_page: VmxPage,
 }
 
 impl Guest {
-    fn init(gpa: GuestPhysicalAspace) -> impl PinInit<Self, Status> {
+    fn init(vmx: VmxGuestState, gpa: GuestPhysicalAspace) -> impl PinInit<Self, Status> {
         pin_init!(Self {
+            vmx,
             gpa,
             traps <- TrapMap::new(),
             vpid_allocator <- VpidAllocator::init(),
-            msr_bitmaps_page: VmxPage::default(),
         }? Status)
     }
 
     /// Creates a guest.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Ok(guest)`, `guest` satisfies the [`Guest`] type invariants: every CPU supports
+    /// `X86_FEATURE_VMX`, `VmxGuestState` keeps VMXON active on all online CPUs with
+    /// `VmxInfo::vmx_controls` verified until `guest` is dropped (assuming no CPU hotplug while
+    /// guests are active; see TODO on `alloc_vmx_state`), `vmx` owns an allocated 4-KiB MSR
+    /// bitmaps page, and `LK_INIT_LEVEL_KERNEL` initialization has completed (pre-existing
+    /// assumption of `Guest::create`).
     pub fn create() -> Result<Pin<UniquePtr<Guest>>, Status> {
         // Check that the CPU supports VMX.
         if !x86_feature_test(X86_FEATURE_VMX) {
@@ -109,24 +92,15 @@ impl Guest {
 
         let gpa = GuestPhysicalAspace::create()?;
 
-        // Invalidate the EPT across all CPUs.
-        let eptp = ept_pointer_from_pml4(gpa.arch_aspace().arch_table_phys().0);
-        broadcast_invept(eptp);
+        // SAFETY: `x86_feature_test(X86_FEATURE_VMX)` succeeded above, `Guest::create` is only
+        // invoked from userspace syscalls or kernel unit tests after `LK_INIT_LEVEL_KERNEL`
+        // initialization has completed, and CPU hotplug does not unplug CPUs across
+        // `VmxGuestState::create` (including failure rollback) through `VmxGuestState::drop` (see
+        // TODO on `alloc_vmx_state`). Every `Vcpu` must be dropped (having `VMCLEAR`ed its VMCS)
+        // before its `Guest` (`Vcpu::create`).
+        let vmx = unsafe { VmxGuestState::create(&gpa) }?;
 
-        // SAFETY: `Guest::create` is only invoked from userspace syscalls or kernel unit tests
-        // after `LK_INIT_LEVEL_KERNEL` initialization has completed, and CPU hotplug is not used
-        // while guests exist (see TODO on `alloc_vmx_state`).
-        unsafe { alloc_vmx_state() }?;
-
-        let guest = match kalloc::Box::try_pin_init(Self::init(gpa)) {
-            Ok(guest) => guest,
-            Err(status) => {
-                // SAFETY: Matches the `alloc_vmx_state` call above, and no VCPU has been created
-                // for this guest.
-                unsafe { free_vmx_state() };
-                return Err(status);
-            }
-        };
+        let guest = kalloc::Box::try_pin_init(Self::init(vmx, gpa))?;
         // SAFETY: Only the pointer to the guest moves, not the guest, and the guest is pinned again
         // below.
         let guest = unsafe { Pin::into_inner_unchecked(guest) };
@@ -135,37 +109,7 @@ impl Guest {
         let guest = unsafe { UniquePtr::from_raw(kalloc::Box::into_raw(guest)) };
         // SAFETY: `UniquePtr` never moves its pointee, and drops it in place. The guest was pinned
         // above.
-        let mut guest = unsafe { Pin::new_unchecked(guest) };
-
-        // Set up common MSR bitmaps.
-        // SAFETY: `x86_feature_test` checked above that the boot CPU supports VMX, and all CPUs
-        // have the same features, so the current CPU supports VMX too.
-        let vmx_info = unsafe { VmxInfo::new() };
-        let this = guest.as_mut().project();
-        this.msr_bitmaps_page.alloc(&vmx_info, u8::MAX)?;
-        let msr_bitmaps = this.msr_bitmaps_page.virtual_address::<u8>();
-
-        // SAFETY: `msr_bitmaps` points to the 4KiB MSR bitmaps page allocated and initialized
-        // above, which `guest` exclusively owns.
-        unsafe {
-            // These are saved/restored by VMCS controls.
-            ignore_msr(msr_bitmaps, X86_MSR_IA32_SYSENTER_CS);
-            ignore_msr(msr_bitmaps, X86_MSR_IA32_SYSENTER_ESP);
-            ignore_msr(msr_bitmaps, X86_MSR_IA32_SYSENTER_EIP);
-            ignore_msr(msr_bitmaps, X86_MSR_IA32_PAT);
-            ignore_msr(msr_bitmaps, X86_MSR_IA32_EFER);
-            ignore_msr(msr_bitmaps, X86_MSR_IA32_FS_BASE);
-            ignore_msr(msr_bitmaps, X86_MSR_IA32_GS_BASE);
-
-            // These are saved/restored manually.
-            ignore_msr(msr_bitmaps, X86_MSR_IA32_STAR);
-            ignore_msr(msr_bitmaps, X86_MSR_IA32_LSTAR);
-            ignore_msr(msr_bitmaps, X86_MSR_IA32_FMASK);
-            ignore_msr(msr_bitmaps, X86_MSR_IA32_KERNEL_GS_BASE);
-            ignore_msr(msr_bitmaps, X86_MSR_IA32_TSC_AUX);
-        }
-
-        Ok(guest)
+        Ok(unsafe { Pin::new_unchecked(guest) })
     }
 
     /// Sets a trap on the guest within the specified address range.
@@ -206,7 +150,7 @@ impl Guest {
     }
 
     /// Returns the guest physical address space.
-    pub fn physical_aspace(&self) -> &GuestPhysicalAspace {
+    pub(super) fn physical_aspace(&self) -> &GuestPhysicalAspace {
         &self.gpa
     }
 
@@ -216,33 +160,23 @@ impl Guest {
     }
 
     /// Returns the traps of the guest.
-    pub fn traps(&self) -> &TrapMap {
+    pub(super) fn traps(&self) -> &TrapMap {
         &self.traps
     }
 
-    /// Returns the physical address of the MSR bitmaps page.
-    pub fn msr_bitmaps_address(&self) -> PAddr {
-        self.msr_bitmaps_page.physical_address()
+    /// Returns the VMX-specific guest state.
+    pub(super) fn vmx(&self) -> &VmxGuestState {
+        &self.vmx
     }
 
-    /// Allocates a VPID for a VCPU of the guest.
-    pub fn try_alloc_vpid(&self) -> Result<u16, Status> {
+    /// Allocates a VPID / VCPU ID for a VCPU of the guest.
+    pub(super) fn try_alloc_vpid(&self) -> Result<u16, Status> {
         self.vpid_allocator.try_alloc()
     }
 
-    /// Frees a VPID allocated by `try_alloc_vpid`.
-    pub fn free_vpid(&self, vpid: u16) -> Result<(), Status> {
+    /// Frees a VPID / VCPU ID allocated by `try_alloc_vpid`.
+    pub(super) fn free_vpid(&self, vpid: u16) -> Result<(), Status> {
         self.vpid_allocator.free(vpid)
-    }
-}
-
-#[pinned_drop]
-impl PinnedDrop for Guest {
-    fn drop(self: Pin<&mut Self>) {
-        // SAFETY: `Guest::create` called `alloc_vmx_state`, and `Vcpu::create`'s safety contract
-        // requires every `Vcpu` (which `VMCLEAR`s its VMCS on drop) to be dropped before its
-        // `Guest`.
-        unsafe { free_vmx_state() };
     }
 }
 
@@ -373,8 +307,10 @@ mod tests {
             "Failed to set trap"
         );
 
-        // SAFETY: `guest` outlives `vcpu`, which is declared after it, and this test runs in
-        // normal thread context with interrupts and blocking enabled and no locks held.
+        // SAFETY: `guest` outlives `vcpu` (declared after it), neither `guest` nor `vcpu` is
+        // accessed via `&mut`, and this ktest runs in normal, blocking-permitted thread context
+        // after `LK_INIT_LEVEL_KERNEL` (also guaranteed by `Guest`'s `# Safety-usable invariant`)
+        // with no spinlocks, scheduler `queue_lock_`, or active `ChainLockTransaction` held.
         let vcpu = match unsafe { Vcpu::create(&guest, ENTRY_ADDR) } {
             Err(Status::NOT_SUPPORTED) => return true,
             vcpu => unwrap_ok!(vcpu, "Failed to create Vcpu"),
@@ -440,8 +376,10 @@ mod tests {
         );
         unwrap_ok!(mapping, "Failed to map guest code into GPA");
 
-        // SAFETY: `vcpu` is declared after `guest`, so it is dropped first, and this test runs in
-        // normal thread context with interrupts and blocking enabled and no locks held.
+        // SAFETY: `vcpu` is declared after `guest` (dropped first), neither `guest` nor `vcpu` is
+        // accessed via `&mut`, and this ktest runs in normal, blocking-permitted thread context
+        // after `LK_INIT_LEVEL_KERNEL` (also guaranteed by `Guest`'s `# Safety-usable invariant`)
+        // with no spinlocks, scheduler `queue_lock_`, or active `ChainLockTransaction` held.
         let vcpu = match unsafe { Vcpu::create(&guest, ENTRY_ADDR) } {
             Err(Status::NOT_SUPPORTED) => return true,
             vcpu => unwrap_ok!(vcpu, "Failed to create Vcpu"),

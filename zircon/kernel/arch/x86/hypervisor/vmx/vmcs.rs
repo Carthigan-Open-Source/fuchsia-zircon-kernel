@@ -12,13 +12,12 @@ use debug::dprintf;
 use zx_status::Status;
 use zx_types::zx_paddr_t;
 
+use super::super::common::regs::has_error_code;
 use super::vmx_cpu_state::{
     X86_MSR_IA32_VMX_CR0_FIXED0, X86_MSR_IA32_VMX_CR0_FIXED1, cr_is_invalid,
 };
 use crate::arch_rs::x86::interrupts::{
-    X86_INT_ALIGNMENT_CHECK, X86_INT_BREAKPOINT, X86_INT_DOUBLE_FAULT, X86_INT_GP_FAULT,
-    X86_INT_INVALID_TSS, X86_INT_NMI, X86_INT_OVERFLOW, X86_INT_PAGE_FAULT,
-    X86_INT_SEGMENT_NOT_PRESENT, X86_INT_STACK_FAULT, X86_INT_VIRT, X86InterruptVector,
+    X86_INT_BREAKPOINT, X86_INT_NMI, X86_INT_OVERFLOW, X86_INT_VIRT,
 };
 use crate::arch_rs::x86::registers::{X86_CR0_PE, X86_CR0_PG};
 use crate::arch_rs::{
@@ -372,22 +371,6 @@ pub(super) unsafe fn vmwrite(field: u64, val: u64) {
     assert!(err == 0);
 }
 
-fn has_error_code(vector: u32) -> bool {
-    let Ok(vector) = u8::try_from(vector) else {
-        return false;
-    };
-    matches!(
-        X86InterruptVector(vector),
-        X86_INT_DOUBLE_FAULT
-            | X86_INT_INVALID_TSS
-            | X86_INT_SEGMENT_NOT_PRESENT
-            | X86_INT_STACK_FAULT
-            | X86_INT_GP_FAULT
-            | X86_INT_PAGE_FAULT
-            | X86_INT_ALIGNMENT_CHECK
-    )
-}
-
 /// A VMCS field, whose type determines the width of its value.
 pub trait VmcsField: Copy {
     /// The value of the field.
@@ -701,6 +684,11 @@ pub fn cr0_is_invalid(vmcs: &AutoVmcs, cr0_value: u64) -> bool {
 #[cfg(ktest)]
 #[unittest::suite(name = "x86_hypervisor_vmcs")]
 mod tests {
+    use super::has_error_code;
+    use crate::arch_rs::x86::interrupts::{
+        X86_INT_ALIGNMENT_CHECK, X86_INT_DOUBLE_FAULT, X86_INT_GP_FAULT, X86_INT_INVALID_TSS,
+        X86_INT_PAGE_FAULT, X86_INT_SEGMENT_NOT_PRESENT, X86_INT_STACK_FAULT, X86InterruptVector,
+    };
     use unittest::{expect_eq, expect_false};
 
     /// Verifies that `has_error_code` is true only for the exceptions that push an error code.

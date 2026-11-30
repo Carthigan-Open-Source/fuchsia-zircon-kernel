@@ -119,9 +119,13 @@ impl VcpuDispatcher {
         assert!(!ints_disabled() && !blocking_disallowed() && num_spinlocks_held() == 0);
         // SAFETY: The guest outlives the VCPU, as the `VcpuDispatcherState` that owns the VCPU
         // holds a reference to the guest dispatcher, which owns the guest, and drops the VCPU
-        // first. If creating the dispatcher fails, the VCPU is dropped before the reference. The
-        // assertion above ensures normal thread context with interrupts and blocking enabled and no
-        // spinlocks or active `ChainLockTransaction` held.
+        // first. If creating the dispatcher fails, the VCPU is dropped before the reference.
+        // Neither `GuestDispatcher` nor `VcpuDispatcherState` exposes `&mut Guest` or `&mut Vcpu`.
+        // Holding a live `GuestDispatcher` guarantees `LK_INIT_LEVEL_KERNEL` has completed (via
+        // `Guest`'s `# Safety-usable invariant`), and the runtime `assert!` above dynamically
+        // verifies `!ints_disabled()`, `!blocking_disallowed()`, and `num_spinlocks_held() == 0`
+        // (ruling out spinlocks, scheduler `queue_lock_`, and active `ChainLockTransaction`s,
+        // which disable interrupts).
         let vcpu = unsafe { Vcpu::create(guest_dispatcher.guest(), entry) }?;
 
         // SAFETY: The VCPU stays pinned, as ownership is only passed through C++ to

@@ -29,6 +29,6 @@
 #define GS_R14 (GS_R13 + 8)
 #define GS_R15 (GS_R14 + 8)
 #define GS_CR2 (GS_R15 + 8)
-// LINT.ThenChange(//zircon/kernel/arch/x86/hypervisor/vmx_state.rs:vmx_state_offsets)
+// LINT.ThenChange(//zircon/kernel/arch/x86/hypervisor/vmx/vmx_state.rs:vmx_state_offsets)
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_HYPERVISOR_VMX_STATE_H_

@@ -6,11 +6,7 @@
 
 //! x86 hypervisor support.
 
+mod common;
 pub mod guest;
-pub mod invalidate;
-pub mod pv;
 pub mod vcpu;
-pub mod vmcs;
-pub mod vmexit;
-pub mod vmx_cpu_state;
-pub mod vmx_state;
+pub(super) mod vmx;
