@@ -2257,11 +2257,13 @@ fn destroy_unified_aspace(aspace: &Riscv64ArchVmAspace, asid: u16, tt_phys: u64)
 }
 
 /// Instruction cache consistency manager for memory mapping operations.
-struct VmICacheConsistencyManager {
+#[repr(C)]
+#[derive(Default, pin_init::Zeroable)]
+pub struct Riscv64VmICacheConsistencyManager {
     need_invalidate: bool,
 }
 
-impl VmICacheConsistencyManager {
+impl Riscv64VmICacheConsistencyManager {
     pub const fn new() -> Self {
         Self { need_invalidate: false }
     }
@@ -2278,17 +2280,23 @@ impl VmICacheConsistencyManager {
 
     pub fn finish(&mut self) {
         if self.need_invalidate {
-            rust_riscv64_icache_finish();
+            icache_finish_all();
             self.need_invalidate = false;
         }
     }
 }
 
-impl Drop for VmICacheConsistencyManager {
+impl Drop for Riscv64VmICacheConsistencyManager {
     fn drop(&mut self) {
         self.finish();
     }
 }
+
+zr::static_assert_size_and_align!(
+    Riscv64VmICacheConsistencyManager,
+    aspace_constants::kRiscv64VmICacheConsistencyManagerStateSize,
+    aspace_constants::kRiscv64VmICacheConsistencyManagerStateAlign,
+);
 
 /// Maps a contiguous run of pages.
 ///
@@ -2326,7 +2334,7 @@ unsafe fn aspace_map_contiguous(
     }
 
     if (mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0 {
-        let mut cache_cm = VmICacheConsistencyManager::new();
+        let mut cache_cm = Riscv64VmICacheConsistencyManager::new();
         for idx in 0..count {
             let page_paddr = paddr.wrapping_add(idx.wrapping_mul(page::SIZE) as u64);
             // Ignore non-physmap pages, such as device MMIO or reserved firmware
@@ -2395,7 +2403,7 @@ unsafe fn aspace_map(
     }
 
     if (mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0 {
-        let mut cache_cm = VmICacheConsistencyManager::new();
+        let mut cache_cm = Riscv64VmICacheConsistencyManager::new();
         for &pa in phys {
             // Ignore non-physmap pages, such as device MMIO or reserved firmware
             // regions: they have no kernel virtual address to clean through.
@@ -2499,7 +2507,7 @@ unsafe fn aspace_protect(
         // so keep it simple.  Pages outside the physmap (device MMIO, reserved
         // firmware) have no alias to clean and are skipped.
         VM_MMU_PROTECT_MAKE_EXECUTE_CALLS.add(1);
-        let mut cache_cm = VmICacheConsistencyManager::new();
+        let mut cache_cm = Riscv64VmICacheConsistencyManager::new();
         let mut pages_synced = 0i64;
         for idx in 0..count {
             let page_va = vaddr + idx * page::SIZE;
@@ -2702,14 +2710,8 @@ pub extern "C" fn rust_riscv64_get_bootstrap_translation_table() -> u64 {
     riscv64_get_bootstrap_translation_table()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_riscv64_icache_sync_addr(start: usize, len: usize) {
-    debug_assert!(is_kernel_address(start));
-    super::cache::arch_clean_cache_range(start, len);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_riscv64_icache_finish() {
+/// Synchronizes instruction caches across all online cores via a cross-CPU `fence.i`.
+pub(super) fn icache_finish_all() {
     // Shootdown on all cores.  Using mp::sync_exec instead of an SBI remote fence
     // to handle race conditions with cores going offline.
     // SAFETY: `MpIpiTarget::All` does not require interrupts to be disabled, and `fence.i` only
@@ -2720,6 +2722,22 @@ pub extern "C" fn rust_riscv64_icache_finish() {
             core::arch::asm!("fence.i", options(nostack, preserves_flags))
         });
     }
+}
+
+// SAFETY: `rust_riscv64_icache_sync_addr` is a unique linker symbol matching `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_riscv64_icache_sync_addr(
+    state: &mut Riscv64VmICacheConsistencyManager,
+    start: usize,
+    len: usize,
+) {
+    state.sync_addr(start, len);
+}
+
+// SAFETY: `rust_riscv64_icache_finish` is a unique linker symbol matching `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_riscv64_icache_finish(state: &mut Riscv64VmICacheConsistencyManager) {
+    state.finish();
 }
 
 /// C++ `ArchVmAspaceInterface::page_alloc_fn_t`: the hook a test can install to

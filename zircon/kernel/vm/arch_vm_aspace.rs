@@ -750,3 +750,68 @@ impl ArchVmAspace {
         unsafe { &*ptr }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+type InnerICacheConsistencyManager = crate::arch_rs::x86::mmu::X86VmICacheConsistencyManager;
+#[cfg(target_arch = "aarch64")]
+type InnerICacheConsistencyManager = crate::arch_rs::arm64::ArmVmICacheConsistencyManager;
+#[cfg(target_arch = "riscv64")]
+type InnerICacheConsistencyManager =
+    crate::arch_rs::riscv64::mmu::Riscv64VmICacheConsistencyManager;
+
+/// Architecture-specific instruction cache consistency manager that batches synchronization across
+/// multiple ranges until [`Self::finish`] or drop (`ArchVmICacheConsistencyManager`).
+#[repr(transparent)]
+#[derive(Default)]
+pub struct ArchVmICacheConsistencyManager {
+    inner: InnerICacheConsistencyManager,
+}
+
+impl ArchVmICacheConsistencyManager {
+    /// Constructs a new `ArchVmICacheConsistencyManager`.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Indicates that the given kernel address range `[start, start + len)` may have modified data.
+    ///
+    /// The given range is not actually guaranteed to be synced until [`Self::finish`] is called.
+    /// All aliases of the given range are guaranteed to be consistent after [`Self::finish`]
+    /// returns. `len == 0` is a no-op.
+    ///
+    /// # Safety
+    ///
+    /// - Architectural CPU and cache feature initialization must have completed before calling this
+    ///   function.
+    /// - If `len != 0`, the outward range aligned to the architectural data and instruction cache
+    ///   line sizes covering `[start, start + len)` must not wrap around `usize` and must remain a
+    ///   valid mapped kernel address range for the duration of the call.
+    #[inline]
+    pub unsafe fn sync_addr(&mut self, start: *const u8, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let addr = start.expose_provenance();
+        #[cfg(target_arch = "x86_64")]
+        self.inner.sync_addr(addr, len);
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: Caller guarantees early feature init completed and the cache-line-aligned range
+        // covering `[start, start + len)` does not wrap and remains mapped in kernel memory.
+        unsafe {
+            self.inner.sync_addr(addr, len);
+        }
+        #[cfg(target_arch = "riscv64")]
+        self.inner.sync_addr(addr, len);
+    }
+
+    /// Performs any final synchronization operations.
+    ///
+    /// This may be used by an implementation to efficiently batch operations, and no addresses
+    /// should be considered actually synchronized until this returns. This is automatically called
+    /// on drop.
+    #[inline]
+    pub fn finish(&mut self) {
+        self.inner.finish();
+    }
+}

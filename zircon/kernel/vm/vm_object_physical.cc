@@ -27,10 +27,6 @@ extern "C" {
 void rust_vm_object_physical_init(VmObjectPhysical* vmo, paddr_t base, uint64_t size, bool is_slice,
                                   uint64_t parent_user_id);
 void rust_vm_object_physical_destroy(VmObjectPhysical* vmo);
-Lock<CriticalMutex>* rust_vm_object_physical_get_lock(const VmObjectPhysical* vmo);
-uint64_t rust_vm_object_physical_get_size(const VmObjectPhysical* vmo);
-bool rust_vm_object_physical_get_is_slice(const VmObjectPhysical* vmo);
-uint64_t rust_vm_object_physical_get_parent_user_id(const VmObjectPhysical* vmo);
 VmObjectPhysical* rust_vm_object_physical_take_parent_locked(VmObjectPhysical* vmo);
 }
 
@@ -71,18 +67,6 @@ VmObjectPhysical::~VmObjectPhysical() {
 
   rust_vm_object_physical_destroy(this);
 }
-
-Lock<CriticalMutex>* VmObjectPhysical::get_lock() const {
-  return rust_vm_object_physical_get_lock(this);
-}
-
-bool VmObjectPhysical::is_slice() const { return rust_vm_object_physical_get_is_slice(this); }
-
-uint64_t VmObjectPhysical::parent_user_id() const {
-  return rust_vm_object_physical_get_parent_user_id(this);
-}
-
-uint64_t VmObjectPhysical::size_locked() const { return rust_vm_object_physical_get_size(this); }
 
 fbl::RefPtr<VmObjectPhysical> VmObjectPhysical::take_parent_locked() {
   return fbl::ImportFromRawPtr(rust_vm_object_physical_take_parent_locked(this));

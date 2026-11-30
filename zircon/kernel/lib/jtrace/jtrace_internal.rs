@@ -225,7 +225,12 @@ pub(super) struct JTrace<C: JTraceConfig, H: TraceHooks> {
     // Safety invariant: Either null, or aligned to `Header<C>` and pointing to a valid readable
     // and writable allocation of `storage_len >= size_of::<Header<C>>() + (entry_cnt as usize) *
     // size_of::<C::Entry>()` bytes containing an initialized `Header<C>` published via
-    // `Ordering::Release`.
+    // `Ordering::Release`. When `C::IS_PERSISTENT == IsPersistent::Yes` and `storage_ptr` is
+    // non-null, architectural CPU and cache feature initialization has completed, and the outward
+    // range aligned to the architectural data cache line size covering
+    // `[storage_ptr, storage_ptr + storage_len)` does not wrap around `usize` and remains a valid
+    // mapped kernel virtual address range for the lifetime of `self` (or until `reset` in unit
+    // tests).
     storage_ptr: AtomicPtr<u8>,
     // Safety invariant: When `storage_ptr` is non-null, holds the byte length of the allocation
     // at `storage_ptr`.
@@ -293,10 +298,15 @@ impl<C: JTraceConfig, H: TraceHooks> JTrace<C, H> {
     ///
     /// The caller must ensure that this function is not called concurrently with itself or
     /// `dump_recovered`. If `storage.0` is non-null, aligned to `REQUIRED_BUFFER_ALIGNMENT`, and
-    /// `storage.1 >= size_of::<Header<C>>() + size_of::<C::Entry>()`, the caller must ensure that
-    /// `storage.0` refers to a live (not freed) object/allocation of `storage.1` initialized
-    /// (e.g. zero-initialized or previously initialized persistent RAM) readable and writable
-    /// bytes that remains valid for the lifetime of `self` (or until `reset` in unit tests).
+    /// `storage.1 >= size_of::<Header<C>>() + size_of::<C::Entry>()`, the caller must ensure that:
+    /// - `storage.0` refers to a live (not freed) object/allocation of `storage.1` initialized
+    ///   (e.g. zero-initialized or previously initialized persistent RAM) readable and writable
+    ///   bytes that remains valid for the lifetime of `self` (or until `reset` in unit tests).
+    /// - When `C::IS_PERSISTENT == IsPersistent::Yes`, architectural CPU and cache feature
+    ///   initialization has completed, and the outward range aligned to the architectural data
+    ///   cache line size covering `[storage.0, storage.0 + storage.1)` does not wrap around
+    ///   `usize` and remains a valid mapped kernel virtual address range for the lifetime of
+    ///   `self` (or until `reset` in unit tests).
     #[sanitize(address = "off")]
     pub(super) unsafe fn set_location(&self, storage: (*mut u8, usize)) {
         const {
@@ -374,7 +384,11 @@ impl<C: JTraceConfig, H: TraceHooks> JTrace<C, H> {
         self.storage_len.store(storage_size, Ordering::Relaxed);
         self.entry_cnt.store(cnt as u32, Ordering::Release);
         self.storage_ptr.store(storage_data, Ordering::Release);
-        // SAFETY: `storage_data` is valid for `storage_size` bytes.
+        // SAFETY: `storage_data` was accepted as non-null, properly aligned, and large enough, so
+        // when `C::IS_PERSISTENT == IsPersistent::Yes`, `# Safety` guarantees architectural CPU
+        // and cache feature initialization has completed and the outward data-cache-line-aligned
+        // range covering `[storage_data, storage_data + storage_size)` does not wrap around
+        // `usize` and remains a valid mapped kernel virtual address range.
         unsafe {
             Self::clean_cache(storage_data.cast::<c_void>(), storage_size);
         }
@@ -401,7 +415,12 @@ impl<C: JTraceConfig, H: TraceHooks> JTrace<C, H> {
             // synchronizes with the `Ordering::Release` store in `set_location` after `Header<C>`
             // was initialized in a valid aligned allocation of at least `size_of::<Header<C>>()`
             // bytes. `Relaxed` is sufficient for `magic` because it is flushed to physical RAM via
-            // `clean_cache` immediately below for post-reboot recovery.
+            // `clean_cache` immediately below for post-reboot recovery. For `clean_cache`, when
+            // `C::IS_PERSISTENT == IsPersistent::Yes`, `storage_ptr`'s safety invariant guarantees
+            // architectural CPU/cache feature init has completed and the outward
+            // data-cache-line-aligned range covering `[storage_ptr, storage_ptr + storage_len)`
+            // (which contains `[hdr, hdr + size_of::<Header<C>>())`) does not wrap and remains
+            // mapped in kernel virtual memory.
             unsafe {
                 (*hdr).magic.store(Header::<C>::NO_MAGIC, Ordering::Relaxed);
                 Self::clean_cache(hdr.cast::<c_void>(), core::mem::size_of::<Header<C>>());
@@ -526,7 +545,12 @@ impl<C: JTraceConfig, H: TraceHooks> JTrace<C, H> {
         }
 
         // Flush the header and the entry if this is a persistent trace.
-        // SAFETY: `hdr` and `entry_ptr` lie within the valid `storage_ptr` allocation.
+        // SAFETY: `[hdr, hdr + size_of::<Header<C>>())` and `[entry_ptr, entry_ptr +
+        // size_of::<C::Entry>())` are both subranges of `[storage_ptr, storage_ptr +
+        // storage_len)`. When `C::IS_PERSISTENT == IsPersistent::Yes`, `storage_ptr`'s safety
+        // invariant guarantees architectural CPU/cache feature init has completed and the outward
+        // data-cache-line-aligned range covering `[storage_ptr, storage_ptr + storage_len)` (and
+        // hence every subrange of it) does not wrap and remains mapped in kernel virtual memory.
         unsafe {
             Self::clean_cache(hdr.cast::<c_void>(), core::mem::size_of::<Header<C>>());
             Self::clean_cache(entry_ptr.cast::<c_void>(), core::mem::size_of::<C::Entry>());
@@ -617,14 +641,22 @@ impl<C: JTraceConfig, H: TraceHooks> JTrace<C, H> {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that if `len > 0`, `[ptr, ptr + len)` is a valid mapped kernel
-    /// virtual address range.
+    /// When `C::IS_PERSISTENT == IsPersistent::Yes`:
+    /// - Architectural CPU and cache feature initialization must have completed before calling this
+    ///   function.
+    /// - If `len > 0`, the outward range aligned to the architectural data cache line size covering
+    ///   `[ptr, ptr + len)` must not wrap around `usize` and must remain a valid mapped kernel
+    ///   virtual address range for the duration of the call.
     #[inline]
     unsafe fn clean_cache(ptr: *mut c_void, len: usize) {
         // Trace data only needs to be flushed to physical RAM if the trace is meant
         // to be persistent.
         if C::IS_PERSISTENT == IsPersistent::Yes {
-            // SAFETY: Discharged by caller per this function's `# Safety` contract.
+            // SAFETY: `C::IS_PERSISTENT == IsPersistent::Yes`; this function's `# Safety` contract
+            // guarantees architectural CPU and cache feature initialization has completed and (if
+            // `len != 0`) the outward data-cache-line-aligned range covering `[ptr, ptr + len)`
+            // does not wrap around `usize` and remains a valid mapped kernel address range for the
+            // duration of the call.
             unsafe {
                 clean_cache_range(ptr.cast::<u8>().cast_const(), len);
             }

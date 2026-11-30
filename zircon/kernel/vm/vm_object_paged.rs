@@ -109,6 +109,58 @@ impl VmObjectPaged {
         unsafe { self.raw.get().cast::<VmObject>().as_ref_unchecked() }
     }
 
+    /// Returns a raw pointer to this paged VMO's object lock (`VmCowPages::lock`).
+    #[inline]
+    pub(super) fn lock_raw(&self) -> *mut VmObjectMutex {
+        self.cow_pages().lock_raw()
+    }
+
+    /// Forwards a raw C++ `VmObject::Read` call directly to `VmObjectPaged::Read` without forming
+    /// an intermediate Rust slice before C++ range and cache-policy validation runs.
+    ///
+    /// # Safety
+    ///
+    /// If `is_kernel_address(ptr.addr())` and `[offset, offset + len)` passes `VmObjectPaged::Read`
+    /// range and cache-policy validation with `len > 0`, then `ptr` must be valid for writing `len`
+    /// bytes in kernel memory without aliasing `self`'s backing memory or concurrent conflicting
+    /// accesses for the duration of the call.
+    #[inline]
+    pub(super) unsafe fn read_raw(
+        &self,
+        ptr: *mut MaybeUninit<u8>,
+        offset: u64,
+        len: usize,
+    ) -> Result<(), Status> {
+        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and `ptr`/`len` validity on
+        // the validated copy path is forwarded from `# Safety`.
+        Status::ok(unsafe {
+            bindings::cpp_vm_object_paged_read(self.as_raw(), ptr.cast(), offset, len)
+        })
+    }
+
+    /// Forwards a raw C++ `VmObject::Write` call directly to `VmObjectPaged::Write` without forming
+    /// an intermediate Rust slice before C++ range and cache-policy validation runs.
+    ///
+    /// # Safety
+    ///
+    /// If `is_kernel_address(ptr.addr())` and `[offset, offset + len)` passes
+    /// `VmObjectPaged::Write` range and cache-policy validation with `len > 0`, then `ptr` must be
+    /// valid for reading `len` initialized bytes in kernel memory without concurrent conflicting
+    /// mutations for the duration of the call.
+    #[inline]
+    pub(super) unsafe fn write_raw(
+        &self,
+        ptr: *const u8,
+        offset: u64,
+        len: usize,
+    ) -> Result<(), Status> {
+        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and `ptr`/`len` validity on
+        // the validated copy path is forwarded from `# Safety`.
+        Status::ok(unsafe {
+            bindings::cpp_vm_object_paged_write(self.as_raw(), ptr.cast(), offset, len)
+        })
+    }
+
     /// Returns whether this paged VMO is a reference child.
     #[inline]
     pub fn is_reference(&self) -> bool {
@@ -386,8 +438,8 @@ impl VmObjectPaged {
     pub fn into_vm_object(this: RefPtr<Self>) -> RefPtr<VmObject> {
         // SAFETY: `VmObject` is the offset-0 private base subobject of `VmObjectPaged` and shares
         // the exact same `RefCountedUpgradeable` counter (`VmObjectPaged::ref_count` forwards to
-        // `VmObject::ref_count`). `VmObject::recycle` delegates to `VmObject::fbl_recycle()`,
-        // which deletes the derived `VmObjectPaged` just as `VmObjectPaged::recycle` does.
+        // `VmObject::ref_count`). `VmObject::recycle` dispatches directly to
+        // `VmObjectPaged::recycle` when `is_paged()` is true, deleting the derived `VmObjectPaged`.
         // `RefPtr::cast` consumes `this` without dereferencing, preserving the full
         // `VmObjectPaged` allocation provenance.
         unsafe { this.cast::<VmObject>() }
@@ -769,9 +821,15 @@ impl VmObjectInterface for VmObjectPaged {
         offset: u64,
         data: &'a mut [MaybeUninit<u8>],
     ) -> Result<&'a mut [u8], Status> {
-        let ptr: *mut c_void = data.as_mut_ptr().cast();
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and `ptr` points to a buffer
-        // valid for writing `data.len()` bytes.
+        // `VmObjectPaged::Read` unconditionally checks `is_kernel_address(ptr)` even when
+        // `len == 0`, so pass a valid kernel stack pointer for empty slices (whose `as_mut_ptr()`
+        // is a dangling non-null sentinel like `0x1`).
+        let mut dummy = MaybeUninit::<u8>::uninit();
+        let ptr: *mut c_void =
+            if data.is_empty() { dummy.as_mut_ptr().cast() } else { data.as_mut_ptr().cast() };
+        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and `ptr` is a valid kernel
+        // pointer valid for writing `data.len()` bytes (or points to `dummy` when
+        // `data.is_empty()`, in which case C++ writes 0 bytes).
         let status =
             unsafe { bindings::cpp_vm_object_paged_read(self.as_raw(), ptr, offset, data.len()) };
         Status::ok(status)?;
@@ -781,16 +839,17 @@ impl VmObjectInterface for VmObjectPaged {
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer and `data` points to
-        // `data.len()` bytes of valid memory.
-        let status = unsafe {
-            bindings::cpp_vm_object_paged_write(
-                self.as_raw(),
-                data.as_ptr().cast(),
-                offset,
-                data.len(),
-            )
-        };
+        // `VmObjectPaged::Write` unconditionally checks `is_kernel_address(ptr)` even when
+        // `len == 0`, so pass a valid kernel stack pointer for empty slices (whose `as_ptr()` is a
+        // dangling non-null sentinel like `0x1`).
+        let dummy = 0u8;
+        let ptr: *const c_void =
+            if data.is_empty() { core::ptr::from_ref(&dummy).cast() } else { data.as_ptr().cast() };
+        // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer, and `ptr` is a valid
+        // kernel pointer to `data.len()` bytes of valid memory (or points to `dummy` when
+        // `data.is_empty()`, in which case C++ reads 0 bytes).
+        let status =
+            unsafe { bindings::cpp_vm_object_paged_write(self.as_raw(), ptr, offset, data.len()) };
         Status::ok(status)
     }
 
@@ -1059,6 +1118,11 @@ impl VmObjectInterface for VmObjectPaged {
         unsafe { bindings::cpp_vm_object_paged_parent_user_id(self.as_raw()) }
     }
 
+    fn debug_lookup_depth(&self) -> u32 {
+        ksync::lock!(let guard = self.cow_pages().lock());
+        self.cow_pages().debug_lookup_depth_locked(guard.token())
+    }
+
     fn dump(&self, depth: u32, verbose: bool) {
         // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer.
         unsafe {
@@ -1296,7 +1360,7 @@ impl HasRefCount for VmObjectPaged {
 // `RefCountedUpgradeable` counter of the private `VmObject` base, shared with every
 // `RefPtr<VmObject>` to it, so all `RefPtr`s to the object agree on which release is the last and
 // `recycle` runs exactly once per object. `cpp_vm_object_paged_free` deletes the complete
-// `VmObjectPaged`, which is the same object `VmObject::fbl_recycle` deletes when the last
+// `VmObjectPaged`, which is the same path `VmObject::recycle` dispatches to when the last
 // reference is a `RefPtr<VmObject>`.
 unsafe impl Recyclable for VmObjectPaged {
     unsafe fn recycle(ptr: NonNull<Self>) {

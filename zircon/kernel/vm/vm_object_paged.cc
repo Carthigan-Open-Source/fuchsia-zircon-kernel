@@ -732,10 +732,7 @@ zx_status_t VmObjectPaged::CreateChildReferenceCommon(uint32_t options, VmCowRan
     paged_owner->reference_list_.push_back(vmo.get());
 
     if (copy_name) {
-      // There's no way good way to convince the static analysis that the vmo->lock() that we hold
-      // is also the VmObject::lock() in vmo and so we disable analysis to set the name;
-      [&vmo, &name = name_]() TA_REQ(vmo->lock()) TA_REQ(lock())
-          TA_NO_THREAD_SAFETY_ANALYSIS { vmo->name_ = name; }();
+      vmo->self_locked()->CopyNameLocked(self_locked());
     }
   }
 
@@ -834,10 +831,7 @@ zx_status_t VmObjectPaged::CreateClone(Resizability resizable, SnapshotType type
     }
 
     if (copy_name) {
-      // There's no way good way to convince the static analysis that the vmo->lock() that we hold
-      // is also the VmObject::lock() in vmo and so we disable analysis to set the name;
-      [&vmo, &name = name_]() TA_REQ(vmo->lock()) TA_REQ(lock())
-          TA_NO_THREAD_SAFETY_ANALYSIS { vmo->name_ = name; }();
+      vmo->self_locked()->CopyNameLocked(self_locked());
     }
   }
 

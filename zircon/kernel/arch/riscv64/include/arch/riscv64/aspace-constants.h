@@ -23,4 +23,7 @@ constexpr size_t kRiscv64ArchVmAspaceStateSize = 112;
 #endif
 constexpr size_t kRiscv64ArchVmAspaceStateAlign = 8;
 
+constexpr size_t kRiscv64VmICacheConsistencyManagerStateSize = 1;
+constexpr size_t kRiscv64VmICacheConsistencyManagerStateAlign = 1;
+
 #endif  // ZIRCON_KERNEL_ARCH_RISCV64_INCLUDE_ARCH_RISCV64_ASPACE_CONSTANTS_H_

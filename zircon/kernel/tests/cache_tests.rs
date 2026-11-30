@@ -17,8 +17,14 @@ use crate::platform_rs::timer::current_mono_time;
 
 /// # Safety
 ///
-/// The caller must ensure that `bufsize > 0` and that `buf` is either null or valid for writes and
-/// cache operations over `bufsize` bytes for the duration of the call.
+/// - Architectural CPU and cache feature initialization must have completed before calling this
+///   function.
+/// - `bufsize` must be greater than `0`.
+/// - `buf` must either be null (in which case this function allocates a cache-line-aligned kernel
+///   heap buffer of `bufsize` bytes) or be valid for writes of `bufsize` bytes with the outward
+///   range aligned to the architectural data cache line size covering `[buf, buf + bufsize)` not
+///   wrapping around `usize` and remaining a valid mapped kernel address range for the duration of
+///   the call.
 unsafe fn bench_cache(bufsize: usize, mut buf: *mut u8) {
     let line_size = dcache_line_size();
     kprintln!("cache line size {}", line_size);
@@ -44,7 +50,11 @@ unsafe fn bench_cache(bufsize: usize, mut buf: *mut u8) {
     }
 
     let mut t = current_mono_time();
-    // SAFETY: `buf` is non-null and valid for `bufsize` bytes.
+    // SAFETY: Architectural CPU and cache feature initialization has completed per `# Safety`.
+    // `buf` is non-null (checked above); either it was allocated from the page-mapped kernel heap
+    // with `line_size` alignment above (so the outward data-cache-line-aligned range covering
+    // `[buf, buf + bufsize)` lies within mapped kernel pages and does not wrap around `usize`), or
+    // the caller guaranteed that precondition per `# Safety`.
     unsafe { clean_cache_range(buf, bufsize) };
     let mut duration = current_mono_time() - t;
 
@@ -54,7 +64,10 @@ unsafe fn bench_cache(bufsize: usize, mut buf: *mut u8) {
     unsafe { core::ptr::write_bytes(buf, 0x99, bufsize) };
 
     t = current_mono_time();
-    // SAFETY: `buf` is non-null and valid for `bufsize` bytes.
+    // SAFETY: Architectural CPU and cache feature initialization has completed per `# Safety`, and
+    // `buf` has not yet been deallocated, so the outward data-cache-line-aligned range covering
+    // `[buf, buf + bufsize)` still does not wrap around `usize` and remains a valid mapped kernel
+    // address range for the duration of the call.
     unsafe { clean_cache_range(buf, bufsize) };
     duration = current_mono_time() - t;
 
@@ -69,9 +82,14 @@ unsafe fn bench_cache(bufsize: usize, mut buf: *mut u8) {
 
 /// # Safety
 ///
-/// `argv` must be valid for reads of `argc` initialized `CmdArgs` elements for the duration of the
-/// call, and if `argc > 1`, `argv[1].arg_uint` must be `0` or a valid writable address for at
-/// least 8 MiB.
+/// - Architectural CPU and cache feature initialization must have completed before calling this
+///   function (guaranteed for normal console commands via `CMD_AVAIL_NORMAL`).
+/// - `argv` must be valid for reads of `argc` initialized `CmdArgs` elements for the duration of
+///   the call.
+/// - If `argc > 1`, `argv[1].arg_uint` must be `0` or a kernel virtual address valid for writes of
+///   at least 8 MiB whose outward range aligned to the architectural data cache line size covering
+///   `[addr, addr + 8 MiB)` does not wrap around `usize` and remains a valid mapped kernel address
+///   range for the duration of the call.
 unsafe extern "C" fn cache_tests(argc: c_int, argv: *const CmdArgs, _flags: u32) -> c_int {
     let buf = if argc > 1 && !argv.is_null() {
         // SAFETY: `argc > 1` and `argv` is non-null; the console dispatcher guarantees `argv`
@@ -84,8 +102,11 @@ unsafe extern "C" fn cache_tests(argc: c_int, argv: *const CmdArgs, _flags: u32)
 
     kprintln!("testing cache");
 
-    // SAFETY: `buf` is either null (causing `bench_cache` to allocate its own buffer) or provided
-    // by the console operator as a valid buffer of at least 8 MiB.
+    // SAFETY: Architectural CPU and cache feature initialization has completed per `# Safety`,
+    // each `bufsize` is in `(0, 8 MiB]`, and `buf` is either null (causing `bench_cache` to
+    // allocate its own kernel heap buffer) or satisfies `# Safety` over at least 8 MiB (whose
+    // outward data-cache-line-aligned range contains that of every smaller prefix `[buf, buf +
+    // bufsize)`).
     unsafe {
         bench_cache(2 * 1024, buf);
         bench_cache(64 * 1024, buf);

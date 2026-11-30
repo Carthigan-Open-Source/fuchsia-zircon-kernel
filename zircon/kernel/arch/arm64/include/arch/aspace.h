@@ -205,6 +205,8 @@ class ArmVmICacheConsistencyManager final : public ArchVmICacheConsistencyManage
   }
   void Finish() override { rust_arm64_icache_finish(rust_state_); }
 
+  void* rust_state() { return &rust_state_; }
+
  private:
   ArmICacheState rust_state_ = {};
 };

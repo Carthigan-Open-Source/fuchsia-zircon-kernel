@@ -4065,7 +4065,7 @@ pub unsafe fn handoff_page_tables_from_physboot(mut mmu_pages: Pin<&mut VmPageDo
 /// Batches data-to-instruction cache maintenance and barriers across mapped page ranges.
 #[repr(C)]
 #[derive(Default, pin_init::Zeroable)]
-pub(super) struct ArmVmICacheConsistencyManager {
+pub struct ArmVmICacheConsistencyManager {
     /// When set `sync_addr` will always clean to PoC, even if cleaning is not required by the
     /// implementation.
     clean_poc: bool,
@@ -4093,7 +4093,7 @@ impl ArmVmICacheConsistencyManager {
     ///
     /// # Safety
     /// `start..start + len` must be a valid mapped kernel virtual address range.
-    pub(super) unsafe fn sync_addr(&mut self, start: usize, len: usize) {
+    pub unsafe fn sync_addr(&mut self, start: usize, len: usize) {
         // Validate we are operating on a kernel address range.
         debug_assert!(is_kernel_address(start));
 
@@ -4143,7 +4143,7 @@ impl ArmVmICacheConsistencyManager {
     }
 
     /// Completes any pending barriers or batched instruction cache invalidations.
-    pub(super) fn finish(&mut self) {
+    pub fn finish(&mut self) {
         if !self.need_invalidate {
             return;
         }

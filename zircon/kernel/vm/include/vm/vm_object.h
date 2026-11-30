@@ -19,7 +19,6 @@
 #include <fbl/enum_bits.h>
 #include <fbl/intrusive_double_list.h>
 #include <fbl/macros.h>
-#include <fbl/name.h>
 #include <fbl/recycler.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_counted_upgradeable.h>
@@ -44,7 +43,7 @@ class VmObject;
 class VmObjectChildObserver {
  public:
   // Called anytime a VMO has zero children. This call is synchronized with
-  // |VmObject::SetChildObserver|, but is not otherwise synchronized with other VMO operations
+  // |VmObject::set_child_observer|, but is not otherwise synchronized with other VMO operations
   // such as creating additional children. As such it is the users responsibility to synchronize
   // with child creation.
   virtual void OnZeroChild() = 0;
@@ -109,9 +108,7 @@ enum class VmObjectReadWriteOptions : uint8_t {
 };
 FBL_ENABLE_ENUM_BITS(VmObjectReadWriteOptions)
 
-extern "C" void cpp_vm_object_free(VmObject* vmo);
 extern "C" void* cpp_vm_object_child_list_lock();
-extern "C" void cpp_vm_object_copy_name_locked(VmObject* dst, const VmObject* src);
 extern "C" void rust_vm_object_expose_provenance(void* vmo);
 extern "C" {
 using VmObjectForEachCallback = zx_status_t (*)(VmObject* vmo, void* ctx);
@@ -141,29 +138,17 @@ class VmObject : public fbl::ContainableBaseClasses<
  public:
   // public API
   Lock<CriticalMutex>* lock() const;
-  Lock<CriticalMutex>& lock_ref() const;
 
-  uint64_t size_locked() const TA_REQ(lock());
-  uint64_t size() const TA_EXCL(lock()) {
-    Guard<CriticalMutex> guard{lock()};
-    return size_locked();
-  }
+  uint64_t size() const TA_EXCL(lock());
 
   // Returns true if the object is backed by RAM and this object can be cast to a VmObjectPaged, if
   // false this is a VmObjectPhysical.
   bool is_paged() const { return options_ & kPaged; }
-  uint32_t options() const { return options_; }
 
   using AttributionCounts = struct vm::AttributionCounts;
 
-  // Returns the number of physical bytes currently attributed to a range of this VMO.
-  // The range is `[offset_bytes, offset_bytes+len_bytes)`.
-  AttributionCounts GetAttributedMemoryInRange(uint64_t offset_bytes, uint64_t len_bytes) const;
-
   // Returns the number of physical bytes currently attributed to this VMO.
-  AttributionCounts GetAttributedMemory() const {
-    return GetAttributedMemoryInRange(0, UINT64_MAX);
-  }
+  AttributionCounts GetAttributedMemory() const;
 
   // read/write operators against kernel pointers only
   // May block on user pager requests and must be called without locks held.
@@ -187,22 +172,12 @@ class VmObject : public fbl::ContainableBaseClasses<
     AlwaysNeed,
   };
 
-  // The associated VmObjectDispatcher will set an observer to notify user mode.
-  void SetChildObserver(VmObjectChildObserver* child_observer);
-
-  bool is_child_observer_valid() const {
-    Guard<Mutex> guard{ChildObserverLock::Get()};
-    return child_observer_ != nullptr;
-  }
+  bool is_child_observer_valid() const;
 
   // Returns a null-terminated name, or the empty string if set_name() has not
   // been called.
   void get_name(char* out_name, size_t len) const TA_EXCL(lock());
   void get_name_locked(char* out_name, size_t len) const TA_REQ(lock());
-
-  // Sets the name of the object. May truncate internally. |len| is the size
-  // of the buffer pointed to by |name|.
-  zx_status_t set_name(const char* name, size_t len) TA_EXCL(lock());
 
   // Returns a user ID associated with this VMO, or zero.
   // Used to hold a zircon koid for Dispatcher-wrapped VMOs.
@@ -211,9 +186,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   // Returns the parent's user_id() if this VMO has a parent,
   // otherwise returns zero.
   uint64_t parent_user_id() const;
-
-  // Sets the value returned by |user_id()|. May only be called once.
-  void set_user_id(uint64_t user_id);
 
   // Returns the maximum possible size of a VMO.
   static size_t max_size() { return MAX_SIZE; }
@@ -228,11 +200,7 @@ class VmObject : public fbl::ContainableBaseClasses<
   // Cache maintenance operation type for VmObjectPaged::CacheOp().
   enum class CacheOpType { Invalidate, Clean, CleanInvalidate, Sync };
 
-  arch_mmu_flags_t GetMappingCachePolicyLocked() const TA_REQ(lock()) { return cache_policy_; }
-  arch_mmu_flags_t GetMappingCachePolicy() const {
-    Guard<CriticalMutex> guard{lock()};
-    return GetMappingCachePolicyLocked();
-  }
+  arch_mmu_flags_t GetMappingCachePolicyLocked() const TA_REQ(lock());
 
   // Extend this enum when new child types are supported with zx_vmo_create_child().
   // All SNAPSHOT* types are reported as kCowClone, because they all implement CoW semantics, albeit
@@ -240,12 +208,8 @@ class VmObject : public fbl::ContainableBaseClasses<
   enum ChildType { kNotChild, kCowClone, kSlice, kReference };
   ChildType child_type() const;
 
-  // Attempt to add a new mapping to the mapping list of this object. Can fail with
-  // ZX_ERR_OUT_OF_MEMORY.
-  zx_status_t AddMappingLocked(VmMapping* r) TA_REQ(lock());
-  void RemoveMappingLocked(VmMapping* r) TA_REQ(lock());
   uint32_t num_mappings() const;
-  uint32_t num_mappings_locked() const TA_REQ(lock()) { return mapping_list_len_; }
+  uint32_t num_mappings_locked() const TA_REQ(lock());
 
   // Returns true if this VMO is mapped into any VmAspace whose is_user()
   // returns true.
@@ -258,10 +222,9 @@ class VmObject : public fbl::ContainableBaseClasses<
   // Adds a child to this VMO and returns true if the dispatcher which matches
   // user_id should be notified about the first child being added.
   bool AddChildLocked(VmObject* child) TA_REQ(ChildListLock::Get());
-  bool AddChild(VmObject* child) TA_EXCL(ChildListLock::Get());
 
   // Removes the child |child| from this VMO and notifies the child observer if the new child count
-  // is zero. The |guard| must be this VMO's lock.
+  // is zero. The |adopt| guard must hold |ChildListLock::Get()|.
   void RemoveChild(VmObject* child, Guard<CriticalMutex>::Adoptable adopt);
 
   // Drops |c| from the child list without going through the full removal
@@ -269,15 +232,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   void DropChildLocked(VmObject* c) TA_REQ(ChildListLock::Get());
 
   uint32_t num_children() const;
-
-  // Helper to round to the VMO size multiple (which is kPageSize) without overflowing.
-  static zx_status_t RoundSize(uint64_t size, uint64_t* out_size) {
-    *out_size = RoundUpPageSize(size);
-    if (*out_size < size) {
-      return ZX_ERR_OUT_OF_RANGE;
-    }
-    return ZX_OK;
-  }
 
   // Calls the provided |func(const VmObject&)| on every VMO in the system,
   // from oldest to newest. Stops if |func| returns an error, returning the
@@ -364,9 +318,7 @@ class VmObject : public fbl::ContainableBaseClasses<
   // RefPtr<VmObject> release site, in C++ or (via cross-language LTO) in Rust.
   [[gnu::noinline]] void fbl_recycle();
   friend class fbl::Recyclable<VmObject>;
-  friend void ::cpp_vm_object_free(VmObject*);
   friend void* ::cpp_vm_object_child_list_lock();
-  friend void ::cpp_vm_object_copy_name_locked(VmObject*, const VmObject*);
   friend class VmObjectPaged;
   friend class VmObjectPhysical;
   // The Rust `VmObject` mirrors this layout (see vm_object_layout.h).
@@ -379,6 +331,9 @@ class VmObject : public fbl::ContainableBaseClasses<
   // must be called in blockable thread context without holding any of those locks.
   void AddToGlobalList();
   void RemoveFromGlobalList();
+
+  // Copies `src`'s name into this VMO while both object locks are held.
+  void CopyNameLocked(const VmObject* src) TA_REQ(lock()) TA_REQ(src->lock());
 
   // Performs the requested cache op against a physical address range. The requested physical range
   // must be accessible via the physmap.
@@ -419,9 +374,9 @@ class VmObject : public fbl::ContainableBaseClasses<
   uint32_t mapping_list_len_ TA_GUARDED(lock()) = 0;
   uint32_t children_list_len_ TA_GUARDED(ChildListLock::Get()) = 0;
 
-  // The user-friendly VMO name. For debug purposes only. That
+  // The user-friendly VMO name (null-terminated, zero-padded). For debug purposes only. That
   // is, there is no mechanism to get access to a VMO via this name.
-  fbl::Name<ZX_MAX_NAME_LEN, fbl::ThreadSafe::No> name_ TA_GUARDED(lock());
+  char name_[ZX_MAX_NAME_LEN] TA_GUARDED(lock()) = {};
 
   static constexpr uint64_t MAX_SIZE = VmPageList::MAX_SIZE;
   // Ensure that MAX_SIZE + kPageSize doesn't overflow so no VmObjects
@@ -429,15 +384,9 @@ class VmObject : public fbl::ContainableBaseClasses<
   static_assert(MAX_SIZE <= RoundDownPageSize(UINT64_MAX) - kPageSize);
   static_assert(MAX_SIZE % kPageSize == 0);
 
-  // Usage of this lock happens on VmObject creation/deletion in situations where we are also either
-  // manipulating the heap and/or the AllVmosList lock. As such this lock does not end up receiving
-  // any contention, due to both being an infrequent operation and already effectively serialized by
-  // the aforementioned other global locks.
-  // This lock is expected to be acquired before the VMO lock.
-  DECLARE_SINGLETON_MUTEX(ChildObserverLock);
-
-  // This member, if not null, is used to signal the user facing Dispatcher.
-  VmObjectChildObserver* child_observer_ TA_GUARDED(ChildObserverLock::Get()) = nullptr;
+  // This member, if not null, is used to signal the user facing Dispatcher. Guarded by the
+  // Rust-owned singleton `VmObject::ChildObserverLock`.
+  VmObjectChildObserver* child_observer_ = nullptr;
 
   VmDeferredDeleter deferred_deleter_;
 
@@ -458,10 +407,6 @@ struct VmObjectTypeTag;
 template <>
 struct VmObjectTypeTag<VmObjectPaged> {
   static constexpr bool PAGED = true;
-};
-template <>
-struct VmObjectTypeTag<VmObjectPhysical> {
-  static constexpr bool PAGED = false;
 };
 }  // namespace internal
 

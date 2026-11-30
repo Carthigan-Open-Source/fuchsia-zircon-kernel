@@ -27,8 +27,6 @@ extern "C" VmObjectPhysical* cpp_vm_object_physical_alloc(paddr_t base, uint64_t
 // VMO representing a physical range of memory
 class VmObjectPhysical final : private VmObject {
  public:
-  using VmObject::ChildType;
-
   // Reference counting is inherited from the private `VmObject` base, so
   // `fbl::RefPtr<VmObjectPhysical>` and `fbl::RefPtr<VmObject>` share a single reference count.
   using VmObject::AddRef;
@@ -41,24 +39,6 @@ class VmObjectPhysical final : private VmObject {
     }
     return nullptr;
   }
-  static VmObjectPhysical* FromVmObject(VmObject* vmo) {
-    DEBUG_ASSERT(vmo && !vmo->is_paged());
-    return static_cast<VmObjectPhysical*>(vmo);
-  }
-  static const VmObjectPhysical* FromVmObject(const VmObject* vmo) {
-    DEBUG_ASSERT(vmo && !vmo->is_paged());
-    return static_cast<const VmObjectPhysical*>(vmo);
-  }
-
-  Lock<CriticalMutex>* get_lock() const;
-  Lock<CriticalMutex>* lock() const TA_RET_CAP(get_lock()) { return get_lock(); }
-  Lock<CriticalMutex>& lock_ref() const TA_RET_CAP(get_lock()) { return *get_lock(); }
-
-  ChildType child_type() const { return is_slice() ? ChildType::kSlice : ChildType::kNotChild; }
-  bool is_slice() const;
-  uint64_t parent_user_id() const;
-
-  uint64_t size_locked() const;
 
  private:
   // private constructor (allocated via cpp_vm_object_physical_alloc())
@@ -67,7 +47,6 @@ class VmObjectPhysical final : private VmObject {
   // private destructor, only called from refptr / VmObject::fbl_recycle
   ~VmObjectPhysical();
   friend fbl::RefPtr<VmObjectPhysical>;
-  friend class VmObject;
   friend void ::cpp_vm_object_physical_free(VmObjectPhysical* vmo);
   friend VmObjectPhysical* ::cpp_vm_object_physical_alloc(paddr_t base, uint64_t size,
                                                           bool is_slice, uint64_t parent_user_id);

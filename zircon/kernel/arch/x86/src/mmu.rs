@@ -2229,7 +2229,7 @@ impl X86ArchVmAspace {
 /// Manages instruction cache consistency across modified code mappings on x86-64.
 #[repr(C)]
 #[derive(Default, pin_init::Zeroable)]
-pub(super) struct X86VmICacheConsistencyManager {
+pub struct X86VmICacheConsistencyManager {
     serialize: bool,
 }
 
@@ -2242,13 +2242,13 @@ impl Drop for X86VmICacheConsistencyManager {
 impl X86VmICacheConsistencyManager {
     /// Marks that instruction serialization is required before executing newly written code.
     #[inline]
-    pub(super) fn sync_addr(&mut self, _start: usize, _len: usize) {
+    pub fn sync_addr(&mut self, _start: usize, _len: usize) {
         self.serialize = true;
     }
 
     /// Executes a serializing instruction if any ranges were queued via [`Self::sync_addr`].
     #[inline]
-    pub(super) fn finish(&mut self) {
+    pub fn finish(&mut self) {
         if !self.serialize {
             return;
         }

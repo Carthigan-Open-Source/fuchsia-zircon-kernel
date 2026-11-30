@@ -182,6 +182,8 @@ class X86VmICacheConsistencyManager final : public ArchVmICacheConsistencyManage
 
   void Finish() override { rust_x86_icache_finish(rust_state_); }
 
+  void* rust_state() { return &rust_state_; }
+
  private:
   X86ICacheState rust_state_ = {};
 };

@@ -47,7 +47,7 @@ pub unsafe fn platform_early_init() {
     }
     #[cfg(target_arch = "riscv64")]
     // SAFETY: The caller upholds `generic_riscv64::platform::platform_early_init`'s
-    // single-threaded early-boot, `pmm_node_init`, and hand-off preconditions.
+    // single-threaded early-boot, `arch_early_init`, `pmm_node_init`, and hand-off preconditions.
     unsafe {
         crate::generic_riscv64::platform::platform_early_init();
     }

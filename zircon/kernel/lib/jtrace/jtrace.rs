@@ -547,9 +547,10 @@ pub fn jtrace_init() {
     // constructors have been called. Do not add any behavior which depends on
     // global ctors at this point in the code.
     if !IS_PERSISTENT {
-        // SAFETY: `jtrace_init` is called once during single-core early boot, and
+        // SAFETY: `jtrace_init` is called once during single-core early boot,
         // `NonPersistentBuffer::get()` returns a static 8-byte aligned zero-initialized live
-        // buffer.
+        // buffer, and `!IS_PERSISTENT` means `JTraceConfig::IS_PERSISTENT == IsPersistent::No` so
+        // persistent cache-cleaning preconditions do not apply.
         unsafe {
             G_TRACE.set_location(NonPersistentBuffer::get());
         }
@@ -579,15 +580,21 @@ pub unsafe fn jtrace_set_after_thread_init_early() {
 ///
 /// The caller must ensure that this function is not called concurrently with itself or
 /// `jtrace_dump(TraceBufferType::Recovered)`. If `ptr` is non-null, properly aligned, and `len`
-/// is large enough to hold at least one entry, the caller must ensure that `ptr` refers to a live
-/// (not freed) object/allocation of `len` initialized (e.g. zero-initialized or previously
-/// initialized persistent RAM) readable and writable bytes that remains valid for the lifetime of
-/// the kernel.
+/// is large enough to hold at least one entry, the caller must ensure that:
+/// - `ptr` refers to a live (not freed) object/allocation of `len` initialized (e.g.
+///   zero-initialized or previously initialized persistent RAM) readable and writable bytes that
+///   remains valid for the lifetime of the kernel.
+/// - When `IS_PERSISTENT` is true, architectural CPU and cache feature initialization has
+///   completed, and the outward range aligned to the architectural data cache line size covering
+///   `[ptr, ptr + len)` does not wrap around `usize` and remains a valid mapped kernel virtual
+///   address range for the lifetime of the kernel.
 pub unsafe fn jtrace_set_location(ptr: *mut c_void, len: usize) {
     if TARGET_BUFFER_SIZE == 0 {
         return;
     }
-    // SAFETY: Caller upholds the buffer validity, initialization, and lifetime preconditions.
+    // SAFETY: Caller upholds the buffer validity, initialization, lifetime, and (when
+    // `IS_PERSISTENT` is true) CPU/cache feature initialization and outward cache-line-aligned
+    // range preconditions.
     unsafe {
         G_TRACE.set_location((ptr.cast::<u8>(), len));
     }

@@ -25,6 +25,8 @@ enum class Riscv64AspaceType : uint8_t {
 
 using Riscv64AspaceState =
     OpaqueStorage<kRiscv64ArchVmAspaceStateSize, kRiscv64ArchVmAspaceStateAlign>;
+using Riscv64ICacheState = OpaqueStorage<kRiscv64VmICacheConsistencyManagerStateSize,
+                                         kRiscv64VmICacheConsistencyManagerStateAlign>;
 
 // Every `aspace` argument is the C++ object's `rust_aspace_` storage.
 extern "C" {
@@ -63,8 +65,8 @@ size_t rust_riscv64_aspace_pick_spot(Riscv64AspaceState* aspace, size_t base, si
                                      size_t align, size_t size, arch_mmu_flags_t mmu_flags);
 Riscv64AspaceType rust_riscv64_aspace_type_from_flags(arch_mmu_flags_t mmu_flags);
 
-void rust_riscv64_icache_sync_addr(vaddr_t start, size_t len);
-void rust_riscv64_icache_finish();
+void rust_riscv64_icache_sync_addr(Riscv64ICacheState& state, vaddr_t start, size_t len);
+void rust_riscv64_icache_finish(Riscv64ICacheState& state);
 }  // extern "C"
 
 // The Rust side mirrors these as `#[repr(u8)]` enums and they are passed across the
@@ -194,18 +196,14 @@ class Riscv64VmICacheConsistencyManager final : public ArchVmICacheConsistencyMa
   Riscv64VmICacheConsistencyManager() = default;
   ~Riscv64VmICacheConsistencyManager() override { Finish(); }
   void SyncAddr(vaddr_t start, size_t len) override {
-    rust_riscv64_icache_sync_addr(start, len);
-    need_invalidate_ = true;
+    rust_riscv64_icache_sync_addr(rust_state_, start, len);
   }
-  void Finish() override {
-    if (need_invalidate_) {
-      rust_riscv64_icache_finish();
-      need_invalidate_ = false;
-    }
-  }
+  void Finish() override { rust_riscv64_icache_finish(rust_state_); }
+
+  void* rust_state() { return &rust_state_; }
 
  private:
-  bool need_invalidate_ = false;
+  Riscv64ICacheState rust_state_ = {};
 };
 
 using ArchVmAspace = Riscv64ArchVmAspace;

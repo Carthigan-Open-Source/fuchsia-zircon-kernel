@@ -2629,7 +2629,10 @@ impl<'a> LookupCursor<'a> {
         // cache operation is pointless.
         // The paged_ref could be null if the VmObjectPaged has been destroyed.
         if let Some(paged) = target.get_paged_backlink_locked(&self.token)
-            && paged.vmo().get_mapping_cache_policy_locked(&self.token) != ARCH_MMU_FLAG_CACHED
+            // SAFETY: `paged` is `target`'s paged backlink so it shares `target`'s object lock,
+            // which `self.token` witnesses.
+            && unsafe { paged.vmo().get_mapping_cache_policy_locked(&self.token) }
+                != ARCH_MMU_FLAG_CACHED
         {
             core::hint::cold_path();
             // SAFETY: Two operations. `out_page.paddr()`: `out_page` was just added to `target`,
@@ -2731,10 +2734,14 @@ impl<'a> LookupCursor<'a> {
         if let Some(paged) = owner.get_paged_backlink_locked(owner_token) {
             vmo_debug_info.vmo_id = paged.vmo().user_id();
             // Write the name in place, rather than into a second buffer that is then copied.
-            paged.vmo().get_name_locked(
-                zerocopy::IntoBytes::as_mut_bytes(&mut vmo_debug_info.vmo_name),
-                owner_token,
-            );
+            // SAFETY: `paged` is `owner`'s paged backlink so it shares `owner`'s object lock,
+            // which `owner_token` witnesses.
+            unsafe {
+                paged.vmo().get_name_locked(
+                    zerocopy::IntoBytes::as_mut_bytes(&mut vmo_debug_info.vmo_name),
+                    owner_token,
+                );
+            }
         }
 
         // Try and batch more pages up to `max_request_pages`.
@@ -4249,10 +4256,14 @@ impl VmCowPages {
     }
 
     #[inline]
+    pub fn lock_raw(&self) -> *mut VmCowPagesLock {
+        // SAFETY: `self.as_raw()` points to a live `VmCowPages`.
+        unsafe { bindings::cpp_vm_cow_pages_get_lock(self.as_raw()) }.cast()
+    }
+
+    #[inline]
     pub fn lock_ref(&self) -> &VmCowPagesLock {
-        // SAFETY: `self.as_raw()` points to a live VmCowPages.
-        let lock = unsafe { bindings::cpp_vm_cow_pages_get_lock(self.as_raw()) };
-        let lock: *mut VmCowPagesLock = lock.cast();
+        let lock = self.lock_raw();
         // SAFETY: `lock` is valid for reads for the lifetime of `self`.
         unsafe { lock.as_ref_unchecked() }
     }
@@ -6441,10 +6452,14 @@ impl VmCowPages {
         if let Some(paged_ref) = self.get_paged_backlink_locked(token) {
             vmo_debug_info.vmo_id = paged_ref.vmo().user_id();
             // Write the name in place, rather than into a second buffer that is then copied.
-            paged_ref.vmo().get_name_locked(
-                zerocopy::IntoBytes::as_mut_bytes(&mut vmo_debug_info.vmo_name),
-                token,
-            );
+            // SAFETY: `paged_ref` is `self`'s paged backlink so it shares `self`'s object lock,
+            // which `token` witnesses.
+            unsafe {
+                paged_ref.vmo().get_name_locked(
+                    zerocopy::IntoBytes::as_mut_bytes(&mut vmo_debug_info.vmo_name),
+                    token,
+                );
+            }
         }
         let status = page_source.request_dirty_transition(
             page_request.get(),
@@ -9166,10 +9181,12 @@ impl VmCowPages {
                     // typically used by drivers and tends to back large buffers, so avoid wasted
                     // work.
                     if !cannot_reclaim && let Some(paged) = self.get_paged_backlink_locked(token) {
-                        cannot_reclaim = (paged.vmo().get_mapping_cache_policy_locked(token)
-                            as u32
-                            & ZX_CACHE_POLICY_MASK)
-                            != ZX_CACHE_POLICY_CACHED;
+                        // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object
+                        // lock, which `token` witnesses.
+                        cannot_reclaim =
+                            (unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } as u32
+                                & ZX_CACHE_POLICY_MASK)
+                                != ZX_CACHE_POLICY_CACHED;
                     }
                     // SAFETY: `page` is owned by `self` and already in a page queue.
                     unsafe {
@@ -9265,10 +9282,12 @@ impl VmCowPages {
                     // typically used by drivers and tends to back large buffers, so avoid wasted
                     // work.
                     if !cannot_reclaim && let Some(paged) = self.get_paged_backlink_locked(token) {
-                        cannot_reclaim = (paged.vmo().get_mapping_cache_policy_locked(token)
-                            as u32
-                            & ZX_CACHE_POLICY_MASK)
-                            != ZX_CACHE_POLICY_CACHED;
+                        // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object
+                        // lock, which `token` witnesses.
+                        cannot_reclaim =
+                            (unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } as u32
+                                & ZX_CACHE_POLICY_MASK)
+                                != ZX_CACHE_POLICY_CACHED;
                     }
                     // SAFETY: `page` is owned by `self` and not yet in any page queue.
                     unsafe {
@@ -10915,7 +10934,9 @@ impl VmCowPages {
         // contents instead of stale physical DRAM and dirty physmap cache lines cannot later
         // clobber uncached writes.
         if let Some(paged) = self.get_paged_backlink_locked(token)
-            && paged.vmo().get_mapping_cache_policy_locked(token) != ARCH_MMU_FLAG_CACHED
+            // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object lock, which
+            // `token` witnesses.
+            && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } != ARCH_MMU_FLAG_CACHED
         {
             core::hint::cold_path();
             // SAFETY: Two operations. `page.paddr()`: `page` is in `self`'s page list while `token`
@@ -11722,7 +11743,11 @@ fn vmo_name_locked<'a>(
     buf: &'a mut [u8; zx_types::ZX_MAX_NAME_LEN],
 ) -> &'a str {
     if let Some(paged) = cow.get_paged_backlink_locked(token) {
-        paged.vmo().get_name_locked(buf, token);
+        // SAFETY: `paged` is `cow`'s paged backlink so it shares `cow`'s object lock, which
+        // `token` witnesses.
+        unsafe {
+            paged.vmo().get_name_locked(buf, token);
+        }
     }
     let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     let slice = &buf[..len];
@@ -12876,21 +12901,6 @@ unsafe extern "C" fn rust_vm_cow_pages_debug_get_parent(
         Some(parent) => RefPtr::into_raw(parent).cast_mut().cast::<bindings::VmCowPages>(),
         None => ptr::null_mut(),
     }
-}
-
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages`, and the caller must hold `cow.lock()` with no
-///   conflicting Rust borrow of the state it guards live.
-/// * This acquires the lock of each ancestor of `cow` in turn, so the caller must not hold any of
-///   them and must be in a blockable thread context, with no spinlocks held and no active
-///   `ChainLockTransaction`. Under lockdep, the caller must not hold any `VmCowPages` lock whose
-///   order is at or above the `lock_order()` of `cow`'s parent.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_debug_lookup_depth_locked(cow: &VmCowPages) -> u32 {
-    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
-    let token = unsafe { LockToken::new() };
-    cow.debug_lookup_depth_locked(&token)
 }
 
 /// Initializes `cursor` as a `LookupCursor` over `[offset, offset + len)` of `target`, which must

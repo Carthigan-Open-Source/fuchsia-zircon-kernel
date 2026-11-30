@@ -10,9 +10,10 @@ use crate::kernel::types::VAddr;
 /// VM feature bit indicating that execute-only memory (XOM) mappings are supported.
 pub const ZX_VM_FEATURE_CAN_MAP_XOM: u32 = 1 << 0;
 
+// SAFETY: Declarations match the C/assembly definitions in `zircon/kernel/arch/arch_ffi.cc` and
+// per-architecture assembly files with matching C ABI signatures.
 unsafe extern "C" {
     fn arch_zero_page(va: *mut core::ffi::c_void);
-    fn arch_clean_cache_range(start: usize, len: usize);
     fn cpp_arch_vm_features() -> u32;
     fn cpp_arch_cpu_features() -> u32;
     fn cpp_arch_cpu_sve_features() -> u32;
@@ -119,17 +120,102 @@ pub fn icache_line_size() -> u32 {
 
 /// Cleans the data cache for `[start, start + len)`.
 ///
+/// `len == 0` is a no-op.
+///
 /// # Safety
 ///
-/// `[start, start + len)` must be a valid mapped kernel address range for the duration of the call.
+/// - Architectural CPU and cache feature initialization must have completed before calling this
+///   function.
+/// - If `len != 0`, the outward range aligned to the architectural data cache line size covering
+///   `[start, start + len)` must not wrap around `usize` and must remain a valid mapped kernel
+///   address range for the duration of the call.
 #[inline(always)]
 pub unsafe fn clean_cache_range(start: *const u8, len: usize) {
-    // SAFETY: Caller guarantees `[start, start + len)` is a valid mapped kernel address range.
-    // Exposing provenance allows the C/assembly implementation to cast the integer address back to
-    // a pointer and observe prior stores.
-    unsafe {
-        arch_clean_cache_range(start.expose_provenance(), len);
+    if len == 0 {
+        return;
     }
+    let addr = start.expose_provenance();
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: Caller guarantees early feature init completed and the cache-line-aligned range
+    // covering `[start, start + len)` does not wrap and remains mapped in kernel memory.
+    unsafe {
+        super::x86::cache::arch_clean_cache_range(addr, len);
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: Caller guarantees early feature init completed and the cache-line-aligned range
+    // covering `[start, start + len)` does not wrap and remains mapped in kernel memory.
+    unsafe {
+        super::arm64::cache::clean_dcache_range(addr, len);
+    }
+    #[cfg(target_arch = "riscv64")]
+    super::riscv64::cache::arch_clean_cache_range(addr, len);
+}
+
+/// Cleans and invalidates the data cache for `[start, start + len)`.
+///
+/// `len == 0` is a no-op.
+///
+/// # Safety
+///
+/// - Architectural CPU and cache feature initialization must have completed before calling this
+///   function.
+/// - If `len != 0`, the outward range aligned to the architectural data cache line size covering
+///   `[start, start + len)` must not wrap around `usize` and must remain a valid mapped kernel
+///   address range for the duration of the call.
+#[inline(always)]
+pub unsafe fn clean_invalidate_cache_range(start: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let addr = start.expose_provenance();
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: Caller guarantees early feature init completed and the cache-line-aligned range
+    // covering `[start, start + len)` does not wrap and remains mapped in kernel memory.
+    unsafe {
+        super::x86::cache::arch_clean_invalidate_cache_range(addr, len);
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: Caller guarantees early feature init completed, `len != 0`, and the
+    // cache-line-aligned range covering `[start, start + len)` does not wrap and remains mapped
+    // in kernel memory.
+    unsafe {
+        super::arm64::cache::arch_clean_invalidate_cache_range(addr, len);
+    }
+    #[cfg(target_arch = "riscv64")]
+    super::riscv64::cache::arch_clean_invalidate_cache_range(addr, len);
+}
+
+/// Invalidates the data cache for `[start, start + len)`.
+///
+/// `len == 0` is a no-op.
+///
+/// # Safety
+///
+/// - Architectural CPU and cache feature initialization must have completed before calling this
+///   function.
+/// - If `len != 0`, the outward range aligned to the architectural cache writeback granule (on
+///   arm64, `CTR_EL0.CWG`, up to 2 KiB and at least the data cache line size) covering
+///   `[start, start + len)` must not wrap around `usize` and must remain a valid mapped kernel
+///   address range for the duration of the call.
+/// - Invalidating cache lines may discard dirty data across that outward writeback granule; no
+///   concurrent or uncleaned CPU writes may share any cache line in that range.
+#[inline(always)]
+pub unsafe fn invalidate_cache_range(start: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let addr = start.expose_provenance();
+    #[cfg(target_arch = "x86_64")]
+    super::x86::cache::arch_invalidate_cache_range(addr, len);
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: Caller guarantees early feature init completed and the outward writeback granule
+    // covering `[start, start + len)` does not wrap, remains mapped in kernel memory, and has no
+    // concurrent or uncleaned writes to preserve.
+    unsafe {
+        super::arm64::cache::invalidate_dcache_range(addr, len);
+    }
+    #[cfg(target_arch = "riscv64")]
+    super::riscv64::cache::arch_invalidate_cache_range(addr, len);
 }
 
 /// Synchronizes the instruction and data caches for `[start, start + len)`.

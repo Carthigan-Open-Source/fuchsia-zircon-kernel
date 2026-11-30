@@ -113,16 +113,16 @@ unsafe impl Send for VmObjectPhysical {}
 // races or unsynchronized interior mutation:
 // - `vmo`: `canary`, `options`, and struct padding are immutable while live; `ref_count`
 //   (`fbl::RefCounted`) and `user_id` (`RelaxedAtomicU64`) use atomic operations;
-//   `global_list_node` (`DoublyLinkedListNode`, private `GlobalListTag`) and `deferred_deleter`
+//   `child_list_node` (`DoublyLinkedListNode`, private `ChildListTag`), `global_list_node`
+//   (`DoublyLinkedListNode`, private `GlobalListTag`), and `deferred_deleter`
 //   (`SinglyLinkedListNode`, private `DeferredDeleteTag`) are private intrusive list nodes backed
-//   by internal `UnsafeCell`s and accessed only under the singleton `ALL_VMOS.lock`
-//   (`VmObjectAllVmosLockClass`) and `VmDeferredDeleter::DeferredDeleteLock` (`DEFERRED_DELETER`),
-//   respectively; and every remaining field mutated while live (`cache_policy`,
-//   `mapping_list_root`, `mapping_list_len`, and `name` under this VMO's `lock`;
-//   `child_list_node`, `children_list_head`, and `children_list_len` under the singleton
-//   `VmObject::ChildListLock`; and `child_observer` under the singleton
-//   `VmObject::ChildObserverLock`) lives inside `KCell` (`UnsafeCell`) and is accessed only while
-//   holding its respective mutex.
+//   by internal `UnsafeCell`s and accessed only under the singleton `VmObject::ChildListLock`,
+//   `ALL_VMOS.lock` (`VmObjectAllVmosLockClass`), and `VmDeferredDeleter::DeferredDeleteLock`
+//   (`DEFERRED_DELETER`), respectively; and every remaining field mutated while live
+//   (`cache_policy`, `mapping_list`, `mapping_list_len`, and `name` under this VMO's `lock`;
+//   `children_list` and `children_list_len` under the singleton `VmObject::ChildListLock`; and
+//   `child_observer` under the singleton `CHILD_OBSERVER_LOCK` (`VmObjectChildObserverLockClass`))
+//   lives inside `KCell` (`UnsafeCell`) and is accessed only while holding its respective mutex.
 // - `lock`: `KMutex<VmObjectPhysicalLockClass, TrackedCriticalMutex>` is `Sync`
 //   (`TrackedCriticalMutex: Sync`), internally synchronizing concurrent lock acquisitions across
 //   Rust and C++.
@@ -261,8 +261,8 @@ impl VmObjectPhysical {
     pub fn into_vm_object(this: RefPtr<Self>) -> RefPtr<VmObject> {
         // SAFETY: `vmo` is at offset 0 of `VmObjectPhysical` (asserted above) and shares the exact
         // same `RefCountedUpgradeable` counter (`VmObjectPhysical::ref_count` forwards to
-        // `VmObject::ref_count`). `VmObject::recycle` delegates to `VmObject::fbl_recycle()`,
-        // which deletes the derived `VmObjectPhysical` just as `VmObjectPhysical::recycle` does.
+        // `VmObject::ref_count`). `VmObject::recycle` dispatches directly to
+        // `VmObjectPhysical::recycle` when `!is_paged()`, deleting the derived `VmObjectPhysical`.
         // `RefPtr::cast` consumes `this` without dereferencing, preserving the full
         // `VmObjectPhysical` allocation provenance.
         unsafe { this.cast::<VmObject>() }
@@ -288,6 +288,12 @@ impl VmObjectPhysical {
             return Err(Status::OUT_OF_RANGE);
         }
         Ok(PAddr(self.base.0 + (offset as usize)))
+    }
+
+    /// Returns a raw pointer to this physical VMO's object lock (`VmObjectMutex`).
+    #[inline]
+    pub(super) fn lock_raw(&self) -> *mut VmObjectMutex {
+        self.lock.to_mut_ptr().cast()
     }
 
     /// Initializes `vmo.cache_policy` on a newly constructed, unpublished `VmObjectPhysical`.
@@ -466,13 +472,15 @@ impl VmObjectInterface for VmObjectPhysical {
         // If the cache policy is already configured on this VMO and matches
         // the requested policy then this is a no-op. This is a common practice
         // in the serialio and magma drivers.
-        if cache_policy == self.vmo.get_mapping_cache_policy_locked(guard.token()) {
+        // SAFETY: `guard` holds `self.lock_ref()`.
+        if cache_policy == unsafe { self.vmo.get_mapping_cache_policy_locked(guard.token()) } {
             return Ok(());
         }
 
         // If this VMO is mapped already or is a slice, it is not safe to allow its caching policy
         // to change.
-        if self.is_slice || self.vmo.num_mappings_locked(guard.token()) != 0 {
+        // SAFETY: `guard` holds `self.lock_ref()`.
+        if self.is_slice || unsafe { self.vmo.num_mappings_locked(guard.token()) } != 0 {
             core::hint::cold_path();
             return Err(Status::BAD_STATE);
         }
@@ -557,7 +565,8 @@ impl VmObjectInterface for VmObjectPhysical {
             ksync::lock!(let guard = self.lock_ref().lock());
 
             // Inherit the current cache policy
-            let cache_policy = self.vmo.get_mapping_cache_policy_locked(guard.token());
+            // SAFETY: `guard` holds `self.lock_ref()`.
+            let cache_policy = unsafe { self.vmo.get_mapping_cache_policy_locked(guard.token()) };
             // SAFETY: `vmo` is the sole, unpublished reference just returned by `Self::alloc`
             // (carrying full enclosing write provenance). By `get_mapping_cache_policy_locked`'s
             // `# Safety-usable invariant`, `cache_policy` contains only `ZX_CACHE_POLICY_MASK`
@@ -640,7 +649,7 @@ impl HasRefCount for VmObjectPhysical {
 // fields (e.g., when it came from `RefPtr::from_ref`), so recovering the C++ allocation's exposed
 // provenance before calling `cpp_vm_object_physical_free` allows C++ to soundly destroy and
 // deallocate the object even under cross-language LTO. `cpp_vm_object_physical_free` deletes the
-// complete `VmObjectPhysical`, which is the same object `VmObject::fbl_recycle` deletes when the
+// complete `VmObjectPhysical`, which is the same path `VmObject::recycle` dispatches to when the
 // last reference is a `RefPtr<VmObject>`.
 unsafe impl Recyclable for VmObjectPhysical {
     unsafe fn recycle(ptr: NonNull<Self>) {
@@ -764,43 +773,6 @@ unsafe extern "C" fn rust_vm_object_physical_destroy(vmo: *mut VmObjectPhysical)
         core::ptr::drop_in_place(&raw mut (*vmo).parent);
         core::ptr::drop_in_place(&raw mut (*vmo).lock);
     }
-}
-
-/// Returns a raw pointer to `vmo`'s lock for C++.
-///
-/// The returned `*mut KMutex` is valid only while `vmo` remains live and pinned (until
-/// [`rust_vm_object_physical_destroy`]).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `vm_object_physical.cc`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_object_physical_get_lock(
-    vmo: &VmObjectPhysical,
-) -> *mut KMutex<VmObjectPhysicalLockClass, TrackedCriticalMutex> {
-    vmo.lock.to_mut_ptr()
-}
-
-/// Returns the size of `vmo` in bytes for C++.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `vm_object_physical.cc`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_object_physical_get_size(vmo: &VmObjectPhysical) -> u64 {
-    vmo.size
-}
-
-/// Returns whether `vmo` is a child slice for C++.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `vm_object_physical.cc`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_object_physical_get_is_slice(vmo: &VmObjectPhysical) -> bool {
-    vmo.is_slice
-}
-
-/// Returns the parent user ID of `vmo` for C++.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `vm_object_physical.cc`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_object_physical_get_parent_user_id(vmo: &VmObjectPhysical) -> u64 {
-    vmo.parent_user_id
 }
 
 /// Takes and clears `vmo`'s parent reference, returning it as an exported raw pointer (or null).

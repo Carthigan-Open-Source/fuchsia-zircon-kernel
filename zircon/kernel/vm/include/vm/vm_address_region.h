@@ -208,43 +208,6 @@ class VmMapping final : public fbl::RefCounted<VmMapping>, public fbl::Recyclabl
   zx_status_t DebugProtect(vaddr_t base, size_t size, arch_mmu_flags_t new_arch_mmu_flags)
       TA_EXCL(lock());
 
-  // APIs intended for use by VmObject
-
-  // |assert_object_lock| exists to satisfy clang capability analysis since there are circumstances
-  // when the object lock is actually being held, but it was not acquired by dereferencing the
-  // object. In this scenario we need to explain to the analysis that the lock held is actually the
-  // same as the object lock, and even though we otherwise have no intention of using the object,
-  // the only way to do this is to notionally dereference it to compare the lock.
-  // Since this is asserting that the lock is held, and not just returning a reference to the lock,
-  // this method is logically correct since the object pointer itself is only modified if the
-  // object lock is held.
-  void assert_object_lock() const TA_ASSERT(object_locked()->lock()) TA_NO_THREAD_SAFETY_ANALYSIS {
-    AssertHeld(object_locked()->lock_ref());
-  }
-
-  enum UnmapOptions : uint8_t {
-    kNone = 0u,
-    OnlyHasZeroPages = (1u << 0),
-    Harvest = (1u << 1),
-  };
-
-  // Unmap any pages that map the passed in vmo range from the arch aspace.
-  // May not intersect with this range.
-  // If |options| has OnlyHasZeroPages then the caller is asserting that it knows that any mappings
-  // in the region will only be for the shared zero page.
-  void AspaceUnmapLockedObject(uint64_t offset, uint64_t len, UnmapOptions options) const
-      TA_REQ(object_locked()->lock());
-
-  // Removes any writeable mappings for the passed in vmo range from the arch aspace.
-  // May fall back to unmapping pages from the arch aspace if necessary.
-  void AspaceRemoveWriteLockedObject(uint64_t offset, uint64_t len) const
-      TA_REQ(object_locked()->lock());
-
-  // Checks if this is a kernel mapping within the given VMO range, which would be an error to be
-  // unpinning.
-  void AspaceDebugUnpinLockedObject(uint64_t offset, uint64_t len) const
-      TA_REQ(object_locked()->lock());
-
  private:
   VmMapping() = delete;
   ~VmMapping() = delete;
@@ -253,8 +216,6 @@ class VmMapping final : public fbl::RefCounted<VmMapping>, public fbl::Recyclabl
 
   friend class fbl::Recyclable<VmMapping>;
   void fbl_recycle();
-
-  const fbl::RefPtr<VmObject>& object_locked() const TA_REQ(lock());
 };
 
 extern "C" {
@@ -262,19 +223,12 @@ zx_status_t rust_vm_mapping_destroy(VmMapping* mapping);
 vaddr_t rust_vm_mapping_base(const VmMapping* mapping);
 size_t rust_vm_mapping_size(const VmMapping* mapping);
 const fbl::RefPtr<VmAspace>* rust_vm_mapping_aspace(const VmMapping* mapping);
-const fbl::RefPtr<VmObject>* rust_vm_mapping_object(const VmMapping* mapping);
 uint64_t rust_vm_mapping_object_offset(const VmMapping* mapping);
 void rust_vm_mapping_recycle(VmMapping* mapping);
 zx_status_t rust_vm_mapping_map_range(VmMapping* mapping, size_t offset, size_t len, bool commit,
                                       bool ignore_existing);
 zx_status_t rust_vm_mapping_debug_protect(VmMapping* mapping, vaddr_t base, size_t size,
                                           arch_mmu_flags_t new_arch_mmu_flags);
-void rust_vm_mapping_aspace_unmap_locked_object(const VmMapping* mapping, uint64_t offset,
-                                                uint64_t len, VmMapping::UnmapOptions options);
-void rust_vm_mapping_aspace_remove_write_locked_object(const VmMapping* mapping, uint64_t offset,
-                                                       uint64_t len);
-void rust_vm_mapping_aspace_debug_unpin_locked_object(const VmMapping* mapping, uint64_t offset,
-                                                      uint64_t len);
 }
 
 inline void VmMapping::fbl_recycle() { rust_vm_mapping_recycle(this); }
@@ -284,9 +238,6 @@ inline size_t VmMapping::size() const { return rust_vm_mapping_size(this); }
 inline const fbl::RefPtr<VmAspace>& VmMapping::aspace() const {
   return *rust_vm_mapping_aspace(this);
 }
-inline const fbl::RefPtr<VmObject>& VmMapping::object_locked() const {
-  return *rust_vm_mapping_object(this);
-}
 inline uint64_t VmMapping::object_offset() const { return rust_vm_mapping_object_offset(this); }
 inline zx_status_t VmMapping::MapRange(size_t offset, size_t len, bool commit,
                                        bool ignore_existing) {
@@ -295,16 +246,6 @@ inline zx_status_t VmMapping::MapRange(size_t offset, size_t len, bool commit,
 inline zx_status_t VmMapping::DebugProtect(vaddr_t base, size_t size,
                                            arch_mmu_flags_t new_arch_mmu_flags) {
   return rust_vm_mapping_debug_protect(this, base, size, new_arch_mmu_flags);
-}
-inline void VmMapping::AspaceUnmapLockedObject(uint64_t offset, uint64_t len,
-                                               UnmapOptions options) const {
-  rust_vm_mapping_aspace_unmap_locked_object(this, offset, len, options);
-}
-inline void VmMapping::AspaceRemoveWriteLockedObject(uint64_t offset, uint64_t len) const {
-  rust_vm_mapping_aspace_remove_write_locked_object(this, offset, len);
-}
-inline void VmMapping::AspaceDebugUnpinLockedObject(uint64_t offset, uint64_t len) const {
-  rust_vm_mapping_aspace_debug_unpin_locked_object(this, offset, len);
 }
 
 // Now that VmAddressRegion is defined, finish declaring inline methods that use it.

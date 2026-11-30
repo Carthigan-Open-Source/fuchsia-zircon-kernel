@@ -67,7 +67,7 @@ library_headers("headers") {
     # <vm/vm_page_list.h> has #include <ktl/unique_ptr.h>.
     "//zircon/kernel/lib/ktl:headers",
 
-    # <vm/vm_object.h> has #include <fbl/name.h>.
+    # <vm/vm_object.h> has #include <fbl/ref_ptr.h>.
     "//zircon/kernel/lib/fbl:headers",
 
     # <vm/vm_object.h> has #include <lib/user_copy/user_ptr.h>.
@@ -448,7 +448,6 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "VmAddressRegionSubregionsCursor",
     "VmMappingProtectionRanges",
     "VmMappingProtectionRangesCursor",
-    "VmMapping_UnmapOptions",
     "arch_mmu_flags_t",
   ]
   type_blocklist = [
@@ -463,7 +462,6 @@ kernel_bindgen_crate("vm-address-region-bindings") {
     "VmMappingProtectionRanges",
     "VmMappingProtectionRangesCursor",
   ]
-  rustified_enum = [ "VmMapping_UnmapOptions" ]
   function_blocklist = [ "VmAddressRegionOrMapping_.*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
 
@@ -657,22 +655,15 @@ kernel_bindgen_crate("vm-object-bindings") {
 
   notice_year = 2026
   function_allowlist = [
-    "cpp_vm_object_add_child_locked",
-    "cpp_vm_object_add_mapping_locked",
     "cpp_vm_object_child_list_lock",
-    "cpp_vm_object_copy_name_locked",
-    "cpp_vm_object_free",
-    "cpp_vm_object_get_mapping_cache_policy",
-    "cpp_vm_object_get_mapping_cache_policy_locked",
-    "cpp_vm_object_get_name",
-    "cpp_vm_object_get_name_locked",
-    "cpp_vm_object_num_children",
-    "cpp_vm_object_num_mappings",
-    "cpp_vm_object_num_mappings_locked",
-    "cpp_vm_object_remove_mapping_locked",
-    "cpp_vm_object_set_child_observer",
-    "cpp_vm_object_set_name",
-    "cpp_vm_object_share_count",
+    "cpp_vm_object_child_observer_on_zero_child",
+    "cpp_vm_object_mapping_tree_begin",
+    "cpp_vm_object_mapping_tree_cursor_eq",
+    "cpp_vm_object_mapping_tree_cursor_get",
+    "cpp_vm_object_mapping_tree_cursor_is_valid",
+    "cpp_vm_object_mapping_tree_cursor_next",
+    "cpp_vm_object_mapping_tree_erase",
+    "cpp_vm_object_mapping_tree_insert",
   ]
   type_allowlist = [
     "EvictionHint",
@@ -680,20 +671,21 @@ kernel_bindgen_crate("vm-object-bindings") {
     "SnapshotType",
     "SupplyOptions",
     "VmDeferredDeleter",
+    "VmMappingObserver_State",
+    "VmMappingObserverState",
     "VmObject",
     "VmObject_CacheOpType",
     "VmObject_ChildType",
     "VmObject_RangeChangeOp",
     "VmObjectChildObserver",
-    "VmObjectNameStorage",
+    "VmObjectMappingTree",
+    "VmObjectMappingTreeCursor",
     "VmObjectReadWriteOptions",
     "arch_mmu_flags_t",
   ]
   type_blocklist = [
     "VmMapping",
-    "zx_status_t",
     "VmObject_AttributionCounts",
-    "VmObject_ChildObserverLock",
     "VmObject_MappingKey",
     "VmObject_MappingTree",
   ]
@@ -701,6 +693,8 @@ kernel_bindgen_crate("vm-object-bindings") {
     "VmDeferredDeleter",
     "VmObject",
     "VmObjectChildObserver",
+    "VmObjectMappingTree",
+    "VmObjectMappingTreeCursor",
   ]
   rustified_enum = [
     "Resizability",
@@ -713,6 +707,7 @@ kernel_bindgen_crate("vm-object-bindings") {
   ]
   function_blocklist = [
     "VmDeferredDeleter_.*",
+    "VmMappingObserver.*",
     "VmObject_.*",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
@@ -725,11 +720,10 @@ kernel_bindgen_crate("vm-object-bindings") {
     "VmObjectReadWriteOptions_.*",
     "VmObject_MAX_SIZE",
     "kVmObjectChildListLock.*",
+    "kVmObjectMappingTreeCursor.*",
   ]
-  deps = [ "//sdk/rust/zx-types" ]
   raw_lines = [
     "#![no_std]",
-    "use zx_types::zx_status_t;",
     "pub type VmMapping = core::ffi::c_void;",
   ]
   expect_lints = [

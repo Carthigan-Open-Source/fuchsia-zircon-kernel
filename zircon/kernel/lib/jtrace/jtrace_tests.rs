@@ -721,7 +721,9 @@ impl Tests {
         assert_true!(state.trace.hooks.check_dump_failed());
 
         // Now actually set the location of the trace storage, and check that the set stuck.
-        // SAFETY: `storage_ptr` is 8-byte aligned and `TARGET_BUFFER_SIZE` bytes long.
+        // SAFETY: `storage_ptr` points to a page-mapped kernel heap `Box<TestState<C>>` allocation
+        // (8-byte aligned, `TARGET_BUFFER_SIZE` bytes, non-wrapping outward cache-line-aligned
+        // mapped kernel range) and unit tests run single-threaded after early CPU/cache init.
         unsafe {
             state.trace.set_location((storage_ptr, C::TARGET_BUFFER_SIZE));
         }
@@ -760,7 +762,9 @@ impl Tests {
         // Create our trace instance and configure its storage.
         let state = unwrap_some!(TestState::<C>::new());
         let storage_ptr = state.storage_ptr();
-        // SAFETY: `storage_ptr` is 8-byte aligned and `TARGET_BUFFER_SIZE` bytes long.
+        // SAFETY: `storage_ptr` points to a page-mapped kernel heap `Box<TestState<C>>` allocation
+        // (8-byte aligned, `TARGET_BUFFER_SIZE` bytes, non-wrapping outward cache-line-aligned
+        // mapped kernel range) and unit tests run single-threaded after early CPU/cache init.
         unsafe {
             state.trace.set_location((storage_ptr, C::TARGET_BUFFER_SIZE));
         }
@@ -805,7 +809,9 @@ impl Tests {
         // Create our trace instance and configure its storage.
         let mut state = unwrap_some!(TestState::<C>::new());
         let storage_ptr = state.storage_ptr();
-        // SAFETY: `storage_ptr` is 8-byte aligned and `TARGET_BUFFER_SIZE` bytes long.
+        // SAFETY: `storage_ptr` points to a page-mapped kernel heap `Box<TestState<C>>` allocation
+        // (8-byte aligned, `TARGET_BUFFER_SIZE` bytes, non-wrapping outward cache-line-aligned
+        // mapped kernel range) and unit tests run single-threaded after early CPU/cache init.
         unsafe {
             state.trace.set_location((storage_ptr, C::TARGET_BUFFER_SIZE));
         }
@@ -848,7 +854,9 @@ impl Tests {
 
         state.reset_trace();
         let storage_ptr = state.storage_ptr();
-        // SAFETY: `storage_ptr` is 8-byte aligned and `TARGET_BUFFER_SIZE` bytes long.
+        // SAFETY: `storage_ptr` points to a page-mapped kernel heap `Box<TestState<C>>` allocation
+        // (8-byte aligned, `TARGET_BUFFER_SIZE` bytes, non-wrapping outward cache-line-aligned
+        // mapped kernel range) and unit tests run single-threaded after early CPU/cache init.
         unsafe {
             state.trace.set_location((storage_ptr, C::TARGET_BUFFER_SIZE));
         }
@@ -863,7 +871,9 @@ impl Tests {
         state.reset_trace();
         state.set_header_magic(0x1234_5678);
         let storage_ptr = state.storage_ptr();
-        // SAFETY: `storage_ptr` is 8-byte aligned and `TARGET_BUFFER_SIZE` bytes long.
+        // SAFETY: `storage_ptr` points to a page-mapped kernel heap `Box<TestState<C>>` allocation
+        // (8-byte aligned, `TARGET_BUFFER_SIZE` bytes, non-wrapping outward cache-line-aligned
+        // mapped kernel range) and unit tests run single-threaded after early CPU/cache init.
         unsafe {
             state.trace.set_location((storage_ptr, C::TARGET_BUFFER_SIZE));
         }
@@ -878,7 +888,9 @@ impl Tests {
         state.restore_template();
         state.set_header_wr((expected_entries_cap + 10) as u32);
         let storage_ptr = state.storage_ptr();
-        // SAFETY: `storage_ptr` is 8-byte aligned and `TARGET_BUFFER_SIZE` bytes long.
+        // SAFETY: `storage_ptr` points to a page-mapped kernel heap `Box<TestState<C>>` allocation
+        // (8-byte aligned, `TARGET_BUFFER_SIZE` bytes, non-wrapping outward cache-line-aligned
+        // mapped kernel range) and unit tests run single-threaded after early CPU/cache init.
         unsafe {
             state.trace.set_location((storage_ptr, C::TARGET_BUFFER_SIZE));
         }
@@ -900,8 +912,10 @@ impl Tests {
         // Create our trace instance and configure its storage.
         let state = unwrap_some!(TestState::<Cfg<BaseConfig>>::new());
         let storage_ptr = state.storage_ptr();
-        // SAFETY: `storage_ptr` is 8-byte aligned and `TARGET_BUFFER_SIZE` bytes long, and unit
-        // tests run after early thread initialization is complete.
+        // SAFETY: `storage_ptr` points to a page-mapped kernel heap `Box<TestState<Cfg>>`
+        // allocation (8-byte aligned, `TARGET_BUFFER_SIZE` bytes, non-wrapping outward
+        // cache-line-aligned mapped kernel range), and unit tests run after early CPU/cache and
+        // thread initialization are complete.
         unsafe {
             state.trace.set_location((storage_ptr, Cfg::<BaseConfig>::TARGET_BUFFER_SIZE));
             state.trace.set_after_thread_init_early();

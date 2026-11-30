@@ -42,7 +42,8 @@ unsafe extern "C" {
 ///   (properly aligned for its concrete enclosing subtype, pointing to the offset-0 `VmObject`
 ///   base subobject of a live C++-heap-allocated `VmObjectPaged` / `VmObjectPhysical` whose
 ///   enclosing allocation provenance was exposed at construction and that is recyclable via
-///   `cpp_vm_object_free`, with ownership of one reference count transferred).
+///   [`VmObject::recycle`](crate::vm::vm_object::VmObject), with ownership of one reference count
+///   transferred).
 /// - `stream_size_mgr` must be either null or a valid aligned pointer with ownership of one
 ///   `RefPtr` count transferred.
 #[allow(improper_ctypes_definitions)]

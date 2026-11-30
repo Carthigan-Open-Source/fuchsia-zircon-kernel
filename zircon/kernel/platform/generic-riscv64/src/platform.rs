@@ -463,7 +463,14 @@ fn partition_persistent_ram(
     }
 }
 
-fn allocate_persistent_ram(range: &'static mut [u8]) {
+/// # Safety
+///
+/// Must be called at most once during single-CPU early platform initialization after
+/// `arch_early_init` has completed, before `LK_INIT_LEVEL_HEAP`, and before anything reads
+/// `MAPPED_CRASHLOG` or calls `jtrace_dump(TraceBufferType::Recovered)`. `range` must lie within
+/// page-mapped kernel persistent RAM whose outward data-cache-line-aligned range does not wrap
+/// around `usize` and remains mapped for the life of the kernel.
+unsafe fn allocate_persistent_ram(range: &'static mut [u8]) {
     // Figure out how to divide up our persistent RAM.  Right now there are
     // three potential users:
     //
@@ -506,13 +513,13 @@ fn allocate_persistent_ram(range: &'static mut [u8]) {
     if JTRACE_IS_PERSISTENT {
         let (jtrace, _) = leftover.split_at_mut(jtrace_size);
         let jtrace_len = jtrace.len();
-        // SAFETY: `allocate_persistent_ram` runs once during single-CPU early
-        // platform initialization (`platform_early_init`), so
-        // `jtrace_set_location` is never called concurrently with itself or
-        // `jtrace_dump(TraceBufferType::Recovered)`. `jtrace` is the tail of
-        // the initialized persistent RAM range, which stays mapped and valid
-        // for the `'static` lifetime of the kernel, and nothing here touches it
-        // again.
+        // SAFETY: `allocate_persistent_ram` runs once during single-CPU early platform
+        // initialization (`platform_early_init`) after `arch_early_init`, so architectural
+        // CPU/cache feature initialization has completed and `jtrace_set_location` is never called
+        // concurrently with itself or `jtrace_dump(TraceBufferType::Recovered)`. `jtrace` is a
+        // subslice of the page-mapped persistent RAM range, so its outward data-cache-line-aligned
+        // range does not wrap around `usize` and stays mapped and valid for the `'static` lifetime
+        // of the kernel, and nothing here touches it again.
         unsafe {
             crate::jtrace::jtrace_set_location(
                 jtrace.as_mut_ptr().cast::<core::ffi::c_void>(),
@@ -528,10 +535,10 @@ fn allocate_persistent_ram(range: &'static mut [u8]) {
 /// # Safety
 ///
 /// The caller must ensure this is called once on the boot CPU during single-threaded early boot
-/// after `post_handoff_bootstrap` has initialized `gPhysHandoff` from `physboot` and
-/// `LK_INIT_LEVEL_PLATFORM_EARLY - 1` hooks (`pmm_node_init`) have run, while `end_handoff` has
-/// not begun and hand-off memory remains mapped and unmodified, and before the PMM or kernel
-/// console is used.
+/// after `post_handoff_bootstrap` has initialized `gPhysHandoff` from `physboot`,
+/// `arch_early_init`, and `LK_INIT_LEVEL_PLATFORM_EARLY - 1` hooks (`pmm_node_init`) have run,
+/// while `end_handoff` has not begun and hand-off memory remains mapped and unmodified, and before
+/// the PMM or kernel console is used.
 pub unsafe fn platform_early_init() {
     // SAFETY: The caller guarantees `post_handoff_bootstrap` has initialized `gPhysHandoff`,
     // `end_handoff` has not begun, and `handoff` is not held past this call.
@@ -540,7 +547,9 @@ pub unsafe fn platform_early_init() {
     // place that takes a reference to the permanent writable NVRAM range.
     let range = unsafe { handoff.nvram() };
     if !range.is_empty() {
-        allocate_persistent_ram(range);
+        // SAFETY: The caller runs this once during single-threaded early boot after
+        // `arch_early_init`, and `range` is the page-mapped kernel persistent RAM handoff.
+        unsafe { allocate_persistent_ram(range) };
     }
 
     // Initialize the PmmChecker now that the cmdline has been parsed.

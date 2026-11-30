@@ -14,7 +14,6 @@
 #include <fbl/canary.h>
 #include <fbl/intrusive_container_utils.h>
 #include <fbl/intrusive_double_list.h>
-#include <fbl/name.h>
 #include <fbl/recycler.h>
 #include <fbl/ref_counted_upgradeable.h>
 #include <ktl/type_traits.h>
@@ -27,14 +26,6 @@
 //
 // VmObject is not a standard-layout class, so offsetof on it is only conditionally supported; in
 // our compiler and ABI the layout is deterministic, hence the -Winvalid-offsetof suppression.
-
-// Opaque POD storage for VmObject::name_, whose size and alignment depend on WITH_LOCK_DEP
-// (32 bytes / align 1 without lockdep; 48 bytes / align 8 with lockdep due to fbl::Name's
-// lockdep-instrumented NullLock).
-struct VmObjectNameStorage {
-  alignas(fbl::Name<ZX_MAX_NAME_LEN, fbl::ThreadSafe::No>) unsigned char bytes[sizeof(
-      fbl::Name<ZX_MAX_NAME_LEN, fbl::ThreadSafe::No>)];
-};
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"
@@ -104,9 +95,6 @@ struct VmObjectLayout {
   static constexpr size_t kDeferredDeleterAlign = alignof(decltype(VmObject::deferred_deleter_));
   static constexpr size_t kGlobalListNodeSize = sizeof(VmObject::global_list_node_);
   static constexpr size_t kGlobalListNodeAlign = alignof(decltype(VmObject::global_list_node_));
-
-  static_assert(sizeof(VmObjectNameStorage) == kNameSize);
-  static_assert(alignof(VmObjectNameStorage) == kNameAlign);
 
   static constexpr uint32_t kMagic = fbl::magic("VMO_");
   static constexpr uint32_t kPaged = VmObject::kPaged;

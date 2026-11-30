@@ -433,11 +433,6 @@ class VmObjectPaged final : private VmObject {
     DumpLocked(depth, verbose);
   }
 
-  uint32_t DebugLookupDepth() const {
-    Guard<CriticalMutex> guard{lock()};
-    return cow_pages_locked()->DebugLookupDepthLocked();
-  }
-
   // Get a pointer to the page structure and/or physical address at the specified offset.
   // valid flags are VMM_PF_FLAG_*.
   //

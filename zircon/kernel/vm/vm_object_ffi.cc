@@ -6,90 +6,96 @@
 
 #include "vm/vm_object_ffi.h"
 
-#include <lib/zircon-internal/thread_annotations.h>
-#include <stddef.h>
 #include <stdint.h>
 #include <zircon/types.h>
 
-#include <arch/aspace.h>
 #include <kernel/ffi.h>
 #include <kernel/lockdep.h>
 #include <kernel/mutex.h>
+#include <ktl/type_traits.h>
 
 #include "vm/vm_address_region.h"
 #include "vm/vm_object.h"
 
+static_assert(ktl::is_trivially_copy_constructible_v<VmObjectMappingTreeCursor>);
+static_assert(ktl::is_trivially_move_constructible_v<VmObjectMappingTreeCursor>);
+static_assert(ktl::is_trivially_copy_assignable_v<VmObjectMappingTreeCursor>);
+static_assert(ktl::is_trivially_move_assignable_v<VmObjectMappingTreeCursor>);
+static_assert(ktl::is_trivially_destructible_v<VmObjectMappingTreeCursor>);
+static_assert(sizeof(ffi::Uninitialized<VmObjectMappingTreeCursor>) ==
+              sizeof(VmObjectMappingTreeCursor));
+static_assert(alignof(ffi::Uninitialized<VmObjectMappingTreeCursor>) ==
+              alignof(VmObjectMappingTreeCursor));
+
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 extern "C" {
-
-FFI_ALWAYS_INLINE void cpp_vm_object_free(VmObject* vmo) { vmo->fbl_recycle(); }
 
 FFI_ALWAYS_INLINE void* cpp_vm_object_child_list_lock() {
   return static_cast<Lock<CriticalMutex>*>(VmObject::ChildListLock::Get());
 }
 
-FFI_ALWAYS_INLINE bool cpp_vm_object_add_child_locked(VmObject* vmo, VmObject* child)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return vmo->AddChildLocked(child);
+FFI_ALWAYS_INLINE void cpp_vm_object_child_observer_on_zero_child(VmObjectChildObserver* observer) {
+  observer->OnZeroChild();
 }
 
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_set_name(VmObject* vmo, const char* name, size_t len) {
-  return vmo->set_name(name, len);
+FFI_ALWAYS_INLINE bool cpp_vm_object_mapping_tree_insert(VmObjectMappingTree* tree,
+                                                         uint64_t object_offset,
+                                                         VmMapping* mapping) {
+  return tree->insert({.object_offset = object_offset, .mapping = mapping}, mapping).IsValid();
 }
 
-FFI_ALWAYS_INLINE void cpp_vm_object_get_name(const VmObject* vmo, char* out_name, size_t len) {
-  vmo->get_name(out_name, len);
+FFI_ALWAYS_INLINE bool cpp_vm_object_mapping_tree_erase(VmObjectMappingTree* tree,
+                                                        uint64_t object_offset,
+                                                        const VmMapping* mapping) {
+  // `MappingKey` stores `VmMapping*` solely as an address tiebreaker for key comparison and never
+  // dereferences it.
+  auto it =
+      tree->find({.object_offset = object_offset, .mapping = const_cast<VmMapping*>(mapping)});
+  if (!it) {
+    return false;
+  }
+  tree->erase(it);
+  return true;
 }
 
-FFI_ALWAYS_INLINE void cpp_vm_object_get_name_locked(const VmObject* vmo, char* out_name,
-                                                     size_t len) TA_NO_THREAD_SAFETY_ANALYSIS {
-  vmo->get_name_locked(out_name, len);
+FFI_ALWAYS_INLINE void cpp_vm_object_mapping_tree_begin(
+    const VmObjectMappingTree* tree, ffi::Uninitialized<VmObjectMappingTreeCursor>* out_cursor) {
+  out_cursor->Initialize(tree->begin());
 }
 
-FFI_ALWAYS_INLINE void cpp_vm_object_copy_name_locked(VmObject* dst, const VmObject* src)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  dst->name_ = src->name_;
+FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_mapping_tree_walk(
+    const VmObjectMappingTree* tree,
+    zx_status_t (*subtree)(const VmMappingObserverState* state, void* ctx)
+        [[clang::cfi_unchecked_callee]],
+    zx_status_t (*leaf)(const VmMappingObserverState* state, const VmObjectMappingTreeCursor* first,
+                        const VmObjectMappingTreeCursor* last, void* ctx)
+        [[clang::cfi_unchecked_callee]],
+    void* ctx) {
+  return tree->walk(
+      [subtree, ctx](const VmMappingObserverState& state) { return subtree(&state, ctx); },
+      [leaf, ctx](const VmMappingObserverState& state, VmObjectMappingTreeCursor first,
+                  VmObjectMappingTreeCursor last) { return leaf(&state, &first, &last, ctx); });
 }
 
-FFI_ALWAYS_INLINE void cpp_vm_object_set_child_observer(VmObject* vmo,
-                                                        VmObjectChildObserver* child_observer) {
-  vmo->SetChildObserver(child_observer);
+FFI_ALWAYS_INLINE bool cpp_vm_object_mapping_tree_cursor_is_valid(
+    const VmObjectMappingTreeCursor* cursor) {
+  return cursor->IsValid();
 }
 
-FFI_ALWAYS_INLINE arch_mmu_flags_t cpp_vm_object_get_mapping_cache_policy(const VmObject* vmo) {
-  return vmo->GetMappingCachePolicy();
+FFI_ALWAYS_INLINE const VmMapping* cpp_vm_object_mapping_tree_cursor_get(
+    const VmObjectMappingTreeCursor* cursor) {
+  const VmMapping* mapping = (**cursor).second;
+  __builtin_assume(mapping != nullptr);
+  return mapping;
 }
 
-FFI_ALWAYS_INLINE arch_mmu_flags_t
-cpp_vm_object_get_mapping_cache_policy_locked(const VmObject* vmo) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return vmo->GetMappingCachePolicyLocked();
+FFI_ALWAYS_INLINE void cpp_vm_object_mapping_tree_cursor_next(VmObjectMappingTreeCursor* cursor) {
+  ++*cursor;
 }
 
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_add_mapping_locked(VmObject* vmo, VmMapping* mapping)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return vmo->AddMappingLocked(mapping);
-}
-
-FFI_ALWAYS_INLINE void cpp_vm_object_remove_mapping_locked(VmObject* vmo, VmMapping* mapping)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  vmo->RemoveMappingLocked(mapping);
-}
-
-FFI_ALWAYS_INLINE uint32_t cpp_vm_object_num_children(const VmObject* vmo) {
-  return vmo->num_children();
-}
-
-FFI_ALWAYS_INLINE uint32_t cpp_vm_object_num_mappings(const VmObject* vmo) {
-  return vmo->num_mappings();
-}
-
-FFI_ALWAYS_INLINE uint32_t cpp_vm_object_num_mappings_locked(const VmObject* vmo)
-    TA_NO_THREAD_SAFETY_ANALYSIS {
-  return vmo->num_mappings_locked();
-}
-
-FFI_ALWAYS_INLINE uint32_t cpp_vm_object_share_count(const VmObject* vmo) {
-  return vmo->share_count();
+FFI_ALWAYS_INLINE bool cpp_vm_object_mapping_tree_cursor_eq(
+    const VmObjectMappingTreeCursor* cursor, const VmObjectMappingTreeCursor* other) {
+  return *cursor == *other;
 }
 
 }  // extern "C"

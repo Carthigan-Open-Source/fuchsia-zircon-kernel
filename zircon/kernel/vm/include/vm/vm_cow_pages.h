@@ -685,9 +685,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
 
   void DumpLocked(uint depth, bool verbose) const TA_REQ(lock());
 
-  // see VmObject::DebugLookupDepth
-  uint32_t DebugLookupDepthLocked() const TA_REQ(lock());
-
   // Slow validation of the continuously tracked populated slots count.
   //
   // Returns true if the tracked populated slots count equals the number of pages, references, and
@@ -2012,7 +2009,6 @@ __PURE bool rust_vm_cow_pages_can_borrow(const VmCowPages* cow);
 __PURE bool rust_vm_cow_pages_is_dirty_tracked(const VmCowPages* cow);
 void rust_vm_cow_pages_mark_modified_locked(VmCowPages* cow);
 VmCowPages* rust_vm_cow_pages_debug_get_parent(const VmCowPages* cow);
-uint32_t rust_vm_cow_pages_debug_lookup_depth_locked(const VmCowPages* cow);
 void rust_vm_cow_pages_release_owned_pages_range_locked(VmCowPages* cow, uint64_t offset,
                                                         uint64_t len, VmCowPages* parent,
                                                         ScopedPageFreedList* freed_list);
@@ -2415,9 +2411,6 @@ inline bool VmCowPages::is_dirty_tracked() const {
 inline void VmCowPages::mark_modified_locked() { rust_vm_cow_pages_mark_modified_locked(this); }
 inline fbl::RefPtr<VmCowPages> VmCowPages::DebugGetParent() const {
   return fbl::ImportFromRawPtr(rust_vm_cow_pages_debug_get_parent(this));
-}
-inline uint32_t VmCowPages::DebugLookupDepthLocked() const {
-  return rust_vm_cow_pages_debug_lookup_depth_locked(this);
 }
 inline void VmCowPages::ReleaseOwnedPagesRangeLocked(uint64_t offset, uint64_t len,
                                                      const LockedPtr& parent,

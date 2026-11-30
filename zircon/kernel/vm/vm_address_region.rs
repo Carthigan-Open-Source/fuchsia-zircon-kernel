@@ -575,8 +575,9 @@ impl<'a> VmAddressRegionOrMapping<'a> {
     /// # Safety
     ///
     /// `self` must be in `LifeCycleState::NotReady` with a live parent `VmAddressRegion`, no child
-    /// of the parent has the same base as `self`, and `self` is kept alive by another owning
-    /// reference for the duration of the call.
+    /// of the parent has the same base as `self`, if `self` is a mapping it is not yet in its
+    /// backing VMO's mapping list, and `self` is kept alive by another owning reference for the
+    /// duration of the call.
     unsafe fn activate(
         self,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
@@ -585,8 +586,9 @@ impl<'a> VmAddressRegionOrMapping<'a> {
         match self {
             Self::Mapping(mapping) => {
                 // SAFETY: `mapping` is in `LifeCycleState::NotReady` with a live parent, no child
-                // of the parent has the same base as `mapping`, and `mapping` is kept alive by
-                // another owning reference for the duration of the call.
+                // of the parent has the same base as `mapping`, `mapping` is not yet in its
+                // backing VMO's mapping list, and `mapping` is kept alive by another owning
+                // reference for the duration of the call.
                 unsafe { VmMapping::activate(mapping, region_token, aspace_token) }
             }
             Self::Region(region) => {
@@ -1340,7 +1342,8 @@ impl VmAddressRegion {
             debug_assert!(vmar.lock_is_held());
             debug_assert!(vmar.region_lock_is_held());
             // SAFETY: `vmar` was just constructed in `LifeCycleState::NotReady` with live parent
-            // `self`, and a local `RefPtr` holds an owning reference to it across the call.
+            // `self` (and, if a mapping, has not yet been inserted into its backing VMO's mapping
+            // list), and a local `RefPtr` holds an owning reference to it across the call.
             // `is_range_available` or `alloc_spot_locked_region` verified that no child of `self`
             // has base `new_base`, and `region_guard` has been held continuously since.
             unsafe {
@@ -1631,9 +1634,10 @@ impl VmAddressRegion {
         debug_assert!(vmar.lock_is_held());
         debug_assert!(vmar.region_lock_is_held());
         // SAFETY: `vmar` was just constructed in `LifeCycleState::NotReady` with live parent
-        // `self`, and a local `RefPtr` holds an owning reference to it across the call.
-        // `unmap_internal_locked` just cleared `[base, base + size)` under the held locks, and
-        // `size != 0`, so no child of `self` has base `base`.
+        // `self` and has not yet been inserted into its backing VMO's mapping list, and a local
+        // `RefPtr` holds an owning reference to it across the call. `unmap_internal_locked` just
+        // cleared `[base, base + size)` under the held locks, and `size != 0`, so no child of
+        // `self` has base `base`.
         if let Err(status) = unsafe { vmar.activate(region_token, aspace_token) } {
             hint::cold_path();
             // Activation can fail if an allocation needed to happen. Nothing can be done to

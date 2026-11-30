@@ -338,7 +338,10 @@ if (toolchain_base_environment == "kernel") {
     cpp = true
     non_rust_deps = [ ":headers" ]
     notice_year = 2026
-    var_allowlist = [ "kRiscv64ArchVmAspaceState.*" ]
+    var_allowlist = [
+      "kRiscv64ArchVmAspaceState.*",
+      "kRiscv64VmICacheConsistencyManagerState.*",
+    ]
     expect_lints = [ "non_upper_case_globals" ]
     raw_lines = [ "#![no_std]" ]
   }

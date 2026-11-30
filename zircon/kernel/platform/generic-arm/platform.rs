@@ -695,9 +695,11 @@ init::lk_init_hook!(init_topology, |_| init_topology(), init::LK_INIT_LEVEL_VM);
 ///
 /// # Safety
 ///
-/// Must be called at most once, during single-CPU early platform initialization before
-/// `LK_INIT_LEVEL_HEAP`, and before anything reads `MAPPED_CRASHLOG` or calls
-/// `jtrace_dump(TraceBufferType::Recovered)`.
+/// Must be called at most once, during single-CPU early platform initialization after
+/// `arm64_feature_init` has completed, before `LK_INIT_LEVEL_HEAP`, and before anything reads
+/// `MAPPED_CRASHLOG` or calls `jtrace_dump(TraceBufferType::Recovered)`. `range` must lie within
+/// page-mapped kernel persistent RAM whose outward data-cache-line-aligned range does not wrap
+/// around `usize` and remains mapped for the life of the kernel.
 unsafe fn allocate_persistent_ram(range: &'static mut [u8]) {
     // Figure out how to divide up our persistent RAM.  Right now there are
     // three potential users:
@@ -797,11 +799,13 @@ unsafe fn allocate_persistent_ram(range: &'static mut [u8]) {
     if JTRACE_IS_PERSISTENT {
         let (jtrace, _) = leftover.split_at_mut(jtrace_size);
         let jtrace_len = jtrace.len();
-        // SAFETY: The caller runs this at most once, during single-CPU early platform
-        // initialization, so nothing calls `jtrace_set_location` or
-        // `jtrace_dump(TraceBufferType::Recovered)` concurrently. `jtrace` is part of the
-        // persistent RAM range, which stays mapped for the life of the kernel, and nothing here
-        // touches it again.
+        // SAFETY: The caller runs this at most once during single-CPU early platform
+        // initialization after `arm64_feature_init`, so architectural CPU/cache feature
+        // initialization has completed and nothing calls `jtrace_set_location` or
+        // `jtrace_dump(TraceBufferType::Recovered)` concurrently. `jtrace` is a subslice of the
+        // page-mapped kernel persistent RAM range, so its outward data-cache-line-aligned range
+        // does not wrap around `usize` and stays mapped for the life of the kernel, and nothing
+        // here touches it again.
         unsafe { jtrace_set_location(jtrace.as_mut_ptr().cast::<c_void>(), jtrace_len) };
     }
 }
@@ -827,7 +831,8 @@ pub unsafe fn platform_early_init() {
     // place that takes a reference to the permanent writable NVRAM range.
     let range = unsafe { handoff.nvram() };
     if !range.is_empty() {
-        // SAFETY: The caller runs this once, during single-threaded early boot.
+        // SAFETY: The caller runs this once during single-threaded early boot after
+        // `arm64_feature_init`, and `range` is the page-mapped kernel persistent RAM handoff.
         unsafe { allocate_persistent_ram(range) };
     }
 

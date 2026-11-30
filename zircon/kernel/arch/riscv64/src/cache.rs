@@ -98,5 +98,5 @@ pub fn arch_sync_cache_range(start: usize, len: usize) {
     }
 
     // Shootdown on all cores via cross-CPU IPI.
-    super::mmu::rust_riscv64_icache_finish();
+    super::mmu::icache_finish_all();
 }
