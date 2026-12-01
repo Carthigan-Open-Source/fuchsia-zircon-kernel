@@ -23,11 +23,6 @@ struct VmPageOrMarkerSlotAndBool {
   bool is_interval;
 };
 
-struct VmPageOrMarkerConstSlotAndOffset {
-  const VmPageOrMarker* slot;
-  uint64_t offset;
-};
-
 // Trampolines into the Rust VmPageList implementation. The Rust `VmPageList` has the same layout as
 // this class, so `this` is passed through directly. The contracts of these functions are documented
 // at their definitions in vm_page_list.rs.
@@ -37,16 +32,9 @@ bool rust_vm_page_list_has_no_page_ref_or_marker(const VmPageList* list);
 void rust_vm_page_list_return_empty_slot(VmPageList* list, uint64_t offset);
 void rust_vm_page_list_remove_content(VmPageList* list, uint64_t offset, VmPageOrMarker* out);
 bool rust_vm_page_list_is_offset_in_interval(const VmPageList* list, uint64_t offset);
-void rust_vm_page_list_return_interval_slot(VmPageList* list, uint64_t offset);
-zx_status_t rust_vm_page_list_populate_slots_in_interval(VmPageList* list, uint64_t start_offset,
-                                                         uint64_t end_offset);
 VmPageOrMarker* rust_vm_page_list_lookup_or_allocate_internal(VmPageList* list, uint64_t offset);
 VmPageOrMarkerSlotAndBool rust_vm_page_list_lookup_or_allocate_check_for_interval(
     VmPageList* list, uint64_t offset, bool split_interval);
-VmPageOrMarkerConstSlotAndOffset rust_vm_page_list_find_interval_start_for_end(
-    const VmPageList* list, uint64_t end_offset);
-VmPageOrMarkerConstSlotAndOffset rust_vm_page_list_find_interval_end_for_start(
-    const VmPageList* list, uint64_t start_offset);
 VmPageOrMarker* rust_vm_page_list_batch_inserter_lookup_or_allocate(
     VmPageList::BatchInserter* inserter, uint64_t offset);
 }  // extern "C"
@@ -119,31 +107,11 @@ bool VmPageList::HasNoPageRefOrMarker() const {
   return rust_vm_page_list_has_no_page_ref_or_marker(this);
 }
 
-ktl::pair<const VmPageOrMarker*, uint64_t> VmPageList::FindIntervalStartForEnd(
-    uint64_t end_offset) const {
-  auto [slot, start_offset] = rust_vm_page_list_find_interval_start_for_end(this, end_offset);
-  return {slot, start_offset};
-}
-
-ktl::pair<const VmPageOrMarker*, uint64_t> VmPageList::FindIntervalEndForStart(
-    uint64_t start_offset) const {
-  auto [slot, end_offset] = rust_vm_page_list_find_interval_end_for_start(this, start_offset);
-  return {slot, end_offset};
-}
-
 ktl::pair<VmPageOrMarker*, bool> VmPageList::LookupOrAllocateCheckForInterval(uint64_t offset,
                                                                               bool split_interval) {
   auto [slot, is_interval] =
       rust_vm_page_list_lookup_or_allocate_check_for_interval(this, offset, split_interval);
   return {slot, is_interval};
-}
-
-void VmPageList::ReturnIntervalSlot(uint64_t offset) {
-  rust_vm_page_list_return_interval_slot(this, offset);
-}
-
-zx_status_t VmPageList::PopulateSlotsInInterval(uint64_t start_offset, uint64_t end_offset) {
-  return rust_vm_page_list_populate_slots_in_interval(this, start_offset, end_offset);
 }
 
 bool VmPageList::IsOffsetInInterval(uint64_t offset) const {

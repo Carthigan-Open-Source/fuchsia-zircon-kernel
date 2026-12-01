@@ -1136,6 +1136,21 @@ impl VmPagePtr {
         unsafe { self.as_ref().set_num_mappings(count) }
     }
 
+    /// Sets the `always_need` flag in the object state.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `self` points to a valid `VmPage` attached to a VM object
+    /// (`state_union` is in the `object` variant) and that writing `flags` is serialized with
+    /// every other access to `flags`.
+    #[inline]
+    pub unsafe fn set_always_need(self, needed: bool) {
+        // SAFETY: Per `# Safety`, `self` points to a valid `VmPage`.
+        let page = unsafe { self.as_ref() };
+        // SAFETY: Per `# Safety`, `object` is active and writing `flags` is serialized.
+        unsafe { page.set_always_need(needed) };
+    }
+
     /// Return the current VmPageState of this page.
     #[inline]
     pub fn state(self) -> VmPageState {

@@ -26,6 +26,7 @@ use super::vm_page_list::{
 };
 use crate::arch_rs::cache::arch_clean_invalidate_cache_range;
 use crate::arch_rs::ops::zero_page as arch_zero_page;
+use crate::counters::define_kcounter;
 use crate::kernel::thread::ScopedMemoryStall;
 use crate::kernel::types::PAddr;
 use crate::ksync_kernel::{CriticalMutexOrderedPolicy, TrackedCriticalMutex, TrackedMutex};
@@ -69,6 +70,9 @@ use zx_types::{
 };
 
 const LOCAL_TRACE: u32 = 0;
+
+define_kcounter!(VM_VMO_DONT_NEED, "vm.vmo.dont_need", Sum);
+define_kcounter!(VM_VMO_ALWAYS_NEED, "vm.vmo.always_need", Sum);
 
 /// A copy-on-write page hierarchy range.
 ///
@@ -117,7 +121,7 @@ impl VmCowRange {
 
     /// Trims `amount` bytes from the start of the range. The caller must ensure
     /// `amount <= self.len`.
-    #[inline]
+    #[inline(always)]
     pub const fn trimmed_from_start(self, amount: u64) -> VmCowRange {
         debug_assert!(amount <= self.len);
         VmCowRange::new(self.offset + amount, self.len - amount)
@@ -1875,6 +1879,16 @@ impl<'a> LookupCursor<'a> {
     ///
     /// `max_request_pages` must be non-zero and at most the number of pages left in the range of
     /// the cursor, and `page_request` must not hold an active request.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Ok`, the returned page is either the zero page (`vm_get_zero_page()`) or the page held
+    /// by a slot of the page list of its owner, which is the target of the cursor or one of the
+    /// target's ancestors. In the second case the lock of the owner is held when this returns and
+    /// stays held at least until the next operation performed on the cursor, or until the cursor
+    /// is dropped. As a page in the page list of a node whose lock is held, the page is a valid
+    /// `VmPage` in the `OBJECT` state that is in the page queues, and its back pointer is the
+    /// owner.
     pub fn require_read_page(
         mut self: Pin<&mut Self>,
         max_request_pages: u64,
@@ -2027,6 +2041,15 @@ impl<'a> LookupCursor<'a> {
     /// The internal cursor is always incremented regardless of the return value.
     ///
     /// The range of the cursor must have a page left.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// A page returned in `Some` is the page held by a slot of the page list of its owner, which
+    /// is the target of the cursor or one of the target's ancestors, and is never the zero page.
+    /// The lock of the owner is held when this returns and stays held at least until the next
+    /// operation performed on the cursor, or until the cursor is dropped. As a page in the page
+    /// list of a node whose lock is held, the page is a valid `VmPage` in the `OBJECT` state that
+    /// is in the page queues, and its back pointer is the owner.
     pub fn maybe_page(mut self: Pin<&mut Self>, will_write: bool) -> Option<VmPagePtr> {
         self.as_mut().establish_cursor();
 
@@ -3823,9 +3846,23 @@ impl VmCowPages {
         self.options().contains(VmCowPagesOptions::USER_PAGER_BACKED_ROOT)
     }
 
+    /// Returns whether the root page source preserves page content across eviction.
+    #[inline]
+    fn is_root_source_preserving_page_content(&self) -> bool {
+        self.options().contains(VmCowPagesOptions::USER_PAGER_BACKED_ROOT)
+    }
+
     #[inline]
     pub fn is_parent_hidden_locked(&self, token: &LockToken<'_, VmCowPagesLockClass>) -> bool {
         self.parent_locked(token).is_some_and(Self::is_hidden)
+    }
+
+    /// Returns whether the root of this hierarchy has a page source that supports evicting pages.
+    #[inline]
+    pub fn can_root_source_evict(&self) -> bool {
+        let result = self.is_root_source_preserving_page_content();
+        debug_assert!(result == self.is_root_source_user_pager_backed());
+        result
     }
 
     /// `can_borrow()` returns true if the `VmCowPages` is capable of borrowing pages, but whether
@@ -10315,6 +10352,827 @@ impl VmCowPages {
         status
     }
 
+    /// Promotes pages in the specified range for reclamation under memory pressure.
+    ///
+    /// `range.offset` will be rounded down to the page boundary, and `range.len` will be rounded up
+    /// to the page boundary.
+    /// Currently used only for pager-backed VMOs to move their pages to the end of the pager-backed
+    /// queue, so that they can be evicted first.
+    ///
+    /// # Safety
+    ///
+    /// * `self` must remain `LifeCycle::Alive` for the duration of the call and must not be a
+    ///   hidden node.
+    /// * This acquires `self.lock()` and can acquire the locks of ancestors of `self`. The caller
+    ///   must not hold `self.lock()` or any other `VmCowPages` lock, and must be in a blockable
+    ///   thread context with no spinlocks held and no active `ChainLockTransaction`.
+    pub unsafe fn promote_range_for_reclamation(&self, range: VmCowRange) -> Result<(), Status> {
+        self.assert_canary();
+
+        // Hints only apply to pager backed VMOs.
+        if !self.can_root_source_evict() {
+            return Ok(());
+        }
+        // Zero lengths have no work to do.
+        if range.is_empty() {
+            return Ok(());
+        }
+
+        #[rustfmt::skip]
+        ksync::lock!(let mut guard = self
+            .lock_ref()
+            .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
+        let token = guard.as_mut().token_mut();
+        if !range.is_bounded_by(self.size_locked(token)) {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        let mut start_offset = ::page::round_down(range.offset as usize) as u64;
+        let end_offset = ::page::round_up(range.end() as usize) as u64;
+
+        stack_try_pin_init!(
+            // SAFETY: `token` is from `guard` holding `self.lock()`. `start_offset` and
+            // `end_offset` are page-aligned, `end_offset > start_offset` (since `!range.is_empty()`
+            // was checked above), and the range is bounded by `self.size_locked(token)`. Per
+            // `# Safety`, `self` is alive and not hidden, and the conditions for acquiring ancestor
+            // locks hold.
+            let cursor = unsafe {
+                self.get_lookup_cursor_locked(
+                    token,
+                    VmCowRange::new(start_offset, end_offset.wrapping_sub(start_offset)),
+                )
+            }
+        );
+        let mut cursor = match cursor {
+            Ok(cursor) => cursor,
+            Err(status) => {
+                core::hint::cold_path();
+                return Err(status);
+            }
+        };
+        // Do not consider pages accessed as the goal is to reclaim them, not consider them used.
+        cursor.as_mut().disable_mark_accessed();
+        // Whether `self` has a page source never changes, so read it once for the pages that
+        // `self` owns.
+        let self_has_page_source = self.page_source().is_some();
+        while start_offset < end_offset {
+            // Lookup the page if it exists, but do not let it get allocated or say we are writing
+            // to it. On success or failure this causes the cursor to go to the next offset.
+            let page = cursor.as_mut().maybe_page(false);
+            if let Some(page) = page {
+                // Check to see if the page is owned by the root VMO. Hints only apply to the root,
+                // as that is where the page source is.
+                // Don't move a pinned page or a dirty page to the DontNeed queue.
+                // Note that this does not unset the `always_need` bit if it has been previously
+                // set. The `always_need` hint is sticky.
+                // SAFETY: Per the `# Safety-usable invariant` of `LookupCursor::maybe_page`,
+                // `page` is an `OBJECT`-state page in the page list of its owner, and the lock of
+                // the owner stays held until the next operation on `cursor`, which is the
+                // `maybe_page` of the next iteration, or until `cursor` is dropped. That lock
+                // serialises the writers of the page's back pointer and offset, so the read does
+                // not race.
+                let owner_ptr = unsafe { page.get_object() }.cast::<VmCowPages>();
+                debug_assert!(!owner_ptr.is_null());
+                // A page that `self` owns needs no read through the back pointer.
+                let owner_has_page_source = if ptr::eq(owner_ptr.cast_const(), ptr::from_ref(self))
+                {
+                    self_has_page_source
+                } else {
+                    // SAFETY: Per the same invariant, `owner_ptr` is the back pointer of a page in
+                    // the page list of its owner, so it points to that owner, a `VmCowPages`: it
+                    // is not null and is aligned. The owner's lock is held as above, and a node
+                    // whose lock is held is live. `VmCowPages` wraps an `Opaque`, whose content is
+                    // in an `UnsafeCell`, and no `&mut VmCowPages` is ever created, so the shared
+                    // reference conflicts with no other access. The reference is not used after
+                    // this expression.
+                    unsafe { owner_ptr.as_ref_unchecked() }.page_source().is_some()
+                };
+                if owner_has_page_source
+                    // SAFETY: As for `get_object` above: per the invariant of `maybe_page`, `page`
+                    // is in the `OBJECT` state in its owner's page list, and the owner's lock is
+                    // held, which serialises every access to `flags`.
+                    && unsafe { page.get_pin_count() } == 0
+                    // SAFETY: Per the invariant of `maybe_page`, `page` is a valid `OBJECT`-state
+                    // `VmPage` whose owner's lock is held.
+                    && unsafe { Self::is_page_clean(page) }
+                {
+                    // SAFETY: Per the invariant of `maybe_page`, `page` is in its owner's page
+                    // list, so it is owned by a VMO and is in the page queues, and the owner's
+                    // lock is held as above.
+                    unsafe { pmm_page_queues().move_to_reclaim_dont_need(page) };
+                    VM_VMO_DONT_NEED.add(1);
+                }
+            }
+            // Can't really do anything in case an error is encountered while looking up the page.
+            // Simply ignore it and move on to the next page. Hints are best effort anyway.
+            start_offset += ::page::SIZE as u64;
+        }
+        Ok(())
+    }
+
+    /// Protects pages in the specified range from reclamation under memory pressure.
+    ///
+    /// `range.offset` will be rounded down to the page boundary, and `range.len` will be rounded up
+    /// to the page boundary. Any absent pages in the range will first be committed and then, if
+    /// `set_always_need` is true, the `always_need` flag in the pages will be set.
+    /// If the `ignore_errors` flag is set then any per page errors will be ignored and future pages
+    /// in the range will still be operated on. If this flag is not set then any kind of error
+    /// causes an immediate abort.
+    ///
+    /// # Safety
+    ///
+    /// * `self` must remain `LifeCycle::Alive` for the duration of the call and must not be a
+    ///   hidden node.
+    /// * This acquires `DeferredOps::new(self)` (`paged_vmo_lock`) and `self.lock()`, and can
+    ///   acquire the locks of ancestors of `self`. After releasing those it can replace a loaned
+    ///   page through `replace_page` on the owner of the page, which acquires `paged_vmo_lock` and
+    ///   the lock of the owner, and it can wait on page requests, which requires that no locks
+    ///   are held. The caller must hold no locks at all, in particular not `paged_vmo_lock`,
+    ///   `self.lock()`, any other `VmCowPages` lock or a spinlock, and must be in a blockable
+    ///   thread context with no active `ChainLockTransaction`.
+    pub unsafe fn protect_range_from_reclamation(
+        &self,
+        mut range: VmCowRange,
+        set_always_need: bool,
+        ignore_errors: bool,
+    ) -> Result<(), Status> {
+        self.assert_canary();
+
+        // Hints only apply to pager backed VMOs.
+        if !self.can_root_source_evict() {
+            return Ok(());
+        }
+
+        // Validate that the range is completely in range at the start of the operation. Although we
+        // tolerate the VMO shrinking during the operation, the range must be valid at the point we
+        // started.
+        {
+            #[rustfmt::skip]
+            ksync::lock!(let guard = self
+                .lock_ref()
+                .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
+            let token = guard.token();
+            if !range.is_bounded_by(self.size_locked(token)) {
+                core::hint::cold_path();
+                return Err(Status::OUT_OF_RANGE);
+            }
+            // Zero lengths have no work to do.
+            if range.is_empty() {
+                return Ok(());
+            }
+        }
+
+        range = range.expand_till_page_aligned();
+
+        // Neither the zero page nor whether `self` has a page source ever changes, so read both
+        // once instead of for every page.
+        let zero_page = vm_get_zero_page();
+        let self_has_page_source = self.page_source().is_some();
+
+        stack_pin_init!(let page_request = MultiPageRequest::new());
+        while !range.is_empty() {
+            // Any loaned page replacement needs to happen outside the main lock acquisition, so if
+            // a loaned page is found the inner block returns its details to process after dropping
+            // the lock.
+            let mut status = Ok(());
+            let loaned_replacement = {
+                stack_pin_init!(let deferred = DeferredOps::new(self));
+                #[rustfmt::skip]
+                ksync::lock!(let mut guard = self
+                    .lock_ref()
+                    .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
+                let token = guard.as_mut().token_mut();
+                // The size might have changed since we dropped the lock. Adjust the range if
+                // required.
+                let size = self.size_locked(token);
+                if range.offset >= size {
+                    core::hint::cold_path();
+                    // No more pages to hint.
+                    return Ok(());
+                }
+                // Shrink the range if required. Proceed with hinting on the remaining pages in the
+                // range; we've already hinted on the preceding pages, so just go on ahead instead
+                // of returning an error. The range was valid at the time we started hinting.
+                if !range.is_bounded_by(size) {
+                    core::hint::cold_path();
+                    range = range.with_length(size - range.offset);
+                }
+
+                stack_try_pin_init!(
+                    // SAFETY: `token` is from `guard` holding `self.lock()`. `range` is
+                    // page-aligned, non-empty, and bounded by `self.size_locked(token)`. Per
+                    // `# Safety`, `self` is alive and not hidden, and the conditions for acquiring
+                    // ancestor locks hold.
+                    let cursor = unsafe { self.get_lookup_cursor_locked(token, range) }
+                );
+                let mut cursor = match cursor {
+                    Ok(cursor) => cursor,
+                    Err(err) => {
+                        core::hint::cold_path();
+                        return Err(err);
+                    }
+                };
+                loop {
+                    if range.is_empty() {
+                        break None;
+                    }
+                    // Lookup the page, this will fault in the page from the parent if necessary,
+                    // but will not allocate pages directly in `self` if it is a child.
+                    let result = cursor.as_mut().require_read_page(
+                        range.len / (::page::SIZE as u64),
+                        deferred.as_mut(),
+                        page_request.as_ref(),
+                    );
+                    let page = match result {
+                        Ok(res) => res.page,
+                        Err(err) => {
+                            core::hint::cold_path();
+                            status = Err(err);
+                            break None;
+                        }
+                    };
+                    // If we reached here, we successfully found a page at the current offset.
+
+                    // Whether the root has a page source that can evict is fixed when `self` is
+                    // created (it depends only on `options`), so the check made on entry still
+                    // holds after the lock was dropped while waiting above.
+                    debug_assert!(self.can_root_source_evict());
+
+                    // Check to see if the page is owned by the root VMO. Hints only apply to the
+                    // root, as that is where the page source is. Ignore the zero page, which has no
+                    // owner and is not in the `OBJECT` state.
+                    if page != zero_page {
+                        // SAFETY: `page` was returned by `cursor.require_read_page` and is not the
+                        // zero page, so per the `# Safety-usable invariant` of that method it is an
+                        // `OBJECT`-state page in the page list of its owner, and the lock of the
+                        // owner stays held until the next operation on `cursor`, which is the
+                        // `require_read_page` of the next iteration, or until `cursor` is dropped
+                        // at the end of this block. That lock serializes the writers of the back
+                        // pointer and offset.
+                        let owner_ptr = unsafe { page.get_object() }.cast::<VmCowPages>();
+                        debug_assert!(!owner_ptr.is_null());
+                        // A page that `self` owns needs no read through the back pointer.
+                        let owner_has_page_source =
+                            if ptr::eq(owner_ptr.cast_const(), ptr::from_ref(self)) {
+                                self_has_page_source
+                            } else {
+                                // SAFETY: Per the same invariant, `owner_ptr` is the back pointer
+                                // of a page in the page list of its owner, so it points to that
+                                // owner, a `VmCowPages`: it is not null and is aligned. The
+                                // owner's lock is held as above, and a node whose lock is held is
+                                // live. `VmCowPages` wraps an `Opaque`, whose content is in an
+                                // `UnsafeCell`, and no `&mut VmCowPages` is ever created, so the
+                                // shared reference conflicts with no other access. The reference
+                                // is not used after this expression.
+                                unsafe { owner_ptr.as_ref_unchecked() }.page_source().is_some()
+                            };
+                        if owner_has_page_source {
+                            // If the page is loaned, replace it with a non-loaned page. Loaned
+                            // pages are reclaimed by eviction, and hinted pages should not be
+                            // evicted.
+                            // SAFETY: As above, per the invariant of `require_read_page`: `page`
+                            // is an `OBJECT`-state page in its owner's page list, and the owner's
+                            // lock is held, so its loaned state cannot change during the read.
+                            if unsafe { page.is_loaned() } {
+                                core::hint::cold_path();
+                                debug_assert!({
+                                    // SAFETY: Per the invariant of `require_read_page`, `page` is
+                                    // in the `OBJECT` state and its owner's lock is held.
+                                    unsafe { Self::is_page_clean(page) }
+                                });
+                                // `cursor` keeps the owner's lock held here, so the owner is live
+                                // while upgrading `owner_ptr` to a `RefPtr`. Once this block drops
+                                // `cursor` and `guard`, the page may be removed concurrently from
+                                // the owner, which `replace_page` below handles.
+                                // SAFETY: Per the invariant of `require_read_page`, `owner_ptr`
+                                // points to the owner of `page`, a `VmCowPages` whose lock is held
+                                // here, so it is live for the duration of the call. A `VmCowPages`
+                                // is a reference-counted object that `VmCowPages::recycle` frees.
+                                let owner =
+                                    unsafe { RefPtr::make_ref_ptr_upgrade_from_raw(owner_ptr) }
+                                        .expect("loaned_page_owner must be live");
+                                // SAFETY: Per the invariant of `require_read_page`, `page` is in
+                                // the `OBJECT` state and its owner's lock is held.
+                                let offset = unsafe { page.get_page_offset() };
+                                break Some((owner, page, offset));
+                            }
+
+                            if set_always_need {
+                                // SAFETY: As above, per the invariant of `require_read_page`:
+                                // `page` is a valid `OBJECT`-state page whose owner's lock is
+                                // held, and `!page.is_loaned()` was checked above, so writing
+                                // `flags` is serialized with every other access.
+                                unsafe { page.set_always_need(true) };
+                                VM_VMO_ALWAYS_NEED.add(1);
+                                // Nothing more to do beyond marking the page `always_need` true.
+                                // The lookup must have already marked the page accessed, moving it
+                                // to the head of the first page queue.
+                            }
+                        }
+                    }
+
+                    range = range.trimmed_from_start(::page::SIZE as u64);
+                }
+            };
+            // Check if we exited to swap a loaned page.
+            if let Some((loaned_page_owner, loaned_page, loaned_page_offset)) = loaned_replacement {
+                core::hint::cold_path();
+                // SAFETY: The reference is only used by the call below, which does not otherwise
+                // access `page_request`.
+                let anonymous = unsafe { page_request.as_ref().get_anonymous() };
+                status = loaned_page_owner
+                    .replace_page(loaned_page, loaned_page_offset, false, Some(anonymous))
+                    .map(|_| ());
+                if status != Err(Status::SHOULD_WAIT) {
+                    // Between finding the loaned page and attempting to replace it the lock was
+                    // dropped and so `replace_page` could spuriously fail, hence ignore any other
+                    // failure and go around the loop and retry.
+                    status = Ok(());
+                }
+            }
+            if status.is_err() {
+                core::hint::cold_path();
+                if status == Err(Status::SHOULD_WAIT) {
+                    status = page_request.as_ref().wait(true);
+
+                    // If the wait succeeded, `range.offset` will now have a backing page, so we
+                    // need to try the same offset again with a new cursor.
+                    if status.is_ok() {
+                        continue;
+                    }
+                }
+
+                // Should only get here if an error was encountered, check if we should ignore or
+                // return it.
+                debug_assert!(status.is_err());
+                if !ignore_errors {
+                    return status;
+                }
+
+                // Ignore the error, move to the next offset.
+                page_request.as_ref().cancel_requests();
+                range = range.trimmed_from_start(::page::SIZE as u64);
+            }
+        }
+        Ok(())
+    }
+
+    /// See `VmObject::dirty_pages`.
+    ///
+    /// `page_request` is required to support delayed PMM allocations; if `Status::SHOULD_WAIT` is
+    /// returned the caller should wait on `page_request`. `alloc_list` will hold any pages that
+    /// were allocated but not used in case of delayed PMM allocations, so that it can be reused
+    /// across multiple successive calls while ensuring forward progress.
+    ///
+    /// `range` must be page-aligned.
+    ///
+    /// # Safety
+    ///
+    /// * `self` must remain `LifeCycle::Alive` for the duration of the call and must not be a
+    ///   hidden node.
+    /// * This acquires `DeferredOps::new(self)` (`paged_vmo_lock`) and `self.lock()`. The caller
+    ///   must not hold `paged_vmo_lock`, `self.lock()`, or any other `VmCowPages` lock, and must
+    ///   be in a blockable thread context with no spinlocks held and no active
+    ///   `ChainLockTransaction`.
+    /// * Any pages already in `alloc_list` on entry must be valid, exclusively owned `VmPage`s in
+    ///   the `ALLOC` state that are in no page queue and in no list other than `alloc_list`, and
+    ///   each page's physical frame must be writable in the physmap with no other access during the
+    ///   call.
+    pub unsafe fn dirty_pages(
+        &self,
+        range: VmCowRange,
+        mut alloc_list: Pin<&mut VmPageDoublyLinkedList>,
+        page_request: &mut AnonymousPageRequest,
+    ) -> Result<(), Status> {
+        self.assert_canary();
+
+        debug_assert!(range.is_page_aligned());
+
+        let page_source = self.page_source().expect("page_source");
+
+        if !page_source.should_trap_dirty_transitions() {
+            core::hint::cold_path();
+            return Err(Status::NOT_SUPPORTED);
+        }
+        debug_assert!(self.page_source_type() == PageSourceType::UserPager);
+
+        let start_offset = range.offset;
+        let end_offset = range.offset.wrapping_add(range.len);
+
+        stack_pin_init!(let deferred = DeferredOps::new(self));
+        #[rustfmt::skip]
+        ksync::lock!(let mut guard = self
+            .lock_ref()
+            .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
+        let token = guard.as_mut().token_mut();
+
+        if start_offset > self.size_locked(token) {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        // Overflow check.
+        if end_offset < start_offset {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        // After the above checks, the page source has tried to respond correctly to a range of
+        // dirty requests, so the kernel should resolve those outstanding dirty requests, even in
+        // the failure case. From a returned error, the page source currently has no ability to
+        // detect which ranges caused the error, so the kernel should either completely succeed or
+        // fail the request instead of holding onto a partial outstanding request that will block
+        // pager progress.
+        let len = range.len;
+        let mut invalidate_requests_on_error = ::zr::defer(|| {
+            // SAFETY: `invalidate_requests_on_error` is declared after `guard`, so this cleanup
+            // runs while `guard` still holds `self.lock()`; no borrow derived from `guard`'s token
+            // is live when this cleanup runs, and `token` does not escape the closure.
+            let token = unsafe { LockToken::new() };
+            debug_assert!(self.size_locked(&token) >= start_offset);
+
+            let invalidate_len = cmp::min(self.size_locked(&token) - start_offset, len);
+            self.invalidate_dirty_requests_locked(&token, start_offset, invalidate_len);
+        });
+
+        // The page source may have tried to mark a larger range than necessary as dirty. Invalidate
+        // the requests and return an error.
+        if end_offset > self.size_locked(token) {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        if page_source.is_detached() {
+            core::hint::cold_path();
+            return Err(Status::BAD_STATE);
+        }
+
+        // If any of the pages in the range are zero page markers (Clean zero pages), they need to
+        // be forked in order to be dirtied (written to). Find the number of such pages that need to
+        // be allocated. We also need to allocate zero pages to replace sparse zero intervals.
+        let mut zero_pages_count: usize = 0;
+        // This tracks the beginning of an interval that falls in the specified range. Since we
+        // might start partway inside an interval, this is initialized to `start_offset` so that we
+        // only consider the portion of the interval inside the range. If we did not start inside an
+        // interval, we will end up reinitializing this when we do find an interval start, before
+        // this value is used, so it is safe to initialize to `start_offset` in all cases.
+        let mut interval_start = start_offset;
+        // This tracks whether we saw an interval start sentinel in the traversal, but have not yet
+        // encountered a matching interval end sentinel. Should we end the traversal partway in an
+        // interval, we will need to handle the portion of the interval between the interval start
+        // and the end of the specified range.
+        let mut unmatched_interval_start = false;
+        let mut found_page = false;
+        let status = self.page_list_locked(token).for_every_page_and_gap_in_range(
+            start_offset,
+            end_offset,
+            #[inline(always)]
+            |p, off| {
+                found_page = true;
+                if p.is_marker() {
+                    zero_pages_count += 1;
+                    return Status::NEXT;
+                }
+                if p.is_interval_zero() {
+                    if p.is_interval_start() {
+                        interval_start = off;
+                        unmatched_interval_start = true;
+                    } else if p.is_interval_end() {
+                        zero_pages_count += ((off - interval_start + (::page::SIZE as u64))
+                            / (::page::SIZE as u64))
+                            as usize;
+                        unmatched_interval_start = false;
+                    } else {
+                        debug_assert!(p.is_interval_slot());
+                        zero_pages_count += 1;
+                    }
+                    return Status::NEXT;
+                }
+                // Pager-backed VMOs cannot have compressed references, so the only other type is a
+                // page.
+                debug_assert!(p.is_page());
+                Status::NEXT
+            },
+            #[inline(always)]
+            |_start, _end| {
+                core::hint::cold_path();
+                // A gap indicates a page that has not been supplied yet. It will need to be
+                // supplied first. Although we will never generate a DIRTY request for absent pages
+                // in the first place, it is still possible for a clean page to get evicted after
+                // the DIRTY request was generated. It is also possible for a dirty zero interval to
+                // have been written back such that we have an old DIRTY request for the interval.
+                //
+                // Spuriously resolve the DIRTY page request, and let the waiter(s) retry looking up
+                // the page, which will generate a READ request first to supply the missing page.
+                Status::NOT_FOUND
+            },
+        );
+
+        if let Err(status) = status {
+            core::hint::cold_path();
+            return Err(status);
+        }
+
+        // Handle the last interval or if we did not enter the traversal callbacks at all.
+        if unmatched_interval_start || !found_page {
+            core::hint::cold_path();
+            debug_assert!(found_page || interval_start == start_offset);
+            zero_pages_count += ((end_offset - interval_start) / (::page::SIZE as u64)) as usize;
+        }
+
+        // If we have found any zero pages to populate, then we need to allocate and transition them
+        // to the dirty state.
+        if zero_pages_count > 0 {
+            // Allocate the number of zero pages required upfront, so that we can fail the call
+            // early if the page allocation fails. First determine how many pages we still need to
+            // allocate, based on the number of existing pages in the list.
+            let alloc_list_len = alloc_list.forward_iter().count();
+            zero_pages_count = zero_pages_count.saturating_sub(alloc_list_len);
+
+            // First try to allocate all the pages at once. This is an optimization and avoids
+            // repeated calls to the PMM to allocate single pages. If the PMM returns
+            // `Status::SHOULD_WAIT`, fall back to allocating one page at a time below, giving
+            // reclamation strategies a better chance to catch up with incoming allocation requests.
+            match pmm::alloc_pages(zero_pages_count, self.pmm_alloc_flags(), alloc_list.as_mut()) {
+                Ok(()) => {
+                    // All requested pages allocated.
+                    zero_pages_count = 0;
+                }
+                Err(status) => {
+                    core::hint::cold_path();
+                    if status != Status::SHOULD_WAIT {
+                        return Err(status);
+                    }
+
+                    // Fall back to allocating a single page at a time. We want to do this before
+                    // we can start inserting pages into the page list, to avoid rolling back any
+                    // pages we inserted but could not dirty in case we fail partway after having
+                    // inserted some pages into the page list. Rolling back like this can lead to a
+                    // livelock where we are constantly allocating some pages, freeing them,
+                    // waiting on the `page_request`, and then repeating.
+                    //
+                    // If allocations do fail partway here, we will have accumulated the allocated
+                    // pages in `alloc_list`, so we will be able to reuse them on a subsequent call
+                    // to `dirty_pages`. This ensures we are making forward progress across
+                    // successive calls.
+                    while zero_pages_count > 0 {
+                        // We will initialize this page later when passing it to
+                        // `complete_add_new_page_locked`.
+                        let new_page = match self.alloc_uninitialized_page(Some(&mut *page_request))
+                        {
+                            Ok(new_page) => new_page,
+                            // If single page allocation fails, bubble up the failure.
+                            Err(status) => {
+                                core::hint::cold_path();
+                                // If propagating up `Status::SHOULD_WAIT` do not consider this
+                                // an error that requires invalidating the dirty request as we
+                                // are going to retry it.
+                                if status == Status::SHOULD_WAIT {
+                                    invalidate_requests_on_error.cancel();
+                                }
+                                return Err(status);
+                            }
+                        };
+                        // SAFETY: `new_page` was just allocated by `alloc_uninitialized_page` and
+                        // is not in any container.
+                        unsafe { alloc_list.as_mut().push_back_raw(new_page.as_non_null()) };
+                        zero_pages_count -= 1;
+                    }
+                }
+            }
+            debug_assert_eq!(zero_pages_count, 0);
+
+            // We have to mark all the requested pages Dirty *atomically*. The user pager might be
+            // tracking filesystem space reservations based on the success / failure of this call.
+            // So if we fail partway, the user pager might think that no pages in the specified
+            // range have been dirtied, which would be incorrect. If there are any conditions that
+            // would cause us to fail, evaluate those before actually adding the pages, so that we
+            // can return the failure early before starting to mark pages Dirty.
+            //
+            // Install page slots for all the intervals we'll be adding zero pages in. Page
+            // insertion will only proceed once we've allocated all the slots without any errors.
+            // Populating slots will alter the page list. So break out of the traversal upon finding
+            // an interval, populate slots in it, and then resume the traversal after the interval.
+            let mut next_start_offset = start_offset;
+            struct IntervalState {
+                found_interval: bool,
+                start: u64,
+                end: u64,
+            }
+            loop {
+                let mut state = IntervalState { found_interval: false, start: 0, end: 0 };
+                let status =
+                    self.page_list_locked(token).for_every_page_and_contiguous_run_in_range(
+                        next_start_offset,
+                        end_offset,
+                        #[inline(always)]
+                        |p, _off| p.is_interval_start() || p.is_interval_end(),
+                        #[inline(always)]
+                        |p, _off| {
+                            debug_assert!(p.is_interval_zero());
+                            Status::NEXT
+                        },
+                        #[inline(always)]
+                        |start, end, is_interval| {
+                            debug_assert!(is_interval);
+                            state = IntervalState { found_interval: true, start, end };
+                            Status::STOP
+                        },
+                    );
+                debug_assert_eq!(status, Ok(()));
+
+                // No intervals remain.
+                if !state.found_interval {
+                    break;
+                }
+                // Ensure we're making forward progress.
+                debug_assert!(state.end - state.start >= (::page::SIZE as u64));
+                if let Err(st) = self
+                    .page_list_locked_mut(token)
+                    .populate_slots_in_interval(state.start, state.end)
+                {
+                    core::hint::cold_path();
+                    debug_assert_eq!(st, Status::NO_MEMORY);
+                    // Before returning, we need to undo any slots we might have populated in
+                    // intervals we previously encountered. This is a rare error case and can be
+                    // inefficient.
+                    for off in (start_offset..state.start).step_by(::page::SIZE) {
+                        let is_interval_slot = self
+                            .page_list_locked(token)
+                            .lookup(off)
+                            .is_some_and(VmPageOrMarker::is_interval_slot);
+                        // If this is an interval slot, return it. Note that even though we did
+                        // populate all slots until this point, not all will remain slots in this
+                        // loop. When returning slots, they can merge with intervals both before and
+                        // after, so it's possible that the next slot we were expecting has already
+                        // been consumed.
+                        if is_interval_slot {
+                            self.page_list_locked_mut(token).return_interval_slot(off);
+                        }
+                    }
+                    return Err(st);
+                }
+                next_start_offset = state.end;
+                if next_start_offset >= end_offset {
+                    break;
+                }
+            }
+
+            // All operations from this point on must succeed so we can atomically mark pages dirty.
+
+            // Install newly allocated pages in place of the zero page markers and interval
+            // sentinels. Start with clean zero pages even for the intervals, so that the dirty
+            // transition logic below can uniformly transition them to dirty along with pager
+            // supplied pages.
+            let page_list_ptr = self.page_list_locked_ptr(token);
+            // The closure is the tail expression of a block because an attribute is not accepted
+            // directly on the initializer of a `let`.
+            let per_page = {
+                #[inline(always)]
+                |slot_ptr: NonNull<VmPageOrMarker>, off: u64| {
+                    let is_marker_or_interval_slot = {
+                        // SAFETY: `slot_ptr` points to a live slot in the current node of
+                        // `self.page_list`, and this reference is dropped before
+                        // `complete_add_new_page_locked` mutates the slot.
+                        let p = unsafe { slot_ptr.as_ref() };
+                        p.is_marker() || p.is_interval_slot()
+                    };
+                    if is_marker_or_interval_slot {
+                        // `complete_add_new_page_locked` will also zero the page and update any
+                        // mappings.
+                        //
+                        // TODO(rashaeqbal): Depending on how often we end up forking zero markers,
+                        // we might want to pass `None` here instead of `Some(deferred.as_mut())`
+                        // and perform a single batch update later.
+                        let page = VmPagePtr::new(
+                            alloc_list.as_mut().pop_front().expect("alloc_list not empty"),
+                        );
+                        // Replace the already-allocated marker or interval slot in place without
+                        // re-walking or mutably borrowing `self.page_list`.
+                        // SAFETY: `slot_ptr` is the live marker or interval slot at `off` in
+                        // `self.page_list` (not in the middle of an interval; any interval in the
+                        // range was populated above), with no other reference live.
+                        let mut txn = unsafe {
+                            self.begin_add_page_with_slot_locked(
+                                token,
+                                off,
+                                slot_ptr,
+                                CanOverwriteSlot::ZeroMarkerOrInterval,
+                            )
+                        }
+                        .expect("begin_add_page_with_slot_locked must succeed");
+                        // SAFETY: `token` witnesses ownership of `self`'s own lock (from `guard`).
+                        // `txn` was begun on `self` just above with no intervening page-list
+                        // operation, and no reference to the slot, to its node, or to
+                        // `self.page_list` is live across the call. `page` was just popped from
+                        // `alloc_list`, so it is in no list; either from entry (`# Safety`) or
+                        // freshly allocated above, it is a valid, exclusively owned `VmPage` in
+                        // the `ALLOC` state, in no page queue, with a writable physmap frame and no
+                        // other access (`zero == true`). `deferred` was constructed for `self`.
+                        let _old = unsafe {
+                            self.complete_add_new_page_locked(
+                                token,
+                                &mut txn,
+                                page,
+                                true,
+                                Some(deferred.as_mut()),
+                            )
+                        };
+                    }
+                    Status::NEXT
+                }
+            };
+            // SAFETY: `guard` holds `self`'s lock and `page_list_ptr` carries raw
+            // `KCell`/`UnsafeCell` provenance (not derived from `&mut VmPageList`), with no
+            // reference into `self.page_list` live across the call. `per_page` only modifies the
+            // passed already-allocated marker/interval `slot_ptr` in place via
+            // `begin_add_page_with_slot_locked` + `complete_add_new_page_locked` (whose
+            // `range_change_update_locked` may perform read-only `for_every_page_in_range` reads
+            // of `self.page_list` if `self` has pinned pages), without inserting/erasing B-tree
+            // nodes or materializing `&mut VmPageList` or `&mut VmPageListNode`. The shared
+            // reference `per_page` makes to `slot_ptr` is dropped before `txn` mutates the slot.
+            let status = unsafe {
+                VmPageList::for_every_page_in_range_raw(
+                    page_list_ptr,
+                    start_offset,
+                    end_offset,
+                    per_page,
+                )
+            };
+
+            // We don't expect an error from the traversal.
+            debug_assert_eq!(status, Ok(()));
+        }
+
+        let status = self.page_list_locked(token).for_every_page_and_contiguous_run_in_range(
+            start_offset,
+            end_offset,
+            #[inline(always)]
+            |p, _off| {
+                debug_assert!(!p.is_reference());
+                if p.is_page() {
+                    let page = p.page();
+                    debug_assert!({
+                        // SAFETY: `page` is in `self.page_list`, so it is in the `OBJECT` state,
+                        // and `guard` holds the lock of `self`.
+                        unsafe { Self::is_page_dirty_tracked(page) }
+                    });
+                    debug_assert!(
+                        {
+                            // SAFETY: `page` is in `self.page_list`, so it is in the `OBJECT`
+                            // state, and `guard` holds the lock of `self`.
+                            unsafe { Self::is_page_clean(page) }
+                        } || !{
+                            // SAFETY: `page` is in `self.page_list` under `self.lock()`, so its
+                            // loaned state cannot change during the read.
+                            unsafe { page.is_loaned() }
+                        }
+                    );
+                    // SAFETY: `page` is in `self.page_list`, so it is in the `OBJECT` state, and
+                    // `guard` holds the lock of `self`.
+                    return !unsafe { Self::is_page_dirty(page) };
+                }
+                false
+            },
+            #[inline(always)]
+            |p, off| {
+                debug_assert!(p.is_page());
+                let page = p.page();
+                debug_assert!({
+                    // SAFETY: `page` is in `self.page_list`, so it is in the `OBJECT` state, and
+                    // `guard` holds the lock of `self`.
+                    unsafe { Self::is_page_dirty_tracked(page) }
+                });
+                debug_assert!(!{
+                    // SAFETY: `page` is in `self.page_list`, so it is in the `OBJECT` state, and
+                    // `guard` holds the lock of `self`.
+                    unsafe { Self::is_page_dirty(page) }
+                });
+                // SAFETY: `token` witnesses ownership of `self`'s own lock (from `guard`), `page`
+                // is a valid `OBJECT`-state page owned by `self` and already in `self`'s page list
+                // at `off`, and `is_pending_add` is false.
+                unsafe {
+                    self.update_dirty_state_locked(token, page, off, DirtyState::Dirty, false);
+                }
+                Status::NEXT
+            },
+            #[inline(always)]
+            |start, end, _is_interval| {
+                page_source.on_pages_dirtied(start, end - start);
+                Status::NEXT
+            },
+        );
+        // We don't expect a failure from the traversal.
+        debug_assert_eq!(status, Ok(()));
+
+        // All pages have been dirtied successfully, so cancel the cleanup on error.
+        invalidate_requests_on_error.cancel();
+
+        self.continuous_attribution_validation_assert(token);
+        status
+    }
+
     /// Applies the specific operation to all mappings in the given range. The mappings for the
     /// current object are operated on immediately, with any children being operated on using
     /// `deferred`. If the caller knows that no `DeferredOps` is needed (e.g. the VMO has no
@@ -13319,29 +14177,6 @@ unsafe extern "C" fn rust_vm_cow_pages_set_not_pinned_locked(
 /// # Safety
 ///
 /// * `this` must point to a valid `VmCowPages`.
-/// * `page` must be null or a valid `vm_page_t` in the `OBJECT` state owned by `this` (or
-///   pending add). A null `page` panics, matching the C++ `ASSERT(page)`.
-/// * `dirty_state` must be one of the `VmCowPages::DirtyState` enumerators.
-/// * The C++ caller must hold `lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_update_dirty_state_locked(
-    this: &VmCowPages,
-    page: Option<VmPagePtr>,
-    offset: u64,
-    dirty_state: DirtyState,
-    is_pending_add: bool,
-) {
-    let page = page.expect("page");
-    // SAFETY: the C++ caller holds the lock (TA_REQ) and guarantees `page` is valid.
-    unsafe {
-        let token = LockToken::new();
-        this.update_dirty_state_locked(&token, page, offset, dirty_state, is_pending_add);
-    }
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
 /// * The C++ caller must hold `this->lock()` exclusively for the entire duration of the call, with
 ///   no other live Rust `LockToken` or `&mut` borrow of `this`'s lock-guarded state.
 #[unsafe(no_mangle)]
@@ -13662,26 +14497,6 @@ unsafe extern "C" fn rust_vm_cow_pages_free_pages(
 unsafe extern "C" fn rust_vm_cow_pages_free_page(this: &VmCowPages, page: VmPagePtr) {
     // SAFETY: Caller upholds `free_page` safety preconditions.
     unsafe { this.free_page(page) };
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-/// * `page` must point to writable, properly aligned storage for a `VmPagePtr`.
-/// * `page_request` must be null or point to a valid `AnonymousPageRequest` that no other code
-///   accesses for the duration of the call.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_alloc_uninitialized_page(
-    this: &VmCowPages,
-    page: &mut MaybeUninit<VmPagePtr>,
-    page_request: *mut AnonymousPageRequest,
-) -> Result<(), Status> {
-    // SAFETY: `page_request` is either null or a valid `AnonymousPageRequest` that no other
-    // code accesses for the duration of the call.
-    let req = unsafe { page_request.as_mut() };
-    this.alloc_uninitialized_page(req).map(|p| {
-        page.write(p);
-    })
 }
 
 /// # Safety
@@ -14722,23 +15537,6 @@ unsafe extern "C" fn rust_vm_cow_pages_release_owned_pages_range_locked(
     }
 }
 
-/// Invalidates any DIRTY requests in `[offset, offset + len)` by spuriously resolving them.
-///
-/// # Safety
-///
-/// `cow` must point to a valid `VmCowPages`, and the caller must hold `cow.lock()` with no
-/// conflicting Rust borrow of the state it guards live.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_invalidate_dirty_requests_locked(
-    cow: &VmCowPages,
-    offset: u64,
-    len: u64,
-) {
-    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
-    let token = unsafe { LockToken::new() };
-    cow.invalidate_dirty_requests_locked(&token, offset, len);
-}
-
 /// Attempts to commit `range` in `cow`, writing the committed length to `committed_len`.
 ///
 /// # Safety
@@ -14916,6 +15714,81 @@ unsafe extern "C" fn rust_vm_cow_pages_supply_pages_locked(
     // witnesses ownership of `cow`'s own lock. Per `# Safety` the other clauses of
     // `supply_pages_locked` hold.
     unsafe { cow.supply_pages_locked(&mut token, range, pages, options, deferred, page_request) }
+}
+
+/// Promotes pages in `range` of `cow` for reclamation under memory pressure.
+///
+/// Acquires `cow.lock()`, so `cow.lock()` must not be held by the caller.
+///
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages` that remains `LifeCycle::Alive` for the duration of
+///   the call and is not a hidden node.
+/// * This acquires `cow.lock()` and can acquire the locks of ancestors of `cow`. The caller must
+///   not hold `cow.lock()` or any other `VmCowPages` lock, and must be in a blockable thread
+///   context with no spinlocks held and no active `ChainLockTransaction`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_promote_range_for_reclamation(
+    cow: &VmCowPages,
+    range: VmCowRange,
+) -> Result<(), Status> {
+    // SAFETY: Caller upholds the `# Safety` preconditions of `promote_range_for_reclamation`.
+    unsafe { cow.promote_range_for_reclamation(range) }
+}
+
+/// Protects pages in `range` of `cow` from reclamation under memory pressure.
+///
+/// Acquires `cow.lock()`, so `cow.lock()` must not be held by the caller.
+///
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages` that remains `LifeCycle::Alive` for the duration of
+///   the call and is not a hidden node.
+/// * This acquires `DeferredOps::new(cow)` (`paged_vmo_lock`) and `cow.lock()`, and can acquire
+///   the locks of ancestors of `cow`. After releasing those it can replace a loaned page through
+///   `replace_page` on the owner of the page, which acquires `paged_vmo_lock` and the lock of the
+///   owner, and it can wait on page requests, which requires that no locks are held. The caller
+///   must hold no locks at all, in particular not `paged_vmo_lock`, `cow.lock()`, any other
+///   `VmCowPages` lock or a spinlock, and must be in a blockable thread context with no active
+///   `ChainLockTransaction`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_protect_range_from_reclamation(
+    cow: &VmCowPages,
+    range: VmCowRange,
+    set_always_need: bool,
+    ignore_errors: bool,
+) -> Result<(), Status> {
+    // SAFETY: Caller upholds the `# Safety` preconditions of `protect_range_from_reclamation`.
+    unsafe { cow.protect_range_from_reclamation(range, set_always_need, ignore_errors) }
+}
+
+/// Marks pages in `range` of `cow` dirty.
+///
+/// Acquires `cow.lock()`, so `cow.lock()` must not be held by the caller. `range` must be
+/// page-aligned.
+///
+/// # Safety
+///
+/// * `cow` must point to a valid `VmCowPages` that remains `LifeCycle::Alive` for the duration of
+///   the call and is not a hidden node.
+/// * This acquires `DeferredOps::new(cow)` (`paged_vmo_lock`) and `cow.lock()`. The caller must
+///   not hold `paged_vmo_lock`, `cow.lock()`, or any other `VmCowPages` lock, and must be in a
+///   blockable thread context with no spinlocks held and no active `ChainLockTransaction`.
+/// * `alloc_list` must point to a valid, pinned `VmPageDoublyLinkedList` whose pages (if any) are
+///   valid, exclusively owned `VmPage`s in the `ALLOC` state, in no page queue and in no list other
+///   than `alloc_list`, with each page's physical frame writable in the physmap with no other
+///   access during the call.
+/// * `page_request` must point to a valid `AnonymousPageRequest` that no other code accesses for
+///   the duration of the call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_dirty_pages(
+    cow: &VmCowPages,
+    range: VmCowRange,
+    alloc_list: Pin<&mut VmPageDoublyLinkedList>,
+    page_request: &mut AnonymousPageRequest,
+) -> Result<(), Status> {
+    // SAFETY: The caller upholds `dirty_pages`'s preconditions.
+    unsafe { cow.dirty_pages(range, alloc_list, page_request) }
 }
 
 #[cfg(ktest)]

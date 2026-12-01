@@ -3292,23 +3292,6 @@ unsafe fn slice_from_raw_parts_or_empty<'a, T>(ptr: *const T, count: usize) -> &
     }
 }
 
-/// FFI wrapper for [`PageQueues::move_to_reclaim_dont_need`].
-///
-/// # Safety
-///
-/// `page` must be a valid pointer meeting the preconditions of
-/// [`PageQueues::move_to_reclaim_dont_need`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_page_queues_move_to_reclaim_dont_need(
-    queues: &PageQueues,
-    page: *mut vm_page_t,
-) {
-    // SAFETY: Caller guarantees `page` is a valid `vm_page_t` pointer.
-    let page_ptr = unsafe { VmPagePtr::from_ffi_unchecked(page) };
-    // SAFETY: Caller upholds `move_to_reclaim_dont_need` preconditions.
-    unsafe { queues.move_to_reclaim_dont_need(page_ptr) };
-}
-
 /// FFI wrapper for [`PageQueues::compress_failed`].
 ///
 /// # Safety

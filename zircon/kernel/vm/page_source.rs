@@ -2433,12 +2433,6 @@ pub extern "C" fn rust_page_source_is_valid_internal_failure_code(
     Status::try_from_raw(error_status).is_some_and(PageSource::is_valid_internal_failure_code)
 }
 
-/// FFI for `PageSource::should_trap_dirty_transitions`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_page_source_should_trap_dirty_transitions(src: &PageSource) -> bool {
-    src.should_trap_dirty_transitions()
-}
-
 /// FFI for `PageSource::request_dirty_transition`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_page_source_request_dirty_transition(
@@ -2449,12 +2443,6 @@ pub extern "C" fn rust_page_source_request_dirty_transition(
     vmo_debug_info: VmoDebugInfo,
 ) -> zx_status_t {
     Status::result_into_raw(src.request_dirty_transition(request, offset, len, vmo_debug_info))
-}
-
-/// FFI for `PageSource::on_pages_dirtied`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_page_source_on_pages_dirtied(src: &PageSource, offset: u64, len: u64) {
-    src.on_pages_dirtied(offset, len);
 }
 
 /// FFI for `PageSource::detach`.
@@ -2479,12 +2467,6 @@ pub extern "C" fn rust_page_source_properties(src: &PageSource) -> PageSourcePro
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_page_source_dump(src: &PageSource, depth: c_uint, max_items: u32) {
     src.dump(depth, max_items);
-}
-
-/// FFI for `PageSource::is_detached`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_page_source_is_detached(src: &PageSource) -> bool {
-    src.is_detached()
 }
 
 /// FFI for `PageSource::paged_vmo_lock`.

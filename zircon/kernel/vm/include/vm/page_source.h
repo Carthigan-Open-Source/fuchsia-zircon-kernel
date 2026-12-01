@@ -113,16 +113,13 @@ void rust_page_source_recycle(PageSource* src);
 void rust_page_source_on_pages_failed(PageSource* src, uint64_t offset, uint64_t len,
                                       zx_status_t error_status);
 bool rust_page_source_is_valid_internal_failure_code(zx_status_t error_status) __PURE;
-bool rust_page_source_should_trap_dirty_transitions(const PageSource* src) __PURE;
 zx_status_t rust_page_source_request_dirty_transition(PageSource* src, PageRequest* request,
                                                       uint64_t offset, uint64_t len,
                                                       VmoDebugInfo vmo_debug_info);
-void rust_page_source_on_pages_dirtied(PageSource* src, uint64_t offset, uint64_t len);
 void rust_page_source_detach(PageSource* src);
 void rust_page_source_close(PageSource* src);
 PageSourceProperties rust_page_source_properties(const PageSource* src) __PURE;
 void rust_page_source_dump(const PageSource* src, uint depth, uint32_t max_items);
-bool rust_page_source_is_detached(const PageSource* src);
 Lock<Mutex>* rust_page_source_paged_vmo_lock(PageSource* src);
 bool rust_page_source_get_provider_koid(const PageSource* src, zx_koid_t* out_koid);
 
@@ -261,11 +258,6 @@ class PageSource final : public fbl::RefCounted<PageSource>, public fbl::Recycla
     return rust_page_source_is_valid_internal_failure_code(error_status);
   }
 
-  // Whether transitions from clean to dirty should be trapped.
-  bool ShouldTrapDirtyTransitions() const {
-    return rust_page_source_should_trap_dirty_transitions(this);
-  }
-
   // Request the page provider for clean pages in the range [offset, offset + len) to become dirty,
   // in order for a write to proceed. Returns ZX_ERR_SHOULD_WAIT if the request will be
   // asynchronously fulfilled; the caller should wait on |request|. Depending on the state of pages
@@ -274,20 +266,6 @@ class PageSource final : public fbl::RefCounted<PageSource>, public fbl::Recycla
   zx_status_t RequestDirtyTransition(PageRequest* request, uint64_t offset, uint64_t len,
                                      VmoDebugInfo vmo_debug_info) {
     return rust_page_source_request_dirty_transition(this, request, offset, len, vmo_debug_info);
-  }
-
-  // Updates the request tracking metadata to account for pages [offset, offset + len) having
-  // been dirtied in the owning VMO.
-  //
-  // Note that the range [offset, offset + len) should not have been previously dirtied. The page
-  // request tracking in PageSource works by tracking only a fulfilled length, and not exact
-  // fulfilled offsets, to save on memory required for metadata. So in order to prevent
-  // over-accounting errors, the caller must ensure that they are only calling OnPagesDirtied for
-  // newly dirtied ranges.
-  // TODO(rashaeqbal): Consider relaxing this constraint by more precise tracking of fulfilled
-  // offsets with a bitmap. Might require capping the max permissible length of a page request.
-  void OnPagesDirtied(uint64_t offset, uint64_t len) {
-    rust_page_source_on_pages_dirtied(this, offset, len);
   }
 
   // Detaches the source from the VMO. All future calls into the page source will fail. All
@@ -306,8 +284,6 @@ class PageSource final : public fbl::RefCounted<PageSource>, public fbl::Recycla
   // Prints state of the page source and any pending requests. The maximum number of requests
   // printed is capped by |max_items|.
   void Dump(uint depth, uint32_t max_items) const { rust_page_source_dump(this, depth, max_items); }
-
-  bool is_detached() const { return rust_page_source_is_detached(this); }
 
   // Method for the VmCowPages to retrieve the lock for paged VMOs.
   // See VmCowPages::DeferredOps.

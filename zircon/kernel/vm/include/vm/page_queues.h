@@ -17,8 +17,6 @@ class VmCowPages;
 class PageQueues;
 
 extern "C" {
-void rust_page_queues_move_to_reclaim_dont_need(PageQueues* queues, vm_page_t* page);
-
 void rust_page_queues_compress_failed(PageQueues* queues, vm_page_t* page);
 
 void rust_page_queues_change_object_offset_array(PageQueues* queues, vm_page_t** pages,
@@ -56,14 +54,7 @@ class PageQueues {
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(PageQueues);
 
-  // All Move operations change the queue that a page is considered to be in, but do not change the
-  // object or offset backlink information. The page must currently be in a valid page queue.
-
   // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-  FFI_ALWAYS_INLINE void MoveToReclaimDontNeed(vm_page_t* page) {
-    rust_page_queues_move_to_reclaim_dont_need(this, page);
-  }
-
   // Indicates that page has failed a compression attempted, and moves it to a separate queue to
   // prevent it from being considered part of the reclaim set, which makes it neither active nor
   // inactive. The specified page must be in the page queues, but if not presently in a reclaim

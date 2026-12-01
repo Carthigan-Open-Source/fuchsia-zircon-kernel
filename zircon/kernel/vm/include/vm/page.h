@@ -47,7 +47,6 @@ struct vm_page {
       // Field should be modified by the setters and getters to allow for future encoding changes.
       void* object_priv;
 
-      void* get_object() const { return object_priv; }
       void set_object(void* obj) { object_priv = obj; }
       // offset 0x20
 
@@ -58,8 +57,6 @@ struct vm_page {
       //
       // Field should be modified by the setters and getters to allow for future encoding changes.
       uint64_t page_offset_priv;
-
-      uint64_t get_page_offset() const { return page_offset_priv; }
 
       void set_page_offset(uint64_t page_offset) { page_offset_priv = page_offset; }
 
