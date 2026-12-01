@@ -365,6 +365,13 @@ unsafe fn get_commands() -> &'static [Cmd] {
     unsafe { core::slice::from_raw_parts(start, count) }
 }
 
+/// Returns the availability mask of the commands a callback invoked with `flags` may list or run:
+/// only those available in the panic shell when `flags` contains `CMD_FLAG_PANIC`, else the normal
+/// ones.
+fn availability_mask_for_flags(flags: u32) -> u8 {
+    if (flags & CMD_FLAG_PANIC) != 0 { CMD_AVAIL_PANIC } else { CMD_AVAIL_NORMAL }
+}
+
 pub fn match_command(name: &str, availability_mask: u8) -> Option<&'static Cmd> {
     // SAFETY: `get_commands()` returns a static slice of registered commands from the linker section.
     let commands = unsafe { get_commands() };
@@ -386,7 +393,9 @@ unsafe extern "C" fn cmd_and(argc: c_int, argv: *const CmdArgs, flags: u32) -> c
 
     // SAFETY: `argv` points to `argc` initialized `CmdArgs` structures.
     let args = unsafe { core::slice::from_raw_parts(argv, argc as usize) };
-    let cmd = match match_command(args[1].as_str(), CMD_AVAIL_NORMAL) {
+    // Run only commands available in the shell this was invoked from, so that the panic shell
+    // cannot reach normal-only commands, which may take locks the panicking CPU already holds.
+    let cmd = match match_command(args[1].as_str(), availability_mask_for_flags(flags)) {
         Some(cmd) => cmd,
         None => {
             kprintln!("command \"{:s}\" not found", args[1].as_str());
@@ -407,7 +416,8 @@ unsafe extern "C" fn cmd_repeat(argc: c_int, argv: *const CmdArgs, flags: u32) -
 
     // SAFETY: `argv` points to `argc` initialized `CmdArgs` structures.
     let args = unsafe { core::slice::from_raw_parts(argv, argc as usize) };
-    let cmd = match match_command(args[2].as_str(), CMD_AVAIL_NORMAL) {
+    // As in `cmd_and`, run only commands available in the shell this was invoked from.
+    let cmd = match match_command(args[2].as_str(), availability_mask_for_flags(flags)) {
         Some(cmd) => cmd,
         None => {
             kprintln!("command \"{:s}\" not found", args[2].as_str());
@@ -444,8 +454,7 @@ unsafe extern "C" fn cmd_help(_argc: c_int, _argv: *const CmdArgs, flags: u32) -
     let count = commands.len();
 
     // Filter out commands based on if we're called at normal or panic time.
-    let availability_mask =
-        if (flags & CMD_FLAG_PANIC) != 0 { CMD_AVAIL_PANIC } else { CMD_AVAIL_NORMAL };
+    let availability_mask = availability_mask_for_flags(flags);
 
     kprintln!("command list:");
 

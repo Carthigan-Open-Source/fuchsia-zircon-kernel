@@ -111,6 +111,7 @@ mod console_tests {
     use core::sync::atomic::{AtomicI32, Ordering};
     use unittest::{
         assert_eq, assert_true, expect_eq, expect_false, expect_lt, expect_ne, expect_true,
+        unwrap_some,
     };
     use zx_status::Status;
 
@@ -182,6 +183,10 @@ mod console_tests {
     ) -> c_int {
         MOCK_PANIC_FLAGS.store(flags as i32, Ordering::Relaxed);
         zx_status::sys::ZX_OK
+    }
+
+    fn cmd_arg(arg: &'static CStr) -> CmdArgs {
+        CmdArgs { arg_str: arg.as_ptr(), ..Default::default() }
     }
 
     fn contains_command_help(output: &[u8], name: &[u8], help: &[u8]) -> bool {
@@ -350,6 +355,12 @@ mod console_tests {
         console_run_script_locked("mock_success");
         let res = console_run_script_locked("and nonexistent_cmd_xyz");
         expect_eq!(res, Status::NOT_FOUND.into_raw());
+
+        // Command available only in the panic shell
+        MOCK_PANIC_FLAGS.store(-1, Ordering::Relaxed);
+        let res = console_run_script_locked("mock_success; and mock_avail_panic");
+        expect_eq!(res, Status::NOT_FOUND.into_raw());
+        expect_eq!(MOCK_PANIC_FLAGS.load(Ordering::Relaxed), -1);
     }
 
     /// Test repeat command callback in Rust
@@ -376,6 +387,82 @@ mod console_tests {
         // Command not found
         let res = console_run_script_locked("repeat 3 nonexistent_cmd_xyz");
         expect_eq!(res, Status::NOT_FOUND.into_raw());
+
+        // Command available only in the panic shell
+        MOCK_PANIC_FLAGS.store(-1, Ordering::Relaxed);
+        let res = console_run_script_locked("repeat 1 mock_avail_panic");
+        expect_eq!(res, Status::NOT_FOUND.into_raw());
+        expect_eq!(MOCK_PANIC_FLAGS.load(Ordering::Relaxed), -1);
+    }
+
+    /// Test that `and` invoked from the panic shell only runs commands available there
+    #[test]
+    fn command_and_panic_availability_test() {
+        let and_cb = unwrap_some!(match_command("and", CMD_AVAIL_PANIC)).cmd_callback;
+        let run_and = |argv: &[CmdArgs]| {
+            // SAFETY: `argv` points to `argv.len()` initialized `CmdArgs` with `'static` C
+            // strings, and the mock subcommands matched in this test only access atomic counters.
+            unsafe { and_cb(argv.len() as c_int, argv.as_ptr(), CMD_FLAG_PANIC) }
+        };
+
+        // Normal-only command: not found, not run.
+        console_run_script_locked("mock_success");
+        MOCK_CALL_COUNT.store(0, Ordering::Relaxed);
+        let argv = [cmd_arg(c"and"), cmd_arg(c"mock_success")];
+        let (res, output) = capture_output_helper(|| run_and(&argv));
+        expect_eq!(res, Status::NOT_FOUND.into_raw());
+        expect_true!(output == c"command \"mock_success\" not found\n");
+        expect_eq!(MOCK_CALL_COUNT.load(Ordering::Relaxed), 0);
+
+        // Panic-only command: runs and sees the panic flag.
+        console_run_script_locked("mock_success");
+        MOCK_PANIC_FLAGS.store(0, Ordering::Relaxed);
+        let argv = [cmd_arg(c"and"), cmd_arg(c"mock_avail_panic")];
+        let res = run_and(&argv);
+        expect_eq!(res, zx_status::sys::ZX_OK);
+        expect_eq!(MOCK_PANIC_FLAGS.load(Ordering::Relaxed), CMD_FLAG_PANIC as i32);
+
+        // Command available in both shells: runs.
+        console_run_script_locked("mock_success");
+        MOCK_CALL_COUNT.store(0, Ordering::Relaxed);
+        let argv = [cmd_arg(c"and"), cmd_arg(c"mock_avail_always")];
+        let res = run_and(&argv);
+        expect_eq!(res, zx_status::sys::ZX_OK);
+        expect_eq!(MOCK_CALL_COUNT.load(Ordering::Relaxed), 1);
+    }
+
+    /// Test that `repeat` invoked from the panic shell only runs commands available there
+    #[test]
+    fn command_repeat_panic_availability_test() {
+        let repeat_cb = unwrap_some!(match_command("repeat", CMD_AVAIL_PANIC)).cmd_callback;
+        let run_repeat = |argv: &[CmdArgs]| {
+            // SAFETY: `argv` points to `argv.len()` initialized `CmdArgs` with `'static` C
+            // strings, and the mock subcommands matched in this test only access atomic counters.
+            unsafe { repeat_cb(argv.len() as c_int, argv.as_ptr(), CMD_FLAG_PANIC) }
+        };
+        let once =
+            CmdArgs { arg_str: c"1".as_ptr(), arg_uint: 1, arg_int: 1, ..Default::default() };
+
+        // Normal-only command: not found, not run.
+        MOCK_CALL_COUNT.store(0, Ordering::Relaxed);
+        let argv = [cmd_arg(c"repeat"), once, cmd_arg(c"mock_success")];
+        let res = run_repeat(&argv);
+        expect_eq!(res, Status::NOT_FOUND.into_raw());
+        expect_eq!(MOCK_CALL_COUNT.load(Ordering::Relaxed), 0);
+
+        // Panic-only command: runs and sees the panic flag.
+        MOCK_PANIC_FLAGS.store(0, Ordering::Relaxed);
+        let argv = [cmd_arg(c"repeat"), once, cmd_arg(c"mock_avail_panic")];
+        let res = run_repeat(&argv);
+        expect_eq!(res, zx_status::sys::ZX_OK);
+        expect_eq!(MOCK_PANIC_FLAGS.load(Ordering::Relaxed), CMD_FLAG_PANIC as i32);
+
+        // Command available in both shells: runs.
+        MOCK_CALL_COUNT.store(0, Ordering::Relaxed);
+        let argv = [cmd_arg(c"repeat"), once, cmd_arg(c"mock_avail_always")];
+        let res = run_repeat(&argv);
+        expect_eq!(res, zx_status::sys::ZX_OK);
+        expect_eq!(MOCK_CALL_COUNT.load(Ordering::Relaxed), 1);
     }
 
     /// Test help command callback in Rust (normal)
