@@ -4,9 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::KernelHandle;
-use super::guest::Guest;
 use super::guest_dispatcher::{GuestDispatcher, GuestDispatcherState};
+use super::{Guest, KernelHandle};
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use fbl::UniquePtr;

@@ -36,7 +36,6 @@ mod fifo_dispatcher;
 mod fifo_dispatcher_ffi;
 mod futex_context;
 mod futex_context_ffi;
-mod guest;
 mod guest_dispatcher;
 #[allow(improper_ctypes)]
 mod guest_dispatcher_ffi;
@@ -110,7 +109,6 @@ mod timer_dispatcher;
 #[allow(improper_ctypes)]
 mod timer_dispatcher_ffi;
 mod user_handles;
-mod vcpu;
 mod vcpu_dispatcher;
 #[allow(improper_ctypes)]
 mod vcpu_dispatcher_ffi;
@@ -123,6 +121,8 @@ mod vm_object_dispatcher;
 mod vm_object_dispatcher_ffi;
 mod wait_signal_observer;
 
+pub use crate::arch_rs::hypervisor::guest::Guest;
+pub use crate::arch_rs::hypervisor::vcpu::Vcpu;
 pub use crate::iommu::{IOMMU_FLAG_PERM_EXECUTE, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE};
 pub use buffer_chain::BufferChain;
 pub use bus_transaction_initiator_dispatcher::BusTransactionInitiatorDispatcher;
@@ -141,7 +141,6 @@ pub use exception_dispatcher::ExceptionDispatcher;
 pub use exceptionate::Exceptionate;
 pub use fifo_dispatcher::FifoDispatcher;
 pub use futex_context::{FutexContext, FutexId, OwnerAction, ProcessType};
-pub use guest::Guest;
 pub use guest_dispatcher::GuestDispatcher;
 pub(crate) use handle::HandleTableArena;
 pub use handle::{Handle, HandleOwner, HandleRef, HandleValue, KernelHandle};
@@ -185,7 +184,6 @@ pub use suspend_token_dispatcher::SuspendTokenDispatcher;
 pub use thread_dispatcher::{AutoBlocked, Blocked, CurrentMessageWaiter, ThreadDispatcher};
 pub use timer_dispatcher::TimerDispatcher;
 pub use user_handles::{ReadHandles, WriteHandles, remove_user_handles};
-pub use vcpu::Vcpu;
 pub use vcpu_dispatcher::VcpuDispatcher;
 pub use virtual_interrupt_dispatcher::VirtualInterruptDispatcher;
 pub use vm_address_region_dispatcher::VmAddressRegionDispatcher;

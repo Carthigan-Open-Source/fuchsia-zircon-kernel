@@ -13,11 +13,10 @@ use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{ZX_DEFAULT_GUEST_RIGHTS, ZX_OBJ_TYPE_GUEST, zx_rights_t, zx_vaddr_t};
 
-use super::KernelHandle;
-use super::guest::Guest;
 use super::guest_dispatcher_ffi::cpp_guest_dispatcher_create;
 use super::port_dispatcher::PortDispatcher;
 use super::vm_address_region_dispatcher::VmAddressRegionDispatcher;
+use super::{Guest, KernelHandle};
 
 use object_constants_rs as object_constants;
 
@@ -60,8 +59,8 @@ impl GuestDispatcherState {
         })
     }
 
-    /// Returns a reference to the pinned `Guest` pointer.
-    pub fn guest(&self) -> &Pin<UniquePtr<Guest>> {
+    /// Returns a reference to the underlying `Guest` object.
+    pub fn guest(&self) -> &Guest {
         &self.guest
     }
 }
@@ -99,7 +98,7 @@ impl GuestDispatcher {
         }
 
         let guest = Guest::create()?;
-        let vmar = Guest::root_vmar(&guest);
+        let vmar = guest.root_vmar();
 
         // SAFETY: The guest is never moved: its pointer is either adopted by
         // `rust_guest_dispatcher_state_init`, which pins it again, or turned back into a
@@ -121,8 +120,8 @@ impl GuestDispatcher {
         Ok((new_guest_handle, Self::default_rights(), vmar_handle, vmar_rights))
     }
 
-    /// Returns a reference to the pinned `Guest` pointer.
-    pub fn guest(&self) -> &Pin<UniquePtr<Guest>> {
+    /// Returns a reference to the underlying `Guest` object.
+    pub fn guest(&self) -> &Guest {
         self.state().guest()
     }
 
@@ -136,6 +135,6 @@ impl GuestDispatcher {
         key: u64,
     ) -> Result<(), Status> {
         self.state().canary.assert();
-        Guest::set_trap(&self.state().guest, kind, addr, len, port, key)
+        self.state().guest.set_trap(kind, addr, len, port, key)
     }
 }

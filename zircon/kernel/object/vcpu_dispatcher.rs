@@ -20,10 +20,9 @@ use zx_types::{
     zx_port_packet_t, zx_rights_t, zx_vaddr_t, zx_vcpu_io_t, zx_vcpu_state_t,
 };
 
-use super::KernelHandle;
 use super::guest_dispatcher::GuestDispatcher;
-use super::vcpu::Vcpu;
 use super::vcpu_dispatcher_ffi::cpp_vcpu_dispatcher_create;
+use super::{KernelHandle, Vcpu};
 
 use object_constants_rs as object_constants;
 
@@ -169,48 +168,48 @@ impl VcpuDispatcher {
     /// Enters the guest, returning once the guest traps, faults, or is kicked.
     pub fn enter(&self, packet: &mut zx_port_packet_t) -> Result<(), Status> {
         self.state().canary.assert();
-        Vcpu::enter(&self.state().vcpu, packet)
+        self.state().vcpu.enter(packet)
     }
 
     /// Kicks the VCPU out of the guest.
     #[inline]
     pub fn kick(&self) {
         self.state().canary.assert();
-        Vcpu::kick(&self.state().vcpu)
+        self.state().vcpu.kick()
     }
 
     /// Raises an interrupt on the VCPU.
     #[inline]
     pub fn interrupt(&self, vector: u32) -> Result<(), Status> {
         self.state().canary.assert();
-        Vcpu::interrupt(&self.state().vcpu, vector)
+        self.state().vcpu.interrupt(vector)
     }
 
     /// Reads the VCPU's register state.
     #[inline]
     pub fn read_state(&self) -> Result<zx_vcpu_state_t, Status> {
         self.state().canary.assert();
-        Vcpu::read_state(&self.state().vcpu)
+        self.state().vcpu.read_state()
     }
 
     /// Writes the VCPU's register state.
     #[inline]
     pub fn write_state(&self, vcpu_state: &zx_vcpu_state_t) -> Result<(), Status> {
         self.state().canary.assert();
-        Vcpu::write_state(&self.state().vcpu, vcpu_state)
+        self.state().vcpu.write_state(vcpu_state)
     }
 
     /// Writes the VCPU's pending I/O state.
     #[inline]
     pub fn write_io_state(&self, io_state: &zx_vcpu_io_t) -> Result<(), Status> {
         self.state().canary.assert();
-        Vcpu::write_io_state(&self.state().vcpu, io_state)
+        self.state().vcpu.write_io_state(io_state)
     }
 
     /// Returns information about the VCPU.
     #[inline]
     pub fn get_info(&self) -> zx_info_vcpu_t {
         self.state().canary.assert();
-        Vcpu::get_info(&self.state().vcpu)
+        self.state().vcpu.get_info()
     }
 }

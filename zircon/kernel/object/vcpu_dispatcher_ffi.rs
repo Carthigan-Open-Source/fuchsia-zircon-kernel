@@ -4,10 +4,9 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::KernelHandle;
 use super::guest_dispatcher::GuestDispatcher;
-use super::vcpu::Vcpu;
 use super::vcpu_dispatcher::{VcpuDispatcher, VcpuDispatcherState};
+use super::{KernelHandle, Vcpu};
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use fbl::{RefPtr, UniquePtr};

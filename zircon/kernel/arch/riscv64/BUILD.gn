@@ -380,6 +380,7 @@ if (toolchain_base_environment == "kernel") {
       ":riscv64-restricted-bindings",
       ":riscv64-thread-bindings",
       ":riscv64-user-copy-bindings",
+      "hypervisor:hypervisor-rs",
       "//sdk/rust/zbi",
       "//sdk/rust/zx-status",
       "//sdk/rust/zx-types",

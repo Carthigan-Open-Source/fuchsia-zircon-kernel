@@ -12,6 +12,8 @@ pub mod debugger;
 pub mod exceptions;
 pub mod feature;
 pub mod fpu;
+#[path = "../hypervisor/mod.rs"]
+pub mod hypervisor;
 pub mod mmu;
 pub mod mp;
 pub mod restricted;

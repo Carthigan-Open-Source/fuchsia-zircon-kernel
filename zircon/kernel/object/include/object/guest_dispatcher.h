@@ -9,7 +9,6 @@
 
 #include <lib/object-constants.h>
 #include <zircon/rights.h>
-#include <zircon/syscalls/hypervisor.h>
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
