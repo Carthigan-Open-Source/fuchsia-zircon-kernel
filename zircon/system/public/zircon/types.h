@@ -77,42 +77,42 @@ typedef uint32_t zx_signals_t;
 // meaning.  Signals that do not, or are not yet in use, are named
 // generically.
 #define __ZX_OBJECT_SIGNAL_ALL      ((zx_signals_t)0x00ffffffu)
-#define __ZX_OBJECT_READABLE        ((zx_signals_t)1u << 0)
-#define __ZX_OBJECT_WRITABLE        ((zx_signals_t)1u << 1)
-#define __ZX_OBJECT_PEER_CLOSED     ((zx_signals_t)1u << 2)
-#define __ZX_OBJECT_SIGNALED        ((zx_signals_t)1u << 3)
-#define __ZX_OBJECT_SIGNAL_4        ((zx_signals_t)1u << 4)
-#define __ZX_OBJECT_SIGNAL_5        ((zx_signals_t)1u << 5)
-#define __ZX_OBJECT_SIGNAL_6        ((zx_signals_t)1u << 6)
-#define __ZX_OBJECT_SIGNAL_7        ((zx_signals_t)1u << 7)
-#define __ZX_OBJECT_SIGNAL_8        ((zx_signals_t)1u << 8)
-#define __ZX_OBJECT_SIGNAL_9        ((zx_signals_t)1u << 9)
-#define __ZX_OBJECT_SIGNAL_10       ((zx_signals_t)1u << 10)
-#define __ZX_OBJECT_SIGNAL_11       ((zx_signals_t)1u << 11)
-#define __ZX_OBJECT_SIGNAL_12       ((zx_signals_t)1u << 12)
-#define __ZX_OBJECT_SIGNAL_13       ((zx_signals_t)1u << 13)
-#define __ZX_OBJECT_SIGNAL_14       ((zx_signals_t)1u << 14)
-#define __ZX_OBJECT_SIGNAL_15       ((zx_signals_t)1u << 15)
-#define __ZX_OBJECT_SIGNAL_16       ((zx_signals_t)1u << 16)
-#define __ZX_OBJECT_SIGNAL_17       ((zx_signals_t)1u << 17)
-#define __ZX_OBJECT_SIGNAL_18       ((zx_signals_t)1u << 18)
-#define __ZX_OBJECT_SIGNAL_19       ((zx_signals_t)1u << 19)
-#define __ZX_OBJECT_SIGNAL_20       ((zx_signals_t)1u << 20)
-#define __ZX_OBJECT_SIGNAL_21       ((zx_signals_t)1u << 21)
-#define __ZX_OBJECT_SIGNAL_22       ((zx_signals_t)1u << 22)
-#define __ZX_OBJECT_HANDLE_CLOSED   ((zx_signals_t)1u << 23)
+#define __ZX_OBJECT_READABLE        ((zx_signals_t)1u << 0u)
+#define __ZX_OBJECT_WRITABLE        ((zx_signals_t)1u << 1u)
+#define __ZX_OBJECT_PEER_CLOSED     ((zx_signals_t)1u << 2u)
+#define __ZX_OBJECT_SIGNALED        ((zx_signals_t)1u << 3u)
+#define __ZX_OBJECT_SIGNAL_4        ((zx_signals_t)1u << 4u)
+#define __ZX_OBJECT_SIGNAL_5        ((zx_signals_t)1u << 5u)
+#define __ZX_OBJECT_SIGNAL_6        ((zx_signals_t)1u << 6u)
+#define __ZX_OBJECT_SIGNAL_7        ((zx_signals_t)1u << 7u)
+#define __ZX_OBJECT_SIGNAL_8        ((zx_signals_t)1u << 8u)
+#define __ZX_OBJECT_SIGNAL_9        ((zx_signals_t)1u << 9u)
+#define __ZX_OBJECT_SIGNAL_10       ((zx_signals_t)1u << 10u)
+#define __ZX_OBJECT_SIGNAL_11       ((zx_signals_t)1u << 11u)
+#define __ZX_OBJECT_SIGNAL_12       ((zx_signals_t)1u << 12u)
+#define __ZX_OBJECT_SIGNAL_13       ((zx_signals_t)1u << 13u)
+#define __ZX_OBJECT_SIGNAL_14       ((zx_signals_t)1u << 14u)
+#define __ZX_OBJECT_SIGNAL_15       ((zx_signals_t)1u << 15u)
+#define __ZX_OBJECT_SIGNAL_16       ((zx_signals_t)1u << 16u)
+#define __ZX_OBJECT_SIGNAL_17       ((zx_signals_t)1u << 17u)
+#define __ZX_OBJECT_SIGNAL_18       ((zx_signals_t)1u << 18u)
+#define __ZX_OBJECT_SIGNAL_19       ((zx_signals_t)1u << 19u)
+#define __ZX_OBJECT_SIGNAL_20       ((zx_signals_t)1u << 20u)
+#define __ZX_OBJECT_SIGNAL_21       ((zx_signals_t)1u << 21u)
+#define __ZX_OBJECT_SIGNAL_22       ((zx_signals_t)1u << 22u)
+#define __ZX_OBJECT_HANDLE_CLOSED   ((zx_signals_t)1u << 23u)
 
 
 
 // User Signals (for zx_object_signal() and zx_object_signal_peer())
-#define ZX_USER_SIGNAL_0            ((zx_signals_t)1u << 24)
-#define ZX_USER_SIGNAL_1            ((zx_signals_t)1u << 25)
-#define ZX_USER_SIGNAL_2            ((zx_signals_t)1u << 26)
-#define ZX_USER_SIGNAL_3            ((zx_signals_t)1u << 27)
-#define ZX_USER_SIGNAL_4            ((zx_signals_t)1u << 28)
-#define ZX_USER_SIGNAL_5            ((zx_signals_t)1u << 29)
-#define ZX_USER_SIGNAL_6            ((zx_signals_t)1u << 30)
-#define ZX_USER_SIGNAL_7            ((zx_signals_t)1u << 31)
+#define ZX_USER_SIGNAL_0            ((zx_signals_t)1u << 24u)
+#define ZX_USER_SIGNAL_1            ((zx_signals_t)1u << 25u)
+#define ZX_USER_SIGNAL_2            ((zx_signals_t)1u << 26u)
+#define ZX_USER_SIGNAL_3            ((zx_signals_t)1u << 27u)
+#define ZX_USER_SIGNAL_4            ((zx_signals_t)1u << 28u)
+#define ZX_USER_SIGNAL_5            ((zx_signals_t)1u << 29u)
+#define ZX_USER_SIGNAL_6            ((zx_signals_t)1u << 30u)
+#define ZX_USER_SIGNAL_7            ((zx_signals_t)1u << 31u)
 
 // Cancellation (handle was closed while waiting with it)
 #define ZX_SIGNAL_HANDLE_CLOSED     __ZX_OBJECT_HANDLE_CLOSED
@@ -206,10 +206,10 @@ typedef struct zx_wait_item {
 } zx_wait_item_t;
 
 // VM Object creation options
-#define ZX_VMO_RESIZABLE                 ((uint32_t)1u << 1)
-#define ZX_VMO_DISCARDABLE               ((uint32_t)1u << 2)
-#define ZX_VMO_TRAP_DIRTY                ((uint32_t)1u << 3)
-#define ZX_VMO_UNBOUNDED                 ((uint32_t)1u << 4)
+#define ZX_VMO_RESIZABLE                 ((uint32_t)1u << 1u)
+#define ZX_VMO_DISCARDABLE               ((uint32_t)1u << 2u)
+#define ZX_VMO_TRAP_DIRTY                ((uint32_t)1u << 3u)
+#define ZX_VMO_UNBOUNDED                 ((uint32_t)1u << 4u)
 
 // VM Object opcodes
 #define ZX_VMO_OP_COMMIT                 ((uint32_t)1u)
@@ -281,35 +281,35 @@ typedef struct zx_pager_vmo_stats {
 #define ZX_PAGER_RESET_VMO_STATS        ((uint32_t)1u)
 
 // VM Object clone flags
-#define ZX_VMO_CHILD_SNAPSHOT             ((uint32_t)1u << 0)
-#define ZX_VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE ((uint32_t)1u << 4)
-#define ZX_VMO_CHILD_RESIZABLE            ((uint32_t)1u << 2)
-#define ZX_VMO_CHILD_SLICE                ((uint32_t)1u << 3)
-#define ZX_VMO_CHILD_NO_WRITE             ((uint32_t)1u << 5)
-#define ZX_VMO_CHILD_REFERENCE            ((uint32_t)1u << 6)
-#define ZX_VMO_CHILD_SNAPSHOT_MODIFIED    ((uint32_t)1u << 7)
+#define ZX_VMO_CHILD_SNAPSHOT             ((uint32_t)1u << 0u)
+#define ZX_VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE ((uint32_t)1u << 4u)
+#define ZX_VMO_CHILD_RESIZABLE            ((uint32_t)1u << 2u)
+#define ZX_VMO_CHILD_SLICE                ((uint32_t)1u << 3u)
+#define ZX_VMO_CHILD_NO_WRITE             ((uint32_t)1u << 5u)
+#define ZX_VMO_CHILD_REFERENCE            ((uint32_t)1u << 6u)
+#define ZX_VMO_CHILD_SNAPSHOT_MODIFIED    ((uint32_t)1u << 7u)
 
 typedef uint32_t zx_vm_option_t;
 // Mapping flags to vmar routines
-#define ZX_VM_PERM_READ             ((zx_vm_option_t)(1u << 0))
-#define ZX_VM_PERM_WRITE            ((zx_vm_option_t)(1u << 1))
-#define ZX_VM_PERM_EXECUTE          ((zx_vm_option_t)(1u << 2))
-#define ZX_VM_COMPACT               ((zx_vm_option_t)(1u << 3))
-#define ZX_VM_SPECIFIC              ((zx_vm_option_t)(1u << 4))
-#define ZX_VM_SPECIFIC_OVERWRITE    ((zx_vm_option_t)(1u << 5))
-#define ZX_VM_CAN_MAP_SPECIFIC      ((zx_vm_option_t)(1u << 6))
-#define ZX_VM_CAN_MAP_READ          ((zx_vm_option_t)(1u << 7))
-#define ZX_VM_CAN_MAP_WRITE         ((zx_vm_option_t)(1u << 8))
-#define ZX_VM_CAN_MAP_EXECUTE       ((zx_vm_option_t)(1u << 9))
-#define ZX_VM_MAP_RANGE             ((zx_vm_option_t)(1u << 10))
-#define ZX_VM_REQUIRE_NON_RESIZABLE ((zx_vm_option_t)(1u << 11))
-#define ZX_VM_ALLOW_FAULTS          ((zx_vm_option_t)(1u << 12))
-#define ZX_VM_OFFSET_IS_UPPER_LIMIT ((zx_vm_option_t)(1u << 13))
-#define ZX_VM_PERM_READ_IF_XOM_UNSUPPORTED ((zx_vm_option_t)(1u << 14))
-#define ZX_VM_FAULT_BEYOND_STREAM_SIZE     ((zx_vm_option_t)(1u << 15))
+#define ZX_VM_PERM_READ             ((zx_vm_option_t)(1u << 0u))
+#define ZX_VM_PERM_WRITE            ((zx_vm_option_t)(1u << 1u))
+#define ZX_VM_PERM_EXECUTE          ((zx_vm_option_t)(1u << 2u))
+#define ZX_VM_COMPACT               ((zx_vm_option_t)(1u << 3u))
+#define ZX_VM_SPECIFIC              ((zx_vm_option_t)(1u << 4u))
+#define ZX_VM_SPECIFIC_OVERWRITE    ((zx_vm_option_t)(1u << 5u))
+#define ZX_VM_CAN_MAP_SPECIFIC      ((zx_vm_option_t)(1u << 6u))
+#define ZX_VM_CAN_MAP_READ          ((zx_vm_option_t)(1u << 7u))
+#define ZX_VM_CAN_MAP_WRITE         ((zx_vm_option_t)(1u << 8u))
+#define ZX_VM_CAN_MAP_EXECUTE       ((zx_vm_option_t)(1u << 9u))
+#define ZX_VM_MAP_RANGE             ((zx_vm_option_t)(1u << 10u))
+#define ZX_VM_REQUIRE_NON_RESIZABLE ((zx_vm_option_t)(1u << 11u))
+#define ZX_VM_ALLOW_FAULTS          ((zx_vm_option_t)(1u << 12u))
+#define ZX_VM_OFFSET_IS_UPPER_LIMIT ((zx_vm_option_t)(1u << 13u))
+#define ZX_VM_PERM_READ_IF_XOM_UNSUPPORTED ((zx_vm_option_t)(1u << 14u))
+#define ZX_VM_FAULT_BEYOND_STREAM_SIZE     ((zx_vm_option_t)(1u << 15u))
 
 
-#define ZX_VM_ALIGN_BASE            24
+#define ZX_VM_ALIGN_BASE            24u
 #define ZX_VM_ALIGN_1KB             ((zx_vm_option_t)(10u << ZX_VM_ALIGN_BASE))
 #define ZX_VM_ALIGN_2KB             ((zx_vm_option_t)(11u << ZX_VM_ALIGN_BASE))
 #define ZX_VM_ALIGN_4KB             ((zx_vm_option_t)(12u << ZX_VM_ALIGN_BASE))
@@ -362,15 +362,15 @@ typedef struct zx_iovec {
 
 // interrupt_create flags
 #define ZX_INTERRUPT_REMAP_IRQ       ((uint32_t)0x1u)
-#define ZX_INTERRUPT_MODE_DEFAULT    ((uint32_t)0u << 1)
-#define ZX_INTERRUPT_MODE_EDGE_LOW   ((uint32_t)1u << 1)
-#define ZX_INTERRUPT_MODE_EDGE_HIGH  ((uint32_t)2u << 1)
-#define ZX_INTERRUPT_MODE_LEVEL_LOW  ((uint32_t)3u << 1)
-#define ZX_INTERRUPT_MODE_LEVEL_HIGH ((uint32_t)4u << 1)
-#define ZX_INTERRUPT_MODE_EDGE_BOTH  ((uint32_t)5u << 1)
+#define ZX_INTERRUPT_MODE_DEFAULT    ((uint32_t)0u << 1u)
+#define ZX_INTERRUPT_MODE_EDGE_LOW   ((uint32_t)1u << 1u)
+#define ZX_INTERRUPT_MODE_EDGE_HIGH  ((uint32_t)2u << 1u)
+#define ZX_INTERRUPT_MODE_LEVEL_LOW  ((uint32_t)3u << 1u)
+#define ZX_INTERRUPT_MODE_LEVEL_HIGH ((uint32_t)4u << 1u)
+#define ZX_INTERRUPT_MODE_EDGE_BOTH  ((uint32_t)5u << 1u)
 #define ZX_INTERRUPT_MODE_MASK       ((uint32_t)0xe)
 #define ZX_INTERRUPT_VIRTUAL         ((uint32_t)0x10)
-#define ZX_INTERRUPT_TIMESTAMP_MONO  ((uint32_t)1u << 6)
+#define ZX_INTERRUPT_TIMESTAMP_MONO  ((uint32_t)1u << 6u)
 
 // interrupt_bind flags
 #define ZX_INTERRUPT_BIND            ((uint32_t)0x0u)
@@ -400,25 +400,25 @@ typedef struct zx_iovec {
 // Socket options and limits.
 
 // These options can be passed to zx_socket_set_disposition().
-#define ZX_SOCKET_DISPOSITION_WRITE_DISABLED ((uint32_t)1u << 0)
-#define ZX_SOCKET_DISPOSITION_WRITE_ENABLED  ((uint32_t)1u << 1)
+#define ZX_SOCKET_DISPOSITION_WRITE_DISABLED ((uint32_t)1u << 0u)
+#define ZX_SOCKET_DISPOSITION_WRITE_ENABLED  ((uint32_t)1u << 1u)
 
 // These can be passed to zx_socket_create().
 #define ZX_SOCKET_STREAM                    ((uint32_t)0u)
-#define ZX_SOCKET_DATAGRAM                  ((uint32_t)1u << 0)
+#define ZX_SOCKET_DATAGRAM                  ((uint32_t)1u << 0u)
 #define ZX_SOCKET_CREATE_MASK               (ZX_SOCKET_DATAGRAM)
 
 // These can be passed to zx_socket_read().
-#define ZX_SOCKET_PEEK                      ((uint32_t)1u << 3)
+#define ZX_SOCKET_PEEK                      ((uint32_t)1u << 3u)
 
 // These can be passed to zx_stream_create().
-#define ZX_STREAM_MODE_READ                 ((uint32_t)1u << 0)
-#define ZX_STREAM_MODE_WRITE                ((uint32_t)1u << 1)
-#define ZX_STREAM_MODE_APPEND               ((uint32_t)1u << 2)
+#define ZX_STREAM_MODE_READ                 ((uint32_t)1u << 0u)
+#define ZX_STREAM_MODE_WRITE                ((uint32_t)1u << 1u)
+#define ZX_STREAM_MODE_APPEND               ((uint32_t)1u << 2u)
 #define ZX_STREAM_CREATE_MASK               (ZX_STREAM_MODE_READ | ZX_STREAM_MODE_WRITE | ZX_STREAM_MODE_APPEND)
 
 // These can be passed to zx_stream_writev().
-#define ZX_STREAM_APPEND                    ((uint32_t)1u << 0)
+#define ZX_STREAM_APPEND                    ((uint32_t)1u << 0u)
 
 typedef uint32_t zx_stream_seek_origin_t;
 #define ZX_STREAM_SEEK_ORIGIN_START      ((zx_stream_seek_origin_t)0u)
@@ -433,9 +433,9 @@ typedef uint32_t zx_stream_seek_origin_t;
 #define ZX_CACHE_POLICY_MASK                ((uint32_t)3u)
 
 // Flag bits for zx_cache_flush.
-#define ZX_CACHE_FLUSH_INSN         ((uint32_t)1u << 0)
-#define ZX_CACHE_FLUSH_DATA         ((uint32_t)1u << 1)
-#define ZX_CACHE_FLUSH_INVALIDATE   ((uint32_t)1u << 2)
+#define ZX_CACHE_FLUSH_INSN         ((uint32_t)1u << 0u)
+#define ZX_CACHE_FLUSH_DATA         ((uint32_t)1u << 1u)
+#define ZX_CACHE_FLUSH_INVALIDATE   ((uint32_t)1u << 2u)
 
 // Timer options.
 #define ZX_TIMER_SLACK_CENTER       ((uint32_t)0u)
@@ -443,15 +443,15 @@ typedef uint32_t zx_stream_seek_origin_t;
 #define ZX_TIMER_SLACK_LATE         ((uint32_t)2u)
 
 // Bus Transaction Initiator options.
-#define ZX_BTI_PERM_READ            ((uint32_t)1u << 0)
-#define ZX_BTI_PERM_WRITE           ((uint32_t)1u << 1)
-#define ZX_BTI_PERM_EXECUTE         ((uint32_t)1u << 2)
-#define ZX_BTI_COMPRESS             ((uint32_t)1u << 3)
-#define ZX_BTI_CONTIGUOUS           ((uint32_t)1u << 4)
+#define ZX_BTI_PERM_READ            ((uint32_t)1u << 0u)
+#define ZX_BTI_PERM_WRITE           ((uint32_t)1u << 1u)
+#define ZX_BTI_PERM_EXECUTE         ((uint32_t)1u << 2u)
+#define ZX_BTI_COMPRESS             ((uint32_t)1u << 3u)
+#define ZX_BTI_CONTIGUOUS           ((uint32_t)1u << 4u)
 
 // Job options.
 // These options can be passed to zx_job_set_critical().
-#define ZX_JOB_CRITICAL_PROCESS_RETCODE_NONZERO     ((uint32_t)1u << 0)
+#define ZX_JOB_CRITICAL_PROCESS_RETCODE_NONZERO     ((uint32_t)1u << 0u)
 
 typedef uint32_t zx_obj_type_t;
 
@@ -565,18 +565,18 @@ typedef struct zx_channel_iovec {
 
 // The ZX_VM_FLAG_* constants are to be deprecated in favor of the ZX_VM_*
 // versions.
-#define ZX_VM_FLAG_PERM_READ              ((uint32_t)1u << 0)
-#define ZX_VM_FLAG_PERM_WRITE             ((uint32_t)1u << 1)
-#define ZX_VM_FLAG_PERM_EXECUTE           ((uint32_t)1u << 2)
-#define ZX_VM_FLAG_COMPACT                ((uint32_t)1u << 3)
-#define ZX_VM_FLAG_SPECIFIC               ((uint32_t)1u << 4)
-#define ZX_VM_FLAG_SPECIFIC_OVERWRITE     ((uint32_t)1u << 5)
-#define ZX_VM_FLAG_CAN_MAP_SPECIFIC       ((uint32_t)1u << 6)
-#define ZX_VM_FLAG_CAN_MAP_READ           ((uint32_t)1u << 7)
-#define ZX_VM_FLAG_CAN_MAP_WRITE          ((uint32_t)1u << 8)
-#define ZX_VM_FLAG_CAN_MAP_EXECUTE        ((uint32_t)1u << 9)
-#define ZX_VM_FLAG_MAP_RANGE              ((uint32_t)1u << 10)
-#define ZX_VM_FLAG_REQUIRE_NON_RESIZABLE  ((uint32_t)1u << 11)
+#define ZX_VM_FLAG_PERM_READ              ((uint32_t)1u << 0u)
+#define ZX_VM_FLAG_PERM_WRITE             ((uint32_t)1u << 1u)
+#define ZX_VM_FLAG_PERM_EXECUTE           ((uint32_t)1u << 2u)
+#define ZX_VM_FLAG_COMPACT                ((uint32_t)1u << 3u)
+#define ZX_VM_FLAG_SPECIFIC               ((uint32_t)1u << 4u)
+#define ZX_VM_FLAG_SPECIFIC_OVERWRITE     ((uint32_t)1u << 5u)
+#define ZX_VM_FLAG_CAN_MAP_SPECIFIC       ((uint32_t)1u << 6u)
+#define ZX_VM_FLAG_CAN_MAP_READ           ((uint32_t)1u << 7u)
+#define ZX_VM_FLAG_CAN_MAP_WRITE          ((uint32_t)1u << 8u)
+#define ZX_VM_FLAG_CAN_MAP_EXECUTE        ((uint32_t)1u << 9u)
+#define ZX_VM_FLAG_MAP_RANGE              ((uint32_t)1u << 10u)
+#define ZX_VM_FLAG_REQUIRE_NON_RESIZABLE  ((uint32_t)1u << 11u)
 
 // CPU masks specifying sets of CPUs.
 //
@@ -616,7 +616,7 @@ typedef int zx_futex_storage_t;
 
 // Process options.
 // These options can be passed to zx_process_create().
-#define ZX_PROCESS_SHARED     ((uint32_t)1u << 0)
+#define ZX_PROCESS_SHARED     ((uint32_t)1u << 0u)
 
 __END_CDECLS
 

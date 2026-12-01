@@ -47,13 +47,13 @@ typedef struct zx_log_record {
 
 // Do not forward this message via network
 // (for logging in network core and drivers)
-#define ZX_LOG_LOCAL          (0x10)
+#define ZX_LOG_LOCAL          (0x10u)
 
-#define ZX_LOG_FLAGS_MASK     (0x10)
+#define ZX_LOG_FLAGS_MASK     (0x10u)
 
 // Options
 
-#define ZX_LOG_FLAG_READABLE  0x40000000
+#define ZX_LOG_FLAG_READABLE  0x40000000u
 
 // clang-format on
 

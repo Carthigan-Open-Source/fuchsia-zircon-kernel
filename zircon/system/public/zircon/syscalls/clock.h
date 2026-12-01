@@ -23,11 +23,11 @@
   (((uint64_t)(_N) << ZX_CLOCK_ARGS_VERSION_SHIFT) & ZX_CLOCK_ARGS_VERSION_MASK)
 
 // Clock creation options.
-#define ZX_CLOCK_OPT_MONOTONIC  ((uint64_t)1u << 0)
-#define ZX_CLOCK_OPT_CONTINUOUS ((uint64_t)1u << 1)
-#define ZX_CLOCK_OPT_AUTO_START ((uint64_t)1u << 2)
-#define ZX_CLOCK_OPT_BOOT       ((uint64_t)1u << 3)
-#define ZX_CLOCK_OPT_MAPPABLE   ((uint64_t)1u << 4)
+#define ZX_CLOCK_OPT_MONOTONIC  ((uint64_t)1u << 0u)
+#define ZX_CLOCK_OPT_CONTINUOUS ((uint64_t)1u << 1u)
+#define ZX_CLOCK_OPT_AUTO_START ((uint64_t)1u << 2u)
+#define ZX_CLOCK_OPT_BOOT       ((uint64_t)1u << 3u)
+#define ZX_CLOCK_OPT_MAPPABLE   ((uint64_t)1u << 4u)
 
 #define ZX_CLOCK_OPTS_ALL ( \
         ZX_CLOCK_OPT_MONOTONIC | \
@@ -37,12 +37,12 @@
         ZX_CLOCK_OPT_MAPPABLE)
 
 // v1 clock update flags
-#define ZX_CLOCK_UPDATE_OPTION_VALUE_VALID        ((uint64_t)1u << 0)
-#define ZX_CLOCK_UPDATE_OPTION_RATE_ADJUST_VALID  ((uint64_t)1u << 1)
-#define ZX_CLOCK_UPDATE_OPTION_ERROR_BOUND_VALID  ((uint64_t)1u << 2)
+#define ZX_CLOCK_UPDATE_OPTION_VALUE_VALID        ((uint64_t)1u << 0u)
+#define ZX_CLOCK_UPDATE_OPTION_RATE_ADJUST_VALID  ((uint64_t)1u << 1u)
+#define ZX_CLOCK_UPDATE_OPTION_ERROR_BOUND_VALID  ((uint64_t)1u << 2u)
 
 // Additional v2 clock update flags
-#define ZX_CLOCK_UPDATE_OPTION_REFERENCE_VALUE_VALID  ((uint64_t)1u << 3)
+#define ZX_CLOCK_UPDATE_OPTION_REFERENCE_VALUE_VALID  ((uint64_t)1u << 3u)
 #define ZX_CLOCK_UPDATE_OPTION_SYNTHETIC_VALUE_VALID  ZX_CLOCK_UPDATE_OPTION_VALUE_VALID
 #define ZX_CLOCK_UPDATE_OPTION_BOTH_VALUES_VALID ( \
         ZX_CLOCK_UPDATE_OPTION_REFERENCE_VALUE_VALID | \

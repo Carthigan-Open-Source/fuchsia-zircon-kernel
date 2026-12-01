@@ -37,7 +37,7 @@
 // Whether the address-breakpoint register 0 detects an enabled breakpoint condition, as specified
 // by the DR7 register. It is cleared to 0 otherwise.
 #define X86_DBG_STATUS_B0 1ul
-#define X86_DBG_STATUS_B0_SHIFT 0
+#define X86_DBG_STATUS_B0_SHIFT 0u
 #define X86_DBG_STATUS_B0_MASK (X86_DBG_STATUS_B0 << X86_DBG_STATUS_B0_SHIFT)
 #define X86_DBG_STATUS_B0_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_STATUS_B0_MASK, X86_DBG_STATUS_B0_SHIFT)
@@ -48,7 +48,7 @@
 // Whether the address-breakpoint register 1 detects an enabled breakpoint condition, as specified
 // by the DR7 register. It is cleared to 0 otherwise.
 #define X86_DBG_STATUS_B1 1ul
-#define X86_DBG_STATUS_B1_SHIFT 1
+#define X86_DBG_STATUS_B1_SHIFT 1u
 #define X86_DBG_STATUS_B1_MASK (X86_DBG_STATUS_B1 << X86_DBG_STATUS_B1_SHIFT)
 #define X86_DBG_STATUS_B1_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_STATUS_B1_MASK, X86_DBG_STATUS_B1_SHIFT)
@@ -59,7 +59,7 @@
 // Whether the address-breakpoint register 2 detects an enabled breakpoint condition, as specified
 // by the DR7 register. It is cleared to 0 otherwise.
 #define X86_DBG_STATUS_B2 1ul
-#define X86_DBG_STATUS_B2_SHIFT 2
+#define X86_DBG_STATUS_B2_SHIFT 2u
 #define X86_DBG_STATUS_B2_MASK (X86_DBG_STATUS_B2 << X86_DBG_STATUS_B2_SHIFT)
 #define X86_DBG_STATUS_B2_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_STATUS_B2_MASK, X86_DBG_STATUS_B2_SHIFT)
@@ -70,7 +70,7 @@
 // Whether the address-breakpoint register 3 detects an enabled breakpoint condition, as specified
 // by the DR7 register. It is cleared to 0 otherwise.
 #define X86_DBG_STATUS_B3 1ul
-#define X86_DBG_STATUS_B3_SHIFT 3
+#define X86_DBG_STATUS_B3_SHIFT 3u
 #define X86_DBG_STATUS_B3_MASK (X86_DBG_STATUS_B3 << X86_DBG_STATUS_B3_SHIFT)
 #define X86_DBG_STATUS_B3_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_STATUS_B3_MASK, X86_DBG_STATUS_B3_SHIFT)
@@ -81,7 +81,7 @@
 // Whether there were any software accesses to any debug register (DR0, DR7) while the
 // general-detect condition was enabled in DR7.
 #define X86_DBG_STATUS_BD 1ul
-#define X86_DBG_STATUS_BD_SHIFT 13
+#define X86_DBG_STATUS_BD_SHIFT 13u
 #define X86_DBG_STATUS_BD_MASK (X86_DBG_STATUS_BD << X86_DBG_STATUS_BD_SHIFT)
 #define X86_DBG_STATUS_BD_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_STATUS_BD_MASK, X86_DBG_STATUS_BD_SHIFT)
@@ -93,7 +93,7 @@
 // has the highest priority among debug exceptions. Other status bits can be set within the DR6
 // register among this bit, so callers should also check for those.
 #define X86_DBG_STATUS_BS 1ul
-#define X86_DBG_STATUS_BS_SHIFT 14
+#define X86_DBG_STATUS_BS_SHIFT 14u
 #define X86_DBG_STATUS_BS_MASK (X86_DBG_STATUS_BS << X86_DBG_STATUS_BS_SHIFT)
 #define X86_DBG_STATUS_BS_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_STATUS_BS_MASK, X86_DBG_STATUS_BS_SHIFT)
@@ -104,7 +104,7 @@
 // Set to 1 when the exception occurred as a result of a intel task switch to another intel task
 // with a TSS T-bit set to 1. This is not used by zircon.
 #define X86_DBG_STATUS_BT 1ul
-#define X86_DBG_STATUS_BT_SHIFT 15
+#define X86_DBG_STATUS_BT_SHIFT 15u
 #define X86_DBG_STATUS_BT_MASK (X86_DBG_STATUS_BT << X86_DBG_STATUS_BT_SHIFT)
 #define X86_DBG_STATUS_BT_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_STATUS_BT_MASK, X86_DBG_STATUS_BT_SHIFT)
@@ -128,7 +128,7 @@
 // Enables debug exceptions to occur when the corresponding address register (DR0) detects a
 // breakpoint condition on the current intel task. This bit is never cleared by the processor.
 #define X86_DBG_CONTROL_L0 1ul
-#define X86_DBG_CONTROL_L0_SHIFT 0
+#define X86_DBG_CONTROL_L0_SHIFT 0u
 #define X86_DBG_CONTROL_L0_MASK (X86_DBG_CONTROL_L0 << X86_DBG_CONTROL_L0_SHIFT)
 #define X86_DBG_CONTROL_L0_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_L0_MASK, X86_DBG_CONTROL_L0_SHIFT)
@@ -141,7 +141,7 @@
 // breakpoint condition while executing *any* intel task. This bit is not cleared by the processor.
 // Zircon does not permit to set this bit.
 #define X86_DBG_CONTROL_G0 1ul
-#define X86_DBG_CONTROL_G0_SHIFT 1
+#define X86_DBG_CONTROL_G0_SHIFT 1u
 #define X86_DBG_CONTROL_G0_MASK (X86_DBG_CONTROL_G0 << X86_DBG_CONTROL_G0_SHIFT)
 #define X86_DBG_CONTROL_G0_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_G0_MASK, X86_DBG_CONTROL_G0_SHIFT)
@@ -153,7 +153,7 @@
 // Enables debug exceptions to occur when the corresponding address register (DR1) detects a
 // breakpoint condition on the current intel task. This bit is never cleared by the processor.
 #define X86_DBG_CONTROL_L1 1ul
-#define X86_DBG_CONTROL_L1_SHIFT 2
+#define X86_DBG_CONTROL_L1_SHIFT 2u
 #define X86_DBG_CONTROL_L1_MASK (X86_DBG_CONTROL_L1 << X86_DBG_CONTROL_L1_SHIFT)
 #define X86_DBG_CONTROL_L1_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_L1_MASK, X86_DBG_CONTROL_L1_SHIFT)
@@ -166,7 +166,7 @@
 // breakpoint condition while executing *any* intel task. This bit is not cleared by the processor.
 // Zircon does not permit to set this bit.
 #define X86_DBG_CONTROL_G1 1ul
-#define X86_DBG_CONTROL_G1_SHIFT 3
+#define X86_DBG_CONTROL_G1_SHIFT 3u
 #define X86_DBG_CONTROL_G1_MASK (X86_DBG_CONTROL_G1 << X86_DBG_CONTROL_G1_SHIFT)
 #define X86_DBG_CONTROL_G1_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_G1_MASK, X86_DBG_CONTROL_G1_SHIFT)
@@ -178,7 +178,7 @@
 // Enables debug exceptions to occur when the corresponding address register (DR2) detects a
 // breakpoint condition on the current intel task. This bit is never cleared by the processor.
 #define X86_DBG_CONTROL_L2 1ul
-#define X86_DBG_CONTROL_L2_SHIFT 4
+#define X86_DBG_CONTROL_L2_SHIFT 4u
 #define X86_DBG_CONTROL_L2_MASK (X86_DBG_CONTROL_L2 << X86_DBG_CONTROL_L2_SHIFT)
 #define X86_DBG_CONTROL_L2_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_L2_MASK, X86_DBG_CONTROL_L2_SHIFT)
@@ -191,7 +191,7 @@
 // breakpoint condition while executing *any* intel task. This bit is not cleared by the processor.
 // Zircon does not permit to set this bit.
 #define X86_DBG_CONTROL_G2 1ul
-#define X86_DBG_CONTROL_G2_SHIFT 5
+#define X86_DBG_CONTROL_G2_SHIFT 5u
 #define X86_DBG_CONTROL_G2_MASK (X86_DBG_CONTROL_G2 << X86_DBG_CONTROL_G2_SHIFT)
 #define X86_DBG_CONTROL_G2_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_G2_MASK, X86_DBG_CONTROL_G2_SHIFT)
@@ -203,7 +203,7 @@
 // Enables debug exceptions to occur when the corresponding address register (DR3) detects a
 // breakpoint condition on the current intel task. This bit is never cleared by the processor.
 #define X86_DBG_CONTROL_L3 1ul
-#define X86_DBG_CONTROL_L3_SHIFT 6
+#define X86_DBG_CONTROL_L3_SHIFT 6u
 #define X86_DBG_CONTROL_L3_MASK (X86_DBG_CONTROL_L3 << X86_DBG_CONTROL_L3_SHIFT)
 #define X86_DBG_CONTROL_L3_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_L3_MASK, X86_DBG_CONTROL_L3_SHIFT)
@@ -216,7 +216,7 @@
 // breakpoint condition while executing *any* intel task. This bit is not cleared by the processor.
 // Zircon does not permit to set this bit.
 #define X86_DBG_CONTROL_G3 1u
-#define X86_DBG_CONTROL_G3_SHIFT 7
+#define X86_DBG_CONTROL_G3_SHIFT 7u
 #define X86_DBG_CONTROL_G3_MASK (X86_DBG_CONTROL_G3 << X86_DBG_CONTROL_G3_SHIFT)
 #define X86_DBG_CONTROL_G3_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_G3_MASK, X86_DBG_CONTROL_G3_SHIFT)
@@ -229,7 +229,7 @@
 // implementations of the AMD64 architecture.
 // Zircon does not permit to set this bit.
 #define X86_DBG_CONTROL_LE 1ul
-#define X86_DBG_CONTROL_LE_SHIFT 8
+#define X86_DBG_CONTROL_LE_SHIFT 8u
 #define X86_DBG_CONTROL_LE_MASK (X86_DBG_CONTROL_LE << X86_DBG_CONTROL_LE_SHIFT)
 #define X86_DBG_CONTROL_LE_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_LE_MASK, X86_DBG_CONTROL_LE_SHIFT)
@@ -242,7 +242,7 @@
 // implementations of the AMD64 architecture.
 // Zircon does not permit to set this bit.
 #define X86_DBG_CONTROL_GE 1ul
-#define X86_DBG_CONTROL_GE_SHIFT 9
+#define X86_DBG_CONTROL_GE_SHIFT 9u
 #define X86_DBG_CONTROL_GE_MASK (X86_DBG_CONTROL_GE << X86_DBG_CONTROL_GE_SHIFT)
 #define X86_DBG_CONTROL_GE_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_GE_MASK, X86_DBG_CONTROL_GE_SHIFT)
@@ -258,7 +258,7 @@
 // debug operations.
 // Zircon does not permit to set this bit.
 #define X86_DBG_CONTROL_GD 1ul
-#define X86_DBG_CONTROL_GD_SHIFT 13
+#define X86_DBG_CONTROL_GD_SHIFT 13u
 #define X86_DBG_CONTROL_GD_MASK (X86_DBG_CONTROL_GD << X86_DBG_CONTROL_GD_SHIFT)
 #define X86_DBG_CONTROL_GD_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_GD_MASK, X86_DBG_CONTROL_GD_SHIFT)
@@ -276,7 +276,7 @@
 //   - CR4.DE = 1: Only on I/0 read/write.
 // - 11: Only on data read/write.
 #define X86_DBG_CONTROL_RW0 3ul
-#define X86_DBG_CONTROL_RW0_SHIFT 16
+#define X86_DBG_CONTROL_RW0_SHIFT 16u
 #define X86_DBG_CONTROL_RW0_MASK (X86_DBG_CONTROL_RW0 << X86_DBG_CONTROL_RW0_SHIFT)
 #define X86_DBG_CONTROL_RW0_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_RW0_MASK, X86_DBG_CONTROL_RW0_SHIFT)
@@ -292,7 +292,7 @@
 // - 10: 8 byte. DR0 must be 8 byte aligned.
 // - 11: 4 byte. DR0 must be 4 byte aligned.
 #define X86_DBG_CONTROL_LEN0 3ul
-#define X86_DBG_CONTROL_LEN0_SHIFT 18
+#define X86_DBG_CONTROL_LEN0_SHIFT 18u
 #define X86_DBG_CONTROL_LEN0_MASK (X86_DBG_CONTROL_LEN0 << X86_DBG_CONTROL_LEN0_SHIFT)
 #define X86_DBG_CONTROL_LEN0_GET(reg)                                     \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_LEN0_MASK, \
@@ -311,7 +311,7 @@
 //   - CR4.DE = 1: Only on I/0 read/write.
 // - 11: Only on data read/write.
 #define X86_DBG_CONTROL_RW1 3ul
-#define X86_DBG_CONTROL_RW1_SHIFT 20
+#define X86_DBG_CONTROL_RW1_SHIFT 20u
 #define X86_DBG_CONTROL_RW1_MASK (X86_DBG_CONTROL_RW1 << X86_DBG_CONTROL_RW1_SHIFT)
 #define X86_DBG_CONTROL_RW1_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_RW1_MASK, X86_DBG_CONTROL_RW1_SHIFT)
@@ -327,7 +327,7 @@
 // - 10: 8 byte. DR0 must be 8 byte aligned.
 // - 11: 4 byte. DR0 must be 4 byte aligned.
 #define X86_DBG_CONTROL_LEN1 3ul
-#define X86_DBG_CONTROL_LEN1_SHIFT 22
+#define X86_DBG_CONTROL_LEN1_SHIFT 22u
 #define X86_DBG_CONTROL_LEN1_MASK (X86_DBG_CONTROL_LEN1 << X86_DBG_CONTROL_LEN1_SHIFT)
 #define X86_DBG_CONTROL_LEN1_GET(reg)                                     \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_LEN1_MASK, \
@@ -346,7 +346,7 @@
 //   - CR4.DE = 1: Only on I/0 read/write.
 // - 11: Only on data read/write.
 #define X86_DBG_CONTROL_RW2 3ul
-#define X86_DBG_CONTROL_RW2_SHIFT 24
+#define X86_DBG_CONTROL_RW2_SHIFT 24u
 #define X86_DBG_CONTROL_RW2_MASK (X86_DBG_CONTROL_RW2 << X86_DBG_CONTROL_RW2_SHIFT)
 #define X86_DBG_CONTROL_RW2_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_RW2_MASK, X86_DBG_CONTROL_RW2_SHIFT)
@@ -362,7 +362,7 @@
 // - 10: 8 byte. DR0 must be 8 byte aligned.
 // - 11: 4 byte. DR0 must be 4 byte aligned.
 #define X86_DBG_CONTROL_LEN2 3ul
-#define X86_DBG_CONTROL_LEN2_SHIFT 26
+#define X86_DBG_CONTROL_LEN2_SHIFT 26u
 #define X86_DBG_CONTROL_LEN2_MASK (X86_DBG_CONTROL_LEN2 << X86_DBG_CONTROL_LEN2_SHIFT)
 #define X86_DBG_CONTROL_LEN2_GET(reg)                                     \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_LEN2_MASK, \
@@ -381,7 +381,7 @@
 //   - CR4.DE = 1: Only on I/0 read/write.
 // - 11: Only on data read/write.
 #define X86_DBG_CONTROL_RW3 3ul
-#define X86_DBG_CONTROL_RW3_SHIFT 28
+#define X86_DBG_CONTROL_RW3_SHIFT 28u
 #define X86_DBG_CONTROL_RW3_MASK (X86_DBG_CONTROL_RW3 << X86_DBG_CONTROL_RW3_SHIFT)
 #define X86_DBG_CONTROL_RW3_GET(reg) \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_RW3_MASK, X86_DBG_CONTROL_RW3_SHIFT)
@@ -397,7 +397,7 @@
 // - 10: 8 byte. DR0 must be 8 byte aligned.
 // - 11: 4 byte. DR0 must be 4 byte aligned.
 #define X86_DBG_CONTROL_LEN3 3ul
-#define X86_DBG_CONTROL_LEN3_SHIFT 30
+#define X86_DBG_CONTROL_LEN3_SHIFT 30u
 #define X86_DBG_CONTROL_LEN3_MASK (X86_DBG_CONTROL_LEN3 << X86_DBG_CONTROL_LEN3_SHIFT)
 #define X86_DBG_CONTROL_LEN3_GET(reg)                                     \
   __x86_internal_hw_debug_get_reg_value((reg), X86_DBG_CONTROL_LEN3_MASK, \

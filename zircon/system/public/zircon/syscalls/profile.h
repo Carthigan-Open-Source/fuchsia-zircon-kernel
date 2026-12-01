@@ -16,12 +16,12 @@ __BEGIN_CDECLS
 #define ZX_PRIORITY_HIGH 24
 #define ZX_PRIORITY_HIGHEST 31
 
-#define ZX_PROFILE_INFO_FLAG_PRIORITY (1 << 0)
-#define ZX_PROFILE_INFO_FLAG_CPU_MASK (1 << 1)
-#define ZX_PROFILE_INFO_FLAG_DEADLINE (1 << 2)
-#define ZX_PROFILE_INFO_FLAG_NO_INHERIT (1 << 3)
-#define ZX_PROFILE_INFO_FLAG_MEMORY_PRIORITY (1 << 4)
-#define ZX_PROFILE_INFO_FLAG_CRITICAL (1 << 5)
+#define ZX_PROFILE_INFO_FLAG_PRIORITY ((uint32_t)(1u << 0u))
+#define ZX_PROFILE_INFO_FLAG_CPU_MASK ((uint32_t)(1u << 1u))
+#define ZX_PROFILE_INFO_FLAG_DEADLINE ((uint32_t)(1u << 2u))
+#define ZX_PROFILE_INFO_FLAG_NO_INHERIT ((uint32_t)(1u << 3u))
+#define ZX_PROFILE_INFO_FLAG_MEMORY_PRIORITY ((uint32_t)(1u << 4u))
+#define ZX_PROFILE_INFO_FLAG_CRITICAL ((uint32_t)(1u << 5u))
 
 typedef struct zx_profile_info {
   // A bitmask of ZX_PROFILE_INFO_FLAG_* values. Controls overall profile

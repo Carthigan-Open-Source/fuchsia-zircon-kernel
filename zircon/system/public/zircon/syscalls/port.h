@@ -35,7 +35,7 @@ typedef uint32_t zx_packet_type_t;
 // 0xffffffff is reserved for internal use.
 
 // For options passed to port_create
-#define ZX_PORT_BIND_TO_INTERRUPT     ((uint32_t)(0x1u << 0))
+#define ZX_PORT_BIND_TO_INTERRUPT     ((uint32_t)(0x1u << 0u))
 
 #define ZX_PKT_IS_USER(type)          ((type) == ZX_PKT_TYPE_USER)
 #define ZX_PKT_IS_SIGNAL_ONE(type)    ((type) == ZX_PKT_TYPE_SIGNAL_ONE)

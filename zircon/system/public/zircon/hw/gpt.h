@@ -53,26 +53,26 @@ static_assert(GPT_ENTRY_SIZE == sizeof(gpt_entry_t), "Gpt entry size invalid");
 // clang-format off
 #define GPT_GUID(group0, group1, group2, group3, group4) { \
   /* group0: 4 bytes, little-endian. */                    \
-  (group0 >> 0) & 0xFF,                                    \
-  (group0 >> 8) & 0xFF,                                    \
-  (group0 >> 16) & 0xFF,                                   \
-  (group0 >> 24) & 0xFF,                                   \
+  (uint8_t)(((uint32_t)(group0) >> 0u) & 0xFFu),           \
+  (uint8_t)(((uint32_t)(group0) >> 8u) & 0xFFu),           \
+  (uint8_t)(((uint32_t)(group0) >> 16u) & 0xFFu),          \
+  (uint8_t)(((uint32_t)(group0) >> 24u) & 0xFFu),          \
   /* group1: 2 bytes, little-endian. */                    \
-  (group1 >> 0) & 0xFF,                                    \
-  (group1 >> 8) & 0xFF,                                    \
+  (uint8_t)(((uint32_t)(group1) >> 0u) & 0xFFu),           \
+  (uint8_t)(((uint32_t)(group1) >> 8u) & 0xFFu),           \
   /* group2: 2 bytes, little-endian. */                    \
-  (group2 >> 0) & 0xFF,                                    \
-  (group2 >> 8) & 0xFF,                                    \
+  (uint8_t)(((uint32_t)(group2) >> 0u) & 0xFFu),           \
+  (uint8_t)(((uint32_t)(group2) >> 8u) & 0xFFu),           \
   /* group3: 2 bytes, big-endian. */                       \
-  (group3 >> 8) & 0xFF,                                    \
-  (group3 >> 0) & 0xFF,                                    \
+  (uint8_t)(((uint32_t)(group3) >> 8u) & 0xFFu),           \
+  (uint8_t)(((uint32_t)(group3) >> 0u) & 0xFFu),           \
   /* group4: 6 bytes, big-endian. */                       \
-  (group4 >> 40) & 0xFF,                                   \
-  (group4 >> 32) & 0xFF,                                   \
-  (group4 >> 24) & 0xFF,                                   \
-  (group4 >> 16) & 0xFF,                                   \
-  (group4 >> 8) & 0xFF,                                    \
-  (group4 >> 0) & 0xFF                                     \
+  (uint8_t)(((uint64_t)(group4) >> 40u) & 0xFFu),          \
+  (uint8_t)(((uint64_t)(group4) >> 32u) & 0xFFu),          \
+  (uint8_t)(((uint64_t)(group4) >> 24u) & 0xFFu),          \
+  (uint8_t)(((uint64_t)(group4) >> 16u) & 0xFFu),          \
+  (uint8_t)(((uint64_t)(group4) >> 8u) & 0xFFu),           \
+  (uint8_t)(((uint64_t)(group4) >> 0u) & 0xFFu)            \
 }
 // clang-format on
 

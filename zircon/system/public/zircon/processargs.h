@@ -60,9 +60,9 @@ struct zx_proc_args {
 // Handle Info entries associate a type and optional
 // argument with each handle included in the process
 // arguments message.
-#define PA_HND(type, arg) (((type) & 0xFF) | (((arg) & 0xFFFF) << 16))
-#define PA_HND_TYPE(n) ((n) & 0xFF)
-#define PA_HND_ARG(n) (((n) >> 16) & 0xFFFF)
+#define PA_HND(type, arg) ((((uint32_t)(type)) & 0xFFu) | ((((uint32_t)(arg)) & 0xFFFFu) << 16u))
+#define PA_HND_TYPE(n) (((uint32_t)(n)) & 0xFFu)
+#define PA_HND_ARG(n) ((((uint32_t)(n)) >> 16u) & 0xFFFFu)
 
 // --- Core Runtime Handles ---
 // Used by libc init (or equivalent) and dynamic loader

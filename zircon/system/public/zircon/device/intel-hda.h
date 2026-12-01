@@ -18,7 +18,7 @@
 #define IHDA_INVALID_STREAM_TAG ((uint8_t)0)
 
 // Size of a register snapshot
-#define IHDA_REGISTER_SNAPSHOT_SIZE (8u << 10)
+#define IHDA_REGISTER_SNAPSHOT_SIZE (8u << 10u)
 
 __BEGIN_CDECLS
 

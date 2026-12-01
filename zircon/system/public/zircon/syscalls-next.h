@@ -189,19 +189,19 @@ typedef struct zx_iob_discipline_mediated_write_ring_buffer {
 // acknowledged, and are only waiting to be reported.  This operation takes
 // place before any attempt to suspend is made, and before any report is
 // generated.
-#define ZX_SYSTEM_SUSPEND_OPTION_DISCARD ((uint64_t)(1u << 0))
+#define ZX_SYSTEM_SUSPEND_OPTION_DISCARD ((uint64_t)(1u << 0u))
 
 // ZX_SYSTEM_SUSPEND_OPTION_REPORT_ONLY is an option which may be passed to
 // zx_system_suspend_enter which will cause the syscall to skip any attempts to
 // suspend.  Instead, it will only generate a report as it unwinds.
-#define ZX_SYSTEM_SUSPEND_OPTION_REPORT_ONLY ((uint64_t)(1u << 1))
+#define ZX_SYSTEM_SUSPEND_OPTION_REPORT_ONLY ((uint64_t)(1u << 1u))
 
 // ZX_SYSTEM_SUSPEND_OPTION_DEEP is an option which may be passed to
 // zx_system_suspend_enter to request that the system enter a deep suspend
 // state if supported.  It is not an error to request deep suspend on a device
 // that does not support deep suspend (the call will behave as if no option
 // was specified).  This option may not be combined with any other option.
-#define ZX_SYSTEM_SUSPEND_OPTION_DEEP ((uint64_t)(1u << 2))
+#define ZX_SYSTEM_SUSPEND_OPTION_DEEP ((uint64_t)(1u << 2u))
 
 // An explicit definition of the option type.  This can be removed when the fidl
 // generator start to automatically generate all of the C bindings for us by
@@ -229,13 +229,13 @@ typedef struct zx_wake_source_report_header {
 // A zx_wake_source_report_entry flag indicating that the entry's wake source
 // was still in the signaled (not-yet-acknowledged) state at the time of report
 // generation.
-#define ZX_SYSTEM_WAKE_REPORT_ENTRY_FLAG_SIGNALED ((uint32_t)(1u << 0))
+#define ZX_SYSTEM_WAKE_REPORT_ENTRY_FLAG_SIGNALED ((uint32_t)(1u << 0u))
 
 // A zx_wake_source_report_entry flag indicating that this entry has been
 // reported before, but is being reported again because the wake source is still
 // in the signaled state, and has not been acknowledged since being previously
 // reported.
-#define ZX_SYSTEM_WAKE_REPORT_ENTRY_FLAG_PREVIOUSLY_REPORTED ((uint32_t)(1u << 1))
+#define ZX_SYSTEM_WAKE_REPORT_ENTRY_FLAG_PREVIOUSLY_REPORTED ((uint32_t)(1u << 1u))
 
 // An explicit definition of the flag type.  This can be removed when the fidl
 // generator start to automatically generate all of the C bindings for us by

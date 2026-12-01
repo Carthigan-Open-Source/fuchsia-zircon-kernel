@@ -245,7 +245,7 @@ typedef struct {
 static_assert(sizeof(fidl_envelope_t) == 8, "");
 
 // Bit 0 in flags indicates if the object is inlined in the envelope.
-#define FIDL_ENVELOPE_FLAGS_INLINING_MASK 0x01
+#define FIDL_ENVELOPE_FLAGS_INLINING_MASK 0x01u
 
 // Objects <= 4 bytes in size are inlined in envelopes.
 #define FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD 4
@@ -391,10 +391,10 @@ enum {
   kFidlWireFormatMagicNumberInitial = 1,
 };
 
-#define FIDL_MESSAGE_HEADER_AT_REST_FLAGS_0_USE_VERSION_V2 0x02
+#define FIDL_MESSAGE_HEADER_AT_REST_FLAGS_0_USE_VERSION_V2 0x02u
 #define FIDL_MESSAGE_HEADER_DYNAMIC_FLAGS_STRICT_METHOD ((uint8_t)(0))
-#define FIDL_MESSAGE_HEADER_DYNAMIC_FLAGS_FLEXIBLE_METHOD ((uint8_t)(1 << 7))
-#define FIDL_MESSAGE_HEADER_DYNAMIC_FLAGS_BYTE_OVERFLOW ((uint8_t)(1 << 6))
+#define FIDL_MESSAGE_HEADER_DYNAMIC_FLAGS_FLEXIBLE_METHOD ((uint8_t)(1u << 7u))
+#define FIDL_MESSAGE_HEADER_DYNAMIC_FLAGS_BYTE_OVERFLOW ((uint8_t)(1u << 6u))
 
 typedef struct fidl_message_header {
   zx_txid_t txid;
