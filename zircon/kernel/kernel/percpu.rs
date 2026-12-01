@@ -40,10 +40,6 @@ use crate::vm::page_state::VmPageCounts;
 #[allow(non_camel_case_types)]
 pub type guest_stats = GuestStats;
 
-/// C-style type alias for [`CpuStats`].
-#[allow(non_camel_case_types)]
-pub type cpu_stats = CpuStats;
-
 /// Holds platform-specific, per-cpu state used to suspend/resume a CPU.
 #[cfg(target_arch = "aarch64")]
 #[repr(C)]
@@ -332,25 +328,6 @@ assert_percpu_field!(memory_stall_accumulator, StallAccumulator);
 #[cfg(target_arch = "aarch64")]
 assert_percpu_field!(resume_state, PlatformCpuResumeState);
 assert_percpu_field!(stdout_state, PerCpuStdoutState);
-
-zr::static_assert!(
-    PerCpuStdoutState::NUM_FLUSH_BUFFERS == bindings::PerCpuStdoutStateLayout_kNumFlushBuffers
-);
-zr::static_assert!(
-    PerCpuStdoutState::MAX_FLUSH_DEPTH == bindings::PerCpuStdoutStateLayout_kMaxFlushDepth
-);
-zr::static_assert!(
-    offset_of!(PerCpuStdoutState, irq_linebuffer)
-        == bindings::PerCpuStdoutStateLayout_kIrqLinebufferOffset
-);
-zr::static_assert!(
-    offset_of!(PerCpuStdoutState, flush_buffers)
-        == bindings::PerCpuStdoutStateLayout_kFlushBuffersOffset
-);
-zr::static_assert!(
-    offset_of!(PerCpuStdoutState, flush_depth)
-        == bindings::PerCpuStdoutStateLayout_kFlushDepthOffset
-);
 
 impl PerCpu {
     /// Returns an in-place initializer for the [`PerCpu`] instance of `cpu_num`.

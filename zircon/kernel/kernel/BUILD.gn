@@ -97,7 +97,6 @@ kernel_bindgen_crate("percpu-bindings") {
   notice_year = 2026
 
   function_blocklist = [ ".*" ]
-  var_allowlist = [ "PerCpuStdoutStateLayout_k.*" ]
 
   type_allowlist = [
     "percpu",
@@ -105,36 +104,25 @@ kernel_bindgen_crate("percpu-bindings") {
     "ktl::atomic",
     "std::atomic",
     "guest_stats",
-    "cpu_stats",
-    "CpuSearchSet",
     "Scheduler",
     "vm_page_counts",
     "vm_page_counts_t",
-    "PerCpuStdoutState",
   ]
-  type_blocklist = [
-    "zx_duration_mono_t",
-    "zx_instant_mono_t",
-    "Scheduler_.*",
-  ]
+  type_blocklist = [ "Scheduler_.*" ]
   opaque_types = [
     "OpaqueStorage",
-    "CpuSearchSet",
     "Scheduler",
-    "PerCpuStdoutState",
     "ktl::atomic",
     "std::atomic",
     "vm_page_counts",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [ "//sdk/rust/zx-types" ]
   expect_lints = [
     "non_camel_case_types",
     "non_upper_case_globals",
   ]
   raw_lines = [
     "#![no_std]",
-    "pub use zx_types::{zx_duration_mono_t, zx_instant_mono_t};",
     "pub type ulong = ::core::ffi::c_ulong;",
   ]
 }

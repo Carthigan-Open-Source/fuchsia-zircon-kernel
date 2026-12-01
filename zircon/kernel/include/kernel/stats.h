@@ -7,7 +7,6 @@
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_STATS_H_
 
 #include <sys/types.h>
-#include <zircon/types.h>
 
 // per cpu guest statistics
 struct guest_stats {
@@ -36,35 +35,7 @@ struct guest_stats {
 #endif
 };
 
-// per cpu kernel level statistics
-struct cpu_stats {
-  zx_instant_mono_t last_updated_instant;
-  zx_duration_mono_t normalized_busy_time;
-
-  zx_duration_mono_t idle_time;
-  ulong reschedules;
-  ulong context_switches;
-  ulong preempts;
-  ulong yields;
-
-  // cpu level interrupts and exceptions
-  ulong interrupts;  // hardware interrupts, minus timer interrupts or inter-processor interrupts
-  ulong timer_ints;  // timer interrupts
-  ulong timers;      // timer callbacks
-  ulong perf_ints;   // performance monitor interrupts
-  ulong syscalls;
-  ulong page_faults;
-
-  // inter-processor interrupts
-  ulong reschedule_ipis;
-  ulong generic_ipis;
-
-  // energy consumption
-  ulong active_energy_consumption_nj;
-  ulong idle_energy_consumption_nj;
-};
-
-// include after the cpu_stats definition above, since it is part of the percpu structure
+// include after the guest_stats definition above, since it is part of the percpu structure
 #include <kernel/percpu.h>
 
 #define GUEST_STATS_INC(name)                                                    \

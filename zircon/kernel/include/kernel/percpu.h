@@ -12,7 +12,6 @@
 
 #include <arch/ops.h>
 #include <kernel/cpu.h>
-#include <kernel/cpu_search_set.h>
 #include <kernel/event.h>
 #include <kernel/ffi.h>
 #include <kernel/lockdep.h>
@@ -20,43 +19,11 @@
 #include <kernel/spinlock.h>
 #include <kernel/stats.h>
 #include <kernel/thread.h>
-#include <ktl/array.h>
 #include <ktl/atomic.h>
 #include <ktl/forward.h>
 #include <ktl/type_traits.h>
 #include <ktl/utility.h>
 #include <vm/page_state.h>
-
-// Per-CPU line and flush staging state for kernel stdout (`lib/io`).
-struct PerCpuStdoutState {
-  // Number of per-CPU staging buffers. Deeper nested flushes use the stack.
-  static constexpr size_t kNumFlushBuffers = 1;
-
-  // Maximum nested stdout flushes on one CPU before lines are dropped.
-  static constexpr size_t kMaxFlushDepth = 8;
-
-  static_assert(kNumFlushBuffers <= kMaxFlushDepth);
-
-  // Line buffer for stdout writes when blocking is disallowed (e.g. IRQ context).
-  Thread::Linebuffer irq_linebuffer;
-
-  // Staging buffers for flushing stdout lines without stack allocation.
-  // The holder of a slot must not be rescheduled while it holds the slot.
-  ktl::array<ktl::array<char, Thread::Linebuffer::kBufferSize>, kNumFlushBuffers> flush_buffers{};
-
-  // Nesting depth of active stdout flushes on this CPU. A flush is only counted
-  // while its holder cannot be rescheduled.
-  ktl::atomic<size_t> flush_depth{0};
-};
-
-// Layout of PerCpuStdoutState, checked against the Rust `PerCpuStdoutState`.
-struct PerCpuStdoutStateLayout {
-  static constexpr size_t kNumFlushBuffers = PerCpuStdoutState::kNumFlushBuffers;
-  static constexpr size_t kMaxFlushDepth = PerCpuStdoutState::kMaxFlushDepth;
-  static constexpr size_t kIrqLinebufferOffset = offsetof(PerCpuStdoutState, irq_linebuffer);
-  static constexpr size_t kFlushBuffersOffset = offsetof(PerCpuStdoutState, flush_buffers);
-  static constexpr size_t kFlushDepthOffset = offsetof(PerCpuStdoutState, flush_depth);
-};
 
 struct percpu;
 
@@ -71,6 +38,12 @@ struct percpu {
  private:
   static constexpr size_t kTimerQueueSize = 32;
   static constexpr size_t kTimerQueueAlign = 8;
+
+  // Matches Rust `CpuSearchSet`: a `cpu_count`, `ordered_cpus[SMP_MAX_CPUS]` of two-word entries,
+  // and `this_cpu`, plus trailing alignment padding.
+  static constexpr size_t kSearchSetAlign = alignof(size_t);
+  static constexpr size_t kSearchSetSize =
+      sizeof(size_t) + (2 * sizeof(size_t) * SMP_MAX_CPUS) + kSearchSetAlign;
 
   static constexpr size_t kAutounsignalMpUnplugEventAlign = alignof(Event) > alignof(Lock<SpinLock>)
                                                                 ? alignof(Event)
@@ -102,6 +75,18 @@ struct percpu {
   static constexpr size_t kStallAccumulatorSize = ROUNDUP(sizeof(Lock<SpinLock>), size_t{8}) + 48;
   static constexpr size_t kStallAccumulatorAlign = 8;
 
+  // Matches Rust `CpuStats`: 17 64-bit counters and timestamps.
+  static constexpr size_t kCpuStatsSize = 17 * sizeof(uint64_t);
+  static constexpr size_t kCpuStatsAlign = alignof(uint64_t);
+
+  // Matches Rust `PerCpuStdoutState`: an IRQ `Linebuffer`, `NUM_FLUSH_BUFFERS` (1) staging buffers
+  // of `Linebuffer::BUFFER_SIZE` bytes, and a `usize` flush depth.
+  static constexpr size_t kStdoutStateAlign = alignof(Thread::Linebuffer);
+  static_assert(kStdoutStateAlign >= alignof(size_t));
+  static constexpr size_t kStdoutStateSize =
+      ROUNDUP(sizeof(Thread::Linebuffer) + Thread::Linebuffer::kBufferSize, alignof(size_t)) +
+      sizeof(size_t);
+
  public:
   percpu() = delete;
   ~percpu() = delete;
@@ -115,8 +100,8 @@ struct percpu {
   // Each CPU maintains a per-cpu queue of timers (owned by Rust `PerCpu`).
   [[maybe_unused]] OpaqueStorage<kTimerQueueSize, kTimerQueueAlign> timer_queue;
 
-  // per cpu search set
-  CpuSearchSet search_set;
+  // per cpu search set (owned by Rust `PerCpu`).
+  [[maybe_unused]] OpaqueStorage<kSearchSetSize, kSearchSetAlign> search_set;
 
   // per cpu scheduler
   Scheduler scheduler;
@@ -145,8 +130,8 @@ struct percpu {
 
   // guest entry/exit statistics
   guest_stats gstats = {};
-  // thread/cpu level statistics
-  cpu_stats stats = {};
+  // thread/cpu level statistics (owned by Rust `PerCpu`).
+  [[maybe_unused]] OpaqueStorage<kCpuStatsSize, kCpuStatsAlign> stats;
 
   // per cpu idle/power thread (owned by Rust `PerCpu`).
   [[maybe_unused]] OpaqueStorage<kIdlePowerThreadSize, kIdlePowerThreadAlign> idle_power_thread;
@@ -190,8 +175,8 @@ struct percpu {
   [[maybe_unused]] OpaqueStorage<sizeof(uint64_t), alignof(uint64_t)> resume_state;
 #endif
 
-  // Per-CPU line and flush staging buffers for kernel stdout.
-  PerCpuStdoutState stdout_state;
+  // Per-CPU line and flush staging buffers for kernel stdout (owned by Rust `PerCpu`).
+  [[maybe_unused]] OpaqueStorage<kStdoutStateSize, kStdoutStateAlign> stdout_state;
 
   // Returns a reference to the percpu instance for given CPU number.
   static percpu& Get(cpu_num_t cpu_num) {

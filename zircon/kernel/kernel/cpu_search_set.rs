@@ -13,7 +13,6 @@ use core::ops::Index;
 use boot_options::BootOptions;
 use debug::dprintf;
 use lazy_init::LazyInit;
-use percpu_bindings as bindings;
 use pin_init::PinInit;
 
 use crate::kernel::cpu_distance_map::CpuDistanceMap;
@@ -306,8 +305,6 @@ unsafe impl Sync for CpuSearchSet {}
 
 zr::static_assert!(size_of::<Entry>() == 2 * size_of::<usize>());
 zr::static_assert!(align_of::<Entry>() == align_of::<usize>());
-zr::static_assert!(size_of::<CpuSearchSet>() == size_of::<bindings::CpuSearchSet>());
-zr::static_assert!(align_of::<CpuSearchSet>() == align_of::<bindings::CpuSearchSet>());
 zr::static_assert!(offset_of!(CpuSearchSetInner, cpu_count) == 0);
 zr::static_assert!(offset_of!(CpuSearchSetInner, ordered_cpus) == size_of::<usize>());
 zr::static_assert!(
