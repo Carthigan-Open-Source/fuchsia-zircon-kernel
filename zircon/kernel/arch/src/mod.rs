@@ -54,6 +54,7 @@ assert_arch_signatures!(riscv64);
 assert_arch_signatures!(x86);
 
 use crate::kernel::percpu::PerCpu;
+use crate::kernel::thread::Thread;
 use crate::kernel::types::cpu_num_t;
 use zx_status::Status;
 
@@ -467,35 +468,59 @@ pub fn set_blocking_disallowed(value: bool) {
 pub use zx_types::ZX_TLS_STACK_GUARD_OFFSET;
 
 /// Returns the current compiler thread pointer (`tpidr_el1` on arm64, `tp` on riscv64, per-CPU
-/// `x86_percpu` pointer via `%gs:0` on x86_64).
+/// `X86Percpu` pointer via `%gs:0` on x86-64).
 ///
-/// Reads the register via inline assembly rather than `__builtin_thread_pointer()` because
-/// `llvm.thread.pointer` is `memory(none)` and would be CSE'd across `thread_init_early()` when
-/// `lk_main` updates the early-boot stack guard before installing the initial `Thread`.
+/// On arm64 and riscv64, reads the register via inline assembly rather than
+/// `__builtin_thread_pointer()` because `llvm.thread.pointer` is `memory(none)` and would be CSE'd
+/// across `crate::kernel::thread::init_early()` when `lk_main` updates the early-boot stack guard
+/// before installing the initial `Thread`. On x86-64, reads `%gs:0` directly via inline assembly.
 ///
-/// On `x86_64`, because this returns the current CPU's per-CPU pointer rather than a per-thread
-/// pointer, dereferencing the returned pointer requires interrupts or preemption/CPU migration to
+/// Because x86-64 returns the calling CPU's per-CPU pointer rather than a per-thread pointer,
+/// dereferencing the returned pointer on x86-64 requires interrupts or preemption/CPU migration to
 /// be disabled.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+///
+/// - On x86-64, `IA32_GS_BASE` (`%gs.base`) is initialized to the calling CPU's `X86Percpu`
+///   (`post_handoff_bootstrap` on CPU 0, `secondary_entry` on APs).
+/// - On arm64 and riscv64, `tpidr_el1`/`tp` is initialized for the calling CPU (true from early
+///   boot onward).
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
-pub fn get_current_compiler_thread_pointer() -> *mut u8 {
-    let tp: usize;
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: Reads `tpidr_el1`, the kernel compiler thread-pointer register on arm64.
-    unsafe {
-        core::arch::asm!("mrs {}, tpidr_el1", out(reg) tp, options(nostack, preserves_flags));
-    }
-    #[cfg(target_arch = "riscv64")]
-    // SAFETY: Reads `tp`, the kernel compiler thread-pointer register on riscv64.
-    unsafe {
-        core::arch::asm!("mv {}, tp", out(reg) tp, options(nostack, preserves_flags));
-    }
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: In kernel mode on x86_64, `%gs:0` (`x86_percpu::direct`) is a valid 64-bit self
-    // pointer once `post_handoff_bootstrap` / secondary per-CPU setup has initialized `%gs.base`.
-    unsafe {
-        tp = x86::x86::x86_read_gs_offset64::<0>() as usize;
-    }
-    core::ptr::with_exposed_provenance_mut(tp)
+pub unsafe fn get_current_compiler_thread_pointer() -> *mut u8 {
+    // SAFETY: Caller guarantees per-CPU/thread-pointer register initialization on the calling CPU.
+    unsafe { arch_get_current_compiler_thread_pointer() }
+}
+
+/// Returns the current thread pointer for the calling CPU (`arch_get_current_thread`).
+///
+/// During early boot (before [`ops::thread_construct_first`]), x86-64 returns null, and
+/// arm64/riscv64 return a base-shifted fake `Thread` pointer relative to the early-boot thread-ABI
+/// region.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+///
+/// - On x86-64, `IA32_GS_BASE` (`%gs.base`) is initialized to the calling CPU's `X86Percpu`
+///   (`post_handoff_bootstrap` on CPU 0, `secondary_entry` on APs), whose `current_thread` slot
+///   holds either null or an `align_of::<Thread>()`-aligned `Thread` pointer with exposed
+///   provenance.
+/// - On arm64 and riscv64, `tpidr_el1`/`tp` holds an at-least-8-byte-aligned thread pointer
+///   location (`arch_thread::thread_pointer_location` or the early-boot thread-ABI handoff
+///   region).
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub unsafe fn get_current_thread() -> *mut Thread {
+    // SAFETY: Caller guarantees `%gs.base` / `tpidr_el1` / `tp` initialization and alignment
+    // invariants for the calling CPU.
+    unsafe { arch_get_current_thread() }
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]

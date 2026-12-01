@@ -185,35 +185,105 @@ pub unsafe fn thread_initialize(t: *mut Thread, entry_point: usize) {
     }
 }
 
+// LINT.IfChange(x86_current_thread)
+/// Returns the current compiler thread pointer (the calling CPU's `X86Percpu` pointer via
+/// `%gs:[PERCPU_DIRECT_OFFSET]`).
+///
+/// Recall that this meaningfully differs from the "pointer to the current thread": in the eyes of
+/// our compiler thread pointer ABI, the thread pointer is our percpu pointer.
+///
+/// Because this returns the calling CPU's per-CPU pointer rather than a per-thread pointer,
+/// dereferencing the returned pointer requires interrupts or preemption/CPU migration to be
+/// disabled.
+///
+/// # Safety
+///
+/// The caller must ensure that `IA32_GS_BASE` (`%gs.base`) is initialized to the calling CPU's
+/// `X86Percpu` (`post_handoff_bootstrap` on CPU 0, `secondary_entry` on APs).
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub unsafe fn arch_get_current_compiler_thread_pointer() -> *mut u8 {
+    // SAFETY: Caller guarantees the calling CPU's `X86Percpu` is installed in `%gs.base`
+    // (initialized by `post_handoff_bootstrap` on CPU 0 or `secondary_entry` on APs, which also
+    // exposes the `X86Percpu` pointer provenance recovered by `get_percpu()` from `direct`).
+    unsafe { super::mp::get_percpu().cast::<u8>() }
+}
+
+/// Returns the current thread pointer from `%gs:[PERCPU_CURRENT_THREAD_OFFSET]`
+/// (`arch_get_current_thread`).
+///
+/// Returns null until [`thread_construct_first`] installs the calling CPU's initial `Thread`.
+///
+/// # Safety
+///
+/// The caller must ensure that `IA32_GS_BASE` (`%gs.base`) is initialized to the calling CPU's
+/// `X86Percpu` (`post_handoff_bootstrap` on CPU 0, `secondary_entry` on APs), whose
+/// `current_thread` slot holds either null or an `align_of::<Thread>()`-aligned `Thread` pointer
+/// whose provenance has been exposed.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub unsafe fn arch_get_current_thread() -> *mut Thread {
+    // Read directly from gs, rather than via `(*get_percpu()).current_thread`,
+    // so that this is atomic.  Otherwise, we could context switch between the
+    // read of percpu from gs and the read of the `current_thread` pointer, and
+    // discover the current thread on a different CPU.
+    // SAFETY: Caller guarantees the calling CPU's `X86Percpu` is installed in `%gs.base`.
+    // `PERCPU_CURRENT_THREAD_OFFSET` is the 8-byte aligned offset of its `current_thread` field
+    // (statically asserted in `mp.rs`), whose stored address had its provenance exposed by
+    // `arch_set_current_thread` or `x86_64_context_switch` (or is null before first thread
+    // construction).
+    let addr = unsafe { x86_read_gs_offset64::<PERCPU_CURRENT_THREAD_OFFSET>() as usize };
+    let ptr = core::ptr::with_exposed_provenance_mut::<Thread>(addr);
+    // SAFETY: Caller guarantees `%gs:[PERCPU_CURRENT_THREAD_OFFSET]` holds either null (before
+    // `thread_construct_first`) or a properly aligned `Thread` pointer (`align_of::<Thread>()`);
+    // null is also aligned.
+    unsafe { core::hint::assert_unchecked(ptr.is_aligned()) };
+    ptr
+}
+
 /// Sets `%gs:[PERCPU_CURRENT_THREAD_OFFSET]` to `t` (`arch_set_current_thread`).
 ///
 /// # Safety
 ///
 /// The caller must ensure that `%gs.base` is initialized to the calling CPU's `x86_percpu`,
-/// interrupts are disabled on the calling CPU, and `t` points to a live (not freed), valid `Thread`
-/// dedicated to the calling CPU (not concurrently running on another CPU) that remains live and
-/// valid for as long as it remains installed in `%gs:[PERCPU_CURRENT_THREAD_OFFSET]`.
+/// interrupts are disabled on the calling CPU, and `t` is non-null, properly aligned to
+/// `align_of::<Thread>()`, and points to a live (not freed), valid `Thread` dedicated to the
+/// calling CPU (not concurrently running on another CPU) that remains live and valid for as long
+/// as it remains installed in `%gs:[PERCPU_CURRENT_THREAD_OFFSET]`.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 unsafe fn arch_set_current_thread(t: *mut Thread) {
+    // See `arch_get_current_thread` for why this is a direct gs write.
     // Set GS:current_thread pointer to this one to establish the new context.
     // SAFETY: Caller guarantees `%gs.base` is initialized to the calling CPU's `x86_percpu`,
-    // interrupts are disabled, and `t` is a valid `Thread` dedicated to this CPU that remains live
-    // while installed as the current thread.
+    // interrupts are disabled, and `t` is a non-null, properly aligned, valid `Thread` dedicated
+    // to this CPU that remains live while installed as the current thread.
+    // `PERCPU_CURRENT_THREAD_OFFSET` is the 8-byte aligned offset of `X86Percpu::current_thread`
+    // (statically asserted in `mp.rs`).
     unsafe { x86_write_gs_offset64::<PERCPU_CURRENT_THREAD_OFFSET>(t.expose_provenance() as u64) };
 }
+// LINT.ThenChange(//zircon/kernel/arch/x86/include/arch/current_thread.h:x86_current_thread)
 
 /// Establishes `t` as the current thread on the calling CPU (`arch_thread_construct_first`).
 ///
 /// # Safety
 ///
 /// The caller must ensure that `%gs.base` is initialized to the calling CPU's `x86_percpu`,
-/// interrupts are disabled on the calling CPU, and `t` points to a live (not freed), valid `Thread`
-/// dedicated to the calling CPU (not concurrently running on another CPU) that remains live and
-/// valid for as long as it remains installed in `%gs:[PERCPU_CURRENT_THREAD_OFFSET]`.
+/// interrupts are disabled on the calling CPU, and `t` is non-null, properly aligned to
+/// `align_of::<Thread>()`, and points to a live (not freed), valid `Thread` dedicated to the
+/// calling CPU (not concurrently running on another CPU) that remains live and valid for as long
+/// as it remains installed in `%gs:[PERCPU_CURRENT_THREAD_OFFSET]`.
 #[inline(always)]
 pub unsafe fn thread_construct_first(t: *mut Thread) {
     // SAFETY: Caller guarantees `%gs.base` is initialized, interrupts are disabled, and `t` is a
-    // valid `Thread` dedicated to this CPU that remains live while installed as current thread.
+    // non-null, properly aligned, valid `Thread` dedicated to this CPU that remains live while
+    // installed as current thread.
     unsafe { arch_set_current_thread(t) };
 }
 
@@ -664,16 +734,20 @@ pub unsafe fn context_switch(oldthread: *mut Thread, newthread: *mut Thread) {
         // to being that same old thread.
         let old_arch = thread_arch(oldthread);
         let new_arch = thread_arch_const(newthread);
+        // Expose `newthread`'s provenance before storing its address into
+        // `%gs:[PERCPU_CURRENT_THREAD_OFFSET]` in `x86_64_context_switch`, so
+        // `arch_get_current_thread` can soundly recover it via `with_exposed_provenance_mut`.
+        let new_thread_addr = newthread.expose_provenance();
         #[cfg(sanitize = "safestack")]
         x86_64_context_switch(
             &raw mut (*old_arch).sp,
             (*new_arch).sp,
-            newthread,
+            new_thread_addr,
             &raw mut (*old_arch).unsafe_sp,
             (*new_arch).unsafe_sp,
         );
         #[cfg(not(sanitize = "safestack"))]
-        x86_64_context_switch(&raw mut (*old_arch).sp, (*new_arch).sp, newthread);
+        x86_64_context_switch(&raw mut (*old_arch).sp, (*new_arch).sp, new_thread_addr);
     }
 }
 

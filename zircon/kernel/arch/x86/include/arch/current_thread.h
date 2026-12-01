@@ -14,6 +14,7 @@
 // Routines to directly access the current thread pointer out of the current
 // cpu structure pointed to by gs.
 
+// LINT.IfChange(x86_current_thread)
 // Recall that this meaningfully differs from the "pointer to the current
 // thread": in the eyes of our compiler thread pointer ABI, the thread pointer
 // is our percpu pointer.
@@ -33,5 +34,6 @@ static inline void arch_set_current_thread(Thread* t) {
   // See above for why this is a direct gs write
   WRITE_PERCPU_FIELD(current_thread, t);
 }
+// LINT.ThenChange(//zircon/kernel/arch/x86/src/thread.rs:x86_current_thread)
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_CURRENT_THREAD_H_

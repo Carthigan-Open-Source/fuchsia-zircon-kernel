@@ -29,6 +29,8 @@ pub type ArchEnterUspaceFn<Iframe> = unsafe extern "C" fn(*const Iframe) -> !;
 pub type ArchThreadInitializeFn = unsafe extern "C" fn(*mut core::ffi::c_void, usize);
 pub type ArchThreadConstructFirstFn = unsafe extern "C" fn(*mut core::ffi::c_void);
 pub type ArchContextSwitchFn = unsafe fn(*mut Thread, *mut Thread);
+pub type ArchGetCurrentCompilerThreadPointerFn = unsafe fn() -> *mut u8;
+pub type ArchGetCurrentThreadFn = unsafe fn() -> *mut Thread;
 pub type ArchSaveUserStateFn = unsafe extern "C" fn(*mut core::ffi::c_void);
 pub type ArchRestoreUserStateFn = unsafe extern "C" fn(*mut core::ffi::c_void);
 pub type ArchDumpThreadFn = unsafe fn(*const Thread);
@@ -80,6 +82,9 @@ macro_rules! assert_arch_signatures {
             let _: ArchThreadInitializeFn = $arch::arch_thread_initialize;
             let _: ArchThreadConstructFirstFn = $arch::arch_thread_construct_first;
             let _: ArchContextSwitchFn = $arch::arch_context_switch;
+            let _: ArchGetCurrentCompilerThreadPointerFn =
+                $arch::arch_get_current_compiler_thread_pointer;
+            let _: ArchGetCurrentThreadFn = $arch::arch_get_current_thread;
             let _: ArchSaveUserStateFn = $arch::arch_save_user_state;
             let _: ArchRestoreUserStateFn = $arch::arch_restore_user_state;
             let _: ArchDumpThreadFn = $arch::arch_dump_thread;

@@ -52,6 +52,10 @@ pub type Riscv64VectorState = riscv64_thread_bindings::riscv64_vector_state;
 /// Architecture-specific thread state for RISC-V 64.
 type ArchThread = riscv64_thread_bindings::arch_thread;
 
+/// Byte offset of `arch.thread_pointer_location` within [`Thread`].
+const THREAD_POINTER_LOCATION_OFFSET: usize = crate::kernel::thread::ARCH_OFFSET
+    + core::mem::offset_of!(ArchThread, __bindgen_anon_1.thread_pointer_location);
+
 const _: () = {
     assert!(core::mem::size_of::<Riscv64ContextSwitchFrame>() == 112);
     assert!(core::mem::align_of::<Riscv64ContextSwitchFrame>() == 16);
@@ -95,6 +99,7 @@ const _: () = {
             - core::mem::offset_of!(ArchThread, __bindgen_anon_1) as isize)
             == ZX_TLS_UNSAFE_SP_OFFSET
     );
+    assert!(THREAD_POINTER_LOCATION_OFFSET.is_multiple_of(8));
 };
 
 // Scratch word of memory to store into during context switches to wipe out any existing
@@ -105,21 +110,117 @@ static mut MEMORY_RESERVATION_SCRATCH: MemoryReservationScratch = MemoryReservat
 
 unsafe extern "C" {
     pub fn riscv64_context_switch(old_sp: *mut usize, new_sp: usize);
-    pub fn cpp_arch_set_current_thread(thread: *mut core::ffi::c_void);
     pub fn cpp_arch_set_restricted_flag(in_restricted: bool);
 }
+
+// LINT.IfChange(riscv64_current_thread)
+/// Returns the current compiler thread pointer (`tp`).
+///
+/// Reads `tp` via inline assembly rather than `__builtin_thread_pointer()` because
+/// `llvm.thread.pointer` is `memory(none)` and could be CSE'd across `arch_set_current_thread`
+/// or context switches (for example when `lk_main` updates the early-boot stack guard before
+/// installing the initial `Thread`).
+///
+/// # Safety
+///
+/// Matches the cross-architecture [`crate::arch_rs::api::ArchGetCurrentCompilerThreadPointerFn`]
+/// contract; on riscv64, `tp` must be initialized for the calling hart (true from early boot
+/// onward, before any riscv64 kernel Rust runs).
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub unsafe fn arch_get_current_compiler_thread_pointer() -> *mut u8 {
+    let tp: usize;
+    // SAFETY: Reads `tp`, the kernel compiler thread-pointer register on riscv64, without writing
+    // memory (`readonly`) or side effects (`pure`). Omitting `nomem` ensures loads are never CSE'd
+    // or reordered across `arch_set_current_thread` or context switches (which are modeled as
+    // writing memory), while avoiding a full compiler write barrier and permitting CSE across
+    // read-only stretches.
+    unsafe {
+        core::arch::asm!(
+            "mv {}, tp",
+            out(reg) tp,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+    core::ptr::with_exposed_provenance_mut(tp)
+}
+
+/// Returns the current thread pointer out of the CPU-local thread context pointer in `tp`.
+///
+/// During early boot (before [`arch_thread_construct_first`]), `tp` points to a fake
+/// `arch_thread` region, so the returned pointer is a base-shifted fake `Thread` address.
+///
+/// # Safety
+///
+/// `tp` must be initialized to an at-least-8-byte-aligned thread pointer location (either a
+/// `Thread`'s `arch.thread_pointer_location` or the early-boot thread-ABI handoff region).
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub unsafe fn arch_get_current_thread() -> *mut Thread {
+    // Use the cpu local thread context pointer to store current_thread.
+    // SAFETY: Caller guarantees `tp` is initialized for the calling hart.
+    let tp = unsafe { arch_get_current_compiler_thread_pointer() };
+    // SAFETY: Caller guarantees `tp` is at least 8-byte aligned (true for both `Thread` and
+    // early-boot `ArchTempThreadAbi`), and `THREAD_POINTER_LOCATION_OFFSET` is statically asserted
+    // to be a multiple of 8. Hinting alignment on `tp` before subtracting lets LLVM eliminate
+    // redundant debug alignment checks on downstream raw-pointer field accesses.
+    unsafe { core::hint::assert_unchecked(tp.addr().is_multiple_of(8)) };
+    // Use `wrapping_byte_sub` rather than `byte_sub` because during early boot `tp` points to a
+    // fake `arch_thread` region whose base-shifted `Thread` address is not in bounds of an
+    // allocation.
+    tp.wrapping_byte_sub(THREAD_POINTER_LOCATION_OFFSET).cast::<Thread>()
+}
+
+/// Points `tp` at `t`'s `thread_pointer_location`, which makes `t` the current thread.
+///
+/// # Safety
+///
+/// The caller must ensure that interrupts are disabled on the calling hart and `t` is non-null,
+/// properly aligned to `align_of::<Thread>()`, and points to a live (not freed), valid `Thread`
+/// dedicated to the calling hart (not concurrently running on another hart) whose thread-ABI
+/// fields (`stack_guard`, `unsafe_sp`) are set (with `stack_guard` matching the calling hart's
+/// current stack guard if any active stack frame performs a stack-protector check on return, and
+/// `unsafe_sp` matching the calling hart's current `unsafe_sp` if safe-stack is enabled) and that
+/// remains live while installed in `tp`, since code reads them through the thread pointer from
+/// then on.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+unsafe fn arch_set_current_thread(t: *mut Thread) {
+    let tp = t.wrapping_byte_add(THREAD_POINTER_LOCATION_OFFSET).expose_provenance();
+    // SAFETY: Caller guarantees interrupts are disabled and `t` is a non-null, properly aligned,
+    // live `Thread` dedicated to this hart whose `stack_guard` and `unsafe_sp` (matching active
+    // frames) are initialized and that remains live while installed in `tp`. The block omits
+    // `nomem` and `readonly` to prevent compiler reordering across the setting, ensuring all
+    // previous stores to `t` (e.g., initialization) have completed before installation and
+    // subsequent `arch_get_current_compiler_thread_pointer` reads observe the new `tp`.
+    unsafe {
+        core::arch::asm!("mv tp, {tp}", tp = in(reg) tp, options(nostack, preserves_flags));
+    }
+}
+// LINT.ThenChange(
+//   //zircon/kernel/arch/riscv64/include/arch/current_thread.h:riscv64_current_thread
+// )
 
 /// Returns a pointer to the RISC-V 64 architectural state embedded in `thread`.
 ///
 /// This is a thin typed wrapper over the generic `kernel::thread::get_arch()` facade;
-/// it performs pointer arithmetic only and never dereferences `thread`, so it is
+/// it performs wrapping pointer arithmetic only and never dereferences `thread`, so it is
 /// usable during early boot when the thread is not yet fully constructed.
 ///
 /// # Safety
-/// Caller guarantees `thread` points to a C++ `Thread`.
+///
+/// Caller must ensure `thread` is a `Thread` pointer (or base-shifted early-boot fake thread
+/// pointer) whose offset by `crate::kernel::thread::ARCH_OFFSET` yields the target `ArchThread`.
 #[inline(always)]
 pub unsafe fn thread_arch(thread: *mut core::ffi::c_void) -> *mut ArchThread {
-    // SAFETY: The caller guarantees `thread`; the facade only offsets the pointer.
+    // SAFETY: The caller guarantees `thread` (possibly a base-shifted early-boot pointer) offsets
+    // by `ARCH_OFFSET` to the target `ArchThread`; `get_arch` only offsets the pointer.
     unsafe { crate::kernel::thread::get_arch(thread.cast()).cast() }
 }
 
@@ -207,8 +308,14 @@ pub unsafe extern "C" fn arch_thread_initialize(
 }
 
 /// Construct the first thread on the current CPU.
+///
 /// # Safety
-/// Caller guarantees `thread` is a valid pointer.
+///
+/// Interrupts must be disabled on the calling hart, `tp` must still point to the early-boot fake
+/// `arch_thread` (or `thread` itself on secondary harts), and `thread` must be non-null, properly
+/// aligned to `align_of::<Thread>()`, and point to a live, newly constructed `Thread` dedicated to
+/// the calling hart (not concurrently running on another hart) that remains live while installed as
+/// the current thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_thread_construct_first(thread: *mut core::ffi::c_void) {
     // Note: the C++ this replaced was annotated `__NO_SAFESTACK`, which suppresses both
@@ -222,19 +329,25 @@ pub unsafe extern "C" fn arch_thread_construct_first(thread: *mut core::ffi::c_v
 
     // In the case of the boot CPU, `initial` doesn't actually point to real
     // memory yet; in the case of secondaries though, `initial` will already
-    // be `t` and set at the thread pointer (during riscv64_secondary_start()).
-    let initial: *mut core::ffi::c_void = crate::kernel::thread::current_get().cast();
+    // be `thread` and set at the thread pointer (during riscv64_secondary_start()).
+    // SAFETY: Caller guarantees `tp` points to the 8-byte-aligned early-boot thread-ABI handoff
+    // region (boot hart) or `thread`'s `thread_pointer_location` (secondary harts).
+    let initial: *mut core::ffi::c_void = unsafe { arch_get_current_thread() }.cast();
     if initial == thread {
         return;
     }
 
     // In the case of the boot CPU, physboot handed off a temporary region of
     // memory covering the subset of `arch_thread` dealing in the thread ABI. So
-    // `fake_thread` is indeed fake, but accessing its `stack_guard` and
+    // `initial` is indeed fake, but accessing its `stack_guard` and
     // `unsafe_sp` members is kosher.
     //
-    // SAFETY: Only the two thread-ABI fields are touched; the handoff region covers
-    // them, and no reference to the (partially fake) `arch_thread` is formed.
+    // SAFETY: Caller guarantees `tp` points to physboot's early-boot thread-ABI handoff region
+    // (when `initial != thread`), so `initial` is a base-shifted pointer whose offset by
+    // `ARCH_OFFSET` yields `fake_arch` covering the 8-byte-aligned, initialized `stack_guard` and
+    // `unsafe_sp` fields; `thread` points to the uniquely owned, newly constructed `Thread`, so
+    // `thread_arch(thread)` yields its writable `ArchThread` and no reference to the partially
+    // fake `ArchThread` is formed.
     unsafe {
         let fake_arch = thread_arch(initial);
         let arch = thread_arch(thread);
@@ -245,9 +358,11 @@ pub unsafe extern "C" fn arch_thread_construct_first(thread: *mut core::ffi::c_v
         (*arch).unsafe_sp = (*fake_arch).unsafe_sp;
     }
 
-    // SAFETY: Installs `thread`, guaranteed valid by the caller, as this CPU's
-    // current thread.
-    unsafe { cpp_arch_set_current_thread(thread) };
+    // SAFETY: Caller guarantees interrupts are disabled and `thread` is a non-null, properly
+    // aligned, live `Thread` dedicated to this hart that remains live while installed;
+    // `stack_guard` and `unsafe_sp` were copied from the calling hart's current thread-ABI region
+    // above so they match any active frames.
+    unsafe { arch_set_current_thread(thread.cast()) };
 }
 
 /// Prepare an architectural iframe for entering userspace.

@@ -599,13 +599,16 @@ pub unsafe fn x86_ltr(sel: u16) {
 #[inline(always)]
 pub unsafe fn x86_read_gs_offset64<const OFFSET: usize>() -> u64 {
     let ret: u64;
-    // SAFETY: Caller guarantees `%gs:[OFFSET]` is a valid 64-bit per-CPU field.
+    // SAFETY: Caller guarantees `%gs:[OFFSET]` is a valid 64-bit per-CPU field. The load only
+    // reads memory (`pure, readonly`), matching C++ `x86.h` so it is ordered against memory
+    // writes (`x86_write_gs_offset*`, `wrmsr`, context switches) without acting as a write
+    // barrier or inhibiting CSE across read-only stretches.
     unsafe {
         core::arch::asm!(
             "mov {}, gs:[{offset}]",
             out(reg) ret,
             offset = const OFFSET,
-            options(nostack, preserves_flags),
+            options(pure, readonly, nostack, preserves_flags),
         );
     }
     ret
@@ -646,13 +649,16 @@ pub unsafe fn x86_write_gs_offset64<const OFFSET: usize>(val: u64) {
 #[inline(always)]
 pub unsafe fn x86_read_gs_offset32<const OFFSET: usize>() -> u32 {
     let ret: u32;
-    // SAFETY: Caller guarantees `%gs:[OFFSET]` is a valid 32-bit per-CPU field.
+    // SAFETY: Caller guarantees `%gs:[OFFSET]` is a valid 32-bit per-CPU field. The load only
+    // reads memory (`pure, readonly`), matching C++ `x86.h` so it is ordered against memory
+    // writes (`x86_write_gs_offset*`, `wrmsr`, context switches) without acting as a write
+    // barrier or inhibiting CSE across read-only stretches.
     unsafe {
         core::arch::asm!(
             "mov {:e}, gs:[{offset}]",
             out(reg) ret,
             offset = const OFFSET,
-            options(nostack, preserves_flags),
+            options(pure, readonly, nostack, preserves_flags),
         );
     }
     ret

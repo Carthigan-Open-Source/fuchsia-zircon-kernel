@@ -331,6 +331,9 @@ pub fn mp_num_cpus() -> u8 {
 /// # Safety
 ///
 /// The caller must ensure that `%gs.base` is initialized for the calling CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub unsafe fn get_percpu() -> *mut X86Percpu {
     // SAFETY: Caller guarantees `%gs.base` is initialized.

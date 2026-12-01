@@ -12,7 +12,6 @@
 #include <arch/ops.h>
 #include <kernel/ffi.h>
 #include <kernel/percpu.h>
-#include <kernel/thread.h>
 
 // The Rust `arch_rs::InterruptSavedState`, passed across FFI by `cpp_arch_interrupt_save` and
 // `cpp_arch_interrupt_restore`, must match `interrupt_saved_state_t`.
@@ -39,7 +38,6 @@ void cpp_arch_enable_ints();
 interrupt_saved_state_t cpp_arch_interrupt_save();
 void cpp_arch_interrupt_restore(interrupt_saved_state_t state);
 uint32_t cpp_arch_max_num_cpus();
-void cpp_arch_set_current_thread(void* thread);
 void cpp_arch_set_restricted_flag(bool in_restricted);
 bool cpp_with_frame_pointers();
 void cpp_arch_set_blocking_disallowed(bool value);
@@ -58,9 +56,6 @@ FFI_ALWAYS_INLINE void cpp_arch_interrupt_restore(interrupt_saved_state_t state)
   arch_interrupt_restore(state);
 }
 FFI_ALWAYS_INLINE uint32_t cpp_arch_max_num_cpus() { return arch_max_num_cpus(); }
-FFI_ALWAYS_INLINE void cpp_arch_set_current_thread(void* thread) {
-  arch_set_current_thread(static_cast<Thread*>(thread));
-}
 FFI_ALWAYS_INLINE void cpp_arch_set_restricted_flag(bool in_restricted) {
   arch_set_restricted_flag(in_restricted);
 }

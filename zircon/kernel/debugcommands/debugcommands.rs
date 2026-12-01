@@ -455,7 +455,9 @@ unsafe fn before_stack_overflow(what: &str) {
     let (stack_base, stack_top) = unsafe { (get_stack_base(thread), get_stack_top(thread)) };
     let (tp, stack_guard) = {
         let _preempt_disable = AutoPreemptDisabler::new();
-        let tp = get_current_compiler_thread_pointer();
+        // SAFETY: `before_stack_overflow` runs after threading/per-CPU initialization, so
+        // `%gs.base` (x86-64) and `tpidr_el1`/`tp` (arm64/riscv64) are initialized.
+        let tp = unsafe { get_current_compiler_thread_pointer() };
         // SAFETY: Preemption is disabled via `AutoPreemptDisabler`, so on x86_64 this thread cannot
         // migrate CPUs (and its CPU cannot go offline) while dereferencing the per-CPU pointer.
         // The caller guarantees a constructed thread, so `ZX_TLS_STACK_GUARD_OFFSET` from `tp`

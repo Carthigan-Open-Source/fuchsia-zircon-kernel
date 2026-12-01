@@ -15,6 +15,7 @@
 // NOTE: must be included after the definition of Thread due to the offsetof
 // applied in the following routines.
 
+// LINT.IfChange(arm64_current_thread)
 static inline ktl::byte* arch_get_current_compiler_thread_pointer() {
   // Clang and GCC with --target=aarch64-unknown-fuchsia -mtp=el1 read
   // TPIDR_EL1 for __builtin_thread_pointer (instead of the usual
@@ -44,5 +45,6 @@ static inline void arch_set_current_thread(Thread* t) {
   // installation.
   __asm__ volatile("msr tpidr_el1, %0" : : "r"(&t->arch().thread_pointer_location), "m"(*t) :);
 }
+// LINT.ThenChange(//zircon/kernel/arch/arm64/src/thread.rs:arm64_current_thread)
 
 #endif  // ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_CURRENT_THREAD_H_

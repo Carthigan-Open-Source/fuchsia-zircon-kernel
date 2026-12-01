@@ -15,6 +15,7 @@
 // NOTE: must be included after the definition of Thread due to the offsetof
 // applied in the following routines.
 
+// LINT.IfChange(riscv64_current_thread)
 static inline ktl::byte* arch_get_current_compiler_thread_pointer() {
   return static_cast<ktl::byte*>(__builtin_thread_pointer());
 }
@@ -39,5 +40,6 @@ static inline void arch_set_current_thread(Thread* t) {
   // installation.
   __asm__("mv tp, %0" : : "r"(&t->arch().thread_pointer_location), "m"(*t));
 }
+// LINT.ThenChange(//zircon/kernel/arch/riscv64/src/thread.rs:riscv64_current_thread)
 
 #endif  // ZIRCON_KERNEL_ARCH_RISCV64_INCLUDE_ARCH_CURRENT_THREAD_H_

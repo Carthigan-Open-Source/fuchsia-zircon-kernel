@@ -6,13 +6,9 @@
 
 #include <lib/kconcurrent/chainlock.h>
 #include <lib/object-constants.h>
-#include <zircon/types.h>
 
-#include <kernel/ffi.h>
 #include <kernel/scheduler_state.h>
 #include <kernel/thread.h>
-
-extern "C" {
 
 // LINT.IfChange(thread_state)
 // Keep `enum thread_state` in sync with Rust's `ThreadStateKind`.
@@ -85,12 +81,5 @@ static_assert(offsetof(SchedulerState::WaitQueueInheritedSchedulerState, time_sl
 static_assert(offsetof(SchedulerState::WaitQueueInheritedSchedulerState, time_slice_used_ns) == 56,
               "WaitQueueInheritedSchedulerState time_slice_used_ns offset mismatch");
 
-Thread* cpp_thread_current_get();
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE Thread* cpp_thread_current_get() { return Thread::Current::Get(); }
-
 static_assert(sizeof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileSize);
 static_assert(alignof(SchedulerState::BaseProfile) == kSchedulerStateBaseProfileAlign);
-
-}  // extern "C"

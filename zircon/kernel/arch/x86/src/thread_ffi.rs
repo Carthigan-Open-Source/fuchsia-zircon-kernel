@@ -29,13 +29,14 @@ unsafe extern "C" {
     ///   storage in the outgoing thread's `ArchThread` (disjoint from `new_thread`).
     /// - `newsp` (and `new_unsafe_sp` when safe-stack is enabled) is a valid kernel stack pointer
     ///   pointing to an `X86ContextSwitchFrame` on `new_thread`'s inactive kernel stack.
-    /// - `new_thread` points to a live (not freed), valid `Thread` that remains live and valid for
-    ///   as long as it remains installed in `%gs:[PERCPU_CURRENT_THREAD_OFFSET]`.
+    /// - `new_thread` is the exposed-provenance address of a properly aligned, live (not freed),
+    ///   valid `Thread` that remains live and valid for as long as it remains installed in
+    ///   `%gs:[PERCPU_CURRENT_THREAD_OFFSET]`.
     #[cfg(sanitize = "safestack")]
     pub fn x86_64_context_switch(
         oldsp: *mut usize,
         newsp: usize,
-        new_thread: *mut Thread,
+        new_thread: usize,
         old_unsafe_sp: *mut usize,
         new_unsafe_sp: usize,
     );
@@ -52,10 +53,11 @@ unsafe extern "C" {
     ///   from `new_thread`).
     /// - `newsp` is a valid kernel stack pointer pointing to an `X86ContextSwitchFrame` on
     ///   `new_thread`'s inactive kernel stack.
-    /// - `new_thread` points to a live (not freed), valid `Thread` that remains live and valid for
-    ///   as long as it remains installed in `%gs:[PERCPU_CURRENT_THREAD_OFFSET]`.
+    /// - `new_thread` is the exposed-provenance address of a properly aligned, live (not freed),
+    ///   valid `Thread` that remains live and valid for as long as it remains installed in
+    ///   `%gs:[PERCPU_CURRENT_THREAD_OFFSET]`.
     #[cfg(not(sanitize = "safestack"))]
-    pub fn x86_64_context_switch(oldsp: *mut usize, newsp: usize, new_thread: *mut Thread);
+    pub fn x86_64_context_switch(oldsp: *mut usize, newsp: usize, new_thread: usize);
 }
 
 /// Initializes the architectural state of `t` (`arch_thread_initialize`).
@@ -82,14 +84,16 @@ pub unsafe extern "C" fn arch_thread_initialize(t: *mut c_void, entry_point: usi
 /// # Safety
 ///
 /// The caller must ensure that `%gs.base` is initialized to the calling CPU's `x86_percpu`,
-/// interrupts are disabled on the calling CPU, and `t` points to a live (not freed), valid `Thread`
-/// dedicated to the calling CPU (not concurrently running on another CPU) that remains live and
-/// valid for as long as it remains installed in `%gs:[PERCPU_CURRENT_THREAD_OFFSET]`.
+/// interrupts are disabled on the calling CPU, and `t` is non-null, properly aligned to
+/// `align_of::<Thread>()`, and points to a live (not freed), valid `Thread` dedicated to the
+/// calling CPU (not concurrently running on another CPU) that remains live and valid for as long
+/// as it remains installed in `%gs:[PERCPU_CURRENT_THREAD_OFFSET]`.
 // SAFETY: Unique symbol name and C ABI signature matches `kernel/thread.h`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_thread_construct_first(t: *mut c_void) {
     // SAFETY: Caller guarantees `%gs.base` is initialized, interrupts are disabled, and `t` is a
-    // valid `Thread` dedicated to this CPU that remains live while installed as current thread.
+    // non-null, properly aligned, valid `Thread` dedicated to this CPU that remains live while
+    // installed as current thread.
     unsafe { thread::thread_construct_first(t.cast::<Thread>()) };
 }
 

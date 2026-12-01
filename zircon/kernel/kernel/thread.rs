@@ -69,11 +69,6 @@ const LOCAL_TRACE: u32 = 0;
 /// owner, never via `KMutex`.
 pub enum ThreadLockClass {}
 
-#[allow(improper_ctypes)]
-unsafe extern "C" {
-    fn cpp_thread_current_get() -> *mut Thread;
-}
-
 /// Stage at which a migration function may be executed (`Thread::MigrateStage`).
 // LINT.IfChange(ThreadMigrateStage)
 #[repr(u8)]
@@ -6140,8 +6135,11 @@ impl ThreadPtr {
     ///
     /// The caller must ensure that this function is called after multi-threading has been
     /// initialized (i.e. after LK_INIT_LEVEL_THREADING).
+    #[inline]
     pub unsafe fn current() -> Self {
-        unsafe { Self::from_raw(cpp_thread_current_get()) }.unwrap()
+        // SAFETY: Caller guarantees multi-threading has been initialized, so `current_get()`
+        // returns a valid, non-null pointer to the live, currently executing `Thread`.
+        unsafe { Self::from_raw(current_get()) }.unwrap()
     }
 
     /// Returns the pid/tid of the thread as a tracing thread reference.
@@ -7538,9 +7536,10 @@ unsafe fn construct_first_thread<const IS_BOOT_CPU: bool>(t: *mut Thread, name: 
     // Thread::Current::Get(). Until this point the thread pointer refers to a
     // minimal fake arch_thread set up by early boot code (so that stack-protector
     // and safe-stack code can run), which is not a valid Thread.
-    // SAFETY: `t` was just constructed above and remains live while installed as this CPU's
-    // current thread, interrupts are disabled, and caller guarantees early arch per-CPU /
-    // thread-pointer state is valid for this CPU.
+    // SAFETY: Caller guarantees `t` is non-null, properly aligned to `align_of::<Thread>()`,
+    // interrupts are disabled, and early arch per-CPU / thread-pointer state is valid for this
+    // CPU; `t` was just constructed in place above and remains live while installed as this CPU's
+    // current thread.
     unsafe { crate::arch_rs::ops::thread_construct_first(t) };
 
     let finish_init = |list_token: &mut LockToken<'_, ThreadListLockClass>| {
@@ -8765,18 +8764,23 @@ pub unsafe fn accessed_fault(va: usize) -> Result<(), Status> {
 }
 
 /// Returns the raw pointer to the current thread.
+///
+/// Callers must ensure that `construct_first_thread` has completed on the calling CPU before
+/// dereferencing the returned pointer (before then, x86-64 returns null and arm64/riscv64 return
+/// a base-shifted fake `Thread` address). On x86-64, this must not be called from early-boot code
+/// before `IA32_GS_BASE` is initialized (`post_handoff_bootstrap` on CPU 0, `secondary_entry` on
+/// APs).
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
 #[inline]
 pub fn current_get() -> *mut Thread {
-    // SAFETY: `cpp_thread_current_get` returns either null (before `ConstructFirstThread`) or a
-    // pointer to a properly aligned `Thread` (64-byte aligned); null is also aligned.
-    unsafe {
-        let ptr = cpp_thread_current_get();
-        core::hint::assert_unchecked(ptr.is_aligned());
-        ptr
-    }
+    // SAFETY: Ambient kernel execution invariant (matching `arch_curr_cpu_num` and
+    // `num_spinlocks_held`): normal kernel code runs only after early CPU bootstrap has installed
+    // `%gs.base` (`post_handoff_bootstrap` on CPU 0, `secondary_entry` on APs) on x86-64 and an
+    // 8-byte-aligned `tpidr_el1`/`tp` on arm64/riscv64, with `current_thread` holding either null
+    // or a properly aligned, exposed-provenance `Thread` pointer on x86-64.
+    unsafe { crate::arch_rs::get_current_thread() }
 }
 
 /// Returns the current thread's associated `ThreadDispatcher`, or null if the current thread

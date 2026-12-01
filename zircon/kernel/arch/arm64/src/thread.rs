@@ -20,6 +20,7 @@ use arm64_thread_bindings::{
 };
 use debug::{dprintf, ltracef};
 use regio::arm64::{SysReg, spec};
+use zx_types::{ZX_TLS_STACK_GUARD_OFFSET, ZX_TLS_UNSAFE_SP_OFFSET};
 
 use super::fpu::{arm64_fpu_context_switch, arm64_fpu_restore_state, arm64_fpu_save_state};
 use super::mp::{arch_set_restricted_flag, arm64_read_percpu_ptr_for_thread, read_percpu_field};
@@ -27,8 +28,8 @@ use super::registers::arm64_write_hw_debug_regs;
 use super::uarch::arm64_uarch_do_spectre_v2_mitigation;
 use super::{GeneralRegsSource, device_memory_barrier};
 use crate::kernel::thread::{
-    Thread, ThreadLockGuard, active_aspace, get_arch, get_shadow_call_base, get_stack_top,
-    in_restricted, is_running, is_user_state_saved_locked,
+    ARCH_OFFSET, Thread, ThreadLockGuard, active_aspace, get_arch, get_shadow_call_base,
+    get_stack_top, in_restricted, is_running, is_user_state_saved_locked,
 };
 
 const LOCAL_TRACE: u32 = 0;
@@ -36,11 +37,30 @@ const LOCAL_TRACE: u32 = 0;
 /// Architecture-specific thread state (`struct arch_thread`).
 type ArchThread = arm64_thread_bindings::arch_thread;
 
+/// Byte offset of `arch.thread_pointer_location` within [`Thread`].
+const THREAD_POINTER_LOCATION_OFFSET: usize =
+    ARCH_OFFSET + offset_of!(ArchThread, __bindgen_anon_1.thread_pointer_location);
+
+// `arch_get_current_thread` relies on `THREAD_POINTER_LOCATION_OFFSET` preserving 8-byte alignment
+// when subtracting from an 8-byte-aligned `tpidr_el1`.
+zr::static_assert!(THREAD_POINTER_LOCATION_OFFSET.is_multiple_of(8));
+
 // `arch_thread` holds the `shadow_call_sp` that the assembly loads into x18, so kernel Rust must
 // have the shadow call stack on.
 zr::static_assert!(cfg!(sanitize = "shadow-call-stack"));
 
-// The assembly offsets are relative to `thread_pointer_location`, where TPIDR_EL1 points.
+// The assembly and compiler-ABI offsets are relative to `thread_pointer_location`, where TPIDR_EL1
+// points.
+zr::static_assert!(
+    offset_of!(ArchThread, stack_guard) as isize
+        - offset_of!(ArchThread, __bindgen_anon_1.thread_pointer_location) as isize
+        == ZX_TLS_STACK_GUARD_OFFSET
+);
+zr::static_assert!(
+    offset_of!(ArchThread, unsafe_sp) as isize
+        - offset_of!(ArchThread, __bindgen_anon_1.thread_pointer_location) as isize
+        == ZX_TLS_UNSAFE_SP_OFFSET
+);
 zr::static_assert!(
     offset_of!(ArchThread, current_percpu_ptr) as isize
         - offset_of!(ArchThread, __bindgen_anon_1.thread_pointer_location) as isize
@@ -56,13 +76,16 @@ zr::static_assert!(
 /// it: at its fixed offset from the thread pointer. This also works while the thread pointer still
 /// points at early boot's thread-ABI region, which has the field at the same offset.
 fn current_stack_guard() -> usize {
-    let tp = TPIDR_EL1.read() as usize;
-    let offset = offset_of!(ArchThread, stack_guard) as isize
-        - offset_of!(ArchThread, __bindgen_anon_1.thread_pointer_location) as isize;
-    // SAFETY: TPIDR_EL1 points at the thread pointer location of the current thread's
-    // `arch_thread`, or of early boot's thread-ABI region, and both hold the guard at `offset`,
-    // 8-byte aligned. Only the thread itself writes its guard once it has run.
-    unsafe { with_exposed_provenance::<u8>(tp).offset(offset).cast::<usize>().read() }
+    // SAFETY: `tpidr_el1` is initialized before any arm64 Rust code runs (by physboot on CPU 0 or
+    // `arm64_secondary_start` on secondary CPUs) to an 8-byte-aligned thread pointer location.
+    let tp = unsafe { arch_get_current_compiler_thread_pointer() };
+    // SAFETY: `tpidr_el1` points at the thread pointer location of the current thread's
+    // `arch_thread`, or of early boot's thread-ABI region, and both hold the guard at
+    // `ZX_TLS_STACK_GUARD_OFFSET` (statically asserted above), 8-byte aligned. Only the thread
+    // itself writes its guard once it has run.
+    unsafe {
+        tp.wrapping_byte_offset(ZX_TLS_STACK_GUARD_OFFSET).cast_const().cast::<usize>().read()
+    }
 }
 
 /// Returns a pointer to the arm64 architectural state embedded in `thread`.
@@ -131,7 +154,6 @@ zr::static_assert!(size_of::<Arm64ContextSwitchFrame>().is_multiple_of(16));
 
 pub(super) const TPIDR_EL0: SysReg<spec::TPIDR_EL0, u64> = SysReg::new();
 pub(super) const TPIDRRO_EL0: SysReg<spec::TPIDRRO_EL0, u64> = SysReg::new();
-const TPIDR_EL1: SysReg<spec::TPIDR_EL1, u64> = SysReg::new();
 
 unsafe extern "C" {
     /// Saves the callee-saved registers in a context switch frame on the current stack, stores
@@ -146,21 +168,91 @@ unsafe extern "C" {
     );
 }
 
-/// Points TPIDR_EL1 at `t`'s `thread_pointer_location`, which makes `t` the current thread.
+// LINT.IfChange(arm64_current_thread)
+/// Returns the current compiler thread pointer (`tpidr_el1`).
+///
+/// Reads `tpidr_el1` via inline assembly rather than `__builtin_thread_pointer()` because
+/// `llvm.thread.pointer` is `memory(none)` and could be CSE'd across `arch_set_current_thread`
+/// or context switches (for example when `lk_main` updates the early-boot stack guard before
+/// installing the initial `Thread`).
 ///
 /// # Safety
 ///
-/// `t` points to a `Thread` whose thread-ABI fields (`stack_guard`) are set, since code reads
-/// them through the thread pointer from then on.
+/// Matches the cross-architecture [`crate::arch_rs::api::ArchGetCurrentCompilerThreadPointerFn`]
+/// contract; on arm64, `tpidr_el1` must be initialized for the calling CPU (true from early boot
+/// onward, before any arm64 kernel Rust runs).
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub unsafe fn arch_get_current_compiler_thread_pointer() -> *mut u8 {
+    let tp: usize;
+    // SAFETY: Reads `tpidr_el1`, the kernel compiler thread-pointer register on arm64, without
+    // writing memory (`readonly`) or side effects (`pure`). Omitting `nomem` ensures loads are
+    // never CSE'd or reordered across `arch_set_current_thread` or context switches (which are
+    // modeled as writing memory), while avoiding a full compiler write barrier and permitting CSE
+    // across read-only stretches.
+    unsafe {
+        asm!("mrs {}, tpidr_el1", out(reg) tp, options(pure, readonly, nostack, preserves_flags));
+    }
+    with_exposed_provenance_mut(tp)
+}
+
+/// Returns the current thread pointer out of the CPU-local thread context pointer in `tpidr_el1`.
+///
+/// During early boot (before [`arch_thread_construct_first`]), `tpidr_el1` points to a fake
+/// `arch_thread` region, so the returned pointer is a base-shifted fake `Thread` address.
+///
+/// # Safety
+///
+/// `tpidr_el1` must be initialized to an at-least-8-byte-aligned thread pointer location (either a
+/// `Thread`'s `arch.thread_pointer_location` or the early-boot thread-ABI handoff region).
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub unsafe fn arch_get_current_thread() -> *mut Thread {
+    // Use the cpu local thread context pointer to store current_thread.
+    // SAFETY: Caller guarantees `tpidr_el1` is initialized for the calling CPU.
+    let tp = unsafe { arch_get_current_compiler_thread_pointer() };
+    // SAFETY: Caller guarantees `tpidr_el1` is at least 8-byte aligned (true for both `Thread` and
+    // early-boot `ArchTempThreadAbi` / `Arm64SpInfo`), and `THREAD_POINTER_LOCATION_OFFSET` is
+    // statically asserted to be a multiple of 8. Hinting alignment on `tp` before subtracting lets
+    // LLVM eliminate redundant debug alignment checks on downstream raw-pointer field accesses.
+    unsafe { core::hint::assert_unchecked(tp.addr().is_multiple_of(8)) };
+    // Use `wrapping_byte_sub` rather than `byte_sub` because during early boot `tpidr_el1` points
+    // to a fake `arch_thread` region whose base-shifted `Thread` address is not in bounds of an
+    // allocation.
+    tp.wrapping_byte_sub(THREAD_POINTER_LOCATION_OFFSET).cast::<Thread>()
+}
+
+/// Points `tpidr_el1` at `t`'s `thread_pointer_location`, which makes `t` the current thread.
+///
+/// # Safety
+///
+/// The caller must ensure that interrupts are disabled on the calling CPU and `t` is non-null,
+/// properly aligned to `align_of::<Thread>()`, and points to a live (not freed), valid `Thread`
+/// dedicated to the calling CPU (not concurrently running on another CPU) whose thread-ABI fields
+/// (`stack_guard`, `current_percpu_ptr`) are set (with `stack_guard` matching the calling CPU's
+/// current stack guard if any active stack frame performs a stack-protector check on return) and
+/// that remains live while installed in `tpidr_el1`, since code reads them through the thread
+/// pointer from then on.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 unsafe fn arch_set_current_thread(t: *mut Thread) {
-    // SAFETY: The caller guarantees `t`, and taking the field's address reads nothing.
-    let tp = unsafe { &raw mut (*thread_arch(t)).__bindgen_anon_1.thread_pointer_location };
-    // SAFETY: The caller guarantees that `t` is ready to be the current thread. The block is not
-    // `nomem`, to prevent compiler reordering across the setting, ensuring all previous stores to
-    // `t` (e.g., initialization) have completed before installation.
+    let tp = t.wrapping_byte_add(THREAD_POINTER_LOCATION_OFFSET).expose_provenance();
+    // SAFETY: Caller guarantees interrupts are disabled and `t` is a non-null, properly aligned,
+    // live `Thread` dedicated to this CPU whose `stack_guard` (matching active frames) and
+    // `current_percpu_ptr` are initialized and that remains live while installed in `tpidr_el1`.
+    // The block omits `nomem` and `readonly` to prevent compiler reordering across the setting,
+    // ensuring all previous stores to `t` (e.g., initialization) have completed before
+    // installation and subsequent `arch_get_current_compiler_thread_pointer` reads observe the new
+    // `tpidr_el1`.
     unsafe { asm!("msr tpidr_el1, {tp}", tp = in(reg) tp, options(nostack, preserves_flags)) };
 }
+// LINT.ThenChange(//zircon/kernel/arch/arm64/include/arch/current_thread.h:arm64_current_thread)
 
 /// Initializes the architectural state of `thread` so that its first context switch enters
 /// `entry_point` at the top of its stack.
@@ -222,9 +314,11 @@ pub unsafe extern "C" fn arch_thread_initialize(thread: *mut c_void, entry_point
 ///
 /// # Safety
 ///
-/// `thread` points to the `Thread` just constructed for the calling CPU, and the thread pointer
-/// still points at the fake `arch_thread` that early boot code set up. Nothing on the CPU may
-/// consult the current thread before this returns.
+/// Interrupts must be disabled on the calling CPU. `thread` must be non-null, properly aligned to
+/// `align_of::<Thread>()`, and point to the live, newly constructed `Thread` dedicated to the
+/// calling CPU (not concurrently running on another CPU) that remains live while installed as the
+/// current thread, and the thread pointer must still point at the fake `arch_thread` that early
+/// boot code set up. Nothing on the CPU may consult the current thread before this returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_thread_construct_first(thread: *mut c_void) {
     let t: *mut Thread = thread.cast();
@@ -246,7 +340,10 @@ pub unsafe extern "C" fn arch_thread_construct_first(thread: *mut c_void) {
     // Force the thread pointer immediately to the real struct.  If this
     // function's epilogue checks a stack canary it should read the same guard
     // value from either thread pointer.
-    // SAFETY: `t`'s `stack_guard` was copied from the fake thread above.
+    // SAFETY: Caller guarantees interrupts are disabled and `t` is a non-null, properly aligned,
+    // live `Thread` dedicated to this CPU that remains live while installed; `t`'s `stack_guard`
+    // (copied from `current_stack_guard()` so it matches the calling CPU's current stack guard)
+    // and `current_percpu_ptr` were initialized above.
     unsafe { arch_set_current_thread(t) };
 }
 

@@ -118,7 +118,9 @@ pub unsafe extern "C" fn lk_main(handoff: *mut PhysHandoff) -> ! {
     // has access to a source of randomness (as it will for KASLR support) at the
     // time it sets up the compiler ABI.
     {
-        let stack_guard = crate::arch_rs::get_current_compiler_thread_pointer()
+        // SAFETY: `post_handoff_bootstrap()` has already initialized `%gs.base` on x86-64, and
+        // `tpidr_el1`/`tp` were initialized by physboot on arm64/riscv64.
+        let stack_guard = unsafe { crate::arch_rs::get_current_compiler_thread_pointer() }
             .wrapping_byte_offset(crate::arch_rs::ZX_TLS_STACK_GUARD_OFFSET)
             .cast::<usize>();
         // SAFETY: `stack_guard` points to the current CPU/thread TLS stack guard slot with
