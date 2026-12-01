@@ -211,6 +211,12 @@ zr::static_assert!(
     align_of::<RegionOrMappingCommon>() >= align_of::<bindings::VmAddressRegionOrMapping>()
 );
 
+/// The aspace of a new root region, or the parent of a new child region or mapping.
+pub enum RegionOwner<'a> {
+    Root(&'a RefPtr<VmAspace>),
+    Child(&'a VmAddressRegion),
+}
+
 impl HasRefCount for RegionOrMappingCommon {
     #[inline]
     fn ref_count(&self) -> &RefCounted {
@@ -222,8 +228,9 @@ impl HasRefCount for RegionOrMappingCommon {
 unsafe impl Send for RegionOrMappingCommon {}
 // SAFETY: Shared access from several threads is sound for each field: `ref_count` is atomic;
 // `memory_priority` and `parent` are `KCell`s accessed only with a token for the aspace lock of
-// `aspace`; `life_cycle` is accessed only as its `# Safety` section states; every other field is
-// never mutated after construction.
+// `aspace`, which is the same for every node of a tree (a child takes its parent's, it never
+// changes, and `parent` only changes to `None`); `life_cycle` is accessed only as its `# Safety`
+// section states; every other field is never mutated after construction.
 unsafe impl Sync for RegionOrMappingCommon {}
 
 impl RegionOrMappingCommon {
@@ -235,21 +242,37 @@ impl RegionOrMappingCommon {
         base: usize,
         size: usize,
         flags: u32,
-        aspace: &RefPtr<VmAspace>,
-        parent: Option<NonNull<VmAddressRegion>>,
+        owner: RegionOwner<'_>,
         is_mapping: bool,
     ) -> Self {
-        Self {
-            ref_count: RefCounted::new(),
-            canary: Canary::new(),
-            is_mapping,
-            life_cycle: UnsafeCell::new(LifeCycleState::NotReady),
-            memory_priority: KCell::new(MemoryPriority::Default),
-            flags,
-            base: VAddr(base),
-            size,
-            aspace: aspace.clone(),
-            parent: KCell::new(parent),
+        // Taking `aspace` by reference tells the compiler that `aspace.clone()` leaves `*aspace`
+        // unchanged, so it does not load the pointer again.
+        fn build(
+            base: usize,
+            size: usize,
+            flags: u32,
+            aspace: &RefPtr<VmAspace>,
+            parent: Option<NonNull<VmAddressRegion>>,
+            is_mapping: bool,
+        ) -> RegionOrMappingCommon {
+            RegionOrMappingCommon {
+                ref_count: RefCounted::new(),
+                canary: Canary::new(),
+                is_mapping,
+                life_cycle: UnsafeCell::new(LifeCycleState::NotReady),
+                memory_priority: KCell::new(MemoryPriority::Default),
+                flags,
+                base: VAddr(base),
+                size,
+                aspace: aspace.clone(),
+                parent: KCell::new(parent),
+            }
+        }
+        match owner {
+            RegionOwner::Root(aspace) => build(base, size, flags, aspace, None, is_mapping),
+            RegionOwner::Child(parent) => {
+                build(base, size, flags, parent.aspace(), Some(NonNull::from(parent)), is_mapping)
+            }
         }
     }
 
@@ -955,28 +978,17 @@ impl VmAddressRegion {
     /// The caller must ensure that the region is initialized either by `RefPtr::pin_init`, in
     /// storage that `allocate_uninit` returned, or in static storage whose last reference is never
     /// released.
-    unsafe fn new(
+    pub unsafe fn new(
         base: usize,
         size: usize,
         vmar_flags: u32,
-        aspace: &RefPtr<VmAspace>,
-        parent: Option<&VmAddressRegion>,
+        owner: RegionOwner<'_>,
         name: &[u8],
     ) -> impl PinInit<Self> {
-        let parent = parent.map(NonNull::from);
         pin_init!(Self {
             // SAFETY: The result is stored as the `common` field of this `VmAddressRegion`, and
             // `is_mapping` is `false`.
-            common: unsafe {
-                RegionOrMappingCommon::new(
-                    base,
-                    size,
-                    vmar_flags,
-                    aspace,
-                    parent,
-                    false,
-                )
-            },
+            common: unsafe { RegionOrMappingCommon::new(base, size, vmar_flags, owner, false) },
             canary: ManuallyDrop::new(Canary::new()),
             name: name_to_c_buf(name),
             // SAFETY: `PinnedDrop::drop` drops `subregions` in place, and no later initializer
@@ -986,7 +998,7 @@ impl VmAddressRegion {
     }
 
     #[inline]
-    pub(crate) fn trace_new(&self) {
+    pub fn trace_new(&self) {
         ltracef!("{:p}\n", self);
         ltracef!("{:p} '{}'\n", self, zr::from_utf8_lossy(self.name().to_bytes()));
     }
@@ -996,7 +1008,7 @@ impl VmAddressRegion {
     /// The caller must ensure that the region is initialized either by `RefPtr::pin_init`, in
     /// storage that `allocate_uninit` returned, or in static storage whose last reference is never
     /// released.
-    pub(crate) unsafe fn new_root(
+    pub unsafe fn new_root(
         aspace: &RefPtr<VmAspace>,
         base: usize,
         size: usize,
@@ -1011,8 +1023,7 @@ impl VmAddressRegion {
                 vmar_flags | flag::CAN_RWX_FLAGS,
                 // We add in CAN_RWX_FLAGS above, since an address space can't usefully
                 // contain a process without all of these.
-                aspace,
-                None,
+                RegionOwner::Root(aspace),
                 b"root",
             )
         }
@@ -1040,23 +1051,6 @@ impl VmAddressRegion {
             *this.project().common.life_cycle.get_mut() = LifeCycleState::Alive;
             Ok(())
         })
-    }
-
-    /// # Safety
-    ///
-    /// The caller must ensure that the region is initialized either by `RefPtr::pin_init`, in
-    /// storage that `allocate_uninit` returned, or in static storage whose last reference is never
-    /// released.
-    pub(crate) unsafe fn new_child(
-        parent: &VmAddressRegion,
-        base: usize,
-        size: usize,
-        vmar_flags: u32,
-        name: &[u8],
-    ) -> impl PinInit<Self> {
-        // SAFETY: The caller initializes the region by `RefPtr::pin_init` in storage that
-        // `allocate_uninit` returned, or in static storage whose last reference is never released.
-        unsafe { Self::new(base, size, vmar_flags, parent.aspace(), Some(parent), name) }
     }
 
     /// Creates a root region. This will span the entire aspace.
@@ -1306,8 +1300,15 @@ impl VmAddressRegion {
             } else {
                 // SAFETY: The region is initialized by `RefPtr::pin_init`, in storage that
                 // `allocate_uninit` returned.
-                let init =
-                    unsafe { VmAddressRegion::new_child(self, new_base.0, size, vmar_flags, name) };
+                let init = unsafe {
+                    VmAddressRegion::new(
+                        new_base.0,
+                        size,
+                        vmar_flags,
+                        RegionOwner::Child(self),
+                        name,
+                    )
+                };
                 RefPtr::pin_init(init)
                     .ok()
                     .inspect(|vmar| vmar.trace_new())

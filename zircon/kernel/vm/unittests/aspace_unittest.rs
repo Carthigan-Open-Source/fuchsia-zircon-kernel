@@ -42,7 +42,7 @@ mod aspace_rs {
         __rodata_end, __rodata_start, _end, vaddr_to_paddr,
     };
     use crate::vm::vm_address_region::{
-        self as vmar, MemoryPriority, OwnedVmAddressRegionOrMapping, VmAddressRegion,
+        self as vmar, MemoryPriority, OwnedVmAddressRegionOrMapping, RegionOwner, VmAddressRegion,
         VmAddressRegionOpChildren,
     };
     use crate::vm::vm_address_region_enumerator::{
@@ -4440,8 +4440,15 @@ mod aspace_rs {
         ) -> bool {
             // SAFETY: The region is initialized by `RefPtr::pin_init`, in storage that
             // `allocate_uninit` returned.
-            let init =
-                unsafe { VmAddressRegion::new_child(&self.regions, base, size, 0, b"test region") };
+            let init = unsafe {
+                VmAddressRegion::new(
+                    base,
+                    size,
+                    0,
+                    RegionOwner::Child(&self.regions),
+                    b"test region",
+                )
+            };
             let Ok(test_region) = RefPtr::pin_init(init) else {
                 return false;
             };

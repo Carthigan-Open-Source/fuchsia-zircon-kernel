@@ -16,7 +16,7 @@ use super::page_source::MultiPageRequest;
 use super::stream_size_manager::StreamSizeManager;
 use super::vm::{vm_get_zero_page_paddr, vm_ktrace_duration};
 use super::vm_address_region::{
-    LifeCycleState, MemoryPriority, RegionOrMappingCommon, VmAddressRegion,
+    LifeCycleState, MemoryPriority, RegionOrMappingCommon, RegionOwner, VmAddressRegion,
     VmAddressRegionOrMapping, VmAspaceGuard, allocate_exposed, flag, free_exposed,
     pin_init_manually_drop, region_list,
 };
@@ -678,8 +678,7 @@ impl VmMapping {
                     base,
                     size,
                     vmar_flags,
-                    parent.aspace(),
-                    Some(NonNull::from(parent)),
+                    RegionOwner::Child(parent),
                     true,
                 )
             },

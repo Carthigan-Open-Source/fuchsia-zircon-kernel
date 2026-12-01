@@ -13,7 +13,7 @@ use super::page::VmPagePtr;
 use super::page_state::VmPageState;
 use super::physmap::{is_physmap_addr, paddr_to_physmap, physmap_to_paddr};
 use super::pmm;
-use super::vm_address_region::{VmAddressRegion, flag as vmar_flag};
+use super::vm_address_region::{RegionOwner, VmAddressRegion, flag as vmar_flag};
 use super::vm_aspace::VmAspace;
 use crate::arch_rs::vm::is_kernel_address;
 use crate::kernel::types::{PAddr, VAddr};
@@ -306,11 +306,11 @@ pub(crate) unsafe fn vm_init_preheap() {
         // reference is never released: the reference adopted below is held in `ManuallyDrop` and
         // never released.
         let init = unsafe {
-            VmAddressRegion::new_child(
-                &root_vmar,
+            VmAddressRegion::new(
                 kernel_heap_base,
                 heap_bytes,
                 vmar_flag::CAN_MAP_SPECIFIC | vmar_flag::CAN_MAP_READ | vmar_flag::CAN_MAP_WRITE,
+                RegionOwner::Child(&root_vmar),
                 b"kernel heap",
             )
         };
