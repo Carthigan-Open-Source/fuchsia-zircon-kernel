@@ -9,6 +9,8 @@
 #include <lib/unittest/unittest.h>
 #include <lib/unittest/user_memory.h>
 
+#include <kernel/thread.h>
+
 namespace testing {
 
 UserMemory::~UserMemory() {

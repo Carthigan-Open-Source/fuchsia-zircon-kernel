@@ -10,6 +10,7 @@
 #include <lib/zx/result.h>
 #include <zircon/types.h>
 
+#include <ktl/utility.h>
 #include <vm/page.h>
 
 // Helper around tracking and performing waits for the PMM to be able to succeed waitable

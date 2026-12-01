@@ -20,6 +20,7 @@
 #include <vm/arch_vm_aspace.h>
 
 class VmAddressRegion;
+class VmAspace;
 
 // Size and alignment of the aspace lock of the Rust `VmAspace` (vm_aspace.rs), which C++ uses
 // as `Lock<CriticalMutex>`. Rust asserts both values.

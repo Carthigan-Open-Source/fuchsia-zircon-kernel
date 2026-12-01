@@ -14,7 +14,6 @@
 #include <zircon/compiler.h>
 
 #include <fbl/intrusive_double_list.h>
-#include <kernel/percpu.h>
 #include <ktl/atomic.h>
 #include <ktl/optional.h>
 #include <ktl/type_traits.h>
@@ -44,10 +43,10 @@ struct vm_page {
       // during which the page is in a page queue), and nullptr (or logically nullptr) otherwise.
       // This should not be modified (except under the page queue lock) whilst a page is in a
       // VmCowPages.
-      // Field should be modified by the setters and getters to allow for future encoding changes.
+      // Field should only be accessed through the Rust `VmPage` accessors in page.rs to allow for
+      // future encoding changes.
       void* object_priv;
 
-      void set_object(void* obj) { object_priv = obj; }
       // offset 0x20
 
       // When object_or_event_priv is pointing to a VmCowPages, this is the offset in the VmCowPages
@@ -55,10 +54,9 @@ struct vm_page {
       //
       // Else this field is 0.
       //
-      // Field should be modified by the setters and getters to allow for future encoding changes.
+      // Field should only be accessed through the Rust `VmPage` accessors in page.rs to allow for
+      // future encoding changes.
       uint64_t page_offset_priv;
-
-      void set_page_offset(uint64_t page_offset) { page_offset_priv = page_offset; }
 
       // offset 0x28
 
@@ -74,11 +72,6 @@ struct vm_page {
 
       ktl::atomic_ref<uint8_t> get_page_queue_ref() {
         return ktl::atomic_ref<uint8_t>(page_queue_priv);
-      }
-
-      // TODO(https://fxbug.dev/355287217): Remove const_cast when libcxx `atomic_ref<T>` is fixed.
-      ktl::atomic_ref<uint8_t> get_page_queue_ref() const {
-        return ktl::atomic_ref<uint8_t>(*const_cast<uint8_t*>(&page_queue_priv));
       }
 
       // offset 0x2d
@@ -146,25 +139,21 @@ struct vm_page {
 
   // offset 0x2e
 
-  // logically private; use |state()| and |set_state()|
+  // logically private; use |state()|. State changes are made through the Rust `VmPage` in page.rs.
   vm_page_state state_priv = vm_page_state::FREE;
 
   // offset 0x2f
 
-  // logically private, use loaned getters below.
+  // logically private, use loaned getter below.
+  // Must match `VmPage::LOANED_STATE_IS_LOANED` in page.rs. The Rust `VmPage` also defines the
+  // loan-cancelled bit and owns all modifications of this field.
   static constexpr uint8_t kLoanedStateIsLoaned = 1;
-  static constexpr uint8_t kLoanedStateIsLoanCancelled = 2;
   // The loaned state is packed into a single byte here to reduce memory usage, but due to the
-  // allowable access patterns this means the getters and setters must perform atomic loads and
-  // stores to prevent UB.
+  // allowable access patterns this means all accessors must perform atomic loads and stores to
+  // prevent UB.
   uint8_t loaned_state_priv = {};
 
   // helper routines
-
-  // Returns whether this page is in the FREE state. When in the FREE state the page is assumed to
-  // be owned by the relevant PmmNode, and hence unless its lock is held this query must be assumed
-  // to be racy.
-  bool is_free() const { return state() == vm_page_state::FREE; }
 
   // If true, this page is "loaned" in the sense of being loaned from a contiguous VMO (via
   // decommit) to Zircon.  If the original contiguous VMO is deleted, this page will no longer be
@@ -181,16 +170,6 @@ struct vm_page {
                   .load(ktl::memory_order_relaxed) &
               kLoanedStateIsLoaned);
   }
-  // If true, the original contiguous VMO wants the page back.  Such pages won't be re-used until
-  // the page is no longer loaned, either via commit of the page back into the contiguous VMO that
-  // loaned the page, or via deletion of the contiguous VMO that loaned the page.  Such pages are
-  // not in the free_loaned_list_ in pmm, which is how re-use is prevented.
-  // Should only be called by the PmmNode under its lock.
-  bool is_loan_cancelled() const {
-    return !!(ktl::atomic_ref<uint8_t>(*const_cast<uint8_t*>(&loaned_state_priv))
-                  .load(ktl::memory_order_relaxed) &
-              kLoanedStateIsLoanCancelled);
-  }
   // return the physical address
   // future plan to store in a compressed form
   paddr_t paddr() const { return paddr_priv; }
@@ -200,21 +179,6 @@ struct vm_page {
     return ktl::atomic_ref<vm_page_state>(*const_cast<vm_page_state*>(&state_priv))
         .load(ktl::memory_order_relaxed);
   }
-
-  void set_state(vm_page_state new_state) {
-    const vm_page_state old_state = state();
-    ktl::atomic_ref<vm_page_state>(state_priv).store(new_state, ktl::memory_order_relaxed);
-
-    // See comment at percpu::vm_page_counts
-    auto& p = percpu::GetCurrent();
-    p.vm_page_counts.by_state[VmPageStateIndex(old_state)] -= 1;
-    p.vm_page_counts.by_state[VmPageStateIndex(new_state)] += 1;
-  }
-
- private:
-  static constexpr uintptr_t kObjectOrStackOwnerIsStackOwnerFlag = 0x1;
-  static constexpr uintptr_t kObjectOrStackOwnerHasWaiter = 0x2;
-  static constexpr uintptr_t kObjectOrStackOwnerFlags = 0x3;
 };
 
 // Provide a type alias using modern syntax to avoid clang-tidy warnings.
