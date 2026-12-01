@@ -8,7 +8,6 @@ use crate::dev_interrupt::{InterruptPolarity, InterruptTriggerMode};
 
 pub const NUM_ISA_IRQS: usize = 16;
 
-#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::upper_case_acronyms)]
 pub enum ApicInterruptDeliveryMode {
@@ -21,21 +20,18 @@ pub enum ApicInterruptDeliveryMode {
     ExtInt = 7,
 }
 
-#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApicInterruptDstMode {
     Physical = 0,
     Logical = 1,
 }
 
-#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct GsiRange {
     pub start: u32,
     pub end: u32,
 }
 
-#[repr(C)]
 #[derive(Debug, Clone)]
 /// Information about the system IO APICs
 pub struct IoApicDescriptor {
@@ -46,7 +42,6 @@ pub struct IoApicDescriptor {
     pub paddr: usize,
 }
 
-#[repr(C)]
 #[derive(Debug, Clone)]
 /// Information describing an ISA override.  An override can change the
 /// global IRQ number and/or change bus signaling characteristics
@@ -61,24 +56,3 @@ pub struct IoApicIsaOverride {
 
 pub const IO_APIC_IRQ_MASK: bool = true;
 pub const IO_APIC_IRQ_UNMASK: bool = false;
-
-const _: () = {
-    assert!(core::mem::size_of::<IoApicDescriptor>() == 16);
-    assert!(core::mem::align_of::<IoApicDescriptor>() == 8);
-    assert!(core::mem::offset_of!(IoApicDescriptor, apic_id) == 0);
-    assert!(core::mem::offset_of!(IoApicDescriptor, global_irq_base) == 4);
-    assert!(core::mem::offset_of!(IoApicDescriptor, paddr) == 8);
-
-    assert!(core::mem::size_of::<IoApicIsaOverride>() == 16);
-    assert!(core::mem::align_of::<IoApicIsaOverride>() == 4);
-    assert!(core::mem::offset_of!(IoApicIsaOverride, isa_irq) == 0);
-    assert!(core::mem::offset_of!(IoApicIsaOverride, remapped) == 1);
-    assert!(core::mem::offset_of!(IoApicIsaOverride, tm) == 4);
-    assert!(core::mem::offset_of!(IoApicIsaOverride, pol) == 8);
-    assert!(core::mem::offset_of!(IoApicIsaOverride, global_irq) == 12);
-
-    assert!(core::mem::size_of::<GsiRange>() == 8);
-    assert!(core::mem::align_of::<GsiRange>() == 4);
-    assert!(core::mem::offset_of!(GsiRange, start) == 0);
-    assert!(core::mem::offset_of!(GsiRange, end) == 4);
-};

@@ -23,10 +23,10 @@ use pin_init as _;
 use unittest as _;
 use zx_status::Status;
 
-// NOTE: The C entry points below define functions declared in <dev/interrupt.h>
-// (zircon/kernel/dev/interrupt/include/dev/interrupt.h); keep the two in sync. The interrupt
-// controller interface itself is the `InterruptControllerOps` trait below; every registrant is
-// Rust, so it has no C++ ABI.
+// NOTE: The `extern "C"` entry points below define the symbols declared in
+// `crate::dev_interrupt` (`zircon/kernel/dev/interrupt/interrupt.rs`); keep the two in sync. The
+// interrupt controller interface itself is the `InterruptControllerOps` trait below; every
+// registrant is Rust, so it has no C++ ABI.
 
 pub use crate::dev_interrupt::{
     INTERRUPT_VALID_KERNEL, InterruptHandler, InterruptPolarity, InterruptTriggerMode,
@@ -535,11 +535,7 @@ pub unsafe extern "C" fn get_interrupt_config(
 /// # Safety
 ///
 /// The global interrupt controller must be registered, and vector must be valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn set_interrupt_affinity(
-    vector: InterruptVector,
-    mask: u32,
-) -> Result<(), Status> {
+pub unsafe fn set_interrupt_affinity(vector: InterruptVector, mask: u32) -> Result<(), Status> {
     get_driver().set_affinity(vector, mask)
 }
 
@@ -602,21 +598,10 @@ pub unsafe fn interrupt_init_percpu() {
 ///
 /// - The global interrupt controller must be registered.
 /// - `frame` must point to a valid interrupt frame.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn platform_irq(frame: *mut Iframe) {
+pub unsafe fn platform_irq(frame: *mut Iframe) {
     // SAFETY: `frame` points to a valid interrupt frame supplied by the caller.
     let frame = unsafe { &mut *frame };
     get_driver().handle_irq(frame);
-}
-
-/// Shuts down all interrupts.
-///
-/// # Safety
-///
-/// The global interrupt controller must be registered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn shutdown_interrupts() {
-    get_driver().shutdown();
 }
 
 /// Shuts down interrupts for the current CPU.
@@ -634,8 +619,7 @@ pub unsafe extern "C" fn shutdown_interrupts_curr_cpu() {
 /// # Safety
 ///
 /// The global interrupt controller must be registered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn suspend_interrupts_curr_cpu() -> Result<(), Status> {
+pub unsafe fn suspend_interrupts_curr_cpu() -> Result<(), Status> {
     get_driver().suspend_cpu()
 }
 
@@ -644,8 +628,7 @@ pub unsafe extern "C" fn suspend_interrupts_curr_cpu() -> Result<(), Status> {
 /// # Safety
 ///
 /// The global interrupt controller must be registered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn resume_interrupts_curr_cpu() -> Result<(), Status> {
+pub unsafe fn resume_interrupts_curr_cpu() -> Result<(), Status> {
     get_driver().resume_cpu()
 }
 

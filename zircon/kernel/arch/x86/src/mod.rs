@@ -31,7 +31,6 @@ pub mod hypervisor;
 mod idle_states;
 mod idle_states_ffi;
 mod idt;
-mod idt_ffi;
 mod intel;
 pub mod interrupts;
 pub mod ioapic;

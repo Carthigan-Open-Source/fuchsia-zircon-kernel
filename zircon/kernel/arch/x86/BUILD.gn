@@ -209,9 +209,6 @@ source_set("x86") {
 library_headers("headers") {
   headers = []
   public_deps = [
-    # <arch/x86/apic.h> has #include <dev/interrupt.h>.
-    "//zircon/kernel/dev/interrupt:headers",
-
     # <arch/aspace.h> has #include <lib/page/size.h>
     "//zircon/kernel/lib/page:headers",
 
@@ -464,7 +461,6 @@ kernel_rust_mod("arch-x86-rs") {
     "src/idle_states.rs",
     "src/idle_states_ffi.rs",
     "src/idt.rs",
-    "src/idt_ffi.rs",
     "src/intel.rs",
     "src/interrupts.rs",
     "src/ioapic.rs",

@@ -20,24 +20,31 @@ use crate::vm::vm_aspace::VmAspace;
 /// The size of the `clac` instruction.
 const CLAC_SIZE: usize = 3;
 
+unsafe extern "C" {
+    /// Assembly table of 256 ISR stub entry-point addresses defined in `exceptions.S`
+    /// (`.balign 8`, 256 `.quad` entries in `.data.rel.ro.isr_table`).
+    #[link_name = "_isr_table"]
+    static ISR_TABLE: [usize; 256];
+}
+
 /// Single 16-byte Interrupt Descriptor Table (IDT) gate descriptor on x86_64.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct IdtEntry {
-    pub w0: u32,
-    pub w1: u32,
-    pub w2: u32,
-    pub w3: u32,
+struct IdtEntry {
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    w3: u32,
 }
 
 zr::static_assert!(core::mem::size_of::<IdtEntry>() == 16);
 zr::static_assert!(core::mem::align_of::<IdtEntry>() == 4);
 
-/// 256-entry Interrupt Descriptor Table (IDT) (`struct idt`).
+/// 256-entry Interrupt Descriptor Table (IDT).
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Idt {
-    pub entries: [IdtEntry; 256],
+    entries: [IdtEntry; 256],
 }
 
 impl Idt {
@@ -52,27 +59,27 @@ zr::static_assert!(core::mem::align_of::<Idt>() == 16);
 /// Packed IDTR descriptor structure for the `lidt` instruction.
 #[repr(C, packed)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Idtr {
-    pub limit: u16,
-    pub address: usize,
+struct Idtr {
+    limit: u16,
+    address: usize,
 }
 
 zr::static_assert!(core::mem::size_of::<Idtr>() == 10);
 zr::static_assert!(core::mem::align_of::<Idtr>() == 1);
 
-/// Gate descriptor type for 64-bit IDT entries (`enum idt_entry_type`).
+/// Gate descriptor type for 64-bit IDT entries.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum IdtEntryType {
+enum IdtEntryType {
     InterruptGate64 = 0xe,
     #[expect(dead_code)]
     TrapGate64 = 0xf,
 }
 
-/// Descriptor Privilege Level (DPL) for IDT entries (`enum idt_dpl`).
+/// Descriptor Privilege Level (DPL) for IDT entries.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum IdtDpl {
+enum IdtDpl {
     Dpl0 = 0,
     #[expect(dead_code)]
     Dpl1 = 1,
@@ -80,16 +87,17 @@ pub(super) enum IdtDpl {
     Dpl2 = 2,
     Dpl3 = 3,
 }
+
 /// Page-aligned wrapper around an [`Idt`] stored in a global `static` and mutated only during
 /// single-threaded early boot on CPU 0 before secondary CPUs are brought online.
 #[repr(C, align(4096))]
-pub struct SharedIdt(UnsafeCell<Idt>);
+pub(super) struct SharedIdt(UnsafeCell<Idt>);
 
 zr::static_assert!(core::mem::size_of::<SharedIdt>() == page::SIZE);
 zr::static_assert!(core::mem::align_of::<SharedIdt>() == page::SIZE);
 
 // SAFETY: `_idt_startup` and `_idt` are only mutated during single-threaded early boot on CPU 0
-// before secondary CPUs are brought online (`idt_setup`, `idt_set_ist_index`), after which `_idt`
+// before secondary CPUs are brought online (`Idt::setup`, `Idt::set_ist_index`), after which `_idt`
 // is remapped read-only (`idt_setup_readonly`) and only read by hardware. Callers of
 // `SharedIdt::get` must never form `&mut Idt` concurrently with hardware or other CPUs reading it.
 unsafe impl Sync for SharedIdt {}
@@ -105,14 +113,15 @@ impl SharedIdt {
 }
 
 /// Early boot shared IDT structure (`_idt_startup`), referenced from `asm.S`.
-// SAFETY: `_idt_startup` is the unique global definition referenced from `asm.S`, and `SharedIdt`
-// (`#[repr(C, align(4096))]` wrapping `UnsafeCell<Idt>`) is layout-compatible with `struct idt`.
+// SAFETY: `_idt_startup` is the unique global definition referenced by `load_startup_idt` in
+// `asm.S`, and `SharedIdt` (`#[repr(C, align(4096))]` wrapping `UnsafeCell<Idt>`) matches the
+// 256-entry (4096-byte) IDT layout expected by `lidt`.
 #[unsafe(no_mangle)]
-pub static _idt_startup: SharedIdt = SharedIdt::new();
+pub(super) static _idt_startup: SharedIdt = SharedIdt::new();
 
 /// IDT after early boot.
 #[allow(non_upper_case_globals)]
-pub static _idt: SharedIdt = SharedIdt::new();
+pub(super) static _idt: SharedIdt = SharedIdt::new();
 
 /// Read-only remapping of the IDT.
 static IDT_RO: AtomicPtr<Idt> = AtomicPtr::new(core::ptr::null_mut());
@@ -154,7 +163,7 @@ impl Idt {
     /// Changes an IDT entry.
     ///
     /// Caution: Interrupts should probably be disabled when this is called.
-    pub(super) fn set_vector(
+    fn set_vector(
         &mut self,
         vec: u8,
         code_segment_sel: u16,
@@ -192,10 +201,13 @@ impl Idt {
 
         let sel = CODE_64_SELECTOR;
         let typ = IdtEntryType::InterruptGate64;
-        for i in 0..self.entries.len() {
-            // SAFETY: `_isr_table` is an assembly table of 256 ISR stub entry point addresses
-            // defined in `exceptions.S`.
-            let offset = unsafe { super::idt_ffi::ISR_TABLE[i] } + clac_shift;
+        // SAFETY: `_isr_table` is defined in `exceptions.S` with `.balign 8` (matching
+        // `align_of::<usize>()`), 256 `.quad` entries (matching `size_of::<[usize; 256]>()`, and
+        // every bit pattern is valid for `usize`), in `.data.rel.ro.isr_table` (`PT_GNU_RELRO`,
+        // relocated and mapped read-only by `physboot` before kernel entry, so it is initialized
+        // and immutable for `'static`).
+        for (i, &stub) in unsafe { ISR_TABLE.iter() }.enumerate() {
+            let offset = stub + clac_shift;
             let dpl = match X86InterruptVector(i as u8) {
                 X86_INT_BREAKPOINT => IdtDpl::Dpl3,
                 _ => IdtDpl::Dpl0,
@@ -218,7 +230,7 @@ pub(super) unsafe fn idt_load(idt: *const Idt) {
     // calling LIDT in hypervisor to restore the proper IDT limit after every
     // VM exit in hypervisor we decided to use 0xffff all the time. There is
     // no harm in doing that because IDT limit is only relevant if it's smaller
-    // than sizeof(struct idt) - 1 and doesn't affect anything otherwise.
+    // than `core::mem::size_of::<Idt>() - 1` and doesn't affect anything otherwise.
     let idtr = Idtr { limit: 0xffff, address: idt.expose_provenance() };
     // SAFETY: Caller guarantees CPL 0, and `idtr` is a valid stack-allocated `Idtr` pointing to
     // the caller-supplied `idt`.

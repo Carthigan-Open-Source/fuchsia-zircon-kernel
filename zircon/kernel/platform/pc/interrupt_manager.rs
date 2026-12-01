@@ -10,6 +10,7 @@ use crate::arch_rs::x86::apic::{
 use crate::arch_rs::x86::interrupts::{
     X86_INT_PLATFORM_BASE, X86_INT_PLATFORM_MAX, X86InterruptVector,
 };
+use crate::arch_rs::x86::lapic::apic_bsp_id;
 use crate::dev_interrupt::{
     InterruptHandler, InterruptPolarity, InterruptTriggerMode, MAX_MSI_IRQS, MsiBlock,
 };
@@ -163,11 +164,6 @@ pub struct InterruptManager<I: IoApic> {
     _phantom: core::marker::PhantomData<I>,
 }
 
-// TODO: move this
-unsafe extern "C" {
-    fn apic_bsp_id() -> u8;
-}
-
 impl<I: IoApic> InterruptManager<I> {
     /// Returns a pin-initializer for the InterruptManager.
     pub fn new() -> impl PinInit<Self, core::convert::Infallible> {
@@ -222,9 +218,7 @@ impl<I: IoApic> InterruptManager<I> {
         if (X86_INT_PLATFORM_BASE.0..=X86_INT_PLATFORM_MAX.0).contains(&x86_vector) {
             return Err(Status::ALREADY_BOUND);
         }
-        // SAFETY: `platform_apic_bsp_id` is safe to call at any point after APIC initialization
-        // to obtain the bootstrap processor's APIC ID.
-        let bsp_id = unsafe { apic_bsp_id() };
+        let bsp_id = apic_bsp_id();
         I::configure_irq(
             global_irq,
             tm,
@@ -363,9 +357,7 @@ impl<I: IoApic> InterruptManager<I> {
         // processor, or just processor 0, or something), or the decision of
         // which CPUs to bind to should be left to the caller.
         let mut tgt_addr = 0xFEE00000; // base addr
-        // SAFETY: `platform_apic_bsp_id` is safe to call at any point after APIC initialization
-        // to obtain the bootstrap processor's APIC ID.
-        let bsp_id = unsafe { apic_bsp_id() }; // Dest ID == the BSP APIC ID
+        let bsp_id = apic_bsp_id(); // Dest ID == the BSP APIC ID
         tgt_addr |= (bsp_id as u64) << 12;
         // Dest Mode == Physical (bit 2 = 0), Redirection Hint == 0 (bit 3 = 0).
 
@@ -760,8 +752,7 @@ mod pc_interrupt_tests {
         let _ = im.init();
 
         let mut block = unwrap_ok!(im.msi_alloc_block(1, false, true));
-        // SAFETY: `apic_bsp_id` is safe to call after APIC initialization.
-        let bsp_id = unsafe { super::apic_bsp_id() };
+        let bsp_id = super::apic_bsp_id();
         expect_eq!(block.tgt_addr, 0xFEE00000u64 | ((bsp_id as u64) << 12));
         expect_eq!(block.tgt_addr & 0x0c, 0u64);
         im.msi_free_block(&mut block);

@@ -15,6 +15,7 @@ use crate::arch_rs::x86::ioapic::{
     apic_io_fetch_irq_config_safe, apic_io_fetch_irq_vector, apic_io_get_gsi_range,
     apic_io_init_safe, apic_io_is_valid_irq, apic_io_isa_to_global, apic_io_mask_irq,
 };
+use crate::arch_rs::x86::lapic::{apic_bsp_id, apic_local_init, apic_vm_init};
 use crate::dev_interrupt::{InterruptHandler, InterruptPolarity, InterruptTriggerMode, MsiBlock};
 use crate::object::ResourceDispatcher;
 use core::pin::Pin;
@@ -62,13 +63,6 @@ static INTERRUPT_MANAGER: LazyInit<InterruptManager<RealIoApic>> = LazyInit::uni
 
 // Values from ioapic to cache for calls to interrupt_get_base_vector / interrupt_get_max_vector
 static GSI_RANGE: LazyInit<GsiRange> = LazyInit::uninit();
-
-unsafe extern "C" {
-    fn apic_vm_init();
-    fn apic_local_init();
-    fn cpp_arch_ints_disabled() -> bool;
-    fn apic_bsp_id() -> u8;
-}
 
 // Convert an ACPI entry into the format required by the platform's APIC code.
 fn parse_isa_override(
@@ -135,12 +129,8 @@ fn platform_init_apic(_level: init::LkInitLevel) {
         panic!("Could not get interrupt source overrides: {:?}", status);
     }
 
-    // SAFETY: These functions initialize the virtual memory mappings and local APIC registers
-    // on the bootstrap processor. This must be done before configuring any interrupt routing.
-    unsafe {
-        apic_vm_init();
-        apic_local_init();
-    }
+    apic_vm_init();
+    apic_local_init();
 
     // Call ioapic init
     apic_io_init_safe(&descriptors, &overrides);
@@ -151,14 +141,10 @@ fn platform_init_apic(_level: init::LkInitLevel) {
         GSI_RANGE.init(range);
     }
 
-    // SAFETY: `cpp_arch_ints_disabled` returns if interrupts are disabled for the current cpu,
-    // which is safe to call at any time.
-    assert!(unsafe { cpp_arch_ints_disabled() });
+    assert!(crate::arch_rs::ints_disabled());
 
     // Initialize the delivery modes/targets for the ISA interrupts
-    // SAFETY: `apic_bsp_id` is safe to call to retrieve the bootstrap processor APIC ID
-    // once the APIC vm is initialized.
-    let bsp_apic_id = unsafe { apic_bsp_id() };
+    let bsp_apic_id = apic_bsp_id();
     for irq in 0..8 {
         if irq != 2 {
             // Explicitly skip mapping the PIC2 interrupt, since it is actually
@@ -332,24 +318,6 @@ pub extern "C" fn remap_interrupt(vector: u32) -> u32 {
         return vector;
     }
     apic_io_isa_to_global(vector as u8)
-}
-
-/// Disables legacy interrupts globally.
-#[unsafe(no_mangle)]
-pub extern "C" fn shutdown_interrupts() {
-    pic_disable();
-}
-
-/// Suspends interrupts on the current CPU. Returns Status::NOT_SUPPORTED on PC.
-#[unsafe(no_mangle)]
-pub extern "C" fn suspend_interrupts_curr_cpu() -> zx_status_t {
-    Status::NOT_SUPPORTED.into_raw()
-}
-
-/// Resumes interrupts on the current CPU. Returns Status::NOT_SUPPORTED on PC.
-#[unsafe(no_mangle)]
-pub extern "C" fn resume_interrupts_curr_cpu() -> zx_status_t {
-    Status::NOT_SUPPORTED.into_raw()
 }
 
 /// Returns true if MSI is supported.

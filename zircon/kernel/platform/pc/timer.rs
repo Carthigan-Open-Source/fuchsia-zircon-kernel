@@ -380,8 +380,7 @@ extern "C" fn pit_timer_tick(_cookie: *mut c_void) {
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn platform_handle_apic_timer_tick() {
+pub unsafe fn platform_handle_apic_timer_tick() {
     // SAFETY: Caller guarantees we are in the APIC timer interrupt handler with interrupts
     // disabled.
     unsafe {

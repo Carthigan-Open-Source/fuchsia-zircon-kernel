@@ -90,8 +90,6 @@ source_set("object") {
 library_headers("headers") {
   headers = []
   public_deps = [
-    "//zircon/kernel/dev/interrupt:headers",
-
     # <object/dispatcher.h> has #include <ktl/unique_ptr.h>.
     "//zircon/kernel/lib/ktl:headers",
 

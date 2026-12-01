@@ -5,9 +5,16 @@
 // https://opensource.org/licenses/MIT
 
 #include <arch/asm_macros.h>
-#include <dev/psci.h>
 #include <lib/arch/arm64/feature-asm.h>
 #include <lib/arch/asm.h>
+
+// PSCI 64-bit function IDs; must match the values in psci.rs.
+// LINT.IfChange(psci_cpu_suspend)
+#define PSCI64_CPU_SUSPEND 0xC4000001
+// LINT.ThenChange(//zircon/kernel/dev/psci/psci.rs:psci_cpu_suspend)
+// LINT.IfChange(psci_system_suspend)
+#define PSCI64_SYSTEM_SUSPEND 0xC400000E
+// LINT.ThenChange(//zircon/kernel/dev/psci/psci.rs:psci_system_suspend)
 
 // TODO(https://fxbug.dev/417553411): See about saving/restoring other
 // architectural state including, sctlr2_el1 and tcr2_el1.

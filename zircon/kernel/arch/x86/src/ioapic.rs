@@ -28,7 +28,6 @@ use kalloc::Box;
 use ksync::{KMutex, guarded, lock};
 use lazy_init::LazyInit;
 use zx_status::Status;
-use zx_types::zx_status_t;
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -37,13 +36,10 @@ const IO_APIC_REG_VER: u8 = 0x01;
 
 // The minimum address space required past the base address
 const IO_APIC_WINDOW_SIZE: usize = 0x44;
-// The minimum version that supported the EOIR
-const IO_APIC_EOIR_MIN_VERSION: u8 = 0x20;
 
 // Reg select offsets in MMIO bank
 const IO_APIC_REGSEL: regio::Offset<u32, regio::RwSafe> = regio::Offset::new(0x00);
 const IO_APIC_WIN: regio::Offset<u32, regio::RwSafe> = regio::Offset::new(0x10);
-const IO_APIC_EOIR: regio::Offset<u32, regio::RwSafe> = regio::Offset::new(0x40);
 
 // Technically this can be larger, but the spec as of the 100-Series doesn't
 // guarantee where the additional redirections will be.
@@ -61,14 +57,7 @@ pub struct IoApic {
     pub version: u8,
     /// The index of the last redirection entry
     pub max_redirection_entry: u8,
-    /// Pre-allocated space for suspend/resume bookkeeping
-    pub saved_rtes: core::cell::UnsafeCell<[u64; IO_APIC_NUM_REDIRECTIONS]>,
 }
-
-// SAFETY: `IoApic` is safe to send and share across threads. The interior mutability of `saved_rtes`
-// is only accessed during suspend/resume when interrupts are disabled and there is no concurrent access.
-unsafe impl Send for IoApic {}
-unsafe impl Sync for IoApic {}
 
 unsafe fn bank_for_ioapic(vaddr: usize) -> regio::MmioBank<u32, regio::RwSafe> {
     // SAFETY: The virtual address `vaddr` points to a valid mapped MMIO window allocated
@@ -104,10 +93,6 @@ unsafe impl Send for IoApicState {}
 unsafe impl Sync for IoApicState {}
 
 static IO_APIC_STATE: LazyInit<IoApicState> = LazyInit::uninit();
-
-unsafe extern "C" {
-    fn cpp_arch_ints_disabled() -> bool;
-}
 
 fn io_apic_reg_rte(idx: u8) -> u8 {
     0x10 + 2 * idx
@@ -304,31 +289,17 @@ pub fn apic_io_init_safe(io_apic_descs: &[IoApicDescriptor], overrides: &[IoApic
             max_redirection_entry = (IO_APIC_NUM_REDIRECTIONS - 1) as u8;
         }
 
-        let slot = box_uninit[i].as_mut_ptr();
-        // Fails to compile if a field is added to `IoApic` without a write below.
-        let _ = |io_apic: &IoApic| {
-            let IoApic { desc: _, vaddr: _, version: _, max_redirection_entry: _, saved_rtes: _ } =
-                io_apic;
-        };
-        // SAFETY: `slot` is aligned and valid for writes, and all-zero bytes are a valid
-        // `UnsafeCell<[u64; IO_APIC_NUM_REDIRECTIONS]>`.
-        unsafe {
-            (&raw mut (*slot).desc).write(desc.clone());
-            (&raw mut (*slot).vaddr).write(final_vaddr);
-            (&raw mut (*slot).version).write(version);
-            (&raw mut (*slot).max_redirection_entry).write(max_redirection_entry);
-            (&raw mut (*slot).saved_rtes).write_bytes(0, 1);
-        }
+        let io_apic = box_uninit[i].write(IoApic {
+            desc: desc.clone(),
+            vaddr: final_vaddr,
+            version,
+            max_redirection_entry,
+        });
 
         // Cleanout the redirection entries.
         for j in 0..=max_redirection_entry {
             let global_irq = (j as u32) + desc.global_irq_base;
-            write_redirection_entry(
-                &bank,
-                unsafe { box_uninit[i].assume_init_ref() },
-                global_irq,
-                IO_APIC_RTE_MASKED,
-            );
+            write_redirection_entry(&bank, io_apic, global_irq, IO_APIC_RTE_MASKED);
         }
     }
 
@@ -364,29 +335,11 @@ pub fn apic_io_init_safe(io_apic_descs: &[IoApicDescriptor], overrides: &[IoApic
     };
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn apic_io_init(
-    io_apic_descs: *const IoApicDescriptor,
-    num_io_apic_descs: usize,
-    overrides: *const IoApicIsaOverride,
-    num_overrides: usize,
-) {
-    // SAFETY: The caller guarantees `io_apic_descs` points to `num_io_apic_descs` initialized
-    // descriptors whenever `num_io_apic_descs > 0`.
-    let io_apic_descs = unsafe { zr::slice_from_raw_parts(io_apic_descs, num_io_apic_descs) };
-    // SAFETY: The caller guarantees `overrides` points to `num_overrides` initialized entries
-    // whenever `num_overrides > 0`.
-    let overrides = unsafe { zr::slice_from_raw_parts(overrides, num_overrides) };
-    apic_io_init_safe(io_apic_descs, overrides);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_io_is_valid_irq(global_irq: u32) -> bool {
+pub fn apic_io_is_valid_irq(global_irq: u32) -> bool {
     resolve_global_irq_no_panic(global_irq).is_some()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_io_mask_irq(global_irq: u32, mask: bool) {
+pub fn apic_io_mask_irq(global_irq: u32, mask: bool) {
     let io_apic = resolve_global_irq(global_irq);
     lock!(let _guard = IO_APIC_STATE.lock_lock());
     let bank = io_apic.bank();
@@ -404,8 +357,8 @@ pub extern "C" fn apic_io_mask_irq(global_irq: u32, mask: bool) {
     write_redirection_entry(&bank, io_apic, global_irq, reg);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_io_configure_irq(
+#[allow(clippy::too_many_arguments)]
+pub fn apic_io_configure_irq(
     global_irq: u32,
     trig_mode: InterruptTriggerMode,
     polarity: InterruptPolarity,
@@ -456,34 +409,7 @@ pub fn apic_io_fetch_irq_config_safe(
     Ok((io_apic_rte_get_trigger_mode(reg), io_apic_rte_get_polarity(reg)))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_io_fetch_irq_config(
-    global_irq: u32,
-    trig_mode: *mut InterruptTriggerMode,
-    polarity: *mut InterruptPolarity,
-) -> zx_status_t {
-    match apic_io_fetch_irq_config_safe(global_irq) {
-        Ok((trig, pol)) => {
-            if !trig_mode.is_null() {
-                // SAFETY: `trig_mode` is verified to be non-null and points to valid memory.
-                unsafe {
-                    *trig_mode = trig;
-                }
-            }
-            if !polarity.is_null() {
-                // SAFETY: `polarity` is verified to be non-null and points to valid memory.
-                unsafe {
-                    *polarity = pol;
-                }
-            }
-            zx_status::sys::ZX_OK
-        }
-        Err(e) => e.into_raw(),
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_io_configure_irq_vector(global_irq: u32, vector: u8) {
+pub fn apic_io_configure_irq_vector(global_irq: u32, vector: u8) {
     let io_apic = resolve_global_irq(global_irq);
 
     lock!(let _guard = IO_APIC_STATE.lock_lock());
@@ -502,8 +428,7 @@ pub extern "C" fn apic_io_configure_irq_vector(global_irq: u32, vector: u8) {
     write_redirection_entry(&bank, io_apic, global_irq, reg);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_io_fetch_irq_vector(global_irq: u32) -> u8 {
+pub fn apic_io_fetch_irq_vector(global_irq: u32) -> u8 {
     let io_apic = resolve_global_irq(global_irq);
 
     lock!(let _guard = IO_APIC_STATE.lock_lock());
@@ -512,22 +437,10 @@ pub extern "C" fn apic_io_fetch_irq_vector(global_irq: u32) -> u8 {
     io_apic_rte_get_vector(reg)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_io_mask_isa_irq(isa_irq: u8, mask: bool) {
-    assert!(isa_irq < NUM_ISA_IRQS as u8);
-
-    let mut global_irq = isa_irq as u32;
-    if IO_APIC_STATE.isa_overrides[isa_irq as usize].remapped {
-        global_irq = IO_APIC_STATE.isa_overrides[isa_irq as usize].global_irq;
-    }
-    apic_io_mask_irq(global_irq, mask);
-}
-
 /// For ISA configuration, we don't need to specify the trigger mode
 /// and polarity since we initialize these to match the ISA bus or
 /// any overrides we've been told about.
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_io_configure_isa_irq(
+pub fn apic_io_configure_isa_irq(
     isa_irq: u8,
     del_mode: ApicInterruptDeliveryMode,
     mask: bool,
@@ -549,33 +462,8 @@ pub extern "C" fn apic_io_configure_isa_irq(
     apic_io_configure_irq(global_irq, trig_mode, polarity, del_mode, mask, dst_mode, dst, vector);
 }
 
-// To correctly use this function, we need to do some work first.
-// 1) We need to check for EOI-broadcast suppression support in the local APIC
-//    version register.
-// 2) We need to check that the IOAPIC is new enough to support the EOI
-// 3) We need to enable suppression in the spurious interrupt register.
-// 4) Call this function after calling apic_issue_eoi() (or maybe modify
-//    apic_issue_eoi() to call this automatically).
-//
-// In the mean time, IO APIC EOIs are automatically issued via broadcast to
-// all IO APICs whenever the local APIC receives an EOI for a level-triggered
-// interrupt.
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_io_issue_eoi(global_irq: u32, vec: u8) {
-    let io_apic = resolve_global_irq(global_irq);
-
-    assert!(io_apic.version >= IO_APIC_EOIR_MIN_VERSION);
-    let bank = io_apic.bank();
-    lock!(let _guard = IO_APIC_STATE.lock_lock());
-    // SAFETY: Writing to the write-only IO_APIC_EOIR register is safe for a mapped window.
-    unsafe {
-        bank.at(IO_APIC_EOIR).write(vec as u32);
-    }
-}
-
 // Convert a legacy ISA IRQ number into a global IRQ number.
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_io_isa_to_global(isa_irq: u8) -> u32 {
+pub fn apic_io_isa_to_global(isa_irq: u8) -> u32 {
     // It is a programming bug for this to be invoked with an invalid value.
     assert!(isa_irq < NUM_ISA_IRQS as u8);
 
@@ -588,8 +476,7 @@ pub extern "C" fn apic_io_isa_to_global(isa_irq: u8) -> u32 {
 
 /// Returns the [min, max) range representing the (assumed) contiguous range of
 /// global system interrupts provided to us by ACPI.
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_io_get_gsi_range() -> GsiRange {
+pub fn apic_io_get_gsi_range() -> GsiRange {
     assert!(!IO_APIC_STATE.io_apics.is_empty());
 
     let mut range = GsiRange { start: u32::MAX, end: 0 };
@@ -607,51 +494,6 @@ pub extern "C" fn apic_io_get_gsi_range() -> GsiRange {
     }
 
     range
-}
-
-// These functions must be invoked with interrupts disabled.  They save/restore the
-// current redirection table entries to/from memory.  They are intended for use
-// with suspend-to-RAM.
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_io_save() {
-    // SAFETY: FFI call to check if interrupts are disabled is safe.
-    unsafe {
-        assert!(cpp_arch_ints_disabled());
-    }
-
-    lock!(IO_APIC_STATE.lock_lock());
-    for apic in IO_APIC_STATE.io_apics.iter() {
-        let bank = apic.bank();
-        for j in 0..=apic.max_redirection_entry {
-            let global_irq = apic.desc.global_irq_base + j as u32;
-            let reg = read_redirection_entry(&bank, apic, global_irq);
-            // SAFETY: This runs with interrupts disabled on the boot CPU during suspend/resume,
-            // so there is no concurrent access to `saved_rtes`.
-            unsafe {
-                (*apic.saved_rtes.get())[j as usize] = reg;
-            }
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_io_restore() {
-    // SAFETY: FFI call to check if interrupts are disabled is safe.
-    unsafe {
-        assert!(cpp_arch_ints_disabled());
-    }
-
-    lock!(IO_APIC_STATE.lock_lock());
-    for apic in IO_APIC_STATE.io_apics.iter() {
-        let bank = apic.bank();
-        for j in 0..=apic.max_redirection_entry {
-            let global_irq = apic.desc.global_irq_base + j as u32;
-            // SAFETY: This runs with interrupts disabled on the boot CPU during suspend/resume,
-            // so there is no concurrent access to `saved_rtes`.
-            let reg = unsafe { (*apic.saved_rtes.get())[j as usize] };
-            write_redirection_entry(&bank, apic, global_irq, reg);
-        }
-    }
 }
 
 fn apic_io_debug_nolock() {
@@ -701,8 +543,7 @@ fn apic_io_debug_nolock() {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_io_debug() {
+pub(super) fn apic_io_debug() {
     lock!(IO_APIC_STATE.lock_lock());
     apic_io_debug_nolock();
 }

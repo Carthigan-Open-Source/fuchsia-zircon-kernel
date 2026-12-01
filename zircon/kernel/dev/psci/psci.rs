@@ -28,45 +28,56 @@ use zx_status::Status;
 
 const LOCAL_TRACE: u32 = 0;
 
-// Known PSCI calls as of PSCI 1.2, Document DEN0022E, and SMCCC version discovery, generated from
-// <dev/psci.h>.
-use psci_bindings::{
-    PSCI64_AFFINITY_INFO, PSCI64_CPU_DEFAULT_SUSPEND, PSCI64_CPU_FREEZE, PSCI64_CPU_SUSPEND,
-    PSCI64_MEM_PROTECT, PSCI64_MEM_PROTECT_RANGE, PSCI64_MIGRATE, PSCI64_MIGRATE_INFO_TYPE,
-    PSCI64_MIGRATE_INFO_UP_CPU, PSCI64_NODE_HW_STATE, PSCI64_PSCI_FEATURES,
-    PSCI64_PSCI_SET_SUSPEND_MODE, PSCI64_PSCI_STAT_COUNT, PSCI64_PSCI_STAT_RESIDENCY,
-    PSCI64_SMCCC_VERSION, PSCI64_SYSTEM_RESET2, PSCI64_SYSTEM_SUSPEND,
-};
-pub use psci_bindings::{
-    PSCI64_CPU_OFF, PSCI64_CPU_ON, PSCI64_PSCI_VERSION, PSCI64_SYSTEM_OFF, PSCI64_SYSTEM_RESET,
-};
+// Known PSCI calls as of PSCI 1.2, Document DEN0022E, and SMCCC version discovery.
+pub const PSCI64_PSCI_VERSION: u32 = 0x8400_0000;
+// LINT.IfChange(psci_cpu_suspend)
+const PSCI64_CPU_SUSPEND: u32 = 0xC400_0001;
+// LINT.ThenChange(//zircon/kernel/dev/psci/psci-suspend.S:psci_cpu_suspend)
+pub const PSCI64_CPU_OFF: u32 = 0x8400_0002;
+pub const PSCI64_CPU_ON: u32 = 0xC400_0003;
+const PSCI64_AFFINITY_INFO: u32 = 0xC400_0004;
+const PSCI64_MIGRATE: u32 = 0xC400_0005;
+const PSCI64_MIGRATE_INFO_TYPE: u32 = 0x8400_0006;
+const PSCI64_MIGRATE_INFO_UP_CPU: u32 = 0xC400_0007;
+pub const PSCI64_SYSTEM_OFF: u32 = 0x8400_0008;
+pub const PSCI64_SYSTEM_RESET: u32 = 0x8400_0009;
+const PSCI64_PSCI_FEATURES: u32 = 0x8400_000A;
+const PSCI64_CPU_FREEZE: u32 = 0x8400_000B;
+const PSCI64_CPU_DEFAULT_SUSPEND: u32 = 0xC400_000C;
+const PSCI64_NODE_HW_STATE: u32 = 0xC400_000D;
+// LINT.IfChange(psci_system_suspend)
+const PSCI64_SYSTEM_SUSPEND: u32 = 0xC400_000E;
+// LINT.ThenChange(//zircon/kernel/dev/psci/psci-suspend.S:psci_system_suspend)
+const PSCI64_PSCI_SET_SUSPEND_MODE: u32 = 0x8400_000F;
+const PSCI64_PSCI_STAT_RESIDENCY: u32 = 0xC400_0010;
+const PSCI64_PSCI_STAT_COUNT: u32 = 0xC400_0011;
+const PSCI64_SYSTEM_RESET2: u32 = 0xC400_0012;
+const PSCI64_MEM_PROTECT: u32 = 0x8400_0013;
+const PSCI64_MEM_PROTECT_RANGE: u32 = 0xC400_0014;
+const PSCI64_SMCCC_VERSION: u32 = 0x8000_0000;
 
 // See section 5.2.2 of "Arm Power State Coordination Interface", DEN0022F.b.
-//
-// The PSCI return values from <dev/psci.h>, widened to the `i64` that PSCI calls return. bindgen
-// types these macros as `u32` (`PSCI_SUCCESS`) or `i32` (the negative errors), and `match`
-// patterns cannot convert, so these consts widen them losslessly with `as`.
 
 /// PSCI call succeeded.
-pub const PSCI_SUCCESS: i64 = psci_bindings::PSCI_SUCCESS as i64;
+pub const PSCI_SUCCESS: i64 = 0;
 /// Operation is not implemented or not supported.
-pub const PSCI_NOT_SUPPORTED: i64 = psci_bindings::PSCI_NOT_SUPPORTED as i64;
+pub const PSCI_NOT_SUPPORTED: i64 = -1;
 /// One or more arguments to the PSCI call are invalid.
-const PSCI_INVALID_PARAMETERS: i64 = psci_bindings::PSCI_INVALID_PARAMETERS as i64;
+const PSCI_INVALID_PARAMETERS: i64 = -2;
 /// Operation is not permitted in the current system state.
-const PSCI_DENIED: i64 = psci_bindings::PSCI_DENIED as i64;
+const PSCI_DENIED: i64 = -3;
 /// Target CPU or power domain is already powered on.
-const PSCI_ALREADY_ON: i64 = psci_bindings::PSCI_ALREADY_ON as i64;
+const PSCI_ALREADY_ON: i64 = -4;
 /// A `CPU_ON` request for the target CPU is already in progress.
-const PSCI_ON_PENDING: i64 = psci_bindings::PSCI_ON_PENDING as i64;
+const PSCI_ON_PENDING: i64 = -5;
 /// Internal error in the PSCI implementation.
-const PSCI_INTERNAL_FAILURE: i64 = psci_bindings::PSCI_INTERNAL_FAILURE as i64;
+const PSCI_INTERNAL_FAILURE: i64 = -6;
 /// Target core is not present (e.g., for `MIGRATE`).
-const PSCI_NOT_PRESENT: i64 = psci_bindings::PSCI_NOT_PRESENT as i64;
+const PSCI_NOT_PRESENT: i64 = -7;
 /// Target core is disabled and cannot be powered on.
-const PSCI_DISABLED: i64 = psci_bindings::PSCI_DISABLED as i64;
+const PSCI_DISABLED: i64 = -8;
 /// Entry point address is invalid.
-const PSCI_INVALID_ADDRESS: i64 = psci_bindings::PSCI_INVALID_ADDRESS as i64;
+const PSCI_INVALID_ADDRESS: i64 = -9;
 
 zr::static_assert!(core::mem::size_of::<DcfgArmPsciDriver>() == 104);
 zr::static_assert!(core::mem::align_of::<DcfgArmPsciDriver>() == 8);

@@ -135,10 +135,6 @@ pub const LVT_TIMER_MODE_TSC_DEADLINE: u32 = 2 << 17;
 pub const LVT_TIMER_MODE_RESERVED: u32 = 3 << 17;
 pub const LVT_MASKED: u32 = 1 << 16;
 
-unsafe extern "C" {
-    fn platform_handle_apic_timer_tick();
-}
-
 fn lapic_reg_read(offset: usize) -> u32 {
     // SAFETY: X2APIC_ENABLED is initialized during local APIC init on BSP.
     if unsafe { X2APIC_ENABLED } {
@@ -170,23 +166,13 @@ fn lapic_reg_write(offset: usize, val: u32) {
     }
 }
 
-fn lapic_reg_or(offset: usize, bits: u32) {
-    lapic_reg_write(offset, lapic_reg_read(offset) | bits);
-}
-
-fn lapic_reg_and(offset: usize, bits: u32) {
-    lapic_reg_write(offset, lapic_reg_read(offset) & bits);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn is_x2apic_enabled() -> bool {
+pub fn is_x2apic_enabled() -> bool {
     // SAFETY: Reads whether x2APIC mode is enabled.
     unsafe { X2APIC_ENABLED }
 }
 
 /// This function must be called once on the kernel address space
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_vm_init() {
+pub fn apic_vm_init() {
     // only memory map the aperture if we're using the legacy mmio interface
     if !is_x2apic_enabled() {
         // SAFETY: APIC_VIRT_BASE is verified unallocated.
@@ -230,9 +216,8 @@ pub extern "C" fn apic_vm_init() {
 
 /// Initializes the current processor's local APIC.  Should be called after
 /// apic_vm_init has been called.
-#[unsafe(no_mangle)]
 #[sanitize(safestack = "off")]
-pub extern "C" fn apic_local_init() {
+pub fn apic_local_init() {
     debug_assert!(crate::arch_rs::ints_disabled());
 
     // SAFETY: Reading IA32_APIC_BASE MSR is valid on x86 CPUs.
@@ -274,9 +259,8 @@ pub extern "C" fn apic_local_init() {
     apic_timer_init();
 }
 
-#[unsafe(no_mangle)]
 #[sanitize(safestack = "off")]
-pub extern "C" fn apic_local_id() -> u8 {
+pub fn apic_local_id() -> u8 {
     let mut id = lapic_reg_read(LAPIC_REG_ID);
 
     // legacy apic stores the id in the top 8 bits of the register
@@ -291,9 +275,8 @@ pub extern "C" fn apic_local_id() -> u8 {
     id as u8
 }
 
-#[unsafe(no_mangle)]
 #[sanitize(safestack = "off")]
-pub extern "C" fn apic_bsp_id() -> u8 {
+pub fn apic_bsp_id() -> u8 {
     // SAFETY: Checking BSP_APIC_ID_VALID before reading BSP_APIC_ID.
     unsafe {
         debug_assert!(BSP_APIC_ID_VALID);
@@ -310,8 +293,7 @@ fn apic_wait_for_ipi_send() {
 
 // We only support physical destination modes for now
 
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_send_ipi(vector: u8, dst_apic_id: u32, dm: ApicInterruptDeliveryMode) {
+pub fn apic_send_ipi(vector: u8, dst_apic_id: u32, dm: ApicInterruptDeliveryMode) {
     // we only support 8 bit apic ids
     debug_assert!(dst_apic_id < (u8::MAX as u32));
 
@@ -340,8 +322,7 @@ pub extern "C" fn apic_send_ipi(vector: u8, dst_apic_id: u32, dm: ApicInterruptD
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_send_self_ipi(vector: u8, dm: ApicInterruptDeliveryMode) {
+pub fn apic_send_self_ipi(vector: u8, dm: ApicInterruptDeliveryMode) {
     let mut request = ICR_LEVEL_ASSERT | icr_delivery_mode(dm as u32) | icr_vector(vector as u32);
     if feature::x86_hypervisor_has_pv_ipi() {
         // SAFETY: Retrieves APIC ID of current CPU.
@@ -398,8 +379,7 @@ fn pv_mask_ipi(mask: u32, request: u32) {
 }
 
 // Broadcast to everyone including self
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_send_broadcast_self_ipi(vector: u8, dm: ApicInterruptDeliveryMode) {
+pub fn apic_send_broadcast_self_ipi(vector: u8, dm: ApicInterruptDeliveryMode) {
     let mut request = ICR_LEVEL_ASSERT | icr_delivery_mode(dm as u32) | icr_vector(vector as u32);
     if feature::x86_hypervisor_has_pv_ipi() {
         pv_mask_ipi(CPU_MASK_ALL, request);
@@ -423,8 +403,7 @@ pub extern "C" fn apic_send_broadcast_self_ipi(vector: u8, dm: ApicInterruptDeli
 }
 
 // Broadcast to everyone excluding self
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_send_broadcast_ipi(vector: u8, dm: ApicInterruptDeliveryMode) {
+pub fn apic_send_broadcast_ipi(vector: u8, dm: ApicInterruptDeliveryMode) {
     let mut request = ICR_LEVEL_ASSERT | icr_delivery_mode(dm as u32) | icr_vector(vector as u32);
     if feature::x86_hypervisor_has_pv_ipi() {
         let mask = mask_all_but_one(crate::arch_rs::curr_cpu_num());
@@ -449,8 +428,7 @@ pub extern "C" fn apic_send_broadcast_ipi(vector: u8, dm: ApicInterruptDeliveryM
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_send_mask_ipi(vector: u8, mask: u32, dm: ApicInterruptDeliveryMode) {
+pub fn apic_send_mask_ipi(vector: u8, mask: u32, dm: ApicInterruptDeliveryMode) {
     debug_assert!((crate::arch_rs::max_num_cpus() as usize) <= core::mem::size_of::<u32>() * 8);
     if feature::x86_hypervisor_has_pv_ipi() {
         let request = ICR_LEVEL_ASSERT | icr_delivery_mode(dm as u32) | icr_vector(vector as u32);
@@ -522,8 +500,7 @@ fn apic_timer_init() {
 }
 
 // Invoked on each CPU to enable the TSC Deadline timer.
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_timer_tsc_deadline_init() {
+pub fn apic_timer_tsc_deadline_init() {
     debug_assert!(feature::x86_feature_test(feature::X86_FEATURE_TSC_DEADLINE));
     lapic_reg_write(
         LAPIC_REG_LVT_TIMER,
@@ -536,30 +513,14 @@ pub extern "C" fn apic_timer_tsc_deadline_init() {
 }
 
 // Racy; primarily useful for calibrating the timer.
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_timer_current_count() -> u32 {
+pub fn apic_timer_current_count() -> u32 {
     lapic_reg_read(LAPIC_REG_CURRENT_COUNT)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_timer_mask() {
-    let _irqd = InterruptDisableGuard::new();
-
-    lapic_reg_or(LAPIC_REG_LVT_TIMER, LVT_MASKED);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_timer_unmask() {
-    let _irqd = InterruptDisableGuard::new();
-
-    lapic_reg_and(LAPIC_REG_LVT_TIMER, !LVT_MASKED);
 }
 
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_timer_stop() {
+pub fn apic_timer_stop() {
     let _irqd = InterruptDisableGuard::new();
 
     lapic_reg_write(LAPIC_REG_INIT_COUNT, 0);
@@ -572,12 +533,7 @@ pub extern "C" fn apic_timer_stop() {
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_timer_set_oneshot(
-    count: u32,
-    divisor: u8,
-    masked: bool,
-) -> Result<(), Status> {
+pub fn apic_timer_set_oneshot(count: u32, divisor: u8, masked: bool) -> Result<(), Status> {
     let mut timer_config =
         lvt_vector(interrupts::X86_INT_APIC_TIMER.0 as u32) | LVT_TIMER_MODE_ONESHOT;
     if masked {
@@ -595,8 +551,7 @@ pub extern "C" fn apic_timer_set_oneshot(
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_timer_set_tsc_deadline(deadline: u64) {
+pub fn apic_timer_set_tsc_deadline(deadline: u64) {
     debug_assert!(feature::x86_feature_test(feature::X86_FEATURE_TSC_DEADLINE));
     debug_assert!(crate::arch_rs::ints_disabled());
     // SAFETY: Writing deadline timestamp to IA32_TSC_DEADLINE MSR.
@@ -617,7 +572,7 @@ pub extern "C" fn apic_timer_set_tsc_deadline(deadline: u64) {
 pub(super) unsafe fn apic_timer_interrupt_handler() {
     // SAFETY: Discharged by this function's `# Safety` contract: called from the APIC timer
     // interrupt handler with interrupts disabled, `PerCpu` initialized, and `TimerLock` not held.
-    unsafe { platform_handle_apic_timer_tick() };
+    unsafe { crate::platform_pc::timer::platform_handle_apic_timer_tick() };
 }
 
 fn apic_error_init() {
@@ -717,8 +672,7 @@ unsafe extern "C" fn cmd_apic(
     zx_status::sys::ZX_OK
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn apic_local_debug() {
+fn apic_local_debug() {
     let _irqd = InterruptDisableGuard::new();
 
     kprint!("apic {:02x}:\n", apic_local_id());

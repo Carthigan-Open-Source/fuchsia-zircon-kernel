@@ -19,7 +19,6 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use kprint::kprintln;
 use lazy_init::LazyInit;
 use zx_status::Status;
-use zx_types::zx_status_t;
 
 /// Legacy KVM system time MSR.
 pub const KVM_SYSTEM_TIME_MSR_OLD: u32 = 0x12;
@@ -303,8 +302,7 @@ pub fn pv_clock_init() -> Result<(), Status> {
 /// Shuts down the para-virtualized clock.
 ///
 /// This function should only be called by CPU 0.
-#[unsafe(no_mangle)]
-pub extern "C" fn pv_clock_shutdown() {
+pub fn pv_clock_shutdown() {
     debug_assert!(arch::curr_cpu_num() == 0);
 
     // Tell our hypervisor to stop updating the clock.
@@ -313,8 +311,7 @@ pub extern "C" fn pv_clock_shutdown() {
 }
 
 /// Checks if the para-virtualized clock is stable.
-#[unsafe(no_mangle)]
-pub extern "C" fn pv_clock_is_stable() -> bool {
+pub fn pv_clock_is_stable() -> bool {
     let system_time_ptr = SYSTEM_TIME.get().as_ptr();
 
     // SAFETY: system_time_ptr points to the valid hypervisor-mapped page.
@@ -345,8 +342,7 @@ pub fn calculate_tsc_freq(tsc_mul: u32, tsc_shift: i8) -> u64 {
 }
 
 /// Fetches the TSC frequency via the para-virtualized clock interface.
-#[unsafe(no_mangle)]
-pub extern "C" fn pv_clock_get_tsc_freq() -> u64 {
+pub fn pv_clock_get_tsc_freq() -> u64 {
     kprintln!("pv_clock: Fetching TSC frequency");
 
     let system_time_ptr = SYSTEM_TIME.get().as_ptr();
@@ -392,8 +388,7 @@ pub extern "C" fn pv_clock_get_tsc_freq() -> u64 {
 /// * `icr` - APIC ICR value.
 ///
 /// Returns the number of CPUs that the IPI was delivered to, or an error value.
-#[unsafe(no_mangle)]
-pub extern "C" fn pv_ipi(mask_low: u64, mask_high: u64, start_id: u64, icr: u64) -> i32 {
+pub(super) fn pv_ipi(mask_low: u64, mask_high: u64, start_id: u64, icr: u64) -> i32 {
     let vendor = x86_get_vendor();
     match vendor {
         X86VendorList::X86_VENDOR_INTEL => {
@@ -441,18 +436,6 @@ pub extern "C" fn pv_ipi(mask_low: u64, mask_high: u64, start_id: u64, icr: u64)
             panic!("PANIC_UNIMPLEMENTED: unsupported x86 vendor for pv_ipi");
         }
     }
-}
-
-// FFI exports to C++
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_pv_clock_init() -> zx_status_t {
-    Status::result_into_raw(pv_clock_init())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_pveoi_eoi() -> bool {
-    PvEoi::get().eoi()
 }
 
 /// PV EOI tests.
