@@ -8,7 +8,6 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_THREAD_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_THREAD_H_
 
-#include <lib/backtrace.h>
 #include <lib/concurrent/capability_token.h>
 #include <lib/kconcurrent/chainlock.h>
 #include <lib/relaxed_atomic.h>
@@ -397,7 +396,6 @@ cpu_num_t rust_thread_last_cpu_locked(const Thread* thread);
 zx_status_t rust_thread_current_soft_fault_in_range(vaddr_t va, uint flags, size_t len);
 void rust_thread_current_yield();
 zx_status_t rust_thread_current_sleep_relative(zx_duration_mono_t delay);
-void rust_thread_current_get_backtrace_with_fp(vaddr_t fp, Backtrace& out_bt);
 lockdep::Lock<SpinLock>* rust_thread_get_list_lock();
 Thread* rust_thread_create_empty_named(const char* name, size_t name_len);
 void rust_thread_delete(Thread* thread);
@@ -541,14 +539,6 @@ struct Thread : public ChainLockable {
     // May block on page requests and must be called without locks held.
     static zx_status_t SoftFaultInRange(vaddr_t va, uint flags, size_t len) {
       return rust_thread_current_soft_fault_in_range(va, flags, len);
-    }
-
-    // Generate a backtrace for the calling thread starting at frame pointer |fp|.
-    //
-    // |out_bt| will be reset() prior to be filled in and if a backtrace cannot
-    // be obtained, it will be left empty.
-    static void GetBacktrace(vaddr_t fp, Backtrace& out_bt) {
-      rust_thread_current_get_backtrace_with_fp(fp, out_bt);
     }
   };  // struct Current;
 

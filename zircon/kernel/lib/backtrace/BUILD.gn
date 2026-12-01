@@ -4,51 +4,32 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 group("backtrace") {
-  public_deps = [ ":headers" ]
   deps = [ ":backtrace-rs" ]
-}
-
-source_set("ffi") {
-  visibility = [ ":*" ]
-  sources = [ "backtrace_ffi.cc" ]
-  deps = [
-    ":headers",
-    "//zircon/kernel/lib/ktl:headers",
-    "//zircon/kernel/lib/object-constants:headers",
-  ]
 }
 
 kernel_rust_mod("backtrace-rs") {
   sources = [
-    "src/backtrace_ffi.rs",
     "src/cpu_context_exchange.rs",
     "src/mod.rs",
     "src/tests.rs",
   ]
   deps = [
-    ":ffi",
     "//sdk/rust/zx-status",
-    "//src/lib/zr",
     "//zircon/kernel/lib/arch:arch-rs",
 
     # Provides crate `libc`, for libc::stdio::{FILE, fprintf, stdout}.
     "//zircon/kernel/lib/libc:rust",
-    "//zircon/kernel/lib/object-constants:object-constants-rs",
   ]
   test_deps = [
     "//sdk/rust/zx-types",
     "//src/lib/kprint",
+    "//src/lib/zr",
     "//third_party/rust_crates:pin-init",
     "//zircon/kernel/lib/unittest:unittest-rs",
   ]
-}
-
-library_headers("headers") {
-  headers = []
 }
 
 group("tests") {
@@ -57,7 +38,6 @@ group("tests") {
 
 group("kernel-tests") {
   testonly = true
-  deps = [ "tests" ]
 }
 
 group("phys-tests") {

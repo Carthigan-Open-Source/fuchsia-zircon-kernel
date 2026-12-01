@@ -246,10 +246,6 @@ constexpr size_t kJobDispatcherStateSize = 280 + (3 * kLockClassIdSize);
 constexpr size_t kJobDispatcherStateAlign = 8;
 constexpr size_t kJobDispatcherStateOffset = 48;
 
-// Size and alignment for Backtrace.
-constexpr size_t kBacktraceSize = 272;
-constexpr size_t kBacktraceAlign = 8;
-
 // Size and alignment for HandleTableStorage (HandleTable).
 #if defined(__riscv)
 #if defined(WITH_LOCK_DEP)

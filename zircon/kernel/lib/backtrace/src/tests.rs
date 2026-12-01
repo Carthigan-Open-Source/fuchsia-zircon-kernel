@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 /// backtrace tests
-#[unittest::suite(name = "backtrace_rust")]
+#[unittest::suite(name = "backtrace")]
 mod backtrace_tests {
     use super::super::{Backtrace, FrameType};
     use libc::stdio::StringFile;

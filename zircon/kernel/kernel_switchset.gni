@@ -186,8 +186,6 @@ template("kernel_switchset") {
         # Those (and others, like fbl) lead to stdcompat.
         "//sdk/lib/stdcompat:headers.config",
 
-        "//zircon/kernel/lib/backtrace:headers.config",
-
         "//zircon/kernel/lib/sched:headers.config",
 
         # <platform.h> has #include <lib/arch/ticks.h>.

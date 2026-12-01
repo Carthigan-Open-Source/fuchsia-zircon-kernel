@@ -3309,7 +3309,7 @@ impl Thread {
         out_name[..7].copy_from_slice(b"kernel\0");
     }
 
-    /// Generate a backtrace for `self` (`Thread::GetBacktrace`).
+    /// Generate a backtrace for `self`.
     ///
     /// `self` must be blocked, sleeping or suspended (i.e. not running).
     ///
@@ -9933,7 +9933,7 @@ pub unsafe fn migrate_to_cpu(target_cpu: cpu_num_t) {
     };
 }
 
-/// Generate a backtrace for the calling thread (`Thread::Current::GetBacktrace`).
+/// Generate a backtrace for the calling thread.
 ///
 /// `out_bt` will be `reset()` prior to be filled in and if a backtrace cannot
 /// be obtained, it will be left empty.
@@ -9951,8 +9951,7 @@ pub fn current_get_backtrace(out_bt: &mut Backtrace) {
     unsafe { core::arch::asm!("", options(nomem, nostack, preserves_flags)) };
 }
 
-/// Generate a backtrace for the calling thread starting from frame pointer `fp`
-/// (`Thread::Current::GetBacktrace`).
+/// Generate a backtrace for the calling thread starting at frame pointer `fp`.
 ///
 /// `out_bt` will be `reset()` prior to be filled in and if a backtrace cannot
 /// be obtained, it will be left empty.
@@ -10171,20 +10170,6 @@ pub extern "C" fn rust_thread_current_yield() {
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_thread_current_sleep_relative(delay: DurationMono) -> zx_status_t {
     Status::result_into_raw(sleep_relative(delay))
-}
-
-/// Forwards C++ `Thread::Current::GetBacktrace(vaddr_t, Backtrace&)`.
-///
-/// # Safety
-///
-/// Same requirements as [`current_get_backtrace_with_fp`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_current_get_backtrace_with_fp(
-    fp: usize,
-    out_bt: &mut Backtrace,
-) {
-    // SAFETY: Forwarded from C++ caller.
-    unsafe { current_get_backtrace_with_fp(fp, out_bt) };
 }
 
 /// Forwards C++ `Thread::get_list_lock()`.
@@ -12787,7 +12772,7 @@ mod tests {
 
         // Can't take the backtrace of a running thread.
         let mut bt = Backtrace::new();
-        // SAFETY: `t` points to a valid `Thread` and `bt` is a valid `Backtrace`; `GetBacktrace`
+        // SAFETY: `t` points to a valid `Thread` and `bt` is a valid `Backtrace`; `get_backtrace`
         // checks `t`'s state under its lock and returns an empty backtrace for a running thread.
         unsafe { t.get_backtrace(&mut bt) };
         assert_eq!(0usize, bt.size());

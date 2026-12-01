@@ -8,11 +8,9 @@ use core::ffi::{CStr, c_void};
 use core::fmt;
 use core::ptr::without_provenance;
 use libc::stdio::{FILE, fprintf, stdout};
-use object_constants_rs as object_constants;
 
 use crate::top::boot_constants::kernel_debug_ident;
 
-mod backtrace_ffi;
 mod cpu_context_exchange;
 #[cfg(ktest)]
 mod tests;
@@ -28,7 +26,6 @@ const PC: &CStr = c"pc";
 /// Contains an array of return address values representing a thread's backtrace.
 ///
 /// This type is not thread-safe.
-#[repr(C)]
 #[derive(Clone)]
 pub struct Backtrace {
     addr: [usize; Backtrace::MAX_SIZE],
@@ -36,25 +33,15 @@ pub struct Backtrace {
     first_frame_type: FrameType,
 }
 
-// The layout is shared with the C++ `Backtrace` in <lib/backtrace.h>.
-zr::static_assert!(core::mem::size_of::<FrameType>() == 4);
-zr::static_assert!(core::mem::align_of::<FrameType>() == 4);
-zr::static_assert!(core::mem::size_of::<Backtrace>() == object_constants::kBacktraceSize);
-zr::static_assert!(core::mem::align_of::<Backtrace>() == object_constants::kBacktraceAlign);
-zr::static_assert!(core::mem::offset_of!(Backtrace, addr) == 0);
-zr::static_assert!(core::mem::offset_of!(Backtrace, size) == 256);
-zr::static_assert!(core::mem::offset_of!(Backtrace, first_frame_type) == 264);
-
 /// With the possible exception of the first frame, each address in the backtrace is a return
 /// address. The first frame may be either a return address or a precise location (think PC).
 /// See the "Presentation elements" section of `//docs/reference/kernel/symbolizer_markup.md` for
 /// details. Unless specified, the first frame is assumed to be a return address.
-#[repr(u32)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FrameType {
     #[default]
-    ReturnAddress = 0,
-    PreciseLocation = 1,
+    ReturnAddress,
+    PreciseLocation,
 }
 
 impl Backtrace {
