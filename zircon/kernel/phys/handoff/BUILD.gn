@@ -135,6 +135,7 @@ rustc_bindgen("handoff-rs.bindgen") {
       "zbi_dcfg_generic32_watchdog_action_t",
       "zbi_dcfg_generic32_watchdog_t",
       "zbi_dcfg_qcom_rng_t",
+      "zbi_dcfg_sst_timer_driver_t",
     ]
   } else if (current_cpu == "riscv64") {
     type_blocklist += [
@@ -189,6 +190,7 @@ rustc_bindgen("handoff-rs.bindgen") {
       "use zbi::DcfgArmSmmuV2Driver as zbi_dcfg_arm_smmu_v2_driver_t;",
       "use zbi::DcfgGeneric32Watchdog as zbi_dcfg_generic32_watchdog_t;",
       "use zbi::DcfgQcomRng as zbi_dcfg_qcom_rng_t;",
+      "use zbi::DcfgSstTimerDriver as zbi_dcfg_sst_timer_driver_t;",
     ]
   } else if (current_cpu == "riscv64") {
     raw_lines +=

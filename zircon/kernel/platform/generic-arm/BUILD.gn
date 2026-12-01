@@ -46,6 +46,7 @@ group("generic-arm") {
     "//zircon/kernel/dev/psci",
     "//zircon/kernel/dev/timer/arm_generic",
     "//zircon/kernel/dev/timer/armv7_mmio_timer",
+    "//zircon/kernel/dev/timer/sst",
   ]
 }
 

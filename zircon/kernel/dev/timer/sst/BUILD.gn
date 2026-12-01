@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_rust_mod.gni")
+
+kernel_rust_mod("sst") {
+  sources = [
+    "registers.rs",
+    "sst_timer.rs",
+  ]
+  deps = [
+    "//sdk/rust/zbi",
+    "//sdk/rust/zx-types",
+    "//src/lib/bitrs",
+    "//src/lib/ksync",
+    "//src/lib/lazy_init:lazy_init_rs",
+    "//src/lib/regio",
+    "//third_party/rust_crates:pin-init",
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/debug",
+    "//zircon/kernel/lib/root_resource_filter:root_resource_filter_rs",
+  ]
+  test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
+}

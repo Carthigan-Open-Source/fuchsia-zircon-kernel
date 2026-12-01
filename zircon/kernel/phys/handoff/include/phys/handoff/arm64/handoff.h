@@ -59,6 +59,9 @@ struct ArchPhysHandoff {
   // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_ARM_GENERIC_TIMER_MMIO) payload.
   stdbind::optional<zbi_dcfg_arm_generic_timer_mmio_driver_t> generic_timer_mmio_driver;
 
+  // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_SST_TIMER) payload.
+  stdbind::optional<zbi_dcfg_sst_timer_driver_t> sst_timer_driver;
+
   // (ZBI_TYPE_KERNEL_DRIVER, ZBI_KERNEL_DRIVER_ARM_GIC_V2) payload.
   // At most one of `gic_v2_driver` and `gic_v3_driver` is set; physboot prefers
   // v3 when the ZBI contains both.

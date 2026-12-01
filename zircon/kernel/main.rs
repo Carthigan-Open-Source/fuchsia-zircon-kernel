@@ -272,6 +272,10 @@ pub mod arm_generic_timer;
 #[path = "dev/timer/armv7_mmio_timer/armv7_mmio_timer.rs"]
 pub mod armv7_mmio_timer;
 
+#[cfg(target_arch = "aarch64")]
+#[path = "dev/timer/sst/sst_timer.rs"]
+pub mod sst_timer;
+
 // Test modules:
 
 #[cfg(all(console_enabled, ktest))]

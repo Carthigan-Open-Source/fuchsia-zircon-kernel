@@ -22,6 +22,7 @@ use crate::power_moonflower::{moonflower_power_init, moonflower_power_init_early
 use crate::power_motmot::motmot_power_init_early;
 use crate::psci::psci_init;
 use crate::qcom_rng::qcom_rng_init;
+use crate::sst_timer::sst_timer_init;
 use handoff::{ArchPhysHandoff, ArmGicDriver, Optional};
 
 /// Early driver initialization from the handoff: GIC, generic 32-bit watchdog, ARM generic timer,
@@ -126,8 +127,9 @@ pub unsafe fn platform_driver_handoff_post_vm(arch_handoff: &ArchPhysHandoff) {
     }
 }
 
-/// Late driver initialization from the handoff: GIC, ARMv7 MMIO timer, ARM SMMU, Amlogic HDCP,
-/// hardware RNGs, generic 32-bit watchdog, and platform power domains, each only if configured.
+/// Late driver initialization from the handoff: GIC, ARMv7 MMIO timer, SST wakeup timer, ARM SMMU,
+/// Amlogic HDCP, hardware RNGs, generic 32-bit watchdog, and platform power domains, each only if
+/// configured.
 ///
 /// # Safety
 ///
@@ -160,6 +162,13 @@ pub unsafe fn platform_driver_handoff_late(arch_handoff: &ArchPhysHandoff) {
     // static allocation so we can init early instead.
     if let Optional::Some(config) = &arch_handoff.generic_timer_mmio_driver {
         Armv7MmioTimer::init(config);
+    }
+
+    if let Optional::Some(config) = &arch_handoff.sst_timer_driver {
+        // SAFETY: Caller guarantees one-time late boot execution after
+        // `platform_driver_handoff_early`, `platform_driver_handoff_post_vm`, and resource-filter
+        // initialization, and `config` provides accessible SST MMIO registers.
+        unsafe { sst_timer_init(config) };
     }
 
     // SAFETY: The caller guarantees `arch_handoff` is valid and temporary handoff memory remains
