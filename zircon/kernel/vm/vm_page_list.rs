@@ -1050,14 +1050,148 @@ impl Drop for VmPageListNode {
     }
 }
 
+// Assert the size of the page list node to prevent accidental size changes.
+zr::static_assert!(core::mem::size_of::<VmPageListNode>() == 64);
+zr::static_assert!(core::mem::align_of::<VmPageListNode>() == 4);
+
+mod pln_slab {
+    use super::VmPageListNode;
+    use crate::ksync_kernel::TrackedCriticalMutex;
+    use crate::vm::page_slab_allocator::{BaseSlabProvider, PageSlabAllocator};
+    use core::mem::size_of;
+    use core::pin::Pin;
+    use core::ptr::NonNull;
+    use ksync::{KCell, KMutex};
+    use lazy_init::{LazyInit, NoCheck};
+    use pin_init::pin_init;
+
+    /// Singleton container holding the slab used for allocating all the page list nodes and its
+    /// guarding lock.
+    ///
+    /// # Invariants
+    ///
+    /// Only ever instantiated once in the singleton `PLN_SLAB` static; no other
+    /// `VmPageListNodeSlab` or `KMutex<VmPageListNodeSlabLockClass, _>` instance may be created.
+    #[ksync::guarded]
+    struct VmPageListNodeSlab {
+        /// Mutex that protects `slab`.
+        #[mutex(flags = ksync::LOCK_FLAGS_SINGLETON_LOCK)]
+        lock: KMutex<TrackedCriticalMutex>,
+
+        /// Slab used for allocating all the page list nodes.
+        // Safety invariant: Every slab page linked into `slab` is a PMM page in the `SLAB` state
+        // allocated and owned exclusively by this singleton allocator. Its `state_union.slab`
+        // metadata and free entries are only accessed while holding `lock`.
+        #[pin]
+        #[guarded_by(lock)]
+        slab: PageSlabAllocator<{ size_of::<VmPageListNode>() }, BaseSlabProvider>,
+    }
+
+    /// Singleton slab used for allocating all the page list nodes.
+    ///
+    /// # Invariants
+    ///
+    /// Initialized at `LK_INIT_LEVEL_EARLIEST` by `vm_page_list_node_slab_init`, before SMP
+    /// bringup, PMM initialization, or any `VmPageListNode` allocation.
+    static PLN_SLAB: LazyInit<VmPageListNodeSlab, NoCheck> = LazyInit::uninit();
+
+    impl VmPageListNodeSlab {
+        /// Returns a shared reference to the initialized page list node slab singleton.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `PLN_SLAB` has been initialized (i.e. this call runs after
+        /// `LK_INIT_LEVEL_EARLIEST` completes).
+        #[inline]
+        unsafe fn get() -> &'static Self {
+            // SAFETY: Per `# Safety`, `PLN_SLAB` has already been initialized at
+            // `LK_INIT_LEVEL_EARLIEST` by `vm_page_list_node_slab_init`.
+            unsafe { PLN_SLAB.get_unchecked() }
+        }
+    }
+
+    const _: () = {
+        fn initialize_pln_slab(_level: init::LkInitLevel) {
+            let init = pin_init!(VmPageListNodeSlab {
+                lock <- KMutex::init(),
+                slab <- KCell::pin_init(PageSlabAllocator::new_with(pin_init::init!(
+                    BaseSlabProvider {}
+                ))),
+            });
+            // SAFETY: `vm_page_list_node_slab_init` is unreachable outside this anonymous const
+            // block and runs once on the boot CPU with interrupts disabled at
+            // `LK_INIT_LEVEL_EARLIEST` (after `call_constructors()` registers `rust_lock_classes`
+            // and before SMP bringup, PMM initialization, or any `VmPageListNode` allocation), so
+            // initialization is strictly serialized against all other accesses.
+            let Ok(()) = unsafe { Pin::static_ref(&PLN_SLAB).init_pin(init) };
+        }
+
+        init::lk_init_hook!(
+            vm_page_list_node_slab_init,
+            initialize_pln_slab,
+            init::LK_INIT_LEVEL_EARLIEST
+        );
+    };
+
+    /// Allocates uninitialized storage for a single [`VmPageListNode`] from the global page list
+    /// node slab, returning `None` if allocation fails.
+    ///
+    /// Acquires the slab's `CriticalMutex`, so this must be called in blockable thread context
+    /// with no spinlocks held, no active `ChainLockTransaction`, and without already holding the
+    /// slab lock.
+    ///
+    /// # Safety
+    ///
+    /// `PLN_SLAB` must have been initialized (i.e. this call runs after `LK_INIT_LEVEL_EARLIEST`
+    /// completes).
+    // Keep out of line so ThinLTO does not inline `ksync::lock!`'s address-taken stack-pinned
+    // guard state into callers (which on debug x64 builds injects SafeStack/stack-canary frames
+    // and grows caller stack frames).
+    #[inline(never)]
+    pub(super) unsafe fn allocate() -> Option<NonNull<VmPageListNode>> {
+        // SAFETY: Per `# Safety`, `PLN_SLAB` has been initialized (after
+        // `LK_INIT_LEVEL_EARLIEST`).
+        let slab = unsafe { VmPageListNodeSlab::get() };
+        ksync::lock!(let mut guard = slab.lock_lock());
+        guard.as_mut().slab_mut().allocate_object::<VmPageListNode>().ok()
+    }
+
+    /// Deallocates the [`VmPageListNode`] storage referenced by `node` back to the global page
+    /// list node slab. Assumes any `VmPageListNode` at `node` has already been destroyed.
+    ///
+    /// Acquires the slab's `CriticalMutex`, so this must be called in blockable thread context
+    /// with no spinlocks held, no active `ChainLockTransaction`, and without already holding the
+    /// slab lock.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `PLN_SLAB` has been initialized (i.e. this call runs after `LK_INIT_LEVEL_EARLIEST`
+    ///   completes).
+    /// - `node` was obtained from a prior call to [`allocate`], has already been destroyed, and
+    ///   has not already been deallocated.
+    /// - No live references to `node` remain, and no concurrent or subsequent accesses to the
+    ///   deallocated storage occur (including through raw pointers).
+    // Keep out of line for the same reason as `allocate`.
+    #[inline(never)]
+    pub(super) unsafe fn deallocate(node: NonNull<VmPageListNode>) {
+        // SAFETY: Per `# Safety`, `PLN_SLAB` has been initialized (after
+        // `LK_INIT_LEVEL_EARLIEST`).
+        let slab = unsafe { VmPageListNodeSlab::get() };
+        ksync::lock!(let mut guard = slab.lock_lock());
+        // SAFETY: Per `# Safety`, `node` was obtained from `PLN_SLAB`, has not already been
+        // deallocated, and has no live references or concurrent/subsequent accesses.
+        unsafe { guard.as_mut().slab_mut().deallocate_object(node) };
+    }
+}
+
 /// A sparse list of pages organized into 64 KiB (16-page) `VmPageListNode` chunks.
 #[repr(C)]
 pub struct VmPageList {
     list: Opaque<bindings::VmPageListBtree>,
 }
 
-zr::static_assert!(core::mem::size_of::<VmPageListNode>() == 64);
-zr::static_assert!(core::mem::align_of::<VmPageListNode>() == 4);
 zr::static_assert!(
     core::mem::size_of::<VmPageList>() == core::mem::size_of::<bindings::VmPageListBtree>()
 );
@@ -5198,6 +5332,42 @@ extern "C" fn rust_vm_page_list_batch_inserter_lookup_or_allocate(
     offset: u64,
 ) -> *mut VmPageOrMarker {
     inserter.lookup_or_allocate(offset).map_or(core::ptr::null_mut(), core::ptr::from_mut)
+}
+
+/// Allocates uninitialized storage for a [`VmPageListNode`] from the global page list node slab,
+/// returning null if allocation fails.
+///
+/// Has the same calling context requirements as [`pln_slab::allocate`].
+///
+/// # Safety
+///
+/// The caller must uphold [`pln_slab::allocate`]'s `# Safety` contract.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/vm/vm_page_list.cc`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_page_list_node_slab_allocate() -> *mut VmPageListNode {
+    // SAFETY: Discharged by this function's `# Safety` precondition.
+    unsafe { pln_slab::allocate() }.map_or(core::ptr::null_mut(), NonNull::as_ptr)
+}
+
+/// Deallocates the [`VmPageListNode`] storage referenced by `node` back to the global page list
+/// node slab.
+///
+/// Has the same calling context requirements as [`pln_slab::deallocate`].
+///
+/// # Safety
+///
+/// `node` must be non-null, and the caller must uphold [`pln_slab::deallocate`]'s `# Safety`
+/// contract for it (in particular, `node` must have been returned by
+/// [`rust_vm_page_list_node_slab_allocate`]).
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/vm/vm_page_list.cc`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_page_list_node_slab_deallocate(node: *mut VmPageListNode) {
+    debug_assert!(!node.is_null());
+    // SAFETY: Per `# Safety`, `node` is non-null (satisfying `NonNull::new_unchecked`) and
+    // satisfies `pln_slab::deallocate`'s preconditions.
+    unsafe { pln_slab::deallocate(NonNull::new_unchecked(node)) };
 }
 
 #[cfg(ktest)]

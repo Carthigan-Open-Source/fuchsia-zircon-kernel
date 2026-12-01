@@ -10,7 +10,6 @@
 
 #include <ktl/memory.h>
 #include <ktl/utility.h>
-#include <vm/page_slab_allocator.h>
 #include <vm/vm.h>
 
 #include "vm_priv.h"
@@ -53,28 +52,25 @@ VmPageOrMarker* rust_vm_page_list_batch_inserter_lookup_or_allocate(
     VmPageList::BatchInserter* inserter, uint64_t offset);
 }  // extern "C"
 
-namespace {
+// Trampolines into the Rust `VmPageListNode` slab allocator. The contracts of these functions are
+// documented at their definitions in vm_page_list.rs.
+extern "C" {
+VmPageListNode* rust_vm_page_list_node_slab_allocate();
+void rust_vm_page_list_node_slab_deallocate(VmPageListNode* node);
+}  // extern "C"
 
-DECLARE_SINGLETON_CRITICAL_MUTEX(SlabLock);
-// Slab used for allocating all the page list nodes.
-PageSlabAllocator<sizeof(VmPageListNode)> pln_slab_ TA_GUARDED(SlabLock::Get());
-
-// Assert the size of the page list node to prevent accidental size changes.
+// Assert the size of the page list node to prevent accidental size changes. The Rust slab sizes its
+// slots from the Rust `VmPageListNode` definition, which asserts the same size, and C++ constructs
+// nodes into those slots.
 static_assert(sizeof(VmPageListNode) == 64);
-}  // namespace
 
 void VmPageListNodeDeleter::operator()(VmPageListNode* node) {
   ktl::destroy_at(node);
-  Guard<CriticalMutex> guard{SlabLock::Get()};
-  pln_slab_.deallocate_bytes(node);
+  rust_vm_page_list_node_slab_deallocate(node);
 }
 
 VmPlnOwner VmPageListNode::Create() {
-  VmPageListNode* node;
-  {
-    Guard<CriticalMutex> guard{SlabLock::Get()};
-    node = pln_slab_.allocate_object<VmPageListNode>();
-  }
+  VmPageListNode* node = rust_vm_page_list_node_slab_allocate();
   if (!node) {
     return nullptr;
   }
