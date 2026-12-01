@@ -6,11 +6,6 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_H_
 
-#include <lib/power-management/bandwidth-reservation-cache.h>
-#include <lib/power-management/energy-model.h>
-#include <lib/power-management/power-level-controller.h>
-#include <lib/power-management/power-state.h>
-#include <lib/power-management/types.h>
 #include <lib/relaxed_atomic.h>
 #include <lib/sched/affine.h>
 #include <lib/zircon-internal/macros.h>
@@ -25,9 +20,7 @@
 #include <kernel/thread.h>
 #include <ktl/array.h>
 #include <ktl/atomic.h>
-#include <ktl/optional.h>
 #include <ktl/type_traits.h>
-#include <ktl/utility.h>
 
 extern "C" {
 void rust_kernel_run_queue_init(void* rq);
@@ -37,23 +30,19 @@ void rust_kernel_run_queue_destroy(void* rq);
 // The processing rate of a CPU relative to the fastest CPU in the system.
 using SchedProcessingRate = ffl::Fixed<int64_t, 31>;
 
-// Make sure lib/power-management and the scheduler definition stay in sync.
-static_assert(ktl::is_same_v<power_management::ProcessingRate, SchedProcessingRate>);
-
 class Scheduler;
 
 extern "C" {
 
-void cpp_scheduler_lock_queue(Scheduler* sched);
-void cpp_scheduler_unlock_queue(Scheduler* sched);
-uint64_t cpp_scheduler_lock_queue_irq_save(Scheduler* sched);
-void cpp_scheduler_unlock_queue_irq_restore(Scheduler* sched, uint64_t state);
-
-cpu_mask_t cpp_scheduler_power_state_post_update_request(
-    Scheduler* sched, const power_management::PowerLevelUpdateRequest* req);
+void cpp_scheduler_init(ffi::Uninitialized<Scheduler>* out);
+__attribute__((returns_nonnull, assume_aligned(alignof(MonitoredSpinLock)))) const void*
+cpp_scheduler_get_queue_lock(const Scheduler* scheduler);
+void cpp_scheduler_lock_queue(const Scheduler* sched);
+void cpp_scheduler_unlock_queue(const Scheduler* sched);
+uint64_t cpp_scheduler_lock_queue_irq_save(const Scheduler* sched);
+void cpp_scheduler_unlock_queue_irq_restore(const Scheduler* sched, uint64_t state);
 
 cpu_mask_t rust_scheduler_peek_active_mask();
-zx_status_t rust_scheduler_update_active_power_level(Scheduler* sched, uint8_t power_level);
 
 void rust_kernel_scheduler_initialize_thread(Thread* thread,
                                              const SchedulerState::BaseProfile* profile);
@@ -79,8 +68,10 @@ class Scheduler {
   // Ensure that the min fair utilization is in the range (0, 1].
   static_assert(0 < kMinimumFairCapacity && kMinimumFairCapacity <= kDefaultFairPeriod);
 
-  Scheduler() = default;
-  ~Scheduler() = default;
+  // `Scheduler` instances live in immortal `PerCpu` storage and are never
+  // destroyed; deleting the destructor prevents C++ from skipping Rust's
+  // `rust_tail_.power_state` drop.
+  ~Scheduler() = delete;
 
   Scheduler(const Scheduler&) = delete;
   Scheduler& operator=(const Scheduler&) = delete;
@@ -105,21 +96,6 @@ class Scheduler {
   // Note that this is just a lockless atomic load.  Baring special
   // circumstances, the set of active schedulers can change at any time.
   static cpu_mask_t PeekActiveMask() { return rust_scheduler_peek_active_mask(); }
-
-  using PowerDomain = power_management::PowerDomain;
-  using PowerDomainSet = power_management::PowerDomainSet;
-
-  // Updates the current power level with the value reported by the power level
-  // controller.
-  static zx::result<cpu_mask_t> UpdatePowerLevel(uint32_t domain_id, uint64_t controller_id,
-                                                 power_management::ControlInterface interface,
-                                                 uint64_t arg);
-
-  // Updates the current power level for this CPU with the value reported by the power level
-  // controller. Called by kernel tests and sys_system_set_processor_power_state.
-  zx::result<> UpdateActivePowerLevel(uint8_t power_level) TA_EXCL(queue_lock_) {
-    return zx::make_result(rust_scheduler_update_active_power_level(this, power_level));
-  }
 
   // Const accessor for static analysis.
   const auto& queue_lock_cap() const TA_RET_CAP(queue_lock_) { return queue_lock_; }
@@ -202,20 +178,30 @@ class Scheduler {
     static_assert(offsetof(RustSchedulerTail, power_state) == 8);
   }
 
- public:
-  // Returns the Scheduler instance for the current CPU.
-  static Scheduler* Get();
+  // `Scheduler` must only be constructed via Rust `Scheduler::init()`, which
+  // calls `cpp_scheduler_init` and then writes `PowerState::new()` into
+  // `rust_tail_.power_state` before forming any `&Scheduler` reference.
+  Scheduler() = default;
+  friend void cpp_scheduler_init(ffi::Uninitialized<Scheduler>* out);
+  friend void cpp_scheduler_lock_queue(const Scheduler* sched);
+  friend void cpp_scheduler_unlock_queue(const Scheduler* sched);
+  friend uint64_t cpp_scheduler_lock_queue_irq_save(const Scheduler* sched);
+  friend void cpp_scheduler_unlock_queue_irq_restore(const Scheduler* sched, uint64_t state);
 
-  // Returns the Scheduler instance for the given CPU.
-  static Scheduler* Get(cpu_num_t cpu);
-
- private:
-  friend void cpp_scheduler_lock_queue(Scheduler* sched);
-  friend void cpp_scheduler_unlock_queue(Scheduler* sched);
-  friend uint64_t cpp_scheduler_lock_queue_irq_save(Scheduler* sched);
-  friend void cpp_scheduler_unlock_queue_irq_restore(Scheduler* sched, uint64_t state);
-  friend cpu_mask_t cpp_scheduler_power_state_post_update_request(
-      Scheduler* sched, const power_management::PowerLevelUpdateRequest* req);
+  struct PowerLevelControlState {
+    SchedProcessingRate processing_rate{1};
+    SchedProcessingRate processing_rate_reciprocal{1};
+    SchedProcessingRate updated_processing_rate{1};
+    SchedProcessingRate default_processing_rate{1};
+    SchedProcessingRate max_processing_rate{1};
+    SchedProcessingRate processing_rate_limit_min{0};
+    SchedProcessingRate processing_rate_limit_max{1};
+    uint64_t active_power_coefficient_nw{0};
+    uint64_t idle_power_nw{0};
+    OpaqueStorage<32, 8> pending_update_request{};
+    bool has_pending_update_request{false};
+    bool has_pending_power_coefficient_update{false};
+  };
 
  public:
   class RunQueue {
@@ -234,24 +220,6 @@ class Scheduler {
 
   // Track bandwidth reservations for up to 8 recently blocked threads.
   static constexpr size_t kMaxBandwidthReservations = 8;
-  static constexpr size_t kMaxVariableReservations = 4;
-  using BandwidthReservationCache =
-      power_management::BandwidthReservationCache<kMaxBandwidthReservations>;
-
-  struct PowerLevelControlState {
-    SchedProcessingRate processing_rate{1};
-    SchedProcessingRate processing_rate_reciprocal{1};
-    SchedProcessingRate updated_processing_rate{1};
-    SchedProcessingRate default_processing_rate{1};
-    SchedProcessingRate max_processing_rate{1};
-    SchedProcessingRate processing_rate_limit_min{0};
-    SchedProcessingRate processing_rate_limit_max{1};
-    uint64_t active_power_coefficient_nw{0};
-    uint64_t idle_power_nw{0};
-    power_management::PowerLevelUpdateRequest pending_update_request{};
-    bool has_pending_update_request{false};
-    bool has_pending_power_coefficient_update{false};
-  };
 
   struct RustSchedulerState {
     Scheduler::RunQueue fair_run_queue;
@@ -286,13 +254,12 @@ class Scheduler {
     SchedWeight active_thread_weight{SchedWeight::Max()};
     Affine fair_affine_transform{};
     ktl::atomic<zx_duration_mono_t> processor_idle_time_ns{0};
-    BandwidthReservationCache bandwidth_reservation_cache{};
+    OpaqueStorage<200, 8> bandwidth_reservation_cache{};
     PowerLevelControlState power_level_control{};
     // Variable (fair) demand reservations. Owned and documented by the Rust
     // scheduler (RustSchedulerState::variable_reservation_cache); mirrored
     // here only to keep the layout in sync.
-    power_management::BandwidthReservationCache<kMaxVariableReservations>
-        variable_reservation_cache;
+    OpaqueStorage<104, 8> variable_reservation_cache{};
     // The tid held by each slot of bandwidth_reservation_cache, exported for
     // cross-CPU readers. Owned and documented by the Rust scheduler
     // (RustSchedulerState::exported_reservation_tids); mirrored here only to
@@ -300,7 +267,14 @@ class Scheduler {
     ktl::array<RelaxedAtomic<zx_koid_t>, kMaxBandwidthReservations> exported_reservation_tids{};
   };
 
+ private:
   struct RustSchedulerTail {
+    RustSchedulerTail() = default;
+    RustSchedulerTail(const RustSchedulerTail&) = delete;
+    RustSchedulerTail& operator=(const RustSchedulerTail&) = delete;
+    RustSchedulerTail(RustSchedulerTail&&) = delete;
+    RustSchedulerTail& operator=(RustSchedulerTail&&) = delete;
+
     // The list of threads that need to run the Save stage of their migrate functions.
     //
     // There are several invariants that must be maintained when interacting with this
@@ -315,10 +289,13 @@ class Scheduler {
     //    today by the fact that dead threads clean themselves up when they are scheduled, which is
     //    not possible if the thread is in this list.
     Thread::SaveStateList save_state_list;
-    power_management::PowerState power_state{};
+    // Opaque storage for Rust `power_management::PowerState`. Zero-initialized
+    // by `cpp_scheduler_init`; Rust `Scheduler::init()` writes `PowerState::new()`
+    // before any `Scheduler` reference is formed, and `~Scheduler()` does not
+    // drop this field.
+    OpaqueStorage<56, 8> power_state{};
   };
 
- private:
   TA_GUARDED(queue_lock_) RustSchedulerState rust_state_;
 
   static_assert(sizeof(RunQueue) == 32);
@@ -353,14 +330,5 @@ class Scheduler {
   // chain-lock transaction while other CPUs take queue_lock_ (see percpu::AssertLayout).
   TA_GUARDED(queue_lock_) RustSchedulerTail rust_tail_;
 };
-
-extern "C" {
-void cpp_scheduler_init(ffi::Uninitialized<Scheduler>* out);
-const void* cpp_scheduler_get_queue_lock(const Scheduler* scheduler);
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_status_t cpp_scheduler_update_power_level(
-    uint32_t domain_id, uint64_t controller_id, power_management::ControlInterface interface,
-    uint64_t arg, cpu_mask_t* out_mask);
-}  // extern "C"
 
 #endif  // ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_H_

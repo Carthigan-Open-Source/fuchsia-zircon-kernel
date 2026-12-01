@@ -66,15 +66,14 @@ unsafe fn rppm_dump() {
 ///
 /// # Safety
 ///
-/// The caller must ensure that per-CPU state is initialized and that no [`Scheduler`]
-/// `queue_lock_` is held on the current CPU.
+/// The caller must ensure that per-CPU state is initialized.
 unsafe fn rppm_update_active_power_level(cpu: cpu_num_t, power_level: u8) -> Result<(), Status> {
     if (cpu as usize) >= PerCpu::processor_count() {
         return Err(Status::INVALID_ARGS);
     }
     // SAFETY: `cpu < PerCpu::processor_count()` is checked above, and the caller guarantees that
-    // per-CPU state is initialized and no `Scheduler` `queue_lock_` is held on the current CPU.
-    Status::ok(unsafe { PerCpu::get(cpu).scheduler.update_active_power_level(power_level) })
+    // per-CPU state is initialized.
+    unsafe { PerCpu::get(cpu) }.scheduler.update_active_power_level(power_level)
 }
 
 /// Posts a test power level transition request through `cpu`'s scheduler.
@@ -280,8 +279,7 @@ pub unsafe extern "C" fn rppm_console_cmd(argc: c_int, argv: *const CmdArgs, _fl
         let power_level = level_arg as u8;
 
         if is_set_level {
-            // SAFETY: Caller guarantees per-CPU state is initialized and no `Scheduler`
-            // `queue_lock_` is held on the current CPU.
+            // SAFETY: Caller guarantees per-CPU state is initialized.
             let status =
                 unsafe { rppm_update_active_power_level(cpu_id as cpu_num_t, power_level) };
             if let Err(status) = status {

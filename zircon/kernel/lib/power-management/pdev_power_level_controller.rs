@@ -281,6 +281,7 @@ mod tests {
     /// Verifies `PDevPowerLevelController::is_supported`.
     #[test]
     fn pdev_power_level_controller_is_supported() {
+        let _restore_state = unwrap_ok!(RestorePowerDomains::new());
         let _mock = AutoMockPowerOps::new();
 
         // The controller is not supported if retrieving the domain count fails.
@@ -315,7 +316,7 @@ mod tests {
                     percpu.scheduler.exchange_power_domain_set(PowerDomainSet::new());
             }
             // Wait for all online CPUs to pass an interrupt-enabled quiescent point so any
-            // in-flight `cpp_scheduler_power_state_post_update_request` (which runs with
+            // in-flight `Scheduler::send_pending_power_level_request` (which runs with
             // interrupts disabled and `queue_lock_` temporarily released) finishes before the
             // caller swaps `POWER_OPS` or mutates mock state.
             //
@@ -410,6 +411,7 @@ mod tests {
     /// Verifies `PDevPowerLevelController::get_current_power_level` validation.
     #[test]
     fn pdev_power_level_controller_get_power_level_validation() {
+        let _restore_state = unwrap_ok!(RestorePowerDomains::new());
         PDevPowerLevelController::reset_for_test();
         let _mock = AutoMockPowerOps::new();
         MOCK_OPP_GET_DOMAIN_COUNT_STATUS.store(0, Ordering::Relaxed);

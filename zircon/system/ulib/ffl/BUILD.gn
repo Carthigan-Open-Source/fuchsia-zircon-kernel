@@ -55,7 +55,6 @@ source_set("ffl") {
     ":*",
     "//src/media/audio/*",
     "//src/memory/legacy/metrics:*",
-    "//zircon/kernel/lib/power-management:*",
     "//zircon/kernel/lib/sched:*",
     "//zircon/kernel/vm:*",
     "//zircon/system/ulib/ffl/test:*",

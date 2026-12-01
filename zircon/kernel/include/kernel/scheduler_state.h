@@ -6,7 +6,6 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_STATE_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_STATE_H_
 
-#include <lib/power-management/types.h>
 #include <lib/sched/time.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -58,9 +57,6 @@ using SchedWeight = ffl::Fixed<int64_t, 10>;
 // The 31bit fractional component represents the utilization with a precision
 // of ~0.5ns.
 using SchedUtilization = ffl::Fixed<int64_t, 31>;
-
-// Ensure these types stay in sync with lib/power-management.
-static_assert(ktl::is_same_v<SchedUtilization, power_management::Utilization>);
 
 // Fixed-point types wrapping time and duration types to make time expressions
 // cleaner in the scheduler code.

@@ -194,9 +194,6 @@ template("kernel_switchset") {
 
         # Many headers have #include <lib/zbi-format/zbi.h>.
         "//sdk/lib/zbi-format:include",
-
-        # <kernel/scheduler.h> depends on <lib/power-management/power-state.h>
-        "//zircon/kernel/lib/power-management:headers.config",
       ]
 
       remove_common_configs = []

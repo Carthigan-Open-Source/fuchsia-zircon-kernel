@@ -14,11 +14,11 @@ use ksync::{KCell, KMutex};
 use pin_init::stack_pin_init;
 use zx_status::Status;
 
-use super::energy_model::{CppPowerLevelController, EnergyModel, PowerDomain, PowerDomainSet};
+use super::energy_model::{EnergyModel, PowerDomain, PowerDomainSet};
 use super::power_level_controller::{
-    ControlInterface, PowerLevelController, PowerLevelControllerBase, PowerLevelUpdateRequest,
+    ControlInterface, PowerLevelController, PowerLevelControllerBase, PowerLevelControllerHandle,
+    PowerLevelUpdateRequest,
 };
-use super::power_management_tests_ffi::cpp_power_level_controller_create_fake_for_test;
 use crate::arch_rs;
 use crate::kernel::deadline::{Deadline, DurationMono};
 use crate::kernel::mp::{self, MpIpiTarget};
@@ -77,28 +77,6 @@ impl FakePowerLevelController {
         ksync::lock!(let guard = self.lock_lock());
         *guard.count()
     }
-
-    /// Wraps a strong reference to `controller` in a C++ `power_management::PowerLevelController`
-    /// and returns the exported raw pointer for [`PowerDomain::create`].
-    ///
-    /// # Safety-usable invariant
-    ///
-    /// On `Ok(ptr)`, `ptr` is a non-null pointer to a live C++
-    /// `power_management::PowerLevelController` exported via `fbl::ExportToRawPtr`, transferring
-    /// ownership of one strong reference to the caller.
-    fn create_cpp_controller(
-        controller: &RefPtr<Self>,
-    ) -> Result<*mut CppPowerLevelController, Status> {
-        let raw_inner = RefPtr::into_raw(RefPtr::clone(controller));
-        // SAFETY:
-        // - `RefPtr::into_raw` produces a non-null pointer transferring ownership of one strong
-        //   reference to `FakePowerLevelController`, and `raw_inner` is not used after this call.
-        // - By `cpp_power_level_controller_create_fake_for_test`'s `# Safety` postconditions, it
-        //   unconditionally consumes `raw_inner` (releasing it on null/OOM) and on non-null
-        //   returns an owned reference exported via `fbl::ExportToRawPtr`.
-        let cpp_ptr = unsafe { cpp_power_level_controller_create_fake_for_test(raw_inner) };
-        if cpp_ptr.is_null() { Err(Status::NO_MEMORY) } else { Ok(cpp_ptr) }
-    }
 }
 
 impl PowerLevelController for FakePowerLevelController {
@@ -137,29 +115,16 @@ impl TestDomainFixture {
     ///
     /// It doesn't matter if the test thread subsequently migrates to another CPU, since power
     /// level requests can be initiated from a different CPU than the target CPU.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that the returned [`TestDomainFixture`] is dropped only when the
-    /// bound [`Scheduler`]'s `queue_lock_` is not held by the current CPU.
-    unsafe fn new() -> Result<Self, Status> {
+    fn new() -> Result<Self, Status> {
         let scheduler = &PerCpu::get_current().scheduler;
-        let mut energy_model = EnergyModel::create_for_test(IDLE_STATES, ACTIVE_LEVELS);
+        let energy_model = EnergyModel::create_for_test(IDLE_STATES, ACTIVE_LEVELS);
         let controller = FakePowerLevelController::create()?;
-        let cpp_controller = FakePowerLevelController::create_cpp_controller(&controller)?;
-        // SAFETY:
-        // - `energy_model` is a valid initialized `EnergyModel`.
-        // - By the safety-usable invariant of `FakePowerLevelController::create_cpp_controller`,
-        //   `cpp_controller` is a non-null pointer exported via `fbl::ExportToRawPtr`, and
-        //   ownership of its strong reference count is transferred to `PowerDomain::create`.
-        let domain = unsafe {
-            PowerDomain::create(
-                1,
-                cpu_num_to_mask(scheduler.this_cpu()) as u64,
-                &mut energy_model,
-                cpp_controller,
-            )
-        }?;
+        let domain = PowerDomain::create(
+            1,
+            cpu_num_to_mask(scheduler.this_cpu()) as u64,
+            energy_model,
+            PowerLevelControllerHandle::from_fake(RefPtr::clone(&controller)),
+        )?;
 
         let restore_power_level = scheduler.get_active_power_level();
         let previous_domain_set =
@@ -184,17 +149,14 @@ impl Drop for TestDomainFixture {
     fn drop(&mut self) {
         self.scheduler.exchange_power_domain_set(core::mem::take(&mut self.previous_domain_set));
         if let Some(level) = self.restore_power_level {
-            // SAFETY: `self.scheduler` is a live initialized `'static` `Scheduler`, and by
-            // `TestDomainFixture::new`'s `# Safety` contract its `queue_lock_` is not held by the
-            // current CPU when `self` drops.
-            let status = Status::ok(unsafe { self.scheduler.update_active_power_level(level) });
+            let status = self.scheduler.update_active_power_level(level);
             debug_assert!(status.is_ok());
         }
         // Wait for all online CPUs to pass an interrupt-enabled quiescent point before dropping
-        // `self.domain` and `self.controller`. `cpp_scheduler_power_state_post_update_request`
+        // `self.domain` and `self.controller`. `Scheduler::send_pending_power_level_request`
         // runs with interrupts disabled and an active `ChainLockTransaction`, temporarily dropping
-        // `queue_lock_` around `Post` and `controller.reset()`. Synchronizing via `mp::sync_exec`
-        // after `exchange_power_domain_set` guarantees any in-flight `controller.reset()` has
+        // `queue_lock_` around `post` and `drop(controller)`. Synchronizing via `mp::sync_exec`
+        // after `exchange_power_domain_set` guarantees any in-flight `drop(controller)` has
         // completed while `self.domain` still holds a reference, preventing the final refcount
         // drop (and heap deallocation under `TheHeapLock`) from running with interrupts disabled.
         //
@@ -209,7 +171,9 @@ impl Drop for TestDomainFixture {
 /// Kernel CPU power level controller tests.
 #[unittest::suite(name = "pm_controller")]
 mod tests {
-    use unittest::{assert_eq, assert_ge, assert_ne, assert_ok, expect_eq, unwrap_ok, unwrap_some};
+    use unittest::{
+        assert_eq, assert_ge, assert_ne, assert_ok, expect_eq, expect_err, unwrap_ok, unwrap_some,
+    };
 
     macro_rules! expect_controller_request {
         ($fixture:expr, $level:expr) => {{
@@ -225,8 +189,7 @@ mod tests {
     /// Scheduler flushes pending requests to the controller.
     #[test]
     fn scheduler_flushes_pending_control_requests() {
-        // SAFETY: `fixture` drops at scope exit in normal thread context with `queue_lock_` unheld.
-        let fixture = unwrap_ok!(unsafe { TestDomainFixture::new() });
+        let fixture = unwrap_ok!(TestDomainFixture::new());
         assert_eq!(fixture.domain_ptr(), fixture.installed_domain_ptr());
         expect_eq!(fixture.scheduler.get_idle_power_nw_for_testing(), 0u64);
 
@@ -245,11 +208,7 @@ mod tests {
             }
         };
 
-        // SAFETY: `fixture.scheduler` is a live initialized `Scheduler` and its `queue_lock_` is
-        // not held.
-        assert_ok!(Status::ok(unsafe {
-            fixture.scheduler.update_active_power_level(MAX_POWER_LEVEL)
-        }));
+        assert_ok!(fixture.scheduler.update_active_power_level(MAX_POWER_LEVEL));
         reschedule_target_cpu();
         expect_eq!(
             fixture.scheduler.get_idle_power_nw_for_testing(),
@@ -279,11 +238,7 @@ mod tests {
             // cause this loop to get stuck waiting on `controller.count()` if the requested
             // transition matches the current power level (i.e. `MAX_POWER_LEVEL` set above), since
             // redundant requests are dropped.
-            // SAFETY: `fixture.scheduler` is a live initialized `Scheduler` and its `queue_lock_`
-            // is not held.
-            assert_ok!(Status::ok(unsafe {
-                fixture.scheduler.update_active_power_level(power_level)
-            }));
+            assert_ok!(fixture.scheduler.update_active_power_level(power_level));
             reschedule_target_cpu();
             expect_eq!(
                 fixture.scheduler.get_idle_power_nw_for_testing(),
@@ -307,14 +262,9 @@ mod tests {
     /// Scheduler elides multiple pending requests to the controller.
     #[test]
     fn scheduler_elides_pending_control_requests() {
-        // SAFETY: `fixture` drops at scope exit in normal thread context with `queue_lock_` unheld.
-        let fixture = unwrap_ok!(unsafe { TestDomainFixture::new() });
+        let fixture = unwrap_ok!(TestDomainFixture::new());
         assert_eq!(fixture.domain_ptr(), fixture.installed_domain_ptr());
-        // SAFETY: `fixture.scheduler` is a live initialized `Scheduler` and its `queue_lock_` is
-        // not held.
-        assert_ok!(Status::ok(unsafe {
-            fixture.scheduler.update_active_power_level(MAX_POWER_LEVEL)
-        }));
+        assert_ok!(fixture.scheduler.update_active_power_level(MAX_POWER_LEVEL));
 
         for _ in 0..150 {
             // SAFETY: `fixture.scheduler` is a live initialized `Scheduler` and its `queue_lock_`
@@ -334,15 +284,9 @@ mod tests {
     /// Scheduler control requests may occur in IRQ context.
     #[test]
     fn scheduler_can_pend_control_requests_in_irq_context() {
-        // SAFETY: `fixture` drops at scope exit (after `_cancel_timer`) in normal thread context
-        // with `queue_lock_` unheld.
-        let fixture = unwrap_ok!(unsafe { TestDomainFixture::new() });
+        let fixture = unwrap_ok!(TestDomainFixture::new());
         assert_eq!(fixture.domain_ptr(), fixture.installed_domain_ptr());
-        // SAFETY: `fixture.scheduler` is a live initialized `Scheduler` and its `queue_lock_` is
-        // not held.
-        assert_ok!(Status::ok(unsafe {
-            fixture.scheduler.update_active_power_level(MAX_POWER_LEVEL)
-        }));
+        assert_ok!(fixture.scheduler.update_active_power_level(MAX_POWER_LEVEL));
 
         /// Timer callback that pends a power level request from IRQ context.
         ///
@@ -399,15 +343,9 @@ mod tests {
             return true;
         }
 
-        // SAFETY: `fixture` drops at scope exit (after `_restore_affinity`) in normal thread
-        // context with `queue_lock_` unheld.
-        let fixture = unwrap_ok!(unsafe { TestDomainFixture::new() });
+        let fixture = unwrap_ok!(TestDomainFixture::new());
         assert_eq!(fixture.domain_ptr(), fixture.installed_domain_ptr());
-        // SAFETY: `fixture.scheduler` is a live initialized `Scheduler` and its `queue_lock_` is
-        // not held.
-        assert_ok!(Status::ok(unsafe {
-            fixture.scheduler.update_active_power_level(MAX_POWER_LEVEL)
-        }));
+        assert_ok!(fixture.scheduler.update_active_power_level(MAX_POWER_LEVEL));
 
         // Move the test thread to a different CPU than the target scheduler serves.
         let temporary_affinity =
@@ -441,5 +379,66 @@ mod tests {
         }
         assert_eq!(fixture.controller.count(), 1usize);
         expect_controller_request!(fixture, HIGH_POWER_LEVEL);
+    }
+
+    /// Verifies `scheduler::update_power_level` validation errors and active-level updates.
+    #[test]
+    fn scheduler_update_power_level_validation_and_success() {
+        let fixture = unwrap_ok!(TestDomainFixture::new());
+        assert_eq!(fixture.domain_ptr(), fixture.installed_domain_ptr());
+
+        // Pin the test thread to the fixture's CPU so `scheduler::update_power_level` queries the
+        // scheduler that has the test domain installed.
+        // SAFETY: Kernel unit tests run in a live thread after `LK_INIT_LEVEL_THREADING`.
+        let current = unsafe { ThreadPtr::current() };
+        let target_mask = cpu_num_to_mask(fixture.scheduler.this_cpu());
+        // SAFETY: `current` is the live current thread and no thread lock, scheduler queue lock,
+        // or `ChainLockTransaction` is held.
+        let previous_affinity = unsafe { current.set_cpu_affinity(target_mask) };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: `current` is the live current thread and no thread lock, scheduler queue
+            // lock, or `ChainLockTransaction` is held when `_restore_affinity` drops.
+            unsafe {
+                current.set_cpu_affinity(previous_affinity);
+            }
+        });
+
+        let domain_id = fixture.domain.id();
+        let controller_id = fixture.domain.controller().id();
+        let interface = ControlInterface::CpuDriver;
+
+        // Unknown domain ID is rejected.
+        expect_err!(
+            scheduler::update_power_level(domain_id + 1, controller_id, interface, 0),
+            Status::NOT_FOUND
+        );
+
+        // Mismatched controller ID is rejected.
+        expect_err!(
+            scheduler::update_power_level(domain_id, controller_id + 1, interface, 0),
+            Status::NOT_FOUND
+        );
+
+        // Mismatched control interface is rejected.
+        expect_err!(
+            scheduler::update_power_level(domain_id, controller_id, ControlInterface::ArmWfi, 0),
+            Status::NOT_FOUND
+        );
+
+        // Unknown control argument is rejected.
+        expect_err!(
+            scheduler::update_power_level(domain_id, controller_id, interface, 99),
+            Status::NOT_FOUND
+        );
+
+        // Valid update sets the active power level on the domain's CPU and returns its mask.
+        let reschedule_mask = unwrap_ok!(scheduler::update_power_level(
+            domain_id,
+            controller_id,
+            interface,
+            u64::from(HIGH_POWER_LEVEL),
+        ));
+        expect_eq!(reschedule_mask, target_mask);
+        expect_eq!(unwrap_some!(fixture.scheduler.get_active_power_level()), HIGH_POWER_LEVEL);
     }
 }

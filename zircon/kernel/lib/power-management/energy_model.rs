@@ -7,12 +7,10 @@
 //! CPU energy model, active power levels, idle power states, transition costs, and power domains.
 
 use bitflags::bitflags;
-use core::mem::{align_of, offset_of, size_of};
 use core::ops;
-use core::sync::atomic::{AtomicI64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-use fbl::{RefPtr, Vector};
-use zr::OpaqueFacade;
+use fbl::{Recyclable, RefPtr, Vector, make_ref_counted, ref_counted};
 use zx_status::Status;
 use zx_types::{
     ZX_MAX_NAME_LEN, ZX_PROCESSOR_POWER_CONTROL_ARM_PSCI, ZX_PROCESSOR_POWER_CONTROL_ARM_WFI,
@@ -21,21 +19,13 @@ use zx_types::{
     ZX_TIME_INFINITE, zx_duration_mono_t,
 };
 
-#[cfg(test)]
-use super::energy_model_ffi::cpp_power_domain_create_for_test;
-use super::energy_model_ffi::{
-    cpp_power_domain_controller, cpp_power_domain_cpus, cpp_power_domain_id,
-    cpp_power_domain_model, cpp_power_domain_recycle, cpp_power_domain_scheduler_control_enabled,
-    cpp_power_domain_set_scheduler_control_enabled,
-    cpp_power_domain_total_normalized_utilization_ptr,
-    cpp_power_level_controller_control_interface,
-    cpp_power_level_controller_get_current_power_level, cpp_power_level_controller_is_serving,
-};
+use super::power_level_controller::PowerLevelControllerHandle;
+#[cfg(all(test, feature = "userspace"))]
+use super::power_level_controller::TestPowerLevelController;
 use super::{ControlInterface, ProcessingRate, Utilization};
 #[cfg(not(feature = "userspace"))]
 use {
-    super::energy_model_ffi::cpp_power_domain_create,
-    super::pdev_power_level_controller_ffi::cpp_pdev_power_level_controller_get,
+    super::pdev_power_level_controller::PDevPowerLevelController,
     super::power_level_controller::to_string as control_interface_to_string,
     crate::kernel::mp::SMP_MAX_CPUS,
     crate::kernel::percpu::PerCpu,
@@ -600,59 +590,14 @@ impl<'a> ops::Index<usize> for TransitionMatrix<'a> {
     }
 }
 
-/// Opaque Rust facade for C++ `power_management::PowerLevelController`.
-///
-/// # Safety Invariant
-///
-/// Any reference `&CppPowerLevelController` aliases a live, initialized C++
-/// `power_management::PowerLevelController` instance; this zero-sized type is never constructed by
-/// value in Rust.
-#[repr(C)]
-pub struct CppPowerLevelController {
-    _facade: OpaqueFacade,
-}
-
-impl CppPowerLevelController {
-    /// Determines whether the controller is serving requests or not.
-    ///
-    /// Allows scheduler instances to interrogate whether they should consider any active power
-    /// levels or not.
-    #[inline]
-    pub fn is_serving(&self) -> bool {
-        // SAFETY: `self` is a valid reference to an initialized `PowerLevelController`.
-        unsafe { cpp_power_level_controller_is_serving(self) }
-    }
-
-    /// Returns the control interface this power level controller implements.
-    #[inline]
-    pub fn control_interface(&self) -> ControlInterface {
-        // SAFETY: `self` is a valid reference to an initialized `PowerLevelController` with a
-        // valid `ControlInterface` discriminant.
-        unsafe { cpp_power_level_controller_control_interface(self) }
-    }
-
-    /// Returns the current device-specific power level (i.e. the value passed as a control
-    /// argument) for the given `domain_id`, if supported by the controller. May be implemented by
-    /// in-kernel CPU drivers that are capable of querying the current hardware state.
-    #[inline]
-    pub fn get_current_power_level(&self, domain_id: u32) -> Result<u64, Status> {
-        let mut level = 0u64;
-        // SAFETY: `self` is a valid reference to an initialized `PowerLevelController` and
-        // `&mut level` is a valid writable `u64` on the stack.
-        let status = unsafe {
-            cpp_power_level_controller_get_current_power_level(self, domain_id, &mut level)
-        };
-        Status::ok(status)?;
-        Ok(level)
-    }
-}
-
 /// `EnergyModel` describes the orthogonal active OPPs (`ActivePowerLevel`) and idle states
 /// (`IdlePowerState`) a processor power domain may enter, along with active-to-active transition
 /// costs.
 ///
 /// An energy model is immutable once initialized. Updating the active energy model requires
 /// replacing it with a new instance on a newly registered [`PowerDomain`].
+// `#[repr(C)]` keeps hot `active_levels` at offset 0 (sharing CL0 inside `PowerDomain`) and
+// cold `max_processing_rate_scale` at the tail.
 #[repr(C)]
 pub struct EnergyModel {
     /// Active OPPs sorted by ascending `(processing_rate, active_power_nw)`.
@@ -667,9 +612,6 @@ pub struct EnergyModel {
     /// Scale used to normalize raw integer processing rates.
     max_processing_rate_scale: u64,
 }
-
-zr::static_assert!(size_of::<EnergyModel>() == 104);
-zr::static_assert!(align_of::<EnergyModel>() == 8);
 
 impl EnergyModel {
     /// Creates an empty default `EnergyModel`.
@@ -840,7 +782,7 @@ impl EnergyModel {
     /// WFI followed by `PowerGated` PSCI states) and `active_levels` `CpuDriver` operating points
     /// (`control_argument == index`, `active_power_nw == (index + 1) * 100`,
     /// `static_power_nw == (index + 1) * 10`).
-    #[cfg(any(test, ktest, feature = "userspace"))]
+    #[cfg(any(test, ktest))]
     pub fn create_for_test(idle_states: usize, active_levels: usize) -> Self {
         assert!(active_levels > 0 && active_levels <= (u8::MAX as usize) + 1);
         assert!(idle_states <= (u8::MAX as usize) + 1);
@@ -1004,81 +946,89 @@ impl Default for EnergyModel {
     }
 }
 
-fbl::impl_opaque_ref_counted_facade!(
-    /// PowerDomain establishes the relationship between a set of CPUs, the energy model that
-    /// describes their characteristics, and the power level controller responsible for changing
-    /// the active power levels for the set of CPUs.
+/// PowerDomain establishes the relationship between a set of CPUs, the energy model that
+/// describes their characteristics, and the power level controller responsible for changing
+/// the active power levels for the set of CPUs.
+///
+/// Instances of PowerDomain are safe for concurrent use.
+#[ref_counted]
+#[derive(Recyclable)]
+#[repr(C)]
+pub struct PowerDomain {
+    /// ID representing the relationship between a set of CPUs and a power model.
+    /// Placed immediately after the 4-byte `ref_count` header to fill the padding hole.
+    id: u32,
+    /// Set of CPUs associated with `energy_model`.
+    cpus: u64,
+    /// Handler for transitions where the target level's control interface is not kernel handled.
+    controller: PowerLevelControllerHandle,
+    /// Whether the kernel scheduler should send power level update requests to the controller.
+    scheduler_control_enabled: AtomicBool,
+    /// Model describing the behavior of the power domain.
+    energy_model: EnergyModel,
+    /// Total normalized utilization of the set of processors associated with this power domain.
     ///
-    /// Instances of PowerDomain are safe for concurrent use.
+    /// Placed at the tail so cross-CPU atomic updates do not false-share a cache line with the
+    /// read-mostly metadata (`id`, `cpus`, `controller`, `scheduler_control_enabled`, and
+    /// `energy_model.active_levels`).
     ///
-    /// # Safety Invariant
-    ///
-    /// Any reference `&PowerDomain` aliases a live, initialized C++
-    /// `power_management::PowerDomain` instance; this zero-sized type is never constructed by
-    /// value in Rust.
-    pub struct PowerDomain,
-    cpp_power_domain_recycle,
-);
+    /// Although this value is exposed publicly with the [`Utilization`] type, it needs to be
+    /// atomically updated via `fetch_add`, which is only supported for fundamental types.
+    total_normalized_utilization: AtomicI64,
+}
 
 impl PowerDomain {
-    /// Creates a `PowerDomain` with the given `domain_id`, `cpu_mask`, `model`, and `controller`.
-    ///
-    /// # Safety
-    ///
-    /// `controller` must be a valid pointer exported via `fbl::ExportToRawPtr` whose reference
-    /// count ownership is transferred to this function.
-    #[cfg(not(feature = "userspace"))]
+    /// Creates a `PowerDomain` with the given `id`, `cpus`, `energy_model`, and `controller`.
     #[inline]
-    pub unsafe fn create(
-        domain_id: u32,
-        cpu_mask: u64,
-        model: &mut EnergyModel,
-        controller: *mut CppPowerLevelController,
+    pub fn create(
+        id: u32,
+        cpus: u64,
+        energy_model: EnergyModel,
+        controller: PowerLevelControllerHandle,
     ) -> Result<RefPtr<Self>, Status> {
-        // SAFETY: `model` is a valid initialized `EnergyModel`, and the caller guarantees
-        // `controller` was exported via `fbl::ExportToRawPtr` (whose reference count ownership is
-        // transferred to `fbl::ImportFromRawPtr` in `cpp_power_domain_create`).
-        let domain_ptr = unsafe { cpp_power_domain_create(domain_id, cpu_mask, model, controller) };
-        // SAFETY: `domain_ptr` is either null or exported via `fbl::ExportToRawPtr` with an
-        // acquired reference count.
-        unsafe { RefPtr::try_from_raw(domain_ptr) }.ok_or(Status::NO_MEMORY)
+        #[cfg(not(feature = "userspace"))]
+        if cpus > u64::from(cpu_mask_t::MAX) {
+            return Err(Status::INVALID_ARGS);
+        }
+        make_ref_counted!(Self {
+            id: id,
+            cpus: cpus,
+            controller: controller,
+            scheduler_control_enabled: AtomicBool::new(false),
+            energy_model: energy_model,
+            total_normalized_utilization: AtomicI64::new(0),
+        })
+        .map_err(|_| Status::NO_MEMORY)
     }
 
-    /// Creates a new `PowerDomain` with a test `PowerLevelController`.
-    #[cfg(test)]
+    /// Creates a new `PowerDomain` with a default [`TestPowerLevelController`].
+    #[cfg(all(test, feature = "userspace"))]
     #[inline]
     pub fn create_for_test(
         domain_id: u32,
         cpu_mask: u64,
-        model: &mut EnergyModel,
+        model: EnergyModel,
     ) -> Result<RefPtr<Self>, Status> {
-        // SAFETY: `model` is a valid initialized `EnergyModel`.
-        let ptr = unsafe { cpp_power_domain_create_for_test(domain_id, cpu_mask, model) };
-        // SAFETY: `cpp_power_domain_create_for_test` returns either null or a pointer exported via
-        // `fbl::ExportToRawPtr` with an acquired reference count.
-        unsafe { RefPtr::try_from_raw(ptr) }.ok_or(Status::NO_MEMORY)
+        let controller = TestPowerLevelController::create()?;
+        Self::create(domain_id, cpu_mask, model, PowerLevelControllerHandle::from_test(controller))
     }
 
     /// ID representing the relationship between a set of CPUs and a power model.
     #[inline]
-    pub fn id(&self) -> u32 {
-        // SAFETY: `self` is a valid reference to an initialized `PowerDomain`.
-        unsafe { cpp_power_domain_id(self) }
+    pub const fn id(&self) -> u32 {
+        self.id
     }
 
     /// Set of CPUs associated with `model()`.
     #[inline]
-    pub fn cpus(&self) -> u64 {
-        // SAFETY: `self` is a valid reference to an initialized `PowerDomain`.
-        unsafe { cpp_power_domain_cpus(self) }
+    pub const fn cpus(&self) -> u64 {
+        self.cpus
     }
 
     /// Model describing the behavior of the power domain.
     #[inline]
-    pub fn model(&self) -> &EnergyModel {
-        // SAFETY: `self` is a valid reference to an initialized `PowerDomain`, and `model_` lives
-        // inline inside `PowerDomain` for the lifetime of `self`.
-        unsafe { cpp_power_domain_model(self) }
+    pub const fn model(&self) -> &EnergyModel {
+        &self.energy_model
     }
 
     /// The total normalized utilization of the set of processors associated with this power domain.
@@ -1087,15 +1037,15 @@ impl PowerDomain {
     /// accesses and inaccuracy is acceptable.
     #[inline]
     pub fn total_normalized_utilization(&self) -> Utilization {
-        Utilization::from_raw(self.total_normalized_utilization_atomic().load(Ordering::Relaxed))
+        // Relaxed suffices: the value does not need to synchronize with other memory accesses and
+        // inaccuracy is acceptable.
+        Utilization::from_raw(self.total_normalized_utilization.load(Ordering::Relaxed))
     }
 
     /// Handler for transitions where the target level's control interface is not kernel handled.
     #[inline]
-    pub fn controller(&self) -> &CppPowerLevelController {
-        // SAFETY: `self` is a valid reference to an initialized `PowerDomain` whose `controller_`
-        // is non-null (`ZX_DEBUG_ASSERT(controller_ != nullptr)`) and lives as long as `self`.
-        unsafe { cpp_power_domain_controller(self) }
+    pub const fn controller(&self) -> &PowerLevelControllerHandle {
+        &self.controller
     }
 
     /// Returns whether the kernel scheduler should send power level update requests to the
@@ -1110,8 +1060,9 @@ impl PowerDomain {
     /// synchronization, which can't be statically checked internally.
     #[inline]
     pub fn scheduler_control_enabled(&self) -> bool {
-        // SAFETY: `self` is a valid reference to an initialized `PowerDomain`.
-        unsafe { cpp_power_domain_scheduler_control_enabled(self) }
+        // Relaxed suffices: generally synchronized by the lock protecting each `PowerState` as it
+        // is associated with this `PowerDomain`, and atomic only to avoid formal data races.
+        self.scheduler_control_enabled.load(Ordering::Relaxed)
     }
 
     /// Sets whether the kernel scheduler should send power level update requests through the
@@ -1119,21 +1070,19 @@ impl PowerDomain {
     /// confusing tests.
     #[inline]
     pub fn set_scheduler_control_enabled(&self, enabled: bool) {
-        // SAFETY: `self` is a valid reference to an initialized `PowerDomain`.
-        unsafe { cpp_power_domain_set_scheduler_control_enabled(self, enabled) }
+        // Relaxed suffices: generally synchronized by the lock protecting each `PowerState` as it
+        // is associated with this `PowerDomain`, and atomic only to avoid formal data races.
+        self.scheduler_control_enabled.store(enabled, Ordering::Relaxed);
     }
 
-    /// Returns a reference to the atomic `total_normalized_utilization_` counter of `self`.
+    /// Returns a reference to the atomic `total_normalized_utilization` counter of `self`.
     ///
     /// Callers may use `Ordering::Relaxed` for loads and read-modify-write operations (`fetch_add`
     /// and `fetch_sub`) because the domain utilization sum is a standalone heuristic metric that
     /// does not synchronize other memory accesses.
     #[inline]
-    pub(super) fn total_normalized_utilization_atomic(&self) -> &AtomicI64 {
-        // SAFETY: `self` is a valid reference to an initialized `PowerDomain`, and
-        // `total_normalized_utilization_` is an inline `mutable std::atomic<int64_t>` with
-        // identical size and alignment to `AtomicI64`.
-        unsafe { cpp_power_domain_total_normalized_utilization_ptr(self) }
+    pub(super) const fn total_normalized_utilization_atomic(&self) -> &AtomicI64 {
+        &self.total_normalized_utilization
     }
 }
 
@@ -1144,18 +1093,11 @@ pub type ArrayType = [Option<RefPtr<PowerDomain>>; MAX_POWER_DOMAINS];
 /// the power domain registry storage and processor-local caches of the power domain set.
 /// Processor-local caches avoid cross-processor and central lock contention when consulting a
 /// snapshot of the system power domains during sensitive scheduling operations.
-#[repr(C)]
 #[derive(Clone, Default)]
 pub struct PowerDomainSet {
     /// Array of reference-counted power domains in the set.
     domains: ArrayType,
 }
-
-zr::static_assert!(size_of::<Option<RefPtr<PowerDomain>>>() == 8);
-zr::static_assert!(align_of::<Option<RefPtr<PowerDomain>>>() == 8);
-zr::static_assert!(size_of::<PowerDomainSet>() == 32);
-zr::static_assert!(align_of::<PowerDomainSet>() == 8);
-zr::static_assert!(offset_of!(PowerDomainSet, domains) == 0);
 
 impl PowerDomainSet {
     /// Maximum number of power domains supported in a [`PowerDomainSet`].
@@ -1195,52 +1137,46 @@ impl PowerDomainSet {
     /// Validates domain configs, determines system-wide peak rate normalization, creates an
     /// `EnergyModel` for each domain, binds to the corresponding `PDevPowerLevelController`, and
     /// constructs the `PowerDomain` instances.
+    #[cfg(not(feature = "userspace"))]
     pub fn create_from_configs(domain_configs: &[PowerDomainConfig<'_>]) -> Result<Self, Status> {
-        #[cfg(not(feature = "userspace"))]
-        {
-            if domain_configs.is_empty() {
-                return Ok(Self::new());
+        if domain_configs.is_empty() {
+            return Ok(Self::new());
+        }
+        if domain_configs.len() > MAX_POWER_DOMAINS {
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        // Validate configs and find system-wide max processing rate across all domains.
+        let mut max_system_processing_rate = 0u64;
+        for config in domain_configs {
+            if config.cpu_mask == 0 || config.cpu_mask > u64::from(cpu_mask_t::MAX) {
+                return Err(Status::INVALID_ARGS);
             }
-            if domain_configs.len() > MAX_POWER_DOMAINS {
-                return Err(Status::OUT_OF_RANGE);
+            for level in config.active_levels {
+                max_system_processing_rate = max_system_processing_rate.max(level.processing_rate);
             }
+        }
 
-            // Validate configs and find system-wide max processing rate across all domains.
-            let mut max_system_processing_rate = 0u64;
-            for config in domain_configs {
-                if config.cpu_mask == 0 {
-                    return Err(Status::INVALID_ARGS);
-                }
-                for level in config.active_levels {
-                    max_system_processing_rate =
-                        max_system_processing_rate.max(level.processing_rate);
-                }
-            }
+        let mut domain_array: ArrayType = [const { None }; MAX_POWER_DOMAINS];
 
-            let mut domain_array: ArrayType = [const { None }; MAX_POWER_DOMAINS];
-
-            for (i, config) in domain_configs.iter().enumerate() {
-                let mut energy_model =
-                    match EnergyModel::create_from_config(config, max_system_processing_rate) {
-                        Ok(model) => model,
-                        Err(status) => {
-                            dprintf!(
-                                CRITICAL,
-                                "POWER: Failed to create energy model for domain {}: {}\n",
-                                config.domain_id,
-                                status.into_raw()
-                            );
-                            return Err(status);
-                        }
-                    };
-
-                let mut controller: *mut CppPowerLevelController = core::ptr::null_mut();
-                // SAFETY: `&mut controller` is a valid writable pointer that receives a raw
-                // pointer exported via `fbl::ExportToRawPtr` on `ZX_OK`.
-                let status = unsafe {
-                    cpp_pdev_power_level_controller_get(config.domain_id, &mut controller)
+        for (i, config) in domain_configs.iter().enumerate() {
+            let energy_model =
+                match EnergyModel::create_from_config(config, max_system_processing_rate) {
+                    Ok(model) => model,
+                    Err(status) => {
+                        dprintf!(
+                            CRITICAL,
+                            "POWER: Failed to create energy model for domain {}: {}\n",
+                            config.domain_id,
+                            status.into_raw()
+                        );
+                        return Err(status);
+                    }
                 };
-                if let Err(err) = Status::ok(status) {
+
+            let controller = match PDevPowerLevelController::get(config.domain_id) {
+                Ok(controller) => controller,
+                Err(err) => {
                     dprintf!(
                         CRITICAL,
                         "POWER: Failed to get PDevPowerLevelController for domain {}: {}\n",
@@ -1249,41 +1185,31 @@ impl PowerDomainSet {
                     );
                     return Err(err);
                 }
+            };
 
-                // SAFETY: `controller` was exported via `fbl::ExportToRawPtr` by
-                // `cpp_pdev_power_level_controller_get` and ownership of its reference count is
-                // transferred to `PowerDomain::create`.
-                let Ok(domain) = (unsafe {
-                    PowerDomain::create(
-                        config.domain_id,
-                        config.cpu_mask,
-                        &mut energy_model,
-                        controller,
-                    )
-                }) else {
-                    dprintf!(
-                        CRITICAL,
-                        "POWER: Failed to allocate PowerDomain for domain {}\n",
-                        config.domain_id
-                    );
-                    return Err(Status::NO_MEMORY);
-                };
-                domain.set_scheduler_control_enabled(true);
+            let Ok(domain) = PowerDomain::create(
+                config.domain_id,
+                config.cpu_mask,
+                energy_model,
+                PowerLevelControllerHandle::from_pdev(controller),
+            ) else {
+                dprintf!(
+                    CRITICAL,
+                    "POWER: Failed to allocate PowerDomain for domain {}\n",
+                    config.domain_id
+                );
+                return Err(Status::NO_MEMORY);
+            };
+            domain.set_scheduler_control_enabled(true);
 
-                domain_array[i] = Some(domain);
-            }
-
-            Self::create(&domain_array[..domain_configs.len()])
+            domain_array[i] = Some(domain);
         }
-        #[cfg(feature = "userspace")]
-        {
-            let _ = domain_configs;
-            Err(Status::NOT_SUPPORTED)
-        }
+
+        Self::create(&domain_array[..domain_configs.len()])
     }
 
     /// Creates a PowerDomainSet with the given PowerDomain as its only entry for testing.
-    #[cfg(any(test, ktest, feature = "userspace"))]
+    #[cfg(any(test, ktest))]
     #[inline]
     pub fn create_for_test(domain: Option<&RefPtr<PowerDomain>>) -> Self {
         let mut domains = [const { None }; MAX_POWER_DOMAINS];
@@ -1431,104 +1357,81 @@ impl PowerDomainSet {
 }
 
 /// Registers the provided power domain configurations and energy models with the kernel scheduler.
+#[cfg(not(feature = "userspace"))]
 pub fn register_domains(domains: &[PowerDomainConfig<'_>]) -> Result<(), Status> {
-    #[cfg(not(feature = "userspace"))]
-    {
-        let domain_set = match PowerDomainSet::create_from_configs(domains) {
-            Ok(set) => set,
-            Err(status) => {
-                dprintf!(
-                    CRITICAL,
-                    "POWER: Failed to create PowerDomainSet: {}\n",
-                    status.into_raw()
-                );
-                return Err(status);
-            }
-        };
+    let domain_set = match PowerDomainSet::create_from_configs(domains) {
+        Ok(set) => set,
+        Err(status) => {
+            dprintf!(CRITICAL, "POWER: Failed to create PowerDomainSet: {}\n", status.into_raw());
+            return Err(status);
+        }
+    };
 
-        Scheduler::set_power_domain_set(&domain_set);
-        dprintf!(INFO, "POWER: Registered power domains in scheduler\n");
-        Ok(())
-    }
-    #[cfg(feature = "userspace")]
-    {
-        let _ = domains;
-        Err(Status::NOT_SUPPORTED)
-    }
+    Scheduler::set_power_domain_set(&domain_set);
+    dprintf!(INFO, "POWER: Registered power domains in scheduler\n");
+    Ok(())
 }
 
 /// Sets processing rate limits (`min_rate` and `max_rate`) for the CPU cores identified by
 /// `cpu_mask_in`.
+#[cfg(not(feature = "userspace"))]
 pub fn set_rate_limits(cpu_mask_in: u64, min_rate: u64, max_rate: u64) -> Result<(), Status> {
-    #[cfg(not(feature = "userspace"))]
-    {
-        let processor_count = PerCpu::processor_count().min(SMP_MAX_CPUS);
-        let max_cpu_mask =
-            if processor_count >= 64 { u64::MAX } else { (1u64 << processor_count) - 1 };
-        if cpu_mask_in > max_cpu_mask {
-            return Err(Status::INVALID_ARGS);
-        }
-
-        let mut cpu_mask = cpu_mask_in as cpu_mask_t;
-        let cpu_count = cpu_mask.count_ones() as usize;
-        if cpu_count == 0 {
-            return Ok(());
-        }
-
-        let mut limits =
-            Array::<zx_cpu_perf_limit_t>::try_new(cpu_count).map_err(|_| Status::NO_MEMORY)?;
-
-        for i in 0..cpu_count {
-            let cpu = remove_cpu_from_mask(&mut cpu_mask);
-            debug_assert!(cpu != INVALID_CPU);
-            limits[i] = zx_cpu_perf_limit_t {
-                logical_cpu_number: cpu,
-                limit_type: ZX_CPU_PERF_LIMIT_TYPE_RATE,
-                min: min_rate,
-                max: max_rate,
-            };
-        }
-        debug_assert!(cpu_mask == 0);
-
-        // SAFETY: `limits` contains distinct valid logical CPU numbers extracted from `cpu_mask`,
-        // and no scheduler `queue_lock_` is held by the caller.
-        unsafe {
-            Scheduler::update_processing_limits(&limits);
-        }
-        Ok(())
+    zr::static_assert!(SMP_MAX_CPUS <= cpu_mask_t::BITS as usize);
+    let processor_count = PerCpu::processor_count().min(SMP_MAX_CPUS);
+    let max_cpu_mask = if processor_count >= 64 { u64::MAX } else { (1u64 << processor_count) - 1 };
+    if cpu_mask_in > max_cpu_mask {
+        return Err(Status::INVALID_ARGS);
     }
-    #[cfg(feature = "userspace")]
-    {
-        let _ = (cpu_mask_in, min_rate, max_rate);
-        Err(Status::NOT_SUPPORTED)
+
+    let mut cpu_mask = cpu_mask_in as cpu_mask_t;
+    let cpu_count = cpu_mask.count_ones() as usize;
+    if cpu_count == 0 {
+        return Ok(());
     }
+
+    let mut limits =
+        Array::<zx_cpu_perf_limit_t>::try_new(cpu_count).map_err(|_| Status::NO_MEMORY)?;
+
+    for i in 0..cpu_count {
+        let cpu = remove_cpu_from_mask(&mut cpu_mask);
+        debug_assert!(cpu != INVALID_CPU);
+        limits[i] = zx_cpu_perf_limit_t {
+            logical_cpu_number: cpu,
+            limit_type: ZX_CPU_PERF_LIMIT_TYPE_RATE,
+            min: min_rate,
+            max: max_rate,
+        };
+    }
+    debug_assert!(cpu_mask == 0);
+
+    // SAFETY: `limits` contains distinct valid logical CPU numbers extracted from `cpu_mask`,
+    // and no scheduler `queue_lock_` is held by the caller.
+    unsafe {
+        Scheduler::update_processing_limits(&limits);
+    }
+    Ok(())
 }
 
 /// Returns whether early boot performance boosting is enabled via kernel boot options.
+#[cfg(not(feature = "userspace"))]
 #[inline]
 pub fn boot_boost_enabled() -> bool {
-    #[cfg(not(feature = "userspace"))]
-    {
-        let boot_options = boot_options::BootOptions::as_ptr();
-        // SAFETY: If `boot_options` is non-null, it points to the valid global `BootOptions`.
-        if let Some(boot_options) = unsafe { boot_options.as_ref() } {
-            boot_options.power_boot_boost
-        } else {
-            true
-        }
-    }
-    #[cfg(feature = "userspace")]
-    {
+    let boot_options = boot_options::BootOptions::as_ptr();
+    // SAFETY: `BootOptions::as_ptr()` returns either null (before boot options are published) or a
+    // properly aligned pointer to the initialized, immutable `'static` global `BootOptions` with no
+    // mutable aliases.
+    if let Some(boot_options) = unsafe { boot_options.as_ref() } {
+        boot_options.power_boot_boost
+    } else {
         true
     }
 }
 
 /// Unit tests for the processor energy model.
-#[cfg(test)]
+#[cfg(all(test, feature = "userspace"))]
 mod tests {
     use fbl::{RefPtr, Vector};
 
-    use super::super::energy_model_ffi::rust_energy_model_find_active_power_level;
     use super::{
         ActivePowerLevel, ActivePowerLevelConfig, ControlInterface, EnergyModel, IdlePowerModel,
         IdlePowerState, IdlePowerStateConfig, IdleStateFlags,
@@ -1539,12 +1442,12 @@ mod tests {
 
     /// Creates a test `PowerDomain` with 3 idle states, 7 active OPPs, and the given CPU mask.
     fn make_domain(id: u32, cpus: &[u32]) -> RefPtr<PowerDomain> {
-        let mut model = EnergyModel::create_for_test(3, 7);
+        let model = EnergyModel::create_for_test(3, 7);
         let mut mask = 0u64;
         for &cpu in cpus {
             mask |= 1u64 << cpu;
         }
-        PowerDomain::create_for_test(id, mask, &mut model).expect("Failed to create PowerDomain")
+        PowerDomain::create_for_test(id, mask, model).expect("Failed to create PowerDomain")
     }
 
     /// Verifies `ActivePowerLevel::to_processing_rate` and `from_processing_rate`.
@@ -1814,18 +1717,10 @@ mod tests {
         assert!(sorted_active[2].name() == b"opp_high_power");
         for (i, lvl) in sorted_active.iter().enumerate() {
             assert_eq!(lvl.level(), i as u8);
-            assert!(
-                model.find_active_power_level(lvl.control(), lvl.control_argument())
-                    == Some(i as u8)
+            assert_eq!(
+                model.find_active_power_level(lvl.control(), lvl.control_argument()),
+                Some(i as u8),
             );
-            let mut out_idx = u8::MAX;
-            assert!(rust_energy_model_find_active_power_level(
-                &model,
-                lvl.control() as u64,
-                lvl.control_argument(),
-                &mut out_idx,
-            ));
-            assert_eq!(out_idx, i as u8);
         }
         assert!(
             sorted_active[0].processing_rate().raw_value()
@@ -1881,8 +1776,7 @@ mod tests {
         assert_eq!(model.idle_power_nw(99, Some(0)), 0);
 
         assert!(model.find_active_power_level(ControlInterface::CpuDriver, 495).is_none());
-        let mut out_idx = 0u8;
-        assert!(!rust_energy_model_find_active_power_level(&model, 495, 0, &mut out_idx));
+        assert!(ControlInterface::try_from(495).is_err());
     }
 
     /// Verifies active transition remapping across arbitrary sort permutations and ties.
@@ -2629,13 +2523,13 @@ mod tests {
 
 /// Kernel-only unit tests for power domain registration and CPU rate limit validation.
 #[cfg(ktest)]
-#[unittest::suite(name = "power_domain_kernel_rust")]
+#[unittest::suite(name = "power_domain_kernel")]
 mod kernel_tests {
     use unittest::{assert_true, expect_err, expect_true};
 
     use super::{
         ActivePowerLevelConfig, ControlInterface, PerCpu, PowerDomainConfig, PowerDomainSet,
-        SMP_MAX_CPUS, Status, set_rate_limits,
+        SMP_MAX_CPUS, Status, cpu_mask_t, set_rate_limits,
     };
 
     /// Verifies `set_rate_limits` rejects CPU masks with bits beyond `processor_count`.
@@ -2672,6 +2566,15 @@ mod kernel_tests {
             active_transitions: &[],
         }];
         expect_err!(PowerDomainSet::create_from_configs(&zero_mask), Status::INVALID_ARGS);
+
+        let out_of_range_mask = [PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask: 1u64 << cpu_mask_t::BITS,
+            active_levels: &valid_level,
+            idle_states: &[],
+            active_transitions: &[],
+        }];
+        expect_err!(PowerDomainSet::create_from_configs(&out_of_range_mask), Status::INVALID_ARGS);
 
         let empty_levels = [PowerDomainConfig {
             domain_id: 0,

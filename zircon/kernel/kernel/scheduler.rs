@@ -582,19 +582,6 @@ impl ksync::LockClass for SchedulerQueueLockClass {
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    /// Updates the active power level for `domain_id` in the kernel scheduler.
-    ///
-    /// # Safety
-    ///
-    /// `out_mask` must be a valid, non-null, properly aligned writable pointer to a [`CpuMask`]
-    /// for the duration of this call.
-    fn cpp_scheduler_update_power_level(
-        domain_id: u32,
-        controller_id: u64,
-        interface: ControlInterface,
-        arg: u64,
-        out_mask: *mut CpuMask,
-    ) -> Result<(), Status>;
     fn cpp_scheduler_get_queue_lock(
         scheduler: *const Scheduler,
     ) -> *const crate::ksync_kernel::KMonitoredSpinlock<SchedulerQueueLockClass>;
@@ -762,19 +749,53 @@ pub fn get_projected_cpu_stats(cpu_num: CpuNum) -> CpuStats {
     }
 }
 
-/// Updates the active power level for the power domain identified by `domain_id`.
+/// Updates the current power level with the value reported by the power level controller for the
+/// power domain identified by `domain_id`.
 pub fn update_power_level(
     domain_id: u32,
     controller_id: u64,
     interface: ControlInterface,
     arg: u64,
 ) -> Result<CpuMask, Status> {
-    let mut mask = 0;
-    // SAFETY: `mask` is a valid writable `CpuMask` on the stack.
-    unsafe {
-        cpp_scheduler_update_power_level(domain_id, controller_id, interface, arg, &mut mask)
-    }?;
-    Ok(mask)
+    // Resolve the power level and CPU mask from the current CPU's power domain set while holding
+    // `queue_lock_`, without cloning `RefPtr<PowerDomain>` (dropping the final reference while
+    // the caller holds `PostLock` with interrupts disabled would attempt to acquire `TheHeapLock`).
+    let result: Result<(u8, CpuMask), Status> = {
+        let scheduler = &PerCpu::get_current().scheduler;
+        ksync::lock!(let guard = scheduler.queue_lock().lock_with(ksync::source_tag!()));
+        // SAFETY: `guard.token()` was obtained from `scheduler.queue_lock()`, and no mutable
+        // access to `power_state` occurs while the shared reference is live.
+        let power_domain_set = unsafe { scheduler.power_state(guard.token()) }.power_domain_set();
+        if let Some(domain) = power_domain_set.find_by_domain_id(domain_id)
+            && domain.controller().id() == controller_id
+            && domain.controller().control_interface() == interface
+            && let Some(power_level) = domain.model().find_active_power_level(interface, arg)
+        {
+            Ok((power_level, domain.cpus() as CpuMask))
+        } else {
+            core::hint::cold_path();
+            Err(Status::NOT_FOUND)
+        }
+    };
+    let (power_level, mut domain_cpus) = result?;
+
+    // Release check required for soundness of `PerCpu::get(cpu_num)` below, since `PowerDomain`
+    // validates `cpus <= cpu_mask_t::MAX` rather than `< PerCpu::processor_count()`. Checking the
+    // highest set bit once before the loop avoids reloading atomic `PROCESSOR_COUNT` per CPU.
+    let processor_count = PerCpu::processor_count();
+    assert!(domain_cpus == 0 || (domain_cpus.ilog2() as usize) < processor_count);
+
+    let mut cpus_to_reschedule_mask: CpuMask = 0;
+    while domain_cpus != 0 {
+        let cpu_num = remove_cpu_from_mask(&mut domain_cpus);
+        // SAFETY: Every set bit in `domain_cpus` is `< processor_count` per the assertion above.
+        let scheduler = unsafe { &PerCpu::get(cpu_num).scheduler };
+        if scheduler.update_active_power_level(power_level).is_ok() {
+            cpus_to_reschedule_mask |= cpu_num_to_mask(cpu_num);
+        }
+    }
+
+    Ok(cpus_to_reschedule_mask)
 }
 
 /// Indicates whether the CPU stats being updated is for a busy or idle time
@@ -2526,16 +2547,61 @@ pub struct SchedulerPowerStateSnapshot {
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    fn cpp_scheduler_lock_queue(sched: *mut Scheduler);
-    fn cpp_scheduler_unlock_queue(sched: *mut Scheduler);
-    fn cpp_scheduler_lock_queue_irq_save(sched: *mut Scheduler) -> u64;
-    fn cpp_scheduler_unlock_queue_irq_restore(sched: *mut Scheduler, state: u64);
+    /// Acquires `sched`'s `queue_lock_` untracked (interrupts must already be disabled).
+    ///
+    /// # Safety
+    ///
+    /// - `sched` must be non-null, properly aligned, and point to a live, initialized `Scheduler`
+    ///   for the duration of the call.
+    /// - Interrupts must be disabled on the calling CPU, and `sched`'s `queue_lock_` must not
+    ///   already be held by the calling CPU.
+    fn cpp_scheduler_lock_queue(sched: *const Scheduler);
 
+    /// Releases `sched`'s `queue_lock_` untracked.
+    ///
+    /// # Safety
+    ///
+    /// - `sched` must be non-null, properly aligned, and point to a live, initialized `Scheduler`
+    ///   for the duration of the call.
+    /// - Interrupts must be disabled on the calling CPU, `sched`'s `queue_lock_` must currently
+    ///   be held untracked by the calling CPU, and no references guarded by `queue_lock_` may
+    ///   remain live.
+    fn cpp_scheduler_unlock_queue(sched: *const Scheduler);
+
+    /// Disables interrupts and acquires `sched`'s `queue_lock_` untracked, returning the saved
+    /// interrupt state.
+    ///
+    /// # Safety
+    ///
+    /// - `sched` must be non-null, properly aligned, and point to a live, initialized `Scheduler`
+    ///   for the duration of the call.
+    /// - `sched`'s `queue_lock_` must not already be held by the calling CPU.
+    fn cpp_scheduler_lock_queue_irq_save(sched: *const Scheduler) -> u64;
+
+    /// Releases `sched`'s `queue_lock_` untracked and restores interrupt state `state`.
+    ///
+    /// # Safety
+    ///
+    /// - `sched` must be non-null, properly aligned, and point to a live, initialized `Scheduler`
+    ///   for the duration of the call.
+    /// - `sched`'s `queue_lock_` must currently be held untracked by the calling CPU with no live
+    ///   references guarded by `queue_lock_`, and `state` must be the value returned by the
+    ///   matching `cpp_scheduler_lock_queue_irq_save` call on the same CPU.
+    fn cpp_scheduler_unlock_queue_irq_restore(sched: *const Scheduler, state: u64);
+
+    /// Initializes the C++-managed fields of a `Scheduler` in place (`rust_state_`, `queue_lock_`,
+    /// and `rust_tail_.save_state_list`).
+    ///
+    /// # Safety
+    ///
+    /// - `out` must be non-null, properly aligned for `Scheduler`, point to writable storage for
+    ///   one `Scheduler`, and be exclusively accessed for the duration of this call.
+    /// - `*out` must remain pinned in memory after initialization because `RunQueue()` installs
+    ///   self-referential WAVL-tree sentinel pointers.
+    /// - `cpp_scheduler_init` leaves `rust_tail_.power_state` as zero-initialized `OpaqueStorage`;
+    ///   the caller must explicitly write `PowerState::new()` into `tail.power_state` before
+    ///   forming any `&Scheduler` reference or accessing `power_state`.
     fn cpp_scheduler_init(out: *mut MaybeUninit<Scheduler>);
-    fn cpp_scheduler_power_state_post_update_request(
-        sched: *mut Scheduler,
-        request: *const PowerLevelUpdateRequest,
-    ) -> CpuMask;
 }
 
 /// Returns a pointer to the `ChainLock` embedded in `thread`.
@@ -2561,7 +2627,7 @@ fn lookup_power_cost(
     power_domain_set.lookup_power_cost(cpu, rate)
 }
 
-/// Returns the scheduler of `cpu` (`Scheduler::Get(cpu)`).
+/// Returns the scheduler of `cpu`.
 ///
 /// # Safety
 /// `(cpu as usize) < PerCpu::processor_count()`.
@@ -2748,6 +2814,7 @@ pub struct BandwidthReservationEntry {
 }
 
 impl BandwidthReservationEntry {
+    /// Creates an empty, invalid reservation entry.
     #[inline]
     pub const fn new() -> Self {
         Self {
@@ -2757,11 +2824,13 @@ impl BandwidthReservationEntry {
         }
     }
 
+    /// Returns whether this entry currently holds a valid thread reservation.
     #[inline]
     pub const fn is_valid(&self) -> bool {
         self.tid != zx_types::ZX_KOID_INVALID
     }
 
+    /// Marks this entry as invalid.
     #[inline]
     pub fn reset(&mut self) {
         self.tid = zx_types::ZX_KOID_INVALID;
@@ -2919,6 +2988,7 @@ impl<const N: usize> Default for BandwidthReservationCache<N> {
 }
 
 impl<const N: usize> BandwidthReservationCache<N> {
+    /// Creates an empty `BandwidthReservationCache` with no active reservations.
     #[inline]
     pub const fn new() -> Self {
         const { assert!(N > 0) };
@@ -2928,6 +2998,7 @@ impl<const N: usize> BandwidthReservationCache<N> {
         }
     }
 
+    /// Returns the total utilization of the deferred reservations tracked by the cache.
     #[inline]
     pub const fn total_deferred_utilization(&self) -> SchedUtilization {
         self.total_deferred_utilization
@@ -3303,8 +3374,10 @@ pub struct Scheduler {
     pub state: core::cell::UnsafeCell<RustSchedulerState>,
     _cpp_queue_lock:
         core::cell::UnsafeCell<core::mem::MaybeUninit<[u8; CPP_SCHEDULER_QUEUE_LOCK_BYTES]>>,
-    /// C++ constructs and destroys these members (`Scheduler::rust_tail_`), so Rust never drops
-    /// them. Access them through [`Scheduler::tail_ptr`].
+    /// `save_state_list` is initialized by C++ (`cpp_scheduler_init`) and `power_state` is
+    /// initialized by Rust (`Scheduler::init`). `Scheduler` instances live in immortal `PerCpu`
+    /// storage and are never dropped, so `ManuallyDrop` suppresses automatic drops. Access fields
+    /// through [`Scheduler::tail_ptr`].
     tail: core::cell::UnsafeCell<core::mem::ManuallyDrop<RustSchedulerTail>>,
 }
 
@@ -3362,6 +3435,17 @@ zr::static_assert!(
 zr::static_assert!(
     core::mem::align_of::<BandwidthReservationCache<MAX_BANDWIDTH_RESERVATIONS>>() == 8
 );
+zr::static_assert!(core::mem::size_of::<BandwidthReservationCache<4>>() == 104);
+zr::static_assert!(core::mem::align_of::<BandwidthReservationCache<4>>() == 8);
+// `Scheduler::init` relies on C++ zero-initializing `bandwidth_reservation_cache`,
+// `variable_reservation_cache`, and `pending_update_request` as `OpaqueStorage`.
+zr::static_assert!(zx_types::ZX_KOID_INVALID == 0);
+zr::static_assert!(ControlInterface::CpuDriver as u64 == 0);
+
+// Make sure `power_management` and the scheduler fixed-point types stay in sync.
+const _: fn(SchedProcessingRate) -> crate::power_management::ProcessingRate =
+    core::convert::identity;
+const _: fn(SchedUtilization) -> crate::power_management::Utilization = core::convert::identity;
 
 // RustSchedulerState layout assertions
 zr::static_assert!(core::mem::size_of::<RustSchedulerState>() == 800);
@@ -3991,14 +4075,14 @@ impl Scheduler {
     unsafe fn lock_queue(&self) {
         // SAFETY: `self` points to a valid `Scheduler` instance, interrupts are
         // disabled, and `queue_lock_` is not already held.
-        unsafe { cpp_scheduler_lock_queue(self as *const Scheduler as *mut Scheduler) }
+        unsafe { cpp_scheduler_lock_queue(self) }
     }
 
     /// # Safety
     /// The caller must ensure that `queue_lock_` is currently held by the current CPU.
     unsafe fn unlock_queue(&self) {
         // SAFETY: `self` points to a valid `Scheduler` instance with `queue_lock_` held.
-        unsafe { cpp_scheduler_unlock_queue(self as *const Scheduler as *mut Scheduler) }
+        unsafe { cpp_scheduler_unlock_queue(self) }
     }
 
     /// Updates a segment of the CPU stats idle or busy timelines.
@@ -5312,23 +5396,59 @@ impl Scheduler {
     ///
     /// # Safety
     ///
-    /// The caller must hold this scheduler's `queue_lock_` with interrupts disabled,
-    /// and any caller invariants must tolerate `queue_lock_` being temporarily released
-    /// and re-acquired.
+    /// - The caller must hold this scheduler's `queue_lock_` **untracked** (via `lock_queue` /
+    ///   `QueueLockGuard`, not via lockdep-tracked `ksync::lock!`) with interrupts disabled.
+    /// - No other scheduler `queue_lock_` or power-controller lock may be held on the current CPU.
+    /// - Any caller invariants must tolerate `queue_lock_` being temporarily released and
+    ///   re-acquired.
+    #[inline]
     unsafe fn send_pending_power_level_request(&self) -> CpuMask {
-        let state = self.state.get();
+        // Fast path kept inline in hot callers (`reschedule_common`, `unblock_common`) so the
+        // common no-pending-request case executes a single flag load without an out-of-line call
+        // or SafeStack/ShadowCallStack frame setup.
         // SAFETY: `queue_lock_` is held by the caller.
-        if !unsafe { (*state).power_level_control.has_pending_update_request } {
+        if !unsafe { (*self.state.get()).power_level_control.has_pending_update_request } {
             return 0;
         }
-        // SAFETY: `self` is valid and `queue_lock_` is held by the caller.
-        if !unsafe { (*self.tail_ptr()).power_state.is_serving() } {
+        core::hint::cold_path();
+        // SAFETY: Preconditions are forwarded from the caller.
+        unsafe { self.send_pending_power_level_request_slow() }
+    }
+
+    /// Slow path of [`Self::send_pending_power_level_request`], outlined so the 32-byte
+    /// `PowerLevelUpdateRequest` copy, controller `post`, and `kernel_oops!` stay off hot
+    /// reschedule and wakeup paths.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::send_pending_power_level_request`].
+    #[cold]
+    #[inline(never)]
+    unsafe fn send_pending_power_level_request_slow(&self) -> CpuMask {
+        // Latch a reference to the domain's controller while `queue_lock_` is still held.
+        // `power_state` is guarded by `queue_lock_`, and a concurrent
+        // `Scheduler::exchange_power_domain_set` on another CPU could otherwise replace or clear
+        // the domain while the lock is dropped below. Only the controller is needed to post the
+        // request.
+        // SAFETY: `self.tail_ptr()` points to `self`'s initialized `RustSchedulerTail`,
+        // `queue_lock_` is held exclusively preventing mutable aliases, and the temporary
+        // `&PowerState` borrow ends before `self.unlock_queue()` below.
+        let Some(controller) = (unsafe {
+            (*self.tail_ptr())
+                .power_state
+                .domain()
+                .as_ref()
+                .filter(|domain| domain.controller().is_serving())
+                .map(|domain| domain.controller().clone())
+        }) else {
             return 0;
-        }
-        // Move the pending request into a local copy, leaving the pending request
-        // member cleared before releasing the queue lock.
+        };
+
+        // Move the pending request into a local copy, leaving the pending request member cleared
+        // before releasing the queue lock.
         // SAFETY: `queue_lock_` is held by the caller.
         let request = unsafe {
+            let state = self.state.get();
             (*state).power_level_control.has_pending_update_request = false;
             (*state).power_level_control.pending_update_request
         };
@@ -5340,16 +5460,40 @@ impl Scheduler {
             "control_argument" => request.control_argument,
         );
 
-        // SAFETY: `queue_lock_` is held by the caller with interrupts disabled.
-        // `cpp_scheduler_power_state_post_update_request` latches the power domain
-        // under `queue_lock_`, releases the lock around the post (which may acquire
-        // other CPUs' `queue_lock_`s), and re-acquires it before returning.
-        let cpus_to_reschedule_mask = unsafe {
-            cpp_scheduler_power_state_post_update_request(
-                self as *const Scheduler as *mut Scheduler,
-                &request,
-            )
+        // SAFETY: `queue_lock_` is held untracked by the caller with interrupts disabled.
+        // Temporarily release `queue_lock_` around `controller.post` (which may acquire other
+        // CPUs' `queue_lock_`s) and re-acquire it below before returning.
+        unsafe {
+            self.unlock_queue();
+        }
+
+        let cpus_to_reschedule_mask = match controller.post(&request) {
+            Ok(mask) => mask,
+            Err(status) => {
+                core::hint::cold_path();
+                debug::kernel_oops!(
+                    "Failed to set OPP: domain_id={} control_argument={}: {}\n",
+                    request.domain_id,
+                    request.control_argument,
+                    status.into_raw(),
+                );
+                0
+            }
         };
+
+        // Drop the reference before re-acquiring `queue_lock_` to keep the atomic refcount
+        // decrement out of the critical section. Because interrupts are still disabled and a
+        // `ChainLockTransaction` is active, this drop must never release the final reference (which
+        // would acquire `TheHeapLock`); callers removing or replacing domains enforce this by
+        // synchronizing via `mp::sync_exec(MpIpiTarget::All, ...)` before dropping their own
+        // references.
+        drop(controller);
+
+        // SAFETY: `queue_lock_` was released above with interrupts disabled; re-acquire it
+        // untracked to restore the caller's lock invariant before returning.
+        unsafe {
+            self.lock_queue();
+        }
 
         ktrace::end_scope!(
             trace,
@@ -5449,15 +5593,8 @@ impl Scheduler {
     /// Called by the power level controller server (e.g. the userspace component servicing the
     /// kernel power level control interface) for the domain associated with this scheduler to
     /// acknowledge that a power level request has been completed.
-    ///
-    /// # Safety
-    ///
-    /// `self` must be a valid `Scheduler` and its `queue_lock_` must not already be held
-    /// by the current CPU.
-    pub unsafe fn update_active_power_level(&self, power_level: u8) -> zx_types::zx_status_t {
-        let sched_mut = core::ptr::from_ref(self).cast_mut();
-        // SAFETY: `self` is valid and `queue_lock_` is not already held by the current CPU.
-        let _guard = unsafe { QueueLockIrqSaveGuard::acquire(sched_mut) };
+    pub fn update_active_power_level(&self, power_level: u8) -> Result<(), Status> {
+        ksync::lock!(let _guard = self.queue_lock().lock_with(ksync::source_tag!()));
 
         let trace = local_ktrace_begin_scope!(
             COMMON,
@@ -5466,9 +5603,11 @@ impl Scheduler {
             "power_level" => power_level as u32,
         );
 
-        // SAFETY: `_guard` holds `queue_lock_`, serializing access to `power_state` and
-        // `power_level_control`.
-        let status = unsafe {
+        // SAFETY: `_guard` holds `self.queue_lock_` with interrupts disabled, serializing access
+        // to the initialized `tail_ptr()` (`power_state`) and `state` (`power_level_control`).
+        // The temporary `&mut PowerState` borrow ends before `&PowerState` is formed for
+        // `active_processing_rate()`, and no `&mut RustSchedulerState` is formed.
+        let result = unsafe {
             let tail = self.tail_ptr();
             match (*tail).power_state.update_active_power_level(power_level) {
                 Ok(()) => {
@@ -5476,12 +5615,13 @@ impl Scheduler {
                     (*state).power_level_control.updated_processing_rate =
                         (*tail).power_state.active_processing_rate();
                     (*state).power_level_control.has_pending_power_coefficient_update = true;
-                    zx_types::ZX_OK
+                    Ok(())
                 }
-                Err(status) => status.into_raw(),
+                Err(status) => Err(status),
             }
         };
-        // SAFETY: `_guard` still holds `queue_lock_`, which guards `power_level_control`.
+        // SAFETY: `_guard` still holds `self.queue_lock_`, serializing access to the initialized
+        // `power_level_control` field with no active mutable aliases.
         let power_level_control = unsafe { &(*self.state.get()).power_level_control };
         ktrace::end_scope!(
             trace,
@@ -5490,7 +5630,7 @@ impl Scheduler {
                 Self::round_1000(power_level_control.updated_processing_rate) as u32,
         );
 
-        status
+        result
     }
 
     /// Sets the processing rate on systems that don't provide an energy model and manage OPPs
@@ -5562,7 +5702,30 @@ impl Scheduler {
     /// Constructs a default `Scheduler` instance in place.
     #[inline]
     pub fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
-        zr::pin_init_ffi!(cpp_scheduler_init)
+        // SAFETY:
+        // - `pin_init_from_closure` provides a non-null, properly aligned, exclusively writable
+        //   `slot` for one `Scheduler` that remains pinned after initialization
+        //   (`Scheduler: !Unpin` via `RunQueue` = `WavlTree`). `MaybeUninit<Scheduler>` is
+        //   `#[repr(transparent)]` and layout-compatible with `ffi::Uninitialized<Scheduler>`,
+        //   discharging `cpp_scheduler_init`'s safety preconditions.
+        // - `cpp_scheduler_init` initializes the C++-managed fields (`rust_state_`, `queue_lock_`,
+        //   and `rust_tail_.save_state_list`) in `slot`. `bandwidth_reservation_cache`,
+        //   `variable_reservation_cache`, and `pending_update_request` are zero-initialized as
+        //   `OpaqueStorage`, which matches their Rust defaults (`ZX_KOID_INVALID == 0` and
+        //   `ControlInterface::CpuDriver as u64 == 0`, statically asserted above).
+        // - `rust_tail_.power_state` is `OpaqueStorage` in C++, so we explicitly write
+        //   `PowerState::new()` into it without assuming `Option<u8>::None` is all-zero bytes.
+        // - `(&raw mut (*slot).tail).cast::<RustSchedulerTail>()` preserves write provenance and
+        //   is valid because both `UnsafeCell` and `ManuallyDrop` are `#[repr(transparent)]`,
+        //   avoiding forming any Rust reference to `power_state` before it is initialized.
+        unsafe {
+            pin_init::pin_init_from_closure(move |slot: *mut Self| {
+                cpp_scheduler_init(slot.cast());
+                let tail_ptr = (&raw mut (*slot).tail).cast::<RustSchedulerTail>();
+                (&raw mut (*tail_ptr).power_state).write(PowerState::new());
+                Ok(())
+            })
+        }
     }
 
     /// Sets the logical CPU number associated with this `Scheduler` instance during construction.
@@ -5652,7 +5815,7 @@ impl Scheduler {
     /// # Safety
     ///
     /// The caller must ensure `_token` was obtained from locking `self.queue_lock()`, and that no
-    /// mutable access to `self`'s `power_state` (e.g., via C++ FFI) occurs for the lifetime `'a`.
+    /// mutable access to `self`'s `power_state` occurs for the lifetime `'a`.
     #[inline]
     unsafe fn power_state<'a>(
         &'a self,
@@ -5683,8 +5846,36 @@ impl Scheduler {
 
     /// Sets the power domain set for all CPUs.
     pub fn set_power_domain_set(power_domain_set: &PowerDomainSet) {
+        let mut replaced: fbl::Vector<PowerDomainSet> = fbl::Vector::new();
         for (_cpu_num, percpu) in PerCpu::iter() {
-            percpu.scheduler.exchange_power_domain_set(power_domain_set.clone());
+            let old = percpu.scheduler.exchange_power_domain_set(power_domain_set.clone());
+            if !old.is_empty() {
+                if replaced.reserve(PerCpu::processor_count()).is_ok() {
+                    let _ = replaced.push_back(old);
+                } else {
+                    // OOM fallback: wait for all CPUs to exit any interrupt-disabled
+                    // `send_pending_power_level_request` while `old` is still alive, then drop it.
+                    // SAFETY: `target` is `MpIpiTarget::All` (not `MpIpiTarget::AllButLocal`), so
+                    // `mp::sync_exec` does not require interrupts to be disabled on the calling
+                    // CPU.
+                    unsafe {
+                        super::mp::sync_exec(super::mp::MpIpiTarget::All, 0, || {});
+                    }
+                    drop(old);
+                }
+            }
+        }
+        if !replaced.is_empty() {
+            // Wait for all online CPUs to pass an interrupt-enabled quiescent point before
+            // dropping replaced `PowerDomainSet`s so no in-flight
+            // `send_pending_power_level_request` can release the final `RefPtr` with interrupts
+            // disabled.
+            //
+            // SAFETY: `target` is `MpIpiTarget::All` (not `MpIpiTarget::AllButLocal`), so
+            // `mp::sync_exec` does not require interrupts to be disabled on the calling CPU.
+            unsafe {
+                super::mp::sync_exec(super::mp::MpIpiTarget::All, 0, || {});
+            }
         }
     }
 
@@ -10064,8 +10255,12 @@ impl Scheduler {
     /// Updates bandwidth reservation cache and power level control during reschedule.
     ///
     /// # Safety
-    /// The caller must ensure `self` is the current CPU's `Scheduler` with
-    /// interrupts disabled and `queue_lock_` held (`TA_REQ(queue_lock_)`).
+    ///
+    /// - `self` must be the current CPU's `Scheduler` with interrupts disabled and `queue_lock_`
+    ///   held **untracked** (via `cpp_scheduler_lock_queue` / `lock_queue` / `QueueLockGuard`, not
+    ///   via lockdep-tracked `ksync::lock!`) (`TA_REQ(queue_lock_)`).
+    /// - No other scheduler `queue_lock_` or power-controller lock may be held on the current CPU.
+    /// - Caller invariants must tolerate `queue_lock_` being temporarily released and re-acquired.
     unsafe fn reschedule_power_control(&self, now: SchedTime, next_is_idle: bool) {
         // SAFETY: `self`'s `queue_lock_` is held by the caller.
         if unsafe { self.power_level_control_is_enabled() } {
@@ -10119,7 +10314,10 @@ impl Scheduler {
                 unsafe { self.trace_fair_demand() };
             }
 
-            // SAFETY: `self`'s `queue_lock_` is held with interrupts disabled.
+            // SAFETY: Caller guarantees `self`'s `queue_lock_` is held untracked with interrupts
+            // disabled, no other `queue_lock_` or power-controller lock is held on the current CPU,
+            // and caller invariants tolerate `queue_lock_` being temporarily released and
+            // re-acquired by `send_pending_power_level_request`.
             unsafe {
                 // Evaluate changing the processing rate when the required utilization
                 // moves outside the bounds of the current power level. All of the
@@ -10592,8 +10790,11 @@ impl Scheduler {
 
         let next_thread = result.next_thread;
         let (curr_is_idle, next_is_idle) = (result.curr_is_idle, result.next_is_idle);
-        // SAFETY: `self` is the current CPU's `Scheduler` with interrupts disabled and
-        // `queue_lock_` held.
+        // SAFETY: `self` is the current CPU's `Scheduler` with interrupts disabled, `queue_lock_`
+        // is held untracked (acquired via `cpp_scheduler_lock_queue` above), no other `queue_lock_`
+        // or power-controller lock is held on the current CPU (`num_spinlocks_held() == 0` on
+        // entry), and `reschedule_common` tolerates `queue_lock_` being temporarily released and
+        // re-acquired before updating the processing rate and CPU stats below.
         unsafe {
             self.reschedule_power_control(now, next_is_idle);
         }
@@ -15860,17 +16061,6 @@ static FAIR_STARVATION_DUMP_POOL: FairStarvationDumpPool = FairStarvationDumpPoo
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_scheduler_peek_active_mask() -> CpuMask {
     peek_active_mask()
-}
-
-/// # Safety
-/// `sched` must be valid and its `queue_lock_` must NOT be held.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_scheduler_update_active_power_level(
-    sched: *mut Scheduler,
-    power_level: u8,
-) -> zx_types::zx_status_t {
-    // SAFETY: Forwarded from the caller.
-    unsafe { (*sched).update_active_power_level(power_level) }
 }
 
 /// Blocks `current_thread` in the scheduler.
