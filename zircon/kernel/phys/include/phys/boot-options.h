@@ -15,15 +15,12 @@
 
 struct BootOptions;
 
-// Before this BootOptions::Get() returns nullptr.  It's called just before the
-// BootOptions will be properly filled.
-void InstallBootOptions(const BootOptions*);
-
 // Sets the given boot-options with the specifications encoded in the given ZBI, as well in an
 // additional legacy command-line when relevant.
 //
 // This function does not explicitly modify global state. It is the
-// responsibility of the caller to use InstallBootOptions() and to install
+// responsibility of the caller to pass BootOptions::GetMut() if the global
+// instance is to be set and to install
 // `SetUartDriver(boot_options.serial)` as the console (see
 // <phys/output/stdout.h>).
 //

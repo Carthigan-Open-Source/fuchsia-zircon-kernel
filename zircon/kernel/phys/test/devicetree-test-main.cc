@@ -43,8 +43,7 @@ void CppPhysMain(void* flat_devicetree_blob, arch::EarlyTicks ticks) {
   boot_shim::DevicetreeChosenNodeMatcher<> chosen("devicetree-test-main", stdout);
   ZX_ASSERT(devicetree::Match(fdt, chosen));
 
-  static BootOptions boot_options;
-  InstallBootOptions(&boot_options);
+  BootOptions& boot_options = BootOptions::GetMut();
 
   if (auto uart_config = chosen.uart_config()) {
     boot_options.serial = *uart_config;

@@ -47,7 +47,7 @@ extern "C" {
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 
 FFI_ALWAYS_INLINE void cpp_boot_options_show(bool defaults, FILE* out) {
-  BootOptions::Get()->Show(defaults, out);
+  BootOptions::Get().Show(defaults, out);
 }
 
 }  // extern "C"

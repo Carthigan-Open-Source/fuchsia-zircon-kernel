@@ -43,7 +43,7 @@ bool EnableMmu(const BootOptions& boot_options) {
 
 void InitMemoryFromRanges(ktl::span<memalloc::Range> ranges,
                           ktl::span<memalloc::Range> special_ranges, AddressSpace* aspace) {
-  const bool enable_mmu = aspace && (!BootOptions::Get() || EnableMmu(*BootOptions::Get()));
+  const bool enable_mmu = aspace && EnableMmu(BootOptions::Get());
 
   // We page-align the special ranges (rounding down start addresses and
   // rounding up sizes) since these ranges in practice are handed off to the
@@ -72,10 +72,10 @@ void InitMemoryFromRanges(ktl::span<memalloc::Range> ranges,
   // Now that memory is accounted for, truncate the address range before any
   // further allocations.
   memalloc::Pool& pool = Allocation::GetPool();
-  if (BootOptions::Get() && BootOptions::Get()->memory_limit_mb > 0) {
+  if (BootOptions::Get().memory_limit_mb > 0) {
     constexpr uint64_t kBytesPerMib = 0x100'000;
     uint64_t limit_mb = ktl::min(ktl::numeric_limits<uint64_t>::max() / kBytesPerMib,
-                                 BootOptions::Get()->memory_limit_mb);
+                                 BootOptions::Get().memory_limit_mb);
     ZX_ASSERT(pool.TruncateTotalRam(kBytesPerMib * limit_mb).is_ok());
   }
 

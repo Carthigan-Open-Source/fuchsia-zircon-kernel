@@ -9,7 +9,6 @@
 #include <stdio.h>
 
 #include <ktl/utility.h>
-#include <phys/boot-options.h>
 #include <phys/output/stdout.h>
 #include <phys/output/uart.h>
 #include <phys/runtime/main.h>
@@ -24,9 +23,7 @@ void CppPhysMain(void* bootloader_data, arch::EarlyTicks ticks) {
   UartDriver& uart = SetUartDriver(uart::qemu::kConfig);
   gPhysStdout.set_console(FILE{&uart});
 
-  static BootOptions boot_opts;
-  boot_opts.serial = uart::qemu::kConfig;
-  InstallBootOptions(&boot_opts);
+  BootOptions::GetMut().serial = uart::qemu::kConfig;
 
   // Early boot may have filled the screen with logs. Add a newline to
   // terminate any previous line, and another newline to leave a blank.

@@ -59,7 +59,7 @@ constexpr ktl::string_view kElfPhysKernel = "vmzircon";
 
 void LogSerial(FILE* out = stdout) {
   fprintf(out, "%s: Console configured as ", ProgramName());
-  BootOptions::Get()->Show("kernel.serial"sv, false, out);
+  BootOptions::Get().Show("kernel.serial"sv, false, out);
 }
 
 void PatchElfKernel(ElfImage& kernel, const ArchPatchInfo& patch_info) {

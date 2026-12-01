@@ -594,7 +594,10 @@ void BootOptions::PrintValue(const X86WallclockType& value, FILE* out) {
 #endif  // BOOT_OPTIONS_GENERATOR || defined(__x86_64__)
 
 #ifdef _KERNEL
-const BootOptions* BootOptions::Get() { return rust_boot_options_get(); }
+
+extern "C" FFI_ALWAYS_INLINE const BootOptions* cpp_boot_options_get() {
+  return &BootOptions::Get();
+}
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 extern "C" FFI_ALWAYS_INLINE void cpp_boot_options_set_many(BootOptions* opts, const char* ptr,

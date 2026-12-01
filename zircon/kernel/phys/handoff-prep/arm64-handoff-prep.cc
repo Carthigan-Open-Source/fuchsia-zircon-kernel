@@ -120,10 +120,10 @@ Arm64AlternateVbar AutoAlternateVbar() {
 }
 
 Arm64AlternateVbar GetAlternateVbar() {
-  if (BootOptions::Get()->arm64_alternate_vbar == Arm64AlternateVbar::kAuto) {
+  if (BootOptions::Get().arm64_alternate_vbar == Arm64AlternateVbar::kAuto) {
     return AutoAlternateVbar();
   }
-  return BootOptions::Get()->arm64_alternate_vbar;
+  return BootOptions::Get().arm64_alternate_vbar;
 }
 
 bool HasLseAtomics() {
@@ -141,7 +141,7 @@ Arm64Atomics AutoAtomics() {
 }
 
 Arm64Atomics UseAtomics() {
-  Arm64Atomics choice = BootOptions::Get()->arm64_atomics;
+  Arm64Atomics choice = BootOptions::Get().arm64_atomics;
   switch (choice) {
     case Arm64Atomics::kAuto:
       return AutoAtomics();

@@ -269,9 +269,9 @@ uint64_t GetRandomSeed(auto& zbi) {
   }
 
   // Otherwise use the command-line data if available.
-  if (BootOptions::Get()->entropy_mixin.len > 0) {
-    return ParseHex(ktl::string_view{BootOptions::Get()->entropy_mixin.c_str(),
-                                     ktl::min<size_t>(16, BootOptions::Get()->entropy_mixin.len)});
+  if (BootOptions::Get().entropy_mixin.len > 0) {
+    return ParseHex(ktl::string_view{BootOptions::Get().entropy_mixin.c_str(),
+                                     ktl::min<size_t>(16, BootOptions::Get().entropy_mixin.len)});
   }
 
   // Try hardware entropy if available, but only if it delivers before long.

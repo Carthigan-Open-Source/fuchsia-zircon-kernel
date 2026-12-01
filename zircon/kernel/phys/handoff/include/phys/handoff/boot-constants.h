@@ -37,7 +37,8 @@ struct BootConstants {
   uintptr_t kernel_physical_load_address = 0;
 
   // Boot options as parsed (modulo redacted kernel.entropy-mixin).  In the
-  // kernel proper, BootOptions::Get() just returns boot_options.get().
+  // kernel proper, BootOptions::Get() just returns *boot_options, which is
+  // always set.
   PhysHandoffPermanentPtr<const BootOptions> boot_options;
 
   // ZBI_TYPE_HW_REBOOT_REASON payload (or as initialized if no ZBI item).

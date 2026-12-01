@@ -22,8 +22,7 @@ void CppPhysMain(void* zbi_ptr, arch::EarlyTicks ticks) {
   // Perform any architecture-specific set-up dependent on machine state.
   ArchSetUpCpu();
 
-  static BootOptions boot_options;
-  InstallBootOptions(&boot_options);
+  BootOptions& boot_options = BootOptions::GetMut();
 
   // Move default uart into the boot options, so its properly overriden (if any) by the different
   // boot options below.

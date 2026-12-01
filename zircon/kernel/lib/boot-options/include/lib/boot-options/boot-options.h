@@ -30,22 +30,35 @@
 #endif
 
 struct BootOptions;
+
 #ifdef _KERNEL
 extern "C" {
-const BootOptions* rust_boot_options_get();
-void cpp_boot_options_set_many(BootOptions* opts, const char* ptr, size_t len);
+const BootOptions* cpp_boot_options_get();
 int cpp_boot_options_show_key(const BootOptions* opts, const char* ptr, size_t len);
 void cpp_boot_options_show_all(const BootOptions* opts);
 }
 #endif
 
 struct BootOptions {
-  // This returns the only instance of BootOptions that ever exists outside
-  // test code.  It's implemented separately in phys and kernel proper: phys
-  // creates and fills it as well as using it, then hands it off to the kernel,
-  // which only reads it.  It returns nullptr in very early phys initialization
-  // code.  Once the options are parsed, it always returns the same object.
-  [[gnu::const]] static const BootOptions* Get();
+  // This returns the only instance of BootOptions that is expected to live
+  // outside of test code. Where that instance lives is a compile-time matter
+  // of the environment:
+  //
+  //  * In phys, the library itself provides constant-initialized static
+  //    storage.  The instance holds default values until the options are
+  //    parsed, and is filled via GetMut().
+  //
+  //  * In the kernel proper, the instance is the one physboot handed off via
+  //    kBootConstants; it is only ever read.
+  //
+  // Either way it is always valid and always the same object.  Elsewhere
+  // (e.g., userland and host code) there is no global instance at all and this
+  // is not defined.
+  [[gnu::const]] static const BootOptions& Get();
+
+  // This returns the same object as Get(), for direct mutation.  It is only
+  // defined where the library provides the storage (i.e., in phys).
+  [[gnu::const]] static BootOptions& GetMut();
 
   // General string values get this done to each character.
   static constexpr char SanitizeChar(char c) {

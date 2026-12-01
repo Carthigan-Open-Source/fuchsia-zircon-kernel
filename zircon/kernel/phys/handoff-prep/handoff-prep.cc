@@ -196,7 +196,7 @@ HandoffPrep::HandoffPrep(ElfImage kernel, AddressSpace aspace)
       .kernel_physical_load_address = kernel_.physical_load_address(),
 
       // The flag compiled into the kernel proper can override the boot option.
-      .bypass_debuglog = abi_spec_->always_bypass_debuglog || BootOptions::Get()->bypass_debuglog,
+      .bypass_debuglog = abi_spec_->always_bypass_debuglog || BootOptions::Get().bypass_debuglog,
   };
 
   // Other methods will fill in more values via boot_constants_, which points
@@ -449,7 +449,7 @@ void HandoffPrep::PublishLog(ktl::string_view name, Log&& log) {
 void HandoffPrep::UsePackageFiles(KernelStorage::Bootfs kernel_package) {
   auto& pool = Allocation::GetPool();
   const size_t page_size = AddressSpace::PageSize();
-  const ktl::string_view userboot = BootOptions::Get()->userboot.data();
+  const ktl::string_view userboot = BootOptions::Get().userboot.data();
   for (auto it = kernel_package.begin(); it != kernel_package.end(); ++it) {
     ktl::span data = it->data;
     uintptr_t start = reinterpret_cast<uintptr_t>(data.data());
@@ -541,7 +541,7 @@ PhysElfImage HandoffPrep::MakePhysElfImage(KernelStorage::Bootfs::iterator file,
   // Hand off a copy of the boot options first.  The copy is prepared for the
   // kernel alone: fix-ups made to it need not be reflected in the instance
   // that BootOptions::Get() continues to return here.
-  BootOptions& handoff_options = HandoffBootOptions(*BootOptions::Get());
+  BootOptions& handoff_options = HandoffBootOptions(BootOptions::Get());
 
   UsePackageFiles(kernel_package);
 
@@ -574,7 +574,7 @@ PhysElfImage HandoffPrep::MakePhysElfImage(KernelStorage::Bootfs::iterator file,
          static_cast<int>(kMachineFileName.size()), kMachineFileName.data(),
          abi_spec_->text_start.address());
 
-  if (BootOptions::Get()->debug_boot_spin) {
+  if (BootOptions::Get().debug_boot_spin) {
     if (!abi_spec_->debug_boot_spin_ready) {
       ZX_PANIC("kernel.debug.boot-spin set with a kernel compiled without it");
     }
