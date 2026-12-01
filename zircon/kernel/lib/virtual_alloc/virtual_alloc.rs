@@ -732,13 +732,14 @@ impl VirtualAlloc {
                 current_page.move_next();
             }
 
-            // SAFETY: `vaddr + mapped_count * page::SIZE` is an unmapped range owned by this
-            // `VirtualAlloc`, and `paddrs` contains `map_pages` valid physical addresses.
+            // SAFETY: The kernel `ArchVmAspace` is initialized and non-unified. The `map_pages`
+            // pages at `vaddr + *mapped_count * page::SIZE` are an unmapped range owned by this
+            // `VirtualAlloc` within the kernel aspace. `paddrs[..map_pages]` holds pages allocated
+            // from the PMM. `existing_action` is `Error`.
             unsafe {
                 VmAspace::kernel_aspace().arch_aspace().map(
                     vaddr + *mapped_count * page::SIZE,
-                    paddrs.as_mut_ptr(),
-                    map_pages,
+                    &paddrs[..map_pages],
                     MMU_FLAGS,
                     ExistingEntryAction::Error,
                 )?;
@@ -857,6 +858,7 @@ mod tests {
     use crate::vm::vm_address_region::{VmAddressRegion, flag as vmar_flag};
     use crate::vm::vm_aspace::VmAspace;
     use core::ops::Deref;
+    use core::slice;
     use core::sync::atomic::{AtomicU64, Ordering};
     use fbl::RefPtr;
     use pin_init::stack_pin_init;
@@ -1228,15 +1230,15 @@ mod tests {
         alloc.free_pages(vaddr, 250);
 
         // Let's map our own page towards the end of the allocation.
-        let (_page, mut page_paddr) = unwrap_ok!(OwnedPage::alloc(0));
+        let (_page, page_paddr) = unwrap_ok!(OwnedPage::alloc(0));
 
-        // SAFETY: `vaddr + 240 * page::SIZE` is within `vmar` and unmapped, and `page_paddr` is
-        // valid.
+        // SAFETY: The kernel `ArchVmAspace` is initialized and non-unified. The page at
+        // `vaddr + 240 * page::SIZE` is unmapped and within `vmar`, which lies within the kernel
+        // aspace. `page_paddr` is a page allocated from the PMM. `existing_action` is `Error`.
         expect_ok!(unsafe {
             VmAspace::kernel_aspace().arch_aspace().map(
                 vaddr + 240 * page::SIZE,
-                &mut page_paddr,
-                1,
+                slice::from_ref(&page_paddr),
                 ARCH_MMU_FLAG_CACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
                 ExistingEntryAction::Error,
             )

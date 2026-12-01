@@ -114,7 +114,7 @@ class ArmArchVmAspace final : public ArchVmAspaceInterface {
   zx_status_t Destroy() override { return rust_arm64_aspace_destroy(rust_aspace_); }
 
   // main methods
-  zx_status_t Map(vaddr_t vaddr, paddr_t* phys, size_t count, arch_mmu_flags_t mmu_flags,
+  zx_status_t Map(vaddr_t vaddr, const paddr_t* phys, size_t count, arch_mmu_flags_t mmu_flags,
                   ExistingEntryAction existing_action) override {
     return rust_arm64_aspace_map(rust_aspace_, vaddr, phys, count, mmu_flags, existing_action);
   }

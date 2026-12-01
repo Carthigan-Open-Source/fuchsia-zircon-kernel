@@ -131,8 +131,8 @@ class ArchVmAspaceInterface {
     Error,
     Upgrade,
   };
-  virtual zx_status_t Map(vaddr_t vaddr, paddr_t* phys, size_t count, arch_mmu_flags_t mmu_flags,
-                          ExistingEntryAction existing_action) = 0;
+  virtual zx_status_t Map(vaddr_t vaddr, const paddr_t* phys, size_t count,
+                          arch_mmu_flags_t mmu_flags, ExistingEntryAction existing_action) = 0;
 
   // Options for unmapping the given virtual address range.
   // ArchUnmapOptions::Enlarge controls whether the unmap region can be extended to be larger, or if

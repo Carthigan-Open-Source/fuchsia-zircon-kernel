@@ -3149,6 +3149,7 @@ impl VmMapping {
                     }
 
                     // SAFETY: The object lock is held until `coalescer` is dropped.
+                    // `existing_entry_action` is not `Upgrade`.
                     let mut coalescer = unsafe {
                         VmMappingCoalescer::<16>::new(
                             self,
@@ -3242,6 +3243,7 @@ impl VmMapping {
                     // range.
                     debug_assert!(!phys.is_resizable());
                     // SAFETY: The object lock is held until `coalescer` is dropped.
+                    // `existing_entry_action` is not `Upgrade`.
                     let mut coalescer = unsafe {
                         VmMappingCoalescer::<16>::new(
                             self,
@@ -3680,7 +3682,8 @@ impl VmMapping {
         let currently_faulting_len = (num_required_pages * kernel_page::SIZE) as u64;
         let fault = |currently_faulting: &CurrentlyFaulting<'_>,
                      token: &mut LockToken<'_, VmObjectLockClass>| {
-            // SAFETY: The object lock is held until `coalescer` is dropped.
+            // SAFETY: The object lock is held until `coalescer` is dropped. This mapping's aspace
+            // is a user or guest-physical aspace.
             let mut coalescer = unsafe {
                 VmMappingCoalescer::<COALESCER_SIZE>::new(
                     self,
@@ -4208,6 +4211,7 @@ struct VmMappingCoalescer<'a, const N: usize> {
     count: usize,
     total_mapped: usize,
     mmu_flags: ArchMmuFlags,
+    // Safety invariant: not `Upgrade` if `mapping`'s aspace is a kernel aspace.
     existing_entry_action: ExistingEntryAction,
 }
 
@@ -4215,6 +4219,7 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
     /// # Safety
     ///
     /// The object lock of `mapping` is held until the returned value is dropped.
+    /// `existing_entry_action` is not `Upgrade` if `mapping`'s aspace is a kernel aspace.
     #[inline(always)]
     unsafe fn new(
         mapping: &'a VmMapping,
@@ -4311,60 +4316,71 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
     }
 
     /// Submit any outstanding mappings to the MMU.
+    #[inline(always)]
     fn flush(&mut self) -> Result<(), Status> {
+        // Out of line so that each caller of `flush` does not get its own copy of the non-empty
+        // case.
+        #[inline(never)]
+        fn flush_non_empty<const N: usize>(
+            this: &mut VmMappingCoalescer<'_, N>,
+        ) -> Result<(), Status> {
+            vm_ktrace_duration!(
+                2,
+                "map_page",
+                "va" => ArgValue::Pointer(this.base),
+                "count" => this.count as u64,
+                "mmu_flags" => this.mmu_flags as u32,
+            );
+
+            // SAFETY: `count <= N` by `this`'s invariant, so `..count` is in bounds of `phys`.
+            let phys = unsafe { this.phys.get_unchecked(..this.count) };
+            // SAFETY: `phys[..count]` is initialized by `this`'s invariant.
+            let phys = unsafe { phys.assume_init_ref() };
+
+            // Assert that we're not accidentally mapping the zero page writable. Unless called from
+            // a kernel aspace, as the zero page can be mapped writable from the kernel aspace.
+            debug_assert!(
+                (this.mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) == 0
+                    || !phys.contains(&vm_get_zero_page_paddr())
+                    || !this.mapping.aspace().is_user()
+            );
+
+            // The caller likely overwrote the previous contents of the new pages before supplying
+            // them to this `VmMappingCoalescer`. It's important that these writes are observed
+            // before the page table entries corresponding to these pages are written out.
+            // Otherwise, there is a risk of leaking the previous content.
+            //
+            // This site needs special synchronization; other sites guarantee this order by at
+            // least releasing and acquiring the object lock between manipulating the new pages and
+            // modifying mappings. See https://fxrev.dev/517176302.
+            store_memory_barrier();
+
+            // SAFETY: `this.mapping`'s arch aspace is initialized and non-unified. By `this`'s
+            // invariants, each `phys[i]` is valid to map at `base + i * kernel_page::SIZE`, and
+            // `existing_entry_action` is not `Upgrade` if `this.mapping`'s aspace is a kernel
+            // aspace.
+            let ret = unsafe {
+                this.mapping.aspace().arch_aspace().map(
+                    this.base,
+                    phys,
+                    this.mmu_flags,
+                    this.existing_entry_action,
+                )
+            };
+            if let Err(status) = ret {
+                hint::cold_path();
+                trace_map_error(status, this.count, this.base);
+            }
+            this.base = this.base.wrapping_add(this.count * kernel_page::SIZE);
+            this.total_mapped += this.count;
+            this.count = 0;
+            ret
+        }
+
         if self.count == 0 {
             return Ok(());
         }
-
-        vm_ktrace_duration!(
-            2,
-            "map_page",
-            "va" => ArgValue::Pointer(self.base),
-            "count" => self.count as u64,
-            "mmu_flags" => self.mmu_flags as u32,
-        );
-
-        // Assert that we're not accidentally mapping the zero page writable. Unless called from a
-        // kernel aspace, as the zero page can be mapped writable from the kernel aspace.
-        debug_assert!(
-            (self.mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) == 0
-                || self.phys[..self.count].iter().all(|p| {
-                    // SAFETY: The first `count` entries of `phys` are initialized.
-                    let p = unsafe { p.assume_init() };
-                    p != vm_get_zero_page_paddr()
-                })
-                || !self.mapping.aspace().is_user()
-        );
-
-        // The caller likely overwrote the previous contents of the new pages before supplying them
-        // to this `VmMappingCoalescer`. It's important that these writes are observed before the
-        // page table entries corresponding to these pages are written out. Otherwise, there is a
-        // risk of leaking the previous content.
-        //
-        // This site needs special synchronization; other sites guarantee this order by at least
-        // releasing and acquiring the object lock between manipulating the new pages and modifying
-        // mappings. See https://fxrev.dev/517176302.
-        store_memory_barrier();
-
-        // SAFETY: `phys` points to an array of at least `count` initialized physical addresses, and
-        // the virtual and physical ranges are valid to map.
-        let ret = unsafe {
-            self.mapping.aspace().arch_aspace().map(
-                self.base,
-                self.phys.as_mut_ptr().cast::<PAddr>(),
-                self.count,
-                self.mmu_flags,
-                self.existing_entry_action,
-            )
-        };
-        if let Err(status) = ret {
-            hint::cold_path();
-            trace_map_error(status, self.count, self.base);
-        }
-        self.base = self.base.wrapping_add(self.count * kernel_page::SIZE);
-        self.total_mapped += self.count;
-        self.count = 0;
-        ret
+        flush_non_empty(self)
     }
 
     fn total_mapped(&self) -> usize {

@@ -102,7 +102,7 @@ class X86ArchVmAspace final : public ArchVmAspaceInterface {
     return rust_x86_aspace_map_contiguous(rust_aspace_, vaddr, paddr, count, mmu_flags);
   }
   using ArchUnmapOptions = ArchVmAspaceInterface::ArchUnmapOptions;
-  zx_status_t Map(vaddr_t vaddr, paddr_t* phys, size_t count, arch_mmu_flags_t mmu_flags,
+  zx_status_t Map(vaddr_t vaddr, const paddr_t* phys, size_t count, arch_mmu_flags_t mmu_flags,
                   ExistingEntryAction existing_action) override {
     return rust_x86_aspace_map(rust_aspace_, vaddr, phys, count, mmu_flags, existing_action);
   }

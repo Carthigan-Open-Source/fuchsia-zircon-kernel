@@ -386,7 +386,7 @@ impl ArchVmAspace {
     /// Map the given array of pages into the virtual address space starting at
     /// `vaddr`, in the order they appear in `phys`.
     ///
-    /// If any address in the range `[vaddr, vaddr + count * page::SIZE)` is already
+    /// If any address in the range `[vaddr, vaddr + phys.len() * page::SIZE)` is already
     /// mapped when this is called, `existing_action` controls the behavior used:
     ///  - `Skip` - Skip updating any existing mappings.
     ///  - `Error` - Existing mappings result in a `Status::ALREADY_EXISTS` error.
@@ -401,27 +401,30 @@ impl ArchVmAspace {
     ///
     /// # Safety
     ///
-    /// `self` must be an initialized, non-unified `ArchVmAspace`. When `count > 0`, `phys` must be
-    /// non-null, aligned, and valid to read `count` initialized `PAddr` elements without concurrent
-    /// mutation, and the virtual and physical ranges must be valid to map.
+    /// - `self` must be an initialized, non-unified `ArchVmAspace`.
+    /// - `phys.len() * page::SIZE` must not overflow, and
+    ///   `[vaddr, vaddr + phys.len() * page::SIZE)` must lie within the range `self` was created
+    ///   with and be valid to map.
+    /// - The pages in `phys` must be valid to map with `mmu_flags`.
+    /// - `existing_action` must not be `Upgrade` if `self` is a kernel aspace.
     pub unsafe fn map(
         &self,
         vaddr: usize,
-        phys: *mut PAddr,
-        count: usize,
+        phys: &[PAddr],
         mmu_flags: ArchMmuFlags,
         existing_action: ExistingEntryAction,
     ) -> Result<(), Status> {
         let existing_action: bindings::ArchVmAspaceInterface_ExistingEntryAction =
             bindings::ArchVmAspaceInterface_ExistingEntryAction(existing_action as _);
-        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace` and `phys` points to
-        // `count` entries.
+        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace`, `phys` is valid for reads
+        // of `phys.len()` elements, C++ only reads them, and the caller upholds this function's
+        // `# Safety` requirements.
         let status: zx_status_t = unsafe {
             bindings::cpp_arch_vm_aspace_map(
                 self.as_ffi_ptr(),
                 vaddr,
-                phys.cast(),
-                count,
+                phys.as_ptr().cast(),
+                phys.len(),
                 mmu_flags,
                 existing_action,
             )

@@ -55,8 +55,8 @@ FFI_ALWAYS_INLINE zx_status_t cpp_arch_vm_aspace_map_contiguous(ArchVmAspace* as
   return aspace->MapContiguous(vaddr, paddr, count, mmu_flags);
 }
 FFI_ALWAYS_INLINE zx_status_t cpp_arch_vm_aspace_map(
-    ArchVmAspace* aspace, vaddr_t vaddr, paddr_t* phys, size_t count, arch_mmu_flags_t mmu_flags,
-    ArchVmAspaceInterface::ExistingEntryAction existing_action) {
+    ArchVmAspace* aspace, vaddr_t vaddr, const paddr_t* phys, size_t count,
+    arch_mmu_flags_t mmu_flags, ArchVmAspaceInterface::ExistingEntryAction existing_action) {
   return aspace->Map(vaddr, phys, count, mmu_flags, existing_action);
 }
 FFI_ALWAYS_INLINE zx_status_t

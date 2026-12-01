@@ -33,8 +33,8 @@ void cpp_arch_vm_aspace_disable_updates(ArchVmAspace* aspace);
 zx_status_t cpp_arch_vm_aspace_destroy(ArchVmAspace* aspace);
 zx_status_t cpp_arch_vm_aspace_map_contiguous(ArchVmAspace* aspace, vaddr_t vaddr, paddr_t paddr,
                                               size_t count, arch_mmu_flags_t mmu_flags);
-zx_status_t cpp_arch_vm_aspace_map(ArchVmAspace* aspace, vaddr_t vaddr, paddr_t* phys, size_t count,
-                                   arch_mmu_flags_t mmu_flags,
+zx_status_t cpp_arch_vm_aspace_map(ArchVmAspace* aspace, vaddr_t vaddr, const paddr_t* phys,
+                                   size_t count, arch_mmu_flags_t mmu_flags,
                                    ArchVmAspaceInterface::ExistingEntryAction existing_action);
 zx_status_t cpp_arch_vm_aspace_unmap(ArchVmAspace* aspace, vaddr_t vaddr, size_t count,
                                      ArchVmAspaceInterface::ArchUnmapOptions enlarge);

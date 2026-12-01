@@ -2566,16 +2566,11 @@ mod aspace_rs {
             });
 
             // Attempt to map a set of vm_page_t
-            // SAFETY: `aspace` is initialized and non-unified, and `phys` holds `phys.len()` valid
-            // physical page addresses mapped into a valid user virtual range.
+            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, the
+            // `phys.len()` pages at `BASE` lie within its range, and `phys` holds pages allocated
+            // from the PMM.
             status = unsafe {
-                aspace.map(
-                    BASE,
-                    phys.as_mut_ptr(),
-                    phys.len(),
-                    ARCH_MMU_FLAG_PERM_READ,
-                    ExistingEntryAction::Error,
-                )
+                aspace.map(BASE, &phys, ARCH_MMU_FLAG_PERM_READ, ExistingEntryAction::Error)
             };
             assert_ok!(status, "failed first map");
 
@@ -2590,39 +2585,34 @@ mod aspace_rs {
             }
 
             // Attempt to map again, should fail
-            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, and
-            // `phys` points to `phys.len()` initialized `PAddr`s without concurrent mutation.
+            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, the
+            // `phys.len()` pages at `BASE` lie within its range, and `phys` holds pages allocated
+            // from the PMM.
             status = unsafe {
-                aspace.map(
-                    BASE,
-                    phys.as_mut_ptr(),
-                    phys.len(),
-                    ARCH_MMU_FLAG_PERM_READ,
-                    ExistingEntryAction::Error,
-                )
+                aspace.map(BASE, &phys, ARCH_MMU_FLAG_PERM_READ, ExistingEntryAction::Error)
             };
             expect_err!(status, Status::ALREADY_EXISTS, "double map");
 
             // Attempt to map partially overlapping, should fail
-            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, and
-            // `phys` points to `phys.len()` initialized `PAddr`s without concurrent mutation.
+            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, the
+            // `phys.len()` pages at `BASE + 2 * PAGE_SIZE_USIZE` lie within its range, and `phys`
+            // holds pages allocated from the PMM.
             status = unsafe {
                 aspace.map(
                     BASE + 2 * PAGE_SIZE_USIZE,
-                    phys.as_mut_ptr(),
-                    phys.len(),
+                    &phys,
                     ARCH_MMU_FLAG_PERM_READ,
                     ExistingEntryAction::Error,
                 )
             };
             expect_err!(status, Status::ALREADY_EXISTS, "double map");
-            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, and
-            // `phys` points to `phys.len()` initialized `PAddr`s without concurrent mutation.
+            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, the
+            // `phys.len()` pages at `BASE - 2 * PAGE_SIZE_USIZE` lie within its range, and `phys`
+            // holds pages allocated from the PMM.
             status = unsafe {
                 aspace.map(
                     BASE - 2 * PAGE_SIZE_USIZE,
-                    phys.as_mut_ptr(),
-                    phys.len(),
+                    &phys,
                     ARCH_MMU_FLAG_PERM_READ,
                     ExistingEntryAction::Error,
                 )
@@ -2714,27 +2704,22 @@ mod aspace_rs {
             });
 
             // Attempt to map a set of vm_page_t
-            // SAFETY: `aspace` is initialized and non-unified, and `phys` holds `phys.len()` valid
-            // physical page addresses mapped into a valid user virtual range.
+            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, the
+            // `phys.len()` pages at `BASE` lie within its range, and `phys` holds pages allocated
+            // from the PMM.
             status = unsafe {
-                aspace.map(
-                    BASE,
-                    phys.as_mut_ptr(),
-                    phys.len(),
-                    ARCH_MMU_FLAG_PERM_READ,
-                    ExistingEntryAction::Error,
-                )
+                aspace.map(BASE, &phys, ARCH_MMU_FLAG_PERM_READ, ExistingEntryAction::Error)
             };
             assert_ok!(status, "failed first map");
 
             // Attempt to map with upgrades allowed, should succeed
-            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, and
-            // `phys` points to `phys.len()` initialized `PAddr`s without concurrent mutation.
+            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, the
+            // `phys.len()` pages at `BASE` lie within its range, and `phys` holds pages allocated
+            // from the PMM.
             status = unsafe {
                 aspace.map(
                     BASE,
-                    phys.as_mut_ptr(),
-                    phys.len(),
+                    &phys,
                     ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
                     ExistingEntryAction::Upgrade,
                 )
@@ -2743,16 +2728,11 @@ mod aspace_rs {
 
             // Attempt to map with upgrades allowed, should succeed but not remap anything
             // b/c downgrade to read not allowed
-            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, and
-            // `phys` points to `phys.len()` initialized `PAddr`s without concurrent mutation.
+            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, the
+            // `phys.len()` pages at `BASE` lie within its range, and `phys` holds pages allocated
+            // from the PMM.
             status = unsafe {
-                aspace.map(
-                    BASE,
-                    phys.as_mut_ptr(),
-                    phys.len(),
-                    ARCH_MMU_FLAG_PERM_READ,
-                    ExistingEntryAction::Upgrade,
-                )
+                aspace.map(BASE, &phys, ARCH_MMU_FLAG_PERM_READ, ExistingEntryAction::Upgrade)
             };
             expect_ok!(status, "map upgrade failed");
 
@@ -2774,25 +2754,25 @@ mod aspace_rs {
             }
 
             // Attempt to map partially overlapping with upgrades allowed, should succeed
-            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, and
-            // `phys` points to `phys.len()` initialized `PAddr`s without concurrent mutation.
+            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, the
+            // `phys.len()` pages at `BASE + 2 * PAGE_SIZE_USIZE` lie within its range, and `phys`
+            // holds pages allocated from the PMM.
             status = unsafe {
                 aspace.map(
                     BASE + 2 * PAGE_SIZE_USIZE,
-                    phys.as_mut_ptr(),
-                    phys.len(),
+                    &phys,
                     ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
                     ExistingEntryAction::Upgrade,
                 )
             };
             expect_ok!(status, "map upgrade failed");
-            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, and
-            // `phys` points to `phys.len()` initialized `PAddr`s without concurrent mutation.
+            // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, the
+            // `phys.len()` pages at `BASE - 2 * PAGE_SIZE_USIZE` lie within its range, and `phys`
+            // holds pages allocated from the PMM.
             status = unsafe {
                 aspace.map(
                     BASE - 2 * PAGE_SIZE_USIZE,
-                    phys.as_mut_ptr(),
-                    phys.len(),
+                    &phys,
                     ARCH_MMU_FLAG_PERM_READ,
                     ExistingEntryAction::Upgrade,
                 )
