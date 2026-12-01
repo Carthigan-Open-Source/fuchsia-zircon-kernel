@@ -37,9 +37,7 @@ source_set("common") {
   cflags = [ "-fno-builtin" ]
   sources = [
     "multi_file_tests.cc",
-    "popcount.cc",
     "printf_tests.cc",
-    "relocation_tests.cc",
     "string_view_tests.cc",
     "unittest_tests.cc",
   ]
@@ -54,7 +52,11 @@ source_set("common") {
   if (toolchain_environment == "kernel") {
     deps += [ "//zircon/kernel/lib/console" ]
   } else {
-    sources += [ "string_file_tests.cc" ]
+    sources += [
+      "popcount.cc",
+      "relocation_tests.cc",
+      "string_file_tests.cc",
+    ]
   }
 }
 
@@ -85,7 +87,6 @@ if (toolchain_environment == "kernel") {
       "interrupt_disable_tests.cc",
       "ksync_tests.cc",
       "lock_dep_tests.cc",
-      "relaxed_atomic_tests.cc",
       "variant_tests.cc",
     ]
     deps = [
@@ -129,6 +130,7 @@ if (toolchain_environment == "kernel") {
       "mutex_spin_time_tests.rs",
       "owned_wait_queue_topology.rs",
       "pi_tests.rs",
+      "relocation_tests.rs",
       "scheduler_run_queue_tests.rs",
       "sleep_tests.rs",
       "spinner.rs",

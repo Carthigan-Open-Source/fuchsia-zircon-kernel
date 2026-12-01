@@ -28,10 +28,7 @@ static_library("ktl") {
   public_deps = [ ":headers" ]
 
   if (is_kernel) {
-    sources = [
-      "popcount.cc",
-      "stub-new.cc",
-    ]
+    sources = [ "stub-new.cc" ]
 
     deps = [
       ":headers",  # Necessary to put ktl includes before libc.

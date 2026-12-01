@@ -117,3 +117,140 @@ impl_relaxed_atomic!(AtomicU16, u16);
 impl_relaxed_atomic!(AtomicU32, u32);
 impl_relaxed_atomic!(AtomicU64, u64);
 impl_relaxed_atomic!(AtomicUsize, usize);
+
+/// Tests for the relaxed atomic wrapper.
+#[cfg(ktest)]
+#[unittest::suite(name = "relaxed_atomic")]
+mod tests {
+    use core::mem::{align_of, size_of};
+
+    use super::{
+        RelaxedAtomicBool, RelaxedAtomicI8, RelaxedAtomicI16, RelaxedAtomicI32, RelaxedAtomicI64,
+        RelaxedAtomicIsize, RelaxedAtomicU8, RelaxedAtomicU16, RelaxedAtomicU32, RelaxedAtomicU64,
+        RelaxedAtomicUsize,
+    };
+
+    /// Boolean operations test
+    #[test]
+    fn bool_ops_test() {
+        let value = RelaxedAtomicBool::new(true);
+        unittest::assert_true!(value.load());
+
+        value.store(false);
+        unittest::assert_false!(value.load());
+
+        let default_value = RelaxedAtomicBool::default();
+        unittest::assert_false!(default_value.load());
+    }
+
+    /// Integer operations test
+    #[test]
+    fn integer_ops_test() {
+        zr::static_assert!(size_of::<RelaxedAtomicBool>() == size_of::<bool>());
+        zr::static_assert!(align_of::<RelaxedAtomicBool>() == align_of::<bool>());
+
+        macro_rules! check_unsigned_ops {
+            ($atomic:ty, $prim:ty) => {{
+                zr::static_assert!(size_of::<$atomic>() == size_of::<$prim>());
+                zr::static_assert!(align_of::<$atomic>() == align_of::<$prim>());
+
+                let default_val = <$atomic>::default();
+                unittest::assert_eq!(0 as $prim, default_val.load());
+
+                let val = <$atomic>::new(10);
+                unittest::assert_eq!(10 as $prim, val.load());
+
+                val.store(20);
+                unittest::assert_eq!(20 as $prim, val.load());
+
+                unittest::assert_eq!(20 as $prim, val.swap(30));
+                unittest::assert_eq!(30 as $prim, val.load());
+
+                unittest::assert_eq!(30 as $prim, val.fetch_add(12));
+                unittest::assert_eq!(42 as $prim, val.load());
+
+                unittest::assert_eq!(42 as $prim, val.fetch_sub(7));
+                unittest::assert_eq!(35 as $prim, val.load());
+
+                unittest::assert_eq!(35 as $prim, val.fetch_and(0x0f));
+                unittest::assert_eq!(3 as $prim, val.load());
+
+                unittest::assert_eq!(3 as $prim, val.fetch_or(0x50));
+                unittest::assert_eq!(0x53 as $prim, val.load());
+
+                // Verify wrapping arithmetic across bounds.
+                val.store(<$prim>::MAX);
+                unittest::assert_eq!(<$prim>::MAX, val.fetch_add(1));
+                unittest::assert_eq!(<$prim>::MIN, val.load());
+
+                unittest::assert_eq!(<$prim>::MIN, val.fetch_sub(1));
+                unittest::assert_eq!(<$prim>::MAX, val.load());
+            }};
+        }
+
+        macro_rules! check_signed_ops {
+            ($atomic:ty, $prim:ty) => {{
+                zr::static_assert!(size_of::<$atomic>() == size_of::<$prim>());
+                zr::static_assert!(align_of::<$atomic>() == align_of::<$prim>());
+
+                let default_val = <$atomic>::default();
+                unittest::assert_eq!(0 as $prim, default_val.load());
+
+                let val = <$atomic>::new(-10);
+                unittest::assert_eq!(-10 as $prim, val.load());
+
+                val.store(-42);
+                unittest::assert_eq!(-42 as $prim, val.load());
+
+                unittest::assert_eq!(-42 as $prim, val.swap(-7));
+                unittest::assert_eq!(-7 as $prim, val.load());
+
+                unittest::assert_eq!(-7 as $prim, val.fetch_add(20));
+                unittest::assert_eq!(13 as $prim, val.load());
+
+                unittest::assert_eq!(13 as $prim, val.fetch_add(-5));
+                unittest::assert_eq!(8 as $prim, val.load());
+
+                unittest::assert_eq!(8 as $prim, val.fetch_sub(25));
+                unittest::assert_eq!(-17 as $prim, val.load());
+
+                unittest::assert_eq!(-17 as $prim, val.fetch_sub(-3));
+                unittest::assert_eq!(-14 as $prim, val.load());
+
+                val.store(0x3a);
+                unittest::assert_eq!(0x3a as $prim, val.fetch_and(0x0f));
+                unittest::assert_eq!(0x0a as $prim, val.load());
+
+                unittest::assert_eq!(0x0a as $prim, val.fetch_or(0x50));
+                unittest::assert_eq!(0x5a as $prim, val.load());
+
+                val.store(-1);
+                unittest::assert_eq!(-1 as $prim, val.fetch_and(-16));
+                unittest::assert_eq!(-16 as $prim, val.load());
+
+                unittest::assert_eq!(-16 as $prim, val.fetch_or(5));
+                unittest::assert_eq!(-11 as $prim, val.load());
+
+                // Verify two's-complement wrapping across signed bounds.
+                val.store(<$prim>::MAX);
+                unittest::assert_eq!(<$prim>::MAX, val.fetch_add(1));
+                unittest::assert_eq!(<$prim>::MIN, val.load());
+
+                unittest::assert_eq!(<$prim>::MIN, val.fetch_sub(1));
+                unittest::assert_eq!(<$prim>::MAX, val.load());
+            }};
+        }
+
+        check_signed_ops!(RelaxedAtomicI8, i8);
+        check_signed_ops!(RelaxedAtomicI16, i16);
+        check_signed_ops!(RelaxedAtomicI32, i32);
+        check_signed_ops!(RelaxedAtomicI64, i64);
+        check_signed_ops!(RelaxedAtomicIsize, isize);
+
+        check_unsigned_ops!(RelaxedAtomicU8, u8);
+        check_unsigned_ops!(RelaxedAtomicU16, u16);
+        check_unsigned_ops!(RelaxedAtomicU32, u32);
+        check_unsigned_ops!(RelaxedAtomicU64, u64);
+        check_unsigned_ops!(RelaxedAtomicUsize, usize);
+    }
+}

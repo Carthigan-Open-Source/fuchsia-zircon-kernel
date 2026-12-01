@@ -21,6 +21,7 @@ mod mp_hotplug_tests;
 mod mutex_spin_time_tests;
 mod owned_wait_queue_topology;
 mod pi_tests;
+mod relocation_tests;
 mod scheduler_run_queue_tests;
 mod sleep_tests;
 mod spinner;
