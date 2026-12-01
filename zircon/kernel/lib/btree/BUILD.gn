@@ -5,6 +5,8 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/cpp/library_headers.gni")
+import("//build/toolchain/toolchain_environment.gni")
+import("//zircon/kernel/kernel_rust_mod.gni")
 
 library_headers("headers") {
   headers = [ "lib/btree.h" ]
@@ -16,16 +18,23 @@ library_headers("headers") {
 }
 
 source_set("btree") {
-  if (!is_host) {
+  if (toolchain_environment == "kernel") {
     sources = [ "btree.cc" ]
-    deps = [
-      "//src/lib/lazy_init",
-      "//zircon/kernel/lib/init",
-      "//zircon/kernel/lib/page",
-      "//zircon/kernel/vm:headers",
-    ]
+    deps = [ ":btree-rs" ]
   }
   public_deps = [ ":headers" ]
+}
+
+if (toolchain_environment == "kernel") {
+  kernel_rust_mod("btree-rs") {
+    sources = [ "btree.rs" ]
+    deps = [
+      "//src/lib/ksync",
+      "//src/lib/lazy_init:lazy_init_rs",
+      "//third_party/rust_crates:pin-init",
+      "//zircon/kernel/lib/init:init_rust",
+    ]
+  }
 }
 
 group("tests") {
