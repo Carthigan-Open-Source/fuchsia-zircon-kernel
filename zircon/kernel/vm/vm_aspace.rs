@@ -923,8 +923,10 @@ impl VmAspace {
 
         // tear down and free all of the regions in our address space
         if let Some(root_vmar) = guard.root_vmar().clone() {
-            let status =
-                VmAddressRegion::destroy_locked(root_vmar, region_token, guard.token_mut());
+            // SAFETY: `at` is `None`.
+            let status = unsafe {
+                VmAddressRegion::destroy_locked(root_vmar, region_token, guard.token_mut(), None)
+            };
             if let Err(status) = status
                 && status != Status::BAD_STATE
             {

@@ -78,8 +78,10 @@ FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_update(
   subregions->update(VmAddressRegionSubregions::iterator(*cursor), fbl::RefPtr(region));
 }
 FFI_ALWAYS_INLINE void cpp_vm_address_region_subregions_erase(
-    VmAddressRegionSubregions* subregions, const VmAddressRegionSubregionsCursor* cursor) {
-  subregions->erase(VmAddressRegionSubregions::iterator(*cursor));
+    VmAddressRegionSubregions* subregions, const VmAddressRegionSubregionsCursor* cursor,
+    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor) {
+  out_cursor->Initialize(VmAddressRegionSubregionsCursor(
+      subregions->erase(VmAddressRegionSubregions::iterator(*cursor))));
 }
 FFI_ALWAYS_INLINE size_t cpp_vm_address_region_subregions_calculate_utilization_slow(
     const VmAddressRegionSubregions* subregions) {

@@ -672,8 +672,14 @@ impl<'a> VmAddressRegionOrMapping<'a> {
             hint::cold_path();
             return Err(Status::BAD_STATE);
         }
-        self.to_owned()
-            .destroy_locked(region_guard.as_mut().token_mut(), guard.as_mut().token_mut())
+        // SAFETY: `at` is `None`.
+        unsafe {
+            self.to_owned().destroy_locked(
+                region_guard.as_mut().token_mut(),
+                guard.as_mut().token_mut(),
+                None,
+            )
+        }
     }
 }
 
@@ -803,15 +809,33 @@ impl OwnedVmAddressRegionOrMapping {
         unsafe { NonNull::new_unchecked(ptr.cast_mut()) }
     }
 
+    /// If `at` is `Some` and this returns `Ok`, `*at` is then the cursor at the successor of `self`
+    /// in the region list of its parent.
+    ///
+    /// # Safety
+    ///
+    /// `at` is `None` or points at `self` in the region list of its parent, and that list has not
+    /// been modified since `*at` was made. After this call, `*at` and the references its `get`
+    /// returns are used only if this returns `Ok`, and only while the aspace lock is held and that
+    /// list is live and not modified after this call.
     #[inline]
-    fn destroy_locked(
+    unsafe fn destroy_locked(
         self,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
+        at: Option<&mut region_list::Cursor<'_>>,
     ) -> Result<(), Status> {
         match self.into_region_or_mapping() {
-            Err(mapping) => VmMapping::destroy_locked(mapping, region_token, aspace_token),
-            Ok(region) => VmAddressRegion::destroy_locked(region, region_token, aspace_token),
+            // SAFETY: The caller upholds the obligations on `at`, which points at `mapping`, the
+            // same child as `self`.
+            Err(mapping) => unsafe {
+                VmMapping::destroy_locked(mapping, region_token, aspace_token, at)
+            },
+            // SAFETY: The caller upholds the obligations on `at`, which points at `region`, the
+            // same child as `self`.
+            Ok(region) => unsafe {
+                VmAddressRegion::destroy_locked(region, region_token, aspace_token, at)
+            },
         }
     }
 }
@@ -1708,10 +1732,20 @@ impl VmAddressRegion {
         Ok(())
     }
 
-    pub(super) fn destroy_locked(
+    /// If `at` is `Some` and this returns `Ok`, `*at` is then the cursor at the successor of `this`
+    /// in the region list of its parent.
+    ///
+    /// # Safety
+    ///
+    /// `at` is `None` or points at `this` in the region list of its parent, and that list has not
+    /// been modified since `*at` was made. After this call, `*at` and the references its `get`
+    /// returns are used only if this returns `Ok`, and only while the aspace lock is held and that
+    /// list is live and not modified after this call.
+    pub(super) unsafe fn destroy_locked(
         this: RefPtr<Self>,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
+        mut at: Option<&mut region_list::Cursor<'_>>,
     ) -> Result<(), Status> {
         this.canary.assert();
         ltracef!("{:p} '{}'\n", &**this, zr::from_utf8_lossy(this.name().to_bytes()));
@@ -1735,14 +1769,17 @@ impl VmAddressRegion {
         // The `cur` reference prevents regions from being destructed after dropping
         // the last reference to them when removing from their parent.
         let this_ptr: *const VmAddressRegion = &*this;
+        // SAFETY: `itr` and the references its `get` returns are used only while the aspace lock
+        // is held and the region list of `this` is live and not modified since `itr` was made.
+        let mut itr = unsafe { region_list::begin(&this, region_token).unbind() };
         let mut cur: Option<RefPtr<VmAddressRegion>> = Some(this);
         while let Some(current) = cur {
             // Iterate through children destroying mappings. If we find a
             // subregion, stop so we can traverse down.
             let mut child_region: Option<RefPtr<VmAddressRegion>> = None;
-            while !region_list::is_empty(&current, aspace_token) && child_region.is_none() {
-                // SAFETY: The list of `current` is not empty.
-                let child = unsafe { region_list::front(&current, aspace_token) };
+            while child_region.is_none()
+                && let Some(child) = itr.get()
+            {
                 // Check every child's canary, mapping or region: the priority walk above, which
                 // also checks them, does not run when nothing in the aspace is High.
                 child.common_canary().assert();
@@ -1751,11 +1788,18 @@ impl VmAddressRegion {
                         debug_assert!(child.lock_is_held());
                         debug_assert!(child.region_lock_is_held());
                         // `destroy_locked` should remove this child from our list on success.
-                        match VmMapping::destroy_locked(
-                            RefPtr::from_ref(mapping),
-                            region_token,
-                            aspace_token,
-                        ) {
+                        // SAFETY: `itr` points at `mapping` in the region list of `current`, its
+                        // parent, and that list has not been modified since `itr` was made. After
+                        // the call `itr` is used only on `Ok`, and only until that list is next
+                        // modified.
+                        match unsafe {
+                            VmMapping::destroy_locked(
+                                RefPtr::from_ref(mapping),
+                                region_token,
+                                aspace_token,
+                                Some(&mut itr),
+                            )
+                        } {
                             Ok(()) => {}
                             Err(status) => {
                                 // TODO(teisenbe): Do we want to handle this case differently?
@@ -1769,9 +1813,13 @@ impl VmAddressRegion {
                 }
             }
 
-            if child_region.is_some() {
+            if let Some(child) = child_region {
                 // If we found a child region, traverse down the tree.
-                cur = child_region;
+                // SAFETY: `itr` and the references its `get` returns are used only while the
+                // aspace lock is held and the region list of `child` is live and not modified
+                // since `itr` was made.
+                itr = unsafe { region_list::begin(&child, region_token).unbind() };
+                cur = Some(child);
             } else {
                 // All children are destroyed, so now destroy the current node.
                 let parent = current.parent_locked(aspace_token);
@@ -1781,14 +1829,42 @@ impl VmAddressRegion {
                 if let Some(parent) = parent {
                     debug_assert!(parent.lock_is_held());
                     debug_assert!(parent.region_lock_is_held());
-                    // SAFETY: `current` is a child of `parent` and is kept alive by another owning
-                    // reference for the duration of the call.
-                    unsafe {
-                        region_list::remove_region(parent, region_token, aspace_token, &current)
-                    };
+                    if !ptr::eq(&*current, this_ptr) {
+                        // SAFETY: `first` is used only while the aspace lock is held and the
+                        // region list of `parent` is live and not modified since `first` was made.
+                        let first = unsafe { region_list::begin(parent, region_token).unbind() };
+                        // SAFETY: `current` was found at the front of the region list of
+                        // `parent` after every child before it was removed, and that list has not
+                        // been modified since, so `first` points at `current`, a child of
+                        // `parent`, and the list has not been modified since `first` was made.
+                        // `current` is kept alive by another owning reference for the duration of
+                        // the call. The returned cursor is used only until that list is next
+                        // modified.
+                        itr = unsafe {
+                            region_list::remove_at(parent, region_token, aspace_token, first)
+                        };
+                    } else if let Some(at) = at.take() {
+                        // SAFETY: This loop modified only the region lists of `this` and of its
+                        // descendants, so `*at` points at `current`, which is `this`, in the region
+                        // list of `parent`, and that list has not been modified since `*at` was
+                        // made. `current` is kept alive by another owning reference for the
+                        // duration of the call. This function then returns `Ok`, so the caller
+                        // upholds the obligation on the returned cursor stored in `*at`.
+                        *at = unsafe {
+                            region_list::remove_at(parent, region_token, aspace_token, at.clone())
+                        };
+                    } else {
+                        // SAFETY: `current` is a child of `parent` and is kept alive by another
+                        // owning reference for the duration of the call.
+                        unsafe {
+                            region_list::remove_region(parent, region_token, aspace_token, &current)
+                        };
+                    }
                 }
-                // SAFETY: `current` has no children left and is no longer in the subregions of
-                // its parent.
+                // SAFETY: The cursor over the children of `current` started at its first child,
+                // moved only to the successor of each child removed, and reached the end, so
+                // `current` has no children left, and it is no longer in the subregions of its
+                // parent.
                 unsafe { current.mark_dead_locked(region_token, aspace_token) };
 
                 // If we destroyed the original node, stop. Otherwise traverse
@@ -2282,6 +2358,10 @@ impl VmAddressRegion {
         // Check if we're partially spanning a subregion, or aren't allowed to
         // destroy regions and are spanning a region, and bail if we are.
         let mut itr = region_list::include_or_higher(self, aspace_token, base);
+        // SAFETY: `next` and the references its `get` returns are used only while the aspace lock
+        // is held and the region list of `self` is live and not modified since the cursor in
+        // `next` was made.
+        let mut next = unsafe { itr.clone().unbind() };
         while let Some(curr) = itr.get() {
             if curr.base().0 > end_addr_byte {
                 break;
@@ -2299,10 +2379,7 @@ impl VmAddressRegion {
             itr.next();
         }
 
-        // TODO(https://fxbug.dev/503042881): Every deletion invalidates our iterator, hence we have
-        // to look up a new one every time.
-        while let Some(curr_region) = region_list::include_or_higher(self, aspace_token, base).get()
-        {
+        while let Some(curr_region) = next.get() {
             if curr_region.base().0 > end_addr_byte {
                 break;
             }
@@ -2320,9 +2397,16 @@ impl VmAddressRegion {
             let (unmap_size, overflowed) = (unmap_end_byte - unmap_base).overflowing_add(1);
             assert!(!overflowed);
             if unmap_base == curr_region.base().0 && unmap_size == curr_region.size() {
-                if let Err(status) =
-                    curr_region.to_owned().destroy_locked(region_token, aspace_token)
-                {
+                // SAFETY: `next` points at `curr_region` in the region list of `self`, its parent,
+                // and that list has not been modified since `next` was made. After the call `next`
+                // is used only on `Ok`, and only until that list is next modified.
+                if let Err(status) = unsafe {
+                    curr_region.to_owned().destroy_locked(
+                        region_token,
+                        aspace_token,
+                        Some(&mut next),
+                    )
+                } {
                     hint::cold_path();
                     debug_assert!(status == Status::NO_MEMORY);
                     return Err(status);
@@ -2341,6 +2425,11 @@ impl VmAddressRegion {
                 // aligned, `[unmap_base, unmap_base + unmap_size)` is a strict subrange of
                 // `mapping`, and nothing relies on that range, or on the rest of any large page it
                 // partly covers, staying mapped, and no Rust reference into that memory is live.
+                // `next` points at `mapping` in the region list of `self`, its parent, and that
+                // list has not been modified since `next` was made. After the call `next` is used
+                // only on `Ok` and if `unmap_end_byte`, the lesser of `curr_end_byte` and
+                // `end_addr_byte`, is not `end_addr_byte`, so the unmapped range ends at the end of
+                // `mapping`, and only until that list is next modified.
                 if let Err(status) = unsafe {
                     VmMapping::unmap_locked(
                         &mapping,
@@ -2348,11 +2437,15 @@ impl VmAddressRegion {
                         aspace_token,
                         unmap_base,
                         unmap_size,
+                        Some(&mut next),
                     )
                 } {
                     hint::cold_path();
                     assert!(status == Status::NO_MEMORY);
                     return Err(status);
+                }
+                if unmap_end_byte == end_addr_byte {
+                    break;
                 }
             }
         }
@@ -3276,20 +3369,56 @@ pub(crate) mod region_list {
     /// duration of the call.
     pub(crate) unsafe fn remove_region(
         vmar: &VmAddressRegion,
-        _region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
-        _token: &mut LockToken<'_, VmAspaceLockClass>,
+        region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
+        token: &mut LockToken<'_, VmAspaceLockClass>,
         region: &RegionOrMappingCommon,
     ) {
         // SAFETY: The region and aspace locks are held, and the region list is modified only by the
         // last use of `it`.
         let it = unsafe { find_raw(vmar, region.base()) };
         assert!(it.is_valid());
-        // SAFETY: `vmar` is live, `it` is a valid cursor into its region list, the item it points
-        // to is kept alive by another owning reference for the duration of the call, and the
-        // region and aspace locks are held.
-        unsafe {
-            bindings::cpp_vm_address_region_subregions_erase(subregions(vmar), it.as_ffi_ptr())
-        }
+        // SAFETY: `it` is valid, so it points at the child of `vmar` with the base of `region`,
+        // which is `region`, the region list of `vmar` has not been modified since `it` was made,
+        // `region` is kept alive by another owning reference for the duration of the call, and
+        // the returned cursor is dropped unused.
+        unsafe { remove_at(vmar, region_token, token, it) };
+    }
+
+    /// Removes the region at `cursor` from `vmar` and returns the cursor at its successor.
+    ///
+    /// # Safety
+    ///
+    /// `cursor` points at a child of `vmar`, the region list of `vmar` has not been modified since
+    /// `cursor` was made, and that child is kept alive by another owning reference for the
+    /// duration of the call. For `'c`, the returned cursor and the references its `get` returns
+    /// are used only while the aspace lock is held and the region list of `vmar` is live and not
+    /// modified after this call.
+    #[inline(never)]
+    pub(in crate::vm) unsafe fn remove_at<'c>(
+        vmar: &VmAddressRegion,
+        _region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
+        _token: &mut LockToken<'_, VmAspaceLockClass>,
+        cursor: Cursor<'_>,
+    ) -> Cursor<'c> {
+        debug_assert!(cursor.is_valid());
+        // SAFETY: `vmar` is live, `cursor` is a valid cursor into its region list that is not
+        // stale, the item it points to is kept alive by another owning reference for the duration
+        // of the call, the region and aspace locks are held, `out` is valid for writes, and the
+        // closure initializes `out` to a cursor into the region list of `vmar`. `next` is used only
+        // by the `unbind` below, and this function does not modify that list after the erase.
+        let next = unsafe {
+            Cursor::new(|out| {
+                bindings::cpp_vm_address_region_subregions_erase(
+                    subregions(vmar),
+                    cursor.as_ffi_ptr(),
+                    out.cast(),
+                )
+            })
+        };
+        // SAFETY: `next` is a cursor into the region list of `vmar` made after the erase, and the
+        // caller uses the result and the references its `get` returns only while the aspace lock
+        // is held and that list is live and not modified after this call.
+        unsafe { next.unbind() }
     }
 
     /// Replaces the target region with a new region at the same address. Unlike insertion this
@@ -3301,8 +3430,8 @@ pub(crate) mod region_list {
     /// for the duration of the call, and `region` does not overlap with any other child of `vmar`.
     pub(in crate::vm) unsafe fn replace_region(
         vmar: &VmAddressRegion,
-        _region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
-        _token: &mut LockToken<'_, VmAspaceLockClass>,
+        region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
+        token: &mut LockToken<'_, VmAspaceLockClass>,
         prev: &RegionOrMappingCommon,
         region: VmAddressRegionOrMapping<'_>,
     ) {
@@ -3311,14 +3440,41 @@ pub(crate) mod region_list {
         // last use of `it`.
         let it = unsafe { find_raw(vmar, prev.base()) };
         assert!(it.is_valid());
-        // SAFETY: `vmar` is live, `it` is a valid cursor into the region list of `vmar`, the item
-        // it points to and `region` are kept alive by other owning references for the duration of
-        // the call, `region` has the same base as that item and does not overlap with any other
-        // child of `vmar`, and the region and aspace locks are held.
+        // SAFETY: `it` is valid, so it points at the child of `vmar` with the base of `prev`, which
+        // is `prev`, the region list of `vmar` has not been modified since `it` was made, `prev`
+        // and `region` are kept alive by other owning references for the duration of the call,
+        // and `region` has the same base as `prev` and does not overlap with any other child of
+        // `vmar`.
+        unsafe { replace_at(vmar, region_token, token, &it, region) };
+    }
+
+    /// Replaces the region at `cursor` with a new region at the same address. Unlike insertion
+    /// this cannot fail. This does not invalidate any cursor into the region list of `vmar`, and
+    /// `cursor` then points at `region`.
+    ///
+    /// # Safety
+    ///
+    /// `cursor` points at a child of `vmar`, the region list of `vmar` has not been modified since
+    /// `cursor` was made, that child and `region` are kept alive by other owning references for
+    /// the duration of the call, and `region` has the same base as that child and does not
+    /// overlap with any other child of `vmar`.
+    #[inline(never)]
+    pub(in crate::vm) unsafe fn replace_at(
+        vmar: &VmAddressRegion,
+        _region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
+        _token: &mut LockToken<'_, VmAspaceLockClass>,
+        cursor: &Cursor<'_>,
+        region: VmAddressRegionOrMapping<'_>,
+    ) {
+        // SAFETY: `vmar` is live, `cursor` is a valid cursor into the region list of `vmar` that
+        // is not stale, the item it points to and `region` are kept alive by other owning
+        // references for the duration of the call, `region` has the same base as that item and
+        // does not overlap with any other child of `vmar`, and the region and aspace locks are
+        // held.
         unsafe {
             bindings::cpp_vm_address_region_subregions_update(
                 subregions(vmar),
-                it.as_ffi_ptr(),
+                cursor.as_ffi_ptr(),
                 region.as_ffi_ptr(),
             )
         }
@@ -3352,23 +3508,6 @@ pub(crate) mod region_list {
     ) -> bool {
         // SAFETY: `vmar` is live and the aspace lock is held.
         unsafe { bindings::cpp_vm_address_region_subregions_is_empty(subregions(vmar)) }
-    }
-
-    /// Returns the first element of the list.
-    ///
-    /// # Safety
-    ///
-    /// The list is not empty.
-    #[inline]
-    pub(super) unsafe fn front<'a>(
-        vmar: &'a VmAddressRegion,
-        token: &'a LockToken<'_, VmAspaceLockClass>,
-    ) -> VmAddressRegionOrMapping<'a> {
-        debug_assert!(!is_empty(vmar, token));
-        // SAFETY: The aspace lock is held and the region list is not modified for `'a`.
-        let it = unsafe { begin_raw(vmar) };
-        // SAFETY: The list is not empty, so `it` is valid.
-        unsafe { it.get_unchecked() }
     }
 
     #[inline]
@@ -3446,7 +3585,7 @@ pub(crate) mod region_list {
 
     /// Returns a cursor to the first region in the list, or an end cursor if the list is empty.
     #[inline]
-    fn begin<'a>(
+    pub(super) fn begin<'a>(
         vmar: &'a VmAddressRegion,
         _region_token: &'a LockToken<'_, VmAspaceRegionLockClass>,
     ) -> Cursor<'a> {

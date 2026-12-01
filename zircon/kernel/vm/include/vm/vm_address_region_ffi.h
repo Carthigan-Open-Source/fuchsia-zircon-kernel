@@ -57,8 +57,9 @@ void cpp_vm_address_region_subregions_insert(
 void cpp_vm_address_region_subregions_update(VmAddressRegionSubregions* subregions,
                                              const VmAddressRegionSubregionsCursor* cursor,
                                              VmAddressRegionOrMapping* region);
-void cpp_vm_address_region_subregions_erase(VmAddressRegionSubregions* subregions,
-                                            const VmAddressRegionSubregionsCursor* cursor);
+void cpp_vm_address_region_subregions_erase(
+    VmAddressRegionSubregions* subregions, const VmAddressRegionSubregionsCursor* cursor,
+    ffi::Uninitialized<VmAddressRegionSubregionsCursor>* out_cursor);
 size_t cpp_vm_address_region_subregions_calculate_utilization_slow(
     const VmAddressRegionSubregions* subregions);
 // TODO(https://fxbug.dev/528405969): Remove cfi_unchecked_callee once cross-language
