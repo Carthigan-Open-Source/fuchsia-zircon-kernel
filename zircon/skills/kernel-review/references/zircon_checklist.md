@@ -1,8 +1,8 @@
 # Zircon kernel review checklist
 
-Step 4b checklist. Focus solely on these Zircon-specific checks against the diff
-and surrounding code (Step 4a runs `.agents/skills/review/SKILL.md` in
-parallel).
+Step 4b (Tier 2) checklist. Focus solely on these Zircon-specific checks against
+the diff and surrounding code (Step 4a runs `.agents/skills/review/SKILL.md`
+later in Tier 3 after Gate 2 passes, or in parallel in `exhaustive` mode).
 
 ## Bug-fix regression tests and kernel test hygiene
 

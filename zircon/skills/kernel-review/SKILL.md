@@ -4,7 +4,8 @@ description: >
   Evaluates a Fuchsia or Zircon Git commit before human review across commit
   message, multi-arch build and test, C++-to-Rust porting parity, upstream
   Fuchsia code review, Zircon kernel checklists, disassembly, concurrency,
-  Rust provenance, unsafe Rust soundness, and formatting. Use when running
+  Rust provenance, unsafe Rust soundness, and formatting, using staged short-
+  circuit gates for iterative review-fix-review cycles. Use when running
   /kernel-review or validating a Fuchsia kernel commit for review readiness.
   Do NOT use for quick single-pass code reviews (use /review instead),
   external repositories, or authoring and amending commits.
@@ -14,8 +15,10 @@ description: >
 
 ## Goal
 
-Evaluate the current Fuchsia Git commit (`HEAD`) using the numbered steps below
-and report whether it is ready for human review.
+Evaluate the current Fuchsia Git commit (`HEAD`) using the staged checks below
+and report whether it is ready for human review (or whether an iterative `review
+-> fix -> review` cycle should fix blocking issues before running deeper
+passes).
 
 * DO NOT leave edits in the Git commit or working tree (temporary working-tree
   changes during Steps 5 and 9 require a clean tree from Step 0 and must be
@@ -26,20 +29,35 @@ and report whether it is ready for human review.
 
 Knobs are given in plain language when invoking `/kernel-review`:
 
-Step | Check                                   | Default / Knob
----- | --------------------------------------- | -----------------------------------
-0    | Pre-flight commit triage                | Always
-1    | Commit message                          | Always
-2    | Build and test                          | On; say "skip build" / add arches
-3    | C++ to Rust conversion (`babeldiff`)    | Auto: commit ports C++ to Rust
-4a   | Upstream Fuchsia code review (`review`) | Always (`deep` default / `standard`)
-4b   | Zircon kernel review checklist          | Always
-5    | Performance and code generation         | `none` (default), `brief`, `thorough`
-6    | Concurrency                             | Auto: locks, atomics, shared state
-7    | Provenance                              | Auto: raw/tagged pointers, allocs
-8    | Unsafe Rust                             | Auto: `unsafe`, `asm!`, pinning
-9    | Code formatting                         | Always
+Tier | Step | Check                                        | Default / Knob
+---- | ---- | -------------------------------------------- | -----------------------------------
+0    | 0    | Pre-flight commit triage                     | Always
+1    | 1    | Commit message                               | Always
+1    | 2    | Build and test                               | On; say "skip build" / add arches
+1    | 3a   | C++ to Rust structural diff (`babeldiff`)    | Auto: commit ports C++ to Rust
+1    | 9    | Code formatting                              | Always
+2    | 3b   | C++ to Rust manual parity checklist          | Auto: commit ports C++ to Rust
+2    | 4b   | Zircon kernel review checklist               | Always
+2    | 6    | Concurrency                                  | Auto: locks, atomics, shared state
+2    | 7    | Provenance                                   | Auto: raw/tagged pointers, allocs
+2    | 8a   | Zircon unsafe Rust structural soundness      | Auto: `unsafe`, `asm!`, pinning
+3    | 4a   | Upstream Fuchsia code review (`review`)      | Always (`deep` default / `standard`)
+3    | 8b   | Unsafe Rust proof audit (`unsafe-rust-review`)| Auto: `unsafe`, `asm!`, pinning
+4    | 5    | Performance and code generation              | `none` (default), `brief`, `thorough`
 
+* **Review mode** (`gated` default vs `exhaustive`):
+  * **`gated`** (default): Runs Tier 1 -> Gate 1 -> Tier 2 -> Gate 2 -> Tier 3
+    -> Gate 3 -> Step 5, short-circuiting early when build/test fails or Tier 2
+    finds `[INVASIVE]` structural/soundness blockers that will rewrite the code
+    anyway. When Tiers 1 and 2 have zero `[INVASIVE]` findings, `gated` flows
+    through Tier 3 (and Step 5 if requested) to produce a full sign-off.
+  * **`exhaustive`** (say `"exhaustive"`, `"full review"`, or `"no
+    short-circuit"`): Bypasses short-circuit gates and runs every applicable
+    step regardless of earlier findings.
+* **Cycle / re-review context** (optional): Callers in a `review -> fix ->
+  review` loop may provide prior findings, a prior commit hash, or `"previous
+  pass stopped at Tier N"`. Pass that context to relevant steps so they verify
+  prior findings are resolved before advancing through the remaining tiers.
 * **Build and test** (Step 2): on by default; say "skip build" or "no
   build/test" to skip. Always builds and tests `x86` plus touched arch
   directories; name extra architectures (e.g. "also arm64", "include riscv64")
@@ -55,9 +73,9 @@ Step | Check                                   | Default / Knob
 
 ## Process
 
-Iterate through each applicable numbered step, collect its artifact and summary,
-and synthesize them in the final Report step. Spawn parallel subagents to save
-latency and avoid overflowing context.
+Run Step 0 first, then execute applicable steps tier by tier (parallelizing all
+applicable steps *within* each tier) and evaluate each gate before advancing to
+more expensive tiers. Synthesize all artifacts in the final Report step.
 
 ### Subagent model selection and orchestration
 
@@ -72,11 +90,11 @@ To minimize `pro` model calls without reducing review quality, set `Model` in
 
 * **Use `Model: "flash"`** for mechanical, procedural, and tool-heavy steps:
   Step 0, Step 1, Step 2 (escalate to `pro` only for complex build/test failure
-  diagnosis), Step 5 Phase A, and Step 9.
+  diagnosis), Step 3a (`babeldiff` CLI), Step 5 Phase A, and Step 9.
 * **Use `Model: "inherit"` (or `"pro"`)** for deep semantic, safety, and
-  assembly reasoning: Step 3, Step 4a (which spawns its own nested
-  Round-1/Round-2 subagents), Step 4b, Step 5 Phase B, Step 6, Step 7, Step 8,
-  and the Final Report.
+  assembly reasoning: Step 3b, Step 4a (which spawns its own nested
+  Round-1/Round-2 subagents), Step 4b, Step 5 Phase B, Step 6, Step 7, Step 8a,
+  Step 8b, and the Final Report.
 
 **Context and artifact efficiency rules:**
 
@@ -90,13 +108,57 @@ To minimize `pro` model calls without reducing review quality, set `Model` in
     reports, logs, or scratch files inside the Fuchsia checkout.
 3.  **Avoid working-tree and build-directory races**: Steps that mutate the
     build directory or working tree (Step 2 builds, Step 5 `HEAD~1` checkout,
-    Step 9 `fx format-code`) must not run concurrently with steps reading the
-    working tree during a `HEAD~1` checkout.
+    Step 9 `fx format-code`) must not run concurrently with any sibling step
+    mutating or reading the working tree during a `HEAD~1` checkout or mutating
+    format pass. In Tier 1, whenever any sibling step (Steps 1, 2, or 3a) runs
+    concurrently with Step 9, run Step 9 in read-only mode (`fx lint
+    --files=...` / per-file `fx format-code --emit`) so it never mutates files
+    while concurrent checks read the working tree.
 4.  **Do not forbid nested subagents in Step 4a**: Never add "no nested
     subagents" or "run checks directly without subagents" guardrails to the Step
     4a prompt. Fuchsia's `.agents/skills/review/SKILL.md` depends on spawning
     isolated Round-1 reviewer subagents and a separate Round-2 challenger
     subagent.
+
+### Staged execution and short-circuit gates
+
+In `gated` mode (default), enforce three gates so invasive fixes happen *before*
+expensive multi-agent reviews, proof-comment audits, and disassembly:
+
+* **Severity tags for gating**: Instruct Tier 1 and Tier 2 subagents to tag
+  every actionable finding as **`[INVASIVE]`** or **`[LOCAL]`**:
+  * **`[INVASIVE]`**: Build or test failure; widespread `babeldiff` missing
+    functions or structural divergence; API/signature or FFI boundary redesign;
+    wrong FFI shim/facade ownership; struct layout or pinning redesign;
+    concurrency, provenance, or borrow-lifetime soundness bug; safe-API loophole
+    requiring `unsafe fn` or signature change; missing regression test for a bug
+    fix; bundled out-of-scope edits that should be split; or widespread parity
+    errors requiring substantial rewrites.
+  * **`[LOCAL]`**: Commit-message wording, formatting or line-width nits,
+    comment/doc phrasing, `TODO` format, minor naming/spelling/import cleanups,
+    isolated `cold_path()` or `#[inline]` hints, or single-line lint fixes.
+* **Gate 1 (after Tier 1: Steps 1, 2, 3a, 9)**:
+  * **Short-circuit** if Step 2 fails to build or fails tests (after diagnosing
+    non-trivial failures), or if Step 3a (`babeldiff`) reports widespread
+    unported items or major structural mismatches.
+  * Do **not** short-circuit solely for `[LOCAL]` commit-message or formatting
+    issues; collect them and continue to Tier 2.
+* **Gate 2 (after Tier 2: Steps 3b, 4b, 6, 7, 8a)**:
+  * **Short-circuit** if **any `[INVASIVE]` finding** is reported in Tier 2.
+    Skip Tier 3 (Step 4a upstream `/review` and Step 8b `unsafe-rust-review`
+    proof audit) and Step 5 (Performance and codegen), and proceed directly to
+    `## Report` with `NEEDS_FIXES_SHORT_CIRCUITED`.
+  * If Tier 2 reports only `[LOCAL]` findings (or zero findings), advance to
+    Tier 3 so the coder can address all remaining items in one final pass.
+* **Gate 3 (after Tier 3: Steps 4a, 8b; before Step 5)**:
+  * If Step 5 (`brief` or `thorough`) was requested, run Step 5 **only** if
+    Tiers 1 through 3 produced **zero** blocking or code-modifying findings,
+    because any source edit invalidates disassembly and `HEAD~1` codegen
+    comparisons. Otherwise skip Step 5 and note that it was deferred until code
+    stabilizes.
+
+In `exhaustive` mode, ignore Gates 1-3 and run all applicable steps (still
+waiting for Step 0 first and waiting for Step 2 before Step 5).
 
 ### 0. Pre-flight commit triage
 
@@ -122,9 +184,10 @@ root) and return a structured summary containing:
     arch-specific directories modified, plus any user-requested architectures)
     and whether `//zircon/kernel` is modified.
 5.  Applicability flags for conditional steps:
-    * **Step 3 (babeldiff)**: Does the commit port existing C++ production code,
-      unit/integration tests, or userspace tools/FIDL services to Rust? (If yes,
-      list the paired C++ and Rust file paths.)
+    * **Step 3 (3a `babeldiff` / 3b manual parity)**: Does the commit port
+      existing C++ production code, unit/integration tests, or userspace
+      tools/FIDL services to Rust? (If yes, list the paired C++ and Rust file
+      paths.)
     * **Step 6 (Concurrency)**: Does the diff or affected code involve locks,
       atomics, `UnsafeCell`, `spin_loop` / CPU yield hints, parallelism, or data
       structures shared concurrently across CPUs?
@@ -135,12 +198,12 @@ root) and return a structured summary containing:
       lifecycle hooks, wrap zero-sized `OpaqueFacade` types, expose `&'static T`
       references to boot-initialized globals, or hold references (`&Thread`,
       `&Self`) across blocking, rescheduling, or VM-exit calls?
-    * **Step 8 (Unsafe)**: Does the diff add, modify, or rely on `unsafe`
-      blocks, functions, traits, inline `asm!`, `#[pin_data]` / `!Unpin` pinning
-      guarantees, panic/halt handlers, or safe APIs in modules that uphold
-      safety invariants?
+    * **Step 8 (8a structural soundness / 8b proof audit)**: Does the diff add,
+      modify, or rely on `unsafe` blocks, functions, traits, inline `asm!`,
+      `#[pin_data]` / `!Unpin` pinning guarantees, panic/halt handlers, or safe
+      APIs in modules that uphold safety invariants?
 
-### 1. Commit message
+### 1. Commit message (Tier 1)
 
 Model: `"flash"`.
 
@@ -173,9 +236,11 @@ semantic criteria:
 
 Treat a missing `[tag]`, placeholder text, purely mechanical "what" prose
 without "why"/framing (criterion 2), or bundled out-of-scope edits (criterion 3)
-as serious issues; treat other wording preferences as minor recommendations.
+as serious issues (tag bundled out-of-scope edits `[INVASIVE]`, other commit
+message issues `[LOCAL]`); treat other wording preferences as minor `[LOCAL]`
+recommendations.
 
-### 2. Build and test
+### 2. Build and test (Tier 1)
 
 Model: `"flash"` for execution; `"pro"` for complex failure diagnosis.
 
@@ -195,46 +260,69 @@ build/test"); otherwise run by default via a `flash` subagent:
 
 **Failure handling:**
 
-* Any build failure rejects readiness for review.
+* Any build or test failure is `[INVASIVE]`, rejects readiness for review, and
+  trips Gate 1 in `gated` mode.
 * If the build and tests pass (or fail on an obvious syntax/import typo), the
   `flash` subagent writes the Step 2 report artifact directly.
 * For non-trivial build or test failures, return the exact compiler errors or
   failing test logs so the `pro` agent can diagnose root cause and recommend
-  fixes.
+  fixes before stopping at Gate 1.
 
-### 3. C++ to Rust conversion
-
-Model: `"inherit"`.
+### 3. C++ to Rust conversion (Tier 1: `3a`, Tier 2: `3b`)
 
 Run only if Step 0 flagged a C++-to-Rust port; otherwise skip.
 
-Spawn a `Model: "inherit"` subagent (passing the Step 0 context and paired C++
-and Rust file paths) to:
+#### 3a. Automated `babeldiff` structural diff (Tier 1)
 
-1.  Read and run `<fuchsia_repo_root>/zircon/skills/babeldiff/SKILL.md` against
-    the commit (if `babeldiff` cannot be built or is unavailable in the
-    environment, note the omission and continue with the manual checks below).
-2.  Evaluate the port against
-    [cpp_to_rust_checklist.md](references/cpp_to_rust_checklist.md) and
-    [ffi_and_api_hygiene.md](references/ffi_and_api_hygiene.md) (cross-checking
-    `<fuchsia_repo_root>/zircon/skills/cpp-to-rust-rubric/SKILL.md` as needed
-    without duplicating Step 4a findings), and write its report artifact
-    directly.
+Model: `"flash"`.
 
-### 4. Fuchsia review
+Spawn a `flash` subagent (passing the Step 0 context and paired C++ and Rust
+file paths) to read and run
+`<fuchsia_repo_root>/zircon/skills/babeldiff/SKILL.md` against the commit and
+write its raw summary to `<Artifact Directory
+Path>/scratch/step3a_babeldiff.txt` (if `babeldiff` cannot be built or is
+unavailable in the environment, note the omission and continue to Step 3b). Flag
+widespread unported functions or major structural mismatches as `[INVASIVE]` for
+Gate 1; pass the summary to Step 3b.
 
-Model: `"inherit"`.
-
-Run Step 4 as **two parallel `Model: "inherit"` subagents** so the upstream
-Fuchsia `/review` pipeline runs at full multi-agent fidelity without competing
-for context with the Zircon-specific checklist.
-
-#### 4a. Upstream Fuchsia review pipeline
+#### 3b. Manual C++ to Rust parity checklist (Tier 2)
 
 Model: `"inherit"`.
 
-Spawn a dedicated `Model: "inherit"` subagent (passing `<fuchsia_repo_root>`,
-the owning repository root, its VCS (`git` or `jj`), `--project` (`fuchsia` or
+Spawn a `Model: "inherit"` subagent (passing the Step 0 context, paired C++ and
+Rust file paths, and Step 3a's `babeldiff` output) to evaluate the port against
+[cpp_to_rust_checklist.md](references/cpp_to_rust_checklist.md) and
+[ffi_and_api_hygiene.md](references/ffi_and_api_hygiene.md) (cross-checking
+`<fuchsia_repo_root>/zircon/skills/cpp-to-rust-rubric/SKILL.md` as needed
+without duplicating Step 4a findings), tag each finding `[INVASIVE]` or
+`[LOCAL]`, and write its report artifact directly.
+
+### 4. Fuchsia review (Tier 2: `4b`, Tier 3: `4a`)
+
+Step 4 is split across two tiers so the fast Zircon-specific checklist (`4b`)
+runs in Tier 2 alongside other structural checks, while the heavier multi-agent
+upstream Fuchsia `/review` pipeline (`4a`) runs in Tier 3 only after Gate 2
+passes (or in parallel in `exhaustive` mode).
+
+#### 4b. Zircon kernel review checklist (Tier 2)
+
+Model: `"inherit"`.
+
+Spawn a dedicated `Model: "inherit"` subagent (passing the Step 0 context and
+changed file list) to read and apply
+[zircon_checklist.md](references/zircon_checklist.md) and, especially when Step
+3 was skipped, [ffi_and_api_hygiene.md](references/ffi_and_api_hygiene.md). Tag
+each finding `[INVASIVE]` or `[LOCAL]` and write the report directly to
+`<Artifact Directory Path>/step4b_zircon_checklist.md` (`UserFacing: true`).
+Step 4b does **not** re-run `.agents/skills/review/SKILL.md`.
+
+#### 4a. Upstream Fuchsia review pipeline (Tier 3)
+
+Model: `"inherit"`.
+
+Run after Gate 2 passes (or unconditionally in `exhaustive` mode). Spawn a
+dedicated `Model: "inherit"` subagent (passing `<fuchsia_repo_root>`, the owning
+repository root, its VCS (`git` or `jj`), `--project` (`fuchsia` or
 `vendor/google`), the resolved immutable commit hash, the commit message, and
 the changed file list from Step 0) whose **sole job** is to execute the in-tree
 Fuchsia review skill end-to-end with these `kernel-review` overrides:
@@ -285,50 +373,41 @@ Fuchsia review skill end-to-end with these `kernel-review` overrides:
   subagent tools being available, note the degraded coverage explicitly (or
   re-dispatch Step 4a).
 
-#### 4b. Zircon kernel review checklist
-
-Model: `"inherit"`.
-
-In parallel with Step 4a, spawn a separate `Model: "inherit"` subagent (passing
-the Step 0 context and changed file list) to read and apply
-[zircon_checklist.md](references/zircon_checklist.md) and, especially when Step
-3 was skipped, [ffi_and_api_hygiene.md](references/ffi_and_api_hygiene.md).
-Write the report directly to `<Artifact Directory
-Path>/step4b_zircon_checklist.md` (`UserFacing: true`). Step 4b does **not**
-re-run `.agents/skills/review/SKILL.md`.
-
-### 5. Performance and code generation
+### 5. Performance and code generation (Tier 4 / Post-Gate 3)
 
 Model: `"flash"` for Phase A disassembly collection; `"inherit"` for Phase B
 analysis.
 
-Skip when the requested level is `none` (default). When `brief` or `thorough` is
-requested, follow [performance_codegen.md](references/performance_codegen.md):
+Skip when the requested level is `none` (default), or in `gated` mode when Gate
+1, Gate 2, or Gate 3 tripped (any source edit invalidates disassembly). When
+`brief` or `thorough` is requested and Gate 3 passes (or in `exhaustive` mode
+after Step 2 completes), follow
+[performance_codegen.md](references/performance_codegen.md):
 
-1.  **Phase A (Disassembly collection, `Model: "flash"`)**: Run after Step 2
-    completes. Build/locate the minimal affected binary (kernel-only target for
-    `//zircon/kernel`), extract `llvm-objdump --disassemble-symbols=<sym>` into
-    `<Artifact Directory Path>/scratch/`, and run `fx bazel shutdown` when all
-    builds finish. Only perform a temporary `HEAD~1` baseline checkout when Step
-    0 confirmed a clean working tree and no sibling subagent is reading the
-    tree; immediately restore the saved branch name (or Step 0 commit hash if
-    detached).
+1.  **Phase A (Disassembly collection, `Model: "flash"`)**: Build/locate the
+    minimal affected binary (kernel-only target for `//zircon/kernel`), extract
+    `llvm-objdump --disassemble-symbols=<sym>` into `<Artifact Directory
+    Path>/scratch/`, and run `fx bazel shutdown` when all builds finish. Only
+    perform a temporary `HEAD~1` baseline checkout when Step 0 confirmed a clean
+    working tree and no sibling subagent is reading the tree; immediately
+    restore the saved branch name (or Step 0 commit hash if detached).
 2.  **Phase B (Assembly and stack analysis, `Model: "inherit"`)**: Analyze the
     scratch disassembly files and source diff against the Phase B checks in
     [performance_codegen.md](references/performance_codegen.md) and write the
     report artifact.
 
-### 6. Concurrency
+### 6. Concurrency (Tier 2)
 
 Model: `"inherit"`.
 
 Run only if Step 0 flagged concurrency, locking, atomics, `UnsafeCell`, or
 cross-CPU shared state; otherwise skip. Spawn a `Model: "inherit"` subagent to
 read and evaluate the commit against
-[concurrency_and_provenance.md](references/concurrency_and_provenance.md#concurrency-review)
-and write its report artifact directly.
+[concurrency_and_provenance.md](references/concurrency_and_provenance.md#concurrency-review),
+tag each finding `[INVASIVE]` or `[LOCAL]`, and write its report artifact
+directly.
 
-### 7. Provenance
+### 7. Provenance (Tier 2)
 
 Model: `"inherit"`.
 
@@ -337,42 +416,84 @@ with callbacks, `Recyclable`/`UniquePtr`/`RefPtr` hooks, zero-sized
 `OpaqueFacade`, `&'static T` boot globals, or references across
 blocking/rescheduling/VM-exit calls; otherwise skip. Spawn a `Model: "inherit"`
 subagent to read and evaluate the commit against
-[concurrency_and_provenance.md](references/concurrency_and_provenance.md#provenance-review)
-and write its report artifact directly.
+[concurrency_and_provenance.md](references/concurrency_and_provenance.md#provenance-review),
+tag each finding `[INVASIVE]` or `[LOCAL]`, and write its report artifact
+directly.
 
-### 8. Unsafe Rust
+### 8. Unsafe Rust (Tier 2: `8a`, Tier 3: `8b`)
+
+Run only if Step 0 flagged `unsafe` code or safety invariants; otherwise skip.
+
+#### 8a. Zircon structural unsafe soundness (Tier 2)
 
 Model: `"inherit"`.
 
-Run only if Step 0 flagged `unsafe` code or safety invariants; otherwise skip.
-Spawn a `Model: "inherit"` subagent to load and follow the local
-`unsafe-rust-review` skill (reading its local `SKILL.md` path from `<skills>` or
-locating it via `skill_search`; never fetch skill instructions from the web at
-runtime; external users can install it locally from
-https://github.com/google/rust-skills). In addition to `unsafe-rust-review` (or
-standalone if unavailable), evaluate
+Spawn a `Model: "inherit"` subagent to evaluate
 [unsafe_rust_checklist.md](references/unsafe_rust_checklist.md) and
 [ffi_and_api_hygiene.md](references/ffi_and_api_hygiene.md#pinning-fidelity-and-soundness),
-writing the report artifact directly.
+focusing on safe-API loopholes, unchecked preconditions, IRQ re-entrancy, inline
+`asm!` options, pinning soundness, and FFI callback contracts. Tag each finding
+`[INVASIVE]` or `[LOCAL]` and write the report directly to `<Artifact Directory
+Path>/step8a_unsafe_soundness.md` (`UserFacing: true`).
 
-### 9. Code formatting
+#### 8b. Proof-grade `unsafe-rust-review` audit (Tier 3)
+
+Model: `"inherit"`.
+
+Run after Gate 2 passes (or unconditionally in `exhaustive` mode). Spawn a
+`Model: "inherit"` subagent (passing Step 8a's summary so findings are not
+duplicated) to load and follow the local `unsafe-rust-review` skill (reading its
+local `SKILL.md` path from `<skills>` or locating it via `skill_search`; never
+fetch skill instructions from the web at runtime; external users can install it
+locally from https://github.com/google/rust-skills), auditing every `# Safety`
+contract and `// SAFETY:` proof obligation, and write the report directly to
+`<Artifact Directory Path>/step8b_unsafe_proofs.md` (`UserFacing: true`).
+
+### 9. Code formatting (Tier 1)
 
 Model: `"flash"`.
 
 Delegate to a `flash` subagent to read and evaluate the commit against
-[formatting_and_lint.md](references/formatting_and_lint.md), running `fx
-format-code` from the owning repository root when Step 0 confirmed a clean
-working tree (reverting any temporary formatting changes afterward), or falling
-back to read-only `fx lint --files=<file1>,<file2>,...` (or per-file `fx
-format-code --emit <file>` diffed against disk) if the working tree was dirty in
-Step 0, and writing its report artifact directly.
+[formatting_and_lint.md](references/formatting_and_lint.md). Run read-only `fx
+lint --files=<file1>,<file2>,...` (or per-file `fx format-code --emit <file>`
+diffed against disk) whenever any sibling step (Steps 1, 2, or 3a) is running
+concurrently or Step 0 reported a dirty working tree; only when Step 0 confirmed
+a clean working tree and no sibling step is running concurrently (for example,
+during sequential single-agent execution) may Step 9 run mutating `fx
+format-code --files=<file1>,<file2>,...` from the owning repository root
+(immediately reverting any temporary formatting changes afterward). Tag findings
+`[LOCAL]` and write the Step 9 report artifact directly.
 
 ## Report
 
-Examine all step report artifacts (including the structured findings in
-`<Artifact Directory Path>/scratch/step4a_review.json` alongside
-`step4a_fuchsia_review.md` and `step4b_zircon_checklist.md`), deduplicate
-overlapping findings across steps (for example between Step 3, Step 4a, Step 4b,
-and Step 8, preserving `[Pre-existing]` tags and concrete file/line anchors),
-and provide a concise summary of actionable issues with an overall
-ready/not-ready recommendation for human review.
+Examine all completed step report artifacts (including the structured findings
+in `<Artifact Directory Path>/scratch/step4a_review.json` alongside
+`step4a_fuchsia_review.md` and `step4b_zircon_checklist.md` when Tier 3 ran),
+deduplicate overlapping findings across steps (for example between Step 3b, Step
+4a, Step 4b, Step 8a, and Step 8b, preserving `[INVASIVE]`/`[LOCAL]` and
+`[Pre-existing]` tags plus concrete file/line anchors), and emit:
+
+1.  **Machine-readable gate summary**: Write `<Artifact Directory
+    Path>/scratch/kernel_review_gate.json` with:
+
+    ```json
+    {
+      "verdict": "READY | NEEDS_FIXES_SHORT_CIRCUITED | NEEDS_FIXES_FULL",
+      "mode": "gated | exhaustive",
+      "stopped_after_tier": 1,
+      "steps_run": ["0", "1", "2", "3a", "9"],
+      "steps_skipped_short_circuit": ["3b", "4b", "6", "7", "8a", "4a", "8b", "5"],
+      "steps_skipped_na": [],
+      "invasive_count": 1,
+      "local_count": 2
+    }
+    ```
+
+    (Use `"stopped_after_tier": "complete"` when no gate short-circuited.)
+
+2.  **Concise user-facing summary**: Lead with a compact status header showing
+    `Verdict`, `Mode`, `Stopped after`, `Steps run`, and any `Steps skipped
+    (short-circuited)` so a human or orchestrator knows immediately whether a
+    follow-up full review pass is still required after fixes, followed by the
+    deduplicated `[INVASIVE]` and `[LOCAL]` actionable findings with file/line
+    anchors and an overall ready/not-ready recommendation.

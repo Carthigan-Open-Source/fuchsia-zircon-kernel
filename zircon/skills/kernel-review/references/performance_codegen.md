@@ -1,6 +1,6 @@
 # Performance and code generation analysis
 
-Step 5 execution and analysis guide.
+Step 5 (Tier 4 / Post-Gate 3) execution and analysis guide.
 
 ## Analysis levels
 
@@ -98,10 +98,12 @@ Choose each component to match the build directory and analysis goal:
 
 Model: `"flash"`.
 
-Run after Step 2 completes. Locate (or minimally build via the kernel-only
-target above) the compiled binary/object files, resolve mangled symbol names for
-the modified/added functions, run `llvm-objdump --disassemble-symbols=<sym>` at
-`HEAD` (and `HEAD~1` if applicable and the tree is clean, restoring the saved
+Run in Tier 4 only after Gate 3 passes (Tiers 1-3 reported zero blocking or
+code-modifying findings), or in `exhaustive` mode after Step 2 completes. Locate
+(or minimally build via the kernel-only target above) the compiled binary/object
+files, resolve mangled symbol names for the modified/added functions, run
+`llvm-objdump --disassemble-symbols=<sym>` at `HEAD` (and `HEAD~1` if applicable
+and the tree is clean with no sibling subagent reading it, restoring the saved
 branch/commit hash immediately), run `fx bazel shutdown` when all builds finish,
 and write the extracted disassembly to `<Artifact Directory Path>/scratch/`.
 

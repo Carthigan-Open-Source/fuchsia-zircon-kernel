@@ -1,10 +1,10 @@
 # C++ to Rust porting checklist
 
-Use this checklist in Step 3 alongside
+Use this checklist in Step 3b (Tier 2) alongside the Step 3a (Tier 1) output of
 `<fuchsia_repo_root>/zircon/skills/babeldiff/SKILL.md` and
-[ffi_and_api_hygiene.md](ffi_and_api_hygiene.md). Because Step 4a automatically
-runs `<fuchsia_repo_root>/zircon/skills/cpp-to-rust-rubric/SKILL.md` on
-`zircon/*.rs` files, focus here on parity checks beyond automated `babeldiff`
+[ffi_and_api_hygiene.md](ffi_and_api_hygiene.md). Because Step 4a (Tier 3)
+automatically runs `<fuchsia_repo_root>/zircon/skills/cpp-to-rust-rubric/SKILL.md`
+on `zircon/*.rs` files, focus here on parity checks beyond automated `babeldiff`
 matching and cross-file C++/Rust gaps.
 
 ## Manual comment checks beyond babeldiff

@@ -1,23 +1,27 @@
 # Code formatting and static hygiene
 
-Step 9 checklist.
+Step 9 (Tier 1) checklist.
 
 ## Formatting and line-width checks
 
 *   Check formatting from the **owning Git repository root** (e.g.,
     `<fuchsia_repo_root>` or `<fuchsia_repo_root>/vendor/google`) against the
     commit's modified files:
-    *   If Step 0 confirmed a clean working tree, run `fx format-code
-        --files=<file1>,<file2>,...` (or `fx format-code` when on a tracked
-        branch), capture any diff produced, and immediately revert working-tree
-        modifications so the checkout remains clean.
-    *   If the working tree was dirty in Step 0, do **not** run mutating
-        `fx format-code` or multi-file `--emit` (`shac fmt --emit` only accepts
-        a single file and prints full formatted contents to stdout rather than a
-        diff). Instead, run read-only `fx lint --files=<file1>,<file2>,...`
-        (which runs all registered `formatter = True` SHAC checks without
-        modifying files on disk), or invoke `fx format-code --emit <file>` one
-        file at a time and diff stdout against disk.
+    *   If any sibling step is running concurrently (the normal Tier 1 case with
+        Steps 1, 2, or 3a) or the working tree was dirty in Step 0, do **not**
+        run mutating `fx format-code` or multi-file `--emit` (`shac fmt --emit`
+        only accepts a single file and prints full formatted contents to stdout
+        rather than a diff). Instead, run read-only `fx lint
+        --files=<file1>,<file2>,...` (which runs all registered `formatter =
+        True` SHAC checks without modifying files on disk), or invoke `fx
+        format-code --emit <file>` one file at a time and diff stdout against
+        disk.
+    *   Only if Step 0 confirmed a clean working tree **and** no sibling step is
+        running concurrently (for example, during sequential single-agent
+        execution) may you run `fx format-code --files=<file1>,<file2>,...` (or
+        `fx format-code` when on a tracked branch), capture any diff produced,
+        and immediately revert working-tree modifications so the checkout
+        remains clean.
 *   For any `.rs`, `.cc`, and `.h` files in the commit, explicitly check all
     added lines to make sure they are `<= 100` characters in width, including
     comments (`//`, `///`, `//!`), code/strings inside macro invocations
