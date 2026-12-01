@@ -953,7 +953,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_range_change_update_cow_children",
     "cpp_vm_cow_pages_resize_update_child_limits",
     "cpp_vm_cow_pages_replace_page_locked",
-    "cpp_vm_cow_pages_supply_pages_locked",
     "cpp_vm_cow_pages_upgrade_from_raw",
     "cpp_vm_cow_pages_debug_dump_reclaim_counters",
     "cpp_vm_cow_pages_get_paged_backlink_locked",
@@ -988,14 +987,11 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
   ]
   type_blocklist = [
     "AnonymousPageRequest",
-    "MultiPageRequest",
     "ScopedPageFreedList_.*",
-    "SupplyOptions",
     "VmCompressor",
     "VmCompressor_.*",
     "VmObjectPaged",
     "VmPageDoublyLinkedList",
-    "VmPageSpliceList",
     "paddr_t",
     "vm_page_t",
     "zx_status_t",
@@ -1049,9 +1045,7 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     ":anonymous-page-request-bindings",
     ":compressor-bindings",
     ":page-bindings",
-    ":page-source-bindings",
     ":vm-object-bindings",
-    ":vm-page-list-bindings",
     "//sdk/rust/zx-types",
   ]
 
@@ -1060,9 +1054,7 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "use anonymous_page_request_bindings::AnonymousPageRequest;",
     "pub use compressor_bindings::VmCompressor;",
     "use page_bindings::vm_page_t;",
-    "use page_source_bindings::MultiPageRequest;",
-    "pub use vm_object_bindings::{SupplyOptions, VmObject_RangeChangeOp};",
-    "use vm_page_list_bindings::VmPageSpliceList;",
+    "pub use vm_object_bindings::VmObject_RangeChangeOp;",
     "use zx_types::zx_paddr_t as paddr_t;",
     "use zx_types::zx_status_t;",
     "pub type VmPageDoublyLinkedList = core::ffi::c_void;",

@@ -52,7 +52,7 @@
 // For the other side, while the Wait is happening some other thread will
 //  * Call a VMO operation, such as VmObjectPaged::SupplyPages
 //  * VMO will perform the operation, and then let the PageSource know by the corresponding
-//    interface method, such as OnPagesSupplied.
+//    interface method, such as `PageSource::on_pages_supplied`.
 //  * PageSource will update request tracking, and notify any PageRequests that were waiting and can
 //    be woken up.
 //
@@ -110,7 +110,6 @@ extern "C" {
 // Rust PageSource methods exposed to C++. See page_source.rs.
 zx_status_t rust_page_source_create(PageProvider* page_provider, PageSource** out);
 void rust_page_source_recycle(PageSource* src);
-void rust_page_source_on_pages_supplied(PageSource* src, uint64_t offset, uint64_t len);
 void rust_page_source_on_pages_failed(PageSource* src, uint64_t offset, uint64_t len,
                                       zx_status_t error_status);
 bool rust_page_source_is_valid_internal_failure_code(zx_status_t error_status) __PURE;
@@ -212,7 +211,7 @@ class PageProvider : public fbl::RefCounted<PageProvider> {
 //   3) The caller waits for the request with PageRequest::Wait.
 //   4) At some point, whatever is backing the PageProvider provides pages
 //      to the vm object (e.g. with VmObjectPaged::SupplyPages).
-//   5) The vm object calls PageSource::OnPagesSupplied, which signals
+//   5) The vm object calls `PageSource::on_pages_supplied`, which signals
 //      any PageRequests that have been fulfilled.
 //   6) The caller wakes up and queries the vm object again, by which
 //      point the requested page will be present.
@@ -235,20 +234,6 @@ class PageSource final : public fbl::RefCounted<PageSource>, public fbl::Recycla
       return zx::error(status);
     }
     return zx::ok(fbl::ImportFromRawPtr(ptr));
-  }
-
-  // Updates the request tracking metadata to account for pages [offset, offset + len) having
-  // been supplied to the owning vmo.
-  //
-  // Note that the range [offset, offset + len) should not have been previously supplied. The page
-  // request tracking in PageSource works by tracking only a fulfilled length, and not exact
-  // fulfilled offsets, to save on memory required for metadata. So in order to prevent
-  // over-accounting errors, the caller must ensure that they are only calling OnPagesSupplied for
-  // newly supplied ranges.
-  // TODO(rashaeqbal): Consider relaxing this constraint by more precise tracking of fulfilled
-  // offsets with a bitmap. Might require capping the max permissible length of a page request.
-  void OnPagesSupplied(uint64_t offset, uint64_t len) {
-    rust_page_source_on_pages_supplied(this, offset, len);
   }
 
   // Fails outstanding page requests in the range [offset, offset + len). Events associated with the

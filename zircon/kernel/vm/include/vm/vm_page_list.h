@@ -734,14 +734,6 @@ class VmPageList final {
         start_offset, end_offset);
   }
 
-  // similar to ForEveryPageInRange, but the per_page_func gets called with a VmPageOrMarkerRef
-  // instead of a const VmPageOrMarker*, allowing for limited mutation.
-  template <typename F>
-  zx_status_t ForEveryPageInRangeMutable(F per_page_func, uint64_t start_offset,
-                                         uint64_t end_offset) {
-    return ForEveryPageInRange<VmPageOrMarkerRef>(this, per_page_func, start_offset, end_offset);
-  }
-
   // walk the page tree, calling |per_page_func| on every page/marker and |per_gap_func| on every
   // gap.
   template <typename PAGE_FUNC, typename GAP_FUNC>
@@ -1100,9 +1092,6 @@ class VmPageList final {
   // Helper to return an unused interval slot so that it can be merged back into the interval it was
   // populated/split from.
   void ReturnIntervalSlot(uint64_t offset);
-
-  // Returns true if the specified offset falls in a sparse zero interval.
-  bool IsOffsetInZeroInterval(uint64_t offset) const;
 
  private:
   static uint64_t NodeOffset(uint64_t offset) { return VmPageListNode::NodeOffset(offset); }
@@ -1559,25 +1548,23 @@ class VmPageList final {
 };
 
 // Class which holds the list of vm_page structs removed from a VmPageList
-// by AddPagesFrom. The list include information about uncommitted pages and markers.
-// Every splice list is expected to go through the following series of states:
+// by `VmPageSpliceList::add_pages_from`. The list includes information about uncommitted pages
+// and markers. Every splice list is expected to go through the following series of states:
 // 1. The splice list is created.
 // 2. List is Initialized with the desired range.
 // 3. Pages are added to the splice list.
-// 4. The list is `Finalize`d, meaning that it can no longer be modified by `Append`.
-// 5. Pages are then `Pop`d from the list. Once all the pages are popped, the list is considered
-//    "processed".
+// 4. The list is finalized, meaning that it can no longer be modified by `insert`.
+// 5. Pages are then popped from the list (by the Rust `VmPageSpliceList::pop`). Once all the pages
+//    are popped, the list is considered "processed".
 // 6. The list is then considered `Processed` and can be destroyed.
 //
 // NOTE: The Rust `VmPageSpliceList` in vm_page_list.rs is a `#[repr(C)]` mirror of this class. The
-// non-template members forward to it, and the inline template members below operate directly on
-// instances created on either side, so the order and types of the data members, and the values of
-// the `State` enumerators, must be kept in sync between the two.
+// out-of-line destructor forwards to it, and the inline members below operate directly on instances
+// created on either side, so the order and types of the data members, and the values of the
+// `State` enumerators, must be kept in sync between the two.
 class VmPageSpliceList final {
  public:
   VmPageSpliceList() = default;
-  // Convenience constructor that calls Initialize.
-  explicit VmPageSpliceList(uint64_t length) { Initialize(length); }
   ~VmPageSpliceList();
 
   // Initialize the list with the given range. Can only be done once, and must be done before
@@ -1588,119 +1575,15 @@ class VmPageSpliceList final {
     state_ = State::Initialized;
   }
 
-  // Pops the next page off of the splice list. It is invalid to pop a page from a non-finalized
-  // splice list.
-  VmPageOrMarker Pop();
-
-  // Takes the content out of |source| and places them in this splice list, which must have already
-  // been initialized but still be empty. The range to be taken is determined by the provided
-  // |offset| and the length of this splice list. May return ZX_ERR_OUT_OF_MEMORY, in which case an
-  // unspecified number of pages will have been moved into this splice list.
-  //
-  // Takes a function with the signature void(VmPageOrMarker *src, VmPageOrMarker *dst, uint64_t
-  // offset), which is expected to move content from |src| to |dst|.
-  template <typename F>
-  zx_status_t AddPagesFrom(F merge_func, VmPageList& source, uint64_t offset) {
-    const uint64_t end = offset + length_;
-    bool result = source.MergeRangeOnto(merge_func, page_list_, offset, end);
-    Finalize();
-    return result ? ZX_OK : ZX_ERR_NO_MEMORY;
-  }
-
-  // Iterates all pages in this splice list without taking ownership. Pages are not considered
-  // processed and can not be removed using this iterator. The callback is expected to have the
-  // signature: zx_status_t page_func(VmPageOrMarkerRef slot, uint64_t offset);
-  // The iterator will start at `start_offset` and iterate until the end of the VmPageSpliceList.
-  // start_offset must be paged aligned and less than length_.
-  template <typename PAGE_FUNC>
-  zx_status_t MutatePages(PAGE_FUNC page_func, uint64_t start_offset) {
-    DEBUG_ASSERT(IsFinalized());
-    DEBUG_ASSERT(start_offset < length_);
-    DEBUG_ASSERT(IsPageRounded(start_offset));
-    zx_status_t status = page_list_.ForEveryPageInRangeMutable(
-        [&](VmPageOrMarkerRef slot, uint64_t offset) { return page_func(slot, offset); },
-        start_offset, length_);
-
-    return status;
-  }
-
-  // Iterates all the pages and gaps in this splice list. The page_func is given ownership of each
-  // page. It is invalid to process a non-finalized splice list. The two callbacks are expected to
-  // have the signature:
-  // zx_status_t page_func(VmPageOrMarker slot, uint64_t splice_offset);
-  // zx_status_t gap_func(uint64_t gap_start, uint64_t gap_end);
-  // Due to page_func always taking ownership of the content if it returns any kind of error, either
-  // a graceful request to stop iteration via ZX_ERR_STOP or an explicit error, then that offset is
-  // considered processed and will not be repeated in future calls. In contrast, if iteration is
-  // stopped during gap_func, that gap will not be considered processed and can be returned in
-  // future calls.
-  template <typename PAGE_FUNC, typename GAP_FUNC>
-  zx_status_t RemovePagesAndIterateGaps(PAGE_FUNC page_func, GAP_FUNC gap_func) {
-    DEBUG_ASSERT(IsFinalized());
-    // Assume we will successfully process the whole range. This will get trimmed should any of the
-    // callbacks terminate early.
-    uint64_t processed = length_;
-    zx_status_t status = page_list_.RemovePagesAndIterateGaps(
-        [&](VmPageOrMarker* slot, uint64_t src_offset) {
-          // Move the content out of slot before passing to the page_func to ensure it *must* deal
-          // with it and it cannot be left in slot.
-          VmPageOrMarker content = ktl::move(*slot);
-          zx_status_t status = page_func(ktl::move(content), src_offset);
-          if (status != ZX_ERR_NEXT) {
-            processed = src_offset + kPageSize;
-          }
-          return status;
-        },
-        [&](uint64_t gap_start, uint64_t gap_end) {
-          zx_status_t status = gap_func(gap_start, gap_end);
-          if (status != ZX_ERR_NEXT) {
-            processed = gap_start;
-          }
-          return status;
-        },
-        pos_, length_);
-    pos_ = processed;
-    if (pos_ == length_) {
-      DEBUG_ASSERT(page_list_.IsEmpty());
-      state_ = State::Processed;
-    }
-    return status;
-  }
-
-  // Inserts the |content| into the splice list at the specified |offset|.
-  // The splice list takes ownership of `content` after this call.
-  // It is invalid to append to a finalized splice list.
-  zx_status_t Insert(uint64_t offset, VmPageOrMarker content);
-
-  // Returns true after the whole collection has been processed by Pop.
-  bool IsProcessed() const { return state_ == State::Processed; }
-
-  // Returns true if the collection has been Initialized.
-  bool IsInitialized() const { return state_ == State::Initialized; }
-
   // Returns true if this list is empty.
   bool IsEmpty() const { return page_list_.IsEmpty(); }
-
-  // Marks the list as finalized.
-  // See the comment at `VmPageSpliceList`'s declaration for more info on what this means and when
-  // to call it. Note that it is invalid to call `Finalize` twice on the same list.
-  void Finalize() {
-    DEBUG_ASSERT(IsInitialized());
-    state_ = State::Finalized;
-  }
-
-  // Returns true if the splice list is finalized.
-  // See the comment at `VmPageSpliceList`'s declaration for more info on what this means.
-  bool IsFinalized() const { return state_ == State::Finalized; }
-
-  // Returns the current position in the list.
-  uint64_t Position() const { return pos_; }
 
   DISALLOW_COPY_AND_ASSIGN_ALLOW_MOVE(VmPageSpliceList);
 
  private:
   uint64_t length_ = 0;
-  uint64_t pos_ = 0;
+  // Only the Rust side reads and writes this.
+  [[maybe_unused]] uint64_t pos_ = 0;
 
   // States used to represent the life cycle of the VmPageSpliceList, as per the comment at the
   // declaration.

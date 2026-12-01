@@ -36,7 +36,6 @@ bool rust_vm_page_list_has_no_page_or_ref(const VmPageList* list);
 bool rust_vm_page_list_has_no_page_ref_or_marker(const VmPageList* list);
 void rust_vm_page_list_return_empty_slot(VmPageList* list, uint64_t offset);
 void rust_vm_page_list_remove_content(VmPageList* list, uint64_t offset, VmPageOrMarker* out);
-bool rust_vm_page_list_is_offset_in_zero_interval(const VmPageList* list, uint64_t offset);
 bool rust_vm_page_list_is_offset_in_interval(const VmPageList* list, uint64_t offset);
 void rust_vm_page_list_return_interval_slot(VmPageList* list, uint64_t offset);
 zx_status_t rust_vm_page_list_populate_slots_in_interval(VmPageList* list, uint64_t start_offset,
@@ -147,32 +146,15 @@ zx_status_t VmPageList::PopulateSlotsInInterval(uint64_t start_offset, uint64_t 
   return rust_vm_page_list_populate_slots_in_interval(this, start_offset, end_offset);
 }
 
-bool VmPageList::IsOffsetInZeroInterval(uint64_t offset) const {
-  return rust_vm_page_list_is_offset_in_zero_interval(this, offset);
-}
-
 bool VmPageList::IsOffsetInInterval(uint64_t offset) const {
   return rust_vm_page_list_is_offset_in_interval(this, offset);
 }
 
-// Trampolines into the Rust VmPageSpliceList implementation, which likewise shares the layout of
-// the C++ class, so `this` is passed through directly. The contracts of these functions are
-// documented at their definitions in vm_page_list.rs.
+// Trampoline into the Rust VmPageSpliceList implementation, which likewise shares the layout of
+// the C++ class, so `this` is passed through directly. Its contract is documented at its
+// definition in vm_page_list.rs.
 extern "C" {
 void rust_vm_page_splice_list_destroy(VmPageSpliceList* list);
-zx_status_t rust_vm_page_splice_list_insert(VmPageSpliceList* list, uint64_t offset,
-                                            VmPageOrMarker* content);
-void rust_vm_page_splice_list_pop(VmPageSpliceList* list, VmPageOrMarker* out);
 }  // extern "C"
 
 VmPageSpliceList::~VmPageSpliceList() { rust_vm_page_splice_list_destroy(this); }
-
-zx_status_t VmPageSpliceList::Insert(uint64_t offset, VmPageOrMarker content) {
-  return rust_vm_page_splice_list_insert(this, offset, &content);
-}
-
-VmPageOrMarker VmPageSpliceList::Pop() {
-  VmPageOrMarker res;
-  rust_vm_page_splice_list_pop(this, &res);
-  return res;
-}

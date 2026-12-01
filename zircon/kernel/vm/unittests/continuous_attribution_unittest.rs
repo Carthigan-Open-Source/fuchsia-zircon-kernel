@@ -291,7 +291,9 @@ mod tests {
         // SAFETY: The token is that of `guard`, which holds the lock of `cow_pages`. `0` and
         // `PAGE_SIZE` are page-aligned, `deferred` was constructed for `cow_pages`, and
         // `page_request` is newly initialized with no active request. Per `# Safety`, `cow_pages`
-        // is alive and not hidden and the conditions for acquiring ancestor locks hold.
+        // is alive and not hidden and the conditions for acquiring ancestor locks hold. This
+        // function took the lock of `cow_pages` itself just above, runs no raw traversal of its
+        // page list and holds no reference into it.
         unsafe {
             cow_pages.zero_pages_locked(
                 guard.as_mut().token_mut(),
@@ -797,7 +799,9 @@ mod tests {
             expect_err!(
                 // SAFETY: `guard` holds `vmo_cow`'s own lock, `deferred` was constructed for
                 // `vmo_cow`, and `list` holds freshly allocated `ALLOC`-state pages exclusively
-                // owned by this test and not in any page queue.
+                // owned by this test and not in any page queue. This test took that lock itself
+                // above, runs no raw traversal of `vmo_cow`'s page list, and holds no reference
+                // into it.
                 unsafe {
                     vmo_cow.add_new_pages_locked(
                         guard.as_mut().token_mut(),

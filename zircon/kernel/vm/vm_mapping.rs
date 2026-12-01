@@ -3212,7 +3212,9 @@ impl VmMapping {
                         let page = if commit {
                             // SAFETY: `deferred` was made for the VMO that `cursor` was made for,
                             // the range of `cursor` has a page left, and `page_request` does not
-                            // hold an active request.
+                            // hold an active request. This function took the lock of that VMO
+                            // itself above, runs no raw traversal of its page list and holds no
+                            // reference into it.
                             let result = unsafe {
                                 cursor.as_mut().require_owned_page(
                                     writing,
@@ -3490,7 +3492,9 @@ impl VmMapping {
         // `paged`'s own lock (acquired above as `guard`), and this mapping has no other
         // `CurrentlyFaulting`. `va` is page-aligned and within this mapping, `additional_pages` is
         // less than `usize::MAX`, `deferred` was made for `paged`, and `page_request` does not hold
-        // an active request. This mapping's aspace is a user or guest-physical aspace.
+        // an active request. This mapping's aspace is a user or guest-physical aspace. This
+        // function took the lock of `paged` itself just above, runs no raw traversal of its page
+        // list and holds no reference into it.
         unsafe {
             self.page_fault_locked_object(
                 object_token,
@@ -3532,8 +3536,8 @@ impl VmMapping {
         // SAFETY: `phys` is this mapping's object, `object_token` witnesses ownership of `phys`'s
         // own lock (acquired above as `guard`), and this mapping has no other `CurrentlyFaulting`.
         // `va` is page-aligned and within this mapping, `additional_pages` is less than
-        // `usize::MAX`, and `phys` is not paged. This mapping's aspace is a user or guest-physical
-        // aspace.
+        // `usize::MAX`, and `phys` is not paged, so the clauses for a paged object do not apply.
+        // This mapping's aspace is a user or guest-physical aspace.
         unsafe {
             self.page_fault_locked_object(
                 object_token,
@@ -3587,7 +3591,9 @@ impl VmMapping {
     /// and this mapping has no other `CurrentlyFaulting`. `va` is page-aligned and within this
     /// mapping, and `additional_pages` is less than `usize::MAX`. If `object` is paged, `deferred`
     /// is `Some` and was made for it, and `page_request` does not hold an active request.
-    /// `self.aspace()` is a user or guest-physical aspace.
+    /// `self.aspace()` is a user or guest-physical aspace. If `object` is paged, no reference into
+    /// its page list is live across the call, and this is not called from a callback of a raw
+    /// traversal of that page list.
     #[inline(always)]
     #[expect(clippy::too_many_arguments)]
     unsafe fn page_fault_locked_object<T: PageFaultObject>(
@@ -3760,7 +3766,11 @@ impl VmMapping {
                     let num_curr_pages = num_required_pages - (offset / kernel_page::SIZE);
                     // SAFETY: `deferred` was made for the VMO that `cursor` was made for,
                     // `num_curr_pages` is non-zero and at most the number of pages left in the
-                    // range of `cursor`, and `page_request` does not hold an active request.
+                    // range of `cursor`, and `page_request` does not hold an active request. Per
+                    // `# Safety` no reference into the page list of that VMO is live across this
+                    // function and it is not called from a callback of a raw traversal of it; this
+                    // function runs no such traversal and holds no reference into the page list
+                    // itself.
                     let result = unsafe {
                         cursor.as_mut().require_page(
                             write,

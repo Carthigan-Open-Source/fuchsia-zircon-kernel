@@ -723,7 +723,7 @@ impl PhysicalPageProvider {
                 // unlocked.
                 stack_pin_init!(let deferred = DeferredOps::new(&cow_ref));
                 {
-                    ksync::lock!(let cow_lock = cow_ref.lock());
+                    ksync::lock!(let mut cow_lock = cow_ref.lock());
                     // Now take our lock and check to see if we have been detached.
                     let detached = {
                         ksync::lock!(let provider_guard = self.lock_mtx());
@@ -736,14 +736,39 @@ impl PhysicalPageProvider {
                     if !detached {
                         // The splice list being inserted only contains true `VmPage`s, so we
                         // don't need to call `process_pages_for_supply` to dereference them.
-                        let supply_result = cow_ref.supply_pages_locked(
-                            cow_lock.token(),
-                            VmCowRange::new(supply_offset, supply_length),
-                            splice_list.as_mut(),
-                            SupplyOptions::PhysicalPageProvider,
-                            deferred.as_mut(),
-                            None,
-                        );
+                        // SAFETY: `cow_lock` holds `cow_ref`'s own lock, so `token_mut()` witnesses
+                        // ownership of `cow_ref`'s own lock. `supply_offset` and `supply_length`
+                        // are page-aligned, and
+                        // `deferred` was constructed for `cow_ref`. `cow_ref` is the non-hidden
+                        // root VMO this provider backs (so it has no ancestors, and this thread is
+                        // blockable with no spinlocks or active `ChainLockTransaction`), and this
+                        // provider is not a user pager (see `properties`), so `cow_ref` is not
+                        // user-pager backed. `splice_list` is finalized at position 0 with
+                        // length `supply_length` and contains the pages that `unloan_range` just
+                        // unloaned for this request and no references: `ALLOC`-state pages of the
+                        // range of `cow_ref`, so belonging to it, that are no longer loaned, each
+                        // owned by its one slot of the splice list.
+                        // `cow_ref` was `LifeCycle::Alive` when `deferred` was constructed above.
+                        // It was past `LifeCycle::Init`: the `cow_pages` pointer it was upgraded
+                        // from is only set by `init_ptrs`, which `VmObjectPaged::CreateContiguous`
+                        // calls after the creation of the VMO has made it `Alive`. And it had not
+                        // begun its dead transition, as that sets `LifeCycle::Dying` and runs
+                        // `on_detach` (through `PageSource::close`) under one hold of the lock of
+                        // the VMO, and `detached` is still false here under that lock. So
+                        // `deferred` holds the `paged_vmo_lock` that freeing a page that could not
+                        // be supplied needs.
+                        // This function took the lock of `cow_ref` itself (`cow_lock`), runs no
+                        // raw traversal of its page list and holds no reference into it.
+                        let supply_result = unsafe {
+                            cow_ref.supply_pages_locked(
+                                cow_lock.as_mut().token_mut(),
+                                VmCowRange::new(supply_offset, supply_length),
+                                splice_list.as_mut(),
+                                SupplyOptions::PhysicalPageProvider,
+                                deferred.as_mut(),
+                                None,
+                            )
+                        };
                         if let Err(supply_result) = supply_result {
                             // Supply can only fail due to being out of memory as we currently
                             // hold the lock and know that it cannot be racing with a detach for

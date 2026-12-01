@@ -2414,12 +2414,6 @@ pub unsafe extern "C" fn rust_page_source_recycle(src: *mut PageSource) {
     unsafe { PageSource::recycle(NonNull::new_unchecked(src)) };
 }
 
-/// FFI for `PageSource::on_pages_supplied`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_page_source_on_pages_supplied(src: &PageSource, offset: u64, len: u64) {
-    src.on_pages_supplied(offset, len);
-}
-
 /// FFI for `PageSource::on_pages_failed`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_page_source_on_pages_failed(

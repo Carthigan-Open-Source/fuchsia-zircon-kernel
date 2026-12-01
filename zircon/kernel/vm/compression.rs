@@ -785,7 +785,8 @@ impl VmCompression {
     /// Must be called if a reference is being moved in or from a `VmPageList`. Will return `None`
     /// if the reference is safe to move without being converted to a page. Otherwise returns a
     /// `VmPagePtr` along with associated metadata which is now owned by the caller and should be
-    /// used to replace the reference before moving.
+    /// used to replace the reference before moving. That page is the compressor's spare page: a
+    /// valid page in the `ALLOC` state that is in no list and that the caller now owns exclusively.
     ///
     /// For performance reasons the check is performed inline here, with the unlikely case handled
     /// by a separate method.
@@ -810,6 +811,7 @@ impl VmCompression {
     #[inline]
     pub unsafe fn move_reference(&self, reference: CompressedRef) -> Option<PageAndMetadata> {
         if self.is_temp_reference(reference) {
+            core::hint::cold_path();
             // SAFETY: Discharged by caller's `# Safety` precondition.
             Some(unsafe { self.move_temp_reference(reference) })
         } else {

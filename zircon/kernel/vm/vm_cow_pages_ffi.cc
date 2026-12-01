@@ -104,13 +104,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_replace_page_locked(
                                 *static_cast<VmCowPages::DeferredOps*>(deferred), page_request);
 }
 
-FFI_ALWAYS_INLINE zx_status_t
-cpp_vm_cow_pages_supply_pages_locked(VmCowPages* cow, VmCowRange range, VmPageSpliceList* pages,
-                                     SupplyOptions options, VmCowPages::DeferredOps* deferred,
-                                     MultiPageRequest* page_request) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return cow->SupplyPagesLocked(range, pages, options, *deferred, page_request);
-}
-
 FFI_ALWAYS_INLINE VmCowPages* cpp_vm_cow_pages_upgrade_from_raw(VmCowPages* cow) {
   if (!cow->AddRefMaybeInDestructor()) {
     return nullptr;
