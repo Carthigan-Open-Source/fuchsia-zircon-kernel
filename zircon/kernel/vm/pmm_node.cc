@@ -16,20 +16,6 @@ PageQueues* PmmNode::GetPageQueues() { return rust_pmm_node_get_page_queues(this
 
 VmCompression* PmmNode::GetPageCompression() { return rust_pmm_node_get_page_compression(this); }
 
-zx::result<vm_page_t*> PmmNode::AllocLoanedPage(
-    fit::inline_function<void(vm_page_t*), 32> allocated) {
-  vm_page_t* out_page = nullptr;
-  auto cb = [](vm_page_t* page, void* cookie) {
-    auto* fn = reinterpret_cast<fit::inline_function<void(vm_page_t*), 32>*>(cookie);
-    (*fn)(page);
-  };
-  zx_status_t status = rust_pmm_node_alloc_loaned_page(this, cb, &allocated, &out_page);
-  if (status != ZX_OK) {
-    return zx::error(status);
-  }
-  return zx::ok(out_page);
-}
-
 zx::result<vm_page_t*> PmmNode::AllocPage(uint alloc_flags) {
   vm_page_t* page = nullptr;
   zx_status_t status = rust_pmm_node_alloc_page(this, alloc_flags, &page);

@@ -97,22 +97,13 @@ class PmmNode {
   void FreeList(VmPageDoublyLinkedList* list,
                 PmmOptDelayReuse delay_reuse = PmmOptDelayReuse::Default);
 
-  // Allocates a single page from the loaned pages list. The allocated page will always have
-  // is_loaned() being true, and must be returned by either FreeLoanedPage or FreeLoanedList. If
-  // there are not loaned pages available ZX_ERR_UNAVAILABLE is returned, as an absence of loaned
-  // pages does not constitute an out of memory scenario.
-  // The provided callback must transition the page into a state such that it has a valid backlink,
-  // i.e. it is in the OBJECT state with an owner set, prior to returning.
-  // During the execution of the callback the page contents must *not* be modified.
-  zx::result<vm_page_t*> AllocLoanedPage(fit::inline_function<void(vm_page_t*), 32> allocated);
-
-  // Begins freeing a loaned page that was previously allocated by AllocLoanPage by moving into a
-  // holding object. It is an error to attempt to free a non loaned page. When this method is called
-  // the |page| must have a valid backlink (i.e. be in the OBJECT state with an owner set). This
-  // backlink should be removed by the |release_page| callback, which is invoked under the loaned
-  // pages lock, prior to transition the page into the holding state. The caller *must*, at some
-  // point in the future, complete the page freeing process by passing the provided |flph| into a
-  // |FinishFreeLoanedPages| call.
+  // Begins freeing a loaned page that was previously allocated by `PmmNode::alloc_loaned_page` by
+  // moving into a holding object. It is an error to attempt to free a non loaned page. When this
+  // method is called the |page| must have a valid backlink (i.e. be in the OBJECT state with an
+  // owner set). This backlink should be removed by the |release_page| callback, which is invoked
+  // under the loaned pages lock, prior to transition the page into the holding state. The caller
+  // *must*, at some point in the future, complete the page freeing process by passing the provided
+  // |flph| into a |FinishFreeLoanedPages| call.
   void BeginFreeLoanedPage(vm_page_t* page, fit::inline_function<void(vm_page_t*)> release_page,
                            FreeLoanedPagesHolder& flph);
   // Completes the freeing of any loaned pages in |flph|, after which |flph| is allowed to be
@@ -120,11 +111,11 @@ class PmmNode {
   // is not allowed to be passed to any PmmNode methods.
   void FinishFreeLoanedPages(FreeLoanedPagesHolder& flph);
 
-  // Begins freeing multiple pages that were allocated by AllocLoanedPage by moving into a holding
-  // object. It is an error to attempt to free any non loaned pages. When this method is called all
-  // pages in the array must have a valid backlink (i.e. be in the OBJECT state with an owner set),
-  // and the |release_list| method must remove the backlink from all pages, and place them in the
-  // provided list in the same order.
+  // Begins freeing multiple pages that were allocated by `PmmNode::alloc_loaned_page` by moving
+  // into a holding object. It is an error to attempt to free any non loaned pages. When this
+  // method is called all pages in the array must have a valid backlink (i.e. be in the OBJECT
+  // state with an owner set), and the |release_list| method must remove the backlink from all
+  // pages, and place them in the provided list in the same order.
   // The caller *must*, at some point in the future, complete the page freeing process by passing
   // the provided |flph| into a |FinishFreeLoanedPages| call.
   void BeginFreeLoanedArray(

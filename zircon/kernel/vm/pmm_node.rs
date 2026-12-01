@@ -1564,7 +1564,7 @@ impl PmmNode {
     }
 
     /// Frees all pages in the given list and places them in the loaned state available to be
-    /// returned from AllocLoanedPage.
+    /// returned from `PmmNode::alloc_loaned_page`.
     ///
     /// |delay_reuse| controls whether the newly loaned pages are eligile for immediate or delayed
     /// reuse.
@@ -1713,6 +1713,16 @@ impl PmmNode {
     /// The provided callback must transition the page into a state such that it has a valid
     /// backlink, i.e. it is in the OBJECT state with an owner set, prior to returning.
     /// During the execution of the callback the page contents must *not* be modified.
+    /// After the callback has returned and the loaned pages lock has been released, this may read
+    /// the contents of the page to check the free fill pattern.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// `allocated` is called at most once, and exactly once if this returns `Ok`, on the page that
+    /// is then returned. It is called with the loaned pages lock held, by the same acquisition of
+    /// that lock that took the page off the free loaned list. The page it is given is a valid
+    /// loaned `VmPage` in the `ALLOC` state that is in no list and is owned by this call, which
+    /// passes that ownership to `allocated`.
     pub fn alloc_loaned_page<F: FnOnce(VmPagePtr)>(
         &self,
         allocated: F,
@@ -1766,13 +1776,14 @@ impl PmmNode {
         Ok(vmp)
     }
 
-    /// Begins freeing a loaned page that was previously allocated by AllocLoanPage by moving into a
-    /// holding object. It is an error to attempt to free a non loaned page. When this method is
-    /// called the |page| must have a valid backlink (i.e. be in the OBJECT state with an owner
-    /// set). This backlink should be removed by the |release_page| callback, which is invoked
-    /// under the loaned pages lock, prior to transition the page into the holding state. The caller
-    /// *must*, at some point in the future, complete the page freeing process by passing the
-    /// provided |flph| into a |FinishFreeLoanedPages| call.
+    /// Begins freeing a loaned page that was previously allocated by
+    /// `PmmNode::alloc_loaned_page` by moving into a holding object. It is an error to attempt to
+    /// free a non loaned page. When this method is called the |page| must have a valid backlink
+    /// (i.e. be in the OBJECT state with an owner set). This backlink should be removed by the
+    /// |release_page| callback, which is invoked under the loaned pages lock, prior to transition
+    /// the page into the holding state. The caller *must*, at some point in the future, complete
+    /// the page freeing process by passing the provided |flph| into a |FinishFreeLoanedPages|
+    /// call.
     ///
     /// # Safety
     ///
@@ -2800,27 +2811,6 @@ unsafe extern "C" fn rust_pmm_node_free_list(
     let node = unsafe { &*node };
     let list = unsafe { Pin::new_unchecked(&mut *list) };
     unsafe { node.free_list(list, delay_reuse) };
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_pmm_node_alloc_loaned_page(
-    node: *mut PmmNode,
-    allocated: unsafe extern "C" fn(*mut page_bindings::vm_page_t, *mut core::ffi::c_void),
-    cookie: *mut core::ffi::c_void,
-    out_page: *mut *mut page_bindings::vm_page_t,
-) -> zx_status_t {
-    // SAFETY: node and out_page are valid.
-    let node = unsafe { &*node };
-    let res = node.alloc_loaned_page(|p| {
-        unsafe { allocated(p.as_ffi(), cookie) };
-    });
-    match res {
-        Ok(page) => {
-            unsafe { *out_page = page.as_ffi() };
-            zx_types::ZX_OK
-        }
-        Err(status) => status.into_raw(),
-    }
 }
 
 #[unsafe(no_mangle)]

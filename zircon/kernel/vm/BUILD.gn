@@ -940,8 +940,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_state",
     "cpp_vm_cow_pages_free",
     "cpp_vm_cow_pages_get_ref_counted",
-    "cpp_vm_cow_pages_replace_page",
-    "cpp_vm_cow_pages_replace_page_with_loaned",
     "cpp_vm_cow_pages_dedup_zero_page",
     "cpp_vm_cow_pages_evict_loaned_page",
     "cpp_vm_cow_pages_lock_is_held",
@@ -952,7 +950,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_call_dirty_range_fn",
     "cpp_vm_cow_pages_range_change_update_cow_children",
     "cpp_vm_cow_pages_resize_update_child_limits",
-    "cpp_vm_cow_pages_replace_page_locked",
     "cpp_vm_cow_pages_upgrade_from_raw",
     "cpp_vm_cow_pages_debug_dump_reclaim_counters",
     "cpp_vm_cow_pages_get_paged_backlink_locked",
@@ -986,7 +983,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "VmCowPages_DiscardablePageCounts",
   ]
   type_blocklist = [
-    "AnonymousPageRequest",
     "ScopedPageFreedList_.*",
     "VmCompressor",
     "VmCompressor_.*",
@@ -1042,7 +1038,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
   edition = "2024"
 
   deps = [
-    ":anonymous-page-request-bindings",
     ":compressor-bindings",
     ":page-bindings",
     ":vm-object-bindings",
@@ -1051,7 +1046,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
 
   raw_lines = [
     "#![no_std]",
-    "use anonymous_page_request_bindings::AnonymousPageRequest;",
     "pub use compressor_bindings::VmCompressor;",
     "use page_bindings::vm_page_t;",
     "pub use vm_object_bindings::VmObject_RangeChangeOp;",

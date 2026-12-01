@@ -17,19 +17,6 @@
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 extern "C" {
 
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_replace_page_with_loaned(VmCowPages* cow,
-                                                                        vm_page_t* before_page,
-                                                                        uint64_t offset) {
-  return cow->ReplacePageWithLoaned(before_page, offset);
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_replace_page(VmCowPages* cow, vm_page_t* before_page,
-                                                            uint64_t offset, bool with_loaned,
-                                                            vm_page_t** after_page,
-                                                            AnonymousPageRequest* page_request) {
-  return cow->ReplacePage(before_page, offset, with_loaned, after_page, page_request);
-}
-
 FFI_ALWAYS_INLINE void* cpp_vm_cow_pages_get_ref_counted(const VmCowPages* cow) {
   return const_cast<fbl::RefCountedUpgradeable<VmCowPages>*>(
       static_cast<const fbl::RefCountedUpgradeable<VmCowPages>*>(cow));
@@ -94,14 +81,6 @@ FFI_ALWAYS_INLINE void cpp_vm_cow_pages_range_change_update_cow_children(
 
 FFI_ALWAYS_INLINE void cpp_vm_cow_pages_resize_update_child_limits(VmCowPages* cow, uint64_t s) {
   cow->ResizeUpdateChildLimits(s);
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_replace_page_locked(
-    VmCowPages* cow, vm_page_t* before_page, uint64_t offset, bool with_loaned,
-    vm_page_t** after_page, void* deferred,
-    AnonymousPageRequest* page_request) TA_NO_THREAD_SAFETY_ANALYSIS {
-  return cow->ReplacePageLocked(before_page, offset, with_loaned, after_page,
-                                *static_cast<VmCowPages::DeferredOps*>(deferred), page_request);
 }
 
 FFI_ALWAYS_INLINE VmCowPages* cpp_vm_cow_pages_upgrade_from_raw(VmCowPages* cow) {

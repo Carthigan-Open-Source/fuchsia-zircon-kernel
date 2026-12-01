@@ -22,9 +22,6 @@ zx_status_t rust_pmm_node_alloc_page(PmmNode* node, uint32_t alloc_flags, vm_pag
 void rust_pmm_node_free_page(PmmNode* node, vm_page_t* page, PmmOptDelayReuse delay_reuse);
 void rust_pmm_node_free_list(PmmNode* node, VmPageDoublyLinkedList* list,
                              PmmOptDelayReuse delay_reuse);
-zx_status_t rust_pmm_node_alloc_loaned_page(PmmNode* node,
-                                            void (*allocated)(vm_page_t*, void* cookie),
-                                            void* cookie, vm_page_t** out_page);
 void rust_pmm_node_begin_free_loaned_page(PmmNode* node, vm_page_t* page,
                                           void (*release_page)(vm_page_t*, void* cookie),
                                           void* cookie, FreeLoanedPagesHolder* flph);

@@ -13,7 +13,6 @@
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
-#include <vm/anonymous_page_request.h>
 
 #include "vm/discardable_vmo_tracker.h"
 #include "vm/vm_cow_pages.h"
@@ -27,11 +26,6 @@ static_assert(alignof(VmCowRange) == 8);
 static_assert(offsetof(VmCowRange, offset) == 0);
 static_assert(offsetof(VmCowRange, len) == 8);
 
-zx_status_t cpp_vm_cow_pages_replace_page_with_loaned(VmCowPages* cow, vm_page_t* before_page,
-                                                      uint64_t offset);
-zx_status_t cpp_vm_cow_pages_replace_page(VmCowPages* cow, vm_page_t* before_page, uint64_t offset,
-                                          bool with_loaned, vm_page_t** after_page,
-                                          AnonymousPageRequest* page_request);
 void* cpp_vm_cow_pages_get_ref_counted(const VmCowPages* cow);
 void cpp_vm_cow_pages_free(VmCowPages* cow);
 bool cpp_vm_cow_pages_dedup_zero_page(VmCowPages* cow, vm_page_t* page, uint64_t offset);
@@ -51,11 +45,6 @@ zx_status_t cpp_vm_cow_pages_call_dirty_range_fn(void* dirty_range_fn, uint64_t 
 void cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
                                                        uint64_t len, VmObject::RangeChangeOp op);
 void cpp_vm_cow_pages_resize_update_child_limits(VmCowPages* cow, uint64_t s);
-// |deferred| is a VmCowPages::DeferredOps* (see the declaration in vm_cow_pages.h).
-zx_status_t cpp_vm_cow_pages_replace_page_locked(VmCowPages* cow, vm_page_t* before_page,
-                                                 uint64_t offset, bool with_loaned,
-                                                 vm_page_t** after_page, void* deferred,
-                                                 AnonymousPageRequest* page_request);
 VmCowPages* cpp_vm_cow_pages_upgrade_from_raw(VmCowPages* cow);
 void cpp_vm_cow_pages_debug_dump_reclaim_counters();
 __PURE VmObjectPaged* cpp_vm_cow_pages_get_paged_backlink_locked(const VmCowPages* cow);

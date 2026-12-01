@@ -14,6 +14,7 @@ mod vmo_rs {
     use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
     use crate::user_copy::UserInOutPtr;
     use crate::user_memory::UserMemory;
+    use crate::vm::anonymous_page_request::AnonymousPageRequest;
     use crate::vm::arch_vm_aspace::{
         ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_READ,
         ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED,
@@ -33,7 +34,8 @@ mod vmo_rs {
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_aspace::{Type, VmAspace, vmm_flag};
     use crate::vm::vm_cow_pages::{
-        DeferredOps, EvictionAction, RangeChangeOp, VmCowPages, VmCowRange, VmCowReclaimFailure,
+        DeferredOps, EvictionAction, RangeChangeOp, ReplaceTarget, VmCowPages, VmCowRange,
+        VmCowReclaimFailure,
     };
     use crate::vm::vm_object::{
         EvictionHint, Resizability, SnapshotType, SupplyOptions, VmObject, VmObjectInterface,
@@ -3294,7 +3296,7 @@ mod vmo_rs {
             let offset = 0;
             let cow_pages = vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages");
             assert_ok!(cow_pages.replace_page_with_loaned(before_page, offset));
-            // The call to ReplacePageWithLoaned may loan vmo's page to a VMO that's
+            // The call to `replace_page_with_loaned` may loan vmo's page to a VMO that's
             // not contiguous_vmo. So, it might get called back, and the rest of the
             // test must tolerate the vmo's page becoming unloaned at any time.
 
@@ -3563,6 +3565,62 @@ mod vmo_rs {
         // SAFETY: `page` is associated with `vmo`.
         assert_false!(unsafe { evict_loaned_page(&vmo, page, 0) });
         vmo.unpin(0, PAGE_SIZE);
+    }
+
+    /// Tests that replacing a page at an offset that is not page aligned fails.
+    #[test]
+    fn vmo_replace_page_unaligned_offset_test() {
+        // Disable the page scanner as this test would be flaky if our pages get evicted by someone
+        // else.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(
+            /*trap_dirty=*/ false, /*resizable=*/ false
+        ));
+        let cow_pages = vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages");
+
+        // `page` is committed at offset 0, which each of these offsets rounds down to, and the
+        // replacement must still fail with `Status::NOT_FOUND`.
+        let mut page_request = AnonymousPageRequest::new();
+        for offset in [1, PAGE_SIZE / 2, PAGE_SIZE - 1] {
+            expect_err!(cow_pages.replace_page_with_loaned(page, offset), Status::NOT_FOUND);
+            expect_err!(
+                cow_pages.replace_page(page, offset, ReplaceTarget::NonLoaned(&mut page_request)),
+                Status::NOT_FOUND
+            );
+        }
+        // The page was not replaced.
+        expect_true!(Some(page) == vmo.debug_get_page(0));
+
+        // The same replacement succeeds at the page aligned offset.
+        let new_page = loop {
+            match cow_pages.replace_page(page, 0, ReplaceTarget::NonLoaned(&mut page_request)) {
+                Err(Status::SHOULD_WAIT) => {
+                    assert_ok!(page_request.allocate(true));
+                }
+                res => break unwrap_ok!(res),
+            }
+        };
+        expect_true!(new_page != page);
+        expect_true!(Some(new_page) == vmo.debug_get_page(0));
+    }
+
+    /// Tests that replacing a page in a contiguous VMO is not supported.
+    #[test]
+    fn vmo_replace_page_contiguous_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo = unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, PAGE_SIZE, 0));
+        let cow_pages = vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages");
+        let page = vmo.debug_get_page(0).expect("contiguous VMO has page at offset 0");
+
+        let mut page_request = AnonymousPageRequest::new();
+        expect_err!(
+            cow_pages.replace_page(page, 0, ReplaceTarget::NonLoaned(&mut page_request)),
+            Status::NOT_SUPPORTED
+        );
+        expect_err!(cow_pages.replace_page_with_loaned(page, 0), Status::NOT_SUPPORTED);
+        expect_true!(Some(page) == vmo.debug_get_page(0));
     }
 
     /// # Safety

@@ -31,9 +31,6 @@ extern const char __executable_start[];
 
 __BEGIN_CDECLS
 
-// return a pointer to the zero page
-__CONST vm_page_t* vm_get_zero_page();
-
 __END_CDECLS
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_H_

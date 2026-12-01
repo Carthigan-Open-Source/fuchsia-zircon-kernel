@@ -22,7 +22,7 @@ use crate::vm::page_source::{
 use crate::vm::page_state::VmPageState;
 use crate::vm::physical_page_borrowing_config::PhysicalPageBorrowingConfig;
 use crate::vm::pmm_node::PmmOptDelayReuse;
-use crate::vm::vm_cow_pages::{DeferredOps, SupplyOptions, VmCowPages, VmCowRange};
+use crate::vm::vm_cow_pages::{DeferredOps, ReplaceTarget, SupplyOptions, VmCowPages, VmCowRange};
 use crate::vm::vm_page_list::VmPageSpliceList;
 use crate::vm::{physmap, pmm};
 
@@ -497,8 +497,7 @@ impl PhysicalPageProvider {
                             let replace_result = cow_container.replace_page(
                                 page_ptr,
                                 backlink_offset,
-                                false,
-                                Some(&mut page_request),
+                                ReplaceTarget::NonLoaned(&mut page_request),
                             );
                             // If replacement failed for any reason, fall back to eviction. If
                             // replacement succeeded then the page got directly returned to the

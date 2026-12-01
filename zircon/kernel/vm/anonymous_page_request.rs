@@ -196,12 +196,6 @@ impl AnonymousPageRequest {
         self.page.is_some()
     }
 
-    /// Returns a raw pointer to `self` typed for FFI calls taking `AnonymousPageRequest*`.
-    #[inline]
-    pub fn as_raw(&mut self) -> *mut bindings::AnonymousPageRequest {
-        core::ptr::from_mut(self).cast()
-    }
-
     fn free_page(&mut self) {
         let page = self.take_page().unwrap();
         // SAFETY: `self.page` only holds a valid allocated PMM page returned by

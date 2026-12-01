@@ -90,8 +90,8 @@ inline zx_status_t pmm_alloc_page(uint alloc_flags, vm_page** p, paddr_t* pa) {
   return rust_pmm_alloc_page(alloc_flags, p, pa);
 }
 
-// Free a list of physical pages. This list must not contained loaned pages returned from
-// PmmNode::AllocLoanedPage.
+// Free a list of physical pages. This list must not contain loaned pages returned from
+// `PmmNode::alloc_loaned_page`.
 //
 // |delay_reuse| specifies whether reuse of the pages (i.e. reallocation) should be delayed or not.
 inline void pmm_free(VmPageDoublyLinkedList* list,
@@ -100,7 +100,8 @@ inline void pmm_free(VmPageDoublyLinkedList* list, PmmOptDelayReuse delay_reuse)
   rust_pmm_free(list, delay_reuse == PmmOptDelayReuse::Yes);
 }
 
-// Free a single page. This page must not be a loaned page returned from PmmNode::AllocLoanedPage.
+// Free a single page. This page must not be a loaned page returned from
+// `PmmNode::alloc_loaned_page`.
 //
 // See |pmm_free| for meaning of the |delay_reuse| parameter.
 inline void pmm_free_page(vm_page_t* page, PmmOptDelayReuse delay_reuse = PmmOptDelayReuse::Default)

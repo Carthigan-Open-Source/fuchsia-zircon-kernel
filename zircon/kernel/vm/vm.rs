@@ -27,7 +27,6 @@ use debug::ltrace_entry;
 use fbl::RefPtr;
 use handoff::{PhysHandoff, PhysMapping, PhysMapping_Permissions, PhysMapping_Type, PhysVmar};
 use lazy_init::{LazyInit, NoCheck};
-use page_bindings::vm_page_t;
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -450,12 +449,6 @@ pub fn vm_get_zero_page() -> VmPagePtr {
     // `vm_init` before any VM objects or mappings can reference the zero page, and is never
     // mutated afterward.
     unsafe { ZERO_PAGE.get_unchecked().0 }
-}
-
-/// C++ FFI entry point for [`vm_get_zero_page`].
-#[unsafe(export_name = "vm_get_zero_page")]
-extern "C" fn rust_vm_get_zero_page() -> *mut vm_page_t {
-    vm_get_zero_page().as_ffi()
 }
 
 /// Return the physical address of the zero page.
