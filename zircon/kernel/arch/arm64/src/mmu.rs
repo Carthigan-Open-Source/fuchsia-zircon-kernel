@@ -98,6 +98,7 @@ zr::static_assert!(page::TABLE_LEVEL_SHIFT as u32 == MMU_GUEST_PAGE_SIZE_SHIFT -
 const MMU_PTE_DESCRIPTOR_BLOCK_MAX_SHIFT: u32 = bindings::MMU_PTE_DESCRIPTOR_BLOCK_MAX_SHIFT;
 
 const MMU_TCR_TBI0: u64 = bindings::kMmuTcrTbi0;
+const MMU_TCR_EPD0: u64 = bindings::kMmuTcrEpd0;
 const MMU_TCR_FLAGS_KERNEL: u64 = bindings::kMmuTcrFlagsKernel;
 const MMU_TCR_FLAGS_USER: u64 = bindings::kMmuTcrFlagsUser;
 const MMU_TCR_FLAGS_USER_RESTRICTED: u64 = bindings::kMmuTcrFlagsUserRestricted;
@@ -935,6 +936,13 @@ struct AspaceLockedState {
 
     /// Whether or not changes to this instance are allowed.
     updates_enabled: bool,
+
+    /// For a restricted aspace, the ASID of the unified aspace that shares its page tables, or
+    /// `MMU_ARM64_UNUSED_ASID` if there is no such aspace or ASIDs are not in use. The unified
+    /// aspace caches translations of this aspace's mappings under its own ASID, so every TLB
+    /// invalidation for this aspace has to cover that ASID as well. Set by `init_unified` and
+    /// cleared by `destroy_unified`.
+    unified_asid: u16,
 }
 
 /// ARM64 architectural virtual memory address space state.
@@ -1433,6 +1441,13 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         }
     }
 
+    /// Returns the ASID of the unified aspace that shares this (restricted) aspace's page tables,
+    /// if there is one. TLB invalidations for this aspace must cover that ASID too.
+    fn unified_asid(&self) -> Option<u16> {
+        let unified_asid = self.guard.state().unified_asid;
+        (unified_asid != MMU_ARM64_UNUSED_ASID).then_some(unified_asid)
+    }
+
     /// use the appropriate TLB flush instruction to globally flush the modified entry
     /// terminal is set when flushing at the final level of the page table.
     fn flush_tlb_entry(&self, vaddr: usize, terminal: bool) {
@@ -1444,11 +1459,18 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                     self.flush_tlb_entry_for_all_asids(vaddr, terminal);
                 } else {
                     // Otherwise, flush this address for the specific ASID.
-                    let arg = (((vaddr as u64) >> 12) & TLBI_VADDR_MASK) | ((asid as u64) << 48);
-                    if terminal {
-                        arm64_tlbi!(vale1is, arg);
-                    } else {
-                        arm64_tlbi!(vae1is, arg);
+                    let flush_for_asid = |asid: u16| {
+                        let arg =
+                            (((vaddr as u64) >> 12) & TLBI_VADDR_MASK) | ((asid as u64) << 48);
+                        if terminal {
+                            arm64_tlbi!(vale1is, arg);
+                        } else {
+                            arm64_tlbi!(vae1is, arg);
+                        }
+                    };
+                    flush_for_asid(asid);
+                    if let Some(unified_asid) = self.unified_asid() {
+                        flush_for_asid(unified_asid);
                     }
                 }
             }
@@ -1477,6 +1499,9 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
             ArmAspaceType::kUser => {
                 debug_assert_ne!(asid, MMU_ARM64_GLOBAL_ASID);
                 arm64_tlbi_asid!(aside1is, asid);
+                if let Some(unified_asid) = self.unified_asid() {
+                    arm64_tlbi_asid!(aside1is, unified_asid);
+                }
             }
             ArmAspaceType::kKernel => {
                 // The alle1is instruction that invalidates TLBs for all ASIDs is only available
@@ -2537,6 +2562,7 @@ impl ArmArchVmAspace {
             state: AspaceLockedState {
                 num_references: 0,
                 updates_enabled: true,
+                unified_asid: MMU_ARM64_UNUSED_ASID,
             }
             .into(),
         })
@@ -3561,23 +3587,36 @@ impl ArmArchVmAspace {
         );
 
         // Initialize this aspace.
+        let unified_asid;
         {
             lock!(let _a = self.lock_lock());
             debug_assert!(self.base + self.size <= 1usize << MMU_USER_SIZE_SHIFT);
+
+            // A unified aspace shares its page tables with the restricted aspace but must not
+            // share its ASID. Only `TCR_EL1.T0SZ` keeps restricted mode out of the shared region,
+            // and TLB lookups match on the ASID without regard to `T0SZ`, so shared region
+            // translations cached while this aspace is active must not be tagged with an ASID
+            // that restricted mode runs under.
+            if FEAT_ASID_ENABLED.load(Ordering::Relaxed) {
+                unified_asid = match asid_alloc() {
+                    Ok(asid) => asid,
+                    Err(err) => {
+                        kprint::kprint!("ARM: out of ASIDs!\n");
+                        return Err(err);
+                    }
+                };
+                self.asid.store(unified_asid, Ordering::Relaxed);
+            } else {
+                // Without ASIDs every context switch flushes the TLB instead. Initialize to a
+                // valid value even when disabled to distinguish from the destroyed case.
+                unified_asid = MMU_ARM64_UNUSED_ASID;
+                self.asid.store(MMU_ARM64_FIRST_USER_ASID, Ordering::Relaxed);
+            }
 
             self.vaddr_base.store(0, Ordering::Relaxed);
             self.top_size_shift.store(MMU_USER_SIZE_SHIFT, Ordering::Relaxed);
             self.top_index_shift.store(MMU_USER_TOP_SHIFT, Ordering::Relaxed);
             self.page_size_shift.store(MMU_USER_PAGE_SIZE_SHIFT, Ordering::Relaxed);
-
-            // Assign the restricted address space's ASID to this address space.
-            if FEAT_ASID_ENABLED.load(Ordering::Relaxed) {
-                self.asid.store(restricted.asid.load(Ordering::Relaxed), Ordering::Relaxed);
-            } else {
-                // Initialize to a valid value even when disabled to distinguish from the destroyed
-                // case.
-                self.asid.store(MMU_ARM64_FIRST_USER_ASID, Ordering::Relaxed);
-            }
 
             // Unified aspaces use the same page table root that the restricted page table does.
             let r_tt_virt = restricted.tt_virt.load(Ordering::Relaxed);
@@ -3627,6 +3666,9 @@ impl ArmArchVmAspace {
                 }
             }
             a.as_mut().state_mut().num_references += 1;
+            // From now on TLB invalidations for the restricted aspace also cover our ASID.
+            debug_assert_eq!(a.state().unified_asid, MMU_ARM64_UNUSED_ASID);
+            a.as_mut().state_mut().unified_asid = unified_asid;
         }
 
         // Copy all mappings from the shared aspace and set its metadata.
@@ -3800,7 +3842,23 @@ impl ArmArchVmAspace {
             // table.
             debug_assert_eq!(a.state().num_references, 1);
             a.as_mut().state_mut().num_references -= 1;
+            // Stop TLB invalidations for the restricted aspace from targeting our ASID before it
+            // is freed below.
+            a.as_mut().state_mut().unified_asid = MMU_ARM64_UNUSED_ASID;
         }
+
+        // Remove everything cached under our ASID and free it. Nothing can repopulate the TLB for
+        // this ASID in the meantime because this aspace is no longer active on any CPU.
+        let asid = self.asid.load(Ordering::Relaxed);
+        if FEAT_ASID_ENABLED.load(Ordering::Relaxed) {
+            arm64_tlbi_asid!(aside1is, asid);
+            // Need a DSB to ensure all other cpus have fully processed the TLB flush.
+            dsb_ish();
+            asid_free(asid).expect("asid_free failed");
+        } else {
+            debug_assert_eq!(asid, MMU_ARM64_FIRST_USER_ASID);
+        }
+
         self.shared_aspace.store(core::ptr::null_mut(), Ordering::Relaxed);
         self.restricted_aspace.store(core::ptr::null_mut(), Ordering::Relaxed);
         self.asid.store(MMU_ARM64_UNUSED_ASID, Ordering::Relaxed);
@@ -3841,6 +3899,18 @@ impl ArmArchVmAspace {
     /// Swaps the user MMU hardware context (`TTBR0_EL1` and `TCR_EL1`) during a thread context
     /// switch. Assumes `old_aspace != aspace` and optimizes as such.
     ///
+    /// A restricted aspace shares its root page table with a unified aspace, so that table also
+    /// maps the shared region and only the narrower `TCR_EL1.T0SZ` keeps restricted mode out of
+    /// it. TLB entries are tagged with the ASID but not with `T0SZ`, so a restricted aspace's ASID
+    /// must never be current while user table walks are enabled and `T0SZ` still covers the shared
+    /// region: a walk in that state, speculative ones included, could cache a shared region
+    /// translation that restricted mode is then able to use. System register writes are not
+    /// ordered with respect to each other until the next `isb`, so the sequences below that
+    /// involve a restricted aspace synchronize after every write.
+    ///
+    /// Without ASIDs every user aspace shares one ASID, and the TLB flush that follows the
+    /// register writes takes the place of that separation.
+    ///
     /// # Safety
     /// `old_aspace` must match the user address space active on the current CPU (or `None` for
     /// kernel-only), `aspace` must be an initialized user `ArmArchVmAspace` (or `None`), and local
@@ -3851,21 +3921,6 @@ impl ArmArchVmAspace {
     ) {
         let tcr: u64;
         let ttbr: u64;
-        // If we're not using ASIDs, we need to trigger a TLB flush here so we don't leak entries
-        // across the context switch. Note that we do not need to perform this flush if we are
-        // switching to the kernel's address space, as those mappings are global and will be
-        // unaffected by the flush.
-        if let Some(aspace) = aspace
-            && !FEAT_ASID_ENABLED.load(Ordering::Relaxed)
-        {
-            let asid = aspace.asid.load(Ordering::Relaxed);
-            // `asid` is always set to MMU_ARM64_FIRST_USER_ASID when ASID use is disabled, so this
-            // will invalidate all TLB entries except the global ones.
-            debug_assert_eq!(asid, MMU_ARM64_FIRST_USER_ASID);
-            arm64_tlbi_asid!(aside1, asid);
-            // DSB to ensure TLB flushes happen prior to returning to user.
-            dsb_ish();
-        }
         if let Some(aspace) = aspace {
             aspace.canary.assert();
             // Check that we are switching to a user aspace, and that the asid is in the valid
@@ -3881,6 +3936,22 @@ impl ArmArchVmAspace {
             // Update TCR and TTBR0 if the new aspace uses different values, or if we're switching
             // away from the kernel aspace.
             match old_aspace {
+                None if aspace.is_restricted() => {
+                    // The kernel-only configuration has user table walks disabled but a `T0SZ`
+                    // that covers the shared region. Narrow `T0SZ` with walks still disabled, then
+                    // make the restricted ASID current, and only then enable walks.
+                    // SAFETY: Context-switch path with migration suppressed; `ttbr` and `tcr` come
+                    // from an initialized user `ArmArchVmAspace` and affect only EL0 translations,
+                    // never kernel (`TTBR1_EL1`) memory that Rust reasons about.
+                    unsafe { arm_wsr64!("tcr_el1", tcr | MMU_TCR_EPD0) };
+                    isb();
+                    // SAFETY: As above.
+                    unsafe { arm_wsr64!("ttbr0_el1", ttbr) };
+                    isb();
+                    // SAFETY: As above.
+                    unsafe { arm_wsr64!("tcr_el1", tcr) };
+                    isb();
+                }
                 None => {
                     // SAFETY: Context-switch path with migration suppressed; `ttbr` and `tcr` come
                     // from an initialized user `ArmArchVmAspace` and affect only EL0 translations,
@@ -3894,21 +3965,31 @@ impl ArmArchVmAspace {
                 Some(old_aspace) => {
                     let old_ttbr = ((old_aspace.asid.load(Ordering::Relaxed) as u64) << 48)
                         | old_aspace.tt_phys.load(Ordering::Relaxed);
-                    let mut needs_isb = false;
-                    if old_ttbr != ttbr {
-                        // SAFETY: `ttbr` comes from an initialized user `ArmArchVmAspace` on the
-                        // context-switch path and affects only EL0 user translations.
-                        unsafe { arm_wsr64!("ttbr0_el1", ttbr) };
-                        needs_isb = true;
-                    }
-                    if old_aspace.tcr() != aspace.tcr() {
-                        // SAFETY: `tcr` preserves `TTBR1_EL1` kernel translation settings and only
-                        // updates EL0 user walk configuration on the context-switch path.
-                        unsafe { arm_wsr64!("tcr_el1", tcr) };
-                        needs_isb = true;
-                    }
-                    if needs_isb {
-                        isb();
+                    let switch_ttbr = || {
+                        if old_ttbr != ttbr {
+                            // SAFETY: `ttbr` comes from an initialized user `ArmArchVmAspace` on
+                            // the context-switch path and affects only EL0 user translations.
+                            unsafe { arm_wsr64!("ttbr0_el1", ttbr) };
+                            isb();
+                        }
+                    };
+                    let switch_tcr = || {
+                        if old_aspace.tcr() != tcr {
+                            // SAFETY: `tcr` preserves `TTBR1_EL1` kernel translation settings and
+                            // only updates EL0 user walk configuration on the context-switch path.
+                            unsafe { arm_wsr64!("tcr_el1", tcr) };
+                            isb();
+                        }
+                    };
+                    if aspace.is_restricted() {
+                        // Narrow `T0SZ` before the restricted ASID becomes current.
+                        switch_tcr();
+                        switch_ttbr();
+                    } else {
+                        // If the old aspace is restricted, its ASID has to stop being current
+                        // before `T0SZ` widens.
+                        switch_ttbr();
+                        switch_tcr();
                     }
                     // `Ordering::Relaxed` is sufficient: `num_active_cpus` is only consulted by
                     // the adjacent `debug_assert!`s, so nothing is decided from its value and
@@ -3917,10 +3998,44 @@ impl ArmArchVmAspace {
                     debug_assert!(prev > 0);
                 }
             }
+
+            // If we're not using ASIDs, we need to trigger a TLB flush here so we don't leak
+            // entries across the context switch. Every user aspace then runs under the same ASID,
+            // so the TLB may hold another process's translations and, on the way into a restricted
+            // aspace, the shared region translations that the unified aspace on the same page
+            // tables cached. The flush has to follow the register writes above: until those are
+            // synchronized the previous configuration is still in effect and could cache the same
+            // translations again behind the flush. Note that we do not need to perform this flush
+            // if we are switching to the kernel's address space, as those mappings are global and
+            // will be unaffected by the flush.
+            if !FEAT_ASID_ENABLED.load(Ordering::Relaxed) {
+                // `asid` is always set to MMU_ARM64_FIRST_USER_ASID when ASID use is disabled, so
+                // this will invalidate all TLB entries except the global ones.
+                debug_assert_eq!(asid, MMU_ARM64_FIRST_USER_ASID);
+                arm64_tlbi_asid!(aside1, asid);
+                // The flush is only guaranteed to be complete after a DSB followed by a context
+                // synchronization event. Do both here, because the kernel may access user memory
+                // before it next returns to user mode.
+                dsb_ish();
+                isb();
+            }
+
             let prev = aspace.num_active_cpus.fetch_add(1, Ordering::Relaxed);
             debug_assert!(prev < SMP_MAX_CPUS as u32);
         } else {
             // Switching to the null aspace, which means kernel address space only.
+            if let Some(old_aspace) = old_aspace
+                && old_aspace.is_restricted()
+            {
+                // The kernel-only configuration loaded below widens `T0SZ`. Disable user table
+                // walks first, while the restricted `T0SZ` is still in effect, so that none can
+                // happen under the restricted ASID once `T0SZ` covers the shared region.
+                // SAFETY: Only sets `EPD0` in the `tcr_el1` value currently in effect, which
+                // disables `TTBR0_EL1` user walks and leaves `TTBR1_EL1` kernel mappings alone.
+                unsafe { arm_wsr64!("tcr_el1", old_aspace.tcr() | MMU_TCR_EPD0) };
+                isb();
+            }
+
             // Load a null TTBR0 and disable page table walking for user space.
             tcr = MMU_TCR_FLAGS_KERNEL;
             // SAFETY: Disables `TTBR0_EL1` user walks (`EPD0 = 1`) while preserving `TTBR1_EL1`
@@ -4329,13 +4444,54 @@ zr::static_assert_size_and_align!(
 /// arm64 mmu tests
 #[unittest::suite(name = "arm64_mmu")]
 mod tests {
-    use super::super::{USER_ASPACE_BASE, USER_ASPACE_SIZE};
+    use super::super::{USER_ASPACE_BASE, USER_ASPACE_SIZE, USER_RESTRICTED_ASPACE_SIZE};
     use crate::vm::physmap::physmap_size;
+    use regio::arm64::{SysReg, spec};
     use unittest::{
-        assert_false, assert_ne, assert_ok, assert_true, expect_eq, expect_ok, expect_true, subtest,
+        assert_false, assert_ne, assert_ok, assert_true, expect_eq, expect_ne, expect_ok,
+        expect_true, subtest,
     };
 
     const TEST_VIRTUAL_ADDRESS: usize = 1usize << 30; // arbitrary address
+
+    // The layout of the aspaces that make up a shared process, as in `ProcessDispatcher`.
+    const RESTRICTED_ASPACE_BASE: usize = USER_ASPACE_BASE;
+    const RESTRICTED_ASPACE_SIZE: usize = USER_RESTRICTED_ASPACE_SIZE;
+    const SHARED_ASPACE_BASE: usize = RESTRICTED_ASPACE_BASE + RESTRICTED_ASPACE_SIZE + page::SIZE;
+    const SHARED_ASPACE_SIZE: usize = USER_ASPACE_BASE + USER_ASPACE_SIZE - SHARED_ASPACE_BASE;
+
+    /// Declares shared, restricted, and unified aspaces under the given names and initializes
+    /// them. The caller must destroy the unified aspace before the other two.
+    macro_rules! init_unified_aspaces {
+        ($shared:ident, $restricted:ident, $unified:ident) => {
+            stack_pin_init!(
+                let $shared = ArmArchVmAspace::new(
+                    SHARED_ASPACE_BASE,
+                    SHARED_ASPACE_SIZE,
+                    ArmAspaceType::kUser,
+                    None,
+                )
+            );
+            stack_pin_init!(
+                let $restricted = ArmArchVmAspace::new(
+                    RESTRICTED_ASPACE_BASE,
+                    RESTRICTED_ASPACE_SIZE,
+                    ArmAspaceType::kUser,
+                    None,
+                )
+            );
+            // A unified aspace manages no mappings of its own, so it has an empty range.
+            stack_pin_init!(let $unified = ArmArchVmAspace::new(0, 0, ArmAspaceType::kUser, None));
+
+            // SAFETY: `$shared` is freshly constructed with the range of a shared aspace.
+            assert_ok!(unsafe { $shared.init_shared() });
+            // SAFETY: `$restricted` is freshly constructed with the range of a restricted aspace.
+            assert_ok!(unsafe { $restricted.init_restricted() });
+            // SAFETY: `$unified` is freshly constructed, `$restricted` is still empty and covers
+            // top-level entries disjoint from `$shared`, and both outlive `$unified`.
+            assert_ok!(unsafe { $unified.init_unified(&$shared, &$restricted) });
+        };
+    }
 
     #[doc = "perms"]
     #[test]
@@ -4647,5 +4803,130 @@ mod tests {
         expect_ok!(unsafe { aspace.unmap(TEST_VIRTUAL_ADDRESS, 2, ARCH_UNMAP_OPTION_NONE) });
         // SAFETY: `aspace` was never active on any CPU and all mappings have been unmapped.
         expect_ok!(unsafe { aspace.destroy() });
+    }
+
+    #[doc = "unified-asid"]
+    #[test]
+    fn unified_asid() {
+        init_unified_aspaces!(shared, restricted, unified);
+
+        // The ASID that TLB invalidations for the restricted aspace cover in addition to its own.
+        let restricted_unified_asid = || {
+            lock!(let guard = restricted.lock_lock());
+            guard.state().unified_asid
+        };
+
+        // The unified aspace runs on the restricted aspace's page tables under an ASID of its own,
+        // which invalidations for the restricted aspace then have to cover as well.
+        expect_eq!(restricted.arch_table_phys(), unified.arch_table_phys());
+        if FEAT_ASID_ENABLED.load(Ordering::Relaxed) {
+            expect_ne!(restricted.arch_asid(), unified.arch_asid());
+            expect_ne!(shared.arch_asid(), unified.arch_asid());
+            expect_eq!(unified.arch_asid(), restricted_unified_asid());
+        } else {
+            // Without ASIDs all user aspaces use the same one, so there is nothing more to cover.
+            expect_eq!(MMU_ARM64_FIRST_USER_ASID, unified.arch_asid());
+            expect_eq!(MMU_ARM64_UNUSED_ASID, restricted_unified_asid());
+        }
+
+        // Run both ways of invalidating restricted mappings: entry by entry and, once more than
+        // `MAX_PENDING_TLBS` entries are pending, by ASID.
+        let (vm_page, pa) = pmm::alloc_page(0).expect("pmm::alloc_page failed");
+        let paddrs = [pa; MAX_PENDING_TLBS + 1];
+        const USER_READ: ArchMmuFlags = ARCH_MMU_FLAG_PERM_USER | ARCH_MMU_FLAG_PERM_READ;
+        for count in [1, paddrs.len()] {
+            // SAFETY: `restricted` is never switched onto a CPU; `pa` is owned here.
+            expect_ok!(unsafe {
+                restricted.map(
+                    TEST_VIRTUAL_ADDRESS,
+                    &paddrs[..count],
+                    USER_READ,
+                    ExistingEntryAction::Error,
+                )
+            });
+            // SAFETY: `restricted` is inactive so unmapping the pages affects no runner.
+            expect_ok!(unsafe {
+                restricted.unmap(TEST_VIRTUAL_ADDRESS, count, ARCH_UNMAP_OPTION_NONE)
+            });
+        }
+        // SAFETY: `vm_page` was allocated exclusively for this test and is unmapped again.
+        unsafe { pmm::free_page(vm_page) };
+
+        // SAFETY: `unified` was never active on any CPU and `shared` and `restricted` are live.
+        expect_ok!(unsafe { unified.destroy() });
+        expect_eq!(MMU_ARM64_UNUSED_ASID, restricted_unified_asid());
+        // SAFETY: `restricted` was never active on any CPU, is empty, and `unified` is gone.
+        expect_ok!(unsafe { restricted.destroy() });
+        // SAFETY: `shared` was never active on any CPU, is empty, and `unified` is gone.
+        expect_ok!(unsafe { shared.destroy() });
+    }
+
+    #[doc = "restricted-context-switch"]
+    #[test]
+    fn restricted_context_switch() {
+        init_unified_aspaces!(shared, restricted, unified);
+
+        {
+            // With interrupts off this thread stays on this CPU and nothing else switches aspaces
+            // on it, so the registers are ours to change as long as they are put back.
+            let _irqd = crate::arch_rs::InterruptDisableGuard::new();
+
+            // Unit tests run with a user aspace of their own attached. Set it aside in favor of
+            // the kernel-only configuration, which is what `context_switch` starts from and ends
+            // in when it is given no aspace.
+            let saved_ttbr = SysReg::<spec::TTBR0_EL1, u64>::new().read();
+            let saved_tcr = SysReg::<spec::TCR_EL1, u64>::new().read();
+            // SAFETY: Disables `TTBR0_EL1` user walks while preserving `TTBR1_EL1` kernel mappings.
+            // Interrupts are disabled and nothing accesses user memory until the saved values are
+            // written back below.
+            unsafe { arm_wsr64!("tcr_el1", MMU_TCR_FLAGS_KERNEL) };
+            isb();
+            // SAFETY: User walks are disabled and synchronized, so clearing `ttbr0_el1` performs
+            // no table walks and touches no Rust memory.
+            unsafe { arm_wsr64!("ttbr0_el1", 0u64) };
+            isb();
+
+            let switch =
+                subtest!(|from: Option<&ArmArchVmAspace>, to: Option<&ArmArchVmAspace>| {
+                    // SAFETY: Interrupts are disabled, `from` is what the previous switch left
+                    // active on this CPU (kernel-only at first), and nothing accesses user memory
+                    // while one of the test aspaces is active.
+                    unsafe { ArmArchVmAspace::context_switch(from, to) };
+
+                    let (expected_ttbr, expected_tcr) = match to {
+                        Some(aspace) => (
+                            (u64::from(aspace.arch_asid()) << 48) | aspace.arch_table_phys(),
+                            aspace.tcr(),
+                        ),
+                        None => (0, MMU_TCR_FLAGS_KERNEL),
+                    };
+                    expect_eq!(expected_ttbr, SysReg::<spec::TTBR0_EL1, u64>::new().read());
+                    expect_eq!(expected_tcr, SysReg::<spec::TCR_EL1, u64>::new().read());
+                });
+
+            // Every kind of switch into and out of a restricted aspace: from and to kernel-only,
+            // the unified aspace on the same page tables, and an aspace on different ones.
+            expect_true!(switch(None, Some(&restricted)));
+            expect_true!(switch(Some(&restricted), Some(&unified)));
+            expect_true!(switch(Some(&unified), Some(&restricted)));
+            expect_true!(switch(Some(&restricted), Some(&shared)));
+            expect_true!(switch(Some(&shared), Some(&restricted)));
+            expect_true!(switch(Some(&restricted), None));
+
+            // SAFETY: The kernel-only configuration is active again, and these are the values
+            // that were in effect for this thread's own user aspace on entry.
+            unsafe {
+                arm_wsr64!("ttbr0_el1", saved_ttbr);
+                arm_wsr64!("tcr_el1", saved_tcr);
+            }
+            isb();
+        }
+
+        // SAFETY: `unified` is no longer active on any CPU and `shared` and `restricted` are live.
+        expect_ok!(unsafe { unified.destroy() });
+        // SAFETY: `restricted` is no longer active on any CPU, is empty, and `unified` is gone.
+        expect_ok!(unsafe { restricted.destroy() });
+        // SAFETY: `shared` is no longer active on any CPU, is empty, and `unified` is gone.
+        expect_ok!(unsafe { shared.destroy() });
     }
 }

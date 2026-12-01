@@ -37,6 +37,7 @@ constexpr uint32_t kMmuUserTopShift = MMU_USER_TOP_SHIFT;
 constexpr uint32_t kMmuGuestTopShift = MMU_GUEST_TOP_SHIFT;
 
 constexpr uint64_t kMmuTcrTbi0 = MMU_TCR_TBI0;
+constexpr uint64_t kMmuTcrEpd0 = MMU_TCR_EPD0;
 constexpr uint64_t kMmuTcrFlagsKernel = MMU_TCR_FLAGS_KERNEL;
 constexpr uint64_t kMmuTcrFlagsUser = MMU_TCR_FLAGS_USER;
 constexpr uint64_t kMmuTcrFlagsUserRestricted = MMU_TCR_FLAGS_USER_RESTRICTED;
