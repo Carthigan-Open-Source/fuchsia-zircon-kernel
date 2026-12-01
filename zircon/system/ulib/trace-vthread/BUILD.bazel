@@ -1,0 +1,78 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_static_library_zx.bzl", "fx_cc_static_library_zx")
+load("//build/bazel/rules/idk:idk_cc_prebuilt_library.bzl", "idk_cc_static_library_zx")
+load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+idk_cc_source_library(
+    name = "trace-vthread-headersonly",
+    hdrs = ["include/trace-vthread/event_vthread.h"],
+    api_area = "Diagnostics",
+    category = "partner",
+    hdrs_for_internal_use = ["include/trace-vthread/internal/event_vthread.h"],
+    idk_name = "trace-vthread-headersonly",
+    public_configs = [":trace_vthread_include"],  # For bazel2gn conversion only.
+    stable = True,
+    visibility = ["//:__subpackages__"],
+    deps = [
+        # <trace-vthread/internal/event_vthread.h> has #include
+        # <lib/trace/event_args.h>.
+        "//zircon/system/ulib/trace:trace-headersonly",
+
+        # <trace-vthread/internal/event_vthread.h> has #include
+        # <trace-engine/instrumentation.h>.
+        "//zircon/system/ulib/trace-engine:trace-engine-headersonly",
+    ],
+)
+
+# The default version for the normal case.
+idk_cc_static_library_zx(
+    name = "trace-vthread",
+    srcs = ["event_vthread.cc"],
+    hdrs = ["include/trace-vthread/event_vthread.h"],
+    api_area = "Diagnostics",
+    api_file_path = "//sdk/lib/trace-vthread:trace-vthread.api",
+    category = "partner",
+    hdrs_for_internal_use = ["include/trace-vthread/internal/event_vthread.h"],
+    idk_name = "trace-vthread",
+    implementation_deps = ["//zircon/system/ulib/trace"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":trace-vthread-headersonly",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/trace-engine",
+    ],
+)
+
+# A special version for programs and shared libraries that can't use
+# libtrace-engine.so.
+# N.B. Please verify that you really need this before using it.
+# Generally you DON'T want to use this.
+fx_cc_static_library_zx(
+    name = "trace-vthread-with-static-engine",
+    srcs = ["event_vthread.cc"],
+    hdrs = [
+        "include/trace-vthread/event_vthread.h",
+        "include/trace-vthread/internal/event_vthread.h",
+    ],
+    implementation_deps = ["//zircon/system/ulib/trace:trace-with-static-engine"],
+    includes = ["include"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":trace-vthread-headersonly",
+
+        # <trace-vthread/internal/event_vthread.h> has #include
+        # <lib/trace/event_args.h>.
+        "//zircon/system/ulib/trace:trace-with-static-engine",
+
+        # <trace-vthread/internal/event_vthread.h> has #include
+        # <trace-engine/instrumentation.h>.
+        "//zircon/system/ulib/trace-engine:trace-engine-static",
+    ],
+)

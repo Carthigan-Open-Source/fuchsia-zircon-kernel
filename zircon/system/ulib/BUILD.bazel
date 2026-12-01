@@ -40,6 +40,7 @@ test_suite(
         "//zircon/system/ulib/trace-engine/test:tests",
         "//zircon/system/ulib/trace-provider/test:tests",
         "//zircon/system/ulib/trace-test-utils:tests",
+        "//zircon/system/ulib/trace-vthread/test:tests",
         "//zircon/system/ulib/zircon-internal/rust:tests",
         "//zircon/system/ulib/zx/test:tests",
         "//zircon/system/ulib/zxtest/test/integration:tests",
