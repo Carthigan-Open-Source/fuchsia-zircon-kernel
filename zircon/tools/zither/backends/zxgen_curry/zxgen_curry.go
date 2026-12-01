@@ -418,13 +418,18 @@ func (l lowerer) constName(name string) string {
 }
 
 // memberConstName gives the name of the constant of a bits or enum member
-// (e.g., `ZX_OBJ_TYPE_PROCESS`).
+// (e.g., `ZX_OBJ_TYPE_PROCESS`, or `ZX_RIGHT_DUPLICATE` for `zx/Rights` to
+// match `<zircon/rights.h>` and `zx-types`).
 func (l lowerer) memberConstName(decl zither.Decl, member zither.Member) string {
 	name := zither.UpperCaseWithUnderscores(member)
 	if strings.HasPrefix(name, l.constPrefix) {
 		return name
 	}
-	return l.constName(zither.UpperCaseWithUnderscores(decl) + "_" + name)
+	prefix := zither.UpperCaseWithUnderscores(decl)
+	if decl.GetName().String() == "zx/Rights" {
+		prefix = "RIGHT"
+	}
+	return l.constName(prefix + "_" + name)
 }
 
 func (l lowerer) scalar(decl zither.Decl, rustType string) loweredScalar {

@@ -365,8 +365,8 @@ const NAME string = "zx";
 			AliasName: "zx_rights_t",
 			RustType:  "u32",
 			Members: []loweredConst{
-				{Name: "ZX_RIGHTS_DUPLICATE", RustType: "ZxRights", Value: json.Number("1"), RustValue: "1 << 0"},
-				{Name: "ZX_RIGHTS_TRANSFER", RustType: "ZxRights", Value: json.Number("2"), RustValue: "1 << 1"},
+				{Name: "ZX_RIGHT_DUPLICATE", RustType: "ZxRights", Value: json.Number("1"), RustValue: "1 << 0"},
+				{Name: "ZX_RIGHT_TRANSFER", RustType: "ZxRights", Value: json.Number("2"), RustValue: "1 << 1"},
 			},
 		},
 	}
@@ -591,7 +591,7 @@ type HandleInfo = resource struct {
 		}
 	}
 	for _, expected := range []string{
-		"use vx_types::{ZxHandle, ZxStatus};",
+		"pub use vx_types::*;",
 		"pub fn zx_handle_close(handle: ZxHandle) -> ZxStatus;",
 		"pub fn zx_nanosleep(deadline: i64) -> ZxStatus;",
 	} {

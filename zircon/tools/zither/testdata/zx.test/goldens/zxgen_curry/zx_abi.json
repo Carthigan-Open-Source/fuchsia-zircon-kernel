@@ -21,12 +21,12 @@
             "rust_type": "u32",
             "members": [
                 {
-                    "name": "ZX_RIGHTS_DUPLICATE",
+                    "name": "ZX_RIGHT_DUPLICATE",
                     "rust_type": "ZxRights",
                     "value": 1
                 },
                 {
-                    "name": "ZX_RIGHTS_TRANSFER",
+                    "name": "ZX_RIGHT_TRANSFER",
                     "rust_type": "ZxRights",
                     "value": 2
                 }

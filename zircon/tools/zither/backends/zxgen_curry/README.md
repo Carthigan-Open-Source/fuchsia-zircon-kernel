@@ -14,7 +14,7 @@ The following files are generated directly within the output directory:
 * `vx_types_gen.rs`: type and constant declarations, intended to be included
   in the `vx_types` crate;
 * `vx_sys_gen.rs`: raw `unsafe extern "C"` syscall declarations, written
-  against the `vx_types` crate;
+  against and re-exporting `vx_types::*`;
 * `vx_vdso_gen.rs`: a direct-vDSO dispatch table, its initialization from the
   vDSO image, and naked AArch64 trampolines for each syscall, written against
   the `vx_types` and `vx_vdso` crates;
@@ -52,7 +52,9 @@ the corresponding Rust primitive or by the type of its bits or enum.
 
 Each bits or enum declaration yields a CamelCase type alias of its underlying
 primitive type (e.g., `ZxObjType`), a C-style alias thereof (e.g.,
-`zx_obj_type_t`), and one `pub const` per member (e.g., `ZX_OBJ_TYPE_PROCESS`).
+`zx_obj_type_t`), and one `pub const` per member (e.g., `ZX_OBJ_TYPE_PROCESS`;
+members of `zx/Rights` use the singular `ZX_RIGHT_` prefix, e.g.,
+`ZX_RIGHT_DUPLICATE`, matching `<zircon/rights.h>` and `zx-types`).
 
 ### Aliases and handles
 

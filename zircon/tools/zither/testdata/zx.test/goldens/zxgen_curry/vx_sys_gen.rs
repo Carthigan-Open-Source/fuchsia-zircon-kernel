@@ -10,7 +10,7 @@
 
 #![no_std]
 
-use vx_types::{ZxHandle, ZxStatus, ZxTime};
+pub use vx_types::*;
 
 unsafe extern "C" {
     pub fn zx_channel_create(options: u32, out0: *mut ZxHandle, out1: *mut ZxHandle) -> ZxStatus;

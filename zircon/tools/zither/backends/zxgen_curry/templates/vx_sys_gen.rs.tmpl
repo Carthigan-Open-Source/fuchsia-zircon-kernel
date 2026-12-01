@@ -18,10 +18,8 @@ use {{ .TypesCrate }}::{ {{- range $i, $name := .Imports }}{{ if $i }}, {{ end }
 //! library `{{ .Library }}`.
 
 #![no_std]
-{{- if .Imports }}
 
-{{ template "Imports" . }}
-{{- end }}
+pub use {{ .TypesCrate }}::*;
 
 unsafe extern "C" {
 {{- range .Syscalls }}

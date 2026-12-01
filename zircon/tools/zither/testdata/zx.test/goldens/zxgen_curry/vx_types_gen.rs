@@ -23,8 +23,8 @@ pub type zx_handle_t = ZxHandle;
 pub type ZxRights = u32;
 #[allow(non_camel_case_types)]
 pub type zx_rights_t = ZxRights;
-pub const ZX_RIGHTS_DUPLICATE: ZxRights = 1 << 0;
-pub const ZX_RIGHTS_TRANSFER: ZxRights = 1 << 1;
+pub const ZX_RIGHT_DUPLICATE: ZxRights = 1 << 0;
+pub const ZX_RIGHT_TRANSFER: ZxRights = 1 << 1;
 
 pub type ZxStatus = i32;
 #[allow(non_camel_case_types)]
