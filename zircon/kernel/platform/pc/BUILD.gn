@@ -53,7 +53,7 @@ kernel_rust_mod("platform_pc") {
     "//zircon/kernel/lib/fixed_point:fixed_point-rs",
     "//zircon/kernel/lib/init:init_rust",
     "//zircon/kernel/lib/page:page-rs",
-    "//zircon/kernel/lib/smbios/rust:smbios",
+    "//zircon/kernel/lib/smbios",
     "//zircon/kernel/phys/handoff:handoff-rs",
     "//zircon/kernel/phys/lib/memalloc:memalloc-rs",
     "//zircon/system/ulib/affine/rust:affine",

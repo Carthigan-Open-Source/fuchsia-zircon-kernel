@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Safe Rust interface for parsing SMBIOS tables and structures, matching `smbios.h` / `smbios.cc`.
+//! Safe Rust interface for parsing SMBIOS tables and structures.
 
 #![no_std]
 
