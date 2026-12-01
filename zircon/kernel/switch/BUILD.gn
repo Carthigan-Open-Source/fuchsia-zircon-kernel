@@ -310,17 +310,6 @@ variant("kernel_config") {
     rustflags += [ "--cfg=feature=\"heap_enable_tests\"" ]
   }
 
-  if (defines + [
-        "ENABLE_KERNEL_LL_DEBUG=1",
-        "ENABLE_KERNEL_LL_DEBUG",
-      ] -
-      [
-        "ENABLE_KERNEL_LL_DEBUG=1",
-        "ENABLE_KERNEL_LL_DEBUG",
-      ] != defines) {
-    rustflags += [ "--cfg=enable_kernel_ll_debug" ]
-  }
-
   rustenv += [
     "SMP_MAX_CPUS=${smp_max_cpus}",
 

@@ -74,8 +74,8 @@ pub const SHADOW_CALL_STACK: ZirconAbiSpec_Stack = ZirconAbiSpec_Stack {
     upper_guard_size_bytes: internal::STACK_GUARD_REGION_SIZE,
 };
 
-// `top/handoff.rs` initializes the kernel's `kZirconAbiSpec`, and physboot uses it to set up the
-// boot stacks.
+// `top/handoff.cc` initializes the kernel's `kZirconAbiSpec` from the C++
+// `<lib/thread-stack/abi.h>` constants, and physboot uses it to set up the boot stacks.
 /// Checks the `thread_stack` constants against the kernel's `kZirconAbiSpec`.
 #[cfg(ktest)]
 #[unittest::suite(name = "thread_stack")]
@@ -86,11 +86,11 @@ mod tests {
     // SAFETY: Declaring this `safe` is sound because reads of it can never be UB:
     // - `ZirconAbiSpec` is the bindgen type for the C++ object, and its layout is pinned by the
     //   handoff-rs `layout_tests`.
-    // - `kZirconAbiSpec` is an immutable `static` in `top/handoff.rs`, so it lives in
+    // - `kZirconAbiSpec` is `extern "C" constexpr` in `top/handoff.cc`, so it lives in
     //   RODATA/RELRO, is relocated by physboot before the kernel is entered, and is never written
     //   afterwards.
     // - Every field holds a valid value for its Rust type (`bool` is 0 or 1, the `entry` function
-    //   pointer is non-null).
+    //   pointer is non-null) because the C++ initializer sets them.
     unsafe extern "C" {
         /// The kernel's ABI specification for physboot.
         #[link_name = "kZirconAbiSpec"]
@@ -101,25 +101,25 @@ mod tests {
     const NO_STACK: ZirconAbiSpec_Stack =
         ZirconAbiSpec_Stack { size_bytes: 0, lower_guard_size_bytes: 0, upper_guard_size_bytes: 0 };
 
-    /// Expects `$rust` to match `$abi` field by field. This is a macro rather than a function
+    /// Expects `$rust` to match `$cpp` field by field. This is a macro rather than a function
     /// because `expect_eq!` records failures in the enclosing `#[test]` function.
     macro_rules! expect_stack_eq {
-        ($rust:expr, $abi:expr) => {{
+        ($rust:expr, $cpp:expr) => {{
             let rust: &ZirconAbiSpec_Stack = $rust;
-            let abi: &ZirconAbiSpec_Stack = $abi;
-            expect_eq!(rust.size_bytes, abi.size_bytes);
-            expect_eq!(rust.lower_guard_size_bytes, abi.lower_guard_size_bytes);
-            expect_eq!(rust.upper_guard_size_bytes, abi.upper_guard_size_bytes);
+            let cpp: &ZirconAbiSpec_Stack = $cpp;
+            expect_eq!(rust.size_bytes, cpp.size_bytes);
+            expect_eq!(rust.lower_guard_size_bytes, cpp.lower_guard_size_bytes);
+            expect_eq!(rust.upper_guard_size_bytes, cpp.upper_guard_size_bytes);
         }};
     }
 
-    /// Tests that `MACHINE_STACK` matches `kZirconAbiSpec.machine_stack`.
+    /// Tests that `MACHINE_STACK` matches the C++ machine stack.
     #[test]
     fn machine_stack() {
         expect_stack_eq!(&super::MACHINE_STACK, &ZIRCON_ABI_SPEC.machine_stack);
     }
 
-    /// Tests that `UNSAFE_STACK` matches `kZirconAbiSpec.unsafe_stack`.
+    /// Tests that `UNSAFE_STACK` exists exactly when C++ has one and that it matches.
     #[test]
     fn unsafe_stack() {
         #[cfg(sanitize = "safestack")]
@@ -128,7 +128,7 @@ mod tests {
         expect_stack_eq!(&NO_STACK, &ZIRCON_ABI_SPEC.unsafe_stack);
     }
 
-    /// Tests that `SHADOW_CALL_STACK` matches `kZirconAbiSpec.shadow_call_stack`.
+    /// Tests that `SHADOW_CALL_STACK` exists exactly when C++ has one and that it matches.
     #[test]
     fn shadow_call_stack() {
         #[cfg(sanitize = "shadow-call-stack")]

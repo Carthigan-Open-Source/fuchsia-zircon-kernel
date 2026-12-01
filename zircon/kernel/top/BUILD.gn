@@ -11,6 +11,7 @@ import("//zircon/kernel/params.gni")
 group("top") {
   deps = [
     ":debug",
+    ":handoff",
     ":main",
     ":rust_panic",
     ":top_rust",
@@ -27,6 +28,17 @@ source_set("debug") {
   deps = [
     ":top_rust",
     "//zircon/kernel/lib/ktl:headers",
+  ]
+}
+
+source_set("handoff") {
+  sources = [ "handoff_ffi.cc" ]
+  deps = [
+    "//zircon/kernel/lib/arch",
+    "//zircon/kernel/lib/boot-options",
+    "//zircon/kernel/lib/code-patching:self-test",
+    "//zircon/kernel/lib/thread-stack",
+    "//zircon/kernel/phys/handoff",
   ]
 }
 
@@ -79,7 +91,6 @@ kernel_rust_mod("top_rust") {
     "//zircon/kernel/dev/hw_rng",
     "//zircon/kernel/lib/arch:arch-rs",
     "//zircon/kernel/lib/boot-options:boot-options-rs",
-    "//zircon/kernel/lib/code-patching:self-test",
     "//zircon/kernel/lib/crashlog",
     "//zircon/kernel/lib/debug",
     "//zircon/kernel/lib/debuglog:debuglog-rs",
@@ -87,7 +98,6 @@ kernel_rust_mod("top_rust") {
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/lib/libc:rust",
     "//zircon/kernel/lib/page:page-rs",
-    "//zircon/kernel/lib/thread-stack:thread-stack-rs",
     "//zircon/kernel/phys/handoff:handoff-rs",
     "//zircon/kernel/platform",
     "//zircon/kernel/platform:platform-rs",

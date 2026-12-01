@@ -10,11 +10,7 @@ use core::mem::offset_of;
 use core::ptr::{NonNull, null_mut};
 
 use fbl::{RefPtr, Vector};
-use handoff::{
-    BootConstants, BootOptions, PhysBootTimes_Index, PhysElfImage, PhysHandoff,
-    PhysHandoffPtr as HandoffPtr, PhysVmo, ZirconAbiSpec, ZirconAbiSpec_Stack,
-    ZirconAbiSpec_kMagic,
-};
+use handoff::{BootConstants, PhysBootTimes_Index, PhysElfImage, PhysHandoff, PhysVmo};
 use init::LkInitLevel;
 use libarch::EarlyTicks;
 use page::{SIZE as PAGE_SIZE, is_page_rounded};
@@ -147,95 +143,7 @@ pub fn physmap_size() -> usize {
 unsafe extern "C" {
     static __executable_start: [u8; 0];
     static __data_end: [u8; 0];
-    static __text_start: [u8; 0];
-    #[link_name = "kBootConstants"]
-    static BOOT_CONSTANTS: BootConstants;
-    fn PhysbootHandoff(handoff: *mut PhysHandoff);
     fn CodePatchingNopTest();
-}
-
-/// Wrapper allowing [`ZirconAbiSpec`] (which contains raw pointers into the kernel image) to be
-/// placed in an immutable `static` in `.data.rel.ro`.
-#[repr(transparent)]
-struct SyncZirconAbiSpec(ZirconAbiSpec);
-
-// SAFETY: `SyncZirconAbiSpec` has no interior mutability (`ZirconAbiSpec` is pure immutable
-// metadata) and exposes no safe API to dereference its raw pointer fields, so sharing `&Self`
-// across threads cannot cause data races.
-unsafe impl Sync for SyncZirconAbiSpec {}
-
-const NO_STACK: ZirconAbiSpec_Stack =
-    ZirconAbiSpec_Stack { size_bytes: 0, lower_guard_size_bytes: 0, upper_guard_size_bytes: 0 };
-
-const KERNEL_DEBUG_LEVEL: u8 = {
-    #[cfg(lk_debuglevel = "0")]
-    {
-        0
-    }
-    #[cfg(lk_debuglevel = "1")]
-    {
-        1
-    }
-    #[cfg(lk_debuglevel = "2")]
-    {
-        2
-    }
-    #[cfg(not(any(lk_debuglevel = "0", lk_debuglevel = "1", lk_debuglevel = "2")))]
-    {
-        compile_error!("unsupported lk_debuglevel");
-    }
-};
-
-/// Kernel ABI specification read by physboot after loading and relocating the kernel image.
-///
-/// Declared in `<phys/handoff/zircon-abi-spec.h>` as `extern constinit const` inside `extern "C"`,
-/// and referenced as the link-time ELF entry point (`--entry=kZirconAbiSpec`).
-// SAFETY: Exported symbol matches `extern constinit const ZirconAbiSpec kZirconAbiSpec` in
-// `<phys/handoff/zircon-abi-spec.h>`, lives in `.data.rel.ro`, and has no other definition.
-#[used]
-#[unsafe(export_name = "kZirconAbiSpec")]
-static ZIRCON_ABI_SPEC: SyncZirconAbiSpec = SyncZirconAbiSpec(ZirconAbiSpec {
-    magic: ZirconAbiSpec_kMagic,
-    machine_stack: crate::thread_stack::MACHINE_STACK,
-    #[cfg(sanitize = "shadow-call-stack")]
-    shadow_call_stack: crate::thread_stack::SHADOW_CALL_STACK,
-    #[cfg(not(sanitize = "shadow-call-stack"))]
-    shadow_call_stack: NO_STACK,
-    #[cfg(sanitize = "safestack")]
-    unsafe_stack: crate::thread_stack::UNSAFE_STACK,
-    #[cfg(not(sanitize = "safestack"))]
-    unsafe_stack: NO_STACK,
-    entry: Some(PhysbootHandoff),
-    // SAFETY: `BOOT_CONSTANTS` (`kBootConstants`) is a symbol in the kernel's `.rodata` image.
-    boot_constants: unsafe { HandoffPtr::new_kernel_image(&raw const BOOT_CONSTANTS) },
-    kernel_aspace_base: crate::arch_rs::KERNEL_ASPACE_BASE as u64,
-    kernel_aspace_size: crate::arch_rs::KERNEL_ASPACE_SIZE as u64,
-    #[cfg(any(lk_debuglevel = "2", lk_debuglevel_gt2))]
-    // Without debug support, this stays null and physboot will panic if the
-    // `kernel.debug.boot-spin` boot option is used.
-    // SAFETY: `DEBUG_BOOT_SPIN_READY` (`gDebugBootSpinReady`) is a `#[repr(transparent)]` wrapper
-    // over `UnsafeCell<u8>` (1-byte size/alignment matching `bool`) in the kernel image; physboot
-    // only prints its relocated address and never reads it as a Rust `bool`.
-    debug_boot_spin_ready: unsafe {
-        HandoffPtr::new_kernel_image((&raw const DEBUG_BOOT_SPIN_READY).cast::<bool>())
-    },
-    #[cfg(not(any(lk_debuglevel = "2", lk_debuglevel_gt2)))]
-    debug_boot_spin_ready: HandoffPtr::null(),
-    // This is just handy for physboot to be able to print out.
-    // SAFETY: `__text_start` is a linker-defined symbol at the start of the kernel's `.text`.
-    text_start: unsafe { HandoffPtr::new_kernel_image((&raw const __text_start).cast::<u8>()) },
-    always_bypass_debuglog: cfg!(enable_kernel_ll_debug),
-    kernel_debug_level: KERNEL_DEBUG_LEVEL,
-});
-
-/// Returns the global `BootOptions` pointer from `kBootConstants` for C++ and Rust callers.
-// SAFETY: Exported symbol matches `extern "C" const BootOptions* rust_boot_options_get()` in
-// `<lib/boot-options/boot-options.h>` and has no other definition in the kernel.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_boot_options_get() -> *const BootOptions {
-    BootConstants::get().boot_options.as_ptr()
 }
 
 // Defines `kBootConstants` in `.rodata.kBootConstants` so the compiler cannot see its initializer
