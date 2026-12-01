@@ -2267,16 +2267,104 @@ impl VmMapping {
         Ok(())
     }
 
-    /// Attempts to merge this and the given mapping into a new one. This only succeeds if the
-    /// candidate is placed just after `this`, both in the aspace and the vmo. See implementation
-    /// for the full requirements for merging to succeed. The candidate and this must be held as a
-    /// `RefPtr` by the caller so that this function does not trigger any `VmMapping` destructor by
-    /// dropping the last reference when removing from the parent vmar. If merging is successful
-    /// the newly created and installed mapping is returned, otherwise `None` is returned.
+    /// Returns whether `self` and `right`, two children of the same parent, can be merged into
+    /// one mapping by `try_merge_right_neighbor_locked`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// If this returns true, then at the time of the call: `self` and `right` have the same
+    /// `object`; `right` starts at `self.base() + self.size()`, lies strictly to the right of
+    /// `self` in the aspace, and starts at `self.object_offset() + self.size()` in the object; they
+    /// have equal flags and the same cache policy in their first protection region; both are
+    /// `Alive`; and neither is `Mergeable::No`.
+    #[inline]
+    fn can_merge_right_locked(
+        &self,
+        right: &VmMapping,
+        token: &LockToken<'_, VmAspaceLockClass>,
+    ) -> bool {
+        // The caller should not be attempting to merge if these mappings are not actually from
+        // the same vmar parent. Doing so indicates something structurally wrong with the
+        // hierarchy.
+        debug_assert!(self.parent_locked(token) == right.parent_locked(token));
+
+        // Should not be able to have the same parent yet have gotten a different memory priority.
+        debug_assert!(self.memory_priority_locked(token) == right.memory_priority_locked(token));
+
+        // These tests are intended to be ordered such that we fail as fast as possible. As such
+        // testing for mergeability, which we commonly expect to succeed and not fail, is done last.
+
+        // Need to refer to the same object.
+        let object = self.object_locked(token).as_ref().map_or(ptr::null(), RefPtr::as_ptr);
+        if object != right.object_locked(token).as_ref().map_or(ptr::null(), RefPtr::as_ptr) {
+            return false;
+        }
+        debug_assert!(object.is_null() || self.private_clone == right.private_clone);
+        // Aspace and VMO ranges need to be contiguous. Validate that the right candidate is
+        // actually to the right in addition to checking that base+size lines up for single
+        // scenario where `base() + size()` can overflow and becomes zero.
+        if self.base().0.wrapping_add(self.size()) != right.base().0
+            || right.base().0 <= self.base().0
+        {
+            return false;
+        }
+        if self.object_offset().checked_add(self.size() as u64) != Some(right.object_offset()) {
+            return false;
+        }
+        // All flags need to be consistent.
+        if self.flags() != right.flags() {
+            return false;
+        }
+        // Although we can combine the rest protection ranges of the two mappings, we require
+        // that they be of the same cacheability, as this is an assumption that mapping has a single
+        // cacheability type. Since all protection regions have the same cacheability we can check
+        // any arbitrary one in each of the mappings. Note that this check is technically
+        // redundant, since a VMO can only have one kind of cacheability and we already know this
+        // is the same VMO, but some extra paranoia here does not hurt.
+        if (self.first_region_arch_mmu_flags_locked(token) & ARCH_MMU_FLAG_CACHE_MASK)
+            != (right.first_region_arch_mmu_flags_locked(token) & ARCH_MMU_FLAG_CACHE_MASK)
+        {
+            hint::cold_path();
+            return false;
+        }
+
+        // Only merge live mappings.
+        if self.state_locked(token) != LifeCycleState::Alive
+            || right.state_locked(token) != LifeCycleState::Alive
+        {
+            hint::cold_path();
+            return false;
+        }
+        // Both need to be mergeable.
+        self.mergeable_locked(token) != Mergeable::No
+            && right.mergeable_locked(token) != Mergeable::No
+    }
+
+    /// Attempts to merge `this` and `right_candidate` into a new mapping. The caller holds both
+    /// as `RefPtr`s, so removing them from the parent vmar does not drop the last reference and
+    /// run a `VmMapping` destructor. Returns the newly created and installed mapping, or `None`
+    /// if an allocation fails.
     ///
     /// # Safety
     ///
-    /// `this` and `right_candidate` must be children of the same parent.
+    /// The caller must ensure that `this` and `right_candidate` are children of the same parent
+    /// and that `this.can_merge_right_locked(right_candidate, aspace_token)` is true when this
+    /// function is called. This function relies on the safety-usable invariant of
+    /// `can_merge_right_locked` (same `object`, both mappings `Alive`, and `right_candidate`
+    /// directly to the right of `this`) and only re-checks it with `debug_assert!`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// If the `# Safety` requirements hold, this changes nothing `can_merge_right_locked` reads of
+    /// any mapping other than `this` and `right_candidate`, and for any other child `left` of the
+    /// parent of `this` for which `left.can_merge_right_locked(this, aspace_token)` is true at the
+    /// call, `left.can_merge_right_locked(target, aspace_token)` is true on return, where `target`
+    /// is the returned mapping, or `this` if `None` is returned:
+    /// - On `None`, `this` is unchanged in everything `can_merge_right_locked` reads.
+    /// - The returned mapping is an `Alive`, `Mergeable::Yes` child of the parent of `this` with
+    ///   the `object`, `base()`, `object_offset()`, flags, memory priority and first-region cache
+    ///   policy that `this` had. Activating it sets that cache policy to the mapping cache policy
+    ///   of `object`, which `this`, an `Alive` mapping of `object`, already has.
     unsafe fn try_merge_right_neighbor_locked(
         this: &RefPtr<Self>,
         right_candidate: &RefPtr<Self>,
@@ -2288,80 +2376,13 @@ impl VmMapping {
         debug_assert!(right_candidate.lock_is_held());
         debug_assert!(right_candidate.region_lock_is_held());
 
-        // This code is tolerant of many 'miss calls' if mappings aren't mergeable or are not
-        // neighbors etc, but the caller should not be attempting to merge if these mappings are
-        // not actually from the same vmar parent. Doing so indicates something structurally wrong
-        // with the hierarchy.
-        debug_assert!(
-            this.parent_locked(aspace_token) == right_candidate.parent_locked(aspace_token)
-        );
-
-        // Should not be able to have the same parent yet have gotten a different memory priority.
-        debug_assert!(
-            this.memory_priority_locked(aspace_token)
-                == right_candidate.memory_priority_locked(aspace_token)
-        );
-
-        // These tests are intended to be ordered such that we fail as fast as possible. As such
-        // testing for mergeability, which we commonly expect to succeed and not fail, is done last.
-
-        // Need to refer to the same object.
-        if this.object_locked(aspace_token).as_ref().map_or(ptr::null(), RefPtr::as_ptr)
-            != right_candidate
-                .object_locked(aspace_token)
-                .as_ref()
-                .map_or(ptr::null(), RefPtr::as_ptr)
-        {
-            return None;
-        }
-        debug_assert!(this.private_clone == right_candidate.private_clone);
-        // Aspace and VMO ranges need to be contiguous. Validate that the right candidate is
-        // actually to the right in addition to checking that base+size lines up for single
-        // scenario where `base() + size()` can overflow and becomes zero.
-        if this.base().0.wrapping_add(this.size()) != right_candidate.base().0
-            || right_candidate.base().0 < this.base().0
-        {
-            return None;
-        }
-        if this.object_offset().wrapping_add(this.size() as u64) != right_candidate.object_offset()
-        {
-            return None;
-        }
-        // All flags need to be consistent.
-        if this.flags() != right_candidate.flags() {
-            return None;
-        }
-        // Although we can combine the rest protection ranges of the two mappings, we require
-        // that they be of the same cacheability, as this is an assumption that mapping has a single
-        // cacheability type. Since all protection regions have the same cacheability we can check
-        // any arbitrary one in each of the mappings. Note that this check is technically
-        // redundant, since a VMO can only have one kind of cacheability and we already know this
-        // is the same VMO, but some extra paranoia here does not hurt.
-        if (this.first_region_arch_mmu_flags_locked(aspace_token) & ARCH_MMU_FLAG_CACHE_MASK)
-            != (right_candidate.first_region_arch_mmu_flags_locked(aspace_token)
-                & ARCH_MMU_FLAG_CACHE_MASK)
-        {
-            hint::cold_path();
-            return None;
-        }
-
-        // Only merge live mappings.
-        if this.state_locked(aspace_token) != LifeCycleState::Alive
-            || right_candidate.state_locked(aspace_token) != LifeCycleState::Alive
-        {
-            hint::cold_path();
-            return None;
-        }
-        // Both need to be mergeable.
-        if this.mergeable_locked(aspace_token) == Mergeable::No
-            || right_candidate.mergeable_locked(aspace_token) == Mergeable::No
-        {
-            return None;
-        }
+        debug_assert!(this.can_merge_right_locked(right_candidate, aspace_token));
 
         // SAFETY: `this` is a child of its parent, which is a live `VmAddressRegion`.
         let parent = unsafe { this.parent_locked(aspace_token).unwrap_unchecked().as_ref() };
-        // SAFETY: An `Alive` mapping always has a backing `object`.
+        // SAFETY: `this` is `Alive` by the safety-usable invariant of `can_merge_right_locked`,
+        // which this function's `# Safety` requires to hold, and an `Alive` mapping always has a
+        // backing `object`.
         let vmo = unsafe { this.object_locked(aspace_token).clone().unwrap_unchecked() };
         let object = RefPtr::as_ptr(&vmo);
         let Some(new_mapping) = Self::create(
@@ -2403,9 +2424,12 @@ impl VmMapping {
             // Attempt to copy all the protection ranges first as this might fail due to an
             // allocation. If it fails we can still abort with a fairly minor roll-back
             // procedure.
-            // SAFETY: `right_candidate` is not `this`, and `right_candidate.base()` and the
-            // keys of the protection ranges of `right_candidate` are distinct from each other
-            // and absent from the protection ranges of `this`.
+            // SAFETY: By this function's `# Safety` and the safety-usable invariant of
+            // `can_merge_right_locked`, `right_candidate` lies strictly to the right of `this`
+            // and starts where `this` ends. So `right_candidate` is not `this`, and
+            // `right_candidate.base()` and the keys of the protection ranges of
+            // `right_candidate`, which lie in its range, are distinct from each other and absent
+            // from the protection ranges of `this`, which lie in `this`'s range.
             if unsafe {
                 this.merge_protection_ranges_locked(aspace_token, object_token, right_candidate)
             }
@@ -2440,8 +2464,9 @@ impl VmMapping {
 
             debug_assert!(right_candidate.region_lock_is_held());
             // First destroy the right hand mapping, and remove it from the parent.
-            // SAFETY: `right_candidate` is a child of `parent`, so `Alive`, and `object_token` is
-            // for the object lock of its `object`, which is the `object` of `this`.
+            // SAFETY: `right_candidate` is a child of `parent` and `Alive`, and its `object` is the
+            // `object` of `this`, whose object lock `object_token` is for: both by this function's
+            // `# Safety` and the safety-usable invariant of `can_merge_right_locked`.
             let status = unsafe {
                 Self::destroy_locked_object(
                     right_candidate,
@@ -2537,13 +2562,20 @@ impl VmMapping {
         // Find our two merge candidates.
         // SAFETY: `this` is a child of `parent`.
         let (left, right) = unsafe { region_list::neighbours_of(parent, aspace_token, this) };
-        let left = left.and_then(VmAddressRegionOrMapping::as_vm_mapping);
-        let mut right = right.and_then(VmAddressRegionOrMapping::as_vm_mapping);
+        let left = left
+            .and_then(VmAddressRegionOrMapping::mapping_ref)
+            .filter(|l| l.can_merge_right_locked(this, aspace_token))
+            .map(RefPtr::from_ref);
+        let mut right = right
+            .and_then(VmAddressRegionOrMapping::mapping_ref)
+            .filter(|r| this.can_merge_right_locked(r, aspace_token))
+            .map(RefPtr::from_ref);
 
         // Attempt to merge with each candidate. Any successful merge will produce a new mapping and
         // invalidate this.
         if let Some(candidate) = right {
-            // SAFETY: `this` and `candidate` are both children of `parent`.
+            // SAFETY: `this` and `candidate` are both children of `parent`, and
+            // `this.can_merge_right_locked(&candidate, ..)` is true.
             right = unsafe {
                 Self::try_merge_right_neighbor_locked(this, &candidate, region_token, aspace_token)
             };
@@ -2553,14 +2585,15 @@ impl VmMapping {
             // successful with `this`.
             debug_assert!(left.lock_is_held());
             debug_assert!(left.region_lock_is_held());
-            // SAFETY: `left` and `right.as_ref().unwrap_or(this)` are both children of `parent`.
+            let target = right.as_ref().unwrap_or(this);
+            // SAFETY: `left` and `target` are both children of `parent`, and
+            // `left.can_merge_right_locked(target, ..)` is true. `left` was kept only if
+            // `left.can_merge_right_locked(this, ..)` was true, so it lies strictly left of `this`,
+            // and the right candidate strictly right of `this`. If no right merge was attempted,
+            // `target` is `this` and nothing has changed since. Otherwise it holds by the
+            // safety-usable invariant of `try_merge_right_neighbor_locked`.
             unsafe {
-                Self::try_merge_right_neighbor_locked(
-                    &left,
-                    right.as_ref().unwrap_or(this),
-                    region_token,
-                    aspace_token,
-                )
+                Self::try_merge_right_neighbor_locked(&left, target, region_token, aspace_token)
             };
         }
     }

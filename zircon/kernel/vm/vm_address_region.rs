@@ -579,14 +579,14 @@ impl<'a> VmAddressRegionOrMapping<'a> {
         }
     }
 
-    /// Returns an owner of the mapping, made from a shared reference to it.
+    /// Returns the mapping, or `None` for a region.
     ///
     /// This checks the canary.
     #[inline]
-    pub(super) fn as_vm_mapping(self) -> Option<RefPtr<VmMapping>> {
+    pub(super) fn mapping_ref(self) -> Option<&'a VmMapping> {
         self.common_canary().assert();
         match self {
-            Self::Mapping(mapping) => Some(RefPtr::from_ref(mapping)),
+            Self::Mapping(mapping) => Some(mapping),
             Self::Region(_) => None,
         }
     }
@@ -2328,11 +2328,11 @@ impl VmAddressRegion {
                     return Err(status);
                 }
             } else {
-                let mapping = curr_region.as_vm_mapping();
+                let mapping = curr_region.mapping_ref();
                 // Already validated in the loop above that the only kind of region we can partially
                 // span is a mapping.
                 assert!(mapping.is_some());
-                let mapping = mapping.unwrap();
+                let mapping = RefPtr::from_ref(mapping.unwrap());
                 // Unmapping can fail if an allocation needed to happen. Nothing can be done to
                 // rollback here so the only option is to propagate the `Status::NO_MEMORY` up. If
                 // this is happening in response to a user request then they will most likely panic,
