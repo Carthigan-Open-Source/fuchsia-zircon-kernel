@@ -4,11 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! # Porting Note
-//!
-//! The C++ and Rust versions of `PageSlabAllocator` and its associated types are not layout
-//! identical.
-
 use crate::kernel::types::VAddr;
 use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr, VmPageSlabState};
 use crate::vm::page_state::VmPageState;
@@ -136,8 +131,6 @@ union Entry<const ALLOC_SIZE: usize> {
 ///
 /// This type is `Send` when its provider is, but not `Sync`; concurrent use requires external
 /// synchronization.
-///
-/// See the module-level documentation.
 #[pin_data(PinnedDrop)]
 pub struct PageSlabAllocator<const ALLOC_SIZE: usize, A> {
     #[pin]
@@ -181,8 +174,8 @@ impl<const ALLOC_SIZE: usize, A> PageSlabAllocator<ALLOC_SIZE, A> {
         })
     }
 
-    /// Allocates an area of uninitialized memory of AllocSize and returns a pointer to it, or
-    /// returns an error.
+    /// Allocates an area of uninitialized memory of `ALLOC_SIZE` bytes and returns a pointer to
+    /// it, or returns an error.
     pub fn allocate_bytes(self: Pin<&mut Self>) -> Result<NonNull<c_void>, SlabAllocationError>
     where
         A: SlabProvider,

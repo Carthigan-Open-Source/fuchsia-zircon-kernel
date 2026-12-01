@@ -8,7 +8,6 @@
 #ifndef ZIRCON_KERNEL_LIB_HEAP_INCLUDE_LIB_HEAP_H_
 #define ZIRCON_KERNEL_LIB_HEAP_INCLUDE_LIB_HEAP_H_
 
-#include <lib/heap_ffi.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -31,16 +30,6 @@ void* memalign(size_t alignment, size_t size) __MALLOC __ALLOC_SIZE(2);
 void* calloc(size_t count, size_t size) __MALLOC __ALLOC_SIZE(1, 2);
 void free(void* ptr);
 void sized_free(void* ptr, size_t s);
-
-// Tracks an allocation of the given |size| in the heap profiler. This can be used to make visible
-// allocations that, while not from the general kernel heap, are notionally heap-like or from
-// separate slab / other non-general heap allocators.
-// The return value is a cookie that, along with |size| can be passed to |profile_track_free| to
-// indicate deallocation.
-static inline uint32_t profile_track_alloc(size_t size) { return rust_profile_track_alloc(size); }
-static inline void profile_track_free(uint32_t handle, size_t size) {
-  rust_profile_track_free(handle, size);
-}
 
 #endif  // _KERNEL
 

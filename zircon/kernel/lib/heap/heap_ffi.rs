@@ -75,19 +75,3 @@ pub unsafe extern "C" fn sized_free(ptr: *mut c_void, s: usize) {
     // SAFETY: The caller upholds the preconditions of `sized_free`.
     unsafe { super::heap_wrapper::sized_free(ptr, s) }
 }
-
-// TODO(https://fxbug.dev/565806419): Remove once all C/C++ callers are ported to Rust.
-/// C FFI entry point for [`super::heap_wrapper::profile_track_alloc`].
-// SAFETY: The symbol name is unique and matches the C FFI declaration.
-#[unsafe(export_name = "rust_profile_track_alloc")]
-pub extern "C" fn rust_profile_track_alloc(size: usize) -> u32 {
-    super::heap_wrapper::profile_track_alloc(size)
-}
-
-// TODO(https://fxbug.dev/565806419): Remove once all C/C++ callers are ported to Rust.
-/// C FFI entry point for [`super::heap_wrapper::profile_track_free`].
-// SAFETY: The symbol name is unique and matches the C FFI declaration.
-#[unsafe(export_name = "rust_profile_track_free")]
-pub extern "C" fn rust_profile_track_free(handle: u32, size: usize) {
-    super::heap_wrapper::profile_track_free(handle, size)
-}
