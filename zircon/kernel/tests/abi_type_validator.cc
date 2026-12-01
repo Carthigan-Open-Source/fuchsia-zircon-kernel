@@ -555,6 +555,13 @@ VALIDATE_FIELD_OFFSET_SIZE(zbi_dcfg_arm_generic_timer_driver_t, irq_virt, 4, 4);
 VALIDATE_FIELD_OFFSET_SIZE(zbi_dcfg_arm_generic_timer_driver_t, irq_sphys, 8, 4);
 VALIDATE_FIELD_OFFSET_SIZE(zbi_dcfg_arm_generic_timer_driver_t, freq_override, 12, 4);
 
+VALIDATE_TYPE_SIZE_ALIGNMENT(zbi_dcfg_sst_timer_driver_t, 24, 8);
+VALIDATE_FIELD_OFFSET_SIZE(zbi_dcfg_sst_timer_driver_t, mmio_phys, 0, 8);
+VALIDATE_FIELD_OFFSET_SIZE(zbi_dcfg_sst_timer_driver_t, irq, 8, 4);
+VALIDATE_FIELD_OFFSET_SIZE(zbi_dcfg_sst_timer_driver_t, irq_flags, 12, 4);
+VALIDATE_FIELD_OFFSET_SIZE(zbi_dcfg_sst_timer_driver_t, frequency_hz, 16, 4);
+VALIDATE_FIELD_OFFSET_SIZE(zbi_dcfg_sst_timer_driver_t, channel, 20, 4);
+
 VALIDATE_TYPE_SIZE_ALIGNMENT(zbi_dcfg_amlogic_hdcp_driver_t, 24, 8);
 VALIDATE_FIELD_OFFSET_SIZE(zbi_dcfg_amlogic_hdcp_driver_t, preset_phys, 0, 8);
 VALIDATE_FIELD_OFFSET_SIZE(zbi_dcfg_amlogic_hdcp_driver_t, hiu_phys, 8, 8);
