@@ -80,6 +80,7 @@ pub fn ref_counted(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Derive macro to implement `Recyclable` for a struct using `kalloc::Box`.
 ///
 /// This assumes the object was allocated using `kalloc::Box` (e.g., via `UniquePtr::try_new`).
+/// Also implements `UninitRecyclable` and `BoxRecyclable`.
 #[proc_macro_derive(Recyclable)]
 pub fn derive_recyclable(item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as DeriveInput);
@@ -87,6 +88,9 @@ pub fn derive_recyclable(item: TokenStream) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
     let expanded = quote! {
+        // SAFETY: `allocate` allocates a `kalloc::Box<Self>` with `kalloc::DefaultAllocator` and
+        // `recycle` drops it via `kalloc::Box::from_non_null`. `kalloc::DefaultAllocator` is
+        // thread-safe, so `recycle` is sound to call from any thread when `Self: Send`.
         unsafe impl #impl_generics ::fbl::Recyclable for #name #ty_generics #where_clause {
             unsafe fn recycle(ptr: ::core::ptr::NonNull<Self>) {
                 // SAFETY: The caller of `recycle` must ensure that `ptr` was allocated
@@ -120,6 +124,12 @@ pub fn derive_recyclable(item: TokenStream) -> TokenStream {
                 unsafe { Ok(::core::ptr::NonNull::new_unchecked(raw)) }
             }
         }
+
+        // SAFETY: `recycle` above drops a `kalloc::Box<Self>` and does nothing else, and
+        // `allocate` and `allocate_uninit` above allocate one, so `recycle` only accepts objects
+        // allocated as a `kalloc::Box<Self>`. `Self` is sized, as `UninitRecyclable` requires, so
+        // the requirement on the `ref_count` of unsized types does not apply.
+        unsafe impl #impl_generics ::fbl::BoxRecyclable for #name #ty_generics #where_clause {}
     };
 
     TokenStream::from(expanded)

@@ -67,7 +67,7 @@ pub use opaque_ref_counted::{IsOpaqueRefCounted, OpaqueRefCounted, OpaqueRefCoun
 pub use packed_pointer::PackedPointer;
 pub use pin_init;
 pub use ptr_traits::{ManagedPtr, MutPtr, PtrTraits};
-pub use recyclable::{Recyclable, UninitRecyclable};
+pub use recyclable::{BoxRecyclable, Recyclable, UninitRecyclable};
 pub use ref_counted::{HasRefCount, HasRefCountUpgradeable, RefCounted};
 pub use ref_ptr::RefPtr;
 pub use ring_buffer::RingBuffer;
@@ -88,5 +88,7 @@ pub use wavl_tree::{
     WavlTreeObserver,
 };
 
+#[doc(hidden)]
+pub use kalloc::AllocError as __AllocError;
 #[doc(hidden)]
 pub use zr::static_assert as __static_assert;
