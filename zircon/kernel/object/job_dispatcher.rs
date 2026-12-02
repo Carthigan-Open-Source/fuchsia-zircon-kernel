@@ -1535,11 +1535,15 @@ impl JobDispatcher {
         self.state().canary.assert();
 
         ksync::lock!(let guard = self.state().lock_lock());
+        let has_valid_debug_exceptionate = guard
+            .debug_exceptionates()
+            .forward_iter()
+            .any(|exceptionate| exceptionate.has_valid_channel());
         zx_info_job_t {
             return_code: *guard.return_code(),
             exited: u8::from(*guard.state() == State::Dead || *guard.state() == State::Killing),
             kill_on_oom: u8::from(*guard.kill_on_oom()),
-            debugger_attached: u8::from(!guard.debug_exceptionates().is_empty()),
+            debugger_attached: u8::from(has_valid_debug_exceptionate),
             padding1: Default::default(),
         }
     }
@@ -2111,8 +2115,10 @@ mod job_dispatcher_tests {
         expect_eq!(attached_in_callback, 1);
         expect_eq!(visited, ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT as usize - 1);
 
-        // With every peer closed, the next walk prunes all entries and clears `debugger_attached`.
+        // With every peer closed, `debugger_attached` immediately reports `0` before any
+        // subsequent walk prunes `debug_exceptionates`, and the next walk visits nothing.
         drop(peers);
+        expect_eq!(job.get_info().debugger_attached, 0);
         count = 0;
         expect_ok!(job.for_each_debug_exceptionate(|_exceptionate| count += 1));
         expect_eq!(count, 0);
