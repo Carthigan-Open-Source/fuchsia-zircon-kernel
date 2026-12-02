@@ -258,10 +258,13 @@ TEST(VmoTestCase, ReadWriteInvalidUserBuffer) {
   zx::vmo vmo;
   ASSERT_OK(zx::vmo::create(vmo_size, 0, &vmo), "vmo create");
 
+  // Allocate a VMAR of `vmo_size` so that `[vmar_addr + mapped_size, vmar_addr + vmo_size)`
+  // remains reserved and unmapped, preventing ASLR from placing an unrelated mapping directly
+  // after the `mapped_size` mapping below.
   uintptr_t vmar_addr;
   zx::vmar vmar;
-  ASSERT_OK(root_vmar->allocate(ZX_VM_CAN_MAP_READ | ZX_VM_CAN_MAP_WRITE, 0, mapped_size, &vmar,
-                                &vmar_addr));
+  ASSERT_OK(root_vmar->allocate(ZX_VM_CAN_MAP_READ | ZX_VM_CAN_MAP_WRITE | ZX_VM_CAN_MAP_SPECIFIC,
+                                0, vmo_size, &vmar, &vmar_addr));
   const auto destroy_vmar = fit::defer([&]() { EXPECT_OK(vmar.destroy()); });
 
   void *const vmar_ptr = reinterpret_cast<void *>(vmar_addr);
@@ -274,8 +277,8 @@ TEST(VmoTestCase, ReadWriteInvalidUserBuffer) {
   zx::vmo buffer_vmo;
   ASSERT_OK(zx::vmo::create(vmo_size, 0, &buffer_vmo), "buffer vmo create");
   uintptr_t vmar_addr2;
-  ASSERT_OK(
-      vmar.map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, buffer_vmo, 0, mapped_size, &vmar_addr2));
+  ASSERT_OK(vmar.map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_SPECIFIC, 0, buffer_vmo, 0,
+                     mapped_size, &vmar_addr2));
   EXPECT_EQ(vmar_addr, vmar_addr2);
 
   // read and write with same arguments as above is now okay.
