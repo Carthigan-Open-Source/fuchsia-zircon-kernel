@@ -16,7 +16,8 @@
 namespace memalloc {
 
 struct PoolIteratorState {
-  Pool::iterator it;
+  Pool::iterator front;
+  Pool::iterator back;
 };
 
 extern "C" {
@@ -37,7 +38,11 @@ size_t cpp_pool_size(const Pool* pool);
 
 void cpp_pool_begin(const Pool* pool, PoolIteratorState* out);
 
-const Range* cpp_pool_iter_next(const Pool* pool, PoolIteratorState* state);
+const Range* cpp_pool_iter_next(PoolIteratorState* state);
+
+const Range* cpp_pool_iter_next_back(PoolIteratorState* state);
+
+void cpp_set_access_callback(Pool* pool, void (*cb)(uint64_t, uint64_t));
 
 bool cpp_pool_allocate(Pool* pool, Type type, uint64_t size, uint64_t alignment,
                        const uint64_t* min_addr, const uint64_t* max_addr, uint64_t* out_addr);

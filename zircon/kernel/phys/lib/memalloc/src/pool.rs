@@ -8,7 +8,7 @@
 //! allocates available regions of RAM among them.
 
 use core::fmt::{self, Write};
-use core::marker;
+use core::marker::{PhantomData, PhantomPinned};
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use pin_init::{PinInit, pin_data, pin_init_from_closure, pinned_drop};
@@ -39,10 +39,9 @@ unsafe extern "C" {
         pool: *const bindings::memalloc_Pool,
         out: *mut bindings::memalloc_PoolIteratorState,
     );
-    fn cpp_pool_iter_next(
-        pool: *const bindings::memalloc_Pool,
-        state: *mut bindings::memalloc_PoolIteratorState,
-    ) -> *const Range;
+    fn cpp_pool_iter_next(state: *mut bindings::memalloc_PoolIteratorState) -> *const Range;
+    fn cpp_pool_iter_next_back(state: *mut bindings::memalloc_PoolIteratorState) -> *const Range;
+    fn cpp_set_access_callback(pool: *mut bindings::memalloc_Pool, cb: extern "C" fn(u64, u64));
     fn cpp_pool_allocate(
         pool: *mut bindings::memalloc_Pool,
         ty: Type,
@@ -96,7 +95,7 @@ unsafe extern "C" {
 pub struct Pool {
     inner: bindings::memalloc_Pool,
     #[pin]
-    _pin: marker::PhantomPinned,
+    _pin: PhantomPinned,
 }
 
 impl Pool {
@@ -192,6 +191,14 @@ impl Pool {
     /// Borrow the pool as an iterator to enable searching through the pool's ranges.
     pub fn iter(self: Pin<&Self>) -> PoolIterator<'_> {
         PoolIterator::new(self)
+    }
+
+    /// Sets an allocation callback to make address ranges used by the pool accessible, including
+    /// both internal bookkeeping and allocated ranges.
+    ///
+    /// This may be called before [`Pool::init`].
+    pub fn set_access_callback(self: Pin<&mut Self>, cb: extern "C" fn(u64, u64)) {
+        unsafe { cpp_set_access_callback(&mut self.get_unchecked_mut().inner, cb) };
     }
 
     /// Attempt to allocate physical memory.
@@ -434,8 +441,10 @@ pub struct PoolError;
 /// are no overlapping ranges, they are lexicographically sorted, and they are maximally
 /// contiguous.
 pub struct PoolIterator<'a> {
-    pool: Pin<&'a Pool>,
     state: bindings::memalloc_PoolIteratorState,
+    // Ties the iterator to a shared borrow of the Pool so it cannot outlive the Pool or be
+    // invalidated by mutations to the Pool while iterating.
+    _pool: PhantomData<Pin<&'a Pool>>,
 }
 
 impl<'a> PoolIterator<'a> {
@@ -445,7 +454,7 @@ impl<'a> PoolIterator<'a> {
             cpp_pool_begin(&pool.inner, state.as_mut_ptr());
             state.assume_init()
         };
-        Self { pool, state }
+        Self { state, _pool: PhantomData }
     }
 }
 
@@ -453,7 +462,19 @@ impl Iterator for PoolIterator<'_> {
     type Item = Range;
 
     fn next(&mut self) -> Option<Range> {
-        let ptr = unsafe { cpp_pool_iter_next(&self.pool.inner, &mut self.state) };
+        let ptr = unsafe { cpp_pool_iter_next(&mut self.state) };
+        if ptr.is_null() {
+            None
+        } else {
+            // Safety: The Rust Range type is ABI compatible with the C++ Range type.
+            Some(unsafe { *ptr })
+        }
+    }
+}
+
+impl DoubleEndedIterator for PoolIterator<'_> {
+    fn next_back(&mut self) -> Option<Range> {
+        let ptr = unsafe { cpp_pool_iter_next_back(&mut self.state) };
         if ptr.is_null() {
             None
         } else {
@@ -517,7 +538,66 @@ mod tests {
         assert!(pool.as_ref().is_empty());
         assert_eq!(pool.as_ref().len(), 0);
         assert_eq!(pool.as_ref().iter().next(), None);
+        assert_eq!(pool.as_ref().iter().next_back(), None);
         assert_pool_print_out(pool.as_ref(), PRINT_OUT_PREFIX, EXPECTED_EMPTY_PRINT_OUT);
+    }
+
+    // Reverse and double-ended iteration over tracked ranges.
+    #[test]
+    fn double_ended_iteration() {
+        //         |-------|-------|-------|
+        // Input:  [      FR       |  FR   ]
+        //             [   P   ]
+        //
+        // Output: [FR |   P   |FR |  PB   ]
+        stack_pin_init!(let pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0, 0x2000, zbi::MemType::RAM),
+            new_zbi_range(0x800, 0x1000, zbi::MemType::PERIPHERAL),
+            new_zbi_range(0x2000, 0x1000, zbi::MemType::RAM),
+        ];
+        assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        let r0 = Range::new(0, 0x800, Type::FreeRam);
+        let r1 = Range::new(0x800, 0x1000, Type::Peripheral);
+        let r2 = Range::new(0x1800, 0x800, Type::FreeRam);
+        let r3 = Range::new(0x2000, 0x1000, Type::PoolBookkeeping);
+
+        // Full reverse iteration.
+        let mut rev = pool.as_ref().iter().rev();
+        assert_eq!(rev.next(), Some(r3));
+        assert_eq!(rev.next(), Some(r2));
+        assert_eq!(rev.next(), Some(r1));
+        assert_eq!(rev.next(), Some(r0));
+        assert_eq!(rev.next(), None);
+
+        // Interleaved next() and next_back() meet in the middle (even length).
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(r0));
+        assert_eq!(iter.next_back(), Some(r3));
+        assert_eq!(iter.next(), Some(r1));
+        assert_eq!(iter.next_back(), Some(r2));
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.next_back(), None);
+
+        // Odd-length pool (3 ranges): front and back meet at the middle element.
+        //
+        //         |-----|-----|-----|
+        // Input:  [  P  |    FR     ]
+        // Output: [  P  | PB  | FR  ]
+        stack_pin_init!(let odd_pool = uninit_test_pool());
+        let zbi_ranges = &mut [
+            new_zbi_range(0, 0x1000, zbi::MemType::PERIPHERAL),
+            new_zbi_range(0x1000, 0x2000, zbi::MemType::RAM),
+        ];
+        assert!(odd_pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
+
+        let mut iter = odd_pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::Peripheral)));
+        assert_eq!(iter.next_back(), Some(Range::new(0x2000, 0x1000, Type::FreeRam)));
+        assert_eq!(iter.next_back(), Some(Range::new(0x1000, 0x1000, Type::PoolBookkeeping)));
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.next_back(), None);
     }
 
     // Initializing a pool with an empty memory map results in an error, and an empty pool.

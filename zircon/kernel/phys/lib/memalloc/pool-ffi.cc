@@ -39,11 +39,19 @@ bool cpp_pool_empty(const Pool* pool) { return pool->empty(); }
 size_t cpp_pool_size(const Pool* pool) { return pool->size(); }
 
 void cpp_pool_begin(const Pool* pool, PoolIteratorState* out) {
-  new (out) PoolIteratorState{pool->begin()};
+  new (out) PoolIteratorState{.front = pool->begin(), .back = pool->end()};
 }
 
-const Range* cpp_pool_iter_next(const Pool* pool, PoolIteratorState* state) {
-  return state->it == pool->end() ? nullptr : &*state->it++;
+const Range* cpp_pool_iter_next(PoolIteratorState* state) {
+  return state->front == state->back ? nullptr : &*state->front++;
+}
+
+const Range* cpp_pool_iter_next_back(PoolIteratorState* state) {
+  return state->front == state->back ? nullptr : &*--state->back;
+}
+
+void cpp_set_access_callback(Pool* pool, void (*cb)(uint64_t, uint64_t)) {
+  pool->set_access_callback(cb);
 }
 
 bool cpp_pool_allocate(Pool* pool, Type type, uint64_t size, uint64_t alignment,
