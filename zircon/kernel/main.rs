@@ -62,7 +62,7 @@ pub mod kernel;
 #[path = "lib/backtrace/src/mod.rs"]
 pub mod backtrace;
 
-#[path = "lib/btree/btree.rs"]
+#[path = "lib/btree/src/mod.rs"]
 pub mod btree;
 
 #[path = "lib/cbuf/src/mod.rs"]
