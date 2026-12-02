@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <lib/arch/arm64/system.h>
+#include <lib/core-test-utils.h>
 #include <lib/elfldltl/machine.h>
 #include <lib/zircon-internal/default_stack_size.h>
 #include <lib/zx/exception.h>
@@ -133,6 +134,11 @@ TEST(ExceptionsTest, DataAbort) {
 }
 
 TEST(ExceptionsTest, SPMisalignment) {
+  if (core_test_utils::IsArm64QemuTcg()) {
+    ZXTEST_SKIP(
+        "QEMU TCG omits AArch64 SP alignment checks; skipping per https://fxbug.dev/42177074");
+  }
+
   // For stack pointer misalignment, one might expect for the exception report
   // FAR to include this address. However on aarch64, the FAR is not explicitly
   // set for SP misalignment. Users can instead decode the ESR value to see if

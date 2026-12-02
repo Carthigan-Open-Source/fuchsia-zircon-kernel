@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <lib/arch/arm64/system.h>
+#include <lib/core-test-utils.h>
 #include <lib/elfldltl/machine.h>
 #include <lib/fit/defer.h>
 #include <lib/zircon-internal/default_stack_size.h>
@@ -277,6 +278,12 @@ void SetupWatchpoint(zx::thread& crash_thread) {
 }
 
 TEST(TopByteIgnoreTests, TaggedFARWatchpoint) {
+  if (core_test_utils::IsArm64QemuTcg()) {
+    ZXTEST_SKIP(
+        "QEMU TCG does not match hardware watchpoints on TBI-tagged addresses; skipping per "
+        "https://fxbug.dev/42172023");
+  }
+
   uint64_t watched_addr = reinterpret_cast<uint64_t>(&gVariableToChange);
 
   uintptr_t tagged_ptr = AddTagIfNeeded(watched_addr);

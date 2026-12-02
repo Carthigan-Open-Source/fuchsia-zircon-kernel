@@ -31,6 +31,7 @@ namespace {
 
 #ifdef __aarch64__
 constexpr std::string_view kCaviumMidr = "Cavium CN99XX";
+constexpr std::string_view kQemuTcgMidr = "QEMU TCG";
 #else
 constexpr std::string_view kCaviumMidr{};
 #endif
@@ -56,6 +57,13 @@ std::optional<std::string> ReadMidrTxt() {
   return midr;
 }
 
+// Caches the contents of `midr.txt` so it is read and logged at most once.
+// The cache is intentionally leaked to avoid an exit-time destructor.
+[[maybe_unused]] const std::optional<std::string>& CachedMidrTxt() {
+  static const auto* const midr = new std::optional<std::string>(ReadMidrTxt());
+  return *midr;
+}
+
 // Returns std::nullopt if we were unable to determine for certain whether we
 // are on a Cavium (i.e., if no midr.txt was present on arm64).
 [[maybe_unused]] std::optional<bool> CheckIsCavium() {
@@ -64,7 +72,7 @@ std::optional<std::string> ReadMidrTxt() {
   }
 
   // No midr.txt, so cannot determine Cavium-ness at this stage.
-  std::optional<std::string> midr = ReadMidrTxt();
+  const std::optional<std::string>& midr = CachedMidrTxt();
   if (!midr) {
     return std::nullopt;
   }
@@ -125,6 +133,15 @@ std::optional<std::string_view> SkipSuspendOnIris() {
            "https://fxbug.dev/585556915 and https://fxbug.dev/585679939";
   }
   return std::nullopt;
+}
+
+bool IsArm64QemuTcg() {
+#ifdef __aarch64__
+  const std::optional<std::string>& midr = CachedMidrTxt();
+  return midr.has_value() && midr->starts_with(kQemuTcgMidr);
+#else
+  return false;
+#endif
 }
 
 #ifdef __x86_64__

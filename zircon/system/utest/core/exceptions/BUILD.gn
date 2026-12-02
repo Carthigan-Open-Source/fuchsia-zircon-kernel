@@ -14,5 +14,6 @@ source_set("exceptions") {
     "//zircon/system/ulib/zircon-internal",
     "//zircon/system/ulib/zx",
     "//zircon/system/ulib/zxtest",
+    "//zircon/system/utest/core/core-test-utils",
   ]
 }

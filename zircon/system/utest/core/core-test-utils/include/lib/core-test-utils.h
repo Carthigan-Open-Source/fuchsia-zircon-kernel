@@ -22,6 +22,12 @@ std::optional<std::string_view> SkipBug363254896();
 // (https://fxbug.dev/585679939), or std::nullopt otherwise.
 std::optional<std::string_view> SkipSuspendOnIris();
 
+// Returns true when running on arm64 QEMU TCG (as reported by the kernel's
+// `midr.txt` VMO). Returns false on other architectures, on real hardware or
+// KVM, or when `midr.txt` is unavailable (e.g., component tests without
+// /boot/kernel, or release builds).
+bool IsArm64QemuTcg();
+
 // Retrieves the lowest non-canonical address on x86-64.
 // This function asserts that the VMAR info query succeeds.
 void X86LowestNonCanonicalAddr(uintptr_t& out);
