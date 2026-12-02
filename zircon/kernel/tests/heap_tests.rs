@@ -25,8 +25,7 @@ mod heap_tests {
             zr::static_assert!(HEAP_MAX_ALLOC_SIZE <= isize::MAX as usize);
             let size = (BootOptions::get().heap_alloc_fill_threshold - 1) as usize;
             // Verify the allocator's active fill threshold covers `size` before allocating and
-            // reading the buffer as initialized bytes (e.g., if `k setopt` mutated `BootOptions`
-            // after `vm_init` without updating `FILL_ON_ALLOC_THRESHOLD`).
+            // reading the buffer as initialized bytes.
             assert_lt!(size, heap::cmpct_fill_on_alloc_threshold());
             // Allocate via the Rust-mangled internal `crate::vm::heap::malloc` rather than
             // `kalloc` / `extern "C" fn malloc`: LLVM annotates C `malloc` with
