@@ -31,7 +31,6 @@
 #include <phys/memory/init.h>
 #include <phys/memory/new.h>
 #include <phys/output/stdout.h>
-#include <phys/output/uart.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/self.h>
 
@@ -187,11 +186,11 @@ void InitMemory(const void* dtb, ktl::optional<EarlyBootZbi> zbi, AddressSpace* 
   //
   // TODO(https://fxbug.dev/397523685): Match operation returns a config and matcher stores a config
   // instead of a driver object.
-  boot_options.serial = chosen.uart_config().value_or(GetUartDriver().config());
+  boot_options.serial = chosen.uart_config().value_or(gPhysStdout.uart().config());
   EarlyBootZbiBytes early_zbi_bytes{chosen.ramdisk()};
   SetBootOptionsWithoutEntropy(boot_options, EarlyBootZbi{&early_zbi_bytes},
                                chosen.cmdline().value_or(""));
-  gPhysStdout.set_console(FILE{&SetUartDriver(boot_options.serial)});
+  gPhysStdout.set_uart(boot_options.serial);
 
   InitMemoryFromRanges(ranges, special_ranges, aspace);
 

@@ -145,13 +145,11 @@ your particular configuration, e.g.
 #include <stdio.h>
 #include <stdlib.h>
 #include <phys/output/stdout.h>
-#include <phys/output/uart.h>
 #include <phys/runtime/main.h>
 
 void PhysMain(void* ptr, arch::EarlyTicks ticks) {
   constexpr dcfg_simple_t kXyzConfig = {.mmio_phys=0x1234000};
-  UartDriver& uart = SetUartDriver(uart::Config<MyDriver>{kXyzConfig});
-  gPhysStdout.set_console(FILE{&uart});
+  gPhysStdout.set_uart(uart::Config<MyDriver>{kXyzConfig});
 
   printf("hello world!\n");
 

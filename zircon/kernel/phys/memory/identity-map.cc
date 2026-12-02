@@ -15,7 +15,7 @@
 #include <ktl/optional.h>
 #include <phys/address-space/address-space.h>
 #include <phys/allocation/allocation.h>
-#include <phys/output/uart.h>
+#include <phys/output/stdout.h>
 
 #include <ktl/enforce.h>
 
@@ -64,7 +64,7 @@ void IdentityMapRam(AddressSpace& aspace) {
 }
 
 void IdentityMapUart(AddressSpace& aspace) {
-  if (const ktl::optional uart_range = GetUartDriver().maybe_mmio_range()) {
+  if (const ktl::optional uart_range = gPhysStdout.uart().maybe_mmio_range()) {
     const auto [start, size] = uart_range->AlignedTo(AddressSpace::PageSize());
     auto result = aspace.IdentityMap(start, size, AddressSpace::MmioMapSettings());
     ZX_ASSERT_MSG(result.is_ok(), "Failed to map in UART range: [%#" PRIx64 ", %#" PRIx64 ")",

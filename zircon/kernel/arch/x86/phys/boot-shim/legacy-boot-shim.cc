@@ -71,8 +71,7 @@ void CppPhysMain(void* ptr, arch::EarlyTicks boot_ticks) {
   const ktl::span ramdisk = ktl::as_bytes(gLegacyBoot.ramdisk);
   gLegacyBoot.uart_config = UartFromZbi(LegacyBootShim::InputZbi(ramdisk), gLegacyBoot.uart_config);
   UartFromCmdLine(gLegacyBoot.cmdline, gLegacyBoot.uart_config);
-  UartDriver& uart = SetUartDriver(gLegacyBoot.uart_config);
-  gPhysStdout.set_console(FILE{&uart});
+  UartDriver& uart = gPhysStdout.set_uart(gLegacyBoot.uart_config);
 
   LegacyBootShim shim(symbolize.name(), gLegacyBoot);
   shim.set_build_id(*Self().build_id());

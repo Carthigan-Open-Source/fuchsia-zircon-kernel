@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <lib/uart/all.h>
 #include <stdio.h>
 
 #include <ktl/string_view.h>
@@ -26,9 +27,15 @@ constinit FILE gStdout{&gPhysStdout};
 
 FILE* NullFile() { return &gNullFile; }
 
+UartDriver& PhysStdout::set_uart(const uart::all::Config<>& uart_config) {
+  uart_ = uart::all::MakeDriver(uart_config);
+  uart_.Visit([](auto& driver) { driver.Init(); });
+  return uart_;
+}
+
 int PhysStdout::Write(ktl::string_view str) {
-  if (verbose_ && console_) {
-    console_.Write(str);
+  if (verbose_ && uart_) {
+    uart_.Write(str);
   }
   if (log_) {
     log_.Write(str);

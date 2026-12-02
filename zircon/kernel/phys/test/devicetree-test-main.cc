@@ -26,7 +26,6 @@
 #include <phys/boot-options.h>
 #include <phys/linuxboot-runtime/devicetree.h>
 #include <phys/output/stdout.h>
-#include <phys/output/uart.h>
 #include <phys/runtime/main.h>
 
 #include "test-main.h"
@@ -52,8 +51,7 @@ void CppPhysMain(void* flat_devicetree_blob, arch::EarlyTicks ticks) {
   EarlyBootZbiBytes early_zbi_bytes{chosen.ramdisk()};
   EarlyBootZbi early_zbi{&early_zbi_bytes};
   SetBootOptions(boot_options, early_zbi, chosen.cmdline().value_or(""));
-  UartDriver& uart = SetUartDriver(boot_options.serial);
-  gPhysStdout.set_console(FILE{&uart});
+  gPhysStdout.set_uart(boot_options.serial);
   ArchSetUpZbi(early_zbi);
 
   // Early boot may have filled the screen with logs. Add a newline to

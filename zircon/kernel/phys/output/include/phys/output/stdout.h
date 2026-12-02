@@ -7,22 +7,25 @@
 #ifndef ZIRCON_KERNEL_PHYS_OUTPUT_INCLUDE_PHYS_OUTPUT_STDOUT_H_
 #define ZIRCON_KERNEL_PHYS_OUTPUT_INCLUDE_PHYS_OUTPUT_STDOUT_H_
 
+#include <lib/uart/all.h>
 #include <stdio.h>
 
 #include <ktl/string_view.h>
+#include <phys/output/uart.h>
 
 // Returns a FILE that discards everything written to it.
 FILE* NullFile();
 
-// The object behind stdout. Output is written to the console (which is the
-// UART in practice), unless verbosity is disabled, and then to the log, if
-// any. Both sinks are represented as plain FILEs; what they are is up to the
-// phys program. Verbosity only mutes the console; the log, if set, always sees
-// everything.
+// The object behind stdout. Output is written to the UART console unless
+// verbosity is disabled, and then to the log, if any. Verbosity only mutes
+// the UART console; the log, if set, always sees everything.
 class PhysStdout {
  public:
-  // Sets the console sink, which is null by default.
-  void set_console(FILE console) { console_ = console; }
+  UartDriver& uart() { return uart_; }
+  const UartDriver& uart() const { return uart_; }
+
+  // Reconfigures and initializes the UART driver, returning uart().
+  UartDriver& set_uart(const uart::all::Config<>& uart_config);
 
   // Mutes (false) or unmutes (true) the console. The log is unaffected.
   void set_verbosity(bool verbose) { verbose_ = verbose; }
@@ -37,7 +40,7 @@ class PhysStdout {
   int Write(ktl::string_view str);
 
  private:
-  FILE console_;
+  UartDriver uart_;
   FILE log_;
   bool verbose_ = true;
 };

@@ -106,7 +106,7 @@ library_headers("headers") {
       "//zircon/kernel/phys/memory:headers",
 
       # <phys/linuxboot-runtime/devicetree.h> has #include
-      # <phys/output/uart.h> and calls GetUartDriver().
+      # <phys/output/stdout.h> and references gPhysStdout.
       "//zircon/kernel/phys/output",
 
       # <phys/linuxboot-runtime/devicetree.h> has #include

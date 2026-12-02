@@ -20,9 +20,8 @@ struct BootOptions;
 //
 // This function does not explicitly modify global state. It is the
 // responsibility of the caller to pass BootOptions::GetMut() if the global
-// instance is to be set and to install
-// `SetUartDriver(boot_options.serial)` as the console (see
-// <phys/output/stdout.h>).
+// instance is to be set andto configure
+// `gPhysStdout.set_uart(boot_options.serial)` (see <phys/output/stdout.h>).
 //
 // |legacy_cmdline| override cmdline items contained in the ZBI.
 //

@@ -31,7 +31,7 @@
 #include <phys/boot-zbi/boot-zbi.h>
 #include <phys/memory/init.h>
 #include <phys/memory/new.h>
-#include <phys/output/uart.h>
+#include <phys/output/stdout.h>
 #include <phys/runtime/info.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/symbolize.h>
@@ -231,7 +231,7 @@ class BootShimHelper {
           }
         },
         [this](boot_shim::RebootReasonItem& item) { item.Init(shim_); },
-        [](boot_shim::UartItem<>& item) { item.Init(GetUartDriver().config()); });
+        [](boot_shim::UartItem<>& item) { item.Init(gPhysStdout.uart().config()); });
 
     return shim_.Init();
   }

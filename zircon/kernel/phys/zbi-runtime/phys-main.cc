@@ -11,7 +11,6 @@
 #include <ktl/utility.h>
 #include <phys/boot-options.h>
 #include <phys/output/stdout.h>
-#include <phys/output/uart.h>
 #include <phys/runtime/early-boot.h>
 #include <phys/runtime/main.h>
 #include <phys/zbi-runtime/main.h>
@@ -29,7 +28,7 @@ void CppPhysMain(void* zbi_ptr, arch::EarlyTicks ticks) {
   //
   // TODO(https://fxbug.dev/42084617): To be removed when driver state handed over switches do
   // `uart::all::Config` as we work to remove `uart()` accessor.
-  boot_options.serial = uart::all::GetConfig(ktl::move(GetUartDriver()).TakeUart());
+  boot_options.serial = uart::all::GetConfig(ktl::move(gPhysStdout.uart()).TakeUart());
 
   // Construct a view into our ZBI suitable for early data access while the
   // data cache is possibly off and dirty.
@@ -44,8 +43,7 @@ void CppPhysMain(void* zbi_ptr, arch::EarlyTicks ticks) {
   // Note we don't do this after parsing ZBI items and before parsing command
   // line options, because if kernel.serial overrode what the ZBI items said,
   // we shouldn't be sending output to the wrong UART in between.
-  UartDriver& uart = SetUartDriver(boot_options.serial);
-  gPhysStdout.set_console(FILE{&uart});
+  gPhysStdout.set_uart(boot_options.serial);
   gPhysStdout.set_verbosity(boot_options.phys_verbose);
 
   // Perform any architecture-specific set-up dependent on ZBI state.

@@ -10,7 +10,6 @@
 
 #include <ktl/utility.h>
 #include <phys/output/stdout.h>
-#include <phys/output/uart.h>
 #include <phys/runtime/main.h>
 
 #include "test-main.h"
@@ -20,8 +19,7 @@
 void CppPhysMain(void* bootloader_data, arch::EarlyTicks ticks) {
   ArchSetUpCpu();
 
-  UartDriver& uart = SetUartDriver(uart::qemu::kConfig);
-  gPhysStdout.set_console(FILE{&uart});
+  gPhysStdout.set_uart(uart::qemu::kConfig);
 
   BootOptions::GetMut().serial = uart::qemu::kConfig;
 

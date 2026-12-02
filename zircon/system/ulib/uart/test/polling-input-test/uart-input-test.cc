@@ -8,6 +8,7 @@
 
 #include <ktl/array.h>
 #include <ktl/string_view.h>
+#include <phys/output/stdout.h>
 #include <phys/output/uart.h>
 #include <phys/runtime/main.h>
 
@@ -60,5 +61,5 @@ bool UartInputTest(UartDriver& uart) {
 int TestMain(void* bootloader_data, ktl::optional<EarlyBootZbi> zbi, arch::EarlyTicks ticks) {
   printf("uart-input-test: %*s\n", static_cast<int>(kSerialReady.length()), kSerialReady.data());
   // Run the test.
-  return UartInputTest(GetUartDriver()) ? 0 : 1;
+  return UartInputTest(gPhysStdout.uart()) ? 0 : 1;
 }

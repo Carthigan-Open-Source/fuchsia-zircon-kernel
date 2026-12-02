@@ -25,7 +25,6 @@
 #include <phys/linuxboot-runtime/x86/legacy-boot.h>
 #include <phys/memory/init.h>
 #include <phys/output/stdout.h>
-#include <phys/output/uart.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/self.h>
 #include <pretty/sizes.h>
@@ -83,7 +82,7 @@ void InitAcpi(LegacyBoot& boot_info) {
   if (auto debug_port = acpi_lite::GetDebugPort(*acpi_parser); debug_port.is_ok()) {
     if (ktl::optional config = uart::all::Config<>::Match(*debug_port)) {
       boot_info.uart_config = *config;
-      gPhysStdout.set_console(FILE{&SetUartDriver(boot_info.uart_config)});
+      gPhysStdout.set_uart(boot_info.uart_config);
     }
   }
 }

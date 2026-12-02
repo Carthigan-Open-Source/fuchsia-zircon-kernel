@@ -16,7 +16,8 @@ library_headers("headers") {
     # <phys/output/log.h> has #include <phys/allocation/allocation.h>.
     "//zircon/kernel/phys/allocation:headers",
 
-    # <phys/output/uart.h> has #include <lib/uart/all.h>.
+    # <phys/output/stdout.h> and <phys/output/uart.h> have #include
+    # <lib/uart/all.h>.
     "//zircon/system/ulib/uart:headers",
   ]
 
@@ -36,7 +37,6 @@ static_library("output") {
   sources = [
     "log.cc",
     "stdout.cc",
-    "uart.cc",
   ]
   deps = [
     "//zircon/kernel/lib/ktl",
