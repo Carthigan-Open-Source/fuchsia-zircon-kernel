@@ -373,16 +373,11 @@ zx_status_t VmObjectPaged::CreateContiguous(uint32_t pmm_alloc_flags, uint64_t s
     return ZX_ERR_OUT_OF_RANGE;
   }
 
-  fbl::AllocChecker ac;
   // For contiguous VMOs, we need a PhysicalPageProvider to reclaim specific loaned physical pages
   // on commit.
-  auto page_provider = fbl::AdoptRef(new (&ac) PhysicalPageProvider(size));
-  if (!ac.check()) {
-    return ZX_ERR_NO_MEMORY;
-  }
-  PhysicalPageProvider* physical_page_provider_ptr = page_provider.get();
+  PhysicalPageProvider* physical_page_provider_ptr = nullptr;
   zx::result<fbl::RefPtr<PageSource>> page_source_result =
-      PageSource::Create(ktl::move(page_provider));
+      PhysicalPageProvider::CreatePageSource(size, &physical_page_provider_ptr);
   if (page_source_result.is_error()) {
     return ZX_ERR_NO_MEMORY;
   }

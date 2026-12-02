@@ -7,14 +7,25 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_PHYSICAL_PAGE_PROVIDER_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_PHYSICAL_PAGE_PROVIDER_H_
 
+#include <lib/zx/result.h>
 #include <sys/types.h>
 #include <zircon/types.h>
 
+#include <fbl/macros.h>
 #include <fbl/ref_ptr.h>
 #include <vm/page_source.h>
-#include <vm/vm_constants.h>
 
+class PhysicalPageProvider;
 class VmCowPages;
+
+extern "C" {
+// Rust PhysicalPageProvider methods exposed to C++. See physical_page_provider.rs.
+zx_status_t rust_physical_page_provider_create_page_source(uint64_t size,
+                                                           PhysicalPageProvider** out_provider,
+                                                           PageSource** out_source);
+void rust_physical_page_provider_init_ptrs(PhysicalPageProvider* provider, VmCowPages* cow_pages,
+                                           PageSource* page_source, paddr_t phys_base);
+}
 
 // Page provider implementation that provides requested loaned physical pages.
 //
@@ -28,35 +39,36 @@ class VmCowPages;
 // immediately obtained.  Quite often at least one page will be presently owned by a different
 // VMO, so we may as well always do one big async batch that deals with all the presently
 // non-FREE pages.
-class PhysicalPageProvider : public PageProvider {
+//
+// PhysicalPageProvider is implemented in Rust (see physical_page_provider.rs). This class is a
+// shell that forwards to the Rust implementation.
+class PhysicalPageProvider {
  public:
-  explicit PhysicalPageProvider(uint64_t size);
-  ~PhysicalPageProvider() override;
+  PhysicalPageProvider() = delete;
+  ~PhysicalPageProvider() = delete;
+  DISALLOW_COPY_ASSIGN_AND_MOVE(PhysicalPageProvider);
 
-  // Called shortly after construction, before any use.
-  void Init(VmCowPages* cow_pages, PageSource* page_source, paddr_t phys_base);
+  // Creates a PhysicalPageProvider for a contiguous VMO of |size| bytes, and the PageSource that
+  // forwards page requests to it. The PageSource owns the provider, so the provider returned in
+  // |out_provider| is valid for as long as the PageSource is.
+  static zx::result<fbl::RefPtr<PageSource>> CreatePageSource(uint64_t size,
+                                                              PhysicalPageProvider** out_provider) {
+    PageSource* page_source = nullptr;
+    zx_status_t status =
+        rust_physical_page_provider_create_page_source(size, out_provider, &page_source);
+    if (status != ZX_OK) {
+      return zx::error(status);
+    }
+    return zx::ok(fbl::ImportFromRawPtr(page_source));
+  }
 
- private:
-  // PageProvider methods.
-  PageSourceProperties properties() const final;
-  void SendAsyncRequest(PageRequest* request) final;
-  void ClearAsyncRequest(PageRequest* request) final;
-  void SwapAsyncRequest(PageRequest* old, PageRequest* new_req) final;
-  void FreePages(VmPageDoublyLinkedList* pages) final;
-  bool DebugIsPageOk(vm_page_t* page, uint64_t offset) final;
-  // This also calls pmm_delete_lender()
-  void OnClose() final;
-  void OnDetach() final;
-  // Before actually waiting on the event, uses the calling thread (which isn't holding any locks)
-  // to process all the requests in pending_requests_.
-  zx_status_t WaitOnEvent(Event* event, bool suspendable) final;
-
-  void Dump(uint depth, uint32_t max_items) final;
-
-  alignas(kPhysicalPageProviderStateAlign) uint8_t state_[kPhysicalPageProviderStateSize];
-
-  void* state_ptr() { return state_; }
-  const void* state_ptr() const { return state_; }
+  // Called shortly after construction, before any use. |cow_pages| must stay alive until
+  // |page_source| has been detached (PageSource::Detach() or Close()), which must be done with
+  // the |cow_pages| lock held. |page_source| must be non-null and stay alive at least as long as
+  // |cow_pages|.
+  void Init(VmCowPages* cow_pages, PageSource* page_source, paddr_t phys_base) {
+    rust_physical_page_provider_init_ptrs(this, cow_pages, page_source, phys_base);
+  }
 };
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_PHYSICAL_PAGE_PROVIDER_H_

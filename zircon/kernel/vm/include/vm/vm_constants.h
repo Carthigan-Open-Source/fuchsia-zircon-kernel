@@ -51,14 +51,6 @@ constexpr size_t kVmMappingProtectionRangesAlign = 8;
 constexpr size_t kVmMappingProtectionRangesCursorSize = 16;
 constexpr size_t kVmMappingProtectionRangesCursorAlign = 8;
 
-// Size and alignment for PhysicalPageProvider.
-#if WITH_LOCK_DEP
-constexpr size_t kPhysicalPageProviderStateSize = 152;
-#else
-constexpr size_t kPhysicalPageProviderStateSize = 128;
-#endif
-constexpr size_t kPhysicalPageProviderStateAlign = 8;
-
 // Size and alignment for MultiPageRequest, which is a Rust struct that C++ callers allocate
 // (typically on the stack) through an OpaqueStorage-backed shell.
 constexpr size_t kMultiPageRequestSize = 248;

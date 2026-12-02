@@ -16,8 +16,6 @@ source_set("vm") {
     "anonymous_page_request.cc",
     "arch_vm_aspace_ffi.cc",
     "compression.cc",
-    "page_source_ffi.cc",
-    "physical_page_provider.cc",
     "pmm_node.cc",
     "scanner.cc",
     "vm_address_region_ffi.cc",
@@ -99,7 +97,6 @@ kernel_bindgen_crate("vm-constants-rs") {
   var_allowlist = [
     "kRefCountedAdoptionValidator",
     "kVmCowPagesState.*",
-    "kPhysicalPageProviderState.*",
     "kMultiPageRequest.*",
     "kVmPageList.*",
     "kPmmNodeIndexZeroBits",
@@ -524,70 +521,31 @@ kernel_bindgen_crate("anonymous-page-request-bindings") {
 
 kernel_bindgen_crate("page-source-bindings") {
   visibility = [ ":*" ]
-  headers = [ "include/vm/page_source_ffi.h" ]
+  headers = [ "include/vm/page_source.h" ]
   non_rust_deps = [ ":vm" ]
   output_name = "page_source_bindings.rs"
   cpp = true
 
   edition = "2024"
   notice_year = 2026
-  function_allowlist = [
-    "cpp_page_provider_get_ref_counted",
-    "cpp_page_provider_free",
-    "cpp_page_provider_properties",
-    "cpp_page_provider_send_async_request",
-    "cpp_page_provider_clear_async_request",
-    "cpp_page_provider_swap_async_request",
-    "cpp_page_provider_free_pages",
-    "cpp_page_provider_debug_is_page_ok",
-    "cpp_page_provider_on_detach",
-    "cpp_page_provider_on_close",
-    "cpp_page_provider_wait_on_event",
-    "cpp_page_provider_dump",
-    "cpp_page_provider_get_koid",
-    "cpp_page_provider_get_debug_name",
-  ]
   type_allowlist = [
     "MultiPageRequest",
-    "PageProvider",
-    "PageRequest",
     "PageSource",
     "PageSourceProperties",
     "VmoDebugInfo",
     "page_request_type",
   ]
-  type_blocklist = [
-    "Event",
-    "VmPageDoublyLinkedList",
-    "vm_page_t",
-    "zx_koid_t",
-    "zx_status_t",
-  ]
   opaque_types = [
     "MultiPageRequest",
-    "PageProvider",
-    "PageRequest",
     "PageSource",
   ]
   rustified_enum = [ "page_request_type" ]
   function_blocklist = [
     "MultiPageRequest_.*",
-    "PageProvider_.*",
     "PageSource_.*",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [
-    ":page-bindings",
-    "//sdk/rust/zx-types",
-    "//zircon/kernel/kernel:event-bindings",
-  ]
-  raw_lines = [
-    "#![no_std]",
-    "pub use event_bindings::Event;",
-    "use page_bindings::vm_page_t;",
-    "use zx_types::{zx_koid_t, zx_status_t};",
-    "pub type VmPageDoublyLinkedList = core::ffi::c_void;",
-  ]
+  raw_lines = [ "#![no_std]" ]
   expect_lints = [ "non_camel_case_types" ]
 }
 
@@ -1142,9 +1100,8 @@ kernel_rust_mod("vm-rs-unittests") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-source_set("tests") {
+group("tests") {
   testonly = true
-  sources = [ "unittests/test_helper_ffi.cc" ]
   deps = [
     ":vm",
     ":vm-rs-unittests",

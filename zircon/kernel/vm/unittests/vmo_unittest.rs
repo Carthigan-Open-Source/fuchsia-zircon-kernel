@@ -27,7 +27,7 @@ mod vmo_rs {
     use crate::vm::discardable_vmo_tracker::{DiscardablePageCounts, DiscardableVmoTracker};
     use crate::vm::page::VmPagePtr;
     use crate::vm::page_queues::PageQueues;
-    use crate::vm::page_source::MultiPageRequest;
+    use crate::vm::page_source::{MultiPageRequest, PageSource};
     use crate::vm::physical_page_borrowing_config::ScopedLoaningEnabled;
     use crate::vm::physmap::paddr_to_physmap;
     use crate::vm::pinned_vm_object::PinnedVmObject;
@@ -48,11 +48,11 @@ mod vmo_rs {
     use crate::vm::vm_page_list::VmPageSpliceList;
     use crate::vm::{fault, vm_address_region as vmar, vmm};
     use crate::vm_unittests::test_helper::{
-        ARCH_RW_FLAGS, ARCH_RW_USER_FLAGS, TestRand, change_vmo_high_priority_count, fill_and_test,
-        fill_and_test_user, fill_region, fill_region_user, make_committed_pager_vmo,
-        make_partially_committed_pager_vmo, make_private_attribution_counts,
-        make_uncommitted_pager_vmo, supply_pager_vmo_pages, test_region, test_region_user,
-        verify_continuous_attribution_bytes,
+        ARCH_RW_FLAGS, ARCH_RW_USER_FLAGS, StubPageProvider, TestRand,
+        change_vmo_high_priority_count, fill_and_test, fill_and_test_user, fill_region,
+        fill_region_user, make_committed_pager_vmo, make_partially_committed_pager_vmo,
+        make_private_attribution_counts, make_uncommitted_pager_vmo, supply_pager_vmo_pages,
+        test_region, test_region_user, verify_continuous_attribution_bytes,
     };
     use core::cell::Cell;
     use core::ffi::c_void;
@@ -61,7 +61,7 @@ mod vmo_rs {
     use core::sync::atomic::{AtomicBool, Ordering};
     use core::{ptr, slice};
     use debug::dprintf;
-    use fbl::{RefPtr, Vector};
+    use fbl::{HasRefCount, RefPtr, Vector};
     use kprint::kprintln;
     use page::SIZE as PAGE_SIZE_USIZE;
     use pin_init::stack_pin_init;
@@ -4621,6 +4621,18 @@ mod vmo_rs {
             }
             contiguous_vmo.unpin(0, ((NUM_LOANED + 1) as u64) * PAGE_SIZE);
         }
+    }
+
+    /// Tests that a `PageSource` takes a provider reference and releases it when destroyed.
+    #[test]
+    fn page_source_provider_ref_test() {
+        let provider = unwrap_ok!(StubPageProvider::new(false, false));
+        expect_eq!(1, provider.ref_count().ref_count_debug());
+        let src = unwrap_ok!(PageSource::create(provider.clone()));
+        expect_eq!(2, provider.ref_count().ref_count_debug());
+        src.close();
+        drop(src);
+        expect_eq!(1, provider.ref_count().ref_count_debug());
     }
 
     /// Tests supplying pages to a pager-backed VMO and its clones.

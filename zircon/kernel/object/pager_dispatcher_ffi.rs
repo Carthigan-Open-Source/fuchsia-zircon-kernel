@@ -6,28 +6,14 @@
 
 use super::handle::KernelHandle;
 use super::pager_dispatcher::{PagerDispatcher, PagerDispatcherState};
-use super::pager_proxy::PagerProxy;
-use super::port_dispatcher::PortDispatcher;
-use crate::vm::page_source::PageProvider;
 use core::mem::MaybeUninit;
 use zx_types::zx_status_t;
 
-// C++ FFI declarations for PagerDispatcher and PagerProxy.
+// C++ FFI declarations for PagerDispatcher.
 unsafe extern "C" {
     pub(crate) fn cpp_pager_dispatcher_create(
         handle_out: *mut MaybeUninit<KernelHandle<PagerDispatcher>>,
     ) -> zx_status_t;
-
-    pub(crate) fn cpp_pager_proxy_free(proxy: *mut PagerProxy);
-    pub(crate) fn cpp_pager_proxy_get_ref_counted(proxy: *mut PagerProxy) -> *mut ();
-    pub(crate) fn cpp_pager_proxy_create(
-        dispatcher: &PagerDispatcher,
-        port: *mut PortDispatcher,
-        key: u64,
-        options: u32,
-        out_proxy: &mut *mut PagerProxy,
-    ) -> zx_status_t;
-    pub(crate) fn cpp_pager_proxy_as_page_provider(proxy: *mut PagerProxy) -> *mut PageProvider;
 }
 
 // Rust FFI trampolines for C++ calling into Rust PagerDispatcher.

@@ -4,13 +4,14 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use crate::kernel::event::Event;
 use crate::user_copy::UserInOutPtr;
 use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
 };
 use crate::vm::attribution::{AttributionCounts, FractionalBytes};
 use crate::vm::page::VmPagePtr;
-use crate::vm::page_source::{OwnedPageProvider, PageProvider, PageSource};
+use crate::vm::page_source::{PageProvider, PageRequest, PageSource, PageSourceProperties};
 use crate::vm::pmm;
 use crate::vm::scanner::AutoVmScannerDisable;
 use crate::vm::vm_aspace::VmAspace;
@@ -22,41 +23,92 @@ use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::num::NonZeroI64;
 use core::ptr;
-use fbl::RefPtr;
+use fbl::{Recyclable, RefPtr, ref_counted};
 use kprint::kprintln;
 use pin_init::stack_pin_init;
 use rand::TryRng;
 use rand::rand_core::utils;
 use zx_status::Status;
 
-// TODO(https://fxbug.dev/549878149): Remove this temporary FFI shim once `PageProvider` is ported
-// to Rust.
-// SAFETY: Matches the `extern "C"` declaration in `test_helper_ffi.h`; `PageProvider` is a
-// `#[repr(C)]` opaque facade for the C++ `PageProvider` base class.
-unsafe extern "C" {
-    /// Allocates a C++ `StubPageProvider` and exports ownership of one adopted reference.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that the kernel heap has been initialized, the calling CPU has an
-    /// initialized current `Thread`, `TheHeapLock` is not held on the current thread, and the
-    /// current thread is in a context where blocking and heap allocation are permitted (i.e.,
-    /// [`crate::arch_rs::blocking_disallowed`] is `false` and
-    /// [`crate::kernel::thread::current_memory_allocation_state_is_enabled`] is `true`).
-    ///
-    /// On return, the pointer is either null on allocation failure, or a non-null, aligned pointer
-    /// to the `PageProvider` base subobject of a live, initialized, C++-heap-allocated
-    /// `StubPageProvider` carrying full derived-object allocation provenance, whose
-    /// `fbl::RefCounted` base has been adopted with a reference count of 1 transferred to the
-    /// caller and that is deallocatable via `cpp_page_provider_free`.
-    fn cpp_create_stub_page_provider(trap_dirty: bool, ignore_requests: bool) -> *mut PageProvider;
-}
-
 /// Read-write MMU permission flags for kernel mappings.
 pub const ARCH_RW_FLAGS: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
 
 /// Read-write MMU permission flags for user mappings.
 pub const ARCH_RW_USER_FLAGS: ArchMmuFlags = ARCH_RW_FLAGS | ARCH_MMU_FLAG_PERM_USER;
+
+/// Stubbed page provider that is intended to be allowed to create a vmo that believes it is backed
+/// by a user pager, but is incapable of actually providing pages.
+#[ref_counted]
+#[derive(Recyclable)]
+#[repr(C)]
+pub struct StubPageProvider {
+    trap_dirty: bool,
+    ignore_requests: bool,
+}
+
+impl StubPageProvider {
+    /// Creates a `StubPageProvider`.
+    pub fn new(trap_dirty: bool, ignore_requests: bool) -> Result<RefPtr<Self>, Status> {
+        fbl::make_ref_counted!(StubPageProvider {
+            trap_dirty: trap_dirty,
+            ignore_requests: ignore_requests,
+        })
+        .map_err(|_: kalloc::AllocError| Status::NO_MEMORY)
+    }
+}
+
+impl PageProvider for StubPageProvider {
+    fn properties(&self) -> PageSourceProperties {
+        PageSourceProperties {
+            is_user_pager: true,
+            supports_request_type: [true, self.trap_dirty, false],
+        }
+    }
+
+    /// # Safety
+    ///
+    /// See [`PageProvider::send_async_request`].
+    unsafe fn send_async_request(&self, _request: &PageRequest) {
+        assert!(self.ignore_requests);
+    }
+
+    /// # Safety
+    ///
+    /// See [`PageProvider::clear_async_request`].
+    unsafe fn clear_async_request(&self, _request: &PageRequest) {
+        assert!(self.ignore_requests);
+    }
+
+    /// # Safety
+    ///
+    /// See [`PageProvider::swap_async_request`].
+    unsafe fn swap_async_request(&self, _old: &PageRequest, _new_req: &PageRequest) {
+        assert!(self.ignore_requests);
+    }
+
+    /// # Safety
+    ///
+    /// See [`PageProvider::debug_is_page_ok`].
+    unsafe fn debug_is_page_ok(&self, _page: VmPagePtr, _offset: u64) -> bool {
+        true
+    }
+
+    /// # Safety
+    ///
+    /// See [`PageProvider::on_detach`].
+    unsafe fn on_detach(&self) {}
+
+    /// # Safety
+    ///
+    /// See [`PageProvider::on_close`].
+    unsafe fn on_close(&self) {}
+
+    fn wait_on_event(&self, _event: &Event, _suspendable: bool) -> Result<(), Status> {
+        panic!("Not implemented");
+    }
+
+    fn dump(&self, _depth: u32, _max_items: u32) {}
+}
 
 /// Creates a pager-backed VMO with size equal to `num_pages` pages, and commits `C` of its pages.
 ///
@@ -82,21 +134,7 @@ pub fn make_partially_committed_pager_vmo<const C: usize>(
 ) -> Result<(RefPtr<VmObjectPaged>, [VmPagePtr; C]), Status> {
     // Create a pager backed VMO and jump through some hoops to pre-fill pages for it so we do not
     // actually take any page faults.
-    assert!(!crate::arch_rs::blocking_disallowed());
-    assert!(crate::kernel::thread::current_memory_allocation_state_is_enabled());
-    // SAFETY: `test_helper` is only invoked from the post-boot kernel unittest harness, where the
-    // calling CPU has an initialized current `Thread` and the kernel heap has been initialized
-    // (matching the ambient post-boot kernel conventions relied on by `PageSource::create` and
-    // `VmObjectPaged::create_external` below). `TheHeapLock` is inaccessible outside
-    // `crate::heap`, so it is not held on the current thread. The `assert!` checks above verify
-    // that blocking and memory allocation are permitted on the current thread.
-    let raw_pager = unsafe { cpp_create_stub_page_provider(trap_dirty, ignore_requests) };
-    // SAFETY: By `cpp_create_stub_page_provider`'s postcondition, `raw_pager` is either null or a
-    // non-null, aligned pointer to the `PageProvider` base subobject of a live, initialized,
-    // C++-heap-allocated `StubPageProvider` carrying full derived-object allocation provenance,
-    // with an already-adopted reference count of 1 transferred to this caller and allocation
-    // deallocatable via `cpp_page_provider_free`, satisfying `OwnedPageProvider::try_from_raw`.
-    let pager = unsafe { OwnedPageProvider::try_from_raw(raw_pager) }.ok_or(Status::NO_MEMORY)?;
+    let pager = StubPageProvider::new(trap_dirty, ignore_requests)?;
 
     let src = PageSource::create(pager)?;
 

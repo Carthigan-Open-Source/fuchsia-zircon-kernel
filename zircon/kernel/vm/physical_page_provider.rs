@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use core::mem::DropGuard;
+use core::mem::{DropGuard, MaybeUninit};
 use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -27,21 +27,15 @@ use crate::vm::vm_page_list::VmPageSpliceList;
 use crate::vm::{physmap, pmm};
 
 use crate::ksync_kernel::TrackedMutex;
-use fbl::{DoublyLinkedList, DoublyLinkedListContainable};
+use fbl::{DoublyLinkedList, DoublyLinkedListContainable, Recyclable, RefPtr, ref_counted};
 use ksync::{KMutex, LockToken, guarded, kcell_init};
-use page_bindings::{vm_page_state, vm_page_t};
-use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
-use vm_constants_rs as constants;
+use page_bindings::vm_page_state;
+use pin_init::{pin_data, pinned_drop, stack_pin_init};
 use vm_cow_pages_bindings::VmCowPages as CppVmCowPages;
 use zx_status::Status;
+use zx_types::{ZX_OK, zx_status_t};
 
 const LOCAL_TRACE: u32 = 0;
-
-::zr::static_assert_size_and_align!(
-    PhysicalPageProvider,
-    constants::kPhysicalPageProviderStateSize,
-    constants::kPhysicalPageProviderStateAlign,
-);
 
 define_kcounter!(PHYSICAL_RECLAIM_TOTAL_REQUESTS, "physical.reclaim.total_requests", Sum);
 define_kcounter!(PHYSICAL_RECLAIM_SUCCEEDED_REQUESTS, "physical.reclaim.succeeded_requests", Sum);
@@ -60,6 +54,8 @@ define_kcounter!(PHYSICAL_RECLAIM_FAILED_REQUESTS, "physical.reclaim.failed_requ
 /// VMO, so we may as well always do one big async batch that deals with all the presently
 /// non-FREE pages.
 #[guarded]
+#[ref_counted]
+#[derive(Recyclable)]
 #[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct PhysicalPageProvider {
@@ -106,11 +102,11 @@ pub struct PhysicalPageProvider {
 
     /// Same write-once discipline as `phys_base`.
     ///
-    /// The pointee is only guaranteed live while the `VmCowPages` is still attached to us (the
-    /// remaining deref sites, `free_pages`, `on_detach` and `wait_on_event`, each document why
-    /// that holds). It must never be dereferenced in `drop`: a `PageRequest` can keep our
-    /// `PageSource` (and hence us) alive past the `VmCowPages` lifetime
-    /// (https://fxbug.dev/565516649).
+    /// The pointee is only guaranteed live until our `PageSource` has been detached (see
+    /// `init_ptrs`); the remaining deref sites, `free_pages`, `on_detach` (debug builds only) and
+    /// `wait_on_event`, each document why it is live there. It must never be dereferenced in
+    /// `drop`: a `PageRequest` can keep our `PageSource` (and hence us) alive past the
+    /// `VmCowPages` lifetime (https://fxbug.dev/565516649).
     cow_pages: AtomicPtr<CppVmCowPages>,
 
     /// Same write-once discipline as `phys_base`.
@@ -141,14 +137,22 @@ pub struct PhysicalPageProvider {
     closed: bool,
 }
 
+// SAFETY: All mutable state is guarded by `mtx` or is atomic, and `size` is never modified. The
+// pointers in `pending_requests` refer to page requests that their `PageSource` keeps alive while
+// they are queued, `free_list` holds pages this provider owns, and `cow_pages` and `page_source`
+// are only dereferenced where the pointee is known to be live (see the fields).
+unsafe impl Send for PhysicalPageProvider {}
+// SAFETY: See the `Send` implementation above.
+unsafe impl Sync for PhysicalPageProvider {}
+
 impl PhysicalPageProvider {
     /// Sentinel value representing an uninitialized `phys_base`.
     const INVALID_PHYS_BASE: u64 = u64::MAX;
 
-    /// In-place initializer for `PhysicalPageProvider`.
-    pub fn init(size: u64) -> impl PinInit<Self, core::convert::Infallible> {
+    /// Creates a `PhysicalPageProvider` for a contiguous VMO of `size` bytes.
+    pub fn create(size: u64) -> Result<RefPtr<Self>, Status> {
         debug::ltracef!("\n");
-        pin_init!(Self {
+        fbl::pin_make_ref_counted!(Self {
             mtx <- KMutex::init(),
             loaned_state_lock <- KMutex::init(),
             request_processing_lock <- KMutex::init(),
@@ -161,23 +165,45 @@ impl PhysicalPageProvider {
             detached: false.into(),
             closed: false.into(),
         })
+        .map_err(|_: kalloc::AllocError| Status::NO_MEMORY)
     }
 
-    /// Returns the static page source properties.
-    fn properties(&self) -> PageSourceProperties {
-        PageSourceProperties { is_user_pager: false, supports_request_type: [true, false, false] }
+    /// Creates a `PhysicalPageProvider` for a contiguous VMO of `size` bytes together with the
+    /// `PageSource` that forwards page requests to it.
+    ///
+    /// Returns the `PageSource` and a pointer to the provider, which the `PageSource` owns and so
+    /// keeps alive.
+    pub fn create_page_source(size: u64) -> Result<(RefPtr<PageSource>, NonNull<Self>), Status> {
+        let page_provider = Self::create(size)?;
+        // SAFETY: `RefPtr::as_ptr` returns the non-null pointer the `RefPtr` holds.
+        let provider_ptr =
+            unsafe { NonNull::new_unchecked(RefPtr::as_ptr(&page_provider).cast_mut()) };
+        let page_source = PageSource::create(page_provider)?;
+        Ok((page_source, provider_ptr))
     }
 
     /// Initializes associated pointers and physical base address.
     ///
     /// Called shortly after construction, before any use.
-    fn init_ptrs(
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once. `cow_pages` must be the `VmCowPages` this provider is attached
+    /// to and `page_source` the non-null `PageSource` that owns this provider. `cow_pages` must
+    /// stay live until `page_source` has been detached (by `PageSource::detach` or
+    /// `PageSource::close`), and that detach must happen with the `cow_pages` lock held.
+    /// `page_source` must stay live for at least as long as `cow_pages` does. `phys_base` must be
+    /// the page-aligned base of the contiguous range of `size` bytes of allocated pages owned by
+    /// that `VmCowPages`, since the provider returns that whole range to the PMM when it is
+    /// dropped.
+    unsafe fn init_ptrs(
         &self,
         cow_pages: *mut CppVmCowPages,
         page_source: *mut PageSource,
         phys_base: u64,
     ) {
         debug_assert!(!cow_pages.is_null());
+        debug_assert!(!page_source.is_null());
         debug_assert!(!::page::is_aligned(Self::INVALID_PHYS_BASE as usize));
         debug_assert!(::page::is_aligned(phys_base as usize));
         debug_assert!(self.cow_pages.load(Ordering::Acquire).is_null());
@@ -186,197 +212,6 @@ impl PhysicalPageProvider {
         self.cow_pages.store(cow_pages, Ordering::Release);
         self.page_source.store(page_source, Ordering::Release);
         self.phys_base.store(phys_base, Ordering::Release);
-    }
-
-    /// Queues an asynchronous read request.
-    ///
-    /// Called under lock of contiguous VMO that needs the pages.  The request is later processed
-    /// at the start of `wait_on_event`.
-    ///
-    /// # Safety
-    ///
-    /// `request` must not currently be in any `PageProviderTag` list, and must remain valid and
-    /// owned by this provider until cleared or swapped out (or the provider closes).
-    unsafe fn send_async_request(&self, request: &PageRequest) {
-        debug_assert_ne!(self.phys_base.load(Ordering::Acquire), Self::INVALID_PHYS_BASE);
-        debug_assert_eq!(PageProvider::get_request_type(request), PageRequestType::Read);
-        ksync::lock!(let mut guard = self.lock_mtx());
-        let fields = guard.as_mut().fields_mut();
-        assert!(!*fields.closed);
-
-        // PhysicalPageProvider always operates async (similar to PagerProxy), because we'd like
-        // to (in typical non-overlapping commit/decommit usage) have one batch that covers the
-        // entire commit, regardless of the fact that some of the pages may already be free and
-        // therefore could be immediately obtained.  Quite often at least one page will be
-        // presently owned by a different VMO, so we may as well always do one big async batch
-        // that deals with all the presently non-FREE_LOANED pages.
-        //
-        // At this point the page may be FREE_LOANED, or in use by a different VMO. Allocation of
-        // a new page to a VMO has an interval during which the page is not free, but also isn't
-        // state == OBJECT yet.  During processing we rely on that interval occurring only under
-        // the other VMO's lock, but we can't acquire the other VMO's lock here since we're
-        // already currently holding the underlying owning contiguous VMO's lock.
-        // SAFETY: `PageSource` only sends a request that is not already queued, and it keeps
-        // the request alive until it either clears it via `clear_async_request` or the request
-        // completes, so it outlives its membership in `pending_requests`.
-        unsafe { fields.pending_requests.push_back_raw(NonNull::from(request)) };
-    }
-
-    /// Removes a previously queued asynchronous request.
-    ///
-    /// # Safety
-    ///
-    /// `request` must currently be owned by this provider (queued in `pending_requests` or
-    /// already dequeued by `dequeue_request`).
-    unsafe fn clear_async_request(&self, request: &PageRequest) {
-        debug_assert_ne!(self.phys_base.load(Ordering::Acquire), Self::INVALID_PHYS_BASE);
-        debug_assert_eq!(PageProvider::get_request_type(request), PageRequestType::Read);
-        ksync::lock!(let mut guard = self.lock_mtx());
-        let fields = guard.as_mut().fields_mut();
-        assert!(!*fields.closed);
-        // SAFETY: `mtx` is held, serializing access to this provider's `PageProviderTag` list.
-        if unsafe { request.in_container() } {
-            // SAFETY: `PageSource` routes a request back to the same provider that queued it, so
-            // a request in a `PageProviderTag` list is in this `pending_requests`.
-            let _ = unsafe { fields.pending_requests.erase(request) };
-        }
-
-        // No need to chase down any currently-processing request here, since before processing
-        // a request, we stash the values of all fields we need from the PageRequest under the
-        // lock.  So any currently-processing request is independent from the PageRequest that
-        // started it.
-    }
-
-    /// Swaps an old request node with a new request node in the pending queue.
-    ///
-    /// # Safety
-    ///
-    /// `old` must currently be owned by this provider. `new_req` must not be in any
-    /// `PageProviderTag` list, and must remain valid and owned by this provider until cleared or
-    /// swapped out (or the provider closes).
-    unsafe fn swap_async_request(&self, old: &PageRequest, new_req: &PageRequest) {
-        debug_assert_ne!(self.phys_base.load(Ordering::Acquire), Self::INVALID_PHYS_BASE);
-        debug_assert_eq!(PageProvider::get_request_type(old), PageRequestType::Read);
-        debug_assert_eq!(PageProvider::get_request_type(new_req), PageRequestType::Read);
-        ksync::lock!(let mut guard = self.lock_mtx());
-        let fields = guard.as_mut().fields_mut();
-        assert!(!*fields.closed);
-        // SAFETY: `mtx` is held, serializing access to this provider's `PageProviderTag` list.
-        if unsafe { old.in_container() } {
-            let mut pending_requests = fields.pending_requests;
-            // SAFETY: `PageSource` routes both requests to the provider that queued `old`, so
-            // `old` is only ever in this `pending_requests`, and `new_req` is a fresh request
-            // that is not yet in any `PageProviderTag` list and outlives its membership here.
-            unsafe {
-                pending_requests.as_mut().cursor_at(old).insert_before_raw(NonNull::from(new_req));
-                let _ = pending_requests.erase(old);
-            }
-        }
-    }
-
-    /// Frees pages back to PMM or queues them into `free_list` if detached.
-    fn free_pages(&self, mut pages: Pin<&mut VmPageDoublyLinkedList>) {
-        {
-            // Check if we are detached, and if so put the pages straight in the `free_list` instead
-            // of loaning them out, since we will be being closed soon and will only have to go and
-            // retrieve them.
-            // Also check for the case where we're not fully initialized yet. It's possible to fail
-            // partway through inserting pages during creation, which will require freeing any
-            // already inserted pages back to the PMM.
-            ksync::lock!(let mut guard = self.lock_mtx());
-            let fields = guard.as_mut().fields_mut();
-            if *fields.detached || self.phys_base.load(Ordering::Acquire) == Self::INVALID_PHYS_BASE
-            {
-                fields.free_list.splice(pages.as_mut());
-                return;
-            }
-        }
-        // This should always be called in a way that is serialized with other operations on our
-        // cow_pages, otherwise there is a race where an operation on the cow_pages could observe an
-        // absence of pages, but then be unable to retrieve them because it is not synchronized with
-        // this free_pages call. Both parties using the paged_vmo_lock serves to create a
-        // synchronization that avoids this scenario.
-        let page_source = self.page_source.load(Ordering::Acquire);
-        assert!(!page_source.is_null());
-        // SAFETY: `page_source` is written exactly once by `init_ptrs` and never modified
-        // afterwards, and the `PageSource` that owns this provider outlives it.
-        let page_source = unsafe { &*page_source };
-        debug_assert!(page_source.paged_vmo_lock_is_held());
-        // This marks the pages loaned, and makes them FREE_LOANED for potential use by other
-        // clients that are ok with getting loaned pages when allocating. Must hold the
-        // `loaned_state_lock` as we are manipulating the loaned state of pages that could get
-        // inspected by `unloan_range_locked` due to interactions with cancelled page requests.
-        ksync::lock!(let _guard = self.lock_loaned_state_lock());
-        let cow_pages = self.cow_pages.load(Ordering::Acquire);
-        let delay_reuse = if cow_pages.is_null() {
-            PmmOptDelayReuse::Default
-        } else {
-            // SAFETY: `cow_pages` is written exactly once by `init_ptrs` and never modified
-            // afterwards, and it is non-null here because `phys_base` has been initialized.
-            // `free_pages` is only ever reached from the owning `VmCowPages` (via its
-            // `PageSource`), and, as documented above, that caller serializes with us on the
-            // `paged_vmo_lock`, so the pointee is live for the duration of this call.
-            //
-            // Note that nothing enforces that invariant: we hold no reference on the pointee
-            // and nothing clears `cow_pages` when the `VmCowPages` is destroyed.
-            unsafe { VmCowPages::from_raw_ref(cow_pages) }.should_delay_reuse_on_free()
-        };
-        // SAFETY: `pages` contains valid allocated pages that we own.
-        unsafe {
-            pmm::node().begin_loan(pages, delay_reuse);
-        }
-    }
-
-    /// Validates that `page` matches `phys_base + offset` for debugging.
-    fn debug_is_page_ok(&self, page: *mut vm_page_t, offset: u64) -> bool {
-        ksync::lock!(let _guard = self.lock_mtx());
-        let cow_pages = self.cow_pages.load(Ordering::Acquire);
-        let phys_base = self.phys_base.load(Ordering::Acquire);
-        debug_assert_eq!(!cow_pages.is_null(), phys_base != Self::INVALID_PHYS_BASE);
-        // Assume pages added before we know the `cow_pages` or `phys_base` are ok.
-        if cow_pages.is_null() {
-            return true;
-        }
-        // SAFETY: `page` must be a valid pointer; the original C++ code derefs
-        // directly without validation.
-        let page_ptr = unsafe { VmPagePtr::from_ffi(page) }.expect("valid page pointer");
-        // SAFETY: `page_ptr` is a valid allocated page.
-        let paddr = unsafe { page_ptr.paddr().0 } as u64;
-        paddr.checked_sub(phys_base) == Some(offset)
-    }
-
-    /// Called when the provider is detached from `VmCowPages`.
-    fn on_detach(&self) {
-        // It's possible for destruction to happen prior to initialization completing, and this can
-        // lead to `on_detach` being called from what would be the `cow_pages`, but prior to
-        // `init_ptrs` being called and the `cow_pages` pointer being setup. In this case we can
-        // safely ignore locking requirements and just set detached.
-        ksync::lock!(let mut guard = self.lock_mtx());
-        let fields = guard.as_mut().fields_mut();
-        assert!(!*fields.closed);
-        if self.phys_base.load(Ordering::Acquire) == Self::INVALID_PHYS_BASE {
-            assert!(self.cow_pages.load(Ordering::Acquire).is_null());
-            *fields.detached = true;
-        } else {
-            // The current synchronization strategy relies on `on_detach` being called with the VMO
-            // lock being held. This allows us to assume that the `detached` flag only transitions
-            // under the `VmCowPages` lock.
-            // SAFETY: `cow_pages` is written exactly once by `init_ptrs` and never modified
-            // afterwards, and it is non-null here because `phys_base` has been initialized. The
-            // owning `VmCowPages` is what calls `on_detach`, so the pointee is live.
-            let cow_pages =
-                unsafe { VmCowPages::from_raw_ref(self.cow_pages.load(Ordering::Acquire)) };
-            debug_assert!(cow_pages.lock_is_held());
-            *fields.detached = true;
-        }
-    }
-
-    /// Called when the provider is closed.
-    fn on_close(&self) {
-        ksync::lock!(let mut guard = self.lock_mtx());
-        let fields = guard.as_mut().fields_mut();
-        assert!(!*fields.closed);
-        *fields.closed = true;
     }
 
     /// Dequeues the next pending request from the queue, returning (offset, length).
@@ -406,9 +241,9 @@ impl PhysicalPageProvider {
         // `PageSource` keeps alive at least until it is cleared from the queue, which cannot
         // happen while we hold `mtx`.
         let request = unsafe { request.as_ref() };
-        debug_assert_eq!(PageProvider::get_request_type(request), PageRequestType::Read);
-        let offset = PageProvider::get_request_offset(request);
-        let length = PageProvider::get_request_len(request);
+        debug_assert_eq!(Self::get_request_type(request), PageRequestType::Read);
+        let offset = Self::get_request_offset(request);
+        let length = Self::get_request_len(request);
         debug_assert!(range_check::in_range_max(offset, length, self.size));
         Some((offset, length))
     }
@@ -825,6 +660,213 @@ impl PhysicalPageProvider {
             debug_assert!(contiguous_pages.is_empty() && unloaned_pages.is_empty());
         } // while have requests to process
     }
+}
+
+impl PageProvider for PhysicalPageProvider {
+    /// Returns the static page source properties.
+    fn properties(&self) -> PageSourceProperties {
+        PageSourceProperties { is_user_pager: false, supports_request_type: [true, false, false] }
+    }
+
+    /// Queues an asynchronous read request.
+    ///
+    /// Called under lock of contiguous VMO that needs the pages.  The request is later processed
+    /// at the start of `wait_on_event`.
+    ///
+    /// # Safety
+    ///
+    /// See [`PageProvider::send_async_request`].
+    unsafe fn send_async_request(&self, request: &PageRequest) {
+        debug_assert_ne!(self.phys_base.load(Ordering::Acquire), Self::INVALID_PHYS_BASE);
+        debug_assert_eq!(Self::get_request_type(request), PageRequestType::Read);
+        ksync::lock!(let mut guard = self.lock_mtx());
+        let fields = guard.as_mut().fields_mut();
+        assert!(!*fields.closed);
+
+        // PhysicalPageProvider always operates async (similar to PagerProxy), because we'd like
+        // to (in typical non-overlapping commit/decommit usage) have one batch that covers the
+        // entire commit, regardless of the fact that some of the pages may already be free and
+        // therefore could be immediately obtained.  Quite often at least one page will be
+        // presently owned by a different VMO, so we may as well always do one big async batch
+        // that deals with all the presently non-FREE_LOANED pages.
+        //
+        // At this point the page may be FREE_LOANED, or in use by a different VMO. Allocation of
+        // a new page to a VMO has an interval during which the page is not free, but also isn't
+        // state == OBJECT yet.  During processing we rely on that interval occurring only under
+        // the other VMO's lock, but we can't acquire the other VMO's lock here since we're
+        // already currently holding the underlying owning contiguous VMO's lock.
+        // SAFETY: The caller guarantees `request` is not in any `PageProviderTag` list and stays
+        // live, pinned and owned by this provider until it is cleared or swapped out, both of
+        // which remove it from `pending_requests` under `mtx`.
+        unsafe { fields.pending_requests.push_back_raw(NonNull::from(request)) };
+    }
+
+    /// Removes a previously queued asynchronous request.
+    ///
+    /// # Safety
+    ///
+    /// See [`PageProvider::clear_async_request`].
+    unsafe fn clear_async_request(&self, request: &PageRequest) {
+        debug_assert_ne!(self.phys_base.load(Ordering::Acquire), Self::INVALID_PHYS_BASE);
+        debug_assert_eq!(Self::get_request_type(request), PageRequestType::Read);
+        ksync::lock!(let mut guard = self.lock_mtx());
+        let fields = guard.as_mut().fields_mut();
+        assert!(!*fields.closed);
+        // SAFETY: `mtx` is held, serializing access to this provider's `PageProviderTag` list.
+        if unsafe { request.in_container() } {
+            // SAFETY: The caller guarantees `request` is owned by this provider, so if it is in a
+            // `PageProviderTag` list, that list is this `pending_requests`.
+            let _ = unsafe { fields.pending_requests.erase(request) };
+        }
+
+        // No need to chase down any currently-processing request here, since before processing
+        // a request, we stash the values of all fields we need from the PageRequest under the
+        // lock.  So any currently-processing request is independent from the PageRequest that
+        // started it.
+    }
+
+    /// Swaps an old request node with a new request node in the pending queue.
+    ///
+    /// # Safety
+    ///
+    /// See [`PageProvider::swap_async_request`].
+    unsafe fn swap_async_request(&self, old: &PageRequest, new_req: &PageRequest) {
+        debug_assert_ne!(self.phys_base.load(Ordering::Acquire), Self::INVALID_PHYS_BASE);
+        debug_assert_eq!(Self::get_request_type(old), PageRequestType::Read);
+        debug_assert_eq!(Self::get_request_type(new_req), PageRequestType::Read);
+        ksync::lock!(let mut guard = self.lock_mtx());
+        let fields = guard.as_mut().fields_mut();
+        assert!(!*fields.closed);
+        // SAFETY: `mtx` is held, serializing access to this provider's `PageProviderTag` list.
+        if unsafe { old.in_container() } {
+            let mut pending_requests = fields.pending_requests;
+            // SAFETY: The caller guarantees `old` is owned by this provider, so it is in this
+            // `pending_requests`, and that `new_req` is not in any `PageProviderTag` list and
+            // stays live, pinned and owned by this provider until it is cleared or swapped out.
+            unsafe {
+                pending_requests.as_mut().cursor_at(old).insert_before_raw(NonNull::from(new_req));
+                let _ = pending_requests.erase(old);
+            }
+        }
+    }
+
+    /// Frees pages back to PMM or queues them into `free_list` if detached.
+    ///
+    /// # Safety
+    ///
+    /// See [`PageProvider::free_pages`].
+    unsafe fn free_pages(&self, mut pages: Pin<&mut VmPageDoublyLinkedList>) {
+        {
+            // Check if we are detached, and if so put the pages straight in the `free_list` instead
+            // of loaning them out, since we will be being closed soon and will only have to go and
+            // retrieve them.
+            // Also check for the case where we're not fully initialized yet. It's possible to fail
+            // partway through inserting pages during creation, which will require freeing any
+            // already inserted pages back to the PMM.
+            ksync::lock!(let mut guard = self.lock_mtx());
+            let fields = guard.as_mut().fields_mut();
+            if *fields.detached || self.phys_base.load(Ordering::Acquire) == Self::INVALID_PHYS_BASE
+            {
+                fields.free_list.splice(pages.as_mut());
+                return;
+            }
+        }
+        // This should always be called in a way that is serialized with other operations on our
+        // cow_pages, otherwise there is a race where an operation on the cow_pages could observe an
+        // absence of pages, but then be unable to retrieve them because it is not synchronized with
+        // this free_pages call. Both parties using the paged_vmo_lock serves to create a
+        // synchronization that avoids this scenario.
+        let page_source = self.page_source.load(Ordering::Acquire);
+        assert!(!page_source.is_null());
+        // SAFETY: `page_source` is written exactly once by `init_ptrs` and never modified
+        // afterwards, so it is the `PageSource` that owns this provider, which the caller
+        // guarantees is live (see `PageProvider::free_pages`).
+        let page_source = unsafe { &*page_source };
+        debug_assert!(page_source.paged_vmo_lock_is_held());
+        // This marks the pages loaned, and makes them FREE_LOANED for potential use by other
+        // clients that are ok with getting loaned pages when allocating. Must hold the
+        // `loaned_state_lock` as we are manipulating the loaned state of pages that could get
+        // inspected by `unloan_range_locked` due to interactions with cancelled page requests.
+        ksync::lock!(let _guard = self.lock_loaned_state_lock());
+        let cow_pages = self.cow_pages.load(Ordering::Acquire);
+        let delay_reuse = if cow_pages.is_null() {
+            PmmOptDelayReuse::Default
+        } else {
+            // SAFETY: `cow_pages` is written exactly once by `init_ptrs` and never modified
+            // afterwards, so it is the owning `VmCowPages`, which the caller guarantees is live
+            // (see `PageProvider::free_pages`).
+            unsafe { VmCowPages::from_raw_ref(cow_pages) }.should_delay_reuse_on_free()
+        };
+        // SAFETY: `pages` contains valid allocated pages that we own.
+        unsafe {
+            pmm::node().begin_loan(pages, delay_reuse);
+        }
+    }
+
+    /// Validates that `page` matches `phys_base + offset` for debugging.
+    ///
+    /// # Safety
+    ///
+    /// See [`PageProvider::debug_is_page_ok`].
+    unsafe fn debug_is_page_ok(&self, page: VmPagePtr, offset: u64) -> bool {
+        ksync::lock!(let _guard = self.lock_mtx());
+        let cow_pages = self.cow_pages.load(Ordering::Acquire);
+        let phys_base = self.phys_base.load(Ordering::Acquire);
+        debug_assert_eq!(!cow_pages.is_null(), phys_base != Self::INVALID_PHYS_BASE);
+        // Assume pages added before we know the `cow_pages` or `phys_base` are ok.
+        if cow_pages.is_null() {
+            return true;
+        }
+        // SAFETY: Per `# Safety`, `page` points to a live `VmPage`.
+        let paddr = unsafe { page.paddr().0 } as u64;
+        paddr.checked_sub(phys_base) == Some(offset)
+    }
+
+    /// Called when the provider is detached from `VmCowPages`.
+    ///
+    /// # Safety
+    ///
+    /// See [`PageProvider::on_detach`].
+    unsafe fn on_detach(&self) {
+        // It's possible for destruction to happen prior to initialization completing, and this can
+        // lead to `on_detach` being called from what would be the `cow_pages`, but prior to
+        // `init_ptrs` being called and the `cow_pages` pointer being setup. In this case we can
+        // safely ignore locking requirements and just set detached.
+        ksync::lock!(let mut guard = self.lock_mtx());
+        let fields = guard.as_mut().fields_mut();
+        assert!(!*fields.closed);
+        if self.phys_base.load(Ordering::Acquire) == Self::INVALID_PHYS_BASE {
+            assert!(self.cow_pages.load(Ordering::Acquire).is_null());
+            *fields.detached = true;
+        } else {
+            // The current synchronization strategy relies on `on_detach` being called with the VMO
+            // lock being held. This allows us to assume that the `detached` flag only transitions
+            // under the `VmCowPages` lock.
+            #[cfg(debug_assertions)]
+            {
+                // SAFETY: `cow_pages` is written exactly once by `init_ptrs` and never modified
+                // afterwards, and it is non-null here because `phys_base` has been initialized.
+                // The caller of `init_ptrs` guarantees the pointee stays live until our
+                // `PageSource` has been detached, and `on_detach` is called during that detach.
+                let cow_pages =
+                    unsafe { VmCowPages::from_raw_ref(self.cow_pages.load(Ordering::Acquire)) };
+                debug_assert!(cow_pages.lock_is_held());
+            }
+            *fields.detached = true;
+        }
+    }
+
+    /// Called when the provider is closed.
+    ///
+    /// # Safety
+    ///
+    /// See [`PageProvider::on_close`].
+    unsafe fn on_close(&self) {
+        ksync::lock!(let mut guard = self.lock_mtx());
+        let fields = guard.as_mut().fields_mut();
+        assert!(!*fields.closed);
+        *fields.closed = true;
+    }
 
     /// Processes all queued page requests and then waits on `event`.
     ///
@@ -842,14 +884,17 @@ impl PhysicalPageProvider {
             }
             let cow_pages = self.cow_pages.load(Ordering::Acquire);
             assert!(!cow_pages.is_null());
-            // SAFETY: `cow_pages` points to a live `VmCowPages` while we hold `mtx`.
+            // SAFETY: `detached` is false and we hold `mtx`, which `on_detach` takes, so our
+            // `PageSource` has not finished detaching and `cow_pages` is still live (see
+            // `init_ptrs`).
             let cow = unsafe { VmCowPages::upgrade_from_raw(cow_pages) };
             // As we hold the lock, and had not yet detached, the `cow_pages` must not have run its
             // dead transition, and so it must still be possible to get a ref to it.
             cow.expect("cow_pages is live but could not be upgraded")
         };
-        // SAFETY: `page_source` points to the `PageSource` that owns this provider, and so
-        // outlives it.
+        // SAFETY: `page_source` is written exactly once by `init_ptrs`, together with the non-null
+        // `cow_pages` we just upgraded, and is non-null. `cow_ref` keeps that `VmCowPages` live,
+        // and the caller of `init_ptrs` guarantees `page_source` lives at least as long.
         let page_source = unsafe { &*self.page_source.load(Ordering::Acquire) };
         let phys_base = self.phys_base.load(Ordering::Acquire);
 
@@ -899,29 +944,26 @@ impl PhysicalPageProvider {
     }
 
     /// Dumps debug state using `DepthPrinter`.
-    ///
-    /// `provider_ptr` is the address of the C++ `PhysicalPageProvider` that owns this state, which
-    /// is what the dump identifies the provider by.
-    fn dump(&self, provider_ptr: *const core::ffi::c_void, depth: u32, max_items: u32) {
+    fn dump(&self, depth: u32, max_items: u32) {
         ksync::lock!(let guard = self.lock_mtx());
         let fields = guard.fields();
         let mut printer = dump::DepthPrinter::console(depth as usize);
         dump::emit!(
             printer,
             "physical_page_provider {:p} cow_pages_ {:p} phys_base_ 0x{:x} closed {}",
-            provider_ptr,
+            self,
             self.cow_pages.load(Ordering::Acquire),
             self.phys_base.load(Ordering::Acquire),
             if *fields.closed { 1 } else { 0 }
         );
         printer.begin_list(max_items as usize);
         for req in fields.pending_requests.iter() {
-            debug_assert_eq!(PageProvider::get_request_type(req), PageRequestType::Read);
+            debug_assert_eq!(Self::get_request_type(req), PageRequestType::Read);
             dump::emit!(
                 printer,
                 "  pending req [0x{:x}, 0x{:x})",
-                PageProvider::get_request_offset(req),
-                PageProvider::get_request_len(req)
+                Self::get_request_offset(req),
+                Self::get_request_len(req)
             );
         }
         printer.end_list();
@@ -977,167 +1019,42 @@ impl PinnedDrop for PhysicalPageProvider {
     }
 }
 
-// C FFI exports
-
+/// FFI for `PhysicalPageProvider::create_page_source`.
+///
+/// `out_provider` and `out_source` are written only on success.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_physical_page_provider_init(
-    storage: *mut core::ffi::c_void,
+pub extern "C" fn rust_physical_page_provider_create_page_source(
     size: u64,
-) {
-    let slot = storage.cast::<PhysicalPageProvider>();
-    let init = PhysicalPageProvider::init(size);
-    // SAFETY: `slot` is valid memory provided by C++ `PhysicalPageProvider::state_`.
-    let _ = unsafe { init.__pinned_init(slot) };
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_physical_page_provider_destroy(storage: *mut core::ffi::c_void) {
-    let slot = storage.cast::<PhysicalPageProvider>();
-    // SAFETY: `slot` points to an initialized `PhysicalPageProvider`.
-    unsafe {
-        core::ptr::drop_in_place(slot);
+    out_provider: &mut MaybeUninit<*mut PhysicalPageProvider>,
+    out_source: &mut MaybeUninit<*mut PageSource>,
+) -> zx_status_t {
+    match PhysicalPageProvider::create_page_source(size) {
+        Ok((page_source, provider)) => {
+            out_provider.write(provider.as_ptr());
+            out_source.write(RefPtr::into_raw(page_source).cast_mut());
+            ZX_OK
+        }
+        Err(status) => status.into_raw(),
     }
 }
 
+/// FFI for `PhysicalPageProvider::init_ptrs`.
+///
+/// # Safety
+///
+/// See `PhysicalPageProvider::init_ptrs`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_physical_page_provider_init_ptrs(
-    storage: *mut core::ffi::c_void,
+    provider: &PhysicalPageProvider,
     cow_pages: *mut CppVmCowPages,
     page_source: *mut PageSource,
     phys_base: u64,
 ) {
-    // SAFETY: `storage` points to an initialized `PhysicalPageProvider`.
-    let state = unsafe { &*(storage as *const PhysicalPageProvider) };
-    state.init_ptrs(cow_pages, page_source, phys_base);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_physical_page_provider_properties(
-    storage: *const core::ffi::c_void,
-) -> PageSourceProperties {
-    // SAFETY: `storage` points to an initialized `PhysicalPageProvider`.
-    let state = unsafe { &*(storage as *const PhysicalPageProvider) };
-    state.properties()
-}
-
-/// FFI for `PhysicalPageProvider::send_async_request`.
-///
-/// # Safety
-///
-/// `storage` must point to an initialized `PhysicalPageProvider`. `request` must not currently be
-/// in any `PageProviderTag` list, and must remain valid and owned by this provider until cleared
-/// or swapped out (or the provider closes).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_physical_page_provider_send_async_request(
-    storage: *mut core::ffi::c_void,
-    request: &PageRequest,
-) {
-    // SAFETY: `storage` points to an initialized `PhysicalPageProvider`, and the caller upholds
-    // the `send_async_request` contract for `request`.
-    unsafe {
-        let state = &*(storage as *const PhysicalPageProvider);
-        state.send_async_request(request);
-    }
-}
-
-/// FFI for `PhysicalPageProvider::clear_async_request`.
-///
-/// # Safety
-///
-/// `storage` must point to an initialized `PhysicalPageProvider`, and `request` must currently be
-/// owned by this provider.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_physical_page_provider_clear_async_request(
-    storage: *mut core::ffi::c_void,
-    request: &PageRequest,
-) {
-    // SAFETY: `storage` points to an initialized `PhysicalPageProvider`, and the caller upholds
-    // the `clear_async_request` contract for `request`.
-    unsafe {
-        let state = &*(storage as *const PhysicalPageProvider);
-        state.clear_async_request(request);
-    }
-}
-
-/// FFI for `PhysicalPageProvider::swap_async_request`.
-///
-/// # Safety
-///
-/// `storage` must point to an initialized `PhysicalPageProvider`. `old_req` must currently be
-/// owned by this provider, and `new_req` must not be in any `PageProviderTag` list and must remain
-/// valid and owned by this provider until cleared or swapped out (or the provider closes).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_physical_page_provider_swap_async_request(
-    storage: *mut core::ffi::c_void,
-    old_req: &PageRequest,
-    new_req: &PageRequest,
-) {
-    // SAFETY: `storage` points to an initialized `PhysicalPageProvider`, and the caller upholds
-    // the `swap_async_request` contract for `old_req` and `new_req`.
-    unsafe {
-        let state = &*(storage as *const PhysicalPageProvider);
-        state.swap_async_request(old_req, new_req);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_physical_page_provider_free_pages(
-    storage: *mut core::ffi::c_void,
-    pages: &mut VmPageDoublyLinkedList,
-) {
-    // SAFETY: `storage` points to an initialized `PhysicalPageProvider`.
-    let state = unsafe { &*(storage as *const PhysicalPageProvider) };
-    // SAFETY: `pages` is pinned by the C++ caller, which never moves the list.
-    let pages = unsafe { Pin::new_unchecked(pages) };
-    state.free_pages(pages);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_physical_page_provider_debug_is_page_ok(
-    storage: *const core::ffi::c_void,
-    page: *mut vm_page_t,
-    offset: u64,
-) -> bool {
-    // SAFETY: `storage` points to an initialized `PhysicalPageProvider`.
-    let state = unsafe { &*(storage as *const PhysicalPageProvider) };
-    state.debug_is_page_ok(page, offset)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_physical_page_provider_on_detach(storage: *mut core::ffi::c_void) {
-    // SAFETY: `storage` points to an initialized `PhysicalPageProvider`.
-    let state = unsafe { &*(storage as *const PhysicalPageProvider) };
-    state.on_detach();
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_physical_page_provider_on_close(storage: *mut core::ffi::c_void) {
-    // SAFETY: `storage` points to an initialized `PhysicalPageProvider`.
-    let state = unsafe { &*(storage as *const PhysicalPageProvider) };
-    state.on_close();
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_physical_page_provider_wait_on_event(
-    storage: *mut core::ffi::c_void,
-    event: &Event,
-    suspendable: bool,
-) -> zx_types::zx_status_t {
-    // SAFETY: `storage` points to an initialized `PhysicalPageProvider`.
-    let state = unsafe { &*(storage as *const PhysicalPageProvider) };
-    Status::result_into_raw(state.wait_on_event(event, suspendable))
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_physical_page_provider_dump(
-    storage: *const core::ffi::c_void,
-    provider_ptr: *const core::ffi::c_void,
-    depth: u32,
-    max_items: u32,
-) {
-    // SAFETY: `storage` points to an initialized `PhysicalPageProvider`.
-    let state = unsafe { &*(storage as *const PhysicalPageProvider) };
-    state.dump(provider_ptr, depth, max_items);
+    // SAFETY: The caller upholds the whole `init_ptrs` contract: a single call, the attached
+    // `cow_pages` (kept live until `page_source` is detached under its lock), the owning non-null
+    // `page_source` (live at least as long as `cow_pages`), and a `phys_base` range owned by that
+    // `VmCowPages`.
+    unsafe { provider.init_ptrs(cow_pages, page_source, phys_base) };
 }
 
 #[cfg(ktest)]
@@ -1145,13 +1062,14 @@ pub unsafe extern "C" fn rust_physical_page_provider_dump(
 #[unittest::suite(name = "physical_page_provider")]
 mod tests {
     use super::PhysicalPageProvider;
-    use pin_init::stack_pin_init;
-    use unittest::{expect_false, expect_true};
+    use crate::vm::page_source::PageProvider;
+    use crate::vm::pmm;
+    use unittest::{expect_false, expect_true, unwrap_ok};
 
     /// Tests that properties returns non-user pager and read-only request support.
     #[test]
     fn test_properties() {
-        stack_pin_init!(let provider = PhysicalPageProvider::init(4096));
+        let provider = unwrap_ok!(PhysicalPageProvider::create(4096));
         let props = provider.properties();
         expect_false!(props.is_user_pager);
         expect_true!(props.supports_request_type[0]);
@@ -1162,15 +1080,23 @@ mod tests {
     /// Tests that initialization and page validation work properly.
     #[test]
     fn test_init_and_debug_page_ok() {
-        stack_pin_init!(let provider = PhysicalPageProvider::init(8192));
-        expect_true!(provider.debug_is_page_ok(core::ptr::null_mut(), 0));
+        let provider = unwrap_ok!(PhysicalPageProvider::create(8192));
+        let (page, _) = unwrap_ok!(pmm::alloc_page(pmm::ALLOC_FLAG_ANY));
+        // SAFETY: `page` was just allocated, so it points to a live `VmPage`.
+        expect_true!(unsafe { provider.debug_is_page_ok(page, 0) });
+        // SAFETY: `page` was allocated above, is exclusively owned here, and is in no page queue.
+        unsafe { pmm::free_page(page) };
     }
 
     /// Tests that on_detach and on_close succeed on uninitialized provider.
     #[test]
     fn test_detach_and_close() {
-        stack_pin_init!(let provider = PhysicalPageProvider::init(4096));
-        provider.on_detach();
-        provider.on_close();
+        let provider = unwrap_ok!(PhysicalPageProvider::create(4096));
+        // SAFETY: `on_detach` and `on_close` are each called once, in order, on a provider that
+        // was never sent a request, and `provider` holds a reference across `on_close`.
+        unsafe {
+            provider.on_detach();
+            provider.on_close();
+        }
     }
 }

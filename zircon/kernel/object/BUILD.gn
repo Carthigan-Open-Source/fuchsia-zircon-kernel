@@ -43,7 +43,6 @@ source_set("object") {
     "msi_dispatcher_ffi.cc",
     "pager_dispatcher.cc",
     "pager_dispatcher_ffi.cc",
-    "pager_proxy.cc",
     "pinned_memory_token_dispatcher.cc",
     "pinned_memory_token_dispatcher_ffi.cc",
     "port_dispatcher.cc",

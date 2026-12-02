@@ -13,20 +13,12 @@
 #include <kernel/ffi.h>
 #include <object/dispatcher.h>
 #include <object/handle.h>
-#include <object/pager_proxy.h>
 
 class PagerDispatcher;
-class PortDispatcher;
 
 extern "C" {
 zx_status_t cpp_pager_dispatcher_create(
     ffi::Uninitialized<KernelHandle<PagerDispatcher>>* handle_out);
-
-void cpp_pager_proxy_free(PagerProxy* proxy);
-void* cpp_pager_proxy_get_ref_counted(PagerProxy* proxy);
-zx_status_t cpp_pager_proxy_create(PagerDispatcher* dispatcher, PortDispatcher* port, uint64_t key,
-                                   uint32_t options, PagerProxy** out_proxy);
-PageProvider* cpp_pager_proxy_as_page_provider(PagerProxy* proxy);
 
 void rust_pager_dispatcher_state_init(void* state, const PagerDispatcher* disp);
 void rust_pager_dispatcher_state_destroy(void* state);

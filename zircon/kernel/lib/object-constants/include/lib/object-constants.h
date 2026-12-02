@@ -120,11 +120,6 @@ constexpr size_t kPagerDispatcherStateSize = 120 + (2 * kLockClassIdSize);
 constexpr size_t kPagerDispatcherStateAlign = 8;
 constexpr size_t kPagerDispatcherStateOffset = 48;
 
-// Size, alignment, and offset for PagerProxyState.
-constexpr size_t kPagerProxyStateSize = 432 + kLockClassIdSize;
-constexpr size_t kPagerProxyStateAlign = 8;
-constexpr size_t kPagerProxyStateOffset = 16;
-
 // Size, alignment, and offset for PinnedMemoryTokenDispatcherState.
 constexpr size_t kPinnedMemoryTokenDispatcherStateSize = 56 + kIommuEnumTagSize + kLockClassIdSize;
 constexpr size_t kPinnedMemoryTokenDispatcherStateAlign = 8;

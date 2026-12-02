@@ -7,19 +7,15 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_PAGE_SOURCE_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_PAGE_SOURCE_H_
 
-#include <lib/zx/result.h>
 #include <zircon/compiler.h>
 #include <zircon/types.h>
 
 #include <fbl/recycler.h>
 #include <fbl/ref_counted.h>
-#include <fbl/ref_ptr.h>
-#include <kernel/event.h>
 #include <kernel/ffi.h>
 #include <kernel/mutex.h>
 #include <ktl/optional.h>
 #include <vm/anonymous_page_request.h>
-#include <vm/page.h>
 #include <vm/vm_constants.h>
 
 // At the high level the goal of the objects here is to
@@ -63,10 +59,10 @@
 //
 // PageSource, PageRequest, LazyPageRequest and MultiPageRequest are implemented in Rust (see
 // page_source.rs). The C++ classes below are shells that forward to the Rust implementation.
+// PageProvider is a Rust trait and has no C++ counterpart.
 
 class PageRequest;
 class PageSource;
-class PageProvider;
 class LazyPageRequest;
 class MultiPageRequest;
 
@@ -108,7 +104,6 @@ struct PageSourceProperties {
 
 extern "C" {
 // Rust PageSource methods exposed to C++. See page_source.rs.
-zx_status_t rust_page_source_create(PageProvider* page_provider, PageSource** out);
 void rust_page_source_recycle(PageSource* src);
 void rust_page_source_on_pages_failed(PageSource* src, uint64_t offset, uint64_t len,
                                       zx_status_t error_status);
@@ -133,63 +128,6 @@ LazyPageRequest* rust_multi_page_request_get_lazy_dirty_request(MultiPageRequest
 void rust_multi_page_request_made_dirty_request(MultiPageRequest* req);
 void rust_multi_page_request_cancel_requests(MultiPageRequest* req);
 }
-
-// Interface for providing pages to a VMO through page requests.
-class PageProvider : public fbl::RefCounted<PageProvider> {
- public:
-  virtual ~PageProvider() = default;
-
- private:
-  // The returned properties can assumed to be const and never change. As such the caller may cache
-  // them.
-  virtual PageSourceProperties properties() const = 0;
-
-  // Informs the backing source of a page request. The provider has ownership
-  // of |request| until the async request is cancelled.
-  virtual void SendAsyncRequest(PageRequest* request) = 0;
-  // Informs the backing source that a page request has been fulfilled. This
-  // must be called for all requests that are raised.
-  virtual void ClearAsyncRequest(PageRequest* request) = 0;
-  // Swaps the backing memory for a request. Assumes that |old|
-  // and |new_request| have the same type, offset, and length.
-  virtual void SwapAsyncRequest(PageRequest* old, PageRequest* new_req) = 0;
-  // Frees |pages|.
-  // This will assert unless is_handling_free is true, in which case this will make the pages FREE.
-  virtual void FreePages(VmPageDoublyLinkedList* pages) {
-    // If is_handling_free true, must implement FreePages().
-    ASSERT(false);
-  }
-  // For asserting purposes only.  This gives the PageProvider a chance to check that a page is
-  // consistent with any rules the PageProvider has re. which pages can go where in the VmCowPages.
-  // PhysicalPageProvider implements this to verify that page at offset makes sense with respect to
-  // phys_base_, since VmCowPages can't do that on its own due to lack of knowledge of phys_base_
-  // and lack of awareness of contiguous.
-  virtual bool DebugIsPageOk(vm_page_t* page, uint64_t offset) = 0;
-
-  // OnDetach is called once no more calls to SendAsyncRequest will be made. It will be called
-  // before OnClose and will only be called once.
-  virtual void OnDetach() = 0;
-  // After OnClose is called, no more calls will be made except for ::WaitOnEvent.
-  virtual void OnClose() = 0;
-
-  // Waits on an |event| associated with a page request. The waiting thread can return early from
-  // the wait due to a suspend signal only if |suspendable| is true.
-  virtual zx_status_t WaitOnEvent(Event* event, bool suspendable) = 0;
-
-  // Dumps relevant state for debugging purposes. The |max_items| parameter should be used to cap
-  // the number of elements printed from any kind of variable sized list to prevent spam.
-  virtual void Dump(uint depth, uint max_items) = 0;
-
-  // Retrieves the koid for this page provider, if it has one.
-  virtual ktl::optional<uint64_t> GetKoid() const { return ktl::nullopt; }
-
-  // Retrieves the debug name for this page provider, if it has one.
-  virtual void GetDebugName(char (&name)[ZX_MAX_NAME_LEN]) const { name[0] = '\0'; }
-
-  // Rust reaches the private virtual interface above through the cpp_page_provider_* shims in
-  // page_source_ffi.cc, which PageProviderFfi forwards on their behalf.
-  friend struct PageProviderFfi;
-};
 
 // A page source is responsible for fulfilling page requests from a VMO with backing pages.
 // The PageSource class mostly contains generic functionality around managing
@@ -222,16 +160,6 @@ class PageProvider : public fbl::RefCounted<PageProvider> {
 class PageSource final : public fbl::RefCounted<PageSource>, public fbl::Recyclable<PageSource> {
  public:
   PageSource() = delete;
-
-  // Creates a PageSource that forwards page requests to |page_provider|.
-  static zx::result<fbl::RefPtr<PageSource>> Create(fbl::RefPtr<PageProvider>&& page_provider) {
-    PageSource* ptr = nullptr;
-    zx_status_t status = rust_page_source_create(fbl::ExportToRawPtr(&page_provider), &ptr);
-    if (status != ZX_OK) {
-      return zx::error(status);
-    }
-    return zx::ok(fbl::ImportFromRawPtr(ptr));
-  }
 
   // Fails outstanding page requests in the range [offset, offset + len). Events associated with the
   // failed page requests are signaled with the |error_status|, and any waiting threads are
@@ -359,5 +287,9 @@ class MultiPageRequest {
   // address of this (only) member.
   [[maybe_unused]] OpaqueStorage<kMultiPageRequestSize, kMultiPageRequestAlign> storage_;
 };
+
+// The C++ shell is only storage for the Rust object, which lives at offset 0.
+static_assert(sizeof(MultiPageRequest) == kMultiPageRequestSize);
+static_assert(alignof(MultiPageRequest) == kMultiPageRequestAlign);
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_PAGE_SOURCE_H_

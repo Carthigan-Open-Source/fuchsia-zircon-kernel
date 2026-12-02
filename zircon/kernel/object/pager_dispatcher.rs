@@ -26,7 +26,7 @@ use zx_types::{
 };
 
 use super::pager_dispatcher_ffi::cpp_pager_dispatcher_create;
-use super::pager_proxy::{PagerProxy, PagerProxyStateMtxClass};
+use super::pager_proxy::{PagerProxy, PagerProxyMtxClass};
 use super::port_dispatcher::PortDispatcher;
 use super::{KernelHandle, Name};
 
@@ -68,7 +68,7 @@ pub struct PagerDispatcherState {
 
 // SAFETY: `PagerDispatcherState` contains `DoublyLinkedList<RefPtr<PagerProxy>>` which holds raw
 // node pointers internally and is therefore `!Send` and `!Sync` by default. All access to `proxies`
-// (and to the `PagerProxyState::node` of each linked proxy) is synchronized by `lock`.
+// (and to the `PagerProxy::node` of each linked proxy) is synchronized by `lock`.
 unsafe impl Send for PagerDispatcherState {}
 unsafe impl Sync for PagerDispatcherState {}
 
@@ -141,8 +141,12 @@ impl PagerDispatcher {
 
         // We are going to setup two objects that both need to point to each other. As such one of
         // the pointers must be bound 'late' and not in the constructor.
-        let proxy = PagerProxy::create(self, port, key, proxy_options)?;
-        let src = PageSource::create(PagerProxy::as_page_provider(proxy.clone()))?;
+        // SAFETY: `triggered_zero_handles` is false and `lock` is held until `proxy` is pushed onto
+        // this dispatcher's `proxies` below, so `on_zero_handles` will find it and call
+        // `on_dispatcher_close`, clearing its `pager`, before this dispatcher can be destroyed. On
+        // the error paths in between, the proxy is dropped while `self` is still borrowed.
+        let proxy = unsafe { PagerProxy::create(self, port, key, proxy_options) }?;
+        let src = PageSource::create(proxy.clone())?;
         // Now that PageSource has been created and has a reference to proxy we must setup expected
         // backlink in proxy. As such there must never be an early return added between here and
         // set_page_source_unchecked.
@@ -152,7 +156,7 @@ impl PagerDispatcher {
         // SAFETY: Called once immediately after construction, and `proxy` is pushed onto `proxies`
         // below so `on_zero_handles` is guaranteed to call `on_dispatcher_close` to break the
         // cycle.
-        unsafe { proxy.state().set_page_source_unchecked(src.clone()) };
+        unsafe { proxy.set_page_source_unchecked(src.clone()) };
 
         guard.as_mut().fields_mut().proxies.push_front(proxy);
         Ok(src)
@@ -165,10 +169,16 @@ impl PagerDispatcher {
     ///
     /// `proxy` must have been created by `self` (through `create_source`), so that if it is
     /// linked in any list, that list is this dispatcher's `proxies`.
+    ///
+    /// The returned `RefPtr` is rebuilt by `DoublyLinkedList::erase` from `proxy`, so it carries
+    /// the read-only provenance of that shared reference rather than that of the proxy's
+    /// allocation. The caller must not drop it while it may be the last reference to the proxy
+    /// without first remaking it from a pointer with the allocation's provenance (as
+    /// `PagerProxy::free` does).
     pub unsafe fn release_proxy(
         &self,
         proxy: &PagerProxy,
-        _proxy_token: &LockToken<'_, PagerProxyStateMtxClass>,
+        _proxy_token: &LockToken<'_, PagerProxyMtxClass>,
     ) -> Option<RefPtr<PagerProxy>> {
         ksync::lock!(let mut guard = self.state().lock_lock());
         let in_container = proxy.get_node().in_container();
@@ -206,7 +216,7 @@ impl PagerDispatcher {
             // and to preserve the lock order that PagerProxy locks are acquired before the
             // list lock.
             guard.as_mut().call_unlocked(|| {
-                proxy.state().on_dispatcher_close();
+                proxy.on_dispatcher_close();
             });
         }
     }
