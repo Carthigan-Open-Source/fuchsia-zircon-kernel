@@ -38,8 +38,7 @@ zr::static_assert!(offset_of!(SourceLocation, line) == 8);
 zr::static_assert!(offset_of!(SourceLocation, column) == 12);
 
 fn must_panic() -> bool {
-    BootOptions::as_ptr().is_null() // Anything so early it's not set yet panics.
-        || BootOptions::get().ubsan_action == CheckFailAction::Panic
+    BootOptions::get().ubsan_action == CheckFailAction::Panic
 }
 
 /// Starts a UBSan failure report (`ubsan::Report::Report`).

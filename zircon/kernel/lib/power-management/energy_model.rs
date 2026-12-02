@@ -1416,15 +1416,7 @@ pub fn set_rate_limits(cpu_mask_in: u64, min_rate: u64, max_rate: u64) -> Result
 #[cfg(not(feature = "userspace"))]
 #[inline]
 pub fn boot_boost_enabled() -> bool {
-    let boot_options = boot_options::BootOptions::as_ptr();
-    // SAFETY: `BootOptions::as_ptr()` returns either null (before boot options are published) or a
-    // properly aligned pointer to the initialized, immutable `'static` global `BootOptions` with no
-    // mutable aliases.
-    if let Some(boot_options) = unsafe { boot_options.as_ref() } {
-        boot_options.power_boot_boost
-    } else {
-        true
-    }
+    boot_options::BootOptions::get().power_boot_boost
 }
 
 /// Unit tests for the processor energy model.
