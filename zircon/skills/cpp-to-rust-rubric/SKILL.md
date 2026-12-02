@@ -2,17 +2,18 @@
 name: cpp-to-rust-rubric
 description: >
   Unified rubric, safety proof rules, patterns, and evaluation criteria for
-  porting Zircon C++ code to Rust and reviewing Zircon Rust code. Use when
-  authoring or reviewing Rust ports, FFI boundaries, or unsafe Rust in Zircon.
-  Don't use for non-Zircon userspace components or general FIDL services
-  outside Zircon.
+  porting Zircon C++ code to Rust, retiring transitional FFI shims and
+  layouts, and reviewing Zircon Rust code. Use when authoring or reviewing
+  Rust ports, FFI boundaries, FFI retirements, or unsafe Rust in Zircon. Don't
+  use for non-Zircon userspace components or general FIDL services outside
+  Zircon.
 ---
 
 # Zircon C++ to Rust Porting Rubric & Guidelines
 
 This skill documents the unified rubric, patterns, safety rules, and evaluation
-criteria for porting Zircon kernel and library code from C++ to Rust, as well as
-reviewing converted code.
+criteria for porting Zircon kernel and library code from C++ to Rust, retiring
+transitional FFI shims and layouts, and reviewing Zircon Rust code.
 
 It serves as the single source of truth for both **Coder agents** implementing
 the port and **Reviewer agents** evaluating the port.
@@ -504,6 +505,16 @@ pin_init!(Self {
   construct an object, the C++ function should include `<kernel/ffi.h>` and take
   `ffi::Uninitialized<T>*` instead of raw `T*`. Initialize the object in C++ via
   `handle_out->Initialize(...)`.
+- **Retiring Transitional FFI Shims & Layouts**: When removing C++ FFI shims
+  (`rust_*` / `cpp_*`) once callers move to Rust, also retire FFI holdovers in
+  the Rust API and representation: convert two-step initializers (`let mut x =
+  T::new(); T::initialize(&mut x, ...)?`) and `&mut T` out-parameters into
+  constructors returning `Result<Self, Status>` or `Option<Self>` by value (or
+  `PinInit` / `kalloc::Box` constructors when `Self` is `!Unpin` or too large
+  for the kernel stack, removing throwaway `new()` / `Default` states unless
+  independently needed), and replace obsolete `#[repr(C)]` annotations, FFI
+  span/slice shims, raw backing pointers, and layout `zr::static_assert!` checks
+  with idiomatic owned Rust types.
 
 ### 3.14. RAII Deferred Cleanup (`zr::defer`)
 
@@ -808,10 +819,13 @@ Reviewers and Coders must audit code against this checklist:
 47.  [ ] **Copied and Narrating Comments**: No comment copied from a neighboring
      block onto different code, no "ported from" notes, and no comment that
      describes or compares against C++ deleted by the same change.
-48.  [ ] **C-Style Out-Parameters on Rust Methods**: Rust methods do not retain
-     C-style `&mut T` out-parameters paired with `bool` or `Status` returns when
-     returning `Option<T>` or `Result<T, Status>` by value is possible (any
-     out-pointer adaptation belongs only in `rust_*` FFI trampolines).
+48.  [ ] **C-Style Out-Parameters or Unretired FFI Holdovers**: Rust methods
+     return `Option<T>` or `Result<T, Status>` by value rather than taking `&mut
+     T` out-parameters (adapting out-pointers only in `rust_*` FFI trampolines),
+     and CLs retiring C++ FFI shims also convert two-step `&mut Self`
+     initializers (and throwaway `Self::new()` callers) and FFI-only
+     `#[repr(C)]`/slice shims to idiomatic Rust constructors (or `PinInit` /
+     `kalloc::Box` when `!Unpin` or stack-constrained).
 49.  [ ] **Unnecessary Control-Flow Divergence or Ad-Hoc Caller Checks**: Ported
      functions and syscalls preserve the C++ control flow (including translating
      `Guard::CallUnlocked` directly to `guard.as_mut().call_unlocked(...)`
@@ -940,7 +954,10 @@ Reviewers and Coders must audit code against this checklist:
     C++ and justifying any ordering weaker than `SeqCst`), spin-wait loops
     (forbidding `core::hint::spin_loop()` in favor of `libarch::r#yield()`), and
     cross-CPU cache-line alignment. Insist on safe Rust alternatives where
-    possible, and verify callers are updated whenever `# Safety` is tightened.
+    possible, verify callers are updated whenever `# Safety` is tightened, and
+    check that FFI-retirement CLs convert `&mut Self` two-step initializers and
+    FFI layout shims into idiomatic Rust constructors (or `PinInit` /
+    `kalloc::Box` when `!Unpin` or stack-constrained).
 6.  **Evaluate against Rubric & Formatting**: Verify every item in Section 3 and
     Section 4, including checking for lines exceeding 100 characters in
     comments, strings, or macros.

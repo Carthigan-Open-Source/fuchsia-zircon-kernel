@@ -159,11 +159,14 @@ downstream subsystem stopped calling them.
     helpers/statics behind `#[cfg(ktest)]` or `#[cfg(target_arch = ...)]`
     (guarding non-arch C++ FFI headers/GN sources with `#ifndef ARCH_...` and
     `if (current_cpu != ...)`).
-2.  **Orphaned FFI-only parameters and conversion helpers**: Remove Rust helpers
-    or parameters that only existed to serve removed C++ FFI callers (e.g.,
-    C++-supplied `now` timestamps on `*_with_ticks` wrappers, unused
-    `as_raw`/`from_raw` methods, or unused parameters on manual `rust_*_init`
-    functions).
+2.  **Orphaned FFI-only parameters, two-step initializers, and conversion
+    helpers**: Remove Rust helpers or parameters that only existed to serve
+    removed C++ FFI callers (e.g., C++-supplied `now` timestamps on
+    `*_with_ticks` wrappers, unused `as_raw`/`from_raw` methods, or unused
+    parameters on manual `rust_*_init` functions), and retire FFI-shaped
+    two-step `&mut Self` initializers and FFI-only `#[repr(C)]`/slice shims on
+    surviving Rust types per Section 3.13 of
+    [cpp-to-rust-rubric](../../cpp-to-rust-rubric/SKILL.md).
 3.  **Layout-only C++ types and `OpaqueStorage`**: When C++ no longer
     constructs, embeds, or takes `sizeof(T)` of a ported type (only passing
     `T&`/`T*`) or no longer uses an auxiliary struct/enum across FFI (`Stats`,

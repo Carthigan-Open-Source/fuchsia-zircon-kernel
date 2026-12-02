@@ -1,18 +1,20 @@
 ---
 name: cpp-to-rust
 description: >
-  Workflow and instructions for orchestrating Coder and Reviewer agents to
-  port Zircon C++ code to Rust and verify the port against the C++ to Rust
-  rubric.
+  Orchestrates Coder and Reviewer subagents to port Zircon C++ code to Rust,
+  retire transitional C++ FFI shims, and verify changes against the Zircon C++
+  to Rust rubric. Use when porting Zircon kernel or library C++ code to Rust
+  or retiring FFI shims. Don't use for standalone code reviews without porting
+  (use `/review` or `kernel-review` instead) or non-Zircon Rust components.
 ---
 
 # C++ to Rust Porting Orchestration Workflow
 
 This skill describes the standard workflow for orchestrating a Coder agent and a
-Reviewer agent to perform C++ to Rust migrations in Zircon. This workflow
-ensures that the migration is driven by code review, safety analysis, and
-verification against the unified C++ to Rust rubric
-(`zircon/skills/cpp-to-rust-rubric/SKILL.md`).
+Reviewer agent to perform C++ to Rust migrations (and transitional FFI
+retirements) in Zircon. This workflow ensures that the migration is driven by
+code review, safety analysis, and verification against the unified C++ to Rust
+rubric ([cpp-to-rust-rubric](../cpp-to-rust-rubric/SKILL.md)).
 
 Editing actual in-tree repository files is an **integral, mandatory part** of
 the core loop. The Coder subagent must directly author and edit repository
@@ -163,6 +165,15 @@ Orchestrator **MUST** verify that actual repository files were modified:
       paths and git diff summary to the Reviewer.
 
 ### Step 5: Review Phase
+
+Note on FFI-retirement CLs: When retiring transitional C++ FFI shims and layouts
+(where C++ shims are removed rather than newly ported), `babeldiff` may report
+zero paired functions, which is expected. Still run `babeldiff` for its
+pairing-independent rubric lints (`stale-cpp-reference`, `unsafe-safety`, and
+`extern-signature`) and instruct the Reviewer to audit for leftover FFI
+holdovers (two-step `&mut Self` initializers, throwaway `Self::new()`, obsolete
+`#[repr(C)]`, FFI slice shims, and stale layout `zr::static_assert!` checks) per
+Section 3.13 of [cpp-to-rust-rubric](../cpp-to-rust-rubric/SKILL.md).
 
 Before messaging the Reviewer, run `babeldiff` on the working tree changes
 (build it first as described in `zircon/skills/babeldiff/SKILL.md`). The
