@@ -598,12 +598,16 @@ pub(super) unsafe fn free_svm_state() {
 /// `ExitCode::INTR` re-enabling host interrupts by dropping `AutoVmcb` before re-entering `VMRUN`
 /// so pending LAPIC interrupts are acknowledged and do not deadlock `sync_exec`), upon return no
 /// online CPU is executing a guest using pre-call NPT translations, and any future `VMRUN` on any
-/// online CPU will flush stale NPT TLB entries before executing any guest instruction:
+/// online CPU programs [`TlbControl::FLUSH_ASID`] (`0x03`) or [`TlbControl::FLUSH_ALL`] (`0x01`),
+/// invalidating both nested TLB entries and nested paging-structure cache entries (AMD APM Vol. 2
+/// Sections 15.16 and 15.25) before executing any guest instruction:
 ///
 /// - When `NUM_GUESTS > 0`, `sync_exec(MpIpiTarget::All, ...)` synchronously interrupts every
 ///   online CPU and advances its [`SvmPerCpuAsid`] generation before returning.
-/// - When `NUM_GUESTS == 0`, no SVM guest VCPUs are running, and [`alloc_svm_state`] invalidates
-///   every online CPU's [`SvmPerCpuAsid`] generation before any new guest can enter `VMRUN`.
+/// - When `NUM_GUESTS == 0`, no SVM guest VCPUs are running, and the guest lifecycle ensures
+///   `NUM_GUESTS` transitions `0 -> 1` in [`alloc_svm_state`] (invalidating every online CPU's
+///   [`SvmPerCpuAsid`] generation) before any new guest can enter `VMRUN`, with no concurrent NPT
+///   unmap during that `0 -> 1` transition on the same NPT.
 pub(in super::super::super) fn broadcast_svm_tlb_shootdown() {
     // Fast path when no SVM guests exist (note that an NPT aspace can outlive its Guest due to
     // userspace handles). Re-enabling SVM in `alloc_svm_state` invalidates every CPU's ASID

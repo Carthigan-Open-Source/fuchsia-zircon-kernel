@@ -26,7 +26,11 @@ use pin_init::{PinInit, pin_data, pin_init, pin_init_from_closure, pinned_drop};
 use zx_status::Status;
 
 use super::aspace_bindings;
-use super::feature::{self, BootStatic, X86_FEATURE_HUGE_PAGE, X86_FEATURE_SMEP, X86CpuidLeafNum};
+use super::feature::{
+    self, BootStatic, X86_FEATURE_HUGE_PAGE, X86_FEATURE_SMEP, X86_FEATURE_SVM, X86_FEATURE_SVM_NP,
+    X86_FEATURE_VMX, X86CpuidLeafNum,
+};
+use super::hypervisor::svm::cpu_state::broadcast_svm_tlb_shootdown;
 use super::hypervisor::vmx::invalidate::ept_pointer_from_pml4;
 use super::hypervisor::vmx::vmx_cpu_state::{broadcast_invept, vmx_ept_supports_large_pages};
 use super::ioport::{IoBitmap, clear_tss_io_bitmap, set_tss_io_bitmap};
@@ -82,6 +86,8 @@ define_kcounter!(
 );
 // Count of the number of times an EPT TLB invalidation got performed.
 define_kcounter!(EPT_TLB_INVALIDATIONS, "mmu.ept_tlb_invalidations", Sum);
+// Count of the number of times an NPT TLB invalidation got performed.
+define_kcounter!(NPT_TLB_INVALIDATIONS, "mmu.npt_tlb_invalidations", Sum);
 // Count the total number of context switches on the cpu
 define_kcounter!(CONTEXT_SWITCHES, "mmu.context_switches", Sum);
 // Count the total number of fast context switches on the cpu (using PCID feature)
@@ -108,6 +114,8 @@ pub const X86_MMU_PG_RW: u64 = aspace_bindings::kX86MmuPgRw;
 const X86_MMU_PG_U: u64 = aspace_bindings::kX86MmuPgU;
 /// Page table entry page size bit (`PS`).
 pub(super) const X86_MMU_PG_PS: u64 = aspace_bindings::kX86MmuPgPs;
+/// Page table entry accessed bit (`A`).
+pub(super) const X86_MMU_PG_A: u64 = aspace_bindings::kX86MmuPgA;
 /// Page table entry PAT bit for 4 KiB PTEs.
 const X86_MMU_PG_PTE_PAT: u64 = aspace_bindings::kX86MmuPgPtePat;
 /// Page table entry PAT bit for large/huge pages.
@@ -118,6 +126,14 @@ pub(super) const X86_MMU_PG_G: u64 = aspace_bindings::kX86MmuPgG;
 pub const X86_MMU_PG_NX: u64 = aspace_bindings::kX86MmuPgNx;
 /// Bitmask of x86-64 page table entry flag bits.
 pub const X86_FLAGS_MASK: u64 = aspace_bindings::kX86FlagsMask;
+/// Bitmask of x86-64 large-page entry flag bits (including the large PAT bit).
+pub(super) const X86_LARGE_FLAGS_MASK: u64 = aspace_bindings::kX86LargeFlagsMask;
+/// Physical frame mask for 4 KiB pages and non-terminal page table entries.
+pub(super) const X86_PG_FRAME: u64 = aspace_bindings::kX86PgFrame;
+/// Physical frame mask for 2 MiB large page entries.
+pub(super) const X86_LARGE_PAGE_FRAME: u64 = aspace_bindings::kX86LargePageFrame;
+/// Physical frame mask for 1 GiB huge page entries.
+pub(super) const X86_HUGE_PAGE_FRAME: u64 = aspace_bindings::kX86HugePageFrame;
 
 /// PTE PAT selector for write-back memory.
 const X86_MMU_PTE_PAT_WRITEBACK: u64 = aspace_bindings::kX86MmuPtePatWriteback;
@@ -784,12 +800,125 @@ impl MmuPolicy {
     }
 }
 
+// Compile-time verification that x86-64 intermediate, terminal, and PAT flag masks are disjoint
+// from physical frame masks at each page table level, and that `split_x86_large_flags` clears
+// `PS` and `LARGE_PAT` without touching 4 KiB frame bits.
+zr::static_assert!(((X86_MMU_PG_RW | X86_MMU_PG_U) & (X86_MMU_PG_PS | X86_PG_FRAME)) == 0);
+zr::static_assert!(
+    ((X86_MMU_PG_RW | X86_MMU_PG_U | X86_MMU_PG_G | X86_MMU_PG_NX | X86_MMU_PTE_PAT_MASK)
+        & X86_PG_FRAME)
+        == 0
+);
+zr::static_assert!(
+    ((X86_MMU_PG_RW | X86_MMU_PG_U | X86_MMU_PG_G | X86_MMU_PG_NX | X86_MMU_LARGE_PAT_MASK)
+        & X86_LARGE_PAGE_FRAME)
+        == 0
+);
+zr::static_assert!(
+    ((X86_MMU_PG_RW | X86_MMU_PG_U | X86_MMU_PG_G | X86_MMU_PG_NX | X86_MMU_LARGE_PAT_MASK)
+        & X86_HUGE_PAGE_FRAME)
+        == 0
+);
+zr::static_assert!((X86_MMU_PTE_PAT_WRITEBACK & !X86_MMU_PTE_PAT_MASK) == 0);
+zr::static_assert!((X86_MMU_PTE_PAT_UNCACHABLE & !X86_MMU_PTE_PAT_MASK) == 0);
+zr::static_assert!((X86_MMU_PTE_PAT_WRITE_COMBINING & !X86_MMU_PTE_PAT_MASK) == 0);
+zr::static_assert!((X86_MMU_LARGE_PAT_WRITEBACK & !X86_MMU_LARGE_PAT_MASK) == 0);
+zr::static_assert!((X86_MMU_LARGE_PAT_UNCACHABLE & !X86_MMU_LARGE_PAT_MASK) == 0);
+zr::static_assert!((X86_MMU_LARGE_PAT_WRITE_COMBINING & !X86_MMU_LARGE_PAT_MASK) == 0);
+zr::static_assert!(X86_MMU_PG_PS == X86_MMU_PG_PTE_PAT);
+zr::static_assert!((X86_MMU_PG_PTE_PAT & X86_PG_FRAME) == 0);
+zr::static_assert!((X86_LARGE_FLAGS_MASK & !X86_MMU_PG_LARGE_PAT & X86_PG_FRAME) == 0);
+zr::static_assert!((X86_LARGE_FLAGS_MASK & X86_LARGE_PAGE_FRAME) == 0);
+
+/// Encodes `ARCH_MMU_FLAG_CACHE_*` flags into x86-64 PAT PTE bits for `level`
+/// (shared by [`MmuPolicy`] and [`NptPolicy`]).
+///
+/// # Safety-usable invariant
+///
+/// For `PageTableLevel::PtL`, every bit set in the returned value lies within
+/// `X86_MMU_PTE_PAT_MASK` (disjoint from `X86_PG_FRAME`). For larger levels (`PdL`/`PdpL`), every
+/// bit set lies within `X86_MMU_LARGE_PAT_MASK` (disjoint from `X86_LARGE_PAGE_FRAME` and
+/// `X86_HUGE_PAGE_FRAME`).
+#[inline]
+fn pat_flags_from_mmu_flags(level: PageTableLevel, flags: ArchMmuFlags) -> PtFlags {
+    if level != PageTableLevel::PtL {
+        match flags & ARCH_MMU_FLAG_CACHE_MASK {
+            ARCH_MMU_FLAG_CACHED => X86_MMU_LARGE_PAT_WRITEBACK,
+            ARCH_MMU_FLAG_UNCACHED_DEVICE | ARCH_MMU_FLAG_UNCACHED => X86_MMU_LARGE_PAT_UNCACHABLE,
+            ARCH_MMU_FLAG_WRITE_COMBINING => X86_MMU_LARGE_PAT_WRITE_COMBINING,
+            _ => panic_unexpected_flags(PtFlags::from(flags)),
+        }
+    } else {
+        match flags & ARCH_MMU_FLAG_CACHE_MASK {
+            ARCH_MMU_FLAG_CACHED => X86_MMU_PTE_PAT_WRITEBACK,
+            ARCH_MMU_FLAG_UNCACHED_DEVICE | ARCH_MMU_FLAG_UNCACHED => X86_MMU_PTE_PAT_UNCACHABLE,
+            ARCH_MMU_FLAG_WRITE_COMBINING => X86_MMU_PTE_PAT_WRITE_COMBINING,
+            _ => panic_unexpected_flags(PtFlags::from(flags)),
+        }
+    }
+}
+
+/// Decodes x86-64 PAT bits in `flags` for `level` into `ARCH_MMU_FLAG_*` cache flags
+/// (shared by [`MmuPolicy`] and [`NptPolicy`]).
+#[inline]
+fn mmu_cache_flags_from_pat(level: PageTableLevel, flags: PtFlags) -> ArchMmuFlags {
+    if level != PageTableLevel::PtL {
+        match flags & X86_MMU_LARGE_PAT_MASK {
+            X86_MMU_LARGE_PAT_WRITEBACK => ARCH_MMU_FLAG_CACHED,
+            X86_MMU_LARGE_PAT_UNCACHABLE => ARCH_MMU_FLAG_UNCACHED,
+            X86_MMU_LARGE_PAT_WRITE_COMBINING => ARCH_MMU_FLAG_WRITE_COMBINING,
+            _ => panic_unexpected_flags(flags),
+        }
+    } else {
+        match flags & X86_MMU_PTE_PAT_MASK {
+            X86_MMU_PTE_PAT_WRITEBACK => ARCH_MMU_FLAG_CACHED,
+            X86_MMU_PTE_PAT_UNCACHABLE => ARCH_MMU_FLAG_UNCACHED,
+            X86_MMU_PTE_PAT_WRITE_COMBINING => ARCH_MMU_FLAG_WRITE_COMBINING,
+            _ => panic_unexpected_flags(flags),
+        }
+    }
+}
+
+/// Relocates x86-64 large-page flags when splitting a `PdL` (2 MiB) or `PdpL` (1 GiB) entry
+/// (shared by [`MmuPolicy`] and [`NptPolicy`]).
+///
+/// # Safety-usable invariant
+///
+/// For `PageTableLevel::PdL`, the returned value `out` satisfies
+/// `(out & !((flags & !(X86_MMU_PG_PS | X86_MMU_PG_LARGE_PAT)) | X86_MMU_PG_PTE_PAT)) == 0`
+/// (i.e. `out` is a bitmask subset of `(flags & !(PS | LARGE_PAT)) | PTE_PAT`: `LARGE_PAT` bit 12
+/// in `X86_PG_FRAME` is cleared and bit 7 `PS == PTE_PAT` is at most set). For
+/// `PageTableLevel::PdpL`, `out == flags`.
+#[inline]
+fn split_x86_large_flags(level: PageTableLevel, mut flags: PtFlags) -> PtFlags {
+    debug_assert!(level != PageTableLevel::Pml4L && level != PageTableLevel::PtL);
+    debug_assert!((flags & X86_MMU_PG_PS) != 0);
+    if level == PageTableLevel::PdL {
+        // Note: Clear PS before the check below; the PAT bit for a PTE is the
+        // same as the PS bit for a higher table entry.
+        flags &= !X86_MMU_PG_PS;
+
+        // If the larger page had the PAT flag set, make sure it's
+        // transferred to the different index for a PTE.
+        if (flags & X86_MMU_PG_LARGE_PAT) != 0 {
+            flags &= !X86_MMU_PG_LARGE_PAT;
+            flags |= X86_MMU_PG_PTE_PAT;
+        }
+    }
+    flags
+}
+
 // SAFETY:
-// - `intermediate_flags()` returns `X86_MMU_PG_RW | X86_MMU_PG_U` (neither `X86_MMU_PG_PS` nor
-//   any bit in `X86_PG_FRAME`).
-// - `terminal_flags()` sets only permission, global, NX, and level-appropriate PAT bits without
-//   overlapping physical frame bits, and `split_flags()` only clears `X86_MMU_PG_PS` and relocates
-//   `X86_MMU_PG_LARGE_PAT` to `X86_MMU_PG_PTE_PAT` at `PdL` without corrupting physical frame bits.
+// - `intermediate_flags()` returns `X86_MMU_PG_RW | X86_MMU_PG_U`, statically asserted disjoint
+//   from `X86_MMU_PG_PS | X86_PG_FRAME`.
+// - `terminal_flags()` sets only statically verified non-frame permission/global/NX bits plus
+//   `pat_flags_from_mmu_flags()` (whose safety-usable invariant guarantees non-overlap with
+//   level frame masks), and `split_flags()` delegates to `split_x86_large_flags()` (whose
+//   safety-usable invariant restricts outputs to `(flags & !(PS | LARGE_PAT)) | PTE_PAT` at `PdL`
+//   and `flags` at `PdpL`; since `X86PageTable` masks caller inputs with `X86_LARGE_FLAGS_MASK`
+//   and static assertions guarantee `(X86_LARGE_FLAGS_MASK & !X86_MMU_PG_LARGE_PAT & X86_PG_FRAME)
+//   == 0`, `(X86_LARGE_FLAGS_MASK & X86_LARGE_PAGE_FRAME) == 0`, and
+//   `(X86_MMU_PG_PTE_PAT & X86_PG_FRAME) == 0`, no child physical frame bits can be corrupted).
 // - `tlb_invalidate()` calls `mp::sync_exec`, synchronously invalidating all queued entries (or
 //   performing a full shootdown) on all affected CPUs and marking inactive CPUs' PCIDs dirty before
 //   returning.
@@ -848,49 +977,12 @@ unsafe impl PageTablePolicy for MmuPolicy {
             terminal_flags |= X86_MMU_PG_NX;
         }
 
-        if level != PageTableLevel::PtL {
-            match flags & ARCH_MMU_FLAG_CACHE_MASK {
-                ARCH_MMU_FLAG_CACHED => terminal_flags |= X86_MMU_LARGE_PAT_WRITEBACK,
-                ARCH_MMU_FLAG_UNCACHED_DEVICE | ARCH_MMU_FLAG_UNCACHED => {
-                    terminal_flags |= X86_MMU_LARGE_PAT_UNCACHABLE;
-                }
-                ARCH_MMU_FLAG_WRITE_COMBINING => {
-                    terminal_flags |= X86_MMU_LARGE_PAT_WRITE_COMBINING;
-                }
-                _ => panic_unexpected_flags(PtFlags::from(flags)),
-            }
-        } else {
-            match flags & ARCH_MMU_FLAG_CACHE_MASK {
-                ARCH_MMU_FLAG_CACHED => terminal_flags |= X86_MMU_PTE_PAT_WRITEBACK,
-                ARCH_MMU_FLAG_UNCACHED_DEVICE | ARCH_MMU_FLAG_UNCACHED => {
-                    terminal_flags |= X86_MMU_PTE_PAT_UNCACHABLE;
-                }
-                ARCH_MMU_FLAG_WRITE_COMBINING => {
-                    terminal_flags |= X86_MMU_PTE_PAT_WRITE_COMBINING;
-                }
-                _ => panic_unexpected_flags(PtFlags::from(flags)),
-            }
-        }
-
-        terminal_flags
+        terminal_flags | pat_flags_from_mmu_flags(level, flags)
     }
 
-    fn split_flags(&self, level: PageTableLevel, mut flags: PtFlags) -> PtFlags {
-        debug_assert!(level != PageTableLevel::Pml4L && level != PageTableLevel::PtL);
-        debug_assert!((flags & X86_MMU_PG_PS) != 0);
-        if level == PageTableLevel::PdL {
-            // Note: Clear PS before the check below; the PAT bit for a PTE is the
-            // same as the PS bit for a higher table entry.
-            flags &= !X86_MMU_PG_PS;
-
-            // If the larger page had the PAT flag set, make sure it's
-            // transferred to the different index for a PTE.
-            if (flags & X86_MMU_PG_LARGE_PAT) != 0 {
-                flags &= !X86_MMU_PG_LARGE_PAT;
-                flags |= X86_MMU_PG_PTE_PAT;
-            }
-        }
-        flags
+    #[inline]
+    fn split_flags(&self, level: PageTableLevel, flags: PtFlags) -> PtFlags {
+        split_x86_large_flags(level, flags)
     }
 
     /// # Safety
@@ -922,22 +1014,7 @@ unsafe impl PageTablePolicy for MmuPolicy {
             mmu_flags |= ARCH_MMU_FLAG_PERM_EXECUTE;
         }
 
-        if level != PageTableLevel::PtL {
-            match flags & X86_MMU_LARGE_PAT_MASK {
-                X86_MMU_LARGE_PAT_WRITEBACK => mmu_flags |= ARCH_MMU_FLAG_CACHED,
-                X86_MMU_LARGE_PAT_UNCACHABLE => mmu_flags |= ARCH_MMU_FLAG_UNCACHED,
-                X86_MMU_LARGE_PAT_WRITE_COMBINING => mmu_flags |= ARCH_MMU_FLAG_WRITE_COMBINING,
-                _ => panic_unexpected_flags(flags),
-            }
-        } else {
-            match flags & X86_MMU_PTE_PAT_MASK {
-                X86_MMU_PTE_PAT_WRITEBACK => mmu_flags |= ARCH_MMU_FLAG_CACHED,
-                X86_MMU_PTE_PAT_UNCACHABLE => mmu_flags |= ARCH_MMU_FLAG_UNCACHED,
-                X86_MMU_PTE_PAT_WRITE_COMBINING => mmu_flags |= ARCH_MMU_FLAG_WRITE_COMBINING,
-                _ => panic_unexpected_flags(flags),
-            }
-        }
-        mmu_flags
+        mmu_flags | mmu_cache_flags_from_pat(level, flags)
     }
 }
 
@@ -992,6 +1069,16 @@ impl X86PageTable<MmuPolicy> {
     }
 }
 
+/// Returns whether `vaddr` is a page-aligned unsigned 48-bit guest physical address in
+/// `[0, 1 << MMU_GUEST_SIZE_SHIFT)` (shared by both EPT and NPT guest policies, where bit 47 is
+/// the top PML4 index bit without canonical sign-extension).
+#[inline]
+const fn guest_check_vaddr(vaddr: VAddr) -> bool {
+    // Both `EptPolicy::top_level()` and `NptPolicy::top_level()` are 4-level (`Pml4L`, 48-bit).
+    zr::static_assert!(super::MMU_GUEST_SIZE_SHIFT == 48);
+    page::is_page_rounded(vaddr.0) && vaddr.0 < (1usize << super::MMU_GUEST_SIZE_SHIFT)
+}
+
 /// Policy for Intel's Extended Page Tables (EPT), for use in virtualization.
 struct EptPolicy;
 
@@ -1031,7 +1118,7 @@ impl EptPolicy {
 //   disabled on all CPUs so no EPT translations are active, and re-enabling VMX performs a global
 //   context invalidation before any guest runs.
 unsafe impl PageTablePolicy for EptPolicy {
-    type Context = X86ArchVmAspace;
+    type Context = ();
     const SUPPORTS_UNIFIED: bool = false;
 
     #[inline]
@@ -1051,7 +1138,7 @@ unsafe impl PageTablePolicy for EptPolicy {
 
     #[inline]
     fn check_vaddr(&self, vaddr: VAddr) -> bool {
-        x86_mmu_check_vaddr(vaddr.0)
+        guest_check_vaddr(vaddr)
     }
 
     #[inline]
@@ -1139,24 +1226,239 @@ unsafe impl PageTablePolicy for EptPolicy {
     }
 }
 
-/// Embedded storage holding either a standard MMU page table or a guest EPT page table in place.
+/// Policy for AMD's Nested Page Tables (NPT), for use in SVM virtualization.
+struct NptPolicy;
+
+impl NptPolicy {
+    /// Out-of-line implementation of [`PageTablePolicy::tlb_invalidate`] taking no arguments so
+    /// callers need not pass unused registers.
+    #[inline(never)]
+    fn tlb_invalidate_impl() {
+        NPT_TLB_INVALIDATIONS.add(1);
+
+        // AMD SVM has no host-mode INVEPT equivalent; guest NPT translations are tagged by ASID
+        // and flushed on VMRUN. Broadcast an IPI to all CPUs when any SVM guest exists to force
+        // running VCPUs out of VMRUN and invalidate every CPU's per-CPU ASID generation.
+        //
+        // Like `EptPolicy`, this targets all online CPUs because we do not know which CPUs hold
+        // active or ASID-cached translations for this NPT (`active_cpus()` is only updated by
+        // `context_switch`, which does not run for guest aspaces, and NPT translations can remain
+        // cached under stale ASIDs even while a VCPU is not executing). NPT unmap/protect
+        // operations should be rare and off hot paths, so invalidating all CPUs avoids per-NPT
+        // active-CPU tracking for now.
+        // Future optimization: track which CPUs the VCPUs using this NPT have run on and only IPI
+        // that subset (same trade-off as `EptPolicy::tlb_invalidate_impl`).
+        broadcast_svm_tlb_shootdown();
+    }
+}
+
+// SAFETY:
+// - `SUPPORTS_UNIFIED` is `false`, and `NptPolicy` page tables are never initialized as
+//   `Restricted`, `Shared`, or `Unified`.
+// - `intermediate_flags()` returns `X86_MMU_PG_RW | X86_MMU_PG_U`, statically asserted disjoint
+//   from `X86_MMU_PG_PS | X86_PG_FRAME`.
+// - `terminal_flags()` sets only statically verified non-frame bits (`X86_MMU_PG_U`,
+//   `X86_MMU_PG_RW`, `X86_MMU_PG_NX`; `X86_MMU_PG_G` is intentionally left clear) plus
+//   `pat_flags_from_mmu_flags()` (whose safety-usable invariant guarantees non-overlap with
+//   level frame masks), and `split_flags()` delegates to `split_x86_large_flags()` (whose
+//   safety-usable invariant restricts outputs to `(flags & !(PS | LARGE_PAT)) | PTE_PAT` at `PdL`
+//   and `flags` at `PdpL`; since `X86PageTable` masks caller inputs with `X86_LARGE_FLAGS_MASK`
+//   and static assertions guarantee `(X86_LARGE_FLAGS_MASK & !X86_MMU_PG_LARGE_PAT & X86_PG_FRAME)
+//   == 0`, `(X86_LARGE_FLAGS_MASK & X86_LARGE_PAGE_FRAME) == 0`, and
+//   `(X86_MMU_PG_PTE_PAT & X86_PG_FRAME) == 0`, no child physical frame bits can be corrupted).
+// - `tlb_invalidate()` calls `broadcast_svm_tlb_shootdown()`. Provided SVM guests and VCPUs uphold
+//   `broadcast_svm_tlb_shootdown()`'s `# Safety-usable invariant` (`svm/cpu_state.rs`) and
+//   `svm_enter_asm`'s `# Safety` preconditions (`svm/state.rs`):
+//   - SVM is enabled on all online CPUs via `alloc_svm_state()` with no CPU unplug or
+//     hotplug-online until `free_svm_state()`;
+//   - every guest VMCB enables `INTERCEPT_MISC1_INTR` and `IntCtl::V_INTR_MASKING` (so
+//     `sync_exec(All)` forces running VCPUs out of `VMRUN`);
+//   - every `VMRUN` holds interrupts disabled continuously from `assign_asid()` through
+//     `clgi`/`vmrun`, clears `VMCB_CLEAN_ASID` / `control.clean` per `clean_all`, calls
+//     `note_tlb_flushed()` only after non-`INVALID`/`BUSY` exits, and re-enables host interrupts
+//     on `ExitCode::INTR`; and
+//   - the guest lifecycle ensures `NUM_GUESTS` transitions `0 -> 1` in `alloc_svm_state()` before
+//     any guest can enter `VMRUN` with no concurrent NPT unmap during that transition on the same
+//     NPT.
+//   Under those conditions, `broadcast_svm_tlb_shootdown()` guarantees upon return that no online
+//   CPU is executing a guest using pre-call NPT translations and every future `VMRUN` programs
+//   `TlbControl::FLUSH_ASID` (`0x03`) or `TlbControl::FLUSH_ALL` (`0x01`), invalidating both
+//   nested TLBs and nested paging-structure caches (AMD APM Vol. 2 Sections 15.16 and 15.25)
+//   before executing any guest instruction, while host mode uses ASID 0 without NPT so queued
+//   pages are safe to free in `ConsistencyManager::drop`.
+unsafe impl PageTablePolicy for NptPolicy {
+    type Context = ();
+    const SUPPORTS_UNIFIED: bool = false;
+
+    #[inline]
+    fn top_level(&self) -> PageTableLevel {
+        // AMD APM Vol. 2 Section 15.25.3: nested paging always uses the host paging depth (4-level
+        // today; 5-level if host `CR4.LA57` is enabled).
+        debug_assert!(!CR4.read().la57());
+        PageTableLevel::Pml4L
+    }
+
+    #[inline]
+    fn allowed_flags(&self, flags: ArchMmuFlags) -> bool {
+        (flags & ARCH_MMU_FLAG_PERM_READ) != 0
+    }
+
+    #[inline]
+    fn check_paddr(&self, paddr: PAddr) -> bool {
+        x86_mmu_check_paddr(paddr.0)
+    }
+
+    #[inline]
+    fn check_vaddr(&self, vaddr: VAddr) -> bool {
+        guest_check_vaddr(vaddr)
+    }
+
+    #[inline]
+    fn supports_page_size(&self, level: PageTableLevel) -> bool {
+        debug_assert!(level != PageTableLevel::PtL);
+        match level {
+            PageTableLevel::PdL => true,
+            PageTableLevel::PdpL => supports_huge_pages(),
+            PageTableLevel::Pml4L => false,
+            PageTableLevel::PtL => panic_unreachable_supports_page_size(),
+        }
+    }
+
+    #[inline]
+    fn intermediate_flags(&self) -> IntermediatePtFlags {
+        // AMD APM Vol. 2 Section 15.25.5: all nested page-table walks are treated as user-mode
+        // accesses, so `U/S = 1` is mandatory on every intermediate and terminal entry.
+        X86_MMU_PG_RW | X86_MMU_PG_U
+    }
+
+    fn terminal_flags(&self, level: PageTableLevel, flags: ArchMmuFlags) -> PtFlags {
+        // AMD APM Vol. 2 Section 15.25.5: `U/S = 1` is mandatory on all nested PTEs. `G` is
+        // meaningless for per-ASID nested translations and is intentionally left clear.
+        let mut terminal_flags: PtFlags = X86_MMU_PG_U;
+
+        if (flags & ARCH_MMU_FLAG_PERM_WRITE) != 0 {
+            terminal_flags |= X86_MMU_PG_RW;
+        }
+        if (flags & ARCH_MMU_FLAG_PERM_EXECUTE) == 0 {
+            terminal_flags |= X86_MMU_PG_NX;
+        }
+
+        terminal_flags | pat_flags_from_mmu_flags(level, flags)
+    }
+
+    #[inline]
+    fn split_flags(&self, level: PageTableLevel, flags: PtFlags) -> PtFlags {
+        split_x86_large_flags(level, flags)
+    }
+
+    /// # Safety
+    ///
+    /// Caller must uphold the preconditions of [`PageTablePolicy::tlb_invalidate`].
+    #[inline]
+    unsafe fn tlb_invalidate(
+        &self,
+        _pt: &X86PageTable<Self>,
+        _token: &LockToken<'_, X86PageTableLockClass<Self>>,
+        pending: &PendingTlbInvalidation,
+    ) {
+        debug_assert!(pending.count() != 0 || pending.full_shootdown);
+        Self::tlb_invalidate_impl();
+    }
+
+    #[inline]
+    fn pt_flags_to_mmu_flags(&self, flags: PtFlags, level: PageTableLevel) -> ArchMmuFlags {
+        // Omit `ARCH_MMU_FLAG_PERM_USER` even though `X86_MMU_PG_U` is unconditionally set in
+        // hardware NPT entries so `ArchVmAspace::query()` round-trips mapped flags cleanly.
+        let mut mmu_flags: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ;
+
+        if (flags & X86_MMU_PG_RW) != 0 {
+            mmu_flags |= ARCH_MMU_FLAG_PERM_WRITE;
+        }
+        if (flags & X86_MMU_PG_NX) == 0 {
+            mmu_flags |= ARCH_MMU_FLAG_PERM_EXECUTE;
+        }
+
+        mmu_flags | mmu_cache_flags_from_pat(level, flags)
+    }
+}
+
+/// Computes the guest [`PageTableKind`] (`Ept` or `Npt`) from cached CPU feature flags.
+///
+/// Prefer Intel VMX/EPT whenever `vmx` is true so page-table formatting matches the VMX backend on
+/// CPUs advertising both `VMX` and `SVM`. Require both `svm` and `svm_np` (Nested Paging) so CPUs
+/// exposing base SVM without nested paging fall back to `Ept`.
+#[inline]
+const fn guest_page_table_kind(vmx: bool, svm: bool, svm_np: bool) -> PageTableKind {
+    if !vmx && svm && svm_np { PageTableKind::Npt } else { PageTableKind::Ept }
+}
+
+/// Returns the guest [`PageTableKind`] (`Npt` or `Ept`) used on this CPU.
+///
+/// Short-circuits `X86_FEATURE_SVM` behind `!X86_FEATURE_VMX` and `X86_FEATURE_SVM_NP` behind
+/// `X86_FEATURE_SVM` because CPUID leaf `0x8000_000A` is reserved when `X86_FEATURE_SVM == 0`
+/// (see `feature.rs`). When enabling AMD SVM, the hypervisor backend **must** reject guest
+/// creation if mandatory SVM features are absent while VMX is also unsupported, so `VMCB.n_cr3` /
+/// VMCS `EPTP` always match [`X86ArchVmAspace`].
+#[inline]
+fn host_guest_page_table_kind() -> PageTableKind {
+    let vmx = feature::x86_feature_test(X86_FEATURE_VMX);
+    let svm = !vmx && feature::x86_feature_test(X86_FEATURE_SVM);
+    let svm_np = svm && feature::x86_feature_test(X86_FEATURE_SVM_NP);
+    guest_page_table_kind(vmx, svm, svm_np)
+}
+
+/// Active translation table flavor stored inside [`PageTableStorage`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageTableKind {
+    Mmu = 0,
+    Ept = 1,
+    Npt = 2,
+}
+
+/// Embedded storage holding an MMU, Intel EPT, or AMD NPT page table in place.
 union PageTableStorage {
     mmu: ManuallyDrop<X86PageTable<MmuPolicy>>,
     ept: ManuallyDrop<X86PageTable<EptPolicy>>,
+    npt: ManuallyDrop<X86PageTable<NptPolicy>>,
 }
 
-/// Borrowed typed view into a [`PageTable`]'s active MMU or EPT variant.
+/// Borrowed typed view into a [`PageTable`]'s active MMU, EPT, or NPT variant.
 enum PageTableRef<'a> {
     Mmu(&'a X86PageTable<MmuPolicy>),
     Ept(&'a X86PageTable<EptPolicy>),
+    Npt(&'a X86PageTable<NptPolicy>),
 }
 
-/// Tagged, pinned in-place container for either an MMU or EPT [`X86PageTable`].
+/// Dispatches an operation on [`PageTable`]'s active variant via [`PageTable::as_ref`], keeping
+/// the rare guest (`Ept`/`Npt`) arms marked cold so LLVM keeps `Mmu` on the fall-through path.
+macro_rules! dispatch_pt {
+    ($pt:expr, |$binding:ident| $body:expr) => {{
+        match $pt.as_ref() {
+            PageTableRef::Mmu($binding) => $body,
+            PageTableRef::Ept($binding) => {
+                core::hint::cold_path();
+                $body
+            }
+            PageTableRef::Npt($binding) => {
+                core::hint::cold_path();
+                $body
+            }
+        }
+    }};
+}
+
+/// Tagged, pinned in-place container for an MMU, EPT, or NPT [`X86PageTable`].
 #[pin_data(PinnedDrop)]
 struct PageTable {
+    // Safety invariant: `storage.<variant>` is initialized iff `kind == PageTableKind::<Variant>`
+    // (`mmu` for `Mmu`, `ept` for `Ept`, `npt` for `Npt`), and remains live and pinned in place
+    // from `PageTable::init` until dropped once in `PinnedDrop::drop`.
     #[pin]
     storage: PageTableStorage,
-    is_ept: bool,
+    // Safety invariant: Identifies the initialized union variant in `storage` and is never mutated
+    // after `PageTable::init` completes until `PinnedDrop::drop`.
+    kind: PageTableKind,
     /// Ensures `PageTable` is `!Unpin` independently of `PageTableStorage`'s union fields while
     /// remaining FFI-safe (`PhantomData<PhantomPinned>` inherits `!Unpin` from `PhantomPinned`).
     #[pin]
@@ -1164,34 +1466,50 @@ struct PageTable {
 }
 
 impl PageTable {
-    /// Initializes either an MMU or EPT [`X86PageTable`] strictly in place based on `is_ept`.
+    /// Initializes an MMU, EPT, or NPT [`X86PageTable`] strictly in place based on `kind`.
     ///
     /// # Safety
     ///
     /// `test_paf` must satisfy [`X86PageTable::new_init`]'s PMM page-allocation contract.
     unsafe fn init(
-        is_ept: bool,
+        kind: PageTableKind,
         use_global_mappings: bool,
         test_paf: Option<PageAllocFn>,
     ) -> impl PinInit<Self> {
         // SAFETY: `pin_init_from_closure` guarantees `slot` is valid, properly aligned storage for
         // `Self` that remains pinned until `PinnedDrop::drop` runs, and caller guarantees
-        // `test_paf` satisfies `X86PageTable::new_init`'s PMM contract. All fields (`is_ept`,
-        // `_pinned`, and the selected union variant) are initialized in place before returning
-        // `Ok(())`.
+        // `test_paf` satisfies `X86PageTable::new_init`'s PMM contract. Because `ManuallyDrop<T>`
+        // is `#[repr(transparent)]`, casting `*mut ManuallyDrop<X86PageTable<P>>` to
+        // `*mut X86PageTable<P>` yields a valid, aligned pointer to the selected union variant's
+        // inner storage. All fields (`kind`, `_pinned`, and the selected union variant) are
+        // initialized in place before returning `Ok(())`.
         unsafe {
             pin_init_from_closure(move |slot: *mut Self| {
-                (&raw mut (*slot).is_ept).write(is_ept);
+                (&raw mut (*slot).kind).write(kind);
                 (&raw mut (*slot)._pinned).write(PhantomData);
                 let storage_ptr = &raw mut (*slot).storage;
-                if is_ept {
-                    let field: *mut X86PageTable<EptPolicy> = (&raw mut (*storage_ptr).ept).cast();
-                    let Ok(()) = X86PageTable::new_init(EptPolicy, test_paf).__pinned_init(field);
-                } else {
-                    let field: *mut X86PageTable<MmuPolicy> = (&raw mut (*storage_ptr).mmu).cast();
-                    let Ok(()) =
-                        X86PageTable::new_init(MmuPolicy::new(use_global_mappings), test_paf)
-                            .__pinned_init(field);
+                match kind {
+                    PageTableKind::Mmu => {
+                        let field: *mut X86PageTable<MmuPolicy> =
+                            (&raw mut (*storage_ptr).mmu).cast();
+                        let Ok(()) =
+                            X86PageTable::new_init(MmuPolicy::new(use_global_mappings), test_paf)
+                                .__pinned_init(field);
+                    }
+                    PageTableKind::Ept => {
+                        core::hint::cold_path();
+                        let field: *mut X86PageTable<EptPolicy> =
+                            (&raw mut (*storage_ptr).ept).cast();
+                        let Ok(()) =
+                            X86PageTable::new_init(EptPolicy, test_paf).__pinned_init(field);
+                    }
+                    PageTableKind::Npt => {
+                        core::hint::cold_path();
+                        let field: *mut X86PageTable<NptPolicy> =
+                            (&raw mut (*storage_ptr).npt).cast();
+                        let Ok(()) =
+                            X86PageTable::new_init(NptPolicy, test_paf).__pinned_init(field);
+                    }
                 }
                 Ok(())
             })
@@ -1201,12 +1519,22 @@ impl PageTable {
     /// Returns a borrowed typed view of the active page table variant.
     #[inline]
     fn as_ref(&self) -> PageTableRef<'_> {
-        if self.is_ept {
-            // SAFETY: `self.is_ept` guarantees the `ept` union variant is active and initialized.
-            PageTableRef::Ept(unsafe { &self.storage.ept })
-        } else {
-            // SAFETY: `!self.is_ept` guarantees the `mmu` union variant is active and initialized.
-            PageTableRef::Mmu(unsafe { &self.storage.mmu })
+        match self.kind {
+            // SAFETY: `PageTable`'s safety invariant guarantees `self.kind` matches the
+            // initialized union variant.
+            PageTableKind::Mmu => PageTableRef::Mmu(unsafe { &self.storage.mmu }),
+            PageTableKind::Ept => {
+                core::hint::cold_path();
+                // SAFETY: `PageTable`'s safety invariant guarantees `self.kind` matches the
+                // initialized union variant.
+                PageTableRef::Ept(unsafe { &self.storage.ept })
+            }
+            PageTableKind::Npt => {
+                core::hint::cold_path();
+                // SAFETY: `PageTable`'s safety invariant guarantees `self.kind` matches the
+                // initialized union variant.
+                PageTableRef::Npt(unsafe { &self.storage.npt })
+            }
         }
     }
 
@@ -1215,53 +1543,35 @@ impl PageTable {
     fn as_mmu(&self) -> Option<&X86PageTable<MmuPolicy>> {
         match self.as_ref() {
             PageTableRef::Mmu(mmu) => Some(mmu),
-            PageTableRef::Ept(_) => None,
-        }
-    }
-
-    /// Returns a shared reference to the inner EPT page table if this is an EPT page table.
-    #[inline]
-    fn as_ept(&self) -> Option<&X86PageTable<EptPolicy>> {
-        match self.as_ref() {
-            PageTableRef::Ept(ept) => Some(ept),
-            PageTableRef::Mmu(_) => None,
+            PageTableRef::Ept(_) | PageTableRef::Npt(_) => {
+                core::hint::cold_path();
+                None
+            }
         }
     }
 
     /// Returns the root physical address of the active page table.
     #[inline]
     fn phys(&self) -> PAddr {
-        match self.as_ref() {
-            PageTableRef::Ept(ept) => ept.phys(),
-            PageTableRef::Mmu(mmu) => mmu.phys(),
-        }
+        dispatch_pt!(self, |pt| pt.phys())
     }
 
     /// Returns whether the active page table has role `Shared`.
     #[inline]
     fn is_shared(&self) -> bool {
-        match self.as_ref() {
-            PageTableRef::Ept(ept) => ept.is_shared(),
-            PageTableRef::Mmu(mmu) => mmu.is_shared(),
-        }
+        dispatch_pt!(self, |pt| pt.is_shared())
     }
 
     /// Returns whether the active page table has role `Restricted`.
     #[inline]
     fn is_restricted(&self) -> bool {
-        match self.as_ref() {
-            PageTableRef::Ept(ept) => ept.is_restricted(),
-            PageTableRef::Mmu(mmu) => mmu.is_restricted(),
-        }
+        dispatch_pt!(self, |pt| pt.is_restricted())
     }
 
     /// Returns whether the active page table has role `Unified`.
     #[inline]
     fn is_unified(&self) -> bool {
-        match self.as_ref() {
-            PageTableRef::Ept(ept) => ept.is_unified(),
-            PageTableRef::Mmu(mmu) => mmu.is_unified(),
-        }
+        dispatch_pt!(self, |pt| pt.is_unified())
     }
 
     /// Returns references to the constituent `(shared, restricted)` MMU page tables if this is a
@@ -1293,12 +1603,7 @@ impl PageTable {
         existing_action: ExistingEntryAction,
     ) -> Result<(), Status> {
         // SAFETY: Preconditions forwarded from caller.
-        unsafe {
-            match self.as_ref() {
-                PageTableRef::Ept(ept) => ept.map_pages(vaddr, phys, mmu_flags, existing_action),
-                PageTableRef::Mmu(mmu) => mmu.map_pages(vaddr, phys, mmu_flags, existing_action),
-            }
-        }
+        dispatch_pt!(self, |pt| unsafe { pt.map_pages(vaddr, phys, mmu_flags, existing_action) })
     }
 
     /// Maps `count` contiguous pages starting at `paddr` to `vaddr`.
@@ -1315,12 +1620,7 @@ impl PageTable {
         mmu_flags: ArchMmuFlags,
     ) -> Result<(), Status> {
         // SAFETY: Preconditions forwarded from caller.
-        unsafe {
-            match self.as_ref() {
-                PageTableRef::Ept(ept) => ept.map_pages_contiguous(vaddr, paddr, count, mmu_flags),
-                PageTableRef::Mmu(mmu) => mmu.map_pages_contiguous(vaddr, paddr, count, mmu_flags),
-            }
-        }
+        dispatch_pt!(self, |pt| unsafe { pt.map_pages_contiguous(vaddr, paddr, count, mmu_flags) })
     }
 
     /// Unmaps `count` pages starting at `vaddr`.
@@ -1336,12 +1636,7 @@ impl PageTable {
         unmap_options: ArchUnmapOptions,
     ) -> Result<(), Status> {
         // SAFETY: Preconditions forwarded from caller.
-        unsafe {
-            match self.as_ref() {
-                PageTableRef::Ept(ept) => ept.unmap_pages(vaddr, count, unmap_options),
-                PageTableRef::Mmu(mmu) => mmu.unmap_pages(vaddr, count, unmap_options),
-            }
-        }
+        dispatch_pt!(self, |pt| unsafe { pt.unmap_pages(vaddr, count, unmap_options) })
     }
 
     /// Updates permissions on `count` pages starting at `vaddr`.
@@ -1357,12 +1652,7 @@ impl PageTable {
         mmu_flags: ArchMmuFlags,
     ) -> Result<(), Status> {
         // SAFETY: Preconditions forwarded from caller.
-        unsafe {
-            match self.as_ref() {
-                PageTableRef::Ept(ept) => ept.protect_pages(vaddr, count, mmu_flags),
-                PageTableRef::Mmu(mmu) => mmu.protect_pages(vaddr, count, mmu_flags),
-            }
-        }
+        dispatch_pt!(self, |pt| unsafe { pt.protect_pages(vaddr, count, mmu_flags) })
     }
 
     /// Queries the physical address and/or MMU flags mapped at `vaddr`.
@@ -1372,6 +1662,12 @@ impl PageTable {
     /// Caller must uphold [`X86PageTable::query_vaddr`] preconditions (`!self.is_unified()` and,
     /// when initialized with a non-null root table, `vaddr` within this page table's own
     /// non-aliased range).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When this returns `Ok(())`, every `Some` `MaybeUninit` out-parameter (`out_paddr` and/or
+    /// `out_flags`) has been initialized with the queried value (so callers may safely call
+    /// `MaybeUninit::assume_init`).
     #[inline]
     unsafe fn query_vaddr(
         &self,
@@ -1380,12 +1676,7 @@ impl PageTable {
         out_flags: Option<&mut MaybeUninit<ArchMmuFlags>>,
     ) -> Result<(), Status> {
         // SAFETY: Preconditions forwarded from caller.
-        unsafe {
-            match self.as_ref() {
-                PageTableRef::Ept(ept) => ept.query_vaddr(vaddr, out_paddr, out_flags),
-                PageTableRef::Mmu(mmu) => mmu.query_vaddr(vaddr, out_paddr, out_flags),
-            }
-        }
+        dispatch_pt!(self, |pt| unsafe { pt.query_vaddr(vaddr, out_paddr, out_flags) })
     }
 
     /// Harvests accessed flags across `count` pages starting at `vaddr`.
@@ -1402,31 +1693,44 @@ impl PageTable {
         terminal_action: TerminalAction,
     ) -> Result<(), Status> {
         // SAFETY: Preconditions forwarded from caller.
-        unsafe {
-            match self.as_ref() {
-                PageTableRef::Ept(ept) => {
-                    ept.harvest_accessed(vaddr, count, non_terminal_action, terminal_action)
-                }
-                PageTableRef::Mmu(mmu) => {
-                    mmu.harvest_accessed(vaddr, count, non_terminal_action, terminal_action)
-                }
-            }
-        }
+        dispatch_pt!(self, |pt| unsafe {
+            pt.harvest_accessed(vaddr, count, non_terminal_action, terminal_action)
+        })
+    }
+
+    /// Destroys the active page table.
+    ///
+    /// # Safety
+    ///
+    /// Caller must uphold [`X86PageTable::destroy`] preconditions.
+    #[inline]
+    unsafe fn destroy(&self, base: VAddr, size: usize) {
+        // SAFETY: Preconditions forwarded from caller.
+        dispatch_pt!(self, |pt| unsafe { pt.destroy(base, size) })
     }
 }
 
 #[pinned_drop]
 impl PinnedDrop for PageTable {
     fn drop(self: Pin<&mut Self>) {
-        // SAFETY: `self.is_ept` selects the initialized union variant, and `PinnedDrop::drop` runs
-        // at most once with exclusive access.
+        // SAFETY: `PageTable`'s safety invariant guarantees `self.kind` identifies the initialized
+        // union variant, and `PinnedDrop::drop` runs at most once with exclusive access. Calling
+        // `this.storage.get_unchecked_mut()` upholds `Pin`'s invariant because `storage` is never
+        // moved or overwritten; the active `!Unpin` `X86PageTable` is dropped strictly in place
+        // via `ManuallyDrop::drop` and never accessed again.
         unsafe {
             let this = self.project();
             let storage = this.storage.get_unchecked_mut();
-            if *this.is_ept {
-                ManuallyDrop::drop(&mut storage.ept);
-            } else {
-                ManuallyDrop::drop(&mut storage.mmu);
+            match *this.kind {
+                PageTableKind::Mmu => ManuallyDrop::drop(&mut storage.mmu),
+                PageTableKind::Ept => {
+                    core::hint::cold_path();
+                    ManuallyDrop::drop(&mut storage.ept);
+                }
+                PageTableKind::Npt => {
+                    core::hint::cold_path();
+                    ManuallyDrop::drop(&mut storage.npt);
+                }
             }
         }
     }
@@ -1462,7 +1766,7 @@ pub(super) struct X86ArchVmAspace {
     #[pin]
     io_bitmap: IoBitmap,
 
-    /// Backing page table (either normal MMU or guest EPT, selected from `flags`).
+    /// Backing page table (normal MMU, guest EPT, or guest NPT, selected from `flags`).
     #[pin]
     pt: PageTable,
 
@@ -1495,6 +1799,7 @@ const _: () = {
     check::<X86ArchVmAspace, _>();
     check::<X86PageTable<MmuPolicy>, _>();
     check::<X86PageTable<EptPolicy>, _>();
+    check::<X86PageTable<NptPolicy>, _>();
 };
 
 impl X86ArchVmAspace {
@@ -1504,9 +1809,9 @@ impl X86ArchVmAspace {
     ///
     /// - `(base, size, mmu_flags)` must satisfy one of the following:
     ///   - `size > 0`, `base.0.checked_add(size - 1)` does not overflow `usize`, and either:
-    ///     - for guest EPT aspaces (`ARCH_ASPACE_FLAG_GUEST` without `ARCH_ASPACE_FLAG_KERNEL`),
-    ///       `[base, base + size)` lies within the guest physical range
-    ///       `[0, 1 << MMU_GUEST_SIZE_SHIFT)`; or
+    ///     - for guest EPT/NPT aspaces (`ARCH_ASPACE_FLAG_GUEST` without
+    ///       `ARCH_ASPACE_FLAG_KERNEL`), `[base, base + size)` lies within the guest physical
+    ///       range `[0, 1 << MMU_GUEST_SIZE_SHIFT)`; or
     ///     - for MMU aspaces, `[base, base + size)` lies within the non-aliased canonical host
     ///       virtual address range corresponding to `mmu_flags` (e.g., the lower user half for
     ///       non-kernel MMU aspaces so aliased kernel PML4 entries are never addressed as owned
@@ -1523,9 +1828,14 @@ impl X86ArchVmAspace {
         test_paf: Option<PageAllocFn>,
     ) -> impl PinInit<Self> {
         let use_global_mappings = (mmu_flags & ARCH_ASPACE_FLAG_KERNEL) != 0;
-        let is_ept = !use_global_mappings && (mmu_flags & ARCH_ASPACE_FLAG_GUEST) != 0;
+        let kind = if !use_global_mappings && (mmu_flags & ARCH_ASPACE_FLAG_GUEST) != 0 {
+            core::hint::cold_path();
+            host_guest_page_table_kind()
+        } else {
+            PageTableKind::Mmu
+        };
         // SAFETY: Caller guarantees `test_paf` satisfies `X86PageTable::new_init`'s PMM contract.
-        let pt_init = unsafe { PageTable::init(is_ept, use_global_mappings, test_paf) };
+        let pt_init = unsafe { PageTable::init(kind, use_global_mappings, test_paf) };
         pin_init!(Self {
             canary: fbl::Canary::new(),
             active_cpus: AtomicCpuMask::new(0),
@@ -1551,10 +1861,10 @@ impl X86ArchVmAspace {
     /// - `(base, size, mmu_flags)` must satisfy [`Self::new_init`]'s address-range preconditions:
     ///   either `size > 0`, `base.0.checked_add(size - 1)` does not overflow `usize`, and
     ///   `[base, base + size)` lies within the guest physical range
-    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT aspaces (`ARCH_ASPACE_FLAG_GUEST` without
-    ///   `ARCH_ASPACE_FLAG_KERNEL`) or within the non-aliased canonical host virtual range for MMU
-    ///   aspaces, or `(base, size) == (VAddr(0), 0)` with `mmu_flags == 0` when the aspace will
-    ///   only be initialized via [`Self::init_unified`].
+    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT aspaces (`ARCH_ASPACE_FLAG_GUEST`
+    ///   without `ARCH_ASPACE_FLAG_KERNEL`) or within the non-aliased canonical host virtual range
+    ///   for MMU aspaces, or `(base, size) == (VAddr(0), 0)` with `mmu_flags == 0` when the aspace
+    ///   will only be initialized via [`Self::init_unified`].
     /// - `test_paf` must satisfy [`X86PageTable::new_init`]'s PMM page-allocation contract
     ///   (returning freshly allocated, exclusively owned, non-loaned, unlinked, physmap-mapped PMM
     ///   `VmPage`s in `VmPageState::ALLOC` state).
@@ -1649,8 +1959,9 @@ impl X86ArchVmAspace {
     ///
     /// - Must be called at most once on a newly constructed, uninitialized `X86ArchVmAspace` with
     ///   no concurrent accesses, after [`early_init`] has completed.
-    /// - `self` must have been constructed with a non-empty (`size > 0`), non-aliased canonical
-    ///   range (not the `(VAddr(0), 0)` unified sentinel).
+    /// - `self` must have been constructed with a non-empty (`size > 0`), non-aliased policy-valid
+    ///   range (canonical for host MMU aspaces, or unsigned `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for
+    ///   guest EPT/NPT aspaces; not the `(VAddr(0), 0)` unified sentinel).
     /// - If `(self.flags & ARCH_ASPACE_FLAG_KERNEL) != 0`, [`handoff_page_tables_from_physboot`]
     ///   must have completed so `root_page_table_phys()` is backed by a PMM `VmPage` in
     ///   `VmPageState::MMU` state.
@@ -1669,35 +1980,49 @@ impl X86ArchVmAspace {
         // Relaxed suffices: single-threaded initialization before object publication.
         self.initialized.store(true, Ordering::Relaxed);
 
-        if (self.flags & ARCH_ASPACE_FLAG_KERNEL) != 0 {
-            let mmu = self.pt.as_mmu().expect("kernel aspace must be MMU");
-            // SAFETY: Caller guarantees single-threaded kernel initialization after `early_init`
-            // and `handoff_page_tables_from_physboot`, with `self` remaining live.
-            unsafe { mmu.init_kernel(ptr::from_ref(self)) };
-            ltracef!("kernel aspace: pt phys {:#x}, virt {:p}\n", mmu.phys().0, mmu.virt());
-        } else if (self.flags & ARCH_ASPACE_FLAG_GUEST) != 0 {
-            let ept = self.pt.as_ept().expect("guest aspace must be EPT");
-            // SAFETY: Caller guarantees single-threaded initialization and liveness of `self`.
-            unsafe { ept.init(ptr::from_ref(self)) }?;
-            ltracef!("guest aspace: pt phys {:#x}, virt {:p}\n", ept.phys().0, ept.virt());
-        } else {
-            let mmu = self.pt.as_mmu().expect("user aspace must be MMU");
-            if feature::x86_feature_pcid_enabled() {
-                self.allocate_pcid()?;
+        match self.pt.as_ref() {
+            PageTableRef::Mmu(mmu) if (self.flags & ARCH_ASPACE_FLAG_KERNEL) != 0 => {
+                core::hint::cold_path();
+                // SAFETY: Caller guarantees single-threaded kernel initialization after
+                // `early_init` and `handoff_page_tables_from_physboot`, with `self` remaining
+                // live.
+                unsafe { mmu.init_kernel(ptr::from_ref(self)) };
+                ltracef!("kernel aspace: pt phys {:#x}, virt {:p}\n", mmu.phys().0, mmu.virt());
             }
+            PageTableRef::Mmu(mmu) => {
+                if feature::x86_feature_pcid_enabled() {
+                    self.allocate_pcid()?;
+                }
 
-            // SAFETY: Caller guarantees single-threaded initialization and liveness of `self`.
-            unsafe { mmu.init(ptr::from_ref(self)) }?;
-            // SAFETY: Caller guarantees `early_init` has completed and `mmu` is freshly
-            // initialized with no concurrent accesses.
-            unsafe { mmu.alias_kernel_mappings() };
+                // SAFETY: Caller guarantees single-threaded initialization and liveness of `self`.
+                unsafe { mmu.init(ptr::from_ref(self)) }?;
+                // SAFETY: Caller guarantees `early_init` has completed and `mmu` is freshly
+                // initialized with no concurrent accesses.
+                unsafe { mmu.alias_kernel_mappings() };
 
-            ltracef!(
-                "user aspace: pt phys {:#x}, virt {:p}, pcid {:#x}\n",
-                mmu.phys().0,
-                mmu.virt(),
-                self.pcid()
-            );
+                ltracef!(
+                    "user aspace: pt phys {:#x}, virt {:p}, pcid {:#x}\n",
+                    mmu.phys().0,
+                    mmu.virt(),
+                    self.pcid()
+                );
+            }
+            PageTableRef::Ept(ept) => {
+                core::hint::cold_path();
+                // SAFETY: Caller guarantees single-threaded initialization, and `ptr::dangling()`
+                // is a valid non-null aligned pointer to zero-sized `EptPolicy::Context = ()`
+                // valid for `'static`.
+                unsafe { ept.init(ptr::dangling()) }?;
+                ltracef!("guest EPT aspace: pt phys {:#x}, virt {:p}\n", ept.phys().0, ept.virt());
+            }
+            PageTableRef::Npt(npt) => {
+                core::hint::cold_path();
+                // SAFETY: Caller guarantees single-threaded initialization, and `ptr::dangling()`
+                // is a valid non-null aligned pointer to zero-sized `NptPolicy::Context = ()`
+                // valid for `'static`.
+                unsafe { npt.init(ptr::dangling()) }?;
+                ltracef!("guest NPT aspace: pt phys {:#x}, virt {:p}\n", npt.phys().0, npt.virt());
+            }
         }
 
         Ok(())
@@ -1859,28 +2184,20 @@ impl X86ArchVmAspace {
         // ceased.
         if self.initialized.load(Ordering::Relaxed) {
             self.initialized.store(false, Ordering::Relaxed);
-            match self.pt.as_ref() {
-                PageTableRef::Ept(ept) => {
-                    // SAFETY: Caller guarantees exclusive teardown and unified lifecycle ordering,
-                    // clearing `initialized` above ensures `ept.destroy` runs at most once, and
-                    // EPT page tables are never `Shared`.
-                    unsafe { ept.destroy(self.base, self.size) };
-                }
-                PageTableRef::Mmu(mmu) => {
-                    // SAFETY: Caller guarantees exclusive teardown and unified lifecycle ordering,
-                    // clearing `initialized` above ensures `mmu.destroy` runs at most once, and
-                    // immutable `(self.base, self.size)` matches the range passed to
-                    // `init_shared` when `mmu.is_shared()`.
-                    unsafe { mmu.destroy(self.base, self.size) };
-                    // Relaxed suffices: `destroy` runs single-threaded after all concurrent
-                    // operations have ceased.
-                    let pcid = self.pcid.load(Ordering::Relaxed);
-                    self.pcid.store(MMU_X86_UNUSED_PCID, Ordering::Relaxed);
-                    if pcid != MMU_X86_UNUSED_PCID {
-                        let status = PCID_ALLOCATOR.free(pcid);
-                        debug_assert!(status.is_ok());
-                    }
-                }
+            // SAFETY: Caller guarantees exclusive teardown and unified lifecycle ordering,
+            // clearing `initialized` above ensures `destroy` runs at most once, and immutable
+            // `(self.base, self.size)` matches the range passed to `init_shared` when
+            // `self.pt.is_shared()`.
+            unsafe { self.pt.destroy(self.base, self.size) };
+            // Guest and kernel aspaces never allocate a PCID, so checking against
+            // `MMU_X86_UNUSED_PCID` preserves identical behavior across `Mmu`, `Ept`, and `Npt`.
+            // Relaxed suffices: `destroy` runs single-threaded after all concurrent operations
+            // have ceased.
+            let pcid = self.pcid.load(Ordering::Relaxed);
+            if pcid != MMU_X86_UNUSED_PCID {
+                self.pcid.store(MMU_X86_UNUSED_PCID, Ordering::Relaxed);
+                let status = PCID_ALLOCATOR.free(pcid);
+                debug_assert!(status.is_ok());
             }
         }
         Ok(())
@@ -1893,8 +2210,9 @@ impl X86ArchVmAspace {
     /// - `self` must be initialized and not yet destroyed, must not be a unified address space,
     ///   and must satisfy [`PageTablePolicy::tlb_invalidate`]'s hardware and context preconditions.
     /// - `count * page::SIZE` must not overflow `usize`, and the full virtual address range
-    ///   `[vaddr, vaddr + count * page::SIZE)` must lie within `self`'s own non-aliased canonical
-    ///   bounds.
+    ///   `[vaddr, vaddr + count * page::SIZE)` must lie within `self`'s own non-aliased
+    ///   policy-valid bounds (canonical for host MMU aspaces, or unsigned
+    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT aspaces).
     /// - If `(unmap_options & ARCH_UNMAP_OPTION_HARVEST) != 0`, every mapped RAM `VmPage` in
     ///   `[vaddr, vaddr + count * page::SIZE)` must be owned by a VMO in `VmPageState::OBJECT`
     ///   state.
@@ -1921,9 +2239,11 @@ impl X86ArchVmAspace {
     /// - `self` must be initialized and not yet destroyed, must not be a unified address space,
     ///   and must satisfy [`PageTablePolicy::tlb_invalidate`]'s hardware and context preconditions.
     /// - `count * page::SIZE` must not overflow `usize`, the full virtual address range
-    ///   `[vaddr, vaddr + count * page::SIZE)` must lie within `self`'s own non-aliased canonical
-    ///   bounds, and the contiguous physical range `[paddr, paddr + count * page::SIZE)` must be
-    ///   valid physical pages suitable for mapping with `mmu_flags` in this address space.
+    ///   `[vaddr, vaddr + count * page::SIZE)` must lie within `self`'s own non-aliased
+    ///   policy-valid bounds (canonical for host MMU aspaces, or unsigned
+    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT aspaces), and the contiguous physical
+    ///   range `[paddr, paddr + count * page::SIZE)` must be valid physical pages suitable for
+    ///   mapping with `mmu_flags` in this address space.
     pub(super) unsafe fn map_contiguous(
         &self,
         vaddr: VAddr,
@@ -1953,7 +2273,8 @@ impl X86ArchVmAspace {
     ///   `mmu_flags` in this address space.
     /// - `phys.len() * page::SIZE` must not overflow `usize`, and the full virtual address range
     ///   `[vaddr, vaddr + phys.len() * page::SIZE)` must lie within `self`'s own non-aliased
-    ///   canonical bounds.
+    ///   policy-valid bounds (canonical for host MMU aspaces, or unsigned
+    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT aspaces).
     pub(super) unsafe fn map(
         &self,
         vaddr: VAddr,
@@ -1984,8 +2305,10 @@ impl X86ArchVmAspace {
     /// - `self` must be initialized and not yet destroyed, must not be a unified address space,
     ///   and must satisfy [`PageTablePolicy::tlb_invalidate`]'s hardware and context preconditions.
     /// - `count * page::SIZE` must not overflow `usize`, the full virtual address range
-    ///   `[vaddr, vaddr + count * page::SIZE)` must lie within `self`'s own non-aliased canonical
-    ///   bounds, and `mmu_flags` must be valid for all present mappings in that range.
+    ///   `[vaddr, vaddr + count * page::SIZE)` must lie within `self`'s own non-aliased
+    ///   policy-valid bounds (canonical for host MMU aspaces, or unsigned
+    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT aspaces), and `mmu_flags` must be
+    ///   valid for all present mappings in that range.
     pub(super) unsafe fn protect(
         &self,
         vaddr: VAddr,
@@ -2004,6 +2327,12 @@ impl X86ArchVmAspace {
     }
 
     /// Queries the physical address and/or MMU flags mapped at `vaddr`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When this returns `Ok(())`, every `Some` `MaybeUninit` out-parameter (`out_paddr` and/or
+    /// `out_flags`) has been initialized with the queried value (so callers may safely call
+    /// `MaybeUninit::assume_init`).
     pub(super) fn query(
         &self,
         vaddr: VAddr,
@@ -2043,10 +2372,12 @@ impl X86ArchVmAspace {
     /// - `self` must be initialized and not yet destroyed, must not be a unified address space,
     ///   and must satisfy [`PageTablePolicy::tlb_invalidate`]'s hardware and context preconditions.
     /// - `count * page::SIZE` must not overflow `usize`, and the full virtual address range
-    ///   `[vaddr, vaddr + count * page::SIZE)` must lie within `self`'s own non-aliased canonical
-    ///   bounds.
-    /// - Every mapped RAM `VmPage` in `[vaddr, vaddr + count * page::SIZE)` must be owned by a VMO
-    ///   in `VmPageState::OBJECT` state.
+    ///   `[vaddr, vaddr + count * page::SIZE)` must lie within `self`'s own non-aliased
+    ///   policy-valid bounds (canonical for host MMU aspaces, or unsigned
+    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT aspaces).
+    /// - Every 4-KiB (`PtL`) leaf RAM `VmPage` mapped in `[vaddr, vaddr + count * page::SIZE)`
+    ///   must be owned by a VMO in `VmPageState::OBJECT` state (large `PdL`/`PdpL` leaf entries
+    ///   only clear hardware accessed bits in place without invoking `PageQueues::mark_accessed`).
     pub(super) unsafe fn harvest_accessed(
         &self,
         vaddr: VAddr,
@@ -2483,56 +2814,175 @@ mod tests {
     use kprint::kformat;
     use pin_init::stack_pin_init;
     use unittest::{
-        assert_ok, expect_eq, expect_err, expect_false, expect_ok, expect_true, unwrap_ok,
+        assert_eq, assert_ok, assert_true, expect_eq, expect_err, expect_false, expect_ok,
+        expect_true, subtest, unwrap_ok, unwrap_some,
     };
 
-    use super::super::USER_ASPACE_BASE;
+    use super::super::{MMU_GUEST_SIZE_SHIFT, USER_ASPACE_BASE};
     use crate::kernel::bits::bits_shift;
     use crate::top::handoff::{physmap_base, physmap_size};
-    use crate::vm::arch_vm_aspace::ARCH_UNMAP_OPTION_ENLARGE;
+    use crate::vm::arch_vm_aspace::{ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_NONE};
     use crate::vm::pmm;
     use crate::vm::vm_aspace::VmAspace;
+    use crate::vm::vm_object::VmObjectInterface;
+    use crate::vm::vm_object_paged::VmObjectPaged;
 
     /// One gibibyte in bytes.
     const GB: usize = 1024 * 1024 * 1024;
     /// Bit shift of the PML4 page table level.
     const PML4_SHIFT: usize = aspace_bindings::kX86Pml4Shift;
-    /// Physical frame mask for 4 KiB pages and non-terminal page table entries.
-    const X86_PG_FRAME: u64 = aspace_bindings::kX86PgFrame;
 
+    /// Four x86-64 page table hierarchy levels ordered from root to leaf.
+    const WALK_LEVELS: [PageTableLevel; 4] =
+        [PageTableLevel::Pml4L, PageTableLevel::PdpL, PageTableLevel::PdL, PageTableLevel::PtL];
+
+    /// Queries both the physical address and MMU flags mapped at `vaddr` in `pt`.
+    ///
     /// # Safety
     ///
-    /// `pml4` must point to a valid `NO_OF_PT_ENTRIES`-entry PML4 page table in the physmap.
-    /// Every present non-leaf entry along the walk for `va` must be non-large
-    /// (`X86_MMU_PG_PS == 0`) and point to a valid `NO_OF_PT_ENTRIES`-entry page table in the
-    /// physmap, and all visited page tables must remain live for the duration of the walk.
-    unsafe fn check_virtual_address_mapped(pml4: *const AtomicU64, va: usize) -> bool {
-        const PAGE_TABLE_LEVELS: usize = 4;
+    /// Caller must uphold [`PageTable::query_vaddr`] preconditions on `pt` and `vaddr`.
+    unsafe fn query_pt(pt: &PageTable, vaddr: VAddr) -> Result<(PAddr, ArchMmuFlags), Status> {
+        let mut out_pa = MaybeUninit::<PAddr>::uninit();
+        let mut out_flags = MaybeUninit::<ArchMmuFlags>::uninit();
+        // SAFETY: Preconditions forwarded from caller.
+        unsafe { pt.query_vaddr(vaddr, Some(&mut out_pa), Some(&mut out_flags)) }?;
+        // SAFETY: `PageTable::query_vaddr`'s safety-usable invariant guarantees both out-parameters
+        // are initialized on `Ok(())`.
+        Ok(unsafe { (out_pa.assume_init(), out_flags.assume_init()) })
+    }
 
-        // Virtual Address is split at [47:39], [38:30], [29:21], [20:12]
-        let va64 = va as u64;
-        let offsets: [usize; PAGE_TABLE_LEVELS] = [
-            bits_shift(va64, 47, 39) as usize,
-            bits_shift(va64, 38, 30) as usize,
-            bits_shift(va64, 29, 21) as usize,
-            bits_shift(va64, 20, 12) as usize,
-        ];
-        let mut current_level = pml4;
-        for (i, &index) in offsets.iter().enumerate() {
-            // SAFETY: Caller guarantees `current_level` points to a valid `NO_OF_PT_ENTRIES`-entry
-            // page table in the physmap, and `index < NO_OF_PT_ENTRIES` (9-bit slice). Acquire
-            // synchronizes-with Release child page-table publication (and lowers to a plain `mov`
-            // on x86-64).
-            let pte = unsafe { (*current_level.add(index)).load(Ordering::Acquire) };
-            if (pte & X86_MMU_PG_P) == 0 {
+    /// Walks `DEPTH` levels (`1..=4`) of a 4-level page table from `pml4` for `vaddr`, returning
+    /// the raw PTE loaded at each level, or `None` if an intermediate level is non-present or
+    /// marked large (`X86_MMU_PG_PS != 0`).
+    ///
+    /// # Safety
+    ///
+    /// - `pml4` must be non-null, 8-byte aligned, have valid read provenance covering a single
+    ///   allocation of `NO_OF_PT_ENTRIES` initialized `AtomicU64` entries, and point to a live
+    ///   `NO_OF_PT_ENTRIES`-entry `AtomicU64` PML4 table in the physmap belonging exclusively to an
+    ///   inactive local page table with no concurrent walker or mutator for the duration of the
+    ///   walk.
+    /// - Every present non-large entry reached along the walk for `vaddr` must contain the
+    ///   physical address of a live, 8-byte-aligned, initialized `NO_OF_PT_ENTRIES`-entry
+    ///   `AtomicU64` table in the physmap belonging exclusively to that same inactive local page
+    ///   table, with valid read provenance covering a single allocation of `NO_OF_PT_ENTRIES`
+    ///   entries and no concurrent walker or mutator for the duration of the walk.
+    unsafe fn walk_pt_entries<const DEPTH: usize>(
+        pml4: *const AtomicU64,
+        vaddr: VAddr,
+    ) -> Option<[u64; DEPTH]> {
+        const { assert!(DEPTH >= 1 && DEPTH <= 4) };
+        let mut entries = [0u64; DEPTH];
+        let mut table = pml4;
+        for (depth, &level) in WALK_LEVELS.iter().enumerate().take(DEPTH) {
+            let idx = X86PageTable::<MmuPolicy>::vaddr_to_index(level, vaddr);
+            // SAFETY: Caller guarantees `table` is non-null, 8-byte aligned, and has valid read
+            // provenance covering a single allocation of `NO_OF_PT_ENTRIES` initialized `AtomicU64`
+            // entries in the physmap belonging to a local inactive page table with no concurrent
+            // walker or mutator for the duration of the walk.
+            let slots = unsafe { core::slice::from_raw_parts(table, NO_OF_PT_ENTRIES) };
+            // Single-threaded test on a local inactive table; no concurrent walker or mutator.
+            let entry = slots[idx].load(Ordering::Relaxed);
+            entries[depth] = entry;
+            if depth + 1 < DEPTH {
+                if (entry & X86_MMU_PG_P) == 0 || (entry & X86_MMU_PG_PS) != 0 {
+                    return None;
+                }
+                table = paddr_to_physmap_ptr(PAddr((entry & X86_PG_FRAME) as usize));
+            }
+        }
+        Some(entries)
+    }
+
+    /// Walks `DEPTH` levels (`1..=4`) of an initialized, inactive [`PageTable`] for `vaddr`.
+    ///
+    /// # Safety
+    ///
+    /// `pt` must be initialized (with a non-zero root table physical address), not yet destroyed,
+    /// not unified, and belong exclusively to a local inactive page table with no concurrent walker
+    /// or mutator for the duration of the walk.
+    unsafe fn walk_pt<const DEPTH: usize>(pt: &PageTable, vaddr: VAddr) -> Option<[u64; DEPTH]> {
+        debug_assert!(!pt.is_unified() && pt.phys().0 != 0);
+        let pml4: *const AtomicU64 = paddr_to_physmap_ptr(pt.phys());
+        // SAFETY: Since `pt` is initialized, non-destroyed, non-unified, local, and inactive,
+        // `pt.phys()` and every present non-large intermediate entry installed by `X86PageTable`
+        // refer to a live PMM-allocated 4-KiB (`NO_OF_PT_ENTRIES`-entry, 8-byte-aligned)
+        // `VmPageState::MMU` page table page in the physmap with valid read provenance covering
+        // all `NO_OF_PT_ENTRIES` entries and no concurrent walker or mutator for the duration of
+        // the walk.
+        unsafe { walk_pt_entries::<DEPTH>(pml4, vaddr) }
+    }
+
+    /// Sets `X86_MMU_PG_A` on `DEPTH` levels (`1..=4`) along the walk for `vaddr` from `pml4` to
+    /// simulate hardware accessed-bit updates on a local inactive test page table.
+    ///
+    /// Returns `false` without mutating the failing entry if any visited entry is non-present or
+    /// any intermediate entry (`depth + 1 < DEPTH`) is marked large (`X86_MMU_PG_PS != 0`).
+    ///
+    /// # Safety
+    ///
+    /// - `pml4` must be non-null, 8-byte aligned, have valid read/write provenance covering a
+    ///   single allocation of `NO_OF_PT_ENTRIES` initialized `AtomicU64` entries, and point to a
+    ///   live `NO_OF_PT_ENTRIES`-entry `AtomicU64` PML4 table in the physmap belonging exclusively
+    ///   to an inactive local page table with no concurrent walker or mutator for the duration of
+    ///   the walk.
+    /// - Every present non-large entry reached along the walk for `vaddr` must contain the
+    ///   physical address of a live, 8-byte-aligned, initialized `NO_OF_PT_ENTRIES`-entry
+    ///   `AtomicU64` table in the physmap belonging exclusively to that same inactive local page
+    ///   table, with valid read/write provenance covering a single allocation of `NO_OF_PT_ENTRIES`
+    ///   entries and no concurrent hardware walker or page-table mutator for the duration of the
+    ///   walk.
+    unsafe fn mark_walk_accessed<const DEPTH: usize>(pml4: *mut AtomicU64, vaddr: VAddr) -> bool {
+        const { assert!(DEPTH >= 1 && DEPTH <= 4) };
+        let mut table = pml4;
+        for (depth, &level) in WALK_LEVELS.iter().enumerate().take(DEPTH) {
+            let idx = X86PageTable::<MmuPolicy>::vaddr_to_index(level, vaddr);
+            // SAFETY: Caller guarantees `table` is non-null, 8-byte aligned, and has valid
+            // read/write provenance covering a single allocation of `NO_OF_PT_ENTRIES` initialized
+            // `AtomicU64` entries in the physmap belonging exclusively to a local inactive page
+            // table with no concurrent walker or mutator for the duration of the walk.
+            let slots = unsafe { core::slice::from_raw_parts(table, NO_OF_PT_ENTRIES) };
+            let slot = &slots[idx];
+            // Single-threaded test on a local inactive table; no concurrent walker or mutator.
+            let entry = slot.load(Ordering::Relaxed);
+            if (entry & X86_MMU_PG_P) == 0 {
                 return false;
             }
-
-            if i + 1 < PAGE_TABLE_LEVELS {
-                current_level = paddr_to_physmap_ptr(PAddr((pte & X86_PG_FRAME) as usize));
+            if depth + 1 < DEPTH && (entry & X86_MMU_PG_PS) != 0 {
+                return false;
+            }
+            slot.fetch_or(X86_MMU_PG_A, Ordering::Relaxed);
+            if depth + 1 < DEPTH {
+                table = paddr_to_physmap_mut(PAddr((entry & X86_PG_FRAME) as usize));
             }
         }
         true
+    }
+
+    /// Sets `X86_MMU_PG_A` on `DEPTH` levels (`1..=4`) along the walk for `vaddr` in `pt`.
+    ///
+    /// # Safety
+    ///
+    /// `pt` must be initialized (with a non-zero root table physical address), not yet destroyed,
+    /// not unified, and belong exclusively to a local inactive page table with no concurrent walker
+    /// or mutator for the duration of the walk.
+    unsafe fn mark_pt_accessed<const DEPTH: usize>(pt: &PageTable, vaddr: VAddr) -> bool {
+        debug_assert!(!pt.is_unified() && pt.phys().0 != 0);
+        let pml4_mut: *mut AtomicU64 = paddr_to_physmap_mut(pt.phys());
+        // SAFETY: Same invariants as `walk_pt`, using `paddr_to_physmap_mut` for valid read/write
+        // atomic provenance covering all `NO_OF_PT_ENTRIES` entries across all visited tables.
+        unsafe { mark_walk_accessed::<DEPTH>(pml4_mut, vaddr) }
+    }
+
+    /// # Safety
+    ///
+    /// Caller must uphold [`walk_pt_entries`]'s preconditions for `pml4` and `VAddr(va)`.
+    unsafe fn check_virtual_address_mapped(pml4: *const AtomicU64, va: usize) -> bool {
+        // SAFETY: Preconditions forwarded from caller to `walk_pt_entries`.
+        let Some(entries) = (unsafe { walk_pt_entries::<4>(pml4, VAddr(va)) }) else {
+            return false;
+        };
+        (entries[3] & X86_MMU_PG_P) != 0
     }
 
     /// user-aspace page table tests
@@ -2587,10 +3037,12 @@ mod tests {
                 )
             });
             // Directly examine page tables to ensure there's a mapping.
-            // SAFETY: `pml4` is the live root PML4 table in the physmap of the local, inactive
-            // `aspace`; only a single 4 KiB page was mapped above, so every present non-leaf entry
-            // along the walk for `TEST_VIRTUAL_ADDRESS` is non-large (`X86_MMU_PG_PS == 0`) and
-            // points to a live physmap-backed page table for the duration of the walk.
+            // SAFETY: `pml4` is non-null, 8-byte aligned, has valid read provenance covering a
+            // single `NO_OF_PT_ENTRIES`-entry `AtomicU64` allocation in the physmap owned by the
+            // local inactive `aspace`, and because only a single 4 KiB page was mapped above,
+            // every present non-leaf entry along the walk for `TEST_VIRTUAL_ADDRESS` is non-large
+            // (`X86_MMU_PG_PS == 0`) and points to a live physmap-backed `NO_OF_PT_ENTRIES`-entry
+            // table for the duration of the walk.
             expect_true!(unsafe { check_virtual_address_mapped(pml4, TEST_VIRTUAL_ADDRESS) });
 
             // Use `query()` interface to find a mapping.
@@ -2616,9 +3068,10 @@ mod tests {
             expect_ok!(unsafe {
                 aspace.unmap(VAddr(TEST_VIRTUAL_ADDRESS), 1, ARCH_UNMAP_OPTION_ENLARGE)
             });
-            // SAFETY: `pml4` is the live root PML4 table in the physmap of the local, inactive
-            // `aspace`; all user mappings were unmapped above so the walk terminates at the empty
-            // PML4 entry while `pml4` remains live.
+            // SAFETY: `pml4` is non-null, 8-byte aligned, has valid read provenance covering a
+            // single `NO_OF_PT_ENTRIES`-entry `AtomicU64` allocation in the physmap owned by the
+            // local inactive `aspace`; all user mappings were unmapped above so the walk terminates
+            // at the empty PML4 entry while `pml4` remains live.
             expect_false!(unsafe { check_virtual_address_mapped(pml4, TEST_VIRTUAL_ADDRESS) });
             // Expect no user mode mappings after the user mapping was removed.
             for i in 0..USER_PT_PER_PAGE_TABLE {
@@ -2849,5 +3302,704 @@ mod tests {
         // SAFETY: `shared` is local, inactive, empty, has no concurrent operations, `unified` was
         // destroyed above, and its immutable `(base, size)` matches what `init_shared` used.
         expect_ok!(unsafe { shared.destroy() });
+    }
+
+    /// Verifies `NptPolicy` flags/PAT/split and shared `NptPolicy`/`EptPolicy` GPA bounds.
+    #[test]
+    fn npt_policy_flags_and_pat() {
+        let npt = NptPolicy;
+        let ept = EptPolicy;
+        let mmu = MmuPolicy::new(false);
+
+        expect_false!(NptPolicy::SUPPORTS_UNIFIED);
+        expect_eq!(PageTableLevel::Pml4L as u8, npt.top_level() as u8);
+        expect_true!(npt.allowed_flags(ARCH_MMU_FLAG_PERM_READ));
+        expect_false!(npt.allowed_flags(ARCH_MMU_FLAG_PERM_WRITE));
+
+        expect_true!(npt.supports_page_size(PageTableLevel::PdL));
+        expect_eq!(supports_huge_pages(), npt.supports_page_size(PageTableLevel::PdpL));
+        expect_false!(npt.supports_page_size(PageTableLevel::Pml4L));
+
+        // Guest physical addresses cover unsigned `[0, 1 << MMU_GUEST_SIZE_SHIFT)`
+        // (`[0, 256 TiB)`), including `[128 TiB, 256 TiB)` which is non-canonical for host VAs.
+        const GUEST_HALF: usize = 1usize << (MMU_GUEST_SIZE_SHIFT - 1);
+        const GUEST_LIMIT: usize = 1usize << MMU_GUEST_SIZE_SHIFT;
+        for va in [
+            VAddr(0),
+            VAddr(page::SIZE),
+            VAddr(GUEST_HALF - page::SIZE),
+            VAddr(GUEST_HALF),
+            VAddr(GUEST_HALF + page::SIZE),
+            VAddr(GUEST_LIMIT - page::SIZE),
+        ] {
+            expect_true!(npt.check_vaddr(va));
+            expect_true!(ept.check_vaddr(va));
+        }
+
+        // Reject addresses at/above `1 << MMU_GUEST_SIZE_SHIFT` (including host upper-half
+        // canonical addresses) and any unaligned address.
+        for va in [
+            VAddr(GUEST_LIMIT),
+            VAddr(0xffff_8000_0000_0000),
+            VAddr(usize::MAX & !(page::SIZE - 1)),
+            VAddr(1),
+            VAddr(page::SIZE - 1),
+            VAddr(GUEST_HALF + 1),
+            VAddr(GUEST_LIMIT - 1),
+        ] {
+            expect_false!(npt.check_vaddr(va));
+            expect_false!(ept.check_vaddr(va));
+        }
+
+        // Intermediate entries must set RW and mandatory U/S, and never PS or G.
+        let interm = npt.intermediate_flags();
+        expect_eq!(X86_MMU_PG_RW | X86_MMU_PG_U, interm);
+        expect_eq!(0u64, interm & (X86_MMU_PG_PS | X86_MMU_PG_G));
+
+        let perms = [
+            ARCH_MMU_FLAG_PERM_READ,
+            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_EXECUTE,
+            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE,
+        ];
+        let caches = [
+            (ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_CACHED),
+            (ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED),
+            (ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_UNCACHED),
+            (ARCH_MMU_FLAG_WRITE_COMBINING, ARCH_MMU_FLAG_WRITE_COMBINING),
+        ];
+        let levels = [PageTableLevel::PtL, PageTableLevel::PdL, PageTableLevel::PdpL];
+
+        for level in levels {
+            for perm in perms {
+                for (cache_in, cache_expected) in caches {
+                    let flags = perm | cache_in;
+                    let pte = npt.terminal_flags(level, flags);
+
+                    // Mandatory U/S on every NPT PTE; never G.
+                    expect_true!((pte & X86_MMU_PG_U) != 0);
+                    expect_eq!(0u64, pte & X86_MMU_PG_G);
+
+                    // RW and NX match requested permissions.
+                    expect_eq!((perm & ARCH_MMU_FLAG_PERM_WRITE) != 0, (pte & X86_MMU_PG_RW) != 0);
+                    expect_eq!(
+                        (perm & ARCH_MMU_FLAG_PERM_EXECUTE) == 0,
+                        (pte & X86_MMU_PG_NX) != 0
+                    );
+
+                    // PAT bits match MmuPolicy with PERM_USER set.
+                    let mmu_pte = mmu.terminal_flags(level, flags | ARCH_MMU_FLAG_PERM_USER);
+                    expect_eq!(mmu_pte, pte);
+
+                    // Query round-trip omits ARCH_MMU_FLAG_PERM_USER and preserves exact flags.
+                    let round_trip = npt.pt_flags_to_mmu_flags(pte, level);
+                    expect_eq!(0, round_trip & ARCH_MMU_FLAG_PERM_USER);
+                    expect_eq!(perm | cache_expected, round_trip);
+                }
+            }
+        }
+
+        // Splitting 2 MiB large pages clears `PS`, relocates `LARGE_PAT` -> `PTE_PAT`, preserves
+        // `U/S`/`RW`/`NX`, keeps `G` clear, and round-trips cleanly at `PtL`.
+        for (cache_flag, expect_pat) in [
+            (ARCH_MMU_FLAG_WRITE_COMBINING, true),
+            (ARCH_MMU_FLAG_CACHED, false),
+            (ARCH_MMU_FLAG_UNCACHED, false),
+        ] {
+            let expected = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | cache_flag;
+            let large = npt.terminal_flags(PageTableLevel::PdL, expected) | X86_MMU_PG_PS;
+            expect_eq!(expect_pat, (large & X86_MMU_PG_LARGE_PAT) != 0);
+            let split = npt.split_flags(PageTableLevel::PdL, large);
+            expect_eq!(0u64, split & X86_MMU_PG_LARGE_PAT);
+            expect_eq!(expect_pat, (split & X86_MMU_PG_PTE_PAT) != 0);
+            expect_true!((split & X86_MMU_PG_U) != 0);
+            expect_true!((split & X86_MMU_PG_RW) != 0);
+            expect_true!((split & X86_MMU_PG_NX) != 0);
+            expect_eq!(0u64, split & X86_MMU_PG_G);
+            expect_eq!(expected, npt.pt_flags_to_mmu_flags(split, PageTableLevel::PtL));
+        }
+
+        // Splitting a 1 GiB huge page keeps PS and LARGE_PAT intact for child 2 MiB entries.
+        let huge_wc = npt.terminal_flags(
+            PageTableLevel::PdpL,
+            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_WRITE_COMBINING,
+        ) | X86_MMU_PG_PS;
+        let split_2m = npt.split_flags(PageTableLevel::PdpL, huge_wc);
+        expect_eq!(huge_wc, split_2m);
+    }
+
+    /// Verifies `PageTable` (`Npt`) lifecycle, dispatch, map, harvest, split, query, and unmap.
+    #[test]
+    fn npt_page_table_map_split_query_unmap() {
+        // Exercises `PageTable::init(PageTableKind::Npt, ...)` union dispatch, role accessors,
+        // `map_pages`, `map_pages_contiguous`, `protect_pages` (non-splitting and splitting),
+        // `harvest_accessed`, `query_vaddr`, high GPAs, `unmap_pages`, `destroy`, and `PinnedDrop`
+        // on all x86-64 hosts.
+        const LARGE_VADDR: VAddr = VAddr(1usize << PD_SHIFT);
+        const LARGE_PADDR: PAddr = PAddr(2usize << PD_SHIFT);
+        const LARGE_PAGES: usize = NO_OF_PT_ENTRIES;
+        const SINGLE_VADDR: VAddr = VAddr(3usize << PD_SHIFT);
+        const HUGE_VADDR: VAddr = VAddr(1usize << PDP_SHIFT);
+        const HUGE_PADDR: PAddr = PAddr(2usize << PDP_SHIFT);
+        const HUGE_PAGES: usize = (1usize << PDP_SHIFT) / page::SIZE;
+        // Straddles the 128 TiB boundary (`0x0000_8000_0000_0000`) into `[128 TiB, 256 TiB)`.
+        const HIGH_GPA_VADDR: VAddr = VAddr((1usize << (MMU_GUEST_SIZE_SHIFT - 1)) - page::SIZE);
+        const TEST_SIZE: usize = 1usize << MMU_GUEST_SIZE_SHIFT;
+
+        let expect_npt_walk =
+            subtest!(|entries: &[u64],
+                      expected_pa: PAddr,
+                      expect_rw: bool,
+                      expect_nx: bool,
+                      expected_pat: u64,
+                      expect_unaccessed: bool| {
+                assert_true!((2..=4).contains(&entries.len()));
+                let leaf_idx = entries.len() - 1;
+                for &entry in &entries[..leaf_idx] {
+                    assert_true!((entry & X86_MMU_PG_P) != 0);
+                    expect_true!((entry & X86_MMU_PG_U) != 0);
+                    expect_true!((entry & X86_MMU_PG_RW) != 0);
+                    assert_eq!(0u64, entry & X86_MMU_PG_PS);
+                    expect_eq!(0u64, entry & X86_MMU_PG_G);
+                    if expect_unaccessed {
+                        expect_eq!(0u64, entry & X86_MMU_PG_A);
+                    }
+                }
+                let leaf = entries[leaf_idx];
+                let (is_large, frame_mask, pat_mask) = match entries.len() {
+                    2 => (true, X86_HUGE_PAGE_FRAME, X86_MMU_LARGE_PAT_MASK),
+                    3 => (true, X86_LARGE_PAGE_FRAME, X86_MMU_LARGE_PAT_MASK),
+                    _ => (false, X86_PG_FRAME, X86_MMU_PTE_PAT_MASK),
+                };
+                expect_true!((leaf & X86_MMU_PG_P) != 0);
+                expect_true!((leaf & X86_MMU_PG_U) != 0);
+                expect_eq!(0u64, leaf & X86_MMU_PG_G);
+                if is_large {
+                    expect_true!((leaf & X86_MMU_PG_PS) != 0);
+                }
+                expect_eq!(expect_rw, (leaf & X86_MMU_PG_RW) != 0);
+                expect_eq!(expect_nx, (leaf & X86_MMU_PG_NX) != 0);
+                if expect_unaccessed {
+                    expect_eq!(0u64, leaf & X86_MMU_PG_A);
+                }
+                expect_eq!(expected_pa.0 as u64, leaf & frame_mask);
+                expect_eq!(expected_pat, leaf & pat_mask);
+            });
+
+        // Verifies non-canonical unsigned 48-bit GPAs straddling 128 TiB work end-to-end on both
+        // `NptPolicy` and `EptPolicy`.
+        let verify_high_gpa = subtest!(|kind: PageTableKind, pa_a: PAddr, pa_b: PAddr| {
+            // SAFETY: `test_paf` is `None` (uses default PMM page allocator).
+            stack_pin_init!(let guest_pt = unsafe { PageTable::init(kind, false, None) });
+            match (kind, PageTable::as_ref(&guest_pt)) {
+                (PageTableKind::Npt, PageTableRef::Npt(t)) => {
+                    // SAFETY: Single-threaded test initialization; `ptr::dangling()` is a valid
+                    // non-null aligned pointer to zero-sized `NptPolicy::Context = ()` valid for
+                    // `'static`.
+                    assert_ok!(unsafe { t.init(ptr::dangling()) });
+                }
+                (PageTableKind::Ept, PageTableRef::Ept(t)) => {
+                    // SAFETY: Same as above for `EptPolicy::Context = ()`.
+                    assert_ok!(unsafe { t.init(ptr::dangling()) });
+                }
+                _ => {
+                    assert_true!(false);
+                    return false;
+                }
+            }
+            let mut guest_cleanup = zr::defer(|| {
+                // SAFETY: `guest_pt` is initialized, non-unified, non-shared, and local/inactive
+                // in the booted kernel (CPL 0 after MMU init) with `ARCH_UNMAP_OPTION_NONE` and
+                // range `[HIGH_GPA_VADDR, HIGH_GPA_VADDR + 8 KiB)` inside `[0, TEST_SIZE)`.
+                unsafe {
+                    let _ = guest_pt.unmap_pages(HIGH_GPA_VADDR, 2, ARCH_UNMAP_OPTION_NONE);
+                    guest_pt.destroy(VAddr(0), TEST_SIZE);
+                }
+            });
+            let rw_cached =
+                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_CACHED;
+            // SAFETY: `guest_pt` is initialized, non-unified, and local/inactive in the booted
+            // kernel (CPL 0 after MMU init); `pa_a` and `pa_b` are valid PMM pages owned by this
+            // test; and `[HIGH_GPA_VADDR, HIGH_GPA_VADDR + 8 KiB)` lies within `[0, TEST_SIZE)`.
+            assert_ok!(unsafe {
+                guest_pt.map_pages(
+                    HIGH_GPA_VADDR,
+                    &[pa_a, pa_b],
+                    rw_cached,
+                    ExistingEntryAction::Error,
+                )
+            });
+            for (offset_pages, expected_pa) in [(0usize, pa_a), (1usize, pa_b)] {
+                let va = VAddr(HIGH_GPA_VADDR.0 + offset_pages * page::SIZE);
+                // SAFETY: `guest_pt` is initialized, non-unified, and `va` is in `[0, TEST_SIZE)`.
+                let (got_pa, got_flags) = unwrap_ok!(unsafe { query_pt(&guest_pt, va) });
+                expect_eq!(expected_pa.0, got_pa.0);
+                expect_eq!(rw_cached, got_flags);
+            }
+            let get_inv = || match kind {
+                PageTableKind::Npt => NPT_TLB_INVALIDATIONS.sum_across_all_cpus(),
+                PageTableKind::Ept => EPT_TLB_INVALIDATIONS.sum_across_all_cpus(),
+                PageTableKind::Mmu => 0,
+            };
+            let inv_before = get_inv();
+            // SAFETY: `guest_pt` is initialized, non-unified, and local/inactive in the booted
+            // kernel (CPL 0 after MMU init); `[HIGH_GPA_VADDR, HIGH_GPA_VADDR + 8 KiB)` is in
+            // `[0, TEST_SIZE)`; and `ARCH_UNMAP_OPTION_NONE` does not harvest.
+            assert_ok!(unsafe { guest_pt.unmap_pages(HIGH_GPA_VADDR, 2, ARCH_UNMAP_OPTION_NONE) });
+            expect_true!(get_inv() > inv_before);
+            // SAFETY: `guest_pt` is initialized, non-unified, and address is in `[0, TEST_SIZE)`.
+            expect_err!(
+                unsafe { guest_pt.query_vaddr(VAddr(HIGH_GPA_VADDR.0 + page::SIZE), None, None) },
+                Status::NOT_FOUND
+            );
+            guest_cleanup.cancel();
+            // SAFETY: Local inactive non-shared non-unified guest `PageTable` with all mappings
+            // unmapped above; destroyed once before `PinnedDrop::drop`.
+            unsafe { guest_pt.destroy(VAddr(0), TEST_SIZE) };
+        });
+
+        // Back `SINGLE_VADDR` with a pinned `VmObjectPaged` page (owned by a VMO in
+        // `VmPageState::OBJECT` state) so `harvest_accessed` on `PtL` upholds its safety contract.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, page::SIZE as u64));
+        assert_ok!(vmo.commit_range_pinned(0, page::SIZE as u64, false));
+        let _unpin_vmo = zr::defer(|| vmo.unpin(0, page::SIZE as u64));
+        let pa = unwrap_ok!(vmo.lookup_contiguous(0, page::SIZE as u64));
+
+        let (vm_page2, pa2) = unwrap_ok!(pmm::alloc_page(0));
+        let _free_vm_page2 = zr::defer(|| {
+            // SAFETY: `vm_page2` was freshly allocated by `pmm::alloc_page` (valid, non-loaned,
+            // exclusively owned by this test, not in any page queue), is unmapped before this
+            // defer runs in LIFO drop order, and is freed once here.
+            unsafe { pmm::free_page(vm_page2) };
+        });
+
+        // SAFETY: `test_paf` is `None` (uses default PMM page allocator).
+        stack_pin_init!(let pt = unsafe { PageTable::init(PageTableKind::Npt, false, None) });
+        expect_true!(matches!(PageTable::as_ref(&pt), PageTableRef::Npt(_)));
+        expect_true!(pt.as_mmu().is_none());
+        expect_false!(pt.is_shared());
+        expect_false!(pt.is_restricted());
+        expect_false!(pt.is_unified());
+
+        let PageTableRef::Npt(npt) = PageTable::as_ref(&pt) else {
+            assert_true!(false);
+            return false;
+        };
+        // SAFETY: Single-threaded test initialization; `ptr::dangling()` is a valid non-null
+        // aligned pointer to zero-sized `NptPolicy::Context = ()` valid for `'static`.
+        assert_ok!(unsafe { npt.init(ptr::dangling()) });
+        expect_true!(pt.phys().0 != 0);
+        let mut cleanup = zr::defer(|| {
+            // SAFETY: `pt` is initialized, non-unified, non-shared, and local/inactive with no
+            // concurrent operations and no unified page tables referencing it; none of the
+            // `count * page::SIZE` products overflow `usize`; all three ranges lie within
+            // `[0, TEST_SIZE)` (`[0, 1 << MMU_GUEST_SIZE_SHIFT)`); `ARCH_UNMAP_OPTION_NONE` does
+            // not set `ARCH_UNMAP_OPTION_HARVEST`; executing in the booted kernel at CPL 0 after
+            // `feature::early_init_percpu` and `mmu::early_init` satisfies
+            // `NptPolicy::tlb_invalidate`; and `pt.destroy` runs at most once exclusively after
+            // all mappings are unmapped.
+            unsafe {
+                let _ = pt.unmap_pages(LARGE_VADDR, LARGE_PAGES, ARCH_UNMAP_OPTION_NONE);
+                let _ = pt.unmap_pages(SINGLE_VADDR, 1, ARCH_UNMAP_OPTION_NONE);
+                let _ = pt.unmap_pages(HUGE_VADDR, HUGE_PAGES, ARCH_UNMAP_OPTION_NONE);
+                pt.destroy(VAddr(0), TEST_SIZE);
+            }
+        });
+
+        // Map a 4 KiB page and inspect every hardware PTE level for mandatory U/S and no G.
+        let single_flags = ARCH_MMU_FLAG_PERM_READ
+            | ARCH_MMU_FLAG_PERM_WRITE
+            | ARCH_MMU_FLAG_PERM_EXECUTE
+            | ARCH_MMU_FLAG_UNCACHED;
+        let ro_cached = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_CACHED;
+        let rw_cached = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_CACHED;
+        // SAFETY: `pt` is initialized, non-unified, and local/inactive in the booted kernel
+        // (CPL 0 after MMU init); `pa` is a valid pinned VMO page; `1 * page::SIZE` does not
+        // overflow; and `[SINGLE_VADDR, SINGLE_VADDR + 4 KiB)` lies within `[0, TEST_SIZE)`.
+        assert_ok!(unsafe {
+            pt.map_pages(SINGLE_VADDR, &[pa], single_flags, ExistingEntryAction::Error)
+        });
+
+        // SAFETY: `pt` is initialized (non-zero `phys()`), non-destroyed, non-unified, local, and
+        // inactive with no concurrent walker or mutator.
+        let entries = unwrap_some!(unsafe { walk_pt::<4>(&pt, SINGLE_VADDR) });
+        expect_true!(expect_npt_walk(
+            &entries,
+            pa,
+            /*expect_rw=*/ true,
+            /*expect_nx=*/ false,
+            X86_MMU_PTE_PAT_UNCACHABLE,
+            /*expect_unaccessed=*/ false,
+        ));
+
+        // Verify query round-trip omits ARCH_MMU_FLAG_PERM_USER.
+        // SAFETY: `pt` is initialized, non-unified, and `SINGLE_VADDR` is in `[0, TEST_SIZE)`.
+        let (q_pa, q_flags) = unwrap_ok!(unsafe { query_pt(&pt, SINGLE_VADDR) });
+        expect_eq!(pa.0, q_pa.0);
+        expect_eq!(single_flags, q_flags);
+
+        // Exercise `harvest_accessed` at `PtL`: clearing `X86_MMU_PG_A` must preserve `U/S`,
+        // permissions, and PAT bits while keeping `G` clear and bumping `NPT_TLB_INVALIDATIONS`.
+        // SAFETY: `pt` is initialized (non-zero `phys()`), non-destroyed, non-unified, local, and
+        // inactive with no concurrent walker or mutator.
+        assert_true!(unsafe { mark_pt_accessed::<4>(&pt, SINGLE_VADDR) });
+        let inv_before_pt_harvest = NPT_TLB_INVALIDATIONS.sum_across_all_cpus();
+        // SAFETY: `pt` is initialized, non-unified, and local/inactive in the booted kernel
+        // (CPL 0 after MMU init); `[SINGLE_VADDR, SINGLE_VADDR + 4 KiB)` is in `[0, TEST_SIZE)`
+        // and its 4 KiB `PtL` leaf is backed by pinned `vmo` in `VmPageState::OBJECT` state.
+        assert_ok!(unsafe {
+            pt.harvest_accessed(
+                SINGLE_VADDR,
+                1,
+                NonTerminalAction::FreeUnaccessed,
+                TerminalAction::UpdateAgeAndHarvest,
+            )
+        });
+        expect_true!(NPT_TLB_INVALIDATIONS.sum_across_all_cpus() > inv_before_pt_harvest);
+        // SAFETY: `pt` is initialized (non-zero `phys()`), non-destroyed, non-unified, local, and
+        // inactive with no concurrent walker or mutator.
+        let harvested_pt = unwrap_some!(unsafe { walk_pt::<4>(&pt, SINGLE_VADDR) });
+        expect_true!(expect_npt_walk(
+            &harvested_pt,
+            pa,
+            /*expect_rw=*/ true,
+            /*expect_nx=*/ false,
+            X86_MMU_PTE_PAT_UNCACHABLE,
+            /*expect_unaccessed=*/ true,
+        ));
+
+        // Exercise non-splitting 4 KiB `protect_pages` through `PageTable` dispatch.
+        let inv_before_pt_protect = NPT_TLB_INVALIDATIONS.sum_across_all_cpus();
+        // SAFETY: `pt` is initialized, non-unified, and local/inactive in the booted kernel
+        // (CPL 0 after MMU init); `[SINGLE_VADDR, SINGLE_VADDR + 4 KiB)` is in `[0, TEST_SIZE)`.
+        assert_ok!(unsafe { pt.protect_pages(SINGLE_VADDR, 1, ro_cached) });
+        expect_true!(NPT_TLB_INVALIDATIONS.sum_across_all_cpus() > inv_before_pt_protect);
+        // SAFETY: `pt` is initialized, non-unified, and `SINGLE_VADDR` is in `[0, TEST_SIZE)`.
+        let (q_pa2, q_flags2) = unwrap_ok!(unsafe { query_pt(&pt, SINGLE_VADDR) });
+        expect_eq!(pa.0, q_pa2.0);
+        expect_eq!(ro_cached, q_flags2);
+        // SAFETY: `pt` is initialized (non-zero `phys()`), non-destroyed, non-unified, local, and
+        // inactive with no concurrent walker or mutator.
+        let protected_pt = unwrap_some!(unsafe { walk_pt::<4>(&pt, SINGLE_VADDR) });
+        expect_true!(expect_npt_walk(
+            &protected_pt,
+            pa,
+            /*expect_rw=*/ false,
+            /*expect_nx=*/ true,
+            X86_MMU_PTE_PAT_WRITEBACK,
+            /*expect_unaccessed=*/ false,
+        ));
+
+        for kind in [PageTableKind::Npt, PageTableKind::Ept] {
+            expect_true!(verify_high_gpa(kind, pa, pa2));
+        }
+
+        // Map a 2 MiB write-combining large page on unowned synthetic `LARGE_PADDR`, harvest its
+        // `PdL` accessed bit, then split it via `protect_pages` on page 0.
+        let wc_ro = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_WRITE_COMBINING;
+        // SAFETY: `pt` is initialized, non-unified, and local/inactive in the booted kernel (CPL 0
+        // after MMU init); `[LARGE_VADDR, LARGE_VADDR + 2 MiB)` lies within `[0, TEST_SIZE)`.
+        // Per `X86PageTable::map_pages_contiguous`'s inactive-table contract, `LARGE_PADDR` is an
+        // unowned synthetic 2 MiB-aligned `check_paddr`-valid physical address on a local `pt`
+        // never loaded into hardware (`CR3`/`EPTP`/`VMCB.n_cr3`), with `harvest_accessed` below
+        // run only while it is a `PdL` leaf (no 4-KiB `PtL` harvesting) and unmapped solely with
+        // `ARCH_UNMAP_OPTION_NONE` after splitting to `PtL`.
+        assert_ok!(unsafe {
+            pt.map_pages_contiguous(LARGE_VADDR, LARGE_PADDR, LARGE_PAGES, wc_ro)
+        });
+
+        // Exercise `harvest_accessed` at `PdL` (2 MiB large page; large-page harvesting rewrites
+        // the `PdL` PTE directly without invoking `PageQueues::mark_accessed` on `LARGE_PADDR`).
+        // SAFETY: `pt` is initialized (non-zero `phys()`), non-destroyed, non-unified, local, and
+        // inactive with no concurrent walker or mutator.
+        assert_true!(unsafe { mark_pt_accessed::<3>(&pt, LARGE_VADDR) });
+        let inv_before_pd_harvest = NPT_TLB_INVALIDATIONS.sum_across_all_cpus();
+        // SAFETY: `pt` is initialized, non-unified, and local/inactive in the booted kernel
+        // (CPL 0 after MMU init); `[LARGE_VADDR, LARGE_VADDR + 2 MiB)` is a 2 MiB `PdL` leaf in
+        // `[0, TEST_SIZE)` with no 4-KiB `PtL` leaf mappings, satisfying
+        // `X86PageTable::harvest_accessed`'s contract.
+        assert_ok!(unsafe {
+            pt.harvest_accessed(
+                LARGE_VADDR,
+                LARGE_PAGES,
+                NonTerminalAction::FreeUnaccessed,
+                TerminalAction::UpdateAgeAndHarvest,
+            )
+        });
+        expect_true!(NPT_TLB_INVALIDATIONS.sum_across_all_cpus() > inv_before_pd_harvest);
+        // SAFETY: `pt` is initialized (non-zero `phys()`), non-destroyed, non-unified, local, and
+        // inactive with no concurrent walker or mutator.
+        let harvested_pd = unwrap_some!(unsafe { walk_pt::<3>(&pt, LARGE_VADDR) });
+        expect_true!(expect_npt_walk(
+            &harvested_pd,
+            LARGE_PADDR,
+            /*expect_rw=*/ false,
+            /*expect_nx=*/ true,
+            X86_MMU_LARGE_PAT_WRITE_COMBINING,
+            /*expect_unaccessed=*/ true,
+        ));
+
+        let inv_before_split = NPT_TLB_INVALIDATIONS.sum_across_all_cpus();
+        // SAFETY: `pt` is initialized, non-unified, and local/inactive in the booted kernel
+        // (CPL 0 after MMU init); `[LARGE_VADDR, LARGE_VADDR + 4 KiB)` is in `[0, TEST_SIZE)`.
+        assert_ok!(unsafe { pt.protect_pages(LARGE_VADDR, 1, rw_cached) });
+        expect_true!(NPT_TLB_INVALIDATIONS.sum_across_all_cpus() > inv_before_split);
+
+        // Page 0 has the updated RW+cached flags; untouched pages (including even index `2`)
+        // retain WC+RO after PAT split without corrupting physical address bit 12
+        // (`X86_MMU_PG_LARGE_PAT`).
+        for &idx in &[0usize, 1, 2, 255, LARGE_PAGES - 1] {
+            let va = VAddr(LARGE_VADDR.0 + idx * page::SIZE);
+            let expected_pa = PAddr(LARGE_PADDR.0 + idx * page::SIZE);
+            let expected_flags = if idx == 0 { rw_cached } else { wc_ro };
+            // SAFETY: `pt` is initialized, non-unified, and `va` is in `[0, TEST_SIZE)`.
+            let (got_pa, got_flags) = unwrap_ok!(unsafe { query_pt(&pt, va) });
+            expect_eq!(expected_pa.0, got_pa.0);
+            expect_eq!(expected_flags, got_flags);
+        }
+
+        // Directly inspect the split 4 KiB PTE at untouched even index `2` (bit 12 == 0 in
+        // `even_pa`) to verify `X86_MMU_PG_LARGE_PAT` (bit 12) was cleared and relocated to
+        // `X86_MMU_PG_PTE_PAT`, `X86_MMU_PG_U` is preserved on every level, and `X86_MMU_PG_G` is
+        // clear.
+        let even_va = VAddr(LARGE_VADDR.0 + 2 * page::SIZE);
+        let even_pa = PAddr(LARGE_PADDR.0 + 2 * page::SIZE);
+        assert_eq!(0u64, even_pa.0 as u64 & X86_MMU_PG_LARGE_PAT);
+        // SAFETY: `pt` is initialized (non-zero `phys()`), non-destroyed, non-unified, local, and
+        // inactive with no concurrent walker or mutator.
+        let split_entries = unwrap_some!(unsafe { walk_pt::<4>(&pt, even_va) });
+        expect_true!(expect_npt_walk(
+            &split_entries,
+            even_pa,
+            /*expect_rw=*/ false,
+            /*expect_nx=*/ true,
+            X86_MMU_PTE_PAT_WRITE_COMBINING,
+            /*expect_unaccessed=*/ false,
+        ));
+
+        // Exercise 1 GiB (`PdpL`) huge-page mapping, splitting (`PdpL -> PdL -> PtL`), querying,
+        // and unmapping when the CPU supports 1 GiB pages.
+        if supports_huge_pages() {
+            // SAFETY: `pt` is initialized, non-unified, and local/inactive in the booted kernel
+            // (CPL 0 after MMU init); `[HUGE_VADDR, HUGE_VADDR + 1 GiB)` lies within
+            // `[0, TEST_SIZE)`. Per `X86PageTable::map_pages_contiguous`'s inactive-table
+            // contract, `HUGE_PADDR` is an unowned synthetic 1 GiB-aligned `check_paddr`-valid
+            // physical address on a local `pt` never loaded into hardware
+            // (`CR3`/`EPTP`/`VMCB.n_cr3`), never passed to 4-KiB `PtL` `harvest_accessed`, and
+            // unmapped solely with `ARCH_UNMAP_OPTION_NONE`.
+            assert_ok!(unsafe {
+                pt.map_pages_contiguous(HUGE_VADDR, HUGE_PADDR, HUGE_PAGES, wc_ro)
+            });
+
+            // Verify raw `PdpL` huge-page PTE flags before splitting.
+            // SAFETY: `pt` is initialized (non-zero `phys()`), non-destroyed, non-unified, local,
+            // and inactive with no concurrent walker or mutator.
+            let huge_entries = unwrap_some!(unsafe { walk_pt::<2>(&pt, HUGE_VADDR) });
+            expect_true!(expect_npt_walk(
+                &huge_entries,
+                HUGE_PADDR,
+                /*expect_rw=*/ false,
+                /*expect_nx=*/ true,
+                X86_MMU_LARGE_PAT_WRITE_COMBINING,
+                /*expect_unaccessed=*/ false,
+            ));
+
+            // Query an interior offset inside the 1 GiB huge page.
+            let huge_inner_off = (2usize << PD_SHIFT) + 2 * page::SIZE;
+            // SAFETY: `pt` is initialized, non-unified, and address is in `[0, TEST_SIZE)`.
+            let (got_pa, got_flags) =
+                unwrap_ok!(unsafe { query_pt(&pt, VAddr(HUGE_VADDR.0 + huge_inner_off)) });
+            expect_eq!(HUGE_PADDR.0 + huge_inner_off, got_pa.0);
+            expect_eq!(wc_ro, got_flags);
+
+            // Split the 1 GiB `PdpL` entry into 512 2 MiB `PdL` entries by protecting the first
+            // 2 MiB slice.
+            let inv_before_huge_split = NPT_TLB_INVALIDATIONS.sum_across_all_cpus();
+            // SAFETY: `pt` is initialized, non-unified, and local/inactive in the booted kernel
+            // (CPL 0 after MMU init); `[HUGE_VADDR, HUGE_VADDR + 2 MiB)` is in `[0, TEST_SIZE)`.
+            assert_ok!(unsafe { pt.protect_pages(HUGE_VADDR, LARGE_PAGES, rw_cached) });
+            expect_true!(NPT_TLB_INVALIDATIONS.sum_across_all_cpus() > inv_before_huge_split);
+
+            // Inspect the split `PdpL` entry (now non-large) and child `PdL` entries `0` and `2`.
+            let pd2_vaddr = VAddr(HUGE_VADDR.0 + (2usize << PD_SHIFT));
+            let pd2_paddr = PAddr(HUGE_PADDR.0 + (2usize << PD_SHIFT));
+            // SAFETY: `pt` is initialized (non-zero `phys()`), non-destroyed, non-unified, local,
+            // and inactive with no concurrent walker or mutator.
+            let split_pd0 = unwrap_some!(unsafe { walk_pt::<3>(&pt, HUGE_VADDR) });
+            // SAFETY: `pt` is initialized (non-zero `phys()`), non-destroyed, non-unified, local,
+            // and inactive with no concurrent walker or mutator.
+            let split_pd2 = unwrap_some!(unsafe { walk_pt::<3>(&pt, pd2_vaddr) });
+            expect_true!(expect_npt_walk(
+                &split_pd0,
+                HUGE_PADDR,
+                /*expect_rw=*/ true,
+                /*expect_nx=*/ true,
+                X86_MMU_LARGE_PAT_WRITEBACK,
+                /*expect_unaccessed=*/ false,
+            ));
+            expect_true!(expect_npt_walk(
+                &split_pd2,
+                pd2_paddr,
+                /*expect_rw=*/ false,
+                /*expect_nx=*/ true,
+                X86_MMU_LARGE_PAT_WRITE_COMBINING,
+                /*expect_unaccessed=*/ false,
+            ));
+
+            // Split child `PdL` index `2` down to 4 KiB (`PtL`) and query across slices.
+            // SAFETY: `pt` is initialized, non-unified, and local/inactive in the booted kernel
+            // (CPL 0 after MMU init); `[pd2_vaddr, pd2_vaddr + 4 KiB)` is in `[0, TEST_SIZE)`.
+            assert_ok!(unsafe { pt.protect_pages(pd2_vaddr, 1, rw_cached) });
+            for (off, expected_flags) in [
+                (0usize, rw_cached),
+                (2usize << PD_SHIFT, rw_cached),
+                (huge_inner_off, wc_ro),
+                ((NO_OF_PT_ENTRIES - 1) << PD_SHIFT, wc_ro),
+            ] {
+                // SAFETY: `pt` is initialized, non-unified, and address is in `[0, TEST_SIZE)`.
+                let (got_pa, got_flags) =
+                    unwrap_ok!(unsafe { query_pt(&pt, VAddr(HUGE_VADDR.0 + off)) });
+                expect_eq!(HUGE_PADDR.0 + off, got_pa.0);
+                expect_eq!(expected_flags, got_flags);
+            }
+
+            // Unmap the entire 1 GiB range and verify invalidation count increment and `NOT_FOUND`.
+            let inv_before_huge_unmap = NPT_TLB_INVALIDATIONS.sum_across_all_cpus();
+            // SAFETY: `pt` is initialized, non-unified, and local/inactive in the booted kernel
+            // (CPL 0 after MMU init); `[HUGE_VADDR, HUGE_VADDR + 1 GiB)` is in `[0, TEST_SIZE)`;
+            // and `ARCH_UNMAP_OPTION_NONE` does not harvest.
+            assert_ok!(unsafe { pt.unmap_pages(HUGE_VADDR, HUGE_PAGES, ARCH_UNMAP_OPTION_NONE) });
+            expect_true!(NPT_TLB_INVALIDATIONS.sum_across_all_cpus() > inv_before_huge_unmap);
+            // SAFETY: `pt` is initialized, non-unified, and `HUGE_VADDR` is in `[0, TEST_SIZE)`.
+            expect_err!(unsafe { pt.query_vaddr(HUGE_VADDR, None, None) }, Status::NOT_FOUND);
+            // SAFETY: `pt` is initialized, non-unified, and address is in `[0, TEST_SIZE)`.
+            expect_err!(
+                unsafe { pt.query_vaddr(VAddr(HUGE_VADDR.0 + huge_inner_off), None, None) },
+                Status::NOT_FOUND
+            );
+        }
+
+        // Unmap both ranges, verify NPT invalidations increment and queries fail with NOT_FOUND.
+        let inv_before_unmap = NPT_TLB_INVALIDATIONS.sum_across_all_cpus();
+        // SAFETY: `pt` is initialized, non-unified, and local/inactive in the booted kernel
+        // (CPL 0 after MMU init); both ranges lie within `[0, TEST_SIZE)`; and
+        // `ARCH_UNMAP_OPTION_NONE` does not harvest.
+        assert_ok!(unsafe { pt.unmap_pages(LARGE_VADDR, LARGE_PAGES, ARCH_UNMAP_OPTION_NONE) });
+        // SAFETY: Same as above for `[SINGLE_VADDR, SINGLE_VADDR + 4 KiB)`.
+        assert_ok!(unsafe { pt.unmap_pages(SINGLE_VADDR, 1, ARCH_UNMAP_OPTION_NONE) });
+        expect_true!(NPT_TLB_INVALIDATIONS.sum_across_all_cpus() > inv_before_unmap);
+
+        // SAFETY: `pt` is initialized, non-unified, and `LARGE_VADDR` is in `[0, TEST_SIZE)`.
+        expect_err!(unsafe { pt.query_vaddr(LARGE_VADDR, None, None) }, Status::NOT_FOUND);
+        // SAFETY: `pt` is initialized, non-unified, and `SINGLE_VADDR` is in `[0, TEST_SIZE)`.
+        expect_err!(unsafe { pt.query_vaddr(SINGLE_VADDR, None, None) }, Status::NOT_FOUND);
+
+        cleanup.cancel();
+        // SAFETY: Local inactive non-shared non-unified `PageTable` with no concurrent operations,
+        // no unified references, and all mappings unmapped above; destroyed once here before
+        // `PinnedDrop::drop` runs on `pt` as this scope exits.
+        unsafe { pt.destroy(VAddr(0), TEST_SIZE) };
+    }
+
+    /// Verifies `guest_page_table_kind` and `ARCH_ASPACE_FLAG_GUEST` page-table selection.
+    #[test]
+    fn guest_aspace_page_table_kind_selection() {
+        for (vmx, svm, svm_np, expected) in [
+            (false, false, false, PageTableKind::Ept),
+            (false, false, true, PageTableKind::Ept),
+            (false, true, false, PageTableKind::Ept),
+            (false, true, true, PageTableKind::Npt),
+            (true, false, false, PageTableKind::Ept),
+            (true, false, true, PageTableKind::Ept),
+            (true, true, false, PageTableKind::Ept),
+            (true, true, true, PageTableKind::Ept),
+        ] {
+            expect_eq!(expected as u8, guest_page_table_kind(vmx, svm, svm_np) as u8);
+        }
+
+        const TEST_GUEST_SIZE: usize = 4 * page::SIZE;
+        // SAFETY: `[0, TEST_GUEST_SIZE)` lies within `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for a guest
+        // aspace, and `test_paf` is `None`.
+        let aspace_init = unsafe {
+            X86ArchVmAspace::new_init(VAddr(0), TEST_GUEST_SIZE, ARCH_ASPACE_FLAG_GUEST, None)
+        };
+        stack_pin_init!(let aspace = aspace_init);
+        let mut destroy_aspace = zr::defer(|| {
+            // SAFETY: Local inactive standalone guest aspace with no concurrent operations and no
+            // unified references; `unmap_aspace` runs first in LIFO drop order if `map` ran.
+            let _ = unsafe { aspace.destroy() };
+        });
+
+        let expected_kind = host_guest_page_table_kind();
+        match expected_kind {
+            PageTableKind::Npt => {
+                expect_true!(matches!(aspace.pt.as_ref(), PageTableRef::Npt(_)));
+                expect_true!(aspace.pt.as_mmu().is_none());
+            }
+            PageTableKind::Ept => {
+                expect_true!(matches!(aspace.pt.as_ref(), PageTableRef::Ept(_)));
+                expect_true!(aspace.pt.as_mmu().is_none());
+            }
+            PageTableKind::Mmu => {
+                assert_true!(false);
+            }
+        }
+
+        // SAFETY: Freshly constructed pinned guest aspace initialized once after `early_init` with
+        // no concurrent accesses, kept pinned until `aspace.destroy()` completes.
+        assert_ok!(unsafe { aspace.init() });
+        expect_true!(aspace.arch_table_phys().0 != 0);
+
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+        let _free_vm_page = zr::defer(|| {
+            // SAFETY: `vm_page` was freshly allocated by `pmm::alloc_page` (valid, non-loaned,
+            // exclusively owned by this test, not in any page queue), is unmapped before this
+            // defer runs in LIFO drop order, and is freed once here.
+            unsafe { pmm::free_page(vm_page) };
+        });
+        let mut unmap_aspace = zr::defer(|| {
+            // SAFETY: `aspace` is initialized, non-unified, and local/inactive in the booted
+            // kernel (CPL 0 after MMU init); `[0, page::SIZE)` lies within `[0, TEST_GUEST_SIZE)`;
+            // and `ARCH_UNMAP_OPTION_NONE` does not harvest.
+            let _ = unsafe { aspace.unmap(VAddr(0), 1, ARCH_UNMAP_OPTION_NONE) };
+        });
+        let flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_CACHED;
+        // SAFETY: `aspace` is initialized, non-unified, and local/inactive in the booted kernel
+        // (CPL 0 after MMU init); `pa` is a valid PMM page owned by this test; and
+        // `[0, page::SIZE)` lies within `[0, TEST_GUEST_SIZE)`.
+        assert_ok!(unsafe { aspace.map(VAddr(0), &[pa], flags, ExistingEntryAction::Error) });
+
+        let mut qpa = MaybeUninit::<PAddr>::uninit();
+        let mut qfl = MaybeUninit::<ArchMmuFlags>::uninit();
+        assert_ok!(aspace.query(VAddr(0), Some(&mut qpa), Some(&mut qfl)));
+        // SAFETY: `X86ArchVmAspace::query`'s safety-usable invariant guarantees both
+        // out-parameters are initialized on `Ok(())`.
+        let (got_pa, got_flags) = unsafe { (qpa.assume_init(), qfl.assume_init()) };
+        expect_eq!(pa.0, got_pa.0);
+        expect_eq!(flags, got_flags);
+
+        let npt_inv_before_unmap = NPT_TLB_INVALIDATIONS.sum_across_all_cpus();
+        let ept_inv_before_unmap = EPT_TLB_INVALIDATIONS.sum_across_all_cpus();
+        // SAFETY: `aspace` is initialized, non-unified, and local/inactive in the booted kernel
+        // (CPL 0 after MMU init); `[0, page::SIZE)` lies within `[0, TEST_GUEST_SIZE)`; and
+        // `ARCH_UNMAP_OPTION_NONE` does not harvest.
+        assert_ok!(unsafe { aspace.unmap(VAddr(0), 1, ARCH_UNMAP_OPTION_NONE) });
+        unmap_aspace.cancel();
+        match expected_kind {
+            PageTableKind::Npt => {
+                expect_true!(NPT_TLB_INVALIDATIONS.sum_across_all_cpus() > npt_inv_before_unmap);
+            }
+            PageTableKind::Ept => {
+                expect_true!(EPT_TLB_INVALIDATIONS.sum_across_all_cpus() > ept_inv_before_unmap);
+            }
+            PageTableKind::Mmu => {
+                assert_true!(false);
+            }
+        }
+
+        destroy_aspace.cancel();
+        // SAFETY: Local inactive standalone guest aspace with no concurrent operations, no unified
+        // references, and all mappings unmapped above.
+        expect_ok!(unsafe { aspace.destroy() });
     }
 }

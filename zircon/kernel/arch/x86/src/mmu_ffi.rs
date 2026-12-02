@@ -27,7 +27,7 @@ use crate::vm::arch_vm_aspace::{
 /// - `(VAddr(base), size, mmu_flags)` must satisfy [`X86ArchVmAspace::init_in_place`]'s
 ///   address-range preconditions: either `size > 0`, `base.checked_add(size - 1)` does not
 ///   overflow `usize`, and `[base, base + size)` lies within the guest physical range
-///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT aspaces (`ARCH_ASPACE_FLAG_GUEST` without
+///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT aspaces (`ARCH_ASPACE_FLAG_GUEST` without
 ///   `ARCH_ASPACE_FLAG_KERNEL`) or within the non-aliased canonical host virtual range for MMU
 ///   aspaces, or `(VAddr(base), size) == (VAddr(0), 0)` with `mmu_flags == 0` when the aspace will
 ///   only be initialized via [`X86ArchVmAspace::init_unified`] (`rust_x86_aspace_init_unified`).
@@ -140,7 +140,8 @@ unsafe extern "C" fn rust_x86_aspace_destroy(aspace: &X86ArchVmAspace) -> Result
 ///   and not be mutated concurrently for the duration of this call.
 /// - Caller must uphold [`X86ArchVmAspace::map`] preconditions (initialized, non-unified `aspace`,
 ///   valid physical addresses, non-overflowing `count * page::SIZE`, and full
-///   `[vaddr, vaddr + count * page::SIZE)` within owned canonical aspace bounds).
+///   `[vaddr, vaddr + count * page::SIZE)` within owned policy-valid aspace bounds: canonical for
+///   host MMU aspaces, or unsigned `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT aspaces).
 // SAFETY: `rust_x86_aspace_map` is a unique linker symbol matching `<arch/aspace.h>`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_x86_aspace_map(
@@ -165,7 +166,8 @@ unsafe extern "C" fn rust_x86_aspace_map(
 ///
 /// Caller must uphold [`X86ArchVmAspace::map_contiguous`] preconditions (initialized, non-unified
 /// `aspace`, valid contiguous physical range, non-overflowing `count * page::SIZE`, and full
-/// `[vaddr, vaddr + count * page::SIZE)` within owned canonical aspace bounds).
+/// `[vaddr, vaddr + count * page::SIZE)` within owned policy-valid aspace bounds: canonical for
+/// host MMU aspaces, or unsigned `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT aspaces).
 // SAFETY: `rust_x86_aspace_map_contiguous` is a unique linker symbol matching `<arch/aspace.h>`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_x86_aspace_map_contiguous(
@@ -185,8 +187,10 @@ unsafe extern "C" fn rust_x86_aspace_map_contiguous(
 ///
 /// Caller must uphold [`X86ArchVmAspace::unmap`] preconditions (initialized, non-unified `aspace`,
 /// non-overflowing `count * page::SIZE`, full `[vaddr, vaddr + count * page::SIZE)` within owned
-/// canonical aspace bounds, and VMO ownership in `VmPageState::OBJECT` of any mapped RAM `VmPage`
-/// when `ARCH_UNMAP_OPTION_HARVEST` is set in `enlarge`).
+/// policy-valid aspace bounds (canonical for host MMU aspaces, or unsigned
+/// `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT aspaces), and VMO ownership in
+/// `VmPageState::OBJECT` of any mapped RAM `VmPage` when `ARCH_UNMAP_OPTION_HARVEST` is set in
+/// `enlarge`).
 // SAFETY: `rust_x86_aspace_unmap` is a unique linker symbol matching `<arch/aspace.h>`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_x86_aspace_unmap(
@@ -205,7 +209,8 @@ unsafe extern "C" fn rust_x86_aspace_unmap(
 ///
 /// Caller must uphold [`X86ArchVmAspace::protect`] preconditions (initialized, non-unified
 /// `aspace`, valid `mmu_flags` for present mappings, non-overflowing `count * page::SIZE`, and
-/// full `[vaddr, vaddr + count * page::SIZE)` within owned canonical aspace bounds).
+/// full `[vaddr, vaddr + count * page::SIZE)` within owned policy-valid aspace bounds: canonical
+/// for host MMU aspaces, or unsigned `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT aspaces).
 // SAFETY: `rust_x86_aspace_protect` is a unique linker symbol matching `<arch/aspace.h>`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_x86_aspace_protect(
@@ -263,8 +268,10 @@ extern "C" fn rust_x86_aspace_pick_spot(
 ///
 /// Caller must uphold [`X86ArchVmAspace::harvest_accessed`] preconditions (initialized,
 /// non-unified `aspace`, non-overflowing `count * page::SIZE`, full
-/// `[vaddr, vaddr + count * page::SIZE)` within owned canonical aspace bounds, and VMO ownership
-/// in `VmPageState::OBJECT` of any mapped RAM `VmPage` in that range).
+/// `[vaddr, vaddr + count * page::SIZE)` within owned policy-valid aspace bounds (canonical for
+/// host MMU aspaces, or unsigned `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT aspaces),
+/// and VMO ownership in `VmPageState::OBJECT` of any 4-KiB (`PtL`) leaf RAM `VmPage` in that
+/// range).
 // SAFETY: `rust_x86_aspace_harvest_accessed` is a unique linker symbol matching `<arch/aspace.h>`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_x86_aspace_harvest_accessed(

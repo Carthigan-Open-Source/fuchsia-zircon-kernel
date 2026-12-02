@@ -17,8 +17,9 @@ use zx_status::Status;
 
 use super::aspace_bindings;
 use super::mmu::{
-    ADDR_OFFSET, NO_OF_PT_ENTRIES, PD_SHIFT, PDP_SHIFT, PT_SHIFT, X86_MMU_PG_G, X86_MMU_PG_P,
-    X86_MMU_PG_PS,
+    ADDR_OFFSET, NO_OF_PT_ENTRIES, PD_SHIFT, PDP_SHIFT, PT_SHIFT, X86_HUGE_PAGE_FRAME,
+    X86_LARGE_FLAGS_MASK, X86_LARGE_PAGE_FRAME, X86_MMU_PG_A, X86_MMU_PG_G, X86_MMU_PG_P,
+    X86_MMU_PG_PS, X86_PG_FRAME,
 };
 use crate::arch_rs::ops::zero_page;
 use crate::kernel::mutex::Mutex;
@@ -60,19 +61,8 @@ pub(super) type IntermediatePtFlags = u64;
 /// Bit shift of the PML4 level.
 const PML4_SHIFT: usize = aspace_bindings::kX86Pml4Shift;
 
-/// Page table entry accessed bit (`A`).
-const X86_MMU_PG_A: u64 = aspace_bindings::kX86MmuPgA;
 /// Page table entry dirty bit (`D`).
 const X86_MMU_PG_D: u64 = aspace_bindings::kX86MmuPgD;
-
-/// Physical frame mask for 4 KiB pages and non-terminal entries.
-const X86_PG_FRAME: u64 = aspace_bindings::kX86PgFrame;
-/// Physical frame mask for 2 MiB large pages.
-const X86_LARGE_PAGE_FRAME: u64 = aspace_bindings::kX86LargePageFrame;
-/// Physical frame mask for 1 GiB huge pages.
-const X86_HUGE_PAGE_FRAME: u64 = aspace_bindings::kX86HugePageFrame;
-/// Flag bitmask for large/huge page entries (including the large PAT bit).
-const X86_LARGE_FLAGS_MASK: u64 = aspace_bindings::kX86LargeFlagsMask;
 
 /// Intra-page offset mask for 4 KiB pages.
 const PAGE_OFFSET_MASK_4KB: usize = aspace_bindings::kX86PageOffsetMask4Kb;
@@ -295,10 +285,10 @@ impl Drop for PendingTlbInvalidation {
     }
 }
 
-/// Policy trait implemented by concrete x86 page table types (standard MMU page tables and Intel
-/// Extended Page Tables).
+/// Policy trait implemented by concrete x86 page table types (standard MMU page tables, Intel
+/// Extended Page Tables, and AMD Nested Page Tables).
 ///
-/// All x86 CPU and EPT page table walkers are cache-coherent and `dev/iommu` does not use
+/// All x86 CPU, EPT, and NPT page table walkers are cache-coherent and `dev/iommu` does not use
 /// [`X86PageTable`], so no cache-line flusher is needed.
 ///
 /// # Safety
@@ -311,10 +301,23 @@ impl Drop for PendingTlbInvalidation {
 ///   frame, causing `get_next_table_from_entry` to dereference null or an arbitrary physmap
 ///   address).
 /// - `terminal_flags()` and `split_flags()` must not corrupt physical frame bits (`X86_PG_FRAME`,
-///   `X86_LARGE_PAGE_FRAME`, or `X86_HUGE_PAGE_FRAME` as appropriate for the level).
-/// - `tlb_invalidate()` must synchronously invalidate all queued TLB entries (or perform a full
-///   shootdown) on every affected CPU before returning, because `ConsistencyManager::drop` frees
-///   queued page table pages back to the PMM relying on that invalidation having completed.
+///   `X86_LARGE_PAGE_FRAME`, or `X86_HUGE_PAGE_FRAME` as appropriate for the level). `X86PageTable`
+///   calls `split_flags(level, flags)` only for `level` in `{PageTableLevel::PdL,
+///   PageTableLevel::PdpL}` with `flags` originating from an existing `level` large-page PTE
+///   installed using `Self::terminal_flags(level, _)` (plus `P | PS` and hardware A/D bits),
+///   pre-masked by `X86_LARGE_FLAGS_MASK` with `X86_MMU_PG_PS` set (so bit 12 /
+///   `X86_MMU_PG_LARGE_PAT` in `X86_LARGE_FLAGS_MASK & X86_PG_FRAME` can only be set if
+///   `terminal_flags` set it). Implementors must leave child physical frame bits clear
+///   (`X86_PG_FRAME` at `PdL`, `X86_LARGE_PAGE_FRAME` at `PdpL`) and preserve `X86_MMU_PG_PS` at
+///   `PdpL` (when `supports_page_size(PageTableLevel::PdpL)` is `true`).
+/// - `tlb_invalidate()` must synchronously ensure before returning that no affected CPU can
+///   observe stale translations or paging-structure caches for any queued entries (either by
+///   immediately invalidating hardware TLBs, or, for guest policies whose tables are consumed only
+///   in VMX non-root or SVM guest mode and never in host mode, by synchronously forcing every
+///   affected CPU out of guest mode and requiring any future guest entry to flush stale guest
+///   translations before executing guest instructions), because `ConsistencyManager::drop` frees
+///   queued page table pages back to the PMM relying on stale translations being invalidated or
+///   made unusable per this contract.
 pub(super) unsafe trait PageTablePolicy: Sized {
     /// Context type stored in [`X86PageTable::ctx`].
     type Context;
@@ -346,6 +349,15 @@ pub(super) unsafe trait PageTablePolicy: Sized {
 
     /// Returns the hardware flags to use on smaller pages after splitting a large page with
     /// flags `flags`.
+    ///
+    /// [`X86PageTable`] invokes this only for `level` in `{PageTableLevel::PdL,
+    /// PageTableLevel::PdpL}` with `flags` originating from an existing `level` large-page PTE
+    /// produced with `Self::terminal_flags(level, _)` (plus `P | PS` and hardware A/D bits),
+    /// pre-masked by `X86_LARGE_FLAGS_MASK` with `X86_MMU_PG_PS` set. Implementors must leave
+    /// child physical frame bits clear (`X86_PG_FRAME` at `PdL`, `X86_LARGE_PAGE_FRAME` at `PdpL`)
+    /// and preserve `X86_MMU_PG_PS` at `PdpL` (when `supports_page_size(PageTableLevel::PdpL)` is
+    /// `true`) so child `PdL` entries remain 2 MiB leaves rather than being interpreted as
+    /// non-leaf page-table pointers.
     fn split_flags(&self, level: PageTableLevel, flags: PtFlags) -> PtFlags;
 
     /// Executes the given non-empty pending invalidation (`pending.count() != 0 ||
@@ -358,9 +370,10 @@ pub(super) unsafe trait PageTablePolicy: Sized {
     /// - `token` must be a lock token acquired specifically from `pt.lock` (not from another
     ///   `X86PageTable` instance sharing `X86PageTableLockClass<Self>`).
     /// - Must execute in the kernel at CPL 0 after `feature::early_init_percpu` and
-    ///   `mmu::early_init`, with `CR4.PGE == 1` on all online CPUs, `CR4.PCIDE == 1` whenever
-    ///   PCID is enabled, any assigned PCID `< 4096`, and every enqueued address in `pending`
-    ///   canonical.
+    ///   `mmu::early_init`, with every enqueued address in `pending` valid for this policy:
+    ///   canonical (and with `CR4.PGE == 1` on all online CPUs, `CR4.PCIDE == 1` whenever PCID
+    ///   is enabled, and any assigned PCID `< 4096`) for host MMU policies, or within unsigned
+    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies.
     unsafe fn tlb_invalidate(
         &self,
         pt: &X86PageTable<Self>,
@@ -381,9 +394,11 @@ enum CheckForEmptyPt {
     Yes,
 }
 
-/// Utility for managing consistency of the page tables from a TLB point-of-view. It ensures that
-/// memory is not freed while a TLB entry may refer to it. All x86 CPU and EPT page table walkers
-/// are cache-coherent and `dev/iommu` does not use [`X86PageTable`], so no cache-line flusher is
+/// Utility for managing consistency of the page tables across TLBs and guest translations. It
+/// ensures that queued page table pages are not freed while any CPU can still consume a translation
+/// referring to them (translations invalidated or made unusable per
+/// [`PageTablePolicy::tlb_invalidate`]). All x86 CPU, EPT, and NPT page table walkers are
+/// cache-coherent and `dev/iommu` does not use [`X86PageTable`], so no cache-line flusher is
 /// needed. `finish` MUST be called on this struct, even if the page table change failed.
 ///
 /// The aspace lock *must* be held over the full operation of the `ConsistencyManager`, from
@@ -474,8 +489,9 @@ impl<'a, T: PageTablePolicy> ConsistencyManager<'a, T> {
     /// - `token` must be a lock token acquired specifically from `pt.lock` (where `pt` is the
     ///   [`X86PageTable`] bound to this `ConsistencyManager`).
     /// - `pt` and the execution environment must satisfy [`PageTablePolicy::tlb_invalidate`]'s
-    ///   preconditions (initialized `pt` with live `ctx`, CPL 0, `CR4.PGE == 1`, valid PCIDs,
-    ///   and canonical queued addresses).
+    ///   preconditions (initialized `pt` with live `ctx`, CPL 0, and policy-valid queued
+    ///   addresses: canonical with `CR4.PGE == 1` and valid PCIDs for host MMU policies, or
+    ///   unsigned `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies).
     #[inline]
     unsafe fn force_flush(self: Pin<&mut Self>, token: &LockToken<'_, X86PageTableLockClass<T>>) {
         let this = self.project();
@@ -539,7 +555,8 @@ impl<T: PageTablePolicy> PinnedDrop for ConsistencyManager<'_, T> {
         }
         if !this.to_free.is_empty() {
             // SAFETY: Every page queued in `to_free` is an exclusively owned, unlinked,
-            // non-loaned MMU page table page whose TLB entries were invalidated in `finish()`.
+            // non-loaned MMU page table page whose translations were invalidated or made unusable
+            // in `finish()` per `PageTablePolicy::tlb_invalidate`.
             unsafe { pmm::free_list(this.to_free) };
         }
     }
@@ -1046,7 +1063,8 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     ///   `mmu_flags` in this page table.
     /// - `phys.len() * page::SIZE` must not overflow `usize`, and the full virtual address range
     ///   `[vaddr, vaddr + phys.len() * page::SIZE)` must lie within this page table's own
-    ///   non-aliased canonical bounds.
+    ///   non-aliased policy-valid bounds (canonical for host MMU policies, or unsigned
+    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies).
     pub(super) unsafe fn map_pages(
         &self,
         vaddr: VAddr,
@@ -1076,7 +1094,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         let mut cursor = MappingCursor::new(phys, page::SIZE, vaddr);
         // SAFETY: Caller guarantees `self` is initialized and non-unified with `tlb_invalidate`
         // preconditions satisfied, `vaddr` and every physical address in `phys` were validated
-        // above, and `cursor`'s range lies within `self`'s own non-aliased canonical bounds.
+        // above, and `cursor`'s range lies within `self`'s own non-aliased policy-valid bounds.
         unsafe { self.map_cursor(&mut cursor, mmu_flags, existing_action) }
     }
 
@@ -1088,9 +1106,14 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     ///   must satisfy [`PageTablePolicy::tlb_invalidate`]'s context and hardware preconditions.
     /// - `count * page::SIZE` must not overflow `usize`, the full virtual address range
     ///   `[vaddr, vaddr + count * page::SIZE)` must lie within this page table's own non-aliased
-    ///   canonical bounds, and the contiguous physical range
-    ///   `[paddr, paddr + count * page::SIZE)` must be valid physical pages suitable for mapping
-    ///   with `mmu_flags` in this page table.
+    ///   policy-valid bounds (canonical for host MMU policies, or unsigned
+    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies).
+    /// - The contiguous physical range `[paddr, paddr + count * page::SIZE)` must either be valid
+    ///   physical pages suitable for mapping with `mmu_flags` in this page table, or (for tests
+    ///   exercising large/huge-page PTE construction without owning gigabytes of RAM) an unowned
+    ///   synthetic `check_paddr`-valid range on an inactive table never loaded into hardware
+    ///   (`CR3`/`EPTP`/`VMCB.n_cr3`), never passed to 4-KiB `PtL` `harvest_accessed`, and unmapped
+    ///   only with `ARCH_UNMAP_OPTION_NONE`.
     pub(super) unsafe fn map_pages_contiguous(
         &self,
         vaddr: VAddr,
@@ -1118,7 +1141,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         let mut cursor = MappingCursor::new(&paddrs, count * page::SIZE, vaddr);
         // SAFETY: Caller guarantees `self` is initialized and non-unified with `tlb_invalidate`
         // preconditions satisfied, `vaddr` and `paddr` were validated above, and `cursor`'s range
-        // lies within `self`'s own non-aliased canonical bounds.
+        // lies within `self`'s own non-aliased policy-valid bounds.
         unsafe { self.map_cursor(&mut cursor, mmu_flags, ExistingEntryAction::Error) }
     }
 
@@ -1130,7 +1153,10 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     /// - `self` must be initialized and not yet destroyed, must not be a unified page table, and
     ///   must satisfy [`PageTablePolicy::tlb_invalidate`]'s context and hardware preconditions.
     /// - `cursor` must be non-empty, with every virtual and physical address in its range valid
-    ///   for mapping with `mmu_flags` within `self`'s own non-aliased canonical bounds.
+    ///   within `self`'s own non-aliased policy-valid bounds (canonical for host MMU policies, or
+    ///   unsigned `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies) and either valid
+    ///   physical pages suitable for mapping with `mmu_flags` or an inactive-table test range
+    ///   satisfying [`Self::map_pages_contiguous`]'s synthetic-address preconditions.
     unsafe fn map_cursor(
         &self,
         cursor: &mut MappingCursor<'_>,
@@ -1146,9 +1172,9 @@ impl<T: PageTablePolicy> X86PageTable<T> {
             // keeps `self.virt()` mapped as a valid `NO_OF_PT_ENTRIES`-entry physmap root table.
             let table = unsafe { Self::table_from_ptr(self.virt()) };
             // SAFETY: Caller guarantees `self` is initialized and non-unified with `cursor`'s range
-            // within its own non-aliased canonical bounds, `table` is its 512-entry physmap root
-            // table, `guard.token()` belongs specifically to `self.lock`, and `cm.finish()` runs
-            // before `guard` drops and before `cm` drops.
+            // within its own non-aliased policy-valid bounds, `table` is its 512-entry physmap
+            // root table, `guard.token()` belongs specifically to `self.lock`, and `cm.finish()`
+            // runs before `guard` drops and before `cm` drops.
             let (status, lower_mapped) = unsafe {
                 self.add_mapping(
                     table,
@@ -1207,7 +1233,8 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     ///   must satisfy [`PageTablePolicy::tlb_invalidate`]'s context and hardware preconditions.
     /// - `count * page::SIZE` must not overflow `usize`, and the full virtual address range
     ///   `[vaddr, vaddr + count * page::SIZE)` must lie within this page table's own non-aliased
-    ///   canonical bounds.
+    ///   policy-valid bounds (canonical for host MMU policies, or unsigned
+    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies).
     /// - If `(enlarge & ARCH_UNMAP_OPTION_HARVEST) != 0`, every mapped RAM `VmPage` in
     ///   `[vaddr, vaddr + count * page::SIZE)` must be owned by a VMO in `VmPageState::OBJECT`
     ///   state.
@@ -1237,7 +1264,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
             // keeps `self.virt()` mapped as a valid `NO_OF_PT_ENTRIES`-entry physmap root table.
             let table = unsafe { Self::table_from_ptr(self.virt()) };
             // SAFETY: Caller guarantees `self` is initialized and non-unified with `[vaddr, ...)`
-            // within its own non-aliased canonical bounds (and VMO `OBJECT` ownership when
+            // within its own non-aliased policy-valid bounds (and VMO `OBJECT` ownership when
             // harvesting), `table` is its 512-entry physmap root table, `guard.token()` belongs
             // specifically to `self.lock`, and `cm.finish()` runs before `guard` drops and before
             // `cm` drops.
@@ -1272,7 +1299,9 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     ///   must satisfy [`PageTablePolicy::tlb_invalidate`]'s context and hardware preconditions.
     /// - `count * page::SIZE` must not overflow `usize`, the full virtual address range
     ///   `[vaddr, vaddr + count * page::SIZE)` must lie within this page table's own non-aliased
-    ///   canonical bounds, and `mmu_flags` must be valid for all present mappings in that range.
+    ///   policy-valid bounds (canonical for host MMU policies, or unsigned
+    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies), and `mmu_flags` must be
+    ///   valid for all present mappings in that range.
     pub(super) unsafe fn protect_pages(
         &self,
         vaddr: VAddr,
@@ -1302,9 +1331,9 @@ impl<T: PageTablePolicy> X86PageTable<T> {
             // keeps `self.virt()` mapped as a valid `NO_OF_PT_ENTRIES`-entry physmap root table.
             let table = unsafe { Self::table_from_ptr(self.virt()) };
             // SAFETY: Caller guarantees `self` is initialized and non-unified with `[vaddr, ...)`
-            // within its own non-aliased canonical bounds, `table` is its 512-entry physmap root
-            // table, `guard.token()` belongs specifically to `self.lock`, and `cm.finish()` runs
-            // before `guard` drops and before `cm` drops.
+            // within its own non-aliased policy-valid bounds, `table` is its 512-entry physmap
+            // root table, `guard.token()` belongs specifically to `self.lock`, and `cm.finish()`
+            // runs before `guard` drops and before `cm` drops.
             let status = unsafe {
                 self.update_mapping(
                     table,
@@ -1326,14 +1355,18 @@ impl<T: PageTablePolicy> X86PageTable<T> {
 
     /// Queries the physical address and/or MMU flags mapped at `vaddr`.
     ///
-    /// On `Ok(())`, any `Some` out-parameter has been initialized with the queried value.
-    ///
     /// # Safety
     ///
     /// `self` must not be a unified page table (`!self.is_unified()`), and when `self.virt()` is
     /// non-null, `vaddr` must lie within this page table's own non-aliased virtual address range
     /// (so walking `vaddr` does not traverse PML4 entries aliased from another page table such as
     /// the kernel upper half).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When this returns `Ok(())`, every `Some` `MaybeUninit` out-parameter (`out_paddr` and/or
+    /// `out_flags`) has been initialized with the queried value (so callers may safely call
+    /// `MaybeUninit::assume_init`).
     pub(super) unsafe fn query_vaddr(
         &self,
         vaddr: VAddr,
@@ -1409,9 +1442,11 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     ///   must satisfy [`PageTablePolicy::tlb_invalidate`]'s context and hardware preconditions.
     /// - `count * page::SIZE` must not overflow `usize`, and the full virtual address range
     ///   `[vaddr, vaddr + count * page::SIZE)` must lie within this page table's own non-aliased
-    ///   canonical bounds.
-    /// - Every mapped RAM `VmPage` in `[vaddr, vaddr + count * page::SIZE)` must be owned by a VMO
-    ///   in `VmPageState::OBJECT` state.
+    ///   policy-valid bounds (canonical for host MMU policies, or unsigned
+    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies).
+    /// - Every 4-KiB (`PtL`) leaf RAM `VmPage` mapped in `[vaddr, vaddr + count * page::SIZE)`
+    ///   must be owned by a VMO in `VmPageState::OBJECT` state (large `PdL`/`PdpL` leaf entries
+    ///   only clear hardware accessed bits in place without invoking `PageQueues::mark_accessed`).
     pub(super) unsafe fn harvest_accessed(
         &self,
         vaddr: VAddr,
@@ -1438,10 +1473,10 @@ impl<T: PageTablePolicy> X86PageTable<T> {
             // keeps `self.virt()` mapped as a valid `NO_OF_PT_ENTRIES`-entry physmap root table.
             let table = unsafe { Self::table_from_ptr(self.virt()) };
             // SAFETY: Caller guarantees `self` is initialized and non-unified with `[vaddr, ...)`
-            // within its own non-aliased canonical bounds and VMO `OBJECT` ownership of mapped RAM
-            // pages, `table` is its 512-entry physmap root table, `guard.token()` belongs
-            // specifically to `self.lock`, and `cm.finish()` runs before `guard` drops and before
-            // `cm` drops.
+            // within its own non-aliased policy-valid bounds and VMO `OBJECT` ownership of mapped
+            // 4-KiB (`PtL`) leaf RAM pages, `table` is its 512-entry physmap root table,
+            // `guard.token()` belongs specifically to `self.lock`, and `cm.finish()` runs before
+            // `guard` drops and before `cm` drops.
             unsafe {
                 self.harvest_mapping(
                     table,
@@ -1602,7 +1637,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
 
     /// Extract the index needed for finding `vaddr` for the given level.
     #[inline]
-    fn vaddr_to_index(level: PageTableLevel, vaddr: VAddr) -> usize {
+    pub(super) const fn vaddr_to_index(level: PageTableLevel, vaddr: VAddr) -> usize {
         let shift = match level {
             PageTableLevel::Pml4L => PML4_SHIFT,
             PageTableLevel::PdpL => PDP_SHIFT,
@@ -1794,9 +1829,10 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     ///   mapped while `self.lock` is held.
     /// - `token` must be a lock token acquired specifically from `self.lock`.
     /// - `self` must be initialized and non-unified, `cursor`'s range must lie within `self`'s
-    ///   own non-aliased canonical bounds, and `cm` must be bound to `self` with
-    ///   [`PageTablePolicy::tlb_invalidate`] preconditions satisfied (and caller will call
-    ///   `cm.finish()` and release `self.lock` before `cm` drops).
+    ///   own non-aliased policy-valid bounds (canonical for host MMU policies, or unsigned
+    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies), and `cm` must be bound to
+    ///   `self` with [`PageTablePolicy::tlb_invalidate`] preconditions satisfied (and caller will
+    ///   call `cm.finish()` and release `self.lock` before `cm` drops).
     #[allow(clippy::too_many_arguments)]
     unsafe fn add_mapping(
         &self,
@@ -2112,9 +2148,10 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     ///   mapped while `self.lock` is held.
     /// - `token` must be a lock token acquired specifically from `self.lock`.
     /// - `self` must be initialized and non-unified, `cursor`'s range must lie within `self`'s
-    ///   own non-aliased canonical bounds, and `cm` must be bound to `self` with
-    ///   [`PageTablePolicy::tlb_invalidate`] preconditions satisfied (and caller will call
-    ///   `cm.finish()` and release `self.lock` before `cm` drops).
+    ///   own non-aliased policy-valid bounds (canonical for host MMU policies, or unsigned
+    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies), and `cm` must be bound to
+    ///   `self` with [`PageTablePolicy::tlb_invalidate`] preconditions satisfied (and caller will
+    ///   call `cm.finish()` and release `self.lock` before `cm` drops).
     /// - If `(unmap_options & ARCH_UNMAP_OPTION_HARVEST) != 0`, every mapped RAM `VmPage` in
     ///   `cursor`'s range must be owned by a VMO in `VmPageState::OBJECT` state.
     #[allow(clippy::too_many_arguments)]
@@ -2363,9 +2400,10 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     ///   mapped while `self.lock` is held.
     /// - `token` must be a lock token acquired specifically from `self.lock`.
     /// - `self` must be initialized and non-unified, `cursor`'s range must lie within `self`'s
-    ///   own non-aliased canonical bounds, and `cm` must be bound to `self` with
-    ///   [`PageTablePolicy::tlb_invalidate`] preconditions satisfied (and caller will call
-    ///   `cm.finish()` and release `self.lock` before `cm` drops).
+    ///   own non-aliased policy-valid bounds (canonical for host MMU policies, or unsigned
+    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies), and `cm` must be bound to
+    ///   `self` with [`PageTablePolicy::tlb_invalidate`] preconditions satisfied (and caller will
+    ///   call `cm.finish()` and release `self.lock` before `cm` drops).
     unsafe fn update_mapping(
         &self,
         table: &PageTableEntries,
@@ -2495,10 +2533,11 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         Ok(())
     }
 
-    /// Removes the accessed flag on any terminal entries and calls
-    /// `pmm::page_queues().mark_accessed` on them. For non-terminal entries any accessed bits are
-    /// harvested, and unaccessed non-terminal entries are unmapped or retained based on the passed
-    /// in action.
+    /// Removes the accessed flag on terminal entries and calls
+    /// `pmm::page_queues().mark_accessed` on 4-KiB (`PtL`) terminal entries (large `PdL`/`PdpL`
+    /// terminal entries only clear the hardware accessed flag). For non-terminal entries any
+    /// accessed bits are harvested, and unaccessed non-terminal entries are unmapped or retained
+    /// based on the passed in action.
     ///
     /// `level` must be `top_level()` when invoked. The caller must, even on
     /// failure, finish `cm` so all queued pages are freed and `pages` is adjusted.
@@ -2512,11 +2551,13 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     ///   mapped while `self.lock` is held.
     /// - `token` must be a lock token acquired specifically from `self.lock`.
     /// - `self` must be initialized and non-unified, `cursor`'s range must lie within `self`'s
-    ///   own non-aliased canonical bounds, and `cm` must be bound to `self` with
-    ///   [`PageTablePolicy::tlb_invalidate`] preconditions satisfied (and caller will call
-    ///   `cm.finish()` and release `self.lock` before `cm` drops).
-    /// - Every mapped RAM `VmPage` in `cursor`'s range must be owned by a VMO in
-    ///   `VmPageState::OBJECT` state.
+    ///   own non-aliased policy-valid bounds (canonical for host MMU policies, or unsigned
+    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies), and `cm` must be bound to
+    ///   `self` with [`PageTablePolicy::tlb_invalidate`] preconditions satisfied (and caller will
+    ///   call `cm.finish()` and release `self.lock` before `cm` drops).
+    /// - Every 4-KiB (`PtL`) leaf RAM `VmPage` mapped in `cursor`'s range must be owned by a VMO
+    ///   in `VmPageState::OBJECT` state (large `PdL`/`PdpL` leaf entries only clear hardware
+    ///   accessed bits in place without invoking `PageQueues::mark_accessed`).
     #[allow(clippy::too_many_arguments)]
     unsafe fn harvest_mapping(
         &self,
