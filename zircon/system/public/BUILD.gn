@@ -57,4 +57,15 @@ config("public.config") {
   visibility = [ ":*" ]
   include_dirs = [ "." ]
 }
+
+# In-tree-only device header excluded from the exported SDK sysroot
+# (`no_export = true` in //sdk/lib/c/sysroot_entries.gni).
+basic_source_set("intel-hda") {
+  visibility = [ "//src/media/audio/*" ]
+  public = [ "zircon/device/intel-hda.h" ]
+  configs = []
+  if (!is_fuchsia) {
+    public_deps = [ ":public" ]
+  }
+}
 # LINT.ThenChange(BUILD.bazel)

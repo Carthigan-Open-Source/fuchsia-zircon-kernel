@@ -5,6 +5,7 @@
 # The logic in BUILD.gn is too complex for bazel2gn, manually keep these
 # files synchronized.
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -44,6 +45,22 @@ cc_library(
     ],
     includes = ["."],
     visibility = ["//visibility:public"],
+)
+
+# In-tree-only device header excluded from the exported SDK sysroot
+# (`no_export = true` in //sdk/lib/c/sysroot_entries.gni). Uses
+# strip_include_prefix + include_prefix so it exposes only
+# <zircon/device/intel-hda.h> without shadowing <zircon/...> sysroot headers.
+fx_cc_library(
+    name = "intel-hda",
+    hdrs = ["zircon/device/intel-hda.h"],
+    include_prefix = "zircon/device",
+    strip_include_prefix = "zircon/device",
+    visibility = ["//src/media/audio:__subpackages__"],
+    deps = select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": [":public"],
+    }),
 )
 
 # LINT.ThenChange(BUILD.gn)
