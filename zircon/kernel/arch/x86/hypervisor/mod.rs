@@ -8,5 +8,6 @@
 
 mod common;
 pub mod guest;
+pub(super) mod svm;
 pub mod vcpu;
 pub(super) mod vmx;
