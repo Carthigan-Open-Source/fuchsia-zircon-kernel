@@ -20,6 +20,7 @@ use super::vm_object::{
 };
 use super::vm_page_list::VmPageSpliceList;
 use crate::kernel::types::PAddr;
+use crate::ksync_kernel::CriticalMutexOrderedPolicy;
 use crate::user_copy::{UserInIovec, UserInPtr, UserOutIovec, UserOutPtr};
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, align_of, offset_of, size_of};
@@ -459,6 +460,31 @@ impl VmObjectPaged {
         // SAFETY: `guard` holds `self`'s own VMO lock, which guards `self.reference_list`.
         unsafe { self.reference_list.get(guard.token()) }.is_empty()
             && self.cow_pages.has_no_children_locked(guard.token())
+    }
+
+    /// Returns the memory attributed to the byte range `[offset, offset + len)` in the reference
+    /// owner's (`VmCowPages`) offset space.
+    ///
+    /// `self` must be a reference (or slice, which is a reference internally). Unlike
+    /// [`VmObjectInterface::get_attributed_memory_in_reference_owner`], `offset` and `len` are not
+    /// translated or clamped by a slice's window, nor are they trimmed to the owner's size. Both
+    /// `offset` and `len` must be page-aligned (`page::SIZE`) without overflowing `u64`.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if `!self.is_reference()`, if `offset` or `len` is not page-aligned,
+    /// or if `offset + len` overflows `u64`.
+    pub fn get_attributed_memory_range_in_reference_owner(
+        &self,
+        offset: u64,
+        len: u64,
+    ) -> AttributionCounts {
+        debug_assert!(self.is_reference());
+        let cow_pages = self.cow_pages();
+        ksync::lock!(let guard = cow_pages
+            .lock_ref()
+            .lock_policy_with::<CriticalMutexOrderedPolicy>(cow_pages.lock_order() as usize));
+        cow_pages.get_attributed_memory_in_range_locked(guard.token(), VmCowRange::new(offset, len))
     }
 
     /// Create a new paged VMO.

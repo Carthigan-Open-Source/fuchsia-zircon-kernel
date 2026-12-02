@@ -8120,4 +8120,147 @@ mod vmo_rs {
             );
         }
     }
+
+    /// Tests `get_attributed_memory_range_in_reference_owner` on references, slices, and clones.
+    #[test]
+    fn vmo_attributed_memory_range_in_reference_owner_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 4 * PAGE_SIZE));
+        vmo.vmo().set_user_id(0xff);
+
+        // Commit pages 0, 2, and 3, leaving page 1 uncommitted.
+        assert_ok!(vmo.commit_range(0, PAGE_SIZE));
+        assert_ok!(vmo.commit_range(2 * PAGE_SIZE, 2 * PAGE_SIZE));
+
+        let (reference, _first_child) =
+            unwrap_ok!(vmo.create_child_reference(Resizability::NonResizable, 0, 0, true));
+        reference.set_user_id(0xfe);
+        let reference_paged = unwrap_some!(reference.as_paged());
+
+        let slice = unwrap_ok!(vmo.create_child_slice(PAGE_SIZE, 2 * PAGE_SIZE, true));
+        slice.set_user_id(0xfd);
+        let slice_paged = unwrap_some!(slice.as_paged());
+
+        for paged in [reference_paged, slice_paged] {
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(0, 0)
+                    == AttributionCounts::zero()
+            );
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(PAGE_SIZE, 0)
+                    == AttributionCounts::zero()
+            );
+            // Full owner range includes pages 0 and 3 outside `slice`'s
+            // `[PAGE_SIZE, 3 * PAGE_SIZE)` window.
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(0, 4 * PAGE_SIZE)
+                    == make_private_attribution_counts(3 * PAGE_SIZE, 0)
+            );
+            // Querying past the owner's size does not trim or overflow.
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(0, VmObject::MAX_SIZE)
+                    == make_private_attribution_counts(3 * PAGE_SIZE, 0)
+            );
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(0, PAGE_SIZE)
+                    == make_private_attribution_counts(PAGE_SIZE, 0)
+            );
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(PAGE_SIZE, PAGE_SIZE)
+                    == AttributionCounts::zero()
+            );
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(PAGE_SIZE, 2 * PAGE_SIZE)
+                    == make_private_attribution_counts(PAGE_SIZE, 0)
+            );
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(3 * PAGE_SIZE, PAGE_SIZE)
+                    == make_private_attribution_counts(PAGE_SIZE, 0)
+            );
+        }
+
+        expect_true!(
+            slice_paged.get_attributed_memory_range_in_reference_owner(PAGE_SIZE, 2 * PAGE_SIZE)
+                == slice_paged.get_attributed_memory_in_reference_owner()
+        );
+
+        // Create a full clone covering pages 1 and 2, so page 2 is shared 2 ways in a hidden
+        // parent while pages 0 and 3 remain private to `vmo`.
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            PAGE_SIZE,
+            2 * PAGE_SIZE,
+            true,
+        ));
+        clone.set_user_id(0xfc);
+
+        let full_owner_shared_counts = AttributionCounts {
+            uncompressed_bytes: 3 * PAGE_SIZE_USIZE,
+            private_uncompressed_bytes: 2 * PAGE_SIZE_USIZE,
+            scaled_uncompressed_bytes: FractionalBytes::from_whole(2 * PAGE_SIZE)
+                + FractionalBytes::from_fraction(PAGE_SIZE, 2),
+            ..AttributionCounts::zero()
+        };
+        let slice_window_shared_counts = AttributionCounts {
+            uncompressed_bytes: PAGE_SIZE_USIZE,
+            scaled_uncompressed_bytes: FractionalBytes::from_fraction(PAGE_SIZE, 2),
+            ..AttributionCounts::zero()
+        };
+
+        for paged in [reference_paged, slice_paged] {
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(0, 4 * PAGE_SIZE)
+                    == full_owner_shared_counts
+            );
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(0, VmObject::MAX_SIZE)
+                    == full_owner_shared_counts
+            );
+            expect_true!(
+                paged.get_attributed_memory_range_in_reference_owner(PAGE_SIZE, 2 * PAGE_SIZE)
+                    == slice_window_shared_counts
+            );
+        }
+        expect_true!(
+            slice_paged.get_attributed_memory_range_in_reference_owner(PAGE_SIZE, 2 * PAGE_SIZE)
+                == slice_paged.get_attributed_memory_in_reference_owner()
+        );
+
+        // Drop `vmo` and `reference` so `slice` becomes orphaned (`parent_user_id() == 0`), while
+        // `clone` remains alive sharing page 2 in the hidden parent.
+        drop(vmo);
+        drop(reference);
+        expect_eq!(slice.parent_user_id(), 0);
+
+        let slice_paged = unwrap_some!(slice.as_paged());
+        expect_true!(
+            slice_paged.get_attributed_memory_range_in_reference_owner(0, 4 * PAGE_SIZE)
+                == full_owner_shared_counts
+        );
+        expect_true!(
+            slice_paged.get_attributed_memory_range_in_reference_owner(0, VmObject::MAX_SIZE)
+                == full_owner_shared_counts
+        );
+        expect_true!(
+            slice_paged.get_attributed_memory_range_in_reference_owner(0, PAGE_SIZE)
+                == make_private_attribution_counts(PAGE_SIZE, 0)
+        );
+        expect_true!(
+            slice_paged.get_attributed_memory_range_in_reference_owner(3 * PAGE_SIZE, PAGE_SIZE)
+                == make_private_attribution_counts(PAGE_SIZE, 0)
+        );
+
+        // Dropping `clone` leaves all 3 committed pages private to the orphaned owner again.
+        drop(clone);
+        expect_true!(
+            slice_paged.get_attributed_memory_range_in_reference_owner(0, 4 * PAGE_SIZE)
+                == make_private_attribution_counts(3 * PAGE_SIZE, 0)
+        );
+        expect_true!(
+            slice_paged.get_attributed_memory_range_in_reference_owner(0, VmObject::MAX_SIZE)
+                == make_private_attribution_counts(3 * PAGE_SIZE, 0)
+        );
+    }
 }
