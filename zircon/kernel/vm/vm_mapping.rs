@@ -1044,9 +1044,11 @@ impl VmMapping {
 
         // make sure the `base` + `offset` is within our address space
         // should be, according to the range stored in `base()` + `size()`
-        let (base, overflowed) =
-            self.base().0.overflowing_add((offset_new - self.object_offset()) as usize);
-        assert!(!overflowed);
+        let base = self
+            .base()
+            .0
+            .checked_add((offset_new - self.object_offset()) as usize)
+            .expect("mapping address overflows");
 
         // make sure we're only operating within our window
         assert!(base >= self.base().0);

@@ -2095,8 +2095,7 @@ impl VmAddressRegion {
         )?;
 
         // Sanity check that the allocation fits.
-        let (alloc_last_byte, overflowed) = alloc_spot.0.overflowing_add(size - 1);
-        assert!(!overflowed);
+        let alloc_last_byte = alloc_spot.0.checked_add(size - 1).expect("allocation end overflows");
         let (before, after) =
             region_list::upper_bound_neighbours(self, region_token, VAddr(alloc_last_byte));
 
@@ -2352,8 +2351,7 @@ impl VmAddressRegion {
         }
 
         debug_assert!(size > 0);
-        let (end_addr_byte, overflowed) = base.0.overflowing_add(size - 1);
-        assert!(!overflowed);
+        let end_addr_byte = base.0.checked_add(size - 1).expect("range end overflows");
 
         // Check if we're partially spanning a subregion, or aren't allowed to
         // destroy regions and are spanning a region, and bail if we are.
@@ -2368,8 +2366,8 @@ impl VmAddressRegion {
             }
             debug_assert!(curr.lock_is_held());
             debug_assert!(curr.size() > 0);
-            let (itr_end_byte, overflowed) = curr.base().0.overflowing_add(curr.size() - 1);
-            assert!(!overflowed);
+            let itr_end_byte =
+                curr.base().0.checked_add(curr.size() - 1).expect("region end overflows");
             if !curr.is_mapping()
                 && (!can_destroy_regions || curr.base().0 < base.0 || itr_end_byte > end_addr_byte)
             {
@@ -2388,14 +2386,16 @@ impl VmAddressRegion {
             debug_assert!(curr_region.region_lock_is_held());
 
             assert!(curr_region.size() > 0);
-            let (curr_end_byte, overflowed) =
-                curr_region.base().0.overflowing_add(curr_region.size() - 1);
-            assert!(!overflowed);
+            let curr_end_byte = curr_region
+                .base()
+                .0
+                .checked_add(curr_region.size() - 1)
+                .expect("region end overflows");
             let unmap_base = curr_region.base().0.max(base.0);
             let unmap_end_byte = curr_end_byte.min(end_addr_byte);
             assert!(unmap_base <= unmap_end_byte);
-            let (unmap_size, overflowed) = (unmap_end_byte - unmap_base).overflowing_add(1);
-            assert!(!overflowed);
+            let unmap_size =
+                (unmap_end_byte - unmap_base).checked_add(1).expect("unmap size overflows");
             if unmap_base == curr_region.base().0 && unmap_size == curr_region.size() {
                 // SAFETY: `next` points at `curr_region` in the region list of `self`, its parent,
                 // and that list has not been modified since `next` was made. After the call `next`
@@ -2498,8 +2498,7 @@ impl VmAddressRegion {
         }
 
         // The last byte of the range.
-        let (end_addr_byte, overflowed) = base.0.overflowing_add(size - 1);
-        assert!(!overflowed);
+        let end_addr_byte = base.0.checked_add(size - 1).expect("range end overflows");
 
         // Check part of the range is not mapped, or the new permissions are invalid for some
         // mapping in the range.
@@ -2516,8 +2515,8 @@ impl VmAddressRegion {
                     hint::cold_path();
                     return Err(Status::NOT_FOUND);
                 }
-                let (end, overflowed) = mapping.base().0.overflowing_add(mapping.size());
-                assert!(!overflowed);
+                let end =
+                    mapping.base().0.checked_add(mapping.size()).expect("mapping end overflows");
                 if !mapping.is_valid_mapping_flags(new_arch_mmu_flags) {
                     hint::cold_path();
                     return Err(Status::ACCESS_DENIED);
@@ -2571,12 +2570,12 @@ impl VmAddressRegion {
         // loop, so `mapping` stays live for the duration of each iteration.
         while let Some((mapping, _)) = unsafe { enumerator.next_unbound(token) } {
             // The last byte of the current region.
-            let (curr_end_byte, overflowed) = mapping.base().0.overflowing_add(mapping.size() - 1);
-            assert!(!overflowed);
+            let curr_end_byte =
+                mapping.base().0.checked_add(mapping.size() - 1).expect("mapping end overflows");
             let protect_base = mapping.base().0.max(base.0);
             let protect_end_byte = curr_end_byte.min(end_addr_byte);
-            let (protect_size, overflowed) = (protect_end_byte - protect_base).overflowing_add(1);
-            assert!(!overflowed);
+            let protect_size =
+                (protect_end_byte - protect_base).checked_add(1).expect("protect size overflows");
 
             // We need to mutate permissions on all the mappings in the requested range atomically
             // (except for failure due to `Status::NO_MEMORY`) and so the lock must be held
