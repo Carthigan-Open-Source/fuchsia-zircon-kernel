@@ -1,8 +1,8 @@
 # Cross-cutting FFI, API, dead-code, and pinning hygiene
 
 Canonical checklist shared by Step 3b (Tier 2 manual C++ to Rust parity), Step
-4b (Tier 2 Zircon kernel review checklist), Step 8a (Tier 2 Zircon structural
-unsafe soundness), and Step 9 (Tier 1 code formatting).
+4b (Tier 2 Zircon kernel review checklist), Step 7 (Tier 2 unsafe Rust and
+provenance), and Step 8 (Tier 1 code formatting).
 
 ## FFI shim and facade ownership
 

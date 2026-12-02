@@ -1,6 +1,6 @@
 # Code formatting and static hygiene
 
-Step 9 (Tier 1) checklist.
+Step 8 (Tier 1) checklist.
 
 ## Formatting and line-width checks
 

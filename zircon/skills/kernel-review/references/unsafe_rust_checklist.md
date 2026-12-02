@@ -1,10 +1,11 @@
 # Unsafe Rust checklist
 
-Step 8a (Tier 2) Zircon-specific structural soundness checklist, applied
+Step 7 (Tier 2) Zircon-specific structural soundness checklist, applied
 alongside
-[Pinning fidelity and soundness](ffi_and_api_hygiene.md#pinning-fidelity-and-soundness)
-before the Step 8b (Tier 3) proof-obligation audit with the local
-`unsafe-rust-review` skill.
+[Provenance review](concurrency_and_provenance.md#provenance-review),
+[Pinning fidelity and soundness](ffi_and_api_hygiene.md#pinning-fidelity-and-soundness),
+and the local `unsafe-rust-review` proof-obligation audit in a single combined
+subagent.
 
 ## Safe API loopholes, unchecked preconditions, and subobject invariant bypass
 

@@ -1,6 +1,7 @@
 # Concurrency and provenance review
 
-Canonical checklists for Step 6 (Concurrency) and Step 7 (Provenance).
+Canonical checklists for Step 6 (Concurrency) and Step 7 (Unsafe Rust and
+provenance).
 
 ## Concurrency review
 
