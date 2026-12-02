@@ -230,6 +230,12 @@ impl StateMachine {
     const ACTIVE: Self = Self { current: State::Active, target: State::Active };
     /// Shorthand expression for `(Active, Suspend)`.
     const ACTIVE_TO_SUSPEND: Self = Self { current: State::Active, target: State::Suspend };
+    /// Shorthand expression for `(Active, Wakeup)`.
+    ///
+    /// A wake event redirects the boot CPU's `Active`-to-`Suspend` transition to this state. Like
+    /// `(Suspend, Wakeup)`, it is completed by the idle/power thread in `run`, which signals
+    /// completion so that `suspend_all_active` observes the canceled suspend.
+    const ACTIVE_TO_WAKEUP: Self = Self { current: State::Active, target: State::Wakeup };
     /// Shorthand expression for `(Wakeup, Wakeup)`.
     const WAKEUP: Self = Self { current: State::Wakeup, target: State::Wakeup };
     /// Shorthand expression for `(Suspend, Suspend)`.
@@ -337,6 +343,17 @@ impl TransitionLock {
 
 /// Provides an interlock between pending wake events and system suspend, preventing suspend entry
 /// until there are no pending wake events.
+///
+/// The low bits count the number of pending (triggered but not yet acknowledged) wake events.
+///
+/// `SYSTEM_SUSPEND_STATE_SUSPENDED_BIT` is set by `suspend_all_active` when a suspend operation
+/// begins. The boot CPU is suspended at most once per suspend operation, so at most one wake event
+/// needs to wake it: the first wake event triggered after the bit is set atomically clears the bit
+/// and calls `wake_boot_cpu`. Subsequent wake events in the same suspend operation only increment
+/// the pending count. If no wake event claims the bit, `suspend_all_active` clears it before
+/// resuming the non-boot CPUs. This guarantees that `wake_boot_cpu` cannot be called after the boot
+/// CPU has been returned to the `Active` state, even if the wake events that resumed the system are
+/// acknowledged and re-triggered while the non-boot CPUs are still resuming.
 static SYSTEM_SUSPEND_STATE: AtomicU64 = AtomicU64::new(SYSTEM_SUSPEND_STATE_ACTIVE);
 
 /// When `true`, the boot CPU's idle/power thread suspends with `platform_suspend_system` rather
@@ -523,33 +540,39 @@ impl IdlePowerThread {
         unsafe { &*self.thread.get() }
     }
 
-    /// Returns `true` if the system is currently in the suspended state.
+    /// Returns `true` while a suspend operation is in progress and no wake event has yet claimed
+    /// responsibility for waking the boot CPU. See `SYSTEM_SUSPEND_STATE` for details.
     #[inline]
     fn system_suspended() -> bool {
         // `Acquire` pairs with the `Release` updates to `SYSTEM_SUSPEND_STATE` in
-        // `suspend_all_active`, ensuring callers observing the suspended flag also observe all
-        // state writes published before suspend entry or teardown.
+        // `suspend_all_active` and the `AcqRel` claim that clears the suspended flag in
+        // `trigger_system_wake_event`, ensuring callers observing the suspended flag (or its
+        // clearing) also observe all state writes published before suspend entry, teardown, or
+        // the claim.
         (SYSTEM_SUSPEND_STATE.load(Ordering::Acquire) & SYSTEM_SUSPEND_STATE_SUSPENDED_BIT) != 0
     }
 
     /// Returns the number of currently pending system wake events.
     #[inline]
     pub(crate) fn pending_wake_events() -> u64 {
-        // Note: wake-event counter updates in `trigger_system_wake_event` and
-        // `acknowledge_system_wake_event` use `Ordering::Relaxed`, so `Acquire` here only pairs
-        // with `Release` updates to the suspend bit in `suspend_all_active`, not wake-event
-        // increments.
+        // Note: wake-event counter decrements in `acknowledge_system_wake_event` use
+        // `Ordering::Relaxed`, so `Acquire` here pairs with `Release` updates to the suspend bit in
+        // `suspend_all_active` and the `AcqRel` increments in `trigger_system_wake_event`, not
+        // wake-event acknowledgements.
         SYSTEM_SUSPEND_STATE.load(Ordering::Acquire) & SYSTEM_SUSPEND_STATE_WAKE_EVENT_PENDING_MASK
     }
 
-    /// Updates the monotonic clock and platform timer according to `current_cpu` and
-    /// `current_state`.
+    /// Updates the monotonic clock and platform timer according to `current_cpu` and the state
+    /// transition that just completed (`from_state` -> `to_state`).
     ///
-    /// - If `current_cpu` is the boot CPU and `current_state` is `Suspend`, pauses the monotonic
+    /// - If `current_cpu` is the boot CPU and the transition is to `Suspend`, pauses the monotonic
     ///   clock.
-    /// - If `current_cpu` is the boot CPU and `current_state` is `Wakeup`, resumes the monotonic
-    ///   clock and updates the boot CPU's platform timer.
-    /// - If `current_cpu` is a secondary CPU and `current_state` is `Active`, updates that CPU's
+    /// - If `current_cpu` is the boot CPU and the transition is from `Suspend` to `Wakeup`, resumes
+    ///   the monotonic clock and updates the boot CPU's platform timer.
+    /// - If `current_cpu` is the boot CPU and the transition is from `Active` to `Wakeup` (i.e. a
+    ///   wake event aborted the `Active`-to-`Suspend` transition), the monotonic clock was never
+    ///   paused and nothing needs to be done.
+    /// - If `current_cpu` is a secondary CPU and the transition is to `Active`, updates that CPU's
     ///   platform timer.
     ///
     /// The boot CPU is responsible for pausing and resuming the clock since it is the last CPU to
@@ -558,12 +581,13 @@ impl IdlePowerThread {
     ///
     /// Operational preconditions:
     ///
-    /// - If `current_cpu == BOOT_CPU_ID` and `current_state.current == State::Suspend`, the
-    ///   monotonic clock must not currently be paused and no concurrent `timer_pause_monotonic` or
+    /// - If `current_cpu == BOOT_CPU_ID` and `to_state == State::Suspend`, the monotonic clock
+    ///   must not currently be paused and no concurrent `timer_pause_monotonic` or
     ///   `timer_unpause_monotonic` calls may occur.
-    /// - If `current_cpu == BOOT_CPU_ID` and `current_state.current == State::Wakeup`, the
-    ///   monotonic clock must currently be paused, raw ticks must not have regressed since pause,
-    ///   and no concurrent `timer_pause_monotonic` or `timer_unpause_monotonic` calls may occur.
+    /// - If `current_cpu == BOOT_CPU_ID`, `from_state == State::Suspend`, and
+    ///   `to_state == State::Wakeup`, the monotonic clock must currently be paused, raw ticks must
+    ///   not have regressed since pause, and no concurrent `timer_pause_monotonic` or
+    ///   `timer_unpause_monotonic` calls may occur.
     ///
     /// # Safety
     ///
@@ -571,7 +595,7 @@ impl IdlePowerThread {
     /// - `current_cpu` must be the calling CPU (`curr_cpu_num()`).
     /// - The global `TimerLock` spinlock (`Timer::TimerLock::Get()`) must not be held on the
     ///   calling CPU.
-    unsafe fn update_monotonic_clock(current_cpu: cpu_num_t, current_state: StateMachine) {
+    unsafe fn update_monotonic_clock(current_cpu: cpu_num_t, from_state: State, to_state: State) {
         // Currently, `update_platform_timer`, called below, requires interrupts to be
         // disabled as an optimization. Since this method, `update_monotonic_clock`,
         // happens to be called with interrupts disabled in the main `run` loop, nothing
@@ -581,13 +605,14 @@ impl IdlePowerThread {
         debug_assert!(ints_disabled());
 
         if current_cpu == BOOT_CPU_ID {
-            if current_state.current == State::Suspend {
+            if to_state == State::Suspend {
                 // If we are suspending the system, the boot CPU has to pause the monotonic clock.
+                debug_assert!(from_state == State::Active, "from_state={}", from_state.as_str());
                 timer_pause_monotonic();
                 return;
             }
 
-            if current_state.current == State::Wakeup {
+            if to_state == State::Wakeup && from_state == State::Suspend {
                 // If we are resuming the system, the boot CPU has to resume the monotonic clock.
                 // It must also update its platform timer to account for any monotonic timers that
                 // are present.
@@ -600,10 +625,13 @@ impl IdlePowerThread {
                 return;
             }
 
+            // `Active`-to-`Wakeup`: a wake event aborted the `Active`-to-`Suspend` transition
+            // before the boot CPU reached the `Suspend` state, so the monotonic clock was never
+            // paused.
             return;
         }
 
-        if current_state.current == State::Active {
+        if to_state == State::Active {
             // If we are resuming the system, the secondary CPUs have to reset their platform
             // timers to account for any monotonic timers that are present.
             // SAFETY: Caller guarantees interrupts are disabled and `TimerLock` is not held on
@@ -693,6 +721,7 @@ impl IdlePowerThread {
                         //
                         // Take care to only update the monotonic clock after we have succeeded in
                         // transitioning to the desired state.
+                        let from_state = state.current;
                         let mut expected = state;
                         let desired = StateMachine { current: state.target, target: state.target };
                         transition_success =
@@ -707,21 +736,57 @@ impl IdlePowerThread {
                             state = desired;
                             // SAFETY: Interrupts are disabled (`InterruptDisableGuard`), `cpu_num`
                             // is the calling CPU, and `TimerLock` is not held on the calling CPU.
-                            unsafe { Self::update_monotonic_clock(cpu_num, desired) };
+                            unsafe {
+                                Self::update_monotonic_clock(cpu_num, from_state, desired.current)
+                            };
                         } else {
                             core::hint::cold_path();
+                            // The only transition that can be interrupted is the boot CPU's
+                            // `Active`-to-`Suspend` transition, which a wake event redirects to
+                            // `Active`-to-`Wakeup`. Complete the redirected transition here so
+                            // that completion is signaled below and `suspend_all_active` observes
+                            // the canceled suspend without waiting for its timeout to expire.
+                            //
+                            // Simply falling through with `state = expected` would signal
+                            // completion while the state is still `Active`-to-`Wakeup`, so the
+                            // waiter in `transition_from_to` could return `Status::CANCELED` with
+                            // `starting_state == State::Active` and trip the
+                            // `starting_state == State::Wakeup` assert in `suspend_all_active`.
                             debug_assert!(
-                                expected == StateMachine::SUSPEND_TO_WAKEUP
-                                    || expected == StateMachine::WAKEUP,
-                                "current={} target={}",
+                                cpu_num == BOOT_CPU_ID
+                                    && expected == StateMachine::ACTIVE_TO_WAKEUP,
+                                "cpu={} current={} target={}",
+                                cpu_num,
                                 expected.current.as_str(),
                                 expected.target.as_str(),
                             );
-                            state = expected;
+                            if expected == StateMachine::ACTIVE_TO_WAKEUP {
+                                let completed = this_idle_power_thread
+                                    .compare_exchange_state(&mut expected, StateMachine::WAKEUP);
+                                debug_assert!(
+                                    completed,
+                                    "current={} target={}",
+                                    expected.current.as_str(),
+                                    expected.target.as_str(),
+                                );
+                                // SAFETY: Interrupts are disabled (`InterruptDisableGuard`),
+                                // `cpu_num` is the calling CPU, and `TimerLock` is not held on the
+                                // calling CPU.
+                                unsafe {
+                                    Self::update_monotonic_clock(
+                                        cpu_num,
+                                        State::Active,
+                                        State::Wakeup,
+                                    )
+                                };
+                                state = StateMachine::WAKEUP;
+                            } else {
+                                state = expected;
+                            }
                         }
                         // Do not signal completion when the boot CPU transitions to `Suspend`. The
                         // boot CPU is suspended last and should not prematurely signal completion
-                        // to `transition_all_active_to_suspend` before actually entering
+                        // to `suspend_all_active` before actually entering
                         // suspension. If preemption is pending, the boot CPU will abort entering
                         // suspend and loop; delaying the signal allows `wait_deadline` in
                         // `transition_from_to` to observe the canceled state (e.g. `Wakeup`) on
@@ -1166,13 +1231,49 @@ impl IdlePowerThread {
             return suspend_start_time;
         }
 
+        // SAFETY: `BOOT_CPU_ID` is `0`, and `PerCpu::processor_count()` is initialized to a
+        // non-zero count during early boot before `suspend_all_active` can be called.
+        let boot_idle_power_thread = &unsafe { PerCpu::get(BOOT_CPU_ID) }.idle_power_thread;
+
+        // Safety net: return the boot CPU to `Active` if a previous suspend operation left it in
+        // the `Wakeup` state, so that a stale wakeup cannot abort this suspend operation.
+        //
+        // This should never be necessary: `wake_boot_cpu` runs at most once per suspend operation
+        // (see `SYSTEM_SUSPEND_STATE`), and the previous suspend operation returned the boot CPU
+        // to `Active` after waiting for it to complete. If it does happen, report it, since it
+        // indicates a bug in the interlock, but recover rather than failing every subsequent
+        // suspend operation.
+        //
+        // This must happen before the suspended flag is set below: no wake event can call
+        // `wake_boot_cpu` while the flag is clear, and the `Release` that sets the flag publishes
+        // this reset to the wake event that claims it.
+        {
+            let mut expected = StateMachine::WAKEUP;
+            if boot_idle_power_thread.compare_exchange_state(&mut expected, StateMachine::ACTIVE) {
+                core::hint::cold_path();
+                kernel_oops!("Boot CPU was left in the wakeup state by a previous suspend.\n");
+            } else {
+                debug_assert!(
+                    expected == StateMachine::ACTIVE,
+                    "current={} target={}",
+                    expected.current.as_str(),
+                    expected.target.as_str(),
+                );
+            }
+        }
+
         // Conditionally set the global suspended flag so that other subsystems can act
         // appropriately during suspend. If there are pending wake events, abort the suspend.
+        //
+        // The flag is cleared by the first wake event triggered after this point, or below before
+        // resuming the non-boot CPUs if no wake event was triggered. See `SYSTEM_SUSPEND_STATE` for
+        // details.
         {
             // `Release` on success publishes all prior state writes before setting
             // `SYSTEM_SUSPEND_STATE_SUSPENDED_BIT`, pairing with `Acquire` loads in
-            // `system_suspended()` and `pending_wake_events()`. `Relaxed` suffices on failure
-            // because suspend is aborted immediately.
+            // `system_suspended()` and `pending_wake_events()` and the `AcqRel` claim in
+            // `trigger_system_wake_event`. `Relaxed` suffices on failure because suspend is
+            // aborted immediately.
             if let Err(expected) = SYSTEM_SUSPEND_STATE.compare_exchange(
                 SYSTEM_SUSPEND_STATE_ACTIVE,
                 SYSTEM_SUSPEND_STATE_SUSPENDED_BIT,
@@ -1199,13 +1300,6 @@ impl IdlePowerThread {
                 return suspend_start_time;
             }
         }
-
-        let _restore_suspend_flag = zr::defer(|| {
-            // `Release` ensures all suspend teardown stores complete before clearing
-            // `SYSTEM_SUSPEND_STATE_SUSPENDED_BIT`, pairing with `Acquire` loads in
-            // `system_suspended()` and `pending_wake_events()`.
-            SYSTEM_SUSPEND_STATE.fetch_and(!SYSTEM_SUSPEND_STATE_SUSPENDED_BIT, Ordering::Release);
-        });
 
         // Move to the boot CPU which will be suspended last.
         // SAFETY: Called from normal thread context with no spinlocks held.
@@ -1236,10 +1330,24 @@ impl IdlePowerThread {
             if mode.is_system() { "Taking offline" } else { "Suspending" },
         );
 
+        // TODO(https://fxbug.dev/592002834): If the boot CPU's transition to `Suspend` times out,
+        // it may still be transitioning when the suspended flag is cleared below, tripping the
+        // `debug_assert!`s there and potentially suspending the boot CPU with no way to wake it.
+        // Either remove this timeout and require forward progress, or make the timeout branches
+        // robust and test them.
         let suspend_timeout_at = Deadline::after_mono(DurationMono(zx_min(1)), TimerSlack::none());
         let mut cpus_to_suspend = cpus_active_before_suspend;
         let mut cpus_to_resume: cpu_mask_t = 0;
         while cpus_to_suspend != 0 {
+            // Stop suspending non-boot CPUs if a wake event has already been triggered. The wake
+            // event is moving the boot CPU towards the `Wakeup` state, so attempting to suspend it
+            // below would fail anyway.
+            if !Self::system_suspended() {
+                core::hint::cold_path();
+                dprintf!(INFO, "Wake event triggered while suspending non-boot CPUs.\n");
+                break;
+            }
+
             let cpu_id = highest_cpu_set(cpus_to_suspend);
             // SAFETY: `cpus_to_suspend` is a subset of `peek_active_mask()`, whose set bits only
             // ever name CPUs `< PerCpu::processor_count()`, and `cpus_to_suspend != 0`.
@@ -1300,6 +1408,12 @@ impl IdlePowerThread {
 
         if cpus_to_suspend != 0 {
             dprintf!(INFO, "Aborting suspend and resuming non-boot CPUs...\n");
+
+            // The boot CPU suspend path below, which dumps the wake events, is skipped, so dump
+            // them here to help triage the aborted suspend (e.g. when a wake event triggered while
+            // suspending the non-boot CPUs).
+            dprintf!(INFO, "Wake events triggered during suspend:\n");
+            WakeEvent::dump(&mut debug::dprintf::KernelConsoleWriter, suspend_start_time);
         } else {
             dprintf!(
                 INFO,
@@ -1335,9 +1449,6 @@ impl IdlePowerThread {
                 if mode.is_system() { "system from boot CPU" } else { "boot CPU" },
             );
 
-            // SAFETY: `BOOT_CPU_ID` is `0`, and `PerCpu::processor_count()` is initialized to a
-            // non-zero count during early boot before `suspend_system` can be called.
-            let boot_idle_power_thread = &unsafe { PerCpu::get(BOOT_CPU_ID) }.idle_power_thread;
             // SAFETY: `boot_idle_power_thread` is an initialized `'static` per-CPU
             // `IdlePowerThread`, and `suspend_system`'s caller guarantees normal thread context
             // with blocking permitted and no spinlocks or active `ChainLockTransaction` held.
@@ -1391,17 +1502,76 @@ impl IdlePowerThread {
 
             dprintf!(INFO, "Wake events triggered after/during suspend:\n");
             WakeEvent::dump(&mut debug::dprintf::KernelConsoleWriter, suspend_start_time);
+        }
 
-            // If the boot CPU is in the `Wakeup` state, set it to `Active`.
-            let mut expected = StateMachine::WAKEUP;
-            let succeeded =
-                boot_idle_power_thread.compare_exchange_state(&mut expected, StateMachine::ACTIVE);
-            debug_assert!(
-                succeeded || expected == StateMachine::ACTIVE,
-                "current={} target={}",
-                expected.current.as_str(),
-                expected.target.as_str(),
-            );
+        // Clear the global suspended flag, unless a wake event already claimed it, and return the
+        // boot CPU to the `Active` state.
+        //
+        // This must happen BEFORE resuming the non-boot CPUs: once the flag is clear, no wake event
+        // can call `wake_boot_cpu` for the remainder of this suspend operation. Otherwise, a wake
+        // event that is acknowledged and re-triggered while the non-boot CPUs are resuming would
+        // move the boot CPU from `Active` back to `Wakeup` after it was reset below, leaving it
+        // stuck in `Wakeup` after this function returns and causing the next suspend operation to
+        // fail.
+        {
+            // `Release` ensures all suspend teardown stores complete before clearing
+            // `SYSTEM_SUSPEND_STATE_SUSPENDED_BIT`, pairing with `Acquire` loads in
+            // `system_suspended()` and `pending_wake_events()`. `Acquire` synchronizes with the
+            // claim in `trigger_system_wake_event` if a wake event cleared the flag first.
+            let previous_suspend_state = SYSTEM_SUSPEND_STATE
+                .fetch_and(!SYSTEM_SUSPEND_STATE_SUSPENDED_BIT, Ordering::AcqRel);
+            let wake_event_triggered =
+                (previous_suspend_state & SYSTEM_SUSPEND_STATE_SUSPENDED_BIT) == 0;
+
+            if wake_event_triggered {
+                // Exactly one wake event claimed the flag and called (or is about to call)
+                // `wake_boot_cpu`, which moves the boot CPU towards the `Wakeup` state. The wake
+                // event may have been triggered on a non-boot CPU that is still active (e.g. when
+                // the non-boot CPU suspend loop was aborted), in which case `wake_boot_cpu` may
+                // still be in progress, and a redirected transition (`Active`-to-`Wakeup` or
+                // `Suspend`-to-`Wakeup`) may not have been completed by the boot CPU's idle/power
+                // thread yet. Wait for the boot CPU to reach `Wakeup` and return it to `Active`.
+                // `wake_boot_cpu` runs with interrupts disabled and does not block, and the
+                // idle/power thread takes precedence over this thread when it has pending power
+                // work, so this wait is brief.
+                loop {
+                    let mut expected = StateMachine::WAKEUP;
+                    if boot_idle_power_thread
+                        .compare_exchange_state(&mut expected, StateMachine::ACTIVE)
+                    {
+                        break;
+                    }
+                    match expected {
+                        // `wake_boot_cpu` has not moved the boot CPU towards `Wakeup` yet.
+                        StateMachine::ACTIVE
+                        | StateMachine::ACTIVE_TO_SUSPEND
+                        | StateMachine::SUSPEND
+                        // The idle/power thread has not completed the transition to `Wakeup` yet.
+                        | StateMachine::ACTIVE_TO_WAKEUP
+                        | StateMachine::SUSPEND_TO_WAKEUP => libarch::r#yield(),
+                        _ => {
+                            debug_assert!(
+                                false,
+                                "current={} target={}",
+                                expected.current.as_str(),
+                                expected.target.as_str(),
+                            );
+                            break;
+                        }
+                    }
+                }
+            } else {
+                // No wake event claimed the flag, so `wake_boot_cpu` was not called during this
+                // suspend operation and the boot CPU should still be `Active`.
+                // `Acquire` synchronizes with state updates on the boot CPU.
+                let boot_state = boot_idle_power_thread.state.load(Ordering::Acquire);
+                debug_assert!(
+                    boot_state == StateMachine::ACTIVE,
+                    "current={} target={}",
+                    boot_state.current.as_str(),
+                    boot_state.target.as_str(),
+                );
+            }
         }
 
         // Resume all non-boot CPUs that were successfully suspended (or taken offline).
@@ -1540,16 +1710,17 @@ impl IdlePowerThread {
         suspend_start_time
     }
 
-    /// Transitions the boot CPU from `StateMachine::SUSPEND` (or `StateMachine::ACTIVE` /
-    /// `StateMachine::ACTIVE_TO_SUSPEND`) to `Wakeup`.
+    /// Transitions the boot CPU from `StateMachine::SUSPEND` to `StateMachine::SUSPEND_TO_WAKEUP`,
+    /// from `StateMachine::ACTIVE_TO_SUSPEND` to `StateMachine::ACTIVE_TO_WAKEUP`, or from
+    /// `StateMachine::ACTIVE` to `StateMachine::WAKEUP`.
     ///
     /// # Safety
     ///
     /// The calling CPU's current `Thread` pointer must be initialized, interrupts, preemption, and
-    /// blocking (`blocking_disallowed()`) must all be disabled on the calling CPU, and
-    /// `Self::system_suspended()` must be `true`.
+    /// blocking (`blocking_disallowed()`) must all be disabled on the calling CPU, and the caller
+    /// must have claimed (cleared) `SYSTEM_SUSPEND_STATE_SUSPENDED_BIT` in
+    /// `trigger_system_wake_event`, so that this is called at most once per suspend operation.
     unsafe fn wake_boot_cpu() -> WakeResult {
-        debug_assert!(Self::system_suspended());
         debug_assert!(ints_disabled());
         debug_assert!(!preempt_is_enabled());
         debug_assert!(blocking_disallowed());
@@ -1566,49 +1737,51 @@ impl IdlePowerThread {
         // non-zero count during early boot before `wake_boot_cpu` can be called.
         let boot_idle_power_thread = &unsafe { PerCpu::get(BOOT_CPU_ID) }.idle_power_thread;
 
-        // Attempt to transition the boot CPU from `Suspend` to `Wakeup`. This method may be
-        // running on the boot CPU and interrupting the context of the idle/power thread.
-        let mut expected = StateMachine::SUSPEND;
+        // Transition the boot CPU towards the `Wakeup` state. This method may be running on the
+        // boot CPU and interrupting the context of the idle/power thread, or running on a non-boot
+        // CPU concurrently with the boot CPU's idle/power thread and `suspend_all_active`. Retry
+        // until the transition succeeds, since the state may advance concurrently (e.g. from
+        // `Active` to `Active`-to-`Suspend`, or from `Active`-to-`Suspend` to `Suspend`) between
+        // the load and the compare-exchange.
+        // `Acquire` synchronizes with state updates on the boot CPU.
+        let mut expected = boot_idle_power_thread.state.load(Ordering::Acquire);
         loop {
-            let success = boot_idle_power_thread
-                .compare_exchange_state(&mut expected, StateMachine::SUSPEND_TO_WAKEUP);
-            if success {
-                return WakeResult::Resumed;
-            }
-
-            // If the current state is `StateMachine::ACTIVE` or `StateMachine::ACTIVE_TO_SUSPEND`,
-            // this wake up occurred before or during the `State::Active`-to-`State::Suspend`
-            // transition of the boot CPU. Set the state to `StateMachine::WAKEUP` to prevent the
-            // transition to `State::Suspend`, which would cause this wake up to be missed.
-            if expected == StateMachine::ACTIVE || expected == StateMachine::ACTIVE_TO_SUSPEND {
-                core::hint::cold_path();
-                let aborted = boot_idle_power_thread
-                    .compare_exchange_state(&mut expected, StateMachine::WAKEUP);
-                if aborted {
-                    return WakeResult::SuspendAborted;
+            let (desired, result) = match expected {
+                // The boot CPU is suspended. Request the idle/power thread to complete the wake
+                // up.
+                StateMachine::SUSPEND => (StateMachine::SUSPEND_TO_WAKEUP, WakeResult::Resumed),
+                // The boot CPU is transitioning from `Active` to `Suspend`. Redirect the transition
+                // to `Wakeup` so that the idle/power thread completes it and signals
+                // `suspend_all_active`, rather than entering suspend and missing this wake up.
+                StateMachine::ACTIVE_TO_SUSPEND => {
+                    (StateMachine::ACTIVE_TO_WAKEUP, WakeResult::SuspendAborted)
                 }
-            }
-
-            // Try again if the previous attempt collided with completing the Active-to-Suspend
-            // transition.
-            if expected != StateMachine::SUSPEND {
-                break;
+                // The boot CPU has not started transitioning to `Suspend` yet. Set the state to
+                // `Wakeup` to prevent the `Active`-to-`Suspend` transition, which would cause this
+                // wake up to be missed.
+                StateMachine::ACTIVE => (StateMachine::WAKEUP, WakeResult::SuspendAborted),
+                // The system suspend state interlock guarantees that `wake_boot_cpu` is called at
+                // most once per suspend operation, so the boot CPU should never already be waking
+                // up or awake here.
+                _ => {
+                    core::hint::cold_path();
+                    debug_assert!(
+                        false,
+                        "current={} target={}",
+                        expected.current.as_str(),
+                        expected.target.as_str(),
+                    );
+                    return WakeResult::Resumed;
+                }
+            };
+            if boot_idle_power_thread.compare_exchange_state(&mut expected, desired) {
+                return result;
             }
         }
-
-        // Racing with another wake trigger can cause the attempts above to gracefully fail.
-        // However, colliding with other states is an error.
-        debug_assert!(
-            expected == StateMachine::SUSPEND_TO_WAKEUP || expected == StateMachine::WAKEUP,
-            "current={} target={}",
-            expected.current.as_str(),
-            expected.target.as_str(),
-        );
-        WakeResult::Resumed
     }
 
-    /// Triggers a system wake event, waking the boot CPU if the system is suspended and this is
-    /// the first pending wake event.
+    /// Triggers a system wake event, waking the boot CPU if this is the first wake event triggered
+    /// since a suspend operation began.
     ///
     /// # Safety
     ///
@@ -1620,26 +1793,44 @@ impl IdlePowerThread {
         debug_assert!(!preempt_is_enabled());
         debug_assert!(blocking_disallowed());
 
-        // `Relaxed` suffices for incrementing the single-word interlock counter; waking the boot
-        // CPU synchronizes via `AcqRel` on `IdlePowerThread::state`.
-        let previous = SYSTEM_SUSPEND_STATE.fetch_add(1, Ordering::Relaxed);
-        let previous_pending_wake_events = previous & SYSTEM_SUSPEND_STATE_WAKE_EVENT_PENDING_MASK;
-        let suspended = (previous & SYSTEM_SUSPEND_STATE_SUSPENDED_BIT) != 0;
+        // Atomically increment the pending wake event count and claim the suspended flag, if it is
+        // set. Clearing the flag in the same atomic operation guarantees that exactly one wake
+        // event per suspend operation wakes the boot CPU. See `SYSTEM_SUSPEND_STATE` for details.
+        //
+        // `Acquire` on success synchronizes with the `Release` that set the suspended flag in
+        // `suspend_all_active`, so that `wake_boot_cpu` observes the boot CPU state written before
+        // the flag was set. `Release` on success pairs with the `AcqRel` clear in
+        // `suspend_all_active`, which waits for the claiming wake event to wake the boot CPU.
+        let mut previous = SYSTEM_SUSPEND_STATE.load(Ordering::Relaxed);
+        loop {
+            let previous_pending_wake_events =
+                previous & SYSTEM_SUSPEND_STATE_WAKE_EVENT_PENDING_MASK;
+            debug_assert!(
+                previous_pending_wake_events != SYSTEM_SUSPEND_STATE_WAKE_EVENT_PENDING_MASK,
+                "Pending wake event count overflow!",
+            );
+            let desired = previous_pending_wake_events + 1;
+            match SYSTEM_SUSPEND_STATE.compare_exchange_weak(
+                previous,
+                desired,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => previous = actual,
+            }
+        }
 
-        debug_assert!(
-            previous_pending_wake_events != SYSTEM_SUSPEND_STATE_WAKE_EVENT_PENDING_MASK,
-            "Pending wake event count overflow!",
-        );
-
-        // Wake the boot CPU if the system is suspended and this is the first pending wake event.
-        if suspended && previous_pending_wake_events == 0 {
+        // Wake the boot CPU if this wake event claimed the suspended flag.
+        let claimed_suspended_flag = (previous & SYSTEM_SUSPEND_STATE_SUSPENDED_BIT) != 0;
+        if claimed_suspended_flag {
             core::hint::cold_path();
             // SAFETY: Caller guarantees the current `Thread` is initialized and interrupts,
-            // preemption, and blocking are disabled on the calling CPU, and `suspended` confirms
-            // the system is currently suspended.
+            // preemption, and blocking are disabled on the calling CPU, and this wake event
+            // claimed the suspended flag above.
             return unsafe { Self::wake_boot_cpu() };
         }
-        if suspended { WakeResult::Resumed } else { WakeResult::Active }
+        WakeResult::Active
     }
 
     /// Acknowledges a pending system wake event.

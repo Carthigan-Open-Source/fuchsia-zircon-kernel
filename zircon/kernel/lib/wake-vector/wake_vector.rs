@@ -75,7 +75,9 @@ impl Diagnostics {
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum WakeResult {
-    /// The system was not suspended at the time of the event.
+    /// The wake event did not need to wake the system: either the system was not suspended at the
+    /// time of the event, or another wake event already woke it during the current suspend
+    /// operation.
     Active = 0,
 
     /// The system was suspended at the time of the wake event.
@@ -691,8 +693,9 @@ impl WakeEvent {
     /// prevents the system from starting a new suspend sequence.
     ///
     /// Returns:
-    ///  - [`WakeResult::Active`] if this wake trigger occurred when the system was active.
-    ///  - [`WakeResult::Resumed`] if this or another wake trigger resumed the system.
+    ///  - [`WakeResult::Active`] if this wake trigger occurred when the system was active, or
+    ///    after another wake trigger already woke the system during the current suspend operation.
+    ///  - [`WakeResult::Resumed`] if this wake trigger resumed the system.
     ///  - [`WakeResult::SuspendAborted`] if this wake trigger occurred before suspend completed.
     ///  - [`WakeResult::BadState`] if this wake event is already pending.
     ///
