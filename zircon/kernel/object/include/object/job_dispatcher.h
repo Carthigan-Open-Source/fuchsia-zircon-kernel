@@ -27,7 +27,6 @@
 #define ZX_JOB_NO_CHILDREN __ZX_OBJECT_SIGNAL_6
 
 class JobDispatcher;
-class JobPolicy;
 class ProcessDispatcher;
 
 // These are declared ahead of the class because JobDispatcher befriends cpp_job_dispatcher_alloc,
@@ -36,11 +35,11 @@ extern "C" {
 // Allocates and constructs a JobDispatcher, returning it with an acquired reference (or null on
 // allocation failure). The Rust JobDispatcher::create() and JobDispatcher::create_root_job() call
 // this and then register the job with its parent. |parent| carries an acquired reference (or is
-// null for the root job) and |policy| is copied.
-JobDispatcher* cpp_job_dispatcher_alloc(JobDispatcher* parent, const JobPolicy* policy);
+// null for the root job).
+JobDispatcher* cpp_job_dispatcher_alloc(JobDispatcher* parent);
 
 // Rust FFI prototypes:
-void rust_job_dispatcher_state_init(void* state, JobDispatcher* parent, const JobPolicy* policy);
+void rust_job_dispatcher_state_init(void* state, JobDispatcher* parent);
 void rust_job_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_job_dispatcher_state_get_lock(const void* state);
 void rust_job_dispatcher_leave_job_tree(JobDispatcher* job);
@@ -95,9 +94,9 @@ class JobDispatcher final : public Dispatcher {
   // The constructor stays private. It is only reachable through this shim, and friendship does
   // not follow the caller across the FFI boundary, so the shim itself is the friend rather than
   // the Rust code that calls it.
-  friend JobDispatcher* cpp_job_dispatcher_alloc(JobDispatcher* parent, const JobPolicy* policy);
+  friend JobDispatcher* cpp_job_dispatcher_alloc(JobDispatcher* parent);
 
-  JobDispatcher(fbl::RefPtr<JobDispatcher> parent, const JobPolicy* policy);
+  explicit JobDispatcher(fbl::RefPtr<JobDispatcher> parent);
 
   JobDispatcher(const JobDispatcher&) = delete;
   JobDispatcher& operator=(const JobDispatcher&) = delete;

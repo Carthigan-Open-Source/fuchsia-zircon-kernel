@@ -13,11 +13,10 @@
 extern "C" {
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE JobDispatcher* cpp_job_dispatcher_alloc(JobDispatcher* parent,
-                                                          const JobPolicy* policy) {
+FFI_ALWAYS_INLINE JobDispatcher* cpp_job_dispatcher_alloc(JobDispatcher* parent) {
   fbl::RefPtr<JobDispatcher> parent_ref = fbl::ImportFromRawPtr(parent);
   fbl::AllocChecker ac;
-  auto job = fbl::AdoptRef(new (&ac) JobDispatcher(ktl::move(parent_ref), policy));
+  auto job = fbl::AdoptRef(new (&ac) JobDispatcher(ktl::move(parent_ref)));
   if (!ac.check()) {
     return nullptr;
   }

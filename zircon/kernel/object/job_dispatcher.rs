@@ -18,6 +18,7 @@ use crate::counters::define_kcounter;
 use crate::kernel::deadline::{DurationUnknown, SlackMode, TimerSlack};
 use crate::kernel::task_runtime_stats::TaskRuntimeStats;
 use crate::ksync_kernel::{CriticalMutexOrderedPolicy, TrackedCriticalMutex};
+use core::cell::UnsafeCell;
 use core::cmp::Ordering;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
@@ -382,9 +383,15 @@ pub struct JobDispatcherState {
     #[guarded_by(lock)]
     procs: RawProcessList,
 
-    /// The policy inherited by every child; frozen once the job has children.
-    #[guarded_by(lock)]
-    policy: JobPolicy,
+    /// The policy inherited by every child; initialized to [`JobPolicy::create_root_policy`] at
+    /// construction, overwritten once in [`JobDispatcher::add_child_job`] before publication, and
+    /// accessed exclusively under `lock` thereafter (frozen once the job has children).
+    // Safety invariant: Before a child job is published into its parent's `jobs` list, only
+    // `JobDispatcher::add_child_job` writes `policy` (via `set_initial_policy`). Once published
+    // (or for the root job), `policy` is only read or mutated while holding `self.lock` via
+    // `JobDispatcherStateLockTokenGuard::policy` and
+    // `JobDispatcherStateLockTokenGuardMut::policy_mut`.
+    policy: UnsafeCell<JobPolicy>,
 
     /// The `ZX_EXCEPTION_CHANNEL_TYPE_JOB` exceptionate, which has its own lock.
     #[pin]
@@ -430,7 +437,6 @@ impl JobDispatcherState {
     /// allocating).
     pub(super) fn init(
         parent: Option<RefPtr<JobDispatcher>>,
-        policy: JobPolicy,
     ) -> impl PinInit<Self, core::convert::Infallible> {
         let max_height = parent.as_ref().map_or(ROOT_JOB_MAX_HEIGHT, |p| {
             p.max_height().checked_sub(1).expect("parent job cannot have children")
@@ -445,7 +451,7 @@ impl JobDispatcherState {
             kill_on_oom: false.into(),
             jobs <- ksync::kcell_init(DoublyLinkedList::new()),
             procs <- ksync::kcell_init(DoublyLinkedList::new()),
-            policy: policy.into(),
+            policy: UnsafeCell::new(JobPolicy::create_root_policy()),
             exceptionate <- Exceptionate::new(ZX_EXCEPTION_CHANNEL_TYPE_JOB),
             debug_exceptionates <- ksync::kcell_init(DoublyLinkedList::new()),
             exited_process_runtime_stats: TaskRuntimeStats::default().into(),
@@ -468,6 +474,28 @@ impl PinnedDrop for JobDispatcherState {
         // By the time the state is dropped, `JobDispatcher::leave_job_tree` has already unlinked
         // the job from its parent, so nothing else can reach this state any more.
         DISPATCHER_JOB_DESTROY_COUNT.add(1);
+    }
+}
+
+impl JobDispatcherStateLockTokenGuard<'_, '_> {
+    /// Returns the guarded [`JobPolicy`].
+    #[inline]
+    fn policy(&self) -> &JobPolicy {
+        // SAFETY: `self` proves `self.parent().lock` is held for the duration of `&self`, and once
+        // published, `policy` is only mutated while holding `self.parent().lock` with an exclusive
+        // guard borrow (`JobDispatcherStateLockTokenGuardMut::policy_mut`).
+        unsafe { &*self.parent().policy.get() }
+    }
+}
+
+impl JobDispatcherStateLockTokenGuardMut<'_, '_> {
+    /// Returns a mutable reference to the guarded [`JobPolicy`].
+    #[inline]
+    fn policy_mut(&mut self) -> &mut JobPolicy {
+        // SAFETY: `self` proves `self.parent().lock` is held, and `&mut self` exclusively borrows
+        // the lock guard for the returned reference's lifetime, preventing any concurrent
+        // `policy()` or `policy_mut()` borrow on `self.parent()`.
+        unsafe { &mut *self.as_token_guard().parent().policy.get() }
     }
 }
 
@@ -673,7 +701,7 @@ impl JobDispatcher {
 
     /// Creates the root job, which has no parent and the root policy.
     pub fn create_root_job() -> RefPtr<JobDispatcher> {
-        let Some(job) = Self::alloc(None, &JobPolicy::create_root_policy()) else {
+        let Some(job) = Self::alloc(None) else {
             panic!("root-job: failed to allocate");
         };
         let status = job.set_name(ROOT_JOB_NAME);
@@ -691,12 +719,14 @@ impl JobDispatcher {
             return Err(Status::OUT_OF_RANGE);
         }
 
-        let policy = parent.get_policy();
+        // Allocate with a placeholder root policy outside `parent`'s lock; `add_child_job`
+        // copies `parent`'s policy under the same lock acquisition that links the child, avoiding
+        // a TOCTOU race with `zx_job_set_policy`.
         let new_handle =
-            KernelHandle::new(Self::alloc(Some(parent.clone()), &policy).ok_or(Status::NO_MEMORY)?);
+            KernelHandle::new(Self::alloc(Some(parent.clone())).ok_or(Status::NO_MEMORY)?);
 
         // SAFETY: `new_handle` was just allocated with `Some(parent.clone())` as its parent and
-        // has never been linked into any `jobs` list.
+        // has not been linked into any `jobs` list or otherwise published yet.
         if !unsafe { parent.add_child_job(new_handle.dispatcher()) } {
             return Err(Status::BAD_STATE);
         }
@@ -706,14 +736,14 @@ impl JobDispatcher {
 
     /// Allocates and constructs a `JobDispatcher` (the C++ constructor), returning `None` if
     /// memory is exhausted.
-    fn alloc(parent: Option<RefPtr<JobDispatcher>>, policy: &JobPolicy) -> Option<RefPtr<Self>> {
+    fn alloc(parent: Option<RefPtr<JobDispatcher>>) -> Option<RefPtr<Self>> {
         let parent_raw =
             parent.map_or(core::ptr::null_mut(), |parent| RefPtr::into_raw(parent).cast_mut());
         // SAFETY: `parent_raw` is null or carries an acquired reference count that
-        // `cpp_job_dispatcher_alloc` takes ownership of (even on allocation failure), `policy`
-        // outlives the call, and `cpp_job_dispatcher_alloc` returns null or a pointer exported
-        // with an acquired reference count.
-        unsafe { RefPtr::try_from_raw(cpp_job_dispatcher_alloc(parent_raw, policy)) }
+        // `cpp_job_dispatcher_alloc` takes ownership of (even on allocation failure), and
+        // `cpp_job_dispatcher_alloc` returns null or a pointer exported with an acquired reference
+        // count.
+        unsafe { RefPtr::try_from_raw(cpp_job_dispatcher_alloc(parent_raw)) }
     }
 
     /// Returns the koid of the parent job, or 0 for the root job.
@@ -731,21 +761,46 @@ impl JobDispatcher {
         self.state().max_height
     }
 
-    /// Registers `process` as a child of this job. Returns false if the job no longer accepts
-    /// children (it is killing or dead).
+    /// Sets this unpublished job's [`JobPolicy`] before it is linked into its parent job.
     ///
     /// # Safety
     ///
-    /// `process`'s parent job must be `self` and `process` must not yet be linked into any `procs`
-    /// list.
+    /// `self` must be unpublished (not yet linked into any job's `jobs` list and not reachable by
+    /// any other thread), with no concurrent accesses or live references to `self.state().policy`.
+    #[inline]
+    unsafe fn set_initial_policy(&self, policy: JobPolicy) {
+        // SAFETY: Guaranteed by the caller per this function's `# Safety` contract.
+        unsafe { self.state().policy.get().write(policy) };
+    }
+
+    /// Registers `process` as a child of this job, copying this job's [`JobPolicy`] into `process`
+    /// under this job's lock. Returns false if the job no longer accepts children (it is killing or
+    /// dead).
+    ///
+    /// # Safety
+    ///
+    /// `process`'s parent job must be `self`, and `process` must be unpublished (not yet linked
+    /// into any `procs` list and not reachable by any other thread) with no concurrent accesses or
+    /// live references to its policy.
     pub(super) unsafe fn add_child_process(&self, process: &RefPtr<ProcessDispatcher>) -> bool {
         self.state().canary.assert();
 
         ksync::lock!(let mut guard = self.state().lock_lock());
         if *guard.state() != State::Ready {
+            core::hint::cold_path();
             return false;
         }
         debug_assert!(!in_container::<_, ProcessDispatcherRawJobListTag>(&**process));
+
+        // Copy our policy under the same lock acquisition that checks `can_set_policy_locked` in
+        // `set_basic_policy_v2` / `set_timer_slack_policy` and links `process` into `procs`, so a
+        // concurrent `zx_job_set_policy` cannot succeed while leaving `process` with a stale
+        // policy.
+        let policy = *guard.as_token_guard().policy();
+        // SAFETY: The caller guarantees `process` is unpublished with no concurrent accesses or
+        // live references to its policy.
+        unsafe { process.set_initial_policy(policy) };
+
         // SAFETY: `RefPtr::as_ptr` returns a non-null pointer.
         let proc_ptr = unsafe { NonNull::new_unchecked(RefPtr::as_ptr(process).cast_mut()) };
         // SAFETY: The caller guarantees `process`'s parent is `self` and `process` is not yet
@@ -756,18 +811,22 @@ impl JobDispatcher {
         true
     }
 
-    /// Registers `job` as a child of this job. Returns false if the job no longer accepts
-    /// children (it is killing or dead).
+    /// Registers `job` as a child of this job, copying this job's [`JobPolicy`] into `job` under
+    /// this job's lock. Returns false if the job no longer accepts children (it is killing or
+    /// dead).
     ///
     /// # Safety
     ///
-    /// `job`'s parent job must be `self` and `job` must not yet be linked into any `jobs` list.
+    /// `job`'s parent job must be `self`, and `job` must be unpublished (not yet linked into any
+    /// `jobs` list and not reachable by any other thread) with no concurrent accesses or live
+    /// references to its policy.
     unsafe fn add_child_job(&self, job: &RefPtr<JobDispatcher>) -> bool {
         self.state().canary.assert();
 
         ksync::lock!(let mut guard = self.state().lock_lock());
 
         if *guard.state() != State::Ready {
+            core::hint::cold_path();
             return false;
         }
 
@@ -783,6 +842,14 @@ impl JobDispatcher {
             let neighbor: &JobDispatcher = guard.jobs().back().unwrap_or(self);
             !core::ptr::eq(neighbor, RefPtr::as_ptr(job))
         });
+
+        // Copy our policy under the same lock acquisition that checks `can_set_policy_locked` in
+        // `set_basic_policy_v2` / `set_timer_slack_policy` and links `job` into `jobs`, so a
+        // concurrent `zx_job_set_policy` cannot succeed while leaving `job` with a stale policy.
+        let policy = *guard.as_token_guard().policy();
+        // SAFETY: The caller guarantees `job` is unpublished with no concurrent accesses or live
+        // references to its policy.
+        unsafe { job.set_initial_policy(policy) };
 
         // SAFETY: `RefPtr::as_ptr` returns a non-null pointer.
         let job_ptr = unsafe { NonNull::new_unchecked(RefPtr::as_ptr(job).cast_mut()) };
@@ -971,7 +1038,7 @@ impl JobDispatcher {
                 self.lock_order()
             )
         );
-        *guard.policy()
+        *guard.as_token_guard().policy()
     }
 
     /// Kills its lowest child job that has `kill_on_oom` set.
@@ -1191,7 +1258,7 @@ impl JobDispatcher {
         if !Self::can_set_policy_locked(&guard.as_token_guard()) {
             return Err(Status::BAD_STATE);
         }
-        guard.as_mut().policy_mut().add_basic_policy(mode, in_policy)
+        guard.as_mut().as_token_guard_mut().policy_mut().add_basic_policy(mode, in_policy)
     }
 
     /// Set timer slack policy.
@@ -1221,11 +1288,11 @@ impl JobDispatcher {
             _ => return Err(Status::INVALID_ARGS),
         };
 
-        let old_slack = guard.policy().get_timer_slack();
+        let old_slack = guard.as_token_guard().policy().get_timer_slack();
         let new_amount = old_slack.amount().0.max(policy.min_slack);
         let new_slack = TimerSlack::new(DurationUnknown(new_amount), new_mode);
 
-        guard.as_mut().policy_mut().set_timer_slack(new_slack);
+        guard.as_mut().as_token_guard_mut().policy_mut().set_timer_slack(new_slack);
 
         Ok(())
     }
@@ -1579,12 +1646,19 @@ mod job_dispatcher_tests {
         stable_sort_by,
     };
     use crate::arch_rs::UserEntryState;
-    use crate::kernel::deadline::SlackMode;
+    use crate::kernel::deadline::{DurationUnknown, SlackMode, TimerSlack};
+    use crate::kernel::event::AutounsignalEvent;
     use crate::kernel::task_runtime_stats::TaskRuntimeStats;
+    use crate::kernel::thread;
     use crate::object::{
         Dispatcher, ProcessDispatcher, ProcessState, ThreadDispatcher, get_root_job_dispatcher,
     };
+    use crate::platform_rs::timer::InstantMono;
+    use core::cell::UnsafeCell;
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicBool, Ordering};
     use fbl::RefPtr;
+    use pin_init::{PinInit, pin_data, pin_init, stack_pin_init};
     use unittest::{
         assert_false, assert_gt, assert_true, expect_eq, expect_err, expect_false, expect_ok,
         expect_true, unwrap_ok,
@@ -2431,6 +2505,249 @@ mod job_dispatcher_tests {
         }
 
         root.kill(0);
+    }
+
+    /// Shared context for racing `zx_job_set_policy` on a worker thread against child creation.
+    #[pin_data]
+    struct PolicyRaceCtx {
+        /// Signaled by the main thread to start each race iteration.
+        #[pin]
+        start: AutounsignalEvent,
+        /// Signaled by the worker thread once its `set_*_policy` call completes, or with an error
+        /// if the worker gives up.
+        #[pin]
+        done: AutounsignalEvent,
+        /// Total number of race iterations.
+        iterations: usize,
+        /// When true, applies timer slack policy; otherwise applies basic policy.
+        use_timer_slack: bool,
+        /// Set on early teardown so the worker exits promptly instead of waiting for remaining
+        /// iterations.
+        aborted: AtomicBool,
+        /// Fresh empty job for the current iteration, populated before `start.signal()` and
+        /// cleared after `done.wait_infinite()`.
+        job: UnsafeCell<Option<RefPtr<JobDispatcher>>>,
+        /// Result of the worker's `set_*_policy` call, written before `done.signal()` and read
+        /// after `done.wait_infinite()`.
+        set_policy_result: UnsafeCell<Result<(), Status>>,
+    }
+
+    impl PolicyRaceCtx {
+        /// Initializes a `PolicyRaceCtx` in-place.
+        fn init(
+            iterations: usize,
+            use_timer_slack: bool,
+        ) -> impl PinInit<Self, core::convert::Infallible> {
+            pin_init!(Self {
+                start <- AutounsignalEvent::init(false),
+                done <- AutounsignalEvent::init(false),
+                iterations,
+                use_timer_slack,
+                aborted: AtomicBool::new(false),
+                job: UnsafeCell::new(None),
+                set_policy_result: UnsafeCell::new(Ok(())),
+            })
+        }
+
+        /// Reports a broken test protocol from the worker thread.
+        ///
+        /// Fails the main thread's `done.wait_infinite()` so the test stops instead of blocking
+        /// forever, and returns the worker's nonzero exit code.
+        fn fail_worker(&self) -> i32 {
+            self.done.signal_result(Status::INTERNAL);
+            1
+        }
+    }
+
+    /// Worker entry point that races `set_basic_policy_v2` or `set_timer_slack_policy` against
+    /// child creation on each signaled iteration.
+    ///
+    /// Returns zero unless the test protocol is broken; see [`PolicyRaceCtx::fail_worker`].
+    extern "C" fn policy_race_worker(arg: *mut c_void) -> i32 {
+        // SAFETY: `arg` points to the test's `&PolicyRaceCtx` local. The test keeps both that local
+        // and the stack-pinned context it refers to alive until this thread is joined.
+        let ctx: &PolicyRaceCtx = unsafe { *arg.cast::<&PolicyRaceCtx>() };
+        let basic_policy = [zx_policy_basic_v2_t {
+            condition: ZX_POL_NEW_CHANNEL,
+            action: ZX_POL_ACTION_DENY,
+            flags: ZX_POL_OVERRIDE_DENY,
+        }];
+        let slack_policy = zx_policy_timer_slack_t {
+            min_slack: 5_000,
+            default_mode: ZX_TIMER_SLACK_LATE,
+            _padding: [0; 4],
+        };
+
+        for iter in 0..ctx.iterations {
+            if ctx.start.wait_infinite().is_err() {
+                return ctx.fail_worker();
+            }
+            // `aborted` is only set during early-exit cleanup before signaling `start`, which
+            // already provides release/acquire synchronization.
+            if ctx.aborted.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // SAFETY: `start.wait_infinite()` returned `Ok` above, so it synchronized-with the
+            // main thread's `start.signal()` after populating `ctx.job`, and the main thread does
+            // not touch `ctx.job` again until after `done` is signaled below.
+            let job = unsafe { (*ctx.job.get()).clone() };
+            let Some(job) = job else {
+                return ctx.fail_worker();
+            };
+
+            // Vary timing slightly across iterations to sweep across the child allocation and
+            // initialization window.
+            for _ in 0..(iter % 16) {
+                libarch::r#yield();
+            }
+
+            let res = if ctx.use_timer_slack {
+                job.set_timer_slack_policy(&slack_policy)
+            } else {
+                job.set_basic_policy_v2(ZX_JOB_POL_ABSOLUTE, &basic_policy)
+            };
+            drop(job);
+
+            // SAFETY: The main thread does not read `set_policy_result` until `done.signal()`
+            // wakes its `done.wait_infinite()`.
+            unsafe {
+                *ctx.set_policy_result.get() = res;
+            }
+            ctx.done.signal();
+        }
+        0
+    }
+
+    /// Child linked into the raced job by one iteration of `test_set_policy_child_create_race`.
+    enum RaceChild {
+        /// Child job created with [`JobDispatcher::create`].
+        Job(KernelHandle<JobDispatcher>),
+        /// Child process created with [`ProcessDispatcher::create`].
+        Process(KernelHandle<ProcessDispatcher>),
+    }
+
+    impl RaceChild {
+        /// Creates a child process of `job` if `create_process` is set, otherwise a child job.
+        fn create(job: &RefPtr<JobDispatcher>, create_process: bool) -> Result<Self, Status> {
+            if create_process {
+                let (handle, _rights, _vmar, _vmar_rights) =
+                    ProcessDispatcher::create(job.clone(), b"race-proc", 0)?;
+                Ok(Self::Process(handle))
+            } else {
+                let (handle, _rights) = JobDispatcher::create(0, job.clone())?;
+                Ok(Self::Job(handle))
+            }
+        }
+
+        /// Returns the timer slack policy the child inherited from its parent job.
+        fn timer_slack(&self) -> TimerSlack {
+            match self {
+                Self::Job(handle) => handle.dispatcher().get_policy().get_timer_slack(),
+                Self::Process(handle) => handle.dispatcher().get_timer_slack_policy(),
+            }
+        }
+
+        /// Returns what the child's inherited basic policy decides for `ZX_POL_NEW_CHANNEL`, in
+        /// the form [`ProcessDispatcher::enforce_basic_policy`] reports it.
+        fn enforce_new_channel(&self) -> Result<(), Status> {
+            match self {
+                Self::Job(handle) => {
+                    match handle.dispatcher().get_policy().query_basic_policy(ZX_POL_NEW_CHANNEL) {
+                        ZX_POL_ACTION_ALLOW => Ok(()),
+                        ZX_POL_ACTION_DENY => Err(Status::ACCESS_DENIED),
+                        _ => Err(Status::INTERNAL),
+                    }
+                }
+                Self::Process(handle) => {
+                    handle.dispatcher().enforce_basic_policy(ZX_POL_NEW_CHANNEL)
+                }
+            }
+        }
+    }
+
+    /// Concurrent `zx_job_set_policy` and child creation never produce a stale child policy.
+    #[test]
+    fn test_set_policy_child_create_race() {
+        const ITERATIONS: usize = 64;
+
+        for (use_timer_slack, create_process) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let root_job = JobDispatcher::create_root_job();
+            // Killing the root job also kills every job and process the iterations below create.
+            let _kill_root_job = zr::defer(|| {
+                root_job.kill(0);
+            });
+
+            stack_pin_init!(let ctx = PolicyRaceCtx::init(ITERATIONS, use_timer_slack));
+            let ctx: &PolicyRaceCtx = &ctx;
+            // The worker copies its shared reference out of this local, so the pointer handed to
+            // `thread::spawn` is never a shared reference cast to a mutable pointer.
+            let mut worker_ctx = ctx;
+            // SAFETY: `policy_race_worker` only reads the `&PolicyRaceCtx` stored in `worker_ctx`,
+            // which this thread does not touch again. `worker_ctx` and `ctx` outlive `worker`
+            // because `abort_worker` (or the normal completion below) joins `worker` before
+            // either goes out of scope.
+            let worker = unwrap_ok!(unsafe {
+                thread::spawn(
+                    c"job_policy_race".as_ptr(),
+                    policy_race_worker,
+                    core::ptr::from_mut(&mut worker_ctx).cast(),
+                )
+            });
+            let mut abort_worker = zr::defer(|| {
+                ctx.aborted.store(true, Ordering::Relaxed);
+                ctx.start.signal();
+                // SAFETY: `abort_worker` only runs on early return before normal `join` below.
+                let _ = unsafe { worker.join(InstantMono::INFINITE) };
+            });
+
+            for _ in 0..ITERATIONS {
+                let job = make_child(&root_job);
+                // SAFETY: The worker thread is blocked on `ctx.start` and cannot access `ctx.job`.
+                unsafe {
+                    *ctx.job.get() = Some(job.clone());
+                }
+                ctx.start.signal();
+
+                let child = unwrap_ok!(RaceChild::create(&job, create_process));
+                unwrap_ok!(ctx.done.wait_infinite());
+                // SAFETY: `done.wait_infinite()` returned `Ok` above, so it synchronized-with the
+                // worker's `done.signal()`, and the worker is now blocked on the next `ctx.start`
+                // (or exiting).
+                let set_policy_result = unsafe {
+                    *ctx.job.get() = None;
+                    *ctx.set_policy_result.get()
+                };
+
+                // Either the policy was set first and the child must have inherited it, or the
+                // child was linked first and setting the policy must have failed.
+                let policy_set = set_policy_result.is_ok();
+                expect_true!(policy_set || set_policy_result == Err(Status::BAD_STATE));
+
+                let expected_slack = if policy_set && use_timer_slack {
+                    TimerSlack::new(DurationUnknown(5_000), SlackMode::Late)
+                } else {
+                    TimerSlack::none()
+                };
+                let slack = child.timer_slack();
+                expect_eq!(slack.amount().0, expected_slack.amount().0);
+                expect_true!(slack.mode() == expected_slack.mode());
+                if policy_set && !use_timer_slack {
+                    expect_err!(child.enforce_new_channel(), Status::ACCESS_DENIED);
+                } else {
+                    expect_ok!(child.enforce_new_channel());
+                }
+
+                job.kill(0);
+            }
+
+            abort_worker.cancel();
+            // SAFETY: `abort_worker` was cancelled above, so `worker` is joined once here.
+            let retcode = unwrap_ok!(unsafe { worker.join(InstantMono::INFINITE) });
+            expect_eq!(retcode, 0);
+        }
     }
 }
 

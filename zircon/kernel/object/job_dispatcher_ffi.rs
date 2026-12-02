@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 use super::job_dispatcher::{JobDispatcher, JobDispatcherState};
-use super::job_policy::JobPolicy;
 use super::process_dispatcher::ProcessDispatcher;
 use fbl::RefPtr;
 use zx_status::Status;
@@ -18,11 +17,8 @@ unsafe extern "C" {
     /// # Safety
     ///
     /// `parent` must be null or carry an acquired reference count that is transferred to this
-    /// function, and `policy` must point to a valid `JobPolicy`.
-    pub(super) fn cpp_job_dispatcher_alloc(
-        parent: *mut JobDispatcher,
-        policy: *const JobPolicy,
-    ) -> *mut JobDispatcher;
+    /// function.
+    pub(super) fn cpp_job_dispatcher_alloc(parent: *mut JobDispatcher) -> *mut JobDispatcher;
 }
 
 // Exported FFI functions for C++ callers:
@@ -39,11 +35,10 @@ unsafe extern "C" {
 pub unsafe extern "C" fn rust_job_dispatcher_state_init(
     state: *mut JobDispatcherState,
     parent: *mut JobDispatcher,
-    policy: &JobPolicy,
 ) {
     // SAFETY: The caller guarantees `parent` is null or carries a transferred reference count.
     let parent = unsafe { RefPtr::try_from_raw(parent) };
-    let init = JobDispatcherState::init(parent, *policy);
+    let init = JobDispatcherState::init(parent);
 
     // SAFETY: `__pinned_init` is used directly because `InPlaceWrite::write_pin_init` requires
     // `'static` storage. The caller guarantees `state` is non-null, aligned, exclusively writable,

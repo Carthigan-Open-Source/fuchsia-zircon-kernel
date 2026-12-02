@@ -41,6 +41,7 @@ use crate::vm::attribution::{AttributionCounts, FractionalBytes};
 use crate::vm::pmm::{self, AllocFailure, AllocFailureType};
 use crate::vm::vm_address_region::VmEnumerator;
 use crate::vm::vm_aspace::{ShareOpt, Type as AspaceType, VmAspace};
+use core::cell::UnsafeCell;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -353,11 +354,12 @@ pub struct ProcessDispatcherState {
     #[guarded_by(lock)]
     retcode_nonzero: bool,
 
-    /// Policy set by the Job during `create()`.
+    /// Policy inherited from `job` when linked by [`JobDispatcher::add_child_process`].
     ///
-    /// It is critical that this field is immutable as it will be accessed without
-    /// synchronization.
-    policy: JobPolicy,
+    /// Initialized to [`JobPolicy::create_root_policy`] at construction, overwritten once under
+    /// `job`'s lock in [`JobDispatcher::add_child_process`] before the process is published, and
+    /// immutable thereafter so it can be accessed without synchronization.
+    policy: UnsafeCell<JobPolicy>,
 
     /// List of threads in this process.
     #[pin]
@@ -458,7 +460,6 @@ impl ProcessDispatcherState {
         proc_name: &[u8],
         _flags: u32,
     ) -> impl PinInit<Self, core::convert::Infallible> {
-        let policy = job.get_policy();
         pin_init!(Self {
             canary: Canary::new(),
             unified_aspace: KOnceCell::new(),
@@ -467,7 +468,7 @@ impl ProcessDispatcherState {
             job,
             critical_to_job: None.into(),
             retcode_nonzero: false.into(),
-            policy,
+            policy: UnsafeCell::new(JobPolicy::create_root_policy()),
             thread_list <- ksync::kcell_init(DoublyLinkedList::new()),
             state: ProcessState::Initial.into(),
             suspend_count: 0.into(),
@@ -593,8 +594,10 @@ impl ProcessDispatcher {
 
         // Only now that the process has been fully created and initialized can we register it
         // with its parent job. We don't want anyone to see it in a partially initialized state.
+        // `add_child_process` also copies `job`'s policy into `new_handle` under `job`'s lock
+        // before linking it, avoiding a TOCTOU race with `zx_job_set_policy`.
         // SAFETY: `new_handle` was just allocated with `job.clone()` as its parent job and has
-        // never been linked into any `procs` list.
+        // not been linked into any `procs` list or otherwise published yet.
         if !unsafe { job.add_child_process(new_handle.dispatcher()) } {
             return Err(Status::BAD_STATE);
         }
@@ -665,8 +668,10 @@ impl ProcessDispatcher {
 
         // Only now that the process has been fully created and initialized can we register it
         // with its parent job. We don't want anyone to see it in a partially initialized state.
+        // `add_child_process` also copies the parent job's policy into `new_process` under the
+        // job's lock before linking it.
         // SAFETY: `new_process` was just allocated with `shared_proc.job().clone()` as its parent
-        // job and has never been linked into any `procs` list.
+        // job and has not been linked into any `procs` list or otherwise published yet.
         if !unsafe { shared_proc.job().add_child_process(new_process.dispatcher()) } {
             return Err(Status::BAD_STATE);
         }
@@ -814,6 +819,18 @@ impl ProcessDispatcher {
     #[inline]
     pub(super) unsafe fn job_list_node(&self) -> &SinglyLinkedListNode<ProcessDispatcher> {
         &self.state().job_list_node
+    }
+
+    /// Sets this unpublished process's [`JobPolicy`] before it is linked into its parent job.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be unpublished (not yet linked into any job's `procs` list and not reachable by
+    /// any other thread), with no concurrent accesses or live references to `self.state().policy`.
+    #[inline]
+    pub(super) unsafe fn set_initial_policy(&self, policy: JobPolicy) {
+        // SAFETY: Guaranteed by the caller per this function's `# Safety` contract.
+        unsafe { self.state().policy.get().write(policy) };
     }
 
     /// Performs initialization on a newly constructed `ProcessDispatcher`.
@@ -1804,6 +1821,16 @@ impl ProcessDispatcher {
         Ok(())
     }
 
+    /// Returns this process's inherited [`JobPolicy`].
+    #[inline]
+    fn policy(&self) -> &JobPolicy {
+        // SAFETY: `policy` is initialized in `ProcessDispatcherState::init`, overwritten at most
+        // once in `JobDispatcher::add_child_process` while the process is still exclusively owned
+        // before publication (`alloc` is private to `create` and `create_shared`), and never
+        // mutated thereafter.
+        unsafe { &*self.state().policy.get() }
+    }
+
     /// Checks `condition` and enforces the parent job's policy.
     ///
     /// Depending on the parent job's policy, this method may signal an exception
@@ -1824,7 +1851,7 @@ impl ProcessDispatcher {
     /// ```
     #[inline]
     pub fn enforce_basic_policy(&self, condition: u32) -> Result<(), Status> {
-        let action = self.state().policy.query_basic_policy(condition);
+        let action = self.policy().query_basic_policy(condition);
         if action == ZX_POL_ACTION_ALLOW {
             // Not calling increment_counter here because this is the common case (fast path).
             return Ok(());
@@ -1864,7 +1891,7 @@ impl ProcessDispatcher {
     /// Returns this job's timer slack policy.
     #[inline]
     pub fn get_timer_slack_policy(&self) -> TimerSlack {
-        self.state().policy.get_timer_slack()
+        self.policy().get_timer_slack()
     }
 
     /// Creates a handle for the given dispatcher in this process's handle table.
@@ -2467,8 +2494,10 @@ mod tests {
             default_mode: ZX_TIMER_SLACK_LATE,
             _padding: [0; 4],
         }));
-        let (process, _rights, _vmar, _vmar_rights) =
-            unwrap_ok!(ProcessDispatcher::create(job, b"k-ut-proc-pol", 0), "created");
+        let (process, _rights, _vmar, _vmar_rights) = unwrap_ok!(
+            ProcessDispatcher::create(job, b"k-ut-proc-pol", ZX_PROCESS_SHARED),
+            "created"
+        );
         let disp = process.dispatcher();
 
         expect_ok!(disp.enforce_basic_policy(ZX_POL_NEW_VMO));
@@ -2476,6 +2505,21 @@ mod tests {
         let slack = disp.get_timer_slack_policy();
         expect_eq!(slack.amount().0, 5_000);
         expect_true!(slack.mode() == SlackMode::Late);
+
+        let (shared_child, _rights, _restricted_vmar, _vmar_rights) = unwrap_ok!(
+            ProcessDispatcher::create_shared(disp.clone(), b"k-ut-proc-pol-shared", 0),
+            "shared child created"
+        );
+        let child_disp = shared_child.dispatcher();
+        expect_ok!(child_disp.enforce_basic_policy(ZX_POL_NEW_VMO));
+        expect_true!(
+            child_disp.enforce_basic_policy(ZX_POL_NEW_CHANNEL) == Err(Status::ACCESS_DENIED)
+        );
+        let child_slack = child_disp.get_timer_slack_policy();
+        expect_eq!(child_slack.amount().0, 5_000);
+        expect_true!(child_slack.mode() == SlackMode::Late);
+
+        child_disp.kill(0);
         disp.kill(0);
     }
 }
