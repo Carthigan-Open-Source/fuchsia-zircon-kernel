@@ -46,7 +46,7 @@ use crate::platform_rs::timer::{
 use crate::top::boot_constants::{kernel_debug_ident, kernel_version_ident};
 use crate::vm::pmm_checker::PmmChecker;
 use crate::vm::pmm_node::PmmNode;
-use crate::vm::vm_object::VmObject;
+use crate::vm::vm_object_paged::VmObjectPaged;
 
 #[path = "panic_buffer.rs"]
 mod panic_buffer;
@@ -211,22 +211,13 @@ pub(crate) static STDOUT_PANIC_BUFFER: StdoutPanicBuffer = StdoutPanicBuffer(Uns
     unsafe { FILE::new(Some(stdout_panic_buffer_callback), core::ptr::null_mut()) },
 ));
 
-/// The stashed recovered crashlog.
-// TODO(https://fxbug.dev/565808307): Remove this wrapper once the Rust `VmObject` binding is
-// `Send + Sync`.
-struct RecoveredCrashlog(Option<RefPtr<VmObject>>);
-
-// SAFETY: `VmObject` is an internally synchronized, reference-counted kernel object that C++
-// freely shares across threads; the Rust binding is just not marked `Send`/`Sync`. In addition,
-// every access to `RECOVERED_CRASHLOG` goes through `RecoveredCrashlogState::lock`.
-unsafe impl Send for RecoveredCrashlog {}
-
 #[ksync::guarded]
 struct RecoveredCrashlogState {
     #[mutex]
     lock: KMutex<TrackedMutex>,
+    /// The stashed recovered crashlog.
     #[guarded_by(lock)]
-    crashlog: RecoveredCrashlog,
+    crashlog: Option<RefPtr<VmObjectPaged>>,
 }
 
 static RECOVERED_CRASHLOG: LazyInit<RecoveredCrashlogState, NoCheck> = LazyInit::uninit();
@@ -247,7 +238,7 @@ fn recovered_crashlog_lock_init(_level: init::LkInitLevel) {
         let Ok(()) =
             Pin::static_ref(&RECOVERED_CRASHLOG).init_pin(pin_init!(RecoveredCrashlogState {
                 lock <- KMutex::init(),
-                crashlog: KCell::new(RecoveredCrashlog(None)),
+                crashlog: KCell::new(None),
             }));
     }
 }
@@ -485,9 +476,9 @@ pub(crate) fn crashlog_to_string(target: &mut [u8], reason: u32) -> usize {
 }
 
 /// Stash the recovered crashlog for later retrieval by the `k crashlog dump` command.
-pub(crate) fn crashlog_stash(crashlog: Option<RefPtr<VmObject>>) {
+pub(crate) fn crashlog_stash(crashlog: Option<RefPtr<VmObjectPaged>>) {
     ksync::lock!(let mut guard = RecoveredCrashlogState::get().lock_lock());
-    guard.as_mut().crashlog_mut().0 = crashlog;
+    *guard.as_mut().crashlog_mut() = crashlog;
 }
 
 #[cfg(console_enabled)]
@@ -501,12 +492,13 @@ mod console {
 
     use super::RecoveredCrashlogState;
     use crate::console::{CMD_AVAIL_ALWAYS, CmdArgs, static_command};
-    use crate::vm::vm_object::{VmObject, VmObjectInterface};
+    use crate::vm::vm_object::VmObjectInterface;
+    use crate::vm::vm_object_paged::VmObjectPaged;
 
     /// Returns the previously stashed recovered crashlog, or `None`.
-    fn crashlog_get_stashed() -> Option<RefPtr<VmObject>> {
+    fn crashlog_get_stashed() -> Option<RefPtr<VmObjectPaged>> {
         ksync::lock!(let guard = RecoveredCrashlogState::get().lock_lock());
-        guard.crashlog().0.clone()
+        guard.crashlog().clone()
     }
 
     fn print_recovered_crashlog() {

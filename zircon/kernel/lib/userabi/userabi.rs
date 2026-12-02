@@ -317,7 +317,7 @@ fn crashlog_to_vmo() -> Result<(RefPtr<VmObject>, usize), Status> {
 
     // Stash the recovered crashlog so that it may be inspected later from the
     // kernel console.
-    crashlog_stash(Some(VmObjectPaged::into_vm_object(crashlog_vmo.clone())));
+    crashlog_stash(Some(crashlog_vmo.clone()));
 
     // Now that we have recovered the old crashlog, enable crashlog uptime
     // updates.  This will cause systems with a RAM based crashlog to periodically
