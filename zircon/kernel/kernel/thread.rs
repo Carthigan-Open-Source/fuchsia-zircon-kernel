@@ -3445,8 +3445,8 @@ impl Thread {
     }
 
     /// Set the pointer to the user-mode thread, this will receive callbacks:
-    /// `ThreadDispatcher::exiting_current()`
-    /// `ThreadDispatcher::suspending()` / `try_resuming()`
+    /// `ThreadDispatcher::Exiting()`
+    /// `ThreadDispatcher::Suspending()` / `Resuming()`
     ///
     /// This also caches the associated koids of the thread and process
     /// dispatchers associated with the given `ThreadDispatcher` (`Thread::SetUsermodeThread`).
@@ -7297,127 +7297,118 @@ unsafe fn current_do_suspend() {
     // is immutable while `current_thread` is running and keeps the `ThreadDispatcher` alive.
     let user_thread = unsafe { Thread::user_thread_ptr(current_thread).as_ref() };
 
-    // Note: After calling `suspending()`, we must not return without `try_resuming()` succeeding.
-    // Those callbacks act as barriers which control when it is safe for the
-    // `zx_thread_read_state()`/`zx_thread_write_state()` syscalls to access the userland register
-    // state kept by `Thread` (saved by `process_pending_signals_slow()` around this call).
+    // Note: After calling this callback, we must not return without
+    // calling `user_thread.resuming()`.  That is because those callbacks act
+    // as barriers which control when it is safe for the
+    // zx_thread_read_state()/zx_thread_write_state() syscalls to access the
+    // userland register state kept by Thread.
     if let Some(user_thread) = user_thread {
         debug_assert!(!crate::arch_rs::ints_disabled());
         user_thread.suspending();
     }
 
-    // Loop here rather than returning to `process_pending_signals_slow()` when `try_resuming()`
-    // sees `suspend_count > 0`: returning would immediately restore user state while
-    // `Lifecycle::Suspended` is still active (and if that new token concurrently closed and
-    // cleared `THREAD_SIGNAL_SUSPEND`, `process_pending_signals_slow()` would not re-enter here,
-    // leaving `Lifecycle::Suspended` stuck).
-    loop {
-        let mut do_exit = false;
-        {
-            // Hold the thread's lock while we set up the suspend operation.
-            ChainLockTransaction::until_done(
-                IRQ_SAVE_OPTION,
-                clt_tag!("Thread::Current::DoSuspend"),
-                |token| {
-                    let should_suspend = {
-                        // SAFETY: `current_thread` is the valid, live current thread. `current` and
-                        // `guard` are scoped to this block so neither a `&Thread` nor an
-                        // `OwnerGuard` is held across `scheduler::reschedule_internal` (which drops
-                        // and re-acquires `current_thread`'s lock while suspended).
+    let mut do_exit = false;
+    {
+        // Hold the thread's lock while we set up the suspend operation.
+        ChainLockTransaction::until_done(
+            IRQ_SAVE_OPTION,
+            clt_tag!("Thread::Current::DoSuspend"),
+            |token| {
+                let should_suspend = {
+                    // SAFETY: `current_thread` is the valid, live current thread. `current` and
+                    // `guard` are scoped to this block so neither a `&Thread` nor an `OwnerGuard`
+                    // is held across `scheduler::reschedule_internal` (which drops and
+                    // re-acquires `current_thread`'s lock while suspended).
+                    let current: &Thread = unsafe { &*current_thread };
+                    let mut guard = OwnerGuard::new(current, token);
+                    ChainLockTransaction::finalize(token);
+                    let mut proof = guard.proof();
+
+                    // Load `signals` once under the thread lock to check kill and suspend without
+                    // a second atomic load.
+                    let signals = current.signals();
+
+                    // make sure we haven't been killed while the lock was dropped for the user
+                    // callback
+                    let suspend = if (signals & THREAD_SIGNAL_KILL) != 0 {
+                        core::hint::cold_path();
+                        // Ensure we don't recurse into thread_exit.
+                        debug_assert!(proof.state() != ThreadStateKind::Death);
+                        // Exit the thread, but only after we have dropped our locks and
+                        // re-enabled IRQs.
+                        do_exit = true;
+                        false
+                    }
+                    // Make sure the suspend signal wasn't cleared while we were running the
+                    // callback.
+                    else if (signals & THREAD_SIGNAL_SUSPEND) != 0 {
+                        scheduler::Scheduler::run_in_locked_current_scheduler(|_sched| {
+                            proof.set_suspended();
+                        });
+                        current.clear_signals(THREAD_SIGNAL_SUSPEND);
+                        true
+                    } else {
+                        false
+                    };
+                    let _ = guard.into_unguarded();
+                    suspend
+                };
+
+                if should_suspend {
+                    // directly invoke the context switch, since we've already manipulated
+                    // this thread's state. Note that our thread's lock will be dropped and
+                    // re-acquired as we block and later become re-scheduled.
+                    //
+                    // SAFETY: `current_thread` is the valid, running current thread whose state
+                    // was set to `Suspended` above, its lock is held as the sole lock in the
+                    // finalized transaction `token` with no live `&Thread`, guard, or proof,
+                    // interrupts are disabled by `IRQ_SAVE_OPTION`, and the caller guarantees
+                    // `num_spinlocks_held() == 0` and `!blocking_disallowed()`.
+                    unsafe {
+                        scheduler::reschedule_internal(current_thread, token);
+                    }
+
+                    // If the thread was killed while we were suspended, we should not allow
+                    // it to resume.  We shouldn't call `user_thread.resuming()` in this
+                    // case, because there might not have been any request to resume the
+                    // thread.
+                    {
+                        // SAFETY: By `scheduler::reschedule_internal`'s postcondition,
+                        // `current_thread` is valid and its lock is re-acquired as the sole lock
+                        // in `token`.
                         let current: &Thread = unsafe { &*current_thread };
-                        let mut guard = OwnerGuard::new(current, token);
-                        ChainLockTransaction::finalize(token);
-                        let mut proof = guard.proof();
-
-                        // Load `signals` once under the thread lock to check kill and suspend
-                        // without a second atomic load.
-                        let signals = current.signals();
-
-                        // make sure we haven't been killed while the lock was dropped for the user
-                        // callback
-                        let suspend = if (signals & THREAD_SIGNAL_KILL) != 0 {
+                        current.lock().assert_held(token);
+                        // SAFETY: By `scheduler::reschedule_internal`'s postcondition,
+                        // `current.lock()` is held under `token` with no conflicting
+                        // `ChainLockProof` live.
+                        let proof = unsafe { ChainLockProof::assume_held_unchecked(current) };
+                        if proof.check_kill_signal() {
                             core::hint::cold_path();
-                            // Ensure we don't recurse into thread_exit.
-                            debug_assert!(proof.state() != ThreadStateKind::Death);
                             // Exit the thread, but only after we have dropped our locks and
                             // re-enabled IRQs.
                             do_exit = true;
-                            false
-                        }
-                        // Make sure the suspend signal wasn't cleared while we were running the
-                        // callback.
-                        else if (signals & THREAD_SIGNAL_SUSPEND) != 0 {
-                            scheduler::Scheduler::run_in_locked_current_scheduler(|_sched| {
-                                proof.set_suspended();
-                            });
-                            current.clear_signals(THREAD_SIGNAL_SUSPEND);
-                            true
-                        } else {
-                            false
-                        };
-                        let _ = guard.into_unguarded();
-                        suspend
-                    };
-
-                    if should_suspend {
-                        // directly invoke the context switch, since we've already manipulated
-                        // this thread's state. Note that our thread's lock will be dropped and
-                        // re-acquired as we block and later become re-scheduled.
-                        //
-                        // SAFETY: `current_thread` is the valid, running current thread whose state
-                        // was set to `Suspended` above, its lock is held as the sole lock in the
-                        // finalized transaction `token` with no live `&Thread`, guard, or proof,
-                        // interrupts are disabled by `IRQ_SAVE_OPTION`, and the caller guarantees
-                        // `num_spinlocks_held() == 0` and `!blocking_disallowed()`.
-                        unsafe {
-                            scheduler::reschedule_internal(current_thread, token);
-                        }
-
-                        // If the thread was killed while we were suspended, we should not allow
-                        // it to resume.  We shouldn't call `user_thread.try_resuming()` in this
-                        // case, because there might not have been any request to resume the
-                        // thread.
-                        {
-                            // SAFETY: By `scheduler::reschedule_internal`'s postcondition,
-                            // `current_thread` is valid and its lock is re-acquired as the sole
-                            // lock in `token`.
-                            let current: &Thread = unsafe { &*current_thread };
-                            current.lock().assert_held(token);
-                            // SAFETY: By `scheduler::reschedule_internal`'s postcondition,
-                            // `current.lock()` is held under `token` with no conflicting
-                            // `ChainLockProof` live.
-                            let proof = unsafe { ChainLockProof::assume_held_unchecked(current) };
-                            if proof.check_kill_signal() {
-                                core::hint::cold_path();
-                                // Exit the thread, but only after we have dropped our locks and
-                                // re-enabled IRQs.
-                                do_exit = true;
-                            }
                         }
                     }
+                }
 
-                    // SAFETY: `current_thread`'s lock is held under `token` (either from the
-                    // initial acquisition or re-acquired by `scheduler::reschedule_internal`), and
-                    // no `&Thread`, guard, or proof is live.
-                    unsafe { (*Thread::lock_ptr(current_thread)).as_chain_lock().release(token) };
-                    DONE
-                },
-            );
-        }
+                // SAFETY: `current_thread`'s lock is held under `token` (either from the initial
+                // acquisition or re-acquired by `scheduler::reschedule_internal`), and no
+                // `&Thread`, guard, or proof is live.
+                unsafe { (*Thread::lock_ptr(current_thread)).as_chain_lock().release(token) };
+                DONE
+            },
+        );
+    }
 
-        if do_exit {
-            // SAFETY: Interrupts are enabled, blocking is permitted, no locks or transactions are
-            // held, and the current thread is a live running non-idle thread.
-            unsafe { current_exit(0) };
-        }
+    if do_exit {
+        // SAFETY: Interrupts are enabled, blocking is permitted, no locks or transactions are
+        // held, and the current thread is a live running non-idle thread.
+        unsafe { current_exit(0) };
+    }
 
-        let Some(user_thread) = user_thread else {
-            break;
-        };
+    if let Some(user_thread) = user_thread {
         debug_assert!(!crate::arch_rs::ints_disabled());
-        if user_thread.try_resuming() {
-            break;
-        }
+        user_thread.resuming();
     }
 }
 

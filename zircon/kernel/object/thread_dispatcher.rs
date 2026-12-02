@@ -984,44 +984,27 @@ impl ThreadDispatcher {
         ltrace_exit_obj!(self);
     }
 
-    /// Callback from the kernel when the thread is attempting to resume from suspension.
-    ///
-    /// Returns `true` if the thread transitioned out of suspension (or is dying), or `false` if a
-    /// new suspend token was acquired before resumption completed and the caller must re-suspend.
-    pub fn try_resuming(&self) -> bool {
+    /// Callback from the kernel when the thread is resuming.
+    pub fn resuming(&self) {
         self.state().canary.assert();
         ltrace_entry_obj!(self);
 
         // Update the state before sending any notifications out. We want the
         // receiver to see the new state.
-        let resumed = {
+        {
             ksync::lock!(let mut guard = self.state().lock_lock());
 
+            // Don't resume if we are racing with our own death.
             // SAFETY: `guard` holds `self`'s state lock.
-            let lifecycle = unsafe { self.lifecycle_locked(guard.token()) };
-            debug_assert!(matches!(lifecycle, Lifecycle::Suspended | Lifecycle::Dying));
-            if lifecycle == Lifecycle::Dying {
-                // Don't change state if we are racing with our own death; let the caller unwind
-                // and process THREAD_SIGNAL_KILL.
-                true
-            } else if *guard.fields().suspend_count > 0 {
-                // Another suspend token was acquired while we were still in Lifecycle::Suspended.
-                // Keep Lifecycle::Suspended intact so ZX_THREAD_SUSPENDED never flickers off and
-                // register state remains readable; ThreadDispatcher::suspend() already raised
-                // THREAD_SIGNAL_SUSPEND under this lock, so current_do_suspend() will loop and
-                // block.
-                false
-            } else {
+            if unsafe { self.lifecycle_locked(guard.token()) } != Lifecycle::Dying {
                 // SAFETY: `guard` holds `self`'s state lock.
                 unsafe {
                     self.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Running);
                 }
-                true
             }
-        };
+        }
 
         ltrace_exit_obj!(self);
-        resumed
     }
 
     /// `SIZE` is the size in bytes of the state type to read.
@@ -2979,8 +2962,7 @@ mod tests {
         // this CPU.
         expect_ok!(unsafe { disp.initialize() });
 
-        // Move the thread to Running so suspending() and try_resuming() drive real state
-        // transitions.
+        // Move the thread to Running so suspending() and resuming() drive real state transitions.
         {
             ksync::lock!(let mut guard = disp.state().lock_lock());
             // SAFETY: `guard` holds `disp`'s state lock.
@@ -2998,20 +2980,7 @@ mod tests {
         }
         expect_eq!(disp.get_info_for_userspace().state, zx_types::ZX_THREAD_STATE_SUSPENDED);
 
-        // If a suspend token is active (`suspend_count > 0`), `try_resuming()` must refuse to
-        // transition out of `Lifecycle::Suspended`.
-        {
-            ksync::lock!(let mut guard = disp.state().lock_lock());
-            *guard.as_mut().fields_mut().suspend_count = 1;
-        }
-        expect_eq!(disp.try_resuming(), false);
-        expect_eq!(disp.get_info_for_userspace().state, zx_types::ZX_THREAD_STATE_SUSPENDED);
-        {
-            ksync::lock!(let mut guard = disp.state().lock_lock());
-            *guard.as_mut().fields_mut().suspend_count = 0;
-        }
-
-        expect_eq!(disp.try_resuming(), true);
+        disp.resuming();
         {
             ksync::lock!(let guard = disp.state().lock_lock());
             // SAFETY: `guard` holds `disp`'s state lock.
@@ -3033,7 +3002,6 @@ mod tests {
         expect_eq!(disp.get_info_for_userspace().state, zx_types::ZX_THREAD_STATE_DYING);
 
         expect_true!(disp.suspend() == Err(Status::BAD_STATE));
-        expect_eq!(disp.try_resuming(), true);
         {
             ksync::lock!(let guard = disp.state().lock_lock());
             expect_eq!(*guard.fields().suspend_count, 1);
