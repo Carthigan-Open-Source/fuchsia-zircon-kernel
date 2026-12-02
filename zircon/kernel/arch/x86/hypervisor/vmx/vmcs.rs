@@ -13,9 +13,7 @@ use zx_status::Status;
 use zx_types::zx_paddr_t;
 
 use super::super::common::regs::has_error_code;
-use super::vmx_cpu_state::{
-    X86_MSR_IA32_VMX_CR0_FIXED0, X86_MSR_IA32_VMX_CR0_FIXED1, cr_is_invalid,
-};
+use super::cpu_state::{X86_MSR_IA32_VMX_CR0_FIXED0, X86_MSR_IA32_VMX_CR0_FIXED1, cr_is_invalid};
 use crate::arch_rs::x86::interrupts::{
     X86_INT_BREAKPOINT, X86_INT_NMI, X86_INT_OVERFLOW, X86_INT_VIRT,
 };

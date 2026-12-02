@@ -39,14 +39,14 @@ kernel_rust_mod("hypervisor-rs") {
     "svm/vmcb.rs",
     "svm/vmexit.rs",
     "vcpu.rs",
+    "vmx/cpu_state.rs",
     "vmx/guest.rs",
     "vmx/invalidate.rs",
     "vmx/mod.rs",
+    "vmx/state.rs",
     "vmx/vcpu.rs",
     "vmx/vmcs.rs",
     "vmx/vmexit.rs",
-    "vmx/vmx_cpu_state.rs",
-    "vmx/vmx_state.rs",
   ]
   deps = [
     "//sdk/rust/zx-status",

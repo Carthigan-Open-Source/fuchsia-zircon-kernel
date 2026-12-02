@@ -8,8 +8,8 @@
 
 use zx_status::Status;
 
+use super::cpu_state::{VmxInfo, VmxPage, alloc_vmx_state, broadcast_invept, free_vmx_state};
 use super::invalidate::ept_pointer_from_pml4;
-use super::vmx_cpu_state::{VmxInfo, VmxPage, alloc_vmx_state, broadcast_invept, free_vmx_state};
 use crate::arch_rs::x86::registers::{
     X86_MSR_IA32_EFER, X86_MSR_IA32_FMASK, X86_MSR_IA32_FS_BASE, X86_MSR_IA32_GS_BASE,
     X86_MSR_IA32_KERNEL_GS_BASE, X86_MSR_IA32_LSTAR, X86_MSR_IA32_PAT, X86_MSR_IA32_STAR,

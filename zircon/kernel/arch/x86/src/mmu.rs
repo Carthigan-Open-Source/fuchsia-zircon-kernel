@@ -31,8 +31,8 @@ use super::feature::{
     X86_FEATURE_VMX, X86CpuidLeafNum,
 };
 use super::hypervisor::svm::cpu_state::broadcast_svm_tlb_shootdown;
+use super::hypervisor::vmx::cpu_state::{broadcast_invept, vmx_ept_supports_large_pages};
 use super::hypervisor::vmx::invalidate::ept_pointer_from_pml4;
-use super::hypervisor::vmx::vmx_cpu_state::{broadcast_invept, vmx_ept_supports_large_pages};
 use super::ioport::{IoBitmap, clear_tss_io_bitmap, set_tss_io_bitmap};
 use super::mmu_mem_types::mmu_mem_type_init;
 use super::mp::arch_curr_cpu_num;

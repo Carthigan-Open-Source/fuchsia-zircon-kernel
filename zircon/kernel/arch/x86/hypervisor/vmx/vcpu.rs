@@ -29,8 +29,13 @@ use super::super::common::xcr::{
     save_extended_registers,
 };
 use super::super::vcpu::{Vcpu, VcpuCallbackPtr};
+use super::cpu_state::{
+    VmxInfo, VmxPage, VmxRegion, X86_MSR_IA32_VMX_CR4_FIXED0, X86_MSR_IA32_VMX_CR4_FIXED1,
+    cr_is_invalid,
+};
 use super::guest::VmxGuestState;
 use super::invalidate::{InvVpid, ept_pointer_from_pml4, invvpid};
+use super::state::VmxState;
 use super::vmcs::{
     AutoVmcs, ENTRY_CTLS_64BIT_MODE, ENTRY_CTLS_LOAD_IA32_EFER, ENTRY_CTLS_LOAD_IA32_PAT,
     EXIT_CTLS_64BIT_MODE, EXIT_CTLS_ACK_INT_ON_EXIT, EXIT_CTLS_LOAD_IA32_EFER,
@@ -52,11 +57,6 @@ use super::vmcs::{
     X86_MSR_IA32_VMX_TRUE_PROCBASED_CTLS, cr0_is_invalid, vmclear, vmptrld, vmwrite,
 };
 use super::vmexit::vmexit_handler;
-use super::vmx_cpu_state::{
-    VmxInfo, VmxPage, VmxRegion, X86_MSR_IA32_VMX_CR4_FIXED0, X86_MSR_IA32_VMX_CR4_FIXED1,
-    cr_is_invalid,
-};
-use super::vmx_state::VmxState;
 use crate::arch_rs::x86::descriptor::{
     CODE_64_SELECTOR, DATA_SELECTOR, clear_tss_busy, gdt_get, tss_selector,
 };
@@ -684,7 +684,7 @@ unsafe fn vmx_enter(vmx_state: *mut VmxState) -> Result<(), Status> {
     // and returning when the guest exits.
     // SAFETY: Guaranteed by the caller. `vmx_enter_asm` accesses `*vmx_state` at the offsets in
     // `<arch/x86/hypervisor/vmx_state.h>`, which match the `#[repr(C)]` layout of `VmxState` as
-    // asserted in vmx_state.rs.
+    // asserted in state.rs.
     let status = unsafe { vmx_enter_asm(vmx_state) };
 
     debug_assert!(ints_disabled());
@@ -1443,7 +1443,7 @@ impl VmxVcpu {
 mod tests {
     use super::{VmxState, vmx_enter};
     use crate::arch_rs::x86::feature::{X86_FEATURE_VMX, x86_feature_test};
-    use crate::arch_rs::x86::hypervisor::vmx::vmx_cpu_state::{alloc_vmx_state, free_vmx_state};
+    use crate::arch_rs::x86::hypervisor::vmx::cpu_state::{alloc_vmx_state, free_vmx_state};
     use crate::arch_rs::{arch_interrupt_restore, arch_interrupt_save};
     use kprint::kprintln;
     use unittest::{assert_ok, expect_err};

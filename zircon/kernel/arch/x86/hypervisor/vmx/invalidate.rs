@@ -9,7 +9,7 @@
 use core::arch::asm;
 use zx_types::{zx_paddr_t, zx_vaddr_t};
 
-use super::vmx_cpu_state::VMX_MEMORY_TYPE_WRITE_BACK;
+use super::cpu_state::VMX_MEMORY_TYPE_WRITE_BACK;
 
 /// INVVPID invalidation types.
 ///

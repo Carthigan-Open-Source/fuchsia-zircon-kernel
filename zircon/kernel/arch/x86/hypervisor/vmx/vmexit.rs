@@ -28,13 +28,13 @@ use super::super::common::trap::{
 use super::super::common::vcpu_common::VcpuCommon;
 use super::super::common::xcr::validate_xsetbv;
 use super::invalidate::{InvVpid, invvpid};
+use super::state::GuestState;
 use super::vmcs::{
     AutoVmcs, ENTRY_CTLS_64BIT_MODE, GUEST_XX_ACCESS_RIGHTS_D, GUEST_XX_ACCESS_RIGHTS_DPL_USER,
     GUEST_XX_ACCESS_RIGHTS_L, INTERRUPTIBILITY_MOV_SS_BLOCKING, INTERRUPTIBILITY_STI_BLOCKING,
     PROCBASED_CTLS2_INVPCID, VmcsField32, VmcsField64, VmcsFieldXX, X86_MSR_IA32_VMX_ENTRY_CTLS,
     X86_MSR_IA32_VMX_TRUE_ENTRY_CTLS, cr0_is_invalid,
 };
-use super::vmx_state::GuestState;
 use crate::arch_rs::set_blocking_disallowed;
 use crate::arch_rs::x86::exceptions::x86_call_external_interrupt_handler;
 use crate::arch_rs::x86::interrupts::X86_INT_PLATFORM_BASE;
@@ -956,10 +956,10 @@ mod tests {
         exit_reason_name, io_info_from_qualification, vmcall_info_from_guest_state,
     };
     use crate::arch_rs::x86::hypervisor::common::hypercall::VmCallType;
+    use crate::arch_rs::x86::hypervisor::vmx::state::GuestState;
     use crate::arch_rs::x86::hypervisor::vmx::vmcs::{
         GUEST_XX_ACCESS_RIGHTS_D, GUEST_XX_ACCESS_RIGHTS_L,
     };
-    use crate::arch_rs::x86::hypervisor::vmx::vmx_state::GuestState;
     use crate::arch_rs::x86::registers::X86_EFER_LMA;
     use unittest::{expect_eq, expect_false, expect_true};
 
