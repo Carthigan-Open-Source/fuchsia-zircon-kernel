@@ -118,6 +118,7 @@ rustc_library("memalloc-rs") {
     "//src/lib/zr",
     "//third_party/rust_crates:paste",
     "//third_party/rust_crates:pin-init",
+    "//zircon/system/ulib/pretty/rust:pretty",
   ]
   test_deps = [ ":pool-test-ffi" ]
 

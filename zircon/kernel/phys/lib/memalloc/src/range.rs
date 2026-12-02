@@ -14,6 +14,7 @@
 //! collection of ranges behaves nicely.
 
 use core::cmp::Ordering;
+use core::fmt::{self, Display, Formatter, Write};
 use core::iter::Peekable;
 use core::mem::offset_of;
 use core::slice;
@@ -190,6 +191,12 @@ impl Type {
     /// Determine if a `Type` is a ram type.
     pub const fn is_ram(&self) -> bool {
         matches!(*self, Type::FreeRam) || self.is_allocated()
+    }
+}
+
+impl Display for Type {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.pad(self.as_str())
     }
 }
 
@@ -465,6 +472,40 @@ where
 unsafe impl<I> NormalizedRangeIterator for NormalizedRangeUncheckedIterator<I> where
     I: Iterator<Item = Range>
 {
+}
+
+/// Formats and writes `ranges` to `writer`, prefixing each line with `prefix`.
+pub fn print_ranges<Ranges, W>(ranges: Ranges, prefix: &str, mut writer: W) -> fmt::Result
+where
+    Ranges: IntoIterator<Item = Range>,
+    W: Write,
+{
+    // Two hex `u64`s, plus "[0x", ", 0x", and ")".
+    const RANGE_COL_WIDTH: usize = (2 * 16) + 3 + 4 + 1;
+    // A rough estimate: 4 digits, a decimal point, and a letter for a size.
+    const SIZE_COL_WIDTH: usize = 7;
+
+    writeln!(
+        writer,
+        "{prefix}: | {:<range_col_width$} | {:<size_col_width$} | Type",
+        "Physical memory range",
+        "Size",
+        range_col_width = RANGE_COL_WIDTH,
+        size_col_width = SIZE_COL_WIDTH,
+    )?;
+    for range in ranges {
+        let size = pretty::FormattedBytes::new(range.size() as usize);
+        writeln!(
+            writer,
+            "{prefix}: | [0x{:016x}, 0x{:016x}) | {:>size_col_width$} | {}",
+            range.addr(),
+            range.end(),
+            size.as_str(),
+            range.ty(),
+            size_col_width = SIZE_COL_WIDTH,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -816,5 +857,28 @@ mod tests {
         assert_eq!(actual.next(), Some(Range::new(0x2000, 0x1000, Type::PoolTestPayload)));
         assert_eq!(actual.next(), Some(Range::new(0x5000, 0x1000, Type::PoolTestPayload)));
         assert_eq!(actual.next(), None);
+    }
+
+    #[test]
+    fn print_ranges_empty() {
+        let mut actual = std::string::String::new();
+        print_ranges([], "PREFIX", &mut actual).unwrap();
+        assert_eq!(actual, "PREFIX: | Physical memory range                    | Size    | Type\n");
+    }
+
+    #[test]
+    fn print_ranges_multiple() {
+        let mut actual = std::string::String::new();
+        print_ranges(TEST_RANGES, "PREFIX", &mut actual).unwrap();
+        let expected = concat!(
+            "PREFIX: | Physical memory range                    | Size    | Type\n",
+            "PREFIX: | [0x0000000000000000, 0x0000000000001000) |      4K | bookkeeping\n",
+            "PREFIX: | [0x0000000000001000, 0x0000000000002000) |      4K | data ZBI\n",
+            "PREFIX: | [0x0000000000002000, 0x0000000000003000) |      4K | memalloc::Pool test payload\n",
+            "PREFIX: | [0x0000000000003000, 0x0000000000004000) |      4K | peripheral\n",
+            "PREFIX: | [0x0000000000005000, 0x0000000000006000) |      4K | memalloc::Pool test payload\n",
+            "PREFIX: | [0x0000000000006000, 0x0000000000007000) |      4K | phys ZBI kernel image\n",
+        );
+        assert_eq!(actual, expected);
     }
 }

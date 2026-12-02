@@ -7,6 +7,7 @@
 //! Pool is a container of contiguous physical memory ranges that tracks physical memory and
 //! allocates available regions of RAM among them.
 
+use core::fmt::{self, Write};
 use core::marker;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
@@ -145,7 +146,6 @@ impl Pool {
     ///  * Any range in `preallocated_ranges` does not have an allocated type.
     ///  * Any range in `preallocated_ranges` overlaps with another range in `preallocated_ranges`
     ///    of a different allocated type, or with a reserved or peripheral range in `zbi_ranges`.
-    ///
     pub fn init(
         self: Pin<&mut Self>,
         zbi_ranges: &mut [zbi::MemRange],
@@ -393,7 +393,6 @@ impl Pool {
     /// # Panics
     ///
     /// Panics if any element in `alignments` is greater than or equal to 64.
-    ///
     pub fn coalesce_peripherals(self: Pin<&mut Self>, alignments: &[usize]) {
         assert!(alignments.iter().all(|&a| a < 64));
         let ok = unsafe {
@@ -404,6 +403,14 @@ impl Pool {
             )
         };
         assert!(ok);
+    }
+
+    /// Formats and writes the memory ranges to `writer`, prefixing each line with `prefix`.
+    pub fn print_memory_ranges<W>(self: Pin<&Self>, prefix: &str, writer: W) -> fmt::Result
+    where
+        W: Write,
+    {
+        print_ranges(self.iter(), prefix, writer)
     }
 }
 
@@ -477,6 +484,10 @@ mod tests {
 
     const DEFAULT_MIN_ADDR: u64 = 0;
 
+    const PRINT_OUT_PREFIX: &str = "PREFIX";
+    const EXPECTED_EMPTY_PRINT_OUT: &str =
+        "PREFIX: | Physical memory range                    | Size    | Type\n";
+
     // A constructor for a zbi memory range.
     const fn new_zbi_range(paddr: u64, length: u64, ty: zbi::MemType) -> zbi::MemRange {
         zbi::MemRange { paddr, length, r#type: ty, reserved: 0 }
@@ -492,6 +503,13 @@ mod tests {
         }
     }
 
+    // Check the output of [`Pool::print_memory_ranges`].
+    fn assert_pool_print_out(pool: Pin<&Pool>, prefix: &str, expected: &str) {
+        let mut actual = std::string::String::new();
+        pool.print_memory_ranges(prefix, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
+
     // A newly constructed pool is empty.
     #[test]
     fn uninit_pool_is_empty() {
@@ -499,6 +517,7 @@ mod tests {
         assert!(pool.as_ref().is_empty());
         assert_eq!(pool.as_ref().len(), 0);
         assert_eq!(pool.as_ref().iter().next(), None);
+        assert_pool_print_out(pool.as_ref(), PRINT_OUT_PREFIX, EXPECTED_EMPTY_PRINT_OUT);
     }
 
     // Initializing a pool with an empty memory map results in an error, and an empty pool.
@@ -510,6 +529,7 @@ mod tests {
 
         let mut iter = pool.as_ref().iter();
         assert_eq!(iter.next(), None);
+        assert_pool_print_out(pool.as_ref(), PRINT_OUT_PREFIX, EXPECTED_EMPTY_PRINT_OUT);
     }
 
     // Initializing a pool with no free RAM results in an error and an empty pool.
@@ -527,6 +547,7 @@ mod tests {
 
         let mut iter = pool.as_ref().iter();
         assert_eq!(iter.next(), None);
+        assert_pool_print_out(pool.as_ref(), PRINT_OUT_PREFIX, EXPECTED_EMPTY_PRINT_OUT);
     }
 
     // Initializing a pool where the input memory map doesn't have enough free RAM for its own
@@ -543,6 +564,7 @@ mod tests {
 
             let mut iter = pool.as_ref().iter();
             assert_eq!(iter.next(), None);
+            assert_pool_print_out(pool.as_ref(), PRINT_OUT_PREFIX, EXPECTED_EMPTY_PRINT_OUT);
         }
 
         //         |---------------|---------------|
@@ -562,6 +584,7 @@ mod tests {
 
             let mut iter = pool.as_ref().iter();
             assert_eq!(iter.next(), None);
+            assert_pool_print_out(pool.as_ref(), PRINT_OUT_PREFIX, EXPECTED_EMPTY_PRINT_OUT);
         }
     }
 
@@ -581,6 +604,12 @@ mod tests {
             let mut iter = pool.as_ref().iter();
             assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::PoolBookkeeping)));
             assert_eq!(iter.next(), None);
+
+            let expected_print_out = concat!(
+                "PREFIX: | Physical memory range                    | Size    | Type\n",
+                "PREFIX: | [0x0000000000000000, 0x0000000000001000) |      4K | bookkeeping\n",
+            );
+            assert_pool_print_out(pool.as_ref(), PRINT_OUT_PREFIX, expected_print_out);
         }
 
         // Bookkeeping prefers the first pages available in the selected free RAM it is placed.
@@ -597,6 +626,13 @@ mod tests {
             assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::PoolBookkeeping)));
             assert_eq!(iter.next(), Some(Range::new(0x1000, 0x1000, Type::FreeRam)));
             assert_eq!(iter.next(), None);
+
+            let expected_print_out = concat!(
+                "PREFIX: | Physical memory range                    | Size    | Type\n",
+                "PREFIX: | [0x0000000000000000, 0x0000000000001000) |      4K | bookkeeping\n",
+                "PREFIX: | [0x0000000000001000, 0x0000000000002000) |      4K | free RAM\n",
+            );
+            assert_pool_print_out(pool.as_ref(), PRINT_OUT_PREFIX, expected_print_out);
         }
 
         // Bookkeeping placement can only occur within free RAM pages.
@@ -616,6 +652,13 @@ mod tests {
             assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::Peripheral)));
             assert_eq!(iter.next(), Some(Range::new(0x1000, 0x1000, Type::PoolBookkeeping)));
             assert_eq!(iter.next(), None);
+
+            let expected_print_out = concat!(
+                "PREFIX: | Physical memory range                    | Size    | Type\n",
+                "PREFIX: | [0x0000000000000000, 0x0000000000001000) |      4K | peripheral\n",
+                "PREFIX: | [0x0000000000001000, 0x0000000000002000) |      4K | bookkeeping\n",
+            );
+            assert_pool_print_out(pool.as_ref(), PRINT_OUT_PREFIX, expected_print_out);
         }
 
         // Bookkeeping is page aligned.
@@ -632,6 +675,13 @@ mod tests {
             assert_eq!(iter.next(), Some(Range::new(0x800, 0x800, Type::FreeRam)));
             assert_eq!(iter.next(), Some(Range::new(0x1000, 0x1000, Type::PoolBookkeeping)));
             assert_eq!(iter.next(), None);
+
+            let expected_print_out = concat!(
+                "PREFIX: | Physical memory range                    | Size    | Type\n",
+                "PREFIX: | [0x0000000000000800, 0x0000000000001000) |      2K | free RAM\n",
+                "PREFIX: | [0x0000000000001000, 0x0000000000002000) |      4K | bookkeeping\n",
+            );
+            assert_pool_print_out(pool.as_ref(), PRINT_OUT_PREFIX, expected_print_out);
         }
 
         // Bookkeeping placement is resolved after the input memory ranges have been normalized.
@@ -656,6 +706,15 @@ mod tests {
             assert_eq!(iter.next(), Some(Range::new(0x1800, 0x800, Type::FreeRam)));
             assert_eq!(iter.next(), Some(Range::new(0x2000, 0x1000, Type::PoolBookkeeping)));
             assert_eq!(iter.next(), None);
+
+            let expected_print_out = concat!(
+                "PREFIX: | Physical memory range                    | Size    | Type\n",
+                "PREFIX: | [0x0000000000000000, 0x0000000000000800) |      2K | free RAM\n",
+                "PREFIX: | [0x0000000000000800, 0x0000000000001800) |      4K | peripheral\n",
+                "PREFIX: | [0x0000000000001800, 0x0000000000002000) |      2K | free RAM\n",
+                "PREFIX: | [0x0000000000002000, 0x0000000000003000) |      4K | bookkeeping\n",
+            );
+            assert_pool_print_out(pool.as_ref(), PRINT_OUT_PREFIX, expected_print_out);
         }
     }
 
@@ -679,6 +738,13 @@ mod tests {
             assert_eq!(iter.next(), Some(Range::new(0x1000, 0x1000, Type::PoolBookkeeping)));
             assert_eq!(iter.next(), Some(Range::new(0x2000, 0x1000, Type::FreeRam)));
             assert_eq!(iter.next(), None);
+
+            let expected_print_out = concat!(
+                "PREFIX: | Physical memory range                    | Size    | Type\n",
+                "PREFIX: | [0x0000000000001000, 0x0000000000002000) |      4K | bookkeeping\n",
+                "PREFIX: | [0x0000000000002000, 0x0000000000003000) |      4K | free RAM\n",
+            );
+            assert_pool_print_out(pool.as_ref(), PRINT_OUT_PREFIX, expected_print_out);
         }
 
         //         |-----|-----|-----|
@@ -698,6 +764,13 @@ mod tests {
             assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::PoolBookkeeping)));
             assert_eq!(iter.next(), Some(Range::new(0x2000, 0x1000, Type::FreeRam)));
             assert_eq!(iter.next(), None);
+
+            let expected_print_out = concat!(
+                "PREFIX: | Physical memory range                    | Size    | Type\n",
+                "PREFIX: | [0x0000000000000000, 0x0000000000001000) |      4K | bookkeeping\n",
+                "PREFIX: | [0x0000000000002000, 0x0000000000003000) |      4K | free RAM\n",
+            );
+            assert_pool_print_out(pool.as_ref(), PRINT_OUT_PREFIX, expected_print_out);
         }
 
         //         |-----|-----|-----|
@@ -717,6 +790,13 @@ mod tests {
             assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::PoolBookkeeping)));
             assert_eq!(iter.next(), Some(Range::new(0x1000, 0x1000, Type::FreeRam)));
             assert_eq!(iter.next(), None);
+
+            let expected_print_out = concat!(
+                "PREFIX: | Physical memory range                    | Size    | Type\n",
+                "PREFIX: | [0x0000000000000000, 0x0000000000001000) |      4K | bookkeeping\n",
+                "PREFIX: | [0x0000000000001000, 0x0000000000002000) |      4K | free RAM\n",
+            );
+            assert_pool_print_out(pool.as_ref(), PRINT_OUT_PREFIX, expected_print_out);
         }
     }
 
