@@ -1337,6 +1337,16 @@ class ArmDevicetreeSmmuItem : public DevicetreeItemBase<ArmDevicetreeSmmuItem, 3
       "arm,mmu-401",
   });
 
+  // Only the devicetree `compatible` string distinguishes an Arm CoreLink MMU-500 (or compatible
+  // variant) from other SMMUv2 implementations: no SMMUv2 identification register carries a
+  // product ID, and `SMMU_sACR` and `SMMU_CBn_ACTLR` are IMPLEMENTATION DEFINED so non-MMU-500
+  // implementations must not have MMU-500 bits modified.
+  static constexpr auto kMmu500CompatibleDevices = std::to_array<std::string_view>({
+      "arm,mmu-500",
+      "qcom,sdm845-smmu-500",
+      "qcom,qsmmu-v500",
+  });
+
   static constexpr auto kCompatibleDevices = std::to_array({
       // clang-format off
       "arm,smmu-v1",
@@ -1370,6 +1380,30 @@ class ArmDevicetreeSmmuItem : public DevicetreeItemBase<ArmDevicetreeSmmuItem, 3
         return true;
       }(),
       "Every entry in kSmmuV1CompatibleDevices must appear in kCompatibleDevices");
+
+  static_assert(
+      []() constexpr {
+        for (std::string_view mmu500 : kMmu500CompatibleDevices) {
+          bool found = false;
+          for (std::string_view compat : kCompatibleDevices) {
+            if (compat == mmu500) {
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            return false;
+          }
+          for (std::string_view v1 : kSmmuV1CompatibleDevices) {
+            if (v1 == mmu500) {
+              return false;
+            }
+          }
+        }
+        return true;
+      }(),
+      "Every entry in kMmu500CompatibleDevices must appear in kCompatibleDevices and not in "
+      "kSmmuV1CompatibleDevices");
 
   template <typename Shim>
   void Init(const Shim& shim) {

@@ -60,6 +60,8 @@ class ArmDevicetreeSmmuItemTest
     EXPECT_BYTES_EQ(expected.irqs, item.irqs, sizeof(item.irqs));
     EXPECT_EQ(expected.handoff_smr_cnt, item.handoff_smr_cnt);
     EXPECT_BYTES_EQ(expected.handoff_smrs, item.handoff_smrs, sizeof(item.handoff_smrs));
+    EXPECT_BYTES_EQ(&expected.params, &item.params, sizeof(item.params));
+    EXPECT_BYTES_EQ(expected.reserved, item.reserved, sizeof(item.reserved));
   }
 
   DTResult LoadDevicetree(const char* name) {
@@ -114,6 +116,10 @@ class ArmDevicetreeSmmuItemTest
   }
 };
 
+constexpr zbi_dcfg_arm_smmu_v2_params_t kMmu500Params = {
+    .flags = ZBI_ARM_SMMU_V2_FLAGS_MMU_500,
+};
+
 // Test a basic SMMU description, similar to what we would expect to see in the field.
 TEST_F(ArmDevicetreeSmmuItemTest, Simple) {
   constexpr zbi_dcfg_arm_smmu_v2_driver_t kExpected{
@@ -122,23 +128,23 @@ TEST_F(ArmDevicetreeSmmuItemTest, Simple) {
       .num_smr_override = 8,
       .irq_cnt = 5,
       .global_irq_cnt = 1,
-      .irqs =
-          {
-              {.num = 0x71, .flags = 0x04},
-              {.num = 0x77, .flags = 0x04},
-              {.num = 0x78, .flags = 0x04},
-              {.num = 0x79, .flags = 0x04},
-              {.num = 0x7a, .flags = 0x04},
-          },
+      .irqs = {
+          {.num = 0x71, .flags = 0x04},
+          {.num = 0x77, .flags = 0x04},
+          {.num = 0x78, .flags = 0x04},
+          {.num = 0x79, .flags = 0x04},
+          {.num = 0x7a, .flags = 0x04},
+      },
       .handoff_smr_cnt = 1,
       .handoff_smrs{0x00020420},
+      .params = kMmu500Params,
   };
 
   DoBasicTest("smmu_simple.dtb", {&kExpected});
 }
 
 // Test a SMMU description which contains nothing but the MMIO register address.
-// We should see defaults (zero) for everything else we parse.
+// An MMU-500 compatible sets `MMU_500` in `params`; everything else defaults to zero.
 TEST_F(ArmDevicetreeSmmuItemTest, Defaults) {
   constexpr zbi_dcfg_arm_smmu_v2_driver_t kExpected{
       .mmio_phys = 0x4e54000,
@@ -149,6 +155,7 @@ TEST_F(ArmDevicetreeSmmuItemTest, Defaults) {
       .irqs = {},
       .handoff_smr_cnt = 0,
       .handoff_smrs{},
+      .params = kMmu500Params,
   };
 
   DoBasicTest("smmu_defaults.dtb", {&kExpected});
@@ -164,73 +171,51 @@ TEST_F(ArmDevicetreeSmmuItemTest, Overflow) {
       .num_smr_override = 0,
       .irq_cnt = ZBI_KERNEL_DRIVER_SMMU_MAX_IRQS,
       .global_irq_cnt = 1,
-      .irqs =
-          {
-              {.num = 0x21, .flags = 0x04}, {.num = 0x22, .flags = 0x04},
-              {.num = 0x23, .flags = 0x04}, {.num = 0x24, .flags = 0x04},
-              {.num = 0x25, .flags = 0x04}, {.num = 0x26, .flags = 0x04},
-              {.num = 0x27, .flags = 0x04}, {.num = 0x28, .flags = 0x04},
-              {.num = 0x29, .flags = 0x04}, {.num = 0x2a, .flags = 0x04},
-              {.num = 0x2b, .flags = 0x04}, {.num = 0x2c, .flags = 0x04},
-              {.num = 0x2d, .flags = 0x04}, {.num = 0x2e, .flags = 0x04},
-              {.num = 0x2f, .flags = 0x04}, {.num = 0x30, .flags = 0x04},
-              {.num = 0x31, .flags = 0x04}, {.num = 0x32, .flags = 0x04},
-              {.num = 0x33, .flags = 0x04}, {.num = 0x34, .flags = 0x04},
-              {.num = 0x35, .flags = 0x04}, {.num = 0x36, .flags = 0x04},
-              {.num = 0x37, .flags = 0x04}, {.num = 0x38, .flags = 0x04},
-              {.num = 0x39, .flags = 0x04}, {.num = 0x3a, .flags = 0x04},
-              {.num = 0x3b, .flags = 0x04}, {.num = 0x3c, .flags = 0x04},
-              {.num = 0x3d, .flags = 0x04}, {.num = 0x3e, .flags = 0x04},
-              {.num = 0x3f, .flags = 0x04}, {.num = 0x40, .flags = 0x04},
-              {.num = 0x41, .flags = 0x04}, {.num = 0x42, .flags = 0x04},
-              {.num = 0x43, .flags = 0x04}, {.num = 0x44, .flags = 0x04},
-              {.num = 0x45, .flags = 0x04}, {.num = 0x46, .flags = 0x04},
-              {.num = 0x47, .flags = 0x04}, {.num = 0x48, .flags = 0x04},
-              {.num = 0x49, .flags = 0x04}, {.num = 0x4a, .flags = 0x04},
-              {.num = 0x4b, .flags = 0x04}, {.num = 0x4c, .flags = 0x04},
-              {.num = 0x4d, .flags = 0x04}, {.num = 0x4e, .flags = 0x04},
-              {.num = 0x4f, .flags = 0x04}, {.num = 0x50, .flags = 0x04},
-              {.num = 0x51, .flags = 0x04}, {.num = 0x52, .flags = 0x04},
-              {.num = 0x53, .flags = 0x04}, {.num = 0x54, .flags = 0x04},
-              {.num = 0x55, .flags = 0x04}, {.num = 0x56, .flags = 0x04},
-              {.num = 0x57, .flags = 0x04}, {.num = 0x58, .flags = 0x04},
-              {.num = 0x59, .flags = 0x04}, {.num = 0x5a, .flags = 0x04},
-              {.num = 0x5b, .flags = 0x04}, {.num = 0x5c, .flags = 0x04},
-              {.num = 0x5d, .flags = 0x04}, {.num = 0x5e, .flags = 0x04},
-              {.num = 0x5f, .flags = 0x04}, {.num = 0x60, .flags = 0x04},
-              {.num = 0x61, .flags = 0x04}, {.num = 0x62, .flags = 0x04},
-              {.num = 0x63, .flags = 0x04}, {.num = 0x64, .flags = 0x04},
-              {.num = 0x65, .flags = 0x04}, {.num = 0x66, .flags = 0x04},
-              {.num = 0x67, .flags = 0x04}, {.num = 0x68, .flags = 0x04},
-              {.num = 0x69, .flags = 0x04}, {.num = 0x6a, .flags = 0x04},
-              {.num = 0x6b, .flags = 0x04}, {.num = 0x6c, .flags = 0x04},
-              {.num = 0x6d, .flags = 0x04}, {.num = 0x6e, .flags = 0x04},
-              {.num = 0x6f, .flags = 0x04}, {.num = 0x70, .flags = 0x04},
-              {.num = 0x71, .flags = 0x04}, {.num = 0x72, .flags = 0x04},
-              {.num = 0x73, .flags = 0x04}, {.num = 0x74, .flags = 0x04},
-              {.num = 0x75, .flags = 0x04}, {.num = 0x76, .flags = 0x04},
-              {.num = 0x77, .flags = 0x04}, {.num = 0x78, .flags = 0x04},
-              {.num = 0x79, .flags = 0x04}, {.num = 0x7a, .flags = 0x04},
-              {.num = 0x7b, .flags = 0x04}, {.num = 0x7c, .flags = 0x04},
-              {.num = 0x7d, .flags = 0x04}, {.num = 0x7e, .flags = 0x04},
-              {.num = 0x7f, .flags = 0x04}, {.num = 0x80, .flags = 0x04},
-              {.num = 0x81, .flags = 0x04}, {.num = 0x82, .flags = 0x04},
-              {.num = 0x83, .flags = 0x04}, {.num = 0x84, .flags = 0x04},
-              {.num = 0x85, .flags = 0x04}, {.num = 0x86, .flags = 0x04},
-              {.num = 0x87, .flags = 0x04}, {.num = 0x88, .flags = 0x04},
-              {.num = 0x89, .flags = 0x04}, {.num = 0x8a, .flags = 0x04},
-              {.num = 0x8b, .flags = 0x04}, {.num = 0x8c, .flags = 0x04},
-              {.num = 0x8d, .flags = 0x04}, {.num = 0x8e, .flags = 0x04},
-              {.num = 0x8f, .flags = 0x04}, {.num = 0x90, .flags = 0x04},
-              {.num = 0x91, .flags = 0x04}, {.num = 0x92, .flags = 0x04},
-              {.num = 0x93, .flags = 0x04}, {.num = 0x94, .flags = 0x04},
-              {.num = 0x95, .flags = 0x04}, {.num = 0x96, .flags = 0x04},
-              {.num = 0x97, .flags = 0x04}, {.num = 0x98, .flags = 0x04},
-              {.num = 0x99, .flags = 0x04}, {.num = 0x9a, .flags = 0x04},
-              {.num = 0x9b, .flags = 0x04}, {.num = 0x9c, .flags = 0x04},
-              {.num = 0x9d, .flags = 0x04}, {.num = 0x9e, .flags = 0x04},
-              {.num = 0x9f, .flags = 0x04}, {.num = 0xa0, .flags = 0x04},
-          },
+      .irqs = {
+          {.num = 0x21, .flags = 0x04}, {.num = 0x22, .flags = 0x04}, {.num = 0x23, .flags = 0x04},
+          {.num = 0x24, .flags = 0x04}, {.num = 0x25, .flags = 0x04}, {.num = 0x26, .flags = 0x04},
+          {.num = 0x27, .flags = 0x04}, {.num = 0x28, .flags = 0x04}, {.num = 0x29, .flags = 0x04},
+          {.num = 0x2a, .flags = 0x04}, {.num = 0x2b, .flags = 0x04}, {.num = 0x2c, .flags = 0x04},
+          {.num = 0x2d, .flags = 0x04}, {.num = 0x2e, .flags = 0x04}, {.num = 0x2f, .flags = 0x04},
+          {.num = 0x30, .flags = 0x04}, {.num = 0x31, .flags = 0x04}, {.num = 0x32, .flags = 0x04},
+          {.num = 0x33, .flags = 0x04}, {.num = 0x34, .flags = 0x04}, {.num = 0x35, .flags = 0x04},
+          {.num = 0x36, .flags = 0x04}, {.num = 0x37, .flags = 0x04}, {.num = 0x38, .flags = 0x04},
+          {.num = 0x39, .flags = 0x04}, {.num = 0x3a, .flags = 0x04}, {.num = 0x3b, .flags = 0x04},
+          {.num = 0x3c, .flags = 0x04}, {.num = 0x3d, .flags = 0x04}, {.num = 0x3e, .flags = 0x04},
+          {.num = 0x3f, .flags = 0x04}, {.num = 0x40, .flags = 0x04}, {.num = 0x41, .flags = 0x04},
+          {.num = 0x42, .flags = 0x04}, {.num = 0x43, .flags = 0x04}, {.num = 0x44, .flags = 0x04},
+          {.num = 0x45, .flags = 0x04}, {.num = 0x46, .flags = 0x04}, {.num = 0x47, .flags = 0x04},
+          {.num = 0x48, .flags = 0x04}, {.num = 0x49, .flags = 0x04}, {.num = 0x4a, .flags = 0x04},
+          {.num = 0x4b, .flags = 0x04}, {.num = 0x4c, .flags = 0x04}, {.num = 0x4d, .flags = 0x04},
+          {.num = 0x4e, .flags = 0x04}, {.num = 0x4f, .flags = 0x04}, {.num = 0x50, .flags = 0x04},
+          {.num = 0x51, .flags = 0x04}, {.num = 0x52, .flags = 0x04}, {.num = 0x53, .flags = 0x04},
+          {.num = 0x54, .flags = 0x04}, {.num = 0x55, .flags = 0x04}, {.num = 0x56, .flags = 0x04},
+          {.num = 0x57, .flags = 0x04}, {.num = 0x58, .flags = 0x04}, {.num = 0x59, .flags = 0x04},
+          {.num = 0x5a, .flags = 0x04}, {.num = 0x5b, .flags = 0x04}, {.num = 0x5c, .flags = 0x04},
+          {.num = 0x5d, .flags = 0x04}, {.num = 0x5e, .flags = 0x04}, {.num = 0x5f, .flags = 0x04},
+          {.num = 0x60, .flags = 0x04}, {.num = 0x61, .flags = 0x04}, {.num = 0x62, .flags = 0x04},
+          {.num = 0x63, .flags = 0x04}, {.num = 0x64, .flags = 0x04}, {.num = 0x65, .flags = 0x04},
+          {.num = 0x66, .flags = 0x04}, {.num = 0x67, .flags = 0x04}, {.num = 0x68, .flags = 0x04},
+          {.num = 0x69, .flags = 0x04}, {.num = 0x6a, .flags = 0x04}, {.num = 0x6b, .flags = 0x04},
+          {.num = 0x6c, .flags = 0x04}, {.num = 0x6d, .flags = 0x04}, {.num = 0x6e, .flags = 0x04},
+          {.num = 0x6f, .flags = 0x04}, {.num = 0x70, .flags = 0x04}, {.num = 0x71, .flags = 0x04},
+          {.num = 0x72, .flags = 0x04}, {.num = 0x73, .flags = 0x04}, {.num = 0x74, .flags = 0x04},
+          {.num = 0x75, .flags = 0x04}, {.num = 0x76, .flags = 0x04}, {.num = 0x77, .flags = 0x04},
+          {.num = 0x78, .flags = 0x04}, {.num = 0x79, .flags = 0x04}, {.num = 0x7a, .flags = 0x04},
+          {.num = 0x7b, .flags = 0x04}, {.num = 0x7c, .flags = 0x04}, {.num = 0x7d, .flags = 0x04},
+          {.num = 0x7e, .flags = 0x04}, {.num = 0x7f, .flags = 0x04}, {.num = 0x80, .flags = 0x04},
+          {.num = 0x81, .flags = 0x04}, {.num = 0x82, .flags = 0x04}, {.num = 0x83, .flags = 0x04},
+          {.num = 0x84, .flags = 0x04}, {.num = 0x85, .flags = 0x04}, {.num = 0x86, .flags = 0x04},
+          {.num = 0x87, .flags = 0x04}, {.num = 0x88, .flags = 0x04}, {.num = 0x89, .flags = 0x04},
+          {.num = 0x8a, .flags = 0x04}, {.num = 0x8b, .flags = 0x04}, {.num = 0x8c, .flags = 0x04},
+          {.num = 0x8d, .flags = 0x04}, {.num = 0x8e, .flags = 0x04}, {.num = 0x8f, .flags = 0x04},
+          {.num = 0x90, .flags = 0x04}, {.num = 0x91, .flags = 0x04}, {.num = 0x92, .flags = 0x04},
+          {.num = 0x93, .flags = 0x04}, {.num = 0x94, .flags = 0x04}, {.num = 0x95, .flags = 0x04},
+          {.num = 0x96, .flags = 0x04}, {.num = 0x97, .flags = 0x04}, {.num = 0x98, .flags = 0x04},
+          {.num = 0x99, .flags = 0x04}, {.num = 0x9a, .flags = 0x04}, {.num = 0x9b, .flags = 0x04},
+          {.num = 0x9c, .flags = 0x04}, {.num = 0x9d, .flags = 0x04}, {.num = 0x9e, .flags = 0x04},
+          {.num = 0x9f, .flags = 0x04}, {.num = 0xa0, .flags = 0x04},
+      },
       .handoff_smr_cnt = ZBI_KERNEL_DRIVER_SMMU_MAX_HANDOFF_SMRS,
       .handoff_smrs{
           0x00000420,
@@ -250,6 +235,7 @@ TEST_F(ArmDevicetreeSmmuItemTest, Overflow) {
           0x0000042e,
           0x0000042f,
       },
+      .params = kMmu500Params,
   };
 
   DoBasicTest("smmu_overflow.dtb", {&kExpected});
@@ -266,18 +252,18 @@ TEST_F(ArmDevicetreeSmmuItemTest, BadIrqIndex) {
       .num_smr_override = 0,
       .irq_cnt = 7,
       .global_irq_cnt = 1,
-      .irqs =
-          {
-              {.num = 0x21, .flags = 0x04},
-              {.num = 0x22, .flags = 0x04},
-              {.num = 0x00, .flags = 0x00},
-              {.num = 0x00, .flags = 0x00},
-              {.num = 0x00, .flags = 0x00},
-              {.num = 0x24, .flags = 0x04},
-              {.num = 0x25, .flags = 0x04},
-          },
+      .irqs = {
+          {.num = 0x21, .flags = 0x04},
+          {.num = 0x22, .flags = 0x04},
+          {.num = 0x00, .flags = 0x00},
+          {.num = 0x00, .flags = 0x00},
+          {.num = 0x00, .flags = 0x00},
+          {.num = 0x24, .flags = 0x04},
+          {.num = 0x25, .flags = 0x04},
+      },
       .handoff_smr_cnt = 0,
       .handoff_smrs{},
+      .params = kMmu500Params,
   };
 
   DoBasicTest("smmu_bad_irq.dtb", {&kExpected});
@@ -292,13 +278,13 @@ TEST_F(ArmDevicetreeSmmuItemTest, BadReg) {
       .num_smr_override = 0,
       .irq_cnt = 2,
       .global_irq_cnt = 1,
-      .irqs =
-          {
-              {.num = 0x24, .flags = 0x04},
-              {.num = 0x25, .flags = 0x04},
-          },
+      .irqs = {
+          {.num = 0x24, .flags = 0x04},
+          {.num = 0x25, .flags = 0x04},
+      },
       .handoff_smr_cnt = 0,
       .handoff_smrs{},
+      .params = kMmu500Params,
   };
 
   DoBasicTest("smmu_bad_reg.dtb", {&kExpected});
@@ -313,13 +299,13 @@ TEST_F(ArmDevicetreeSmmuItemTest, BadHandoffSmrs) {
       .num_smr_override = 0,
       .irq_cnt = 2,
       .global_irq_cnt = 1,
-      .irqs =
-          {
-              {.num = 0x21, .flags = 0x04},
-              {.num = 0x22, .flags = 0x04},
-          },
+      .irqs = {
+          {.num = 0x21, .flags = 0x04},
+          {.num = 0x22, .flags = 0x04},
+      },
       .handoff_smr_cnt = 0,
       .handoff_smrs{},
+      .params = kMmu500Params,
   };
 
   DoBasicTest("smmu_bad_handoff.dtb", {&kExpected});
@@ -333,16 +319,16 @@ TEST_F(ArmDevicetreeSmmuItemTest, Multi) {
       .num_smr_override = 8,
       .irq_cnt = 5,
       .global_irq_cnt = 1,
-      .irqs =
-          {
-              {.num = 0x71, .flags = 0x04},
-              {.num = 0x77, .flags = 0x04},
-              {.num = 0x78, .flags = 0x04},
-              {.num = 0x79, .flags = 0x04},
-              {.num = 0x7a, .flags = 0x04},
-          },
+      .irqs = {
+          {.num = 0x71, .flags = 0x04},
+          {.num = 0x77, .flags = 0x04},
+          {.num = 0x78, .flags = 0x04},
+          {.num = 0x79, .flags = 0x04},
+          {.num = 0x7a, .flags = 0x04},
+      },
       .handoff_smr_cnt = 1,
       .handoff_smrs{0x00020420},
+      .params = kMmu500Params,
   };
 
   constexpr zbi_dcfg_arm_smmu_v2_driver_t kSecond{
@@ -351,20 +337,20 @@ TEST_F(ArmDevicetreeSmmuItemTest, Multi) {
       .num_smr_override = 0x17,
       .irq_cnt = 9,
       .global_irq_cnt = 2,
-      .irqs =
-          {
-              {.num = 0xA1, .flags = 0x04},
-              {.num = 0xA2, .flags = 0x04},
-              {.num = 0xB0, .flags = 0x04},
-              {.num = 0xB1, .flags = 0x04},
-              {.num = 0xB2, .flags = 0x04},
-              {.num = 0xB3, .flags = 0x04},
-              {.num = 0xB4, .flags = 0x04},
-              {.num = 0xB5, .flags = 0x04},
-              {.num = 0xB6, .flags = 0x04},
-          },
+      .irqs = {
+          {.num = 0xA1, .flags = 0x04},
+          {.num = 0xA2, .flags = 0x04},
+          {.num = 0xB0, .flags = 0x04},
+          {.num = 0xB1, .flags = 0x04},
+          {.num = 0xB2, .flags = 0x04},
+          {.num = 0xB3, .flags = 0x04},
+          {.num = 0xB4, .flags = 0x04},
+          {.num = 0xB5, .flags = 0x04},
+          {.num = 0xB6, .flags = 0x04},
+      },
       .handoff_smr_cnt = 0,
       .handoff_smrs{},
+      .params = kMmu500Params,
   };
 
   DoBasicTest("smmu_multi.dtb", {&kFirst, &kSecond});
@@ -384,15 +370,15 @@ TEST_F(ArmDevicetreeSmmuItemTest, DisabledAndFourCellIrqs) {
       // Through a GICv2 with four interrupt cells, which comes after the node in the tree. SPI
       // numbers are offset by the 32 interrupts which precede the SPI range, the trigger is as
       // the devicetree has it, and the PPI is no interrupt of an SMMU.
-      .irqs =
-          {
-              {.num = 0x30, .flags = ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH},
-              {.num = 0x31, .flags = ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW},
-              {.num = 0x00, .flags = 0x00},
-              {.num = 0x32, .flags = ZBI_ARM_SMMU_IRQ_FLAGS_FALLING_EDGE},
-          },
+      .irqs = {
+          {.num = 0x30, .flags = ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH},
+          {.num = 0x31, .flags = ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_LOW},
+          {.num = 0x00, .flags = 0x00},
+          {.num = 0x32, .flags = ZBI_ARM_SMMU_IRQ_FLAGS_FALLING_EDGE},
+      },
       .handoff_smr_cnt = 0,
       .handoff_smrs{},
+      .params = kMmu500Params,
   };
 
   // The two SMMUv1s, at 0x6000000 and 0x7000000, are not here either: which version of the
@@ -462,6 +448,16 @@ TEST_F(ArmDevicetreeSmmuItemTest, SmmuV1NotDescribed) {
   }
   EXPECT_EQ(smmu_6000000_warnings, 1u);
   EXPECT_EQ(smmu_7000000_warnings, 1u);
+}
+
+// A generic non-MMU-500 SMMUv2 node (`"arm,smmu-v2"`) leaves `params` at zero.
+TEST_F(ArmDevicetreeSmmuItemTest, NonMmu500HasZeroParams) {
+  constexpr zbi_dcfg_arm_smmu_v2_driver_t kExpected{
+      .mmio_phys = 0x4e54000,
+      .params = {},
+  };
+
+  DoBasicTest("smmu_generic.dtb", {&kExpected});
 }
 
 // Each emitted SMMUv2 instance reports its devicetree `reg` frame once to the

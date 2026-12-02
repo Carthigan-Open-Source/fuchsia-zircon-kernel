@@ -192,6 +192,13 @@ devicetree::ScanState ArmDevicetreeSmmuItem::OnNode(const devicetree::NodePath& 
   item.num_context_banks_override = GetUint32(decoder, "qcom,num-context-banks-override");
   item.num_smr_override = GetUint32(decoder, "qcom,num-smr-override");
 
+  // Record MMU-500 identity from `compatible`: no SMMUv2 ID register distinguishes MMU-500 from
+  // other SMMUv2 implementations whose IMPLEMENTATION DEFINED `SMMU_sACR` and `SMMU_CBn_ACTLR`
+  // bits mean something else.
+  if (std::find_first_of(compatible->begin(), compatible->end(), kMmu500CompatibleDevices.begin(),
+                         kMmu500CompatibleDevices.end()) != compatible->end()) {
+    item.params.flags |= ZBI_ARM_SMMU_V2_FLAGS_MMU_500;
+  }
   // Now figure out which interrupts we have been assigned. They are numbered by the node's
   // interrupt controller, which may be a node we only come to later: `SetIrqs` fills them in
   // when it is known.
