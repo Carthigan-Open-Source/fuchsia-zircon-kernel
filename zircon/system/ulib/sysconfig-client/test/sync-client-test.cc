@@ -22,7 +22,6 @@
 #include <lib/zx/channel.h>
 #include <zircon/hw/gpt.h>
 
-#include <bind/fuchsia/platform/cpp/bind.h>
 #include <fbl/algorithm.h>
 #include <ramdevice-client/ramnand.h>
 #include <zxtest/zxtest.h>
@@ -153,17 +152,15 @@ void SkipBlockDevice::Create(fuchsia_hardware_nand::wire::RamNandInfo nand_info,
           fuchsia_component_test::Service{{.name = "fuchsia.hardware.nand.RamNandCtlService"}}),
   };
   auto realm_builder = component_testing::RealmBuilder::Create();
-  driver_test_realm::Setup(
-      realm_builder, loop->dispatcher(),
-      driver_test_realm::OptionsBuilder().driver_exposes(exposes).Build(),
-      fuchsia_driver_test::RealmArgs{
-          {.root_driver = "fuchsia-boot:///platform-bus#meta/platform-bus.cm",
-           .software_devices = std::vector{
-               fuchsia_driver_test::SoftwareDevice{{
-                   .device_name = "ram-nand",
-                   .device_id = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_RAM_NAND,
-               }},
-           }}});
+  driver_test_realm::Setup(realm_builder, loop->dispatcher(),
+                           driver_test_realm::OptionsBuilder().driver_exposes(exposes).Build(),
+                           fuchsia_driver_test::RealmArgs{
+                               {.root_driver = "fuchsia-boot:///platform-bus#meta/platform-bus.cm",
+                                .software_devices = std::vector{
+                                    fuchsia_driver_test::SoftwareDevice{{
+                                        .device_name = "ram-nand",
+                                    }},
+                                }}});
   auto realm =
       std::make_unique<component_testing::RealmRoot>(realm_builder.Build(loop->dispatcher()));
   zx::result driver_test_realm = realm->component().Connect<fuchsia_driver_test::Realm>();
