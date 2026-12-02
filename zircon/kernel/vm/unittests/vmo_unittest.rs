@@ -3445,6 +3445,96 @@ mod vmo_rs {
         expect_false!(unsafe { pg0.is_loan_cancelled() });
     }
 
+    /// Tests that `PageRequest::wait` clears `src` so reuse across VMOs drops providers unlocked.
+    #[test]
+    fn vmo_contiguous_page_request_reuse_after_wait_test() {
+        // Verify that `PageRequest::wait` drops its `RefPtr<PageSource>` while no locks are held,
+        // so reusing the same `MultiPageRequest` on a second VMO after the first contiguous VMO is
+        // destroyed cannot drop the first `PhysicalPageProvider` (and run `unloan_range`) under the
+        // second VMO's locks in `PageSource::populate_request`.
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let _loaning_guard = ScopedLoaningEnabled::new(true);
+
+        let alloc_size = 4 * PAGE_SIZE;
+        stack_pin_init!(let page_request = MultiPageRequest::new());
+        let _borrower = {
+            let vmo1 = unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, alloc_size, 0));
+            let base_pa = unwrap_ok!(vmo1.lookup_contiguous(0, alloc_size));
+            let pg1 = unwrap_some!(paddr_to_vm_page(PAddr(base_pa.0 + PAGE_SIZE_USIZE)));
+            // Decommit two pages so page 1 stays loaned when only page 0 is faulted back in.
+            assert_ok!(vmo1.decommit_range(0, 2 * PAGE_SIZE));
+            // Borrow loaned pages until a pager-backed VMO holds `pg1`, so dropping `vmo1` below
+            // exercises `PhysicalPageProvider::drop` -> `unloan_range` -> `replace_page` /
+            // `evict_loaned_page` instead of skipping an unborrowed `FREE_LOANED` page. Under
+            // KASAN `free_loaned_list` is FIFO, so drain any pre-existing free loaned pages ahead
+            // of `pg1`.
+            let mut extra_borrowers: Vector<RefPtr<VmObjectPaged>> = Vector::new();
+            let borrower = loop {
+                let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(
+                    /*trap_dirty=*/ false, /*resizable=*/ false
+                ));
+                let cow = unwrap_some!(vmo.debug_get_cow_pages());
+                assert_ok!(cow.replace_page_with_loaned(page, 0));
+                if vmo.debug_get_page(0) == Some(pg1) {
+                    // SAFETY: `pg1` is currently owned by `vmo` (loaned from `vmo1`), and `vmo1`
+                    // has not reclaimed it yet.
+                    assert_true!(unsafe { pg1.is_loaned() });
+                    break vmo;
+                }
+                assert_true!(extra_borrowers.push_back(vmo).is_ok());
+            };
+            let mut waited = false;
+            loop {
+                // SAFETY: Test owns `vmo1` and `page_request`, meeting all underlying safety
+                // obligations.
+                let status =
+                    unsafe { vmo1.get_page(0, fault::flag::SW_FAULT, Some(page_request.as_ref())) };
+                match status {
+                    Ok(_) => break,
+                    Err(Status::SHOULD_WAIT) => {
+                        waited = true;
+                        assert_true!(page_request.as_ref().debug_has_page_source());
+                        assert_ok!(page_request.as_ref().wait(false));
+                        assert_false!(page_request.as_ref().debug_has_page_source());
+                    }
+                    Err(err) => {
+                        assert_ok!(Err::<(), _>(err));
+                    }
+                }
+            }
+            assert_true!(waited);
+            // `page_request.wait()` cleared `src`, so dropping `vmo1` destroys its `PageSource` and
+            // `PhysicalPageProvider` (unloaning `pg1` from `borrower`) here with no VM locks held.
+            // Keep `borrower` alive across the `vmo2.get_page` loop below so that if `src` were
+            // retained, `pg1` would still be borrowed when `vmo2` populates `page_request`.
+            drop(vmo1);
+            borrower
+        };
+
+        let vmo2 = unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, alloc_size, 0));
+        assert_ok!(vmo2.decommit_range(0, PAGE_SIZE));
+        let mut waited = false;
+        loop {
+            // SAFETY: Test owns `vmo2` and `page_request`, meeting all underlying safety
+            // obligations.
+            let status =
+                unsafe { vmo2.get_page(0, fault::flag::SW_FAULT, Some(page_request.as_ref())) };
+            match status {
+                Ok(_) => break,
+                Err(Status::SHOULD_WAIT) => {
+                    waited = true;
+                    assert_true!(page_request.as_ref().debug_has_page_source());
+                    assert_ok!(page_request.as_ref().wait(false));
+                    assert_false!(page_request.as_ref().debug_has_page_source());
+                }
+                Err(err) => {
+                    assert_ok!(Err::<(), _>(err));
+                }
+            }
+        }
+        assert_true!(waited);
+    }
+
     /// Tests eviction hints on a VMO.
     #[test]
     fn vmo_eviction_hints_test() {

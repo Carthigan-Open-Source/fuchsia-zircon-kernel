@@ -398,9 +398,14 @@ impl PhysicalPageProvider {
                             // this closure and holds no other lock, and both callers
                             // (`wait_on_event` via `PageRequest::wait`, which asserts no locks
                             // held, and `PhysicalPageProvider::drop` when the last
-                            // `RefPtr<PageSource>` drops) run in a blockable context with no
-                            // `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock,
-                            // or active `ChainLockTransaction` held.
+                            // `RefPtr<PageSource>` drops unlocked; per `PageRequest::wait`'s
+                            // `# Safety-usable invariant`, `wait` drops `src` after
+                            // `assert_no_locks_held`, and `PageSource::populate_request` asserts
+                            // against cross-`PageSource` reuse while `src` is populated so it
+                            // never drops a foreign `RefPtr<PageSource>` under VM locks) run in a
+                            // blockable context with no `VmCowPages` lock, `paged_vmo_lock`,
+                            // spinlock, current-thread lock, or active `ChainLockTransaction`
+                            // held.
                             let reclaimed = unsafe {
                                 cow_container.evict_loaned_page(page_ptr, backlink_offset)
                             };

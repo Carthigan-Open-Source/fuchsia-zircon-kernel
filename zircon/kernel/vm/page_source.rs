@@ -300,9 +300,14 @@ pub struct PageRequest {
     #[pin]
     event: AutounsignalEvent,
 
-    /// The page source this request is currently associated with. This may only be modified by
-    /// `init` and must otherwise be constant, allowing the PageRequest to safely inspect this value
-    /// without races.
+    /// The page source this request is currently associated with. Only the thread that owns this
+    /// `!Sync` `PageRequest` reads or modifies `src` (`init`, `wait`, `cancel_request`, and
+    /// `populate_request`), providing implicit serialization.
+    // Safety invariant: `src` is `Some(owner)` whenever this request is active
+    // (`is_initialized()`), linked in any `PageSource` / `PageProvider` list or tree, or may still
+    // be touched by an in-flight `complete_request_locked`, `early_wake_request_locked`, or
+    // `Event::signal_worker`. It only transitions to `None` after the request is inactive and
+    // synchronized with its previous `PageSource`.
     src: UnsafeCell<Option<RefPtr<PageSource>>>,
 
     /// PageRequests are active if offset is not `u64::MAX`. In an inactive request, the
@@ -511,8 +516,8 @@ impl PageRequest {
         }
         debug_assert!((ty as usize) < PageRequestType::COUNT);
         this.type_.store(ty as u32, Ordering::Relaxed);
-        // SAFETY: `PageRequest` is `!Sync`, and `src` is only accessed by the thread that owns the
-        // request while holding `page_source_mtx`, so there are no concurrent accesses.
+        // SAFETY: `PageRequest` is `!Sync`, so only the owning thread accesses `src`, and no
+        // borrow of `src` is live across this assignment.
         unsafe { *this.src.get() = Some(src) };
         this.complete_status.set(token, ZX_OK);
 
@@ -523,6 +528,13 @@ impl PageRequest {
     /// Returns whether the request is currently active.
     fn is_initialized(&self) -> bool {
         self.cur_offset() != u64::MAX
+    }
+
+    /// Returns whether this request currently holds a `RefPtr<PageSource>`.
+    #[cfg(ktest)]
+    fn debug_has_src(&self) -> bool {
+        // SAFETY: `PageRequest` is `!Sync`, so only the owning thread accesses `src`.
+        unsafe { (*self.src.get()).is_some() }
     }
 
     /// Returns the end of the request.
@@ -563,42 +575,68 @@ impl PageRequest {
     /// explicitly failed this page request. Returns `Err(Status::INTERRUPTED_KILLED)` if the
     /// thread was killed. Returns `Err(Status::INTERRUPTED_RETRY)` if `suspendable` is true and
     /// the thread was suspended; the thread cannot be suspended in the wait if `suspendable` is
-    /// false. If this page requested is allowed to early wake then this can return success with
-    /// the request still active and queued with a PageSource. In this case it is invalid to
-    /// attempt to use this request with any other PageSource or for any other range without first
-    /// doing `cancel_request`.
+    /// false. If this page request is allowed to early wake then this can return success with
+    /// the request still active and queued with a `PageSource`. In this case it is invalid to
+    /// reuse this request for another range on the same `PageSource` without first calling
+    /// `cancel_request`, and because `cancel_request` retains `src`, the request still cannot be
+    /// reused with a different `PageSource`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On return, `src` is `None` (with its `RefPtr<PageSource>` already dropped after
+    /// `lockdep::assert_no_locks_held()`) whenever either `!self.is_early_wake()` or `wait`
+    /// returned a non-internal failure status (after calling `cancel_request`).
     pub fn wait(self: Pin<&Self>, suspendable: bool) -> Result<(), Status> {
         lockdep::assert_no_locks_held();
         let this = self.get_ref();
-        // SAFETY: `PageRequest` is `!Sync`, and `src` is only modified by the thread that owns the
-        // request.
-        let src = unsafe { &*this.src.get() };
-        let src = src.as_ref().expect("waiting on a PageRequest that was never initialized");
-        let mut pager_name = MaybeUninit::<[u8; ZX_MAX_NAME_LEN]>::uninit();
-        let pager_name = &mut pager_name;
-        oom_ktrace_duration!(
-            1,
-            "page_request_wait",
-            "vmo_id" => this.vmo_id.load(Ordering::Relaxed),
-            "offset" => this.cur_offset(),
-            "length" => this.cur_len(),
-            "type" => if this.cur_type() == PageRequestType::Read {
-                "Read"
+        let (status, clear_src) = {
+            // SAFETY: `PageRequest` is `!Sync`, and `src` is only modified by the thread that owns
+            // the request.
+            let src = unsafe { &*this.src.get() };
+            let src = src.as_ref().expect("waiting on a PageRequest that was never initialized");
+            let mut pager_name = MaybeUninit::<[u8; ZX_MAX_NAME_LEN]>::uninit();
+            let pager_name = &mut pager_name;
+            oom_ktrace_duration!(
+                1,
+                "page_request_wait",
+                "vmo_id" => this.vmo_id.load(Ordering::Relaxed),
+                "offset" => this.cur_offset(),
+                "length" => this.cur_len(),
+                "type" => if this.cur_type() == PageRequestType::Read {
+                    "Read"
+                } else {
+                    "Dirty"
+                },
+                "pager_name" => {
+                    let pager_name = MaybeUninit::write(pager_name, [0u8; ZX_MAX_NAME_LEN]);
+                    src.get_provider_debug_name(pager_name);
+                    name_prefix(pager_name)
+                }
+            );
+            let status = src.wait_on_request(this, suspendable);
+            vm_ktrace_flow_end!(1, "page_request_signal", this as *const Self as usize);
+            let clear_src = if let Err(error) = status
+                && !PageSource::is_valid_internal_failure_code(error)
+            {
+                src.cancel_request(this);
+                true
             } else {
-                "Dirty"
-            },
-            "pager_name" => {
-                let pager_name = MaybeUninit::write(pager_name, [0u8; ZX_MAX_NAME_LEN]);
-                src.get_provider_debug_name(pager_name);
-                name_prefix(pager_name)
-            }
-        );
-        let status = src.wait_on_request(this, suspendable);
-        vm_ktrace_flow_end!(1, "page_request_signal", this as *const Self as usize);
-        if let Err(error) = status
-            && !PageSource::is_valid_internal_failure_code(error)
-        {
-            src.cancel_request(this);
+                debug_assert!(this.is_early_wake() || !this.is_initialized());
+                !this.is_early_wake()
+            };
+            (status, clear_src)
+        };
+        if clear_src {
+            // Release the `RefPtr<PageSource>` while `lockdep::assert_no_locks_held()` holds, so
+            // reusing a non-`early_wake` `PageRequest` on another `PageSource` later cannot drop
+            // the last `RefPtr<PageSource>` (and run `PhysicalPageProvider::drop`) under VM locks
+            // in `PageSource::populate_request`.
+            // SAFETY: `PageRequest` is `!Sync`, no borrow of `src` is live after the block above,
+            // and the request is no longer active on `src`: either `src.cancel_request(this)`
+            // synchronized via `page_source_mtx`, or `!this.is_early_wake()` and
+            // `complete_request_locked` / `Event::signal_worker` already finished (including
+            // prior to `on_detach` on the detached path) before `wait_on_request` returned.
+            let _ = unsafe { (*this.src.get()).take() };
         }
         status
     }
@@ -607,13 +645,17 @@ impl PageRequest {
     /// `PageSource::cancel_request`. As this can be called from non `PageSource` paths, and hence
     /// without the `PageSource` lock held, the `PageSource` must always be invoked to synchronize
     /// with this request being completed by another thread.
+    ///
+    /// Retains `src` (since callers may call `cancel_request` while holding VM locks where
+    /// dropping a `RefPtr<PageSource>` is unsafe), so after cancelling an `early_wake` request it
+    /// may only be reused for another range on the same `PageSource`, not a different `PageSource`.
     /// This method is not thread safe and cannot be called in parallel with `init`.
     pub fn cancel_request(self: Pin<&Self>) {
         let this = self.get_ref();
-        // Nothing to cancel if the request isn't initialized yet.
-        // We may inspect src here as src is only set by `init`, and `init` and `cancel_request`
-        // must only be called by the owner of the PageRequest (`!Sync`), providing implicit
-        // serialization.
+        // Nothing to cancel if the request isn't initialized yet or its completion was already
+        // synchronized and cleared in `wait`.
+        // We may inspect `src` here as `src` is only modified by the owner of the `PageRequest`
+        // (`!Sync`), providing implicit serialization.
         // SAFETY: See above; only the owning thread accesses `src`.
         let Some(src) = (unsafe { &*this.src.get() }) else {
             return;
@@ -1509,12 +1551,14 @@ impl PageSource {
         _len: u64,
         ty: PageRequestType,
     ) -> ContinuationType {
-        // Check for obvious mismatches in initialization.
-        if !request.is_initialized() {
+        // Check for obvious mismatches in initialization. Only an `early_wake` request may be
+        // reused while still active; rejecting non-`early_wake` requests here enforces that in
+        // release builds as well without adding a separate panic path.
+        if !request.is_initialized() || !request.is_early_wake() {
             return ContinuationType::NotContinuation;
         }
-        // SAFETY: `src` is only modified by `init` on the thread that owns the request, and this is
-        // only called from `populate_request` on that thread.
+        // SAFETY: `src` is only modified on the thread that owns the request, and this is only
+        // called from `populate_request` on that thread.
         let src = unsafe { &*request.src.get() };
         if !src.as_ref().is_some_and(|src| core::ptr::eq(RefPtr::as_ptr(src), self)) {
             return ContinuationType::NotContinuation;
@@ -1558,27 +1602,15 @@ impl PageSource {
 
         debug::ltracef_level!(2, "{:p} offset {:x} prefetch_len {:x}", self, offset, len);
 
-        // SAFETY: `PageRequest` is `!Sync`, so only the owning thread accesses `src`. If the
-        // request was previously used with a different `PageSource`, synchronize with that
-        // source's `page_source_mtx` before acquiring our own lock so we never hold two
-        // `PageSourceMtxClass` locks at once or race with a finishing `complete_request_locked` on
-        // the previous source.
-        if let Some(prev) = (unsafe { &*request.src.get() }).as_ref()
-            && !core::ptr::eq(RefPtr::as_ptr(prev), self)
-        {
-            core::hint::cold_path();
-            {
-                ksync::lock!(let _prev_guard = prev.lock_page_source_mtx());
-                assert!(
-                    !request.is_initialized(),
-                    "Request at offset {:x} len {:x} is not any kind of continuation",
-                    offset,
-                    len
-                );
-            }
-            // SAFETY: `PageRequest: !Sync` so only the owning thread accesses `src`, and
-            // acquiring `prev`'s lock above synchronized with any finishing completion on `prev`.
-            let _ = unsafe { (*request.src.get()).take() };
+        // SAFETY: `PageRequest` is `!Sync`, so only the owning thread accesses `src`.
+        // Forbid reusing a `PageRequest` whose `src` still points to a different `PageSource`, so
+        // `populate_request` can never drop a foreign `RefPtr<PageSource>` under VM locks or race
+        // with completion on another `PageSource`.
+        if let Some(prev) = (unsafe { &*request.src.get() }).as_ref() {
+            assert!(
+                core::ptr::eq(RefPtr::as_ptr(prev), self),
+                "PageRequest reused on a different PageSource without clearing previous source"
+            );
         }
 
         ksync::lock!(let guard = self.lock_page_source_mtx());
@@ -1817,9 +1849,11 @@ impl PageSource {
                         (status, event_ptr)
                     };
                     // SAFETY: `waiter_event` points to the `Event` of `waiter_ptr`, which stays
-                    // live at least until `signal_worker` releases the wait queue lock (any
-                    // cancellation or drop of the request acquires `page_source_mtx`, which we
-                    // hold), and no `ChainLockTransaction` is active.
+                    // live at least until `signal_worker` releases the wait queue lock (`wait` only
+                    // clears `src` after `signal_worker` releases the wait queue lock or after
+                    // synchronizing via `page_source_mtx`, so any earlier cancellation or drop
+                    // acquires `page_source_mtx`, which we hold), and no `ChainLockTransaction` is
+                    // active.
                     unsafe { Event::signal_worker(waiter_event, waiter_status, None) };
                 }
             }
@@ -1835,8 +1869,10 @@ impl PageSource {
             (status, event_ptr)
         };
         // SAFETY: `event_ptr` points to the `Event` of `request`, which stays live at least until
-        // `signal_worker` releases the wait queue lock (any cancellation or drop of the request
-        // acquires `page_source_mtx`, which we hold), and no `ChainLockTransaction` is active.
+        // `signal_worker` releases the wait queue lock (`wait` only clears `src` after
+        // `signal_worker` releases the wait queue lock or after synchronizing via
+        // `page_source_mtx`, so any earlier cancellation or drop acquires `page_source_mtx`, which
+        // we hold), and no `ChainLockTransaction` is active.
         unsafe { Event::signal_worker(event_ptr, status, None) };
     }
 
@@ -2197,6 +2233,12 @@ impl MultiPageRequest {
     /// object in memory.
     pub fn as_raw(self: Pin<&Self>) -> *mut bindings::MultiPageRequest {
         (self.get_ref() as *const Self).cast_mut().cast()
+    }
+
+    /// Returns whether the inner `PageRequest` currently holds a `RefPtr<PageSource>`.
+    #[cfg(ktest)]
+    pub(crate) fn debug_has_page_source(self: Pin<&Self>) -> bool {
+        self.lazy_request().as_initialized().is_some_and(|req| req.debug_has_src())
     }
 
     fn no_request_active(&self) -> bool {
