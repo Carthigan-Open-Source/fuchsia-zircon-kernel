@@ -49,8 +49,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::{cmp, debug_assert_matches};
 use debug::{dprintf, ltracef};
 use fbl::{
-    Canary, DoublyLinkedListContainable, HasRefCount, HasRefCountUpgradeable, Recyclable,
-    RefCounted, RefPtr,
+    BoundedVec, Canary, DoublyLinkedListContainable, HasRefCount, HasRefCountUpgradeable,
+    Recyclable, RefCounted, RefPtr,
 };
 use kalloc::AllocError;
 use kprint::kprintln;
@@ -2995,35 +2995,27 @@ const BATCH_PQ_REMOVE_MAX_PAGES: usize = 32;
 /// get placed into a provided list. Note that pages are not moved into the list until *after*
 /// `flush` has been called, and `flush` must be called prior to object destruction.
 ///
-/// This struct has a large internal array; `pages` is left uninitialized and only `pages[..count]`
-/// is ever written.
+/// This struct has a large internal array; `pages` is left uninitialized and only the slots in use
+/// are ever written.
 struct BatchPQRemove<'a> {
-    count: usize,
     freed_count: usize,
     is_loaned: bool,
-    // Safety invariant: `pages[..count]` are initialized and `count < BATCH_PQ_REMOVE_MAX_PAGES`
-    // between calls (`push` flushes as soon as `count` reaches the limit). Every initialized page
-    // is a valid `OBJECT`-state page in the page queues that was removed from the page list of a
-    // `VmCowPages` in the same hierarchy as the one `freed_list` is later freed against (see
-    // `ScopedPageFreedList::list`), with no remaining owners, and the lock of that `VmCowPages`
-    // stays held until `flush` removes the page from the page queues. Holding that lock prevents
-    // the owning `VmCowPages` from being merged or destroyed and prevents concurrent page-queue
-    // consumers from reclaiming or racing on the page while its back pointer is still visible in
-    // the page queues. When `count > 0` every initialized page has `is_loaned() == self.is_loaned`.
-    pages: [MaybeUninit<VmPagePtr>; BATCH_PQ_REMOVE_MAX_PAGES],
+    /// # Safety
+    ///
+    /// `pages` is not full. Every page in `pages` is a valid `OBJECT`-state page in the page queues
+    /// that was removed from the page list of a `VmCowPages` in the same hierarchy as the one
+    /// `freed_list` is later freed against (see `ScopedPageFreedList::list`), with no remaining
+    /// owners, and the lock of that `VmCowPages` is held. Every page in `pages` has
+    /// `is_loaned() == self.is_loaned`.
+    pages: BoundedVec<VmPagePtr, BATCH_PQ_REMOVE_MAX_PAGES>,
     freed_list: Pin<&'a mut ScopedPageFreedList>,
 }
 
 impl<'a> BatchPQRemove<'a> {
     #[inline]
     fn new(freed_list: Pin<&'a mut ScopedPageFreedList>) -> Self {
-        Self {
-            count: 0,
-            freed_count: 0,
-            is_loaned: false,
-            pages: [const { MaybeUninit::uninit() }; BATCH_PQ_REMOVE_MAX_PAGES],
-            freed_list,
-        }
+        // `pages` is empty.
+        Self { freed_count: 0, is_loaned: false, pages: BoundedVec::new(), freed_list }
     }
 
     /// Adds a page to the batch set. Automatically calls `flush` if the limit is reached.
@@ -3043,22 +3035,24 @@ impl<'a> BatchPQRemove<'a> {
             (page_ref.get_pin_count(), page_ref.is_loaned())
         };
         assert!(pin_count == 0);
-        debug_assert!(self.count < BATCH_PQ_REMOVE_MAX_PAGES);
-        if self.count != 0 && page_is_loaned != self.is_loaned {
+        debug_assert!(!self.pages.is_full());
+        if !self.pages.is_empty() && page_is_loaned != self.is_loaned {
             core::hint::cold_path();
             self.flush();
         }
-        if self.count == 0 {
+        if self.pages.is_empty() {
             self.is_loaned = page_is_loaned;
         }
 
-        // SAFETY: Per the struct safety invariant `self.count < BATCH_PQ_REMOVE_MAX_PAGES` holds
-        // between calls (the flush below resets `count` to 0 as soon as it reaches the limit), so
-        // `self.count` is in bounds. `get_unchecked_mut` is used because LLVM cannot prove the
-        // bound across the out-of-line `self.flush()` calls.
-        unsafe { self.pages.get_unchecked_mut(self.count).write(page) };
-        self.count += 1;
-        if self.count == BATCH_PQ_REMOVE_MAX_PAGES {
+        // SAFETY: `pages` is not full on entry, and the `flush` above only empties it, so
+        // `pages.len() < BATCH_PQ_REMOVE_MAX_PAGES` by the safety-usable invariants of
+        // `BoundedVec::is_full` and `BoundedVec::clear`.
+        // The caller guarantees `page` is a valid `OBJECT`-state page in the page queues, removed
+        // from the page list of a `VmCowPages` in `freed_list`'s hierarchy with no remaining
+        // owners, whose lock stays held until `flush`. `self.is_loaned` is `page_is_loaned` after
+        // the code above. The `flush` below empties `pages` if it is full.
+        unsafe { self.pages.push_unchecked(page) };
+        if self.pages.is_full() {
             core::hint::cold_path();
             self.flush();
         }
@@ -3098,16 +3092,14 @@ impl<'a> BatchPQRemove<'a> {
     /// Performs `remove` on any pending pages. This allows you to know that all pages are in the
     /// original list so that you can do operations on the list.
     fn flush(&mut self) {
-        if self.count > 0 {
-            debug_assert!(self.count <= BATCH_PQ_REMOVE_MAX_PAGES);
-            // SAFETY: Per the struct safety invariant, `self.pages[..self.count]` has been
-            // initialized by `push` and `self.count <= BATCH_PQ_REMOVE_MAX_PAGES`.
-            let pages = unsafe { self.pages.get_unchecked(..self.count).assume_init_ref() };
+        if !self.pages.is_empty() {
+            let pages: &[VmPagePtr] = &self.pages;
             if self.is_loaned {
                 core::hint::cold_path();
-                // SAFETY: Per the struct safety invariant, all `pages` are valid loaned
-                // `OBJECT`-state pages in the page queues, removed from the page list of a
-                // `VmCowPages` in `freed_list`'s hierarchy with no remaining owners.
+                // SAFETY: `pages` holds the elements of `self.pages` by the safety-usable invariant
+                // of `BoundedVec::deref`. All `pages` are valid loaned `OBJECT`-state pages in the
+                // page queues, removed from the page list of a `VmCowPages` in `freed_list`'s
+                // hierarchy with no remaining owners.
                 unsafe {
                     pmm::node().begin_free_loaned_array(
                         pages,
@@ -3118,17 +3110,19 @@ impl<'a> BatchPQRemove<'a> {
                     );
                 }
             } else {
-                // SAFETY: Per the struct safety invariant, all `pages` are non-loaned
-                // `OBJECT`-state pages in the page queues, removed from the page list of a
-                // `VmCowPages` in `freed_list`'s hierarchy with no remaining owners, which is what
-                // `ScopedPageFreedList::list` requires of the pages added to it.
+                // SAFETY: `pages` holds the elements of `self.pages` by the safety-usable invariant
+                // of `BoundedVec::deref`. All `pages` are non-loaned `OBJECT`-state pages in the
+                // page queues, removed from the page list of a `VmCowPages` in `freed_list`'s
+                // hierarchy with no remaining owners, which is what `ScopedPageFreedList::list`
+                // requires of the pages added to it.
                 unsafe {
                     pmm_page_queues()
                         .remove_array_into_list(pages, self.freed_list.as_mut().list());
                 }
-                self.freed_count = self.freed_count.wrapping_add(self.count);
+                self.freed_count = self.freed_count.wrapping_add(pages.len());
             }
-            self.count = 0;
+            // `pages` is empty.
+            self.pages.clear();
         }
     }
 
@@ -3150,7 +3144,7 @@ impl<'a> BatchPQRemove<'a> {
 impl Drop for BatchPQRemove<'_> {
     #[inline]
     fn drop(&mut self) {
-        debug_assert_eq!(self.count, 0);
+        debug_assert!(self.pages.is_empty());
     }
 }
 

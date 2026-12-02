@@ -29,8 +29,9 @@ const LOCAL_TRACE: u32 = 0;
 const PIN_ADDR_BATCH_SIZE: usize = 32;
 
 mod buffered {
-    use core::mem::MaybeUninit;
+    use core::hint;
 
+    use fbl::BoundedVec;
     use zerocopy::{Immutable, IntoBytes};
     use zx_status::Status;
 
@@ -45,9 +46,8 @@ mod buffered {
     /// buffer are discarded without writing them to user space, while any full `N`-element batches
     /// already flushed during earlier [`Self::write`] calls remain written in user space.
     pub struct BufferedUserOutPtr<T, const N: usize> {
+        buffer: BoundedVec<T, N>,
         out_ptr: UserOutPtr<T>,
-        buffer: [MaybeUninit<T>; N],
-        index: usize,
     }
 
     impl<T: IntoBytes + Immutable + Copy, const N: usize> BufferedUserOutPtr<T, N> {
@@ -61,10 +61,9 @@ mod buffered {
             // Expectation is this is going to be stack allocated, so ensure it's non-empty and not
             // too big.
             const {
-                assert!(N > 0 && core::mem::size_of::<[MaybeUninit<T>; N]>() < page::SIZE);
+                assert!(N > 0 && core::mem::size_of::<BoundedVec<T, N>>() < page::SIZE);
             };
-            let mut buffered =
-                Self { out_ptr, buffer: [const { MaybeUninit::uninit() }; N], index: 0 };
+            let mut buffered = Self { buffer: BoundedVec::new(), out_ptr };
             let result = f(&mut buffered)?;
             buffered.flush()?;
             Ok(result)
@@ -74,9 +73,9 @@ mod buffered {
         /// full.
         #[inline]
         pub fn write(&mut self, val: T) -> Result<(), Status> {
-            self.buffer[self.index].write(val);
-            self.index += 1;
-            if self.index == N {
+            self.buffer.push(val);
+            if self.buffer.is_full() {
+                hint::cold_path();
                 self.flush()?;
             }
             Ok(())
@@ -85,16 +84,13 @@ mod buffered {
         /// Flushes any currently buffered elements to user space and advances `out_ptr`.
         #[inline]
         fn flush(&mut self) -> Result<(), Status> {
-            if self.index == 0 {
+            let count = self.buffer.len();
+            if count == 0 {
                 return Ok(());
             }
-            let count = self.index;
-            self.index = 0;
-            let init = &self.buffer[..count];
-            // SAFETY: `self.index` only advances after `write` initializes
-            // `self.buffer[self.index]`, so all `count` elements in `init` are initialized.
-            let slice = unsafe { init.assume_init_ref() };
-            self.out_ptr.copy_slice_to_user(slice)?;
+            let result = self.out_ptr.copy_slice_to_user(&self.buffer);
+            self.buffer.clear();
+            result?;
             self.out_ptr = self.out_ptr.element_offset(count);
             Ok(())
         }
@@ -380,8 +376,8 @@ mod tests {
 
     /// Writes `total` test addresses using an `N`-entry buffer, optionally failing at `fail_at`.
     ///
-    /// Marked `#[inline(never)]` to keep each call's `[MaybeUninit<dev_vaddr_t>; N]` buffer in its
-    /// own stack frame rather than accumulating multiple batch buffers in a caller `#[test]` frame.
+    /// Marked `#[inline(never)]` to keep each call's `BoundedVec<dev_vaddr_t, N>` buffer in its own
+    /// stack frame rather than accumulating multiple batch buffers in a caller `#[test]` frame.
     #[inline(never)]
     fn write_addrs_failing_at<const N: usize>(
         out: UserOutPtr<dev_vaddr_t>,
@@ -418,7 +414,7 @@ mod tests {
         let mem = unwrap_some!(UserMemory::create(page::SIZE));
         unwrap_ok!(mem.commit_and_map(0..page::SIZE));
 
-        // 1. Mid-batch failure before any full batch is flushed (0 < index < N): nothing is
+        // 1. Mid-batch failure before any full batch is flushed (0 < len < N): nothing is
         //    written to user memory and dropping `BufferedUserOutPtr` does not panic.
         for i in 0..8 {
             unwrap_ok!(mem.put(SENTINEL, i));

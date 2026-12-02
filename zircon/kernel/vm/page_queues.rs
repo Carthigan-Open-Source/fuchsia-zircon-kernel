@@ -22,12 +22,12 @@ use crate::vm::{pmm, scanner};
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_void};
 use core::marker::{PhantomData, PhantomPinned};
-use core::mem::MaybeUninit;
+use core::mem::{ManuallyDrop, MaybeUninit};
 use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use debug::kernel_oops;
-use fbl::{DoublyLinkedListContainable, RefPtr};
+use fbl::{BoundedVec, DoublyLinkedListContainable, RefPtr};
 use kprint::{kformat, kprintln};
 use ksync::{KMutex, LockToken, guarded, kcell_init};
 use page_bindings::{vm_page_state, vm_page_t};
@@ -266,11 +266,7 @@ struct LruIsolate {
     // Cache of the PageQueues LruAction for checking what to do with different reclaimable pages.
     lru_action: LruAction,
     // List of pages and the actions to perform on them.
-    // Invariant: elements in `0..self.count` are initialized `LruIsolateItem`s, and elements in
-    // `self.count..MAX_DEFERRED_COUNT` are uninitialized.
-    items: [MaybeUninit<LruIsolateItem>; MAX_DEFERRED_COUNT],
-    // Number of initialized items in `items`.
-    count: usize,
+    items: ManuallyDrop<BoundedVec<LruIsolateItem, MAX_DEFERRED_COUNT>>,
 }
 
 impl LruIsolate {
@@ -283,11 +279,7 @@ impl LruIsolate {
     /// current-thread lock, or active `ChainLockTransaction` is held (flushing may block during
     /// compression and acquire VMO locks).
     const unsafe fn new() -> Self {
-        Self {
-            lru_action: LruAction::None,
-            items: [const { MaybeUninit::uninit() }; MAX_DEFERRED_COUNT],
-            count: 0,
-        }
+        Self { lru_action: LruAction::None, items: ManuallyDrop::new(BoundedVec::new()) }
     }
 
     // Sets the LRU action, this allows the object construction to happen without the page queues
@@ -300,7 +292,7 @@ impl LruIsolate {
     // must not be called.
     #[inline]
     fn is_full(&self) -> bool {
-        self.count >= MAX_DEFERRED_COUNT
+        self.items.is_full()
     }
 
     /// # Safety
@@ -321,8 +313,9 @@ impl LruIsolate {
             // SAFETY: Caller guarantees `page` is a valid `VmPagePtr` in the `OBJECT` state under
             // `list_lock`.
             let offset = unsafe { page.get_page_offset() };
-            self.items[self.count].write(LruIsolateItem { cow, page, offset, action });
-            self.count += 1;
+            // SAFETY: The caller guarantees `!self.is_full()`, so `self.items.len()` is less than
+            // `MAX_DEFERRED_COUNT` by the safety-usable invariant of `BoundedVec::is_full`.
+            unsafe { self.items.push_unchecked(LruIsolateItem { cow, page, offset, action }) };
         }
     }
 
@@ -417,27 +410,35 @@ impl LruIsolate {
     // Performs any pending operations on the stored pages.
     // Requires PageQueues lock NOT be held
     fn flush(&mut self) {
-        let count = core::mem::replace(&mut self.count, 0);
+        let count = self.items.len();
         if count == 0 {
             return;
         }
+        // SAFETY: `0 <= MAX_DEFERRED_COUNT`, and the length shrinks, so no slot has to be
+        // initialized. After this call `self.items` is empty and neither reads nor drops the
+        // `count` items; they stay initialized in the first `count` spare slots, and only this
+        // function uses them from here on.
+        unsafe { self.items.set_len(0) };
+        let items = &mut self.items.spare_capacity_mut()[..count];
 
         // Compression state will be lazily instantiated if needed, and then used for any remaining
         // pages in the list. Any items prior to the first Reclaim item are processed without
         // holding the compressor.
-        let first_reclaim = self.items[..count]
+        let first_reclaim = items
             .iter()
-            // SAFETY: By `LruIsolate`'s invariant, all slots in `0..count` were initialized by
-            // `add_internal` and have not yet been consumed.
+            // SAFETY: By the safety-usable invariant of `BoundedVec::spare_capacity_mut`, the
+            // slots in `items` are the `count` items that `set_len` leaked, so each is
+            // initialized, and none has been read out yet.
             .position(|item| unsafe { item.assume_init_ref() }.action == ListAction::Reclaim)
             .unwrap_or(count);
+        let (before_reclaim, from_reclaim) = items.split_at_mut(first_reclaim);
         if first_reclaim > 0 {
-            // SAFETY: `0..first_reclaim` is a subrange of `0..count`, these initialized slots have
-            // not yet been consumed, `compressor` is `None`, and by `LruIsolate::new`'s `# Safety`
-            // no `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
-            // held.
+            // SAFETY: Every slot in `before_reclaim` is initialized, none has been read out yet,
+            // and this function does not touch `before_reclaim` again. `compressor` is `None`,
+            // and by `LruIsolate::new`'s `# Safety` no `VmCowPages` lock, spinlock,
+            // current-thread lock, or `ChainLockTransaction` is held.
             unsafe {
-                self.flush_range(0..first_reclaim, None);
+                Self::flush_range(before_reclaim, None);
             }
         }
 
@@ -449,45 +450,47 @@ impl LruIsolate {
                 && let Some(comp) = pmm::get_page_compression()
             {
                 pin_init::stack_pin_init!(let compressor_guard = comp.acquire_compressor());
-                // SAFETY: `first_reclaim..count` is a subrange of `0..count` disjoint from
-                // `0..first_reclaim`, these initialized slots have not yet been consumed,
-                // `compressor_guard` exclusively owns an idle compressor from the global
+                // SAFETY: Every slot in `from_reclaim` is initialized, none has been read out yet,
+                // and this function does not touch `from_reclaim` again. `compressor_guard`
+                // exclusively owns an idle compressor from the global
                 // `pmm::get_page_compression()` instance, and by `LruIsolate::new`'s `# Safety` no
                 // `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
                 // held.
                 unsafe {
-                    self.flush_range(first_reclaim..count, Some(compressor_guard.get()));
+                    Self::flush_range(from_reclaim, Some(compressor_guard.get()));
                 }
             } else {
-                // SAFETY: `first_reclaim..count` is a subrange of `0..count` disjoint from
-                // `0..first_reclaim`, these initialized slots have not yet been consumed,
-                // `compressor` is `None`, and by `LruIsolate::new`'s `# Safety` no `VmCowPages`
-                // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held.
+                // SAFETY: Every slot in `from_reclaim` is initialized, none has been read out yet,
+                // and this function does not touch `from_reclaim` again. `compressor` is `None`,
+                // and by `LruIsolate::new`'s `# Safety` no `VmCowPages` lock, spinlock,
+                // current-thread lock, or `ChainLockTransaction` is held.
                 unsafe {
-                    self.flush_range(first_reclaim..count, None);
+                    Self::flush_range(from_reclaim, None);
                 }
             }
         }
     }
 
-    /// Performs the pending operations for the items in `range`, consuming and dropping them.
+    /// Performs the pending operations for the items in `items`, consuming and dropping them.
     ///
     /// # Safety
     ///
-    /// * Every slot in `self.items[range]` must be currently initialized, and `flush_range` must
-    ///   be called at most once for each initialized slot before it is re-initialized.
+    /// * Every slot in `items` must hold an initialized `LruIsolateItem` that nothing else reads
+    ///   or drops, and the caller must not read or drop any slot of `items` after the call.
     /// * If `compressor` is `Some(c)`, the caller must exclusively own `c`, `c` must be idle
     ///   (armable via [`VmCompressor::arm`]), and `c` must belong to the global
     ///   `pmm::get_page_compression()` instance.
     /// * No `VmCowPages` lock, spinlock, current-thread lock, or active `ChainLockTransaction` may
     ///   be held (blockable thread context; reclamation may block and acquire VMO locks).
     unsafe fn flush_range(
-        &mut self,
-        range: core::ops::Range<usize>,
+        items: &mut [MaybeUninit<LruIsolateItem>],
         compressor: Option<&VmCompressor>,
     ) {
-        for slot in &mut self.items[range] {
-            // SAFETY: Caller guarantees every slot in `range` is initialized and read only once.
+        for slot in items {
+            // SAFETY: The caller guarantees that `slot` is initialized and that nothing else reads
+            // or drops it, and the loop visits each slot once, so it has not been read before.
+            // The read moves the item out: `item` is now its only owner, and the caller does not
+            // read or drop `slot` again.
             let item = unsafe { slot.assume_init_read() };
             if item.action == ListAction::ReplaceWithLoaned {
                 // Only replace with a loaned page if background borrowing/sweeping is still

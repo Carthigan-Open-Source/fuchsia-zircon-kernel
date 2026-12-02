@@ -15,6 +15,7 @@ rustc_library("fbl") {
   sources = [
     "src/array.rs",
     "src/bits.rs",
+    "src/bounded_vec.rs",
     "src/canary.rs",
     "src/conditional_select_nospec.rs",
     "src/confine_array_index.rs",

@@ -24,7 +24,7 @@ use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{
-    Array, Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
+    Array, BoundedVec, Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
     HasRefCount, HasRefCountUpgradeable, InlineArray, IsOpaqueRefCounted, Recyclable, RefPtr,
     SinglyLinkedList, SinglyLinkedListContainable, SinglyLinkedListNode, TrackingSize, ref_counted,
 };
@@ -212,73 +212,7 @@ type ProcessList = SinglyLinkedList<RefPtr<ProcessDispatcher>, ProcessDispatcher
 
 /// Fixed-capacity collection of OOM-kill candidates; see
 /// [`JobDispatcher::collect_jobs_with_oom_bit`].
-struct OomBitJobArray {
-    /// Uninitialized backing slots; elements in `0..count` are initialized.
-    jobs: [MaybeUninit<RefPtr<JobDispatcher>>; OOM_BIT_JOB_ARRAY_SIZE],
-    /// Number of initialized elements in `jobs[..count]`; always `<= OOM_BIT_JOB_ARRAY_SIZE`.
-    count: usize,
-}
-
-impl OomBitJobArray {
-    /// Creates an empty `OomBitJobArray` without initializing its backing slots.
-    const fn new() -> Self {
-        Self { jobs: [const { MaybeUninit::uninit() }; OOM_BIT_JOB_ARRAY_SIZE], count: 0 }
-    }
-
-    /// Returns whether `self` has reached its fixed capacity.
-    #[inline]
-    const fn is_full(&self) -> bool {
-        self.count >= OOM_BIT_JOB_ARRAY_SIZE
-    }
-
-    /// Appends `job` into the next uninitialized slot without running drop glue.
-    ///
-    /// # Safety
-    ///
-    /// `self.count` must be strictly less than [`OOM_BIT_JOB_ARRAY_SIZE`].
-    #[inline]
-    unsafe fn push_unchecked(&mut self, job: RefPtr<JobDispatcher>) {
-        debug_assert!(self.count < OOM_BIT_JOB_ARRAY_SIZE);
-        // SAFETY: The caller guarantees `self.count < OOM_BIT_JOB_ARRAY_SIZE`.
-        let slot = unsafe { self.jobs.get_unchecked_mut(self.count) };
-        slot.write(job);
-        self.count += 1;
-    }
-}
-
-impl Default for OomBitJobArray {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl core::ops::Deref for OomBitJobArray {
-    type Target = [RefPtr<JobDispatcher>];
-
-    #[inline]
-    fn deref(&self) -> &[RefPtr<JobDispatcher>] {
-        // SAFETY: `self.count <= OOM_BIT_JOB_ARRAY_SIZE` and every element in `0..self.count` was
-        // initialized by `push_unchecked`.
-        unsafe { self.jobs.get_unchecked(..self.count).assume_init_ref() }
-    }
-}
-
-impl core::ops::DerefMut for OomBitJobArray {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [RefPtr<JobDispatcher>] {
-        // SAFETY: `self.count <= OOM_BIT_JOB_ARRAY_SIZE` and every element in `0..self.count` was
-        // initialized by `push_unchecked`.
-        unsafe { self.jobs.get_unchecked_mut(..self.count).assume_init_mut() }
-    }
-}
-
-impl Drop for OomBitJobArray {
-    fn drop(&mut self) {
-        // SAFETY: `self.count <= OOM_BIT_JOB_ARRAY_SIZE` and every element in `0..self.count` was
-        // initialized by `push_unchecked` and has not yet been dropped.
-        unsafe { self.jobs.get_unchecked_mut(..self.count).assume_init_drop() };
-    }
-}
+type OomBitJobArray = BoundedVec<RefPtr<JobDispatcher>, OOM_BIT_JOB_ARRAY_SIZE>;
 
 /// Returns whether `obj` is currently linked into the list identified by `Tag`.
 fn in_container<T, Tag>(obj: &T) -> bool
@@ -1083,6 +1017,7 @@ impl JobDispatcher {
 
         if *guard.kill_on_oom() {
             if into.is_full() {
+                core::hint::cold_path();
                 kprint::kprintln!("OOM: skipping some jobs, exceeded max count");
                 return;
             }
@@ -1094,9 +1029,7 @@ impl JobDispatcher {
             let Some(cref) = cref else {
                 return;
             };
-            // SAFETY: `into.is_full()` returned `false` above and `into` has not been modified
-            // since, so `into.count < OOM_BIT_JOB_ARRAY_SIZE`.
-            unsafe { into.push_unchecked(cref) };
+            into.push(cref);
         }
 
         for job in guard.jobs().forward_iter() {
@@ -1660,8 +1593,8 @@ mod job_dispatcher_tests {
     use fbl::RefPtr;
     use pin_init::{PinInit, pin_data, pin_init, stack_pin_init};
     use unittest::{
-        assert_false, assert_gt, assert_true, expect_eq, expect_err, expect_false, expect_ok,
-        expect_true, unwrap_ok,
+        assert_eq, assert_false, assert_gt, assert_true, expect_eq, expect_err, expect_false,
+        expect_ok, expect_true, unwrap_ok,
     };
     use zx_status::Status;
     use zx_types::{
@@ -2447,8 +2380,7 @@ mod job_dispatcher_tests {
 
         let mut oom_jobs = OomBitJobArray::new();
         root.collect_jobs_with_oom_bit(&mut oom_jobs);
-        expect_eq!(oom_jobs.count, OOM_BIT_JOB_ARRAY_SIZE);
-        expect_eq!(oom_jobs.len(), OOM_BIT_JOB_ARRAY_SIZE);
+        assert_eq!(oom_jobs.len(), OOM_BIT_JOB_ARRAY_SIZE);
         expect_true!(oom_jobs.is_full());
         for i in 0..OOM_BIT_JOB_ARRAY_SIZE {
             expect_eq!(oom_jobs[i].get_koid(), koids[i]);

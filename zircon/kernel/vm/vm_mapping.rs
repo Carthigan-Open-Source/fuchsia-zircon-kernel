@@ -44,7 +44,7 @@ use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
 use debug::{ltracef, tracef};
-use fbl::{Canary, HasRefCount, Recyclable, RefCounted, RefPtr, UninitRecyclable};
+use fbl::{BoundedVec, Canary, HasRefCount, Recyclable, RefCounted, RefPtr, UninitRecyclable};
 use kalloc::AllocError;
 use ksync::{KCell, LockToken};
 use libarch::store_memory_barrier;
@@ -3905,7 +3905,9 @@ impl VmMapping {
                     if extra_pages > 0 {
                         let writable = (coalescer.mmu_flags() & ARCH_MMU_FLAG_PERM_WRITE) != 0;
                         let slots = coalescer.next_page_slots();
-                        // SAFETY: `extra_pages` is at most the length of `slots`.
+                        // SAFETY: `extra_pages` is at most `N - coalescer.phys.len()`, which is the
+                        // length of `slots` by the safety-usable invariants of `BoundedVec::len`
+                        // and `BoundedVec::spare_capacity_mut`.
                         let slots = unsafe { slots.get_unchecked_mut(..extra_pages) };
                         // `slots` is non-empty, and its length is at most the number of pages left
                         // in the range of `cursor`.
@@ -4311,12 +4313,11 @@ impl<'a> CurrentlyFaulting<'a> {
 /// must be held over the entirety of the lifetime of this object, without ever being released.
 struct VmMappingCoalescer<'a, const N: usize> {
     mapping: &'a VmMapping,
+    /// # Safety
+    ///
+    /// Each `phys[i]` is valid to map at `base + i * kernel_page::SIZE` until `self` is dropped.
+    phys: BoundedVec<PAddr, N>,
     base: usize,
-    // Safety invariant: `phys[..count]` is initialized, and each `phys[i]` in it is valid to map at
-    // `base + i * kernel_page::SIZE` until `self` is dropped.
-    phys: [MaybeUninit<PAddr>; N],
-    // Safety invariant: `count <= N`.
-    count: usize,
     total_mapped: usize,
     mmu_flags: ArchMmuFlags,
     // Safety invariant: not `Upgrade` if `mapping`'s aspace is a kernel aspace.
@@ -4336,13 +4337,14 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
         mmu_flags: ArchMmuFlags,
         existing_entry_action: ExistingEntryAction,
     ) -> Self {
+        const { assert!(N > 0) };
         // Mapping is only valid if there is at least some access in the flags.
         debug_assert!((mmu_flags & ARCH_MMU_FLAG_PERM_RWX_MASK) != 0);
         Self {
             mapping,
+            // `phys` is empty.
+            phys: BoundedVec::new(),
             base,
-            phys: [const { MaybeUninit::uninit() }; N],
-            count: 0,
             total_mapped: 0,
             mmu_flags,
             existing_entry_action,
@@ -4357,15 +4359,17 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
     #[inline(always)]
     unsafe fn append(&mut self, vaddr: usize, paddr: PAddr) -> Result<(), Status> {
         // If this isn't the expected vaddr, flush the run we have first.
-        let count = if self.can_append(vaddr) {
-            self.count
-        } else {
+        if !self.can_append(vaddr) {
             self.flush()?;
             self.base = vaddr;
-            0
-        };
-        self.phys[count].write(paddr);
-        self.count = count + 1;
+        }
+        // SAFETY: Either `can_append` held, so `phys` is not full and `phys.len() < N` by the
+        // safety-usable invariant of `BoundedVec::is_full`, or `flush` returned `Ok`, so
+        // `phys.len()` is 0 by the safety-usable invariants of `BoundedVec::is_empty` and
+        // `BoundedVec::clear`, and `N > 0`.
+        // `vaddr` is `base + phys.len() * kernel_page::SIZE`, and the caller guarantees `paddr` is
+        // valid to map there.
+        unsafe { self.phys.push_unchecked(paddr) };
         Ok(())
     }
 
@@ -4380,17 +4384,19 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
         mmu_flags: ArchMmuFlags,
     ) -> Result<(), Status> {
         // If this isn't the expected vaddr or mmu_flags have changed, flush the run we have first.
-        let count = if self.can_append(vaddr) && mmu_flags == self.mmu_flags {
-            self.count
-        } else {
+        if !(self.can_append(vaddr) && mmu_flags == self.mmu_flags) {
             self.flush()?;
             self.base = vaddr;
             self.mmu_flags = mmu_flags;
-            0
-        };
+        }
 
-        self.phys[count].write(paddr);
-        self.count = count + 1;
+        // SAFETY: Either `can_append` held, so `phys` is not full and `phys.len() < N` by the
+        // safety-usable invariant of `BoundedVec::is_full`, or `flush` returned `Ok`, so
+        // `phys.len()` is 0 by the safety-usable invariants of `BoundedVec::is_empty` and
+        // `BoundedVec::clear`, and `N > 0`.
+        // `vaddr` is `base + phys.len() * kernel_page::SIZE`, and the caller guarantees `paddr` is
+        // valid to map there.
+        unsafe { self.phys.push_unchecked(paddr) };
         Ok(())
     }
 
@@ -4398,16 +4404,15 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
     /// opportunistically map additional pages.
     fn extra_page_capacity_from(&self, vaddr: usize) -> usize {
         // vaddr must be appendable & the coalescer can't be empty.
-        if self.can_append(vaddr) && self.count != 0 { N - self.count } else { 0 }
+        if self.can_append(vaddr) && !self.phys.is_empty() { N - self.phys.len() } else { 0 }
     }
 
     // Functions for the user to manually populate the remaining `phys` slots and advance the page
     // count.
 
-    /// Returns the remaining slots in `self.phys` after the current count
-    /// (`&mut self.phys[self.count..]`).
+    /// Returns the remaining slots in `self.phys` after the current count.
     fn next_page_slots(&mut self) -> &mut [MaybeUninit<PAddr>] {
-        &mut self.phys[self.count..]
+        self.phys.spare_capacity_mut()
     }
 
     fn mmu_flags(&self) -> ArchMmuFlags {
@@ -4420,7 +4425,13 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
     /// initialized with physical addresses that are valid to map at the virtual addresses that
     /// follow the current run until `self` is dropped.
     unsafe fn increment_count(&mut self, i: usize) {
-        self.count += i;
+        // SAFETY: The caller guarantees that `i` is at most `N - self.phys.len()` and that the
+        // first `i` slots of `next_page_slots()` are initialized.
+        // Slot `j` of the run maps at `base + j * kernel_page::SIZE`. `next_page_slots()` is
+        // `self.phys.spare_capacity_mut()`, which by its safety-usable invariant is the slots
+        // `self.phys.len()..N` in order, and the caller guarantees that each new slot holds an
+        // address valid to map at its place in the run.
+        unsafe { self.phys.set_len(self.phys.len() + i) };
     }
 
     /// Submit any outstanding mappings to the MMU.
@@ -4436,14 +4447,11 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
                 2,
                 "map_page",
                 "va" => ArgValue::Pointer(this.base),
-                "count" => this.count as u64,
+                "count" => this.phys.len() as u64,
                 "mmu_flags" => this.mmu_flags as u32,
             );
 
-            // SAFETY: `count <= N` by `this`'s invariant, so `..count` is in bounds of `phys`.
-            let phys = unsafe { this.phys.get_unchecked(..this.count) };
-            // SAFETY: `phys[..count]` is initialized by `this`'s invariant.
-            let phys = unsafe { phys.assume_init_ref() };
+            let phys: &[PAddr] = &this.phys;
 
             // Assert that we're not accidentally mapping the zero page writable. Unless called from
             // a kernel aspace, as the zero page can be mapped writable from the kernel aspace.
@@ -4463,10 +4471,11 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
             // modifying mappings. See https://fxrev.dev/517176302.
             store_memory_barrier();
 
-            // SAFETY: `this.mapping`'s arch aspace is initialized and non-unified. By `this`'s
-            // invariants, each `phys[i]` is valid to map at `base + i * kernel_page::SIZE`, and
-            // `existing_entry_action` is not `Upgrade` if `this.mapping`'s aspace is a kernel
-            // aspace.
+            // SAFETY: `this.mapping`'s arch aspace is initialized and non-unified. `phys` holds the
+            // elements of `this.phys` in order by the safety-usable invariant of
+            // `BoundedVec::deref`, so each `phys[i]` is valid to map at
+            // `base + i * kernel_page::SIZE`. `existing_entry_action` is not `Upgrade` if
+            // `this.mapping`'s aspace is a kernel aspace.
             let ret = unsafe {
                 this.mapping.aspace().arch_aspace().map(
                     this.base,
@@ -4477,18 +4486,23 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
             };
             if let Err(status) = ret {
                 hint::cold_path();
-                trace_map_error(status, this.count, this.base);
+                trace_map_error(status, this.phys.len(), this.base);
             }
-            this.base = this.base.wrapping_add(this.count * kernel_page::SIZE);
-            this.total_mapped += this.count;
-            this.count = 0;
+            this.base = this.base.wrapping_add(this.phys.len() * kernel_page::SIZE);
+            this.total_mapped += this.phys.len();
             ret
         }
 
-        if self.count == 0 {
+        if self.phys.is_empty() {
             return Ok(());
         }
-        flush_non_empty(self)
+        let ret = flush_non_empty(self);
+        // Clear `phys` here in the `#[inline(always)]` wrapper rather than inside
+        // `#[inline(never)] fn flush_non_empty` so callers see `self.phys.len() == 0` after
+        // `flush()` returns (for `push_unchecked` in `append` and the empty check in `Drop`)
+        // without reloading the length across the out-of-line call.
+        self.phys.clear();
+        ret
     }
 
     fn total_mapped(&self) -> usize {
@@ -4497,13 +4511,14 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
 
     /// Drop the current outstanding mappings without sending them to the MMU.
     fn drop_outstanding(&mut self) {
-        self.count = 0;
+        // `phys` is empty.
+        self.phys.clear();
     }
 
     /// `vaddr` can be appended if it's the next free slot and the coalescer isn't full.
     #[inline(always)]
     fn can_append(&self, vaddr: usize) -> bool {
-        self.count < N && vaddr == self.base.wrapping_add(self.count * kernel_page::SIZE)
+        !self.phys.is_full() && vaddr == self.base.wrapping_add(self.phys.len() * kernel_page::SIZE)
     }
 }
 
@@ -4518,7 +4533,7 @@ fn trace_map_error(status: Status, count: usize, base: usize) {
 impl<const N: usize> Drop for VmMappingCoalescer<'_, N> {
     fn drop(&mut self) {
         // Make sure no outstanding mappings.
-        debug_assert!(self.count == 0);
+        debug_assert!(self.phys.is_empty());
     }
 }
 
