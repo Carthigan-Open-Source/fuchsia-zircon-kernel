@@ -39,12 +39,12 @@
 #include <zircon/types.h>
 
 #include <arch/x86.h>
-#include <arch/x86/idle_states.h>
 #include <kernel/cpu.h>
 #include <ktl/atomic.h>
 #include <ktl/declval.h>
 #include <ktl/type_traits.h>
 
+class X86IdleStates;
 struct Thread;
 struct percpu;
 
@@ -172,8 +172,6 @@ inline uint arch_max_num_cpus() { return x86_num_cpus; }
 inline void arch_set_restricted_flag(bool restricted) {
   WRITE_PERCPU_FIELD(in_restricted_mode, restricted ? 1 : 0);
 }
-
-inline bool arch_get_restricted_flag() { return READ_PERCPU_FIELD(in_restricted_mode); }
 
 #endif  // !__ASSEMBLER__
 

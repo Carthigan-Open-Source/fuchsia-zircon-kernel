@@ -619,7 +619,7 @@ class _Amd64KernelExceptionUnwinder(Unwinder):
     @staticmethod
     def is_user_space(iframe):
         """Return True if iframe is from user space."""
-        # See arch/x86/include/arch/x86/descriptor.h:SELECTOR_PL.
+        # The low two bits of a segment selector are its privilege level.
         return (iframe["cs"] & 3) != 0
 
     def __init__(self):

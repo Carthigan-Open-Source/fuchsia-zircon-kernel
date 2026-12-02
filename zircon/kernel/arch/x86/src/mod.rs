@@ -30,7 +30,6 @@ mod hwp;
 #[path = "../hypervisor/mod.rs"]
 pub mod hypervisor;
 mod idle_states;
-mod idle_states_ffi;
 mod idt;
 mod intel;
 pub mod interrupts;
@@ -53,7 +52,6 @@ pub mod platform_access;
 mod platform_tests;
 pub mod pv;
 pub mod registers;
-mod registers_ffi;
 pub mod restricted;
 pub mod smp;
 mod smp_ffi;

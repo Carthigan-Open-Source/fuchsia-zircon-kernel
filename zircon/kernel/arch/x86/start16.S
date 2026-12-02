@@ -9,7 +9,6 @@
 #include <lib/arch/asm.h>
 #include <arch/x86/mmu.h>
 #include <arch/x86/bootstrap16.h>
-#include <arch/x86/descriptor.h>
 #include <arch/x86/registers.h>
 
 // This code's only non-PIC instructions are movabs, which can be fixed up

@@ -165,7 +165,7 @@ config("kernel") {
     # <arch/x86/mmu.h> has #include <page_tables/x86/constants.h>.
     "//zircon/system/ulib/page_tables/include",
 
-    # <arch/x86/idle_states.h> has #include <kernel/ffi.h> -> <ktl/byte.h>.
+    # <arch/x86/mp.h> has #include <ktl/atomic.h>.
     "//zircon/kernel/lib/ktl/include",
 
     # <arch/x86.h> has #include <lib/arch/intrin.h>.
@@ -212,7 +212,7 @@ library_headers("headers") {
     # <arch/aspace.h> has #include <lib/page/size.h>
     "//zircon/kernel/lib/page:headers",
 
-    # <arch/x86/idle_states.h> has #include <kernel/ffi.h> -> <ktl/byte.h>.
+    # <arch/x86/mp.h> has #include <ktl/atomic.h>.
     "//zircon/kernel/lib/ktl:headers",
 
     # <arch/x86.h> has #include <lib/arch/intrin.h>.
@@ -295,10 +295,7 @@ kernel_bindgen_crate("x86-idle-states-bindings") {
   headers = [ "include/arch/x86/idle_states.h" ]
   cpp = true
   non_rust_deps = [ ":headers" ]
-  type_blocklist = [
-    "zx_.*",
-    "X86IdleState.*",
-  ]
+  type_blocklist = [ "zx_.*" ]
   type_allowlist = [
     "x86_idle_state_t",
     "x86_idle_states_t",
@@ -460,7 +457,6 @@ kernel_rust_mod("arch-x86-rs") {
     "src/handoff_ffi.rs",
     "src/hwp.rs",
     "src/idle_states.rs",
-    "src/idle_states_ffi.rs",
     "src/idt.rs",
     "src/intel.rs",
     "src/interrupts.rs",
@@ -481,7 +477,6 @@ kernel_rust_mod("arch-x86-rs") {
     "src/platform_tests.rs",
     "src/pv.rs",
     "src/registers.rs",
-    "src/registers_ffi.rs",
     "src/restricted.rs",
     "src/smp.rs",
     "src/smp_ffi.rs",

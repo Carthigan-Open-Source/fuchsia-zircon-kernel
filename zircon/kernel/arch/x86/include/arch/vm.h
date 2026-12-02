@@ -38,12 +38,4 @@ static inline bool is_user_accessible_range(vaddr_t va, size_t len) {
   return is_user_accessible(va) && (len == 0 || is_user_accessible(end - 1));
 }
 
-// Userspace threads can only set an entry point to userspace addresses, or
-// the null pointer (for testing a thread that will always fail).
-//
-// See docs/concepts/kernel/sysret_problem.md for more details.
-static inline bool arch_is_valid_user_pc(vaddr_t pc) {
-  return (pc == 0) || (is_user_accessible(pc) && x86_is_vaddr_canonical(pc));
-}
-
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_VM_H_

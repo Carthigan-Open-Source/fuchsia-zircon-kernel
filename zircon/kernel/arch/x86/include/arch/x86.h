@@ -226,23 +226,6 @@ static inline void write_msr(uint32_t msr_id, uint64_t msr_write_val) {
 // a non-Ok status if the write failed because we received a #GP fault.
 zx_status_t write_msr_safe(uint32_t msr_id, uint64_t val);
 
-static inline bool x86_is_paging_enabled() {
-  if (x86_get_cr0() & X86_CR0_PG)
-    return true;
-
-  return false;
-}
-
-static inline bool x86_is_PAE_enabled() {
-  if (x86_is_paging_enabled() == false)
-    return false;
-
-  if (!(x86_get_cr4() & X86_CR4_PAE))
-    return false;
-
-  return true;
-}
-
 static inline uint64_t x86_read_gs_offset64(uintptr_t offset) {
   uint64_t ret;
   __asm__("movq  %%gs:%1, %0" : "=r"(ret) : "m"(*(uint64_t*)(offset)));

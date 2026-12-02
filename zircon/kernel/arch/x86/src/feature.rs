@@ -69,11 +69,6 @@ const EMPTY_CPUID_LEAF: CpuidLeaf = CpuidLeaf { a: 0, b: 0, c: 0, d: 0 };
 /// `mmu::early_init`) prior to SMP bringup, and read-only thereafter (except leaf `0x6` of
 /// `CPUID`, whose 32-bit registers are accessed via `AtomicU32::from_ptr` during
 /// `cpu_feature_late_init_percpu`). Shared with `mmu`.
-///
-/// Statics exported to C++ and assembly via `#[unsafe(export_name)]` follow the same protocol: C++
-/// (`arch/x86/feature.h`) and assembly only read them after the single-threaded boot writes (or
-/// write once in `start.S` before any Rust code runs), and access `_cpuid[6]` exclusively through
-/// `ktl::atomic_ref<uint32_t>`.
 #[repr(transparent)]
 pub(super) struct BootStatic<T>(UnsafeCell<T>);
 
@@ -100,42 +95,20 @@ impl<T> BootStatic<T> {
 // threads.
 unsafe impl<T: Send + Sync> Sync for BootStatic<T> {}
 
-// SAFETY: `_cpuid` is a globally unique linker symbol matching the `extern "C"` array declaration
-// in `arch/x86/feature.h` with identical `#[repr(C)]` element layout.
-#[unsafe(export_name = "_cpuid")]
 static CPUID: BootStatic<[CpuidLeaf; CPUID_LEN]> = BootStatic::new([EMPTY_CPUID_LEAF; CPUID_LEN]);
 
-// SAFETY: `_cpuid_hyp` is a globally unique linker symbol matching the `extern "C"` array
-// declaration in `arch/x86/feature.h` with identical `#[repr(C)]` element layout.
-#[unsafe(export_name = "_cpuid_hyp")]
 static CPUID_HYP: BootStatic<[CpuidLeaf; CPUID_HYP_LEN]> =
     BootStatic::new([EMPTY_CPUID_LEAF; CPUID_HYP_LEN]);
 
-// SAFETY: `_cpuid_ext` is a globally unique linker symbol matching the `extern "C"` array
-// declaration in `arch/x86/feature.h` with identical `#[repr(C)]` element layout.
-#[unsafe(export_name = "_cpuid_ext")]
 static CPUID_EXT: BootStatic<[CpuidLeaf; CPUID_EXT_LEN]> =
     BootStatic::new([EMPTY_CPUID_LEAF; CPUID_EXT_LEN]);
 
-// SAFETY: `max_cpuid` is a globally unique linker symbol matching `extern uint32_t max_cpuid` in
-// `arch/x86/feature.h`.
-#[unsafe(export_name = "max_cpuid")]
 static MAX_CPUID: BootStatic<u32> = BootStatic::new(0);
 
-// SAFETY: `max_hyp_cpuid` is a globally unique linker symbol matching
-// `extern uint32_t max_hyp_cpuid` in `arch/x86/feature.h`.
-#[unsafe(export_name = "max_hyp_cpuid")]
 static MAX_HYP_CPUID: BootStatic<u32> = BootStatic::new(0);
 
-// SAFETY: `max_ext_cpuid` is a globally unique linker symbol matching
-// `extern uint32_t max_ext_cpuid` in `arch/x86/feature.h`.
-#[unsafe(export_name = "max_ext_cpuid")]
 static MAX_EXT_CPUID: BootStatic<u32> = BootStatic::new(0);
 
-// SAFETY: `x86_vendor` is a globally unique linker symbol matching
-// `extern enum x86_vendor_list x86_vendor` in `arch/x86/feature.h`; C++ only reads it, so it always
-// holds a valid `X86VendorList` discriminant written by Rust.
-#[unsafe(export_name = "x86_vendor")]
 static X86_VENDOR: BootStatic<X86VendorList> = BootStatic::new(X86VendorList::X86_VENDOR_UNKNOWN);
 
 /// Microarchitecture configuration selected for the boot CPU (`x86_microarch_config`).
@@ -149,21 +122,8 @@ static X86_VENDOR: BootStatic<X86VendorList> = BootStatic::new(X86VendorList::X8
 /// and `cfg.idle_states.states` contains a terminating base `C1` state with every populated entry
 /// up to and including base `C1` having a `name` pointer that is either null or a valid
 /// NUL-terminated `'static` C string.
-// SAFETY: `x86_microarch_config` is a globally unique linker symbol matching
-// `extern const x86_microarch_config_t* x86_microarch_config` in `arch/x86/feature.h` (verified by
-// `static_assert!` below to match pointer size and alignment via null-pointer optimization).
-#[unsafe(export_name = "x86_microarch_config")]
 static X86_MICROARCH_CONFIG: BootStatic<Option<&'static X86MicroarchConfig>> =
     BootStatic::new(None);
-
-zr::static_assert!(
-    core::mem::size_of::<Option<&'static X86MicroarchConfig>>()
-        == core::mem::size_of::<*const X86MicroarchConfig>()
-);
-zr::static_assert!(
-    core::mem::align_of::<Option<&'static X86MicroarchConfig>>()
-        == core::mem::align_of::<*const X86MicroarchConfig>()
-);
 
 static MODEL_INFO: BootStatic<X86ModelInfo> = BootStatic::new(X86ModelInfo {
     processor_type: 0,
@@ -193,9 +153,6 @@ static G_X86_FEATURE_HAS_SMAP: BootStatic<bool> = BootStatic::new(false);
 static G_HAS_MELTDOWN: BootStatic<bool> = BootStatic::new(false);
 static G_HAS_L1TF: BootStatic<bool> = BootStatic::new(false);
 
-// SAFETY: `g_l1d_flush_on_vmentry` is a globally unique linker symbol matching `extern bool` in
-// `arch/x86/feature.h`.
-#[unsafe(export_name = "g_l1d_flush_on_vmentry")]
 static G_L1D_FLUSH_ON_VMENTRY: BootStatic<bool> = BootStatic::new(false);
 
 static G_HAS_MDS_TAA: BootStatic<bool> = BootStatic::new(false);
@@ -205,37 +162,22 @@ static G_HAS_SSBD: BootStatic<bool> = BootStatic::new(false);
 static G_SSB_MITIGATED: BootStatic<bool> = BootStatic::new(false);
 static G_HAS_MD_CLEAR: BootStatic<bool> = BootStatic::new(false);
 
-// SAFETY: `g_md_clear_on_user_return` is a globally unique linker symbol matching `extern bool` in
-// `arch/x86/feature.h`.
-#[unsafe(export_name = "g_md_clear_on_user_return")]
 static G_MD_CLEAR_ON_USER_RETURN: BootStatic<bool> = BootStatic::new(false);
 
 static G_HAS_SPEC_CTRL: BootStatic<bool> = BootStatic::new(false);
 
-// SAFETY: `g_has_ibpb` is a globally unique linker symbol matching `extern bool` in
-// `arch/x86/feature.h`.
-#[unsafe(export_name = "g_has_ibpb")]
 static G_HAS_IBPB: BootStatic<bool> = BootStatic::new(false);
 
 static G_SHOULD_IBPB_ON_CTXT_SWITCH: BootStatic<bool> = BootStatic::new(false);
 static G_RAS_FILL_ON_CTXT_SWITCH: BootStatic<bool> = BootStatic::new(false);
 
-// SAFETY: `g_cpu_vulnerable_to_rsb_underflow` is a globally unique linker symbol matching
-// `extern bool` in `arch/x86/feature.h`.
-#[unsafe(export_name = "g_cpu_vulnerable_to_rsb_underflow")]
 static G_CPU_VULNERABLE_TO_RSB_UNDERFLOW: BootStatic<bool> = BootStatic::new(false);
 
 /// Mutated on each CPU during `cpu_feature_late_init_percpu()` (after secondary CPUs have been
 /// brought online), while idle threads read it via `x86_cpu_vulnerable_to_rsb_cross_thread()`.
 /// Accessed with `Ordering::Relaxed` because it is a monotonic `false -> true` latch guarding only
 /// CPU-local RSB overwrite (`x86_ras_fill`) without publishing other shared memory state.
-// SAFETY: `g_cpu_vulnerable_to_rsb_cross_thread` is a globally unique linker symbol matching
-// `extern ktl::atomic<bool> g_cpu_vulnerable_to_rsb_cross_thread` in `arch/x86/feature.h`.
-#[unsafe(export_name = "g_cpu_vulnerable_to_rsb_cross_thread")]
 static G_CPU_VULNERABLE_TO_RSB_CROSS_THREAD: AtomicBool = AtomicBool::new(false);
-
-zr::static_assert!(core::mem::size_of::<AtomicBool>() == core::mem::size_of::<bool>());
-zr::static_assert!(core::mem::align_of::<AtomicBool>() == core::mem::align_of::<bool>());
 
 static G_HAS_ENHANCED_IBRS: BootStatic<bool> = BootStatic::new(false);
 static G_HAS_RETBLEED: BootStatic<bool> = BootStatic::new(false);
@@ -247,9 +189,6 @@ static G_STIBP_ENABLED: AtomicBool = AtomicBool::new(false);
 
 static X86_HYPERVISOR: BootStatic<X86HypervisorList> = BootStatic::new(X86HypervisorList::Unknown);
 
-// SAFETY: `g_hypervisor_has_pv_clock` is a globally unique linker symbol matching `extern bool` in
-// `arch/x86/feature.h`.
-#[unsafe(export_name = "g_hypervisor_has_pv_clock")]
 static HYPERVISOR_HAS_PV_CLOCK: BootStatic<bool> = BootStatic::new(false);
 
 static HYPERVISOR_HAS_PV_EOI: BootStatic<bool> = BootStatic::new(false);
@@ -529,9 +468,8 @@ fn write_cpuid_leaf_6(leaf: CpuidLeaf) {
     const LEAF_6: usize = X86CpuidLeafNum::ThermalAndPower as usize;
     const _: () = assert!(LEAF_6 <= MAX_SUPPORTED_CPUID as usize);
     // SAFETY: `LEAF_6` is in-bounds of `CPUID`, 4-byte aligned, and never aliased by Rust
-    // references; all Rust accesses (`read_standard_cpuid_leaf`, `write_cpuid_leaf_6`) and C++
-    // accesses (`x86_feature_test` in `arch/x86/feature.h` via `ktl::atomic_ref<uint32_t>`) to leaf
-    // `0x6` use 32-bit atomic operations exclusively. `Ordering::Relaxed` suffices because
+    // references; all accesses (`read_standard_cpuid_leaf`, `write_cpuid_leaf_6`) to leaf `0x6`
+    // use 32-bit atomic operations exclusively. `Ordering::Relaxed` suffices because
     // refreshing leaf `0x6` publishes no other memory state, and every consumer inspects a single
     // register, so readers tolerate observing a mix of old and new registers across the four
     // independent stores.

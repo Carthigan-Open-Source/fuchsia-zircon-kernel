@@ -43,10 +43,10 @@ const INTERRUPT_STACK_SIZE: usize = 4096;
 
 /// Kernel 64-bit code segment selector (`CODE_64_SELECTOR` in `arch/x86/descriptor.h`).
 pub const CODE_64_SELECTOR: u16 = 0x10;
-/// Kernel data segment selector (`DATA_SELECTOR` in `arch/x86/descriptor.h`).
+/// Kernel data segment selector (`DATA_SELECTOR`).
 pub const DATA_SELECTOR: u16 = 0x18;
 
-/// Returns the selector of the TSS of CPU `i` (`TSS_SELECTOR` in `arch/x86/descriptor.h`).
+/// Returns the selector of the TSS of CPU `i` (`TSS_SELECTOR`).
 #[inline]
 pub const fn tss_selector(i: u32) -> u16 {
     (0x38 + 16 * i) as u16

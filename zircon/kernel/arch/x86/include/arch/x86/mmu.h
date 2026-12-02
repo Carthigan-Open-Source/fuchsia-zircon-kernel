@@ -17,15 +17,11 @@
 #define X86_EPT_R (1u << 0) /* R    Read     */
 #define X86_EPT_W (1u << 1) /* W    Write    */
 #define X86_EPT_X (1u << 2) /* X    Execute  */
-#define X86_EPT_A (1u << 8) /* A    Accessed */
-#define X86_EPT_D (1u << 9) /* D    Dirty    */
 
 /* From Volume 3, Section 28.2.6: EPT and Memory Typing */
 #define X86_EPT_MEMORY_TYPE_MASK (7u << 3)
 #define X86_EPT_UC (0u << 3) /* UC   Uncached memory type        */
 #define X86_EPT_WC (1u << 3) /* WC   Write-combining memory type */
-#define X86_EPT_WT (4u << 3) /* WT   Write-through memory type   */
-#define X86_EPT_WP (5u << 3) /* WP   Write-protected memory type */
 #define X86_EPT_WB (6u << 3) /* WB   Write-back memory type      */
 
 /* Page Attribute Table memory types, defined in Table 11-10 of Intel 3A */
@@ -53,20 +49,11 @@
 /* These assume our defined PAT entries.  We need to update these if we decide
  * to change them PAT entries */
 #define X86_MMU_PTE_PAT_WRITEBACK X86_PAT_PTE_SELECTOR(0)
-#define X86_MMU_PTE_PAT_WRITETHROUGH X86_PAT_PTE_SELECTOR(1)
 #define X86_MMU_PTE_PAT_UNCACHABLE X86_PAT_PTE_SELECTOR(3)
 #define X86_MMU_PTE_PAT_WRITE_COMBINING X86_PAT_PTE_SELECTOR(7)
 #define X86_MMU_LARGE_PAT_WRITEBACK X86_PAT_LARGE_SELECTOR(0)
-#define X86_MMU_LARGE_PAT_WRITETHROUGH X86_PAT_LARGE_SELECTOR(1)
 #define X86_MMU_LARGE_PAT_UNCACHABLE X86_PAT_LARGE_SELECTOR(3)
 #define X86_MMU_LARGE_PAT_WRITE_COMBINING X86_PAT_LARGE_SELECTOR(7)
-
-/* default flags for inner page directory entries */
-#define X86_KERNEL_PD_FLAGS (X86_MMU_PG_A | X86_MMU_PG_D | X86_MMU_PG_RW | X86_MMU_PG_P)
-
-/* default flags for 2MB/4MB/1GB page directory entries */
-#define X86_KERNEL_PD_LP_FLAGS \
-  (X86_MMU_PG_A | X86_MMU_PG_D | X86_MMU_PG_G | X86_MMU_PG_PS | X86_MMU_PG_RW | X86_MMU_PG_P)
 
 #define X86_MMU_PG_NX (1UL << 63)
 
@@ -93,8 +80,6 @@
 #define PFEX_U (1 << 2)
 #define PFEX_RSV (1 << 3)
 #define PFEX_I (1 << 4)
-#define PFEX_PK (1 << 5)
-#define PFEX_SGX (1 << 15)
 
 /* C defines below */
 #ifndef __ASSEMBLER__
@@ -105,17 +90,6 @@
 #include <sys/types.h>
 
 #include <arch/x86.h>
-
-/**
- * @brief  check if the virtual address is canonical
- */
-inline bool x86_is_vaddr_canonical(vaddr_t vaddr) {
-  // If N is the number of address bits in use for a virtual address, then the
-  // address is canonical if bits [N - 1, 63] are all either 0 (the low half of
-  // the valid addresses) or 1 (the high half).
-  return ((vaddr & kX86CanonicalAddressMask) == 0) ||
-         ((vaddr & kX86CanonicalAddressMask) == kX86CanonicalAddressMask);
-}
 
 #endif  // !__ASSEMBLER__
 

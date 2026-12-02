@@ -6,7 +6,6 @@
 
 #include <asm.h>
 #include <arch/regs.h>
-#include <arch/x86/descriptor.h>
 #include <zircon/compiler.h>
 #include <zircon/tls.h>
 

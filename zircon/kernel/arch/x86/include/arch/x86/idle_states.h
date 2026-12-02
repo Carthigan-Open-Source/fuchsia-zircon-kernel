@@ -11,9 +11,6 @@
 #include <zircon/time.h>
 #include <zircon/types.h>
 
-#include <arch/x86/idle_states_ffi.h>
-#include <kernel/ffi.h>
-
 #define X86_MAX_CSTATES 12
 
 typedef struct x86_idle_state {  // NOLINT(modernize-use-using)
@@ -49,69 +46,8 @@ typedef struct x86_idle_states {  // NOLINT(modernize-use-using)
 } x86_idle_states_t;
 
 // Every processor must support at least C1.
-#define X86_CSTATE_C1_NAME "C1"
 #define X86_CSTATE_C1_MWAIT_HINT 0x00
 
-#define X86_CSTATE_C1(exit_latency_us)        \
-  {                                           \
-      .name = X86_CSTATE_C1_NAME,             \
-      .mwait_hint = X86_CSTATE_C1_MWAIT_HINT, \
-      .exit_latency = (exit_latency_us),      \
-      .flushes_tlb = false,                   \
-  }
-
-// Returns a read-only pointer to the list of idle states supported by the
-// system.
-inline const x86_idle_states_t* x86_get_idle_states() { return rust_x86_get_idle_states(); }
-
 constexpr uint32_t kX86IdleStateMaskC1Only = 0x1;
-
-class X86IdleState {
- public:
-  X86IdleState() = delete;
-  X86IdleState(const X86IdleState&) = delete;
-  X86IdleState& operator=(const X86IdleState&) = delete;
-  X86IdleState(X86IdleState&&) = delete;
-  X86IdleState& operator=(X86IdleState&&) = delete;
-
-  // Returns the hint to provide to MWAIT to enter this state.
-  uint32_t MwaitHint() const { return rust_x86_idle_state_mwait_hint(this); }
-
- private:
-  [[maybe_unused]] OpaqueStorage<24, 8> storage_{};
-};
-
-static_assert(sizeof(X86IdleState) == 24);
-static_assert(alignof(X86IdleState) == 8);
-
-class X86IdleStates {
- public:
-  // |states| and any non-null |name| strings within it must have static
-  // storage duration ('static).
-  explicit X86IdleStates(const x86_idle_states_t* states) {
-    rust_x86_idle_states_init(this, states);
-  }
-  X86IdleStates(const X86IdleStates&) = delete;
-  X86IdleStates& operator=(const X86IdleStates&) = delete;
-  X86IdleStates(X86IdleStates&&) = delete;
-  X86IdleStates& operator=(X86IdleStates&&) = delete;
-
-  // Picks an idle state to enter.
-  X86IdleState* PickIdleState() {
-    return const_cast<X86IdleState*>(rust_x86_idle_states_pick_idle_state(this));
-  }
-  const X86IdleState* PickIdleState() const { return rust_x86_idle_states_pick_idle_state(this); }
-
-  // Callback to call when the system becomes idle.
-  void RecordDuration(zx_duration_t duration) const {
-    rust_x86_idle_states_record_duration(this, duration);
-  }
-
- private:
-  [[maybe_unused]] OpaqueStorage<312, 8> storage_{};
-};
-
-static_assert(sizeof(X86IdleStates) == 312);
-static_assert(alignof(X86IdleStates) == 8);
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_IDLE_STATES_H_
