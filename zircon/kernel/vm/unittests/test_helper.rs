@@ -11,7 +11,7 @@ use crate::vm::arch_vm_aspace::{
 };
 use crate::vm::attribution::{AttributionCounts, FractionalBytes};
 use crate::vm::page::VmPagePtr;
-use crate::vm::page_source::{PageProvider, PageRequest, PageSource, PageSourceProperties};
+use crate::vm::page_source::{PageProvider, PageSource, PageSourceProperties, ProviderRequest};
 use crate::vm::pmm;
 use crate::vm::scanner::AutoVmScannerDisable;
 use crate::vm::vm_aspace::VmAspace;
@@ -68,21 +68,21 @@ impl PageProvider for StubPageProvider {
     /// # Safety
     ///
     /// See [`PageProvider::send_async_request`].
-    unsafe fn send_async_request(&self, _request: &PageRequest) {
+    unsafe fn send_async_request(&self, _request: &ProviderRequest) {
         assert!(self.ignore_requests);
     }
 
     /// # Safety
     ///
     /// See [`PageProvider::clear_async_request`].
-    unsafe fn clear_async_request(&self, _request: &PageRequest) {
+    unsafe fn clear_async_request(&self, _request: &ProviderRequest) {
         assert!(self.ignore_requests);
     }
 
     /// # Safety
     ///
     /// See [`PageProvider::swap_async_request`].
-    unsafe fn swap_async_request(&self, _old: &PageRequest, _new_req: &PageRequest) {
+    unsafe fn swap_async_request(&self, _old: &ProviderRequest, _new_req: &ProviderRequest) {
         assert!(self.ignore_requests);
     }
 

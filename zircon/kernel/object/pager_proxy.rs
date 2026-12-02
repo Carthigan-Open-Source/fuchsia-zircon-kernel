@@ -17,7 +17,8 @@ use crate::ksync_kernel::TrackedMutex;
 use crate::platform_rs::timer::{DurationMono, current_mono_time};
 use crate::vm::page::VmPagePtr;
 use crate::vm::page_source::{
-    PageProvider, PageProviderTag, PageRequest, PageRequestType, PageSource, PageSourceProperties,
+    PageProvider, PageProviderTag, PageRequestType, PageSource, PageSourceProperties,
+    ProviderRequest,
 };
 use crate::vm::vm::{vm_ktrace_duration, vm_ktrace_flow_begin, vm_ktrace_flow_end};
 use boot_options::BootOptions;
@@ -120,12 +121,12 @@ pub struct PagerProxy {
     #[guarded_by(mtx)]
     page_source_closed: bool,
 
-    /// Flag set when there is a pending ZX_PAGER_VMO_COMPLETE message. This serves as a proxy
-    /// for whether or not the port has a reference to packet (as the complete message is the
-    /// last message sent). This flag is used to delay cleanup if `on_close` is called
-    /// while the port still has a reference to packet.
+    /// Progress of the ZX_PAGER_VMO_COMPLETE message. While it is pending (`Queued` or `Active`),
+    /// this serves as a proxy for whether or not the port has a reference to packet (as the
+    /// complete message is the last message sent). This is used to delay cleanup if `on_close` is
+    /// called while the port still has a reference to packet.
     #[guarded_by(mtx)]
-    complete_pending: bool,
+    complete_state: CompleteState,
 
     /// Bool indicating whether or not packet is currently queued in the port.
     #[guarded_by(mtx)]
@@ -146,22 +147,13 @@ pub struct PagerProxy {
     /// busy - this can happen if `clear_async_request` races with a `free` coming from port
     /// dequeue. More details about this race can be found in https://fxbug.dev/42173553.
     #[guarded_by(mtx)]
-    active_request: Option<NonNull<PageRequest>>,
+    active_request: Option<NonNull<ProviderRequest>>,
 
     /// Queue of page_request_t's that have come in while packet is busy. The
     /// head of this queue is sent to the port when packet is freed.
     #[pin]
     #[guarded_by(mtx)]
-    pending_requests: DoublyLinkedList<NonNull<PageRequest>, PageProviderTag>,
-
-    /// PageRequest used for the complete message.
-    ///
-    /// It is never sent to a PageSource, so none of its fields are populated or read; it is only
-    /// compared by address against other request pointers, which needs no lock. Its
-    /// `PageProviderTag` node, which `queue_packet_locked` links into `pending_requests` while
-    /// the packet is busy, is only ever touched through that `mtx`-guarded list.
-    #[pin]
-    complete_request: PageRequest,
+    pending_requests: DoublyLinkedList<NonNull<ProviderRequest>, PageProviderTag>,
 
     /// Back pointer to the PageSource that owns this instance.
     /// The PageSource also has a RefPtr to this object, and so with this being a RefPtr there
@@ -183,6 +175,42 @@ pub struct PagerProxy {
     flow_id: u64,
 }
 
+/// Progress of a `PagerProxy`'s ZX_PAGER_VMO_COMPLETE message, which `on_detach` issues once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompleteState {
+    /// `on_detach` has not been called yet.
+    NotIssued,
+    /// Waiting for `packet` to be freed, after the requests in `pending_requests`.
+    Queued,
+    /// Sent to the port in `packet`, with no `active_request`.
+    Active,
+    /// Freed by the port, or cancelled by `on_dispatcher_close`.
+    Done,
+}
+
+impl CompleteState {
+    /// Returns whether the complete message has been issued but not yet freed or cancelled.
+    fn is_pending(self) -> bool {
+        matches!(self, Self::Queued | Self::Active)
+    }
+
+    /// Advances to `next`, asserting in debug builds that the transition is valid.
+    fn transition(&mut self, next: Self) {
+        debug_assert!(
+            matches!(
+                (*self, next),
+                (Self::NotIssued, Self::Queued | Self::Active)
+                    | (Self::Queued, Self::Active | Self::Done)
+                    | (Self::Active, Self::Done)
+            ),
+            "invalid CompleteState transition: {:?} -> {:?}",
+            *self,
+            next,
+        );
+        *self = next;
+    }
+}
+
 // SAFETY: All mutable state is guarded by `mtx`, except for `packet`, which is only written while
 // `packet_busy` is false (under `mtx`) and is otherwise only touched by the port it is queued on,
 // and `node`, which is only linked, unlinked and traversed under the owning `PagerDispatcher`'s
@@ -200,7 +228,7 @@ impl PinnedDrop for PagerProxy {
         let this = self.project();
         // In error paths shortly after construction, we can destruct without page_source_closed
         // becoming true.
-        debug_assert!(!*this.complete_pending.get_inner_mut());
+        debug_assert!(!this.complete_state.get_inner_mut().is_pending());
         // We vend out a raw pointer to ourselves in the form of being the allocator for our
         // internal PortPacket. Ensure that the packet is not somehow still in use, and that a
         // PortDispatcher would therefore not be able to call free.
@@ -298,7 +326,7 @@ impl PagerProxy {
             key,
             options,
             page_source_closed: false.into(),
-            complete_pending: false.into(),
+            complete_state: CompleteState::NotIssued.into(),
             packet_busy: false.into(),
             // `this` has the provenance of the whole `PagerProxy` allocation, so `free_packet` can
             // recover the proxy from this pointer to its `allocator` and release what may be the
@@ -311,7 +339,6 @@ impl PagerProxy {
             )),
             active_request: None.into(),
             pending_requests <- kcell_init(DoublyLinkedList::new()),
-            complete_request <- PageRequest::new(),
             page_source: None.into(),
             last_overtime_dump: ZX_TIME_INFINITE_PAST.into(),
             flow_id: 0.into(),
@@ -331,30 +358,25 @@ impl PagerProxy {
     fn queue_packet_locked(
         &self,
         token: &mut LockToken<'_, PagerProxyMtxClass>,
-        request: NonNull<PageRequest>,
+        request: NonNull<ProviderRequest>,
     ) {
-        // SAFETY: `token` proves that `self.mtx` is held.
-        let mut locked = unsafe { self.guard_mtx_mut(token) };
-        if *locked.packet_busy() {
-            // SAFETY: `request` is not in any `PageProviderTag` list, and is either owned by the
-            // provider and remains live until it is taken back by the PageSource (under `mtx`), or
-            // is the complete request, which lives as long as this proxy.
-            unsafe { locked.pending_requests_mut().push_back_raw(request) };
-            return;
-        }
+        let (cmd, offset, length) = {
+            // SAFETY: `token` proves that `self.mtx` is held.
+            let mut locked = unsafe { self.guard_mtx_mut(token) };
+            if *locked.packet_busy() {
+                // SAFETY: `request` is not in any `PageProviderTag` list, and is owned by the
+                // provider and remains live until it is taken back by the PageSource (under `mtx`).
+                unsafe { locked.pending_requests_mut().push_back_raw(request) };
+                return;
+            }
 
-        debug_assert!(locked.active_request().is_none());
-        *locked.packet_busy_mut() = true;
-        *locked.active_request_mut() = Some(request);
+            debug_assert!(locked.active_request().is_none());
+            *locked.active_request_mut() = Some(request);
 
-        let offset;
-        let length;
-        let cmd;
-        if request != NonNull::from(&self.complete_request) {
             // SAFETY: The provider owns `request`, which remains live until it is taken back by the
             // PageSource (under `mtx`).
             let request = unsafe { request.as_ref() };
-            cmd = match Self::get_request_type(request) {
+            let cmd = match request.request_type() {
                 PageRequestType::Read => zx_page_request_command_t::ZX_PAGER_VMO_READ,
                 PageRequestType::Dirty => {
                     debug_assert!((self.options & PagerProxy::TRAP_DIRTY) != 0);
@@ -363,8 +385,8 @@ impl PagerProxy {
                 // Not reached
                 _ => panic!("unexpected page request type"),
             };
-            offset = Self::get_request_offset(request);
-            length = Self::get_request_len(request);
+            let offset = request.offset();
+            let length = request.len();
 
             // The vm subsystem should guarantee this
             debug_assert!(offset.checked_add(length).is_some());
@@ -378,18 +400,53 @@ impl PagerProxy {
             vm_ktrace_duration!(
                 1,
                 "page_request_queue",
-                "vmo_id" => Self::get_request_vmo_id(request),
+                "vmo_id" => request.vmo_id(),
                 "offset" => offset,
                 "length" => length,
-                "type" => request_type_label(Self::get_request_type(request))
+                "type" => request_type_label(request.request_type())
             );
             vm_ktrace_flow_begin!(1, "page_request_queue", *locked.flow_id());
-        } else {
-            offset = 0;
-            length = 0;
-            cmd = zx_page_request_command_t::ZX_PAGER_VMO_COMPLETE;
-        }
+            *locked.packet_busy_mut() = true;
+            (cmd, offset, length)
+        };
+        // SAFETY: `token` proves that `self.mtx` is held, `packet_busy` was false and has just been
+        // set to true above, and the proxy is not destroyed while `packet_busy` is true.
+        unsafe { self.send_packet_locked(cmd, offset, length) };
+    }
 
+    /// Queues the ZX_PAGER_VMO_COMPLETE message, either sending it to the port or, if `packet` is
+    /// busy, marking it to be sent once `packet` is freed and `pending_requests` is empty.
+    ///
+    /// The complete message is sent at most once per `PagerProxy`, so keep this out of line.
+    #[cold]
+    #[inline(never)]
+    fn queue_complete_locked(&self, token: &mut LockToken<'_, PagerProxyMtxClass>) {
+        {
+            // SAFETY: `token` proves that `self.mtx` is held.
+            let mut locked = unsafe { self.guard_mtx_mut(token) };
+            if *locked.packet_busy() {
+                locked.complete_state_mut().transition(CompleteState::Queued);
+                return;
+            }
+            debug_assert!(locked.active_request().is_none());
+            locked.complete_state_mut().transition(CompleteState::Active);
+            *locked.packet_busy_mut() = true;
+        }
+        // SAFETY: `token` proves that `self.mtx` is held, `packet_busy` was false and has just been
+        // set to true above, and the proxy is not destroyed while `packet_busy` is true.
+        unsafe { self.send_packet_locked(zx_page_request_command_t::ZX_PAGER_VMO_COMPLETE, 0, 0) };
+    }
+
+    /// Sends a page request packet with `cmd`, `offset` and `length` to the port.
+    ///
+    /// # Safety
+    ///
+    /// * `self.mtx` must be held.
+    /// * `packet` must not be queued in `port`: the caller must have observed `packet_busy` as
+    ///   false and set it to true before calling.
+    /// * `self` must remain live until `port` frees `packet` (through `free_packet`) or it is
+    ///   cancelled.
+    unsafe fn send_packet_locked(&self, cmd: zx_page_request_command_t, offset: u64, length: u64) {
         let packet = zx_port_packet_t {
             key: self.key,
             packet_type: zx_packet_type_t::ZX_PKT_TYPE_PAGE_REQUEST,
@@ -402,16 +459,15 @@ impl PagerProxy {
             }),
         };
 
-        // SAFETY: `packet` is not queued in the port (`packet_busy` was false and `mtx` is held),
-        // so there are no concurrent accesses.
+        // SAFETY: The caller guarantees that `packet` is not queued in the port (it observed
+        // `packet_busy` as false with `mtx` held), so there are no concurrent accesses.
         unsafe { (*self.packet.get()).set_packet(&packet) };
 
         // We can treat ZX_ERR_BAD_HANDLE as if the packet was queued
         // but the pager service never responds.
         // TODO: Bypass the port's max queued packet count to prevent ZX_ERR_SHOULD_WAIT
-        // SAFETY: `packet` is not linked in any list, and it remains live until the port frees it
-        // through `free_packet` or it is cancelled, as the proxy is not destroyed while
-        // `packet_busy` is true.
+        // SAFETY: `packet` is not linked in any list, and the caller guarantees that it remains
+        // live until the port frees it through `free_packet` or it is cancelled.
         assert!(unsafe { self.port.queue(self.packet_ptr()) } != Err(Status::SHOULD_WAIT));
     }
 
@@ -426,9 +482,8 @@ impl PagerProxy {
 
         // The PagerDispatcher is going away and there won't be a way to service any pager
         // requests. Close the PageSource from our end so that no more requests can be sent. Closing
-        // the PageSource will clear/cancel any outstanding requests that it had forwarded, i.e. any
-        // requests except the complete request (which is owned by us and is not visible to the
-        // PageSource).
+        // the PageSource will clear/cancel any outstanding requests that it had forwarded (the
+        // complete message is not a request and is not visible to the PageSource).
         if !*guard.page_source_closed() {
             // page_source is only reset to None if we already closed it.
             debug_assert!(guard.page_source().is_some());
@@ -447,12 +502,12 @@ impl PagerProxy {
         // indefinitely until messages are read, instead we want to cancel everything as soon as
         // possible to avoid memory leaks. Therefore we will attempt to cancel any queued final
         // packet.
-        if *guard.complete_pending() {
+        if guard.complete_state().is_pending() {
             // SAFETY: `packet` is a member of this live proxy, and is only ever queued in `port`.
             if unsafe { self.port.cancel_queued_packet(self.packet.get()) } {
                 // We successfully cancelled the message, so we don't have to worry about
                 // free being called, and can immediately break the refptr cycle.
-                *guard.as_mut().complete_pending_mut() = false;
+                guard.as_mut().complete_state_mut().transition(CompleteState::Done);
             } else {
                 // If we failed to cancel the message, then there is a pending call to
                 // free. It will cleanup the RefPtr cycle, although only if
@@ -514,12 +569,11 @@ impl PagerProxy {
         let self_ref = unsafe { this.as_ref() };
         let mut deferred = DeferredRelease::default();
         ksync::lock!(let mut guard = self_ref.lock_mtx());
-        let active_request = *guard.active_request();
-        if active_request != Some(NonNull::from(&self_ref.complete_request)) {
+        if *guard.complete_state() != CompleteState::Active {
             // Hold a strong reference across the unlock so that if `on_packet_freed_locked`
-            // queues `complete_request` while `page_source_closed` is already true, another thread
-            // cannot dequeue and free `complete_request` and destroy this proxy before `guard`
-            // finishes unlocking `mtx`.
+            // sends the complete message while `page_source_closed` is already true, another
+            // thread cannot dequeue and free it and destroy this proxy before `guard` finishes
+            // unlocking `mtx`.
             RefPtr::add_ref(self_ref);
             // SAFETY: `add_ref` above took the reference this `RefPtr` owns. It is made from
             // `this` rather than `self_ref` because it may be the last reference to the proxy,
@@ -528,7 +582,7 @@ impl PagerProxy {
             // This request is still active, i.e. it has not been taken back by the PageSource
             // with clear_async_request. So we are responsible for relinquishing ownership of
             // the request.
-            if let Some(active_request) = active_request {
+            if let Some(active_request) = *guard.active_request() {
                 // SAFETY: The provider owns the active request, which remains live until it is
                 // taken back by the PageSource (under `mtx`).
                 let active_request = unsafe { active_request.as_ref() };
@@ -536,22 +590,22 @@ impl PagerProxy {
                 vm_ktrace_duration!(
                     1,
                     "page_request_queue",
-                    "vmo_id" => Self::get_request_vmo_id(active_request),
-                    "offset" => Self::get_request_offset(active_request),
-                    "length" => Self::get_request_len(active_request),
-                    "type" => request_type_label(Self::get_request_type(active_request))
+                    "vmo_id" => active_request.vmo_id(),
+                    "offset" => active_request.offset(),
+                    "length" => active_request.len(),
+                    "type" => request_type_label(active_request.request_type())
                 );
                 vm_ktrace_flow_end!(1, "page_request_queue", *guard.flow_id());
                 *guard.as_mut().active_request_mut() = None;
             }
             self_ref.on_packet_freed_locked(guard.as_mut().token_mut());
         } else {
-            // Freeing the complete_request indicates we have completed a pending action that
+            // Freeing the complete message indicates we have completed a pending action that
             // might have been delaying cleanup.
-            *guard.as_mut().complete_pending_mut() = false;
+            guard.as_mut().complete_state_mut().transition(CompleteState::Done);
             // Should be nothing else queued.
             debug_assert!(guard.pending_requests().is_empty());
-            *guard.as_mut().active_request_mut() = None;
+            debug_assert!(guard.active_request().is_none());
             *guard.as_mut().packet_busy_mut() = false;
             // If the source is closed, we need to do delayed cleanup. Make sure we are not
             // still in the pager's proxy list (if the pager is not closed yet), and then break
@@ -587,8 +641,8 @@ impl PagerProxy {
                 deferred.src = guard.as_mut().page_source_mut().take();
             } else {
                 // Hold a strong reference across the unlock so another thread cannot race to close
-                // the page source and destroy this `PagerProxy` (and `complete_request`)
-                // after `complete_pending` was cleared above but before `free` returns.
+                // the page source and destroy this `PagerProxy` after `complete_state` was set to
+                // `Done` above but before `free` returns.
                 RefPtr::add_ref(self_ref);
                 // SAFETY: As above, `add_ref` took the reference this `RefPtr` owns, and `this`
                 // has the provenance needed to free the proxy if it is the last one.
@@ -599,19 +653,24 @@ impl PagerProxy {
     }
 
     /// Called when the packet becomes free. If pending_requests is non-empty, queues the
-    /// next request.
+    /// next request, otherwise sends the complete message if it is queued.
     fn on_packet_freed_locked(&self, token: &mut LockToken<'_, PagerProxyMtxClass>) {
-        let next = {
+        let (next, complete_queued) = {
             // SAFETY: `token` proves that `self.mtx` is held.
             let mut locked = unsafe { self.guard_mtx_mut(token) };
             // We are here because the active request has been freed. And packet_busy is still
             // true, so no new request will have become active yet.
             debug_assert!(locked.active_request().is_none());
             *locked.packet_busy_mut() = false;
-            locked.pending_requests_mut().pop_front()
+            (
+                locked.pending_requests_mut().pop_front(),
+                *locked.complete_state() == CompleteState::Queued,
+            )
         };
         if let Some(next) = next {
             self.queue_packet_locked(token, next);
+        } else if complete_queued {
+            self.queue_complete_locked(token);
         }
     }
 
@@ -694,7 +753,7 @@ impl PageProvider for PagerProxy {
     /// # Safety
     ///
     /// See [`PageProvider::send_async_request`].
-    unsafe fn send_async_request(&self, request: &PageRequest) {
+    unsafe fn send_async_request(&self, request: &ProviderRequest) {
         ksync::lock!(let mut guard = self.lock_mtx());
         assert!(!*guard.page_source_closed());
 
@@ -707,24 +766,22 @@ impl PageProvider for PagerProxy {
     /// # Safety
     ///
     /// See [`PageProvider::clear_async_request`].
-    unsafe fn clear_async_request(&self, request: &PageRequest) {
+    unsafe fn clear_async_request(&self, request: &ProviderRequest) {
         ksync::lock!(let mut guard = self.lock_mtx());
         assert!(!*guard.page_source_closed());
 
         let request_ptr = NonNull::from(request);
         if *guard.active_request() == Some(request_ptr) {
-            if request_ptr != NonNull::from(&self.complete_request) {
-                // Trace flow events require an enclosing duration.
-                vm_ktrace_duration!(
-                    1,
-                    "page_request_queue",
-                    "vmo_id" => Self::get_request_vmo_id(request),
-                    "offset" => Self::get_request_offset(request),
-                    "length" => Self::get_request_len(request),
-                    "type" => request_type_label(Self::get_request_type(request))
-                );
-                vm_ktrace_flow_end!(1, "page_request_queue", *guard.flow_id());
-            }
+            // Trace flow events require an enclosing duration.
+            vm_ktrace_duration!(
+                1,
+                "page_request_queue",
+                "vmo_id" => request.vmo_id(),
+                "offset" => request.offset(),
+                "length" => request.len(),
+                "type" => request_type_label(request.request_type())
+            );
+            vm_ktrace_flow_end!(1, "page_request_queue", *guard.flow_id());
             // This request is being taken back by the PageSource, so we can't hold a reference to
             // it anymore. This will remain None until on_packet_freed_locked is called (and a new
             // packet gets queued as a result), either by us here below or by free,
@@ -750,7 +807,7 @@ impl PageProvider for PagerProxy {
     /// # Safety
     ///
     /// See [`PageProvider::swap_async_request`].
-    unsafe fn swap_async_request(&self, old: &PageRequest, new_req: &PageRequest) {
+    unsafe fn swap_async_request(&self, old: &ProviderRequest, new_req: &ProviderRequest) {
         ksync::lock!(let mut guard = self.lock_mtx());
         assert!(!*guard.page_source_closed());
 
@@ -788,8 +845,8 @@ impl PageProvider for PagerProxy {
         ksync::lock!(let mut guard = self.lock_mtx());
         assert!(!*guard.page_source_closed());
 
-        *guard.as_mut().complete_pending_mut() = true;
-        self.queue_packet_locked(guard.as_mut().token_mut(), NonNull::from(&self.complete_request));
+        assert_eq!(*guard.complete_state(), CompleteState::NotIssued, "on_detach called twice");
+        self.queue_complete_locked(guard.as_mut().token_mut());
     }
 
     /// After `on_close` is called, no more page requests will be sent, cleared or swapped.
@@ -811,7 +868,7 @@ impl PageProvider for PagerProxy {
         // perform final delayed clean up later. The PageSource is closing, so it won't need to send
         // us any more requests. The PagerDispatcher doesn't need to refer to us anymore as we won't
         // be queueing any more pager requests.
-        if !*guard.complete_pending() {
+        if !guard.complete_state().is_pending() {
             // We know PagerDispatcher::on_zero_handles hasn't been invoked, since that would
             // have already closed this pager proxy via on_dispatcher_close. Therefore we are free
             // to immediately clean up.
@@ -981,56 +1038,55 @@ impl PageProvider for PagerProxy {
             u8::from(*guard.page_source_closed()),
             u8::from(guard.pager().is_none()),
             u8::from(*guard.packet_busy()),
-            u8::from(*guard.complete_pending())
+            u8::from(guard.complete_state().is_pending())
         );
 
         match *guard.active_request() {
             Some(active_request) => {
-                if active_request != NonNull::from(&self.complete_request) {
-                    // SAFETY: The provider owns the active request, which remains live until it is
-                    // taken back by the PageSource (under `mtx`).
-                    let active_request = unsafe { active_request.as_ref() };
-                    let offset = Self::get_request_offset(active_request);
-                    dump::emit!(
-                        printer,
-                        "  active {} request on pager port [0x{:x}, 0x{:x}) (port koid 0x{:x})",
-                        Self::get_request_type(active_request),
-                        offset,
-                        offset.wrapping_add(Self::get_request_len(active_request)),
-                        self.port.get_koid()
-                    );
-                } else {
-                    dump::emit!(
-                        printer,
-                        "  active COMPLETE request on pager port (port koid 0x{:x})",
-                        self.port.get_koid()
-                    );
-                }
+                // SAFETY: The provider owns the active request, which remains live until it is
+                // taken back by the PageSource (under `mtx`).
+                let active_request = unsafe { active_request.as_ref() };
+                let offset = active_request.offset();
+                dump::emit!(
+                    printer,
+                    "  active {} request on pager port [0x{:x}, 0x{:x}) (port koid 0x{:x})",
+                    active_request.request_type(),
+                    offset,
+                    offset.wrapping_add(active_request.len()),
+                    self.port.get_koid()
+                );
+            }
+            None if *guard.complete_state() == CompleteState::Active => {
+                dump::emit!(
+                    printer,
+                    "  active COMPLETE request on pager port (port koid 0x{:x})",
+                    self.port.get_koid()
+                );
             }
             None => {
                 dump::emit!(printer, "  no active request on pager port");
             }
         }
 
-        if guard.pending_requests().is_empty() {
+        let complete_queued = *guard.complete_state() == CompleteState::Queued;
+        if guard.pending_requests().is_empty() && !complete_queued {
             dump::emit!(printer, "  no pending requests to queue on pager port");
             return;
         }
 
         printer.begin_list(max_items as usize);
         for req in guard.pending_requests().iter() {
-            if NonNull::from(req) != NonNull::from(&self.complete_request) {
-                let offset = Self::get_request_offset(req);
-                dump::emit!(
-                    printer,
-                    "  pending {} req to queue on pager port [0x{:x}, 0x{:x})",
-                    Self::get_request_type(req),
-                    offset,
-                    offset.wrapping_add(Self::get_request_len(req))
-                );
-            } else {
-                dump::emit!(printer, "  pending COMPLETE request to queue on pager port");
-            }
+            let offset = req.offset();
+            dump::emit!(
+                printer,
+                "  pending {} req to queue on pager port [0x{:x}, 0x{:x})",
+                req.request_type(),
+                offset,
+                offset.wrapping_add(req.len())
+            );
+        }
+        if complete_queued {
+            dump::emit!(printer, "  pending COMPLETE request to queue on pager port");
         }
         printer.end_list();
     }

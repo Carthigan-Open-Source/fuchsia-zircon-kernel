@@ -189,8 +189,8 @@ struct PageSourceTag;
 
 /// Tag for the list owned by the page provider, for tracking outstanding requests.
 ///
-/// `PageRequest`s are owned by their callers, so lists of this tag hold unmanaged pointers and do
-/// not keep their members alive.
+/// `PageRequest`s are owned by their callers, so lists of this tag hold unmanaged pointers to
+/// `ProviderRequest`s and do not keep their members alive.
 pub struct PageProviderTag;
 
 /// The lock class of `PageSource::page_source_mtx`.
@@ -292,9 +292,9 @@ pub struct PageRequest {
     #[dll_node(tag = PageSourceTag)]
     overlap_node: DoublyLinkedListNode<PageRequest>,
 
+    /// The part of this request that is lent to the `PageProvider`, see `ProviderRequest`.
     #[pin]
-    #[dll_node(tag = PageProviderTag)]
-    provider_node: DoublyLinkedListNode<PageRequest>,
+    provider: ProviderRequest,
 
     /// Event signaled when the request is fulfilled.
     #[pin]
@@ -309,27 +309,6 @@ pub struct PageRequest {
     // `Event::signal_worker`. It only transitions to `None` after the request is inactive and
     // synchronized with its previous `PageSource`.
     src: UnsafeCell<Option<RefPtr<PageSource>>>,
-
-    /// PageRequests are active if offset is not `u64::MAX`. In an inactive request, the
-    /// only other valid field is src. Whilst a request is with a PageProvider (i.e.
-    /// `send_async_request` has been called), these fields must be kept constant so the
-    /// PageProvider can read them. Once the request has been cleared either by
-    /// `swap_async_request` or `clear_async_request` they can be modified again. The
-    /// `provider_owned` bool is used for assertions to validate this flow, but otherwise has
-    /// no functional affect.
-    ///
-    /// `offset`, `len`, `vmo_id`, `type_`, and `provider_owned` use `Ordering::Relaxed`
-    /// atomics because safe [`PageProvider`] accessors and ktrace instrumentation read them
-    /// through `&PageRequest` without holding `page_source_mtx`, while `offset` is also polled
-    /// in `is_initialized()` before acquiring `page_source_mtx`. Causal ordering comes from
-    /// the locks on the handoff paths (`page_source_mtx` and the provider's lock across
-    /// `send_async_request`, `swap_async_request`, and `clear_async_request`; the wait queue
-    /// lock inside `Event::signal_worker` and `Event::wait_worker` on completion; and
-    /// re-checking `is_initialized()` under `page_source_mtx` on cancellation or reuse).
-    offset: AtomicU64,
-
-    /// The total length of the request.
-    len: AtomicU64,
 
     /// The offset into the request at which the event should next be signaled. This is request
     /// relative, so a value of 0 indicates that it should be signaled when the page at offset is
@@ -346,9 +325,6 @@ pub struct PageRequest {
     /// worth the complexity of tracking it.
     pending_size: SourceLocked<u64>,
 
-    /// The vmobject this page request is for.
-    vmo_id: AtomicU64,
-
     /// The name of the vmobject this page request is for.
     vmo_name: SourceLocked<[c_char; 8]>,
 
@@ -361,11 +337,6 @@ pub struct PageRequest {
     /// request so that any partially provided pages can be processed.
     complete_status: SourceLocked<zx_status_t>,
 
-    /// The type of the page request.
-    ///
-    /// Always holds a valid [`PageRequestType`] discriminant (`< PageRequestType::COUNT as u32`).
-    type_: AtomicU32,
-
     /// Set on construction if the user of the PageRequest supports, and wants to be, woken early.
     /// If this is true then wake_offset will be set to zero when a request is initialized. Early
     /// waking is intended to allow for an optimization under the assumption that large requests
@@ -377,9 +348,6 @@ pub struct PageRequest {
     ///
     /// Wrapped in `UnsafeCell` so `PageRequest` contains zero `Freeze` bytes.
     early_wake: UnsafeCell<bool>,
-
-    /// See `offset`.
-    provider_owned: AtomicBool,
 }
 
 // SAFETY: A `PageRequest` is owned by a single caller thread at a time (`!Sync`), while
@@ -427,20 +395,15 @@ impl PageRequest {
         pin_init!(Self {
             tree_node: WavlTreeNode::new(),
             overlap_node: DoublyLinkedListNode::new(),
-            provider_node: DoublyLinkedListNode::new(),
+            provider <- ProviderRequest::new(),
             event <- AutounsignalEvent::init_unsignaled(),
             src: UnsafeCell::new(None),
-            offset: AtomicU64::new(u64::MAX),
-            len: AtomicU64::new(0),
             wake_offset: SourceLocked::new(u64::MAX),
             pending_size: SourceLocked::new(0),
-            vmo_id: AtomicU64::new(0),
             vmo_name: SourceLocked::new([0; 8]),
             overlap <- SourceLocked::pin_init(DoublyLinkedList::new()),
             complete_status: SourceLocked::new(ZX_OK),
-            type_: AtomicU32::new(PageRequestType::Read as u32),
             early_wake: UnsafeCell::new(early_wake),
-            provider_owned: AtomicBool::new(false),
         })
     }
 
@@ -453,25 +416,28 @@ impl PageRequest {
 
     /// Returns the current offset of the request, which is `u64::MAX` for inactive requests.
     fn cur_offset(&self) -> u64 {
-        self.offset.load(Ordering::Relaxed)
+        self.provider.offset.load(Ordering::Relaxed)
     }
 
     /// Returns the current length of the request.
     fn cur_len(&self) -> u64 {
-        self.len.load(Ordering::Relaxed)
+        self.provider.len.load(Ordering::Relaxed)
     }
 
     /// Returns the current type of the request.
     #[inline]
     fn cur_type(&self) -> PageRequestType {
-        // SAFETY: `type_` is initialized to `PageRequestType::Read as u32` and only ever written
-        // with valid `PageRequestType` discriminants in `init`.
-        unsafe { PageRequestType::from_u32_unchecked(self.type_.load(Ordering::Relaxed)) }
+        self.provider.cur_type()
+    }
+
+    /// Returns the id of the VMO the request is for.
+    fn cur_vmo_id(&self) -> u64 {
+        self.provider.vmo_id.load(Ordering::Relaxed)
     }
 
     /// Returns whether the request is currently owned by a `PageProvider`.
     fn is_provider_owned(&self) -> bool {
-        self.provider_owned.load(Ordering::Relaxed)
+        self.provider.is_provider_owned()
     }
 
     /// Returns whether this request is in a `PageSourceTag` list.
@@ -486,8 +452,8 @@ impl PageRequest {
     /// The caller must ensure `self`'s `PageProviderTag` node is not concurrently modified (either
     /// by holding the associated `PageSource`'s `page_source_mtx` while
     /// `!self.is_provider_owned()`, or by holding the owning `PageProvider`'s lock).
-    pub unsafe fn in_container(&self) -> bool {
-        DoublyLinkedListContainable::<PageRequest, PageProviderTag>::get_node(self).in_container()
+    unsafe fn in_provider_list(&self) -> bool {
+        self.provider.provider_node.in_container()
     }
 
     /// PageRequests are initialized separately to being constructed to facilitate any PageSource
@@ -507,15 +473,15 @@ impl PageRequest {
     ) {
         let this = self.get_ref();
         debug_assert!(!this.is_initialized());
-        this.vmo_id.store(vmo_debug_info.vmo_id, Ordering::Relaxed);
+        this.provider.vmo_id.store(vmo_debug_info.vmo_id, Ordering::Relaxed);
         this.vmo_name.set(token, vmo_debug_info.vmo_name);
-        this.len.store(0, Ordering::Relaxed);
-        this.offset.store(offset, Ordering::Relaxed);
+        this.provider.len.store(0, Ordering::Relaxed);
+        this.provider.offset.store(offset, Ordering::Relaxed);
         if this.is_early_wake() {
             this.wake_offset.set(token, 0);
         }
         debug_assert!((ty as usize) < PageRequestType::COUNT);
-        this.type_.store(ty as u32, Ordering::Relaxed);
+        this.provider.type_.store(ty as u32, Ordering::Relaxed);
         // SAFETY: `PageRequest` is `!Sync`, so only the owning thread accesses `src`, and no
         // borrow of `src` is live across this assignment.
         unsafe { *this.src.get() = Some(src) };
@@ -599,7 +565,7 @@ impl PageRequest {
             oom_ktrace_duration!(
                 1,
                 "page_request_wait",
-                "vmo_id" => this.vmo_id.load(Ordering::Relaxed),
+                "vmo_id" => this.cur_vmo_id(),
                 "offset" => this.cur_offset(),
                 "length" => this.cur_len(),
                 "type" => if this.cur_type() == PageRequestType::Read {
@@ -664,59 +630,125 @@ impl PageRequest {
     }
 }
 
+/// The part of a `PageRequest` that its `PageSource` lends to its `PageProvider`.
+///
+/// `PageSource` hands a request to its provider before calling `send_async_request(request)` (or
+/// `swap_async_request` with it as `new_req`) and takes it back once `clear_async_request(request)`
+/// (or `swap_async_request` with it as `old`) returns, and only modifies a request's type, offset,
+/// length and VMO id while it is not owned by the provider. Every `ProviderRequest` is embedded in
+/// a `PageRequest`, and only `PageSource` passes a `&ProviderRequest` to a provider, inside that
+/// window, so holding one is the capability to read those fields; providers may store
+/// `NonNull<ProviderRequest>`s and link them into `PageProviderTag` lists for as long as they own
+/// the request.
+#[derive(DoublyLinkedListContainable)]
+#[pin_data]
+#[repr(C)]
+pub struct ProviderRequest {
+    #[pin]
+    #[dll_node(tag = PageProviderTag)]
+    provider_node: DoublyLinkedListNode<ProviderRequest>,
+
+    /// PageRequests are active if offset is not `u64::MAX`. In an inactive request, the
+    /// only other valid field is src. Whilst a request is with a PageProvider (i.e.
+    /// `send_async_request` has been called), these fields must be kept constant so the
+    /// PageProvider can read them. Once the request has been cleared either by
+    /// `swap_async_request` or `clear_async_request` they can be modified again. The
+    /// `provider_owned` bool is used for assertions to validate this flow, but otherwise has
+    /// no functional affect.
+    ///
+    /// `offset`, `len`, `vmo_id`, `type_`, and `provider_owned` use `Ordering::Relaxed`
+    /// atomics because the safe accessors below and ktrace instrumentation read them without
+    /// holding `page_source_mtx`, while `offset` is also polled in `PageRequest::is_initialized()`
+    /// before acquiring `page_source_mtx`. Causal ordering comes from the locks on the handoff
+    /// paths (`page_source_mtx` and the provider's lock across `send_async_request`,
+    /// `swap_async_request`, and `clear_async_request`; the wait queue lock inside
+    /// `Event::signal_worker` and `Event::wait_worker` on completion; and re-checking
+    /// `is_initialized()` under `page_source_mtx` on cancellation or reuse).
+    offset: AtomicU64,
+
+    /// The total length of the request.
+    len: AtomicU64,
+
+    /// The vmobject this page request is for.
+    vmo_id: AtomicU64,
+
+    /// The type of the page request.
+    ///
+    /// Always holds a valid [`PageRequestType`] discriminant (`< PageRequestType::COUNT as u32`).
+    type_: AtomicU32,
+
+    /// See `offset`.
+    provider_owned: AtomicBool,
+}
+
+impl ProviderRequest {
+    /// Returns an in-place initializer for the `provider` part of a new `PageRequest`.
+    fn new() -> impl PinInit<Self, Infallible> {
+        pin_init!(Self {
+            provider_node: DoublyLinkedListNode::new(),
+            offset: AtomicU64::new(u64::MAX),
+            len: AtomicU64::new(0),
+            vmo_id: AtomicU64::new(0),
+            type_: AtomicU32::new(PageRequestType::Read as u32),
+            provider_owned: AtomicBool::new(false),
+        })
+    }
+
+    /// Returns the current type of the request.
+    #[inline]
+    fn cur_type(&self) -> PageRequestType {
+        // SAFETY: `type_` is initialized to `PageRequestType::Read as u32` and only ever written
+        // with valid `PageRequestType` discriminants in `PageRequest::init`.
+        unsafe { PageRequestType::from_u32_unchecked(self.type_.load(Ordering::Relaxed)) }
+    }
+
+    /// Returns whether the request is currently owned by a `PageProvider`.
+    fn is_provider_owned(&self) -> bool {
+        self.provider_owned.load(Ordering::Relaxed)
+    }
+
+    /// Returns the type of the request.
+    #[inline]
+    pub fn request_type(&self) -> PageRequestType {
+        debug_assert!(self.is_provider_owned());
+        self.cur_type()
+    }
+
+    /// Returns the offset of the request.
+    #[inline]
+    pub fn offset(&self) -> u64 {
+        debug_assert!(self.is_provider_owned());
+        self.offset.load(Ordering::Relaxed)
+    }
+
+    /// Returns the length of the request.
+    #[allow(clippy::len_without_is_empty)] // The request's length, not a collection size.
+    #[inline]
+    pub fn len(&self) -> u64 {
+        debug_assert!(self.is_provider_owned());
+        self.len.load(Ordering::Relaxed)
+    }
+
+    /// Returns the id of the VMO the request is for.
+    #[inline]
+    pub fn vmo_id(&self) -> u64 {
+        debug_assert!(self.is_provider_owned());
+        self.vmo_id.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether this request is currently in a `PageProviderTag` list.
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold the lock of the `PageProvider` that owns this request, which
+    /// serializes modifications of its `PageProviderTag` node.
+    pub unsafe fn in_container(&self) -> bool {
+        self.provider_node.in_container()
+    }
+}
+
 /// Interface for providing pages to a VMO through page requests.
 pub trait PageProvider: HasRefCount + Send + Sync {
-    // Methods a PageProvider implementation can use to retrieve fields from a PageRequest.
-
-    /// Returns the type of `request`.
-    ///
-    /// `request` must currently be owned by the calling provider: `PageSource` hands a request to
-    /// the provider before calling `send_async_request(request)` (or `swap_async_request` with it
-    /// as `new_req`) and takes it back once `clear_async_request(request)` (or `swap_async_request`
-    /// with it as `old`) returns, and only modifies a request's type, offset, length and VMO id
-    /// while it is not owned by the provider.
-    #[inline]
-    fn get_request_type(request: &PageRequest) -> PageRequestType
-    where
-        Self: Sized,
-    {
-        debug_assert!(request.is_provider_owned());
-        request.cur_type()
-    }
-
-    /// Returns the offset of `request`, which must currently be owned by the calling provider (see
-    /// [`PageProvider::get_request_type`]).
-    #[inline]
-    fn get_request_offset(request: &PageRequest) -> u64
-    where
-        Self: Sized,
-    {
-        debug_assert!(request.is_provider_owned());
-        request.cur_offset()
-    }
-
-    /// Returns the length of `request`, which must currently be owned by the calling provider (see
-    /// [`PageProvider::get_request_type`]).
-    #[inline]
-    fn get_request_len(request: &PageRequest) -> u64
-    where
-        Self: Sized,
-    {
-        debug_assert!(request.is_provider_owned());
-        request.cur_len()
-    }
-
-    /// Returns the id of the VMO `request` is for. `request` must currently be owned by the calling
-    /// provider (see [`PageProvider::get_request_type`]).
-    #[inline]
-    fn get_request_vmo_id(request: &PageRequest) -> u64
-    where
-        Self: Sized,
-    {
-        debug_assert!(request.is_provider_owned());
-        request.vmo_id.load(Ordering::Relaxed)
-    }
-
     /// The returned properties can assumed to be const and never change. As such the caller may
     /// cache them.
     ///
@@ -735,7 +767,7 @@ pub trait PageProvider: HasRefCount + Send + Sync {
     /// `PageProviderTag` list, and must remain live, pinned at the same address, and owned by this
     /// provider until it is cleared with `clear_async_request` or replaced with
     /// `swap_async_request`.
-    unsafe fn send_async_request(&self, request: &PageRequest);
+    unsafe fn send_async_request(&self, request: &ProviderRequest);
 
     /// Informs the backing source that a page request has been fulfilled. This
     /// must be called for all requests that are raised.
@@ -744,7 +776,7 @@ pub trait PageProvider: HasRefCount + Send + Sync {
     ///
     /// This provider must not have been closed, and `request` must currently be owned by this
     /// provider (sent via `send_async_request` or `swap_async_request` and not yet cleared).
-    unsafe fn clear_async_request(&self, request: &PageRequest);
+    unsafe fn clear_async_request(&self, request: &ProviderRequest);
 
     /// Swaps the backing memory for a request. Assumes that `old`
     /// and `new_req` have the same type, offset, and length.
@@ -755,7 +787,7 @@ pub trait PageProvider: HasRefCount + Send + Sync {
     /// and `new_req` must not be in any `PageProviderTag` list and must remain live, pinned at the
     /// same address, and owned by this provider until it is cleared with `clear_async_request` or
     /// replaced with `swap_async_request`.
-    unsafe fn swap_async_request(&self, old: &PageRequest, new_req: &PageRequest);
+    unsafe fn swap_async_request(&self, old: &ProviderRequest, new_req: &ProviderRequest);
 
     /// Frees `pages`.
     /// This will assert unless is_handling_free is true, in which case this will make the pages
@@ -1353,7 +1385,7 @@ impl PageSource {
                     printer,
                     "  vmo <{}>/k{} {} req [0x{:x}, 0x{:x}) pending 0x{:x} overlap {} {}",
                     name_prefix(zerocopy::IntoBytes::as_bytes(&name)),
-                    req.vmo_id.load(Ordering::Relaxed),
+                    req.cur_vmo_id(),
                     ty,
                     req.cur_offset(),
                     req.get_end(),
@@ -1706,11 +1738,67 @@ impl PageSource {
                 final_len = node_offset - offset;
             }
         }
-        request.len.store(final_len, Ordering::Relaxed);
+        request.provider.len.store(final_len, Ordering::Relaxed);
 
         self.send_request_to_provider_locked(token, request, ty, offset, final_len);
 
         Err(Status::SHOULD_WAIT)
+    }
+
+    /// Hands `request` to the provider, which owns it until it is taken back with
+    /// `provider_clear_request` or `provider_swap_request`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold `page_source_mtx`, and this source must not be detached. `request`
+    /// must be initialized against this source, must not be provider owned, and must stay live,
+    /// with its type, offset, length and VMO id unmodified, until it is taken back.
+    unsafe fn provider_send_request(&self, request: &PageRequest) {
+        debug_assert!(!request.is_provider_owned());
+        // SAFETY: `page_source_mtx` is held and `!request.is_provider_owned()`.
+        debug_assert!(!unsafe { request.in_provider_list() });
+        request.provider.provider_owned.store(true, Ordering::Relaxed);
+        // SAFETY: This source is not detached or closed, `request` is not in any `PageProviderTag`
+        // list, and it is provider owned from the store above until it is taken back. The caller
+        // keeps it live and unmodified until then.
+        unsafe { self.page_provider.send_async_request(&request.provider) };
+    }
+
+    /// Takes `request` back from the provider.
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold `page_source_mtx`, this source must not be closed, and `request` must
+    /// currently be owned by the provider: handed to it by `provider_send_request` or
+    /// `provider_swap_request` and not yet taken back.
+    unsafe fn provider_clear_request(&self, request: &PageRequest) {
+        debug_assert!(request.is_provider_owned());
+        // SAFETY: This source is not closed, and `request` is owned by its provider and stays
+        // provider owned until the store below, after the provider returned it.
+        unsafe { self.page_provider.clear_async_request(&request.provider) };
+        request.provider.provider_owned.store(false, Ordering::Relaxed);
+    }
+
+    /// Hands `new_req` to the provider in place of `old`, which is taken back.
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold `page_source_mtx` and this source must not be closed. `old` must
+    /// currently be owned by the provider. `new_req` must be initialized against this source with
+    /// the type, offset and length of `old`, must not be provider owned, and must stay live, with
+    /// those fields and its VMO id unmodified, until it is taken back.
+    unsafe fn provider_swap_request(&self, old: &PageRequest, new_req: &PageRequest) {
+        debug_assert!(old.is_provider_owned());
+        debug_assert!(!new_req.is_provider_owned());
+        // SAFETY: `page_source_mtx` is held and `!new_req.is_provider_owned()`.
+        debug_assert!(!unsafe { new_req.in_provider_list() });
+        new_req.provider.provider_owned.store(true, Ordering::Relaxed);
+        // SAFETY: This source is not closed. `old` is owned by its provider and stays provider
+        // owned until the store below. `new_req` is not in any `PageProviderTag` list, and it is
+        // provider owned from the store above until it is taken back. The caller keeps it live and
+        // unmodified until then.
+        unsafe { self.page_provider.swap_async_request(&old.provider, &new_req.provider) };
+        old.provider.provider_owned.store(false, Ordering::Relaxed);
     }
 
     /// Sends a request to the backing source, or adds the request to the overlap list if
@@ -1747,16 +1835,13 @@ impl PageSource {
                 }
             }
             _ => {
-                debug_assert!(!request.is_provider_owned());
                 request.pending_size.set(token, len);
 
-                // SAFETY: `page_source_mtx` is held and `!request.is_provider_owned()`.
-                debug_assert!(!unsafe { request.in_container() });
-                request.provider_owned.store(true, Ordering::Relaxed);
-                // SAFETY: This source is not detached or closed, `request` is not in any
-                // `PageProviderTag` list, and `PageSource` keeps `request` valid and
-                // provider-owned until cleared or swapped under `page_source_mtx`.
-                unsafe { self.page_provider.send_async_request(request) };
+                // SAFETY: `page_source_mtx` is held and this source is not detached. `request` was
+                // just initialized against this source and is not provider owned, and `PageSource`
+                // keeps it live and unmodified until it is cleared or swapped under
+                // `page_source_mtx`.
+                unsafe { self.provider_send_request(request) };
                 // SAFETY: No other reference to the trees is live, `request` is not in any tree,
                 // and it remains live until it is removed from the tree (under this lock).
                 assert!(
@@ -1784,7 +1869,7 @@ impl PageSource {
             vm_ktrace_duration!(
                 1,
                 "page_request_complete",
-                "vmo_id" => first_req.vmo_id.load(Ordering::Relaxed),
+                "vmo_id" => first_req.cur_vmo_id(),
                 "offset" => first_req.cur_offset(),
                 "length" => first_req.cur_len(),
                 "type" => if first_req.cur_type() == PageRequestType::Read {
@@ -1798,10 +1883,9 @@ impl PageSource {
 
             // Take the request back from the provider before waking up the corresponding thread.
             // Once the request has been taken back we are also free to modify offset.
-            // SAFETY: `first_req` is currently owned by `self.page_provider` and `self` is not
-            // closed.
-            unsafe { self.page_provider.clear_async_request(first_req) };
-            first_req.provider_owned.store(false, Ordering::Relaxed);
+            // SAFETY: `page_source_mtx` is held, this source is not closed and `first_req` is
+            // currently owned by its provider.
+            unsafe { self.provider_clear_request(first_req) };
 
             {
                 // SAFETY: `first_req` is associated with this source and no other reference to its
@@ -1845,7 +1929,7 @@ impl PageSource {
                         debug_assert!(!waiter.is_provider_owned());
                         let status = Status::ok(waiter.complete_status.get(token));
                         let event_ptr = core::ptr::from_ref(waiter.event.as_event());
-                        waiter.offset.store(u64::MAX, Ordering::Relaxed);
+                        waiter.provider.offset.store(u64::MAX, Ordering::Relaxed);
                         (status, event_ptr)
                     };
                     // SAFETY: `waiter_event` points to the `Event` of `waiter_ptr`, which stays
@@ -1865,7 +1949,7 @@ impl PageSource {
             );
             let status = Status::ok(first_req.complete_status.get(token));
             let event_ptr = core::ptr::from_ref(first_req.event.as_event());
-            first_req.offset.store(u64::MAX, Ordering::Relaxed);
+            first_req.provider.offset.store(u64::MAX, Ordering::Relaxed);
             (status, event_ptr)
         };
         // SAFETY: `event_ptr` points to the `Event` of `request`, which stays live at least until
@@ -1929,13 +2013,11 @@ impl PageSource {
             // SAFETY: `new_node` is associated with this source and distinct from `request`, so no
             // other reference to its overlap list is live.
             unsafe { Self::overlap_of(new_node, token) }.swap(request_overlap);
-            new_node.offset.store(request.cur_offset(), Ordering::Relaxed);
-            new_node.len.store(request.cur_len(), Ordering::Relaxed);
+            new_node.provider.offset.store(request.cur_offset(), Ordering::Relaxed);
+            new_node.provider.len.store(request.cur_len(), Ordering::Relaxed);
             new_node.pending_size.set(token, request.pending_size.get(token));
             debug_assert!(new_node.cur_type() == request.cur_type());
 
-            // SAFETY: `page_source_mtx` is held and `!new_node.is_provider_owned()`.
-            debug_assert!(!unsafe { new_node.in_container() });
             // SAFETY: No other reference to the trees is live, `request` is in this tree, and
             // `new_node` is not in any tree and remains live until it is removed (under this lock).
             unsafe {
@@ -1944,12 +2026,11 @@ impl PageSource {
                 assert!(tree.insert_or_find_raw(NonNull::from(new_node)).is_ok());
             }
 
-            new_node.provider_owned.store(true, Ordering::Relaxed);
-            // SAFETY: `self` is not closed, `request` is currently owned by `self.page_provider`,
-            // and `new_node` is not in any `PageProviderTag` list and remains live and
-            // provider-owned until cleared or swapped under `page_source_mtx`.
-            unsafe { self.page_provider.swap_async_request(request, new_node) };
-            request.provider_owned.store(false, Ordering::Relaxed);
+            // SAFETY: `page_source_mtx` is held and this source is not closed. `request` is
+            // currently owned by its provider. `new_node` was given the offset and length of
+            // `request` above and shares its type, is not provider owned, and remains live and
+            // unmodified until it is cleared or swapped under `page_source_mtx`.
+            unsafe { self.provider_swap_request(request, new_node) };
         } else if WavlTreeContainable::<PageRequest>::get_node(request).in_container() {
             debug::ltracef!("Outstanding no overlap\n");
             // This node is an outstanding request with no overlap
@@ -1958,14 +2039,13 @@ impl PageSource {
                 self.outstanding_requests_mut(token, ty)
                     .erase_raw(request as *const PageRequest as *mut PageRequest)
             };
-            // SAFETY: `self` is not closed and `request` is currently owned by
-            // `self.page_provider`.
-            unsafe { self.page_provider.clear_async_request(request) };
-            request.provider_owned.store(false, Ordering::Relaxed);
+            // SAFETY: `page_source_mtx` is held, this source is not closed and `request` is
+            // currently owned by its provider.
+            unsafe { self.provider_clear_request(request) };
         }
 
         // Request has been cleared from the PageProvider, so we're free to modify the offset
-        request.offset.store(u64::MAX, Ordering::Relaxed);
+        request.provider.offset.store(u64::MAX, Ordering::Relaxed);
     }
 
     /// Ask the page source to wait on this request, typically by forwarding to the page provider.
@@ -2001,22 +2081,13 @@ unsafe impl Send for LazyPageRequest {}
 
 #[pinned_drop]
 impl PinnedDrop for LazyPageRequest {
+    #[inline]
     fn drop(self: Pin<&mut Self>) {
         let this = self.project();
         if this.initialized.get() {
-            // Cancel the request through a shared `Pin<&PageRequest>` first while the `PageSource`
-            // or `PageProvider` may still hold a `NonNull<PageRequest>` to it, so no
-            // `&mut PageRequest` is formed until after the request is unlinked.
             // SAFETY: `this.initialized` is true, so `this.request` contains an initialized,
-            // pinned `PageRequest`.
-            unsafe {
-                Pin::new_unchecked(this.request.get().as_ref_unchecked().assume_init_ref())
-                    .cancel_request();
-            }
-            // SAFETY: `cancel_request` above removed `request` from any `PageSource` and
-            // `PageProvider`, so no other references or pointers to it exist, and it is dropped in
-            // place exactly once.
-            unsafe { this.request.get().as_mut_unchecked().assume_init_drop() };
+            // pinned `PageRequest`, which is being dropped along with `self`.
+            unsafe { Self::drop_slow(this.request.get()) }
         }
     }
 }
@@ -2053,6 +2124,27 @@ impl LazyPageRequest {
                 .__pinned_init(this.request.get().cast::<PageRequest>())
         };
         this.initialized.set(true);
+    }
+
+    /// Slow path of `drop` that cancels and drops the internal `PageRequest`.
+    ///
+    /// # Safety
+    ///
+    /// `request` must point to an initialized, pinned `PageRequest` that is not used again.
+    #[cold]
+    #[inline(never)]
+    unsafe fn drop_slow(request: *mut MaybeUninit<PageRequest>) {
+        // Cancel the request through a shared `Pin<&PageRequest>` first while the `PageSource`
+        // or `PageProvider` may still hold a `NonNull<ProviderRequest>` to it, so no
+        // `&mut PageRequest` is formed until after the request is unlinked.
+        // SAFETY: The caller guarantees `request` points to an initialized, pinned `PageRequest`.
+        unsafe {
+            Pin::new_unchecked(request.as_ref_unchecked().assume_init_ref()).cancel_request()
+        };
+        // SAFETY: `cancel_request` above removed `request` from any `PageSource` and
+        // `PageProvider`, so no other references or pointers to it exist, and the caller
+        // guarantees it is not used again, so it is dropped in place exactly once.
+        unsafe { request.as_mut_unchecked().assume_init_drop() };
     }
 
     /// Initialize and return the internal PageRequest.

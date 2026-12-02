@@ -17,7 +17,8 @@ use crate::platform_rs::timer::DurationMono;
 use crate::vm::anonymous_page_request::AnonymousPageRequest;
 use crate::vm::page::{VmPageDoublyLinkedList, VmPagePtr};
 use crate::vm::page_source::{
-    PageProvider, PageProviderTag, PageRequest, PageRequestType, PageSource, PageSourceProperties,
+    PageProvider, PageProviderTag, PageRequestType, PageSource, PageSourceProperties,
+    ProviderRequest,
 };
 use crate::vm::page_state::VmPageState;
 use crate::vm::physical_page_borrowing_config::PhysicalPageBorrowingConfig;
@@ -118,11 +119,11 @@ pub struct PhysicalPageProvider {
     #[pin]
     free_list: VmPageDoublyLinkedList,
 
-    /// Queue of `PageRequest`s that have been sent to us and not yet processed. `wait_on_event`
+    /// Queue of `ProviderRequest`s that have been sent to us and not yet processed. `wait_on_event`
     /// drains this queue before waiting on the event it was given.
     #[guarded_by(mtx)]
     #[pin]
-    pending_requests: DoublyLinkedList<NonNull<PageRequest>, PageProviderTag>,
+    pending_requests: DoublyLinkedList<NonNull<ProviderRequest>, PageProviderTag>,
 
     /// Modifications to `detached` are guarded by both our lock and the `cow_pages` lock to provide
     /// us a way to synchronize the processing of requests (which happen in a different thread
@@ -241,9 +242,9 @@ impl PhysicalPageProvider {
         // `PageSource` keeps alive at least until it is cleared from the queue, which cannot
         // happen while we hold `mtx`.
         let request = unsafe { request.as_ref() };
-        debug_assert_eq!(Self::get_request_type(request), PageRequestType::Read);
-        let offset = Self::get_request_offset(request);
-        let length = Self::get_request_len(request);
+        debug_assert_eq!(request.request_type(), PageRequestType::Read);
+        let offset = request.offset();
+        let length = request.len();
         debug_assert!(range_check::in_range_max(offset, length, self.size));
         Some((offset, length))
     }
@@ -681,9 +682,9 @@ impl PageProvider for PhysicalPageProvider {
     /// # Safety
     ///
     /// See [`PageProvider::send_async_request`].
-    unsafe fn send_async_request(&self, request: &PageRequest) {
+    unsafe fn send_async_request(&self, request: &ProviderRequest) {
         debug_assert_ne!(self.phys_base.load(Ordering::Acquire), Self::INVALID_PHYS_BASE);
-        debug_assert_eq!(Self::get_request_type(request), PageRequestType::Read);
+        debug_assert_eq!(request.request_type(), PageRequestType::Read);
         ksync::lock!(let mut guard = self.lock_mtx());
         let fields = guard.as_mut().fields_mut();
         assert!(!*fields.closed);
@@ -711,9 +712,9 @@ impl PageProvider for PhysicalPageProvider {
     /// # Safety
     ///
     /// See [`PageProvider::clear_async_request`].
-    unsafe fn clear_async_request(&self, request: &PageRequest) {
+    unsafe fn clear_async_request(&self, request: &ProviderRequest) {
         debug_assert_ne!(self.phys_base.load(Ordering::Acquire), Self::INVALID_PHYS_BASE);
-        debug_assert_eq!(Self::get_request_type(request), PageRequestType::Read);
+        debug_assert_eq!(request.request_type(), PageRequestType::Read);
         ksync::lock!(let mut guard = self.lock_mtx());
         let fields = guard.as_mut().fields_mut();
         assert!(!*fields.closed);
@@ -735,10 +736,10 @@ impl PageProvider for PhysicalPageProvider {
     /// # Safety
     ///
     /// See [`PageProvider::swap_async_request`].
-    unsafe fn swap_async_request(&self, old: &PageRequest, new_req: &PageRequest) {
+    unsafe fn swap_async_request(&self, old: &ProviderRequest, new_req: &ProviderRequest) {
         debug_assert_ne!(self.phys_base.load(Ordering::Acquire), Self::INVALID_PHYS_BASE);
-        debug_assert_eq!(Self::get_request_type(old), PageRequestType::Read);
-        debug_assert_eq!(Self::get_request_type(new_req), PageRequestType::Read);
+        debug_assert_eq!(old.request_type(), PageRequestType::Read);
+        debug_assert_eq!(new_req.request_type(), PageRequestType::Read);
         ksync::lock!(let mut guard = self.lock_mtx());
         let fields = guard.as_mut().fields_mut();
         assert!(!*fields.closed);
@@ -963,13 +964,8 @@ impl PageProvider for PhysicalPageProvider {
         );
         printer.begin_list(max_items as usize);
         for req in fields.pending_requests.iter() {
-            debug_assert_eq!(Self::get_request_type(req), PageRequestType::Read);
-            dump::emit!(
-                printer,
-                "  pending req [0x{:x}, 0x{:x})",
-                Self::get_request_offset(req),
-                Self::get_request_len(req)
-            );
+            debug_assert_eq!(req.request_type(), PageRequestType::Read);
+            dump::emit!(printer, "  pending req [0x{:x}, 0x{:x})", req.offset(), req.len());
         }
         printer.end_list();
     }
