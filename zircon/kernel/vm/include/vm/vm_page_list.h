@@ -604,26 +604,9 @@ class VmPageList final {
                                                         start_offset, end_offset);
   }
 
-  // Returns true if any pages (actual pages, references, or markers) are in the given range, or if
-  // the range forms a part of a sparse page interval.
-  bool AnyPagesOrIntervalsInRange(uint64_t start_offset, uint64_t end_offset) const {
-    bool found_page = false;
-    ForEveryPageInRange(
-        [&found_page](const VmPageOrMarker* page, uint64_t offset) {
-          found_page = true;
-          return ZX_ERR_STOP;
-        },
-        start_offset, end_offset);
-    // It is possible that the range forms a part of an interval even if no nodes in the range have
-    // populated slots. We can determine that by checking to see if the start offset in the range
-    // falls in an interval (we could technically perform this check for any inclusive offset in the
-    // range since the range is entirely unpopulated and hence would only fall in the same interval
-    // if applicable).
-    return found_page ? true : IsOffsetInInterval(start_offset);
-  }
-
-  // Similar to |AnyPagesOrIntervalsInRange| but skips over any ParentContent markers, as these do
-  // not represent content owned by this page list, but rather content owned by a parent.
+  // Returns true if any owned pages (actual pages, references, or zero markers, skipping
+  // ParentContent markers) are in the given range, or if the range forms a part of a sparse page
+  // interval.
   bool AnyOwnedPagesOrIntervalsInRange(uint64_t start_offset, uint64_t end_offset) const {
     bool found_page = false;
     ForEveryPageInRange(
@@ -1004,8 +987,9 @@ class VmPageList final {
 // 2. List is Initialized with the desired range.
 // 3. Pages are added to the splice list.
 // 4. The list is finalized, meaning that it can no longer be modified by `insert`.
-// 5. Pages are then popped from the list (by the Rust `VmPageSpliceList::pop`). Once all the pages
-//    are popped, the list is considered "processed".
+// 5. Pages are then removed from the list on the Rust side (`pop`, or
+//    `remove_pages_and_iterate_gaps`). Once all the pages are removed, the list is considered
+//    "processed".
 // 6. The list is then considered `Processed` and can be destroyed.
 //
 // NOTE: The Rust `VmPageSpliceList` in vm_page_list.rs is a `#[repr(C)]` mirror of this class. The

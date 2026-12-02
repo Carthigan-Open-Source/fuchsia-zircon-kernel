@@ -676,19 +676,9 @@ impl<'a> VmPageOrMarkerRef<'a> {
         self.slot.set_zero_interval_awaiting_clean_length(len);
     }
 
-    /// Returns the share count of this marker.
-    pub fn marker_share_count(&self) -> u32 {
-        self.slot.marker_share_count()
-    }
-
     /// Increments the share count of this marker.
     pub fn increment_marker_share_count(&mut self) {
         self.slot.increment_marker_share_count();
-    }
-
-    /// Decrements the share count of this marker.
-    pub fn decrement_marker_share_count(&mut self) {
-        self.slot.decrement_marker_share_count();
     }
 }
 
@@ -715,33 +705,24 @@ impl VmPageListNode {
     pub(crate) const NODE_SPAN_BYTES: u64 = (Self::PAGE_FAN_OUT as u64) * (page::SIZE as u64);
 
     /// Creates a new empty `VmPageListNode`.
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self { pages: core::array::from_fn(|_| VmPageOrMarker::empty()) }
     }
 
     /// Computes the end offset for a node starting at `base_offset`.
-    pub fn end_offset(base_offset: u64) -> u64 {
+    fn end_offset(base_offset: u64) -> u64 {
         debug_assert_eq!(Self::node_offset(base_offset), base_offset);
-        let end = base_offset + Self::NODE_SPAN_BYTES;
-        // By construction the node cannot overflow, but the compiler does not know this. By
-        // explicitly telling it, some checks can be avoided as the compiler does not have to
-        // consider the case where end wrapped.
-        if end <= base_offset {
-            // SAFETY: `base_offset` is aligned to `NODE_SPAN_BYTES` and cannot wrap past
-            // `u64::MAX`.
-            unsafe { core::hint::unreachable_unchecked() };
-        }
-        end
+        base_offset + Self::NODE_SPAN_BYTES
     }
 
     /// Lookup the page or marker at the specified index.
-    pub fn lookup(&self, index: usize) -> &VmPageOrMarker {
+    fn lookup(&self, index: usize) -> &VmPageOrMarker {
         debug_assert!(index < Self::PAGE_FAN_OUT);
         &self.pages[index]
     }
 
     /// Lookup the mutable page or marker at the specified index.
-    pub fn lookup_mut(&mut self, index: usize) -> &mut VmPageOrMarker {
+    fn lookup_mut(&mut self, index: usize) -> &mut VmPageOrMarker {
         debug_assert!(index < Self::PAGE_FAN_OUT);
         &mut self.pages[index]
     }
@@ -768,7 +749,7 @@ impl VmPageListNode {
 
     /// A node is empty if it contains no pages, page interval sentinels, references, or markers.
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         for p in &self.pages {
             if !p.is_empty() {
                 return false;
@@ -779,7 +760,7 @@ impl VmPageListNode {
 
     /// Returns true if there are no pages or references owned by this node. Meant to check whether
     /// the node has any resource that needs to be returned.
-    pub fn has_no_page_or_ref(&self) -> bool {
+    fn has_no_page_or_ref(&self) -> bool {
         for p in &self.pages {
             if p.is_page_or_ref() {
                 return false;
@@ -790,7 +771,7 @@ impl VmPageListNode {
 
     /// Returns true if there are no pages, references or markers owned by this node. Meant to check
     /// whether the node has any resource that needs to be returned.
-    pub fn has_no_page_ref_or_marker(&self) -> bool {
+    fn has_no_page_ref_or_marker(&self) -> bool {
         for p in &self.pages {
             if p.is_page_or_ref() || p.is_marker() {
                 return false;
@@ -800,29 +781,13 @@ impl VmPageListNode {
     }
 
     /// Returns true if there are no interval sentinels owned by this node.
-    pub fn has_no_interval_sentinel(&self) -> bool {
+    fn has_no_interval_sentinel(&self) -> bool {
         for p in &self.pages {
             if p.is_interval() {
                 return false;
             }
         }
         true
-    }
-
-    /// For every page or marker in the node call the passed in function.
-    pub fn for_every_page<F>(&self, base: u64, mut func: F) -> Status
-    where
-        F: FnMut(&VmPageOrMarker, u64) -> Status,
-    {
-        self.for_every_page_in_range(base, base, Self::end_offset(base), &mut func)
-    }
-
-    /// For every page or marker in the node call the passed in function.
-    pub fn for_every_page_ref<F>(&mut self, base: u64, func: F) -> Status
-    where
-        F: FnMut(VmPageOrMarkerRef<'_>, u64) -> Status,
-    {
-        self.for_every_page_in_range_ref(base, base, Self::end_offset(base), func)
     }
 
     /// For every page or marker in the node in the range call the passed in function. The range
@@ -832,7 +797,7 @@ impl VmPageListNode {
     /// to instantiate with `&mut F`, so that the per-slot call below is a direct call to `F` and
     /// can be inlined into the slot loop.
     #[inline]
-    pub fn for_every_page_in_range<F>(
+    fn for_every_page_in_range<F>(
         &self,
         base: u64,
         start_offset: u64,
@@ -860,49 +825,6 @@ impl VmPageListNode {
             }
         }
         Status::NEXT
-    }
-
-    /// For every page or marker in the node in the range call the passed in function with a
-    /// [`VmPageOrMarkerRef`]. The range is assumed to be within the node's object range.
-    pub fn for_every_page_in_range_ref<F>(
-        &mut self,
-        base: u64,
-        start_offset: u64,
-        end_offset: u64,
-        mut func: F,
-    ) -> Status
-    where
-        F: FnMut(VmPageOrMarkerRef<'_>, u64) -> Status,
-    {
-        self.for_every_page_in_range_mut(base, start_offset, end_offset, |slot, offset| {
-            func(VmPageOrMarkerRef::new(slot), offset)
-        })
-    }
-
-    /// For every page or marker in the node in the range call the passed in function with
-    /// mutable access. The range is assumed to be within the node's object range.
-    pub fn for_every_page_in_range_mut<F>(
-        &mut self,
-        base: u64,
-        start_offset: u64,
-        end_offset: u64,
-        mut func: F,
-    ) -> Status
-    where
-        F: FnMut(&mut VmPageOrMarker, u64) -> Status,
-    {
-        // SAFETY: `self` is a live node that is exclusively borrowed for the traversal, the range
-        // is within the node as callers of this function are required to pass, and the reference
-        // handed to `func` is only used for the duration of that call.
-        unsafe {
-            Self::for_every_page_in_range_ptr(
-                self,
-                base,
-                start_offset,
-                end_offset,
-                &mut |mut slot, offset| func(slot.as_mut(), offset),
-            )
-        }
     }
 
     /// For every page or marker in the node in the range call the passed in function with a raw
@@ -960,7 +882,7 @@ impl VmPageListNode {
     /// Checks if the given offset is part of an interval involving this node. This method cannot
     /// find the full interval, since that may require looking at an additional node, but can
     /// determine if in an interval or not. Returns any interval sentinel found, otherwise `None`.
-    pub fn is_offset_in_interval(&self, obj_offset: u64, off: u64) -> Option<&VmPageOrMarker> {
+    fn is_offset_in_interval(&self, obj_offset: u64, off: u64) -> Option<&VmPageOrMarker> {
         debug_assert!(off >= obj_offset);
         debug_assert!(off < Self::end_offset(obj_offset));
         let index = ((off - obj_offset) / (page::SIZE as u64)) as usize;
@@ -989,7 +911,7 @@ impl VmPageListNode {
     /// Check if this node begins in an interval, that is if an interval start was in a preceding
     /// node and this nodes contains the end. If the first non-empty slot is an interval end it is
     /// returned, otherwise we cannot have started in an interval and `None` is returned.
-    pub fn node_starts_in_interval(&self) -> Option<&VmPageOrMarker> {
+    fn node_starts_in_interval(&self) -> Option<&VmPageOrMarker> {
         for p in &self.pages {
             if !p.is_empty() {
                 return if p.is_interval_end() { Some(p) } else { None };
@@ -999,14 +921,16 @@ impl VmPageListNode {
     }
 
     /// Migrates pages in `[start_offset, end_offset)` from `self` onto `other` starting at
-    /// `other_start_offset` by invoking `migrate_fn` for each populated slot.
+    /// `other_start_offset` by invoking `migrate_fn` for each populated slot. The range is assumed
+    /// to be within the object range of `self`, whose base offset is `base`, and the range it maps
+    /// to within the object range of `other`, whose base offset is `other_base`.
     ///
     /// `migrate_fn` is taken as `&mut F`, rather than a by-value `F` that a list traversal would
     /// have to instantiate with `&mut F`, so that the per-slot call below is a direct call to `F`
     /// and can be inlined into the slot loop.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub fn merge_range_onto<F>(
+    fn merge_range_onto<F>(
         &mut self,
         base: u64,
         other_base: u64,
@@ -1018,26 +942,37 @@ impl VmPageListNode {
     ) where
         F: FnMut(&mut VmPageOrMarker, &mut VmPageOrMarker, u64),
     {
+        debug_assert!(end_offset >= start_offset);
+        debug_assert!(start_offset >= base);
+        debug_assert!(end_offset <= Self::end_offset(base));
         debug_assert!(other_start_offset >= other_base);
         debug_assert!(
             other_start_offset + (end_offset - start_offset) <= Self::end_offset(other_base)
         );
-        let _ = self.for_every_page_in_range_mut(base, start_offset, end_offset, |slot, offset| {
-            let other_offset = offset - start_offset + other_start_offset;
-            debug_assert_eq!(Self::node_offset(other_offset), other_base);
-            let other_index = Self::node_index(other_offset);
-            migrate_fn(slot, &mut other.pages[other_index], other_offset);
-            Status::NEXT
-        });
+        let start = ((start_offset - base) / (page::SIZE as u64)) as usize;
+        let end = core::cmp::min(
+            ((end_offset - base) / (page::SIZE as u64)) as usize,
+            Self::PAGE_FAN_OUT,
+        );
+        #[allow(clippy::needless_range_loop)]
+        for i in start..end {
+            if !self.pages[i].is_empty() {
+                let offset = base + (i as u64) * (page::SIZE as u64);
+                let other_offset = offset - start_offset + other_start_offset;
+                debug_assert_eq!(Self::node_offset(other_offset), other_base);
+                let other_index = Self::node_index(other_offset);
+                migrate_fn(&mut self.pages[i], &mut other.pages[other_index], other_offset);
+            }
+        }
     }
 
     /// Converts the supplied offset into a VmPageListNode base offset.
-    pub const fn node_offset(offset: u64) -> u64 {
+    const fn node_offset(offset: u64) -> u64 {
         offset & !(Self::NODE_SPAN_BYTES - 1)
     }
 
     /// Converts the supplied offset into a VmPageListNode index.
-    pub const fn node_index(offset: u64) -> usize {
+    const fn node_index(offset: u64) -> usize {
         ((offset >> (page::SHIFT as u32)) % (Self::PAGE_FAN_OUT as u64)) as usize
     }
 }
@@ -1674,14 +1609,6 @@ enum PageOrGap<'a> {
     Gap(u64, u64),
 }
 
-/// An entry visited by `VmPageList::for_every_page_and_gap_in_range_internal_mut`.
-enum PageOrGapMut<'a> {
-    /// A page/ref/marker or interval sentinel, and its offset.
-    Page(&'a mut VmPageOrMarker, u64),
-    /// A gap (unpopulated range), as `(gap_start, gap_end)`.
-    Gap(u64, u64),
-}
-
 /// An entry visited by `VmPageList::for_every_page_and_gap_in_range_internal_ptr`.
 enum PageOrGapPtr {
     /// A pointer to a page/ref/marker or interval sentinel, and its offset.
@@ -1926,16 +1853,9 @@ impl VmPageList {
         NonNull::new(slot)
     }
 
-    /// Similar to `lookup_mut_cursor` but does a lower bound search instead of a find, returning
-    /// the first slot >= `offset`, if any exists.
-    #[inline]
-    pub fn lookup_nearest_mut_cursor(&mut self, offset: u64) -> VmPageListCursor<'_> {
-        // SAFETY: `self` is a valid exclusive borrow of the `VmPageList`.
-        unsafe { Self::lookup_nearest_mut_cursor_raw(self, offset) }
-    }
-
-    /// Raw-pointer variant of `lookup_nearest_mut_cursor` that avoids materializing an intermediate
-    /// `&mut VmPageList` reference when constructing the cursor.
+    /// Similar to [`Self::lookup_mut_cursor_raw`] but does a lower bound search instead of a find,
+    /// returning the first slot >= `offset`, if any exists, without materializing an intermediate
+    /// `&mut VmPageList` reference.
     ///
     /// # Safety
     ///
@@ -1972,7 +1892,7 @@ impl VmPageList {
     ///
     /// The returned slot, if not None, may generally be freely manipulated with the exception
     /// that if it started `!is_empty()`, then it is an error to set it to `is_empty()`. In this
-    /// case the `remove_page` method must be used.
+    /// case `remove_content` (or `remove_pages`) must be used.
     ///
     /// If the returned slot started `is_empty()`, and is not made `!is_empty()`, then the slot must
     /// be returned with `return_empty_slot`, to ensure no empty nodes are retained.
@@ -2001,20 +1921,17 @@ impl VmPageList {
         // is live.
         let (slot, is_in_interval) =
             unsafe { Self::lookup_or_allocate_ptr_raw(self, offset, interval_handling) };
-        // SAFETY: `lookup_or_allocate_ptr_raw` returns either `None` or a pointer to a live slot
-        // in `self.list`, valid for the lifetime of `&mut self`, and no other reference to the
-        // slot is held by `self`.
+        // SAFETY: By the `# Safety-usable invariant` of `lookup_or_allocate_ptr_raw`, a returned
+        // pointer is non-null, aligned and points to a live, initialized slot of `self`, valid
+        // for reads and writes until a node is erased. `self` is exclusively borrowed for the
+        // lifetime of the returned reference, so nothing erases a node or makes another reference
+        // to the slot while it is live.
         (slot.map(|mut slot| unsafe { slot.as_mut() }), is_in_interval)
     }
 
     /// Raw-pointer variant of [`Self::lookup_or_allocate`] that returns the slot as a raw pointer
     /// derived directly from the node and avoids materializing `&mut VmPageList` when
     /// `interval_handling == IntervalHandling::NoIntervals`.
-    ///
-    /// Because the pointer is not derived from a `&mut VmPageOrMarker`, a caller that keeps it
-    /// across later non-mutating lookups in `*this` (such as `VmCowPages::AddPageTransaction`)
-    /// does not have it invalidated by them. It is valid until the next page-list operation that
-    /// may free or move the node holding the slot (such as `return_empty_slot` or `remove_pages`).
     ///
     /// # Safety
     ///
@@ -2026,8 +1943,19 @@ impl VmPageList {
     /// * If an outer raw traversal of `*this` is active, `this` must carry raw `UnsafeCell`
     ///   provenance, `interval_handling` must be `IntervalHandling::NoIntervals`, and the node for
     ///   `offset` must already exist in `*this` (so no B-tree node insertion occurs).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// A pointer returned in `Some` is non-null and aligned, and points to the initialized
+    /// `VmPageOrMarker` slot for `offset` inside the `VmPageListNode` of `*this` that covers it.
+    /// It is derived from the raw node pointer that the tree holds, and not from a reference to
+    /// the list, the node or the slot, so a caller that keeps it across later lookups in `*this`
+    /// that erase no node (such as `AddPageTransaction` in `vm_cow_pages.rs`) does not have it
+    /// invalidated by them. It stays valid for reads and writes until the node is erased from the
+    /// list; the `# Safety-usable invariant` of [`Self::lookup_ptr`] lists the operations that
+    /// erase nodes (`return_empty_slot` and `remove_pages` among them).
     #[inline]
-    pub unsafe fn lookup_or_allocate_ptr_raw(
+    pub(super) unsafe fn lookup_or_allocate_ptr_raw(
         this: *mut Self,
         offset: u64,
         interval_handling: IntervalHandling,
@@ -2040,15 +1968,12 @@ impl VmPageList {
                     false,
                 )
             }
-            IntervalHandling::CheckForInterval => {
-                // SAFETY: Per `# Safety`, no outer raw traversal is active for interval handling,
-                // so `this` has exclusive access to `*this`.
-                unsafe { (*this).lookup_or_allocate_check_for_interval(offset, false) }
-            }
-            IntervalHandling::SplitInterval => {
-                // SAFETY: Per `# Safety`, no outer raw traversal is active for interval handling,
-                // so `this` has exclusive access to `*this`.
-                unsafe { (*this).lookup_or_allocate_check_for_interval(offset, true) }
+            IntervalHandling::CheckForInterval | IntervalHandling::SplitInterval => {
+                let split_interval = interval_handling == IntervalHandling::SplitInterval;
+                // SAFETY: Per `# Safety`, `this` points to a valid `VmPageList` that nothing else
+                // accesses or has a reference to, and no outer raw traversal is active when
+                // intervals are handled, so the `&mut VmPageList` made for this call is exclusive.
+                unsafe { (*this).lookup_or_allocate_check_for_interval(offset, split_interval) }
             }
         }
     }
@@ -2315,7 +2240,9 @@ impl VmPageList {
                     if node_ptr.is_null() {
                         // SAFETY: `slot` is non-null.
                         if unsafe { (*slot).is_empty() } {
-                            self.return_empty_slot(offset);
+                            // SAFETY: `slot` at `offset` was looked up/inserted above and no node
+                            // was erased since, so its node is present in `self.list`.
+                            unsafe { self.return_empty_slot(offset) };
                         }
                         return (None, true);
                     }
@@ -2368,7 +2295,9 @@ impl VmPageList {
                     if node_ptr.is_null() {
                         // SAFETY: `slot` is non-null.
                         if unsafe { (*slot).is_empty() } {
-                            self.return_empty_slot(offset);
+                            // SAFETY: `slot` at `offset` was looked up/inserted above and no node
+                            // was erased since, so its node is present in `self.list`.
+                            unsafe { self.return_empty_slot(offset) };
                         }
                         return (None, true);
                     }
@@ -2448,15 +2377,20 @@ impl VmPageList {
         (Some(unsafe { NonNull::new_unchecked(slot) }), true)
     }
 
-    /// Returns a slot that was empty after `lookup_or_allocate`, and that the caller did not end up
-    /// filling.
+    /// Returns an Empty slot: one that was empty after `lookup_or_allocate` and that the caller did
+    /// not end up filling, or one that the caller has just emptied.
     /// This ensures that if `lookup_or_allocate` allocated a new underlying list node, then that
     /// list node needs to be free'd otherwise it might not get cleaned up for the lifetime of the
     /// page list.
     ///
-    /// This is only correct to call on an offset for which `lookup_or_allocate` had just returned a
-    /// non-null slot, and that slot was Empty and is still Empty.
-    pub fn return_empty_slot(&mut self, offset: u64) {
+    /// This is only correct to call on an offset whose slot is Empty: one for which
+    /// `lookup_or_allocate` has just returned an Empty slot that was not filled, or one whose slot
+    /// the caller has just emptied.
+    ///
+    /// # Safety
+    ///
+    /// The node containing `offset` must currently be present in `self.list`.
+    pub unsafe fn return_empty_slot(&mut self, offset: u64) {
         let node_offset = VmPageListNode::node_offset(offset);
         let index = VmPageListNode::node_index(offset);
 
@@ -2479,11 +2413,19 @@ impl VmPageList {
         debug_assert!(!node_ptr.is_null());
 
         let node_ptr = node_ptr.cast::<VmPageListNode>();
-        // SAFETY: `node_ptr` is verified non-null by debug_assert and function contract. Only
-        // slot-local and shared references to the node are created, so slot pointers the caller
-        // holds into this node remain valid across this call.
+        // SAFETY: `cpp_vm_page_list_btree_find` returns null or a pointer to the `VmPageListNode`
+        // that the tree holds for `node_offset`. A null pointer is aligned, and a live
+        // `VmPageListNode` is always properly aligned. Stating this once here lets the compiler
+        // drop the alignment checks that debug builds would otherwise perform on the dereferences
+        // below.
+        unsafe { core::hint::assert_unchecked(node_ptr.is_aligned()) };
+        // SAFETY: Per `# Safety`, the node containing `offset` is in `self.list`, so `node_ptr`
+        // is non-null and points to a live `VmPageListNode`. Only slot-local and shared
+        // references to the node are created, so slot pointers the caller holds into this node
+        // remain valid across this call.
         // check that the slot was empty
         debug_assert!(unsafe { (*VmPageListNode::slot_ptr(node_ptr, index)).is_empty() });
+        // SAFETY: `node_ptr` is non-null and points to a live `VmPageListNode` per `# Safety`.
         if unsafe { (*node_ptr).is_empty() } {
             // node is empty, erase it.
             // SAFETY: `self.list.get()` is valid and `cursor` was initialized by `btree_find`.
@@ -2810,7 +2752,9 @@ impl VmPageList {
                 if !new_start.is_null() {
                     // SAFETY: `new_start` is non-null and empty.
                     debug_assert!(unsafe { (*new_start).is_empty() });
-                    self.return_empty_slot(interval_start);
+                    // SAFETY: `new_start` at `interval_start` was just returned non-null above
+                    // and no node has been erased since.
+                    unsafe { self.return_empty_slot(interval_start) };
                 }
                 return Err(Status::NO_MEMORY);
             }
@@ -2824,7 +2768,10 @@ impl VmPageList {
         // or both of those slots, or retaining one or both of them. So the node the existing slot
         // shares with those slots will either be freed, or won't need freeing.
         if replace_existing_slot && merge_with_prev && merge_with_next {
-            self.return_empty_slot(interval_start);
+            // SAFETY: `replace_existing_slot` callers (`return_interval_slot`,
+            // `replace_page_with_zero_interval`) look up `interval_start` before calling here, so
+            // its node is present in `self.list`.
+            unsafe { self.return_empty_slot(interval_start) };
         }
 
         // Now that we've checked for all error conditions perform the actual update.
@@ -2935,7 +2882,9 @@ impl VmPageList {
         let return_prev_slot = merge_with_prev && unsafe { (*prev_slot).is_empty() };
         let mut return_next_slot = merge_with_next && unsafe { (*next_slot).is_empty() };
         if return_prev_slot {
-            self.return_empty_slot(prev_offset);
+            // SAFETY: `prev_slot` was looked up in `self.list` above and no node has been erased
+            // since, so its node is present in `self.list`.
+            unsafe { self.return_empty_slot(prev_offset) };
             // next_slot and prev_slot could have come from the same node, in which case we've
             // already freed up the node containing next_slot when returning prev_slot.
             if return_next_slot
@@ -2951,7 +2900,9 @@ impl VmPageList {
                     || VmPageListNode::node_offset(prev_offset)
                         != VmPageListNode::node_offset(next_offset)
             );
-            self.return_empty_slot(next_offset);
+            // SAFETY: `next_slot` was looked up in `self.list` above and `return_next_slot`
+            // remains true only when its node differs from any node just freed above.
+            unsafe { self.return_empty_slot(next_offset) };
         }
 
         Ok(())
@@ -3483,7 +3434,9 @@ impl VmPageList {
                 (unsafe { self.lookup_or_allocate_internal(new_end_offset + page_size).as_mut() })
             else {
                 if new_start_offset != new_end_offset {
-                    self.return_empty_slot(new_end_offset);
+                    // SAFETY: `new_end` at `new_end_offset` was just allocated/looked up above and
+                    // no node has been erased since.
+                    unsafe { self.return_empty_slot(new_end_offset) };
                 }
                 return Err(Status::NO_MEMORY);
             };
@@ -3532,7 +3485,9 @@ impl VmPageList {
                 self.lookup_or_allocate_internal(new_start_offset - page_size).as_mut()
             }) else {
                 if new_start_offset != new_end_offset {
-                    self.return_empty_slot(new_start_offset);
+                    // SAFETY: `new_start` at `new_start_offset` was just allocated/looked up above
+                    // and no node has been erased since.
+                    unsafe { self.return_empty_slot(new_start_offset) };
                 }
                 return Err(Status::NO_MEMORY);
             };
@@ -3578,7 +3533,9 @@ impl VmPageList {
                     *left_ref = VmPageOrMarker::empty();
                     // The node holding `new_start` is still populated at this point, so returning
                     // the left slot cannot free the node `new_start` lives in.
-                    self.return_empty_slot(left_offset);
+                    // SAFETY: `left` was looked up in `self.list` above and no node has been erased
+                    // since.
+                    unsafe { self.return_empty_slot(left_offset) };
                 }
 
                 // SAFETY: `new_start` is non-null and its node is still live (see above).
@@ -3589,7 +3546,8 @@ impl VmPageList {
                 } else {
                     debug_assert!(new_start_ref.is_interval_start());
                     *new_start_ref = VmPageOrMarker::empty();
-                    self.return_empty_slot(new_start_offset);
+                    // SAFETY: `new_start` is live in `self.list` per the comment above.
+                    unsafe { self.return_empty_slot(new_start_offset) };
                 }
             }
         }
@@ -3612,7 +3570,9 @@ impl VmPageList {
                     *right_ref = VmPageOrMarker::empty();
                     // The node holding `new_end` is still populated at this point, so returning the
                     // right slot cannot free the node `new_end` lives in.
-                    self.return_empty_slot(right_offset);
+                    // SAFETY: `right` was looked up in `self.list` above and no node has been
+                    // erased since.
+                    unsafe { self.return_empty_slot(right_offset) };
                 }
 
                 // SAFETY: `new_end` is non-null and its node is still live (see above).
@@ -3623,7 +3583,8 @@ impl VmPageList {
                 } else {
                     debug_assert!(new_end_ref.is_interval_end());
                     *new_end_ref = VmPageOrMarker::empty();
-                    self.return_empty_slot(new_end_offset);
+                    // SAFETY: `new_end` is live in `self.list` per the comment above.
+                    unsafe { self.return_empty_slot(new_end_offset) };
                 }
             }
         }
@@ -3646,15 +3607,6 @@ impl VmPageList {
         F: FnMut(VmPageOrMarkerRef<'_>, u64) -> Status,
     {
         self.for_every_page_in_range_ref(0, Self::MAX_SIZE, per_page_func)
-    }
-
-    /// Similar to `for_every_page`, but the `per_page_func` gets called with a
-    /// `&mut VmPageOrMarker`, allowing for mutation.
-    pub fn for_every_page_mut<F>(&mut self, per_page_func: F) -> Result<(), Status>
-    where
-        F: FnMut(&mut VmPageOrMarker, u64) -> Status,
-    {
-        self.for_every_page_in_range_mut(0, Self::MAX_SIZE, per_page_func)
     }
 
     /// Internal helper for immutable range traversals.
@@ -3903,89 +3855,41 @@ impl VmPageList {
         Ok(())
     }
 
-    /// Similar to `for_every_page_and_gap_in_range`, but the `per_page_func` gets called with a
-    /// `VmPageOrMarkerRef` instead of a `&VmPageOrMarker`, allowing for limited mutation.
-    pub fn for_every_page_and_gap_in_range_ref<PageFunc, GapFunc>(
-        &mut self,
-        start_offset: u64,
-        end_offset: u64,
-        mut per_page_func: PageFunc,
-        mut per_gap_func: GapFunc,
-    ) -> Result<(), Status>
-    where
-        PageFunc: FnMut(VmPageOrMarkerRef<'_>, u64) -> Status,
-        GapFunc: FnMut(u64, u64) -> Status,
-    {
-        self.for_every_page_and_gap_in_range_internal_mut::<SkipNodeCheck, _>(
-            start_offset,
-            end_offset,
-            |e| match e {
-                PageOrGapMut::Page(slot, off) => per_page_func(VmPageOrMarkerRef::new(slot), off),
-                PageOrGapMut::Gap(gap_start, gap_end) => per_gap_func(gap_start, gap_end),
-            },
-        )
-    }
-
-    /// Mutable version of `for_every_page_and_gap_in_range_internal`, which calls `func` with a
-    /// `PageOrGapMut::Page(&mut VmPageOrMarker, offset)` for every page and
-    /// `PageOrGapMut::Gap(gap_start, gap_end)` for every gap. A single closure allows a caller to
-    /// track state across both pages and gaps.
-    ///
-    /// If `N::CLEANUP_EMPTY` is true, then it is assumed `func` may remove pages and page nodes
-    /// will be checked to see if they are empty and can be cleaned up.
-    fn for_every_page_and_gap_in_range_internal_mut<N: NodeCheck, F>(
-        &mut self,
-        start_offset: u64,
-        end_offset: u64,
-        mut func: F,
-    ) -> Result<(), Status>
-    where
-        F: FnMut(PageOrGapMut<'_>) -> Status,
-    {
-        let adapter = |e| match e {
-            PageOrGapPtr::Page(mut slot, off) => {
-                // SAFETY: `slot` points to a live slot in a node of `self`, and the
-                // `&mut VmPageOrMarker` is only live for the duration of `func`.
-                func(PageOrGapMut::Page(unsafe { slot.as_mut() }, off))
-            }
-            PageOrGapPtr::Gap(gap_start, gap_end) => func(PageOrGapMut::Gap(gap_start, gap_end)),
-        };
-        // SAFETY: `self` is exclusively borrowed for the duration of the traversal, so it is valid
-        // and nothing else accesses the list. `func` only mutates slots in place without inserting
-        // or erasing B-tree nodes, and `adapter` does not keep `slot` after `func` returns.
-        unsafe {
-            Self::for_every_page_and_gap_in_range_internal_ptr::<N, _>(
-                self,
-                start_offset,
-                end_offset,
-                adapter,
-            )
-        }
-    }
-
-    /// Raw-pointer version of `for_every_page_and_gap_in_range_internal_mut`, which calls `func`
-    /// with a `PageOrGapPtr::Page(NonNull<VmPageOrMarker>, offset)` for every page and
+    /// Raw-pointer version of `for_every_page_and_gap_in_range_internal`, which calls `func` with
+    /// a `PageOrGapPtr::Page(NonNull<VmPageOrMarker>, offset)` for every page and
     /// `PageOrGapPtr::Gap(gap_start, gap_end)` for every gap without holding `&mut Self` or
-    /// `&mut VmPageOrMarker` across `func`.
+    /// `&mut VmPageOrMarker` across `func`. A single closure allows a caller to track state across
+    /// both pages and gaps.
     ///
     /// If `N::CLEANUP_EMPTY` is true, then it is assumed `func` may remove pages and page nodes
     /// will be checked to see if they are empty and can be cleaned up.
+    ///
+    /// `func` may modify already-allocated slots in place, without emptying any slot other than
+    /// the one it was passed: a node is only checked for being empty when `N::CLEANUP_EMPTY`, and
+    /// then once, after its slots have been visited. When `!N::CLEANUP_EMPTY`, `func` must not
+    /// empty that slot either if this leaves the node without content. When called for a gap,
+    /// `func` must not modify the slot at the end of the gap: the traversal has read the interval
+    /// state of that slot before the call, and passes the slot to `func` next. Breaking these
+    /// rules is a logic error (a node without content stays in the list, or the traversal acts on
+    /// stale interval state), not a memory safety one.
     ///
     /// # Safety
     ///
-    /// * `this` must point to a valid `VmPageList`, and for the whole call no other thread may
-    ///   access that list, and no reference to the list, to one of its nodes, or to one of its
-    ///   slots (other than one from which `this` was derived) may be live across the call. The
-    ///   traversal reads the list and its nodes through `this` between calls to `func`, and when
-    ///   `N::CLEANUP_EMPTY` it erases empty nodes.
+    /// * `this` must be non-null, aligned, and point to a live, initialized `VmPageList`. For the
+    ///   whole call no other thread may access that list, and no reference to the list, to one of
+    ///   its nodes, or to one of its slots (other than one from which `this` was derived) may be
+    ///   live across the call. The traversal reads the list and its nodes through `this` between
+    ///   calls to `func`, and when `N::CLEANUP_EMPTY` it erases empty nodes.
     /// * If `func` does not access `*this` outside passed slot pointers, `this` may be derived
     ///   from `&mut VmPageList`. If `func` accesses `*this` outside passed slot pointers (for
     ///   example read-only lookups via an enclosing `KCell`/`UnsafeCell`), `this` must carry raw
     ///   `UnsafeCell` provenance (not derived from `&mut VmPageList`), and `func` must not
     ///   materialize `&mut VmPageList` or `&mut VmPageListNode` to the current node.
     /// * `func` must not insert or erase B-tree nodes in `*this` (modifying already-allocated
-    ///   slots in place and performing read-only lookups are permitted), and must not create
-    ///   conflicting accesses to the current node while it is being traversed.
+    ///   slots in place, within the limits given above, and performing read-only lookups are
+    ///   permitted), and must not create conflicting accesses to the current node while it is
+    ///   being traversed. A reference to the list, to one of its nodes, or to one of its slots
+    ///   that `func` creates must not be used after that call to `func` returns.
     /// * When `N::CLEANUP_EMPTY`, a slot pointer passed to `func` must not be used after that call
     ///   to `func` returns: once the traversal has visited the slots of a node, it erases the node,
     ///   which frees it, if it is then empty.
@@ -4049,10 +3953,11 @@ impl VmPageList {
         };
         // SAFETY: Per `# Safety`, `this` and `per_page` (`p.as_ref()` on the passed slot plus
         // `func`) meet the first two clauses of the callee, and the `N::CLEANUP_EMPTY` clause
-        // carries over. `func` inserts and erases no node and makes no conflicting access to the
-        // current node, which is the callee's third clause (the parenthesis there lists examples
-        // of permitted accesses, not further requirements). `per_page` does not use `p` after
-        // `func` returns.
+        // carries over. `func` inserts and erases no node, makes no conflicting access to the
+        // current node and uses no reference it creates after it returns, and the reference
+        // `per_page` makes to the passed slot ends before `func` runs, which is the callee's third
+        // clause (the parenthesis there lists examples of permitted accesses, not further
+        // requirements). `per_page` does not use `p` after `func` returns.
         let status = unsafe {
             Self::for_every_page_in_range_internal_ptr::<N, _>(
                 this,
@@ -4421,7 +4326,7 @@ impl VmPageList {
 
     /// Similar to `for_every_page_in_range`, but the `per_page_func` gets called with a
     /// `&mut VmPageOrMarker`, allowing for mutation.
-    pub fn for_every_page_in_range_mut<F>(
+    fn for_every_page_in_range_mut<F>(
         &mut self,
         start_offset: u64,
         end_offset: u64,
@@ -4444,48 +4349,34 @@ impl VmPageList {
         Ok(())
     }
 
-    /// Similar to `for_every_page_in_range_ref`, but the `per_page_func` gets called with a raw
-    /// pointer to each slot instead of a reference.
+    /// Similar to `for_every_page_in_range_mut`, but the `per_page_func` gets called with a raw
+    /// pointer to each slot instead of a reference, and no `&mut VmPageList` is held across
+    /// `per_page_func`.
     ///
-    /// Safe wrapper around [`Self::for_every_page_in_range_raw`]: the slot pointers it hands out
-    /// have the properties listed in that function's `# Safety-usable invariant`.
-    pub fn for_every_page_in_range_ptr<F>(
-        &mut self,
-        start_offset: u64,
-        end_offset: u64,
-        per_page_func: F,
-    ) -> Result<(), Status>
-    where
-        F: FnMut(NonNull<VmPageOrMarker>, u64) -> Status,
-    {
-        // SAFETY: Contract of `for_every_page_in_range_raw`. `self` is a valid `VmPageList` that is
-        // exclusively borrowed for the whole call, so no other thread accesses it and no other
-        // reference to the list, its nodes or its slots is live (safe code only gets one by
-        // borrowing the list). `this` is derived from `&mut self`, which the second clause permits
-        // because `per_page_func` cannot reach the list, or a slot it has not been handed, without
-        // `unsafe` code of its own; for the same reason it cannot insert or erase a node or make a
-        // conflicting access to the current node.
-        unsafe { Self::for_every_page_in_range_raw(self, start_offset, end_offset, per_page_func) }
-    }
-
-    /// Raw-pointer variant of [`Self::for_every_page_in_range_ptr`] that avoids holding
-    /// `&mut VmPageList` across `per_page_func`.
+    /// `per_page_func` may modify already-allocated slots in place, without emptying any slot
+    /// other than the one it was passed. As this traversal does not erase empty nodes, it must not
+    /// empty that slot either if this leaves the node without content. A node left without
+    /// content stays in the list, which is a logic error and not a memory safety one.
     ///
     /// # Safety
     ///
-    /// * `this` must point to a valid `VmPageList`, and for the whole call no other thread may
-    ///   access that list, and no reference to the list, to one of its nodes, or to one of its
-    ///   slots (other than one from which `this` was derived) may be live across the call. The
-    ///   traversal reads the list and its nodes through `this` between calls to `per_page_func`.
+    /// * `this` must be non-null, aligned, and point to a live, initialized `VmPageList`. For the
+    ///   whole call no other thread may access that list, and no reference to the list, to one of
+    ///   its nodes, or to one of its slots (other than one from which `this` was derived) may be
+    ///   live across the call. The traversal reads the list and its nodes through `this` between
+    ///   calls to `per_page_func`.
     /// * If `per_page_func` does not access `*this` outside passed slot pointers, `this` may be
     ///   derived from `&mut VmPageList`. If `per_page_func` accesses `*this` outside passed slot
     ///   pointers (for example read-only lookups via an enclosing `KCell`/`UnsafeCell`), `this`
     ///   must carry raw `UnsafeCell` provenance (not derived from `&mut VmPageList`), and
     ///   `per_page_func` must not materialize `&mut VmPageList` or `&mut VmPageListNode` to the
     ///   current node.
-    /// * `per_page_func` must not insert or erase B-tree nodes in `*this` (modifying passed slots
-    ///   in place and performing read-only lookups of already-allocated slots are permitted), and
-    ///   must not create conflicting accesses to the current node while it is being traversed.
+    /// * `per_page_func` must not insert or erase B-tree nodes in `*this` (modifying
+    ///   already-allocated slots in place, within the limits given above, and performing
+    ///   read-only lookups are permitted), and must not create conflicting accesses to the
+    ///   current node while it is being traversed. A reference to the list, to one of its nodes,
+    ///   or to one of its slots that `per_page_func` creates must not be used after that call to
+    ///   `per_page_func` returns.
     ///
     /// # Safety-usable invariant
     ///
@@ -4493,12 +4384,11 @@ impl VmPageList {
     /// initialized slot of `*this`, and the traversal holds no reference to that slot or to its
     /// node while `per_page_func` runs. The traversal erases no node and does not read a slot
     /// again once it has passed it, so a caller that has to hold on to a slot across later
-    /// callbacks (such as `VmCowPages::writeback_begin_locked`, which goes through
-    /// `for_every_page_in_range_ptr` and updates an interval's start sentinel once it reaches the
-    /// end) can keep the pointer: it stays valid for reads and writes until the next page list
-    /// operation that may free or move the node holding the slot.
+    /// callbacks (such as `VmCowPages::writeback_begin_locked`, which updates an interval's start
+    /// sentinel once it reaches the end) can keep the pointer: it stays valid for reads and writes
+    /// until the next page list operation that may free or move the node holding the slot.
     #[inline(always)]
-    pub unsafe fn for_every_page_in_range_raw<F>(
+    pub(super) unsafe fn for_every_page_in_range_raw<F>(
         this: *mut Self,
         start_offset: u64,
         end_offset: u64,
@@ -4508,8 +4398,8 @@ impl VmPageList {
         F: FnMut(NonNull<VmPageOrMarker>, u64) -> Status,
     {
         // SAFETY: Per `# Safety`, the first three clauses of
-        // `for_every_page_in_range_internal_ptr` hold. `SkipNodeCheck` does not clean up empty
-        // nodes, so the `N::CLEANUP_EMPTY` clause does not apply.
+        // `for_every_page_in_range_internal_ptr` hold: they are this function's. `SkipNodeCheck`
+        // does not clean up empty nodes, so the `N::CLEANUP_EMPTY` clause does not apply.
         let status = unsafe {
             Self::for_every_page_in_range_internal_ptr::<SkipNodeCheck, _>(
                 this,
@@ -4565,22 +4455,32 @@ impl VmPageList {
     /// a raw pointer to each slot, derived from the slot's node without creating a reference to
     /// the node (see `VmPageListNode::slot_ptr`).
     ///
+    /// `per_page_func` may modify already-allocated slots in place, without emptying any slot
+    /// other than the one it was passed: a node is only checked for being empty when
+    /// `N::CLEANUP_EMPTY`, and then once, after its slots have been visited. When
+    /// `!N::CLEANUP_EMPTY`, `per_page_func` must not empty that slot either if this leaves the
+    /// node without content. A node left without content stays in the list, which is a logic
+    /// error and not a memory safety one.
+    ///
     /// # Safety
     ///
-    /// * `this` must point to a valid `VmPageList`, and for the whole call no other thread may
-    ///   access that list, and no reference to the list, to one of its nodes, or to one of its
-    ///   slots (other than one from which `this` was derived) may be live across the call. The
-    ///   traversal reads the list and its nodes through `this` between calls to `per_page_func`,
-    ///   and when `N::CLEANUP_EMPTY` it erases empty nodes.
+    /// * `this` must be non-null, aligned, and point to a live, initialized `VmPageList`. For the
+    ///   whole call no other thread may access that list, and no reference to the list, to one of
+    ///   its nodes, or to one of its slots (other than one from which `this` was derived) may be
+    ///   live across the call. The traversal reads the list and its nodes through `this` between
+    ///   calls to `per_page_func`, and when `N::CLEANUP_EMPTY` it erases empty nodes.
     /// * If `per_page_func` does not access `*this` outside passed slot pointers, `this` may be
     ///   derived from `&mut VmPageList`. If `per_page_func` accesses `*this` outside passed slot
     ///   pointers (for example read-only lookups via an enclosing `KCell`/`UnsafeCell`), `this`
     ///   must carry raw `UnsafeCell` provenance (not derived from `&mut VmPageList`), and
     ///   `per_page_func` must not materialize `&mut VmPageList` or `&mut VmPageListNode` to the
     ///   current node.
-    /// * `per_page_func` must not insert or erase B-tree nodes in `*this` (modifying passed slots
-    ///   in place and performing read-only lookups of already-allocated slots are permitted), and
-    ///   must not create conflicting accesses to the current node while it is being traversed.
+    /// * `per_page_func` must not insert or erase B-tree nodes in `*this` (modifying
+    ///   already-allocated slots in place, within the limits given above, and performing
+    ///   read-only lookups are permitted), and must not create conflicting accesses to the
+    ///   current node while it is being traversed. A reference to the list, to one of its nodes,
+    ///   or to one of its slots that `per_page_func` creates must not be used after that call to
+    ///   `per_page_func` returns.
     /// * When `N::CLEANUP_EMPTY`, a slot pointer passed to `per_page_func` must not be used after
     ///   that call to `per_page_func` returns: once the traversal has visited the slots of a node,
     ///   it erases the node, which frees it, if it is then empty.
@@ -4687,27 +4587,41 @@ impl VmPageList {
     /// Raw-pointer variant of [`Self::remove_pages`] that avoids holding `&mut VmPageList` or
     /// `&mut VmPageOrMarker` across `per_page_fn`.
     ///
+    /// `per_page_fn` may modify already-allocated slots in place, without emptying any slot other
+    /// than the one it was passed: a node is only checked for being empty once, after its slots
+    /// have been visited. A node left without content stays in the list, which is a logic error
+    /// and not a memory safety one.
+    ///
     /// # Safety
     ///
-    /// * `this` must point to a valid `VmPageList`, and for the whole call no other thread may
-    ///   access that list, and no reference to the list, to one of its nodes, or to one of its
-    ///   slots (other than one from which `this` was derived) may be live across the call. The
-    ///   traversal reads the list and its nodes through `this` between calls to `per_page_fn`, and
-    ///   erases empty nodes.
+    /// * `this` must be non-null, aligned, and point to a live, initialized `VmPageList`. For the
+    ///   whole call no other thread may access that list, and no reference to the list, to one of
+    ///   its nodes, or to one of its slots (other than one from which `this` was derived) may be
+    ///   live across the call. The traversal reads the list and its nodes through `this` between
+    ///   calls to `per_page_fn`, and erases empty nodes.
     /// * If `per_page_fn` does not access `*this` outside passed slot pointers, `this` may be
     ///   derived from `&mut VmPageList`. If `per_page_fn` accesses `*this` outside passed slot
     ///   pointers (for example read-only lookups via an enclosing `KCell`/`UnsafeCell`), `this`
     ///   must carry raw `UnsafeCell` provenance (not derived from `&mut VmPageList`), and
     ///   `per_page_fn` must not materialize `&mut VmPageList` or `&mut VmPageListNode` to the
     ///   current node.
-    /// * `per_page_fn` must not insert or erase B-tree nodes in `*this` (modifying passed slots in
-    ///   place and performing read-only lookups of already-allocated slots are permitted), and must
-    ///   not create conflicting accesses to the current node while it is being traversed.
+    /// * `per_page_fn` must not insert or erase B-tree nodes in `*this` (modifying
+    ///   already-allocated slots in place, within the limits given above, and performing
+    ///   read-only lookups are permitted), and must not create conflicting accesses to the
+    ///   current node while it is being traversed. A reference to the list, to one of its nodes,
+    ///   or to one of its slots that `per_page_fn` creates must not be used after that call to
+    ///   `per_page_fn` returns.
     /// * A slot pointer passed to `per_page_fn` must not be used after that call to `per_page_fn`
     ///   returns: once the traversal has visited the slots of a node, it erases the node, which
     ///   frees it, if it is then empty.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Each pointer passed to `per_page_fn` is non-null, aligned and points to a live, initialized
+    /// slot of `*this`. It is valid for reads and writes until that call to `per_page_fn` returns,
+    /// and the traversal holds no reference to that slot or to its node while `per_page_fn` runs.
     #[inline(always)]
-    pub unsafe fn remove_pages_ptr<F>(
+    pub(super) unsafe fn remove_pages_ptr<F>(
         this: *mut Self,
         start_offset: u64,
         end_offset: u64,
@@ -4735,55 +4649,50 @@ impl VmPageList {
         Ok(())
     }
 
-    /// Similar to `remove_pages` but also takes a `per_gap_fn` callback to allow for iterating over
-    /// any gaps encountered as well. This can be used when the intent is to modify the underlying
-    /// pages and/or gaps, while checking any intermediate data structures to potentially free ones
-    /// that are no longer needed.
-    pub fn remove_pages_and_iterate_gaps<PageFunc, GapFunc>(
-        &mut self,
-        start_offset: u64,
-        end_offset: u64,
-        mut per_page_fn: PageFunc,
-        mut per_gap_fn: GapFunc,
-    ) -> Result<(), Status>
-    where
-        PageFunc: FnMut(&mut VmPageOrMarker, u64) -> Status,
-        GapFunc: FnMut(u64, u64) -> Status,
-    {
-        self.remove_pages_and_iterate_gaps_internal(
-            start_offset,
-            end_offset,
-            #[inline(always)]
-            |e| match e {
-                PageOrGapMut::Page(slot, off) => per_page_fn(slot, off),
-                PageOrGapMut::Gap(gap_start, gap_end) => per_gap_fn(gap_start, gap_end),
-            },
-        )
-    }
-
-    /// Raw-pointer variant of [`Self::remove_pages_and_iterate_gaps`] that avoids holding
-    /// `&mut VmPageList` or `&mut VmPageOrMarker` across `per_page_fn` and `per_gap_fn`.
+    /// Similar to `remove_pages_ptr` but also takes a `per_gap_fn` callback to allow for iterating
+    /// over any gaps encountered as well. This can be used when the intent is to modify the
+    /// underlying pages and/or gaps, while checking any intermediate data structures to potentially
+    /// free ones that are no longer needed.
+    ///
+    /// `per_page_fn` is given a raw pointer to each slot, so that no `&mut VmPageList` or
+    /// `&mut VmPageOrMarker` is held across `per_page_fn` and `per_gap_fn`.
+    ///
+    /// The callbacks may modify already-allocated slots in place, without emptying any slot other
+    /// than the one `per_page_fn` was passed: a node is only checked for being empty once, after
+    /// its slots have been visited. `per_gap_fn` must not modify the slot at the end of the gap it
+    /// is called for: the traversal has read the interval state of that slot before the call, and
+    /// passes the slot to `per_page_fn` next. Breaking these rules is a logic error (a node
+    /// without content stays in the list, or the traversal acts on stale interval state), not a
+    /// memory safety one.
     ///
     /// # Safety
     ///
-    /// * `this` must point to a valid `VmPageList`, and for the whole call no other thread may
-    ///   access that list, and no reference to the list, to one of its nodes, or to one of its
-    ///   slots (other than one from which `this` was derived) may be live across the call. The
-    ///   traversal reads the list and its nodes through `this` between calls to the callbacks, and
-    ///   erases empty nodes.
+    /// * `this` must be non-null, aligned, and point to a live, initialized `VmPageList`. For the
+    ///   whole call no other thread may access that list, and no reference to the list, to one of
+    ///   its nodes, or to one of its slots (other than one from which `this` was derived) may be
+    ///   live across the call. The traversal reads the list and its nodes through `this` between
+    ///   calls to the callbacks, and erases empty nodes.
     /// * If the callbacks do not access `*this` outside passed slot pointers, `this` may be
     ///   derived from `&mut VmPageList`. If either callback accesses `*this` outside passed slot
     ///   pointers (for example read-only lookups via an enclosing `KCell`/`UnsafeCell`), `this`
     ///   must carry raw `UnsafeCell` provenance (not derived from `&mut VmPageList`), and neither
     ///   callback may materialize `&mut VmPageList` or `&mut VmPageListNode` to the current node.
-    /// * Neither callback may insert or erase B-tree nodes in `*this` (modifying passed slots in
-    ///   place and performing read-only lookups of already-allocated slots are permitted), and
-    ///   neither may create conflicting accesses to the current node while it is being traversed.
+    /// * Neither callback may insert or erase B-tree nodes in `*this` (modifying already-allocated
+    ///   slots in place, within the limits given above, and performing read-only lookups are
+    ///   permitted), and neither may create conflicting accesses to the current node while it is
+    ///   being traversed. A reference to the list, to one of its nodes, or to one of its slots
+    ///   that a callback creates must not be used after that call to the callback returns.
     /// * A slot pointer passed to `per_page_fn` must not be used after that call to `per_page_fn`
     ///   returns: once the traversal has visited the slots of a node, it erases the node, which
     ///   frees it, if it is then empty.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Each pointer passed to `per_page_fn` is non-null, aligned and points to a live, initialized
+    /// slot of `*this`. It is valid for reads and writes until that call to `per_page_fn` returns,
+    /// and the traversal holds no reference to that slot or to its node while `per_page_fn` runs.
     #[inline(always)]
-    pub unsafe fn remove_pages_and_iterate_gaps_ptr<PageFunc, GapFunc>(
+    pub(super) unsafe fn remove_pages_and_iterate_gaps_ptr<PageFunc, GapFunc>(
         this: *mut Self,
         start_offset: u64,
         end_offset: u64,
@@ -4809,35 +4718,24 @@ impl VmPageList {
         }
     }
 
-    /// Internal version of `remove_pages_and_iterate_gaps` that calls a single `func` for both
-    /// pages and gaps, in the same order that `remove_pages_and_iterate_gaps` calls `per_page_fn`
-    /// and `per_gap_fn`. This allows a caller to track state across both pages and gaps in a single
-    /// closure.
-    fn remove_pages_and_iterate_gaps_internal<F>(
-        &mut self,
-        start_offset: u64,
-        end_offset: u64,
-        func: F,
-    ) -> Result<(), Status>
-    where
-        F: FnMut(PageOrGapMut<'_>) -> Status,
-    {
-        self.for_every_page_and_gap_in_range_internal_mut::<CleanupEmptyNodeCheck, _>(
-            start_offset,
-            end_offset,
-            func,
-        )
-    }
-
     /// Raw-pointer variant of [`Self::for_every_page_and_gap_in_range`] that avoids holding
     /// `&VmPageList` or `&mut VmPageList` across the callbacks and does not erase empty nodes.
     ///
+    /// The callbacks may modify already-allocated slots in place, without emptying any slot other
+    /// than the one `per_page_fn` was passed. As this traversal does not erase empty nodes,
+    /// `per_page_fn` must not empty that slot either if this leaves the node without content.
+    /// `per_gap_fn` must not modify the slot at the end of the gap it is called for: the traversal
+    /// has read the interval state of that slot before the call, and passes the slot to
+    /// `per_page_fn` next. Breaking these rules is a logic error (a node without content stays in
+    /// the list, or the traversal acts on stale interval state), not a memory safety one.
+    ///
     /// # Safety
     ///
-    /// * `this` must point to a valid `VmPageList`, and for the whole call no other thread may
-    ///   access that list, and no reference to the list, to one of its nodes, or to one of its
-    ///   slots (other than one from which `this` was derived) may be live across the call. The
-    ///   traversal reads the list and its nodes through `this` between calls to the callbacks.
+    /// * `this` must be non-null, aligned, and point to a live, initialized `VmPageList`. For the
+    ///   whole call no other thread may access that list, and no reference to the list, to one of
+    ///   its nodes, or to one of its slots (other than one from which `this` was derived) may be
+    ///   live across the call. The traversal reads the list and its nodes through `this` between
+    ///   calls to the callbacks.
     /// * If the callbacks do not access `*this` outside passed slot pointers, `this` may be
     ///   derived from `&mut VmPageList`. If either callback accesses `*this` outside passed slot
     ///   pointers (for example in-place slot replacement or read-only lookups via an enclosing
@@ -4845,16 +4743,19 @@ impl VmPageList {
     ///   `&mut VmPageList`), and neither callback may materialize `&mut VmPageList` or
     ///   `&mut VmPageListNode` to the current node.
     /// * Neither callback may insert or erase B-tree nodes in `*this` (modifying already-allocated
-    ///   slots in place and performing read-only lookups are permitted), and neither may create
-    ///   conflicting accesses to the current node while it is being traversed.
+    ///   slots in place, within the limits given above, and performing read-only lookups are
+    ///   permitted), and neither may create conflicting accesses to the current node while it is
+    ///   being traversed. A reference to the list, to one of its nodes, or to one of its slots
+    ///   that a callback creates must not be used after that call to the callback returns.
     ///
     /// # Safety-usable invariant
     ///
     /// Each pointer passed to `per_page_fn` is non-null, aligned and points to a live, initialized
     /// slot of `*this`, and the traversal holds no reference to that slot or to its node while
-    /// `per_page_fn` runs.
+    /// `per_page_fn` runs. The traversal erases no node, so the pointer stays valid for reads and
+    /// writes until the next page list operation that may free the node holding the slot.
     #[inline(always)]
-    pub unsafe fn for_every_page_and_gap_in_range_raw<PageFunc, GapFunc>(
+    pub(super) unsafe fn for_every_page_and_gap_in_range_raw<PageFunc, GapFunc>(
         this: *mut Self,
         start_offset: u64,
         end_offset: u64,
@@ -4866,8 +4767,9 @@ impl VmPageList {
         GapFunc: FnMut(u64, u64) -> Status,
     {
         // SAFETY: Per `# Safety`, the first three clauses of
-        // `for_every_page_and_gap_in_range_internal_ptr` hold. `SkipNodeCheck` does not erase
-        // empty nodes, so the `N::CLEANUP_EMPTY` clause does not apply.
+        // `for_every_page_and_gap_in_range_internal_ptr` hold: they are this function's.
+        // `SkipNodeCheck` does not erase empty nodes, so the `N::CLEANUP_EMPTY` clause does not
+        // apply.
         unsafe {
             Self::for_every_page_and_gap_in_range_internal_ptr::<SkipNodeCheck, _>(
                 this,
@@ -4950,6 +4852,7 @@ impl VmPageList {
                             )
                         };
                         if new_node.is_null() {
+                            core::hint::cold_path();
                             return false;
                         }
                         new_node
@@ -5146,13 +5049,13 @@ pub enum SplicePageOrGap {
 /// 2. List is Initialized with the desired range.
 /// 3. Pages are added to the splice list.
 /// 4. The list is `finalize`d, meaning that it can no longer be modified by `insert`.
-/// 5. Pages are then `pop`ped from the list. Once all the pages are popped, the list is considered
-///    "processed".
+/// 5. Pages are then removed from the list (`pop`, or `remove_pages_and_iterate_gaps`). Once all
+///    the pages are removed, the list is considered "processed".
 /// 6. The list is then considered `Processed` and can be destroyed.
 ///
-/// The field layout must match the C++ `VmPageSpliceList` exactly: the out-of-line C++ members
-/// forward to this implementation, and C++ operates on instances created here through the pointer
-/// handed out by `as_raw`.
+/// The field layout must match the C++ `VmPageSpliceList` exactly: the C++ destructor forwards to
+/// this implementation, and C++ operates on instances created here through the pointer handed out
+/// by `as_raw`.
 #[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct VmPageSpliceList {
@@ -5253,7 +5156,7 @@ impl VmPageSpliceList {
     /// list.
     pub fn mutate_pages<F>(
         self: Pin<&mut Self>,
-        page_func: F,
+        mut page_func: F,
         start_offset: u64,
     ) -> Result<(), Status>
     where
@@ -5263,7 +5166,9 @@ impl VmPageSpliceList {
         debug_assert!(start_offset < self.length);
         debug_assert!(start_offset.is_multiple_of(page::SIZE as u64));
         let this = self.project();
-        this.page_list.for_every_page_in_range_ref(start_offset, *this.length, page_func)
+        this.page_list.for_every_page_in_range_mut(start_offset, *this.length, |slot, offset| {
+            page_func(VmPageOrMarkerRef::new(slot), offset)
+        })
     }
 
     /// Iterates over the pages and gaps in the splice list, removing pages as they are visited.
@@ -5352,13 +5257,14 @@ impl VmPageSpliceList {
         Ok(())
     }
 
-    /// Returns true after the whole collection has been processed by Pop.
+    /// Returns true after the whole collection has been processed by `pop` or
+    /// `remove_pages_and_iterate_gaps`.
     pub fn is_processed(&self) -> bool {
         self.state == State::Processed
     }
 
     /// Returns true if the collection has been Initialized.
-    pub fn is_initialized(&self) -> bool {
+    fn is_initialized(&self) -> bool {
         self.state == State::Initialized
     }
 
@@ -5669,9 +5575,6 @@ mod vm_page_list_rs {
         pm.decrement_marker_share_count();
         expect_eq!(pm.marker_share_count(), 1);
 
-        pm.set_marker_share_count(100);
-        expect_eq!(pm.marker_share_count(), 100);
-
         let pm_shared = VmPageOrMarker::marker_with_share_count(5);
         expect_true!(pm_shared.is_marker());
         expect_eq!(pm_shared.marker_share_count(), 5);
@@ -5782,8 +5685,6 @@ mod vm_page_list_rs {
             expect_true!(marker_ref.is_marker());
             marker_ref.increment_marker_share_count();
             expect_eq!(marker_ref.marker_share_count(), 1);
-            marker_ref.decrement_marker_share_count();
-            expect_eq!(marker_ref.marker_share_count(), 0);
         }
 
         let mut slot = VmPageOrMarker::from_reference(ReferenceValue::new(0x1000));
@@ -5853,49 +5754,58 @@ mod vm_page_list_rs {
     /// Tests in-node range iteration and merge_range_onto helper.
     #[test]
     fn test_node_range_helpers() {
+        const PAGE: u64 = page::SIZE as u64;
+        const SPAN: u64 = VmPageListNode::NODE_SPAN_BYTES;
+
         let mut node1 = VmPageListNode::new();
         let mut node2 = VmPageListNode::new();
         *node1.lookup_mut(1) = VmPageOrMarker::marker();
 
         let mut visited_offset = 0;
         let mut count = 0;
-        let _ = node1.for_every_page(0, |_slot, offset| {
+        let status = node1.for_every_page_in_range(0, 0, SPAN, &mut |_slot, offset| {
             visited_offset = offset;
             count += 1;
             Status::NEXT
         });
+        expect_true!(status == Status::NEXT);
         expect_eq!(count, 1);
-        expect_eq!(visited_offset, 4096);
-
-        let mut ref_count = 0;
-        let mut ref_offset = 0;
-        let mut is_marker = false;
-        let mut share_count = 0;
-        let _ = node1.for_every_page_ref(0, |mut slot_ref, offset| {
-            ref_offset = offset;
-            is_marker = slot_ref.is_marker();
-            slot_ref.increment_marker_share_count();
-            share_count = slot_ref.marker_share_count();
-            ref_count += 1;
-            Status::NEXT
-        });
-        expect_eq!(ref_count, 1);
-        expect_eq!(ref_offset, 4096);
-        expect_true!(is_marker);
-        expect_eq!(share_count, 1);
-        expect_eq!(node1.lookup(1).marker_share_count(), 1);
+        expect_eq!(visited_offset, PAGE);
 
         node1.merge_range_onto(
             0,
-            65536,
+            SPAN,
             &mut |src, dst, _off| *dst = src.swap(VmPageOrMarker::empty()),
             &mut node2,
             0,
-            65536,
-            65536,
+            SPAN,
+            SPAN,
         );
         expect_true!(node1.is_empty());
         expect_true!(node2.lookup(1).is_marker());
         *node2.lookup_mut(1) = VmPageOrMarker::empty();
+
+        // A range that does not start at the node's base: only slot 2 migrates, to slot 5.
+        *node1.lookup_mut(1) = VmPageOrMarker::marker();
+        *node1.lookup_mut(2) = VmPageOrMarker::marker();
+        let mut migrated_to = 0;
+        node1.merge_range_onto(
+            0,
+            SPAN,
+            &mut |src, dst, off| {
+                migrated_to = off;
+                *dst = src.swap(VmPageOrMarker::empty());
+            },
+            &mut node2,
+            2 * PAGE,
+            3 * PAGE,
+            SPAN + 5 * PAGE,
+        );
+        expect_eq!(migrated_to, SPAN + 5 * PAGE);
+        expect_true!(node1.lookup(1).is_marker());
+        expect_true!(node1.lookup(2).is_empty());
+        expect_true!(node2.lookup(5).is_marker());
+        *node1.lookup_mut(1) = VmPageOrMarker::empty();
+        *node2.lookup_mut(5) = VmPageOrMarker::empty();
     }
 }

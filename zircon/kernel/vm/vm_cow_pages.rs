@@ -385,8 +385,9 @@ struct ScopedPageFreedList {
     /// The FLPH is a moderately large object and is kept uninitialized (tracked by
     /// `flph_has_value`) to defer its construction unless it is actually needed.
     // Safety invariant: `flph` holds an initialized, pinned `FreeLoanedPagesHolder` iff
-    // `flph_has_value` is true. `Opaque` is `!Unpin`, so the holder can only be reached through
-    // `flph.get()` and is never moved once initialized.
+    // `flph_has_value` is true. `Opaque` is `!Unpin`, so the holder is only reached through raw
+    // pointers (`flph.get()`, or the raw field projection in `flph_raw`) and is never moved once
+    // initialized.
     #[pin]
     flph: Opaque<FreeLoanedPagesHolder>,
     flph_has_value: bool,
@@ -473,20 +474,52 @@ impl ScopedPageFreedList {
         self.project().list
     }
 
-    /// Lazily initializes the `FreeLoanedPagesHolder` in place and returns a raw pointer to it
-    /// without minting a `&mut FreeLoanedPagesHolder` when already initialized.
+    /// Lazily initializes the `FreeLoanedPagesHolder` in place and returns a raw pointer to it.
+    ///
+    /// Once the holder exists (`flph_has_value` is true), a call reads `flph_has_value` and does
+    /// not access the holder.
+    ///
+    /// # Safety
+    ///
+    /// * `this` must be non-null, aligned, and valid for reads and writes of an initialized
+    ///   `ScopedPageFreedList` (so not derived from a shared reference). The list must be pinned:
+    ///   never moved, and dropped in place.
+    /// * During the call nothing else may access the `flph_has_value` field of the list or, while
+    ///   that field is false, its `flph` field, and no reference that covers `flph_has_value`, or
+    ///   `flph` while `flph_has_value` is false, other than one `this` is derived from, may be
+    ///   live across the call.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// The returned pointer is non-null, aligned, and points to the initialized, pinned
+    /// `FreeLoanedPagesHolder` of the list. It is derived from `this` by raw field projection only,
+    /// so it has the provenance of `this`. It is valid for reads and writes until the next access
+    /// to the list through anything other than this pointer, or until the list is destroyed.
     #[inline]
-    fn flph_raw(self: Pin<&mut Self>) -> *mut FreeLoanedPagesHolder {
-        let this = self.project();
-        let flph: *mut FreeLoanedPagesHolder = this.flph.get();
-        if !*this.flph_has_value {
+    unsafe fn flph_raw(this: *mut Self) -> *mut FreeLoanedPagesHolder {
+        // SAFETY: In-bounds raw field projection of a live `ScopedPageFreedList` (first clause of
+        // `# Safety`); it does not access the field. `Opaque` is a transparent wrapper, so a
+        // pointer to it is a pointer to the wrapped holder.
+        let flph: *mut FreeLoanedPagesHolder = unsafe { &raw mut (*this).flph }.cast();
+        // SAFETY: In-bounds raw field projection of a live `ScopedPageFreedList` (first clause of
+        // `# Safety`).
+        let has_value = unsafe { &raw mut (*this).flph_has_value };
+        // SAFETY: `has_value` is aligned and points to the initialized `flph_has_value` of a live
+        // list (first clause of `# Safety`), and nothing else accesses that field during this
+        // call (second clause).
+        if !unsafe { *has_value } {
             // SAFETY: Contract of `PinInit::__pinned_init`: valid, aligned, pinned storage for a
-            // `FreeLoanedPagesHolder` that holds no value. `flph_has_value == false` gives the
-            // latter by the field invariant; the initializer is infallible.
+            // `FreeLoanedPagesHolder` that holds no value. `flph` is the storage of the `flph`
+            // field, which is pinned with the list (first clause of `# Safety`) and holds no value
+            // as `flph_has_value` is false (field invariant); while it is false nothing else
+            // accesses that field (second clause). The initializer is infallible.
             unsafe {
                 let Ok(()) = FreeLoanedPagesHolder::init().__pinned_init(flph);
             }
-            *this.flph_has_value = true;
+            // SAFETY: `this` is valid for writes of the list (first clause of `# Safety`), so
+            // `has_value` is valid for this write, and nothing else accesses `flph_has_value`
+            // during this call (second clause).
+            unsafe { *has_value = true };
         }
         flph
     }
@@ -494,10 +527,26 @@ impl ScopedPageFreedList {
     /// Lazily initializes and returns a pinned mutable reference to the `FreeLoanedPagesHolder`.
     #[inline]
     fn flph(self: Pin<&mut Self>) -> Pin<&mut FreeLoanedPagesHolder> {
-        let flph = self.flph_raw();
-        // SAFETY: `flph_raw` initialized `flph` in place at a pinned address (`flph_has_value ==
-        // true`), and `self` is an exclusive borrow of the enclosing list.
-        unsafe { Pin::new_unchecked(&mut *flph) }
+        // SAFETY: The reference is only turned into a pointer; the list is not moved out of it.
+        let this = ptr::from_mut(unsafe { self.get_unchecked_mut() });
+        // SAFETY: Contract of `flph_raw`: `this` comes from the exclusive, pinned borrow this was
+        // called with, so it is non-null, aligned and valid for reads and writes of an
+        // initialized list that is never moved and is dropped in place. That borrow is the only
+        // way to `flph_has_value` (which is never published) and, while `flph_has_value` is false,
+        // to the storage of a holder that does not exist yet, so nothing else accesses
+        // `flph_has_value`, or `flph` while `flph_has_value` is false, during the call and no
+        // other reference covers them.
+        let flph = unsafe { Self::flph_raw(this) };
+        // SAFETY: By the `# Safety-usable invariant` of `flph_raw`, `flph` is non-null, aligned,
+        // points to the initialized holder of the list and is valid for reads and writes; the
+        // list has not been accessed since `flph_raw` returned. The list is exclusively borrowed,
+        // through the `Pin<&mut Self>` this was called with, for the lifetime of the returned
+        // reference.
+        let flph = unsafe { &mut *flph };
+        // SAFETY: The holder was initialized in place in the `flph` field of the pinned list. It
+        // is never moved out of that field and is dropped in place when the list is dropped
+        // (field invariant on `flph`).
+        unsafe { Pin::new_unchecked(flph) }
     }
 }
 
@@ -970,10 +1019,10 @@ trait OwnedHierarchyWalk {
     /// * `per_page_fn` and `per_gap_fn` must not access `cow.state().page_list` (other than through
     ///   the `Self::Entry` passed to `per_page_fn`).
     /// * No reference or cursor into `cow`'s page list may be live across the call (obtained before
-    ///   it and used during or after it). The traversal accesses the page list mutably (`MutEntry`
-    ///   holds a `&mut` to it and can remove nodes; `RefEntry` gives `per_page_fn` a
-    ///   `VmPageOrMarkerRef` to each non-empty slot), which the shared `token` does not make
-    ///   exclusive.
+    ///   it and used during or after it). The traversal reads the page list and gives
+    ///   `per_page_fn` a mutable reference to each non-empty slot, which the shared `token` does
+    ///   not make exclusive. `MutEntry` also erases the nodes it leaves empty, so a raw slot
+    ///   pointer into the list obtained before the call can dangle after it.
     unsafe fn traverse<PageFunc, GapFunc>(
         cow: &VmCowPages,
         token: &LockToken<'_, VmCowPagesLockClass>,
@@ -1027,7 +1076,7 @@ struct MutEntry;
 impl OwnedHierarchyWalk for MutEntry {
     type Entry<'s> = &'s mut VmPageOrMarker;
 
-    /// Traverses `cow`'s page list via `remove_pages_and_iterate_gaps`.
+    /// Traverses `cow`'s page list via `remove_pages_and_iterate_gaps_ptr`.
     ///
     /// # Safety
     ///
@@ -1042,21 +1091,48 @@ impl OwnedHierarchyWalk for MutEntry {
         token: &LockToken<'_, VmCowPagesLockClass>,
         start_offset: u64,
         end_offset: u64,
-        per_page_fn: PageFunc,
+        mut per_page_fn: PageFunc,
         per_gap_fn: GapFunc,
     ) -> Result<(), Status>
     where
         PageFunc: for<'s> FnMut(Self::Entry<'s>, u64) -> Status,
         GapFunc: FnMut(u64, u64) -> Status,
     {
+        let per_page = core::convert::identity(
+            #[inline(always)]
+            |mut slot: NonNull<VmPageOrMarker>, off| {
+                // SAFETY: Per the safety-usable invariant of `remove_pages_and_iterate_gaps_ptr`,
+                // `slot` is aligned and points to a live, initialized slot of `cow`'s page list,
+                // and the traversal holds no reference to it while this closure runs. Per
+                // `# Safety` nothing else accesses the page list, so the reference is the only
+                // access to the slot for as long as `per_page_fn` can use it, which is this call.
+                per_page_fn(unsafe { slot.as_mut() }, off)
+            },
+        );
         // SAFETY: Contract of `page_list_locked_ptr_unchecked`: per `# Safety` `token` is for
         // `cow`'s lock, and it is borrowed for this whole call, which is as long as `list` is used.
-        // Nothing else accesses the page list while `list` is live: per `# Safety` the callbacks
+        // Nothing else accesses the page list during the traversal: per `# Safety` the callbacks
         // only reach it through the `&mut VmPageOrMarker` handed to `per_page_fn`, and no reference
-        // or cursor into it from before the call is in use. The pointer is to the page list inside
-        // `cow.state()`, so it is valid to dereference.
-        let list = unsafe { &mut *cow.page_list_locked_ptr_unchecked(token) };
-        list.remove_pages_and_iterate_gaps(start_offset, end_offset, per_page_fn, per_gap_fn)
+        // or cursor into it from before the call is in use. The traversal's own cursor is the only
+        // one derived from `list`, and the only nodes removed are those it erases.
+        let list = unsafe { cow.page_list_locked_ptr_unchecked(token) };
+        // SAFETY: Contract of `remove_pages_and_iterate_gaps_ptr`: `list` points to the page list
+        // inside `cow.state()`, whose lock is held, so it is valid and no other thread accesses
+        // it. `list` comes from the `KCell`'s `UnsafeCell`, not from a `&VmPageList` or
+        // `&mut VmPageList`, and no reference into the list is live across the call (`# Safety`).
+        // The callbacks reach the list only through the slot handed to `per_page` (`# Safety`),
+        // so they insert or erase no node and make no other access to the node being traversed.
+        // `per_page` does not use `slot` after the call it was passed to: the reference it makes
+        // cannot outlive `per_page_fn`.
+        unsafe {
+            VmPageList::remove_pages_and_iterate_gaps_ptr(
+                list,
+                start_offset,
+                end_offset,
+                per_page,
+                per_gap_fn,
+            )
+        }
     }
 }
 
@@ -1112,6 +1188,7 @@ impl OwnedHierarchyWalk for RefEntry {
         // `&mut VmPageList`, and no reference into the list is live across the call (`# Safety`).
         // The callbacks reach the list only through the slot handed to `per_page` (`# Safety`),
         // so they insert or erase no node and make no other access to the node being traversed.
+        // The reference `per_page` makes to the slot cannot outlive `per_page_fn`.
         unsafe {
             VmPageList::for_every_page_and_gap_in_range_raw(
                 list,
@@ -3127,8 +3204,10 @@ impl<'a> AddPageTransaction<'a> {
         if is_empty {
             // SAFETY: `is_empty` implies this slot was empty/newly allocated (not an existing
             // populated slot visited during a raw traversal); caller guarantees exclusive access
-            // to `*pl` when returning an empty slot.
-            unsafe { pl.as_mut_unchecked() }.return_empty_slot(self.offset);
+            // to `*pl` when returning an empty slot, and per `# Safety` `self.slot` came from
+            // `*pl` with no mutating page-list operation since, so the node holding `self.offset`
+            // is still in `*pl`.
+            unsafe { pl.as_mut_unchecked().return_empty_slot(self.offset) };
         }
     }
 
@@ -5985,7 +6064,8 @@ impl VmCowPages {
     ///   may be live across the call.
     /// * If this is called, directly or through other functions, from a callback of a raw
     ///   traversal of `self.page_list` (`VmPageList::remove_pages_ptr`,
-    ///   `VmPageList::remove_pages_and_iterate_gaps_ptr`, or
+    ///   `VmPageList::remove_pages_and_iterate_gaps_ptr`,
+    ///   `VmPageList::for_every_page_in_range_raw`, or
     ///   `VmPageList::for_every_page_and_gap_in_range_raw`), it must do nothing that the `# Safety`
     ///   of the traversal forbids its callbacks: insert a node into the list, erase one from it,
     ///   or create a `&mut VmPageList` or a `&mut VmPageListNode` to the node being traversed. For
@@ -6054,7 +6134,10 @@ impl VmCowPages {
             // If offset was in an interval, we should have an interval slot to overwrite at this
             // point.
             debug_assert!(slot_ptr.is_some_and(|p| {
-                // SAFETY: `p` points to a valid `VmPageOrMarker` slot in `self.page_list`.
+                // SAFETY: By the `# Safety-usable invariant` of `lookup_or_allocate_ptr_raw`, `p`
+                // is aligned and points to the live, initialized slot for `offset`. Nothing has
+                // been done to the list since the lookup, and per `# Safety` no `&mut` to the
+                // slot is live.
                 unsafe { p.as_ref().is_interval_slot() }
             }));
         }
@@ -6063,8 +6146,10 @@ impl VmCowPages {
             core::hint::cold_path();
             return Err(Status::NO_MEMORY);
         };
-        // SAFETY: `slot_ptr` points to a valid `VmPageOrMarker` slot in `self.page_list` while
-        // `self.lock()` is held.
+        // SAFETY: By the `# Safety-usable invariant` of `lookup_or_allocate_ptr_raw`, `slot_ptr`
+        // is non-null, aligned and points to the live, initialized slot for `offset` in
+        // `self.page_list`. No node has been erased since the lookup, the lock of `self` is held,
+        // and per `# Safety` no `&mut` to the slot is live.
         let slot_ref = unsafe { slot_ptr.as_ref() };
         let is_empty = slot_ref.is_empty();
 
@@ -6074,7 +6159,9 @@ impl VmCowPages {
         {
             core::hint::cold_path();
             if is_empty {
-                self.page_list_locked_mut(token).return_empty_slot(offset);
+                // SAFETY: `lookup_or_allocate_ptr_raw` returned a live slot at `offset` above and
+                // no node has been erased since, so its node is present in `self.page_list`.
+                unsafe { self.page_list_locked_mut(token).return_empty_slot(offset) };
             }
             return Err(status);
         }
@@ -9281,22 +9368,21 @@ impl VmCowPages {
         // as the raw slot pointer handed out by the traversal rather than a `VmPageOrMarkerRef`
         // because it outlives the callback that received it.
         let mut interval_start: Option<(NonNull<VmPageOrMarker>, u64)> = None;
-        // SAFETY: The traversal below is the only page list access until it returns and the
-        // post-loop fix-up of `interval_start` (see below); the callback reaches `token` only via
-        // `update_dirty_state_locked`, which does not touch the page list. The pointer is valid
-        // while the lock is held, which `token` proves.
-        let page_list = unsafe { &mut *self.page_list_locked_ptr(token) };
+        // The traversal goes through the raw page list pointer, so that no `&mut VmPageList` is
+        // live while the callback uses `token`.
+        let page_list = self.page_list_locked_ptr(token);
         // Capture the `Copy` state by value and the interval tracker by `&mut`, so that the
         // closure does not reload constants through pointers on every page.
         let per_page = {
             let interval_start = &mut interval_start;
             let token = &*token;
             move |slot: NonNull<VmPageOrMarker>, off: u64| {
-                // SAFETY: `slot` points to a live slot of `self`'s page list. It is only read
-                // through `p`, and nothing writes to it while `p` is in use: the traversal holds
-                // no reference to it, and the only other page list pointer kept here,
-                // `interval_start`, is not written through until after the last use of `p` (see
-                // below).
+                // SAFETY: By the `# Safety-usable invariant` of
+                // `VmPageList::for_every_page_in_range_raw`, `slot` is non-null, aligned and points
+                // to a live, initialized slot of `self`'s page list, and the traversal holds no
+                // reference to it. It is only read through `p`, and nothing writes to it while `p`
+                // is in use: the only other page list pointer kept here, `interval_start`, is not
+                // written through until after the last use of `p` (see below).
                 let p = unsafe { slot.as_ref() };
                 // VMOs with a page source should never have references.
                 debug_assert!(!p.is_reference());
@@ -9312,8 +9398,9 @@ impl VmCowPages {
                     // written to via DMA. The VM system will be unaware of these writes, and so we
                     // choose to be conservative here and might end up with pinned pages being left
                     // dirty for longer, until a writeback is attempted after the unpin.
-                    // SAFETY: `page` is in `self`'s page list in the `OBJECT` state and `token`
-                    // proves `self`'s lock is held, serializing all accesses to its object state.
+                    // SAFETY: `page` is in `self`'s page list in the `OBJECT` state, and per
+                    // `# Safety` `token` is for `self`'s lock, so that lock is held and serializes
+                    // all accesses to the page's object state.
                     if unsafe { page.get_pin_count() } > 0 {
                         return Status::NEXT;
                     }
@@ -9381,7 +9468,21 @@ impl VmCowPages {
                 Status::NEXT
             }
         };
-        let status = page_list.for_every_page_in_range_ptr(start_offset, end_offset, per_page);
+        // SAFETY: Contract of `for_every_page_in_range_raw`: `page_list` points to `self`'s page
+        // list, whose lock is held per `# Safety`, so it is valid and no other thread accesses it.
+        // It comes from the `KCell`'s `UnsafeCell`, not from a `&VmPageList` or `&mut VmPageList`,
+        // and no reference into the list is live across the call: the caller has none from a token
+        // accessor, as `token` is borrowed mutably, and `interval_start` keeps raw slot pointers.
+        // `per_page` reaches the list only through slot pointers the traversal handed it (the
+        // current one, and the one kept in `interval_start`), and reaches `token` only via
+        // `update_dirty_state_locked`, which per its `# Safety-usable invariant` does not access
+        // the page list, so it inserts or erases no node. Its only write is to a slot that the
+        // traversal has already handed to it (in an earlier call, or in the current one for an
+        // interval slot) and does not read again. The references it makes to slots (`p`, and the
+        // one to the start sentinel of an interval) are locals that end before it returns.
+        let status = unsafe {
+            VmPageList::for_every_page_in_range_raw(page_list, start_offset, end_offset, per_page)
+        };
         // We don't expect a failure from the traversal.
         debug_assert!(status.is_ok());
 
@@ -9461,31 +9562,31 @@ impl VmCowPages {
 
         // Mark any AwaitingClean pages Clean. Remove AwaitingClean intervals that can be fully
         // cleaned, otherwise clip the interval start removing the part that has been cleaned. Any
-        // intervals are handled outside the remove_pages callback in the main loop body to allow
-        // for safely modifying the page_list.
+        // intervals are handled outside the for_every_page_in_range callback in the main loop body
+        // to allow for safely modifying the page_list.
         let mut remove_start = start_offset;
         while remove_start < end_offset {
             let mut interval_offset = u64::MAX;
             {
-                // SAFETY: This traversal is the only page list access until it returns; the
-                // callback reaches `token` only via `update_dirty_state_locked`, which does not
-                // touch the page list. The pointer is valid while the lock is held, which `token`
-                // proves.
-                let page_list = unsafe { &mut *self.page_list_locked_ptr(token) };
-                let _ = page_list.remove_pages(remove_start, end_offset, |p, off| {
+                // The walk only reads the page list: `update_dirty_state_locked` changes a
+                // page's dirty state and page queue, not its slot.
+                let shared_token: &LockToken<'_, _> = token;
+                let page_list = self.page_list_locked(shared_token);
+                let _ = page_list.for_every_page_in_range(remove_start, end_offset, |p, off| {
                     // VMOs with a page source should never have references.
                     debug_assert!(!p.is_reference());
                     if p.is_page() {
                         let page = p.page();
                         // Transition pages from AwaitingClean to Clean.
-                        // SAFETY: `page` is in `self`'s page list in the `OBJECT` state and
-                        // `token` proves `self`'s lock is held, serializing all accesses to its
+                        // SAFETY: `page` is in `self`'s page list in the `OBJECT` state, and per
+                        // `# Safety` the token that `shared_token` reborrows is for `self`'s
+                        // lock, so that lock is held and serializes all accesses to the page's
                         // object state.
                         if unsafe { Self::is_page_awaiting_clean(page) } {
                             // SAFETY: See above; the page is already in `self`'s page list.
                             unsafe {
                                 self.update_dirty_state_locked(
-                                    token,
+                                    shared_token,
                                     page,
                                     off,
                                     DirtyState::Clean,
@@ -9984,7 +10085,8 @@ impl VmCowPages {
             // that call inserts no node into `self.page_list`, removes none from it, and creates
             // no `&mut VmPageList` or `&mut VmPageListNode` into it. Interval additions and
             // overwrites happen only after the traversal stops, and no slot pointer is used after
-            // `per_page` returns.
+            // `per_page` returns. No reference into the list made during a call of a callback is
+            // kept after that call returns.
             let status = unsafe {
                 VmPageList::remove_pages_and_iterate_gaps_ptr(
                     page_list_ptr,
@@ -10478,7 +10580,8 @@ impl VmCowPages {
             // `self.page_list` before mutating an ancestor's page list; and gap insertion runs
             // after the traversal stops. Neither callback inserts/erases B-tree nodes,
             // materializes `&mut VmPageList` or `&mut VmPageListNode`, or uses a slot pointer
-            // after `per_page` returns.
+            // after `per_page` returns. No reference into the list made during a call of a
+            // callback is kept after that call returns.
             status = unsafe {
                 VmPageList::remove_pages_and_iterate_gaps_ptr(
                     page_list_ptr,
@@ -11058,7 +11161,8 @@ impl VmCowPages {
                 // `# Safety-usable invariant` of `require_owned_page` that call inserts no node
                 // into `self.page_list`, removes none from it, and creates no `&mut VmPageList` or
                 // `&mut VmPageListNode` into it. The gap callback does not touch `self.page_list`,
-                // and `remove_page_callback` does not use `slot_ptr` after it returns.
+                // and `remove_page_callback` does not use `slot_ptr` after it returns, nor keep a
+                // reference into the list that was made during the call.
                 let status = unsafe {
                     VmPageList::remove_pages_and_iterate_gaps_ptr(
                         self.page_list_locked_ptr(token),
@@ -11166,7 +11270,8 @@ impl VmCowPages {
                         // `&mut VmPageListNode`: it only performs read-only lookups and in-place
                         // updates of the slot it is given, and its call of `require_owned_page` is
                         // covered by the `# Safety-usable invariant` of that function. It does not
-                        // use `slot_ptr` after it returns.
+                        // use `slot_ptr` after it returns, nor keep a reference into the list that
+                        // was made during the call.
                         let status = unsafe {
                             VmPageList::remove_pages_ptr(
                                 self.page_list_locked_ptr(token),
@@ -12417,7 +12522,8 @@ impl VmCowPages {
         // `replace_page_locked`, which per its safety-usable invariant inserts no node into the
         // list, removes none, creates no `&mut VmPageList` or `&mut VmPageListNode`, and writes
         // only the already-allocated slot at `off`, in place. `per_gap` does not touch
-        // `self.page_list`.
+        // `self.page_list`. No reference into the list made during a call of `per_page` is kept
+        // after that call returns.
         let status = unsafe {
             VmPageList::for_every_page_and_gap_in_range_raw(
                 page_list_ptr,
@@ -12816,7 +12922,9 @@ impl VmCowPages {
             // `range_change_update_locked` may perform read-only `for_every_page_in_range` reads
             // of `self.page_list` if `self` has pinned pages), without inserting/erasing B-tree
             // nodes or materializing `&mut VmPageList` or `&mut VmPageListNode`. The shared
-            // reference `per_page` makes to `slot_ptr` is dropped before `txn` mutates the slot.
+            // reference `per_page` makes to `slot_ptr` is dropped before `txn` mutates the slot,
+            // and no reference into the list made during a call of `per_page` is kept after that
+            // call returns.
             let status = unsafe {
                 VmPageList::for_every_page_in_range_raw(
                     page_list_ptr,
@@ -13502,14 +13610,16 @@ impl VmCowPages {
     /// `AwaitingClean`, or `Dirty`, or if the requested transition is not valid for the page's
     /// current dirty state (see the per-state assertions below).
     ///
-    /// Does not access `self`'s page list, so callers may hold an exclusive page list borrow.
-    ///
     /// # Safety
     ///
     /// * `token` must witness ownership of `self`'s own `VmCowPages` lock.
     /// * `page` must be a valid `VmPage` in the `OBJECT` state that is either owned by `self` and
     ///   already in `self`'s page list (`is_pending_add == false`), or exclusively owned by the
     ///   caller and about to be added to `self` (`is_pending_add == true`).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Does not access `self`'s page list, so callers may hold an exclusive page list borrow.
     unsafe fn update_dirty_state_locked(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
@@ -16290,15 +16400,33 @@ unsafe extern "C" fn rust_scoped_page_freed_list_list(
     unsafe { &raw mut (*list).list }
 }
 
+/// Lazily initializes the `FreeLoanedPagesHolder` of `list` in place and returns a raw pointer to
+/// it (see `ScopedPageFreedList::flph_raw`).
+///
 /// # Safety
 ///
-/// * `list` must point to a valid pinned `ScopedPageFreedList`.
+/// * `list` must be non-null, aligned, and valid for reads and writes of an initialized
+///   `ScopedPageFreedList` (so not derived from a shared reference). The list must be pinned:
+///   never moved, and dropped in place.
+/// * During the call nothing else may access the `flph_has_value` field of the list or, while
+///   that field is false, its `flph` field, and no Rust reference that covers `flph_has_value`,
+///   or `flph` while `flph_has_value` is false, other than one `list` is derived from, may be
+///   live across the call.
+///
+/// # Safety-usable invariant
+///
+/// The returned pointer is non-null, aligned, and points to the initialized, pinned
+/// `FreeLoanedPagesHolder` of the list. It has the provenance of `list`. It is valid for reads and
+/// writes until the next access to the list through anything other than this pointer, or until
+/// the list is destroyed.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_scoped_page_freed_list_flph(
     list: *mut ScopedPageFreedList,
 ) -> *mut FreeLoanedPagesHolder {
-    // SAFETY: Caller guarantees `list` is a live pinned `ScopedPageFreedList`.
-    unsafe { Pin::new_unchecked(&mut *list) }.flph_raw()
+    // SAFETY: Contract of `flph_raw`: its two `# Safety` clauses are the two clauses of this
+    // function's `# Safety`. No reference to the list is created here, so the result keeps
+    // `list`'s provenance, and the `# Safety-usable invariant` of `flph_raw` is this function's.
+    unsafe { ScopedPageFreedList::flph_raw(list) }
 }
 
 /// # Safety
