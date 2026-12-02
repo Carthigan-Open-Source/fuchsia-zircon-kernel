@@ -7294,8 +7294,8 @@ impl Scheduler {
     ///
     /// # Safety
     /// Each non-null thread must be in one of this scheduler's run queues, and the
-    /// caller must hold the scheduler's `queue_lock_`, which guards the queued
-    /// threads' `SchedulerState`.
+    /// caller must hold the scheduler's `queue_lock_`, which guards the
+    /// queue-guarded fields of the queued threads' `SchedulerState`.
     unsafe fn earliest_deadline_thread(
         &self,
         primary: *mut Thread,
@@ -7312,12 +7312,16 @@ impl Scheduler {
             self.assert_in_scheduler(primary);
             self.assert_in_scheduler(secondary);
         }
-        // SAFETY: Both threads are in this scheduler's run queues, so their
-        // `SchedulerState` is valid for shared access under `queue_lock_`.
-        let (primary_state, secondary_state) = unsafe {
-            (&*Thread::scheduler_state_raw(primary), &*Thread::scheduler_state_raw(secondary))
+        // SAFETY: Both threads are in this scheduler's run queues, so `finish_time` is guarded by
+        // the held `queue_lock_`; it is read through the raw pointers without forming a reference
+        // to either whole `SchedulerState`, whose thread-locked fields may be written concurrently.
+        let (primary_finish_time, secondary_finish_time) = unsafe {
+            (
+                (*Thread::scheduler_state_raw(primary)).finish_time,
+                (*Thread::scheduler_state_raw(secondary)).finish_time,
+            )
         };
-        if primary_state.finish_time <= secondary_state.finish_time { primary } else { secondary }
+        if primary_finish_time <= secondary_finish_time { primary } else { secondary }
     }
 
     /// Returns the completion time clamped to the start of the earliest deadline
@@ -7336,13 +7340,15 @@ impl Scheduler {
         let thread =
             unsafe { self.find_earlier_deadline_thread(completion_time, reference_thread) };
         if !thread.is_null() {
-            // SAFETY: `thread` is in one of this scheduler's run queues, which
-            // `queue_lock_` guards, so its `SchedulerState` is valid for shared access.
-            let state = unsafe {
+            // SAFETY: `thread` is a valid pointer to a thread in one of this scheduler's run
+            // queues, and `queue_lock_` is held (satisfying `assert_in_scheduler` and guarding
+            // `start_time`); `start_time` is read through the raw pointer without forming a
+            // reference to the whole `SchedulerState`.
+            let start_time = unsafe {
                 self.assert_in_scheduler(thread);
-                &*Thread::scheduler_state_raw(thread)
+                (*Thread::scheduler_state_raw(thread)).start_time
             };
-            core::cmp::min(completion_time, state.start_time)
+            core::cmp::min(completion_time, start_time)
         } else {
             completion_time
         }
