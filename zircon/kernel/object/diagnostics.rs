@@ -4,7 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::diagnostics_ffi::dump_vm_object;
 use super::io_buffer_dispatcher::IoBufferDispatcher;
 use super::job_dispatcher::JobEnumerator;
 use super::process_dispatcher::ProcessDispatcher;
@@ -20,21 +19,21 @@ use crate::vm::vm_address_region::{VmAddressRegion, VmAspaceGuard, VmEnumerator}
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_mapping::{FlagsRange, VmMapping};
 use crate::vm::vm_object::{VmObject, VmObjectInterface};
-use core::ffi::{CStr, c_char};
+use core::ffi::CStr;
 use core::pin::Pin;
 use fbl::{RefPtr, SinglyLinkedList, SinglyLinkedListContainable, SinglyLinkedListNode, UniquePtr};
 use kprint::{kformat, kprintln};
 use zx_status::Status;
 use zx_types::{
-    ZX_HANDLE_INVALID, ZX_INFO_MAPS_TYPE_ASPACE, ZX_INFO_MAPS_TYPE_MAPPING, ZX_INFO_MAPS_TYPE_VMAR,
-    ZX_KOID_FIRST, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_BTI, ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_CLOCK,
-    ZX_OBJ_TYPE_COUNTER, ZX_OBJ_TYPE_DEBUGLOG, ZX_OBJ_TYPE_EVENT, ZX_OBJ_TYPE_EVENTPAIR,
-    ZX_OBJ_TYPE_EXCEPTION, ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_GUEST, ZX_OBJ_TYPE_INTERRUPT,
-    ZX_OBJ_TYPE_IOB, ZX_OBJ_TYPE_IOB_SHARED_REGION, ZX_OBJ_TYPE_IOMMU, ZX_OBJ_TYPE_JOB,
-    ZX_OBJ_TYPE_MSI, ZX_OBJ_TYPE_PAGER, ZX_OBJ_TYPE_PMT, ZX_OBJ_TYPE_PORT, ZX_OBJ_TYPE_PROCESS,
-    ZX_OBJ_TYPE_PROFILE, ZX_OBJ_TYPE_RESOURCE, ZX_OBJ_TYPE_SAMPLER, ZX_OBJ_TYPE_SOCKET,
-    ZX_OBJ_TYPE_STREAM, ZX_OBJ_TYPE_SUSPEND_TOKEN, ZX_OBJ_TYPE_THREAD, ZX_OBJ_TYPE_TIMER,
-    ZX_OBJ_TYPE_VCPU, ZX_OBJ_TYPE_VMAR, ZX_OBJ_TYPE_VMO, ZX_RIGHT_APPLY_PROFILE, ZX_RIGHT_DESTROY,
+    ZX_INFO_MAPS_TYPE_ASPACE, ZX_INFO_MAPS_TYPE_MAPPING, ZX_INFO_MAPS_TYPE_VMAR, ZX_KOID_FIRST,
+    ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_BTI, ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_CLOCK, ZX_OBJ_TYPE_COUNTER,
+    ZX_OBJ_TYPE_DEBUGLOG, ZX_OBJ_TYPE_EVENT, ZX_OBJ_TYPE_EVENTPAIR, ZX_OBJ_TYPE_EXCEPTION,
+    ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_GUEST, ZX_OBJ_TYPE_INTERRUPT, ZX_OBJ_TYPE_IOB,
+    ZX_OBJ_TYPE_IOB_SHARED_REGION, ZX_OBJ_TYPE_IOMMU, ZX_OBJ_TYPE_JOB, ZX_OBJ_TYPE_MSI,
+    ZX_OBJ_TYPE_PAGER, ZX_OBJ_TYPE_PMT, ZX_OBJ_TYPE_PORT, ZX_OBJ_TYPE_PROCESS, ZX_OBJ_TYPE_PROFILE,
+    ZX_OBJ_TYPE_RESOURCE, ZX_OBJ_TYPE_SAMPLER, ZX_OBJ_TYPE_SOCKET, ZX_OBJ_TYPE_STREAM,
+    ZX_OBJ_TYPE_SUSPEND_TOKEN, ZX_OBJ_TYPE_THREAD, ZX_OBJ_TYPE_TIMER, ZX_OBJ_TYPE_VCPU,
+    ZX_OBJ_TYPE_VMAR, ZX_OBJ_TYPE_VMO, ZX_RIGHT_APPLY_PROFILE, ZX_RIGHT_DESTROY,
     ZX_RIGHT_DUPLICATE, ZX_RIGHT_ENUMERATE, ZX_RIGHT_EXECUTE, ZX_RIGHT_GET_POLICY,
     ZX_RIGHT_GET_PROPERTY, ZX_RIGHT_INSPECT, ZX_RIGHT_MANAGE_JOB, ZX_RIGHT_MANAGE_PROCESS,
     ZX_RIGHT_MANAGE_SOCKET, ZX_RIGHT_MANAGE_THREAD, ZX_RIGHT_MAP, ZX_RIGHT_READ,
@@ -47,10 +46,7 @@ use zx_types::{
 #[cfg(console_enabled)]
 use super::channel_dispatcher::ChannelDispatcher;
 #[cfg(console_enabled)]
-use super::diagnostics_ffi::{
-    dump_all_vm_objects, dump_orphaned_mapped_vmos, dump_orphaned_slices, dump_process_vm_objects,
-    dump_vm_object_cow_tree,
-};
+use super::diagnostics_ffi::{dump_orphaned_mapped_vmos, dump_vm_object_cow_tree};
 #[cfg(console_enabled)]
 use super::dispatcher::Dispatcher;
 #[cfg(console_enabled)]
@@ -68,21 +64,25 @@ use crate::kernel::thread;
 #[cfg(console_enabled)]
 use crate::platform_rs::timer::DurationMono;
 #[cfg(console_enabled)]
+use crate::vm::vm_object::ChildType;
+#[cfg(console_enabled)]
 use core::ffi::{c_int, c_void};
 #[cfg(console_enabled)]
 use core::ptr;
 #[cfg(console_enabled)]
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(console_enabled)]
+use pretty::FormattedBytes;
+#[cfg(console_enabled)]
 use zx_types::{
-    ZX_KOID_INVALID, ZX_OBJ_TYPE_UPPER_BOUND, ZX_POL_ACTION_ALLOW, ZX_POL_ACTION_ALLOW_EXCEPTION,
-    ZX_POL_ACTION_DENY, ZX_POL_ACTION_DENY_EXCEPTION, ZX_POL_ACTION_KILL, ZX_POL_ACTION_MAX,
-    ZX_POL_AMBIENT_MARK_VMO_EXEC, ZX_POL_BAD_HANDLE, ZX_POL_MAX, ZX_POL_NEW_ANY,
-    ZX_POL_NEW_CHANNEL, ZX_POL_NEW_EVENT, ZX_POL_NEW_EVENTPAIR, ZX_POL_NEW_FIFO, ZX_POL_NEW_IOB,
-    ZX_POL_NEW_PAGER, ZX_POL_NEW_PORT, ZX_POL_NEW_PROCESS, ZX_POL_NEW_PROFILE, ZX_POL_NEW_SAMPLER,
-    ZX_POL_NEW_SOCKET, ZX_POL_NEW_TIMER, ZX_POL_NEW_VMO, ZX_POL_OVERRIDE_ALLOW,
-    ZX_POL_OVERRIDE_DENY, ZX_POL_VMAR_WX, ZX_POL_WRONG_OBJECT, ZX_SOCKET_DATAGRAM,
-    ZX_TASK_RETCODE_SYSCALL_KILL,
+    ZX_HANDLE_INVALID, ZX_KOID_INVALID, ZX_OBJ_TYPE_UPPER_BOUND, ZX_POL_ACTION_ALLOW,
+    ZX_POL_ACTION_ALLOW_EXCEPTION, ZX_POL_ACTION_DENY, ZX_POL_ACTION_DENY_EXCEPTION,
+    ZX_POL_ACTION_KILL, ZX_POL_ACTION_MAX, ZX_POL_AMBIENT_MARK_VMO_EXEC, ZX_POL_BAD_HANDLE,
+    ZX_POL_MAX, ZX_POL_NEW_ANY, ZX_POL_NEW_CHANNEL, ZX_POL_NEW_EVENT, ZX_POL_NEW_EVENTPAIR,
+    ZX_POL_NEW_FIFO, ZX_POL_NEW_IOB, ZX_POL_NEW_PAGER, ZX_POL_NEW_PORT, ZX_POL_NEW_PROCESS,
+    ZX_POL_NEW_PROFILE, ZX_POL_NEW_SAMPLER, ZX_POL_NEW_SOCKET, ZX_POL_NEW_TIMER, ZX_POL_NEW_VMO,
+    ZX_POL_OVERRIDE_ALLOW, ZX_POL_OVERRIDE_DENY, ZX_POL_VMAR_WX, ZX_POL_WRONG_OBJECT,
+    ZX_SOCKET_DATAGRAM, ZX_TASK_RETCODE_SYSCALL_KILL, zx_handle_t,
 };
 
 /// Abstraction around writing `zx_info_vmo_t`s to user space. As there are multiple versions of the
@@ -449,37 +449,6 @@ pub fn get_process_vmos(
         Ok(())
     })?;
     Ok((actual, available))
-}
-
-/// Dumps VMOs under a `VmAspace`.
-struct AspaceVmoDumper {
-    format_unit: c_char,
-}
-
-impl VmEnumerator for AspaceVmoDumper {
-    fn on_vm_mapping(
-        &mut self,
-        map: &VmMapping,
-        _vmar: &VmAddressRegion,
-        _depth: u32,
-        guard: Pin<&mut VmAspaceGuard<'_>>,
-    ) -> Status {
-        let vmo = map.vmo_locked(guard.token()).expect("mapping in aspace must have a VMO");
-        dump_vm_object(
-            &vmo,
-            self.format_unit,
-            ZX_HANDLE_INVALID,
-            /* rights */ 0,
-            /* koid */ vmo.user_id(),
-        );
-        Status::NEXT
-    }
-}
-
-/// Dumps all VMOs mapped in `process`'s address spaces using `format_unit`.
-pub(super) fn dump_aspace_vm_objects(process: &ProcessDispatcher, format_unit: c_char) {
-    let mut avd = AspaceVmoDumper { format_unit };
-    process.enumerate_aspace_children(&mut avd);
 }
 
 /// Machinery to walk over a job tree and run a callback on each process.
@@ -1036,6 +1005,293 @@ pub fn ktrace_report_live_processes() {
     get_root_job_dispatcher().enumerate_children_recursive(&mut walker);
 }
 
+/// Length of the buffer filled by [`vmo_rights_to_string`].
+#[cfg(console_enabled)]
+const RIGHTS_STR_LEN: usize = 6;
+
+/// Returns a string representation of VMO-related rights.
+#[cfg(console_enabled)]
+fn vmo_rights_to_string(rights: u32, s: &mut [u8; RIGHTS_STR_LEN]) -> &[u8] {
+    s[0] = if (rights & ZX_RIGHT_READ) != 0 { b'r' } else { b'-' };
+    s[1] = if (rights & ZX_RIGHT_WRITE) != 0 { b'w' } else { b'-' };
+    s[2] = if (rights & ZX_RIGHT_EXECUTE) != 0 { b'x' } else { b'-' };
+    s[3] = if (rights & ZX_RIGHT_MAP) != 0 { b'm' } else { b'-' };
+    s[4] = if (rights & ZX_RIGHT_DUPLICATE) != 0 { b'd' } else { b'-' };
+    s[5] = if (rights & ZX_RIGHT_TRANSFER) != 0 { b't' } else { b'-' };
+    s
+}
+
+/// Prints a header for the columns printed by [`dump_vm_object`].
+/// If `handles` is true, the dumped objects are expected to have handle info.
+#[cfg(console_enabled)]
+fn print_vmo_dump_header(handles: bool) {
+    kprintln!(
+        "{:s} koid obj                parent #depth #chld #map #shr    size   uncomp   comp name",
+        if handles { "      handle rights " } else { "           -      - " }
+    );
+}
+
+/// Dumps a single-line summary of `vmo` to the console.
+#[cfg(console_enabled)]
+fn dump_vm_object(
+    vmo: &VmObject,
+    format_unit: u8,
+    handle: zx_handle_t,
+    rights: u32,
+    koid: zx_koid_t,
+) {
+    let mut handle_buf = [0u8; 11];
+    let handle_str: &[u8] =
+        if handle != ZX_HANDLE_INVALID { kformat!(&mut handle_buf, "{:u}", handle) } else { b"-" };
+
+    let mut rights_buf = [0u8; RIGHTS_STR_LEN];
+    let rights_str = if rights != 0 { vmo_rights_to_string(rights, &mut rights_buf) } else { b"-" };
+
+    let size_str = FormattedBytes::with_raw_unit(vmo.size() as usize, format_unit);
+
+    let mut uncomp_size = FormattedBytes::empty();
+    let mut comp_size = FormattedBytes::empty();
+    let mut uncomp_str = "phys";
+    let mut comp_str = "phys";
+    if vmo.is_paged() {
+        let counts: AttributionCounts = vmo.get_attributed_memory();
+        uncomp_size.set_size_with_raw_unit(counts.uncompressed_bytes, format_unit);
+        comp_size.set_size_with_raw_unit(counts.compressed_bytes, format_unit);
+        uncomp_str = uncomp_size.as_str();
+        comp_str = comp_size.as_str();
+    }
+
+    let mut child_buf = [0u8; 21];
+    let child_str: &[u8] = if vmo.child_type() != ChildType::kNotChild {
+        kformat!(&mut child_buf, "{:u}", vmo.parent_user_id())
+    } else {
+        b"-"
+    };
+
+    let mut name = [0u8; ZX_MAX_NAME_LEN];
+    vmo.get_name(&mut name);
+    if name[0] == 0 {
+        name[0] = b'-';
+        name[1] = 0;
+    }
+
+    kprintln!(
+        concat!(
+            "  {:>10s} ", // handle
+            "{:>6s} ",    // rights
+            "{:5u} ",     // koid
+            "{:p} ",      // vm_object
+            "{:>6s} ",    // child parent koid
+            "{:6u} ",     // lookup depth
+            "{:5u} ",     // number of children
+            "{:4u} ",     // map count
+            "{:4u} ",     // share count
+            "{:>7s} ",    // size in bytes
+            "{:>7s} ",    // uncompressed bytes
+            "{:>7s} ",    // compressed bytes
+            "{:s}",       // name
+        ),
+        handle_str,
+        rights_str,
+        koid,
+        core::ptr::from_ref(vmo),
+        child_str,
+        vmo.debug_lookup_depth(),
+        vmo.num_children(),
+        vmo.num_mappings(),
+        vmo.share_count(),
+        size_str,
+        uncomp_str,
+        comp_str,
+        c_name(&name)
+    );
+}
+
+/// If `hidden_only` is set, will only dump VMOs that are not mapped
+/// into any process:
+/// - VMOs that userspace has handles to but does not map
+/// - VMOs that are mapped only into kernel space
+/// - Kernel-only, unmapped VMOs that have no handles
+#[cfg(console_enabled)]
+fn dump_all_vm_objects(hidden_only: bool, format_unit: u8) {
+    if hidden_only {
+        kprintln!("\"Hidden\" VMOs, oldest to newest:");
+    } else {
+        kprintln!("All VMOs, oldest to newest:");
+    }
+    print_vmo_dump_header(/* handles */ false);
+    // SAFETY: Called from the interactive console in a blockable thread context after
+    // `LK_INIT_LEVEL_EARLIEST` with no spinlocks, `ChainLockTransaction`, or `ALL_VMOS.lock` held;
+    // the closure does not re-enter `ALL_VMOS.lock` or acquire/drop `RefPtr<VmObject>`.
+    let _ = unsafe {
+        VmObject::for_each(|vmo| {
+            if hidden_only && vmo.is_mapped_by_user() {
+                return Ok(());
+            }
+            dump_vm_object(
+                vmo,
+                format_unit,
+                ZX_HANDLE_INVALID,
+                /* rights */ 0,
+                /* koid */ vmo.user_id(),
+            );
+            // TODO(dbort): Dump the VmAspaces (processes) that map the VMO.
+            // TODO(dbort): Dump the processes that hold handles to the VMO.
+            //     This will be a lot harder to gather.
+            Ok(())
+        })
+    };
+    print_vmo_dump_header(/* handles */ false);
+}
+
+/// Dump memory held by slices whose parent VMOs have gone away.
+#[cfg(console_enabled)]
+#[allow(clippy::collapsible_if)]
+fn dump_orphaned_slices(format_unit: u8) {
+    let mut orphaned: usize = 0;
+    let mut total: usize = 0;
+    let (mut contig, mut pager, mut anon): (usize, usize, usize) = (0, 0, 0);
+    let mut orphaned_bytes: usize = 0;
+    // SAFETY: Called from the interactive console in a blockable thread context after
+    // `LK_INIT_LEVEL_EARLIEST` with no spinlocks, `ChainLockTransaction`, or `ALL_VMOS.lock` held;
+    // the closure does not re-enter `ALL_VMOS.lock` or acquire/drop `RefPtr<VmObject>`.
+    let _ = unsafe {
+        VmObject::for_each(|vmo| {
+            if let Some(paged) = vmo.as_paged() {
+                if paged.is_slice() {
+                    total += 1;
+                    if paged.is_contiguous() {
+                        contig += 1;
+                    } else if paged.is_user_pager_backed() {
+                        pager += 1;
+                    } else {
+                        anon += 1;
+                    }
+                    // Orphaned slices will not have a parent ID.
+                    if paged.parent_user_id() == 0 {
+                        orphaned += 1;
+                        // Note that it's possible to accumulate some pages multiple times if some
+                        // slices point to the same parent. At the time of writing this, there were
+                        // no orphaned slices found. If that changes, it would make sense to
+                        // deduplicate.
+                        // TODO(https://fxbug.dev/587422973): Pass `VmObject::MAX_SIZE` instead of
+                        // non-page-aligned `u64::MAX`.
+                        let owner_total = paged
+                            .get_attributed_memory_range_in_reference_owner(0, u64::MAX)
+                            .total_bytes();
+                        // TODO(https://fxbug.dev/587422973): Query both ranges under a single VMO
+                        // lock (or use `saturating_sub`) to avoid TOCTOU underflow.
+                        let owner_visible =
+                            paged.get_attributed_memory_in_reference_owner().total_bytes();
+                        debug_assert!(owner_total >= owner_visible);
+                        orphaned_bytes = orphaned_bytes.wrapping_add(owner_total - owner_visible);
+                    }
+                }
+            }
+            Ok(())
+        })
+    };
+    let orphaned_bytes_str = FormattedBytes::with_raw_unit(orphaned_bytes, format_unit);
+    kprintln!(
+        concat!(
+            "{:u} orphaned slice vmos using {:s}. total slices: {:u} ",
+            "(contig {:u}, pager {:u}, anon {:u})\n"
+        ),
+        orphaned,
+        orphaned_bytes_str,
+        total,
+        contig,
+        pager,
+        anon
+    );
+}
+
+/// Dumps VMOs under a `VmAspace`.
+#[cfg(console_enabled)]
+struct AspaceVmoDumper {
+    format_unit: u8,
+}
+
+#[cfg(console_enabled)]
+impl AspaceVmoDumper {
+    fn new(format_unit: u8) -> Self {
+        Self { format_unit }
+    }
+}
+
+#[cfg(console_enabled)]
+impl VmEnumerator for AspaceVmoDumper {
+    fn on_vm_mapping(
+        &mut self,
+        map: &VmMapping,
+        _vmar: &VmAddressRegion,
+        _depth: u32,
+        guard: Pin<&mut VmAspaceGuard<'_>>,
+    ) -> Status {
+        let vmo: RefPtr<VmObject> =
+            map.vmo_locked(guard.token()).expect("mapping in aspace must have a VMO");
+        dump_vm_object(
+            &vmo,
+            self.format_unit,
+            ZX_HANDLE_INVALID,
+            /* rights */ 0,
+            /* koid */ vmo.user_id(),
+        );
+        Status::NEXT
+    }
+}
+
+/// Dumps all VMOs associated with a process.
+#[cfg(console_enabled)]
+fn dump_process_vm_objects(id: zx_koid_t, format_unit: u8) {
+    let pd = ProcessDispatcher::lookup_process_by_id(id);
+    let Some(pd) = pd else {
+        kprintln!("process not found!");
+        return;
+    };
+
+    kprintln!("process [{:u}]:", id);
+    kprintln!("Handles to VMOs:");
+    print_vmo_dump_header(/* handles */ true);
+    let mut count: i32 = 0;
+    let mut total_size: u64 = 0;
+    let mut total_alloc: u64 = 0;
+    let mut total_compressed: u64 = 0;
+    let _ = pd.handle_table().for_each_handle(|handle, rights, disp| {
+        let vmod = disp.downcast::<VmObjectDispatcher>();
+        let Some(vmod) = vmod else {
+            return Ok(());
+        };
+        let vmo = vmod.vmo();
+        dump_vm_object(vmo, format_unit, handle, rights, vmod.get_koid());
+
+        // TODO: Doesn't handle the case where a process has multiple
+        // handles to the same VMO; will double-count all of these totals.
+        count += 1;
+        total_size = total_size.wrapping_add(vmo.size());
+        // TODO: Doing this twice (here and in dump_vm_object) is a waste of
+        // work, and can get out of sync.
+        let counts: AttributionCounts = vmo.get_attributed_memory();
+        total_alloc = total_alloc.wrapping_add(counts.uncompressed_bytes as u64);
+        total_compressed = total_compressed.wrapping_add(counts.compressed_bytes as u64);
+        Ok(())
+    });
+    kprintln!(
+        "  total: {} VMOs, size {:s}, alloc {:s} compressed {:s}",
+        count,
+        FormattedBytes::with_raw_unit(total_size as usize, format_unit),
+        FormattedBytes::with_raw_unit(total_alloc as usize, format_unit),
+        FormattedBytes::with_raw_unit(total_compressed as usize, format_unit)
+    );
+
+    // Call dump_vm_object() on all VMOs under the process's VmAspace.
+    kprintln!("Mapped VMOs:");
+    print_vmo_dump_header(/* handles */ false);
+    let mut avd = AspaceVmoDumper::new(format_unit);
+    pd.enumerate_aspace_children(&mut avd);
+    print_vmo_dump_header(/* handles */ false);
+}
+
 #[cfg(console_enabled)]
 fn kill_process(id: zx_koid_t) {
     // search the process list and send a kill if found
@@ -1292,10 +1548,10 @@ unsafe extern "C" fn cmd_diagnostics(argc: c_int, argv: *const CmdArgs, _flags: 
             if argc < 3 {
                 break 'usage;
             }
-            let mut format_unit: c_char = 0;
+            let mut format_unit: u8 = 0;
             if argc >= 4 {
                 if let Some(rest) = argv[3].as_str().strip_prefix("-u") {
-                    format_unit = if rest.is_empty() { 0 } else { rest.as_bytes()[0] as c_char };
+                    format_unit = if rest.is_empty() { 0 } else { rest.as_bytes()[0] };
                 } else {
                     kprintln!("dunno '{:cs}'", argv[3].arg_str);
                     break 'usage;

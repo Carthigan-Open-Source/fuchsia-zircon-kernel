@@ -8,14 +8,9 @@
 
 #include <inttypes.h>
 #include <stdio.h>
-#include <string.h>
 #include <zircon/types.h>
 
 #include <kernel/ffi.h>
-#include <object/handle.h>
-#include <object/job_dispatcher.h>
-#include <object/process_dispatcher.h>
-#include <object/vm_object_dispatcher.h>
 #include <pretty/cpp/sizes.h>
 #include <vm/vm_object_paged.h>
 
@@ -24,163 +19,6 @@
 namespace {
 
 using pretty::FormattedBytes;
-
-// Returns a string representation of VMO-related rights.
-constexpr size_t kRightsStrLen = 8;
-const char* VmoRightsToString(uint32_t rights, char str[kRightsStrLen]) {
-  char* c = str;
-  *c++ = (rights & ZX_RIGHT_READ) ? 'r' : '-';
-  *c++ = (rights & ZX_RIGHT_WRITE) ? 'w' : '-';
-  *c++ = (rights & ZX_RIGHT_EXECUTE) ? 'x' : '-';
-  *c++ = (rights & ZX_RIGHT_MAP) ? 'm' : '-';
-  *c++ = (rights & ZX_RIGHT_DUPLICATE) ? 'd' : '-';
-  *c++ = (rights & ZX_RIGHT_TRANSFER) ? 't' : '-';
-  *c = '\0';
-  return str;
-}
-
-// Prints a header for the columns printed by DumpVmObject.
-// If |handles| is true, the dumped objects are expected to have handle info.
-void PrintVmoDumpHeader(bool handles) {
-  printf("%s koid obj                parent #depth #chld #map #shr    size   uncomp   comp name\n",
-         handles ? "      handle rights " : "           -      - ");
-}
-
-void DumpVmObject(const VmObject& vmo, pretty::SizeUnit format_unit, zx_handle_t handle,
-                  uint32_t rights, zx_koid_t koid) {
-  char handle_str[11];
-  if (handle != ZX_HANDLE_INVALID) {
-    snprintf(handle_str, sizeof(handle_str), "%u", static_cast<uint32_t>(handle));
-  } else {
-    handle_str[0] = '-';
-    handle_str[1] = '\0';
-  }
-
-  char rights_str[kRightsStrLen];
-  if (rights != 0) {
-    VmoRightsToString(rights, rights_str);
-  } else {
-    rights_str[0] = '-';
-    rights_str[1] = '\0';
-  }
-
-  FormattedBytes size_str(vmo.size(), format_unit);
-
-  FormattedBytes uncomp_size;
-  FormattedBytes comp_size;
-  const char* uncomp_str = "phys";
-  const char* comp_str = "phys";
-  if (vmo.is_paged()) {
-    VmObject::AttributionCounts counts = vmo.GetAttributedMemory();
-    uncomp_size.SetSize(counts.uncompressed_bytes, format_unit);
-    comp_size.SetSize(counts.compressed_bytes, format_unit);
-    uncomp_str = uncomp_size.c_str();
-    comp_str = comp_size.c_str();
-  }
-
-  char child_str[21];
-  if (vmo.child_type() != VmObject::kNotChild) {
-    snprintf(child_str, sizeof(child_str), "%" PRIu64, vmo.parent_user_id());
-  } else {
-    child_str[0] = '-';
-    child_str[1] = '\0';
-  }
-
-  char name[ZX_MAX_NAME_LEN];
-  vmo.get_name(name, sizeof(name));
-  if (name[0] == '\0') {
-    name[0] = '-';
-    name[1] = '\0';
-  }
-
-  printf(
-      "  %10s "  // handle
-      "%6s "     // rights
-      "%5" PRIu64
-      " "     // koid
-      "%p "   // vm_object
-      "%6s "  // child parent koid
-      "%6" PRIu32
-      " "  // lookup depth
-      "%5" PRIu32
-      " "  // number of children
-      "%4" PRIu32
-      " "  // map count
-      "%4" PRIu32
-      " "      // share count
-      "%7s "   // size in bytes
-      "%7s "   // uncompressed bytes
-      "%7s "   // compressed bytes
-      "%s\n",  // name
-      handle_str, rights_str, koid, &vmo, child_str, vmo.DebugLookupDepth(), vmo.num_children(),
-      vmo.num_mappings(), vmo.share_count(), size_str.c_str(), uncomp_str, comp_str, name);
-}
-
-// If |hidden_only| is set, will only dump VMOs that are not mapped
-// into any process:
-// - VMOs that userspace has handles to but does not map
-// - VMOs that are mapped only into kernel space
-// - Kernel-only, unmapped VMOs that have no handles
-void DumpAllVmObjects(bool hidden_only, pretty::SizeUnit format_unit) {
-  if (hidden_only) {
-    printf("\"Hidden\" VMOs, oldest to newest:\n");
-  } else {
-    printf("All VMOs, oldest to newest:\n");
-  }
-  PrintVmoDumpHeader(/* handles */ false);
-  VmObject::ForEach([=](const VmObject& vmo) {
-    if (hidden_only && vmo.IsMappedByUser()) {
-      return ZX_OK;
-    }
-    DumpVmObject(vmo, format_unit, ZX_HANDLE_INVALID,
-                 /* rights */ 0u,
-                 /* koid */ vmo.user_id());
-    // TODO(dbort): Dump the VmAspaces (processes) that map the VMO.
-    // TODO(dbort): Dump the processes that hold handles to the VMO.
-    //     This will be a lot harder to gather.
-    return ZX_OK;
-  });
-  PrintVmoDumpHeader(/* handles */ false);
-}
-
-// Dump memory held by slices whose parent VMOs have gone away.
-void DumpOrphanedSlices(pretty::SizeUnit format_unit) {
-  size_t orphaned = 0;
-  size_t total = 0;
-  size_t contig = 0, pager = 0, anon = 0;
-  size_t orphaned_bytes = 0;
-  VmObject::ForEachRef([&](VmObject* vmo) {
-    if (auto paged = DownCastVmObject<VmObjectPaged>(vmo)) {
-      if (paged->is_slice()) {
-        total++;
-        if (paged->is_contiguous()) {
-          contig++;
-        } else if (paged->is_user_pager_backed()) {
-          pager++;
-        } else {
-          anon++;
-        }
-        // Orphaned slices will not have a parent ID.
-        if (paged->parent_user_id() == 0) {
-          orphaned++;
-          // Note that it's possible to accumulate some pages multiple times if some slices point to
-          // the same parent. At the time of writing this, there were no orphaned slices found. If
-          // that changes, it would make sense to deduplicate.
-          size_t owner_total =
-              paged->GetAttributedMemoryRangeInReferenceOwner(0, UINT64_MAX).total_bytes();
-          size_t owner_visible = paged->GetAttributedMemoryInReferenceOwner().total_bytes();
-          DEBUG_ASSERT(owner_total >= owner_visible);
-          orphaned_bytes += owner_total - owner_visible;
-        }
-      }
-    }
-    return ZX_OK;
-  });
-  FormattedBytes orphaned_bytes_str(orphaned_bytes, format_unit);
-  printf(
-      "%zu orphaned slice vmos using %s. total slices: %zu (contig %zu, pager %zu, anon %zu)\n\n",
-      orphaned, orphaned_bytes_str.c_str(), total, contig, pager, anon);
-}
 
 // Dump memory held on by VMOs that are only referenced by mappings but no VMO handles. Try to find
 // pages that lie outside of any mappings, and ideally should have been reclaimed.
@@ -312,53 +150,6 @@ void DumpOrphanedMappedVmos(pretty::SizeUnit format_unit) {
   }
 }
 
-// Dumps all VMOs associated with a process.
-void DumpProcessVmObjects(zx_koid_t id, pretty::SizeUnit format_unit) {
-  auto pd = ProcessDispatcher::LookupProcessById(id);
-  if (!pd) {
-    printf("process not found!\n");
-    return;
-  }
-
-  printf("process [%" PRIu64 "]:\n", id);
-  printf("Handles to VMOs:\n");
-  PrintVmoDumpHeader(/* handles */ true);
-  int count = 0;
-  uint64_t total_size = 0;
-  uint64_t total_alloc = 0;
-  uint64_t total_compressed = 0;
-  pd->handle_table().ForEachHandle(
-      [&](zx_handle_t handle, zx_rights_t rights, const Dispatcher* disp) {
-        auto vmod = DownCastDispatcher<const VmObjectDispatcher>(disp);
-        if (vmod == nullptr) {
-          return ZX_OK;
-        }
-        auto vmo = vmod->vmo();
-        DumpVmObject(*vmo, format_unit, handle, rights, vmod->get_koid());
-
-        // TODO: Doesn't handle the case where a process has multiple
-        // handles to the same VMO; will double-count all of these totals.
-        count++;
-        total_size += vmo->size();
-        // TODO: Doing this twice (here and in DumpVmObject) is a waste of
-        // work, and can get out of sync.
-        VmObject::AttributionCounts counts = vmo->GetAttributedMemory();
-        total_alloc += counts.uncompressed_bytes;
-        total_compressed += counts.compressed_bytes;
-        return ZX_OK;
-      });
-  printf("  total: %d VMOs, size %s, alloc %s compressed %s\n", count,
-         FormattedBytes(total_size, format_unit).c_str(),
-         FormattedBytes(total_alloc, format_unit).c_str(),
-         FormattedBytes(total_compressed, format_unit).c_str());
-
-  // Call DumpVmObject() on all VMOs under the process's VmAspace.
-  printf("Mapped VMOs:\n");
-  PrintVmoDumpHeader(/* handles */ false);
-  rust_diagnostics_dump_aspace_vm_objects(*pd, static_cast<char>(format_unit));
-  PrintVmoDumpHeader(/* handles */ false);
-}
-
 void DumpVmObjectCowTree(zx_koid_t id) {
   fbl::RefPtr<VmCowPages> cow_pages;
   zx_status_t status = VmObject::ForEach([id, &cow_pages = cow_pages](const VmObject& vmo) {
@@ -399,32 +190,11 @@ void DumpVmObjectCowTree(zx_koid_t id) {
 extern "C" {
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_dump_all_vm_objects(bool hidden_only, char format_unit) {
-  DumpAllVmObjects(hidden_only, static_cast<pretty::SizeUnit>(format_unit));
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_dump_orphaned_slices(char format_unit) {
-  DumpOrphanedSlices(static_cast<pretty::SizeUnit>(format_unit));
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_dump_orphaned_mapped_vmos(char format_unit) {
   DumpOrphanedMappedVmos(static_cast<pretty::SizeUnit>(format_unit));
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_dump_process_vm_objects(zx_koid_t id, char format_unit) {
-  DumpProcessVmObjects(id, static_cast<pretty::SizeUnit>(format_unit));
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE void cpp_dump_vm_object_cow_tree(zx_koid_t id) { DumpVmObjectCowTree(id); }
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_dump_vm_object(const VmObject& vmo, char format_unit, zx_handle_t handle,
-                                          zx_rights_t rights, zx_koid_t koid) {
-  DumpVmObject(vmo, static_cast<pretty::SizeUnit>(format_unit), handle, rights, koid);
-}
 
 }  // extern "C"
