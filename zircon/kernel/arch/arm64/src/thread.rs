@@ -494,8 +494,11 @@ pub unsafe fn arch_context_switch(oldthread: *mut Thread, newthread: *mut Thread
         }
     }
 
-    // SAFETY: The caller guarantees `newthread`.
-    arch_set_restricted_flag(unsafe { in_restricted(newthread) });
+    // SAFETY: `arch_context_switch` runs with `x20` initialized on the calling CPU and interrupts
+    // disabled. The caller guarantees `newthread` is valid, and setting the per-CPU flag to
+    // `in_restricted(newthread)` matches the incoming thread's restricted-mode state immediately
+    // before switching to it.
+    unsafe { arch_set_restricted_flag(in_restricted(newthread)) };
 
     // SAFETY: The caller guarantees both threads and holds their locks.
     unsafe { arm64_context_switch_spec_mitigations(oldthread, newthread) };

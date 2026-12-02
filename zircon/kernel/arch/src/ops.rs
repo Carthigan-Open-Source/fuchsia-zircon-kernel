@@ -8,17 +8,12 @@ use crate::kernel::mp::MpUnplugEvent;
 use crate::kernel::types::VAddr;
 
 /// VM feature bit indicating that execute-only memory (XOM) mappings are supported.
-pub const ZX_VM_FEATURE_CAN_MAP_XOM: u32 = 1 << 0;
+pub use zx_types::ZX_VM_FEATURE_CAN_MAP_XOM;
 
-// SAFETY: Declarations match the C/assembly definitions in `zircon/kernel/arch/arch_ffi.cc` and
-// per-architecture assembly files with matching C ABI signatures.
+// SAFETY: `arch_zero_page` matches the `extern "C"` symbol defined in `arch/x86/asm.S`,
+// `arch/arm64/src/mmu.rs`, and `arch/riscv64/src/mmu.rs` with C ABI signature `void(void*)`.
 unsafe extern "C" {
     fn arch_zero_page(va: *mut core::ffi::c_void);
-    fn cpp_arch_vm_features() -> u32;
-    fn cpp_arch_cpu_features() -> u32;
-    fn cpp_arch_cpu_sve_features() -> u32;
-    fn cpp_arch_dcache_line_size() -> u32;
-    fn cpp_arch_icache_line_size() -> u32;
 }
 
 /// Arch optimized version of a page zero routine against a page aligned buffer.
@@ -38,18 +33,14 @@ pub unsafe fn zero_page(va: VAddr) {
 /// `ZX_RISCV64_FEATURE_*`).
 #[inline(always)]
 pub fn cpu_features() -> u32 {
-    // SAFETY: The declaration matches the C++ `uint32_t cpp_arch_cpu_features()` in arch_ffi.cc,
-    // which has no preconditions.
-    unsafe { cpp_arch_cpu_features() }
+    super::arch_cpu_features()
 }
 
 /// Returns the architectural SVE CPU feature flags (`ZX_ARM64_FEATURE_ISA_SVE*`, or 0 on
 /// non-ARM64).
 #[inline(always)]
 pub fn cpu_sve_features() -> u32 {
-    // SAFETY: The declaration matches the C++ `uint32_t cpp_arch_cpu_sve_features()` in
-    // arch_ffi.cc, which has no preconditions.
-    unsafe { cpp_arch_cpu_sve_features() }
+    super::arch_cpu_sve_features()
 }
 
 /// Returns the number of hardware breakpoint registers available on the system.
@@ -106,16 +97,13 @@ pub fn address_tagging_features() -> u32 {
 /// Returns the architectural data cache line size in bytes.
 #[inline(always)]
 pub fn dcache_line_size() -> u32 {
-    // SAFETY: `cpp_arch_dcache_line_size` is a pure query of the architectural cache line size.
-    unsafe { cpp_arch_dcache_line_size() }
+    super::arch_dcache_line_size()
 }
 
 /// Returns the architectural instruction cache line size in bytes.
 #[inline(always)]
 pub fn icache_line_size() -> u32 {
-    // SAFETY: The declaration matches the C++ `uint32_t cpp_arch_icache_line_size()` in
-    // arch_ffi.cc, which has no preconditions.
-    unsafe { cpp_arch_icache_line_size() }
+    super::arch_icache_line_size()
 }
 
 /// Cleans the data cache for `[start, start + len)`.
@@ -243,9 +231,8 @@ pub unsafe fn sync_cache_range(start: usize, len: usize) {
 
 /// Returns the architecture-specific VM feature flags (`ZX_VM_FEATURE_*`).
 #[inline(always)]
-pub fn arch_vm_features() -> u32 {
-    // SAFETY: `cpp_arch_vm_features` is a pure query of architectural VM features.
-    unsafe { cpp_arch_vm_features() }
+pub const fn arch_vm_features() -> u32 {
+    super::arch_vm_features()
 }
 
 /// Returns the number of spinlocks currently held on the calling CPU.

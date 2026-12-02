@@ -7,20 +7,11 @@ use core::sync::atomic::{AtomicU32, Ordering, fence};
 
 use crate::common::{SYNC_OPT_ACQ_REL_OPS, SYNC_OPT_FENCE, SyncOpt};
 
-#[cfg(feature = "kernel")]
-unsafe extern "C" {
-    fn cpp_arch_yield();
-}
-
 /// Corresponds to `Osal::ArchYield()` in the C++ implementation.
 #[inline(always)]
 fn arch_yield() {
     #[cfg(feature = "kernel")]
-    // SAFETY: `cpp_arch_yield` has no preconditions; it only issues the architecture's
-    // yield/pause hint instruction.
-    unsafe {
-        cpp_arch_yield()
-    }
+    libarch::r#yield();
 }
 
 pub type SequenceNumber = u32;

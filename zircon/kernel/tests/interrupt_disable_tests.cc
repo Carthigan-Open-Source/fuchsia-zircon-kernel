@@ -107,4 +107,5 @@ UNITTEST_START_TESTCASE(interrupt_disable_tests)
 UNITTEST("interrupt_disable_test", interrupt_disable_test)
 UNITTEST("interrupt_save_restore_test", interrupt_save_restore_test)
 UNITTEST("interrupt_save_restore_guard_test", interrupt_save_restore_guard_test)
-UNITTEST_END_TESTCASE(interrupt_disable_tests, "interrupt_tests", "Test arch enable/disable interrupt routines.")
+UNITTEST_END_TESTCASE(interrupt_disable_tests, "interrupt_tests",
+                      "Test arch enable/disable interrupt routines.")

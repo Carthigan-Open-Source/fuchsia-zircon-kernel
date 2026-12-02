@@ -1457,8 +1457,9 @@ impl IdlePowerThread {
                     continue;
                 }
 
-                // SAFETY: `hotplug_token` proves `HotplugLock` is held, and `cpu_id` was confirmed
-                // powered off above by `wait_for_cpu_power_off`.
+                // SAFETY: `hotplug_token` proves `HotplugLock` is held, `cpu_id` was confirmed
+                // powered off above by `wait_for_cpu_power_off`, and system suspend only runs
+                // after boot has completed `platform_early_init` and `platform_init`.
                 if let Err(err) = unsafe { platform_mp_cpu_hotplug(cpu_id, hotplug_token) } {
                     kernel_oops!(
                         "Failed to hotplug CPU {}: {}.  Leaving it offline.\n",

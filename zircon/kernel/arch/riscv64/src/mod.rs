@@ -121,12 +121,20 @@ mod riscv64_tests {
 // by that path. Everything else stays behind its module, matching
 // //zircon/kernel/arch/x86/src/mod.rs.
 pub use arch::{
-    arch_early_init, arch_enter_idle_state, arch_init, arch_late_init_percpu, arch_prevm_init,
+    arch_disable_ints, arch_early_init, arch_enable_ints, arch_enter_idle_state, arch_init,
+    arch_interrupt_restore, arch_interrupt_save, arch_ints_disabled, arch_late_init_percpu,
+    arch_prevm_init,
 };
 pub use debugger::{arch_get_instruction_pointer, arch_set_return_instruction_pointer};
+pub use feature::{
+    arch_cpu_features, arch_cpu_sve_features, arch_dcache_line_size, arch_icache_line_size,
+    arch_vm_features,
+};
 pub use mmu::handoff_page_tables_from_physboot;
 pub use mp::{
-    arch_curr_cpu_num, arch_flush_state_and_halt, arch_get_restricted_flag, arch_mp_cpu_hotplug,
+    arch_blocking_disallowed, arch_curr_cpu_num, arch_flush_state_and_halt, arch_get_curr_percpu,
+    arch_get_restricted_flag, arch_max_num_cpus, arch_mp_cpu_hotplug, arch_set_blocking_disallowed,
+    arch_set_restricted_flag,
 };
 pub use restricted::{
     ArchSavedNormalState, Iframe, SyscallRegs, boot_hart_id, curr_hart_id, dump, enter_full,

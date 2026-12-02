@@ -61,7 +61,7 @@ rustc_library("concurrent") {
   ]
   if (is_kernel) {
     features = [ "kernel" ]
-    deps += [ "//zircon/kernel/arch:ffi" ]
+    deps += [ "//zircon/kernel/lib/arch:arch-rs" ]
   }
 }
 

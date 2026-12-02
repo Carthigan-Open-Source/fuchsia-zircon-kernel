@@ -947,14 +947,12 @@ pub unsafe fn platform_init() {
 
 /// Prepares for CPU unplug. The platform may want to shift around external interrupts at this
 /// time.
-#[unsafe(no_mangle)]
-pub extern "C" fn platform_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
+pub fn platform_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     arch_mp_prep_cpu_unplug(cpu_id)
 }
 
 /// Shuts down the specified CPU. Called after it is no longer being scheduled on.
-#[unsafe(no_mangle)]
-pub extern "C" fn platform_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
+pub fn platform_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     arch_mp_cpu_unplug(cpu_id)
 }
 

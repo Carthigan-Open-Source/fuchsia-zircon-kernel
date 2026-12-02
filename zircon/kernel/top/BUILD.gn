@@ -15,7 +15,6 @@ group("top") {
     ":rust_panic",
     ":top_rust",
     "//zircon/kernel/arch:arch-rs",
-    "//zircon/kernel/arch:ffi",
     "//zircon/kernel/arch/$zircon_cpu",
     "//zircon/kernel/kernel",
     "//zircon/kernel/kernel:kernel-rs",

@@ -8,6 +8,7 @@ mod amd;
 pub mod apic;
 pub mod arch;
 mod arch_ffi;
+mod arch_ops;
 pub mod bootstrap16;
 mod bootstrap16_ffi;
 pub mod cache;
@@ -71,13 +72,21 @@ pub use arch::{
     init as arch_init, late_init_percpu as arch_late_init_percpu, prevm_init as arch_prevm_init,
 };
 pub use arch_ffi::{arch_enter_uspace, arch_prepare_uspace};
+pub use arch_ops::{
+    arch_cpu_features, arch_cpu_sve_features, arch_disable_ints, arch_enable_ints,
+    arch_interrupt_restore, arch_interrupt_save, arch_ints_disabled, arch_vm_features,
+};
+pub use cache::{arch_dcache_line_size, arch_icache_line_size};
 pub use debugger::{
     get_instruction_pointer as arch_get_instruction_pointer,
     set_return_instruction_pointer as arch_set_return_instruction_pointer,
 };
 pub use ioport::IoBitmap;
 pub use mmu::handoff_page_tables_from_physboot;
-pub use mp::{arch_curr_cpu_num, arch_get_restricted_flag};
+pub use mp::{
+    arch_blocking_disallowed, arch_curr_cpu_num, arch_get_curr_percpu, arch_get_restricted_flag,
+    arch_max_num_cpus, arch_set_blocking_disallowed, arch_set_restricted_flag,
+};
 pub use restricted::{
     ArchSavedNormalState, dump, enter_full, enter_restricted,
     redirect_restricted_exception_to_normal, save_restricted_exception_state,

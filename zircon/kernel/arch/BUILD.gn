@@ -40,6 +40,7 @@ kernel_rust_mod("arch-rs") {
     "src/api.rs",
     "src/debugger.rs",
     "src/exception.rs",
+    "src/interrupt_state.rs",
     "src/mod.rs",
     "src/ops.rs",
   ]
@@ -57,12 +58,4 @@ kernel_rust_mod("arch-rs") {
   } else if (current_cpu == "x64") {
     deps += [ "//zircon/kernel/arch/x86:arch-x86-rs" ]
   }
-}
-
-source_set("ffi") {
-  sources = [ "arch_ffi.cc" ]
-  deps = [
-    "//zircon/kernel/lib/arch:headers",
-    "//zircon/kernel/lib/ktl",
-  ]
 }

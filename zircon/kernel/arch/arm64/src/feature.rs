@@ -103,6 +103,43 @@ pub static mut arm64_cache_features: Arm64CacheFeatures = Arm64CacheFeatures {
 #[unsafe(no_mangle)]
 pub static mut arm64_dcache_size: u32 = 32;
 
+/// Returns the architectural CPU feature flags (`ZX_ARM64_FEATURE_ISA_*`).
+#[inline(always)]
+pub fn arch_cpu_features() -> u32 {
+    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `arm64_isa_features`, once, before
+    // any other CPU starts, so no write races with this read.
+    unsafe { arm64_isa_features }
+}
+
+/// Returns the architectural SVE CPU feature flags (`ZX_ARM64_FEATURE_ISA_SVE*`).
+#[inline(always)]
+pub fn arch_cpu_sve_features() -> u32 {
+    // Relaxed suffices, as for the C++ `ktl::atomic_ref` load: the value is only read as a
+    // feature mask and orders no other memory.
+    arm64_sve_features.load(Ordering::Relaxed)
+}
+
+/// Returns the data cache line size in bytes.
+#[inline(always)]
+pub fn arch_dcache_line_size() -> u32 {
+    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `arm64_cache_features`, once, before
+    // any other CPU starts, so no write races with this read.
+    unsafe { arm64_cache_features.dcache_size }
+}
+
+/// Returns the instruction cache line size in bytes.
+#[inline(always)]
+pub fn arch_icache_line_size() -> u32 {
+    // SAFETY: As in `arch_dcache_line_size`.
+    unsafe { arm64_cache_features.icache_size }
+}
+
+/// Returns the architecture-specific VM feature flags (`ZX_VM_FEATURE_*`).
+#[inline(always)]
+pub const fn arch_vm_features() -> u32 {
+    0
+}
+
 /// MPIDR_EL1, read as a plain `u64`: only Aff0-Aff3, bit 0 and the MT bit (24) are used, and
 /// `MultiprocessorAffinityRegister::from` would debug-assert the RES1 bit 31.
 pub const MPIDR_EL1_RAW: SysReg<spec::MPIDR_EL1, u64> = SysReg::new();

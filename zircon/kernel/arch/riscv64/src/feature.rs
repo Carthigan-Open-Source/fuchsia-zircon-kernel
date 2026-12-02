@@ -88,6 +88,36 @@ pub fn vlenb() -> u64 {
     RISCV_VLENB.load(Ordering::Relaxed)
 }
 
+/// Returns the architectural CPU feature flags, which riscv64 does not report.
+#[inline(always)]
+pub fn arch_cpu_features() -> u32 {
+    0
+}
+
+/// Returns the architectural SVE CPU feature flags, which are 0 on riscv64.
+#[inline(always)]
+pub const fn arch_cpu_sve_features() -> u32 {
+    0
+}
+
+/// Returns the data cache line size in bytes: the CBOM block size.
+#[inline(always)]
+pub fn arch_dcache_line_size() -> u32 {
+    cbom_size()
+}
+
+/// Returns the instruction cache line size in bytes.
+#[inline(always)]
+pub const fn arch_icache_line_size() -> u32 {
+    64
+}
+
+/// Returns the architecture-specific VM feature flags (`ZX_VM_FEATURE_*`).
+#[inline(always)]
+pub const fn arch_vm_features() -> u32 {
+    crate::arch_rs::ops::ZX_VM_FEATURE_CAN_MAP_XOM
+}
+
 /// Early feature initialization called before MMU/heap.
 ///
 /// # Safety

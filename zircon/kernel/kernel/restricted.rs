@@ -55,7 +55,10 @@ pub unsafe fn restricted_leave<T>(
         debug_assert!(crate::arch_rs::vm::is_user_accessible(rs.vector_ptr()));
 
         rs.set_in_restricted(false);
-        crate::arch_rs::set_restricted_flag(false);
+        // SAFETY: Running on an initialized user thread (per-CPU state is initialized) with
+        // interrupts disabled, and `false` matches the thread's restricted-mode state cleared
+        // immediately above.
+        unsafe { crate::arch_rs::set_restricted_flag(false) };
 
         rs.state_ptr()
     };
@@ -193,7 +196,10 @@ pub unsafe fn restricted_enter(vector_table_ptr: usize, context: usize) -> Resul
         unsafe { vmm::set_active_aspace(Some(restricted_aspace)) };
     }
     rs.set_in_restricted(true);
-    crate::arch_rs::set_restricted_flag(true);
+    // SAFETY: Running on an initialized user thread (per-CPU state is initialized) with interrupts
+    // disabled, a verified non-null `RestrictedState` and state buffer bound to the thread, and
+    // `true` matches `rs.set_in_restricted(true)` immediately before `enter_restricted`.
+    unsafe { crate::arch_rs::set_restricted_flag(true) };
 
     ktrace::duration_end!("kernel:syscall", "restricted_enter");
     ktrace::duration_begin!("kernel:restricted", "restricted mode");
@@ -259,7 +265,10 @@ pub unsafe fn redirect_restricted_exception_to_normal_mode(
         unsafe { crate::arch_rs::save_restricted_exception_state(state) };
 
         rs.set_in_restricted(false);
-        crate::arch_rs::set_restricted_flag(false);
+        // SAFETY: Running on an initialized user thread (per-CPU state is initialized), and
+        // `false` matches the thread's restricted-mode state cleared immediately above before
+        // returning to normal mode.
+        unsafe { crate::arch_rs::set_restricted_flag(false) };
 
         rs.exception_report_ptr()
     };

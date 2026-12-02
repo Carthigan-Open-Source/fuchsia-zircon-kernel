@@ -217,6 +217,48 @@ unsafe impl PercpuField for bool {
     }
 }
 
+// SAFETY: Each method is one 64-bit `ldr`/`str` at `x20 + OFFSET`, and its `asm!` options are
+// only `nostack` and `preserves_flags`, so it is neither `pure`, `nomem` nor `readonly`.
+unsafe impl<T> PercpuField for *mut T {
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
+    #[inline(always)]
+    unsafe fn read<const OFFSET: usize>() -> Self {
+        let value: *mut T;
+        // SAFETY: As in the `u32` impl, x20 points at the calling CPU's `arm64_percpu`, and the
+        // caller guarantees that a pointer field is at `OFFSET`. The load is a read of the pointer
+        // the field holds, so `value` has the provenance stored there.
+        unsafe {
+            asm!(
+                "ldr {value}, [x20, #{offset}]",
+                value = lateout(reg) value,
+                offset = const OFFSET,
+                options(nostack, preserves_flags),
+            );
+        }
+        value
+    }
+
+    // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
+    // control atomic coverage counter updates.
+    #[coverage(off)]
+    #[inline(always)]
+    unsafe fn write<const OFFSET: usize>(value: Self) {
+        // SAFETY: As in `read`, the store hits the calling CPU's pointer field at `OFFSET`. The
+        // caller guarantees that `value` is valid for that field and that no Rust reference to it
+        // is live.
+        unsafe {
+            asm!(
+                "str {value}, [x20, #{offset}]",
+                value = in(reg) value,
+                offset = const OFFSET,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+}
+
 /// Reads the field of type `T` at `OFFSET` of the calling CPU's `arm64_percpu`.
 /// `read_percpu_field!` derives both from a field name.
 ///
@@ -295,6 +337,16 @@ macro_rules! write_percpu_field {
 }
 pub(super) use write_percpu_field;
 
+/// Return a pointer to the high-level percpu struct for the calling CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub fn arch_get_curr_percpu() -> *mut crate::kernel::percpu::PerCpu {
+    // `arch_setup_percpu` stores a `PerCpu` pointer, cast to the bindings' `percpu`, in the field.
+    read_percpu_field!(high_level_percpu).cast()
+}
+
 /// Returns the number of the calling CPU.
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
@@ -315,13 +367,22 @@ pub fn num_spinlocks_held() -> u32 {
 
 /// Sets the calling CPU's flag that tracks whether it is in restricted mode.
 ///
-/// x20 points at the calling CPU's `arm64_percpu` from that CPU's first
-/// `arm64_init_percpu_early()` on, which runs before any thread does.
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `x20` already points to the calling CPU's initialized `arm64_percpu` (after
+///   `arm64_init_percpu_early`).
+/// - Either `restricted` matches the current (or incoming, during context switch) thread's
+///   restricted-mode state (setting `true` causes exception/syscall entry assembly to dispatch to
+///   restricted-mode handling, which requires a valid bound `RestrictedState`), or the caller runs
+///   pinned on the current CPU with interrupts disabled and restores the original flag before
+///   unmasking interrupts/exceptions or returning to user mode.
 #[inline(always)]
-pub(super) fn arch_set_restricted_flag(restricted: bool) {
-    // SAFETY: x20 points at the calling CPU's `arm64_percpu`, the same assumption C++'s
-    // WRITE_PERCPU_FIELD makes. `exceptions.S` reads `in_restricted_mode` as zero or nonzero, and
-    // the value is 0 or 1. Rust forms no reference to the field.
+pub unsafe fn arch_set_restricted_flag(restricted: bool) {
+    // SAFETY: Caller guarantees `x20` points to the calling CPU's initialized `arm64_percpu` and
+    // that `restricted` upholds the restricted-mode assembly dispatch invariant. `exceptions.S`
+    // reads `in_restricted_mode` as zero or nonzero, and the value is 0 or 1. Rust forms no
+    // reference to the field.
     unsafe { write_percpu_field!(in_restricted_mode, u32::from(restricted)) };
 }
 
@@ -337,6 +398,28 @@ pub(super) fn arch_set_restricted_flag(restricted: bool) {
 #[inline(always)]
 pub unsafe fn arch_get_restricted_flag() -> bool {
     read_percpu_field!(in_restricted_mode) != 0
+}
+
+/// Returns whether blocking is disallowed on the calling CPU. See
+/// `crate::arch_rs::blocking_disallowed`.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub fn arch_blocking_disallowed() -> bool {
+    read_percpu_field!(blocking_disallowed) != 0
+}
+
+/// Sets whether blocking is disallowed on the calling CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub fn arch_set_blocking_disallowed(value: bool) {
+    // SAFETY: x20 points at the calling CPU's `arm64_percpu`, the same assumption C++'s
+    // WRITE_PERCPU_FIELD makes. Any value is valid for the `u32` field, and Rust forms no
+    // reference to it.
+    unsafe { write_percpu_field!(blocking_disallowed, u32::from(value)) };
 }
 
 /// Mask the MPIDR register to only leave the AFFx ids.
@@ -389,6 +472,9 @@ pub unsafe fn arch_set_num_cpus(cpu_count: u32) {
 }
 
 /// Returns the number of detected cpus.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn arch_max_num_cpus() -> u32 {
     // SAFETY: The boot CPU writes `arm_num_cpus` once, through `arch_set_num_cpus()`, before it

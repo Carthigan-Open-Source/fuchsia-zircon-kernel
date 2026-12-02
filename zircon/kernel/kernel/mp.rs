@@ -688,7 +688,9 @@ pub fn hotplug_cpu_mask(mut cpu_mask: cpu_mask_t) -> Result<(), Status> {
         let cpu_id = highest_cpu_set(cpu_mask);
         cpu_mask &= !cpu_num_to_mask(cpu_id);
 
-        // SAFETY: `cpu_id` was verified offline under `HotplugLock` above.
+        // SAFETY: `cpu_id` was verified offline under `HotplugLock` above. Hotplug requests
+        // (the hotplug syscall, the console command and tests) only arrive once boot has
+        // completed `platform_early_init` and `platform_init`.
         unsafe { platform_mp_cpu_hotplug(cpu_id, lock.token()) }?;
     }
 
@@ -871,14 +873,15 @@ pub fn mbx_interrupt_irq() {
 ///
 /// # Safety
 ///
-/// `cpu_id` must be fully stopped (not still booting and not partway through halting).
+/// `cpu_id` must be fully stopped (not still booting and not partway through halting), and
+/// platform initialization (`platform_early_init` and `platform_init`) must have completed.
 pub unsafe fn platform_mp_cpu_hotplug(
     cpu_id: cpu_num_t,
     _token: &LockToken<'_, HotplugLock>,
 ) -> Result<(), Status> {
     // SAFETY: `_token` proves `HotplugLock` is held (serializing all hotplug, unplug, and
     // system-suspend CPU offline/online operations), and the caller guarantees `cpu_id` is fully
-    // stopped.
+    // stopped and that platform initialization has completed.
     unsafe { crate::arch_rs::mp_cpu_hotplug(cpu_id) }
 }
 

@@ -131,11 +131,6 @@ static_assert(__offsetof(x86_percpu, blocking_disallowed) == 0x2C);
 
 static_assert(sizeof(ktl::declval<x86_percpu>().interrupt_stacks.nmi) == INTERRUPT_STACK_SIZE);
 
-extern "C" {
-// Setup the high-level percpu struct pointer for |cpu_num|.
-void arch_setup_percpu(cpu_num_t cpu_num, percpu* percpu);
-}
-
 template <typename T, size_t Offset>
 [[gnu::always_inline]] inline T x86_read_percpu_field() {
   static_assert((Offset & (alignof(T) - 1)) == 0, "Bad offset alignment");

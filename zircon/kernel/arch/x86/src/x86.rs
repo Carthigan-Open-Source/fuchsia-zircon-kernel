@@ -716,6 +716,9 @@ pub unsafe fn x86_add_gs_offset32<const OFFSET: usize, const DELTA: i32>() {
 /// # Safety
 ///
 /// The caller must ensure that the current privilege level is CPL 0.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub unsafe fn x86_cli() {
     // SAFETY: `cli` clears `RFLAGS.IF` at CPL 0. Omitting `nomem` makes the `asm!` block itself a
@@ -831,6 +834,9 @@ pub unsafe fn write_fsbase(val: u64) {
 /// instruction `pushf` does not initialize the upper 32 bits, but does
 /// increment `rsp` by 8, resulting in uninitialized bits. To ensure we
 /// cleanly initialize the full output, we use `pushfq` here.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn x86_save_flags() -> u64 {
     let state: u64;
@@ -858,10 +864,15 @@ pub fn x86_save_flags() -> u64 {
 /// - `TF == 0` (trap flag).
 /// - `NT == 0` (nested task).
 /// - `CPL == 0` if modifying privileged flags.
-/// - No spinlocks or `InterruptDisableGuard`s are held if setting `IF == 1`.
+///
+/// Setting `IF == 1` while spinlocks or `InterruptDisableGuard`s are held is a correctness bug,
+/// as with the safe `crate::arch_rs::enable_ints`, rather than a memory-safety precondition.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub unsafe fn x86_restore_flags(flags: u64) {
-    debug_assert_eq!(flags & super::registers::X86_FLAGS_DF, 0);
+    debug_assert!((flags & super::registers::X86_FLAGS_DF) == 0);
     // SAFETY: Caller guarantees `flags` is valid for the current context.
     unsafe {
         core::arch::asm!(

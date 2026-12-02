@@ -12,6 +12,7 @@ use zx_status::Status;
 use zx_types::zx_restricted_state_t;
 
 use super::{GeneralRegsSource, UserEntryState};
+use crate::kernel::percpu::PerCpu;
 use crate::kernel::spin_tracing::EncodedLockId;
 use crate::kernel::thread::Thread;
 use crate::kernel::types::cpu_num_t;
@@ -45,11 +46,28 @@ pub type ArchSetReturnInstructionPointerFn =
 
 // Per-CPU state and spinlock function pointer type aliases (see kernel/spinlock.rs).
 pub type ArchCurrCpuNumFn = fn() -> cpu_num_t;
+pub type ArchMaxNumCpusFn = fn() -> u32;
+pub type ArchGetCurrPercpuFn = fn() -> *mut PerCpu;
 pub type ArchGetRestrictedFlagFn = unsafe fn() -> bool;
+pub type ArchSetRestrictedFlagFn = unsafe fn(bool);
+pub type ArchBlockingDisallowedFn = fn() -> bool;
+pub type ArchSetBlockingDisallowedFn = fn(bool);
 pub type ArchSpinLockNonInstrumentedFn = unsafe fn(&AtomicU32, cpu_num_t);
 pub type ArchSpinLockTraceInstrumentedFn = unsafe fn(&AtomicU32, cpu_num_t, EncodedLockId);
 pub type ArchSpinTrylockFn = unsafe fn(&AtomicU32, cpu_num_t) -> bool;
 pub type ArchSpinUnlockFn = unsafe fn(*const AtomicU32);
+
+// Interrupt control function pointer type aliases.
+pub type ArchIntsDisabledFn = fn() -> bool;
+pub type ArchDisableIntsFn = fn();
+pub type ArchEnableIntsFn = fn();
+
+// CPU and VM feature query function pointer type aliases.
+pub type ArchCpuFeaturesFn = fn() -> u32;
+pub type ArchCpuSveFeaturesFn = fn() -> u32;
+pub type ArchDcacheLineSizeFn = fn() -> u32;
+pub type ArchIcacheLineSizeFn = fn() -> u32;
+pub type ArchVmFeaturesFn = fn() -> u32;
 
 // Restricted mode function pointer type aliases.
 pub type ArchValidateStatePreRestrictedEntryFn = fn(&zx_restricted_state_t) -> Result<(), Status>;
@@ -96,11 +114,28 @@ macro_rules! assert_arch_signatures {
 
             // Per-CPU state and spinlock signatures
             let _: ArchCurrCpuNumFn = $arch::arch_curr_cpu_num;
+            let _: ArchMaxNumCpusFn = $arch::arch_max_num_cpus;
+            let _: ArchGetCurrPercpuFn = $arch::arch_get_curr_percpu;
             let _: ArchGetRestrictedFlagFn = $arch::arch_get_restricted_flag;
+            let _: ArchSetRestrictedFlagFn = $arch::arch_set_restricted_flag;
+            let _: ArchBlockingDisallowedFn = $arch::arch_blocking_disallowed;
+            let _: ArchSetBlockingDisallowedFn = $arch::arch_set_blocking_disallowed;
             let _: ArchSpinLockNonInstrumentedFn = $arch::arch_spin_lock_non_instrumented;
             let _: ArchSpinLockTraceInstrumentedFn = $arch::arch_spin_lock_trace_instrumented;
             let _: ArchSpinTrylockFn = $arch::arch_spin_trylock;
             let _: ArchSpinUnlockFn = $arch::arch_spin_unlock;
+
+            // Interrupt control signatures
+            let _: ArchIntsDisabledFn = $arch::arch_ints_disabled;
+            let _: ArchDisableIntsFn = $arch::arch_disable_ints;
+            let _: ArchEnableIntsFn = $arch::arch_enable_ints;
+
+            // CPU and VM feature query signatures
+            let _: ArchCpuFeaturesFn = $arch::arch_cpu_features;
+            let _: ArchCpuSveFeaturesFn = $arch::arch_cpu_sve_features;
+            let _: ArchDcacheLineSizeFn = $arch::arch_dcache_line_size;
+            let _: ArchIcacheLineSizeFn = $arch::arch_icache_line_size;
+            let _: ArchVmFeaturesFn = $arch::arch_vm_features;
 
             // Restricted mode signatures
             let _: ArchValidateStatePreRestrictedEntryFn =

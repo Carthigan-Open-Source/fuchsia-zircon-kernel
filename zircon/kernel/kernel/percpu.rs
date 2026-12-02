@@ -436,7 +436,8 @@ impl PerCpu {
     /// per-CPU accesses.
     pub unsafe fn initialize_boot() {
         // SAFETY: Caller guarantees single-threaded early boot execution on CPU 0 with interrupts
-        // disabled before secondary CPUs are started.
+        // disabled before secondary CPUs are started. CPU 0 is the calling CPU, and on x86 it is
+        // below `max_num_cpus()` by the x86 `arch_rs::max_num_cpus` invariant.
         unsafe {
             let Ok(()) = Pin::static_ref(&BOOT_PROCESSOR).init_pin(Self::init(0));
             // Install a pointer to the boot CPU's high-level percpu struct in its low-level percpu
@@ -596,8 +597,10 @@ impl PerCpu {
         let cpu_num = crate::arch_rs::curr_cpu_num();
         assert!((cpu_num as usize) < Self::processor_count());
         // SAFETY: `assert!` above guarantees `cpu_num < Self::processor_count()` (which also
-        // implies `cpu_num < SMP_MAX_CPUS` from `Self::init`), interrupts are disabled on the
-        // calling CPU, and `PROCESSOR_INDEX` holds initialized `'static` `PerCpu` pointers.
+        // implies `cpu_num < SMP_MAX_CPUS` from `Self::init`), `cpu_num` is the calling CPU's
+        // number and so, on x86, below `max_num_cpus()` by the x86 `arch_rs::max_num_cpus`
+        // invariant, interrupts are disabled on the calling CPU, and `PROCESSOR_INDEX` holds
+        // initialized `'static` `PerCpu` pointers.
         unsafe {
             crate::arch_rs::setup_percpu(
                 cpu_num,

@@ -6,6 +6,7 @@
 
 //! RISC-V 64 architectural initialization, control registers, and CPU lifecycle management.
 
+use core::sync::atomic::{Ordering, compiler_fence};
 use debug::dprintf;
 use handoff::ArchPhysHandoff;
 
@@ -151,6 +152,30 @@ pub unsafe fn riscv64_csr_set<const CSR: u16>(val: u64) {
     }
 }
 
+/// Sets bits specified by the 5-bit immediate `IMM` in CSR `CSR`.
+///
+/// # Safety
+///
+/// Caller must ensure setting the bits in `IMM` in `CSR` is valid for the current processor state.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub unsafe fn riscv64_csr_set_imm<const CSR: u16, const IMM: u8>() {
+    const { assert!(IMM < 32) };
+    // SAFETY: `IMM < 32` is enforced at compile time, so `csrsi` encodes a valid 5-bit immediate
+    // and sets those bits in `CSR`. Caller guarantees setting them is valid for the current
+    // processor state. Omit `nomem` so this serves as a compiler barrier.
+    unsafe {
+        core::arch::asm!(
+            "csrsi {csr}, {imm}",
+            csr = const CSR,
+            imm = const IMM,
+            options(nostack),
+        );
+    }
+}
+
 /// Clears bits specified by `val` in CSR `CSR`.
 ///
 /// # Safety
@@ -172,6 +197,85 @@ pub unsafe fn riscv64_csr_clear<const CSR: u16>(val: u64) {
     }
 }
 
+/// Clears bits specified by the 5-bit immediate `IMM` in CSR `CSR`.
+///
+/// # Safety
+///
+/// Caller must ensure clearing the bits in `IMM` in `CSR` is valid for the current processor
+/// state.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub unsafe fn riscv64_csr_clear_imm<const CSR: u16, const IMM: u8>() {
+    const { assert!(IMM < 32) };
+    // SAFETY: `IMM < 32` is enforced at compile time, so `csrci` encodes a valid 5-bit immediate
+    // and clears those bits in `CSR`. Caller guarantees clearing them is valid for the current
+    // processor state. Omit `nomem` so this serves as a compiler barrier.
+    unsafe {
+        core::arch::asm!(
+            "csrci {csr}, {imm}",
+            csr = const CSR,
+            imm = const IMM,
+            options(nostack),
+        );
+    }
+}
+
+/// Clears bits specified by `val` in CSR `CSR` and returns the CSR's previous value.
+///
+/// # Safety
+/// Caller must ensure clearing `val` in `CSR` is valid.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub unsafe fn riscv64_csr_read_clear<const CSR: u16>(val: u64) -> u64 {
+    let val_out: u64;
+    // SAFETY: Assembly instruction csrrc atomically reads CSR constant into register val_out and
+    // clears the bits of register val in it. Omit `nomem` so this serves as a compiler barrier.
+    unsafe {
+        core::arch::asm!(
+            "csrrc {val_out}, {csr}, {val}",
+            csr = const CSR,
+            val = in(reg) val,
+            val_out = lateout(reg) val_out,
+            options(nostack),
+        );
+    }
+    val_out
+}
+
+/// Clears bits specified by the 5-bit immediate `IMM` in CSR `CSR` and returns the CSR's previous
+/// value.
+///
+/// # Safety
+///
+/// Caller must ensure clearing the bits in `IMM` in `CSR` is valid for the current processor
+/// state.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub unsafe fn riscv64_csr_read_clear_imm<const CSR: u16, const IMM: u8>() -> u64 {
+    const { assert!(IMM < 32) };
+    let val_out: u64;
+    // SAFETY: `IMM < 32` is enforced at compile time, so `csrrci` encodes a valid 5-bit immediate,
+    // atomically reads `CSR` into `val_out`, and clears those bits in `CSR`. Caller guarantees
+    // clearing them is valid for the current processor state. Omit `nomem` so this serves as a
+    // compiler barrier.
+    unsafe {
+        core::arch::asm!(
+            "csrrci {val_out}, {csr}, {imm}",
+            csr = const CSR,
+            imm = const IMM,
+            val_out = out(reg) val_out,
+            options(nostack),
+        );
+    }
+    val_out
+}
+
 /// Hint to the processor that the CPU is in a spin-wait loop.
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
@@ -184,6 +288,9 @@ pub fn arch_yield() {
     }
 }
 
+// Implementation of riscv64 specific routines to disable and reenable
+// local interrupts on the current CPU.
+
 /// Query whether interrupts are disabled on the current CPU.
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
@@ -194,18 +301,58 @@ pub fn arch_ints_disabled() -> bool {
     unsafe { (riscv64_csr_read::<RISCV64_CSR_SSTATUS>() & RISCV64_CSR_SSTATUS_SIE) == 0 }
 }
 
+/// Save whether supervisor interrupts are enabled and disable them on the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[must_use]
+#[inline(always)]
+pub fn arch_interrupt_save() -> bool {
+    // SAFETY: Clears the Supervisor Interrupt Enable (SIE) bit in SSTATUS CSR, returning its
+    // previous value.
+    let old_state = unsafe {
+        riscv64_csr_read_clear_imm::<RISCV64_CSR_SSTATUS, { RISCV64_CSR_SSTATUS_SIE as u8 }>()
+            & RISCV64_CSR_SSTATUS_SIE
+    } != 0;
+    compiler_fence(Ordering::SeqCst);
+    old_state
+}
+
+/// Re-enable supervisor interrupts on the current CPU if `old_state`, which
+/// [`arch_interrupt_save`] returned, says they were enabled.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub fn arch_interrupt_restore(old_state: bool) {
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: Sets the Supervisor Interrupt Enable (SIE) bit in SSTATUS CSR if it was set when
+    // `old_state` was saved, and otherwise sets no bits.
+    unsafe {
+        riscv64_csr_set::<RISCV64_CSR_SSTATUS>(if old_state { RISCV64_CSR_SSTATUS_SIE } else { 0 })
+    };
+}
+
 /// Disable supervisor interrupts on the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn arch_disable_ints() {
     // SAFETY: Clears the Supervisor Interrupt Enable (SIE) bit in SSTATUS CSR.
-    unsafe { riscv64_csr_clear::<RISCV64_CSR_SSTATUS>(RISCV64_CSR_SSTATUS_SIE) };
+    unsafe { riscv64_csr_clear_imm::<RISCV64_CSR_SSTATUS, { RISCV64_CSR_SSTATUS_SIE as u8 }>() };
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// Enable supervisor interrupts on the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn arch_enable_ints() {
+    compiler_fence(Ordering::SeqCst);
     // SAFETY: Sets the Supervisor Interrupt Enable (SIE) bit in SSTATUS CSR.
-    unsafe { riscv64_csr_set::<RISCV64_CSR_SSTATUS>(RISCV64_CSR_SSTATUS_SIE) };
+    unsafe { riscv64_csr_set_imm::<RISCV64_CSR_SSTATUS, { RISCV64_CSR_SSTATUS_SIE as u8 }>() };
 }
 
 /// First code to initialize each CPU.

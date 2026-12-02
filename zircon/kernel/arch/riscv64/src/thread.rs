@@ -110,7 +110,6 @@ static mut MEMORY_RESERVATION_SCRATCH: MemoryReservationScratch = MemoryReservat
 
 unsafe extern "C" {
     pub fn riscv64_context_switch(old_sp: *mut usize, new_sp: usize);
-    pub fn cpp_arch_set_restricted_flag(in_restricted: bool);
 }
 
 // LINT.IfChange(riscv64_current_thread)
@@ -551,11 +550,12 @@ pub unsafe fn arch_context_switch(old_thread: *mut Thread, new_thread: *mut Thre
     }
 
     // Set the percpu in_restricted_mode field.
-    // SAFETY: `new_thread` is valid per this function's contract, and
-    // `cpp_arch_set_restricted_flag` only writes the per-CPU flag word.
+    // SAFETY: `new_thread` is valid per this function's contract, `s11` is initialized on the
+    // calling hart during context switch with interrupts disabled, and `in_restricted` matches the
+    // incoming thread's restricted-mode state immediately before switching to it.
     unsafe {
         let in_restricted = crate::kernel::thread::in_restricted(new_thread.cast());
-        cpp_arch_set_restricted_flag(in_restricted);
+        super::mp::arch_set_restricted_flag(in_restricted);
     }
 
     // Regular integer context switch.

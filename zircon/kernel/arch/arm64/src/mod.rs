@@ -17,6 +17,7 @@ mod feature;
 mod fpu;
 #[path = "../hypervisor/mod.rs"]
 pub mod hypervisor;
+mod interrupt;
 mod mmu;
 mod mmu_ffi;
 pub mod mp;
@@ -49,7 +50,14 @@ pub use exceptions::{
     ArchExceptionContext, arch_dispatch_user_policy_exception, arch_install_exception_context,
     arch_remove_exception_context,
 };
-pub use feature::{MPIDR_EL1_RAW, arm64_print_midr_cpu_name};
+pub use feature::{
+    MPIDR_EL1_RAW, arch_cpu_features, arch_cpu_sve_features, arch_dcache_line_size,
+    arch_icache_line_size, arch_vm_features, arm64_print_midr_cpu_name,
+};
+pub use interrupt::{
+    arch_disable_ints, arch_enable_ints, arch_interrupt_restore, arch_interrupt_save,
+    arch_ints_disabled,
+};
 pub use libarch::arm64::{device_memory_barrier, isb, thread_memory_barrier, wfi, r#yield};
 pub(crate) use mmu::arch_address_tagging_features;
 pub use mmu::{
@@ -59,9 +67,10 @@ pub use mmu::{
 /// Translates a CPU number back to the MPIDR of that CPU.
 pub use mp::arch_cpu_num_to_mpidr as cpu_num_to_mpidr;
 pub use mp::{
-    arch_get_restricted_flag, arch_max_num_cpus, arch_mp_cpu_unplug, arch_mp_prep_cpu_unplug,
-    arch_mp_send_ipi, arch_quirks_needs_arm_erratum_858921_mitigation, arch_register_mpid,
-    arch_set_num_cpus, arm64_mpid,
+    arch_blocking_disallowed, arch_get_curr_percpu, arch_get_restricted_flag, arch_max_num_cpus,
+    arch_mp_cpu_unplug, arch_mp_prep_cpu_unplug, arch_mp_send_ipi,
+    arch_quirks_needs_arm_erratum_858921_mitigation, arch_register_mpid,
+    arch_set_blocking_disallowed, arch_set_num_cpus, arch_set_restricted_flag, arm64_mpid,
 };
 pub use periphmap::{periph_paddr_range_to_vaddr, periph_paddr_to_vaddr, periph_vaddr_to_paddr};
 pub(crate) use registers::{arm64_hw_breakpoint_count, arm64_hw_watchpoint_count};

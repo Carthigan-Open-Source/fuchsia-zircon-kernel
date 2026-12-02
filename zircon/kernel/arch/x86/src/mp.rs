@@ -45,7 +45,7 @@ use super::registers::{
 use super::x86::{
     read_msr, wbinvd, write_msr, x86_cli, x86_enable_ints_and_mwait, x86_get_cr4, x86_hlt,
     x86_ras_fill, x86_read_gs_offset32, x86_read_gs_offset64, x86_restore_flags, x86_save_flags,
-    x86_set_cr4,
+    x86_set_cr4, x86_write_gs_offset32,
 };
 use super::{CODE_64_SELECTOR, MAX_CACHE_LINE, USER_CODE_SELECTOR, idt};
 
@@ -169,6 +169,7 @@ zr::static_assert!(offset_of!(X86Percpu, stack_guard) == ZX_TLS_STACK_GUARD_OFFS
 zr::static_assert!(offset_of!(X86Percpu, kernel_unsafe_sp) == ZX_TLS_UNSAFE_SP_OFFSET);
 zr::static_assert!(offset_of!(X86Percpu, saved_user_sp) == PERCPU_SAVED_USER_SP_OFFSET);
 zr::static_assert!(offset_of!(X86Percpu, in_restricted_mode) == PERCPU_IN_RESTRICTED_MODE);
+zr::static_assert!(offset_of!(X86Percpu, blocking_disallowed) == 0x2c);
 zr::static_assert!(offset_of!(X86Percpu, gpf_return_target) == PERCPU_GPF_RETURN_OFFSET);
 zr::static_assert!(offset_of!(X86Percpu, cpu_num) == PERCPU_CPU_NUM_OFFSET);
 zr::static_assert!(offset_of!(X86Percpu, num_spinlocks) == PERCPU_NUM_SPINLOCKS_OFFSET);
@@ -319,6 +320,9 @@ fn mp_use_monitor() -> bool {
 }
 
 /// Returns the number of x86 CPUs (`x86_num_cpus`).
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn mp_num_cpus() -> u8 {
     // SAFETY: X86_NUM_CPUS is initialized during boot before secondary CPUs start and read-only
@@ -1068,6 +1072,76 @@ pub unsafe fn arch_get_restricted_flag() -> bool {
     unsafe { x86_read_gs_offset32::<PERCPU_IN_RESTRICTED_MODE>() != 0 }
 }
 
+/// Offset of `blocking_disallowed` in [`X86Percpu`].
+const PERCPU_BLOCKING_DISALLOWED_OFFSET: usize = offset_of!(X86Percpu, blocking_disallowed);
+
+/// Return a pointer to the high-level percpu struct for the calling CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub fn arch_get_curr_percpu() -> *mut crate::kernel::percpu::PerCpu {
+    // SAFETY: `%gs.base` points at the calling CPU's `x86_percpu` from before any C++ or Rust code
+    // runs on that CPU, and `PERCPU_HIGH_LEVEL_PERCPU_OFFSET` is the 8-byte aligned offset of its
+    // `high_level_percpu` field.
+    let addr = unsafe { x86_read_gs_offset64::<PERCPU_HIGH_LEVEL_PERCPU_OFFSET>() };
+    // `setup_percpu` exposes the provenance of the pointer it stores in `high_level_percpu`.
+    ptr::with_exposed_provenance_mut(addr as usize)
+}
+
+/// Returns the number of detected cpus (`x86_num_cpus`).
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub fn arch_max_num_cpus() -> u32 {
+    u32::from(mp_num_cpus())
+}
+
+/// Sets the calling CPU's flag that tracks whether it is in restricted mode.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `%gs.base` already points to the calling CPU's initialized `x86_percpu` (after
+///   `post_handoff_bootstrap` / `x86_init_percpu`).
+/// - Either `restricted` matches the current (or incoming, during context switch) thread's
+///   restricted-mode state (setting `true` causes syscall/exception entry assembly to dispatch to
+///   `syscall_from_restricted`, which requires a valid bound `RestrictedState`), or the caller
+///   runs pinned on the current CPU with interrupts disabled and restores the original flag before
+///   unmasking interrupts/exceptions or returning to user mode.
+#[inline(always)]
+pub unsafe fn arch_set_restricted_flag(restricted: bool) {
+    // SAFETY: Caller guarantees `%gs.base` points to the calling CPU's initialized `x86_percpu`
+    // and that `restricted` upholds the restricted-mode assembly dispatch invariant.
+    // `PERCPU_IN_RESTRICTED_MODE` is the 4-byte aligned offset of its `in_restricted_mode` field,
+    // which assembly reads as zero or nonzero.
+    unsafe { x86_write_gs_offset32::<PERCPU_IN_RESTRICTED_MODE>(if restricted { 1 } else { 0 }) };
+}
+
+/// Returns whether blocking is disallowed on the calling CPU. See
+/// `crate::arch_rs::blocking_disallowed`.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub fn arch_blocking_disallowed() -> bool {
+    // SAFETY: `%gs.base` points at the calling CPU's `x86_percpu`, as in `arch_curr_cpu_num`, and
+    // `PERCPU_BLOCKING_DISALLOWED_OFFSET` is the 4-byte aligned offset of its
+    // `blocking_disallowed` field.
+    unsafe { x86_read_gs_offset32::<PERCPU_BLOCKING_DISALLOWED_OFFSET>() != 0 }
+}
+
+/// Sets whether blocking is disallowed on the calling CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub fn arch_set_blocking_disallowed(value: bool) {
+    // SAFETY: As in `arch_blocking_disallowed`; any value is valid for the `u32` field.
+    unsafe { x86_write_gs_offset32::<PERCPU_BLOCKING_DISALLOWED_OFFSET>(u32::from(value)) };
+}
+
 /// Returns the number of spinlocks held on the calling CPU.
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
@@ -1147,7 +1221,9 @@ pub unsafe fn mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
 ///
 /// # Safety
 ///
-/// The caller must ensure that SMP has been initialized via `x86_init_smp`.
+/// The caller must ensure that `platform_init` has run. It initializes SMP via `x86_init_smp`
+/// when the system has APs; without APs, `x86_num_cpus` stays 1 and this rejects every `cpu_id`
+/// before it uses any SMP state.
 pub unsafe fn mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     if cpu_id >= u32::from(mp_num_cpus()) {
         return Err(Status::INVALID_ARGS);

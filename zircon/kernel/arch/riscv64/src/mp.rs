@@ -35,6 +35,7 @@ const HART_ID_OFFSET: usize = core::mem::offset_of!(Riscv64Percpu, hart_id);
 const NUM_SPINLOCKS_OFFSET: usize = core::mem::offset_of!(Riscv64Percpu, num_spinlocks);
 const BLOCKING_DISALLOWED_OFFSET: usize = core::mem::offset_of!(Riscv64Percpu, blocking_disallowed);
 const IN_RESTRICTED_MODE_OFFSET: usize = core::mem::offset_of!(Riscv64Percpu, in_restricted_mode);
+const HIGH_LEVEL_PERCPU_OFFSET: usize = core::mem::offset_of!(Riscv64Percpu, high_level_percpu);
 
 /// Mapping from logical CPU number to physical Hart ID.
 ///
@@ -79,14 +80,31 @@ pub fn riscv64_read_percpu_ptr() -> *mut Riscv64Percpu {
     ptr
 }
 
+// Mark as volatile to force a read of the field to make sure the compiler
+// always emits a read when asked and does not cache a copy between.  For the
+// same reason, this can't by done via `riscv64_read_percpu_ptr()`, since
+// the compiler could copy s11 into another register and access it after a
+// reschedule.
+//
+// In Rust, none of the `asm!` blocks below is `pure`, `nomem` or `readonly`, which is what
+// `__asm__ volatile` gives the C++ accessors, and each accesses the field relative to `s11`
+// itself rather than through a copy of the pointer.
+
 /// Reads a 32-bit field directly from the `s11` per-CPU pointer register.
+///
+/// # Safety
+///
+/// `s11` must point to the calling hart's initialized `riscv64_percpu` (after
+/// `riscv64_mp_early_init_percpu`), and `OFFSET` must be the 4-byte aligned offset of a `u32`
+/// field in it.
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
 #[inline(always)]
 unsafe fn read_percpu_u32<const OFFSET: usize>() -> u32 {
     let val: u32;
-    // SAFETY: Single-instruction lwu relative to s11 percpu pointer.
+    // SAFETY: Single-instruction lwu relative to s11 percpu pointer, which the caller guarantees
+    // points to this hart's `riscv64_percpu` with a `u32` field at `OFFSET`.
     unsafe {
         core::arch::asm!(
             "lwu {val}, {offset}(s11)",
@@ -99,12 +117,19 @@ unsafe fn read_percpu_u32<const OFFSET: usize>() -> u32 {
 }
 
 /// Writes a 32-bit field directly to the `s11` per-CPU pointer register.
+///
+/// # Safety
+///
+/// As for [`read_percpu_u32`]. Also, `val` must be valid for the field: C++ and assembly read
+/// these fields and rely on what they hold.
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
 #[inline(always)]
 unsafe fn write_percpu_u32<const OFFSET: usize>(val: u32) {
-    // SAFETY: Single-instruction sw relative to s11 percpu pointer.
+    // SAFETY: Single-instruction sw relative to s11 percpu pointer, which the caller guarantees
+    // points to this hart's `riscv64_percpu` with a `u32` field at `OFFSET` for which `val` is
+    // valid.
     unsafe {
         core::arch::asm!(
             "sw {val}, {offset}(s11)",
@@ -115,7 +140,70 @@ unsafe fn write_percpu_u32<const OFFSET: usize>(val: u32) {
     }
 }
 
+/// Reads a pointer field directly from the `s11` per-CPU pointer register.
+///
+/// # Safety
+///
+/// `s11` must point to the calling hart's `riscv64_percpu` (after `riscv64_mp_early_init_percpu`),
+/// and `OFFSET` must be the 8-byte aligned offset of a field of type `*mut T` in it.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+unsafe fn read_percpu_ptr<T, const OFFSET: usize>() -> *mut T {
+    let val: *mut T;
+    // SAFETY: Single-instruction ld relative to s11 percpu pointer. The load is a read of the
+    // pointer the field holds, so `val` has the provenance stored there.
+    unsafe {
+        core::arch::asm!(
+            "ld {val}, {offset}(s11)",
+            val = out(reg) val,
+            offset = const OFFSET,
+            options(nostack, preserves_flags),
+        );
+    }
+    val
+}
+
+/// Return a pointer to the high-level percpu struct for the calling CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub fn arch_get_curr_percpu() -> *mut crate::kernel::percpu::PerCpu {
+    // SAFETY: `s11` points to the calling hart's `riscv64_percpu`, as in
+    // `arch_blocking_disallowed`, and `HIGH_LEVEL_PERCPU_OFFSET` is the 8-byte aligned offset of
+    // its `high_level_percpu` pointer field, where `arch_setup_percpu` stores a `PerCpu` pointer.
+    unsafe { read_percpu_ptr::<_, HIGH_LEVEL_PERCPU_OFFSET>() }
+}
+
+/// Returns whether blocking is disallowed on the current CPU. See
+/// `crate::arch_rs::blocking_disallowed`.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub fn arch_blocking_disallowed() -> bool {
+    // SAFETY: `s11` points to the calling hart's `riscv64_percpu` from its
+    // `riscv64_mp_early_init_percpu` on, which runs before any thread does, and
+    // `BLOCKING_DISALLOWED_OFFSET` is the 4-byte aligned offset of its `blocking_disallowed` field.
+    unsafe { read_percpu_u32::<BLOCKING_DISALLOWED_OFFSET>() != 0 }
+}
+
+/// Sets whether blocking is disallowed on the current CPU.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
+#[inline(always)]
+pub fn arch_set_blocking_disallowed(value: bool) {
+    // SAFETY: As in `arch_blocking_disallowed`; any value is valid for the `u32` field.
+    unsafe { write_percpu_u32::<BLOCKING_DISALLOWED_OFFSET>(u32::from(value)) }
+}
+
 /// Get the maximum number of detected CPUs.
+// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
+// atomic coverage counter updates.
+#[coverage(off)]
 #[inline(always)]
 pub fn arch_max_num_cpus() -> u32 {
     // SAFETY: `riscv64_num_cpus` is the C++ global defined in mp.cc. It is written
@@ -158,14 +246,16 @@ pub extern "C" fn riscv64_boot_hart_id() -> hart_id_t {
 #[coverage(off)]
 #[inline(always)]
 pub fn arch_curr_cpu_num() -> cpu_num_t {
-    // SAFETY: Single-instruction read of cpu_num from s11 percpu struct.
+    // SAFETY: `s11` points to the calling hart's `riscv64_percpu`, as in
+    // `arch_blocking_disallowed`, and `CPU_NUM_OFFSET` is the offset of its `u32` `cpu_num`.
     unsafe { read_percpu_u32::<CPU_NUM_OFFSET>() }
 }
 
 /// Get the current CPU's physical Hart ID.
 #[unsafe(no_mangle)]
 pub extern "C" fn riscv64_curr_hart_id() -> hart_id_t {
-    // SAFETY: Single-instruction read of hart_id from s11 percpu struct.
+    // SAFETY: `s11` points to the calling hart's `riscv64_percpu`, as in
+    // `arch_blocking_disallowed`, and `HART_ID_OFFSET` is the offset of its `u32` `hart_id`.
     unsafe { read_percpu_u32::<HART_ID_OFFSET>() }
 }
 
@@ -175,7 +265,9 @@ pub extern "C" fn riscv64_curr_hart_id() -> hart_id_t {
 #[coverage(off)]
 #[inline(always)]
 pub fn percpu_inc_num_spinlocks() {
-    // SAFETY: Single-instruction read of cpu_num from s11 percpu struct.
+    // SAFETY: `s11` points to the calling hart's `riscv64_percpu`, as in
+    // `arch_blocking_disallowed`, `NUM_SPINLOCKS_OFFSET` is the offset of its `u32`
+    // `num_spinlocks`, and any count is valid for it.
     unsafe {
         write_percpu_u32::<NUM_SPINLOCKS_OFFSET>(
             read_percpu_u32::<NUM_SPINLOCKS_OFFSET>().wrapping_add(1),
@@ -189,7 +281,9 @@ pub fn percpu_inc_num_spinlocks() {
 #[coverage(off)]
 #[inline(always)]
 pub fn percpu_dec_num_spinlocks() {
-    // SAFETY: Single-instruction read of cpu_num from s11 percpu struct.
+    // SAFETY: `s11` points to the calling hart's `riscv64_percpu`, as in
+    // `arch_blocking_disallowed`, `NUM_SPINLOCKS_OFFSET` is the offset of its `u32`
+    // `num_spinlocks`, and any count is valid for it.
     unsafe {
         write_percpu_u32::<NUM_SPINLOCKS_OFFSET>(
             read_percpu_u32::<NUM_SPINLOCKS_OFFSET>().wrapping_sub(1),
@@ -203,7 +297,9 @@ pub fn percpu_dec_num_spinlocks() {
 #[coverage(off)]
 #[inline(always)]
 pub fn num_spinlocks_held() -> u32 {
-    // SAFETY: Single-instruction read of num_spinlocks from s11 percpu struct.
+    // SAFETY: `s11` points to the calling hart's `riscv64_percpu`, as in
+    // `arch_blocking_disallowed`, and `NUM_SPINLOCKS_OFFSET` is the offset of its `u32`
+    // `num_spinlocks`.
     unsafe { read_percpu_u32::<NUM_SPINLOCKS_OFFSET>() }
 }
 
@@ -221,6 +317,27 @@ pub unsafe fn arch_get_restricted_flag() -> bool {
     // SAFETY: Caller guarantees `s11` points to this hart's initialized `riscv64_percpu`, and
     // `IN_RESTRICTED_MODE_OFFSET` is the 4-byte aligned offset of its `in_restricted_mode` field.
     unsafe { read_percpu_u32::<IN_RESTRICTED_MODE_OFFSET>() != 0 }
+}
+
+/// Sets the calling CPU's flag that tracks whether it is in restricted mode.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - `s11` already points to the calling hart's initialized `riscv64_percpu` (after
+///   `riscv64_mp_early_init_percpu`).
+/// - Either `restricted` matches the current (or incoming, during context switch) thread's
+///   restricted-mode state (setting `true` causes exception/syscall entry assembly to dispatch to
+///   restricted-mode handling, which requires a valid bound `RestrictedState`), or the caller runs
+///   pinned on the current CPU with interrupts disabled and restores the original flag before
+///   unmasking interrupts/exceptions or returning to user mode.
+#[inline(always)]
+pub unsafe fn arch_set_restricted_flag(restricted: bool) {
+    // SAFETY: Caller guarantees `s11` points to this hart's initialized `riscv64_percpu` and that
+    // `restricted` upholds the restricted-mode assembly dispatch invariant.
+    // `IN_RESTRICTED_MODE_OFFSET` is the 4-byte aligned offset of its `in_restricted_mode` field,
+    // which assembly reads as zero or nonzero.
+    unsafe { write_percpu_u32::<IN_RESTRICTED_MODE_OFFSET>(if restricted { 1 } else { 0 }) }
 }
 
 /// Early initialization for a CPU's per-CPU structure and hart tracking.

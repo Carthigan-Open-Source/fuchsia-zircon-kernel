@@ -45,6 +45,9 @@ pub use exception::{
 pub mod ops;
 pub use ops::{enter_idle_state, flush_state_and_halt, restore_user_state, save_user_state};
 
+mod interrupt_state;
+pub use interrupt_state::{InterruptSavedState, arch_interrupt_restore, arch_interrupt_save};
+
 #[cfg(target_arch = "aarch64")]
 assert_arch_signatures!(arm64);
 
@@ -58,32 +61,25 @@ use crate::kernel::thread::Thread;
 use crate::kernel::types::cpu_num_t;
 use zx_status::Status;
 
-#[allow(improper_ctypes)]
-unsafe extern "C" {
-    fn cpp_arch_blocking_disallowed() -> bool;
-    fn cpp_arch_ints_disabled() -> bool;
-    fn cpp_arch_disable_ints();
-    fn cpp_arch_enable_ints();
-    fn cpp_arch_interrupt_save() -> InterruptSavedState;
-    fn cpp_arch_interrupt_restore(state: InterruptSavedState);
-    fn cpp_arch_max_num_cpus() -> u32;
-    fn cpp_arch_set_blocking_disallowed(value: bool);
-    fn cpp_arch_set_restricted_flag(restricted: bool);
-    // `PerCpu` contains ZST fields which trigger `improper_ctypes`, even though `&'static PerCpu`
-    // is a thin pointer with identical ABI to `void*` and `PerCpu`'s layout is statically asserted
-    // against C++ `struct percpu`.
-    #[allow(improper_ctypes)]
-    fn cpp_arch_get_curr_percpu() -> &'static PerCpu;
-    fn cpp_with_frame_pointers() -> bool;
-    #[cfg(target_arch = "x86_64")]
-    fn arch_setup_percpu(cpu_num: cpu_num_t, percpu: *mut PerCpu);
-}
-
 /// Sets the architecture-specific restricted mode flag on the current CPU.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+/// - The calling CPU's per-CPU pointer register (`x20` on arm64, `s11` on riscv64, `%gs.base` on
+///   x86_64) is already initialized to a valid per-CPU structure (after early per-CPU
+///   initialization).
+/// - Either `restricted` matches the current (or incoming, during context switch) thread's
+///   restricted-mode state (in particular, `true` only when the thread has a valid bound
+///   `RestrictedState` with an initialized state buffer and is entering or running in restricted
+///   mode), or the caller runs pinned on the current CPU with interrupts disabled and restores the
+///   original flag before unmasking interrupts/exceptions or returning to user mode.
 #[inline(always)]
-pub fn set_restricted_flag(restricted: bool) {
-    // SAFETY: Foreign function call into architecture-specific restricted mode flag setting.
-    unsafe { cpp_arch_set_restricted_flag(restricted) }
+pub unsafe fn set_restricted_flag(restricted: bool) {
+    // SAFETY: Caller guarantees the calling CPU's per-CPU register is initialized and that
+    // `restricted` matches the thread's restricted-mode state (or is restored while pinned with
+    // interrupts disabled before returning to user mode or unmasking exceptions).
+    unsafe { arch_set_restricted_flag(restricted) }
 }
 
 /// Returns the architecture-specific restricted mode flag on the current CPU
@@ -104,11 +100,12 @@ pub unsafe fn get_restricted_flag() -> bool {
 }
 
 /// Returns `true` if the kernel was compiled with frame pointers enabled (`WITH_FRAME_POINTERS`).
+///
+/// `//build/config:frame_pointers` sets `--cfg=with_frame_pointers` next to `WITH_FRAME_POINTERS=1`
+/// for Zircon toolchains.
 #[inline(always)]
-pub fn with_frame_pointers() -> bool {
-    // SAFETY: `cpp_with_frame_pointers` is a pure compile-time configuration query with no
-    // preconditions.
-    unsafe { cpp_with_frame_pointers() }
+pub const fn with_frame_pointers() -> bool {
+    cfg!(with_frame_pointers)
 }
 
 /// The arch_blocking_disallowed() flag is used to check that in-kernel interrupt
@@ -123,7 +120,7 @@ pub fn with_frame_pointers() -> bool {
 #[coverage(off)]
 #[inline(always)]
 pub fn blocking_disallowed() -> bool {
-    unsafe { cpp_arch_blocking_disallowed() }
+    arch_blocking_disallowed()
 }
 
 /// Returns true if interrupts are disabled on the current CPU.
@@ -132,7 +129,7 @@ pub fn blocking_disallowed() -> bool {
 #[coverage(off)]
 #[inline(always)]
 pub fn ints_disabled() -> bool {
-    unsafe { cpp_arch_ints_disabled() }
+    arch_ints_disabled()
 }
 
 /// Disable interrupts on the current CPU.
@@ -141,7 +138,7 @@ pub fn ints_disabled() -> bool {
 #[coverage(off)]
 #[inline(always)]
 pub fn disable_ints() {
-    unsafe { cpp_arch_disable_ints() }
+    arch_disable_ints()
 }
 
 /// Enable interrupts on the current CPU.
@@ -150,47 +147,7 @@ pub fn disable_ints() {
 #[coverage(off)]
 #[inline(always)]
 pub fn enable_ints() {
-    unsafe { cpp_arch_enable_ints() }
-}
-
-/// The saved interrupt state, representing architecture-specific interrupt flags.
-#[cfg(target_arch = "x86_64")]
-#[must_use = "saved interrupt state must be passed to a matching restore"]
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct InterruptSavedState(usize);
-
-/// The saved interrupt state, representing architecture-specific interrupt flags.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-#[must_use = "saved interrupt state must be passed to a matching restore"]
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct InterruptSavedState(bool);
-
-// Must match `kExpectedInterruptSavedStateSize` and `kExpectedInterruptSavedStateAlign` in
-// `zircon/kernel/arch/arch_ffi.cc`, which check `interrupt_saved_state_t`.
-#[cfg(target_arch = "x86_64")]
-zr::static_assert_size_and_align!(InterruptSavedState, 8, 8);
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-zr::static_assert_size_and_align!(InterruptSavedState, 1, 1);
-
-/// Save the current interrupt state (specifically, whether interrupts are enabled)
-/// and disable interrupts on the current CPU.
-// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
-// atomic coverage counter updates.
-#[coverage(off)]
-#[inline(always)]
-pub fn arch_interrupt_save() -> InterruptSavedState {
-    unsafe { cpp_arch_interrupt_save() }
-}
-
-/// Restore the interrupt state on the current CPU to a previously saved state.
-// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
-// atomic coverage counter updates.
-#[coverage(off)]
-#[inline(always)]
-pub fn arch_interrupt_restore(state: InterruptSavedState) {
-    unsafe { cpp_arch_interrupt_restore(state) }
+    arch_enable_ints()
 }
 
 /// A guard that disables interrupts on the current CPU when created,
@@ -232,12 +189,18 @@ pub fn curr_cpu_num() -> u32 {
 }
 
 /// Returns the maximum number of CPUs in the system.
+///
+/// # Safety-usable invariant
+///
+/// On x86, every CPU number that [`curr_cpu_num`] returns on a started CPU is below it:
+/// `allocate_ap_structures` numbers the APs `1..x86_num_cpus` before starting them, and CPU 0 is
+/// below the initial count of 1.
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
 #[inline(always)]
 pub fn max_num_cpus() -> u32 {
-    unsafe { cpp_arch_max_num_cpus() }
+    arch_max_num_cpus()
 }
 
 /// Return a reference to the high-level percpu struct for the calling CPU.
@@ -246,22 +209,33 @@ pub fn max_num_cpus() -> u32 {
 #[coverage(off)]
 #[inline(always)]
 pub fn get_curr_percpu() -> &'static PerCpu {
-    // SAFETY: `cpp_arch_get_curr_percpu` returns a valid, non-null, 64-byte-aligned `'static`
-    // `PerCpu` pointer for the calling CPU (initialized during boot before Rust callers run), and
-    // all mutable fields of `PerCpu` use interior mutability (`UnsafeCell` / atomics).
-    unsafe { cpp_arch_get_curr_percpu() }
+    let percpu = arch_get_curr_percpu();
+    // SAFETY: `arch_get_curr_percpu` returns the pointer that `setup_percpu` installed for the
+    // calling CPU during boot, before Rust callers run. `setup_percpu` asserts
+    // `!percpu.is_null() && percpu.is_aligned()`, its contract guarantees `percpu` points to a
+    // valid, initialized `'static` `PerCpu` with valid provenance, and all mutable fields of
+    // `PerCpu` use interior mutability (`UnsafeCell` / atomics), so a shared reference does not
+    // alias any `&mut`. `PerCpu` is `Sized`, so `*mut PerCpu` and `&'static PerCpu` have identical
+    // representation; using `transmute` instead of `&*percpu` avoids emitting `ub_checks` (null
+    // and 64-byte alignment checks plus panic stubs) at every inlined call site in
+    // `lk_debug_level_2` builds.
+    #[expect(clippy::transmute_ptr_to_ref)]
+    unsafe {
+        core::mem::transmute::<*mut PerCpu, &'static PerCpu>(percpu)
+    }
 }
 
 /// Setup the high-level percpu struct pointer for `cpu_num`.
 ///
 /// # Safety
 ///
-/// - `cpu_num` must identify the calling CPU and be less than `SMP_MAX_CPUS` with interrupts
-///   disabled.
+/// - `cpu_num` must identify the calling CPU and be less than `SMP_MAX_CPUS`, and on x86 also
+///   less than [`max_num_cpus`] (`x86_num_cpus`), with interrupts disabled.
 /// - `percpu` must point to a valid, initialized `'static` [`PerCpu`] instance dedicated to
 ///   `cpu_num`.
 #[inline]
 pub unsafe fn setup_percpu(cpu_num: cpu_num_t, percpu: *mut PerCpu) {
+    assert!(!percpu.is_null() && percpu.is_aligned());
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: Caller guarantees `cpu_num` identifies the calling CPU (< `SMP_MAX_CPUS`) with
@@ -276,9 +250,10 @@ pub unsafe fn setup_percpu(cpu_num: cpu_num_t, percpu: *mut PerCpu) {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: Caller guarantees `cpu_num` identifies the calling CPU (< `SMP_MAX_CPUS`) with
-        // interrupts disabled and `percpu` points to its initialized `'static` `PerCpu` instance.
-        unsafe { arch_setup_percpu(cpu_num, percpu) };
+        // SAFETY: Caller guarantees `cpu_num` identifies the calling CPU and is below
+        // `max_num_cpus()`, which is `x86_num_cpus` on x86, and that `percpu` points to its
+        // initialized `'static` `PerCpu` instance for the lifetime of the CPU.
+        unsafe { x86::mp::setup_percpu(cpu_num, percpu.cast()) };
     }
 }
 
@@ -462,7 +437,7 @@ pub unsafe fn arch_copy_to_user_capture_faults(
 #[coverage(off)]
 #[inline(always)]
 pub fn set_blocking_disallowed(value: bool) {
-    unsafe { cpp_arch_set_blocking_disallowed(value) }
+    arch_set_blocking_disallowed(value)
 }
 
 pub use zx_types::ZX_TLS_STACK_GUARD_OFFSET;
@@ -523,32 +498,6 @@ pub unsafe fn get_current_thread() -> *mut Thread {
     unsafe { arch_get_current_thread() }
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-mod sys {
-    unsafe extern "C" {
-        #[cfg(target_arch = "x86_64")]
-        pub fn arch_mp_send_ipi(
-            target: crate::kernel::mp::MpIpiTarget,
-            mask: crate::kernel::types::cpu_mask_t,
-            ipi: crate::kernel::mp::MpIpi,
-        );
-        #[cfg(target_arch = "x86_64")]
-        pub fn arch_mp_reschedule(mask: crate::kernel::types::cpu_mask_t);
-        #[cfg(target_arch = "x86_64")]
-        pub fn arch_mp_cpu_hotplug(
-            cpu_id: crate::kernel::types::cpu_num_t,
-        ) -> zx_types::zx_status_t;
-        #[cfg(target_arch = "aarch64")]
-        pub fn platform_mp_prep_cpu_unplug(
-            cpu_id: crate::kernel::types::cpu_num_t,
-        ) -> zx_types::zx_status_t;
-        #[cfg(target_arch = "aarch64")]
-        pub fn platform_mp_cpu_unplug(
-            cpu_id: crate::kernel::types::cpu_num_t,
-        ) -> zx_types::zx_status_t;
-    }
-}
-
 /// Performs minimal architecture-specific boot CPU setup right after taking over from physboot.
 ///
 /// # Safety
@@ -599,8 +548,7 @@ pub fn mp_send_ipi(
     }
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: Foreign function call with value arguments.
-        unsafe { sys::arch_mp_send_ipi(target, mask, ipi) };
+        x86::mp::mp_send_ipi(target, mask, ipi);
     }
 }
 
@@ -619,9 +567,7 @@ pub fn mp_reschedule(mask: crate::kernel::types::cpu_mask_t) {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: `arch_mp_reschedule` masks `mask` to `< x86_num_cpus` before indexing
-        // `bp_percpu` / `ap_percpus`.
-        unsafe { sys::arch_mp_reschedule(mask) };
+        x86::mp::mp_reschedule(mask);
     }
 }
 
@@ -629,8 +575,9 @@ pub fn mp_reschedule(mask: crate::kernel::types::cpu_mask_t) {
 ///
 /// # Safety
 ///
-/// The caller must serialize this with every other hotplug and unplug of `cpu_id`, and `cpu_id`
-/// must be fully stopped (not still booting and not partway through halting).
+/// The caller must serialize this with every other hotplug and unplug of `cpu_id`, `cpu_id` must be
+/// fully stopped (not still booting and not partway through halting), and platform initialization
+/// (`platform_early_init` and `platform_init`) must have completed.
 #[inline(always)]
 pub unsafe fn mp_cpu_hotplug(cpu_id: crate::kernel::types::cpu_num_t) -> Result<(), Status> {
     #[cfg(target_arch = "aarch64")]
@@ -645,8 +592,9 @@ pub unsafe fn mp_cpu_hotplug(cpu_id: crate::kernel::types::cpu_num_t) -> Result<
     }
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: Caller upholds the serialization and stopped-CPU preconditions.
-        Status::ok(unsafe { sys::arch_mp_cpu_hotplug(cpu_id) })
+        // SAFETY: Caller upholds the serialization and stopped-CPU preconditions, and guarantees
+        // that `platform_init` has run, as `x86::mp::mp_cpu_hotplug` requires.
+        unsafe { x86::mp::mp_cpu_hotplug(cpu_id) }
     }
 }
 
@@ -655,8 +603,7 @@ pub unsafe fn mp_cpu_hotplug(cpu_id: crate::kernel::types::cpu_num_t) -> Result<
 pub fn platform_mp_prep_cpu_unplug(cpu_id: crate::kernel::types::cpu_num_t) -> Result<(), Status> {
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: Foreign function call with value argument.
-        Status::ok(unsafe { sys::platform_mp_prep_cpu_unplug(cpu_id) })
+        crate::generic_arm::platform::platform_mp_prep_cpu_unplug(cpu_id)
     }
     #[cfg(target_arch = "riscv64")]
     {
@@ -680,8 +627,7 @@ pub unsafe fn platform_mp_cpu_unplug(
 ) -> Result<(), Status> {
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: Caller guarantees `cpu_id` is not the calling CPU and is already offline/halted.
-        Status::ok(unsafe { sys::platform_mp_cpu_unplug(cpu_id) })
+        crate::generic_arm::platform::platform_mp_cpu_unplug(cpu_id)
     }
     #[cfg(target_arch = "riscv64")]
     {

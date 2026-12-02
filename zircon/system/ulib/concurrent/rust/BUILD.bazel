@@ -22,10 +22,10 @@ test_suite(
 )
 
 # TODO(https://fxbug.dev/570694755): The kernel build is not yet supported in
-# Bazel, so the kernel-only feature and `//zircon/kernel/arch:ffi` dependency
-# are emitted in GN via raw_attribute.
-# Provides `cpp_arch_yield`, the FFI shim for `arch::Yield()`.
-# @bazel2gn:raw_attribute:if (is_kernel) { features = [ "kernel" ] deps += [ "//zircon/kernel/arch:ffi" ] }
+# Bazel, so the kernel-only feature and `//zircon/kernel/lib/arch:arch-rs`
+# dependency are emitted in GN via raw_attribute.
+# Provides `libarch::r#yield`, the port of `arch::Yield()`.
+# @bazel2gn:raw_attribute:if (is_kernel) { features = [ "kernel" ] deps += [ "//zircon/kernel/lib/arch:arch-rs" ] }
 rustc_library(
     name = "concurrent",
     srcs = [
