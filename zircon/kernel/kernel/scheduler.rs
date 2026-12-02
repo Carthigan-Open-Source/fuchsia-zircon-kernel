@@ -7230,15 +7230,21 @@ impl Scheduler {
 
         let mut selected_thread = core::ptr::null_mut();
         if !eligible_thread.is_null() {
-            // SAFETY: Shared access to the eligible thread's scheduler state is sound
-            // because `queue_lock_` is held and the eligible thread is in a run queue
-            // protected by the same lock, so the fields read below cannot be
-            // concurrently written (see the locking note on `SchedulerState`).
-            let eligible_state = unsafe { &*Thread::scheduler_state_raw(eligible_thread) };
+            // `eligible_thread` is in a run queue guarded by `queue_lock_`, but its own lock is not
+            // held, so its `SchedulerState` is only read through the raw pointer, one field place at
+            // a time, without forming a reference to the whole struct.
+            // SAFETY: `eligible_thread` is valid; `scheduler_state_raw` only projects the field.
+            let eligible_state: *const SchedulerState =
+                unsafe { Thread::scheduler_state_raw(eligible_thread) };
             // SAFETY: `reference_thread` is valid and its lock is held at least shared.
             let ref_state = unsafe { &*Thread::scheduler_state_raw(reference_thread) };
 
-            let eligible_is_critical = eligible_state.effective_profile.critical;
+            // SAFETY: `queue_lock_` is held and `eligible_thread` is in a run queue it guards, so
+            // the queue-guarded fields read through `eligible_state` here and below are not
+            // concurrently written. Neither is its `effective_profile.critical`: while the thread
+            // is in a run queue, its effective profile is only recomputed with `queue_lock_` held
+            // as well as the thread's lock.
+            let eligible_is_critical = unsafe { (*eligible_state).effective_profile.critical };
             let reference_is_critical = ref_state.effective_profile.critical;
 
             if is_oversubscribed {
@@ -7246,10 +7252,10 @@ impl Scheduler {
                     selected_thread = eligible_thread;
                 } else if !eligible_is_critical && reference_is_critical {
                     selected_thread = core::ptr::null_mut();
-                } else if eligible_state.finish_time < ref_state.finish_time {
+                } else if unsafe { (*eligible_state).finish_time } < ref_state.finish_time {
                     selected_thread = eligible_thread;
                 }
-            } else if eligible_state.finish_time < ref_state.finish_time {
+            } else if unsafe { (*eligible_state).finish_time } < ref_state.finish_time {
                 selected_thread = eligible_thread;
             }
 
@@ -7270,10 +7276,12 @@ impl Scheduler {
                 "is_oversubscribed" => is_oversubscribed,
                 "contender_name" => unsafe { thread_name(eligible_thread) }.as_str(),
                 "contender_tid" => unsafe { Thread::tid_ptr(eligible_thread) },
-                "contender_finish_delta_ns" => eligible_state.finish_time - eligible_time,
-                "contender_start_delta_ns" => eligible_time - eligible_state.start_time,
-                "contender_remaining_slice_ns" => eligible_state.remaining_time_slice_ns(),
-                "contender_capacity_ns" => eligible_state.time_slice_ns,
+                "contender_finish_delta_ns" => unsafe { (*eligible_state).finish_time } - eligible_time,
+                "contender_start_delta_ns" => eligible_time - unsafe { (*eligible_state).start_time },
+                "contender_remaining_slice_ns" => unsafe {
+                    (*eligible_state).time_slice_ns - (*eligible_state).time_slice_used_ns
+                },
+                "contender_capacity_ns" => unsafe { (*eligible_state).time_slice_ns },
                 "active_name" => unsafe { thread_name(reference_thread) }.as_str(),
                 "active_tid" => unsafe { Thread::tid_ptr(reference_thread) },
                 "active_finish_delta_ns" => ref_state.finish_time - eligible_time,
