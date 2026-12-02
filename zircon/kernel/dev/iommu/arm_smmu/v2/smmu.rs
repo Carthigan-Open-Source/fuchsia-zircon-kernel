@@ -23,7 +23,7 @@ use ksync::{KCell, KMutex, LockToken};
 #[cfg(is_kernel)]
 use pin_init::PinInit;
 use pin_init::{pin_data, pinned_drop};
-use zbi::{DcfgArmSmmuIrq, DcfgArmSmmuV2Driver, DcfgArmSmmuV2Params};
+use zbi::{ArmSmmuV2Flags, DcfgArmSmmuIrq, DcfgArmSmmuV2Driver, DcfgArmSmmuV2Params};
 use zx_status::Status;
 
 #[cfg(ktest)]
@@ -308,6 +308,160 @@ pub(crate) struct IrqCookie {
 /// `SMMU_sCR0.GFIE` and `SMMU_sCR0.GCFGFIE`: the global fault interrupt enables.
 const CR0_FAULT_INTERRUPT_ENABLES: u32 = (1 << 2) | (1 << 5);
 
+/// For an instance the boot data says is off at boot, returns the `IDR0`, `IDR1`, `IDR2` and
+/// `IDR7` values to work from until it has power: what the boot data promises of it, and what
+/// this driver requires of any SMMUv2. Returns `None` for an instance which is powered.
+///
+/// Fails with `INVALID_ARGS` if `params` has its signature and a bit set which means
+/// nothing: it was written for a kernel which knows more than this one, or by mistake, and
+/// either way what it says cannot be relied on.
+///
+/// Fails with `INVALID_ARGS` if `need_counts` and the boot data does not give the numbers of
+/// stream match register groups and context banks, without which no BTI could be created.
+/// (An instance the driver will not program needs neither.)
+pub(crate) fn promised_id_registers(
+    config: &DcfgArmSmmuV2Driver,
+    need_counts: bool,
+) -> Result<Option<[u32; 4]>, Status> {
+    let params = config.params;
+    let unknown_flags = (params.flags.bits() & !ArmSmmuV2Flags::all().bits()) != 0;
+    let do_not_use = params.flags.contains(ArmSmmuV2Flags::DO_NOT_USE);
+    if unknown_flags || do_not_use || params.reserved != 0 || config.reserved != [0; 20] {
+        dprintf!(
+            INFO,
+            "ERROR - SMMU@{:#x}: invalid ZBI params (flags={:#010x}, params.reserved={:#x})\n",
+            config.mmio_phys,
+            params.flags.bits(),
+            params.reserved
+        );
+        return Err(Status::INVALID_ARGS);
+    }
+    if !params.flags.contains(ArmSmmuV2Flags::OFF_AT_BOOT) {
+        if params.flags.intersects(ArmSmmuV2Flags::S1_TS | ArmSmmuV2Flags::PAGESIZE)
+            || params.numpagendxb != 0
+            || params.numsidb != 0
+            || params.oas != 0
+        {
+            dprintf!(
+                INFO,
+                "ERROR - SMMU@{:#x}: ZBI off-at-boot params set without OFF_AT_BOOT \
+                 (flags={:#010x}, numpagendxb={}, numsidb={}, oas={})\n",
+                config.mmio_phys,
+                params.flags.bits(),
+                params.numpagendxb,
+                params.numsidb,
+                params.oas
+            );
+            return Err(Status::INVALID_ARGS);
+        }
+        return Ok(None);
+    }
+    if params.numpagendxb > 7 || params.numsidb > 15 || params.oas > 7 {
+        dprintf!(
+            INFO,
+            "ERROR - SMMU@{:#x}: out-of-range ZBI off-at-boot params \
+             (numpagendxb={}, numsidb={}, oas={})\n",
+            config.mmio_phys,
+            params.numpagendxb,
+            params.numsidb,
+            params.oas
+        );
+        return Err(Status::INVALID_ARGS);
+    }
+    let numpagendxb = u32::from(params.numpagendxb);
+    let reg_page_cnt = 1u32 << (numpagendxb + 1);
+    if need_counts
+        && (config.num_smr_override == 0
+            || config.num_smr_override > MAX_SHADOWED as u32
+            || config.num_context_banks_override == 0
+            || config.num_context_banks_override > MAX_SHADOWED as u32
+            || config.num_context_banks_override > reg_page_cnt)
+    {
+        dprintf!(
+            INFO,
+            "ERROR - SMMU@{:#x} is off at boot, and the boot data does not say how many stream \
+             match registers ({}) and context banks ({}, max {} for NUMPAGENDXB={}) it has\n",
+            config.mmio_phys,
+            config.num_smr_override,
+            config.num_context_banks_override,
+            reg_page_cnt,
+            numpagendxb
+        );
+        return Err(Status::INVALID_ARGS);
+    }
+    let mut idr0 = Idr0::from_value(0);
+    idr0.set_s1ts(u32::from(params.flags.contains(ArmSmmuV2Flags::S1_TS)))
+        // What `init` requires of any instance: stream matching, and an interrupt per bank.
+        .set_sms(1)
+        .set_numirpt(1)
+        .set_numsidb(u32::from(params.numsidb))
+        .set_numsmrg(if need_counts { config.num_smr_override } else { 0 });
+    let mut idr1 = Idr1::from_value(0);
+    idr1.set_pagesize(u32::from(params.flags.contains(ArmSmmuV2Flags::PAGESIZE)))
+        .set_numpagendxb(numpagendxb)
+        .set_numcb(if need_counts { config.num_context_banks_override } else { 0 });
+    let mut idr2 = Idr2::from_value(0);
+    // Also required of any instance: AArch64 translation with 4KB pages.
+    idr2.set_ptfsv8_4kb(1);
+    idr2.set_oas(u32::from(params.oas));
+    // `SMMU_IDR7` is the implementation's revision, which nobody promised and which SMMUv1 vs
+    // SMMUv2 admission never depends on. It is read when the instance is first powered, logged,
+    // and checked only on `MMU_500` instances (`IDR7.MAJOR >= 2`, `r2p0+`) to know whether
+    // `SMMU_sACR.CACHE_LOCK` (bit 26) exists.
+    Ok(Some([idr0.reg_value(), idr1.reg_value(), idr2.reg_value(), 0]))
+}
+
+/// Checks the ID registers of an instance which was off at boot, read now that it has power
+/// (`now`: `IDR0`, `IDR1`, `IDR2`, `IDR7`), against what the boot data promised
+/// (`promised`: `IDR0`, `IDR1`, `IDR2` from [`promised_id_registers`]). Returns what is wrong, if
+/// anything is.
+///
+/// The layout of the register pages must be exactly as promised: every register address the
+/// driver has computed depends on it. Of everything else the hardware may have more than was
+/// promised; what was promised then stays the driver's limit.
+pub(crate) fn check_promised_id_registers(
+    promised: [u32; 3],
+    now: [u32; 4],
+) -> Result<(), &'static str> {
+    let (p0, p1, p2) = (
+        Idr0::from_value(promised[0]),
+        Idr1::from_value(promised[1]),
+        Idr2::from_value(promised[2]),
+    );
+    let (n0, n1, n2) =
+        (Idr0::from_value(now[0]), Idr1::from_value(now[1]), Idr2::from_value(now[2]));
+    // (`now[3]`, `SMMU_IDR7`, is not checked for capability admission: it is the product revision,
+    // not the architecture version; `reinit_after_power_on` inspects `IDR7.MAJOR >= 2` only when
+    // `is_mmu500()` is set, to decide whether `SMMU_sACR.CACHE_LOCK` exists. See `SmmuV2::init`.)
+    if n0.sms() == 0 {
+        Err("it does not support stream matching")
+    } else if n0.numirpt() != 1 {
+        Err("it does not have an interrupt per context bank")
+    } else if n2.ptfsv8_4kb() == 0 {
+        Err("it does not support the AArch64 translation format with 4KB pages")
+    } else if n0.s2ts() != 0 && n1.nums2cb() != 0 {
+        Err("it has stage-2-only context banks")
+    } else if oas_bits(n2.oas()).is_none() {
+        Err("its output address size encoding is reserved")
+    } else if n1.pagesize() != p1.pagesize() {
+        Err("its register page size is not as promised")
+    } else if n1.numpagendxb() != p1.numpagendxb() {
+        Err("its number of register pages is not as promised")
+    } else if n0.numsmrg() < p0.numsmrg() {
+        Err("it has fewer stream match register groups than promised")
+    } else if n1.numcb() < p1.numcb() {
+        Err("it has fewer context banks than promised")
+    } else if n0.numsidb() < p0.numsidb() {
+        Err("it has fewer stream ID bits than promised")
+    } else if n0.s1ts() < p0.s1ts() {
+        Err("it lacks the stage 1 translation which was promised")
+    } else if n2.oas() < p2.oas() {
+        Err("its output address size is smaller than promised")
+    } else {
+        Ok(())
+    }
+}
+
 /// Global fault interrupt vector state.
 #[derive(Default)]
 pub(crate) struct GlobalIrqVector {
@@ -414,6 +568,11 @@ pub struct SmmuV2 {
     pub(crate) power_lock: KMutex<SmmuRawMutex>,
     #[guarded_by(power_lock)]
     pub(crate) power_state: PowerState,
+    // `IDR0`, `IDR1`, `IDR2` and `IDR7` as the hardware had them when it was first looked at:
+    // at boot, or, for an instance which was off then, when it was first powered (`None` until
+    // then; `init_state` holds what the boot data promised of it).
+    #[guarded_by(power_lock)]
+    pub(crate) known_ids: Option<[u32; 4]>,
     // Whether a request to re-initialize an instance which is on has been remarked on.
     #[guarded_by(power_lock)]
     pub(crate) reinit_while_on_logged: bool,
@@ -692,6 +851,16 @@ impl SmmuV2 {
         unsafe { &*self.init_state.get() }
     }
 
+    // Reads `IDR0`, `IDR1`, `IDR2` and `IDR7` from the hardware.
+    fn read_id_registers(gr0_base: &SmmuMmio) -> [u32; 4] {
+        [
+            Idr0::read_from(gr0_base).reg_value(),
+            Idr1::read_from(gr0_base).reg_value(),
+            Idr2::read_from(gr0_base).reg_value(),
+            Idr7::read_from(gr0_base).reg_value(),
+        ]
+    }
+
     /// Returns the register shadow, if this instance has one (it does unless it is in disabled
     /// mode).
     #[inline]
@@ -901,6 +1070,7 @@ impl SmmuV2 {
             shadow: core::cell::UnsafeCell::new(None),
             power_lock <- KMutex::init(),
             power_state: KCell::new(PowerState::On),
+            known_ids: KCell::new(None),
             reinit_while_on_logged: KCell::new(false),
             global_irq_cookies: core::cell::UnsafeCell::new(Array::new()),
             context_irq_cookies: core::cell::UnsafeCell::new(Array::new()),
@@ -1333,7 +1503,24 @@ impl SmmuV2 {
     }
 
     fn init(&self, config: &DcfgArmSmmuV2Driver) -> Result<(), Status> {
+        ksync::lock!(let mut power_guard = self.lock_power_lock());
         ksync::lock!(let mut guard = self.lock_lock());
+
+        // An instance which has no power yet cannot be asked what it is. The boot data says
+        // instead, and from here to the end of this function nothing touches a register: the
+        // few reads made directly are skipped, and everything else goes through the register
+        // shadow, which is told that the hardware is not in use. What this function "writes"
+        // is thereby collected in the shadow, and is put into the hardware by the first
+        // `reinit_after_power_on`, which also checks what the boot data said.
+        //
+        // **Not run on hardware, nor under an emulator**: tested against the host tests' model
+        // only.
+        //
+        // The mode comes first: an instance we are not going to program needs nothing
+        // promised of it but that it is off.
+        let op_mode = SmmuEnv::boot_option_smmu_mode(Some(self.phys_reg_base));
+        let promised = promised_id_registers(config, op_mode != ArmSmmuMode::Disabled)?;
+        let off_at_boot = promised.is_some();
 
         if !self.phys_reg_base.is_multiple_of(8) {
             dprintf!(
@@ -1345,8 +1532,8 @@ impl SmmuV2 {
         }
 
         // First, find the initial 4 KiB page of our register bank in the peripheral map so we can
-        // read `IDR0..2`. Once `IDR1` gives the full register page size and count, verify below
-        // that the peripheral map covers the entire `2 * reg_size` aperture.
+        // read `IDR0..2` (when powered). Once `IDR1` gives the full register page size and count,
+        // verify below that the peripheral map covers the entire `2 * reg_size` aperture.
         let reg_vaddr = SmmuEnv::periph_paddr_range_to_vaddr(self.phys_reg_base, PAGE_SIZE_USIZE);
         if reg_vaddr == 0 {
             dprintf!(
@@ -1366,10 +1553,14 @@ impl SmmuV2 {
         let gr0_base = unsafe { SmmuMmio::with_size(reg_vaddr, PAGE_SIZE_USIZE) };
 
         // Read and cache our ID registers, and compute our friendly name as we go.
-        let idr0 = Idr0::read_from(&gr0_base);
-        let idr1 = Idr1::read_from(&gr0_base);
-        let idr2 = Idr2::read_from(&gr0_base);
-        let idr7 = Idr7::read_from(&gr0_base);
+        let [idr0, idr1, idr2, idr7] =
+            promised.unwrap_or_else(|| Self::read_id_registers(&gr0_base));
+        let (idr0, idr1, idr2, idr7) = (
+            Idr0::from_value(idr0),
+            Idr1::from_value(idr1),
+            Idr2::from_value(idr2),
+            Idr7::from_value(idr7),
+        );
         let (name_buf, name_len) = Self::format_smmu_name(self.phys_reg_base);
 
         // SAFETY: `self` has not been published yet and we hold `self.lock`.
@@ -1401,13 +1592,17 @@ impl SmmuV2 {
         // from us: the devicetree boot shim does, going by `compatible`, and says so in the log
         // (`ArmDevicetreeSmmuItem::kCompatibleDevices`). Whatever we are given, we take to be
         // an SMMUv2.
-        dprintf!(
-            INFO,
-            "Found {} (implementation revision {}.{})\n",
-            self.name(),
-            idr7.major(),
-            idr7.minor()
-        );
+        if promised.is_none() {
+            dprintf!(
+                INFO,
+                "Found {} (implementation revision {}.{})\n",
+                self.name(),
+                idr7.major(),
+                idr7.minor()
+            );
+        } else {
+            dprintf!(INFO, "Found {} (off at boot; not probed yet)\n", self.name());
+        }
 
         // Figure out how many context banks and SMRs we are allowed to use. This is
         // based on how many are still available to us after the secure side of things
@@ -1447,10 +1642,6 @@ impl SmmuV2 {
             );
             return Err(Status::NOT_SUPPORTED);
         }
-
-        // Figure out what our operating mode should be based on our address and the
-        // Zircon boot option.
-        let op_mode = SmmuEnv::boot_option_smmu_mode(Some(self.phys_reg_base));
 
         // Every context bank this driver sets up — even in `Passthru` mode, via
         // `ContextBank::set_mode` / `BtiMode::Bypass` — is a stage-1 context bank, so an SMMUv2
@@ -1520,6 +1711,9 @@ impl SmmuV2 {
             // did), and do not know what they hold. See `reinit_after_power_on` for what that
             // asks of their owner.
             shadow.set_limits(num_smrgs, total_os_cbs);
+            if off_at_boot {
+                shadow.set_all_live(false);
+            }
             // SAFETY: `self` has not been published yet and we hold `self.lock`. Storing `shadow`
             // in `self.shadow` first ensures the `Box<RegShadow>` is never moved after deriving
             // hooked handles, no `&mut RegShadow` is ever created while handles are live, and
@@ -1532,6 +1726,8 @@ impl SmmuV2 {
                 cb0_base = shadow.hooked(cb0_base, SPACE_CB0);
             }
         }
+        // Without a shadow (disabled mode) there is nothing between a read and the hardware.
+        let may_read = !off_at_boot || op_mode != ArmSmmuMode::Disabled;
 
         // Every context bank we set up is an AArch64 one with 4KB pages (`CBA2R.VA64`, and the
         // tables `vmsav8_64` builds). An SMMUv2 need not implement that format: one which has
@@ -1619,7 +1815,7 @@ impl SmmuV2 {
         // the SMR/S2CB interface just a little bit.
         //
         // See section 2.3.1 Transaction streams : StreamID size.
-        let mut cr0 = Cr0::read_from(&gr0_base);
+        let mut cr0 = if may_read { Cr0::read_from(&gr0_base) } else { Cr0::from_value(0) };
         if idr0.exids() != 0 && cr0.exidenable() == ExidEnable::Enabled {
             dprintf!(
                 INFO,
@@ -1662,7 +1858,7 @@ impl SmmuV2 {
         // involve changes to the logic of finding and allocating stream match
         // contexts, as well as some additional save/restore code to support SMMU low
         // power states. See Chapter 14 : Extended Stream Matching Extension.
-        let mut cr2 = Cr2::read_from(&gr0_base);
+        let mut cr2 = if may_read { Cr2::read_from(&gr0_base) } else { Cr2::from_value(0) };
         if idr0.exsmrgs() != 0 && cr2.exsmrgenable() != 0 {
             dprintf!(
                 INFO,
@@ -1675,11 +1871,12 @@ impl SmmuV2 {
         }
 
         // Validate IRQ counts before mutating state or allocating IRQ storage. So far the SMMU
-        // has only been read (IDR0, IDR1, IDR2, IDR7, CR0 and CR2): nothing has been written, no
-        // interrupt is configured, and there is no lockdown or TLB invalidation, so the SMMU
-        // stays exactly as the bootloader left it, as it does for every other configuration
-        // rejected above (no AArch64 4KB translation format, no stream matching, and so on). In
-        // particular, stream mappings set up by the bootloader are left in place, not locked down.
+        // has at most been read (its ID registers, CR0 and CR2, and not even those if it has no
+        // power yet): nothing has been written, no interrupt is configured, and there is no
+        // lockdown or TLB invalidation, so the SMMU stays exactly as the bootloader left it, as
+        // it does for every other configuration rejected above (no AArch64 4KB translation format,
+        // no stream matching, and so on). In particular, stream mappings set up by the bootloader
+        // are left in place, not locked down.
         if (config.irq_cnt as usize) > config.irqs.len() || config.global_irq_cnt > config.irq_cnt {
             dprintf!(
                 INFO,
@@ -1746,15 +1943,32 @@ impl SmmuV2 {
         guard.as_mut().available_smrgs_mut().set_lowest_n_bits(self.num_smrgs());
         guard.as_mut().available_cbs_mut().set_lowest_n_bits(self.num_cbs());
 
+        *power_guard.as_mut().power_state_mut() =
+            if off_at_boot { PowerState::Off } else { PowerState::On };
+        *power_guard.as_mut().known_ids_mut() = (!off_at_boot)
+            .then(|| [idr0.reg_value(), idr1.reg_value(), idr2.reg_value(), idr7.reg_value()]);
         {
+            // The lines of an instance without power stay masked until it has some.
             ksync::lock!(let mut irq_guard = self.lock_irq_lock());
-            *irq_guard.as_mut().irq_live_mut() = true;
+            *irq_guard.as_mut().irq_live_mut() = !off_at_boot;
         }
 
         // If our mode is "disabled", don't go any further. We don't want to actually
         // claim any hardware, or change any of the existing HW configuration.
         if op_mode == ArmSmmuMode::Disabled {
             return Ok(());
+        }
+        if off_at_boot {
+            dprintf!(INFO, "{} : off at boot; it will be set up when it is powered\n", self.name());
+            if config.handoff_smr_cnt != 0 {
+                // No device can have been left running through an SMMU which had no power.
+                dprintf!(
+                    INFO,
+                    "WARNING: {} is off at boot; ignoring its {} early init stream ID(s)\n",
+                    self.name(),
+                    config.handoff_smr_cnt
+                );
+            }
         }
 
         // Allocate storage for our global and context interrupts based on the values
@@ -1846,11 +2060,10 @@ impl SmmuV2 {
         // good. (Around a power cycle it faults like every other stream, and is then put back:
         // `prepare_power_off`, `reinit_after_power_on`.)
         //
-        // When `CLIENTPD == 1` on entry (`was_disabled_at_entry`), client transactions were
-        // bypassing the SMMU globally and `SMMU_SMRn.VALID` resets to an architecturally UNKNOWN
-        // value (IHI 0062D.c section 9.6.22), so no active bootloader SMRG handoff can exist and
-        // scanning `SMMU_SMRn` could adopt random post-reset register garbage.
-        if !was_disabled_at_entry {
+        // When `off_at_boot` or `CLIENTPD == 1` on entry (`was_disabled_at_entry`), no active
+        // bootloader SMRG handoff can exist (`SMMU_SMRn.VALID` resets to an architecturally
+        // UNKNOWN value; IHI 0062D.c section 9.6.22).
+        if !off_at_boot && !was_disabled_at_entry {
             // The count comes from the bootloader, so it is clamped to the size of the array: only
             // stream IDs which are really in the configuration can exempt an SMRG from lockdown.
             let handoff_cnt = (config.handoff_smr_cnt as usize).min(config.handoff_smrs.len());
@@ -1940,7 +2153,7 @@ impl SmmuV2 {
                     );
                 }
             }
-        } else if config.handoff_smr_cnt != 0 {
+        } else if !off_at_boot && was_disabled_at_entry && config.handoff_smr_cnt != 0 {
             dprintf!(
                 INFO,
                 "WARNING: {} arrived disabled (CLIENTPD == 1); ignoring its {} early init stream \
@@ -1952,7 +2165,7 @@ impl SmmuV2 {
 
         // Now, lock-down any contexts which were not adopted (including any banks in
         // `[self.num_cbs(), total_os_cbs)` that were withheld above for lacking an interrupt).
-        self.lockdown(&guard, total_os_cbs, !was_disabled_at_entry);
+        self.lockdown(&guard, total_os_cbs, !off_at_boot && !was_disabled_at_entry);
 
         // Now that everything has been either locked down or adopted, globally
         // invalidate all of the non-secure, non-hypervisor TLB entries, providing us
@@ -1972,7 +2185,9 @@ impl SmmuV2 {
         {
             ksync::lock!(let irq_guard = self.lock_irq_lock());
             for vec in irq_guard.global_irqs().iter() {
+                // The lines of an instance without power stay masked until it has some.
                 if vec.registered
+                    && !off_at_boot
                     && let Err(status) = SmmuEnv::unmask_interrupt(vec.irq_def.num)
                 {
                     dprintf!(
@@ -3069,52 +3284,85 @@ impl SmmuV2 {
         let gr0_base = self.gr0_base();
         let gr0_raw = gr0_base.raw();
 
+        let now = Self::read_id_registers(&gr0_raw);
         let Some(shadow) = self.shadow() else {
             // Disabled mode: we do not program it, and hold nothing which was built from what
             // it is. So there is nothing here to check it against, and no state it could be
-            // in which is ours to object to.
+            // in which is ours to object to. What it says it is, is kept for the console.
+            *power_guard.as_mut().known_ids_mut() = Some(now);
             *power_guard.as_mut().power_state_mut() = PowerState::On;
             return Ok(());
         };
 
         // Is this the hardware we knew, and is it ready? Reads only: nothing is written to
         // hardware which is not what we think it is.
-        let now = [
-            Idr0::read_from(&gr0_raw).reg_value(),
-            Idr1::read_from(&gr0_raw).reg_value(),
-            Idr2::read_from(&gr0_raw).reg_value(),
-            Idr7::read_from(&gr0_raw).reg_value(),
-        ];
-        let cached =
-            [st.idr0.reg_value(), st.idr1.reg_value(), st.idr2.reg_value(), st.idr7.reg_value()];
-        if now != cached {
-            // The ID registers describe fixed silicon, and what Secure firmware has given
-            // Non-secure software of it. On working hardware they read the same after every
-            // power cycle. A difference means that the registers were read before the
-            // instance's power, clock or reset had settled; or that Secure firmware has not
-            // restored its side; or that a different power domain was brought up, and these
-            // are the registers of an instance which is still off; or that the hardware
-            // returns bad data. Each is a bug in power sequencing or firmware, or a hardware
-            // fault, and none is a state to continue from: every index the driver holds was
-            // chosen for the hardware it cached. Nothing has been written to the hardware.
-            //
-            // Once a system's power sequencing is right, the chance of this panic in
-            // production is essentially nil.
-            panic!(
-                "{} : ID registers changed across a power cycle (IDR0 {:#010x} -> {:#010x}, \
-                 IDR1 {:#010x} -> {:#010x}, IDR2 {:#010x} -> {:#010x}, IDR7 {:#010x} -> \
-                 {:#010x}). It was re-initialized before it was ready, or is not the instance \
-                 which was powered.",
-                self.name(),
-                cached[0],
-                now[0],
-                cached[1],
-                now[1],
-                cached[2],
-                now[2],
-                cached[3],
-                now[3]
-            );
+        match *power_guard.known_ids() {
+            Some(cached) if now != cached => {
+                // The ID registers describe fixed silicon, and what Secure firmware has given
+                // Non-secure software of it. On working hardware they read the same after every
+                // power cycle. A difference means that the registers were read before the
+                // instance's power, clock or reset had settled; or that Secure firmware has not
+                // restored its side; or that a different power domain was brought up, and these
+                // are the registers of an instance which is still off; or that the hardware
+                // returns bad data. Each is a bug in power sequencing or firmware, or a hardware
+                // fault, and none is a state to continue from: every index the driver holds was
+                // chosen for the hardware it cached. Nothing has been written to the hardware.
+                //
+                // Once a system's power sequencing is right, the chance of this panic in
+                // production is essentially nil.
+                panic!(
+                    "{} : ID registers changed across a power cycle (IDR0 {:#010x} -> {:#010x}, \
+                     IDR1 {:#010x} -> {:#010x}, IDR2 {:#010x} -> {:#010x}, IDR7 {:#010x} \
+                     -> {:#010x}). It was re-initialized before it was ready, or is not the \
+                     instance which was powered.",
+                    self.name(),
+                    cached[0],
+                    now[0],
+                    cached[1],
+                    now[1],
+                    cached[2],
+                    now[2],
+                    cached[3],
+                    now[3]
+                );
+            }
+            Some(_) => {}
+            None => {
+                // Off at boot, and powered for the first time: is it what the boot data said?
+                let promised = [st.idr0.reg_value(), st.idr1.reg_value(), st.idr2.reg_value()];
+                if let Err(why) = check_promised_id_registers(promised, now) {
+                    // BTIs have been created, and stream match registers and context banks
+                    // chosen for them, from what the boot data promised. The boot data is
+                    // wrong and has to be fixed, rather than left for whoever happens to read
+                    // a log. It describes fixed silicon (and what Secure firmware hands over
+                    // of it), so data which has been right once is right on every boot: this
+                    // fires the first time the instance is powered while a board is being
+                    // brought up, if it fires at all, and the chance of it in production is
+                    // essentially nil. Nothing has been written to the hardware.
+                    panic!(
+                        "{} : is not what the boot data said: {} (promised IDR0 {:#010x}, \
+                         IDR1 {:#010x}, IDR2 {:#010x}; has IDR0 {:#010x}, IDR1 {:#010x}, \
+                         IDR2 {:#010x}, IDR7 {:#010x})",
+                        self.name(),
+                        why,
+                        promised[0],
+                        promised[1],
+                        promised[2],
+                        now[0],
+                        now[1],
+                        now[2],
+                        now[3]
+                    );
+                }
+                dprintf!(
+                    INFO,
+                    "Found {} (implementation revision {}.{})\n",
+                    self.name(),
+                    Idr7::from_value(now[3]).major(),
+                    Idr7::from_value(now[3]).minor()
+                );
+                *power_guard.as_mut().known_ids_mut() = Some(now);
+            }
         }
 
         // Make our stream match registers harmless. They reset to UNKNOWN values, and some of

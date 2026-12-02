@@ -233,27 +233,45 @@ impl SmmuV2 {
             return;
         }
         let st = self.init_state();
+        if let Some(ids) = *power_guard.known_ids() {
+            // Where the registers are depends on two fields of `IDR1`. For an instance which
+            // was off at boot they were taken from the boot data, and for one in disabled mode
+            // nothing has held the boot data to it (anything else would not have got this far).
+            let now = Idr1::from_value(ids[1]);
+            if (now.pagesize(), now.numpagendxb()) != (st.idr1.pagesize(), st.idr1.numpagendxb()) {
+                dprintf!(
+                    ALWAYS,
+                    "{} : is not laid out as the boot data said (IDR1 {:#010x}, expected \
+                     PAGESIZE {} and NUMPAGENDXB {}); its registers cannot be found\n",
+                    self.name(),
+                    ids[1],
+                    st.idr1.pagesize(),
+                    st.idr1.numpagendxb()
+                );
+                return;
+            }
+        }
         ksync::lock!(let guard = self.lock_lock());
 
         let gr0_base = self.gr0_base().raw();
         let gr1_base = self.gr1_base().raw();
 
+        let idr0 = Idr0::read_from(&gr0_base);
+        let idr1 = Idr1::read_from(&gr0_base);
+        let idr7 = Idr7::read_from(&gr0_base);
+        let num_cbs = if st.op_mode == ArmSmmuMode::Disabled {
+            idr1.numcb().min(Bitmask128::NUM_BITS).min(self.reg_page_cnt() as u32)
+        } else {
+            self.num_cbs()
+        };
+
         dprintf!(ALWAYS, "Dumping configuration for {}\n", self.name());
         // (`SMMU_IDR7`: the revision of the implementation, not the version of the architecture.)
-        dprintf!(ALWAYS, "Revision   : {}.{}\n", st.idr7.major(), st.idr7.minor());
+        dprintf!(ALWAYS, "Revision   : {}.{}\n", idr7.major(), idr7.minor());
         dprintf!(ALWAYS, "User-Bound : {}\n", if *guard.user_mode_bound() { "Yes" } else { "No" });
 
-        let idr0 = Idr0::read_from(&gr0_base);
         dump_reg("IDR0", idr0.reg_value() as u64, 4, Idr0::OFFSET, Idr0::FIELDS, &gr0_base, 0);
-        dump_reg(
-            "IDR1",
-            Idr1::read_from(&gr0_base).reg_value() as u64,
-            4,
-            Idr1::OFFSET,
-            Idr1::FIELDS,
-            &gr0_base,
-            0,
-        );
+        dump_reg("IDR1", idr1.reg_value() as u64, 4, Idr1::OFFSET, Idr1::FIELDS, &gr0_base, 0);
         dump_reg(
             "IDR2",
             Idr2::read_from(&gr0_base).reg_value() as u64,
@@ -263,15 +281,7 @@ impl SmmuV2 {
             &gr0_base,
             0,
         );
-        dump_reg(
-            "IDR7",
-            Idr7::read_from(&gr0_base).reg_value() as u64,
-            4,
-            Idr7::OFFSET,
-            Idr7::FIELDS,
-            &gr0_base,
-            0,
-        );
+        dump_reg("IDR7", idr7.reg_value() as u64, 4, Idr7::OFFSET, Idr7::FIELDS, &gr0_base, 0);
         dump_reg(
             "CR0",
             Cr0::read_from(&gr0_base).reg_value() as u64,
@@ -336,7 +346,7 @@ impl SmmuV2 {
                                 &gr0_base,
                                 0,
                             );
-                            if s2cr_trans.cbndx() >= self.num_cbs() {
+                            if s2cr_trans.cbndx() >= num_cbs {
                                 dprintf!(
                                     ALWAYS,
                                     "Invalid Context Bank ID {}\n",
@@ -392,7 +402,7 @@ impl SmmuV2 {
             );
             return;
         }
-        for i in 0..self.num_cbs() {
+        for i in 0..num_cbs {
             if !in_use_cbs.test_bit(i) {
                 continue;
             }
@@ -613,12 +623,19 @@ impl SmmuV2 {
         }
     }
 
-    fn cmd_show_all_locked(&self, guard: &SmmuV2LockGuard<'_>, show_pmts: bool, verbose: bool) {
+    fn cmd_show_all_locked(
+        &self,
+        guard: &SmmuV2LockGuard<'_>,
+        known_ids: Option<[u32; 4]>,
+        show_pmts: bool,
+        verbose: bool,
+    ) {
         let st = self.init_state();
+        let idr7 = known_ids.map(|ids| Idr7::from_value(ids[3])).unwrap_or(st.idr7);
 
         dprintf!(ALWAYS, "Dumping configuration for {}\n", self.name());
         // (`SMMU_IDR7`: the revision of the implementation, not the version of the architecture.)
-        dprintf!(ALWAYS, "Revision   : {}.{}\n", st.idr7.major(), st.idr7.minor());
+        dprintf!(ALWAYS, "Revision   : {}.{}\n", idr7.major(), idr7.minor());
         dprintf!(ALWAYS, "User-Bound : {}\n", if *guard.user_mode_bound() { "Yes" } else { "No" });
         dprintf!(ALWAYS, "OpMode     : {}\n", arm_smmu_mode_to_string(st.op_mode));
         dprintf!(ALWAYS, "BTI Count  : {}\n", guard.bti_list().len());
@@ -690,6 +707,10 @@ impl SmmuV2 {
     }
 
     fn cmd_show(&self, args: &[ConsoleArg<'_>], cmd_ndx: usize) -> i32 {
+        let known_ids = {
+            ksync::lock!(let power_guard = self.lock_power_lock());
+            *power_guard.known_ids()
+        };
         ksync::lock!(let guard = self.lock_lock());
 
         let arg_ndx = cmd_ndx + 1;
@@ -705,7 +726,7 @@ impl SmmuV2 {
         if let Some(tgt) = tgt {
             tgt.cmd_show(0, show_pmts, verbose);
         } else {
-            self.cmd_show_all_locked(&guard, show_pmts, verbose);
+            self.cmd_show_all_locked(&guard, known_ids, show_pmts, verbose);
         }
 
         0

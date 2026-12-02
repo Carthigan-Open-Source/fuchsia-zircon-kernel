@@ -1401,6 +1401,59 @@ Two things a translating handoff bank depends on, neither of them new: the bootl
 tables must still be intact, and whatever the bootloader configured outside the shadowed
 registers is not restored.
 
+#### An instance which is off at boot
+
+Nothing of an SMMUv2 can be addressed before its ID registers say how large its register pages
+are, and a BTI needs a stream match register and a context bank out of numbers only they know.
+So for an instance which has no power when the kernel is entered, the boot data has to say what
+it is: the `params` struct (`DcfgArmSmmuV2Params`) of the ZBI item has an "off at boot" flag
+(`ArmSmmuV2Flags::OFF_AT_BOOT`), and gives `IDR0.S1TS` (`S1_TS`), `IDR0.NUMSIDB` (`numsidb`),
+`IDR1.PAGESIZE` (`PAGESIZE`), `IDR1.NUMPAGENDXB` (`numpagendxb`), and `IDR2.OAS` (`oas`); and
+the item's two "override" counts, which are then required, give the numbers of stream match
+register groups and context banks. (`params.flags` also carries general boot-to-driver flags
+such as `MMU_500`. Defined in `//sdk/fidl/zbi/driver-config.fidl`; `DO_NOT_USE`, unknown flag
+bits, `reserved` bytes, and off-at-boot fields when `OFF_AT_BOOT` is clear must be zero, and the
+instance is refused if any is set or out of range.) Without the counts, or with either above
+128, the instance is refused.
+
+An instance in `disabled` mode is the exception to all of this but "do not touch it until it has
+power" (and the refusal of a `params` with an undefined bit set). The driver builds nothing
+from what the boot data says of it, so the counts are not needed, and nothing is checked when it
+is powered: `reinit_after_power_on` reads its ID
+registers, keeps them for the console, and returns.
+
+`init` then runs as for any instance, from ID register values made up of what was promised,
+with the shadow told that the hardware is not in use. Nothing touches a register; what `init`
+"writes" is collected in the shadow. BTIs can be created and used at once.
+
+The first `reinit_after_power_on` reads the real ID registers and compares:
+
+- The register page size and count must be exactly as promised: every register address the
+  driver computed depends on them.
+- It must be an SMMUv2 with stream matching and an interrupt per context bank, as `init`
+  requires of any instance.
+- Of stream match register groups, context banks, stream ID bits and stage 1 support it may
+  have more than was promised. What was promised stays the driver's limit.
+- Anything else is a **kernel panic**: BTIs have been built from the promise, the boot data is
+  wrong, and it has to be fixed. It describes fixed silicon, so this can only fire the first time
+  the instance is powered while a board is being brought up.
+
+Then it proceeds as any re-initialization, writing the shadow to the hardware.
+
+**What such an instance does not get** is the fields a powered instance inherits. There was no
+bootloader configuration to read at boot, so in the registers the driver writes, the fields it
+does not choose are written as zero; registers it never writes (`MAIRn`, `ACTLR`, `SMMU_sACR`)
+are left as the hardware or its firmware has them when it is powered. One of those fields
+matters: `TCR2.PASize`, the stage 1 output address size, is not programmed by this driver, and
+zero selects 32 bits. On hardware which honors it, a BTI of such an instance could not map
+memory above 4 GiB until the driver programs that field itself.
+
+Handoff stream IDs given for such an instance (or for one which entered the kernel disabled with
+`SMMU_sCR0.CLIENTPD == 1`) are ignored with a warning: no device can have been left running
+through an SMMU which had no power or whose client port was disabled.
+
+None of this has run on hardware or under an emulator either.
+
 ### The kernel debug console
 
 A small debug console is implemented by the driver in kernels which are built

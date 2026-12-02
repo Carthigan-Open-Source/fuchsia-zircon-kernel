@@ -2201,6 +2201,243 @@ pub fn test_effective_smrg_and_cb_counts() -> bool {
     true
 }
 
+/// Tests `promised_id_registers` and `check_promised_id_registers` for off-at-boot SMMUv2 configs.
+pub fn test_promised_id_registers() -> bool {
+    use super::reg_shadow::MAX_SHADOWED;
+    use super::smmu::{check_promised_id_registers, promised_id_registers};
+    use zbi::{ArmSmmuV2Flags, DcfgArmSmmuV2Driver, DcfgArmSmmuV2Params};
+
+    let empty_params = DcfgArmSmmuV2Params {
+        flags: ArmSmmuV2Flags::empty(),
+        numpagendxb: 0,
+        numsidb: 0,
+        oas: 0,
+        reserved: 0,
+    };
+    let base_params = DcfgArmSmmuV2Params {
+        flags: ArmSmmuV2Flags::OFF_AT_BOOT | ArmSmmuV2Flags::S1_TS | ArmSmmuV2Flags::PAGESIZE,
+        numpagendxb: 3,
+        numsidb: 10,
+        oas: 4,
+        reserved: 0,
+    };
+
+    // Keep `DcfgArmSmmuV2Driver` (~1.5 KiB) off the 8 KiB kernel stack.
+    let Ok(zeroed) = kalloc::Box::<DcfgArmSmmuV2Driver>::try_new_zeroed() else {
+        return false;
+    };
+    // SAFETY: `DcfgArmSmmuV2Driver` is a `#[repr(C)]` ZBI POD struct for which all-zeroes is valid.
+    let mut cfg = unsafe { zeroed.assume_init() };
+    cfg.mmio_phys = 0x1000_0000;
+
+    let mut eval_promised =
+        |params: DcfgArmSmmuV2Params, smrs: u32, cbs: u32, need_counts: bool| {
+            cfg.num_smr_override = smrs;
+            cfg.num_context_banks_override = cbs;
+            cfg.params = params;
+            cfg.reserved = [0; 20];
+            promised_id_registers(&cfg, need_counts)
+        };
+
+    // 1. Powered at boot (empty params or MMU_500 only) -> Ok(None).
+    check_eq!(eval_promised(empty_params, 8, 8, true), Ok(None));
+    check_eq!(
+        eval_promised(
+            DcfgArmSmmuV2Params { flags: ArmSmmuV2Flags::MMU_500, ..empty_params },
+            0,
+            0,
+            true
+        ),
+        Ok(None)
+    );
+
+    // 2. Unknown flag bit, DO_NOT_USE, non-zero params.reserved, and non-zero driver.reserved ->
+    //    Err(INVALID_ARGS) even when OFF_AT_BOOT == 0 or need_counts == false.
+    let undef_flag = ArmSmmuV2Flags::from_bits_retain(1 << 15);
+    for bad_flag in [undef_flag, ArmSmmuV2Flags::DO_NOT_USE] {
+        let on_bad = DcfgArmSmmuV2Params { flags: bad_flag, ..empty_params };
+        let off_bad = DcfgArmSmmuV2Params { flags: base_params.flags | bad_flag, ..base_params };
+        check_eq!(eval_promised(on_bad, 8, 8, true), Err(Status::INVALID_ARGS));
+        check_eq!(eval_promised(on_bad, 0, 0, false), Err(Status::INVALID_ARGS));
+        check_eq!(eval_promised(off_bad, 8, 8, true), Err(Status::INVALID_ARGS));
+        check_eq!(eval_promised(off_bad, 8, 8, false), Err(Status::INVALID_ARGS));
+    }
+    check_eq!(
+        eval_promised(DcfgArmSmmuV2Params { reserved: 1, ..empty_params }, 8, 8, true),
+        Err(Status::INVALID_ARGS)
+    );
+    check_eq!(
+        eval_promised(DcfgArmSmmuV2Params { reserved: 1, ..base_params }, 8, 8, false),
+        Err(Status::INVALID_ARGS)
+    );
+
+    // 2b. Off-at-boot-only flags/fields set when OFF_AT_BOOT is clear -> Err(INVALID_ARGS).
+    for inactive in [
+        DcfgArmSmmuV2Params { flags: ArmSmmuV2Flags::S1_TS, ..empty_params },
+        DcfgArmSmmuV2Params { flags: ArmSmmuV2Flags::PAGESIZE, ..empty_params },
+        DcfgArmSmmuV2Params { numpagendxb: 1, ..empty_params },
+        DcfgArmSmmuV2Params { numsidb: 1, ..empty_params },
+        DcfgArmSmmuV2Params { oas: 1, ..empty_params },
+    ] {
+        check_eq!(eval_promised(inactive, 8, 8, true), Err(Status::INVALID_ARGS));
+    }
+
+    // 2c. Out-of-range off-at-boot integer fields -> Err(INVALID_ARGS).
+    for oob in [
+        DcfgArmSmmuV2Params { numpagendxb: 8, ..base_params },
+        DcfgArmSmmuV2Params { numsidb: 16, ..base_params },
+        DcfgArmSmmuV2Params { oas: 8, ..base_params },
+    ] {
+        check_eq!(eval_promised(oob, 8, 8, true), Err(Status::INVALID_ARGS));
+        check_eq!(eval_promised(oob, 8, 8, false), Err(Status::INVALID_ARGS));
+    }
+
+    // 3. need_counts == true: rejects 0, > MAX_SHADOWED, and num_context_banks_override > reg_page_cnt.
+    //    NUMPAGENDXB == 3 -> reg_page_cnt = 1 << 4 = 16.
+    check_eq!(eval_promised(base_params, 0, 8, true), Err(Status::INVALID_ARGS));
+    check_eq!(eval_promised(base_params, 8, 0, true), Err(Status::INVALID_ARGS));
+    check_eq!(
+        eval_promised(base_params, (MAX_SHADOWED as u32) + 1, 8, true),
+        Err(Status::INVALID_ARGS)
+    );
+    check_eq!(
+        eval_promised(base_params, 8, (MAX_SHADOWED as u32) + 1, true),
+        Err(Status::INVALID_ARGS)
+    );
+    check_eq!(eval_promised(base_params, 8, 17, true), Err(Status::INVALID_ARGS));
+
+    // Valid counts synthesize the expected IDR0/IDR1/IDR2 fields and IDR7 == 0.
+    let Ok(Some(ids)) = eval_promised(base_params, 24, 12, true) else {
+        return false;
+    };
+    let p0 = gr0::Idr0::from_value(ids[0]);
+    let p1 = gr0::Idr1::from_value(ids[1]);
+    let p2 = gr0::Idr2::from_value(ids[2]);
+    check_eq!(p0.s1ts(), 1);
+    check_eq!(p0.sms(), 1);
+    check_eq!(p0.numirpt(), 1);
+    check_eq!(p0.numsidb(), 10);
+    check_eq!(p0.numsmrg(), 24);
+    check_eq!(p1.pagesize(), 1);
+    check_eq!(p1.numpagendxb(), 3);
+    check_eq!(p1.numcb(), 12);
+    check_eq!(p2.oas(), 4);
+    check_eq!(p2.ptfsv8_4kb(), 1);
+    check_eq!(ids[3], 0);
+
+    // 4. need_counts == false: accepts 0 and out-of-range (> 255) overrides without panicking and
+    //    zeroes numsmrg and numcb in the synthesized IDR0/IDR1.
+    for (smrs, cbs) in [(0u32, 0u32), (300u32, 512u32)] {
+        let Ok(Some(no_count_ids)) = eval_promised(base_params, smrs, cbs, false) else {
+            return false;
+        };
+        check_eq!(gr0::Idr0::from_value(no_count_ids[0]).numsmrg(), 0);
+        check_eq!(gr0::Idr1::from_value(no_count_ids[1]).numcb(), 0);
+    }
+
+    // 5. check_promised_id_registers: exact match, arbitrary IDR7, and monotonic-higher pass;
+    //    missing required features, mismatched layout, or smaller counts/capabilities fail.
+    let promised = [ids[0], ids[1], ids[2]];
+    let exact_now = [ids[0], ids[1], ids[2], 0x21];
+    check_eq!(check_promised_id_registers(promised, exact_now), Ok(()));
+
+    let mut more_n0 = gr0::Idr0::from_value(ids[0]);
+    more_n0.set_numsmrg(32).set_numsidb(12);
+    let mut more_n1 = gr0::Idr1::from_value(ids[1]);
+    more_n1.set_numcb(16);
+    let mut more_n2 = gr0::Idr2::from_value(ids[2]);
+    more_n2.set_oas(5);
+    check_eq!(
+        check_promised_id_registers(
+            promised,
+            [more_n0.reg_value(), more_n1.reg_value(), more_n2.reg_value(), 0xff]
+        ),
+        Ok(())
+    );
+    // Also check s1ts promised=0, now=1 passes.
+    let Ok(Some(no_s1ts_ids)) = eval_promised(
+        DcfgArmSmmuV2Params {
+            flags: base_params.flags.difference(ArmSmmuV2Flags::S1_TS),
+            ..base_params
+        },
+        24,
+        12,
+        true,
+    ) else {
+        return false;
+    };
+    check_eq!(
+        check_promised_id_registers(
+            [no_s1ts_ids[0], no_s1ts_ids[1], no_s1ts_ids[2]],
+            [ids[0], ids[1], ids[2], 0]
+        ),
+        Ok(())
+    );
+
+    // Non-zero driver.reserved tail -> Err(INVALID_ARGS).
+    drop(eval_promised);
+    cfg.num_smr_override = 8;
+    cfg.num_context_banks_override = 8;
+    cfg.params = empty_params;
+    cfg.reserved = [0; 20];
+    cfg.reserved[19] = 1;
+    check_eq!(promised_id_registers(&cfg, true), Err(Status::INVALID_ARGS));
+
+    // Negative cases:
+    let mut bad = gr0::Idr0::from_value(ids[0]);
+    bad.set_sms(0);
+    check!(check_promised_id_registers(promised, [bad.reg_value(), ids[1], ids[2], 0]).is_err());
+
+    let mut bad = gr0::Idr0::from_value(ids[0]);
+    bad.set_numirpt(0);
+    check!(check_promised_id_registers(promised, [bad.reg_value(), ids[1], ids[2], 0]).is_err());
+
+    let mut bad = gr0::Idr1::from_value(ids[1]);
+    bad.set_pagesize(0);
+    check!(check_promised_id_registers(promised, [ids[0], bad.reg_value(), ids[2], 0]).is_err());
+
+    let mut bad = gr0::Idr1::from_value(ids[1]);
+    bad.set_numpagendxb(2);
+    check!(check_promised_id_registers(promised, [ids[0], bad.reg_value(), ids[2], 0]).is_err());
+
+    let mut bad = gr0::Idr0::from_value(ids[0]);
+    bad.set_numsmrg(23);
+    check!(check_promised_id_registers(promised, [bad.reg_value(), ids[1], ids[2], 0]).is_err());
+
+    let mut bad = gr0::Idr1::from_value(ids[1]);
+    bad.set_numcb(11);
+    check!(check_promised_id_registers(promised, [ids[0], bad.reg_value(), ids[2], 0]).is_err());
+
+    let mut bad = gr0::Idr0::from_value(ids[0]);
+    bad.set_numsidb(9);
+    check!(check_promised_id_registers(promised, [bad.reg_value(), ids[1], ids[2], 0]).is_err());
+
+    let mut bad = gr0::Idr0::from_value(ids[0]);
+    bad.set_s1ts(0);
+    check!(check_promised_id_registers(promised, [bad.reg_value(), ids[1], ids[2], 0]).is_err());
+
+    let mut bad = gr0::Idr2::from_value(ids[2]);
+    bad.set_oas(3);
+    check!(check_promised_id_registers(promised, [ids[0], ids[1], bad.reg_value(), 0]).is_err());
+
+    // Missing PTFSv8_4kB must be rejected, and ahead of page-size/page-count/count mismatches.
+    let mut bad_p0 = gr0::Idr0::from_value(ids[0]);
+    bad_p0.set_numsmrg(1);
+    let mut bad_p1 = gr0::Idr1::from_value(ids[1]);
+    bad_p1.set_pagesize(0).set_numpagendxb(0).set_numcb(1);
+    let mut bad_p2 = gr0::Idr2::from_value(ids[2]);
+    bad_p2.set_ptfsv8_4kb(0);
+    check_eq!(
+        check_promised_id_registers(
+            promised,
+            [bad_p0.reg_value(), bad_p1.reg_value(), bad_p2.reg_value(), 0]
+        ),
+        Err("it does not support the AArch64 translation format with 4KB pages")
+    );
+
+    true
+}
+
 /// In-kernel `k ut arm_smmu_v2` suite of the SMMUv2 component unit tests.
 #[cfg(ktest)]
 #[unittest::suite(name = "arm_smmu_v2")]
@@ -2263,5 +2500,11 @@ mod ktest_suite {
     #[test]
     fn effective_smrg_and_cb_counts() {
         unittest::assert_true!(super::test_effective_smrg_and_cb_counts());
+    }
+
+    /// Tests `promised_id_registers` and `check_promised_id_registers`.
+    #[test]
+    fn promised_id_registers() {
+        unittest::assert_true!(super::test_promised_id_registers());
     }
 }
