@@ -22,6 +22,7 @@ cc_library(
         "zircon/fidl.h",
         "zircon/hw/debug/arm64.h",
         "zircon/hw/debug/x86.h",
+        "zircon/hw/gpt.h",
         "zircon/limits.h",
         "zircon/listnode.h",
         "zircon/processargs.h",
