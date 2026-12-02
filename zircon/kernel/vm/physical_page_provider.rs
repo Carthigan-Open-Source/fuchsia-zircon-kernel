@@ -28,7 +28,7 @@ use crate::vm::{physmap, pmm};
 
 use crate::ksync_kernel::TrackedMutex;
 use fbl::{DoublyLinkedList, DoublyLinkedListContainable};
-use ksync::{KMutex, guarded, kcell_init};
+use ksync::{KMutex, LockToken, guarded, kcell_init};
 use page_bindings::{vm_page_state, vm_page_t};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
 use vm_constants_rs as constants;
@@ -75,6 +75,18 @@ pub struct PhysicalPageProvider {
     /// that could be manipulating or inspecting the loaned state, we force a serialization.
     #[mutex]
     loaned_state_lock: KMutex<TrackedMutex>,
+
+    /// Serializes request processing in `wait_on_event` (and `unloan_range_locked`).
+    ///
+    /// Because a `PageRequest` may be cancelled while already dequeued and in flight, a second
+    /// overlapping request can be queued and dequeued while an earlier `unloan_range_locked` has
+    /// dropped `loaned_state_lock` across `call_unlocked`, or while unloaned pages are still in
+    /// transit to `supply_pages_locked` / re-loaning on failure. Holding this lock across the
+    /// request-processing loop ensures at most one thread is unloaning or supplying pages for this
+    /// provider at a time, while `loaned_state_lock` continues to serialize loaned-state
+    /// transitions with `free_pages`.
+    #[mutex]
+    request_processing_lock: KMutex<TrackedMutex>,
 
     /// Only written once, under `mtx`, just after construction.  Reads after that don't need to be
     /// under `mtx`.
@@ -139,6 +151,7 @@ impl PhysicalPageProvider {
         pin_init!(Self {
             mtx <- KMutex::init(),
             loaned_state_lock <- KMutex::init(),
+            request_processing_lock <- KMutex::init(),
             phys_base: AtomicU64::new(Self::INVALID_PHYS_BASE),
             size,
             cow_pages: AtomicPtr::new(core::ptr::null_mut()),
@@ -292,7 +305,7 @@ impl PhysicalPageProvider {
         // This marks the pages loaned, and makes them FREE_LOANED for potential use by other
         // clients that are ok with getting loaned pages when allocating. Must hold the
         // `loaned_state_lock` as we are manipulating the loaned state of pages that could get
-        // inspected by `unloan_range` due to interactions with cancelled page requests.
+        // inspected by `unloan_range_locked` due to interactions with cancelled page requests.
         ksync::lock!(let _guard = self.lock_loaned_state_lock());
         let cow_pages = self.cow_pages.load(Ordering::Acquire);
         let delay_reuse = if cow_pages.is_null() {
@@ -403,7 +416,39 @@ impl PhysicalPageProvider {
     /// Helper that unloans any loaned pages in the specified range and puts them, in offset
     /// order, in `pages`. Any pages that are not loaned will not be returned, and the caller must
     /// tolerate gaps in the list.
-    fn unloan_range(
+    ///
+    /// Requires `request_processing_lock` to be held so that no concurrent unloan can race across
+    /// the `loaned_state_lock` `call_unlocked` window between `cancel_loan` and `end_loan`.
+    fn unloan_range_locked(
+        &self,
+        _request_token: &LockToken<'_, PhysicalPageProviderRequestProcessingLockClass>,
+        range_offset: u64,
+        length: u64,
+        pages: Pin<&mut VmPageDoublyLinkedList>,
+    ) {
+        self.unloan_range_impl(range_offset, length, pages);
+    }
+
+    /// Exclusive-access entry point for `PinnedDrop::drop`.
+    ///
+    /// Because `Pin<&mut Self>` guarantees exclusive ownership, no concurrent `wait_on_event` can
+    /// exist and `request_processing_lock` must not be acquired here:
+    /// `PageSource::populate_request` can drop a stale `RefPtr<PageSource>` while holding another
+    /// VMO's locks, which would invert lock ordering with `request_processing_lock`.
+    fn unloan_range_mut(
+        self: Pin<&mut Self>,
+        range_offset: u64,
+        length: u64,
+        pages: Pin<&mut VmPageDoublyLinkedList>,
+    ) {
+        self.as_ref().get_ref().unloan_range_impl(range_offset, length, pages);
+    }
+
+    /// Shared implementation of `unloan_range_locked` and `unloan_range_mut`.
+    ///
+    /// Callers must guarantee exclusive request-processing access via either
+    /// `request_processing_lock` or `Pin<&mut Self>`.
+    fn unloan_range_impl(
         &self,
         range_offset: u64,
         length: u64,
@@ -564,38 +609,18 @@ impl PhysicalPageProvider {
         } // for pages of request
     }
 
-    /// Processes all queued page requests and then waits on `event`.
+    /// Processes all queued page requests while holding `request_processing_lock`.
     ///
-    /// Before actually waiting on the event, uses the calling thread (which isn't holding any
-    /// locks) to process all the requests in `pending_requests`.
-    // TODO(https://fxbug.dev/42084841): Reason about the use of `suspendable`, ignored for now.
-    fn wait_on_event(&self, event: &Event, _suspendable: bool) -> Result<(), Status> {
-        // Before processing any events we synchronize with `on_detach` and retrieve a reference to
-        // the `cow_pages`. This ensures we can safely dereference the `cow_pages` later on,
-        // knowing we are not racing with its destructor.
-        let cow_ref = {
-            ksync::lock!(let guard = self.lock_mtx());
-            if *guard.fields().detached {
-                return Ok(());
-            }
-            let cow_pages = self.cow_pages.load(Ordering::Acquire);
-            assert!(!cow_pages.is_null());
-            // SAFETY: `cow_pages` points to a live `VmCowPages` while we hold `mtx`.
-            let cow = unsafe { VmCowPages::upgrade_from_raw(cow_pages) };
-            // As we hold the lock, and had not yet detached, the `cow_pages` must not have run its
-            // dead transition, and so it must still be possible to get a ref to it.
-            cow.expect("cow_pages is live but could not be upgraded")
-        };
-        // SAFETY: `page_source` points to the `PageSource` that owns this provider, and so
-        // outlives it.
-        let page_source = unsafe { &*self.page_source.load(Ordering::Acquire) };
-        let phys_base = self.phys_base.load(Ordering::Acquire);
-
-        // When `wait_on_event` is called, we know that the event being waited on is associated
-        // with a request that's already been queued, so we can use this thread to process _all_
-        // the queued requests first, and then wait on the event which then won't have any reason
-        // to block this thread, since every page of every request that existed on entry to this
-        // method has been succeeded or failed by the time we wait on the passed-in event.
+    /// Holding `request_processing_lock` across the entire loop ensures at most one thread is
+    /// unloaning, supplying, or re-loaning pages for this provider at a time even if a request is
+    /// cancelled while already dequeued.
+    fn process_pending_requests(
+        &self,
+        cow_ref: &VmCowPages,
+        page_source: &PageSource,
+        phys_base: u64,
+    ) {
+        ksync::lock!(let request_guard = self.lock_request_processing_lock());
         while let Some((request_offset, request_length)) = self.dequeue_request() {
             debug_assert!(
                 request_offset.checked_add(request_length).is_some_and(|end| end > request_offset)
@@ -603,7 +628,12 @@ impl PhysicalPageProvider {
             stack_pin_init!(let unloaned_pages = VmPageDoublyLinkedList::new());
             // These are ordered by `cow_pages` offsets (destination offsets), but may have gaps
             // due to not all the pages being loaned.
-            self.unloan_range(request_offset, request_length, unloaned_pages.as_mut());
+            self.unloan_range_locked(
+                request_guard.token(),
+                request_offset,
+                request_length,
+                unloaned_pages.as_mut(),
+            );
 
             stack_pin_init!(let contiguous_pages = VmPageDoublyLinkedList::new());
             // Process all the loaned pages by finding any contiguous runs and processing those as
@@ -727,7 +757,7 @@ impl PhysicalPageProvider {
                 // `deferred` is declared before the lock guard so that it is destructed after the
                 // guard releases the lock, which is what lets it perform its deferred actions
                 // unlocked.
-                stack_pin_init!(let deferred = DeferredOps::new(&cow_ref));
+                stack_pin_init!(let deferred = DeferredOps::new(cow_ref));
                 {
                     ksync::lock!(let mut cow_lock = cow_ref.lock());
                     // Now take our lock and check to see if we have been detached.
@@ -750,10 +780,10 @@ impl PhysicalPageProvider {
                         // blockable with no spinlocks or active `ChainLockTransaction`), and this
                         // provider is not a user pager (see `properties`), so `cow_ref` is not
                         // user-pager backed. `splice_list` is finalized at position 0 with
-                        // length `supply_length` and contains the pages that `unloan_range` just
-                        // unloaned for this request and no references: `ALLOC`-state pages of the
-                        // range of `cow_ref`, so belonging to it, that are no longer loaned, each
-                        // owned by its one slot of the splice list.
+                        // length `supply_length` and contains the pages that `unloan_range_locked`
+                        // just unloaned for this request and no references: `ALLOC`-state pages of
+                        // the range of `cow_ref`, so belonging to it, that are no longer loaned,
+                        // each owned by its one slot of the splice list.
                         // `cow_ref` was `LifeCycle::Alive` when `deferred` was constructed above.
                         // It was past `LifeCycle::Init`: the `cow_pages` pointer it was upgraded
                         // from is only set by `init_ptrs`, which `VmObjectPaged::CreateContiguous`
@@ -794,15 +824,53 @@ impl PhysicalPageProvider {
             }
             debug_assert!(contiguous_pages.is_empty() && unloaned_pages.is_empty());
         } // while have requests to process
+    }
+
+    /// Processes all queued page requests and then waits on `event`.
+    ///
+    /// Before actually waiting on the event, uses the calling thread (which isn't holding any
+    /// locks) to process all the requests in `pending_requests`.
+    // TODO(https://fxbug.dev/42084841): Reason about the use of `suspendable`, ignored for now.
+    fn wait_on_event(&self, event: &Event, _suspendable: bool) -> Result<(), Status> {
+        // Before processing any events we synchronize with `on_detach` and retrieve a reference to
+        // the `cow_pages`. This ensures we can safely dereference the `cow_pages` later on,
+        // knowing we are not racing with its destructor.
+        let cow_ref = {
+            ksync::lock!(let guard = self.lock_mtx());
+            if *guard.fields().detached {
+                return Ok(());
+            }
+            let cow_pages = self.cow_pages.load(Ordering::Acquire);
+            assert!(!cow_pages.is_null());
+            // SAFETY: `cow_pages` points to a live `VmCowPages` while we hold `mtx`.
+            let cow = unsafe { VmCowPages::upgrade_from_raw(cow_pages) };
+            // As we hold the lock, and had not yet detached, the `cow_pages` must not have run its
+            // dead transition, and so it must still be possible to get a ref to it.
+            cow.expect("cow_pages is live but could not be upgraded")
+        };
+        // SAFETY: `page_source` points to the `PageSource` that owns this provider, and so
+        // outlives it.
+        let page_source = unsafe { &*self.page_source.load(Ordering::Acquire) };
+        let phys_base = self.phys_base.load(Ordering::Acquire);
+
+        // When `wait_on_event` is called, we know that the event being waited on is associated
+        // with a request that's already been queued, so we can use this thread to process _all_
+        // the queued requests first, and then wait on the event which then won't have any reason
+        // to block this thread, since every page of every request that existed on entry to this
+        // method has been succeeded or failed by the time we wait on the passed-in event.
+        //
+        // `request_processing_lock` is held inside `process_pending_requests` and released before
+        // blocking on `event`.
+        self.process_pending_requests(&cow_ref, page_source, phys_base);
 
         PHYSICAL_RECLAIM_TOTAL_REQUESTS.add(1);
         // The event now should be in one of three states:
         //  1. We processed the related request above in the loop, and the event got signaled as a
         //     consequence of the pages we supplied.
-        //  2. A different thread dequeued the request and either processed it, or is still
-        //     processing it.
-        //  3. The request is in the process of being cancelled and the underlying request packet
-        //     got dequeued, and the event has or will be signaled.
+        //  2. A different thread dequeued and processed the request before we acquired
+        //     `request_processing_lock`.
+        //  3. The request is in the process of being cancelled (e.g. via `PageSource::detach`) and
+        //     the underlying request packet got dequeued, and the event has or will be signaled.
         // In all cases it is a *kernel* thread under our control that should signal the thread,
         // and so although we may need to wait, only a kernel bug should cause this to block
         // indefinitely.
@@ -885,7 +953,7 @@ impl PinnedDrop for PhysicalPageProvider {
 
         stack_pin_init!(let free_list = VmPageDoublyLinkedList::new());
         // Move the cached pages into a locally pinned list to avoid borrow checker conflicts when
-        // passing the free_list into unloan_range.
+        // passing the free_list into `unloan_range_mut`.
         free_list.as_mut().splice(this.as_mut().project().free_list.get_pinned_mut());
 
         // To return our pages first retrieve any pages that are loaned, before returning
@@ -893,7 +961,8 @@ impl PinnedDrop for PhysicalPageProvider {
         // only to put it back in the PMM we could unloan the page 'in place' where it is, however
         // contiguous VMOs that are loaning pages are not expected to be destructed often (or at
         // all) and so this is not presently a needed optimization.
-        this.unloan_range(0, this.size, free_list.as_mut());
+        let size = this.size;
+        this.as_mut().unloan_range_mut(0, size, free_list.as_mut());
         assert_eq!(free_list.iter().count() as u64, this.size / (::page::SIZE as u64));
 
         // The `VmCowPages` may already have been destroyed, as a `PageRequest` can hold a reference

@@ -1619,7 +1619,12 @@ impl PmmNode {
     ///
     /// # Safety
     ///
-    /// Caller guarantees that page is valid
+    /// * `page` must be a valid [`VmPagePtr`].
+    /// * `page` must currently be loaned (`is_loaned()`), not in the regular `FREE` state
+    ///   (`!is_free()`), and not already loan-cancelled (`!is_loan_cancelled()`).
+    /// * At most one unloan for `page` may be in flight at a time (serialized by
+    ///   `PhysicalPageProvider`), and if `page` is `FREE_LOANED`, it must currently be linked in
+    ///   `free_loaned_list`.
     pub unsafe fn cancel_loan(&self, page: VmPagePtr) {
         let _preempt_disable = AutoPreemptDisabler::new();
         // Require both locks in order to iterate the arenas and manipulate the loaned list.
@@ -1633,7 +1638,8 @@ impl PmmNode {
             let page_ref = &*page_raw;
             debug_assert!(page_ref.is_loaned());
             debug_assert!(!page_ref.is_free());
-            // We can assert this because of PageSource's overlapping request handling.
+            // PhysicalPageProvider serializes request processing so at most one unloan is in
+            // flight for any given page.
             let was_cancelled = page_ref.is_loan_cancelled();
             debug_assert!(!was_cancelled);
             page_ref.set_is_loan_cancelled();
@@ -1655,7 +1661,11 @@ impl PmmNode {
     ///
     /// # Safety
     ///
-    /// Caller guarantees that page is valid
+    /// * `page` must be a valid [`VmPagePtr`].
+    /// * `page` must currently be loaned (`is_loaned()`), loan-cancelled (`is_loan_cancelled()`),
+    ///   in the `FREE_LOANED` state (`is_free_loaned()`), and not linked in any list.
+    /// * At most one unloan for `page` may be in flight at a time (serialized by
+    ///   `PhysicalPageProvider`).
     pub unsafe fn end_loan(&self, page: VmPagePtr) {
         let free_list_had_fill_pattern;
         let page_ptr = page.as_non_null();
@@ -1673,9 +1683,8 @@ impl PmmNode {
             // SAFETY: page is a valid VmPagePtr.
             unsafe {
                 let page_ref = page_ptr.as_ref();
-                // PageSource serializing such that there's only one request to
-                // PageProvider in flight at a time for any given page is the main
-                // reason we can assert these instead of needing to check these.
+                // PhysicalPageProvider serializes request processing so at most one unloan is in
+                // flight for any given page.
                 debug_assert!(page_ref.is_loaned());
                 debug_assert!(page_ref.is_loan_cancelled());
                 debug_assert!(page_ref.is_free_loaned());

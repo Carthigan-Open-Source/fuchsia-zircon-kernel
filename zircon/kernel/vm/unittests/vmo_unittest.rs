@@ -9,6 +9,8 @@
 #[unittest::suite]
 mod vmo_rs {
     use crate::arch_rs::cache::arch_clean_invalidate_cache_range;
+    use crate::kernel::deadline::Deadline;
+    use crate::kernel::event::Event;
     use crate::kernel::thread::{self, ThreadPtr};
     use crate::kernel::types::PAddr;
     use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
@@ -56,6 +58,7 @@ mod vmo_rs {
     use core::ffi::c_void;
     use core::mem::{DropGuard, MaybeUninit};
     use core::num::NonZeroI64;
+    use core::sync::atomic::{AtomicBool, Ordering};
     use core::{ptr, slice};
     use debug::dprintf;
     use fbl::{RefPtr, Vector};
@@ -3203,6 +3206,243 @@ mod vmo_rs {
         // Cancelling (and then dropping) page_request releases the last PageSource reference and
         // runs ~PhysicalPageProvider after ~VmCowPages.
         page_request.as_ref().cancel_requests();
+    }
+
+    /// Tests cancelling an in-flight contiguous VMO request cannot race in `unloan_range_locked`.
+    #[test]
+    fn vmo_contiguous_cancelled_unloan_race_test() {
+        // Regression test for https://fxbug.dev/591745338.
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let _loaning_guard = ScopedLoaningEnabled::new(true);
+
+        let contiguous_vmo =
+            unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, 3 * PAGE_SIZE, 0));
+        let base_pa = unwrap_ok!(contiguous_vmo.lookup_contiguous(0, 3 * PAGE_SIZE));
+        let pg0 = unwrap_some!(paddr_to_vm_page(base_pa));
+
+        // Decommit page 0 so it becomes FREE_LOANED, then borrow pages until a pager VMO holds
+        // `pg0`. Under KASAN `free_loaned_list` is FIFO, so drain any pre-existing free loaned
+        // pages ahead of `pg0`. Unrelated loaned pages from other contiguous VMOs may be reclaimed
+        // before `debug_get_page(0)`, so check `== Some(pg0)` before inspecting loaned state.
+        assert_ok!(contiguous_vmo.decommit_range(0, PAGE_SIZE));
+        let mut extra_borrowers: Vector<RefPtr<VmObjectPaged>> = Vector::new();
+        let borrower = loop {
+            let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo(
+                /*trap_dirty=*/ false, /*resizable=*/ false
+            ));
+            let cow = unwrap_some!(vmo.debug_get_cow_pages());
+            assert_ok!(cow.replace_page_with_loaned(page, 0));
+            if vmo.debug_get_page(0) == Some(pg0) {
+                // SAFETY: `pg0` is currently owned by `vmo` (loaned from `contiguous_vmo`), and
+                // `contiguous_vmo` has not reclaimed it yet.
+                assert_true!(unsafe { pg0.is_loaned() });
+                break vmo;
+            }
+            assert_true!(extra_borrowers.push_back(vmo).is_ok());
+        };
+        let borrower_cow = unwrap_some!(borrower.debug_get_cow_pages());
+
+        // Decommit page 1 as well so Thread 2 can queue a disjoint request on page 1 while
+        // dequeuing and processing `req1` (page 0) first from `pending_requests`. Page 2 stays
+        // committed so we can test concurrent `free_pages` while `unloan_range_locked` is paused.
+        assert_ok!(contiguous_vmo.decommit_range(PAGE_SIZE, PAGE_SIZE));
+
+        // Queue `req1` for page 0 without waiting on it yet.
+        stack_pin_init!(let req1 = MultiPageRequest::new());
+        // SAFETY: `page_request` is `Some` and points to a freshly initialized `MultiPageRequest`
+        // with no active request.
+        let status =
+            unsafe { contiguous_vmo.get_page(0, fault::flag::SW_FAULT, Some(req1.as_ref())) };
+        assert_err!(status.map(|_| ()), Status::SHOULD_WAIT);
+
+        // Hold `borrower_cow`'s lock on a helper thread so that when Thread 2 drops
+        // `loaned_state_lock` in `call_unlocked` and tries to replace/evict `pg0`, it blocks
+        // deterministically inside the `call_unlocked` window.
+        struct HolderArgs<'a> {
+            cow: &'a VmCowPages,
+            locked_event: &'a Event,
+            release_event: &'a Event,
+        }
+        extern "C" fn holder_thread_fn(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` was created via `ptr::from_ref` from a live `HolderArgs` that outlives
+            // this thread (joined via `guard_thread` before returning).
+            let args = unsafe { &*arg.cast_const().cast::<HolderArgs<'_>>() };
+            ksync::lock!(let _guard = args.cow.lock());
+            args.locked_event.signal();
+            let _ = args.release_event.wait(&Deadline::infinite());
+            0
+        }
+
+        stack_pin_init!(let borrower_locked = Event::init_unsignaled());
+        stack_pin_init!(let release_borrower = Event::init_unsignaled());
+        let guard_thread = |t: ThreadPtr| {
+            DropGuard::new(t, |t| {
+                release_borrower.signal();
+                // SAFETY: `t` has not been joined, detached, or forgotten, is not the current
+                // thread, and has no live `&Thread` references across `join`.
+                let _ = unsafe { t.join(InstantMono::INFINITE) };
+            })
+        };
+
+        let holder_args = HolderArgs {
+            cow: &borrower_cow,
+            locked_event: &borrower_locked,
+            release_event: &release_borrower,
+        };
+        // SAFETY: `holder_thread_fn` and `holder_args` are safe to run on a new thread, and
+        // `holder_guard` joins the thread before `holder_args` is destroyed.
+        let holder_thread = unwrap_ok!(unsafe {
+            thread::spawn(
+                c"unloan-race-holder".as_ptr(),
+                holder_thread_fn,
+                ptr::from_ref(&holder_args).cast_mut().cast(),
+            )
+        });
+        let holder_guard = guard_thread(holder_thread);
+        assert_ok!(borrower_locked.wait(&Deadline::infinite()));
+
+        struct CommitArgs<'a> {
+            vmo: &'a VmObjectPaged,
+            offset: u64,
+            started: AtomicBool,
+            done: AtomicBool,
+        }
+        extern "C" fn commit_thread_fn(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` was created via `ptr::from_ref` from a live `CommitArgs` that outlives
+            // this thread (joined via `guard_thread` before returning).
+            let args = unsafe { &*arg.cast_const().cast::<CommitArgs<'_>>() };
+            args.started.store(true, Ordering::Release);
+            let res = args.vmo.commit_range(args.offset, PAGE_SIZE);
+            args.done.store(true, Ordering::Release);
+            Status::result_into_raw(res)
+        }
+
+        // Thread 2 commits page 1. Its `wait_on_event` pops `req1` (page 0) first from the FIFO
+        // `pending_requests` queue, calls `cancel_loan(pg0)`, drops `loaned_state_lock` in
+        // `call_unlocked`, and blocks on `borrower_cow.lock()`.
+        let t2_args = CommitArgs {
+            vmo: &contiguous_vmo,
+            offset: PAGE_SIZE,
+            started: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+        };
+        // SAFETY: `commit_thread_fn` and `t2_args` are safe to run on a new thread, and `t2_guard`
+        // joins the thread before `t2_args` is destroyed.
+        let t2 = unwrap_ok!(unsafe {
+            thread::spawn(
+                c"unloan-race-t2".as_ptr(),
+                commit_thread_fn,
+                ptr::from_ref(&t2_args).cast_mut().cast(),
+            )
+        });
+        let t2_guard = guard_thread(t2);
+
+        // Wait until Thread 2 has called `cancel_loan(pg0)`. Polling inside `with_loaned_page`
+        // satisfies `VmPagePtr::is_loan_cancelled`'s `PmmNode` lock contract; `pg0` remains loaned
+        // while `holder_thread` holds `borrower_cow.lock()`.
+        let mut loan_cancelled = false;
+        while !loan_cancelled {
+            assert_false!(t2_args.done.load(Ordering::Acquire));
+            pmm::node().with_loaned_page(pg0, |page| {
+                // SAFETY: `page` is valid and `with_loaned_page` holds `PmmNode`'s loaned pages
+                // lock.
+                loan_cancelled = unsafe { page.is_loan_cancelled() };
+            });
+            if !loan_cancelled {
+                let _ = thread::sleep_relative(DurationMono::from_millis(1));
+            }
+        }
+
+        // Verify that `free_pages` on a different page of the same contiguous VMO does not
+        // deadlock while Thread 2 is paused inside `call_unlocked`. Acquiring `loaned_state_lock`
+        // inside `free_pages` also deterministically proves Thread 2 has entered `call_unlocked`.
+        assert_ok!(contiguous_vmo.decommit_range(2 * PAGE_SIZE, PAGE_SIZE));
+
+        // Cancel `req1` while Thread 2 is still processing it inside `call_unlocked`. This removes
+        // `req1` from `PageSource::outstanding_requests` while `clear_async_request` sees
+        // `!req1.in_container()`.
+        req1.as_ref().cancel_requests();
+
+        // Thread 3 commits page 0. Because `req1` was cancelled, `PageSource` queues a fresh
+        // request for page 0 and Thread 3 enters `wait_on_event` concurrently with Thread 2.
+        let t3_args = CommitArgs {
+            vmo: &contiguous_vmo,
+            offset: 0,
+            started: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+        };
+        // SAFETY: `commit_thread_fn` and `t3_args` are safe to run on a new thread, and `t3_guard`
+        // joins the thread before `t3_args` is destroyed.
+        let t3 = unwrap_ok!(unsafe {
+            thread::spawn(
+                c"unloan-race-t3".as_ptr(),
+                commit_thread_fn,
+                ptr::from_ref(&t3_args).cast_mut().cast(),
+            )
+        });
+        let t3_guard = guard_thread(t3);
+
+        // Wait until Thread 3 has started, queued its overlapping request, and blocked on
+        // `request_processing_lock` (or completed early if serialization failed).
+        while !t3_args.started.load(Ordering::Acquire) {
+            let _ = thread::sleep_relative(DurationMono::from_millis(1));
+        }
+        loop {
+            if t3_args.done.load(Ordering::Acquire) {
+                break;
+            }
+            // SAFETY: `t3_guard` holds `t3`, which has not been joined or destroyed, and this
+            // thread holds no thread lock or active `ChainLockTransaction`.
+            if unsafe { t3_guard.is_blocked() } {
+                break;
+            }
+            let _ = thread::sleep_relative(DurationMono::from_millis(1));
+        }
+        expect_false!(t3_args.done.load(Ordering::Acquire));
+
+        // Release `borrower_cow`'s lock so Thread 2 can finish unloaning and supplying `pg0`.
+        release_borrower.signal();
+
+        // Join worker threads and verify both commits succeeded.
+        // SAFETY: Dismissing each `DropGuard` transfers sole join ownership here; each thread has
+        // not been joined, detached, or forgotten, is not the current thread, and has no live
+        // `&Thread` references across `join`.
+        let t3_ret =
+            unwrap_ok!(unsafe { DropGuard::dismiss(t3_guard).join(InstantMono::INFINITE) });
+        let t2_ret =
+            unwrap_ok!(unsafe { DropGuard::dismiss(t2_guard).join(InstantMono::INFINITE) });
+        let holder_ret =
+            unwrap_ok!(unsafe { DropGuard::dismiss(holder_guard).join(InstantMono::INFINITE) });
+
+        expect_ok!(Status::ok(t2_ret));
+        expect_ok!(Status::ok(t3_ret));
+        expect_eq!(holder_ret, 0);
+
+        // Both page 0 and page 1 must be present at their original contiguous addresses and no
+        // longer loaned or loan-cancelled.
+        let got_pa = unwrap_ok!(contiguous_vmo.lookup_contiguous(0, 2 * PAGE_SIZE));
+        expect_eq!(got_pa.0, base_pa.0);
+        // SAFETY: `pg0` is committed back in `contiguous_vmo` and no longer loaned.
+        expect_false!(unsafe { pg0.is_loaned() });
+        // SAFETY: `pg0` is committed back in `contiguous_vmo` and no longer loaned.
+        expect_false!(unsafe { pg0.is_loan_cancelled() });
+
+        // Re-commit page 2 and exercise one more decommit/borrow/commit cycle on page 0 to ensure
+        // `free_loaned_list` and loaned-page accounting remain intact.
+        assert_ok!(contiguous_vmo.commit_range(2 * PAGE_SIZE, PAGE_SIZE));
+        assert_ok!(contiguous_vmo.decommit_range(0, PAGE_SIZE));
+        let (check_borrower, [check_page]) = unwrap_ok!(make_committed_pager_vmo(
+            /*trap_dirty=*/ false, /*resizable=*/ false
+        ));
+        let check_cow = unwrap_some!(check_borrower.debug_get_cow_pages());
+        assert_ok!(check_cow.replace_page_with_loaned(check_page, 0));
+        assert_ok!(contiguous_vmo.commit_range(0, PAGE_SIZE));
+        let final_pa = unwrap_ok!(contiguous_vmo.lookup_contiguous(0, 3 * PAGE_SIZE));
+        expect_eq!(final_pa.0, base_pa.0);
+        // SAFETY: `pg0` is committed back in `contiguous_vmo` and no longer loaned.
+        expect_false!(unsafe { pg0.is_loaned() });
+        // SAFETY: `pg0` is committed back in `contiguous_vmo` and no longer loaned.
+        expect_false!(unsafe { pg0.is_loan_cancelled() });
     }
 
     /// Tests eviction hints on a VMO.

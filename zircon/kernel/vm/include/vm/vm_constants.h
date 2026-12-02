@@ -53,9 +53,9 @@ constexpr size_t kVmMappingProtectionRangesCursorAlign = 8;
 
 // Size and alignment for PhysicalPageProvider.
 #if WITH_LOCK_DEP
-constexpr size_t kPhysicalPageProviderStateSize = 120;
+constexpr size_t kPhysicalPageProviderStateSize = 152;
 #else
-constexpr size_t kPhysicalPageProviderStateSize = 104;
+constexpr size_t kPhysicalPageProviderStateSize = 128;
 #endif
 constexpr size_t kPhysicalPageProviderStateAlign = 8;
 
