@@ -1136,18 +1136,25 @@ inherits from whatever a bootloader or firmware left:
 
 - **Global registers, decided one by one.** Today: the memory attribute overrides in
   `SMMU_sCR0` and the rest of `SMMU_sCR2`, which it changes by read-modify-write, and the
-  IMPLEMENTATION DEFINED `SMMU_sACR`, which it never writes.
-- **Of a context bank it sets up itself: `ACTLR`, and nothing else.** Every other register of
-  such a bank is written whole, from values the driver chose, without being read first
-  (`ContextBank::disable_regs`, which lists each field and why it has the value it has). That
-  includes the 48-bit address space, `TCR2.PASize` (the stage 1 output address size, from
-  `IDR2.OAS`, at most 48 bits), `TCR2.SEP = 0b111`, `TCR2.HA` and `HD` clear (the SMMU never
-  writes to the translation tables), how the tables are read, and the memory attributes. With
+  IMPLEMENTATION DEFINED `SMMU_sACR`, which it leaves untouched on non-MMU-500 instances and
+  updates by read-modify-write on Arm CoreLink MMU-500-family instances (`MMU_500` in `params`,
+  `IDR7.MAJOR >= 2`) to clear only `CACHE_LOCK` (bit 26) while preserving firmware bypass-TLB
+  policy bits (bits `[10:8]`, `0x700`: `S2CRB_TLBEN | MMUDISB_TLBEN | SMTNMB_TLBEN`).
+- **Of a context bank it sets up itself: `ACTLR` (with `CPRE` cleared on MMU-500), and nothing
+  else.** Every other register of such a bank is written whole, from values the driver chose,
+  without being read first (`ContextBank::disable_regs`, which lists each field and why it has the
+  value it has). That includes the address space size, `TCR2.PASize` (the stage 1 output address
+  size, from `IDR2.OAS`, at most 48 bits), `TCR2.SEP = 0b111`, `TCR2.HA` and `HD` clear (the SMMU
+  never writes to the translation tables), how the tables are read, and the memory attributes. With
   `TCR2.SEP = 0b111`, the sign bit is taken from where the upstream bus has it — bit 48 on a 49-bit
   bus, zero-extended on narrower buses, and unchanged on a 64-bit bus — so every
-  `[0, 2^(64 - T0SZ))` address stays in `TTBR0`. `ACTLR` is the exception because it is
-  IMPLEMENTATION DEFINED: the driver has no value of its own for it, and its reset value carries
-  settings which matter on real hardware.
+  `[0, 2^(64 - T0SZ))` address stays in `TTBR0`. `ACTLR` is the exception because it is IMPLEMENTATION DEFINED:
+  the driver has no whole-register value of its own for it, and its reset value carries settings
+  which matter on real hardware (such as `CMTLB`). On MMU-500-family instances, `SmmuV2::lockdown`
+  (or the first `reinit_after_power_on` when `off_at_boot`) clears `ACTLR.CPRE` (bit 1, prefetch
+  buffer context caching, addressing Arm MMU-500 errata `#841119`, `#826419`, `#562869`, and
+  `#1047329` under Linux's `ARM_SMMU_MMU_500_CPRE_ERRATA`) by read-modify-write while preserving
+  all other `ACTLR` bits; adopted handoff banks keep their bootloader `ACTLR` verbatim.
   A device's own transaction attributes (memory type, shareability, allocation hints) are meant
   to go downstream as the device presented them, since none of them can let it reach memory it
   should not. `CBAR` is therefore written so that its stage 2 attribute step changes nothing
@@ -1380,16 +1387,18 @@ is enabled again only once the BTI's register code reaches the hardware again.
    raised between steps 7 and 8 is a pending interrupt, and is taken now.
 
 **`ACTLR`.** A context bank's `ACTLR` is IMPLEMENTATION DEFINED, and what it takes to write it
-can be too. On an Arm MMU-500 it can be written only while `SMMU_sACR.CACHE_LOCK` (bit 26) is
-clear; that is why step 3 comes before step 4. The driver does not clear the bit itself: step 3
-puts `SMMU_sACR` back as it was first read (and for an instance which was off at boot, whose
-`SMMU_sACR` was never read, writes nothing), so `ACTLR` can be written after a power cycle only
-if it could be at boot. Whether the bit resets set, and whether Non-secure software may clear
-it, are not things the driver knows: Linux's MMU-500 code clears it explicitly and remarks that
-this "may not be enough", and that firmware may have to. **On
-such hardware, firmware must leave `ACTLR` writable (or written) before `reinit_after_power_on`
-is called.** After writing each bank the driver reads its `ACTLR` back and logs a difference. It
-does nothing about one: the register need not read as written.
+can be too. On an Arm MMU-500 (`MMU_500` in `params`) it can be written only while
+`SMMU_sACR.CACHE_LOCK` (bit 26, `r2p0+`) is clear; that is why step 3 comes before step 4. On
+`MMU_500` instances `init` (or the first `reinit_after_power_on` when `off_at_boot`) clears bit 26
+of `SMMU_sACR` (`IDR7.MAJOR >= 2`) and bit 1 (`CPRE`) of `ACTLR` on driver-managed context banks by
+read-modify-write, preserving firmware bypass-TLB bits in `SMMU_sACR` and other bits in `ACTLR`
+while leaving adopted handoff banks' `ACTLR` untouched. Whether Secure `SMMU_SACR.CACHE_LOCK`
+permits Non-secure software to clear `SMMU_sACR.CACHE_LOCK` is not something the driver controls:
+Linux's MMU-500 code clears it explicitly and remarks that this "may not be enough", and that
+firmware may have to. **On such hardware, Secure firmware must leave Non-secure `ACTLR` writable
+before `init` and `reinit_after_power_on` are called.** After writing banks on initialization or
+re-initialization, the driver reads back each written bank's `ACTLR` and logs a single summary line
+per pass if any differ, without failing initialization: the register need not read as written.
 
 A BTI working on another thread during step 7 either finished before its turn, having changed
 only the shadow, or waits on its lock and then writes live hardware.
@@ -1442,11 +1451,14 @@ Then it proceeds as any re-initialization, writing the shadow to the hardware.
 
 **What such an instance does not get** is the fields a powered instance inherits. There was no
 bootloader configuration to read at boot, so in the registers the driver writes, the fields it
-does not choose are written as zero; registers it never writes (`MAIRn`, `ACTLR`, `SMMU_sACR`)
-are left as the hardware or its firmware has them when it is powered. One of those fields
-matters: `TCR2.PASize`, the stage 1 output address size, is not programmed by this driver, and
-zero selects 32 bits. On hardware which honors it, a BTI of such an instance could not map
-memory above 4 GiB until the driver programs that field itself.
+does not choose are written as zero (for `SMMU_sCR0`'s attribute overrides that means "use the
+incoming attribute"), and registers it does not write whole (`ACTLR`, `SMMU_sACR`) start from
+what the hardware comes up with on first power-on (left untouched on non-MMU-500 instances, or
+seeded on `MMU_500` instances by clearing `sACR.CACHE_LOCK` on `r2p0+` and `ACTLR.CPRE` on
+driver-managed banks while preserving whatever reset/firmware bits were present at power-on).
+What translation itself depends on is not among them: every register of a context bank
+but `ACTLR` is written whole by the driver, for every instance (`ContextBank::disable_regs`).
+The output address size is one more thing the boot data has to give (`params.oas`).
 
 Handoff stream IDs given for such an instance (or for one which entered the kernel disabled with
 `SMMU_sCR0.CLIENTPD == 1`) are ignored with a warning: no device can have been left running

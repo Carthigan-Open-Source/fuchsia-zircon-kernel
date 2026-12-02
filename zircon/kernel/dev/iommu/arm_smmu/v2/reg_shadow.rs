@@ -9,9 +9,9 @@
 //! An SMMUv2's configuration is its registers: which streams it matches, where each goes, and
 //! how each context bank translates. Some of it the driver does not choose but inherits from
 //! whatever a bootloader or firmware left: memory attribute overrides in `SMMU_sCR0`, the
-//! IMPLEMENTATION DEFINED `SMMU_sACR` and `ACTLR`, and every register of a context bank which
-//! was adopted from a bootloader. None of it survives the SMMU losing power, and what was
-//! inherited cannot be worked out again afterwards.
+//! IMPLEMENTATION DEFINED `SMMU_sACR` and `ACTLR` (inherited verbatim except MMU-500 `CACHE_LOCK`
+//! / `CPRE` clears; see README "The register shadow"), and every register of a context bank which was adopted from a bootloader. None of it survives the SMMU
+//! losing power, and what was inherited cannot be worked out again afterwards.
 //!
 //! So [`RegShadow`] keeps the last value of each such register, and it, not the hardware, is
 //! what the driver reads:

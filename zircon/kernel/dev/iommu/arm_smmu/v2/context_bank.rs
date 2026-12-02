@@ -1005,10 +1005,9 @@ impl ContextBank {
         //
         // There are two exceptions, and they do not overlap with the rule:
         //
-        // - `ACTLR` is never written. It is IMPLEMENTATION DEFINED, we have no value of our
-        //   own for it, and on real hardware its reset value carries settings which matter (on
-        //   an Arm MMU-500, prefetching and TLB behaviour). It keeps what it was found with,
-        //   and gets that back after a power cycle (`reg_shadow`).
+        // - `ACTLR` is never written here (it is IMPLEMENTATION DEFINED and may be unfilled when
+        //   `!live`). On MMU-500 instances, `SmmuV2::lockdown` / `reinit_after_power_on` clears
+        //   only `ACTLR.CPRE` via RMW on driver-managed banks; see README "The register shadow".
         // - A bank adopted from the bootloader (`adopt_register_state`, for a handoff stream)
         //   never comes through here at all. The opposite rule applies to it: it is running a
         //   device the bootloader set up, and we change nothing of its stream or translation
@@ -1139,12 +1138,7 @@ impl ContextBank {
     /// Does not synchronize `TCR.EPD0`/`EPD1` before zeroing the TTBRs (IHI 0062D.c section 5.1);
     /// callers must guarantee no stream is routed to the bank and must follow with a global TLB
     /// invalidation + sync.
-    fn disable_regs_no_tlbi(
-        gr1_base: SmmuMmio,
-        cb_base: SmmuMmio,
-        cb_ndx: u32,
-        pa_size: TcrIps,
-        ) {
+    fn disable_regs_no_tlbi(gr1_base: SmmuMmio, cb_base: SmmuMmio, cb_ndx: u32, pa_size: TcrIps) {
         Self::disable_regs_before_ttbr(gr1_base, cb_base, cb_ndx, pa_size);
         Self::zero_ttbr_regs(cb_base);
     }
@@ -1152,12 +1146,7 @@ impl ContextBank {
     /// Disables the hardware registers for context bank `cb_ndx` in `gr1_base` and `cb_base`,
     /// purges any TLB entries tagged with its assigned ASID (and `UNUSED_ASID`), and clears any
     /// latched fault status.
-    fn disable_regs(
-        gr1_base: SmmuMmio,
-        cb_base: SmmuMmio,
-        cb_ndx: u32,
-        pa_size: TcrIps
-    ) {
+    fn disable_regs(gr1_base: SmmuMmio, cb_base: SmmuMmio, cb_ndx: u32, pa_size: TcrIps) {
         // Follow IHI 0062D.c section 5.1 ("Modifying the configuration of a translation context
         // bank") and section 5.4.2 ("TLB maintenance operation processing"):
         //

@@ -37,14 +37,14 @@ use crate::arm_smmu::common::{
 };
 use crate::arm_smmu::v2::context_bank::ContextBank;
 use crate::arm_smmu::v2::reg_shadow::{
-    GlobalReg, MAX_SHADOWED, RegShadow, SPACE_CB0, SPACE_GR0, SPACE_GR1,
+    BankReg, GlobalReg, MAX_SHADOWED, RegShadow, SPACE_CB0, SPACE_GR0, SPACE_GR1,
 };
 use crate::arm_smmu::v2::registers::gr0::{
-    ClientPd, Cr0, Cr2, ExidEnable, Gfar, Gfsr, Gfsynr0, Gfsynr1, Idr0, Idr1, Idr2, Idr7, S2cr,
-    S2crTranslation, S2crType, Smr, Stalld, Tlbgstatus, Tlbgsync, Tlbiallnsnh,
+    Acr, ClientPd, Cr0, Cr2, ExidEnable, Gfar, Gfsr, Gfsynr0, Gfsynr1, Idr0, Idr1, Idr2, Idr7,
+    S2cr, S2crTranslation, S2crType, Smr, Stalld, Tlbgstatus, Tlbgsync, Tlbiallnsnh,
 };
 use crate::arm_smmu::v2::registers::gr1::{Cbar, Cbfrsynra};
-use crate::arm_smmu::v2::registers::s1cbr::{Far, Fsr, Fsynr0, Sctlr};
+use crate::arm_smmu::v2::registers::s1cbr::{Actlr, Far, Fsr, Fsynr0, Sctlr};
 use crate::arm_smmu::v2::registers::{SmmuMmio, TcrIps, oas_bits};
 use crate::arm_smmu::v2::smmu_bti::{SmmuV2Bti, SmmuV2BtiLockGuard};
 use crate::arm_smmu::v2::stream_match_reg::StreamMatchRegGroup;
@@ -515,6 +515,55 @@ pub(crate) struct ContextIrqVector {
     pub(crate) bti: Option<RefPtr<SmmuV2Bti>>,
 }
 
+/// First mismatched context bank recorded by [`ActlrDiffSummary`].
+#[derive(Clone, Copy)]
+struct ActlrDiff {
+    cb_ndx: u32,
+    want: u32,
+    has: u32,
+}
+
+/// Summarizes `ACTLR` read-back differences observed across context banks during a single
+/// initialization or power-on re-initialization pass so a locked Secure `SMMU_SACR.CACHE_LOCK`
+/// emits one diagnostic line instead of up to 128.
+///
+/// `ACTLR` is IMPLEMENTATION DEFINED and need not read as written, so a difference is logged
+/// without failing initialization.
+#[derive(Default)]
+pub(crate) struct ActlrDiffSummary {
+    count: u32,
+    first: Option<ActlrDiff>,
+}
+
+impl ActlrDiffSummary {
+    /// Checks `cb_ndx`'s live `ACTLR` against `shadow` and records a mismatch if they differ.
+    pub(crate) fn check(&mut self, smmu: &SmmuV2, shadow: &RegShadow, cb_ndx: u32) {
+        if let Some((want, has)) = shadow.hw_actlr_difference(&smmu.any_cb_base(cb_ndx), cb_ndx) {
+            if self.first.is_none() {
+                self.first = Some(ActlrDiff { cb_ndx, want, has });
+            }
+            self.count += 1;
+        }
+    }
+
+    /// Emits a single summary log line if any context bank's `ACTLR` differed on read-back.
+    pub(crate) fn log(&self, smmu_name: &str) {
+        if let Some(ActlrDiff { cb_ndx, want, has }) = self.first {
+            dprintf!(
+                INFO,
+                "{} : {} context bank(s) ACTLR differed on read-back (first: bank {} reads \
+                 {:#010x} after {:#010x} was written). If the writes were refused, firmware must \
+                 permit them (on an MMU-500, by clearing Secure SMMU_SACR.CACHE_LOCK).\n",
+                smmu_name,
+                self.count,
+                cb_ndx,
+                has,
+                want
+            );
+        }
+    }
+}
+
 /// Init-time immutable hardware configuration cached during `SmmuV2::init`.
 #[derive(Debug, Default)]
 pub(crate) struct SmmuInitState {
@@ -523,6 +572,9 @@ pub(crate) struct SmmuInitState {
     pub(crate) name_len: usize,
     /// Operating mode determined during init from boot options and hardware capabilities.
     pub(crate) op_mode: ArmSmmuMode,
+    /// Whether the boot data identified this instance as an Arm CoreLink MMU-500-family SMMUv2
+    /// (`MMU_500`, e.g. `"arm,mmu-500"`, `"qcom,sdm845-smmu-500"`, `"qcom,qsmmu-v500"`).
+    pub(crate) is_mmu500: bool,
     /// Cached copies of read-only ID registers fetched during initialization.
     pub(crate) idr0: Idr0,
     pub(crate) idr1: Idr1,
@@ -910,6 +962,13 @@ impl SmmuV2 {
         self.init_state().op_mode
     }
 
+    /// Returns whether this instance is an Arm CoreLink MMU-500-family SMMUv2 (`MMU_500` in
+    /// `params`).
+    #[inline]
+    pub(crate) fn is_mmu500(&self) -> bool {
+        self.init_state().is_mmu500
+    }
+
     /// Returns the valid Stream ID mask (`(mask << 16) | id`) for this SMMU instance.
     #[inline]
     pub(crate) fn valid_stream_id_mask(&self) -> u32 {
@@ -1171,6 +1230,7 @@ impl SmmuV2 {
             name_buf,
             name_len,
             op_mode,
+            is_mmu500: false,
             idr0,
             idr1,
             idr2,
@@ -1521,6 +1581,7 @@ impl SmmuV2 {
         let op_mode = SmmuEnv::boot_option_smmu_mode(Some(self.phys_reg_base));
         let promised = promised_id_registers(config, op_mode != ArmSmmuMode::Disabled)?;
         let off_at_boot = promised.is_some();
+        let is_mmu500 = config.params.flags.contains(ArmSmmuV2Flags::MMU_500);
 
         if !self.phys_reg_base.is_multiple_of(8) {
             dprintf!(
@@ -1568,6 +1629,7 @@ impl SmmuV2 {
             let st = &mut *self.init_state.get();
             st.name_buf = name_buf;
             st.name_len = name_len;
+            st.is_mmu500 = is_mmu500;
             st.gr0_base = gr0_base;
             st.idr0 = idr0;
             st.idr1 = idr1;
@@ -1575,13 +1637,15 @@ impl SmmuV2 {
             st.idr7 = idr7;
         }
 
-        // **`SMMU_IDR7` is not tested**, even though `SMMU_IDR7.MAJOR` might look like an
-        // architecture version check. That field is "the major part
-        // of the implementation version number" (section 9.6.1): the revision of the product,
-        // not of the architecture. An Arm MMU-500 at product revision r0p0, an SMMUv2, reads
-        // 0.0 there, and one at r2p1 reads 2.1; an MMU-401, an SMMUv1, reads 0.1. Checking it
-        // would turn away real SMMUv2s and keep SMMUv1s out only by coincidence. So the value is
-        // logged for what it is, and nothing is decided by it.
+        // **`SMMU_IDR7` is not tested for SMMUv1 vs SMMUv2 admission**, even though
+        // `SMMU_IDR7.MAJOR` might look like an architecture version check. That field is "the
+        // major part of the implementation version number" (section 9.6.1): the revision of the
+        // product, not of the architecture. An Arm MMU-500 at product revision r0p0, an SMMUv2,
+        // reads 0.0 there, and one at r2p1 reads 2.1; an MMU-401, an SMMUv1, reads 0.1. Checking
+        // it for admission would turn away real SMMUv2s and keep SMMUv1s out only by coincidence.
+        // So the value is logged for what it is, and only checked (`IDR7.MAJOR >= 2`, `r2p0+`)
+        // when `is_mmu500` has already been established from the boot data's `compatible` flag to
+        // know whether `SMMU_sACR.CACHE_LOCK` (bit 26) exists.
         //
         // What decides is what the instance can do, which the checks below read from the other
         // ID registers. They do **not** tell an SMMUv1 from an SMMUv2, and no register does: an
@@ -2043,6 +2107,19 @@ impl SmmuV2 {
         cr2.set_exsmrgenable(0) // Extended SMRGs are disabled.
             .set_compindexenable(0) // Disabled compressed StreamID matching (eg; use the SMRs)
             .write_to(&gr0_base);
+        // On MMU-500 r2p0+ (`IDR7.MAJOR >= 2`), clear `SMMU_sACR.CACHE_LOCK` (bit 26) via RMW so
+        // `ACTLR.CPRE` can be cleared on driver-managed banks while preserving firmware bypass-TLB
+        // bits (bits `[10:8]`, `0x700`); see README "The register shadow" for the full rationale
+        // (errata `#841119`, `#826419`, `#562869`, `#1047329`). When `off_at_boot`, `sACR` and
+        // `ACTLR` are seeded from live hardware on the first `reinit_after_power_on`.
+        if !off_at_boot && is_mmu500 && idr7.major() >= 2 {
+            // `Acr::read_from(&gr0_base)` records the live value in `RegShadow`; only write back
+            // if `CACHE_LOCK` is actually set.
+            let acr = Acr::read_from(&gr0_base);
+            if (acr.reg_value() & Acr::MMU500_CACHE_LOCK) != 0 {
+                Acr::from_value(acr.reg_value() & !Acr::MMU500_CACHE_LOCK).write_to(&gr0_base);
+            }
+        }
         SmmuEnv::device_memory_barrier();
 
         // Go over the list of "handoff stream IDs" passed to us and adopt all of the
@@ -3049,18 +3126,30 @@ impl SmmuV2 {
         // for lacking a context interrupt: they are still ours and must be locked down.
         // Skip per-bank `TLBIASID` + `TLBSYNC` waits here because `init` immediately
         // follows `lockdown` with a single global `invalidate_all_tlb_entries()`.
+        let mut actlr_diffs = ActlrDiffSummary::default();
         for i in 0..total_os_cbs {
             if i < self.num_cbs() && !guard.available_cbs().test_bit(i) {
                 dprintf!(INFO, "{} : Lockdown skipping locked CB {}\n", self.name(), i);
                 continue;
             }
-            ContextBank::disable_for_lockdown_at(
-                gr1_base,
-                self.any_cb_base(i),
-                i,
-                self.stage1_output_size(),
-            );
+            let cb_base = self.any_cb_base(i);
+            ContextBank::disable_for_lockdown_at(gr1_base, cb_base, i, self.stage1_output_size());
+            // Clear `ACTLR.CPRE` on live driver-managed MMU-500 banks (adopted banks were skipped
+            // above; off-at-boot banks are `!live` and seeded on first `reinit_after_power_on`).
+            // See README "The register shadow".
+            if self.is_mmu500() && self.shadow().is_none_or(|s| s.bank_live(i)) {
+                // `Actlr::read_from(&cb_base)` records the live value in `RegShadow`; only write
+                // and read back when `CPRE` is actually set.
+                let actlr = Actlr::read_from(&cb_base);
+                if (actlr.reg_value() & Actlr::MMU500_CPRE) != 0 {
+                    Self::write_actlr_clearing_cpre(&cb_base, actlr);
+                    if let Some(shadow) = self.shadow() {
+                        actlr_diffs.check(self, shadow, i);
+                    }
+                }
+            }
         }
+        actlr_diffs.log(self.name());
         SmmuEnv::device_memory_barrier();
     }
 
@@ -3243,13 +3332,13 @@ impl SmmuV2 {
     /// can see.
     ///
     /// The same goes for whatever decides which IMPLEMENTATION DEFINED registers Non-secure
-    /// software may write. On an Arm MMU-500, a context bank's `ACTLR` can be written only
-    /// while `SMMU_sACR.CACHE_LOCK` (bit 26) is clear. This function writes `SMMU_sACR` from
-    /// the shadow before it writes any bank, which is all that Non-secure software can do
-    /// about it; Linux's driver for the MMU-500 notes of the same write that it "may not be
-    /// enough" and that the bit may have to be cleared by firmware. If the `ACTLR` writes do
-    /// not take, a line is logged for each bank, and the bank runs with what its `ACTLR` reset
-    /// to.
+    /// software may write. On an Arm MMU-500 (`is_mmu500()`), a context bank's `ACTLR` can be
+    /// written only while `SMMU_sACR.CACHE_LOCK` (bit 26, `r2p0+`) is clear (see README "The
+    /// register shadow"). This function writes `SMMU_sACR` from the shadow before it writes any
+    /// bank, which is all that Non-secure software can do about it; Linux's driver for the
+    /// MMU-500 notes of the same write that it "may not be enough" and that Secure
+    /// `SMMU_SACR.CACHE_LOCK` may have to be cleared by firmware. If any `ACTLR` writes do not
+    /// take, a summary line is logged, and those banks run with what their `ACTLR` reset to.
     ///
     /// # Errors
     ///
@@ -3361,6 +3450,13 @@ impl SmmuV2 {
                     Idr7::from_value(now[3]).major(),
                     Idr7::from_value(now[3]).minor()
                 );
+                // Seed `GlobalReg::Acr` in `shadow` on first power-on of an off-at-boot MMU-500
+                // `r2p0+` instance (`global_live` is still false, so `write_to(&gr0_base)` records
+                // into `shadow` and step 3 below writes it to hardware before any context bank).
+                if self.is_mmu500() && Idr7::from_value(now[3]).major() >= 2 {
+                    let acr = Acr::read_from(&gr0_raw);
+                    Acr::from_value(acr.reg_value() & !Acr::MMU500_CACHE_LOCK).write_to(&gr0_base);
+                }
                 *power_guard.as_mut().known_ids_mut() = Some(now);
             }
         }
@@ -3384,14 +3480,16 @@ impl SmmuV2 {
         // may be changing its translation tables at this moment, with the TLB invalidations
         // dropped, and the bank is not enabled until that BTI's register code is live again
         // (below, under the BTI's lock).
+        let mut actlr_diffs = ActlrDiffSummary::default();
         for ndx in 0..shadow.num_cbs() {
             let cb_base = self.any_cb_base(ndx);
             // Disable `SCTLR` (`M = 0`) on every OS bank first so `CBA2R`/`CBAR`/`TCR2`/`ACTLR`
             // are never rewritten while a post-reset bank has `SCTLR.M == 1`.
             RegShadow::hw_disable_bank(&cb_base);
             if ndx >= self.num_cbs() || guard.available_cbs().test_bit(ndx) {
+                self.seed_mmu500_actlr_if_unfilled(shadow, &cb_base, ndx);
                 shadow.hw_replay_bank(&self.gr1_base(), &cb_base, ndx);
-                self.log_actlr_difference(shadow, ndx);
+                actlr_diffs.check(self, shadow, ndx);
             }
         }
         // The rest of the global configuration other than `SMMU_sCR0`, and a defined (empty)
@@ -3415,8 +3513,9 @@ impl SmmuV2 {
         // The bank has been disabled since before the TLB was invalidated, so the TLB holds
         // nothing of it, and it is written while disabled, enables last.
         for bti in guard.bti_list().iter() {
-            bti.power_replay(self, shadow);
+            bti.power_replay(self, shadow, &mut actlr_diffs);
         }
+        actlr_diffs.log(self.name());
         // The stream match register groups no BTI holds: locked down, as `init` left them.
         for ndx in 0..shadow.num_smrgs() {
             if guard.available_smrgs().test_bit(ndx) {
@@ -3457,23 +3556,32 @@ impl SmmuV2 {
         Ok(())
     }
 
-    /// Power transition: after context bank `ndx` has been written from the shadow, says so
-    /// if its `ACTLR` does not read as written. Nothing is done about it. `ACTLR` is
-    /// IMPLEMENTATION DEFINED and need not read back, so a difference proves nothing; but on
-    /// hardware where the write was refused (see `reinit_after_power_on`), this is the only
-    /// place anyone would find out.
-    pub(crate) fn log_actlr_difference(&self, shadow: &RegShadow, ndx: u32) {
-        if let Some((want, has)) = shadow.hw_actlr_difference(&self.any_cb_base(ndx), ndx) {
-            dprintf!(
-                INFO,
-                "{} : context bank {} ACTLR reads {:#010x} after {:#010x} was written to it. If \
-                 the write was refused, firmware must permit it (on an MMU-500, by clearing \
-                 sACR.CACHE_LOCK).\n",
-                self.name(),
-                ndx,
-                has,
-                want
-            );
+    #[inline]
+    fn write_actlr_clearing_cpre(cb_base: &SmmuMmio, actlr: Actlr) {
+        Actlr::from_value(actlr.reg_value() & !Actlr::MMU500_CPRE).write_to(cb_base);
+    }
+
+    /// On an off-at-boot MMU-500 instance powered for the first time, seeds `BankReg::Actlr` in
+    /// `shadow` for context bank `ndx` by reading live hardware `ACTLR` and clearing
+    /// `MMU500_CPRE` right before `hw_replay_bank`.
+    ///
+    /// # Caller requirements
+    /// - The bank owner's lock must be held (the SMMU `lock` for available/withheld banks, or
+    ///   `bti.lock` for BTI-owned banks).
+    /// - Hardware must be powered (the initial `ACTLR` read goes directly to `cb_base.raw()`).
+    /// - The bank must not yet be live in `shadow` (`!shadow.bank_live(ndx)`).
+    pub(super) fn seed_mmu500_actlr_if_unfilled(
+        &self,
+        shadow: &RegShadow,
+        cb_base: &SmmuMmio,
+        ndx: u32,
+    ) {
+        if self.is_mmu500() && shadow.bank(ndx, BankReg::Actlr).is_none() {
+            debug_assert!(!shadow.bank_live(ndx));
+            let actlr = Actlr::read_from(&cb_base.raw());
+            // Write unconditionally even if `CPRE` is already clear: the read above bypassed
+            // `RegShadow`, so the hooked write is what populates `BankReg::Actlr` in `shadow`.
+            Self::write_actlr_clearing_cpre(cb_base, actlr);
         }
     }
 

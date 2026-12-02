@@ -437,6 +437,12 @@ pub mod gr0 {
         }
     }
 
+    impl Acr {
+        /// Arm CoreLink MMU-500 `SMMU_sACR.CACHE_LOCK` (bit 26, present from `r2p0`; MMU-500 TRM
+        /// section 3.3.2): locks Non-secure `SMMU_CBn_ACTLR` writes while set.
+        pub const MMU500_CACHE_LOCK: u32 = 1 << 26;
+    }
+
     define_smmu_reg! {
         /// Identification Register 0 (`SMMU_IDR0`, offset `0x20`).
         pub struct Idr0(u32) @ 0x20 => {
@@ -1048,6 +1054,12 @@ pub mod s1cbr {
         pub struct Actlr(u32) @ 0x04 => {
             31:0 => value, set_value ["value"]: u32;
         }
+    }
+
+    impl Actlr {
+        /// Arm CoreLink MMU-500 `SMMU_CBn_ACTLR.CPRE` (bit 1, reset value `1`; MMU-500 TRM Table
+        /// 3-18): context caching in the prefetch buffer / next-page prefetcher.
+        pub const MMU500_CPRE: u32 = 1 << 1;
     }
 
     define_smmu_reg! {

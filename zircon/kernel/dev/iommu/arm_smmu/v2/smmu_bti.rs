@@ -26,7 +26,7 @@ use crate::arm_smmu::v2::context_bank::ContextBank;
 use crate::arm_smmu::v2::reg_shadow::RegShadow;
 use crate::arm_smmu::v2::registers::SmmuMmio;
 use crate::arm_smmu::v2::registers::gr0::S2crType;
-use crate::arm_smmu::v2::smmu::{ReenableReason, SmmuV2, SmmuV2LockGuard};
+use crate::arm_smmu::v2::smmu::{ActlrDiffSummary, ReenableReason, SmmuV2, SmmuV2LockGuard};
 use crate::arm_smmu::v2::smmu_pmt::{SmmuPmtState, SmmuV2Pmt};
 use crate::arm_smmu::v2::stream_match_reg::StreamMatchRegGroup;
 use crate::arm_smmu::v2::utils::{BtiMode, SmrValue};
@@ -511,15 +511,27 @@ impl SmmuV2Bti {
     ///
     /// All under one hold of this BTI's lock: whatever this BTI did while the hardware was not
     /// in use changed the shadow only, and is in the hardware when the lock is released.
-    pub(crate) fn power_replay(&self, smmu: &SmmuV2, shadow: &RegShadow) {
+    pub(crate) fn power_replay(
+        &self,
+        smmu: &SmmuV2,
+        shadow: &RegShadow,
+        actlr_diffs: &mut ActlrDiffSummary,
+    ) {
         ksync::lock!(let guard = self.lock_lock());
         if let Some(cb) = guard.context_bank().as_ref() {
             let ndx = cb.cb_ndx();
+            let cb_base = smmu.get_cb_base(ndx);
+            // On an off-at-boot MMU-500 instance powered for the first time, `BankReg::Actlr` has
+            // not been filled yet; seed it under this BTI's lock (never touching adopted banks)
+            // right before `hw_replay_bank` writes the bank.
+            if cb.mode() != BtiMode::Adopted {
+                smmu.seed_mmu500_actlr_if_unfilled(shadow, &cb_base, ndx);
+            }
             // Enables last, and the BTI's register code live before the lock is released: no
             // change to its translation tables goes without its invalidation from here on.
-            shadow.hw_replay_bank(&smmu.gr1_base(), &smmu.get_cb_base(ndx), ndx);
+            shadow.hw_replay_bank(&smmu.gr1_base(), &cb_base, ndx);
             shadow.set_bank_live(ndx, true);
-            smmu.log_actlr_difference(shadow, ndx);
+            actlr_diffs.check(smmu, shadow, ndx);
             if cb.mode() == BtiMode::Translation {
                 cb.check_address_space_honored(smmu.name());
             } else if cb.mode() == BtiMode::Fault {
