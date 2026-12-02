@@ -278,8 +278,9 @@ impl DebugCompressor {
                 }
                 if let Some(ref cow) = entry.cow {
                     let page = entry.page.expect("entry with cow must have page");
-                    // SAFETY: `page` was validated when added to list, `entry.offset` is the
-                    // page's offset in `cow`, and `instance` is an armed compressor guard.
+                    // SAFETY: `instance` is an exclusively owned armed compressor guard belonging
+                    // to the global `VmCompression`, and no `VmCowPages` lock, spinlock,
+                    // current-thread lock, or `ChainLockTransaction` is held.
                     let reclaimed = unsafe {
                         cow.reclaim_page(
                             page,

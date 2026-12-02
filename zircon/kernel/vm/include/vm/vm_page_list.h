@@ -26,7 +26,6 @@
 
 class VmPageList;
 class VmPageSpliceList;
-class VMPLCursor;
 
 // RAII helper for representing content in a page list node. This supports being in one of five
 // states
@@ -125,23 +124,6 @@ class VmPageOrMarker {
     return ref;
   }
 
-  // Changes the content from a page to a reference and returns the original page.
-  [[nodiscard]] vm_page_t* SwapPageForReference(VmPageOrMarker::ReferenceValue ref) {
-    vm_page_t* page = ReleasePage();
-    *this = VmPageOrMarker::Reference(ref);
-
-    return page;
-  }
-
-  // Changes the content from one reference to a different one and returns the original reference.
-  [[nodiscard]] VmPageOrMarker::ReferenceValue SwapReferenceForReference(
-      VmPageOrMarker::ReferenceValue ref) {
-    const VmPageOrMarker::ReferenceValue old = ReleaseReference();
-    *this = VmPageOrMarker::Reference(ref);
-
-    return old;
-  }
-
   static constexpr uint32_t kMaxMarkerShareCount = UINT32_MAX >> kVmPageListTypeBits;
 
   uint32_t GetMarkerShareCount() const {
@@ -193,11 +175,6 @@ class VmPageOrMarker {
 
   // A PageType that otherwise holds a null pointer is considered to be Empty.
   static VmPageOrMarker Empty() { return VmPageOrMarker{kPageType}; }
-  static VmPageOrMarker Marker() { return VmPageOrMarker{kZeroMarkerType}; }
-  static VmPageOrMarker Marker(uint32_t share_count) {
-    ASSERT(share_count <= kMaxMarkerShareCount);
-    return VmPageOrMarker{kZeroMarkerType | (share_count << kMarkerShareCountShift)};
-  }
   static VmPageOrMarker ParentContent() { return VmPageOrMarker{kParentContentType}; }
 
   [[nodiscard]] static VmPageOrMarker Page(vm_page* p) {
@@ -215,10 +192,6 @@ class VmPageOrMarker {
     // assert this anyway just in case kTypeBits is increased or someone passed an invalid pointer.
     DEBUG_ASSERT((raw & BIT_MASK32(kTypeBits)) == 0);
     return VmPageOrMarker{raw | kPageType};
-  }
-
-  [[nodiscard]] static VmPageOrMarker Reference(ReferenceValue ref) {
-    return VmPageOrMarker(ref.value() | kReferenceType);
   }
 
   // Interval type full bit allocation, from LSB to MSB:
@@ -343,18 +316,6 @@ class VmPageOrMarkerRef {
   [[nodiscard]] VmPageOrMarker::ReferenceValue SwapReferenceForPage(vm_page_t* p) {
     DEBUG_ASSERT(page_or_marker_);
     return page_or_marker_->SwapReferenceForPage(p);
-  }
-  // Similar to SwapReferenceForPage, but takes ownership of the ref and returns ownership of the
-  // previous page.
-  [[nodiscard]] vm_page_t* SwapPageForReference(VmPageOrMarker::ReferenceValue ref) {
-    DEBUG_ASSERT(page_or_marker_);
-    return page_or_marker_->SwapPageForReference(ref);
-  }
-  // Similar to SwapReferenceForPage, but changes one reference for another.
-  [[nodiscard]] VmPageOrMarker::ReferenceValue SwapReferenceForReference(
-      VmPageOrMarker::ReferenceValue ref) {
-    DEBUG_ASSERT(page_or_marker_);
-    return page_or_marker_->SwapReferenceForReference(ref);
   }
 
   // Replaces the contents of this VmPageOrMarker with some non-empty contents, and returns what was
@@ -494,11 +455,6 @@ class VmPageListNode final {
     return pages_[index];
   }
 
-  VmPageOrMarker& Lookup(size_t index) {
-    DEBUG_ASSERT(index < kPageFanOut);
-    return pages_[index];
-  }
-
   // A node is empty if it contains no pages, page interval sentinels, references, or markers.
   bool IsEmpty() const {
     for (const auto& p : pages_) {
@@ -590,94 +546,6 @@ class VmPageListNode final {
   }
 
   VmPageOrMarker pages_[kPageFanOut];
-
-  friend VMPLCursor;
-};
-
-// Cursor that can be used for iterating over contiguous blocks of entries in a page list. The
-// underlying page list must not have any entries removed while using this cursor, as the cursor
-// retains iterators into the page list. It is, however, safe to insert new entries.
-// The cursor can be used to iterate over empty contiguous slots, however iteration will always
-// cease if entries are not contiguous.
-class VMPLCursor : private btree::BTree<uint64_t, VmPlnOwner>::iterator {
- public:
-  VMPLCursor() : index_(kPageFanOut) {}
-
-  // Retrieve the current VmPageOrMarker pointed at by the cursor. This will be a nullptr if the
-  // cursor is no longer valid. The slot pointed at may itself be empty.
-  const VmPageOrMarker* current() const {
-    if (valid()) {
-      auto [node_offset, node] = get();
-      return &node->pages_[index_];
-    }
-    return nullptr;
-  }
-
-  // Calls the provided callback of type [](const VmPageOrMarker*)->zx_status_t on every entry as
-  // long as they are contiguous.
-  // The callback can return ZX_ERR_NEXT to continue, ZX_ERR_STOP to cease iteration gracefully, or
-  // any other status to terminate with that status code.
-  template <typename F>
-  zx_status_t ForEveryContiguous(F func) {
-    while (valid()) {
-      auto [node_offset, node] = get();
-      while (index_ < kPageFanOut) {
-        const VmPageOrMarker* slot = &node->pages_[index_];
-        zx_status_t status = func(slot);
-        if (status != ZX_ERR_NEXT) {
-          return status == ZX_ERR_STOP ? ZX_OK : status;
-        }
-        index_++;
-      }
-      if (!inc_node()) {
-        return ZX_OK;
-      }
-    }
-    return ZX_OK;
-  }
-
-  // Returns the offset of the |current| position of the cursor. This is invalid to call if
-  // |current| is returning a nullptr.
-  uint64_t offset() const {
-    DEBUG_ASSERT(valid());
-    auto [node_offset, node] = get();
-    return node_offset + (static_cast<uint64_t>(index_) * kPageSize);
-  }
-
- private:
-  static constexpr size_t kPageFanOut = VmPageListNode::kPageFanOut;
-
-  VMPLCursor(btree::BTree<uint64_t, VmPlnOwner>::iterator node, uint index)
-      : btree::BTree<uint64_t, VmPlnOwner>::iterator(node), index_(index) {}
-
-  // Helper to increment the underlying node_, testing for contiguity.
-  bool inc_node() {
-    // Should only be incrementing if index is at the end, as otherwise we're not being contiguous.
-    DEBUG_ASSERT(index_ == kPageFanOut);
-    auto [prev_offset, _] = get();
-    (*this)++;
-    if (IsValid()) {
-      auto [node_offset, node] = get();
-      if (node_offset == prev_offset + kPageSize * kPageFanOut) {
-        // node is valid and contiguous, reset the index_ to both remove the terminal sentinel, and
-        // resume iteration from the beginning.
-        index_ = 0;
-        // TODO: Once cursor is in use benchmark the impact of validating that the node is not
-        // empty.
-        return true;
-      }
-    }
-    return false;
-  }
-
-  // Helper to check if the node is valid or not by checking index for its sentinel value.
-  bool valid() const { return index_ < kPageFanOut; }
-
-  // The index into node_ that is currently being pointed at to be returned by |current|. The
-  // sentinel value of kPageFanOut is used to indicate that node_ is no longer valid.
-  uint index_;
-
-  friend VmPageList;
 };
 
 // Underlying BTree representation for VmPageList, mapping node offsets to owned VmPageListNodes.
@@ -719,19 +587,6 @@ class VmPageList final {
                                   uint64_t end_offset) const {
     return ForEveryPageInRange<const VmPageOrMarker*>(this, per_page_func, start_offset,
                                                       end_offset);
-  }
-
-  // similar to ForEveryPageInRange but uses a valid VMPLCursor as the starting point.
-  template <typename F>
-  zx_status_t ForEveryPageInCursorRange(F per_page_func, VMPLCursor cursor,
-                                        uint64_t end_offset) const {
-    const uint64_t start_offset = cursor.offset();
-    if (start_offset >= end_offset) {
-      return ZX_OK;
-    }
-    return ForEveryPageInRangeInternal<const VmPageOrMarker*, NodeCheck::Skip>(
-        this, per_page_func, *static_cast<btree::BTree<uint64_t, VmPlnOwner>::iterator*>(&cursor),
-        start_offset, end_offset);
   }
 
   // walk the page tree, calling |per_page_func| on every page/marker and |per_gap_func| on every
@@ -803,87 +658,6 @@ class VmPageList final {
     return nullptr;
   }
 
-  // Similar to `Lookup` but returns a VmPageOrMarkerRef that allows for limited mutation of the
-  // slot. General mutation requires calling `LookupOrAllocate`.
-  VmPageOrMarkerRef LookupMutable(uint64_t offset) {
-    // lookup the tree node that holds this offset
-    if (auto pln = list_.find(NodeOffset(offset)); pln.IsValid()) {
-      auto [node_offset, node] = *pln;
-      return VmPageOrMarkerRef(&node->Lookup(NodeIndex(offset)));
-    }
-    return VmPageOrMarkerRef(nullptr);
-  }
-
-  // Similar to `LookupMutable` but returns a VMPLCursor that allows for iterating over any
-  // contiguous slots from the provided offset.
-  VMPLCursor LookupMutableCursor(uint64_t offset) {
-    // lookup the tree node that holds this offset
-    NodeList::iterator pln = list_.find(NodeOffset(offset));
-    if (!pln.IsValid()) {
-      return VMPLCursor();
-    }
-    return VMPLCursor(pln, static_cast<uint>(NodeIndex(offset)));
-  }
-
-  // Similar to `LookupMutableCursor` but does a lower_bound search instead of a find, returning the
-  // first slot >= offset, if any exists.
-  VMPLCursor LookupNearestMutableCursor(uint64_t offset) {
-    // lookup the tree node that holds this offset or a larger one.
-    const uint64_t node_offset = NodeOffset(offset);
-    if (NodeList::iterator pln = list_.lower_bound(node_offset); pln.IsValid()) {
-      auto [found_offset, _] = *pln;
-      const uint64_t index = found_offset == node_offset ? NodeIndex(offset) : 0;
-      return VMPLCursor(pln, static_cast<uint>(index));
-    }
-    return VMPLCursor();
-  }
-
-  // The interval handling flag to be used by LookupOrAllocate. See comments near LookupOrAllocate.
-  enum class IntervalHandling : uint8_t {
-    NoIntervals,
-    CheckForInterval,
-    SplitInterval,
-  };
-  // Similar to `Lookup` but only returns `nullptr` if a slot cannot be allocated either due to out
-  // of memory, due to offset being invalid, or |interval_handling| not allowing for a slot to be
-  // safely returned.
-  //
-  // The returned slot, if not a `nullptr`, may generally be freely manipulated with the exception
-  // that if it started !Empty, then it is an error to set it to Empty. In this case the
-  // `RemovePage` method must be used.
-  //
-  // If the returned slot started Empty, as it not made !Empty, then the slot must be returned with
-  // ReturnEmptySlot, to ensure no empty nodes are retained.
-  //
-  // The bool in the ktl::pair returns whether the offset falls inside a sparse interval. And
-  // whether a valid VmPageOrMarker* is returned in the ktl::pair depends on the specified
-  // |interval_handling|.
-  //  - NoIntervals: The page list does not contain any intervals, so there is no special handling
-  //  to check for or split intervals. In other words, each slot in the page list can be manipulated
-  //  independently.
-  //  - CheckForIntervals: The page list can contain intervals, and the bool in the returned
-  //  ktl::pair indicates whether the offset fell inside an interval. Note that this only checks for
-  //  intervals but does not allow manipulating them, so a valid VmPageOrMarker* will be returned
-  //  only if the offset can safely be manipulated independently.
-  //  - SplitInterval: The page list can contain intervals and we are allowed to split intervals to
-  //  return the required slot. The returned VmPageOrMarker* can be manipulated freely. (See
-  //  comments near LookupOrAllocateCheckForInterval for an explanation of how splitting works.)
-  ktl::pair<VmPageOrMarker*, bool> LookupOrAllocate(uint64_t offset,
-                                                    IntervalHandling interval_handling) {
-    switch (interval_handling) {
-      case IntervalHandling::NoIntervals:
-        // The page list does not expect any intervals. Short circuit any checks for intervals.
-        return {LookupOrAllocateInternal(offset), false};
-      case IntervalHandling::CheckForInterval:
-        // Check for intervals but do not allow splitting them.
-        return LookupOrAllocateCheckForInterval(offset, false);
-      case IntervalHandling::SplitInterval:
-        // Check for intervals and also split them.
-        return LookupOrAllocateCheckForInterval(offset, true);
-    }
-    return {nullptr, false};
-  }
-
   // Helper object for performing repeated LookupOrAllocate operations that are likely to be close
   // to each other. While using this object other (modifying) methods on this VmPageList must not be
   // performed, if they are the |reset| method needs to be used before continuing.
@@ -897,10 +671,10 @@ class VmPageList final {
     BatchInserter(const BatchInserter&) = delete;
     BatchInserter& operator=(const BatchInserter&) = delete;
 
-    // Similar to VmPageList::LookupOrAllocate but is implicitly NoIntervals. If repeated offsets
-    // are 'near' each other (in the same node, or in following nodes) then this will be more
-    // efficient than the VmPageList::LookupOrAllocate. However, regardless of the |offset| pattern
-    // this will always return correct results.
+    // Looks up or allocates the slot at |offset| assuming no intervals. If repeated offsets are
+    // 'near' each other (in the same node, or in following nodes) then this will be more efficient
+    // than a standalone lookup. However, regardless of the |offset| pattern this will always return
+    // correct results.
     VmPageOrMarker* LookupOrAllocate(uint64_t offset);
 
     // Reset the batch inserter. This makes it safe to use again if other VmPageList operations had
@@ -913,18 +687,6 @@ class VmPageList final {
     [[maybe_unused]] VmPageListBtree& list_;
     VmPageListBtreeCursor node_;
   };
-
-  // Returns a slot that was empty after LookupOrAllocate, and that the caller did not end up
-  // filling.
-  // This ensures that if LookupOrAllocate allocated a new underlying list node, then that list node
-  // needs to be free'd otherwise it might not get cleaned up for the lifetime of the page list.
-  //
-  // This is only correct to call on an offset for which LookupOrAllocate had just returned a non
-  // null slot, and that slot was Empty and is still Empty.
-  void ReturnEmptySlot(uint64_t offset);
-
-  // Removes any item at |offset| from the list and returns it, or VmPageOrMarker::Empty() if none.
-  VmPageOrMarker RemoveContent(uint64_t offset);
 
   // Release and call free_content_fn on every item in the page list. Gives free_content_fn
   // ownership of the content. After calling this method, all slots in the page list are empty.
@@ -1083,33 +845,6 @@ class VmPageList final {
     }
     return node->IsOffsetInInterval(obj_offset, offset);
   }
-
-  // Internal helper for LookupOrAllocate.
-  VmPageOrMarker* LookupOrAllocateInternal(uint64_t offset);
-
-  // Similar to LookupOrAllocateInternal but also checks if offset falls in a sparse page interval,
-  // returning true via the bool in ktl::pair if it does, along with the slot. Also splits the
-  // interval around offset if split_interval is set to true. This allows the caller to freely
-  // manipulate the slot at offset similar to LookupOrAllocate. If offset is found in an interval,
-  // but split_interval was false, no VmPageOrMarker* is returned, as it is not safe to manipulate
-  // any slot in an interval without also splitting the interval around it.
-  //
-  // In other words, the return values fall into three categories.
-  //  1. {page, false} : offset does not lie in an interval. |slot| is the required slot.
-  //  2. {page, true} : offset lies in an interval and split_interval was true. |page| is the
-  //  required slot. The interval has been correctly split around the slot, so |page| can be treated
-  //  similar to any non-interval type.
-  //  3. {nullptr, true} : offset lies in an interval but split_interval was false. No slot is
-  //  returned.
-  //
-  // Splitting the interval would look as follows. If the interval previously was:
-  //  [start, end) where start < offset < end.
-  // After the split we would have three intervals:
-  //  [start, offset) [offset, offset + kPageSize) [offset + kPageSize, end)
-  // The middle interval containing offset spans only a single page, i.e. offset is an
-  // IntervalSentinel::Slot, which can now be manipulated independently.
-  ktl::pair<VmPageOrMarker*, bool> LookupOrAllocateCheckForInterval(uint64_t offset,
-                                                                    bool split_interval);
 
   template <typename PTR_TYPE, typename S, typename F>
   static zx_status_t ForEveryPage(S self, F per_page_func) {

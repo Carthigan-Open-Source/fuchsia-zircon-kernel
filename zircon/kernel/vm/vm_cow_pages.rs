@@ -22,19 +22,17 @@ pub use super::vm_object::{RangeChangeOp, SupplyOptions};
 use super::vm_object_paged::VmObjectPaged;
 use super::vm_page_list::{
     IntervalHandling, ReferenceValue, SplicePageOrGap, VmPageList, VmPageListCursor,
-    VmPageOrMarker, VmPageOrMarkerRef, VmPageSpliceList, ZeroRangeDirtyState,
+    VmPageListNode, VmPageOrMarker, VmPageOrMarkerRef, VmPageSpliceList, ZeroRangeDirtyState,
 };
 use crate::arch_rs::cache::arch_clean_invalidate_cache_range;
 use crate::arch_rs::ops::zero_page as arch_zero_page;
-use crate::counters::define_kcounter;
+use crate::counters::{Counter, define_kcounter};
 use crate::kernel::thread::ScopedMemoryStall;
 use crate::kernel::types::PAddr;
 use crate::ksync_kernel::{CriticalMutexOrderedPolicy, TrackedCriticalMutex, TrackedMutex};
 use crate::page_cache::{PageCache, PageList};
 use crate::vm::compression::VmCompression;
-#[cfg(ktest)]
-use crate::vm::compressor::PageAndMetadata;
-use crate::vm::compressor::VmCompressor;
+use crate::vm::compressor::{CompressResult, PageAndMetadata, VmCompressor};
 use crate::vm::discardable_vmo_tracker::{DiscardableState, DiscardableVmoTracker};
 use crate::vm::pmm_node::{FreeLoanedPagesHolder, PmmOptDelayReuse};
 use bitflags::bitflags;
@@ -55,6 +53,7 @@ use fbl::{
     RefCounted, RefPtr,
 };
 use kalloc::AllocError;
+use kprint::kprintln;
 use ksync::{Adoptable, KCell, KMutex, KMutexGuard, LockClass, LockToken};
 use lazy_init::LazyInit;
 use pin_init::{
@@ -73,6 +72,56 @@ const LOCAL_TRACE: u32 = 0;
 
 define_kcounter!(VM_VMO_DONT_NEED, "vm.vmo.dont_need", Sum);
 define_kcounter!(VM_VMO_ALWAYS_NEED, "vm.vmo.always_need", Sum);
+
+define_kcounter!(VM_RECLAIM_FAIL_DISCARDABLE, "vm.reclaim.fail.discardable", Sum);
+define_kcounter!(
+    VM_RECLAIM_FAIL_NO_RECLAMATION_STRATEGY,
+    "vm.reclaim.fail.no_reclamation_strategy",
+    Sum
+);
+define_kcounter!(VM_RECLAIM_FAIL_PAGE_INCORRECT, "vm.reclaim.fail.incorrect_page", Sum);
+define_kcounter!(VM_RECLAIM_FAIL_PAGE_PINNED, "vm.reclaim.fail.page_pinned", Sum);
+
+define_kcounter!(VM_RECLAIM_EVICT_RANGE, "vm.reclaim.evict.range", Sum);
+define_kcounter!(VM_RECLAIM_EVICT_RANGE_PAGES, "vm.reclaim.evict.range.pages", Sum);
+define_kcounter!(VM_RECLAIM_EVICT_FAIL_RANGE, "vm.reclaim.evict.fail_range", Sum);
+define_kcounter!(
+    VM_RECLAIM_EVICT_FAIL_PAGE_ALWAYS_NEED,
+    "vm.reclaim.evict.fail.page_always_need",
+    Sum
+);
+define_kcounter!(VM_RECLAIM_EVICT_FAIL_PAGE_DIRTY, "vm.reclaim.evict.fail.page_dirty", Sum);
+define_kcounter!(
+    VM_RECLAIM_EVICT_FAIL_PAGE_WRONG_QUEUE,
+    "vm.reclaim.evict.fail.page_wrong_queue",
+    Sum
+);
+define_kcounter!(
+    VM_RECLAIM_EVICT_FAIL_PAGE_VMO_HIGH_PRIORITY,
+    "vm.reclaim.evict.fail.page_vmo_high_priority",
+    Sum
+);
+define_kcounter!(VM_RECLAIM_EVICT_FAIL_PAGE_ACCESSED, "vm.reclaim.evict.fail.page_accessed", Sum);
+
+define_kcounter!(VM_RECLAIM_COMPRESS_SUCCESS, "vm.reclaim.compress.success", Sum);
+define_kcounter!(VM_RECLAIM_COMPRESS_FAIL, "vm.reclaim.compress.fail", Sum);
+define_kcounter!(VM_RECLAIM_COMPRESS_ZERO, "vm.reclaim.compress.zero", Sum);
+define_kcounter!(VM_VMO_COMPRESS_MARKER, "vm.vmo.compress.marker", Sum);
+define_kcounter!(VM_VMO_COMPRESS_ZERO_SLOT, "vm.vmo.compress.zero_slot", Sum);
+define_kcounter!(VM_RECLAIM_COMPRESS_RACE, "vm.reclaim.compress.race", Sum);
+define_kcounter!(
+    VM_RECLAIM_COMPRESS_FAIL_PAGE_ACCESSED,
+    "vm.reclaim.compress.fail.page_accessed",
+    Sum
+);
+define_kcounter!(VM_RECLAIM_COMPRESS_FAIL_UNCACHED, "vm.reclaim.compress.fail.uncached", Sum);
+define_kcounter!(
+    VM_RECLAIM_COMPRESS_FAIL_VMO_HIGH_PRIORITY,
+    "vm.reclaim.compress.fail.vmo_high_priority",
+    Sum
+);
+
+define_kcounter!(VM_RECLAIM_UNLOAN_PAGE, "vm.reclaim_unloan_page", Sum);
 
 /// A copy-on-write page hierarchy range.
 ///
@@ -183,150 +232,29 @@ impl From<VmCowRange> for bindings::VmCowRange {
 ::zr::static_assert!(
     core::mem::offset_of!(VmCowRange, len) == core::mem::offset_of!(bindings::VmCowRange, len)
 );
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmCowReclaimFailure {
-    EvictAccessed = 0,
-    CompressAccessed = 1,
-    CompressFailed = 2,
-    IncorrectPage = 3,
-    Other = 4,
-}
-::zr::static_assert_size_and_align!(
-    VmCowReclaimFailure,
-    core::mem::size_of::<bindings::VmCowReclaimFailure>(),
-    core::mem::align_of::<bindings::VmCowReclaimFailure>(),
-);
-::zr::static_assert!(
-    VmCowReclaimFailure::EvictAccessed as u8 == bindings::VmCowReclaimFailure::EvictAccessed as u8
-);
-::zr::static_assert!(
-    VmCowReclaimFailure::CompressAccessed as u8
-        == bindings::VmCowReclaimFailure::CompressAccessed as u8
-);
-::zr::static_assert!(
-    VmCowReclaimFailure::CompressFailed as u8
-        == bindings::VmCowReclaimFailure::CompressFailed as u8
-);
-::zr::static_assert!(
-    VmCowReclaimFailure::IncorrectPage as u8 == bindings::VmCowReclaimFailure::IncorrectPage as u8
-);
-::zr::static_assert!(
-    VmCowReclaimFailure::Other as u8 == bindings::VmCowReclaimFailure::Other as u8
-);
-impl From<bindings::VmCowReclaimFailure> for VmCowReclaimFailure {
-    #[inline]
-    fn from(value: bindings::VmCowReclaimFailure) -> Self {
-        match value {
-            bindings::VmCowReclaimFailure::EvictAccessed => Self::EvictAccessed,
-            bindings::VmCowReclaimFailure::CompressAccessed => Self::CompressAccessed,
-            bindings::VmCowReclaimFailure::CompressFailed => Self::CompressFailed,
-            bindings::VmCowReclaimFailure::IncorrectPage => Self::IncorrectPage,
-            bindings::VmCowReclaimFailure::Other => Self::Other,
-        }
-    }
-}
-impl From<VmCowReclaimFailure> for bindings::VmCowReclaimFailure {
-    #[inline]
-    fn from(value: VmCowReclaimFailure) -> Self {
-        match value {
-            VmCowReclaimFailure::EvictAccessed => Self::EvictAccessed,
-            VmCowReclaimFailure::CompressAccessed => Self::CompressAccessed,
-            VmCowReclaimFailure::CompressFailed => Self::CompressFailed,
-            VmCowReclaimFailure::IncorrectPage => Self::IncorrectPage,
-            VmCowReclaimFailure::Other => Self::Other,
-        }
-    }
+    EvictAccessed,
+    CompressAccessed,
+    CompressFailed,
+    IncorrectPage,
+    Other,
 }
 
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmCowReclaimType {
-    Evict = 0,
-    Discard = 1,
-    Compress = 2,
-}
-::zr::static_assert_size_and_align!(
-    VmCowReclaimType,
-    core::mem::size_of::<bindings::VmCowReclaimSuccess_Type>(),
-    core::mem::align_of::<bindings::VmCowReclaimSuccess_Type>(),
-);
-::zr::static_assert!(
-    VmCowReclaimType::Evict as u8 == bindings::VmCowReclaimSuccess_Type::Evict as u8
-);
-::zr::static_assert!(
-    VmCowReclaimType::Discard as u8 == bindings::VmCowReclaimSuccess_Type::Discard as u8
-);
-::zr::static_assert!(
-    VmCowReclaimType::Compress as u8 == bindings::VmCowReclaimSuccess_Type::Compress as u8
-);
-impl From<bindings::VmCowReclaimSuccess_Type> for VmCowReclaimType {
-    #[inline]
-    fn from(value: bindings::VmCowReclaimSuccess_Type) -> Self {
-        match value {
-            bindings::VmCowReclaimSuccess_Type::Evict => Self::Evict,
-            bindings::VmCowReclaimSuccess_Type::Discard => Self::Discard,
-            bindings::VmCowReclaimSuccess_Type::Compress => Self::Compress,
-        }
-    }
-}
-impl From<VmCowReclaimType> for bindings::VmCowReclaimSuccess_Type {
-    #[inline]
-    fn from(value: VmCowReclaimType) -> Self {
-        match value {
-            VmCowReclaimType::Evict => Self::Evict,
-            VmCowReclaimType::Discard => Self::Discard,
-            VmCowReclaimType::Compress => Self::Compress,
-        }
-    }
+    Evict,
+    Discard,
+    Compress,
 }
 
-/// Result of attempting to reclaim a single page. See `VmCowPages::ReclaimPage` for more details.
-#[repr(C)]
+/// Result of attempting to reclaim a single page. See [`VmCowPages::reclaim_page`] for more
+/// details.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmCowReclaimSuccess {
     pub type_: VmCowReclaimType,
     pub num_pages: u64,
     pub num_loaned_pages: u64,
-}
-::zr::static_assert_size_and_align!(
-    VmCowReclaimSuccess,
-    core::mem::size_of::<bindings::VmCowReclaimSuccess>(),
-    core::mem::align_of::<bindings::VmCowReclaimSuccess>(),
-);
-::zr::static_assert!(
-    core::mem::offset_of!(VmCowReclaimSuccess, type_)
-        == core::mem::offset_of!(bindings::VmCowReclaimSuccess, type_)
-);
-::zr::static_assert!(
-    core::mem::offset_of!(VmCowReclaimSuccess, num_pages)
-        == core::mem::offset_of!(bindings::VmCowReclaimSuccess, num_pages)
-);
-::zr::static_assert!(
-    core::mem::offset_of!(VmCowReclaimSuccess, num_loaned_pages)
-        == core::mem::offset_of!(bindings::VmCowReclaimSuccess, num_loaned_pages)
-);
-impl From<bindings::VmCowReclaimSuccess> for VmCowReclaimSuccess {
-    #[inline]
-    fn from(value: bindings::VmCowReclaimSuccess) -> Self {
-        Self {
-            type_: value.type_.into(),
-            num_pages: value.num_pages,
-            num_loaned_pages: value.num_loaned_pages,
-        }
-    }
-}
-impl From<VmCowReclaimSuccess> for bindings::VmCowReclaimSuccess {
-    #[inline]
-    fn from(value: VmCowReclaimSuccess) -> Self {
-        Self {
-            type_: value.type_.into(),
-            // SAFETY: Padding bytes are validly zero.
-            __bindgen_padding_0: unsafe { mem::zeroed() },
-            num_pages: value.num_pages,
-            num_loaned_pages: value.num_loaned_pages,
-        }
-    }
 }
 
 #[repr(u8)]
@@ -3152,31 +3080,12 @@ impl Drop for BatchPQRemove<'_> {
 /// Helper class for managing a two-part add page transaction. This object allows adding a page to
 /// be split into a check and allocation, which can fail, with the final insertion, which cannot
 /// fail.
-#[repr(C)]
 struct AddPageTransaction<'a> {
     // Safety invariant: `Some(slot)` iff this transaction was constructed via `from_raw` and has
-    // not yet been completed, cancelled, or moved from.
+    // not yet been completed or cancelled.
     slot: Option<NonNull<VmPageOrMarker>>,
     offset: u64,
     phantom: PhantomData<&'a mut VmPageOrMarker>,
-}
-
-::zr::static_assert!(
-    core::mem::size_of::<AddPageTransaction<'_>>()
-        == core::mem::size_of::<bindings::VmCowPages_AddPageTransaction>()
-);
-::zr::static_assert!(
-    core::mem::align_of::<AddPageTransaction<'_>>()
-        == core::mem::align_of::<bindings::VmCowPages_AddPageTransaction>()
-);
-
-impl Default for AddPageTransaction<'_> {
-    /// Returns a transaction that holds no slot. Used to leave C++-owned storage in a state whose
-    /// destructor is a no-op when `begin_add_page*_locked` fails or after a move.
-    #[inline]
-    fn default() -> Self {
-        Self { slot: None, offset: 0, phantom: PhantomData }
-    }
 }
 
 impl<'a> AddPageTransaction<'a> {
@@ -3197,7 +3106,7 @@ impl<'a> AddPageTransaction<'a> {
     /// # Safety
     ///
     /// * This transaction must still be active (neither [`Self::cancel`] nor [`Self::complete`]
-    ///   has been called on it and it has not been moved from, so `slot` is `Some`).
+    ///   has been called on it, so `slot` is `Some`).
     /// * The `VmCowPages` lock that was held when it was begun must still be held, and no mutating
     ///   page-list operation other than through this transaction may have been performed since.
     /// * `pl` must be a valid pointer to the `VmPageList` the slot was looked up in.
@@ -3370,40 +3279,10 @@ impl<'a> PriorityChanger<'a> {
     }
 }
 
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvictionAction {
-    FollowHint = 0,
-    IgnoreHint = 1,
-}
-::zr::static_assert_size_and_align!(
-    EvictionAction,
-    core::mem::size_of::<bindings::VmCowPages_EvictionAction>(),
-    core::mem::align_of::<bindings::VmCowPages_EvictionAction>(),
-);
-::zr::static_assert!(
-    EvictionAction::FollowHint as u8 == bindings::VmCowPages_EvictionAction::FollowHint as u8
-);
-::zr::static_assert!(
-    EvictionAction::IgnoreHint as u8 == bindings::VmCowPages_EvictionAction::IgnoreHint as u8
-);
-impl From<bindings::VmCowPages_EvictionAction> for EvictionAction {
-    #[inline]
-    fn from(value: bindings::VmCowPages_EvictionAction) -> Self {
-        match value {
-            bindings::VmCowPages_EvictionAction::FollowHint => Self::FollowHint,
-            bindings::VmCowPages_EvictionAction::IgnoreHint => Self::IgnoreHint,
-        }
-    }
-}
-impl From<EvictionAction> for bindings::VmCowPages_EvictionAction {
-    #[inline]
-    fn from(value: EvictionAction) -> Self {
-        match value {
-            EvictionAction::FollowHint => Self::FollowHint,
-            EvictionAction::IgnoreHint => Self::IgnoreHint,
-        }
-    }
+    FollowHint,
+    IgnoreHint,
 }
 
 /// Used to track dirty_state in the vm_page_t.
@@ -3417,7 +3296,7 @@ impl From<EvictionAction> for bindings::VmCowPages_EvictionAction {
 ///    moves the AwaitingClean page back to Dirty.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DirtyState {
+enum DirtyState {
     /// The page does not track dirty state. Used for non pager backed pages.
     Untracked = 0,
     /// The page is clean, i.e. its contents have not been altered from when the page was supplied.
@@ -3433,47 +3312,7 @@ pub enum DirtyState {
     /// Number of states.
     NumStates = 4,
 }
-::zr::static_assert_size_and_align!(
-    DirtyState,
-    core::mem::size_of::<bindings::VmCowPages_DirtyState>(),
-    core::mem::align_of::<bindings::VmCowPages_DirtyState>(),
-);
-::zr::static_assert!(
-    DirtyState::Untracked as u8 == bindings::VmCowPages_DirtyState::Untracked as u8
-);
-::zr::static_assert!(DirtyState::Clean as u8 == bindings::VmCowPages_DirtyState::Clean as u8);
-::zr::static_assert!(DirtyState::Dirty as u8 == bindings::VmCowPages_DirtyState::Dirty as u8);
-::zr::static_assert!(
-    DirtyState::AwaitingClean as u8 == bindings::VmCowPages_DirtyState::AwaitingClean as u8
-);
-::zr::static_assert!(
-    DirtyState::NumStates as u8 == bindings::VmCowPages_DirtyState::NumStates as u8
-);
 ::zr::static_assert!((DirtyState::NumStates as u32) <= crate::vm::page::object::MAX_DIRTY_STATES);
-impl From<bindings::VmCowPages_DirtyState> for DirtyState {
-    #[inline]
-    fn from(value: bindings::VmCowPages_DirtyState) -> Self {
-        match value {
-            bindings::VmCowPages_DirtyState::Untracked => Self::Untracked,
-            bindings::VmCowPages_DirtyState::Clean => Self::Clean,
-            bindings::VmCowPages_DirtyState::Dirty => Self::Dirty,
-            bindings::VmCowPages_DirtyState::AwaitingClean => Self::AwaitingClean,
-            bindings::VmCowPages_DirtyState::NumStates => Self::NumStates,
-        }
-    }
-}
-impl From<DirtyState> for bindings::VmCowPages_DirtyState {
-    #[inline]
-    fn from(value: DirtyState) -> Self {
-        match value {
-            DirtyState::Untracked => Self::Untracked,
-            DirtyState::Clean => Self::Clean,
-            DirtyState::Dirty => Self::Dirty,
-            DirtyState::AwaitingClean => Self::AwaitingClean,
-            DirtyState::NumStates => Self::NumStates,
-        }
-    }
-}
 
 /// Tracks the life cycle of the VmCowPages. The primary purpose of the life cycle is to create an
 /// invariant that by the time a VmCowPages destructor runs it does not contain any pages. This is
@@ -3680,6 +3519,13 @@ pub enum ReplaceTarget<'a> {
 }
 
 /// A copy-on-write page hierarchy.
+///
+/// # Pinning invariants
+///
+/// * Any page mapped in the kernel address space without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`
+///   is pinned (`pin_count != 0`) through the `VmCowPages` node it is mapped from.
+/// * A pinned page does not move to another `VmCowPages` node's page list while pinned, so the
+///   node holding it has `pinned_page_count_locked != 0`.
 #[repr(C)]
 pub struct VmCowPages {
     raw: Opaque<bindings::VmCowPages>,
@@ -3732,7 +3578,7 @@ impl VmCowPages {
     /// that reading its `object` union variant / `flags` is safe without data races (e.g. by
     /// holding the owning `VmCowPages` lock).
     #[inline]
-    pub unsafe fn is_page_dirty_tracked(page: VmPagePtr) -> bool {
+    unsafe fn is_page_dirty_tracked(page: VmPagePtr) -> bool {
         // SAFETY: The caller upholds the safety preconditions of `page_dirty_state`.
         unsafe { Self::page_dirty_state(page) != DirtyState::Untracked as u8 }
     }
@@ -3743,7 +3589,7 @@ impl VmCowPages {
     /// that reading its `object` union variant / `flags` is safe without data races (e.g. by
     /// holding the owning `VmCowPages` lock).
     #[inline]
-    pub unsafe fn is_page_dirty(page: VmPagePtr) -> bool {
+    unsafe fn is_page_dirty(page: VmPagePtr) -> bool {
         // SAFETY: The caller upholds the safety preconditions of `page_dirty_state`.
         unsafe { Self::page_dirty_state(page) == DirtyState::Dirty as u8 }
     }
@@ -3754,7 +3600,7 @@ impl VmCowPages {
     /// that reading its `object` union variant / `flags` is safe without data races (e.g. by
     /// holding the owning `VmCowPages` lock).
     #[inline]
-    pub unsafe fn is_page_clean(page: VmPagePtr) -> bool {
+    unsafe fn is_page_clean(page: VmPagePtr) -> bool {
         // SAFETY: The caller upholds the safety preconditions of `page_dirty_state`.
         unsafe { Self::page_dirty_state(page) == DirtyState::Clean as u8 }
     }
@@ -3765,7 +3611,7 @@ impl VmCowPages {
     /// that reading its `object` union variant / `flags` is safe without data races (e.g. by
     /// holding the owning `VmCowPages` lock).
     #[inline]
-    pub unsafe fn is_page_awaiting_clean(page: VmPagePtr) -> bool {
+    unsafe fn is_page_awaiting_clean(page: VmPagePtr) -> bool {
         // SAFETY: The caller upholds the safety preconditions of `page_dirty_state`.
         unsafe { Self::page_dirty_state(page) == DirtyState::AwaitingClean as u8 }
     }
@@ -3775,7 +3621,7 @@ impl VmCowPages {
     /// The caller must ensure that `page` points to a valid `VmPage` in the `OBJECT` state (owned
     /// by a VMO and assigned to `PageQueues`).
     #[inline]
-    pub unsafe fn is_page_reclaimable(page: VmPagePtr) -> bool {
+    unsafe fn is_page_reclaimable(page: VmPagePtr) -> bool {
         // SAFETY: The caller guarantees `page` is a valid `VmPage` in the `OBJECT` state owned by
         // a VMO and assigned to `PageQueues`.
         unsafe { PageQueues::is_page_reclaimable(page) }
@@ -4432,9 +4278,10 @@ impl VmCowPages {
         // exist yet).
         unsafe { self.copy_page_contents_for_replacement_locked(token, new_page, old_page) };
 
-        // SAFETY: Per the safety-usable invariant of `replace_page_in_list_locked`, `old_page` is
-        // still a valid `OBJECT`-state page owned by `self` and in the page queues, and per
-        // `# Safety` `deferred` was constructed for `self`.
+        // SAFETY: Per `# Safety` `token` is for `self`'s lock and `deferred` was constructed for
+        // `self`. Per the safety-usable invariant of `replace_page_in_list_locked`, `old_page` has
+        // been taken out of `slot`, and so out of `self.page_list`, and it is still a valid
+        // `OBJECT`-state page owned by `self` and in the page queues.
         unsafe { self.remove_page_locked(token, old_page, deferred) };
 
         Ok(new_page)
@@ -4544,11 +4391,215 @@ impl VmCowPages {
         depth
     }
 
-    /// Deduplicates a committed zero page at `offset`.
-    pub fn dedup_zero_page(&self, page: VmPagePtr, offset: u64) -> bool {
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer, and `page.as_raw()` is a
-        // valid `vm_page_t` pointer.
-        unsafe { bindings::cpp_vm_cow_pages_dedup_zero_page(self.as_raw(), page.as_ffi(), offset) }
+    /// Attempts to dedup the given page at the specified offset with the zero page. There is no
+    /// correctness requirement on `page`: it is only compared with the page found at `offset` and
+    /// is never dereferenced, meaning that all race conditions are handled internally. This
+    /// function returns false if
+    ///
+    ///  * page is either not from this VMO, or not found at the specified offset
+    ///  * page is pinned
+    ///  * page tracks dirty state and is not clean
+    ///  * vmo is uncached
+    ///  * page is not all zeroes
+    ///  * vmo cannot decommit zero pages (contiguous), or is high priority
+    ///  * `offset` is not page aligned
+    ///
+    /// Otherwise `true` is returned and the page will have been returned to the pmm with a zero
+    /// page marker put in its place.
+    ///
+    /// # Safety
+    ///
+    /// No `VmCowPages` lock, root `PageSource::paged_vmo_lock()`, spinlock, current-thread lock,
+    /// or active `ChainLockTransaction` may be held (blockable thread context; `DeferredOps`
+    /// acquires `paged_vmo_lock` and the locks of `self` and its children, and `self`'s lock is
+    /// acquired here).
+    pub unsafe fn dedup_zero_page(&self, page: VmPagePtr, offset: u64) -> bool {
+        self.assert_canary();
+
+        // Contiguous VMOs must only hold pages (`zero_pages_contiguous` assumes no markers), and
+        // the page is unmapped using a range that starts at `offset`, which has to be page
+        // aligned; this function is safe to call with any VMO and offset.
+        if !self.can_decommit_zero_pages() || !offset.is_multiple_of(::page::SIZE as u64) {
+            core::hint::cold_path();
+            return false;
+        }
+
+        stack_pin_init!(let deferred = DeferredOps::new(self));
+        ksync::lock!(let mut guard = self.lock());
+        let token = guard.as_mut().token_mut();
+
+        // Forbid zero page deduping if this is high priority.
+        if self.high_priority_count_locked(token) != 0 {
+            return false;
+        }
+
+        // The `VmObjectPaged` could have been destroyed, or this could be a hidden node. Check if
+        // `paged_ref` is valid first.
+        // SAFETY: `token` is from `guard` holding `self.lock()`, and we only read the mapping
+        // cache policy without calling `RefPtr::from_ref` or `RefPtr::add_ref`.
+        if let Some(paged) = unsafe { self.get_paged_backlink_locked(token) } {
+            paged.vmo().assert_canary();
+            // Skip uncached VMOs as we cannot efficiently scan them.
+            // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object lock, which
+            // `token` witnesses.
+            if (unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } as u32
+                & ZX_CACHE_POLICY_MASK)
+                != ZX_CACHE_POLICY_CACHED
+            {
+                return false;
+            }
+        }
+
+        // Check this page is still a part of this VMO. `object.page_offset` could be wrong, but
+        // there's no harm in looking up a random slot as we'll then notice it's the wrong page.
+        // Also ignore any references since we cannot efficiently scan them, and they should
+        // presumably already be deduped.
+        // Pinned pages cannot be decommitted and so also must not be committed. We must also not
+        // decommit pages from kernel VMOs, as the kernel cannot fault them back in, but all kernel
+        // pages will be pinned.
+        // Use `lookup_ptr` so the raw slot pointer stays valid across `range_change_update_locked`
+        // (which may scan `self.page_list` if any other page in `self` is pinned).
+        let Some(slot_ptr) = self.page_list_locked_mut(token).lookup_ptr(offset) else {
+            return false;
+        };
+        let slot_page = {
+            // SAFETY: Per the safety-usable invariant of `lookup_ptr`, `slot_ptr` points to the
+            // live slot at `offset` in `self.page_list`. `self`'s lock is held and no `&mut`
+            // reference to the slot or to its node is live.
+            let p = unsafe { slot_ptr.as_ref() };
+            if !p.is_page() {
+                return false;
+            }
+            p.page()
+        };
+        if slot_page != page {
+            return false;
+        }
+        // From here on use the pointer read from the slot rather than the caller's, which has
+        // only been compared by address. `page` is now known to be a live `OBJECT`-state page
+        // owned by `self` at `offset` under `self`'s lock.
+        let page = slot_page;
+        // SAFETY: `page` is owned by `self` in the `OBJECT` state under `self`'s lock.
+        if unsafe { page.get_pin_count() } > 0
+            || ({
+                // SAFETY: `page` is owned by `self` in the `OBJECT` state under `self`'s lock.
+                unsafe { Self::is_page_dirty_tracked(page) }
+            } && !{
+                // SAFETY: `page` is owned by `self` in the `OBJECT` state under `self`'s lock.
+                unsafe { Self::is_page_clean(page) }
+            })
+        {
+            return false;
+        }
+
+        // We expect most pages to not be zero, as such we will first do a 'racy' zero page check
+        // where we leave write permissions on the page. If the page isn't zero, which is our hope,
+        // then we haven't paid the price of modifying page tables.
+        // SAFETY: `page` is a live `OBJECT`-state page owned by `self` under `self`'s lock, so it
+        // stays a valid page that is readable through the physmap for the whole call. The other
+        // clauses use two facts: `self`'s lock is held for the call, and `page` has a pin count
+        // of zero (the `get_pin_count` check just above), which only changes under that lock.
+        // They rest on three premises:
+        //  * Kernel code writes the content of a page that is in a VMO's page list through the
+        //    physmap, or forms a `&mut` to it, only with that VMO's lock held (checked for this
+        //    file and for the VMO read and write path).
+        //  * A kernel mapping made without the dynamic flag needs its pages pinned, so `page` is
+        //    not in one and nothing is written to it, or kept in it, through one.
+        //  * Kernel code that maps pages with the dynamic flag writes them, and keeps objects in
+        //    them, only while it has them pinned, which `page` is not. This was checked for the
+        //    users of the flag outside test code; tests map unpinned pages with it.
+        // The writes that remain possible are of other kinds, such as those through user-space
+        // and guest-physical mappings, and `# Safety` allows them.
+        if !unsafe { is_zero_page_racy(page) } {
+            return false;
+        }
+
+        // SAFETY: `token` is from `guard`, which holds `self`'s own lock, and `offset` is page
+        // aligned (checked above). `page`, the only page in the range, has `pin_count == 0`
+        // (checked above), so it is not pinned for a non-dynamic kernel mapping.
+        unsafe {
+            self.range_change_update_locked(
+                token,
+                VmCowRange::new(offset, ::page::SIZE as u64),
+                RangeChangeOp::RemoveWrite,
+                None,
+            );
+        }
+        // No range change needs to be processed for the children since children, by virtue of being
+        // copy-on-write, cannot have a writable mapping.
+
+        // SAFETY: `page` is a live `OBJECT`-state page owned by `self` in the physmap, with
+        // `pin_count == 0` and all writable mappings removed under `self`'s lock.
+        if !unsafe { is_zero_page(page) } {
+            core::hint::cold_path();
+            return false;
+        }
+
+        let mut old_page = if self.node_has_parent_content_markers() {
+            // If using parent content markers then we do not need to, and are not permitted to,
+            // insert a regular marker. Instead just clear the slot, which indicates zero content
+            // regardless of any parents above us.
+            // SAFETY: `token` is from `guard`, which holds `self`'s own lock, and `offset` is
+            // page aligned (checked above). `page`, the only page in the range, has
+            // `pin_count == 0` (checked above), so it is not pinned for a non-dynamic kernel
+            // mapping.
+            unsafe {
+                self.range_change_update_locked(
+                    token,
+                    VmCowRange::new(offset, ::page::SIZE as u64),
+                    RangeChangeOp::Unmap,
+                    Some(deferred.as_mut()),
+                );
+            }
+            let removed = self.page_list_locked_mut(token).remove_content(offset);
+            // This branch directly modifies `page_list`, so we do the accounting here. The next
+            // branch does the modification through `complete_add_page_locked`, which does its own
+            // accounting.
+            self.continuous_attribution_tracker_locked_mut(token).decrement(1);
+            removed
+        } else {
+            // Replace the slot with a marker.
+            // SAFETY: `slot_ptr` is the live page slot at `offset` in `self.page_list` (not in an
+            // interval), and nothing mutates `*slot_ptr` before `complete_add_page_locked` below.
+            let mut txn = unsafe {
+                self.begin_add_page_with_slot_locked(
+                    token,
+                    offset,
+                    slot_ptr,
+                    CanOverwriteSlot::PageOrRef,
+                )
+            }
+            // Absent bugs, `begin_add_page_with_slot_locked` on an existing page slot with
+            // `CanOverwriteSlot::PageOrRef` cannot fail.
+            .expect("begin_add_page_with_slot_locked on existing page slot");
+            // SAFETY: `page` is owned by `self` in the `OBJECT` state under `self`'s lock.
+            let share_count = unsafe { page.get_share_count() };
+            // SAFETY: `token` is from `guard`, which holds `self`'s own lock. `txn` was begun on
+            // `self` just above with no intervening page-list operation. The new content is a
+            // zero marker, which is neither a page nor a reference. No reference into
+            // `self.page_list` is live across the call, and `deferred` was constructed for `self`.
+            unsafe {
+                self.complete_add_page_locked(
+                    token,
+                    &mut txn,
+                    VmPageOrMarker::marker_with_share_count(share_count),
+                    Some(deferred.as_mut()),
+                )
+            }
+        };
+        debug_assert!(old_page.is_page());
+
+        // Free the old page.
+        let released_page = old_page.release_page();
+        // SAFETY: `token` is for `self`'s lock, `released_page` is a valid `OBJECT`-state page
+        // just removed from `self.page_list` and still in the page queues, and `deferred` was
+        // constructed for `self`.
+        unsafe { self.remove_page_locked(token, released_page, deferred.as_mut()) };
+
+        let count = self.reclamation_event_count_locked(token);
+        self.set_reclamation_event_count_locked(token, count.wrapping_add(1));
+        self.continuous_attribution_validation_assert(token);
+        true
     }
 
     /// Returns the page at `offset`, if present in this node.
@@ -4706,20 +4757,927 @@ impl VmCowPages {
         self.discardable_tracker().map(Pin::get_ref)
     }
 
-    /// Evict a specific loaned page for the use case of reclaiming loaned pages by the physical
-    /// page provider. Unlike ReclaimPage this function can assume it just needs to evict, and
-    /// has no requirements on updating any reclamation lists.
+    /// Marks `page` as accessed in the page queues and increments `counter`.
+    ///
+    /// Kept out of line on cold reclamation-failure paths so hot eviction and compression loops do
+    /// not inline `PageQueues::mark_accessed` or compute counter addresses in their prologues.
     ///
     /// # Safety
     ///
-    /// `page` must be an object-associated page.
-    pub unsafe fn evict_loaned_page(&self, page: VmPagePtr, offset: u64) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer, and `page.as_raw()` is a
-        // valid `vm_page_t` pointer.
-        let status = unsafe {
-            bindings::cpp_vm_cow_pages_evict_loaned_page(self.as_raw(), page.as_ffi(), offset)
+    /// `page` must be a valid `OBJECT`-state page owned by a VMO in the page queues, with the
+    /// owning `VmCowPages` lock held.
+    #[cold]
+    #[inline(never)]
+    unsafe fn mark_accessed_and_count(page: VmPagePtr, counter: Counter) {
+        // SAFETY: Per `# Safety`, `page` is a valid `OBJECT`-state page in the page queues under
+        // its owning VMO's lock.
+        unsafe { pmm_page_queues().mark_accessed(page) };
+        counter.add(1);
+    }
+
+    /// Returns whether any ancestor node above `self` holds content at `offset`.
+    ///
+    /// Kept out of line so that the ancestor walk, which only a page that compressed to zero
+    /// needs, is not inlined into [`Self::reclaim_page_for_compression`].
+    ///
+    /// # Safety
+    ///
+    /// * `token` must witness ownership of `self`'s own `VmCowPages` lock.
+    /// * This may acquire the lock of each ancestor of `self` in turn, so the acquisition
+    ///   preconditions of [`LockedPtr::acquire_raw`] must hold for every ancestor of `self`
+    ///   (blockable thread context, no spinlocks held, no active `ChainLockTransaction`, caller
+    ///   does not hold any ancestor lock, and under lockdep every held `VmCowPages` lock has lock
+    ///   order below each ancestor).
+    #[cold]
+    #[inline(never)]
+    unsafe fn parent_has_content_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        offset: u64,
+    ) -> bool {
+        // SAFETY: `content.current()` is read once and dropped immediately without mutating any
+        // ancestor's page list, and per `# Safety` the ancestor lock-acquisition preconditions
+        // hold.
+        let content_init = unsafe { self.find_initial_page_content_locked(token, offset) };
+        ksync::lock!(let content = content_init);
+        content.current().is_some()
+    }
+
+    /// Helper for reclamation functions to perform common checks for whether or not reclamation
+    /// should proceed. It looks up the slot at `offset` and compares it against the requested
+    /// `page` to check if the page is still up to date and owned by this VMO. If reclamation may
+    /// proceed it returns the page as read from the slot and the raw slot pointer, which callers
+    /// use from then on instead of the `page` they passed in (`page` is only compared by address
+    /// and is never dereferenced).
+    ///
+    /// # Safety
+    ///
+    /// * `token` must witness ownership of `self`'s own `VmCowPages` lock (not another
+    ///   `VmCowPages`'s).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Ok((p, slot_ptr))`:
+    /// * `p` was read from the page slot at `offset` in `self.page_list` and has the same address
+    ///   as `page`. Read under `self`'s lock, `p` is a valid `OBJECT`-state `VmPage` owned by
+    ///   `self` at `offset`, present in the page queues, with a pin count of zero.
+    /// * `slot_ptr` is the `NonNull<VmPageOrMarker>` returned by `VmPageList::lookup_ptr(offset)`
+    ///   (see its `# Safety-usable invariant`): it points to the live page slot at `offset` in
+    ///   `self.page_list`, remains valid while `self`'s lock stays held and the slot's node is not
+    ///   erased, and no reference into `self.page_list` is live across the return.
+    ///
+    /// Whether it returns `Ok` or `Err`, this does not modify the page list of `self` and does not
+    /// release the lock of `self`. On `Ok` it has modified nothing. On `Err` its only effects are
+    /// on counters and, for a pinned page, `PageQueues::mark_accessed` on that page.
+    #[inline]
+    unsafe fn cannot_reclaim_page_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        page: VmPagePtr,
+        offset: u64,
+    ) -> Result<(VmPagePtr, NonNull<VmPageOrMarker>), VmCowReclaimFailure> {
+        let slot_ptr = self.page_list_locked_mut(token).lookup_ptr(offset);
+        // Check this page is still a part of this VMO. After this any failures should mark the
+        // page as accessed to prevent the page from remaining a reclamation candidate.
+        let slot_page = slot_ptr
+            // SAFETY: Per the safety-usable invariant of `lookup_ptr`, if `Some`, `slot` points to
+            // the live slot at `offset` in `self.page_list`. `self`'s lock is held and no `&mut`
+            // reference to the slot or to its node is live.
+            .map(|slot| unsafe { slot.as_ref() })
+            .filter(|p| p.is_page())
+            .map(|p| p.page());
+        // `VmPagePtr` is compared by address only, so from here on `page` is the pointer that was
+        // read from the slot and not the one the caller passed in.
+        let Some((page, slot_ptr)) = slot_page.filter(|&p| p == page).zip(slot_ptr) else {
+            core::hint::cold_path();
+            VM_RECLAIM_FAIL_PAGE_INCORRECT.add(1);
+            return Err(VmCowReclaimFailure::IncorrectPage);
         };
-        Status::ok(status)
+        // Pinned pages could be in use by DMA so we cannot safely reclaim them.
+        // SAFETY: `page` was read from a page slot of `self`, so it is a valid `OBJECT`-state
+        // `VmPage` owned by `self` in the page queues, and `self`'s lock is held.
+        if unsafe { page.get_pin_count() } != 0 {
+            core::hint::cold_path();
+            // Loaned pages should never end up pinned.
+            // SAFETY: `page` is owned by `self` under `self`'s lock.
+            debug_assert!(!unsafe { page.is_loaned() });
+            // SAFETY: `page` is a valid `OBJECT`-state page owned by `self` in the page queues.
+            unsafe { Self::mark_accessed_and_count(page, VM_RECLAIM_FAIL_PAGE_PINNED) };
+            return Err(VmCowReclaimFailure::Other);
+        }
+        Ok((page, slot_ptr))
+    }
+
+    /// In the given range, evict any pages that are in `page_queue`. This function should be used
+    /// when we want to evict for the purpose of freeing memory, and details on the specific page
+    /// don't matter.
+    ///
+    /// # Safety
+    ///
+    /// * `self.can_evict()` must hold: `self` is then the root that a user pager backs directly,
+    ///   so it is not a hidden node and its pages have no other owners.
+    /// * `offset` and `length` must be page aligned and `length` must not be zero: the range is
+    ///   unmapped and traversed for removal, which requires page aligned bounds and a range that
+    ///   is not empty.
+    /// * No `VmCowPages` lock, root `PageSource::paged_vmo_lock()`, spinlock, current-thread lock,
+    ///   or active `ChainLockTransaction` may be held (blockable thread context; `DeferredOps`
+    ///   acquires `paged_vmo_lock` and the locks of `self` and its children, and `self`'s lock is
+    ///   acquired here).
+    #[inline(never)]
+    unsafe fn reclaim_range_for_eviction(
+        &self,
+        offset: u64,
+        length: u64,
+        eviction_action: EvictionAction,
+    ) -> Result<VmCowReclaimSuccess, VmCowReclaimFailure> {
+        self.assert_canary();
+
+        debug_assert!(self.can_evict());
+
+        // `reclaim_page` does not rule out an offset at the very top of the address range (which
+        // no page list can hold), for which the end overflows.
+        let Some(end) = offset.checked_add(length) else {
+            core::hint::cold_path();
+            return Err(VmCowReclaimFailure::Other);
+        };
+
+        stack_pin_init!(let deferred = DeferredOps::new(self));
+        #[rustfmt::skip]
+        ksync::lock!(let mut guard = self
+            .lock_ref()
+            .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
+        let token = guard.as_mut().token_mut();
+
+        // Remove any mappings to the range and harvest accessed bits to get up-to-date page queue
+        // info.
+        // SAFETY: `token` is from `guard`, which holds `self`'s own lock. Per `# Safety`, `offset`
+        // and `length` are page aligned and `length` is not zero, and `offset + length` does not
+        // overflow (`checked_add` above). By the pinning invariants on `VmCowPages`, any page
+        // mapped in the kernel address space without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING` is
+        // pinned (`pin_count != 0`) through the node it is mapped from and remains in that node's
+        // page list while pinned, so no unpinned subrange of `self` or any descendant contains such
+        // a page; thus every unpinned subrange satisfies
+        // `VmObjectPaged::range_change_update_locked`'s safety preconditions.
+        unsafe {
+            self.range_change_update_locked(
+                token,
+                VmCowRange::new(offset, length),
+                RangeChangeOp::UnmapAndHarvest,
+                Some(deferred.as_mut()),
+            );
+        }
+
+        let is_high_priority = self.high_priority_count_locked(token) != 0;
+
+        #[derive(Default)]
+        struct EvictCounts {
+            failed_queue: u32,
+            evicted_pages: u32,
+            evicted_loaned: u32,
+            failed_pages: u32,
+        }
+        let mut counts = EvictCounts::default();
+
+        let mut page_remover = BatchPQRemove::new(deferred.as_mut().freed_list(self));
+
+        let counts_ref = &mut counts;
+        let page_remover_ref = &mut page_remover;
+        let _ = self.page_list_locked_mut(token).remove_pages(
+            offset,
+            end,
+            #[inline(always)]
+            move |p, _offset| {
+                if !p.is_page() {
+                    return Status::NEXT;
+                }
+                let page = p.page();
+                // SAFETY: `page` is in `self.page_list` under `self`'s lock, so it is a valid
+                // `OBJECT`-state page owned by `self` in the page queues.
+                debug_assert!(unsafe { Self::is_page_dirty_tracked(page) });
+
+                // High priority VMOs cannot have loaned pages.
+                // SAFETY: `page` is owned by `self` under `self`'s lock.
+                debug_assert!(!unsafe { page.is_loaned() } || !is_high_priority);
+
+                let can_reclaim = 'check: {
+                    // Not allowed to reclaim range if high priority.
+                    if is_high_priority {
+                        core::hint::cold_path();
+                        // SAFETY: `page` is in `self.page_list` under `self`'s lock.
+                        unsafe {
+                            Self::mark_accessed_and_count(
+                                page,
+                                VM_RECLAIM_EVICT_FAIL_PAGE_VMO_HIGH_PRIORITY,
+                            );
+                        }
+                        break 'check false;
+                    }
+
+                    // We cannot evict the page unless it is clean. If the page is dirty, it will
+                    // already have been moved to the dirty page queue.
+                    // SAFETY: `page` is in `self.page_list` under `self`'s lock.
+                    if !unsafe { Self::is_page_clean(page) } {
+                        core::hint::cold_path();
+                        // SAFETY: `page` is in `self.page_list` under `self`'s lock.
+                        debug_assert!(unsafe {
+                            pmm_page_queues().debug_page_is_pager_backed_dirty(page)
+                        });
+                        // SAFETY: `page` is owned by `self` under `self`'s lock.
+                        debug_assert!(!unsafe { page.is_loaned() });
+                        VM_RECLAIM_EVICT_FAIL_PAGE_DIRTY.add(1);
+                        break 'check false;
+                    }
+
+                    // Do not evict if the `always_need` hint is set, unless we are told to ignore
+                    // the eviction hint.
+                    // SAFETY: `page` is in `self.page_list` under `self`'s lock.
+                    if unsafe { page.is_always_need() }
+                        && eviction_action == EvictionAction::FollowHint
+                    {
+                        core::hint::cold_path();
+                        // SAFETY: `page` is owned by `self` under `self`'s lock.
+                        debug_assert!(!unsafe { page.is_loaned() });
+                        // We still need to move the page from the tail of the LRU page queue(s) so
+                        // that the eviction loop can make progress. Since this page is always
+                        // needed, move it out of the way and into the MRU queue. Do this here
+                        // while we hold the lock, instead of at the callsite.
+                        // SAFETY: `page` is in `self.page_list` under `self`'s lock.
+                        unsafe {
+                            Self::mark_accessed_and_count(
+                                page,
+                                VM_RECLAIM_EVICT_FAIL_PAGE_ALWAYS_NEED,
+                            );
+                        }
+                        break 'check false;
+                    }
+
+                    // Pages must be reclaimable.
+                    // SAFETY: `page` is in `self.page_list` under `self`'s lock.
+                    if !unsafe { Self::is_page_reclaimable(page) } {
+                        core::hint::cold_path();
+                        counts_ref.failed_queue += 1;
+                        VM_RECLAIM_EVICT_FAIL_PAGE_WRONG_QUEUE.add(1);
+                        break 'check false;
+                    }
+
+                    // Pinned pages could be in use by DMA so we cannot safely reclaim them.
+                    // SAFETY: `page` is in `self.page_list` under `self`'s lock.
+                    if unsafe { page.get_pin_count() } != 0 {
+                        core::hint::cold_path();
+                        // Loaned pages should never end up pinned.
+                        // SAFETY: `page` is owned by `self` under `self`'s lock.
+                        debug_assert!(!unsafe { page.is_loaned() });
+                        // SAFETY: `page` is in `self.page_list` under `self`'s lock.
+                        unsafe {
+                            Self::mark_accessed_and_count(page, VM_RECLAIM_FAIL_PAGE_PINNED);
+                        }
+                        break 'check false;
+                    }
+
+                    true
+                };
+
+                if !can_reclaim {
+                    core::hint::cold_path();
+                    counts_ref.failed_pages += 1;
+                    return Status::NEXT;
+                }
+
+                // SAFETY: `page` is owned by `self` under `self`'s lock.
+                if unsafe { page.is_loaned() } {
+                    counts_ref.evicted_loaned += 1;
+                } else {
+                    counts_ref.evicted_pages += 1;
+                }
+                // SAFETY: `p` is a slot in `self.page_list` holding an unpinned `OBJECT`-state
+                // page in the page queues with no remaining shared owners (`self.can_evict()` per
+                // `# Safety`) and `self.lock()` held until `page_remover.flush()`. `page_remover`
+                // uses the freed list of `deferred`, which is freed against `self`.
+                unsafe { page_remover_ref.push_content(p) };
+                Status::NEXT
+            },
+        );
+
+        page_remover.flush();
+
+        let total_evicted = counts.evicted_pages + counts.evicted_loaned;
+        if total_evicted == 0 {
+            core::hint::cold_path();
+            VM_RECLAIM_EVICT_FAIL_RANGE.add(1);
+
+            // If all of the failures were from "wrong queue", consider the range accessed.
+            if counts.failed_pages == counts.failed_queue {
+                VM_RECLAIM_EVICT_FAIL_PAGE_ACCESSED.add(i64::from(counts.failed_pages));
+                return Err(VmCowReclaimFailure::EvictAccessed);
+            }
+
+            return Err(VmCowReclaimFailure::Other);
+        }
+
+        vm_ktrace_instant!(
+            1,
+            "evict_range",
+            // SAFETY: `token` is from `guard` holding `self.lock()`, and we only read `user_id()`
+            // without calling `RefPtr::from_ref` or `RefPtr::add_ref`.
+            "vmo_id" => unsafe {
+                self.get_paged_backlink_locked(token)
+            }
+            .map_or(0, |p| p.vmo().user_id()),
+            "offset" => offset,
+            "length" => length,
+            "num_pages" => counts.evicted_pages,
+            "num_loaned_pages" => counts.evicted_loaned,
+            // SAFETY: `token` is from `guard` holding `self.lock()`.
+            "vmo_name" => vmo_name_str(&unsafe { copy_vmo_name_locked(self, token) }),
+        );
+
+        self.continuous_attribution_tracker_locked_mut(token).decrement(total_evicted);
+        VM_RECLAIM_EVICT_RANGE.add(1);
+        VM_RECLAIM_EVICT_RANGE_PAGES.add(i64::from(total_evicted));
+        let count = self.reclamation_event_count_locked(token);
+        self.set_reclamation_event_count_locked(token, count.wrapping_add(1));
+        self.continuous_attribution_validation_assert(token);
+        Ok(VmCowReclaimSuccess {
+            type_: VmCowReclaimType::Evict,
+            num_pages: u64::from(counts.evicted_pages),
+            num_loaned_pages: u64::from(counts.evicted_loaned),
+        })
+    }
+
+    /// Evict a specific loaned page for the use case of reclaiming loaned pages by the physical
+    /// page provider. Unlike [`Self::reclaim_page`] this function can assume it just needs to
+    /// evict, and has no requirements on updating any reclamation lists.
+    ///
+    /// `page` is only compared with the page found at `offset` and is never dereferenced, and
+    /// `offset` may be any value.
+    ///
+    /// # Safety
+    ///
+    /// * `self.can_evict()` must hold: `self` is then the root that a user pager backs directly,
+    ///   so it is not a hidden node and its pages have no other owners.
+    /// * No `VmCowPages` lock, root `PageSource::paged_vmo_lock()`, spinlock, current-thread lock,
+    ///   or active `ChainLockTransaction` may be held (blockable thread context; `DeferredOps`
+    ///   acquires `paged_vmo_lock` and the locks of `self` and its children, and `self`'s lock is
+    ///   acquired here).
+    pub unsafe fn evict_loaned_page(&self, page: VmPagePtr, offset: u64) -> Result<(), Status> {
+        self.assert_canary();
+        // Without a page source to bring the page back in we cannot even think about eviction.
+        debug_assert!(self.can_evict());
+        // The page is unmapped using a range that starts at `offset`, which has to be page
+        // aligned, and callers are not required to pass an aligned offset.
+        if !offset.is_multiple_of(::page::SIZE as u64) {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // `deferred` is declared before `guard`, so on every exit below `guard` releases `self`'s
+        // lock before `deferred` is dropped.
+        stack_pin_init!(let deferred = DeferredOps::new(self));
+        #[rustfmt::skip]
+        ksync::lock!(let mut guard = self
+            .lock_ref()
+            .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
+        let token = guard.as_mut().token_mut();
+
+        // SAFETY: `token` is from `guard`, which holds `self`'s own lock.
+        let Ok((page, _)) = (unsafe { self.cannot_reclaim_page_locked(token, page, offset) })
+        else {
+            return Err(Status::NOT_SUPPORTED);
+        };
+        // `page` is now the pointer read from the slot. Per the safety-usable invariant of
+        // `cannot_reclaim_page_locked` it is a valid `OBJECT`-state page owned by `self` in the
+        // page queues with a pin count of zero, and it stays so until the slot is changed below,
+        // as `self`'s lock is held throughout.
+
+        // SAFETY: `page` is owned by `self` under `self`'s lock (see above).
+        if !unsafe { page.is_loaned() } {
+            core::hint::cold_path();
+            return Err(Status::NOT_SUPPORTED);
+        }
+
+        // Loaned pages should never be dirty.
+        // SAFETY: `page` is owned by `self` in the `OBJECT` state under `token`.
+        debug_assert!(!unsafe { Self::is_page_dirty(page) });
+
+        // High priority VMOs cannot have loaned pages.
+        debug_assert_eq!(self.high_priority_count_locked(token), 0);
+
+        // SAFETY: `page` is owned by `self` in the `OBJECT` state under `token`.
+        debug_assert!(unsafe { Self::is_page_dirty_tracked(page) });
+
+        // Remove any mappings to this page before we remove it.
+        // SAFETY: `token` is from `guard`, which holds `self`'s own lock, and `offset` is page
+        // aligned (checked above). `page`, the only page in the range, has `pin_count == 0` (see
+        // above), so it is not pinned for a non-dynamic kernel mapping.
+        unsafe {
+            self.range_change_update_locked(
+                token,
+                VmCowRange::new(offset, ::page::SIZE as u64),
+                RangeChangeOp::Unmap,
+                Some(deferred.as_mut()),
+            );
+        }
+
+        vm_ktrace_instant!(
+            1,
+            "evict_loaned_page",
+            // SAFETY: `token` is from `guard`, which holds `self`'s own lock, and we only read
+            // `user_id()` without calling `RefPtr::from_ref` or `RefPtr::add_ref`.
+            "vmo_id" => unsafe {
+                self.get_paged_backlink_locked(token)
+            }
+            .map_or(0, |p| p.vmo().user_id()),
+            "offset" => offset,
+            // SAFETY: `token` is from `guard`, which holds `self`'s own lock.
+            "vmo_name" => vmo_name_str(&unsafe { copy_vmo_name_locked(self, token) }),
+        );
+
+        // Use `remove_content` over just writing to the slot so that the page list has the
+        // opportunity to release any now empty intermediate nodes.
+        let p = self.page_list_locked_mut(token).remove_content(offset).release_page();
+        self.continuous_attribution_tracker_locked_mut(token).decrement(1);
+        debug_assert_eq!(p, page);
+        // SAFETY: `token` is from `guard`, which holds `self`'s own lock. `page` is a valid
+        // `OBJECT`-state page just removed from `self.page_list` and still in the page queues, it
+        // is loaned (checked above, and that does not change while `self` owns it under its
+        // lock), and `deferred` was constructed for `self`.
+        unsafe { self.remove_loaned_page_locked(token, page, deferred.as_mut()) };
+
+        self.continuous_attribution_validation_assert(token);
+        VM_RECLAIM_UNLOAN_PAGE.add(1);
+        Ok(())
+    }
+
+    /// Internal helper for performing reclamation via compression on an anonymous VMO.
+    ///
+    /// # Safety
+    ///
+    /// * `offset` must be page aligned: the page is unmapped using a range starting at `offset`.
+    /// * `self.page_source().is_none()` must hold (so `self` is anonymous and
+    ///   `self.can_decommit_zero_pages()` holds).
+    /// * The caller must exclusively own `compressor` in the `Ready` state (armed via
+    ///   [`VmCompressor::arm`]), and `compressor` must belong to the global
+    ///   `pmm::node().get_page_compression()` instance.
+    /// * No `VmCowPages` lock, root `PageSource::paged_vmo_lock()`, spinlock, current-thread lock,
+    ///   or active `ChainLockTransaction` may be held (blockable thread context;
+    ///   `compressor.compress()` may block, and `DeferredOps` and ancestor locks may be acquired).
+    #[inline(never)]
+    unsafe fn reclaim_page_for_compression(
+        &self,
+        page: VmPagePtr,
+        offset: u64,
+        compressor: &VmCompressor,
+    ) -> Result<VmCowReclaimSuccess, VmCowReclaimFailure> {
+        debug_assert!(self.page_source().is_none());
+        debug_assert!(self.discardable_tracker().is_none());
+        debug_assert!(self.can_decommit_zero_pages());
+
+        let delay_reuse;
+        // From here on `page` is the pointer read from the slot under the lock; the one passed in
+        // is only compared with it.
+        let page = {
+            // Declare `deferred` before `guard` inside this block so `guard` drops `self.lock()`
+            // first, and `deferred` then flushes any remaining child unmaps before
+            // `compressor.compress()` runs.
+            stack_pin_init!(let deferred = DeferredOps::new(self));
+            #[rustfmt::skip]
+            ksync::lock!(let mut guard = self
+                .lock_ref()
+                .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
+            let token = guard.as_mut().token_mut();
+
+            // Use a sub-scope as the slot pointer becomes invalid when we drop the lock below.
+            let page = {
+                // `cannot_reclaim_page_locked` uses `lookup_ptr` so `slot_ptr` stays valid across
+                // `range_change_update_locked` (which may scan `self.page_list` if any other page
+                // in `self` is pinned).
+                // SAFETY: `token` is from `guard`, which holds `self`'s own lock.
+                let (page, mut slot_ptr) =
+                    unsafe { self.cannot_reclaim_page_locked(token, page, offset) }?;
+                // Since `cannot_reclaim_page_locked()` succeeded, we know that this page is owned
+                // by us at the provided offset. So it is safe to call `mark_accessed()` on the
+                // page if reclamation fails, provided we don't drop the lock.
+
+                // Not allowed to reclaim if uncached.
+                // SAFETY: `token` is from `guard` holding `self.lock()`, and we only read the
+                // mapping cache policy without calling `RefPtr::from_ref` or `RefPtr::add_ref`.
+                if let Some(paged) = unsafe { self.get_paged_backlink_locked(token) }
+                    // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object
+                    // lock, which `token` witnesses.
+                    && (unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } as u32
+                        & ZX_CACHE_POLICY_MASK)
+                        != ZX_CACHE_POLICY_CACHED
+                {
+                    core::hint::cold_path();
+                    // To avoid this page remaining in the reclamation list we simulate an access.
+                    // SAFETY: `page` is owned by `self` in the page queues under `token`.
+                    unsafe {
+                        Self::mark_accessed_and_count(page, VM_RECLAIM_COMPRESS_FAIL_UNCACHED);
+                    }
+                    return Err(VmCowReclaimFailure::Other);
+                }
+
+                // Not allowed to reclaim if high priority.
+                if self.high_priority_count_locked(token) != 0 {
+                    core::hint::cold_path();
+                    // SAFETY: `page` is owned by `self` in the page queues under `token`.
+                    unsafe {
+                        Self::mark_accessed_and_count(
+                            page,
+                            VM_RECLAIM_COMPRESS_FAIL_VMO_HIGH_PRIORITY,
+                        );
+                    }
+                    return Err(VmCowReclaimFailure::Other);
+                }
+                // SAFETY: `page` is owned by `self` under `token`.
+                debug_assert!(!unsafe { page.is_loaned() });
+
+                // Perform the unmap of the page on our mappings while we hold the lock. This
+                // removes all possible writable mappings, although our children could still have
+                // read-only mappings. These read-only mappings will be dealt with later, for now
+                // the page will at least be immutable.
+                // SAFETY: `page` is a valid `OBJECT`-state page owned by `self` under `token`.
+                let page_ref = unsafe { page.as_ref() };
+                // SAFETY: `page_ref` is in the `OBJECT` state under `token`.
+                let old_queue = unsafe { page_ref.get_page_queue_ref() }.load(Ordering::Relaxed);
+                // SAFETY: `token` is from `guard`, which holds `self`'s own lock, and `offset` is
+                // page aligned per `# Safety`. Per the safety-usable invariant of
+                // `cannot_reclaim_page_locked`, `page`, the only page in the range, has
+                // `pin_count == 0`, so it is not pinned for a non-dynamic kernel mapping.
+                unsafe {
+                    self.range_change_update_locked(
+                        token,
+                        VmCowRange::new(offset, ::page::SIZE as u64),
+                        RangeChangeOp::UnmapAndHarvest,
+                        Some(deferred.as_mut()),
+                    );
+                }
+                // SAFETY: `page` is a valid `OBJECT`-state page owned by `self` under `token`.
+                let page_ref = unsafe { page.as_ref() };
+                // SAFETY: `page_ref` is in the `OBJECT` state under `token`.
+                let new_queue = unsafe { page_ref.get_page_queue_ref() }.load(Ordering::Relaxed);
+                // If queue has changed, the accessed bit will have been set by the unmap.
+                // Page has been accessed, don't compress.
+                // TODO(https://fxbug.dev/412464435): don't unmap & return accessed status to avoid
+                // checking page queues.
+                if old_queue != new_queue {
+                    core::hint::cold_path();
+                    VM_RECLAIM_COMPRESS_FAIL_PAGE_ACCESSED.add(1);
+                    return Err(VmCowReclaimFailure::CompressAccessed);
+                }
+
+                // Start compression of the page by swapping the page list to contain the temporary
+                // reference. Ensure the compression system is aware of the page's current
+                // `share_count` so it can track any changes we make to that value while
+                // compression is running.
+                // SAFETY: `page` is owned by `self` in the `OBJECT` state under `token`.
+                let share_count = unsafe { page.get_share_count() };
+                // SAFETY: Per `# Safety`, the caller owns `compressor` in the `Ready` state;
+                // `self.lock()` is held; and `page` is unpinned with all writable mappings removed
+                // and is immediately replaced by `temp_ref`, so its contents remain unmodified
+                // until `finalize`.
+                let temp_ref = unsafe {
+                    compressor.start(PageAndMetadata { page: Some(page), metadata: share_count })
+                };
+                // SAFETY: `slot_ptr` points to the live page slot at `offset` in `self.page_list`
+                // under `token` with no other reference live.
+                let compress_page = unsafe { slot_ptr.as_mut() }.swap_page_for_reference(temp_ref);
+                debug_assert_eq!(compress_page, page);
+                page
+            };
+            // SAFETY: `page` was just removed from `self.page_list` and is still in the page
+            // queues under `token`.
+            unsafe { pmm_page_queues().remove(page) };
+            delay_reuse = self.ever_pinned_locked(token);
+
+            // We now stack own the page (and guarantee to the compressor that it will not be
+            // modified) and the VMO owns the temporary reference. We can safely drop the VMO lock
+            // and perform the remaining range updates and the compression step.
+            page
+        };
+        // SAFETY: `compressor.start` succeeded above, `page` remains live and unmodified while
+        // stack-owned here, and per `# Safety` no chain-lock transaction or thread lock is held.
+        unsafe { compressor.compress() };
+
+        let (outcome, free_ref): (Result<u64, VmCowReclaimFailure>, Option<_>) = {
+            #[rustfmt::skip]
+            ksync::lock!(let mut guard = self
+                .lock_ref()
+                .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
+            let token = guard.as_mut().token_mut();
+
+            // Retrieve the result of compression now that we hold the VMO lock again.
+            // SAFETY: `compressor.compress()` completed above and `self.lock()` is held.
+            let compression_result = unsafe { compressor.take_compression_result() };
+
+            // We hold the VMO lock again and need to reclaim the temporary reference. Either the
+            // temporary reference is still installed, and since we hold the VMO lock we now own
+            // both the temp reference and the page, or the temporary reference got replaced, in
+            // which case it no longer exists and is not referring to `page` and so we own `page`.
+            //
+            // Determining what state we are in just requires re-looking up the slot and seeing if
+            // the temporary reference we installed is still there.
+            if let Some(mut slot) = self.page_list_locked_mut(token).lookup_mut(offset)
+                && slot.is_reference()
+                && compressor.is_temp_reference(slot.reference())
+            {
+                // Slot still holds the original reference; need to replace it with the result of
+                // compression.
+                let (old_ref, outcome) = match compression_result {
+                    CompressResult::CompressedRef(r) => {
+                        // Compression succeeded, put the new reference in.
+                        // When compression succeeded, `compressor` internally copied the page's
+                        // metadata from the temp reference to the new reference so we don't need
+                        // to manually copy it here.
+                        let old_ref = slot.swap_reference_for_reference(r);
+                        let count = self.reclamation_event_count_locked(token);
+                        self.set_reclamation_event_count_locked(token, count.wrapping_add(1));
+                        VM_RECLAIM_COMPRESS_SUCCESS.add(1);
+                        (old_ref, Ok(1))
+                    }
+                    CompressResult::Fail(fail) => {
+                        core::hint::cold_path();
+                        // Compression failed, put the page back in the slot.
+                        // `compressor` doesn't know how to update `page` with any changes we made
+                        // to its metadata while compression was running, so we need to manually
+                        // copy the metadata over to the page's `share_count` here.
+                        debug_assert_eq!(Some(page), fail.src_page.page);
+                        // SAFETY: `page` is an `OBJECT`-state page stack-owned by this function
+                        // under `token`.
+                        unsafe { page.set_share_count(fail.src_page.metadata) };
+                        let old_ref = slot.swap_reference_for_page(page);
+                        // TODO(https://fxbug.dev/42138396): Placing in a queue and then moving it
+                        // is inefficient, but avoids needing to reason about whether reclamation
+                        // could be manually attempted on pages that might otherwise not end up in
+                        // the reclaimable queues.
+                        // SAFETY: `token` witnesses ownership of `self`'s own lock, and `page` is
+                        // an `OBJECT`-state page just installed back into `self.page_list` and not
+                        // currently in any page queue.
+                        unsafe { self.set_not_pinned_locked(token, page, offset) };
+                        // TODO(https://fxbug.dev/525876000): Marking this page as failing
+                        // reclamation will prevent it from ever being tried again. As compression
+                        // might succeed if the contents change, we should consider moving the page
+                        // out of this queue if it is modified.
+                        // SAFETY: `page` was just inserted into the page queues under `token`.
+                        unsafe { pmm_page_queues().compress_failed(page) };
+                        // Defensively clean and invalidate if the VMO transitioned to a non-cached
+                        // policy while the lock was dropped
+                        // (`finish_cache_policy_transition_locked` should have already resolved the
+                        // temporary reference under the VMO lock).
+                        // SAFETY: `token` is from `guard` holding `self.lock()`, and we only read
+                        // the mapping cache policy without calling `RefPtr::from_ref` or
+                        // `RefPtr::add_ref`.
+                        if let Some(paged) = unsafe { self.get_paged_backlink_locked(token) }
+                            // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s
+                            // object lock, which `token` witnesses.
+                            && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) }
+                                != ARCH_MMU_FLAG_CACHED
+                        {
+                            core::hint::cold_path();
+                            debug_assert!(
+                                false,
+                                "temp ref should have been resolved on cache policy transition"
+                            );
+                            // SAFETY: Two operations. `page.paddr()`: `page` was just put back in
+                            // `self`'s page list while `token` proves `self`'s lock is held, so it
+                            // is a live `OBJECT`-state page safe to inspect.
+                            // `arch_clean_invalidate_cache_range`: `vaddr` is the physmap address
+                            // of `page`, so `[vaddr, vaddr + page::SIZE)` is a valid mapped range
+                            // that does not wrap.
+                            unsafe {
+                                let vaddr = paddr_to_physmap(page.paddr());
+                                arch_clean_invalidate_cache_range(vaddr.0, ::page::SIZE);
+                            }
+                        }
+                        // Page stays owned by the VMO.
+                        VM_RECLAIM_COMPRESS_FAIL.add(1);
+                        (old_ref, Err(VmCowReclaimFailure::CompressFailed))
+                    }
+                    CompressResult::Zero => {
+                        // Check if we can clear the slot, or if we need to insert a marker. Unlike
+                        // the full zero pages this simply needs to check if there's any visible
+                        // content above us, and then if there isn't if the root is immutable or
+                        // not (i.e. if it has a page source). `slot` is not used in this arm, so
+                        // its borrow of `token` has ended before querying ancestors or modifying
+                        // `self.page_list`.
+                        let is_empty = self.node_has_parent_content_markers()
+                            || (!self.root_has_page_source()
+                                && !{
+                                    // SAFETY: `token` is from `guard`, which holds `self`'s own
+                                    // lock. For the ancestor locks: per `# Safety` this is a
+                                    // blockable thread context that was entered with no
+                                    // spinlock, `VmCowPages` lock or `ChainLockTransaction`
+                                    // held, and the only lock taken since is `self`'s own,
+                                    // which is not an ancestor's and whose lock order is below
+                                    // that of every ancestor (a parent always has a higher lock
+                                    // order than its children).
+                                    unsafe { self.parent_has_content_locked(token, offset) }
+                                });
+                        let old_ref = if is_empty {
+                            // An empty slot represents zero.
+                            VM_VMO_COMPRESS_ZERO_SLOT.add(1);
+                            self.page_list_locked_mut(token)
+                                .remove_content(offset)
+                                .release_reference()
+                        } else {
+                            // SAFETY: The temporary reference of `compressor` is still in
+                            // `self.page_list` at `offset` (checked above and `self`'s lock was
+                            // not dropped), so `self` is the VMO that owns it, and `token` is from
+                            // `guard`, which holds `self`'s own lock.
+                            let share_count = unsafe { compressor.temp_reference_metadata() };
+                            let mut slot = self
+                                .page_list_locked_mut(token)
+                                .lookup_mut(offset)
+                                .expect("slot found above");
+                            VM_VMO_COMPRESS_MARKER.add(1);
+                            slot.swap_content(VmPageOrMarker::marker_with_share_count(share_count))
+                                .release_reference()
+                        };
+                        self.continuous_attribution_tracker_locked_mut(token).decrement(1);
+                        let count = self.reclamation_event_count_locked(token);
+                        self.set_reclamation_event_count_locked(token, count.wrapping_add(1));
+                        VM_RECLAIM_COMPRESS_ZERO.add(1);
+                        (old_ref, Ok(1))
+                    }
+                };
+                // Temporary reference has been replaced, can return it to the compressor.
+                // SAFETY: `old_ref` was removed from `self.page_list` above while `self.lock()`
+                // is held.
+                unsafe { compressor.return_temp_reference(old_ref) };
+                (outcome, None)
+            } else {
+                core::hint::cold_path();
+                VM_RECLAIM_COMPRESS_RACE.add(1);
+                // The temporary reference is no longer there. We know nothing else about the state
+                // of the VMO at this point and will just free any compression result after
+                // dropping the lock and exit.
+                let free_ref = match compression_result {
+                    CompressResult::CompressedRef(r) => Some(r),
+                    _ => None,
+                };
+                // In this case we are still going to free the page, but it doesn't count as a
+                // reclamation as there is now something new in the slot we were trying to free.
+                (Ok(0), free_ref)
+            }
+        };
+        if let Some(r) = free_ref {
+            // SAFETY: `r` is an unused non-temporary compressed reference just produced by
+            // `compressor` and will not be used again.
+            unsafe { compressor.free(r) };
+        }
+        // One way or another the temporary reference has been returned, and so we can finalize.
+        // SAFETY: `compressor` is in the `Compressed` state and the temporary reference is no
+        // longer in `self.page_list` (either returned above or already replaced while unlocked).
+        unsafe { compressor.finalize() };
+
+        let num_pages = outcome?;
+
+        stack_pin_init!(let freed_list = ScopedPageFreedList::new());
+        if delay_reuse {
+            core::hint::cold_path();
+            freed_list.as_mut().set_delay_reuse();
+        }
+        // SAFETY: Contract of `ScopedPageFreedList::list`: `page` is stack-owned by this function,
+        // an `OBJECT`-state page that `self` removed from `self.page_list` and the page queues
+        // above, and `freed_list` is freed against `self` below. It is not loaned: per `# Safety`
+        // `self` has no page source, and loaned pages are restricted by `can_borrow` to direct
+        // user-pager root VMOs.
+        let list = unsafe { freed_list.as_mut().list() };
+        // SAFETY: `page` was removed from the page queues above, so it is not in any list, and
+        // `compressor.finalize()` has completed.
+        unsafe { list.push_back_raw(page.as_non_null()) };
+        // SAFETY: The only page in `freed_list` is `page`, which meets the list invariant as
+        // explained above, and per `# Safety` `self` has no page source, so it is not contiguous.
+        unsafe { freed_list.free_pages(self) };
+
+        Ok(VmCowReclaimSuccess {
+            type_: VmCowReclaimType::Compress,
+            num_pages,
+            num_loaned_pages: 0,
+        })
+    }
+
+    /// Internal helper for discarding a VMO. Will discard if VMO is unlocked returning the count.
+    ///
+    /// # Safety
+    ///
+    /// * `token` must witness ownership of `self`'s own `VmCowPages` lock.
+    /// * `deferred` must have been constructed for `self`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Err` no page has been removed: the page list of `self` and the page-queue membership
+    /// of its pages are as they were (the checks that fail only read state, and
+    /// `unmap_and_free_pages_locked` changes neither when it fails). `self`'s lock is not
+    /// released.
+    unsafe fn discard_pages_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        deferred: Pin<&mut DeferredOps<'_>>,
+    ) -> Result<u64, Status> {
+        // Not a discardable VMO.
+        let Some(tracker) = self.discardable_tracker() else {
+            return Err(Status::BAD_STATE);
+        };
+
+        // SAFETY: `tracker` is the discardable tracker of `self`, and per `# Safety` `token`
+        // witnesses ownership of `self`'s own lock.
+        if !unsafe { tracker.is_eligible_for_reclamation_locked(token) } {
+            return Err(Status::BAD_STATE);
+        }
+
+        // Remove all pages.
+        let size = self.size_locked(token);
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock and `deferred`
+        // was constructed for `self`.
+        let result = unsafe { self.unmap_and_free_pages_locked(token, 0, size, deferred) };
+
+        if result.is_ok() {
+            let count = self.reclamation_event_count_locked(token);
+            self.set_reclamation_event_count_locked(token, count.wrapping_add(1));
+
+            // Set state to discarded.
+            // SAFETY: `tracker` is the discardable tracker of `self`, and per `# Safety` `token`
+            // witnesses ownership of `self`'s own lock.
+            unsafe { tracker.set_discarded_locked(token) };
+        }
+        result
+    }
+
+    /// Internal helper for performing reclamation against a discardable VMO. If any discarding
+    /// happens a [`VmCowReclaimType::Discard`] success with the number of pages is returned. The
+    /// passed in `page` must be the first page in the discardable VMO to trigger a discard,
+    /// otherwise it will fail. Every failure is counted and reported as
+    /// [`VmCowReclaimFailure::Other`].
+    ///
+    /// # Safety
+    ///
+    /// * `self.discardable_tracker().is_some()` must hold.
+    /// * No `VmCowPages` lock, root `PageSource::paged_vmo_lock()`, spinlock, current-thread lock,
+    ///   or active `ChainLockTransaction` may be held (blockable thread context; `DeferredOps`
+    ///   acquires `paged_vmo_lock` and the locks of `self` and its children, and `self`'s lock is
+    ///   acquired here).
+    #[inline(never)]
+    unsafe fn reclaim_discardable(
+        &self,
+        page: VmPagePtr,
+        offset: u64,
+    ) -> Result<VmCowReclaimSuccess, VmCowReclaimFailure> {
+        debug_assert!(self.discardable_tracker().is_some());
+
+        stack_pin_init!(let deferred = DeferredOps::new(self));
+        #[rustfmt::skip]
+        ksync::lock!(let mut guard = self
+            .lock_ref()
+            .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
+        let token = guard.as_mut().token_mut();
+
+        // SAFETY: `token` is from `guard`, which holds `self`'s own lock.
+        let Ok((page, _)) = (unsafe { self.cannot_reclaim_page_locked(token, page, offset) })
+        else {
+            VM_RECLAIM_FAIL_DISCARDABLE.add(1);
+            return Err(VmCowReclaimFailure::Other);
+        };
+        // `page` is now the pointer read from the slot. Since `cannot_reclaim_page_locked()`
+        // succeeded, we know that this page is owned by us at the provided offset. So it is safe
+        // to call `mark_accessed()` on the page if reclamation fails, provided we don't drop the
+        // lock.
+
+        // Check if this is the first page.
+        let mut first = false;
+        let first_ref = &mut first;
+        let _ = self.page_list_locked(token).for_every_page(move |p, off| {
+            if !p.is_page() {
+                return Status::NEXT;
+            }
+            *first_ref = p.page() == page && off == offset;
+            Status::STOP
+        });
+        let result = if first {
+            // SAFETY: `token` is from `guard`, which holds `self`'s own lock, and `deferred` was
+            // constructed for `self`.
+            unsafe { self.discard_pages_locked(token, deferred.as_mut()) }
+        } else {
+            Err(Status::INVALID_ARGS)
+        };
+        match result {
+            Ok(num_pages) => Ok(VmCowReclaimSuccess {
+                type_: VmCowReclaimType::Discard,
+                num_pages,
+                num_loaned_pages: 0,
+            }),
+            Err(_) => {
+                // Mark the page accessed so that it's no longer a reclamation candidate. The other
+                // error path above already does this inside `cannot_reclaim_page_locked()`.
+                // SAFETY: Per the safety-usable invariant of `cannot_reclaim_page_locked`, `page`
+                // is a valid `OBJECT`-state page owned by `self` in the page queues. Nothing has
+                // changed that since: `self`'s lock has been held throughout, the walk above only
+                // reads the page list, and per its safety-usable invariant a failed
+                // `discard_pages_locked` removes no page.
+                unsafe { Self::mark_accessed_and_count(page, VM_RECLAIM_FAIL_DISCARDABLE) };
+                Err(VmCowReclaimFailure::Other)
+            }
+        }
     }
 
     /// Asks the VMO to attempt to reclaim the specified page. There are a few possible outcomes:
@@ -4740,13 +5698,18 @@ impl VmCowPages {
     /// The effect of (2) is that the caller can assume in the case of reclamation failure it will
     /// not keep finding this page as a reclamation candidate and infinitely retry it.
     /// `eviction_action` indicates whether the `always_need` eviction hint should be respected or
-    /// ignored. Require will force eviction.
+    /// ignored.
     ///
     /// The actual number of pages reclaimed is returned if successful, or a failure reason if not.
     ///
     /// # Safety
     ///
-    /// The caller must know that it is sound to reclaim `page` at `offset`.
+    /// * If `compressor` is `Some(c)`, the caller must exclusively own `c` in the `Ready` state
+    ///   (armed via [`VmCompressor::arm`]), and `c` must belong to the global
+    ///   `pmm::node().get_page_compression()` instance.
+    /// * No `VmCowPages` lock, root `PageSource::paged_vmo_lock()`, spinlock, current-thread lock,
+    ///   or active `ChainLockTransaction` may be held (blockable thread context; compression may
+    ///   block and `DeferredOps`/ancestor locks may be acquired).
     pub unsafe fn reclaim_page(
         &self,
         page: VmPagePtr,
@@ -4754,32 +5717,79 @@ impl VmCowPages {
         eviction_action: EvictionAction,
         compressor: Option<&VmCompressor>,
     ) -> Result<VmCowReclaimSuccess, VmCowReclaimFailure> {
-        let compressor_ptr = match compressor {
-            Some(c) => c.as_raw(),
-            None => ptr::null_mut(),
-        };
-        let mut success = MaybeUninit::<bindings::VmCowReclaimSuccess>::zeroed();
-        let mut failure = MaybeUninit::<bindings::VmCowReclaimFailure>::uninit();
-        // SAFETY: `self.as_raw()` returns a valid `VmCowPages` pointer, `page.as_raw()` is a
-        // valid `vm_page_t` pointer, and out-pointers are valid for writes.
-        let ok = unsafe {
-            bindings::cpp_vm_cow_pages_reclaim_page(
-                self.as_raw(),
-                page.as_ffi(),
-                offset,
-                eviction_action.into(),
-                compressor_ptr,
-                success.as_mut_ptr(),
-                failure.as_mut_ptr(),
-            )
-        };
-        if ok {
-            // SAFETY: `cpp_vm_cow_pages_reclaim_page` initialized `success` when returning true.
-            Ok(unsafe { success.assume_init() }.into())
-        } else {
-            // SAFETY: `cpp_vm_cow_pages_reclaim_page` initialized `failure` when returning false.
-            Err(unsafe { failure.assume_init() }.into())
+        self.assert_canary();
+
+        // The compression path unmaps the page using a range that starts at `offset`, which has
+        // to be page aligned, and callers are not required to pass an aligned offset.
+        if !offset.is_multiple_of(::page::SIZE as u64) {
+            core::hint::cold_path();
+            return Err(VmCowReclaimFailure::IncorrectPage);
         }
+
+        // See if we can reclaim by eviction.
+        if self.can_evict() {
+            // Evict pages in aligned batches of 16, which will correspond to a single
+            // `VmPageListNode`.
+            const EVICTION_LENGTH: u64 = VmPageListNode::NODE_SPAN_BYTES;
+            let aligned_offset = offset & !(EVICTION_LENGTH - 1);
+            // SAFETY: `self.can_evict()` was checked above, `aligned_offset` is a multiple of
+            // `EVICTION_LENGTH` (a whole number of pages, and not zero), and per `# Safety` no
+            // conflicting locks or chain-lock transaction are held in this blockable context.
+            return unsafe {
+                self.reclaim_range_for_eviction(aligned_offset, EVICTION_LENGTH, eviction_action)
+            };
+        }
+        if let Some(compressor) = compressor
+            && self.page_source().is_none()
+            && self.discardable_tracker().is_none()
+        {
+            // SAFETY: `offset` is page aligned (checked above), `self.page_source().is_none()` was
+            // checked above, and per `# Safety` `compressor` is exclusively owned in the `Ready`
+            // state belonging to the global `VmCompression` with no conflicting locks or
+            // chain-lock transaction held.
+            return unsafe { self.reclaim_page_for_compression(page, offset, compressor) };
+        }
+        if self.discardable_tracker().is_some() {
+            // On any errors touch the page so we stop trying to reclaim it. In particular for
+            // discardable reclamation attempts, if the page we are passing is not the first page
+            // in the discardable VMO then the discard will fail, so touching it will stop us from
+            // continuously trying to trigger a discard with it.
+            // SAFETY: `self.discardable_tracker().is_some()` was checked above, and per `# Safety`
+            // no conflicting locks or chain-lock transaction are held in this blockable context.
+            return unsafe { self.reclaim_discardable(page, offset) };
+        }
+
+        // Keep a count as having no reclamation strategy is probably a sign of misconfiguration.
+        VM_RECLAIM_FAIL_NO_RECLAMATION_STRATEGY.add(1);
+
+        // Either no other strategies, or reclamation failed, so to avoid this page remaining in a
+        // reclamation list we simulate an access. Do not want to place it in the ReclaimFailed
+        // queue since our failure was not based on page contents.
+        Err(self.mark_accessed_if_owned(page, offset))
+    }
+
+    /// Marks `page` as accessed in the page queues if it is still the page at `offset` in this
+    /// VMO. Returns the failure for [`Self::reclaim_page`] to report:
+    /// [`VmCowReclaimFailure::IncorrectPage`] if `page` is no longer at `offset`, and
+    /// [`VmCowReclaimFailure::Other`] if it was marked as accessed.
+    #[cold]
+    #[inline(never)]
+    fn mark_accessed_if_owned(&self, page: VmPagePtr, offset: u64) -> VmCowReclaimFailure {
+        // Before touching it double check this page is part of this VMO, as otherwise we cannot
+        // safely know its state to call `mark_accessed`.
+        ksync::lock!(let guard = self.lock());
+        let page_or_marker = self.page_list_locked(guard.token()).lookup(offset);
+        // `VmPagePtr` is compared by address only, so use the pointer read from the slot rather
+        // than the one passed in.
+        let Some(page) =
+            page_or_marker.filter(|p| p.is_page()).map(|p| p.page()).filter(|&p| p == page)
+        else {
+            return VmCowReclaimFailure::IncorrectPage;
+        };
+        // SAFETY: `page` was read from a page slot of `self` under `self`'s lock, so it is a valid
+        // `OBJECT`-state page owned by `self` in the page queues.
+        unsafe { pmm_page_queues().mark_accessed(page) };
+        VmCowReclaimFailure::Other
     }
 
     /// Acquires the lock via pin-init for use with `ksync::lock!`.
@@ -5187,9 +6197,9 @@ impl VmCowPages {
     ///
     /// * `token` must witness ownership of `self`'s own `VmCowPages` lock.
     /// * `transaction` was returned by `begin_add_page_locked` or `begin_add_page_with_slot_locked`
-    ///   on `self` while the lock proven by `token` was held, is still active (not completed,
-    ///   cancelled, or moved from), and no mutating page-list operation on `self` other than
-    ///   through `transaction` has been performed since.
+    ///   on `self` while the lock proven by `token` was held, is still active (not completed or
+    ///   cancelled), and no mutating page-list operation on `self` other than through
+    ///   `transaction` has been performed since.
     /// * If `p` is a page, it is a valid `VmPage` in the `OBJECT` state (`initialize_vm_page` has
     ///   run), exclusively owned by the caller and not in any page queue; if `p` is a reference, it
     ///   is a valid compressed reference owned by the caller.
@@ -5313,8 +6323,8 @@ impl VmCowPages {
     /// # Safety
     ///
     /// * `transaction` was begun on `self` under the lock proven by `token`, is still active (not
-    ///   completed, cancelled, or moved from), and no mutating page-list operation on `self` other
-    ///   than through `transaction` has been performed since.
+    ///   completed or cancelled), and no mutating page-list operation on `self` other than through
+    ///   `transaction` has been performed since.
     /// * If the transaction's slot is empty, no outer raw traversal or live reference to
     ///   `self.page_list` or its nodes/slots may be active.
     /// * No `&mut` reference to the transaction's slot, or to the node or list it is in, may be
@@ -5455,8 +6465,8 @@ impl VmCowPages {
     ///
     /// * `token` must witness ownership of `self`'s own `VmCowPages` lock.
     /// * `transaction` was begun on `self` under the lock proven by `token`, is still active (not
-    ///   completed, cancelled, or moved from), and no mutating page-list operation on `self` other
-    ///   than through `transaction` has been performed since.
+    ///   completed or cancelled), and no mutating page-list operation on `self` other than through
+    ///   `transaction` has been performed since.
     /// * `page` must be a valid `VmPage` in the `ALLOC` state, exclusively owned by the caller and
     ///   not in any page queue or container.
     /// * If `zero` is true, `page`'s physical frame must be writable in the physmap with no other
@@ -6895,6 +7905,12 @@ impl VmCowPages {
     /// # Safety
     ///
     /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// The only error is `Status::BAD_STATE` for a pinned page in the range, and it is returned
+    /// before anything is changed: on `Err` the page list of `self` and the page-queue membership
+    /// of its pages are as they were. `self`'s lock is not released.
     unsafe fn unmap_and_free_pages_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
@@ -8994,9 +10010,9 @@ impl VmCowPages {
                         .replace_page_with_zero_interval(state.start, required_state);
                     // SAFETY: `page` was just released from `self.page_list` under `self`'s lock.
                     debug_assert_eq!(unsafe { page.get_pin_count() }, 0);
-                    // SAFETY: `page` was just released from `self.page_list` (in the `OBJECT` state
-                    // in the page queues and owned by `self`), and `deferred` was constructed for
-                    // `self`.
+                    // SAFETY: Per `# Safety` `token` is for `self`'s lock. `page` was just
+                    // released from `self.page_list` (in the `OBJECT` state and still in the page
+                    // queues), and `deferred` was constructed for `self`.
                     unsafe { self.remove_page_locked(token, page, deferred.as_mut()) };
                     self.continuous_attribution_tracker_locked_mut(token).decrement(1);
                     Ok(())
@@ -9300,9 +10316,9 @@ impl VmCowPages {
                 // Free the old page.
                 if released_page.is_page() {
                     let page = released_page.release_page();
-                    // SAFETY: `page` was just released from `self.page_list` (so it is in the
-                    // `OBJECT` state in the page queues and owned by `self`), and `deferred` was
-                    // constructed for `self`.
+                    // SAFETY: Per `# Safety` `token` is for `self`'s lock. `page` was just
+                    // released from `self.page_list` (so it is in the `OBJECT` state and still in
+                    // the page queues), and `deferred` was constructed for `self`.
                     unsafe { self.remove_page_locked(token, page, deferred.as_mut()) };
                 } else if released_page.is_reference() {
                     // SAFETY: `released_page` was just released from `self.page_list` under
@@ -9403,9 +10419,9 @@ impl VmCowPages {
                     // SAFETY: `slot_ptr` is a live slot in `self.page_list` with no other
                     // reference (`slot` is not used below).
                     let page = unsafe { slot_ptr.as_mut().release_page() };
-                    // SAFETY: `page` was just released from `self.page_list` (in the `OBJECT`
-                    // state in the page queues and owned by `self`), and `deferred` was
-                    // constructed for `self`.
+                    // SAFETY: Per `# Safety` `token` is for `self`'s lock. `page` was just
+                    // released from `self.page_list` (in the `OBJECT` state and still in the page
+                    // queues), and `deferred` was constructed for `self`.
                     unsafe { self.remove_page_locked(token, page, deferred.as_mut()) };
                     zeroed_len.set(zeroed_len.get() + (::page::SIZE as u64));
                     return Status::NEXT;
@@ -11889,14 +12905,26 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
-    /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock (not
-    /// another `VmCowPages`'s), and that `range` expanded to page alignment satisfies
-    /// `VmObjectPaged::range_change_update_locked`'s safety preconditions.
+    /// - The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock (not
+    ///   another `VmCowPages`'s).
+    /// - If `range` is non-empty, `range.expand_till_page_aligned()` must have no `offset + len`
+    ///   overflow and every unpinned subrange of it in `self` (and in any descendant of `self` when
+    ///   `deferred` is `Some`) must satisfy `VmObjectPaged::range_change_update_locked`'s safety
+    ///   preconditions (in particular, it may not include pages mapped in the kernel address space
+    ///   without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
     ///
     /// # Safety-usable invariant
     ///
     /// Does not modify `self`'s page list, remove pages from `pmm_page_queues()`, or release
     /// `self`'s lock.
+    ///
+    /// For the mappings of `self` the operation goes through
+    /// `range_change_update_mappings_locked`, with what its safety-usable invariant says about
+    /// pages with a non-zero pin count. The copy-on-write children are not operated on here: if
+    /// there are any, or the root has a page source, `range` is added to the range recorded in
+    /// `deferred` when one is given. When `deferred` is dropped, the cover of the ranges recorded
+    /// in it is translated and trimmed for each descendant of `self` it is applied to, and is
+    /// applied by calling `range_change_update_mappings_locked` on that descendant.
     pub unsafe fn range_change_update_locked(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
@@ -11946,13 +12974,23 @@ impl VmCowPages {
     ///
     /// - The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock and
     ///   that `paged` shares that same lock (i.e. `paged` is an alias for `self`).
-    /// - `range` must be page-aligned and satisfy `VmObjectPaged::range_change_update_locked`'s
-    ///   safety preconditions.
+    /// - `range` must be non-empty, page-aligned, without `offset + len` overflow, and every
+    ///   unpinned subrange of `range` (every page-aligned subrange holding no page in `self`'s page
+    ///   list with `pin_count != 0`) must satisfy `VmObjectPaged::range_change_update_locked`'s
+    ///   safety preconditions (in particular, it may not include pages mapped in the kernel address
+    ///   space without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
     ///
     /// # Safety-usable invariant
     ///
     /// Does not call `RefPtr::from_ref` or `RefPtr::add_ref` on `paged`, and does not modify
     /// `self`'s page list, remove pages from `pmm_page_queues()`, or release `self`'s lock.
+    ///
+    /// When `self`'s pinned page count (`pinned_page_count_locked`) is zero, the operation is
+    /// applied to all of `range`. Otherwise it is applied only to the parts of `range` that hold
+    /// no page of `self`'s page list with a non-zero pin count. Once a page is initialized with a
+    /// pin count of zero, its pin count is only written by `pin_range_locked` and
+    /// `unpin_locked`, which change the pinned page count of the node they are called on by the
+    /// same amount.
     pub unsafe fn range_change_update_mappings_locked(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
@@ -11966,8 +13004,12 @@ impl VmCowPages {
         debug_assert!(range.is_page_aligned());
 
         if self.pinned_page_count_locked(token) == 0 {
-            // SAFETY: Per `# Safety`, `token` witnesses `paged`'s own lock and `range` satisfies
-            // `VmObjectPaged::range_change_update_locked`'s preconditions.
+            // SAFETY: Per `# Safety`, `token` witnesses `paged`'s own lock, and `range` is
+            // non-empty, page-aligned, and without overflow. Because `pinned_page_count_locked ==
+            // 0` and per `VmCowPages`'s pinning invariants a pinned page does not move nodes while
+            // pinned, `self`'s page list holds no pinned pages, so the entire `range` is an
+            // unpinned subrange satisfying `VmObjectPaged::range_change_update_locked`'s
+            // preconditions.
             unsafe {
                 paged.range_change_update_locked(range, op, token);
             }
@@ -11992,9 +13034,10 @@ impl VmCowPages {
                     // iteration offset.
                     let unpinned_portion_len = offset - maybe_unpinned_start;
                     if unpinned_portion_len > 0 {
-                        // SAFETY: Per `# Safety`, `token` witnesses `paged`'s own lock and this
-                        // page-aligned subrange of `range` satisfies
-                        // `VmObjectPaged::range_change_update_locked`'s preconditions.
+                        // SAFETY: Per `# Safety`, `token` witnesses `paged`'s own lock, and the
+                        // loop skipped all pages in `self`'s page list with `pin_count != 0` so
+                        // this non-empty page-aligned subrange of `range` is an unpinned subrange
+                        // satisfying `VmObjectPaged::range_change_update_locked`'s preconditions.
                         unsafe {
                             paged.range_change_update_locked(
                                 VmCowRange::new(maybe_unpinned_start, unpinned_portion_len),
@@ -12012,8 +13055,9 @@ impl VmCowPages {
             // `maybe_unpinned_start` is at most `range.end()`.
             let unpinned_portion_len = range.end() - maybe_unpinned_start;
             if unpinned_portion_len > 0 {
-                // SAFETY: Per `# Safety`, `token` witnesses `paged`'s own lock and this
-                // page-aligned subrange of `range` satisfies
+                // SAFETY: Per `# Safety`, `token` witnesses `paged`'s own lock, and the loop
+                // skipped all pages in `self`'s page list with `pin_count != 0` so this non-empty
+                // page-aligned subrange of `range` is an unpinned subrange satisfying
                 // `VmObjectPaged::range_change_update_locked`'s preconditions.
                 unsafe {
                     paged.range_change_update_locked(
@@ -12085,9 +13129,26 @@ impl VmCowPages {
 
     /// Dumps all the reclamation counters to the debuglog.
     pub fn debug_dump_reclaim_counters() {
-        // SAFETY: `cpp_vm_cow_pages_debug_dump_reclaim_counters` has no preconditions.
-        unsafe {
-            bindings::cpp_vm_cow_pages_debug_dump_reclaim_counters();
+        const COUNTERS: [(&str, Counter); 13] = [
+            // Per reclaim attempt.
+            ("discardable", VM_RECLAIM_FAIL_DISCARDABLE),
+            ("no strategy", VM_RECLAIM_FAIL_NO_RECLAMATION_STRATEGY),
+            ("evict range", VM_RECLAIM_EVICT_FAIL_RANGE),
+            // Per page.
+            ("incorrect page", VM_RECLAIM_FAIL_PAGE_INCORRECT),
+            ("pinned", VM_RECLAIM_FAIL_PAGE_PINNED),
+            ("evict always need", VM_RECLAIM_EVICT_FAIL_PAGE_ALWAYS_NEED),
+            ("evict dirty", VM_RECLAIM_EVICT_FAIL_PAGE_DIRTY),
+            ("evict wrong queue", VM_RECLAIM_EVICT_FAIL_PAGE_WRONG_QUEUE),
+            ("evict vmo high priority", VM_RECLAIM_EVICT_FAIL_PAGE_VMO_HIGH_PRIORITY),
+            ("evict accessed", VM_RECLAIM_EVICT_FAIL_PAGE_ACCESSED),
+            // Compression.
+            ("compress accessed", VM_RECLAIM_COMPRESS_FAIL_PAGE_ACCESSED),
+            ("compress vmo high priority", VM_RECLAIM_COMPRESS_FAIL_VMO_HIGH_PRIORITY),
+            ("compress uncached", VM_RECLAIM_COMPRESS_FAIL_UNCACHED),
+        ];
+        for &(label, counter) in &COUNTERS {
+            kprintln!("Failed reclaim: {label:s} {}", counter.sum_across_all_cpus());
         }
     }
 
@@ -13851,7 +14912,7 @@ impl VmCowPages {
     /// `page` must be a valid allocated page owned by this `VmCowPages` that is not in any page
     /// queue or list.
     #[inline]
-    pub unsafe fn free_page(&self, page: VmPagePtr) {
+    unsafe fn free_page(&self, page: VmPagePtr) {
         // SAFETY: `page` is a valid `VmPage`.
         debug_assert!(!unsafe { page.as_ref() }.get_node().in_container());
         match self.page_source_type() {
@@ -14188,13 +15249,42 @@ impl VmCowPages {
         Ok(p_clone)
     }
 
+    /// Helper for removing a loaned page from the `PageQueues` and handing it to the
+    /// `FreeLoanedPagesHolder` of a `DeferredOps` for later freeing. This is the loaned half of
+    /// [`Self::remove_page_locked`], for callers that already know the page is loaned.
+    ///
+    /// # Safety
+    ///
+    /// * `_token` must be for `self`'s lock.
+    /// * `page` must be a valid, loaned `VmPage` in the `OBJECT` state that has been removed from
+    ///   `self.page_list` (so nothing owns it any more) and is still in the page queues.
+    /// * `ops` must be the `DeferredOps` that was constructed for `self` (its pages are freed
+    ///   against the `VmCowPages` recorded in `ops`).
+    unsafe fn remove_loaned_page_locked(
+        &self,
+        _token: &LockToken<'_, VmCowPagesLockClass>,
+        page: VmPagePtr,
+        ops: Pin<&mut DeferredOps<'_>>,
+    ) {
+        let flph = ops.freed_list(self).flph();
+        // SAFETY: Contract of `PmmNode::begin_free_loaned_page`: `page` is valid, loaned and
+        // owned by the caller with a valid `OBJECT` backlink, all given by this function's
+        // `# Safety`. The `release_page` callback is required to remove the backlink; it calls
+        // `PageQueues::remove`, whose contract (page owned by a VMO and assigned to this
+        // `PageQueues`) is also this function's `# Safety`.
+        unsafe {
+            pmm::node().begin_free_loaned_page(page, |page| pmm_page_queues().remove(page), flph);
+        }
+    }
+
     /// Helper for removing a page from the `PageQueues` and adding to a `DeferredOps` for later
     /// freeing.
     ///
     /// # Safety
     ///
-    /// * `page` must be a valid `VmPage` in the `OBJECT` state owned by `self` and currently in
-    ///   the page queues.
+    /// * `_token` must be for `self`'s lock.
+    /// * `page` must be a valid `VmPage` in the `OBJECT` state that has been removed from
+    ///   `self.page_list` (so nothing owns it any more) and is still in the page queues.
     /// * `ops` must be the `DeferredOps` that was constructed for `self` (its pages are freed
     ///   against the `VmCowPages` recorded in `ops`).
     unsafe fn remove_page_locked(
@@ -14204,31 +15294,21 @@ impl VmCowPages {
         ops: Pin<&mut DeferredOps<'_>>,
     ) {
         // SAFETY: Contract of `VmPagePtr::is_loaned`: the caller conceptually owns the page or
-        // knows its loaned state cannot change concurrently. By `# Safety`, `page` is owned by
-        // `self` and `self`'s lock is held (`_token`).
+        // knows its loaned state cannot change concurrently. By `# Safety`, `page` has been
+        // removed from `self.page_list` under `self`'s lock (`_token`), so this call owns it.
         if unsafe { page.is_loaned() } {
             core::hint::cold_path();
-            let flph = ops.freed_list(self).flph();
-            // SAFETY: Contract of `PmmNode::begin_free_loaned_page`: `page` is valid, loaned
-            // (checked above) and owned by the caller with a valid `OBJECT` backlink — all given
-            // by this function's `# Safety`. The `release_page` callback is required to remove
-            // the backlink; it calls `PageQueues::remove`, whose contract (page owned by a VMO
-            // and assigned to this `PageQueues`) is also this function's `# Safety`.
-            unsafe {
-                pmm::node().begin_free_loaned_page(
-                    page,
-                    |page| pmm_page_queues().remove(page),
-                    flph,
-                );
-            }
+            // SAFETY: `_token`, `page` and `ops` are as this function's `# Safety` requires,
+            // which is what the callee requires of them, and `page` is loaned (checked above).
+            unsafe { self.remove_loaned_page_locked(_token, page, ops) };
         } else {
-            // SAFETY: Contract of `PageQueues::remove`: `page` is owned by a VMO (`self`) and in
-            // the page queues — this function's `# Safety`.
+            // SAFETY: Contract of `PageQueues::remove`: `page` still has its `OBJECT` backlink to
+            // `self` and is in the page queues -- this function's `# Safety`.
             unsafe { pmm_page_queues().remove(page) };
             // SAFETY: Contract of `push_back_raw`: `page` is valid and in no list — it was just
             // unlinked from the page queues above and no code in between can re-link it (lock
             // held). Postcondition: `page` now satisfies the `ScopedPageFreedList::list` safety
-            // invariant (owned by `self`, not queued).
+            // invariant (last owned by `self`, not queued).
             unsafe { ops.freed_list(self).list().push_back_raw(page.as_non_null()) };
         }
     }
@@ -14277,6 +15357,35 @@ unsafe fn is_zero_page(p: VmPagePtr) -> bool {
     // duration of this call.
     let words = unsafe { core::slice::from_raw_parts(base, count) };
     words.iter().all(|&w| w == 0)
+}
+
+/// Scans `p` for all zeroes with volatile reads, for a page whose contents may be written
+/// concurrently through user-space mappings. The answer may be stale by the time it is returned.
+///
+/// # Safety
+///
+/// `p` must point to a valid `VmPage` whose physical page is readable in the physmap for the
+/// duration of this call, and that memory must not be part of a Rust allocation. During the call
+/// no `&mut` reference to that memory may be live, and no kernel code may write to it with an
+/// ordinary (non-volatile) write, through the physmap or through a kernel mapping. Any other
+/// write is allowed and only makes the answer stale, for example one that user-space or guest
+/// code makes through its mapping of the page.
+#[inline]
+unsafe fn is_zero_page_racy(p: VmPagePtr) -> bool {
+    // SAFETY: Caller guarantees `p` is a valid `VmPage` in the physmap.
+    let base = paddr_to_physmap_ptr::<u64>(unsafe { p.as_ref() }.paddr());
+    let count = ::page::SIZE / core::mem::size_of::<u64>();
+    (0..count).all(|i| {
+        // SAFETY: `base` is the physmap address of the page, which is page aligned, and
+        // `i < count`, so the pointer is aligned for `u64` and the word lies within the page,
+        // which per `# Safety` is readable for the duration of this call. Per `# Safety` the page
+        // is not part of a Rust allocation, reading it has no side effects, and every bit pattern
+        // is a valid `u64`, which is what `read_volatile` requires for such memory. Each read is
+        // a plain load of whatever the word holds at that moment. Per `# Safety` no `&mut` to the
+        // memory is live and no kernel code writes it with an ordinary write during the call; the
+        // writes that `# Safety` allows only change which value a read returns.
+        unsafe { base.wrapping_add(i).read_volatile() == 0 }
+    })
 }
 
 /// Transitions a newly allocated `VmPage` from `ALLOC` to `OBJECT` and initializes its `object`
@@ -14579,31 +15688,6 @@ unsafe extern "C" fn rust_vm_cow_pages_pinned_page_count_locked(this: &VmCowPage
 /// * `this` must point to a valid `VmCowPages`.
 /// * The C++ caller must hold `lock()`.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_reclamation_event_count_locked(this: &VmCowPages) -> u64 {
-    // SAFETY: the C++ caller holds the lock (TA_REQ).
-    let token = unsafe { LockToken::new() };
-    this.reclamation_event_count_locked(&token)
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-/// * The C++ caller must hold `lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_set_reclamation_event_count_locked(
-    this: &VmCowPages,
-    v: u64,
-) {
-    // SAFETY: the C++ caller holds the lock (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    this.set_reclamation_event_count_locked(&mut token, v)
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-/// * The C++ caller must hold `lock()`.
-#[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_high_priority_count_locked(this: &VmCowPages) -> i64 {
     // SAFETY: the C++ caller holds the lock (TA_REQ).
     let token = unsafe { LockToken::new() };
@@ -14745,14 +15829,6 @@ unsafe extern "C" fn rust_vm_cow_pages_reset_pager_vmo_stats_locked(this: &VmCow
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_is_hidden(this: &VmCowPages) -> bool {
     this.is_hidden()
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_can_decommit_zero_pages(this: &VmCowPages) -> bool {
-    this.can_decommit_zero_pages()
 }
 
 /// Returns the size in bytes of this cow pages range. This will always be a multiple of the page
@@ -14963,62 +16039,6 @@ fn vmo_name_str(buf: &[u8; zx_types::ZX_MAX_NAME_LEN]) -> &str {
     }
 }
 
-/// Records a `kernel:vm` `evict_range` trace event if VM tracing is enabled.
-///
-/// # Safety
-///
-/// `cow` must point to a valid `VmCowPages` with no conflicting mutable borrow live, and the caller
-/// must hold `cow.lock()` with no conflicting Rust borrow of the state it guards live.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_trace_evict_range_locked(
-    cow: &VmCowPages,
-    offset: u64,
-    length: usize,
-    num_evicted_pages: u32,
-    num_evicted_loaned: u32,
-) {
-    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
-    let token = unsafe { LockToken::new() };
-    vm_ktrace_instant!(
-        1,
-        "evict_range",
-        // SAFETY: `token` witnesses `cow.lock()` per `# Safety`, and we only read `user_id()`
-        // without calling `RefPtr::from_ref` or `RefPtr::add_ref`.
-        "vmo_id" => unsafe { cow.get_paged_backlink_locked(&token) }.map_or(0, |p| p.vmo().user_id()),
-        "offset" => offset,
-        "length" => length as u64,
-        "num_pages" => num_evicted_pages,
-        "num_loaned_pages" => num_evicted_loaned,
-        // SAFETY: `token` witnesses `cow.lock()` per `# Safety`.
-        "vmo_name" => vmo_name_str(&unsafe { copy_vmo_name_locked(cow, &token) }),
-    );
-}
-
-/// Records a `kernel:vm` `evict_loaned_page` trace event if VM tracing is enabled.
-///
-/// # Safety
-///
-/// `cow` must point to a valid `VmCowPages` with no conflicting mutable borrow live, and the caller
-/// must hold `cow.lock()` with no conflicting Rust borrow of the state it guards live.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_trace_evict_loaned_page_locked(
-    cow: &VmCowPages,
-    offset: u64,
-) {
-    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
-    let token = unsafe { LockToken::new() };
-    vm_ktrace_instant!(
-        1,
-        "evict_loaned_page",
-        // SAFETY: `token` witnesses `cow.lock()` per `# Safety`, and we only read `user_id()`
-        // without calling `RefPtr::from_ref` or `RefPtr::add_ref`.
-        "vmo_id" => unsafe { cow.get_paged_backlink_locked(&token) }.map_or(0, |p| p.vmo().user_id()),
-        "offset" => offset,
-        // SAFETY: `token` witnesses `cow.lock()` per `# Safety`.
-        "vmo_name" => vmo_name_str(&unsafe { copy_vmo_name_locked(cow, &token) }),
-    );
-}
-
 /// # Safety
 ///
 /// * `this` must point to a valid `VmCowPages`.
@@ -15217,17 +16237,6 @@ unsafe extern "C" fn rust_vm_cow_pages_free_pages(
 
 /// # Safety
 ///
-/// * `this` must point to a valid `VmCowPages`.
-/// * `page` must be a valid allocated `VmPage` owned by `this` that is not in any list or page
-///   queue.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_free_page(this: &VmCowPages, page: VmPagePtr) {
-    // SAFETY: Caller upholds `free_page` safety preconditions.
-    unsafe { this.free_page(page) };
-}
-
-/// # Safety
-///
 /// * `list` must point to valid, aligned, uninitialized storage for `ScopedPageFreedList`.
 /// * The storage must not be moved, copied, or reused until `rust_scoped_page_freed_list_destroy`
 ///   has returned.
@@ -15290,17 +16299,6 @@ unsafe extern "C" fn rust_scoped_page_freed_list_flph(
 ) -> *mut FreeLoanedPagesHolder {
     // SAFETY: Caller guarantees `list` is a live pinned `ScopedPageFreedList`.
     unsafe { Pin::new_unchecked(&mut *list) }.flph_raw()
-}
-
-/// # Safety
-///
-/// * `list` must point to a live, initialized `ScopedPageFreedList` whose `delay_reuse` field is
-///   not concurrently accessed for the duration of the call.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_scoped_page_freed_list_set_delay_reuse(list: *mut ScopedPageFreedList) {
-    // SAFETY: In-bounds raw place write to `delay_reuse` on a live `ScopedPageFreedList` (caller),
-    // avoiding a whole-struct `&mut` retag if C++ holds a pointer from `List()` or `Flph()`.
-    unsafe { (*list).delay_reuse = true };
 }
 
 /// # Safety
@@ -15378,26 +16376,6 @@ unsafe extern "C" fn rust_vm_cow_pages_deferred_ops_self(
 /// # Safety
 ///
 /// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-/// * `page` must be a valid `VmPage` in the `OBJECT` state owned by `this` and in the page
-///   queues.
-/// * `ops` must point to a valid pinned `DeferredOps` for `this`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_remove_page_locked(
-    this: &VmCowPages,
-    page: VmPagePtr,
-    ops: *mut DeferredOps<'_>,
-) {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let token = unsafe { LockToken::new() };
-    // SAFETY: Caller guarantees `ops` is a valid pinned `DeferredOps`.
-    let ops = unsafe { Pin::new_unchecked(&mut *ops) };
-    // SAFETY: Caller upholds `remove_page_locked` safety preconditions.
-    unsafe { this.remove_page_locked(&token, page, ops) };
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
 /// * `deferred` must be null or point to a valid pinned `DeferredOps` for `this` with exclusive
 ///   access for the duration of the call.
 #[unsafe(no_mangle)]
@@ -15435,108 +16413,6 @@ unsafe extern "C" fn rust_vm_cow_pages_range_change_update_mappings_locked(
     unsafe {
         this.range_change_update_mappings_locked(&token, paged, range, op);
     }
-}
-
-/// `slot` is received as the raw slot pointer (the C++ `VmPageOrMarkerRef` is a trivially copyable
-/// pointer wrapper with the same ABI) rather than as `VmPageOrMarkerRef<'a>`, because C++ callers
-/// such as `DedupZeroPage` keep reading the slot through their own copy of the pointer while the
-/// returned transaction is live, which a by-value `&'a mut` argument would forbid.
-///
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-/// * `slot` must point to the valid `VmPageOrMarker` slot at `offset` in `this.page_list`,
-///   `offset` must not fall in the middle of an interval, and `*slot` must not be mutated before
-///   the returned transaction is completed or cancelled.
-/// * `overwrite` must be a valid `CanOverwriteSlot` discriminant.
-/// * `out_transaction` must point to valid uninitialized storage for `AddPageTransaction`. It is
-///   always initialized on return (to an inert transaction on failure) because the C++
-///   `AddPageTransaction` destructor runs on it either way.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_begin_add_page_with_slot_locked<'a>(
-    this: &'a VmCowPages,
-    offset: u64,
-    slot: NonNull<VmPageOrMarker>,
-    overwrite: CanOverwriteSlot,
-    out_transaction: &mut MaybeUninit<AddPageTransaction<'a>>,
-) -> Result<(), Status> {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: The C++ caller upholds `begin_add_page_with_slot_locked` preconditions.
-    match unsafe { this.begin_add_page_with_slot_locked(&mut token, offset, slot, overwrite) } {
-        Ok(tx) => {
-            out_transaction.write(tx);
-            Ok(())
-        }
-        Err(status) => {
-            core::hint::cold_path();
-            out_transaction.write(AddPageTransaction::default());
-            Err(status)
-        }
-    }
-}
-
-/// Move constructor for the C++ `AddPageTransaction` shell: moves the transaction out of `src`
-/// into `dst`, leaving `src` inert so its destructor is a no-op.
-///
-/// # Safety
-///
-/// * `dst` must point to valid uninitialized storage for `AddPageTransaction`.
-/// * `src` must point to a valid `AddPageTransaction`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_add_page_transaction_move<'a>(
-    dst: &mut MaybeUninit<AddPageTransaction<'a>>,
-    src: &mut AddPageTransaction<'a>,
-) {
-    dst.write(AddPageTransaction {
-        slot: src.slot.take(),
-        offset: src.offset,
-        phantom: PhantomData,
-    });
-}
-
-/// Destructor for the C++ `AddPageTransaction` shell.
-///
-/// # Safety
-///
-/// `transaction` must be a properly aligned pointer to a valid `AddPageTransaction` that is not
-/// used again.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_add_page_transaction_destroy(
-    transaction: *mut AddPageTransaction<'_>,
-) {
-    // SAFETY: Per `# Safety`, `transaction` is valid and C++ never uses it again.
-    unsafe { ptr::drop_in_place(transaction) };
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()` with no
-///   conflicting Rust borrow of the state it guards live.
-/// * `transaction` must point to a valid active `AddPageTransaction` for `this` with no
-///   intervening mutating page-list operation since it began.
-/// * `p` must point to a valid non-empty `VmPageOrMarker` whose ownership is transferred and
-///   that satisfies [`VmCowPages::complete_add_page_locked`]'s page/reference ownership
-///   preconditions.
-/// * `deferred` must be null or point to an initialized `DeferredOps` constructed for `this`,
-///   exclusively accessed for the duration of the call, and pinned in memory until
-///   `rust_vm_cow_pages_deferred_ops_destroy` runs on it.
-/// * `out_old` must point to an empty `VmPageOrMarker` to receive the previous slot contents.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_complete_add_page_locked(
-    this: &VmCowPages,
-    transaction: &mut AddPageTransaction<'_>,
-    p: &mut VmPageOrMarker,
-    deferred: Option<Pin<&mut DeferredOps<'_>>>,
-    out_old: &mut VmPageOrMarker,
-) {
-    // SAFETY: Per `# Safety`, the caller holds `this.lock()` with no conflicting borrow live.
-    let mut token = unsafe { LockToken::new() };
-    let p = mem::replace(p, VmPageOrMarker::empty());
-    // SAFETY: The C++ caller upholds `complete_add_page_locked` preconditions. Per `# Safety` no
-    // Rust borrow of the page list of `this` is live, so no reference to the slot of
-    // `transaction`, to its node or to the list is.
-    *out_old = unsafe { this.complete_add_page_locked(&mut token, transaction, p, deferred) };
 }
 
 /// # Safety
@@ -15767,26 +16643,6 @@ unsafe extern "C" fn rust_vm_cow_pages_writeback_end_locked(
 /// # Safety
 ///
 /// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-/// * `deferred` must be a `DeferredOps` for `this`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_unmap_and_free_pages_locked(
-    this: &VmCowPages,
-    offset: u64,
-    len: u64,
-    deferred: Pin<&mut DeferredOps<'_>>,
-    out_freed_count: &mut u64,
-) -> Result<(), Status> {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
-    unsafe { this.unmap_and_free_pages_locked(&mut token, offset, len, deferred) }.map(|count| {
-        *out_freed_count = count;
-    })
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_pin_range_locked(
     this: &VmCowPages,
@@ -15968,14 +16824,6 @@ unsafe extern "C" fn rust_vm_cow_pages_page_source_type(
     cow: &VmCowPages,
 ) -> bindings::PageSourceType {
     cow.page_source_type().into()
-}
-
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_can_evict(cow: &VmCowPages) -> bool {
-    cow.can_evict()
 }
 
 /// # Safety

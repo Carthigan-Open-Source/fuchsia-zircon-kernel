@@ -521,8 +521,8 @@ mod tests {
             pmm::page_queues().move_to_reclaim_dont_need(committed_page);
         }
 
-        // SAFETY: `committed_page` is the page committed at offset 0 of `vmo` and has just been
-        // moved to a reclamation queue, which is the state the scanner reclaims pages from.
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
         let result =
             unsafe { cow_pages.reclaim_page(committed_page, 0, EvictionAction::FollowHint, None) };
         assert_true!(result.is_ok());
@@ -564,7 +564,9 @@ mod tests {
 
         expect_eq!(1u32, cow_pages.debug_get_populated_slots_count());
 
-        // SAFETY: `loaned_page` is the object-associated page at offset 0 of `vmo`.
+        // SAFETY: `vmo` is backed by a user pager (`make_partially_committed_pager_vmo`), so
+        // `cow_pages` can evict. The test holds no lock and runs on a thread that can block: it
+        // has just called `replace_page_with_loaned`, which takes the same locks.
         assert_ok!(unsafe { cow_pages.evict_loaned_page(loaned_page, 0) });
 
         expect_eq!(0u32, cow_pages.debug_get_populated_slots_count());
@@ -595,7 +597,10 @@ mod tests {
             stack_pin_init!(let compressor = compression.acquire_compressor());
             assert_ok!(compressor.as_mut().get().arm());
 
-            // SAFETY: `page` is the page committed at offset 0 of `vmo`.
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state above,
+            // and no `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+            // held in this test thread.
             let result = unsafe {
                 cow_pages.reclaim_page(
                     page,
@@ -629,7 +634,9 @@ mod tests {
 
         let page = vmo.debug_get_page(0).expect("vmo has a page at offset 0");
 
-        assert_true!(cow_pages.dedup_zero_page(page, 0));
+        // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+        // `ChainLockTransaction` is held in this test thread.
+        assert_true!(unsafe { cow_pages.dedup_zero_page(page, 0) });
 
         expect_eq!(0u32, cow_pages.debug_get_populated_slots_count());
     }
@@ -868,7 +875,10 @@ mod tests {
             stack_pin_init!(let compressor = compression.acquire_compressor());
             assert_ok!(compressor.as_mut().get().arm());
 
-            // SAFETY: `page` is the page at offset 0 of `hidden_parent`.
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state above,
+            // and no `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+            // held in this test thread.
             let result = unsafe {
                 hidden_parent.reclaim_page(
                     page,
@@ -1158,7 +1168,10 @@ mod tests {
             stack_pin_init!(let compressor = compression.acquire_compressor());
             assert_ok!(compressor.as_mut().get().arm());
 
-            // SAFETY: `page` is the page at offset 0 of `hidden_parent`.
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state above,
+            // and no `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+            // held in this test thread.
             let result = unsafe {
                 hidden_parent.reclaim_page(
                     page,
@@ -1226,7 +1239,9 @@ mod tests {
         expect_eq!(PAGE_SIZE_USIZE, vmo.get_attributed_memory().total_bytes());
 
         let page = hidden_parent.debug_get_page(0).expect("hidden parent has a page at offset 0");
-        assert_true!(hidden_parent.dedup_zero_page(page, 0));
+        // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+        // `ChainLockTransaction` is held in this test thread.
+        assert_true!(unsafe { hidden_parent.dedup_zero_page(page, 0) });
 
         // Note the disconnect between the continuously tracked populated slots count and
         // GetAttributedMemory.

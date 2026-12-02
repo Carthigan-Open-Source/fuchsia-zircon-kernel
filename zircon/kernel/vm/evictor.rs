@@ -251,7 +251,7 @@ impl PinnedDrop for Evictor {
 }
 
 fn reclaim_from_global_page_queues(
-    compression: Option<&VmCompression>,
+    use_compression: bool,
     eviction_level: EvictionLevel,
 ) -> Option<(Result<VmCowReclaimSuccess, VmCowReclaimFailure>, VmPagePtr)> {
     // Avoid evicting from the newest queue to prevent thrashing.
@@ -272,20 +272,24 @@ fn reclaim_from_global_page_queues(
         // A valid backlink always has a valid cow
         debug_assert!(backlink.cow.is_some());
         let cow = backlink.cow.as_ref().unwrap();
-        let res = if let Some(compression) = compression {
+        // The compressor is taken from the global instance here, rather than from an instance
+        // that the caller passes in, as that is the one `reclaim_page` requires.
+        let res = if use_compression && let Some(compression) = pmm::node().get_page_compression() {
             stack_pin_init!(let compressor_guard = compression.acquire_compressor());
             let compressor = compressor_guard.get();
             if compressor.arm().is_err() {
                 return None;
             }
-            // SAFETY: `backlink.page` and `backlink.offset` were returned by `peek_isolate` for
-            // `cow`, and `compressor` was just armed above.
+            // SAFETY: `compressor` was just armed into the `Ready` state above, is exclusively
+            // owned via `compressor_guard`, and belongs to `compression`, which is the global
+            // `pmm::node().get_page_compression()` instance. No `VmCowPages` lock, spinlock,
+            // current-thread lock, or `ChainLockTransaction` is held.
             unsafe {
                 cow.reclaim_page(backlink.page, backlink.offset, hint_action, Some(compressor))
             }
         } else {
-            // SAFETY: `backlink.page` and `backlink.offset` were returned by `peek_isolate` for
-            // `cow`.
+            // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread
+            // lock, or `ChainLockTransaction` is held.
             unsafe { cow.reclaim_page(backlink.page, backlink.offset, hint_action, None) }
         };
         return Some((res, backlink.page));
@@ -1009,7 +1013,7 @@ impl Evictor {
             }
             return None;
         }
-        reclaim_from_global_page_queues(compression, eviction_level)
+        reclaim_from_global_page_queues(compression.is_some(), eviction_level)
             .map(|(res, page)| (res, Some(page)))
     }
 }

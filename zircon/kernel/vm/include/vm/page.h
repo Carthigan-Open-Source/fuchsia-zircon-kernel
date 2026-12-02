@@ -70,10 +70,6 @@ struct vm_page {
       // Identifies which queue this page is in.
       uint8_t page_queue_priv;
 
-      ktl::atomic_ref<uint8_t> get_page_queue_ref() {
-        return ktl::atomic_ref<uint8_t>(page_queue_priv);
-      }
-
       // offset 0x2d
 
 #define VM_PAGE_OBJECT_PIN_COUNT_BITS 5

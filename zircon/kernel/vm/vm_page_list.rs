@@ -1798,6 +1798,49 @@ impl VmPageList {
         }
     }
 
+    /// Looks up the slot at `offset`, returning it as a raw pointer derived directly from the
+    /// node rather than through a `&mut VmPageOrMarker`.
+    ///
+    /// Callers that hold the returned pointer across later non-mutating lookups in `self` (such as
+    /// `VmCowPages::range_change_update_locked`) use this instead of [`Self::lookup_mut`] so those
+    /// lookups do not invalidate the pointer under the aliasing model.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// A returned pointer is non-null and aligned, and points to the initialized `VmPageOrMarker`
+    /// slot for `offset` inside the `VmPageListNode` that covers it. It is derived from the raw
+    /// node pointer that the tree holds, and not from a reference to the list, the node or the
+    /// slot. Creating and using shared references to the list, the node or its slots afterwards,
+    /// as non-mutating lookups and traversals do, therefore does not invalidate it.
+    ///
+    /// The node is a separate heap object that the tree owns through a pointer. It does not move
+    /// when other nodes are inserted or erased, and the returned pointer stays valid until the
+    /// node itself is erased from this list. A node is erased only when it holds no content, or
+    /// when the whole list is emptied. The operations that erase nodes are:
+    /// * [`Self::return_empty_slot`], [`Self::return_interval_slot`] and [`Self::remove_content`],
+    ///   also when another operation calls them: the interval operations
+    ///   ([`Self::add_zero_interval`], [`Self::populate_slots_in_interval`],
+    ///   [`Self::clip_interval_start`], [`Self::clip_interval_end`],
+    ///   [`Self::replace_page_with_zero_interval`] and [`Self::overwrite_zero_interval`]) and a
+    ///   [`Self::lookup_or_allocate`] or [`Self::lookup_or_allocate_ptr_raw`] that handles
+    ///   intervals;
+    /// * [`Self::remove_pages`] and the other `remove_pages*` traversals;
+    /// * [`Self::populate_slots_in_interval`] itself, and [`Self::merge_range_onto`] for both of
+    ///   the lists it is given;
+    /// * [`Self::remove_all_content`], [`Self::clear`], and dropping the list.
+    ///
+    /// The pointer gives no exclusive access by itself. Whoever reads through it must make sure
+    /// that no `&mut VmPageListNode` or `&mut VmPageOrMarker` that covers the slot is live, and
+    /// whoever writes through it that no reference at all to the node or to the slot is live
+    /// (such as the `&VmPageListNode` of a traversal that is calling back).
+    #[inline]
+    pub fn lookup_ptr(&mut self, offset: u64) -> Option<NonNull<VmPageOrMarker>> {
+        // SAFETY: `self` is exclusively borrowed, so no other reference to `*self`, its nodes, or
+        // its slots is live. No raw traversal of the list is active either: its callbacks may not
+        // materialize the `&mut VmPageList` this was called with.
+        unsafe { Self::lookup_slot_raw(self, offset) }
+    }
+
     /// Similar to `lookup_mut` but returns a `VmPageListCursor` that allows for iterating over any
     /// contiguous slots from the provided offset.
     #[inline]
@@ -1954,32 +1997,24 @@ impl VmPageList {
         offset: u64,
         interval_handling: IntervalHandling,
     ) -> (Option<&mut VmPageOrMarker>, bool) {
-        let (slot, is_in_interval) = self.lookup_or_allocate_ptr(offset, interval_handling);
-        // SAFETY: `lookup_or_allocate_ptr` returns either `None` or a pointer to a live slot in
-        // `self.list`, valid for the lifetime of `&mut self`, and no other reference to the slot
-        // is held by `self`.
+        // SAFETY: `self` is exclusively borrowed, so no other traversal or reference to `*self`
+        // is live.
+        let (slot, is_in_interval) =
+            unsafe { Self::lookup_or_allocate_ptr_raw(self, offset, interval_handling) };
+        // SAFETY: `lookup_or_allocate_ptr_raw` returns either `None` or a pointer to a live slot
+        // in `self.list`, valid for the lifetime of `&mut self`, and no other reference to the
+        // slot is held by `self`.
         (slot.map(|mut slot| unsafe { slot.as_mut() }), is_in_interval)
     }
 
-    /// Like [`Self::lookup_or_allocate`], but returns the slot as a raw pointer derived directly
-    /// from the node rather than through a `&mut VmPageOrMarker`, so that a caller which keeps
-    /// the slot pointer across later non-mutating lookups in `self` does not have its pointer
-    /// invalidated by them.
+    /// Raw-pointer variant of [`Self::lookup_or_allocate`] that returns the slot as a raw pointer
+    /// derived directly from the node and avoids materializing `&mut VmPageList` when
+    /// `interval_handling == IntervalHandling::NoIntervals`.
     ///
-    /// The returned pointer is valid until the next page-list operation that may free or move the
-    /// node holding the slot (such as `return_empty_slot` or `remove_pages`).
-    pub fn lookup_or_allocate_ptr(
-        &mut self,
-        offset: u64,
-        interval_handling: IntervalHandling,
-    ) -> (Option<NonNull<VmPageOrMarker>>, bool) {
-        // SAFETY: `self` is exclusively borrowed, so no other traversal or reference to `*self`
-        // is live.
-        unsafe { Self::lookup_or_allocate_ptr_raw(self, offset, interval_handling) }
-    }
-
-    /// Raw-pointer variant of [`Self::lookup_or_allocate_ptr`] that avoids materializing
-    /// `&mut VmPageList` when `interval_handling == IntervalHandling::NoIntervals`.
+    /// Because the pointer is not derived from a `&mut VmPageOrMarker`, a caller that keeps it
+    /// across later non-mutating lookups in `*this` (such as `VmCowPages::AddPageTransaction`)
+    /// does not have it invalidated by them. It is valid until the next page-list operation that
+    /// may free or move the node holding the slot (such as `return_empty_slot` or `remove_pages`).
     ///
     /// # Safety
     ///
@@ -5469,51 +5504,8 @@ extern "C" fn rust_vm_page_list_has_no_page_ref_or_marker(list: &VmPageList) -> 
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn rust_vm_page_list_return_empty_slot(list: &mut VmPageList, offset: u64) {
-    list.return_empty_slot(offset)
-}
-
-/// `out` must refer to an empty `VmPageOrMarker` that is not part of the list; the removed content
-/// is moved into it.
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_page_list_remove_content(
-    list: &mut VmPageList,
-    offset: u64,
-    out: &mut VmPageOrMarker,
-) {
-    *out = list.remove_content(offset);
-}
-
-#[unsafe(no_mangle)]
 extern "C" fn rust_vm_page_list_is_offset_in_interval(list: &VmPageList, offset: u64) -> bool {
     list.is_offset_in_interval(offset)
-}
-
-#[repr(C)]
-struct VmPageOrMarkerSlotAndBool {
-    slot: *mut VmPageOrMarker,
-    is_interval: bool,
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_page_list_lookup_or_allocate_internal(
-    list: &mut VmPageList,
-    offset: u64,
-) -> *mut VmPageOrMarker {
-    list.lookup_or_allocate_internal(offset)
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_page_list_lookup_or_allocate_check_for_interval(
-    list: &mut VmPageList,
-    offset: u64,
-    split_interval: bool,
-) -> VmPageOrMarkerSlotAndBool {
-    let (slot, is_interval) = list.lookup_or_allocate_check_for_interval(offset, split_interval);
-    VmPageOrMarkerSlotAndBool {
-        slot: slot.map_or(core::ptr::null_mut(), NonNull::as_ptr),
-        is_interval,
-    }
 }
 
 /// The C++ `VmPageList::BatchInserter` has the same layout as the Rust `BatchInserter`, so, as for

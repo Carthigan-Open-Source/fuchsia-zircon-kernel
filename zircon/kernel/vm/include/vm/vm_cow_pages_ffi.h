@@ -28,14 +28,8 @@ static_assert(offsetof(VmCowRange, len) == 8);
 
 void* cpp_vm_cow_pages_get_ref_counted(const VmCowPages* cow);
 void cpp_vm_cow_pages_free(VmCowPages* cow);
-bool cpp_vm_cow_pages_dedup_zero_page(VmCowPages* cow, vm_page_t* page, uint64_t offset);
-zx_status_t cpp_vm_cow_pages_evict_loaned_page(VmCowPages* cow, vm_page_t* page, uint64_t offset);
 bool cpp_vm_cow_pages_lock_is_held(const VmCowPages* cow);
 __PURE DiscardableVmoTracker* cpp_vm_cow_pages_discardable_tracker(const VmCowPages* cow);
-bool cpp_vm_cow_pages_reclaim_page(VmCowPages* cow, vm_page_t* page, uint64_t offset,
-                                   VmCowPages::EvictionAction eviction_action,
-                                   VmCompressor* compressor, VmCowReclaimSuccess* out_success,
-                                   VmCowReclaimFailure* out_failure);
 void* cpp_vm_cow_pages_get_lock(const VmCowPages* cow);
 // Invoke the VmObject::LookupFunction (VmCowPages::LookupReadableFunction) /
 // VmCowPages::DirtyRangeEnumerateFunction that |lookup_fn| / |dirty_range_fn| point at.
@@ -46,7 +40,6 @@ void cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t
                                                        uint64_t len, VmObject::RangeChangeOp op);
 void cpp_vm_cow_pages_resize_update_child_limits(VmCowPages* cow, uint64_t s);
 VmCowPages* cpp_vm_cow_pages_upgrade_from_raw(VmCowPages* cow);
-void cpp_vm_cow_pages_debug_dump_reclaim_counters();
 __PURE VmObjectPaged* cpp_vm_cow_pages_get_paged_backlink_locked(const VmCowPages* cow);
 
 void cpp_priority_changer_construct(ffi::Uninitialized<PriorityChanger>* out, VmCowPages* cow,

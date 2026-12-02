@@ -367,7 +367,12 @@ fn do_zero_scan(limit: u64) -> u64 {
         if let Some(backlink) = pmm::page_queues().pop_anonymous_zero_fork() {
             considered += 1;
             if let Some(cow) = backlink.cow.as_ref()
-                && cow.dedup_zero_page(backlink.page, backlink.offset)
+                && {
+                    // SAFETY: `do_zero_scan` is called only from the scanner loop in a blockable
+                    // context with no `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread
+                    // lock, or active `ChainLockTransaction` held.
+                    unsafe { cow.dedup_zero_page(backlink.page, backlink.offset) }
+                }
             {
                 deduped += 1;
             }

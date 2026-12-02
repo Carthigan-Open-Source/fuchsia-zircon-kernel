@@ -123,24 +123,29 @@ mod vmo_rs {
         }
     }
 
+    /// Evicts the loaned `page` at `offset` of `vmo`, returning whether it was evicted.
+    ///
     /// # Safety
     ///
-    /// `page` must be associated with a VM object.
+    /// As for `VmCowPages::evict_loaned_page`: the cow pages of `vmo` must be able to evict (a
+    /// user pager backs them), and the caller must be in a blockable context with no
+    /// `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or active
+    /// `ChainLockTransaction` held.
     unsafe fn evict_loaned_page(vmo: &VmObjectPaged, page: VmPagePtr, offset: u64) -> bool {
-        // SAFETY: Caller guarantees `page` is associated with a VM object.
-        let status = unsafe {
-            vmo.debug_get_cow_pages()
-                .expect("paged VMO has backing cow pages")
-                .evict_loaned_page(page, offset)
-        };
-        status.is_ok()
+        let cow_pages = vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages");
+        // SAFETY: Per `# Safety`, `cow_pages` can evict and the lock context is as required.
+        unsafe { cow_pages.evict_loaned_page(page, offset) }.is_ok()
     }
 
     /// Helper wrapper around reclaiming a page that returns the pages to the pmm.
     ///
     /// # Safety
     ///
-    /// The caller must know that it is sound to reclaim `page` at `offset`.
+    /// * If `compressor` is `Some(c)`, the caller must exclusively own `c` in the `Ready` state
+    ///   (armed via [`VmCompressor::arm`]), and `c` must belong to the global
+    ///   `pmm::node().get_page_compression()` instance.
+    /// * No `VmCowPages` lock, spinlock, current-thread lock, or active `ChainLockTransaction` may
+    ///   be held.
     unsafe fn reclaim_cow_pages(
         cow_pages: &VmCowPages,
         page: VmPagePtr,
@@ -151,7 +156,9 @@ mod vmo_rs {
         // If we've passed a compressor, it's expected we're testing compression.
         debug_assert!(compressor.is_none() || !cow_pages.can_evict());
 
-        // SAFETY: Caller knows it is sound to reclaim `page` at `offset`.
+        // SAFETY: Per `# Safety`, `compressor` (if `Some`) is exclusively owned in the `Ready`
+        // state from the global `VmCompression`, and no conflicting locks or chain-lock
+        // transaction are held.
         let reclaimed = unsafe { cow_pages.reclaim_page(page, offset, hint_action, compressor) };
         if let Ok(success) = reclaimed { success.num_pages } else { 0 }
     }
@@ -160,7 +167,9 @@ mod vmo_rs {
     ///
     /// # Safety
     ///
-    /// The caller must know that it is sound to reclaim `page` at `offset`.
+    /// * `page` must be a valid `OBJECT`-state page attached to `vmo`.
+    /// * No `VmCowPages` lock, spinlock, current-thread lock, or active `ChainLockTransaction` may
+    ///   be held.
     unsafe fn reclaim(
         vmo: &VmObjectPaged,
         page: VmPagePtr,
@@ -169,15 +178,16 @@ mod vmo_rs {
     ) -> u64 {
         // Move to 'DontNeed' unless the page is dirty, as dirty pages should never be in the
         // isolate queue.
-        // SAFETY: `page` is attached to `vmo`.
+        // SAFETY: Per `# Safety`, `page` is attached to `vmo`.
         if !unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) } {
-            // SAFETY: `page` is attached to `vmo`.
+            // SAFETY: Per `# Safety`, `page` is attached to `vmo`.
             unsafe {
                 pmm::page_queues().move_to_reclaim_dont_need(page);
             }
         }
         let cow_pages = vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages");
-        // SAFETY: Caller knows it is sound to reclaim `page` at `offset`.
+        // SAFETY: `compressor` is `None`, and per `# Safety` no conflicting locks or chain-lock
+        // transaction are held.
         unsafe { reclaim_cow_pages(&cow_pages, page, offset, hint_action, None) }
     }
 
@@ -185,7 +195,11 @@ mod vmo_rs {
     ///
     /// # Safety
     ///
-    /// The caller must know that it is sound to reclaim `page` at `offset`.
+    /// * The caller must exclusively own `compressor` in the `Ready` state (armed via
+    ///   [`VmCompressor::arm`]), and `compressor` must belong to the global
+    ///   `pmm::node().get_page_compression()` instance.
+    /// * No `VmCowPages` lock, spinlock, current-thread lock, or active `ChainLockTransaction` may
+    ///   be held.
     unsafe fn compress_page(
         vmo: &VmObjectPaged,
         page: VmPagePtr,
@@ -196,7 +210,8 @@ mod vmo_rs {
         let cow_pages = vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages");
         // Reclamation won't compress if eviction is possible.
         debug_assert!(!cow_pages.can_evict());
-        // SAFETY: Caller knows it is sound to reclaim `page` at `offset`.
+        // SAFETY: Per `# Safety`, `compressor` is exclusively owned in the `Ready` state from the
+        // global `VmCompression`, and no conflicting locks or chain-lock transaction are held.
         unsafe { reclaim_cow_pages(&cow_pages, page, offset, hint_action, Some(compressor)) }
     }
 
@@ -1935,13 +1950,17 @@ mod vmo_rs {
 
         // Dedupe the first page.
         let cow = vmo.debug_get_cow_pages().unwrap();
-        assert_true!(cow.dedup_zero_page(page, 0));
+        // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+        // `ChainLockTransaction` is held in this test thread.
+        assert_true!(unsafe { cow.dedup_zero_page(page, 0) });
         expect_true!(vmo.get_attributed_memory() == make_private_attribution_counts(PAGE_SIZE, 0));
         expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
 
         // Dedupe the second page.
         let (page, _pa) = unwrap_ok!(vmo.get_page_blocking(PAGE_SIZE, 0));
-        assert_true!(cow.dedup_zero_page(page, PAGE_SIZE));
+        // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+        // `ChainLockTransaction` is held in this test thread.
+        assert_true!(unsafe { cow.dedup_zero_page(page, PAGE_SIZE) });
         expect_true!(vmo.get_attributed_memory() == AttributionCounts::zero());
         expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
 
@@ -2147,7 +2166,8 @@ mod vmo_rs {
         let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
         // SAFETY: `page` is attached to `vmo`.
         expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
-        // SAFETY: It is sound to reclaim `page` at offset 0.
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
         let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
         expect_true!(reclaimed.is_err());
 
@@ -2165,7 +2185,8 @@ mod vmo_rs {
         }
 
         // Should be able to discard now.
-        // SAFETY: It is sound to reclaim `page` at offset 0.
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
         let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
         assert_true!(reclaimed.is_ok());
         expect_eq!(k_size / PAGE_SIZE, reclaimed.as_ref().unwrap().num_pages);
@@ -2251,7 +2272,8 @@ mod vmo_rs {
         }
 
         let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
-        // SAFETY: It is sound to reclaim `page` at offset 0.
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
         let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
         assert_true!(reclaimed.is_ok());
         expect_eq!(k_size / PAGE_SIZE, reclaimed.as_ref().unwrap().num_pages);
@@ -2294,7 +2316,8 @@ mod vmo_rs {
                     // Discarded pages won't show up under locked or unlocked counts.
                     let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
                     let cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
-                    // SAFETY: It is sound to reclaim `page` at offset 0.
+                    // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock,
+                    // current-thread lock, or `ChainLockTransaction` is held in this test thread.
                     let reclaimed =
                         unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
                     assert_true!(reclaimed.is_ok());
@@ -2349,7 +2372,9 @@ mod vmo_rs {
         expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
 
         // Should not be able to evict a dirty page.
-        // SAFETY: It is sound to attempt to reclaim `page` at offset 0.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
         assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 0);
         expect_true!(
             make_private_attribution_counts(PAGE_SIZE, 0)
@@ -2376,7 +2401,9 @@ mod vmo_rs {
         expect_eq!(0, queue.unwrap());
 
         // Eviction should fail still because we hinted AlwaysNeed previously.
-        // SAFETY: It is sound to attempt to reclaim `page` at offset 0.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
         assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 0);
         expect_true!(
             make_private_attribution_counts(PAGE_SIZE, 0)
@@ -2390,7 +2417,9 @@ mod vmo_rs {
         expect_eq!(0, queue.unwrap());
 
         // Eviction should succeed if we ignore the hint.
-        // SAFETY: It is sound to reclaim `page` at offset 0.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
         assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::IgnoreHint) }, 1);
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory_in_range(0, PAGE_SIZE));
 
@@ -2427,7 +2456,9 @@ mod vmo_rs {
         expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
 
         // Should not be able to evict a dirty page.
-        // SAFETY: It is sound to attempt to reclaim `page` at offset 0.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
         assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 0);
         expect_true!(
             make_private_attribution_counts(PAGE_SIZE, 0)
@@ -2646,7 +2677,9 @@ mod vmo_rs {
         expect_gt!(pmm::page_queues().queue_counts().pager_backed_dirty, 0);
 
         // Should not be able to evict a dirty page.
-        // SAFETY: It is sound to reclaim `page` at offset 0.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
         assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 0);
         expect_true!(
             make_private_attribution_counts(PAGE_SIZE, 0)
@@ -2685,7 +2718,9 @@ mod vmo_rs {
         expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
 
         // Should not be able to evict a dirty page.
-        // SAFETY: It is sound to reclaim `page` at offset 0.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
         assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 0);
         expect_true!(
             make_private_attribution_counts(PAGE_SIZE, 0)
@@ -2700,7 +2735,9 @@ mod vmo_rs {
         expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
 
         // Should not be able to evict a dirty page.
-        // SAFETY: It is sound to attempt to reclaim `page` at offset 0.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
         assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 0);
         expect_true!(
             make_private_attribution_counts(PAGE_SIZE, 0)
@@ -2715,7 +2752,9 @@ mod vmo_rs {
         expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
 
         // Should not be able to evict a dirty page.
-        // SAFETY: It is sound to reclaim `page` at offset 0.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
         assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 0);
         expect_true!(
             make_private_attribution_counts(PAGE_SIZE, 0)
@@ -2756,7 +2795,9 @@ mod vmo_rs {
         expect_eq!(0, queue);
 
         // We should now be able to evict the page.
-        // SAFETY: It is sound to reclaim `page` at offset 0.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
         assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 1);
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory_in_range(0, PAGE_SIZE));
     }
@@ -3204,7 +3245,9 @@ mod vmo_rs {
         expect_eq!(0, queue);
 
         // We should not be able to evict the page.
-        // SAFETY: `pages[0]` is attached to `vmo` at offset 0.
+        // SAFETY: `pages[0]` is an `OBJECT`-state page attached to `vmo`, and no
+        // `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+        // held in this test thread.
         assert_lt!(unsafe { reclaim(&vmo, pages[0], 0, EvictionAction::FollowHint) }, 2);
         expect_true!(
             make_private_attribution_counts(PAGE_SIZE, 0)
@@ -3224,7 +3267,9 @@ mod vmo_rs {
         expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(pages[0]) });
 
         // We should still not be able to evict the page, the AlwaysNeed hint is sticky.
-        // SAFETY: `pages[0]` is attached to `vmo` at offset 0.
+        // SAFETY: `pages[0]` is an `OBJECT`-state page attached to `vmo`, and no
+        // `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+        // held in this test thread.
         assert_lt!(unsafe { reclaim(&vmo, pages[0], 0, EvictionAction::FollowHint) }, 2);
         expect_true!(
             make_private_attribution_counts(PAGE_SIZE, 0)
@@ -3254,7 +3299,9 @@ mod vmo_rs {
         expect_eq!(0, queue);
 
         // We should be able to evict first page when told to override the hint.
-        // SAFETY: `pages[0]` is attached to `vmo` at offset 0.
+        // SAFETY: `pages[0]` is an `OBJECT`-state page attached to `vmo`, and no
+        // `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+        // held in this test thread.
         assert_ge!(unsafe { reclaim(&vmo, pages[0], 0, EvictionAction::IgnoreHint) }, 1);
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory_in_range(0, PAGE_SIZE));
 
@@ -3365,7 +3412,9 @@ mod vmo_rs {
         expect_eq!(0, queue);
 
         // Evicting the page should fail.
-        // SAFETY: `pages[0]` is attached to `vmo` at offset 0.
+        // SAFETY: `pages[0]` is an `OBJECT`-state page attached to `vmo`, and no
+        // `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+        // held in this test thread.
         assert_lt!(unsafe { reclaim(&vmo, pages[0], 0, EvictionAction::FollowHint) }, 2);
         expect_true!(
             make_private_attribution_counts(PAGE_SIZE, 0)
@@ -3405,7 +3454,9 @@ mod vmo_rs {
         expect_eq!(0, queue);
 
         // Evicting the page should fail.
-        // SAFETY: `pages[0]` is attached to `vmo` at offset 0.
+        // SAFETY: `pages[0]` is an `OBJECT`-state page attached to `vmo`, and no
+        // `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+        // held in this test thread.
         assert_lt!(unsafe { reclaim(&vmo, pages[0], 0, EvictionAction::FollowHint) }, 2);
         expect_true!(
             make_private_attribution_counts(PAGE_SIZE, 0)
@@ -3547,22 +3598,24 @@ mod vmo_rs {
         assert_true!(unsafe { page2.is_loaned() });
 
         // Shouldn't be able to evict pages from the wrong VMO.
-        // SAFETY: `page2` is associated with `vmo2`.
+        // SAFETY: For this and the calls below, `vmo` and `vmo2` are backed by a user pager
+        // (`make_committed_pager_vmo`), and the test holds no lock and runs on a thread that can
+        // block (it commits and pins pages).
         assert_false!(unsafe { evict_loaned_page(&vmo, page2, 0) });
-        // SAFETY: `page` is associated with `vmo`.
+        // SAFETY: As above.
         assert_false!(unsafe { evict_loaned_page(&vmo2, page, 0) });
 
         // Evicting a loaned page should drop the number of committed pages.
         expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo2.get_attributed_memory());
         expect_true!(verify_continuous_attribution_bytes(vmo2.vmo(), PAGE_SIZE));
-        // SAFETY: `page2` is associated with `vmo2`.
+        // SAFETY: As above.
         assert_true!(unsafe { evict_loaned_page(&vmo2, page2, 0) });
         expect_true!(AttributionCounts::zero() == vmo2.get_attributed_memory());
         expect_true!(verify_continuous_attribution_bytes(vmo2.vmo(), 0));
 
         // Pinned pages should not be evictable.
         expect_ok!(vmo.commit_range_pinned(0, PAGE_SIZE, false));
-        // SAFETY: `page` is associated with `vmo`.
+        // SAFETY: As above.
         assert_false!(unsafe { evict_loaned_page(&vmo, page, 0) });
         vmo.unpin(0, PAGE_SIZE);
     }
@@ -3728,7 +3781,9 @@ mod vmo_rs {
         // Reclamation should drop the number of committed pages.
         expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo.get_attributed_memory());
         expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
-        // SAFETY: It is sound to reclaim `page` at offset 0.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
         assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 1);
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
         expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), 0));
@@ -3740,7 +3795,9 @@ mod vmo_rs {
         ));
 
         expect_ok!(vmo.commit_range_pinned(0, alloc_size / 2, false));
-        // SAFETY: It is sound to reclaim `pages[0]` at offset 0.
+        // SAFETY: `pages[0]` is an `OBJECT`-state page attached to `vmo`, and no
+        // `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+        // held in this test thread.
         assert_le!(unsafe { reclaim(&vmo, pages[0], 0, EvictionAction::FollowHint) }, 2);
         vmo.unpin(0, alloc_size / 2);
 
@@ -3755,7 +3812,8 @@ mod vmo_rs {
             expect_false!(unsafe { PageQueues::is_page_reclaimable(page) });
         }
 
-        // SAFETY: It is sound to reclaim `pages[0]` at offset 0.
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
         let reclaimed = unsafe {
             vmo.debug_get_cow_pages().expect("paged VMO has backing cow pages").reclaim_page(
                 pages[0],
@@ -3922,7 +3980,9 @@ mod vmo_rs {
         expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
 
         // The page is clean. We should be able to dedup the page.
-        expect_true!(vmo.debug_get_cow_pages().unwrap().dedup_zero_page(page, 0));
+        // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+        // `ChainLockTransaction` is held in this test thread.
+        expect_true!(unsafe { vmo.debug_get_cow_pages().unwrap().dedup_zero_page(page, 0) });
 
         // No committed pages remaining.
         expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory());
@@ -3938,7 +3998,9 @@ mod vmo_rs {
         expect_true!(unsafe { pmm::page_queues().debug_page_is_pager_backed_dirty(page) });
 
         // We should not be able to dedup the page.
-        expect_false!(vmo.debug_get_cow_pages().unwrap().dedup_zero_page(page, 0));
+        // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+        // `ChainLockTransaction` is held in this test thread.
+        expect_false!(unsafe { vmo.debug_get_cow_pages().unwrap().dedup_zero_page(page, 0) });
         expect_true!(make_private_attribution_counts(PAGE_SIZE, 0) == vmo.get_attributed_memory());
         expect_true!(verify_continuous_attribution_bytes(vmo.vmo(), PAGE_SIZE));
     }
@@ -4916,7 +4978,10 @@ mod vmo_rs {
                     stack_pin_init!(let compressor = compression.acquire_compressor());
                     assert_ok!(compressor.as_mut().get().arm());
 
-                    // SAFETY: `page` is the page at offset 0 of `hidden_parent`.
+                    // SAFETY: `compressor` was acquired from the global
+                    // `pmm::node().get_page_compression()` instance and armed into the `Ready`
+                    // state above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+                    // `ChainLockTransaction` is held in this test thread.
                     let result = unsafe {
                         hidden_parent.reclaim_page(
                             page,
@@ -5035,7 +5100,10 @@ mod vmo_rs {
             stack_pin_init!(let compressor = compression.acquire_compressor());
             assert_ok!(compressor.as_mut().get().arm());
 
-            // SAFETY: It is sound to reclaim `page` at `i * PAGE_SIZE`.
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
             let reclaimed = unsafe {
                 compress_page(
                     &vmo,
@@ -5144,7 +5212,10 @@ mod vmo_rs {
         {
             stack_pin_init!(let compressor = compression.acquire_compressor());
             assert_ok!(compressor.as_mut().get().arm());
-            // SAFETY: It is sound to reclaim `page` at offset 0.
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
             let reclaimed = unsafe {
                 compress_page(&vmo, page, 0, EvictionAction::FollowHint, compressor.as_mut().get())
             };
@@ -5195,7 +5266,10 @@ mod vmo_rs {
         {
             stack_pin_init!(let compressor = compression.acquire_compressor());
             assert_ok!(compressor.as_mut().get().arm());
-            // SAFETY: It is sound to reclaim `page` at offset 0.
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
             let reclaimed = unsafe {
                 reclaim_cow_pages(
                     &hidden_root,
@@ -5284,7 +5358,10 @@ mod vmo_rs {
             // Attempt to reclaim the page in the hidden parent. As the clone is a fully committed
             // and mapped VMO this should *not* cause any of its pages to be unmapped. If it did
             // this violate the requirement that kernel mappings are always pinned and mapped.
-            // SAFETY: It is sound to reclaim `page` at offset 0.
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
             let reclaimed = unsafe {
                 reclaim_cow_pages(
                     &hidden_root,
@@ -5338,8 +5415,11 @@ mod vmo_rs {
         let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
         {
             stack_pin_init!(let compressor = compression.acquire_compressor());
-            expect_ok!(compressor.as_mut().get().arm());
-            // SAFETY: It is sound to reclaim `page` at offset 0.
+            assert_ok!(compressor.as_mut().get().arm());
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
             assert_eq!(
                 unsafe {
                     compress_page(
@@ -5366,8 +5446,11 @@ mod vmo_rs {
         let (page, _) = unwrap_ok!(vmo.get_page_blocking(PAGE_SIZE, 0));
         {
             stack_pin_init!(let compressor = compression.acquire_compressor());
-            expect_ok!(compressor.as_mut().get().arm());
-            // SAFETY: It is sound to reclaim `page` at `PAGE_SIZE`.
+            assert_ok!(compressor.as_mut().get().arm());
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
             assert_eq!(
                 unsafe {
                     compress_page(
@@ -5426,7 +5509,8 @@ mod vmo_rs {
 
         // Cannot discard when locked.
         let cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
-        // SAFETY: It is sound to attempt to reclaim `page` at offset 0.
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
         let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
         expect_true!(reclaimed.is_err());
         expect_true!(make_private_attribution_counts(size, 0) == vmo.get_attributed_memory());
@@ -5448,7 +5532,8 @@ mod vmo_rs {
         let mut reclamation_count = vmo.reclamation_event_count();
 
         // Should be able to discard now.
-        // SAFETY: It is sound to reclaim `page` at offset 0.
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
         let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
         assert_true!(reclaimed.is_ok());
         expect_eq!(size / PAGE_SIZE, reclaimed.unwrap().num_pages);
@@ -5487,7 +5572,8 @@ mod vmo_rs {
         reclamation_count = vmo.reclamation_event_count();
 
         // Cannot discard a vmo with pinned pages.
-        // SAFETY: It is sound to attempt to reclaim `page` at offset 0.
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
         let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
         expect_true!(reclaimed.is_err());
         expect_eq!(new_size, vmo.size());
@@ -5504,7 +5590,8 @@ mod vmo_rs {
             // SAFETY: `page` is attached to `vmo`.
             expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) }.is_some());
         }
-        // SAFETY: It is sound to reclaim `page` at offset 0.
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
         let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
         assert_true!(reclaimed.is_ok());
         expect_eq!(size / PAGE_SIZE, reclaimed.unwrap().num_pages);
@@ -5539,7 +5626,8 @@ mod vmo_rs {
             unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, VmObjectPaged::RESIZABLE, size,));
         let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, fault::flag::SW_FAULT));
         let cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
-        // SAFETY: It is sound to attempt to reclaim `page` at offset 0.
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
         let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
         expect_true!(reclaimed.is_err());
         expect_eq!(0, vmo.reclamation_event_count());
@@ -5610,7 +5698,8 @@ mod vmo_rs {
         expect_ok!(vmo.unlock_range(0, size));
         let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
         let cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
-        // SAFETY: It is sound to reclaim `page` at offset 0.
+        // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock, current-thread lock,
+        // or `ChainLockTransaction` is held in this test thread.
         let reclaimed = unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
         assert_true!(reclaimed.is_ok());
         expect_eq!(size / PAGE_SIZE, reclaimed.unwrap().num_pages);
@@ -5722,8 +5811,11 @@ mod vmo_rs {
         let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
         {
             stack_pin_init!(let compressor = compression.acquire_compressor());
-            expect_ok!(compressor.as_mut().get().arm());
-            // SAFETY: It is sound to reclaim `page` at offset 0.
+            assert_ok!(compressor.as_mut().get().arm());
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
             expect_eq!(
                 unsafe {
                     compress_page(
@@ -5756,8 +5848,11 @@ mod vmo_rs {
         let (page, _) = unwrap_ok!(vmo.get_page_blocking(0, 0));
         {
             stack_pin_init!(let compressor = compression.acquire_compressor());
-            expect_ok!(compressor.as_mut().get().arm());
-            // SAFETY: It is sound to reclaim `page` at offset 0.
+            assert_ok!(compressor.as_mut().get().arm());
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
             expect_eq!(
                 unsafe {
                     compress_page(
@@ -5853,8 +5948,11 @@ mod vmo_rs {
 
         {
             stack_pin_init!(let compressor = compression.acquire_compressor());
-            expect_ok!(compressor.as_mut().get().arm());
-            // SAFETY: It is sound to reclaim `page` at offset 0.
+            assert_ok!(compressor.as_mut().get().arm());
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
             expect_eq!(
                 unsafe {
                     compress_page(
@@ -5918,7 +6016,9 @@ mod vmo_rs {
         expect_true!(unsafe { pmm::page_queues().debug_page_is_high_priority(page) });
 
         // Attempting to reclaim should fail.
-        // SAFETY: It is sound to attempt to reclaim `page` at offset 0.
+        // SAFETY: `page` is an `OBJECT`-state page attached to `vmo`, and no `VmCowPages`
+        // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held in this
+        // test thread.
         assert_eq!(unsafe { reclaim(&vmo, page, 0, EvictionAction::FollowHint) }, 0);
 
         // Switch to a regular anonymous VMO.
@@ -5937,14 +6037,19 @@ mod vmo_rs {
         let page = unwrap_some!(vmo.debug_get_page(0));
 
         // Deduping as zero should fail.
-        expect_false!(vmo.debug_get_cow_pages().unwrap().dedup_zero_page(page, 0));
+        // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+        // `ChainLockTransaction` is held in this test thread.
+        expect_false!(unsafe { vmo.debug_get_cow_pages().unwrap().dedup_zero_page(page, 0) });
         expect_true!(Some(page) == vmo.debug_get_page(0));
 
         // If we have a compressor, then compressing should also fail.
         if let Some(compression) = pmm::node().get_page_compression() {
             stack_pin_init!(let compressor = compression.acquire_compressor());
-            expect_ok!(compressor.as_mut().get().arm());
-            // SAFETY: It is sound to attempt to reclaim `page` at offset 0.
+            assert_ok!(compressor.as_mut().get().arm());
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
             expect_eq!(
                 unsafe {
                     compress_page(
@@ -5987,8 +6092,11 @@ mod vmo_rs {
         let (page, _) = unwrap_ok!(vmo.get_page_blocking(PAGE_SIZE, 0));
         {
             stack_pin_init!(let compressor = compression.acquire_compressor());
-            expect_ok!(compressor.as_mut().get().arm());
-            // SAFETY: It is sound to reclaim `page` at `PAGE_SIZE`.
+            assert_ok!(compressor.as_mut().get().arm());
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
             assert_true!(
                 unsafe {
                     compress_page(
@@ -6164,7 +6272,9 @@ mod vmo_rs {
                 vmo.debug_get_cow_pages().expect("vmo has cow pages").debug_get_parent()
             );
             let page = unwrap_some!(hidden_parent.debug_get_page(PAGE_SIZE));
-            expect_true!(hidden_parent.dedup_zero_page(page, PAGE_SIZE));
+            // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            expect_true!(unsafe { hidden_parent.dedup_zero_page(page, PAGE_SIZE) });
 
             // If deduped there should be no content attributed to either leaf VMO.
             expect_eq!(
@@ -6515,7 +6625,9 @@ mod vmo_rs {
         let hidden_parent =
             unwrap_some!(unwrap_some!(vmo.debug_get_cow_pages()).debug_get_parent());
         let page = unwrap_some!(hidden_parent.debug_get_page(0));
-        assert_true!(hidden_parent.dedup_zero_page(page, 0));
+        // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+        // `ChainLockTransaction` is held in this test thread.
+        assert_true!(unsafe { hidden_parent.dedup_zero_page(page, 0) });
         assert_true!(hidden_parent.debug_is_marker(0));
 
         // Cloning `vmo` again attaches `clone` directly to `hidden_parent` (3 children) and
@@ -6642,7 +6754,9 @@ mod vmo_rs {
             let hidden_parent =
                 unwrap_some!(unwrap_some!(vmo.debug_get_cow_pages()).debug_get_parent());
             let page = unwrap_some!(hidden_parent.debug_get_page(0));
-            assert_true!(hidden_parent.dedup_zero_page(page, 0));
+            // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
+            assert_true!(unsafe { hidden_parent.dedup_zero_page(page, 0) });
             assert_true!(hidden_parent.debug_is_marker(0));
 
             let user_memory = unwrap_some!(UserMemory::create_from_vmo(
@@ -6813,7 +6927,10 @@ mod vmo_rs {
             stack_pin_init!(let compressor = compression.acquire_compressor());
             assert_ok!(compressor.as_mut().get().arm());
             // Attempt to reclaim the page in the hidden parent.
-            // SAFETY: `page` is at offset 0 of `hidden_root`.
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
             let reclaimed = unsafe {
                 reclaim_cow_pages(
                     &hidden_root,
@@ -6897,7 +7014,10 @@ mod vmo_rs {
             stack_pin_init!(let compressor = compression.acquire_compressor());
             assert_ok!(compressor.as_mut().get().arm());
 
-            // SAFETY: `page` is at offset 0 of `cow_pages_hidden`.
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
             let reclaimed = unsafe {
                 reclaim_cow_pages(
                     &cow_pages_hidden,
@@ -6982,7 +7102,10 @@ mod vmo_rs {
             stack_pin_init!(let compressor = compression.acquire_compressor());
             assert_ok!(compressor.as_mut().get().arm());
 
-            // SAFETY: `page` is at offset 0 of `cow_pages_hidden`.
+            // SAFETY: `compressor` was acquired from the global
+            // `pmm::node().get_page_compression()` instance and armed into the `Ready` state
+            // above, and no `VmCowPages` lock, spinlock, current-thread lock, or
+            // `ChainLockTransaction` is held in this test thread.
             let reclaimed = unsafe {
                 reclaim_cow_pages(
                     &cow_pages_hidden,
@@ -7076,7 +7199,9 @@ mod vmo_rs {
             .and_then(|cow| cow.debug_get_parent())
             .ok_or(Status::INTERNAL)?;
         let page = hidden.debug_get_page(0).ok_or(Status::INTERNAL)?;
-        if !hidden.dedup_zero_page(page, 0) {
+        // SAFETY: Test helper invoked only on test threads with no `VmCowPages` lock,
+        // `paged_vmo_lock`, spinlock, current-thread lock, or `ChainLockTransaction` held.
+        if !unsafe { hidden.dedup_zero_page(page, 0) } {
             return Err(Status::INTERNAL);
         }
         Ok(HiddenMarkerFixture { _root: root, c1: c1_paged, c2: c2_paged, hidden })
@@ -7406,7 +7531,9 @@ mod vmo_rs {
 
         // Dedup the page in the hidden node to a zero marker that both children can see.
         let page = unwrap_some!(hidden.debug_get_page(0));
-        assert_true!(hidden.dedup_zero_page(page, 0));
+        // SAFETY: No `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock, or
+        // `ChainLockTransaction` is held in this test thread.
+        assert_true!(unsafe { hidden.dedup_zero_page(page, 0) });
         assert_true!(hidden.debug_is_marker(0));
         assert_eq!(1u32, hidden.debug_get_marker_share_count(0));
 

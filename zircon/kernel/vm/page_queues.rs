@@ -274,7 +274,15 @@ struct LruIsolate {
 }
 
 impl LruIsolate {
-    const fn new() -> Self {
+    /// Creates an empty `LruIsolate` batch.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that [`Self::flush`] and [`Drop::drop`] on the returned `LruIsolate`
+    /// only execute in blockable thread context when no `VmCowPages` lock, spinlock,
+    /// current-thread lock, or active `ChainLockTransaction` is held (flushing may block during
+    /// compression and acquire VMO locks).
+    const unsafe fn new() -> Self {
         Self {
             lru_action: LruAction::None,
             items: [const { MaybeUninit::uninit() }; MAX_DEFERRED_COUNT],
@@ -424,8 +432,10 @@ impl LruIsolate {
             .position(|item| unsafe { item.assume_init_ref() }.action == ListAction::Reclaim)
             .unwrap_or(count);
         if first_reclaim > 0 {
-            // SAFETY: `0..first_reclaim` is a subrange of `0..count`, and these initialized slots
-            // have not yet been consumed.
+            // SAFETY: `0..first_reclaim` is a subrange of `0..count`, these initialized slots have
+            // not yet been consumed, `compressor` is `None`, and by `LruIsolate::new`'s `# Safety`
+            // no `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+            // held.
             unsafe {
                 self.flush_range(0..first_reclaim, None);
             }
@@ -440,13 +450,19 @@ impl LruIsolate {
             {
                 pin_init::stack_pin_init!(let compressor_guard = comp.acquire_compressor());
                 // SAFETY: `first_reclaim..count` is a subrange of `0..count` disjoint from
-                // `0..first_reclaim`, so these initialized slots have not yet been consumed.
+                // `0..first_reclaim`, these initialized slots have not yet been consumed,
+                // `compressor_guard` exclusively owns an idle compressor from the global
+                // `pmm::get_page_compression()` instance, and by `LruIsolate::new`'s `# Safety` no
+                // `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+                // held.
                 unsafe {
                     self.flush_range(first_reclaim..count, Some(compressor_guard.get()));
                 }
             } else {
                 // SAFETY: `first_reclaim..count` is a subrange of `0..count` disjoint from
-                // `0..first_reclaim`, so these initialized slots have not yet been consumed.
+                // `0..first_reclaim`, these initialized slots have not yet been consumed,
+                // `compressor` is `None`, and by `LruIsolate::new`'s `# Safety` no `VmCowPages`
+                // lock, spinlock, current-thread lock, or `ChainLockTransaction` is held.
                 unsafe {
                     self.flush_range(first_reclaim..count, None);
                 }
@@ -456,12 +472,15 @@ impl LruIsolate {
 
     /// Performs the pending operations for the items in `range`, consuming and dropping them.
     ///
-    /// Requires that no spinlocks or VMO locks are held by the caller.
-    ///
     /// # Safety
     ///
-    /// Caller must ensure every slot in `self.items[range]` is currently initialized and that
-    /// `flush_range` is called at most once for each initialized slot before it is re-initialized.
+    /// * Every slot in `self.items[range]` must be currently initialized, and `flush_range` must
+    ///   be called at most once for each initialized slot before it is re-initialized.
+    /// * If `compressor` is `Some(c)`, the caller must exclusively own `c`, `c` must be idle
+    ///   (armable via [`VmCompressor::arm`]), and `c` must belong to the global
+    ///   `pmm::get_page_compression()` instance.
+    /// * No `VmCowPages` lock, spinlock, current-thread lock, or active `ChainLockTransaction` may
+    ///   be held (blockable thread context; reclamation may block and acquire VMO locks).
     unsafe fn flush_range(
         &mut self,
         range: core::ops::Range<usize>,
@@ -494,9 +513,10 @@ impl LruIsolate {
                     // all the refptrs as well.
                     continue;
                 }
-                // SAFETY: `item.cow` is a live `RefPtr<VmCowPages>`, `item.page` points to a valid
-                // PMM `VmPage`, and `reclaim_page` acquires `item.cow`'s lock to validate whether
-                // `page` is still at `offset`.
+                // SAFETY: Per `# Safety`, `compressor` (if `Some`) is exclusively owned, belongs to
+                // the global `VmCompression`, and was just armed into the `Ready` state above; no
+                // `VmCowPages` lock, spinlock, current-thread lock, or `ChainLockTransaction` is
+                // held.
                 let reclaimed = unsafe {
                     item.cow.reclaim_page(
                         item.page,
@@ -1434,7 +1454,10 @@ impl PageQueues {
         // collected per batch is limited to avoid excessive stack usage.
         // The deferred_list is declared here as it is expensive to construct/destruct and we would
         // like to reuse it between iterations.
-        let mut deferred_list = LruIsolate::new();
+        // SAFETY: `process_lru_queue` runs in blockable thread context with no `VmCowPages` lock,
+        // spinlock, current-thread lock, or `ChainLockTransaction` held at `deferred_list.flush()`
+        // or when `deferred_list` drops on function exit.
+        let mut deferred_list = unsafe { LruIsolate::new() };
 
         // Only accumulate pages to try to replace with loaned pages if loaned pages are available
         // and we're allowed to borrow at this code location. We check is_borrowing_active()
@@ -2542,6 +2565,14 @@ impl PageQueues {
     /// # Safety
     ///
     /// Caller must guarantee `page` is valid and in the loaned state with `state()` not changing.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// If `Some(backlink)` is returned and `backlink.cow` is `Some(cow)`, then `cow.can_evict()`
+    /// holds: loaned pages are only inserted via `VmCowPages::replace_page_locked`
+    /// (`alloc_loaned_page`), which requires `can_borrow()` (implying `can_evict()`, immutable
+    /// over the `VmCowPages`'s lifetime), and loaned pages reside only in that non-hidden root
+    /// VMO.
     pub unsafe fn get_cow_for_loaned_page(&self, page: VmPagePtr) -> Option<VmoBacklink> {
         // SAFETY: Caller guarantees `page` is a valid loaned page with `state()` not changing.
         let raw = unsafe { page.as_ref() };
@@ -3292,22 +3323,6 @@ unsafe fn slice_from_raw_parts_or_empty<'a, T>(ptr: *const T, count: usize) -> &
     }
 }
 
-/// FFI wrapper for [`PageQueues::compress_failed`].
-///
-/// # Safety
-///
-/// `page` must be a valid pointer meeting the preconditions of [`PageQueues::compress_failed`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_page_queues_compress_failed(
-    queues: &PageQueues,
-    page: *mut vm_page_t,
-) {
-    // SAFETY: Caller guarantees `page` is a valid `vm_page_t` pointer.
-    let page_ptr = unsafe { VmPagePtr::from_ffi_unchecked(page) };
-    // SAFETY: Caller upholds `compress_failed` preconditions.
-    unsafe { queues.compress_failed(page_ptr) };
-}
-
 /// FFI wrapper for [`PageQueues::change_object_offset_array`].
 ///
 /// # Safety
@@ -3331,21 +3346,6 @@ pub unsafe extern "C" fn rust_page_queues_change_object_offset_array(
         let pages_slice = slice_from_raw_parts_or_empty(pages as *const VmPagePtr, count);
         let offsets_slice = slice_from_raw_parts_or_empty(offsets, count);
         queues.change_object_offset_array(pages_slice, &*cow, offsets_slice);
-    }
-}
-
-/// FFI wrapper for [`PageQueues::remove`].
-///
-/// # Safety
-///
-/// `page` must be a valid pointer meeting the preconditions of [`PageQueues::remove`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_page_queues_remove(queues: &PageQueues, page: *mut vm_page_t) {
-    // SAFETY: Caller guarantees `page` is a valid `vm_page_t` pointer upholding `remove`
-    // preconditions.
-    unsafe {
-        let page_ptr = VmPagePtr::from_ffi_unchecked(page);
-        queues.remove(page_ptr);
     }
 }
 
@@ -3385,36 +3385,6 @@ pub unsafe extern "C" fn rust_page_queues_mark_accessed(queues: &PageQueues, pag
     let page_ptr = unsafe { VmPagePtr::from_ffi_unchecked(page) };
     // SAFETY: Caller upholds `mark_accessed` preconditions.
     unsafe { queues.mark_accessed(page_ptr) };
-}
-
-/// FFI wrapper for [`PageQueues::is_page_reclaimable`].
-///
-/// # Safety
-///
-/// `page` must be a valid `vm_page_t` pointer meeting the preconditions of
-/// [`PageQueues::is_page_reclaimable`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_page_queues_is_page_reclaimable(page: *const vm_page_t) -> bool {
-    // SAFETY: Caller guarantees `page` is a valid `vm_page_t` pointer.
-    let page_ptr = unsafe { VmPagePtr::from_ffi_unchecked(page.cast_mut()) };
-    // SAFETY: Caller upholds `is_page_reclaimable` preconditions.
-    unsafe { PageQueues::is_page_reclaimable(page_ptr) }
-}
-
-/// FFI wrapper for [`PageQueues::debug_page_is_pager_backed_dirty`].
-///
-/// # Safety
-///
-/// `page` must be a valid `vm_page_t` pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_page_queues_debug_page_is_pager_backed_dirty(
-    queues: &PageQueues,
-    page: *const vm_page_t,
-) -> bool {
-    // SAFETY: Caller guarantees `page` is a valid `vm_page_t` pointer.
-    let page_ptr = unsafe { VmPagePtr::from_ffi_unchecked(page.cast_mut()) };
-    // SAFETY: Caller upholds `debug_page_is_pager_backed_dirty` preconditions.
-    unsafe { queues.debug_page_is_pager_backed_dirty(page_ptr) }
 }
 
 // ------------------------------------------------------------------------------------------------

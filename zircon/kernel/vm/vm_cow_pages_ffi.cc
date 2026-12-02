@@ -24,30 +24,8 @@ FFI_ALWAYS_INLINE void* cpp_vm_cow_pages_get_ref_counted(const VmCowPages* cow) 
 
 FFI_ALWAYS_INLINE void cpp_vm_cow_pages_free(VmCowPages* cow) { delete cow; }
 
-FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_dedup_zero_page(VmCowPages* cow, vm_page_t* page,
-                                                        uint64_t offset) {
-  return cow->DedupZeroPage(page, offset);
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_evict_loaned_page(VmCowPages* cow, vm_page_t* page,
-                                                                 uint64_t offset) {
-  return cow->EvictLoanedPage(page, offset);
-}
-
 FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_lock_is_held(const VmCowPages* cow) {
   return cow->lock_ref().lock().IsHeld();
-}
-
-FFI_ALWAYS_INLINE bool cpp_vm_cow_pages_reclaim_page(
-    VmCowPages* cow, vm_page_t* page, uint64_t offset, VmCowPages::EvictionAction eviction_action,
-    VmCompressor* compressor, VmCowReclaimSuccess* out_success, VmCowReclaimFailure* out_failure) {
-  auto result = cow->ReclaimPage(page, offset, eviction_action, compressor);
-  if (result.is_ok()) {
-    *out_success = result.value();
-    return true;
-  }
-  *out_failure = result.error_value();
-  return false;
 }
 
 FFI_ALWAYS_INLINE DiscardableVmoTracker* cpp_vm_cow_pages_discardable_tracker(
@@ -115,10 +93,6 @@ FFI_ALWAYS_INLINE void cpp_priority_changer_change_high_priority_count_locked(Pr
 FFI_ALWAYS_INLINE void* cpp_priority_changer_lock(const PriorityChanger* pc)
     TA_NO_THREAD_SAFETY_ANALYSIS {
   return pc->lock();
-}
-
-FFI_ALWAYS_INLINE void cpp_vm_cow_pages_debug_dump_reclaim_counters() {
-  VmCowPages::DebugDumpReclaimCounters();
 }
 
 FFI_ALWAYS_INLINE VmObjectPaged* cpp_vm_cow_pages_get_paged_backlink_locked(const VmCowPages* cow)

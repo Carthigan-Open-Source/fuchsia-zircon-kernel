@@ -512,8 +512,15 @@ impl PhysicalPageProvider {
                             debug_assert!(needs_evict || unsafe { page_ptr.is_free_loaned() });
                         }
                         if needs_evict {
-                            // SAFETY: `page_ptr` is an object-associated page of `cow_container`,
-                            // as we just looked it up via its backlink.
+                            // SAFETY: Per `PageQueues::get_cow_for_loaned_page`'s
+                            // `# Safety-usable invariant`, `cow_container.can_evict()` holds. For
+                            // the lock context, `unloan_range` releases `loaned_state_lock` for
+                            // this closure and holds no other lock, and both callers
+                            // (`wait_on_event` via `PageRequest::wait`, which asserts no locks
+                            // held, and `PhysicalPageProvider::drop` when the last
+                            // `RefPtr<PageSource>` drops) run in a blockable context with no
+                            // `VmCowPages` lock, `paged_vmo_lock`, spinlock, current-thread lock,
+                            // or active `ChainLockTransaction` held.
                             let reclaimed = unsafe {
                                 cow_container.evict_loaned_page(page_ptr, backlink_offset)
                             };

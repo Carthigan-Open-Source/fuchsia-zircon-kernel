@@ -281,19 +281,6 @@ void VmObjectPaged::CommitHighPriorityPages(uint64_t offset, uint64_t len) {
   PrefetchRange(offset, len);
 }
 
-bool VmObjectPaged::CanDedupZeroPagesLocked() {
-  canary_.Assert();
-
-  // Skip uncached VMOs as we cannot efficiently scan them.
-  if ((self_locked()->GetMappingCachePolicyLocked() & ZX_CACHE_POLICY_MASK) !=
-      ZX_CACHE_POLICY_CACHED) {
-    return false;
-  }
-
-  // Okay to dedup from this VMO.
-  return true;
-}
-
 zx_status_t VmObjectPaged::CreateCommon(uint32_t pmm_alloc_flags, uint32_t options, uint64_t size,
                                         fbl::RefPtr<VmObjectPaged>* obj) {
   DEBUG_ASSERT(!(options & (kContiguous | kCanBlockOnPageRequests)));

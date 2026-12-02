@@ -446,11 +446,6 @@ class VmObjectPaged final : private VmObject {
                                    bool copy_name, bool* first_child,
                                    fbl::RefPtr<VmObject>* child_vmo);
 
-  // Returns whether or not zero pages can be safely deduped from this VMO. Zero pages cannot be
-  // deduped if the VMO is in use for kernel mappings, or if the pages cannot be accessed from the
-  // physmap due to not being cached.
-  bool CanDedupZeroPagesLocked() TA_REQ(lock());
-
   // Exposed for testing.
   fbl::RefPtr<VmCowPages> DebugGetCowPages() const {
     Guard<CriticalMutex> guard{lock()};

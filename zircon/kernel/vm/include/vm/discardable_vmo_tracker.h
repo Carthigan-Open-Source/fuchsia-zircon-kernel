@@ -24,10 +24,7 @@ void rust_discardable_vmo_tracker_init_cow_pages(DiscardableVmoTracker* tracker,
 VmCowPages* rust_discardable_vmo_tracker_debug_get_cow(const DiscardableVmoTracker* tracker);
 void rust_discardable_vmo_tracker_remove_from_discardable_list_locked(
     DiscardableVmoTracker* tracker);
-bool rust_discardable_vmo_tracker_is_eligible_for_reclamation_locked(
-    const DiscardableVmoTracker* tracker);
 bool rust_discardable_vmo_tracker_was_discarded_locked(const DiscardableVmoTracker* tracker);
-void rust_discardable_vmo_tracker_set_discarded_locked(DiscardableVmoTracker* tracker);
 void rust_discardable_vmo_tracker_debug_discardable_page_counts(
     VmCowPages::DiscardablePageCounts* out_counts);
 uint8_t rust_discardable_vmo_tracker_discardable_state_locked(const DiscardableVmoTracker* tracker);
@@ -81,23 +78,10 @@ class DiscardableVmoTracker final {
     rust_discardable_vmo_tracker_remove_from_discardable_list_locked(this);
   }
 
-  // Returns whether this object qualifies for reclamation based on whether its state is
-  // kReclaimable.
-  bool IsEligibleForReclamationLocked(Lock<CriticalMutex>& cow_lock) const TA_REQ(cow_lock) {
-    AssertIsCowLock(cow_lock);
-    return rust_discardable_vmo_tracker_is_eligible_for_reclamation_locked(this);
-  }
-
   // Whether the VMO has been discarded and not locked again yet.
   bool WasDiscardedLocked(Lock<CriticalMutex>& cow_lock) const TA_REQ(cow_lock) {
     AssertIsCowLock(cow_lock);
     return rust_discardable_vmo_tracker_was_discarded_locked(this);
-  }
-
-  // Mark the VMO as discarded.
-  void SetDiscardedLocked(Lock<CriticalMutex>& cow_lock) TA_REQ(cow_lock) {
-    AssertIsCowLock(cow_lock);
-    rust_discardable_vmo_tracker_set_discarded_locked(this);
   }
 
   // Returns the total number of pages locked and unlocked across all discardable vmos.

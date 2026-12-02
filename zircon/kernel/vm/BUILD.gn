@@ -16,7 +16,6 @@ source_set("vm") {
     "anonymous_page_request.cc",
     "arch_vm_aspace_ffi.cc",
     "compression.cc",
-    "compressor.cc",
     "page_source_ffi.cc",
     "physical_page_provider.cc",
     "pmm_node.cc",
@@ -886,38 +885,19 @@ kernel_bindgen_crate("compression-bindings") {
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
 
-  deps = [ ":compressor-bindings" ]
-
-  raw_lines = [
-    "#![no_std]",
-    "pub use compressor_bindings::VmCompressor;",
-  ]
+  raw_lines = [ "#![no_std]" ]
 }
 
 kernel_bindgen_crate("compressor-bindings") {
   visibility = [ ":*" ]
-  headers = [ "include/vm/compressor_ffi.h" ]
+  headers = [ "include/vm/compressor.h" ]
   non_rust_deps = [ ":vm" ]
-  output_name = "compressor_bindings.rs"
   cpp = true
 
-  edition = "2024"
   notice_year = 2026
 
-  type_allowlist = [
-    "VmCompressor",
-    "VmCompressor_PageAndMetadata",
-    "VmCompressor_FailTag",
-  ]
-  opaque_types = [ "VmCompressor" ]
-  type_blocklist = [
-    "VmCompressor_CompressedRef",
-    "VmCompressor_CompressResult",
-    "VmCompressor_ZeroTag",
-    "vm_page_t",
-    "zx_status_t",
-  ]
-  function_blocklist = [ "VmCompressor_.*" ]
+  type_allowlist = [ "VmCompressor_PageAndMetadata" ]
+  type_blocklist = [ "vm_page_t" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
 
   deps = [ ":page-bindings" ]
@@ -932,7 +912,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
   visibility = [ ":*" ]
   headers = [ "include/vm/vm_cow_pages_ffi.h" ]
   non_rust_deps = [ ":vm" ]
-  output_name = "vm_cow_pages_bindings.rs"
   cpp = true
 
   notice_year = 2026
@@ -940,18 +919,14 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_state",
     "cpp_vm_cow_pages_free",
     "cpp_vm_cow_pages_get_ref_counted",
-    "cpp_vm_cow_pages_dedup_zero_page",
-    "cpp_vm_cow_pages_evict_loaned_page",
     "cpp_vm_cow_pages_lock_is_held",
     "cpp_vm_cow_pages_discardable_tracker",
-    "cpp_vm_cow_pages_reclaim_page",
     "cpp_vm_cow_pages_get_lock",
     "cpp_vm_cow_pages_call_lookup_fn",
     "cpp_vm_cow_pages_call_dirty_range_fn",
     "cpp_vm_cow_pages_range_change_update_cow_children",
     "cpp_vm_cow_pages_resize_update_child_limits",
     "cpp_vm_cow_pages_upgrade_from_raw",
-    "cpp_vm_cow_pages_debug_dump_reclaim_counters",
     "cpp_vm_cow_pages_get_paged_backlink_locked",
     "cpp_priority_changer_construct",
     "cpp_priority_changer_destroy",
@@ -961,13 +936,10 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_priority_changer_lock",
   ]
   type_allowlist = [
-    "DirtyState",
-    "EvictionAction",
     "PageSourceType",
     "PriorityChanger",
     "ScopedPageFreedList",
     "VmCowPages",
-    "VmCowPages_AddPageTransaction",
     "VmCowPages_CanOverwriteSlot",
     "VmCowPages_DeferredOps",
     "VmCowPages_LifeCycle",
@@ -976,22 +948,15 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "VmCowPagesOptions",
     "VmCowPagesZeroPagesResult",
     "VmCowRange",
-    "VmCowReclaimFailure",
-    "VmCowReclaimSuccess",
-    "VmCowReclaimSuccess_Type",
     "DiscardableVmoTracker",
     "VmCowPages_DiscardablePageCounts",
   ]
   type_blocklist = [
     "ScopedPageFreedList_.*",
-    "VmCompressor",
-    "VmCompressor_.*",
     "VmObjectPaged",
     "VmPageDoublyLinkedList",
     "paddr_t",
-    "vm_page_t",
     "zx_status_t",
-    "VmCowPages_AddPageTransaction_.*",
     "VmCowPages_AttributionCounts",
     "VmCowPages_DirtyRangeEnumerateFunction",
     "VmCowPages_DeferredOps_.*",
@@ -999,7 +964,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "VmCowPages_LockedRefPtr",
     "VmCowPages_LookupCursor_RequireResult",
     "VmCowPages_LookupReadableFunction",
-    "VmCowPages_PageLookup",
     "VmCowPages_ParentAndRange",
     "VmCowPages_RangeChangeOp",
     "VmObject_RangeChangeOp",
@@ -1010,22 +974,16 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "PriorityChanger",
     "ScopedPageFreedList",
     "VmCowPages",
-    "VmCowPages_AddPageTransaction",
     "VmCowPages_DeferredOps",
     "VmCowPages_LookupCursor",
   ]
   rustified_enum = [
     "PageSourceType",
     "VmCowPages_CanOverwriteSlot",
-    "VmCowPages_DirtyState",
-    "VmCowPages_EvictionAction",
-    "VmCowReclaimFailure",
-    "VmCowReclaimSuccess_Type",
   ]
   function_blocklist = [
     "PriorityChanger_.*",
     "ScopedPageFreedList_.*",
-    "VmCompressor_.*",
     "VmCowPages_.*",
     "VmCowRange_.*",
   ]
@@ -1035,19 +993,13 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "non_upper_case_globals",
   ]
 
-  edition = "2024"
-
   deps = [
-    ":compressor-bindings",
-    ":page-bindings",
     ":vm-object-bindings",
     "//sdk/rust/zx-types",
   ]
 
   raw_lines = [
     "#![no_std]",
-    "pub use compressor_bindings::VmCompressor;",
-    "use page_bindings::vm_page_t;",
     "pub use vm_object_bindings::VmObject_RangeChangeOp;",
     "use zx_types::zx_paddr_t as paddr_t;",
     "use zx_types::zx_status_t;",

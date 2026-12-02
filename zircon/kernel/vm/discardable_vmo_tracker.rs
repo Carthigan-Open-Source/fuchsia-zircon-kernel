@@ -1107,24 +1107,6 @@ unsafe extern "C" fn rust_discardable_vmo_tracker_remove_from_discardable_list_l
     unsafe { tracker.remove_from_discardable_list_locked(&mut token) };
 }
 
-/// Returns whether this tracker is eligible for reclamation.
-///
-/// # Safety
-///
-/// `tracker` must point to a live `DiscardableVmoTracker`, and the caller must hold the owning
-/// `VmCowPages`' lock.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_discardable_vmo_tracker_is_eligible_for_reclamation_locked(
-    tracker: *const DiscardableVmoTracker,
-) -> bool {
-    // SAFETY: The C++ facade is annotated with TA_REQ(cow_lock) and DEBUG_ASSERTs that `cow_lock`
-    // is the owning VmCowPages' lock, so that lock is held for the duration of this call.
-    let token = unsafe { LockToken::<VmCowPagesLockClass>::new() };
-    // SAFETY: The caller guarantees `tracker` is live, and `token` is for its owning
-    // VmCowPages' lock, per the above.
-    unsafe { (*tracker).is_eligible_for_reclamation_locked(&token) }
-}
-
 /// Returns whether this tracker has been discarded.
 ///
 /// # Safety
@@ -1141,26 +1123,6 @@ unsafe extern "C" fn rust_discardable_vmo_tracker_was_discarded_locked(
     // SAFETY: The caller guarantees `tracker` is live, and `token` is for its owning
     // VmCowPages' lock, per the above.
     unsafe { (*tracker).was_discarded_locked(&token) }
-}
-
-/// Marks the tracker as discarded.
-///
-/// # Safety
-///
-/// `tracker` must point to a live, pinned `DiscardableVmoTracker`, and the caller must hold the
-/// owning `VmCowPages`' lock.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_discardable_vmo_tracker_set_discarded_locked(
-    tracker: *const DiscardableVmoTracker,
-) {
-    // SAFETY: The caller guarantees `tracker` points to a live instance. The C++ facade object is
-    // neither copyable nor movable, so its address is stable.
-    let tracker = unsafe { Pin::new_unchecked(&*tracker) };
-    // SAFETY: The C++ facade is annotated with TA_REQ(cow_lock) and DEBUG_ASSERTs that `cow_lock`
-    // is the owning VmCowPages' lock, so that lock is held for the duration of this call.
-    let mut token = unsafe { LockToken::<VmCowPagesLockClass>::new() };
-    // SAFETY: `token` is for the owning VmCowPages' lock, per the above.
-    unsafe { tracker.set_discarded_locked(&mut token) };
 }
 
 /// Calculates the aggregate page counts across all discardable VMOs.
@@ -1572,7 +1534,8 @@ mod tests {
                     // Discarded pages won't show up under locked or unlocked counts.
                     let (page, _) = vmo.get_page_blocking(0, 0).unwrap();
                     let cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
-                    // SAFETY: It is sound to reclaim `page` at offset 0.
+                    // SAFETY: `compressor` is `None`, and no `VmCowPages` lock, spinlock,
+                    // current-thread lock, or `ChainLockTransaction` is held in this test thread.
                     let reclaimed =
                         unsafe { cow.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
                     assert_true!(reclaimed.is_ok());

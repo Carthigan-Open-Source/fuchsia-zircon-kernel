@@ -12,7 +12,6 @@ use compressor_bindings as bindings;
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
 use zx_status::Status;
-use zx_types::zx_status_t;
 
 /// Convenience struct to contain both a page and its associated metadata.
 #[repr(C)]
@@ -46,49 +45,17 @@ pub type CompressedRef = ReferenceValue;
 
 /// Result tag indicating that an input page could not be compressed or stored, containing the
 /// original source page and its most up-to-date metadata.
-#[repr(C)]
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub struct FailTag {
     pub src_page: PageAndMetadata,
 }
 
-// Compile-time layout assertions against C++ FailTag.
-zr::static_assert!(
-    core::mem::size_of::<FailTag>() == core::mem::size_of::<bindings::VmCompressor_FailTag>()
-);
-zr::static_assert!(
-    core::mem::align_of::<FailTag>() == core::mem::align_of::<bindings::VmCompressor_FailTag>()
-);
-zr::static_assert!(
-    core::mem::offset_of!(FailTag, src_page)
-        == core::mem::offset_of!(bindings::VmCompressor_FailTag, src_page)
-);
-
 /// Result of a page compression attempt returned by [`VmCompressor::take_compression_result`].
-#[repr(C, u8)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum CompressResult {
     CompressedRef(CompressedRef),
     Zero,
     Fail(FailTag),
-}
-
-impl CompressResult {
-    /// Converts this result into its C FFI tag and populates `out_ref` or `out_fail_src_page`.
-    #[inline]
-    pub(crate) fn into_ffi(self, out_ref: &mut u32, out_fail_src_page: &mut PageAndMetadata) -> u8 {
-        match self {
-            Self::CompressedRef(r) => {
-                *out_ref = r.value();
-                0
-            }
-            Self::Zero => 1,
-            Self::Fail(fail) => {
-                *out_fail_src_page = fail.src_page;
-                2
-            }
-        }
-    }
 }
 
 #[repr(u8)]
@@ -262,11 +229,6 @@ impl VmCompressor {
             compression_result: UnsafeCell::new(None),
             temp_reference_metadata: UnsafeCell::new(0),
         }
-    }
-
-    /// Domain-specific conversion: returns raw pointer for `VmCompressor`.
-    pub fn as_raw(&self) -> *mut bindings::VmCompressor {
-        core::ptr::from_ref(self).cast_mut().cast()
     }
 
     /// Arms the compressor, ensuring the backup page is allocated. This must be called prior to
@@ -578,161 +540,4 @@ impl VmCompressor {
             *self.temp_reference_metadata.get() = metadata;
         }
     }
-}
-
-/// Arms `compressor`, allocating a spare page if needed.
-///
-/// # Safety
-///
-/// The caller must ensure that `compressor` is a valid reference to an initialized, idle
-/// `VmCompressor` owned by the caller.
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compressor_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compressor_arm(compressor: &VmCompressor) -> zx_status_t {
-    Status::result_into_raw(compressor.arm())
-}
-
-/// Starts a compression attempt on `src_page` and returns the raw temporary reference value.
-///
-/// # Safety
-///
-/// The caller must ensure that `compressor` is a valid reference to an armed `VmCompressor` owned
-/// by the caller, and that `src_page` and the VMO lock state satisfy the `# Safety` contract of
-/// [`VmCompressor::start`].
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compressor_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compressor_start(
-    compressor: &VmCompressor,
-    src_page: PageAndMetadata,
-) -> u32 {
-    // SAFETY: By this function's `# Safety` precondition, the caller owns `compressor` in the
-    // `Ready` state, holds the VMO lock, and provides a valid read-only `src_page`, discharging
-    // `VmCompressor::start`.
-    unsafe { compressor.start(src_page).value() }
-}
-
-/// Performs the compression step on `compressor`.
-///
-/// # Safety
-///
-/// The caller must ensure that `compressor` is a valid reference to a started `VmCompressor` owned
-/// by the caller, and that the rest of the `# Safety` contract of [`VmCompressor::compress`] is
-/// upheld.
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compressor_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compressor_compress(compressor: &VmCompressor) {
-    // SAFETY: Discharged by caller's `# Safety` precondition.
-    unsafe {
-        compressor.compress();
-    }
-}
-
-/// Takes the result of the prior compression attempt from `compressor`.
-///
-/// Returns `0` for `CompressedRef` (writing the reference value to `*out_ref`), `1` for `ZeroTag`,
-/// or `2` for `FailTag` (writing the source page and metadata to `*out_fail_src_page`).
-///
-/// # Safety
-///
-/// The caller must ensure that `compressor` is a valid reference to a compressed `VmCompressor`
-/// owned by the caller, that the caller holds the VMO lock for the VMO that owns the temporary
-/// reference, and that `out_ref` and `out_fail_src_page` are valid, exclusively borrowed mutable
-/// references.
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compressor_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compressor_take_compression_result(
-    compressor: &VmCompressor,
-    out_ref: &mut u32,
-    out_fail_src_page: &mut PageAndMetadata,
-) -> u8 {
-    // SAFETY: By this function's `# Safety` precondition, the caller owns `compressor` in the
-    // `Compressed` state and holds the VMO lock, discharging
-    // `VmCompressor::take_compression_result`.
-    unsafe { compressor.take_compression_result() }.into_ffi(out_ref, out_fail_src_page)
-}
-
-/// Finalizes `compressor` after the temporary reference is no longer in use.
-///
-/// # Safety
-///
-/// The caller must ensure that `compressor` is a valid reference to a compressed `VmCompressor`
-/// owned by the caller, and that the temporary reference is no longer in use as required by
-/// [`VmCompressor::finalize`].
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compressor_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compressor_finalize(compressor: &VmCompressor) {
-    // SAFETY: By this function's `# Safety` precondition, the caller owns `compressor` in the
-    // `Compressed` state and the temporary reference is no longer in use, discharging
-    // `VmCompressor::finalize`.
-    unsafe {
-        compressor.finalize();
-    }
-}
-
-/// Frees an unused compressed reference `raw_ref` via `compressor`.
-///
-/// # Safety
-///
-/// The caller must ensure that `compressor` is a valid reference to an initialized `VmCompressor`,
-/// and that `raw_ref` is a valid non-temporary compressed reference belonging to the owning
-/// `VmCompression` that is owned by the caller and not used again.
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compressor_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compressor_free(compressor: &VmCompressor, raw_ref: u32) {
-    // SAFETY: By this function's `# Safety` precondition, `raw_ref` is a valid non-temporary
-    // compressed reference owned by the caller and not used again, discharging
-    // `VmCompressor::free`.
-    unsafe {
-        compressor.free(CompressedRef::new(raw_ref));
-    }
-}
-
-/// Returns the temporary reference `raw_ref` to `compressor`.
-///
-/// # Safety
-///
-/// The caller must ensure that `compressor` is a valid reference to an initialized `VmCompressor`,
-/// and that the caller holds the lock for the VMO that owns the temporary reference.
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compressor_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compressor_return_temp_reference(
-    compressor: &VmCompressor,
-    raw_ref: u32,
-) {
-    // SAFETY: By this function's `# Safety` precondition, the caller holds the VMO lock for the
-    // VMO that owns the temporary reference, discharging `VmCompressor::return_temp_reference`.
-    unsafe {
-        compressor.return_temp_reference(CompressedRef::new(raw_ref));
-    }
-}
-
-/// Returns whether `raw_ref` is the temporary reference from `compressor`.
-///
-/// # Safety
-///
-/// The caller must ensure that `compressor` is a valid reference to an initialized `VmCompressor`.
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compressor_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compressor_is_temp_reference(
-    compressor: &VmCompressor,
-    raw_ref: u32,
-) -> bool {
-    compressor.is_temp_reference(CompressedRef::new(raw_ref))
-}
-
-/// Returns whether the temporary reference from `compressor` is currently in use.
-///
-/// # Safety
-///
-/// The caller must ensure that `compressor` is a valid reference to an initialized `VmCompressor`,
-/// and that either the compressor is idle or the caller holds the lock for the VMO that owns the
-/// temporary reference.
-// SAFETY: Globally unique symbol name matching the C declaration in `vm/compressor_ffi.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_compressor_is_temp_reference_in_use(
-    compressor: &VmCompressor,
-) -> bool {
-    // SAFETY: By this function's `# Safety` precondition, either the compressor is idle or the VMO
-    // lock is held, discharging `VmCompressor::is_temp_reference_in_use`.
-    unsafe { compressor.is_temp_reference_in_use() }
 }
