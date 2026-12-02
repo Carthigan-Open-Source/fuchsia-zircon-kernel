@@ -631,13 +631,11 @@ kernel_bindgen_crate("vm-object-bindings") {
     "VmMappingObserver_State",
     "VmMappingObserverState",
     "VmObject",
-    "VmObject_CacheOpType",
     "VmObject_ChildType",
     "VmObject_RangeChangeOp",
     "VmObjectChildObserver",
     "VmObjectMappingTree",
     "VmObjectMappingTreeCursor",
-    "VmObjectReadWriteOptions",
     "arch_mmu_flags_t",
   ]
   type_blocklist = [
@@ -657,7 +655,6 @@ kernel_bindgen_crate("vm-object-bindings") {
     "Resizability",
     "SnapshotType",
     "SupplyOptions",
-    "VmObject_CacheOpType",
     "VmObject_ChildType",
     "VmObject_EvictionHint",
     "VmObject_RangeChangeOp",
@@ -674,7 +671,6 @@ kernel_bindgen_crate("vm-object-bindings") {
   layout_tests = true
   var_allowlist = [
     "VmObjectLayout_k.*",
-    "VmObjectReadWriteOptions_.*",
     "VmObject_MAX_SIZE",
     "kVmObjectChildListLock.*",
     "kVmObjectMappingTreeCursor.*",
@@ -700,8 +696,6 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
 
   notice_year = 2026
   function_allowlist = [
-    "cpp_vm_object_paged_cache_op",
-    "cpp_vm_object_paged_commit_high_priority_pages",
     "cpp_vm_object_paged_commit_range",
     "cpp_vm_object_paged_commit_range_pinned",
     "cpp_vm_object_paged_create",
@@ -711,64 +705,25 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
     "cpp_vm_object_paged_create_contiguous",
     "cpp_vm_object_paged_create_external",
     "cpp_vm_object_paged_create_from_wired_pages",
-    "cpp_vm_object_paged_debug_get_page",
-    "cpp_vm_object_paged_debug_is_range_pinned",
-    "cpp_vm_object_paged_decommit_range",
     "cpp_vm_object_paged_dirty_pages",
     "cpp_vm_object_paged_dump",
-    "cpp_vm_object_paged_enumerate_dirty_ranges",
-    "cpp_vm_object_paged_fail_page_requests",
     "cpp_vm_object_paged_free",
-    "cpp_vm_object_paged_get_attributed_memory_in_range",
-    "cpp_vm_object_paged_get_attributed_memory_in_reference_owner",
-    "cpp_vm_object_paged_get_page",
     "cpp_vm_object_paged_hint_range",
-    "cpp_vm_object_paged_lock_range",
-    "cpp_vm_object_paged_lookup",
-    "cpp_vm_object_paged_lookup_contiguous",
     "cpp_vm_object_paged_prefetch_range",
-    "cpp_vm_object_paged_range_change_update_locked",
-    "cpp_vm_object_paged_read",
-    "cpp_vm_object_paged_read_user",
-    "cpp_vm_object_paged_reset_pager_vmo_stats",
-    "cpp_vm_object_paged_resize",
-    "cpp_vm_object_paged_set_mapping_cache_policy",
     "cpp_vm_object_paged_supply_pages",
     "cpp_vm_object_paged_take_pages",
-    "cpp_vm_object_paged_try_lock_range",
-    "cpp_vm_object_paged_unlock_range",
-    "cpp_vm_object_paged_unmap_and_call",
-    "cpp_vm_object_paged_unpin",
-    "cpp_vm_object_paged_write",
-    "cpp_vm_object_paged_write_user",
-    "cpp_vm_object_paged_writeback_begin",
-    "cpp_vm_object_paged_writeback_end",
-    "cpp_vm_object_paged_zero_range",
-    "cpp_vm_object_paged_zero_range_untracked",
   ]
-  type_allowlist = [
-    "VmObjectPaged",
-    "cpp_vm_object_dirty_range_fn",
-    "cpp_vm_object_lookup_fn",
-  ]
+  type_allowlist = [ "VmObjectPaged" ]
   type_blocklist = [
-    "AttributionCounts",
-    "MultiPageRequest",
     "PageSource",
     "Resizability",
     "SnapshotType",
     "SupplyOptions",
     "VmObject",
-    "VmObject_CacheOpType",
     "VmObject_EvictionHint",
-    "VmObject_RangeChangeOp",
     "VmObjectPaged_.*",
     "VmPageSpliceList",
-    "arch_mmu_flags_t",
-    "paddr_t",
-    "vm_page_t",
     "zx_status_t",
-    "zx_vmo_lock_state_t",
   ]
 
   # vm_object_paged.rs asserts that its VmObjectPaged matches the layout of
@@ -787,13 +742,8 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
   opaque_types = [ "VmObjectPaged" ]
   function_blocklist = [ "VmObjectPaged_.*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
+  expect_lints = [ "non_upper_case_globals" ]
   deps = [
-    ":attribution-bindings",
-    ":page-bindings",
     ":page-source-bindings",
     ":vm-object-bindings",
     ":vm-page-list-bindings",
@@ -802,12 +752,11 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
 
   raw_lines = [
     "#![no_std]",
-    "use attribution_bindings::vm_AttributionCounts;",
-    "use page_bindings::vm_page_t;",
-    "use page_source_bindings::{MultiPageRequest, PageSource};",
-    "use vm_object_bindings::{Resizability, SnapshotType, SupplyOptions, VmObject, VmObject_CacheOpType, VmObject_EvictionHint, VmObject_RangeChangeOp, arch_mmu_flags_t};",
+    "use page_source_bindings::PageSource;",
+    "use vm_object_bindings::{Resizability, SnapshotType, SupplyOptions};",
+    "use vm_object_bindings::{VmObject, VmObject_EvictionHint};",
     "use vm_page_list_bindings::VmPageSpliceList;",
-    "use zx_types::{zx_paddr_t as paddr_t, zx_status_t, zx_vmo_lock_state_t};",
+    "use zx_types::zx_status_t;",
   ]
 }
 
@@ -880,8 +829,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_lock_is_held",
     "cpp_vm_cow_pages_discardable_tracker",
     "cpp_vm_cow_pages_get_lock",
-    "cpp_vm_cow_pages_call_lookup_fn",
-    "cpp_vm_cow_pages_call_dirty_range_fn",
     "cpp_vm_cow_pages_range_change_update_cow_children",
     "cpp_vm_cow_pages_resize_update_child_limits",
     "cpp_vm_cow_pages_upgrade_from_raw",
@@ -901,10 +848,7 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "VmCowPages_CanOverwriteSlot",
     "VmCowPages_DeferredOps",
     "VmCowPages_LifeCycle",
-    "VmCowPages_LookupCursor",
-    "VmCowPagesLookupCursorRequireResult",
     "VmCowPagesOptions",
-    "VmCowPagesZeroPagesResult",
     "VmCowRange",
     "DiscardableVmoTracker",
     "VmCowPages_DiscardablePageCounts",
@@ -913,15 +857,9 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "ScopedPageFreedList_.*",
     "VmObjectPaged",
     "VmPageDoublyLinkedList",
-    "paddr_t",
-    "zx_status_t",
-    "VmCowPages_AttributionCounts",
-    "VmCowPages_DirtyRangeEnumerateFunction",
     "VmCowPages_DeferredOps_.*",
     "VmCowPages_LockedPtr",
     "VmCowPages_LockedRefPtr",
-    "VmCowPages_LookupCursor_RequireResult",
-    "VmCowPages_LookupReadableFunction",
     "VmCowPages_ParentAndRange",
     "VmCowPages_RangeChangeOp",
     "VmObject_RangeChangeOp",
@@ -933,7 +871,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "ScopedPageFreedList",
     "VmCowPages",
     "VmCowPages_DeferredOps",
-    "VmCowPages_LookupCursor",
   ]
   rustified_enum = [
     "PageSourceType",
@@ -951,16 +888,11 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "non_upper_case_globals",
   ]
 
-  deps = [
-    ":vm-object-bindings",
-    "//sdk/rust/zx-types",
-  ]
+  deps = [ ":vm-object-bindings" ]
 
   raw_lines = [
     "#![no_std]",
     "pub use vm_object_bindings::VmObject_RangeChangeOp;",
-    "use zx_types::zx_paddr_t as paddr_t;",
-    "use zx_types::zx_status_t;",
     "pub type VmPageDoublyLinkedList = core::ffi::c_void;",
     "pub type VmObjectPaged = core::ffi::c_void;",
   ]

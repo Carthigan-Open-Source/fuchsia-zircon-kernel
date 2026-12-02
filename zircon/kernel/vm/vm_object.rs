@@ -21,7 +21,7 @@ use crate::ksync_kernel::{TrackedCriticalMutex, TrackedMutex};
 use crate::user_copy::{UserInPtr, UserOutPtr};
 use bitflags::bitflags;
 use core::convert::Infallible;
-use core::ffi::{c_int, c_void};
+use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::mem::{MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
@@ -45,10 +45,20 @@ pub use zx_types::{zx_pager_vmo_stats_t, zx_vmo_lock_state_t};
 const LOCAL_TRACE: u32 = 0;
 
 pub use bindings::{
-    Resizability, SnapshotType, VmObject_CacheOpType as CacheOpType,
-    VmObject_ChildType as ChildType, VmObject_EvictionHint as EvictionHint,
-    VmObject_RangeChangeOp as RangeChangeOp, VmObjectChildObserver,
+    Resizability, SnapshotType, VmObject_ChildType as ChildType,
+    VmObject_EvictionHint as EvictionHint, VmObject_RangeChangeOp as RangeChangeOp,
+    VmObjectChildObserver,
 };
+
+/// Cache maintenance operation type for [`VmObjectInterface::cache_op`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheOpType {
+    Invalidate,
+    Clean,
+    CleanInvalidate,
+    Sync,
+}
 
 /// Argument that specifies the context in which we are supplying pages.
 pub type SupplyOptions = bindings::SupplyOptions;
@@ -65,13 +75,6 @@ bitflags! {
         const TRIM_LENGTH = (1 << 0);
     }
 }
-
-zr::static_assert!(
-    VmObjectReadWriteOptions::NONE.bits() == bindings::VmObjectReadWriteOptions_None
-);
-zr::static_assert!(
-    VmObjectReadWriteOptions::TRIM_LENGTH.bits() == bindings::VmObjectReadWriteOptions_TrimLength
-);
 
 pub use crate::vm::vm_cow_pages::VmCowPagesLockClass as VmObjectLockClass;
 
@@ -242,7 +245,18 @@ pub trait VmObjectInterface: sealed::Sealed {
     }
 
     /// Reads `size` bytes from the VMO at `offset` into user memory `buffer`.
-    fn read_user_bytes(
+    ///
+    /// # Safety
+    ///
+    /// - Must be called from thread context (`thread::current_get()` non-null and initialized) with
+    ///   interrupts enabled, blocking permitted, and no spinlocks or locks held other than an
+    ///   untracked outer mutex disjoint from VMO, VM-fault, and page-request locks (for
+    ///   `arch_copy_to_user_capture_faults(..., CopyContext::BlockingAllowed)` and
+    ///   `thread::soft_fault_in_range`).
+    /// - If `buffer` can fault on a non-kernel address, the current thread must either be a user
+    ///   thread or a kernel thread with an attached initialized, non-unified `Type::User`
+    ///   `VmAspace`.
+    unsafe fn read_user_bytes(
         &self,
         _buffer: UserOutPtr<u8>,
         _offset: u64,
@@ -253,7 +267,18 @@ pub trait VmObjectInterface: sealed::Sealed {
     }
 
     /// Writes `size` bytes from user memory `buffer` into the VMO at `offset`.
-    fn write_user_bytes(
+    ///
+    /// # Safety
+    ///
+    /// - Must be called from thread context (`thread::current_get()` non-null and initialized) with
+    ///   interrupts enabled, blocking permitted, and no spinlocks or locks held other than an
+    ///   untracked outer mutex disjoint from VMO, VM-fault, and page-request locks (for
+    ///   `arch_copy_from_user_capture_faults(..., CopyContext::BlockingAllowed)` and
+    ///   `thread::soft_fault_in_range`).
+    /// - If `buffer` can fault on a non-kernel address, the current thread must either be a user
+    ///   thread or a kernel thread with an attached initialized, non-unified `Type::User`
+    ///   `VmAspace`.
+    unsafe fn write_user_bytes(
         &self,
         _buffer: UserInPtr<u8>,
         _offset: u64,
@@ -410,7 +435,17 @@ pub trait VmObjectInterface: sealed::Sealed {
     fn dump(&self, depth: u32, verbose: bool);
 
     /// Performs the specified cache operation on a range of the VMO.
-    fn cache_op(&self, _offset: u64, _len: u64, _op: CacheOpType) -> Result<(), Status> {
+    ///
+    /// # Safety
+    ///
+    /// When `op` is [`CacheOpType::Invalidate`], cache invalidation may discard dirty cache lines
+    /// across the outward cache writeback granule (at most `page::SIZE`) covering any readable
+    /// page in `[offset, offset + len)` (committed in this VMO or an ancestor), so the caller must
+    /// ensure that no live Rust references to those pages exist and that no kernel code relies on
+    /// uncleaned CPU writes to those pages for soundness.
+    /// [`CacheOpType::Clean`], [`CacheOpType::CleanInvalidate`], and [`CacheOpType::Sync`] do not
+    /// discard dirty data and impose no additional preconditions.
+    unsafe fn cache_op(&self, _offset: u64, _len: u64, _op: CacheOpType) -> Result<(), Status> {
         Err(Status::NOT_SUPPORTED)
     }
 
@@ -616,14 +651,19 @@ pub trait VmObjectInterfaceExt: VmObjectInterface {
     /// May block on user pager requests and must be called without locks held.
     ///
     /// Bytes are guaranteed to be transferred in order from low to high offset.
-    fn read_user<T>(
+    ///
+    /// # Safety
+    ///
+    /// Caller must uphold [`VmObjectInterface::read_user_bytes`]'s `# Safety` contract.
+    unsafe fn read_user<T>(
         &self,
         buffer: UserOutPtr<T>,
         offset: u64,
         size: usize,
         options: VmObjectReadWriteOptions,
     ) -> (Result<(), Status>, usize) {
-        self.read_user_bytes(buffer.reinterpret::<u8>(), offset, size, options)
+        // SAFETY: Forwarded from `# Safety`.
+        unsafe { self.read_user_bytes(buffer.reinterpret::<u8>(), offset, size, options) }
     }
 
     /// Read/write operators against user space pointers only.
@@ -634,14 +674,19 @@ pub trait VmObjectInterfaceExt: VmObjectInterface {
     /// May block on user pager requests and must be called without locks held.
     ///
     /// Bytes are guaranteed to be transferred in order from low to high offset.
-    fn write_user<T>(
+    ///
+    /// # Safety
+    ///
+    /// Caller must uphold [`VmObjectInterface::write_user_bytes`]'s `# Safety` contract.
+    unsafe fn write_user<T>(
         &self,
         buffer: UserInPtr<T>,
         offset: u64,
         size: usize,
         options: VmObjectReadWriteOptions,
     ) -> (Result<(), Status>, usize) {
-        self.write_user_bytes(buffer.reinterpret::<u8>(), offset, size, options, None)
+        // SAFETY: Forwarded from `# Safety`.
+        unsafe { self.write_user_bytes(buffer.reinterpret::<u8>(), offset, size, options, None) }
     }
 
     /// Read/write operators against user space pointers only.
@@ -657,7 +702,11 @@ pub trait VmObjectInterfaceExt: VmObjectInterface {
     /// transferred from the user source to the VMO and will be called before the VMO lock is
     /// dropped. As a result, operations performed within the callback should not take any other
     /// locks or be long-running.
-    fn write_user_with_progress<T, F>(
+    ///
+    /// # Safety
+    ///
+    /// Caller must uphold [`VmObjectInterface::write_user_bytes`]'s `# Safety` contract.
+    unsafe fn write_user_with_progress<T, F>(
         &self,
         buffer: UserInPtr<T>,
         offset: u64,
@@ -668,13 +717,16 @@ pub trait VmObjectInterfaceExt: VmObjectInterface {
     where
         F: FnMut(u64, usize),
     {
-        self.write_user_bytes(
-            buffer.reinterpret::<u8>(),
-            offset,
-            size,
-            options,
-            Some(&mut on_bytes_transferred),
-        )
+        // SAFETY: Forwarded from `# Safety`.
+        unsafe {
+            self.write_user_bytes(
+                buffer.reinterpret::<u8>(),
+                offset,
+                size,
+                options,
+                Some(&mut on_bytes_transferred),
+            )
+        }
     }
 }
 
@@ -2916,7 +2968,7 @@ impl VmObject {
     ///   discard dirty data across the entire outward cache writeback granule covering
     ///   `[pa, pa + len)`, so no concurrent Rust accesses or uncleaned kernel writes may share any
     ///   cache line in that granule).
-    unsafe fn cache_op_phys(
+    pub(super) unsafe fn cache_op_phys(
         pa: PAddr,
         len: u64,
         op: CacheOpType,
@@ -3132,22 +3184,24 @@ impl VmObjectInterface for VmObject {
     }
 
     #[inline]
-    fn read_user_bytes(
+    unsafe fn read_user_bytes(
         &self,
         buffer: UserOutPtr<u8>,
         offset: u64,
         size: usize,
         options: VmObjectReadWriteOptions,
     ) -> (Result<(), Status>, usize) {
-        dispatch_vmo_paged_only!(
-            self,
-            read_user_bytes(buffer, offset, size, options),
+        if let Some(paged) = self.as_paged() {
+            // SAFETY: Forwarded from `# Safety`.
+            unsafe { paged.read_user_bytes(buffer, offset, size, options) }
+        } else {
+            core::hint::cold_path();
             (Err(Status::NOT_SUPPORTED), 0)
-        )
+        }
     }
 
     #[inline]
-    fn write_user_bytes(
+    unsafe fn write_user_bytes(
         &self,
         buffer: UserInPtr<u8>,
         offset: u64,
@@ -3155,11 +3209,13 @@ impl VmObjectInterface for VmObject {
         options: VmObjectReadWriteOptions,
         on_bytes_transferred: Option<&mut dyn FnMut(u64, usize)>,
     ) -> (Result<(), Status>, usize) {
-        dispatch_vmo_paged_only!(
-            self,
-            write_user_bytes(buffer, offset, size, options, on_bytes_transferred),
+        if let Some(paged) = self.as_paged() {
+            // SAFETY: Forwarded from `# Safety`.
+            unsafe { paged.write_user_bytes(buffer, offset, size, options, on_bytes_transferred) }
+        } else {
+            core::hint::cold_path();
             (Err(Status::NOT_SUPPORTED), 0)
-        )
+        }
     }
 
     #[inline]
@@ -3285,8 +3341,14 @@ impl VmObjectInterface for VmObject {
     }
 
     #[inline]
-    fn cache_op(&self, offset: u64, len: u64, op: CacheOpType) -> Result<(), Status> {
-        dispatch_vmo_paged_only!(self, cache_op(offset, len, op), Err(Status::NOT_SUPPORTED))
+    unsafe fn cache_op(&self, offset: u64, len: u64, op: CacheOpType) -> Result<(), Status> {
+        if let Some(paged) = self.as_paged() {
+            // SAFETY: Forwarded from `# Safety`.
+            unsafe { paged.cache_op(offset, len, op) }
+        } else {
+            core::hint::cold_path();
+            Err(Status::NOT_SUPPORTED)
+        }
     }
 
     #[inline]
@@ -3631,9 +3693,10 @@ extern "C" fn rust_vm_object_get_attributed_memory(vmo: &VmObject, out: &mut Att
 /// # Safety
 ///
 /// If `vmo.is_paged()`, `is_kernel_address(ptr.addr())`, and `[offset, offset + len)` passes
-/// `VmObjectPaged::Read` range and cache-policy validation with `len > 0`, then `ptr` must be
-/// valid for writing `len` bytes in kernel memory without aliasing `vmo`'s backing memory or
-/// concurrent conflicting accesses for the duration of the call.
+/// `VmObjectPaged::read_raw` range and cache-policy validation with `len > 0`, then
+/// `len <= isize::MAX as usize` and `ptr` must be non-null and valid for writing `len` bytes in
+/// kernel memory within a single allocation, disjoint from `vmo`'s backing pages and with no
+/// concurrent accesses to `[ptr, ptr + len)` for the duration of the call.
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
 // `zircon/kernel/vm/vm_object.cc`.
 #[unsafe(no_mangle)]
@@ -3658,9 +3721,10 @@ unsafe extern "C" fn rust_vm_object_read(
 /// # Safety
 ///
 /// If `vmo.is_paged()`, `is_kernel_address(ptr.addr())`, and `[offset, offset + len)` passes
-/// `VmObjectPaged::Write` range and cache-policy validation with `len > 0`, then `ptr` must be
-/// valid for reading `len` initialized bytes in kernel memory without concurrent conflicting
-/// mutations for the duration of the call.
+/// `VmObjectPaged::write_raw` range and cache-policy validation with `len > 0`, then
+/// `len <= isize::MAX as usize` and `ptr` must be non-null and valid for reading `len` initialized
+/// bytes in kernel memory within a single allocation, disjoint from `vmo`'s backing pages and with
+/// no concurrent writes to `[ptr, ptr + len)` for the duration of the call.
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
 // `zircon/kernel/vm/vm_object.cc`.
 #[unsafe(no_mangle)]
@@ -3688,47 +3752,6 @@ unsafe extern "C" fn rust_vm_object_write(
 #[inline]
 extern "C" fn rust_vm_object_is_child_observer_valid(vmo: &VmObject) -> bool {
     vmo.is_child_observer_valid()
-}
-
-/// Cold out-of-line panic helper for invalid C++ `VmObject::RangeChangeOp` discriminants.
-#[cold]
-#[inline(never)]
-fn unknown_range_change_op(op: c_int) -> ! {
-    panic!("Unknown RangeChangeOp {}", op);
-}
-
-/// Converts a raw C++ `VmObject::RangeChangeOp` discriminant to [`RangeChangeOp`], panicking on an
-/// unknown value.
-#[inline]
-fn range_change_op_from_raw(op: c_int) -> RangeChangeOp {
-    match op {
-        x if x == RangeChangeOp::Unmap as c_int => RangeChangeOp::Unmap,
-        x if x == RangeChangeOp::UnmapZeroPage as c_int => RangeChangeOp::UnmapZeroPage,
-        x if x == RangeChangeOp::UnmapAndHarvest as c_int => RangeChangeOp::UnmapAndHarvest,
-        x if x == RangeChangeOp::RemoveWrite as c_int => RangeChangeOp::RemoveWrite,
-        x if x == RangeChangeOp::DebugUnpin as c_int => RangeChangeOp::DebugUnpin,
-        _ => unknown_range_change_op(op),
-    }
-}
-
-/// Cold out-of-line panic helper for invalid C++ `VmObject::CacheOpType` discriminants.
-#[cold]
-#[inline(never)]
-fn unknown_cache_op_type(op: c_int) -> ! {
-    panic!("Unknown CacheOpType {}", op);
-}
-
-/// Converts a raw C++ `VmObject::CacheOpType` discriminant to [`CacheOpType`], panicking on an
-/// unknown value.
-#[inline]
-fn cache_op_type_from_raw(op: c_int) -> CacheOpType {
-    match op {
-        x if x == CacheOpType::Invalidate as c_int => CacheOpType::Invalidate,
-        x if x == CacheOpType::Clean as c_int => CacheOpType::Clean,
-        x if x == CacheOpType::CleanInvalidate as c_int => CacheOpType::CleanInvalidate,
-        x if x == CacheOpType::Sync as c_int => CacheOpType::Sync,
-        _ => unknown_cache_op_type(op),
-    }
 }
 
 /// Copies `vmo`'s null-terminated name into `out_name[..len]` (`VmObject::get_name`), initializing
@@ -3899,26 +3922,6 @@ extern "C" fn rust_vm_object_num_mappings(vmo: &VmObject) -> u32 {
     vmo.num_mappings()
 }
 
-/// Returns the number of mappings of `vmo` while `vmo`'s object lock is held
-/// (`VmObject::num_mappings_locked`).
-///
-/// # Safety
-///
-/// The calling thread must hold `vmo`'s own object lock (`vmo.lock_ref()`) with no active Rust
-/// `&mut` borrow of `vmo.mapping_list_len`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-unsafe extern "C" fn rust_vm_object_num_mappings_locked(vmo: &VmObject) -> u32 {
-    // SAFETY: Per `# Safety`, the calling thread holds `vmo`'s own object lock with no active
-    // `&mut` borrow of `vmo.mapping_list_len`.
-    let token = unsafe { LockToken::<VmObjectLockClass>::new() };
-    // SAFETY: `token` witnesses `vmo`'s own object lock.
-    unsafe { vmo.num_mappings_locked(&token) }
-}
-
 /// Returns true if `vmo` is mapped into any user `VmAspace` (`VmObject::IsMappedByUser`).
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
 // `zircon/kernel/vm/vm_object.cc`.
@@ -4055,62 +4058,6 @@ extern "C" fn rust_vm_object_get_maximal_mapped_range(
     } else {
         core::hint::cold_path();
         false
-    }
-}
-
-/// Applies range-change operation `op` to all mappings of `vmo` in `[offset, offset + len)` while
-/// `vmo`'s object lock is held (`VmObject::RangeChangeUpdateMappingsLocked`).
-///
-/// # Safety
-///
-/// The calling thread must hold `vmo`'s own object lock (`vmo.lock_ref()`) with no active Rust
-/// `&mut` borrow of `vmo.mapping_list` and uphold
-/// [`VmObject::range_change_update_mappings_locked`]'s `# Safety` contract.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-// Keep out-of-line so ThinLTO does not inline the local `&token` borrow into recursive C++
-// `VmObjectPaged::RangeChangeUpdateLocked` (which triggers SafeStack / stack-protector frames).
-#[unsafe(no_mangle)]
-#[inline(never)]
-unsafe extern "C" fn rust_vm_object_range_change_update_mappings_locked(
-    vmo: &VmObject,
-    offset: u64,
-    len: u64,
-    op: c_int,
-) {
-    let op = range_change_op_from_raw(op);
-    // SAFETY: Per `# Safety`, the calling thread holds `vmo`'s own object lock with no active
-    // `&mut` borrow of `vmo.mapping_list`.
-    let token = unsafe { LockToken::<VmObjectLockClass>::new() };
-    // SAFETY: `token` witnesses `vmo`'s own object lock, and all range-change preconditions are
-    // forwarded from `# Safety`.
-    unsafe {
-        vmo.range_change_update_mappings_locked(&token, offset, len, op);
-    }
-}
-
-/// Performs cache maintenance operation `op` on physical range `[pa, pa + len)` via the physmap
-/// (`VmObject::CacheOpPhys`).
-///
-/// # Safety
-///
-/// `[pa, pa + len)` and `op` must uphold [`VmObject::cache_op_phys`]'s `# Safety` contract.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc` (`cm.rust_state()` points to the initialized per-arch
-// `ArchVmICacheConsistencyManager` state matching `#[repr(transparent)]`).
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-unsafe extern "C" fn rust_vm_object_cache_op_phys(
-    pa: PAddr,
-    len: u64,
-    op: c_int,
-    cm: &mut ArchVmICacheConsistencyManager,
-) {
-    let op = cache_op_type_from_raw(op);
-    // SAFETY: Forwarded from `# Safety`.
-    unsafe {
-        VmObject::cache_op_phys(pa, len, op, cm);
     }
 }
 
@@ -4991,39 +4938,52 @@ mod tests {
         let size = PAGE_SIZE_USIZE;
         let expected_trimmed = (PAGE_SIZE - offset) as usize;
 
-        let (res, actual) = vmo.read_user(
-            user_memory.user_out::<u8>(),
-            offset,
-            size,
-            VmObjectReadWriteOptions::TRIM_LENGTH,
-        );
+        // SAFETY: Unittest runs in blockable thread context with interrupts enabled, no locks
+        // held, and `user_memory` attaches an initialized, non-unified `Type::User` `VmAspace`.
+        let (res, actual) = unsafe {
+            vmo.read_user(
+                user_memory.user_out::<u8>(),
+                offset,
+                size,
+                VmObjectReadWriteOptions::TRIM_LENGTH,
+            )
+        };
         expect_ok!(res);
         expect_eq!(actual, expected_trimmed);
 
-        let (res, actual) = vmo.read_user(
-            user_memory.user_out::<u8>(),
-            offset,
-            size,
-            VmObjectReadWriteOptions::NONE,
-        );
+        // SAFETY: Same blockable unittest thread context and attached user `VmAspace` as above.
+        let (res, actual) = unsafe {
+            vmo.read_user(
+                user_memory.user_out::<u8>(),
+                offset,
+                size,
+                VmObjectReadWriteOptions::NONE,
+            )
+        };
         expect_eq!(Status::result_into_raw(res), Status::OUT_OF_RANGE.into_raw());
         expect_eq!(actual, 0);
 
-        let (res, actual) = vmo.write_user(
-            user_memory.user_in::<u8>(),
-            offset,
-            size,
-            VmObjectReadWriteOptions::TRIM_LENGTH,
-        );
+        // SAFETY: Same blockable unittest thread context and attached user `VmAspace` as above.
+        let (res, actual) = unsafe {
+            vmo.write_user(
+                user_memory.user_in::<u8>(),
+                offset,
+                size,
+                VmObjectReadWriteOptions::TRIM_LENGTH,
+            )
+        };
         expect_ok!(res);
         expect_eq!(actual, expected_trimmed);
 
-        let (res, actual) = vmo.write_user(
-            user_memory.user_in::<u8>(),
-            offset,
-            size,
-            VmObjectReadWriteOptions::NONE,
-        );
+        // SAFETY: Same blockable unittest thread context and attached user `VmAspace` as above.
+        let (res, actual) = unsafe {
+            vmo.write_user(
+                user_memory.user_in::<u8>(),
+                offset,
+                size,
+                VmObjectReadWriteOptions::NONE,
+            )
+        };
         expect_eq!(Status::result_into_raw(res), Status::OUT_OF_RANGE.into_raw());
         expect_eq!(actual, 0);
     }
@@ -5728,14 +5688,14 @@ mod tests {
             unsafe { rust_vm_object_write(&paged, stack_bytes.as_ptr(), PAGE_SIZE + 1, 0) },
             Status::OUT_OF_RANGE.into_raw()
         );
-        // SAFETY: `offset + usize::MAX` fails range validation in `VmObjectPaged::Read` without
+        // SAFETY: `offset + usize::MAX` fails range validation in `VmObjectPaged::read_raw` without
         // dereferencing `stack_uninit`.
         expect_eq!(
             unsafe { rust_vm_object_read(&paged, stack_uninit.as_mut_ptr(), 0, usize::MAX) },
             Status::OUT_OF_RANGE.into_raw()
         );
-        // SAFETY: `offset + usize::MAX` fails range validation in `VmObjectPaged::Write` without
-        // dereferencing `stack_bytes`.
+        // SAFETY: `offset + usize::MAX` fails range validation in `VmObjectPaged::write_raw`
+        // without dereferencing `stack_bytes`.
         expect_eq!(
             unsafe { rust_vm_object_write(&paged, stack_bytes.as_ptr(), 0, usize::MAX) },
             Status::OUT_OF_RANGE.into_raw()

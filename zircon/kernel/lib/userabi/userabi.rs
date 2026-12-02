@@ -129,7 +129,7 @@ unsafe extern "C" fn file_write_trampoline(
 ) -> c_int {
     // SAFETY: `ptr` was created from `&mut VmoBuffer` in `File::new` and is exclusively borrowed
     // for the duration of the call. When `str` is non-null, `core::slice::from_raw_parts`
-    // preserves the valid C++ kernel pointer even when `len == 0` so `VmObjectPaged::Write`'s
+    // preserves the valid C++ kernel pointer even when `len == 0` so `VmObjectPaged::write_raw`'s
     // `is_kernel_address` check succeeds.
     let (writer, slice) = unsafe {
         let slice = if str.is_null() { &[] } else { slice::from_raw_parts(str.cast::<u8>(), len) };

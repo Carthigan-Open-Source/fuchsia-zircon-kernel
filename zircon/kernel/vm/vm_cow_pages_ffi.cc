@@ -35,19 +35,6 @@ FFI_ALWAYS_INLINE DiscardableVmoTracker* cpp_vm_cow_pages_discardable_tracker(
 
 FFI_ALWAYS_INLINE void* cpp_vm_cow_pages_get_lock(const VmCowPages* cow) { return cow->lock(); }
 
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_call_lookup_fn(void* lookup_fn, uint64_t offset,
-                                                              paddr_t pa) {
-  return (*static_cast<VmObject::LookupFunction*>(lookup_fn))(offset, pa);
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_call_dirty_range_fn(void* dirty_range_fn,
-                                                                   uint64_t range_offset,
-                                                                   uint64_t range_len,
-                                                                   bool range_is_zero) {
-  return (*static_cast<VmCowPages::DirtyRangeEnumerateFunction*>(dirty_range_fn))(
-      range_offset, range_len, range_is_zero);
-}
-
 // The range is passed as (offset, len) rather than a VmCowRange by value: Clang lowers the 2-field
 // struct to {i64, i64} while rustc emits [2 x i64], and the mismatch stops ThinLTO from inlining
 // this shim on x86_64.

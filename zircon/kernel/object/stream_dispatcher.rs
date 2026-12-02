@@ -237,7 +237,11 @@ impl StreamDispatcher {
     }
 
     /// Reads data from the stream using an output iovec array.
-    pub fn read_vector(&self, user_data: UserOutIovec) -> (Result<(), Status>, usize) {
+    ///
+    /// # Safety
+    ///
+    /// Caller must uphold [`VmObjectInterface::read_user_bytes`]'s `# Safety` contract.
+    pub unsafe fn read_vector(&self, user_data: UserOutIovec) -> (Result<(), Status>, usize) {
         self.state().canary.assert();
 
         let total_capacity = match user_data.get_total_capacity() {
@@ -270,7 +274,11 @@ impl StreamDispatcher {
             (seek, (size_limit - seek) as usize)
         };
 
-        let (status, read_bytes) = self.state().vmo.read_user_vector(user_data, offset, length);
+        // SAFETY: Forwarded from `# Safety`; `stream_size_guard` was dropped above and `seek_lock`
+        // is an untracked outer mutex (`LOCK_FLAGS_ACTIVE_LIST_DISABLED`) disjoint from VMO,
+        // VM-fault, and page-request locks.
+        let (status, read_bytes) =
+            unsafe { self.state().vmo.read_user_vector(user_data, offset, length) };
         *seek_guard.as_mut().fields_mut().seek += read_bytes as u64;
 
         // Reacquire the lock to commit the operation.
@@ -281,7 +289,11 @@ impl StreamDispatcher {
     }
 
     /// Reads data from the stream at a specific offset.
-    pub fn read_vector_at(
+    ///
+    /// # Safety
+    ///
+    /// Caller must uphold [`VmObjectInterface::read_user_bytes`]'s `# Safety` contract.
+    pub unsafe fn read_vector_at(
         &self,
         user_data: UserOutIovec,
         offset: zx_off_t,
@@ -316,7 +328,9 @@ impl StreamDispatcher {
             (size_limit - offset) as usize
         };
 
-        let (status, read_bytes) = self.state().vmo.read_user_vector(user_data, offset, length);
+        // SAFETY: Forwarded from `# Safety`; `stream_size_guard` was dropped above.
+        let (status, read_bytes) =
+            unsafe { self.state().vmo.read_user_vector(user_data, offset, length) };
 
         // Reacquire the lock to commit the operation.
         ksync::lock!(let mut stream_size_guard = op.lock().lock());
@@ -326,11 +340,16 @@ impl StreamDispatcher {
     }
 
     /// Writes data to the stream using an input iovec array.
-    pub fn write_vector(&self, user_data: UserInIovec) -> (Result<(), Status>, usize) {
+    ///
+    /// # Safety
+    ///
+    /// Caller must uphold [`VmObjectInterface::write_user_bytes`]'s `# Safety` contract.
+    pub unsafe fn write_vector(&self, user_data: UserInIovec) -> (Result<(), Status>, usize) {
         self.state().canary.assert();
 
         if self.is_in_append_mode() {
-            return self.append_vector(user_data);
+            // SAFETY: Forwarded from `# Safety`.
+            return unsafe { self.append_vector(user_data) };
         }
 
         let total_capacity = match user_data.get_total_capacity() {
@@ -353,18 +372,26 @@ impl StreamDispatcher {
         };
 
         let (status, written) = if let Some(prev) = prev_stream_size {
-            self.state().vmo.write_user_vector_with_progress(
-                user_data,
-                seek,
-                length as usize,
-                |write_offset, len| {
-                    if write_offset + len as u64 > prev {
-                        op.update_stream_size_from_progress(write_offset + len as u64);
-                    }
-                },
-            )
+            // SAFETY: Forwarded from `# Safety`; `seek_lock` is an untracked outer mutex
+            // (`LOCK_FLAGS_ACTIVE_LIST_DISABLED`) disjoint from VMO, VM-fault, and page-request
+            // locks.
+            unsafe {
+                self.state().vmo.write_user_vector_with_progress(
+                    user_data,
+                    seek,
+                    length as usize,
+                    |write_offset, len| {
+                        if write_offset + len as u64 > prev {
+                            op.update_stream_size_from_progress(write_offset + len as u64);
+                        }
+                    },
+                )
+            }
         } else {
-            self.state().vmo.write_user_vector(user_data, seek, length as usize)
+            // SAFETY: Forwarded from `# Safety`; `seek_lock` is an untracked outer mutex
+            // (`LOCK_FLAGS_ACTIVE_LIST_DISABLED`) disjoint from VMO, VM-fault, and page-request
+            // locks.
+            unsafe { self.state().vmo.write_user_vector(user_data, seek, length as usize) }
         };
 
         // Reacquire the lock to potentially shrink and commit the operation.
@@ -392,7 +419,11 @@ impl StreamDispatcher {
     }
 
     /// Writes data to the stream at a specific offset.
-    pub fn write_vector_at(
+    ///
+    /// # Safety
+    ///
+    /// Caller must uphold [`VmObjectInterface::write_user_bytes`]'s `# Safety` contract.
+    pub unsafe fn write_vector_at(
         &self,
         user_data: UserInIovec,
         offset: zx_off_t,
@@ -416,18 +447,22 @@ impl StreamDispatcher {
         };
 
         let (status, written) = if let Some(prev) = prev_stream_size {
-            self.state().vmo.write_user_vector_with_progress(
-                user_data,
-                offset,
-                length as usize,
-                |write_offset, len| {
-                    if write_offset + len as u64 > prev {
-                        op.update_stream_size_from_progress(write_offset + len as u64);
-                    }
-                },
-            )
+            // SAFETY: Forwarded from `# Safety`.
+            unsafe {
+                self.state().vmo.write_user_vector_with_progress(
+                    user_data,
+                    offset,
+                    length as usize,
+                    |write_offset, len| {
+                        if write_offset + len as u64 > prev {
+                            op.update_stream_size_from_progress(write_offset + len as u64);
+                        }
+                    },
+                )
+            }
         } else {
-            self.state().vmo.write_user_vector(user_data, offset, length as usize)
+            // SAFETY: Forwarded from `# Safety`.
+            unsafe { self.state().vmo.write_user_vector(user_data, offset, length as usize) }
         };
 
         // Reacquire the lock to potentially shrink and commit the operation.
@@ -453,7 +488,11 @@ impl StreamDispatcher {
     }
 
     /// Appends data to the end of the stream.
-    pub fn append_vector(&self, user_data: UserInIovec) -> (Result<(), Status>, usize) {
+    ///
+    /// # Safety
+    ///
+    /// Caller must uphold [`VmObjectInterface::write_user_bytes`]'s `# Safety` contract.
+    pub unsafe fn append_vector(&self, user_data: UserInIovec) -> (Result<(), Status>, usize) {
         self.state().canary.assert();
 
         let total_capacity = match user_data.get_total_capacity() {
@@ -502,12 +541,17 @@ impl StreamDispatcher {
             length = (core::cmp::min(vmo_size, new_stream_size) - offset) as usize;
         }
 
-        let (status, written) = self.state().vmo.write_user_vector_with_progress(
-            user_data,
-            offset,
-            length,
-            |write_offset, len| op.update_stream_size_from_progress(write_offset + len as u64),
-        );
+        // SAFETY: Forwarded from `# Safety`; `stream_size_guard` was dropped above and `seek_lock`
+        // is an untracked outer mutex (`LOCK_FLAGS_ACTIVE_LIST_DISABLED`) disjoint from VMO,
+        // VM-fault, and page-request locks.
+        let (status, written) = unsafe {
+            self.state().vmo.write_user_vector_with_progress(
+                user_data,
+                offset,
+                length,
+                |write_offset, len| op.update_stream_size_from_progress(write_offset + len as u64),
+            )
+        };
         *seek_guard.as_mut().fields_mut().seek = offset + written as u64;
 
         // Reacquire the lock to potentially shrink and commit the operation.

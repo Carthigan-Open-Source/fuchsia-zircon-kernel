@@ -5,11 +5,9 @@
 // https://opensource.org/licenses/MIT
 #include "vm/vm_object_paged.h"
 
-#include <align.h>
 #include <assert.h>
 #include <inttypes.h>
 #include <lib/console.h>
-#include <lib/counters.h>
 #include <lib/fit/defer.h>
 #include <lib/page/size.h>
 #include <stdlib.h>
@@ -21,19 +19,13 @@
 
 #include <new>
 
-#include <arch/ops.h>
 #include <fbl/alloc_checker.h>
-#include <ktl/algorithm.h>
-#include <ktl/array.h>
-#include <ktl/tuple.h>
 #include <ktl/utility.h>
 #include <vm/discardable_vmo_tracker.h>
-#include <vm/fault.h>
 #include <vm/page_source.h>
 #include <vm/physical_page_provider.h>
 #include <vm/physmap.h>
 #include <vm/vm.h>
-#include <vm/vm_address_region.h>
 #include <vm/vm_cow_pages.h>
 
 #include "vm_priv.h"
@@ -42,11 +34,16 @@
 
 #define LOCAL_TRACE VM_GLOBAL_TRACE(0)
 
-namespace {
-
-KCOUNTER(vmo_attribution_queries, "vm.attributed_memory.object.queries")
-
-}  // namespace
+extern "C" {
+void rust_vm_object_paged_unpin_always_pinned_on_destroy(const VmObjectPaged* vmo);
+void rust_vm_object_paged_get_attributed_memory_in_range(const VmObjectPaged* vmo,
+                                                         uint64_t offset_bytes, uint64_t len_bytes,
+                                                         VmObject::AttributionCounts* out);
+void rust_vm_object_paged_get_attributed_memory_in_reference_owner(
+    const VmObjectPaged* vmo, VmObject::AttributionCounts* out);
+void rust_vm_object_paged_get_attributed_memory_range_in_reference_owner(
+    const VmObjectPaged* vmo, uint64_t offset, uint64_t len, VmObject::AttributionCounts* out);
+}
 
 VmObjectPaged::VmObjectPaged(uint32_t options, fbl::RefPtr<VmCowPages> cow_pages, VmCowRange range)
     : VmObject(options | VmObject::kPaged), cow_pages_(ktl::move(cow_pages)), cow_range_(range) {
@@ -70,25 +67,6 @@ VmObjectPaged::~VmObjectPaged() {
   // VmObjectPaged initialize must always complete and is not allowed to fail, as such it should
   // always end up in the global list (asserted by RemoveFromGlobalList() in DestructorHelper()).
   DestructorHelper();
-}
-
-void VmObjectPaged::UnpinAlwaysPinnedOnDestroy() {
-  // It's possible that the final stage of construction of an always pinned vmo can fail, in which
-  // case it might not have any pinned pages. To avoid unpinning a range that has no pinned pages
-  // (which would panic), we first check if there are any pinned pages.
-  bool unpin = true;
-  {
-    Guard<CriticalMutex> guard{lock()};
-    if (unlikely(cow_pages_locked()->pinned_page_count_locked() == 0)) {
-      // There's no pinned pages at all. This can happen if the VMO is empty or if the final stage
-      // of construction failed, leaving committed-but-unpinned pages which will be cleaned up
-      // naturally when cow_pages_ is destroyed. We don't need to unpin anything.
-      unpin = false;
-    }
-  }
-  if (likely(unpin)) {
-    Unpin(0, size());
-  }
 }
 
 void VmObjectPaged::ClearOrMoveReferencesOnDestroyLocked() {
@@ -182,7 +160,7 @@ void VmObjectPaged::DestructorHelper() {
   RemoveFromGlobalList();
 
   if (unlikely(options_ & kAlwaysPinned)) {
-    UnpinAlwaysPinnedOnDestroy();
+    rust_vm_object_paged_unpin_always_pinned_on_destroy(this);
   }
 
   {
@@ -270,15 +248,24 @@ zx_status_t VmObjectPaged::PrefetchRange(uint64_t offset, uint64_t len) {
   return cow_pages_->DecompressInRange(*cow_range);
 }
 
-void VmObjectPaged::CommitHighPriorityPages(uint64_t offset, uint64_t len) {
-  {
-    Guard<CriticalMutex> guard{lock()};
-    if (!cow_pages_locked()->is_high_memory_priority_locked()) {
-      return;
-    }
-  }
-  // Ignore the result of the prefetch, high priority commit is best effort.
-  PrefetchRange(offset, len);
+VmObject::AttributionCounts VmObjectPaged::GetAttributedMemoryInRange(uint64_t offset_bytes,
+                                                                      uint64_t len_bytes) const {
+  AttributionCounts counts{};
+  rust_vm_object_paged_get_attributed_memory_in_range(this, offset_bytes, len_bytes, &counts);
+  return counts;
+}
+
+VmObject::AttributionCounts VmObjectPaged::GetAttributedMemoryInReferenceOwner() const {
+  AttributionCounts counts{};
+  rust_vm_object_paged_get_attributed_memory_in_reference_owner(this, &counts);
+  return counts;
+}
+
+VmObject::AttributionCounts VmObjectPaged::GetAttributedMemoryRangeInReferenceOwner(
+    uint64_t offset, uint64_t len) const {
+  AttributionCounts counts{};
+  rust_vm_object_paged_get_attributed_memory_range_in_reference_owner(this, offset, len, &counts);
+  return counts;
 }
 
 zx_status_t VmObjectPaged::CreateCommon(uint32_t pmm_alloc_flags, uint32_t options, uint64_t size,
@@ -858,28 +845,6 @@ void VmObjectPaged::DumpLocked(uint depth, bool verbose) const {
   cow_pages_locked()->DumpLocked(depth, verbose);
 }
 
-VmObject::AttributionCounts VmObjectPaged::GetAttributedMemoryInRangeLocked(
-    uint64_t offset_bytes, uint64_t len_bytes) const {
-  vmo_attribution_queries.Add(1);
-
-  // A reference never has memory attributed to it. It points to the parent's VmCowPages, and we
-  // need to hold the invariant that we don't double-count attributed memory.
-  //
-  // TODO(https://fxbug.dev/42069078): Consider attributing memory to the current VmCowPages
-  // backlink for the case where the parent has gone away.
-  if (is_reference()) {
-    return AttributionCounts{};
-  }
-  ASSERT(cow_range_.offset == 0);
-  uint64_t new_len_bytes;
-  if (!TrimRange(offset_bytes, len_bytes, size_locked(), &new_len_bytes)) {
-    return AttributionCounts{};
-  }
-
-  auto cow_range = GetCowRange(offset_bytes, new_len_bytes);
-  return cow_pages_locked()->GetAttributedMemoryInRangeLocked(*cow_range);
-}
-
 zx_status_t VmObjectPaged::CommitRangeInternal(uint64_t offset, uint64_t len, bool pin,
                                                bool write) {
   canary_.Assert();
@@ -1084,549 +1049,6 @@ zx_status_t VmObjectPaged::CommitRangeInternal(uint64_t offset, uint64_t len, bo
   return ZX_OK;
 }
 
-zx_status_t VmObjectPaged::DecommitRange(uint64_t offset, uint64_t len) {
-  canary_.Assert();
-  LTRACEF("offset %#" PRIx64 ", len %#" PRIx64 "\n", offset, len);
-
-  if (is_contiguous() && !PhysicalPageBorrowingConfig::Get().is_loaning_enabled()) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  auto cow_range = GetCowRange(offset, len);
-  if (!cow_range) {
-    return ZX_ERR_OUT_OF_RANGE;
-  }
-
-  // Decommit of pages from a contiguous VMO relies on contiguous VMOs not being resizable.
-  DEBUG_ASSERT(!is_resizable() || !is_contiguous());
-
-  return cow_pages_->DecommitRange(*cow_range);
-}
-
-zx_status_t VmObjectPaged::ZeroPartialPage(uint64_t page_base_offset, uint64_t zero_start_offset,
-                                           uint64_t zero_end_offset) {
-  DEBUG_ASSERT(zero_start_offset <= zero_end_offset);
-  DEBUG_ASSERT(zero_end_offset <= kPageSize);
-  DEBUG_ASSERT(IsPageRounded(page_base_offset));
-
-  {
-    Guard<CriticalMutex> guard{lock()};
-
-    if (page_base_offset >= size_locked()) {
-      return ZX_ERR_OUT_OF_RANGE;
-    }
-
-    // TODO: Consider replacing this with a more appropriate generic API when one is available.
-    if (cow_pages_locked()->PageWouldReadZeroLocked(page_base_offset)) {
-      // This is already considered zero so no need to redundantly zero again.
-      return ZX_OK;
-    }
-  }
-
-  // Need to actually zero out bytes in the page.
-  return ReadWriteInternal(page_base_offset + zero_start_offset,
-                           zero_end_offset - zero_start_offset, true,
-                           VmObjectReadWriteOptions::None,
-                           [](void* dst, size_t offset, size_t len) -> UserCopyCaptureFaultsResult {
-                             // We're memsetting the *kernel* address of an allocated page, so we
-                             // know that this cannot fault. memset may not be the most efficient,
-                             // but we don't expect to be doing this very often.
-                             memset(dst, 0, len);
-                             return UserCopyCaptureFaultsResult{ZX_OK};
-                           })
-      .first;
-}
-
-zx_status_t VmObjectPaged::ZeroRangeInternal(uint64_t offset, uint64_t len, bool dirty_track) {
-  canary_.Assert();
-  if (can_block_on_page_requests()) {
-    lockdep::AssertNoLocksHeld();
-  }
-  // May need to zero in chunks across multiple different lock acquisitions so loop until nothing
-  // left to do.
-  while (len > 0) {
-    // Check for any non-page aligned start and handle separately.
-    if (!IsPageRounded(offset)) {
-      // We're doing partial page writes, so we should be dirty tracking.
-      DEBUG_ASSERT(dirty_track);
-      const uint64_t page_base = RoundDownPageSize(offset);
-      const uint64_t zero_start_offset = offset - page_base;
-      const uint64_t zero_len = ktl::min(kPageSize - zero_start_offset, len);
-      zx_status_t status =
-          ZeroPartialPage(page_base, zero_start_offset, zero_start_offset + zero_len);
-      if (status != ZX_OK) {
-        return status;
-      }
-      // Advance over the length we zeroed and then, since the lock might have been dropped, go
-      // around the loop to redo the checks.
-      offset += zero_len;
-      len -= zero_len;
-      continue;
-    }
-    // The start is page aligned, so if the remaining length is not a page size then perform the
-    // final sub-page zero.
-    if (len < kPageSize) {
-      DEBUG_ASSERT(dirty_track);
-      return ZeroPartialPage(offset, 0, len);
-    }
-
-    // First try and do the more efficient decommit. We prefer/ decommit as it performs work in the
-    // order of the number of committed pages, instead of work in the order of size of the range. An
-    // error from DecommitRangeLocked indicates that the VMO is not of a form that decommit can
-    // safely be performed without exposing data that we shouldn't between children and parents, but
-    // no actual state will have been changed. Should decommit succeed we are done, otherwise we
-    // will have to handle each offset individually.
-    //
-    // Zeroing doesn't decommit pages of contiguous VMOs.
-    if (!is_contiguous()) {
-      ktl::optional<VmCowRange> cow_range = GetCowRange(offset, RoundDownPageSize(len));
-      if (!cow_range) {
-        return ZX_ERR_OUT_OF_RANGE;
-      }
-
-      zx_status_t status = cow_pages_->DecommitRange(*cow_range);
-      if (status == ZX_OK) {
-        offset += cow_range->len;
-        len -= cow_range->len;
-        continue;
-      }
-    }
-
-    // We might need a page request if the VMO is backed by a page source.
-    __UNINITIALIZED MultiPageRequest page_request;
-    uint64_t zeroed_len;
-    zx_status_t status;
-    {
-      __UNINITIALIZED VmCowPages::DeferredOps deferred(cow_pages_.get());
-      Guard<CriticalMutex> guard{lock()};
-
-      // Zeroing a range behaves as if it were an efficient zx_vmo_write. As we cannot write to
-      // uncached vmo, we also cannot zero an uncahced vmo.
-      if (self_locked()->GetMappingCachePolicyLocked() != ARCH_MMU_FLAG_CACHED) {
-        return ZX_ERR_BAD_STATE;
-      }
-
-      // Offset is page aligned, and we have at least one full page to process, so find the page
-      // aligned length to hand over to the cow pages zero method.
-      ktl::optional<VmCowRange> cow_range =
-          GetCowRangeSizeCheckLocked(offset, RoundDownPageSize(len));
-      if (!cow_range) {
-        return ZX_ERR_OUT_OF_RANGE;
-      }
-
-#if DEBUG_ASSERT_IMPLEMENTED
-      // Currently we want ZeroPagesLocked() to not decommit any pages from a contiguous VMO.  In
-      // debug we can assert that (not a super fast assert, but seems worthwhile; it's debug only).
-      uint64_t page_count_before =
-          is_contiguous() ? cow_pages_locked()->DebugGetPageCountLocked() : 0;
-#endif
-      // Now that we have a page aligned range we can try hand over to the cow pages zero method.
-      ktl::tie(status, zeroed_len) =
-          cow_pages_locked()->ZeroPagesLocked(*cow_range, dirty_track, deferred, page_request);
-      if (zeroed_len != 0) {
-        // Mark modified since we wrote zeros.
-        mark_modified_locked();
-      }
-
-#if DEBUG_ASSERT_IMPLEMENTED
-      if (is_contiguous()) {
-        uint64_t page_count_after = cow_pages_locked()->DebugGetPageCountLocked();
-        DEBUG_ASSERT(page_count_after == page_count_before);
-      }
-#endif
-    }
-
-    // Wait on any page request, which is the only non-fatal error case.
-    if (status == ZX_ERR_SHOULD_WAIT) {
-      status = page_request.Wait();
-      if (status == ZX_ERR_TIMED_OUT) {
-        Dump(0, false);
-      }
-    }
-    if (status != ZX_OK) {
-      return status;
-    }
-    // Advance over pages that had already been zeroed.
-    offset += zeroed_len;
-    len -= zeroed_len;
-  }
-  return ZX_OK;
-}
-
-zx_status_t VmObjectPaged::Resize(uint64_t s) {
-  canary_.Assert();
-
-  LTRACEF("vmo %p, size %" PRIu64 "\n", this, s);
-
-  DEBUG_ASSERT(!is_contiguous() || !is_resizable());
-  // Also rejects contiguous VMOs.
-  if (!is_resizable()) {
-    return ZX_ERR_UNAVAILABLE;
-  }
-
-  // ensure the size is valid and that we will not wrap.
-  if (!IsPageRounded(s)) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-  if (s > VmObject::MAX_SIZE) {
-    return ZX_ERR_OUT_OF_RANGE;
-  }
-
-  return cow_pages_->Resize(s);
-}
-
-// perform some sort of copy in/out on a range of the object using a passed in lambda for the copy
-// routine. The copy routine has the expected type signature of: (void *ptr, uint64_t offset,
-//  uint64_t len) -> UserCopyCaptureFaultsResult.
-template <typename T>
-ktl::pair<zx_status_t, size_t> VmObjectPaged::ReadWriteInternal(uint64_t offset, size_t len,
-                                                                bool write,
-                                                                VmObjectReadWriteOptions options,
-                                                                T copyfunc) {
-  canary_.Assert();
-
-  uint64_t end_offset;
-  if (add_overflow(offset, len, &end_offset)) {
-    return {ZX_ERR_OUT_OF_RANGE, 0};
-  }
-
-  // Track our two offsets.
-  uint64_t src_offset = offset;
-  size_t dest_offset = 0;
-
-  // The PageRequest is a non-trivial object so we declare it outside the loop to avoid having to
-  // construct and deconstruct it each iteration. It is tolerant of being reused and will
-  // reinitialize itself if needed.
-  // Ideally we can wake up early from the page request to begin processing any partially supplied
-  // ranges. However, if performing a write to a dirty tracked VMO this is not presently possible as
-  // we need to first read in the range and then dirty it, and we cannot have both a read and dirty
-  // request outstanding at one time.
-  __UNINITIALIZED MultiPageRequest page_request(!write);
-  do {
-    zx_status_t status;
-    __UNINITIALIZED UserCopyCaptureFaultsResult copy_result(ZX_OK);
-    {
-      __UNINITIALIZED VmCowPages::DeferredOps deferred(cow_pages_.get());
-      Guard<CriticalMutex> guard{AssertOrderedLock, lock(), cow_pages_->lock_order()};
-      if (self_locked()->GetMappingCachePolicyLocked() != ARCH_MMU_FLAG_CACHED) {
-        return {ZX_ERR_BAD_STATE, src_offset - offset};
-      }
-      if (end_offset > size_locked()) {
-        if (!!(options & VmObjectReadWriteOptions::TrimLength)) {
-          if (src_offset >= size_locked()) {
-            return {ZX_OK, src_offset - offset};
-          }
-          end_offset = size_locked();
-        } else {
-          return {ZX_ERR_OUT_OF_RANGE, src_offset - offset};
-        }
-      } else if (src_offset >= end_offset) {
-        return {ZX_OK, src_offset - offset};
-      }
-
-      const size_t first_page_offset = RoundDownPageSize(src_offset);
-      const size_t last_page_offset = RoundDownPageSize(end_offset - 1);
-      size_t remaining_pages = (last_page_offset - first_page_offset) / kPageSize + 1;
-      size_t pages_since_last_unlock = 0;
-      bool modified = false;
-
-      __UNINITIALIZED zx::result<VmCowPages::LookupCursor> cursor =
-          GetLookupCursorLocked(first_page_offset, remaining_pages * kPageSize);
-      if (cursor.is_error()) {
-        return {cursor.status_value(), src_offset - offset};
-      }
-      // Performing explicit accesses by request of the user, so disable zero forking.
-      cursor->DisableZeroFork();
-      AssertHeld(cursor->lock_ref());
-
-      while (remaining_pages > 0) {
-        const size_t page_offset = src_offset % kPageSize;
-        const size_t tocopy = ktl::min(kPageSize - page_offset, end_offset - src_offset);
-
-        // If we need to wait on pages then we would like to wait on as many as possible, up to the
-        // actual limit of the read/write operation. For a read we can wake up once some pages are
-        // received, minimizing the latency before we start making progress, but as this is not true
-        // for writes we cap the maximum number requested.
-        constexpr uint64_t kMaxWriteWaitPages = 256;  // 1MB batch size (256 * 4KB pages)
-        const uint64_t max_wait_pages = write ? kMaxWriteWaitPages : UINT64_MAX;
-        const uint64_t max_waitable_pages = ktl::min(remaining_pages, max_wait_pages);
-
-        // Attempt to lookup a page
-        __UNINITIALIZED zx::result<VmCowPages::LookupCursor::RequireResult> result =
-            cursor->RequirePage(write, max_waitable_pages, deferred, &page_request);
-
-        status = result.status_value();
-        if (status != ZX_OK) {
-          break;
-        }
-
-        // Compute the kernel mapping of this page.
-        const paddr_t pa = result->page->paddr();
-        char* page_ptr = reinterpret_cast<char*>(paddr_to_physmap(pa));
-
-        // Call the copy routine. If the copy was successful then ZX_OK is returned, otherwise
-        // ZX_ERR_SHOULD_WAIT may be returned to indicate the copy failed but we can retry it.
-        copy_result = copyfunc(page_ptr + page_offset, dest_offset, tocopy);
-
-        // If a fault has actually occurred, then we will have captured fault info that we can use
-        // to handle the fault.
-        if (copy_result.fault_info.has_value()) {
-          break;
-        }
-        // If we encounter _any_ unrecoverable error from the copy operation which
-        // produced no fault address, squash the error down to just "NOT_FOUND".
-        // This is what the SoftFault error would have told us if we did try to
-        // handle the fault and could not.
-        if (copy_result.status != ZX_OK) {
-          status = ZX_ERR_NOT_FOUND;
-          break;
-        }
-        // Advance the copy location.
-        src_offset += tocopy;
-        dest_offset += tocopy;
-        remaining_pages--;
-        modified = write;
-
-        // Periodically yield the lock in order to allow other read or write
-        // operations to advance sooner than they otherwise would.
-        constexpr size_t kPagesBetweenUnlocks = 16;
-        if (unlikely(++pages_since_last_unlock == kPagesBetweenUnlocks)) {
-          pages_since_last_unlock = 0;
-          if (guard.lock()->IsContested()) {
-            break;
-          }
-        }
-      }
-      // Before dropping the lock, check if any pages were modified and update the VMO state
-      // accordingly.
-      if (modified) {
-        mark_modified_locked();
-      }
-    }
-
-    // If there was a fault while copying, then handle it now that the lock is dropped.
-    if (copy_result.fault_info.has_value()) {
-      auto& info = *copy_result.fault_info;
-      uint64_t to_fault = len - dest_offset;
-      status = Thread::Current::SoftFaultInRange(info.pf_va, info.pf_flags, to_fault);
-    } else if (status == ZX_ERR_SHOULD_WAIT) {
-      // RequirePage 'failed', but told us that it had filled out the page request, so we should
-      // wait on it.
-      DEBUG_ASSERT(can_block_on_page_requests());
-      status = page_request.Wait();
-      if (status == ZX_ERR_TIMED_OUT) {
-        Dump(0, false);
-      }
-    }
-    if (status != ZX_OK) {
-      return {status, src_offset - offset};
-    }
-  } while (src_offset < end_offset);
-
-  return {ZX_OK, src_offset - offset};
-}
-
-zx_status_t VmObjectPaged::Read(void* _ptr, uint64_t offset, size_t len) {
-  canary_.Assert();
-  // test to make sure this is a kernel pointer
-  if (!is_kernel_address(reinterpret_cast<vaddr_t>(_ptr))) {
-    DEBUG_ASSERT_MSG(0, "non kernel pointer passed\n");
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  // read routine that just uses a memcpy
-  char* ptr = reinterpret_cast<char*>(_ptr);
-  auto read_routine = [ptr](const void* src, size_t offset,
-                            size_t len) -> UserCopyCaptureFaultsResult {
-    memcpy(ptr + offset, src, len);
-    return UserCopyCaptureFaultsResult{ZX_OK};
-  };
-
-  if (can_block_on_page_requests()) {
-    lockdep::AssertNoLocksHeld();
-  }
-
-  return ReadWriteInternal(offset, len, false, VmObjectReadWriteOptions::None, read_routine).first;
-}
-
-zx_status_t VmObjectPaged::Write(const void* _ptr, uint64_t offset, size_t len) {
-  canary_.Assert();
-  // test to make sure this is a kernel pointer
-  if (!is_kernel_address(reinterpret_cast<vaddr_t>(_ptr))) {
-    DEBUG_ASSERT_MSG(0, "non kernel pointer passed\n");
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  // write routine that just uses a memcpy
-  const char* ptr = reinterpret_cast<const char*>(_ptr);
-  auto write_routine = [ptr](void* dst, size_t offset, size_t len) -> UserCopyCaptureFaultsResult {
-    memcpy(dst, ptr + offset, len);
-    return UserCopyCaptureFaultsResult{ZX_OK};
-  };
-
-  if (can_block_on_page_requests()) {
-    lockdep::AssertNoLocksHeld();
-  }
-
-  return ReadWriteInternal(offset, len, true, VmObjectReadWriteOptions::None, write_routine).first;
-}
-
-zx_status_t VmObjectPaged::CacheOp(uint64_t offset, uint64_t len, CacheOpType type) {
-  canary_.Assert();
-  if (unlikely(len == 0)) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  Guard<CriticalMutex> guard{lock()};
-
-  // verify that the range is within the object
-  auto cow_range = GetCowRangeSizeCheckLocked(offset, len);
-  if (!cow_range) {
-    return ZX_ERR_OUT_OF_RANGE;
-  }
-
-  // This cannot overflow as we already checked the range.
-  const uint64_t cow_end = cow_range->end();
-
-  // For syncing instruction caches there may be work that is more efficient to batch together, and
-  // so we use an abstract consistency manager to optimize it for the given architecture.
-  ArchVmICacheConsistencyManager sync_cm;
-
-  return cow_pages_locked()->LookupReadableLocked(
-      *cow_range,
-      [&sync_cm, cow_offset = cow_range->offset, cow_end, type](uint64_t page_offset, paddr_t pa) {
-        // This cannot overflow due to the maximum possible size of a VMO.
-        const uint64_t page_end = page_offset + kPageSize;
-
-        // Determine our start and end in terms of vmo offset
-        const uint64_t start = ktl::max(page_offset, cow_offset);
-        const uint64_t end = ktl::min(cow_end, page_end);
-
-        // Translate to inter-page offset
-        DEBUG_ASSERT(start >= page_offset);
-        const uint64_t op_start_offset = start - page_offset;
-        DEBUG_ASSERT(op_start_offset < kPageSize);
-
-        DEBUG_ASSERT(end > start);
-        const uint64_t op_len = end - start;
-
-        VmObject::CacheOpPhys(pa + op_start_offset, op_len, type, sync_cm);
-        return ZX_ERR_NEXT;
-      });
-}
-
-zx_status_t VmObjectPaged::Lookup(uint64_t offset, uint64_t len,
-                                  VmObject::LookupFunction lookup_fn) {
-  canary_.Assert();
-  VmCowRange range(offset, len);
-  auto cow_range = GetCowRange(offset, len);
-  if (!cow_range) {
-    return ZX_ERR_OUT_OF_RANGE;
-  }
-
-  Guard<CriticalMutex> guard{lock()};
-
-  return cow_pages_locked()->LookupLocked(
-      *cow_range, [&lookup_fn, undo_offset = cow_range_.offset](uint64_t offset, paddr_t pa) {
-        // Need to undo the parent_offset before forwarding to the lookup_fn, who is ignorant of
-        // slices.
-        return lookup_fn(offset - undo_offset, pa);
-      });
-}
-
-zx_status_t VmObjectPaged::LookupContiguous(uint64_t offset, uint64_t len, paddr_t* out_paddr) {
-  canary_.Assert();
-
-  // We should consider having the callers round up to page boundaries and then check whether the
-  // length is page-aligned.
-  if (unlikely(len == 0 || !IsPageRounded(offset))) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  Guard<CriticalMutex> guard{lock()};
-
-  auto cow_range = GetCowRangeSizeCheckLocked(offset, len);
-  if (!cow_range) {
-    return ZX_ERR_OUT_OF_RANGE;
-  }
-
-  if (unlikely(!is_contiguous() && (cow_range->len != kPageSize))) {
-    // Multi-page lookup only supported for contiguous VMOs.
-    return ZX_ERR_BAD_STATE;
-  }
-
-  // Verify that all pages are present, and assert that the present pages are contiguous since we
-  // only support len > kPageSize for contiguous VMOs.
-  bool page_seen = false;
-  uint64_t first_offset = 0;
-  paddr_t first_paddr = 0;
-  uint64_t count = 0;
-  // This has to work for child slices with non-zero cow_range_.offset also, which means even if all
-  // pages are present, the first cur_offset can be offset + cow_range_.offset.
-  zx_status_t status = cow_pages_locked()->LookupLocked(
-      *cow_range,
-      [&page_seen, &first_offset, &first_paddr, &count](uint64_t cur_offset, paddr_t pa) mutable {
-        ++count;
-        if (!page_seen) {
-          first_offset = cur_offset;
-          first_paddr = pa;
-          page_seen = true;
-        }
-        ASSERT(first_paddr + (cur_offset - first_offset) == pa);
-        return ZX_ERR_NEXT;
-      });
-  ASSERT(status == ZX_OK);
-  if (count != cow_range->len / kPageSize) {
-    return ZX_ERR_NOT_FOUND;
-  }
-  if (out_paddr) {
-    *out_paddr = first_paddr;
-  }
-  return ZX_OK;
-}
-
-ktl::pair<zx_status_t, size_t> VmObjectPaged::ReadUser(user_out_ptr<char> ptr, uint64_t offset,
-                                                       size_t len,
-                                                       VmObjectReadWriteOptions options) {
-  canary_.Assert();
-
-  // read routine that uses copy_to_user
-  auto read_routine = [ptr](const char* src, size_t offset,
-                            size_t len) -> UserCopyCaptureFaultsResult {
-    return ptr.byte_offset(offset).copy_array_to_user_capture_faults(src, len);
-  };
-
-  // As we may need to perform fault resolution later, ensure our caller is not holding any locks.
-  lockdep::AssertNoLocksHeld();
-
-  return ReadWriteInternal(offset, len, false, options, read_routine);
-}
-
-ktl::pair<zx_status_t, size_t> VmObjectPaged::WriteUser(
-    user_in_ptr<const char> ptr, uint64_t offset, size_t len, VmObjectReadWriteOptions options,
-    const OnWriteBytesTransferredCallback& on_bytes_transferred) {
-  canary_.Assert();
-
-  // write routine that uses copy_from_user
-  auto write_routine = [ptr, base_vmo_offset = offset, &on_bytes_transferred](
-                           char* dst, size_t offset, size_t len) -> UserCopyCaptureFaultsResult {
-    __UNINITIALIZED auto copy_result =
-        ptr.byte_offset(offset).copy_array_from_user_capture_faults(dst, len);
-
-    if (copy_result.status == ZX_OK) {
-      if (on_bytes_transferred) {
-        on_bytes_transferred(base_vmo_offset + offset, len);
-      }
-    }
-    return copy_result;
-  };
-
-  // As we may need to perform fault resolution later, ensure our caller is not holding any locks.
-  lockdep::AssertNoLocksHeld();
-
-  return ReadWriteInternal(offset, len, true, options, write_routine);
-}
-
 zx_status_t VmObjectPaged::TakePages(uint64_t offset, uint64_t len, VmPageSpliceList* pages) {
   canary_.Assert();
 
@@ -1749,223 +1171,4 @@ zx_status_t VmObjectPaged::DirtyPages(uint64_t offset, uint64_t len) {
     // If the wait was successful, loop around and try the call again, which will re-validate any
     // state that might have changed when the lock was dropped.
   }
-}
-
-zx_status_t VmObjectPaged::EnumerateDirtyRanges(uint64_t offset, uint64_t len,
-                                                DirtyRangeEnumerateFunction&& dirty_range_fn) {
-  Guard<CriticalMutex> guard{lock()};
-  if (auto cow_range = GetCowRange(offset, len)) {
-    // Need to wrap the callback to translate the cow pages offsets back into offsets as seen by
-    // this object.
-    return cow_pages_locked()->EnumerateDirtyRangesLocked(
-        *cow_range, [&dirty_range_fn, undo_offset = cow_range_.offset](
-                        uint64_t range_offset, uint64_t range_len, bool range_is_zero) {
-          return dirty_range_fn(range_offset - undo_offset, range_len, range_is_zero);
-        });
-  }
-  return ZX_ERR_OUT_OF_RANGE;
-}
-
-zx_status_t VmObjectPaged::SetMappingCachePolicy(const arch_mmu_flags_t cache_policy) {
-  // Is it a valid cache flag?
-  if (cache_policy & ~ZX_CACHE_POLICY_MASK) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-
-  Guard<CriticalMutex> guard{lock()};
-
-  // conditions for allowing the cache policy to be set:
-  // 1) vmo has no pinned pages
-  // 2) vmo has no mappings
-  // 3) vmo has no children
-  // 4) vmo is not a child
-  if (cow_pages_locked()->pinned_page_count_locked() > 0) {
-    return ZX_ERR_BAD_STATE;
-  }
-
-  if (self_locked()->num_mappings_locked() != 0) {
-    return ZX_ERR_BAD_STATE;
-  }
-
-  // The ChildListLock needs to be held to inspect the children/parent pointers, however we do not
-  // need to hold it over the remainder of this method as the main VMO lock is held, and creating a
-  // new child happens under that lock as well since the creation path must, in a single lock
-  // acquisition, be checking the cache_policy_ and creating the child.
-  {
-    Guard<CriticalMutex> child_guard{VmObject::ChildListLock::Get()};
-
-    if (!children_list_.is_empty()) {
-      return ZX_ERR_BAD_STATE;
-    }
-    if (parent_) {
-      return ZX_ERR_BAD_STATE;
-    }
-  }
-
-  // Forbid if there are references, or if this object is a reference itself. We do not want cache
-  // policies to diverge across references. Note that this check is required in addition to the
-  // children_list_ and parent_ check, because it is possible for a non-reference parent to go away,
-  // which will trigger the election of a reference as the new owner for the remaining
-  // reference_list_, and also reset the parent_.
-  if (!reference_list_.is_empty()) {
-    return ZX_ERR_BAD_STATE;
-  }
-  if (is_reference()) {
-    return ZX_ERR_BAD_STATE;
-  }
-
-  // Forbid if the underlying VmCowPages still has a parent or children. Even if |children_list_|
-  // is empty and |parent_| is null, |cow_pages_| can still have a hidden parent (e.g., when a
-  // hidden parent merge was skipped due to a pending child range update or OOM, or when siblings
-  // still share a hidden parent after their original parent closed).
-  if (cow_pages_locked()->has_parent_locked() || !cow_pages_locked()->has_no_children_locked()) {
-    return ZX_ERR_BAD_STATE;
-  }
-
-  // It does not make sense for a pager-backed or discardable VMO to be uncached.
-  if (is_user_pager_backed() || is_discardable()) {
-    DEBUG_ASSERT(GetMappingCachePolicyLocked() == ARCH_MMU_FLAG_CACHED);
-    return cache_policy == ARCH_MMU_FLAG_CACHED ? ZX_OK : ZX_ERR_BAD_STATE;
-  }
-
-  // Set the cache policy before informing the VmCowPages, as it may make decisions based on the
-  // final cache policy.
-  // There's no way good way to convince the static analysis that the lock() that we hold is
-  // also the VmObject::lock() and so we disable analysis to set the cache_policy_;
-  [this, &cache_policy]() TA_REQ(lock())
-      TA_NO_THREAD_SAFETY_ANALYSIS { cache_policy_ = cache_policy; }();
-
-  // Asks the cow pages to perform any internal transitions and, most importantly, clean and
-  // invalidate any committed pages. In the case of going from cached->uncached the clean+invalidate
-  // ensures that any modifications are cleaned back to RAM so that an uncached mapping sees any
-  // modifications made prior to changing the cache policy. When going from uncached->cached due to
-  // the cached physmap there could be cache lines that hold stale data of the pages that were
-  // modified via an uncached mapping. As these cache lines are, by definition, clean, a
-  // clean+invalidate will simply invalidate them and not write them back, ensuring that a future
-  // access via a cached mapping sees the up to date value.
-  // Note that uncached here refers to any of the uncached policies: device, write combining, etc.
-  // Transitioning between different uncached policies does not require a cache operation for
-  // correctness, but it is also harmless and not a case we attempt to optimize for.
-  cow_pages_locked()->FinishCachePolicyTransitionLocked();
-
-  return ZX_OK;
-}
-
-void VmObjectPaged::RangeChangeUpdateLocked(VmCowRange range, RangeChangeOp op) {
-  canary_.Assert();
-  DEBUG_ASSERT(range.is_page_aligned());
-
-  uint64_t aligned_offset = range.offset;
-  uint64_t aligned_len = range.len;
-  if (GetIntersect(cow_range_.offset, cow_range_.len, aligned_offset, aligned_len, &aligned_offset,
-                   &aligned_len)) {
-    // Found the intersection in cow space, convert back to object space.
-    aligned_offset -= cow_range_.offset;
-    self_locked()->RangeChangeUpdateMappingsLocked(aligned_offset, aligned_len, op);
-  }
-
-  // Propagate the change to reference children as well. This is done regardless of intersection as
-  // we may have become the holder of the reference list even if they were not originally references
-  // made against us, and so their cow views might be different.
-  for (auto& ref : reference_list_) {
-    AssertHeld(ref.lock_ref());
-    // Use the same offset and len. References span the entirety of the parent VMO and hence share
-    // all offsets.
-    ref.RangeChangeUpdateLocked(range, op);
-  }
-}
-
-void VmObjectPaged::ForwardRangeChangeUpdateLocked(uint64_t offset, uint64_t len,
-                                                   RangeChangeOp op) {
-  canary_.Assert();
-  DEBUG_ASSERT(IsPageRounded(offset) && IsPageRounded(len));
-
-  // Call RangeChangeUpdateLocked on the owner of the CowPages.
-  AssertHeld(cow_pages_locked()->get_paged_backlink_locked()->lock_ref());
-  if (auto cow_range = GetCowRange(offset, len)) {
-    VmObjectPaged* const paged_owner = cow_pages_locked()->get_paged_backlink_locked();
-    cow_pages_locked()->RangeChangeUpdateMappingsLocked(*paged_owner, *cow_range, op);
-  }
-}
-
-zx_status_t VmObjectPaged::LockRange(uint64_t offset, uint64_t len,
-                                     zx_vmo_lock_state_t* lock_state_out) {
-  if (!is_discardable()) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  auto cow_range = GetCowRange(offset, len);
-  if (!cow_range) {
-    return ZX_ERR_OUT_OF_RANGE;
-  }
-
-  Guard<CriticalMutex> guard{lock()};
-  return cow_pages_locked()->LockRangeLocked(*cow_range, lock_state_out);
-}
-
-zx_status_t VmObjectPaged::TryLockRange(uint64_t offset, uint64_t len) {
-  if (!is_discardable()) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  auto cow_range = GetCowRange(offset, len);
-  if (!cow_range) {
-    return ZX_ERR_OUT_OF_RANGE;
-  }
-
-  Guard<CriticalMutex> guard{lock()};
-  return cow_pages_locked()->TryLockRangeLocked(*cow_range);
-}
-
-zx_status_t VmObjectPaged::UnlockRange(uint64_t offset, uint64_t len) {
-  if (!is_discardable()) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  auto cow_range = GetCowRange(offset, len);
-  if (!cow_range) {
-    return ZX_ERR_OUT_OF_RANGE;
-  }
-
-  Guard<CriticalMutex> guard{lock()};
-  return cow_pages_locked()->UnlockRangeLocked(*cow_range);
-}
-
-zx_status_t VmObjectPaged::GetPage(uint64_t offset, uint pf_flags, MultiPageRequest* page_request,
-                                   vm_page_t** page, paddr_t* pa) {
-  __UNINITIALIZED VmCowPages::DeferredOps deferred(cow_pages_.get());
-  Guard<CriticalMutex> guard{lock()};
-  const bool write = pf_flags & VMM_PF_FLAG_WRITE;
-  __UNINITIALIZED zx::result<VmCowPages::LookupCursor> cursor =
-      GetLookupCursorLocked(offset, kPageSize);
-  if (cursor.is_error()) {
-    return cursor.error_value();
-  }
-  AssertHeld(cursor->lock_ref());
-  // Hardware faults are considered to update access times separately, all other lookup reasons
-  // should do the default update of access time.
-  if (pf_flags & VMM_PF_FLAG_HW_FAULT) {
-    cursor->DisableMarkAccessed();
-  }
-  if (!(pf_flags & VMM_PF_FLAG_FAULT_MASK)) {
-    vm_page_t* p = cursor->MaybePage(write);
-    if (!p) {
-      return ZX_ERR_NOT_FOUND;
-    }
-    if (page) {
-      *page = p;
-    }
-    if (pa) {
-      *pa = p->paddr();
-    }
-    return ZX_OK;
-  }
-  auto result = cursor->RequirePage(write, /*max_request_pages=*/1, deferred, page_request);
-  if (result.is_error()) {
-    return result.error_value();
-  }
-  if (page) {
-    *page = result->page;
-  }
-  if (pa) {
-    *pa = result->page->paddr();
-  }
-  return ZX_OK;
 }

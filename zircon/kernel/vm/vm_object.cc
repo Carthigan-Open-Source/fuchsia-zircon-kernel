@@ -46,7 +46,6 @@ uint32_t rust_vm_object_debug_lookup_depth(const VmObject* vmo);
 arch_mmu_flags_t rust_vm_object_get_mapping_cache_policy_locked(const VmObject* vmo);
 VmObject::ChildType rust_vm_object_child_type(const VmObject* vmo);
 uint32_t rust_vm_object_num_mappings(const VmObject* vmo);
-uint32_t rust_vm_object_num_mappings_locked(const VmObject* vmo);
 bool rust_vm_object_is_mapped_by_user(const VmObject* vmo);
 uint32_t rust_vm_object_share_count(const VmObject* vmo);
 bool rust_vm_object_add_child_locked(VmObject* vmo, VmObject* child);
@@ -56,9 +55,6 @@ void rust_vm_object_drop_child_locked(VmObject* vmo, VmObject* c);
 uint32_t rust_vm_object_num_children(const VmObject* vmo);
 bool rust_vm_object_get_maximal_mapped_range(const VmObject* vmo, uint64_t* out_min,
                                              uint64_t* out_max);
-void rust_vm_object_range_change_update_mappings_locked(VmObject* vmo, uint64_t offset,
-                                                        uint64_t len, int op);
-void rust_vm_object_cache_op_phys(paddr_t pa, uint64_t length, int op, void* cm);
 }
 
 VmDeferredDeleter::VmDeferredDeleter() { rust_vm_deferred_deleter_init(this); }
@@ -133,8 +129,6 @@ arch_mmu_flags_t VmObject::GetMappingCachePolicyLocked() const {
 
 uint32_t VmObject::num_mappings() const { return rust_vm_object_num_mappings(this); }
 
-uint32_t VmObject::num_mappings_locked() const { return rust_vm_object_num_mappings_locked(this); }
-
 bool VmObject::IsMappedByUser() const { return rust_vm_object_is_mapped_by_user(this); }
 
 uint32_t VmObject::share_count() const { return rust_vm_object_share_count(this); }
@@ -162,12 +156,6 @@ void VmObject::RemoveChild(VmObject* child, Guard<CriticalMutex>::Adoptable adop
 
 uint32_t VmObject::num_children() const { return rust_vm_object_num_children(this); }
 
-// static
-void VmObject::CacheOpPhys(paddr_t pa, uint64_t length, CacheOpType op,
-                           ArchVmICacheConsistencyManager& cm) {
-  rust_vm_object_cache_op_phys(pa, length, static_cast<int>(op), cm.rust_state());
-}
-
 ktl::optional<ktl::pair<uint64_t, uint64_t>> VmObject::GetMaximalMappedRange() const {
   uint64_t min_mapped = 0;
   uint64_t max_mapped = 0;
@@ -175,8 +163,4 @@ ktl::optional<ktl::pair<uint64_t, uint64_t>> VmObject::GetMaximalMappedRange() c
     return ktl::nullopt;
   }
   return ktl::pair(min_mapped, max_mapped);
-}
-
-void VmObject::RangeChangeUpdateMappingsLocked(uint64_t offset, uint64_t len, RangeChangeOp op) {
-  rust_vm_object_range_change_update_mappings_locked(this, offset, len, static_cast<int>(op));
 }

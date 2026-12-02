@@ -2107,30 +2107,6 @@ void VmCowPages::ReleaseAllOwnedPagesRootLocked(ScopedPageFreedList& freed_list)
   page_remover.Flush();
 }
 
-zx::result<VmCowPages::LookupCursor> VmCowPages::GetLookupCursorLocked(VmCowRange range) {
-  AssertCanary();
-  DEBUG_ASSERT(!is_hidden());
-  DEBUG_ASSERT(!range.is_empty());
-  DEBUG_ASSERT(range.is_page_aligned());
-  DEBUG_ASSERT(life_cycle_locked() == LifeCycle::Alive);
-
-  if (unlikely(range.offset >= size_locked() || !range.IsBoundedBy(size_locked()))) {
-    return zx::error{ZX_ERR_OUT_OF_RANGE};
-  }
-
-  if (discardable_tracker_) {
-    // This vmo was discarded and has not been locked yet after the discard. Do not return any
-    // pages.
-    if (discardable_tracker_->WasDiscardedLocked(lock_ref())) {
-      return zx::error{ZX_ERR_NOT_FOUND};
-    }
-  }
-
-  // Be careful to explicitly construct the LookupCursor in place to avoid redundant move
-  // constructor and deconstructors getting stamped out.
-  return zx::result<VmCowPages::LookupCursor>{ktl::in_place, zx::success{}, this, range};
-}
-
 // Construct a priority changer for target. When delta is positive, we go towards high priority.
 // When it's negative, we move towards default priority.
 PriorityChanger::PriorityChanger(int64_t delta, VmCowPages* target)

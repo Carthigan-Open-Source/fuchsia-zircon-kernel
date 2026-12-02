@@ -682,7 +682,7 @@ mod tests {
         expect_eq!(1u32, parent_cow.debug_get_populated_slots_count());
     }
 
-    /// Test that DecommitRange decrements the populated slots count for the pages it removes.
+    /// Test that decommit_range decrements the populated slots count for the pages it removes.
     #[test]
     fn decommit_range() {
         if should_skip_no_feature!() {

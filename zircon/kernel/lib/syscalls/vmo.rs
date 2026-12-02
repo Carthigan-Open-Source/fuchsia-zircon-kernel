@@ -82,7 +82,9 @@ pub fn sys_vmo_read(
         )
     })?;
 
-    vmo.read(data, offset, len)?;
+    // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
+    // permitted, and no locks held.
+    unsafe { vmo.read(data, offset, len)? };
     Ok(())
 }
 
@@ -110,7 +112,9 @@ pub fn sys_vmo_write(
         )
     })?;
 
-    vmo.write(data, offset, len)?;
+    // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
+    // permitted, and no locks held.
+    unsafe { vmo.write(data, offset, len)? };
     Ok(())
 }
 
@@ -268,7 +272,13 @@ pub fn sys_vmo_op_range(
         up.handle_table().get_dispatcher_and_rights::<VmObjectDispatcher>(up, handle)
     })?;
 
-    vmo.range_op(op, offset, size, buffer, buffer_size, rights)?;
+    // SAFETY: `rights` comes from the calling user process's handle table. The only operation with
+    // additional `# Safety` preconditions is `ZX_VMO_OP_CACHE_INVALIDATE`, which is gated on
+    // `ZX_RIGHT_WRITE` and `kernel.enable-debugging-syscalls` (enabling that debugging boot option
+    // trusts callers with write access to a VMO not to invalidate cache lines backing pages with
+    // live kernel Rust references or uncleaned kernel writes), and `cache_op` holds the VMO and
+    // page-owner locks, excluding kernel accesses made under them.
+    unsafe { vmo.range_op(op, offset, size, buffer, buffer_size, rights)? };
     Ok(())
 }
 

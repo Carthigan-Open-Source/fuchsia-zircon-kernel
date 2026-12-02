@@ -15,8 +15,9 @@ use crate::user_copy::{UserInOutPtr, UserInPtr, UserOutPtr};
 use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::stream_size_manager::{Operation as StreamSizeManagerOperation, StreamSizeManager};
 use crate::vm::vm_object::{
-    CacheOpType, ChildType, EvictionHint, Resizability, SnapshotType, VmObject, VmObjectInterface,
-    VmObjectInterfaceExt, VmObjectReadWriteOptions, VmObjectRef, zx_vmo_lock_state_t,
+    CacheOpType, ChildType, EvictionHint, RangeChangeOp, Resizability, SnapshotType, VmObject,
+    VmObjectInterface, VmObjectInterfaceExt, VmObjectReadWriteOptions, VmObjectRef,
+    zx_vmo_lock_state_t,
 };
 use crate::vm::vm_object_paged::VmObjectPaged;
 use boot_options::BootOptions;
@@ -375,7 +376,11 @@ impl VmObjectDispatcher {
     }
 
     /// Reads data from this VMO into a user buffer.
-    pub fn read(
+    ///
+    /// # Safety
+    ///
+    /// Caller must uphold [`VmObjectInterface::read_user_bytes`]'s `# Safety` contract.
+    pub unsafe fn read(
         &self,
         user_data: UserOutPtr<u8>,
         offset: u64,
@@ -383,11 +388,16 @@ impl VmObjectDispatcher {
     ) -> Result<(), Status> {
         self.state().canary.assert();
 
-        self.vmo().read_user(user_data, offset, length, VmObjectReadWriteOptions::NONE).0
+        // SAFETY: Forwarded from `# Safety`.
+        unsafe { self.vmo().read_user(user_data, offset, length, VmObjectReadWriteOptions::NONE).0 }
     }
 
     /// Writes data from a user buffer into this VMO.
-    pub fn write(
+    ///
+    /// # Safety
+    ///
+    /// Caller must uphold [`VmObjectInterface::write_user_bytes`]'s `# Safety` contract.
+    pub unsafe fn write(
         &self,
         user_data: UserInPtr<u8>,
         offset: u64,
@@ -395,7 +405,10 @@ impl VmObjectDispatcher {
     ) -> Result<(), Status> {
         self.state().canary.assert();
 
-        self.vmo().write_user(user_data, offset, length, VmObjectReadWriteOptions::NONE).0
+        // SAFETY: Forwarded from `# Safety`.
+        unsafe {
+            self.vmo().write_user(user_data, offset, length, VmObjectReadWriteOptions::NONE).0
+        }
     }
 
     /// Returns the size of the underlying VMO in bytes.
@@ -463,7 +476,14 @@ impl VmObjectDispatcher {
     }
 
     /// Performs an operation on a range of the VMO.
-    pub fn range_op(
+    ///
+    /// # Safety
+    ///
+    /// When `op == ZX_VMO_OP_CACHE_INVALIDATE`, `(rights & ZX_RIGHT_WRITE) != 0`, and the
+    /// `kernel.enable-debugging-syscalls` boot option is set, the caller must uphold
+    /// [`VmObjectInterface::cache_op`]'s `# Safety` contract for [`CacheOpType::Invalidate`] over
+    /// `[offset, offset + size)`.
+    pub unsafe fn range_op(
         &self,
         op: u32,
         offset: u64,
@@ -541,7 +561,8 @@ impl VmObjectDispatcher {
                 if (rights & ZX_RIGHT_READ) == 0 {
                     return Err(Status::ACCESS_DENIED);
                 }
-                vmo.cache_op(offset, size, CacheOpType::Sync)
+                // SAFETY: `CacheOpType::Sync` imposes no additional preconditions on `cache_op`.
+                unsafe { vmo.cache_op(offset, size, CacheOpType::Sync) }
             }
             ZX_VMO_OP_CACHE_INVALIDATE => {
                 if !BootOptions::get().enable_debugging_syscalls {
@@ -553,19 +574,24 @@ impl VmObjectDispatcher {
                 if (rights & ZX_RIGHT_WRITE) == 0 {
                     return Err(Status::ACCESS_DENIED);
                 }
-                vmo.cache_op(offset, size, CacheOpType::Invalidate)
+                // SAFETY: Forwarded from `# Safety` (`op == ZX_VMO_OP_CACHE_INVALIDATE`,
+                // `(rights & ZX_RIGHT_WRITE) != 0`, and `enable_debugging_syscalls` is set).
+                unsafe { vmo.cache_op(offset, size, CacheOpType::Invalidate) }
             }
             ZX_VMO_OP_CACHE_CLEAN => {
                 if (rights & ZX_RIGHT_READ) == 0 {
                     return Err(Status::ACCESS_DENIED);
                 }
-                vmo.cache_op(offset, size, CacheOpType::Clean)
+                // SAFETY: `CacheOpType::Clean` imposes no additional preconditions on `cache_op`.
+                unsafe { vmo.cache_op(offset, size, CacheOpType::Clean) }
             }
             ZX_VMO_OP_CACHE_CLEAN_INVALIDATE => {
                 if (rights & ZX_RIGHT_READ) == 0 {
                     return Err(Status::ACCESS_DENIED);
                 }
-                vmo.cache_op(offset, size, CacheOpType::CleanInvalidate)
+                // SAFETY: `CacheOpType::CleanInvalidate` imposes no additional preconditions on
+                // `cache_op`.
+                unsafe { vmo.cache_op(offset, size, CacheOpType::CleanInvalidate) }
             }
             ZX_VMO_OP_ZERO => {
                 if (rights & ZX_RIGHT_WRITE) == 0 {
@@ -797,9 +823,22 @@ impl VmObjectDispatcher {
         // unmapped before committing new stream size.
         let aligned_zero_start = round_down_page_size(zero_start);
         let op_token = guard.as_mut().token_mut();
-        paged.unmap_pages_and_call(aligned_zero_start, vmo_size - aligned_zero_start, || {
-            op.commit_locked(op_token);
-        });
+        ksync::lock!(let vmo_guard = paged.lock());
+        // SAFETY: `vmo_guard` holds `paged`'s own VMO lock, and `aligned_zero_start` and
+        // `vmo_size` are page-aligned. `RangeChangeOp::Unmap` skips all pinned pages (per
+        // `VmCowPages::range_change_update_mappings_locked`'s `# Safety-usable invariant`), and
+        // kernel mappings of, or Rust references into, VMO pages require those pages to be pinned,
+        // which is the same invariant that `zero_range` and `resize` rely on when unmapping
+        // unpinned pages.
+        unsafe {
+            paged.forward_range_change_update_locked(
+                vmo_guard.token(),
+                aligned_zero_start,
+                vmo_size - aligned_zero_start,
+                RangeChangeOp::Unmap,
+            );
+        }
+        op.commit_locked(op_token);
 
         Ok(())
     }
@@ -1069,33 +1108,24 @@ mod tests {
 
         // Commit, zero, and decommit via range_op.
         let null_buf = UserInOutPtr::new(core::ptr::null_mut());
-        unittest::assert_ok!(disp.range_op(
-            ZX_VMO_OP_COMMIT,
-            0,
-            page::SIZE as u64,
-            null_buf,
-            0,
-            ZX_RIGHT_WRITE,
-        ));
-        unittest::assert_ok!(disp.range_op(
-            ZX_VMO_OP_ZERO,
-            0,
-            page::SIZE as u64,
-            null_buf,
-            0,
-            ZX_RIGHT_WRITE,
-        ));
-        unittest::assert_ok!(disp.range_op(
-            ZX_VMO_OP_DECOMMIT,
-            0,
-            page::SIZE as u64,
-            null_buf,
-            0,
-            ZX_RIGHT_WRITE,
-        ));
+        // SAFETY: `ZX_VMO_OP_COMMIT` is not `ZX_VMO_OP_CACHE_INVALIDATE`.
+        unittest::assert_ok!(unsafe {
+            disp.range_op(ZX_VMO_OP_COMMIT, 0, page::SIZE as u64, null_buf, 0, ZX_RIGHT_WRITE)
+        });
+        // SAFETY: `ZX_VMO_OP_ZERO` is not `ZX_VMO_OP_CACHE_INVALIDATE`.
+        unittest::assert_ok!(unsafe {
+            disp.range_op(ZX_VMO_OP_ZERO, 0, page::SIZE as u64, null_buf, 0, ZX_RIGHT_WRITE)
+        });
+        // SAFETY: `ZX_VMO_OP_DECOMMIT` is not `ZX_VMO_OP_CACHE_INVALIDATE`.
+        unittest::assert_ok!(unsafe {
+            disp.range_op(ZX_VMO_OP_DECOMMIT, 0, page::SIZE as u64, null_buf, 0, ZX_RIGHT_WRITE)
+        });
 
         // Verify missing write right fails with ACCESS_DENIED.
-        let res = disp.range_op(ZX_VMO_OP_COMMIT, 0, page::SIZE as u64, null_buf, 0, ZX_RIGHT_READ);
+        // SAFETY: `ZX_VMO_OP_COMMIT` is not `ZX_VMO_OP_CACHE_INVALIDATE`.
+        let res = unsafe {
+            disp.range_op(ZX_VMO_OP_COMMIT, 0, page::SIZE as u64, null_buf, 0, ZX_RIGHT_READ)
+        };
         unittest::expect_eq!(Status::result_into_raw(res), Status::ACCESS_DENIED.into_raw());
     }
 }

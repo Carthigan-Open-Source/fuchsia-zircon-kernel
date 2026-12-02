@@ -7,7 +7,6 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_VM_OBJECT_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_VM_OBJECT_H_
 
-#include <lib/fit/function.h>
 #include <lib/page/size.h>
 #include <lib/zircon-internal/thread_annotations.h>
 #include <stdint.h>
@@ -16,7 +15,6 @@
 #include <arch/aspace.h>
 #include <fbl/array.h>
 #include <fbl/canary.h>
-#include <fbl/enum_bits.h>
 #include <fbl/intrusive_double_list.h>
 #include <fbl/macros.h>
 #include <fbl/recycler.h>
@@ -98,15 +96,6 @@ class VmDeferredDeleter {
 };
 // LINT.ThenChange(//zircon/kernel/vm/vm_object.rs:VmDeferredDeleterLayout)
 
-enum class VmObjectReadWriteOptions : uint8_t {
-  None = 0,
-
-  // If set, attempts to read past the end of a VMO will not cause a failure and only copy the
-  // existing bytes instead (i.e. the requested length will be trimmed to the actual VMO size).
-  TrimLength = (1u << 0u),
-};
-FBL_ENABLE_ENUM_BITS(VmObjectReadWriteOptions)
-
 extern "C" void* cpp_vm_object_child_list_lock();
 extern "C" void rust_vm_object_expose_provenance(void* vmo);
 extern "C" {
@@ -155,17 +144,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   zx_status_t Read(void* ptr, uint64_t offset, size_t len);
   zx_status_t Write(const void* ptr, uint64_t offset, size_t len);
 
-  // Callback type for VmObjectPaged::Lookup().
-  using LookupFunction =
-      fit::inline_function<zx_status_t(uint64_t offset, paddr_t pa), 4 * sizeof(void*)>;
-
-  // Callback type for VmObjectPaged::WriteUser().
-  using OnWriteBytesTransferredCallback = fit::inline_function<void(uint64_t offset, size_t len)>;
-
-  // Callback type for VmObjectPaged::EnumerateDirtyRanges().
-  using DirtyRangeEnumerateFunction = fit::inline_function<zx_status_t(
-      uint64_t range_offset, uint64_t range_len, bool range_is_zero)>;
-
   // Hint type for VmObjectPaged::HintRange().
   enum EvictionHint : uint8_t {
     DontNeed,
@@ -197,9 +175,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   // only.
   uint32_t DebugLookupDepth() const;
 
-  // Cache maintenance operation type for VmObjectPaged::CacheOp().
-  enum class CacheOpType : uint8_t { Invalidate, Clean, CleanInvalidate, Sync };
-
   arch_mmu_flags_t GetMappingCachePolicyLocked() const TA_REQ(lock());
 
   // Extend this enum when new child types are supported with zx_vmo_create_child().
@@ -209,7 +184,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   ChildType child_type() const;
 
   uint32_t num_mappings() const;
-  uint32_t num_mappings_locked() const TA_REQ(lock());
 
   // Returns true if this VMO is mapped into any VmAspace whose is_user()
   // returns true.
@@ -278,10 +252,6 @@ class VmObject : public fbl::ContainableBaseClasses<
     // still referencing an unpinned page.
     DebugUnpin,
   };
-  // Apply the specified operation to all mappings in the given range. The provided offset and len
-  // must both be page aligned.
-  void RangeChangeUpdateMappingsLocked(uint64_t offset, uint64_t len, RangeChangeOp op)
-      TA_REQ(lock());
 
   // Mappings are keyed in the btree primarily by their offset, however as there can be
   // multiple mappings starting at the same base offset the address of the mapping object is used
@@ -334,11 +304,6 @@ class VmObject : public fbl::ContainableBaseClasses<
 
   // Copies `src`'s name into this VMO while both object locks are held.
   void CopyNameLocked(const VmObject* src) TA_REQ(lock()) TA_REQ(src->lock());
-
-  // Performs the requested cache op against a physical address range. The requested physical range
-  // must be accessible via the physmap.
-  static void CacheOpPhys(paddr_t pa, uint64_t length, CacheOpType op,
-                          ArchVmICacheConsistencyManager& cm);
 
   // magic value
   // LINT.IfChange(VmObjectLayout)

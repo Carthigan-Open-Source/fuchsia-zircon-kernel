@@ -4,10 +4,13 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::arch_vm_aspace::ArchMmuFlags;
+use super::arch_vm_aspace::{ARCH_MMU_FLAG_CACHED, ArchMmuFlags, ArchVmICacheConsistencyManager};
 use super::attribution::AttributionCounts;
+use super::fault;
 use super::page::VmPagePtr;
 use super::page_source::{MultiPageRequest, PageSource};
+use super::physical_page_borrowing_config::PhysicalPageBorrowingConfig;
+use super::physmap::paddr_to_physmap_mut;
 use super::stream_size_manager::StreamSizeManager;
 use super::vm_cow_pages::{
     DeferredOps, LookupCursor, PriorityChanger, VmCowPages, VmCowPagesLockClass, VmCowRange,
@@ -18,24 +21,287 @@ use super::vm_object::{
     VmObjectLockClass, VmObjectMutex, VmObjectReadWriteOptions, field_align, field_size, sealed,
     zx_pager_vmo_stats_t, zx_vmo_lock_state_t,
 };
-use super::vm_page_list::VmPageSpliceList;
+use super::vm_page_list::{VmPageList, VmPageSpliceList};
+use crate::arch_rs::vm::is_kernel_address;
+use crate::arch_rs::{
+    CopyContext, UserCopyCaptureFaultsError, arch_copy_from_user_capture_faults,
+    arch_copy_to_user_capture_faults,
+};
+use crate::counters::define_kcounter;
+use crate::kernel::thread;
 use crate::kernel::types::PAddr;
-use crate::ksync_kernel::CriticalMutexOrderedPolicy;
+use crate::ksync_kernel::{CriticalMutexOrderedPolicy, TrackedCriticalMutex};
 use crate::user_copy::{UserInIovec, UserInPtr, UserOutIovec, UserOutPtr};
-use core::ffi::c_void;
+use core::convert::Infallible;
 use core::mem::{MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use debug::ltracef;
 use fbl::{
     DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount, Recyclable,
     RefPtr,
 };
 use kalloc::AllocError;
-use ksync::{KCell, LockToken};
-use pin_init::{PinInit, pin_init_from_closure};
+use ksync::{KCell, KMutexGuard, LockToken};
+use pin_init::{PinInit, pin_init_from_closure, stack_pin_init, stack_try_pin_init};
 use vm_object_paged_bindings as bindings;
 use zx_status::Status;
-use zx_types::{zx_koid_t, zx_status_t};
+use zx_types::{ZX_CACHE_POLICY_MASK, zx_koid_t};
+
+const LOCAL_TRACE: u32 = 0;
+
+define_kcounter!(VMO_ATTRIBUTION_QUERIES, "vm.attributed_memory.object.queries", Sum);
+
+zr::static_assert!(size_of::<AtomicU8>() == size_of::<u8>());
+zr::static_assert!(align_of::<AtomicU8>() == 1);
+zr::static_assert!(size_of::<AtomicU64>() == size_of::<u64>());
+zr::static_assert!(align_of::<AtomicU64>() == size_of::<u64>());
+
+/// Copies `len` bytes from a VMO physmap page at `page_src` into a disjoint kernel buffer at
+/// `dst`, using relaxed atomic loads on the physmap page side and plain stores on `dst`.
+///
+/// VMO pages may be concurrently read and written through user, kernel, or device mappings (and
+/// by out-of-line user-copy assembly), so loads through the physmap use relaxed atomics to avoid
+/// formal data races with those accesses, while `dst` is accessed through a mutable slice without
+/// forming atomic references over uninitialized kernel memory.
+///
+/// # Safety
+///
+/// - `len <= isize::MAX as usize`.
+/// - If `len > 0`:
+///   - `page_src` must be non-null and carry read-write provenance valid for `len` initialized
+///     bytes within a single allocation for the duration of the call, with no concurrent
+///     non-atomic or mixed-size Rust accesses (or live non-atomic Rust references) covering
+///     `[page_src, page_src + len)`.
+///   - `dst` must be non-null and valid for writes of `len` bytes within a single allocation for
+///     the duration of the call, disjoint from `[page_src, page_src + len)`, with no concurrent
+///     accesses to `[dst, dst + len)`.
+///
+/// # Safety-usable invariant
+///
+/// On return, all `len` bytes starting at `dst` are initialized.
+#[inline]
+unsafe fn racy_copy_from_page(dst: *mut MaybeUninit<u8>, page_src: *mut u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    const WORD: usize = size_of::<AtomicU64>();
+    let prefix_len = (page_src.addr().wrapping_neg() & (WORD - 1)).min(len);
+    let remaining = len - prefix_len;
+    let word_count = remaining / WORD;
+    let body_len = word_count * WORD;
+    let suffix_len = remaining - body_len;
+
+    // Form slices once per phase so pointer validity checks are hoisted out of the inner loops
+    // (avoiding per-iteration `ub_checks` branches in debug-assertion builds).
+    // SAFETY: Per `# Safety`, `len > 0`, `len <= isize::MAX`, and `dst` is non-null and
+    // exclusively valid for writes of `len` bytes within a single allocation.
+    let dst_slice = unsafe { core::slice::from_raw_parts_mut(dst, len) };
+    let (dst_prefix, dst_rest) = dst_slice.split_at_mut(prefix_len);
+    let (dst_body, dst_suffix) = dst_rest.split_at_mut(body_len);
+
+    if prefix_len > 0 {
+        // SAFETY: Per `# Safety`, `page_src` is non-null with read-write provenance valid for
+        // `len >= prefix_len` initialized bytes within a single allocation and no conflicting
+        // non-atomic Rust accesses. `AtomicU8` has size and alignment 1.
+        let src_prefix =
+            unsafe { core::slice::from_raw_parts(page_src.cast::<AtomicU8>(), prefix_len) };
+        let dst_prefix = &mut dst_prefix[..prefix_len];
+        for i in 0..prefix_len {
+            dst_prefix[i].write(src_prefix[i].load(Ordering::Relaxed));
+        }
+    }
+
+    if word_count > 0 {
+        // Because `word_count > 0`, `prefix_len < len`, so `prefix_len` was not clamped by `len`
+        // and `page_src.add(prefix_len)` is `WORD`-aligned.
+        // SAFETY: `prefix_len + body_len <= len <= isize::MAX` stays within `page_src`'s single
+        // allocation; `page_src.add(prefix_len)` is non-null, `WORD`-aligned
+        // (`align_of::<AtomicU64>()`), and carries read-write provenance valid for `body_len`
+        // initialized bytes with no conflicting non-atomic Rust accesses per `# Safety`.
+        let src_body = unsafe {
+            core::slice::from_raw_parts(page_src.add(prefix_len).cast::<AtomicU64>(), word_count)
+        };
+        let (dst_chunks, dst_rem) = dst_body.as_chunks_mut::<WORD>();
+        debug_assert!(dst_rem.is_empty());
+        let dst_chunks = &mut dst_chunks[..word_count];
+        for i in 0..word_count {
+            dst_chunks[i] = src_body[i].load(Ordering::Relaxed).to_ne_bytes().map(MaybeUninit::new);
+        }
+    }
+
+    if suffix_len > 0 {
+        // SAFETY: `prefix_len + body_len + suffix_len == len <= isize::MAX`, so
+        // `page_src.add(prefix_len + body_len)` is non-null with read-write provenance valid for
+        // `suffix_len` initialized bytes within `page_src`'s single allocation and no conflicting
+        // non-atomic Rust accesses per `# Safety`.
+        let src_suffix = unsafe {
+            core::slice::from_raw_parts(
+                page_src.add(prefix_len + body_len).cast::<AtomicU8>(),
+                suffix_len,
+            )
+        };
+        let dst_suffix = &mut dst_suffix[..suffix_len];
+        for i in 0..suffix_len {
+            dst_suffix[i].write(src_suffix[i].load(Ordering::Relaxed));
+        }
+    }
+}
+
+/// Copies `len` bytes from a kernel buffer at `src` into a disjoint VMO physmap page at
+/// `page_dst`, using plain loads on `src` and relaxed atomic stores on the physmap page side.
+///
+/// See [`racy_copy_from_page`] for why the physmap page side uses relaxed atomics. Reading `src`
+/// through a shared byte slice avoids forming `&Atomic*` (`&UnsafeCell`) over read-only kernel
+/// buffers (such as `&[u8]` in `.rodata`).
+///
+/// # Safety
+///
+/// - `len <= isize::MAX as usize`.
+/// - If `len > 0`:
+///   - `page_dst` must be non-null and carry read-write provenance valid for `len` initialized
+///     bytes within a single allocation for the duration of the call, with no concurrent
+///     non-atomic or mixed-size Rust accesses (or live non-atomic Rust references) covering
+///     `[page_dst, page_dst + len)`.
+///   - `src` must be non-null and valid for reads of `len` initialized bytes within a single
+///     allocation for the duration of the call, disjoint from `[page_dst, page_dst + len)`, with
+///     no concurrent writes to `[src, src + len)`.
+#[inline]
+unsafe fn racy_copy_to_page(page_dst: *mut u8, src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    const WORD: usize = size_of::<AtomicU64>();
+    let prefix_len = (page_dst.addr().wrapping_neg() & (WORD - 1)).min(len);
+    let remaining = len - prefix_len;
+    let word_count = remaining / WORD;
+    let body_len = word_count * WORD;
+    let suffix_len = remaining - body_len;
+
+    // Form slices once per phase so pointer validity checks are hoisted out of the inner loops
+    // (avoiding per-iteration `ub_checks` branches in debug-assertion builds).
+    // SAFETY: Per `# Safety`, `len > 0`, `len <= isize::MAX`, and `src` is non-null and valid for
+    // reads of `len` initialized bytes within a single allocation with no concurrent writes.
+    let src_slice = unsafe { core::slice::from_raw_parts(src, len) };
+    let (src_prefix, src_rest) = src_slice.split_at(prefix_len);
+    let (src_body, src_suffix) = src_rest.split_at(body_len);
+
+    if prefix_len > 0 {
+        // SAFETY: Per `# Safety`, `page_dst` is non-null with read-write provenance valid for
+        // `len >= prefix_len` initialized bytes within a single allocation and no conflicting
+        // non-atomic Rust accesses. `AtomicU8` has size and alignment 1.
+        let dst_prefix =
+            unsafe { core::slice::from_raw_parts(page_dst.cast::<AtomicU8>(), prefix_len) };
+        let src_prefix = &src_prefix[..prefix_len];
+        for i in 0..prefix_len {
+            dst_prefix[i].store(src_prefix[i], Ordering::Relaxed);
+        }
+    }
+
+    if word_count > 0 {
+        // Because `word_count > 0`, `prefix_len < len`, so `prefix_len` was not clamped by `len`
+        // and `page_dst.add(prefix_len)` is `WORD`-aligned.
+        // SAFETY: `prefix_len + body_len <= len <= isize::MAX` stays within `page_dst`'s single
+        // allocation; `page_dst.add(prefix_len)` is non-null, `WORD`-aligned
+        // (`align_of::<AtomicU64>()`), and carries read-write provenance valid for `body_len`
+        // initialized bytes with no conflicting non-atomic Rust accesses per `# Safety`.
+        let dst_body = unsafe {
+            core::slice::from_raw_parts(page_dst.add(prefix_len).cast::<AtomicU64>(), word_count)
+        };
+        let (src_chunks, src_rem) = src_body.as_chunks::<WORD>();
+        debug_assert!(src_rem.is_empty());
+        let src_chunks = &src_chunks[..word_count];
+        for i in 0..word_count {
+            dst_body[i].store(u64::from_ne_bytes(src_chunks[i]), Ordering::Relaxed);
+        }
+    }
+
+    if suffix_len > 0 {
+        // SAFETY: `prefix_len + body_len + suffix_len == len <= isize::MAX`, so
+        // `page_dst.add(prefix_len + body_len)` is non-null with read-write provenance valid for
+        // `suffix_len` initialized bytes within `page_dst`'s single allocation and no conflicting
+        // non-atomic Rust accesses per `# Safety`.
+        let dst_suffix = unsafe {
+            core::slice::from_raw_parts(
+                page_dst.add(prefix_len + body_len).cast::<AtomicU8>(),
+                suffix_len,
+            )
+        };
+        let src_suffix = &src_suffix[..suffix_len];
+        for i in 0..suffix_len {
+            dst_suffix[i].store(src_suffix[i], Ordering::Relaxed);
+        }
+    }
+}
+
+/// Zeroes `len` bytes at `page_dst` using only relaxed atomic stores (see [`racy_copy_to_page`]).
+///
+/// # Safety
+///
+/// - `len <= isize::MAX as usize`.
+/// - If `len > 0`, `page_dst` must be non-null and carry read-write provenance valid for `len`
+///   initialized bytes within a single allocation for the duration of the call, with no concurrent
+///   non-atomic or mixed-size Rust accesses (or live non-atomic Rust references) covering
+///   `[page_dst, page_dst + len)`.
+#[inline]
+#[expect(
+    clippy::needless_range_loop,
+    reason = "indexed slice loops avoid slice::Iter::next per-iteration ub_checks in debug builds"
+)]
+unsafe fn racy_zero(page_dst: *mut u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    const WORD: usize = size_of::<AtomicU64>();
+    let prefix_len = (page_dst.addr().wrapping_neg() & (WORD - 1)).min(len);
+    let remaining = len - prefix_len;
+    let word_count = remaining / WORD;
+    let body_len = word_count * WORD;
+    let suffix_len = remaining - body_len;
+
+    if prefix_len > 0 {
+        // SAFETY: Per `# Safety`, `page_dst` is non-null with read-write provenance valid for
+        // `len >= prefix_len` initialized bytes within a single allocation and no conflicting
+        // non-atomic Rust accesses. `AtomicU8` has size and alignment 1.
+        let dst_prefix =
+            unsafe { core::slice::from_raw_parts(page_dst.cast::<AtomicU8>(), prefix_len) };
+        for i in 0..prefix_len {
+            dst_prefix[i].store(0, Ordering::Relaxed);
+        }
+    }
+
+    if word_count > 0 {
+        // Because `word_count > 0`, `prefix_len < len`, so `prefix_len` was not clamped by `len`
+        // and `page_dst.add(prefix_len)` is `WORD`-aligned.
+        // SAFETY: `prefix_len + body_len <= len <= isize::MAX` stays within `page_dst`'s single
+        // allocation; `page_dst.add(prefix_len)` is non-null, `WORD`-aligned
+        // (`align_of::<AtomicU64>()`), and carries read-write provenance valid for `body_len`
+        // initialized bytes with no conflicting non-atomic Rust accesses per `# Safety`.
+        let dst_body = unsafe {
+            core::slice::from_raw_parts(page_dst.add(prefix_len).cast::<AtomicU64>(), word_count)
+        };
+        for i in 0..word_count {
+            dst_body[i].store(0, Ordering::Relaxed);
+        }
+    }
+
+    if suffix_len > 0 {
+        // SAFETY: `prefix_len + body_len + suffix_len == len <= isize::MAX`, so
+        // `page_dst.add(prefix_len + body_len)` is non-null with read-write provenance valid for
+        // `suffix_len` initialized bytes within `page_dst`'s single allocation and no conflicting
+        // non-atomic Rust accesses per `# Safety`.
+        let dst_suffix = unsafe {
+            core::slice::from_raw_parts(
+                page_dst.add(prefix_len + body_len).cast::<AtomicU8>(),
+                suffix_len,
+            )
+        };
+        for i in 0..suffix_len {
+            dst_suffix[i].store(0, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Tag for a paged VMO's intrusive reference list (`VmObjectPaged::reference_list`),
 /// binary-compatible with C++ `VmObjectPaged::ReferenceList`
@@ -98,11 +364,20 @@ pub struct VmObjectPaged {
     // so callers must not call `AddRef` on `p` (use `MakeRefPtrUpgradeFromRaw` if upgrading).
     parent: KCell<Option<NonNull<VmObjectPaged>>, VmObjectChildListLockClass>,
     /// Backing copy-on-write page hierarchy. Immutable after construction (always non-null).
+    // Safety invariant: Immutable after construction; for every `&VmObjectPaged` (including
+    // zero-refcount references formed via `from_raw_ref`) prior to `DestructorHelper()` calling
+    // `cow_pages_->MaybeDeadTransition()`, `cow_pages` is a non-hidden `VmCowPages` in
+    // `LifeCycle::Alive`.
     cow_pages: RefPtr<VmCowPages>,
     /// The range in `cow_pages` that this `VmObject` references.
     ///
     /// This range can be less than the whole `VmCowPages` for a slice reference. Immutable after
     /// construction.
+    // Safety invariant: Immutable after construction; either `VmCowRange::new(0, u64::MAX)` (for
+    // non-slice VMOs) or a page-aligned range (`is_page_rounded(offset)` and
+    // `is_page_rounded(len)`) that does not overflow (`offset.checked_add(len).is_some()`), so
+    // `cow_range.offset` is always page-aligned and any non-empty intersection of `cow_range` with
+    // a page-aligned range is page-aligned without overflow.
     cow_range: VmCowRange,
     /// A user supplied stream size that can be queried. By itself this has no semantic meaning and
     /// is only read and used specifically when requested by the user. See `set_user_stream_size`.
@@ -115,6 +390,7 @@ pub struct VmObjectPaged {
 
 // Compile-time layout assertions against the C++ `VmObjectPaged` type via bindgen of
 // `<vm/vm_object_paged_layout.h>`.
+zr::static_assert!(VmObject::MAX_SIZE <= VmPageList::MAX_SIZE);
 zr::static_assert!(size_of::<VmObjectPaged>() == size_of::<bindings::VmObjectPaged>());
 zr::static_assert!(align_of::<VmObjectPaged>() == align_of::<bindings::VmObjectPaged>());
 zr::static_assert!(size_of::<VmObjectPaged>() == bindings::VmObjectPagedLayout_kSize);
@@ -353,7 +629,9 @@ impl VmObjectPaged {
     /// immutable fields (`vmo.canary`, `vmo.options`, `cow_pages`, `cow_range`, and struct
     /// padding). Either the pointee must have a non-zero reference count for `'a`, or the caller
     /// must ensure nothing calls `RefPtr::from_ref` or `RefPtr::add_ref` on the returned
-    /// `&VmObjectPaged`.
+    /// `&VmObjectPaged` and that, for `'a`, its `cow_pages` remains in `LifeCycle::Alive` (i.e.
+    /// `'a` ends before `DestructorHelper()` calls `cow_pages_->MaybeDeadTransition()`, as holding
+    /// the `cow_pages` lock before the paged backlink is cleared guarantees).
     #[inline]
     pub(super) unsafe fn from_raw_ref<'a>(ptr: *const bindings::VmObjectPaged) -> &'a Self {
         // Recover full allocation provenance exposed at `VmObjectPaged` construction.
@@ -379,50 +657,128 @@ impl VmObjectPaged {
         self.cow_pages().lock_raw()
     }
 
-    /// Forwards a raw C++ `VmObject::Read` call directly to `VmObjectPaged::Read` without forming
-    /// an intermediate Rust slice before C++ range and cache-policy validation runs.
+    /// Reads `len` bytes from this VMO at `offset` into kernel pointer `ptr` without forming an
+    /// intermediate Rust slice before range and cache-policy validation runs.
     ///
     /// # Safety
     ///
-    /// If `is_kernel_address(ptr.addr())` and `[offset, offset + len)` passes `VmObjectPaged::Read`
-    /// range and cache-policy validation with `len > 0`, then `ptr` must be valid for writing `len`
-    /// bytes in kernel memory without aliasing `self`'s backing memory or concurrent conflicting
-    /// accesses for the duration of the call.
-    #[inline]
+    /// If `is_kernel_address(ptr.addr())` and `[offset, offset + len)` passes `read_raw` range and
+    /// cache-policy validation with `len > 0`, then `len <= isize::MAX as usize` and `ptr` must be
+    /// non-null and valid for writing `len` bytes in kernel memory within a single allocation for
+    /// the duration of the call, disjoint from `self`'s backing pages, with no concurrent accesses
+    /// to `[ptr, ptr + len)`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When this returns `Ok(())`, all `len` bytes starting at `ptr` have been initialized
+    /// (relying on [`Self::read_write_internal`]'s `# Safety-usable invariant` with
+    /// `VmObjectReadWriteOptions::NONE`).
     pub(super) unsafe fn read_raw(
         &self,
         ptr: *mut MaybeUninit<u8>,
         offset: u64,
         len: usize,
     ) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and `ptr`/`len` validity on
-        // the validated copy path is forwarded from `# Safety`.
-        Status::ok(unsafe {
-            bindings::cpp_vm_object_paged_read(self.as_raw(), ptr.cast(), offset, len)
-        })
+        self.vmo.assert_canary();
+        // test to make sure this is a kernel pointer
+        if !is_kernel_address(ptr.addr()) {
+            core::hint::cold_path();
+            debug_assert!(false, "non kernel pointer passed");
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // read routine that loads from the physmap page with relaxed atomics
+        let read_routine = |src: *mut u8,
+                            dest_offset: usize,
+                            copy_len: usize|
+         -> Result<(), UserCopyCaptureFaultsError> {
+            // SAFETY: By `read_write_internal`'s `# Safety-usable invariant`, `0 < copy_len <=
+            // page::SIZE <= isize::MAX`, `src` is non-null with read-write physmap provenance
+            // pointing to `copy_len` initialized bytes within a single VMO page's physmap mapping
+            // accessed concurrently only atomically or from outside Rust, and `dest_offset +
+            // copy_len <= len`. So `ptr.add(dest_offset)` stays within the `len`-byte kernel
+            // allocation that, per `# Safety`, is disjoint from `self`'s backing pages and
+            // exclusively valid for writes with no concurrent accesses, discharging all
+            // preconditions of `racy_copy_from_page`.
+            unsafe { racy_copy_from_page(ptr.add(dest_offset), src, copy_len) };
+            Ok(())
+        };
+
+        if self.can_block_on_page_requests() {
+            lockdep::assert_no_locks_held();
+        }
+
+        // SAFETY: `read_routine` never returns `fault_info: Some(_)` and only reads `[src, src +
+        // copy_len)`.
+        unsafe {
+            self.read_write_internal(
+                offset,
+                len,
+                false,
+                VmObjectReadWriteOptions::NONE,
+                read_routine,
+            )
+        }
+        .0
     }
 
-    /// Forwards a raw C++ `VmObject::Write` call directly to `VmObjectPaged::Write` without forming
-    /// an intermediate Rust slice before C++ range and cache-policy validation runs.
+    /// Writes `len` bytes from kernel pointer `ptr` into this VMO at `offset` without forming an
+    /// intermediate Rust slice before range and cache-policy validation runs.
     ///
     /// # Safety
     ///
-    /// If `is_kernel_address(ptr.addr())` and `[offset, offset + len)` passes
-    /// `VmObjectPaged::Write` range and cache-policy validation with `len > 0`, then `ptr` must be
-    /// valid for reading `len` initialized bytes in kernel memory without concurrent conflicting
-    /// mutations for the duration of the call.
-    #[inline]
+    /// If `is_kernel_address(ptr.addr())` and `[offset, offset + len)` passes `write_raw` range
+    /// and cache-policy validation with `len > 0`, then `len <= isize::MAX as usize` and `ptr`
+    /// must be non-null and valid for reading `len` initialized bytes in kernel memory within a
+    /// single allocation for the duration of the call, disjoint from `self`'s backing pages, with
+    /// no concurrent writes to `[ptr, ptr + len)`.
     pub(super) unsafe fn write_raw(
         &self,
         ptr: *const u8,
         offset: u64,
         len: usize,
     ) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and `ptr`/`len` validity on
-        // the validated copy path is forwarded from `# Safety`.
-        Status::ok(unsafe {
-            bindings::cpp_vm_object_paged_write(self.as_raw(), ptr.cast(), offset, len)
-        })
+        self.vmo.assert_canary();
+        // test to make sure this is a kernel pointer
+        if !is_kernel_address(ptr.addr()) {
+            core::hint::cold_path();
+            debug_assert!(false, "non kernel pointer passed");
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // write routine that stores to the physmap page with relaxed atomics
+        let write_routine = |dst: *mut u8,
+                             dest_offset: usize,
+                             copy_len: usize|
+         -> Result<(), UserCopyCaptureFaultsError> {
+            // SAFETY: By `read_write_internal`'s `# Safety-usable invariant`, `0 < copy_len <=
+            // page::SIZE <= isize::MAX`, `dst` is non-null with read-write physmap provenance
+            // pointing to `copy_len` initialized writable bytes within a single owned VMO page's
+            // physmap mapping accessed concurrently only atomically or from outside Rust, and
+            // `dest_offset + copy_len <= len`. So `ptr.add(dest_offset)` stays within the
+            // `len`-byte kernel allocation that, per `# Safety`, is disjoint from `self`'s
+            // backing pages and valid for reads of initialized bytes with no concurrent writes,
+            // discharging all preconditions of `racy_copy_to_page`.
+            unsafe { racy_copy_to_page(dst, ptr.add(dest_offset), copy_len) };
+            Ok(())
+        };
+
+        if self.can_block_on_page_requests() {
+            lockdep::assert_no_locks_held();
+        }
+
+        // SAFETY: `write_routine` never returns `fault_info: Some(_)` and only writes `[dst, dst +
+        // copy_len)`.
+        unsafe {
+            self.read_write_internal(
+                offset,
+                len,
+                true,
+                VmObjectReadWriteOptions::NONE,
+                write_routine,
+            )
+        }
+        .0
     }
 
     /// Returns whether this paged VMO is a child slice.
@@ -460,31 +816,6 @@ impl VmObjectPaged {
         // SAFETY: `guard` holds `self`'s own VMO lock, which guards `self.reference_list`.
         unsafe { self.reference_list.get(guard.token()) }.is_empty()
             && self.cow_pages.has_no_children_locked(guard.token())
-    }
-
-    /// Returns the memory attributed to the byte range `[offset, offset + len)` in the reference
-    /// owner's (`VmCowPages`) offset space.
-    ///
-    /// `self` must be a reference (or slice, which is a reference internally). Unlike
-    /// [`VmObjectInterface::get_attributed_memory_in_reference_owner`], `offset` and `len` are not
-    /// translated or clamped by a slice's window, nor are they trimmed to the owner's size. Both
-    /// `offset` and `len` must be page-aligned (`page::SIZE`) without overflowing `u64`.
-    ///
-    /// # Panics
-    ///
-    /// Panics in debug builds if `!self.is_reference()`, if `offset` or `len` is not page-aligned,
-    /// or if `offset + len` overflows `u64`.
-    pub fn get_attributed_memory_range_in_reference_owner(
-        &self,
-        offset: u64,
-        len: u64,
-    ) -> AttributionCounts {
-        debug_assert!(self.is_reference());
-        let cow_pages = self.cow_pages();
-        ksync::lock!(let guard = cow_pages
-            .lock_ref()
-            .lock_policy_with::<CriticalMutexOrderedPolicy>(cow_pages.lock_order() as usize));
-        cow_pages.get_attributed_memory_in_range_locked(guard.token(), VmCowRange::new(offset, len))
     }
 
     /// Create a new paged VMO.
@@ -563,8 +894,8 @@ impl VmObjectPaged {
 
     /// Resets any pager VMO modification statistics.
     pub fn reset_pager_vmo_stats(&self) {
-        // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer.
-        unsafe { bindings::cpp_vm_object_paged_reset_pager_vmo_stats(self.as_raw()) }
+        ksync::lock!(let mut guard = self.lock());
+        self.cow_pages.reset_pager_vmo_stats_locked(guard.as_mut().token_mut());
     }
 
     /// Creates a VMO from wired pages.
@@ -648,6 +979,18 @@ impl VmObjectPaged {
         self.cow_pages().lock_order()
     }
 
+    /// Acquires this VMO's lock with `CriticalMutexOrderedPolicy` at `self.lock_order()`, matching
+    /// C++ `AssertOrderedLock` for operations that may walk ancestor `VmCowPages` locks.
+    #[inline]
+    fn lock_ordered(
+        &self,
+    ) -> impl PinInit<
+        KMutexGuard<'_, VmObjectLockClass, TrackedCriticalMutex, CriticalMutexOrderedPolicy>,
+        Infallible,
+    > {
+        self.lock_ref().lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize)
+    }
+
     /// See the comments on `PriorityChanger` for how to use this object.
     pub fn make_priority_changer(&self, delta: i64) -> impl PinInit<PriorityChanger<'_>> {
         PriorityChanger::new(self.cow_pages(), delta)
@@ -682,17 +1025,18 @@ impl VmObjectPaged {
     ///
     /// `offset` and `max_len` must be page-aligned, and `max_len` must be non-zero.
     ///
+    /// A method of the cursor may acquire the lock of each ancestor of `self.cow_pages` in turn,
+    /// so callers must uphold the locking rules of `VmCowPages::get_lookup_cursor_locked`
+    /// (blockable context, no spinlocks or active `ChainLockTransaction`, no ancestor locks held,
+    /// and under lockdep `self`'s lock acquired with
+    /// `CriticalMutexOrderedPolicy(self.lock_order())`).
+    ///
     /// See [`LookupCursor`].
     ///
     /// # Safety
     ///
     /// * The caller must ensure `token` is for the lock of this VMO.
     /// * The cow pages of this VMO must be `LifeCycle::Alive` and must not be a hidden node.
-    /// * A method of the cursor may acquire the lock of each ancestor of those cow pages in turn,
-    ///   so whenever one is called the conditions for those acquisitions must hold: the thread is
-    ///   in a blockable context with no spinlocks held and no active `ChainLockTransaction`, the
-    ///   caller holds the lock of none of those ancestors, and (under lockdep) every `VmCowPages`
-    ///   lock the caller holds has a lock order below that of each of them.
     #[inline]
     pub unsafe fn get_lookup_cursor_locked<'a>(
         &'a self,
@@ -706,7 +1050,7 @@ impl VmObjectPaged {
             let token = token;
             // SAFETY: Per the contract of `pin_init_from_closure`, `slot` is valid, pinned,
             // uninitialized storage for a `LookupCursor`. Per `# Safety` `token` is for the lock of
-            // this VMO, and the callee's other conditions are the last two of `# Safety`.
+            // this VMO, and `self.cow_pages` is `LifeCycle::Alive` and not a hidden node.
             unsafe { self.init_lookup_cursor_locked(slot, token, offset, max_len) }
         };
         // SAFETY: `init` initializes `slot` when it returns `Ok`, and leaves it uninitialized when
@@ -719,9 +1063,9 @@ impl VmObjectPaged {
     ///
     /// # Safety
     ///
-    /// `slot` must be valid, pinned, uninitialized storage for a `LookupCursor`, and `token` must
-    /// be for the lock of this VMO. The last two conditions of `get_lookup_cursor_locked` must hold
-    /// as well.
+    /// `slot` must be valid, pinned, uninitialized storage for a `LookupCursor`, `token` must be
+    /// for the lock of this VMO, and `self.cow_pages` must be `LifeCycle::Alive` and not a hidden
+    /// node.
     // Out of line so that the initializer returned by `get_lookup_cursor_locked` is a single call
     // that takes its arguments in registers. Otherwise every caller keeps the captured arguments
     // on its stack for an out-of-line copy of the initializer.
@@ -739,10 +1083,9 @@ impl VmObjectPaged {
             core::hint::cold_path();
             return Err(Status::OUT_OF_RANGE);
         };
-        // SAFETY: Per `# Safety` `slot` is valid, pinned, uninitialized storage for a
-        // `LookupCursor`, and `token` is for the lock of this VMO, which is the lock of its cow
-        // pages. The callee's last two conditions are the ones `# Safety` takes over from
-        // `get_lookup_cursor_locked`, which states them for the cow pages of this VMO.
+        // SAFETY: Per `# Safety`, `slot` is valid, pinned, uninitialized storage for a
+        // `LookupCursor`, `token` is for the lock of this VMO (which is the lock of its cow
+        // pages), and `self.cow_pages` is `LifeCycle::Alive` and not a hidden node.
         unsafe { self.cow_pages().get_lookup_cursor_locked(token, cow_range).__pinned_init(slot) }
     }
 
@@ -762,12 +1105,627 @@ impl VmObjectPaged {
         }
     }
 
+    /// Similar to `get_cow_range`, but also checks for being within the range of the cow pages
+    /// size.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own VMO lock (not another
+    /// VMO's).
+    #[inline]
+    unsafe fn get_cow_range_size_check_locked(
+        &self,
+        token: &LockToken<'_, VmObjectLockClass>,
+        offset: u64,
+        len: u64,
+    ) -> Option<VmCowRange> {
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own VMO lock.
+        if ::range_check::in_range_max(offset, len, unsafe { self.size_locked(token) }) {
+            Some(VmCowRange::new(offset + self.cow_range.offset, len))
+        } else {
+            core::hint::cold_path();
+            None
+        }
+    }
+
+    /// This is a debug only state that is used to simplify assertions and validations around
+    /// blocking on page requests. If false no operations on this VMO will ever fill out the
+    /// `PageRequest` that is passed in, and will never block in ops like `commit_range` that say
+    /// they might block. This creates a carve-out that is necessary as kernel internals need to
+    /// call VMO operations that might block on VMOs that they know won't block, and not have
+    /// assertions spuriously trip. This acts as the union of user pager backed VMOs, as well as
+    /// VMOs that might wait on internal kernel page sources.
+    #[inline]
+    fn can_block_on_page_requests(&self) -> bool {
+        (self.vmo.options() & Self::CAN_BLOCK_ON_PAGE_REQUESTS) != 0
+    }
+
+    /// Returns the memory attributed to the byte range `[offset, offset + len)` in the reference
+    /// owner's (`VmCowPages`) offset space.
+    ///
+    /// `self` must be a reference (or slice, which is a reference internally). Unlike
+    /// [`VmObjectInterface::get_attributed_memory_in_reference_owner`], `offset` and `len` are not
+    /// translated or clamped by a slice's window, nor are they trimmed to the owner's size. Both
+    /// `offset` and `len` must be page-aligned (`page::SIZE`) without overflowing `u64`.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if `!self.is_reference()`, if `offset` or `len` is not page-aligned,
+    /// or if `offset + len` overflows `u64`.
+    pub fn get_attributed_memory_range_in_reference_owner(
+        &self,
+        offset: u64,
+        len: u64,
+    ) -> AttributionCounts {
+        debug_assert!(self.is_reference());
+        ksync::lock!(let guard = self.lock_ordered());
+        self.cow_pages
+            .get_attributed_memory_in_range_locked(guard.token(), VmCowRange::new(offset, len))
+    }
+
+    /// See `VmObjectInterface::get_attributed_memory_in_range`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own VMO lock (not another
+    /// VMO's).
+    unsafe fn get_attributed_memory_in_range_locked(
+        &self,
+        token: &LockToken<'_, VmObjectLockClass>,
+        offset_bytes: u64,
+        len_bytes: u64,
+    ) -> AttributionCounts {
+        VMO_ATTRIBUTION_QUERIES.add(1);
+
+        // A reference never has memory attributed to it. It points to the parent's `VmCowPages`,
+        // and we need to hold the invariant that we don't double-count attributed memory.
+        //
+        // TODO(https://fxbug.dev/42069078): Consider attributing memory to the current `VmCowPages`
+        // backlink for the case where the parent has gone away.
+        if self.is_reference() {
+            return AttributionCounts::zero();
+        }
+        assert!(self.cow_range.offset == 0);
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own VMO lock.
+        let size = unsafe { self.size_locked(token) };
+        let Some(new_len_bytes) =
+            ::range_check::trim_range_offset_len(offset_bytes, len_bytes, size)
+        else {
+            return AttributionCounts::zero();
+        };
+
+        let cow_range = self
+            .get_cow_range(offset_bytes, new_len_bytes)
+            .expect("trimmed range must fit in cow_range");
+        self.cow_pages.get_attributed_memory_in_range_locked(token, cow_range)
+    }
+
+    /// Unpins pages of an `ALWAYS_PINNED` VMO during destruction if any pages were pinned.
+    ///
+    /// Only called from the cold `rust_vm_object_paged_unpin_always_pinned_on_destroy` trampoline,
+    /// into which it is allowed to inline.
+    fn unpin_always_pinned_on_destroy(&self) {
+        // It's possible that the final stage of construction of an always pinned vmo can fail, in
+        // which case it might not have any pinned pages. To avoid unpinning a range that has no
+        // pinned pages (which would panic), we first check if there are any pinned pages.
+        let mut unpin = true;
+        {
+            ksync::lock!(let guard = self.lock());
+            if self.cow_pages.pinned_page_count_locked(guard.token()) == 0 {
+                core::hint::cold_path();
+                // There's no pinned pages at all. This can happen if the VMO is empty or if the
+                // final stage of construction failed, leaving committed-but-unpinned pages which
+                // will be cleaned up naturally when `cow_pages` is destroyed. We don't need to
+                // unpin anything.
+                unpin = false;
+            }
+        }
+        if unpin {
+            self.unpin(0, self.size());
+        } else {
+            core::hint::cold_path();
+        }
+    }
+
+    /// Zeroes a partial range in a page. The page to zero is looked up using `page_base_offset`,
+    /// and will be committed if needed. The range of `[zero_start_offset, zero_end_offset)` is
+    /// relative to the page and so `[0, page::SIZE)` would zero the entire page.
+    fn zero_partial_page(
+        &self,
+        page_base_offset: u64,
+        zero_start_offset: u64,
+        zero_end_offset: u64,
+    ) -> Result<(), Status> {
+        debug_assert!(zero_start_offset <= zero_end_offset);
+        debug_assert!(zero_end_offset <= (::page::SIZE as u64));
+        debug_assert!(::page::is_page_rounded(page_base_offset as usize));
+
+        let early = {
+            ksync::lock!(let guard = self.lock_ordered());
+            let token = guard.token();
+
+            // SAFETY: `token` witnesses `self`'s own VMO lock.
+            if page_base_offset >= unsafe { self.size_locked(token) } {
+                core::hint::cold_path();
+                Some(Err(Status::OUT_OF_RANGE))
+            } else if self.cow_pages.page_would_read_zero_locked(token, page_base_offset) {
+                // Consider replacing this with a more appropriate generic API when one is
+                // available. This is already considered zero so no need to redundantly zero again.
+                Some(Ok(()))
+            } else {
+                None
+            }
+        };
+        if let Some(res) = early {
+            return res;
+        }
+
+        // Need to actually zero out bytes in the page.
+        self.zero_partial_page_slow(
+            page_base_offset + zero_start_offset,
+            (zero_end_offset - zero_start_offset) as usize,
+        )
+    }
+
+    /// Slow path of `zero_partial_page` that commits and zeroes `[offset, offset + len)`.
+    ///
+    /// Outlined so that the `page_would_read_zero_locked` fast path in `zero_partial_page` does
+    /// not allocate `read_write_internal`'s `MultiPageRequest` / `DeferredOps` stack frame.
+    #[inline(never)]
+    fn zero_partial_page_slow(&self, offset: u64, len: usize) -> Result<(), Status> {
+        let zero_routine = |dst: *mut u8,
+                            _offset: usize,
+                            copy_len: usize|
+         -> Result<(), UserCopyCaptureFaultsError> {
+            // We're zeroing the *kernel* address of an allocated page, so we know that this cannot
+            // fault. Relaxed atomic stores may not be the most efficient, but we don't expect to
+            // be doing this very often.
+            // SAFETY: By `read_write_internal`'s `# Safety-usable invariant`, `0 < copy_len <=
+            // page::SIZE <= isize::MAX`, and `dst` is non-null with read-write physmap provenance
+            // pointing to `copy_len` initialized writable bytes within a single owned VMO page's
+            // physmap mapping, accessed concurrently only atomically or from outside Rust.
+            unsafe { racy_zero(dst, copy_len) };
+            Ok(())
+        };
+        // SAFETY: `zero_routine` never returns `fault_info: Some(_)` and only writes
+        // `[dst, dst + copy_len)` within the physmap page passed by `read_write_internal`.
+        unsafe {
+            self.read_write_internal(
+                offset,
+                len,
+                true,
+                VmObjectReadWriteOptions::NONE,
+                zero_routine,
+            )
+        }
+        .0
+    }
+
+    /// Internal helper for `zero_range` and `zero_range_untracked`.
+    fn zero_range_internal(
+        &self,
+        mut offset: u64,
+        mut len: u64,
+        dirty_track: bool,
+    ) -> Result<(), Status> {
+        self.vmo.assert_canary();
+        if self.can_block_on_page_requests() {
+            lockdep::assert_no_locks_held();
+        }
+        // May need to zero in chunks across multiple different lock acquisitions so loop until
+        // nothing left to do.
+        while len > 0 {
+            // Check for any non-page aligned start and handle separately.
+            if !::page::is_page_rounded(offset as usize) {
+                // We're doing partial page writes, so we should be dirty tracking.
+                debug_assert!(dirty_track);
+                let page_base = ::page::round_down(offset as usize) as u64;
+                let zero_start_offset = offset - page_base;
+                let zero_len = core::cmp::min((::page::SIZE as u64) - zero_start_offset, len);
+                self.zero_partial_page(page_base, zero_start_offset, zero_start_offset + zero_len)?;
+                // Advance over the length we zeroed and then, since the lock might have been
+                // dropped, go around the loop to redo the checks.
+                offset += zero_len;
+                len -= zero_len;
+                continue;
+            }
+            // The start is page aligned, so if the remaining length is not a page size then
+            // perform the final sub-page zero.
+            if len < (::page::SIZE as u64) {
+                debug_assert!(dirty_track);
+                return self.zero_partial_page(offset, 0, len);
+            }
+
+            // First try and do the more efficient decommit. We prefer decommit as it performs work
+            // in the order of the number of committed pages, instead of work in the order of size
+            // of the range. An error from `decommit_range` indicates that the VMO is not of a form
+            // that decommit can safely be performed without exposing data that we shouldn't
+            // between children and parents, but no actual state will have been changed. Should
+            // decommit succeed we are done, otherwise we will have to handle each offset
+            // individually.
+            //
+            // Zeroing doesn't decommit pages of contiguous VMOs.
+            if !self.is_contiguous() {
+                let Some(cow_range) =
+                    self.get_cow_range(offset, ::page::round_down(len as usize) as u64)
+                else {
+                    return Err(Status::OUT_OF_RANGE);
+                };
+
+                if self.cow_pages.decommit_range(cow_range).is_ok() {
+                    offset += cow_range.len;
+                    len -= cow_range.len;
+                    continue;
+                }
+            }
+
+            // Fall back to zeroing pages individually, then advance over any pages that had
+            // already been zeroed.
+            let zeroed_len = self.zero_pages_slow(offset, len, dirty_track)?;
+            offset += zeroed_len;
+            len -= zeroed_len;
+        }
+        Ok(())
+    }
+
+    /// Slow path of `zero_range_internal` that zeroes the page-aligned prefix of
+    /// `[offset, offset + len)` with `VmCowPages::zero_pages_locked`, waiting on any page request,
+    /// and returns the number of bytes zeroed. `offset` must be page-aligned and
+    /// `len >= page::SIZE`.
+    ///
+    /// Outlined so that the `decommit_range` and `zero_partial_page` fast paths of
+    /// `zero_range_internal` do not allocate the `MultiPageRequest` and `DeferredOps` stack frames.
+    #[inline(never)]
+    fn zero_pages_slow(&self, offset: u64, len: u64, dirty_track: bool) -> Result<u64, Status> {
+        // We might need a page request if the VMO is backed by a page source.
+        stack_pin_init!(let page_request = MultiPageRequest::new());
+        let (mut status, zeroed_len) = 'locked: {
+            stack_pin_init!(let deferred = self.make_deferred_ops());
+            ksync::lock!(let mut guard = self.lock_ordered());
+            let token = guard.as_mut().token_mut();
+
+            // Zeroing a range behaves as if it were an efficient `zx_vmo_write`. As we cannot
+            // write to an uncached vmo, we also cannot zero an uncached vmo.
+            // SAFETY: `token` witnesses `self`'s own VMO lock.
+            if unsafe { self.vmo.get_mapping_cache_policy_locked(token) } != ARCH_MMU_FLAG_CACHED {
+                core::hint::cold_path();
+                break 'locked (Err(Status::BAD_STATE), 0);
+            }
+
+            // Offset is page aligned, and we have at least one full page to process, so find
+            // the page aligned length to hand over to the cow pages zero method.
+            // SAFETY: `token` witnesses `self`'s own VMO lock.
+            let Some(cow_range) = (unsafe {
+                self.get_cow_range_size_check_locked(
+                    token,
+                    offset,
+                    ::page::round_down(len as usize) as u64,
+                )
+            }) else {
+                core::hint::cold_path();
+                break 'locked (Err(Status::OUT_OF_RANGE), 0);
+            };
+
+            #[cfg(debug_assertions)]
+            // Currently we want `zero_pages_locked()` to not decommit any pages from a
+            // contiguous VMO. In debug we can assert that (not a super fast assert, but seems
+            // worthwhile; it's debug only).
+            let page_count_before = if self.is_contiguous() {
+                self.cow_pages.debug_get_page_count_locked(token)
+            } else {
+                0
+            };
+
+            // Now that we have a page aligned range we can try hand over to the cow pages zero
+            // method.
+            // SAFETY: `token` witnesses `self`'s own VMO lock (`self.cow_pages`'s lock) via
+            // `lock_ordered()`, `cow_range` is page-aligned (`offset` and `round_down(len)` are
+            // page-aligned, and `self.cow_range.offset` is page-aligned without overflow by
+            // `self.cow_range`'s safety invariant), `deferred` was constructed for
+            // `self.cow_pages`, `page_request` was freshly initialized with no active request,
+            // `self.cow_pages` is `LifeCycle::Alive` and not a hidden node by
+            // `self.cow_pages`'s safety invariant, and no reference into `self.cow_pages`'s page
+            // list is live across the call nor is this called from a callback of a raw traversal
+            // of that page list (this function acquired `self`'s lock itself).
+            let (status, zeroed_len) = unsafe {
+                self.cow_pages.zero_pages_locked(
+                    token,
+                    cow_range,
+                    dirty_track,
+                    deferred.as_mut(),
+                    page_request.as_ref(),
+                )
+            };
+            if zeroed_len != 0 {
+                // Mark modified since we wrote zeros.
+                // SAFETY: `token` witnesses `self`'s own VMO lock.
+                unsafe {
+                    self.mark_modified_locked(token);
+                }
+            }
+
+            #[cfg(debug_assertions)]
+            if self.is_contiguous() {
+                let page_count_after = self.cow_pages.debug_get_page_count_locked(token);
+                debug_assert!(page_count_after == page_count_before);
+            }
+
+            (status, zeroed_len)
+        };
+
+        // Wait on any page request, which is the only non-fatal error case.
+        if status == Err(Status::SHOULD_WAIT) {
+            status = page_request.as_ref().wait(true);
+            if status == Err(Status::TIMED_OUT) {
+                core::hint::cold_path();
+                self.dump(0, false);
+            }
+        }
+        status?;
+        Ok(zeroed_len)
+    }
+
+    /// Perform some sort of copy in/out on a range of the object using a passed-in closure for the
+    /// copy routine.
+    ///
+    /// # Safety
+    ///
+    /// - `copyfunc` must only access `[page_ptr, page_ptr + copy_len)` (and only read it when
+    ///   `!write`), and only with atomic accesses or out-of-line assembly, since the page may be
+    ///   concurrently accessed through user, kernel, or device mappings.
+    /// - If `copyfunc` can return `Err(UserCopyCaptureFaultsError { fault_info: Some(_), .. })`,
+    ///   the caller must be in thread context (`thread::current_get()` non-null and initialized)
+    ///   with interrupts enabled, blocking permitted, no spinlocks or locks held other than an
+    ///   untracked outer mutex disjoint from VMO, VM-fault, and page-request locks, and (for
+    ///   non-kernel fault addresses) either a user thread or a kernel thread with an attached
+    ///   initialized, non-unified `Type::User` `VmAspace` (the `# Safety` contract of
+    ///   `thread::soft_fault_in_range`).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// - Each `copyfunc(page_ptr, dest_offset, copy_len)` call is made while the VMO lock (and
+    ///   the lock of the page's owner) is held, with `0 < copy_len <= page::SIZE`,
+    ///   `dest_offset + copy_len <= len`, and `page_ptr` non-null with read-write physmap
+    ///   provenance pointing to `copy_len` initialized bytes within a single live RAM page mapped
+    ///   read-write in the kernel physmap (owned by `self` and writable when `write` is true; when
+    ///   `!write`, callers must not write through `page_ptr` since it may point to the shared zero
+    ///   page or an ancestor page). The page may be concurrently accessed only atomically or from
+    ///   outside Rust (user mode, devices, or out-of-line assembly).
+    /// - When `!options.contains(VmObjectReadWriteOptions::TRIM_LENGTH)` and this returns
+    ///   `(Ok(()), _)`, the `copyfunc` invocations that returned `Ok(())` covered consecutive
+    ///   non-overlapping `(dest_offset, copy_len)` ranges spanning every byte offset in `[0, len)`
+    ///   (a faulting invocation may be retried on the same range).
+    unsafe fn read_write_internal<F>(
+        &self,
+        offset: u64,
+        len: usize,
+        write: bool,
+        options: VmObjectReadWriteOptions,
+        mut copyfunc: F,
+    ) -> (Result<(), Status>, usize)
+    where
+        F: FnMut(*mut u8, usize, usize) -> Result<(), UserCopyCaptureFaultsError>,
+    {
+        self.vmo.assert_canary();
+
+        let Some(mut end_offset) = offset.checked_add(len as u64) else {
+            core::hint::cold_path();
+            return (Err(Status::OUT_OF_RANGE), 0);
+        };
+
+        // Track our two offsets.
+        let mut src_offset = offset;
+        let mut dest_offset = 0usize;
+
+        // The `MultiPageRequest` is a non-trivial object so we declare it outside the loop to
+        // avoid having to construct and deconstruct it each iteration. It is tolerant of being
+        // reused and will reinitialize itself if needed.
+        // Ideally we can wake up early from the page request to begin processing any partially
+        // supplied ranges. However, if performing a write to a dirty tracked VMO this is not
+        // presently possible as we need to first read in the range and then dirty it, and we
+        // cannot have both a read and dirty request outstanding at one time.
+        stack_pin_init!(let page_request = MultiPageRequest::with_early_wake(!write));
+        loop {
+            let (mut status, copy_result) = 'locked: {
+                stack_pin_init!(let deferred = self.make_deferred_ops());
+                ksync::lock!(let mut guard = self.lock_ordered());
+                let token = guard.as_mut().token_mut();
+                // SAFETY: `token` witnesses `self`'s own VMO lock.
+                if unsafe { self.vmo.get_mapping_cache_policy_locked(token) }
+                    != ARCH_MMU_FLAG_CACHED
+                {
+                    core::hint::cold_path();
+                    break 'locked (Err(Status::BAD_STATE), Ok(()));
+                }
+                // SAFETY: `token` witnesses `self`'s own VMO lock.
+                let size = unsafe { self.size_locked(token) };
+                if end_offset > size {
+                    if !options.contains(VmObjectReadWriteOptions::TRIM_LENGTH) {
+                        core::hint::cold_path();
+                        break 'locked (Err(Status::OUT_OF_RANGE), Ok(()));
+                    }
+                    end_offset = size;
+                }
+                if src_offset >= end_offset {
+                    break 'locked (Ok(()), Ok(()));
+                }
+
+                let first_page_offset = ::page::round_down(src_offset as usize) as u64;
+                let last_page_offset = ::page::round_down((end_offset - 1) as usize) as u64;
+                let mut remaining_pages =
+                    ((last_page_offset - first_page_offset) / (::page::SIZE as u64) + 1) as usize;
+                let mut pages_since_last_unlock = 0usize;
+                let mut modified = false;
+                let mut status: Result<(), Status> = Ok(());
+                let mut copy_result: Result<(), UserCopyCaptureFaultsError> = Ok(());
+
+                {
+                    // SAFETY: `token` witnesses `self`'s own VMO lock via `lock_ordered()`, and
+                    // `self.cow_pages` is `LifeCycle::Alive` and not a hidden node by
+                    // `self.cow_pages`'s safety invariant. `first_page_offset` and
+                    // `remaining_pages * page::SIZE` are page-aligned with `remaining_pages > 0`.
+                    stack_try_pin_init!(let cursor = unsafe {
+                        self.get_lookup_cursor_locked(
+                            token,
+                            first_page_offset,
+                            (remaining_pages as u64) * (::page::SIZE as u64),
+                        )
+                    });
+                    let mut cursor = match cursor {
+                        Ok(cursor) => cursor,
+                        Err(err) => {
+                            core::hint::cold_path();
+                            break 'locked (Err(err), Ok(()));
+                        }
+                    };
+                    // Performing explicit accesses by request of the user, so disable zero
+                    // forking.
+                    cursor.as_mut().disable_zero_fork();
+
+                    while remaining_pages > 0 {
+                        let page_offset = (src_offset as usize) % ::page::SIZE;
+                        let tocopy = core::cmp::min(
+                            ::page::SIZE - page_offset,
+                            (end_offset - src_offset) as usize,
+                        );
+
+                        // If we need to wait on pages then we would like to wait on as many as
+                        // possible, up to the actual limit of the read/write operation. For a read
+                        // we can wake up once some pages are received, minimizing the latency
+                        // before we start making progress, but as this is not true for writes we
+                        // cap the maximum number requested.
+                        const MAX_WRITE_WAIT_PAGES: u64 = 256; // 1MB batch size (256 * 4KB pages)
+                        let max_wait_pages = if write { MAX_WRITE_WAIT_PAGES } else { u64::MAX };
+                        let max_waitable_pages =
+                            core::cmp::min(remaining_pages as u64, max_wait_pages);
+
+                        // Attempt to lookup a page
+                        // SAFETY: `deferred` was constructed for `self.cow_pages` (the target of
+                        // `cursor`), `max_waitable_pages` is non-zero and `<= remaining_pages`,
+                        // `page_request` holds no conflicting active request, and no reference into
+                        // `self.cow_pages`'s page list is live nor is this called from a callback
+                        // of a raw traversal of it (this function acquired `self`'s lock itself).
+                        let result = unsafe {
+                            cursor.as_mut().require_page(
+                                write,
+                                max_waitable_pages,
+                                deferred.as_mut(),
+                                page_request.as_ref(),
+                            )
+                        };
+
+                        let result = match result {
+                            Ok(result) => {
+                                status = Ok(());
+                                result
+                            }
+                            Err(err) => {
+                                core::hint::cold_path();
+                                status = Err(err);
+                                break;
+                            }
+                        };
+
+                        // Compute the kernel mapping of this page.
+                        // SAFETY: `result.page` is a valid `VmPage` returned by
+                        // `cursor.require_page`, which (by its `# Safety-usable invariant`) stays
+                        // live and physmap-mapped while `cursor` holds the owner's lock until the
+                        // next cursor operation or drop.
+                        let pa = unsafe { result.page.paddr() };
+                        let page_ptr = paddr_to_physmap_mut::<u8>(pa);
+
+                        // Call the copy routine. If the copy was successful then `Ok(())` is
+                        // returned, otherwise `Err` with `fault_info` may be returned to indicate
+                        // the copy faulted and can be retried after handling the fault.
+                        // SAFETY: `page_ptr` points to the start of a `page::SIZE`-byte physmap
+                        // page and `page_offset < page::SIZE`, so `page_ptr.add(page_offset)`
+                        // stays within the single page.
+                        copy_result =
+                            copyfunc(unsafe { page_ptr.add(page_offset) }, dest_offset, tocopy);
+
+                        // If a fault has actually occurred, then we will have captured fault info
+                        // that we can use to handle the fault.
+                        if let Err(err) = copy_result {
+                            core::hint::cold_path();
+                            if err.fault_info.is_some() {
+                                break;
+                            }
+                            // If we encounter _any_ unrecoverable error from the copy operation
+                            // which produced no fault address, squash the error down to just
+                            // `NOT_FOUND`. This is what the `soft_fault` error would have told us
+                            // if we did try to handle the fault and could not.
+                            status = Err(Status::NOT_FOUND);
+                            break;
+                        }
+                        // Advance the copy location.
+                        src_offset += tocopy as u64;
+                        dest_offset += tocopy;
+                        remaining_pages -= 1;
+                        modified = write;
+
+                        // Periodically yield the lock in order to allow other read or write
+                        // operations to advance sooner than they otherwise would.
+                        const PAGES_BETWEEN_UNLOCKS: usize = 16;
+                        pages_since_last_unlock += 1;
+                        if pages_since_last_unlock == PAGES_BETWEEN_UNLOCKS {
+                            core::hint::cold_path();
+                            pages_since_last_unlock = 0;
+                            if self.lock_ref().raw_mutex().is_contested() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Before dropping the lock, check if any pages were modified and update the VMO
+                // state accordingly.
+                if modified {
+                    // SAFETY: `token` witnesses `self`'s own VMO lock.
+                    unsafe {
+                        self.mark_modified_locked(token);
+                    }
+                }
+                (status, copy_result)
+            };
+
+            // If there was a fault while copying, then handle it now that the lock is dropped.
+            if let Err(UserCopyCaptureFaultsError { fault_info: Some(info), .. }) = copy_result {
+                core::hint::cold_path();
+                let to_fault = len - dest_offset;
+                // SAFETY: The VMO lock guard was just dropped, and per `# Safety`, callers whose
+                // `copyfunc` returns `fault_info: Some(_)` uphold `thread::soft_fault_in_range`'s
+                // preconditions.
+                status =
+                    unsafe { thread::soft_fault_in_range(info.pf_va, info.pf_flags, to_fault) };
+            } else if status == Err(Status::SHOULD_WAIT) {
+                core::hint::cold_path();
+                // `require_page` 'failed', but told us that it had filled out the page request, so
+                // we should wait on it.
+                debug_assert!(self.can_block_on_page_requests());
+                status = page_request.as_ref().wait(true);
+                if status == Err(Status::TIMED_OUT) {
+                    core::hint::cold_path();
+                    self.dump(0, false);
+                }
+            }
+            if status.is_err() {
+                core::hint::cold_path();
+                return (status, (src_offset - offset) as usize);
+            }
+            if src_offset >= end_offset {
+                break;
+            }
+        }
+
+        (Ok(()), (src_offset - offset) as usize)
+    }
+
     /// Debug helper to fetch backing page pointer.
     pub fn debug_get_page(&self, offset: u64) -> Option<VmPagePtr> {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`.
-        let raw = unsafe { bindings::cpp_vm_object_paged_debug_get_page(self.as_raw(), offset) };
-        // SAFETY: `raw` is either null or a valid `vm_page_t` pointer.
-        unsafe { VmPagePtr::from_ffi(raw) }
+        ksync::lock!(let guard = self.lock());
+        if let Some(cow_range) = self.get_cow_range(offset, ::page::SIZE as u64) {
+            return self.cow_pages.debug_get_page_locked(guard.token(), cow_range.offset);
+        }
+        None
     }
 
     /// Converts a `RefPtr<VmObjectPaged>` into a base `RefPtr<VmObject>`.
@@ -783,7 +1741,11 @@ impl VmObjectPaged {
     }
 
     /// Reads data from the VMO into user vectors.
-    pub fn read_user_vector(
+    ///
+    /// # Safety
+    ///
+    /// The caller must uphold [`VmObjectInterface::read_user_bytes`]'s `# Safety` contract.
+    pub unsafe fn read_user_vector(
         &self,
         user_data: UserOutIovec,
         mut offset: u64,
@@ -802,8 +1764,9 @@ impl VmObjectPaged {
                 capacity = length;
             }
 
+            // SAFETY: Forwarded from `# Safety`.
             let (read_status, chunk_actual) =
-                self.read_user(ptr, offset, capacity, VmObjectReadWriteOptions::NONE);
+                unsafe { self.read_user(ptr, offset, capacity, VmObjectReadWriteOptions::NONE) };
 
             // Always add `chunk_actual` since some bytes may have been transferred, even on error
             total += chunk_actual;
@@ -827,27 +1790,44 @@ impl VmObjectPaged {
     }
 
     /// Writes data from user vectors into the VMO.
-    pub fn write_user_vector(
+    ///
+    /// # Safety
+    ///
+    /// The caller must uphold [`VmObjectInterface::write_user_bytes`]'s `# Safety` contract.
+    pub unsafe fn write_user_vector(
         &self,
         user_data: UserInIovec,
         offset: u64,
         length: usize,
     ) -> (Result<(), Status>, usize) {
-        self.write_user_vector_impl(user_data, offset, length, None)
+        // SAFETY: Forwarded from `# Safety`.
+        unsafe { self.write_user_vector_impl(user_data, offset, length, None) }
     }
 
     /// Writes data from user vectors into the VMO with progress callback.
-    pub fn write_user_vector_with_progress<F: FnMut(u64, usize)>(
+    ///
+    /// # Safety
+    ///
+    /// The caller must uphold [`VmObjectInterface::write_user_bytes`]'s `# Safety` contract.
+    pub unsafe fn write_user_vector_with_progress<F: FnMut(u64, usize)>(
         &self,
         user_data: UserInIovec,
         offset: u64,
         length: usize,
         mut on_bytes_transferred: F,
     ) -> (Result<(), Status>, usize) {
-        self.write_user_vector_impl(user_data, offset, length, Some(&mut on_bytes_transferred))
+        // SAFETY: Forwarded from `# Safety`.
+        unsafe {
+            self.write_user_vector_impl(user_data, offset, length, Some(&mut on_bytes_transferred))
+        }
     }
 
-    fn write_user_vector_impl(
+    /// Shared implementation for `write_user_vector` and `write_user_vector_with_progress`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must uphold [`VmObjectInterface::write_user_bytes`]'s `# Safety` contract.
+    unsafe fn write_user_vector_impl(
         &self,
         user_data: UserInIovec,
         mut offset: u64,
@@ -867,13 +1847,16 @@ impl VmObjectPaged {
                 capacity = length;
             }
 
-            let (write_status, chunk_actual) = self.write_user_bytes(
-                ptr.reinterpret::<u8>(),
-                offset,
-                capacity,
-                VmObjectReadWriteOptions::NONE,
-                on_bytes_transferred.as_mut().map(|cb| &mut **cb as &mut dyn FnMut(u64, usize)),
-            );
+            // SAFETY: Forwarded from `# Safety`.
+            let (write_status, chunk_actual) = unsafe {
+                self.write_user_bytes(
+                    ptr.reinterpret::<u8>(),
+                    offset,
+                    capacity,
+                    VmObjectReadWriteOptions::NONE,
+                    on_bytes_transferred.as_mut().map(|cb| &mut **cb as &mut dyn FnMut(u64, usize)),
+                )
+            };
 
             // Always add `chunk_actual` since some bytes may have been transferred, even on error
             total += chunk_actual;
@@ -894,39 +1877,6 @@ impl VmObjectPaged {
         }
 
         (status, total)
-    }
-
-    /// Unmaps pages in the given range and invokes `cb` atomically while holding the VMO lock.
-    pub fn unmap_pages_and_call<F: FnOnce()>(&self, offset: u64, length: u64, cb: F) {
-        struct Ctx<F: FnOnce()> {
-            cb: Option<F>,
-        }
-
-        /// # Safety
-        ///
-        /// `ctx` must point to a valid `Ctx<F>` on the caller's stack for the duration of the FFI
-        /// call.
-        unsafe extern "C" fn trampoline<F: FnOnce()>(ctx: *mut core::ffi::c_void) {
-            // SAFETY: `ctx` points to `Ctx<F>` on caller's stack.
-            let ctx = unsafe { &mut *ctx.cast::<Ctx<F>>() };
-            if let Some(cb) = ctx.cb.take() {
-                cb();
-            }
-        }
-
-        let mut ctx = Ctx { cb: Some(cb) };
-        let cookie = (&raw mut ctx).cast::<core::ffi::c_void>();
-        // SAFETY: `self.as_raw()` is a valid `VmObjectPaged`, and `cookie` points to `ctx` on the
-        // stack for the synchronous call.
-        unsafe {
-            bindings::cpp_vm_object_paged_unmap_and_call(
-                self.as_raw(),
-                offset,
-                length,
-                Some(trampoline::<F>),
-                cookie,
-            );
-        }
     }
 
     /// Acquires this VMO's lock and queries the user defined stream size.
@@ -1006,33 +1956,114 @@ impl VmObjectPaged {
     /// - The caller must ensure `token` witnesses ownership of `self`'s own VMO lock (shared with
     ///   `self.cow_pages`, not another VMO's).
     /// - `range` must be page-aligned and satisfy `VmObject::range_change_update_mappings_locked`'s
-    ///   safety preconditions (in particular, it may not include pages mapped in the kernel
-    ///   address space without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
+    ///   safety preconditions for `self` and for every reference child in `self.reference_list`
+    ///   (applied recursively with the same `range`; in particular, it may not include pages
+    ///   mapped in the kernel address space without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
     ///
     /// # Safety-usable invariant
     ///
     /// Does not call `RefPtr::from_ref` or `RefPtr::add_ref` on `self` (or any reference child),
     /// and does not modify `VmCowPages` page lists, remove pages from `pmm_page_queues()`, or
     /// release `self`'s lock.
-    #[inline]
     pub unsafe fn range_change_update_locked(
         &self,
         range: VmCowRange,
         op: RangeChangeOp,
-        _token: &LockToken<'_, VmCowPagesLockClass>,
+        token: &LockToken<'_, VmCowPagesLockClass>,
     ) {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and per `# Safety`, `_token`
-        // witnesses ownership of `self`'s own VMO lock (shared with its `VmCowPages`) and `range`
-        // satisfies `RangeChangeUpdateLocked`'s preconditions.
-        unsafe {
-            bindings::cpp_vm_object_paged_range_change_update_locked(
-                self.as_raw(),
-                range.offset,
-                range.len,
-                op,
-            )
+        self.vmo.assert_canary();
+        debug_assert!(range.is_page_aligned());
+
+        if let Some((aligned_offset, aligned_len)) = ::range_check::get_intersect_offset_len(
+            self.cow_range.offset,
+            self.cow_range.len,
+            range.offset,
+            range.len,
+        ) {
+            // Found the intersection in cow space, convert back to object space.
+            let aligned_offset = aligned_offset - self.cow_range.offset;
+            // SAFETY: Per `# Safety`, `token` witnesses `self`'s own object lock and `range` is
+            // page-aligned. By `self.cow_range`'s safety invariant (`(0, u64::MAX)` or a
+            // non-overflowing page-aligned slice range), any non-empty intersection
+            // `[aligned_offset, aligned_offset + aligned_len)` is page-aligned with
+            // `aligned_len > 0` and no overflow. Range-change mapping preconditions are forwarded
+            // from `# Safety`.
+            unsafe {
+                self.vmo.range_change_update_mappings_locked(
+                    token,
+                    aligned_offset,
+                    aligned_len,
+                    op,
+                );
+            }
+        }
+
+        // Propagate the change to reference children as well. This is done regardless of
+        // intersection as we may have become the holder of the reference list even if they were
+        // not originally references made against us, and so their cow views might be different.
+        //
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own VMO lock, which
+        // guards `self.reference_list`.
+        for ref_vmo in unsafe { self.reference_list.get(token) }.iter() {
+            // Use the same offset and len. References span the entirety of the parent VMO and
+            // hence share all offsets.
+            // SAFETY: By `VmObjectPaged::reference_list`'s safety invariant, every entry `ref_vmo`
+            // shares `self.cow_pages`'s lock (witnessed by `token`) and remains live while the
+            // lock is held; we never call `RefPtr::from_ref` or `RefPtr::add_ref` on `ref_vmo`,
+            // and `range` satisfies `range_change_update_locked`'s preconditions per `# Safety`.
+            unsafe {
+                ref_vmo.range_change_update_locked(range, op, token);
+            }
         }
     }
+
+    /// Apply the specified operation to all mappings in the given range, forwarded to the original
+    /// owner of the `VmCowPages`. In the case of references and slices, this ensures that all VMOs
+    /// in the reference list of the original, cloned VMO are included.
+    ///
+    /// `offset` and `len` must be page-rounded.
+    ///
+    /// # Safety
+    ///
+    /// - The caller must ensure `token` witnesses ownership of `self`'s own VMO lock (shared with
+    ///   `self.cow_pages`, not another VMO's).
+    /// - `offset` and `len` must be page-rounded, and the unpinned subranges of the translated
+    ///   `VmCowRange` (if valid) must satisfy `VmCowPages::range_change_update_mappings_locked`'s
+    ///   safety preconditions (pinned pages are skipped per its `# Safety-usable invariant`).
+    pub unsafe fn forward_range_change_update_locked(
+        &self,
+        token: &LockToken<'_, VmObjectLockClass>,
+        offset: u64,
+        len: u64,
+        op: RangeChangeOp,
+    ) {
+        self.vmo.assert_canary();
+        debug_assert!(
+            ::page::is_page_rounded(offset as usize) && ::page::is_page_rounded(len as usize)
+        );
+
+        // Call `range_change_update_locked` on the owner of the `VmCowPages`.
+        if let Some(cow_range) = self.get_cow_range(offset, len) {
+            // SAFETY: Per `# Safety`, `token` witnesses ownership of `self.cow_pages`'s own lock,
+            // and `range_change_update_mappings_locked` (per its `# Safety-usable invariant`)
+            // never calls `RefPtr::from_ref` or `RefPtr::add_ref` on `paged_owner`.
+            let paged_owner = unsafe { self.cow_pages.get_paged_backlink_locked(token) }
+                .expect("live VmObjectPaged must have a paged backlink on its VmCowPages");
+            // SAFETY: `paged_owner` is `self.cow_pages`'s paged backlink so it shares
+            // `self.cow_pages`'s lock (witnessed by `token` per `# Safety`), and `cow_range` is
+            // page-aligned and satisfies `range_change_update_mappings_locked`'s preconditions
+            // per `# Safety`.
+            unsafe {
+                self.cow_pages.range_change_update_mappings_locked(
+                    token,
+                    paged_owner,
+                    cow_range,
+                    op,
+                );
+            }
+        }
+    }
+
     /// Slow path of `VmObjectInterface::child_type` for non-slice, non-reference VMOs.
     ///
     /// Outlined so the lock-free `is_slice()` / `is_reference()` fast paths do not allocate a
@@ -1046,6 +2077,76 @@ impl VmObjectPaged {
             ChildType::kCowClone
         } else {
             ChildType::kNotChild
+        }
+    }
+
+    /// Faulting path of `VmObjectInterface::get_page` (`pf_flags & fault::flag::FAULT_MASK != 0`).
+    ///
+    /// Outlined so that the non-faulting path in `get_page` does not reserve `DeferredOps`'s stack
+    /// slot or duplicate the lock/cursor/unlock sequence.
+    ///
+    /// # Safety
+    ///
+    /// `page_request` must be `Some` and satisfy `VmObjectInterface::get_page`'s `# Safety`
+    /// contract (either holding no active request or holding a request being batched by successive
+    /// `get_page` calls).
+    #[inline(never)]
+    unsafe fn get_page_fault(
+        &self,
+        offset: u64,
+        pf_flags: u32,
+        page_request: Option<Pin<&MultiPageRequest>>,
+    ) -> Result<(VmPagePtr, PAddr), Status> {
+        let write = (pf_flags & fault::flag::WRITE) != 0;
+        let page_request = page_request.expect("page_request must be Some when FAULT_MASK is set");
+        'locked: {
+            stack_pin_init!(let deferred = self.make_deferred_ops());
+            ksync::lock!(let mut guard = self.lock_ordered());
+            // SAFETY: `guard` holds `self`'s own VMO lock via `lock_ordered()`, `self.cow_pages`
+            // is `LifeCycle::Alive` and not a hidden node by `self.cow_pages`'s safety invariant,
+            // and `page::SIZE` is page-aligned and non-zero.
+            stack_try_pin_init!(let cursor = unsafe {
+                self.get_lookup_cursor_locked(
+                    guard.as_mut().token_mut(),
+                    offset,
+                    ::page::SIZE as u64,
+                )
+            });
+            let mut cursor = match cursor {
+                Ok(cursor) => cursor,
+                Err(err) => {
+                    core::hint::cold_path();
+                    break 'locked Err(err);
+                }
+            };
+            // Hardware faults are considered to update access times separately, all other lookup
+            // reasons should do the default update of access time.
+            if (pf_flags & fault::flag::HW_FAULT) != 0 {
+                cursor.as_mut().disable_mark_accessed();
+            }
+            // SAFETY: `deferred` was constructed for `self.cow_pages` (the target of `cursor`),
+            // `max_request_pages == 1` is non-zero and equals the cursor range of 1 page,
+            // `page_request` upholds the `# Safety` contract of `VmObjectInterface::get_page`, and
+            // no reference into `self.cow_pages`'s page list is live nor is this called from a
+            // callback of a raw traversal of it (this function acquired `self`'s lock itself).
+            match unsafe {
+                cursor.as_mut().require_page(
+                    write,
+                    /*max_request_pages=*/ 1,
+                    deferred.as_mut(),
+                    page_request,
+                )
+            } {
+                Ok(result) => {
+                    // SAFETY: By `LookupCursor::require_page`'s `# Safety-usable invariant`,
+                    // `result.page` is a valid `VmPage` while `cursor` holds the owner's lock.
+                    Ok((result.page, unsafe { result.page.paddr() }))
+                }
+                Err(err) => {
+                    core::hint::cold_path();
+                    Err(err)
+                }
+            }
         }
     }
 }
@@ -1102,10 +2203,29 @@ impl VmObjectInterface for VmObjectPaged {
         self.cow_pages().is_dirty_tracked()
     }
 
-    fn resize(&self, size: u64) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer.
-        let status = unsafe { bindings::cpp_vm_object_paged_resize(self.as_raw(), size) };
-        Status::ok(status)
+    fn resize(&self, s: u64) -> Result<(), Status> {
+        self.vmo.assert_canary();
+
+        ltracef!("vmo {:p}, size {}\n", self, s);
+
+        debug_assert!(!self.is_contiguous() || !self.is_resizable());
+        // Also rejects contiguous VMOs.
+        if !self.is_resizable() {
+            return Err(Status::UNAVAILABLE);
+        }
+
+        // ensure the size is valid and that we will not wrap.
+        if !::page::is_page_rounded(s as usize) {
+            return Err(Status::INVALID_ARGS);
+        }
+        if s > VmObject::MAX_SIZE {
+            return Err(Status::OUT_OF_RANGE);
+        }
+
+        // SAFETY: By `self.cow_pages`'s safety invariant, `self.cow_pages` is not a hidden node,
+        // and `s` was just verified to be page-aligned and `<= VmObject::MAX_SIZE` (which is
+        // statically asserted `<= VmPageList::MAX_SIZE`).
+        unsafe { self.cow_pages.resize(s) }
     }
 
     fn commit_range(&self, offset: u64, len: u64) -> Result<(), Status> {
@@ -1131,69 +2251,96 @@ impl VmObjectInterface for VmObjectPaged {
     }
 
     fn decommit_range(&self, offset: u64, len: u64) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer.
-        let status =
-            unsafe { bindings::cpp_vm_object_paged_decommit_range(self.as_raw(), offset, len) };
-        Status::ok(status)
+        self.vmo.assert_canary();
+        ltracef!("offset {:#x}, len {:#x}\n", offset, len);
+
+        if self.is_contiguous() && !PhysicalPageBorrowingConfig::get().is_loaning_enabled() {
+            return Err(Status::NOT_SUPPORTED);
+        }
+
+        let Some(cow_range) = self.get_cow_range(offset, len) else {
+            return Err(Status::OUT_OF_RANGE);
+        };
+
+        // Decommit of pages from a contiguous VMO relies on contiguous VMOs not being resizable.
+        debug_assert!(!self.is_resizable() || !self.is_contiguous());
+
+        self.cow_pages.decommit_range(cow_range)
     }
 
     fn zero_range(&self, offset: u64, len: u64) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`.
-        let status =
-            unsafe { bindings::cpp_vm_object_paged_zero_range(self.as_raw(), offset, len) };
-        Status::ok(status)
+        self.zero_range_internal(offset, len, /*dirty_track=*/ true)
     }
 
     fn zero_range_untracked(&self, offset: u64, len: u64) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`.
-        let status = unsafe {
-            bindings::cpp_vm_object_paged_zero_range_untracked(self.as_raw(), offset, len)
-        };
-        Status::ok(status)
+        // We don't expect any committed pages to remain at the end of this call, so we should be
+        // operating on whole pages.
+        if !::page::is_page_rounded(offset as usize) || !::page::is_page_rounded(len as usize) {
+            return Err(Status::INVALID_ARGS);
+        }
+        self.zero_range_internal(offset, len, /*dirty_track=*/ false)
     }
 
     fn unpin(&self, offset: u64, len: u64) {
-        // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer.
+        stack_pin_init!(let deferred = self.make_deferred_ops());
+        ksync::lock!(let mut guard = self.lock());
+        let cow_range = self.get_cow_range(offset, len).expect("unpin range out of bounds");
+        // SAFETY: `guard` holds `self`'s own VMO lock, which is `self.cow_pages`'s lock.
         unsafe {
-            bindings::cpp_vm_object_paged_unpin(self.as_raw(), offset, len);
+            self.cow_pages.unpin_locked(
+                guard.as_mut().token_mut(),
+                cow_range,
+                Some(deferred.as_mut()),
+            );
         }
     }
 
     #[inline]
     fn debug_is_range_pinned(&self, offset: u64, len: u64) -> bool {
-        // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer.
-        unsafe { bindings::cpp_vm_object_paged_debug_is_range_pinned(self.as_raw(), offset, len) }
+        ksync::lock!(let guard = self.lock());
+        if let Some(cow_range) = self.get_cow_range(offset, len) {
+            return self.cow_pages.debug_is_range_pinned_locked(guard.token(), cow_range);
+        }
+        false
     }
 
     fn try_lock_range(&self, offset: u64, len: u64) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`.
-        let status =
-            unsafe { bindings::cpp_vm_object_paged_try_lock_range(self.as_raw(), offset, len) };
-        Status::ok(status)
+        if !self.is_discardable() {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        let Some(cow_range) = self.get_cow_range(offset, len) else {
+            return Err(Status::OUT_OF_RANGE);
+        };
+
+        ksync::lock!(let mut guard = self.lock());
+        // SAFETY: `guard` holds `self`'s own VMO lock, which is `self.cow_pages`'s lock.
+        unsafe { self.cow_pages.try_lock_range_locked(guard.as_mut().token_mut(), cow_range) }
     }
 
     fn lock_range(&self, offset: u64, len: u64) -> Result<zx_vmo_lock_state_t, Status> {
-        let mut lock_state = MaybeUninit::uninit();
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged` and out-pointer is valid for
-        // writing.
-        let status = unsafe {
-            bindings::cpp_vm_object_paged_lock_range(
-                self.as_raw(),
-                offset,
-                len,
-                lock_state.as_mut_ptr(),
-            )
+        if !self.is_discardable() {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        let Some(cow_range) = self.get_cow_range(offset, len) else {
+            return Err(Status::OUT_OF_RANGE);
         };
-        Status::ok(status)?;
-        // SAFETY: `cpp_vm_object_paged_lock_range` initialized `lock_state` when returning `ZX_OK`.
-        Ok(unsafe { lock_state.assume_init() })
+
+        ksync::lock!(let mut guard = self.lock());
+        // SAFETY: `guard` holds `self`'s own VMO lock, which is `self.cow_pages`'s lock.
+        unsafe { self.cow_pages.lock_range_locked(guard.as_mut().token_mut(), cow_range) }
     }
 
     fn unlock_range(&self, offset: u64, len: u64) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`.
-        let status =
-            unsafe { bindings::cpp_vm_object_paged_unlock_range(self.as_raw(), offset, len) };
-        Status::ok(status)
+        if !self.is_discardable() {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        let Some(cow_range) = self.get_cow_range(offset, len) else {
+            return Err(Status::OUT_OF_RANGE);
+        };
+
+        ksync::lock!(let mut guard = self.lock());
+        // SAFETY: `guard` holds `self`'s own VMO lock, which is `self.cow_pages`'s lock.
+        unsafe { self.cow_pages.unlock_range_locked(guard.as_mut().token_mut(), cow_range) }
     }
 
     fn read<'a>(
@@ -1201,62 +2348,81 @@ impl VmObjectInterface for VmObjectPaged {
         offset: u64,
         data: &'a mut [MaybeUninit<u8>],
     ) -> Result<&'a mut [u8], Status> {
-        // `VmObjectPaged::Read` unconditionally checks `is_kernel_address(ptr)` even when
-        // `len == 0`, so pass a valid kernel stack pointer for empty slices (whose `as_mut_ptr()`
-        // is a dangling non-null sentinel like `0x1`).
+        // `read_raw` unconditionally checks `is_kernel_address(ptr)` even when `len == 0`, so pass
+        // a valid kernel stack pointer for empty slices (whose `as_mut_ptr()` is a dangling
+        // non-null sentinel like `0x1`).
         let mut dummy = MaybeUninit::<u8>::uninit();
-        let ptr: *mut c_void =
-            if data.is_empty() { dummy.as_mut_ptr().cast() } else { data.as_mut_ptr().cast() };
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and `ptr` is a valid kernel
-        // pointer valid for writing `data.len()` bytes (or points to `dummy` when
-        // `data.is_empty()`, in which case C++ writes 0 bytes).
-        let status =
-            unsafe { bindings::cpp_vm_object_paged_read(self.as_raw(), ptr, offset, data.len()) };
-        Status::ok(status)?;
-        // SAFETY: When `cpp_vm_object_paged_read` returns `ZX_OK`, all `data.len()` bytes in `data`
-        // have been initialized by the kernel.
+        let ptr = if data.is_empty() { core::ptr::from_mut(&mut dummy) } else { data.as_mut_ptr() };
+        // SAFETY: `ptr` is a valid kernel pointer valid for writing `data.len()` bytes within the
+        // single allocation of `data` (or points to `dummy` when `data.is_empty()`, in which case
+        // `read_raw` writes 0 bytes). `data` is exclusively borrowed, so no other Rust access to
+        // it can occur during the call. (Rust references into memory backed by VMO pages can
+        // only be formed by unsafe code, e.g. through a pinned kernel mapping, which must ensure
+        // that the VMO is not accessed through other paths while such references are live.)
+        unsafe { self.read_raw(ptr, offset, data.len()) }?;
+        // SAFETY: By `VmObjectPaged::read_raw`'s `# Safety-usable invariant`, all `data.len()`
+        // bytes in `data` have been initialized when `read_raw` returns `Ok(())`.
         Ok(unsafe { data.assume_init_mut() })
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), Status> {
-        // `VmObjectPaged::Write` unconditionally checks `is_kernel_address(ptr)` even when
-        // `len == 0`, so pass a valid kernel stack pointer for empty slices (whose `as_ptr()` is a
-        // dangling non-null sentinel like `0x1`).
+        // `write_raw` unconditionally checks `is_kernel_address(ptr)` even when `len == 0`, so
+        // pass a valid kernel stack pointer for empty slices (whose `as_ptr()` is a dangling
+        // non-null sentinel like `0x1`).
         let dummy = 0u8;
-        let ptr: *const c_void =
-            if data.is_empty() { core::ptr::from_ref(&dummy).cast() } else { data.as_ptr().cast() };
-        // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer, and `ptr` is a valid
-        // kernel pointer to `data.len()` bytes of valid memory (or points to `dummy` when
-        // `data.is_empty()`, in which case C++ reads 0 bytes).
-        let status =
-            unsafe { bindings::cpp_vm_object_paged_write(self.as_raw(), ptr, offset, data.len()) };
-        Status::ok(status)
+        let ptr = if data.is_empty() { core::ptr::from_ref(&dummy) } else { data.as_ptr() };
+        // SAFETY: `ptr` is a valid kernel pointer to `data.len()` bytes of initialized memory
+        // within the single allocation of `data` (or points to `dummy` when `data.is_empty()`, in
+        // which case `write_raw` reads 0 bytes). `data` is a shared borrow, so it cannot be
+        // mutated by Rust during the call. (Rust references into memory backed by VMO pages can
+        // only be formed by unsafe code, e.g. through a pinned kernel mapping, which must ensure
+        // that the VMO is not written through other paths while such references are live.)
+        unsafe { self.write_raw(ptr, offset, data.len()) }
     }
 
-    fn read_user_bytes(
+    unsafe fn read_user_bytes(
         &self,
         buffer: UserOutPtr<u8>,
         offset: u64,
         size: usize,
         options: VmObjectReadWriteOptions,
     ) -> (Result<(), Status>, usize) {
-        let mut out_actual = 0usize;
-        // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer, and `out_actual` points
-        // to stack-allocated memory.
-        let status = unsafe {
-            bindings::cpp_vm_object_paged_read_user(
-                self.as_raw(),
-                buffer.as_ptr().cast(),
-                offset,
-                size,
-                options.bits(),
-                &mut out_actual,
-            )
+        self.vmo.assert_canary();
+        // read routine that uses copy_to_user
+        let read_routine = |src: *mut u8,
+                            dest_offset: usize,
+                            copy_len: usize|
+         -> Result<(), UserCopyCaptureFaultsError> {
+            let dst = buffer.element_offset(dest_offset);
+            // SAFETY: By `read_write_internal`'s `# Safety-usable invariant`, `src` points to
+            // `copy_len` readable bytes within a single VMO page's physmap mapping, which the
+            // out-of-line copy assembly tolerates being concurrently accessed through other
+            // mappings (and aliasing `dst`'s physical page), and `dst` is a user pointer. Per
+            // `VmObjectInterface::read_user_bytes`'s `# Safety` contract (plus
+            // `lockdep::assert_no_locks_held()` below), the caller is in blockable thread context
+            // with interrupts enabled and no spinlocks held (only the VMO `CriticalMutex` and any
+            // untracked disjoint outer mutex are held), satisfying `CopyContext::BlockingAllowed`.
+            unsafe {
+                arch_copy_to_user_capture_faults(
+                    dst.as_ptr().cast(),
+                    src.cast(),
+                    copy_len,
+                    CopyContext::BlockingAllowed,
+                )
+            }
         };
-        (Status::ok(status), out_actual)
+
+        // As we may need to perform fault resolution later, ensure our caller is not holding any
+        // locks.
+        lockdep::assert_no_locks_held();
+
+        // SAFETY: `read_routine` only reads `[src, src + copy_len)`, and all
+        // `thread::soft_fault_in_range` preconditions are forwarded from
+        // `VmObjectInterface::read_user_bytes`'s `# Safety` contract.
+        unsafe { self.read_write_internal(offset, size, false, options, read_routine) }
     }
 
-    fn write_user_bytes(
+    unsafe fn write_user_bytes(
         &self,
         buffer: UserInPtr<u8>,
         offset: u64,
@@ -1264,88 +2430,123 @@ impl VmObjectInterface for VmObjectPaged {
         options: VmObjectReadWriteOptions,
         mut on_bytes_transferred: Option<&mut dyn FnMut(u64, usize)>,
     ) -> (Result<(), Status>, usize) {
-        /// # Safety
-        ///
-        /// `ctx` must be a valid non-null pointer to `&mut dyn FnMut(u64, usize)` on the stack for
-        /// the duration of the synchronous FFI call.
-        unsafe extern "C" fn progress_trampoline(ctx: *mut c_void, offset: u64, len: usize) {
-            // SAFETY: `ctx` points to the live `&mut dyn FnMut(u64, usize)` passed below.
-            let cb = unsafe { &mut *ctx.cast::<&mut dyn FnMut(u64, usize)>() };
-            (**cb)(offset, len);
-        }
+        self.vmo.assert_canary();
+        // write routine that uses copy_from_user
+        let base_vmo_offset = offset;
+        let write_routine = |dst: *mut u8,
+                             dest_offset: usize,
+                             copy_len: usize|
+         -> Result<(), UserCopyCaptureFaultsError> {
+            let src = buffer.element_offset(dest_offset);
+            // SAFETY: By `read_write_internal`'s `# Safety-usable invariant`, `dst` points to
+            // `copy_len` writable bytes within a single owned VMO page's physmap mapping, which
+            // the out-of-line copy assembly tolerates being concurrently accessed through other
+            // mappings (and aliasing `src`'s physical page), and `src` is a user pointer. Per
+            // `VmObjectInterface::write_user_bytes`'s `# Safety` contract (plus
+            // `lockdep::assert_no_locks_held()` below), the caller is in blockable thread context
+            // with interrupts enabled and no spinlocks held (only the VMO `CriticalMutex` and any
+            // untracked disjoint outer mutex are held), satisfying `CopyContext::BlockingAllowed`.
+            let copy_result = unsafe {
+                arch_copy_from_user_capture_faults(
+                    dst.cast(),
+                    src.as_ptr().cast(),
+                    copy_len,
+                    CopyContext::BlockingAllowed,
+                )
+            };
 
-        let (progress_cb, ctx): (
-            Option<unsafe extern "C" fn(*mut c_void, u64, usize)>,
-            *mut c_void,
-        ) = match on_bytes_transferred.as_mut() {
-            Some(cb) => (Some(progress_trampoline), core::ptr::from_mut(cb).cast()),
-            None => (None, core::ptr::null_mut()),
+            if copy_result.is_ok()
+                && let Some(cb) = on_bytes_transferred.as_mut()
+            {
+                cb(base_vmo_offset + (dest_offset as u64), copy_len);
+            }
+            copy_result
         };
 
-        let mut out_actual = 0usize;
-        // SAFETY: `self.as_raw()` is a valid `VmObjectPaged` pointer, `out_actual` points to
-        // stack-allocated memory, and `ctx` is null or points to a live callback reference for the
-        // synchronous FFI call.
-        let status = unsafe {
-            bindings::cpp_vm_object_paged_write_user(
-                self.as_raw(),
-                buffer.as_ptr().cast(),
-                offset,
-                size,
-                options.bits(),
-                progress_cb,
-                ctx,
-                &mut out_actual,
-            )
-        };
-        (Status::ok(status), out_actual)
+        // As we may need to perform fault resolution later, ensure our caller is not holding any
+        // locks.
+        lockdep::assert_no_locks_held();
+
+        // SAFETY: `write_routine` only writes `[dst, dst + copy_len)`, and all
+        // `thread::soft_fault_in_range` preconditions are forwarded from
+        // `VmObjectInterface::write_user_bytes`'s `# Safety` contract.
+        unsafe { self.read_write_internal(offset, size, true, options, write_routine) }
     }
 
     fn lookup_pages(
         &self,
         offset: u64,
         len: u64,
-        mut lookup_fn: &mut dyn FnMut(u64, PAddr) -> Status,
+        lookup_fn: &mut dyn FnMut(u64, PAddr) -> Status,
     ) -> Result<(), Status> {
-        /// # Safety
-        ///
-        /// `ctx` must point to a valid `&mut dyn FnMut(u64, PAddr) -> Status` on the stack for the
-        /// duration of the C++ FFI lookup callback.
-        unsafe extern "C" fn lookup_callback_shim(
-            ctx: *mut c_void,
-            offset: u64,
-            paddr: u64,
-        ) -> zx_status_t {
-            // SAFETY: `ctx` is guaranteed by `cpp_vm_object_paged_lookup` to be the non-null
-            // `ctx_ptr` passed below, pointing to a live `&mut dyn FnMut(u64, PAddr) -> Status`.
-            let cb = unsafe { &mut *ctx.cast::<&mut dyn FnMut(u64, PAddr) -> Status>() };
-            (**cb)(offset, paddr.into()).into_raw()
-        }
-
-        let ctx_ptr: *mut c_void = core::ptr::from_mut(&mut lookup_fn).cast();
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and `ctx_ptr` remains valid for
-        // the duration of the synchronous FFI call.
-        let status = unsafe {
-            bindings::cpp_vm_object_paged_lookup(
-                self.as_raw(),
-                offset,
-                len,
-                ctx_ptr,
-                Some(lookup_callback_shim),
-            )
+        self.vmo.assert_canary();
+        let Some(cow_range) = self.get_cow_range(offset, len) else {
+            return Err(Status::OUT_OF_RANGE);
         };
-        Status::ok(status)
+
+        ksync::lock!(let guard = self.lock());
+        let undo_offset = self.cow_range.offset;
+        self.cow_pages.lookup_locked(guard.token(), cow_range, |offset, pa| {
+            // Need to undo the parent offset before forwarding to `lookup_fn`, which is ignorant
+            // of slices.
+            lookup_fn(offset - undo_offset, pa)
+        })
     }
 
     fn lookup_contiguous(&self, offset: u64, len: u64) -> Result<PAddr, Status> {
-        let mut paddr = 0;
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and `paddr` points to valid
-        // stack storage for writing.
-        let status = unsafe {
-            bindings::cpp_vm_object_paged_lookup_contiguous(self.as_raw(), offset, len, &mut paddr)
+        self.vmo.assert_canary();
+
+        // We should consider having the callers round up to page boundaries and then check whether
+        // the length is page-aligned.
+        if len == 0 || !::page::is_page_rounded(offset as usize) {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        ksync::lock!(let guard = self.lock());
+
+        // SAFETY: `guard` holds `self`'s own VMO lock.
+        let Some(cow_range) =
+            (unsafe { self.get_cow_range_size_check_locked(guard.token(), offset, len) })
+        else {
+            return Err(Status::OUT_OF_RANGE);
         };
-        Status::ok(status)?;
-        Ok(PAddr(paddr))
+
+        if !self.is_contiguous() && cow_range.len != (::page::SIZE as u64) {
+            core::hint::cold_path();
+            // Multi-page lookup only supported for contiguous VMOs.
+            return Err(Status::BAD_STATE);
+        }
+
+        // Verify that all pages are present, and assert that the present pages are contiguous
+        // since we only support `len > page::SIZE` for contiguous VMOs. The state is kept in a
+        // single struct so the closure captures one pointer rather than one per variable.
+        struct State {
+            first_offset: u64,
+            first_paddr: PAddr,
+            count: u64,
+        }
+        let mut state = State { first_offset: 0, first_paddr: PAddr(0), count: 0 };
+        // A `move` closure captures `st` itself rather than each field it accesses.
+        let st = &mut state;
+        // This has to work for child slices with non-zero `cow_range.offset` also, which means
+        // even if all pages are present, the first `cur_offset` can be `offset +
+        // cow_range.offset`.
+        let status =
+            self.cow_pages.lookup_locked(guard.token(), cow_range, move |cur_offset, pa| {
+                if st.count == 0 {
+                    st.first_offset = cur_offset;
+                    st.first_paddr = pa;
+                }
+                st.count += 1;
+                assert!(st.first_paddr.0 + ((cur_offset - st.first_offset) as usize) == pa.0);
+                Status::NEXT
+            });
+        assert!(status.is_ok());
+        if state.count != cow_range.len / (::page::SIZE as u64) {
+            return Err(Status::NOT_FOUND);
+        }
+        Ok(state.first_paddr)
     }
 
     fn take_pages(
@@ -1389,16 +2590,15 @@ impl VmObjectInterface for VmObjectPaged {
         len: u64,
         error_status: Status,
     ) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`.
-        let status = unsafe {
-            bindings::cpp_vm_object_paged_fail_page_requests(
-                self.as_raw(),
-                offset,
-                len,
-                error_status.into_raw(),
-            )
-        };
-        Status::ok(status)
+        ksync::lock!(let guard = self.lock());
+        if let Some(cow_range) = self.get_cow_range(offset, len) {
+            return self.cow_pages.fail_page_requests_locked(
+                guard.token(),
+                cow_range,
+                error_status,
+            );
+        }
+        Err(Status::OUT_OF_RANGE)
     }
 
     fn dirty_pages(&self, offset: u64, len: u64) -> Result<(), Status> {
@@ -1412,38 +2612,26 @@ impl VmObjectInterface for VmObjectPaged {
         &self,
         offset: u64,
         len: u64,
-        mut dirty_range_fn: &mut dyn FnMut(u64, u64, bool) -> Result<(), Status>,
+        dirty_range_fn: &mut dyn FnMut(u64, u64, bool) -> Result<(), Status>,
     ) -> Result<(), Status> {
-        /// # Safety
-        ///
-        /// `ctx` must point to a valid `&mut dyn FnMut(u64, u64, bool) -> Result<(), Status>` on
-        /// the stack for the duration of the C++ FFI callback.
-        unsafe extern "C" fn dirty_range_callback_shim(
-            ctx: *mut c_void,
-            range_offset: u64,
-            range_len: u64,
-            range_is_zero: bool,
-        ) -> zx_status_t {
-            // SAFETY: `ctx` is guaranteed by `cpp_vm_object_paged_enumerate_dirty_ranges` to be the
-            // non-null `ctx_ptr` passed below.
-            let cb =
-                unsafe { &mut *ctx.cast::<&mut dyn FnMut(u64, u64, bool) -> Result<(), Status>>() };
-            Status::result_into_raw((**cb)(range_offset, range_len, range_is_zero))
+        ksync::lock!(let guard = self.lock());
+        if let Some(cow_range) = self.get_cow_range(offset, len) {
+            let undo_offset = self.cow_range.offset;
+            // Need to wrap the callback to translate the cow pages offsets back into offsets as
+            // seen by this object.
+            return self.cow_pages.enumerate_dirty_ranges_locked(
+                guard.token(),
+                cow_range,
+                |range_offset, range_len, range_is_zero| {
+                    // `Ok(())` corresponds to `ZX_OK`, which terminates the walk cleanly, matching
+                    // `Status::STOP`.
+                    dirty_range_fn(range_offset - undo_offset, range_len, range_is_zero)
+                        .err()
+                        .unwrap_or(Status::STOP)
+                },
+            );
         }
-
-        let ctx_ptr: *mut c_void = core::ptr::from_mut(&mut dirty_range_fn).cast();
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and `ctx_ptr` remains valid for
-        // the synchronous FFI call.
-        let status = unsafe {
-            bindings::cpp_vm_object_paged_enumerate_dirty_ranges(
-                self.as_raw(),
-                offset,
-                len,
-                ctx_ptr,
-                Some(dirty_range_callback_shim),
-            )
-        };
-        Status::ok(status)
+        Err(Status::OUT_OF_RANGE)
     }
 
     fn query_pager_vmo_stats(&self, reset: bool) -> Result<zx_pager_vmo_stats_t, Status> {
@@ -1452,18 +2640,29 @@ impl VmObjectInterface for VmObjectPaged {
     }
 
     fn writeback_begin(&self, offset: u64, len: u64, is_zero_range: bool) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`.
-        let status = unsafe {
-            bindings::cpp_vm_object_paged_writeback_begin(self.as_raw(), offset, len, is_zero_range)
-        };
-        Status::ok(status)
+        ksync::lock!(let mut guard = self.lock());
+        if let Some(cow_range) = self.get_cow_range(offset, len) {
+            // SAFETY: `guard` holds `self`'s own VMO lock, which is `self.cow_pages`'s lock.
+            return unsafe {
+                self.cow_pages.writeback_begin_locked(
+                    guard.as_mut().token_mut(),
+                    cow_range,
+                    is_zero_range,
+                )
+            };
+        }
+        Err(Status::OUT_OF_RANGE)
     }
 
     fn writeback_end(&self, offset: u64, len: u64) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`.
-        let status =
-            unsafe { bindings::cpp_vm_object_paged_writeback_end(self.as_raw(), offset, len) };
-        Status::ok(status)
+        ksync::lock!(let mut guard = self.lock());
+        if let Some(cow_range) = self.get_cow_range(offset, len) {
+            // SAFETY: `guard` holds `self`'s own VMO lock, which is `self.cow_pages`'s lock.
+            return unsafe {
+                self.cow_pages.writeback_end_locked(guard.as_mut().token_mut(), cow_range)
+            };
+        }
+        Err(Status::OUT_OF_RANGE)
     }
 
     fn hint_range(&self, offset: u64, len: u64, hint: EvictionHint) -> Result<(), Status> {
@@ -1474,10 +2673,14 @@ impl VmObjectInterface for VmObjectPaged {
     }
 
     fn commit_high_priority_pages(&self, offset: u64, len: u64) {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`.
-        unsafe {
-            bindings::cpp_vm_object_paged_commit_high_priority_pages(self.as_raw(), offset, len)
+        {
+            ksync::lock!(let guard = self.lock());
+            if !self.cow_pages.is_high_memory_priority_locked(guard.token()) {
+                return;
+            }
         }
+        // Ignore the result of the prefetch, high priority commit is best effort.
+        let _ = self.prefetch_range(offset, len);
     }
 
     fn set_user_stream_size(&self, ssm: Option<RefPtr<StreamSizeManager>>) {
@@ -1509,10 +2712,12 @@ impl VmObjectInterface for VmObjectPaged {
     }
 
     fn debug_lookup_depth(&self) -> u32 {
-        ksync::lock!(let guard = self.cow_pages().lock());
+        ksync::lock!(let guard = self.lock_ordered());
         self.cow_pages().debug_lookup_depth_locked(guard.token())
     }
 
+    #[cold]
+    #[inline(never)]
     fn dump(&self, depth: u32, verbose: bool) {
         // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer.
         unsafe {
@@ -1520,20 +2725,195 @@ impl VmObjectInterface for VmObjectPaged {
         }
     }
 
-    fn cache_op(&self, offset: u64, len: u64, op: CacheOpType) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer.
-        let status =
-            unsafe { bindings::cpp_vm_object_paged_cache_op(self.as_raw(), offset, len, op) };
-        Status::ok(status)
+    unsafe fn cache_op(&self, offset: u64, len: u64, op: CacheOpType) -> Result<(), Status> {
+        self.vmo.assert_canary();
+        if len == 0 {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        ksync::lock!(let guard = self.lock_ordered());
+
+        // verify that the range is within the object
+        // SAFETY: `guard` holds `self`'s own VMO lock.
+        let Some(cow_range) =
+            (unsafe { self.get_cow_range_size_check_locked(guard.token(), offset, len) })
+        else {
+            return Err(Status::OUT_OF_RANGE);
+        };
+
+        // This cannot overflow as we already checked the range.
+        let cow_end = cow_range.end();
+        let cow_offset = cow_range.offset;
+
+        // For syncing instruction caches there may be work that is more efficient to batch
+        // together, and so we use an abstract consistency manager to optimize it for the given
+        // architecture.
+        let mut sync_cm = ArchVmICacheConsistencyManager::new();
+
+        let lookup_fn = |page_offset: u64, pa: PAddr| {
+            // This cannot overflow due to the maximum possible size of a VMO.
+            let page_end = page_offset + (::page::SIZE as u64);
+
+            // Determine our start and end in terms of vmo offset
+            let start = core::cmp::max(page_offset, cow_offset);
+            let end = core::cmp::min(cow_end, page_end);
+
+            // Translate to inter-page offset
+            debug_assert!(start >= page_offset);
+            let op_start_offset = start - page_offset;
+            debug_assert!(op_start_offset < (::page::SIZE as u64));
+
+            debug_assert!(end > start);
+            let op_len = end - start;
+
+            // SAFETY: Early CPU and cache feature init has completed for any live `VmObjectPaged`.
+            // By `lookup_readable_locked`'s `# Safety-usable invariant`, `pa` is a
+            // `page::SIZE`-aligned PMM-managed RAM page mapped in the kernel physmap that stays
+            // live while its owner's lock is held for this callback, and `page_offset` is
+            // `page::SIZE`-aligned and intersects `cow_range`, so `op_start_offset < page::SIZE`
+            // and `0 < op_len <= page::SIZE - op_start_offset`. Thus
+            // `[pa + op_start_offset, pa + op_start_offset + op_len)` is a non-empty subrange of a
+            // single physmap page. Because architectural cache line sizes and the cache writeback
+            // granule (`CWG`, at most 2 KiB on arm64) are powers of two `<= page::SIZE` (4 KiB),
+            // outward alignment stays strictly within that page without wrapping `usize`.
+            // Soundness of `CacheOpType::Invalidate` (discarding dirty data across that granule)
+            // is forwarded from `VmObjectInterface::cache_op`'s `# Safety`; other `CacheOpType`
+            // variants never discard dirty data.
+            unsafe {
+                VmObject::cache_op_phys(
+                    PAddr(pa.0 + (op_start_offset as usize)),
+                    op_len,
+                    op,
+                    &mut sync_cm,
+                );
+            }
+            Status::NEXT
+        };
+        self.cow_pages.lookup_readable_locked(guard.token(), cow_range, lookup_fn)
     }
 
     unsafe fn set_mapping_cache_policy(&self, cache_policy: ArchMmuFlags) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer, and the caller upholds
-        // cache policy appropriateness.
-        let status = unsafe {
-            bindings::cpp_vm_object_paged_set_mapping_cache_policy(self.as_raw(), cache_policy)
-        };
-        Status::ok(status)
+        // Is it a valid cache flag?
+        if (cache_policy as u32) & !ZX_CACHE_POLICY_MASK != 0 {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        'locked: {
+            ksync::lock!(let mut guard = self.lock());
+            let token = guard.as_mut().token_mut();
+
+            // conditions for allowing the cache policy to be set:
+            // 1) vmo has no pinned pages
+            // 2) vmo has no mappings
+            // 3) vmo has no children
+            // 4) vmo is not a child
+            if self.cow_pages.pinned_page_count_locked(token) > 0 {
+                core::hint::cold_path();
+                break 'locked Err(Status::BAD_STATE);
+            }
+
+            // SAFETY: `token` witnesses `self`'s own VMO lock.
+            if unsafe { self.vmo.num_mappings_locked(token) } != 0 {
+                core::hint::cold_path();
+                break 'locked Err(Status::BAD_STATE);
+            }
+
+            // The `ChildListLock` needs to be held to inspect the children/parent pointers, however
+            // we do not need to hold it over the remainder of this method as the main VMO lock is
+            // held, and creating a new child happens under that lock as well since the creation
+            // path must, in a single lock acquisition, be checking `cache_policy` and creating the
+            // child.
+            let has_children_or_parent = {
+                ksync::lock!(let child_guard = self.vmo.child_list_lock().lock());
+                let child_token = child_guard.token();
+
+                // SAFETY: `child_token` witnesses the singleton `VmObject::ChildListLock`, which
+                // guards the children list and `self.parent`.
+                unsafe {
+                    self.vmo.has_children_locked(child_token)
+                        || self.parent.get(child_token).is_some()
+                }
+            };
+            if has_children_or_parent {
+                core::hint::cold_path();
+                break 'locked Err(Status::BAD_STATE);
+            }
+
+            // Forbid if there are references, or if this object is a reference itself. We do not
+            // want cache policies to diverge across references. Note that this check is required in
+            // addition to the `children_list` and `parent` check, because it is possible for a
+            // non-reference parent to go away, which will trigger the election of a reference as
+            // the new owner for the remaining `reference_list`, and also reset `parent`.
+            //
+            // SAFETY: `token` witnesses `self`'s own VMO lock, which guards `self.reference_list`.
+            if !unsafe { self.reference_list.get(token) }.is_empty() {
+                core::hint::cold_path();
+                break 'locked Err(Status::BAD_STATE);
+            }
+            if self.is_reference() {
+                core::hint::cold_path();
+                break 'locked Err(Status::BAD_STATE);
+            }
+
+            // Forbid if the underlying `VmCowPages` still has a parent or children. Even if
+            // `children_list` is empty and `parent` is `None`, `cow_pages` can still have a hidden
+            // parent (e.g., when a hidden parent merge was skipped due to a pending child range
+            // update or OOM, or when siblings still share a hidden parent after their original
+            // parent closed).
+            if self.cow_pages.has_parent_locked(token)
+                || !self.cow_pages.has_no_children_locked(token)
+            {
+                core::hint::cold_path();
+                break 'locked Err(Status::BAD_STATE);
+            }
+
+            // It does not make sense for a pager-backed or discardable VMO to be uncached.
+            if self.is_user_pager_backed() || self.is_discardable() {
+                // SAFETY: `token` witnesses `self`'s own VMO lock.
+                debug_assert!(
+                    unsafe { self.vmo.get_mapping_cache_policy_locked(token) }
+                        == ARCH_MMU_FLAG_CACHED
+                );
+                if cache_policy == ARCH_MMU_FLAG_CACHED {
+                    break 'locked Ok(());
+                }
+                core::hint::cold_path();
+                break 'locked Err(Status::BAD_STATE);
+            }
+
+            // Set the cache policy before informing the `VmCowPages`, as it may make decisions
+            // based on the final cache policy.
+            // SAFETY: `token` witnesses exclusive ownership of `self`'s own VMO lock,
+            // `cache_policy` was verified above to contain only bits within `ZX_CACHE_POLICY_MASK`,
+            // `self` was verified above to have no active mappings, children, or parent, and
+            // cache-policy soundness for future mappings is forwarded from
+            // `VmObjectInterface::set_mapping_cache_policy`'s `# Safety` contract.
+            unsafe {
+                self.vmo.set_cache_policy_locked(token, cache_policy);
+            }
+
+            // Asks the cow pages to perform any internal transitions and, most importantly, clean
+            // and invalidate any committed pages. In the case of going from cached->uncached the
+            // clean+invalidate ensures that any modifications are cleaned back to RAM so that an
+            // uncached mapping sees any modifications made prior to changing the cache policy. When
+            // going from uncached->cached due to the cached physmap there could be cache lines that
+            // hold stale data of the pages that were modified via an uncached mapping. As these
+            // cache lines are, by definition, clean, a clean+invalidate will simply invalidate them
+            // and not write them back, ensuring that a future access via a cached mapping sees the
+            // up to date value.
+            // Note that uncached here refers to any of the uncached policies: device, write
+            // combining, etc. Transitioning between different uncached policies does not require a
+            // cache operation for correctness, but it is also harmless and not a case we attempt to
+            // optimize for.
+            // SAFETY: `token` witnesses `self`'s own VMO lock, which is `self.cow_pages`'s lock.
+            unsafe {
+                self.cow_pages.finish_cache_policy_transition_locked(token);
+            }
+
+            Ok(())
+        }
     }
 
     fn create_clone(
@@ -1654,42 +3034,61 @@ impl VmObjectInterface for VmObjectPaged {
         pf_flags: u32,
         page_request: Option<Pin<&MultiPageRequest>>,
     ) -> Result<(VmPagePtr, PAddr), Status> {
-        let req_ptr = match page_request {
-            Some(req) => req.as_raw(),
-            None => core::ptr::null_mut(),
-        };
-        let mut page_ptr = core::ptr::null_mut();
-        let mut paddr: zx_types::zx_paddr_t = 0;
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and `page_ptr` and `paddr`
-        // point to stack storage valid for writing. By the `VmObjectInterface::get_page` `# Safety`
-        // contract, whenever any `FAULT_MASK` bit is set, `req_ptr` is non-null and points to a
-        // pinned `MultiPageRequest` holding no conflicting active request.
-        let status = unsafe {
-            bindings::cpp_vm_object_paged_get_page(
-                self.as_raw(),
-                offset,
-                pf_flags,
-                req_ptr,
-                &mut page_ptr,
-                &mut paddr,
-            )
-        };
-        Status::ok(status)?;
-        // SAFETY: `page_ptr` points to a live `vm_page_t` returned by `GetPage` on `ZX_OK`.
-        let page = unsafe { VmPagePtr::from_ffi(page_ptr) }.expect("page pointer is non-null");
-        Ok((page, PAddr(paddr)))
+        if (pf_flags & fault::flag::FAULT_MASK) != 0 {
+            // SAFETY: `pf_flags` has `FAULT_MASK` set, so the caller guarantees `page_request`
+            // satisfies `VmObjectInterface::get_page`'s `# Safety` contract.
+            return unsafe { self.get_page_fault(offset, pf_flags, page_request) };
+        }
+
+        let write = (pf_flags & fault::flag::WRITE) != 0;
+        // Non-faulting lookups never use `DeferredOps`, so skip constructing it (which may walk to
+        // the root and acquire the page source's paged VMO lock).
+        'locked: {
+            ksync::lock!(let mut guard = self.lock_ordered());
+            // SAFETY: `guard` holds `self`'s own VMO lock via `lock_ordered()`, `self.cow_pages`
+            // is `LifeCycle::Alive` and not a hidden node by `self.cow_pages`'s safety invariant,
+            // and `page::SIZE` is page-aligned and non-zero.
+            stack_try_pin_init!(let cursor = unsafe {
+                self.get_lookup_cursor_locked(
+                    guard.as_mut().token_mut(),
+                    offset,
+                    ::page::SIZE as u64,
+                )
+            });
+            let mut cursor = match cursor {
+                Ok(cursor) => cursor,
+                Err(err) => {
+                    core::hint::cold_path();
+                    break 'locked Err(err);
+                }
+            };
+            // Hardware faults are considered to update access times separately, all other lookup
+            // reasons should do the default update of access time.
+            if (pf_flags & fault::flag::HW_FAULT) != 0 {
+                cursor.as_mut().disable_mark_accessed();
+            }
+            match cursor.as_mut().maybe_page(write) {
+                Some(p) => {
+                    // SAFETY: `p` was returned by `cursor.maybe_page`, so by its `# Safety-usable
+                    // invariant` it is a valid committed `VmPage` while `cursor` holds the owner's
+                    // lock.
+                    Ok((p, unsafe { p.paddr() }))
+                }
+                None => Err(Status::NOT_FOUND),
+            }
+        }
     }
 
     fn get_page_blocking(&self, offset: u64, pf_flags: u32) -> Result<(VmPagePtr, PAddr), Status> {
         // TODO(https://fxbug.dev/42175933): Enforce no locks held as this might wait whilst
         // holding a lock.
-        pin_init::stack_pin_init!(let page_request = MultiPageRequest::new());
+        stack_pin_init!(let page_request = MultiPageRequest::new());
         loop {
             // SAFETY: `page_request` is unconditionally `Some` and points to a stack-pinned
             // `MultiPageRequest` constructed with `early_wake = false` and no active request. The
             // loop only repeats after `Err(Status::SHOULD_WAIT)` and a successful `wait(true)`,
             // which completes and clears the active request when `early_wake` is false. Any other
-            // result (including a hypothetical `Status::NEXT`, which `VmObjectPaged::GetPage` /
+            // result (including a hypothetical `Status::NEXT`, which `VmObjectPaged::get_page` /
             // `LookupCursor::require_page` cannot produce because single-page requests are not
             // batched) exits the loop immediately and drops `page_request` (cancelling any active
             // request), so an unfinalized batched request cannot persist across iterations.
@@ -1710,35 +3109,28 @@ impl VmObjectInterface for VmObjectPaged {
         if self.is_reference() { None } else { self.cow_pages().get_page_source_koid() }
     }
 
-    fn get_attributed_memory_in_range(&self, offset: u64, len: u64) -> AttributionCounts {
-        let mut counts = MaybeUninit::<AttributionCounts>::uninit();
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and `counts` is valid for
-        // writing.
+    fn get_attributed_memory_in_range(
+        &self,
+        offset_bytes: u64,
+        len_bytes: u64,
+    ) -> AttributionCounts {
+        ksync::lock!(let guard = self.lock_ordered());
+        // SAFETY: `guard` holds `self`'s own VMO lock.
         unsafe {
-            bindings::cpp_vm_object_paged_get_attributed_memory_in_range(
-                self.as_raw(),
-                offset,
-                len,
-                counts.as_mut_ptr().cast(),
-            );
+            self.get_attributed_memory_in_range_locked(guard.token(), offset_bytes, len_bytes)
         }
-        // SAFETY: `cpp_vm_object_paged_get_attributed_memory_in_range` initialized `counts`.
-        unsafe { counts.assume_init() }
     }
 
     fn get_attributed_memory_in_reference_owner(&self) -> AttributionCounts {
-        let mut counts = MaybeUninit::<AttributionCounts>::uninit();
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and `counts` is valid for
-        // writing.
-        unsafe {
-            bindings::cpp_vm_object_paged_get_attributed_memory_in_reference_owner(
-                self.as_raw(),
-                counts.as_mut_ptr().cast(),
-            );
-        }
-        // SAFETY: `cpp_vm_object_paged_get_attributed_memory_in_reference_owner` initialized
-        // `counts`.
-        unsafe { counts.assume_init() }
+        debug_assert!(self.is_reference());
+        ksync::lock!(let guard = self.lock_ordered());
+        // SAFETY: `guard` holds `self`'s own VMO lock.
+        let size = unsafe { self.size_locked(guard.token()) };
+        let cow_range = self.get_cow_range(0, size);
+        self.cow_pages.get_attributed_memory_in_range_locked(
+            guard.token(),
+            cow_range.expect("0..size_locked must fit in cow_range"),
+        )
     }
 
     fn get_attributed_memory(&self) -> AttributionCounts {
@@ -1798,19 +3190,95 @@ unsafe impl Recyclable for VmObjectPaged {
     }
 }
 
+/// Unpins pages of an `ALWAYS_PINNED` `VmObjectPaged` during destruction
+/// (`VmObjectPaged::DestructorHelper`).
+///
+/// # Safety
+///
+/// `vmo` must point to a `VmObjectPaged` in `~VmObjectPaged()` whose members have not yet been
+/// destroyed, with no locks held. This function never calls `RefPtr::from_ref` or
+/// `RefPtr::add_ref` on `vmo`.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/vm/vm_object_paged.cc`.
+#[unsafe(no_mangle)]
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn rust_vm_object_paged_unpin_always_pinned_on_destroy(vmo: &VmObjectPaged) {
+    vmo.unpin_always_pinned_on_destroy();
+}
+
+/// Writes `vmo`'s attributed memory counts for `[offset_bytes, offset_bytes + len_bytes)` into
+/// `*out` (`VmObjectPaged::GetAttributedMemoryInRange`).
+///
+/// `vmo` may have a zero refcount (C++ callers iterate the global VMO list under its lock), so this
+/// never calls `RefPtr::from_ref` or `RefPtr::add_ref`. `*out` is only written, never read.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/vm/vm_object_paged.cc`.
+#[unsafe(no_mangle)]
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_vm_object_paged_get_attributed_memory_in_range(
+    vmo: &VmObjectPaged,
+    offset_bytes: u64,
+    len_bytes: u64,
+    out: &mut MaybeUninit<AttributionCounts>,
+) {
+    out.write(vmo.get_attributed_memory_in_range(offset_bytes, len_bytes));
+}
+
+/// Writes the attributed memory counts in `vmo`'s reference owner into `*out`
+/// (`VmObjectPaged::GetAttributedMemoryInReferenceOwner`).
+///
+/// `vmo` may have a zero refcount (C++ callers iterate the global VMO list under its lock), so this
+/// never calls `RefPtr::from_ref` or `RefPtr::add_ref`. `*out` is only written, never read.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/vm/vm_object_paged.cc`.
+#[unsafe(no_mangle)]
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_vm_object_paged_get_attributed_memory_in_reference_owner(
+    vmo: &VmObjectPaged,
+    out: &mut MaybeUninit<AttributionCounts>,
+) {
+    out.write(vmo.get_attributed_memory_in_reference_owner());
+}
+
+/// Writes the attributed memory counts in `vmo`'s reference owner for `[offset, offset + len)` into
+/// `*out` (`VmObjectPaged::GetAttributedMemoryRangeInReferenceOwner`).
+///
+/// `vmo` may have a zero refcount (C++ callers iterate the global VMO list under its lock), so this
+/// never calls `RefPtr::from_ref` or `RefPtr::add_ref`. `*out` is only written, never read.
+// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
+// `zircon/kernel/vm/vm_object_paged.cc`.
+#[unsafe(no_mangle)]
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_vm_object_paged_get_attributed_memory_range_in_reference_owner(
+    vmo: &VmObjectPaged,
+    offset: u64,
+    len: u64,
+    out: &mut MaybeUninit<AttributionCounts>,
+) {
+    out.write(vmo.get_attributed_memory_range_in_reference_owner(offset, len));
+}
+
 /// Kernel unit tests for native `VmObjectPaged` fields and accessors.
 #[cfg(ktest)]
 #[unittest::suite(name = "vm_object_paged_tests")]
 mod tests {
     use super::{
-        ChildType, Resizability, SnapshotType, StreamSizeManager, VmCowRange, VmObject,
-        VmObjectInterface, VmObjectInterfaceExt, VmObjectPaged,
+        AttributionCounts, ChildType, Resizability, SnapshotType, StreamSizeManager, VmCowRange,
+        VmObject, VmObjectInterface, VmObjectInterfaceExt, VmObjectPaged,
+        rust_vm_object_paged_get_attributed_memory_in_range,
+        rust_vm_object_paged_get_attributed_memory_in_reference_owner,
+        rust_vm_object_paged_get_attributed_memory_range_in_reference_owner,
     };
     use crate::vm::pmm::ALLOC_FLAG_ANY;
     use crate::vm::scanner::AutoVmScannerDisable;
+    use core::mem::MaybeUninit;
     use fbl::{HasRefCount, RefPtr};
     use page::SIZE as PAGE_SIZE_USIZE;
-    use unittest::{expect_eq, expect_false, expect_true, unwrap_ok, unwrap_some};
+    use unittest::{expect_eq, expect_false, expect_ok, expect_true, unwrap_ok, unwrap_some};
 
     const PAGE_SIZE: u64 = PAGE_SIZE_USIZE as u64;
 
@@ -2030,5 +3498,131 @@ mod tests {
         drop(clone);
         drop(slice_cow);
         drop(parent_cow);
+    }
+
+    /// Tests ported `VmObjectPaged` helpers and FFI trampolines.
+    #[test]
+    fn vm_object_paged_ported_methods_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Verify empty-slice `read` / `write` succeed on cached VMOs (passing a valid kernel stack
+        // pointer to `read_raw` / `write_raw`), plus normal round-trip write/read/zero.
+        let rw_vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 3 * PAGE_SIZE));
+        expect_ok!(rw_vmo.write(0, &[]));
+        let mut empty_buf: [MaybeUninit<u8>; 0] = [];
+        expect_eq!(unwrap_ok!(rw_vmo.read(0, &mut empty_buf)).len(), 0);
+        let payload = [0xabu8; 16];
+        expect_ok!(rw_vmo.write(PAGE_SIZE + 8, &payload));
+        let mut out_buf = [MaybeUninit::<u8>::uninit(); 16];
+        expect_true!(unwrap_ok!(rw_vmo.read(PAGE_SIZE + 8, &mut out_buf)) == payload.as_slice());
+
+        // Verify attribution queries and their FFI trampolines on owner vs reference child.
+        let mut counts = MaybeUninit::<AttributionCounts>::uninit();
+        rust_vm_object_paged_get_attributed_memory_in_range(&rw_vmo, 0, 3 * PAGE_SIZE, &mut counts);
+        // SAFETY: The trampoline unconditionally initializes `counts`.
+        expect_eq!(unsafe { counts.assume_init() }.uncompressed_bytes, PAGE_SIZE as usize);
+        expect_eq!(rw_vmo.get_attributed_memory_in_range(u64::MAX, 1).uncompressed_bytes, 0);
+
+        let (ref_base, _) =
+            unwrap_ok!(rw_vmo.create_child_reference(Resizability::NonResizable, 0, 0, false));
+        let reference = unwrap_some!(VmObject::downcast_paged(ref_base));
+        let mut counts = MaybeUninit::<AttributionCounts>::uninit();
+        rust_vm_object_paged_get_attributed_memory_in_range(
+            &reference,
+            0,
+            3 * PAGE_SIZE,
+            &mut counts,
+        );
+        // SAFETY: The trampoline unconditionally initializes `counts`.
+        expect_eq!(unsafe { counts.assume_init() }.uncompressed_bytes, 0);
+
+        let mut counts = MaybeUninit::<AttributionCounts>::uninit();
+        rust_vm_object_paged_get_attributed_memory_in_reference_owner(&reference, &mut counts);
+        // SAFETY: The trampoline unconditionally initializes `counts`.
+        expect_eq!(unsafe { counts.assume_init() }.uncompressed_bytes, PAGE_SIZE as usize);
+
+        let mut counts = MaybeUninit::<AttributionCounts>::uninit();
+        rust_vm_object_paged_get_attributed_memory_range_in_reference_owner(
+            &reference,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            &mut counts,
+        );
+        // SAFETY: The trampoline unconditionally initializes `counts`.
+        expect_eq!(unsafe { counts.assume_init() }.uncompressed_bytes, PAGE_SIZE as usize);
+        let mut counts = MaybeUninit::<AttributionCounts>::uninit();
+        rust_vm_object_paged_get_attributed_memory_range_in_reference_owner(
+            &reference,
+            0,
+            PAGE_SIZE,
+            &mut counts,
+        );
+        // SAFETY: The trampoline unconditionally initializes `counts`.
+        expect_eq!(unsafe { counts.assume_init() }.uncompressed_bytes, 0);
+
+        // Verify sub-page `zero_range` zeroes the previously written bytes.
+        expect_ok!(rw_vmo.zero_range(PAGE_SIZE + 8, 16));
+        expect_true!(unwrap_ok!(rw_vmo.read(PAGE_SIZE + 8, &mut out_buf)) == [0u8; 16].as_slice());
+
+        // Exercise unaligned prefix/body/suffix combinations in `racy_copy_to_page`,
+        // `racy_copy_from_page`, and `racy_zero`, including writing directly from a `.rodata`
+        // static slice and verifying surrounding sentinel bytes remain untouched.
+        static RODATA_PATTERN: [u8; 32] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
+            0x1d, 0x1e, 0x1f, 0x20,
+        ];
+        let sentinel = [0x5au8; 64];
+        for &(vmo_off, src_off, copy_len) in
+            &[(1u64, 0usize, 1usize), (3, 1, 5), (7, 2, 17), (8, 3, 23), (5, 0, 29), (9, 1, 8)]
+        {
+            expect_ok!(rw_vmo.write(0, &sentinel));
+            let expected_slice = &RODATA_PATTERN[src_off..src_off + copy_len];
+            expect_ok!(rw_vmo.write(vmo_off, expected_slice));
+
+            let mut full_buf = [MaybeUninit::<u8>::uninit(); 64];
+            let full = unwrap_ok!(rw_vmo.read(0, &mut full_buf));
+            for (i, &b) in full.iter().enumerate() {
+                let off = i as u64;
+                let exp = if off >= vmo_off && off < vmo_off + (copy_len as u64) {
+                    expected_slice[(off - vmo_off) as usize]
+                } else {
+                    0x5au8
+                };
+                expect_eq!(b, exp);
+            }
+
+            // Read back directly into an unaligned subslice of `MaybeUninit<u8>`.
+            let mut sub_buf = [MaybeUninit::<u8>::uninit(); 40];
+            let read_back = unwrap_ok!(rw_vmo.read(vmo_off, &mut sub_buf[3..3 + copy_len]));
+            expect_true!(read_back == expected_slice);
+
+            // Zero only `[vmo_off, vmo_off + copy_len)` and verify sentinels are preserved.
+            expect_ok!(rw_vmo.zero_range(vmo_off, copy_len as u64));
+            let full_after_zero = unwrap_ok!(rw_vmo.read(0, &mut full_buf));
+            for (i, &b) in full_after_zero.iter().enumerate() {
+                let off = i as u64;
+                let exp =
+                    if off >= vmo_off && off < vmo_off + (copy_len as u64) { 0u8 } else { 0x5au8 };
+                expect_eq!(b, exp);
+            }
+        }
+
+        // Exercise `rust_vm_object_paged_unpin_always_pinned_on_destroy` on both paths: a non-empty
+        // `ALWAYS_PINNED` VMO (which unpins its pages on drop) and a zero-sized `ALWAYS_PINNED`
+        // creation whose `CommitRangePinned(0, 0, true)` fails and tears down the newly created
+        // VMO via the zero-pinned-pages path.
+        let always_pinned = unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            VmObjectPaged::ALWAYS_PINNED,
+            2 * PAGE_SIZE
+        ));
+        expect_true!(always_pinned.debug_is_range_pinned(0, 2 * PAGE_SIZE));
+        drop(always_pinned);
+
+        expect_true!(matches!(
+            VmObjectPaged::create(ALLOC_FLAG_ANY, VmObjectPaged::ALWAYS_PINNED, 0),
+            Err(Status::INVALID_ARGS)
+        ));
     }
 }

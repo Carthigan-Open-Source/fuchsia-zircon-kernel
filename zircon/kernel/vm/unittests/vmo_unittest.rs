@@ -1713,7 +1713,7 @@ mod vmo_rs {
             let status = vmo.decommit_range(0, 4 * PAGE_SIZE);
             if !is_ppb_enabled {
                 assert_eq!(Status::result_into_raw(status), Status::NOT_SUPPORTED.into_raw());
-                // No change because DecommitRange() failed (as expected).
+                // No change because decommit_range() failed (as expected).
                 debug_assert_eq!(
                     expected_attribution_counts.uncompressed_bytes,
                     4 * PAGE_SIZE_USIZE
@@ -5020,7 +5020,7 @@ mod vmo_rs {
         assert_eq!(Status::result_into_raw(vmo.map(|_| ())), Status::INVALID_ARGS.into_raw());
     }
 
-    /// Verify that LookupReadableLocked works for a simple VMO with all pages committed.
+    /// Verify that lookup_readable_locked works for a simple VMO with all pages committed.
     #[test]
     fn vmo_lookup_readable_simple_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
@@ -5048,10 +5048,10 @@ mod vmo_rs {
         expect_eq!(page_count, pages_seen);
     }
 
-    /// Tests that LookupReadableLocked works when a parent VMO lookup segment is split.
+    /// Tests that lookup_readable_locked works when a parent VMO lookup segment is split.
     #[test]
     fn vmo_lookup_readable_clone_test() {
-        // Verify that LookupReadableLocked works when a parent VMO lookup segment is
+        // Verify that lookup_readable_locked works when a parent VMO lookup segment is
         // immediately followed by a page committed locally in the clone VMO (which splits
         // the parent lookup). This is a regression test for https://fxbug.dev/513654391.
         let _scanner_disable = AutoVmScannerDisable::new();
@@ -5095,6 +5095,44 @@ mod vmo_rs {
         let status = clone_cow.debug_lookup_readable(VmCowRange::new(0, alloc_size), lookup_fn);
         expect_ok!(status);
         expect_eq!(page_count, pages_seen);
+    }
+
+    /// Verify that lookup_readable_locked handles uncommitted gaps on an anonymous VMO.
+    #[test]
+    fn vmo_lookup_readable_gap_test() {
+        // Verify that lookup_readable_locked advances the cursor across uncommitted gaps on an
+        // anonymous VMO (`node_has_parent_content_markers() == true`) without overwriting page
+        // offsets or revisiting pages.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let alloc_size = PAGE_SIZE * 4;
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, alloc_size));
+
+        // Leave pages 0 and 2 uncommitted; commit only pages 1 and 3.
+        assert_ok!(vmo.commit_range(PAGE_SIZE, PAGE_SIZE));
+        assert_ok!(vmo.commit_range(3 * PAGE_SIZE, PAGE_SIZE));
+
+        let vmo_cow = vmo.debug_get_cow_pages().expect("vmo has cow pages");
+        assert_true!(vmo_cow.node_has_parent_content_markers());
+
+        let expected_pa_1 = unwrap_ok!(vmo.lookup_contiguous(PAGE_SIZE, PAGE_SIZE));
+        let expected_pa_3 = unwrap_ok!(vmo.lookup_contiguous(3 * PAGE_SIZE, PAGE_SIZE));
+
+        let mut seen = [(0u64, PAddr(0)); 4];
+        let mut count = 0usize;
+        let status = vmo_cow.debug_lookup_readable(VmCowRange::new(0, alloc_size), |offset, pa| {
+            if count < seen.len() {
+                seen[count] = (offset, pa);
+            }
+            count += 1;
+            Status::NEXT
+        });
+        expect_ok!(status);
+        expect_eq!(2, count);
+        expect_eq!(PAGE_SIZE, seen[0].0);
+        expect_eq!(expected_pa_1.0, seen[0].1.0);
+        expect_eq!(3 * PAGE_SIZE, seen[1].0);
+        expect_eq!(expected_pa_3.0, seen[1].1.0);
     }
 
     /// Tests accessing all offsets of a VMO via GetPage.
@@ -8124,8 +8162,8 @@ mod vmo_rs {
             // SAFETY: `vmo` has no active mappings and `ARCH_MMU_FLAG_UNCACHED` is valid.
             expect_ok!(unsafe { vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
 
-            // `FinishCachePolicyTransitionLocked` must have resolved `temp_ref` into a real page
-            // and returned `temp_ref` to the compressor.
+            // `finish_cache_policy_transition_locked` must have resolved `temp_ref` into a real
+            // page and returned `temp_ref` to the compressor.
             expect_true!(cow.debug_is_page(0));
             if let Some(new_page) = cow.debug_get_page(0) {
                 expect_true!(orig_page != new_page);

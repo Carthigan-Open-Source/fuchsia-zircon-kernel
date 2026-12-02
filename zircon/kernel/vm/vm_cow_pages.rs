@@ -65,7 +65,7 @@ use zr::{Opaque, pin_init_ffi, unsafe_pinned_drop_ffi};
 use zx_status::Status;
 use zx_types::{
     ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_MASK, ZX_PAGER_VMO_STATS_MODIFIED, zx_koid_t,
-    zx_paddr_t, zx_pager_vmo_stats_t, zx_status_t, zx_vmo_lock_state_t,
+    zx_paddr_t, zx_pager_vmo_stats_t, zx_vmo_lock_state_t,
 };
 
 const LOCAL_TRACE: u32 = 0;
@@ -754,16 +754,19 @@ impl<'a> LockedPtr<'a> {
 
     /// Returns an initializer that acquires `cow`'s lock with `lock_order` when run.
     ///
+    /// As for [`KMutex::lock_policy_with`], when the initializer runs the calling thread must be in
+    /// a blockable context with no spinlocks held and no active `ChainLockTransaction`, and must
+    /// not already hold `cow`'s lock. Like every safe kernel mutex acquisition, these are treated
+    /// as ambient kernel-context invariants (only debug-asserted by `Mutex::acquire`) rather than
+    /// per-call `# Safety` obligations. Under lockdep, every held `VmCowPages` lock must also have
+    /// a lock order below `lock_order` (violating this only produces a lockdep report).
+    ///
     /// # Safety
     ///
     /// * `cow` must point to a valid `VmCowPages` when this is called (it is accessed immediately
     ///   to locate the lock) and until the initializer has run, and the pointee must then remain
     ///   valid for as long as the initialized `LockedPtr` (or any `LockedPtr` the lock is moved
     ///   into) holds its lock.
-    /// * When the initializer runs, the acquisition preconditions of `CriticalMutexOrderedPolicy`
-    ///   must hold: the thread is in a blockable context with no spinlocks held and no active
-    ///   `ChainLockTransaction`, it does not already hold `cow`'s lock, and (under lockdep) every
-    ///   `VmCowPages` lock it holds has a lock order below `lock_order`.
     #[inline]
     unsafe fn acquire_raw(cow: NonNull<VmCowPages>, lock_order: u64) -> impl PinInit<Self> {
         // SAFETY: `cow` is valid per caller.
@@ -772,8 +775,10 @@ impl<'a> LockedPtr<'a> {
             // SAFETY: `lock` is a subobject of `*cow`, which per caller remains valid for the
             // duration of the lock hold (if the guard is forgotten without dropping, the lock
             // remains held forever so `*cow` is never destroyed). No reference or `LockToken`
-            // with lifetime `'a` ever escapes `LockedPtr`. The policy's acquisition preconditions
-            // hold when this runs, also per caller.
+            // with lifetime `'a` ever escapes `LockedPtr`. `CriticalMutexOrderedPolicy` implements
+            // `AdoptableLockPolicy` (no IRQ-save LIFO drop requirement), and its acquisition
+            // preconditions are the same ambient kernel-context invariants that safe
+            // `KMutex::lock_policy_with` / `KMutexGuard::new_with_args` assume of their callers.
             guard <- unsafe { CowLockGuard::from_raw_with_args(lock, lock_order as usize) },
             ptr: Some(cow),
         })
@@ -1543,15 +1548,6 @@ pub struct LookupCursor<'a> {
     phantom: PhantomData<&'a mut LockToken<'a, VmCowPagesLockClass>>,
 }
 
-::zr::static_assert!(
-    core::mem::size_of::<LookupCursor<'_>>()
-        == core::mem::size_of::<bindings::VmCowPages_LookupCursor>()
-);
-::zr::static_assert!(
-    core::mem::align_of::<LookupCursor<'_>>()
-        == core::mem::align_of::<bindings::VmCowPages_LookupCursor>()
-);
-
 #[pin_init::pinned_drop]
 impl PinnedDrop for LookupCursor<'_> {
     #[inline]
@@ -1577,6 +1573,12 @@ impl<'a> LookupCursor<'a> {
     /// `VmCowPages::get_lookup_cursor_locked` checks that `range` is within `target`, and
     /// `debug_assert!`s that it is page aligned and not empty.
     ///
+    /// A method of the cursor may acquire the lock of each ancestor of `target` in turn (see
+    /// `establish_cursor_slow`), so callers must satisfy the locking rules of
+    /// [`LockedPtr::acquire_raw`] (blockable context, no spinlocks or active
+    /// `ChainLockTransaction`, no ancestor locks held, and under lockdep every held `VmCowPages`
+    /// lock must have a lock order below that of each ancestor).
+    ///
     /// # Safety
     ///
     /// * The lock of `target` must be held for `'a`.
@@ -1585,12 +1587,6 @@ impl<'a> LookupCursor<'a> {
     ///   limits or sizes of `target` or of the owner the cursor has locked. Once something else has
     ///   changed one of them, the cursor may only be dropped.
     /// * `target` must be `LifeCycle::Alive` and must not be a hidden node.
-    /// * A method of the cursor may acquire the lock of each ancestor of `target` in turn (see
-    ///   `establish_cursor_slow`), so whenever one is called the conditions of
-    ///   [`LockedPtr::acquire_raw`] must hold for those acquisitions: the thread is in a blockable
-    ///   context with no spinlocks held and no active `ChainLockTransaction`, the caller holds the
-    ///   lock of none of those ancestors, and (under lockdep) every `VmCowPages` lock the caller
-    ///   holds has a lock order below that of each of them.
     #[inline]
     unsafe fn new(target: &'a VmCowPages, range: VmCowRange) -> impl PinInit<Self> {
         debug_assert!(target.lock_is_held());
@@ -2004,6 +2000,13 @@ impl<'a> LookupCursor<'a> {
     /// made for the VMO this cursor was made for, no reference into the page list of the target
     /// may be live across the call, and the restriction on calling it from a callback of a raw
     /// traversal of that page list applies.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Ok(result)`, `result.page` is either the permanent shared zero page (only when
+    /// `!will_write`) or a valid PMM-managed RAM page mapped in the kernel physmap that stays
+    /// committed (owned by the cursor's target if `will_write`) until the next operation on, or
+    /// drop of, this cursor, which holds its owner's lock until then.
     #[inline]
     pub unsafe fn require_page(
         self: Pin<&mut Self>,
@@ -2113,8 +2116,9 @@ impl<'a> LookupCursor<'a> {
     /// is the target of the cursor or one of the target's ancestors, and is never the zero page.
     /// The lock of the owner is held when this returns and stays held at least until the next
     /// operation performed on the cursor, or until the cursor is dropped. As a page in the page
-    /// list of a node whose lock is held, the page is a valid `VmPage` in the `OBJECT` state that
-    /// is in the page queues, and its back pointer is the owner.
+    /// list of a node whose lock is held, the page is a valid PMM-managed RAM `VmPage` mapped in
+    /// the kernel physmap in the `OBJECT` state that stays committed, is in the page queues, and
+    /// has the owner as its back pointer.
     pub fn maybe_page(mut self: Pin<&mut Self>, will_write: bool) -> Option<VmPagePtr> {
         self.as_mut().establish_cursor();
 
@@ -2362,9 +2366,7 @@ impl<'a> LookupCursor<'a> {
         // this function then replaces both. That includes a `begin_add_page_locked` that fails:
         // `target_allocate_copy_page_as_result` invalidates this cursor before returning the error.
         // Per the contract of `new` nothing else changes that page list while the cursor is used.
-        // For the third clause: the owner lock was released above, so the search starts from
-        // `target`, and the conditions for acquiring the locks of its ancestors are the last clause
-        // of the contract of `new`.
+        // The owner lock was released above, so the search starts from `target`.
         unsafe {
             target.find_page_content_into_locked(
                 this.token,
@@ -7563,8 +7565,6 @@ impl VmCowPages {
             // from the cursor's `current_ptr()`, is used. The one user of this initializer,
             // `lookup_readable_locked`, only reads, and never uses the cursor of the result: it
             // reads `visible_end`, `owner_offset` and `owner()`.
-            // The third clause is not established here: nothing here shows the thread context or
-            // which other `VmCowPages` locks the caller holds.
             unsafe { self.find_page_content_into_locked(token, lookup, offset, max_owner_length) };
             Ok(())
         })
@@ -7575,6 +7575,11 @@ impl VmCowPages {
     ///
     /// `lookup` may be reused from a previous lookup: its `cursor`, `owner_offset` and
     /// `visible_end` are always overwritten.
+    ///
+    /// The search may acquire the lock of each ancestor of the starting node in turn, so callers
+    /// must uphold the locking rules of [`LockedPtr::acquire_raw`] (blockable context, no
+    /// spinlocks or active `ChainLockTransaction`, no ancestor locks held, and under lockdep every
+    /// held `VmCowPages` lock must have a lock order below that of each ancestor).
     ///
     /// # Safety
     ///
@@ -7587,11 +7592,6 @@ impl VmCowPages {
     ///   node may be inserted into or removed from that list, and nothing may write to a node while
     ///   `current()`, `for_every_contiguous()`, or `VmPageList::for_every_page_in_cursor_range()`
     ///   holds a reference into it.
-    /// * The search may acquire the lock of each ancestor of the starting node in turn, so the
-    ///   conditions of [`LockedPtr::acquire_raw`] must hold for those acquisitions: the thread is
-    ///   in a blockable context with no spinlocks held and no active `ChainLockTransaction`, the
-    ///   caller holds the lock of none of those ancestors, and (under lockdep) every `VmCowPages`
-    ///   lock the caller holds has a lock order below that of each of them.
     unsafe fn find_page_content_into_locked<'a>(
         &'a self,
         token: &LockToken<'_, VmCowPagesLockClass>,
@@ -7707,9 +7707,6 @@ impl VmCowPages {
             // Acquire the parent's lock before `cur`'s is released by `move_from`.
             // SAFETY: This search never releases a reference to a parent, and the `PageLookup`
             // it fills in gives its users no safe way to do so (see `LockedPtr::step_to_parent`).
-            // The parent is an ancestor of the starting node, so per `# Safety` the acquisition
-            // conditions hold for it when `parent_init` is run just below; the one lock that this
-            // search itself may hold then is that of `c`.
             let parent_init = unsafe { c.parent_lock_init_locked(c_token) };
             ksync::lock!(let parent = parent_init.expect("asserted above"));
             cur.as_mut().move_from(parent);
@@ -7733,15 +7730,10 @@ impl VmCowPages {
     /// Returns true if a page is not currently committed, and if the offset were to be read from,
     /// it would be read as zero. Requested offset must be page aligned and within range.
     ///
-    /// # Safety
-    ///
-    /// * This may acquire the lock of each ancestor of `self` in turn, so the acquisition
-    ///   preconditions of [`LockedPtr::acquire_raw`] must hold for every ancestor of `self`
-    ///   (blockable thread context, no spinlocks held, no active `ChainLockTransaction`, caller
-    ///   does not hold any ancestor lock, and under lockdep every held `VmCowPages` lock has lock
-    ///   order below each ancestor).
-    #[inline]
-    pub unsafe fn page_would_read_zero_locked(
+    /// May acquire the lock of each ancestor of `self` in turn, so callers must uphold the
+    /// locking rules of [`LockedPtr::acquire_raw`].
+    #[inline(never)]
+    pub fn page_would_read_zero_locked(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
         page_offset: u64,
@@ -7796,6 +7788,17 @@ impl VmCowPages {
     /// also been pinned by the caller.
     /// Ranges of length zero are considered invalid and will return `Err(Status::INVALID_ARGS)`.
     /// The lookup_fn can terminate iteration early by returning `Status::STOP`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Each invocation of `lookup_fn(page_offset, pa)`:
+    ///
+    /// - receives a `page::SIZE`-aligned `page_offset` such that
+    ///   `[page_offset, page_offset + page::SIZE)` intersects `range`;
+    /// - receives the `page::SIZE`-aligned physical address `pa` of a PMM-managed RAM page that
+    ///   is mapped in the kernel physmap and committed in `self` or one of its ancestors, whose
+    ///   owning `VmCowPages` lock is held for the whole invocation (so the page cannot be freed or
+    ///   moved during it).
     #[inline]
     pub fn lookup_readable_locked<F>(
         &self,
@@ -7830,7 +7833,7 @@ impl VmCowPages {
             let status = self.page_list_locked(token).for_every_page_in_range(
                 current_page_offset,
                 end_page_offset,
-                |page_or_marker, mut offset| {
+                |page_or_marker, offset| {
                     // The offset can advance ahead if we encounter gaps or sparse intervals.
                     if offset != current_page_offset {
                         if !page_or_marker.is_interval_end()
@@ -7841,7 +7844,7 @@ impl VmCowPages {
                             return Status::STOP;
                         }
                         // Otherwise, we can advance our cursor to the interval/gap end.
-                        offset = current_page_offset;
+                        current_page_offset = offset;
                     }
                     // Parent content is like a gap and so we need to exit and find the content.
                     if page_or_marker.is_parent_content() {
@@ -7951,7 +7954,7 @@ impl VmCowPages {
         }
 
         // Currently, we can't decommit if the absence of a page doesn't imply zeroes. This is not a
-        // cold path: `VmObjectPaged::ZeroRangeInternal` probes `decommit_range` first on every
+        // cold path: `VmObjectPaged::zero_range_internal` probes `decommit_range` first on every
         // non-contiguous VMO and falls back to zeroing when this fails.
         if self.has_parent_locked(token) || self.page_source_type() == PageSourceType::UserPager {
             return Err(Status::NOT_SUPPORTED);
@@ -8390,15 +8393,16 @@ impl VmCowPages {
     /// See `VmObjectPaged::get_lookup_cursor_locked`. `range` must be page aligned and must not be
     /// empty.
     ///
+    /// A method of the cursor may acquire the lock of each ancestor of `self` in turn, so callers
+    /// must uphold the locking rules of [`LockedPtr::acquire_raw`] (blockable context, no
+    /// spinlocks or active `ChainLockTransaction`, no ancestor locks held, and under lockdep every
+    /// held `VmCowPages` lock must have a lock order below that of each ancestor, i.e., `self`'s
+    /// lock acquired with `CriticalMutexOrderedPolicy(self.lock_order())`).
+    ///
     /// # Safety
     ///
     /// * `token` must be for the lock of `self`.
     /// * `self` must be `LifeCycle::Alive` and must not be a hidden node.
-    /// * A method of the cursor may acquire the lock of each ancestor of `self` in turn, so
-    ///   whenever one is called the conditions for those acquisitions must hold: the thread is in a
-    ///   blockable context with no spinlocks held and no active `ChainLockTransaction`, the caller
-    ///   holds the lock of none of those ancestors, and (under lockdep) every `VmCowPages` lock the
-    ///   caller holds has a lock order below that of each of them.
     #[inline]
     pub(super) unsafe fn get_lookup_cursor_locked<'a>(
         &'a self,
@@ -8435,8 +8439,8 @@ impl VmCowPages {
             // is held for `'a` and the caller cannot use its token while the cursor exists. That
             // leaves the cursor, which alone holds the lock of an owner, and
             // `LookupCursor::token_mut`, whose contract rules out the changes that
-            // `LookupCursor::new` forbids. The last two clauses of its contract are the last two of
-            // `# Safety`.
+            // `LookupCursor::new` forbids. The last clause of its contract (that `self` is
+            // `LifeCycle::Alive` and not a hidden node) is the last clause of `# Safety`.
             let Ok(()) = unsafe { LookupCursor::new(self, range).__pinned_init(slot) };
             Ok(())
         };
@@ -8459,6 +8463,11 @@ impl VmCowPages {
     /// its lock in as `parent` to avoid double locking, otherwise if no parent or not locked `None`
     /// can be given.
     ///
+    /// Acquires the lock of each ancestor of `self` that it walks into (other than `parent`), so
+    /// callers must uphold the locking rules of [`LockedPtr::acquire_raw`] (blockable context, no
+    /// spinlocks or active `ChainLockTransaction`, no other ancestor locks held, and under lockdep
+    /// every held `VmCowPages` lock must have a lock order below that of each ancestor acquired).
+    ///
     /// # Safety
     ///
     /// * `start` must be page aligned and at most the size of `self`.
@@ -8466,11 +8475,6 @@ impl VmCowPages {
     ///   of the parent it is paired with: a `LockToken` only proves that some `VmCowPages` lock
     ///   is held.
     /// * `parent`, if given, must be the immediate parent of `self`.
-    /// * This acquires the lock of each ancestor of `self` that it walks into, other than the one
-    ///   given in `parent`, so the caller must not hold any of them and must be in a blockable
-    ///   thread context, with no spinlocks held and no active `ChainLockTransaction`. Under
-    ///   lockdep, every `VmCowPages` lock the caller holds must have a lock order below that of
-    ///   each ancestor this acquires.
     /// * `freed_list` must only later be freed against `self` or another `VmCowPages` in the same
     ///   hierarchy.
     /// * `self` must not be a hidden node, and no reference or cursor into the page list of `self`,
@@ -8505,6 +8509,11 @@ impl VmCowPages {
     /// More specifically, whereupon the conclusion of `release_owned_pages_locked` it can be
     /// assumed that `parent_limit <= start` it CANNOT be assumed that `parent_limit <= offset`.
     ///
+    /// Acquires the lock of each ancestor of `self` that it walks into (other than `parent`), so
+    /// callers must uphold the locking rules of [`LockedPtr::acquire_raw`] (blockable context, no
+    /// spinlocks or active `ChainLockTransaction`, no other ancestor locks held, and under lockdep
+    /// every held `VmCowPages` lock must have a lock order below that of each ancestor acquired).
+    ///
     /// # Safety
     ///
     /// * `[offset, offset + len)` must be page aligned and within the size of `self`.
@@ -8512,11 +8521,6 @@ impl VmCowPages {
     ///   of the parent it is paired with: a `LockToken` only proves that some `VmCowPages` lock
     ///   is held.
     /// * `parent`, if given, must be the immediate parent of `self`.
-    /// * This acquires the lock of each ancestor of `self` that it walks into, other than the one
-    ///   given in `parent`, so the caller must not hold any of them and must be in a blockable
-    ///   thread context, with no spinlocks held and no active `ChainLockTransaction`. Under
-    ///   lockdep, every `VmCowPages` lock the caller holds must have a lock order below that of
-    ///   each ancestor this acquires.
     /// * `freed_list` must only later be freed against `self` or another `VmCowPages` in the same
     ///   hierarchy.
     /// * `self` must not be a hidden node: content in `self`'s own page list is released without
@@ -8772,16 +8776,16 @@ impl VmCowPages {
     /// * `Err(_)` => Any other error, the number of pages committed is undefined.
     ///
     /// The `range.offset` and `range.len` are assumed to be page aligned and within the range of
-    /// `size`.
+    /// `size`. May acquire ancestor `VmCowPages` locks via [`Self::get_lookup_cursor_locked`], so
+    /// callers must uphold its locking rules.
     ///
     /// # Safety
     ///
+    /// * `token` must be for the lock of `self`.
     /// * `range` must be page-aligned.
     /// * `deferred` must have been constructed for `self`.
     /// * `page_request` must not hold an active request.
     /// * `self` must be `LifeCycle::Alive` and must not be a hidden node.
-    /// * The conditions of `get_lookup_cursor_locked` for acquiring the locks of the ancestors of
-    ///   `self` must hold for the duration of the call.
     /// * No reference into `self.page_list` may be live across the call, and this must not be
     ///   called from a callback of a raw traversal of `self.page_list` (see
     ///   [`Self::begin_add_page_locked`]).
@@ -8858,9 +8862,8 @@ impl VmCowPages {
         let end = range.end();
         let (status, committed_len) = {
             stack_try_pin_init!(
-                // SAFETY: Per `# Safety` `range` is page-aligned, `self` is alive and not hidden,
-                // and the conditions for acquiring the locks of its ancestors hold for this call,
-                // within which `cursor` is used and dropped.
+                // SAFETY: Per `# Safety`, `token` is for `self`'s lock, `range` is page-aligned,
+                // and `self` is alive and not hidden.
                 let cursor = unsafe { self.get_lookup_cursor_locked(token, range) }
             );
             let mut cursor = match cursor {
@@ -9030,15 +9033,15 @@ impl VmCowPages {
 
     /// Resizes the range of this cow pages. `s` must be a multiple of the page size.
     ///
+    /// Acquires `self.lock()`, and can acquire the `paged_vmo_lock` of the page source at the root
+    /// of `self`'s hierarchy and the locks of other nodes in that hierarchy. Callers must not hold
+    /// `self.lock()`, the lock of any other `VmCowPages`, or that `paged_vmo_lock`, and must be in
+    /// a blockable thread context with no spinlocks held and no active `ChainLockTransaction`.
+    ///
     /// # Safety
     ///
     /// * `self` must not be a hidden node.
     /// * `s` must be page-aligned and `<= VmPageList::MAX_SIZE`.
-    /// * This acquires `self.lock()`, and can acquire the `paged_vmo_lock` of the page source at
-    ///   the root of `self`'s hierarchy and the locks of other nodes in that hierarchy. The caller
-    ///   must not hold `self.lock()`, the lock of any other `VmCowPages`, or that
-    ///   `paged_vmo_lock`, and must be in a blockable thread context, with no spinlocks held and no
-    ///   active `ChainLockTransaction`.
     pub unsafe fn resize(&self, s: u64) -> Result<(), Status> {
         self.assert_canary();
 
@@ -9146,8 +9149,7 @@ impl VmCowPages {
                 // `self`. Per `# Safety`, `self` is not a hidden node and `start` (`s`) is
                 // page-aligned, and this branch is only taken when it is below the size of `self`.
                 // No reference or cursor into `self`'s page list is live here, and `parent` is
-                // `None`. The ancestor locks that this may acquire are covered by the lock clause
-                // of `# Safety`: the only `VmCowPages` lock held here is that of `self`.
+                // `None`.
                 unsafe {
                     self.release_owned_pages_locked(
                         token,
@@ -9787,7 +9789,8 @@ impl VmCowPages {
     /// Looks up and zeroes a pinned page at `offset` in a direct user-pager-backed VMO.
     ///
     /// Looking up through a `LookupCursor` ensures that we request a dirty transition if needed by
-    /// the pager before zeroing.
+    /// the pager before zeroing. May acquire ancestor `VmCowPages` locks via `LookupCursor`, so
+    /// callers must uphold [`Self::get_lookup_cursor_locked`]'s locking rules.
     ///
     /// # Safety
     ///
@@ -9798,8 +9801,6 @@ impl VmCowPages {
     /// * `page_request` must not hold an active request.
     /// * `self` must be `LifeCycle::Alive`, directly backed by a user pager, and not a hidden
     ///   node.
-    /// * The conditions of `get_lookup_cursor_locked` for acquiring the locks of the ancestors of
-    ///   `self` must hold for the duration of the call.
     /// * No reference into `self.page_list` may be live across the call.
     #[cold]
     #[inline(never)]
@@ -9814,8 +9815,8 @@ impl VmCowPages {
         // SAFETY: Per `# Safety`, `_token` proves `self`'s lock is held for as long as `cursor`
         // exists. `cursor` is only used for the `require_owned_page` call below and is then
         // dropped, so nothing else changes a page list, parent link, parent limit, or size while
-        // it is used. `offset` is page-aligned and within `self`'s size, `self` is alive and not
-        // hidden, and ancestor lock-acquisition conditions hold.
+        // it is used. `offset` is page-aligned and within `self`'s size, and `self` is alive and
+        // not hidden.
         stack_pin_init!(let cursor = unsafe {
             LookupCursor::new(self, VmCowRange::new(offset, ::page::SIZE as u64))
         });
@@ -9843,7 +9844,8 @@ impl VmCowPages {
     /// otherwise they are not dirty tracked.
     ///
     /// Returns the number of bytes that were actually zeroed, which may be nonzero even if the
-    /// returned status is an error.
+    /// returned status is an error. May acquire ancestor `VmCowPages` locks via
+    /// [`Self::get_lookup_cursor_locked`], so callers must uphold its locking rules.
     ///
     /// # Safety
     ///
@@ -9852,8 +9854,6 @@ impl VmCowPages {
     /// * `deferred` must have been constructed for `self`.
     /// * `page_request` must not hold an active request.
     /// * `self` must be `LifeCycle::Alive` and must not be a hidden node.
-    /// * The conditions of `get_lookup_cursor_locked` for acquiring the locks of the ancestors of
-    ///   `self` must hold for the duration of the call.
     /// * No reference into `self.page_list` may be live across the call, and this must not be
     ///   called from a callback of a raw traversal of `self.page_list`: it runs such a traversal
     ///   itself, which erases empty nodes, and adds zero intervals to the list.
@@ -9957,11 +9957,11 @@ impl VmCowPages {
                         // pager.
                         // SAFETY: Per `# Safety`, `token` is for `self`'s lock, `self` is alive,
                         // directly user-pager backed, and not hidden, `deferred` was constructed
-                        // for `self`, `page_request` has no active request (any error aborts the
-                        // traversal and returns), and ancestor lock-acquisition conditions hold.
-                        // `slot_page` is the pinned page at `off` in `self.page_list`. No reference
-                        // into `self.page_list` is live: per `# Safety` none is live across this
-                        // function, and `slot` is not used after this call.
+                        // for `self`, and `page_request` has no active request (any error aborts
+                        // the traversal and returns). `slot_page` is the pinned page at `off` in
+                        // `self.page_list`. No reference into `self.page_list` is live: per
+                        // `# Safety` none is live across this function, and `slot` is not used
+                        // after this call.
                         if let Err(err) = unsafe {
                             self.zero_pinned_user_pager_page_locked(
                                 token,
@@ -10229,6 +10229,9 @@ impl VmCowPages {
     /// reference, or zero marker) at `offset`, removing it if its share count is zero. If there is
     /// no content, or if the owner is not a hidden node, this function does nothing.
     ///
+    /// May acquire ancestor `VmCowPages` locks via [`Self::get_lookup_cursor_locked`], so callers
+    /// must uphold its locking rules.
+    ///
     /// # Safety
     ///
     /// * `token` must be for the lock of `self`.
@@ -10238,8 +10241,6 @@ impl VmCowPages {
     ///   any page, reference, or zero marker owned by a hidden ancestor at `offset`.
     /// * `deferred` must have been constructed for `self`.
     /// * `self` must be `LifeCycle::Alive` and must not be a hidden node.
-    /// * The conditions of `get_lookup_cursor_locked` for acquiring the locks of the ancestors of
-    ///   `self` must hold for the duration of the call.
     #[inline(never)]
     unsafe fn decrement_potential_ancestor_locked(
         &self,
@@ -10249,9 +10250,8 @@ impl VmCowPages {
     ) -> Result<(), Status> {
         stack_try_pin_init!(
             // SAFETY: Per `# Safety`, `token` is for `self`'s lock, `offset` is page-aligned and
-            // within `self`'s size (so the 1-page range is valid), `self` is alive and not hidden,
-            // and ancestor lock-acquisition conditions hold for this call, within which `cursor`
-            // is used and dropped.
+            // within `self`'s size (so the 1-page range is valid), and `self` is alive and not
+            // hidden.
             let cursor = unsafe {
                 self.get_lookup_cursor_locked(token, VmCowRange::new(offset, ::page::SIZE as u64))
             }
@@ -10309,14 +10309,15 @@ impl VmCowPages {
     /// Specialized internal version of [`Self::zero_pages_locked`] that only operates for a
     /// VMO where there is no direct `page_source`.
     ///
+    /// May acquire ancestor `VmCowPages` locks via [`Self::decrement_potential_ancestor_locked`],
+    /// so callers must uphold [`Self::get_lookup_cursor_locked`]'s locking rules.
+    ///
     /// # Safety
     ///
     /// * `token` must be for the lock of `self`.
     /// * `range` must be page-aligned.
     /// * `deferred` must have been constructed for `self`.
     /// * `self` must be `LifeCycle::Alive` and must not be a hidden node.
-    /// * The conditions of `get_lookup_cursor_locked` for acquiring the locks of the ancestors of
-    ///   `self` must hold for the duration of the call.
     /// * No reference into `self.page_list` may be live across the call, and this must not be
     ///   called from a callback of a raw traversal of `self.page_list`: it runs such a traversal
     ///   itself, which erases empty nodes, and inserts nodes for gaps (see
@@ -10546,10 +10547,10 @@ impl VmCowPages {
                 // node after we remove the parent content marker. We must decrement any share
                 // count we have on that content.
                 // SAFETY: Per `# Safety`, `token` is for `self`'s lock, `deferred` was constructed
-                // for `self`, `self` is alive and not hidden, and ancestor lock-acquisition
-                // conditions hold. `offset` is a slot offset within `self`'s size, and the slot in
-                // `self` is a parent content marker in an anonymous hierarchy, so the walk passes
-                // `self` and `self` holds a counted CoW share on any hidden ancestor content.
+                // for `self`, and `self` is alive and not hidden. `offset` is a slot offset within
+                // `self`'s size, and the slot in `self` is a parent content marker in an anonymous
+                // hierarchy, so the walk passes `self` and `self` holds a counted CoW share on any
+                // hidden ancestor content.
                 if let Err(err) = unsafe {
                     self.decrement_potential_ancestor_locked(token, deferred.as_mut(), offset)
                 } {
@@ -10649,12 +10650,11 @@ impl VmCowPages {
                     // Decrement the share count on the potential ancestor page, reference, or
                     // marker.
                     // SAFETY: Per `# Safety`, `token` is for `self`'s lock, `deferred` was
-                    // constructed for `self`, `self` is alive and not hidden, and ancestor
-                    // lock-acquisition conditions hold. `offset` is a page-aligned gap offset
-                    // within `self`'s size in a user-pager hierarchy without parent content
-                    // markers, and `begin_add_page_locked` left the slot empty until completion,
-                    // so the walk passes `self` and `self` holds a counted CoW share on any hidden
-                    // ancestor content.
+                    // constructed for `self`, and `self` is alive and not hidden. `offset` is a
+                    // page-aligned gap offset within `self`'s size in a user-pager hierarchy
+                    // without parent content markers, and `begin_add_page_locked` left the slot
+                    // empty until completion, so the walk passes `self` and `self` holds a counted
+                    // CoW share on any hidden ancestor content.
                     status = unsafe {
                         self.decrement_potential_ancestor_locked(token, deferred.as_mut(), offset)
                     };
@@ -10714,6 +10714,10 @@ impl VmCowPages {
     ///  * Any other error code indicates a failure to zero a part of the range or the whole
     ///    range.
     ///
+    /// May acquire ancestor `VmCowPages` locks via [`Self::get_lookup_cursor_locked`], so callers
+    /// must uphold its locking rules (holding `self`'s lock with
+    /// `CriticalMutexOrderedPolicy(self.lock_order())` and holding no ancestor locks).
+    ///
     /// # Safety
     ///
     /// * `token` must be for the lock of `self`.
@@ -10721,8 +10725,6 @@ impl VmCowPages {
     /// * `deferred` must have been constructed for `self`.
     /// * `page_request` must not hold an active request.
     /// * `self` must be `LifeCycle::Alive` and must not be a hidden node.
-    /// * The conditions of `get_lookup_cursor_locked` for acquiring the locks of the ancestors of
-    ///   `self` must hold for the duration of the call.
     /// * No reference into `self.page_list` may be live across the call, and this must not be
     ///   called from a callback of a raw traversal of `self.page_list` (see
     ///   [`Self::begin_add_page_locked`]).
@@ -10765,9 +10767,8 @@ impl VmCowPages {
             // We can perform efficient zeroing by inserting dirty zero intervals.
             // Handle this case separately.
             // SAFETY: `token`, `range`, `deferred` and `page_request` are passed on as they are,
-            // and the callee's clauses for them are those of this function's `# Safety`, as are
-            // its last three clauses, on `self`, on the locks of its ancestors and on
-            // `self.page_list`.
+            // and the callee's clauses for them, for `self` (`LifeCycle::Alive` and not hidden),
+            // and for `self.page_list` match this function's `# Safety`.
             return unsafe {
                 self.zero_pages_direct_user_pager_locked(
                     token,
@@ -10784,9 +10785,10 @@ impl VmCowPages {
         debug_assert!(
             self.page_source().is_none() && self.page_source_type() == PageSourceType::Anonymous
         );
-        // SAFETY: Per `# Safety` `token` is for the lock of `self`, `range` is page-aligned and
-        // `deferred` was constructed for `self`. The callee's last three clauses, on `self`, on
-        // the locks of its ancestors and on `self.page_list`, are the last three of `# Safety`.
+        // SAFETY: Per `# Safety`, `token` is for the lock of `self`, `range` is page-aligned,
+        // `deferred` was constructed for `self`, and the callee's clauses on `self`
+        // (`LifeCycle::Alive` and not hidden) and `self.page_list` match this function's
+        // `# Safety`.
         unsafe {
             self.zero_pages_no_direct_page_source_locked(token, range, deferred, page_request)
         }
@@ -11405,6 +11407,10 @@ impl VmCowPages {
     /// Should never return `Err(Status::SHOULD_WAIT)`, waiting on page requests is managed by
     /// [`Self::process_pages_for_supply`].
     ///
+    /// May walk and acquire the lock of each ancestor of `self` in turn
+    /// (`find_initial_page_content_locked`, `release_owned_pages_range_locked`), so callers must
+    /// uphold the locking rules of [`LockedPtr::acquire_raw`].
+    ///
     /// # Safety
     ///
     /// * `token` must witness ownership of `self`'s own `VmCowPages` lock.
@@ -11414,12 +11420,6 @@ impl VmCowPages {
     ///   written at their offset from `range.offset`, while the bounds and pin checks here cover
     ///   only `range`.
     /// * `deferred` must have been constructed for `self`.
-    /// * This may walk and acquire the lock of each ancestor of `self` in turn
-    ///   (`find_initial_page_content_locked`, `release_owned_pages_range_locked`), so the
-    ///   acquisition preconditions of [`LockedPtr::acquire_raw`] must hold for every ancestor of
-    ///   `self` (blockable thread context, no spinlocks held, no active `ChainLockTransaction`,
-    ///   caller does not hold any ancestor lock, and under lockdep every held `VmCowPages` lock
-    ///   has lock order below each ancestor).
     /// * Each page and each compressed reference in `pages` must be owned by its one slot of
     ///   `pages`: it must not be in another slot, in the page list of a `VmCowPages`, or in any
     ///   page queue or other list.
@@ -13076,16 +13076,18 @@ impl VmCowPages {
     ///
     /// - The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock and
     ///   that `paged` shares that same lock (i.e. `paged` is an alias for `self`).
-    /// - `range` must be non-empty, page-aligned, without `offset + len` overflow, and every
-    ///   unpinned subrange of `range` (every page-aligned subrange holding no page in `self`'s page
-    ///   list with `pin_count != 0`) must satisfy `VmObjectPaged::range_change_update_locked`'s
-    ///   safety preconditions (in particular, it may not include pages mapped in the kernel address
-    ///   space without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
+    /// - `range` must be page-aligned without `offset + len` overflow, and every unpinned subrange
+    ///   of `range` (every page-aligned subrange holding no page in `self`'s page list with
+    ///   `pin_count != 0`) must satisfy `VmObjectPaged::range_change_update_locked`'s safety
+    ///   preconditions (in particular, it may not include pages mapped in the kernel address space
+    ///   without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
     ///
     /// # Safety-usable invariant
     ///
-    /// Does not call `RefPtr::from_ref` or `RefPtr::add_ref` on `paged`, and does not modify
-    /// `self`'s page list, remove pages from `pmm_page_queues()`, or release `self`'s lock.
+    /// Skips all pinned pages in `range` (never passing a pinned page to
+    /// `VmObjectPaged::range_change_update_locked`), does not call `RefPtr::from_ref` or
+    /// `RefPtr::add_ref` on `paged`, and does not modify `self`'s page list, remove pages from
+    /// `pmm_page_queues()`, or release `self`'s lock.
     ///
     /// When `self`'s pinned page count (`pinned_page_count_locked`) is zero, the operation is
     /// applied to all of `range`. Otherwise it is applied only to the parts of `range` that hold
@@ -13107,11 +13109,10 @@ impl VmCowPages {
 
         if self.pinned_page_count_locked(token) == 0 {
             // SAFETY: Per `# Safety`, `token` witnesses `paged`'s own lock, and `range` is
-            // non-empty, page-aligned, and without overflow. Because `pinned_page_count_locked ==
-            // 0` and per `VmCowPages`'s pinning invariants a pinned page does not move nodes while
-            // pinned, `self`'s page list holds no pinned pages, so the entire `range` is an
-            // unpinned subrange satisfying `VmObjectPaged::range_change_update_locked`'s
-            // preconditions.
+            // page-aligned and without overflow. Because `pinned_page_count_locked == 0` and per
+            // `VmCowPages`'s pinning invariants a pinned page does not move nodes while pinned,
+            // `self`'s page list holds no pinned pages, so the entire `range` is an unpinned
+            // subrange satisfying `VmObjectPaged::range_change_update_locked`'s preconditions.
             unsafe {
                 paged.range_change_update_locked(range, op, token);
             }
@@ -13302,7 +13303,7 @@ impl VmCowPages {
     ///   the caller must ensure nothing calls `RefPtr::from_ref` or `RefPtr::add_ref` on the
     ///   returned `&VmObjectPaged`.
     #[inline]
-    unsafe fn get_paged_backlink_locked<'a>(
+    pub(super) unsafe fn get_paged_backlink_locked<'a>(
         &'a self,
         _token: &'a LockToken<'_, VmCowPagesLockClass>,
     ) -> Option<&'a VmObjectPaged> {
@@ -13751,7 +13752,8 @@ impl VmCowPages {
     ///
     /// `token` must be the lock token for `self`'s own lock (which must remain held for the
     /// duration of this call).
-    unsafe fn finish_cache_policy_transition_locked(
+    #[inline(never)]
+    pub(super) unsafe fn finish_cache_policy_transition_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
     ) {
@@ -14115,8 +14117,7 @@ impl VmCowPages {
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
         range: VmCowRange,
-        lock_state_out: Option<&mut MaybeUninit<zx_vmo_lock_state_t>>,
-    ) -> Result<(), Status> {
+    ) -> Result<zx_vmo_lock_state_t, Status> {
         self.assert_canary();
         debug_assert!(self.lock_is_held());
         let discardable_tracker =
@@ -14126,11 +14127,6 @@ impl VmCowPages {
             core::hint::cold_path();
             return Err(Status::OUT_OF_RANGE);
         }
-
-        let Some(lock_state_out) = lock_state_out else {
-            core::hint::cold_path();
-            return Err(Status::INVALID_ARGS);
-        };
 
         // SAFETY: `discardable_tracker` belongs to `self` and `self`'s lock is held via `token`.
         let res = unsafe {
@@ -14160,14 +14156,12 @@ impl VmCowPages {
             });
         }
 
-        lock_state_out.write(zx_vmo_lock_state_t {
+        Ok(zx_vmo_lock_state_t {
             offset: range.offset,
             size: range.len,
             discarded_offset: 0,
             discarded_size: if ret.was_discarded { self.size_locked(token) } else { 0 },
-        });
-
-        Ok(())
+        })
     }
 
     /// See `VmObjectInterface::try_lock_range`.
@@ -14767,8 +14761,9 @@ impl VmCowPages {
         unsafe { self.state().parent.get(token) }.as_ref()
     }
 
+    /// Returns true if this node currently has a parent.
     #[inline]
-    fn has_parent_locked(&self, token: &LockToken<'_, VmCowPagesLockClass>) -> bool {
+    pub(super) fn has_parent_locked(&self, token: &LockToken<'_, VmCowPagesLockClass>) -> bool {
         // SAFETY: `token` proves the VmCowPages lock guarding `parent` is held.
         unsafe { self.state().parent.get(token) }.is_some()
     }
@@ -14817,15 +14812,15 @@ impl VmCowPages {
     ///
     /// The initialized `LockedPtr` is not tied to the borrow of `self`: the parent stays alive for
     /// as long as its lock is held (see the `LockedPtr` safety invariant), independent of `self`,
-    /// so `'a` is chosen by the caller.
+    /// so `'a` is chosen by the caller. When the initializer runs, callers must uphold the locking
+    /// rules of [`LockedPtr::acquire_raw`].
     ///
     /// # Safety
     ///
     /// The initialized `LockedPtr` keeps no reference to the parent. While it (or any `LockedPtr`
     /// the lock is moved into) holds the parent's lock, the caller must not release the last
     /// reference to the parent, for example with [`Self::set_parent_locked`] or by dropping the
-    /// result of [`Self::take_parent_locked`]. When the initializer runs, the acquisition
-    /// preconditions listed on [`LockedPtr::acquire_raw`] must hold.
+    /// result of [`Self::take_parent_locked`].
     #[inline]
     unsafe fn parent_lock_init_locked<'a, 't>(
         &'t self,
@@ -14846,9 +14841,6 @@ impl VmCowPages {
         // transfer the `RefPtr` into a locked child without dropping the last reference, and
         // per `# Safety` the caller does not drop it either), so `parent_ptr` remains valid for
         // at least as long as the `LockedPtr` holds `parent`'s lock.
-        // The acquisition preconditions are the caller's, per `# Safety`. The lock order is
-        // respected because a parent always has a higher lock order than its children, and
-        // `self`'s lock, a child's, is the one `token` shows is held.
         Some(unsafe { LockedPtr::acquire_raw(parent_ptr, order) })
     }
 
@@ -15919,17 +15911,6 @@ unsafe extern "C" fn rust_vm_cow_pages_transition_to_alive_locked(this: &VmCowPa
 /// # Safety
 ///
 /// * `this` must point to a valid `VmCowPages`.
-/// * The C++ caller must hold `lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_reset_pager_vmo_stats_locked(this: &VmCowPages) {
-    // SAFETY: the C++ caller holds the lock (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    this.reset_pager_vmo_stats_locked(&mut token)
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_is_hidden(this: &VmCowPages) -> bool {
     this.is_hidden()
@@ -16081,34 +16062,6 @@ unsafe extern "C" fn rust_vm_cow_pages_set_not_pinned_locked(
     }
 }
 
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-/// * The C++ caller must hold `this->lock()` exclusively for the entire duration of the call, with
-///   no other live Rust `LockToken` or `&mut` borrow of `this`'s lock-guarded state.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_finish_cache_policy_transition_locked(this: &VmCowPages) {
-    // SAFETY: Per `# Safety`, the C++ caller holds `this->lock()` exclusively for the full call
-    // with no aliasing token, bounding `token`'s lifetime strictly within that lock hold.
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: `token` was just minted for `this->lock()`, which remains held for this call.
-    unsafe { this.finish_cache_policy_transition_locked(&mut token) };
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-/// * The C++ caller must hold `lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_debug_is_range_pinned_locked(
-    this: &VmCowPages,
-    range: VmCowRange,
-) -> bool {
-    // SAFETY: the C++ caller holds the lock (TA_REQ).
-    let token = unsafe { LockToken::new() };
-    this.debug_is_range_pinned_locked(&token, range)
-}
-
 /// Copies `cow`'s VMO name into a NUL-padded buffer. Used for `vm_ktrace_instant!` trace events.
 ///
 /// # Safety
@@ -16146,66 +16099,6 @@ fn vmo_name_str(buf: &[u8; zx_types::ZX_MAX_NAME_LEN]) -> &str {
 /// # Safety
 ///
 /// * `this` must point to a valid `VmCowPages`.
-/// * `lookup_fn` must point to a valid `VmObject::LookupFunction` for the duration of the call,
-///   and must not modify the page list of `this`.
-/// * The C++ caller must hold `lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_lookup_locked(
-    this: &VmCowPages,
-    range: VmCowRange,
-    lookup_fn: *mut c_void,
-) -> zx_status_t {
-    // SAFETY: the C++ caller holds the lock (TA_REQ).
-    let token = unsafe { LockToken::new() };
-    Status::result_into_raw(this.lookup_locked(&token, range, move |offset, pa| {
-        // SAFETY: `lookup_fn` is a valid `VmObject::LookupFunction` for the duration of this call.
-        // `ZX_OK` is not representable as a `Status`; a C++ callback returning it ends the walk
-        // with `ZX_OK`, which is exactly `Status::STOP`'s contract. All other codes map 1:1.
-        Status::try_from_raw(unsafe {
-            bindings::cpp_vm_cow_pages_call_lookup_fn(lookup_fn, offset, pa.0 as zx_paddr_t)
-        })
-        .unwrap_or(Status::STOP)
-    }))
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-/// * `dirty_range_fn` must point to a valid `DirtyRangeEnumerateFunction` for the duration of
-///   the call, and must not modify the page list of `this`.
-/// * The C++ caller must hold `lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_enumerate_dirty_ranges_locked(
-    this: &VmCowPages,
-    range: VmCowRange,
-    dirty_range_fn: *mut c_void,
-) -> zx_status_t {
-    // SAFETY: the C++ caller holds the lock (TA_REQ).
-    let token = unsafe { LockToken::new() };
-    Status::result_into_raw(this.enumerate_dirty_ranges_locked(
-        &token,
-        range,
-        move |range_offset, range_len, range_is_zero| {
-            // SAFETY: `dirty_range_fn` is a valid `DirtyRangeEnumerateFunction` for the duration
-            // of this call. `ZX_OK` is not representable as a `Status`; a C++ callback returning
-            // it ends the walk with `ZX_OK`, which is exactly `Status::STOP`'s contract. All other
-            // codes map 1:1.
-            Status::try_from_raw(unsafe {
-                bindings::cpp_vm_cow_pages_call_dirty_range_fn(
-                    dirty_range_fn,
-                    range_offset,
-                    range_len,
-                    range_is_zero,
-                )
-            })
-            .unwrap_or(Status::STOP)
-        },
-    ))
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
 /// * The C++ caller must hold `lock()`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_debug_validate_continuous_attribution_locked(
@@ -16214,17 +16107,6 @@ unsafe extern "C" fn rust_vm_cow_pages_debug_validate_continuous_attribution_loc
     // SAFETY: the C++ caller holds the lock (TA_REQ).
     let token = unsafe { LockToken::new() };
     this.debug_validate_continuous_attribution_locked(&token)
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-/// * The C++ caller must hold `lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_debug_get_page_count_locked(this: &VmCowPages) -> u64 {
-    // SAFETY: the C++ caller holds the lock (TA_REQ).
-    let token = unsafe { LockToken::new() };
-    this.debug_get_page_count_locked(&token)
 }
 
 /// # Safety
@@ -16282,20 +16164,6 @@ unsafe extern "C" fn rust_vm_cow_pages_debug_get_page(
     offset: u64,
 ) -> Option<VmPagePtr> {
     this.debug_get_page(offset)
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`.
-/// * The C++ caller must hold `lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_debug_get_page_locked(
-    this: &VmCowPages,
-    offset: u64,
-) -> Option<VmPagePtr> {
-    // SAFETY: the C++ caller holds the lock (TA_REQ).
-    let token = unsafe { LockToken::new() };
-    this.debug_get_page_locked(&token, offset)
 }
 
 /// # Safety
@@ -16607,88 +16475,6 @@ unsafe extern "C" fn rust_vm_cow_pages_add_new_pages_locked(
 
 /// # Safety
 ///
-/// * `this` must point to a valid `VmCowPages`, and `this.lock()` must not be held.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_decommit_range(
-    this: &VmCowPages,
-    range: VmCowRange,
-) -> Result<(), Status> {
-    this.decommit_range(range)
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-/// * This acquires the locks of ancestors of `this`, so the caller must not already hold the lock
-///   of any ancestor and must be in a blockable thread context.
-/// * `out_counts` must be valid for writing an `AttributionCounts`, and must not be accessed
-///   through any other pointer during the call.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_get_attributed_memory_in_range_locked(
-    this: &VmCowPages,
-    range: VmCowRange,
-    out_counts: &mut MaybeUninit<AttributionCounts>,
-) {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let token = unsafe { LockToken::new() };
-    out_counts.write(this.get_attributed_memory_in_range_locked(&token, range));
-}
-
-/// Returns 1 if the page would read as zero and 0 otherwise.
-///
-/// TODO(https://github.com/rust-lang/rust/issues/163911): This returns `u8` rather than `bool`
-/// because rustc currently omits `zeroext` on `extern "C"` bool returns on x86-64, so a `bool`
-/// computed from a flag test can reach C++ with bits 1..7 of `%al` set and read as true.
-///
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()` with no
-///   conflicting Rust borrow of the state it guards live.
-/// * This may acquire the lock of each ancestor of `this` in turn, so the caller must not hold any
-///   of them and must be in a blockable thread context, with no spinlocks held and no active
-///   `ChainLockTransaction`. Under lockdep, every `VmCowPages` lock the caller holds must have a
-///   lock order below that of each ancestor.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_page_would_read_zero_locked(
-    this: &VmCowPages,
-    page_offset: u64,
-) -> u8 {
-    // SAFETY: Per `# Safety`, the caller holds `this.lock()` with no conflicting borrow live.
-    let token = unsafe { LockToken::new() };
-    // SAFETY: Per `# Safety`, the ancestor lock-acquisition preconditions hold.
-    u8::from(unsafe { this.page_would_read_zero_locked(&token, page_offset) })
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-/// * This acquires the locks of ancestors of `this`, so the caller must not already hold the lock
-///   of any ancestor and must be in a blockable thread context.
-/// * `lookup_fn` must point to a valid `VmCowPages::LookupReadableFunction` for the duration of
-///   the call. It is called with the lock of `this`, and possibly of an ancestor, held, and must
-///   neither release those locks nor modify the page list of `this` or of any of its ancestors.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_lookup_readable_locked(
-    this: &VmCowPages,
-    range: VmCowRange,
-    lookup_fn: *mut c_void,
-) -> Result<(), Status> {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let token = unsafe { LockToken::new() };
-    this.lookup_readable_locked(&token, range, move |offset, pa| {
-        // SAFETY: `lookup_fn` is a valid `LookupReadableFunction` for the duration of this call.
-        let raw = unsafe {
-            bindings::cpp_vm_cow_pages_call_lookup_fn(lookup_fn, offset, pa.0 as zx_paddr_t)
-        };
-        // `ZX_OK` is not representable as a `Status`; the only C++ caller
-        // (`VmObjectPaged::CacheOp`) returns `ZX_ERR_NEXT` to continue, so map `ZX_OK` to
-        // `Status::STOP`. All other codes map 1:1.
-        Status::try_from_raw(raw).unwrap_or(Status::STOP)
-    })
-}
-
-/// # Safety
-///
 /// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
 /// * `page_request` must point to a valid `LazyPageRequest` that no other code accesses until
 ///   this call either returns or queues its inner `PageRequest` with the page source (which it
@@ -16715,51 +16501,6 @@ unsafe extern "C" fn rust_vm_cow_pages_prepare_for_write_locked(
             Err(status)
         }
     }
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_fail_page_requests_locked(
-    this: &VmCowPages,
-    range: VmCowRange,
-    error_status: zx_status_t,
-) -> Result<(), Status> {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let token = unsafe { LockToken::new() };
-    // `ZX_OK` cannot be represented as a `Status`; `err_from_raw` maps it to `INTERNAL`, which,
-    // like `ZX_OK`, `is_valid_internal_failure_code` rejects after the same precondition checks.
-    this.fail_page_requests_locked(&token, range, Status::err_from_raw(error_status))
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_writeback_begin_locked(
-    this: &VmCowPages,
-    range: VmCowRange,
-    is_zero_range: bool,
-) -> Result<(), Status> {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
-    unsafe { this.writeback_begin_locked(&mut token, range, is_zero_range) }
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_writeback_end_locked(
-    this: &VmCowPages,
-    range: VmCowRange,
-) -> Result<(), Status> {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
-    unsafe { this.writeback_end_locked(&mut token, range) }
 }
 
 /// # Safety
@@ -16794,49 +16535,6 @@ unsafe extern "C" fn rust_vm_cow_pages_unpin_locked(
     unsafe {
         this.unpin_locked(&mut token, range, deferred);
     }
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_lock_range_locked(
-    this: &VmCowPages,
-    range: VmCowRange,
-    lock_state_out: Option<&mut MaybeUninit<zx_vmo_lock_state_t>>,
-) -> Result<(), Status> {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
-    unsafe { this.lock_range_locked(&mut token, range, lock_state_out) }
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_try_lock_range_locked(
-    this: &VmCowPages,
-    range: VmCowRange,
-) -> Result<(), Status> {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
-    unsafe { this.try_lock_range_locked(&mut token, range) }
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_unlock_range_locked(
-    this: &VmCowPages,
-    range: VmCowRange,
-) -> Result<(), Status> {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
-    unsafe { this.unlock_range_locked(&mut token, range) }
 }
 
 /// # Safety
@@ -16978,11 +16676,12 @@ unsafe extern "C" fn rust_vm_cow_pages_mark_modified_locked(cow: &VmCowPages) {
 /// Returns an owned pointer to the parent (null if there is none), which the caller must adopt
 /// with `fbl::ImportFromRawPtr`.
 ///
+/// Acquires `cow.lock()`, so callers must not already hold it and must be in a blockable thread
+/// context with no spinlocks held and no active `ChainLockTransaction`.
+///
 /// # Safety
 ///
 /// * `cow` must point to a valid `VmCowPages`.
-/// * This acquires `cow.lock()`, so the caller must not hold it and must be in a blockable thread
-///   context, with no spinlocks held and no active `ChainLockTransaction`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_debug_get_parent(
     cow: &VmCowPages,
@@ -16993,154 +16692,13 @@ unsafe extern "C" fn rust_vm_cow_pages_debug_get_parent(
     }
 }
 
-/// Initializes `cursor` as a `LookupCursor` over `[offset, offset + len)` of `target`, which must
-/// be a page aligned range within `target` that is not empty.
-///
-/// # Safety
-///
-/// * `cursor` must point to valid, aligned, uninitialized storage for a `LookupCursor`. The
-///   storage must not be moved, copied, or reused until
-///   `rust_vm_cow_pages_lookup_cursor_destroy` has returned.
-/// * `target` must point to a valid `VmCowPages` that outlives the cursor, and the caller must
-///   hold `target.lock()` from this call until the cursor has been destroyed.
-/// * If anything other than the cursor changes the page lists, parent links, parent limits or sizes
-///   of `target`, or of the owner the cursor has locked, after the cursor has been used, the cursor
-///   must not be used again other than to destroy it.
-/// * `target` must be `LifeCycle::Alive` and must not be a hidden node.
-/// * A function that takes the cursor may acquire the lock of each ancestor of `target` in turn,
-///   so whenever one is called the caller must not hold any of them and must be in a blockable
-///   thread context, with no spinlocks held and no active `ChainLockTransaction`. Under lockdep,
-///   every `VmCowPages` lock the caller holds must have a lock order below that of each of them.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_init<'a>(
-    cursor: &mut MaybeUninit<LookupCursor<'a>>,
-    target: &'a VmCowPages,
-    offset: u64,
-    len: u64,
-) {
-    // The range is passed as two scalars and not as a `VmCowRange` because Clang and rustc lower a
-    // by-value `VmCowRange` to different LLVM types on x86-64, stopping cross-language inlining.
-    // TODO(https://fxbug.dev/537458631): Take a `VmCowRange` once cross-language inlining works.
-    let range = VmCowRange::new(offset, len);
-    // SAFETY: Two operations. `LookupCursor::new`: per the second bullet of `# Safety` the lock of
-    // `target` is held for as long as the cursor exists, which is what `'a` stands for here, and
-    // the third, fourth and fifth bullets are the other three clauses of its contract.
-    // `__pinned_init`: per the first bullet `cursor` is valid uninitialized storage at a pinned
-    // address.
-    unsafe {
-        let Ok(()) = LookupCursor::new(target, range).__pinned_init(cursor.as_mut_ptr());
-    }
-}
-
-/// # Safety
-///
-/// `cursor` must point to an initialized `LookupCursor` that will not be accessed again, and the
-/// lock of its target must still be held. This releases the lock of an ancestor of the target if
-/// the cursor holds one, so the caller must be the thread that acquired it, in a blockable thread
-/// context with no active `ChainLockTransaction`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_destroy(cursor: *mut LookupCursor<'_>) {
-    // SAFETY: The caller guarantees `cursor` is initialized and not used afterwards.
-    unsafe {
-        ptr::drop_in_place(cursor);
-    }
-}
-
-/// # Safety
-///
-/// `cursor` must point to a live, initialized `LookupCursor`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_target(
-    cursor: &LookupCursor<'_>,
-) -> *mut bindings::VmCowPages {
-    cursor.target.as_raw()
-}
-
-/// Flattens the result of `LookupCursor::require_page` into the form that the C++
-/// `LookupCursor` wrapper receives in two registers.
-#[inline]
-fn require_result_into_ffi(
-    result: Result<RequireResult, Status>,
-) -> bindings::VmCowPagesLookupCursorRequireResult {
-    match result {
-        Ok(result) => bindings::VmCowPagesLookupCursorRequireResult {
-            page: result.page.as_ffi().expose_provenance(),
-            status: Status::result_into_raw(Ok(())),
-            writable: result.writable,
-            // SAFETY: Padding bytes are validly zero.
-            __bindgen_padding_0: unsafe { mem::zeroed() },
-        },
-        Err(status) => bindings::VmCowPagesLookupCursorRequireResult {
-            page: 0,
-            status: status.into_raw(),
-            writable: false,
-            // SAFETY: Padding bytes are validly zero.
-            __bindgen_padding_0: unsafe { mem::zeroed() },
-        },
-    }
-}
-
-/// `max_request_pages` must be non-zero and at most the number of pages left in the range of the
-/// cursor, and `page_request` must not hold an active request.
-///
-/// # Safety
-///
-/// * `cursor` must point to a live, initialized, pinned `LookupCursor` that upholds the contract
-///   of `rust_vm_cow_pages_lookup_cursor_init`.
-/// * `deferred` must point to a live, pinned `DeferredOps` that was constructed for the target of
-///   the cursor.
-/// * `page_request` must point to a live, pinned `MultiPageRequest`.
-/// * No Rust reference into the page list of the target of the cursor may be live, and this must
-///   not be called from a callback of a raw traversal of that page list (see
-///   `VmCowPages::begin_add_page_locked`).
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_require_page(
-    cursor: Pin<&mut LookupCursor<'_>>,
-    will_write: bool,
-    max_request_pages: u64,
-    deferred: Pin<&mut DeferredOps<'_>>,
-    page_request: Pin<&MultiPageRequest>,
-) -> bindings::VmCowPagesLookupCursorRequireResult {
-    // SAFETY: The C++ caller upholds the contract of `require_page`.
-    require_result_into_ffi(unsafe {
-        cursor.require_page(will_write, max_request_pages, deferred, page_request)
-    })
-}
-
-/// # Safety
-///
-/// `cursor` must point to a live, initialized, pinned `LookupCursor` that upholds the contract of
-/// `rust_vm_cow_pages_lookup_cursor_init`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_maybe_page(
-    cursor: Pin<&mut LookupCursor<'_>>,
-    will_write: bool,
-) -> Option<VmPagePtr> {
-    cursor.maybe_page(will_write)
-}
-
-/// # Safety
-///
-/// `cursor` must point to a live, initialized, pinned `LookupCursor`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_disable_zero_fork(
-    cursor: Pin<&mut LookupCursor<'_>>,
-) {
-    cursor.disable_zero_fork()
-}
-
-/// # Safety
-///
-/// `cursor` must point to a live, initialized, pinned `LookupCursor`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_disable_mark_accessed(
-    cursor: Pin<&mut LookupCursor<'_>>,
-) {
-    cursor.disable_mark_accessed()
-}
-
 /// Releases any pages `cow` can reference in `[offset, offset + len)`, placing freed pages into
 /// `freed_list`.
+///
+/// Acquires the lock of each ancestor of `cow` that it walks into (other than `parent`), so
+/// callers must uphold [`LockedPtr::acquire_raw`]'s locking rules (blockable context, no spinlocks
+/// or active `ChainLockTransaction`, no other ancestor locks held, and under lockdep every held
+/// `VmCowPages` lock must have a lock order below that of each ancestor acquired).
 ///
 /// # Safety
 ///
@@ -17150,10 +16708,6 @@ unsafe extern "C" fn rust_vm_cow_pages_lookup_cursor_disable_mark_accessed(
 /// * If `parent` is `Some`, it must point to `cow`'s immediate parent, and the caller must hold
 ///   `parent.lock()` for the duration of this call with no conflicting Rust borrow of the state it
 ///   guards live.
-/// * This acquires the lock of each ancestor of `cow` that it walks into, other than `parent`, so
-///   the caller must not hold any of them and must be in a blockable thread context, with no
-///   spinlocks held and no active `ChainLockTransaction`. Under lockdep, every `VmCowPages` lock
-///   the caller holds must have a lock order below that of each ancestor this acquires.
 /// * `freed_list` must point to a valid, pinned `ScopedPageFreedList` that will only later be
 ///   freed against `cow` or another `VmCowPages` in the same hierarchy.
 /// * The caller must deal with any part of the range in which `cow` can still see its parent
@@ -17174,10 +16728,10 @@ unsafe extern "C" fn rust_vm_cow_pages_release_owned_pages_range_locked(
     let parent_token = unsafe { LockToken::new() };
     // SAFETY: `token` and `parent_token` are for the locks of `cow` and of `parent`, as made above.
     // Every other clause of the contract of `release_owned_pages_range_locked` is part of this
-    // function's `# Safety`: the range, `parent` being the immediate parent, the ancestor locks,
-    // `freed_list`, `cow` not being hidden, no live Rust borrow of the state that the locks of
-    // `cow` and `parent` guard (which includes their page lists and the attribution tracker of
-    // `parent`), and the part of the range that still sees the parent.
+    // function's `# Safety`: the range, `parent` being the immediate parent, `freed_list`, `cow`
+    // not being hidden, no live Rust borrow of the state that the locks of `cow` and `parent`
+    // guard (which includes their page lists and the attribution tracker of `parent`), and the
+    // part of the range that still sees the parent.
     unsafe {
         cow.release_owned_pages_range_locked(
             &mut token,
@@ -17191,14 +16745,13 @@ unsafe extern "C" fn rust_vm_cow_pages_release_owned_pages_range_locked(
 
 /// Attempts to commit `range` in `cow`, writing the committed length to `committed_len`.
 ///
+/// May acquire the lock of each ancestor of `cow` in turn, so callers must uphold
+/// [`VmCowPages::get_lookup_cursor_locked`]'s locking rules.
+///
 /// # Safety
 ///
 /// * `cow` must point to a valid `VmCowPages`, and the caller must hold `cow.lock()` exclusively
 ///   with no conflicting Rust borrow of the state it guards live.
-/// * This may acquire the lock of each ancestor of `cow` in turn, so the caller must not hold any
-///   of them and must be in a blockable thread context, with no spinlocks held and no active
-///   `ChainLockTransaction`. Under lockdep, every `VmCowPages` lock the caller holds must have a
-///   lock order below that of each of them.
 /// * `cow` must be `LifeCycle::Alive` and must not be a hidden node.
 /// * `range` must be page-aligned.
 /// * `deferred` must point to a valid, pinned `DeferredOps` constructed for `cow`.
@@ -17216,73 +16769,14 @@ unsafe extern "C" fn rust_vm_cow_pages_commit_range_locked(
 ) -> Result<(), Status> {
     // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
     let mut token = unsafe { LockToken::new() };
-    // SAFETY: The caller upholds the `range`, `deferred`, and `page_request` preconditions. The
-    // callee's clauses on `cow` and on the locks of its ancestors are the third and second bullets
-    // of `# Safety`. Its clause on the page list is the first bullet (no Rust borrow of the state
-    // the lock guards, which includes the page list, is live) and the last.
+    // SAFETY: `token` is for `cow.lock()`, and per `# Safety` the caller upholds `range`,
+    // `deferred`, `page_request`, and `cow` (`LifeCycle::Alive` and not hidden). Its clause on the
+    // page list is upheld by the first bullet (no Rust borrow of the state the lock guards, which
+    // includes the page list, is live) and the last bullet.
     let (status, len) =
         unsafe { cow.commit_range_locked(&mut token, range, deferred, page_request) };
     committed_len.write(len);
     status
-}
-
-/// Resizes `cow` to `s` bytes. `s` must be a multiple of the page size.
-///
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages` that is not a hidden node.
-/// * `s` must be page-aligned and `<= VmPageList::MAX_SIZE`.
-/// * This acquires `cow.lock()`, and can acquire the `paged_vmo_lock` of the page source at the
-///   root of `cow`'s hierarchy and the locks of other nodes in that hierarchy. The caller must not
-///   hold `cow.lock()`, the lock of any other `VmCowPages`, or that `paged_vmo_lock`, and must be
-///   in a blockable thread context, with no spinlocks held and no active `ChainLockTransaction`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_resize(cow: &VmCowPages, s: u64) -> Result<(), Status> {
-    // SAFETY: Caller upholds the `# Safety` preconditions of `VmCowPages::resize`.
-    unsafe { cow.resize(s) }
-}
-
-/// Zeroes `range` in `cow`, returning the status and the number of bytes zeroed.
-///
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages`, and the caller must hold `cow.lock()` exclusively
-///   with no conflicting Rust borrow of the state it guards live.
-/// * `cow` must be `LifeCycle::Alive` and must not be a hidden node.
-/// * This may acquire the lock of each ancestor of `cow` in turn, so the caller must not hold any
-///   of them and must be in a blockable thread context, with no spinlocks held and no active
-///   `ChainLockTransaction`. Under lockdep, every `VmCowPages` lock the caller holds must have a
-///   lock order below that of each of them.
-/// * `range` must be page-aligned.
-/// * `deferred` must point to a valid `DeferredOps` constructed for `cow`, to which the caller has
-///   exclusive access for the call, and `page_request` to a valid `MultiPageRequest` with no active
-///   request. Both must be pinned: neither may be moved to another address, or have its storage
-///   reused, before it is destroyed in place.
-/// * This must not be called from a callback of a raw traversal of the page list of `cow` (see
-///   `VmCowPages::begin_add_page_locked`).
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_zero_pages_locked(
-    cow: &VmCowPages,
-    range: VmCowRange,
-    dirty_track: bool,
-    deferred: Pin<&mut DeferredOps<'_>>,
-    page_request: Pin<&MultiPageRequest>,
-) -> bindings::VmCowPagesZeroPagesResult {
-    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: `token` was created just above for `cow.lock()`, which the caller holds, so it is for
-    // the lock of `cow`. The caller upholds the `range`, `deferred`, and `page_request` clauses.
-    // The callee's clauses on `cow` and on the locks of its ancestors are the second and third
-    // bullets of `# Safety`. Its clause on the page list is the first bullet (no Rust borrow of
-    // the state the lock guards, which includes the page list, is live) and the last.
-    let (status, zeroed_len) =
-        unsafe { cow.zero_pages_locked(&mut token, range, dirty_track, deferred, page_request) };
-    bindings::VmCowPagesZeroPagesResult {
-        status: Status::result_into_raw(status),
-        // SAFETY: Padding bytes are validly zero.
-        __bindgen_padding_0: unsafe { mem::zeroed() },
-        zeroed_len,
-    }
 }
 
 /// Takes pages in `range` from `cow` into `pages` starting at `splice_offset`, writing the number

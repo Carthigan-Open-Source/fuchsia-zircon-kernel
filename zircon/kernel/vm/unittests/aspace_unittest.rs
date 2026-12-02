@@ -574,8 +574,12 @@ mod aspace_rs {
         harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
 
         // Read from the VMO into the mapping that has been harvested.
-        let (res, read_actual) =
-            vmo.read_user(mem.user_out::<u8>(), 0, size_of::<u8>(), VmObjectReadWriteOptions::NONE);
+        // SAFETY: Unit tests run in blockable thread context with interrupts enabled and no locks
+        // held, and `mem` (`UserMemory`) attaches an initialized, non-unified `Type::User`
+        // `VmAspace` to the current thread.
+        let (res, read_actual) = unsafe {
+            vmo.read_user(mem.user_out::<u8>(), 0, size_of::<u8>(), VmObjectReadWriteOptions::NONE)
+        };
         assert_ok!(res);
         assert_eq!(read_actual, size_of::<u8>());
     }
@@ -2501,12 +2505,17 @@ mod aspace_rs {
             // `VmAspace`.
             assert_true!(unsafe { verify_mapped_page_range(mapping.base(), ALLOC_SIZE, 0) });
 
-            let (status, read_actual) = vmo.read_user(
-                mapping.user_out::<u8>(),
-                0,
-                PAGE_SIZE_USIZE * 2,
-                VmObjectReadWriteOptions::NONE,
-            );
+            // SAFETY: Unit tests run in blockable thread context with interrupts enabled and no
+            // locks held, and `mapping` (`UserMemory`) attaches an initialized, non-unified
+            // `Type::User` `VmAspace` to the current thread.
+            let (status, read_actual) = unsafe {
+                vmo.read_user(
+                    mapping.user_out::<u8>(),
+                    0,
+                    PAGE_SIZE_USIZE * 2,
+                    VmObjectReadWriteOptions::NONE,
+                )
+            };
             assert_ok!(status);
             assert_eq!(read_actual, PAGE_SIZE_USIZE * 2);
 

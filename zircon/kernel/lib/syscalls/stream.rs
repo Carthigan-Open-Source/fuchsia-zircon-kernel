@@ -72,9 +72,13 @@ pub fn sys_stream_writev(
     })?;
     let user_data = make_user_in_iovec(vector, vector_count);
     let (status, actual) = if (options & ZX_STREAM_APPEND) != 0 {
-        stream.append_vector(user_data)
+        // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
+        // permitted, and no locks held.
+        unsafe { stream.append_vector(user_data) }
     } else {
-        stream.write_vector(user_data)
+        // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
+        // permitted, and no locks held.
+        unsafe { stream.write_vector(user_data) }
     };
     status?;
 
@@ -105,7 +109,10 @@ pub fn sys_stream_writev_at(
     let stream = ProcessDispatcher::with_current(|up| {
         up.handle_table().get_dispatcher_with_rights::<StreamDispatcher>(up, handle, ZX_RIGHT_WRITE)
     })?;
-    let (status, actual) = stream.write_vector_at(make_user_in_iovec(vector, vector_count), offset);
+    // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
+    // permitted, and no locks held.
+    let (status, actual) =
+        unsafe { stream.write_vector_at(make_user_in_iovec(vector, vector_count), offset) };
     status?;
 
     if !out_actual.is_null() {
@@ -134,7 +141,9 @@ pub fn sys_stream_readv(
     let stream = ProcessDispatcher::with_current(|up| {
         up.handle_table().get_dispatcher_with_rights::<StreamDispatcher>(up, handle, ZX_RIGHT_READ)
     })?;
-    let (status, actual) = stream.read_vector(make_user_out_iovec(vector, vector_count));
+    // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
+    // permitted, and no locks held.
+    let (status, actual) = unsafe { stream.read_vector(make_user_out_iovec(vector, vector_count)) };
     status?;
 
     if !out_actual.is_null() {
@@ -164,7 +173,10 @@ pub fn sys_stream_readv_at(
     let stream = ProcessDispatcher::with_current(|up| {
         up.handle_table().get_dispatcher_with_rights::<StreamDispatcher>(up, handle, ZX_RIGHT_READ)
     })?;
-    let (status, actual) = stream.read_vector_at(make_user_out_iovec(vector, vector_count), offset);
+    // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
+    // permitted, and no locks held.
+    let (status, actual) =
+        unsafe { stream.read_vector_at(make_user_out_iovec(vector, vector_count), offset) };
     status?;
 
     if !out_actual.is_null() {

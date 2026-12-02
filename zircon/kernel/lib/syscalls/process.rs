@@ -257,8 +257,11 @@ pub fn sys_process_read_memory(
     let buffer_size =
         core::cmp::min(buffer_size, vm_mapping.size() - (vaddr - vm_mapping.base().0));
 
-    let (res, out_actual) =
-        vmo.read_user(buffer, offset, buffer_size, VmObjectReadWriteOptions::TRIM_LENGTH);
+    // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
+    // permitted, and no locks held.
+    let (res, out_actual) = unsafe {
+        vmo.read_user(buffer, offset, buffer_size, VmObjectReadWriteOptions::TRIM_LENGTH)
+    };
     res?;
     if out_actual == 0 {
         // If our partial read returned 0 bytes, it means that offset is past the end of the VMO.
@@ -319,8 +322,11 @@ pub fn sys_process_write_memory(
     let buffer_size =
         core::cmp::min(buffer_size, vm_mapping.size() - (vaddr - vm_mapping.base().0));
 
-    let (res, out_actual) =
-        vmo.write_user(buffer, offset, buffer_size, VmObjectReadWriteOptions::TRIM_LENGTH);
+    // SAFETY: Syscall entry runs on an active user thread with interrupts enabled, blocking
+    // permitted, and no locks held.
+    let (res, out_actual) = unsafe {
+        vmo.write_user(buffer, offset, buffer_size, VmObjectReadWriteOptions::TRIM_LENGTH)
+    };
     res?;
     if out_actual == 0 {
         // If our partial write returned 0 bytes, it means that offset is past the end of the VMO.

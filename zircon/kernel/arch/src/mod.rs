@@ -372,8 +372,11 @@ pub enum CopyContext {
 /// # Safety
 ///
 /// Caller must ensure that the current CPU per-CPU and thread context are initialized, `dst`
-/// is valid for writes of `len` bytes in kernel memory without concurrent conflicting
-/// accesses, and `context` is not [`CopyContext::BlockingAllowed`] while holding a spinlock.
+/// is valid for writes of `len` bytes in kernel memory with no concurrent non-atomic Rust
+/// accesses to (or live Rust references into) it, and `context` is not
+/// [`CopyContext::BlockingAllowed`] while holding a spinlock. The copy is performed by
+/// out-of-line assembly, so `dst` may be concurrently accessed from outside Rust (for example
+/// through user or device mappings of the same physical memory, including `src` itself).
 #[inline(always)]
 pub unsafe fn arch_copy_from_user_capture_faults(
     dst: *mut core::ffi::c_void,
@@ -404,9 +407,11 @@ pub unsafe fn arch_copy_from_user_capture_faults(
 /// # Safety
 ///
 /// Caller must ensure that the current CPU per-CPU and thread context are initialized, `src`
-/// is valid for reads of `len` initialized bytes in kernel memory without concurrent
-/// conflicting mutations, and `context` is not [`CopyContext::BlockingAllowed`] while holding a
-/// spinlock.
+/// is valid for reads of `len` initialized bytes in kernel memory with no concurrent non-atomic
+/// Rust writes to (or live `&mut` references into) it, and `context` is not
+/// [`CopyContext::BlockingAllowed`] while holding a spinlock. The copy is performed by
+/// out-of-line assembly, so `src` may be concurrently accessed from outside Rust (for example
+/// through user or device mappings of the same physical memory, including `dst` itself).
 #[inline(always)]
 pub unsafe fn arch_copy_to_user_capture_faults(
     dst: *mut core::ffi::c_void,
