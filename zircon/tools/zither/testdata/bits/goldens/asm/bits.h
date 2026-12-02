@@ -130,4 +130,8 @@
 
 #define ZITHER_BITS_U64_POW_63 ZITHER_BITS_UINT64_BITS_POW_63
 
+#define ZITHER_BITS_U64_POW_0_AND_63 \
+  (0b1000000000000000000000000000000000000000000000000000000000000001)  // Uint64Bits.POW_0 |
+                                                                        // Uint64Bits.POW_63
+
 #endif  // BITS_ASM_BITS_H_

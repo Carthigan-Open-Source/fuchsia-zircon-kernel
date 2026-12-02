@@ -90,6 +90,9 @@ typedef uint16_t zither_bits_bits_with_many_line_comment_t;
 
 #define ZITHER_BITS_U64_POW_63 ZITHER_BITS_UINT64_BITS_POW_63
 
+#define ZITHER_BITS_U64_POW_0_AND_63 \
+  ((zither_bits_uint64_bits_t)(0b1000000000000000000000000000000000000000000000000000000000000001u))  // Uint64Bits.POW_0 | Uint64Bits.POW_63
+
 #if defined(__cplusplus)
 }
 #endif

@@ -67,7 +67,7 @@ func ConstValue(cnst zither.Const) string {
 			return MemberName(cnst.Element.Decl, cnst.Element.Member)
 		}
 		if cnst.Kind == zither.TypeKindBits {
-			val, err := strconv.Atoi(cnst.Value)
+			val, err := strconv.ParseUint(cnst.Value, 10, 64)
 			if err != nil {
 				panic(fmt.Sprintf("%s has malformed integral value: %s", cnst.Name, err))
 			}

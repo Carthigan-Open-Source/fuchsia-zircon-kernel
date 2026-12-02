@@ -125,3 +125,7 @@ pub const SOME_BITS: Uint16Bits = Uint16Bits::from_bits_truncate(0b1001000000010
 pub const U32_POW_0: Uint32Bits = Uint32Bits::POW_0;
 
 pub const U64_POW_63: Uint64Bits = Uint64Bits::POW_63;
+
+pub const U64_POW_0_AND_63: Uint64Bits = Uint64Bits::from_bits_truncate(
+    0b1000000000000000000000000000000000000000000000000000000000000001,
+); // Uint64Bits.POW_0 | Uint64Bits.POW_63

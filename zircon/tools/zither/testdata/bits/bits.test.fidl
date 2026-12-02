@@ -78,3 +78,5 @@ const SOME_BITS Uint16Bits = Uint16Bits.FIRST | Uint16Bits.NINTH | Uint16Bits.TW
 const U32_POW_0 Uint32Bits = Uint32Bits.POW_0;
 
 const U64_POW_63 Uint64Bits = Uint64Bits.POW_63;
+
+const U64_POW_0_AND_63 Uint64Bits = Uint64Bits.POW_0 | Uint64Bits.POW_63;
