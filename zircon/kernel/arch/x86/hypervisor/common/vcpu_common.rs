@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 //! Backend-agnostic per-VCPU state and thread-ownership lifecycle shared across x86 hypervisor
-//! backends (`VmxVcpu`, and later `SvmVcpu`).
+//! backends (`VmxVcpu` and `SvmVcpu`).
 
 use boot_options::BootOptions;
 use core::marker::PhantomData;
@@ -17,7 +17,7 @@ use zr::static_assert;
 use zx_status::Status;
 use zx_types::{ZX_INFO_VCPU_FLAG_KICKED, zx_info_vcpu_t, zx_vaddr_t};
 
-use super::super::guest::Guest;
+use super::super::guest::{Guest, MAX_GUEST_VCPUS};
 use super::local_apic::LocalApicState;
 use crate::arch_rs::ops::num_spinlocks_held;
 use crate::arch_rs::x86::feature::{x86_cpu_has_ibpb, x86_cpu_ibpb};
@@ -32,6 +32,16 @@ use crate::kernel::thread::{Thread, current_get};
 
 /// The 1-based VCPU ID of the bootstrap processor (BSP).
 const BASE_PROCESSOR_VCPU_ID: u16 = 1;
+
+static_assert!(MAX_GUEST_VCPUS <= u8::MAX as usize);
+
+/// Hardware virtualization backend active for a [`Vcpu`](super::super::vcpu::Vcpu).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum VcpuKind {
+    Vmx,
+    Svm,
+}
 
 /// Guard claiming non-reentrant access to a VCPU's thread-owned state while running on its thread.
 ///
@@ -49,9 +59,10 @@ impl Drop for VcpuInUseGuard<'_> {
 /// Compact, backend-agnostic per-VCPU header stored at offset 0 of
 /// [`Vcpu`](super::super::vcpu::Vcpu).
 ///
-/// Packing `last_cpu` into the 4-byte hole between `in_use` and `thread` keeps this header at 24
-/// bytes (keeping `last_cpu` and `thread` together in cache line 0) while isolating
-/// `Vcpu::local_apic_state` outside cache line 0.
+/// Packing 1-byte `vcpu_id` (`1..=MAX_GUEST_VCPUS`, i.e. `1..=64`), 1-byte `kind`, `kicked`,
+/// `in_use`, and 4-byte `last_cpu` keeps this header at 24 bytes (keeping `kind`, `last_cpu`, and
+/// `thread` together in cache line 0) while isolating `Vcpu::local_apic_state` outside cache
+/// line 0.
 #[repr(C)]
 pub(in super::super) struct VcpuCommon {
     // Safety invariant: Points to an initialized `Guest` that outlives this `VcpuCommon` and is
@@ -59,7 +70,9 @@ pub(in super::super) struct VcpuCommon {
     guest: NonNull<Guest>,
     // Safety invariant: Immutable 1-based VCPU ID in
     // `BASE_PROCESSOR_VCPU_ID..=(MAX_GUEST_VCPUS as u16)`.
-    vcpu_id: u16,
+    vcpu_id: u8,
+    // Safety invariant: Immutable backend tag matching the active `Vcpu::storage` variant.
+    kind: VcpuKind,
     kicked: AtomicBool,
     in_use: AtomicBool,
     /// `last_cpu` contains the CPU dedicated to holding the guest's hardware VCPU state (e.g.
@@ -85,13 +98,14 @@ pub(in super::super) struct VcpuCommon {
 
 static_assert!(size_of::<VcpuCommon>() == 24);
 static_assert!(align_of::<VcpuCommon>() == 8);
+static_assert!(offset_of!(VcpuCommon, kind) == 9);
 static_assert!(offset_of!(VcpuCommon, last_cpu) == 12);
 static_assert!(offset_of!(VcpuCommon, thread) == 16);
 
 // SAFETY: `guest` outlives the VCPU (see `VcpuCommon::init` / `Vcpu::create`), and only shared
 // references to `Guest` are created from it (whose fields are `Sync` except MI `TrapMap`, which
 // synchronizes its internal `WavlTree`s with `KSpinlock`; `Guest: Sync` awaits the standalone
-// `trap_map.rs` `Send`/`Sync` follow-up). `vcpu_id` is immutable after initialization,
+// `trap_map.rs` `Send`/`Sync` follow-up). `vcpu_id` and `kind` are immutable after initialization,
 // `kicked`/`in_use`/`last_cpu`/`thread` are atomics (`last_cpu` is synchronized via `thread`'s
 // lock and `thread` via `Thread::get_list_lock()`), and `VcpuCommon` has no `Drop` impl.
 unsafe impl Send for VcpuCommon {}
@@ -99,6 +113,10 @@ unsafe impl Send for VcpuCommon {}
 unsafe impl Sync for VcpuCommon {}
 
 impl VcpuCommon {
+    /// Byte offset of `kind` within `VcpuCommon` (used to verify cache-line-0 placement in
+    /// `Vcpu`).
+    pub(in super::super) const KIND_OFFSET: usize = offset_of!(Self, kind);
+
     /// Byte offset of `last_cpu` within `VcpuCommon` (used to verify cache-line-0 placement in
     /// `Vcpu`).
     pub(in super::super) const LAST_CPU_OFFSET: usize = offset_of!(Self, last_cpu);
@@ -139,7 +157,7 @@ impl VcpuCommon {
     }
 
     /// Creates an in-place initializer for a `VcpuCommon` belonging to `guest` with 1-based
-    /// `vcpu_id`, running on `thread`.
+    /// `vcpu_id` and backend `kind`, running on `thread`.
     ///
     /// # Safety
     ///
@@ -158,12 +176,14 @@ impl VcpuCommon {
     pub(in super::super) unsafe fn init(
         guest: &Guest,
         vcpu_id: u16,
+        kind: VcpuKind,
         thread: NonNull<Thread>,
     ) -> impl Init<Self> {
-        debug_assert!(vcpu_id >= BASE_PROCESSOR_VCPU_ID);
+        assert!(vcpu_id >= BASE_PROCESSOR_VCPU_ID && usize::from(vcpu_id) <= MAX_GUEST_VCPUS);
         init!(Self {
             guest: NonNull::from(guest),
-            vcpu_id,
+            vcpu_id: vcpu_id as u8,
+            kind,
             kicked: AtomicBool::new(false),
             in_use: AtomicBool::new(false),
             last_cpu: AtomicU32::new(INVALID_CPU),
@@ -179,23 +199,30 @@ impl VcpuCommon {
         unsafe { self.guest.as_ref() }
     }
 
+    /// Returns the hardware virtualization backend active for this VCPU.
+    #[inline]
+    pub(in super::super) fn kind(&self) -> VcpuKind {
+        self.kind
+    }
+
     /// Returns the 1-based VCPU ID (`1..=MAX_GUEST_VCPUS`).
     #[inline]
     pub(in super::super) fn vcpu_id(&self) -> u16 {
-        self.vcpu_id
+        u16::from(self.vcpu_id)
     }
 
     /// Returns the 0-based APIC ID of this VCPU (`vcpu_id - 1`).
     #[inline]
     pub(in super::super) fn apic_id(&self) -> u16 {
-        debug_assert!(self.vcpu_id >= BASE_PROCESSOR_VCPU_ID);
-        self.vcpu_id - 1
+        let vcpu_id = self.vcpu_id();
+        debug_assert!(vcpu_id >= BASE_PROCESSOR_VCPU_ID);
+        vcpu_id - 1
     }
 
     /// Returns whether this VCPU is the bootstrap processor (BSP).
     #[inline]
     pub(in super::super) fn is_bsp(&self) -> bool {
-        self.vcpu_id == BASE_PROCESSOR_VCPU_ID
+        self.vcpu_id() == BASE_PROCESSOR_VCPU_ID
     }
 
     /// Returns the atomic tracking the last CPU holding this VCPU's hardware state.

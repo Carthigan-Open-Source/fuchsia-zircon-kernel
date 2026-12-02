@@ -20,7 +20,7 @@ use crate::arch_rs::x86::x86::x86_thread_extended_register_buffer;
 use crate::kernel::thread::current_get;
 
 /// Mask of XCR0 state components permitted for guest execution.
-const GUEST_XCR0_MASK: u64 =
+pub(in super::super) const GUEST_XCR0_MASK: u64 =
     X86_XSAVE_STATE_BIT_X87 | X86_XSAVE_STATE_BIT_SSE | X86_XSAVE_STATE_BIT_AVX;
 
 const FIRST_EXTENDED_STATE_COMPONENT: u32 = 2;
@@ -222,7 +222,7 @@ pub(in super::super) unsafe fn save_extended_registers(
 /// (EAX = 0DH, ECX = 0)": Bits 31-00 report the maximum size (bytes, from the beginning of the
 /// XSAVE/XRSTOR save area) required by enabled features in XCR0. May be different than ECX if some
 /// features at the end of the XSAVE save area are not enabled.
-pub(super) fn compute_xsave_size(guest_xcr0: u64) -> Result<u32, Status> {
+pub(in super::super) fn compute_xsave_size(guest_xcr0: u64) -> Result<u32, Status> {
     let mut xsave_size = XSAVE_LEGACY_REGION_SIZE + XSAVE_HEADER_SIZE;
     for i in FIRST_EXTENDED_STATE_COMPONENT..=LAST_EXTENDED_STATE_COMPONENT {
         if guest_xcr0 & (1 << i) == 0 {

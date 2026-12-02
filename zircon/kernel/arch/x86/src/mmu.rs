@@ -1407,6 +1407,16 @@ fn host_guest_page_table_kind() -> PageTableKind {
     guest_page_table_kind(vmx, svm, svm_np)
 }
 
+/// Returns whether guest address spaces use AMD NPT rather than Intel EPT on this CPU.
+///
+/// When enabling AMD SVM, the hypervisor backend **must** dispatch on this predicate (or assert
+/// `PageTableKind::Npt`) and reject guest creation if mandatory SVM features are absent while VMX
+/// is also unsupported, so `VMCB.n_cr3` / VMCS `EPTP` always match [`X86ArchVmAspace`].
+#[inline]
+pub(super) fn guest_uses_npt() -> bool {
+    host_guest_page_table_kind() == PageTableKind::Npt
+}
+
 /// Active translation table flavor stored inside [`PageTableStorage`].
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2426,6 +2436,12 @@ impl X86ArchVmAspace {
     ) -> VAddr {
         self.canary.assert();
         VAddr(page::round_up(base.0))
+    }
+
+    /// Returns whether this address space uses AMD Nested Page Tables (`NptPolicy`).
+    #[inline]
+    pub(super) fn is_npt(&self) -> bool {
+        matches!(self.pt.as_ref(), PageTableRef::Npt(_))
     }
 
     /// Returns the physical address of the root translation table, or `PAddr(0)` if uninitialized.

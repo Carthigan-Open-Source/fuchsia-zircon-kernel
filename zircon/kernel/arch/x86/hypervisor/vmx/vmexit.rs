@@ -646,10 +646,6 @@ fn handle_rdmsr(
             next_rip(exit_info.guest_rip, exit_info.exit_instruction_length, vmcs);
             guest_state.set_edx_eax(val);
         }
-        CommonRdmsr::ApicValue(val) => {
-            next_rip(exit_info.guest_rip, exit_info.exit_instruction_length, vmcs);
-            guest_state.rax = val;
-        }
         CommonRdmsr::Faulted => {}
     }
 }

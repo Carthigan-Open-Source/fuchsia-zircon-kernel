@@ -28,7 +28,7 @@ use crate::arch_rs::x86::lapic::{
     LVT_TIMER_MODE_MASK, LVT_TIMER_MODE_ONESHOT, LVT_TIMER_MODE_PERIODIC, LVT_TIMER_MODE_RESERVED,
     LVT_TIMER_VECTOR_MASK,
 };
-use crate::hypervisor::interrupt_tracker::InterruptTracker;
+use crate::hypervisor::interrupt_tracker::{InterruptTracker, LockedInterruptBitmap};
 use crate::kernel::bits::{bit_shift, bits, bits_shift};
 use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
 use crate::platform_pc::timer::convert_raw_tsc_duration_to_nanoseconds;
@@ -48,6 +48,13 @@ const IPI_BROADCAST_DESTINATION: u32 = 0xffff_ffff;
 
 /// Tracks the pending interrupts of a VCPU.
 pub(in super::super) type VcpuInterruptTracker = InterruptTracker<
+    { X86InterruptVector::COUNT },
+    { X86InterruptVector::COUNT.div_ceil(usize::BITS as usize) },
+>;
+
+/// Locked bitmap handle yielded by [`VcpuInterruptTracker::with_lock`].
+pub(in super::super) type LockedVcpuInterruptBitmap<'a> = LockedInterruptBitmap<
+    'a,
     { X86InterruptVector::COUNT },
     { X86InterruptVector::COUNT.div_ceil(usize::BITS as usize) },
 >;
@@ -108,21 +115,19 @@ impl LocalApicState {
         // faults in vmexit handlers. Therefore we simplify interrupt priority to 1)
         // NMIs, 2) interrupts, and 3) generated exceptions. See Volume 3, Section
         // 6.9, Table 6-2.
-        let vector;
-        if self.interrupt_tracker.try_pop(NMI) {
-            vector = NMI;
-        } else {
-            // Pop scans vectors from highest to lowest, which will correctly pop
-            // interrupts before exceptions. All vectors <= X86_INT_VIRT except the NMI
-            // vector are exceptions.
-            let Some(popped) = self.interrupt_tracker.pop() else {
-                return Ok(None);
-            };
-            vector = popped;
-            // If type isn't inactive, then Pop should have initialized vector to a
-            // valid value.
-            debug_assert!(vector != X86InterruptVector::COUNT as u32);
-        }
+        let Some(vector) = self.interrupt_tracker.with_lock(|bm| {
+            if bm.try_pop(NMI) {
+                Some(NMI)
+            } else {
+                // Pop scans vectors from highest to lowest, which will correctly pop
+                // interrupts before exceptions. All vectors <= X86_INT_VIRT except the NMI
+                // vector are exceptions.
+                bm.pop()
+            }
+        }) else {
+            return Ok(None);
+        };
+        debug_assert!(vector != X86InterruptVector::COUNT as u32);
 
         if vector > VIRT && vector < PLATFORM_BASE {
             core::hint::cold_path();
@@ -133,14 +138,23 @@ impl LocalApicState {
         Ok(Some(vector))
     }
 
+    /// Discards any lower-priority pending exceptions while already holding the interrupt tracker
+    /// lock (Intel SDM Vol. 3, Section 6.9).
+    #[inline]
+    pub(in super::super) fn clear_lower_priority_exceptions_locked(
+        bm: &mut LockedVcpuInterruptBitmap<'_>,
+    ) {
+        const NMI: u32 = X86_INT_NMI.0 as u32;
+        const VIRT: u32 = X86_INT_VIRT.0 as u32;
+        bm.clear(0, NMI);
+        bm.clear(NMI + 1, VIRT + 1);
+    }
+
     /// Discards any lower-priority pending exceptions after injecting an NMI, interrupt, or
     /// exception (Intel SDM Vol. 3, Section 6.9).
     #[inline]
     pub(in super::super) fn clear_lower_priority_exceptions(&self) {
-        const NMI: u32 = X86_INT_NMI.0 as u32;
-        const VIRT: u32 = X86_INT_VIRT.0 as u32;
-        self.interrupt_tracker.clear(0, NMI);
-        self.interrupt_tracker.clear(NMI + 1, VIRT + 1);
+        self.interrupt_tracker.with_lock(Self::clear_lower_priority_exceptions_locked);
     }
 
     /// Queues a `#GP(0)` exception for delivery to the guest.
@@ -428,8 +442,9 @@ fn log_unhandled_x2apic_wrmsr(msr: u32) {
 
 /// Handles a guest `RDMSR` to an x2APIC register.
 ///
-/// Returns `Some(rax_value)` when the read succeeded (the caller should advance RIP and store the
-/// value in guest `RAX`), or `None` when `#GP(0)` was injected (the caller must not advance RIP).
+/// Returns `Some(value)` (32-bit x2APIC register zero-extended to `u64`) when the read succeeded
+/// (the caller should advance RIP and store the value in guest `EDX:EAX`, zeroing `RDX`), or
+/// `None` when `#GP(0)` was injected (the caller must not advance RIP).
 #[inline]
 pub(super) fn handle_apic_rdmsr(
     rcx: u64,

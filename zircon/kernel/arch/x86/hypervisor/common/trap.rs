@@ -22,7 +22,7 @@ use crate::hypervisor::state_invalidator::Invalidate;
 use crate::hypervisor::trap_map::{Trap, TrapMap};
 
 /// NOTE: x86 instructions are guaranteed to be 15 bytes or fewer.
-const MAX_INSTRUCTION_SIZE: u8 = 15;
+pub(in super::super) const MAX_INSTRUCTION_SIZE: u8 = 15;
 
 /// Guest port packet payload whose leading `INIT_BYTES` bytes contain no uninitialized padding
 /// for safely constructed values.

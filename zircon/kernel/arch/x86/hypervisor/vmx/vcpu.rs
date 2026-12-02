@@ -28,7 +28,7 @@ use super::super::common::xcr::{
     ExtendedRegisterState, init_extended_register_state, load_extended_registers,
     save_extended_registers,
 };
-use super::super::vcpu::Vcpu;
+use super::super::vcpu::{Vcpu, VcpuCallbackPtr};
 use super::guest::VmxGuestState;
 use super::invalidate::{InvVpid, ept_pointer_from_pml4, invvpid};
 use super::vmcs::{
@@ -830,8 +830,8 @@ impl VmxVcpu {
         // (`UniquePtr::deref`), giving `HOST_RSP` ancestor provenance under Tree Borrows so
         // sibling `enter` / `write_state` borrows cannot disable it.
         // SAFETY: `vcpu_ptr` is non-null, properly aligned for `Vcpu`, and points to the start of
-        // the live allocated `Vcpu` (with provenance over the entire `Vcpu`), so projecting to
-        // `vmx.vmx_state` stays in bounds without dereferencing `*vcpu`.
+        // the live allocated VMX `Vcpu` (`kind == VcpuKind::Vmx`, with provenance over the entire
+        // `Vcpu`), so projecting to `vmx.vmx_state` stays in bounds without dereferencing `*vcpu`.
         let vmx_state =
             unsafe { UnsafeCell::raw_get(&raw const (*Vcpu::vmx_ptr(vcpu_ptr)).vmx_state) };
         // SAFETY: `vmcs` has not been invalidated (so interrupts and preemption are disabled and
@@ -852,33 +852,33 @@ impl VmxVcpu {
             )
         }?;
 
-        let vcpu_cb_ptr = VmxVcpuCallbackPtr(vcpu_ptr);
+        let vcpu_cb_ptr = VcpuCallbackPtr(vcpu_ptr);
         let migrate_fn = MigrateFn::new(move |thread: &Thread, stage: MigrateStage| {
             let vcpu_ptr = vcpu_cb_ptr.as_ptr();
             // SAFETY: `vcpu_ptr` is non-null, properly aligned for `Vcpu`, and points to the start
-            // of the live pinned `Vcpu`'s root allocation, and `Vcpu::recycle` (`teardown_shared`)
-            // clears `thread`'s migrate function before `Vcpu` is dropped (unless `thread` has
-            // already exited). No `&mut` aliases exist on `common`, `vmx.vmcs_page`, or
-            // `vmx.vmx_state.resume` while this callback runs (any `&mut GuestState` / `&mut
-            // PvClockState` held by the VCPU thread is disjoint and untouched because
-            // `Self::migrate` projects only those subfields without forming `&Vcpu`, `&VmxVcpu`,
-            // or `&mut VmxState`). `Thread` invokes its migrate callback with `thread`'s lock
-            // held, `%gs.base` initialized, interrupts disabled (for `Save` and `Restore`), and
-            // `Thread::get_list_lock()` held (for `Exiting`).
+            // of the live pinned VMX `Vcpu`'s root allocation (`kind == VcpuKind::Vmx`), and
+            // `Vcpu::recycle` (`teardown_shared`) clears `thread`'s migrate function before `Vcpu`
+            // is dropped (unless `thread` has already exited). No `&mut` aliases exist on
+            // `common`, `vmx.vmcs_page`, or `vmx.vmx_state.resume` while this callback runs (any
+            // `&mut GuestState` / `&mut PvClockState` held by the VCPU thread is disjoint and
+            // untouched because `Self::migrate` projects only those subfields without forming
+            // `&Vcpu`, `&VmxVcpu`, or `&mut VmxState`). `Thread` invokes its migrate callback with
+            // `thread`'s lock held, `%gs.base` initialized, interrupts disabled (for `Save` and
+            // `Restore`), and `Thread::get_list_lock()` held (for `Exiting`).
             unsafe { Self::migrate(vcpu_ptr, thread, stage) };
         });
         let context_switch_fn = ContextSwitchFn::new(move || {
             let vcpu_ptr = vcpu_cb_ptr.as_ptr();
             // SAFETY: `vcpu_ptr` is non-null, properly aligned for `Vcpu`, and points to the start
-            // of the live pinned `Vcpu`'s root allocation, and `Vcpu::recycle` (`teardown_shared`)
-            // clears `thread`'s context-switch function before `Vcpu` is dropped (and
-            // `MigrateStage::Exiting` clears it when `thread` exits). Projecting only
-            // `vmx.entered` and `vmx.msr_state` without forming `&Vcpu` or `&VmxVcpu` stays
-            // disjoint from any `&mut GuestState` / `&mut PvClockState` held by the VCPU thread
-            // across blocking/preemptible paths (sound under both Stacked Borrows and Tree
-            // Borrows). `entered` is never `&mut`-aliased while callbacks are registered, and
-            // `msr_state` is exclusively accessed by the VCPU thread with interrupts disabled or
-            // by this context-switch callback.
+            // of the live pinned VMX `Vcpu`'s root allocation (`kind == VcpuKind::Vmx`), and
+            // `Vcpu::recycle` (`teardown_shared`) clears `thread`'s context-switch function before
+            // `Vcpu` is dropped (and `MigrateStage::Exiting` clears it when `thread` exits).
+            // Projecting only `vmx.entered` and `vmx.msr_state` without forming `&Vcpu` or
+            // `&VmxVcpu` stays disjoint from any `&mut GuestState` / `&mut PvClockState` held by
+            // the VCPU thread across blocking/preemptible paths (sound under both Stacked Borrows
+            // and Tree Borrows). `entered` is never `&mut`-aliased while callbacks are registered,
+            // and `msr_state` is exclusively accessed by the VCPU thread with interrupts disabled
+            // or by this context-switch callback.
             unsafe {
                 let vmx_ptr = Vcpu::vmx_ptr(vcpu_ptr);
                 if (*vmx_ptr).entered.load(Ordering::SeqCst) {
@@ -924,20 +924,22 @@ impl VmxVcpu {
     /// # Safety
     ///
     /// - `vcpu_ptr` must be non-null, properly aligned for `Vcpu`, and point to the start of a
-    ///   live initialized, pinned [`Vcpu`] that remains live for this call with no `&mut` aliases
-    ///   covering `common`, `vmx.vmcs_page`, or `vmx.vmx_state.resume`. (Disjoint `&mut` borrows
-    ///   of `vmx.vmx_state.guest_state` or `pv_clock_state` on the VCPU thread are permitted
-    ///   because this function projects only to `common`, `vmx.vmcs_page`, and
-    ///   `vmx.vmx_state.resume` without forming `&Vcpu`, `&VmxVcpu`, or `&mut VmxState`, making
-    ///   it sound under both Stacked Borrows and Tree Borrows.)
+    ///   live initialized, pinned VMX [`Vcpu`] (`kind == VcpuKind::Vmx`) that remains live for
+    ///   this call with no `&mut` aliases covering `common`, `vmx.vmcs_page`, or
+    ///   `vmx.vmx_state.resume`. (Disjoint `&mut` borrows of `vmx.vmx_state.guest_state` or
+    ///   `pv_clock_state` on the VCPU thread are permitted because this function projects only to
+    ///   `common`, `vmx.vmcs_page`, and `vmx.vmx_state.resume` without forming `&Vcpu`,
+    ///   `&VmxVcpu`, or `&mut VmxState`, making it sound under both Stacked Borrows and Tree
+    ///   Borrows.)
     /// - `thread` must be the thread of the VCPU, and the caller must be its migrate function
     ///   invoked with `thread`'s lock held, `%gs.base` initialized to the calling CPU's
     ///   `x86_percpu`, interrupts disabled (for `Save` and `Restore`), and
     ///   `Thread::get_list_lock()` held (for `Exiting`).
     unsafe fn migrate(vcpu_ptr: *const Vcpu, thread: &Thread, stage: MigrateStage) {
         // SAFETY: Caller guarantees `vcpu_ptr` is non-null, properly aligned for `Vcpu`, and
-        // points to the start of a live initialized `Vcpu` with no `&mut` aliases on `common`;
-        // projecting `common` and raw `vmx_ptr` avoids forming `&Vcpu` or `&VmxVcpu`.
+        // points to the start of a live initialized VMX `Vcpu` (`kind == VcpuKind::Vmx`) with no
+        // `&mut` aliases on `common`; projecting `common` and raw `vmx_ptr` avoids forming `&Vcpu`
+        // or `&VmxVcpu`.
         let (common, vmx_ptr) = unsafe { (&*Vcpu::common_ptr(vcpu_ptr), Vcpu::vmx_ptr(vcpu_ptr)) };
         // The thread being passed to us must be _our_ thread, and its lock must
         // currently be held (a requirement for calling a Migration function).  Assert
@@ -1434,24 +1436,6 @@ impl VmxVcpu {
         }
     }
 }
-
-/// Sendable raw pointer to a pinned VMX [`Vcpu`] captured by `Thread` migrate and context-switch
-/// callbacks.
-#[derive(Clone, Copy)]
-struct VmxVcpuCallbackPtr(*const Vcpu);
-
-impl VmxVcpuCallbackPtr {
-    #[inline]
-    fn as_ptr(self) -> *const Vcpu {
-        self.0
-    }
-}
-
-// SAFETY: `Vcpu` is `Sync`, and `VmxVcpuCallbackPtr` is only projected to disjoint subfields
-// (`common`, `vmx.{entered, vmcs_page, msr_state, vmx_state.resume}`) while the owning `Vcpu`
-// remains pinned and alive (before `Vcpu::recycle` clears the callbacks on `thread`, or
-// `MigrateStage::Exiting` clears `context_switch_fn` when `thread` exits).
-unsafe impl Send for VmxVcpuCallbackPtr {}
 
 /// x86-specific VMX unit tests.
 #[cfg(ktest)]

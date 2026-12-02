@@ -626,13 +626,20 @@ unsafe fn debug_context_switch(old_thread: *mut Thread, new_thread: *const Threa
 ///
 /// # Safety
 ///
-/// The caller must ensure that CPL is 0, `DR7.GD == 0`, and `thread` points to a valid `Thread`
-/// with shared access to its `track_debug_state` and `debug_state` fields (where `debug_state` was
-/// validated by `validate_debug_state` if `track_debug_state` is true).
+/// The caller must ensure that:
+///
+/// - CPL is 0, `DR7.GD == 0`, interrupts and preemption are disabled (serialized against
+///   `debug_context_switch`), and hardware `DR7` breakpoints are disabled (or safe for the
+///   incoming `DR0`-`DR3` written before `DR7`).
+/// - `thread` is a non-null, properly aligned pointer to a live, initialized `Thread` with shared
+///   access to its `arch.track_debug_state` and `arch.debug_state` fields (where `debug_state` was
+///   validated by `validate_debug_state` if `track_debug_state` is true).
 #[inline(always)]
-unsafe fn debug_restore_state(thread: *const Thread) {
-    // SAFETY: Caller guarantees CPL 0, `DR7.GD == 0`, and `thread` is valid with shared access to
-    // its validated `debug_state` when `track_debug_state` is true.
+pub(super) unsafe fn debug_restore_state(thread: *const Thread) {
+    // SAFETY: Caller guarantees CPL 0, `DR7.GD == 0`, interrupts/preemption disabled, hardware
+    // `DR7` breakpoints disabled (or safe for incoming `DR0`-`DR3`), and `thread` is a non-null,
+    // aligned, live, initialized `Thread` with shared access to its validated `debug_state` when
+    // `track_debug_state` is true.
     unsafe {
         let arch = thread_arch_const(thread);
         // If `thread` has debug state, restore it, which enables it.
@@ -647,17 +654,32 @@ unsafe fn debug_restore_state(thread: *const Thread) {
     }
 }
 
+/// Returns whether `thread` tracks userspace hardware debug register state (`track_debug_state`).
+///
+/// # Safety
+///
+/// The caller must ensure that `thread` is a non-null, properly aligned pointer to a live,
+/// initialized `Thread` with shared access to its `arch.track_debug_state` field (for example,
+/// `thread` is the current thread on this CPU with interrupts and preemption disabled).
+#[inline(always)]
+pub(super) unsafe fn track_debug_state(thread: *const Thread) -> bool {
+    // SAFETY: Caller guarantees `thread` is a non-null, aligned, live, initialized `Thread` with
+    // shared access to `arch.track_debug_state`.
+    unsafe { (*thread_arch_const(thread)).track_debug_state }
+}
+
 /// Performs an architectural context switch from `oldthread` to `newthread`
 /// (`arch_context_switch`).
 ///
 /// # Safety
 ///
 /// The caller must ensure that:
+///
 /// - CPL is 0, `CR0.EM == 0`, `CR0.TS == 0`, `DR7.GD == 0`, [`registers::extended_register_init`]
 ///   has completed on CPU 0, `CR4.OSXSAVE == 1` when XSAVE is enabled, and `CR4.FSGSBASE == 1`
 ///   when `X86_FEATURE_FSGSBASE` is reported.
 /// - `%gs.base` is initialized to the calling CPU's `x86_percpu` (with user `%gs.base` in
-///   `IA32_KERNEL_GS_BASE`) and interrupts are disabled on the current CPU.
+///   `IA32_KERNEL_GS_BASE`) and interrupts and preemption are disabled on the current CPU.
 /// - `oldthread` and `newthread` are distinct (`oldthread != newthread`) pointers to live (not
 ///   freed), valid `Thread`s: `oldthread` is the current thread on this CPU (`THREAD_RUNNING` or
 ///   switching out), `newthread` is not currently running on any CPU, and `newthread` remains live
@@ -670,8 +692,9 @@ unsafe fn debug_restore_state(thread: *const Thread) {
 ///   [`registers::extended_register_init_state`],
 ///   [`registers::extended_register_init_state_from_bv`], or
 ///   [`registers::extended_register_save_state`]), both have canonical `fs_base` and `gs_base`
-///   addresses and validated `debug_state` (when `track_debug_state` is true), and `newthread`'s
-///   `arch.sp` points to a valid [`X86ContextSwitchFrame`] on its kernel stack (with a valid
+///   addresses and validated userspace `debug_state` (when `track_debug_state` is true, so writing
+///   `DR0`-`DR3` before `DR7` cannot fire kernel-mode breakpoints), and `newthread`'s `arch.sp`
+///   points to a valid [`X86ContextSwitchFrame`] on its kernel stack (with a valid
 ///   `arch.unsafe_sp` when safe-stack is enabled).
 #[inline(never)]
 pub unsafe fn context_switch(oldthread: *mut Thread, newthread: *mut Thread) {
@@ -706,9 +729,11 @@ pub unsafe fn context_switch(oldthread: *mut Thread, newthread: *mut Thread) {
         // SAFETY: Caller guarantees CPL 0, `CR0.EM == 0`, `CR0.TS == 0`, `DR7.GD == 0`,
         // `extended_register_init` has completed on CPU 0, `CR4.OSXSAVE == 1` when XSAVE is
         // enabled, `CR4.FSGSBASE == 1` when `X86_FEATURE_FSGSBASE` is reported, `%gs.base` is
-        // initialized, interrupts are disabled, and `newthread` is a valid, locked `Thread` with a
-        // 64-byte-aligned `extended_register_buffer` containing a valid extended register state
-        // image, canonical `fs_base`/`gs_base`, and validated `debug_state`.
+        // initialized, interrupts and preemption are disabled, and `newthread` is a valid, locked
+        // `Thread` with a 64-byte-aligned `extended_register_buffer` containing a valid extended
+        // register state image, canonical `fs_base`/`gs_base`, and validated userspace
+        // `debug_state` (restricting `DR0`-`DR3` to userspace addresses so writing them before
+        // `DR7` cannot trigger kernel-mode breakpoints).
         unsafe {
             let new_arch = thread_arch_const(newthread);
             registers::extended_register_restore_state(
@@ -787,9 +812,10 @@ pub unsafe fn save_user_state(thread: *mut Thread) {
 /// [`registers::extended_register_init`] has completed on CPU 0, `CR4.OSXSAVE == 1` when XSAVE is
 /// enabled, `CR4.FSGSBASE == 1` when `X86_FEATURE_FSGSBASE` is reported, `%gs.base` is initialized
 /// to the calling CPU's `x86_percpu` (with user `%gs.base` in `IA32_KERNEL_GS_BASE`), interrupts
-/// are disabled, and `thread` points to the current live (not freed) `Thread` with shared access to
-/// its valid saved user state (`fs_base` and `gs_base` are canonical addresses, `debug_state` was
-/// validated by `validate_debug_state` if `track_debug_state` is true, and
+/// and preemption are disabled, and `thread` points to the current live (not freed) `Thread` with
+/// shared access to its valid saved user state (`fs_base` and `gs_base` are canonical addresses,
+/// `debug_state` was validated by `validate_debug_state` if `track_debug_state` is true so writing
+/// userspace `DR0`-`DR3` before `DR7` cannot fire kernel-mode breakpoints, and
 /// `extended_register_buffer` contains a valid extended register state image created by
 /// [`registers::extended_register_init_state`],
 /// [`registers::extended_register_init_state_from_bv`], or
@@ -799,9 +825,10 @@ pub unsafe fn restore_user_state(thread: *const Thread) {
     // SAFETY: Caller guarantees CPL 0, `CR0.EM == 0`, `CR0.TS == 0`, `DR7.GD == 0`,
     // `extended_register_init` has completed on CPU 0, `CR4.OSXSAVE == 1` when XSAVE is enabled,
     // `CR4.FSGSBASE == 1` when `X86_FEATURE_FSGSBASE` is reported, `%gs.base` is initialized,
-    // interrupts are disabled, and `thread` is the current thread with valid saved user state
-    // (including a 64-byte-aligned `extended_register_buffer` containing a valid extended register
-    // state image).
+    // interrupts and preemption are disabled, and `thread` is the current thread with valid saved
+    // user state (including validated userspace `debug_state` when `track_debug_state` is true, so
+    // writing `DR0`-`DR3` before `DR7` cannot trigger kernel-mode breakpoints, and a
+    // 64-byte-aligned `extended_register_buffer` containing a valid extended register state image).
     unsafe {
         segment_selector_restore_state(thread);
         debug_restore_state(thread);

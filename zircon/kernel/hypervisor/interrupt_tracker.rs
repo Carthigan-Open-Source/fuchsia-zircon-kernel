@@ -82,16 +82,22 @@ impl<const N: usize, const WORDS: usize> InterruptBitmap<N, WORDS> {
         let _ = self.bitmap.clear(min as usize, max as usize);
     }
 
+    /// Scans for the highest-priority pending interrupt vector in `[min, max)`.
+    #[inline]
+    fn scan_range(&self, min: usize, max: usize) -> Option<u32> {
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        let bitoff = self.bitmap.scan(min, max, false);
+        #[cfg(target_arch = "x86_64")]
+        let bitoff = self.bitmap.reverse_scan(min, max, false);
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "x86_64")))]
+        compile_error!("Unsupported architecture for InterruptBitmap::scan_range");
+        bitoff.map(|off| off as u32)
+    }
+
     /// Scans for the highest-priority pending interrupt vector.
     #[inline]
     fn scan(&self) -> Option<u32> {
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-        let bitoff = self.bitmap.scan(0, N, false);
-        #[cfg(target_arch = "x86_64")]
-        let bitoff = self.bitmap.reverse_scan(0, N, false);
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "x86_64")))]
-        compile_error!("Unsupported architecture for InterruptBitmap::scan");
-        bitoff.map(|off| off as u32)
+        self.scan_range(0, N)
     }
 }
 
@@ -111,6 +117,69 @@ pub struct InterruptTracker<
     bitmap: InterruptBitmap<N, WORDS>,
 }
 
+/// Locked handle to an [`InterruptTracker`]'s bitmap, allowing multiple queries, pops, and clears
+/// under a single spinlock acquisition.
+pub struct LockedInterruptBitmap<'a, const N: usize, const WORDS: usize> {
+    bitmap: &'a mut InterruptBitmap<N, WORDS>,
+}
+
+impl<const N: usize, const WORDS: usize> LockedInterruptBitmap<'_, N, WORDS> {
+    /// Returns whether any vector is pending.
+    #[inline]
+    pub fn is_pending(&self) -> bool {
+        self.bitmap.scan().is_some()
+    }
+
+    /// Returns whether any vector in `[min, max)` is pending.
+    #[inline]
+    pub fn pending_in_range(&self, min: u32, max: u32) -> bool {
+        let min = (min as usize).min(N);
+        let max = (max as usize).min(N);
+        min < max && self.bitmap.scan_range(min, max).is_some()
+    }
+
+    /// Clears all vectors in `[min, max)`.
+    #[inline]
+    pub fn clear(&mut self, min: u32, max: u32) {
+        self.bitmap.clear(min, max);
+    }
+
+    /// Pops `vector` if it is pending.
+    #[inline]
+    pub fn try_pop(&mut self, vector: u32) -> bool {
+        if (vector as usize) >= N {
+            core::hint::cold_path();
+            return false;
+        }
+        if self.bitmap.get(vector) {
+            self.bitmap.clear(vector, vector + 1);
+            return true;
+        }
+        false
+    }
+
+    /// Pops the highest-priority pending interrupt vector.
+    #[inline]
+    pub fn pop(&mut self) -> Option<u32> {
+        let vector = self.bitmap.scan()?;
+        self.bitmap.clear(vector, vector + 1);
+        Some(vector)
+    }
+
+    /// Pops the highest-priority pending interrupt vector in `[min, max)`.
+    #[inline]
+    pub fn pop_in_range(&mut self, min: u32, max: u32) -> Option<u32> {
+        let min = (min as usize).min(N);
+        let max = (max as usize).min(N);
+        if min >= max {
+            return None;
+        }
+        let vector = self.bitmap.scan_range(min, max)?;
+        self.bitmap.clear(vector, vector + 1);
+        Some(vector)
+    }
+}
+
 impl<const N: usize, const WORDS: usize> InterruptTracker<N, WORDS> {
     /// Creates an in-place pinned initializer for `InterruptTracker<N, WORDS>`.
     pub fn init() -> impl PinInit<Self, Infallible> {
@@ -121,47 +190,49 @@ impl<const N: usize, const WORDS: usize> InterruptTracker<N, WORDS> {
         })
     }
 
+    /// Executes `f` while holding the tracker's spinlock, amortizing multiple bitmap queries,
+    /// pops, and clears into a single lock acquisition.
+    #[inline]
+    pub fn with_lock<R>(&self, f: impl FnOnce(&mut LockedInterruptBitmap<'_, N, WORDS>) -> R) -> R {
+        ksync::lock!(let mut guard = self.lock_lock());
+        let mut locked = LockedInterruptBitmap { bitmap: guard.as_mut().bitmap_mut() };
+        f(&mut locked)
+    }
+
     /// Returns whether there are pending interrupts.
     #[inline]
     pub fn pending(&self) -> bool {
-        ksync::lock!(let guard = self.lock_lock());
-        guard.bitmap().scan().is_some()
+        self.with_lock(|bm| bm.is_pending())
+    }
+
+    /// Returns whether any vector in `[min, max)` is pending.
+    #[inline]
+    pub fn pending_in_range(&self, min: u32, max: u32) -> bool {
+        self.with_lock(|bm| bm.pending_in_range(min, max))
     }
 
     /// Clears all vectors in the range `[min, max)`.
     #[inline]
     pub fn clear(&self, min: u32, max: u32) {
-        ksync::lock!(let mut guard = self.lock_lock());
-        guard.as_mut().bitmap_mut().clear(min, max);
+        self.with_lock(|bm| bm.clear(min, max));
     }
 
     /// Pops the specified vector, if it is pending.
     #[inline]
     pub fn try_pop(&self, vector: u32) -> bool {
-        // TODO(https://fxbug.dev/572853263): Combine the `X86_INT_NMI` check and priority `pop`
-        // under one spinlock acquisition in `LocalApicState::pop_next_interrupt`
-        // (`arch/x86/hypervisor/common/local_apic.rs`).
-        if (vector as usize) >= N {
-            core::hint::cold_path();
-            return false;
-        }
-        ksync::lock!(let mut guard = self.lock_lock());
-        if guard.bitmap().get(vector) {
-            guard.as_mut().bitmap_mut().clear(vector, vector + 1);
-            return true;
-        }
-        false
+        self.with_lock(|bm| bm.try_pop(vector))
     }
 
     /// Pops the highest priority interrupt.
     #[inline]
     pub fn pop(&self) -> Option<u32> {
-        ksync::lock!(let mut guard = self.lock_lock());
-        if let Some(vector) = guard.bitmap().scan() {
-            guard.as_mut().bitmap_mut().clear(vector, vector + 1);
-            return Some(vector);
-        }
-        None
+        self.with_lock(|bm| bm.pop())
+    }
+
+    /// Pops the highest-priority pending interrupt vector in `[min, max)`.
+    #[inline]
+    pub fn pop_in_range(&self, min: u32, max: u32) -> Option<u32> {
+        self.with_lock(|bm| bm.pop_in_range(min, max))
     }
 
     /// Tracks the given interrupt.
@@ -322,6 +393,54 @@ mod tests {
             expect_eq!(unwrap_some!(tracker.pop()), 2);
             expect_eq!(unwrap_some!(tracker.pop()), 5);
         }
+        // Verify bounded range queries and pops (`pending_in_range` / `pop_in_range`).
+        expect_ok!(tracker.track(1));
+        expect_ok!(tracker.track(3));
+        expect_ok!(tracker.track(6));
+        expect_false!(tracker.pending_in_range(4, 6));
+        expect_false!(tracker.pending_in_range(5, 5));
+        expect_false!(tracker.pending_in_range(8, 12));
+        expect_true!(tracker.pending_in_range(0, 4));
+        expect_true!(tracker.pending_in_range(6, 12));
+        expect_true!(tracker.pop_in_range(4, 6).is_none());
+        expect_true!(tracker.pop_in_range(5, 5).is_none());
+        #[cfg(target_arch = "x86_64")]
+        {
+            expect_eq!(unwrap_some!(tracker.pop_in_range(0, 4)), 3);
+            expect_eq!(unwrap_some!(tracker.pop_in_range(0, 4)), 1);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            expect_eq!(unwrap_some!(tracker.pop_in_range(0, 4)), 1);
+            expect_eq!(unwrap_some!(tracker.pop_in_range(0, 4)), 3);
+        }
+        expect_true!(tracker.pop_in_range(0, 4).is_none());
+        expect_eq!(unwrap_some!(tracker.pop_in_range(4, 12)), 6);
+        expect_false!(tracker.pending());
+
+        // Verify batched `with_lock` queries, pops, and clears under one lock acquisition.
+        expect_ok!(tracker.track(1));
+        expect_ok!(tracker.track(2));
+        expect_ok!(tracker.track(5));
+        let (pending0, pop2_a, pop2_b, range_before, popped_hi, range_after, pending_end) = tracker
+            .with_lock(|bm| {
+                let pending0 = bm.is_pending();
+                let pop2_a = bm.try_pop(2);
+                let pop2_b = bm.try_pop(2);
+                let range_before = bm.pending_in_range(4, 8);
+                let popped_hi = bm.pop_in_range(4, 8);
+                let range_after = bm.pending_in_range(4, 8);
+                bm.clear(0, 2);
+                let pending_end = bm.is_pending();
+                (pending0, pop2_a, pop2_b, range_before, popped_hi, range_after, pending_end)
+            });
+        expect_true!(pending0);
+        expect_true!(pop2_a);
+        expect_false!(pop2_b);
+        expect_true!(range_before);
+        expect_eq!(unwrap_some!(popped_hi), 5);
+        expect_false!(range_after);
+        expect_false!(pending_end);
         expect_false!(tracker.pending());
     }
 }

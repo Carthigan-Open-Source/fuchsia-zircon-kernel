@@ -90,6 +90,15 @@ pub enum VcpuExit {
     /// VMCALL instruction trap (x86_64).
     #[cfg(target_arch = "x86_64")]
     Vmcall,
+    /// Nested page table violation (x86_64 SVM).
+    #[cfg(target_arch = "x86_64")]
+    NptViolation,
+    /// VMMCALL instruction trap (x86_64 SVM).
+    #[cfg(target_arch = "x86_64")]
+    Vmmcall,
+    /// Guest shutdown / triple fault (x86_64 SVM).
+    #[cfg(target_arch = "x86_64")]
+    Shutdown,
 
     /// Unsupported guest operation or exit reason.
     NotSupported,
@@ -180,6 +189,12 @@ pub fn ktrace_vcpu_exit(exit: VcpuExit, exit_address: u64) {
         VcpuExit::Pause => intern_string!("exit:pause"),
         #[cfg(target_arch = "x86_64")]
         VcpuExit::Vmcall => intern_string!("exit:vmcall"),
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::NptViolation => intern_string!("exit:npt_violation"),
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::Vmmcall => intern_string!("exit:vmmcall"),
+        #[cfg(target_arch = "x86_64")]
+        VcpuExit::Shutdown => intern_string!("exit:shutdown"),
 
         VcpuExit::NotSupported => intern_string!("exit:not_supported"),
         VcpuExit::Failure => intern_string!("exit:failure"),

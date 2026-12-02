@@ -14,8 +14,11 @@ use zr::static_assert;
 use zx_status::Status;
 use zx_types::{ZX_GUEST_TRAP_BELL, ZX_GUEST_TRAP_IO, ZX_GUEST_TRAP_MEM, zx_vaddr_t};
 
+use super::svm::cpu_state::SvmInfo;
+use super::svm::guest::SvmGuestState;
 use super::vmx::guest::VmxGuestState;
 use crate::arch_rs::x86::feature::{X86_FEATURE_VMX, x86_feature_test};
+use crate::arch_rs::x86::mmu::{X86ArchVmAspace, guest_uses_npt};
 use crate::hypervisor::aspace::GuestPhysicalAspace;
 use crate::hypervisor::trap_map::TrapMap;
 use crate::ksync_kernel::TrackedMutex;
@@ -37,26 +40,40 @@ type VpidAllocator = IdAllocator<u16, TrackedMutex, MAX_VPID, MIN_VPID, VPID_BIT
 // `VpidAllocator::init` only fails if the largest VPID does not fit in a `u16`.
 static_assert!(MAX_VPID - 1 <= u16::MAX as usize);
 
+/// Hardware virtualization backend state owned by a [`Guest`].
+pub(super) enum GuestBackend {
+    /// Intel VMX guest state.
+    Vmx(VmxGuestState),
+    /// AMD SVM guest state.
+    Svm(SvmGuestState),
+}
+
 /// Represents a guest within the hypervisor.
 ///
-/// `vmx` is declared first so that dropping a guest tears down its VMX state (`free_vmx_state`)
-/// before dropping `gpa`, `traps`, and `vpid_allocator`.
+/// `backend` is declared first so that dropping a guest tears down its hardware backend state
+/// (`free_vmx_state` or `free_svm_state`) before dropping `gpa`, `traps`, and `vpid_allocator`.
 ///
 /// # Safety-usable invariant
 ///
 /// Any live `Guest` returned by [`Guest::create`] guarantees:
 ///
-/// - Every CPU supports VMX (`x86_feature_test(X86_FEATURE_VMX)`).
-/// - `vmx` holds an active reference on the per-CPU VMX state, keeping VMXON active on all online
-///   CPUs (assuming no CPU hotplug while guests are active; see TODO on `alloc_vmx_state`) with
-///   `VmxInfo::vmx_controls` verified, and owns an allocated 4-KiB MSR bitmaps page, until `Guest`
-///   is dropped.
+/// - When `backend` is `GuestBackend::Vmx(vmx)`: every CPU supports VMX
+///   (`x86_feature_test(X86_FEATURE_VMX)`), and `vmx` holds an active reference on the per-CPU VMX
+///   state, keeping VMXON active on all online CPUs (assuming no CPU hotplug while guests are
+///   active; see TODO on `alloc_vmx_state`) with `VmxInfo::vmx_controls` verified, and owns an
+///   allocated 4-KiB MSR bitmaps page, until `Guest` is dropped.
+/// - When `backend` is `GuestBackend::Svm(svm)`: every CPU supports SVM
+///   (`x86_feature_test(X86_FEATURE_SVM)`) with verified [`SvmInfo`] (`revision >= 1`,
+///   `nasid >= 2`, `NP`, `NRIPS`, `DecodeAssists`), and `svm` holds an active reference on the
+///   per-CPU SVM state (`EFER.SVME`, `VM_HSAVE_PA`, and per-CPU host VMCB pages active on all
+///   online CPUs, assuming no CPU hotplug while guests are active), and owns allocated 12-KiB IOPM
+///   and 8-KiB MSRPM pages, until `Guest` is dropped.
 /// - `LK_INIT_LEVEL_KERNEL` initialization has completed (pre-existing assumption of
 ///   `Guest::create`, which is only invoked from userspace syscalls or kernel unit tests).
 #[pin_data]
 #[derive(Recyclable)]
 pub struct Guest {
-    vmx: VmxGuestState,
+    backend: GuestBackend,
     gpa: GuestPhysicalAspace,
     #[pin]
     traps: TrapMap,
@@ -64,10 +81,17 @@ pub struct Guest {
     vpid_allocator: VpidAllocator,
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<VmxGuestState>();
+    assert_send_sync::<SvmGuestState>();
+    assert_send_sync::<GuestBackend>();
+};
+
 impl Guest {
-    fn init(vmx: VmxGuestState, gpa: GuestPhysicalAspace) -> impl PinInit<Self, Status> {
+    fn init(backend: GuestBackend, gpa: GuestPhysicalAspace) -> impl PinInit<Self, Status> {
         pin_init!(Self {
-            vmx,
+            backend,
             gpa,
             traps <- TrapMap::new(),
             vpid_allocator <- VpidAllocator::init(),
@@ -78,29 +102,47 @@ impl Guest {
     ///
     /// # Safety-usable invariant
     ///
-    /// On `Ok(guest)`, `guest` satisfies the [`Guest`] type invariants: every CPU supports
-    /// `X86_FEATURE_VMX`, `VmxGuestState` keeps VMXON active on all online CPUs with
-    /// `VmxInfo::vmx_controls` verified until `guest` is dropped (assuming no CPU hotplug while
-    /// guests are active; see TODO on `alloc_vmx_state`), `vmx` owns an allocated 4-KiB MSR
-    /// bitmaps page, and `LK_INIT_LEVEL_KERNEL` initialization has completed (pre-existing
+    /// On `Ok(guest)`, `guest` satisfies the [`Guest`] type invariants for its active
+    /// [`GuestBackend`] (`Vmx` or `Svm`): the hardware backend is active on all online CPUs until
+    /// `guest` is dropped (assuming no CPU hotplug while guests are active), its permission maps
+    /// are allocated, and `LK_INIT_LEVEL_KERNEL` initialization has completed (pre-existing
     /// assumption of `Guest::create`).
     pub fn create() -> Result<Pin<UniquePtr<Guest>>, Status> {
-        // Check that the CPU supports VMX.
-        if !x86_feature_test(X86_FEATURE_VMX) {
+        // Match `X86ArchVmAspace`'s guest page-table selection via `guest_uses_npt()` (preferring
+        // Intel VMX/EPT when both VMX and SVM are advertised) and verify required SVM features
+        // before allocating the guest physical address space.
+        let (gpa, backend) = if guest_uses_npt() {
+            SvmInfo::read()?;
+            let gpa = GuestPhysicalAspace::create()?;
+            // SAFETY: `gpa.arch_aspace()` is structurally pinned inside `gpa`'s `VmAspace` for
+            // the lifetime of `gpa` and stays valid for this read-only `is_npt()` check.
+            assert!(
+                unsafe { X86ArchVmAspace::from_arch_aspace(Pin::new_unchecked(gpa.arch_aspace())) }
+                    .is_npt(),
+                "SVM guest physical address space must use NptPolicy"
+            );
+            // SAFETY: `SvmInfo::read()` succeeded above, `Guest::create` is only invoked from
+            // userspace syscalls or kernel unit tests after `LK_INIT_LEVEL_KERNEL` initialization
+            // has completed, and CPU hotplug does not unplug or hotplug-online CPUs across
+            // `SvmGuestState::create` (including failure rollback) through `SvmGuestState::drop`.
+            // Every `Vcpu` must be dropped before its `Guest` (`Vcpu::create`).
+            let svm = unsafe { SvmGuestState::create() }?;
+            (gpa, GuestBackend::Svm(svm))
+        } else if x86_feature_test(X86_FEATURE_VMX) {
+            let gpa = GuestPhysicalAspace::create()?;
+            // SAFETY: `x86_feature_test(X86_FEATURE_VMX)` succeeded above, `Guest::create` is
+            // only invoked from userspace syscalls or kernel unit tests after
+            // `LK_INIT_LEVEL_KERNEL` initialization has completed, and CPU hotplug does not unplug
+            // CPUs across `VmxGuestState::create` (including failure rollback) through
+            // `VmxGuestState::drop` (see TODO on `alloc_vmx_state`). Every `Vcpu` must be dropped
+            // (having `VMCLEAR`ed its VMCS) before its `Guest` (`Vcpu::create`).
+            let vmx = unsafe { VmxGuestState::create(&gpa) }?;
+            (gpa, GuestBackend::Vmx(vmx))
+        } else {
             return Err(Status::NOT_SUPPORTED);
-        }
+        };
 
-        let gpa = GuestPhysicalAspace::create()?;
-
-        // SAFETY: `x86_feature_test(X86_FEATURE_VMX)` succeeded above, `Guest::create` is only
-        // invoked from userspace syscalls or kernel unit tests after `LK_INIT_LEVEL_KERNEL`
-        // initialization has completed, and CPU hotplug does not unplug CPUs across
-        // `VmxGuestState::create` (including failure rollback) through `VmxGuestState::drop` (see
-        // TODO on `alloc_vmx_state`). Every `Vcpu` must be dropped (having `VMCLEAR`ed its VMCS)
-        // before its `Guest` (`Vcpu::create`).
-        let vmx = unsafe { VmxGuestState::create(&gpa) }?;
-
-        let guest = kalloc::Box::try_pin_init(Self::init(vmx, gpa))?;
+        let guest = kalloc::Box::try_pin_init(Self::init(backend, gpa))?;
         // SAFETY: Only the pointer to the guest moves, not the guest, and the guest is pinned again
         // below.
         let guest = unsafe { Pin::into_inner_unchecked(guest) };
@@ -150,23 +192,27 @@ impl Guest {
     }
 
     /// Returns the guest physical address space.
+    #[inline]
     pub(super) fn physical_aspace(&self) -> &GuestPhysicalAspace {
         &self.gpa
     }
 
     /// Returns the root `VmAddressRegion` of the guest physical address space.
+    #[inline]
     pub fn root_vmar(&self) -> RefPtr<VmAddressRegion> {
         self.gpa.root_vmar()
     }
 
     /// Returns the traps of the guest.
+    #[inline]
     pub(super) fn traps(&self) -> &TrapMap {
         &self.traps
     }
 
-    /// Returns the VMX-specific guest state.
-    pub(super) fn vmx(&self) -> &VmxGuestState {
-        &self.vmx
+    /// Returns the hardware backend-specific guest state.
+    #[inline]
+    pub(super) fn backend(&self) -> &GuestBackend {
+        &self.backend
     }
 
     /// Allocates a VPID / VCPU ID for a VCPU of the guest.

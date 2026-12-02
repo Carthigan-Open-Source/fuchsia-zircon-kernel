@@ -7,5 +7,8 @@
 //! AMD SVM hardware virtualization backend.
 
 pub(in super::super) mod cpu_state;
+pub(super) mod guest;
 mod state;
+pub(super) mod vcpu;
 mod vmcb;
+mod vmexit;

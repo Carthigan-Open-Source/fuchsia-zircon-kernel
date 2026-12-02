@@ -46,9 +46,6 @@ use crate::platform_rs::timer::InstantMono;
 pub(in super::super) enum CommonRdmsr {
     /// MSR read succeeded; advance RIP and store the 64-bit value into `EDX:EAX`.
     Value(u64),
-    /// x2APIC MSR read succeeded; advance RIP and store the value into `RAX` (leaving `RDX`
-    /// unchanged).
-    ApicValue(u64),
     /// Unhandled or invalid MSR read injected `#GP(0)`; do not advance RIP.
     Faulted,
 }
@@ -119,7 +116,7 @@ pub(in super::super) fn handle_common_rdmsr(
         | X86_MSR_SMI_COUNT => CommonRdmsr::Value(0),
         X2APIC_MSR_BASE..=X2APIC_MSR_MAX => {
             match handle_apic_rdmsr(rcx, apic_id, local_apic_state) {
-                Some(val) => CommonRdmsr::ApicValue(val),
+                Some(val) => CommonRdmsr::Value(val),
                 None => CommonRdmsr::Faulted,
             }
         }

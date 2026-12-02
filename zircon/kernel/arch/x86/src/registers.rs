@@ -1623,27 +1623,7 @@ pub unsafe fn read_hw_debug_regs() -> X86DebugState {
     let mut debug_state = X86DebugState::default();
     // SAFETY: Caller guarantees CPL 0 and `DR7.GD == 0`.
     unsafe {
-        core::arch::asm!(
-            "mov {}, dr0",
-            out(reg) debug_state.dr[0],
-            options(nostack),
-        );
-        core::arch::asm!(
-            "mov {}, dr1",
-            out(reg) debug_state.dr[1],
-            options(nostack),
-        );
-        core::arch::asm!(
-            "mov {}, dr2",
-            out(reg) debug_state.dr[2],
-            options(nostack),
-        );
-        core::arch::asm!(
-            "mov {}, dr3",
-            out(reg) debug_state.dr[3],
-            options(nostack),
-        );
-
+        debug_state.dr = read_hw_dr0_dr3();
         debug_state.dr6 = read_debug_status();
 
         core::arch::asm!(
@@ -1669,28 +1649,10 @@ pub unsafe fn read_hw_debug_regs() -> X86DebugState {
 #[inline(always)]
 pub unsafe fn write_hw_debug_regs(debug_state: &X86DebugState) {
     // SAFETY: Caller guarantees CPL 0, `DR7.GD == 0`, and that `debug_state` was validated by
-    // `validate_debug_state` or read from hardware.
+    // `validate_debug_state` (restricting `dr` to userspace addresses, which cannot fire
+    // kernel-mode breakpoints before `DR7` is rewritten) or read from hardware.
     unsafe {
-        core::arch::asm!(
-            "mov dr0, {}",
-            in(reg) debug_state.dr[0],
-            options(nostack),
-        );
-        core::arch::asm!(
-            "mov dr1, {}",
-            in(reg) debug_state.dr[1],
-            options(nostack),
-        );
-        core::arch::asm!(
-            "mov dr2, {}",
-            in(reg) debug_state.dr[2],
-            options(nostack),
-        );
-        core::arch::asm!(
-            "mov dr3, {}",
-            in(reg) debug_state.dr[3],
-            options(nostack),
-        );
+        write_hw_dr0_dr3(&debug_state.dr);
 
         // IMPORTANT: DR6 and DR7 should be already masked at this point by calling
         // `validate_debug_state`.
@@ -1701,6 +1663,46 @@ pub unsafe fn write_hw_debug_regs(debug_state: &X86DebugState) {
             in(reg) debug_state.dr7,
             options(nostack),
         );
+    }
+}
+
+/// Reads hardware debug address registers `DR0`-`DR3`.
+///
+/// # Safety
+///
+/// The caller must ensure that the current privilege level is CPL 0 and `DR7.GD == 0` so debug
+/// register access does not trap. Callers needing an atomic 4-register snapshot across `DR0`-`DR3`
+/// must also hold interrupts and preemption disabled.
+#[inline(always)]
+pub(super) unsafe fn read_hw_dr0_dr3() -> [u64; HW_DEBUG_REGISTERS_COUNT] {
+    let mut dr = [0u64; HW_DEBUG_REGISTERS_COUNT];
+    // SAFETY: Caller guarantees CPL 0 and `DR7.GD == 0`, so reading `DR0`-`DR3` does not trap.
+    unsafe {
+        core::arch::asm!("mov {}, dr0", out(reg) dr[0], options(nostack));
+        core::arch::asm!("mov {}, dr1", out(reg) dr[1], options(nostack));
+        core::arch::asm!("mov {}, dr2", out(reg) dr[2], options(nostack));
+        core::arch::asm!("mov {}, dr3", out(reg) dr[3], options(nostack));
+    }
+    dr
+}
+
+/// Writes hardware debug address registers `DR0`-`DR3`.
+///
+/// # Safety
+///
+/// The caller must ensure that the current privilege level is CPL 0 and `DR7.GD == 0` so debug
+/// register access does not trap. Callers must ensure hardware `DR7` breakpoints are disabled (or
+/// appropriate for `dr`) so writing `dr` does not trigger spurious host breakpoints, and callers
+/// needing atomic 4-register updates must hold interrupts and preemption disabled.
+#[inline(always)]
+pub(super) unsafe fn write_hw_dr0_dr3(dr: &[u64; HW_DEBUG_REGISTERS_COUNT]) {
+    // SAFETY: Caller guarantees CPL 0, `DR7.GD == 0`, and hardware `DR7` breakpoints disabled (or
+    // appropriate for `dr`), so writing `DR0`-`DR3` neither traps nor fires spurious breakpoints.
+    unsafe {
+        core::arch::asm!("mov dr0, {}", in(reg) dr[0], options(nostack));
+        core::arch::asm!("mov dr1, {}", in(reg) dr[1], options(nostack));
+        core::arch::asm!("mov dr2, {}", in(reg) dr[2], options(nostack));
+        core::arch::asm!("mov dr3, {}", in(reg) dr[3], options(nostack));
     }
 }
 

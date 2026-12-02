@@ -17,11 +17,15 @@ use zr::static_assert;
 use super::super::common::regs::has_error_code;
 use super::super::common::trap::IoInfo;
 use super::state::{SvmState, svm_enter_asm};
+#[cfg(ktest)]
+use crate::arch_rs::ops::num_spinlocks_held;
 use crate::arch_rs::x86::interrupts::{X86_INT_NMI, X86_INT_PLATFORM_BASE};
 use crate::arch_rs::{
     InterruptSavedState, arch_interrupt_restore, arch_interrupt_save, blocking_disallowed,
     ints_disabled, set_blocking_disallowed,
 };
+#[cfg(ktest)]
+use crate::hypervisor::page::PagePtr;
 use crate::hypervisor::state_invalidator::Invalidate;
 use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
 use crate::kernel::types::PAddr;
@@ -972,7 +976,8 @@ impl AutoVmcb {
     ///   dropped.
     /// - Until the returned `AutoVmcb` is invalidated or dropped, the calling thread must not
     ///   block and preemption must remain disabled; interrupts must remain disabled until the
-    ///   returned `AutoVmcb` is **dropped** (not merely invalidated).
+    ///   returned `AutoVmcb` is **dropped** (not merely invalidated), except during the controlled
+    ///   interrupt window inside [`Self::dispatch_pending_interrupt_and_invalidate`].
     /// - The returned `AutoVmcb` must be dropped on the calling thread (not leaked) so that
     ///   interrupt, preemption, and blocking states are restored.
     #[inline]
@@ -1125,6 +1130,46 @@ impl AutoVmcb {
         }
         vmcb.control.clean &= !(VMCB_CLEAN_INTERCEPTS | VMCB_CLEAN_TPR);
     }
+
+    /// Dispatches a pending physical external interrupt after `VMEXIT_INTR` through a controlled
+    /// 1-instruction host interrupt window (`sti; nop; cli`) and invalidates this `AutoVmcb`.
+    ///
+    /// Unlike Intel VMX with `ACK_INT_ON_EXIT`, AMD SVM leaves the external interrupt pending in
+    /// the Local APIC. This method clears `self.active` and `blocking_disallowed` (which Zircon's
+    /// interrupt handler asserts), opens a 1-instruction `sti; nop; cli` window while `self.apd`
+    /// keeps preemption disabled, and then re-enables preemption to flush any pending reschedule.
+    ///
+    /// # Safety
+    ///
+    /// - `self` must not have been invalidated (interrupts, preemption, and blocking are currently
+    ///   disabled by `self`).
+    /// - CPL must be 0, `RFLAGS.DF == 0`, `DR7.GD == 0`, the host IDT must be installed, and
+    ///   `%gs.base` must point to this CPU's initialized `x86_percpu` (with `PerCpu`, the local
+    ///   APIC, and `current_thread` in `THREAD_RUNNING` state with unaliased `KernelStack`
+    ///   metadata and rescheduling permitted once preemption is re-enabled).
+    /// - No spinlocks, thread lock, or active `ChainLockTransaction` may be held.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called after [`Invalidate::invalidate`].
+    pub(super) unsafe fn dispatch_pending_interrupt_and_invalidate(&mut self) {
+        assert!(self.active.is_some(), "AutoVmcb accessed after invalidate");
+        debug_assert!(ints_disabled());
+        debug_assert!(blocking_disallowed());
+        self.active = None;
+        set_blocking_disallowed(false);
+        // SAFETY: Caller guarantees CPL 0, `RFLAGS.DF == 0`, `DR7.GD == 0`, installed host IDT,
+        // initialized `%gs.base`/`PerCpu`/local APIC/`current_thread` (`THREAD_RUNNING`, unaliased
+        // `KernelStack`), and no held spinlocks, thread lock, or active `ChainLockTransaction`.
+        // `&mut self` ensures no `&Vmcb`/`&mut Vmcb` reference is live, `blocking_disallowed` was
+        // just cleared as asserted by Zircon's interrupt handler, `self.apd` keeps preemption
+        // disabled across `sti; nop; cli`, and `cli` restores `RFLAGS.IF = 0` before
+        // `self.apd.enable()` and `Drop`.
+        unsafe {
+            core::arch::asm!("sti", "nop", "cli");
+        }
+        self.apd.enable();
+    }
 }
 
 impl Invalidate for AutoVmcb {
@@ -1147,6 +1192,38 @@ impl Drop for AutoVmcb {
         }
         arch_interrupt_restore(self.int_state);
     }
+}
+
+/// Runs `f` with a scoped [`AutoVmcb`] backed by the allocated `vmcb_page` (for `#[cfg(ktest)]`
+/// unit tests).
+///
+/// Asserts normal ktest thread entry preconditions (`!ints_disabled()`, `!blocking_disallowed()`,
+/// and `num_spinlocks_held() == 0`) and derives the physical address from `vmcb_page` without
+/// creating a `&mut Vmcb` reference so physmap provenance remains intact even if `f` runs
+/// `svm_enter_asm`.
+///
+/// # Safety
+///
+/// `f` must uphold [`AutoVmcb::new`]'s post-entry invariants for the entire duration of the call:
+/// while the [`AutoVmcb`] remains active (before calling `vmcb.invalidate()`), `f` must not
+/// re-enable interrupts, clear `blocking_disallowed`, call blocking helpers, or leak a spinlock /
+/// `ChainLockTransaction` guard past `f`'s return.
+#[cfg(ktest)]
+pub(super) unsafe fn with_vmcb<R>(
+    vmcb_page: &mut PagePtr<Vmcb>,
+    f: impl FnOnce(&mut AutoVmcb) -> R,
+) -> R {
+    assert!(!ints_disabled() && !blocking_disallowed() && num_spinlocks_held() == 0);
+    let vmcb_pa = vmcb_page.physical_address();
+    // SAFETY: The assertion above guarantees `!ints_disabled()`, `!blocking_disallowed()`, and
+    // `num_spinlocks_held() == 0` (ruling out any active `ChainLockTransaction` or live outer
+    // `AutoVmcb` on this thread); `vmcb_page` is a live, wired 4-KiB `PagePtr<Vmcb>` whose `&mut`
+    // borrow guarantees exclusive access for this scope with no live `&Vmcb`/`&mut Vmcb` aliases
+    // (`AutoVmcb::new` also asserts `vmcb_pa` is non-zero, 4-KiB-aligned, and within the physmap);
+    // `f` receives only `&mut AutoVmcb`, so `vmcb` cannot be leaked and always drops on the
+    // calling thread; and caller guarantees `f` upholds `AutoVmcb::new`'s post-entry invariants.
+    let mut vmcb = unsafe { AutoVmcb::new(vmcb_pa) };
+    f(&mut vmcb)
 }
 
 /// Unit tests for AMD SVM VMCB layout, encodings, decoders, and [`AutoVmcb`].
