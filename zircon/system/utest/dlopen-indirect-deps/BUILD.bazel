@@ -9,12 +9,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":dlopen-indirect-deps-test-pkg"],
-    visibility = ["//zircon/system/utest:__pkg__"],
-)
-
 fx_cc_test_binary(
     name = "dlopen-indirect-deps",
     srcs = ["dlopen-indirect-deps.c"],

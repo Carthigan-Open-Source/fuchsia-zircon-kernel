@@ -18,12 +18,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":image-format-test_test"],
-    visibility = ["//zircon/system/ulib:__pkg__"],
-)
-
 # Shared test sources compiled once against the header-only API. Each test
 # binary links this library with one implementation of
 # <lib/image-format/image_format.h>.

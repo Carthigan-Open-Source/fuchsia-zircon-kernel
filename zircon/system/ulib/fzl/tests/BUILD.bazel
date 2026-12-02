@@ -7,15 +7,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":fzl-unittest-package",
-        ":fzl-zxtest-unittest-package",
-    ],
-    visibility = ["//zircon/system/ulib:__pkg__"],
-)
-
 fx_unittest_package(
     name = "fzl-zxtest-unittest-package",
     unit_tests = [":fzl-zxtest"],

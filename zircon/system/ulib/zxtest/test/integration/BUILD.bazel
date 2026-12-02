@@ -19,25 +19,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":zxtest-integration-stream-test",
-        ":zxtest-integration-test",
-    ],
-    visibility = ["//zircon/system/ulib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":zxtest-context_host_test",
-        ":zxtest-integration-streams_host_test",
-        ":zxtest-integration_host_test",
-    ],
-    visibility = ["//zircon/system/ulib:__pkg__"],
-)
-
 # @bazel2gn:transformer=deps
 _COMMON_DEPS = select({
     "@platforms//os:fuchsia": [

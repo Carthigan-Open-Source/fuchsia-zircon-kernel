@@ -18,12 +18,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":stdio-test-pkg"],
-    visibility = ["//zircon/system/utest:__pkg__"],
-)
-
 fx_cc_test_binary(
     name = "stdio-test",
     srcs = [

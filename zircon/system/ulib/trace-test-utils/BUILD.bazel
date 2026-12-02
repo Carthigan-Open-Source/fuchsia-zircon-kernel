@@ -9,12 +9,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":trace_fixture"],
-    visibility = ["//zircon/system/ulib:__pkg__"],
-)
-
 # Note: Fuchsia-only target matching platform-only deps via target_compatible_with.
 fx_cc_source_library_zx(
     name = "trace-test-utils",

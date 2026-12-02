@@ -8,12 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":image-format-core-tests"],
-    visibility = ["//zircon/system/ulib:__pkg__"],
-)
-
 # This crate is no_std and has no dependencies (not even the FIDL bindings, or
 # the zbi crate, whose dependencies are built with std), so that it can be
 # linked into contexts without Rust std, such as hermetic C/C++ static

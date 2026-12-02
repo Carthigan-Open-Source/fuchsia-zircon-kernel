@@ -150,11 +150,3 @@ host_rustc_test(
         "//third_party/rust_crates/vendor:tempfile",
     ],
 )
-
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":e2e_test",
-        ":lib_test",
-    ],
-)

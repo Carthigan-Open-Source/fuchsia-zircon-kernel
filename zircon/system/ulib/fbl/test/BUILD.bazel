@@ -20,21 +20,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":fbl-test"],
-    visibility = ["//zircon/system/ulib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [
-        ":fbl-gmock-test_host_test",
-        ":fbl_host_test",
-    ],
-    visibility = ["//zircon/system/ulib:__pkg__"],
-)
-
 # TODO(https://fxbug.dev/570694755): bazel2gn does not translate `includes` or
 # `exec_properties` on fx_cc_test_binary, so restore the GN equivalents by hand.
 # @bazel2gn:raw_attribute:include_dirs = [ "include" ]

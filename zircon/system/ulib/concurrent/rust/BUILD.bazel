@@ -9,18 +9,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":concurrent-rust-test-pkg"],
-    visibility = ["//zircon/system/ulib:__pkg__"],
-)
-
-test_suite(
-    name = "host_tests",
-    tests = [":concurrent_host_test"],
-    visibility = ["//zircon/system/ulib:__pkg__"],
-)
-
 # TODO(https://fxbug.dev/570694755): The kernel build is not yet supported in
 # Bazel, so the kernel-only feature and `//zircon/kernel/lib/arch:arch-rs`
 # dependency are emitted in GN via raw_attribute.

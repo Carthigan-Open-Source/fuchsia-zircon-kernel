@@ -9,22 +9,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# Explicit `tests` lists are needed because this directory defines both Fuchsia
-# and host test suites; bazel2gn does not support `test_suite`.
-# @bazel2gn:skip
-test_suite(
-    name = "tests",
-    tests = [":concurrent-test-pkg"],
-    visibility = ["//zircon/system/ulib:__pkg__"],
-)
-
-# @bazel2gn:skip
-test_suite(
-    name = "host_tests",
-    tests = [":concurrent-test_host_test"],
-    visibility = ["//zircon/system/ulib:__pkg__"],
-)
-
 fx_cc_test_binary(
     name = "concurrent-test",
     srcs = [

@@ -17,12 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":debugger-tests"],
-    visibility = ["//zircon/system/utest:__pkg__"],
-)
-
 # To run this test, either
 #   * add debugger-test-pkg to your universe and run `fx test` (preferred).
 #   * add debugger-bootfs-test to dev_bootfs_labels and run `fx shell /boot/test/debugger-test`.

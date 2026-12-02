@@ -8,15 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [
-        ":trace-vthread-test-pkg",
-        ":trace-vthread-with-static-engine-test-pkg",
-    ],
-    visibility = ["//zircon/system/ulib:__pkg__"],
-)
-
 # Common pieces of the unittest.
 fx_cc_library(
     name = "test-common",

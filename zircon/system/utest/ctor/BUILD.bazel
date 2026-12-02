@@ -9,12 +9,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":ctor-test-pkg"],
-    visibility = ["//zircon/system/utest:__pkg__"],
-)
-
 # cc_shared_library() does not compile sources or propagate CcInfo headers, so
 # dso-ctor is split into a companion fx_cc_library() for compilation/headers
 # and an fx_cc_shared_library() linked via dynamic_deps on :ctor.

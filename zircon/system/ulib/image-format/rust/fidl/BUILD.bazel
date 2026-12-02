@@ -8,12 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":image-format-rust-tests"],
-    visibility = ["//zircon/system/ulib:__pkg__"],
-)
-
 # The Rust API of image-format, in terms of the Rust FIDL binding types.
 rustc_library(
     name = "fidl",

@@ -17,12 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = [":pty-test_test"],
-    visibility = ["//zircon/system/utest:__pkg__"],
-)
-
 fx_cc_test_binary(
     name = "pty",
     srcs = ["pty-test.cc"],
