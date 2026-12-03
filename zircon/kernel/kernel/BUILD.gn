@@ -278,6 +278,7 @@ kernel_rust_mod("kernel-rs") {
     "owned_wait_queue/pi_chain.rs",
     "owned_wait_queue/propagate.rs",
     "owned_wait_queue/unit_tests.rs",
+    "owned_wait_queue/wake.rs",
     "owned_wait_queue_pool.rs",
     "percpu.rs",
     "recurring_callback.rs",
