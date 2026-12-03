@@ -208,7 +208,7 @@ class PreemptionState {
     }
     rust_preemption_state_eager_resched_reenable_slow(*this, old_state);
   }
-  // LINT.ThenChange(//zircon/kernel/kernel/thread/mod.rs:PreemptionStateFastPaths)
+  // LINT.ThenChange(//zircon/kernel/kernel/thread/preempt.rs:PreemptionStateFastPaths)
 
  private:
   friend concurrent::CapabilityToken<PreemptionState>;
