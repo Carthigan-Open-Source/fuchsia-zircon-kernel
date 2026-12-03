@@ -200,8 +200,7 @@ impl<W: VmarMapsInfoWriter> VmEnumerator for AspaceEnumerator<'_, W> {
         let map_base = map.base().0;
         let map_size = map.size();
         let map_object_offset = map.object_offset();
-        let vmo: RefPtr<VmObject> =
-            map.vmo_locked(guard.token()).expect("mapping in aspace must have a VMO");
+        let vmo: RefPtr<VmObject> = map.live_object_locked(guard.token()).clone();
         let mut region_offset = 0;
         let mut entry = zx_info_maps_t::default();
 
@@ -363,8 +362,7 @@ impl<W: VmoInfoWriter> VmEnumerator for AspaceVmoEnumerator<'_, W> {
         mut guard: Pin<&mut VmAspaceGuard<'_>>,
     ) -> Status {
         if self.available < self.max {
-            let vmo: RefPtr<VmObject> =
-                map.vmo_locked(guard.token()).expect("mapping in aspace must have a VMO");
+            let vmo: RefPtr<VmObject> = map.live_object_locked(guard.token()).clone();
             let available = self.available;
             let vmos = &mut *self.vmos;
             let mut status = Ok(());
@@ -1228,8 +1226,7 @@ impl VmEnumerator for AspaceVmoDumper {
         _depth: u32,
         guard: Pin<&mut VmAspaceGuard<'_>>,
     ) -> Status {
-        let vmo: RefPtr<VmObject> =
-            map.vmo_locked(guard.token()).expect("mapping in aspace must have a VMO");
+        let vmo: RefPtr<VmObject> = map.live_object_locked(guard.token()).clone();
         dump_vm_object(
             &vmo,
             self.format_unit,

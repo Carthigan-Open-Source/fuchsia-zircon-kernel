@@ -142,6 +142,10 @@ pub struct VmMapping {
     /// The `object` cannot be immutable, as it gets reset, but logically it is a constant value
     /// from construction until it gets reset, and then it stays `None` until the mapping is
     /// destructed.
+    ///
+    /// # Safety
+    ///
+    /// `Some` while the mapping's state is `LifeCycleState::NotReady` or `LifeCycleState::Alive`.
     object: ManuallyDrop<UnsafeCell<Option<RefPtr<VmObject>>>>,
     object_offset: u64,
     /// Pointer to a `CurrentlyFaulting` object if the mapping is presently handling a page fault.
@@ -688,6 +692,7 @@ impl VmMapping {
             private_clone,
             object_reset: AtomicBool::new(false),
             first_region_arch_mmu_flags: UnsafeCell::new(arch_mmu_flags),
+            // A new mapping is `NotReady` and has an object.
             object: ManuallyDrop::new(UnsafeCell::new(Some(vmo))),
             object_offset: vmo_offset,
             currently_faulting: KCell::new(None),
@@ -883,6 +888,47 @@ impl VmMapping {
         unsafe { &*self.object.get() }
     }
 
+    /// Returns the address of the object, or null if there is none.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Two mappings have the same object if and only if this returns the same non-null address for
+    /// both.
+    #[inline]
+    fn object_addr_locked(&self, token: &LockToken<'_, VmAspaceLockClass>) -> *const VmObject {
+        self.object_locked(token).as_ref().map_or(ptr::null(), RefPtr::as_ptr)
+    }
+
+    /// Returns the object.
+    ///
+    /// Panics if the mapping is `LifeCycleState::Dead`.
+    #[inline]
+    pub fn live_object_locked<'a>(
+        &'a self,
+        token: &'a LockToken<'_, VmAspaceLockClass>,
+    ) -> &'a RefPtr<VmObject> {
+        assert!(
+            matches!(self.state_locked(token), LifeCycleState::NotReady | LifeCycleState::Alive),
+            "mapping must be live"
+        );
+        // SAFETY: The assert above establishes that the mapping is `NotReady` or `Alive`.
+        unsafe { self.live_object_locked_unchecked(token) }
+    }
+
+    /// Returns the object without checking that there is one.
+    ///
+    /// # Safety
+    ///
+    /// The mapping's state is `LifeCycleState::NotReady` or `LifeCycleState::Alive`.
+    #[inline]
+    unsafe fn live_object_locked_unchecked<'a>(
+        &'a self,
+        token: &'a LockToken<'_, VmAspaceLockClass>,
+    ) -> &'a RefPtr<VmObject> {
+        // SAFETY: The mapping is `NotReady` or `Alive`, so its `object` is `Some`.
+        unsafe { self.object_locked(token).as_ref().unwrap_unchecked() }
+    }
+
     #[inline]
     fn object_lock_is_held(&self, token: &LockToken<'_, VmAspaceLockClass>) -> bool {
         self.object_locked(token).as_ref().unwrap().lock_ref().raw_mutex().is_held()
@@ -902,7 +948,9 @@ impl VmMapping {
     ) {
         // detach from any object we have mapped. Note that we are holding the `aspace.lock()`
         // so we will not race with other threads calling `vmo()`
-        // SAFETY: Both the aspace lock and the object lock are held.
+        // SAFETY: Both the aspace lock and the object lock are held. The mapping is made `Dead`
+        // below, before the aspace lock is released, so no one sees a live mapping without an
+        // object.
         unsafe { *self.object.get() = None };
         self.object_reset.store(true, Ordering::Relaxed);
 
@@ -940,8 +988,12 @@ impl VmMapping {
             faulting.map(NonNull::cast::<CurrentlyFaulting<'static>>);
     }
 
-    /// Intended to be used from `VmEnumerator` callbacks where the `aspace` lock will be held.
-    pub fn vmo_locked(&self, token: &LockToken<'_, VmAspaceLockClass>) -> Option<RefPtr<VmObject>> {
+    /// Returns the underlying VMO backing this mapping while the `aspace` lock is held, or `None`
+    /// if the mapping is `LifeCycleState::Dead`.
+    pub(super) fn vmo_locked(
+        &self,
+        token: &LockToken<'_, VmAspaceLockClass>,
+    ) -> Option<RefPtr<VmObject>> {
         self.object_locked(token).clone()
     }
 
@@ -967,7 +1019,7 @@ impl VmMapping {
 
         VM_MAPPING_ATTRIBUTION_QUERIES.add(1);
 
-        let vmo = self.object_locked(guard.token()).clone().expect("object must be set");
+        let vmo = self.live_object_locked(guard.token()).clone();
         let object_offset = self.object_offset();
         let size = self.size() as u64;
         guard.call_unlocked(move || {
@@ -1008,7 +1060,7 @@ impl VmMapping {
         }
         // `VmObjectInterface::decommit_range` will typically call back into our instance's
         // `VmMapping::aspace_unmap_locked_object`.
-        let object = self.object_locked(token).as_ref().unwrap();
+        let object = self.live_object_locked(token);
         object.decommit_range(self.object_offset() + offset as u64, len as u64)
     }
 
@@ -1305,7 +1357,8 @@ impl VmMapping {
     ///
     /// # Safety
     ///
-    /// The caller must ensure `object_token` witnesses ownership of this mapping's VMO's own lock.
+    /// `self` is `Alive`, and the caller must ensure `object_token` witnesses ownership of this
+    /// mapping's VMO's own lock.
     unsafe fn trimmed_object_range_locked(
         &self,
         aspace_token: &LockToken<'_, VmAspaceLockClass>,
@@ -1314,7 +1367,8 @@ impl VmMapping {
         len: u64,
     ) -> u64 {
         let vmo_offset = self.object_offset() + offset;
-        let object = self.object_locked(aspace_token).as_ref().unwrap();
+        // SAFETY: This function's `# Safety` requires `self` to be `Alive`.
+        let object = unsafe { self.live_object_locked_unchecked(aspace_token) };
         // SAFETY: Per `# Safety`, `object_token` witnesses ownership of `object`'s own VMO lock.
         let vmo_size = unsafe { object.size_locked(object_token) };
         if vmo_offset >= vmo_size {
@@ -1706,11 +1760,11 @@ impl VmMapping {
     ///
     /// # Safety
     ///
-    /// `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is within
-    /// this mapping and may have its permissions changed, and `new_arch_mmu_flags` has no cache
-    /// flags and is valid for this mapping. Nothing may access that range, or the rest of any large
-    /// page it partly covers, in a way that relies on it staying mapped, and no Rust reference into
-    /// that memory may be live.
+    /// `self` is `Alive`. `size` is not zero, `base` and `size` are page aligned,
+    /// `[base, base + size)` is within this mapping and may have its permissions changed, and
+    /// `new_arch_mmu_flags` has no cache flags and is valid for this mapping. Nothing may access
+    /// that range, or the rest of any large page it partly covers, in a way that relies on it
+    /// staying mapped, and no Rust reference into that memory may be live.
     pub(super) unsafe fn protect_locked(
         &self,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
@@ -1723,13 +1777,11 @@ impl VmMapping {
         debug_assert!((new_arch_mmu_flags & ARCH_MMU_FLAG_CACHE_MASK) == 0);
         debug_assert!(self.is_valid_mapping_flags(new_arch_mmu_flags));
 
-        let object = self
-            .object_locked(aspace_token)
-            .as_ref()
-            .map(RefPtr::as_ptr)
-            .expect("object must be set");
-        // SAFETY: `self` holds a reference to `object` that is only dropped with the aspace lock
-        // held, and `aspace_token` holds the aspace lock until this function returns.
+        // SAFETY: This function's `# Safety` requires `self` to be `Alive`.
+        let object = RefPtr::as_ptr(unsafe { self.live_object_locked_unchecked(aspace_token) });
+        // SAFETY: `object` comes from a `RefPtr`, so it is non-null, aligned and points to a live
+        // `VmObject`. `self` holds that reference, which is only dropped with the aspace lock held,
+        // and `aspace_token` holds the aspace lock until this function returns.
         let object = unsafe { object.as_ref_unchecked() };
         // grab the lock for the vmo
         ksync::lock!(let mut guard = object.lock_ref().lock());
@@ -2010,7 +2062,8 @@ impl VmMapping {
         if this.base().0 != base {
             // Insert empty protection ranges for now as we will transform the existing
             // protection ranges tree into the target.
-            let vmo = this.object_locked(aspace_token).clone().expect("object must be set");
+            // SAFETY: `this` is `Alive` (checked above).
+            let vmo = unsafe { this.live_object_locked_unchecked(aspace_token) }.clone();
             let Some(mapping) = Self::create(
                 parent,
                 this.private_clone,
@@ -2047,7 +2100,8 @@ impl VmMapping {
                     )
                 }?;
             }
-            let vmo = this.object_locked(aspace_token).clone().expect("object must be set");
+            // SAFETY: `this` is `Alive` (checked above).
+            let vmo = unsafe { this.live_object_locked_unchecked(aspace_token) }.clone();
             right = Self::create_with_ranges(
                 parent,
                 this.private_clone,
@@ -2068,14 +2122,13 @@ impl VmMapping {
 
         // Grab the lock for the vmo. This is acquired here so that it is held continuously over
         // both the architectural unmap and removing the current mapping from the VMO.
-        let object = this
-            .object_locked(aspace_token)
-            .as_ref()
-            .map(RefPtr::as_ptr)
-            .expect("object must be set");
-        // SAFETY: `object` points to a live `VmObject` that is kept alive for the duration of this
-        // function by `this` (until `destroy_locked_object`) and by the cloned `RefPtr<VmObject>`
-        // in at least one of `left` or `right`.
+        // SAFETY: `this` is `Alive` (checked above).
+        let object = RefPtr::as_ptr(unsafe { this.live_object_locked_unchecked(aspace_token) });
+        // SAFETY: `object` comes from a `RefPtr`, so it is non-null, aligned and points to a live
+        // `VmObject`. It is kept alive while `guard` is live by `this` (until
+        // `destroy_locked_object`) and by the cloned `RefPtr<VmObject>` in `left` or `right`. At
+        // least one of them is `Some`, as `# Safety` requires `[base, base + size)` to be a strict
+        // subrange of `this`, and both are declared before `guard`, so they are dropped after it.
         let object = unsafe { object.as_ref_unchecked() };
         ksync::lock!(let mut guard = object.lock_ref().lock());
         let object_token = guard.as_mut().token_mut();
@@ -2332,8 +2385,8 @@ impl VmMapping {
         // testing for mergeability, which we commonly expect to succeed and not fail, is done last.
 
         // Need to refer to the same object.
-        let object = self.object_locked(token).as_ref().map_or(ptr::null(), RefPtr::as_ptr);
-        if object != right.object_locked(token).as_ref().map_or(ptr::null(), RefPtr::as_ptr) {
+        let object = self.object_addr_locked(token);
+        if object != right.object_addr_locked(token) {
             return false;
         }
         debug_assert!(object.is_null() || self.private_clone == right.private_clone);
@@ -2418,9 +2471,8 @@ impl VmMapping {
         // SAFETY: `this` is a child of its parent, which is a live `VmAddressRegion`.
         let parent = unsafe { this.parent_locked(aspace_token).unwrap_unchecked().as_ref() };
         // SAFETY: `this` is `Alive` by the safety-usable invariant of `can_merge_right_locked`,
-        // which this function's `# Safety` requires to hold, and an `Alive` mapping always has a
-        // backing `object`.
-        let vmo = unsafe { this.object_locked(aspace_token).clone().unwrap_unchecked() };
+        // which this function's `# Safety` requires to hold.
+        let vmo = unsafe { this.live_object_locked_unchecked(aspace_token) }.clone();
         let object = RefPtr::as_ptr(&vmo);
         let Some(new_mapping) = Self::create(
             parent,
@@ -2657,7 +2709,7 @@ impl VmMapping {
         for _ in 0..depth {
             kprint::kprint!("  ");
         }
-        let object = self.object_locked(token).as_ref().unwrap();
+        let object = self.live_object_locked(token);
         let mut vmo_name = [0u8; 32];
         object.get_name(&mut vmo_name);
 
@@ -2714,12 +2766,13 @@ impl VmMapping {
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
     ) -> Result<(), Status> {
-        let object = NonNull::from_ref(
-            self.object_locked(aspace_token).as_deref().expect("object must be set"),
-        );
-        // SAFETY: `object` is kept alive by the object reference of `self`, which `activate_locked`
-        // does not reset.
-        let object = unsafe { object.as_ref() };
+        // SAFETY: Per `# Safety`, `self` is in `LifeCycleState::NotReady`.
+        let object = RefPtr::as_ptr(unsafe { self.live_object_locked_unchecked(aspace_token) });
+        // SAFETY: `object` comes from a `RefPtr`, so it is non-null, aligned and points to a live
+        // `VmObject`. `self` holds that reference, which is only dropped with the aspace lock held,
+        // `aspace_token` holds the aspace lock until this function returns, and `activate_locked`
+        // does not drop it.
+        let object = unsafe { object.as_ref_unchecked() };
         ksync::lock!(let mut guard = object.lock_ref().lock());
         // SAFETY: `self` is in `LifeCycleState::NotReady` with a live parent, no child of the
         // parent has the same base as `self`, `self` is not yet in its backing VMO's mapping list,
@@ -2748,6 +2801,8 @@ impl VmMapping {
     /// not yet in its backing VMO's mapping list, and `self` is kept alive by another owning
     /// reference for the duration of the call. If `insert_region` is `No`, `self` is already in
     /// the subregions of its parent.
+    ///
+    /// On return, whether `Ok` or `Err`, `self.object` has not been dropped.
     unsafe fn activate_locked(
         &self,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
@@ -2777,7 +2832,9 @@ impl VmMapping {
                 )?
             };
 
-            let object = self.object_locked(aspace_token).as_ref().unwrap();
+            // SAFETY: Per `# Safety`, `self` is in `LifeCycleState::NotReady`, and nothing above
+            // changes its state.
+            let object = unsafe { self.live_object_locked_unchecked(aspace_token) };
             // SAFETY: `object_token` witnesses `object`'s own object lock, and per `# Safety`
             // (`insert_region == Yes`), `self` is not yet in `object`'s mapping list. `self` is a
             // heap-allocated `VmMapping` (pinned at its address) that transitions to `Alive` below
@@ -2797,7 +2854,8 @@ impl VmMapping {
 
         // Now that we have added a mapping to the VMO it's cache policy becomes fixed, and we can
         // read it and augment our `arch_mmu_flags`.
-        let object = self.object_locked(aspace_token).as_ref().unwrap();
+        // SAFETY: `set_alive_locked` above made `self` `LifeCycleState::Alive`.
+        let object = unsafe { self.live_object_locked_unchecked(aspace_token) };
         // SAFETY: `object_token` witnesses `object`'s own object lock.
         let cache_policy = unsafe { object.get_mapping_cache_policy_locked(object_token) };
         let mut arch_mmu_flags = self.first_region_arch_mmu_flags_locked(aspace_token);
@@ -2876,7 +2934,7 @@ impl VmMapping {
             return Err(Status::BAD_STATE);
         }
         // Keep a `RefPtr` to the `object` so we know our lock remains valid.
-        let object = this.object_locked(aspace_token).clone().expect("object must be set");
+        let object = this.live_object_locked(aspace_token).clone();
         ksync::lock!(let mut guard = object.lock_ref().lock());
         let remove_region = match at {
             None => DestroyRemoveFromParent::Yes,
@@ -2971,7 +3029,8 @@ impl VmMapping {
         }
 
         this.rest_protection_ranges_mut_locked(aspace_token, object_token).clear();
-        let object = this.object_locked(aspace_token).as_ref().expect("object must be set");
+        // SAFETY: This function's `# Safety` requires `this` to be `Alive`.
+        let object = unsafe { this.live_object_locked_unchecked(aspace_token) };
         // SAFETY: `object_token` witnesses `object`'s own object lock.
         unsafe { object.remove_mapping_locked(object_token, this) };
 
@@ -3019,13 +3078,14 @@ impl VmMapping {
     ) {
         if SPLIT_ON_UNMAP {
             // all that's required to set our priority is to have the object and `aspace()` set up
-            debug_assert!(
-                self.state_locked(token) == LifeCycleState::NotReady
-                    && self.object_locked(token).is_some()
-            );
+            debug_assert!(self.state_locked(token) == LifeCycleState::NotReady);
         } else {
             debug_assert!(self.state_locked(token) == LifeCycleState::Alive);
         }
+        assert!(matches!(
+            self.state_locked(token),
+            LifeCycleState::NotReady | LifeCycleState::Alive
+        ));
         let to_high = priority == MemoryPriority::High;
         let delta: i64 = if to_high { 1 } else { -1 };
         if priority == self.memory_priority_locked(token) {
@@ -3033,7 +3093,8 @@ impl VmMapping {
         }
         self.set_memory_priority_field_locked(token, priority);
         self.aspace().change_high_priority_count_locked(token, delta);
-        let object = self.object_locked(token).as_deref().unwrap();
+        // SAFETY: The mapping was asserted above to be `NotReady` or `Alive`.
+        let object = unsafe { self.live_object_locked_unchecked(token) };
         if let Some(paged) = object.as_paged() {
             stack_pin_init!(let pc = paged.make_priority_changer(delta));
             if priority == MemoryPriority::High {
@@ -3075,19 +3136,22 @@ impl VmMapping {
     ) {
         if SPLIT_ON_UNMAP {
             // all that's required to set our priority is to have the object and `aspace()` set up
-            debug_assert!(
-                self.state_locked(aspace_token) == LifeCycleState::NotReady
-                    && self.object_locked(aspace_token).is_some()
-            );
+            debug_assert!(self.state_locked(aspace_token) == LifeCycleState::NotReady);
         } else {
             debug_assert!(self.state_locked(aspace_token) == LifeCycleState::Alive);
         }
+        assert!(matches!(
+            self.state_locked(aspace_token),
+            LifeCycleState::NotReady | LifeCycleState::Alive
+        ));
         if self.memory_priority_locked(aspace_token) == MemoryPriority::Default {
             return;
         }
         self.set_memory_priority_field_locked(aspace_token, MemoryPriority::Default);
         self.aspace().change_high_priority_count_locked(aspace_token, -1);
-        if let Some(paged) = self.object_locked(aspace_token).as_deref().unwrap().as_paged() {
+        // SAFETY: The mapping was asserted above to be `NotReady` or `Alive`.
+        let object = unsafe { self.live_object_locked_unchecked(aspace_token) };
+        if let Some(paged) = object.as_paged() {
             stack_pin_init!(let pc = paged.make_priority_changer(-1));
             debug_assert!(paged.cow_pages().lock_is_held()); // we have the object lock
             // SAFETY: `pc` was made for the `VmCowPages` of `paged`, the `object` of this mapping.
@@ -3122,19 +3186,22 @@ impl VmMapping {
     ) {
         if SPLIT_ON_UNMAP {
             // all that's required to set our priority is to have the object and `aspace()` set up
-            debug_assert!(
-                self.state_locked(aspace_token) == LifeCycleState::NotReady
-                    && self.object_locked(aspace_token).is_some()
-            );
+            debug_assert!(self.state_locked(aspace_token) == LifeCycleState::NotReady);
         } else {
             debug_assert!(self.state_locked(aspace_token) == LifeCycleState::Alive);
         }
+        assert!(matches!(
+            self.state_locked(aspace_token),
+            LifeCycleState::NotReady | LifeCycleState::Alive
+        ));
         if self.memory_priority_locked(aspace_token) == MemoryPriority::High {
             return;
         }
         self.set_memory_priority_field_locked(aspace_token, MemoryPriority::High);
         self.aspace().change_high_priority_count_locked(aspace_token, 1);
-        if let Some(paged) = self.object_locked(aspace_token).as_deref().unwrap().as_paged() {
+        // SAFETY: The mapping was asserted above to be `NotReady` or `Alive`.
+        let object = unsafe { self.live_object_locked_unchecked(aspace_token) };
+        if let Some(paged) = object.as_paged() {
             stack_pin_init!(let pc = paged.make_priority_changer(1));
             debug_assert!(paged.cow_pages().lock_is_held()); // we have the object lock
             // SAFETY: `pc` was made for the `VmCowPages` of `paged`, and per `# Safety`
@@ -3160,22 +3227,16 @@ impl VmMapping {
     /// copy-on-write pages do not allocated / committed. This method has no return value as it is
     /// entirely best effort and no part of its operation is needed for correctness.
     pub(super) fn commit_high_memory_priority(&self) {
-        let vmo;
-        let offset;
-        let len;
-        {
+        let (vmo, offset, len) = {
             ksync::lock!(let guard = self.lock().lock());
             if self.state_locked(guard.token()) != LifeCycleState::Alive
                 || self.memory_priority_locked(guard.token()) != MemoryPriority::High
             {
                 return;
             }
-            vmo = self.vmo_locked(guard.token());
-            offset = self.object_offset();
-            len = self.size() as u64;
-        }
-        debug_assert!(vmo.is_some());
-        let vmo = vmo.unwrap();
+            let vmo = self.live_object_locked(guard.token()).clone();
+            (vmo, self.object_offset(), self.size() as u64)
+        };
         vmo.commit_high_priority_pages(offset, len);
         // Ignore the return result of `map_range` as this is just best effort.
         let _ = self.map_range(offset as usize, len as usize, false, true);
@@ -3217,15 +3278,12 @@ impl VmMapping {
             commit as i32
         );
 
-        let object = self.object_locked(token);
-        debug_assert!(object.is_some());
         let range_base = self.base().0.wrapping_add(offset);
         if !kernel_page::is_page_rounded(offset) || !self.is_in_range(VAddr(range_base), len) {
             hint::cold_path();
             return Err(Status::INVALID_ARGS);
         }
-        // SAFETY: An `Alive` mapping always has a backing `object`.
-        let object = unsafe { object.as_ref().unwrap_unchecked() };
+        let object = self.live_object_locked(token);
 
         // If this is a kernel mapping then validate that all pages being mapped are currently
         // pinned, ensuring that they cannot be taken away for any reason, unless the mapping has
@@ -3296,8 +3354,8 @@ impl VmMapping {
                     // Trim our range to the current VMO size. Our mapping might exceed the VMO in
                     // the case where the VMO is resizable, and this should not be considered an
                     // error.
-                    // SAFETY: `object_token` witnesses ownership of `paged`'s own VMO lock
-                    // (acquired above as `object_guard`).
+                    // SAFETY: `self` is `Alive` (checked above), and `object_token` witnesses
+                    // ownership of `paged`'s own VMO lock (acquired above as `object_guard`).
                     let len = unsafe {
                         self.trimmed_object_range_locked(
                             token,
@@ -3485,11 +3543,15 @@ impl VmMapping {
         new_arch_mmu_flags: ArchMmuFlags,
     ) -> Result<(), Status> {
         ksync::lock!(let mut guard = self.lock().lock());
-        // SAFETY: `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is
-        // within this mapping and may have its permissions changed, and `new_arch_mmu_flags` has
-        // no cache flags and is valid for this mapping. Nothing relies on that range, or on the
-        // rest of any large page it partly covers, staying mapped, and no Rust reference into that
-        // memory is live.
+        if self.state_locked(guard.token()) != LifeCycleState::Alive {
+            hint::cold_path();
+            return Err(Status::BAD_STATE);
+        }
+        // SAFETY: `self` is `Alive` (checked above). `size` is not zero, `base` and `size` are page
+        // aligned, `[base, base + size)` is within this mapping and may have its permissions
+        // changed, and `new_arch_mmu_flags` has no cache flags and is valid for this mapping.
+        // Nothing relies on that range, or on the rest of any large page it partly covers, staying
+        // mapped, and no Rust reference into that memory is live.
         unsafe { self.protect_locked(guard.as_mut().token_mut(), base, size, new_arch_mmu_flags) }
     }
 
@@ -3698,8 +3760,8 @@ impl VmMapping {
         // As the aspace lock is held we can safely just use the direct raw value of the object,
         // knowing that it cannot be destructed, and call the regular `page_fault` method. This is
         // explicitly safe to call with the aspace lock held.
-        // SAFETY: An `Alive` mapping always has a backing `object`.
-        let object = unsafe { self.object_locked(token).as_deref().unwrap_unchecked() };
+        // SAFETY: This function's `# Safety` requires this mapping to be alive.
+        let object = unsafe { self.live_object_locked_unchecked(token) };
         // SAFETY: `object` is this mapping's object and the object lock is not held. `va` is
         // page-aligned and within this mapping, `additional_pages` is less than `usize::MAX`, and
         // `page_request` does not hold an active request. This mapping's aspace is a user or
@@ -4044,7 +4106,6 @@ impl VmMapping {
                     hint::cold_path();
                     return Err(Status::BAD_STATE);
                 }
-                debug_assert!(this.object_locked(aspace_token).is_some());
                 debug_assert!(this.parent_locked(aspace_token).is_some());
 
                 // Never allow writes to the vdso.
@@ -4068,7 +4129,7 @@ impl VmMapping {
                 }
                 // A physical VMO cannot be cloned and so we cannot make this safe, just allow the
                 // write.
-                let object = this.object_locked(aspace_token).as_deref().unwrap();
+                let object = this.live_object_locked(aspace_token);
                 let Some(paged) = object.as_paged() else {
                     return Ok(None);
                 };
@@ -4133,14 +4194,12 @@ impl VmMapping {
                     let priority = this.memory_priority_locked(aspace_token);
                     writable.set_memory_priority_locked::<true>(aspace_token, priority);
 
-                    let writable_object = NonNull::from_ref(
-                        writable
-                            .object_locked(aspace_token)
-                            .as_deref()
-                            .expect("object must be set"),
-                    );
-                    // SAFETY: `writable_object` points to a live `VmObject`.
-                    let writable_object = unsafe { writable_object.as_ref() };
+                    let writable_object = RefPtr::as_ptr(writable.live_object_locked(aspace_token));
+                    // SAFETY: `writable_object` comes from a `RefPtr`, so it is non-null, aligned
+                    // and points to a live `VmObject`. `writable` holds that reference, which is
+                    // only dropped with the aspace lock held, `aspace_token` holds the aspace lock
+                    // until this block ends, and nothing in this block drops it.
+                    let writable_object = unsafe { writable_object.as_ref_unchecked() };
                     ksync::lock!(let mut object_guard = writable_object.lock_ref().lock());
                     let object_token = object_guard.as_mut().token_mut();
                     // SAFETY: `object_token` witnesses `writable_object`'s own object lock, and
@@ -4193,8 +4252,7 @@ impl VmMapping {
                 // Now acquire the original object lock and destroy ourself.
                 {
                     // Keep a `RefPtr` to the object so we know our lock remains valid.
-                    let object =
-                        this.object_locked(aspace_token).clone().expect("object must be set");
+                    let object = this.live_object_locked(aspace_token).clone();
                     ksync::lock!(let mut object_guard = object.lock_ref().lock());
                     // SAFETY: `this` is `Alive` and no longer in the subregions of its parent, and
                     // `object_guard` is for the object lock of its `object`. `object_guard`

@@ -2580,11 +2580,12 @@ impl VmAddressRegion {
             // We need to mutate permissions on all the mappings in the requested range atomically
             // (except for failure due to `Status::NO_MEMORY`) and so the lock must be held
             // throughout.
-            // SAFETY: `protect_size` is not zero, `protect_base` and `protect_size` are page
-            // aligned, `[protect_base, protect_base + protect_size)` is within `mapping` and may
-            // have its permissions changed, and `new_arch_mmu_flags` has no cache flags and is
-            // valid for `mapping`. Nothing relies on that range, or on the rest of any large page
-            // it partly covers, staying mapped, and no Rust reference into that memory is live.
+            // SAFETY: `mapping` is `Alive`, as is every child the enumerator yields.
+            // `protect_size` is not zero, `protect_base` and `protect_size` are page aligned,
+            // `[protect_base, protect_base + protect_size)` is within `mapping` and may have its
+            // permissions changed, and `new_arch_mmu_flags` has no cache flags and is valid for
+            // `mapping`. Nothing relies on that range, or on the rest of any large page it partly
+            // covers, staying mapped, and no Rust reference into that memory is live.
             if let Err(status) = unsafe {
                 mapping.protect_locked(token, protect_base, protect_size, new_arch_mmu_flags)
             } {
@@ -2679,7 +2680,7 @@ impl VmAddressRegion {
 
             let size = total_remain.min(max_in_mapping);
 
-            let vmo = mapping.vmo_locked(guard.token());
+            let vmo = mapping.live_object_locked(guard.token()).clone();
 
             enumerator.pause(guard.token());
             // The commit, decommit and prefetch ops check the maximal permissions of the mapping
@@ -2696,14 +2697,8 @@ impl VmAddressRegion {
             }
 
             let result = guard.as_mut().call_unlocked(move || {
-                let result = Self::range_op_on_mapping(
-                    op,
-                    &mapping,
-                    vmo.as_deref().expect("mapping must have a VMO"),
-                    mapping_offset,
-                    vmo_offset,
-                    size,
-                );
+                let result =
+                    Self::range_op_on_mapping(op, &mapping, &vmo, mapping_offset, vmo_offset, size);
                 // Drop our references while the lock is released: the mapping may have been
                 // destroyed and the VMO closed meanwhile, leaving these as the last references.
                 drop(vmo);

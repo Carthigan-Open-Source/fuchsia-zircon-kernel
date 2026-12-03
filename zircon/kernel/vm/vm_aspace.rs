@@ -1969,8 +1969,7 @@ impl VmEnumerator for VmCounter {
     ) -> Status {
         let map_size = map.size();
         let object_offset = map.object_offset();
-        let vmo: RefPtr<VmObject> =
-            map.vmo_locked(guard.token()).expect("mapping in aspace must have a VMO");
+        let vmo: RefPtr<VmObject> = map.live_object_locked(guard.token()).clone();
 
         let usage = &mut self.usage;
         guard.as_mut().call_unlocked(|| {

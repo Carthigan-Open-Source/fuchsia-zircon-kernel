@@ -185,6 +185,10 @@ impl<'a, T: VmAddressRegionEnumeratorType> VmAddressRegionEnumerator<'a, T> {
     ///
     /// The returned reference is used only while the aspace lock is held and the object it refers
     /// to is live.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Every yielded region or mapping is `LifeCycleState::Alive`.
     pub(super) unsafe fn next_unbound<'b>(
         &mut self,
         token: &LockToken<'_, VmAspaceLockClass>,

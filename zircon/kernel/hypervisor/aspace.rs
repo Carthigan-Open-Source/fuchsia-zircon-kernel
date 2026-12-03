@@ -251,8 +251,7 @@ impl GuestPhysicalAspace {
                 return Err(Status::OUT_OF_RANGE);
             }
             let mapping_object_offset = guest_mapping.object_offset();
-            let vmo =
-                guest_mapping.vmo_locked(guard.token()).expect("live mapping must have a VMO");
+            let vmo = guest_mapping.live_object_locked(guard.token()).clone();
             (intra_mapping_offset, mapping_object_offset, vmo)
         };
 
