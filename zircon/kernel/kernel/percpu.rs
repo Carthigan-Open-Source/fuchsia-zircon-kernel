@@ -21,8 +21,8 @@ use crate::kernel::cpu_distance_map::CpuDistanceMap;
 pub use crate::kernel::cpu_search_set::CpuSearchSet;
 pub use crate::kernel::dpc::DpcRunner;
 use crate::kernel::idle_power_thread::IdlePowerThread;
-use crate::kernel::scheduler::SchedProcessingRate;
 pub use crate::kernel::scheduler::Scheduler;
+use crate::kernel::scheduler::{CpuIdleStateSlot, SchedProcessingRate};
 pub use crate::kernel::stats::{CpuStats, GuestStats};
 use crate::kernel::thread::{AutoPreemptDisabler, Linebuffer};
 pub use crate::kernel::timer::TimerQueue;
@@ -215,6 +215,8 @@ pub struct PerCpu {
     #[cfg(target_arch = "aarch64")]
     /// See [`PlatformCpuResumeState`] type declaration.
     pub resume_state: PlatformCpuResumeState,
+    /// Published hardware idle state for lock-free task placement reads.
+    pub cpu_idle_state: CpuIdleStateSlot,
     /// Per-CPU line and flush staging state for kernel stdout (`lib/io`).
     /// See [`PerCpuStdoutState`] for synchronization invariants.
     pub stdout_state: PerCpuStdoutState,
@@ -327,6 +329,7 @@ assert_percpu_field!(sampling_timer, Timer);
 assert_percpu_field!(memory_stall_accumulator, StallAccumulator);
 #[cfg(target_arch = "aarch64")]
 assert_percpu_field!(resume_state, PlatformCpuResumeState);
+assert_percpu_field!(cpu_idle_state, CpuIdleStateSlot);
 assert_percpu_field!(stdout_state, PerCpuStdoutState);
 
 impl PerCpu {
@@ -360,6 +363,7 @@ impl PerCpu {
             memory_stall_accumulator <- StallAccumulator::init(),
             #[cfg(target_arch = "aarch64")]
             resume_state: PlatformCpuResumeState::new(),
+            cpu_idle_state: CpuIdleStateSlot::new(),
             stdout_state: PerCpuStdoutState::new(),
         });
         // SAFETY: `assert!` above guarantees `cpu_num < SMP_MAX_CPUS`, `base` initializes every

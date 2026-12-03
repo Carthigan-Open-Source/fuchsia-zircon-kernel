@@ -22,6 +22,8 @@ use zx_types::{
 use super::power_level_controller::PowerLevelControllerHandle;
 #[cfg(all(test, feature = "userspace"))]
 use super::power_level_controller::TestPowerLevelController;
+#[cfg(all(ktest, not(feature = "userspace")))]
+use super::power_management_tests::FakePowerLevelController;
 use super::{ControlInterface, ProcessingRate, Utilization};
 #[cfg(not(feature = "userspace"))]
 use {
@@ -1001,16 +1003,19 @@ impl PowerDomain {
         .map_err(|_| Status::NO_MEMORY)
     }
 
-    /// Creates a new `PowerDomain` with a default [`TestPowerLevelController`].
-    #[cfg(all(test, feature = "userspace"))]
+    /// Creates a new `PowerDomain` with a test power level controller.
+    #[cfg(any(all(test, feature = "userspace"), all(ktest, not(feature = "userspace"))))]
     #[inline]
     pub fn create_for_test(
         domain_id: u32,
         cpu_mask: u64,
         model: EnergyModel,
     ) -> Result<RefPtr<Self>, Status> {
-        let controller = TestPowerLevelController::create()?;
-        Self::create(domain_id, cpu_mask, model, PowerLevelControllerHandle::from_test(controller))
+        #[cfg(all(test, feature = "userspace"))]
+        let handle = PowerLevelControllerHandle::from_test(TestPowerLevelController::create()?);
+        #[cfg(all(ktest, not(feature = "userspace")))]
+        let handle = PowerLevelControllerHandle::from_fake(FakePowerLevelController::create()?);
+        Self::create(domain_id, cpu_mask, model, handle)
     }
 
     /// ID representing the relationship between a set of CPUs and a power model.

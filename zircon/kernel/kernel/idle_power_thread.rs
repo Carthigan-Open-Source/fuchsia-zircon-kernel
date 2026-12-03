@@ -34,7 +34,7 @@ use crate::arch_rs::{
 use crate::kernel::deadline::{Deadline, TimerSlack};
 use crate::kernel::mp::{self, AutounsignalMpUnplugEvent, platform_mp_cpu_hotplug};
 use crate::kernel::percpu::PerCpu;
-use crate::kernel::scheduler::{SchedDuration, peek_active_mask};
+use crate::kernel::scheduler::{SchedDuration, ScopedCpuIdleState, peek_active_mask};
 use crate::kernel::thread::{
     AutoPreemptDisabler, Thread, ThreadPtr, current_preemption_state, preempt_is_enabled,
     reschedule, sleep,
@@ -882,10 +882,15 @@ impl IdlePowerThread {
                             SYSTEM_SUSPEND_REQUESTED.store(false, Ordering::Relaxed);
                         }
                     } else if platform_supports_suspend_cpu() {
-                        // SAFETY: Called on a kernel-only idle/power thread pinned to this CPU (no
-                        // user `VmAspace` attached) with interrupts and preemption disabled.
-                        let status =
-                            unsafe { platform_suspend_cpu(PlatformAllowDomainPowerDown::Yes) };
+                        // `platform_suspend_cpu` may power down the CPU and its enclosing domain;
+                        // publish the deepest index (clamped and scope-demoted by placement).
+                        let status = {
+                            let _idle_state = ScopedCpuIdleState::enter(cpu_num, u8::MAX);
+                            // SAFETY: Called on a kernel-only idle/power thread pinned to this CPU
+                            // (no user `VmAspace` attached) with interrupts and preemption
+                            // disabled.
+                            unsafe { platform_suspend_cpu(PlatformAllowDomainPowerDown::Yes) }
+                        };
                         debug_assert!(
                             matches!(
                                 status,
@@ -895,6 +900,7 @@ impl IdlePowerThread {
                             Status::result_into_raw(status),
                         );
                     } else {
+                        let _idle_state = ScopedCpuIdleState::enter(cpu_num, 0);
                         // SAFETY: Called on this CPU's idle/power thread with interrupts and
                         // preemption disabled.
                         unsafe { enter_idle_state() };
@@ -907,9 +913,12 @@ impl IdlePowerThread {
                     );
 
                     let idle_start_time = current_mono_time();
-                    // SAFETY: Called on this CPU's idle/power thread with interrupts and
-                    // preemption disabled.
-                    unsafe { enter_idle_state() };
+                    {
+                        let _idle_state = ScopedCpuIdleState::enter(cpu_num, 0);
+                        // SAFETY: Called on this CPU's idle/power thread with interrupts and
+                        // preemption disabled.
+                        unsafe { enter_idle_state() };
+                    }
                     let idle_finish_time = current_mono_time();
 
                     this_scheduler.add_processor_idle_time(SchedDuration::from_raw(

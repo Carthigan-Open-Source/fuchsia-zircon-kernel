@@ -970,35 +970,42 @@ estimated demand about equally well are ordered by a secondary policy. This
 option selects how the thread's last cluster (cache affinity) is weighed against
 CPUs that are available right now:
 
- * `cluster`: prefer the last cluster, then an idle CPU, then the lowest power
-   cost. A busy CPU in the last cluster is preferred over an idle CPU elsewhere,
-   which keeps cache affinity but leaves a thread whose demand is not yet
-   known waiting behind other work in a small cluster (measured as a ~20 ms
-   cold-start regression on a heterogeneous device).
- * `idle` (default): prefer an idle CPU, then the last cluster, then the lowest power
-   cost. Any idle CPU is preferred over a busy CPU in the last cluster,
-   including an idle CPU of a slower class. On a device whose big cores
-   greatly outnumber its little cores this spreads waking threads to free
-   capacity at the cost of occasionally running a thread on a little core;
-   refusing the slower class instead was measured to be far worse on a device
-   with a single top-class core, because it keeps work queued on that core.
- * `queue-time`: order candidates by their estimated queue time
-   (the runtime estimates of their runnable fair threads, at the CPU's
-   processing rate). Within the last cluster the least-loaded CPU wins, an
-   idle CPU having no queue time; a CPU in another cluster is chosen only
-   when the one the thread would otherwise take has more than 250us queued,
-   and the search stops at the first CPU with 25us or less. This is the
-   ordering in use before share-based placement; measured on a heterogeneous
-   device, replacing it with the policies above cost a large messaging app
-   about 20 ms of cold-start time that `idle` only partly recovered.
- * `headroom`: prefer an available CPU, then the last cluster, then an idle CPU,
-   then the lowest power cost. A CPU is available if it is idle or if its
-   projected fair headroom for the thread covers the thread's estimated demand
-   (at least a tenth of a CPU when the demand is not yet known). Measured on a
-   heterogeneous device, this keeps too many waking threads on busy CPUs in
-   their cluster (about 20% fewer migrations to idle CPUs) and costs about
-   17 ms on cold app launches against `idle`, whether or not the thread's
-   demand is known.
+ * `cluster`: prefer the warm last cluster, then an idle CPU, then the lowest
+   power cost, then the lowest hardware idle exit latency. Last-cluster affinity
+   is waived once every active CPU in the cluster's coordinated idle scope has
+   powered down (flushing shared cluster cache). A busy CPU in a warm last
+   cluster is preferred over an idle CPU elsewhere, which keeps cache affinity
+   but leaves a thread whose demand is not yet known waiting behind other work
+   in a small cluster (measured as a ~20 ms cold-start regression on a
+   heterogeneous device).
+ * `idle` (default): prefer an idle CPU, then the warm last cluster, then the
+   lowest power cost, then the lowest hardware idle exit latency. Any idle CPU
+   is preferred over a busy CPU in the last cluster, including an idle CPU of a
+   slower class. On a device whose big cores greatly outnumber its little cores
+   this spreads waking threads to free capacity at the cost of occasionally
+   running a thread on a little core; refusing the slower class instead was
+   measured to be far worse on a device with a single top-class core, because it
+   keeps work queued on that core.
+ * `queue-time`: order candidates by their effective queue time (the runtime
+   estimates of their runnable fair threads at the CPU's processing rate, which
+   is zero on an idle CPU, plus any hardware idle exit latency). Within a warm
+   last cluster the CPU with the least effective queue time wins; a CPU in
+   another cluster is chosen only when the one the thread would otherwise take
+   has more than 250us of effective queue time or the last cluster is powered
+   down in coordinated deep idle, and the search stops at the first CPU with
+   25us or less of effective queue time. This extends the ordering in use before
+   share-based placement with hardware idle exit latency; measured on a
+   heterogeneous device, replacing `queue-time` with the policies above cost a
+   large messaging app about 20 ms of cold-start time that `idle` only partly
+   recovered.
+ * `headroom`: prefer an available CPU, then the warm last cluster, then an idle
+   CPU, then the lowest power cost, then the lowest hardware idle exit latency.
+   A CPU is available if it is idle or if its projected fair headroom for the
+   thread covers the thread's estimated demand (at least a tenth of a CPU when
+   the demand is not yet known). Measured on a heterogeneous device, this keeps
+   too many waking threads on busy CPUs in their cluster (about 20% fewer
+   migrations to idle CPUs) and costs about 17 ms on cold app launches against
+   `idle`, whether or not the thread's demand is known.
 
 The remaining tie-breaks (projected headroom, weight entitlement, deadline load)
 are the same under `cluster`, `idle` and `headroom`; `queue-time` uses the

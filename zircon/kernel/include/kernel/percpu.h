@@ -175,6 +175,9 @@ struct percpu {
   [[maybe_unused]] OpaqueStorage<sizeof(uint64_t), alignof(uint64_t)> resume_state;
 #endif
 
+  // Published hardware idle state for lock-free placement reads (owned by Rust `PerCpu`).
+  [[maybe_unused]] OpaqueStorage<sizeof(uint16_t), alignof(uint16_t)> cpu_idle_state;
+
   // Per-CPU line and flush staging buffers for kernel stdout (owned by Rust `PerCpu`).
   [[maybe_unused]] OpaqueStorage<kStdoutStateSize, kStdoutStateAlign> stdout_state;
 

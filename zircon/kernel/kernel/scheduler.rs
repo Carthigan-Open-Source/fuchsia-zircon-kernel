@@ -14,8 +14,8 @@ use super::scheduler_state::{
 use super::stats::CpuStats;
 use super::thread::{MigrateStage, SaveStateList, Thread, ThreadName, ThreadPtr, UnblockList};
 use super::types::{
-    AtomicCpuMask, CPU_MASK_ALL, INVALID_CPU, cpu_mask_t as CpuMask, cpu_num_t as CpuNum,
-    cpu_num_to_mask, remove_cpu_from_mask,
+    AtomicCpuMask, CPU_MASK_ALL, INVALID_CPU, SMP_MAX_CPUS, cpu_mask_t as CpuMask,
+    cpu_num_t as CpuNum, cpu_num_to_mask, remove_cpu_from_mask,
 };
 use super::wait_queue::WaitQueueBase;
 use crate::counters::define_kcounter;
@@ -29,13 +29,15 @@ use crate::platform_rs::timer::InstantMono;
 #[cfg(ktest)]
 use crate::power_management::PowerDomain;
 use crate::power_management::{
-    ControlInterface, PowerDomainSet, PowerLevelUpdateRequest, PowerState,
+    ControlInterface, IdlePowerModel, IdlePowerState, PowerDomainSet, PowerLevelUpdateRequest,
+    PowerState,
 };
 use crate::{flow_id, ktrace};
 use core::fmt::Write;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU16, Ordering};
 #[cfg(ktest)]
 use fbl::RefPtr;
 use fbl::{
@@ -560,6 +562,137 @@ static ACTIVE_SCHEDULERS: AtomicCpuMask = AtomicCpuMask::new(0);
 /// any time barring special circumstances.
 static IDLE_SCHEDULERS: AtomicCpuMask = AtomicCpuMask::new(0);
 
+/// Per-CPU hardware idle state exported by `IdlePowerThread` for lock-free
+/// task placement reads in `Scheduler::find_target_cpu`.
+///
+/// TODO(https://fxbug.dev/578188233): Reconcile with `PowerState::idle_state_index`
+/// (which currently stays `0` in `SchedulerPowerStateSnapshot`) when the idle
+/// governor selects runtime platform idle states.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CpuIdleState {
+    /// The CPU is executing non-idle work, or is awake in the idle loop
+    /// outside a hardware sleep state.
+    Active,
+    /// The CPU has entered (or voted to permit, prior to OS-Initiated non-last
+    /// clamping) `EnergyModel::idle_states()[state_index]`. Index `0`
+    /// represents baseline architectural `WFI`/`HLT`; higher indices represent
+    /// deeper platform idle states.
+    Idle(u8),
+}
+
+impl CpuIdleState {
+    const ACTIVE_RAW: u16 = 0;
+
+    #[inline]
+    const fn to_raw(self) -> u16 {
+        match self {
+            Self::Active => Self::ACTIVE_RAW,
+            Self::Idle(index) => (index as u16) + 1,
+        }
+    }
+
+    #[inline]
+    const fn from_raw(raw: u16) -> Self {
+        match raw {
+            Self::ACTIVE_RAW => Self::Active,
+            encoded => {
+                let idx = encoded - 1;
+                Self::Idle(if idx > u8::MAX as u16 { u8::MAX } else { idx as u8 })
+            }
+        }
+    }
+}
+
+/// Per-CPU atomic slot holding an encoded [`CpuIdleState`] inside [`PerCpu`].
+#[derive(Debug)]
+#[repr(transparent)]
+pub struct CpuIdleStateSlot(AtomicU16);
+
+impl CpuIdleStateSlot {
+    /// Creates a slot initialized to [`CpuIdleState::Active`].
+    #[inline]
+    pub const fn new() -> Self {
+        Self(AtomicU16::new(CpuIdleState::ACTIVE_RAW))
+    }
+}
+
+/// Publishes `cpu`'s current hardware idle state for lock-free placement reads.
+#[inline]
+fn set_cpu_idle_state(cpu: CpuNum, state: CpuIdleState) {
+    let idx = cpu as usize;
+    let cpu_count = PerCpu::processor_count();
+    debug_assert!(idx < cpu_count);
+    if idx < cpu_count {
+        // SAFETY: `idx < PerCpu::processor_count()` was checked above.
+        let slot = &unsafe { PerCpu::get(cpu) }.cpu_idle_state;
+        // `Relaxed` suffices: `cpu_idle_state` is a standalone advisory placement hint and does
+        // not synchronize non-atomic state across CPUs.
+        slot.0.store(state.to_raw(), Ordering::Relaxed);
+    }
+}
+
+/// Reads `cpu`'s published hardware idle state without locking.
+#[inline]
+fn peek_cpu_idle_state(cpu: CpuNum) -> CpuIdleState {
+    if (cpu as usize) >= PerCpu::processor_count() {
+        return CpuIdleState::Active;
+    }
+    // SAFETY: `(cpu as usize) < PerCpu::processor_count()` was checked above.
+    let slot = &unsafe { PerCpu::get(cpu) }.cpu_idle_state;
+    // `Relaxed` suffices: task placement only requires an approximate lock-free snapshot.
+    CpuIdleState::from_raw(slot.0.load(Ordering::Relaxed))
+}
+
+/// Snapshots published per-CPU hardware idle states once for the CPUs in `idle_mask`, treating
+/// `calling_cpu` as [`CpuIdleState::Active`]: on architectures where `enter_idle_state()`
+/// transiently unmasks interrupts before returning to `IdlePowerThread` (such as x86 `sti; mwait`
+/// / `sti; hlt`), a waking ISR on `calling_cpu` runs `find_target_cpu` while `calling_cpu`'s slot
+/// still holds `Idle(_)`.
+#[inline]
+fn snapshot_cpu_idle_states(
+    idle_mask: CpuMask,
+    calling_cpu: CpuNum,
+) -> [CpuIdleState; SMP_MAX_CPUS] {
+    let mut states = [CpuIdleState::Active; SMP_MAX_CPUS];
+    let mut mask = if (calling_cpu as usize) < SMP_MAX_CPUS {
+        idle_mask & !cpu_num_to_mask(calling_cpu)
+    } else {
+        idle_mask
+    };
+    while mask != 0 {
+        let cpu = mask.trailing_zeros();
+        mask &= mask - 1;
+        if let Some(slot) = states.get_mut(cpu as usize) {
+            *slot = peek_cpu_idle_state(cpu);
+        }
+    }
+    states
+}
+
+/// RAII guard publishing `Idle(state_index)` on `cpu` and restoring [`CpuIdleState::Active`] on
+/// drop.
+#[must_use = "if unused, the CPU idle state immediately reverts to Active"]
+pub struct ScopedCpuIdleState(CpuNum);
+
+impl ScopedCpuIdleState {
+    /// Publishes `CpuIdleState::Idle(state_index)` for `cpu` until the returned guard is dropped.
+    ///
+    /// Guards must not be nested on the same `cpu`, as [`Drop`] unconditionally restores
+    /// [`CpuIdleState::Active`].
+    #[inline]
+    pub fn enter(cpu: CpuNum, state_index: u8) -> Self {
+        set_cpu_idle_state(cpu, CpuIdleState::Idle(state_index));
+        Self(cpu)
+    }
+}
+
+impl Drop for ScopedCpuIdleState {
+    #[inline]
+    fn drop(&mut self) {
+        set_cpu_idle_state(self.0, CpuIdleState::Active);
+    }
+}
+
 /// Peek at the current active mask for all schedulers.
 ///
 /// Note that this is just a lockless atomic load. Barring special
@@ -680,6 +813,13 @@ const PLACEMENT_UNKNOWN_DEMAND_FLOOR: SchedUtilization = SchedUtilization::from_
 /// unloaded enough to stop the search: it approximates the cost of an intra-cluster migration
 /// for a thread with warm caches on its last CPU.
 const INTRA_CLUSTER_THRESHOLD: SchedDuration = sched_us(25);
+
+/// Hardware idle exit latency at or below which an idle CPU counts as waking at once (e.g. WFI),
+/// allowing early search termination under `cluster`/`idle`/`headroom` and deadline `runs_at_once`.
+/// Set to 25 us so zero- or few-microsecond clock-gated/WFI states qualify while per-core
+/// power-gated states (typically ~100-400 us on reference energy models) do not; kept independent
+/// of `INTRA_CLUSTER_THRESHOLD` so wake latency and cache-refill cost can be tuned separately.
+const SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD: SchedDuration = sched_us(25);
 
 /// Under the `queue-time` placement policy, a fair thread crosses clusters (in placement and in
 /// work stealing) only when the CPU it would otherwise stay on has more than this much estimated
@@ -8815,6 +8955,24 @@ impl QueueLockGuard {
         }
         Self { scheduler }
     }
+
+    /// Borrows the locked scheduler's `PowerState` for at most the lifetime of this guard.
+    ///
+    /// Mirrors [`Scheduler::power_state`].
+    /// TODO(https://fxbug.dev/537458631): Fold into `Scheduler::power_state` once `QueueLockGuard`
+    /// routes through `Guard` and yields a `LockToken`.
+    ///
+    /// # Safety
+    /// The caller must ensure that no mutable access to `(*self.scheduler)`'s `power_state` and no
+    /// temporary release of `queue_lock_` (e.g. `send_pending_power_level_request`) occurs for the
+    /// lifetime of the returned reference.
+    #[inline]
+    unsafe fn power_state(&self) -> &PowerState {
+        // SAFETY: By the type's safety invariant, `self.scheduler` is valid and its `queue_lock_`
+        // is held; the caller guarantees no mutable access or temporary unlock occurs while the
+        // returned shared reference is live.
+        unsafe { &(*(*self.scheduler).tail_ptr()).power_state }
+    }
 }
 impl Drop for QueueLockGuard {
     fn drop(&mut self) {
@@ -11883,6 +12041,143 @@ struct CandidateLoad {
     woken_reservation_present: bool,
 }
 
+/// Idle exit latency and coordinated-scope deep-idle status for a candidate CPU.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct IdlePlacementInfo {
+    exit_latency_ns: SchedDuration,
+    scope_in_deep_idle: bool,
+}
+
+impl IdlePlacementInfo {
+    const ZERO: Self =
+        Self { exit_latency_ns: SchedDuration::from_raw(0), scope_in_deep_idle: false };
+}
+
+/// Resolves the slice of `cpu`'s [`IdlePowerState`]s up through its currently published idle
+/// state index, or `None` if `cpu` is active, has no registered idle states, or published
+/// baseline `Idle(0)` (`WFI`/`HLT`) on a domain whose table omits a leading `ClockGated` entry.
+#[inline]
+fn entered_idle_states(
+    power_domain_set: &PowerDomainSet,
+    cpu: CpuNum,
+    peek_state: impl FnOnce(CpuNum) -> CpuIdleState,
+) -> Option<&[IdlePowerState]> {
+    let CpuIdleState::Idle(entered_idx) = peek_state(cpu) else {
+        return None;
+    };
+    let idle_states = power_domain_set.find_by_cpu_num(cpu)?.model().idle_states();
+    let first = idle_states.first()?;
+    if entered_idx == 0 && !matches!(first.power_model(), IdlePowerModel::ClockGated) {
+        return None;
+    }
+    let max_idx = (entered_idx as usize).min(idle_states.len() - 1);
+    Some(&idle_states[..=max_idx])
+}
+
+/// Returns true if every active CPU in `remaining_cpus` is currently idle in a
+/// hardware state whose coordination scope covers `required_scope` (and is
+/// `PowerGated` when `require_power_gated` is true).
+fn all_scope_cpus_cover_deep_idle(
+    power_domain_set: &PowerDomainSet,
+    mut remaining_cpus: u64,
+    required_scope: u64,
+    require_power_gated: bool,
+    peek_state: impl Fn(CpuNum) -> CpuIdleState + Copy,
+) -> bool {
+    while remaining_cpus != 0 {
+        let peer_cpu = remaining_cpus.trailing_zeros();
+        remaining_cpus &= remaining_cpus - 1;
+        let Some(peer_state) =
+            entered_idle_states(power_domain_set, peer_cpu, peek_state).and_then(|s| s.last())
+        else {
+            return false;
+        };
+        if require_power_gated
+            && !matches!(peer_state.power_model(), IdlePowerModel::PowerGated { .. })
+        {
+            return false;
+        }
+        if (peer_state.scope_cpu_mask() & required_scope) != required_scope {
+            return false;
+        }
+    }
+    true
+}
+
+/// Computes `cpu_num`'s effective hardware idle exit latency and whether its
+/// coordinated multi-CPU hardware idle domain (e.g. a shared-L2 cluster) is
+/// power-gated, reading per-CPU idle state via `peek_state`.
+#[inline]
+fn lookup_cpu_idle_placement_info(
+    power_domain_set: &PowerDomainSet,
+    cpu_num: CpuNum,
+    active_mask: CpuMask,
+    idle_mask: CpuMask,
+    peek_state: impl Fn(CpuNum) -> CpuIdleState + Copy,
+) -> IdlePlacementInfo {
+    let cpu_mask = cpu_num_to_mask(cpu_num);
+    if (idle_mask & cpu_mask) == 0 || power_domain_set.is_empty() {
+        return IdlePlacementInfo::ZERO;
+    }
+    lookup_cpu_idle_placement_info_slow(
+        power_domain_set,
+        cpu_num,
+        active_mask,
+        idle_mask,
+        peek_state,
+    )
+}
+
+#[inline(never)]
+fn lookup_cpu_idle_placement_info_slow(
+    power_domain_set: &PowerDomainSet,
+    cpu_num: CpuNum,
+    active_mask: CpuMask,
+    idle_mask: CpuMask,
+    peek_state: impl Fn(CpuNum) -> CpuIdleState + Copy,
+) -> IdlePlacementInfo {
+    // Out of line: keeps the `PowerDomainSet` and scope-peer walks out of
+    // `Scheduler::find_target_cpu`'s frame and instruction footprint.
+    let Some(entered_states) = entered_idle_states(power_domain_set, cpu_num, peek_state) else {
+        return IdlePlacementInfo::ZERO;
+    };
+    let cpu_bit = cpu_num_to_mask(cpu_num) as u64;
+
+    // Walk from the CPU's entered state down to shallower states so that if an
+    // active sibling in a multi-CPU cluster scope has woken up (keeping the
+    // shared cluster rail and L2 cache powered on), we charge only the deepest
+    // satisfied shallower state rather than a full cluster power-up.
+    for state in entered_states.iter().rev() {
+        let scope_mask = state.scope_cpu_mask();
+        if (scope_mask & !cpu_bit) == 0 {
+            return IdlePlacementInfo {
+                exit_latency_ns: SchedDuration::from_raw(state.exit_latency_ns()),
+                scope_in_deep_idle: false,
+            };
+        }
+
+        let is_power_gated = matches!(state.power_model(), IdlePowerModel::PowerGated { .. });
+        let active_scope = scope_mask & (active_mask as u64);
+        if (active_scope & cpu_bit) != 0
+            && (active_scope & !(idle_mask as u64)) == 0
+            && all_scope_cpus_cover_deep_idle(
+                power_domain_set,
+                active_scope,
+                scope_mask,
+                is_power_gated,
+                peek_state,
+            )
+        {
+            return IdlePlacementInfo {
+                exit_latency_ns: SchedDuration::from_raw(state.exit_latency_ns()),
+                scope_in_deep_idle: is_power_gated,
+            };
+        }
+    }
+
+    IdlePlacementInfo::ZERO
+}
+
 /// Latches a potential candidate placement for the thread and essential values
 /// for making comparisons with other candidates. Dynamic values are exposed by
 /// each `Scheduler` instance as relaxed atomics to avoid queue lock contention,
@@ -11900,7 +12195,7 @@ struct CandidatePlacement {
     is_valid: bool,
     cpu: CpuNum,
     cluster: usize,
-    /// True if the candidate is idle, i.e. the thread would run immediately.
+    /// True if the candidate's scheduler last selected its idle/power thread (`IDLE_SCHEDULERS`).
     is_idle: bool,
     /// True if the candidate is in the woken thread's last cluster.
     is_last_cluster: bool,
@@ -11910,6 +12205,14 @@ struct CandidatePlacement {
     /// idle candidate and for a deadline wakeup. Used by the `queue-time` placement affinity
     /// policy; see `queue_time_from_load`.
     queue_time_ns: SchedDuration,
+    /// Hardware exit latency of the candidate's current idle state, or zero when busy or in a
+    /// zero-latency shallow idle state (`WFI`).
+    idle_exit_latency_ns: SchedDuration,
+    /// True if every active CPU in the candidate's coordinated multi-CPU hardware idle scope
+    /// (`scope_cpu_mask`) has entered a `PowerGated` idle state covering that scope (so shared
+    /// cluster cache state is already cold/powered down). Tracks the hardware idle coordination
+    /// scope rather than a DVFS `PowerDomain`.
+    scope_in_deep_idle: bool,
     /// For a fair thread, true if the candidate is idle or its projected fair headroom covers
     /// the thread's demand (at least `PLACEMENT_UNKNOWN_DEMAND_FLOOR`), i.e. the thread would get
     /// what it needs there without waiting out a busier CPU's work. Used by the `headroom`
@@ -11952,6 +12255,8 @@ impl CandidatePlacement {
             is_idle: false,
             is_last_cluster: false,
             queue_time_ns: SchedDuration::from_raw(0),
+            idle_exit_latency_ns: SchedDuration::from_raw(0),
+            scope_in_deep_idle: false,
             is_available: false,
             processing_rate: SchedProcessingRate::from_raw(0),
             max_processing_rate: SchedProcessingRate::from_raw(0),
@@ -12104,6 +12409,8 @@ impl CandidatePlacement {
             is_idle,
             is_last_cluster: cluster == demand.woken_thread_last_cluster,
             queue_time_ns,
+            idle_exit_latency_ns: SchedDuration::from_raw(0),
+            scope_in_deep_idle: false,
             is_available: fair_candidate_available(is_idle, fair_headroom, demand),
             processing_rate: load.processing_rate,
             max_processing_rate: load.max_processing_rate,
@@ -12119,16 +12426,123 @@ impl CandidatePlacement {
         (candidate, current_required_processing_rate)
     }
 
+    /// Returns the total delay before a newly placed fair thread begins running on this CPU,
+    /// combining queued fair work ahead of it with any hardware idle exit latency.
+    #[inline]
+    fn effective_queue_time_ns(&self) -> SchedDuration {
+        self.queue_time_ns + self.idle_exit_latency_ns
+    }
+
+    /// Returns true if the candidate is idle in a shallow state that wakes within
+    /// `SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD` (e.g. `WFI`).
+    #[inline]
+    fn is_shallow_idle(&self) -> bool {
+        self.is_idle && self.idle_exit_latency_ns <= SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD
+    }
+
+    /// Returns true if the candidate is in the thread's last scheduler `cluster` and that
+    /// cluster's shared cache has not been flushed by a coordinated multi-CPU `PowerGated` idle
+    /// state.
+    ///
+    /// Assumes any multi-CPU `PowerGated` state's `scope_cpu_mask` covers at least the candidate's
+    /// cache-sharing scheduler `cluster` (either matching the scheduler `cluster` 1:1, or spanning
+    /// multiple scheduler clusters that share a common DSU/cluster cache rail; never a proper
+    /// subset of a scheduler `cluster`, which would mark the whole cluster cold while sibling
+    /// sub-slices remained powered; for other clusters in a multi-cluster scope, `is_last_cluster`
+    /// is already `false`).
+    #[inline]
+    fn has_warm_cluster_affinity(&self) -> bool {
+        self.is_last_cluster && !self.scope_in_deep_idle
+    }
+
+    /// Populates `idle_exit_latency_ns`, `scope_in_deep_idle`, and multi-domain
+    /// `estimated_power_delta_nw` from `power_domain_set` and `peek_state`.
+    fn apply_idle_and_power(
+        &mut self,
+        current_required_processing_rate: SchedProcessingRate,
+        power_domain_set: &PowerDomainSet,
+        active_mask: CpuMask,
+        idle_mask: CpuMask,
+        peek_state: impl Fn(CpuNum) -> CpuIdleState + Copy,
+    ) {
+        let idle_info = lookup_cpu_idle_placement_info(
+            power_domain_set,
+            self.cpu,
+            active_mask,
+            idle_mask,
+            peek_state,
+        );
+        self.idle_exit_latency_ns = idle_info.exit_latency_ns;
+        self.scope_in_deep_idle = idle_info.scope_in_deep_idle;
+
+        let new_required_processing_rate = self.required_processing_rate;
+        let cpu_processing_rate = self.processing_rate;
+
+        // Estimated energy cost comparisons are only necessary in heterogeneous /
+        // multi-domain systems. In strict SMP systems, where all CPUs have the same
+        // power / performance characteristics and operating point changes affect
+        // all CPUs simultaneously, only demand and processing rate requirements
+        // need to be considered for task placement and admission control.
+        if power_domain_set.count() > 1 {
+            // Compute the power delta if there is a change in the required processing
+            // rate. The addition of deadline / constant bandwidth demand will always
+            // increase the required processing rate, but fair / variable bandwidth
+            // demand may or may not increase the required processing rate.
+            let required_processing_rate_delta =
+                new_required_processing_rate - current_required_processing_rate;
+            if required_processing_rate_delta != SchedProcessingRate::from_raw(0) {
+                // The current power cost for each individual processor in the power
+                // domain, including this candidate placement.
+                let current_power_cost =
+                    lookup_power_cost(power_domain_set, self.cpu, cpu_processing_rate);
+
+                // If the task fits on the candidate without changing the processing rate,
+                // estimate the power delta based only on the new demand. Otherwise, if the
+                // candidate will become oversubscribed at the current rate, a higher
+                // compatible rate must be selected, if one exists, and the estimated power
+                // delta must include the effect on the entire domain.
+                if new_required_processing_rate <= cpu_processing_rate {
+                    let power_cost = FastFixed::<i64, 0>::from_raw(current_power_cost as i64);
+                    self.estimated_power_delta_nw =
+                        FastFixed::<i64, 0>::from(required_processing_rate_delta * power_cost)
+                            .raw_value() as u64;
+                } else {
+                    let domain_utilization =
+                        power_domain_set.lookup_total_normalized_utilization(self.cpu);
+                    let new_power_cost =
+                        lookup_power_cost(power_domain_set, self.cpu, new_required_processing_rate);
+
+                    let new_power_cost = FastFixed::<i64, 0>::from_raw(new_power_cost as i64);
+                    let current_power_cost =
+                        FastFixed::<i64, 0>::from_raw(current_power_cost as i64);
+                    self.estimated_power_delta_nw = FastFixed::<i64, 0>::from(
+                        (domain_utilization + required_processing_rate_delta) * new_power_cost
+                            - domain_utilization * current_power_cost,
+                    )
+                    .raw_value() as u64;
+                }
+            }
+        }
+    }
+
     /// Latches key values from the given CPU, demand, and power domain set.
     ///
+    /// `power_domain_set` is borrowed and `(idle_mask, idle_states)` are snapshotted once per
+    /// `find_target_cpu` search while the local scheduler's `queue_lock_` is held (when an energy
+    /// model is registered), so every candidate and scope-peer check in one search observes a
+    /// consistent snapshot without re-reading remote `PerCpu` cache lines; `active_mask` is the
+    /// snapshot `find_target_cpu` took on entry before acquiring that lock.
+    ///
     /// # Safety
-    /// `cpu_num` must be a valid CPU number, and `local_scheduler` must point to
-    /// the current CPU's `Scheduler` with its `queue_lock_` held.
+    /// `cpu_num` must be an initialized CPU number (`< PerCpu::processor_count()`).
     unsafe fn evaluate(
         cpu_num: CpuNum,
         demand: &ThreadDemand,
-        local_scheduler: *const Scheduler,
+        power_domain_set: &PowerDomainSet,
         power_level_control_enabled: bool,
+        active_mask: CpuMask,
+        idle_mask: CpuMask,
+        idle_states: &[CpuIdleState; SMP_MAX_CPUS],
     ) -> Self {
         // SAFETY: `cpu_num` is a valid CPU number.
         let scheduler = unsafe { scheduler_get(cpu_num) };
@@ -12163,7 +12577,7 @@ impl CandidatePlacement {
                 (*sched_state).cluster,
             )
         };
-        let is_idle = peek_is_idle(cpu_num);
+        let is_idle = (idle_mask & cpu_num_to_mask(cpu_num)) != 0;
 
         let (mut candidate, current_required_processing_rate) = Self::project(
             cpu_num,
@@ -12174,67 +12588,25 @@ impl CandidatePlacement {
             power_level_control_enabled,
             SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0),
         );
+        candidate.apply_idle_and_power(
+            current_required_processing_rate,
+            power_domain_set,
+            active_mask,
+            idle_mask,
+            |cpu| idle_states.get(cpu as usize).copied().unwrap_or(CpuIdleState::Active),
+        );
+
         let new_required_processing_rate = candidate.required_processing_rate;
         let cpu_processing_rate = load.processing_rate;
-
-        // Estimated energy cost comparisons are only necessary in heterogeneous /
-        // multi-domain systems. In strict SMP systems, where all CPUs have the same
-        // power / performance characteristics and operating point changes affect
-        // all CPUs simultaneously, only demand and processing rate requirements
-        // need to be considered for task placement and admission control. However,
-        // this condition may change to track and maintain deeper idle states in the
-        // future.
-        // TODO(eieio): Account for deeper idle states when making task placement
-        // decisions.
-        // SAFETY: `local_scheduler` is valid and its `queue_lock_` is held by the caller.
-        let power_domain_set =
-            unsafe { (*(*local_scheduler).tail_ptr()).power_state.power_domain_set() };
-        if power_domain_set.count() > 1 {
-            // Compute the power delta if there is a change in the required processing
-            // rate. The addition of deadline / constant bandwidth demand will always
-            // increase the required processing rate, but fair / variable bandwidth
-            // demand may or may not increase the required processing rate.
-            let required_processing_rate_delta =
-                new_required_processing_rate - current_required_processing_rate;
-            if required_processing_rate_delta != SchedProcessingRate::from_raw(0) {
-                // The current power cost for each individual processor in the power
-                // domain, including this candidate placement.
-                let current_power_cost =
-                    lookup_power_cost(power_domain_set, cpu_num, cpu_processing_rate);
-
-                // If the task fits on the candidate without changing the processing rate,
-                // estimate the power delta based only on the new demand. Otherwise, if the
-                // candidate will become oversubscribed at the current rate, a higher
-                // compatible rate must be selected, if one exists, and the estimated power
-                // delta must include the effect on the entire domain.
-                if new_required_processing_rate <= cpu_processing_rate {
-                    let power_cost = FastFixed::<i64, 0>::from_raw(current_power_cost as i64);
-                    candidate.estimated_power_delta_nw =
-                        FastFixed::<i64, 0>::from(required_processing_rate_delta * power_cost)
-                            .raw_value() as u64;
-                } else {
-                    let domain_utilization =
-                        power_domain_set.lookup_total_normalized_utilization(cpu_num);
-                    let new_power_cost =
-                        lookup_power_cost(power_domain_set, cpu_num, new_required_processing_rate);
-
-                    let new_power_cost = FastFixed::<i64, 0>::from_raw(new_power_cost as i64);
-                    let current_power_cost =
-                        FastFixed::<i64, 0>::from_raw(current_power_cost as i64);
-                    candidate.estimated_power_delta_nw = FastFixed::<i64, 0>::from(
-                        (domain_utilization + required_processing_rate_delta) * new_power_cost
-                            - domain_utilization * current_power_cost,
-                    )
-                    .raw_value() as u64;
-                }
-            }
-        }
 
         local_ktrace_instant!(
             QUEUE,
             "evaluate",
             "cpu" => cpu_num,
             "idle" => is_idle,
+            "queue time (excl exit)" => candidate.queue_time_ns,
+            "idle exit latency" => candidate.idle_exit_latency_ns,
+            "scope deep idle" => candidate.scope_in_deep_idle,
             "actual rate" => cpu_processing_rate,
             "max rate" => load.max_processing_rate,
             "deadline utilization" => load.deadline_utilization,
@@ -12275,19 +12647,21 @@ impl CandidatePlacement {
     }
 
     /// Returns true if an admissible deadline thread placed on this candidate runs immediately,
-    /// without waiting behind competing deadline work.
+    /// without waiting behind competing deadline work or a deeper hardware idle exit
+    /// (`idle_exit_latency_ns <= SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD`).
     ///
     /// When `demand.deadline_wake_affinity` is enabled, the thread's last CPU also qualifies
     /// while busy with fair work only (`deadline_utilization == 0` after `candidate_load`, net
     /// of the thread's own cached demand), because a deadline thread preempts fair work
     /// immediately and the last CPU is the cache-warm choice. Other busy CPUs do not qualify, so
     /// that when the last CPU is unavailable or has competing deadline work the search still
-    /// reaches an idle CPU. `deadline_utilization == 0` is a conservative proxy for "no runnable
-    /// deadline thread": under power level control another blocked deadline thread's cached
-    /// demand keeps the candidate from being treated as running at once.
+    /// reaches a shallow-idle CPU. `deadline_utilization == 0` is a conservative proxy for "no
+    /// runnable deadline thread": under power level control another blocked deadline thread's
+    /// cached demand keeps the candidate from being treated as running at once.
     fn runs_at_once(&self, demand: &ThreadDemand) -> bool {
-        self.is_idle
-            || (demand.deadline_wake_affinity
+        self.is_shallow_idle()
+            || (!self.is_idle
+                && demand.deadline_wake_affinity
                 && self.cpu == demand.woken_thread_last_cpu
                 && self.deadline_utilization == SchedUtilization::from_raw(0))
     }
@@ -12313,10 +12687,17 @@ impl CandidatePlacement {
             return fits;
         }
 
-        // For a fair thread, any idle CPU in the thread's own cluster that fits its demand is
-        // good enough to stop the search: no CPU outside the cluster can rank higher under
-        // `is_better_than`, and within the cluster all CPUs share the same capacity and power
-        // domain.
+        // Under `cluster`, `idle`, and `headroom`, stop on any shallow-idle CPU
+        // (`<= SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD`) in the thread's warm home cluster that fits
+        // its demand. Within the cluster all CPUs share the same capacity and power domain, so
+        // accepting up to `SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD` of wake latency avoids scanning
+        // further just to shave microseconds off the exit-latency tie-break. A deeper-idle CPU in
+        // a warm home cluster keeps searching for a shallower-idle home sibling (no foreign CPU can
+        // outrank a fit, idle, warm home CPU because `!warm_last_cluster` precedes power cost, and
+        // a busy sibling still ranks below any idle CPU). When the home cluster cache is cold, the
+        // search also continues for a lower-power cluster. By contrast, `queue-time` weighs exit
+        // latency against queued work and stops on any fit candidate within
+        // `INTRA_CLUSTER_THRESHOLD`, regardless of cluster warmth.
         //
         // If the estimated power is non-zero (i.e. there is an active energy model), a deadline
         // thread keeps searching so the search converges on the lowest power candidate that
@@ -12330,46 +12711,47 @@ impl CandidatePlacement {
                 // last CPU and its cluster first, so the first candidate under the threshold is
                 // the nearest one.
                 boot_options::FairPlacementAffinity::QueueTime => {
-                    fits && self.queue_time_ns <= INTRA_CLUSTER_THRESHOLD
+                    fits && self.effective_queue_time_ns() <= INTRA_CLUSTER_THRESHOLD
                 }
-                _ => fits && self.is_idle && self.is_last_cluster,
+                _ => fits && self.is_shallow_idle() && self.has_warm_cluster_affinity(),
             }
         } else {
             fits && self.runs_at_once(demand) && self.estimated_power_delta_nw == 0
         }
     }
 
-    /// Returns the leading tie-break keys for a fair thread under `policy` (lower is better):
+    /// Returns the leading tie-break keys for a fair thread under `policy` (lower is better).
+    /// Cluster cache affinity (`has_warm_cluster_affinity`) is defended only while the last
+    /// cluster's shared cache has not been flushed by a coordinated domain-wide deep idle state:
     ///
-    /// - `cluster`: last cluster, then idle. A busy CPU in the last cluster beats an idle CPU
-    ///   elsewhere, which keeps cache affinity but leaves a thread whose demand is not yet
+    /// - `cluster`: warm last cluster, then idle. A busy CPU in the last cluster beats an idle
+    ///   CPU elsewhere, which keeps cache affinity but leaves a thread whose demand is not yet
     ///   known behind other work in a small cluster.
-    /// - `idle`: idle, then last cluster. Any idle CPU beats a busy CPU in the last
-    ///   cluster, including an idle CPU of a slower class.
-    /// - `headroom`: available (idle, or projected headroom covers the demand), then last
+    /// - `idle` (default): idle, then warm last cluster. Any idle CPU beats a busy CPU in the
+    ///   last cluster, including an idle CPU of a slower class.
+    /// - `headroom`: available (idle, or projected headroom covers the demand), then warm last
     ///   cluster, then idle. Keeps light threads in their cluster, but on a heterogeneous device
     ///   it kept too many waking threads behind busy CPUs (see the boot option).
-    /// - `queue-time` (default): not a tuple; see `is_better_than_with_policy`, which orders by
-    ///   estimated queue time within a cluster and leaves the last cluster only above
-    ///   `INTER_CLUSTER_THRESHOLD`.
+    /// - `queue-time`: not a tuple; see `is_better_than_with_policy`, which orders by effective
+    ///   queue time within a warm cluster and leaves the last cluster when effective queue time
+    ///   exceeds `INTER_CLUSTER_THRESHOLD` or the cluster is in coordinated deep idle.
     fn fair_affinity_criteria(
         &self,
         policy: boot_options::FairPlacementAffinity,
     ) -> (bool, bool, bool) {
+        let warm_last_cluster = self.has_warm_cluster_affinity();
         match policy {
             boot_options::FairPlacementAffinity::Cluster => {
-                (!self.is_last_cluster, !self.is_idle, false)
+                (!warm_last_cluster, !self.is_idle, false)
             }
-            boot_options::FairPlacementAffinity::Idle => {
-                (!self.is_idle, !self.is_last_cluster, false)
-            }
+            boot_options::FairPlacementAffinity::Idle => (!self.is_idle, !warm_last_cluster, false),
             boot_options::FairPlacementAffinity::Headroom => {
-                (!self.is_available, !self.is_last_cluster, !self.is_idle)
+                (!self.is_available, !warm_last_cluster, !self.is_idle)
             }
             // Unreachable for the comparison (handled before the tuple); order by idle for the
             // trace key and any future caller.
             boot_options::FairPlacementAffinity::QueueTime => {
-                (!self.is_idle, !self.is_last_cluster, false)
+                (!self.is_idle, !warm_last_cluster, false)
             }
         }
     }
@@ -12393,10 +12775,14 @@ impl CandidatePlacement {
             "Current cluster" => current_target.cluster as u64,
             "Current deficit" => current_target.deficit(demand),
             "Current idle" => current_target.is_idle,
+            "Current effective queue time" => current_target.effective_queue_time_ns(),
+            "Current idle exit latency" => current_target.idle_exit_latency_ns,
             "Candidate cpu" => self.cpu,
             "Candidate cluster" => self.cluster as u64,
             "Candidate deficit" => self.deficit(demand),
             "Candidate idle" => self.is_idle,
+            "Candidate effective queue time" => self.effective_queue_time_ns(),
+            "Candidate idle exit latency" => self.idle_exit_latency_ns,
         );
 
         // Feasibility first: the candidate that leaves less of the thread's demand unmet wins,
@@ -12417,32 +12803,39 @@ impl CandidatePlacement {
 
         if demand.is_fair {
             if policy == boot_options::FairPlacementAffinity::QueueTime {
-                // A CPU in the thread's last cluster with at most `INTER_CLUSTER_THRESHOLD`
-                // queued beats any other CPU: cache affinity is kept unless the whole cluster
-                // is loaded. Otherwise the least estimated queue time wins (an idle CPU has
-                // none), the last cluster breaking ties, then the least deadline load. The key
-                // is a strict weak ordering whichever cluster the search started in.
+                // A CPU in the thread's warm last cluster with at most `INTER_CLUSTER_THRESHOLD`
+                // effective queue time (queued work plus idle exit latency) beats any other CPU:
+                // cache affinity is kept unless the whole cluster is loaded or powered down in
+                // coordinated deep idle. Otherwise the least effective queue time wins, then warm
+                // last cluster, and least deadline load. The key is a strict weak ordering
+                // whichever cluster the search started in.
                 let key = |c: &Self| {
+                    let eff_queue_time = c.effective_queue_time_ns();
+                    let warm_last_cluster = c.has_warm_cluster_affinity();
                     (
-                        !(c.is_last_cluster && c.queue_time_ns <= INTER_CLUSTER_THRESHOLD),
-                        c.queue_time_ns,
-                        !c.is_last_cluster,
+                        !(warm_last_cluster && eff_queue_time <= INTER_CLUSTER_THRESHOLD),
+                        eff_queue_time,
+                        !warm_last_cluster,
                         c.deadline_utilization,
                     )
                 };
                 return key(self) < key(current_target);
             }
 
-            // Among candidates that serve the thread about equally well, weigh the last
-            // cluster (cache affinity) against CPUs that are available now according to the
-            // placement affinity policy (see `fair_affinity_criteria`), then prefer the lowest
-            // power cost, then the largest projected fair headroom and weight entitlement, then
-            // the least deadline-loaded.
-            let candidate_lead =
-                (self.fair_affinity_criteria(policy), self.estimated_power_delta_nw);
+            // Among candidates that serve the thread about equally well, weigh warm last-cluster
+            // cache affinity against CPUs that are available now according to the placement
+            // affinity policy (see `fair_affinity_criteria`), then prefer the lowest power cost,
+            // then the lowest hardware idle exit latency, then the largest projected fair headroom
+            // and weight entitlement, then the least deadline-loaded.
+            let candidate_lead = (
+                self.fair_affinity_criteria(policy),
+                self.estimated_power_delta_nw,
+                self.idle_exit_latency_ns,
+            );
             let current_lead = (
                 current_target.fair_affinity_criteria(policy),
                 current_target.estimated_power_delta_nw,
+                current_target.idle_exit_latency_ns,
             );
             if candidate_lead != current_lead {
                 return candidate_lead < current_lead;
@@ -12474,38 +12867,46 @@ impl CandidatePlacement {
         }
 
         // Deadline threads are placed for power once they fit; the declared demand is exact,
-        // so there is no projected share to compare. Because candidates are evaluated in
-        // affinity order starting from the thread's last CPU and a candidate replaces the
-        // target only when strictly better, an idle CPU elsewhere does not displace a last CPU
-        // that `runs_at_once` when `deadline_wake_affinity` is enabled; suppress the
-        // `fair_utilization` tie-breaker in that case to preserve that tie across power domains,
-        // and otherwise prefer squeezing less fair work.
-        let candidate_runs_at_once = self.runs_at_once(demand);
-        let current_runs_at_once = current_target.runs_at_once(demand);
-        let candidate_fair_tiebreak = if demand.deadline_wake_affinity && candidate_runs_at_once {
-            SchedUtilization::from_raw(0)
-        } else {
-            self.fair_utilization
+        // so there is no projected share to compare. Among equal-power candidates, any CPU that
+        // `runs_at_once` beats a deep-idle or busy CPU even if the shallow-idle CPU holds cached
+        // or throttled `deadline_utilization` (or a newly enqueued deadline thread while still in
+        // `IDLE_SCHEDULERS`), so a waking deadline thread does not wait out a C2/C3 exit or
+        // preempt unrelated fair work when it fits immediately; `deadline_utilization` then breaks
+        // ties within each tier. Candidates are evaluated in affinity order from the thread's last
+        // CPU and replace the target only when strictly better, so an idle CPU elsewhere does not
+        // displace a last CPU that `runs_at_once` when `deadline_wake_affinity` is enabled; zeroing
+        // the shallow `idle_exit_latency_ns` (for `last_cpu`) and `fair_utilization` tie-breakers
+        // in that case preserves the tie across power domains. Once `runs_at_once` candidates are
+        // exhausted, prefer deeper-idle CPUs (by lower exit latency) over non-affine fair-busy CPUs
+        // with equal deadline utilization (by lower fair load): `ThreadDemand` does not carry
+        // relative deadline slack, and waking an idle CPU avoids forcing an immediate cross-CPU
+        // preemption on unrelated running fair work.
+        let key = |c: &Self| {
+            let runs_at_once = c.runs_at_once(demand);
+            let exit_tiebreak = if demand.deadline_wake_affinity
+                && runs_at_once
+                && c.cpu == demand.woken_thread_last_cpu
+            {
+                SchedDuration::from_raw(0)
+            } else {
+                c.idle_exit_latency_ns
+            };
+            let fair_tiebreak = if demand.deadline_wake_affinity && runs_at_once {
+                SchedUtilization::from_raw(0)
+            } else {
+                c.fair_utilization
+            };
+            (
+                c.estimated_power_delta_nw,
+                !runs_at_once,
+                c.deadline_utilization,
+                !(runs_at_once || c.is_idle),
+                exit_tiebreak,
+                fair_tiebreak,
+            )
         };
-        let current_fair_tiebreak = if demand.deadline_wake_affinity && current_runs_at_once {
-            SchedUtilization::from_raw(0)
-        } else {
-            current_target.fair_utilization
-        };
-        let candidate_criteria = (
-            self.estimated_power_delta_nw,
-            self.deadline_utilization,
-            !candidate_runs_at_once,
-            candidate_fair_tiebreak,
-        );
-        let current_criteria = (
-            current_target.estimated_power_delta_nw,
-            current_target.deadline_utilization,
-            !current_runs_at_once,
-            current_fair_tiebreak,
-        );
 
-        candidate_criteria < current_criteria
+        key(self) < key(current_target)
     }
 }
 
@@ -12841,8 +13242,18 @@ impl Scheduler {
         // is not already held.
         let guard = unsafe { QueueLockGuard::acquire(scheduler) };
 
-        // SAFETY: `scheduler` is valid and `guard` holds its `queue_lock_`.
-        let power_level_control_enabled = unsafe { (*scheduler).power_level_control_is_enabled() };
+        // SAFETY: `guard` holds `scheduler`'s `queue_lock_`, and the loop below performs only
+        // read-only candidate evaluation without mutating `power_state` or releasing `queue_lock_`.
+        let power_state = unsafe { guard.power_state() };
+        let power_level_control_enabled = power_state.is_enabled();
+        let power_domain_set = power_state.power_domain_set();
+        let idle_mask = peek_idle_mask();
+        // Without an energy model no candidate consults per-CPU idle states; skip the remote reads.
+        let idle_states = if power_domain_set.is_empty() {
+            [CpuIdleState::Active; SMP_MAX_CPUS]
+        } else {
+            snapshot_cpu_idle_states(idle_mask, current_cpu)
+        };
 
         // SAFETY: `starting_cpu` is a valid CPU number (`< PerCpu::processor_count()`).
         let search_set = &unsafe { PerCpu::get(starting_cpu) }.search_set;
@@ -12852,13 +13263,17 @@ impl Scheduler {
             let candidate_available = (available_mask & cpu_num_to_mask(candidate_cpu)) != 0;
 
             if candidate_available {
-                // SAFETY: `candidate_cpu` is valid, and `scheduler`'s `queue_lock_` is held by `_guard`.
+                // SAFETY: `candidate_cpu` is an initialized CPU number
+                // (`< PerCpu::processor_count()`).
                 let candidate_queue = unsafe {
                     CandidatePlacement::evaluate(
                         candidate_cpu,
                         &demand,
-                        scheduler,
+                        power_domain_set,
                         power_level_control_enabled,
+                        active_mask,
+                        idle_mask,
+                        &idle_states,
                     )
                 };
 
@@ -16427,15 +16842,25 @@ pub unsafe fn split_node_from_pi_graph<U: PiNode, T: PiNode>(
 mod tests {
     use super::{
         Affine, BandwidthReservationCache, BaseProfile, CPU_MASK_ALL, CandidateLoad,
-        CandidatePlacement, EffectiveProfile, INVALID_CPU, K_MINIMUM_FAIR_CAPACITY,
-        K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX, NO_RESERVATION_CPU,
-        PiNodeState, PiTargetContext, PowerLevelControlState, PowerLevelUpdateRequest,
+        CandidatePlacement, ControlInterface, CpuIdleState, CpuNum, EffectiveProfile,
+        INTER_CLUSTER_THRESHOLD, INTRA_CLUSTER_THRESHOLD, INVALID_CPU, IdlePlacementInfo,
+        K_MINIMUM_FAIR_CAPACITY, K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX,
+        NO_RESERVATION_CPU, PiNodeState, PiTargetContext, PowerDomainSet, PowerLevelControlState,
+        PowerLevelUpdateRequest, PowerState, SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD, SMP_MAX_CPUS,
         SchedDeadlineParams, SchedDuration, SchedProcessingRate, SchedTime, SchedUtilization,
-        SchedWeight, Scheduler, SchedulerState, Slope, ThreadDemand, join_deadline_pi_nodes,
-        join_node_to_pi_graph_impl, pi_target_eligibility_enabled, projected_fair_share, sched_ms,
-        sched_ns, sched_us, should_steal_fair, split_node_from_pi_graph_impl,
+        SchedWeight, Scheduler, SchedulerState, ScopedCpuIdleState, Slope, Status, ThreadDemand,
+        cpu_num_to_mask, join_deadline_pi_nodes, join_node_to_pi_graph_impl,
+        lookup_cpu_idle_placement_info, peek_cpu_idle_state, pi_target_eligibility_enabled,
+        projected_fair_share, sched_ms, sched_ns, sched_us, should_steal_fair,
+        snapshot_cpu_idle_states, split_node_from_pi_graph_impl,
         update_base_profile_changed_dynamic_params,
     };
+    use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
+    use crate::power_management::{
+        ActivePowerLevelConfig, EnergyModel, IdlePowerModel, IdlePowerStateConfig, IdleStateFlags,
+        PowerDomain, PowerDomainConfig,
+    };
+    use boot_options::FairPlacementAffinity::{Cluster, Headroom, Idle, QueueTime};
 
     // The kernel-side counterpart of `//zircon/kernel/lib/sched/affine-tests.cc`.
     /// Verifies `Affine` timeline transformation properties.
@@ -19227,5 +19652,1145 @@ mod tests {
         state.has_pending_power_coefficient_update = false;
         state.updated_processing_rate = half;
         unittest::expect_true!(state.is_processing_rate_update_pending());
+    }
+
+    const TEST_ACTIVE_LEVELS: [ActivePowerLevelConfig<'static>; 1] = [ActivePowerLevelConfig {
+        options: 0,
+        processing_rate: 1_000,
+        active_power_nw: 1_000_000,
+        static_power_nw: 100_000,
+        control_interface: ControlInterface::CpuDriver,
+        control_argument: 0,
+        diagnostic_name: "opp0",
+    }];
+
+    /// Builds a two-domain (`mid_cpu` + `big_cpu`) `PowerDomainSet` backed by a test
+    /// power level controller with custom idle-state tables on each domain.
+    fn make_two_domain_idle_set(
+        mid_cpu: CpuNum,
+        mid_idle_states: &[IdlePowerStateConfig<'_>],
+        big_cpu: CpuNum,
+        big_idle_states: &[IdlePowerStateConfig<'_>],
+    ) -> Result<PowerDomainSet, Status> {
+        let mid_mask = cpu_num_to_mask(mid_cpu) as u64;
+        let big_mask = cpu_num_to_mask(big_cpu) as u64;
+        let mid_cfg = PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask: mid_mask,
+            active_levels: &TEST_ACTIVE_LEVELS,
+            idle_states: mid_idle_states,
+            active_transitions: &[],
+        };
+        let big_cfg = PowerDomainConfig {
+            domain_id: 1,
+            cpu_mask: big_mask,
+            active_levels: &TEST_ACTIVE_LEVELS,
+            idle_states: big_idle_states,
+            active_transitions: &[],
+        };
+        let mid_model = EnergyModel::create_from_config(&mid_cfg, 1_000)?;
+        let big_model = EnergyModel::create_from_config(&big_cfg, 1_000)?;
+        let mid_domain = PowerDomain::create_for_test(0, mid_mask, mid_model)?;
+        let big_domain = PowerDomain::create_for_test(1, big_mask, big_model)?;
+        PowerDomainSet::create(&[Some(mid_domain), Some(big_domain)])
+    }
+
+    /// Builds a two-domain (`mid_cpu` + `big_cpu`) `PowerDomainSet` backed by a test
+    /// power level controller where `big_cpu` is a single-CPU DVFS domain that shares
+    /// a coordinated `cluster-c3` hardware idle state (`scope_cpu_mask = mid_mask | big_mask`)
+    /// with `mid_cpu`.
+    fn make_cross_domain_cluster_set(
+        mid_cpu: CpuNum,
+        big_cpu: CpuNum,
+    ) -> Result<PowerDomainSet, Status> {
+        let cluster_mask = (cpu_num_to_mask(mid_cpu) | cpu_num_to_mask(big_cpu)) as u64;
+        let mid_idle_states = [
+            IdlePowerStateConfig::ARM_WFI,
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                min_residency_ns: 3_000_000,
+                entry_latency_ns: 100_000,
+                exit_latency_ns: 274_000,
+                scope_cpu_mask: 0,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: 1,
+                diagnostic_name: "mid-c2",
+            },
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                min_residency_ns: 10_000_000,
+                entry_latency_ns: 200_000,
+                exit_latency_ns: 553_000,
+                scope_cpu_mask: cluster_mask,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: 2,
+                diagnostic_name: "cluster-c3",
+            },
+        ];
+        let big_idle_states = [
+            IdlePowerStateConfig::ARM_WFI,
+            IdlePowerStateConfig {
+                exit_latency_ns: 250_000,
+                diagnostic_name: "big-c2",
+                ..mid_idle_states[1]
+            },
+            mid_idle_states[2],
+        ];
+        make_two_domain_idle_set(mid_cpu, &mid_idle_states, big_cpu, &big_idle_states)
+    }
+
+    /// Builds a single-CPU test `PowerDomainSet` for `cpu` with custom `idle_states`.
+    fn make_single_domain_idle_set(
+        cpu: CpuNum,
+        idle_states: &[IdlePowerStateConfig<'_>],
+    ) -> Result<PowerDomainSet, Status> {
+        let cpu_mask = cpu_num_to_mask(cpu) as u64;
+        let cfg = PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask,
+            active_levels: &TEST_ACTIVE_LEVELS,
+            idle_states,
+            active_transitions: &[],
+        };
+        let model = EnergyModel::create_from_config(&cfg, 1_000)?;
+        let domain = PowerDomain::create_for_test(0, cpu_mask, model)?;
+        Ok(PowerDomainSet::create_for_test(Some(&domain)))
+    }
+
+    /// Verifies `CpuIdleState` raw `u16` encoding round-trips and saturates above `256`.
+    #[test]
+    fn test_cpu_idle_state_encoding() {
+        for (state, raw) in [
+            (CpuIdleState::Active, 0u16),
+            (CpuIdleState::Idle(0), 1),
+            (CpuIdleState::Idle(127), 128),
+            (CpuIdleState::Idle(u8::MAX), 256),
+        ] {
+            unittest::expect_eq!(state.to_raw(), raw);
+            unittest::expect_true!(CpuIdleState::from_raw(raw) == state);
+        }
+        for raw in [257u16, u16::MAX] {
+            unittest::expect_true!(CpuIdleState::from_raw(raw) == CpuIdleState::Idle(u8::MAX));
+        }
+        unittest::expect_true!(
+            peek_cpu_idle_state(super::PerCpu::processor_count() as CpuNum) == CpuIdleState::Active
+        );
+        unittest::expect_true!(peek_cpu_idle_state(SMP_MAX_CPUS as CpuNum) == CpuIdleState::Active);
+    }
+
+    /// Verifies `lookup_cpu_idle_placement_info` across topology, race, and config edge cases.
+    #[test]
+    fn test_lookup_cpu_idle_placement_info() {
+        macro_rules! expect_idle_info {
+            ($actual:expr, $expected_ns:expr, $expected_deep:expr $(,)?) => {{
+                let actual: IdlePlacementInfo = $actual;
+                unittest::expect_eq!(actual.exit_latency_ns.raw_value(), $expected_ns);
+                unittest::expect_eq!(actual.scope_in_deep_idle as u8, ($expected_deep) as u8);
+            }};
+        }
+
+        let mid_cpu: CpuNum = 0;
+        let big_cpu: CpuNum = 1;
+        let extra_cpu: CpuNum = 2;
+        let mid_mask = cpu_num_to_mask(mid_cpu);
+        let big_mask = cpu_num_to_mask(big_cpu);
+        let extra_mask = cpu_num_to_mask(extra_cpu);
+        let both_mask = mid_mask | big_mask;
+        let domain_set = unittest::unwrap_ok!(make_cross_domain_cluster_set(mid_cpu, big_cpu));
+
+        // Empty `PowerDomainSet` or unregistered candidate CPU returns `ZERO`.
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(
+                &PowerDomainSet::new(),
+                big_cpu,
+                both_mask,
+                both_mask,
+                |_| CpuIdleState::Idle(2),
+            ),
+            0,
+            false,
+        );
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(
+                &domain_set,
+                extra_cpu,
+                both_mask | extra_mask,
+                both_mask | extra_mask,
+                |_| CpuIdleState::Idle(2),
+            ),
+            0,
+            false,
+        );
+
+        // Race windows between `IDLE_SCHEDULERS` and `PerCpu::cpu_idle_state`:
+        // 1. Marked in `idle_mask` before entering `CpuIdleState::Idle(_)`: `ZERO`.
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(&domain_set, big_cpu, both_mask, both_mask, |_| {
+                CpuIdleState::Active
+            }),
+            0,
+            false,
+        );
+        // 2. Removed from `idle_mask` before waking CPU clears `CpuIdleState::Idle(_)`: `ZERO`.
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(&domain_set, big_cpu, both_mask, 0, |_| {
+                CpuIdleState::Idle(2)
+            }),
+            0,
+            false,
+        );
+
+        // WFI (`Idle(0)`): 0 exit latency, not in deep idle.
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(&domain_set, big_cpu, both_mask, big_mask, |c| {
+                if c == big_cpu { CpuIdleState::Idle(0) } else { CpuIdleState::Active }
+            }),
+            0,
+            false,
+        );
+
+        // `big_cpu` requested cluster C3 (`Idle(2)`), while active peer `mid_cpu` fails one of the
+        // three cluster-C3 checks independently (excluded from `idle_mask` with `Idle(2)` slot,
+        // included in `idle_mask` with `Active` slot, or in per-core C2 `Idle(1)`), or `big_cpu`
+        // itself is deactivating (`active_mask = mid_mask`): demotes to per-core `big-c2` (250 us).
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(&domain_set, big_cpu, both_mask, big_mask, |_| {
+                CpuIdleState::Idle(2)
+            }),
+            250_000,
+            false,
+        );
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(&domain_set, big_cpu, both_mask, both_mask, |c| {
+                if c == big_cpu { CpuIdleState::Idle(2) } else { CpuIdleState::Active }
+            }),
+            250_000,
+            false,
+        );
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(&domain_set, big_cpu, both_mask, both_mask, |c| {
+                if c == big_cpu { CpuIdleState::Idle(2) } else { CpuIdleState::Idle(1) }
+            }),
+            250_000,
+            false,
+        );
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(&domain_set, big_cpu, mid_mask, both_mask, |_| {
+                CpuIdleState::Idle(2)
+            }),
+            250_000,
+            false,
+        );
+
+        // Both active peers in cluster C3 (`Idle(2)`), and out-of-bounds `Idle(u8::MAX)` clamping
+        // to deepest state: full cluster C3 (553 us, `true`).
+        for entered in [2u8, u8::MAX] {
+            expect_idle_info!(
+                lookup_cpu_idle_placement_info(&domain_set, big_cpu, both_mask, both_mask, |_| {
+                    CpuIdleState::Idle(entered)
+                }),
+                553_000,
+                true,
+            );
+        }
+
+        // Offline scope peer (`active_mask = big_mask`, `mid_cpu` offline and `Active`): the
+        // remaining active subset of `cluster_mask` satisfies cluster C3 (`553 us`, `true`).
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(&domain_set, big_cpu, big_mask, big_mask, |c| {
+                if c == big_cpu { CpuIdleState::Idle(2) } else { CpuIdleState::Active }
+            }),
+            553_000,
+            true,
+        );
+
+        // Registered domain with empty `idle_states: &[]` returns `ZERO`.
+        let empty_set = unittest::unwrap_ok!(make_single_domain_idle_set(big_cpu, &[]));
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(&empty_set, big_cpu, big_mask, big_mask, |_| {
+                CpuIdleState::Idle(0)
+            }),
+            0,
+            false,
+        );
+
+        // Single-CPU explicit self `scope_cpu_mask == big_mask` and `ClockGated` multi-CPU scope
+        // both keep `scope_in_deep_idle == false` (shared cluster cache is still warm).
+        let self_scope_c2 = [
+            IdlePowerStateConfig::ARM_WFI,
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                min_residency_ns: 3_000_000,
+                entry_latency_ns: 100_000,
+                exit_latency_ns: 250_000,
+                scope_cpu_mask: big_mask as u64,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: 1,
+                diagnostic_name: "self-scope-c2",
+            },
+        ];
+        let self_scope_set =
+            unittest::unwrap_ok!(make_single_domain_idle_set(big_cpu, &self_scope_c2));
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(&self_scope_set, big_cpu, big_mask, big_mask, |_| {
+                CpuIdleState::Idle(1)
+            }),
+            250_000,
+            false,
+        );
+
+        let clock_gated_cluster = [IdlePowerStateConfig {
+            power_model: IdlePowerModel::ClockGated,
+            flags: IdleStateFlags::empty(),
+            min_residency_ns: 100_000,
+            entry_latency_ns: 5_000,
+            exit_latency_ns: 15_000,
+            scope_cpu_mask: both_mask as u64,
+            control_interface: ControlInterface::ArmWfi,
+            control_argument: 0,
+            diagnostic_name: "cluster-clk-gate",
+        }];
+        let big_c3_states = [
+            clock_gated_cluster[0],
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                min_residency_ns: 10_000_000,
+                entry_latency_ns: 200_000,
+                exit_latency_ns: 553_000,
+                scope_cpu_mask: both_mask as u64,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: 2,
+                diagnostic_name: "cluster-c3",
+            },
+        ];
+        let mixed_clk_set = unittest::unwrap_ok!(make_two_domain_idle_set(
+            mid_cpu,
+            &clock_gated_cluster,
+            big_cpu,
+            &big_c3_states,
+        ));
+        // `mid_cpu` in `ClockGated` cluster state does not satisfy `big_cpu`'s `PowerGated` C3,
+        // falling back to `ClockGated` `(15_000, false)`.
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(&mixed_clk_set, big_cpu, both_mask, both_mask, |c| {
+                if c == big_cpu { CpuIdleState::Idle(1) } else { CpuIdleState::Idle(0) }
+            }),
+            15_000,
+            false,
+        );
+        // When `mid_cpu` is awake (`idle_mask = big_mask`), neither multi-CPU state in
+        // `big_c3_states` is satisfied, exhausting the reverse walk to `IdlePlacementInfo::ZERO`.
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(&mixed_clk_set, big_cpu, both_mask, big_mask, |_| {
+                CpuIdleState::Idle(1)
+            }),
+            0,
+            false,
+        );
+
+        // Non-`ClockGated` index-0 guard (for both candidate and peer) and unregistered active
+        // scope peer (`extra_cpu` has no domain in `nw_set`).
+        let no_wfi_cluster = [
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                min_residency_ns: 3_000_000,
+                entry_latency_ns: 100_000,
+                exit_latency_ns: 250_000,
+                scope_cpu_mask: 0,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: 1,
+                diagnostic_name: "c2",
+            },
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                min_residency_ns: 10_000_000,
+                entry_latency_ns: 200_000,
+                exit_latency_ns: 553_000,
+                scope_cpu_mask: (both_mask | extra_mask) as u64,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: 2,
+                diagnostic_name: "pkg-c3",
+            },
+        ];
+        let nw_set = unittest::unwrap_ok!(make_two_domain_idle_set(
+            mid_cpu,
+            &no_wfi_cluster[1..],
+            big_cpu,
+            &no_wfi_cluster,
+        ));
+        // Candidate `Idle(0)` on no-WFI table returns `ZERO`.
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(&nw_set, big_cpu, both_mask, both_mask, |_| {
+                CpuIdleState::Idle(0)
+            }),
+            0,
+            false,
+        );
+        // Peer `mid_cpu` in `Idle(0)` on no-WFI table rejects `pkg-c3` and demotes `big_cpu`
+        // (`Idle(1)`) to `c2` `(250_000, false)`.
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(&nw_set, big_cpu, both_mask, both_mask, |c| {
+                if c == big_cpu { CpuIdleState::Idle(1) } else { CpuIdleState::Idle(0) }
+            }),
+            250_000,
+            false,
+        );
+        // Unregistered active peer `extra_cpu` in `active_mask` also rejects `pkg-c3` `(250_000)`.
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(
+                &nw_set,
+                big_cpu,
+                both_mask | extra_mask,
+                both_mask | extra_mask,
+                |_| CpuIdleState::Idle(1),
+            ),
+            250_000,
+            false,
+        );
+        // Registered peer `mid_cpu` in a non-zero proper-subset `PowerGated` scope (`both_mask`)
+        // does not cover `big_cpu`'s wider `pkg-c3` scope (`both_mask | extra_mask` with
+        // `extra_cpu` offline), failing `(peer_state.scope_cpu_mask() & required_scope) !=
+        // required_scope` and demoting `big_cpu` to per-core `c2` `(250_000, false)`.
+        let mid_wfi_and_subset = [
+            IdlePowerStateConfig::ARM_WFI,
+            IdlePowerStateConfig {
+                scope_cpu_mask: both_mask as u64,
+                diagnostic_name: "cluster-c3-subset",
+                ..no_wfi_cluster[1]
+            },
+        ];
+        let subset_with_wfi_set = unittest::unwrap_ok!(make_two_domain_idle_set(
+            mid_cpu,
+            &mid_wfi_and_subset,
+            big_cpu,
+            &no_wfi_cluster,
+        ));
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(
+                &subset_with_wfi_set,
+                big_cpu,
+                both_mask,
+                both_mask,
+                |_| CpuIdleState::Idle(1),
+            ),
+            250_000,
+            false,
+        );
+        // Conversely, registered peer `big_cpu` in a wider proper-superset `PowerGated` scope
+        // (`pkg-c3`, `both_mask | extra_mask`) covers `mid_cpu`'s narrower `cluster-c3-subset`
+        // (`both_mask`), satisfying `(peer_state.scope_cpu_mask() & required_scope) ==
+        // required_scope`.
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(
+                &subset_with_wfi_set,
+                mid_cpu,
+                both_mask,
+                both_mask,
+                |_| CpuIdleState::Idle(1),
+            ),
+            553_000,
+            true,
+        );
+
+        // Two-level coordinated `PowerGated` hierarchy (inner 2-CPU cluster scope under a 3-CPU
+        // outer package scope): when `extra_cpu` is awake while `mid_cpu` and `big_cpu` are in
+        // their cluster/package states, `big_cpu` demotes to the satisfied inner cluster scope
+        // while keeping `scope_in_deep_idle == true`.
+        let big_two_level_scopes = [
+            IdlePowerStateConfig::ARM_WFI,
+            IdlePowerStateConfig {
+                min_residency_ns: 3_000_000,
+                exit_latency_ns: 250_000,
+                scope_cpu_mask: both_mask as u64,
+                diagnostic_name: "cluster-c3-inner",
+                ..no_wfi_cluster[1]
+            },
+            no_wfi_cluster[1],
+        ];
+        let two_level_set = unittest::unwrap_ok!(make_two_domain_idle_set(
+            mid_cpu,
+            &mid_wfi_and_subset,
+            big_cpu,
+            &big_two_level_scopes,
+        ));
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(
+                &two_level_set,
+                big_cpu,
+                both_mask | extra_mask,
+                both_mask,
+                |c| {
+                    if c == big_cpu {
+                        CpuIdleState::Idle(2)
+                    } else if c == mid_cpu {
+                        CpuIdleState::Idle(1)
+                    } else {
+                        CpuIdleState::Active
+                    }
+                },
+            ),
+            250_000,
+            true,
+        );
+
+        // Registered active scope peer with an empty idle table never satisfies a coordinated
+        // scope (`entered_idle_states` returns `None` at `idle_states.first()?`).
+        let big_with_wfi = [IdlePowerStateConfig::ARM_WFI, no_wfi_cluster[0], no_wfi_cluster[1]];
+        let empty_peer_set =
+            unittest::unwrap_ok!(make_two_domain_idle_set(mid_cpu, &[], big_cpu, &big_with_wfi));
+        expect_idle_info!(
+            lookup_cpu_idle_placement_info(&empty_peer_set, big_cpu, both_mask, both_mask, |c| {
+                if c == big_cpu { CpuIdleState::Idle(2) } else { CpuIdleState::Idle(1) }
+            },),
+            250_000,
+            false,
+        );
+    }
+
+    /// Verifies `CandidatePlacement` accounts for `idle_exit_latency_ns` and `scope_in_deep_idle`.
+    #[test]
+    fn test_candidate_placement_idle_exit_latency_and_deep_idle() {
+        let w = unit_weight();
+        let none = SchedWeight::from_raw(0);
+        let demand = fair_demand(0, true);
+
+        // Intra-cluster comparison: CPU 1 (`last_cpu`, cluster 0) is asleep in C2 (274 us exit
+        // latency), while sibling CPU 0 in cluster 0 is in WFI (0 exit latency). Under all four
+        // policies, CPU 1 does not terminate the search early (`!is_sufficient`) and the WFI
+        // sibling beats it.
+        let mut home_c2 = candidate(&demand, 1, 0, true, ONE, 0, 0, none);
+        home_c2.idle_exit_latency_ns = sched_us(274);
+        let home_wfi = candidate(&demand, 0, 0, true, ONE, 0, 0, none);
+        for policy in [Cluster, Idle, Headroom, QueueTime] {
+            unittest::expect_false!(home_c2.is_sufficient_with_policy(&demand, policy));
+            unittest::expect_true!(home_wfi.is_sufficient_with_policy(&demand, policy));
+            unittest::expect_true!(home_wfi.is_better_than_with_policy(&home_c2, &demand, policy));
+            unittest::expect_false!(home_c2.is_better_than_with_policy(&home_wfi, &demand, policy));
+        }
+
+        // Under `Idle`/`Cluster`/`Headroom`, `idle_exit_latency_ns` precedes `fair_headroom`: a
+        // lower-capacity WFI candidate (0.8) beats a higher-capacity C2 candidate (1.0) at equal
+        // zero deficit and equal power.
+        let home_wfi_smaller = candidate(&demand, 0, 0, true, ONE * 8 / 10, 0, 0, none);
+        for policy in [Cluster, Idle, Headroom] {
+            unittest::expect_true!(
+                home_wfi_smaller.is_better_than_with_policy(&home_c2, &demand, policy)
+            );
+            unittest::expect_false!(home_c2.is_better_than_with_policy(
+                &home_wfi_smaller,
+                &demand,
+                policy
+            ));
+        }
+
+        // Exact `SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD` (under `Cluster`/`Idle`/`Headroom`) and
+        // `INTRA_CLUSTER_THRESHOLD` (under `QueueTime`) boundaries (both currently 25 us), plus
+        // unmasking `has_warm_cluster_affinity()` when `is_shallow_idle()` is true (10 us) on a
+        // cold domain.
+        let mut home_at_shallow = home_wfi;
+        home_at_shallow.idle_exit_latency_ns = SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD;
+        let mut home_over_shallow = home_wfi;
+        home_over_shallow.idle_exit_latency_ns = SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD + sched_ns(1);
+        for policy in [Cluster, Idle, Headroom] {
+            unittest::expect_true!(home_at_shallow.is_sufficient_with_policy(&demand, policy));
+            unittest::expect_false!(home_over_shallow.is_sufficient_with_policy(&demand, policy));
+        }
+        let mut home_at_queue_intra = home_wfi;
+        home_at_queue_intra.idle_exit_latency_ns = INTRA_CLUSTER_THRESHOLD;
+        let mut home_over_queue_intra = home_wfi;
+        home_over_queue_intra.idle_exit_latency_ns = INTRA_CLUSTER_THRESHOLD + sched_ns(1);
+        unittest::expect_true!(home_at_queue_intra.is_sufficient_with_policy(&demand, QueueTime));
+        unittest::expect_false!(
+            home_over_queue_intra.is_sufficient_with_policy(&demand, QueueTime)
+        );
+        let mut home_shallow_cold = home_wfi;
+        home_shallow_cold.idle_exit_latency_ns = sched_us(10);
+        home_shallow_cold.scope_in_deep_idle = true;
+        for policy in [Cluster, Idle, Headroom] {
+            unittest::expect_false!(home_shallow_cold.is_sufficient_with_policy(&demand, policy));
+        }
+        // `QueueTime` stops on any unloaded CPU regardless of cluster warmth.
+        unittest::expect_true!(home_shallow_cold.is_sufficient_with_policy(&demand, QueueTime));
+
+        // Under `QueueTime`, a busy sibling in the same cluster with 100 us queued (0 exit
+        // latency) beats `home_c2` (0 queued, 274 us exit latency), whereas under `Cluster`,
+        // `Idle`, and `Headroom` any idle sibling (`home_c2`) still ranks ahead of a busy sibling.
+        // Idle candidates always keep `queue_time_ns == 0` even when `fair_utilization` holds
+        // blocked threads' deferred `variable_reservation_cache` reservations (whether
+        // `fair_weight_total` is zero or non-zero).
+        let home_busy_100 = candidate(&demand, 0, 0, false, ONE, 0, ONE / 100, w);
+        unittest::expect_true!(near(
+            home_busy_100.queue_time_ns.raw_value(),
+            sched_us(100).raw_value()
+        ));
+        unittest::expect_true!(
+            home_busy_100.is_better_than_with_policy(&home_c2, &demand, QueueTime)
+        );
+        unittest::expect_false!(home_c2.is_better_than_with_policy(
+            &home_busy_100,
+            &demand,
+            QueueTime
+        ));
+        for policy in [Cluster, Idle, Headroom] {
+            unittest::expect_true!(home_c2.is_better_than_with_policy(
+                &home_busy_100,
+                &demand,
+                policy
+            ));
+            unittest::expect_false!(
+                home_busy_100.is_better_than_with_policy(&home_c2, &demand, policy)
+            );
+        }
+        let home_idle_reserved_only = candidate(&demand, 0, 0, true, ONE, 0, ONE / 100, none);
+        unittest::expect_eq!(home_idle_reserved_only.queue_time_ns.raw_value(), 0);
+        let mut home_idle_with_weight = candidate(&demand, 0, 0, true, ONE, 0, ONE / 100, w);
+        home_idle_with_weight.idle_exit_latency_ns = sched_us(180);
+        unittest::expect_eq!(home_idle_with_weight.queue_time_ns.raw_value(), 0);
+        unittest::expect_eq!(
+            home_idle_with_weight.effective_queue_time_ns().raw_value(),
+            sched_us(180).raw_value()
+        );
+        let foreign_wfi = candidate(&demand, 2, 1, true, ONE, 0, 0, none);
+        let home_busy_280 = candidate(&demand, 0, 0, false, ONE, 0, ONE * 28 / 1_000, w);
+        unittest::expect_true!(foreign_wfi.is_better_than_with_policy(
+            &home_busy_280,
+            &demand,
+            QueueTime,
+        ));
+
+        // Exact `INTER_CLUSTER_THRESHOLD` boundary (250 us keeps warm home cluster under
+        // `QueueTime`; 250 us + 1 ns leaves for `foreign_wfi`).
+        let mut home_at_inter = candidate(&demand, 1, 0, true, ONE, 0, 0, none);
+        home_at_inter.idle_exit_latency_ns = INTER_CLUSTER_THRESHOLD;
+        let mut home_over_inter = home_at_inter;
+        home_over_inter.idle_exit_latency_ns = INTER_CLUSTER_THRESHOLD + sched_ns(1);
+        unittest::expect_true!(home_at_inter.is_better_than_with_policy(
+            &foreign_wfi,
+            &demand,
+            QueueTime,
+        ));
+        unittest::expect_true!(foreign_wfi.is_better_than_with_policy(
+            &home_over_inter,
+            &demand,
+            QueueTime,
+        ));
+
+        // Control case isolating `scope_in_deep_idle` at identical 180 us exit latency (below
+        // `INTER_CLUSTER_THRESHOLD` = 250 us): when `scope_in_deep_idle` is false (warm cluster
+        // cache), the home cluster retains affinity against a foreign WFI CPU; flipping only
+        // `scope_in_deep_idle` to true waives cold cluster affinity so the foreign WFI CPU wins.
+        let mut home_warm_180 = candidate(&demand, 1, 0, true, ONE, 0, 0, none);
+        home_warm_180.idle_exit_latency_ns = sched_us(180);
+        home_warm_180.scope_in_deep_idle = false;
+        let mut home_cold_180 = home_warm_180;
+        home_cold_180.scope_in_deep_idle = true;
+
+        for policy in [Cluster, Idle, Headroom, QueueTime] {
+            unittest::expect_false!(foreign_wfi.is_better_than_with_policy(
+                &home_warm_180,
+                &demand,
+                policy,
+            ));
+            unittest::expect_true!(home_warm_180.is_better_than_with_policy(
+                &foreign_wfi,
+                &demand,
+                policy,
+            ));
+            unittest::expect_true!(foreign_wfi.is_better_than_with_policy(
+                &home_cold_180,
+                &demand,
+                policy,
+            ));
+            unittest::expect_false!(home_cold_180.is_better_than_with_policy(
+                &foreign_wfi,
+                &demand,
+                policy,
+            ));
+        }
+
+        // Equal effective queue time above `INTER_CLUSTER_THRESHOLD` (300 us) under `QueueTime`:
+        // warm home cluster still breaks the tie over a foreign cluster, whereas cold deep-idle
+        // home cluster waives the tie-breaker.
+        let mut home_warm_300 = candidate(&demand, 1, 0, true, ONE, 0, 0, none);
+        home_warm_300.idle_exit_latency_ns = sched_us(300);
+        let mut home_cold_300 = home_warm_300;
+        home_cold_300.scope_in_deep_idle = true;
+        let mut foreign_300 = candidate(&demand, 2, 1, true, ONE, 0, 0, none);
+        foreign_300.idle_exit_latency_ns = sched_us(300);
+        unittest::expect_true!(home_warm_300.is_better_than_with_policy(
+            &foreign_300,
+            &demand,
+            QueueTime,
+        ));
+        unittest::expect_false!(home_cold_300.is_better_than_with_policy(
+            &foreign_300,
+            &demand,
+            QueueTime,
+        ));
+        unittest::expect_false!(foreign_300.is_better_than_with_policy(
+            &home_cold_300,
+            &demand,
+            QueueTime,
+        ));
+
+        // Capacity and power cost still govern cross-cluster placement when the home cluster is
+        // in coordinated deep idle (`scope_in_deep_idle = true`): a light thread (0.1) on a cold
+        // low-power home cluster (100 nW) is not migrated onto a higher-power awake big core
+        // (800 nW) under `Idle`/`Cluster`/`Headroom` (while latency-first `QueueTime` prefers the
+        // 0-delay awake core), whereas a heavy thread (0.5 > 0.4 little capacity) still migrates
+        // on `deficit` under every policy.
+        let light = fair_demand(ONE / 10, true);
+        let mut cold_little = candidate(&light, 1, 0, true, ONE * 4 / 10, 0, 0, none);
+        cold_little.idle_exit_latency_ns = sched_us(500);
+        cold_little.scope_in_deep_idle = true;
+        cold_little.estimated_power_delta_nw = 100;
+        let mut awake_big = candidate(&light, 7, 2, true, ONE, 0, 0, none);
+        awake_big.estimated_power_delta_nw = 800;
+        for policy in [Cluster, Idle, Headroom] {
+            unittest::expect_true!(
+                cold_little.is_better_than_with_policy(&awake_big, &light, policy)
+            );
+            unittest::expect_false!(awake_big.is_better_than_with_policy(
+                &cold_little,
+                &light,
+                policy,
+            ));
+        }
+        unittest::expect_true!(awake_big.is_better_than_with_policy(
+            &cold_little,
+            &light,
+            QueueTime
+        ));
+        unittest::expect_false!(
+            cold_little.is_better_than_with_policy(&awake_big, &light, QueueTime)
+        );
+        // Conversely, a warm higher-power home cluster beats a lower-power foreign cluster,
+        // whereas waiving cold cluster affinity (`scope_in_deep_idle = true`) lets the
+        // lower-power foreign cluster win even with higher exit latency.
+        let mut warm_big_home = candidate(&light, 1, 0, true, ONE, 0, 0, none);
+        warm_big_home.estimated_power_delta_nw = 800;
+        let mut cold_big_home = warm_big_home;
+        cold_big_home.scope_in_deep_idle = true;
+        let mut foreign_little_c3 = candidate(&light, 7, 2, true, ONE * 4 / 10, 0, 0, none);
+        foreign_little_c3.idle_exit_latency_ns = sched_us(500);
+        foreign_little_c3.estimated_power_delta_nw = 100;
+        for policy in [Cluster, Idle, Headroom] {
+            unittest::expect_true!(warm_big_home.is_better_than_with_policy(
+                &foreign_little_c3,
+                &light,
+                policy
+            ));
+            unittest::expect_false!(foreign_little_c3.is_better_than_with_policy(
+                &warm_big_home,
+                &light,
+                policy
+            ));
+            unittest::expect_true!(foreign_little_c3.is_better_than_with_policy(
+                &cold_big_home,
+                &light,
+                policy
+            ));
+            unittest::expect_false!(cold_big_home.is_better_than_with_policy(
+                &foreign_little_c3,
+                &light,
+                policy
+            ));
+        }
+
+        let heavy = fair_demand(ONE / 2, true);
+        let mut cold_little_heavy = candidate(&heavy, 1, 0, true, ONE * 4 / 10, 0, 0, none);
+        cold_little_heavy.idle_exit_latency_ns = sched_us(500);
+        cold_little_heavy.scope_in_deep_idle = true;
+        cold_little_heavy.estimated_power_delta_nw = 100;
+        let mut awake_big_heavy = candidate(&heavy, 7, 2, true, ONE, 0, 0, none);
+        awake_big_heavy.estimated_power_delta_nw = 800;
+        for policy in [Cluster, Idle, Headroom, QueueTime] {
+            unittest::expect_true!(awake_big_heavy.is_better_than_with_policy(
+                &cold_little_heavy,
+                &heavy,
+                policy,
+            ));
+        }
+    }
+
+    /// Verifies deadline placement accounts for `idle_exit_latency_ns` and wake affinity.
+    #[test]
+    fn test_deadline_placement_idle_exit_latency() {
+        let w = unit_weight();
+        let none = SchedWeight::from_raw(0);
+        // Exact `SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD` boundary on `runs_at_once` and
+        // `is_sufficient`; shallow-idle (10 us) `last_cpu` stays sticky against a foreign 0 ns WFI
+        // CPU and reclaims `last_cpu` over a 5 us foreign shallow-idle CPU at equal non-zero power
+        // when `deadline_wake_affinity` is enabled; wake-affine fair-busy `last_cpu` and WFI beat
+        // C2/C3; C2 beats C3; and C3 still beats preempting a non-affine fair-busy CPU.
+        let dl = ThreadDemand {
+            is_fair: false,
+            deadline_wake_affinity: true,
+            woken_thread_utilization: SchedUtilization::from_raw(ONE / 10),
+            ..fair_demand(0, true)
+        };
+        let dl_no_affinity = ThreadDemand { deadline_wake_affinity: false, ..dl };
+        let mut dl_at_shallow = candidate(&dl, 1, 0, true, ONE, 0, 0, none);
+        dl_at_shallow.idle_exit_latency_ns = SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD;
+        let mut dl_over_shallow = dl_at_shallow;
+        dl_over_shallow.idle_exit_latency_ns = SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD + sched_ns(1);
+        unittest::expect_true!(dl_at_shallow.runs_at_once(&dl));
+        unittest::expect_true!(dl_at_shallow.is_sufficient(&dl));
+        unittest::expect_false!(dl_over_shallow.runs_at_once(&dl));
+        unittest::expect_false!(dl_over_shallow.is_sufficient(&dl));
+
+        let mut dl_last_shallow_10 = candidate(&dl, 1, 0, true, ONE, 0, 0, none);
+        dl_last_shallow_10.idle_exit_latency_ns = sched_us(10);
+        dl_last_shallow_10.estimated_power_delta_nw = 200;
+        let mut dl_foreign_shallow_5 = candidate(&dl, 2, 1, true, ONE, 0, 0, none);
+        dl_foreign_shallow_5.idle_exit_latency_ns = sched_us(5);
+        dl_foreign_shallow_5.estimated_power_delta_nw = 200;
+        let mut dl_foreign_wfi_200 = candidate(&dl, 3, 1, true, ONE, 0, 0, none);
+        dl_foreign_wfi_200.estimated_power_delta_nw = 200;
+        unittest::expect_false!(dl_foreign_wfi_200.is_better_than(&dl_last_shallow_10, &dl));
+        unittest::expect_true!(dl_last_shallow_10.is_better_than(&dl_foreign_shallow_5, &dl));
+        unittest::expect_true!(dl_foreign_wfi_200.is_better_than(&dl_foreign_shallow_5, &dl));
+        unittest::expect_true!(
+            dl_foreign_wfi_200.is_better_than(&dl_last_shallow_10, &dl_no_affinity)
+        );
+
+        unittest::expect_false!(dl_foreign_wfi_200.is_sufficient(&dl));
+        let mut dl_low_power_c3 = candidate(&dl, 2, 1, true, ONE, 0, 0, none);
+        dl_low_power_c3.idle_exit_latency_ns = sched_us(553);
+        dl_low_power_c3.estimated_power_delta_nw = 100;
+        unittest::expect_true!(dl_low_power_c3.is_better_than(&dl_foreign_wfi_200, &dl));
+        unittest::expect_false!(dl_foreign_wfi_200.is_better_than(&dl_low_power_c3, &dl));
+
+        let dl_last_fair_busy = candidate(&dl, 1, 0, false, ONE, 0, ONE / 4, w);
+        let mut dl_last_c2 = candidate(&dl, 1, 0, true, ONE, 0, 0, none);
+        dl_last_c2.idle_exit_latency_ns = sched_us(274);
+        let mut dl_other_c3 = candidate(&dl, 2, 1, true, ONE, 0, 0, none);
+        dl_other_c3.idle_exit_latency_ns = sched_us(553);
+        let mut dl_other_c3_reserved = candidate(&dl, 5, 1, true, ONE, 0, ONE / 4, none);
+        dl_other_c3_reserved.idle_exit_latency_ns = sched_us(553);
+        let dl_other_wfi = candidate(&dl, 3, 1, true, ONE, 0, 0, none);
+        let dl_other_fair_busy = candidate(&dl, 4, 1, false, ONE, 0, ONE / 4, w);
+        unittest::expect_false!(dl_last_c2.runs_at_once(&dl));
+        unittest::expect_true!(dl_last_fair_busy.runs_at_once(&dl));
+        unittest::expect_true!(dl_other_wfi.runs_at_once(&dl));
+        unittest::expect_false!(dl_other_fair_busy.runs_at_once(&dl));
+        unittest::expect_false!(dl_last_c2.is_sufficient(&dl));
+        unittest::expect_true!(dl_other_wfi.is_sufficient(&dl));
+        unittest::expect_false!(dl_other_wfi.is_better_than(&dl_last_fair_busy, &dl));
+        unittest::expect_true!(dl_other_wfi.is_better_than(&dl_last_fair_busy, &dl_no_affinity));
+        unittest::expect_true!(dl_other_wfi.is_better_than(&dl_last_c2, &dl));
+        unittest::expect_true!(dl_last_fair_busy.is_better_than(&dl_other_c3, &dl));
+        unittest::expect_true!(dl_last_c2.is_better_than(&dl_other_c3, &dl));
+        // `deadline_wake_affinity` does not zero `exit_tiebreak` once `last_cpu` is deep-idle
+        // (`!runs_at_once`): a shallower deep-idle foreign CPU (C2) beats a deeper `last_cpu` (C3).
+        let mut dl_last_c3 = candidate(&dl, 1, 0, true, ONE, 0, 0, none);
+        dl_last_c3.idle_exit_latency_ns = sched_us(553);
+        let mut dl_other_c2 = candidate(&dl, 2, 1, true, ONE, 0, 0, none);
+        dl_other_c2.idle_exit_latency_ns = sched_us(274);
+        unittest::expect_true!(dl_other_c2.is_better_than(&dl_last_c3, &dl));
+        unittest::expect_false!(dl_last_c3.is_better_than(&dl_other_c2, &dl));
+        unittest::expect_true!(dl_other_c3.is_better_than(&dl_other_c3_reserved, &dl));
+        unittest::expect_false!(dl_other_c3_reserved.is_better_than(&dl_other_c3, &dl));
+        unittest::expect_true!(dl_other_c3.is_better_than(&dl_other_fair_busy, &dl));
+        unittest::expect_false!(dl_other_fair_busy.is_better_than(&dl_other_c3, &dl));
+
+        // Among admissible equal-power candidates, `!runs_at_once` precedes `deadline_utilization`:
+        // a shallow-idle WFI CPU with nonzero `deadline_utilization` (cached demand under power
+        // level control, or throttled / newly enqueued deadline work while still in
+        // `IDLE_SCHEDULERS` even without an energy model) beats both an unloaded C2/C3 CPU and an
+        // unloaded non-affine fair-busy CPU, while `deadline_utilization` still prefers an unloaded
+        // WFI CPU over a loaded WFI CPU (and an unloaded C3 CPU over a deadline-busy CPU), and
+        // `deficit` still rejects an overfull WFI CPU.
+        let dl_wfi_with_dl_load = candidate(&dl, 6, 1, true, ONE, ONE / 5, 0, none);
+        let dl_busy_with_dl_load = candidate(&dl, 7, 1, false, ONE, ONE / 5, 0, none);
+        let dl_wfi_overfull = candidate(&dl, 6, 1, true, ONE / 4, ONE / 5, 0, none);
+        unittest::expect_true!(dl_wfi_with_dl_load.runs_at_once(&dl));
+        unittest::expect_true!(dl_wfi_with_dl_load.is_better_than(&dl_last_c2, &dl));
+        unittest::expect_false!(dl_last_c2.is_better_than(&dl_wfi_with_dl_load, &dl));
+        unittest::expect_true!(dl_wfi_with_dl_load.is_better_than(&dl_other_c3, &dl));
+        unittest::expect_false!(dl_other_c3.is_better_than(&dl_wfi_with_dl_load, &dl));
+        unittest::expect_true!(dl_wfi_with_dl_load.is_better_than(&dl_other_fair_busy, &dl));
+        unittest::expect_false!(dl_other_fair_busy.is_better_than(&dl_wfi_with_dl_load, &dl));
+        unittest::expect_true!(dl_other_wfi.is_better_than(&dl_wfi_with_dl_load, &dl));
+        unittest::expect_false!(dl_wfi_with_dl_load.is_better_than(&dl_other_wfi, &dl));
+        unittest::expect_true!(dl_other_c3.is_better_than(&dl_busy_with_dl_load, &dl));
+        unittest::expect_false!(dl_busy_with_dl_load.is_better_than(&dl_other_c3, &dl));
+        unittest::expect_true!(dl_other_c3.is_better_than(&dl_wfi_overfull, &dl));
+        unittest::expect_false!(dl_wfi_overfull.is_better_than(&dl_other_c3, &dl));
+
+        // Opposing adjacent-tuple checks: `deadline_utilization` precedes `!(runs_at_once ||
+        // is_idle)` (unloaded non-affine fair-busy beats a deep-idle C3 CPU with cached deadline
+        // utilization), and `exit_tiebreak` precedes `fair_tiebreak` (C2 with deferred fair
+        // utilization beats unloaded C3).
+        let mut dl_c3_with_dl_load = candidate(&dl, 5, 1, true, ONE, ONE / 5, 0, none);
+        dl_c3_with_dl_load.idle_exit_latency_ns = sched_us(553);
+        let mut dl_c2_reserved = candidate(&dl, 5, 1, true, ONE, 0, ONE / 4, none);
+        dl_c2_reserved.idle_exit_latency_ns = sched_us(274);
+        unittest::expect_true!(dl_other_fair_busy.is_better_than(&dl_c3_with_dl_load, &dl));
+        unittest::expect_false!(dl_c3_with_dl_load.is_better_than(&dl_other_fair_busy, &dl));
+        unittest::expect_true!(dl_c2_reserved.is_better_than(&dl_other_c3, &dl));
+        unittest::expect_false!(dl_other_c3.is_better_than(&dl_c2_reserved, &dl));
+    }
+
+    /// Verifies `apply_idle_and_power` across single-domain and multi-OPP paths.
+    #[test]
+    fn test_candidate_placement_apply_idle_and_power() {
+        let mid_cpu: CpuNum = 0;
+        let big_cpu: CpuNum = 1;
+        let mid_mask = cpu_num_to_mask(mid_cpu);
+        let big_mask = cpu_num_to_mask(big_cpu);
+        let both_mask = mid_mask | big_mask;
+
+        // Two active power levels on `big_cpu`:
+        // - `opp0`: rate 0.5 (500 / 1000), active 250_000 nW -> cost = 500_000 nW/rate
+        // - `opp1`: rate 1.0 (1000 / 1000), active 1_000_000 nW -> cost = 1_000_000 nW/rate
+        let two_levels = [
+            ActivePowerLevelConfig {
+                options: 0,
+                processing_rate: 500,
+                active_power_nw: 250_000,
+                static_power_nw: 50_000,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 0,
+                diagnostic_name: "opp0",
+            },
+            ActivePowerLevelConfig {
+                options: 0,
+                processing_rate: 1_000,
+                active_power_nw: 1_000_000,
+                static_power_nw: 100_000,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 1,
+                diagnostic_name: "opp1",
+            },
+        ];
+        let idle_states = [
+            IdlePowerStateConfig::ARM_WFI,
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                min_residency_ns: 10_000_000,
+                entry_latency_ns: 200_000,
+                exit_latency_ns: 553_000,
+                scope_cpu_mask: both_mask as u64,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: 2,
+                diagnostic_name: "cluster-c3",
+            },
+        ];
+        let mid_cfg = PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask: mid_mask as u64,
+            active_levels: &two_levels,
+            idle_states: &idle_states,
+            active_transitions: &[],
+        };
+        let big_cfg = PowerDomainConfig {
+            domain_id: 1,
+            cpu_mask: big_mask as u64,
+            active_levels: &two_levels,
+            idle_states: &idle_states,
+            active_transitions: &[],
+        };
+        let smp_cfg = PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask: both_mask as u64,
+            active_levels: &two_levels,
+            idle_states: &idle_states,
+            active_transitions: &[],
+        };
+        let smp_model = unittest::unwrap_ok!(EnergyModel::create_from_config(&smp_cfg, 1_000));
+        let mid_model = unittest::unwrap_ok!(EnergyModel::create_from_config(&mid_cfg, 1_000));
+        let big_model = unittest::unwrap_ok!(EnergyModel::create_from_config(&big_cfg, 1_000));
+        let smp_dom =
+            unittest::unwrap_ok!(PowerDomain::create_for_test(0, both_mask as u64, smp_model));
+        let mid_dom =
+            unittest::unwrap_ok!(PowerDomain::create_for_test(0, mid_mask as u64, mid_model));
+        let big_dom =
+            unittest::unwrap_ok!(PowerDomain::create_for_test(1, big_mask as u64, big_model));
+        let single_set = PowerDomainSet::create_for_test(Some(&smp_dom));
+        let multi_set =
+            unittest::unwrap_ok!(PowerDomainSet::create(&[Some(mid_dom), Some(big_dom)]));
+
+        let demand = fair_demand(ONE / 4, true);
+        let load_half_rate = CandidateLoad {
+            processing_rate: SchedProcessingRate::from_raw(ONE / 2),
+            max_processing_rate: SchedProcessingRate::from_raw(ONE),
+            deadline_utilization: SchedUtilization::from_raw(0),
+            fair_utilization: SchedUtilization::from_raw(0),
+            fair_weight_total: SchedWeight::from_raw(0),
+            woken_reservation_present: false,
+        };
+
+        // 1. Single-domain (`count() == 1`): skips energy delta (`0`), still populates C3 latency.
+        let (mut cand_single, cur_single) =
+            CandidatePlacement::project(big_cpu, 1, true, load_half_rate, &demand, false, TEST_NOW);
+        cand_single.apply_idle_and_power(cur_single, &single_set, both_mask, both_mask, |_| {
+            CpuIdleState::Idle(1)
+        });
+        unittest::expect_eq!(cand_single.estimated_power_delta_nw, 0);
+        unittest::expect_eq!(cand_single.idle_exit_latency_ns.raw_value(), 553_000);
+        unittest::expect_true!(cand_single.scope_in_deep_idle);
+
+        // 2. Multi-domain non-oversubscribed (`new_required = 0.25 <= cpu_processing_rate = 0.5`):
+        // `delta (0.25) * opp0_cost (500_000) == 125_000 nW`.
+        let (mut cand_fit, cur_fit) =
+            CandidatePlacement::project(big_cpu, 1, true, load_half_rate, &demand, false, TEST_NOW);
+        cand_fit.apply_idle_and_power(cur_fit, &multi_set, both_mask, both_mask, |_| {
+            CpuIdleState::Idle(1)
+        });
+        unittest::expect_eq!(cand_fit.estimated_power_delta_nw, 125_000);
+        unittest::expect_eq!(cand_fit.idle_exit_latency_ns.raw_value(), 553_000);
+        unittest::expect_true!(cand_fit.scope_in_deep_idle);
+
+        // 3. Multi-domain oversubscribed OPP step-up (`cpu_processing_rate = 0.5`, existing fair
+        // load `0.5` + `demand = 0.25` -> `new_required = 0.75 > 0.5` selects `opp1` at cost
+        // `1_000_000`, with `domain_utilization = 0.5` registered via `PowerState`):
+        // `(0.5 + 0.25) * 1_000_000 - 0.5 * 500_000 == 750_000 - 250_000 == 500_000 nW`.
+        let mut ps = PowerState::new();
+        let mut set_for_ps = multi_set.clone();
+        ps.update_power_domain_set(&mut set_for_ps, big_cpu);
+        ps.update_utilization(SchedUtilization::from_raw(ONE / 2));
+        // `ps` shares `big_dom` with `multi_set`; this is the `domain_utilization` used below.
+        unittest::expect_eq!(
+            multi_set.lookup_total_normalized_utilization(big_cpu).raw_value(),
+            ONE / 2
+        );
+        let load_oversub = CandidateLoad {
+            fair_utilization: SchedUtilization::from_raw(ONE / 2),
+            fair_weight_total: unit_weight(),
+            ..load_half_rate
+        };
+        let (mut cand_step, cur_step) =
+            CandidatePlacement::project(big_cpu, 1, false, load_oversub, &demand, false, TEST_NOW);
+        cand_step
+            .apply_idle_and_power(cur_step, &multi_set, both_mask, 0, |_| CpuIdleState::Active);
+        unittest::expect_eq!(cand_step.estimated_power_delta_nw, 500_000);
+        unittest::expect_eq!(cand_step.idle_exit_latency_ns.raw_value(), 0);
+        unittest::expect_false!(cand_step.scope_in_deep_idle);
+
+        // Zero required-rate delta on an already-oversubscribed domain (`0.75 > 0.5`) does not
+        // charge the pending domain OPP step-up to a zero-demand wakeup.
+        let zero_delta_demand = fair_demand(0, true);
+        let load_already_oversub = CandidateLoad {
+            fair_utilization: SchedUtilization::from_raw(ONE * 3 / 4),
+            fair_weight_total: unit_weight(),
+            ..load_half_rate
+        };
+        let (mut cand_zero_delta, cur_zero_delta) = CandidatePlacement::project(
+            big_cpu,
+            1,
+            false,
+            load_already_oversub,
+            &zero_delta_demand,
+            false,
+            TEST_NOW,
+        );
+        cand_zero_delta.apply_idle_and_power(cur_zero_delta, &multi_set, both_mask, 0, |_| {
+            CpuIdleState::Active
+        });
+        unittest::expect_eq!(cand_zero_delta.estimated_power_delta_nw, 0);
+    }
+
+    /// Verifies `ScopedCpuIdleState`, `snapshot_cpu_idle_states`, and `evaluate` on `curr_cpu_num()`.
+    #[test]
+    fn test_candidate_placement_evaluate_and_snapshot_cpu_idle_states() {
+        let demand = fair_demand(ONE / 4, true);
+        let (local_cpu, local_mask, eval_set, _irqd) = loop {
+            let candidate_cpu = curr_cpu_num();
+            let peer_cpu = if candidate_cpu == 0 { 1 } else { 0 };
+            let set = unittest::unwrap_ok!(make_cross_domain_cluster_set(peer_cpu, candidate_cpu));
+            let irqd = InterruptDisableGuard::new();
+            if curr_cpu_num() == candidate_cpu {
+                break (candidate_cpu, cpu_num_to_mask(candidate_cpu), set, irqd);
+            }
+            drop(irqd);
+        };
+        unittest::expect_true!(peek_cpu_idle_state(local_cpu) == CpuIdleState::Active);
+        let active_snapshot = snapshot_cpu_idle_states(0, local_cpu);
+        // SAFETY: `local_cpu` is `curr_cpu_num()` (`< PerCpu::processor_count()`).
+        let eval = unsafe {
+            CandidatePlacement::evaluate(
+                local_cpu,
+                &demand,
+                &eval_set,
+                false,
+                local_mask,
+                0,
+                &active_snapshot,
+            )
+        };
+        unittest::expect_eq!(eval.cpu, local_cpu);
+        unittest::expect_eq!(eval.idle_exit_latency_ns.raw_value(), 0);
+        unittest::expect_false!(eval.scope_in_deep_idle);
+        // `evaluate` reads `local_cpu`'s live exported load, so `new_required` can take either
+        // the fit or oversubscribed branch; both yield `0.25 * 1_000_000` because
+        // `TEST_ACTIVE_LEVELS` has a single OPP (cost clamps to 1_000_000 nW/rate at any rate)
+        // and `eval_set`'s fresh domain has zero `total_normalized_utilization`.
+        unittest::expect_eq!(eval.estimated_power_delta_nw, 250_000);
+
+        {
+            let _scoped = ScopedCpuIdleState::enter(local_cpu, 2);
+            let peer_cpu = if local_cpu == 0 { 1 } else { 0 };
+            let peer_mask = cpu_num_to_mask(peer_cpu);
+            unittest::expect_true!(peek_cpu_idle_state(local_cpu) == CpuIdleState::Idle(2));
+            // A CPU absent from `idle_mask` (woken, slot not yet cleared) snapshots as `Active`
+            // when read from a remote calling CPU.
+            let unmasked_snapshot = snapshot_cpu_idle_states(0, peer_cpu);
+            unittest::expect_true!(unmasked_snapshot[local_cpu as usize] == CpuIdleState::Active);
+            // When `calling_cpu == local_cpu` (waking ISR inside `enter_idle_state()`),
+            // `snapshot_cpu_idle_states` treats `calling_cpu` as `Active` rather than charging
+            // stale sleep exit latency.
+            let self_snapshot = snapshot_cpu_idle_states(local_mask, local_cpu);
+            unittest::expect_true!(self_snapshot[local_cpu as usize] == CpuIdleState::Active);
+            // SAFETY: `local_cpu` is `curr_cpu_num()` (`< PerCpu::processor_count()`).
+            let eval_self = unsafe {
+                CandidatePlacement::evaluate(
+                    local_cpu,
+                    &demand,
+                    &eval_set,
+                    false,
+                    local_mask,
+                    local_mask,
+                    &self_snapshot,
+                )
+            };
+            unittest::expect_true!(eval_self.is_idle);
+            unittest::expect_eq!(eval_self.idle_exit_latency_ns.raw_value(), 0);
+            unittest::expect_false!(eval_self.scope_in_deep_idle);
+
+            // When snapshotted from another valid calling CPU (`peer_cpu < SMP_MAX_CPUS`,
+            // matching `Scheduler::find_target_cpu`), `snapshot_cpu_idle_states` masks out
+            // `peer_cpu`, reads `peek_cpu_idle_state(local_cpu)` (`Idle(2)`) once, and
+            // `evaluate` resolves cluster C3.
+            let remote_snapshot = snapshot_cpu_idle_states(local_mask | peer_mask, peer_cpu);
+            unittest::expect_true!(remote_snapshot[local_cpu as usize] == CpuIdleState::Idle(2));
+            let invalid_cpu_snapshot = snapshot_cpu_idle_states(local_mask, INVALID_CPU);
+            unittest::expect_true!(
+                invalid_cpu_snapshot[local_cpu as usize] == CpuIdleState::Idle(2)
+            );
+            // SAFETY: `local_cpu` is `curr_cpu_num()` (`< PerCpu::processor_count()`).
+            let eval_remote = unsafe {
+                CandidatePlacement::evaluate(
+                    local_cpu,
+                    &demand,
+                    &eval_set,
+                    false,
+                    local_mask,
+                    local_mask,
+                    &remote_snapshot,
+                )
+            };
+            unittest::expect_true!(eval_remote.is_idle);
+            unittest::expect_eq!(eval_remote.idle_exit_latency_ns.raw_value(), 553_000);
+            unittest::expect_true!(eval_remote.scope_in_deep_idle);
+        }
+        unittest::expect_true!(peek_cpu_idle_state(local_cpu) == CpuIdleState::Active);
     }
 }

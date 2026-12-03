@@ -53,7 +53,7 @@ pub(super) struct FakePowerLevelController {
 
 impl FakePowerLevelController {
     /// Allocates and initializes a new [`FakePowerLevelController`].
-    fn create() -> Result<RefPtr<Self>, Status> {
+    pub(super) fn create() -> Result<RefPtr<Self>, Status> {
         pin_make_ref_counted!(Self {
             base: PowerLevelControllerBase::new(ControlInterface::CpuDriver),
             lock <- KMutex::init(),
