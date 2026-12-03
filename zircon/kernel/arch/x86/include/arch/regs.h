@@ -23,7 +23,6 @@
 #define X86_IFRAME_OFFSET_R15 (14 * 8)
 
 #define X86_IFRAME_OFFSET_VECTOR (15 * 8)
-#define X86_IFRAME_OFFSET_ERR_CODE (16 * 8)
 
 #define X86_IFRAME_OFFSET_IP (17 * 8)
 #define X86_IFRAME_OFFSET_CS (18 * 8)
@@ -66,7 +65,6 @@ static_assert(offsetof(iframe_t, r14) == X86_IFRAME_OFFSET_R14);
 static_assert(offsetof(iframe_t, r15) == X86_IFRAME_OFFSET_R15);
 
 static_assert(offsetof(iframe_t, vector) == X86_IFRAME_OFFSET_VECTOR);
-static_assert(offsetof(iframe_t, err_code) == X86_IFRAME_OFFSET_ERR_CODE);
 
 static_assert(offsetof(iframe_t, ip) == X86_IFRAME_OFFSET_IP);
 static_assert(offsetof(iframe_t, cs) == X86_IFRAME_OFFSET_CS);

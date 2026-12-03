@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 use super::{KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE};
-use arch_x86_vm_bindings as vm_bindings;
 
 /// The definition of an x86/64 "canonical" address depends on the number of
 /// total meaningful virtual address bits. The canonical address range is
@@ -19,7 +18,6 @@ use arch_x86_vm_bindings as vm_bindings;
 /// (`(addr & X86_CANONICAL_ADDRESS_MASK) == 0`), or might be a kernel address
 /// (`(addr & X86_CANONICAL_ADDRESS_MASK) == X86_CANONICAL_ADDRESS_MASK`).
 pub(crate) const X86_CANONICAL_ADDRESS_MASK: usize = 0xffff_8000_0000_0000;
-zr::static_assert!(X86_CANONICAL_ADDRESS_MASK == vm_bindings::kX86CanonicalAddressMask as usize);
 
 /// Checks if a virtual address is accessible to user mode on x86_64.
 ///

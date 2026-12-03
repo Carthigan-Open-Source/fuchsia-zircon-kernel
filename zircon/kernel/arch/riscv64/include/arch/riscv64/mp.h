@@ -20,10 +20,11 @@
 #ifndef __ASSEMBLER__
 
 #include <align.h>
+#include <sys/types.h>
 #include <zircon/compiler.h>
+#include <zircon/types.h>
 
 #include <arch/defines.h>
-#include <arch/riscv64.h>
 #include <kernel/cpu.h>
 #include <ktl/atomic.h>
 

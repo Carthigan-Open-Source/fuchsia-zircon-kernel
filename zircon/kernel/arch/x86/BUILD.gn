@@ -177,9 +177,6 @@ config("kernel") {
 
     # <arch/x86/mp.h> has #include <ktl/atomic.h>.
     "//zircon/kernel/lib/ktl/include",
-
-    # <arch/x86.h> has #include <lib/arch/intrin.h>.
-    "//zircon/kernel/lib/arch/x86/include",
   ]
 }
 
@@ -219,14 +216,8 @@ source_set("x86") {
 library_headers("headers") {
   headers = []
   public_deps = [
-    # <arch/aspace.h> has #include <lib/page/size.h>
-    "//zircon/kernel/lib/page:headers",
-
     # <arch/x86/mp.h> has #include <ktl/atomic.h>.
     "//zircon/kernel/lib/ktl:headers",
-
-    # <arch/x86.h> has #include <lib/arch/intrin.h>.
-    "//zircon/kernel/lib/arch:headers",
 
     # <arch/aspace.h> has #include <vm/arch_vm_aspace.h>.
     "//zircon/kernel/vm:headers",
@@ -242,19 +233,6 @@ source_set("syscall") {
     "//zircon/kernel/lib/code-patching:headers",
     "//zircon/kernel/lib/syscalls",
   ]
-}
-
-kernel_bindgen_crate("arch-x86-vm-bindings") {
-  headers = [ "include/arch/vm.h" ]
-  cpp = true
-  non_rust_deps = [ ":headers" ]
-  raw_lines = [ "#![no_std]" ]
-  var_allowlist = [
-    "kX86CanonicalAddressMask",
-    "kX86VAddrBits",
-  ]
-  expect_lints = [ "non_upper_case_globals" ]
-  notice_year = 2026
 }
 
 kernel_bindgen_crate("arch-x86-aspace-bindings") {
@@ -418,7 +396,6 @@ kernel_rust_mod("arch-x86-rs") {
   ]
   deps = [
     ":arch-x86-aspace-bindings",
-    ":arch-x86-vm-bindings",
     ":x86-registers-bindings",
     ":x86-user-copy-bindings",
     "hypervisor:hypervisor-rs",

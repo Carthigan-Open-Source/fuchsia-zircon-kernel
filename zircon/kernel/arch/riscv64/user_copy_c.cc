@@ -4,6 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <assert.h>
+
 #include <arch/ops.h>
 #include <arch/riscv64/user_copy.h>
 #include <arch/user_copy.h>

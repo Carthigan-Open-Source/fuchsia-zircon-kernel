@@ -40,10 +40,9 @@ class VmAspace;
 struct RestrictedState;
 struct Thread;
 
-// These forward declarations are needed so that Thread can friend
-// them before they are defined.
+// This forward declaration is needed so that Thread can friend it before it
+// is defined.
 static inline Thread* arch_get_current_thread();
-static inline void arch_set_current_thread(Thread*);
 
 // TODO(https://fxbug.dev/528405969): Remove cfi_unchecked_callee once cross-language
 // CFI between Clang C++ and rustc is supported in the kernel.
@@ -621,10 +620,9 @@ struct Thread : public ChainLockable {
   using Canary = fbl::Canary<fbl::magic("thrd")>;
 
  private:
-  // The architecture-specific methods for getting and setting the
-  // current thread may need to see Thread's arch_ member via offsetof.
+  // The architecture-specific method for getting the current thread may need
+  // to see Thread's arch_ member via offsetof.
   friend inline Thread* arch_get_current_thread();
-  friend inline void arch_set_current_thread(Thread*);
 
   // Packs a C++ callable (or nullptr) into a `(func, ctx)` pair for the Rust
   // `zr::SendInlineFnMut` FFI setter shims.

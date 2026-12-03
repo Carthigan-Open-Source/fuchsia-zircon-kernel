@@ -11,22 +11,8 @@
 #include <zircon/types.h>
 
 #include <arch/arm64/aspace-constants.h>
-#include <arch/arm64/mmu.h>
 #include <kernel/ffi.h>
 #include <vm/arch_vm_aspace.h>
-
-enum class ArmAspaceType : uint8_t {
-  kUser,    // Userspace address space.
-  kKernel,  // Kernel address space.
-  kGuest,   // Second-stage address space.
-};
-
-enum class ArmAspaceRole : uint8_t {
-  kIndependent,
-  kRestricted,
-  kShared,
-  kUnified,
-};
 
 using ArmAspaceState = OpaqueStorage<kArm64ArchVmAspaceStateSize, kArm64ArchVmAspaceStateAlign>;
 using ArmICacheState = OpaqueStorage<kArm64VmICacheConsistencyManagerStateSize,
@@ -34,8 +20,6 @@ using ArmICacheState = OpaqueStorage<kArm64VmICacheConsistencyManagerStateSize,
 
 extern "C" {
 
-void rust_arm64_aspace_construct(ArmAspaceState* aspace, vaddr_t base, size_t size,
-                                 ArmAspaceType type, ArchVmAspaceInterface::page_alloc_fn_t paf);
 void rust_arm64_aspace_construct_flags(ArmAspaceState* aspace, vaddr_t base, size_t size,
                                        arch_mmu_flags_t mmu_flags,
                                        ArchVmAspaceInterface::page_alloc_fn_t paf);
@@ -70,8 +54,6 @@ zx_status_t rust_arm64_aspace_harvest_accessed(
     ArchVmAspaceInterface::TerminalAction terminal_action);
 bool rust_arm64_aspace_accessed_since_last_check(const ArmAspaceState& aspace, bool clear);
 paddr_t rust_arm64_aspace_arch_table_phys(const ArmAspaceState& aspace);
-uint16_t rust_arm64_aspace_arch_asid(const ArmAspaceState& aspace);
-void rust_arm64_aspace_arch_set_asid(const ArmAspaceState& aspace, uint16_t asid);
 void rust_arm64_aspace_context_switch(const ArmAspaceState* from, const ArmAspaceState* to);
 
 void rust_arm64_icache_sync_addr(ArmICacheState& state, vaddr_t start, size_t len);
@@ -82,16 +64,12 @@ void rust_arm64_icache_finish(ArmICacheState& state);
 // The Rust side mirrors these as `#[repr(u8)]` enums and they are passed across the
 // FFI boundary unconverted, so their widths are part of the ABI. A scoped enum with
 // no fixed underlying type would be `int`.
-static_assert(sizeof(ArmAspaceType) == 1);
 static_assert(sizeof(ArchVmAspaceInterface::ExistingEntryAction) == 1);
 static_assert(sizeof(ArchVmAspaceInterface::NonTerminalAction) == 1);
 static_assert(sizeof(ArchVmAspaceInterface::TerminalAction) == 1);
 
 class ArmArchVmAspace final : public ArchVmAspaceInterface {
  public:
-  ArmArchVmAspace(vaddr_t base, size_t size, ArmAspaceType type, page_alloc_fn_t paf = nullptr) {
-    rust_arm64_aspace_construct(&rust_aspace_, base, size, type, paf);
-  }
   ArmArchVmAspace(vaddr_t base, size_t size, arch_mmu_flags_t mmu_flags,
                   page_alloc_fn_t paf = nullptr) {
     rust_arm64_aspace_construct_flags(&rust_aspace_, base, size, mmu_flags, paf);
@@ -166,20 +144,10 @@ class ArmArchVmAspace final : public ArchVmAspaceInterface {
   paddr_t arch_table_phys() const override {
     return rust_arm64_aspace_arch_table_phys(rust_aspace_);
   }
-  uint16_t arch_asid() const { return rust_arm64_aspace_arch_asid(rust_aspace_); }
-  void arch_set_asid(uint16_t asid) { rust_arm64_aspace_arch_set_asid(rust_aspace_, asid); }
 
   static void ContextSwitch(ArmArchVmAspace* from, ArmArchVmAspace* to) {
     rust_arm64_aspace_context_switch(from ? &from->rust_aspace_ : nullptr,
                                      to ? &to->rust_aspace_ : nullptr);
-  }
-
-  static constexpr vaddr_t NextUserPageTableOffset(vaddr_t va) {
-    // Work out the virtual address the next page table would start at by first masking the va down
-    // to determine its index, then adding 1 and turning it back into a virtual address.
-    const uint pt_bits = (MMU_USER_PAGE_SIZE_SHIFT - 3);
-    const uint page_pt_shift = MMU_USER_PAGE_SIZE_SHIFT + pt_bits;
-    return ((va >> page_pt_shift) + 1) << page_pt_shift;
   }
 
  private:
@@ -210,10 +178,6 @@ class ArmVmICacheConsistencyManager final : public ArchVmICacheConsistencyManage
  private:
   ArmICacheState rust_state_ = {};
 };
-
-static inline uint64_t arm64_vttbr(uint16_t vmid, paddr_t baddr) {
-  return static_cast<paddr_t>(vmid) << 48 | baddr;
-}
 
 using ArchVmAspace = ArmArchVmAspace;
 using ArchVmICacheConsistencyManager = ArmVmICacheConsistencyManager;

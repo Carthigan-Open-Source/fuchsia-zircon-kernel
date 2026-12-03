@@ -11,9 +11,7 @@
 #include <lib/zircon-internal/macros.h>
 #include <sys/types.h>
 
-#include <arch/defines.h>
 #include <arch/kernel_aspace.h>
-#include <arch/riscv64.h>
 #include <ktl/tuple.h>
 
 //

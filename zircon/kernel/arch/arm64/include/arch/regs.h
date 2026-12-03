@@ -8,7 +8,6 @@
 
 #define ARM64_IFRAME_OFFSET_R (0 * 8)
 #define ARM64_IFRAME_OFFSET_ELR (30 * 8)
-#define ARM64_IFRAME_OFFSET_SPSR (31 * 8)
 #define ARM64_IFRAME_OFFSET_LR (32 * 8)
 #define ARM64_IFRAME_OFFSET_USP (33 * 8)
 #define ARM64_IFRAME_SIZE ((30 + 4) * 8)
@@ -24,10 +23,10 @@
 struct iframe_t {
   uint64_t r[30];  // x0-x29
   // **NOTE:** It is important that ELR immediately follows r[29] in memory.  See below.
-  uint64_t elr;    // ELR_EL1
-  uint64_t spsr;   // SPSR_EL1
-  uint64_t lr;     // x30 (arm64 lr)
-  uint64_t usp;    // either SP_EL0 if from lower EL otherwise the SP before the iframe was pushed
+  uint64_t elr;   // ELR_EL1
+  uint64_t spsr;  // SPSR_EL1
+  uint64_t lr;    // x30 (arm64 lr)
+  uint64_t usp;   // either SP_EL0 if from lower EL otherwise the SP before the iframe was pushed
 };
 
 static_assert(sizeof(iframe_t) % 16u == 0u);
@@ -68,7 +67,6 @@ static_assert(__offsetof(iframe_t, r[29]) + sizeof(uint64_t) == __offsetof(ifram
 // member of the iframe, automatically destroying our "virtual frame" in the
 // process.
 static_assert(__offsetof(iframe_t, elr) == ARM64_IFRAME_OFFSET_ELR);
-static_assert(__offsetof(iframe_t, spsr) == ARM64_IFRAME_OFFSET_SPSR);
 static_assert(__offsetof(iframe_t, elr) + sizeof(uint64_t) == __offsetof(iframe_t, spsr));
 
 // Additionally, the registers in the iframe are logically laid out in specific
@@ -87,9 +85,6 @@ static_assert(__offsetof(iframe_t, elr) + sizeof(uint64_t) == __offsetof(iframe_
 static_assert(__offsetof(iframe_t, lr) == ARM64_IFRAME_OFFSET_LR);
 static_assert(__offsetof(iframe_t, usp) == ARM64_IFRAME_OFFSET_USP);
 static_assert(__offsetof(iframe_t, lr) + sizeof(uint64_t) == __offsetof(iframe_t, usp));
-
-// Registers saved on entering the kernel via syscall.
-using syscall_regs_t = iframe_t;
 
 #endif  // !__ASSEMBLER__
 

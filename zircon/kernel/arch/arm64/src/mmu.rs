@@ -39,8 +39,6 @@ use crate::vm::page_state::bindings::vm_page_state;
 use crate::vm::physmap::{is_physmap_phys_addr, paddr_to_physmap, physmap_to_paddr};
 use crate::vm::pmm;
 use arch_arm64_aspace_bindings as bindings;
-/// ARM64 address space role and type enums shared with FFI shims.
-pub(super) use bindings::{ArmAspaceRole, ArmAspaceType};
 use core::pin::Pin;
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
@@ -645,6 +643,28 @@ unsafe fn rcu_page_table_slice<'r>(
     unsafe { core::slice::from_raw_parts(page_table, count) }
 }
 
+/// ARM64 address space type.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum ArmAspaceType {
+    /// Userspace address space.
+    User,
+    /// Kernel address space.
+    Kernel,
+    /// Second-stage address space.
+    Guest,
+}
+
+/// ARM64 address space role in a unified address space arrangement.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum ArmAspaceRole {
+    Independent,
+    Restricted,
+    Shared,
+    Unified,
+}
+
 /// Converts architectural MMU flags into the corresponding ARM64 address space type.
 pub(super) const fn aspace_type_from_flags(mmu_flags: ArchMmuFlags) -> ArmAspaceType {
     // Kernel/Guest flags are mutually exclusive. Ensure at most 1 is set.
@@ -652,19 +672,19 @@ pub(super) const fn aspace_type_from_flags(mmu_flags: ArchMmuFlags) -> ArmAspace
     let is_guest = (mmu_flags & ARCH_ASPACE_FLAG_GUEST) != 0;
     debug_assert!((is_kernel as u8) + (is_guest as u8) <= 1);
     if is_kernel {
-        return ArmAspaceType::kKernel;
+        return ArmAspaceType::Kernel;
     }
     if is_guest {
-        return ArmAspaceType::kGuest;
+        return ArmAspaceType::Guest;
     }
-    ArmAspaceType::kUser
+    ArmAspaceType::User
 }
 
 const fn arm_aspace_type_name(aspace_type: ArmAspaceType) -> &'static str {
     match aspace_type {
-        ArmAspaceType::kKernel => "kernel",
-        ArmAspaceType::kUser => "user",
-        ArmAspaceType::kGuest => "guest",
+        ArmAspaceType::Kernel => "kernel",
+        ArmAspaceType::User => "user",
+        ArmAspaceType::Guest => "guest",
     }
 }
 
@@ -783,7 +803,7 @@ impl<'a, 'g> ConsistencyManager<'a, 'g> {
         // after this mapping to the newly mapped page at worst there will be an extraneous page
         // fault.
         let this = self.project();
-        if this.aspace.aspace.aspace_type == ArmAspaceType::kKernel {
+        if this.aspace.aspace.aspace_type == ArmAspaceType::Kernel {
             dsb_ishst();
             *this.isb_pending = true;
         }
@@ -797,7 +817,7 @@ impl<'a, 'g> ConsistencyManager<'a, 'g> {
             // Most of the time we will now prefer to invalidate the entire ASID/VMID; the
             // exception is if this is the kernel aspace, which uses global mappings rather than a
             // dedicated ASID.
-            if self.aspace.aspace.aspace_type != ArmAspaceType::kKernel {
+            if self.aspace.aspace.aspace_type != ArmAspaceType::Kernel {
                 // Keep counting entries so that we can track how many TLB invalidates we saved by
                 // grouping.
                 *self.project().num_pending_tlbs += 1;
@@ -861,7 +881,7 @@ impl<'a, 'g> ConsistencyManager<'a, 'g> {
 
         // Local flushes that the kernel may observe prior to Context Synchronization Event
         // should go ahead and get an ISB to force it.
-        if this.aspace.aspace.aspace_type == ArmAspaceType::kKernel {
+        if this.aspace.aspace.aspace_type == ArmAspaceType::Kernel {
             isb();
         }
 
@@ -1089,7 +1109,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
     /// # Safety
     ///
     /// The caller must ensure that:
-    /// - `self.aspace` is an initialized `ArmAspaceType::kGuest` address space
+    /// - `self.aspace` is an initialized `ArmAspaceType::Guest` address space
     ///   (`page_size_shift == MMU_GUEST_PAGE_SIZE_SHIFT`,
     ///   `3 < page_size_shift < usize::BITS - 1`, and
     ///   `page::TABLE_LEVEL_SHIFT as u32 == page_size_shift - 3`).
@@ -1453,7 +1473,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
     fn flush_tlb_entry(&self, vaddr: usize, terminal: bool) {
         let asid = self.aspace.asid.load(Ordering::Relaxed);
         match self.aspace.aspace_type {
-            ArmAspaceType::kUser => {
+            ArmAspaceType::User => {
                 if self.aspace.is_shared() {
                     // If this is a shared aspace, we need to flush this address for all ASIDs.
                     self.flush_tlb_entry_for_all_asids(vaddr, terminal);
@@ -1474,11 +1494,11 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                     }
                 }
             }
-            ArmAspaceType::kKernel => {
+            ArmAspaceType::Kernel => {
                 debug_assert_eq!(asid, MMU_ARM64_GLOBAL_ASID);
                 self.flush_tlb_entry_for_all_asids(vaddr, terminal);
             }
-            ArmAspaceType::kGuest => {
+            ArmAspaceType::Guest => {
                 let vttbr = arm64_vttbr(asid, self.aspace.tt_phys.load(Ordering::Relaxed));
                 // SAFETY: `vttbr` encodes the valid VMID and stage-2 table address for this guest.
                 let status = unsafe { bindings::arm64_el2_tlbi_ipa(vttbr, vaddr, terminal) };
@@ -1488,7 +1508,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
     }
 
     fn flush_all_asids(&self) {
-        debug_assert_eq!(self.aspace.aspace_type, ArmAspaceType::kUser);
+        debug_assert_eq!(self.aspace.aspace_type, ArmAspaceType::User);
         debug_assert!(self.aspace.is_shared());
         arm64_tlbi_noaddr!(vmalle1is);
     }
@@ -1496,19 +1516,19 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
     fn flush_asid(&self) {
         let asid = self.aspace.asid.load(Ordering::Relaxed);
         match self.aspace.aspace_type {
-            ArmAspaceType::kUser => {
+            ArmAspaceType::User => {
                 debug_assert_ne!(asid, MMU_ARM64_GLOBAL_ASID);
                 arm64_tlbi_asid!(aside1is, asid);
                 if let Some(unified_asid) = self.unified_asid() {
                     arm64_tlbi_asid!(aside1is, unified_asid);
                 }
             }
-            ArmAspaceType::kKernel => {
+            ArmAspaceType::Kernel => {
                 // The alle1is instruction that invalidates TLBs for all ASIDs is only available
                 // in EL2, and not EL1.
                 panic!("FlushAsid not available for kernel address space");
             }
-            ArmAspaceType::kGuest => {
+            ArmAspaceType::Guest => {
                 let vttbr = arm64_vttbr(asid, self.aspace.tt_phys.load(Ordering::Relaxed));
                 // SAFETY: `vttbr` encodes this guest aspace's VMID and root Stage-2 table physical
                 // address.
@@ -2540,7 +2560,7 @@ impl ArmArchVmAspace {
         pin_init!(Self {
             canary: fbl::Canary::new(),
             aspace_type,
-            role: AtomicU8::new(ArmAspaceRole::kIndependent as u8),
+            role: AtomicU8::new(ArmAspaceRole::Independent as u8),
             asid: AtomicU16::new(MMU_ARM64_UNUSED_ASID),
             top_size_shift: AtomicU32::new(0),
             top_index_shift: AtomicU32::new(0),
@@ -2597,19 +2617,19 @@ impl ArmArchVmAspace {
     /// Return if an aspace is shared.
     #[inline(always)]
     fn is_shared(&self) -> bool {
-        self.role_val() == (ArmAspaceRole::kShared as u8)
+        self.role_val() == (ArmAspaceRole::Shared as u8)
     }
 
     /// Return if an aspace is restricted.
     #[inline(always)]
     fn is_restricted(&self) -> bool {
-        self.role_val() == (ArmAspaceRole::kRestricted as u8)
+        self.role_val() == (ArmAspaceRole::Restricted as u8)
     }
 
     /// Return if an aspace is unified.
     #[inline(always)]
     fn is_unified(&self) -> bool {
-        self.role_val() == (ArmAspaceRole::kUnified as u8)
+        self.role_val() == (ArmAspaceRole::Unified as u8)
     }
 
     #[inline(always)]
@@ -2628,19 +2648,19 @@ impl ArmArchVmAspace {
 
     fn mmu_flags_from_pte(&self, pte: u64) -> ArchMmuFlags {
         match self.aspace_type {
-            ArmAspaceType::kUser | ArmAspaceType::kKernel => s1_pte_attr_to_mmu_flags(pte),
-            ArmAspaceType::kGuest => s2_pte_attr_to_mmu_flags(pte),
+            ArmAspaceType::User | ArmAspaceType::Kernel => s1_pte_attr_to_mmu_flags(pte),
+            ArmAspaceType::Guest => s2_pte_attr_to_mmu_flags(pte),
         }
     }
 
     fn mmu_params_from_flags(&self, mmu_flags: ArchMmuFlags) -> u64 {
         match self.aspace_type {
-            ArmAspaceType::kUser => {
+            ArmAspaceType::User => {
                 // User pages are marked non global
                 mmu_flags_to_s1_pte_attr(mmu_flags) | MMU_PTE_ATTR_NON_GLOBAL
             }
-            ArmAspaceType::kKernel => mmu_flags_to_s1_pte_attr(mmu_flags),
-            ArmAspaceType::kGuest => mmu_flags_to_s2_pte_attr(mmu_flags),
+            ArmAspaceType::Kernel => mmu_flags_to_s1_pte_attr(mmu_flags),
+            ArmAspaceType::Guest => mmu_flags_to_s2_pte_attr(mmu_flags),
         }
     }
 
@@ -2743,7 +2763,13 @@ impl ArmArchVmAspace {
     }
 
     /// Sets the ASID or VMID assigned to this address space.
-    pub(super) fn arch_set_asid(&self, asid: u16) {
+    ///
+    /// # Safety
+    ///
+    /// The caller must uphold the preconditions documented on
+    /// [`crate::vm::arch_vm_aspace::ArchVmAspace::arch_set_asid`], which is the only intended
+    /// caller.
+    pub unsafe fn arch_set_asid(&self, asid: u16) {
         self.asid.store(asid, Ordering::Relaxed);
     }
 
@@ -2814,7 +2840,7 @@ impl ArmArchVmAspace {
             lock!(let a = self.lock_lock());
             assert!(a.state().updates_enabled);
             if (mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0
-                || self.aspace_type == ArmAspaceType::kGuest
+                || self.aspace_type == ArmAspaceType::Guest
             {
                 // The icache gets synced both for executable mappings, which is the expected case,
                 // as well as for any physmap-backed guest mapping. For guest mappings we
@@ -2822,7 +2848,7 @@ impl ArmArchVmAspace {
                 // icache consistency) as guests, who can disable their Stage-1 caches at will,
                 // could otherwise see stale data that hasn't been written back to memory yet.
                 let mut cache_cm = ArmVmICacheConsistencyManager::default();
-                if self.aspace_type == ArmAspaceType::kGuest {
+                if self.aspace_type == ArmAspaceType::Guest {
                     cache_cm.force_clean_to_poc();
                 }
                 for idx in 0..count {
@@ -2899,7 +2925,7 @@ impl ArmArchVmAspace {
         }
 
         #[cfg(sanitize = "address")]
-        if self.aspace_type == ArmAspaceType::kKernel {
+        if self.aspace_type == ArmAspaceType::Kernel {
             // SAFETY: `vaddr..vaddr + map_size` was just mapped into the kernel address space.
             unsafe { crate::instrumentation::asan::asan_map_shadow_for(vaddr, map_size) };
         }
@@ -2927,7 +2953,7 @@ impl ArmArchVmAspace {
 
         assert!(!self.tt_virt.load(Ordering::Relaxed).is_null());
         debug_assert!(
-            self.aspace_type != ArmAspaceType::kKernel
+            self.aspace_type != ArmAspaceType::Kernel
                 || existing_action != ExistingEntryAction::Upgrade
         );
 
@@ -2963,10 +2989,10 @@ impl ArmArchVmAspace {
             lock!(let a = self.lock_lock());
             assert!(a.state().updates_enabled);
             if (mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0
-                || self.aspace_type == ArmAspaceType::kGuest
+                || self.aspace_type == ArmAspaceType::Guest
             {
                 let mut cache_cm = ArmVmICacheConsistencyManager::default();
-                if self.aspace_type == ArmAspaceType::kGuest {
+                if self.aspace_type == ArmAspaceType::Guest {
                     // See comment in map_contiguous for why we do this for guest mappings.
                     cache_cm.force_clean_to_poc();
                 }
@@ -3045,7 +3071,7 @@ impl ArmArchVmAspace {
         }
 
         #[cfg(sanitize = "address")]
-        if self.aspace_type == ArmAspaceType::kKernel {
+        if self.aspace_type == ArmAspaceType::Kernel {
             // SAFETY: The kernel range starting at `vaddr` was just mapped into kernel space.
             unsafe {
                 crate::instrumentation::asan::asan_map_shadow_for(
@@ -3159,7 +3185,7 @@ impl ArmArchVmAspace {
         // cannot safely perform protections and instead upgrade any protect to a complete unmap,
         // therefore causing a regular translation fault that we can handle to repopulate the
         // correct mapping.
-        if self.aspace_type == ArmAspaceType::kGuest {
+        if self.aspace_type == ArmAspaceType::Guest {
             // SAFETY: Caller upholds safety invariants for updating `[vaddr, vaddr + count *
             // page::SIZE)` in this initialized guest stage-2 address space.
             return unsafe { self.unmap(vaddr, count, ARCH_UNMAP_OPTION_ENLARGE) };
@@ -3387,7 +3413,7 @@ impl ArmArchVmAspace {
     ///
     /// # Safety
     /// `self` must not yet be initialized, `self.base` and `self.size` must satisfy architectural
-    /// range invariants for `self.aspace_type`, and for `ArmAspaceType::kKernel`,
+    /// range invariants for `self.aspace_type`, and for `ArmAspaceType::Kernel`,
     /// `arm64_mmu_early_init()` must have completed and at most one kernel `ArmArchVmAspace` may
     /// own `root_kernel_page_table_phys`.
     pub(super) unsafe fn init(&self) -> Result<(), Status> {
@@ -3407,7 +3433,7 @@ impl ArmArchVmAspace {
         debug_assert!(self.size > page::SIZE);
         debug_assert!(self.base.wrapping_add(self.size - 1) > self.base);
 
-        if self.aspace_type == ArmAspaceType::kKernel {
+        if self.aspace_type == ArmAspaceType::Kernel {
             // At the moment we can only deal with address spaces as globally defined.
             debug_assert_eq!(self.base, !0usize << MMU_KERNEL_SIZE_SHIFT);
             debug_assert_eq!(self.size, 1usize << MMU_KERNEL_SIZE_SHIFT);
@@ -3428,7 +3454,7 @@ impl ArmArchVmAspace {
             self.asid.store(MMU_ARM64_GLOBAL_ASID, Ordering::Relaxed);
         } else {
             match self.aspace_type {
-                ArmAspaceType::kUser => {
+                ArmAspaceType::User => {
                     debug_assert!(self.base + self.size <= 1usize << MMU_USER_SIZE_SHIFT);
 
                     self.vaddr_base.store(0, Ordering::Relaxed);
@@ -3449,7 +3475,7 @@ impl ArmArchVmAspace {
                         self.asid.store(MMU_ARM64_FIRST_USER_ASID, Ordering::Relaxed);
                     }
                 }
-                ArmAspaceType::kGuest => {
+                ArmAspaceType::Guest => {
                     debug_assert!(self.base + self.size <= 1usize << MMU_GUEST_SIZE_SHIFT);
 
                     self.vaddr_base.store(0, Ordering::Relaxed);
@@ -3457,7 +3483,7 @@ impl ArmArchVmAspace {
                     self.top_index_shift.store(MMU_GUEST_TOP_SHIFT, Ordering::Relaxed);
                     self.page_size_shift.store(MMU_GUEST_PAGE_SIZE_SHIFT, Ordering::Relaxed);
                 }
-                ArmAspaceType::kKernel => unreachable!(),
+                ArmAspaceType::Kernel => unreachable!(),
             }
 
             // allocate a top level page table to serve as the translation table
@@ -3495,7 +3521,7 @@ impl ArmArchVmAspace {
     /// `self` must be an uninitialized user `ArmArchVmAspace` whose `base` and `size` satisfy
     /// architectural user restricted address space geometry invariants.
     pub(super) unsafe fn init_restricted(&self) -> Result<(), Status> {
-        self.role.store(ArmAspaceRole::kRestricted as u8, Ordering::Relaxed);
+        self.role.store(ArmAspaceRole::Restricted as u8, Ordering::Relaxed);
         // SAFETY: Caller upholds `init` preconditions for this restricted user address space.
         unsafe { self.init() }
     }
@@ -3509,7 +3535,7 @@ impl ArmArchVmAspace {
     pub(super) unsafe fn init_shared(&self) -> Result<(), Status> {
         // SAFETY: Caller upholds `init` preconditions for this shared user address space.
         unsafe { self.init() }?;
-        self.role.store(ArmAspaceRole::kShared as u8, Ordering::Relaxed);
+        self.role.store(ArmAspaceRole::Shared as u8, Ordering::Relaxed);
 
         lock!(let a = self.lock_lock());
         let locked = LockedAspace::new(self, &a);
@@ -3630,7 +3656,7 @@ impl ArmArchVmAspace {
                 .store(core::ptr::NonNull::from_ref(restricted).as_ptr(), Ordering::Relaxed);
             self.shared_aspace
                 .store(core::ptr::NonNull::from_ref(shared).as_ptr(), Ordering::Relaxed);
-            self.role.store(ArmAspaceRole::kUnified as u8, Ordering::Relaxed);
+            self.role.store(ArmAspaceRole::Unified as u8, Ordering::Relaxed);
 
             ltracef!("tt_phys {r_tt_phys:#x} tt_virt {r_tt_virt:p}\n");
         }
@@ -3720,7 +3746,7 @@ impl ArmArchVmAspace {
         if !self.is_shared() && !self.is_unified() {
             let locked = LockedAspace::new(self, &a);
             locked.assert_empty_locked();
-            if self.aspace_type == ArmAspaceType::kGuest
+            if self.aspace_type == ArmAspaceType::Guest
                 && self.asid.load(Ordering::Relaxed) != MMU_ARM64_UNUSED_ASID
             {
                 // Flush any remaining Stage-2 TLB entries for this VMID and detach the VMID before
@@ -3791,7 +3817,7 @@ impl ArmArchVmAspace {
         }
 
         // Free any ASID.
-        if self.aspace_type == ArmAspaceType::kUser {
+        if self.aspace_type == ArmAspaceType::User {
             let asid = self.asid.load(Ordering::Relaxed);
             if FEAT_ASID_ENABLED.load(Ordering::Relaxed) {
                 asid_free(asid).expect("asid_free failed");
@@ -3881,7 +3907,7 @@ impl ArmArchVmAspace {
         ltracef!("aspace {:p}\n", self);
 
         // We cannot destroy the kernel address space.
-        debug_assert_ne!(self.aspace_type, ArmAspaceType::kKernel);
+        debug_assert_ne!(self.aspace_type, ArmAspaceType::Kernel);
 
         // Make sure initialization succeeded.
         if self.tt_virt.load(Ordering::Relaxed).is_null() {
@@ -3925,7 +3951,7 @@ impl ArmArchVmAspace {
             aspace.canary.assert();
             // Check that we are switching to a user aspace, and that the asid is in the valid
             // range.
-            debug_assert_eq!(aspace.aspace_type, ArmAspaceType::kUser);
+            debug_assert_eq!(aspace.aspace_type, ArmAspaceType::User);
             let asid = aspace.asid.load(Ordering::Relaxed);
             debug_assert!(asid >= MMU_ARM64_FIRST_USER_ASID);
 
@@ -4074,10 +4100,10 @@ impl ArmArchVmAspace {
     ///
     /// # Panics
     ///
-    /// Panics if `self` is not an initialized `ArmAspaceType::kGuest` address space.
+    /// Panics if `self` is not an initialized `ArmAspaceType::Guest` address space.
     pub fn clean_invalidate_guest_cache(&self) {
         self.canary.assert();
-        assert!(self.aspace_type == ArmAspaceType::kGuest);
+        assert!(self.aspace_type == ArmAspaceType::Guest);
 
         let top_size_shift = self.top_size_shift.load(Ordering::Relaxed);
         let top_index_shift = self.top_index_shift.load(Ordering::Relaxed);
@@ -4102,7 +4128,7 @@ impl ArmArchVmAspace {
             assert!(!tt_virt.is_null());
             let mut check_limit = HARVEST_ENTRIES_BETWEEN_UNLOCKS;
             let locked = LockedAspace::new(self, &guard);
-            // SAFETY: `self` is an initialized `ArmAspaceType::kGuest` address space with
+            // SAFETY: `self` is an initialized `ArmAspaceType::Guest` address space with
             // `tt_virt` non-null and owned under `guard` (`self.lock`). Together with the
             // module-level `zr::static_assert!`s
             // (`MMU_GUEST_PAGE_SIZE_SHIFT == page::SHIFT as u32`,
@@ -4467,7 +4493,7 @@ mod tests {
                 let $shared = ArmArchVmAspace::new(
                     SHARED_ASPACE_BASE,
                     SHARED_ASPACE_SIZE,
-                    ArmAspaceType::kUser,
+                    ArmAspaceType::User,
                     None,
                 )
             );
@@ -4475,12 +4501,12 @@ mod tests {
                 let $restricted = ArmArchVmAspace::new(
                     RESTRICTED_ASPACE_BASE,
                     RESTRICTED_ASPACE_SIZE,
-                    ArmAspaceType::kUser,
+                    ArmAspaceType::User,
                     None,
                 )
             );
             // A unified aspace manages no mappings of its own, so it has an empty range.
-            stack_pin_init!(let $unified = ArmArchVmAspace::new(0, 0, ArmAspaceType::kUser, None));
+            stack_pin_init!(let $unified = ArmArchVmAspace::new(0, 0, ArmAspaceType::User, None));
 
             // SAFETY: `$shared` is freshly constructed with the range of a shared aspace.
             assert_ok!(unsafe { $shared.init_shared() });
@@ -4499,7 +4525,7 @@ mod tests {
             let aspace = ArmArchVmAspace::new(
                 USER_ASPACE_BASE,
                 USER_ASPACE_SIZE,
-                ArmAspaceType::kUser,
+                ArmAspaceType::User,
                 None,
             )
         );
@@ -4577,7 +4603,7 @@ mod tests {
             let aspace = ArmArchVmAspace::new(
                 USER_ASPACE_BASE,
                 USER_ASPACE_SIZE,
-                ArmAspaceType::kUser,
+                ArmAspaceType::User,
                 None,
             )
         );
@@ -4596,7 +4622,7 @@ mod tests {
             let aspace = ArmArchVmAspace::new(
                 USER_ASPACE_BASE,
                 USER_ASPACE_SIZE,
-                ArmAspaceType::kUser,
+                ArmAspaceType::User,
                 None,
             )
         );
@@ -4656,7 +4682,7 @@ mod tests {
             let aspace = ArmArchVmAspace::new(
                 USER_ASPACE_BASE,
                 USER_ASPACE_SIZE,
-                ArmAspaceType::kUser,
+                ArmAspaceType::User,
                 None,
             )
         );

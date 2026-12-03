@@ -10,7 +10,6 @@
 
 #ifndef __ASSEMBLER__
 
-#include <lib/arch/intrin.h>
 #include <zircon/types.h>
 
 struct iframe_t;
@@ -33,8 +32,6 @@ struct arch_exception_context {
   uint32_t user_synth_code;
   uint32_t user_synth_data;
 };
-
-inline uint64_t arm64_get_boot_el() { return __arm_rsr64("CurrentEL") >> 2; }
 
 #endif  // __ASSEMBLER__
 

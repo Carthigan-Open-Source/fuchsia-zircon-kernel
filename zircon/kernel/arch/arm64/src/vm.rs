@@ -5,14 +5,11 @@
 // https://opensource.org/licenses/MIT
 
 use super::{KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE};
-use arch_arm64_vm_bindings as vm_bindings;
 
 pub(crate) const USER_BIT_MASK: usize = 0x0080_0000_0000_0000;
-zr::static_assert!(USER_BIT_MASK == vm_bindings::kUserBitMask as usize);
 
 /// Mask of the top byte of a virtual address, which is ignored by the MMU (Top Byte Ignore).
 pub(crate) const TBI_MASK: usize = 0xff00_0000_0000_0000;
-zr::static_assert!(TBI_MASK == vm_bindings::kTbiMask as usize);
 
 /// Removes the tag (top byte) from a possibly tagged pointer value.
 ///

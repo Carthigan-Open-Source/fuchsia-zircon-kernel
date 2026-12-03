@@ -5,7 +5,9 @@
 // https://opensource.org/licenses/MIT
 
 use super::{KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE, USER_ASPACE_BASE, USER_ASPACE_SIZE};
-use arch_riscv64_vm_bindings as vm_bindings;
+
+/// Number of virtual address bits for the configured RISC-V 64 paging scheme.
+const RISCV64_VADDR_BITS: usize = ::page::VIRTUAL_ADDRESS_SIZE;
 
 /// Canonical address mask for RISC-V 64 Sv39 virtual addresses; a set bit above
 /// bit 37 means the address is outside the user half of the address space.
@@ -16,9 +18,8 @@ use arch_riscv64_vm_bindings as vm_bindings;
 /// from 63 down to (`RISCV64_VADDR_BITS`-1) are all either 0 or 1.
 /// This means user area is [ 0 ... (1<<(`RISCV64_VADDR_BITS`-1)) )
 pub(crate) const RISCV64_CANONICAL_ADDRESS_MASK: usize = 0xffff_ffc0_0000_0000;
-zr::static_assert!(
-    RISCV64_CANONICAL_ADDRESS_MASK == vm_bindings::kRiscv64CanonicalAddressMask as usize
-);
+
+zr::static_assert!(RISCV64_CANONICAL_ADDRESS_MASK == !((1usize << (RISCV64_VADDR_BITS - 1)) - 1));
 
 // Assert that the kernel aspace #defines lines up with this notion, since it'll
 // start at the first available address in the kernel half of the address space and

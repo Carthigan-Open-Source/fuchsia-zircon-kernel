@@ -7,30 +7,11 @@
 //! Zero-logic C FFI shims forwarding `<arch/aspace.h>` to `super::mmu`.
 
 use super::mmu::{
-    ArmArchVmAspace, ArmAspaceType, ArmVmICacheConsistencyManager, PageAllocFn,
-    aspace_type_from_flags,
+    ArmArchVmAspace, ArmVmICacheConsistencyManager, PageAllocFn, aspace_type_from_flags,
 };
 use crate::kernel::types::PAddr;
 use crate::vm::arch_vm_aspace::{ExistingEntryAction, NonTerminalAction, TerminalAction};
 use zx_status::Status;
-
-/// Initializes an `ArmArchVmAspace` in place with an explicit address space type.
-///
-/// # Safety
-/// `ptr` must be non-null, aligned to `align_of::<ArmArchVmAspace>()`, valid for writes of
-/// `size_of::<ArmArchVmAspace>()` bytes, and remain pinned in place without moving until
-/// `rust_arm64_aspace_destruct` is called on it.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_arm64_aspace_construct(
-    ptr: *mut ArmArchVmAspace,
-    base: usize,
-    size: usize,
-    aspace_type: ArmAspaceType,
-    paf: Option<PageAllocFn>,
-) {
-    // SAFETY: Caller guarantees `ptr` is valid, aligned, pinned storage for `ArmArchVmAspace`.
-    unsafe { ArmArchVmAspace::init_in_place(ptr, base, size, aspace_type, paf) };
-}
 
 /// Initializes an `ArmArchVmAspace` in place using architectural MMU flags.
 ///
@@ -52,14 +33,24 @@ unsafe extern "C" fn rust_arm64_aspace_construct_flags(
     };
 }
 
-/// Drops an `ArmArchVmAspace` in place.
+/// Drops an `ArmArchVmAspace` in place, leaving `*ptr` uninitialized.
 ///
 /// # Safety
-/// `ptr` must point to a live pinned `ArmArchVmAspace` previously initialized via
-/// `rust_arm64_aspace_construct*` and not yet dropped, with exclusive access for drop.
+///
+/// The caller must ensure that:
+///
+/// - `ptr` is non-null, aligned to `align_of::<ArmArchVmAspace>()`, valid for reads and writes of
+///   `size_of::<ArmArchVmAspace>()` bytes, and points to a live, pinned `ArmArchVmAspace`
+///   previously initialized via `rust_arm64_aspace_construct_flags` and not yet dropped.
+/// - No other code concurrently accesses `*ptr` during the drop.
+/// - No code accesses `*ptr` or drops it again after this call returns (`drop_in_place` leaves
+///   `*ptr` uninitialized).
+// SAFETY: `rust_arm64_aspace_destruct` is a unique linker symbol matching `<arch/aspace.h>`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_arm64_aspace_destruct(ptr: *mut ArmArchVmAspace) {
-    // SAFETY: Caller guarantees `ptr` is initialized, exclusively owned, and dropped at most once.
+    // SAFETY: The caller guarantees `ptr` is non-null, properly aligned, valid for reads and
+    // writes, points to a live, initialized, exclusively owned `ArmArchVmAspace`, and will not be
+    // accessed or dropped again after `drop_in_place` leaves `*ptr` uninitialized.
     unsafe { core::ptr::drop_in_place(ptr) };
 }
 
@@ -292,18 +283,6 @@ extern "C" fn rust_arm64_aspace_accessed_since_last_check(
 #[unsafe(no_mangle)]
 extern "C" fn rust_arm64_aspace_arch_table_phys(aspace: &ArmArchVmAspace) -> u64 {
     aspace.arch_table_phys()
-}
-
-/// Returns the ASID or VMID assigned to `aspace`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_arm64_aspace_arch_asid(aspace: &ArmArchVmAspace) -> u16 {
-    aspace.arch_asid()
-}
-
-/// Updates the ASID or VMID assigned to `aspace`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_arm64_aspace_arch_set_asid(aspace: &ArmArchVmAspace, asid: u16) {
-    aspace.arch_set_asid(asid);
 }
 
 /// Switches the active user address space hardware context on the current CPU.

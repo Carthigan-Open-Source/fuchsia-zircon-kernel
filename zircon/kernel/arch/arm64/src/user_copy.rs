@@ -10,11 +10,9 @@ use core::arch::asm;
 use core::ffi::c_void;
 use core::mem::{align_of, offset_of, size_of};
 
-use arm64_thread_bindings::{
-    ARM64_DFR_RUN_ACCESS_FAULT_HANDLER_BIT, ARM64_DFR_RUN_FAULT_HANDLER_BIT,
-};
 use zx_status::Status;
 
+use super::exceptions::{ARM64_DFR_RUN_ACCESS_FAULT_HANDLER_BIT, ARM64_DFR_RUN_FAULT_HANDLER_BIT};
 use super::feature::ARM64_MMU_FEATURES;
 use super::thread::thread_arch;
 use super::vm::is_user_accessible_range;

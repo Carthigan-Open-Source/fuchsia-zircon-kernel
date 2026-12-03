@@ -16,18 +16,14 @@
 // applied in the following routines.
 
 // LINT.IfChange(arm64_current_thread)
-static inline ktl::byte* arch_get_current_compiler_thread_pointer() {
+// Use the cpu local thread context pointer to store current_thread.
+static inline Thread* arch_get_current_thread() {
   // Clang and GCC with --target=aarch64-unknown-fuchsia -mtp=el1 read
   // TPIDR_EL1 for __builtin_thread_pointer (instead of the usual
   // TPIDR_EL0 for user mode).  Using the intrinsic instead of asm
   // lets the compiler understand what it's doing a little better,
   // which conceivably could let it optimize better.
-  return static_cast<ktl::byte*>(__builtin_thread_pointer());
-}
-
-// Use the cpu local thread context pointer to store current_thread.
-static inline Thread* arch_get_current_thread() {
-  ktl::byte* tp = arch_get_current_compiler_thread_pointer();
+  ktl::byte* tp = static_cast<ktl::byte*>(__builtin_thread_pointer());
 
   // The Thread structure isn't standard layout, but it's "POD enough"
   // for us to rely on computing this member offset via offsetof.
@@ -37,13 +33,6 @@ static inline Thread* arch_get_current_thread() {
 #pragma GCC diagnostic pop
 
   return reinterpret_cast<Thread*>(tp);
-}
-
-static inline void arch_set_current_thread(Thread* t) {
-  // m(*t) to prevent compiler reordering across the setting, ensuring all
-  // previous stores to `t` (e.g., initialization) have completed before
-  // installation.
-  __asm__ volatile("msr tpidr_el1, %0" : : "r"(&t->arch().thread_pointer_location), "m"(*t) :);
 }
 // LINT.ThenChange(//zircon/kernel/arch/arm64/src/thread.rs:arm64_current_thread)
 

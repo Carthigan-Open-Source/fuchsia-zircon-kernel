@@ -5,7 +5,6 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/cpp/library_headers.gni")
-import("//build/zircon/zircon_cpu.gni")
 import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
@@ -292,19 +291,12 @@ kernel_bindgen_crate("arch-vm-aspace-bindings") {
     "cpp_arch_vm_aspace_map",
     "cpp_arch_vm_aspace_map_contiguous",
     "cpp_arch_vm_aspace_mark_accessed",
-    "cpp_arch_vm_aspace_next_user_page_table_offset",
     "cpp_arch_vm_aspace_pick_spot",
     "cpp_arch_vm_aspace_protect",
     "cpp_arch_vm_aspace_query",
     "cpp_arch_vm_aspace_unmap",
     "cpp_arch_vm_aspace_unmap_only_enlarge_on_oom",
   ]
-  if (zircon_cpu == "arm64") {
-    function_allowlist += [ "cpp_arch_vm_aspace_arch_set_asid" ]
-  }
-  if (zircon_cpu == "x86") {
-    function_allowlist += [ "cpp_x86_arch_aspace_state" ]
-  }
   var_allowlist = [
     "ARCH_ASPACE_FLAG_.*",
     "ARCH_MMU_FLAG_.*",

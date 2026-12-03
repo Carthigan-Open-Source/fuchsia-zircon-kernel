@@ -12,7 +12,6 @@ use core::pin::Pin;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
-use arch_x86_vm_bindings as vm_bindings;
 use debug::{ltracef, ltracef_level};
 use id_allocator::IdAllocator;
 use kprint::kprintln;
@@ -175,7 +174,9 @@ pub const X86_KERNEL_KASAN_PD_FLAGS: u64 = aspace_bindings::kX86KernelKasanPdFla
 
 /// Assumed compile-time number of active virtual address bits on x86-64.
 const X86_VADDR_BITS: u8 = 48;
-zr::static_assert!(X86_VADDR_BITS == vm_bindings::kX86VAddrBits);
+zr::static_assert!(
+    super::vm::X86_CANONICAL_ADDRESS_MASK == !((1usize << (X86_VADDR_BITS - 1)) - 1)
+);
 
 /// Sentinel PCID indicating no dedicated PCID is assigned (also used by the kernel aspace).
 const MMU_X86_UNUSED_PCID: u16 = 0;
@@ -1894,11 +1895,31 @@ impl X86ArchVmAspace {
     /// Returns a pinned reference to the inline [`X86ArchVmAspace`] backing a C++ `ArchVmAspace`.
     #[inline]
     pub(super) fn from_arch_aspace(aspace: Pin<&ArchVmAspace>) -> Pin<&Self> {
-        // SAFETY: `ArchVmAspace::x86_state_ptr`'s safety-usable invariant guarantees the returned
-        // pointer is non-null, aligned to `align_of::<Self>()`, and points to the live,
-        // initialized, structurally pinned inline `X86ArchVmAspace` subobject valid for the
-        // lifetime of `aspace`.
-        unsafe { Pin::new_unchecked(&*aspace.get_ref().x86_state_ptr().cast::<Self>()) }
+        // Per `ArchVmAspace::x86_state_ptr`'s `# Safety-usable invariant`, the returned pointer
+        // lies at byte offset `size_of::<usize>()` within `ArchVmAspace`; check that `Self` fits
+        // there and is suitably aligned by the enclosing allocation.
+        zr::static_assert!(
+            size_of::<ArchVmAspace>() >= size_of::<usize>() + size_of::<X86ArchVmAspace>()
+        );
+        zr::static_assert!(align_of::<ArchVmAspace>() >= align_of::<X86ArchVmAspace>());
+        zr::static_assert!(align_of::<X86ArchVmAspace>() <= size_of::<usize>());
+
+        let ptr = aspace.x86_state_ptr().cast::<Self>();
+        // SAFETY: `ArchVmAspace::x86_state_ptr`'s `# Safety-usable invariant` guarantees `ptr` is
+        // non-null, aligned to `align_of::<Self>()`, carries provenance over the enclosing
+        // `ArchVmAspace` allocation derived from `self.opaque`'s `UnsafeCell`, is dereferenceable
+        // for reads of `size_of::<Self>()` bytes for the lifetime of `aspace`, points to a live,
+        // initialized `Self`, and has no `&mut Self` aliases (all post-construction mutation uses
+        // interior mutability). The `zr::static_assert!`s above independently verify `Self`'s size
+        // and alignment against the documented `size_of::<usize>()` offset.
+        let state: &Self = unsafe { &*ptr };
+        // SAFETY: `&Self` is a standard shared reference whose `Deref` implementation returns the
+        // same pointee without moving it. `aspace: Pin<&ArchVmAspace>` and
+        // `ArchVmAspace::x86_state_ptr`'s `# Safety-usable invariant` guarantee that the inline
+        // `Self` subobject is structurally pinned inside the non-movable C++ `X86ArchVmAspace` and
+        // will not be moved or deallocated without `~X86ArchVmAspace` running
+        // `rust_x86_aspace_destruct`.
+        unsafe { Pin::new_unchecked(state) }
     }
 
     /// Returns a pinned reference to this address space's embedded [`IoBitmap`].

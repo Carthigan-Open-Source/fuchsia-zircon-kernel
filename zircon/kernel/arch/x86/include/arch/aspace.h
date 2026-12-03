@@ -8,11 +8,9 @@
 #ifndef ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_ASPACE_H_
 #define ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_ASPACE_H_
 
-#include <lib/page/size.h>
 #include <zircon/types.h>
 
 #include <arch/x86/aspace-constants.h>
-#include <arch/x86/mmu.h>
 #include <kernel/ffi.h>
 #include <vm/arch_vm_aspace.h>
 
@@ -143,20 +141,9 @@ class X86ArchVmAspace final : public ArchVmAspaceInterface {
 
   paddr_t arch_table_phys() const override { return rust_x86_aspace_arch_table_phys(rust_aspace_); }
 
-  const X86AspaceState& rust_aspace() const { return rust_aspace_; }
-
   static void ContextSwitch(X86ArchVmAspace* from, X86ArchVmAspace* to) {
     rust_x86_aspace_context_switch(from ? &from->rust_aspace_ : nullptr,
                                    to ? &to->rust_aspace_ : nullptr);
-  }
-
-  static constexpr vaddr_t NextUserPageTableOffset(vaddr_t va) {
-    // This logic only works for 'regular' page sizes that match the hardware page sizes.
-    static_assert(kPageShift == 12 || kPageShift == 21);
-
-    const uint pt_bits = 9;
-    const uint page_pt_shift = kPageShift + pt_bits;
-    return ((va >> page_pt_shift) + 1) << page_pt_shift;
   }
 
  private:
@@ -165,6 +152,11 @@ class X86ArchVmAspace final : public ArchVmAspaceInterface {
   // operation forwards to `rust_x86_aspace_*`.
   X86AspaceState rust_aspace_;
 };
+
+// `ArchVmAspace::x86_state_ptr()` in Rust relies on `rust_aspace_` immediately following the vptr.
+static_assert(sizeof(ArchVmAspaceInterface) == sizeof(void*));
+static_assert(sizeof(X86ArchVmAspace) == sizeof(void*) + sizeof(X86AspaceState));
+static_assert(alignof(X86AspaceState) <= alignof(void*));
 
 class X86VmICacheConsistencyManager final : public ArchVmICacheConsistencyManagerInterface {
  public:

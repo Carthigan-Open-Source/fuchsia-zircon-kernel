@@ -636,9 +636,10 @@ impl ArchVmAspace {
     ///   root page table without touching VMID allocation).
     #[cfg(target_arch = "aarch64")]
     pub unsafe fn arch_set_asid(&self, asid: u16) {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace`, and the caller upholds the
-        // synchronization, guest stage-2 state, EL2/VHE, and VMID validity preconditions.
-        unsafe { bindings::cpp_arch_vm_aspace_arch_set_asid(self.as_ffi_ptr(), asid) }
+        // SAFETY: The caller upholds the synchronization, guest stage-2 state, EL2/VHE, and VMID
+        // validity preconditions documented above, which are the preconditions of
+        // `ArmArchVmAspace::arch_set_asid`.
+        unsafe { self.arm_aspace().arch_set_asid(asid) };
     }
 
     // TODO(https://fxbug.dev/565800638): Remove this temporary bridge once `ArchVmAspace` is
@@ -647,14 +648,50 @@ impl ArchVmAspace {
     ///
     /// # Safety-usable invariant
     ///
-    /// On `x86_64`, the returned pointer is guaranteed to be non-null, aligned to
-    /// `align_of::<X86ArchVmAspace>()`, and pointing to the live, initialized, structurally
-    /// pinned inline `X86ArchVmAspace` subobject valid for the lifetime of `&self`.
+    /// On `x86_64`, the returned pointer is guaranteed to:
+    ///
+    /// - Lie at byte offset `size_of::<usize>()` within `self`'s `ArchVmAspace` allocation.
+    /// - Be non-null, aligned to `align_of::<X86ArchVmAspace>()`, and carry provenance derived from
+    ///   `self.opaque`'s `UnsafeCell` over that single live allocation, making it dereferenceable
+    ///   for reads of `size_of::<X86ArchVmAspace>()` bytes for the lifetime of `self`.
+    /// - Point to the live, initialized, structurally pinned inline `X86ArchVmAspace` subobject
+    ///   (constructed in place by `X86ArchVmAspace`'s C++ constructor before `self` exists, kept
+    ///   non-movable and pinned for the lifetime of `self`, and dropped in place by
+    ///   `rust_x86_aspace_destruct` in `~X86ArchVmAspace`).
+    /// - Have no `&mut X86ArchVmAspace` aliases after construction: all post-construction mutation
+    ///   uses interior mutability for the lifetime of `self`.
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    pub fn x86_state_ptr(&self) -> *const core::ffi::c_void {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace` (`X86ArchVmAspace`).
-        unsafe { bindings::cpp_x86_arch_aspace_state(self.as_ffi_ptr()) }
+    pub fn x86_state_ptr(self: core::pin::Pin<&Self>) -> *const core::ffi::c_void {
+        zr::static_assert!(core::mem::size_of::<usize>() == core::mem::size_of::<*const ()>());
+        zr::static_assert!(core::mem::size_of::<ArchVmAspace>() > core::mem::size_of::<usize>());
+        zr::static_assert!(core::mem::align_of::<ArchVmAspace>() >= core::mem::size_of::<usize>());
+        // SAFETY: `self.opaque` is a `zr::Opaque<bindings::ArchVmAspace>` (`UnsafeCell`), so
+        // `self.get_ref().opaque.get()` carries provenance over the entire `ArchVmAspace`
+        // allocation. `size_of::<usize>()` (`== size_of::<*const ()>()`) fits in `isize`, and the
+        // preceding `zr::static_assert!` guarantees adding `size_of::<usize>()` bytes stays within
+        // that single live `ArchVmAspace` allocation without wrapping the address space. Under the
+        // Itanium C++ ABI, the primary base class `ArchVmAspaceInterface`'s vptr sits at offset 0;
+        // `aspace.h` verifies `sizeof(ArchVmAspaceInterface) == sizeof(void*)` and
+        // `sizeof(X86ArchVmAspace) == sizeof(void*) + sizeof(X86AspaceState)` with
+        // `alignof(X86AspaceState) <= alignof(void*)`, so `rust_aspace_` sits immediately after the
+        // vptr at offset `size_of::<usize>()`. `x86/src/mmu.rs` asserts
+        // `size_of::<X86ArchVmAspace>() <= kX86ArchVmAspaceStateSize` (an upper bound under
+        // `WITH_LOCK_DEP`) and `align_of::<X86ArchVmAspace>() == kX86ArchVmAspaceStateAlign`, so
+        // the offset pointer is aligned for `X86ArchVmAspace` and valid for
+        // `size_of::<X86ArchVmAspace>()` bytes. Every live `ArchVmAspace` initializes
+        // `X86ArchVmAspace` in place before `self` exists, keeps it non-movable and pinned until
+        // `~X86ArchVmAspace` invokes `rust_x86_aspace_destruct`, and mutates it only through
+        // interior mutability.
+        unsafe {
+            self.get_ref()
+                .opaque
+                .get()
+                .cast::<u8>()
+                .add(core::mem::size_of::<usize>())
+                .cast::<core::ffi::c_void>()
+                .cast_const()
+        }
     }
 
     /// Returns the ASID or VMID associated with this address space.
@@ -663,10 +700,16 @@ impl ArchVmAspace {
         self.arm_aspace().arch_asid()
     }
 
+    /// Returns the user virtual address at which the page table following the one covering `va`
+    /// starts.
     #[inline(always)]
-    pub fn next_user_page_table_offset(va: usize) -> usize {
-        // SAFETY: This has no preconditions.
-        unsafe { bindings::cpp_arch_vm_aspace_next_user_page_table_offset(va) }
+    pub const fn next_user_page_table_offset(va: usize) -> usize {
+        // Work out the virtual address the next page table would start at by first masking the va
+        // down to determine its index, then adding 1 and turning it back into a virtual address.
+        // This assumes user mappings use the kernel's base page size, which every architecture
+        // asserts (e.g. `MMU_USER_PAGE_SIZE_SHIFT == page::SHIFT` on arm64).
+        const PAGE_PT_SHIFT: usize = ::page::SHIFT + ::page::TABLE_LEVEL_SHIFT;
+        ((va >> PAGE_PT_SHIFT) + 1) << PAGE_PT_SHIFT
     }
 
     /// Switches the user MMU hardware context of the current CPU from `from` to `to`, where `None`
@@ -752,8 +795,8 @@ impl ArchVmAspace {
         // `size_of::<ArchVmAspace>() >= size_of::<usize>() + size_of::<ArmArchVmAspace>()`
         // `static_assert!`), and has valid provenance over `rust_aspace_` derived from
         // `self.opaque`'s `UnsafeCell`. Every live `ArchVmAspace` initializes `ArmArchVmAspace` in
-        // place via `ArmArchVmAspace`'s C++ constructors (`rust_arm64_aspace_construct` /
-        // `rust_arm64_aspace_construct_flags`, including via `cpp_arch_vm_aspace_construct` and
+        // place via `ArmArchVmAspace`'s C++ constructor (`rust_arm64_aspace_construct_flags`,
+        // including via `cpp_arch_vm_aspace_construct` and
         // `VmAspace::kernel_aspace()`) before `&self` exists, keeps it live and unmoved until
         // destruction, and uses interior mutability for all mutable state.
         unsafe { &*ptr }

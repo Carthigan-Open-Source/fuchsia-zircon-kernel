@@ -27,28 +27,6 @@
 #include <zircon/tls.h>
 
 #include <arch/arm64/registers.h>
-#include <arch/kernel_aspace.h>
-
-// Bit 63 of the data_fault_resume field is used to indicate whether a data fault should first
-// handle the fault, or immediately return the resume location. The 63'rd bit is selected as this
-// bit is invariant over all kernel addresses.
-static constexpr uint64_t ARM64_DFR_RUN_FAULT_HANDLER_BIT = 63;
-// Check that the fault handler bit would always be 1 for a kernel address.
-static_assert(((KERNEL_ASPACE_BASE >> ARM64_DFR_RUN_FAULT_HANDLER_BIT) & 1) == 1 &&
-                  ((KERNEL_ASPACE_SIZE - 1) & KERNEL_ASPACE_BASE) == 0,
-              "DFR fault handler bit not invariant over kernel addresses");
-
-// Bit 62 of the data_fault_resume field is used to indicate whether an access fault should first
-// handle the fault, or immediately return the resume location. The 62nd bit is selected as this
-// bit is also invariant over all kernel addresses. Note that this bit should only be set to 0 if
-// the ARM64_DFR_RUN_FAULT_HANDLER_BIT is also set to 0. In other words, callers cannot capture
-// only access faults; they must either capture both page and access faults, capture only page
-// faults, or capture no faults at all.
-static constexpr uint64_t ARM64_DFR_RUN_ACCESS_FAULT_HANDLER_BIT = 62;
-// Check that the access fault handler bit would always be 1 for a kernel address.
-static_assert(((KERNEL_ASPACE_BASE >> ARM64_DFR_RUN_ACCESS_FAULT_HANDLER_BIT) & 1) == 1 &&
-                  ((KERNEL_ASPACE_SIZE - 1) & KERNEL_ASPACE_BASE) == 0,
-              "DFR access fault handler bit not invariant over kernel addresses");
 
 struct fpstate {
   // align the save state on a 16 byte offset to optimally handle vector load/stores
@@ -94,9 +72,9 @@ struct arch_thread {
   uintptr_t* shadow_call_sp;
 
   // If non-NULL, address to return to on data fault. Additionally the
-  // ARM64_DFR_RUN_FAULT_HANDLER_BIT controls whether the fault handler is invoked or not. If not
-  // invoked resume is called with iframe_t::r[1] = fault address and iframe_t::r[2] = page fault
-  // flags.
+  // ARM64_DFR_RUN_FAULT_HANDLER_BIT (defined in src/exceptions.rs) controls whether the fault
+  // handler is invoked or not. If not invoked resume is called with iframe_t::r[1] = fault address
+  // and iframe_t::r[2] = page fault flags.
   uint64_t data_fault_resume;
 
   // User mode's TPIDR and TPIDRRO.

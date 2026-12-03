@@ -26,10 +26,13 @@ const LOCAL_TRACE: u32 = 0;
 /// Architecture-specific saved normal mode state for aarch64.
 ///
 /// Saves the normal mode `tpidr_el0` and `tpidrro_el0` system registers across restricted entry.
-pub type ArchSavedNormalState = arm64_restricted_bindings::ArchSavedNormalState;
-
-zr::static_assert!(core::mem::size_of::<ArchSavedNormalState>() == 16);
-zr::static_assert!(core::mem::align_of::<ArchSavedNormalState>() == 8);
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ArchSavedNormalState {
+    /// Restricted Mode EL0 has its own TPIDR so we must save/restore Normal Mode's.
+    tpidr_el0: u64,
+    /// Also save/restore TPIDRRO_EL0, as Restricted Mode EL0 mirrors TPIDR_EL0.
+    tpidrro_el0: u64,
+}
 
 /// Validate that the restricted state is safe and well-formed before entering restricted mode.
 ///

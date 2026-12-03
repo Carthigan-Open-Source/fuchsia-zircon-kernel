@@ -16,13 +16,9 @@
 // applied in the following routines.
 
 // LINT.IfChange(riscv64_current_thread)
-static inline ktl::byte* arch_get_current_compiler_thread_pointer() {
-  return static_cast<ktl::byte*>(__builtin_thread_pointer());
-}
-
 // Use the cpu local thread context pointer to store current_thread.
 static inline Thread* arch_get_current_thread() {
-  ktl::byte* tp = arch_get_current_compiler_thread_pointer();
+  ktl::byte* tp = static_cast<ktl::byte*>(__builtin_thread_pointer());
 
   // The Thread structure isn't standard layout, but it's "POD enough"
   // for us to rely on computing this member offset via offsetof.
@@ -32,13 +28,6 @@ static inline Thread* arch_get_current_thread() {
 #pragma GCC diagnostic pop
 
   return reinterpret_cast<Thread*>(tp);
-}
-
-static inline void arch_set_current_thread(Thread* t) {
-  // m(*t) to prevent compiler reordering across the setting, ensuring all
-  // previous stores to `t` (e.g., initialization) have completed before
-  // installation.
-  __asm__("mv tp, %0" : : "r"(&t->arch().thread_pointer_location), "m"(*t));
 }
 // LINT.ThenChange(//zircon/kernel/arch/riscv64/src/thread.rs:riscv64_current_thread)
 

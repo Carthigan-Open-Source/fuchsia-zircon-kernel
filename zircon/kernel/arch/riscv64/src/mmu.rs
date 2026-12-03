@@ -1123,20 +1123,23 @@ fn page_table_is_clear(page_table: &[Pte; NUM_PAGE_TABLE_ENTRIES]) -> bool {
     first_used_page_table_entry(page_table).is_none()
 }
 
-/// Address space type classification matching Riscv64AspaceType.
+/// Address space type classification.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub enum AspaceType {
-    User = 0,
-    Kernel = 1,
-    Guest = 2,
+enum AspaceType {
+    /// Userspace address space.
+    User,
+    /// Kernel address space.
+    Kernel,
+    /// Second-stage address space.
+    Guest,
 }
 
 impl AspaceType {
-    const fn from_flags(mmu_flags: u32) -> Self {
+    const fn from_flags(mmu_flags: ArchMmuFlags) -> Self {
         // Kernel/Guest flags are mutually exclusive. Ensure at most 1 is set.
-        let is_kernel = (mmu_flags & (ARCH_ASPACE_FLAG_KERNEL as u32)) != 0;
-        let is_guest = (mmu_flags & (ARCH_ASPACE_FLAG_GUEST as u32)) != 0;
+        let is_kernel = (mmu_flags & ARCH_ASPACE_FLAG_KERNEL) != 0;
+        let is_guest = (mmu_flags & ARCH_ASPACE_FLAG_GUEST) != 0;
         debug_assert!(!(is_kernel && is_guest));
         if is_kernel {
             AspaceType::Kernel
@@ -2714,11 +2717,6 @@ fn accessed_since_last_check(num_active_cpus: u32, accessed: &AtomicBool, clear:
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_riscv64_aspace_type_from_flags(mmu_flags: u8) -> AspaceType {
-    AspaceType::from_flags(mmu_flags as u32)
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_riscv64_mmu_early_init_percpu() {
     riscv64_mmu_early_init_percpu();
 }
@@ -2808,7 +2806,7 @@ pub struct Riscv64ArchVmAspace {
 
     pub(crate) base: usize,
     pub(crate) size: usize,
-    pub(crate) aspace_type: AspaceType,
+    aspace_type: AspaceType,
     pub(crate) num_active_cpus: core::sync::atomic::AtomicU32,
     pub(crate) accessed_since_last_check: core::sync::atomic::AtomicBool,
     pub(crate) test_page_alloc_func: Option<PageAllocFn>,
@@ -2875,8 +2873,21 @@ impl Riscv64ArchVmAspace {
     /// one of the `Init*` entry points runs.
     ///
     /// # Safety
-    /// `ptr` must be valid for a write of `Self`, suitably aligned, and must not
-    /// move afterwards: the aspace is pinned by its mutex.
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `ptr` is non-null, aligned to `align_of::<Self>()`, valid for exclusive writes of
+    ///   `size_of::<Self>()` bytes within a single live allocation, and remains pinned in place
+    ///   without moving or being deallocated without drop until `core::ptr::drop_in_place(ptr)`
+    ///   runs on it.
+    /// - If `aspace_type == AspaceType::Kernel`, `base == KERNEL_ASPACE_BASE` and
+    ///   `size == KERNEL_ASPACE_SIZE` (only checked with `debug_assert!` in `init_aspace`), and
+    ///   this aspace is only initialized once as the global kernel aspace (which aliases
+    ///   `KERNEL_TRANSLATION_TABLE`).
+    /// - If `test_page_alloc_func` is `Some(alloc)`, any call `alloc(0, &mut page, &mut paddr)`
+    ///   returning `0` (`ZX_OK`) must populate `page` with a freshly allocated, exclusively owned,
+    ///   non-loaned, unlinked `vm_page_t` pointer whose physical address `paddr` is page-aligned
+    ///   and mapped in the physmap (`paddr < physmap_size()`).
     unsafe fn init_in_place(
         ptr: *mut Self,
         base: usize,
@@ -3106,17 +3117,40 @@ fn commit_init(aspace: &Riscv64ArchVmAspace, info: &AspaceInitInfo, role: Aspace
 /// Constructs the aspace in the C++ object's `rust_aspace_` storage.
 ///
 /// # Safety
-/// `ptr` must be valid for a write of `Riscv64ArchVmAspace`, suitably aligned, and
-/// must stay put until `rust_riscv64_aspace_destruct` runs on it.
+///
+/// The caller must ensure that:
+///
+/// - `ptr` is non-null, aligned to `align_of::<Riscv64ArchVmAspace>()`, valid for exclusive writes
+///   of `size_of::<Riscv64ArchVmAspace>()` bytes within a single live allocation, and remains
+///   pinned in place without moving or being deallocated without drop until
+///   `rust_riscv64_aspace_destruct` is called on it.
+/// - `ARCH_ASPACE_FLAG_KERNEL` and `ARCH_ASPACE_FLAG_GUEST` are not both set in `mmu_flags`
+///   (`AspaceType::from_flags` checks this only with `debug_assert!`, so setting both in release
+///   builds selects `AspaceType::Kernel` and aliases `KERNEL_TRANSLATION_TABLE`).
+/// - If `ARCH_ASPACE_FLAG_KERNEL` is set in `mmu_flags`, `base == KERNEL_ASPACE_BASE` and
+///   `size == KERNEL_ASPACE_SIZE` (checked only with `debug_assert!` in `init_aspace`), and the
+///   aspace is only initialized once as the global kernel aspace.
+/// - For user aspaces, either `(base, size)` is page-aligned and satisfies
+///   `is_user_base_size_valid(base, size)` without overflow, or `(base, size) == (0, 0)` when the
+///   aspace will only be initialized as a unified aspace via `rust_riscv64_aspace_init_unified`.
+/// - If `paf` is `Some(alloc)`, it satisfies [`Riscv64ArchVmAspace::init_in_place`]'s page
+///   allocation preconditions (returning freshly allocated, exclusively owned, non-loaned,
+///   unlinked `vm_page_t` pointers with page-aligned physmap-mapped physical addresses).
+// SAFETY: `rust_riscv64_aspace_construct` is a unique linker symbol matching `<arch/aspace.h>`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_construct(
+unsafe extern "C" fn rust_riscv64_aspace_construct(
     ptr: *mut Riscv64ArchVmAspace,
     base: usize,
     size: usize,
-    aspace_type: AspaceType,
+    mmu_flags: ArchMmuFlags,
     paf: Option<PageAllocFn>,
 ) {
-    // SAFETY: per this function's contract.
+    let aspace_type = AspaceType::from_flags(mmu_flags);
+    // SAFETY: Caller guarantees `ptr` is non-null, aligned, exclusively writable, pinned storage
+    // for `Riscv64ArchVmAspace` until `rust_riscv64_aspace_destruct`, upholds the `mmu_flags`
+    // mutual-exclusivity and `(base, size)` preconditions (so `AspaceType::Kernel` only arises for
+    // the global kernel aspace with valid kernel bounds), and upholds `paf`'s allocation contract,
+    // discharging every precondition of `Riscv64ArchVmAspace::init_in_place`.
     unsafe { Riscv64ArchVmAspace::init_in_place(ptr, base, size, aspace_type, paf) }
 }
 
@@ -3461,17 +3495,6 @@ pub unsafe extern "C" fn rust_riscv64_aspace_pick_spot(
     // (VmAddressRegion::alloc_spot_locked_region) treats anything outside the gap as
     // an allocation failure and panics, so this must return a usable address.
     (base + page::SIZE - 1) & !PAGE_MASK
-}
-
-/// # Safety
-/// `ptr` must be the `rust_aspace_` of a `Riscv64ArchVmAspace` whose `Init*()`
-/// succeeded and which has not been destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_asid(ptr: *const Riscv64ArchVmAspace) -> u16 {
-    // SAFETY: per this function's contract, `ptr` is the `rust_aspace_` storage of a
-    // `Riscv64ArchVmAspace` whose `Init*()` succeeded and which is not yet destroyed.
-    let aspace = unsafe { &*ptr };
-    aspace.asid.load(Ordering::Relaxed)
 }
 
 /// # Safety
@@ -3846,6 +3869,41 @@ mod tests {
         assert_true!(cm.full_flush);
     }
 
+    /// RAII guard ensuring a stack-allocated `Riscv64ArchVmAspace` is always destroyed and dropped
+    /// in place before its backing `MaybeUninit` leaves scope, upholding Rust's `Pin` drop
+    /// guarantee even on early return from `assert_*!` macros.
+    struct TestAspaceGuard {
+        ptr: *mut Riscv64ArchVmAspace,
+        destroyed: bool,
+    }
+
+    impl TestAspaceGuard {
+        /// Tears down the address space and marks it destroyed so `Drop` only runs `destruct`.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure `self.ptr` is inactive and has all mappings unmapped.
+        unsafe fn destroy(&mut self) -> Result<(), Status> {
+            self.destroyed = true;
+            // SAFETY: `self.ptr` points to the live `Riscv64ArchVmAspace` owned by this guard.
+            unsafe { rust_riscv64_aspace_destroy(self.ptr) }
+        }
+    }
+
+    impl Drop for TestAspaceGuard {
+        fn drop(&mut self) {
+            if !self.destroyed {
+                // SAFETY: `self.ptr` points to the live `Riscv64ArchVmAspace` owned by this guard;
+                // `destroy` is a no-op if `init` never succeeded.
+                let _ = unsafe { rust_riscv64_aspace_destroy(self.ptr) };
+            }
+            // SAFETY: `self.ptr` was constructed via `rust_riscv64_aspace_construct`, is
+            // exclusively owned by this guard, and is dropped here exactly once before its backing
+            // `MaybeUninit` goes out of scope.
+            unsafe { rust_riscv64_aspace_destruct(self.ptr) };
+        }
+    }
+
     /// Test `ExistingEntryAction::Upgrade` read-only flush behavior.
     #[test]
     fn test_upgrade_ro_output_addr_bbm() {
@@ -3863,16 +3921,19 @@ mod tests {
         let mut storage = core::mem::MaybeUninit::<Riscv64ArchVmAspace>::uninit();
         let ptr = storage.as_mut_ptr();
         // SAFETY: `ptr` points to aligned stack storage that stays pinned in `storage` until
-        // `rust_riscv64_aspace_destruct` drops it below.
+        // `aspace_guard` (declared immediately below, so dropped before `storage`) runs
+        // `rust_riscv64_aspace_destruct`; flags are 0 (user) with a valid user range and
+        // `paf = None`.
         unsafe {
             rust_riscv64_aspace_construct(
                 ptr,
                 USER_ASPACE_BASE,
                 USER_ASPACE_SIZE,
-                AspaceType::User,
+                0, // No ARCH_ASPACE_FLAG_* bits: a user aspace.
                 None,
             );
         }
+        let mut aspace_guard = TestAspaceGuard { ptr, destroyed: false };
         // SAFETY: `ptr` was just constructed above and is never switched onto any hart.
         assert_ok!(unsafe { rust_riscv64_aspace_init(ptr) });
         let init_paddrs = [pa0, pa1];
@@ -3969,8 +4030,9 @@ mod tests {
         // SAFETY: `ptr` is local and inactive; unmap both pages, destroy, and drop.
         let unmap_res = unsafe { rust_riscv64_aspace_unmap(ptr, VA, 2, ARCH_UNMAP_OPTION_NONE) };
         expect_ok!(unmap_res);
-        expect_ok!(unsafe { rust_riscv64_aspace_destroy(ptr) });
-        unsafe { rust_riscv64_aspace_destruct(ptr) };
+        // SAFETY: `ptr` is local and inactive with both test pages unmapped.
+        expect_ok!(unsafe { aspace_guard.destroy() });
+        drop(aspace_guard);
         if unmap_res.is_ok() {
             // SAFETY: `page0` and `page1` were allocated exclusively for this test and unmapped.
             unsafe {
@@ -4009,16 +4071,19 @@ mod tests {
         let mut storage = core::mem::MaybeUninit::<Riscv64ArchVmAspace>::uninit();
         let ptr = storage.as_mut_ptr();
         // SAFETY: `ptr` points to aligned stack storage that stays pinned in `storage` until
-        // `rust_riscv64_aspace_destruct` drops it below.
+        // `aspace_guard` (declared immediately below, so dropped before `storage`) runs
+        // `rust_riscv64_aspace_destruct`; flags are 0 (user) with a valid user range and
+        // `paf = None`.
         unsafe {
             rust_riscv64_aspace_construct(
                 ptr,
                 USER_ASPACE_BASE,
                 USER_ASPACE_SIZE,
-                AspaceType::User,
+                0, // No ARCH_ASPACE_FLAG_* bits: a user aspace.
                 None,
             );
         }
+        let mut aspace_guard = TestAspaceGuard { ptr, destroyed: false };
         // SAFETY: `ptr` was just constructed above and is never switched onto any hart.
         assert_ok!(unsafe { rust_riscv64_aspace_init(ptr) });
 
@@ -4073,8 +4138,6 @@ mod tests {
         }
 
         // SAFETY: `ptr` is local and inactive with everything unmapped.
-        expect_ok!(unsafe { rust_riscv64_aspace_destroy(ptr) });
-        // SAFETY: `ptr` was constructed above, is destroyed, and is dropped exactly once.
-        unsafe { rust_riscv64_aspace_destruct(ptr) };
+        expect_ok!(unsafe { aspace_guard.destroy() });
     }
 }

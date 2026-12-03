@@ -24,6 +24,7 @@ const LOCAL_TRACE: u32 = 0;
 
 pub use arch_types_bindings::{GeneralRegsSource, UserEntryState};
 
+// LINT.IfChange(riscv64_context_switch_frame)
 /// Register state layout used by `riscv64_context_switch()`.
 #[repr(C, align(16))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +44,7 @@ struct Riscv64ContextSwitchFrame {
     pub s9: u64,
     pub s10: u64,
 }
+// LINT.ThenChange(//zircon/kernel/arch/riscv64/include/arch/riscv64.h:riscv64_context_switch_frame)
 
 /// Double precision floating point state at context switch time.
 pub type Riscv64FpuState = riscv64_thread_bindings::riscv64_fpu_state;
@@ -58,14 +60,27 @@ const THREAD_POINTER_LOCATION_OFFSET: usize = crate::kernel::thread::ARCH_OFFSET
     + core::mem::offset_of!(ArchThread, __bindgen_anon_1.thread_pointer_location);
 
 const _: () = {
-    assert!(core::mem::size_of::<Riscv64ContextSwitchFrame>() == 112);
+    assert!(
+        core::mem::size_of::<Riscv64ContextSwitchFrame>()
+            == riscv64_thread_bindings::SIZEOF_CONTEXT_SWITCH_FRAME as usize
+    );
     assert!(core::mem::align_of::<Riscv64ContextSwitchFrame>() == 16);
-    assert!(core::mem::offset_of!(Riscv64ContextSwitchFrame, ra) == 0);
-    assert!(core::mem::offset_of!(Riscv64ContextSwitchFrame, tp) == 8);
-    assert!(core::mem::offset_of!(Riscv64ContextSwitchFrame, gp) == 16);
+    assert!(
+        core::mem::offset_of!(Riscv64ContextSwitchFrame, ra)
+            == riscv64_thread_bindings::CONTEXT_SWITCH_FRAME_OFFSET_RA as usize
+    );
+    assert!(
+        core::mem::offset_of!(Riscv64ContextSwitchFrame, tp)
+            == riscv64_thread_bindings::CONTEXT_SWITCH_FRAME_OFFSET_TP as usize
+    );
+    assert!(
+        core::mem::offset_of!(Riscv64ContextSwitchFrame, gp)
+            == riscv64_thread_bindings::CONTEXT_SWITCH_FRAME_OFFSET_GP as usize
+    );
     assert!(core::mem::offset_of!(Riscv64ContextSwitchFrame, s0) == 24);
     assert!(core::mem::offset_of!(Riscv64ContextSwitchFrame, s1) == 32);
     assert!(core::mem::offset_of!(Riscv64ContextSwitchFrame, s2) == 40);
+    assert!(core::mem::offset_of!(Riscv64ContextSwitchFrame, s10) == 104);
 
     assert!(core::mem::size_of::<Riscv64FpuState>() == 264);
     assert!(core::mem::align_of::<Riscv64FpuState>() == 8);

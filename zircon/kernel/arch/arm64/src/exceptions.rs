@@ -19,9 +19,6 @@ use core::mem::{align_of, size_of};
 use core::ptr::with_exposed_provenance;
 
 use arm64_mp_bindings::ARM64_EXCEPTION_FLAG_LOWER_EL;
-use arm64_thread_bindings::{
-    ARM64_DFR_RUN_ACCESS_FAULT_HANDLER_BIT, ARM64_DFR_RUN_FAULT_HANDLER_BIT,
-};
 use debug::ltrace::KernelConsoleWriter;
 use debug::ltracef;
 use kprint::kprint;
@@ -43,7 +40,9 @@ use super::thread::{
 };
 use super::uarch::arm64_uarch_do_spectre_v2_mitigation;
 use super::vm::{detag_ptr, is_user_accessible};
-use super::{GeneralRegsSource, Iframe, arch_copy_from_user};
+use super::{
+    GeneralRegsSource, Iframe, KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE, arch_copy_from_user,
+};
 use crate::arch_rs::ops::num_spinlocks_held;
 use crate::arch_rs::{disable_ints, enable_ints};
 use crate::counters;
@@ -57,6 +56,25 @@ use crate::platform_rs::power::{
 use crate::vm::fault::flag;
 
 const LOCAL_TRACE: u32 = 0;
+
+/// Bit of `data_fault_resume` that indicates whether a data fault should first run the fault
+/// handler, or immediately return to the resume location. Bit 63 is selected as it is invariant
+/// over all kernel addresses.
+pub(super) const ARM64_DFR_RUN_FAULT_HANDLER_BIT: u32 = 63;
+zr::static_assert!(
+    ((KERNEL_ASPACE_BASE >> ARM64_DFR_RUN_FAULT_HANDLER_BIT) & 1) == 1
+        && ((KERNEL_ASPACE_SIZE - 1) & KERNEL_ASPACE_BASE) == 0
+);
+
+/// Bit of `data_fault_resume` that indicates whether an access fault should first run the fault
+/// handler, or immediately return to the resume location. Bit 62 is selected as it is also
+/// invariant over all kernel addresses. This bit should only be 0 if
+/// `ARM64_DFR_RUN_FAULT_HANDLER_BIT` is also 0: callers cannot capture only access faults.
+pub(super) const ARM64_DFR_RUN_ACCESS_FAULT_HANDLER_BIT: u32 = 62;
+zr::static_assert!(
+    ((KERNEL_ASPACE_BASE >> ARM64_DFR_RUN_ACCESS_FAULT_HANDLER_BIT) & 1) == 1
+        && ((KERNEL_ASPACE_SIZE - 1) & KERNEL_ASPACE_BASE) == 0
+);
 
 /// The arch-specific part of an exception's context (`struct arch_exception_context`).
 pub type ArchExceptionContext = arm64_mp_bindings::arch_exception_context;

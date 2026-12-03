@@ -171,7 +171,6 @@ if (toolchain_base_environment == "kernel") {
       "arch_exception_context",
       "syscall_regs_t",
     ]
-    var_allowlist = [ "RISCV64_IFRAME_.*" ]
     explicit_padding = false
     std_derives = [
       "default",
@@ -241,6 +240,13 @@ if (toolchain_base_environment == "kernel") {
       "riscv64_vector_state",
       "zx_riscv64_thread_state_fp_regs_t",
     ]
+
+    # CONTEXT_SWITCH_FRAME_OFFSET_* and SIZEOF_CONTEXT_SWITCH_FRAME come from
+    # arch/riscv64.h, which fpu.h includes.
+    var_allowlist = [
+      "CONTEXT_SWITCH_FRAME_OFFSET_.*",
+      "SIZEOF_CONTEXT_SWITCH_FRAME",
+    ]
     explicit_padding = false
     std_derives = [
       "default",
@@ -285,32 +291,6 @@ if (toolchain_base_environment == "kernel") {
       "SECONDARY_STACK_.*",
     ]
     expect_lints = [ "non_camel_case_types" ]
-  }
-
-  kernel_bindgen_crate("riscv64-restricted-bindings") {
-    headers = [ "include/arch/restricted.h" ]
-    cpp = true
-    non_rust_deps = [ ":headers" ]
-    notice_year = 2026
-    raw_lines = [ "#![no_std]" ]
-    type_allowlist = [ "ArchSavedNormalState" ]
-    explicit_padding = false
-    std_derives = [
-      "default",
-      "eq",
-      "partialeq",
-    ]
-    expect_lints = []
-  }
-
-  kernel_bindgen_crate("arch-riscv64-vm-bindings") {
-    headers = [ "include/arch/vm.h" ]
-    cpp = true
-    non_rust_deps = [ ":headers" ]
-    raw_lines = [ "#![no_std]" ]
-    var_allowlist = [ "kRiscv64CanonicalAddressMask" ]
-    expect_lints = [ "non_upper_case_globals" ]
-    notice_year = 2026
   }
 
   kernel_bindgen_crate("riscv64-aspace-bindings") {
@@ -370,13 +350,11 @@ if (toolchain_base_environment == "kernel") {
       "src/vm.rs",
     ]
     deps = [
-      ":arch-riscv64-vm-bindings",
       ":riscv-sbi-bindings",
       ":riscv64-aspace-bindings",
       ":riscv64-aspace-constants-bindings",
       ":riscv64-mp-bindings",
       ":riscv64-regs-bindings",
-      ":riscv64-restricted-bindings",
       ":riscv64-thread-bindings",
       ":riscv64-user-copy-bindings",
       "hypervisor:hypervisor-rs",

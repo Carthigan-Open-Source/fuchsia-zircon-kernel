@@ -10,10 +10,6 @@
 #ifndef ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_H_
 #define ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_H_
 
-#include <cpuid.h>
-#include <lib/arch/intrin.h>
-#include <stdbool.h>
-#include <stdlib.h>
 #include <sys/types.h>
 #include <zircon/compiler.h>
 #include <zircon/types.h>
@@ -22,24 +18,6 @@
 #include <kernel/cpu.h>
 
 struct iframe_t;
-
-// Currently, we assume at compile time that we are operating in a mode where we
-// have 48 active virtual address bits.  If/when this changes, we need to come
-// back here and rework the code just a bit to handle the multiple possible
-// sizes instead of assuming 48 bits at compile time.
-static constexpr uint8_t kX86VAddrBits = 48;
-
-// The definition of an x86/64 "canonical" address depends on the number of
-// total meaningful virtual address bits.  The canonical address range is
-// divided into two regions; the first where all of the high address bits are 0,
-// and the second where all of the high address bits are 1.  IOW - if the number
-// of meaningful address bits is N, then the bits [N - 1, 63] must all be either
-// 1 or 0.  The lower N - 1 bits may be whatever they want to be.
-//
-// Precompute the mask for the [N - 1, 63] range so we can easily test to see if
-// an address might be a user-mode address ((addr & Mask) == 0), or might be a
-// kernel address ((addr & Mask) == Mask).
-static constexpr uint64_t kX86CanonicalAddressMask = ~((uint64_t{1} << (kX86VAddrBits - 1)) - 1);
 
 struct arch_exception_context {
   struct iframe_t* frame;
@@ -63,30 +41,8 @@ struct arch_exception_context {
 static_assert(sizeof(arch_exception_context) == 32);
 static_assert(alignof(arch_exception_context) == 8);
 
-// Implemented in or called from assembly.
-extern "C" {
-
-#if __has_feature(safe_stack)
-void x86_uspace_entry(const struct iframe_t* iframe, vaddr_t unsafe_sp) __NO_RETURN;
-#else
-void x86_uspace_entry(const struct iframe_t* iframe) __NO_RETURN;
-#endif
-
-void x86_syscall();
-
-}  // extern C
-
 #define IO_BITMAP_BITS 65536
 #define IO_BITMAP_BYTES (IO_BITMAP_BITS / 8)
-#define IO_BITMAP_LONGS (IO_BITMAP_BITS / sizeof(long))
-
-/*
- * Assignment of Interrupt Stack Table entries
- */
-#define NUM_ASSIGNED_IST_ENTRIES 3
-#define NMI_IST_INDEX 1
-#define MCE_IST_INDEX 2
-#define DBF_IST_INDEX 3
 
 /*
  * x86-64 TSS structure
@@ -115,116 +71,7 @@ typedef struct {
 
 typedef tss_64_t tss_t;
 
-static inline void x86_clts() { __asm__ __volatile__("clts"); }
-static inline void x86_hlt() { __asm__ __volatile__("hlt"); }
-static inline void x86_sti() { __asm__ __volatile__("sti"); }
 static inline void x86_cli() { __asm__ __volatile__("cli"); }
-static inline void x86_ltr(uint16_t sel) { __asm__ __volatile__("ltr %%ax" ::"a"(sel)); }
-static inline void x86_lidt(uintptr_t base) { __asm volatile("lidt (%0)" ::"r"(base) : "memory"); }
-static inline void x86_lgdt(uintptr_t base) { __asm volatile("lgdt (%0)" ::"r"(base) : "memory"); }
-
-static inline uint8_t inp(uint16_t _port) {
-  uint8_t rv;
-  __asm__ __volatile__("inb %1, %0" : "=a"(rv) : "dN"(_port));
-  return (rv);
-}
-
-static inline uint16_t inpw(uint16_t _port) {
-  uint16_t rv;
-  __asm__ __volatile__("inw %1, %0" : "=a"(rv) : "dN"(_port));
-  return (rv);
-}
-
-static inline uint32_t inpd(uint16_t _port) {
-  uint32_t rv;
-  __asm__ __volatile__("inl %1, %0" : "=a"(rv) : "dN"(_port));
-  return (rv);
-}
-
-static inline void outp(uint16_t _port, uint8_t _data) {
-  __asm__ __volatile__("outb %1, %0" : : "dN"(_port), "a"(_data));
-}
-
-static inline void outpw(uint16_t _port, uint16_t _data) {
-  __asm__ __volatile__("outw %1, %0" : : "dN"(_port), "a"(_data));
-}
-
-static inline void outpd(uint16_t _port, uint32_t _data) {
-  __asm__ __volatile__("outl %1, %0" : : "dN"(_port), "a"(_data));
-}
-
-static inline void cpuid(uint32_t sel, uint32_t* a, uint32_t* b, uint32_t* c, uint32_t* d) {
-  __cpuid(sel, *a, *b, *c, *d);
-}
-
-/* cpuid wrapper with ecx set to a second argument */
-static inline void cpuid_c(uint32_t sel, uint32_t sel_c, uint32_t* a, uint32_t* b, uint32_t* c,
-                           uint32_t* d) {
-  __cpuid_count(sel, sel_c, *a, *b, *c, *d);
-}
-
-static inline ulong x86_get_cr3() {
-  ulong rv;
-
-  __asm__ __volatile__("mov %%cr3, %0" : "=r"(rv));
-  return rv;
-}
-
-static inline void x86_set_cr3(ulong in_val) {
-  __asm__ __volatile__("mov %0,%%cr3 \n\t" : : "r"(in_val));
-}
-
-static inline ulong x86_get_cr0() {
-  ulong rv;
-
-  __asm__ __volatile__("mov %%cr0, %0 \n\t" : "=r"(rv));
-  return rv;
-}
-
-static inline ulong x86_get_cr4() {
-  ulong rv;
-
-  __asm__ __volatile__("mov %%cr4, %0 \n\t" : "=r"(rv));
-  return rv;
-}
-
-static inline void x86_set_cr0(ulong in_val) {
-  __asm__ __volatile__("mov %0,%%cr0 \n\t" : : "r"(in_val));
-}
-
-static inline void x86_set_cr4(ulong in_val) {
-  __asm__ __volatile__("mov %0,%%cr4 \n\t" : : "r"(in_val));
-}
-
-static inline uint64_t read_msr(uint32_t msr_id) {
-  uint32_t msr_read_val_lo;
-  uint32_t msr_read_val_hi;
-
-  __asm__ __volatile__("rdmsr \n\t" : "=a"(msr_read_val_lo), "=d"(msr_read_val_hi) : "c"(msr_id));
-
-  return ((uint64_t)msr_read_val_hi << 32) | msr_read_val_lo;
-}
-
-static inline uint32_t read_msr32(uint32_t msr_id) {
-  uint32_t msr_read_val;
-
-  __asm__ __volatile__("rdmsr \n\t" : "=a"(msr_read_val) : "c"(msr_id) : "rdx");
-
-  return msr_read_val;
-}
-
-// Implemented in assembly.
-extern "C" zx_status_t read_msr_safe(uint32_t msr_id, uint64_t* val);
-
-static inline void write_msr(uint32_t msr_id, uint64_t msr_write_val) {
-  __asm__ __volatile__("wrmsr \n\t"
-                       :
-                       : "c"(msr_id), "a"(msr_write_val & 0xffffffff), "d"(msr_write_val >> 32));
-}
-
-// Write value |val| into MSR |msr_id|. Returns ZX_OK if the write was successful or
-// a non-Ok status if the write failed because we received a #GP fault.
-zx_status_t write_msr_safe(uint32_t msr_id, uint64_t val);
 
 static inline uint64_t x86_read_gs_offset64(uintptr_t offset) {
   uint64_t ret;
@@ -273,92 +120,5 @@ static inline void x86_restore_flags(uint64_t flags) {
       "popfq" ::"g"(flags)
       : "memory", "cc");
 }
-
-static inline void inprep(uint16_t _port, uint8_t* _buffer, uint32_t _reads) {
-  __asm__ __volatile__(
-      "pushfq \n\t"
-      "cli \n\t"
-      "cld \n\t"
-      "rep insb \n\t"
-      "popfq \n\t"
-      :
-      : "d"(_port), "D"(_buffer), "c"(_reads));
-}
-
-static inline void outprep(uint16_t _port, uint8_t* _buffer, uint32_t _writes) {
-  __asm__ __volatile__(
-      "pushfq \n\t"
-      "cli \n\t"
-      "cld \n\t"
-      "rep outsb \n\t"
-      "popfq \n\t"
-      :
-      : "d"(_port), "S"(_buffer), "c"(_writes));
-}
-
-static inline void inpwrep(uint16_t _port, uint16_t* _buffer, uint32_t _reads) {
-  __asm__ __volatile__(
-      "pushfq \n\t"
-      "cli \n\t"
-      "cld \n\t"
-      "rep insw \n\t"
-      "popfq \n\t"
-      :
-      : "d"(_port), "D"(_buffer), "c"(_reads));
-}
-
-static inline void outpwrep(uint16_t _port, uint16_t* _buffer, uint32_t _writes) {
-  __asm__ __volatile__(
-      "pushfq \n\t"
-      "cli \n\t"
-      "cld \n\t"
-      "rep outsw \n\t"
-      "popfq \n\t"
-      :
-      : "d"(_port), "S"(_buffer), "c"(_writes));
-}
-
-static inline void inpdrep(uint16_t _port, uint32_t* _buffer, uint32_t _reads) {
-  __asm__ __volatile__(
-      "pushfq \n\t"
-      "cli \n\t"
-      "cld \n\t"
-      "rep insl \n\t"
-      "popfq \n\t"
-      :
-      : "d"(_port), "D"(_buffer), "c"(_reads));
-}
-
-static inline void outpdrep(uint16_t _port, uint32_t* _buffer, uint32_t _writes) {
-  __asm__ __volatile__(
-      "pushfq \n\t"
-      "cli \n\t"
-      "cld \n\t"
-      "rep outsl \n\t"
-      "popfq \n\t"
-      :
-      : "d"(_port), "S"(_buffer), "c"(_writes));
-}
-
-// Implemented in assembly.
-extern "C" {
-
-void x86_monitor(volatile void* addr);
-
-// Enable interrupts and mwait this processor. Requires interrupts are disabled on entry.
-//
-// |hints| is used to specify which C-state the processor should enter when
-// MWAIT is called.
-// See Table 4-11 in the "Intel 64 and IA-32 Architectures Software Developer's
-// Manual, Vol 2B" for encoding.
-void x86_enable_ints_and_mwait(uint32_t hints);
-
-// Enable interrupts and halt this processor. Requires interrupts are disabled on entry.
-void x86_enable_ints_and_hlt();
-
-void mds_buff_overwrite();
-void x86_ras_fill();
-
-}  // extern C
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_H_

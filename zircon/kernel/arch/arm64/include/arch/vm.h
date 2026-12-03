@@ -17,12 +17,6 @@ static inline bool is_kernel_address(vaddr_t va) {
           va - (vaddr_t)KERNEL_ASPACE_BASE < (vaddr_t)KERNEL_ASPACE_SIZE);
 }
 
-static inline constexpr uint8_t kHighVABit = 55;
-static inline constexpr uint64_t kUserBitMask = UINT64_C(1) << kHighVABit;
 static inline constexpr uint64_t kTbiBit = 56;
-static inline constexpr uint64_t kTbiMask = ~((UINT64_C(1) << kTbiBit) - 1);
-
-// This address refers to userspace if bit 55 is zero.
-static inline bool is_user_accessible(vaddr_t va) { return (va & kUserBitMask) == 0; }
 
 #endif  // ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_VM_H_

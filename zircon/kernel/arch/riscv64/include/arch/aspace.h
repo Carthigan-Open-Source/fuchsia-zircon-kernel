@@ -9,19 +9,11 @@
 
 // RISC-V arch-specific declarations for VmAspace implementation.
 
-#include <lib/page/size.h>
 #include <zircon/types.h>
 
 #include <arch/riscv64/aspace-constants.h>
-#include <arch/riscv64/mmu.h>
 #include <kernel/ffi.h>
 #include <vm/arch_vm_aspace.h>
-
-enum class Riscv64AspaceType : uint8_t {
-  kUser,    // Userspace address space.
-  kKernel,  // Kernel address space.
-  kGuest,   // Second-stage address space.
-};
 
 using Riscv64AspaceState =
     OpaqueStorage<kRiscv64ArchVmAspaceStateSize, kRiscv64ArchVmAspaceStateAlign>;
@@ -31,7 +23,7 @@ using Riscv64ICacheState = OpaqueStorage<kRiscv64VmICacheConsistencyManagerState
 // Every `aspace` argument is the C++ object's `rust_aspace_` storage.
 extern "C" {
 void rust_riscv64_aspace_construct(Riscv64AspaceState* aspace, size_t base, size_t size,
-                                   Riscv64AspaceType type,
+                                   arch_mmu_flags_t mmu_flags,
                                    ArchVmAspaceInterface::page_alloc_fn_t paf);
 void rust_riscv64_aspace_destruct(Riscv64AspaceState* aspace);
 zx_status_t rust_riscv64_aspace_destroy(Riscv64AspaceState* aspace);
@@ -53,7 +45,6 @@ zx_status_t rust_riscv64_aspace_mark_accessed(Riscv64AspaceState* aspace, size_t
 zx_status_t rust_riscv64_aspace_query(Riscv64AspaceState* aspace, size_t vaddr, paddr_t* paddr,
                                       arch_mmu_flags_t* mmu_flags);
 paddr_t rust_riscv64_aspace_arch_table_phys(const Riscv64AspaceState* aspace);
-uint16_t rust_riscv64_aspace_asid(const Riscv64AspaceState* aspace);
 zx_status_t rust_riscv64_aspace_init(Riscv64AspaceState* aspace);
 zx_status_t rust_riscv64_aspace_init_shared(Riscv64AspaceState* aspace);
 zx_status_t rust_riscv64_aspace_init_restricted(Riscv64AspaceState* aspace);
@@ -63,7 +54,6 @@ void rust_riscv64_aspace_context_switch(Riscv64AspaceState* old, Riscv64AspaceSt
 bool rust_riscv64_aspace_accessed_since_last_check(Riscv64AspaceState* aspace, bool clear);
 size_t rust_riscv64_aspace_pick_spot(Riscv64AspaceState* aspace, size_t base, size_t end,
                                      size_t align, size_t size, arch_mmu_flags_t mmu_flags);
-Riscv64AspaceType rust_riscv64_aspace_type_from_flags(arch_mmu_flags_t mmu_flags);
 
 void rust_riscv64_icache_sync_addr(Riscv64ICacheState& state, vaddr_t start, size_t len);
 void rust_riscv64_icache_finish(Riscv64ICacheState& state);
@@ -72,20 +62,14 @@ void rust_riscv64_icache_finish(Riscv64ICacheState& state);
 // The Rust side mirrors these as `#[repr(u8)]` enums and they are passed across the
 // FFI boundary unconverted, so their widths are part of the ABI.  A scoped enum with
 // no fixed underlying type would be `int`.
-static_assert(sizeof(Riscv64AspaceType) == 1);
 static_assert(sizeof(ArchVmAspaceInterface::ExistingEntryAction) == 1);
 static_assert(sizeof(ArchVmAspaceInterface::TerminalAction) == 1);
 
 class Riscv64ArchVmAspace final : public ArchVmAspaceInterface {
  public:
-  Riscv64ArchVmAspace(vaddr_t base, size_t size, Riscv64AspaceType type,
-                      page_alloc_fn_t test_paf = nullptr) {
-    rust_riscv64_aspace_construct(&rust_aspace_, base, size, type, test_paf);
-  }
   Riscv64ArchVmAspace(vaddr_t base, size_t size, arch_mmu_flags_t mmu_flags,
                       page_alloc_fn_t test_paf = nullptr) {
-    rust_riscv64_aspace_construct(&rust_aspace_, base, size,
-                                  rust_riscv64_aspace_type_from_flags(mmu_flags), test_paf);
+    rust_riscv64_aspace_construct(&rust_aspace_, base, size, mmu_flags, test_paf);
   }
   virtual ~Riscv64ArchVmAspace() { rust_riscv64_aspace_destruct(&rust_aspace_); }
 
@@ -167,21 +151,10 @@ class Riscv64ArchVmAspace final : public ArchVmAspaceInterface {
   paddr_t arch_table_phys() const override {
     return rust_riscv64_aspace_arch_table_phys(&rust_aspace_);
   }
-  uint16_t asid() const { return rust_riscv64_aspace_asid(&rust_aspace_); }
 
   static void ContextSwitch(Riscv64ArchVmAspace* from, Riscv64ArchVmAspace* to) {
     rust_riscv64_aspace_context_switch(from ? &from->rust_aspace_ : nullptr,
                                        to ? &to->rust_aspace_ : nullptr);
-  }
-
-  static constexpr bool HasNonTerminalAccessedFlag() { return false; }
-
-  static constexpr vaddr_t NextUserPageTableOffset(vaddr_t va) {
-    // Work out the virtual address the next page table would start at by first masking the va down
-    // to determine its index, then adding 1 and turning it back into a virtual address.
-    const uint pt_bits = (kPageShift - 3);
-    const uint page_pt_shift = kPageShift + pt_bits;
-    return ((va >> page_pt_shift) + 1) << page_pt_shift;
   }
 
  private:

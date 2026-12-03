@@ -4,11 +4,9 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <stdint.h>
 #include <zircon/types.h>
 
 #include <arch/aspace.h>
-#include <arch/vm.h>
 #include <kernel/ffi.h>
 #include <ktl/memory.h>
 #include <vm/arch_vm_aspace.h>
@@ -99,21 +97,8 @@ FFI_ALWAYS_INLINE bool cpp_arch_vm_aspace_accessed_since_last_check(ArchVmAspace
 FFI_ALWAYS_INLINE paddr_t cpp_arch_vm_aspace_arch_table_phys(ArchVmAspace* aspace) {
   return aspace->arch_table_phys();
 }
-#if ARCH_ARM64
-FFI_ALWAYS_INLINE void cpp_arch_vm_aspace_arch_set_asid(ArchVmAspace* aspace, uint16_t asid) {
-  aspace->arch_set_asid(asid);
-}
-#endif
-FFI_ALWAYS_INLINE vaddr_t cpp_arch_vm_aspace_next_user_page_table_offset(vaddr_t va) {
-  return ArchVmAspace::NextUserPageTableOffset(va);
-}
 FFI_ALWAYS_INLINE void cpp_arch_vm_aspace_context_switch(ArchVmAspace* from, ArchVmAspace* to) {
   ArchVmAspace::ContextSwitch(from, to);
 }
-#ifdef __x86_64__
-FFI_ALWAYS_INLINE const void* cpp_x86_arch_aspace_state(const ArchVmAspace* aspace) {
-  return &aspace->rust_aspace();
-}
-#endif
 
 }  // extern "C"

@@ -14,10 +14,11 @@ use zx_types::{zx_restricted_state_t, zx_thread_state_general_regs_t};
 const LOCAL_TRACE: u32 = 0;
 
 /// Architecture-specific saved normal mode state for riscv64.
-pub type ArchSavedNormalState = riscv64_restricted_bindings::ArchSavedNormalState;
-
-zr::static_assert!(core::mem::size_of::<ArchSavedNormalState>() == 1);
-zr::static_assert!(core::mem::align_of::<ArchSavedNormalState>() == 1);
+///
+/// riscv64 has no extra normal mode state to save across restricted mode entry. This type is only
+/// used from Rust and has no C++ counterpart.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ArchSavedNormalState {}
 
 #[inline(always)]
 fn ints_disabled() -> bool {

@@ -8,7 +8,6 @@
 #ifndef ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_ARM64_MMU_H_
 #define ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_ARM64_MMU_H_
 
-#include <arch/defines.h>
 #include <arch/kernel_aspace.h>
 
 // clang-format off
@@ -44,16 +43,19 @@
 // size due to the 40-bit physical address range on Cortex-A53.
 #define MMU_GUEST_SIZE_SHIFT 36
 
-#define MMU_KERNEL_PAGE_SIZE_SHIFT      (PAGE_SIZE_SHIFT)
-#define MMU_USER_PAGE_SIZE_SHIFT        (USER_PAGE_SIZE_SHIFT)
-#define MMU_GUEST_PAGE_SIZE_SHIFT       (USER_PAGE_SIZE_SHIFT)
+// All address spaces use a 4KiB granule.
+//
+// TODO(https://fxbug.dev/42146863): Define in terms of libpage constants
+#define MMU_KERNEL_PAGE_SIZE_SHIFT      (12)
+#define MMU_USER_PAGE_SIZE_SHIFT        (12)
+#define MMU_GUEST_PAGE_SIZE_SHIFT       (12)
 
 // The identity map handed off from physboot uses 4KiB-paging with a maximum
 // virtual address width of 48 bits.
 //
 // TODO(https://fxbug.dev/42146863): Define in terms of libpage constants
 #define MMU_IDENT_SIZE_SHIFT 48
-#define MMU_IDENT_PAGE_SIZE_SHIFT (SHIFT_4K)
+#define MMU_IDENT_PAGE_SIZE_SHIFT (12)
 
 // TCR TGx values
 //

@@ -12,7 +12,7 @@
 #include <page_tables/x86/constants.h>
 
 /* top level defines for the x86 mmu */
-/* NOTE: the top part can be included from assembly */
+/* NOTE: this header can be included from assembly */
 
 #define X86_EPT_R (1u << 0) /* R    Read     */
 #define X86_EPT_W (1u << 1) /* W    Write    */
@@ -80,17 +80,5 @@
 #define PFEX_U (1 << 2)
 #define PFEX_RSV (1 << 3)
 #define PFEX_I (1 << 4)
-
-/* C defines below */
-#ifndef __ASSEMBLER__
-
-#include <inttypes.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <sys/types.h>
-
-#include <arch/x86.h>
-
-#endif  // !__ASSEMBLER__
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_MMU_H_
