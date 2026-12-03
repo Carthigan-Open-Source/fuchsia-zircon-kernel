@@ -20,7 +20,10 @@ constinit FILE gNullFile{NullWrite, nullptr};
 
 }  // namespace
 
-constinit PhysStdout gPhysStdout;
+// The clang attribute is here to satisfy the compiler flag -Wexit-time-destructors.  By owning the
+// Log type in `log_`, we inherit the nontrivial destructor of the log's buffer.  This attribute
+// signals to clang that we won't actually call this destructor.
+[[clang::no_destroy]] constinit PhysStdout gPhysStdout;
 
 // This is the stdout of <stdio.h>.  It never changes; the sinks behind it do.
 constinit FILE gStdout{&gPhysStdout};
@@ -38,7 +41,7 @@ int PhysStdout::Write(ktl::string_view str) {
     uart_.Write(str);
   }
   if (log_) {
-    log_.Write(str);
+    log_->Write(str);
   }
   return static_cast<int>(str.size());
 }

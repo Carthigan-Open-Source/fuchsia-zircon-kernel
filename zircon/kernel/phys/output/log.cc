@@ -9,8 +9,6 @@
 
 #include <ktl/enforce.h>
 
-Log* gLog;
-
 int Log::Write(ktl::string_view str) {
   // Use the remaining space in the existing buffer, or make more space.
   auto make_space = [this](size_t needed) -> ktl::span<char> {

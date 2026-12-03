@@ -10,7 +10,10 @@
 #include <lib/uart/all.h>
 #include <stdio.h>
 
+#include <ktl/optional.h>
 #include <ktl/string_view.h>
+#include <ktl/utility.h>
+#include <phys/output/log.h>
 #include <phys/output/uart.h>
 
 // Returns a FILE that discards everything written to it.
@@ -30,18 +33,22 @@ class PhysStdout {
   // Mutes (false) or unmutes (true) the console. The log is unaffected.
   void set_verbosity(bool verbose) { verbose_ = verbose; }
 
-  // Sets the log sink, which sees all output regardless of verbosity.
-  void set_log(FILE log) { log_ = log; }
+  // Returns the active log sink, if any.
+  ktl::optional<Log>& log() { return log_; }
+  const ktl::optional<Log>& log() const { return log_; }
 
-  // Removes the log sink.
-  void clear_log() { log_ = FILE{}; }
+  // Installs the log sink, which sees all output regardless of verbosity.
+  void set_log(Log log) { log_ = ktl::move(log); }
+
+  // Detaches and returns the log sink, if any.
+  ktl::optional<Log> TakeLog() { return ktl::exchange(log_, ktl::nullopt); }
 
   // This is the FILE-compatible API; stdout is FILE{&gPhysStdout}.
   int Write(ktl::string_view str);
 
  private:
   UartDriver uart_;
-  FILE log_;
+  ktl::optional<Log> log_;
   bool verbose_ = true;
 };
 

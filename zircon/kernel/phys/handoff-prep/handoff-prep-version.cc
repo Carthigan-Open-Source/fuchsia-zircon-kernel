@@ -7,12 +7,13 @@
 #include <lib/elfldltl/constants.h>
 #include <lib/symbolizer-markup/writer.h>
 #include <stdio.h>
+#include <zircon/assert.h>
 
 #include <ktl/ref.h>
 #include <ktl/string_view.h>
 #include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/boot-constants.h>
-#include <phys/output/log.h>
+#include <phys/output/stdout.h>
 #include <phys/runtime/symbolize.h>
 
 #include <ktl/enforce.h>
@@ -50,7 +51,9 @@ void HandoffPrep::SetVersionString(ktl::string_view version) {
 
   // Note where in the whole log the kernel_debug_ident log lines start.  The
   // handoff string will be copied from the saved log once it's all assembled.
-  const size_t log_initial_size = gLog->size_bytes();
+  ZX_ASSERT(gPhysStdout.log().has_value());
+  const Log& log = *gPhysStdout.log();
+  const size_t log_initial_size = log.size_bytes();
 
   // First, a summary of identifying information that's easy to read.
   writer.Literal("Zircon/")
@@ -62,7 +65,7 @@ void HandoffPrep::SetVersionString(ktl::string_view version) {
       .Newline()
       .Literal("zx_system_get_version_string: ");
   // Note where the version string itself is going into the ident log text.
-  const size_t version_pos = gLog->size_bytes() - log_initial_size;
+  const size_t version_pos = log.size_bytes() - log_initial_size;
   writer.Literal(version)
       .Newline()
       .Literal("kernel_debug_level: ")
@@ -71,14 +74,14 @@ void HandoffPrep::SetVersionString(ktl::string_view version) {
 
   // The kernel_version_ident string is just the prefix before the symbolizer
   // markup.  The full kernel_debug_ident string is for the symbolizing filter.
-  const size_t version_ident_size = gLog->size_bytes() - log_initial_size;
+  const size_t version_ident_size = log.size_bytes() - log_initial_size;
   writer.Reset().Newline();
   kernel_.SymbolizerContext(writer, 0);
 
   // The complete kernel_debug_ident text is contiguous in the log now, so
   // allocate the permanent handoff space for it.
   fbl::AllocChecker ac;
-  ktl::string_view snapshot = gLog->BorrowSnapshot().substr(log_initial_size);
+  ktl::string_view snapshot = log.BorrowSnapshot().substr(log_initial_size);
   New(boot_constants_->kernel_debug_ident, ac, snapshot);
   if (!ac.check()) {
     ZX_PANIC("cannot allocate %zu chars of handoff space for kernel version and debug info",

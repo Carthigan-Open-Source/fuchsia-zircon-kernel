@@ -552,8 +552,9 @@ PhysElfImage HandoffPrep::MakePhysElfImage(KernelStorage::Bootfs::iterator file,
 
   // This transfers the log, so logging after this is not preserved.
   // TODO(mcgrathr): Rename to physboot.log with some prefix.
-  gPhysStdout.clear_log();
-  PublishLog("i/logs/physboot", ktl::move(*ktl::exchange(gLog, nullptr)));
+  if (ktl::optional<Log> log = gPhysStdout.TakeLog()) {
+    PublishLog("i/logs/physboot", ktl::move(*log));
+  }
 
   ZirconAbi abi = ConstructKernelAddressSpace(uart);
 

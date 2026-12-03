@@ -11,15 +11,30 @@
 
 #include <ktl/span.h>
 #include <ktl/string_view.h>
+#include <ktl/utility.h>
 #include <phys/allocation/allocation.h>
 
 // The Log is a FILE-compatible object that accumulates output in a contiguous
 // buffer of whole pages suitable for later handoff.  It knows nothing about
-// stdout; to capture stdout, install FILE{&log} with gPhysStdout.set_log()
-// (see <phys/output/stdout.h>).  Page allocation failures cause a panic; the
-// panic path detaches the log from stdout before printing anything.
+// stdout; to capture stdout, transfer it with gPhysStdout.set_log() (see
+// <phys/output/stdout.h>).  Page allocation failures cause a panic; the panic
+// path detaches the log from stdout before printing anything.
 class Log {
  public:
+  Log() = default;
+  Log(const Log&) = delete;
+  Log(Log&& other) noexcept
+      : buffer_(ktl::move(other.buffer_)), size_(ktl::exchange(other.size_, 0)) {}
+
+  Log& operator=(const Log&) = delete;
+  Log& operator=(Log&& other) noexcept {
+    if (this != &other) {
+      buffer_ = ktl::move(other.buffer_);
+      size_ = ktl::exchange(other.size_, 0);
+    }
+    return *this;
+  }
+
   // Appends to the log.  This is what FILE{&log} calls.
   int Write(ktl::string_view str);
 
@@ -54,8 +69,5 @@ class Log {
   Allocation buffer_;
   size_t size_ = 0;
 };
-
-// The log being accumulated for handoff, if any.
-extern Log* gLog;
 
 #endif  // ZIRCON_KERNEL_PHYS_OUTPUT_INCLUDE_PHYS_OUTPUT_LOG_H_

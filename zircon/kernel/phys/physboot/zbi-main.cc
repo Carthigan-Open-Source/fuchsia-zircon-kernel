@@ -180,8 +180,7 @@ void RelocateElfKernel(ElfImage& kernel) {
 
   // Now capture all stdout in the log as well.  The log sees everything even
   // if kernel.phys.verbose=false has muted the console.
-  gLog = &log;
-  gPhysStdout.set_log(FILE{&log});
+  gPhysStdout.set_log(ktl::move(log));
 
   auto zbi_storage =
       zbitl::StorageFromRawHeader<ktl::span<ktl::byte>>(reinterpret_cast<zbi_header_t*>(zbi_ptr));

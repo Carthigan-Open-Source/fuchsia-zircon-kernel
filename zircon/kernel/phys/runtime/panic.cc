@@ -10,6 +10,8 @@
 
 #include <__verbose_abort>
 
+#include <ktl/optional.h>
+#include <ktl/utility.h>
 #include <phys/output/stdout.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/stack.h>
@@ -68,5 +70,8 @@ void PreparePanic() {
   // Panic output goes only to the console, in full, whatever the state of
   // stdout was before.
   gPhysStdout.set_verbosity(true);
-  gPhysStdout.clear_log();
+  if (ktl::optional<Log> log = gPhysStdout.TakeLog()) {
+    // Release without freeing back to the allocation pool during a panic.
+    std::ignore = ktl::move(*log).TakeBuffer().release();
+  }
 }
