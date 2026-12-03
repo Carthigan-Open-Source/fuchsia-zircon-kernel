@@ -97,7 +97,10 @@ kernel_bindgen_crate("boot-options-bindings") {
   cpp = true
   headers = [ "include/lib/boot-options/boot-options.h" ]
   non_rust_deps = [ ":boot-options" ]
-  deps = [ "//src/lib/stdbind:stdbind-rs" ]
+  deps = [
+    "//src/lib/stdbind:stdbind-rs",
+    "//zircon/system/ulib/uart:uart-rs",
+  ]
 
   # The layout of BootOptions is compilation-dependent and very load-bearing,
   # so these tests represent an important regression stop against drift.
@@ -175,6 +178,13 @@ kernel_bindgen_crate("boot-options-bindings") {
     [
       "pub type SmallString = __BindgenOpaqueArray<\\[u8; ([0-9]+)usize\\]>",
       "pub type SmallString = [u8; \\1]",
+    ],
+
+    # bindgen can only represent uart::all::Config<> as an opaque array, for
+    # which the hand-written representation is swapped in.
+    [
+      "pub serial: __BindgenOpaqueArray[0-9]*<\\[u8; [0-9]+usize\\]>",
+      "pub serial: ::uart::all::Config",
     ],
 
     # Drop "k" prefixes since that's a C++-ism that doesn't help with
