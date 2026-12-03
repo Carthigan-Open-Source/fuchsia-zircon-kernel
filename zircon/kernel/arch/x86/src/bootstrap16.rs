@@ -25,7 +25,6 @@ use super::bootstrap16_ffi::{
     X86_BOOTSTRAP16_END, X86_BOOTSTRAP16_START, X86_SECONDARY_CPU_LONG_MODE_HIGH_ENTRY,
 };
 use crate::kernel::mp::SMP_MAX_CPUS;
-use crate::kernel::thread::Thread;
 use crate::kernel::types::PAddr;
 use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE,
@@ -76,14 +75,14 @@ pub(super) struct X86Bootstrap16Data {
     pub virt_long_mode_high_entry: u64,
 }
 
-/// Per-CPU stack and initial `Thread` entry in [`X86ApBootstrapData`].
+/// Per-CPU stack and bootstrap staging index entry in [`X86ApBootstrapData`].
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub(super) struct X86ApPerCpuBootstrapData {
     /// Virtual address of the top of initial kstack.
     pub kstack_top: usize,
-    /// Virtual address of initial `Thread`.
-    pub thread: *mut Thread,
+    /// Index into `STAGING_SLOTS` holding this AP's bootstrap `Thread` and `KernelStack`.
+    pub staging_idx: usize,
 }
 
 /// AP bootstrap configuration page (`X86ApBootstrapData`).
@@ -102,6 +101,8 @@ zr::static_assert!(size_of::<X86Bootstrap16Data>() == 32);
 zr::static_assert!(align_of::<X86Bootstrap16Data>() == 8);
 zr::static_assert!(size_of::<X86ApPerCpuBootstrapData>() == 16);
 zr::static_assert!(align_of::<X86ApPerCpuBootstrapData>() == 1);
+zr::static_assert!(offset_of!(X86ApPerCpuBootstrapData, kstack_top) == 0);
+zr::static_assert!(offset_of!(X86ApPerCpuBootstrapData, staging_idx) == 8);
 zr::static_assert!(size_of::<X86ApBootstrapData>() == 44 + 16 * (SMP_MAX_CPUS - 1));
 zr::static_assert!(align_of::<X86ApBootstrapData>() == 1);
 zr::static_assert!(size_of::<X86ApBootstrapData>() <= page::SIZE);

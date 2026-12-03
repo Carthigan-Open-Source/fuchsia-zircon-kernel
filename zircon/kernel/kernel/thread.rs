@@ -7519,13 +7519,13 @@ unsafe fn construct_first_thread<const IS_BOOT_CPU: bool>(t: *mut Thread, name: 
     debug_assert!(crate::arch_rs::ints_disabled());
     debug_assert!(!t.is_null() && t.is_aligned());
 
-    // TODO(https://fxbug.dev/584127903): On secondary CPUs (`IS_BOOT_CPU == false`), x86 and
-    // riscv64 initialize `t`'s `KernelStack` before calling `secondary_cpu_init_early`, and
+    // TODO(https://fxbug.dev/584127903): On secondary CPUs (`IS_BOOT_CPU == false`), riscv64
+    // initializes `t`'s `KernelStack` before calling `secondary_cpu_init_early`, and
     // `init_in_place` overwrites `stack` with `KernelStack::default()` without tearing down the
     // prior `KernelStack` (matching the pre-existing C++ placement-new `new (t) Thread(name)`
-    // behavior; secondary CPU bootstrap threads are immortal). arm64 keeps each secondary CPU's
-    // stack outside its `Thread`, so `t`'s is empty there. Clean this up in a follow-up once the
-    // C++ port is complete.
+    // behavior; secondary CPU bootstrap threads are immortal). arm64 and x86 keep each secondary
+    // CPU's stack outside its `Thread`, so `t`'s is empty there. Clean this up in a follow-up once
+    // the C++ port is complete.
     // SAFETY: Caller guarantees `t` points to properly aligned, writable, pinned storage for a
     // `Thread` dedicated to this CPU that is not concurrently accessed and not in any intrusive
     // list; any prior `KernelStack` state on secondary CPUs is intentionally overwritten in place
@@ -8822,8 +8822,8 @@ pub unsafe fn current_runtime() -> DurationMono {
 /// `construct_first_thread::<false>` constructs a new `Thread` in place over `thread`, which leaves
 /// its stack empty without tearing down whatever it held, so the caller must own the stack the CPU
 /// runs on.
-// TODO(https://fxbug.dev/584127903): x86 and riscv64 initialize the stack in `thread` itself, so
-// this reinitialization (matching the original C++ placement-new `new (t) Thread(name)`) leaks it.
+// TODO(https://fxbug.dev/584127903): riscv64 initializes the stack in `thread` itself, so this
+// reinitialization (matching the original C++ placement-new `new (t) Thread(name)`) leaks it.
 // Clean this up in a follow-up.
 ///
 /// # Safety

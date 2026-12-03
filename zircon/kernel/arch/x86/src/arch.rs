@@ -25,11 +25,13 @@ use super::mp::{
 use super::registers::{
     X86_CR0_CD, X86_FLAGS_IF, X86_FLAGS_IOPL_SHIFT, X86_MSR_IA32_FS_BASE, X86_MSR_IA32_GS_BASE,
 };
+use super::smp::claim_ap_init_slot;
+#[cfg(sanitize = "safestack")]
+use super::smp::staging_unsafe_stack_top;
 use super::vm::{is_kernel_address, is_valid_user_pc};
 use super::x86::{read_msr, write_msr, x86_cli, x86_get_cr0, x86_hlt};
 use super::{Iframe, USER_CODE_64_SELECTOR, USER_DATA_SELECTOR, UserEntryState, feature, mmu};
-use crate::kernel::mp;
-use crate::kernel::thread::{self, Thread};
+use crate::kernel::{mp, thread};
 use crate::top::main::lk_secondary_cpu_entry;
 
 const LOCAL_TRACE: u32 = 0;
@@ -239,22 +241,35 @@ pub unsafe fn enter_uspace(iframe: *const Iframe) -> ! {
 ///
 /// The caller must ensure that:
 /// - This function is called at CPL 0 in 64-bit mode with interrupts disabled (`ints_disabled()`)
-///   on a newly started Application Processor (`cpu_num > 0`) after CPU 0 has finalized feature
-///   and MTRR/PAT state (`feature::early_init_percpu`, `mmu::early_init` / `mmu_mem_type_init`,
-///   and `feature::cpu_feature_init`), with no concurrent hot-unplug of this CPU or mutation of
-///   that shared state. (Other APs may bring up concurrently: `mmu::percpu_init` only writes this
-///   CPU's CR0/CR4/EFER and reads CPU-0-finalized feature state, and `pat_sync(cpu_mask)` takes
-///   the self-only path.)
+///   on a newly started Application Processor (`0 < cpu_num < SMP_MAX_CPUS`) after CPU 0 has
+///   finalized feature and MTRR/PAT state (`feature::early_init_percpu`, `mmu::early_init` /
+///   `mmu_mem_type_init`, and `feature::cpu_feature_init`), with no concurrent hot-unplug of this
+///   CPU or mutation of that shared state. (Other APs may bring up concurrently:
+///   `mmu::percpu_init` only writes this CPU's CR0/CR4/EFER and reads CPU-0-finalized feature
+///   state, and `pat_sync(cpu_mask)` takes the self-only path.)
 /// - `CR3[11:0] == 0` (the AP is executing on the page-aligned kernel PML4).
-/// - `%gs.base` and `init_percpu(cpu_num)` have been initialized on `cpu_num`,
-///   `aps_still_booting` points to the active bootstrap bitmask until this CPU's bit is cleared,
-///   and `thread` points to the secondary CPU's live (not freed) bootstrap `Thread`.
+/// - `%gs.base` and `init_percpu(cpu_num)` have been initialized on `cpu_num`.
+/// - `aps_still_booting` points to the active bootstrap bitmask until this CPU's bit is cleared,
+///   and `x86_bringup_aps` holds `BOOTSTRAP_LOCK` until this CPU clears its bit in
+///   `aps_still_booting`.
+/// - `staging_idx < SMP_MAX_CPUS - 1` is the `STAGING_SLOTS` index uniquely claimed by this AP in
+///   `start16.S` (holding its live bootstrap `Thread` and initialized `KernelStack`), and
+///   `AP_INIT_SLOTS[cpu_num - 1]` is empty and exclusively accessible by this AP until its bit in
+///   `aps_still_booting` is cleared.
 #[inline(never)]
 unsafe fn finish_secondary_entry(
     aps_still_booting: *const AtomicU32,
-    thread: *mut Thread,
+    staging_idx: usize,
     cpu_num: u32,
 ) -> ! {
+    // Move our bootstrap `Thread` and `KernelStack` out of the staging table and into this CPU's
+    // persistent `AP_INIT_SLOTS` entry before clearing our bit in `aps_still_booting`.
+    // SAFETY: Caller guarantees `0 < cpu_num < SMP_MAX_CPUS`, `staging_idx < SMP_MAX_CPUS - 1` is
+    // this AP's uniquely claimed `STAGING_SLOTS` index, `AP_INIT_SLOTS[cpu_num - 1]` is empty and
+    // exclusively accessible to this AP, and `x86_bringup_aps` holds `BOOTSTRAP_LOCK` until this
+    // AP clears its bit in `aps_still_booting`.
+    let thread = unsafe { claim_ap_init_slot(cpu_num, staging_idx) };
+
     // Mark this cpu as online so MP code can try to deliver IPIs.
     // Mark here so any code waiting for the cpu to be started will see the cpu
     // online after the atomic below.
@@ -322,15 +337,20 @@ unsafe fn finish_secondary_entry(
 
 /// # Safety
 ///
-/// The caller must ensure that this function is called at CPL 0 in 64-bit mode with interrupts
-/// disabled (`ints_disabled()`) and `CR3[11:0] == 0` on a newly started Application Processor
-/// after CPU 0 has finalized feature and MTRR/PAT state (`feature::early_init_percpu`,
-/// `mmu::early_init` / `mmu_mem_type_init`, and `feature::cpu_feature_init`), with no concurrent
-/// hot-unplug of this CPU or mutation of that shared state, `aps_still_booting` pointing to a
-/// valid `AtomicU32` bitmask, and `thread` pointing to this AP's live (not freed) bootstrap
-/// `Thread`. (APs may bring up concurrently: `mmu::percpu_init` only writes this CPU's
-/// CR0/CR4/EFER and reads CPU-0-finalized feature state, and `pat_sync(cpu_mask)` takes the
-/// self-only path.)
+/// The caller must ensure that:
+/// - This function is called at CPL 0 in 64-bit mode with interrupts disabled (`ints_disabled()`)
+///   and `CR3[11:0] == 0` on a newly started Application Processor after CPU 0 has finalized
+///   feature and MTRR/PAT state (`feature::early_init_percpu`, `mmu::early_init` /
+///   `mmu_mem_type_init`, and `feature::cpu_feature_init`), with no concurrent hot-unplug of this
+///   CPU or mutation of that shared state. (APs may bring up concurrently: `mmu::percpu_init` only
+///   writes this CPU's CR0/CR4/EFER and reads CPU-0-finalized feature state, and
+///   `pat_sync(cpu_mask)` takes the self-only path.)
+/// - `aps_still_booting` points to the active `AtomicU32` bitmask, and `x86_bringup_aps` holds
+///   `BOOTSTRAP_LOCK` until this AP clears its bit in `aps_still_booting`.
+/// - `staging_idx < SMP_MAX_CPUS - 1` is the `STAGING_SLOTS` index uniquely claimed by this AP in
+///   `start16.S` (holding its live bootstrap `Thread` and initialized `KernelStack`), and this
+///   AP's `AP_INIT_SLOTS[cpu_num - 1]` entry is empty and exclusively accessible by this AP until
+///   its bit in `aps_still_booting` is cleared.
 ///
 /// 1. Nothing may access `%gs` before the `write_msr(X86_MSR_IA32_GS_BASE, ...)` call below.
 ///    INIT resets GS base to 0, so any percpu access dereferences linear address 0 + offset
@@ -339,7 +359,7 @@ unsafe fn finish_secondary_entry(
 ///    GS base is set, the AP's `kernel_unsafe_sp` is immediately available to out-of-line
 ///    functions with unsafe stack allocations.
 #[sanitize(safestack = "off")]
-pub unsafe fn secondary_entry(aps_still_booting: *const AtomicU32, thread: *mut Thread) -> ! {
+pub(super) unsafe fn secondary_entry(aps_still_booting: *const AtomicU32, staging_idx: usize) -> ! {
     // Would prefer this to be in init_percpu, but there is a dependency on a
     // page mapping existing, and the BP calls that before the VM subsystem is
     // initialized.
@@ -347,7 +367,7 @@ pub unsafe fn secondary_entry(aps_still_booting: *const AtomicU32, thread: *mut 
 
     let local_apic_id = super::lapic::apic_local_id() as u32;
     let cpu_num = apic_id_to_cpu_num(local_apic_id);
-    if cpu_num <= 0 {
+    if cpu_num <= 0 || (cpu_num as usize) >= mp::SMP_MAX_CPUS {
         // If we could not find our CPU number, do not proceed further.
         // SAFETY: Disables interrupts and halts the unrecognized AP at CPL 0.
         // Note: we cannot panic here, because panic accesses percpu variables and `%gs.base` is 0.
@@ -364,8 +384,11 @@ pub unsafe fn secondary_entry(aps_still_booting: *const AtomicU32, thread: *mut 
     // Set %gs.base to our percpu struct. This has to be done before
     // calling init_percpu, which initializes most of that struct, so
     // that init_percpu can use safe-stack and/or stack-protector code.
-    // SAFETY: `cpu_num > 0` is a valid allocated AP CPU number, and `BP_PERCPU` was initialized on
-    // CPU 0 before AP bringup (`ZX_TLS_STACK_GUARD_OFFSET` lies within `size_of::<X86Percpu>()`).
+    // SAFETY: `0 < cpu_num < SMP_MAX_CPUS` is a valid allocated AP CPU number, `BP_PERCPU` was
+    // initialized on CPU 0 before AP bringup (`ZX_TLS_STACK_GUARD_OFFSET` lies within
+    // `size_of::<X86Percpu>()`), and caller guarantees `staging_idx < SMP_MAX_CPUS - 1` is this
+    // AP's uniquely owned `STAGING_SLOTS` entry with `BOOTSTRAP_LOCK` held and no concurrent
+    // mutation before `claim_ap_init_slot`.
     unsafe {
         let percpu = percpu_for(cpu_num).cast::<u8>();
 
@@ -375,7 +398,7 @@ pub unsafe fn secondary_entry(aps_still_booting: *const AtomicU32, thread: *mut 
         *percpu.add(ZX_TLS_STACK_GUARD_OFFSET).cast::<usize>() = stack_guard;
 
         #[cfg(sanitize = "safestack")]
-        let unsafe_top = thread::get_unsafe_stack_top(thread);
+        let unsafe_top = staging_unsafe_stack_top(staging_idx);
         #[cfg(sanitize = "safestack")]
         {
             // Set up the initial unsafe stack pointer.
@@ -392,18 +415,20 @@ pub unsafe fn secondary_entry(aps_still_booting: *const AtomicU32, thread: *mut 
 
     // SAFETY: Caller guarantees CPL 0 in 64-bit mode with interrupts disabled (`ints_disabled()`),
     // `CR3[11:0] == 0`, finalized boot CPU feature and MTRR/PAT state (`mmu::early_init`), no
-    // concurrent hot-unplug of this CPU or mutation of that shared state, and valid
-    // `aps_still_booting`/`thread` pointers; `%gs.base`, `stack_guard`, and `kernel_unsafe_sp` are
-    // initialized for `cpu_num`, and `init_percpu(cpu_num)` runs immediately before
-    // `finish_secondary_entry` (which is safe under concurrent AP bringup because
-    // `mmu::percpu_init` only writes this CPU's CR0/CR4/EFER and `pat_sync(cpu_mask)` takes the
-    // self-only path).
+    // concurrent hot-unplug of this CPU or mutation of that shared state, valid
+    // `aps_still_booting` with `BOOTSTRAP_LOCK` held until this AP clears its bit,
+    // `staging_idx < SMP_MAX_CPUS - 1` uniquely claimed by this AP, and empty exclusively owned
+    // `AP_INIT_SLOTS[cpu_num - 1]`. `0 < cpu_num < SMP_MAX_CPUS` was verified above, `%gs.base`,
+    // `stack_guard`, and `kernel_unsafe_sp` are initialized for `cpu_num`, and
+    // `init_percpu(cpu_num)` runs immediately before `finish_secondary_entry` (which is safe under
+    // concurrent AP bringup because `mmu::percpu_init` only writes this CPU's CR0/CR4/EFER and
+    // `pat_sync(cpu_mask)` takes the self-only path).
     unsafe {
         init_percpu(cpu_num);
 
         // Now do the rest of the work, in a function that is free to
         // use %gs in its code.
-        finish_secondary_entry(aps_still_booting, thread, cpu_num)
+        finish_secondary_entry(aps_still_booting, staging_idx, cpu_num)
     }
 }
 

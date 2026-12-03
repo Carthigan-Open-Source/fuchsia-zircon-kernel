@@ -98,7 +98,7 @@
     // Note: the stack is unusable until we switch cr3 below
     mov BCD_PER_CPU_BASE_OFFSET(%rsi, %rdi, 8), %rsp
 
-    // Retrieve this CPUs initial thread
+    // Retrieve this CPU's staging slot index
     // Note: the stack is unusable until we switch cr3 below
     add $1, %rdi
     mov BCD_PER_CPU_BASE_OFFSET(%rsi, %rdi, 8), %rdx
@@ -131,7 +131,7 @@
     // Load the IDT. Note that this preserves both %rdx and %rdi (see below).
     call load_startup_idt
 
-    // %rdi (`aps_still_booting`) and %rdx (`thread`) were set above and have
+    // %rdi (`aps_still_booting`) and %rdx (`staging_idx`) were set above and have
     // been preserved since then.
     mov %rdx, %rsi
     call x86_secondary_entry

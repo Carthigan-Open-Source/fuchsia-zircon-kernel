@@ -7,7 +7,6 @@
 use core::sync::atomic::AtomicU32;
 
 use super::{Iframe, UserEntryState};
-use crate::kernel::thread::Thread;
 
 // SAFETY: Foreign assembly symbol defined in `uspace_entry.S` with matching C ABI.
 unsafe extern "C" {
@@ -69,27 +68,33 @@ pub unsafe extern "C" fn arch_enter_uspace(iframe: *const Iframe) -> ! {
 ///
 /// # Safety
 ///
-/// The caller must ensure that this function is called at CPL 0 in 64-bit mode with interrupts
-/// disabled (`ints_disabled()`) and `CR3[11:0] == 0` on a newly started Application Processor
-/// after CPU 0 has finalized feature and MTRR/PAT state (`feature::early_init_percpu`,
-/// `mmu::early_init` / `mmu_mem_type_init`, and `feature::cpu_feature_init`), with no concurrent
-/// hot-unplug of this CPU or mutation of that shared state, `aps_still_booting` pointing to a
-/// valid `AtomicU32` bitmask, and `thread` pointing to this AP's live (not freed) bootstrap
-/// `Thread`. (APs may bring up concurrently: `mmu::percpu_init` only writes this CPU's
-/// CR0/CR4/EFER and reads CPU-0-finalized feature state, and `pat_sync(cpu_mask)` takes the
-/// self-only path.)
+/// The caller must ensure that:
+/// - This function is called at CPL 0 in 64-bit mode with interrupts disabled (`ints_disabled()`)
+///   and `CR3[11:0] == 0` on a newly started Application Processor after CPU 0 has finalized
+///   feature and MTRR/PAT state (`feature::early_init_percpu`, `mmu::early_init` /
+///   `mmu_mem_type_init`, and `feature::cpu_feature_init`), with no concurrent hot-unplug of this
+///   CPU or mutation of that shared state. (APs may bring up concurrently: `mmu::percpu_init` only
+///   writes this CPU's CR0/CR4/EFER and reads CPU-0-finalized feature state, and
+///   `pat_sync(cpu_mask)` takes the self-only path.)
+/// - `aps_still_booting` points to the active `AtomicU32` bitmask, and `x86_bringup_aps` holds
+///   `BOOTSTRAP_LOCK` until this AP clears its bit in `aps_still_booting`.
+/// - `staging_idx < SMP_MAX_CPUS - 1` is the `STAGING_SLOTS` index uniquely claimed by this AP in
+///   `start16.S` (holding its live bootstrap `Thread` and initialized `KernelStack`), and this
+///   AP's `AP_INIT_SLOTS[cpu_num - 1]` entry is empty and exclusively accessible by this AP until
+///   its bit in `aps_still_booting` is cleared.
 // SAFETY: The symbol name is unique and matches the C FFI declaration.
 #[unsafe(no_mangle)]
 #[sanitize(safestack = "off")]
 pub unsafe extern "C" fn x86_secondary_entry(
     aps_still_booting: *const AtomicU32,
-    thread: *mut Thread,
+    staging_idx: usize,
 ) -> ! {
     // SAFETY: Caller guarantees CPL 0 in 64-bit mode with interrupts disabled (`ints_disabled()`),
     // `CR3[11:0] == 0`, finalized boot CPU feature and MTRR/PAT state (`mmu::early_init`), no
-    // concurrent hot-unplug of this CPU or mutation of that shared state, and valid
-    // `aps_still_booting`/`thread` pointers (concurrent AP bringup is safe because
-    // `mmu::percpu_init` only writes this CPU's CR0/CR4/EFER and `pat_sync(cpu_mask)` takes the
-    // self-only path).
-    unsafe { super::arch::secondary_entry(aps_still_booting, thread) }
+    // concurrent hot-unplug of this CPU or mutation of that shared state, valid
+    // `aps_still_booting` with `BOOTSTRAP_LOCK` held until this AP clears its bit,
+    // `staging_idx < SMP_MAX_CPUS - 1` uniquely claimed by this AP, and empty exclusively owned
+    // `AP_INIT_SLOTS[cpu_num - 1]` (concurrent AP bringup is safe because `mmu::percpu_init` only
+    // writes this CPU's CR0/CR4/EFER and `pat_sync(cpu_mask)` takes the self-only path).
+    unsafe { super::arch::secondary_entry(aps_still_booting, staging_idx) }
 }

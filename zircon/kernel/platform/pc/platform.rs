@@ -369,8 +369,8 @@ fn platform_init_smp() {
     // trim the boot cpu out of the apic id list before passing to the AP booting routine
     smp_data.apic_ids.erase(smp_data.bsp_apic_id_index);
 
-    // SAFETY: `smp_data.apic_ids` contains the remaining APIC IDs to bring up after
-    // `x86_init_smp`.
+    // SAFETY: `smp_data.apic_ids` contains the remaining APIC IDs to bring up after `x86_init_smp`
+    // on the bootstrap thread (blocking permitted), and none of these APs has been started yet.
     unsafe {
         let _ = x86_bringup_aps(smp_data.apic_ids.as_ptr(), smp_data.apic_ids.len() as u32);
     }

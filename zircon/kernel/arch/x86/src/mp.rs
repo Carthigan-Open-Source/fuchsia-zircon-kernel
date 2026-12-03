@@ -1221,9 +1221,11 @@ pub unsafe fn mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
 ///
 /// # Safety
 ///
-/// The caller must ensure that `platform_init` has run. It initializes SMP via `x86_init_smp`
+/// The caller must ensure that `platform_init` has run (which initializes SMP via `x86_init_smp`
 /// when the system has APs; without APs, `x86_num_cpus` stays 1 and this rejects every `cpu_id`
-/// before it uses any SMP state.
+/// before using any SMP state), invoke this from a thread context where blocking is permitted,
+/// serialize it with every other hotplug and unplug of `cpu_id`, and ensure `cpu_id` is fully
+/// stopped (not still booting and not partway through halting).
 pub unsafe fn mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     if cpu_id >= u32::from(mp_num_cpus()) {
         return Err(Status::INVALID_ARGS);
@@ -1245,7 +1247,8 @@ pub unsafe fn mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), Status> {
         debug_assert!((*percpu).apic_id != INVALID_APIC_ID);
         &raw const (*percpu).apic_id
     };
-    // SAFETY: `apic_id` points to 1 valid APIC ID.
+    // SAFETY: `apic_id` points to 1 valid APIC ID in `AP_PERCPUS`, and the caller guarantees SMP
+    // initialization, blocking-permitted context, serialization, and that `cpu_id` is stopped.
     unsafe { super::smp::x86_bringup_aps(apic_id, 1) }
 }
 

@@ -288,6 +288,17 @@ pub struct KernelStack {
 }
 
 impl KernelStack {
+    /// Creates an uninitialized `KernelStack` in its pre-`init()` state.
+    pub const fn new() -> Self {
+        Self {
+            main_map: Mapping { vmar: None },
+            #[cfg(sanitize = "safestack")]
+            unsafe_map: Mapping { vmar: None },
+            #[cfg(sanitize = "shadow-call-stack")]
+            shadow_call_map: Mapping { vmar: None },
+        }
+    }
+
     /// Initializes a kernel stack with appropriate overrun padding.
     pub fn init(&mut self) -> Result<(), Status> {
         // Determine the total VMO size we need for all stacks.
