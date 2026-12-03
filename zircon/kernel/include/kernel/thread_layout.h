@@ -9,7 +9,8 @@
 
 #include <kernel/thread.h>
 
-// Layout contract between the C++ Thread and its Rust mirror in //zircon/kernel/kernel/thread.rs.
+// Layout contract between the C++ Thread and its Rust mirror in
+// //zircon/kernel/kernel/thread/mod.rs.
 //
 // Thread's layout depends on the architecture and on build configuration (arch_thread,
 // KernelStack, WITH_LOCK_DEP, UNITTESTS_ENABLED), so nothing here is spelled out as a literal.

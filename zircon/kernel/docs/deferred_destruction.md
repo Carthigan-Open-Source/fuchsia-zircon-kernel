@@ -85,7 +85,7 @@ asynchronous work items:
   `zircon/kernel/object/exception.rs`).
 * DPC worker callbacks (`DpcQueue::do_work` in `zircon/kernel/kernel/dpc.rs`).
 * Pending thread-signal handlers (`process_pending_signals` /
-  `process_pending_signals_slow` in `zircon/kernel/kernel/thread.rs` around
+  `process_pending_signals_slow` in `zircon/kernel/kernel/thread/signals.rs` around
   `ProcessDispatcher::kill`, `current_do_suspend`, and
   `current_do_sample_stack`).
 
@@ -159,7 +159,7 @@ Paths that abandon or reset the current kernel stack without unwinding enclosing
 frames must explicitly drain any queued objects (with interrupts enabled when
 queued objects may be present) and detach any active scope:
 
-* `thread::current_exit` (`zircon/kernel/kernel/thread.rs`) calls
+* `thread::current_exit` (`zircon/kernel/kernel/thread/lifecycle.rs`) calls
   `drain_and_detach_current()`, and `ThreadDispatcher::StartRoutine`
   (`zircon/kernel/object/thread_dispatcher.cc`) calls
   `DeferredDeleter::DrainAndDetachCurrent()` before disabling interrupts and

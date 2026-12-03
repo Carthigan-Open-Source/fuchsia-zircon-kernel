@@ -78,7 +78,7 @@ class Scheduler {
 
   // Public entry points.
 
-  // See the comment in create_etc (kernel/thread.rs) for why InitializeThread
+  // See the comment in create_etc (kernel/thread/lifecycle.rs) for why InitializeThread
   // does not take a stance on whether or not we should be in an active
   // chain-lock transaction. On the surface, demanding that we hold a threads
   // lock without also demanding that we also be involved in an active

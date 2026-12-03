@@ -13282,7 +13282,7 @@ impl Scheduler {
 
     /// Run the passed callable while holding the current CPU's scheduler's lock.
     ///
-    /// Used by routines in `kernel/thread.rs` who need to change the current thread's state, but
+    /// Used by routines in `kernel/thread/` who need to change the current thread's state, but
     /// need to be holding the current scheduler's lock in order to do so.
     ///
     /// # Panics

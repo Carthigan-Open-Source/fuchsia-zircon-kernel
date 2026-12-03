@@ -174,7 +174,9 @@ zircon/kernel/
 ├── main.rs                 # Root of the kernel crate
 ├── kernel/                 # Core kernel primitives (threads, sync, scheduler)
 │   ├── mod.rs              # pub mod thread; pub mod mp; ...
-│   ├── thread.rs
+│   ├── thread/
+│   │   ├── mod.rs
+│   │   └── ...
 │   └── ...
 ├── vm/                     # Virtual memory subsystem
 │   ├── mod.rs              # Declares VM submodules & external module paths

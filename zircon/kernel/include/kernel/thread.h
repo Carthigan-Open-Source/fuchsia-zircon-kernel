@@ -87,7 +87,7 @@ typedef void (*thread_trampoline_routine)() __NO_RETURN;
 
 class PreemptionState;
 
-// Rust implementations of PreemptionState's slow paths (see kernel/thread.rs).
+// Rust implementations of PreemptionState's slow paths (see kernel/thread/preempt.rs).
 // The Rust mirror holds only relaxed atomics, so every entry point takes a shared reference.
 extern "C" {
 [[gnu::cold]] void rust_preemption_state_preempt_reenable_slow(
