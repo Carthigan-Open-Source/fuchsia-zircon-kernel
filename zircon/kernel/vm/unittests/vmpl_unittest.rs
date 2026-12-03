@@ -19,7 +19,7 @@ mod vmpl_rs {
     use pin_init::stack_pin_init;
     use unittest::{
         assert_ne, expect_eq, expect_err, expect_false, expect_gt, expect_ok, expect_true,
-        unwrap_ok,
+        unwrap_ok, unwrap_some,
     };
     use zx_status::Status;
 
@@ -73,6 +73,80 @@ mod vmpl_rs {
         assert!(slot.is_empty() || is_interval);
         *slot = VmPageOrMarker::from_reference(ref_val);
         true
+    }
+
+    /// Calls `VmPageList::populate_slots_in_interval` on `[start_offset, end_offset)` after
+    /// checking its safety requirements. Returns `Status::BAD_STATE` without calling it if they do
+    /// not hold.
+    fn populate_slots_in_interval(
+        list: &mut VmPageList,
+        start_offset: u64,
+        end_offset: u64,
+    ) -> Result<(), Status> {
+        if !start_offset.is_multiple_of(PAGE_SIZE)
+            || !end_offset.is_multiple_of(PAGE_SIZE)
+            || start_offset >= end_offset
+            || end_offset > VmPageList::MAX_SIZE
+        {
+            return Err(Status::BAD_STATE);
+        }
+        let last_offset = end_offset - PAGE_SIZE;
+        let is_single_interval_slot = start_offset == last_offset
+            && list.lookup(start_offset).is_some_and(VmPageOrMarker::is_interval_slot);
+        if !is_single_interval_slot {
+            // The range must lie within one interval `[s, e]`. Only the last interval start
+            // sentinel at or before `start_offset` can be `s`, and only the first interval end
+            // sentinel at or after `last_offset` can be `e`: with any other choice, one of these
+            // two sentinels would be a populated slot strictly between `s` and `e`.
+            let mut interval_start = None;
+            list.for_every_page_in_range(0, start_offset + PAGE_SIZE, |p, off| {
+                if p.is_interval_start() {
+                    interval_start = Some((off, p.zero_interval_dirty_state()));
+                }
+                Status::NEXT
+            })?;
+            let mut interval_end = None;
+            list.for_every_page_in_range(last_offset, VmPageList::MAX_SIZE, |p, off| {
+                if p.is_interval_end() {
+                    interval_end = Some((off, p.zero_interval_dirty_state()));
+                    return Status::STOP;
+                }
+                Status::NEXT
+            })?;
+            let (Some((s, s_dirty)), Some((e, e_dirty))) = (interval_start, interval_end) else {
+                return Err(Status::BAD_STATE);
+            };
+            if s >= e || s_dirty != e_dirty {
+                return Err(Status::BAD_STATE);
+            }
+            // `e` is the interval end sentinel that matches `s` only if no slot strictly between
+            // them is populated.
+            if s + PAGE_SIZE < e {
+                list.for_every_page_in_range(s + PAGE_SIZE, e, |_, _| Status::BAD_STATE)?;
+            }
+        }
+        // No node may exist strictly between the nodes that cover the second and the second to
+        // last page offset of the range. Every slot of such a node is unpopulated, as checked
+        // above, so it would be an empty node.
+        if last_offset - start_offset >= 2 * PAGE_SIZE {
+            let node_span = VmPageListNode::NODE_SPAN_BYTES;
+            let node_offset = |offset: u64| offset - offset % node_span;
+            let last_node_offset = node_offset(last_offset - PAGE_SIZE);
+            let mut middle_node_offset = node_offset(start_offset + PAGE_SIZE) + node_span;
+            while middle_node_offset < last_node_offset {
+                if list.lookup(middle_node_offset).is_some() {
+                    return Err(Status::BAD_STATE);
+                }
+                middle_node_offset += node_span;
+            }
+        }
+        // SAFETY: Both offsets are page-aligned with `start_offset < end_offset`. The range is
+        // either a single interval slot sentinel, or lies within `[s, e]`, where `s` holds an
+        // interval start sentinel and `e` holds an interval end sentinel in the same dirty state
+        // with no populated slot strictly between them, which makes `e` the end that matches `s`.
+        // No node exists strictly between the nodes that cover `start_offset + PAGE_SIZE` and
+        // `end_offset - 2 * PAGE_SIZE`. All of this was checked above.
+        unsafe { list.populate_slots_in_interval(start_offset, end_offset) }
     }
 
     const fn test_reference(v: u32) -> u32 {
@@ -494,9 +568,19 @@ mod vmpl_rs {
             expect_true!(slot_low.is_empty());
             *slot_low = VmPageOrMarker::marker();
 
+            // Offsets at or above `MAX_SIZE` must be rejected, while the last page below
+            // `MAX_SIZE` must succeed.
+            expect_true!(inserter.lookup_or_allocate(VmPageList::MAX_SIZE).is_none());
+            expect_true!(inserter.lookup_or_allocate(u64::MAX).is_none());
+            let max_valid = VmPageList::MAX_SIZE - PAGE_SIZE;
+            let slot_max = unwrap_some!(inserter.lookup_or_allocate(max_valid));
+            expect_true!(slot_max.is_empty());
+            *slot_max = VmPageOrMarker::marker();
+
             inserter.reset();
         }
 
+        expect_true!(pl.lookup(VmPageList::MAX_SIZE - PAGE_SIZE).is_some_and(|p| p.is_marker()));
         pl.remove_all_content(|_| {});
     }
 
@@ -2024,7 +2108,8 @@ mod vmpl_rs {
         expect_true!(list.any_pages_or_intervals_in_range(0, size * PAGE_SIZE));
 
         // Populate the entire interval.
-        expect_ok!(list.populate_slots_in_interval(
+        expect_ok!(populate_slots_in_interval(
+            &mut list,
             expected_start * PAGE_SIZE,
             (expected_end + 1) * PAGE_SIZE
         ));
@@ -2070,9 +2155,11 @@ mod vmpl_rs {
         let slot_start = expected_start + 2;
         let slot_end = expected_end - 2;
         expect_gt!(slot_end, slot_start);
-        expect_ok!(
-            list.populate_slots_in_interval(slot_start * PAGE_SIZE, (slot_end + 1) * PAGE_SIZE)
-        );
+        expect_ok!(populate_slots_in_interval(
+            &mut list,
+            slot_start * PAGE_SIZE,
+            (slot_end + 1) * PAGE_SIZE
+        ));
 
         let expected_intervals = [
             expected_start * PAGE_SIZE,
@@ -2136,9 +2223,11 @@ mod vmpl_rs {
         let slot_start = expected_start;
         let slot_end = expected_end - 2;
         expect_gt!(slot_end, slot_start);
-        expect_ok!(
-            list.populate_slots_in_interval(slot_start * PAGE_SIZE, (slot_end + 1) * PAGE_SIZE)
-        );
+        expect_ok!(populate_slots_in_interval(
+            &mut list,
+            slot_start * PAGE_SIZE,
+            (slot_end + 1) * PAGE_SIZE
+        ));
 
         let expected_intervals = [(slot_end + 1) * PAGE_SIZE, expected_end * PAGE_SIZE];
         let mut intervals = [0u64; 2];
@@ -2197,9 +2286,11 @@ mod vmpl_rs {
         let slot_start = expected_start + 2;
         let slot_end = expected_end;
         expect_gt!(slot_end, slot_start);
-        expect_ok!(
-            list.populate_slots_in_interval(slot_start * PAGE_SIZE, (slot_end + 1) * PAGE_SIZE)
-        );
+        expect_ok!(populate_slots_in_interval(
+            &mut list,
+            slot_start * PAGE_SIZE,
+            (slot_end + 1) * PAGE_SIZE
+        ));
 
         let expected_intervals = [expected_start * PAGE_SIZE, (slot_start - 1) * PAGE_SIZE];
         let mut intervals = [0u64; 2];
@@ -2256,9 +2347,11 @@ mod vmpl_rs {
 
         // Populate a single slot in the interval.
         let single_slot = expected_end - 3;
-        expect_ok!(
-            list.populate_slots_in_interval(single_slot * PAGE_SIZE, (single_slot + 1) * PAGE_SIZE)
-        );
+        expect_ok!(populate_slots_in_interval(
+            &mut list,
+            single_slot * PAGE_SIZE,
+            (single_slot + 1) * PAGE_SIZE
+        ));
 
         let expected_intervals = [
             expected_start * PAGE_SIZE,
@@ -2297,9 +2390,11 @@ mod vmpl_rs {
         expect_true!(expected_intervals == intervals);
 
         // Try to populate a slot over a single sentinel. This should be a no-op.
-        expect_ok!(
-            list.populate_slots_in_interval(single_slot * PAGE_SIZE, (single_slot + 1) * PAGE_SIZE)
-        );
+        expect_ok!(populate_slots_in_interval(
+            &mut list,
+            single_slot * PAGE_SIZE,
+            (single_slot + 1) * PAGE_SIZE
+        ));
         interval_index = 0;
         let res = list.for_every_page_in_range(0, size * PAGE_SIZE, |p, off| {
             if !p.is_interval() {
@@ -3060,7 +3155,7 @@ mod vmpl_rs {
 
         // Split the interval in the middle.
         let mid = end - 2 * PAGE_SIZE;
-        expect_ok!(list.populate_slots_in_interval(mid, mid + PAGE_SIZE));
+        expect_ok!(populate_slots_in_interval(&mut list, mid, mid + PAGE_SIZE));
 
         // Awaiting clean length remains unchanged.
         expect_eq!(expected_len, list.lookup(start).unwrap().zero_interval_awaiting_clean_length());
@@ -3068,7 +3163,7 @@ mod vmpl_rs {
         expect_eq!(0, list.lookup(mid + PAGE_SIZE).unwrap().zero_interval_awaiting_clean_length());
 
         // Split the interval at the end.
-        expect_ok!(list.populate_slots_in_interval(end, end + PAGE_SIZE));
+        expect_ok!(populate_slots_in_interval(&mut list, end, end + PAGE_SIZE));
 
         // Awaiting clean length remains unchanged.
         expect_eq!(expected_len, list.lookup(start).unwrap().zero_interval_awaiting_clean_length());
@@ -3077,7 +3172,7 @@ mod vmpl_rs {
         expect_eq!(0, list.lookup(end).unwrap().zero_interval_awaiting_clean_length());
 
         // Split the interval at the start.
-        expect_ok!(list.populate_slots_in_interval(start, start + PAGE_SIZE));
+        expect_ok!(populate_slots_in_interval(&mut list, start, start + PAGE_SIZE));
 
         // Awaiting clean length now moves to the new start.
         expect_eq!(PAGE_SIZE, list.lookup(start).unwrap().zero_interval_awaiting_clean_length());
@@ -3145,7 +3240,7 @@ mod vmpl_rs {
         expect_eq!(expected_len, list.lookup(start).unwrap().zero_interval_awaiting_clean_length());
 
         // Split the interval at the start.
-        expect_ok!(list.populate_slots_in_interval(start, start + PAGE_SIZE));
+        expect_ok!(populate_slots_in_interval(&mut list, start, start + PAGE_SIZE));
 
         // Awaiting clean length now moves to the new start.
         expect_eq!(PAGE_SIZE, list.lookup(start).unwrap().zero_interval_awaiting_clean_length());
@@ -3182,9 +3277,13 @@ mod vmpl_rs {
 
         // Split the start multiple times, so that all the resultant slots have non-zero awaiting
         // clean lengths.
-        expect_ok!(list.populate_slots_in_interval(start, start + PAGE_SIZE));
-        expect_ok!(list.populate_slots_in_interval(start + PAGE_SIZE, start + 2 * PAGE_SIZE));
-        expect_ok!(list.populate_slots_in_interval(start + 2 * PAGE_SIZE, start + 3 * PAGE_SIZE));
+        expect_ok!(populate_slots_in_interval(&mut list, start, start + PAGE_SIZE));
+        expect_ok!(populate_slots_in_interval(&mut list, start + PAGE_SIZE, start + 2 * PAGE_SIZE));
+        expect_ok!(populate_slots_in_interval(
+            &mut list,
+            start + 2 * PAGE_SIZE,
+            start + 3 * PAGE_SIZE
+        ));
 
         // Verify awaiting clean lengths.
         expect_eq!(PAGE_SIZE, list.lookup(start).unwrap().zero_interval_awaiting_clean_length());
@@ -3263,7 +3362,7 @@ mod vmpl_rs {
         expect_eq!(expected_len, list.lookup(start).unwrap().zero_interval_awaiting_clean_length());
 
         // Populate some slots at the start.
-        expect_ok!(list.populate_slots_in_interval(start, start + 3 * PAGE_SIZE));
+        expect_ok!(populate_slots_in_interval(&mut list, start, start + 3 * PAGE_SIZE));
 
         // Verify awaiting clean lengths.
         expect_eq!(PAGE_SIZE, list.lookup(start).unwrap().zero_interval_awaiting_clean_length());
@@ -3343,7 +3442,7 @@ mod vmpl_rs {
 
         // Populate some slots at the start, some of them within the awaiting clean length, and some
         // outside.
-        expect_ok!(list.populate_slots_in_interval(start, start + 3 * PAGE_SIZE));
+        expect_ok!(populate_slots_in_interval(&mut list, start, start + 3 * PAGE_SIZE));
 
         // Verify awaiting clean lengths.
         expect_eq!(PAGE_SIZE, list.lookup(start).unwrap().zero_interval_awaiting_clean_length());
@@ -3398,7 +3497,7 @@ mod vmpl_rs {
         expect_ok!(res);
 
         // Populate a slot again, but starting partway into the interval.
-        expect_ok!(list.populate_slots_in_interval(start + PAGE_SIZE, start + 2 * PAGE_SIZE));
+        expect_ok!(populate_slots_in_interval(&mut list, start + PAGE_SIZE, start + 2 * PAGE_SIZE));
 
         // The start's awaiting clean length should remain unchanged.
         expect_eq!(expected_len, list.lookup(start).unwrap().zero_interval_awaiting_clean_length());
@@ -3453,7 +3552,8 @@ mod vmpl_rs {
         expect_eq!(expected_len, list.lookup(start).unwrap().zero_interval_awaiting_clean_length());
 
         // Populate some slots that do not intersect with the awaiting clean length.
-        expect_ok!(list.populate_slots_in_interval(
+        expect_ok!(populate_slots_in_interval(
+            &mut list,
             start + expected_len,
             start + expected_len + 3 * PAGE_SIZE
         ));
@@ -3524,7 +3624,7 @@ mod vmpl_rs {
         expect_ok!(res);
 
         // Populate a slot again, this time at the end.
-        expect_ok!(list.populate_slots_in_interval(end, end + PAGE_SIZE));
+        expect_ok!(populate_slots_in_interval(&mut list, end, end + PAGE_SIZE));
 
         // The start's awaiting clean length should remain unchanged.
         expect_eq!(expected_len, list.lookup(start).unwrap().zero_interval_awaiting_clean_length());
@@ -3763,6 +3863,43 @@ mod vmpl_rs {
             let p = popped.release_page();
             // SAFETY: `p` was allocated above and is owned here.
             unsafe { pmm::free_page(p) };
+        }
+    }
+
+    /// Tests that `VmPageSpliceList::insert_with` only makes content for a slot it allocated.
+    #[test]
+    fn vmpl_splice_list_insert_with_test() {
+        // A slot that can be allocated is populated with the content that `make_content` returns.
+        {
+            stack_pin_init!(let splice = VmPageSpliceList::with_length(PAGE_SIZE));
+            let mut ran = false;
+            let result = splice.as_mut().insert_with(0, || {
+                ran = true;
+                VmPageOrMarker::marker()
+            });
+            expect_ok!(result);
+            expect_true!(ran);
+            expect_false!(splice.is_empty());
+
+            splice.as_mut().finalize();
+            expect_true!(splice.as_mut().pop().is_marker());
+            expect_true!(splice.is_processed());
+            expect_true!(splice.is_empty());
+        }
+
+        // No slot can be allocated at or above `VmPageList::MAX_SIZE`, so `insert_with` must fail
+        // without running `make_content` and without leaving an empty node behind.
+        {
+            stack_pin_init!(let splice =
+                VmPageSpliceList::with_length(VmPageList::MAX_SIZE + PAGE_SIZE));
+            let mut ran = false;
+            let result = splice.as_mut().insert_with(VmPageList::MAX_SIZE, || {
+                ran = true;
+                VmPageOrMarker::marker()
+            });
+            expect_err!(result, Status::NO_MEMORY);
+            expect_false!(ran);
+            expect_true!(splice.is_empty());
         }
     }
 

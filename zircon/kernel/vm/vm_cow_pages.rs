@@ -11076,55 +11076,57 @@ impl VmCowPages {
                         // dereference.
                         debug_assert!(unsafe { slot_ptr.as_ref() }.page() == result.page);
                     }
-                    let content = {
-                        // SAFETY: `slot_ptr` points to the live slot at `offset` in
-                        // `self.page_list`, and no other reference to the slot is live during this
-                        // block.
-                        let slot = unsafe { slot_ptr.as_mut() };
-                        if slot.is_reference() {
-                            // A regular reference we can move is permitted in the
-                            // `VmPageSpliceList`, it is up to the receiver of the pages to reject
-                            // or otherwise deal with them. A temporary reference we need to turn
-                            // back into its page so we can move it.
-                            let compression = compression
-                                .expect("reference cannot exist without page compression");
-                            // SAFETY: `guard` holds the lock of `self`, and `slot.reference()` is
-                            // in `self`'s page list, so it is a valid reference of `pmm::node()`'s
-                            // `VmCompression`, which `compression` is, and `self` is the VMO that
-                            // owns it. If it is the temporary reference then it is in use: the
-                            // compressor only has it in a page list while it is (see
-                            // `VmCompressor`).
-                            if let Some(maybe_page) =
-                                unsafe { maybe_decompress_reference(compression, slot.reference()) }
-                            {
-                                core::hint::cold_path();
-                                // Don't insert the page in the page queues, since we're trying to
-                                // remove the pages, just update the page list reader for
-                                // `take_pages` below.
-                                let ref_ = slot.swap_reference_for_page(maybe_page);
-                                assert!(compression.is_temp_reference(ref_));
+                    // Allocate the splice-list slot before preparing or removing the slot's
+                    // content, so an OOM leaves `self`'s slot untouched (avoiding both data loss
+                    // and re-exposing ancestor or page-source content).
+                    let insert_result =
+                        pages.insert_with(offset - range.offset + splice_offset, || {
+                            // SAFETY: `slot_ptr` points to the live slot at `offset` in
+                            // `self.page_list`, and no other reference to the slot is live during
+                            // this block.
+                            let slot = unsafe { slot_ptr.as_mut() };
+                            if slot.is_reference() {
+                                // A regular reference we can move is permitted in the
+                                // `VmPageSpliceList`, it is up to the receiver of the pages to
+                                // reject or otherwise deal with them. A temporary reference we
+                                // need to turn back into its page so we can move it.
+                                let compression = compression
+                                    .expect("reference cannot exist without page compression");
+                                // SAFETY: `guard` holds the lock of `self`, and `slot.reference()`
+                                // is in `self`'s page list, so it is a valid reference of
+                                // `pmm::node()`'s `VmCompression`, which `compression` is, and
+                                // `self` is the VMO that owns it. If it is the temporary reference
+                                // then it is in use: the compressor only has it in a page list
+                                // while it is (see `VmCompressor`).
+                                if let Some(maybe_page) = unsafe {
+                                    maybe_decompress_reference(compression, slot.reference())
+                                } {
+                                    core::hint::cold_path();
+                                    // Don't insert the page in the page queues, since we're trying
+                                    // to remove the pages, just update the page list reader for
+                                    // `take_pages` below.
+                                    let ref_ = slot.swap_reference_for_page(maybe_page);
+                                    assert!(compression.is_temp_reference(ref_));
+                                }
+                            } else if slot.is_page() {
+                                let page = slot.page();
+                                // SAFETY: `page` is in `self.page_list` in the `OBJECT` state under
+                                // `self`'s lock.
+                                debug_assert!(unsafe { page.get_pin_count() } == 0);
+                                // Cannot be taking pages from a pager backed VMO, hence cannot be
+                                // taking a loaned page.
+                                // SAFETY: `page` is in `self.page_list` under `self`'s lock.
+                                debug_assert!(!unsafe { page.is_loaned() });
+                                // SAFETY: `page` is in `self.page_list` under `self`'s lock and in
+                                // the page queues.
+                                unsafe { pmm_page_queues().remove(page) };
                             }
-                        } else if slot.is_page() {
-                            let page = slot.page();
-                            // SAFETY: `page` is in `self.page_list` in the `OBJECT` state under
-                            // `self`'s lock.
-                            debug_assert!(unsafe { page.get_pin_count() } == 0);
-                            // Cannot be taking pages from a pager backed VMO, hence cannot be
-                            // taking a loaned page.
-                            // SAFETY: `page` is in `self.page_list` under `self`'s lock.
-                            debug_assert!(!unsafe { page.is_loaned() });
-                            // SAFETY: `page` is in `self.page_list` under `self`'s lock and in the
-                            // page queues.
-                            unsafe { pmm_page_queues().remove(page) };
-                        }
-                        // Take the content and place it in the splice list.
-                        debug_assert!(slot.is_page_or_ref());
-                        populated_slots_removed += 1;
-                        mem::replace(slot, VmPageOrMarker::empty())
-                    };
-                    if let Err(status) =
-                        pages.insert(offset - range.offset + splice_offset, content)
-                    {
+                            // Take the content and place it in the splice list.
+                            debug_assert!(slot.is_page_or_ref());
+                            populated_slots_removed += 1;
+                            mem::replace(slot, VmPageOrMarker::empty())
+                        });
+                    if let Err(status) = insert_result {
                         core::hint::cold_path();
                         assert!(status == Status::NO_MEMORY);
                         taken_len.set(offset - range.offset);
@@ -12558,10 +12560,9 @@ impl VmCowPages {
     /// were allocated but not used in case of delayed PMM allocations, so that it can be reused
     /// across multiple successive calls while ensuring forward progress.
     ///
-    /// `range` must be page-aligned.
-    ///
     /// # Safety
     ///
+    /// * `range` must be page-aligned.
     /// * `self` must remain `LifeCycle::Alive` for the duration of the call and must not be a
     ///   hidden node.
     /// * This acquires `DeferredOps::new(self)` (`paged_vmo_lock`) and `self.lock()`. The caller
@@ -12821,10 +12822,25 @@ impl VmCowPages {
                 }
                 // Ensure we're making forward progress.
                 debug_assert!(state.end - state.start >= (::page::SIZE as u64));
-                if let Err(st) = self
-                    .page_list_locked_mut(token)
-                    .populate_slots_in_interval(state.start, state.end)
-                {
+                // SAFETY: `compare_func` above only accepts interval start and interval end
+                // sentinels, so the traversal only reports the non-empty part of one interval of
+                // `self.page_list` that falls in `[next_start_offset, end_offset)`: there is an
+                // interval `[S, E]` with `S <= state.start < state.end <= E + page::SIZE`, where
+                // `state.start` is `S` (or `next_start_offset` inside the interval) and
+                // `state.end` is one page past `E` (or `end_offset` inside the interval).
+                // `VmCowPages` only creates and modifies `self.page_list` through `VmPageList`'s
+                // APIs, which keep every interval well formed (an interval start sentinel at `S`
+                // and its matching interval end sentinel at `E` in the same dirty state, with no
+                // slot strictly between them populated), and it populates or returns every slot
+                // that it allocates, so the list holds no empty `VmPageListNode`. Slot offsets are
+                // multiples of the page size, `next_start_offset` and `end_offset` are
+                // page-aligned because `range` is (per `# Safety`), and nothing has modified the
+                // list since the traversal (`self`'s lock is held).
+                let populate_status = unsafe {
+                    self.page_list_locked_mut(token)
+                        .populate_slots_in_interval(state.start, state.end)
+                };
+                if let Err(st) = populate_status {
                     core::hint::cold_path();
                     debug_assert_eq!(st, Status::NO_MEMORY);
                     // Before returning, we need to undo any slots we might have populated in
@@ -16920,11 +16936,11 @@ unsafe extern "C" fn rust_vm_cow_pages_protect_range_from_reclamation(
 
 /// Marks pages in `range` of `cow` dirty.
 ///
-/// Acquires `cow.lock()`, so `cow.lock()` must not be held by the caller. `range` must be
-/// page-aligned.
+/// Acquires `cow.lock()`, so `cow.lock()` must not be held by the caller.
 ///
 /// # Safety
 ///
+/// * `range` must be page-aligned.
 /// * `cow` must point to a valid `VmCowPages` that remains `LifeCycle::Alive` for the duration of
 ///   the call and is not a hidden node.
 /// * This acquires `DeferredOps::new(cow)` (`paged_vmo_lock`) and `cow.lock()`. The caller must
