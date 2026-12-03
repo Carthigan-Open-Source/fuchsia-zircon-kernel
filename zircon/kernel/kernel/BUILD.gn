@@ -300,6 +300,7 @@ kernel_rust_mod("kernel-rs") {
     "thread/mod.rs",
     "thread/preempt.rs",
     "thread/preempt_disable_tests.rs",
+    "thread/signals.rs",
     "thread/tests.rs",
     "timer.rs",
     "types.rs",
