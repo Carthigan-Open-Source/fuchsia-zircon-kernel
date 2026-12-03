@@ -15,6 +15,7 @@ use super::arch::{
 };
 use super::vm::is_user_accessible;
 use crate::kernel::thread::{Thread, ThreadLockGuard};
+use core::sync::atomic::{AtomicBool, Ordering};
 use debug::{dprintf, ltracef};
 use zx_types::{ZX_TLS_STACK_GUARD_OFFSET, ZX_TLS_UNSAFE_SP_OFFSET, zx_restricted_state_t};
 
@@ -107,6 +108,19 @@ const _: () = {
 #[repr(C, align(64))]
 struct MemoryReservationScratch(u32);
 static mut MEMORY_RESERVATION_SCRATCH: MemoryReservationScratch = MemoryReservationScratch(0);
+
+/// Set once the boot CPU transitions `tp` from physboot's temporary fake `ArchTempThreadAbi` to a
+/// constructed `Thread`.
+static BOOT_THREAD_CONSTRUCTED: AtomicBool = AtomicBool::new(false);
+
+/// Returns whether CPU 0 has installed a real `Thread` in `tp`.
+///
+/// Secondary CPUs start only after this becomes `true` and enter the kernel with `tp` already
+/// pointing to a freshly allocated `Thread`, so once `true`, `current_get()` refers to a real
+/// `Thread` on every CPU.
+pub(super) fn boot_thread_constructed() -> bool {
+    BOOT_THREAD_CONSTRUCTED.load(Ordering::Acquire)
+}
 
 unsafe extern "C" {
     pub fn riscv64_context_switch(old_sp: *mut usize, new_sp: usize);
@@ -362,6 +376,7 @@ pub unsafe extern "C" fn arch_thread_construct_first(thread: *mut core::ffi::c_v
     // `stack_guard` and `unsafe_sp` were copied from the calling hart's current thread-ABI region
     // above so they match any active frames.
     unsafe { arch_set_current_thread(thread.cast()) };
+    BOOT_THREAD_CONSTRUCTED.store(true, Ordering::Release);
 }
 
 /// Prepare an architectural iframe for entering userspace.

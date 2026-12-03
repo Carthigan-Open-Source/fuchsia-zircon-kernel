@@ -206,13 +206,6 @@ static_assert(sizeof(riscv64_context_switch_frame) % 16u == 0u);
 // Defined in stvec.S: the entry point for all exceptions; stvec points to it.
 extern "C" arch::AsmLabel Riscv64ExceptionEntry;
 
-// The Riscv64ExceptionEntry code calls one of these three.  The sepc and
-// sstatus values have already been stored in the iframe, but they are also
-// handy in the argument registers already.
-using Riscv64ExceptionFn = void(iframe_t* iframe, uint64_t pc, uint64_t status, int64_t cause);
-extern "C" Riscv64ExceptionFn Riscv64UserException, Riscv64KernelException,
-    Riscv64EmergencyException;
-
 extern "C" void riscv64_context_switch(vaddr_t* old_sp, vaddr_t new_sp);
 
 extern "C" void riscv64_timer_exception();

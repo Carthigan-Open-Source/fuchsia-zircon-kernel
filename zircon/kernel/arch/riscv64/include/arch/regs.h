@@ -45,7 +45,6 @@
 #ifndef __ASSEMBLER__
 
 #include <stdint.h>
-#include <stdio.h>
 #include <zircon/syscalls/debug.h>
 
 // Registers saved on entering the kernel via architectural exception.

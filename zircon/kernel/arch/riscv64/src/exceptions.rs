@@ -173,34 +173,6 @@ fn print_frame(frame: &Iframe) {
     let _ = format_iframe(&mut w, frame);
 }
 
-/// # Safety
-/// Caller guarantees valid callbacks and pointers.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_print_frame(
-    write_cb: unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize),
-    ctx: *mut core::ffi::c_void,
-    iframe: *const Iframe,
-) {
-    if iframe.is_null() {
-        return;
-    }
-    struct CbWriter {
-        cb: unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize),
-        ctx: *mut core::ffi::c_void,
-    }
-    impl core::fmt::Write for CbWriter {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            // SAFETY: Forwarding string slice to provided callback.
-            unsafe { (self.cb)(self.ctx, s.as_ptr(), s.len()) };
-            Ok(())
-        }
-    }
-    // SAFETY: the caller guarantees `iframe` points at a live trap frame.
-    let iframe = unsafe { &*iframe };
-    let mut writer = CbWriter { cb: write_cb, ctx };
-    let _ = format_iframe(&mut writer, iframe);
-}
-
 // C++ kernel runtime hooks called from Rust exception handlers.
 unsafe extern "C" {
     // Defined in exceptions.S and already `extern "C"`; no shim needed.
@@ -223,8 +195,7 @@ unsafe fn set_crashlog_regs(iframe: *const Iframe, cause: i64, tval: u64) {
 ///
 /// # Safety
 ///
-/// If `iframe` is non-null, it must point to a valid trap `Iframe` on the current stack. This CPU
-/// must have a constructed current `Thread` (`ConstructFirstThread` has completed on this CPU).
+/// If `iframe` is non-null, it must point to a valid trap `Iframe` on the current stack.
 unsafe fn exception_die(iframe: *mut Iframe, cause: i64, tval: u64, msg: &str) -> ! {
     crate::platform_rs::power::platform_panic_start();
     dprintf!(0, "{}", msg);
@@ -235,9 +206,12 @@ unsafe fn exception_die(iframe: *mut Iframe, cause: i64, tval: u64, msg: &str) -
     }
     dprintf!(0, "cause  {:18} {}\n", cause, cause_to_string(cause));
     dprintf!(0, "tval   {:#18x}\n", tval);
-    // SAFETY: The caller guarantees this CPU's first thread has been constructed, and a running
-    // thread's stack is not concurrently initialized or torn down.
-    unsafe { crate::kernel::thread::dump_current_stack() };
+    if super::thread::boot_thread_constructed() {
+        // SAFETY: `boot_thread_constructed()` becomes true only after CPU 0 installs its
+        // constructed initial `Thread` in `tp`, and secondary CPUs start afterward with `tp`
+        // already pointing to their allocated bootstrap `Thread`.
+        unsafe { crate::kernel::thread::dump_current_stack() };
+    }
     // SAFETY: A non-null `iframe` stays live and unmutated on the stack of this non-returning
     // panic handler.
     unsafe { set_crashlog_regs(iframe, cause, tval) };
@@ -764,12 +738,7 @@ unsafe fn riscv64_exception_handler(frame: *mut Iframe, pc: u64, status: u64, ca
 /// The caller (`stvec.S`) must ensure all preconditions of [`riscv64_exception_handler`] for a
 /// U-mode trap frame.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Riscv64UserException(
-    iframe: *mut Iframe,
-    pc: u64,
-    status: u64,
-    cause: i64,
-) {
+unsafe extern "C" fn Riscv64UserException(iframe: *mut Iframe, pc: u64, status: u64, cause: i64) {
     debug_assert!(
         (status & RISCV64_CSR_SSTATUS_SPP) == 0 || (status & RISCV64_CSR_SSTATUS_SPIE) == 0
     );
@@ -784,31 +753,65 @@ pub unsafe extern "C" fn Riscv64UserException(
 /// The caller (`stvec.S`) must ensure all preconditions of [`riscv64_exception_handler`] for an
 /// S-mode trap frame.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Riscv64KernelException(
-    iframe: *mut Iframe,
-    pc: u64,
-    status: u64,
-    cause: i64,
-) {
+unsafe extern "C" fn Riscv64KernelException(iframe: *mut Iframe, pc: u64, status: u64, cause: i64) {
     debug_assert!((status & RISCV64_CSR_SSTATUS_SPP) != 0);
     // SAFETY: Discharged by this function's `# Safety` contract.
     unsafe { riscv64_exception_handler(iframe, pc, status, cause) };
 }
 
-/// Entry point called from `stvec.S` on emergency / stack overflow exception.
+// The assembly code switches to a dedicated "emergency" stack (and shadow call stack) before
+// calling `Riscv64EmergencyException`. These live in kernel `.bss` that is never used except in
+// this panic path, and do not need guard regions or page alignment. The symbols are only
+// referenced in `stvec.S` assembly, but they need to be defined somewhere.
+core::arch::global_asm!(
+    r#"
+    .pushsection .bss, "aw", %nobits
+    .balign 16
+    .globl riscv64_emergency_stack_base
+    .hidden riscv64_emergency_stack_base
+    riscv64_emergency_stack_base: .space {size}
+    .globl riscv64_emergency_stack_top
+    .hidden riscv64_emergency_stack_top
+    riscv64_emergency_stack_top:
+    .popsection
+    "#,
+    size = const crate::thread_stack::MACHINE_STACK.size_bytes,
+);
+
+#[cfg(sanitize = "shadow-call-stack")]
+core::arch::global_asm!(
+    r#"
+    .pushsection .bss, "aw", %nobits
+    .balign 8
+    .globl riscv64_emergency_shadow_call_stack_base
+    .hidden riscv64_emergency_shadow_call_stack_base
+    riscv64_emergency_shadow_call_stack_base: .space {size}
+    .globl riscv64_emergency_shadow_call_stack_top
+    .hidden riscv64_emergency_shadow_call_stack_top
+    riscv64_emergency_shadow_call_stack_top:
+    .popsection
+    "#,
+    size = const crate::thread_stack::SHADOW_CALL_STACK.size_bytes,
+);
+
+/// Low-level trap entry point called from `stvec.S` on emergency / stack overflow exception.
+///
 /// # Safety
-/// Emergency handler called on machine stack overflow.
+///
+/// Must be called from `stvec.S` after claiming exclusive ownership of the emergency stack via the
+/// assembly busy flag, with `iframe` non-null, aligned, initialized, and exclusively accessible
+/// pointing to the trap frame built on the emergency stack.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_emergency_exception(
+unsafe extern "C" fn Riscv64EmergencyException(
     iframe: *mut Iframe,
     _pc: u64,
     _status: u64,
     cause: i64,
 ) -> ! {
-    // SAFETY: reading `stval` has no side effects.
+    // SAFETY: Reading `stval` has no side effects.
     let tval = unsafe { riscv64_csr_read::<{ RISCV64_CSR_STVAL }>() };
-    // SAFETY: `iframe` is the frame the emergency trap stub built; `exception_die`
-    // only reads from it before halting.
+    // SAFETY: Caller guarantees `iframe` is a valid trap frame built by `stvec.S` on the exclusive
+    // emergency stack.
     unsafe {
         exception_die(
             iframe,

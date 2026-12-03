@@ -94,7 +94,6 @@ if (toolchain_base_environment == "kernel") {
     public_deps = [ ":headers" ]
     sources = [
       "exceptions.S",
-      "exceptions.cc",
       "fpu_asm.S",
       "mp.cc",
       "riscv64_context_switch.S",
