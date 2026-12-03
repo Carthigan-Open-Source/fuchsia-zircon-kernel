@@ -1221,11 +1221,10 @@ pub fn console_start() {
 
 pub fn kernel_shell_init() {
     let boot_options = boot_options::BootOptions::get();
-    let script_bytes = &boot_options.shell_script;
-    if script_bytes[0] != 0
-        && let Ok(c_str) = core::ffi::CStr::from_bytes_until_nul(script_bytes)
+    if let Ok(script) = boot_options.shell_script.to_str()
+        && !script.is_empty()
     {
-        let bytes = c_str.to_bytes();
+        let bytes = script.as_bytes();
         if let Ok(b) = kalloc::Box::<[u8; LINE_LEN]>::try_new_zeroed() {
             let mut buffer = unsafe { b.assume_init() };
             let len = core::cmp::min(bytes.len(), LINE_LEN - 1);

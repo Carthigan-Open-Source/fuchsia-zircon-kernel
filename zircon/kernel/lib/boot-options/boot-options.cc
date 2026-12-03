@@ -15,6 +15,8 @@
 
 #ifdef _KERNEL
 #include <kernel/ffi.h>
+#else
+#define FFI_ALWAYS_INLINE
 #endif
 
 namespace {
@@ -593,20 +595,20 @@ void BootOptions::PrintValue(const X86WallclockType& value, FILE* out) {
 
 #endif  // BOOT_OPTIONS_GENERATOR || defined(__x86_64__)
 
+extern "C" {
+
 #ifdef _KERNEL
-
-extern "C" FFI_ALWAYS_INLINE const BootOptions* cpp_boot_options_get() {
-  return &BootOptions::Get();
-}
-
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-extern "C" FFI_ALWAYS_INLINE int cpp_boot_options_show_key(const BootOptions* opts, const char* ptr,
-                                                           size_t len) {
-  return opts->Show({ptr, len});
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-extern "C" FFI_ALWAYS_INLINE void cpp_boot_options_show_all(const BootOptions* opts) {
-  opts->Show();
-}
+FFI_ALWAYS_INLINE const BootOptions* cpp_boot_options_get() { return &BootOptions::Get(); }
 #endif
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE int cpp_boot_options_show_key(const BootOptions* opts, const char* ptr,
+                                                size_t len) {
+  // An empty Rust string gives a dangling pointer, which is not to be touched.
+  return opts->Show(len == 0 ? std::string_view{} : std::string_view{ptr, len});
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_boot_options_show_all(const BootOptions* opts) { opts->Show(); }
+}

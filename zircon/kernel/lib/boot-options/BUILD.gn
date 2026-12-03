@@ -97,10 +97,7 @@ kernel_bindgen_crate("boot-options-bindings") {
   cpp = true
   headers = [ "include/lib/boot-options/boot-options.h" ]
   non_rust_deps = [ ":boot-options" ]
-  deps = [
-    "//src/lib/stdbind:stdbind-rs",
-    "//zircon/system/ulib/uart:uart-rs",
-  ]
+  deps = [ "//src/lib/stdbind:stdbind-rs" ]
 
   # The layout of BootOptions is compilation-dependent and very load-bearing,
   # so these tests represent an important regression stop against drift.
@@ -112,7 +109,16 @@ kernel_bindgen_crate("boot-options-bindings") {
   # No functions needed at this time.
   function_blocklist = [ ".*" ]
 
-  type_allowlist = [ "BootOptions" ]
+  # The arch-specific option types are defined on all architectures, but are
+  # only reachable from BootOptions on their own.
+  type_allowlist = [
+    "Arm64AlternateVbar",
+    "Arm64Atomics",
+    "Arm64PhysPsciReset",
+    "BootOptions",
+    "IntelHwpPolicy",
+    "X86WallclockType",
+  ]
   type_blocklist = [
     "BootOptions_WordResult",  # Not needed.
     "stdbind::optional(_.*)?",  # Ready-made bindings swapped in instead
@@ -139,52 +145,11 @@ kernel_bindgen_crate("boot-options-bindings") {
     "pub type AutoOr<T> = stdbind::Optional<T>;",
   ]
 
-  if (is_kernel) {
-    raw_lines += [
-      "",
-      "unsafe extern \"C\" {",
-      "    fn cpp_boot_options_get() -> *const BootOptions;",
-      "    fn cpp_boot_options_show_key(",
-      "        opts: *const BootOptions,",
-      "        ptr: *const u8,",
-      "        len: usize,",
-      "    ) -> i32;",
-      "    fn cpp_boot_options_show_all(opts: *const BootOptions);",
-      "}",
-      "",
-      "impl BootOptions {",
-      "    /// Returns a shared reference to the global `BootOptions` instance.",
-      "    #[inline]",
-      "    pub fn get() -> &'static Self {",
-      "        // SAFETY: This pointer is set before the kernel proper boots.",
-      "        unsafe { cpp_boot_options_get().as_ref_unchecked() }",
-      "    }",
-      "    /// Prints the current value and defaults for the boot option named `key`.",
-      "    pub fn show_key(&self, key: &str) -> i32 {",
-      "        // SAFETY: Layout matches C++ (asserted by bindgen); key is not retained",
-      "        unsafe { cpp_boot_options_show_key(self, key.as_ptr(), key.len()) }",
-      "    }",
-      "    /// Prints all boot options and their current values.",
-      "    pub fn show(&self) {",
-      "        // SAFETY: Layout matches C++ (asserted by bindgen);",
-      "        unsafe { cpp_boot_options_show_all(self) };",
-      "    }",
-      "}",
-    ]
-  }
-
   replacements = [
     # A more convenient representation of SmallString.
     [
       "pub type SmallString = __BindgenOpaqueArray<\\[u8; ([0-9]+)usize\\]>",
       "pub type SmallString = [u8; \\1]",
-    ],
-
-    # bindgen can only represent uart::all::Config<> as an opaque array, for
-    # which the hand-written representation is swapped in.
-    [
-      "pub serial: __BindgenOpaqueArray[0-9]*<\\[u8; [0-9]+usize\\]>",
-      "pub serial: ::uart::all::Config",
     ],
 
     # Drop "k" prefixes since that's a C++-ism that doesn't help with
@@ -198,9 +163,26 @@ kernel_bindgen_crate("boot-options-bindings") {
 
 kernel_rust_crate("boot-options-rs") {
   crate_name = "boot-options"
-  source_root = "boot_options.rs"
-  sources = [ "boot_options.rs" ]
-  deps = [ ":boot-options-bindings" ]
+  sources = [
+    "src/arm64.rs",
+    "src/lib.rs",
+    "src/types.rs",
+    "src/x86.rs",
+  ]
+  deps = [
+    ":boot-options-bindings",
+    "//src/lib/stdbind:stdbind-rs",
+    "//src/lib/zr",
+    "//zircon/system/ulib/uart:uart-rs",
+  ]
+  link_deps = [ ":boot-options" ]
+  proc_macro_deps = [ "macro:boot-options-macro" ]
+
+  # The global BootOptions instance is only accessible from Rust in the kernel
+  # proper.
+  if (toolchain_environment == "kernel") {
+    features = [ "kernel" ]
+  }
 }
 
 if (toolchain_environment == "kernel") {
@@ -239,7 +221,10 @@ if (is_host) {
 
 group("tests") {
   testonly = true
-  deps = [ "tests" ]
+  deps = [
+    "macro:tests",
+    "tests",
+  ]
 }
 
 group("kernel-tests") {

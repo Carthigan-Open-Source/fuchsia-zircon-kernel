@@ -7,7 +7,6 @@
 //! The ARM debug port: finds each CPU's debug and cross-trigger components through the CoreSight
 //! ROM tables, and uses them to stop another CPU and read its registers.
 
-use core::ffi::CStr;
 #[cfg(console_enabled)]
 use core::ffi::{c_int, c_void};
 use core::marker::PhantomData;
@@ -208,21 +207,19 @@ fn arm_dap_init(_level: LkInitLevel) {
 
     // Parse the valid options out of the kernel command line
     // kernel.arm64.debug.dap-rom-soc
-    let dap_rom_soc =
-        CStr::from_bytes_until_nul(&BootOptions::get().arm64_debug_dap_rom_soc).unwrap_or(c"");
-    let dap_rom_soc = dap_rom_soc.to_bytes();
+    let dap_rom_soc = BootOptions::get().arm64_debug_dap_rom_soc.to_str().unwrap_or("");
     // Set the ROM table locations to search in for DAP apertures for each cpu
     let soc = match dap_rom_soc {
         // two dap register windows for t931g and a311d
-        b"amlogic-t931g" | b"amlogic-a311d" => SOC_T931G,
+        "amlogic-t931g" | "amlogic-a311d" => SOC_T931G,
         // s905d2 and s905d3g have the same aperture
-        b"amlogic-s905d2" | b"amlogic-s905d3g" => SOC_S905,
-        b"" => return,
+        "amlogic-s905d2" | "amlogic-s905d3g" => SOC_S905,
+        "" => return,
         _ => {
             dprintf!(
                 INFO,
                 "ARM DAP: unrecognized non-empty option passed '{}'\n",
-                dap_rom_soc.escape_ascii()
+                dap_rom_soc.escape_default()
             );
             return;
         }
@@ -240,7 +237,7 @@ fn arm_dap_init(_level: LkInitLevel) {
         DAPS.store(dp.cast(), Ordering::Release);
     }
 
-    dprintf!(INFO, "DAP: enabling dap for {}\n", dap_rom_soc.escape_ascii());
+    dprintf!(INFO, "DAP: enabling dap for {}\n", dap_rom_soc.escape_default());
 
     // map the dap base into the kernel
     for da in soc_apertures(soc) {

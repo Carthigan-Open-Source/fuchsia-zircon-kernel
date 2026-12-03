@@ -6,7 +6,6 @@
 
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
 use crate::ksync_kernel::TrackedMutex;
-use core::ffi::CStr;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -209,11 +208,10 @@ impl RootJobObserver {
         }
         // We now have the halt token so we're committed. There is no return from this point.
 
-        if let Ok(notice) = CStr::from_bytes_until_nul(&boot_options.root_job_notice) {
-            let notice_len = CStr::count_bytes(notice);
-            if notice_len != 0 {
-                kprint::kprintln!("root-job: notice: {:cs}", notice);
-            }
+        if let Ok(notice) = boot_options.root_job_notice.to_str()
+            && !notice.is_empty()
+        {
+            kprint::kprintln!("root-job: notice: {:s}", notice);
         }
 
         let (action, action_name) = match boot_options.root_job_behavior {

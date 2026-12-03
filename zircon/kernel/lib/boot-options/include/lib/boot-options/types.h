@@ -17,20 +17,10 @@
 // as std::string_view, bool, and uintNN_t, can be used in DEFINE_OPTIONS in
 // "options.inc".
 
-#if BOOT_OPTIONS_GENERATOR || defined(__aarch64__)
-// This declares special types used by machine-specific options in "arm64.inc".
+// These declare special types used by machine-specific options in "$arch.inc".
 #include "arm64.h"
-#endif
-
-#if BOOT_OPTIONS_GENERATOR || defined(__riscv)
-// This declares special types used by machine-specific options in "riscv64.inc".
 #include "riscv64.h"
-#endif
-
-#if BOOT_OPTIONS_GENERATOR || defined(__x86_64__)
-// This declares special types used by machine-specific options in "x86.inc".
 #include "x86.h"
-#endif
 
 // This holds a C string always guaranteed to have a '\0' terminator.  As a
 // simple invariant, SmallString::back() == '\0' is always maintained even if

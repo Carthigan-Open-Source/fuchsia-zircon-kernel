@@ -31,13 +31,14 @@
 
 struct BootOptions;
 
-#ifdef _KERNEL
 extern "C" {
+#ifdef _KERNEL
 const BootOptions* cpp_boot_options_get();
+#endif
+
 int cpp_boot_options_show_key(const BootOptions* opts, const char* ptr, size_t len);
 void cpp_boot_options_show_all(const BootOptions* opts);
 }
-#endif
 
 struct BootOptions {
   // This returns the only instance of BootOptions that is expected to live

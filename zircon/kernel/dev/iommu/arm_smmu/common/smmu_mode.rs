@@ -231,12 +231,15 @@ pub fn validate_smmu_mode_string(mode_string: &str) -> bool {
 /// The SMMU drivers tolerate parse errors by falling back to default operational modes, so this
 /// function is diagnostic only.
 pub fn warn_on_invalid_boot_options() {
-    let mode_bytes = &boot_options::BootOptions::get().arm64_smmu_mode;
-    if !validate_smmu_mode_bytes(mode_bytes) {
+    let Ok(mode) = boot_options::BootOptions::get().arm64_smmu_mode.to_str() else {
+        debug::dprintf!(INFO, "WARNING - kernel.arm64.smmu-mode string is not valid UTF-8\n");
+        return;
+    };
+    if !validate_smmu_mode_string(mode) {
         debug::dprintf!(
             INFO,
             "WARNING - Parse errors present in kernel.arm64.smmu-mode string \"{}\"\n",
-            super::EscapedName::new(mode_bytes)
+            super::EscapedName::new(mode.as_bytes())
         );
     }
 }

@@ -25,7 +25,7 @@ use crate::kernel::event::Event;
 use crate::kernel::thread::AutoPreemptDisabler;
 
 use super::constants::{ArmSmmuMode, BtiPageLeakReason, InterruptPolarity, InterruptTriggerMode};
-use super::smmu_mode::get_smmu_mode_bytes;
+use super::smmu_mode::get_smmu_mode;
 #[cfg(is_kernel)]
 use crate::vm::vm_object::VmObjectInterface;
 
@@ -953,7 +953,11 @@ impl SmmuEnv {
     pub fn boot_option_smmu_mode(base_addr: Option<u64>) -> ArmSmmuMode {
         #[cfg(is_kernel)]
         {
-            get_smmu_mode_bytes(&boot_options::BootOptions::get().arm64_smmu_mode, base_addr)
+            boot_options::BootOptions::get()
+                .arm64_smmu_mode
+                .to_str()
+                .ok()
+                .and_then(|mode| get_smmu_mode(mode, base_addr))
                 .unwrap_or(ArmSmmuMode::Disabled)
         }
     }
