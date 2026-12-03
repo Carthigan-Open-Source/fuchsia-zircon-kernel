@@ -464,6 +464,56 @@ PREFIX: | [0x0000000000002000, 0x0000000000003000) |      4K | bookkeeping
     ASSERT_NO_FATAL_FAILURE(TestPoolContents(ctx.pool, {expected}));
     ASSERT_NO_FATAL_FAILURE(TestPoolPrintOut(ctx.pool, kPrintOutPrefix, kExpectedPrintOut));
   }
+
+  // Bookkeeping must leave room for up to two extra nodes when placing the
+  // bookkeeping range splits a free RAM range into three (head FR, PB, tail FR).
+  constexpr size_t kNodesPerChunk = kChunkSize / (sizeof(Range) + 2 * sizeof(void*));
+  for (size_t num_ranges : {kNodesPerChunk - 1, kNodesPerChunk}) {
+    PoolContext ctx;
+    std::vector<Range> ranges;
+    ranges.reserve(num_ranges);
+    for (size_t i = 0; i + 1 < num_ranges; ++i) {
+      ranges.push_back({
+          .addr = i * 2 * kChunkSize,
+          .size = kChunkSize,
+          .type = Type::kPeripheral,
+      });
+    }
+    const uint64_t ram_base = num_ranges * 2 * kChunkSize;
+    ranges.push_back({
+        .addr = ram_base + (kChunkSize / 2),
+        .size = 4 * kChunkSize,
+        .type = Type::kFreeRam,
+    });
+
+    ASSERT_NO_FATAL_FAILURE(TestPoolInit(ctx.pool, {ranges}));
+    EXPECT_EQ(ctx.pool.size(), num_ranges + 2);
+  }
+
+  // Bookkeeping is sized from the normalized non-reserved range count rather
+  // than the raw input count: fewer than one chunk's worth of overlapping input
+  // ranges can expand into more than one chunk's worth of tracked ranges.
+  {
+    constexpr size_t kNumPeripherals = (kNodesPerChunk * 2) / 3;
+    PoolContext ctx;
+    std::vector<Range> ranges;
+    ranges.reserve(kNumPeripherals + 1);
+    ranges.push_back({
+        .addr = 0,
+        .size = (2 * kNumPeripherals + 4) * kChunkSize,
+        .type = Type::kFreeRam,
+    });
+    for (size_t i = 0; i < kNumPeripherals; ++i) {
+      ranges.push_back({
+          .addr = (2 * i + 1) * kChunkSize,
+          .size = kChunkSize,
+          .type = Type::kPeripheral,
+      });
+    }
+
+    ASSERT_NO_FATAL_FAILURE(TestPoolInit(ctx.pool, {ranges}));
+    EXPECT_EQ(ctx.pool.size(), 2 * kNumPeripherals + 2);
+  }
 }
 
 TEST(MemallocPoolTests, ReservedRangesAreNotExplicitlyTracked) {

@@ -11,7 +11,6 @@
 #include <bit>
 #include <cstddef>
 #include <limits>
-#include <memory>
 #include <vector>
 
 #include <fuzzer/FuzzedDataProvider.h>
@@ -36,9 +35,7 @@ bool IsValidPoolInitInput(std::span<memalloc::Range> ranges) {
   // coincide. Since the latter returns an error, we use that as a proxy to
   // vet inputs to the former (taking that it works as expected for granted).
   constexpr auto noop = [](const memalloc::Range& range) { return true; };
-  const size_t scratch_size = memalloc::FindNormalizedRangesScratchSize(ranges.size());
-  auto scratch = std::make_unique<void*[]>(scratch_size);
-  return memalloc::FindNormalizedRanges({ranges}, {scratch.get(), scratch_size}, noop).is_ok();
+  return memalloc::FindNormalizedRanges({ranges}, noop).is_ok();
 }
 
 }  // namespace

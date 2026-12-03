@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <memory>
 #include <span>
 #include <vector>
 
@@ -50,7 +49,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       ram.push_back(range);
       return true;
     };
-    memalloc::FindNormalizedRamRanges(ranges, find_ram);
+    if (auto result = memalloc::FindNormalizedRamRanges(ranges, find_ram); result.is_error()) {
+      return 0;
+    }
     ZX_ASSERT_MSG(std::is_sorted(ram.begin(), ram.end()),
                   "output RAM ranges are not sorted:\n%s\noriginal ranges:\n%s",
                   memalloc::testing::ToString(ram).c_str(),
@@ -63,11 +64,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       all.push_back(range);
       return true;
     };
-    const size_t scratch_size = memalloc::FindNormalizedRangesScratchSize(ranges.size());
-    auto scratch = std::make_unique<void*[]>(scratch_size);
-    if (auto result =
-            memalloc::FindNormalizedRanges(ranges, {scratch.get(), scratch_size}, find_all);
-        result.is_error()) {
+    if (auto result = memalloc::FindNormalizedRanges(ranges, find_all); result.is_error()) {
       return 0;
     }
     ZX_ASSERT_MSG(std::is_sorted(all.begin(), all.end()),

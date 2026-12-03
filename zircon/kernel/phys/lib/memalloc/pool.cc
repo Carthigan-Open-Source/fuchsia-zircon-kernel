@@ -73,13 +73,24 @@ fit::result<fit::failed> Pool::InitInternal(std::span<internal::RangeIterationCo
                                             uint64_t min_addr, uint64_t max_addr) {
   RangeStream ranges(state);
 
-  const size_t scratch_size = FindNormalizedRangesScratchSize(ranges.size()) * sizeof(void*);
+  // Count the normalized non-reserved ranges we will need to track.
+  size_t num_ranges = 0;
+  auto count_ranges = [&num_ranges](const Range& range) {
+    if (range.type != Type::kReserved) {
+      ++num_ranges;
+    }
+    return true;
+  };
+  ZX_ASSERT_MSG(FindNormalizedRanges(ranges, count_ranges).is_ok(),
+                "Pool::Init(): bad input: the provided ranges feature overlap among different "
+                "allocated types, or an allocated type with one of kReserved or kPeripheral");
 
-  // We want enough bookkeeping to fit our initial pages as well as the
-  // scratch buffer we will need for FindNormalizedRanges().
-  const uint64_t bookkeeping_size =
-      *Align(ranges.size() * sizeof(Node) + scratch_size, kBookkeepingChunkSize);
+  // We want enough bookkeeping to fit all initial tracked ranges, plus up to
+  // two extra nodes in case placing the bookkeeping range splits a free RAM
+  // range into three.
+  const uint64_t bookkeeping_size = *Align((num_ranges + 2) * sizeof(Node), kBookkeepingChunkSize);
 
+  ranges.reset();
   std::optional<uint64_t> bookkeeping_addr;
   auto find_bookkeeping = [min_addr, max_addr, bookkeeping_size,
                            &bookkeeping_addr](const Range& range) {
@@ -96,7 +107,7 @@ fit::result<fit::failed> Pool::InitInternal(std::span<internal::RangeIterationCo
     bookkeeping_addr = aligned_start;
     return false;
   };
-  FindNormalizedRamRanges(ranges, find_bookkeeping);
+  ZX_ASSERT(FindNormalizedRamRanges(ranges, find_bookkeeping).is_ok());
   if (!bookkeeping_addr) {
     return fit::failed();
   }
@@ -106,17 +117,9 @@ fit::result<fit::failed> Pool::InitInternal(std::span<internal::RangeIterationCo
 
   // Convert our bookkeeping space before actual use, and zero out the mapped
   // area to be able to recast as Nodes in the valid, initial fbl linked list
-  // node state. `[0, bookkeeping.size() - scratch_size)` of that space will
-  // then be turned into unused nodes. The tail of FindNormalizedRanges()
-  // scratch space will be reclaimed after we are done with it.
+  // node state.
   std::byte* bookkeeping_ptr = bookkeeping_pointer_(*bookkeeping_addr, bookkeeping_size);
-  std::span<void*> find_scratch = {
-      reinterpret_cast<void**>(bookkeeping_ptr + bookkeeping_size - scratch_size),
-      scratch_size / sizeof(void*),
-  };
-  const std::byte* bookkeeping_end = bookkeeping_ptr + bookkeeping_size;
-  bookkeeping_ptr = PopulateAsBookkeeping(bookkeeping_ptr, bookkeeping_size - scratch_size);
-  ZX_ASSERT(bookkeeping_ptr);
+  ZX_ASSERT(PopulateAsBookkeeping(bookkeeping_ptr, bookkeeping_size));
 
   ranges.reset();
   bool alloc_failure = false;
@@ -135,15 +138,10 @@ fit::result<fit::failed> Pool::InitInternal(std::span<internal::RangeIterationCo
     }
     return true;
   };
-  ZX_ASSERT_MSG(memalloc::FindNormalizedRanges(ranges, find_scratch, process_range).is_ok(),
-                "Pool::Init(): bad input: the provided ranges feature overlap among different "
-                "allocated types, or an allocated type with one of kReserved or kPeripheral");
+  ZX_ASSERT(memalloc::FindNormalizedRanges(ranges, process_range).is_ok());
   if (alloc_failure) {
     return fit::failed();
   }
-
-  // Now reclaim the tail as node space.
-  PopulateAsBookkeeping(bookkeeping_ptr, bookkeeping_end - bookkeeping_ptr);
 
   // Track the bookkeeping range, so it is not later allocated.
   const Range bookkeeping{

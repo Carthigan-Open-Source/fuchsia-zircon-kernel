@@ -10,7 +10,6 @@
 #include <lib/memalloc/testing/range.h>
 #include <zircon/assert.h>
 
-#include <memory>
 #include <random>
 #include <span>
 #include <string>
@@ -29,33 +28,29 @@ using memalloc::internal::RangeIterationContext;
 void TestFindNormalizedRamRanges(std::span<memalloc::Range> input,
                                  std::span<const memalloc::Range> expected) {
   std::vector<memalloc::Range> actual;
-  memalloc::FindNormalizedRamRanges(input, [&actual](const memalloc::Range& range) {
+  auto result = memalloc::FindNormalizedRamRanges(input, [&actual](const memalloc::Range& range) {
     actual.push_back(range);
     return true;
   });
+  ASSERT_FALSE(result.is_error());
   ASSERT_NO_FATAL_FAILURE(memalloc::testing::CompareRanges(expected, {actual}));
 }
 
 void TestFindNormalizedRanges(std::span<memalloc::Range> input,
                               std::span<const memalloc::Range> expected) {
-  const size_t scratch_size = memalloc::FindNormalizedRangesScratchSize(input.size());
-  auto scratch = std::make_unique<void*[]>(scratch_size);
   std::vector<memalloc::Range> actual;
-  auto result = memalloc::FindNormalizedRanges(input, {scratch.get(), scratch_size},
-                                               [&actual](const memalloc::Range& range) {
-                                                 actual.push_back(range);
-                                                 return true;
-                                               });
+  auto result = memalloc::FindNormalizedRanges(input, [&actual](const memalloc::Range& range) {
+    actual.push_back(range);
+    return true;
+  });
   ASSERT_FALSE(result.is_error());
   ASSERT_NO_FATAL_FAILURE(memalloc::testing::CompareRanges(expected, {actual}));
 }
 
 void ExpectBadOverlap(std::span<memalloc::Range> input) {
-  const size_t scratch_size = memalloc::FindNormalizedRangesScratchSize(input.size());
-  auto scratch = std::make_unique<void*[]>(scratch_size);
   constexpr auto noop = [](const memalloc::Range& range) { return true; };
-  auto result = memalloc::FindNormalizedRanges(input, {scratch.get(), scratch_size}, noop);
-  ASSERT_TRUE(result.is_error());
+  ASSERT_TRUE(memalloc::FindNormalizedRamRanges(input, noop).is_error());
+  ASSERT_TRUE(memalloc::FindNormalizedRanges(input, noop).is_error());
 }
 
 void TestRangeStream(std::span<std::span<memalloc::Range>> inputs,
@@ -538,10 +533,6 @@ TEST(MemallocFindTests, CanShortCircuit) {
       {.addr = 80, .size = 10, .type = Type::kFreeRam},
   };
 
-  const size_t scratch_size = 4 * sizeof(ranges) * sizeof(void*);
-  auto scratch_ptr = std::make_unique<void*[]>(scratch_size);
-  std::span<void*> scratch{scratch_ptr.get(), scratch_size};
-
   std::vector<memalloc::Range> outputs;
 
   auto record_first_n = [&outputs](size_t n) -> memalloc::RangeCallback {
@@ -554,14 +545,15 @@ TEST(MemallocFindTests, CanShortCircuit) {
 
   // Only record the first RAM range.
   Shuffle(ranges);
-  memalloc::FindNormalizedRamRanges({ranges}, record_first_n(1));
+  auto result = memalloc::FindNormalizedRamRanges({ranges}, record_first_n(1));
+  ASSERT_FALSE(result.is_error());
   ASSERT_EQ(1u, outputs.size());
   EXPECT_EQ(normalized[0], outputs[0]);
 
   // Only record the first range.
   Shuffle(ranges);
   outputs.clear();
-  auto result = memalloc::FindNormalizedRanges({ranges}, scratch, record_first_n(1));
+  result = memalloc::FindNormalizedRanges({ranges}, record_first_n(1));
   ASSERT_FALSE(result.is_error());
   ASSERT_EQ(1u, outputs.size());
   EXPECT_EQ(normalized[0], outputs[0]);
@@ -569,7 +561,8 @@ TEST(MemallocFindTests, CanShortCircuit) {
   // Only record the first two RAM ranges.
   outputs.clear();
   Shuffle(ranges);
-  memalloc::FindNormalizedRamRanges({ranges}, record_first_n(2));
+  result = memalloc::FindNormalizedRamRanges({ranges}, record_first_n(2));
+  ASSERT_FALSE(result.is_error());
   ASSERT_EQ(2u, outputs.size());
   EXPECT_EQ(normalized[0], outputs[0]);
   EXPECT_EQ(normalized[3], outputs[1]);
@@ -577,7 +570,7 @@ TEST(MemallocFindTests, CanShortCircuit) {
   // Only record the first two ranges.
   outputs.clear();
   Shuffle(ranges);
-  result = memalloc::FindNormalizedRanges({ranges}, scratch, record_first_n(2));
+  result = memalloc::FindNormalizedRanges({ranges}, record_first_n(2));
   ASSERT_FALSE(result.is_error());
   ASSERT_EQ(2u, outputs.size());
   EXPECT_EQ(normalized[0], outputs[0]);
@@ -586,7 +579,8 @@ TEST(MemallocFindTests, CanShortCircuit) {
   // Only record the first three RAM ranges.
   outputs.clear();
   Shuffle(ranges);
-  memalloc::FindNormalizedRamRanges({ranges}, record_first_n(3));
+  result = memalloc::FindNormalizedRamRanges({ranges}, record_first_n(3));
+  ASSERT_FALSE(result.is_error());
   ASSERT_EQ(3u, outputs.size());
   EXPECT_EQ(normalized[0], outputs[0]);
   EXPECT_EQ(normalized[3], outputs[1]);
@@ -595,7 +589,7 @@ TEST(MemallocFindTests, CanShortCircuit) {
   // Only record the first three ranges.
   outputs.clear();
   Shuffle(ranges);
-  result = memalloc::FindNormalizedRanges({ranges}, scratch, record_first_n(3));
+  result = memalloc::FindNormalizedRanges({ranges}, record_first_n(3));
   ASSERT_FALSE(result.is_error());
   ASSERT_EQ(3u, outputs.size());
   EXPECT_EQ(normalized[0], outputs[0]);

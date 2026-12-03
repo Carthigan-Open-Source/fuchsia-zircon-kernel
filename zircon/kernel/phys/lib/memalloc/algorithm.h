@@ -65,36 +65,30 @@ class RangeStream {
 //
 // The span of ranges will be reordered, but otherwise will be preserved.
 //
-// This function runs in O(n*log(n)) time, where n is the total number of given
-// ranges.
-//
-void FindNormalizedRamRanges(RangeStream ranges, RangeCallback cb);
-
-// Used for streamlined testing.
-inline void FindNormalizedRamRanges(std::span<Range> ranges, RangeCallback cb) {
-  internal::RangeIterationContext ctx(ranges);
-  FindNormalizedRamRanges(RangeStream({&ctx, 1}), std::move(cb));
-}
-
-// The size of tne void* scratch space needed for FindNormalizedRanges() below,
-// where `n` is the size of the input RangeStream.
-constexpr size_t FindNormalizedRangesScratchSize(size_t n) { return 4 * n; }
-
-// A variant of the above algorithm that finds all of the normalized ranges in
-// order. It also runs in O(n*log(n)) time but with O(n) space. In particular,
-// a void* buffer of scratch of size `FindNormalizedRangesScratchSize()` must
-// be provided.
+// This function runs in O(n*log(n)) time and O(1) space, where n is the total
+// number of given ranges.
 //
 // Ranges may overlap only if they are of the same type or one type is
 // kFreeRam; otherwise fit::failed is returned.
-fit::result<fit::failed> FindNormalizedRanges(RangeStream ranges, std::span<void*> scratch,
-                                              RangeCallback cb);
+fit::result<fit::failed> FindNormalizedRamRanges(RangeStream ranges, RangeCallback cb);
 
 // Used for streamlined testing.
-inline fit::result<fit::failed> FindNormalizedRanges(std::span<Range> ranges,
-                                                     std::span<void*> scratch, RangeCallback cb) {
+inline fit::result<fit::failed> FindNormalizedRamRanges(std::span<Range> ranges, RangeCallback cb) {
   internal::RangeIterationContext ctx(ranges);
-  return FindNormalizedRanges(RangeStream({&ctx, 1}), scratch, std::move(cb));
+  return FindNormalizedRamRanges(RangeStream({&ctx, 1}), std::move(cb));
+}
+
+// A variant of the above algorithm that finds all of the normalized ranges in
+// order. It also runs in O(n*log(n)) time and O(1) space.
+//
+// Ranges may overlap only if they are of the same type or one type is
+// kFreeRam; otherwise fit::failed is returned.
+fit::result<fit::failed> FindNormalizedRanges(RangeStream ranges, RangeCallback cb);
+
+// Used for streamlined testing.
+inline fit::result<fit::failed> FindNormalizedRanges(std::span<Range> ranges, RangeCallback cb) {
+  internal::RangeIterationContext ctx(ranges);
+  return FindNormalizedRanges(RangeStream({&ctx, 1}), std::move(cb));
 }
 
 }  // namespace memalloc
