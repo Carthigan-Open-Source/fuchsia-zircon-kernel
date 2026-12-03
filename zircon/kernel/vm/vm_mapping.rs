@@ -1737,8 +1737,8 @@ impl VmMapping {
 
         // Persist our current caching mode. Every protect region will have the same caching mode so
         // we can acquire this from any region.
-        let new_arch_mmu_flags = new_arch_mmu_flags
-            | (self.first_region_arch_mmu_flags_locked(aspace_token) & ARCH_MMU_FLAG_CACHE_MASK);
+        let first_flags = self.first_region_arch_mmu_flags_locked(aspace_token);
+        let new_arch_mmu_flags = new_arch_mmu_flags | (first_flags & ARCH_MMU_FLAG_CACHE_MASK);
 
         // This will get called by `enumerate_protection_ranges_locked` below for every existing
         // unique protection range that gets changed and allows us to fine tune the protect action
@@ -1789,44 +1789,30 @@ impl VmMapping {
 
         // Efficiently calculate the flags before, at, and after the requested range using
         // minimal BTree searches.
-        let mut flags_before = self.first_region_arch_mmu_flags_locked(aspace_token);
-        let mut flags_at_base = self.first_region_arch_mmu_flags_locked(aspace_token);
-        let mut flags_end = self.first_region_arch_mmu_flags_locked(aspace_token);
         let mut rest_protection_ranges =
             self.rest_protection_ranges_mut_locked(aspace_token, object_token);
-        let mut base_exists = false;
 
         let mut it_base = rest_protection_ranges.upper_bound(base);
         // SAFETY: `it_base` is not before the first item.
         unsafe { it_base.prev() };
-        if let Some((addr, flags)) = it_base.get() {
-            if addr == base {
-                base_exists = true;
-                flags_at_base = flags;
+        let (flags_before, flags_at_base, base_exists) = match it_base.get() {
+            Some((addr, flags)) if addr == base => {
                 // SAFETY: `it_base` is not before the first item.
                 unsafe { it_base.prev() };
-                if let Some((_prev_addr, prev_flags)) = it_base.get() {
-                    flags_before = prev_flags;
-                }
-            } else {
-                flags_at_base = flags;
-                flags_before = flags_at_base;
+                let prev_flags = it_base.get().map_or(first_flags, |(_addr, f)| f);
+                (prev_flags, flags, true)
             }
-        }
-
-        let mut end_exists = false;
+            Some((_addr, flags)) => (flags, flags, false),
+            None => (first_flags, first_flags, false),
+        };
 
         let mut it_end = rest_protection_ranges.upper_bound(base + size);
         // SAFETY: `it_end` is not before the first item.
         unsafe { it_end.prev() };
-        if let Some((addr, flags)) = it_end.get() {
-            if addr == base + size {
-                end_exists = true;
-                flags_end = flags;
-            } else {
-                flags_end = flags;
-            }
-        }
+        let (end_exists, flags_end) = match it_end.get() {
+            Some((addr, flags)) => (addr == base + size, flags),
+            None => (false, first_flags),
+        };
 
         // We only need a boundary node at `base` if it's not the start of the mapping and the
         // preceding flags are different from the new ones.

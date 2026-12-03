@@ -875,17 +875,16 @@ impl VmAspace {
         // As documented in //docs/gen/boot-options.md.
         const MAX_ASLR_ENTROPY: u8 = 36;
 
+        let boot_options = BootOptions::get();
         let mut config = AslrConfig {
             enabled: false,
             entropy_bits: 0,
             compact_entropy_bits: 0,
             seed: [0; Prng::MIN_ENTROPY],
         };
-
-        config.enabled = type_ == Type::User && !BootOptions::get().aslr_disabled;
-        if config.enabled {
-            config.entropy_bits = BootOptions::get().aslr_entropy_bits.min(MAX_ASLR_ENTROPY);
-            config.compact_entropy_bits = 0;
+        if type_ == Type::User && !boot_options.aslr_disabled {
+            config.enabled = true;
+            config.entropy_bits = boot_options.aslr_entropy_bits.min(MAX_ASLR_ENTROPY);
         }
 
         global_prng::draw(&mut config.seed);
