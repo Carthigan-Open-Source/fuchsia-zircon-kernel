@@ -176,7 +176,7 @@ struct ThreadLayout {
 };
 // LINT.ThenChange(
 //   //zircon/kernel/include/kernel/thread.h:ThreadLayout,
-//   //zircon/kernel/kernel/thread.rs:ThreadLayout,
+//   //zircon/kernel/kernel/thread/mod.rs:ThreadLayout,
 // )
 
 #pragma GCC diagnostic pop

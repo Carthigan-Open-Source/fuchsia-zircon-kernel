@@ -77,7 +77,7 @@ typedef void (*thread_trampoline_routine)() __NO_RETURN;
 #define THREAD_SIGNAL_POLICY_KILL            (1 << 6)
 // clang-format on
 // LINT.ThenChange(
-//   //zircon/kernel/kernel/thread.rs:thread_flags_and_signals,
+//   //zircon/kernel/kernel/thread/mod.rs:thread_flags_and_signals,
 //   //zircon/kernel/kernel/thread_ffi.cc:thread_flags_and_signals,
 // )
 
@@ -208,7 +208,7 @@ class PreemptionState {
     }
     rust_preemption_state_eager_resched_reenable_slow(*this, old_state);
   }
-  // LINT.ThenChange(//zircon/kernel/kernel/thread.rs:PreemptionStateFastPaths)
+  // LINT.ThenChange(//zircon/kernel/kernel/thread/mod.rs:PreemptionStateFastPaths)
 
  private:
   friend concurrent::CapabilityToken<PreemptionState>;
@@ -784,7 +784,7 @@ struct Thread : public ChainLockable {
   [[maybe_unused]] ThreadStallState memory_stall_state_ TA_GUARDED(preempt_disabled_token) =
       ThreadStallState::IgnoredKernelOnly;
   // LINT.ThenChange(
-  //   //zircon/kernel/kernel/thread.rs:ThreadLayout,
+  //   //zircon/kernel/kernel/thread/mod.rs:ThreadLayout,
   //   //zircon/kernel/include/kernel/thread_layout.h:ThreadLayout,
   // )
 };

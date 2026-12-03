@@ -293,7 +293,7 @@ kernel_rust_mod("kernel-rs") {
     "stats.rs",
     "task_runtime_stats.rs",
     "task_runtime_timers.rs",
-    "thread.rs",
+    "thread/mod.rs",
     "timer.rs",
     "types.rs",
     "wait_queue.rs",

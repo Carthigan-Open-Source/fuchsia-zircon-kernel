@@ -31,14 +31,14 @@ static_assert(static_cast<int>(ThreadStallState::IgnoredKernelOnly) == 0);
 static_assert(static_cast<int>(ThreadStallState::Inactive) == 1);
 static_assert(static_cast<int>(ThreadStallState::Progressing) == 2);
 static_assert(static_cast<int>(ThreadStallState::Stalling) == 3);
-// LINT.ThenChange(//zircon/kernel/kernel/thread.rs:ThreadStallState)
+// LINT.ThenChange(//zircon/kernel/kernel/thread/mod.rs:ThreadStallState)
 
 // LINT.IfChange(ThreadMigrateStage)
 static_assert(sizeof(Thread::MigrateStage) == 1);
 static_assert(static_cast<int>(Thread::MigrateStage::Save) == 0);
 static_assert(static_cast<int>(Thread::MigrateStage::Restore) == 1);
 static_assert(static_cast<int>(Thread::MigrateStage::Exiting) == 2);
-// LINT.ThenChange(//zircon/kernel/kernel/thread.rs:ThreadMigrateStage)
+// LINT.ThenChange(//zircon/kernel/kernel/thread/mod.rs:ThreadMigrateStage)
 // NOLINTBEGIN(bugprone-signed-bitwise)
 // LINT.IfChange(thread_flags_and_signals)
 // Keep THREAD_FLAG_* and THREAD_SIGNAL_* in sync with Rust's constants.
@@ -57,7 +57,7 @@ static_assert(THREAD_SIGNAL_CHECK_RSEQ == 1 << 5);
 static_assert(THREAD_SIGNAL_POLICY_KILL == 1 << 6);
 // LINT.ThenChange(
 //   //zircon/kernel/include/kernel/thread.h:thread_flags_and_signals,
-//   //zircon/kernel/kernel/thread.rs:thread_flags_and_signals,
+//   //zircon/kernel/kernel/thread/mod.rs:thread_flags_and_signals,
 // )
 // NOLINTEND(bugprone-signed-bitwise)
 
