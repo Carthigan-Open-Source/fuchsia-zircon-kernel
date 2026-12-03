@@ -3146,4 +3146,125 @@ TEST(Threads, SuspendAndKillDebugRead) {
   ASSERT_OK(process.wait_one(ZX_PROCESS_TERMINATED, zx::time::infinite(), nullptr));
 }
 
+// Verifies that closing a suspend token (asynchronously resuming the thread) and immediately
+// acquiring a new suspend token never transiently drops out of the suspended state (which would
+// cause zx_thread_read_state to fail with ZX_ERR_BAD_STATE or assert ZX_THREAD_RUNNING while the
+// new token is open).
+TEST(Threads, BackToBackSuspendReadState) {
+  zx::event event;
+  ASSERT_OK(zx::event::create(0, &event));
+
+  constexpr size_t kTargetThreads = 8;
+  TestThread targets[kTargetThreads];
+
+  constexpr size_t kTargetedSpinners = 4;
+  constexpr size_t kMaxSpinThreads = 8;
+  // Spawn enough spinners to create scheduling contention and widen the race window between
+  // `Thread::resume()` and `current_do_suspend()` completing, while keeping thread counts bounded
+  // on sanitizer bots. Only the first `kTargetedSpinners` spinners are suspended in the concurrent
+  // phase below; any remaining spinners keep running continuously for CPU contention.
+  const size_t num_spinners =
+      std::clamp<size_t>(zx_system_get_num_cpus(), kTargetedSpinners, kMaxSpinThreads);
+  // Pad each spinner's atomic to its own cache line so concurrent `atomic_exchange` loops across
+  // multiple CPUs do not false-share a single cache line or exclusives granule.
+  struct alignas(128) SpinState {
+    std::atomic_int value{0};
+  };
+  SpinState spin_states[kMaxSpinThreads]{};
+  TestThread spinners[kMaxSpinThreads];
+
+  // Declared after `targets` and `spinners` (and before starting any threads) so on any exit path
+  // it signals threads to exit before `~TestThread()` waits for them.
+  auto cleanup = fit::defer([&] {
+    for (size_t i = 0; i < num_spinners; ++i) {
+      spin_states[i].value.store(kTestAtomicExitValue, std::memory_order_relaxed);
+    }
+    EXPECT_OK(event.signal(0, ZX_USER_SIGNAL_0));
+  });
+
+  for (auto& t : targets) {
+    ASSERT_NO_FATAL_FAILURE(t.Init("suspend-race-target"));
+    ASSERT_NO_FATAL_FAILURE(t.Start(threads_test_wait_fn, event.get()));
+    wait_thread_blocked(t.thread().get(), ZX_THREAD_STATE_BLOCKED_WAIT_ONE);
+  }
+
+  for (size_t i = 0; i < num_spinners; ++i) {
+    ASSERT_NO_FATAL_FAILURE(spinners[i].Init("suspend-race-spinner"));
+    ASSERT_NO_FATAL_FAILURE(spinners[i].Start(threads_test_atomic_store, &spin_states[i].value));
+  }
+  for (size_t i = 0; i < num_spinners; ++i) {
+    while (spin_states[i].value.load(std::memory_order_relaxed) != kTestAtomicSetValue) {
+      zx::nanosleep(zx::deadline_after(zx::usec(100)));
+    }
+  }
+
+  constexpr zx::duration kPhaseBudget = zx::sec(2);
+  constexpr size_t kMinIterations = 32;
+  constexpr size_t kMaxIterations = 500;
+  const zx::time phase1_deadline = zx::deadline_after(kPhaseBudget);
+  for (size_t iter = 0; iter < kMaxIterations &&
+                        (iter < kMinIterations || zx::clock::get_monotonic() < phase1_deadline);
+       ++iter) {
+    zx::suspend_token tokens[kTargetThreads];
+    for (size_t i = 0; i < kTargetThreads; ++i) {
+      ASSERT_OK(targets[i].thread().suspend(&tokens[i]));
+    }
+    for (const auto& t : targets) {
+      zx_signals_t observed = 0;
+      ASSERT_OK(t.thread().wait_one(ZX_THREAD_SUSPENDED, zx::time::infinite(), &observed));
+    }
+    for (const auto& t : targets) {
+      zx_signals_t observed = 0;
+      EXPECT_EQ(t.thread().wait_one(ZX_THREAD_RUNNING, zx::time::infinite_past(), &observed),
+                ZX_ERR_TIMED_OUT);
+      zx_thread_state_general_regs_t regs{};
+      ASSERT_OK(t.thread().read_state(ZX_THREAD_STATE_GENERAL_REGS, &regs, sizeof(regs)));
+    }
+  }
+
+  // Also exercise multiple concurrent suspender threads opening and closing overlapping suspend
+  // tokens against both blocked (`targets`) and actively executing (`spinners`) threads, verifying
+  // that once `ZX_THREAD_SUSPENDED` is observed while holding a token, `ZX_THREAD_RUNNING` never
+  // asserts and the thread's user registers remain readable and quiescent until the token closes.
+  constexpr size_t kSuspenderThreads = 4;
+  constexpr size_t kMinConcurrentIterations = 16;
+  constexpr size_t kMaxConcurrentIterations = 250;
+  const zx::time phase2_deadline = zx::deadline_after(kPhaseBudget);
+  std::thread suspenders[kSuspenderThreads];
+  auto join_suspenders = fit::defer([&] {
+    for (auto& s : suspenders) {
+      if (s.joinable()) {
+        JoinThreadAndWaitForTermination(s);
+      }
+    }
+  });
+  for (size_t worker = 0; worker < kSuspenderThreads; ++worker) {
+    suspenders[worker] = std::thread([&, worker] {
+      for (size_t iter = 0;
+           iter < kMaxConcurrentIterations &&
+           (iter < kMinConcurrentIterations || zx::clock::get_monotonic() < phase2_deadline);
+           ++iter) {
+        const zx::thread& blocked_target = targets[(iter + worker) % kTargetThreads].thread();
+        const zx::thread& running_target = spinners[(iter + worker) % kTargetedSpinners].thread();
+        for (const zx::thread* target : {&blocked_target, &running_target}) {
+          zx::suspend_token token;
+          ASSERT_OK(target->suspend(&token));
+          zx_signals_t observed = 0;
+          ASSERT_OK(target->wait_one(ZX_THREAD_SUSPENDED, zx::time::infinite(), &observed));
+          EXPECT_EQ(target->wait_one(ZX_THREAD_RUNNING, zx::time::infinite_past(), &observed),
+                    ZX_ERR_TIMED_OUT);
+          zx_thread_state_general_regs_t regs1{};
+          ASSERT_OK(target->read_state(ZX_THREAD_STATE_GENERAL_REGS, &regs1, sizeof(regs1)));
+          zx::nanosleep(zx::deadline_after(zx::usec(worker * 5)));
+          EXPECT_EQ(target->wait_one(ZX_THREAD_RUNNING, zx::time::infinite_past(), &observed),
+                    ZX_ERR_TIMED_OUT);
+          zx_thread_state_general_regs_t regs2{};
+          ASSERT_OK(target->read_state(ZX_THREAD_STATE_GENERAL_REGS, &regs2, sizeof(regs2)));
+          ASSERT_BYTES_EQ(&regs1, &regs2, sizeof(regs1));
+        }
+      }
+    });
+  }
+}
+
 }  // namespace

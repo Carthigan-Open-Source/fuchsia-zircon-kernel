@@ -28,6 +28,23 @@ closed protocol Task {
     /// after `zx_task_suspend()` is invoked, unless it is currently blocked in
     /// the kernel, in which case it will suspend after being unblocked.
     ///
+    /// Although entering suspension is asynchronous, the suspend request is
+    /// latched before `zx_task_suspend()` returns `ZX_OK`. If a thread of the
+    /// task is subsequently observed asserting `ZX_THREAD_SUSPENDED`, that
+    /// thread will remain suspended (and will not transiently clear
+    /// `ZX_THREAD_SUSPENDED` or assert `ZX_THREAD_RUNNING`) at least until the
+    /// returned suspend token is closed or the task is killed, even if
+    /// `ZX_THREAD_SUSPENDED` was already asserted due to another suspend token
+    /// that was concurrently or recently closed.
+    ///
+    /// Threads currently handling an exception are not covered by this
+    /// guarantee: they do not assert `ZX_THREAD_SUSPENDED` while blocked on
+    /// exception handling and may briefly be neither in an exception nor
+    /// suspended while transitioning out of exception handling into suspension.
+    /// TODO(https://fxbug.dev/42071974): This exception-handling gap is current
+    /// behavior rather than the eventual intent; once fixed, suspend latching
+    /// should also hold across exception handling transitions.
+    ///
     /// Tasks can be suspended and/or resumed before they are started. If a task is
     /// started while suspended, it will enter suspension before executing any code.
     /// Similarly, starting a new thread on a suspended process will suspend the thread
