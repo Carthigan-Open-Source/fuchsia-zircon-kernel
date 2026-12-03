@@ -131,7 +131,7 @@ static_assert(!IsFidlEnum<uint64_t>::value);
 
 // FidlUnderlyingTypeOrType<T>::type gets std::underlying_type<T>::type if T is a FIDL enum, or T
 // otherwise.  The notion "is an enum" in this context includes FIDL flexible enums despite not
-// being C++ enums after LLCPP FIDL codegen.  For such LLCPP FIDL flexible enums this returns the
+// being C++ enums after wire FIDL codegen.  For such wire FIDL flexible enums this returns the
 // type which they implicitly convert to/from.
 template <typename T, typename Enable = void>
 struct FidlUnderlyingTypeOrType : TypeIdentity<T> {};
@@ -179,9 +179,7 @@ constexpr FidlUnderlyingTypeOrType_t<T> fidl_underlying_cast(const T& value) {
 // We provide copy when the v1 Layout=Simple struct has MaxNumHandles == 0.
 // We provide move when the v1 Layout=Simple struct has MaxNumHandles != 0.
 
-// When we provide move, we only provide move from llcpp, not from FIDL C.
-//
-// See fidl_struct.h's TakeAsLlcpp() for a way to convert from FIDL C to llcpp first.
+// When we provide move, we only provide move from wire types.
 
 [[nodiscard]] fpromise::result<std::string> V2CopyFromV1HeapType(
     fuchsia_sysmem::HeapType heap_type);
