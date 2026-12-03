@@ -17,10 +17,10 @@ use pin_init::{pin_data, pinned_drop};
 use zx_status::Status;
 
 use crate::arm_smmu::common::{
-    ALL_PERM_FLAGS, ArmSmmuMode, BtiPageLeakReason, DEFAULT_MAX_PAGE_CACHE_ENTRIES,
-    DEFAULT_TTBR0_ADDR_SPACE_SZ, DeviceAspace, EscapedName, MappedPin, MappingAllocation,
-    PAGE_SIZE, PinnedVmoSource, RequireContiguousMapping, SmmuEnv, SmmuPinnedVmo, SmmuRawMutex,
-    TlbInvalidator, ZX_MAX_NAME_LEN, is_page_rounded,
+    ALL_PERM_FLAGS, ArmSmmuMode, BtiPageLeakReason, DEFAULT_MAX_PAGE_CACHE_ENTRIES, DeviceAspace,
+    EscapedName, MappedPin, MappingAllocation, NoOpTlbInvalidator, PAGE_SIZE, PinnedVmoSource,
+    RequireContiguousMapping, SmmuEnv, SmmuPinnedVmo, SmmuRawMutex, TlbInvalidator,
+    ZX_MAX_NAME_LEN, is_page_rounded,
 };
 use crate::arm_smmu::v2::context_bank::ContextBank;
 use crate::arm_smmu::v2::reg_shadow::RegShadow;
@@ -170,13 +170,6 @@ impl TlbInvalidator for BtiTlbInvalidator<'_> {
     }
 }
 
-struct NoOpTlbInvalidator;
-
-impl TlbInvalidator for NoOpTlbInvalidator {
-    #[inline]
-    fn invalidate(&mut self, _base: u64, _size: u64) {}
-}
-
 /// Deferred log payload returned by [`SmmuV2Bti::enter_fault_mode_locked`] so callers can release
 /// `bti.lock` before formatting/printing console output.
 pub(crate) struct FaultModeLog {
@@ -232,32 +225,41 @@ impl SmmuV2Bti {
         EscapedName::new(name)
     }
 
-    /// Creates a `DeviceAspace` for a translation-mode BTI.
-    pub(crate) fn create_aspace() -> Result<kalloc::Box<DeviceAspace>, Status> {
+    /// First allocatable IOVA for translation-mode BTIs (`2 MiB`, the second L3 page table).
+    const LOWER_ASPACE_BOUND: u64 = {
+        assert!(PAGE_SIZE == 4096, "SMMU Device Address Space manager assumes 4k pages");
+        let bound = PAGE_SIZE * 512;
+        assert!(bound < (1u64 << 32));
+        bound
+    };
+
+    /// Creates a `DeviceAspace` covering `[2 MiB, 1 << bits)` for a translation-mode BTI.
+    pub(crate) fn create_aspace(bits: u32) -> Result<kalloc::Box<DeviceAspace>, Status> {
+        assert!((32..=48).contains(&bits));
         // Allocations start at the second L3 page (index == 1 at L2) in the page
         // tables. This is 2MB when page size is 4KB.
         //
-        // All of our mappings are going to be done using the page tables specified by
-        // TTBR0, we are not going to be using TTBR1. By default, given the way that
-        // we configure the hardware, this means that TTBR0 will control the mappings
-        // in the device address space on the range from `[0, DEFAULT_TTBR0_ADDR_SPACE_SZ)`.
-        //
-        // The actual range controlled by the `DeviceAspace` instance, however, will be
-        // `[2MB, DEFAULT_TTBR0_ADDR_SPACE_SZ)` ==
-        // `[LOWER_ASPACE_BOUND, DEFAULT_TTBR0_ADDR_SPACE_SZ)`.
-        //
-        // To construct the `DeviceAspace` object, we need to pass the base address and
-        // the size of the region to manage. The base address is `LOWER_ASPACE_BOUND`,
-        // but the size of the managed space ends up being
-        // `DEFAULT_TTBR0_ADDR_SPACE_SZ - LOWER_ASPACE_BOUND`. Statically assert that
-        // this is computable before passing the value on to `DeviceAspace::create`.
-        const _: () =
-            assert!(PAGE_SIZE == 4096, "SMMU Device Address Space manager assumes 4k pages");
-        const LOWER_ASPACE_BOUND: u64 = PAGE_SIZE * 512;
-        const _: () = assert!(LOWER_ASPACE_BOUND < DEFAULT_TTBR0_ADDR_SPACE_SZ);
-        const DEV_ASPACE_SIZE: u64 = DEFAULT_TTBR0_ADDR_SPACE_SZ - LOWER_ASPACE_BOUND;
+        // All of our mappings are done using the page tables specified by TTBR0; TTBR1 is not
+        // used. Given `TCR.T0SZ = 64 - bits`, TTBR0 controls `[0, 1 << bits)`, and the range
+        // managed by `DeviceAspace` is `[LOWER_ASPACE_BOUND, 1 << bits)`.
+        let dev_aspace_size = (1u64 << bits) - Self::LOWER_ASPACE_BOUND;
 
-        DeviceAspace::create(LOWER_ASPACE_BOUND, DEV_ASPACE_SIZE, DEFAULT_MAX_PAGE_CACHE_ENTRIES)
+        DeviceAspace::create(
+            Self::LOWER_ASPACE_BOUND,
+            dev_aspace_size,
+            DEFAULT_MAX_PAGE_CACHE_ENTRIES,
+        )
+    }
+
+    /// Creates a provisional `DeviceAspace` for a translation-mode BTI on an off-at-boot SMMUv2:
+    /// capped at `[2 MiB, 4 GiB)` with an `L0` root until first power-on probes `IDR2.UBS`.
+    pub(crate) fn create_provisional_aspace() -> Result<kalloc::Box<DeviceAspace>, Status> {
+        DeviceAspace::create_provisional(
+            Self::LOWER_ASPACE_BOUND,
+            32,
+            48,
+            DEFAULT_MAX_PAGE_CACHE_ENTRIES,
+        )
     }
 
     /// Creates and initializes a new `SmmuV2Bti` instance, taking control of `smrg` and (optional)
@@ -311,7 +313,12 @@ impl SmmuV2Bti {
         // can know about it yet; the first time another concurrent execution context could become
         // aware of us is when we enable context bank interrupts at the end of initialization below.
         let maybe_aspace = if initial_mode == BtiMode::Translation {
-            match Self::create_aspace() {
+            let aspace_res = if *smmu_guard.iova_bits_provisional() {
+                Self::create_provisional_aspace()
+            } else {
+                Self::create_aspace(*smmu_guard.max_iova_bits())
+            };
+            match aspace_res {
                 Ok(a) => Some(a),
                 Err(status) => {
                     dprintf!(
@@ -506,18 +513,62 @@ impl SmmuV2Bti {
     /// Power transition, `SmmuV2::reinit_after_power_on`: writes this BTI's context bank, and
     /// then its stream match register groups, back to the hardware from the shadow, and lets
     /// this BTI's register code use the hardware again. The caller has made sure that no
-    /// stream match register is valid, that this bank is disabled, and that the TLB has been
-    /// emptied since.
+    /// stream match register is valid, that this bank is disabled (and not live in `shadow`),
+    /// and that the TLB has been emptied since.
     ///
-    /// All under one hold of this BTI's lock: whatever this BTI did while the hardware was not
-    /// in use changed the shadow only, and is in the hardware when the lock is released.
+    /// When `fixup_iova_bits` is `Some(actual_bits)` (first power-on of an off-at-boot SMMUv2),
+    /// this also acquires `pmt_lock` before this BTI's lock, finalizes the provisional
+    /// `DeviceAspace`, and updates `TCR.T0SZ`/`TTBR0` in `RegShadow` before replaying to
+    /// hardware. Otherwise it runs under one hold of this BTI's lock: whatever this BTI did while
+    /// the hardware was not in use changed the shadow only, and is in the hardware when the lock
+    /// is released.
     pub(crate) fn power_replay(
         &self,
         smmu: &SmmuV2,
         shadow: &RegShadow,
+        fixup_iova_bits: Option<u32>,
         actlr_diffs: &mut ActlrDiffSummary,
     ) {
-        ksync::lock!(let guard = self.lock_lock());
+        if let Some(actual_bits) = fixup_iova_bits {
+            ksync::lock!(let mut pmt_guard = self.lock_pmt_lock());
+            ksync::lock!(let mut guard = self.lock_lock());
+            if let Some(cb) = guard.context_bank().as_ref() {
+                debug_assert!(!shadow.bank_live(cb.cb_ndx()));
+            }
+            if let Some(aspace) = pmt_guard.as_mut().aspace_mut().as_mut() {
+                // SAFETY: The caller (`reinit_after_power_on`) disabled all SMRs and banks,
+                // performed a global `TLBIALL`, and kept this bank non-live in `shadow`
+                // (debug-asserted above), so no live hardware context bank can walk the old `L0`
+                // root before `update_iova_bits` and `hw_replay_bank` rewrite `TTBR0`/`TCR.T0SZ`.
+                let res = if let Some(cb) = guard.context_bank().as_ref() {
+                    let mut inv = cb.make_inval_op();
+                    unsafe { aspace.finalize_provisional_bits(actual_bits, &mut inv) }
+                } else {
+                    unsafe {
+                        aspace.finalize_provisional_bits(actual_bits, &mut NoOpTlbInvalidator)
+                    }
+                };
+                res.expect("provisional DeviceAspace finalization is infallible");
+            }
+            let aspace_ref = pmt_guard.aspace().as_deref();
+            if let Some(cb) = guard.as_mut().context_bank_mut().as_mut() {
+                debug_assert!(!shadow.bank_live(cb.cb_ndx()));
+                cb.update_iova_bits(actual_bits, aspace_ref);
+            }
+            self.power_replay_locked(smmu, shadow, &guard, actlr_diffs);
+        } else {
+            ksync::lock!(let guard = self.lock_lock());
+            self.power_replay_locked(smmu, shadow, &guard, actlr_diffs);
+        }
+    }
+
+    fn power_replay_locked(
+        &self,
+        smmu: &SmmuV2,
+        shadow: &RegShadow,
+        guard: &SmmuV2BtiLockGuard<'_>,
+        actlr_diffs: &mut ActlrDiffSummary,
+    ) {
         if let Some(cb) = guard.context_bank().as_ref() {
             let ndx = cb.cb_ndx();
             let cb_base = smmu.get_cb_base(ndx);

@@ -339,6 +339,10 @@ pub(in crate::arm_smmu) trait SmmuController {
     /// Returns the output address size to program for stage 1 translation: the hardware's
     /// (`IDR2.OAS`), and at most the 48 bits our translation tables hold.
     fn stage1_output_size(&self) -> TcrIps;
+
+    /// Returns the `TCR.T0SZ` value (`64 - max_iova_bits`, in `16..=32`) to program on stage-1
+    /// context banks.
+    fn stage1_t0sz(&self) -> u32;
 }
 
 /// Lightweight value bundle implementing [`SmmuController`] for both locked production `SmmuV2`
@@ -363,6 +367,8 @@ pub(in crate::arm_smmu) struct SmmuParams<'a> {
     pub gr1_base: SmmuMmio,
     /// See [`SmmuController::stage1_output_size`].
     pub pa_size: TcrIps,
+    /// See [`SmmuController::stage1_t0sz`].
+    pub t0sz: u32,
     /// MMIO handle for Context Bank 0 (`CB0`).
     pub cb0_base: SmmuMmio,
     /// Size in bytes of each register page (`0x1000` or `0x10000`).
@@ -413,6 +419,11 @@ impl SmmuController for SmmuParams<'_> {
     #[inline]
     fn stage1_output_size(&self) -> TcrIps {
         self.pa_size
+    }
+
+    #[inline]
+    fn stage1_t0sz(&self) -> u32 {
+        self.t0sz
     }
 
     #[inline]

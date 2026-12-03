@@ -1439,10 +1439,23 @@ The first `reinit_after_power_on` reads the real ID registers and compares:
 
 - The register page size and count must be exactly as promised: every register address the
   driver computed depends on them.
-- It must be an SMMUv2 with stream matching and an interrupt per context bank, as `init`
-  requires of any instance.
-- Of stream match register groups, context banks, stream ID bits and stage 1 support it may
+- It must have stage-1 translation (`IDR0.S1TS != 0`), no stage-2-only context banks
+  (`IDR0.S2TS == 0 || IDR1.NUMS2CB == 0`), stream matching, an interrupt per context bank, the
+  AArch64 translation table format with 4KB pages, and known `IDR2.OAS` and `IDR2.UBS` encodings, as `init`
+  requires of any active instance (an active off-at-boot instance with `S1_TS == 0` is refused at
+  boot).
+- Of stream match register groups, context banks, stream ID bits, and output address size it may
   have more than was promised. What was promised stays the driver's limit.
+- `IDR2.UBS` is not carried in `params`, so before the first `reinit_after_power_on` every
+  pre-created translation-mode BTI uses a provisional 4-level (`L0`) address space capped at the
+  architectural 32-bit minimum (`4 GiB`, `TCR.T0SZ = 32`, reserving `[4 GiB, 256 TiB)` inside its
+  `RegionAllocator`). Because `T0SZ = 32` with an `L0` root would mis-walk on live hardware
+  (`T0SZ` in `25..=33` starts at `L1`), this provisional `TCR`/`TTBR0` pair exists only in
+  `RegShadow` while the instance is unpowered; the first `reinit_after_power_on` calls
+  `DeviceAspace::finalize_provisional_bits` and `ContextBank::update_iova_bits` to release the
+  reservation, trim the unused tail above `2^min(UBS, 48)`, update `TCR.T0SZ` (so `aspace_size`
+  stays `4 GiB` or grows to `2^min(UBS, 48)`), and promote `L0[0]` to the `L1` root when
+  `min(UBS, 48) <= 39`, all before `hw_replay_bank` writes the shadow to hardware.
 - Anything else is a **kernel panic**: BTIs have been built from the promise, the boot data is
   wrong, and it has to be fixed. It describes fixed silicon, so this can only fire the first time
   the instance is powered while a board is being brought up.

@@ -10,13 +10,13 @@ use core::pin::Pin;
 use core::sync::atomic::Ordering;
 
 use fbl::UniquePtr;
-use region_alloc::{AllowOverlap, RegionSpan};
+use region_alloc::{AllowIncomplete, AllowOverlap, RegionSpan};
 use zx_status::Status;
 
 use super::constants::{PAGE_MASK, PAGE_SHIFT, PAGE_SIZE, PAGE_SIZE_USIZE};
 use super::env::{PinnedVmoSource, SmmuEnv, SmmuPage, SmmuPinnedVmo, SmmuRawMutex};
 use super::page_cache::PageCache;
-use super::translation_table::{TranslationTableHelper, table_slice};
+use super::translation_table::{StartLevel, TranslationTableHelper, table_slice};
 use super::vmsav8_64::{
     assert_table_page_addressable, get_table_entry_paddr, is_table_entry, is_valid_addr,
     is_valid_entry, make_page_entry, write_pte, zero_table_page,
@@ -189,7 +189,8 @@ impl UnmappedPin {
 }
 
 /// Trait implemented by SMMU context bank TLB invalidation helpers passed into
-/// [`DeviceAspace::map`], [`DeviceAspace::unmap`], and [`DeviceAspace::free_translation_tables`].
+/// [`DeviceAspace::map`], [`DeviceAspace::unmap`], [`DeviceAspace::finalize_provisional_bits`],
+/// and [`DeviceAspace::free_translation_tables`].
 pub trait TlbInvalidator {
     /// Invalidates cached TLB entries covering `[base, base + size)` in this device address space,
     /// or the entire address space when `size == 0`.
@@ -202,12 +203,29 @@ pub trait TlbInvalidator {
     }
 }
 
-/// Manages a 4-level VMSAv8-64 stage-1 translation table tree and IOVA region allocator for an
-/// SMMU context bank.
+/// No-op [`TlbInvalidator`] for teardown or unpowered/test address spaces where no live hardware
+/// context bank can walk the translation tables.
+pub(crate) struct NoOpTlbInvalidator;
+
+impl TlbInvalidator for NoOpTlbInvalidator {
+    fn invalidate(&mut self, _base: u64, _size: u64) {}
+}
+
+/// Manages a 3-level or 4-level VMSAv8-64 stage-1 translation table tree and IOVA region allocator
+/// for an SMMU context bank.
 pub struct DeviceAspace {
     aspace_start: u64,
     aspace_len: u64,
+    /// Architectural VMSAv8-64 level of `root_tt_page` (`L1` for `<= 39`-bit input spaces, `L0`
+    /// for `40..=48`-bit input spaces and provisional off-at-boot address spaces).
+    start_level: StartLevel,
     max_cache_pages: u32,
+    /// Reserved upper IOVA range (`[1 << provisional_bits, 1 << max_bits)`) held while an
+    /// off-at-boot SMMUv2 has not yet been probed for `IDR2.UBS`.
+    ///
+    /// **Drop order**: declared before `avail_regions` (and explicitly cleared in `Drop::drop`) so
+    /// the reserved region is always returned to `avail_regions` before `avail_regions` drops.
+    provisional_cap: Option<Allocation>,
     // TODO(johngro): This is currently doing all of its bookkeeping using direct
     // heap allocations. Consider switching it to use a RegionPool slab allocator
     // instead.
@@ -222,8 +240,9 @@ pub struct DeviceAspace {
     /// performing operations like mapping/unmapping.
     tt_helper: TranslationTableHelper,
     /// We currently only use the VMSAv8-64 translation table format with 4k
-    /// granules. This means that we have 4 levels of translation table, each with
-    /// 512 64-bit table entries.
+    /// granules. This means that we have 3 or 4 levels of translation table
+    /// (`L1..=L3` for `<= 39`-bit input spaces, `L0..=L3` for `40..=48`-bit
+    /// input spaces), each with 512 64-bit table entries.
     ///
     /// As long as we are operating, we always hold onto (at least) the root page,
     /// which we model as an `SmmuPage` whose 4 KiB physical page contains 512
@@ -232,6 +251,13 @@ pub struct DeviceAspace {
 }
 
 impl DeviceAspace {
+    /// Returns the architectural VMSAv8-64 4 KiB granule start level (`L1` for `<= 39`-bit input
+    /// spaces, `L0` for `40..=48`-bit input spaces).
+    #[inline]
+    pub(crate) const fn start_level_for_end(aspace_end: u64) -> StartLevel {
+        if aspace_end <= (1u64 << 39) { StartLevel::L1 } else { StartLevel::L0 }
+    }
+
     /// Creates and initializes a new [`DeviceAspace`] covering `[aspace_start, aspace_start +
     /// aspace_len)` with up to `max_cache_pages` cached translation table pages.
     ///
@@ -242,10 +268,15 @@ impl DeviceAspace {
         aspace_len: u64,
         max_cache_pages: u32,
     ) -> Result<kalloc::Box<Self>, Status> {
-        // Address spaces must have a non-zero length, and may not wrap.
-        if aspace_len == 0 || aspace_start.checked_add(aspace_len).is_none() {
+        // Address spaces must have a non-zero length, may not wrap, and must fit within the
+        // 48-bit VMSAv8-64 input address range.
+        let Some(aspace_end) = aspace_start.checked_add(aspace_len) else {
+            return Err(Status::INVALID_ARGS);
+        };
+        if aspace_len == 0 || aspace_end > (1u64 << 48) {
             return Err(Status::INVALID_ARGS);
         }
+        let start_level = Self::start_level_for_end(aspace_end);
 
         // Pre-allocate the `DeviceAspace` and `RegionAllocator` boxes and add the initial valid
         // address space region to `avail_regions` before checking out `root_tt_page` from
@@ -273,7 +304,77 @@ impl DeviceAspace {
         uninit_aspace.write(Self {
             aspace_start,
             aspace_len,
+            start_level,
             max_cache_pages,
+            provisional_cap: None,
+            avail_regions,
+            page_cache,
+            tt_helper: TranslationTableHelper::new(),
+            root_tt_page: Some(root_tt_page),
+        });
+        // SAFETY: `uninit_aspace` was initialized by `MaybeUninit::write` above.
+        let aspace = unsafe { uninit_aspace.assume_init() };
+
+        Ok(aspace)
+    }
+
+    /// Creates a provisional [`DeviceAspace`] for an off-at-boot SMMUv2 whose upstream bus width
+    /// (`IDR2.UBS`) is not yet known.
+    ///
+    /// The underlying allocator spans `[aspace_start, 1 << max_bits)` with a 4-level (`L0`) root
+    /// (requiring `max_bits > 39`), while `[1 << provisional_bits, 1 << max_bits)` is reserved in
+    /// `provisional_cap` so pre-probe allocations stay strictly within
+    /// `[aspace_start, 1 << provisional_bits)` (guaranteed valid for any architectural
+    /// `IDR2.UBS >= 32`). Because the provisional `TCR.T0SZ = 32` paired with an `L0` root would
+    /// mis-walk on live hardware (`T0SZ` in `25..=33` starts at `L1`), this state must exist only
+    /// in `RegShadow` while the instance is unpowered. On first power-on,
+    /// [`Self::finalize_provisional_bits`] releases the cap and trims the unneeded tail in-place
+    /// without allocating memory, promoting `L0[0]` to `L1` if `actual_bits <= 39`, before
+    /// `hw_replay_bank` writes the shadow to hardware.
+    pub fn create_provisional(
+        aspace_start: u64,
+        provisional_bits: u32,
+        max_bits: u32,
+        max_cache_pages: u32,
+    ) -> Result<kalloc::Box<Self>, Status> {
+        if provisional_bits < 32 || max_bits <= 39 || provisional_bits >= max_bits || max_bits > 48
+        {
+            return Err(Status::INVALID_ARGS);
+        }
+        let provisional_end = 1u64 << provisional_bits;
+        let max_end = 1u64 << max_bits;
+        if provisional_end <= aspace_start {
+            return Err(Status::INVALID_ARGS);
+        }
+        let start_level = Self::start_level_for_end(max_end);
+
+        let mut uninit_aspace =
+            kalloc::Box::<Self>::try_new_uninit().map_err(|_| Status::NO_MEMORY)?;
+
+        // Declare `avail_regions` before `provisional_cap` so local LIFO drop on any error below
+        // returns `provisional_cap` to `avail_regions` before `avail_regions` drops.
+        let avail_regions =
+            kalloc::Box::try_pin_init(RegionAllocator::init()).map_err(|_| Status::NO_MEMORY)?;
+
+        avail_regions.add_region(
+            RegionSpan { base: aspace_start, size: max_end - aspace_start },
+            AllowOverlap::No,
+        )?;
+        let provisional_cap = avail_regions.get_region_specific(RegionSpan {
+            base: provisional_end,
+            size: max_end - provisional_end,
+        })?;
+
+        let mut page_cache = PageCache::new();
+        let root_tt_page = page_cache.get_page()?;
+        assert_table_page_addressable(root_tt_page.paddr());
+
+        uninit_aspace.write(Self {
+            aspace_start,
+            aspace_len: provisional_end - aspace_start,
+            start_level,
+            max_cache_pages,
+            provisional_cap: Some(provisional_cap),
             avail_regions,
             page_cache,
             tt_helper: TranslationTableHelper::new(),
@@ -375,12 +476,15 @@ impl DeviceAspace {
                 // If this is the first page, we need to initialize our helper with the
                 // starting device virtual address. Otherwise, we need to advance it.
                 //
-                // SAFETY: `root_tt_page` and all intermediate table pages reachable from it are
-                // valid, live 4 KiB translation table pages checked out from `self.page_cache` and
-                // exclusively managed by `self`.
+                // SAFETY: `root_tt_page` is a root translation table page at `self.start_level`,
+                // `alloc_base` is page-aligned and within the input range of `self.start_level`,
+                // and all intermediate table pages reachable from it are valid, live 4 KiB
+                // translation table pages checked out from `self.page_cache` and exclusively
+                // managed by `self`.
                 unsafe {
                     if i == 0 {
                         self.tt_helper.initialize_for_map(
+                            self.start_level,
                             alloc_base,
                             root_tt_page,
                             &mut self.page_cache,
@@ -467,18 +571,24 @@ impl DeviceAspace {
         debug_assert!((size >> PAGE_SHIFT) <= (u32::MAX as u64));
 
         let root_tt_page = self.root_tt_page.expect("root_tt_page must be valid during unmap");
-        // SAFETY: `root_tt_page` and all intermediate table pages reachable from it are valid,
-        // live 4 KiB translation table pages checked out from `self.page_cache` and exclusively
-        // managed by `self`.
+        // SAFETY: `root_tt_page` is a root translation table page at `self.start_level`, `addr` is
+        // page-aligned and within the input range of `self.start_level`, and all intermediate
+        // table pages reachable from it are valid, live 4 KiB translation table pages checked out
+        // from `self.page_cache` and exclusively managed by `self`.
         let init_res = unsafe {
-            self.tt_helper.initialize_for_unmap(addr, root_tt_page, &mut self.page_cache)
+            self.tt_helper.initialize_for_unmap(
+                self.start_level,
+                addr,
+                root_tt_page,
+                &mut self.page_cache,
+            )
         };
         debug_assert_eq!(init_res, Ok(())); // Init for an unmap can never fail.
 
         debug_assert!(base.checked_add(size).is_some_and(|end| end > base));
         let last = base + size;
         while addr < last {
-            // If we have pages for all four translation levels, then go ahead and
+            // If we have pages for all active translation levels, then go ahead and
             // invalidate the entry for this page, then advance the indices.
             //
             // Otherwise, we should be finished. Why? Because when we perform any map
@@ -540,6 +650,109 @@ impl DeviceAspace {
         self.page_cache.trim(self.max_cache_pages);
     }
 
+    /// Finalizes a provisional [`DeviceAspace`] created by [`Self::create_provisional`] once an
+    /// off-at-boot SMMUv2 is powered on for the first time and probes `IDR2.UBS`.
+    ///
+    /// Releases `provisional_cap`, trims any unused tail `[1 << actual_bits, max_end)` in place
+    /// (zero heap allocations, infallible for any valid `actual_bits` in `provisional_bits..=max_bits`),
+    /// and promotes `L0[0]` to the root `L1` table when `actual_bits <= 39`, returning the old
+    /// `L0` page to the page cache.
+    ///
+    /// # Safety
+    ///
+    /// No live hardware context bank may walk the previous `L0` root table (or hold cached walk
+    /// entries referencing it) until the caller rewrites `TTBR0`/`TCR.T0SZ` to the finalized root
+    /// (for example, the bank is not live in `RegShadow` and a global `TLBIALL` has drained the
+    /// TLB before `hw_replay_bank`).
+    pub(crate) unsafe fn finalize_provisional_bits(
+        &mut self,
+        actual_bits: u32,
+        tlb_inval_op: &mut impl TlbInvalidator,
+    ) -> Result<(), Status> {
+        if !(32..=48).contains(&actual_bits) {
+            return Err(Status::INVALID_ARGS);
+        }
+        let new_end = 1u64 << actual_bits;
+        if new_end <= self.aspace_start {
+            return Err(Status::INVALID_ARGS);
+        }
+        let Some(cap) = self.provisional_cap.as_ref() else {
+            return Err(Status::BAD_STATE);
+        };
+        let cap_base = cap.base();
+        let max_end = cap_base + cap.size();
+        if new_end < cap_base || new_end > max_end {
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // Release `[cap_base, max_end)` back into `avail_regions`, then trim `[new_end, max_end)`
+        // off the end. Because `provisional_cap` exclusively held `[cap_base, max_end)`, no active
+        // allocation can exist there and `[new_end, max_end)` is guaranteed to match or trim the
+        // tail of a single available region without heap allocation.
+        let cap = self.provisional_cap.take().unwrap();
+        drop(cap);
+        if new_end < max_end {
+            self.avail_regions
+                .subtract_region(
+                    RegionSpan { base: new_end, size: max_end - new_end },
+                    AllowIncomplete::No,
+                )
+                .expect("provisional cap tail subtraction is infallible");
+        }
+        self.aspace_len = new_end - self.aspace_start;
+
+        let new_start_level = Self::start_level_for_end(new_end);
+        if new_start_level == StartLevel::L1 && self.start_level == StartLevel::L0 {
+            let old_root =
+                self.root_tt_page.expect("root_tt_page must be valid in finalize_provisional_bits");
+            let old_root_vaddr = SmmuEnv::paddr_to_physmap(old_root.paddr());
+            let maybe_l1_pa = {
+                // SAFETY: `old_root` is a live 4 KiB translation table page checked out from
+                // `self.page_cache` and exclusively owned by `self`, so `old_root_vaddr` is
+                // non-zero, 4 KiB-aligned (hence 8-byte aligned), and valid for atomic 64-bit
+                // accesses for the duration of this block (which ends before `return_page`/`trim`).
+                let l0_table = unsafe { table_slice(old_root_vaddr) };
+                // `provisional_cap` prevented any allocation at or above `cap_base <= 512 GiB`
+                // (`L0[1]`), so `L0[1..512]` are guaranteed zero.
+                for (idx, slot) in l0_table.iter().enumerate().skip(1) {
+                    assert_eq!(slot.load(Ordering::Relaxed), 0, "non-zero L0[{idx}]");
+                }
+                let e0 = l0_table[0].load(Ordering::Relaxed);
+                if is_valid_entry(e0) {
+                    assert!(is_table_entry(e0));
+                    let l1_pa = get_table_entry_paddr(e0);
+                    write_pte(&l0_table[0], 0, 0);
+                    Some(l1_pa)
+                } else {
+                    assert_eq!(e0, 0);
+                    None
+                }
+            };
+            if let Some(l1_pa) = maybe_l1_pa {
+                let l1_page = SmmuEnv::paddr_to_page(l1_pa)
+                    .expect("valid L0[0] table descriptor must point to a valid SmmuPage");
+                // SAFETY: `old_root_vaddr` is the valid physmap address of `old_root`; only
+                // `L0[0]` (the first 8 bytes) was modified, and `L0[1..512]` were already zero
+                // and PoC-clean from `PageCache`.
+                unsafe {
+                    SmmuEnv::clean_dcache_range(old_root_vaddr, core::mem::size_of::<u64>());
+                }
+                tlb_inval_op.invalidate_all();
+                // SAFETY: `old_root` was checked out from `self.page_cache`, is unlinked, its
+                // 4 KiB contents are zeroed and cleaned to the PoC, and by our `# Safety`
+                // precondition no live hardware context bank can walk `old_root` (or retain
+                // cached walks referencing it) before `TTBR0` is rewritten.
+                unsafe {
+                    self.page_cache.return_page(old_root);
+                }
+                self.page_cache.trim(self.max_cache_pages);
+                self.root_tt_page = Some(l1_page);
+            }
+            self.start_level = StartLevel::L1;
+        }
+        Ok(())
+    }
+
     /// Recursively walks all translation table pages and returns them to the PMM, invalidating all
     /// TLB entries via `tlb_inval_op` and trimming the [`PageCache`] to zero pages.
     ///
@@ -549,7 +762,7 @@ impl DeviceAspace {
         // Recursively zero-out all of the PTE levels.
         let root_page =
             self.root_tt_page.expect("root_tt_page must be non-null in free_translation_tables");
-        self.free_translation_tables_helper(root_page, 0);
+        self.free_translation_tables_helper(root_page, self.start_level.as_usize() as u32);
 
         // Then invalidate the TLBs and finally return all of the pages from the cache
         // to the PMM.
@@ -635,7 +848,7 @@ impl DeviceAspace {
         // If this is the top level, then the page we were given should be the root
         // page. Flush it out of the CPU cache and add it back to the page cache,
         // then zero out the bookkeeping.
-        if level == 0 {
+        if level == self.start_level.as_usize() as u32 {
             debug_assert_eq!(self.root_tt_page, Some(table_page));
             // SAFETY: `table_page` is `self.root_tt_page` checked out from `self.page_cache`, is
             // unlinked, and its 4 KiB contents at `table_vaddr` are zeroed and cleaned to the PoC.
@@ -647,7 +860,13 @@ impl DeviceAspace {
         }
     }
 
-    /// Returns the physical address of the root (`L0`) translation table page.
+    /// Returns the architectural VMSAv8-64 level of `root_tt_page` (`0` or `1`).
+    #[inline]
+    pub const fn start_level(&self) -> usize {
+        self.start_level.as_usize()
+    }
+
+    /// Returns the physical address of the root (`L0` or `L1`) translation table page.
     ///
     /// Must not be called after [`DeviceAspace::free_translation_tables`]: it is a (debug-asserted)
     /// error to ask for the root table of an address space which no longer has one. Release builds
@@ -708,6 +927,9 @@ impl DeviceAspace {
 
 impl Drop for DeviceAspace {
     fn drop(&mut self) {
+        // Release any unfinalized provisional cap back into `avail_regions` before `avail_regions`
+        // drops (in addition to field declaration order).
+        self.provisional_cap = None;
         // By the time that we destruct, our translation tables must have already been freed.
         debug_assert!(self.root_tt_page.is_none());
         debug_assert_eq!(self.page_cache.cache_entries(), 0);

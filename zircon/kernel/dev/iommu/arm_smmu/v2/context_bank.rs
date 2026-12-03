@@ -171,6 +171,8 @@ pub struct ContextBank {
     ttbrs: [TtbrInfo; 2],
     // The stage 1 output address size to program when this bank translates.
     pa_size: TcrIps,
+    // The stage 1 `TCR.T0SZ` value (`64 - max_iova_bits`) to program on this bank.
+    t0sz: u32,
 }
 
 // SAFETY: The only `!Send` field of `ContextBank` is `list_node: DoublyLinkedListNode<ContextBank>`
@@ -216,6 +218,7 @@ impl ContextBank {
             cb_base: SmmuMmio::null(),
             addr_mode: AddrMode::Invalid,
             pa_size: TcrIps::Bits32,
+            t0sz: DEFAULT_TCR_T0SZ,
             ttbrs: [
                 TtbrInfo {
                     enabled: false,
@@ -302,6 +305,39 @@ impl ContextBank {
         self.ttbrs[0].first_valid_addr = aspace.first_valid_address();
         self.ttbrs[0].last_valid_addr = aspace.last_valid_address();
         self.ttbrs[0].ttbr_paddr = aspace.root_tt_paddr();
+    }
+
+    /// Updates this Context Bank's `TCR.T0SZ` (and `TTBR0` when an address space's root table was
+    /// promoted from `L0` to `L1`) on the first power-on of an off-at-boot SMMUv2 once hardware
+    /// `IDR2.UBS` is probed (replacing the provisional 32-bit `T0SZ`).
+    ///
+    /// This precondition is load-bearing: before finalization, `RegShadow` holds the provisional
+    /// `T0SZ = 32` paired with an `L0` root (which VMSAv8-64 would walk from `L1`), and on a live
+    /// bank hardware could walk the already-returned old `L0` page between the `TCR` and `TTBR0`
+    /// writes. Must therefore be called while the bank's `RegShadow` is not yet live
+    /// (`!shadow.bank_live(cb_ndx)`), immediately before `RegShadow::hw_replay_bank`.
+    pub(crate) fn update_iova_bits(&mut self, actual_bits: u32, aspace: Option<&DeviceAspace>) {
+        debug_assert!((32..=48).contains(&actual_bits));
+        // Off-at-boot instances never adopt bootloader banks.
+        debug_assert_ne!(self.mode, BtiMode::Adopted);
+        if self.mode == BtiMode::Shutdown {
+            return;
+        }
+        let new_t0sz = 64 - actual_bits;
+        self.t0sz = new_t0sz;
+        if let Some(aspace) = aspace {
+            self.ttbrs[0].first_valid_addr = aspace.first_valid_address();
+            self.ttbrs[0].last_valid_addr = aspace.last_valid_address();
+            self.ttbrs[0].ttbr_paddr = aspace.root_tt_paddr();
+        }
+        Tcr64Bit::read_from(&self.cb_base).set_t0sz(new_t0sz).write_to(&self.cb_base);
+        if self.mode == BtiMode::Translation {
+            debug_assert_ne!(self.ttbrs[0].ttbr_paddr, 0);
+            Ttbr0_64Bit::from_value(0)
+                .set_asid(self.asid() as u64)
+                .set_base_addr_from_value(self.ttbrs[0].ttbr_paddr)
+                .write_to(&self.cb_base);
+        }
     }
 
     /// Enables context fault interrupts (`SCTLR.CFIE = 1`) for this Context Bank.
@@ -446,6 +482,7 @@ impl ContextBank {
         cb.gr1_base = smmu.gr1_base();
         cb.cb_base = smmu.get_cb_base(cb_ndx);
         cb.pa_size = smmu.stage1_output_size();
+        cb.t0sz = smmu.stage1_t0sz();
         Ok(cb)
     }
 
@@ -457,7 +494,7 @@ impl ContextBank {
     ) -> Result<UniquePtr<Self>, Status> {
         Self::validate_ndx(smmu, cb_ndx)?;
         let cb = Self::create(smmu, cb_ndx)?;
-        Self::disable_regs(cb.gr1_base, cb.cb_base, cb.cb_ndx, cb.pa_size);
+        Self::disable_regs(cb.gr1_base, cb.cb_base, cb.cb_ndx, cb.pa_size, cb.t0sz);
         Ok(cb)
     }
 
@@ -771,7 +808,7 @@ impl ContextBank {
                 Self::clear_fault_regs(self.gr1_base, self.cb_base, self.cb_ndx);
             }
         } else {
-            Self::disable_regs(self.gr1_base, self.cb_base, self.cb_ndx, self.pa_size);
+            Self::disable_regs(self.gr1_base, self.cb_base, self.cb_ndx, self.pa_size, self.t0sz);
         }
 
         // Our TTBRs are now all disabled.
@@ -976,6 +1013,7 @@ impl ContextBank {
         cb_base: SmmuMmio,
         cb_ndx: u32,
         pa_size: TcrIps,
+        t0sz: u32,
     ) {
         // Make sure we are configured as an AArch64 Stage-1 context (`CBA2R.VA64 = 1`,
         // `CBAR.TYPE = S1TS2Bypass`) before writing Stage-1 `TCR` and `TCR2`: `SMMU_CBn` decodes
@@ -1005,9 +1043,9 @@ impl ContextBank {
         //
         // There are two exceptions, and they do not overlap with the rule:
         //
-        // - `ACTLR` is never written here (it is IMPLEMENTATION DEFINED and may be unfilled when
-        //   `!live`). On MMU-500 instances, `SmmuV2::lockdown` / `reinit_after_power_on` clears
-        //   only `ACTLR.CPRE` via RMW on driver-managed banks; see README "The register shadow".
+        // - `ACTLR` is never written here (`disable_regs_before_ttbr` also runs while `!live`).
+        //   On MMU-500 instances, `SmmuV2::lockdown` / `reinit_after_power_on` clears only
+        //   `ACTLR.CPRE` via RMW on driver-managed banks; see README "The register shadow".
         // - A bank adopted from the bootloader (`adopt_register_state`, for a handoff stream)
         //   never comes through here at all. The opposite rule applies to it: it is running a
         //   device the bootloader set up, and we change nothing of its stream or translation
@@ -1027,10 +1065,10 @@ impl ContextBank {
         // it to this context bank, we want it to fail, and we definitely do not want it
         // touching stale TTBRs. `set_mode` clears `EPD0` when the bank is to translate.
         //
-        // - `T0SZ`, `TG0`: a 48-bit address space of 4KB pages through `TTBR0`. Both the
-        //   hardware and a hypervisor or Secure monitor may override this; what the hardware
-        //   took is read from the hardware, once, when the bank starts translating
-        //   (`check_address_space_honored`).
+        // - `T0SZ`, `TG0`: a `t0sz`-sized (`64 - min(IDR2.UBS, 48)`, or provisional 32-bit while
+        //   off at boot) address space of 4KB pages through `TTBR0`. Both the hardware and a
+        //   hypervisor or Secure monitor may override this; what the hardware took is read from
+        //   the hardware, once, when the bank starts translating (`check_address_space_honored`).
         // - `SH0`, `ORGN0`, `IRGN0`: how the SMMU reads the translation tables themselves.
         //   Write-back cacheable, inner shareable, as the SMMUv3 driver configures its context
         //   descriptors and as the tables' memory is used by the CPU.
@@ -1042,7 +1080,7 @@ impl ContextBank {
         // - `A1 = 0`: the ASID comes from `TTBR0`. Stage 1 leaf descriptors are not global, so
         //   both the bank's TLB entries and every invalidation of them are matched by ASID.
         Tcr64Bit::from_value(0)
-            .set_t0sz(DEFAULT_TCR_T0SZ)
+            .set_t0sz(t0sz)
             .set_tg0(TcrTg0::Granule4KB)
             .set_sh0(TcrSh0::InnerShareable)
             .set_orgn0(TcrOrg0::WriteBackWriteAllocate)
@@ -1069,10 +1107,10 @@ impl ContextBank {
         //   address is extended to 64 bits (IHI 0062D.c sections 1.6.4 and 16.5.39). `0b111`
         //   follows the upstream bus width (`SMMU_IDR2.UBS`): no sign extension on a 64-bit bus,
         //   sign extension from bit 48 on a 49-bit bus, and zero extension on narrower buses, so
-        //   every `[0, 2^48)` address stays in `TTBR0`. Anything else names a lower bit of the
-        //   address: `0b000`, which is what an unwritten register is most likely to hold, names
-        //   bit 31, and every device address from 2 GiB up would then be sign-extended into the
-        //   upper half of the address space, which belongs to `TTBR1`, which we keep disabled.
+        //   every `[0, 2^(64 - t0sz))` address stays in `TTBR0`. Anything else names a lower bit
+        //   of the address: `0b000`, which is what an unwritten register is most likely to hold,
+        //   names bit 31, and every device address from 2 GiB up would then be sign-extended into
+        //   the upper half of the address space, which belongs to `TTBR1`, which we keep disabled.
         //   Those addresses would fault.
         // - `HA = HD = 0`: the SMMU never writes an access flag or a dirty state into our
         //   translation tables. We are the only writer of that memory, and our cache
@@ -1138,15 +1176,27 @@ impl ContextBank {
     /// Does not synchronize `TCR.EPD0`/`EPD1` before zeroing the TTBRs (IHI 0062D.c section 5.1);
     /// callers must guarantee no stream is routed to the bank and must follow with a global TLB
     /// invalidation + sync.
-    fn disable_regs_no_tlbi(gr1_base: SmmuMmio, cb_base: SmmuMmio, cb_ndx: u32, pa_size: TcrIps) {
-        Self::disable_regs_before_ttbr(gr1_base, cb_base, cb_ndx, pa_size);
+    fn disable_regs_no_tlbi(
+        gr1_base: SmmuMmio,
+        cb_base: SmmuMmio,
+        cb_ndx: u32,
+        pa_size: TcrIps,
+        t0sz: u32,
+    ) {
+        Self::disable_regs_before_ttbr(gr1_base, cb_base, cb_ndx, pa_size, t0sz);
         Self::zero_ttbr_regs(cb_base);
     }
 
     /// Disables the hardware registers for context bank `cb_ndx` in `gr1_base` and `cb_base`,
     /// purges any TLB entries tagged with its assigned ASID (and `UNUSED_ASID`), and clears any
     /// latched fault status.
-    fn disable_regs(gr1_base: SmmuMmio, cb_base: SmmuMmio, cb_ndx: u32, pa_size: TcrIps) {
+    fn disable_regs(
+        gr1_base: SmmuMmio,
+        cb_base: SmmuMmio,
+        cb_ndx: u32,
+        pa_size: TcrIps,
+        t0sz: u32,
+    ) {
         // Follow IHI 0062D.c section 5.1 ("Modifying the configuration of a translation context
         // bank") and section 5.4.2 ("TLB maintenance operation processing"):
         //
@@ -1165,7 +1215,7 @@ impl ContextBank {
         // 3. Rewrite `TTBR0` and `TTBR1` to `0 | UNUSED_ASID` and issue a device memory barrier.
         //    Because `EPD0 = EPD1 = 1` is already committed and synchronized, no new walks can
         //    start under either ASID, so no second `TLBSYNC` is needed.
-        Self::disable_regs_before_ttbr(gr1_base, cb_base, cb_ndx, pa_size);
+        Self::disable_regs_before_ttbr(gr1_base, cb_base, cb_ndx, pa_size, t0sz);
         let bank_asid = Self::asid_for_cb_ndx(cb_ndx);
         Self::tlb_post_invalidate_by_asid_at(UNUSED_ASID, &cb_base);
         Self::tlb_invalidate_by_asid_at(bank_asid, &cb_base);
@@ -1229,6 +1279,7 @@ impl ContextBank {
             smmu.get_cb_base(cb_ndx),
             cb_ndx,
             smmu.stage1_output_size(),
+            smmu.stage1_t0sz(),
         );
     }
 
@@ -1240,8 +1291,9 @@ impl ContextBank {
         cb_base: SmmuMmio,
         cb_ndx: u32,
         pa_size: TcrIps,
+        t0sz: u32,
     ) {
-        Self::disable_regs_no_tlbi(gr1_base, cb_base, cb_ndx, pa_size);
+        Self::disable_regs_no_tlbi(gr1_base, cb_base, cb_ndx, pa_size, t0sz);
         Self::clear_fault_regs(gr1_base, cb_base, cb_ndx);
     }
 
@@ -1478,7 +1530,7 @@ impl ContextBank {
     #[cfg(any(ktest, not(is_kernel)))]
     pub(crate) fn release_adopted_for_test(&mut self) {
         assert_eq!(self.mode, BtiMode::Adopted);
-        Self::disable_regs(self.gr1_base, self.cb_base, self.cb_ndx, self.pa_size);
+        Self::disable_regs(self.gr1_base, self.cb_base, self.cb_ndx, self.pa_size, self.t0sz);
         for ttbr in &mut self.ttbrs {
             ttbr.enabled = false;
         }

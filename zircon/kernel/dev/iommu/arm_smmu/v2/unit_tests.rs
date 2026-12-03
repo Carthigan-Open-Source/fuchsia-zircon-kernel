@@ -35,7 +35,7 @@ use super::{
 #[cfg(ktest)]
 use super::{SmmuV2, SmmuV2Bti};
 use crate::arm_smmu::common::{
-    ArmSmmuMode, DEFAULT_TCR_T0SZ, DeviceAspace, PAGE_SIZE, TlbInvalidator,
+    ArmSmmuMode, DEFAULT_TCR_T0SZ, DeviceAspace, NoOpTlbInvalidator, PAGE_SIZE, TlbInvalidator,
 };
 #[cfg(ktest)]
 use crate::arm_smmu::common::{
@@ -270,6 +270,7 @@ pub fn test_stream_match_reg_group() -> bool {
         gr0_base,
         gr1_base: SmmuMmio::null(),
         pa_size: TcrIps::Bits48,
+        t0sz: DEFAULT_TCR_T0SZ,
         cb0_base: SmmuMmio::null(),
         reg_page_size: 4096,
     };
@@ -487,13 +488,6 @@ impl Drop for TestCb<'_> {
     }
 }
 
-/// No-op `TlbInvalidator` used when tearing down a `DeviceAspace` on early test failure.
-struct NoopInvalidator;
-
-impl TlbInvalidator for NoopInvalidator {
-    fn invalidate(&mut self, _vaddr: u64, _size: u64) {}
-}
-
 /// Test guard that ensures `DeviceAspace::free_translation_tables` runs if a `check!` returns
 /// early.
 struct TestCbAspace(kalloc::Box<DeviceAspace>);
@@ -514,8 +508,7 @@ impl core::ops::DerefMut for TestCbAspace {
 impl Drop for TestCbAspace {
     fn drop(&mut self) {
         if self.0.page_cache().in_flight_pages() != 0 || self.0.page_cache().cache_entries() != 0 {
-            let mut inval = NoopInvalidator;
-            self.0.free_translation_tables(&mut inval);
+            self.0.free_translation_tables(&mut NoOpTlbInvalidator);
         }
     }
 }
@@ -557,6 +550,7 @@ pub fn test_context_bank() -> bool {
         gr0_base,
         gr1_base,
         pa_size: TcrIps::Bits48,
+        t0sz: DEFAULT_TCR_T0SZ,
         cb0_base,
         reg_page_size: 4096,
     };
@@ -874,7 +868,13 @@ pub fn test_context_bank() -> bool {
     s1cbr::Far::from_value(0xabcd_0000).write_to(&cb0_page);
     s1cbr::Fsynr0::from_value(0x55).write_to(&cb0_page);
     s1cbr::Fsr::from_value(u32::MAX).write_to(&cb0_page);
-    ContextBank::disable_for_lockdown_at(gr1_base, cb0_page, 0, smmu.stage1_output_size());
+    ContextBank::disable_for_lockdown_at(
+        gr1_base,
+        cb0_page,
+        0,
+        smmu.stage1_output_size(),
+        smmu.stage1_t0sz(),
+    );
     check_eq!(s1cbr::Tlbiasid::read_from(&cb0_page).asid(), 0);
     check_eq!(s1cbr::Ttbr0_64Bit::read_from(&cb0_page).asid(), UNUSED_ASID as u64);
     check_eq!(gr1::Cbfrsynra::read_at(&gr1_base, 0).reg_value(), 0);
@@ -2490,6 +2490,12 @@ mod ktest_suite {
         unittest::assert_true!(super::test_v2_power_off_and_reinit());
     }
 
+    /// Tests `promised_id_registers` and `check_promised_id_registers`.
+    #[test]
+    fn promised_id_registers() {
+        unittest::assert_true!(super::test_promised_id_registers());
+    }
+
     /// Tests `console::order_args`.
     #[test]
     fn console_order_args() {
@@ -2500,11 +2506,5 @@ mod ktest_suite {
     #[test]
     fn effective_smrg_and_cb_counts() {
         unittest::assert_true!(super::test_effective_smrg_and_cb_counts());
-    }
-
-    /// Tests `promised_id_registers` and `check_promised_id_registers`.
-    #[test]
-    fn promised_id_registers() {
-        unittest::assert_true!(super::test_promised_id_registers());
     }
 }

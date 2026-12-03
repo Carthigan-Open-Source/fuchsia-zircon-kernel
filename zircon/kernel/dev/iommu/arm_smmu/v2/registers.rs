@@ -1871,6 +1871,21 @@ pub mod s2cbr {
     }
 }
 
+/// Returns the number of upstream input address bits described by an `SMMU_IDR2.UBS` encoding
+/// (IHI 0062D.c section 9.6.1), or `None` for a reserved encoding (`6..=14` or `> 0xf`).
+pub const fn ubs_bits(ubs: u32) -> Option<u32> {
+    match ubs {
+        0 => Some(32),
+        1 => Some(36),
+        2 => Some(40),
+        3 => Some(42),
+        4 => Some(44),
+        5 => Some(49),
+        0xf => Some(64),
+        _ => None,
+    }
+}
+
 /// Returns the number of downstream output physical address bits described by an `SMMU_IDR2.OAS`
 /// encoding (IHI 0062D.c section 9.6.1), or `None` for a reserved encoding (`> 5`).
 pub const fn oas_bits(oas: u32) -> Option<u32> {

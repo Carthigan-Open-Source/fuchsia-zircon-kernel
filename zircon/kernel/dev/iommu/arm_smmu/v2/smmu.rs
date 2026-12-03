@@ -44,8 +44,8 @@ use crate::arm_smmu::v2::registers::gr0::{
     S2cr, S2crTranslation, S2crType, Smr, Stalld, Tlbgstatus, Tlbgsync, Tlbiallnsnh,
 };
 use crate::arm_smmu::v2::registers::gr1::{Cbar, Cbfrsynra};
-use crate::arm_smmu::v2::registers::s1cbr::{Actlr, Far, Fsr, Fsynr0, Sctlr};
-use crate::arm_smmu::v2::registers::{SmmuMmio, TcrIps, oas_bits};
+use crate::arm_smmu::v2::registers::s1cbr::{Actlr, Far, Fsr, Fsynr0, Sctlr, Tcr64Bit};
+use crate::arm_smmu::v2::registers::{SmmuMmio, TcrIps, oas_bits, ubs_bits};
 use crate::arm_smmu::v2::smmu_bti::{SmmuV2Bti, SmmuV2BtiLockGuard};
 use crate::arm_smmu::v2::stream_match_reg::StreamMatchRegGroup;
 use crate::arm_smmu::v2::utils::{
@@ -441,6 +441,8 @@ pub(crate) fn check_promised_id_registers(
         Err("it does not support the AArch64 translation format with 4KB pages")
     } else if n0.s2ts() != 0 && n1.nums2cb() != 0 {
         Err("it has stage-2-only context banks")
+    } else if ubs_bits(n2.ubs()).is_none() {
+        Err("its upstream bus size encoding is reserved")
     } else if oas_bits(n2.oas()).is_none() {
         Err("its output address size encoding is reserved")
     } else if n1.pagesize() != p1.pagesize() {
@@ -652,6 +654,14 @@ pub struct SmmuV2 {
     pub(crate) available_smrgs: Bitmask128,
     #[guarded_by(lock)]
     pub(crate) available_cbs: Bitmask128,
+    /// Maximum stage-1 input address width in bits (`32..=48`, bounded by `IDR2.UBS` and 48-bit
+    /// VMSAv8-64 tables; provisionally `32` while `off_at_boot` before first power-on).
+    #[guarded_by(lock)]
+    pub(crate) max_iova_bits: u32,
+    /// `true` for an `off_at_boot` SMMUv2 until its first `reinit_after_power_on` probes hardware
+    /// `IDR2.UBS` and finalizes every pre-created BTI's `DeviceAspace` and `ContextBank`.
+    #[guarded_by(lock)]
+    pub(crate) iova_bits_provisional: bool,
 
     /// Serializes context-bank fault processing (`process_context_faults_bounded`), ordered
     /// `SmmuV2InstanceLock -> power_lock -> SmmuV2::lock -> fault_lock -> SmmuV2Bti::pmt_lock ->
@@ -1056,6 +1066,13 @@ impl SmmuV2 {
         Self::stage1_output_size_from_idr2(self.init_state().idr2)
     }
 
+    /// Returns the `TCR.T0SZ` value (`64 - max_iova_bits`, in `16..=32`) to program on stage-1
+    /// context banks.
+    #[inline]
+    pub(crate) fn stage1_t0sz(&self, guard: &SmmuV2LockGuard<'_>) -> u32 {
+        64 - *guard.max_iova_bits()
+    }
+
     /// Builds an [`SmmuParams`] view implementing `SmmuController` while holding `guard`.
     #[inline]
     pub(in crate::arm_smmu) fn controller_params<'a>(
@@ -1072,6 +1089,7 @@ impl SmmuV2 {
             gr0_base: self.gr0_base(),
             gr1_base: self.gr1_base(),
             pa_size: self.stage1_output_size(),
+            t0sz: self.stage1_t0sz(guard),
             cb0_base: self.cb0_base(),
             reg_page_size: self.reg_page_size(),
         }
@@ -1138,6 +1156,8 @@ impl SmmuV2 {
             bti_list <- KCell::pin_init(DoublyLinkedList::new()),
             available_smrgs: KCell::new(Bitmask128::new()),
             available_cbs: KCell::new(Bitmask128::new()),
+            max_iova_bits: KCell::new(48),
+            iova_bits_provisional: KCell::new(false),
             fault_lock <- KMutex::init(),
             fault_scan_cursor: KCell::new(0),
             irq_lock <- KMutex::init(),
@@ -1221,8 +1241,9 @@ impl SmmuV2 {
         // 4 KiB register pages (`pagesize = 0`), `2^(1 + 1) = 4` global pages (`numpagendxb = 1`).
         idr1.set_pagesize(0).set_numpagendxb(1).set_numcb(Self::TEST_NUM_CBS);
         let mut idr2 = Idr2::from_value(0);
-        // 48-bit input/output address sizes (`5` per SMMUv2 Table 9-5) and VMSAv8-64 4 KiB granule.
-        idr2.set_ias(5).set_oas(5).set_ptfsv8_4kb(1);
+        // 49-bit UBS (`5`) and 48-bit input/output address sizes (`5` per SMMUv2 Table 9-5) with
+        // VMSAv8-64 4 KiB granule.
+        idr2.set_ubs(5).set_ias(5).set_oas(5).set_ptfsv8_4kb(1);
         let mut idr7 = Idr7::from_value(0);
         idr7.set_major(2).set_minor(0);
 
@@ -1307,6 +1328,7 @@ impl SmmuV2 {
                     instance.any_cb_base(i),
                     i,
                     instance.stage1_output_size(),
+                    instance.stage1_t0sz(&guard),
                 );
             }
         }
@@ -1853,6 +1875,30 @@ impl SmmuV2 {
                 idr1.reg_value()
             );
             return Err(Status::NOT_SUPPORTED);
+        }
+
+        // Size stage-1 device address spaces and `TCR.T0SZ` to the upstream bus width
+        // (`IDR2.UBS`, capped at 48 bits for 4-level VMSAv8-64 4KB tables). An off-at-boot
+        // instance has no `UBS` in `params`, so it starts provisionally capped at the
+        // architectural 32-bit minimum (`4 GiB`, with an `L0` root) and expands/finalizes
+        // infallibly on its first `reinit_after_power_on`.
+        if op_mode != ArmSmmuMode::Disabled {
+            if off_at_boot {
+                *guard.as_mut().max_iova_bits_mut() = 32;
+                *guard.as_mut().iova_bits_provisional_mut() = true;
+            } else {
+                let Some(raw_ubs_bits) = ubs_bits(idr2.ubs()) else {
+                    dprintf!(
+                        INFO,
+                        "ERROR - {} has reserved upstream bus size encoding (IDR2 {:#010x})\n",
+                        self.name(),
+                        idr2.reg_value()
+                    );
+                    return Err(Status::NOT_SUPPORTED);
+                };
+                *guard.as_mut().max_iova_bits_mut() = raw_ubs_bits.min(48);
+                *guard.as_mut().iova_bits_provisional_mut() = false;
+            }
         }
 
         // This code currently depends on stream-matching support and does not support
@@ -3133,7 +3179,13 @@ impl SmmuV2 {
                 continue;
             }
             let cb_base = self.any_cb_base(i);
-            ContextBank::disable_for_lockdown_at(gr1_base, cb_base, i, self.stage1_output_size());
+            ContextBank::disable_for_lockdown_at(
+                gr1_base,
+                cb_base,
+                i,
+                self.stage1_output_size(),
+                self.stage1_t0sz(guard),
+            );
             // Clear `ACTLR.CPRE` on live driver-managed MMU-500 banks (adopted banks were skipped
             // above; off-at-boot banks are `!live` and seeded on first `reinit_after_power_on`).
             // See README "The register shadow".
@@ -3368,7 +3420,7 @@ impl SmmuV2 {
             }
             return Err(Status::BAD_STATE);
         }
-        ksync::lock!(let guard = self.lock_lock());
+        ksync::lock!(let mut guard = self.lock_lock());
         let st = self.init_state();
         let gr0_base = self.gr0_base();
         let gr0_raw = gr0_base.raw();
@@ -3385,6 +3437,7 @@ impl SmmuV2 {
 
         // Is this the hardware we knew, and is it ready? Reads only: nothing is written to
         // hardware which is not what we think it is.
+        let mut fixup_iova_bits: Option<u32> = None;
         match *power_guard.known_ids() {
             Some(cached) if now != cached => {
                 // The ID registers describe fixed silicon, and what Secure firmware has given
@@ -3443,6 +3496,17 @@ impl SmmuV2 {
                         now[3]
                     );
                 }
+                if *guard.iova_bits_provisional() {
+                    let actual_bits = ubs_bits(Idr2::from_value(now[2]).ubs())
+                        .expect("validated by check_promised_id_registers")
+                        .min(48);
+                    *guard.as_mut().max_iova_bits_mut() = actual_bits;
+                    *guard.as_mut().iova_bits_provisional_mut() = false;
+                    // Always finalize every pre-created BTI and idle bank on first probe:
+                    // `actual_bits` == 32 still promotes `L0 -> L1` and drops `provisional_cap`,
+                    // while `actual_bits` > 32 expands `aspace_len` and updates `TCR.T0SZ`.
+                    fixup_iova_bits = Some(actual_bits);
+                }
                 dprintf!(
                     INFO,
                     "Found {} (implementation revision {}.{})\n",
@@ -3487,6 +3551,9 @@ impl SmmuV2 {
             // are never rewritten while a post-reset bank has `SCTLR.M == 1`.
             RegShadow::hw_disable_bank(&cb_base);
             if ndx >= self.num_cbs() || guard.available_cbs().test_bit(ndx) {
+                if let Some(actual_bits) = fixup_iova_bits {
+                    Tcr64Bit::read_from(&cb_base).set_t0sz(64 - actual_bits).write_to(&cb_base);
+                }
                 self.seed_mmu500_actlr_if_unfilled(shadow, &cb_base, ndx);
                 shadow.hw_replay_bank(&self.gr1_base(), &cb_base, ndx);
                 actlr_diffs.check(self, shadow, ndx);
@@ -3513,7 +3580,7 @@ impl SmmuV2 {
         // The bank has been disabled since before the TLB was invalidated, so the TLB holds
         // nothing of it, and it is written while disabled, enables last.
         for bti in guard.bti_list().iter() {
-            bti.power_replay(self, shadow, &mut actlr_diffs);
+            bti.power_replay(self, shadow, fixup_iova_bits, &mut actlr_diffs);
         }
         actlr_diffs.log(self.name());
         // The stream match register groups no BTI holds: locked down, as `init` left them.

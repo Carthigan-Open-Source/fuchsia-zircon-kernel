@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! 4-level VMSAv8-64 translation table walk and update cursor.
+//! 3-level and 4-level VMSAv8-64 translation table walk and update cursor.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -44,6 +44,23 @@ pub(crate) unsafe fn table_slice<'a>(table_vaddr: usize) -> &'a [AtomicU64; ENTR
     unsafe { &*core::ptr::with_exposed_provenance::<[AtomicU64; ENTRIES_PER_PAGE]>(table_vaddr) }
 }
 
+/// Architectural VMSAv8-64 4 KiB granule translation table starting level (`L0` for 4-level
+/// `40..=48`-bit input spaces, `L1` for 3-level `<= 39`-bit input spaces).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum StartLevel {
+    #[default]
+    L0 = 0,
+    L1 = 1,
+}
+
+impl StartLevel {
+    #[inline]
+    pub(crate) const fn as_usize(self) -> usize {
+        self as usize
+    }
+}
+
 /// Active operation mode of a [`TranslationTableHelper`] cursor.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 enum Op {
@@ -61,9 +78,9 @@ struct Level {
     dirty: bool,
 }
 
-/// Stateful 4-level cursor used by [`DeviceAspace`](super::device_aspace::DeviceAspace) during
-/// stage-1 `map` and `unmap` operations to traverse, populate, clean, and reclaim intermediate
-/// translation tables.
+/// Stateful 3-level or 4-level cursor used by
+/// [`DeviceAspace`](super::device_aspace::DeviceAspace) during stage-1 `map` and `unmap`
+/// operations to traverse, populate, clean, and reclaim intermediate translation tables.
 ///
 /// Rather than storing a back-reference to the owning `DeviceAspace` (which would create a
 /// self-referential struct), methods on [`TranslationTableHelper`] take the required `DeviceAspace`
@@ -73,47 +90,65 @@ struct Level {
 #[derive(Debug, Default)]
 pub(crate) struct TranslationTableHelper {
     op: Op,
+    start_level: StartLevel,
     levels: [Level; LEVELS],
 }
 
 impl TranslationTableHelper {
     /// Creates an uninitialized [`TranslationTableHelper`].
     pub(crate) const fn new() -> Self {
-        Self { op: Op::Invalid, levels: [Level { table_vaddr: 0, ndx: 0, dirty: false }; LEVELS] }
+        Self {
+            op: Op::Invalid,
+            start_level: StartLevel::L0,
+            levels: [Level { table_vaddr: 0, ndx: 0, dirty: false }; LEVELS],
+        }
     }
 
     /// Initializes the cursor to map consecutive 4 KiB pages starting at page-aligned virtual
-    /// address `address`, allocating missing intermediate tables from `page_cache`.
+    /// address `address` in a table rooted at `start_level` (`L0` or `L1`), allocating missing
+    /// intermediate tables from `page_cache`.
+    ///
+    /// # Panics
+    /// Panics if `address` is not page-aligned or lies outside the input range of `start_level`
+    /// (`< 1 << 48` for `L0`, `< 1 << 39` for `L1`).
     ///
     /// # Safety
-    /// `root_tt_page` and all intermediate table pages reachable from it must be valid, live 4 KiB
-    /// translation table pages checked out from `page_cache` and exclusively managed by the owning
-    /// `DeviceAspace`.
+    /// - `root_tt_page` must be a root translation table page at architectural level `start_level`.
+    /// - `root_tt_page` and all intermediate table pages reachable from it must be valid, live
+    ///   4 KiB translation table pages checked out from `page_cache` and exclusively managed by
+    ///   the owning `DeviceAspace`.
     pub(crate) unsafe fn initialize_for_map(
         &mut self,
+        start_level: StartLevel,
         address: u64,
         root_tt_page: SmmuPage,
         page_cache: &mut PageCache,
     ) -> Result<(), Status> {
         // SAFETY: Guaranteed by the caller.
-        unsafe { self.initialize(Op::Map, address, root_tt_page, page_cache) }
+        unsafe { self.initialize(Op::Map, start_level, address, root_tt_page, page_cache) }
     }
 
     /// Initializes the cursor to unmap consecutive 4 KiB pages starting at page-aligned virtual
-    /// address `address`.
+    /// address `address` in a table rooted at `start_level` (`L0` or `L1`).
+    ///
+    /// # Panics
+    /// Panics if `address` is not page-aligned or lies outside the input range of `start_level`
+    /// (`< 1 << 48` for `L0`, `< 1 << 39` for `L1`).
     ///
     /// # Safety
-    /// `root_tt_page` and all intermediate table pages reachable from it must be valid, live 4 KiB
-    /// translation table pages checked out from `page_cache` and exclusively managed by the owning
-    /// `DeviceAspace`.
+    /// - `root_tt_page` must be a root translation table page at architectural level `start_level`.
+    /// - `root_tt_page` and all intermediate table pages reachable from it must be valid, live
+    ///   4 KiB translation table pages checked out from `page_cache` and exclusively managed by
+    ///   the owning `DeviceAspace`.
     pub(crate) unsafe fn initialize_for_unmap(
         &mut self,
+        start_level: StartLevel,
         address: u64,
         root_tt_page: SmmuPage,
         page_cache: &mut PageCache,
     ) -> Result<(), Status> {
         // SAFETY: Guaranteed by the caller.
-        unsafe { self.initialize(Op::Unmap, address, root_tt_page, page_cache) }
+        unsafe { self.initialize(Op::Unmap, start_level, address, root_tt_page, page_cache) }
     }
 
     /// Advances the cursor to the next 4 KiB page address, flushing and (on unmap) reclaiming any
@@ -121,9 +156,9 @@ impl TranslationTableHelper {
     ///
     /// # Safety
     /// `self` must have been initialized by [`Self::initialize_for_map`] or
-    /// [`Self::initialize_for_unmap`], and all table pages referenced by `self` and reachable from
-    /// the root table must remain valid, live 4 KiB translation table pages checked out from
-    /// `page_cache`.
+    /// [`Self::initialize_for_unmap`] (and not yet finished), and all table pages referenced by
+    /// `self` and reachable from the root table must remain valid, live 4 KiB translation table
+    /// pages checked out from `page_cache`.
     pub(crate) unsafe fn advance(
         &mut self,
         aspace_start: u64,
@@ -131,12 +166,13 @@ impl TranslationTableHelper {
         avail_regions: &RegionAllocator,
         page_cache: &mut PageCache,
     ) -> Result<(), Status> {
-        // Starting from level 3 and moving up to level 0, increment each index. If
+        let start_level = self.start_level.as_usize();
+        // Starting from level 3 and moving up to `start_level`, increment each index. If
         // we roll over an index for a given level, flush the page to the PoC and
         // clear our internal bookkeeping. We will obtain new pages as needed after
         // we are done advancing our indexes.
         let mut last_finished_level = LEVELS;
-        for i in (0..LEVELS).rev() {
+        for i in (start_level..LEVELS).rev() {
             // We can stop as soon as we don't wrap an index.
             //
             // Note: it should be safe to advance this index right now. During an
@@ -164,7 +200,7 @@ impl TranslationTableHelper {
             }
 
             // We should never be in a position where we need a new root page.
-            if i == 0 {
+            if i == start_level {
                 return Err(Status::INTERNAL);
             }
         }
@@ -203,8 +239,8 @@ impl TranslationTableHelper {
     ///
     /// # Safety
     /// `self` must have been initialized by [`Self::initialize_for_map`] or
-    /// [`Self::initialize_for_unmap`], and all table pages referenced by `self` must be valid, live
-    /// 4 KiB translation table pages checked out from `page_cache`.
+    /// [`Self::initialize_for_unmap`] (and not yet finished), and all table pages referenced by
+    /// `self` must be valid, live 4 KiB translation table pages checked out from `page_cache`.
     pub(crate) unsafe fn finish_operation(
         &mut self,
         aspace_start: u64,
@@ -213,10 +249,11 @@ impl TranslationTableHelper {
         page_cache: &mut PageCache,
     ) {
         debug_assert_ne!(self.op, Op::Invalid, "Bad State {:?}", self.op);
+        let start_level = self.start_level.as_usize();
 
         // Finish each level, flushing any dirty pages and reclaiming any now-unused
         // pages if this is an `Op::Unmap`.
-        for i in (0..LEVELS).rev() {
+        for i in (start_level..LEVELS).rev() {
             // SAFETY: Guaranteed by the caller.
             unsafe {
                 self.finish_level(i, aspace_start, aspace_len, avail_regions, page_cache);
@@ -224,6 +261,7 @@ impl TranslationTableHelper {
         }
 
         self.op = Op::Invalid;
+        self.start_level = StartLevel::L0;
         self.levels = [Level::default(); LEVELS];
     }
 
@@ -248,26 +286,35 @@ impl TranslationTableHelper {
         valid
     }
 
+    /// Initializes the cursor for `op` at `address` using `root_tt_page` at level `start_level`.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::initialize_for_map`] / [`Self::initialize_for_unmap`].
     unsafe fn initialize(
         &mut self,
         op: Op,
+        start_level: StartLevel,
         address: u64,
         root_tt_page: SmmuPage,
         page_cache: &mut PageCache,
     ) -> Result<(), Status> {
-        // We expect only page aligned addresses.
-        debug_assert!(is_valid_addr(address));
+        // Enforce input-range invariants unconditionally so a bad address cannot walk an
+        // uninitialized parent level even in release builds.
+        assert!(is_valid_addr(address));
+        assert!(start_level == StartLevel::L0 || (address >> 39) == 0);
 
         // The requested operation must either be a map or unmap operation.
         debug_assert_ne!(op, Op::Invalid);
 
         // Reset our level state, then compute the initial indices for each level of
         // the translation table and stash our root page.
+        let start_ndx = start_level.as_usize();
         self.op = op;
+        self.start_level = start_level;
         self.levels = [Level::default(); LEVELS];
-        self.levels[0].table_vaddr = SmmuEnv::paddr_to_physmap(root_tt_page.paddr());
+        self.levels[start_ndx].table_vaddr = SmmuEnv::paddr_to_physmap(root_tt_page.paddr());
 
-        for (i, level) in self.levels.iter_mut().enumerate() {
+        for (i, level) in self.levels.iter_mut().enumerate().skip(start_ndx) {
             let shift = PAGE_SHIFT + (ADDR_BITS_PER_LEVEL * ((LEVELS - i - 1) as u32));
             level.ndx = ((address >> shift) & ADDR_BITS_MASK) as u32;
         }
@@ -276,7 +323,7 @@ impl TranslationTableHelper {
         // first look in the existing translation table structure for pages already
         // allocated. Failing that, if this is a Map operation, we'll try to get some
         // pages from the cache.
-        for i in 1..LEVELS {
+        for i in (start_ndx + 1)..LEVELS {
             // SAFETY: Guaranteed by the caller.
             unsafe {
                 self.find_page_for_level(i, page_cache)?;
@@ -286,6 +333,13 @@ impl TranslationTableHelper {
         Ok(())
     }
 
+    /// Flushes `level_ndx` if dirty and, when unmapping a non-root level whose covered region is
+    /// completely available, unlinks it from its parent and returns it to `page_cache`.
+    ///
+    /// # Safety
+    /// `self` must be initialized, `level_ndx` must lie in `self.start_level.as_usize()..LEVELS`,
+    /// and every non-zero `self.levels[..].table_vaddr` must be the valid physmap address of a
+    /// live 4 KiB translation table page checked out from `page_cache`.
     unsafe fn finish_level(
         &mut self,
         level_ndx: usize,
@@ -294,12 +348,14 @@ impl TranslationTableHelper {
         avail_regions: &RegionAllocator,
         page_cache: &mut PageCache,
     ) {
-        debug_assert!(level_ndx < LEVELS);
+        let start_level = self.start_level.as_usize();
+        debug_assert!(level_ndx >= start_level && level_ndx < LEVELS);
 
         // Nothing to do if we have no page for this level (something which should
         // only be possible during Unmap operations).
         if self.levels[level_ndx].table_vaddr == 0 {
             debug_assert_eq!(self.op, Op::Unmap);
+            self.levels[level_ndx].ndx = 0;
             return;
         }
 
@@ -322,12 +378,12 @@ impl TranslationTableHelper {
         // If this is not the root level, return the page to the page pool if this is
         // an unmap operation and we don't need it anymore, and reset the table and
         // index bookkeeping no matter what.
-        if level_ndx != 0 {
+        if level_ndx > start_level {
             if self.op == Op::Unmap {
                 // Compute the base device virtual address for the level we are finishing.
                 // This is made from the indices of all the levels before us.
                 let mut r_base: u64 = 0;
-                for (i, level) in self.levels.iter().enumerate().take(level_ndx) {
+                for (i, level) in self.levels.iter().enumerate().take(level_ndx).skip(start_level) {
                     let shift = PAGE_SHIFT + (((LEVELS - i - 1) as u32) * ADDR_BITS_PER_LEVEL);
                     r_base |= (level.ndx as u64) << shift;
                 }
@@ -415,12 +471,19 @@ impl TranslationTableHelper {
         }
     }
 
+    /// Populates `self.levels[level].table_vaddr` from the parent table entry at `level - 1`,
+    /// allocating a new table page from `page_cache` when mapping.
+    ///
+    /// # Safety
+    /// `level` must lie in `self.start_level.as_usize() + 1..LEVELS`, and `self.levels[level - 1]`
+    /// (if non-zero) must hold the valid physmap address of a live 4 KiB translation table page
+    /// checked out from `page_cache`.
     unsafe fn find_page_for_level(
         &mut self,
         level: usize,
         page_cache: &mut PageCache,
     ) -> Result<(), Status> {
-        debug_assert!(level > 0 && level < LEVELS);
+        debug_assert!(level > self.start_level.as_usize() && level < LEVELS);
         if self.levels[level].table_vaddr != 0 {
             return Ok(());
         }

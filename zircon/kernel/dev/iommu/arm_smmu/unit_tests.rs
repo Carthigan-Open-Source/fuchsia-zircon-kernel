@@ -30,7 +30,7 @@ use debug::dprintf;
 use region_alloc::{AllowOverlap, RegionSpan, TestRegionSet};
 use zx_status::Status;
 
-use super::common::translation_table::{LEVELS, TranslationTableHelper, table_slice};
+use super::common::translation_table::{LEVELS, StartLevel, TranslationTableHelper, table_slice};
 use super::common::utils::{
     POLL_BACKOFF_INITIAL_NS, POLL_BACKOFF_MAX_NS, POLL_SPIN_NS, POLL_TIMEOUT_NS, poll_until,
     poll_until_with,
@@ -850,10 +850,15 @@ pub fn test_translation_table_helper_walk_and_reclaim() -> bool {
     };
 
     let mut helper = TranslationTableHelper::new();
-    // SAFETY: `root_page` and all intermediate table pages are valid, live 4 KiB pages checked out
-    // from `page_cache`.
+    // SAFETY: `root_page` is a valid, live 4 KiB `L0` root page matching `StartLevel::L0` and
+    // all intermediate table pages reachable from it are valid, live 4 KiB pages checked out from
+    // `page_cache`.
     unsafe {
-        check!(helper.initialize_for_map(straddle_va, root_page, &mut page_cache).is_ok());
+        check!(
+            helper
+                .initialize_for_map(StartLevel::L0, straddle_va, root_page, &mut page_cache)
+                .is_ok()
+        );
         // `initialize_for_map` allocates L1[0], L2[511], and L3 (3 intermediate pages + 1 root =
         // 4).
         check_eq!(page_cache.in_flight_pages(), 4);
@@ -881,10 +886,15 @@ pub fn test_translation_table_helper_walk_and_reclaim() -> bool {
     // Unmap the 2 straddling pages after dropping `straddle_reg` (returning the VA range to
     // `avail_regions`), and verify all 5 intermediate tables (L1, two L2s, two L3s) are reclaimed!
     drop(straddle_reg);
-    // SAFETY: `root_page` and all intermediate table pages are valid, live 4 KiB pages checked out
-    // from `page_cache`.
+    // SAFETY: `root_page` is a valid, live 4 KiB `L0` root page matching `StartLevel::L0` and
+    // all intermediate table pages reachable from it are valid, live 4 KiB pages checked out from
+    // `page_cache`.
     unsafe {
-        check!(helper.initialize_for_unmap(straddle_va, root_page, &mut page_cache).is_ok());
+        check!(
+            helper
+                .initialize_for_unmap(StartLevel::L0, straddle_va, root_page, &mut page_cache)
+                .is_ok()
+        );
         check!(helper.current_page_entry_valid());
         helper.assign_page_entry(0);
         check!(helper.advance(aspace_start, aspace_len, &avail_regions, &mut page_cache).is_ok());
@@ -918,10 +928,13 @@ pub fn test_translation_table_helper_walk_and_reclaim() -> bool {
     let pte0 = make_page_entry(pa0, IOMMU_FLAG_PERM_READ);
     let pte1 = make_page_entry(pa1, IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE);
 
-    // SAFETY: `root_page` and all intermediate table pages are valid, live 4 KiB pages checked out
-    // from `page_cache`.
+    // SAFETY: `root_page` is a valid, live 4 KiB `L0` root page matching `StartLevel::L0` and
+    // all intermediate table pages reachable from it are valid, live 4 KiB pages checked out from
+    // `page_cache`.
     unsafe {
-        check!(helper.initialize_for_map(0x1000, root_page, &mut page_cache).is_ok());
+        check!(
+            helper.initialize_for_map(StartLevel::L0, 0x1000, root_page, &mut page_cache).is_ok()
+        );
         helper.assign_page_entry(pte0);
         check!(helper.advance(aspace_start, aspace_len, &avail_regions, &mut page_cache).is_ok());
         helper.assign_page_entry(pte1);
@@ -933,10 +946,13 @@ pub fn test_translation_table_helper_walk_and_reclaim() -> bool {
 
     // Unmap `0x1000` while `0x2000` (`reg_b`) is still allocated: L1/L2/L3 must NOT be reclaimed.
     drop(reg_a);
-    // SAFETY: `root_page` and all intermediate table pages are valid, live 4 KiB pages checked out
-    // from `page_cache`.
+    // SAFETY: `root_page` is a valid, live 4 KiB `L0` root page matching `StartLevel::L0` and
+    // all intermediate table pages reachable from it are valid, live 4 KiB pages checked out from
+    // `page_cache`.
     unsafe {
-        check!(helper.initialize_for_unmap(0x1000, root_page, &mut page_cache).is_ok());
+        check!(
+            helper.initialize_for_unmap(StartLevel::L0, 0x1000, root_page, &mut page_cache).is_ok()
+        );
         helper.assign_page_entry(0);
         helper.finish_operation(aspace_start, aspace_len, &avail_regions, &mut page_cache);
     }
@@ -946,10 +962,13 @@ pub fn test_translation_table_helper_walk_and_reclaim() -> bool {
     // Now drop `reg_b` and unmap `0x2000`: L3, L2, and L1 are now completely unused and must all
     // be reclaimed into `page_cache`.
     drop(reg_b);
-    // SAFETY: `root_page` and all intermediate table pages are valid, live 4 KiB pages checked out
-    // from `page_cache`.
+    // SAFETY: `root_page` is a valid, live 4 KiB `L0` root page matching `StartLevel::L0` and
+    // all intermediate table pages reachable from it are valid, live 4 KiB pages checked out from
+    // `page_cache`.
     unsafe {
-        check!(helper.initialize_for_unmap(0x2000, root_page, &mut page_cache).is_ok());
+        check!(
+            helper.initialize_for_unmap(StartLevel::L0, 0x2000, root_page, &mut page_cache).is_ok()
+        );
         helper.assign_page_entry(0);
         helper.finish_operation(aspace_start, aspace_len, &avail_regions, &mut page_cache);
     }
@@ -1071,6 +1090,7 @@ struct WalkVerificationState<'a> {
     region_idx: usize,
     region_offset: u64,
     table_pages: u32,
+    start_level: usize,
     aspace_start: u64,
     aspace_end: u64,
     avail_regions: &'a RegionAllocator,
@@ -1165,9 +1185,9 @@ fn verify_table_level(
         }
     }
 
-    // No intermediate table (`level > 0`) is permitted to remain allocated if all 512 of its
-    // entries are invalid (`0`).
-    if level > 0 {
+    // No intermediate table (`level > start_level`) is permitted to remain allocated if all 512 of
+    // its entries are invalid (`0`).
+    if level > state.start_level {
         check!(non_empty);
     }
     true
@@ -1175,7 +1195,7 @@ fn verify_table_level(
 
 /// Helper to kick off the recursive verification of the page table against the region allocator's
 /// state and `PageCache` in-flight page count. This checks that every mapped and unmapped region
-/// is correctly accounted for in the 4-level page table structure.
+/// is correctly accounted for in the 3-level or 4-level page table structure.
 fn verify_allocated_regions(aspace: &DeviceAspace, expected: &[ExpectedRegion]) -> bool {
     for reg in expected {
         let contained = aspace.avail_regions().test_region_contained_by(
@@ -1187,6 +1207,7 @@ fn verify_allocated_regions(aspace: &DeviceAspace, expected: &[ExpectedRegion]) 
 
     let root_pa = aspace.root_tt_paddr();
     check!(root_pa != 0);
+    let start_level = aspace.start_level();
     let aspace_start = aspace.first_valid_address();
     let aspace_end = aspace.last_valid_address() + 1;
     let mut state = WalkVerificationState {
@@ -1194,11 +1215,12 @@ fn verify_allocated_regions(aspace: &DeviceAspace, expected: &[ExpectedRegion]) 
         region_idx: 0,
         region_offset: 0,
         table_pages: 0,
+        start_level,
         aspace_start,
         aspace_end,
         avail_regions: aspace.avail_regions(),
     };
-    check!(verify_table_level(root_pa, 0, 0, &mut state));
+    check!(verify_table_level(root_pa, start_level, 0, &mut state));
     check_eq!(state.region_idx, expected.len());
     check_eq!(state.region_offset, 0);
     check_eq!(state.table_pages, aspace.page_cache().in_flight_pages());
@@ -1713,6 +1735,157 @@ pub fn test_device_aspace_map_at_location_edge_cases() -> bool {
     check!(verify_allocated_regions(&aspace, &[]));
 
     aspace.free_translation_tables(&mut inval);
+    true
+}
+
+/// Verifies 3-level (`start_level == 1`) translation tables for `<= 39`-bit address spaces (such
+/// as 32-bit and 36-bit `IDR2.UBS`), provisional 32-bit capping, and `finalize_provisional_bits`
+/// across 32-bit (`L0 -> L1`), 36-bit (`L0 -> L1` + expansion), 48-bit (`L0` + expansion), and
+/// unfinalized drop.
+pub fn test_device_aspace_three_level() -> bool {
+    dprintf!(INFO, "[Backend: Rust->Rust] DeviceAspaceThreeLevel\n");
+
+    let aspace_start: u64 = 2u64 << 20;
+    let aspace_end: u64 = 1u64 << 36;
+    let Ok(aspace) = DeviceAspace::create(aspace_start, aspace_end - aspace_start, 0) else {
+        return false;
+    };
+    let mut aspace = TestAspace(aspace);
+    check_eq!(aspace.start_level(), 1);
+    check!(verify_allocated_regions(&aspace, &[]));
+
+    // Map across the 1 GiB (`L1[0] -> L1[1]`) boundary: root `L1` + two `L2`/`L3` chains = 5
+    // table pages in flight (no `L0` page).
+    let segs = [(0x0300_0000, PAGE_SIZE), (0x0400_0000, PAGE_SIZE)];
+    let vmo = MockPinnedVmo::new(&segs);
+    let perms = IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE;
+    let straddle = (1u64 << 30) - PAGE_SIZE;
+    let mut inval = RecordingInvalidator::default();
+
+    let Ok(alloc) = aspace.map(&vmo, perms, &mut inval, Some(straddle)) else {
+        return false;
+    };
+    check_eq!(aspace.page_cache().in_flight_pages(), 5);
+    let expected = [
+        ExpectedRegion { vaddr: straddle, paddr: segs[0].0, len: PAGE_SIZE, perms },
+        ExpectedRegion { vaddr: straddle + PAGE_SIZE, paddr: segs[1].0, len: PAGE_SIZE, perms },
+    ];
+    check!(verify_allocated_regions(&aspace, &expected));
+
+    // Requests at or above `1 << 36` are rejected with `INVALID_ARGS`.
+    let one_seg = [(0x0500_0000, PAGE_SIZE)];
+    let one_vmo = MockPinnedVmo::new(&one_seg);
+    check_eq!(
+        aspace.map(&one_vmo, perms, &mut inval, Some(aspace_end)).err(),
+        Some(Status::INVALID_ARGS)
+    );
+    // Finalizing a non-provisional `DeviceAspace` returns `BAD_STATE`.
+    // SAFETY: Unit test with no live hardware context bank walking these tables.
+    check_eq!(unsafe { aspace.finalize_provisional_bits(36, &mut inval) }, Err(Status::BAD_STATE));
+
+    aspace.unmap(alloc, &mut inval);
+    check!(verify_allocated_regions(&aspace, &[]));
+    check_eq!(aspace.page_cache().in_flight_pages(), 1);
+    aspace.free_translation_tables(&mut inval);
+    check_eq!(aspace.page_cache().in_flight_pages(), 0);
+
+    // Provisional `DeviceAspace` capped at 32 bits (`4 GiB`, `L0` root) finalized across 32-bit
+    // (`L0 -> L1`), 36-bit (`L0 -> L1` + expansion to `64 GiB`), and 48-bit (keeps `L0`, expands
+    // to `256 TiB`).
+    for actual_bits in [32u32, 36, 48] {
+        let Ok(prov) = DeviceAspace::create_provisional(aspace_start, 32, 48, 0) else {
+            return false;
+        };
+        let mut prov = TestAspace(prov);
+        check_eq!(prov.start_level(), 0);
+        check_eq!(prov.last_valid_address(), (1u64 << 32) - 1);
+        // Pre-probe allocations at or above 4 GiB are rejected cleanly without panic.
+        check_eq!(
+            prov.map(&one_vmo, perms, &mut inval, Some(1u64 << 32)).err(),
+            Some(Status::INVALID_ARGS)
+        );
+        let Ok(pre_alloc) = prov.map(&one_vmo, perms, &mut inval, Some(0x1000_0000)) else {
+            return false;
+        };
+        check_eq!(prov.page_cache().in_flight_pages(), 4);
+        // Invalid `actual_bits` leaves the provisional cap intact.
+        // SAFETY: Unit test with no live hardware context bank walking these tables.
+        check_eq!(
+            unsafe { prov.finalize_provisional_bits(31, &mut inval) },
+            Err(Status::INVALID_ARGS)
+        );
+        // SAFETY: Unit test with no live hardware context bank walking these tables.
+        check_eq!(
+            unsafe { prov.finalize_provisional_bits(49, &mut inval) },
+            Err(Status::INVALID_ARGS)
+        );
+
+        let inval_before = inval.count;
+        // SAFETY: Unit test with no live hardware context bank walking these tables.
+        check_eq!(unsafe { prov.finalize_provisional_bits(actual_bits, &mut inval) }, Ok(()));
+        // Second call fails cleanly with `BAD_STATE`.
+        // SAFETY: Unit test with no live hardware context bank walking these tables.
+        check_eq!(
+            unsafe { prov.finalize_provisional_bits(actual_bits, &mut inval) },
+            Err(Status::BAD_STATE)
+        );
+
+        let expected_end = 1u64 << actual_bits;
+        let expected_start_level = if actual_bits <= 39 { 1 } else { 0 };
+        let expected_pages = if actual_bits <= 39 { 3 } else { 4 };
+        check_eq!(prov.start_level(), expected_start_level);
+        check_eq!(prov.last_valid_address(), expected_end - 1);
+        check_eq!(prov.page_cache().in_flight_pages(), expected_pages);
+        if actual_bits <= 39 {
+            // Promoting `L0 -> L1` with an active mapping invalidated TLBs before returning `L0`.
+            check_eq!(inval.count, inval_before + 1);
+            check_eq!(inval.last_base, 0);
+            check_eq!(inval.last_size, 0);
+        }
+        check!(verify_allocated_regions(
+            &prov,
+            &[ExpectedRegion { vaddr: 0x1000_0000, paddr: one_seg[0].0, len: PAGE_SIZE, perms }]
+        ));
+        // Expanded spaces accept mappings above 4 GiB; all reject `>= expected_end`.
+        check_eq!(
+            prov.map(&one_vmo, perms, &mut inval, Some(expected_end)).err(),
+            Some(Status::INVALID_ARGS)
+        );
+        if actual_bits > 32 {
+            let high_addr = 1u64 << 32;
+            let Ok(high_alloc) = prov.map(&one_vmo, perms, &mut inval, Some(high_addr)) else {
+                return false;
+            };
+            check!(verify_allocated_regions(
+                &prov,
+                &[
+                    ExpectedRegion {
+                        vaddr: 0x1000_0000,
+                        paddr: one_seg[0].0,
+                        len: PAGE_SIZE,
+                        perms,
+                    },
+                    ExpectedRegion { vaddr: high_addr, paddr: one_seg[0].0, len: PAGE_SIZE, perms },
+                ]
+            ));
+            prov.unmap(high_alloc, &mut inval);
+        }
+        prov.unmap(pre_alloc, &mut inval);
+        check!(verify_allocated_regions(&prov, &[]));
+        check_eq!(prov.page_cache().in_flight_pages(), 1);
+        prov.free_translation_tables(&mut inval);
+        check_eq!(prov.page_cache().in_flight_pages(), 0);
+    }
+
+    // Dropping a provisional `DeviceAspace` without ever finalizing releases `provisional_cap`
+    // cleanly before `avail_regions` drops.
+    let Ok(unfinalized) = DeviceAspace::create_provisional(aspace_start, 32, 48, 0) else {
+        return false;
+    };
+    let mut unfinalized = TestAspace(unfinalized);
+    unfinalized.free_translation_tables(&mut inval);
+    check_eq!(unfinalized.page_cache().in_flight_pages(), 0);
+    drop(unfinalized);
     true
 }
 
@@ -2664,6 +2837,12 @@ mod ktest_suite {
     #[test]
     fn device_aspace_map_at_location_edge_cases() {
         unittest::assert_true!(super::test_device_aspace_map_at_location_edge_cases());
+    }
+
+    /// Tests 3-level (`start_level == 1`) translation tables and `finalize_provisional_bits`.
+    #[test]
+    fn device_aspace_three_level() {
+        unittest::assert_true!(super::test_device_aspace_three_level());
     }
 
     /// Tests the non-MMIO `define_smmu_reg!` arm and `dump_bitfields` helper on a `u64` value.

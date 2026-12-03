@@ -31,7 +31,8 @@ pub(crate) use constants::{
     round_up_page_size,
 };
 pub(crate) use device_aspace::{
-    DEFAULT_MAX_PAGE_CACHE_ENTRIES, DeviceAspace, MappedPin, MappingAllocation, TlbInvalidator,
+    DEFAULT_MAX_PAGE_CACHE_ENTRIES, DeviceAspace, MappedPin, MappingAllocation, NoOpTlbInvalidator,
+    TlbInvalidator,
 };
 #[cfg(ktest)]
 pub(crate) use env::DRIVER_TEST_OOPS_BANNER;
