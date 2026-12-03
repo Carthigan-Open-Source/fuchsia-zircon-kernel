@@ -274,6 +274,7 @@ kernel_rust_mod("kernel-rs") {
     "mp_unplug_event.rs",
     "mutex.rs",
     "owned_wait_queue/mod.rs",
+    "owned_wait_queue/owner.rs",
     "owned_wait_queue/pi_chain.rs",
     "owned_wait_queue/propagate.rs",
     "owned_wait_queue/unit_tests.rs",
