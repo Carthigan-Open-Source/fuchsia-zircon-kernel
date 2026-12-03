@@ -11,7 +11,6 @@ source_set("platform") {
   public_deps = [ ":headers" ]
 
   sources = [
-    "crashlog_ffi.cc",
     "debug_ffi.cc",
     "power_ffi.cc",
   ]
@@ -27,14 +26,12 @@ source_set("platform") {
     "//zircon/kernel/lib/counters",
     "//zircon/kernel/lib/crashlog",
     "//zircon/kernel/lib/debuglog",
-    "//zircon/kernel/lib/efi:headers",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/page",
     "//zircon/kernel/lib/persistent-debuglog",
     "//zircon/kernel/lib/root_resource_filter",
     "//zircon/kernel/phys/handoff",
     "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/ram-crashlog",
     "//zircon/system/ulib/zx",
   ]
 }
@@ -73,6 +70,7 @@ kernel_rust_mod("platform-rs") {
     "mapped_crashlog.rs",
     "platform.rs",
     "power.rs",
+    "ram_crashlog.rs",
     "suspend_tests.rs",
     "timer.rs",
   ]
@@ -86,6 +84,7 @@ kernel_rust_mod("platform-rs") {
     "//src/lib/ksync",
     "//src/lib/lazy_init:lazy_init_rs",
     "//src/lib/zr",
+    "//third_party/rust_crates:crc",
     "//third_party/rust_crates:pin-init",
     "//third_party/rust_crates:zerocopy",
     "//zircon/kernel/lib/arch:arch-rs",

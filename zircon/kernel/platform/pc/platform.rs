@@ -40,8 +40,9 @@ static EFI_CRASHLOG: EfiCrashlog = EfiCrashlog::new();
 /// # Safety
 ///
 /// The caller must call this at most once on the boot CPU during single-threaded early boot after
-/// `post_handoff_bootstrap` has initialized `gPhysHandoff` and before `end_handoff` begins, with
-/// no other code borrowing the handed-off NVRAM range.
+/// `post_handoff_bootstrap` (which initializes `gPhysHandoff` and early x86 CPU/cache feature
+/// state) and `arch_early_init` have completed and before `end_handoff` begins, with no other code
+/// borrowing the handed-off NVRAM range.
 unsafe fn platform_save_bootloader_data() {
     // SAFETY: `platform_save_bootloader_data` runs once during single-threaded early boot after
     // `post_handoff_bootstrap` and before `end_handoff`.
@@ -67,9 +68,12 @@ unsafe fn platform_save_bootloader_data() {
     // and this is the only place that borrows the permanent writable NVRAM range.
     let range = unsafe { handoff.nvram() };
     if !range.is_empty() && !PlatformCrashlog::has_non_trivial_impl() {
-        // SAFETY: `range` is the 8-byte aligned persistent RAM range handed off by physboot, which
-        // stays mapped and exclusively owned by `MAPPED_CRASHLOG` for the life of the kernel, and
-        // `platform_save_bootloader_data` runs at most once during single-threaded early boot.
+        // SAFETY: `range` is the 8-byte aligned, page-mapped kernel persistent RAM range handed
+        // off by physboot, so its outward data-cache-line-aligned range does not wrap around
+        // `usize` and stays mapped and exclusively owned by `MAPPED_CRASHLOG` for the life of the
+        // kernel. `platform_save_bootloader_data` runs at most once during single-threaded early
+        // boot after `post_handoff_bootstrap` and `arch_early_init` have completed architectural
+        // CPU/cache feature initialization.
         unsafe {
             let _ = Pin::static_ref(&MAPPED_CRASHLOG).init_pin(MappedCrashlog::new(range));
             let _ = PlatformCrashlog::bind(MAPPED_CRASHLOG.get_unchecked());
@@ -94,15 +98,15 @@ fn platform_init_crashlog() {
 /// # Safety
 ///
 /// The caller must ensure this is called once on the boot CPU during single-threaded early boot
-/// after `post_handoff_bootstrap` has initialized `gPhysHandoff` from `physboot` and
-/// `LK_INIT_LEVEL_PLATFORM_EARLY - 1` hooks (`pmm_node_init`) have run, while `end_handoff` has
-/// not begun and hand-off memory remains mapped and unmodified, and before the PMM or kernel
-/// console is used.
+/// after `post_handoff_bootstrap` (initializing `gPhysHandoff` and early x86 CPU/cache feature
+/// state), `arch_early_init`, and `LK_INIT_LEVEL_PLATFORM_EARLY - 1` hooks (`pmm_node_init`) have
+/// run, while `end_handoff` has not begun and hand-off memory remains mapped and unmodified, and
+/// before the PMM or kernel console is used.
 pub unsafe fn platform_early_init() {
     /* extract bootloader data while still accessible */
     /* this includes debug uart config, etc. */
     // SAFETY: The caller guarantees single-call single-threaded early-boot execution after
-    // `post_handoff_bootstrap` and before `end_handoff`.
+    // `post_handoff_bootstrap` and `arch_early_init` and before `end_handoff`.
     unsafe {
         platform_save_bootloader_data();
     }

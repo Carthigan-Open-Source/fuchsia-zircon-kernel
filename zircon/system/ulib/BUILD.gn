@@ -39,7 +39,6 @@ group("tests") {
     "mock-function:tests",
     "perftest:tests",
     "pretty:tests",
-    "ram-crashlog:tests",
     "refcount:tests",
     "region-alloc:tests",
     "runtests-utils:tests",

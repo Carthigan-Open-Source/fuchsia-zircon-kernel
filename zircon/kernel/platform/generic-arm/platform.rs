@@ -773,7 +773,10 @@ unsafe fn allocate_persistent_ram(range: &'static mut [u8]) {
     if crashlog_size > 0 {
         dprintf!(INFO, "Crashlog configured with {} bytes\n", crashlog_size);
         // SAFETY: The caller runs this at most once, during single-CPU early platform
-        // initialization, before anything reads `MAPPED_CRASHLOG`.
+        // initialization after `arm64_feature_init` has completed architectural CPU/cache feature
+        // initialization, before anything reads `MAPPED_CRASHLOG`. `crashlog` is a subslice of
+        // the page-mapped kernel persistent RAM `range`, so its outward data-cache-line-aligned
+        // range does not wrap around `usize` and stays mapped for the life of the kernel.
         let _ =
             unsafe { Pin::static_ref(&MAPPED_CRASHLOG).init_pin(MappedCrashlog::new(crashlog)) };
         // SAFETY: `MAPPED_CRASHLOG` was initialized just above.

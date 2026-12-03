@@ -11,6 +11,9 @@ use crate::ksync_kernel::TrackedSpinlock;
 use crate::persistent_debuglog_rs::persistent_dlog_get_recovered_log;
 use crate::platform_rs::crashlog::Interface;
 use crate::platform_rs::power::ZirconCrashReason;
+use crate::platform_rs::ram_crashlog::{
+    RamCrashlogV1, RecoveredRamCrashlog, ram_crashlog_recover, ram_crashlog_stow,
+};
 use crate::platform_rs::timer::{
     DurationMono, DurationUnknown, current_boot_time, current_mono_time, zx_msec, zx_sec,
 };
@@ -18,8 +21,9 @@ use core::cmp::{max, min};
 use core::convert::Infallible;
 use core::ffi::{c_char, c_int, c_void};
 use core::marker::PhantomPinned;
+use core::mem::size_of;
 use core::pin::Pin;
-use core::ptr::{from_mut, from_ref, null, null_mut, slice_from_raw_parts_mut};
+use core::ptr::{NonNull, from_mut, from_ref, null_mut, slice_from_raw_parts_mut};
 use core::sync::atomic::{AtomicBool, Ordering};
 use handoff::BootConstants;
 use kprint::{kformat, kprint};
@@ -27,11 +31,9 @@ use ksync::{KMutex, guarded};
 use libc::stdio::FILE;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zbi::HwRebootReason;
-use zr::{slice_from_raw_parts, static_assert_size_and_align};
+use zr::slice_from_raw_parts;
 use zx_status::Status;
-use zx_types::{zx_instant_boot_t, zx_instant_mono_t, zx_status_t};
-
-const RAM_CRASHLOG_V1_SIZE: usize = 72;
+use zx_types::zx_instant_mono_t;
 
 /// Returns the byte offset of the first occurrence of `needle` in `haystack`.
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -111,51 +113,6 @@ fn write_payload_and_recovered_dlog(write: &mut impl FnMut(&[u8]), payload: &[u8
     write_recovered_dlog(write, dlog, !payload_has_dlog_dump);
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RecoveredRamCrashlog {
-    uptime: zx_instant_boot_t,
-    runtime: zx_instant_mono_t,
-    reason: u32,
-    payload_valid: bool,
-    payload: *const u8,
-    payload_len: u32,
-}
-
-static_assert_size_and_align!(RecoveredRamCrashlog, 40, 8);
-
-#[allow(clippy::derivable_impls)]
-impl Default for RecoveredRamCrashlog {
-    fn default() -> Self {
-        Self {
-            uptime: 0,
-            runtime: 0,
-            reason: 0,
-            payload_valid: false,
-            payload: null(),
-            payload_len: 0,
-        }
-    }
-}
-
-unsafe extern "C" {
-    fn ram_crashlog_stow(
-        buf: *mut c_void,
-        blen: usize,
-        payload: *const c_void,
-        plen: u32,
-        sw_reason: ZirconCrashReason,
-        uptime_nvram: zx_instant_boot_t,
-        runtime_nvram: zx_instant_mono_t,
-    ) -> zx_status_t;
-
-    fn ram_crashlog_recover(
-        buf: *const c_void,
-        blen: usize,
-        log_out: *mut RecoveredRamCrashlog,
-    ) -> zx_status_t;
-}
-
 /// # Safety
 ///
 /// Always safe to call; only inspects `len`.
@@ -171,6 +128,11 @@ const NULL_FILE: FILE = unsafe { FILE::new(Some(null_file_write), null_mut()) };
 #[guarded]
 #[pin_data(PinnedDrop)]
 pub struct MappedCrashlog {
+    // Safety invariant: Either empty (null pointer, len 0), or derived from a `'static`
+    // 8-byte-aligned kernel buffer of initialized bytes (`<= isize::MAX`) whose outward
+    // data-cache-line-aligned range does not wrap around `usize` and remains mapped for the
+    // lifetime of the kernel, created after architectural CPU/cache feature initialization
+    // completed.
     crashlog_buffer: *mut [u8],
     render_target: *mut [u8],
 
@@ -201,20 +163,30 @@ unsafe impl Sync for MappedCrashlog {}
 
 impl MappedCrashlog {
     /// Creates an in-place initializer for a [`MappedCrashlog`] backed by `range`.
-    pub fn new(range: &'static mut [u8]) -> impl PinInit<Self, Infallible> {
+    ///
+    /// # Safety
+    ///
+    /// If `range` is non-empty and 8-byte aligned, the caller must ensure that:
+    ///
+    /// - Architectural CPU and cache feature initialization has completed before calling this
+    ///   function.
+    /// - The outward range aligned to the architectural data cache line size covering
+    ///   `[range.as_ptr(), range.as_ptr() + range.len())` does not wrap around `usize` and remains
+    ///   a valid mapped kernel address range for the lifetime of the kernel (`'static`).
+    pub unsafe fn new(range: &'static mut [u8]) -> impl PinInit<Self, Infallible> {
         let crashlog_buffer: *mut [u8] =
             if range.is_empty() || !range.as_ptr().cast::<u64>().is_aligned() {
                 slice_from_raw_parts_mut(null_mut(), 0)
             } else {
                 from_mut(range)
             };
-        let render_target: *mut [u8] = if crashlog_buffer.len() > RAM_CRASHLOG_V1_SIZE {
-            // SAFETY: `crashlog_buffer` has length `> RAM_CRASHLOG_V1_SIZE`, so advancing by
-            // `RAM_CRASHLOG_V1_SIZE` stays within the same allocated object.
+        let render_target: *mut [u8] = if crashlog_buffer.len() > size_of::<RamCrashlogV1>() {
+            // SAFETY: `crashlog_buffer` has length `> size_of::<RamCrashlogV1>()`, so advancing by
+            // `size_of::<RamCrashlogV1>()` stays within the same allocated object.
             unsafe {
                 slice_from_raw_parts_mut(
-                    crashlog_buffer.cast::<u8>().add(RAM_CRASHLOG_V1_SIZE),
-                    crashlog_buffer.len() - RAM_CRASHLOG_V1_SIZE,
+                    crashlog_buffer.cast::<u8>().add(size_of::<RamCrashlogV1>()),
+                    crashlog_buffer.len() - size_of::<RamCrashlogV1>(),
                 )
             }
         } else {
@@ -227,15 +199,24 @@ impl MappedCrashlog {
             // Go ahead and "recover" the log right now. All this will do is verify the
             // various CRCs and extract the results if everything checks out. We don't
             // want to do this more than once.
-            // SAFETY: `crashlog_buffer` is non-empty, 8-byte aligned, and valid for reads of
-            // `crashlog_buffer.len()` bytes, and `recovered_log` is valid for writes.
-            log_recovery_result = unsafe {
-                Status::ok(ram_crashlog_recover(
-                    crashlog_buffer.cast::<c_void>(),
+            // SAFETY: `crashlog_buffer` is derived from `range: &'static mut [u8]`, is non-empty
+            // and 8-byte aligned, lies within a single allocated object of
+            // `crashlog_buffer.len()` initialized bytes (`<= isize::MAX`), and is exclusively
+            // accessible during construction.
+            match unsafe {
+                ram_crashlog_recover(
+                    NonNull::new(crashlog_buffer.cast::<u8>()),
                     crashlog_buffer.len(),
-                    &mut recovered_log,
-                ))
-            };
+                )
+            } {
+                Ok(log) => {
+                    recovered_log = log;
+                    log_recovery_result = Ok(());
+                }
+                Err(status) => {
+                    log_recovery_result = Err(status);
+                }
+            }
         }
 
         pin_init!(Self {
@@ -278,19 +259,27 @@ impl MappedCrashlog {
         if *guard.uptime_updater_enabled() {
             const DEFAULT_UPDATE_INTERVAL: DurationMono = DurationMono(zx_sec(1));
 
-            // SAFETY: `self.crashlog_buffer` is either empty or points to valid persistent RAM for
-            // `self.crashlog_buffer.len()` bytes.
-            unsafe {
+            // SAFETY: By `self.crashlog_buffer`'s safety invariant (established by
+            // `MappedCrashlog::new`), `self.crashlog_buffer` is either empty (`None`) or derived
+            // from `range: &'static mut [u8]` after architectural CPU/cache feature initialization
+            // completed, pointing to a single 8-byte-aligned persistent RAM region of
+            // `self.crashlog_buffer.len()` initialized bytes (`<= isize::MAX`) valid for reads and
+            // writes whose outward data-cache-line-aligned range does not wrap around `usize` and
+            // remains mapped for the life of the kernel. `uptime_updater_lock` serializes
+            // concurrent timer updates, `Interface::recover`'s `# Safety` contract guarantees
+            // `recover` does not run concurrently after `enable_crashlog_uptime_updates(true)`,
+            // and `enable_crashlog_uptime_updates(false)` stops updates before `finalize` runs.
+            let _ = unsafe {
                 ram_crashlog_stow(
-                    self.crashlog_buffer.cast::<c_void>(),
+                    NonNull::new(self.crashlog_buffer.cast::<u8>()),
                     self.crashlog_buffer.len(),
-                    null(),
+                    None,
                     0,
                     ZirconCrashReason::Unknown,
                     current_boot_time().0,
                     current_mono_time().0,
-                );
-            }
+                )
+            };
 
             let next_update_time = Deadline::after_mono(
                 DEFAULT_UPDATE_INTERVAL,
@@ -325,21 +314,30 @@ unsafe impl Interface for MappedCrashlog {
         amt = min(amt, self.render_target.len());
         amt = min(amt, u32::MAX as usize);
 
-        // The RAM crashlog library will gracefully handle a nullptr or 0 length here;
+        // The RAM crashlog module will gracefully handle a `None` buffer or 0 length here;
         // no need to explicitly check that they are valid.
-        // SAFETY: `self.crashlog_buffer` and `self.render_target` are either empty or point to
-        // valid, 8-byte aligned persistent RAM regions for their respective lengths.
-        unsafe {
+        // SAFETY: By `self.crashlog_buffer`'s safety invariant (established by
+        // `MappedCrashlog::new`), `self.crashlog_buffer` is either empty (`None`) or derived from
+        // `range: &'static mut [u8]` after architectural CPU/cache feature initialization
+        // completed, pointing to a single 8-byte-aligned persistent RAM region of
+        // `self.crashlog_buffer.len()` initialized bytes (`<= isize::MAX`) valid for reads and
+        // writes whose outward data-cache-line-aligned range does not wrap around `usize` and
+        // remains mapped for the life of the kernel. `self.render_target` is either empty (`None`)
+        // or pre-rendered at `self.crashlog_buffer + size_of::<RamCrashlogV1>()` with
+        // `amt <= self.render_target.len()`. The caller upholds `Interface::finalize`'s `# Safety`
+        // contract (single-threaded halt access with uptime updates disabled and no concurrent
+        // `recover`).
+        let _ = unsafe {
             ram_crashlog_stow(
-                self.crashlog_buffer.cast::<c_void>(),
+                NonNull::new(self.crashlog_buffer.cast::<u8>()),
                 self.crashlog_buffer.len(),
-                self.render_target.cast::<c_void>(),
+                NonNull::new(self.render_target.cast::<u8>()),
                 amt as u32,
                 reason,
                 current_boot_time().0,
                 current_mono_time().0,
-            );
-        }
+            )
+        };
     }
 
     unsafe fn recover(&self, tgt: Option<&FILE>) -> usize {
@@ -467,11 +465,16 @@ and may contain errors!\n",
             );
         }
 
-        let payload: &[u8] = if !rlog.payload.is_null() && rlog.payload_len != 0 {
-            // SAFETY: `rlog.payload` is a non-null pointer into `self.crashlog_buffer` validated
-            // by `ram_crashlog_recover` for `rlog.payload_len` bytes, and `recover` is called
-            // before `enable_crashlog_uptime_updates(true)` or `finalize` modifies the buffer.
-            unsafe { slice_from_raw_parts(rlog.payload, rlog.payload_len as usize) }
+        let payload: &[u8] = if let Some(payload_ptr) = rlog.payload
+            && rlog.payload_len != 0
+        {
+            // SAFETY: By `ram_crashlog_recover`'s safety-usable invariant, `payload_ptr` points to
+            // `rlog.payload_len` initialized bytes within `self.crashlog_buffer` (`<= isize::MAX`),
+            // and `recover` is called before `enable_crashlog_uptime_updates(true)` or `finalize`
+            // modifies the buffer.
+            unsafe {
+                slice_from_raw_parts(payload_ptr.as_ptr().cast_const(), rlog.payload_len as usize)
+            }
         } else {
             &[]
         };
@@ -507,7 +510,6 @@ impl PinnedDrop for MappedCrashlog {
 #[cfg(ktest)]
 #[unittest::suite(name = "mapped_crashlog")]
 mod tests {
-    use core::mem::size_of;
     use kalloc::Box;
     use libc::stdio::StringFile;
     use pin_init::stack_pin_init;
@@ -544,20 +546,24 @@ mod tests {
         let mut storage = unwrap_some!(
             Box::<[u64]>::try_new_zeroed_slice(CRASHLOG_BUFFER_SIZE / size_of::<u64>()).ok()
         );
-        // SAFETY: `storage` is a valid, exclusively owned buffer of `CRASHLOG_BUFFER_SIZE` bytes,
-        // and `TEST_PAYLOAD` is valid for reads of `TEST_PAYLOAD.len()` bytes.
-        let status = unsafe {
+        // SAFETY: Kernel unit tests run after architectural CPU/cache feature initialization has
+        // completed. `storage` is an exclusively owned, 8-byte-aligned kernel heap allocation of
+        // `CRASHLOG_BUFFER_SIZE` initialized bytes (`<= isize::MAX`) whose outward
+        // data-cache-line-aligned range lies within mapped kernel heap pages without wrapping
+        // `usize`, and `TEST_PAYLOAD` is a disjoint slice valid for reads of `TEST_PAYLOAD.len()`
+        // bytes (`<= isize::MAX`).
+        let res = unsafe {
             ram_crashlog_stow(
-                storage.as_mut_ptr().cast::<c_void>(),
+                NonNull::new(storage.as_mut_ptr().cast::<u8>()),
                 CRASHLOG_BUFFER_SIZE,
-                TEST_PAYLOAD.as_ptr().cast::<c_void>(),
+                Some(NonNull::from_ref(TEST_PAYLOAD).cast::<u8>()),
                 TEST_PAYLOAD.len() as u32,
                 ZirconCrashReason::Panic,
                 0,
                 0,
             )
         };
-        assert_ok!(Status::ok(status));
+        assert_ok!(res);
 
         let raw_words = Box::into_raw(storage);
         // SAFETY: `raw_words` comes from `Box::into_raw` with `CRASHLOG_BUFFER_SIZE` initialized,
@@ -565,7 +571,12 @@ mod tests {
         // `MappedCrashlog::new`.
         let crashlog_range =
             unsafe { &mut *slice_from_raw_parts_mut(raw_words.cast::<u8>(), CRASHLOG_BUFFER_SIZE) };
-        stack_pin_init!(let crashlog = MappedCrashlog::new(crashlog_range));
+        // SAFETY: Kernel unit tests run after architectural CPU/cache feature initialization has
+        // completed, and `crashlog_range` is a leaked kernel heap allocation whose outward
+        // data-cache-line-aligned range lies within mapped kernel heap pages without wrapping
+        // `usize` and remains mapped for `'static`.
+        let crashlog_init = unsafe { MappedCrashlog::new(crashlog_range) };
+        stack_pin_init!(let crashlog = crashlog_init);
 
         // First pass: measure the recovered crashlog length with `tgt = None`, as
         // `crashlog_to_vmo` does when sizing `/boot/log/last-panic.txt`.

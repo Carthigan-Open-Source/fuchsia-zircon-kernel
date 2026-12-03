@@ -13,6 +13,7 @@ pub mod halt_helper;
 pub mod halt_token;
 pub mod mapped_crashlog;
 pub mod power;
+pub mod ram_crashlog;
 #[cfg(ktest)]
 mod suspend_tests;
 pub mod timer;
@@ -53,7 +54,8 @@ pub unsafe fn platform_early_init() {
     }
     #[cfg(target_arch = "x86_64")]
     // SAFETY: The caller upholds `platform_pc::platform::platform_early_init`'s single-threaded
-    // early-boot, `pmm_node_init`, and hand-off preconditions.
+    // early-boot, `post_handoff_bootstrap`, `arch_early_init`, `pmm_node_init`, and hand-off
+    // preconditions.
     unsafe {
         crate::platform_pc::platform::platform_early_init();
     }
