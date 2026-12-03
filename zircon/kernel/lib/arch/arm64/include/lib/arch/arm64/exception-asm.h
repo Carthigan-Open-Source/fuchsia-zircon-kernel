@@ -116,8 +116,9 @@
 /// should define code to run at the entry point whose name it's passed.  If
 /// this is fewer than the available 32 instructions, the rest will be filled
 /// with `brk #0` trap instructions (what __builtin_trap() in C++ does).  The
-/// default `.vbar_default_entry` macro is just like an empty `.vbar_function`
-/// so it generates nothing but 32 trap instructions.
+/// default `.vbar_default_entry` macro emits a single `brk #0` trap
+/// instruction (so its `.size` and CFI FDE cover the trapping instruction),
+/// and the rest of the slot is trap-filled for 32 trap instructions total.
 ///
 /// Parameters
 ///
@@ -144,8 +145,9 @@
   _.vbar_table \name, \scope, \default
 .endm
 
-// The default entry is just nothing but the standard trap fill.
+// The default entry traps immediately; the rest of the slot is trap-filled.
 .macro .vbar_default_entry name, offset
+  brk #0
 .endm
 
 // This sets up the CFI state to represent the vector entry point conditions.
@@ -263,8 +265,7 @@
     .err ".vbar_table \name too long!"
   .endif
 
-   _.vbar_table.org \name, ARCH_ARM64_VBAR_SIZE
-   _.vbar_table.align_entry \name
+  _.vbar_table.org \name, ARCH_ARM64_VBAR_SIZE
 
   .size \name, . - \name
 
@@ -287,18 +288,22 @@
     .purgem .end_vbar_function
     .cfi_endproc
     .size \entry_name, . - \entry_name
+    _.vbar_table.pad_entry \table_name, .L.vbar_table.offset.\entry_name
   .endm
 .endm
 
-// Pad any previous entry point with trap instructions.  This has no effect for
-// the first one, as greater alignment was already done in _.vbar_table.  This
-// is basically .p2alignl with a given fill pattern, but the assembler loses
-// track of its arithmetic if you use the alignment directives and refuses to
-// calculate the (. - table_start) expressions any more.
-.macro _.vbar_table.align_entry table_name
-  .rept ((ARCH_ARM64_VBAR_ENTRY_SIZE - ((. - \table_name) % ARCH_ARM64_VBAR_ENTRY_SIZE)) % ARCH_ARM64_VBAR_ENTRY_SIZE) / 4
-    brk #0
-  .endr
+// Pad the entry at \offset out to ARCH_ARM64_VBAR_ENTRY_SIZE with trap
+// instructions.  This is basically .p2alignl with a given fill pattern, but
+// the assembler loses track of its arithmetic if you use alignment directives
+// and refuses to calculate (. - table_start) expressions any more.
+.macro _.vbar_table.pad_entry table_name, offset
+  .if (. - \table_name) > (\offset + ARCH_ARM64_VBAR_ENTRY_SIZE)
+    .err ".vbar_table \table_name entry too long!"
+  .else
+    .rept (\offset + ARCH_ARM64_VBAR_ENTRY_SIZE - (. - \table_name)) / 4
+      brk #0
+    .endr
+  .endif
 .endm
 
 .macro _.vbar_table.org name, horizon
@@ -313,19 +318,18 @@
 .endm
 
 // This runs once for each entry, in order.  The horizon is the offset we're
-// trying to reach.  If the offset passed to this macro is > horizon, there
-// is nothing to do in this step.
+// trying to reach.  Entries already emitted have (. - \table_name) > \offset;
+// entries at or beyond the horizon have \offset >= \horizon.  Only omitted
+// entries strictly before the horizon match (. - \table_name) == \offset.
 .macro _.vbar_table.org.step table_name, horizon, entry_name, offset
-  .if \offset <= \horizon
-    // Pad out the previous entry.
-    _.vbar_table.align_entry \table_name
-    // If . has reached the horizon, there is nothing more to do.
-    .if (. - \table_name) < \horizon
+  .if \offset < \horizon
+    .if (. - \table_name) == \offset
       // This entry point has not been defined.  Give it the default.
       _.vbar_function.cfi
       _.vbar_table.default \entry_name, .L.vbar_table.offset.\entry_name
       .cfi_endproc
       .size \entry_name, . - \entry_name
+      _.vbar_table.pad_entry \table_name, \offset
     .endif
   .endif
 .endm

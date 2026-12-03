@@ -16,7 +16,10 @@ group("tests") {
     ":asm-stack-sizes-test",
   ]
   if (current_cpu == "arm64") {
-    deps += [ ":arm64-asm-cfi-test" ]
+    deps += [
+      ":arm64-asm-cfi-test",
+      ":arm64-exception-asm-test",
+    ]
   }
 }
 
@@ -153,5 +156,56 @@ if (current_cpu == "arm64") {
     if (!is_gcc) {
       args += [ "--expect-scs" ]
     }
+  }
+
+  _vbar_slot_suffixes = [
+    "sync_current_sp_el0",
+    "irq_current_sp_el0",
+    "fiq_current_sp_el0",
+    "serror_current_sp_el0",
+    "sync_current_sp_elx",
+    "irq_current_sp_elx",
+    "fiq_current_sp_elx",
+    "serror_current_sp_elx",
+    "sync_lower_a64",
+    "irq_lower_a64",
+    "fiq_lower_a64",
+    "serror_lower_a64",
+    "sync_lower_a32",
+    "irq_lower_a32",
+    "fiq_lower_a32",
+    "serror_lower_a32",
+  ]
+
+  hermetic_source_set("arm64-exception-asm-test-code") {
+    visibility = [ ":*" ]
+    testonly = true
+    sources = [ "arm64-exception-asm-test.S" ]
+    deps = [ "//zircon/kernel/lib/arch" ]
+    global_symbols = [
+      "test_default_table",
+      "test_sparse_table",
+    ]
+    foreach(suffix, _vbar_slot_suffixes) {
+      global_symbols += [
+        "test_default_table_$suffix",
+        "test_sparse_table_$suffix",
+      ]
+    }
+  }
+
+  toolchain_utils_action("arm64-exception-asm-test") {
+    testonly = true
+    script = "arm64-exception-asm-test.py"
+    utils = [ "llvm-readelf" ]
+    deps = [ ":arm64-exception-asm-test-code.objfile" ]
+    sources = get_target_outputs(deps[0])
+    outputs = [ "$target_out_dir/$target_name.txt" ]
+    depfile = "$target_gen_dir/$target_name.d"
+    args = [
+      "--output=" + rebase_path(outputs[0], root_build_dir),
+      "--depfile=" + rebase_path(depfile, root_build_dir),
+      "--objfile=" + rebase_path(sources[0], root_build_dir),
+    ]
   }
 }
