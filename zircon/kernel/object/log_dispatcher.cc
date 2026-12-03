@@ -14,7 +14,7 @@ void rust_log_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_log_dispatcher_state_get_lock(const void* state);
 }  // extern "C"
 
-LogDispatcher::LogDispatcher(uint32_t flags) : Dispatcher(ZX_LOG_WRITABLE) {
+LogDispatcher::LogDispatcher(uint32_t flags) : Dispatcher(DispatcherKind::kLog, ZX_LOG_WRITABLE) {
   DISPATCHER_VERIFY_OFFSET(LogDispatcher, kLogDispatcherStateOffset);
   rust_log_dispatcher_state_init(&opaque_storage_, this, flags);
 }

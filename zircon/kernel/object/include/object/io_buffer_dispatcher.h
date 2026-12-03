@@ -43,7 +43,7 @@ class IoBufferDispatcher final : public Dispatcher, public VmObjectChildObserver
   explicit IoBufferDispatcher(void* holder, IobEndpointId endpoint_id, void* shared_state);
   ~IoBufferDispatcher() final;
 
-  DECLARE_PEERED_DISPATCHER_RUST_METHODS(rust_io_buffer_dispatcher, ZX_OBJ_TYPE_IOB, true)
+  DECLARE_PEERED_DISPATCHER_RUST_METHODS(rust_io_buffer_dispatcher, true)
 
   void OnZeroChild() final { rust_io_buffer_dispatcher_on_zero_child(this); }
 

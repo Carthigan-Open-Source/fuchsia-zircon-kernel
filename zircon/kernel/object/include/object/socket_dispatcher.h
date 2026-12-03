@@ -29,7 +29,7 @@ class SocketDispatcher final : public Dispatcher {
   SocketDispatcher(void* holder, uint32_t flags);
   ~SocketDispatcher() final;
 
-  DECLARE_PEERED_DISPATCHER_RUST_METHODS(rust_socket_dispatcher, ZX_OBJ_TYPE_SOCKET, true)
+  DECLARE_PEERED_DISPATCHER_RUST_METHODS(rust_socket_dispatcher, true)
 
  protected:
   Lock<CriticalMutex>* get_lock() const final;

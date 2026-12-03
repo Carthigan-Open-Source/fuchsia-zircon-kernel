@@ -38,7 +38,8 @@ extern "C" FFI_ALWAYS_INLINE VmObjectChildObserver* cpp_vm_object_dispatcher_as_
 VmObjectDispatcher::VmObjectDispatcher(fbl::RefPtr<VmObject> vmo,
                                        fbl::RefPtr<StreamSizeManager> stream_size_manager,
                                        InitialMutability initial_mutability)
-    : Dispatcher(ZX_VMO_ZERO_CHILDREN) {  // NOLINT(bugprone-signed-bitwise)
+    : Dispatcher(DispatcherKind::kVmObject,
+                 ZX_VMO_ZERO_CHILDREN) {  // NOLINT(bugprone-signed-bitwise)
   DISPATCHER_VERIFY_OFFSET(VmObjectDispatcher, kVmObjectDispatcherStateOffset);
   rust_vm_object_dispatcher_state_init(&opaque_storage_, this, fbl::ExportToRawPtr(&vmo),
                                        fbl::ExportToRawPtr(&stream_size_manager),

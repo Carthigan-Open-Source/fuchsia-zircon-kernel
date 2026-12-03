@@ -28,6 +28,26 @@ constexpr size_t kIommuEnumTagSize = 8;
 constexpr size_t kIommuEnumTagSize = 0;
 #endif
 
+// Layout and encoding of the DispatcherKind that every Dispatcher stores.
+//
+// The kind names the concrete class of the Dispatcher. It is the low byte of a 4-byte canary at
+// kDispatcherKindCanaryOffset whose upper three bytes hold kDispatcherKindCanaryMagic, so the
+// canary still catches corrupt or destroyed Dispatchers, and Rust reads the kind from there to
+// dispatch on the concrete class.
+constexpr size_t kDispatcherKindCanaryOffset = 12;
+// fbl::magic("DISP") with its low byte cleared: the canary reads "DIS" followed by the kind.
+constexpr uint32_t kDispatcherKindCanaryMagic = 0x44495300;
+constexpr uint32_t kDispatcherKindCanaryMagicMask = 0xffffff00;
+
+// The low bits of a DispatcherKind are the zx_obj_type_t of its class; every object type is below
+// ZX_OBJ_TYPE_UPPER_BOUND (64). The bits from kDispatcherKindVariantShift up are a variant that
+// tells apart classes with the same object type. It is zero for a class that is the only one with
+// its object type.
+constexpr uint32_t kDispatcherKindVariantShift = 6;
+constexpr uint8_t kDispatcherKindObjTypeMask = (1u << kDispatcherKindVariantShift) - 1;
+// Variant of MemoryStallEventDispatcher, an EventDispatcher (ZX_OBJ_TYPE_EVENT).
+constexpr uint8_t kDispatcherKindVariantMemoryStallEvent = 1;
+
 // Size, alignment, and offset for BusTransactionInitiatorDispatcherState.
 constexpr size_t kBusTransactionInitiatorDispatcherStateSize =
     56 + kIommuEnumTagSize + kLockClassIdSize;

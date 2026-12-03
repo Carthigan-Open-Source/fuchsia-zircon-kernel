@@ -6,7 +6,7 @@
 
 #include "object/suspend_token_dispatcher.h"
 
-SuspendTokenDispatcher::SuspendTokenDispatcher() : Dispatcher(0) {
+SuspendTokenDispatcher::SuspendTokenDispatcher() : Dispatcher(DispatcherKind::kSuspendToken, 0) {
   DISPATCHER_VERIFY_OFFSET(SuspendTokenDispatcher, kSuspendTokenDispatcherStateOffset);
   rust_suspend_token_dispatcher_state_init(&opaque_storage_, this);
 }

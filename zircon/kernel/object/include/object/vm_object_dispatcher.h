@@ -58,7 +58,6 @@ class VmObjectDispatcher final : public Dispatcher, public VmObjectChildObserver
   void OnZeroChild() final { rust_vm_object_dispatcher_on_zero_child(this); }
 
   // Dispatcher implementation.
-  zx_obj_type_t get_type() const final { return ZX_OBJ_TYPE_VMO; }
   zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
   bool is_waitable() const final { return true; }
 

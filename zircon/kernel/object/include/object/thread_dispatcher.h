@@ -79,7 +79,6 @@ class ThreadDispatcher final : public Dispatcher {
   void AssertCanary() const { rust_thread_dispatcher_assert_canary(this); }
 
   // Dispatcher implementation.
-  zx_obj_type_t get_type() const final { return ZX_OBJ_TYPE_THREAD; }
   zx_koid_t get_related_koid() const final {
     AssertCanary();
     return rust_thread_dispatcher_get_related_koid(this);

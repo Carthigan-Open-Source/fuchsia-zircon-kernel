@@ -35,7 +35,6 @@ class PinnedMemoryTokenDispatcher final : public Dispatcher {
  public:
   ~PinnedMemoryTokenDispatcher() final;
 
-  zx_obj_type_t get_type() const final { return ZX_OBJ_TYPE_PMT; }
   zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
   bool is_waitable() const final { return ZX_DEFAULT_PMT_RIGHTS & ZX_RIGHT_WAIT; }
 

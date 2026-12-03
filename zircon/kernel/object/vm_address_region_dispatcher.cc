@@ -31,7 +31,7 @@ extern "C" zx_status_t cpp_vmar_dispatcher_create(
 
 VmAddressRegionDispatcher::VmAddressRegionDispatcher(fbl::RefPtr<VmAddressRegion> vmar,
                                                      arch_mmu_flags_t base_arch_mmu_flags)
-    : Dispatcher(0u) {
+    : Dispatcher(DispatcherKind::kVmAddressRegion, 0u) {
   DISPATCHER_VERIFY_OFFSET(VmAddressRegionDispatcher, kVmAddressRegionDispatcherStateOffset);
   rust_vm_address_region_dispatcher_state_init(&opaque_storage_, this, fbl::ExportToRawPtr(&vmar),
                                                base_arch_mmu_flags);

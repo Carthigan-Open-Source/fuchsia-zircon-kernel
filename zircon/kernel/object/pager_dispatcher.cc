@@ -8,7 +8,7 @@
 
 #include <object/pager_dispatcher.h>
 
-PagerDispatcher::PagerDispatcher() : Dispatcher(0u) {
+PagerDispatcher::PagerDispatcher() : Dispatcher(DispatcherKind::kPager, 0u) {
   DISPATCHER_VERIFY_OFFSET(PagerDispatcher, kPagerDispatcherStateOffset);
   rust_pager_dispatcher_state_init(&opaque_storage_, this);
 }

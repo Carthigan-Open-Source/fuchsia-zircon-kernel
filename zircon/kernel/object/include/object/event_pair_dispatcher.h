@@ -28,7 +28,7 @@ class EventPairDispatcher final : public Dispatcher {
   explicit EventPairDispatcher(void* holder);
   ~EventPairDispatcher() final;
 
-  DECLARE_PEERED_DISPATCHER_RUST_METHODS(rust_event_pair_dispatcher, ZX_OBJ_TYPE_EVENTPAIR, true)
+  DECLARE_PEERED_DISPATCHER_RUST_METHODS(rust_event_pair_dispatcher, true)
 
  protected:
   Lock<CriticalMutex>* get_lock() const final;

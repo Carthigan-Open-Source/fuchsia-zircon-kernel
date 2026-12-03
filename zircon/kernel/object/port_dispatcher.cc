@@ -54,7 +54,7 @@ zx_status_t rust_port_dispatcher_make_observer(const PortDispatcher* disp, uint3
 
 }  // extern "C"
 
-PortDispatcher::PortDispatcher(uint32_t options) : Dispatcher(0u) {
+PortDispatcher::PortDispatcher(uint32_t options) : Dispatcher(DispatcherKind::kPort, 0u) {
   DISPATCHER_VERIFY_OFFSET(PortDispatcher, kPortDispatcherStateOffset);
   rust_port_dispatcher_state_init(&opaque_storage_, this, options);
 }

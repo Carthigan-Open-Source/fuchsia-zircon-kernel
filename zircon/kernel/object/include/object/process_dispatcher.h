@@ -62,7 +62,6 @@ void rust_process_dispatcher_on_process_start_for_job_debugger(
 class ProcessDispatcher final : public Dispatcher {
  public:
   // Dispatcher implementation
-  zx_obj_type_t get_type() const final { return ZX_OBJ_TYPE_PROCESS; }
   void on_zero_handles() final { rust_process_dispatcher_on_zero_handles(this); }
   zx_koid_t get_related_koid() const final {
     return rust_process_dispatcher_get_related_koid(this);

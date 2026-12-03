@@ -14,7 +14,7 @@ Lock<CriticalMutex>* rust_fifo_dispatcher_state_get_lock(const void* state);
 }  // extern "C"
 
 FifoDispatcher::FifoDispatcher(void* holder, uint32_t count, uint32_t elem_size, void* data)
-    : Dispatcher(ZX_FIFO_WRITABLE) {
+    : Dispatcher(DispatcherKind::kFifo, ZX_FIFO_WRITABLE) {
   DISPATCHER_VERIFY_OFFSET(FifoDispatcher, kFifoDispatcherStateOffset);
   rust_fifo_dispatcher_state_init(&opaque_storage_, holder, count, elem_size, data);
 }

@@ -33,7 +33,8 @@ zx_status_t cpp_channel_dispatcher_create(
 }
 }  // extern "C"
 
-ChannelDispatcher::ChannelDispatcher(void* holder) : Dispatcher(ZX_CHANNEL_WRITABLE) {
+ChannelDispatcher::ChannelDispatcher(void* holder)
+    : Dispatcher(DispatcherKind::kChannel, ZX_CHANNEL_WRITABLE) {
   DISPATCHER_VERIFY_OFFSET(ChannelDispatcher, kChannelDispatcherStateOffset);
   rust_channel_dispatcher_state_init(&opaque_storage_, holder);
 }

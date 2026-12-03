@@ -12,7 +12,8 @@
 // ZX_VIRTUAL_INTERRUPT_UNTRIGGERED.
 InterruptDispatcher::InterruptDispatcher(uint32_t flags, uint32_t options)
     // NOLINTNEXTLINE(bugprone-signed-bitwise)
-    : Dispatcher((options & ZX_INTERRUPT_VIRTUAL) ? ZX_VIRTUAL_INTERRUPT_UNTRIGGERED : 0u) {
+    : Dispatcher(DispatcherKind::kInterrupt,
+                 (options & ZX_INTERRUPT_VIRTUAL) ? ZX_VIRTUAL_INTERRUPT_UNTRIGGERED : 0u) {
   DISPATCHER_VERIFY_OFFSET(InterruptDispatcher, kInterruptDispatcherStateOffset);
   rust_interrupt_dispatcher_state_init(&opaque_storage_, this, flags, options);
 }

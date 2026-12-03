@@ -28,7 +28,6 @@ class EventDispatcher : public Dispatcher {
  public:
   ~EventDispatcher() override;
 
-  zx_obj_type_t get_type() const final { return ZX_OBJ_TYPE_EVENT; }
   zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
   bool is_waitable() const final { return ZX_DEFAULT_EVENT_RIGHTS & ZX_RIGHT_WAIT; }
 
@@ -43,6 +42,9 @@ class EventDispatcher : public Dispatcher {
   friend zx_status_t cpp_event_dispatcher_create(
       ffi::Uninitialized<KernelHandle<EventDispatcher>>* handle_out);
   EventDispatcher();
+
+  // For subclasses, which are a different |kind| of dispatcher.
+  explicit EventDispatcher(DispatcherKind kind);
 
  private:
   OpaqueStorage<kEventDispatcherStateSize, kEventDispatcherStateAlign> opaque_storage_;

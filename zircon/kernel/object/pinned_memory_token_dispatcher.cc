@@ -8,7 +8,8 @@
 
 #include <lib/object-constants.h>
 
-PinnedMemoryTokenDispatcher::PinnedMemoryTokenDispatcher(const void* bti) : Dispatcher(0u) {
+PinnedMemoryTokenDispatcher::PinnedMemoryTokenDispatcher(const void* bti)
+    : Dispatcher(DispatcherKind::kPinnedMemoryToken, 0u) {
   DISPATCHER_VERIFY_OFFSET(PinnedMemoryTokenDispatcher, kPinnedMemoryTokenDispatcherStateOffset);
   rust_pinned_memory_token_dispatcher_state_init(&opaque_storage_, this, bti);
 }

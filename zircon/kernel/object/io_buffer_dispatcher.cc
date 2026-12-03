@@ -16,7 +16,7 @@ Lock<CriticalMutex>* rust_io_buffer_dispatcher_state_get_lock(const void* state)
 }  // extern "C"
 
 IoBufferDispatcher::IoBufferDispatcher(void* holder, IobEndpointId endpoint_id, void* shared_state)
-    : Dispatcher(0) {
+    : Dispatcher(DispatcherKind::kIoBuffer, 0) {
   DISPATCHER_VERIFY_OFFSET(IoBufferDispatcher, kIoBufferDispatcherStateOffset);
   rust_io_buffer_dispatcher_state_init(&opaque_storage_, holder, static_cast<size_t>(endpoint_id),
                                        shared_state);

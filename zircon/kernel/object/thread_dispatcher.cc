@@ -32,7 +32,8 @@
 IMPLEMENT_DISPATCHER_RUST_STATE(ThreadDispatcher, rust_thread_dispatcher_state_get_lock,
                                 rust_thread_dispatcher_state_destroy)
 
-ThreadDispatcher::ThreadDispatcher(fbl::RefPtr<ProcessDispatcher> process) : Dispatcher(0u) {
+ThreadDispatcher::ThreadDispatcher(fbl::RefPtr<ProcessDispatcher> process)
+    : Dispatcher(DispatcherKind::kThread, 0u) {
   DISPATCHER_VERIFY_OFFSET(ThreadDispatcher, kThreadDispatcherStateOffset);
   rust_thread_dispatcher_state_init(&opaque_storage_, this, fbl::ExportToRawPtr(&process));
 }

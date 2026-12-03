@@ -34,7 +34,7 @@ ExceptionDispatcher::ExceptionDispatcher(fbl::RefPtr<ThreadDispatcher> thread,
                                          zx_excp_type_t exception_type,
                                          const zx_exception_report_t* report,
                                          const arch_exception_context_t* arch_context)
-    : Dispatcher(0u) {
+    : Dispatcher(DispatcherKind::kException, 0u) {
   DISPATCHER_VERIFY_OFFSET(ExceptionDispatcher, kExceptionDispatcherStateOffset);
   rust_exception_dispatcher_state_init(&opaque_storage_, this, fbl::ExportToRawPtr(&thread),
                                        exception_type, report, arch_context);

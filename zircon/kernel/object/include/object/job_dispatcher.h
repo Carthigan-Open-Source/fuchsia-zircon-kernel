@@ -57,7 +57,6 @@ class JobDispatcher final : public Dispatcher {
   ~JobDispatcher() final;
 
   // Dispatcher implementation.
-  zx_obj_type_t get_type() const final { return ZX_OBJ_TYPE_JOB; }
   zx_koid_t get_related_koid() const final { return rust_job_dispatcher_get_related_koid(this); }
 
   bool is_waitable() const final {

@@ -22,7 +22,7 @@ Lock<CriticalMutex>* rust_io_buffer_shared_region_dispatcher_state_get_lock(cons
 
 IoBufferSharedRegionDispatcher::IoBufferSharedRegionDispatcher(
     const fbl::RefPtr<VmObjectPaged>& vmo, const fbl::RefPtr<VmMapping>& mapping, vaddr_t base)
-    : Dispatcher(0u) {
+    : Dispatcher(DispatcherKind::kIoBufferSharedRegion, 0u) {
   DISPATCHER_VERIFY_OFFSET(IoBufferSharedRegionDispatcher,
                            kIoBufferSharedRegionDispatcherStateOffset);
   rust_io_buffer_shared_region_dispatcher_state_init(&opaque_storage_, this, vmo, mapping, base);

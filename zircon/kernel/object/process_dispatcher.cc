@@ -34,7 +34,7 @@ ProcessDispatcher::~ProcessDispatcher() {
 ProcessDispatcher::ProcessDispatcher(fbl::RefPtr<ShareableProcessState> shareable_state,
                                      fbl::RefPtr<JobDispatcher> job, ktl::string_view name,
                                      uint32_t flags)
-    : Dispatcher(0u) {
+    : Dispatcher(DispatcherKind::kProcess, 0u) {
   DISPATCHER_VERIFY_OFFSET(ProcessDispatcher, kProcessDispatcherStateOffset);
   rust_process_dispatcher_state_init(&opaque_storage_, this, fbl::ExportToRawPtr(&shareable_state),
                                      fbl::ExportToRawPtr(&job), name.data(), name.length(), flags);

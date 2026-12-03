@@ -33,7 +33,7 @@ zx_status_t cpp_profile_dispatcher_create(
 }
 }
 
-ProfileDispatcher::ProfileDispatcher(void* parsed_info) : Dispatcher(0u) {
+ProfileDispatcher::ProfileDispatcher(void* parsed_info) : Dispatcher(DispatcherKind::kProfile, 0u) {
   DISPATCHER_VERIFY_OFFSET(ProfileDispatcher, kProfileDispatcherStateOffset);
   rust_profile_dispatcher_state_init(&opaque_storage_, this, parsed_info);
 }

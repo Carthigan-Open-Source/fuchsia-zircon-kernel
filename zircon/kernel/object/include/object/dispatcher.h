@@ -7,8 +7,10 @@
 #ifndef ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_DISPATCHER_H_
 #define ZIRCON_KERNEL_OBJECT_INCLUDE_OBJECT_DISPATCHER_H_
 
+#include <lib/object-constants.h>
 #include <stdint.h>
 #include <string.h>
+#include <zircon/assert.h>
 #include <zircon/compiler.h>
 #include <zircon/errors.h>
 #include <zircon/rights.h>
@@ -18,6 +20,7 @@
 #include <fbl/canary.h>
 #include <fbl/intrusive_double_list.h>
 #include <fbl/intrusive_single_list.h>
+#include <fbl/macros.h>
 #include <fbl/recycler.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_counted_upgradeable.h>
@@ -38,7 +41,6 @@ extern "C" {
 void cpp_dispatcher_on_zero_handles(Dispatcher* disp);
 void cpp_dispatcher_clear_signals(Dispatcher* disp, zx_signals_t signals);
 void* cpp_dispatcher_get_ref_counted(const Dispatcher* disp);
-zx_obj_type_t cpp_dispatcher_get_type(const Dispatcher* disp);
 zx_koid_t cpp_dispatcher_get_koid(const Dispatcher* disp);
 void cpp_dispatcher_recycle(Dispatcher* disp);
 zx_status_t cpp_dispatcher_add_observer(Dispatcher* dispatcher, SignalObserver* observer,
@@ -64,13 +66,15 @@ struct DispatchTag;
 // making its subclasses a non-standard-layout class. While offsetof on
 // non-standard-layout types is conditionally supported in C++, in our compiler
 // and ABI the layout is deterministic, and we must validate the exact byte
-// offset of opaque_storage_ for direct pointer arithmetic in Rust FFI.
-#define DISPATCHER_VERIFY_OFFSET(Class, offset_const)                         \
-  _Pragma("GCC diagnostic push")                                              \
-      _Pragma("GCC diagnostic ignored \"-Winvalid-offsetof\"") static_assert( \
-          offsetof(Class, opaque_storage_) == offset_const,                   \
-          #Class " opaque_storage_ offset mismatch");                         \
+// offset of |member| (such as opaque_storage_) for direct pointer arithmetic in Rust FFI.
+#define DISPATCHER_VERIFY_MEMBER_OFFSET(Class, member, offset_const)                         \
+  _Pragma("GCC diagnostic push")                                                             \
+      _Pragma("GCC diagnostic ignored \"-Winvalid-offsetof\"") static_assert(                \
+          offsetof(Class, member) == (offset_const), #Class " " #member " offset mismatch"); \
   _Pragma("GCC diagnostic pop")
+
+#define DISPATCHER_VERIFY_OFFSET(Class, offset_const) \
+  DISPATCHER_VERIFY_MEMBER_OFFSET(Class, opaque_storage_, offset_const)
 
 #define IMPLEMENT_DISPATCHER_RUST_STATE(Class, get_lock_fn, destroy_fn) \
   Class::~Class() { destroy_fn(&opaque_storage_); }                     \
@@ -86,8 +90,7 @@ struct DispatchTag;
   void prefix##_on_zero_handles(const Class* disp);                             \
   }
 
-#define DECLARE_PEERED_DISPATCHER_RUST_METHODS(prefix, obj_type, waitable)             \
-  zx_obj_type_t get_type() const final { return obj_type; }                            \
+#define DECLARE_PEERED_DISPATCHER_RUST_METHODS(prefix, waitable)                       \
   zx_koid_t get_related_koid() const final { return prefix##_get_related_koid(this); } \
   bool is_waitable() const final { return waitable; }                                  \
   zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) final {         \
@@ -97,6 +100,101 @@ struct DispatchTag;
     return prefix##_user_signal_peer(this, clear_mask, set_mask);                      \
   }                                                                                    \
   void on_zero_handles() final { prefix##_on_zero_handles(this); }
+
+// Names the concrete class of a Dispatcher.
+//
+// The low bits of a kind are the object type of its class, and the bits from
+// kDispatcherKindVariantShift up tell apart classes that share an object type (see
+// <lib/object-constants.h>). Every Dispatcher stores its kind in its DispatcherKindCanary, where
+// Rust reads it to dispatch on the concrete class, so the Rust DispatcherKind in dispatcher.rs
+// lists the same kinds.
+// LINT.IfChange(DispatcherKind)
+enum class DispatcherKind : uint8_t {
+  kProcess = ZX_OBJ_TYPE_PROCESS,
+  kThread = ZX_OBJ_TYPE_THREAD,
+  kVmObject = ZX_OBJ_TYPE_VMO,
+  kChannel = ZX_OBJ_TYPE_CHANNEL,
+  kEvent = ZX_OBJ_TYPE_EVENT,
+  kPort = ZX_OBJ_TYPE_PORT,
+  kInterrupt = ZX_OBJ_TYPE_INTERRUPT,
+  kLog = ZX_OBJ_TYPE_LOG,
+  kSocket = ZX_OBJ_TYPE_SOCKET,
+  kResource = ZX_OBJ_TYPE_RESOURCE,
+  kEventPair = ZX_OBJ_TYPE_EVENTPAIR,
+  kJob = ZX_OBJ_TYPE_JOB,
+  kVmAddressRegion = ZX_OBJ_TYPE_VMAR,
+  kFifo = ZX_OBJ_TYPE_FIFO,
+  kGuest = ZX_OBJ_TYPE_GUEST,
+  kVcpu = ZX_OBJ_TYPE_VCPU,
+  kTimer = ZX_OBJ_TYPE_TIMER,
+  kIommu = ZX_OBJ_TYPE_IOMMU,
+  kBusTransactionInitiator = ZX_OBJ_TYPE_BTI,
+  kProfile = ZX_OBJ_TYPE_PROFILE,
+  kPinnedMemoryToken = ZX_OBJ_TYPE_PMT,
+  kSuspendToken = ZX_OBJ_TYPE_SUSPEND_TOKEN,
+  kPager = ZX_OBJ_TYPE_PAGER,
+  kException = ZX_OBJ_TYPE_EXCEPTION,
+  kClock = ZX_OBJ_TYPE_CLOCK,
+  kStream = ZX_OBJ_TYPE_STREAM,
+  kMsi = ZX_OBJ_TYPE_MSI,
+  kIoBuffer = ZX_OBJ_TYPE_IOB,
+  kCounter = ZX_OBJ_TYPE_COUNTER,
+  kIoBufferSharedRegion = ZX_OBJ_TYPE_IOB_SHARED_REGION,
+  kSampler = ZX_OBJ_TYPE_SAMPLER,
+  // A MemoryStallEventDispatcher is an EventDispatcher.
+  kMemoryStallEvent = ZX_OBJ_TYPE_EVENT | (uint32_t{kDispatcherKindVariantMemoryStallEvent}
+                                           << kDispatcherKindVariantShift),
+};
+// LINT.ThenChange(//zircon/kernel/object/dispatcher.rs:DispatcherKind)
+
+// Returns the object type of Dispatchers of kind |kind|.
+constexpr zx_obj_type_t DispatcherKindObjType(DispatcherKind kind) {
+  return static_cast<uint8_t>(kind) & kDispatcherKindObjTypeMask;
+}
+
+static_assert(kDispatcherKindVariantShift < 8);
+static_assert(ZX_OBJ_TYPE_UPPER_BOUND <= (1u << kDispatcherKindVariantShift));
+static_assert(kDispatcherKindVariantMemoryStallEvent <= (UINT8_MAX >> kDispatcherKindVariantShift),
+              "variant tag exceeds bit width");
+static_assert(kDispatcherKindCanaryMagic == (fbl::magic("DISP") & kDispatcherKindCanaryMagicMask));
+static_assert(~kDispatcherKindCanaryMagicMask == UINT8_MAX);
+
+// An fbl::Canary that also holds the DispatcherKind of a Dispatcher: the upper three bytes of its
+// value are kDispatcherKindCanaryMagic and the low byte is the kind. Like fbl::Canary, it is
+// checked by Assert() and on destruction, and zeroed once destroyed.
+class DispatcherKindCanary {
+ public:
+  explicit constexpr DispatcherKindCanary(DispatcherKind kind)
+      : value_(kDispatcherKindCanaryMagic | static_cast<uint8_t>(kind)) {}
+
+  ~DispatcherKindCanary() {
+    Assert();
+    *static_cast<volatile uint32_t*>(&value_) = 0;
+  }
+
+  DISALLOW_COPY_ASSIGN_AND_MOVE(DispatcherKindCanary);
+
+  // ZX_ASSERT that the magic part of |value_| is as expected.
+  void Assert() const { AssertMagic(*static_cast<const volatile uint32_t*>(&value_)); }
+
+  // Returns the kind held in |value_|, after asserting that the magic part is as expected.
+  DispatcherKind kind() const {
+    const uint32_t value = value_;
+    AssertMagic(value);
+    return static_cast<DispatcherKind>(value & ~kDispatcherKindCanaryMagicMask);
+  }
+
+ private:
+  static void AssertMagic(uint32_t value) {
+    ZX_ASSERT_MSG((value & kDispatcherKindCanaryMagicMask) == kDispatcherKindCanaryMagic,
+                  "Invalid canary (expt: %06xxx, got: %08x)\n", kDispatcherKindCanaryMagic >> 8u,
+                  value);
+  }
+
+  uint32_t value_;
+};
+
+static_assert(sizeof(DispatcherKindCanary) == sizeof(uint32_t));
 
 #define DECLARE_DISPTAG(T, E)              \
   class T;                                 \
@@ -154,6 +252,12 @@ class Dispatcher : private fbl::RefCountedUpgradeable<Dispatcher>,
   virtual ~Dispatcher();
 
   zx_koid_t get_koid() const { return koid_; }
+
+  // Returns the kind of this dispatcher, which names its concrete class.
+  DispatcherKind kind() const { return kind_canary_.kind(); }
+
+  // Returns the object type of this dispatcher, which is the object type of its kind.
+  zx_obj_type_t get_type() const { return DispatcherKindObjType(kind()); }
 
   void increment_handle_count() {
     // As this function does not return anything actionable, not even something implicit like "you
@@ -246,8 +350,6 @@ class Dispatcher : private fbl::RefCountedUpgradeable<Dispatcher>,
 
   // Interface for derived classes.
 
-  virtual zx_obj_type_t get_type() const = 0;
-
   virtual zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) = 0;
   virtual zx_status_t user_signal_peer(uint32_t clear_mask, uint32_t set_mask) = 0;
 
@@ -283,8 +385,9 @@ class Dispatcher : private fbl::RefCountedUpgradeable<Dispatcher>,
   zx_signals_t PollSignals() const TA_EXCL(get_lock());
 
  protected:
-  // At construction, the object is asserting |signals|.
-  explicit Dispatcher(zx_signals_t signals);
+  // At construction, the object is asserting |signals|. |kind| names the concrete class of the
+  // object.
+  Dispatcher(DispatcherKind kind, zx_signals_t signals);
 
   // Update this object's signal state and notify matching observers.
   //
@@ -347,7 +450,8 @@ class Dispatcher : private fbl::RefCountedUpgradeable<Dispatcher>,
   friend zx_signals_t cpp_dispatcher_signals_state_locked(const Dispatcher* disp);
   void fbl_recycle();
 
-  fbl::Canary<fbl::magic("DISP")> canary_;
+  // Holds the kind of this dispatcher, and guards against using a corrupt or destroyed one.
+  DispatcherKindCanary kind_canary_;
 
   const zx_koid_t koid_;
   ktl::atomic<uint32_t> handle_count_;

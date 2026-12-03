@@ -71,7 +71,7 @@ struct ClockTransformationLayoutCheck {
 
 ClockDispatcher::ClockDispatcher(uint64_t options, zx_time_t backstop_time,
                                  fbl::RefPtr<VmObjectPaged> vmo)
-    : Dispatcher(0) {
+    : Dispatcher(DispatcherKind::kClock, 0) {
   DISPATCHER_VERIFY_OFFSET(ClockDispatcher, kClockDispatcherStateOffset);
   rust_clock_dispatcher_state_init(&opaque_storage_, *this, options, backstop_time,
                                    fbl::ExportToRawPtr(&vmo));

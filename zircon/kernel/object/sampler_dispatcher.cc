@@ -13,7 +13,7 @@ Lock<CriticalMutex>* rust_sampler_dispatcher_state_get_lock(const void* state);
 void rust_sampler_dispatcher_on_zero_handles(const SamplerDispatcher* disp);
 }  // extern "C"
 
-SamplerDispatcher::SamplerDispatcher() : Dispatcher(0) {
+SamplerDispatcher::SamplerDispatcher() : Dispatcher(DispatcherKind::kSampler, 0) {
   DISPATCHER_VERIFY_OFFSET(SamplerDispatcher, kSamplerDispatcherStateOffset);
   rust_sampler_dispatcher_state_init(&opaque_storage_, this);
 }

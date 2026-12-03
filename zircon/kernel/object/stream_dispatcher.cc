@@ -33,7 +33,7 @@ extern "C" zx_status_t cpp_stream_dispatcher_create(
 StreamDispatcher::StreamDispatcher(uint32_t options, fbl::RefPtr<VmObjectPaged> vmo,
                                    fbl::RefPtr<StreamSizeManager> stream_size_manager,
                                    zx_off_t seek)
-    : Dispatcher(options) {
+    : Dispatcher(DispatcherKind::kStream, options) {
   DISPATCHER_VERIFY_OFFSET(StreamDispatcher, kStreamDispatcherStateOffset);
   rust_stream_dispatcher_state_init(&opaque_storage_, options, seek, fbl::ExportToRawPtr(&vmo),
                                     fbl::ExportToRawPtr(&stream_size_manager));

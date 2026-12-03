@@ -13,7 +13,7 @@
 #include <object/handle.h>
 #include <object/msi_dispatcher.h>
 
-MsiDispatcher::MsiDispatcher(MsiAllocation* msi_alloc) : Dispatcher(0u) {
+MsiDispatcher::MsiDispatcher(MsiAllocation* msi_alloc) : Dispatcher(DispatcherKind::kMsi, 0u) {
   DISPATCHER_VERIFY_OFFSET(MsiDispatcher, kMsiDispatcherStateOffset);
   rust_msi_dispatcher_state_init(&opaque_storage_, this, msi_alloc);
 }

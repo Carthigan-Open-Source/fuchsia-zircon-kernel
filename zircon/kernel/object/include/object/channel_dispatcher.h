@@ -27,7 +27,7 @@ class ChannelDispatcher final : public Dispatcher {
  public:
   ~ChannelDispatcher() final;
 
-  DECLARE_PEERED_DISPATCHER_RUST_METHODS(rust_channel_dispatcher, ZX_OBJ_TYPE_CHANNEL, true)
+  DECLARE_PEERED_DISPATCHER_RUST_METHODS(rust_channel_dispatcher, true)
 
  protected:
   Lock<CriticalMutex>* get_lock() const final;

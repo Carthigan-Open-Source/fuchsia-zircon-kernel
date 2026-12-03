@@ -75,7 +75,6 @@ zx_status_t cpp_port_dispatcher_create(
 class PortDispatcher final : public Dispatcher {
  public:
   ~PortDispatcher() final;
-  zx_obj_type_t get_type() const final { return ZX_OBJ_TYPE_PORT; }
 
   void on_zero_handles() final { rust_port_dispatcher_on_zero_handles(this); }
 

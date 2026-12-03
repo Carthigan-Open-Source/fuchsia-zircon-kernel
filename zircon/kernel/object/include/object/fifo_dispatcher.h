@@ -30,7 +30,7 @@ class FifoDispatcher final : public Dispatcher {
   FifoDispatcher(void* holder, uint32_t count, uint32_t elem_size, void* data);
   ~FifoDispatcher() final;
 
-  DECLARE_PEERED_DISPATCHER_RUST_METHODS(rust_fifo_dispatcher, ZX_OBJ_TYPE_FIFO, true)
+  DECLARE_PEERED_DISPATCHER_RUST_METHODS(rust_fifo_dispatcher, true)
 
  protected:
   Lock<CriticalMutex>* get_lock() const final;

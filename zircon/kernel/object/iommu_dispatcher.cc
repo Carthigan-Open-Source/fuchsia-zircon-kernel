@@ -8,7 +8,7 @@
 
 #include <lib/object-constants.h>
 
-IommuDispatcher::IommuDispatcher(const void* iommu) : Dispatcher(0u) {
+IommuDispatcher::IommuDispatcher(const void* iommu) : Dispatcher(DispatcherKind::kIommu, 0u) {
   DISPATCHER_VERIFY_OFFSET(IommuDispatcher, kIommuDispatcherStateOffset);
   rust_iommu_dispatcher_state_init(&opaque_storage_, this, iommu);
 }

@@ -9,7 +9,7 @@
 #include <lib/object-constants.h>
 
 BusTransactionInitiatorDispatcher::BusTransactionInitiatorDispatcher(const void* bti)
-    : Dispatcher(0u) {
+    : Dispatcher(DispatcherKind::kBusTransactionInitiator, 0u) {
   DISPATCHER_VERIFY_OFFSET(BusTransactionInitiatorDispatcher,
                            kBusTransactionInitiatorDispatcherStateOffset);
   rust_bus_transaction_initiator_dispatcher_state_init(&opaque_storage_, this, bti);

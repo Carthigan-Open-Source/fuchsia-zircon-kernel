@@ -55,11 +55,6 @@ FFI_ALWAYS_INLINE void* cpp_dispatcher_get_ref_counted(const Dispatcher* disp) {
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE zx_obj_type_t cpp_dispatcher_get_type(const Dispatcher* disp) {
-  return disp->get_type();
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE zx_koid_t cpp_dispatcher_get_koid(const Dispatcher* disp) {
   return disp->get_koid();
 }

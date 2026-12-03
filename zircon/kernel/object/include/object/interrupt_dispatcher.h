@@ -34,7 +34,6 @@ class InterruptDispatcher final : public Dispatcher {
   ~InterruptDispatcher() final;
   InterruptDispatcher& operator=(const InterruptDispatcher&) = delete;
 
-  zx_obj_type_t get_type() const final { return ZX_OBJ_TYPE_INTERRUPT; }
   zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
   bool is_waitable() const final { return true; }
 

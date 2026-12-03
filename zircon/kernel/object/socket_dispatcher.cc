@@ -12,7 +12,8 @@ void rust_socket_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_socket_dispatcher_state_get_lock(const void* state);
 }  // extern "C"
 
-SocketDispatcher::SocketDispatcher(void* holder, uint32_t flags) : Dispatcher(ZX_SOCKET_WRITABLE) {
+SocketDispatcher::SocketDispatcher(void* holder, uint32_t flags)
+    : Dispatcher(DispatcherKind::kSocket, ZX_SOCKET_WRITABLE) {
   DISPATCHER_VERIFY_OFFSET(SocketDispatcher, kSocketDispatcherStateOffset);
   rust_socket_dispatcher_state_init(&opaque_storage_, holder, flags);
 }

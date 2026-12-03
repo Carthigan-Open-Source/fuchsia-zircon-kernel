@@ -54,6 +54,16 @@ fn map_value_to_handle(value: zx_handle_t, mixer: u32) -> Option<NonNull<Handle>
     Handle::from_u32(handle_id)
 }
 
+/// Drops a [`RefPtr<Dispatcher>`] out-of-line on cold handle-lookup error paths.
+///
+/// Passing `disp` by value keeps it in a register instead of forcing a stack slot on the hot
+/// lookup path.
+#[cold]
+#[inline(never)]
+fn drop_dispatcher(disp: RefPtr<Dispatcher>) {
+    drop(disp);
+}
+
 /// `HandleCursor` is used to reduce lock duration while iterating over a handle table.
 ///
 /// It allows iteration over the handle table to be broken up into multiple critical sections while
@@ -640,15 +650,20 @@ impl HandleTable {
         };
 
         // Wrong type takes precedence over access denied.
-        if T::TYPE != zx_types::ZX_OBJ_TYPE_NONE && generic_disp.get_type() != T::TYPE {
+        if !generic_disp.is::<T>() {
+            drop_dispatcher(generic_disp);
             return Err(Status::WRONG_TYPE);
         }
 
         if !has_desired_rights {
+            drop_dispatcher(generic_disp);
             return Err(Status::ACCESS_DENIED);
         }
 
-        // SAFETY: We verified that generic_disp matches T::TYPE.
+        // SAFETY: By `DispatcherOps`'s safety contract and `generic_disp.is::<T>()`, `T` is a
+        // zero-sized `#[repr(C)]` facade layout-compatible with `Dispatcher` that describes this
+        // dispatcher (`Dispatcher` itself when `T::TYPE` is `None`, or a facade matching its object
+        // type).
         let typed_disp = unsafe { generic_disp.cast::<T>() };
         Ok((typed_disp, rights))
     }

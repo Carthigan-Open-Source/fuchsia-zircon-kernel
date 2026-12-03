@@ -8,17 +8,25 @@ use super::dispatcher_ffi::{
     cpp_dispatcher_add_observer, cpp_dispatcher_cancel, cpp_dispatcher_cancel_by_key,
     cpp_dispatcher_clear_signals, cpp_dispatcher_current_handle_count,
     cpp_dispatcher_decrement_handle_count, cpp_dispatcher_get_name, cpp_dispatcher_get_ref_counted,
-    cpp_dispatcher_get_related_koid, cpp_dispatcher_get_type,
-    cpp_dispatcher_increment_handle_count, cpp_dispatcher_is_waitable,
-    cpp_dispatcher_make_port_observer, cpp_dispatcher_notify_observers_locked,
-    cpp_dispatcher_on_zero_handles, cpp_dispatcher_poll_signals,
-    cpp_dispatcher_raise_signals_locked, cpp_dispatcher_recycle, cpp_dispatcher_remove_observer,
-    cpp_dispatcher_set_name, cpp_dispatcher_signals_state_locked, cpp_dispatcher_update_state,
-    cpp_dispatcher_update_state_locked, cpp_dispatcher_user_signal_peer,
-    cpp_dispatcher_user_signal_self,
+    cpp_dispatcher_get_related_koid, cpp_dispatcher_increment_handle_count,
+    cpp_dispatcher_is_waitable, cpp_dispatcher_make_port_observer,
+    cpp_dispatcher_notify_observers_locked, cpp_dispatcher_on_zero_handles,
+    cpp_dispatcher_poll_signals, cpp_dispatcher_raise_signals_locked, cpp_dispatcher_recycle,
+    cpp_dispatcher_remove_observer, cpp_dispatcher_set_name, cpp_dispatcher_signals_state_locked,
+    cpp_dispatcher_update_state, cpp_dispatcher_update_state_locked,
+    cpp_dispatcher_user_signal_peer, cpp_dispatcher_user_signal_self,
 };
 use super::handle::HandleRef;
 use super::signal_observer::SignalObserver;
+use super::{
+    BusTransactionInitiatorDispatcher, ChannelDispatcher, ClockDispatcher, CounterDispatcher,
+    EventDispatcher, EventPairDispatcher, ExceptionDispatcher, FifoDispatcher, GuestDispatcher,
+    InterruptDispatcher, IoBufferDispatcher, IoBufferSharedRegionDispatcher, IommuDispatcher,
+    JobDispatcher, LogDispatcher, MsiDispatcher, PagerDispatcher, PinnedMemoryTokenDispatcher,
+    PortDispatcher, ProcessDispatcher, ProfileDispatcher, ResourceDispatcher, SamplerDispatcher,
+    SocketDispatcher, StreamDispatcher, SuspendTokenDispatcher, ThreadDispatcher, TimerDispatcher,
+    VcpuDispatcher, VmAddressRegionDispatcher, VmObjectDispatcher,
+};
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use core::convert::Infallible;
@@ -26,14 +34,62 @@ use core::marker::PhantomData;
 use fbl::{Recyclable, RefPtr, pin_make_ref_counted, ref_counted};
 use kalloc::AllocError;
 use ksync::{KMutex, LockToken, guarded};
+use object_constants_rs::{
+    kDispatcherKindCanaryMagic, kDispatcherKindCanaryMagicMask, kDispatcherKindCanaryOffset,
+    kDispatcherKindObjTypeMask, kDispatcherKindVariantMemoryStallEvent,
+    kDispatcherKindVariantShift,
+};
 use relaxed_atomic::RelaxedAtomicU64;
 use zx_status::Status;
-use zx_types::zx_rights_t;
+use zx_types::{
+    ZX_OBJ_TYPE_BTI, ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_CLOCK, ZX_OBJ_TYPE_COUNTER,
+    ZX_OBJ_TYPE_DEBUGLOG, ZX_OBJ_TYPE_EVENT, ZX_OBJ_TYPE_EVENTPAIR, ZX_OBJ_TYPE_EXCEPTION,
+    ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_GUEST, ZX_OBJ_TYPE_INTERRUPT, ZX_OBJ_TYPE_IOB,
+    ZX_OBJ_TYPE_IOB_SHARED_REGION, ZX_OBJ_TYPE_IOMMU, ZX_OBJ_TYPE_JOB, ZX_OBJ_TYPE_MSI,
+    ZX_OBJ_TYPE_PAGER, ZX_OBJ_TYPE_PMT, ZX_OBJ_TYPE_PORT, ZX_OBJ_TYPE_PROCESS, ZX_OBJ_TYPE_PROFILE,
+    ZX_OBJ_TYPE_RESOURCE, ZX_OBJ_TYPE_SAMPLER, ZX_OBJ_TYPE_SOCKET, ZX_OBJ_TYPE_STREAM,
+    ZX_OBJ_TYPE_SUSPEND_TOKEN, ZX_OBJ_TYPE_THREAD, ZX_OBJ_TYPE_TIMER, ZX_OBJ_TYPE_UPPER_BOUND,
+    ZX_OBJ_TYPE_VCPU, ZX_OBJ_TYPE_VMAR, ZX_OBJ_TYPE_VMO, zx_obj_type_t, zx_rights_t,
+};
 
-/// Common trait defining ops for kernel Dispatcher facades.
-pub trait DispatcherOps {
+/// Seals [`DispatcherOps`] to `crate::object`: only [`Dispatcher`] and the facade macros of this
+/// module implement it.
+pub(in crate::object) mod sealed {
+    pub trait Sealed {}
+}
+
+/// Common trait defining ops for kernel [`Dispatcher`] facades.
+///
+/// Safe casts between [`Dispatcher`] and a facade `T` (in [`Dispatcher::downcast`],
+/// [`HandleTable`](super::HandleTable) lookups, and [`KernelHandle`](super::KernelHandle)) and the
+/// default FFI methods below rely on this trait's layout, type-tag, and lock invariants. It is
+/// both `unsafe` to implement and sealed to `crate::object`: only [`Dispatcher`] and the facade
+/// macros of this module implement it.
+///
+/// # Safety
+///
+/// Implementors must uphold all of the following invariants:
+///
+/// - `Self` must be a zero-sized `#[repr(C)]` facade struct (wrapping
+///   [`fbl::OpaqueRefCountedFacade`]) for a C++ `Dispatcher` class whose `Dispatcher` base
+///   subobject is at offset 0, with alignment at most `align_of::<Dispatcher>()`, so pointer and
+///   [`RefPtr`] casts between `Self` and [`Dispatcher`] are layout-compatible.
+/// - `Self::TYPE` may be `None` only when `Self` is [`Dispatcher`].
+/// - When `Self::TYPE` is `Some(obj_type)`, `obj_type` must equal the `zx_obj_type_t` reported by
+///   [`Dispatcher::get_type`] for the C++ `Dispatcher` class(es) fronted by `Self`, and every
+///   live `Dispatcher` with that object type must be a valid instance of the C++ class fronted by
+///   `Self`.
+/// - `Self::LockClass` must be the `ksync` lock class of the mutex returned by C++
+///   `Dispatcher::get_lock()` on `Self` (or `()` when `Self` exposes no lock of that class in
+///   Rust).
+/// - `self.dispatcher()` must return a valid, non-null `*const Dispatcher` pointing to `self`'s
+///   initialized `Dispatcher` base subobject at the same address (`from_ref(self).cast()`), and
+///   default trait methods must not be overridden in ways that violate their contracts.
+pub unsafe trait DispatcherOps: sealed::Sealed {
     type LockClass;
-    const TYPE: zx_types::zx_obj_type_t;
+    /// The object type of the dispatchers this facade describes, or `None` for the base
+    /// `Dispatcher` facade (which matches every dispatcher).
+    const TYPE: Option<zx_types::zx_obj_type_t>;
 
     fn dispatcher(&self) -> *const Dispatcher;
 
@@ -139,18 +195,39 @@ pub trait DispatcherOps {
     }
 }
 
-/// Helper macro to declare facade structs and implement common facade traits for Dispatcher
+/// Helper macro to declare facade structs and implement common facade traits for [`Dispatcher`]
 /// subtypes.
+///
+/// `DispatcherSubtype::KIND` is derived from `$obj_type` via [`DispatcherKind::from_obj_type`]
+/// (variant 0). Because [`Dispatcher::is`] matches facades by `zx_obj_type_t`, this macro must
+/// only be used for the base facade of a given `$obj_type`, not for a narrower subclass that
+/// shares an object type with a distinct sibling or base class.
+///
+/// # Safety
+///
+/// This macro emits `unsafe impl fbl::IsOpaqueRefCounted` and `unsafe impl DispatcherOps` for
+/// `$type`. Callers must ensure:
+///
+/// - `$type` fronts a C++ `Dispatcher` class whose `Dispatcher` base subobject is at offset 0.
+/// - Every live `Dispatcher` whose [`Dispatcher::get_type`] equals `$obj_type` is a valid
+///   instance of the C++ class fronted by `$type`.
+/// - `$lock_class` is the `ksync` lock class of the mutex returned by C++ `Dispatcher::get_lock()`
+///   on `$type` (or `()` when `$type` exposes no lock of that class in Rust).
+/// - Any forwarded attributes (`$(#[$meta:meta])*`) do not alter the zero-sized `#[repr(C)]`
+///   layout or increase alignment above `align_of::<Dispatcher>()` (checked by static assertion).
 macro_rules! impl_dispatcher_facade {
-    ($(#[$meta:meta])* $vis:vis struct $type:ident, $obj_type:expr) => {
-        $crate::object::dispatcher::impl_dispatcher_facade!($(#[$meta])* $vis struct $type, $obj_type, ());
-    };
     ($(#[$meta:meta])* $vis:vis struct $type:ident, $obj_type:expr, $lock_class:ty) => {
         $(#[$meta])*
         #[repr(C, align(8))]
         $vis struct $type {
             _facade: fbl::OpaqueRefCountedFacade<$crate::object::Dispatcher>,
         }
+
+        zr::static_assert!(
+            core::mem::size_of::<$type>() == 0
+                && core::mem::align_of::<$type>()
+                    <= core::mem::align_of::<$crate::object::Dispatcher>()
+        );
 
         impl core::ops::Deref for $type {
             type Target = $crate::object::Dispatcher;
@@ -162,14 +239,24 @@ macro_rules! impl_dispatcher_facade {
             }
         }
 
-        // SAFETY: `$type` is a `#[repr(C)]` facade struct that starts with `Dispatcher`
-        // at offset 0 and is layout-compatible with `Dispatcher`.
+        // SAFETY: `$type` is a zero-sized `#[repr(C, align(8))]` facade struct whose C++ class
+        // starts with `Dispatcher` at offset 0 (per caller safety contract) and has alignment at
+        // most `align_of::<Dispatcher>()` (statically asserted above).
         unsafe impl fbl::IsOpaqueRefCounted for $type {
             type TargetBase = $crate::object::Dispatcher;
         }
 
-        impl $crate::object::DispatcherOps for $type {
-            const TYPE: zx_types::zx_obj_type_t = $obj_type;
+        impl $crate::object::dispatcher::sealed::Sealed for $type {}
+
+        // SAFETY: `$type` is a zero-sized `#[repr(C, align(8))]` facade wrapping
+        // `OpaqueRefCountedFacade<Dispatcher>` with alignment at most `align_of::<Dispatcher>()`
+        // (statically asserted above). By this macro's caller safety contract, the fronted C++
+        // class places its `Dispatcher` base at offset 0, every live `Dispatcher` with object type
+        // `$obj_type` is a valid instance of that C++ class, and `$lock_class` matches its
+        // `get_lock()` lock class (or `()`). `TYPE` is `Some($obj_type)`, and `dispatcher(&self)`
+        // returns `self` cast to `*const Dispatcher`.
+        unsafe impl $crate::object::DispatcherOps for $type {
+            const TYPE: Option<zx_types::zx_obj_type_t> = Some($obj_type);
             type LockClass = $lock_class;
 
             #[inline]
@@ -177,6 +264,16 @@ macro_rules! impl_dispatcher_facade {
                 self as *const Self as *const $crate::object::Dispatcher
             }
         }
+
+        impl $crate::object::DispatcherSubtype for $type {
+            const KIND: $crate::object::DispatcherKind =
+                $crate::object::DispatcherKind::from_obj_type($obj_type);
+        }
+    };
+    ($(#[$meta:meta])* $vis:vis struct $type:ident, $obj_type:expr) => {
+        $crate::object::dispatcher::impl_dispatcher_facade!(
+            $(#[$meta])* $vis struct $type, $obj_type, ()
+        );
     };
 }
 pub(crate) use impl_dispatcher_facade;
@@ -448,12 +545,303 @@ fbl::impl_opaque_ref_counted_facade!(
     cpp_dispatcher_get_ref_counted,
 );
 
+/// A facade for a concrete dispatcher class, which unlike the `Dispatcher` facade has a kind of
+/// its own. Implemented by the facade macros.
+pub trait DispatcherSubtype: DispatcherOps {
+    /// The kind of the concrete class this facade describes.
+    const KIND: DispatcherKind;
+}
+
+/// Returns the value of the `DispatcherKind` with object type `obj_type` and variant `variant`.
+const fn kind_value(obj_type: zx_obj_type_t, variant: u8) -> u8 {
+    assert!(obj_type & !(kDispatcherKindObjTypeMask as zx_obj_type_t) == 0);
+    assert!(variant <= u8::MAX >> kDispatcherKindVariantShift);
+    (obj_type as u8) | (variant << kDispatcherKindVariantShift)
+}
+
+/// Expands to the variant of a `define_dispatcher_kinds!` entry, which defaults to 0.
+macro_rules! kind_variant {
+    () => {
+        0
+    };
+    ($variant:expr) => {
+        $variant
+    };
+}
+
+/// Defines `DispatcherKind`, and everything else that depends on the set of kinds, from one list.
+///
+/// Each entry names a concrete C++ dispatcher class without its `Dispatcher` suffix, its object
+/// type, its variant if another class has the same object type, and the facade that implements
+/// its behavior in Rust.
+macro_rules! define_dispatcher_kinds {
+    ($($kind:ident($obj_type:expr $(, $variant:expr)?) => $facade:ident,)+) => {
+        /// Names the concrete class of a [`Dispatcher`], like the C++ `DispatcherKind`.
+        ///
+        /// The low bits of a kind are the object type of its class, and the bits from
+        /// `kDispatcherKindVariantShift` up tell apart classes that share an object type. Every
+        /// `Dispatcher` stores its kind in a canary, where [`Dispatcher::kind`] reads it.
+        #[repr(u8)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum DispatcherKind {
+            $(
+                #[doc = concat!("A C++ `", stringify!($kind), "Dispatcher`.")]
+                $kind = kind_value($obj_type, kind_variant!($($variant)?)),
+            )+
+        }
+
+        impl DispatcherKind {
+            /// Lookup table mapping each raw byte to its [`DispatcherKind`], if any, so
+            /// [`Self::from_raw`] compiles to a single indexed byte load that inlines cleanly.
+            const FROM_RAW: [Option<Self>; u8::MAX as usize + 1] = {
+                let mut table = [None; u8::MAX as usize + 1];
+                $(
+                    table[Self::$kind as usize] = Some(Self::$kind);
+                )+
+                table
+            };
+
+            /// Returns the kind whose value is `raw`, or `None` if there is none.
+            #[inline]
+            pub const fn from_raw(raw: u8) -> Option<Self> {
+                Self::FROM_RAW[raw as usize]
+            }
+        }
+
+        /// A reference to a dispatcher as the facade of its concrete class, for code that
+        /// handles each kind. Returned by [`Dispatcher::classify`].
+        // Giving each variant its `DispatcherKind` discriminant lets `Dispatcher::classify` return
+        // `(kind, self)` directly without a tag-remapping branch tree.
+        #[repr(u8)]
+        #[derive(Clone, Copy)]
+        pub enum DispatcherRef<'a> {
+            $(
+                #[doc = concat!("A C++ `", stringify!($kind), "Dispatcher`.")]
+                $kind(&'a $facade) = DispatcherKind::$kind as u8,
+            )+
+        }
+
+        impl Dispatcher {
+            /// Returns this dispatcher as the facade of its concrete class.
+            #[inline]
+            pub fn classify(&self) -> DispatcherRef<'_> {
+                match self.kind() {
+                    $(
+                        DispatcherKind::$kind => {
+                            // SAFETY: `$facade` is the facade of objects of this kind.
+                            DispatcherRef::$kind(unsafe { self.as_facade_unchecked() })
+                        }
+                    )+
+                }
+            }
+        }
+
+        // The facade of each kind describes objects of the kind's object type, and is the facade
+        // of a kind with that object type.
+        $(
+            zr::static_assert!(matches!(
+                <$facade as DispatcherOps>::TYPE,
+                Some(obj_type) if obj_type == DispatcherKind::$kind.obj_type()
+            ));
+            zr::static_assert!(matches!(
+                <$facade as DispatcherOps>::TYPE,
+                Some(obj_type) if obj_type == <$facade as DispatcherSubtype>::KIND.obj_type()
+            ));
+        )+
+    };
+}
+
+// LINT.IfChange(DispatcherKind)
+define_dispatcher_kinds! {
+    Process(ZX_OBJ_TYPE_PROCESS) => ProcessDispatcher,
+    Thread(ZX_OBJ_TYPE_THREAD) => ThreadDispatcher,
+    VmObject(ZX_OBJ_TYPE_VMO) => VmObjectDispatcher,
+    Channel(ZX_OBJ_TYPE_CHANNEL) => ChannelDispatcher,
+    Event(ZX_OBJ_TYPE_EVENT) => EventDispatcher,
+    Port(ZX_OBJ_TYPE_PORT) => PortDispatcher,
+    Interrupt(ZX_OBJ_TYPE_INTERRUPT) => InterruptDispatcher,
+    Log(ZX_OBJ_TYPE_DEBUGLOG) => LogDispatcher,
+    Socket(ZX_OBJ_TYPE_SOCKET) => SocketDispatcher,
+    Resource(ZX_OBJ_TYPE_RESOURCE) => ResourceDispatcher,
+    EventPair(ZX_OBJ_TYPE_EVENTPAIR) => EventPairDispatcher,
+    Job(ZX_OBJ_TYPE_JOB) => JobDispatcher,
+    VmAddressRegion(ZX_OBJ_TYPE_VMAR) => VmAddressRegionDispatcher,
+    Fifo(ZX_OBJ_TYPE_FIFO) => FifoDispatcher,
+    Guest(ZX_OBJ_TYPE_GUEST) => GuestDispatcher,
+    Vcpu(ZX_OBJ_TYPE_VCPU) => VcpuDispatcher,
+    Timer(ZX_OBJ_TYPE_TIMER) => TimerDispatcher,
+    Iommu(ZX_OBJ_TYPE_IOMMU) => IommuDispatcher,
+    BusTransactionInitiator(ZX_OBJ_TYPE_BTI) => BusTransactionInitiatorDispatcher,
+    Profile(ZX_OBJ_TYPE_PROFILE) => ProfileDispatcher,
+    PinnedMemoryToken(ZX_OBJ_TYPE_PMT) => PinnedMemoryTokenDispatcher,
+    SuspendToken(ZX_OBJ_TYPE_SUSPEND_TOKEN) => SuspendTokenDispatcher,
+    Pager(ZX_OBJ_TYPE_PAGER) => PagerDispatcher,
+    Exception(ZX_OBJ_TYPE_EXCEPTION) => ExceptionDispatcher,
+    Clock(ZX_OBJ_TYPE_CLOCK) => ClockDispatcher,
+    Stream(ZX_OBJ_TYPE_STREAM) => StreamDispatcher,
+    Msi(ZX_OBJ_TYPE_MSI) => MsiDispatcher,
+    IoBuffer(ZX_OBJ_TYPE_IOB) => IoBufferDispatcher,
+    Counter(ZX_OBJ_TYPE_COUNTER) => CounterDispatcher,
+    IoBufferSharedRegion(ZX_OBJ_TYPE_IOB_SHARED_REGION) => IoBufferSharedRegionDispatcher,
+    Sampler(ZX_OBJ_TYPE_SAMPLER) => SamplerDispatcher,
+    // A `MemoryStallEventDispatcher` is an `EventDispatcher`.
+    MemoryStallEvent(ZX_OBJ_TYPE_EVENT, kDispatcherKindVariantMemoryStallEvent) => EventDispatcher,
+}
+// LINT.ThenChange(//zircon/kernel/object/include/object/dispatcher.h:DispatcherKind)
+
+impl DispatcherKind {
+    /// Returns the object type of dispatchers of this kind.
+    #[inline]
+    pub const fn obj_type(self) -> zx_obj_type_t {
+        (self as u8 & kDispatcherKindObjTypeMask) as zx_obj_type_t
+    }
+
+    /// Returns the kind of the class that is the only one with object type `obj_type`, that is,
+    /// the kind with that object type and variant 0.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no such kind. The facade macros call this in constant context, where
+    /// that is a compile error.
+    pub(super) const fn from_obj_type(obj_type: zx_obj_type_t) -> Self {
+        match Self::from_raw(kind_value(obj_type, 0)) {
+            Some(kind) => kind,
+            None => panic!("no dispatcher kind has this object type"),
+        }
+    }
+
+    /// Validates the magic prefix of a kind canary `value` and returns its low kind byte, or
+    /// `None` if the magic prefix does not match.
+    #[inline]
+    const fn raw_from_canary(value: u32) -> Option<u8> {
+        if value & kDispatcherKindCanaryMagicMask != kDispatcherKindCanaryMagic {
+            return None;
+        }
+        Some((value & !kDispatcherKindCanaryMagicMask) as u8)
+    }
+
+    /// Returns the kind held in `value`, the value of a kind canary, or `None` if the magic part
+    /// of `value` is wrong or its low byte is not a kind.
+    #[inline]
+    const fn from_canary(value: u32) -> Option<Self> {
+        match Self::raw_from_canary(value) {
+            Some(raw) => Self::from_raw(raw),
+            None => None,
+        }
+    }
+}
+
+zr::static_assert!(core::mem::size_of::<DispatcherKind>() == 1);
+zr::static_assert!(core::mem::size_of::<Option<DispatcherKind>>() == 1);
+zr::static_assert!(kDispatcherKindVariantShift < u8::BITS);
+zr::static_assert!(ZX_OBJ_TYPE_UPPER_BOUND <= 1 << kDispatcherKindVariantShift);
+zr::static_assert!(
+    kDispatcherKindVariantMemoryStallEvent <= u8::MAX >> kDispatcherKindVariantShift
+);
+zr::static_assert!(
+    kDispatcherKindCanaryMagic == fbl::magic(b"DISP") & kDispatcherKindCanaryMagicMask
+);
+zr::static_assert!(!kDispatcherKindCanaryMagicMask == u8::MAX as u32);
+// References that other objects hold, like the one in `Handle`, stay one word; references to the
+// facade of the concrete class take two.
+zr::static_assert!(core::mem::size_of::<RefPtr<Dispatcher>>() == core::mem::size_of::<usize>());
+zr::static_assert!(
+    core::mem::size_of::<DispatcherRef<'static>>() == 2 * core::mem::size_of::<usize>()
+);
+
+/// Exposes the provenance of the allocation that holds a freshly constructed C++ `Dispatcher`, so
+/// that Rust can later recover it from a `&Dispatcher`, which as a reference to a zero-sized
+/// facade grants access to no bytes, via `core::ptr::with_exposed_provenance`.
+///
+/// The C++ `Dispatcher` constructor calls this through the `extern "C"` declaration in
+/// `zircon/kernel/object/dispatcher.cc`.
+#[unsafe(no_mangle)]
+extern "C" fn rust_dispatcher_expose_provenance(dispatcher: *const Dispatcher) {
+    let _ = dispatcher.expose_provenance();
+}
+
+/// Panics with the message of a failed `fbl::Canary` check.
+#[cold]
+#[inline(never)]
+fn kind_canary_failed(observed: u32) -> ! {
+    panic!(
+        "Invalid canary (expt: {:06x}xx, got: {:08x})",
+        kDispatcherKindCanaryMagic >> 8,
+        observed
+    );
+}
+
 impl Dispatcher {
+    /// Reads the raw 32-bit kind canary of this `Dispatcher`.
+    #[inline]
+    fn read_kind_canary(&self) -> u32 {
+        // `Dispatcher` is a zero-sized facade, so a pointer derived from `&self` may not access
+        // any bytes of the C++ object. Recover the provenance of the whole allocation, which the
+        // C++ constructor exposed through `rust_dispatcher_expose_provenance`, instead.
+        let canary = core::ptr::with_exposed_provenance::<u32>(
+            core::ptr::from_ref(self).addr().wrapping_add(kDispatcherKindCanaryOffset),
+        );
+        // SAFETY: Every `Dispatcher` has a 4-byte aligned kind canary at
+        // `kDispatcherKindCanaryOffset` (statically asserted by its C++ constructor) that stays
+        // initialized for as long as the Dispatcher is alive, and whose allocation has exposed
+        // provenance. The canary is written only by the C++ constructor and destructor, while
+        // they have exclusive access to the object, so this read does not race with a write.
+        unsafe { *canary }
+    }
+
+    /// Returns the kind of this Dispatcher, which names its concrete class.
+    ///
+    /// # Panics
+    ///
+    /// Panics like a failed `fbl::Canary` check if the kind canary does not hold the magic and a
+    /// valid kind, that is, if this Dispatcher is corrupt or has been destroyed.
+    #[inline]
+    pub fn kind(&self) -> DispatcherKind {
+        let value = self.read_kind_canary();
+        match DispatcherKind::from_canary(value) {
+            Some(kind) => kind,
+            None => kind_canary_failed(value),
+        }
+    }
+
+    /// Returns `self` as a reference to the facade type `T`.
+    ///
+    /// # Safety
+    ///
+    /// `T` must describe the object `self` is the base of: it is the facade of `self.kind()`, or
+    /// a facade of a base class of that kind's class.
+    #[inline]
+    unsafe fn as_facade_unchecked<T: DispatcherOps>(&self) -> &T {
+        // SAFETY: Facades are zero-sized `#[repr(C)]` views of a C++ object that starts with its
+        // `Dispatcher` base, and the caller guarantees that `T` describes this object.
+        unsafe { &*(self as *const Self).cast::<T>() }
+    }
+
     /// Returns the ZX object type of this Dispatcher.
+    ///
+    /// # Panics
+    ///
+    /// Panics like a failed `fbl::Canary` check if the kind canary does not hold the magic (or, in
+    /// debug builds, a valid kind), that is, if this Dispatcher is corrupt or has been destroyed.
     #[inline]
     pub fn get_type(&self) -> zx_types::zx_obj_type_t {
-        // SAFETY: self is a valid reference to an initialized Dispatcher.
-        unsafe { cpp_dispatcher_get_type(self) }
+        // In debug builds, `self.kind()` validates both the 24-bit canary magic and that the low
+        // byte is a known `DispatcherKind` (catching corruption or C++/Rust enum drift). In
+        // release builds, `get_type()` sits on hot handle-lookup paths, so we check only the magic
+        // prefix (matching C++ `DispatcherKindCanary::kind()`) and mask the low byte directly to
+        // avoid the `FROM_RAW` table lookup and extra branch. Both branches produce the same
+        // `zx_obj_type_t` for any valid `Dispatcher` because every `DispatcherKind` stores its
+        // object type in the `kDispatcherKindObjTypeMask` bits and `DispatcherKind::obj_type()`
+        // extracts those exact bits.
+        if cfg!(debug_assertions) {
+            self.kind().obj_type()
+        } else {
+            let value = self.read_kind_canary();
+            let Some(raw) = DispatcherKind::raw_from_canary(value) else {
+                kind_canary_failed(value);
+            };
+            (raw & kDispatcherKindObjTypeMask) as zx_obj_type_t
+        }
     }
 
     /// Returns the kernel object ID (KOID) of this Dispatcher.
@@ -523,15 +911,27 @@ impl Dispatcher {
         unsafe { cpp_dispatcher_remove_observer(self, observer, out_signals) }
     }
 
-    /// Safely downcasts a `&Dispatcher` reference to a specific facade reference `&T` if the
-    /// dispatcher types match.
+    /// Returns whether this dispatcher can be viewed as the facade `T`, like the C++
+    /// `DownCastDispatcher<T>` check: every dispatcher is a `Dispatcher` (`T::TYPE` is `None`),
+    /// and a dispatcher is any other facade `T` if its object type matches `T::TYPE`. So a memory
+    /// stall event is an `EventDispatcher`.
+    ///
+    /// Every safe cast of a `Dispatcher` to a facade, in [`Dispatcher::downcast`] and the handle
+    /// table lookups, checks this.
+    #[inline]
+    pub fn is<T: DispatcherOps>(&self) -> bool {
+        T::TYPE.is_none_or(|t| self.get_type() == t)
+    }
+
+    /// Safely downcasts a `&Dispatcher` reference to a specific facade reference `&T` if this
+    /// dispatcher is an instance of `T` (see [`Dispatcher::is`]).
     #[inline]
     pub fn downcast<T: DispatcherOps>(&self) -> Option<&T> {
-        if T::TYPE == zx_types::ZX_OBJ_TYPE_NONE || self.get_type() == T::TYPE {
-            // SAFETY: `T` implements `DispatcherOps` and its `TYPE` matches `self.get_type()`.
-            // All facade types (`ThreadDispatcher`, `ProcessDispatcher`, etc.) are `#[repr(C)]`
-            // layout-compatible with `Dispatcher`.
-            unsafe { Some(&*(self as *const Self as *const T)) }
+        if self.is::<T>() {
+            // SAFETY: By `DispatcherOps`'s safety contract and `self.is::<T>()`, `T` is either
+            // `Dispatcher` (`T::TYPE` is `None`) or a zero-sized `#[repr(C)]` facade whose
+            // `T::TYPE` matches `Some(self.get_type())` and describes this C++ dispatcher object.
+            unsafe { Some(self.as_facade_unchecked()) }
         } else {
             None
         }
@@ -695,9 +1095,16 @@ impl Dispatcher {
     }
 }
 
-impl DispatcherOps for Dispatcher {
+impl sealed::Sealed for Dispatcher {}
+
+// SAFETY: `Dispatcher` is the zero-sized `#[repr(C, align(8))]` base facade generated by
+// `impl_opaque_ref_counted_facade!` for the C++ `Dispatcher` base class, `TYPE` is `None`
+// (allowed only for `Dispatcher`), `LockClass` is `()` (no lock token is exposed on the base
+// facade), and `dispatcher(&self)` returns `self`.
+unsafe impl DispatcherOps for Dispatcher {
     type LockClass = ();
-    const TYPE: zx_types::zx_obj_type_t = zx_types::ZX_OBJ_TYPE_NONE;
+    // Every dispatcher is a `Dispatcher`, whatever its object type.
+    const TYPE: Option<zx_types::zx_obj_type_t> = None;
 
     fn dispatcher(&self) -> *const Dispatcher {
         self
@@ -1092,5 +1499,109 @@ mod tests {
         tracker.update_state(0, TEST_SIGNAL1 | TEST_SIGNAL2);
         expect_false!(observer1.match_called());
         expect_true!(observer2.match_called());
+    }
+}
+
+/// Tests for dispatcher kinds.
+#[cfg(ktest)]
+#[unittest::suite(name = "dispatcher")]
+mod kind_tests {
+    use super::{Dispatcher, DispatcherKind, DispatcherRef};
+    use crate::object::{
+        ChannelDispatcher, CounterDispatcher, EventDispatcher, EventPairDispatcher, FifoDispatcher,
+        SocketDispatcher,
+    };
+    use object_constants_rs::{kDispatcherKindCanaryMagic, kDispatcherKindCanaryMagicMask};
+    use unittest::{expect_eq, expect_true, subtest, unwrap_ok};
+    use zx_types::{
+        ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_COUNTER, ZX_OBJ_TYPE_EVENT, ZX_OBJ_TYPE_EVENTPAIR,
+        ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_NONE, ZX_OBJ_TYPE_SOCKET, ZX_SYSTEM_MEMORY_STALL_SOME,
+        zx_obj_type_t,
+    };
+
+    /// Checks that `disp` has kind `kind`, and that every path reports object type `obj_type`.
+    fn check_kind(disp: &Dispatcher, kind: DispatcherKind, obj_type: zx_obj_type_t) -> bool {
+        let check = subtest!(|disp: &Dispatcher, kind: DispatcherKind, obj_type: zx_obj_type_t| {
+            expect_eq!(kind, disp.kind());
+            expect_eq!(obj_type, kind.obj_type());
+            expect_eq!(obj_type, disp.get_type());
+        });
+        check(disp, kind, obj_type)
+    }
+
+    /// Tests the kinds and object types of dispatchers of several classes.
+    #[test]
+    fn kind_and_type() {
+        let (event, _rights) = unwrap_ok!(EventDispatcher::create());
+        expect_true!(check_kind(event.dispatcher(), DispatcherKind::Event, ZX_OBJ_TYPE_EVENT));
+        expect_true!(matches!(event.dispatcher().classify(), DispatcherRef::Event(_)));
+
+        let (counter, _rights) = unwrap_ok!(CounterDispatcher::create());
+        let kind = DispatcherKind::Counter;
+        expect_true!(check_kind(counter.dispatcher(), kind, ZX_OBJ_TYPE_COUNTER));
+        expect_true!(matches!(counter.dispatcher().classify(), DispatcherRef::Counter(_)));
+
+        let (eventpair, _peer, _rights) = unwrap_ok!(EventPairDispatcher::create());
+        let kind = DispatcherKind::EventPair;
+        expect_true!(check_kind(eventpair.dispatcher(), kind, ZX_OBJ_TYPE_EVENTPAIR));
+        expect_true!(matches!(eventpair.dispatcher().classify(), DispatcherRef::EventPair(_)));
+
+        let (channel, _peer, _rights) = unwrap_ok!(ChannelDispatcher::create());
+        let kind = DispatcherKind::Channel;
+        expect_true!(check_kind(channel.dispatcher(), kind, ZX_OBJ_TYPE_CHANNEL));
+        expect_true!(matches!(channel.dispatcher().classify(), DispatcherRef::Channel(_)));
+
+        let (socket, _peer, _rights) = unwrap_ok!(SocketDispatcher::create(0));
+        let kind = DispatcherKind::Socket;
+        expect_true!(check_kind(socket.dispatcher(), kind, ZX_OBJ_TYPE_SOCKET));
+        expect_true!(matches!(socket.dispatcher().classify(), DispatcherRef::Socket(_)));
+
+        let (fifo, _peer, _rights) = unwrap_ok!(FifoDispatcher::create(4, 8));
+        expect_true!(check_kind(fifo.dispatcher(), DispatcherKind::Fifo, ZX_OBJ_TYPE_FIFO));
+        expect_true!(matches!(fifo.dispatcher().classify(), DispatcherRef::Fifo(_)));
+    }
+
+    /// Tests that a memory stall event has a kind of its own, but is an event.
+    #[test]
+    fn memory_stall_event_kind() {
+        // Any valid threshold and window will do.
+        let (event, _rights) = unwrap_ok!(EventDispatcher::create_memory_stall(
+            ZX_SYSTEM_MEMORY_STALL_SOME,
+            1_000_000,
+            1_000_000_000
+        ));
+        let disp: &Dispatcher = event.dispatcher();
+        expect_true!(check_kind(disp, DispatcherKind::MemoryStallEvent, ZX_OBJ_TYPE_EVENT));
+        expect_true!(matches!(disp.classify(), DispatcherRef::MemoryStallEvent(_)));
+        // Downcasts go by object type, so a memory stall event is an `EventDispatcher`.
+        expect_true!(disp.downcast::<EventDispatcher>().is_some());
+    }
+
+    /// Tests downcasting by object type.
+    #[test]
+    fn downcast() {
+        let (counter, _rights) = unwrap_ok!(CounterDispatcher::create());
+        let disp: &Dispatcher = counter.dispatcher();
+        expect_true!(disp.is::<CounterDispatcher>());
+        expect_true!(disp.downcast::<CounterDispatcher>().is_some());
+        expect_true!(!disp.is::<EventDispatcher>());
+        expect_true!(disp.downcast::<EventDispatcher>().is_none());
+        // Every dispatcher is a `Dispatcher`.
+        expect_true!(disp.is::<Dispatcher>());
+        expect_true!(disp.downcast::<Dispatcher>().is_some());
+    }
+
+    /// Tests decoding the values of kind canaries.
+    #[test]
+    fn kind_from_canary() {
+        let value = kDispatcherKindCanaryMagic | DispatcherKind::MemoryStallEvent as u32;
+        expect_true!(DispatcherKind::from_canary(value) == Some(DispatcherKind::MemoryStallEvent));
+        // A destroyed canary, a missing kind and a wrong magic are rejected.
+        expect_true!(DispatcherKind::from_canary(0).is_none());
+        expect_true!(DispatcherKind::from_canary(kDispatcherKindCanaryMagic).is_none());
+        let wrong_magic = value ^ kDispatcherKindCanaryMagicMask;
+        expect_true!(DispatcherKind::from_canary(wrong_magic).is_none());
+        // No concrete class has the `Dispatcher` base's object type, ZX_OBJ_TYPE_NONE.
+        expect_true!(DispatcherKind::from_raw(ZX_OBJ_TYPE_NONE as u8).is_none());
     }
 }

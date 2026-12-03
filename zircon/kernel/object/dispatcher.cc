@@ -19,6 +19,10 @@
 KCOUNTER(dispatcher_create_count, "dispatcher.create")
 KCOUNTER(dispatcher_destroy_count, "dispatcher.destroy")
 
+// Exposes the provenance of the allocation that holds |disp| to Rust, which recovers it to read
+// kind_canary_. Defined in dispatcher.rs.
+extern "C" void rust_dispatcher_expose_provenance(const Dispatcher* disp);
+
 namespace {
 
 // Helper class that safely allows deleting Dispatchers without risk of
@@ -54,8 +58,12 @@ class SafeDeleter {
 
 }  // namespace
 
-Dispatcher::Dispatcher(zx_signals_t signals)
-    : koid_(KernelObjectId::Generate()), handle_count_(0u), signals_(signals) {
+Dispatcher::Dispatcher(DispatcherKind kind, zx_signals_t signals)
+    : kind_canary_(kind), koid_(KernelObjectId::Generate()), handle_count_(0u), signals_(signals) {
+  // Rust reads the kind of a Dispatcher directly from kind_canary_, through a reference to a
+  // zero-sized facade type that does not itself grant access to any bytes of this object.
+  DISPATCHER_VERIFY_MEMBER_OFFSET(Dispatcher, kind_canary_, kDispatcherKindCanaryOffset);
+  rust_dispatcher_expose_provenance(this);
   kcounter_add(dispatcher_create_count, 1);
 }
 
@@ -68,14 +76,14 @@ Dispatcher::~Dispatcher() { kcounter_add(dispatcher_destroy_count, 1); }
 // can control the lifetime of others. For example events do
 // not fall in this category.
 void Dispatcher::fbl_recycle() {
-  canary_.Assert();
+  kind_canary_.Assert();
 
   SafeDeleter::Delete(this);
 }
 
 zx_status_t Dispatcher::AddObserver(SignalObserver* observer, const void* handle,
                                     zx_signals_t signals, Dispatcher::TriggerMode trigger_mode) {
-  canary_.Assert();
+  kind_canary_.Assert();
   ZX_DEBUG_ASSERT(observer != nullptr);
 
   if (!is_waitable()) {
@@ -104,7 +112,7 @@ zx_status_t Dispatcher::AddObserver(SignalObserver* observer, const void* handle
 
 zx_status_t Dispatcher::MakePortObserver(uint32_t options, const Handle* handle,
                                          zx_signals_t signals, uint64_t key, PortDispatcher* port) {
-  canary_.Assert();
+  kind_canary_.Assert();
 
   if (!is_waitable()) {
     return ZX_ERR_NOT_SUPPORTED;
@@ -141,7 +149,7 @@ zx_status_t Dispatcher::MakePortObserver(uint32_t options, const Handle* handle,
 }
 
 bool Dispatcher::RemoveObserver(SignalObserver* observer, zx_signals_t* signals) {
-  canary_.Assert();
+  kind_canary_.Assert();
 
   ZX_DEBUG_ASSERT(is_waitable());
   ZX_DEBUG_ASSERT(observer != nullptr);
@@ -161,7 +169,7 @@ bool Dispatcher::RemoveObserver(SignalObserver* observer, zx_signals_t* signals)
 }
 
 void Dispatcher::Cancel(const void* handle) {
-  canary_.Assert();
+  kind_canary_.Assert();
   ZX_DEBUG_ASSERT(is_waitable());
 
   Guard<CriticalMutex> guard{get_lock()};
@@ -184,7 +192,7 @@ void Dispatcher::Cancel(const void* handle) {
 }
 
 bool Dispatcher::CancelByKey(const void* handle, const void* port, uint64_t key) {
-  canary_.Assert();
+  kind_canary_.Assert();
   ZX_DEBUG_ASSERT(is_waitable());
 
   Guard<CriticalMutex> guard{get_lock()};
@@ -212,7 +220,7 @@ bool Dispatcher::CancelByKey(const void* handle, const void* port, uint64_t key)
 
 void Dispatcher::UpdateState(zx_signals_t clear_mask, zx_signals_t set_mask,
                              zx_signals_t strobe_mask) {
-  canary_.Assert();
+  kind_canary_.Assert();
 
   if (set_mask == 0 && strobe_mask == 0) {
     ClearSignals(clear_mask);
