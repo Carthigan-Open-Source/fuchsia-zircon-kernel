@@ -46,8 +46,10 @@ shadow_call_sp .req x18
   .endr
 .endm
 
+// AAPCS64 reserves the low 64 bits (d8..d15) of v8..v15 as callee-saved;
+// v0..v7 and v16..v31 are fully call-clobbered.
 .macro .cfi.all_call_used op
-  .irp reg,x0,x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,x16,x17,q8,q9,q10,q11,q12,q13,q14,q15
+  .irp reg,x0,x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,x16,x17,q0,q1,q2,q3,q4,q5,q6,q7,q16,q17,q18,q19,q20,q21,q22,q23,q24,q25,q26,q27,q28,q29,q30,q31
     \op \reg
   .endr
 .endm
@@ -87,9 +89,9 @@ shadow_call_sp .req x18
   str x30, [shadow_call_sp], #8
   // Set the x18 rule to DW_CFA_val_expression{DW_OP_breg18(-8)} to compensate
   // for the increment just done.
-  .cfi_escape 0x16, 18, 2, 0x70 + 18, (-8) & 0x7f
+  .cfi_escape DW_CFA_val_expression, 18, 2, DW_OP_breg(18), SLEB128_1BYTE(-8)
   // Set the x30 rule to DW_CFA_expression{DW_OP_breg18(-8)}.
-  .cfi_escape 0x0f, 30, 2, 0x70 + 18, (-8) & 0x7f
+  .cfi_escape DW_CFA_expression, 30, 2, DW_OP_breg(18), SLEB128_1BYTE(-8)
 #endif
 .endm
 
