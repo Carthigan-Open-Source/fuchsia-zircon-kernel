@@ -171,8 +171,11 @@ impl Iommu {
     /// `bti_id` depends on the specific IOMMU hardware being used, or is an arbitrary placeholder
     /// in the case of the [`StubIommu`] implementation.
     ///
-    /// Fails with `Status::INVALID_ARGS` if `bti_id` is invalid for this IOMMU or
-    /// `Status::ALREADY_EXISTS` if `bti_id` intersects an already-active BTI.
+    /// Fails with `Status::INVALID_ARGS` if `bti_id` is invalid for this IOMMU,
+    /// `Status::ALREADY_EXISTS` if `bti_id` intersects an already-active or adopted BTI,
+    /// `Status::NO_RESOURCES` if no stream match group or translation context is available, or
+    /// `Status::NOT_SUPPORTED` if, on SMMUv3, the StreamID mask selects more than
+    /// `MAX_STREAMS_PER_BTI` streams.
     pub fn create_bti(&self, bti_id: u64) -> Result<Bti, Status> {
         match self {
             Self::Stub(iommu) => iommu.create_bti(bti_id).map(Bti::Stub),
@@ -248,8 +251,12 @@ impl Bti {
     ///   invalid.
     /// - `Status::OUT_OF_RANGE` if `[offset, offset + size)` is not a valid range in the VMO.
     /// - `Status::BAD_STATE` if the BTI is in a fault state or has Quarantined PMTs.
-    /// - `Status::NO_MEMORY` or `Status::NO_RESOURCES` if the mapping could not be made due to
-    ///   lack of memory or an available address range.
+    /// - `Status::NO_MEMORY` or `Status::NOT_FOUND` if the mapping could not be made due to lack
+    ///   of memory or an available address range.
+    /// - `Status::NOT_SUPPORTED` in enforced mode if, on SMMUv3 without forced-unprivileged
+    ///   override (`!forces_unprivileged()`), execute-only permissions (`!READ && !WRITE`) are
+    ///   requested, or on ARM SMMUv2/SMMUv3 if a pinned physical page address exceeds the 48-bit
+    ///   stage-1 output address limit.
     /// - `Status::INTERNAL` if a required contiguous physical range cannot be satisfied in bypass
     ///   mode.
     pub fn map(
