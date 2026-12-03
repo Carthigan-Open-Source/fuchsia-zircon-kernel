@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_static_library_zx.bzl", "fx_cc_static_library_zx")
+load("//build/bazel/rules/idk:idk_cc_prebuilt_library.bzl", "idk_cc_shared_library_zx")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -52,6 +54,130 @@ fx_cc_library(
         # <trace-provider/provider.h> has #include <lib/async/dispatcher.h>.
         "//sdk/lib/async",
         "//zircon/system/ulib/trace-engine",
+
+        # <trace-provider/provider.h> has #include <lib/zx/channel.h>.
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+# Shared version for the SDK.
+#
+# Unlike trace-engine which keeps a large amount of state that needs to be
+# merged between libraries, trace-provider, as the controlling layer on top of
+# trace engine, doesn't keep state that needs to be shared. Only the main
+# binary, not any of the libraries, need to link against trace-provider.
+#
+# Trace-provider was originally added to the sdk as a shared object due to
+# limitations of the fidl build system which are no longer relevant. It should
+# be possible to include the source version directly in the sdk -- modulo the
+# migration required to do so.
+#
+# We've got a wonky name here because the target name is used as the output
+# name and trace-provider is already taken above. We could fix this by
+# defining an `output_name` and then migrating all the out of tree usages of
+# `libtrace-provider-so.so`. Alternatively, as mentioned above, we may be able
+# to drop the shared version entirely.
+#
+# TODO(https://fxbug.dev/42096938): Add start.cc to this library in order to match the
+# non-shared version of the library.
+#
+# NOTE: This target was not gated by `if (is_fuchsia)` in GN, but it depends on
+# the trace engine, which is only available on Fuchsia.
+idk_cc_shared_library_zx(
+    name = "trace-provider-so",
+    srcs = [
+        "export.h",
+        "fdio_connect.cc",
+        "handler.cc",
+        "provider_impl.cc",
+        "provider_impl.h",
+        "provider_with_fdio.cc",
+        "session.cc",
+        "session.h",
+        "utils.cc",
+        "utils.h",
+    ],
+    hdrs = [
+        "include/lib/trace-provider/fdio_connect.h",
+        "include/lib/trace-provider/handler.h",
+        "include/lib/trace-provider/provider.h",
+    ],
+    api_area = "Diagnostics",
+    api_file_path = "//sdk/lib/trace-provider-so:trace-provider-so.api",
+    category = "partner",
+    defines = ["SHARED_LIBRARY"],
+    idk_name = "trace-provider-so",
+    # Source dependencies, not including the trace engine.
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fdio",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/performance/trace/tests:__pkg__"],
+    runtime_deps = ["//sdk/lib/fdio"],
+    deps = [
+        # <trace-provider/provider.h> has #include <lib/async/dispatcher.h>.
+        "//sdk/lib/async",
+        "//zircon/system/ulib/trace-engine",
+
+        # <trace-provider/provider.h> has #include <lib/zx/channel.h>.
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+# We produce a static library version of tracing for (currently) one special
+# case: magma. Unlike components which get packaged and run with the shared
+# libraries they were built with, the vulkan icds get loaded at runtime into an
+# application with mostly-arbitrary library versions. Since there's no guarantee
+# of the trace library abi in this environment, magma instead statically links
+# against the trace libraries so that it can safely trace with a known
+# implementation. In addition, magma has a very limited set of allowable
+# dependencies, fdio not being one of them. We exclude fdio_connect support in
+# this version.
+#
+# NOTE: This target was not gated by `if (is_fuchsia)` in GN, but it depends on
+# the trace engine, which is only available on Fuchsia.
+fx_cc_static_library_zx(
+    name = "trace-provider-with-static-engine",
+    srcs = [
+        "export.h",
+        "handler.cc",
+        "provider_impl.cc",
+        "provider_impl.h",
+        "session.cc",
+        "session.h",
+        "utils.cc",
+        "utils.h",
+    ],
+    hdrs = [
+        "include/lib/trace-provider/handler.h",
+        "include/lib/trace-provider/provider.h",
+    ],
+    # Source dependencies, not including the trace engine.
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_cpp",
+        "//sdk/lib/async:async-cpp",
+    ],
+    includes = ["include"],
+    # This is used by magma client drivers, so it can't depend on fdio (or other
+    # shared libraries besides libc).
+    tags = [
+        "assert_no_deps=//sdk/lib/async-default",
+        "assert_no_deps=//sdk/lib/fdio",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/graphics:__subpackages__",
+        "//src/performance/trace/tests:__pkg__",
+        # Vulkan ICDs that are still built with GN (synced via bazel2gn).
+        "//third_party/android/device/generic/goldfish-opengl:__pkg__",
+        "//third_party/gfxstream/src/guest:__pkg__",
+    ],
+    deps = [
+        # <trace-provider/provider.h> has #include <lib/async/dispatcher.h>.
+        "//sdk/lib/async",
+        "//zircon/system/ulib/trace-engine:trace-engine-static",
 
         # <trace-provider/provider.h> has #include <lib/zx/channel.h>.
         "//zircon/system/ulib/zx",
