@@ -6,11 +6,6 @@ config("trace_vthread_include") {
   include_dirs = [ "include" ]
 }
 
-group("tests") {
-  testonly = true
-  deps = [ "test:tests" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________

@@ -30,7 +30,6 @@ fx_cc_library(
         "//zircon/system/ulib/zx",
         "//zircon/system/ulib/zxtest",
     ],
-    visibility = ["//visibility:private"],
     alwayslink = True,
 )
 
@@ -41,8 +40,6 @@ fx_cc_test_binary(
         "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
         "//conditions:default": [],
     }),
-    gn_output_name = "trace-vthread-test-test",
-    visibility = ["//visibility:private"],
     deps = [
         ":test-common",
         "//zircon/system/ulib/trace-engine",
@@ -56,8 +53,6 @@ fx_cc_test_binary(
         "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
         "//conditions:default": [],
     }),
-    gn_output_name = "trace-vthread-with-static-engine-test-test",
-    visibility = ["//visibility:private"],
     deps = [
         ":test-common",
         "//zircon/system/ulib/trace-engine:trace-engine-static",
