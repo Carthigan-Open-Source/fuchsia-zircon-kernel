@@ -35,6 +35,7 @@ fx_cc_test_binary(
         "inferior.h",
         "inferior-control.cc",
         "inferior-control.h",
+        "job-debugger-test.cc",
         "main.cc",
         "reg-get-set-test.cc",
         "start-thread-reg-access.cc",
@@ -48,6 +49,7 @@ fx_cc_test_binary(
     data = ["//zircon/system/utest/dlopen-indirect-deps:dlopen-indirect-deps-test-module"],
     deps = [
         "//sdk/lib/fdio",
+        "//sdk/lib/fit",
         "//sdk/lib/tbi",
         "//src/lib/debug:backtrace-request",
         "//zircon/system/ulib/fbl",

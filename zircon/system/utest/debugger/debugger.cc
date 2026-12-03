@@ -102,7 +102,7 @@ void debugger_test_exception_handler(inferior_data_t* data, const zx_port_packet
 
     switch (info.type) {
       case ZX_EXCP_THREAD_STARTING:
-        printf("wait-inf: inferior started\n");
+        printf("wait-inf: inferior (thread) started\n");
         break;
 
       case ZX_EXCP_THREAD_EXITING:

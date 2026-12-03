@@ -434,7 +434,8 @@ static void wait_inferior_thread_worker(inferior_data_t* inferior_data,
       status = zx_object_get_info(inferior_data->exception_channel, ZX_INFO_HANDLE_BASIC,
                                   &basic_info, sizeof(basic_info), nullptr, nullptr);
       ASSERT_EQ(status, ZX_OK);
-      if (packet.key != basic_info.koid) {
+      if (packet.key != basic_info.koid &&
+          (packet.signal.observed & (ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED)) == 0) {
         zx_signals_t thread_signals = ZX_THREAD_TERMINATED;
         if (packet.signal.observed & ZX_THREAD_RUNNING)
           thread_signals |= ZX_THREAD_SUSPENDED;
@@ -449,6 +450,7 @@ static void wait_inferior_thread_worker(inferior_data_t* inferior_data,
           ZX_ASSERT(status == ZX_OK);
         }
         if (thread == ZX_HANDLE_INVALID) {
+          // Ignore thread signals for dead threads.
           continue;
         }
         tu_object_wait_async(thread, port, thread_signals);

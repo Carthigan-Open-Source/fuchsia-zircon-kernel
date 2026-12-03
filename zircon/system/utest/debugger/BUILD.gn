@@ -55,6 +55,7 @@ cc_test_executable("debugger-test") {
     "inferior-control.h",
     "inferior.cc",
     "inferior.h",
+    "job-debugger-test.cc",
     "main.cc",
     "reg-get-set-test.cc",
     "start-thread-reg-access.cc",
@@ -68,6 +69,7 @@ cc_test_executable("debugger-test") {
   data_deps = [ "//zircon/system/utest/dlopen-indirect-deps:dlopen-indirect-deps-test-module" ]
   deps = [
     "//sdk/lib/fdio",
+    "//sdk/lib/fit",
     "//sdk/lib/tbi",
     "//src/lib/debug:backtrace-request",
     "//zircon/system/ulib/fbl",

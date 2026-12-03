@@ -46,13 +46,73 @@ fn has_restricted_in_thread_handler() -> bool {
     unsafe { crate::kernel::thread::in_restricted(crate::kernel::thread::current_get()) }
 }
 
+/// Dispatches `exception` for `thread` to each attached debugger channel on `job` in registration
+/// order until one handles it or encounters a terminal error.
+///
+/// Returns `(result, sent)`, where `sent` is `true` if at least one debugger channel received the
+/// exception, and `result` is the status from the last channel that received it (or the last
+/// non-`Status::NEXT` delivery or snapshot error if `sent` is `false`).
+fn dispatch_to_all_job_debugger_channels_until_handled(
+    job: &JobDispatcher,
+    exception: &RefPtr<ExceptionDispatcher>,
+    thread: &ThreadDispatcher,
+) -> (Result<(), Status>, bool) {
+    let mut result = Err(Status::NEXT);
+    let mut sent = false;
+
+    let status = job.until_debug_exceptionate(|exceptionate| {
+        let (cur_result, cur_sent) = thread.handle_exception(exceptionate, exception);
+        if cur_sent {
+            result = cur_result;
+            sent = true;
+            // Any result other than `Err(Status::NEXT)` means we stop. `Ok(())` means that the
+            // handler marked this exception as handled and the thread is about to resume; others
+            // are terminal errors that we cannot continue from.
+            return cur_result != Err(Status::NEXT);
+        }
+
+        if cur_result != Err(Status::NEXT) {
+            kprintln!(
+                concat!(
+                    "KERN: Failed to deliver {:s} exception to job {:u} debugger ",
+                    "in user thread {:u}.{:u} with status: {}",
+                ),
+                excp_type_to_string(exception.exception_type()),
+                job.get_koid(),
+                thread.process().get_koid(),
+                thread.get_koid(),
+                Status::result_into_raw(cur_result),
+            );
+            if !sent {
+                result = cur_result;
+            }
+        }
+        false
+    });
+
+    if let Err(err) = status {
+        kprintln!(
+            "KERN: failed to allocate memory to notify job {:u} debuggers in {:u}",
+            job.get_koid(),
+            thread.process().get_koid(),
+        );
+        if !sent {
+            result = Err(err);
+        }
+    }
+
+    (result, sent)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExceptionDeliveryMethod {
     FirstChanceDebugChannel,
+    FirstChanceJobDebugChannel,
     RestrictedModeVectoredException,
     ThreadChannel,
     ProcessChannel,
     SecondChanceDebugChannel,
+    JobDebugChannel,
     JobChannel,
 }
 
@@ -63,10 +123,15 @@ enum ExceptionDeliveryMethod {
 ///
 /// Exception handlers are tried in the following order:
 /// - debugger
+/// - job debugger (for normal-mode exceptions, up to
+///   `ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT` channels on the parent job)
 /// - thread (or restricted mode in-thread vectored handler)
 /// - process
 /// - debugger (in dealing with a second-chance exception)
-/// - job (first owning job, then its parent job, and so on up to root job)
+/// - job debugger (for second-chance exceptions, up to
+///   `ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT` channels on the parent job)
+/// - job (then its parent job's job debugger channels, then its parent job, and
+///   so on up to the root job)
 struct ExceptionHandlerIterator<'a> {
     thread: &'a ThreadDispatcher,
     exception: RefPtr<ExceptionDispatcher>,
@@ -111,7 +176,7 @@ impl<'a> ExceptionHandlerIterator<'a> {
                     if has_restricted_in_thread_handler() {
                         self.next_method = ExceptionDeliveryMethod::RestrictedModeVectoredException;
                     } else {
-                        self.next_method = ExceptionDeliveryMethod::ThreadChannel;
+                        self.next_method = ExceptionDeliveryMethod::FirstChanceJobDebugChannel;
                     }
                 }
                 ExceptionDeliveryMethod::SecondChanceDebugChannel => {
@@ -119,7 +184,7 @@ impl<'a> ExceptionHandlerIterator<'a> {
                         self.thread.process().debug_exceptionate(),
                         &self.exception,
                     );
-                    self.next_method = ExceptionDeliveryMethod::JobChannel;
+                    self.next_method = ExceptionDeliveryMethod::JobDebugChannel;
                     self.next_job = Some(self.thread.process().job().clone());
                 }
                 ExceptionDeliveryMethod::RestrictedModeVectoredException => {
@@ -169,13 +234,36 @@ impl<'a> ExceptionHandlerIterator<'a> {
                         self.next_job = Some(self.thread.process().job().clone());
                     }
                 }
-                ExceptionDeliveryMethod::JobChannel => {
-                    let Some(job) = self.next_job.take() else {
+                ExceptionDeliveryMethod::FirstChanceJobDebugChannel => {
+                    // We do not get a chance to handle restricted mode exceptions, so if we
+                    // receive an exception here at all, it's from normal mode, which takes the
+                    // standard path.
+                    self.next_method = ExceptionDeliveryMethod::ThreadChannel;
+
+                    (*result, sent) = dispatch_to_all_job_debugger_channels_until_handled(
+                        self.thread.process().job(),
+                        &self.exception,
+                        self.thread,
+                    );
+                }
+                ExceptionDeliveryMethod::JobDebugChannel => {
+                    let Some(job) = self.next_job.as_ref() else {
                         // Reached the root job and there was no handler.
                         return false;
                     };
+                    self.next_method = ExceptionDeliveryMethod::JobChannel;
+
+                    (*result, sent) = dispatch_to_all_job_debugger_channels_until_handled(
+                        job,
+                        &self.exception,
+                        self.thread,
+                    );
+                }
+                ExceptionDeliveryMethod::JobChannel => {
+                    let job = self.next_job.take().expect("JobChannel without job");
                     (*result, sent) =
                         self.thread.handle_exception(job.exceptionate(), &self.exception);
+                    self.next_method = ExceptionDeliveryMethod::JobDebugChannel;
                     self.next_job = job.parent().cloned();
                 }
             }

@@ -17,10 +17,10 @@ use syscalls_macro::syscall;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 use zx_status::Status;
 use zx_types::{
-    ZX_EXCEPTION_CHANNEL_TYPE_DEBUGGER, ZX_EXCEPTION_STATE_HANDLED, ZX_EXCEPTION_STATE_THREAD_EXIT,
-    ZX_EXCEPTION_STATE_TRY_NEXT, ZX_EXCEPTION_STRATEGY_FIRST_CHANCE,
-    ZX_EXCEPTION_STRATEGY_SECOND_CHANCE, ZX_MAX_NAME_LEN, ZX_PROP_EXCEPTION_STATE,
-    ZX_PROP_EXCEPTION_STRATEGY, ZX_PROP_JOB_KILL_ON_OOM, ZX_PROP_NAME,
+    ZX_EXCEPTION_CHANNEL_TYPE_DEBUGGER, ZX_EXCEPTION_CHANNEL_TYPE_JOB_DEBUGGER,
+    ZX_EXCEPTION_STATE_HANDLED, ZX_EXCEPTION_STATE_THREAD_EXIT, ZX_EXCEPTION_STATE_TRY_NEXT,
+    ZX_EXCEPTION_STRATEGY_FIRST_CHANCE, ZX_EXCEPTION_STRATEGY_SECOND_CHANCE, ZX_MAX_NAME_LEN,
+    ZX_PROP_EXCEPTION_STATE, ZX_PROP_EXCEPTION_STRATEGY, ZX_PROP_JOB_KILL_ON_OOM, ZX_PROP_NAME,
     ZX_PROP_PROCESS_BREAK_ON_LOAD, ZX_PROP_PROCESS_DEBUG_ADDR, ZX_PROP_PROCESS_HW_TRACE_CONTEXT_ID,
     ZX_PROP_PROCESS_VDSO_BASE_ADDRESS, ZX_PROP_SOCKET_RX_THRESHOLD, ZX_PROP_SOCKET_TX_THRESHOLD,
     ZX_PROP_STREAM_MODE_APPEND, ZX_PROP_VMO_CONTENT_SIZE, ZX_RIGHT_GET_PROPERTY,
@@ -264,7 +264,9 @@ pub fn sys_object_set_property(
                 dispatcher.downcast::<ExceptionDispatcher>().ok_or(Status::WRONG_TYPE)?;
             let info = exception.thread().get_info_for_userspace();
             // Invalid if the exception handle is not held by a debugger.
-            if info.wait_exception_channel_type != ZX_EXCEPTION_CHANNEL_TYPE_DEBUGGER {
+            if info.wait_exception_channel_type != ZX_EXCEPTION_CHANNEL_TYPE_DEBUGGER
+                && info.wait_exception_channel_type != ZX_EXCEPTION_CHANNEL_TYPE_JOB_DEBUGGER
+            {
                 return Err(Status::BAD_STATE);
             }
             let val = copy_scalar_from_user::<u32>(value, size)?;

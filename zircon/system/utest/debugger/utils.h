@@ -23,6 +23,7 @@ enum request_t {
   RQST_START_CAPTURE_REGS_THREADS,
   RQST_GET_THREAD_HANDLE,
   RQST_GET_LOAD_ADDRS,
+  RQST_TRIGGER_POLICY_ERROR,
 };
 
 // Responses are sent from the inferior back to the debugger.
@@ -34,6 +35,7 @@ enum response_t {
   RESP_THREADS_STARTED,
   RESP_THREAD_HANDLE,
   RESP_LOAD_ADDRS,
+  RESP_POLICY_ERROR_TRIGGERED,
 };
 
 // Union of all possible requests.

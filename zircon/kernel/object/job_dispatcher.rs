@@ -65,7 +65,7 @@ const ROOT_JOB_MAX_HEIGHT: u32 = 32;
 const ROOT_JOB_NAME: &[u8] = b"root";
 
 /// Number of debug exceptionates snapshotted without a heap allocation in
-/// [`JobDispatcher::for_each_debug_exceptionate`].
+/// [`JobDispatcher::until_debug_exceptionate`].
 const DEBUG_EXCEPTIONATE_INLINE_COUNT: usize = 4;
 
 /// Assume the typical set-policy call has 8 items or less.
@@ -1418,20 +1418,26 @@ impl JobDispatcher {
         count
     }
 
-    /// Enumerates over a snapshot of debug exceptionates. `func` will be called without the lock
-    /// held.
+    /// Executes `func` against each connected debug [`Exceptionate`] channel on this job until
+    /// `func` returns `true` or all channels have been exhausted. No locks are held when `func` is
+    /// invoked.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(Status::NO_MEMORY)` if heap allocation fails while snapshotting more than
+    /// `DEBUG_EXCEPTIONATE_INLINE_COUNT` debug [`Exceptionate`] channels.
     #[inline]
-    pub fn for_each_debug_exceptionate(
+    pub fn until_debug_exceptionate(
         &self,
-        mut func: impl FnMut(&Exceptionate),
+        mut func: impl FnMut(&Exceptionate) -> bool,
     ) -> Result<(), Status> {
-        self.for_each_debug_exceptionate_dyn(&mut func)
+        self.until_debug_exceptionate_dyn(&mut func)
     }
 
-    /// Type-erased implementation of [`Self::for_each_debug_exceptionate`].
-    fn for_each_debug_exceptionate_dyn(
+    /// Type-erased implementation of [`Self::until_debug_exceptionate`].
+    fn until_debug_exceptionate_dyn(
         &self,
-        func: &mut dyn FnMut(&Exceptionate),
+        func: &mut dyn FnMut(&Exceptionate) -> bool,
     ) -> Result<(), Status> {
         let mut snapshot =
             InlineArray::<RefPtr<DebugExceptionate>, DEBUG_EXCEPTIONATE_INLINE_COUNT>::new();
@@ -1473,10 +1479,30 @@ impl JobDispatcher {
         };
 
         for exceptionate in snapshot.iter() {
-            func(exceptionate);
+            if exceptionate.has_valid_channel() && func(exceptionate) {
+                break;
+            }
         }
         drop(snapshot);
         res
+    }
+
+    /// Calls `func` for each connected debug [`Exceptionate`] channel on this job. The lock is
+    /// not held when `func` is invoked.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(Status::NO_MEMORY)` if heap allocation fails while snapshotting more than
+    /// `DEBUG_EXCEPTIONATE_INLINE_COUNT` debug [`Exceptionate`] channels.
+    #[inline]
+    pub fn for_each_debug_exceptionate(
+        &self,
+        mut func: impl FnMut(&Exceptionate),
+    ) -> Result<(), Status> {
+        self.until_debug_exceptionate(|exceptionate| {
+            func(exceptionate);
+            false
+        })
     }
 
     /// Create a new debug exceptionate. Possible errors are ZX_ERR_NO_MEMORY and
@@ -2123,6 +2149,63 @@ mod job_dispatcher_tests {
         expect_ok!(job.for_each_debug_exceptionate(|_exceptionate| count += 1));
         expect_eq!(count, 0);
         expect_eq!(job.get_info().debugger_attached, 0);
+        job.kill(0);
+    }
+
+    /// Verifies early-exit, peer-close skipping, and immediate `debugger_attached` updates.
+    #[test]
+    fn test_until_debug_exceptionate() {
+        let job = make_job();
+        expect_eq!(job.get_info().debugger_attached, 0);
+
+        let mut peers = [const { None }; 3];
+        for peer in &mut peers {
+            let (kernel_handle, user_handle, _rights) =
+                unwrap_ok!(ChannelDispatcher::create(), "channel");
+            expect_ok!(job.create_debug_exceptionate(kernel_handle, 0, 0));
+            *peer = Some(user_handle);
+        }
+        expect_eq!(job.get_info().debugger_attached, 1);
+
+        // Returning `false` visits all valid channels.
+        let mut ptrs = [core::ptr::null(); 3];
+        let mut visited = 0;
+        expect_ok!(job.until_debug_exceptionate(|exceptionate| {
+            ptrs[visited] = core::ptr::from_ref(exceptionate);
+            visited += 1;
+            false
+        }));
+        expect_eq!(visited, 3);
+
+        // Returning `true` stops early after the matching invocation.
+        visited = 0;
+        expect_ok!(job.until_debug_exceptionate(|_exceptionate| {
+            visited += 1;
+            visited == 2
+        }));
+        expect_eq!(visited, 2);
+
+        // Closing the second peer during the first callback causes `until_debug_exceptionate` to
+        // skip the second snapshotted channel and visit only the first and third.
+        let mut seen_ptrs = [core::ptr::null(); 3];
+        visited = 0;
+        expect_ok!(job.until_debug_exceptionate(|exceptionate| {
+            seen_ptrs[visited] = core::ptr::from_ref(exceptionate);
+            visited += 1;
+            if visited == 1 {
+                peers[1] = None;
+            }
+            false
+        }));
+        expect_eq!(visited, 2);
+        expect_eq!(seen_ptrs[0], ptrs[0]);
+        expect_eq!(seen_ptrs[1], ptrs[2]);
+
+        // Closing the remaining peers immediately clears `debugger_attached` before pruning.
+        peers[0] = None;
+        peers[2] = None;
+        expect_eq!(job.get_info().debugger_attached, 0);
+
         job.kill(0);
     }
 

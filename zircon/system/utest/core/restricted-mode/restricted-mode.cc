@@ -4,7 +4,10 @@
 
 #include <lib/arch/intrin.h>
 #include <lib/fit/defer.h>
+#include <lib/zx/channel.h>
+#include <lib/zx/event.h>
 #include <lib/zx/exception.h>
+#include <lib/zx/job.h>
 #include <lib/zx/process.h>
 #include <lib/zx/thread.h>
 #include <lib/zx/vmar.h>
@@ -19,6 +22,7 @@
 #include <zircon/testonly-syscalls.h>
 #include <zircon/threads.h>
 
+#include <array>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -453,6 +457,101 @@ TEST_P(RestrictedMode, InThreadExceptionUserPtr) {
 // Verify we can receive exceptions using an in-thread exception handler and the mode state VMO.
 TEST_P(RestrictedMode, InThreadExceptionModeState) {
   TestInThreadException(*this, ExceptionReportLocation::ModeStateVmo);
+}
+
+// Verify that exceptions originating in restricted mode go to the in-thread handler and do not
+// deliver to an attached job debugger channel.
+TEST_P(RestrictedMode, InThreadExceptionSkipsJobDebugger) {
+  zx::channel job_exception_channel;
+  ASSERT_OK(zx::job::default_job()->create_exception_channel(ZX_EXCEPTION_CHANNEL_DEBUGGER,
+                                                             &job_exception_channel));
+
+  zx::event stop_event;
+  ASSERT_OK(zx::event::create(0, &stop_event));
+
+  // Watch the job debugger channel on a separate thread so a regression that delivers the
+  // restricted-mode exception there releases the faulting thread instead of deadlocking.
+  zx_status_t wait_status = ZX_OK;
+  zx_status_t read_status = ZX_OK;
+  zx_status_t set_state_status = ZX_OK;
+  bool saw_unexpected_exception = false;
+  zx_exception_info_t unexpected_info{};
+  std::thread watcher([&] {
+    std::array<zx_wait_item_t, 2> wait_items = {{
+        {
+            .handle = job_exception_channel.get(),
+            .waitfor = ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED,
+            .pending = 0,
+        },
+        {
+            .handle = stop_event.get(),
+            .waitfor = ZX_EVENT_SIGNALED,
+            .pending = 0,
+        },
+    }};
+    while (true) {
+      wait_items[0].pending = 0;
+      wait_items[1].pending = 0;
+      const zx_status_t wait_many_status = zx::handle::wait_many(
+          wait_items.data(), static_cast<uint32_t>(wait_items.size()), zx::time::infinite());
+      if (wait_many_status != ZX_OK) {
+        wait_status = wait_many_status;
+        break;
+      }
+      if (wait_items[0].pending & ZX_CHANNEL_READABLE) {
+        zx_exception_info_t info{};
+        zx::exception exception;
+        const zx_status_t channel_read_status = job_exception_channel.read(
+            0, &info, exception.reset_and_get_address(), sizeof(info), 1, nullptr, nullptr);
+        if (channel_read_status != ZX_OK) {
+          read_status = channel_read_status;
+          break;
+        }
+        saw_unexpected_exception = true;
+        unexpected_info = info;
+        if (exception.is_valid()) {
+          uint32_t state = ZX_EXCEPTION_STATE_TRY_NEXT;
+          const zx_status_t prop_status =
+              exception.set_property(ZX_PROP_EXCEPTION_STATE, &state, sizeof(state));
+          if (prop_status != ZX_OK && set_state_status == ZX_OK) {
+            set_state_status = prop_status;
+          }
+          exception.reset();
+        }
+        continue;
+      }
+      if (wait_items[0].pending & ZX_CHANNEL_PEER_CLOSED) {
+        wait_status = ZX_ERR_PEER_CLOSED;
+        break;
+      }
+      if (wait_items[1].pending & ZX_EVENT_SIGNALED) {
+        break;
+      }
+    }
+  });
+  auto stop_watcher = fit::defer([&] {
+    if (watcher.joinable()) {
+      EXPECT_OK(stop_event.signal(0, ZX_EVENT_SIGNALED));
+      watcher.join();
+    }
+  });
+
+  ASSERT_NO_FATAL_FAILURE(TestInThreadException(*this, ExceptionReportLocation::UserPtr));
+
+  ASSERT_OK(stop_event.signal(0, ZX_EVENT_SIGNALED));
+  watcher.join();
+
+  ASSERT_OK(wait_status);
+  ASSERT_OK(read_status);
+  EXPECT_OK(set_state_status);
+  EXPECT_FALSE(saw_unexpected_exception)
+      << "Unexpected exception delivered to job debugger channel: type=" << unexpected_info.type
+      << " pid=" << unexpected_info.pid << " tid=" << unexpected_info.tid;
+
+  zx_signals_t pending = 0;
+  EXPECT_EQ(ZX_ERR_TIMED_OUT, job_exception_channel.wait_one(ZX_CHANNEL_READABLE,
+                                                             zx::time::infinite_past(), &pending));
+  EXPECT_EQ(0u, pending & ZX_CHANNEL_READABLE);
 }
 
 // Verify we properly report failure when we fail to copy-out the exception report.

@@ -749,13 +749,17 @@ closed protocol Object {
     ///
     /// If `ZX_EXCEPTION_STRATEGY_SECOND_CHANCE` is set, then the debugger gets a 'second
     /// chance' at handling the exception if the process-level handler fails to do so.
+    /// For job debugger channels, `ZX_EXCEPTION_STRATEGY_SECOND_CHANCE` applies only to
+    /// the process's immediate parent job; ancestor job debugger channels only see the
+    /// exception once.
     /// If `ZX_EXCEPTION_STRATEGY_FIRST_CHANCE` is set, then the debugger does not get a
     /// second chance at handling the exception.
     /// Setting to any other value will fail with `ZX_ERR_INVALID_ARGS`.
     ///
     /// This property can only be set when the handle corresponds to a debugger process
-    /// exception channel. Attempting to set this property when the exception channel
-    /// is any other type will result in `ZX_ERR_BAD_STATE`.
+    /// exception channel or a job debugger exception channel. Attempting to set this
+    /// property when the exception channel is any other type will result in
+    /// `ZX_ERR_BAD_STATE`.
     ///
     /// ### ZX_PROP_STREAM_MODE_APPEND
     ///

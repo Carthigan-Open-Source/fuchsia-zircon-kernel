@@ -132,42 +132,62 @@ Thread           | X            |               | X                             
 Process          | X            | X             | X                                 |                              |
 Process Debugger | X            | X             | X                                 | X                            |
 Job              | X            | X             | X                                 |                              |
-Job Debugger     | X            | X             |                                   |                              | X
+Job Debugger     | X            | X             | X                                 |                              | X
 
 The channel type also determines the order in which exception channels will be
 given the chance to handle an exception:
 
-1. process debugger
-2. thread
-3. process
-4. process debugger (optionally, if the exception is [`'second-chance'`](#process-debugger-first-and-possibly-again-later))
-5. job (parent job -> grandparent job -> etc)
+1. Process Debugger (First-chance)
+2. Job Debugger (First-chance, up to
+   `ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT` times)
+3. Thread (First-chance)
+4. Process (First-chance)
+5. Process Debugger (Second-chance, optionally; see
+   [below](#process-debugger-first-and-possibly-again-later))
+6. Job Debugger (Second-chance, optionally, up to
+   `ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT` times)
+7. Job (First-chance)
+8. Ancestor Job Debugger (First-chance, up to
+   `ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT` times)
+9. Ancestor Job (First-chance)
+
+... and so on up the job tree, alternating between Job Debugger and Job
+channels.
 
 If there are no remaining exception channels to try, the kernel terminates the
 process as if [`zx_task_kill()`] was called. The return code of a process
 terminated by an exception is `ZX_TASK_RETCODE_EXCEPTION_KILL`, and can be
 obtained with [`zx_object_get_info()`] using `ZX_INFO_PROCESS`.
 
-Each task only supports a single exception channel per type, so for example
-given a process with a debug exception channel attached, trying to create
-a second debug exception channel will fail, but creating a non-debug channel
-will succeed.
+Except for job debugger channels (described below), each task only supports a
+single exception channel per type. For example, given a process with a debug
+exception channel attached, trying to create a second debug exception channel
+will fail, but creating a non-debug channel will succeed.
 
-### `ZX_EXCP_PROCESS_STARTING` and Job Debugger Channels
+### Job debugger channels
 
-The `ZX_EXCP_PROCESS_STARTING` behaves differently than other exceptions. It is
-only sent to job debugger exception channels, and is always sent to all found
-handlers, essentially assuming `ZX_EXCEPTION_STATE_TRY_NEXT` regardless of the
-actual handler behavior. This is also the only kernel-defined exception that
-job debugger channels receive, making them a special-case handler for detecting
-new processes. Job debuggers can also receive `ZX_EXCP_USER` exceptions, which
-can be raised using the [`zx_thread_raise_exception()`] syscall.
+Unlike other exception channel types, a single job supports multiple job
+debugger exception channels created with [`zx_task_create_exception_channel()`]
+(up to `ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT`). [RFC-0178][rfc-0178]
+originally established this behavior exclusively for `ZX_EXCP_PROCESS_STARTING`
+exceptions (described below). [RFC-0281][rfc-0281] expanded it to include
+architectural and policy exceptions.
 
-Since job debugger channels are considered as "read-only", multiple job debugger
-channels (up to `ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT`) may be created on
-a single job. When multiple debug channels are created on one job, a
-`ZX_EXCP_PROCESS_STARTING` event will be sent to all channels sequentially, with
-the earlier created channels being notified before the later created channels.
+The kernel delivers exceptions sequentially to a job's debugger exception
+channels in registration order. Each registrant can take any standard action on
+the exception handle it receives, including marking the exception as handled or
+enabling second-chance delivery (see below). Therefore, a handler must not
+assume it is the first receiver of an exception, because earlier handlers can
+inspect the exception or mark it as handled and end the walk before later
+handlers receive it.
+
+### ZX_EXCP_PROCESS_STARTING
+
+`ZX_EXCP_PROCESS_STARTING` behaves differently from other exceptions. The
+kernel sends it only to job debugger exception channels and always delivers it
+to all registered handlers, essentially assuming `ZX_EXCEPTION_STATE_TRY_NEXT`
+regardless of handler behavior. Prior to [RFC-0281][rfc-0281], this was the
+only kernel-defined exception sent to the job debugger exception channel.
 
 ### User-defined Exceptions
 
@@ -177,10 +197,12 @@ values delivered in the `synth_code` and `synth_data` fields of
 `zx_exception_context_t`. Currently, user-defined exceptions can be delivered
 only to a job debugger exception channel.
 
-### Process debugger first... and possibly again later {:#process-debugger-first-and-possibly-again-later}
+### Debugger first... and possibly again later {:#process-debugger-first-and-possibly-again-later}
 
-In Zircon the process debugger exception channel is tried first. This is useful
-for at least a few reasons:
+In Zircon the process debugger exception channel is tried first, immediately
+followed by the job debugger exception channel (except for exceptions
+originating from restricted mode, see below). This is useful for at least a few
+reasons:
 
 - Allows "fix and continue" debugging, e.g. if a thread gets a segfault,
   the debugger user can fix the segfault and resume the thread without any
@@ -188,12 +210,61 @@ for at least a few reasons:
 - Ensures debugger breakpoints get sent directly to the debugger without
   other handlers having to explicitly pass them along.
 
-If an exception has ZX_EXCEPTION_STRATEGY_SECOND_CHANCE set and remains
-unhandled after the process exception channel is tried, the process debugger
-exception channel will be given a second chance. The utility of this lies in
-the case in which a process listens to its own exceptions and uses that
-information for correct functioning; in this case, it serves to have debugger
-inspect in the event of a failed correction.
+A first-chance debugger handler on a process debugger or job debugger channel
+can set the `ZX_PROP_EXCEPTION_STRATEGY` property on the exception handle to
+`ZX_EXCEPTION_STRATEGY_SECOND_CHANCE` via [`zx_object_set_property()`]. If the
+exception remains unhandled after the thread and process exception channels are
+tried, both the process debugger channel and the immediate parent job's debugger
+channels get a second chance. The utility of this lies in the case in which a
+process listens to its own exceptions and uses that information for correct
+functioning; in this case, it serves to have a debugger inspect in the event of
+a failed correction.
+
+Because `ZX_PROP_EXCEPTION_STRATEGY` is a single shared property on the
+underlying exception object across first-chance debugger handlers, setting
+`ZX_EXCEPTION_STRATEGY_SECOND_CHANCE` on one immediate-parent job debugger
+channel also enables second-chance delivery for the process debugger and sibling
+job debuggers on that job, unless a later first-chance handler clears it to
+`ZX_EXCEPTION_STRATEGY_FIRST_CHANCE`. Attempting to set
+`ZX_PROP_EXCEPTION_STRATEGY` on an exception handle from a non-debugger
+exception channel fails with `ZX_ERR_BAD_STATE`.
+
+For job debugger exception channels, second-chance delivery only applies to the
+immediate parent job of the process containing the thread that originated the
+exception. As the exception travels up the job tree, ancestor job debugger
+channels only have a single chance to examine the exception.
+
+## Restricted mode exception handling {:#restricted-mode-exception-handling}
+
+Threads operating in restricted mode (see [RFC-0261][rfc-0261]) have a modified
+exception propagation path for architectural and policy exceptions. The caller
+of `zx_restricted_enter()` acts as an in-thread handler.
+
+The delivery order for exceptions originating *while executing in restricted
+mode* is:
+
+1. Process Debugger (First-chance)
+2. In-thread handler (Restricted mode caller)
+
+When an exception occurs in restricted mode, it is first sent to the Process
+Debugger. If left unhandled, it is delivered to the in-thread handler, which
+always marks the exception as handled from Zircon's perspective. This means:
+
+* No other channels (Thread, Process, Job, Job Debugger) will see the
+  exception.
+* The Process Debugger does not get a second chance.
+
+Note that this special handling only applies to exceptions that occur *while the
+thread is executing in restricted mode*. If the same thread is executing in
+normal mode (e.g., handling a syscall) and induces an exception, it follows the
+standard exception propagation path described above.
+
+Non-fatal synthetic exceptions (`ZX_EXCP_THREAD_STARTING`,
+`ZX_EXCP_THREAD_EXITING`, `ZX_EXCP_PROCESS_STARTING`, and `ZX_EXCP_USER`) are
+not delivered to the in-thread handler. Instead, the kernel delivers them only
+to debugger channels (process debugger for thread start and exit, or job
+debuggers for process start and `ZX_EXCP_USER`), rather than through the full
+normal-mode walk.
 
 ## Interaction with Task Suspension
 
@@ -320,10 +391,12 @@ zx_process_write_memory()          | ptrace(POKETEXT)
 Zircon does not have non-fatal asynchronous signals like `SIGINT`, `SIGQUIT`, `SIGTERM`,
 `SIGUSR1`, `SIGUSR2`, and so on.
 
-Another significant difference from Posix is that in Zircon a thread cannot
-handle its own exceptions, since Zircon exception handling is a synchronous
-operation driven by userspace rather than an asynchronous callback invoked by
-the kernel.
+Another significant difference from Posix is that in Zircon, a thread executing
+in normal mode cannot handle its own exceptions, since Zircon exception
+handling is a synchronous operation driven by userspace rather than an
+asynchronous callback invoked by the kernel. By contrast, a thread executing in
+[restricted mode](#restricted-mode-exception-handling) handles its own
+exceptions in-thread through `zx_restricted_enter()`.
 
 ## Examples
 
@@ -341,6 +414,9 @@ Zircon code that uses exceptions can be viewed for further examples, including:
 - [`zx_object_set_property()`]
 - [`zx_port_wait()`]
 
+[rfc-0178]: /docs/contribute/governance/rfcs/0178_multiple_debug_job_exception_channel.md
+[rfc-0261]: /docs/contribute/governance/rfcs/0261_fast_and_efficient_user_space_kernel_emulation.md
+[rfc-0281]: /docs/contribute/governance/rfcs/0281_architectural_exceptions_and_job_debugger_exception_channels.md
 [`zx_exception_get_process()`]: /reference/syscalls/exception_get_process.md
 [`zx_exception_get_thread()`]: /reference/syscalls/exception_get_thread.md
 [`zx_object_get_info()`]: /reference/syscalls/object_get_info.md

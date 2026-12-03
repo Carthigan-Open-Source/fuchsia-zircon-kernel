@@ -115,6 +115,16 @@ void msg_loop(zx_handle_t channel) {
         send_response(channel, resp);
         break;
       }
+      case RQST_TRIGGER_POLICY_ERROR: {
+        zx_handle_t ep0 = ZX_HANDLE_INVALID;
+        zx_handle_t ep1 = ZX_HANDLE_INVALID;
+        if (zx_fifo_create(1, 1, 0, &ep0, &ep1) == ZX_OK) {
+          zx_handle_close(ep0);
+          zx_handle_close(ep1);
+        }
+        send_simple_response(channel, RESP_POLICY_ERROR_TRIGGERED);
+        break;
+      }
       default:
         printf("unknown request received: %d\n", rqst.type);
         break;
