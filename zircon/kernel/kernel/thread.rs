@@ -7515,6 +7515,11 @@ unsafe extern "C" fn idle_power_thread_entry(arg: *mut c_void) -> i32 {
 /// - On a secondary CPU (`IS_BOOT_CPU == false`), `PerCpu::initialize_secondary_finish()` must
 ///   have completed on this CPU, and neither `Thread::get_list_lock()` nor any
 ///   `ChainLockTransaction` may be held.
+/// - On ARM64 and RISC-V (whenever `tpidr_el1`/`tp` is updated, i.e., not already pointing to `t`
+///   on RISC-V secondary CPUs), no call to [`current_get`] or
+///   [`crate::arch_rs::get_current_thread`] may execute in the same post-inlining function as this
+///   call (before or after), because those reads use `options(pure, nomem)` and require
+///   `tpidr_el1`/`tp` to be invariant across their enclosing function.
 unsafe fn construct_first_thread<const IS_BOOT_CPU: bool>(t: *mut Thread, name: &[u8]) {
     debug_assert!(crate::arch_rs::ints_disabled());
     debug_assert!(!t.is_null() && t.is_aligned());
@@ -7536,9 +7541,12 @@ unsafe fn construct_first_thread<const IS_BOOT_CPU: bool>(t: *mut Thread, name: 
     // minimal fake arch_thread set up by early boot code (so that stack-protector
     // and safe-stack code can run), which is not a valid Thread.
     // SAFETY: Caller guarantees `t` is non-null, properly aligned to `align_of::<Thread>()`,
-    // interrupts are disabled, and early arch per-CPU / thread-pointer state is valid for this
-    // CPU; `t` was just constructed in place above and remains live while installed as this CPU's
-    // current thread.
+    // interrupts are disabled, early arch per-CPU / thread-pointer state is valid for this CPU,
+    // and on ARM64/RISC-V no `current_get` / `arch_rs::get_current_thread` executes in the
+    // caller's post-inlining function when `tpidr_el1`/`tp` is updated; `t` was just constructed
+    // in place above and remains live while installed as this CPU's current thread. Neither
+    // `construct_first_thread` nor any callee inlined into it calls `current_get` or
+    // `arch_rs::get_current_thread`, and `arch_thread_construct_first` is `#[inline(never)]`.
     unsafe { crate::arch_rs::ops::thread_construct_first(t) };
 
     let finish_init = |list_token: &mut LockToken<'_, ThreadListLockClass>| {
@@ -7602,9 +7610,16 @@ unsafe fn construct_first_thread<const IS_BOOT_CPU: bool>(t: *mut Thread, name: 
 ///
 /// # Safety
 ///
-/// Must be called at most once, on the boot CPU (`curr_cpu_num() == 0`) with interrupts disabled
-/// and early arch thread-pointer / `%gs.base` state initialized, during single-threaded early boot
-/// before global constructors, threading, or secondary CPUs are active.
+/// The caller must ensure that:
+///
+/// - This function is called at most once, on the boot CPU (`curr_cpu_num() == 0`) with interrupts
+///   disabled and early arch thread-pointer / `%gs.base` state initialized, during single-threaded
+///   early boot before global constructors, threading, or secondary CPUs are active.
+/// - On ARM64 and RISC-V, no call to [`current_get`] or [`crate::arch_rs::get_current_thread`]
+///   executes in the same post-inlining function as this call (before or after), because this
+///   updates `tpidr_el1`/`tp` while those reads use `options(pure, nomem)` (callers must isolate
+///   any post-init continuation behind an `#[inline(never)]` boundary, e.g.
+///   `lk_main_post_thread_init`).
 #[inline(never)]
 pub unsafe fn init_early() {
     debug_assert!(crate::arch_rs::curr_cpu_num() == 0);
@@ -7627,6 +7642,9 @@ pub unsafe fn init_early() {
     // `t` points to CPU 0's pinned, uninitialized `'static` `IdlePowerThread` `Thread` storage
     // inside `PerCpu`, `thread_lists_init()` and `PerCpu::initialize_boot()` have completed, and
     // we are running single-threaded on CPU 0 before global constructors or secondary CPUs.
+    // `init_early` is `#[inline(never)]` and neither it nor any callee inlined into it calls
+    // `current_get` or `arch_rs::get_current_thread`, and the caller guarantees the same for its
+    // own post-inlining function.
     unsafe { construct_first_thread::<true>(t, b"bootstrap") };
 }
 
@@ -8768,7 +8786,12 @@ pub unsafe fn accessed_fault(va: usize) -> Result<(), Status> {
 /// dereferencing the returned pointer (before then, x86-64 returns null and arm64/riscv64 return
 /// a base-shifted fake `Thread` address). On x86-64, this must not be called from early-boot code
 /// before `IA32_GS_BASE` is initialized (`post_handoff_bootstrap` on CPU 0, `secondary_entry` on
-/// APs).
+/// APs). On arm64 and riscv64, the underlying register read uses `options(pure, nomem)` for CSE,
+/// so this must not be called in the same post-inlining function as a mutating
+/// `ops::thread_construct_first` / `init_early` / `secondary_cpu_init_early` (before or after);
+/// early-boot code spanning thread-pointer installation must isolate the transition and
+/// post-install continuation behind `#[inline(never)]` boundaries or use
+/// [`crate::arch_rs::get_current_compiler_thread_pointer`].
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
@@ -8778,7 +8801,14 @@ pub fn current_get() -> *mut Thread {
     // `num_spinlocks_held`): normal kernel code runs only after early CPU bootstrap has installed
     // `%gs.base` (`post_handoff_bootstrap` on CPU 0, `secondary_entry` on APs) on x86-64 and an
     // 8-byte-aligned `tpidr_el1`/`tp` on arm64/riscv64, with `current_thread` holding either null
-    // or a properly aligned, exposed-provenance `Thread` pointer on x86-64.
+    // or a properly aligned, exposed-provenance `Thread` pointer on x86-64. On arm64 and riscv64,
+    // invariance of `tpidr_el1`/`tp` across the enclosing post-inlining function is enforced by
+    // the counterpart `# Safety` contracts on all `tpidr_el1`/`tp`-mutating `unsafe fn`s
+    // (`arch_set_current_thread`, `arch_thread_construct_first`, `ops::thread_construct_first`,
+    // `construct_first_thread`, `init_early`, and `secondary_cpu_init_early`), together with
+    // `#[inline(never)]` boundaries on `arch_thread_construct_first`, `init_early`,
+    // `secondary_cpu_init_early`, `lk_main_post_thread_init`, and
+    // `arm64_secondary_entry_post_thread_init`.
     unsafe { crate::arch_rs::get_current_thread() }
 }
 
@@ -8834,6 +8864,13 @@ pub unsafe fn current_runtime() -> DurationMono {
 ///   installed as the current thread / in `THREAD_LIST`.
 /// - `PerCpu::initialize_secondaries_begin()` and [`thread_lists_init`] must have completed on the
 ///   boot CPU, and neither `Thread::get_list_lock()` nor any `ChainLockTransaction` may be held.
+/// - On ARM64 and RISC-V (whenever `tpidr_el1`/`tp` is updated, i.e., not already pointing to
+///   `thread` on RISC-V secondary CPUs), no call to [`current_get`] or
+///   [`crate::arch_rs::get_current_thread`] may execute in the same post-inlining function as this
+///   call (before or after), because this updates `tpidr_el1`/`tp` while those reads use
+///   `options(pure, nomem)` (callers must isolate any post-init continuation behind an
+///   `#[inline(never)]` boundary, e.g. `arm64_secondary_entry_post_thread_init`).
+#[inline(never)]
 pub unsafe fn secondary_cpu_init_early(thread: *mut Thread) {
     debug_assert!(crate::arch_rs::ints_disabled());
     debug_assert!(!thread.is_null() && thread.is_aligned());
@@ -8852,6 +8889,10 @@ pub unsafe fn secondary_cpu_init_early(thread: *mut Thread) {
     // `thread` is properly aligned writable pinned storage for this secondary CPU's bootstrap
     // `Thread`, `PerCpu::initialize_secondary_finish()` just completed, `thread_lists_init()`
     // completed on CPU 0, and no locks or `ChainLockTransaction` are held.
+    // `secondary_cpu_init_early` is `#[inline(never)]`, neither it nor any callee inlined into it
+    // calls `current_get` or `arch_rs::get_current_thread` (`ktrace::kernel_object!` outlines via
+    // `#[inline(never)]` helpers), and the caller guarantees the same for its own post-inlining
+    // function when `tpidr_el1`/`tp` is updated.
     unsafe { construct_first_thread::<false>(thread, name) };
 
     // Emitting the thread metadata usually happens during Thread::Resume(), however, cpu_init

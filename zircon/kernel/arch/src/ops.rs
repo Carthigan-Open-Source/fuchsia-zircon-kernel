@@ -364,6 +364,7 @@ pub unsafe fn thread_initialize(thread: *mut crate::kernel::thread::Thread, entr
 /// # Safety
 ///
 /// The caller must ensure that:
+///
 /// - Interrupts are disabled on the calling CPU (`ints_disabled()`).
 /// - On x86-64, `%gs.base` is initialized to the calling CPU's `x86_percpu`; on ARM64 and RISC-V,
 ///   the thread pointer still points to the early-boot fake `arch_thread` (or `thread` itself on
@@ -372,11 +373,18 @@ pub unsafe fn thread_initialize(thread: *mut crate::kernel::thread::Thread, entr
 ///   constructed [`Thread`](crate::kernel::thread::Thread) dedicated to the calling CPU (not
 ///   concurrently running on another CPU) that remains live for as long as it stays installed as
 ///   the current thread.
+/// - On ARM64 and RISC-V (whenever `tpidr_el1`/`tp` is updated, i.e., not already pointing to
+///   `thread` on RISC-V secondary CPUs), no call to [`super::get_current_thread`] or
+///   [`crate::kernel::thread::current_get`] executes in the same post-inlining function as this
+///   call (before or after), because those reads use `options(pure, nomem)` and require
+///   `tpidr_el1`/`tp` to be invariant across their enclosing function (callers must isolate any
+///   post-install continuation behind an `#[inline(never)]` boundary).
 #[inline(always)]
 pub unsafe fn thread_construct_first(thread: *mut crate::kernel::thread::Thread) {
     // SAFETY: Caller guarantees interrupts are disabled, early per-CPU/thread-pointer state is
-    // valid for this CPU, and `thread` is a non-null, properly aligned, live, newly constructed
-    // `Thread` dedicated to this CPU.
+    // valid for this CPU, `thread` is a non-null, properly aligned, live, newly constructed
+    // `Thread` dedicated to this CPU, and on ARM64/RISC-V no `get_current_thread` / `current_get`
+    // call executes in the same post-inlining function when `tpidr_el1`/`tp` is updated.
     unsafe { super::arch_thread_construct_first(thread.cast()) }
 }
 

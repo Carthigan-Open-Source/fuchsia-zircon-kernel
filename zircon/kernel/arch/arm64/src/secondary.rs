@@ -220,9 +220,38 @@ pub unsafe extern "C" fn arm64_secondary_entry() {
     //   CPU.
     // - Nothing on this CPU since `arm64_secondary_start` takes `Thread::get_list_lock()` or opens
     //   a `ChainLockTransaction`.
+    // - Neither `arm64_secondary_entry` nor any function inlined into it calls `current_get()` or
+    //   `arch_get_current_thread()`: `secondary_cpu_init_early` and
+    //   `arm64_secondary_entry_post_thread_init` are both `#[inline(never)]`, and
+    //   `arm64_cpu_early_init` does not call `current_get()` (`dprintf!` outlines via
+    //   `#[inline(never)] print_dprintf_args`).
     // The CPU runs on the stack that `arm64_create_secondary_stack` set up for this start, which
     // `INIT_STACK` holds, not `thread`.
     unsafe { secondary_cpu_init_early(thread) };
+
+    // SAFETY: `arm64_cpu_early_init` and `secondary_cpu_init_early` have completed on this
+    // secondary CPU (installing its initial `Thread` in `tpidr_el1`), interrupts are disabled on
+    // its bootstrap stack, no threads run on this CPU yet, and the boot CPU's `arch_init` ran
+    // `lk_init_secondary_cpus` before starting any secondary CPU.
+    unsafe { arm64_secondary_entry_post_thread_init() };
+}
+
+/// Completes secondary CPU startup after [`secondary_cpu_init_early`] has installed the CPU's
+/// initial `Thread` in `tpidr_el1`.
+///
+/// Kept out of line from [`arm64_secondary_entry`] because [`secondary_cpu_init_early`] updates
+/// `tpidr_el1`, while [`crate::arch_rs::get_current_thread`] (`current_get()`) reads `tpidr_el1`
+/// with `options(pure, nomem)` and therefore requires `tpidr_el1` to be invariant across its
+/// enclosing post-inlining function.
+///
+/// # Safety
+///
+/// The caller must ensure this is called on a starting secondary CPU on its bootstrap stack with
+/// interrupts disabled immediately after `arm64_cpu_early_init` and `secondary_cpu_init_early`
+/// have completed (so this CPU's first `Thread` is installed and no threads run on it yet), and
+/// that the boot CPU's `arch_init` ran `lk_init_secondary_cpus` before starting any secondary CPU.
+#[inline(never)]
+unsafe fn arm64_secondary_entry_post_thread_init() {
     // Run early secondary cpu init routines up to the threading level.
     // SAFETY: This is the start-up sequence that the `SecondaryCpus` hooks below
     // `LK_INIT_LEVEL_THREADING` are written for: this CPU's first thread is installed, and the CPU
@@ -238,12 +267,12 @@ pub unsafe extern "C" fn arm64_secondary_entry() {
     arch_mp_init_percpu();
 
     let full_dump = arm64_feature_current_is_first_in_cluster();
-    // SAFETY: `arm64_cpu_early_init` above ran `arm64_feature_init` on this CPU, and with
-    // interrupts disabled and no threads running yet, this code stays on this CPU.
+    // SAFETY: Caller guarantees `arm64_cpu_early_init` ran `arm64_feature_init` on this CPU, and
+    // with interrupts disabled and no threads running yet, this code stays on this CPU.
     unsafe { arm64_feature_debug(full_dump) };
 
-    // SAFETY: This CPU runs on its bootstrap stack with interrupts disabled, once for each time it
-    // starts, and the boot CPU's `arch_init` ran `lk_init_secondary_cpus` before starting any
-    // secondary CPU.
+    // SAFETY: Caller guarantees this CPU runs on its bootstrap stack with interrupts disabled,
+    // once for each time it starts, and the boot CPU's `arch_init` ran `lk_init_secondary_cpus`
+    // before starting any secondary CPU.
     unsafe { lk_secondary_cpu_entry() };
 }

@@ -450,10 +450,11 @@ pub use zx_types::ZX_TLS_STACK_GUARD_OFFSET;
 /// Returns the current compiler thread pointer (`tpidr_el1` on arm64, `tp` on riscv64, per-CPU
 /// `X86Percpu` pointer via `%gs:0` on x86-64).
 ///
-/// On arm64 and riscv64, reads the register via inline assembly rather than
-/// `__builtin_thread_pointer()` because `llvm.thread.pointer` is `memory(none)` and would be CSE'd
-/// across `crate::kernel::thread::init_early()` when `lk_main` updates the early-boot stack guard
-/// before installing the initial `Thread`. On x86-64, reads `%gs:0` directly via inline assembly.
+/// On arm64 and riscv64, reads the register via inline assembly omitting `pure`, `readonly`, and
+/// `nomem` so each call reads the register afresh and is never CSE'd or reordered across
+/// early-boot [`ops::thread_construct_first`] (for example when `lk_main` updates the early-boot
+/// stack guard before installing the initial `Thread`). Hot-path callers should use
+/// [`get_current_thread`] instead. On x86-64, reads `%gs:0` directly via inline assembly.
 ///
 /// Because x86-64 returns the calling CPU's per-CPU pointer rather than a per-thread pointer,
 /// dereferencing the returned pointer on x86-64 requires interrupts or preemption/CPU migration to
@@ -492,14 +493,22 @@ pub unsafe fn get_current_compiler_thread_pointer() -> *mut u8 {
 ///   provenance.
 /// - On arm64 and riscv64, `tpidr_el1`/`tp` holds an at-least-8-byte-aligned thread pointer
 ///   location (`arch_thread::thread_pointer_location` or the early-boot thread-ABI handoff
-///   region).
+///   region), and `tpidr_el1`/`tp` is invariant across the enclosing post-inlining function: this
+///   function must not execute in the same post-inlining function as a mutating
+///   [`ops::thread_construct_first`] (before or after), because those reads use
+///   `options(pure, nomem)` and LLVM may CSE repeated reads or hoist a single post-install read
+///   above an inlined register write. Early-boot code spanning a thread-pointer transition must
+///   either isolate both the transition and any post-install continuation behind
+///   `#[inline(never)]` boundaries or use [`get_current_compiler_thread_pointer`].
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
 #[inline(always)]
 pub unsafe fn get_current_thread() -> *mut Thread {
     // SAFETY: Caller guarantees `%gs.base` / `tpidr_el1` / `tp` initialization and alignment
-    // invariants for the calling CPU.
+    // invariants for the calling CPU, and on arm64/riscv64 guarantees `tpidr_el1`/`tp` is
+    // invariant across the enclosing post-inlining function (discharging the
+    // `options(pure, nomem)` non-mutating-scope precondition of `arch_get_current_thread`).
     unsafe { arch_get_current_thread() }
 }
 

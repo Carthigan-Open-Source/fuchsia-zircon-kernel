@@ -140,7 +140,10 @@ pub unsafe extern "C" fn lk_main(handoff: *mut PhysHandoff) -> ! {
 
     // SAFETY: `lk_main` executes once on CPU 0 with interrupts disabled during single-threaded
     // early boot before global constructors, threading, or secondary CPUs are active, with early
-    // arch thread-pointer / `%gs.base` state initialized by early boot code.
+    // arch thread-pointer / `%gs.base` state initialized by early boot code. `lk_main` reads the
+    // early thread pointer via `get_current_compiler_thread_pointer()` (not `current_get()`) and
+    // isolates all post-init code in `#[inline(never)] lk_main_post_thread_init`, so neither
+    // `current_get()` nor `arch_rs::get_current_thread()` executes in `lk_main`.
     unsafe {
         // get us into some sort of thread context so Thread::Current works.
         thread::init_early();
@@ -152,9 +155,10 @@ pub unsafe extern "C" fn lk_main(handoff: *mut PhysHandoff) -> ! {
 /// Completes `lk_main` after `thread::init_early()` has installed the boot CPU's initial `Thread`
 /// in the architectural thread-pointer register.
 ///
-/// Kept out of line from `lk_main` because `thread::init_early()` updates `tpidr_el1` / `tp`, while
-/// LLVM models `__builtin_thread_pointer()` (`llvm.thread.pointer`) as `speculatable` and
-/// `memory(none)` within a single function.
+/// Kept out of line from `lk_main` because `thread::init_early()` updates `tpidr_el1` / `tp`,
+/// while both C++ `__builtin_thread_pointer()` (`llvm.thread.pointer`) and Rust
+/// `arch_rs::get_current_thread()` (`options(pure, nomem)`) assume `tpidr_el1` / `tp` is invariant
+/// within a single function.
 ///
 /// # Safety
 ///

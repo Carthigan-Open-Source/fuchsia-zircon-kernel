@@ -129,54 +129,78 @@ unsafe extern "C" {
 // LINT.IfChange(riscv64_current_thread)
 /// Returns the current compiler thread pointer (`tp`).
 ///
-/// Reads `tp` via inline assembly rather than `__builtin_thread_pointer()` because
-/// `llvm.thread.pointer` is `memory(none)` and could be CSE'd across `arch_set_current_thread`
-/// or context switches (for example when `lk_main` updates the early-boot stack guard before
-/// installing the initial `Thread`).
+/// Reads `tp` via inline assembly omitting `pure`, `readonly`, and `nomem` so each call reads the
+/// register afresh and is never CSE'd or reordered across early-boot [`arch_set_current_thread`]
+/// (for example when `lk_main` updates the early-boot stack guard before installing the initial
+/// `Thread`, or when [`arch_thread_construct_first`] inspects the early-boot thread pointer).
+/// Hot-path callers should use [`arch_get_current_thread`] instead.
 ///
 /// # Safety
 ///
 /// Matches the cross-architecture [`crate::arch_rs::api::ArchGetCurrentCompilerThreadPointerFn`]
-/// contract; on riscv64, `tp` must be initialized for the calling hart (true from early boot
-/// onward, before any riscv64 kernel Rust runs).
+/// contract; on riscv64, the caller must ensure `tp` is initialized for the calling hart (true
+/// from early boot onward, before any riscv64 kernel Rust runs).
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
 #[inline(always)]
 pub unsafe fn arch_get_current_compiler_thread_pointer() -> *mut u8 {
     let tp: usize;
-    // SAFETY: Reads `tp`, the kernel compiler thread-pointer register on riscv64, without writing
-    // memory (`readonly`) or side effects (`pure`). Omitting `nomem` ensures loads are never CSE'd
-    // or reordered across `arch_set_current_thread` or context switches (which are modeled as
-    // writing memory), while avoiding a full compiler write barrier and permitting CSE across
-    // read-only stretches.
+    // SAFETY: Caller guarantees `tp` is initialized for the calling hart. Reading `tp` into an
+    // output register does not touch the stack (`nostack`) or flags (`preserves_flags`). Omitting
+    // `pure`, `readonly`, and `nomem` ensures each call reads `tp` afresh and is never CSE'd or
+    // reordered across `arch_set_current_thread`.
     unsafe {
-        core::arch::asm!(
-            "mv {}, tp",
-            out(reg) tp,
-            options(pure, readonly, nostack, preserves_flags),
-        );
+        core::arch::asm!("mv {}, tp", out(reg) tp, options(nostack, preserves_flags));
     }
     core::ptr::with_exposed_provenance_mut(tp)
 }
 
 /// Returns the current thread pointer out of the CPU-local thread context pointer in `tp`.
 ///
+/// Uses `options(pure, nomem, nostack, preserves_flags)` to match C++
+/// `__builtin_thread_pointer()` (`llvm.thread.pointer`, which is `memory(none)`), allowing LLVM
+/// to CSE repeated `mv ..., tp` reads across memory writes, atomics, and calls. Because `tp` is
+/// per-thread and preserved across context switches and hart migrations, its value is invariant
+/// for any running thread once [`arch_thread_construct_first`] has installed it.
+///
 /// During early boot (before [`arch_thread_construct_first`]), `tp` points to a fake
 /// `arch_thread` region, so the returned pointer is a base-shifted fake `Thread` address.
 ///
 /// # Safety
 ///
-/// `tp` must be initialized to an at-least-8-byte-aligned thread pointer location (either a
-/// `Thread`'s `arch.thread_pointer_location` or the early-boot thread-ABI handoff region).
+/// The caller must ensure that:
+///
+/// - `tp` is initialized to an at-least-8-byte-aligned thread pointer location (either a
+///   `Thread`'s `arch.thread_pointer_location` or the early-boot thread-ABI handoff region).
+/// - `tp` is invariant across the enclosing post-inlining function: this function must not execute
+///   in the same function/inlining scope as [`arch_set_current_thread`] or a mutating
+///   [`arch_thread_construct_first`] (before or after), because `options(pure, nomem)` permits
+///   LLVM both to CSE repeated reads across calls and to hoist a single post-install read above an
+///   inlined `mv tp, ...`. Early-boot code spanning `arch_set_current_thread` must either isolate
+///   both the transition and any post-install continuation behind `#[inline(never)]` boundaries or
+///   use [`arch_get_current_compiler_thread_pointer`].
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
 #[inline(always)]
 pub unsafe fn arch_get_current_thread() -> *mut Thread {
     // Use the cpu local thread context pointer to store current_thread.
-    // SAFETY: Caller guarantees `tp` is initialized for the calling hart.
-    let tp = unsafe { arch_get_current_compiler_thread_pointer() };
+    let tp_addr: usize;
+    // SAFETY: Caller guarantees `tp` is initialized for the calling hart and is invariant across
+    // the enclosing post-inlining function (neither preceded nor followed by
+    // `arch_set_current_thread` or a mutating `arch_thread_construct_first` in the same inlining
+    // scope). `tp` is per-thread and preserved across context switches and hart migrations, so
+    // reading it has no memory dependencies (`pure, nomem`) and does not touch the stack or flags
+    // (`nostack, preserves_flags`).
+    unsafe {
+        core::arch::asm!(
+            "mv {}, tp",
+            out(reg) tp_addr,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    let tp = core::ptr::with_exposed_provenance_mut::<u8>(tp_addr);
     // SAFETY: Caller guarantees `tp` is at least 8-byte aligned (true for both `Thread` and
     // early-boot `ArchTempThreadAbi`), and `THREAD_POINTER_LOCATION_OFFSET` is statically asserted
     // to be a multiple of 8. Hinting alignment on `tp` before subtracting lets LLVM eliminate
@@ -192,26 +216,33 @@ pub unsafe fn arch_get_current_thread() -> *mut Thread {
 ///
 /// # Safety
 ///
-/// The caller must ensure that interrupts are disabled on the calling hart and `t` is non-null,
-/// properly aligned to `align_of::<Thread>()`, and points to a live (not freed), valid `Thread`
-/// dedicated to the calling hart (not concurrently running on another hart) whose thread-ABI
-/// fields (`stack_guard`, `unsafe_sp`) are set (with `stack_guard` matching the calling hart's
-/// current stack guard if any active stack frame performs a stack-protector check on return, and
-/// `unsafe_sp` matching the calling hart's current `unsafe_sp` if safe-stack is enabled) and that
-/// remains live while installed in `tp`, since code reads them through the thread pointer from
-/// then on.
+/// The caller must ensure that:
+///
+/// - Interrupts are disabled on the calling hart.
+/// - `t` is non-null, properly aligned to `align_of::<Thread>()`, and points to a live (not
+///   freed), valid `Thread` dedicated to the calling hart (not concurrently running on another
+///   hart) whose thread-ABI fields (`stack_guard`, `unsafe_sp`) are set (with `stack_guard`
+///   matching the calling hart's current stack guard if any active stack frame performs a
+///   stack-protector check on return, and `unsafe_sp` matching the calling hart's current
+///   `unsafe_sp` if safe-stack is enabled) and that remains live while installed in `tp`, since
+///   code reads them through the thread pointer from then on.
+/// - No call to [`arch_get_current_thread`] or [`crate::kernel::thread::current_get`] executes in
+///   the same post-inlining function as this call (before or after), because those reads use
+///   `options(pure, nomem)` and require `tp` to be invariant across their enclosing function.
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
 #[inline(always)]
 unsafe fn arch_set_current_thread(t: *mut Thread) {
     let tp = t.wrapping_byte_add(THREAD_POINTER_LOCATION_OFFSET).expose_provenance();
-    // SAFETY: Caller guarantees interrupts are disabled and `t` is a non-null, properly aligned,
-    // live `Thread` dedicated to this hart whose `stack_guard` and `unsafe_sp` (matching active
-    // frames) are initialized and that remains live while installed in `tp`. The block omits
-    // `nomem` and `readonly` to prevent compiler reordering across the setting, ensuring all
-    // previous stores to `t` (e.g., initialization) have completed before installation and
-    // subsequent `arch_get_current_compiler_thread_pointer` reads observe the new `tp`.
+    // SAFETY: Caller guarantees interrupts are disabled, `t` is a non-null, properly aligned, live
+    // `Thread` dedicated to this hart whose `stack_guard` and `unsafe_sp` (matching active frames)
+    // are initialized and that remains live while installed in `tp`, and no
+    // `arch_get_current_thread` / `current_get` call executes in the same post-inlining function.
+    // The block omits `pure`, `nomem`, and `readonly` to prevent compiler reordering across the
+    // setting, ensuring all previous stores to `t` (e.g., initialization) have completed before
+    // installation and subsequent `arch_get_current_compiler_thread_pointer` reads observe the new
+    // `tp`.
     unsafe {
         core::arch::asm!("mv tp, {tp}", tp = in(reg) tp, options(nostack, preserves_flags));
     }
@@ -324,11 +355,21 @@ pub unsafe extern "C" fn arch_thread_initialize(
 ///
 /// # Safety
 ///
-/// Interrupts must be disabled on the calling hart, `tp` must still point to the early-boot fake
-/// `arch_thread` (or `thread` itself on secondary harts), and `thread` must be non-null, properly
-/// aligned to `align_of::<Thread>()`, and point to a live, newly constructed `Thread` dedicated to
-/// the calling hart (not concurrently running on another hart) that remains live while installed as
-/// the current thread.
+/// The caller must ensure that:
+///
+/// - Interrupts are disabled on the calling hart.
+/// - `tp` still points to the early-boot fake `arch_thread` (or `thread` itself on secondary
+///   harts).
+/// - `thread` is non-null, properly aligned to `align_of::<Thread>()`, and points to a live, newly
+///   constructed `Thread` dedicated to the calling hart (not concurrently running on another hart)
+///   that remains live while installed as the current thread.
+/// - Whenever `tp` is updated (i.e., when `tp` does not already point to `thread`, as on the boot
+///   hart), no call to [`arch_get_current_thread`] or [`crate::kernel::thread::current_get`]
+///   executes in the same post-inlining function as this call (before or after), because those
+///   reads use `options(pure, nomem)` and require `tp` to be invariant across their enclosing
+///   function (callers must isolate any post-install continuation behind an `#[inline(never)]`
+///   boundary).
+#[inline(never)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_thread_construct_first(thread: *mut core::ffi::c_void) {
     // Note: the C++ this replaced was annotated `__NO_SAFESTACK`, which suppresses both
@@ -343,9 +384,17 @@ pub unsafe extern "C" fn arch_thread_construct_first(thread: *mut core::ffi::c_v
     // In the case of the boot CPU, `initial` doesn't actually point to real
     // memory yet; in the case of secondaries though, `initial` will already
     // be `thread` and set at the thread pointer (during riscv64_secondary_start()).
+    // Read `tp` via `arch_get_current_compiler_thread_pointer()` (which omits `pure`, `readonly`,
+    // and `nomem`) rather than `arch_get_current_thread()` so this early-boot read is never CSE'd
+    // or reordered across `arch_set_current_thread()`. Keeping `arch_thread_construct_first`
+    // `#[inline(never)]` additionally prevents `arch_set_current_thread()` from inlining into
+    // callers where LLVM could otherwise hoist a single post-install `pure, nomem`
+    // `arch_get_current_thread()` read above `mv tp, ...`.
     // SAFETY: Caller guarantees `tp` points to the 8-byte-aligned early-boot thread-ABI handoff
     // region (boot hart) or `thread`'s `thread_pointer_location` (secondary harts).
-    let initial: *mut core::ffi::c_void = unsafe { arch_get_current_thread() }.cast();
+    let initial: *mut core::ffi::c_void = unsafe { arch_get_current_compiler_thread_pointer() }
+        .wrapping_byte_sub(THREAD_POINTER_LOCATION_OFFSET)
+        .cast();
     if initial == thread {
         return;
     }
@@ -374,7 +423,10 @@ pub unsafe extern "C" fn arch_thread_construct_first(thread: *mut core::ffi::c_v
     // SAFETY: Caller guarantees interrupts are disabled and `thread` is a non-null, properly
     // aligned, live `Thread` dedicated to this hart that remains live while installed;
     // `stack_guard` and `unsafe_sp` were copied from the calling hart's current thread-ABI region
-    // above so they match any active frames.
+    // above so they match any active frames. `arch_thread_construct_first` is `#[inline(never)]`
+    // and does not call `arch_get_current_thread` or `current_get` (reading `tp` only via
+    // `arch_get_current_compiler_thread_pointer`), so no `pure, nomem` `tp` read executes in the
+    // same post-inlining function.
     unsafe { arch_set_current_thread(thread.cast()) };
     BOOT_THREAD_CONSTRUCTED.store(true, Ordering::Release);
 }
