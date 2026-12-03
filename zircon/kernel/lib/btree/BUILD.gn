@@ -32,6 +32,7 @@ if (toolchain_environment == "kernel") {
       "src/global_slab_allocator.rs",
       "src/mod.rs",
       "src/node.rs",
+      "src/tree.rs",
       "src/util.rs",
     ]
     deps = [
@@ -49,9 +50,13 @@ if (toolchain_environment == "kernel") {
     sources = [
       "src/mod.rs",
       "src/node.rs",
+      "src/tree.rs",
       "src/util.rs",
     ]
-    deps = [ "//zircon/system/ulib/fbl/rust:fbl" ]
+    deps = [
+      "//third_party/rust_crates:rand",
+      "//zircon/system/ulib/fbl/rust:fbl",
+    ]
   }
 }
 

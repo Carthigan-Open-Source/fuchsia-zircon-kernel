@@ -221,13 +221,19 @@ impl<N: Copy> PathTracker<N> {
         self.next += 1;
         self.nodes = self.next;
     }
-    pub fn pop(&mut self) -> Position<N> {
+    pub fn try_pop(&mut self) -> Option<Position<N>> {
         // One compare: an empty path wraps to u32::MAX, and the proven `i < MAX_PATH` makes the
         // array access below check-free.
         let i = self.next.wrapping_sub(1);
-        assert!(i < MAX_PATH as u32, "missing ancestor");
-        self.next = i;
-        self.path[i as usize]
+        if i < MAX_PATH as u32 {
+            self.next = i;
+            Some(self.path[i as usize])
+        } else {
+            None
+        }
+    }
+    pub fn pop(&mut self) -> Position<N> {
+        self.try_pop().expect("missing ancestor")
     }
     pub fn is_full(&self) -> bool {
         self.nodes as usize == Self::MAX_PATH
@@ -404,6 +410,7 @@ mod tests {
     fn path_tracker_push_pop_reset() {
         for mut tracker in [PathTracker::<u32>::new(), PathTracker::<u32>::default()] {
             assert!(!tracker.is_full());
+            assert!(tracker.try_pop().is_none());
 
             for i in 0..PathTracker::<u32>::MAX_PATH as u32 {
                 tracker.push(Position { node: Some(i), index: i * 10 });
@@ -415,14 +422,16 @@ mod tests {
                 assert_eq!(pos.node, Some(i));
                 assert_eq!(pos.index, i * 10);
             }
+            assert!(tracker.try_pop().is_none());
 
             tracker.reset_path();
             assert!(tracker.is_full());
             for i in (0..PathTracker::<u32>::MAX_PATH as u32).rev() {
-                let pos = tracker.pop();
+                let pos = tracker.try_pop().expect("reset path holds all pushed entries");
                 assert_eq!(pos.node, Some(i));
                 assert_eq!(pos.index, i * 10);
             }
+            assert!(tracker.try_pop().is_none());
         }
     }
 
