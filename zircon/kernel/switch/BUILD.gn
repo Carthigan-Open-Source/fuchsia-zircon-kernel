@@ -29,8 +29,7 @@ declare_args() {
 
   # Enable cmpctmalloc debug fills (free fill 0x77, alloc fill 0x99, padding
   # fill 0x55) to detect use-after-free and heap corruption.
-  # Force-enabled on riscv64 to track https://fxbug.dev/404291515.
-  cmpct_debug = zircon_cpu == "riscv64"
+  cmpct_debug = false
 
   # **NOTE: _For experimental use only._** This gives a list of
   # compiler_config() labels to include first in the kernel's compilation

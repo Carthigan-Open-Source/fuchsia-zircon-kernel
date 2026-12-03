@@ -325,7 +325,7 @@ bitflags! {
 
 use debug_fill::*;
 
-#[cfg(all(not(feature = "userspace"), any(feature = "cmpct_debug", lk_debuglevel_gt2)))]
+#[cfg(not(feature = "userspace"))]
 mod debug_fill {
     use core::ffi::c_void;
     use core::mem::size_of;
@@ -335,7 +335,8 @@ mod debug_fill {
 
     use super::{Free, Header};
 
-    /// TODO(https://fxbug.dev/404291515): Enable on riscv to track down heap corruption.
+    const ENABLED: bool = cfg!(any(feature = "cmpct_debug", lk_debuglevel_gt2));
+
     const ALLOC_FILL: u8 = 0x99;
     const FREE_FILL: u8 = 0x77;
     const PADDING_FILL: u8 = 0x55;
@@ -387,6 +388,9 @@ mod debug_fill {
     #[sanitize(address = "off")]
     #[inline]
     pub(super) unsafe fn fill_free_area(free_area: *mut Free, size: usize) {
+        if !ENABLED {
+            return;
+        }
         // SAFETY: Caller guarantees `free_area` is valid for `size` bytes.
         unsafe {
             ptr::write_bytes(free_area.add(1).cast::<u8>(), FREE_FILL, size - size_of::<Free>());
@@ -402,6 +406,9 @@ mod debug_fill {
     #[sanitize(address = "off")]
     #[inline]
     pub(super) unsafe fn fill_alloc_area(result: *mut c_void, size: usize, rounded_up: usize) {
+        if !ENABLED {
+            return;
+        }
         // SAFETY: Caller guarantees `result` is valid for `rounded_up - size_of::<Header>()` bytes.
         unsafe {
             check_free_fill(result, size);
@@ -416,11 +423,13 @@ mod debug_fill {
 
     #[inline]
     pub(super) fn on_init() {
-        kprintln!("CMPCT: Enabling debug");
+        if ENABLED {
+            kprintln!("CMPCT: Enabling debug");
+        }
     }
 }
 
-#[cfg(not(all(not(feature = "userspace"), any(feature = "cmpct_debug", lk_debuglevel_gt2))))]
+#[cfg(feature = "userspace")]
 mod debug_fill {
     use core::ffi::c_void;
 
