@@ -4,18 +4,49 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! The `#[check_cpp_layout]` attribute macro for the Rust definitions of the boot
-//! option types.
+//! The `#[boot_options]` attribute macro for the `BootOptions` struct, and
+//! the `#[check_cpp_layout]` one for it and the types of its options.
+
+use std::cmp::Ordering;
+use std::mem;
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{ToTokens, quote, quote_spanned};
 use syn::parse::{Nothing, Parse, ParseStream};
+use syn::punctuated::Punctuated;
 use syn::token::Paren;
 use syn::{
-    Attribute, Fields, Generics, Ident, Item, ItemEnum, ItemStruct, parenthesized,
-    parse_macro_input,
+    Attribute, Field, Fields, Generics, Ident, Item, ItemEnum, ItemStruct, LitStr, Token,
+    Visibility, braced, parenthesized, parse_macro_input,
 };
+
+/// Defines the `BootOptions` struct.
+///
+/// Each field represents a boot option and must be annotated with
+///
+/// ```ignore
+/// #[option($name)]
+/// ```
+///
+/// where `$name` is the name of the option as spelled on the kernel command
+/// line, which consists of non-empty, `.`-delimited components.
+///
+/// An option is specific to an architecture if its field is subject to
+/// `#[cfg(target_arch = "...")]`, in which case the second `.`-delimited
+/// component of its name must be `arm64`, `riscv64`, or `x86` accordingly,
+/// and the name of its field must have that as a prefix (e.g., `arm64_*`).
+/// No other option may be so named.
+///
+/// The options must be listed in order: first those common to all
+/// architectures, in alphabetical order by name; then those specific to
+/// arm64, riscv64, and x86 in turn, each architecture's being in alphabetical
+/// order by name.
+#[proc_macro_attribute]
+pub fn boot_options(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let Nothing = parse_macro_input!(attr as Nothing);
+    parse_macro_input!(item as BootOptions).into_token_stream().into()
+}
 
 /// Statically asserts that a struct or enum has the layout of its C++
 /// counterpart, which is the bindgen-generated type of the same name in
@@ -289,13 +320,559 @@ impl ToTokens for LayoutChecked {
     }
 }
 
+/// The architectures that a boot option applies to. The order is that in
+/// which options are listed.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Arch {
+    /// All of them.
+    Common,
+    Arm64,
+    Riscv64,
+    X86,
+}
+
+impl Arch {
+    /// Returns the name of the architecture as it appears in the names of
+    /// the options specific to it, if it is a specific architecture.
+    fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Common => None,
+            Self::Arm64 => Some("arm64"),
+            Self::Riscv64 => Some("riscv64"),
+            Self::X86 => Some("x86"),
+        }
+    }
+}
+
+impl Parse for Arch {
+    /// Parses the arguments of a `#[cfg(target_arch = "...")]` attribute.
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let key: Ident = input.parse()?;
+        if key != "target_arch" {
+            return Err(syn::Error::new_spanned(key, "expected `target_arch`"));
+        }
+        input.parse::<Token![=]>()?;
+        let target_arch: LitStr = input.parse()?;
+        match target_arch.value().as_str() {
+            "aarch64" => Ok(Self::Arm64),
+            "riscv64" => Ok(Self::Riscv64),
+            "x86_64" => Ok(Self::X86),
+            _ => Err(syn::Error::new_spanned(target_arch, "unsupported `target_arch`")),
+        }
+    }
+}
+
+/// A field of the `BootOptions` struct, which defines a boot option.
+struct BootOption {
+    /// The field, less its `#[option]` attribute.
+    field: Field,
+
+    /// The name of the option, as spelled on the kernel command line.
+    name: LitStr,
+
+    /// The architectures that the option applies to.
+    arch: Arch,
+}
+
+impl Parse for BootOption {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let mut field = input.call(Field::parse_named)?;
+
+        let name = {
+            let (option_attrs, attrs): (Vec<_>, Vec<_>) = mem::take(&mut field.attrs)
+                .into_iter()
+                .partition(|attr| attr.path().is_ident("option"));
+            field.attrs = attrs;
+            match option_attrs.as_slice() {
+                [attr] => attr.parse_args::<LitStr>()?,
+                [] => {
+                    return Err(syn::Error::new_spanned(&field, "missing `#[option]` attribute"));
+                }
+                [_, extra, ..] => {
+                    return Err(syn::Error::new_spanned(extra, "duplicate `#[option]` attribute"));
+                }
+            }
+        };
+
+        let arch = {
+            let cfgs: Vec<_> =
+                field.attrs.iter().filter(|attr| attr.path().is_ident("cfg")).collect();
+            match cfgs.as_slice() {
+                [] => Arch::Common,
+                [cfg] => cfg.parse_args::<Arch>()?,
+                [_, extra, ..] => {
+                    return Err(syn::Error::new_spanned(extra, "multiple `#[cfg]` attributes"));
+                }
+            }
+        };
+
+        if let Some(arch) = arch.name() {
+            let val = name.value();
+            let mut parts = val.split('.');
+            let valid = matches!(
+                (parts.next(), parts.next(), parts.next()),
+                (Some(first), Some(second), Some(third))
+                    if !first.is_empty() && second == arch && !third.is_empty()
+            );
+            if !valid {
+                return Err(syn::Error::new_spanned(
+                    &name,
+                    format!("options specific to {arch} must be named \"*.{arch}.*\""),
+                ));
+            }
+            let ident = field.ident.as_ref().expect("a named field");
+            if !ident.to_string().starts_with(&format!("{arch}_")) {
+                return Err(syn::Error::new_spanned(
+                    ident,
+                    format!("fields of options specific to {arch} must be named `{arch}_*`"),
+                ));
+            }
+        }
+
+        let val = name.value();
+
+        // An option common to all architectures is not named as one specific
+        // to an architecture would be, which further means that no two
+        // options across the groups share a name.
+        if arch == Arch::Common
+            && let Some(second) = val.split('.').nth(1)
+            && [Arch::Arm64, Arch::Riscv64, Arch::X86].iter().any(|arch| arch.name() == Some(second))
+        {
+            return Err(syn::Error::new_spanned(
+                &name,
+                format!("options named \"*.{second}.*\" must be specific to {second}"),
+            ));
+        }
+
+        if val.split('.').any(str::is_empty) {
+            return Err(syn::Error::new_spanned(
+                &name,
+                "option names must consist of non-empty, `.`-delimited components",
+            ));
+        }
+        Ok(Self { field, name, arch })
+    }
+}
+
+impl ToTokens for BootOption {
+    fn to_tokens(&self, tokens: &mut TokenStream2) {
+        self.field.to_tokens(tokens);
+    }
+}
+
+/// The definition of the `BootOptions` struct.
+struct BootOptions {
+    /// The attributes of the struct.
+    attrs: Vec<Attribute>,
+
+    /// The visibility of the struct.
+    vis: Visibility,
+
+    /// The name of the struct.
+    ident: Ident,
+
+    /// The fields of the struct, in order.
+    options: Punctuated<BootOption, Token![,]>,
+}
+
+impl Parse for BootOptions {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let attrs = input.call(Attribute::parse_outer)?;
+        let vis = input.parse()?;
+        input.parse::<Token![struct]>()?;
+        let ident = input.parse()?;
+        let content;
+        braced!(content in input);
+        let options = content.parse_terminated(BootOption::parse, Token![,])?;
+
+        // Options are ordered by architecture and then by name.
+        for (prev, option) in options.iter().zip(options.iter().skip(1)) {
+            match option.arch.cmp(&prev.arch) {
+                Ordering::Less => {
+                    return Err(syn::Error::new_spanned(
+                        &option.name,
+                        "options must be grouped by architecture, in the order of those common \
+                         to all architectures, arm64, riscv64, and x86",
+                    ));
+                }
+                Ordering::Equal if option.name.value() <= prev.name.value() => {
+                    return Err(syn::Error::new_spanned(
+                        &option.name,
+                        format!(
+                            "options must be listed in alphabetical order: \
+                             \"{}\" follows \"{}\"",
+                            option.name.value(),
+                            prev.name.value(),
+                        ),
+                    ));
+                }
+                Ordering::Equal | Ordering::Greater => {}
+            }
+        }
+
+        Ok(Self { attrs, vis, ident, options })
+    }
+}
+
+impl ToTokens for BootOptions {
+    fn to_tokens(&self, tokens: &mut TokenStream2) {
+        let Self { attrs, vis, ident, options } = self;
+        tokens.extend(quote! {
+            #(#attrs)*
+            #vis struct #ident {
+                #options
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Returns the result of applying `#[boot_options]` to the given item.
+    fn apply_macro(item: TokenStream2) -> syn::Result<TokenStream2> {
+        syn::parse2::<BootOptions>(item).map(|item| item.to_token_stream())
+    }
+
     /// Returns the result of applying `#[check_cpp_layout]` to the given item.
     fn apply_check_cpp_layout(item: TokenStream2) -> syn::Result<TokenStream2> {
         syn::parse2::<LayoutChecked>(item).map(|item| item.to_token_stream())
+    }
+
+    #[test]
+    fn option_attributes_are_removed() {
+        let expanded = apply_macro(quote! {
+            pub struct BootOptions {
+                /// Docs for `a.a`.
+                #[option("a.a")]
+                pub a_a: u8,
+
+                /// Docs for `a.b`.
+                #[option("a.b")]
+                pub a_b: bool,
+
+                /// Docs for `kernel.arm64.b`.
+                #[cfg(target_arch = "aarch64")]
+                #[option("kernel.arm64.b")]
+                pub arm64_b: bool,
+
+                /// Docs for `kernel.x86.a`.
+                #[cfg(target_arch = "x86_64")]
+                #[option("kernel.x86.a")]
+                pub x86_a: bool,
+            }
+        })
+        .unwrap();
+        let expected = quote! {
+            pub struct BootOptions {
+                /// Docs for `a.a`.
+                pub a_a: u8,
+
+                /// Docs for `a.b`.
+                pub a_b: bool,
+
+                /// Docs for `kernel.arm64.b`.
+                #[cfg(target_arch = "aarch64")]
+                pub arm64_b: bool,
+
+                /// Docs for `kernel.x86.a`.
+                #[cfg(target_arch = "x86_64")]
+                pub x86_a: bool,
+            }
+        };
+        assert_eq!(expanded.to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn missing_option_attributes_are_rejected() {
+        let err = apply_macro(quote! {
+            struct BootOptions {
+                /// Docs for `foo.bar`.
+                #[option("foo.bar")]
+                pub foo_bar: u8,
+
+                /// Docs for `foo.baz`.
+                pub foo_baz: u32,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "missing `#[option]` attribute");
+    }
+
+    #[test]
+    fn duplicate_option_attributes_are_rejected() {
+        let err = apply_macro(quote! {
+            struct BootOptions {
+                /// Docs for `foo.bar`.
+                #[option("foo.bar")]
+                #[option("foo.baz")]
+                pub foo_bar: u8,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "duplicate `#[option]` attribute");
+    }
+
+    #[test]
+    fn unordered_options_are_rejected() {
+        let err = apply_macro(quote! {
+            struct BootOptions {
+                /// Docs for `foo.baz`.
+                #[option("foo.baz")]
+                pub foo_baz: u8,
+
+                /// Docs for `foo.bar`.
+                #[option("foo.bar")]
+                pub foo_bar: u8,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "options must be listed in alphabetical order: \"foo.bar\" follows \"foo.baz\""
+        );
+    }
+
+    #[test]
+    fn repeated_options_are_rejected() {
+        let err = apply_macro(quote! {
+            struct BootOptions {
+                /// Docs for `foo.bar`.
+                #[option("foo.bar")]
+                pub foo_bar: u8,
+
+                /// Docs for `foo.bar`.
+                #[option("foo.bar")]
+                pub foo_bar2: u8,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "options must be listed in alphabetical order: \"foo.bar\" follows \"foo.bar\""
+        );
+    }
+
+    #[test]
+    fn unordered_architecture_specific_options_are_rejected() {
+        let err = apply_macro(quote! {
+            struct BootOptions {
+                /// Docs for `foo.bar`.
+                #[option("foo.bar")]
+                pub foo_bar: u8,
+
+                /// Docs for `kernel.x86.b`.
+                #[cfg(target_arch = "x86_64")]
+                #[option("kernel.x86.b")]
+                pub x86_b: u8,
+
+                /// Docs for `kernel.x86.a`.
+                #[cfg(target_arch = "x86_64")]
+                #[option("kernel.x86.a")]
+                pub x86_a: u8,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "options must be listed in alphabetical order: \"kernel.x86.a\" follows \"kernel.x86.b\""
+        );
+    }
+
+    #[test]
+    fn architecture_specific_options_are_named_by_second_component() {
+        apply_macro(quote! {
+            struct BootOptions {
+                /// Docs for `foo.x86.bar`.
+                #[cfg(target_arch = "x86_64")]
+                #[option("foo.x86.bar")]
+                pub x86_foo: u8,
+            }
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn misnamed_architecture_specific_fields_are_rejected() {
+        let err = apply_macro(quote! {
+            struct BootOptions {
+                /// Docs for `kernel.x86.foo`.
+                #[cfg(target_arch = "x86_64")]
+                #[option("kernel.x86.foo")]
+                pub foo: u8,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "fields of options specific to x86 must be named `x86_*`");
+    }
+
+    #[test]
+    fn misnamed_architecture_specific_options_are_rejected() {
+        for (target_arch, arch) in [("aarch64", "arm64"), ("riscv64", "riscv64"), ("x86_64", "x86")]
+        {
+            for bad_name in [
+                "kernel.foo".to_string(),
+                format!("kernel.{arch}"),
+                format!(".{arch}.foo"),
+                format!("kernel.{arch}."),
+            ] {
+                let err = apply_macro(quote! {
+                    struct BootOptions {
+                        /// Docs for `kernel.foo`.
+                        #[cfg(target_arch = #target_arch)]
+                        #[option(#bad_name)]
+                        pub foo: u8,
+                    }
+                })
+                .unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!("options specific to {arch} must be named \"*.{arch}.*\"")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn common_options_named_as_architecture_specific_are_rejected() {
+        for arch in ["arm64", "riscv64", "x86"] {
+            let name = format!("kernel.{arch}.foo");
+            let err = apply_macro(quote! {
+                struct BootOptions {
+                    /// Docs for `kernel.$arch.foo`.
+                    #[option(#name)]
+                    pub foo: u8,
+                }
+            })
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("options named \"*.{arch}.*\" must be specific to {arch}")
+            );
+        }
+    }
+
+    #[test]
+    fn option_names_with_empty_components_are_rejected() {
+        const MESSAGE: &str = "option names must consist of non-empty, `.`-delimited components";
+
+        for bad_name in ["", ".foo", "foo.", "kernel..foo"] {
+            let err = apply_macro(quote! {
+                struct BootOptions {
+                    /// Docs for `foo`.
+                    #[option(#bad_name)]
+                    pub foo: u8,
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), MESSAGE, "{bad_name:?}");
+        }
+
+        for bad_name in ["kernel.x86.foo.", "kernel.x86.foo..bar"] {
+            let err = apply_macro(quote! {
+                struct BootOptions {
+                    /// Docs for `kernel.x86.foo`.
+                    #[cfg(target_arch = "x86_64")]
+                    #[option(#bad_name)]
+                    pub x86_foo: u8,
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), MESSAGE, "{bad_name:?}");
+        }
+    }
+
+    #[test]
+    fn unsupported_cfgs_are_rejected() {
+        let err = apply_macro(quote! {
+            struct BootOptions {
+                /// Docs for `kernel.foo`.
+                #[cfg(feature = "foo")]
+                #[option("kernel.foo")]
+                pub foo: u8,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "expected `target_arch`");
+    }
+
+    #[test]
+    fn unsupported_architectures_are_rejected() {
+        let err = apply_macro(quote! {
+            struct BootOptions {
+                /// Docs for `kernel.arm.foo`.
+                #[cfg(target_arch = "arm")]
+                #[option("kernel.arm.foo")]
+                pub foo: u8,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "unsupported `target_arch`");
+    }
+
+    const UNGROUPED: &str = "options must be grouped by architecture, in the order of those \
+                             common to all architectures, arm64, riscv64, and x86";
+
+    #[test]
+    fn common_options_after_architecture_specific_ones_are_rejected() {
+        let err = apply_macro(quote! {
+            struct BootOptions {
+                /// Docs for `kernel.x86.a`.
+                #[cfg(target_arch = "x86_64")]
+                #[option("kernel.x86.a")]
+                pub x86_a: u8,
+
+                /// Docs for `foo.zzz`.
+                #[option("foo.zzz")]
+                pub foo_zzz: u8,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), UNGROUPED);
+    }
+
+    #[test]
+    fn unordered_architectures_are_rejected() {
+        let err = apply_macro(quote! {
+            struct BootOptions {
+                /// Docs for `kernel.x86.a`.
+                #[cfg(target_arch = "x86_64")]
+                #[option("kernel.x86.a")]
+                pub x86_a: u8,
+
+                /// Docs for `kernel.arm64.a`.
+                #[cfg(target_arch = "aarch64")]
+                #[option("kernel.arm64.a")]
+                pub arm64_a: u8,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), UNGROUPED);
+    }
+
+    #[test]
+    fn noncontiguous_architecture_specific_options_are_rejected() {
+        let err = apply_macro(quote! {
+            struct BootOptions {
+                /// Docs for `kernel.arm64.a`.
+                #[cfg(target_arch = "aarch64")]
+                #[option("kernel.arm64.a")]
+                pub arm64_a: u8,
+
+                /// Docs for `kernel.x86.a`.
+                #[cfg(target_arch = "x86_64")]
+                #[option("kernel.x86.a")]
+                pub x86_a: u8,
+
+                /// Docs for `kernel.arm64.b`.
+                #[cfg(target_arch = "aarch64")]
+                #[option("kernel.arm64.b")]
+                pub arm64_b: u8,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), UNGROUPED);
     }
 
     #[test]

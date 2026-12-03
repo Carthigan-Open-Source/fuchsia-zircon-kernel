@@ -27,496 +27,505 @@ pub use x86::*;
 use core::ffi::{c_char, c_int};
 
 use boot_options_bindings as bindings;
-use boot_options_macro::check_cpp_layout;
+use boot_options_macro::{boot_options, check_cpp_layout};
 
 /// The kernel's boot options, as documented in `//docs/gen/boot-options.md`.
 ///
 /// The fields are in one-to-one correspondence with those of the C++
 /// `BootOptions`, which are defined by `include/lib/boot-options/options.inc`
 /// and the architecture-specific `.inc` files beside it.
+///
+/// Each field is annotated with `#[option($name)]`, which gives the name of
+/// the option as spelled on the kernel command line. An option specific to an
+/// architecture is named `*.$arch.*` and its field `$arch_*`. The options
+/// common to all architectures are listed first, in alphabetical order by
+/// name; they are followed by those specific to each architecture in turn,
+/// which are also in alphabetical order by name. `#[boot_options]` enforces
+/// all of this.
+#[boot_options]
 #[check_cpp_layout]
 #[repr(C)]
 #[derive(Debug, Eq, PartialEq)]
 pub struct BootOptions {
-    /// See `aslr.disable`.
+    #[option("aslr.disable")]
     pub aslr_disabled: bool,
 
-    /// See `aslr.entropy_bits`.
+    #[option("aslr.entropy_bits")]
     pub aslr_entropy_bits: u8,
 
-    /// See `kernel.bufferchain.reserve-pages`.
+    #[option("kernel.bufferchain.reserve-pages")]
     pub bufferchain_reserve_pages: u64,
 
-    /// See `kernel.bypass-debuglog`.
+    #[option("kernel.bypass-debuglog")]
     pub bypass_debuglog: bool,
 
-    /// See `kernel.compression.at_memory_pressure`.
+    #[option("kernel.compression.at_memory_pressure")]
     pub compression_at_memory_pressure: bool,
 
-    /// See `kernel.compression.lz4.acceleration`.
+    #[option("kernel.compression.lz4.acceleration")]
     pub compression_lz4_acceleration: u32,
 
-    /// See `kernel.compression.random-debug-compress`.
+    #[option("kernel.compression.random-debug-compress")]
     pub random_debug_compress: bool,
 
-    /// See `kernel.compression.reclaim_anonymous`.
+    #[option("kernel.compression.reclaim_anonymous")]
     pub compression_reclaim_anonymous: bool,
 
-    /// See `kernel.compression.reclaim_zero_forks`.
+    #[option("kernel.compression.reclaim_zero_forks")]
     pub compression_reclaim_zero_forks: bool,
 
-    /// See `kernel.compression.storage-strategy`.
+    #[option("kernel.compression.storage-strategy")]
     pub compression_storage_strategy: CompressionStorageStrategy,
 
-    /// See `kernel.compression.strategy`.
+    #[option("kernel.compression.strategy")]
     pub compression_strategy: CompressionStrategy,
 
-    /// See `kernel.compression.threshold`.
+    #[option("kernel.compression.threshold")]
     pub compression_threshold: u32,
 
-    /// See `kernel.cprng-disable.hw-rng`.
+    #[option("kernel.cprng-disable.hw-rng")]
     pub cprng_disable_hw_rng: bool,
 
-    /// See `kernel.cprng-disable.jitterentropy`.
+    #[option("kernel.cprng-disable.jitterentropy")]
     pub cprng_disable_jitterentropy: bool,
 
-    /// See `kernel.cprng-reseed-require.hw-rng`.
+    #[option("kernel.cprng-reseed-require.hw-rng")]
     pub cprng_reseed_require_hw_rng: bool,
 
-    /// See `kernel.cprng-reseed-require.jitterentropy`.
+    #[option("kernel.cprng-reseed-require.jitterentropy")]
     pub cprng_reseed_require_jitterentropy: bool,
 
-    /// See `kernel.cprng-seed-require.cmdline`.
+    #[option("kernel.cprng-seed-require.cmdline")]
     pub cprng_seed_require_cmdline: bool,
 
-    /// See `kernel.cprng-seed-require.hw-rng`.
+    #[option("kernel.cprng-seed-require.hw-rng")]
     pub cprng_seed_require_hw_rng: bool,
 
-    /// See `kernel.cprng-seed-require.jitterentropy`.
+    #[option("kernel.cprng-seed-require.jitterentropy")]
     pub cprng_seed_require_jitterentropy: bool,
 
-    /// See `kernel.debug.boot-spin`.
+    #[option("kernel.debug.boot-spin")]
     pub debug_boot_spin: bool,
 
-    /// See `kernel.debug_uart_poll`.
+    #[option("kernel.debug_uart_poll")]
     pub debug_uart_poll: bool,
 
-    /// See `kernel.enable-debugging-syscalls`.
+    #[option("kernel.enable-debugging-syscalls")]
     pub enable_debugging_syscalls: bool,
 
-    /// See `kernel.enable-serial-syscalls`.
+    #[option("kernel.enable-serial-syscalls")]
     pub enable_serial_syscalls: SerialDebugSyscalls,
 
-    /// See `kernel.entropy-mixin`.
+    #[option("kernel.entropy-mixin")]
     pub entropy_mixin: RedactedHex,
 
-    /// See `kernel.entropy-test.len`.
+    #[option("kernel.entropy-test.len")]
     pub entropy_test_len: u64,
 
-    /// See `kernel.entropy-test.src`.
+    #[option("kernel.entropy-test.src")]
     pub entropy_test_src: EntropyTestSource,
 
-    /// See `kernel.force-watchdog-disabled`.
+    #[option("kernel.force-watchdog-disabled")]
     pub force_watchdog_disabled: bool,
 
-    /// See `kernel.halt-on-panic`.
+    #[option("kernel.halt-on-panic")]
     pub halt_on_panic: bool,
 
-    /// See `kernel.heap.alloc-fill-threshold`.
+    #[option("kernel.heap.alloc-fill-threshold")]
     pub heap_alloc_fill_threshold: u64,
 
-    /// See `kernel.heap.enable-virtual`.
+    #[option("kernel.heap.enable-virtual")]
     pub enable_virtual_heap: bool,
 
-    /// See `kernel.heap.max-size-mb`.
+    #[option("kernel.heap.max-size-mb")]
     pub heap_max_size_mb: u64,
 
-    /// See `kernel.jitterentropy.bc`.
+    #[option("kernel.jitterentropy.bc")]
     pub jitterentropy_bc: u32,
 
-    /// See `kernel.jitterentropy.bs`.
+    #[option("kernel.jitterentropy.bs")]
     pub jitterentropy_bs: u32,
 
-    /// See `kernel.jitterentropy.entropy_per_1000_bytes`.
+    #[option("kernel.jitterentropy.entropy_per_1000_bytes")]
     pub jitterentropy_entropy_per_1000_bytes: u32,
 
-    /// See `kernel.jitterentropy.ll`.
+    #[option("kernel.jitterentropy.ll")]
     pub jitterentropy_ll: u32,
 
-    /// See `kernel.jitterentropy.ml`.
+    #[option("kernel.jitterentropy.ml")]
     pub jitterentropy_ml: u32,
 
-    /// See `kernel.jitterentropy.raw`.
+    #[option("kernel.jitterentropy.raw")]
     pub jitterentropy_raw: bool,
 
-    /// See `kernel.lockup-detector.critical-section-fatal-threshold-ms`.
+    #[option("kernel.lockup-detector.critical-section-fatal-threshold-ms")]
     pub lockup_detector_critical_section_fatal_threshold_ms: u64,
 
-    /// See `kernel.lockup-detector.critical-section-threshold-ms`.
+    #[option("kernel.lockup-detector.critical-section-threshold-ms")]
     pub lockup_detector_critical_section_threshold_ms: u64,
 
-    /// See `kernel.lockup-detector.diagnostic-query-timeout-ms`.
+    #[option("kernel.lockup-detector.diagnostic-query-timeout-ms")]
     pub lockup_detector_diagnostic_query_timeout_ms: u64,
 
-    /// See `kernel.lockup-detector.fair-starvation-exception`.
+    #[option("kernel.lockup-detector.fair-starvation-exception")]
     pub lockup_detector_fair_starvation_exception: bool,
 
-    /// See `kernel.lockup-detector.fair-starvation-relief-ms`.
+    #[option("kernel.lockup-detector.fair-starvation-relief-ms")]
     pub lockup_detector_fair_starvation_relief_ms: u64,
 
-    /// See `kernel.lockup-detector.fair-starvation-relief-percent`.
+    #[option("kernel.lockup-detector.fair-starvation-relief-percent")]
     pub lockup_detector_fair_starvation_relief_percent: u32,
 
-    /// See `kernel.lockup-detector.fair-starvation-relief-window-ms`.
+    #[option("kernel.lockup-detector.fair-starvation-relief-window-ms")]
     pub lockup_detector_fair_starvation_relief_window_ms: u64,
 
-    /// See `kernel.lockup-detector.fair-starvation-threshold-ms`.
+    #[option("kernel.lockup-detector.fair-starvation-threshold-ms")]
     pub lockup_detector_fair_starvation_threshold_ms: u64,
 
-    /// See `kernel.lockup-detector.heartbeat-age-fatal-threshold-ms`.
+    #[option("kernel.lockup-detector.heartbeat-age-fatal-threshold-ms")]
     pub lockup_detector_age_fatal_threshold_ms: u64,
 
-    /// See `kernel.lockup-detector.heartbeat-age-threshold-ms`.
+    #[option("kernel.lockup-detector.heartbeat-age-threshold-ms")]
     pub lockup_detector_heartbeat_age_threshold_ms: u64,
 
-    /// See `kernel.lockup-detector.heartbeat-period-ms`.
+    #[option("kernel.lockup-detector.heartbeat-period-ms")]
     pub lockup_detector_heartbeat_period_ms: u64,
 
-    /// See `kernel.memory-limit-dbg`.
+    #[option("kernel.memory-limit-dbg")]
     pub memory_limit_dbg: bool,
 
-    /// See `kernel.memory-limit-mb`.
+    #[option("kernel.memory-limit-mb")]
     pub memory_limit_mb: u64,
 
-    /// See `kernel.oom.behavior`.
+    #[option("kernel.oom.behavior")]
     pub oom_behavior: OomBehavior,
 
-    /// See `kernel.oom.critical-mb`.
+    #[option("kernel.oom.critical-mb")]
     pub oom_critical_threshold_mb: u64,
 
-    /// See `kernel.oom.debounce-mb`.
+    #[option("kernel.oom.debounce-mb")]
     pub oom_debounce_mb: u64,
 
-    /// See `kernel.oom.enable`.
+    #[option("kernel.oom.enable")]
     pub oom_enabled: bool,
 
-    /// See `kernel.oom.evict-at-warning`.
+    #[option("kernel.oom.evict-at-warning")]
     pub oom_evict_at_warning: bool,
 
-    /// See `kernel.oom.evict-continuous`.
+    #[option("kernel.oom.evict-continuous")]
     pub oom_evict_continuous: bool,
 
-    /// See `kernel.oom.evict-with-min-target`.
+    #[option("kernel.oom.evict-with-min-target")]
     pub oom_evict_with_min_target: bool,
 
-    /// See `kernel.oom.eviction-delay-ms`.
+    #[option("kernel.oom.eviction-delay-ms")]
     pub oom_eviction_delay_ms: u64,
 
-    /// See `kernel.oom.eviction-delta-at-oom-mb`.
+    #[option("kernel.oom.eviction-delta-at-oom-mb")]
     pub oom_eviction_delta_at_oom_mb: u64,
 
-    /// See `kernel.oom.experimental_expand_memory_stall`.
+    #[option("kernel.oom.experimental_expand_memory_stall")]
     pub experimental_expand_memory_stall: bool,
 
-    /// See `kernel.oom.hysteresis-seconds`.
+    #[option("kernel.oom.hysteresis-seconds")]
     pub oom_hysteresis_seconds: u64,
 
-    /// See `kernel.oom.imminent-oom-delta-mb`.
+    #[option("kernel.oom.imminent-oom-delta-mb")]
     pub oom_imminent_oom_delta_mb: u64,
 
-    /// See `kernel.oom.outofmemory-mb`.
+    #[option("kernel.oom.outofmemory-mb")]
     pub oom_out_of_memory_threshold_mb: u64,
 
-    /// See `kernel.oom.reboot-timeout-ms`.
+    #[option("kernel.oom.reboot-timeout-ms")]
     pub oom_timeout_ms: u32,
 
-    /// See `kernel.oom.trigger-on-alloc-failure`.
+    #[option("kernel.oom.trigger-on-alloc-failure")]
     pub oom_trigger_on_alloc_failure: bool,
 
-    /// See `kernel.oom.warning-mb`.
+    #[option("kernel.oom.warning-mb")]
     pub oom_warning_threshold_mb: u64,
 
-    /// See `kernel.page-scanner.accessed-scan-interval-ms`.
+    #[option("kernel.page-scanner.accessed-scan-interval-ms")]
     pub page_scanner_accessed_scan_interval_ms: u32,
 
-    /// See `kernel.page-scanner.active-ratio-multiplier`.
+    #[option("kernel.page-scanner.active-ratio-multiplier")]
     pub page_scanner_active_ratio_multiplier: u32,
 
-    /// See `kernel.page-scanner.enable-eviction`.
+    #[option("kernel.page-scanner.enable-eviction")]
     pub page_scanner_enable_eviction: bool,
 
-    /// See `kernel.page-scanner.lru-action`.
+    #[option("kernel.page-scanner.lru-action")]
     pub lru_action: ScannerLruAction,
 
-    /// See `kernel.page-scanner.max-aging-interval-ms`.
+    #[option("kernel.page-scanner.max-aging-interval-ms")]
     pub page_scanner_max_aging_interval_ms: u32,
 
-    /// See `kernel.page-scanner.min-aging-interval-ms`.
+    #[option("kernel.page-scanner.min-aging-interval-ms")]
     pub page_scanner_min_aging_interval_ms: u32,
 
-    /// See `kernel.page-scanner.page-table-eviction-period-ms`.
+    #[option("kernel.page-scanner.page-table-eviction-period-ms")]
     pub page_scanner_page_table_eviction_period_ms: u32,
 
-    /// See `kernel.page-scanner.page-table-eviction-policy`.
+    #[option("kernel.page-scanner.page-table-eviction-policy")]
     pub page_scanner_page_table_eviction_policy: PageTableEvictionPolicy,
 
-    /// See `kernel.page-scanner.start-at-boot`.
+    #[option("kernel.page-scanner.start-at-boot")]
     pub page_scanner_start_at_boot: bool,
 
-    /// See `kernel.page-scanner.zero-page-scans-per-second`.
+    #[option("kernel.page-scanner.zero-page-scans-per-second")]
     pub page_scanner_zero_page_scans_per_second: u64,
 
-    /// See `kernel.persistent-dlog.target-size`.
+    #[option("kernel.persistent-dlog.target-size")]
     pub persistent_dlog_target_size: u32,
 
-    /// See `kernel.phys.backtrace-max`.
+    #[option("kernel.phys.backtrace-max")]
     pub phys_backtrace_max: u32,
 
-    /// See `kernel.phys.print-stack-max`.
+    #[option("kernel.phys.print-stack-max")]
     pub phys_print_stack_max: u32,
 
-    /// See `kernel.phys.verbose`.
+    #[option("kernel.phys.verbose")]
     pub phys_verbose: bool,
 
-    /// See `kernel.pmm-checker.action`.
+    #[option("kernel.pmm-checker.action")]
     pub pmm_checker_action: CheckFailAction,
 
-    /// See `kernel.pmm-checker.enable`.
+    #[option("kernel.pmm-checker.enable")]
     pub pmm_checker_enabled: CheckerEnable,
 
-    /// See `kernel.pmm-checker.fill-size`.
+    #[option("kernel.pmm-checker.fill-size")]
     pub pmm_checker_fill_size: AutoOr<u64>,
 
-    /// See `kernel.pmm.alloc-random-should-wait`.
+    #[option("kernel.pmm.alloc-random-should-wait")]
     pub pmm_alloc_random_should_wait: bool,
 
-    /// See `kernel.port.max-observers`.
+    #[option("kernel.port.max-observers")]
     pub max_port_observers: u64,
 
-    /// See `kernel.portobserver.reserve-pages`.
+    #[option("kernel.portobserver.reserve-pages")]
     pub port_observer_reserve_pages: u64,
 
-    /// See `kernel.portpacket.reserve-pages`.
+    #[option("kernel.portpacket.reserve-pages")]
     pub port_packet_reserve_pages: u64,
 
-    /// See `kernel.power.boot-boost`.
+    #[option("kernel.power.boot-boost")]
     pub power_boot_boost: bool,
 
-    /// See `kernel.power.rppm`.
+    #[option("kernel.power.rppm")]
     pub power_rppm: bool,
 
-    /// See `kernel.ppb.borrow-on-mru`.
+    #[option("kernel.ppb.borrow-on-mru")]
     pub ppb_borrow_on_mru: bool,
 
-    /// See `kernel.ppb.loan`.
+    #[option("kernel.ppb.loan")]
     pub ppb_loan: bool,
 
-    /// See `kernel.ppb.replace-on-unloan`.
+    #[option("kernel.ppb.replace-on-unloan")]
     pub ppb_replace_on_unloan: bool,
 
-    /// See `kernel.render-dlog-to-crashlog`.
+    #[option("kernel.render-dlog-to-crashlog")]
     pub render_dlog_to_crashlog: bool,
 
-    /// See `kernel.root-job.behavior`.
+    #[option("kernel.root-job.behavior")]
     pub root_job_behavior: RootJobBehavior,
 
-    /// See `kernel.root-job.notice`.
+    #[option("kernel.root-job.notice")]
     pub root_job_notice: SmallString,
 
-    /// See `kernel.scheduler.deadline-wake-affinity`.
+    #[option("kernel.scheduler.deadline-wake-affinity")]
     pub scheduler_deadline_wake_affinity: bool,
 
-    /// See `kernel.scheduler.enable-new-wakeup-accounting`.
+    #[option("kernel.scheduler.enable-new-wakeup-accounting")]
     pub enable_new_wakeup_accounting: bool,
 
-    /// See `kernel.scheduler.fair-demand-weighted-decay`.
+    #[option("kernel.scheduler.fair-demand-weighted-decay")]
     pub scheduler_fair_demand_weighted_decay: bool,
 
-    /// See `kernel.scheduler.fair-placement-affinity`.
+    #[option("kernel.scheduler.fair-placement-affinity")]
     pub scheduler_fair_placement_affinity: FairPlacementAffinity,
 
-    /// See `kernel.scheduler.pi-target-eligibility`.
+    #[option("kernel.scheduler.pi-target-eligibility")]
     pub scheduler_pi_target_eligibility: bool,
 
-    /// See `kernel.scheduler.prefer-little-cpus`.
+    #[option("kernel.scheduler.prefer-little-cpus")]
     pub scheduler_prefer_little_cpus: bool,
 
-    /// See `kernel.scheduler.variable-demand-migration`.
+    #[option("kernel.scheduler.variable-demand-migration")]
     pub scheduler_variable_demand_migration: bool,
 
-    /// See `kernel.scheduler.variable-demand-placement`.
+    #[option("kernel.scheduler.variable-demand-placement")]
     pub scheduler_variable_demand_placement: bool,
 
-    /// See `kernel.scheduler.variable-demand-reservation`.
+    #[option("kernel.scheduler.variable-demand-reservation")]
     pub scheduler_variable_demand_reservation: bool,
 
-    /// See `kernel.select`.
+    #[option("kernel.select")]
     pub select: SmallString,
 
-    /// See `kernel.select.userboot`.
+    #[option("kernel.select.userboot")]
     pub userboot: SmallString,
 
-    /// See `kernel.serial`.
+    #[option("kernel.serial")]
     pub serial: uart::all::Config,
 
-    /// See `kernel.shell`.
+    #[option("kernel.shell")]
     pub shell: bool,
 
-    /// See `kernel.shell.script`.
+    #[option("kernel.shell.script")]
     pub shell_script: SmallString,
 
-    /// See `kernel.smp.ht`.
+    #[option("kernel.smp.ht")]
     pub smp_ht_enabled: bool,
 
-    /// See `kernel.smp.maxcpus`.
+    #[option("kernel.smp.maxcpus")]
     pub smp_max_cpus: AutoOr<u32>,
 
-    /// See `kernel.stack.canary-percent-free`.
+    #[option("kernel.stack.canary-percent-free")]
     pub stack_canary_percent_free: u64,
 
-    /// See `kernel.test.ram.reserve`.
+    #[option("kernel.test.ram.reserve")]
     pub test_ram_reserve: stdbind::Optional<RamReservation>,
 
-    /// See `kernel.ubsan.action`.
+    #[option("kernel.ubsan.action")]
     pub ubsan_action: CheckFailAction,
 
-    /// See `kernel.userpager.overtime_printout_limit`.
+    #[option("kernel.userpager.overtime_printout_limit")]
     pub userpager_overtime_printout_limit: u32,
 
-    /// See `kernel.userpager.overtime_timeout_seconds`.
+    #[option("kernel.userpager.overtime_timeout_seconds")]
     pub userpager_overtime_timeout_seconds: u64,
 
-    /// See `kernel.userpager.overtime_wait_seconds`.
+    #[option("kernel.userpager.overtime_wait_seconds")]
     pub userpager_overtime_wait_seconds: u64,
 
-    /// See `kernel.vdso.always_use_next`.
+    #[option("kernel.vdso.always_use_next")]
     pub always_use_next_vdso: bool,
 
-    /// See `ktrace.bufsize`.
+    #[option("ktrace.bufsize")]
     pub ktrace_bufsize: u32,
 
-    /// See `ktrace.grpmask`.
+    #[option("ktrace.grpmask")]
     pub ktrace_grpmask: u32,
 
-    /// See `test.option.auto-or-uint32`.
+    #[option("test.option.auto-or-uint32")]
     pub test_auto_or_uint32: AutoOr<u32>,
 
-    /// See `test.option.auto-or-uint64`.
+    #[option("test.option.auto-or-uint64")]
     pub test_auto_or_uint64: AutoOr<u64>,
 
-    /// See `test.option.bool`.
+    #[option("test.option.bool")]
     pub test_bool: bool,
 
-    /// See `test.option.enum`.
+    #[option("test.option.enum")]
     pub test_enum: TestEnum,
 
-    /// See `test.option.redacted_hex`.
+    #[option("test.option.redacted_hex")]
     pub test_redacted_hex: RedactedHex,
 
-    /// See `test.option.smallstring`.
+    #[option("test.option.smallstring")]
     pub test_smallstring: SmallString,
 
-    /// See `test.option.struct`.
+    #[option("test.option.struct")]
     pub test_struct: TestStruct,
 
-    /// See `test.option.uint32`.
+    #[option("test.option.uint32")]
     pub test_uint32: u32,
 
-    /// See `test.option.uint64`.
+    #[option("test.option.uint64")]
     pub test_uint64: u64,
 
-    /// See `vdso.clock_get_force_syscall`.
+    #[option("vdso.clock_get_force_syscall")]
     pub vdso_clock_get_force_syscall: bool,
 
-    /// See `vdso.ticks_get_force_syscall`.
+    #[option("vdso.ticks_get_force_syscall")]
     pub vdso_ticks_get_force_syscall: bool,
 
-    /// See `kernel.arm64.alternate-vbar`.
     #[cfg(target_arch = "aarch64")]
+    #[option("kernel.arm64.alternate-vbar")]
     pub arm64_alternate_vbar: Arm64AlternateVbar,
 
-    /// See `kernel.arm64.atomics`.
     #[cfg(target_arch = "aarch64")]
+    #[option("kernel.arm64.atomics")]
     pub arm64_atomics: Arm64Atomics,
 
-    /// See `kernel.arm64.debug.dap-rom-soc`.
     #[cfg(target_arch = "aarch64")]
+    #[option("kernel.arm64.debug.dap-rom-soc")]
     pub arm64_debug_dap_rom_soc: SmallString,
 
-    /// See `kernel.arm64.disable_spec_mitigations`.
     #[cfg(target_arch = "aarch64")]
+    #[option("kernel.arm64.disable_spec_mitigations")]
     pub arm64_disable_spec_mitigations: bool,
 
-    /// See `kernel.arm64.enable-asid`.
     #[cfg(target_arch = "aarch64")]
+    #[option("kernel.arm64.enable-asid")]
     pub arm64_enable_asid: bool,
 
-    /// See `kernel.arm64.event-stream.enable`.
     #[cfg(target_arch = "aarch64")]
+    #[option("kernel.arm64.event-stream.enable")]
     pub arm64_event_stream_enabled: bool,
 
-    /// See `kernel.arm64.event-stream.freq-hz`.
     #[cfg(target_arch = "aarch64")]
+    #[option("kernel.arm64.event-stream.freq-hz")]
     pub arm64_event_stream_freq_hz: u32,
 
-    /// See `kernel.arm64.force-pct`.
     #[cfg(target_arch = "aarch64")]
+    #[option("kernel.arm64.force-pct")]
     pub arm64_force_pct: bool,
 
-    /// See `kernel.arm64.phys.mmu`.
     #[cfg(target_arch = "aarch64")]
+    #[option("kernel.arm64.phys.mmu")]
     pub arm64_phys_mmu: bool,
 
-    /// See `kernel.arm64.phys.psci-reset`.
     #[cfg(target_arch = "aarch64")]
+    #[option("kernel.arm64.phys.psci-reset")]
     pub arm64_phys_psci_reset: Arm64PhysPsciReset,
 
-    /// See `kernel.arm64.smccc-qcom`.
     #[cfg(target_arch = "aarch64")]
+    #[option("kernel.arm64.smccc-qcom")]
     pub arm64_smccc_qcom: bool,
 
-    /// See `kernel.arm64.smmu-mode`.
     #[cfg(target_arch = "aarch64")]
+    #[option("kernel.arm64.smmu-mode")]
     pub arm64_smmu_mode: SmallString,
 
-    /// See `kernel.riscv64.enable-asid`.
     #[cfg(target_arch = "riscv64")]
+    #[option("kernel.riscv64.enable-asid")]
     pub riscv64_enable_asid: bool,
 
-    /// See `kernel.riscv64.phys.mmu`.
     #[cfg(target_arch = "riscv64")]
+    #[option("kernel.riscv64.phys.mmu")]
     pub riscv64_phys_mmu: bool,
 
-    /// See `kernel.x86.disable_spec_mitigations`.
     #[cfg(target_arch = "x86_64")]
+    #[option("kernel.x86.disable_spec_mitigations")]
     pub x86_disable_spec_mitigations: bool,
 
-    /// See `kernel.x86.enable_pcid`.
     #[cfg(target_arch = "x86_64")]
+    #[option("kernel.x86.enable_pcid")]
     pub x86_enable_pcid: bool,
 
-    /// See `kernel.x86.hwp`.
     #[cfg(target_arch = "x86_64")]
+    #[option("kernel.x86.hwp")]
     pub x86_hwp: bool,
 
-    /// See `kernel.x86.hwp_policy`.
     #[cfg(target_arch = "x86_64")]
+    #[option("kernel.x86.hwp_policy")]
     pub x86_hwp_policy: IntelHwpPolicy,
 
-    /// See `kernel.x86.md_clear_on_user_return`.
     #[cfg(target_arch = "x86_64")]
+    #[option("kernel.x86.md_clear_on_user_return")]
     pub x86_md_clear_on_user_return: bool,
 
-    /// See `kernel.x86.spec_store_bypass_disable`.
     #[cfg(target_arch = "x86_64")]
+    #[option("kernel.x86.spec_store_bypass_disable")]
     pub x86_spec_store_bypass_disable: bool,
 
-    /// See `kernel.x86.turbo`.
     #[cfg(target_arch = "x86_64")]
+    #[option("kernel.x86.turbo")]
     pub x86_turbo: bool,
 
-    /// See `kernel.x86.wallclock`.
     #[cfg(target_arch = "x86_64")]
+    #[option("kernel.x86.wallclock")]
     pub x86_wallclock: X86WallclockType,
 }
 
