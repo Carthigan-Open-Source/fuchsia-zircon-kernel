@@ -201,7 +201,7 @@ extended matching is enabled via the CR0.EXIDENABLE bit.
 
 The Zircon driver does not currently support extended stream matching.  If the
 feature is present and a bootloader left it enabled (`CR0.EXIDENABLE` set), the
-driver refuses the instance with `ZX_ERR_NOT_SUPPORTED`, in every mode;
+driver refuses the instance with `ZX_ERR_NOT_SUPPORTED` outside `disabled` mode;
 otherwise it keeps the feature disabled.  (An extended set of SMRG registers
 which was left enabled is refused the same way.)  It is likely that support will
 need to be added the first time a device with an SMMU which has PCI/PCIe needs
@@ -525,11 +525,10 @@ The default, when the argument is absent, is disabled.  The modes are:
 
 The drivers are _functionally_ disabled.  Driver instances will still be created
 based on ZBI information, however no resources will be claimed, and the SMMU
-hardware configuration will not be changed.  (The hardware is still read, unless
-it is off at boot, and an instance whose configuration the driver refuses
-outright — for example no stream matching, `IDR0.NUMIRPT != 1`,
-`EXIDENABLE`/`EXSMRG` left enabled, bad IRQ counts, or undefined `params` bits
-— is not created even in this mode.)  Any attempt by user-mode to create an
+hardware configuration will not be changed.  (Neither SMMUv2 nor SMMUv3 reads or
+writes any hardware register at boot in this mode; registers are read only when
+explicitly requested while powered, such as via `reinit_after_power_on` or the
+debug console's `dumpregs` command.)  Any attempt by user-mode to create an
 IOMMU Dispatcher backed by a disabled SMMU will succeed, however an instance of
 the stub IOMMU (`../stub.rs`) will be substituted instead and stub-iommu
 behavior will be in effect.  The 8-byte `zx_iommu_desc_arm_smmu_t` descriptor

@@ -16,8 +16,9 @@ use debug::dprintf;
 use fbl::RefPtr;
 use zx_status::Status;
 
+use crate::arm_smmu::common::mmio::SmmuMmio;
 pub(in crate::arm_smmu) use crate::arm_smmu::common::mmio::dump_reg;
-use crate::arm_smmu::common::{ArmSmmuMode, MappedPin, PAGE_SHIFT, ZX_MAX_NAME_LEN};
+use crate::arm_smmu::common::{ArmSmmuMode, MappedPin, PAGE_SHIFT, SmmuEnv, ZX_MAX_NAME_LEN};
 use crate::arm_smmu::v2::registers::gr0::{
     Cr0, Cr2, Idr0, Idr1, Idr2, Idr7, S2cr, S2crBypass, S2crFault, S2crTranslation, S2crType, Smr,
 };
@@ -233,37 +234,13 @@ impl SmmuV2 {
             return;
         }
         let st = self.init_state();
-        if let Some(ids) = *power_guard.known_ids() {
-            // Where the registers are depends on two fields of `IDR1`. For an instance which
-            // was off at boot they were taken from the boot data, and for one in disabled mode
-            // nothing has held the boot data to it (anything else would not have got this far).
-            let now = Idr1::from_value(ids[1]);
-            if (now.pagesize(), now.numpagendxb()) != (st.idr1.pagesize(), st.idr1.numpagendxb()) {
-                dprintf!(
-                    ALWAYS,
-                    "{} : is not laid out as the boot data said (IDR1 {:#010x}, expected \
-                     PAGESIZE {} and NUMPAGENDXB {}); its registers cannot be found\n",
-                    self.name(),
-                    ids[1],
-                    st.idr1.pagesize(),
-                    st.idr1.numpagendxb()
-                );
-                return;
-            }
-        }
         ksync::lock!(let guard = self.lock_lock());
 
         let gr0_base = self.gr0_base().raw();
-        let gr1_base = self.gr1_base().raw();
-
         let idr0 = Idr0::read_from(&gr0_base);
         let idr1 = Idr1::read_from(&gr0_base);
+        let idr2 = Idr2::read_from(&gr0_base);
         let idr7 = Idr7::read_from(&gr0_base);
-        let num_cbs = if st.op_mode == ArmSmmuMode::Disabled {
-            idr1.numcb().min(Bitmask128::NUM_BITS).min(self.reg_page_cnt() as u32)
-        } else {
-            self.num_cbs()
-        };
 
         dprintf!(ALWAYS, "Dumping configuration for {}\n", self.name());
         // (`SMMU_IDR7`: the revision of the implementation, not the version of the architecture.)
@@ -272,15 +249,7 @@ impl SmmuV2 {
 
         dump_reg("IDR0", idr0.reg_value() as u64, 4, Idr0::OFFSET, Idr0::FIELDS, &gr0_base, 0);
         dump_reg("IDR1", idr1.reg_value() as u64, 4, Idr1::OFFSET, Idr1::FIELDS, &gr0_base, 0);
-        dump_reg(
-            "IDR2",
-            Idr2::read_from(&gr0_base).reg_value() as u64,
-            4,
-            Idr2::OFFSET,
-            Idr2::FIELDS,
-            &gr0_base,
-            0,
-        );
+        dump_reg("IDR2", idr2.reg_value() as u64, 4, Idr2::OFFSET, Idr2::FIELDS, &gr0_base, 0);
         dump_reg("IDR7", idr7.reg_value() as u64, 4, Idr7::OFFSET, Idr7::FIELDS, &gr0_base, 0);
         dump_reg(
             "CR0",
@@ -301,6 +270,18 @@ impl SmmuV2 {
             0,
         );
 
+        let (page_size, reg_page_cnt, num_cbs) = if st.op_mode == ArmSmmuMode::Disabled {
+            let page_size = if idr1.pagesize() != 0 { 1usize << 16 } else { 1usize << 12 };
+            let reg_page_cnt = 1usize << (idr1.numpagendxb() + 1);
+            let mut cbs = idr1.numcb();
+            if st.num_context_banks_override != 0 && st.num_context_banks_override < cbs {
+                cbs = st.num_context_banks_override;
+            }
+            (page_size, reg_page_cnt, cbs.min(Bitmask128::NUM_BITS).min(reg_page_cnt as u32))
+        } else {
+            (self.reg_page_size(), self.reg_page_cnt(), self.num_cbs())
+        };
+
         let mut tag = TagBuf::new();
         macro_rules! fmt_tag {
             ($($arg:tt)*) => {{
@@ -317,7 +298,18 @@ impl SmmuV2 {
         // banks.
         let mut in_use_cbs = Bitmask128::new();
         if idr0.sms() != 0 {
-            for i in 0..idr0.numsmrg() {
+            let raw_numsmrg = idr0.numsmrg();
+            let numsmrg = raw_numsmrg.min(Bitmask128::NUM_BITS);
+            if raw_numsmrg > Bitmask128::NUM_BITS {
+                dprintf!(
+                    ALWAYS,
+                    "WARNING - {} : IDR0.NUMSMRG={} exceeds architectural maximum {}; clamping\n",
+                    self.name(),
+                    raw_numsmrg,
+                    Bitmask128::NUM_BITS
+                );
+            }
+            for i in 0..numsmrg {
                 let smr = Smr::read_at(&gr0_base, i);
                 if smr.valid() != 0 {
                     dump_reg(
@@ -395,13 +387,33 @@ impl SmmuV2 {
         }
 
         // Now dump details about any in-use context banks.
-        if gr1_base.is_null() || self.cb0_base().raw().is_null() {
-            dprintf!(
-                ALWAYS,
-                "  (GR1 and context bank pages are not mapped in the peripheral map)\n"
-            );
-            return;
-        }
+        let (gr1_base, cb0_base) = if st.op_mode == ArmSmmuMode::Disabled {
+            let reg_size = page_size * reg_page_cnt;
+            let frame_size = 2 * reg_size;
+            let full_vaddr = SmmuEnv::periph_paddr_range_to_vaddr(self.phys_reg_base(), frame_size);
+            if full_vaddr == 0 {
+                dprintf!(
+                    ALWAYS,
+                    "  (peripheral map does not cover the {:#x}-byte register frame; GR1 and \
+                     context banks cannot be read)\n",
+                    frame_size
+                );
+                return;
+            }
+            // SAFETY: `self.phys_reg_base()` was validated 8-byte aligned in `SmmuV2::init`, and
+            // `page_size` and `reg_size` are multiples of 4 KiB, so both bases are non-zero and
+            // 8-byte aligned. `[full_vaddr, full_vaddr + 2 * reg_size)` lies within a single
+            // static/host-region peripheral-map entry for `self.phys_reg_base()` valid for the
+            // lifetime of `self`.
+            unsafe {
+                (
+                    SmmuMmio::with_size(full_vaddr + page_size, page_size),
+                    SmmuMmio::with_size(full_vaddr + reg_size, reg_size),
+                )
+            }
+        } else {
+            (self.gr1_base().raw(), self.cb0_base().raw())
+        };
         for i in 0..num_cbs {
             if !in_use_cbs.test_bit(i) {
                 continue;
@@ -447,7 +459,7 @@ impl SmmuV2 {
                 0,
             );
 
-            let cb_base = self.get_cb_base(i).raw();
+            let cb_base = cb0_base.sub_bank(page_size * (i as usize), page_size, i);
             if cbar.cbar_type() != CbarType::S2Translation {
                 dump_reg(
                     fmt_tag!("SCTLR({})", i),
@@ -631,10 +643,29 @@ impl SmmuV2 {
         verbose: bool,
     ) {
         let st = self.init_state();
-        let idr7 = known_ids.map(|ids| Idr7::from_value(ids[3])).unwrap_or(st.idr7);
 
         dprintf!(ALWAYS, "Dumping configuration for {}\n", self.name());
+        if st.op_mode == ArmSmmuMode::Disabled {
+            if let Some(ids) = known_ids {
+                // (`SMMU_IDR7`: the revision of the implementation, not the version of the
+                // architecture.)
+                let idr7 = Idr7::from_value(ids[3]);
+                dprintf!(ALWAYS, "Revision   : {}.{}\n", idr7.major(), idr7.minor());
+            }
+            dprintf!(
+                ALWAYS,
+                "User-Bound : {}\n",
+                if *guard.user_mode_bound() { "Yes" } else { "No" }
+            );
+            dprintf!(ALWAYS, "OpMode     : {}\n", arm_smmu_mode_to_string(st.op_mode));
+            dprintf!(ALWAYS, "BTI Count  : {}\n", guard.bti_list().len());
+            if known_ids.is_none() {
+                dprintf!(ALWAYS, "  The hardware has not been touched.\n");
+            }
+            return;
+        }
         // (`SMMU_IDR7`: the revision of the implementation, not the version of the architecture.)
+        let idr7 = known_ids.map(|ids| Idr7::from_value(ids[3])).unwrap_or(st.idr7);
         dprintf!(ALWAYS, "Revision   : {}.{}\n", idr7.major(), idr7.minor());
         dprintf!(ALWAYS, "User-Bound : {}\n", if *guard.user_mode_bound() { "Yes" } else { "No" });
         dprintf!(ALWAYS, "OpMode     : {}\n", arm_smmu_mode_to_string(st.op_mode));

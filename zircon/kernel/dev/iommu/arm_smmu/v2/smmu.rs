@@ -577,6 +577,8 @@ pub(crate) struct SmmuInitState {
     /// Whether the boot data identified this instance as an Arm CoreLink MMU-500-family SMMUv2
     /// (`MMU_500`, e.g. `"arm,mmu-500"`, `"qcom,sdm845-smmu-500"`, `"qcom,qsmmu-v500"`).
     pub(crate) is_mmu500: bool,
+    /// Optional Secure/hypervisor ceiling on OS-visible context banks (`0` = no override).
+    pub(crate) num_context_banks_override: u32,
     /// Cached copies of read-only ID registers fetched during initialization.
     pub(crate) idr0: Idr0,
     pub(crate) idr1: Idr1,
@@ -966,6 +968,12 @@ impl SmmuV2 {
         unsafe { core::str::from_utf8_unchecked(&st.name_buf[..st.name_len]) }
     }
 
+    /// Returns the physical MMIO base address of this SMMU instance.
+    #[inline]
+    pub(crate) const fn phys_reg_base(&self) -> u64 {
+        self.phys_reg_base
+    }
+
     /// Returns the global operating mode of this SMMU instance.
     #[inline]
     pub fn op_mode(&self) -> ArmSmmuMode {
@@ -1252,6 +1260,7 @@ impl SmmuV2 {
             name_len,
             op_mode,
             is_mmu500: false,
+            num_context_banks_override: 0,
             idr0,
             idr1,
             idr2,
@@ -1615,8 +1624,9 @@ impl SmmuV2 {
         }
 
         // First, find the initial 4 KiB page of our register bank in the peripheral map so we can
-        // read `IDR0..2` (when powered). Once `IDR1` gives the full register page size and count,
-        // verify below that the peripheral map covers the entire `2 * reg_size` aperture.
+        // read `IDR0..2` (when powered and active, or later on demand from the debug console in
+        // `Disabled` mode). Once `IDR1` gives the full register page size and count, verify below
+        // that the peripheral map covers the entire `2 * reg_size` aperture.
         let reg_vaddr = SmmuEnv::periph_paddr_range_to_vaddr(self.phys_reg_base, PAGE_SIZE_USIZE);
         if reg_vaddr == 0 {
             dprintf!(
@@ -1634,8 +1644,65 @@ impl SmmuV2 {
         // when the full frame is unmapped—read-only `Cr0`/`Cr2`, `Smr`/`S2cr`, and ID register
         // accesses, all within the first `0x1000` bytes).
         let gr0_base = unsafe { SmmuMmio::with_size(reg_vaddr, PAGE_SIZE_USIZE) };
+        let (name_buf, name_len) = Self::format_smmu_name(self.phys_reg_base);
 
-        // Read and cache our ID registers, and compute our friendly name as we go.
+        // In `Disabled` mode, do not read or write any hardware register at boot (matching SMMUv3
+        // and honoring the `kernel.arm64.smmu-mode=disabled` promise that SMMU hardware is ignored,
+        // even on boards whose boot shim does not set `OFF_AT_BOOT` for an unpowered or
+        // unclocked SMMUv2 domain). Register page layout is discovered lazily only when explicitly
+        // asked while powered (such as `reinit_after_power_on` or `smmuv2 dumpregs`).
+        if op_mode == ArmSmmuMode::Disabled {
+            let [idr0, idr1, idr2, idr7] = promised.unwrap_or([0; 4]);
+            let (idr0, idr1, idr2, idr7) = (
+                Idr0::from_value(idr0),
+                Idr1::from_value(idr1),
+                Idr2::from_value(idr2),
+                Idr7::from_value(idr7),
+            );
+            // SAFETY: `self` has not been published yet and we hold `self.lock`.
+            unsafe {
+                let st = &mut *self.init_state.get();
+                st.name_buf = name_buf;
+                st.name_len = name_len;
+                st.op_mode = ArmSmmuMode::Disabled;
+                st.is_mmu500 = is_mmu500;
+                st.num_context_banks_override = config.num_context_banks_override;
+                st.gr0_base = gr0_base;
+                st.idr0 = idr0;
+                st.idr1 = idr1;
+                st.idr2 = idr2;
+                st.idr7 = idr7;
+            }
+            if off_at_boot {
+                let frame_size = 2 * self.reg_page_size() * self.reg_page_cnt();
+                if SmmuEnv::periph_paddr_range_to_vaddr(self.phys_reg_base, frame_size) == 0 {
+                    dprintf!(
+                        INFO,
+                        "WARNING - {} : peripheral map does not cover its promised {:#x}-byte \
+                         register frame (disabled mode)\n",
+                        self.name(),
+                        frame_size
+                    );
+                }
+            }
+            *power_guard.as_mut().power_state_mut() =
+                if off_at_boot { PowerState::Off } else { PowerState::On };
+            *power_guard.as_mut().known_ids_mut() = None;
+            {
+                ksync::lock!(let mut irq_guard = self.lock_irq_lock());
+                *irq_guard.as_mut().irq_live_mut() = false;
+            }
+            dprintf!(
+                INFO,
+                "Found {} (disabled mode{})\n",
+                self.name(),
+                if off_at_boot { "; off at boot" } else { "" }
+            );
+            return Ok(());
+        }
+
+        // Read and cache our ID registers (or use the values promised in the ZBI when off at
+        // boot).
         let [idr0, idr1, idr2, idr7] =
             promised.unwrap_or_else(|| Self::read_id_registers(&gr0_base));
         let (idr0, idr1, idr2, idr7) = (
@@ -1644,7 +1711,6 @@ impl SmmuV2 {
             Idr2::from_value(idr2),
             Idr7::from_value(idr7),
         );
-        let (name_buf, name_len) = Self::format_smmu_name(self.phys_reg_base);
 
         // SAFETY: `self` has not been published yet and we hold `self.lock`.
         unsafe {
@@ -1652,6 +1718,7 @@ impl SmmuV2 {
             st.name_buf = name_buf;
             st.name_len = name_len;
             st.is_mmu500 = is_mmu500;
+            st.num_context_banks_override = config.num_context_banks_override;
             st.gr0_base = gr0_base;
             st.idr0 = idr0;
             st.idr1 = idr1;
@@ -1732,7 +1799,7 @@ impl SmmuV2 {
         // Every context bank this driver sets up — even in `Passthru` mode, via
         // `ContextBank::set_mode` / `BtiMode::Bypass` — is a stage-1 context bank, so an SMMUv2
         // without stage-1 translation (`IDR0.S1TS == 0`) is refused outside `Disabled` mode.
-        if op_mode != ArmSmmuMode::Disabled && idr0.s1ts() == 0 {
+        if idr0.s1ts() == 0 {
             dprintf!(
                 INFO,
                 "ERROR - {} does not support Stage 1 Translation (IDR0 {:#010x}), which this \
@@ -1743,38 +1810,13 @@ impl SmmuV2 {
             return Err(Status::NOT_SUPPORTED);
         }
 
-        // Compute the base address of the other register banks we plan to use. See
-        // Section 8.1 for the details of the register address space.
+        // Compute the base addresses of the register banks we plan to use (see Section 8.1 of the
+        // SMMUv2 architecture specification) and verify full peripheral-map coverage.
         let page_size = self.reg_page_size();
         let reg_size = page_size * self.reg_page_cnt();
         let frame_size = 2 * reg_size;
         let full_vaddr = SmmuEnv::periph_paddr_range_to_vaddr(self.phys_reg_base, frame_size);
-        let (mut gr0_base, mut gr1_base, mut cb0_base) = if full_vaddr != 0 {
-            // SAFETY: `self.phys_reg_base` is 8-byte aligned (validated above) and `page_size` and
-            // `reg_size` are multiples of 4 KiB, so all three base addresses are non-zero and
-            // 8-byte aligned. `[full_vaddr, full_vaddr + 2 * reg_size)` lies within a single
-            // static/host-region peripheral-map entry for `self.phys_reg_base` valid for the
-            // lifetime of `self` (so `full_vaddr + page_size` and `full_vaddr + reg_size` cannot
-            // wrap), `reg_page_cnt() >= 2` ensures `2 * page_size <= reg_size` so `gr1_base` does
-            // not overlap `cb0_base`, and all register writes issued through these handles uphold
-            // SMMU hardware/DMA invariants.
-            unsafe {
-                (
-                    SmmuMmio::with_size(full_vaddr, page_size),
-                    SmmuMmio::with_size(full_vaddr + page_size, page_size),
-                    SmmuMmio::with_size(full_vaddr + reg_size, reg_size),
-                )
-            }
-        } else if op_mode == ArmSmmuMode::Disabled {
-            dprintf!(
-                INFO,
-                "WARNING - {} : peripheral map does not cover its full {:#x}-byte register frame \
-                 (disabled mode)\n",
-                self.name(),
-                frame_size
-            );
-            (gr0_base, SmmuMmio::null(), SmmuMmio::null())
-        } else {
+        if full_vaddr == 0 {
             dprintf!(
                 INFO,
                 "ERROR - {} : peripheral map does not cover its {:#x}-byte register frame\n",
@@ -1782,45 +1824,28 @@ impl SmmuV2 {
                 frame_size
             );
             return Err(Status::NO_RESOURCES);
-        };
-
-        // Unless we are disabled, every register access from here on goes through the register
-        // shadow: what we read is what we, or the bootloader before us, last wrote, and it is
-        // kept. See `reg_shadow`.
-        if op_mode != ArmSmmuMode::Disabled {
-            let shadow = RegShadow::new_boxed()?;
-            // What is ours. Stream match register groups and context banks beyond the counts
-            // the boot data gives us (`num_smr_override`, `num_context_banks_override`) belong
-            // to whoever limited them: a hypervisor, or Secure firmware. We never read or write
-            // their registers, at boot or after a power cycle (the console's register dump
-            // apart, which prints every stream match register the hardware has, as it always
-            // did), and do not know what they hold. See `reinit_after_power_on` for what that
-            // asks of their owner.
-            shadow.set_limits(num_smrgs, total_os_cbs);
-            if off_at_boot {
-                shadow.set_all_live(false);
-            }
-            // SAFETY: `self` has not been published yet and we hold `self.lock`. Storing `shadow`
-            // in `self.shadow` first ensures the `Box<RegShadow>` is never moved after deriving
-            // hooked handles, no `&mut RegShadow` is ever created while handles are live, and
-            // `shadow` is the last field of `SmmuV2` so it outlives all other fields.
-            unsafe {
-                *self.shadow.get() = Some(shadow);
-                let shadow = (*self.shadow.get()).as_deref().unwrap();
-                gr0_base = shadow.hooked(gr0_base, SPACE_GR0);
-                gr1_base = shadow.hooked(gr1_base, SPACE_GR1);
-                cb0_base = shadow.hooked(cb0_base, SPACE_CB0);
-            }
         }
-        // Without a shadow (disabled mode) there is nothing between a read and the hardware.
-        let may_read = !off_at_boot || op_mode != ArmSmmuMode::Disabled;
+        // SAFETY: `self.phys_reg_base` is 8-byte aligned (validated above) and `page_size` and
+        // `reg_size` are multiples of 4 KiB, so all three base addresses are non-zero and 8-byte
+        // aligned. `[full_vaddr, full_vaddr + 2 * reg_size)` lies within a single
+        // static/host-region peripheral-map entry for `self.phys_reg_base` valid for the lifetime
+        // of `self` (so `full_vaddr + page_size` and `full_vaddr + reg_size` cannot wrap),
+        // `reg_page_cnt() >= 2` ensures `2 * page_size <= reg_size` so `gr1_base` does not
+        // overlap `cb0_base`, and all register writes issued through these handles uphold SMMU
+        // hardware/DMA invariants.
+        let (mut gr0_base, mut gr1_base, mut cb0_base) = unsafe {
+            (
+                SmmuMmio::with_size(full_vaddr, page_size),
+                SmmuMmio::with_size(full_vaddr + page_size, page_size),
+                SmmuMmio::with_size(full_vaddr + reg_size, reg_size),
+            )
+        };
 
         // Every context bank we set up is an AArch64 one with 4KB pages (`CBA2R.VA64`, and the
         // tables `vmsav8_64` builds). An SMMUv2 need not implement that format: one which has
         // only the AArch32 formats would ignore `VA64`, and nothing after that would be what
-        // we think it is. Refuse it here, before anything has been written to it. (In
-        // disabled mode we set up no bank, and do not care.)
-        if op_mode != ArmSmmuMode::Disabled && idr2.ptfsv8_4kb() == 0 {
+        // we think it is. Refuse it here, before anything has been written to it.
+        if idr2.ptfsv8_4kb() == 0 {
             dprintf!(
                 INFO,
                 "ERROR - {} does not support the AArch64 translation format with 4KB pages \
@@ -1865,7 +1890,7 @@ impl SmmuV2 {
         // sections 2.6.1 and 9.6.1) are grouped together starting at context bank 0. Because this
         // driver programs every bank from index 0 as a stage-1 AArch64 bank, refuse any SMMUv2
         // with stage-2-only banks before writing to hardware.
-        if op_mode != ArmSmmuMode::Disabled && idr0.s2ts() != 0 && idr1.nums2cb() != 0 {
+        if idr0.s2ts() != 0 && idr1.nums2cb() != 0 {
             dprintf!(
                 INFO,
                 "ERROR - {} has {} stage-2-only context bank(s) (IDR1 {:#010x}), which this \
@@ -1882,23 +1907,21 @@ impl SmmuV2 {
         // instance has no `UBS` in `params`, so it starts provisionally capped at the
         // architectural 32-bit minimum (`4 GiB`, with an `L0` root) and expands/finalizes
         // infallibly on its first `reinit_after_power_on`.
-        if op_mode != ArmSmmuMode::Disabled {
-            if off_at_boot {
-                *guard.as_mut().max_iova_bits_mut() = 32;
-                *guard.as_mut().iova_bits_provisional_mut() = true;
-            } else {
-                let Some(raw_ubs_bits) = ubs_bits(idr2.ubs()) else {
-                    dprintf!(
-                        INFO,
-                        "ERROR - {} has reserved upstream bus size encoding (IDR2 {:#010x})\n",
-                        self.name(),
-                        idr2.reg_value()
-                    );
-                    return Err(Status::NOT_SUPPORTED);
-                };
-                *guard.as_mut().max_iova_bits_mut() = raw_ubs_bits.min(48);
-                *guard.as_mut().iova_bits_provisional_mut() = false;
-            }
+        if off_at_boot {
+            *guard.as_mut().max_iova_bits_mut() = 32;
+            *guard.as_mut().iova_bits_provisional_mut() = true;
+        } else {
+            let Some(raw_ubs_bits) = ubs_bits(idr2.ubs()) else {
+                dprintf!(
+                    INFO,
+                    "ERROR - {} has reserved upstream bus size encoding (IDR2 {:#010x})\n",
+                    self.name(),
+                    idr2.reg_value()
+                );
+                return Err(Status::NOT_SUPPORTED);
+            };
+            *guard.as_mut().max_iova_bits_mut() = raw_ubs_bits.min(48);
+            *guard.as_mut().iova_bits_provisional_mut() = false;
         }
 
         // This code currently depends on stream-matching support and does not support
@@ -1925,7 +1948,7 @@ impl SmmuV2 {
         // the SMR/S2CB interface just a little bit.
         //
         // See section 2.3.1 Transaction streams : StreamID size.
-        let mut cr0 = if may_read { Cr0::read_from(&gr0_base) } else { Cr0::from_value(0) };
+        let mut cr0 = if !off_at_boot { Cr0::read_from(&gr0_base) } else { Cr0::from_value(0) };
         if idr0.exids() != 0 && cr0.exidenable() == ExidEnable::Enabled {
             dprintf!(
                 INFO,
@@ -1968,7 +1991,7 @@ impl SmmuV2 {
         // involve changes to the logic of finding and allocating stream match
         // contexts, as well as some additional save/restore code to support SMMU low
         // power states. See Chapter 14 : Extended Stream Matching Extension.
-        let mut cr2 = if may_read { Cr2::read_from(&gr0_base) } else { Cr2::from_value(0) };
+        let mut cr2 = if !off_at_boot { Cr2::read_from(&gr0_base) } else { Cr2::from_value(0) };
         if idr0.exsmrgs() != 0 && cr2.exsmrgenable() != 0 {
             dprintf!(
                 INFO,
@@ -1980,9 +2003,9 @@ impl SmmuV2 {
             return Err(Status::NOT_SUPPORTED);
         }
 
-        // Validate IRQ counts before mutating state or allocating IRQ storage. So far the SMMU
-        // has at most been read (its ID registers, CR0 and CR2, and not even those if it has no
-        // power yet): nothing has been written, no interrupt is configured, and there is no
+        // Validate IRQ counts before mutating state or allocating IRQ/shadow storage. So far the
+        // SMMU has at most been read (its ID registers, CR0 and CR2, and not even those if it has
+        // no power yet): nothing has been written, no interrupt is configured, and there is no
         // lockdown or TLB invalidation, so the SMMU stays exactly as the bootloader left it, as
         // it does for every other configuration rejected above (no AArch64 4KB translation format,
         // no stream matching, and so on). In particular, stream mappings set up by the bootloader
@@ -1997,27 +2020,50 @@ impl SmmuV2 {
             );
             return Err(Status::INVALID_ARGS);
         }
-        if op_mode != ArmSmmuMode::Disabled {
-            if config.irq_cnt == config.global_irq_cnt {
-                dprintf!(
-                    INFO,
-                    "ERROR - {} : the boot data lists no context fault interrupt \
-                     (irq_cnt={}, global_irq_cnt={}; no `interrupts` property, or no interrupt \
-                     parent found); no BTI could be created\n",
-                    self.name(),
-                    config.irq_cnt,
-                    config.global_irq_cnt
-                );
-                return Err(Status::INVALID_ARGS);
-            }
-            if config.global_irq_cnt == 0 {
-                dprintf!(
-                    INFO,
-                    "WARNING - {} : the boot data lists no global fault interrupt; global faults \
-                     will not be reported\n",
-                    self.name()
-                );
-            }
+        if config.irq_cnt == config.global_irq_cnt {
+            dprintf!(
+                INFO,
+                "ERROR - {} : the boot data lists no context fault interrupt \
+                 (irq_cnt={}, global_irq_cnt={}; no `interrupts` property, or no interrupt \
+                 parent found); no BTI could be created\n",
+                self.name(),
+                config.irq_cnt,
+                config.global_irq_cnt
+            );
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // Every register access from here on goes through the register shadow: what we read is
+        // what we, or the bootloader before us, last wrote, and it is kept. See `reg_shadow`.
+        let shadow = RegShadow::new_boxed()?;
+        // What is ours. Stream match register groups and context banks beyond the counts the boot
+        // data gives us (`num_smr_override`, `num_context_banks_override`) belong to whoever
+        // limited them: a hypervisor, or Secure firmware. We never read or write their registers,
+        // at boot or after a power cycle (the console's register dump apart, which prints every
+        // stream match register the hardware has, as it always did), and do not know what they
+        // hold. See `reinit_after_power_on` for what that asks of their owner.
+        shadow.set_limits(num_smrgs, total_os_cbs);
+        if off_at_boot {
+            shadow.set_all_live(false);
+        }
+        // SAFETY: `self` has not been published yet and we hold `self.lock`. Storing `shadow`
+        // in `self.shadow` first ensures the `Box<RegShadow>` is never moved after deriving
+        // hooked handles, no `&mut RegShadow` is ever created while handles are live, and
+        // `shadow` is the last field of `SmmuV2` so it outlives all other fields.
+        unsafe {
+            *self.shadow.get() = Some(shadow);
+            let shadow = (*self.shadow.get()).as_deref().unwrap();
+            gr0_base = shadow.hooked(gr0_base, SPACE_GR0);
+            gr1_base = shadow.hooked(gr1_base, SPACE_GR1);
+            cb0_base = shadow.hooked(cb0_base, SPACE_CB0);
+        }
+        if config.global_irq_cnt == 0 {
+            dprintf!(
+                INFO,
+                "WARNING - {} : the boot data lists no global fault interrupt; global faults \
+                 will not be reported\n",
+                self.name()
+            );
         }
         let all_irqs = &config.irqs[..config.irq_cnt as usize];
         let global_irqs = &all_irqs[..config.global_irq_cnt as usize];
@@ -2028,11 +2074,7 @@ impl SmmuV2 {
         // SMRGs so no adopted or allocated BTI can ever hold a context bank index `>= num_cbs()`
         // without an interrupt vector behind it. (Withheld banks in `[num_cbs, total_os_cbs)` are
         // still locked down below.)
-        let num_cbs = if op_mode == ArmSmmuMode::Disabled {
-            total_os_cbs
-        } else {
-            total_os_cbs.min(context_irqs.len() as u32)
-        };
+        let num_cbs = total_os_cbs.min(context_irqs.len() as u32);
 
         // SAFETY: `self` has not been published yet, no interrupt handlers are registered yet, and
         // we hold `self.lock`.
@@ -2063,11 +2105,6 @@ impl SmmuV2 {
             *irq_guard.as_mut().irq_live_mut() = !off_at_boot;
         }
 
-        // If our mode is "disabled", don't go any further. We don't want to actually
-        // claim any hardware, or change any of the existing HW configuration.
-        if op_mode == ArmSmmuMode::Disabled {
-            return Ok(());
-        }
         if off_at_boot {
             dprintf!(INFO, "{} : off at boot; it will be set up when it is powered\n", self.name());
             if config.handoff_smr_cnt != 0 {
