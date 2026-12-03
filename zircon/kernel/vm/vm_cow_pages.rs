@@ -385,9 +385,14 @@ struct ScopedPageFreedList {
     /// The FLPH is a moderately large object and is kept uninitialized (tracked by
     /// `flph_has_value`) to defer its construction unless it is actually needed.
     // Safety invariant: `flph` holds an initialized, pinned `FreeLoanedPagesHolder` iff
-    // `flph_has_value` is true. `Opaque` is `!Unpin`, so the holder is only reached through raw
-    // pointers (`flph.get()`, or the raw field projection in `flph_raw`) and is never moved once
-    // initialized.
+    // `flph_has_value` is true. `Opaque` is `!Unpin` (`PhantomPinned`), so the holder is only
+    // reached through raw pointers (`flph.get()`, or the raw field projection in `flph_raw`) or
+    // shared `Pin<&FreeLoanedPagesHolder>` references, and is never moved once initialized.
+    // Reborrowing `Pin<&mut ScopedPageFreedList>` (or an enclosing `Pin<&mut DeferredOps>`) while
+    // `alloc.owner` points to `flph` relies on `zr::Opaque`'s `PhantomPinned` inhibiting `noalias`
+    // on enclosing `&mut` references (see `src/lib/zr/src/opaque.rs`;
+    // TODO(https://fxbug.dev/531878739): switch `Opaque` or `FreeLoanedPagesHolder::waiters` to
+    // `core::pin::UnsafePinned` once allowed).
     #[pin]
     flph: Opaque<FreeLoanedPagesHolder>,
     flph_has_value: bool,
@@ -448,9 +453,10 @@ impl ScopedPageFreedList {
         }
         *this.delay_reuse = false;
         if *this.flph_has_value {
-            // SAFETY: Field invariant: `flph_has_value` implies `flph` is initialized and pinned,
-            // and `this` is an exclusive borrow of the enclosing list.
-            let flph = unsafe { Pin::new_unchecked(&mut *this.flph.get()) };
+            // SAFETY: Field invariant on `flph`: `flph_has_value` implies `flph` is initialized
+            // and pinned, and forming a shared `Pin<&FreeLoanedPagesHolder>` avoids claiming
+            // exclusive access over `waiters` while `with_loaned_page` may still push to it.
+            let flph = unsafe { Pin::new_unchecked(&*this.flph.get()) };
             pmm::node().finish_free_loaned_pages(flph);
         }
     }
@@ -524,9 +530,9 @@ impl ScopedPageFreedList {
         flph
     }
 
-    /// Lazily initializes and returns a pinned mutable reference to the `FreeLoanedPagesHolder`.
+    /// Lazily initializes and returns a pinned shared reference to the `FreeLoanedPagesHolder`.
     #[inline]
-    fn flph(self: Pin<&mut Self>) -> Pin<&mut FreeLoanedPagesHolder> {
+    fn flph(self: Pin<&mut Self>) -> Pin<&FreeLoanedPagesHolder> {
         // SAFETY: The reference is only turned into a pointer; the list is not moved out of it.
         let this = ptr::from_mut(unsafe { self.get_unchecked_mut() });
         // SAFETY: Contract of `flph_raw`: `this` comes from the exclusive, pinned borrow this was
@@ -538,11 +544,10 @@ impl ScopedPageFreedList {
         // other reference covers them.
         let flph = unsafe { Self::flph_raw(this) };
         // SAFETY: By the `# Safety-usable invariant` of `flph_raw`, `flph` is non-null, aligned,
-        // points to the initialized holder of the list and is valid for reads and writes; the
-        // list has not been accessed since `flph_raw` returned. The list is exclusively borrowed,
-        // through the `Pin<&mut Self>` this was called with, for the lifetime of the returned
-        // reference.
-        let flph = unsafe { &mut *flph };
+        // and points to the initialized, pinned holder of the list. Form a shared `&` per the
+        // field invariant on `flph` so `waiters` is not claimed exclusive while `with_loaned_page`
+        // may push to it.
+        let flph = unsafe { &*flph };
         // SAFETY: The holder was initialized in place in the `flph` field of the pinned list. It
         // is never moved out of that field and is dropped in place when the list is dropped
         // (field invariant on `flph`).
@@ -3101,7 +3106,10 @@ impl<'a> BatchPQRemove<'a> {
                 // SAFETY: `pages` holds the elements of `self.pages` by the safety-usable invariant
                 // of `BoundedVec::deref`. All `pages` are valid loaned `OBJECT`-state pages in the
                 // page queues, removed from the page list of a `VmCowPages` in `freed_list`'s
-                // hierarchy with no remaining owners.
+                // hierarchy with no remaining owners. `remove_array_into_list` does not reenter
+                // `flph`, `freed_list` has not yet been freed and will call
+                // `finish_free_loaned_pages` in `free_pages` before drop, and `ScopedPageFreedList`
+                // never forms `&mut FreeLoanedPagesHolder` (see the field invariant on `flph`).
                 unsafe {
                     pmm::node().begin_free_loaned_array(
                         pages,
@@ -15365,9 +15373,11 @@ impl VmCowPages {
         let flph = ops.freed_list(self).flph();
         // SAFETY: Contract of `PmmNode::begin_free_loaned_page`: `page` is valid, loaned and
         // owned by the caller with a valid `OBJECT` backlink, all given by this function's
-        // `# Safety`. The `release_page` callback is required to remove the backlink; it calls
-        // `PageQueues::remove`, whose contract (page owned by a VMO and assigned to this
-        // `PageQueues`) is also this function's `# Safety`.
+        // `# Safety`. The `release_page` callback calls `PageQueues::remove` (whose contract is
+        // also this function's `# Safety`) and does not reenter `flph`. `ops` has not yet been
+        // finalized and calls `free_pages` (`finish_free_loaned_pages`) before drop, and
+        // `ScopedPageFreedList` never forms `&mut FreeLoanedPagesHolder` (see the field invariant
+        // on `ScopedPageFreedList::flph`).
         unsafe {
             pmm::node().begin_free_loaned_page(page, |page| pmm_page_queues().remove(page), flph);
         }

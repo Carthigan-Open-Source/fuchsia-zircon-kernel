@@ -25,7 +25,7 @@ use crate::vm::physmap::paddr_to_physmap;
 use crate::vm::pmm_arena::{PmmArena, PmmArenaInfo, PmmStateCount, print_page_state_counts};
 use crate::vm::pmm_checker::{CheckFailAction, PmmChecker};
 use boot_options::BootOptions;
-use core::cell::UnsafeCell;
+use core::cell::{Cell, UnsafeCell};
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
@@ -157,6 +157,23 @@ zr::static_assert!(
 /// A given FreeLoanedPagesHolder, as described in |FinishFreeLoanedPages|, may only be used for a
 /// single call to |FinishFreeLoanedPages|, after which it is 'dead', and may not be passed to any
 /// other PmmNode methods.
+///
+/// # Invariants
+///
+/// * `used` and `pages` are accessed only by the owning thread (`FreeLoanedPagesHolder` is `!Sync`
+///   and `begin_free_loaned_*` callbacks must not access `flph` reentrantly), and are guarded by
+///   `PmmNode::loaned_list_lock` once any page in `pages` has `alloc.owner` pointing to this
+///   holder (except `finish_free_loaned_pages` reads `pages` before locking; concurrently,
+///   `with_loaned_page` accesses only `waiters` under `loaned_list_lock`).
+/// * `waiters` is guarded by `PmmNode::loaned_list_lock`.
+/// * Every page in `pages` is a valid loaned `VmPage` in the `ALLOC` state with `alloc.owner`
+///   pointing to this holder, and every pointer in `waiters` points to a valid
+///   `FreeLoanedPagesHolderWaiter` waiting on `event`.
+/// * Callers that embed a `FreeLoanedPagesHolder` inside a `!Unpin` wrapper (such as `zr::Opaque`)
+///   and reborrow `&mut` to the outer wrapper while `alloc.owner` is published rely on
+///   `PhantomPinned` inhibiting `noalias` on enclosing `&mut` references (see
+///   `src/lib/zr/src/opaque.rs`; TODO(https://fxbug.dev/531878739): switch to
+///   `core::pin::UnsafePinned` once allowed).
 #[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct FreeLoanedPagesHolder {
@@ -167,20 +184,20 @@ pub struct FreeLoanedPagesHolder {
     /// concurrently with attempts to wait on it.
     /// Although the lock cannot be annotated, this member is guarded by the relevant
     /// `PmmNode::loaned_list_lock`.
-    pub used: bool,
+    used: Cell<bool>,
     /// List of pages presently owned by this object. Every page in this list is defined to be in
     /// the ALLOC state with |owner| set to this object.
     /// Although the lock cannot be annotated, this member is guarded by the relevant
     /// `PmmNode::loaned_list_lock`.
     #[pin]
-    pub pages: VmPageDoublyLinkedList,
+    pages: UnsafeCell<VmPageDoublyLinkedList>,
     /// Maintain a list of waiters to be notified once pages have been freed. The Waiter object
     /// itself is stack allocated in the WithLoanedPage method and registered into this list.
     /// Having this be a list of Events of single waiting thread, instead of a single Event
     /// with a list of waiting threads, allows the waiters to retain a reference to the FLPH
     /// object while waiting. This ensures that once FinishFreeLoanedPages performs the signal
     /// on the waiters, the FLPH object can be safely destroyed.
-    pub waiters: fbl::SinglyLinkedList<*mut FreeLoanedPagesHolderWaiter>,
+    waiters: UnsafeCell<fbl::SinglyLinkedList<*mut FreeLoanedPagesHolderWaiter>>,
 }
 
 // Compile-time layout assertions against C++ FreeLoanedPagesHolder
@@ -207,20 +224,48 @@ zr::static_assert!(
 
 impl FreeLoanedPagesHolder {
     /// Creates a new pinned initializer for `FreeLoanedPagesHolder`.
+    ///
+    /// Callers using `stack_pin_init!` must convert the resulting `Pin<&mut Self>` to
+    /// `Pin<&Self>` once (e.g. `let flph = flph.as_ref();`) before the first `begin_free_loaned_*`
+    /// call, and must not form `&mut FreeLoanedPagesHolder` again until `finish_free_loaned_pages`
+    /// completes (see the struct `# Invariants` for embedded `!Unpin` wrappers).
     pub fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
         pin_init::pin_init!(&_this in Self {
-            used: false,
-            pages <- fbl::DoublyLinkedList::new(),
-            waiters: fbl::SinglyLinkedList::new(),
+            used: Cell::new(false),
+            pages <- UnsafeCell::pin_init(fbl::DoublyLinkedList::new()),
+            waiters: UnsafeCell::new(fbl::SinglyLinkedList::new()),
         })
+    }
+
+    /// Returns the type-erased pointer to this holder that is published in `alloc.owner` of every
+    /// page in `pages`.
+    fn owner_ptr(self: Pin<&Self>) -> *mut core::ffi::c_void {
+        ptr::from_ref(self.get_ref()).cast_mut().cast()
+    }
+
+    /// Returns a pinned mutable reference to `pages`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must have exclusive access to `self.pages` (see the struct `# Invariants`), with
+    /// no other reference to `self.pages` live while the returned reference is in use.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn pages_pinned_mut(self: Pin<&Self>) -> Pin<&mut VmPageDoublyLinkedList> {
+        // SAFETY: Per `# Safety`, the caller has exclusive access to `pages` with no conflicting
+        // live reference, and `pages` is structurally pinned inside the pinned `self`.
+        unsafe { Pin::new_unchecked(&mut *self.pages.get()) }
     }
 }
 
 #[pin_init::pinned_drop]
 impl PinnedDrop for FreeLoanedPagesHolder {
     fn drop(self: core::pin::Pin<&mut Self>) {
-        assert!(self.pages.is_empty());
-        assert!(self.waiters.is_empty());
+        // SAFETY: `self` is being dropped with exclusive access (`Pin<&mut Self>`), so no
+        // concurrent access to `pages` or `waiters` can exist.
+        unsafe {
+            assert!((*self.pages.get()).is_empty());
+            assert!((*self.waiters.get()).is_empty());
+        }
     }
 }
 
@@ -1796,12 +1841,18 @@ impl PmmNode {
     ///
     /// # Safety
     ///
-    /// Caller guarantees that page is valid, loaned and owned by them.
+    /// * Caller guarantees that `page` is valid, loaned and owned by them.
+    /// * `flph` must not have already been passed to `finish_free_loaned_pages`.
+    /// * `release_page` must not access `flph` reentrantly, and the caller must complete freeing by
+    ///   calling `finish_free_loaned_pages` on `flph` before `flph` is dropped.
+    /// * No `&mut FreeLoanedPagesHolder` may be created between the first `begin_free_loaned_*`
+    ///   call and the completion of `finish_free_loaned_pages` (see `FreeLoanedPagesHolder`'s
+    ///   `# Invariants`).
     pub unsafe fn begin_free_loaned_page<F: FnOnce(VmPagePtr)>(
         &self,
         page: VmPagePtr,
         release_page: F,
-        mut flph: Pin<&mut FreeLoanedPagesHolder>,
+        flph: Pin<&FreeLoanedPagesHolder>,
     ) {
         let _preempt_disable = AutoPreemptDisabler::new();
         debug_assert!(unsafe { page.is_loaned() });
@@ -1821,30 +1872,34 @@ impl PmmNode {
 
         release_page(page);
 
-        // SAFETY: caller guarantees valid page.
+        // SAFETY: Caller guarantees valid page. `flph` is `!Sync` and `release_page` does not
+        // reenter it, so this thread has exclusive access to `flph.used` and `flph.pages` under
+        // `loaned_list_lock` with no other reference to `flph.pages` live.
         unsafe {
             let p = page_ptr.as_ref();
             // pages freed individually shouldn't be in a queue.
             debug_assert!(!(*p.queue_node.get()).in_container());
-            debug_assert!(!flph.used);
+            debug_assert!(!flph.used.get());
             p.set_state(VmPageState(page_bindings::vm_page_state::ALLOC));
-            (*p.state_union.get()).alloc.owner =
-                (flph.as_mut().get_unchecked_mut() as *mut FreeLoanedPagesHolder).cast();
-            flph.as_mut().project().pages.push_front_raw(page_ptr);
+            (*p.state_union.get()).alloc.owner = flph.owner_ptr();
+            flph.pages_pinned_mut().push_front_raw(page_ptr);
         }
     }
 
     /// Completes the freeing of any loaned pages in |flph|, after which |flph| is allowed to be
     /// destructed. Once this method is called on a given |flph| that object is effectively 'dead'
     /// and is not allowed to be passed to any PmmNode methods.
-    pub fn finish_free_loaned_pages(&self, mut flph: Pin<&mut FreeLoanedPagesHolder>) {
-        if flph.pages.is_empty() {
+    pub fn finish_free_loaned_pages(&self, flph: Pin<&FreeLoanedPagesHolder>) {
+        // SAFETY: `flph` is `!Sync`, this function runs no caller callbacks, and `with_loaned_page`
+        // only accesses `flph.waiters`, so this thread has exclusive read access to `flph.pages`.
+        let pages_ref = unsafe { &*flph.pages.get() };
+        if pages_ref.is_empty() {
             return;
         }
 
         let fill = self.is_free_fill_enabled_racy();
         if fill {
-            for page in flph.pages.iter() {
+            for page in pages_ref.iter() {
                 let vmp = VmPagePtr::new(NonNull::from(page));
                 // SAFETY: valid page in flph.
                 unsafe {
@@ -1856,12 +1911,9 @@ impl PmmNode {
         let _preempt_disable = AutoPreemptDisabler::new();
         ksync::lock!(let mut guard = self.loaned_list_lock.lock());
         let token = guard.as_mut().token_mut();
-        // SAFETY: Only used to derive the owner pointer; `flph` is not moved.
-        let expected_owner =
-            (unsafe { flph.as_mut().get_unchecked_mut() } as *mut FreeLoanedPagesHolder).cast();
-        let flph = flph.project();
-        debug_assert!(!*flph.used);
-        *flph.used = true;
+        let expected_owner = flph.owner_ptr();
+        debug_assert!(!flph.used.get());
+        flph.used.set(true);
 
         // Why default and not "yes"?  The primary reason to delay reuse is to mitigate "bad DMA"
         // involving previously pinned pages.  Because the pages we're about to free had been on
@@ -1869,7 +1921,10 @@ impl PmmNode {
         // |VmCowPages::ReplacePagesWithNonLoanedLocked|) we have no reason to delay their reuse.
         let delay_reuse = PmmOptDelayReuse::Default;
 
-        self.free_loaned_list_locked(token, flph.pages, fill, delay_reuse, |page| {
+        // SAFETY: `flph` is `!Sync` and `loaned_list_lock` is held, so this thread has exclusive
+        // access to `flph.pages`, and `pages_ref` is no longer used.
+        let pages = unsafe { flph.pages_pinned_mut() };
+        self.free_loaned_list_locked(token, pages, fill, delay_reuse, |page| {
             debug_assert!(page.state() == VmPageState(page_bindings::vm_page_state::ALLOC));
             // SAFETY: page is in ALLOC state with owner.
             unsafe {
@@ -1880,7 +1935,10 @@ impl PmmNode {
 
         // With the pager owners all cleared, no more waiters can come along so we can wake all the
         // existing ones up.
-        while let Some(waiter_ptr) = flph.waiters.pop_front() {
+        // SAFETY: `loaned_list_lock` is held and every `alloc.owner` pointer to `flph` was cleared
+        // above, so no other thread can access `flph.waiters`.
+        let waiters = unsafe { &mut *flph.waiters.get() };
+        while let Some(waiter_ptr) = waiters.pop_front() {
             // SAFETY: waiter_ptr is a valid FreeLoanedPagesHolderWaiter on waiter thread stack.
             unsafe {
                 (*waiter_ptr).event.signal();
@@ -1992,7 +2050,13 @@ impl PmmNode {
                         .alloc
                         .owner
                         .cast::<FreeLoanedPagesHolder>();
-                    (*flph_ptr).waiters.push_front_raw(waiter.as_ref().get_ref()
+                    // SAFETY: `flph_ptr` is non-null (checked above) and points to a live, pinned
+                    // `FreeLoanedPagesHolder` derived from `Pin<&FreeLoanedPagesHolder>` (with
+                    // `UnsafeCell` write provenance). `loaned_list_lock` is held, guarding
+                    // `waiters`, and no `&mut FreeLoanedPagesHolder` exists while `alloc.owner` is
+                    // non-null (see `FreeLoanedPagesHolder`'s `# Invariants`).
+                    let waiters_ptr = UnsafeCell::raw_get(&raw const (*flph_ptr).waiters);
+                    (*waiters_ptr).push_front_raw(waiter.as_ref().get_ref()
                         as *const FreeLoanedPagesHolderWaiter
                         as *mut FreeLoanedPagesHolderWaiter);
                 }
@@ -2028,14 +2092,21 @@ impl PmmNode {
     ///
     /// # Safety
     ///
-    /// Caller guarantees that all |pages| are valid, loaned and owned by them.
+    /// * Caller guarantees that all |pages| are valid, loaned and owned by them.
+    /// * `flph` must not have already been passed to `finish_free_loaned_pages`.
+    /// * `release_list` must not access `flph` reentrantly, and if `pages` is non-empty, the
+    ///   caller must complete freeing by calling `finish_free_loaned_pages` on `flph` before `flph`
+    ///   is dropped.
+    /// * No `&mut FreeLoanedPagesHolder` may be created between the first `begin_free_loaned_*`
+    ///   call and the completion of `finish_free_loaned_pages` (see `FreeLoanedPagesHolder`'s
+    ///   `# Invariants`).
     pub unsafe fn begin_free_loaned_array<
         F: FnOnce(&[VmPagePtr], Pin<&mut VmPageDoublyLinkedList>),
     >(
         &self,
         pages: &[VmPagePtr],
         release_list: F,
-        mut flph: Pin<&mut FreeLoanedPagesHolder>,
+        flph: Pin<&FreeLoanedPagesHolder>,
     ) {
         let _preempt_disable = AutoPreemptDisabler::new();
         // On entry we expect all pages to have a backlink.
@@ -2052,26 +2123,29 @@ impl PmmNode {
 
         ksync::lock!(let guard = self.loaned_list_lock.lock());
         let _token = guard.token();
-        debug_assert!(!flph.used);
+        debug_assert!(!flph.used.get());
 
         pin_init::stack_pin_init!(let free_list = DoublyLinkedList::<NonNull<VmPage>>::new());
         release_list(pages, free_list.as_mut());
 
         // Validate that the callback populated the free list correctly.
         let mut expected = 0usize;
+        let owner_ptr = flph.owner_ptr();
         for p in free_list.iter() {
             // SAFETY: p is in ALLOC state and we hold loaned_list_lock.
             unsafe {
                 p.set_state(VmPageState(page_bindings::vm_page_state::ALLOC));
-                (*p.state_union.get()).alloc.owner =
-                    (flph.as_mut().get_unchecked_mut() as *mut FreeLoanedPagesHolder).cast();
+                (*p.state_union.get()).alloc.owner = owner_ptr;
             }
             debug_assert!(pages[expected].as_non_null() == NonNull::from(p));
             expected += 1;
         }
         debug_assert_eq!(expected, pages.len());
 
-        flph.project().pages.cursor_front_mut().splice(free_list.as_mut());
+        // SAFETY: `flph` is `!Sync`, `loaned_list_lock` is held, and `release_list` does not
+        // reenter `flph`, so this thread has exclusive access to `flph.pages` with no other
+        // reference to it live.
+        unsafe { flph.pages_pinned_mut() }.cursor_front_mut().splice(free_list.as_mut());
     }
 
     fn free_loaned_list_locked<F: FnMut(&VmPage)>(
@@ -2822,6 +2896,17 @@ unsafe extern "C" fn rust_pmm_node_free_list(
     unsafe { node.free_list(list, delay_reuse) };
 }
 
+/// # Safety
+///
+/// * `node` must point to a valid, initialized `PmmNode`.
+/// * `page` must be a valid loaned `vm_page_t` owned by the caller.
+/// * `release_page` must be a valid callback that accepts `(page, cookie)`, releases `page` from
+///   its owning page queue, and does not access `flph` reentrantly.
+/// * `flph` must be non-null, aligned, and point to a valid, pinned `FreeLoanedPagesHolder` that
+///   has not already been passed to `rust_pmm_node_finish_free_loaned_pages`, accessed only on this
+///   thread (other than `waiters` under `loaned_list_lock`), with no `&mut FreeLoanedPagesHolder`
+///   created while pages remain held in `flph` before `rust_pmm_node_finish_free_loaned_pages`
+///   completes and before `flph` is dropped.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_pmm_node_begin_free_loaned_page(
     node: *mut PmmNode,
@@ -2830,14 +2915,21 @@ unsafe extern "C" fn rust_pmm_node_begin_free_loaned_page(
     cookie: *mut core::ffi::c_void,
     flph: *mut FreeLoanedPagesHolder,
 ) {
-    // SAFETY: node, page, and flph are valid.
+    // SAFETY: Per `# Safety`, `node` points to a valid, initialized `PmmNode`.
     let node = unsafe { &*node };
+    // SAFETY: Per `# Safety`, `page` points to a valid loaned `vm_page_t`.
     let page = unsafe { VmPagePtr::from_ffi(page) }.expect("null page");
-    let flph = unsafe { Pin::new_unchecked(&mut *flph) };
+    // SAFETY: Per `# Safety`, `flph` is non-null, aligned, and points to a valid, pinned
+    // `FreeLoanedPagesHolder` with no conflicting `&mut` borrow.
+    let flph = unsafe { Pin::new_unchecked(&*flph) };
+    // SAFETY: Per `# Safety`, `page` is valid, loaned, and owned by the caller, `release_page` is
+    // valid with `cookie` and does not reenter `flph`, and the caller finishes freeing `flph`
+    // before dropping it.
     unsafe {
         node.begin_free_loaned_page(
             page,
             |p| {
+                // SAFETY: Per `# Safety`, `release_page` is a valid callback for `(p, cookie)`.
                 release_page(p.as_ffi(), cookie);
             },
             flph,
@@ -2845,17 +2937,37 @@ unsafe extern "C" fn rust_pmm_node_begin_free_loaned_page(
     }
 }
 
+/// # Safety
+///
+/// * `node` must point to a valid, initialized `PmmNode`.
+/// * `flph` must be non-null, aligned, and point to a valid, pinned `FreeLoanedPagesHolder`
+///   accessed only on this thread (other than `waiters` under `loaned_list_lock`), with no
+///   `&mut FreeLoanedPagesHolder` created until this call returns.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_pmm_node_finish_free_loaned_pages(
     node: *mut PmmNode,
     flph: *mut FreeLoanedPagesHolder,
 ) {
-    // SAFETY: node and flph are valid.
+    // SAFETY: Per `# Safety`, `node` points to a valid, initialized `PmmNode`.
     let node = unsafe { &*node };
-    let flph = unsafe { Pin::new_unchecked(&mut *flph) };
+    // SAFETY: Per `# Safety`, `flph` is non-null, aligned, and points to a valid, pinned
+    // `FreeLoanedPagesHolder` with no conflicting `&mut` borrow.
+    let flph = unsafe { Pin::new_unchecked(&*flph) };
     node.finish_free_loaned_pages(flph);
 }
 
+/// # Safety
+///
+/// * `node` must point to a valid, initialized `PmmNode`.
+/// * When `count > 0`, `pages` must point to `count` valid loaned `vm_page_t*` entries owned by
+///   the caller.
+/// * `release_list` must be a valid callback that accepts `(pages, count, free_list, cookie)`,
+///   populates `free_list` with the released pages, and does not access `flph` reentrantly.
+/// * `flph` must be non-null, aligned, and point to a valid, pinned `FreeLoanedPagesHolder` that
+///   has not already been passed to `rust_pmm_node_finish_free_loaned_pages`, accessed only on this
+///   thread (other than `waiters` under `loaned_list_lock`), with no `&mut FreeLoanedPagesHolder`
+///   created while pages remain held in `flph` before `rust_pmm_node_finish_free_loaned_pages`
+///   completes and before `flph` is dropped.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_pmm_node_begin_free_loaned_array(
     node: *mut PmmNode,
@@ -2870,15 +2982,27 @@ unsafe extern "C" fn rust_pmm_node_begin_free_loaned_array(
     cookie: *mut core::ffi::c_void,
     flph: *mut FreeLoanedPagesHolder,
 ) {
-    // SAFETY: node, pages, and flph are valid.
+    // SAFETY: Per `# Safety`, `node` points to a valid, initialized `PmmNode`.
     let node = unsafe { &*node };
-    let raw_slice = unsafe { core::slice::from_raw_parts(pages, count) };
-    let ptr_slice: &[VmPagePtr] = unsafe { core::mem::transmute(raw_slice) };
-    let flph = unsafe { Pin::new_unchecked(&mut *flph) };
+    // SAFETY: Per `# Safety`, when `count > 0`, `pages` points to `count` valid (non-null)
+    // `vm_page_t*` entries, each of which is a valid `VmPagePtr` because `VmPagePtr` is
+    // `#[repr(transparent)]` over `NonNull<VmPage>`; `zr::slice_from_raw_parts` handles
+    // `count == 0` (including null `pages`).
+    let ptr_slice: &[VmPagePtr] =
+        unsafe { zr::slice_from_raw_parts(pages.cast::<VmPagePtr>(), count) };
+    // SAFETY: Per `# Safety`, `flph` is non-null, aligned, and points to a valid, pinned
+    // `FreeLoanedPagesHolder` with no conflicting `&mut` borrow.
+    let flph = unsafe { Pin::new_unchecked(&*flph) };
+    // SAFETY: Per `# Safety`, all pages in `ptr_slice` are valid, loaned, and owned by the caller,
+    // `release_list` is valid with `cookie` and does not reenter `flph`, and the caller finishes
+    // freeing `flph` before dropping it.
     unsafe {
         node.begin_free_loaned_array(
             ptr_slice,
             |pages_slice, free_list| {
+                // SAFETY: Per `# Safety`, `release_list` is valid for `(pages, len, free_list,
+                // cookie)`, and `free_list` is a pinned `VmPageDoublyLinkedList` that
+                // `release_list` mutates in place without moving.
                 release_list(
                     pages,
                     pages_slice.len(),
@@ -2911,7 +3035,7 @@ mod pmm_node_rust {
     use pin_init::{stack_pin_init, stack_try_pin_init};
     use unittest::{
         assert_gt, assert_ok, assert_true, expect_eq, expect_false, expect_ne, expect_ok,
-        expect_true, unwrap_ok,
+        expect_true, unwrap_ok, unwrap_some,
     };
     use zx_status::Status;
 
@@ -3056,15 +3180,16 @@ mod pmm_node_rust {
 
         pub fn free_loaned_page(&self, page: VmPagePtr) {
             pin_init::stack_pin_init!(let flph = FreeLoanedPagesHolder::init());
+            let flph = flph.as_ref();
             // SAFETY: page was allocated as loaned and flph is a valid pinned holder.
             unsafe {
                 self.node.begin_free_loaned_page(
                     page,
                     |p| crate::vm::pmm::node().page_queues().remove(p),
-                    flph.as_mut(),
+                    flph,
                 );
             }
-            self.node.finish_free_loaned_pages(flph.as_mut());
+            self.node.finish_free_loaned_pages(flph);
         }
     }
 
@@ -4141,12 +4266,13 @@ mod pmm_node_rust {
         // 2. Begin freeing the loaned page into a `FreeLoanedPagesHolder`.
         // The page is now in ALLOC state with non-null `alloc.owner` pointing to `flph`.
         stack_pin_init!(let flph = FreeLoanedPagesHolder::init());
+        let flph = flph.as_ref();
         // SAFETY: page was allocated as loaned and flph is a valid pinned holder.
         unsafe {
             node.node().begin_free_loaned_page(
                 page,
                 |p| crate::vm::pmm::node().page_queues().remove(p),
-                flph.as_mut(),
+                flph,
             );
         }
 
@@ -4177,7 +4303,7 @@ mod pmm_node_rust {
         expect_false!(completed.load(Ordering::Relaxed));
 
         // Finish freeing loaned pages, which wakes up the waiter thread.
-        node.node().finish_free_loaned_pages(flph.as_mut());
+        node.node().finish_free_loaned_pages(flph);
 
         // Wait for the thread to complete.
         // SAFETY: thread is a valid Thread handle.
@@ -4214,6 +4340,256 @@ mod pmm_node_rust {
             node.node().end_loan(page);
             node.node().free_page(page, PmmOptDelayReuse::Default);
         }
+    }
+
+    /// Verifies calling `begin_free_loaned_page` multiple times with an active waiter on `flph`.
+    #[test]
+    fn node_with_loaned_page_multiple_begin() {
+        stack_try_pin_init!(let node = ManagedPmmNode::init());
+        let mut node = unwrap_ok!(node);
+        assert_ok!(node.as_mut().setup());
+
+        let _cleanup = ScopedLoaningEnabled::new(true);
+
+        stack_pin_init!(let list = VmPageDoublyLinkedList::new());
+        assert_ok!(node.node().alloc_pages(2, 0, list.as_mut()));
+        // SAFETY: `list` contains valid allocated pages to loan.
+        unsafe {
+            node.node().begin_loan(list.as_mut(), PmmOptDelayReuse::Default);
+        }
+
+        let mut loaned_pages = [None; 2];
+        assert_ok!(node.alloc_loaned_pages(2, &mut loaned_pages));
+        let page0 = unwrap_some!(loaned_pages[0]);
+        let page1 = unwrap_some!(loaned_pages[1]);
+
+        stack_pin_init!(let flph = FreeLoanedPagesHolder::init());
+        let flph = flph.as_ref();
+
+        // Begin freeing `page0`, publishing `flph` as its `alloc.owner`.
+        // SAFETY: `page0` was allocated as loaned and `flph` is a valid pinned holder.
+        unsafe {
+            node.node().begin_free_loaned_page(
+                page0,
+                |p| crate::vm::pmm::node().page_queues().remove(p),
+                flph,
+            );
+        }
+
+        let completed = AtomicBool::new(false);
+        let seen_free_loaned = AtomicBool::new(false);
+        let args = WithLoanedPageWaiterArgs {
+            node: ptr::from_ref(node.node()),
+            page: page0,
+            completed: ptr::from_ref(&completed),
+            seen_free_loaned: ptr::from_ref(&seen_free_loaned),
+        };
+
+        // Wait on `flph` while a second `begin_free_loaned_page` later mutates it.
+        // SAFETY: `args` outlives the spawned thread, which is joined before returning.
+        let thread = match unsafe {
+            thread::spawn(
+                c"with_loaned_page waiter 2".as_ptr(),
+                with_loaned_page_waiter_thread,
+                ptr::from_ref(&args).cast_mut().cast(),
+            )
+        } {
+            Ok(thread) => thread,
+            Err(err) => {
+                // Drain `flph` and return both pages before failing the test so
+                // `FreeLoanedPagesHolder::drop` and `ManagedPmmNode::drop` do not panic.
+                // SAFETY: `page1` was allocated as loaned and `flph` is the same pinned holder.
+                unsafe {
+                    node.node().begin_free_loaned_page(
+                        page1,
+                        |p| crate::vm::pmm::node().page_queues().remove(p),
+                        flph,
+                    );
+                }
+                node.node().finish_free_loaned_pages(flph);
+                // SAFETY: `page0` and `page1` are valid loaned page pointers in `free_loaned_list`.
+                unsafe {
+                    node.node().cancel_loan(page0);
+                    node.node().cancel_loan(page1);
+                    node.node().end_loan(page0);
+                    node.node().end_loan(page1);
+                    node.node().free_page(page0, PmmOptDelayReuse::Default);
+                    node.node().free_page(page1, PmmOptDelayReuse::Default);
+                }
+                assert_ok!(Err::<(), _>(err));
+                unreachable!();
+            }
+        };
+
+        // Wait for the waiter thread to register itself in `flph.waiters`, which `with_loaned_page`
+        // does under `loaned_list_lock` just before blocking. `completed` can only be set here if
+        // `with_loaned_page` wrongly ran its callback while `flph` holds `page0`, so stop polling
+        // in that case and let the expectation below fail instead of hanging.
+        loop {
+            let waiter_registered = {
+                let _preempt_disable = AutoPreemptDisabler::new();
+                ksync::lock!(let _guard = node.node().loaned_list_lock.lock());
+                // SAFETY: `loaned_list_lock` is held, which guards `flph.waiters`.
+                !unsafe { (*flph.waiters.get()).is_empty() }
+            };
+            if waiter_registered || completed.load(Ordering::Relaxed) {
+                break;
+            }
+            expect_ok!(thread::sleep_relative(DurationMono::from_millis(1)));
+        }
+        expect_false!(completed.load(Ordering::Relaxed));
+
+        // Begin freeing `page1` on the same `flph` while `with_loaned_page` is waiting on it.
+        // SAFETY: `page1` was allocated as loaned and `flph` is the same pinned holder.
+        unsafe {
+            node.node().begin_free_loaned_page(
+                page1,
+                |p| crate::vm::pmm::node().page_queues().remove(p),
+                flph,
+            );
+        }
+        expect_false!(completed.load(Ordering::Relaxed));
+
+        node.node().finish_free_loaned_pages(flph);
+        // SAFETY: `thread` is a valid Thread handle.
+        let join_result = unsafe { thread.join(InstantMono::INFINITE) };
+        // A failed `join` reports a negative status, which is distinct from the waiter's 0 return.
+        expect_eq!(0, join_result.unwrap_or_else(Status::into_raw));
+
+        expect_true!(completed.load(Ordering::Relaxed));
+        expect_true!(seen_free_loaned.load(Ordering::Relaxed));
+
+        // SAFETY: `page0` and `page1` are valid loaned page pointers in `free_loaned_list`.
+        unsafe {
+            node.node().cancel_loan(page0);
+            node.node().cancel_loan(page1);
+            node.node().end_loan(page0);
+            node.node().end_loan(page1);
+            node.node().free_page(page0, PmmOptDelayReuse::Default);
+            node.node().free_page(page1, PmmOptDelayReuse::Default);
+        }
+    }
+
+    /// Verifies `begin_free_loaned_array` moves loaned pages into `flph` until it is finished.
+    #[test]
+    fn node_begin_free_loaned_array() {
+        stack_try_pin_init!(let node = ManagedPmmNode::init());
+        let mut node = unwrap_ok!(node);
+        assert_ok!(node.as_mut().setup());
+
+        let _cleanup = ScopedLoaningEnabled::new(true);
+
+        stack_pin_init!(let list = VmPageDoublyLinkedList::new());
+        assert_ok!(node.node().alloc_pages(2, 0, list.as_mut()));
+        // SAFETY: `list` contains valid allocated pages to loan.
+        unsafe {
+            node.node().begin_loan(list.as_mut(), PmmOptDelayReuse::Default);
+        }
+
+        let mut loaned_pages = [None; 2];
+        assert_ok!(node.alloc_loaned_pages(2, &mut loaned_pages));
+        let pages = [unwrap_some!(loaned_pages[0]), unwrap_some!(loaned_pages[1])];
+        expect_eq!(0, node.node().count_loaned_free_pages());
+
+        stack_pin_init!(let flph = FreeLoanedPagesHolder::init());
+        let flph = flph.as_ref();
+
+        // SAFETY: `pages` were allocated as loaned and are in the page queues, `flph` is a valid
+        // pinned holder that `remove_array_into_list` does not access, and
+        // `finish_free_loaned_pages` is called on `flph` below before it is dropped.
+        unsafe {
+            node.node().begin_free_loaned_array(
+                &pages,
+                |pages, free_list| {
+                    crate::vm::pmm::node().page_queues().remove_array_into_list(pages, free_list)
+                },
+                flph,
+            );
+        }
+
+        // Both pages are now held by `flph` rather than returned to `free_loaned_list`.
+        for page in pages {
+            expect_true!(page.state() == VmPageState(vm_page_state::ALLOC));
+            // SAFETY: `page` is a valid page held by `flph`, and only this thread writes its
+            // `alloc.owner` until `finish_free_loaned_pages` is called.
+            let owner = unsafe { (*page.as_ref().state_union.get()).alloc.owner };
+            expect_eq!(flph.owner_ptr(), owner);
+        }
+        expect_eq!(0, node.node().count_loaned_free_pages());
+
+        node.node().finish_free_loaned_pages(flph);
+
+        // Both pages are back in `free_loaned_list`, so `with_loaned_page` no longer waits.
+        expect_eq!(2, node.node().count_loaned_free_pages());
+        for page in pages {
+            let mut seen_free_loaned = false;
+            node.node().with_loaned_page(page, |p| {
+                // SAFETY: `p` is a valid loaned page pointer.
+                seen_free_loaned = unsafe { p.is_free_loaned() };
+            });
+            expect_true!(seen_free_loaned);
+        }
+
+        // SAFETY: `pages` are valid loaned page pointers in `free_loaned_list`.
+        unsafe {
+            node.node().cancel_loan(pages[0]);
+            node.node().cancel_loan(pages[1]);
+            node.node().end_loan(pages[0]);
+            node.node().end_loan(pages[1]);
+            node.node().free_page(pages[0], PmmOptDelayReuse::Default);
+            node.node().free_page(pages[1], PmmOptDelayReuse::Default);
+        }
+    }
+
+    /// `release_list` callback for `rust_pmm_node_begin_free_loaned_array` that records `count`.
+    ///
+    /// # Safety
+    ///
+    /// `cookie` must point to a live `Cell<Option<usize>>` that only the calling thread accesses.
+    unsafe extern "C" fn record_release_list_count(
+        _pages: *mut *mut page_bindings::vm_page_t,
+        count: usize,
+        _free_list: *mut VmPageDoublyLinkedList,
+        cookie: *mut core::ffi::c_void,
+    ) {
+        // SAFETY: Per `# Safety`, `cookie` points to a live `Cell<Option<usize>>`.
+        let seen_count = unsafe { &*cookie.cast::<Cell<Option<usize>>>() };
+        seen_count.set(Some(count));
+    }
+
+    /// Verifies `rust_pmm_node_begin_free_loaned_array` is a no-op for a null, zero-length array.
+    #[test]
+    fn node_begin_free_loaned_array_ffi_empty() {
+        stack_try_pin_init!(let node = ManagedPmmNode::init());
+        let mut node = unwrap_ok!(node);
+        assert_ok!(node.as_mut().setup());
+
+        stack_pin_init!(let flph = FreeLoanedPagesHolder::init());
+        let flph = flph.as_ref();
+
+        let seen_count = Cell::new(None::<usize>);
+        // SAFETY: `node.node()` is a valid, initialized `PmmNode`. `count` is 0, so the null
+        // `pages` is never read. `record_release_list_count` is valid with the `seen_count` cookie
+        // and does not access `flph`, which is a valid pinned holder that has not been finished
+        // and has no `&mut` borrow.
+        unsafe {
+            super::rust_pmm_node_begin_free_loaned_array(
+                ptr::from_ref(node.node()).cast_mut(),
+                ptr::null_mut(),
+                0,
+                record_release_list_count,
+                ptr::from_ref(&seen_count).cast_mut().cast(),
+                ptr::from_ref(flph.get_ref()).cast_mut(),
+            );
+        }
+
+        // `release_list` saw an empty array and `flph` was left untouched, so `flph` is dropped
+        // below without `finish_free_loaned_pages` (`FreeLoanedPagesHolder`'s drop asserts that it
+        // holds no pages or waiters).
+        expect_true!(seen_count.get() == Some(0));
+        expect_false!(flph.used.get());
+        // SAFETY: Only this thread accesses `flph.pages`.
+        expect_true!(unsafe { (*flph.pages.get()).is_empty() });
     }
 
     struct PmmSlabWaiterArgs {
