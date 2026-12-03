@@ -825,16 +825,9 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_resize_update_child_limits",
     "cpp_vm_cow_pages_upgrade_from_raw",
     "cpp_vm_cow_pages_get_paged_backlink_locked",
-    "cpp_priority_changer_construct",
-    "cpp_priority_changer_destroy",
-    "cpp_priority_changer_prepare_may_not_already_be_high_priority",
-    "cpp_priority_changer_prepare_is_already_high_priority_locked",
-    "cpp_priority_changer_change_high_priority_count_locked",
-    "cpp_priority_changer_lock",
   ]
   type_allowlist = [
     "PageSourceType",
-    "PriorityChanger",
     "ScopedPageFreedList",
     "VmCowPages",
     "VmCowPages_CanOverwriteSlot",
@@ -859,7 +852,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
   var_allowlist = [ "VmCowPagesOptions_.*" ]
   opaque_types = [
     "DiscardableVmoTracker",
-    "PriorityChanger",
     "ScopedPageFreedList",
     "VmCowPages",
     "VmCowPages_DeferredOps",
@@ -869,7 +861,6 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "VmCowPages_CanOverwriteSlot",
   ]
   function_blocklist = [
-    "PriorityChanger_.*",
     "ScopedPageFreedList_.*",
     "VmCowPages_.*",
     "VmCowRange_.*",

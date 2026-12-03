@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use crate::kernel::event::Event;
+use crate::ksync_kernel::CriticalMutexOrderedPolicy;
 use crate::user_copy::UserInOutPtr;
 use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
@@ -316,9 +317,20 @@ pub fn change_vmo_high_priority_count(vmo: &VmObjectPaged, delta: NonZeroI64) {
     if delta.get() > 0 {
         pc.as_mut().prepare_may_not_already_be_high_priority();
     }
-    ksync::lock!(let guard = ksync::aliased_lock(vmo.lock_ref(), pc.lock()));
-    let (_, cow_token) = guard.tokens();
-    pc.change_high_priority_count_locked(cow_token);
+    ksync::lock!(let mut guard = ksync::aliased_lock_policy_with::<
+        _,
+        _,
+        _,
+        _,
+        CriticalMutexOrderedPolicy,
+    >(vmo.lock_ref(), pc.lock(), vmo.lock_order() as usize));
+    let cow_token = guard.as_mut().token_mut();
+    // SAFETY: `guard` holds `pc.lock()`, the lock of the `VmCowPages` that `pc` was made for, and
+    // `cow_token` is the token of that acquisition. `guard` acquired the lock just above in this
+    // function, so this thread did not hold it before (the lock is not recursive) and no caller
+    // frame holds a reference or cursor into the page list. This function passes the token to
+    // nothing before this call and holds no such reference or cursor itself.
+    unsafe { pc.as_mut().change_high_priority_count_locked(cow_token) };
 }
 
 /// Simple linear congruential generator used by VM unit tests.

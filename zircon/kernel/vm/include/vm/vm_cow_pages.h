@@ -40,7 +40,6 @@
 class BatchPQRemove;
 class VmObjectPaged;
 class DiscardableVmoTracker;
-class PriorityChanger;
 
 enum class VmCowPagesOptions : uint32_t {
   // Externally-usable flags:
@@ -144,9 +143,7 @@ extern "C" FreeLoanedPagesHolder* rust_scoped_page_freed_list_flph(ScopedPageFre
 // explicitly transitioned to the Dead state prior to being destructed. The explicit transition
 // ensures that a VmCowPages does not own any pages whilst in its destructor, and hence while the
 // object is unreachable due to having a ref count of 0.
-class VmCowPages final : public fbl::ContainableBaseClasses<
-                             fbl::TaggedDoublyLinkedListable<VmCowPages*, internal::ChildListTag>>,
-                         public fbl::RefCountedUpgradeable<VmCowPages> {
+class VmCowPages final : public fbl::RefCountedUpgradeable<VmCowPages> {
  public:
   static zx_status_t Create(VmCowPagesOptions options, uint32_t pmm_alloc_flags, uint64_t size,
                             ktl::unique_ptr<DiscardableVmoTracker> discardable_tracker,
@@ -571,7 +568,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
 
   friend class fbl::RefPtr<VmCowPages>;
   friend class LockedParentWalker;
-  friend class PriorityChanger;
   friend void ::cpp_vm_cow_pages_free(VmCowPages*);
   friend void* ::cpp_vm_cow_pages_state(VmCowPages* cow);
   friend DiscardableVmoTracker* ::cpp_vm_cow_pages_discardable_tracker(const VmCowPages* cow);
@@ -891,10 +887,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // and cannot be deleted.
   bool MergeContentWithChildLocked() TA_REQ(lock());
 
-  // Updates the page queue of an existing non-pinned page, moving it to whichever queue is
-  // appropriate.
-  void MoveToNotPinnedLocked(vm_page_t* page, uint64_t offset) TA_REQ(lock());
-
   // Places a newly added, not yet pinned, page into the appropriate page queue.
   void SetNotPinnedLocked(vm_page_t* page, uint64_t offset) TA_REQ(lock());
 
@@ -902,11 +894,11 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // TODO(https://fxbug.dev/531878739): Remove once TreeWalkCursor is ported to Rust.
   void ResizeUpdateChildLimits(uint64_t s) TA_EXCL(lock());
 
-  // Removes the specified child from this objects |children_list_| and performs any hierarchy
+  // Removes the specified child from this objects child list and performs any hierarchy
   // updates that need to happen as a result. This does not modify the |parent_| member of the
   // removed child and if this is not being called due to |removed| being destructed it is the
   // callers responsibility to correct parent_.
-  // If |removed| has a sibling to its right (i.e. next in the children_list_) then |sibling| must
+  // If |removed| has a sibling to its right (i.e. next in the child list) then |sibling| must
   // be a locked pointer to it. The exception being if this is a hidden node with two children, in
   // which case if |removed| is the right child then |sibling| should be set to the left child.
   __NO_INLINE void RemoveChildLocked(VmCowPages* removed, const LockedPtr& sibling) TA_REQ(lock())
@@ -915,12 +907,25 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // Inserts a newly created VmCowPages into this hierarchy as a child of this VmCowPages.
   // Initializes child members based on the passed in values that only have meaning when an object
   // is a child. This updates the parent_ field in child to hold a refptr to |this|.
+  // TODO(https://fxbug.dev/531878739): Remove once clone creation is ported to Rust.
   void AddChildLocked(VmCowPages* child, uint64_t offset, uint64_t parent_limit) TA_REQ(lock())
       TA_REQ(child->lock());
 
-  void ReplaceChildLocked(VmCowPages* old, VmCowPages* new_child) TA_REQ(lock());
+  // TODO(https://fxbug.dev/531878739): Remove once child removal is ported to Rust.
+  void ReplaceChildLocked(VmCowPages* old, VmCowPages* new_child) TA_REQ(lock())
+      TA_REQ(new_child->lock());
 
+  // TODO(https://fxbug.dev/531878739): Remove once child removal is ported to Rust.
   void DropChildLocked(VmCowPages* c) TA_REQ(lock());
+
+  // The first child in the child list, or nullptr if there are no children.
+  // TODO(https://fxbug.dev/531878739): Remove once the callers are ported to Rust.
+  VmCowPages* first_child_locked() const TA_REQ(lock());
+
+  // The child that follows |child|, which must be in the child list, or nullptr if |child| is the
+  // last one.
+  // TODO(https://fxbug.dev/531878739): Remove once the callers are ported to Rust.
+  VmCowPages* next_sibling_locked(const VmCowPages* child) const TA_REQ(lock());
 
   // Applies the specific operation to all mappings in the given range against descendants/cow
   // children. The operation is not applied for this object. Only the DeferredOps is expected to
@@ -983,10 +988,6 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   // The page source, if any.
   PageSource* page_source() const;
 
-  // list of every child
-  fbl::TaggedDoublyLinkedList<VmCowPages*, internal::ChildListTag> children_list_
-      TA_GUARDED(lock());
-
   // To support iterating over a subtree a cursor object is used and installed in nodes as they are
   // iterated. This ensures that if iteration races with any node destruction that the cursor can be
   // used to perform fixups.
@@ -1040,10 +1041,8 @@ class VmCowPages final : public fbl::ContainableBaseClasses<
   void set_root_parent_offset_locked(uint64_t v) TA_REQ(lock());
 
   uint32_t children_list_len_locked() const TA_REQ(lock());
-  void set_children_list_len_locked(uint32_t v) TA_REQ(lock());
   uint32_t pending_child_range_updates_locked() const TA_REQ(lock());
   int64_t high_priority_count_locked() const TA_REQ(lock());
-  void set_high_priority_count_locked(int64_t v) TA_REQ(lock());
   bool pager_stats_modified_locked() const TA_REQ(lock());
   void set_pager_stats_modified_locked(bool v) TA_REQ(lock());
   LifeCycle life_cycle_locked() const TA_REQ(lock());
@@ -1100,11 +1099,6 @@ class VmCowPages::DeferredOps {
   // Methods are private as they are only intended for use by the VmCowPages and not the external
   // caller holding this object on their stack.
   friend VmCowPages;
-  friend PriorityChanger;
-
-  // Retrieves the underlying resource containers. Any pages (loaned or otherwise) that are added
-  // will be freed *after* any range change operations are first performed.
-  ScopedPageFreedList& FreedList(VmCowPages* self) TA_REQ(self->lock());
 
   const VmCowPages* self() const;
 
@@ -1113,120 +1107,6 @@ class VmCowPages::DeferredOps {
 #else
   [[maybe_unused]] OpaqueStorage<88, 8> storage_{};
 #endif
-};
-
-// PriorityChanger is a transaction object for changing the high priority count of VmCowPages
-// objects. The high priority count is used to manage page reclamation. This object ensures that a
-// DeferredOps object is created against the correct VmCowPages, which might be an ancestor of
-// |target_|. PriorityChanger does the following:
-//
-// * Manages the lifetime of VmCowPages to ensure they last until the
-// priority change operation, by holding a RefPtr.
-// * Handles the construction of the DeferredOps object.
-// * Clarifies which operations need to be done within the VmCowPages lock and which need to happen
-// without the lock being held.
-// * Presents a high-level API to VmMapping and VmObjectPaged.
-// * Handles traversing up the VmCowPages hierarchy to ensure that high priority status is
-// propagated.
-//
-// Callers should prefer |VmMapping::set_memory_priority_locked|,
-// |VmMapping::set_memory_priority_default_locked_object|, or
-// |VmMapping::set_memory_priority_high_already_positive_locked_object|, if applicable.
-//
-// To change the high priority count of a VmCowPages, you should first construct the PriorityChanger
-// object. Then,
-// * If |delta| < 0, you must immediately call one of the Change* methods, which change the high
-// priority count of |target|.
-// * If |delta| > 0, you must call an applicable Prepare* method to set up the prerequisites for the
-// priority change operation, then call one of the Change* methods.
-//
-// This class is not thread-safe.
-class PriorityChanger {
- public:
-  // Construct a priority changer to change the high priority count of |target|. When |delta| is
-  // positive, we go towards high priority. When it's negative, we move towards default
-  // priority.
-  //
-  // The constructor may be called with or without |target|'s lock being held.
-  //
-  // The caller must ensure that |target| remains valid during the lifetime of PriorityChanger.
-  PriorityChanger(int64_t delta, VmCowPages* target);
-
-  ~PriorityChanger() {
-    // Setting up a PriorityChanger without using it is wasteful.
-    DEBUG_ASSERT(state_ == PriorityChangerState::DONE);
-  }
-
-  DISALLOW_COPY_ASSIGN_AND_MOVE(PriorityChanger);
-
-  Lock<CriticalMutex>* lock() const TA_RET_CAP(target_->lock()) { return target_->lock(); }
-  Lock<CriticalMutex>& lock_ref() const TA_RET_CAP(target_->lock()) { return target_->lock_ref(); }
-
-  // This method may be called if |target|'s root page source has no loaned pages. Prefer other
-  // Prepare* methods as this is typically hard to reason about.
-  //
-  // If you call this method, please leave a comment explaining how you know there are no loaned
-  // pages in the current VmObject hierarchy.
-  //
-  // This method must be called with |target|'s lock held.
-  void PrepareHasNoLoanedPagesLocked() TA_REQ(lock());
-
-  // This method may be called if |target| already has a |high_priority_count_| > 0.
-  //
-  // This method must be called with |target|'s lock held.
-  void PrepareIsAlreadyHighPriorityLocked() TA_REQ(lock());
-
-  // This method must be called *without* holding |target|'s VmCowPages lock. In addition, the
-  // caller must not hold a PriorityChanger or DeferredOps on any other VmCowPages in |target|'s
-  // hierarchy.
-  void PrepareMayNotAlreadyBeHighPriority() TA_EXCL(lock());
-
-  // Increments or decrements the priority count of this VMO. The high priority count is used to
-  // control any page reclamation, and applies to the whole VMO, including its parents. The count is
-  // never allowed to go negative and so callers must only subtract what they have already added.
-  // Further, callers are required to remove any additions before the VMO is destroyed.
-  void ChangeHighPriorityCountLocked() TA_REQ(lock());
-
-  // Internal (to VmCowPages) helper for modifying just this value of |high_priority_count_| without
-  // performing any propagating.
-  void ChangeSingleHighPriorityCountLocked() TA_REQ(lock());
-
- private:
-  enum class PriorityChangerState : uint8_t {
-    // User must call one of the Prepare* methods next.
-    CONSTRUCTED,
-    // User can call one of the Change* methods next.
-    READY_TO_CHANGE,
-    // User already called Change* so the only thing we can do is call the destructor.
-    DONE
-  };
-
-  // Helper for PriorityChanger::ChangeSingleHighPriorityCountLocked and
-  // PriorityChanger::ChangeHighPriorityCountLocked. Returns a new delta for whatever priority
-  // change needs to be applied to the parent. With a zero return value, propagation must be
-  // halted.
-  //
-  // This method is called with |current| starting as |target_|, and may eventually be called with
-  // |current| as |root_|.
-  //
-  // Provide root_deferred whenever there may be loaned pages in the root.
-  //
-  // This method is static so that we can keep delta_ const, and propagate the change by using the
-  // return value.
-  static int64_t ChangeSingleHighPriorityCountLockedHelper(
-      VmCowPages& current, int64_t delta, ktl::optional<VmCowPages::DeferredOps>& root_deferred)
-      TA_REQ(current.lock());
-
-  PriorityChangerState state_ = PriorityChangerState::CONSTRUCTED;
-  // When delta_ > 0, move towards high priority, when delta_ < 0, move towards default priority.
-  const int64_t delta_;
-  // This must be present whenever root_deferred_ is present, since we are holding the VmCowPages to
-  // ensure it stays live while root_deferred_ is live.
-  fbl::RefPtr<VmCowPages> root_;
-  // Always non-null.
-  VmCowPages* const target_;
-  // Must be present when there are loaned pages.
-  ktl::optional<VmCowPages::DeferredOps> root_deferred_;
 };
 
 extern "C" {
@@ -1246,11 +1126,18 @@ void rust_vm_cow_pages_set_root_parent_offset_locked(const VmCowPages* cow, uint
 VmPageList* rust_vm_cow_pages_page_list_locked(const VmCowPages* cow);
 AttributionTracker* rust_vm_cow_pages_continuous_attribution_tracker_locked(const VmCowPages* cow);
 __PURE uint32_t rust_vm_cow_pages_children_list_len_locked(const VmCowPages* cow);
-void rust_vm_cow_pages_set_children_list_len_locked(const VmCowPages* cow, uint32_t v);
+__PURE VmCowPages* rust_vm_cow_pages_first_child_locked(const VmCowPages* cow);
+__PURE VmCowPages* rust_vm_cow_pages_next_sibling_locked(const VmCowPages* cow,
+                                                         const VmCowPages* child);
+void rust_vm_cow_pages_add_child_locked(VmCowPages* cow, VmCowPages* child, uint64_t offset,
+                                        uint64_t parent_limit);
+void rust_vm_cow_pages_replace_child_locked(VmCowPages* cow, VmCowPages* old,
+                                            VmCowPages* new_child);
+void rust_vm_cow_pages_drop_child_locked(VmCowPages* cow, VmCowPages* child);
 uint32_t rust_vm_cow_pages_pending_child_range_updates_locked(const VmCowPages* cow);
 __PURE uint64_t rust_vm_cow_pages_pinned_page_count_locked(const VmCowPages* cow);
 __PURE int64_t rust_vm_cow_pages_high_priority_count_locked(const VmCowPages* cow);
-void rust_vm_cow_pages_set_high_priority_count_locked(const VmCowPages* cow, int64_t v);
+void rust_vm_cow_pages_change_single_high_priority_count_locked(VmCowPages* cow, int64_t delta);
 __PURE bool rust_vm_cow_pages_pager_stats_modified_locked(const VmCowPages* cow);
 void rust_vm_cow_pages_set_pager_stats_modified_locked(const VmCowPages* cow, bool v);
 // LifeCycle is a private member of VmCowPages, so it crosses the FFI boundary as its underlying
@@ -1264,7 +1151,6 @@ __PURE bool rust_vm_cow_pages_is_high_memory_priority_locked(const VmCowPages* c
 __PURE bool rust_vm_cow_pages_has_no_children_locked(const VmCowPages* cow);
 void rust_vm_cow_pages_transition_to_alive_locked(const VmCowPages* cow);
 __PURE bool rust_vm_cow_pages_is_hidden(const VmCowPages* cow);
-void rust_vm_cow_pages_move_to_not_pinned_locked(VmCowPages* cow, vm_page_t* page, uint64_t offset);
 void rust_vm_cow_pages_set_not_pinned_locked(VmCowPages* cow, vm_page_t* page, uint64_t offset);
 bool rust_vm_cow_pages_debug_validate_continuous_attribution_locked(const VmCowPages* cow);
 bool rust_vm_cow_pages_debug_is_page(const VmCowPages* cow, uint64_t offset);
@@ -1280,8 +1166,6 @@ void rust_vm_cow_pages_free_pages(VmCowPages* cow, VmPageDoublyLinkedList* pages
 void rust_vm_cow_pages_initialize_vm_page(vm_page_t* page);
 void rust_vm_cow_pages_deferred_ops_init(VmCowPages::DeferredOps* ops, VmCowPages* cow);
 void rust_vm_cow_pages_deferred_ops_destroy(VmCowPages::DeferredOps* ops);
-ScopedPageFreedList* rust_vm_cow_pages_deferred_ops_freed_list(VmCowPages::DeferredOps* ops,
-                                                               const VmCowPages* cow);
 __PURE const VmCowPages* rust_vm_cow_pages_deferred_ops_self(const VmCowPages::DeferredOps* ops);
 void rust_vm_cow_pages_range_change_update_locked(const VmCowPages* cow, VmCowRange range,
                                                   VmObject::RangeChangeOp op,
@@ -1353,8 +1237,20 @@ inline VmCowPagesOptions VmCowPages::options() const {
 inline uint32_t VmCowPages::children_list_len_locked() const {
   return rust_vm_cow_pages_children_list_len_locked(this);
 }
-inline void VmCowPages::set_children_list_len_locked(uint32_t v) {
-  rust_vm_cow_pages_set_children_list_len_locked(this, v);
+inline VmCowPages* VmCowPages::first_child_locked() const {
+  return rust_vm_cow_pages_first_child_locked(this);
+}
+inline VmCowPages* VmCowPages::next_sibling_locked(const VmCowPages* child) const {
+  return rust_vm_cow_pages_next_sibling_locked(this, child);
+}
+inline void VmCowPages::AddChildLocked(VmCowPages* child, uint64_t offset, uint64_t parent_limit) {
+  rust_vm_cow_pages_add_child_locked(this, child, offset, parent_limit);
+}
+inline void VmCowPages::ReplaceChildLocked(VmCowPages* old, VmCowPages* new_child) {
+  rust_vm_cow_pages_replace_child_locked(this, old, new_child);
+}
+inline void VmCowPages::DropChildLocked(VmCowPages* c) {
+  rust_vm_cow_pages_drop_child_locked(this, c);
 }
 inline uint32_t VmCowPages::pending_child_range_updates_locked() const {
   return rust_vm_cow_pages_pending_child_range_updates_locked(this);
@@ -1396,9 +1292,6 @@ inline uint64_t VmCowPages::pinned_page_count_locked() const {
 inline int64_t VmCowPages::high_priority_count_locked() const {
   return rust_vm_cow_pages_high_priority_count_locked(this);
 }
-inline void VmCowPages::set_high_priority_count_locked(int64_t v) {
-  rust_vm_cow_pages_set_high_priority_count_locked(this, v);
-}
 inline bool VmCowPages::pager_stats_modified_locked() const {
   return rust_vm_cow_pages_pager_stats_modified_locked(this);
 }
@@ -1428,9 +1321,6 @@ inline bool VmCowPages::is_high_memory_priority_locked() const {
   return rust_vm_cow_pages_is_high_memory_priority_locked(this);
 }
 inline bool VmCowPages::is_hidden() const { return rust_vm_cow_pages_is_hidden(this); }
-inline void VmCowPages::MoveToNotPinnedLocked(vm_page_t* page, uint64_t offset) {
-  rust_vm_cow_pages_move_to_not_pinned_locked(this, page, offset);
-}
 inline void VmCowPages::SetNotPinnedLocked(vm_page_t* page, uint64_t offset) {
   rust_vm_cow_pages_set_not_pinned_locked(this, page, offset);
 }
@@ -1472,9 +1362,6 @@ inline VmCowPages::DeferredOps::DeferredOps(VmCowPages* self) {
   rust_vm_cow_pages_deferred_ops_init(this, self);
 }
 inline VmCowPages::DeferredOps::~DeferredOps() { rust_vm_cow_pages_deferred_ops_destroy(this); }
-inline ScopedPageFreedList& VmCowPages::DeferredOps::FreedList(VmCowPages* self) {
-  return *rust_vm_cow_pages_deferred_ops_freed_list(this, self);
-}
 inline const VmCowPages* VmCowPages::DeferredOps::self() const {
   return rust_vm_cow_pages_deferred_ops_self(this);
 }

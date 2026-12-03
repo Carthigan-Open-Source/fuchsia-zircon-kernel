@@ -2200,19 +2200,34 @@ impl VmMapping {
         let set_priority =
             |mapping: &VmMapping,
              aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
-             object_token: &LockToken<'_, VmObjectLockClass>| {
+             object_token: &mut LockToken<'_, VmObjectLockClass>| {
                 if old_priority == MemoryPriority::High {
                     hint::cold_path();
-                    mapping.set_memory_priority_high_already_positive_locked_object::<true>(
-                        aspace_token,
-                        object_token,
-                    );
+                    // SAFETY: `set_priority` is only called, below, with `left` or `right`, whose
+                    // `object` is `object` (a clone of the `RefPtr` to it), and with
+                    // `object_token`, the token of the guard that holds the object lock of
+                    // `object`. `guard` acquired that lock in this function, so this thread did
+                    // not hold it before (the lock is not recursive) and no caller frame holds a
+                    // reference or cursor into the page list. Between there and the call this
+                    // function only passes `object_token` to mapping list and protection range
+                    // operations and to `set_priority`, whose results (`Result<(), Status>`,
+                    // `ArchMmuFlags`, `ProtectionRangesMut`) hold no page list reference, and
+                    // holds no reference or cursor into a page list itself.
+                    unsafe {
+                        mapping.set_memory_priority_high_already_positive_locked_object::<true>(
+                            aspace_token,
+                            object_token,
+                        );
+                    }
                 } else {
                     debug_assert!(old_priority == MemoryPriority::Default);
-                    mapping.set_memory_priority_default_locked_object::<true>(
-                        aspace_token,
-                        object_token,
-                    );
+                    // SAFETY: As above.
+                    unsafe {
+                        mapping.set_memory_priority_default_locked_object::<true>(
+                            aspace_token,
+                            object_token,
+                        );
+                    }
                 }
             };
 
@@ -2265,7 +2280,13 @@ impl VmMapping {
         // Now finish destroying this mapping. We already updated the subregion list in the
         // parent.
         // SAFETY: `this` is `Alive` and no longer in the subregions of its parent, and
-        // `object_token` is for the object lock of its `object`.
+        // `object_token` is for the object lock of its `object`. `guard` acquired that lock in
+        // this function, so this thread did not hold it before (the lock is not recursive) and no
+        // caller frame holds a reference or cursor into the page list. Between there and the call
+        // this function only passes `object_token` to mapping list and protection range
+        // operations and to `set_priority`, whose results (`Result<(), Status>`, `ArchMmuFlags`,
+        // `ProtectionRangesMut`) hold no page list reference, and holds no reference or cursor
+        // into a page list itself.
         let status = unsafe {
             Self::destroy_locked_object(
                 this,
@@ -2497,7 +2518,13 @@ impl VmMapping {
             // First destroy the right hand mapping, and remove it from the parent.
             // SAFETY: `right_candidate` is a child of `parent` and `Alive`, and its `object` is the
             // `object` of `this`, whose object lock `object_token` is for: both by this function's
-            // `# Safety` and the safety-usable invariant of `can_merge_right_locked`.
+            // `# Safety` and the safety-usable invariant of `can_merge_right_locked`. `guard`
+            // acquired that lock in this block, so this thread did not hold it before (the lock
+            // is not recursive) and no caller frame holds a reference or cursor into the page
+            // list. Between there and the call this block only passes `object_token` to mapping
+            // list and protection range operations, whose results (`Result<(), Status>`,
+            // `ProtectionRangesMut`) hold no page list reference, and holds no reference or
+            // cursor into a page list itself.
             let status = unsafe {
                 Self::destroy_locked_object(
                     right_candidate,
@@ -2529,7 +2556,11 @@ impl VmMapping {
                 )
             };
             // SAFETY: `this` is `Alive` and no longer in the subregions of `parent`, and
-            // `object_token` is for the object lock of its `object`.
+            // `object_token` is for the object lock of its `object`. As shown above, no caller
+            // frame holds a reference or cursor into the page list, and since then this block has
+            // only passed `object_token` to that `destroy_locked_object` call, whose result is a
+            // `Result<(), Status>`, and it still holds no reference or cursor into a page list
+            // itself.
             let status = unsafe {
                 Self::destroy_locked_object(
                     this,
@@ -2866,8 +2897,12 @@ impl VmMapping {
             None => DestroyRemoveFromParent::Yes,
             Some(at) => DestroyRemoveFromParent::YesAt(at),
         };
-        // SAFETY: `this` is `Alive`, and `object_token` is for the object lock of its `object`. If
-        // `remove_region` is `YesAt(at)`, the caller upholds the same obligations on `at`.
+        // SAFETY: `this` is `Alive`, and `object_token` is for the object lock of its `object`.
+        // `guard` acquired that lock just above in this function, so this thread did not hold it
+        // before (the lock is not recursive) and no caller frame holds a reference or cursor into
+        // the page list. This function passes the token to nothing before this call and holds no
+        // such reference or cursor itself. If `remove_region` is `YesAt(at)`, the caller upholds
+        // the same obligations on `at`.
         unsafe {
             Self::destroy_locked_object(
                 &this,
@@ -2897,6 +2932,9 @@ impl VmMapping {
     /// been modified since `*at` was made, and after this call `*at` and the references its `get`
     /// returns are used only if this returns `Ok`, and only while the aspace lock is held and that
     /// list is live and not modified after this call.
+    ///
+    /// No reference or cursor into the page list of the `VmCowPages` of the `object` of `this` may
+    /// be live across the call.
     unsafe fn destroy_locked_object(
         this: &RefPtr<Self>,
         region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
@@ -2940,7 +2978,12 @@ impl VmMapping {
         }
 
         // Remove any priority.
-        this.set_memory_priority_default_locked_object::<false>(aspace_token, object_token);
+        // SAFETY: Per `# Safety`, `object_token` is for the object lock of the `object` of `this`,
+        // and no reference or cursor into the page list of its `VmCowPages` is live across the
+        // call. Nothing above makes one.
+        unsafe {
+            this.set_memory_priority_default_locked_object::<false>(aspace_token, object_token);
+        }
 
         this.rest_protection_ranges_mut_locked(aspace_token, object_token).clear();
         let object = this.object_locked(aspace_token).as_ref().expect("object must be set");
@@ -3007,13 +3050,25 @@ impl VmMapping {
         self.aspace().change_high_priority_count_locked(token, delta);
         let object = self.object_locked(token).as_deref().unwrap();
         if let Some(paged) = object.as_paged() {
-            pin_init::stack_pin_init!(let pc = paged.make_priority_changer(delta));
+            stack_pin_init!(let pc = paged.make_priority_changer(delta));
             if priority == MemoryPriority::High {
                 pc.as_mut().prepare_may_not_already_be_high_priority();
             }
-            ksync::lock!(let guard = ksync::aliased_lock(paged.lock_ref(), pc.lock()));
-            let (_, cow_token) = guard.tokens();
-            pc.as_mut().change_high_priority_count_locked(cow_token);
+            ksync::lock!(let mut guard = ksync::aliased_lock_policy_with::<
+                _,
+                _,
+                _,
+                _,
+                CriticalMutexOrderedPolicy,
+            >(paged.lock_ref(), pc.lock(), paged.lock_order() as usize));
+            let cow_token = guard.as_mut().token_mut();
+            // SAFETY: `guard` holds `pc.lock()`, the lock of the `VmCowPages` that `pc` was made
+            // for, and `cow_token` is the token of that acquisition. `guard` acquired the lock
+            // just above in this function, so this thread did not hold it before (the lock is not
+            // recursive) and no caller frame holds a reference or cursor into the page list. This
+            // function passes the token to nothing before this call and holds no such reference
+            // or cursor itself.
+            unsafe { pc.as_mut().change_high_priority_count_locked(cow_token) };
         }
     }
 
@@ -3022,10 +3077,16 @@ impl VmMapping {
     ///
     /// When called with `set_memory_priority_default_locked_object::<true>`, we set the memory
     /// priority assuming the object has not been `activate`'d yet.
-    fn set_memory_priority_default_locked_object<const SPLIT_ON_UNMAP: bool>(
+    ///
+    /// # Safety
+    ///
+    /// * `object_token` must be for the object lock of the `object` of this mapping.
+    /// * No reference or cursor into the page list of the `VmCowPages` of that object may be live
+    ///   across the call.
+    unsafe fn set_memory_priority_default_locked_object<const SPLIT_ON_UNMAP: bool>(
         &self,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
-        object_token: &LockToken<'_, VmObjectLockClass>,
+        object_token: &mut LockToken<'_, VmObjectLockClass>,
     ) {
         if SPLIT_ON_UNMAP {
             // all that's required to set our priority is to have the object and `aspace()` set up
@@ -3042,9 +3103,13 @@ impl VmMapping {
         self.set_memory_priority_field_locked(aspace_token, MemoryPriority::Default);
         self.aspace().change_high_priority_count_locked(aspace_token, -1);
         if let Some(paged) = self.object_locked(aspace_token).as_deref().unwrap().as_paged() {
-            pin_init::stack_pin_init!(let pc = paged.make_priority_changer(-1));
+            stack_pin_init!(let pc = paged.make_priority_changer(-1));
             debug_assert!(paged.cow_pages().lock_is_held()); // we have the object lock
-            pc.as_mut().change_high_priority_count_locked(object_token);
+            // SAFETY: `pc` was made for the `VmCowPages` of `paged`, the `object` of this mapping.
+            // Per `# Safety`, `object_token` is for the object lock of that object, which is the
+            // lock of its `VmCowPages`, and no reference or cursor into the page list of that
+            // `VmCowPages` is live across the call. Nothing above makes one.
+            unsafe { pc.as_mut().change_high_priority_count_locked(object_token) };
         }
     }
 
@@ -3057,10 +3122,18 @@ impl VmMapping {
     ///
     /// When called with `set_memory_priority_high_already_positive_locked_object::<true>`, we set
     /// the memory priority assuming the object has not been `activate`'d yet.
-    fn set_memory_priority_high_already_positive_locked_object<const SPLIT_ON_UNMAP: bool>(
+    ///
+    /// # Safety
+    ///
+    /// * `object_token` must be for the object lock of the `object` of this mapping.
+    /// * No reference or cursor into the page list of the `VmCowPages` of that object may be live
+    ///   across the call.
+    unsafe fn set_memory_priority_high_already_positive_locked_object<
+        const SPLIT_ON_UNMAP: bool,
+    >(
         &self,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
-        object_token: &LockToken<'_, VmObjectLockClass>,
+        object_token: &mut LockToken<'_, VmObjectLockClass>,
     ) {
         if SPLIT_ON_UNMAP {
             // all that's required to set our priority is to have the object and `aspace()` set up
@@ -3077,10 +3150,17 @@ impl VmMapping {
         self.set_memory_priority_field_locked(aspace_token, MemoryPriority::High);
         self.aspace().change_high_priority_count_locked(aspace_token, 1);
         if let Some(paged) = self.object_locked(aspace_token).as_deref().unwrap().as_paged() {
-            pin_init::stack_pin_init!(let pc = paged.make_priority_changer(1));
+            stack_pin_init!(let pc = paged.make_priority_changer(1));
             debug_assert!(paged.cow_pages().lock_is_held()); // we have the object lock
-            pc.as_mut().prepare_is_already_high_priority_locked(object_token);
-            pc.as_mut().change_high_priority_count_locked(object_token);
+            // SAFETY: `pc` was made for the `VmCowPages` of `paged`, and per `# Safety`
+            // `object_token` is for the object lock of `paged`, which is the lock of that
+            // `VmCowPages`.
+            unsafe { pc.as_mut().prepare_is_already_high_priority_locked(object_token) };
+            // SAFETY: `pc` was made for the `VmCowPages` of `paged`, the `object` of this mapping.
+            // Per `# Safety`, `object_token` is for the object lock of that object, which is the
+            // lock of its `VmCowPages`, and no reference or cursor into the page list of that
+            // `VmCowPages` is live across the call. Nothing above makes one.
+            unsafe { pc.as_mut().change_high_priority_count_locked(object_token) };
         }
     }
 
@@ -4089,10 +4169,20 @@ impl VmMapping {
                         unsafe { writable_object.add_mapping_locked(object_token, &writable) }
                     {
                         hint::cold_path();
-                        writable.set_memory_priority_default_locked_object::<true>(
-                            aspace_token,
-                            object_token,
-                        );
+                        // SAFETY: `object_token` is the token of `object_guard`, which holds the
+                        // object lock of `writable_object`, the `object` of `writable`.
+                        // `object_guard` acquired that lock just above in this function, so this
+                        // thread did not hold it before (the lock is not recursive) and no caller
+                        // frame holds a reference or cursor into the page list. Between there and
+                        // the call this function only passes `object_token` to
+                        // `add_mapping_locked`, whose result is a `Result<(), Status>`, and holds
+                        // no reference or cursor into a page list itself.
+                        unsafe {
+                            writable.set_memory_priority_default_locked_object::<true>(
+                                aspace_token,
+                                object_token,
+                            );
+                        }
                         return Err(status);
                     }
 
@@ -4124,7 +4214,11 @@ impl VmMapping {
                         this.object_locked(aspace_token).clone().expect("object must be set");
                     ksync::lock!(let mut object_guard = object.lock_ref().lock());
                     // SAFETY: `this` is `Alive` and no longer in the subregions of its parent, and
-                    // `object_guard` is for the object lock of its `object`.
+                    // `object_guard` is for the object lock of its `object`. `object_guard`
+                    // acquired that lock just above in this function, so this thread did not hold
+                    // it before (the lock is not recursive) and no caller frame holds a reference
+                    // or cursor into the page list. This function passes the token to nothing
+                    // before this call and holds no such reference or cursor itself.
                     let status = unsafe {
                         Self::destroy_locked_object(
                             &this,

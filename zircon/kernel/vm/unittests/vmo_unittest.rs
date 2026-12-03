@@ -6600,6 +6600,103 @@ mod vmo_rs {
         change_priority(-1);
     }
 
+    /// Tests that upgrading clone priority evicts and unmaps loaned parent pages around a pin.
+    #[test]
+    fn vmo_loaned_high_priority_mapped_clone_pinned_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let _loaning_guard = ScopedLoaningEnabled::new(true);
+
+        const NUM_PAGES: usize = 3;
+        let size_bytes = PAGE_SIZE * (NUM_PAGES as u64);
+
+        // Create a contiguous VMO so that we are guaranteed to have two pages to borrow.
+        let contiguous_vmo = unwrap_ok!(VmObjectPaged::create_contiguous(
+            pmm::ALLOC_FLAG_ANY,
+            2 * PAGE_SIZE,
+            /*alignment_log2=*/ 0,
+        ));
+        assert_ok!(contiguous_vmo.decommit_range(0, 2 * PAGE_SIZE));
+
+        let (parent_vmo, pages) = unwrap_ok!(make_committed_pager_vmo::<NUM_PAGES>(
+            /*trap_dirty=*/ false, /*resizable=*/ false,
+        ));
+        let parent_cow = parent_vmo.debug_get_cow_pages().expect("parent has cow pages");
+
+        let child_vmo_no_paged = unwrap_ok!(parent_vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            /*offset=*/ 0,
+            size_bytes,
+            /*copy_name=*/ true,
+        ));
+        let child_vmo = unwrap_some!(VmObject::downcast_paged(child_vmo_no_paged));
+
+        // Map both VMOs with UserMemory, so that the mappings can freely be modified by the
+        // priority change.
+        let parent_object = VmObjectPaged::into_vm_object(parent_vmo.clone());
+        let parent_mapping =
+            unwrap_ok!(UserMemory::create_from_vmo(parent_object, 0, 0).ok_or(Status::NO_MEMORY));
+        let child_object = VmObjectPaged::into_vm_object(child_vmo.clone());
+        let child_mapping =
+            unwrap_ok!(UserMemory::create_from_vmo(child_object, 0, 0).ok_or(Status::NO_MEMORY));
+
+        // Replace the first and the last page of the parent with loaned pages, and pin the page
+        // between them, which a loaned page cannot be.
+        assert_ok!(parent_cow.replace_page_with_loaned(pages[0], 0));
+        assert_ok!(parent_cow.replace_page_with_loaned(pages[2], 2 * PAGE_SIZE));
+        assert_ok!(parent_vmo.commit_range_pinned(PAGE_SIZE, PAGE_SIZE, false));
+
+        // The page stays pinned, and later the child high priority, until the end of the test,
+        // which both have to be undone before the VMOs are destroyed. So from here on only the
+        // `expect_*` checks are used, as they do not return from the test.
+
+        let query = |mapping: &UserMemory, page: usize| {
+            let vaddr = mapping.base() + page * PAGE_SIZE_USIZE;
+            mapping.aspace().arch_aspace().query(vaddr).map(|_| ())
+        };
+
+        // Fault in every page through both mappings, and check that they are all mapped.
+        for page in 0..NUM_PAGES {
+            let index = page * PAGE_SIZE_USIZE / core::mem::size_of::<u64>();
+            expect_ok!(parent_mapping.get::<u64>(index).map(|_| ()));
+            expect_ok!(child_mapping.get::<u64>(index).map(|_| ()));
+            expect_ok!(query(&parent_mapping, page));
+            expect_ok!(query(&child_mapping, page));
+        }
+
+        // Mapping the loaned pages must not have replaced them.
+        for offset in [0, 2 * PAGE_SIZE] {
+            let page = parent_cow.debug_get_page(offset);
+            // SAFETY: If `page` is `Some`, it is attached to `parent_vmo` and its loaned state is
+            // not mutated in parallel.
+            expect_true!(page.is_some_and(|p| unsafe { p.is_loaned() }));
+        }
+
+        let change_priority = |delta: i64| {
+            change_vmo_high_priority_count(&child_vmo, NonZeroI64::new(delta).unwrap());
+        };
+        change_priority(1);
+
+        // The loaned pages were removed from the parent, and the pinned page is still there.
+        expect_true!(parent_cow.debug_get_page(0).is_none());
+        expect_true!(parent_cow.debug_get_page(PAGE_SIZE).is_some());
+        expect_true!(parent_cow.debug_get_page(2 * PAGE_SIZE).is_none());
+
+        // The parent no longer maps the pages that were removed, and still maps the pinned page.
+        expect_err!(query(&parent_mapping, 0), Status::NOT_FOUND);
+        expect_ok!(query(&parent_mapping, 1));
+        expect_err!(query(&parent_mapping, 2), Status::NOT_FOUND);
+
+        // The child no longer maps the pages that were removed either.
+        expect_err!(query(&child_mapping, 0), Status::NOT_FOUND);
+        expect_err!(query(&child_mapping, 2), Status::NOT_FOUND);
+
+        // Destructor checks that we go back down to high_priority_count_ == 0
+        change_priority(-1);
+        parent_vmo.unpin(PAGE_SIZE, PAGE_SIZE);
+    }
+
     /// Tests leaf VMO operations when a hidden parent page is deduped to the zero page.
     #[test]
     fn vmo_dedup_hidden_zero_page_test() {

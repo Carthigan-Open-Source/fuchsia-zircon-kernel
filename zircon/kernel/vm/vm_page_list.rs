@@ -4619,6 +4619,11 @@ impl VmPageList {
     /// Each pointer passed to `per_page_fn` is non-null, aligned and points to a live, initialized
     /// slot of `*this`. It is valid for reads and writes until that call to `per_page_fn` returns,
     /// and the traversal holds no reference to that slot or to its node while `per_page_fn` runs.
+    ///
+    /// The offset passed with it is the offset of that slot: the offset of its node, which like
+    /// every node offset is a multiple of the node span, plus the index of the slot times the page
+    /// size. So it is a multiple of the page size, `offset + page::SIZE <= end_offset`, and, when
+    /// `start_offset` is a multiple of the page size, `start_offset <= offset`.
     #[inline(always)]
     pub(super) unsafe fn remove_pages_ptr<F>(
         this: *mut Self,

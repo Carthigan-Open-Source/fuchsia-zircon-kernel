@@ -975,7 +975,7 @@ impl VmObjectPaged {
 
     /// Returns the lockdep lock order of this paged VMO's backing `VmCowPages` lock.
     #[inline]
-    pub(super) fn lock_order(&self) -> u64 {
+    pub(crate) fn lock_order(&self) -> u64 {
         self.cow_pages().lock_order()
     }
 

@@ -42,7 +42,6 @@
 
 namespace {
 
-KCOUNTER(vm_vmo_high_priority, "vm.vmo.high_priority")
 KCOUNTER(vm_vmo_range_update_from_parent_skipped, "vm.vmo.range_updated_from_parent.skipped")
 KCOUNTER(vm_vmo_range_update_from_parent_performed, "vm.vmo.range_updated_from_parent.performed")
 
@@ -456,7 +455,7 @@ class VmCowPages::TreeWalkCursor
       // To acquire the child lock we need to release the current lock, so first take a refptr to
       // the child.
       fbl::RefPtr<VmCowPages> child_ref = fbl::MakeRefPtrUpgradeFromRaw(
-          &cur_locked_.locked().children_list_.front(), cur_locked_.locked().lock());
+          cur_locked_.locked().first_child_locked(), cur_locked_.locked().lock());
       cur_locked_.release();
 
       {
@@ -565,8 +564,8 @@ class VmCowPages::TreeWalkCursor
       {
         // Acquire the parent lock and check for a sibling.
         LockedPtr parent(cur.locked_or(start).parent_locked());
-        auto iter = ++parent.locked().children_list_.make_iterator(cur.locked_or(start));
-        if (!iter.IsValid()) {
+        VmCowPages* next_sibling = parent.locked().next_sibling_locked(&cur.locked_or(start));
+        if (!next_sibling) {
           // If no sibling then walk up to the parent, ensuring we do not walk past the root.
           Guard<CriticalMutex> guard{&lock_};
           // Although we checked this previously, the root can get moved into its child, and so we
@@ -585,7 +584,7 @@ class VmCowPages::TreeWalkCursor
         }
         // Make a ref to the sibling, we have to drop the parent lock before acquiring the sibling
         // lock.
-        sibling_ref = fbl::MakeRefPtrUpgradeFromRaw(&*iter, parent.locked().lock());
+        sibling_ref = fbl::MakeRefPtrUpgradeFromRaw(next_sibling, parent.locked().lock());
       }
 
       LockedPtr sibling(sibling_ref.get(), cur.locked_or(start).lock_order() + 1);
@@ -808,21 +807,21 @@ fbl::RefPtr<VmCowPages> VmCowPages::MaybeDeadTransitionWithParentSingle(
       return DeadTransitionLocked(parent, LockedPtr());
     }
     // First check if there is a sibling to our right.
-    auto sibling_iter = ++parent.locked().children_list_.make_iterator(*this);
-    if (sibling_iter.IsValid()) {
+    VmCowPages* next_sibling = parent.locked().next_sibling_locked(this);
+    if (next_sibling) {
       // We found a sibling to our right, and so we can acquire its lock without dropping our own.
       // However, we do need to drop the parent lock to do so. To do this we take a RefPtr to the
       // sibling to ensure it stays alive, before dropping the parent lock, acquiring the sibling
       // lock and reacquiring the parent lock. A new LockedPtr is used for the parent acquisition
       // simply to allow the default destruction order to correctly release the locks in order.
-      sibling_ref = fbl::MakeRefPtrUpgradeFromRaw(&*sibling_iter, parent.locked().lock());
+      sibling_ref = fbl::MakeRefPtrUpgradeFromRaw(next_sibling, parent.locked().lock());
       parent.release();
       LockedPtr sibling = LockedPtr(sibling_ref.get(), lock_order() + 1);
       LockedPtr parent2(parent_locked());
       // We have continuously held our lock, so we know that parent_ is unchanged for us, but
       // check if this is still our sibling or not by recalculating and comparing.
-      sibling_iter = ++parent2.locked().children_list_.make_iterator(*this);
-      if (!sibling_iter.IsValid() || sibling.get() != &*sibling_iter) {
+      next_sibling = parent2.locked().next_sibling_locked(this);
+      if (!next_sibling || sibling.get() != next_sibling) {
         // We raced and this sibling has gone away. Signal the caller to retry from the top.
         *out_retry = true;
         return nullptr;
@@ -836,8 +835,8 @@ fbl::RefPtr<VmCowPages> VmCowPages::MaybeDeadTransitionWithParentSingle(
     }
     // Create a RefPtr to hold the sibling alive and stash the current raw value of parent_ (so we
     // can detect any races later) then drop all the locks.
-    sibling_ref = fbl::MakeRefPtrUpgradeFromRaw(&parent.locked().children_list_.front(),
-                                                parent.locked().lock());
+    sibling_ref =
+        fbl::MakeRefPtrUpgradeFromRaw(parent.locked().first_child_locked(), parent.locked().lock());
     DEBUG_ASSERT(sibling_ref.get() != this);
     parent_raw = parent_locked();
   }
@@ -988,7 +987,6 @@ VmCowPages::~VmCowPages() {
   // something when wrong with completing construction, or if it is fully in the Dead state, nothing
   // in between.
   DEBUG_ASSERT(life_cycle_locked() == LifeCycle::Init || life_cycle_locked() == LifeCycle::Dead);
-  DEBUG_ASSERT(children_list_.is_empty());
   // The discardable tracker is unlinked explicitly in the destructor to ensure that no RefPtrs can
   // be constructed to the VmCowPages from here. See comment in
   // DiscardableVmoTracker::DebugDiscardablePageCounts that depends upon this being here instead of
@@ -1176,60 +1174,6 @@ zx_status_t VmCowPages::CreateExternal(fbl::RefPtr<PageSource> src, VmCowPagesOp
 
   *cow_pages = ktl::move(cow);
   return ZX_OK;
-}
-
-void VmCowPages::ReplaceChildLocked(VmCowPages* old, VmCowPages* new_child) {
-  AssertCanary();
-
-  [[maybe_unused]] VmCowPages* replaced = children_list_.replace(*old, new_child);
-  DEBUG_ASSERT(replaced == old);
-}
-
-void VmCowPages::DropChildLocked(VmCowPages* child) {
-  AssertCanary();
-
-  [[maybe_unused]] VmCowPages* erased = children_list_.erase(*child);
-  DEBUG_ASSERT(erased == child);
-  DEBUG_ASSERT(children_list_len_locked() > 0);
-  set_children_list_len_locked(children_list_len_locked() - 1);
-}
-
-void VmCowPages::AddChildLocked(VmCowPages* child, uint64_t offset, uint64_t parent_limit) {
-  AssertCanary();
-
-  // This function must succeed, as failure here requires the caller to roll back allocations.
-
-  // The child should definitely stop seeing into the parent at the limit of its size.
-  DEBUG_ASSERT(parent_limit <= child->size_locked());
-  // The child's offsets must not overflow when projected onto the root.
-  // Callers should validate this externally and report errors as appropriate.
-  const uint64_t root_parent_offset = CheckedAdd(offset, root_parent_offset_locked());
-  CheckedAdd(root_parent_offset, child->size_locked());
-
-  // Write in the parent view values.
-  child->set_root_parent_offset_locked(root_parent_offset);
-  child->set_parent_offset_locked(offset);
-  child->set_parent_limit_locked(parent_limit);
-
-  // If the child has a non-zero high priority count, then it is counting as an incoming edge to our
-  // count.
-  if (child->high_priority_count_locked() > 0) {
-    PriorityChanger pc(1, this);
-    AssertHeld(pc.lock_ref());
-    // Why can we be sure there are no loaned pages in `this`? The only callers of
-    // AddChildLocked are:
-    // * CloneNewHiddenParentLocked, which calls AddChildLocked on hidden_parent, which it
-    // constructs for the first time. It also calls AddChildLocked on cow_clone, which it constructs
-    // for the first time.
-    // * CloneChildLocked, which calls AddChildLocked with a |child| that it newly constructs and
-    // isn't already high priority.
-    pc.PrepareHasNoLoanedPagesLocked();
-    pc.ChangeSingleHighPriorityCountLocked();
-  }
-
-  child->set_parent_locked(fbl::RefPtr(this));
-  children_list_.push_front(child);
-  set_children_list_len_locked(children_list_len_locked() + 1);
 }
 
 VmCowPages::ParentAndRange VmCowPages::FindParentAndRangeForCloneLocked(
@@ -1459,7 +1403,7 @@ zx::result<VmCowPages::LockedRefPtr> VmCowPages::CloneNewHiddenParentLocked(
     // We do not need to set high_priority_count_ because the called to AddChildLocked below
     // will initialize high_priority_count_ for hidden_parent.
 
-    parent.locked().ReplaceChildLocked(this, hidden_parent.get());
+    parent.locked().ReplaceChildLocked(this, &hidden_parent.locked());
     hidden_parent.locked().set_parent_locked(take_parent_locked());
 
     // We have lost our parent, which means we could now be violating the invariant that
@@ -1772,9 +1716,8 @@ void VmCowPages::RemoveChildLocked(VmCowPages* removed, const LockedPtr& sibling
   // We only want to move the cursors to the sibling if it is the sibling immediately to the right
   // of the removed node. If the sibling is to the left (which can happen when deleting the right
   // child of a hidden parent), we should instead move the cursors to the parent's sibling.
-  auto next_sibling_iter = ++children_list_.make_iterator(*removed);
-  const bool is_right_sibling =
-      sibling && next_sibling_iter.IsValid() && sibling.get() == &*next_sibling_iter;
+  const VmCowPages* next_sibling = next_sibling_locked(removed);
+  const bool is_right_sibling = sibling && next_sibling && sibling.get() == next_sibling;
   if (is_right_sibling) {
     TreeWalkCursor::MoveToSibling(removed->cur_cursor_list_, removed, &sibling.locked());
   } else {
@@ -1810,7 +1753,7 @@ void VmCowPages::RemoveChildLocked(VmCowPages* removed, const LockedPtr& sibling
     return;
   }
 
-  DEBUG_ASSERT(sibling.get() == &children_list_.front());
+  DEBUG_ASSERT(sibling.get() == first_child_locked());
 
   // The child which removed itself and led to the invocation should have a reference
   // to us, in addition to child.parent_ which we are about to clear.
@@ -1839,9 +1782,7 @@ void VmCowPages::RemoveChildLocked(VmCowPages* removed, const LockedPtr& sibling
   // that our count is zero, so subtract of any count that we might have.
 
   if (is_high_memory_priority_locked()) {
-    PriorityChanger pc(-high_priority_count_locked(), this);
-    AssertHeld(pc.lock_ref());
-    pc.ChangeSingleHighPriorityCountLocked();
+    rust_vm_cow_pages_change_single_high_priority_count_locked(this, -high_priority_count_locked());
   }
 
   // Drop the child from our list, but don't recurse back into this function. Then
@@ -1873,7 +1814,7 @@ bool VmCowPages::MergeContentWithChildLocked() {
   DEBUG_ASSERT(children_list_len_locked() == 1);
   DEBUG_ASSERT(pending_child_range_updates_locked() == 0);
 
-  VmCowPages& child = children_list_.front();
+  VmCowPages& child = *first_child_locked();
   AssertHeld(child.lock_ref());
   // We don't check the hierarchy because it is inconsistent at this point.
   // It will be made consistent by the caller and checked then.
@@ -2105,169 +2046,6 @@ void VmCowPages::ReleaseAllOwnedPagesRootLocked(ScopedPageFreedList& freed_list)
     page_remover.PushContent(&p);
   });
   page_remover.Flush();
-}
-
-// Construct a priority changer for target. When delta is positive, we go towards high priority.
-// When it's negative, we move towards default priority.
-PriorityChanger::PriorityChanger(int64_t delta, VmCowPages* target)
-    : delta_(delta), target_(target) {
-  // This doesn't do anything meaningful if delta == 0
-  DEBUG_ASSERT(delta_ != 0);
-  DEBUG_ASSERT(target_);
-  if (delta < 0) {
-    // callers don't have to do anything to get the PriorityChanger ready to decrement the
-    // priority count.
-    state_ = PriorityChangerState::READY_TO_CHANGE;
-  }
-}
-
-void PriorityChanger::PrepareHasNoLoanedPagesLocked() {
-  DEBUG_ASSERT(state_ == PriorityChangerState::CONSTRUCTED);
-  state_ = PriorityChangerState::READY_TO_CHANGE;
-  DEBUG_ASSERT(delta_ > 0);  // the constructor does prepare for us if delta_ < 0
-  DEBUG_ASSERT(!root_ && !root_deferred_ && target_);
-  // NB: the assertions to check that there are no loaned pages are actually in
-  // PriorityChanger::ChangeSingleHighPriorityCountLockedHelper
-}
-
-void PriorityChanger::PrepareIsAlreadyHighPriorityLocked() {
-  DEBUG_ASSERT(state_ == PriorityChangerState::CONSTRUCTED);
-  state_ = PriorityChangerState::READY_TO_CHANGE;
-  DEBUG_ASSERT(delta_ > 0);  // the constructor does prepare for us if delta_ < 0
-  DEBUG_ASSERT(!root_ && !root_deferred_ && target_);
-  DEBUG_ASSERT(target_->is_high_memory_priority_locked());
-}
-
-void PriorityChanger::PrepareMayNotAlreadyBeHighPriority() {
-  DEBUG_ASSERT(state_ == PriorityChangerState::CONSTRUCTED);
-  state_ = PriorityChangerState::READY_TO_CHANGE;
-  DEBUG_ASSERT(delta_ > 0);  // the constructor does prepare for us if delta_ < 0
-  DEBUG_ASSERT(!root_deferred_ && !root_ && target_);
-
-  if (!target_->root_has_page_source()) {
-    // we don't actually need the DeferredOps, so return early
-    return;
-  }
-
-  {
-    // traverse up the hierarchy to find the root
-    Guard<CriticalMutex> guard(target_->lock());
-    VmCowPages::LockedPtr current;
-    while (VmCowPages* parent = current.locked_or(target_).parent_locked()) {
-      current = VmCowPages::LockedPtr(parent);
-    }
-    VmCowPages& raw = current.locked_or(target_);
-    AssertHeld(raw.lock_ref());
-    root_ = fbl::MakeRefPtrUpgradeFromRaw(&raw, raw.lock_ref());
-  }
-  DEBUG_ASSERT(root_);
-  root_deferred_.emplace(root_.get());
-}
-
-// static
-int64_t PriorityChanger::ChangeSingleHighPriorityCountLockedHelper(
-    VmCowPages& current, int64_t delta, ktl::optional<VmCowPages::DeferredOps>& root_deferred) {
-  const bool was_zero = current.high_priority_count_locked() == 0;
-  current.set_high_priority_count_locked(current.high_priority_count_locked() + delta);
-  DEBUG_ASSERT(current.high_priority_count_locked() >= 0);
-  const bool is_zero = current.high_priority_count_locked() == 0;
-  // Any change to or from zero means we need to add or remove a count from our parent (if we have
-  // one) and potentially move pages in the page queues.
-  if (is_zero && !was_zero) {
-    delta = -1;
-  } else if (was_zero && !is_zero) {
-    delta = 1;
-  } else {
-    delta = 0;
-  }
-  if (delta == 0) {
-    // Nothing to do here. Propagation should stop.
-    return delta;
-  }
-
-  uint32_t populated_slots_removed = 0;
-  // page_remover will take on a non-nullopt value once we find loaned pages
-  ktl::optional<BatchPQRemove> page_remover;
-
-  const auto remove_pages_callback = [&](VmPageOrMarker* page_or_marker, uint64_t offset) {
-    if (!page_or_marker->IsPage()) {
-      return ZX_ERR_NEXT;
-    }
-    vm_page_t* page = page_or_marker->Page();
-    AssertHeld(current.lock_ref());
-    if (page->is_loaned()) {
-      if (!page_remover) {
-        // we must be transitioning from low to high priority, otherwise we wouldn't have seen a
-        // loaned page. There are no loaned pages allowed in high priority VMOs.
-        DEBUG_ASSERT(delta == 1);
-        // we can only have loaned pages in pager-backed root VMOs
-        DEBUG_ASSERT(!current.parent_locked() && current.can_borrow());
-        DEBUG_ASSERT(root_deferred);
-        // Populate this only once we know that we have an available DeferredOps.
-        // The caller doesn't promise to provide it unless we actually have loaned pages.
-        page_remover.emplace(root_deferred->FreedList(&current));
-      }
-      VmCowRange current_page_range(offset, kPageSize);
-      DEBUG_ASSERT(root_deferred);
-      current.RangeChangeUpdateLocked(current_page_range, VmCowPages::RangeChangeOp::Unmap,
-                                      &*root_deferred);
-      // we're about to remove it, so it better not be pinned
-      DEBUG_ASSERT(page->object.pin_count == 0);
-      page_remover->Push(page_or_marker->ReleasePage());
-      ++populated_slots_removed;
-    } else if (page->object.pin_count == 0) {
-      // If we moved to or from zero then update every page into the correct page queue for
-      // tracking. MoveToNotPinnedLocked will check the high_priority_count_, which has already been
-      // updated, so can just call that on every page.
-      current.MoveToNotPinnedLocked(page, offset);
-    }
-    return ZX_ERR_NEXT;
-  };
-
-  zx_status_t status =
-      current.page_list_locked().RemovePages(remove_pages_callback, 0, current.size_locked());
-  (void)status;
-  DEBUG_ASSERT(status == ZX_OK);  // infallible
-
-  if (page_remover) {
-    page_remover->Flush();
-  }
-  if (populated_slots_removed > 0) {
-    current.continuous_attribution_tracker_locked().Decrement(populated_slots_removed);
-  }
-
-  vm_vmo_high_priority.Add(delta);
-  return delta;
-}
-
-// Internal (to VmCowPages) helper for modifying just this value of high_priority_count_ without
-// performing any propagating.
-void PriorityChanger::ChangeSingleHighPriorityCountLocked() {
-  DEBUG_ASSERT(state_ == PriorityChangerState::READY_TO_CHANGE);
-  state_ = PriorityChangerState::DONE;
-  AssertHeld(target_->lock_ref());
-  ChangeSingleHighPriorityCountLockedHelper(*target_, delta_, root_deferred_);
-}
-
-void PriorityChanger::ChangeHighPriorityCountLocked() {
-  DEBUG_ASSERT(state_ == PriorityChangerState::READY_TO_CHANGE);
-  state_ = PriorityChangerState::DONE;
-  DEBUG_ASSERT(target_);
-
-  int64_t delta = delta_;
-
-  VmCowPages::LockedPtr cur;
-  // Any change to or from zero requires updating a count in the parent, so we need to walk up the
-  // parent chain as long as a transition is happening.
-  while (delta != 0) {
-    delta =
-        ChangeSingleHighPriorityCountLockedHelper(cur.locked_or(target_), delta, root_deferred_);
-    VmCowPages* parent = cur.locked_or(target_).parent_locked();
-    if (!parent) {
-      break;
-    }
-    cur = VmCowPages::LockedPtr(parent);
-  }
 }
 
 void VmCowPages::ResizeUpdateChildLimits(uint64_t s) {
