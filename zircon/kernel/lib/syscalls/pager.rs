@@ -87,7 +87,8 @@ pub fn sys_pager_create_vmo(
 
     let (source_flags, vmo_flags) = split_syscall_flags(options);
 
-    let src = pager_dispatcher.create_source(port_dispatcher, key, source_flags)?;
+    let src =
+        PagerDispatcher::create_source(&pager_dispatcher, port_dispatcher, key, source_flags)?;
 
     let stats = VmObjectDispatcher::parse_create_syscall_flags(vmo_flags, size)?;
 

@@ -763,8 +763,10 @@ pub trait PageProvider: HasRefCount + Send + Sync {
     ///
     /// # Safety
     ///
-    /// This provider must not have been detached or closed. `request` must not currently be in any
-    /// `PageProviderTag` list, and must remain live, pinned at the same address, and owned by this
+    /// This provider must not have been detached or closed. `request` must not currently be owned
+    /// by any provider (sent via `send_async_request` or `swap_async_request` and not yet cleared
+    /// or swapped out), so it is neither a provider's active request nor in any
+    /// `PageProviderTag` list. It must remain live, pinned at the same address, and owned by this
     /// provider until it is cleared with `clear_async_request` or replaced with
     /// `swap_async_request`.
     unsafe fn send_async_request(&self, request: &ProviderRequest);
@@ -783,9 +785,10 @@ pub trait PageProvider: HasRefCount + Send + Sync {
     ///
     /// # Safety
     ///
-    /// This provider must not have been closed. `old` must currently be owned by this provider,
-    /// and `new_req` must not be in any `PageProviderTag` list and must remain live, pinned at the
-    /// same address, and owned by this provider until it is cleared with `clear_async_request` or
+    /// This provider must not have been closed. `old` must currently be owned by this provider.
+    /// `new_req` must not currently be owned by any provider (so it is neither a provider's active
+    /// request nor in any `PageProviderTag` list), and must remain live, pinned at the same
+    /// address, and owned by this provider until it is cleared with `clear_async_request` or
     /// replaced with `swap_async_request`.
     unsafe fn swap_async_request(&self, old: &ProviderRequest, new_req: &ProviderRequest);
 
@@ -1758,9 +1761,10 @@ impl PageSource {
         // SAFETY: `page_source_mtx` is held and `!request.is_provider_owned()`.
         debug_assert!(!unsafe { request.in_provider_list() });
         request.provider.provider_owned.store(true, Ordering::Relaxed);
-        // SAFETY: This source is not detached or closed, `request` is not in any `PageProviderTag`
-        // list, and it is provider owned from the store above until it is taken back. The caller
-        // keeps it live and unmodified until then.
+        // SAFETY: This source is not detached or closed. `request` was not owned by any provider
+        // before the store above (so it is neither a provider's active request nor in any
+        // `PageProviderTag` list), and it is provider owned from that store until it is taken
+        // back. The caller keeps it live and unmodified until then.
         unsafe { self.page_provider.send_async_request(&request.provider) };
     }
 
@@ -1794,9 +1798,10 @@ impl PageSource {
         debug_assert!(!unsafe { new_req.in_provider_list() });
         new_req.provider.provider_owned.store(true, Ordering::Relaxed);
         // SAFETY: This source is not closed. `old` is owned by its provider and stays provider
-        // owned until the store below. `new_req` is not in any `PageProviderTag` list, and it is
-        // provider owned from the store above until it is taken back. The caller keeps it live and
-        // unmodified until then.
+        // owned until the store below. `new_req` was not owned by any provider before the store
+        // above (so it is neither a provider's active request nor in any `PageProviderTag` list),
+        // and it is provider owned from that store until it is taken back. The caller keeps it
+        // live and unmodified until then.
         unsafe { self.page_provider.swap_async_request(&old.provider, &new_req.provider) };
         old.provider.provider_owned.store(false, Ordering::Relaxed);
     }

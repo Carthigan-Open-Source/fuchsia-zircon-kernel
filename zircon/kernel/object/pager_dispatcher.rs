@@ -13,7 +13,7 @@ use crate::vm::vm_object::{VmObjectInterface, VmObjectInterfaceExt};
 use crate::vm::vm_object_paged::VmObjectPaged;
 use core::pin::Pin;
 use fbl::{Canary, DoublyLinkedList, DoublyLinkedListContainable, RefPtr};
-use ksync::{KMutex, LockToken, guarded, kcell_init};
+use ksync::{KMutex, guarded, kcell_init};
 use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
@@ -26,7 +26,7 @@ use zx_types::{
 };
 
 use super::pager_dispatcher_ffi::cpp_pager_dispatcher_create;
-use super::pager_proxy::{PagerProxy, PagerProxyMtxClass};
+use super::pager_proxy::{PagerProxy, PagerProxyMtxTokenGuard};
 use super::port_dispatcher::PortDispatcher;
 use super::{KernelHandle, Name};
 
@@ -53,6 +53,11 @@ pub struct PagerDispatcherState {
     #[mutex]
     lock: KMutex<TrackedCriticalMutex>,
 
+    /// Proxies created by `create_source` that have not been released.
+    ///
+    /// Invariant: a `PagerProxy` is only ever linked into the `proxies` of the dispatcher that
+    /// created it, after its `PageSource` has been set. It is only unlinked by `release_proxy`,
+    /// or by `on_zero_handles`, which calls `on_dispatcher_close` on it before returning.
     #[pin]
     #[guarded_by(lock)]
     proxies: DoublyLinkedList<RefPtr<PagerProxy>>,
@@ -93,7 +98,9 @@ impl PinnedDrop for PagerDispatcherState {
     fn drop(self: Pin<&mut Self>) {
         // SAFETY: We have exclusive access during drop and do not move any pinned fields.
         let this = unsafe { self.get_unchecked_mut() };
-        debug_assert!(this.proxies.get_inner_mut().is_empty());
+        // A proxy still linked here would be left with a dangling `pager` pointer (see
+        // `PagerProxy::pager`), so check this in release builds too.
+        assert!(this.proxies.get_inner_mut().is_empty());
         DISPATCHER_PAGER_DESTROY_COUNT.add(1);
     }
 }
@@ -115,13 +122,18 @@ impl PagerDispatcher {
     }
 
     /// Creates a new `PageSource` linked to this pager dispatcher and `port`.
+    ///
+    /// Takes `this` as a `RefPtr` rather than `&self` because the new `PagerProxy` keeps a raw
+    /// pointer to the dispatcher that it may later make a `RefPtr` from. That needs the
+    /// provenance of the whole dispatcher allocation, which `RefPtr::as_ptr` has and a
+    /// `&PagerDispatcher`, a reference to a zero-sized facade, does not.
     pub fn create_source(
-        &self,
+        this: &RefPtr<Self>,
         port: RefPtr<PortDispatcher>,
         key: u64,
         mut options: u32,
     ) -> Result<RefPtr<PageSource>, Status> {
-        ksync::lock!(let mut guard = self.state().lock_lock());
+        ksync::lock!(let mut guard = this.state().lock_lock());
         // Make sure on_zero_handles has not been called. This could happen if a call to
         // pager_create_vmo races with closing the last handle, as pager_create_vmo does not hold
         // the handle table lock over this operation.
@@ -144,8 +156,9 @@ impl PagerDispatcher {
         // SAFETY: `triggered_zero_handles` is false and `lock` is held until `proxy` is pushed onto
         // this dispatcher's `proxies` below, so `on_zero_handles` will find it and call
         // `on_dispatcher_close`, clearing its `pager`, before this dispatcher can be destroyed. On
-        // the error paths in between, the proxy is dropped while `self` is still borrowed.
-        let proxy = unsafe { PagerProxy::create(self, port, key, proxy_options) }?;
+        // the error paths in between, the proxy is dropped while `this` still keeps the dispatcher
+        // alive.
+        let proxy = unsafe { PagerProxy::create(this, port, key, proxy_options) }?;
         let src = PageSource::create(proxy.clone())?;
         // Now that PageSource has been created and has a reference to proxy we must setup expected
         // backlink in proxy. As such there must never be an early return added between here and
@@ -153,33 +166,48 @@ impl PagerDispatcher {
 
         // Setting this creates a RefPtr cycle between the PagerProxy and PageSource, however we
         // guarantee we will call proxy.on_dispatcher_close at some point to break the cycle.
-        // SAFETY: Called once immediately after construction, and `proxy` is pushed onto `proxies`
-        // below so `on_zero_handles` is guaranteed to call `on_dispatcher_close` to break the
-        // cycle.
+        // SAFETY:
+        // - This is the only call, immediately after `PagerProxy::create` above and before
+        //   `proxy` is linked into `proxies` or `src` is returned, so no other thread can access
+        //   the proxy yet.
+        // - `src` was created just above from a clone of `proxy`, so `proxy` is its
+        //   `page_provider`.
+        // - This thread has never locked `proxy`'s `mtx` and holds no reference to any of its
+        //   `mtx`-guarded fields; the only lock it holds is this dispatcher's `lock`.
+        // - `proxy` is pushed onto `proxies` below, so `on_zero_handles` is guaranteed to call
+        //   `on_dispatcher_close` to break the cycle.
         unsafe { proxy.set_page_source_unchecked(src.clone()) };
 
         guard.as_mut().fields_mut().proxies.push_front(proxy);
         Ok(src)
     }
 
-    /// Drop and return this object's reference to `proxy`. Must be called under
-    /// `proxy`'s lock to prevent races with dispatcher teardown.
+    /// Drop and return this object's reference to the proxy that `proxy_guard` locks.
+    ///
+    /// `proxy_guard` proves that the proxy's lock is held across the call, which serializes this
+    /// with `on_dispatcher_close` on the same proxy.
     ///
     /// # Safety
     ///
-    /// `proxy` must have been created by `self` (through `create_source`), so that if it is
-    /// linked in any list, that list is this dispatcher's `proxies`.
-    ///
-    /// The returned `RefPtr` is rebuilt by `DoublyLinkedList::erase` from `proxy`, so it carries
-    /// the read-only provenance of that shared reference rather than that of the proxy's
-    /// allocation. The caller must not drop it while it may be the last reference to the proxy
-    /// without first remaking it from a pointer with the allocation's provenance (as
-    /// `PagerProxy::free` does).
-    pub unsafe fn release_proxy(
+    /// - The proxy must have been created by `self` (through `create_source`), so that if it is
+    ///   linked in any list, that list is this dispatcher's `proxies`.
+    /// - The caller must keep `self` alive across the call, e.g. by holding a
+    ///   `RefPtr<PagerDispatcher>`: once the proxy is unlinked, holding its lock no longer delays
+    ///   `on_zero_handles`, after which the last reference to the dispatcher may be dropped.
+    /// - The caller must not drop the returned `RefPtr` until after the proxy's lock, which it
+    ///   still holds (see `proxy_guard`), has been released: it may be the last reference to the
+    ///   proxy, and dropping it would destroy the proxy together with its held lock.
+    /// - The returned `RefPtr` is rebuilt by `DoublyLinkedList::erase` from a shared reference to
+    ///   the proxy, so it carries the read-only provenance of that reference rather than that of
+    ///   the proxy's allocation. The caller must not drop it while it may be the last reference to
+    ///   the proxy without first remaking it from a pointer with the allocation's provenance (as
+    ///   `PagerProxy::free` does).
+    #[must_use]
+    pub(super) unsafe fn release_proxy(
         &self,
-        proxy: &PagerProxy,
-        _proxy_token: &LockToken<'_, PagerProxyMtxClass>,
+        proxy_guard: PagerProxyMtxTokenGuard<'_, '_>,
     ) -> Option<RefPtr<PagerProxy>> {
+        let proxy = proxy_guard.parent();
         ksync::lock!(let mut guard = self.state().lock_lock());
         let in_container = proxy.get_node().in_container();
         let triggered_zero_handles = *guard.fields().triggered_zero_handles;
@@ -519,20 +547,21 @@ mod tests {
 
         // Invalid options should fail.
         unittest::expect_true!(
-            pager.dispatcher().create_source(port_ref.clone(), 1, u32::MAX).err()
+            PagerDispatcher::create_source(pager.dispatcher(), port_ref.clone(), 1, u32::MAX).err()
                 == Some(Status::INVALID_ARGS)
         );
 
         // Valid source creation should succeed.
-        let _src =
-            pager.dispatcher().create_source(port_ref.clone(), 42, 0).expect("create source");
+        let _src = PagerDispatcher::create_source(pager.dispatcher(), port_ref.clone(), 42, 0)
+            .expect("create source");
 
         // After dropping the pager handle (triggering on_zero_handles), creating a source should
         // fail with BAD_STATE.
         let pager_ref = pager.dispatcher().clone();
         drop(pager);
         unittest::expect_true!(
-            pager_ref.create_source(port_ref, 43, 0).err() == Some(Status::BAD_STATE)
+            PagerDispatcher::create_source(&pager_ref, port_ref, 43, 0).err()
+                == Some(Status::BAD_STATE)
         );
     }
 
@@ -541,10 +570,13 @@ mod tests {
     fn test_pager_dispatcher_range_op() {
         let (pager, _) = PagerDispatcher::create().expect("create pager");
         let (port, _) = PortDispatcher::create(0).expect("create port");
-        let src = pager
-            .dispatcher()
-            .create_source(port.dispatcher().clone(), 1, ZX_VMO_TRAP_DIRTY)
-            .expect("create source");
+        let src = PagerDispatcher::create_source(
+            pager.dispatcher(),
+            port.dispatcher().clone(),
+            1,
+            ZX_VMO_TRAP_DIRTY,
+        )
+        .expect("create source");
         let vmo = VmObjectPaged::create_external(src, 0, PAGE_SIZE * 4).expect("create vmo");
 
         // Unsupported op should return NOT_SUPPORTED.
@@ -635,10 +667,9 @@ mod tests {
     fn test_pager_dispatcher_query_pager_vmo_stats() {
         let (pager, _) = PagerDispatcher::create().expect("create pager");
         let (port, _) = PortDispatcher::create(0).expect("create port");
-        let src = pager
-            .dispatcher()
-            .create_source(port.dispatcher().clone(), 1, 0)
-            .expect("create source");
+        let src =
+            PagerDispatcher::create_source(pager.dispatcher(), port.dispatcher().clone(), 1, 0)
+                .expect("create source");
         let vmo = VmObjectPaged::create_external(src, 0, PAGE_SIZE * 2).expect("create vmo");
 
         let mem = UserMemory::create(PAGE_SIZE_USIZE).expect("create user memory");
@@ -685,10 +716,13 @@ mod tests {
     fn test_pager_dispatcher_query_dirty_ranges() {
         let (pager, _) = PagerDispatcher::create().expect("create pager");
         let (port, _) = PortDispatcher::create(0).expect("create port");
-        let src = pager
-            .dispatcher()
-            .create_source(port.dispatcher().clone(), 1, ZX_VMO_TRAP_DIRTY)
-            .expect("create source");
+        let src = PagerDispatcher::create_source(
+            pager.dispatcher(),
+            port.dispatcher().clone(),
+            1,
+            ZX_VMO_TRAP_DIRTY,
+        )
+        .expect("create source");
         let vmo = VmObjectPaged::create_external(src, 0, PAGE_SIZE * 4).expect("create vmo");
 
         // Null output pointers with zero buffer size should succeed on a clean VMO.
