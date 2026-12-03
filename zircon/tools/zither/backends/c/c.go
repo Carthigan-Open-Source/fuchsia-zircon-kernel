@@ -185,7 +185,12 @@ func EnumMemberValue(enum zither.Enum, member zither.EnumMember) string {
 
 // BitsMemberValue returns the value of a generated C bitset member.
 func BitsMemberValue(bits zither.Bits, member zither.BitsMember) string {
-	return fmt.Sprintf("((%s)(1u << %d))", TypeName(bits), member.Index)
+	return fmt.Sprintf(
+		"((%s)((%s)(1u) << %d))",
+		TypeName(bits),
+		PrimitiveTypeName(bits.Subtype),
+		member.Index,
+	)
 }
 
 // TypeInfo gives a basic description of a type, accounting for array nesting.

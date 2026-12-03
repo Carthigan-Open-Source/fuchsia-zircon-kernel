@@ -97,10 +97,13 @@ yields
 ```c
 typedef uint8_t example_lib_my_bits_t;
 
-#define EXAMPLE_LIB_MY_BITS_ONE ((example_lib_my_bits_t)(1u << 0))
-#define EXAMPLE_LIB_MY_BITS_TWO ((example_lib_my_bits_t)(1u << 1))
-#define EXAMPLE_LIB_MY_BITS_FOUR ((example_lib_my_bits_t)(1u << 2))
+#define EXAMPLE_LIB_MY_BITS_ONE ((example_lib_my_bits_t)((uint8_t)(1u) << 0))
+#define EXAMPLE_LIB_MY_BITS_TWO ((example_lib_my_bits_t)((uint8_t)(1u) << 1))
+#define EXAMPLE_LIB_MY_BITS_FOUR ((example_lib_my_bits_t)((uint8_t)(1u) << 2))
 ```
+
+Each member casts `1u` to the underlying integral type before shifting it, as
+shifting `1u` itself by 32 or more bits, for a `uint64` member, is undefined.
 
 ### Structs
 

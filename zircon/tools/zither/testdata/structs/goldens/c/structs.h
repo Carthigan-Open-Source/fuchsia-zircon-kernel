@@ -54,8 +54,8 @@ typedef int32_t zither_structs_enum_t;
 
 typedef uint16_t zither_structs_bits_t;
 
-#define ZITHER_STRUCTS_BITS_ONE ((zither_structs_bits_t)(1u << 0))
-#define ZITHER_STRUCTS_BITS_TWO ((zither_structs_bits_t)(1u << 1))
+#define ZITHER_STRUCTS_BITS_ONE ((zither_structs_bits_t)((uint16_t)(1u) << 0))
+#define ZITHER_STRUCTS_BITS_TWO ((zither_structs_bits_t)((uint16_t)(1u) << 1))
 
 typedef struct {
   zither_structs_enum_t e;
