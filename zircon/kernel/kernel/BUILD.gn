@@ -286,6 +286,7 @@ kernel_rust_mod("kernel-rs") {
     "restricted.rs",
     "restricted_state.rs",
     "scheduler/mod.rs",
+    "scheduler/tests.rs",
     "scheduler_state.rs",
     "semaphore.rs",
     "spin_tracing.rs",
