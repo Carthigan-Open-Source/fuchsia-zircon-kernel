@@ -140,6 +140,11 @@ arch::HartMask riscv64_cpu_mask_to_hart_mask(cpu_mask_t cmask);
 
 uint32_t riscv64_boot_hart_id();
 uint32_t riscv64_curr_hart_id();
+// Starts secondary CPU |cpu_num| (0 < cpu_num < SMP_MAX_CPUS) on stopped secondary hart |hart_id|
+// (!= riscv64_boot_hart_id()). Must be called from normal thread context after VM initialization
+// (blocking permitted), serialized with all starts, hotplugs, and unplugs of |cpu_num|, with any
+// previous bootstrap Thread for |cpu_num| exited, off its stack and all lists/wait queues, and
+// unreferenced.
 zx_status_t riscv64_start_cpu(cpu_num_t cpu_num, uint32_t hart_id);
 
 // The start-up routine for secondary CPUs, which in turn calls the kernel

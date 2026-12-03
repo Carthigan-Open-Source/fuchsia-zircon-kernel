@@ -7519,16 +7519,15 @@ unsafe fn construct_first_thread<const IS_BOOT_CPU: bool>(t: *mut Thread, name: 
     debug_assert!(crate::arch_rs::ints_disabled());
     debug_assert!(!t.is_null() && t.is_aligned());
 
-    // TODO(https://fxbug.dev/584127903): On secondary CPUs (`IS_BOOT_CPU == false`), riscv64
-    // initializes `t`'s `KernelStack` before calling `secondary_cpu_init_early`, and
-    // `init_in_place` overwrites `stack` with `KernelStack::default()` without tearing down the
-    // prior `KernelStack` (matching the pre-existing C++ placement-new `new (t) Thread(name)`
-    // behavior; secondary CPU bootstrap threads are immortal). arm64 and x86 keep each secondary
-    // CPU's stack outside its `Thread`, so `t`'s is empty there. Clean this up in a follow-up once
-    // the C++ port is complete.
+    // TODO(https://fxbug.dev/584127903): On secondary CPUs (`IS_BOOT_CPU == false`), `t` already
+    // holds a `Thread` (`Thread::create_empty*` on x86 and riscv64, or the prior exited bootstrap
+    // `Thread` on arm64 restarts), and `init_in_place` overwrites `t` in place without running its
+    // destructor (matching the pre-existing C++ placement-new `new (t) Thread(name)` behavior; all
+    // architectures keep each secondary CPU's bootstrap `KernelStack` outside `t`, so `t`'s `stack`
+    // is empty). Clean this up in a follow-up once the C++ port is complete.
     // SAFETY: Caller guarantees `t` points to properly aligned, writable, pinned storage for a
     // `Thread` dedicated to this CPU that is not concurrently accessed and not in any intrusive
-    // list; any prior `KernelStack` state on secondary CPUs is intentionally overwritten in place
+    // list; any prior `Thread` state on secondary CPUs is intentionally overwritten in place
     // without running its destructor (see TODO above).
     unsafe { Thread::init_in_place(t.cast::<MaybeUninit<Thread>>(), name) };
 
@@ -8822,9 +8821,6 @@ pub unsafe fn current_runtime() -> DurationMono {
 /// `construct_first_thread::<false>` constructs a new `Thread` in place over `thread`, which leaves
 /// its stack empty without tearing down whatever it held, so the caller must own the stack the CPU
 /// runs on.
-// TODO(https://fxbug.dev/584127903): riscv64 initializes the stack in `thread` itself, so this
-// reinitialization (matching the original C++ placement-new `new (t) Thread(name)`) leaks it.
-// Clean this up in a follow-up.
 ///
 /// # Safety
 ///

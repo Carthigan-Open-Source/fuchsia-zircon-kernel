@@ -10,6 +10,7 @@ use crate::kernel::mp::{MpIpi, MpIpiTarget, MpUnplugEvent, SMP_MAX_CPUS};
 use crate::kernel::types::{cpu_mask_t, cpu_num_t};
 use core::mem;
 use core::sync::atomic::{AtomicU32, Ordering};
+use debug::dprintf;
 use zx_status::Status;
 
 /// A physical RISC-V hart id, as opposed to a logical `cpu_num_t`.
@@ -37,10 +38,14 @@ const BLOCKING_DISALLOWED_OFFSET: usize = core::mem::offset_of!(Riscv64Percpu, b
 const IN_RESTRICTED_MODE_OFFSET: usize = core::mem::offset_of!(Riscv64Percpu, in_restricted_mode);
 const HIGH_LEVEL_PERCPU_OFFSET: usize = core::mem::offset_of!(Riscv64Percpu, high_level_percpu);
 
+/// Sentinel value in `CPU_TO_HART_MAP` for CPUs whose hart ID has not been registered.
+pub const INVALID_HART_ID: hart_id_t = u32::MAX;
+
 /// Mapping from logical CPU number to physical Hart ID.
 ///
 /// Kept separate from the percpu array for speed purposes.
-static CPU_TO_HART_MAP: [AtomicU32; SMP_MAX_CPUS] = [const { AtomicU32::new(0) }; SMP_MAX_CPUS];
+static CPU_TO_HART_MAP: [AtomicU32; SMP_MAX_CPUS] =
+    [const { AtomicU32::new(INVALID_HART_ID) }; SMP_MAX_CPUS];
 
 /// Global array of per-CPU structures.
 ///
@@ -223,13 +228,21 @@ pub fn arch_set_num_cpus(cpu_count: u32) {
     unsafe { riscv64_num_cpus = cpu_count };
 }
 
-/// Translate a logical CPU number to its physical Hart ID.
+/// Registers the physical Hart ID for logical CPU `cpu_num`.
+pub fn arch_register_hart(cpu_num: cpu_num_t, hart_id: hart_id_t) {
+    let cpu_idx = cpu_num as usize;
+    assert!(cpu_idx < SMP_MAX_CPUS);
+    CPU_TO_HART_MAP[cpu_idx].store(hart_id, Ordering::Release);
+}
+
+/// Translate a logical CPU number to its physical Hart ID, or [`INVALID_HART_ID`] if unregistered
+/// or out of range.
 #[unsafe(no_mangle)]
 pub extern "C" fn arch_cpu_num_to_hart_id(cpu_num: cpu_num_t) -> hart_id_t {
     if (cpu_num as usize) < SMP_MAX_CPUS {
-        CPU_TO_HART_MAP[cpu_num as usize].load(Ordering::Relaxed)
+        CPU_TO_HART_MAP[cpu_num as usize].load(Ordering::Acquire)
     } else {
-        0
+        INVALID_HART_ID
     }
 }
 
@@ -390,8 +403,10 @@ pub extern "C" fn riscv64_cpu_mask_to_hart_mask(mut cmask: cpu_mask_t) -> u64 {
     while cpu < num_cpus && cmask != 0 {
         if (cmask & 1) != 0 {
             let hart = arch_cpu_num_to_hart_id(cpu);
-            // set the bit in the hart mask
-            hmask |= 1u64 << hart;
+            if hart != INVALID_HART_ID {
+                // set the bit in the hart mask
+                hmask |= 1u64 << hart;
+            }
         }
         cmask >>= 1;
         cpu += 1;
@@ -444,14 +459,16 @@ pub extern "C" fn arch_mp_send_ipi(target: MpIpiTarget, mut cpu_mask: cpu_mask_t
     while cpu < num_cpus && cmask != 0 {
         if (cmask & 1) != 0 {
             let hart = arch_cpu_num_to_hart_id(cpu);
-            // record a pending hart to notify
-            hart_mask |= 1u64 << hart;
-            // mark the pending ipi in the cpu
-            // SAFETY: Bounds checked by `num_cpus` loop condition which is <= SMP_MAX_CPUS.
-            unsafe {
-                RISCV64_PERCPU_ARRAY[cpu as usize]
-                    .ipi_data
-                    .fetch_or(1u32 << (ipi as u8), Ordering::Relaxed);
+            if hart != INVALID_HART_ID {
+                // record a pending hart to notify
+                hart_mask |= 1u64 << hart;
+                // mark the pending ipi in the cpu
+                // SAFETY: Bounds checked by `num_cpus` loop condition which is <= SMP_MAX_CPUS.
+                unsafe {
+                    RISCV64_PERCPU_ARRAY[cpu as usize]
+                        .ipi_data
+                        .fetch_or(1u32 << (ipi as u8), Ordering::Relaxed);
+                }
             }
         }
         cmask >>= 1;
@@ -576,27 +593,67 @@ pub extern "C" fn arch_mp_cpu_unplug(cpu_id: u32) -> Result<(), Status> {
 /// # Safety
 ///
 /// The caller must invoke this from normal thread context after VM initialization with interrupts
-/// enabled, serialize it with every other hotplug and unplug of `cpu_id`, and ensure `cpu_id` is
-/// fully stopped (not still booting and not partway through halting).
+/// enabled and blocking permitted, serialize it with every other start, hotplug, and unplug of
+/// `cpu_id`, and ensure `cpu_id` is fully stopped (not still booting, not partway through halting,
+/// and with any previous bootstrap `Thread` exited, off `THREAD_LIST` and wait queues, and
+/// unreferenced).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_mp_cpu_hotplug(cpu_id: u32) -> Result<(), Status> {
-    if cpu_id == 0 || cpu_id >= arch_max_num_cpus() {
+    if cpu_id == 0 || cpu_id >= arch_max_num_cpus() || (cpu_id as usize) >= SMP_MAX_CPUS {
         return Err(Status::INVALID_ARGS);
     }
     if crate::kernel::mp::is_cpu_online(cpu_id) {
         return Err(Status::BAD_STATE);
     }
     let hart_id = arch_cpu_num_to_hart_id(cpu_id);
-    riscv64_start_cpu(cpu_id, hart_id)
+    if hart_id == INVALID_HART_ID || hart_id == riscv64_boot_hart_id() {
+        return Err(Status::BAD_STATE);
+    }
+    // `riscv64_start_cpu` tears down the CPU's previous bootstrap `KernelStack` and `Thread`, so
+    // `cpu_id` must already be stopped before we proceed.
+    match crate::generic_riscv64::platform::platform_get_cpu_state(cpu_id) {
+        Ok(crate::pdev_power::PowerCpuState::Off | crate::pdev_power::PowerCpuState::Stopped) => {}
+        Ok(_) => return Err(Status::BAD_STATE),
+        Err(status) => {
+            dprintf!(
+                INFO,
+                "arch_mp_cpu_hotplug: cannot get cpu-{} state (status {})\n",
+                cpu_id,
+                status.into_raw()
+            );
+            return Err(status);
+        }
+    }
+    // SAFETY: Caller guarantees normal thread context after VM initialization where blocking is
+    // permitted, serialization with all starts, hotplugs, and unplugs of `cpu_id`, and that any
+    // previous bootstrap `Thread` for `cpu_id` has exited (off `THREAD_LIST` and wait queues,
+    // unreferenced). `0 < cpu_id < SMP_MAX_CPUS`, `!is_cpu_online(cpu_id)`, `hart_id !=
+    // INVALID_HART_ID`, `hart_id != riscv64_boot_hart_id()`, and stopped hart state via
+    // `platform_get_cpu_state` are all verified above.
+    unsafe { riscv64_start_cpu(cpu_id, hart_id) }
 }
 
 /// Start the secondary CPU `cpu_num` on hart `hart_id`: allocates its bootstrap
 /// thread and stack and asks the SEE to start the hart.  Returns once the hart
 /// has been asked to start, not once it is up.
-pub fn riscv64_start_cpu(cpu_num: cpu_num_t, hart_id: hart_id_t) -> Result<(), Status> {
+///
+/// # Safety
+///
+/// - Must be called from normal thread context after VM initialization where blocking is permitted
+///   (for `KernelStack` VMAR teardown/init and heap allocation).
+/// - `cpu_num` must be a valid secondary CPU index (`0 < cpu_num < SMP_MAX_CPUS`), and `hart_id`
+///   must identify a stopped secondary hart (`hart_id != riscv64_boot_hart_id()`).
+/// - `cpu_num` must be fully stopped (not running on its previous bootstrap `Thread` or
+///   `KernelStack`), and any previous bootstrap `Thread` for `cpu_num` must have exited (off
+///   `THREAD_LIST` and wait queues, unreferenced) so deleting it is sound.
+/// - The caller must serialize this call with all other starts, hotplugs, and unplugs of `cpu_num`.
+pub unsafe fn riscv64_start_cpu(cpu_num: cpu_num_t, hart_id: hart_id_t) -> Result<(), Status> {
     unsafe extern "C" {
         fn riscv64_start_cpu(cpu_num: cpu_num_t, hart_id: hart_id_t) -> Result<(), Status>;
     }
-    // SAFETY: both arguments are plain integers; the C++ validates them itself.
+    // SAFETY: Caller guarantees normal thread context after VM initialization with blocking
+    // permitted, valid secondary `cpu_num` and stopped secondary `hart_id`, exited unreferenced
+    // previous bootstrap `Thread`, and serialization with all starts, hotplugs, and unplugs of
+    // `cpu_num`.
     unsafe { riscv64_start_cpu(cpu_num, hart_id) }
 }

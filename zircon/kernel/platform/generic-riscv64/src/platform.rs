@@ -10,9 +10,9 @@
 
 use crate::arch_rs::riscv64::arch::{arch_disable_ints, arch_yield};
 use crate::arch_rs::riscv64::mp::{
-    arch_cpu_num_to_hart_id, arch_curr_cpu_num, arch_max_num_cpus, arch_mp_cpu_unplug,
-    arch_mp_prep_cpu_unplug, arch_mp_send_ipi, arch_set_num_cpus, riscv64_boot_hart_id,
-    riscv64_curr_hart_id, riscv64_start_cpu,
+    INVALID_HART_ID, arch_cpu_num_to_hart_id, arch_curr_cpu_num, arch_max_num_cpus,
+    arch_mp_cpu_unplug, arch_mp_prep_cpu_unplug, arch_mp_send_ipi, arch_register_hart,
+    arch_set_num_cpus, riscv64_boot_hart_id, riscv64_curr_hart_id, riscv64_start_cpu,
 };
 use crate::arch_rs::riscv64::sbi::sbi_get_cpu_state_impl;
 use crate::backtrace::Backtrace;
@@ -25,7 +25,7 @@ use crate::jtrace::{
 use crate::kernel::cpu_distance_map::{CpuDistanceMap, Distance};
 use crate::kernel::mp::{MpIpi, MpIpiTarget, SMP_MAX_CPUS};
 use crate::kernel::thread::current_get_backtrace;
-use crate::kernel::types::cpu_num_t;
+use crate::kernel::types::{cpu_mask_t, cpu_num_t, cpu_num_to_mask};
 use crate::object::ResourceDispatcher;
 use crate::pdev_interrupt::{interrupt_get_base_vector, interrupt_get_max_vector};
 use crate::pdev_power::{
@@ -167,7 +167,11 @@ pub fn platform_suspend_system() -> Result<(), Status> {
 /// Queries the power state of `cpu_id` from the SEE.
 pub fn platform_get_cpu_state(cpu_id: cpu_num_t) -> Result<PowerCpuState, Status> {
     debug_assert!((cpu_id as usize) < SMP_MAX_CPUS);
-    power_get_cpu_state(arch_cpu_num_to_hart_id(cpu_id) as u64)
+    let hart_id = arch_cpu_num_to_hart_id(cpu_id);
+    if hart_id == INVALID_HART_ID {
+        return Err(Status::BAD_STATE);
+    }
+    power_get_cpu_state(u64::from(hart_id))
 }
 
 /// The processors of the system topology, each with its riscv64 information.
@@ -184,25 +188,48 @@ fn processors() -> impl Iterator<Item = (zbi::TopologyProcessor, zbi::TopologyRi
     })
 }
 
-fn topology_cpu_init() {
+/// # Safety
+///
+/// Must be called once on CPU 0 in `bootstrap2` after VM initialization and [`init_topology`]
+/// (normal thread context where blocking is permitted), before any secondary CPU starts or hotplug
+/// can run.
+unsafe fn topology_cpu_init() {
     debug_assert!(arch_max_num_cpus() > 0);
     // SAFETY: takes a plain count; the init subsystem owns the state it sets up.
     unsafe { lk_init_secondary_cpus(arch_max_num_cpus() - 1) };
 
+    let mut registered_cpus: cpu_mask_t = 0;
     for (processor, info) in processors() {
         for i in 0..usize::from(processor.logical_id_count) {
-            let hart_id = info.hart_id;
-            debug_assert!(hart_id <= u64::from(u32::MAX));
+            let hart_id = u32::try_from(info.hart_id).expect("riscv64 hart_id exceeds u32::MAX");
+            assert!(hart_id != INVALID_HART_ID, "riscv64 hart_id uses reserved sentinel");
+
+            let logical_id = cpu_num_t::from(processor.logical_ids[i]);
+            // The topology comes from the ZBI, and the safety of everything below rests on each
+            // id being in range and appearing once.
+            assert!((logical_id as usize) < SMP_MAX_CPUS, "logical id {} too large", logical_id);
+            let logical_id_mask = cpu_num_to_mask(logical_id);
+            assert!(registered_cpus & logical_id_mask == 0, "logical id {} repeated", logical_id);
+            registered_cpus |= logical_id_mask;
 
             // Skip the current (boot) hart, we are only starting secondary harts.
             if processor.flags == zbi::TopologyProcessorFlags::PRIMARY
-                || hart_id == u64::from(riscv64_boot_hart_id())
+                || logical_id == 0
+                || hart_id == riscv64_boot_hart_id()
             {
                 continue;
             }
 
+            arch_register_hart(logical_id, hart_id);
+
             // Try to start the hart.
-            let _ = riscv64_start_cpu(cpu_num_t::from(processor.logical_ids[i]), hart_id as u32);
+            // SAFETY: Caller invokes this once on CPU 0 in `bootstrap2` after VM initialization
+            // (normal thread context where blocking is permitted) and before hotplug can run, so
+            // this start is serialized with all starts, hotplugs, and unplugs of `logical_id`. The
+            // assertions and checks above guarantee `0 < logical_id < SMP_MAX_CPUS`, uniqueness of
+            // `logical_id` (so it has no prior bootstrap `Thread`), and
+            // `hart_id != riscv64_boot_hart_id()`, and the secondary hart is still stopped.
+            let _ = unsafe { riscv64_start_cpu(logical_id, hart_id) };
         }
     }
 }
@@ -576,10 +603,13 @@ init::lk_init_hook!(platform_init_pre_thread, platform_init_pre_thread, init::LK
 ///
 /// # Safety
 ///
-/// Must be called once on the boot CPU after [`init_topology`] has run and before secondary CPUs
-/// start.
+/// Must be called once on CPU 0 in `bootstrap2` after VM initialization and [`init_topology`]
+/// (normal thread context where blocking is permitted), before secondary CPUs start or hotplug can
+/// run.
 pub unsafe fn platform_init() {
-    topology_cpu_init();
+    // SAFETY: Caller guarantees one-time `bootstrap2` invocation on CPU 0 after VM init and
+    // `init_topology`, before secondary CPUs start or hotplug can run.
+    unsafe { topology_cpu_init() };
 }
 
 // after the fact create a region to reserve the peripheral map(s)

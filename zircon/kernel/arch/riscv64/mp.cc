@@ -8,6 +8,7 @@
 
 #include <assert.h>
 #include <lib/arch/riscv64/paging-traits.h>
+#include <lib/fit/defer.h>
 #include <string.h>
 #include <trace.h>
 #include <zircon/errors.h>
@@ -18,11 +19,16 @@
 #include <arch/riscv64/mmu.h>
 #include <hwreg/array.h>
 #include <kernel/thread.h>
+#include <ktl/array.h>
+#include <ktl/byte.h>
+#include <ktl/new.h>
 #include <ktl/type_traits.h>
 #include <ktl/unique_ptr.h>
+#include <ktl/utility.h>
 #include <lk/init.h>
 #include <lk/main.h>
 #include <vm/handoff-end.h>
+#include <vm/kstack.h>
 #include <vm/vm.h>
 #include <vm/vm_aspace.h>
 
@@ -39,6 +45,46 @@ namespace {
 
 using Paging = arch::Paging<arch::RiscvSv39PagingTraits>;
 
+struct ThreadDeleter {
+  void operator()(Thread* t) const { rust_thread_delete(t); }
+};
+
+struct InitThread {
+  ktl::unique_ptr<Thread, ThreadDeleter> thread;
+  KernelStack stack;
+};
+
+class InitThreadSlot {
+ public:
+  constexpr InitThreadSlot() = default;
+  ~InitThreadSlot() = default;
+
+  InitThreadSlot(const InitThreadSlot&) = delete;
+  InitThreadSlot& operator=(const InitThreadSlot&) = delete;
+  InitThreadSlot(InitThreadSlot&&) = delete;
+  InitThreadSlot& operator=(InitThreadSlot&&) = delete;
+
+  InitThread& GetOrInit() {
+    if (!initialized_) {
+      initialized_ = true;
+      return *new (storage_) InitThread{};
+    }
+    return *ktl::launder(reinterpret_cast<InitThread*>(storage_));
+  }
+
+ private:
+  alignas(InitThread) ktl::byte storage_[sizeof(InitThread)]{};
+  bool initialized_ = false;
+};
+static_assert(ktl::is_trivially_destructible_v<InitThreadSlot>);
+
+// One for each secondary CPU, indexed by (cpu_num - 1).
+//
+// SecondaryCpuInitEarly initializes Thread in place with an empty KernelStack without tearing
+// down any prior stack state, so the bootstrap KernelStack is owned here alongside the heap
+// Thread and torn down on the next start of the same CPU.
+constinit ktl::array<InitThreadSlot, SMP_MAX_CPUS - 1> init_thread;
+
 // PhysicalBootstrap provides the first kernel code to run on a secondary CPU.
 // That code is entered from SBI with the MMU disabled and just two registers
 // to bootstrap from.  a0 holds the hart ID, and a1 holds a "context" value.
@@ -51,12 +97,12 @@ class PhysicalBootstrap {
   // destructible.  It's implicitly destroyed when the new CPU starts running:
   // that CPU consumes its values in the SbiEntry() assembly code before
   // clobbering the space as its own C++ stack when it enters VirtualEntry().
-  static PhysicalBootstrap& Create(Thread& t, cpu_num_t cpu_num) {
+  static PhysicalBootstrap& Create(Thread& t, const KernelStack& stack, cpu_num_t cpu_num) {
     static_assert(ktl::is_trivially_destructible_v<PhysicalBootstrap>);
-    uintptr_t top = t.stack().top();
+    uintptr_t top = stack.top();
     DEBUG_ASSERT(top % alignof(PhysicalBootstrap) == 0);
     void* storage = reinterpret_cast<PhysicalBootstrap*>(top) - 1;
-    return *new (storage) PhysicalBootstrap{t, cpu_num};
+    return *new (storage) PhysicalBootstrap{t, stack, cpu_num};
   }
 
   // This returns the physical code address to give SBI as the entry point,
@@ -69,10 +115,10 @@ class PhysicalBootstrap {
   }
 
  private:
-  explicit PhysicalBootstrap(Thread& t, cpu_num_t cpu_num)
-      : sp_{t.stack().top()},
+  explicit PhysicalBootstrap(Thread& t, const KernelStack& stack, cpu_num_t cpu_num)
+      : sp_{stack.top()},
 #if __has_feature(shadow_call_stack)
-        gp_{t.stack().shadow_call_base()},
+        gp_{stack.shadow_call_base()},
 #endif
         tp_{reinterpret_cast<uintptr_t>(&t.arch().thread_pointer_location)},
         cpu_num_{cpu_num} {
@@ -217,12 +263,19 @@ void PhysicalBootstrap::VirtualEntry(uint32_t hart_id, cpu_num_t cpu_num) {
 zx_status_t riscv64_start_cpu(cpu_num_t cpu_num, uint32_t hart_id) {
   LTRACEF("cpu %u, hart %u\n", cpu_num, hart_id);
 
-  DEBUG_ASSERT(cpu_num > 0 && cpu_num < SMP_MAX_CPUS && hart_id != riscv64_boot_hart_id());
+  if (cpu_num == 0 || cpu_num >= SMP_MAX_CPUS || hart_id == riscv64_boot_hart_id()) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  InitThread& slot = init_thread[cpu_num - 1].GetOrInit();
+
+  // Tear down the bootstrap stack and thread from a previous start of this CPU, if any.
+  if (zx_status_t status = slot.stack.Teardown(); status != ZX_OK) {
+    return status;
+  }
+  slot.thread.reset();
 
   // Allocate the thread and its stack.
-  struct ThreadDeleter {
-    void operator()(Thread* t) const { rust_thread_delete(t); }
-  };
   ktl::unique_ptr<Thread, ThreadDeleter> thread;
   {
     char thread_name[ZX_MAX_NAME_LEN];
@@ -232,7 +285,11 @@ zx_status_t riscv64_start_cpu(cpu_num_t cpu_num, uint32_t hart_id) {
       return ZX_ERR_NO_MEMORY;
     }
   }
-  if (zx_status_t status = thread->stack().Init(); status != ZX_OK) {
+  auto cleanup_stack = fit::defer([&slot]() {
+    zx_status_t status = slot.stack.Teardown();
+    DEBUG_ASSERT(status == ZX_OK);
+  });
+  if (zx_status_t status = slot.stack.Init(); status != ZX_OK) {
     return status;
   }
 
@@ -240,7 +297,7 @@ zx_status_t riscv64_start_cpu(cpu_num_t cpu_num, uint32_t hart_id) {
   // that will become its new stack.  The trampoline code in SbiEntry() and
   // that bit of memory will be used via physical addresses to trampoline into
   // a call to VirtualEntry in a mostly-normal kernel C++ environment.
-  PhysicalBootstrap& bootstrap = PhysicalBootstrap::Create(*thread, cpu_num);
+  PhysicalBootstrap& bootstrap = PhysicalBootstrap::Create(*thread, slot.stack, cpu_num);
   const paddr_t entry_paddr = PhysicalBootstrap::SbiEntryPaddr();
   const paddr_t context = StackPaddr(reinterpret_cast<uintptr_t>(&bootstrap));
 
@@ -258,8 +315,8 @@ zx_status_t riscv64_start_cpu(cpu_num_t cpu_num, uint32_t hart_id) {
     return status;
   }
 
-  // The secondary CPU is running and now owns its own Thread with stacks.
-  ktl::ignore = thread.release();
+  cleanup_stack.cancel();
+  slot.thread = ktl::move(thread);
 
   return ZX_OK;
 }
