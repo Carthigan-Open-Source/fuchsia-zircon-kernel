@@ -72,8 +72,8 @@ class ArmDevicetreeSmmuItemTest
     return fit::success(std::move(loaded_dtb).value());
   }
 
-  void DoBasicTest(const char* dt_name,
-                   std::vector<const zbi_dcfg_arm_smmu_v2_driver_t*> expected) {
+  void DoBasicTest(const char* dt_name, std::vector<const zbi_dcfg_arm_smmu_v2_driver_t*> expected,
+                   FILE* log = stdout) {
     DTResult maybe_devtree = LoadDevicetree(dt_name);
     ASSERT_TRUE(maybe_devtree.is_ok(), "%s", maybe_devtree.error_value().c_str());
 
@@ -89,7 +89,7 @@ class ArmDevicetreeSmmuItemTest
     ASSERT_TRUE(image.clear().is_ok());
 
     boot_shim::DevicetreeBootShim<boot_shim::ArmDevicetreeSmmuItem> shim("test",
-                                                                         maybe_devtree->fdt());
+                                                                         maybe_devtree->fdt(), log);
     shim.set_allocator(TestAllocator());
 
     ASSERT_TRUE(shim.Init());
@@ -250,7 +250,7 @@ TEST_F(ArmDevicetreeSmmuItemTest, BadIrqIndex) {
       .mmio_phys = 0x4e54000,
       .num_context_banks_override = 0,
       .num_smr_override = 0,
-      .irq_cnt = 7,
+      .irq_cnt = 8,
       .global_irq_cnt = 1,
       .irqs = {
           {.num = 0x21, .flags = 0x04},
@@ -260,13 +260,31 @@ TEST_F(ArmDevicetreeSmmuItemTest, BadIrqIndex) {
           {.num = 0x00, .flags = 0x00},
           {.num = 0x24, .flags = 0x04},
           {.num = 0x25, .flags = 0x04},
+          {.num = 0x00, .flags = 0x00},
       },
       .handoff_smr_cnt = 0,
       .handoff_smrs{},
       .params = kMmu500Params,
   };
 
-  DoBasicTest("smmu_bad_irq.dtb", {&kExpected});
+  boot_shim::testing::TestHelper helper;
+  DoBasicTest("smmu_bad_irq.dtb", {&kExpected}, helper.log());
+
+  size_t bad_num_warnings = 0;
+  size_t bad_flags_warnings = 0;
+  for (const std::string& line : helper.LogLines()) {
+    if (line.find("with bad IRQ number in SMMU @0x04e54000; the kernel will reject this SMMU if "
+                  "this IRQ is used and its mode is not `disabled`") != std::string::npos) {
+      ++bad_num_warnings;
+    }
+    if (line.find("Irq ndx #7 has bad trigger flags in SMMU @0x04e54000; the kernel will reject "
+                  "this SMMU if this IRQ is used and its mode is not `disabled`") !=
+        std::string::npos) {
+      ++bad_flags_warnings;
+    }
+  }
+  EXPECT_EQ(bad_num_warnings, 3u);
+  EXPECT_EQ(bad_flags_warnings, 1u);
 }
 
 // An SMMU node whose `reg` property does not fit the parent's cell counts is

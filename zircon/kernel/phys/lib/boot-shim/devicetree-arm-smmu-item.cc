@@ -95,7 +95,14 @@ void ArmDevicetreeSmmuItem::SetIrqs(size_t index) {
     // interrupt is matched to.
     const zbi_dcfg_arm_smmu_irq_t irq = ToSmmuIrq(resolver.GetIrqConfig(i));
     if (irq.num == 0) {
-      Log("WARNING - Skipping irq ndx #%" PRIu32 " with bad IRQ number in SMMU @0x%08" PRIx64 "\n",
+      Log("WARNING - Skipping irq ndx #%" PRIu32 " with bad IRQ number in SMMU @0x%08" PRIx64
+          "; the kernel will reject this SMMU if this IRQ is used and its mode is not `disabled`\n",
+          i, item.mmio_phys);
+      continue;
+    }
+    if (irq.flags == 0) {
+      Log("WARNING - Irq ndx #%" PRIu32 " has bad trigger flags in SMMU @0x%08" PRIx64
+          "; the kernel will reject this SMMU if this IRQ is used and its mode is not `disabled`\n",
           i, item.mmio_phys);
       continue;
     }
