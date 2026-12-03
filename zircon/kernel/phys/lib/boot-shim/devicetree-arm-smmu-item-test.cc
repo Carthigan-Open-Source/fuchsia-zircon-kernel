@@ -392,23 +392,13 @@ TEST_F(ArmDevicetreeSmmuItemTest, SmmuV1NotDescribed) {
   DTResult maybe_devtree = LoadDevicetree("smmu_power.dtb");
   ASSERT_TRUE(maybe_devtree.is_ok(), "%s", maybe_devtree.error_value().c_str());
 
-  // TODO(https://fxbug.dev/590662273): Switch back to boot_shim::testing::TestHelper::LogLines()
-  // once it flushes and reads the open_memstream buffer directly on Fuchsia (musl).
-  char* log_buffer = nullptr;
-  size_t log_buffer_size = 0;
-  FILE* log = open_memstream(&log_buffer, &log_buffer_size);
-  ASSERT_NE(log, nullptr);
-  auto close_log = fit::defer([&]() {
-    fclose(log);
-    free(log_buffer);
-  });
-
+  boot_shim::testing::TestHelper helper;
   std::array<std::byte, 16384> image_buffer;
   zbitl::Image<std::span<std::byte>> image(image_buffer);
   ASSERT_TRUE(image.clear().is_ok());
 
   boot_shim::DevicetreeBootShim<boot_shim::ArmDevicetreeSmmuItem> shim("test", maybe_devtree->fdt(),
-                                                                       log);
+                                                                       helper.log());
   shim.set_allocator(TestAllocator());
 
   ASSERT_TRUE(shim.Init());
@@ -426,25 +416,17 @@ TEST_F(ArmDevicetreeSmmuItemTest, SmmuV1NotDescribed) {
     }
   }
 
-  ASSERT_EQ(fflush(log), 0);
   size_t smmu_6000000_warnings = 0;
   size_t smmu_7000000_warnings = 0;
-  std::string_view remaining(log_buffer, log_buffer_size);
-  while (!remaining.empty()) {
-    size_t nl = remaining.find('\n');
-    std::string_view line = remaining.substr(0, nl);
-    if (line.find("is an SMMUv1, which is not supported") != std::string_view::npos) {
-      if (line.find("test-smmu@6000000") != std::string_view::npos) {
+  for (const std::string& line : helper.LogLines()) {
+    if (line.find("is an SMMUv1, which is not supported") != std::string::npos) {
+      if (line.find("test-smmu@6000000") != std::string::npos) {
         ++smmu_6000000_warnings;
       }
-      if (line.find("test-smmu@7000000") != std::string_view::npos) {
+      if (line.find("test-smmu@7000000") != std::string::npos) {
         ++smmu_7000000_warnings;
       }
     }
-    if (nl == std::string_view::npos) {
-      break;
-    }
-    remaining.remove_prefix(nl + 1);
   }
   EXPECT_EQ(smmu_6000000_warnings, 1u);
   EXPECT_EQ(smmu_7000000_warnings, 1u);

@@ -44,18 +44,39 @@ BufferOwner TestHelper::GetZbiBuffer(size_t size) {
 }
 
 std::vector<std::string> TestHelper::LogLines() {
+  std::vector<std::string> lines;
+#if defined(__Fuchsia__) || defined(__GLIBC__)
+  // open_memstream() produces a write-only stream per POSIX (musl sets F_NORD),
+  // so flush into the backing buffer and split lines directly rather than
+  // reading back through the FILE*.
+  fflush(log_);
+  std::string_view remaining(log_buffer_, log_buffer_size_);
+  while (!remaining.empty()) {
+    size_t nl = remaining.find('\n');
+    if (nl == std::string_view::npos) {
+      lines.emplace_back(remaining);
+      break;
+    }
+    lines.emplace_back(remaining.substr(0, nl));
+    remaining.remove_prefix(nl + 1);
+  }
+#else
   rewind(log_);
   char* buffer = nullptr;
   size_t buffer_size = 0;
-  std::vector<std::string> lines;
   while (!feof(log_) && !ferror(log_)) {
     ssize_t n = getline(&buffer, &buffer_size, log_);
     if (n < 0) {
       break;
     }
-    lines.emplace_back(buffer, static_cast<size_t>(n) - 1);
+    size_t len = static_cast<size_t>(n);
+    if (len > 0 && buffer[len - 1] == '\n') {
+      --len;
+    }
+    lines.emplace_back(buffer, len);
   }
   free(buffer);
+#endif
   return lines;
 }
 
