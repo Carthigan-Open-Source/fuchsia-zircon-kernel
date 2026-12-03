@@ -27,7 +27,7 @@ use crate::psci::{
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use debug::dprintf;
 use kalloc::Box;
-use regio::{MmioBank, MmioPtr, Offset, RwSafe};
+use regio::{MmioBank, Offset, RwSafe};
 #[cfg(ktest)]
 use unittest as _;
 use zbi::ArmPsciCpuSuspendStateFlags;
@@ -212,15 +212,14 @@ extern "C" fn iris_get_cpu_state(
 }
 
 /// Helper function to construct a `regio::MmioBank` for the OPP register block.
-fn get_opp_bank() -> Option<MmioBank<u32, RwSafe>> {
+fn get_opp_bank() -> Option<MmioBank<u32>> {
     let base = OPP_REG_BASE.load(Ordering::Acquire);
     if base.is_null() {
         return None;
     }
     // SAFETY: `OPP_REG_BASE` is mapped into kernel address space during early boot
     // and remains mapped for the kernel's lifetime.
-    let ptr = unsafe { MmioPtr::<u32, RwSafe>::new(base) };
-    Some(MmioBank::new(ptr, OPP_BANK_SIZE))
+    Some(unsafe { MmioBank::new(base.expose_provenance(), OPP_BANK_SIZE) })
 }
 
 /// Sets the active Operating Performance Point (OPP) for the specified power domain.
@@ -249,7 +248,8 @@ extern "C" fn iris_opp_set(domain_id: u32, opp: u64) -> Result<(), Status> {
         };
 
         let mmio_opp = (opp as u32) + info.mmio_offset;
-        // SAFETY: `info.reg_offset` is within `OPP_BANK_SIZE` (0x20) and aligned to 4 bytes.
+        // SAFETY: `info.reg_offset` names a register of the OPP block, accesses to which never
+        // trap and to which any written value is sound.
         let reg = unsafe { bank.at(info.reg_offset) };
         reg.write(mmio_opp);
         REQUESTED_OPPS[domain_index].store(opp, Ordering::Release);
@@ -275,7 +275,8 @@ extern "C" fn iris_opp_get(domain_id: u32, out_opp: *mut u64) -> Result<(), Stat
             return Err(Status::BAD_STATE);
         };
 
-        // SAFETY: `info.reg_offset` is within `OPP_BANK_SIZE` (0x20) and aligned to 4 bytes.
+        // SAFETY: `info.reg_offset` names a register of the OPP block, accesses to which never
+        // trap and to which any written value is sound.
         let reg = unsafe { bank.at(info.reg_offset) };
         let raw_val = reg.read();
         let opp = raw_val.saturating_sub(info.mmio_offset) as u64;

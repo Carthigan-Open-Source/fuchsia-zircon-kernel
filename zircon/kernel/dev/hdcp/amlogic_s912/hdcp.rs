@@ -8,8 +8,7 @@ use crate::arch_rs::arm64::periph_paddr_to_vaddr;
 use crate::arch_rs::arm64::smccc::arm_smccc_smc;
 use crate::kernel::types::PAddr;
 use crate::top::debug::spin_usecs;
-use core::ptr::with_exposed_provenance_mut;
-use regio::{Mmio, MmioBank, MmioPtr, Offset, RwSafe};
+use regio::{Mmio, MmioBank, Offset, RwSafe};
 use zbi::DcfgAmlogicHdcpDriver;
 
 // Layout assertions matching `zbi_dcfg_amlogic_hdcp_driver_t` in `abi_type_validator.cc`.
@@ -95,27 +94,20 @@ pub unsafe fn amlogic_s912_hdcp_init(config: &DcfgAmlogicHdcpDriver) {
     assert!(hiu_base != 0);
     assert!(hdmitx_base != 0);
 
-    let preset = MmioBank::new(
-        // SAFETY: `periph_paddr_to_vaddr` returned a non-null address in the peripheral map,
-        // which stays mapped for the lifetime of the kernel. The caller guarantees it is the
-        // 4-byte aligned S912 PRESET block, whose 32-bit registers span `PRESET_BANK_SIZE` bytes,
-        // never trap, and accept any written value without undefined behavior.
-        unsafe { MmioPtr::<u32, RwSafe>::new(with_exposed_provenance_mut(preset_base)) },
-        PRESET_BANK_SIZE,
-    );
-    let hiu = MmioBank::new(
-        // SAFETY: As above, for the S912 HIU block of `HIU_BANK_SIZE` bytes.
-        unsafe { MmioPtr::<u32, RwSafe>::new(with_exposed_provenance_mut(hiu_base)) },
-        HIU_BANK_SIZE,
-    );
-    let hdmitx = MmioBank::new(
-        // SAFETY: As above, for the S912 HDMITX block of `HDMITX_BANK_SIZE` bytes.
-        unsafe { MmioPtr::<u32, RwSafe>::new(with_exposed_provenance_mut(hdmitx_base)) },
-        HDMITX_BANK_SIZE,
-    );
+    // SAFETY: `periph_paddr_to_vaddr` returned non-null addresses in the peripheral map, which
+    // stays mapped for the lifetime of the kernel. The caller guarantees they are the 4-byte
+    // aligned S912 PRESET, HIU, and HDMITX blocks, whose 32-bit registers span the respective
+    // bank sizes, never trap, and accept any written value without undefined behavior.
+    let (preset, hiu, hdmitx) = unsafe {
+        (
+            MmioBank::<u32>::new(preset_base, PRESET_BANK_SIZE),
+            MmioBank::<u32>::new(hiu_base, HIU_BANK_SIZE),
+            MmioBank::<u32>::new(hdmitx_base, HDMITX_BANK_SIZE),
+        )
+    };
 
-    // SAFETY: `hiu` was constructed above from an aligned pointer attested valid for
-    // `HIU_BANK_SIZE` bytes, and `at` checks that each `HHI_*` offset is aligned and within it.
+    // SAFETY: As described above, the 32-bit registers of the HIU block never trap and accept
+    // any written value without undefined behavior.
     let (hhi_hdmi_clk_cntl, hhi_gclk_mpeg2, hhi_mem_pd_reg0) =
         unsafe { (hiu.at(HHI_HDMI_CLK_CNTL), hiu.at(HHI_GCLK_MPEG2), hiu.at(HHI_MEM_PD_REG0)) };
 
@@ -128,9 +120,8 @@ pub unsafe fn amlogic_s912_hdcp_init(config: &DcfgAmlogicHdcpDriver) {
     // power up HDMI Memory (bits 15:8)
     set_bit32(hhi_mem_pd_reg0, 0, 8, 8);
 
-    // SAFETY: `preset` was constructed above from an aligned pointer attested valid for
-    // `PRESET_BANK_SIZE` bytes, and `at` checks that each `PRESET*_REGISTER` offset is aligned
-    // and within it.
+    // SAFETY: As described above, the 32-bit registers of the PRESET block never trap and accept
+    // any written value without undefined behavior.
     let (preset0, preset2) = unsafe { (preset.at(PRESET0_REGISTER), preset.at(PRESET2_REGISTER)) };
 
     // reset hdmi related blocks (HIU, HDMI SYS, HDMI_TX)
@@ -139,9 +130,8 @@ pub unsafe fn amlogic_s912_hdcp_init(config: &DcfgAmlogicHdcpDriver) {
     preset2.write(1 << 2);
 
     let dwc_offset = (DWC_OFFSET_MASK >> 24) as usize;
-    // SAFETY: `hdmitx` was constructed above from an aligned pointer attested valid for
-    // `HDMITX_BANK_SIZE` bytes, and `at` checks that each TOP and DWC port offset is aligned and
-    // within it.
+    // SAFETY: As described above, the 32-bit registers of the HDMITX block, including the TOP
+    // and DWC ports, never trap and accept any written value without undefined behavior.
     let (top, dwc): ([Reg32; 2], [Reg32; 2]) = unsafe {
         (
             [hdmitx.at(Offset::new(HDMITX_ADDR_PORT)), hdmitx.at(Offset::new(HDMITX_DATA_PORT))],
@@ -195,15 +185,13 @@ mod tests {
     fn test_set_bit32() {
         let mut regs = [0xffff_ffffu32, 0x0000_0000, 0xffff_ffff, 0xa5a5_a5a5, 0x0000_0000];
         let regs_size = size_of_val(&regs);
-        let bank = MmioBank::new(
-            // SAFETY: `regs` is a live, aligned local array of `regs_size` bytes that outlives
-            // `bank` and is accessed only through `bank` until the asserts below, and, being
-            // ordinary memory, accepts any written `u32` value.
-            unsafe { MmioPtr::<u32, RwSafe>::new(regs.as_mut_ptr()) },
-            regs_size,
-        );
-        // SAFETY: `bank` was constructed above from an aligned pointer attested valid for
-        // `regs_size` bytes, and `at` checks that each offset is aligned and within it.
+        // SAFETY: `regs` is a live, aligned local array of `regs_size` bytes that outlives `bank`.
+        let bank =
+            unsafe { MmioBank::<u32>::new(regs.as_mut_ptr().expose_provenance(), regs_size) };
+        // SAFETY: `regs` is a live, aligned local array of `regs_size` bytes that outlives
+        // `bank` and is accessed only through `bank` until the asserts below, and, being
+        // ordinary memory, accepts any written `u32` value. `at` checks that each offset is
+        // aligned and within it.
         let [reg0, reg1, reg2, reg4]: [Reg32; 4] = unsafe {
             [
                 bank.at(Offset::new(0x0)),
@@ -230,17 +218,16 @@ mod tests {
     #[test]
     fn test_hdmitx_writereg() {
         let mut regs = [0u32; HDMITX_BANK_SIZE / 4];
-        let bank = MmioBank::new(
-            // SAFETY: `regs` is a live, aligned local array of `HDMITX_BANK_SIZE` bytes that
-            // outlives `bank` and is accessed only through `bank` until the asserts below, and,
-            // being ordinary memory, accepts any written `u32` value.
-            unsafe { MmioPtr::<u32, RwSafe>::new(regs.as_mut_ptr()) },
-            HDMITX_BANK_SIZE,
-        );
+        // SAFETY: `regs` is a live, aligned local array of `HDMITX_BANK_SIZE` bytes that outlives
+        // `bank`.
+        let bank = unsafe {
+            MmioBank::<u32>::new(regs.as_mut_ptr().expose_provenance(), HDMITX_BANK_SIZE)
+        };
         let dwc_offset = (DWC_OFFSET_MASK >> 24) as usize;
-        // SAFETY: `bank` was constructed above from an aligned pointer attested valid for
-        // `HDMITX_BANK_SIZE` bytes, and `at` checks that each TOP and DWC port offset is aligned
-        // and within it.
+        // SAFETY: `regs` is a live, aligned local array of `HDMITX_BANK_SIZE` bytes that
+        // outlives `bank` and is accessed only through `bank` until the asserts below, and,
+        // being ordinary memory, accepts any written `u32` value. `at` checks that each TOP and
+        // DWC port offset is aligned and within it.
         let (top, dwc): ([Reg32; 2], [Reg32; 2]) = unsafe {
             (
                 [bank.at(Offset::new(HDMITX_ADDR_PORT)), bank.at(Offset::new(HDMITX_DATA_PORT))],

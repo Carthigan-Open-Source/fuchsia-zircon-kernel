@@ -35,16 +35,13 @@ const VIEW_SIZE: u32 = 0x80_0000;
 /// bytes, which must be mapped device memory that stays mapped for the call, and reads within
 /// them must never trap.
 unsafe fn dump_component_info(component: *const u32) {
-    let mmio = MmioBank::new(
-        // SAFETY: The caller's guarantee.
-        unsafe { MmioPtr::<u32, Ro>::new(component) },
-        MINIMUM_COMPONENT_SIZE,
-    );
+    // SAFETY: The caller's guarantee.
+    let mmio =
+        unsafe { MmioBank::<u32>::new(component.expose_provenance(), MINIMUM_COMPONENT_SIZE) };
     let paddr = vaddr_to_paddr(component.cast::<c_void>());
     kprint!("address: {:cs}{:x}\n", alt_hex_prefix(paddr), paddr.0);
 
-    // SAFETY: `at` panics unless the register is aligned and in the window that the caller
-    // vouched for.
+    // SAFETY: The caller vouched that reads within the component's window never trap.
     let classid = unsafe { mmio.at(CIDR1) }.read().try_classid();
     // SAFETY: `mmio` is the component's first `MINIMUM_COMPONENT_SIZE` bytes, which the caller
     // vouched for.

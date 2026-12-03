@@ -47,7 +47,7 @@ use libarch::arm64::MultiprocessorAffinityRegister;
 use page;
 use pin_init::stack_pin_init;
 use pow2_range_allocator::Pow2RangeAllocator;
-use regio::{AccessRestrictsTo, MmioBank, MmioPtr, Offset, Readable, RwSafe, RwUnsafe};
+use regio::{MmioBank, Offset, Readable, Ro, RwSafe, RwUnsafe};
 #[cfg(ktest)]
 use unittest as _;
 use zbi::DcfgArmGicV3Driver;
@@ -340,91 +340,96 @@ struct SgiState {
 static SGI_STATE: KCell<SgiState, GicSgiLock> =
     KCell::new(SgiState { enabled_sgis: 0, active_cpus: 0 });
 
+/// A bank over one of the GICv3 register mappings.
+///
+/// Safety invariant: the bank covers a GIC register mapping (that of the distributor, a
+/// redistributor frame, or the ITS), aligned for `Base`, that remains mapped for the lifetime of
+/// the kernel, in which accesses to the GIC's registers never trap and any value written to a
+/// register modeled as safely writable is sound.
+struct GicBank<Base>(MmioBank<Base>);
+
+impl<Base: Copy> GicBank<Base> {
+    /// # Safety
+    ///
+    /// `base` and `size` must describe a mapping satisfying the safety invariant of [`GicBank`].
+    unsafe fn new(base: usize, size: usize) -> Self {
+        // SAFETY: The caller guarantees that `[base, base + size)` is a GIC register mapping that
+        // remains mapped for the lifetime of the kernel.
+        Self(unsafe { MmioBank::new(base, size) })
+    }
+}
+
 /// Returns a bank covering the distributor registers, accessed 32 bits at a time.
-fn gicd_bank() -> MmioBank<u32, RwSafe> {
+fn gicd_bank() -> GicBank<u32> {
     let base = GICD_BASE.load(Ordering::Relaxed);
     assert!(!base.is_null(), "GICv3 distributor base pointer is null");
     // SAFETY: `GICD_BASE` is mapped in `gic_init` before any register access and the mapping
     // remains valid for the lifetime of the kernel.
-    let ptr = unsafe { MmioPtr::<u32, RwSafe>::new(base) };
-    MmioBank::new(ptr, regs::GICD_REG_SIZE)
+    unsafe { GicBank::new(base.expose_provenance(), regs::GICD_REG_SIZE) }
 }
 
 /// Returns a bank covering the distributor registers, accessed 64 bits at a time.
-fn gicd_bank64() -> MmioBank<u64, RwSafe> {
+fn gicd_bank64() -> GicBank<u64> {
     let base = GICD_BASE.load(Ordering::Relaxed);
     assert!(!base.is_null(), "GICv3 distributor base pointer is null");
     // SAFETY: As `gicd_bank`. The distributor base is page aligned and therefore suitably
     // aligned for 64 bit accesses.
-    let ptr = unsafe { MmioPtr::<u64, RwSafe>::new(base.cast::<u64>()) };
-    MmioBank::new(ptr, regs::GICD_REG_SIZE)
+    unsafe { GicBank::new(base.expose_provenance(), regs::GICD_REG_SIZE) }
 }
 
 /// Returns a bank covering the redistributor registers of `cpu`.
-fn gicr_bank(cpu: cpu_num_t) -> MmioBank<u32, RwSafe> {
+fn gicr_bank(cpu: cpu_num_t) -> GicBank<u32> {
     let base = GICR_BASE.load(Ordering::Relaxed);
     assert!(!base.is_null(), "GICv3 redistributor base pointer is null");
-    debug_assert!(cpu < max_num_cpus());
+    assert!(cpu < max_num_cpus());
     let stride = GICR_STRIDE.load(Ordering::Relaxed) as usize;
     // SAFETY: `GICR_BASE` is mapped in `gic_init` with room for `max_num_cpus()` strides, and
-    // every caller passes a CPU index below `max_num_cpus()` (verified by `debug_assert!`). The
-    // mapping remains valid for the lifetime of the kernel.
-    let ptr = unsafe { MmioPtr::<u32, RwSafe>::new(base.byte_add(stride * cpu as usize)) };
-    MmioBank::new(ptr, stride)
+    // `cpu` is below `max_num_cpus()` (verified by the assertion above). The mapping remains
+    // valid for the lifetime of the kernel.
+    unsafe { GicBank::new(base.expose_provenance() + stride * cpu as usize, stride) }
 }
 
 /// Returns a bank covering the redistributor registers of `cpu`, accessed 64 bits at a time.
-fn gicr_bank64(cpu: cpu_num_t) -> MmioBank<u64, RwSafe> {
+fn gicr_bank64(cpu: cpu_num_t) -> GicBank<u64> {
     let base = GICR_BASE.load(Ordering::Relaxed);
     assert!(!base.is_null(), "GICv3 redistributor base pointer is null");
-    debug_assert!(cpu < max_num_cpus());
+    assert!(cpu < max_num_cpus());
     let stride = GICR_STRIDE.load(Ordering::Relaxed) as usize;
     // SAFETY: As `gicr_bank`. Each redistributor frame is 64KiB aligned and therefore suitably
     // aligned for 64 bit accesses.
-    let ptr =
-        unsafe { MmioPtr::<u64, RwSafe>::new(base.byte_add(stride * cpu as usize).cast::<u64>()) };
-    MmioBank::new(ptr, stride)
+    unsafe { GicBank::new(base.expose_provenance() + stride * cpu as usize, stride) }
 }
 
 /// Returns a bank covering the ITS registers, accessed 32 bits at a time.
-fn gits_bank() -> MmioBank<u32, RwSafe> {
+fn gits_bank() -> GicBank<u32> {
     let base = GITS_BASE.load(Ordering::Relaxed);
     assert!(!base.is_null(), "GICv3 ITS base pointer is null");
     // SAFETY: `GITS_BASE` is mapped in `gic_init_its` before any ITS register access and the
     // mapping remains valid for the lifetime of the kernel.
-    let ptr = unsafe { MmioPtr::<u32, RwSafe>::new(base) };
-    MmioBank::new(ptr, regs::GITS_REG_SIZE)
+    unsafe { GicBank::new(base.expose_provenance(), regs::GITS_REG_SIZE) }
 }
 
 /// Returns a bank covering the ITS registers, accessed 64 bits at a time.
-fn gits_bank64() -> MmioBank<u64, RwSafe> {
+fn gits_bank64() -> GicBank<u64> {
     let base = GITS_BASE.load(Ordering::Relaxed);
     assert!(!base.is_null(), "GICv3 ITS base pointer is null");
     // SAFETY: As `gits_bank`. The ITS base is page aligned and therefore suitably aligned for 64
     // bit accesses.
-    let ptr = unsafe { MmioPtr::<u64, RwSafe>::new(base.cast::<u64>()) };
-    MmioBank::new(ptr, regs::GITS_REG_SIZE)
-}
-
-/// Returns the virtual base address a bank was constructed over, for trace messages.
-fn bank_base(bank: &MmioBank<u32, RwSafe>) -> usize {
-    // SAFETY: Offset zero is within the bounds of any non-empty bank, and the resulting register
-    // is only used for its address.
-    let reg = unsafe { bank.at(Offset::<u32, RwSafe>::new(0)) };
-    (*reg.io()).as_ptr().addr()
+    unsafe { GicBank::new(base.expose_provenance(), regs::GITS_REG_SIZE) }
 }
 
 /// Reads a 32 bit register of `bank`.
-fn read32(bank: &MmioBank<u32, RwSafe>, reg: Offset<u32, RwSafe>) -> u32 {
-    // SAFETY: `reg` names a register within the bounds of `bank`, and every bank is built over a
-    // mapping that remains valid for the lifetime of the kernel.
-    unsafe { bank.at(reg) }.read()
+fn read32(bank: &GicBank<u32>, reg: Offset<u32, RwSafe>) -> u32 {
+    // SAFETY: By the safety invariant of `GicBank`, reads of the register that `reg` names never
+    // trap. The offset is narrowed to `Ro`, so no claim is made about writes.
+    unsafe { bank.0.at(Offset::<u32, Ro>::new(reg.value)) }.read()
 }
 
 /// Writes a 32 bit register of `bank`.
-fn write32(bank: &MmioBank<u32, RwSafe>, reg: Offset<u32, RwSafe>, value: u32) {
-    // SAFETY: As `read32`.
-    unsafe { bank.at(reg) }.write(value);
+fn write32(bank: &GicBank<u32>, reg: Offset<u32, RwSafe>, value: u32) {
+    // SAFETY: By the safety invariant of `GicBank`, accesses to the register that `reg` names
+    // never trap and any written value is sound.
+    unsafe { bank.0.at(reg) }.write(value);
 }
 
 /// Reads one of the 32 bit distributor registers.
@@ -439,14 +444,16 @@ fn gicd_write32(reg: Offset<u32, RwSafe>, value: u32) {
 
 /// Reads one of the 64 bit distributor registers.
 fn gicd_read64(reg: Offset<u64, RwSafe>) -> u64 {
-    // SAFETY: `reg` names a register within the bounds of the distributor mapping.
-    unsafe { gicd_bank64().at(reg) }.read()
+    // SAFETY: By the safety invariant of `GicBank`, reads of the distributor register that `reg`
+    // names never trap. The offset is narrowed to `Ro`, so no claim is made about writes.
+    unsafe { gicd_bank64().0.at(Offset::<u64, Ro>::new(reg.value)) }.read()
 }
 
 /// Writes one of the 64 bit distributor registers.
 fn gicd_write64(reg: Offset<u64, RwSafe>, value: u64) {
-    // SAFETY: As `gicd_read64`.
-    unsafe { gicd_bank64().at(reg) }.write(value);
+    // SAFETY: By the safety invariant of `GicBank`, accesses to the distributor register that
+    // `reg` names never trap and any written value is sound.
+    unsafe { gicd_bank64().0.at(reg) }.write(value);
 }
 
 /// Reads one of the 32 bit redistributor registers of `cpu`.
@@ -460,18 +467,18 @@ fn gicr_write32(cpu: cpu_num_t, reg: Offset<u32, RwSafe>, value: u32) {
 }
 
 /// Reads one of the 64 bit redistributor registers of `cpu`.
-fn gicr_read64<A: Readable>(cpu: cpu_num_t, reg: Offset<u64, A>) -> u64
-where
-    RwSafe: AccessRestrictsTo<A>,
-{
-    // SAFETY: `reg` names a register within the bounds of `cpu`'s redistributor frame.
-    unsafe { gicr_bank64(cpu).at(reg) }.read()
+fn gicr_read64<A: Readable>(cpu: cpu_num_t, reg: Offset<u64, A>) -> u64 {
+    // SAFETY: By the safety invariant of `GicBank`, reads of the register of `cpu`'s
+    // redistributor frame that `reg` names never trap. The offset is narrowed to `Ro`, so no
+    // claim is made about writes.
+    unsafe { gicr_bank64(cpu).0.at(Offset::<u64, Ro>::new(reg.value)) }.read()
 }
 
 /// Writes one of the 64 bit redistributor registers of `cpu`.
 fn gicr_write64(cpu: cpu_num_t, reg: Offset<u64, RwSafe>, value: u64) {
-    // SAFETY: As `gicr_read64`.
-    unsafe { gicr_bank64(cpu).at(reg) }.write(value);
+    // SAFETY: By the safety invariant of `GicBank`, accesses to the register of `cpu`'s
+    // redistributor frame that `reg` names never trap and any written value is sound.
+    unsafe { gicr_bank64(cpu).0.at(reg) }.write(value);
 }
 
 /// Writes one of the 64 bit redistributor registers of `cpu` that point the redistributor
@@ -482,9 +489,9 @@ fn gicr_write64(cpu: cpu_num_t, reg: Offset<u64, RwSafe>, value: u64) {
 /// Any memory `value` points the redistributor at must be reserved for it, aligned and large
 /// enough for the table `value` describes, and stay allocated while LPIs are enabled.
 unsafe fn gicr_write64_unsafe(cpu: cpu_num_t, reg: Offset<u64, RwUnsafe>, value: u64) {
-    // SAFETY: `reg` names a register within the bounds of `cpu`'s redistributor frame, and
-    // the caller vouches for `value`.
-    unsafe { gicr_bank64(cpu).at(reg).write(value) };
+    // SAFETY: By the safety invariant of `GicBank`, accesses to the register of `cpu`'s
+    // redistributor frame that `reg` names never trap, and the caller vouches for `value`.
+    unsafe { gicr_bank64(cpu).0.at(reg).write(value) };
 }
 
 /// Reads one of the 32 bit ITS registers.
@@ -498,18 +505,17 @@ fn gits_write32(reg: Offset<u32, RwSafe>, value: u32) {
 }
 
 /// Reads one of the 64 bit ITS registers.
-fn gits_read64<A: Readable>(reg: Offset<u64, A>) -> u64
-where
-    RwSafe: AccessRestrictsTo<A>,
-{
-    // SAFETY: `reg` names a register within the bounds of the ITS mapping.
-    unsafe { gits_bank64().at(reg) }.read()
+fn gits_read64<A: Readable>(reg: Offset<u64, A>) -> u64 {
+    // SAFETY: By the safety invariant of `GicBank`, reads of the ITS register that `reg` names
+    // never trap. The offset is narrowed to `Ro`, so no claim is made about writes.
+    unsafe { gits_bank64().0.at(Offset::<u64, Ro>::new(reg.value)) }.read()
 }
 
 /// Writes one of the 64 bit ITS registers.
 fn gits_write64(reg: Offset<u64, RwSafe>, value: u64) {
-    // SAFETY: As `gits_read64`.
-    unsafe { gits_bank64().at(reg) }.write(value);
+    // SAFETY: By the safety invariant of `GicBank`, accesses to the ITS register that `reg` names
+    // never trap and any written value is sound.
+    unsafe { gits_bank64().0.at(reg) }.write(value);
 }
 
 /// Writes one of the 64 bit ITS registers that point the ITS at memory.
@@ -520,14 +526,14 @@ fn gits_write64(reg: Offset<u64, RwSafe>, value: u64) {
 /// for the table or queue `value` describes, and stay allocated while the ITS is enabled.
 /// A `GITS_CWRITER` value must only cover commands that are complete in memory.
 unsafe fn gits_write64_unsafe(reg: Offset<u64, RwUnsafe>, value: u64) {
-    // SAFETY: `reg` names a register within the bounds of the ITS mapping, and the caller
-    // vouches for `value`.
-    unsafe { gits_bank64().at(reg).write(value) };
+    // SAFETY: By the safety invariant of `GicBank`, accesses to the ITS register that `reg` names
+    // never trap, and the caller vouches for `value`.
+    unsafe { gits_bank64().0.at(reg).write(value) };
 }
 
 /// Spins until `(reg & mask) == expect`, returning `false` if it timed out.
 fn gic_wait_for_mask(
-    bank: &MmioBank<u32, RwSafe>,
+    bank: &GicBank<u32>,
     offset: Offset<u32, RwSafe>,
     mask: u32,
     expect: u32,
@@ -538,7 +544,7 @@ fn gic_wait_for_mask(
         if count == 0 {
             ltracef!(
                 "arm_gicv3: wait timeout reg:{:#x}, val:{:#x}, mask:{:#x}\n",
-                bank_base(bank) + offset.value,
+                bank.0.base() + offset.value,
                 read32(bank, offset),
                 mask
             );

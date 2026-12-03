@@ -11,12 +11,12 @@ use crate::kernel::types::PAddr;
 use crate::platform_rs::timer::DurationMono;
 use bitrs::layout;
 use core::pin::Pin;
-use core::ptr::{self, copy_nonoverlapping, with_exposed_provenance};
+use core::ptr::{self, copy_nonoverlapping};
 use explicit_memory::{ZeroOnDrop, mandatory_memset};
 use kprint::kprint;
 use lazy_init::{LazyInit, NoCheck};
 use pin_init::pin_init;
-use regio::{MmioBank, MmioPtr, Offset, Ro};
+use regio::{MmioBank, Offset, Ro};
 use zbi::{DcfgQcomRng, QcomRngFlags};
 
 zr::static_assert_size_and_align!(DcfgQcomRng, 16, 8);
@@ -76,19 +76,16 @@ unsafe fn get_entropy(mmio_base: usize, buf: &mut [u8]) -> usize {
     // be called.
     ksync::lock!(let _guard = unsafe { QCOM_RNG_LOCK.get_unchecked() }.lock_lock());
     let mut buffer = &mut *buf;
-    let mmio = MmioBank::new(
-        // SAFETY: The caller guarantees `mmio_base` is a valid, 4-byte aligned virtual address
-        // of an `MMIO_BANK_SIZE`-byte register bank for the duration of the call.
-        unsafe { MmioPtr::<u32, Ro>::new(with_exposed_provenance(mmio_base)) },
-        MMIO_BANK_SIZE,
-    );
+    // SAFETY: The caller guarantees `mmio_base` is a valid, 4-byte aligned virtual address
+    // of an `MMIO_BANK_SIZE`-byte register bank for the duration of the call.
+    let mmio = unsafe { MmioBank::<u32>::new(mmio_base, MMIO_BANK_SIZE) };
     // RNG data that exists in the current stack frame must be scrubbed before returning, preventing
     // any sort of "leaks". `explicit_memory` ensures none of these cleanup operations are elided by
     // the compiler.
     let mut data = ZeroOnDrop::new(0u32);
     let mut retries = 0;
     while !buffer.is_empty() {
-        // SAFETY: `STATUS_REGISTER` lies within the bank guaranteed valid by the caller.
+        // SAFETY: The caller guarantees that the bank is readable without trapping.
         let status_register = unsafe { mmio.at(STATUS_REGISTER) }.read();
         // When the HW RNG unit runs out of data, it must produce more. This bit is set when the
         // unit has produced data, and it can be read from the `DataRegister`.
@@ -107,7 +104,7 @@ unsafe fn get_entropy(mmio_base: usize, buf: &mut [u8]) -> usize {
             continue;
         }
 
-        // SAFETY: As above, with `DATA_REGISTER` lying within the bank.
+        // SAFETY: As above.
         *data = unsafe { mmio.at(DATA_REGISTER) }.read().data();
         let copy_size = buffer.len().min(size_of_val(&*data));
         // SAFETY: `data` and `buffer` are valid for `copy_size` bytes and do not overlap.

@@ -15,13 +15,13 @@ mod registers;
 
 use core::ffi::c_void;
 use core::pin::Pin;
-use core::ptr::{self, with_exposed_provenance, with_exposed_provenance_mut};
+use core::ptr;
 
 use debug::dprintf;
 use lazy_init::{AtomicCheck, LazyInit};
 use libarch::arm64::device_memory_barrier;
 use regio::traits::{ReadReg, RwSafeReg};
-use regio::{Mmio, MmioBank, MmioPtr, Ro, RwSafe};
+use regio::{Mmio, MmioBank, RwSafe};
 use zx_types::ZX_RSRC_KIND_MMIO;
 
 use self::registers::{
@@ -223,12 +223,9 @@ pub unsafe fn sst_timer_init(config: &zbi::DcfgSstTimerDriver) {
     // validated.block_size)` is contiguously mapped in a single permanent peripheral mapping
     // without overflow, `GLOBAL_REG_SPAN <= MMIO_FRAME_SIZE <= validated.block_size`, and the
     // caller guarantees `config` describes accessible SST MMIO registers.
-    let global_bank = MmioBank::new(
-        unsafe { MmioPtr::<u32, Ro>::new(with_exposed_provenance(virt_base)) },
-        global_regs::GLOBAL_REG_SPAN,
-    );
-    // SAFETY: `global_bank` wraps a valid, mapped `GLOBAL_REG_SPAN`-byte region covering both
-    // `ID_PART_NUM` (`+0x000`) and `ID_CONFIG` (`+0x008`).
+    let global_bank = unsafe { MmioBank::<u32>::new(virt_base, global_regs::GLOBAL_REG_SPAN) };
+    // SAFETY: By the above, `ID_PART_NUM` and `ID_CONFIG` are accessible SST registers, reads of
+    // which never trap.
     let part_num_reg = unsafe { global_bank.at(global_regs::ID_PART_NUM) };
     // SAFETY: See `part_num_reg` above.
     let id_config_reg = unsafe { global_bank.at(global_regs::ID_CONFIG) };
@@ -281,18 +278,12 @@ pub unsafe fn sst_timer_init(config: &zbi::DcfgSstTimerDriver) {
     }
 
     // SAFETY: `[virt_base + validated.channel_offset, ... + CHANNEL_REG_SPAN)` lies within the
-    // contiguously mapped peripheral block validated above, and writing 32-bit values to the channel
-    // CSRs cannot violate memory safety.
-    let channel_bank = MmioBank::new(
-        unsafe {
-            MmioPtr::<u32, RwSafe>::new(with_exposed_provenance_mut(
-                virt_base + validated.channel_offset,
-            ))
-        },
-        channel_regs::CHANNEL_REG_SPAN,
-    );
-    // SAFETY: `channel_regs::TIMER_CONTROL` (`+0x004`) is 4-byte aligned and within the mapped
-    // `CHANNEL_REG_SPAN` region above.
+    // contiguously mapped peripheral block validated above.
+    let channel_bank = unsafe {
+        MmioBank::<u32>::new(virt_base + validated.channel_offset, channel_regs::CHANNEL_REG_SPAN)
+    };
+    // SAFETY: `TIMER_CONTROL` is a channel CSR of the SST block validated above, accesses to which
+    // never trap and to which writing any 32-bit value cannot violate memory safety.
     let timer_control = unsafe { channel_bank.at(channel_regs::TIMER_CONTROL) };
     disarm_and_ack_hw(&timer_control);
 
@@ -362,8 +353,8 @@ mod tests {
     use core::cell::Cell;
 
     use pin_init::stack_pin_init;
+    use regio::MmioBank;
     use regio::traits::{ReadReg, SafeWriteReg};
-    use regio::{MmioBank, MmioPtr, Ro, RwSafe};
     use unittest::{expect_eq, expect_true, unwrap_some};
 
     use super::{
@@ -598,13 +589,16 @@ mod tests {
             buf.0.fill(0xa5a5_a5a5);
             buf.0[0] = part_num; // +0x000 ID_PART_NUM
             buf.0[2] = id_config; // +0x008 ID_CONFIG
+            // SAFETY: `buf` spans `MOCK_REG_BYTES >= GLOBAL_REG_SPAN` bytes and outlives the bank.
+            let global_bank = unsafe {
+                MmioBank::<u32>::new(
+                    buf.0.as_ptr().expose_provenance(),
+                    global_regs::GLOBAL_REG_SPAN,
+                )
+            };
             // SAFETY: `buf` spans `MOCK_REG_BYTES >= GLOBAL_REG_SPAN` bytes with all words
-            // initialized above before reading.
-            let global_bank = MmioBank::new(
-                unsafe { MmioPtr::<u32, Ro>::new(buf.0.as_ptr()) },
-                global_regs::GLOBAL_REG_SPAN,
-            );
-            // SAFETY: `ID_PART_NUM` and `ID_CONFIG` lie within `MOCK_REG_BYTES`.
+            // initialized above before reading, and `ID_PART_NUM` and `ID_CONFIG` lie within
+            // `MOCK_REG_BYTES`.
             let part_num_reg = unsafe { global_bank.at(global_regs::ID_PART_NUM) };
             // SAFETY: See `part_num_reg` above.
             let id_config_reg = unsafe { global_bank.at(global_regs::ID_CONFIG) };
@@ -687,11 +681,14 @@ mod tests {
         buf.0[CTRL_WORD] = 0x17;
         // SAFETY: `buf` is 16-byte-aligned and the sub-slice at word 4 spans `CHANNEL_REG_SPAN`
         // bytes for this test's stack frame.
-        let channel_bank = MmioBank::new(
-            unsafe { MmioPtr::<u32, RwSafe>::new(buf.0.as_mut_ptr().add(4)) },
-            channel_regs::CHANNEL_REG_SPAN,
-        );
-        // SAFETY: `TIMER_CONTROL` (`+0x004`) is 4-byte aligned and within `CHANNEL_REG_SPAN`.
+        let channel_bank = unsafe {
+            MmioBank::<u32>::new(
+                buf.0.as_mut_ptr().wrapping_add(4).expose_provenance(),
+                channel_regs::CHANNEL_REG_SPAN,
+            )
+        };
+        // SAFETY: `buf` is ordinary stack memory, which never traps and accepts any written value,
+        // and is accessed only through `timer_control` until `disarm_and_ack_hw` returns.
         let timer_control = unsafe { channel_bank.at(channel_regs::TIMER_CONTROL) };
         disarm_and_ack_hw(&timer_control);
         expect_eq!(buf.0[CTRL_WORD], 0x0au32);

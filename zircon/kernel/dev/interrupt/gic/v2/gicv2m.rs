@@ -11,7 +11,7 @@
 use super::{arm_gicv2_read32, arm_gicv2_write32, regs};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use debug::{dprintf, tracef};
-use regio::{MmioBank, MmioPtr, Offset, RwSafe};
+use regio::{MmioBank, Offset, Ro};
 use zx_status::Status;
 
 // Section 9.7
@@ -61,10 +61,10 @@ fn reg_rd(frame_ndx: usize, offset: usize) -> u32 {
     // SAFETY: `arm_gicv2m_init`'s contract makes every non-null `G_REG_FRAMES_VIRT` entry the
     // base of a `GICV2M_FRAME_REG_SIZE` device mapping that remains valid for the lifetime of
     // the kernel.
-    let ptr = unsafe { MmioPtr::<u32, RwSafe>::new(virt) };
-    let bank = MmioBank::new(ptr, regs::GICV2M_FRAME_REG_SIZE);
-    // SAFETY: `offset` names a register within the bounds of the frame.
-    unsafe { bank.at(Offset::<u32, RwSafe>::new(offset)) }.read()
+    let bank =
+        unsafe { MmioBank::<u32>::new(virt.expose_provenance(), regs::GICV2M_FRAME_REG_SIZE) };
+    // SAFETY: `offset` names a register of the frame, reads of which never trap.
+    unsafe { bank.at(Offset::<u32, Ro>::new(offset)) }.read()
 }
 
 /// Support for the MSI extensions to the GICv2 architecture.  See the ARM Server
@@ -75,8 +75,9 @@ fn reg_rd(frame_ndx: usize, offset: usize) -> u32 {
 ///
 /// # Safety
 ///
-/// Each entry of `reg_frames_virt` must be the base of a `GICV2M_FRAME_REG_SIZE` device mapping
-/// of the matching `reg_frames` entry that remains valid for the lifetime of the kernel.
+/// Each entry of `reg_frames_virt` must be the 4-byte aligned base of a `GICV2M_FRAME_REG_SIZE`
+/// device mapping of the matching `reg_frames` entry that remains valid for the lifetime of the
+/// kernel, and in which reads of the frame's registers never trap.
 pub(super) unsafe fn arm_gicv2m_init(reg_frames: &[u64], reg_frames_virt: &[*mut u32]) {
     // Protect against double init.
     debug_assert!(!G_REG_FRAMES_STASHED.load(Ordering::Relaxed));

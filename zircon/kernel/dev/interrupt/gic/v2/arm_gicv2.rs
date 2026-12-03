@@ -79,24 +79,26 @@ fn gicc_offset() -> usize {
 }
 
 /// Returns a bank covering the whole GICv2 register mapping, accessed 32 bits at a time.
-fn gic_bank() -> MmioBank<u32, RwSafe> {
+fn gic_bank() -> MmioBank<u32> {
     let base = GIC_BASE.load(Ordering::Relaxed);
     assert!(!base.is_null(), "GICv2 base pointer is null");
     // SAFETY: `GIC_BASE` is mapped in `arm_gicv2_init_post_vm` before any register access
     // and the mapping remains valid for the lifetime of the kernel.
-    let ptr = unsafe { MmioPtr::<u32, RwSafe>::new(base) };
-    MmioBank::new(ptr, GIC_MMIO_SIZE.load(Ordering::Relaxed) as usize)
+    unsafe {
+        MmioBank::new(base.expose_provenance(), GIC_MMIO_SIZE.load(Ordering::Relaxed) as usize)
+    }
 }
 
 /// Reads one of the 32 bit GICv2 registers.
 fn arm_gicv2_read32(reg: Offset<u32, RwSafe>) -> u32 {
-    // SAFETY: `reg` names a register within the bounds of the GICv2 mapping.
+    // SAFETY: `reg` names a register of the GICv2, accesses to which never trap and to which any
+    // written value is sound.
     unsafe { gic_bank().at(reg) }.read()
 }
 
 /// Writes one of the 32 bit GICv2 registers.
 fn arm_gicv2_write32(reg: Offset<u32, RwSafe>, value: u32) {
-    // SAFETY: `reg` names a register within the bounds of the GICv2 mapping.
+    // SAFETY: As `arm_gicv2_read32`.
     unsafe { gic_bank().at(reg) }.write(value);
 }
 

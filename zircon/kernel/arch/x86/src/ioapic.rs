@@ -59,18 +59,31 @@ pub struct IoApic {
     pub max_redirection_entry: u8,
 }
 
-unsafe fn bank_for_ioapic(vaddr: usize) -> regio::MmioBank<u32, regio::RwSafe> {
-    // SAFETY: The virtual address `vaddr` points to a valid mapped MMIO window allocated
-    // by the kernel address space during initialization.
-    let ptr = unsafe { regio::MmioPtr::<u32, regio::RwSafe>::new(vaddr as *mut u32) };
-    regio::MmioBank::new(ptr, IO_APIC_WINDOW_SIZE)
+/// A bank over an IOAPIC's MMIO window.
+///
+/// Safety invariant: the bank covers the 4-byte aligned MMIO window of an IOAPIC, of
+/// `IO_APIC_WINDOW_SIZE` bytes, mapped by the kernel address space during initialization and
+/// never unmapped, in which accesses to the IOAPIC's registers never trap and any value written
+/// to them is sound.
+struct IoApicBank(regio::MmioBank<u32>);
+
+impl IoApicBank {
+    /// # Safety
+    ///
+    /// `vaddr` must be the base of an MMIO window satisfying the safety invariant of
+    /// [`IoApicBank`].
+    unsafe fn new(vaddr: usize) -> Self {
+        // SAFETY: The caller guarantees that `vaddr` is the base of a permanently mapped MMIO
+        // window of `IO_APIC_WINDOW_SIZE` bytes.
+        Self(unsafe { regio::MmioBank::new(vaddr, IO_APIC_WINDOW_SIZE) })
+    }
 }
 
 impl IoApic {
-    fn bank(&self) -> regio::MmioBank<u32, regio::RwSafe> {
-        // SAFETY: The virtual address `vaddr` points to a valid mapped MMIO window allocated
-        // by the kernel address space during initialization.
-        unsafe { bank_for_ioapic(self.vaddr) }
+    fn bank(&self) -> IoApicBank {
+        // SAFETY: `vaddr` is the base of this IOAPIC's MMIO window, which was mapped by the
+        // kernel address space during initialization and is never unmapped.
+        unsafe { IoApicBank::new(self.vaddr) }
     }
 }
 
@@ -142,27 +155,25 @@ fn io_apic_rte_get_vector(r: u64) -> u8 {
     (r & 0xFF) as u8
 }
 
-fn read_reg(bank: &regio::MmioBank<u32, regio::RwSafe>, reg: u8) -> u32 {
-    // SAFETY: Offset IO_APIC_REGSEL and IO_APIC_WIN are within bank bounds and aligned.
+fn read_reg(bank: &IoApicBank, reg: u8) -> u32 {
+    // SAFETY: By the safety invariant of `IoApicBank`, accesses to IO_APIC_REGSEL and IO_APIC_WIN
+    // never trap and any written value is sound.
     unsafe {
-        bank.at(IO_APIC_REGSEL).write(reg as u32);
-        bank.at(IO_APIC_WIN).read()
+        bank.0.at(IO_APIC_REGSEL).write(reg as u32);
+        bank.0.at(IO_APIC_WIN).read()
     }
 }
 
-fn write_reg(bank: &regio::MmioBank<u32, regio::RwSafe>, reg: u8, val: u32) {
-    // SAFETY: Offset IO_APIC_REGSEL and IO_APIC_WIN are within bank bounds and aligned.
+fn write_reg(bank: &IoApicBank, reg: u8, val: u32) {
+    // SAFETY: By the safety invariant of `IoApicBank`, accesses to IO_APIC_REGSEL and IO_APIC_WIN
+    // never trap and any written value is sound.
     unsafe {
-        bank.at(IO_APIC_REGSEL).write(reg as u32);
-        bank.at(IO_APIC_WIN).write(val);
+        bank.0.at(IO_APIC_REGSEL).write(reg as u32);
+        bank.0.at(IO_APIC_WIN).write(val);
     }
 }
 
-fn read_redirection_entry(
-    bank: &regio::MmioBank<u32, regio::RwSafe>,
-    io_apic: &IoApic,
-    global_irq: u32,
-) -> u64 {
+fn read_redirection_entry(bank: &IoApicBank, io_apic: &IoApic, global_irq: u32) -> u64 {
     assert!(global_irq >= io_apic.desc.global_irq_base);
     let offset = global_irq - io_apic.desc.global_irq_base;
     assert!(offset <= io_apic.max_redirection_entry as u32);
@@ -174,12 +185,7 @@ fn read_redirection_entry(
     result
 }
 
-fn write_redirection_entry(
-    bank: &regio::MmioBank<u32, regio::RwSafe>,
-    io_apic: &IoApic,
-    global_irq: u32,
-    value: u64,
-) {
+fn write_redirection_entry(bank: &IoApicBank, io_apic: &IoApic, global_irq: u32, value: u64) {
     assert!(global_irq >= io_apic.desc.global_irq_base);
     let offset = global_irq - io_apic.desc.global_irq_base;
     assert!(offset <= io_apic.max_redirection_entry as u32);
@@ -272,7 +278,9 @@ pub fn apic_io_init_safe(io_apic_descs: &[IoApicDescriptor], overrides: &[IoApic
         // Offset from the base of the mapped in page to the actual IO APIC base.
         let final_vaddr = vaddr_page_base + (paddr - paddr_page_base);
 
-        let bank = unsafe { bank_for_ioapic(final_vaddr) };
+        // SAFETY: `final_vaddr` is the base of this IOAPIC's MMIO window within the page mapped
+        // above (or shared with an earlier IOAPIC), which is never unmapped.
+        let bank = unsafe { IoApicBank::new(final_vaddr) };
         let ver = read_reg(&bank, IO_APIC_REG_VER);
         let version = io_apic_ver_version(ver);
         let mut max_redirection_entry = io_apic_ver_max_redir_entry(ver);

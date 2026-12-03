@@ -337,15 +337,14 @@ fn arm_dap_init_percpu(_level: LkInitLevel) {
         let mmio = unsafe { MmioPtr::<u32, Ro>::new(virt) };
         let callback = |offset: u32| {
             let component = virt.wrapping_byte_add(offset as usize);
-            let mmio = MmioBank::new(
-                // SAFETY: `RomTable::walk` passes only multiples of `MINIMUM_COMPONENT_SIZE` that
-                // leave the component's first `MINIMUM_COMPONENT_SIZE` bytes inside the mapping
-                // above, so `component` is aligned and its first page is mapped.
-                unsafe { MmioPtr::<u32, Ro>::new(component) },
-                MINIMUM_COMPONENT_SIZE,
-            );
-            // SAFETY: `at` panics unless the register is aligned and in the component's first
-            // `MINIMUM_COMPONENT_SIZE` bytes, which are inside the mapping as above.
+            // SAFETY: `RomTable::walk` passes only multiples of `MINIMUM_COMPONENT_SIZE` that
+            // leave the component's first `MINIMUM_COMPONENT_SIZE` bytes inside the mapping
+            // above, so `component` is aligned and its first page is mapped.
+            let mmio = unsafe {
+                MmioBank::<u32>::new(component.expose_provenance(), MINIMUM_COMPONENT_SIZE)
+            };
+            // SAFETY: The component's first `MINIMUM_COMPONENT_SIZE` bytes are inside the mapping
+            // as above, and reads of the component's registers there never trap.
             let classid = unsafe { mmio.at(CIDR1) }.read().try_classid();
 
             // We're only interested in ARM-architected CoreSight components.
@@ -457,7 +456,7 @@ const WAIT_FOR_TIMEOUT: DurationMono = DurationMono::from_millis(250);
 
 /// helper type to access registers within a memory block
 struct RegBlock<T> {
-    regs: MmioBank<u32, RwUnsafe>,
+    regs: MmioBank<u32>,
     _reg_type: PhantomData<T>,
 }
 
@@ -470,8 +469,8 @@ impl<T: Copy + Into<usize>> RegBlock<T> {
     unsafe fn new(regs: *mut u32) -> Self {
         debug_assert!(regs.is_aligned());
         // SAFETY: The caller's guarantee.
-        let regs = unsafe { MmioPtr::<u32, RwUnsafe>::new(regs) };
-        Self { regs: MmioBank::new(regs, MINIMUM_COMPONENT_SIZE), _reg_type: PhantomData }
+        let regs = unsafe { MmioBank::new(regs.expose_provenance(), MINIMUM_COMPONENT_SIZE) };
+        Self { regs, _reg_type: PhantomData }
     }
 
     /// # Safety
@@ -482,15 +481,15 @@ impl<T: Copy + Into<usize>> RegBlock<T> {
     /// and nothing in the kernel restarts it. A write to EDITR runs `val` as an instruction on the
     /// victim, so `val` must meet [`run_instruction`]'s `# Safety`.
     unsafe fn write(&self, reg_offset: T, val: u32) {
-        // SAFETY: `at` panics unless the offset is aligned and in the window that `new`'s caller
-        // vouched for, and the caller answers for what the write does.
+        // SAFETY: `new`'s caller vouched that the registers `T` names can be read and written
+        // without trapping, and the caller answers for what the write does.
         unsafe { self.regs.at(Offset::<u32, RwUnsafe>::new(reg_offset.into())).write(val) };
         device_memory_barrier();
     }
 
     fn read(&self, reg_offset: T) -> u32 {
-        // SAFETY: `at` panics unless the offset is aligned and in the window that `new`'s caller
-        // vouched for.
+        // SAFETY: `new`'s caller vouched that the registers `T` names can be read and written
+        // without trapping.
         unsafe { self.regs.at(Offset::<u32, RwUnsafe>::new(reg_offset.into())) }.read()
     }
 
@@ -500,8 +499,8 @@ impl<T: Copy + Into<usize>> RegBlock<T> {
     #[inline(never)]
     fn wait_for(&self, reg_offset: T, mask: u32, val: u32) -> Result<(), Status> {
         let reg_offset: usize = reg_offset.into();
-        // SAFETY: `at` panics unless the offset is aligned and in the window that `new`'s caller
-        // vouched for.
+        // SAFETY: `new`'s caller vouched that the registers `T` names can be read and written
+        // without trapping.
         let reg = unsafe { self.regs.at(Offset::<u32, RwUnsafe>::new(reg_offset)) };
         let t = current_mono_time();
 

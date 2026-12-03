@@ -171,8 +171,8 @@ impl RomTable {
     /// # Safety
     ///
     /// `base` must point to a valid, mapped MMIO aperture of at least `max_offset` bytes that
-    /// remains mapped and safe to read for the duration of the call (with 8-byte alignment if
-    /// 64-bit Class `0x9` ROM tables are present in the aperture).
+    /// remains mapped, and in which reads never trap, for the duration of the call (with 8-byte
+    /// alignment if 64-bit Class `0x9` ROM tables are present in the aperture).
     pub unsafe fn walk<Access, F>(
         base: MmioPtr<u32, Access>,
         max_offset: u32,
@@ -186,7 +186,8 @@ impl RomTable {
         assert!((max_offset as usize) >= MINIMUM_COMPONENT_SIZE);
         let base = base.restrict::<Ro>();
         // SAFETY: Caller guarantees `base` points to a mapped MMIO aperture of at least
-        // `max_offset` bytes.
+        // `max_offset` bytes that remains mapped, and in which reads never trap, for the duration
+        // of the call.
         unsafe { Self::walk_from(base, max_offset, &mut callback, 0, 0) }
     }
 
@@ -208,7 +209,8 @@ impl RomTable {
     ///
     /// # Safety
     ///
-    /// `base` must point to a valid, mapped MMIO aperture of at least `max_offset` bytes.
+    /// `base` must point to a valid, mapped MMIO aperture of at least `max_offset` bytes that
+    /// remains mapped, and in which reads never trap, for the duration of the call.
     unsafe fn walk_from<F>(
         base: MmioPtr<u32, Ro>,
         max_offset: u32,
@@ -226,16 +228,17 @@ impl RomTable {
         // Treats I/O as rooted at the current offset (instead of rooted at the base ROM table,
         // which would complicate register access).
         // SAFETY: The check above guarantees `[offset, offset + MINIMUM_COMPONENT_SIZE)` lies
-        // within the `max_offset`-byte aperture starting at `base`, `offset` is a multiple of
-        // `MINIMUM_COMPONENT_SIZE` (4096) so alignment is preserved, and `CIDR1` and `DEVARCH`
-        // lie within the 4 KiB `bank32` component region.
-        let (comp_ptr, bank32, cidr1, arch_reg) = unsafe {
-            let comp_ptr = MmioPtr::<u32, Ro>::new(base.as_ptr().byte_add(offset as usize));
-            let bank32 = MmioBank::new(comp_ptr, MINIMUM_COMPONENT_SIZE);
-            let cidr1 = bank32.at(CIDR1).read();
-            let arch_reg = bank32.at(DEVARCH).read();
-            (comp_ptr, bank32, cidr1, arch_reg)
+        // within the `max_offset`-byte aperture starting at `base`, which the caller guarantees
+        // remains mapped for the duration of the call, and `offset` is a multiple of
+        // `MINIMUM_COMPONENT_SIZE` (4096) so alignment is preserved.
+        let bank32 = unsafe {
+            MmioBank::<u32>::new(
+                base.as_ptr().byte_add(offset as usize).expose_provenance(),
+                MINIMUM_COMPONENT_SIZE,
+            )
         };
+        // SAFETY: Reads within the aperture never trap, per the caller's guarantee.
+        let (cidr1, arch_reg) = unsafe { (bank32.at(CIDR1).read(), bank32.at(DEVARCH).read()) };
         let classid = cidr1.try_classid().ok();
         let architect = arch_reg.architect();
         let archid = arch_reg.archid();
@@ -248,7 +251,7 @@ impl RomTable {
             } else {
                 // If not a class 0x1 table, then a class 0x9.
                 debug_assert_eq!(classid, ClassId::CoreSight);
-                // SAFETY: `DEVID` lies within the 4 KiB `bank32` component region.
+                // SAFETY: As for `CIDR1` and `DEVARCH` above.
                 let devid = unsafe { bank32.at(DEVID) }.read();
                 match devid.try_format() {
                     Ok(fmt @ Class0x9RomEntryFormat::Bits32) => {
@@ -266,9 +269,9 @@ impl RomTable {
             }
 
             for i in 0..max_entries {
-                // SAFETY: `comp_ptr` covers the current 4 KiB component page, and
-                // `i < max_entries`.
-                let contents = unsafe { Self::read_entry(comp_ptr, i, classid, format) }
+                // SAFETY: `bank32` covers the current 4 KiB component page, reads of which never
+                // trap per the caller's guarantee, and `i < max_entries`.
+                let contents = unsafe { Self::read_entry(&bank32, i, classid, format) }
                     .map_err(|reason| WalkError { reason, offset })?;
                 if contents.value == 0 {
                     break; // Signals that the walk is over if identically zero.
@@ -300,19 +303,19 @@ impl RomTable {
 
     /// # Safety
     ///
-    /// `comp_ptr` must cover a valid 4 KiB component MMIO region (8-byte aligned if `format` is
-    /// `Some(Class0x9RomEntryFormat::Bits64)`), and `n` must be less than the table's maximum
-    /// entry count.
+    /// `bank32` must cover a valid 4 KiB component MMIO region (8-byte aligned if `format` is
+    /// `Some(Class0x9RomEntryFormat::Bits64)`) that remains mapped, and in which reads never trap,
+    /// for the duration of the call, and `n` must be less than the table's maximum entry count.
     unsafe fn read_entry(
-        comp_ptr: MmioPtr<u32, Ro>,
+        bank32: &MmioBank<u32>,
         n: u32,
         classid: ClassId,
         format: Option<Class0x9RomEntryFormat>,
     ) -> Result<EntryContents, &'static str> {
-        let bank32 = MmioBank::new(comp_ptr, MINIMUM_COMPONENT_SIZE);
         if classid == ClassId::RomTable0x1 {
             // SAFETY: `n < MAX_0X1_ROM_ENTRIES` (960), so `n * 4 < MINIMUM_COMPONENT_SIZE` (4096),
-            // which lies within `bank32`.
+            // which lies within `bank32`. Reads within the component region never trap per the
+            // caller's guarantee of its validity.
             let entry = unsafe { bank32.at(Class0x1RomEntry::offset_of(n)) }.read();
             return Ok(EntryContents {
                 value: u64::from(entry.bits()),
@@ -328,7 +331,9 @@ impl RomTable {
         match format {
             Some(Class0x9RomEntryFormat::Bits32) => {
                 // SAFETY: `n < MAX_0X9_ROM_32BIT_ENTRIES` (512), so
-                // `n * 4 < MINIMUM_COMPONENT_SIZE` (4096), which lies within `bank32`.
+                // `n * 4 < MINIMUM_COMPONENT_SIZE` (4096), which lies within `bank32`. Reads
+                // within the component region never trap per the caller's guarantee of its
+                // validity.
                 let entry = unsafe { bank32.at(Class0x9Rom32BitEntry::offset_of(n)) }.read();
                 Ok(EntryContents {
                     value: u64::from(entry.bits()),
@@ -341,9 +346,10 @@ impl RomTable {
                 // SAFETY: Caller guarantees the component MMIO region is 8-byte aligned when
                 // 64-bit ROM tables are present and covers `MINIMUM_COMPONENT_SIZE` bytes;
                 // `n < MAX_0X9_ROM_64BIT_ENTRIES` (256), so `n * 8 < MINIMUM_COMPONENT_SIZE`.
+                // Reads within the component region never trap per the caller's guarantee of
+                // its validity.
                 let entry = unsafe {
-                    let comp_ptr64 = MmioPtr::<u64, Ro>::new(comp_ptr.as_ptr().cast::<u64>());
-                    let bank64 = MmioBank::new(comp_ptr64, MINIMUM_COMPONENT_SIZE);
+                    let bank64 = MmioBank::<u64>::new(bank32.base(), MINIMUM_COMPONENT_SIZE);
                     bank64.at(Class0x9Rom64BitEntry::offset_of(n))
                 }
                 .read();

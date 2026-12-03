@@ -24,7 +24,7 @@ use crate::psci::{
 };
 use core::sync::atomic::{AtomicPtr, Ordering};
 use debug::dprintf;
-use regio::{MmioBank, MmioPtr, Offset, RwSafe};
+use regio::{MmioBank, Offset, RwSafe};
 #[cfg(ktest)]
 use unittest as _;
 use zx_status::Status;
@@ -153,15 +153,14 @@ extern "C" fn moonflower_get_cpu_state(
 }
 
 /// Helper function to construct a `regio::MmioBank` for the OPP index register.
-fn get_opp_bank() -> Option<MmioBank<u32, RwSafe>> {
+fn get_opp_bank() -> Option<MmioBank<u32>> {
     let base = OPP_REG_BASE.load(Ordering::Acquire);
     if base.is_null() {
         return None;
     }
     // SAFETY: `OPP_REG_BASE` is mapped into kernel address space during early boot
     // and remains mapped for the kernel's lifetime.
-    let ptr = unsafe { MmioPtr::<u32, RwSafe>::new(base) };
-    Some(MmioBank::new(ptr, OPP_BANK_SIZE))
+    Some(unsafe { MmioBank::new(base.expose_provenance(), OPP_BANK_SIZE) })
 }
 
 /// Sets the active Operating Performance Point (OPP) for the specified domain.
@@ -173,7 +172,8 @@ extern "C" fn moonflower_opp_set(domain_id: u32, opp: u64) -> Result<(), Status>
         return Err(Status::INVALID_ARGS);
     }
 
-    // SAFETY: `OPP_INDEX_OFFSET` (0x920) is within `OPP_BANK_SIZE` (0x1000) and aligned to 4 bytes.
+    // SAFETY: `OPP_INDEX_OFFSET` names the OPP index register, accesses to which never trap and
+    // to which any written value is sound.
     let reg = unsafe { bank.at(OPP_INDEX_OFFSET) };
     reg.write((MAX_OPP_INDEX - opp) as u32);
     Ok(())
@@ -191,7 +191,8 @@ extern "C" fn moonflower_opp_get(domain_id: u32, out_opp: *mut u64) -> Result<()
         return Err(Status::INVALID_ARGS);
     }
 
-    // SAFETY: `OPP_INDEX_OFFSET` (0x920) is within `OPP_BANK_SIZE` (0x1000) and aligned to 4 bytes.
+    // SAFETY: `OPP_INDEX_OFFSET` names the OPP index register, accesses to which never trap and
+    // to which any written value is sound.
     let reg = unsafe { bank.at(OPP_INDEX_OFFSET) };
     let raw_val = reg.read();
     // SAFETY: `out_opp` was checked non-null.

@@ -4,8 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use core::ptr::with_exposed_provenance_mut;
-use regio::{LayoutOver, MmioBank, MmioPtr, Offset, RwSafe};
+use regio::{LayoutOver, MmioBank, Offset, RwSafe};
 
 /// Memory-mapped register region wrapper backed by [`MmioBank`].
 #[derive(Clone, Copy, Default)]
@@ -22,13 +21,27 @@ impl RegisterMmio {
 
     /// Creates a new `RegisterMmio` covering `size` bytes at `base`.
     ///
+    /// # Panics
+    ///
+    /// Panics if `base` is zero or not 8-byte aligned, if `size` is not a non-zero multiple of 8,
+    /// or if `[base, base + size)` would wrap around the address space.
+    ///
     /// # Safety
     ///
-    /// `base` must be non-zero, 8-byte aligned, and point to a valid mapped MMIO region of at
-    /// least `size` bytes that remains valid for the lifetime of the `RegisterMmio` and any
-    /// subviews.
+    /// `[base, base + size)` must be a valid mapped MMIO region that remains valid for the
+    /// lifetime of the `RegisterMmio`, any subviews, and any copies of either. Within it...
+    ///
+    /// * 32-bit and 64-bit accesses to the timer registers must never trap;
+    ///
+    /// * writing any value to the timer registers must not result in undefined behavior.
+    ///
+    /// If the region is instead backed by a Rust allocation (e.g., in a test), `base` must have
+    /// come from exposing the provenance of a pointer into that allocation that is valid for
+    /// reads and writes, with accesses abiding by the aliasing rules.
     pub const unsafe fn new(base: usize, size: usize) -> Self {
-        assert!(base != 0 && base.is_multiple_of(core::mem::align_of::<u64>()));
+        assert!(base != 0 && base.is_multiple_of(align_of::<u64>()));
+        assert!(size != 0 && size.is_multiple_of(size_of::<u64>()));
+        assert!(base.checked_add(size - 1).is_some());
         Self { base, size }
     }
 
@@ -38,58 +51,62 @@ impl RegisterMmio {
     }
 
     /// Creates a subview at `offset` with `size` bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this region is unmapped, if `offset` is not 8-byte aligned, if `size` is not a
+    /// non-zero multiple of 8, or if the subview would exceed the bounds of this region.
     pub const fn subview(&self, offset: u32, size: usize) -> Self {
         let offset = offset as usize;
         assert!(self.base != 0 && offset.is_multiple_of(core::mem::align_of::<u64>()));
+        assert!(size != 0 && size.is_multiple_of(core::mem::size_of::<u64>()));
         assert!(offset <= self.size && size <= self.size - offset);
         Self { base: self.base + offset, size }
     }
 
-    fn bank32(&self) -> MmioBank<u32, RwSafe> {
+    fn bank32(&self) -> MmioBank<u32> {
         assert!(self.base != 0);
-        // SAFETY: `self.base` was attested to be a valid mapped MMIO region of `self.size` bytes
-        // when `RegisterMmio::new` was called.
-        let ptr = unsafe { MmioPtr::<u32, RwSafe>::new(with_exposed_provenance_mut(self.base)) };
-        MmioBank::new(ptr, self.size)
+        // SAFETY: `[self.base, self.base + self.size)` lies within the region attested in
+        // `RegisterMmio::new` to be valid, mapped MMIO for the lifetime of `self`.
+        unsafe { MmioBank::new(self.base, self.size) }
     }
 
-    fn bank64(&self) -> MmioBank<u64, RwSafe> {
+    fn bank64(&self) -> MmioBank<u64> {
         assert!(self.base != 0);
-        // SAFETY: `self.base` was attested to be a valid, 8-byte aligned mapped MMIO region of
-        // `self.size` bytes when `RegisterMmio::new` was called.
-        let ptr = unsafe { MmioPtr::<u64, RwSafe>::new(with_exposed_provenance_mut(self.base)) };
-        MmioBank::new(ptr, self.size)
+        // SAFETY: As in `bank32()`. `self.base` is 8-byte aligned and `self.size` is a multiple
+        // of 8, per the assertions in `RegisterMmio::new` and `subview`.
+        unsafe { MmioBank::new(self.base, self.size) }
     }
 
     /// Reads a 32-bit register at `reg`.
     pub fn read32<L: LayoutOver<u32>>(&self, reg: Offset<L, RwSafe>) -> L {
-        // SAFETY: `RegisterMmio::new` and `subview` guarantee that `[self.base, self.base +
-        // self.size)` is a valid, mapped MMIO region, and `MmioBank::at` verifies alignment and
-        // bounds.
+        // SAFETY: `reg` names a timer register within the region attested to in
+        // `RegisterMmio::new`, accesses to which never trap and to which any written value is
+        // sound.
         unsafe { self.bank32().at(reg) }.read()
     }
 
     /// Writes a 32-bit register at `reg`.
     pub fn write32<L: LayoutOver<u32>>(&self, reg: Offset<L, RwSafe>, val: L) {
-        // SAFETY: `RegisterMmio::new` and `subview` guarantee that `[self.base, self.base +
-        // self.size)` is a valid, mapped MMIO region, and `MmioBank::at` verifies alignment and
-        // bounds.
+        // SAFETY: `reg` names a timer register within the region attested to in
+        // `RegisterMmio::new`, accesses to which never trap and to which any written value is
+        // sound.
         unsafe { self.bank32().at(reg) }.write(val);
     }
 
     /// Reads a 64-bit register at `reg`.
     pub fn read64<L: LayoutOver<u64>>(&self, reg: Offset<L, RwSafe>) -> L {
-        // SAFETY: `RegisterMmio::new` and `subview` guarantee that `[self.base, self.base +
-        // self.size)` is a valid, 8-byte aligned mapped MMIO region, and `MmioBank::at` verifies
-        // alignment and bounds.
+        // SAFETY: `reg` names a timer register within the region attested to in
+        // `RegisterMmio::new`, accesses to which never trap and to which any written value is
+        // sound.
         unsafe { self.bank64().at(reg) }.read()
     }
 
     /// Writes a 64-bit register at `reg`.
     pub fn write64<L: LayoutOver<u64>>(&self, reg: Offset<L, RwSafe>, val: L) {
-        // SAFETY: `RegisterMmio::new` and `subview` guarantee that `[self.base, self.base +
-        // self.size)` is a valid, 8-byte aligned mapped MMIO region, and `MmioBank::at` verifies
-        // alignment and bounds.
+        // SAFETY: `reg` names a timer register within the region attested to in
+        // `RegisterMmio::new`, accesses to which never trap and to which any written value is
+        // sound.
         unsafe { self.bank64().at(reg) }.write(val);
     }
 }

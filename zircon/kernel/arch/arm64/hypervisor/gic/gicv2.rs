@@ -100,6 +100,31 @@ static_assert!(
 // cannot cause memory-safety undefined behavior (`SafeWrite`).
 static GICH: LazyInit<MmioPtr<u32, RwSafe>> = LazyInit::uninit();
 
+/// Returns a bank covering the first [`GICH_SIZE`] bytes of the GICH aperture at `base`.
+///
+/// # Safety
+///
+/// `base` must be the 4-byte aligned base pointer of at least [`GICH_SIZE`] bytes of a live mapped
+/// `GICH` register aperture (or RAM test backing allocation) that remains so for the lifetime of
+/// the returned bank and of any register obtained from it.
+unsafe fn gich_bank(base: MmioPtr<u32, RwSafe>) -> MmioBank<u32> {
+    // SAFETY: The caller's guarantee.
+    unsafe { MmioBank::new(base.as_ptr().expose_provenance(), GICH_SIZE) }
+}
+
+/// Reads `GICH_VTR` on the calling CPU.
+fn read_gich_vtr() -> u32 {
+    let base = *GICH.get();
+    // SAFETY: `GICH.get()` ensures `GICH` was initialized, so by `GICH`'s safety invariant
+    // (`GICH_REG_SIZE >= GICH_SIZE`), `base` covers a permanently mapped, 4-byte aligned GICH
+    // MMIO aperture.
+    let gich = unsafe { gich_bank(base) };
+    // SAFETY: By `GICH`'s safety invariant, accesses within the aperture never trap. `GICH_VTR`
+    // is read-only and banked per CPU in GICv2 hardware, so concurrent reads without disabling
+    // interrupts/preemption are data-race-free.
+    unsafe { gich.at(GICH_VTR) }.read()
+}
+
 /// Reads the GICH register state from `base` into `state` and zeroes `GICH_HCR`.
 ///
 /// # Panics
@@ -123,9 +148,10 @@ unsafe fn read_gich_state_from(base: MmioPtr<u32, RwSafe>, state: &mut IchState)
     assert!(state.num_aprs == 1);
     assert!(usize::from(state.num_lrs) <= NUM_LRS);
     let num_lrs = usize::from(state.num_lrs);
-    let gich = MmioBank::new(base, GICH_SIZE);
     // SAFETY: Caller guarantees `base` backs at least `GICH_SIZE` bytes of live, 4-byte aligned,
-    // non-trapping, `SafeWrite`-sound GICH MMIO or exclusive RAM; `MmioBank::at` verifies bounds.
+    // non-trapping, `SafeWrite`-sound GICH MMIO or exclusive RAM.
+    let gich = unsafe { gich_bank(base) };
+    // SAFETY: As above: accesses never trap and any `u32` write is sound.
     unsafe { gich.at(GICH_HCR) }.write(0);
     // SAFETY: As above, and `GICH_VMCR` is initialized when RAM-backed.
     state.vmcr.0 = unsafe { gich.at(GICH_VMCR) }.read();
@@ -163,9 +189,10 @@ unsafe fn write_gich_state_to(base: MmioPtr<u32, RwSafe>, state: &IchState, hcr:
     assert!(state.num_aprs == 1);
     assert!(usize::from(state.num_lrs) <= NUM_LRS);
     let num_lrs = usize::from(state.num_lrs);
-    let gich = MmioBank::new(base, GICH_SIZE);
     // SAFETY: Caller guarantees `base` backs at least `GICH_SIZE` bytes of live, 4-byte aligned,
-    // non-trapping, `SafeWrite`-sound GICH MMIO or exclusive RAM; `MmioBank::at` verifies bounds.
+    // non-trapping, `SafeWrite`-sound GICH MMIO or exclusive RAM.
+    let gich = unsafe { gich_bank(base) };
+    // SAFETY: As above: accesses never trap and any `u32` write is sound.
     unsafe { gich.at(GICH_HCR) }.write(hcr);
     // SAFETY: As above.
     unsafe { gich.at(GICH_VMCR) }.write(state.vmcr.0);
@@ -230,27 +257,11 @@ impl ArmGicHwInterfaceOps for Gicv2HwInterface {
     }
 
     unsafe fn get_num_pres(&self) -> u8 {
-        let base = *GICH.get();
-        let gich = MmioBank::new(base, GICH_SIZE);
-        // SAFETY: `GICH.get()` ensures `GICH` was initialized, so by `GICH`'s safety invariant
-        // (`GICH_REG_SIZE >= GICH_SIZE`), `gich` covers a permanently mapped, 4-byte aligned GICH
-        // MMIO aperture where accesses never trap. `GICH_VTR` is read-only and banked per CPU in
-        // GICv2 hardware, so concurrent reads without disabling interrupts/preemption are
-        // data-race-free.
-        let vtr = unsafe { gich.at(GICH_VTR) }.read();
-        gich_vtr_pres(vtr)
+        gich_vtr_pres(read_gich_vtr())
     }
 
     unsafe fn get_num_lrs(&self) -> u8 {
-        let base = *GICH.get();
-        let gich = MmioBank::new(base, GICH_SIZE);
-        // SAFETY: `GICH.get()` ensures `GICH` was initialized, so by `GICH`'s safety invariant
-        // (`GICH_REG_SIZE >= GICH_SIZE`), `gich` covers a permanently mapped, 4-byte aligned GICH
-        // MMIO aperture where accesses never trap. `GICH_VTR` is read-only and banked per CPU in
-        // GICv2 hardware, so concurrent reads without disabling interrupts/preemption are
-        // data-race-free.
-        let vtr = unsafe { gich.at(GICH_VTR) }.read();
-        gich_vtr_lrs(vtr)
+        gich_vtr_lrs(read_gich_vtr())
     }
 }
 

@@ -9,7 +9,7 @@
 use core::fmt;
 
 use bitrs::{bitfield_repr, layout};
-use regio::{AccessRestrictsTo, Accessible, MmioBank, Offset, Ro};
+use regio::{MmioBank, Offset, Ro};
 use zr::static_assert;
 
 /// Typically components are 4KiB in size; the spec permits them to be larger.
@@ -189,14 +189,12 @@ pub const PIDR4: Offset<PeripheralId4Register, Ro> = Offset::new(0xfd0);
 /// # Safety
 ///
 /// `bank` must wrap a valid, mapped CoreSight component MMIO region of at least
-/// [`MINIMUM_COMPONENT_SIZE`] bytes that is safe to read for the duration of the call.
+/// [`MINIMUM_COMPONENT_SIZE`] bytes, reads of which never trap, for the duration of the call.
 #[inline]
-pub unsafe fn get_designer<Access>(bank: &MmioBank<u32, Access>) -> u16
-where
-    Access: Accessible + AccessRestrictsTo<Ro>,
-{
+pub unsafe fn get_designer(bank: &MmioBank<u32>) -> u16 {
     // SAFETY: Caller guarantees `bank` covers a valid component MMIO region of at least
-    // `MINIMUM_COMPONENT_SIZE` bytes, which includes `PIDR1`, `PIDR2`, and `PIDR4`.
+    // `MINIMUM_COMPONENT_SIZE` bytes, reads of which never trap, which includes `PIDR1`, `PIDR2`,
+    // and `PIDR4`.
     unsafe {
         let des0 = u16::from(bank.at(PIDR1).read().des0());
         let des1 = u16::from(bank.at(PIDR2).read().des1());
@@ -211,14 +209,12 @@ where
 /// # Safety
 ///
 /// `bank` must wrap a valid, mapped CoreSight component MMIO region of at least
-/// [`MINIMUM_COMPONENT_SIZE`] bytes that is safe to read for the duration of the call.
+/// [`MINIMUM_COMPONENT_SIZE`] bytes, reads of which never trap, for the duration of the call.
 #[inline]
-pub unsafe fn get_part_id<Access>(bank: &MmioBank<u32, Access>) -> u16
-where
-    Access: Accessible + AccessRestrictsTo<Ro>,
-{
+pub unsafe fn get_part_id(bank: &MmioBank<u32>) -> u16 {
     // SAFETY: Caller guarantees `bank` covers a valid component MMIO region of at least
-    // `MINIMUM_COMPONENT_SIZE` bytes, which includes `PIDR0` and `PIDR1`.
+    // `MINIMUM_COMPONENT_SIZE` bytes, reads of which never trap, which includes `PIDR0` and
+    // `PIDR1`.
     unsafe {
         let part0 = u16::from(bank.at(PIDR0).read().part0());
         let part1 = u16::from(bank.at(PIDR1).read().part1());
@@ -445,8 +441,6 @@ pub const DEVTYPE: Offset<DeviceTypeRegister, Ro> = Offset::new(0xfcc);
 
 #[cfg(test)]
 mod tests {
-    use regio::MmioPtr;
-
     use super::*;
 
     #[repr(C, align(8))]
@@ -470,16 +464,26 @@ mod tests {
             self.words[idx + 1] = u32::from_ne_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         }
 
-        fn bank(&self) -> MmioBank<u32, Ro> {
-            // SAFETY: `self.words` is a valid, 8-byte aligned 4 KiB region alive for the borrow.
-            let ptr = unsafe { MmioPtr::<u32, Ro>::new(self.words.as_ptr()) };
-            MmioBank::new(ptr, MINIMUM_COMPONENT_SIZE)
+        /// # Safety
+        ///
+        /// The returned bank must not be used beyond the lifetime of `self`.
+        unsafe fn bank(&self) -> MmioBank<u32> {
+            // SAFETY: `self.words` is a valid, 8-byte aligned 4 KiB region, which the caller
+            // guarantees outlives the use of the bank.
+            unsafe {
+                MmioBank::new(self.words.as_ptr().expose_provenance(), MINIMUM_COMPONENT_SIZE)
+            }
         }
 
-        fn bank64(&self) -> MmioBank<u64, Ro> {
-            // SAFETY: `self.words` is a valid, 8-byte aligned 4 KiB region alive for the borrow.
-            let ptr = unsafe { MmioPtr::<u64, Ro>::new(self.words.as_ptr().cast::<u64>()) };
-            MmioBank::new(ptr, MINIMUM_COMPONENT_SIZE)
+        /// # Safety
+        ///
+        /// The returned bank must not be used beyond the lifetime of `self`.
+        unsafe fn bank64(&self) -> MmioBank<u64> {
+            // SAFETY: `self.words` is a valid, 8-byte aligned 4 KiB region, which the caller
+            // guarantees outlives the use of the bank.
+            unsafe {
+                MmioBank::new(self.words.as_ptr().expose_provenance(), MINIMUM_COMPONENT_SIZE)
+            }
         }
     }
 
@@ -594,9 +598,10 @@ mod tests {
         page.write64(DEVAFF.value, 0x8000_0001);
         page.write32(CIDR1.value, 0x90);
 
-        let bank = page.bank();
-        let bank64 = page.bank64();
-        // SAFETY: `page` is a valid, 8-byte aligned 4 KiB component buffer.
+        // SAFETY: `page` outlives the use of both banks.
+        let (bank, bank64) = unsafe { (page.bank(), page.bank64()) };
+        // SAFETY: `page` is a valid, 8-byte aligned 4 KiB component buffer of ordinary memory,
+        // reads of which never trap.
         unsafe {
             assert_eq!(get_designer(&bank), arm::ARCHITECT);
             assert_eq!(get_part_id(&bank), arm::partid::CTI_400);

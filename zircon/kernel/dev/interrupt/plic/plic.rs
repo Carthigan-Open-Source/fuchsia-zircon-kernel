@@ -19,11 +19,10 @@ use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
 };
 use crate::vm::vm_aspace::VmAspace;
-use core::ffi::c_void;
 use debug::{ltrace_entry, ltrace_exit, ltracef, ltracef_level};
 use lazy_init::LazyInit;
 use page;
-use regio::{MmioBank, MmioPtr, Offset, RwSafe};
+use regio::{MmioBank, Offset, RwSafe};
 #[cfg(ktest)]
 use unittest as _;
 pub use zbi::DcfgRiscvPlicDriver;
@@ -31,7 +30,7 @@ use zx_status::Status;
 
 const LOCAL_TRACE: u32 = 0;
 
-static PLIC_BANK: LazyInit<MmioBank<u32, RwSafe>> = LazyInit::uninit();
+static PLIC_BANK: LazyInit<MmioBank<u32>> = LazyInit::uninit();
 static PLIC_MAX_INT: LazyInit<u32> = LazyInit::uninit();
 
 // HACK: Temporary workaround for the SiFive HiFive Unleashed which has a
@@ -70,14 +69,16 @@ fn plic_claim_complete_offset(hart: u32) -> Offset<u32, RwSafe> {
 
 fn plic_enable_vector(vector: u32, hart_id: u32) {
     let offset = plic_enable_offset(vector, hart_id);
-    // SAFETY: offset is within bounds of the mapped PLIC MMIO bank.
+    // SAFETY: offset names a PLIC register, accesses to which never trap and to which any
+    // written value is sound.
     let reg = unsafe { PLIC_BANK.at(offset) };
     reg.modify(|val| *val |= 1 << (vector % 32));
 }
 
 fn plic_disable_vector(vector: u32, hart_id: u32) {
     let offset = plic_enable_offset(vector, hart_id);
-    // SAFETY: offset is within bounds of the mapped PLIC MMIO bank.
+    // SAFETY: offset names a PLIC register, accesses to which never trap and to which any
+    // written value is sound.
     let reg = unsafe { PLIC_BANK.at(offset) };
     reg.modify(|val| *val &= !(1 << (vector % 32)));
 }
@@ -190,7 +191,8 @@ impl InterruptControllerOps for Plic {
         assert_eq!(curr_hart_id, boot_hart_id, "PLIC interrupt handled on non-boot hart");
 
         let claim_offset = plic_claim_complete_offset(curr_hart_id);
-        // SAFETY: claim_offset is within bounds of the mapped PLIC region.
+        // SAFETY: claim_offset names a PLIC register, accesses to which never trap and to which
+        // any written value is sound.
         let claim_reg = unsafe { PLIC_BANK.at(claim_offset) };
         let vector = claim_reg.read();
         ltracef_level!(2, "vector {}\n", vector);
@@ -288,15 +290,14 @@ pub fn plic_init_post_vm(config: &DcfgRiscvPlicDriver) {
             )
             .expect("Could not allocate PLIC mmio region")
     };
-    let plic_base_void: *mut c_void = core::ptr::with_exposed_provenance_mut(plic_base);
 
     let num_irqs = config.num_irqs;
     let size = config.size_bytes as usize;
-    // SAFETY: Called once during boot, serialized with respect to any other access.
+    // SAFETY: Called once during boot, serialized with respect to any other access. `plic_base`
+    // is the base of the `size`-byte device mapping created above, which is never unmapped.
     unsafe {
         PLIC_MAX_INT.init(num_irqs);
-        let ptr = MmioPtr::<u32, RwSafe>::new(plic_base_void.cast::<u32>());
-        PLIC_BANK.init(MmioBank::new(ptr, size));
+        PLIC_BANK.init(MmioBank::new(plic_base, size));
     }
 
     let boot_hart = boot_hart_id();
@@ -304,12 +305,15 @@ pub fn plic_init_post_vm(config: &DcfgRiscvPlicDriver) {
     // mask all irqs and set their priority to 1
     for i in 1..num_irqs {
         plic_disable_vector(i, boot_hart);
-        // SAFETY: plic_priority_offset is within bounds of the mapped PLIC MMIO bank.
+        // SAFETY: plic_priority_offset names a PLIC register, accesses to which never trap and
+        // to which any written value is sound.
         let priority_reg = unsafe { PLIC_BANK.at(plic_priority_offset(i)) };
         priority_reg.write(1);
     }
 
     // set global priority threshold to 0
+    // SAFETY: plic_threshold_offset names a PLIC register, accesses to which never trap and to
+    // which any written value is sound.
     let threshold_reg = unsafe { PLIC_BANK.at(plic_threshold_offset(boot_hart)) };
     threshold_reg.write(0);
 
@@ -392,10 +396,16 @@ mod tests {
 
         // Test MmioBank operations using a placeholder buffer.
         let mut buffer = [0u32; 1024];
-        let ptr = unsafe { MmioPtr::<u32, RwSafe>::new(buffer.as_mut_ptr()) };
-        let bank = MmioBank::new(ptr, core::mem::size_of_val(&buffer));
+        // SAFETY: `buffer` is a live, aligned local array that outlives `bank`.
+        let bank = unsafe {
+            MmioBank::<u32>::new(
+                buffer.as_mut_ptr().expose_provenance(),
+                core::mem::size_of_val(&buffer),
+            )
+        };
 
         let offset = Offset::<u32, RwSafe>::new(16);
+        // SAFETY: `buffer` is ordinary memory, which never traps and accepts any written value.
         let reg = unsafe { bank.at(offset) };
 
         reg.write(0x1234_5678);
@@ -405,6 +415,7 @@ mod tests {
         assert_eq!(reg.read(), 0x1234_5679);
 
         // Test accessing bank using PLIC priority offset.
+        // SAFETY: As above.
         let priority_reg = unsafe { bank.at(plic_priority_offset(1)) };
         priority_reg.write(5);
         assert_eq!(priority_reg.read(), 5);

@@ -659,7 +659,8 @@ impl Armv7MmioTimer {
             RegisterMmio::empty()
         } else {
             // SAFETY: `MMIO_CTL_BASE` is only set in `init` after translating the physical base
-            // address via `periph_paddr_to_vaddr` for a 4 KiB MMIO page.
+            // address via `periph_paddr_to_vaddr` for a 4 KiB MMIO page, accesses to whose timer
+            // registers never trap and to which any written value is sound.
             unsafe { RegisterMmio::new(base, MMIO_FRAME_SIZE) }
         }
     }
@@ -733,7 +734,9 @@ impl Armv7MmioTimer {
             && virt_base.0 != 0
         {
             MMIO_CTL_BASE.store(virt_base.0, Ordering::Release);
-            // SAFETY: `virt_base` is a valid peripheral mapping for the 4 KiB control frame.
+            // SAFETY: `virt_base` is a valid peripheral mapping for the 4 KiB control frame,
+            // accesses to whose timer registers never trap and to which any written value is
+            // sound.
             unsafe { RegisterMmio::new(virt_base.0, MMIO_FRAME_SIZE) }
         } else {
             dprintf!(
@@ -773,7 +776,8 @@ impl Armv7MmioTimer {
                 );
                 continue;
             }
-            // SAFETY: `el1_mmio` is a valid peripheral mapping for the 4 KiB EL1 frame.
+            // SAFETY: `el1_mmio` is a valid peripheral mapping for the 4 KiB EL1 frame, accesses
+            // to whose timer registers never trap and to which any written value is sound.
             let mmio = unsafe { RegisterMmio::new(el1_mmio, MMIO_FRAME_SIZE) };
 
             let el0_mmio = if frame.mmio_phys_el0 != 0 {
@@ -801,7 +805,9 @@ impl Armv7MmioTimer {
                     // at the start of Init, but it never hurts to add some extra
                     // roadblocks.
                     mmio.write32(cnt_base::CNTEL0ACR, cnt_base::CntEl0Acr::from(0));
-                    // SAFETY: `el0_vaddr` is a valid peripheral mapping for the 4 KiB EL0 frame.
+                    // SAFETY: `el0_vaddr` is a valid peripheral mapping for the 4 KiB EL0 frame,
+                    // accesses to whose timer registers never trap and to which any written
+                    // value is sound.
                     unsafe { RegisterMmio::new(el0_vaddr, MMIO_FRAME_SIZE) }
                 }
             } else {
