@@ -285,7 +285,7 @@ kernel_rust_mod("kernel-rs") {
     "relaxed_atomic.rs",
     "restricted.rs",
     "restricted_state.rs",
-    "scheduler.rs",
+    "scheduler/mod.rs",
     "scheduler_state.rs",
     "semaphore.rs",
     "spin_tracing.rs",
