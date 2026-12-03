@@ -209,7 +209,6 @@ extern "C" arch::AsmLabel Riscv64ExceptionEntry;
 extern "C" void riscv64_context_switch(vaddr_t* old_sp, vaddr_t new_sp);
 
 extern "C" void riscv64_timer_exception();
-extern "C" void riscv64_software_exception();
 
 extern "C" void riscv64_init_percpu();
 

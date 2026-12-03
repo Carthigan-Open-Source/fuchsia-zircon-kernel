@@ -38,9 +38,6 @@
 
 extern "C" zx_status_t rust_power_cpu_on(uint64_t hw_cpu_id, paddr_t entry, uint64_t context);
 
-// total number of detected cpus, accessed via arch_max_num_cpus()
-uint riscv64_num_cpus = 1;
-
 namespace {
 
 using Paging = arch::Paging<arch::RiscvSv39PagingTraits>;

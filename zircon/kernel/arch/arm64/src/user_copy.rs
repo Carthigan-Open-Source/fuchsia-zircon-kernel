@@ -15,7 +15,7 @@ use arm64_thread_bindings::{
 };
 use zx_status::Status;
 
-use super::feature::arm64_mmu_features;
+use super::feature::ARM64_MMU_FEATURES;
 use super::thread::thread_arch;
 use super::vm::is_user_accessible_range;
 use crate::arch_rs::ops::num_spinlocks_held;
@@ -68,7 +68,7 @@ unsafe extern "C" {
 ///
 /// # Safety
 ///
-/// FEAT_PAN is implemented (`arm64_mmu_features.pan`); the instruction is UNDEFINED without it.
+/// FEAT_PAN is implemented (`ARM64_MMU_FEATURES.pan`); the instruction is UNDEFINED without it.
 #[inline(always)]
 pub(super) unsafe fn arm64_enable_pan() {
     // SAFETY: The instruction writes only PSTATE.PAN, which decides whether EL1 accesses to
@@ -77,11 +77,14 @@ pub(super) unsafe fn arm64_enable_pan() {
 }
 
 /// Clears PSTATE.PAN.
+///
+/// # Safety
+///
+/// FEAT_PAN is implemented (`ARM64_MMU_FEATURES.pan`); the instruction is UNDEFINED without it.
 #[inline(always)]
-fn arm64_disable_pan() {
+unsafe fn arm64_disable_pan() {
     // SAFETY: The instruction writes only PSTATE.PAN, which decides whether EL1 accesses to
-    // EL0-accessible memory fault. It is UNDEFINED without FEAT_PAN; the only caller checks
-    // `arm64_mmu_features.pan` first.
+    // EL0-accessible memory fault. The caller guarantees FEAT_PAN.
     unsafe { asm!(".arch_extension pan", "msr pan, #0", options(nostack, preserves_flags)) }
 }
 
@@ -99,17 +102,18 @@ unsafe fn arm64_user_copy_pan_wrapped(
     fault_return: *mut u64,
     fault_return_mask: u64,
 ) -> Arm64UserCopyRet {
-    // SAFETY: CPU 0's `arm64_feature_init` is the only writer of `arm64_mmu_features`, and it runs
+    // SAFETY: CPU 0's `arm64_feature_init` is the only writer of `ARM64_MMU_FEATURES`, and it runs
     // before any other CPU starts and before any user copy.
-    if unsafe { arm64_mmu_features.pan } {
-        arm64_disable_pan();
+    if unsafe { ARM64_MMU_FEATURES.pan } {
+        // SAFETY: `ARM64_MMU_FEATURES.pan` was just checked.
+        unsafe { arm64_disable_pan() };
     }
     // SAFETY: The caller guarantees the buffers and `fault_return`. A fault on the user side is
     // resolved by the fault handler or resumes at `fault_return`.
     let ret = unsafe { _arm64_user_copy(dst, src, len, fault_return, fault_return_mask) };
     // SAFETY: As above.
-    if unsafe { arm64_mmu_features.pan } {
-        // SAFETY: `arm64_mmu_features.pan` was just checked.
+    if unsafe { ARM64_MMU_FEATURES.pan } {
+        // SAFETY: `ARM64_MMU_FEATURES.pan` was just checked.
         unsafe { arm64_enable_pan() };
     }
     ret

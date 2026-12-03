@@ -195,10 +195,3 @@ pub fn riscv64_feature_init() {
         dprintf!(INFO, "RISCV: feature vector disabled; register length ({:#x}) too large\n", vlen);
     }
 }
-
-// C FFI exports for C++ callers
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_riscv64_feature_cbom_size() -> u32 {
-    cbom_size()
-}

@@ -39,14 +39,6 @@ inline bool arch_ints_disabled() {
   return !(state & (1 << 9));
 }
 
-inline uint32_t arch_cpu_features() {
-  return 0;  // Use cpuid instead.
-}
-
-constexpr uint32_t arch_cpu_sve_features() { return 0; }
-
-constexpr uint32_t arch_vm_features() { return 0; }
-
 #endif  // !__ASSEMBLER__
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_ARCH_OPS_H_

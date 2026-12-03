@@ -722,14 +722,12 @@ init::lk_init_hook!(
 );
 
 /// Prepares to unplug `cpu_id`; the arch decides whether it may go.
-#[unsafe(no_mangle)]
-pub extern "C" fn platform_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
+pub fn platform_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     arch_mp_prep_cpu_unplug(cpu_id)
 }
 
 /// Unplugs `cpu_id`; the arch does the work.
-#[unsafe(no_mangle)]
-pub extern "C" fn platform_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
+pub fn platform_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     arch_mp_cpu_unplug(cpu_id)
 }
 

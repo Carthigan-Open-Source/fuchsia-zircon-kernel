@@ -10,20 +10,36 @@ use crate::kernel::types::VAddr;
 /// VM feature bit indicating that execute-only memory (XOM) mappings are supported.
 pub use zx_types::ZX_VM_FEATURE_CAN_MAP_XOM;
 
-// SAFETY: `arch_zero_page` matches the `extern "C"` symbol defined in `arch/x86/asm.S`,
-// `arch/arm64/src/mmu.rs`, and `arch/riscv64/src/mmu.rs` with C ABI signature `void(void*)`.
+// SAFETY: `arch_zero_page` matches the x86 assembly definition in `arch/x86/asm.S` with C ABI
+// signature `void(void*)`.
+#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     fn arch_zero_page(va: *mut core::ffi::c_void);
 }
 
+#[cfg(target_arch = "aarch64")]
+use super::arm64::arch_zero_page;
+#[cfg(target_arch = "riscv64")]
+use super::riscv64::mmu::arch_zero_page;
+
 /// Arch optimized version of a page zero routine against a page aligned buffer.
-/// Usually implemented in or called from assembly.
 ///
 /// # Safety
 ///
-/// Caller knows it is safe to zero the given virtual address.
+/// - `va` must be `page::SIZE`-aligned and must not wrap around `usize` when adding `page::SIZE`.
+/// - `[va, va + page::SIZE)` must refer to a live, writable, Normal Cacheable page of `page::SIZE`
+///   bytes with no aliasing or concurrent accesses for the duration of the call, and `va.0` must
+///   have valid exposed write provenance for that range.
+/// - Early architectural cache feature initialization must have completed (on `aarch64`,
+///   `arm64_feature_init` must have initialized `ARM64_CACHE_FEATURES.zva_size` to a non-zero
+///   power-of-two cache block size `<= page::SIZE`; on `riscv64`, `riscv64_feature_early_init`
+///   must have initialized Zicboz feature state).
 pub unsafe fn zero_page(va: VAddr) {
-    // SAFETY: it is safe to zero the given address.
+    // SAFETY: Caller guarantees `va` is `page::SIZE`-aligned, does not wrap over `page::SIZE`,
+    // has valid exposed write provenance for a live, writable, Normal Cacheable `page::SIZE` page
+    // with no aliasing or concurrent accesses, and that early architectural cache feature init
+    // (including `ARM64_CACHE_FEATURES.zva_size` on `aarch64` and Zicboz state on `riscv64`) has
+    // completed.
     unsafe {
         arch_zero_page(core::ptr::with_exposed_provenance_mut(va.0));
     }
@@ -136,7 +152,11 @@ pub unsafe fn clean_cache_range(start: *const u8, len: usize) {
         super::arm64::cache::clean_dcache_range(addr, len);
     }
     #[cfg(target_arch = "riscv64")]
-    super::riscv64::cache::arch_clean_cache_range(addr, len);
+    // SAFETY: Caller guarantees early feature init completed and the cache-line-aligned range
+    // covering `[start, start + len)` does not wrap and remains mapped in kernel memory.
+    unsafe {
+        super::riscv64::cache::arch_clean_cache_range(addr, len);
+    }
 }
 
 /// Cleans and invalidates the data cache for `[start, start + len)`.
@@ -170,7 +190,11 @@ pub unsafe fn clean_invalidate_cache_range(start: *const u8, len: usize) {
         super::arm64::cache::arch_clean_invalidate_cache_range(addr, len);
     }
     #[cfg(target_arch = "riscv64")]
-    super::riscv64::cache::arch_clean_invalidate_cache_range(addr, len);
+    // SAFETY: Caller guarantees early feature init completed and the cache-line-aligned range
+    // covering `[start, start + len)` does not wrap and remains mapped in kernel memory.
+    unsafe {
+        super::riscv64::cache::arch_clean_invalidate_cache_range(addr, len);
+    }
 }
 
 /// Invalidates the data cache for `[start, start + len)`.
@@ -203,15 +227,24 @@ pub unsafe fn invalidate_cache_range(start: *const u8, len: usize) {
         super::arm64::cache::invalidate_dcache_range(addr, len);
     }
     #[cfg(target_arch = "riscv64")]
-    super::riscv64::cache::arch_invalidate_cache_range(addr, len);
+    // SAFETY: Caller guarantees early feature init completed and the outward writeback granule
+    // (which is at least the data cache line / CBOM block size) covering `[start, start + len)`
+    // does not wrap, remains mapped in kernel memory, and has no concurrent or uncleaned writes
+    // to preserve.
+    unsafe {
+        super::riscv64::cache::arch_invalidate_cache_range(addr, len);
+    }
 }
 
 /// Synchronizes the instruction and data caches for `[start, start + len)`.
 ///
 /// # Safety
 ///
-/// `[start, start + len)` must be a valid mapped virtual address range in the current address
-/// space for the duration of the call.
+/// - Architectural CPU and cache feature initialization must have completed before calling this
+///   function.
+/// - If `len != 0`, the outward range aligned to the architectural cache line size covering
+///   `[start, start + len)` must not wrap around `usize` and must remain a valid mapped virtual
+///   address range in the current address space for the duration of the call.
 #[inline(always)]
 pub unsafe fn sync_cache_range(start: usize, len: usize) {
     #[cfg(target_arch = "x86_64")]
@@ -225,7 +258,10 @@ pub unsafe fn sync_cache_range(start: usize, len: usize) {
     }
     #[cfg(target_arch = "riscv64")]
     {
-        super::riscv64::cache::arch_sync_cache_range(start, len);
+        // SAFETY: Caller guarantees early feature init completed and the cache-line-aligned range
+        // covering `[start, start + len)` does not wrap and remains mapped in the current address
+        // space.
+        unsafe { super::riscv64::cache::arch_sync_cache_range(start, len) };
     }
 }
 

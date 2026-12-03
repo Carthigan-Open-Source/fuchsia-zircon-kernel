@@ -17,9 +17,12 @@ use zx_status::Status;
 #[allow(non_camel_case_types)]
 type hart_id_t = u32;
 
-unsafe extern "C" {
-    pub static mut riscv64_num_cpus: u32;
-}
+/// Total number of detected CPUs, accessed via [`arch_max_num_cpus`].
+///
+/// [`arch_set_num_cpus`] sets it during topology discovery on the boot CPU, before `arch_init`
+/// and before any secondary hart starts. It is atomic so that the safe setter cannot race with
+/// readers.
+static RISCV64_NUM_CPUS: AtomicU32 = AtomicU32::new(1);
 
 /// Per-CPU structure aligned on the architectural cache line boundary (64 bytes).
 type Riscv64Percpu = riscv64_mp_bindings::riscv64_percpu;
@@ -211,21 +214,22 @@ pub fn arch_set_blocking_disallowed(value: bool) {
 #[coverage(off)]
 #[inline(always)]
 pub fn arch_max_num_cpus() -> u32 {
-    // SAFETY: `riscv64_num_cpus` is the C++ global defined in mp.cc. It is written
-    // once during topology discovery on the boot CPU, before any secondary hart is
-    // started, and only read afterwards -- the same unsynchronized access the C++
-    // `arch_max_num_cpus`/`arch_set_num_cpus` inlines perform.
-    unsafe { riscv64_num_cpus }
+    // Relaxed suffices: this count orders no other memory, and secondary harts start only after
+    // boot-time topology discovery finishes storing it.
+    RISCV64_NUM_CPUS.load(Ordering::Relaxed)
 }
 
-/// Set the number of active/detected CPUs.
+/// Set the number of active/detected CPUs. This needs to be set very early (before `arch_init`).
+///
+/// # Panics
+///
+/// Panics if `cpu_count as usize > SMP_MAX_CPUS`.
 #[inline(always)]
 pub fn arch_set_num_cpus(cpu_count: u32) {
-    // SAFETY: `riscv64_num_cpus` is the C++ global defined in mp.cc. It is written
-    // once during topology discovery on the boot CPU, before any secondary hart is
-    // started, and only read afterwards -- the same unsynchronized access the C++
-    // `arch_max_num_cpus`/`arch_set_num_cpus` inlines perform.
-    unsafe { riscv64_num_cpus = cpu_count };
+    assert!((cpu_count as usize) <= SMP_MAX_CPUS);
+    // Relaxed suffices: this store orders no other memory, and secondary harts start only after
+    // boot-time topology discovery finishes.
+    RISCV64_NUM_CPUS.store(cpu_count, Ordering::Relaxed);
 }
 
 /// Registers the physical Hart ID for logical CPU `cpu_num`.
@@ -237,8 +241,7 @@ pub fn arch_register_hart(cpu_num: cpu_num_t, hart_id: hart_id_t) {
 
 /// Translate a logical CPU number to its physical Hart ID, or [`INVALID_HART_ID`] if unregistered
 /// or out of range.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_cpu_num_to_hart_id(cpu_num: cpu_num_t) -> hart_id_t {
+pub fn arch_cpu_num_to_hart_id(cpu_num: cpu_num_t) -> hart_id_t {
     if (cpu_num as usize) < SMP_MAX_CPUS {
         CPU_TO_HART_MAP[cpu_num as usize].load(Ordering::Acquire)
     } else {
@@ -265,8 +268,7 @@ pub fn arch_curr_cpu_num() -> cpu_num_t {
 }
 
 /// Get the current CPU's physical Hart ID.
-#[unsafe(no_mangle)]
-pub extern "C" fn riscv64_curr_hart_id() -> hart_id_t {
+pub fn riscv64_curr_hart_id() -> hart_id_t {
     // SAFETY: `s11` points to the calling hart's `riscv64_percpu`, as in
     // `arch_blocking_disallowed`, and `HART_ID_OFFSET` is the offset of its `u32` `hart_id`.
     unsafe { read_percpu_u32::<HART_ID_OFFSET>() }
@@ -395,8 +397,7 @@ pub unsafe fn arch_setup_percpu(cpu_num: cpu_num_t, percpu: *mut crate::kernel::
 }
 
 /// Translate a bitmap of CPU numbers to a bitmap of Hart IDs.
-#[unsafe(no_mangle)]
-pub extern "C" fn riscv64_cpu_mask_to_hart_mask(mut cmask: cpu_mask_t) -> u64 {
+pub fn riscv64_cpu_mask_to_hart_mask(mut cmask: cpu_mask_t) -> u64 {
     let mut hmask = 0u64;
     let num_cpus = arch_max_num_cpus();
     let mut cpu = 0u32;
@@ -415,14 +416,12 @@ pub extern "C" fn riscv64_cpu_mask_to_hart_mask(mut cmask: cpu_mask_t) -> u64 {
 }
 
 /// Trigger task rescheduling on the CPUs specified by `mask`.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_mp_reschedule(mask: cpu_mask_t) {
+pub fn arch_mp_reschedule(mask: cpu_mask_t) {
     arch_mp_send_ipi(MpIpiTarget::Mask, mask, MpIpi::Reschedule);
 }
 
 /// Send an inter-processor interrupt to the target CPUs.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_mp_send_ipi(target: MpIpiTarget, mut cpu_mask: cpu_mask_t, ipi: MpIpi) {
+pub fn arch_mp_send_ipi(target: MpIpiTarget, mut cpu_mask: cpu_mask_t, ipi: MpIpi) {
     // translate the high level target + mask mechanism into just a mask
     match target {
         MpIpiTarget::All => {
@@ -483,8 +482,7 @@ pub extern "C" fn arch_mp_send_ipi(target: MpIpiTarget, mut cpu_mask: cpu_mask_t
 /// Handle a software-triggered supervisor interrupt (cross-CPU IPI).
 ///
 /// Software triggered exceptions are used for cross-cpu calls.
-#[unsafe(no_mangle)]
-pub extern "C" fn riscv64_software_exception() {
+pub fn riscv64_software_exception() {
     // Clear the IPI by clearing the pending software IPI bit.
     // SAFETY: Clear the pending supervisor software interrupt (SSIP) in sip CSR.
     unsafe {
@@ -569,8 +567,7 @@ pub unsafe fn arch_flush_state_and_halt(flush_done: *const MpUnplugEvent) -> ! {
 }
 
 /// Prepare for CPU unplug.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
+pub fn arch_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     // we do not allow unplugging the bootstrap processor
     if cpu_id == 0 || cpu_id >= arch_max_num_cpus() {
         return Err(Status::INVALID_ARGS);
@@ -579,8 +576,7 @@ pub extern "C" fn arch_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Statu
 }
 
 /// Unplug a secondary CPU.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_mp_cpu_unplug(cpu_id: u32) -> Result<(), Status> {
+pub fn arch_mp_cpu_unplug(cpu_id: u32) -> Result<(), Status> {
     // we do not allow unplugging the bootstrap processor
     if cpu_id == 0 || cpu_id >= arch_max_num_cpus() {
         return Err(Status::INVALID_ARGS);
@@ -597,8 +593,7 @@ pub extern "C" fn arch_mp_cpu_unplug(cpu_id: u32) -> Result<(), Status> {
 /// `cpu_id`, and ensure `cpu_id` is fully stopped (not still booting, not partway through halting,
 /// and with any previous bootstrap `Thread` exited, off `THREAD_LIST` and wait queues, and
 /// unreferenced).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_mp_cpu_hotplug(cpu_id: u32) -> Result<(), Status> {
+pub unsafe fn arch_mp_cpu_hotplug(cpu_id: u32) -> Result<(), Status> {
     if cpu_id == 0 || cpu_id >= arch_max_num_cpus() || (cpu_id as usize) >= SMP_MAX_CPUS {
         return Err(Status::INVALID_ARGS);
     }

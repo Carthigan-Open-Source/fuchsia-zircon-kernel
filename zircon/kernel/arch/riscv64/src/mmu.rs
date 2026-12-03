@@ -364,8 +364,7 @@ const fn is_user_base_size_valid(base: usize, size: usize) -> bool {
 ///
 /// # Safety
 /// `ptr` must point to a valid, page-aligned block of at least `page::SIZE` writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_zero_page(ptr: *mut core::ffi::c_void) {
+pub unsafe fn arch_zero_page(ptr: *mut core::ffi::c_void) {
     let ptr = ptr as *mut u8;
     let end_address = (ptr as usize) + page::SIZE;
 
@@ -2268,12 +2267,24 @@ impl Riscv64VmICacheConsistencyManager {
         Self { need_invalidate: false }
     }
 
-    pub fn sync_addr(&mut self, start: usize, len: usize) {
+    /// Cleans the data cache over `[start, start + len)` and marks that an instruction cache
+    /// shootdown is needed on [`Self::finish`].
+    ///
+    /// # Safety
+    ///
+    /// - Architectural CPU and cache feature initialization must have completed before calling
+    ///   this method.
+    /// - If `len != 0`, the outward range aligned to the architectural data cache line size
+    ///   covering `[start, start + len)` must not wrap around `usize` and must remain a valid
+    ///   mapped kernel virtual address range for the duration of the call.
+    pub unsafe fn sync_addr(&mut self, start: usize, len: usize) {
         // Validate we are operating on a kernel address range.
         debug_assert!(is_kernel_address(start));
         // Clean the data cache to ensure the instructions are written back to main memory
         // (or PoC) before fence.i is executed.
-        super::cache::arch_clean_cache_range(start, len);
+        // SAFETY: Caller guarantees feature init completed and the cache-line-aligned range
+        // covering `[start, start + len)` does not wrap and remains mapped in kernel memory.
+        unsafe { super::cache::arch_clean_cache_range(start, len) };
         // Track that we'll need to fence.i at the end; the address is not important.
         self.need_invalidate = true;
     }
@@ -2340,7 +2351,10 @@ unsafe fn aspace_map_contiguous(
             // Ignore non-physmap pages, such as device MMIO or reserved firmware
             // regions: they have no kernel virtual address to clean through.
             if is_physmap_page_mapped(page_paddr) {
-                cache_cm.sync_addr(paddr_to_physmap(page_paddr) as usize, page::SIZE);
+                // SAFETY: Early feature init has completed, and `page_paddr` is mapped in the
+                // physmap so its page-aligned `page::SIZE` range is mapped kernel memory and does
+                // not wrap.
+                unsafe { cache_cm.sync_addr(paddr_to_physmap(page_paddr) as usize, page::SIZE) };
             }
         }
     }
@@ -2408,7 +2422,9 @@ unsafe fn aspace_map(
             // Ignore non-physmap pages, such as device MMIO or reserved firmware
             // regions: they have no kernel virtual address to clean through.
             if is_physmap_page_mapped(pa) {
-                cache_cm.sync_addr(paddr_to_physmap(pa) as usize, page::SIZE);
+                // SAFETY: Early feature init has completed, and `pa` is mapped in the physmap so
+                // its page-aligned `page::SIZE` range is mapped kernel memory and does not wrap.
+                unsafe { cache_cm.sync_addr(paddr_to_physmap(pa) as usize, page::SIZE) };
             }
         }
     }
@@ -2516,7 +2532,9 @@ unsafe fn aspace_protect(
                 && (flags & ARCH_MMU_FLAG_PERM_EXECUTE) == 0
                 && is_physmap_page_mapped(pa)
             {
-                cache_cm.sync_addr(paddr_to_physmap(pa) as usize, page::SIZE);
+                // SAFETY: Early feature init has completed, and `pa` is mapped in the physmap so
+                // its page-aligned `page::SIZE` range is mapped kernel memory and does not wrap.
+                unsafe { cache_cm.sync_addr(paddr_to_physmap(pa) as usize, page::SIZE) };
                 pages_synced += 1;
             }
         }
@@ -2724,14 +2742,21 @@ pub(super) fn icache_finish_all() {
     }
 }
 
+/// FFI wrapper for [`Riscv64VmICacheConsistencyManager::sync_addr`].
+///
+/// # Safety
+///
+/// Caller must satisfy [`Riscv64VmICacheConsistencyManager::sync_addr`]'s safety contract for
+/// `[start, start + len)`.
 // SAFETY: `rust_riscv64_icache_sync_addr` is a unique linker symbol matching `<arch/aspace.h>`.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_riscv64_icache_sync_addr(
+pub unsafe extern "C" fn rust_riscv64_icache_sync_addr(
     state: &mut Riscv64VmICacheConsistencyManager,
     start: usize,
     len: usize,
 ) {
-    state.sync_addr(start, len);
+    // SAFETY: Caller guarantees `Riscv64VmICacheConsistencyManager::sync_addr`'s preconditions.
+    unsafe { state.sync_addr(start, len) };
 }
 
 // SAFETY: `rust_riscv64_icache_finish` is a unique linker symbol matching `<arch/aspace.h>`.

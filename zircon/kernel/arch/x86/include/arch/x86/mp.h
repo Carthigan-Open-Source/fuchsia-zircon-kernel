@@ -166,13 +166,6 @@ inline percpu* arch_get_curr_percpu() { return READ_PERCPU_FIELD(high_level_perc
 
 inline cpu_num_t arch_curr_cpu_num() { return READ_PERCPU_FIELD(cpu_num); }
 
-extern "C" uint8_t x86_num_cpus;
-inline uint arch_max_num_cpus() { return x86_num_cpus; }
-
-inline void arch_set_restricted_flag(bool restricted) {
-  WRITE_PERCPU_FIELD(in_restricted_mode, restricted ? 1 : 0);
-}
-
 #endif  // !__ASSEMBLER__
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_MP_H_

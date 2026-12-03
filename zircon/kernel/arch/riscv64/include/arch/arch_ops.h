@@ -9,22 +9,8 @@
 
 #ifndef __ASSEMBLER__
 
-#include <stdint.h>
-#include <zircon/features.h>
-
 #include <arch/arch_interrupt.h>
-#include <arch/riscv64/feature.h>
 #include <arch/riscv64/mp.h>
-
-inline uint32_t arch_cpu_features() { return 0; }
-
-constexpr uint32_t arch_cpu_sve_features() { return 0; }
-
-inline uint32_t arch_dcache_line_size() { return rust_riscv64_feature_cbom_size(); }
-
-constexpr uint32_t arch_icache_line_size() { return 64; }
-
-constexpr uint32_t arch_vm_features() { return ZX_VM_FEATURE_CAN_MAP_XOM; }
 
 #endif  // __ASSEMBLER__
 

@@ -193,19 +193,17 @@ unsafe impl Sync for SyncApPercpus {}
 
 static AP_PERCPUS: SyncApPercpus = SyncApPercpus(UnsafeCell::new((ptr::null_mut(), 0)));
 
-/// Number of CPUs on the system (`x86_num_cpus`). Written once on the boot CPU in
+/// A boot-time global. Written once on the boot CPU in
 /// [`allocate_ap_structures`] before secondary CPUs are started, and read-only thereafter.
-#[repr(transparent)]
-pub struct BootGlobal<T>(core::cell::UnsafeCell<T>);
+struct BootGlobal<T>(core::cell::UnsafeCell<T>);
 
 // SAFETY: `BootGlobal` is written once on the boot CPU during early initialization and read-only
 // thereafter across multiple CPUs. The inner type `T` must also be thread-safe.
 unsafe impl<T: Send + Sync> Sync for BootGlobal<T> {}
 
-// SAFETY: Safe to export this symbol to C++ because `X86_NUM_CPUS` is a valid symbol and
-// `BootGlobal<u8>` has standard layout compatible with `uint8_t`.
-#[unsafe(export_name = "x86_num_cpus")]
-pub static X86_NUM_CPUS: BootGlobal<u8> = BootGlobal(core::cell::UnsafeCell::new(1));
+/// Number of CPUs on the system, accessed via [`arch_max_num_cpus`]. Written once on the boot CPU
+/// in [`allocate_ap_structures`] before secondary CPUs are started, and read-only thereafter.
+static X86_NUM_CPUS: BootGlobal<u8> = BootGlobal(core::cell::UnsafeCell::new(1));
 
 /// Whether `MONITOR`/`MWAIT` is enabled for idle CPUs (`use_monitor`). Written once on the boot CPU
 /// in [`allocate_ap_structures`] after `G_MWAIT_MONITOR_ARRAY` and `idle_states` are initialized
@@ -319,17 +317,6 @@ fn mp_use_monitor() -> bool {
     unsafe { *USE_MONITOR.0.get() }
 }
 
-/// Returns the number of x86 CPUs (`x86_num_cpus`).
-// TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
-// atomic coverage counter updates.
-#[coverage(off)]
-#[inline(always)]
-pub fn mp_num_cpus() -> u8 {
-    // SAFETY: X86_NUM_CPUS is initialized during boot before secondary CPUs start and read-only
-    // afterwards.
-    unsafe { *X86_NUM_CPUS.0.get() }
-}
-
 /// Returns a pointer to the calling CPU's `X86Percpu` (`x86_get_percpu()`).
 ///
 /// # Safety
@@ -350,7 +337,7 @@ pub unsafe fn get_percpu() -> *mut X86Percpu {
 ///
 /// # Safety
 ///
-/// The caller must ensure that `cpu_num == 0` or `cpu_num < x86_num_cpus` after
+/// The caller must ensure that `cpu_num == 0` or `cpu_num < arch_max_num_cpus()` after
 /// [`allocate_ap_structures`] has completed.
 #[inline(always)]
 pub unsafe fn percpu_for(cpu_num: cpu_num_t) -> *mut X86Percpu {
@@ -687,10 +674,10 @@ pub unsafe fn set_local_apic_id(apic_id: u32) {
 ///
 /// # Safety
 ///
-/// The caller must ensure that `cpu_num < x86_num_cpus`.
+/// The caller must ensure that `cpu_num < arch_max_num_cpus()`.
 #[inline(always)]
 pub unsafe fn percpu_get_apic_id(cpu_num: cpu_num_t) -> u32 {
-    // SAFETY: Caller guarantees `cpu_num < x86_num_cpus`.
+    // SAFETY: Caller guarantees `cpu_num < arch_max_num_cpus()`.
     unsafe { (*percpu_for(cpu_num)).apic_id }
 }
 
@@ -717,7 +704,7 @@ pub fn apic_id_to_cpu_num(apic_id: u32) -> c_int {
         }
 
         let (ap_ptr, _num_aps) = ap_percpus_raw();
-        let num_aps_to_scan = usize::from(mp_num_cpus().saturating_sub(1));
+        let num_aps_to_scan = arch_max_num_cpus().saturating_sub(1) as usize;
         if num_aps_to_scan == 0 {
             return -1;
         }
@@ -736,7 +723,7 @@ pub fn apic_id_to_cpu_num(apic_id: u32) -> c_int {
 
 /// Reschedules tasks on the CPUs specified by `mask` (`arch_mp_reschedule`).
 pub fn mp_reschedule(mut mask: cpu_mask_t) {
-    let num_cpus = u32::from(mp_num_cpus());
+    let num_cpus = arch_max_num_cpus();
     let valid_mask = 1u32.checked_shl(num_cpus).map_or(u32::MAX, |bit| bit - 1);
     debug_assert_eq!(mask & !valid_mask, 0);
     // Upholds memory safety for safe `mp_reschedule` callers by bounds-checking `mask` to
@@ -1089,13 +1076,15 @@ pub fn arch_get_curr_percpu() -> *mut crate::kernel::percpu::PerCpu {
     ptr::with_exposed_provenance_mut(addr as usize)
 }
 
-/// Returns the number of detected cpus (`x86_num_cpus`).
+/// Returns the number of detected cpus.
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
 #[inline(always)]
 pub fn arch_max_num_cpus() -> u32 {
-    u32::from(mp_num_cpus())
+    // SAFETY: `X86_NUM_CPUS` is initialized during boot before secondary CPUs start and read-only
+    // afterwards.
+    u32::from(unsafe { *X86_NUM_CPUS.0.get() })
 }
 
 /// Sets the calling CPU's flag that tracks whether it is in restricted mode.
@@ -1166,7 +1155,7 @@ pub fn num_spinlocks_held() -> u32 {
 /// 2. Interrupts are disabled on the calling CPU so that it cannot migrate to another CPU while
 ///    iterating over APs.
 pub unsafe fn x86_force_halt_all_but_local_and_bsp() {
-    let num_cpus = u32::from(mp_num_cpus());
+    let num_cpus = arch_max_num_cpus();
     if num_cpus <= 1 {
         return;
     }
@@ -1187,7 +1176,7 @@ pub unsafe fn x86_force_halt_all_but_local_and_bsp() {
 }
 /// Validates whether `cpu_id` can be unplugged (`arch_mp_prep_cpu_unplug`).
 pub fn mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
-    if cpu_id == 0 || cpu_id >= u32::from(mp_num_cpus()) {
+    if cpu_id == 0 || cpu_id >= arch_max_num_cpus() {
         return Err(Status::INVALID_ARGS);
     }
     Ok(())
@@ -1200,12 +1189,12 @@ pub fn mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
 /// The caller must ensure that `cpu_id` is a valid secondary CPU ready to be reset.
 pub unsafe fn mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     // We do not allow unplugging the bootstrap processor.
-    if cpu_id == 0 || cpu_id >= u32::from(mp_num_cpus()) {
+    if cpu_id == 0 || cpu_id >= arch_max_num_cpus() {
         return Err(Status::INVALID_ARGS);
     }
 
     let (ap_ptr, _ap_len) = ap_percpus_raw();
-    // SAFETY: `1 <= cpu_id < mp_num_cpus()`, so `cpu_id - 1 < ap_len`.
+    // SAFETY: `1 <= cpu_id < arch_max_num_cpus()`, so `cpu_id - 1 < ap_len`.
     let dst_apic_id = unsafe { (*ap_ptr.wrapping_add((cpu_id - 1) as usize)).apic_id };
     if dst_apic_id == INVALID_APIC_ID {
         // This is a transient state that can occur during CPU onlining.
@@ -1222,12 +1211,12 @@ pub unsafe fn mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
 /// # Safety
 ///
 /// The caller must ensure that `platform_init` has run (which initializes SMP via `x86_init_smp`
-/// when the system has APs; without APs, `x86_num_cpus` stays 1 and this rejects every `cpu_id`
+/// when the system has APs; without APs, `X86_NUM_CPUS` stays 1 and this rejects every `cpu_id`
 /// before using any SMP state), invoke this from a thread context where blocking is permitted,
 /// serialize it with every other hotplug and unplug of `cpu_id`, and ensure `cpu_id` is fully
 /// stopped (not still booting and not partway through halting).
 pub unsafe fn mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), Status> {
-    if cpu_id >= u32::from(mp_num_cpus()) {
+    if cpu_id >= arch_max_num_cpus() {
         return Err(Status::INVALID_ARGS);
     }
     if is_cpu_online(cpu_id) {
@@ -1241,7 +1230,7 @@ pub unsafe fn mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     }
 
     let (ap_ptr, _ap_len) = ap_percpus_raw();
-    // SAFETY: `1 <= cpu_id < mp_num_cpus()`, so `cpu_id - 1 < ap_len`.
+    // SAFETY: `1 <= cpu_id < arch_max_num_cpus()`, so `cpu_id - 1 < ap_len`.
     let apic_id = unsafe {
         let percpu = ap_ptr.wrapping_add((cpu_id - 1) as usize);
         debug_assert!((*percpu).apic_id != INVALID_APIC_ID);
@@ -1293,21 +1282,39 @@ pub unsafe fn flush_state_and_halt(flush_done: *const MpUnplugEvent) -> ! {
 /// Associates the high-level `percpu` pointer with `cpu_num`'s [`X86Percpu`]
 /// (`arch_setup_percpu`).
 ///
+/// # Panics
+///
+/// Panics if `cpu_num >= arch_max_num_cpus()`.
+///
 /// # Safety
 ///
-/// The caller must ensure that `cpu_num < x86_num_cpus` and `percpu` points to a valid, live
-/// `percpu` instance for the lifetime of the CPU.
-pub unsafe fn setup_percpu(cpu_num: cpu_num_t, percpu: *mut c_void) {
-    // SAFETY: Caller guarantees `cpu_num < x86_num_cpus`.
+/// - `percpu` must be non-null, properly aligned for [`crate::kernel::percpu::PerCpu`], and point
+///   to a valid, initialized `'static` [`crate::kernel::percpu::PerCpu`] dedicated to `cpu_num`
+///   for the lifetime of the kernel.
+/// - Must be called on CPU `cpu_num` with interrupts disabled (or before `cpu_num` starts), with
+///   no concurrent accesses to `cpu_num`'s `X86Percpu::high_level_percpu` field.
+pub unsafe fn setup_percpu(cpu_num: cpu_num_t, percpu: *mut crate::kernel::percpu::PerCpu) {
+    assert!(cpu_num < arch_max_num_cpus());
+    let _ = percpu.expose_provenance();
+    let percpu = percpu.cast::<c_void>();
+    // SAFETY: The `assert!` above guarantees `cpu_num < arch_max_num_cpus()`. Either `cpu_num == 0`
+    // or `arch_max_num_cpus() > 1`; because `X86_NUM_CPUS` stays `1` until `allocate_ap_structures`
+    // allocates and publishes `AP_PERCPUS` and updates `X86_NUM_CPUS`, `allocate_ap_structures` has
+    // completed whenever `cpu_num > 0`.
     let arch_percpu = unsafe { percpu_for(cpu_num) };
     debug_assert!(!arch_percpu.is_null());
-    // SAFETY: `arch_percpu` is non-null and valid.
+    // SAFETY: `percpu_for(cpu_num)` returns either `&raw mut BP_PERCPU` (`cpu_num == 0`) or an
+    // in-bounds element of the `AP_PERCPUS` array allocated with `Layout::array::<X86Percpu>` and
+    // zero-initialized in `allocate_ap_structures`, so `arch_percpu` is non-null, properly aligned
+    // for `X86Percpu`, and points to an initialized live `'static` `X86Percpu`. The caller
+    // guarantees this runs on CPU `cpu_num` with interrupts disabled (or before `cpu_num` starts)
+    // and with no concurrent accesses to `high_level_percpu`, so the non-atomic read and write are
+    // free of data races.
     unsafe {
         debug_assert!(
             (*arch_percpu).high_level_percpu.is_null()
                 || (*arch_percpu).high_level_percpu == percpu
         );
-        let _ = percpu.expose_provenance();
         // Ensure prior `PerCpu` initialization is not reordered past publishing `high_level_percpu`
         // with respect to same-CPU NMI handlers under full LTO.
         core::sync::atomic::compiler_fence(Ordering::Release);
@@ -1380,12 +1387,12 @@ unsafe extern "C" fn cmd_idlestates(argc: c_int, argv: *const CmdArgs, _flags: u
         }
         if argv[1].as_str() == "resetstats" {
             reset_idle_counters(bp_idle_states());
-            for i in 1..(mp_num_cpus() as cpu_num_t) {
+            for i in 1..arch_max_num_cpus() {
                 reset_idle_counters(ap_idle_states((i - 1) as usize));
             }
         } else if argv[1].as_str() == "printstats" {
             report_idlestates(0, bp_idle_states());
-            for i in 1..(mp_num_cpus() as cpu_num_t) {
+            for i in 1..arch_max_num_cpus() {
                 report_idlestates(i, ap_idle_states((i - 1) as usize));
             }
         } else if argv[1].as_str() == "setmask" {
@@ -1394,7 +1401,7 @@ unsafe extern "C" fn cmd_idlestates(argc: c_int, argv: *const CmdArgs, _flags: u
                 return Status::INVALID_ARGS.into_raw();
             }
             bp_idle_states().set_state_mask(argv[2].arg_uint as u32);
-            for i in 1..(mp_num_cpus() as cpu_num_t) {
+            for i in 1..arch_max_num_cpus() {
                 ap_idle_states((i - 1) as usize).set_state_mask(argv[2].arg_uint as u32);
             }
         } else {

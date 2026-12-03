@@ -7,8 +7,6 @@
 #ifndef ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_ARM64_FEATURE_H_
 #define ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_ARM64_FEATURE_H_
 
-#include <stdint.h>
-
 enum arm64_microarch {
   UNKNOWN,
 
@@ -56,59 +54,5 @@ enum arm64_microarch {
 
   QEMU_TCG,
 };
-
-extern uint32_t arm64_isa_features;
-extern uint32_t arm64_sve_features;
-
-struct arm64_cache_features {
-  // block size of the dc zva instruction, dcache cache line and icache cache line
-  uint32_t zva_size;
-  uint32_t icache_size;
-  uint32_t dcache_size;
-
-  // Broken out versions of CTR_EL0 IDC and DIC
-  bool idc;  // Instruction-to-data coherence
-  bool dic;  // Data-to-Instruction coherence
-
-  // PIPT or VIPT?
-  bool pipt;  // PIPT is the newer, desired version
-};
-
-extern arm64_cache_features arm64_cache_features;
-
-// size of the asid
-enum class arm64_asid_width {
-  UNKNOWN,  // invalid, should be set prior to anything actually using it
-  ASID_8,
-  ASID_16,
-};
-
-struct arm64_mmu_features {
-  arm64_asid_width asid_width;
-
-  // supported stage1 page granules
-  bool s1_page_4k;
-  bool s1_page_16k;
-  bool s1_page_64k;
-
-  // privileged access never and related user access override
-  bool pan;
-  bool uao;
-
-  // accessed and dirty bits
-  bool accessed_bit;
-  bool dirty_bit;
-
-  // extended CCSIDR register format
-  bool ccsidx;
-
-  // virtualization features
-  bool vhe;
-  bool e2h0;
-  arm64_asid_width vmid_width;
-};
-
-// the global feature structure for mmu features
-extern arm64_mmu_features arm64_mmu_features;
 
 #endif  // ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_ARM64_FEATURE_H_

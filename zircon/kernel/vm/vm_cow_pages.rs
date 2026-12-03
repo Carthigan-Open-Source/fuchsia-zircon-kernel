@@ -4142,12 +4142,8 @@ impl VmCowPages {
         {
             core::hint::cold_path();
             // SAFETY: `dst` is the physmap address of `dst_page`, so `[dst, dst + ::page::SIZE)`
-            // is a valid mapped range that does not wrap. `arch_clean_invalidate_cache_range` is
-            // safe on riscv64 (`arch/riscv64/src/cache.rs`).
-            #[cfg_attr(target_arch = "riscv64", expect(unused_unsafe))]
-            unsafe {
-                arch_clean_invalidate_cache_range(dst.addr(), ::page::SIZE)
-            };
+            // is a valid mapped range that does not wrap.
+            unsafe { arch_clean_invalidate_cache_range(dst.addr(), ::page::SIZE) };
         }
     }
 

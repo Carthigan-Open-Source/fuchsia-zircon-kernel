@@ -89,8 +89,6 @@ extern "C" void arm64_secondary_start(void* stack);
 // |psci_do_resume|, which will restore the supplied CPU context.
 extern "C" void arm64_secondary_resume_start(void* resume_context);
 
-extern uint arm_num_cpus;
-
 // Use the x20 register to always point at the local cpu structure for fast access.
 // x20 is the first available callee-saved register that clang will allow to be marked
 // as fixed (via -ffixed-x20 command line). Since it's callee saved when making firmware
@@ -198,14 +196,6 @@ template <typename T, size_t Offset>
 inline struct percpu* arch_get_curr_percpu() { return READ_PERCPU_FIELD(high_level_percpu); }
 
 inline cpu_num_t arch_curr_cpu_num() { return READ_PERCPU_FIELD(cpu_num); }
-
-inline uint arch_max_num_cpus() { return arm_num_cpus; }
-
-inline void arch_set_restricted_flag(bool restricted) {
-  WRITE_PERCPU_FIELD(in_restricted_mode, restricted ? 1 : 0);
-}
-
-inline bool arch_get_restricted_flag() { return READ_PERCPU_FIELD(in_restricted_mode); }
 
 #endif  // !__ASSEMBLER__
 

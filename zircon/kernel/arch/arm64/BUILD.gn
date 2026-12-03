@@ -236,21 +236,11 @@ if (toolchain_environment == "kernel.phys" ||
     non_rust_deps = [ ":headers" ]
     notice_year = 2026
     raw_lines = [ "#![no_std]" ]
-    type_allowlist = [
-      "arm64_asid_width",
-      "arm64_cache_features",
-      "arm64_microarch",
-      "arm64_mmu_features",
-    ]
+    type_allowlist = [ "arm64_microarch" ]
 
-    # Every value of these types that Rust reads was produced by Rust: the
-    # width fields of arm64_mmu_features, and the arm64_microarch that
-    # midr_to_microarch returns. C++ never stores into a location Rust reads
-    # as these enums.
-    rustified_enum = [
-      "arm64_asid_width",
-      "arm64_microarch",
-    ]
+    # Every arm64_microarch value Rust reads is produced by midr_to_microarch.
+    # C++ never stores into a location Rust reads as this enum.
+    rustified_enum = [ "arm64_microarch" ]
     explicit_padding = false
     expect_lints = [ "non_camel_case_types" ]
   }

@@ -193,8 +193,8 @@ pub fn curr_cpu_num() -> u32 {
 /// # Safety-usable invariant
 ///
 /// On x86, every CPU number that [`curr_cpu_num`] returns on a started CPU is below it:
-/// `allocate_ap_structures` numbers the APs `1..x86_num_cpus` before starting them, and CPU 0 is
-/// below the initial count of 1.
+/// `allocate_ap_structures` numbers the APs `1..arch_max_num_cpus()` before starting them, and
+/// CPU 0 is below the initial count of 1.
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
@@ -230,7 +230,7 @@ pub fn get_curr_percpu() -> &'static PerCpu {
 /// # Safety
 ///
 /// - `cpu_num` must identify the calling CPU and be less than `SMP_MAX_CPUS`, and on x86 also
-///   less than [`max_num_cpus`] (`x86_num_cpus`), with interrupts disabled.
+///   less than [`max_num_cpus`], with interrupts disabled.
 /// - `percpu` must point to a valid, initialized `'static` [`PerCpu`] instance dedicated to
 ///   `cpu_num`.
 #[inline]
@@ -250,10 +250,11 @@ pub unsafe fn setup_percpu(cpu_num: cpu_num_t, percpu: *mut PerCpu) {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: Caller guarantees `cpu_num` identifies the calling CPU and is below
-        // `max_num_cpus()`, which is `x86_num_cpus` on x86, and that `percpu` points to its
-        // initialized `'static` `PerCpu` instance for the lifetime of the CPU.
-        unsafe { x86::mp::setup_percpu(cpu_num, percpu.cast()) };
+        // SAFETY: The `assert!` above guarantees `percpu` is non-null and aligned for `PerCpu`.
+        // Caller guarantees `cpu_num` identifies the calling CPU with interrupts disabled (no
+        // concurrent accesses to `high_level_percpu`), `cpu_num < max_num_cpus()`, and `percpu`
+        // points to its initialized `'static` `PerCpu` instance for the lifetime of the kernel.
+        unsafe { x86::mp::setup_percpu(cpu_num, percpu) };
     }
 }
 

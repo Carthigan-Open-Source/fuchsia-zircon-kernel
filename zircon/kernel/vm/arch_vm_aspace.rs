@@ -811,7 +811,11 @@ impl ArchVmICacheConsistencyManager {
             self.inner.sync_addr(addr, len);
         }
         #[cfg(target_arch = "riscv64")]
-        self.inner.sync_addr(addr, len);
+        // SAFETY: Caller guarantees early feature init completed and the cache-line-aligned range
+        // covering `[start, start + len)` does not wrap and remains mapped in kernel memory.
+        unsafe {
+            self.inner.sync_addr(addr, len);
+        }
     }
 
     /// Performs any final synchronization operations.

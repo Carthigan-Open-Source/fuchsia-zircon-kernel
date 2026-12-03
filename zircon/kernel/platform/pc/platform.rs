@@ -381,8 +381,7 @@ fn platform_init_smp() {
 }
 
 /// Prepare for CPU unplug. The platform may want to shift around external interrupts at this time.
-#[unsafe(no_mangle)]
-pub extern "C" fn platform_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
+pub fn platform_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     // TODO: Make sure the IOAPIC and PCI have nothing for this CPU
     crate::arch_rs::x86::mp::mp_prep_cpu_unplug(cpu_id)
 }
@@ -393,8 +392,7 @@ pub extern "C" fn platform_mp_prep_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), S
 ///
 /// `cpu_id` must not be the calling CPU and must already be offline/halted and no longer scheduled
 /// on.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn platform_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
+pub unsafe fn platform_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     // SAFETY: Caller guarantees `cpu_id` is not the calling CPU and is already offline/halted and
     // no longer being scheduled on.
     unsafe { crate::arch_rs::x86::mp::mp_cpu_unplug(cpu_id) }

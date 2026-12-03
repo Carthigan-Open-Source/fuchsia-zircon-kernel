@@ -9,8 +9,8 @@
 use super::aspace_bindings::{
     MMU_ARM64_FIRST_USER_ASID, MMU_ARM64_MAX_USER_ASID_8, MMU_ARM64_MAX_USER_ASID_16,
 };
+use super::feature::Arm64AsidWidth;
 use crate::ksync_kernel::TrackedMutex;
-use arm64_feature_bindings::arm64_asid_width;
 use core::pin::Pin;
 use debug::ltracef;
 use id_allocator::IdAllocator;
@@ -42,21 +42,21 @@ pub(super) struct AsidAllocator {
 impl AsidAllocator {
     /// Initializes an [`AsidAllocator`] in place without constructing the 8 KiB backing bitmap on
     /// the caller's stack.
-    pub(super) fn new(asid_width_override: arm64_asid_width) -> impl PinInit<Self, Status> {
+    pub(super) fn new(asid_width_override: Arm64AsidWidth) -> impl PinInit<Self, Status> {
         // Check whether or not the CPU only supports 8 bits, which is fairly exceptional; most
         // support the full 16-bit ASID space.
-        let asid_width = if asid_width_override == arm64_asid_width::UNKNOWN {
-            // SAFETY: Only the boot CPU's `arm64_feature_init` writes `arm64_mmu_features`, before
+        let asid_width = if asid_width_override == Arm64AsidWidth::Unknown {
+            // SAFETY: Only the boot CPU's `arm64_feature_init` writes `ARM64_MMU_FEATURES`, before
             // any other CPU starts and before `arm64_mmu_early_init` runs, so no write races with
             // this read.
-            unsafe { super::feature::arm64_mmu_features.asid_width }
+            unsafe { super::feature::ARM64_MMU_FEATURES.asid_width }
         } else {
             asid_width_override
         };
-        debug_assert_ne!(asid_width, arm64_asid_width::UNKNOWN);
+        debug_assert_ne!(asid_width, Arm64AsidWidth::Unknown);
 
         #[cfg(ktest)]
-        let max_user_asid = if asid_width == arm64_asid_width::ASID_8 {
+        let max_user_asid = if asid_width == Arm64AsidWidth::Asid8 {
             MMU_ARM64_MAX_USER_ASID_8
         } else {
             MMU_ARM64_MAX_USER_ASID_16
@@ -68,7 +68,7 @@ impl AsidAllocator {
             max_user_asid,
         } ? Status)
         .pin_chain(move |this| {
-            if asid_width == arm64_asid_width::ASID_8 {
+            if asid_width == Arm64AsidWidth::Asid8 {
                 this.allocator.reset(MMU_ARM64_MAX_USER_ASID_8 + 1)?;
             }
             Ok(())
@@ -102,14 +102,14 @@ static GLOBAL_ASID_ALLOCATOR: LazyInit<AsidAllocator> = LazyInit::uninit();
 /// # Safety
 ///
 /// Must be called at most once on the boot CPU during early MMU init (`arm64_mmu_early_init`),
-/// after `arm64_feature_init` has populated `arm64_mmu_features` and before any concurrent calls to
+/// after `arm64_feature_init` has populated `ARM64_MMU_FEATURES` and before any concurrent calls to
 /// [`asid_alloc`] or [`asid_free`].
 pub(super) unsafe fn asid_allocator_init() {
     // SAFETY: Caller guarantees single-threaded boot-time initialization before any reader or
     // concurrent writer can touch `GLOBAL_ASID_ALLOCATOR`.
     unsafe {
         Pin::static_ref(&GLOBAL_ASID_ALLOCATOR)
-            .init_pin(AsidAllocator::new(arm64_asid_width::UNKNOWN))
+            .init_pin(AsidAllocator::new(Arm64AsidWidth::Unknown))
             .expect("ASID allocator init");
     }
 }
@@ -130,12 +130,12 @@ pub(super) fn asid_free(asid: u16) -> Result<(), Status> {
 mod tests {
     use unittest::{assert_eq, assert_ge, assert_le, assert_ok, assert_true, subtest, unwrap_ok};
 
-    fn asid_allocator_test_inner(asid_width: arm64_asid_width) -> bool {
-        let case = subtest!(|width: arm64_asid_width| {
+    fn asid_allocator_test_inner(asid_width: Arm64AsidWidth) -> bool {
+        let case = subtest!(|width: Arm64AsidWidth| {
             let aa = unwrap_ok!(kalloc::Box::try_pin_init(AsidAllocator::new(width)));
 
             // Test that it computed the correct ASID width.
-            let max_asid = if width == arm64_asid_width::ASID_8 {
+            let max_asid = if width == Arm64AsidWidth::Asid8 {
                 MMU_ARM64_MAX_USER_ASID_8
             } else {
                 MMU_ARM64_MAX_USER_ASID_16
@@ -166,12 +166,12 @@ mod tests {
     #[doc = "8 bit asid allocator test"]
     #[test]
     fn asid_allocator_test_8bit() {
-        assert_true!(asid_allocator_test_inner(arm64_asid_width::ASID_8));
+        assert_true!(asid_allocator_test_inner(Arm64AsidWidth::Asid8));
     }
 
     #[doc = "16 bit asid allocator test"]
     #[test]
     fn asid_allocator_test_16bit() {
-        assert_true!(asid_allocator_test_inner(arm64_asid_width::ASID_16));
+        assert_true!(asid_allocator_test_inner(Arm64AsidWidth::Asid16));
     }
 }

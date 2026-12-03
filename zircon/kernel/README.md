@@ -248,7 +248,7 @@ kernel_bindgen_crate("arm64-feature-bindings") {
   cpp = true
   non_rust_deps = [ ":headers" ]
   raw_lines = [ "#![no_std]" ]
-  type_allowlist = [ "arm64_cache_features" ]
+  type_allowlist = [ "arm64_microarch" ]
 }
 ```
 In Rust code:

@@ -22,19 +22,11 @@ void arch_disable_ints();
 bool arch_ints_disabled();
 
 cpu_num_t arch_curr_cpu_num();
-uint arch_max_num_cpus();
-uint arch_cpu_features();
 
 // Usually implemented in or called from assembly.
 extern "C" {
 void arch_clean_cache_range(vaddr_t start, size_t len);
-void arch_clean_invalidate_cache_range(vaddr_t start, size_t len);
-void arch_invalidate_cache_range(vaddr_t start, size_t len);
 }  // extern C
-
-// Arch optimized version of a page zero routine against a page aligned buffer.
-// Usually implemented in or called from assembly.
-extern "C" void arch_zero_page(void *);
 
 // Give the specific arch a chance to override some routines.
 #include <arch/arch_ops.h>

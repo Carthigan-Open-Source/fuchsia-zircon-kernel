@@ -61,8 +61,8 @@ pub use interrupt::{
 pub use libarch::arm64::{device_memory_barrier, isb, thread_memory_barrier, wfi, r#yield};
 pub(crate) use mmu::arch_address_tagging_features;
 pub use mmu::{
-    ArmArchVmAspace, ArmVmICacheConsistencyManager, arm64_mmu_early_init, arm64_mmu_translate,
-    handoff_page_tables_from_physboot,
+    ArmArchVmAspace, ArmVmICacheConsistencyManager, arch_zero_page, arm64_mmu_early_init,
+    arm64_mmu_translate, handoff_page_tables_from_physboot,
 };
 /// Translates a CPU number back to the MPIDR of that CPU.
 pub use mp::arch_cpu_num_to_mpidr as cpu_num_to_mpidr;
@@ -108,9 +108,7 @@ pub const ARM32_BIT_MODE_REGISTER_COUNT: usize = 15;
 
 #[inline]
 fn arm64_feature_test(feature: u32) -> bool {
-    // SAFETY: Only the boot CPU's `arm64_feature_init` writes the mask, before any other CPU
-    // starts, so no write races with this read.
-    unsafe { (feature::arm64_isa_features & feature) != 0 }
+    (feature::arch_cpu_features() & feature) != 0
 }
 
 /// Returns whether FEAT_PAN (Privileged Access Never) is supported by the CPU.
@@ -125,10 +123,10 @@ fn arm64_feature_test(feature: u32) -> bool {
 /// online).
 #[inline]
 pub fn arm64_mmu_features_pan() -> bool {
-    // SAFETY: `arm64_mmu_features` is statically initialized with `pan: false` and is only ever
+    // SAFETY: `ARM64_MMU_FEATURES` is statically initialized with `pan: false` and is only ever
     // written once by value on the boot CPU in `arm64_feature_init` with interrupts disabled and
     // before any secondary CPU starts, so no write can race with or alias this read.
-    unsafe { feature::arm64_mmu_features.pan }
+    unsafe { feature::ARM64_MMU_FEATURES.pan }
 }
 
 /// Reads the architectural `PAN` (`S3_0_C4_C2_3`) system register.
@@ -164,10 +162,10 @@ pub unsafe fn arm64_read_pan() -> u64 {
 /// by the CPU.
 #[inline]
 pub fn arm64_mmu_features_vhe() -> bool {
-    // SAFETY: `arm64_mmu_features` is statically initialized with `vhe: false` and is only ever
+    // SAFETY: `ARM64_MMU_FEATURES` is statically initialized with `vhe: false` and is only ever
     // written once by value on the boot CPU in `arm64_feature_init` with interrupts disabled and
     // before any secondary CPU starts, so no write can race with or alias this read.
-    unsafe { feature::arm64_mmu_features.vhe }
+    unsafe { feature::ARM64_MMU_FEATURES.vhe }
 }
 
 /// Architectural interrupt frame for aarch64 user space entry/exit.

@@ -9,7 +9,7 @@
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use arm64_feature_bindings::{arm64_asid_width, arm64_microarch};
+use arm64_feature_bindings::arm64_microarch;
 use debug::dprintf;
 use kprint::kprint;
 use libarch::arm64::{
@@ -46,34 +46,74 @@ use crate::kernel::bits::{bit, bits, bits_shift};
 use crate::kernel::mp::SMP_MAX_CPUS;
 use crate::kernel::types::cpu_num_t;
 
-/// Cache size parameters (`struct arm64_cache_features`).
-type Arm64CacheFeatures = arm64_feature_bindings::arm64_cache_features;
+/// Cache size parameters.
+#[derive(Clone, Copy)]
+pub(super) struct Arm64CacheFeatures {
+    // Block size of the `dc zva` instruction, dcache cache line, and icache cache line.
+    pub(super) zva_size: u32,
+    pub(super) icache_size: u32,
+    pub(super) dcache_size: u32,
 
-/// MMU features (`struct arm64_mmu_features`).
-type Arm64MmuFeatures = arm64_feature_bindings::arm64_mmu_features;
+    // Broken out versions of CTR_EL0 IDC and DIC.
+    /// Instruction-to-data coherence.
+    pub(super) idc: bool,
+    /// Data-to-instruction coherence.
+    pub(super) dic: bool,
 
-zr::static_assert!(size_of::<Arm64CacheFeatures>() == 16);
-zr::static_assert!(align_of::<Arm64CacheFeatures>() == 4);
-zr::static_assert!(size_of::<Arm64MmuFeatures>() == 20);
-zr::static_assert!(align_of::<Arm64MmuFeatures>() == 4);
+    /// PIPT or VIPT (PIPT is the newer, desired version).
+    pub(super) pipt: bool,
+}
 
-/// Saved instruction set feature bitmap.
-#[unsafe(no_mangle)]
-pub static mut arm64_isa_features: u32 = 0;
+/// Size of the ASID or VMID space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Arm64AsidWidth {
+    /// Invalid, should be set prior to anything actually using it.
+    Unknown,
+    Asid8,
+    Asid16,
+}
+
+/// MMU features.
+#[derive(Clone, Copy)]
+pub(super) struct Arm64MmuFeatures {
+    pub(super) asid_width: Arm64AsidWidth,
+
+    // Supported stage-1 page granules.
+    pub(super) s1_page_4k: bool,
+    pub(super) s1_page_16k: bool,
+    pub(super) s1_page_64k: bool,
+
+    // Privileged access never and related user access override.
+    pub(super) pan: bool,
+    pub(super) uao: bool,
+
+    // Accessed and dirty bits.
+    pub(super) accessed_bit: bool,
+    pub(super) dirty_bit: bool,
+
+    /// Extended CCSIDR register format.
+    pub(super) ccsidx: bool,
+
+    // Virtualization features.
+    pub(super) vhe: bool,
+    pub(super) e2h0: bool,
+    pub(super) vmid_width: Arm64AsidWidth,
+}
+
+/// Saved instruction set feature bitmap. Read through [`arch_cpu_features`].
+static mut ARM64_ISA_FEATURES: u32 = 0;
 
 /// SVE subfeature bitmap. Initialized on the boot CPU in `arm64_feature_init` and intersected
 /// across secondary CPUs during SMP bringup before userboot populates
-/// `DATA_CONSTANTS.features.cpu_sve`. C++ reads it through `ktl::atomic_ref`.
-#[unsafe(no_mangle)]
-pub static arm64_sve_features: AtomicU32 = AtomicU32::new(0);
+/// `DATA_CONSTANTS.features.cpu_sve`.
+static ARM64_SVE_FEATURES: AtomicU32 = AtomicU32::new(0);
 
 /// Whether FEAT_PMUv3 is implemented.
 pub(super) static mut FEAT_PMUV3_ENABLED: bool = false;
 
 /// MMU features.
-#[unsafe(no_mangle)]
-pub static mut arm64_mmu_features: Arm64MmuFeatures = Arm64MmuFeatures {
-    asid_width: arm64_asid_width::UNKNOWN,
+pub(super) static mut ARM64_MMU_FEATURES: Arm64MmuFeatures = Arm64MmuFeatures {
+    asid_width: Arm64AsidWidth::Unknown,
     s1_page_4k: false,
     s1_page_16k: false,
     s1_page_64k: false,
@@ -84,12 +124,11 @@ pub static mut arm64_mmu_features: Arm64MmuFeatures = Arm64MmuFeatures {
     ccsidx: false,
     vhe: false,
     e2h0: false,
-    vmid_width: arm64_asid_width::UNKNOWN,
+    vmid_width: Arm64AsidWidth::Unknown,
 };
 
 /// Cache size parameters cpus, default to a reasonable minimum.
-#[unsafe(no_mangle)]
-pub static mut arm64_cache_features: Arm64CacheFeatures = Arm64CacheFeatures {
+pub(super) static mut ARM64_CACHE_FEATURES: Arm64CacheFeatures = Arm64CacheFeatures {
     zva_size: 32,
     icache_size: 32,
     dcache_size: 32,
@@ -101,37 +140,36 @@ pub static mut arm64_cache_features: Arm64CacheFeatures = Arm64CacheFeatures {
 
 /// Save another global version, used directly in some assembly.
 #[unsafe(no_mangle)]
-pub static mut arm64_dcache_size: u32 = 32;
+static mut arm64_dcache_size: u32 = 32;
 
 /// Returns the architectural CPU feature flags (`ZX_ARM64_FEATURE_ISA_*`).
 #[inline(always)]
 pub fn arch_cpu_features() -> u32 {
-    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `arm64_isa_features`, once, before
+    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `ARM64_ISA_FEATURES`, once, before
     // any other CPU starts, so no write races with this read.
-    unsafe { arm64_isa_features }
+    unsafe { ARM64_ISA_FEATURES }
 }
 
 /// Returns the architectural SVE CPU feature flags (`ZX_ARM64_FEATURE_ISA_SVE*`).
 #[inline(always)]
 pub fn arch_cpu_sve_features() -> u32 {
-    // Relaxed suffices, as for the C++ `ktl::atomic_ref` load: the value is only read as a
-    // feature mask and orders no other memory.
-    arm64_sve_features.load(Ordering::Relaxed)
+    // Relaxed suffices: the value is only read as a feature mask and orders no other memory.
+    ARM64_SVE_FEATURES.load(Ordering::Relaxed)
 }
 
 /// Returns the data cache line size in bytes.
 #[inline(always)]
 pub fn arch_dcache_line_size() -> u32 {
-    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `arm64_cache_features`, once, before
+    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `ARM64_CACHE_FEATURES`, once, before
     // any other CPU starts, so no write races with this read.
-    unsafe { arm64_cache_features.dcache_size }
+    unsafe { ARM64_CACHE_FEATURES.dcache_size }
 }
 
 /// Returns the instruction cache line size in bytes.
 #[inline(always)]
 pub fn arch_icache_line_size() -> u32 {
     // SAFETY: As in `arch_dcache_line_size`.
-    unsafe { arm64_cache_features.icache_size }
+    unsafe { ARM64_CACHE_FEATURES.icache_size }
 }
 
 /// Returns the architecture-specific VM feature flags (`ZX_VM_FEATURE_*`).
@@ -233,7 +271,7 @@ fn arm64_get_cache_info(info: &mut Arm64CacheInfo) {
         let ccsid = CCSIDR_EL1.read().bits();
         // SAFETY: Only CPU 0's `arm64_feature_init` writes the feature globals, before any other
         // CPU starts and before it calls this, so no write races with this read.
-        if unsafe { arm64_mmu_features.ccsidx } {
+        if unsafe { ARM64_MMU_FEATURES.ccsidx } {
             // Parse the newer extended ccsid format
             desc.num_sets = (bits_shift(ccsid, 55, 32) + 1) as u32;
             desc.associativity = (bits_shift(ccsid, 23, 3) + 1) as u32;
@@ -291,7 +329,7 @@ unsafe fn arm64_dump_cache_info(cpu: cpu_num_t) {
     kprint!("Cache Writeback Granule = {:u}\n", (1u32 << info.cache_writeback_granule) * 4);
     // SAFETY: Only CPU 0's `arm64_feature_init` writes the feature globals, before any other CPU
     // starts; the caller guarantees CPU `cpu` finished it, so CPU 0's has finished too.
-    if unsafe { arm64_mmu_features.ccsidx } {
+    if unsafe { ARM64_MMU_FEATURES.ccsidx } {
         dprintf!(INFO, "Extended CCSIDR format\n");
     }
     let icp = match info.l1_instruction_cache_policy {
@@ -545,7 +583,7 @@ fn read_sve_features() -> u32 {
 
 #[inline]
 fn arm64_sve_feature_test(feature: u32) -> bool {
-    (arm64_sve_features.load(Ordering::Relaxed) & feature) != 0
+    (ARM64_SVE_FEATURES.load(Ordering::Relaxed) & feature) != 0
 }
 
 /// Returns true if the current CPU is the first member of a cluster according to MPIDR.
@@ -576,7 +614,7 @@ pub(super) unsafe fn arm64_feature_init() {
     if cpu == 0 {
         // SAFETY: This block is the only writer of the feature globals, and CPU 0 runs it before
         // any other CPU starts, so nothing accesses them concurrently.
-        let mut cache_features = unsafe { arm64_cache_features };
+        let mut cache_features = unsafe { ARM64_CACHE_FEATURES };
 
         // read the block size of DC ZVA
         let dczid = DCZID_EL0.read();
@@ -603,11 +641,11 @@ pub(super) unsafe fn arm64_feature_init() {
         cache_features.pipt = matches!(ctr.try_l1_ip(), Ok(L1ICachePolicy::Pipt));
 
         // SAFETY: Nothing else accesses the feature globals now; see above.
-        unsafe { arm64_cache_features = cache_features };
+        unsafe { ARM64_CACHE_FEATURES = cache_features };
 
         // parse the ISA feature bits
         // SAFETY: Nothing else accesses the feature globals now; see above.
-        let mut isa_features = unsafe { arm64_isa_features };
+        let mut isa_features = unsafe { ARM64_ISA_FEATURES };
         isa_features |= ZX_HAS_CPU_FEATURES;
 
         let isar0 = ID_AA64ISAR0_EL1.read();
@@ -697,14 +735,14 @@ pub(super) unsafe fn arm64_feature_init() {
             isa_features |= ZX_ARM64_FEATURE_ISA_SVE;
             let sve_features = read_sve_features();
             BOOT_CPU_SVE_FEATURES.store(sve_features, Ordering::Relaxed);
-            arm64_sve_features.store(sve_features, Ordering::Relaxed);
+            ARM64_SVE_FEATURES.store(sve_features, Ordering::Relaxed);
         }
 
         // SAFETY: Nothing else accesses the feature globals now; see above.
-        unsafe { arm64_isa_features = isa_features };
+        unsafe { ARM64_ISA_FEATURES = isa_features };
 
         // SAFETY: Nothing else accesses the feature globals now; see above.
-        let mut mmu_features = unsafe { arm64_mmu_features };
+        let mut mmu_features = unsafe { ARM64_MMU_FEATURES };
         let mmfr0 = ID_AA64MMFR0_EL1.read();
 
         // check the size of the asid
@@ -715,13 +753,13 @@ pub(super) unsafe fn arm64_feature_init() {
                     invalid.0
                 );
                 // default to 8 bits
-                mmu_features.asid_width = arm64_asid_width::ASID_8;
+                mmu_features.asid_width = Arm64AsidWidth::Asid8;
             }
             Ok(AsidSize::Asid8Bits) => {
-                mmu_features.asid_width = arm64_asid_width::ASID_8;
+                mmu_features.asid_width = Arm64AsidWidth::Asid8;
             }
             Ok(AsidSize::Asid16Bits) => {
-                mmu_features.asid_width = arm64_asid_width::ASID_16;
+                mmu_features.asid_width = Arm64AsidWidth::Asid16;
             }
         }
 
@@ -773,13 +811,13 @@ pub(super) unsafe fn arm64_feature_init() {
                     invalid.0
                 );
                 // default to 8 bits
-                mmu_features.vmid_width = arm64_asid_width::ASID_8;
+                mmu_features.vmid_width = Arm64AsidWidth::Asid8;
             }
             Ok(AsidSize::Asid8Bits) => {
-                mmu_features.vmid_width = arm64_asid_width::ASID_8;
+                mmu_features.vmid_width = Arm64AsidWidth::Asid8;
             }
             Ok(AsidSize::Asid16Bits) => {
-                mmu_features.vmid_width = arm64_asid_width::ASID_16;
+                mmu_features.vmid_width = Arm64AsidWidth::Asid16;
             }
         }
 
@@ -806,13 +844,13 @@ pub(super) unsafe fn arm64_feature_init() {
         }
 
         // SAFETY: Nothing else accesses the feature globals now; see above.
-        unsafe { arm64_mmu_features = mmu_features };
+        unsafe { ARM64_MMU_FEATURES = mmu_features };
     } else {
         let pfr0 = ID_AA64PFR0_EL1.read();
         let has_sve = !matches!(pfr0.try_sve(), Ok(IdAa64Pfr0Sve::None));
         assert!(has_sve == arm64_feature_test(ZX_ARM64_FEATURE_ISA_SVE));
         if has_sve {
-            // Intersect each secondary CPU's SVE subfeatures into arm64_sve_features before
+            // Intersect each secondary CPU's SVE subfeatures into ARM64_SVE_FEATURES before
             // userboot populates the vDSO constants. Compare against the boot-CPU mask, which no
             // secondary CPU writes.
             let cpu_sve_features = read_sve_features();
@@ -825,7 +863,7 @@ pub(super) unsafe fn arm64_feature_init() {
                     AltHex(cpu_sve_features.into()),
                     AltHex(boot_cpu_sve_features.into())
                 );
-                arm64_sve_features.fetch_and(cpu_sve_features, Ordering::Relaxed);
+                ARM64_SVE_FEATURES.fetch_and(cpu_sve_features, Ordering::Relaxed);
             }
         }
     }
@@ -942,12 +980,12 @@ pub(super) unsafe fn arm64_feature_debug(full: bool) {
         print_isa_features();
         // SAFETY: Only CPU 0's `arm64_feature_init` writes the feature globals, before any other
         // CPU starts; the calling CPU has finished its own, so CPU 0's has finished too.
-        let (mmu_features, cache_features) = unsafe { (arm64_mmu_features, arm64_cache_features) };
-        debug_assert!(mmu_features.asid_width != arm64_asid_width::UNKNOWN);
+        let (mmu_features, cache_features) = unsafe { (ARM64_MMU_FEATURES, ARM64_CACHE_FEATURES) };
+        debug_assert!(mmu_features.asid_width != Arm64AsidWidth::Unknown);
         dprintf!(
             INFO,
             "ARM ASID width {}\n",
-            if mmu_features.asid_width == arm64_asid_width::ASID_16 { "16" } else { "8" }
+            if mmu_features.asid_width == Arm64AsidWidth::Asid16 { "16" } else { "8" }
         );
         dprintf!(
             INFO,
@@ -982,11 +1020,11 @@ pub(super) unsafe fn arm64_feature_debug(full: bool) {
             i32::from(cache_features.dic)
         );
         dprintf!(INFO, "ARM icache type: {}\n", if cache_features.pipt { "PIPT" } else { "VIPT" });
-        debug_assert!(mmu_features.vmid_width != arm64_asid_width::UNKNOWN);
+        debug_assert!(mmu_features.vmid_width != Arm64AsidWidth::Unknown);
         dprintf!(
             INFO,
             "ARM VMID width {}\n",
-            if mmu_features.vmid_width == arm64_asid_width::ASID_16 { "16" } else { "8" }
+            if mmu_features.vmid_width == Arm64AsidWidth::Asid16 { "16" } else { "8" }
         );
         dprintf!(
             INFO,

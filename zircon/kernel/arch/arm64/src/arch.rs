@@ -28,8 +28,7 @@ use regio::arm64::{SysReg, spec};
 use zx_types::{ZX_ARM64_FEATURE_ISA_MOPS, ZX_ARM64_FEATURE_ISA_SVE};
 
 use super::feature::{
-    FEAT_PMUV3_ENABLED, MPIDR_EL1_RAW, arm64_feature_debug, arm64_feature_init, arm64_isa_features,
-    arm64_mmu_features,
+    ARM64_MMU_FEATURES, FEAT_PMUV3_ENABLED, MPIDR_EL1_RAW, arm64_feature_debug, arm64_feature_init,
 };
 use super::mp::{
     arch_curr_cpu_num, arch_max_num_cpus, arch_mp_init_percpu, arch_register_mpid,
@@ -358,9 +357,7 @@ pub(super) unsafe fn arm64_cpu_early_init() {
     }
 
     // If FEAT_MOPS is available, enable it for EL0.
-    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `arm64_isa_features`, before any
-    // other CPU starts. On the boot CPU, that call just returned.
-    if unsafe { arm64_isa_features } & ZX_ARM64_FEATURE_ISA_MOPS != 0 {
+    if arm64_feature_test(ZX_ARM64_FEATURE_ISA_MOPS) {
         sctlr = SCTLR_EL1.read();
         sctlr.set_mscen(true);
         // SAFETY: Setting MSCEn only stops EL0 FEAT_MOPS instructions from trapping.
@@ -385,10 +382,10 @@ pub(super) unsafe fn arm64_cpu_early_init() {
     }
 
     // Enable PAN if present.
-    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `arm64_mmu_features`, before any
+    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `ARM64_MMU_FEATURES`, before any
     // other CPU starts. On the boot CPU, that call just returned.
-    if unsafe { arm64_mmu_features.pan } {
-        // SAFETY: `arm64_mmu_features.pan` was just checked.
+    if unsafe { ARM64_MMU_FEATURES.pan } {
+        // SAFETY: `ARM64_MMU_FEATURES.pan` was just checked.
         unsafe { arm64_enable_pan() };
 
         // By setting SCTLR.SPAN to 0, the cpu will set PSTATE.PAN on every exception.

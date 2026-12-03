@@ -453,10 +453,8 @@ static mut ARM64_PERCPU_ARRAY: [Arm64Percpu; SMP_MAX_CPUS] = unsafe { core::mem:
 
 /// Total number of detected cpus.
 ///
-/// [`arch_set_num_cpus`] sets it once on the boot CPU before the secondary CPUs start. C++ reads
-/// it through `arch_max_num_cpus()` in `<arch/arm64/mp.h>`.
-#[unsafe(no_mangle)]
-pub static mut arm_num_cpus: u32 = 1;
+/// [`arch_set_num_cpus`] sets it once on the boot CPU before the secondary CPUs start.
+static mut ARM_NUM_CPUS: u32 = 1;
 
 // TODO(https://fxbug.dev/42108040): get num_cpus from topology.
 /// Sets the number of detected cpus. This needs to be set very early (before arch_init).
@@ -467,8 +465,8 @@ pub static mut arm_num_cpus: u32 = 1;
 /// count concurrently.
 #[inline(always)]
 pub unsafe fn arch_set_num_cpus(cpu_count: u32) {
-    // SAFETY: The caller guarantees that nothing reads or writes `arm_num_cpus` concurrently.
-    unsafe { arm_num_cpus = cpu_count };
+    // SAFETY: The caller guarantees that nothing reads or writes `ARM_NUM_CPUS` concurrently.
+    unsafe { ARM_NUM_CPUS = cpu_count };
 }
 
 /// Returns the number of detected cpus.
@@ -477,9 +475,9 @@ pub unsafe fn arch_set_num_cpus(cpu_count: u32) {
 #[coverage(off)]
 #[inline(always)]
 pub fn arch_max_num_cpus() -> u32 {
-    // SAFETY: The boot CPU writes `arm_num_cpus` once, through `arch_set_num_cpus()`, before it
+    // SAFETY: The boot CPU writes `ARM_NUM_CPUS` once, through `arch_set_num_cpus()`, before it
     // starts any secondary CPU, and nothing writes it afterwards.
-    unsafe { arm_num_cpus }
+    unsafe { ARM_NUM_CPUS }
 }
 
 /// Records `mpid` as the MPIDR of `cpu_id`, and `cpu_id` as that CPU's number.
@@ -515,14 +513,12 @@ pub fn arch_cpu_num_to_mpidr(cpu_num: cpu_num_t) -> u64 {
 }
 
 /// Reschedules tasks on the cpus specified by mask. Mask will not contain the local cpu_id.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_mp_reschedule(mask: cpu_mask_t) {
+pub fn arch_mp_reschedule(mask: cpu_mask_t) {
     arch_mp_send_ipi(MpIpiTarget::Mask, mask, MpIpi::Reschedule);
 }
 
 /// Send inter processor interrupt, if supported.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_mp_send_ipi(target: MpIpiTarget, mut mask: cpu_mask_t, ipi: MpIpi) {
+pub fn arch_mp_send_ipi(target: MpIpiTarget, mut mask: cpu_mask_t, ipi: MpIpi) {
     ltracef!("target {} mask {:#x}, ipi {}\n", target as i32, mask, ipi as i32);
 
     // translate the high level target + mask mechanism into just a mask
@@ -572,8 +568,7 @@ pub(super) unsafe fn arm64_init_percpu_early() {
 }
 
 /// Initializes the calling CPU's interrupt controller state.
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_mp_init_percpu() {
+pub fn arch_mp_init_percpu() {
     // SAFETY: `interrupt_init_percpu` requires the interrupt ops to be registered. The interrupt
     // controller driver registers them in `driver_handoff_post_vm`, before `arch_init` and before any
     // secondary CPU starts.
@@ -634,8 +629,7 @@ pub fn arch_mp_cpu_unplug(cpu_id: cpu_num_t) -> Result<(), Status> {
 /// `Thread` is initialized. It must serialize this with every other hotplug and unplug of `cpu_id`,
 /// and `cpu_id` must be fully stopped: not still booting and not partway through halting. Otherwise
 /// the stack its last start used can be freed while its last bootstrap thread is still on it.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), Status> {
+pub unsafe fn arch_mp_cpu_hotplug(cpu_id: cpu_num_t) -> Result<(), Status> {
     // arm64_create_secondary_stack indexes its per-CPU stacks by `cpu_id - 1`.
     if cpu_id == 0 || cpu_id >= arch_max_num_cpus() || cpu_id as usize >= SMP_MAX_CPUS {
         return Err(Status::INVALID_ARGS);

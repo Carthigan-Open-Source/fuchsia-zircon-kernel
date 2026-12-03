@@ -14,6 +14,7 @@ use super::cache::{
     InvalidateInstructionCacheRange, arch_clean_cache_range, arch_clean_invalidate_cache_range,
     arm64_clean_cache_range_pou, invalidate_global_instruction_cache,
 };
+use super::feature::Arm64AsidWidth;
 use super::vm::is_kernel_address;
 use crate::counters;
 use crate::kernel::mp::SMP_MAX_CPUS;
@@ -38,7 +39,6 @@ use crate::vm::page_state::bindings::vm_page_state;
 use crate::vm::physmap::{is_physmap_phys_addr, paddr_to_physmap, physmap_to_paddr};
 use crate::vm::pmm;
 use arch_arm64_aspace_bindings as bindings;
-use arm64_feature_bindings::arm64_asid_width;
 /// ARM64 address space role and type enums shared with FFI shims.
 pub(super) use bindings::{ArmAspaceRole, ArmAspaceType};
 use core::pin::Pin;
@@ -1704,7 +1704,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
     /// inspects partially populated subtrees.
     ///
     /// # Safety
-    /// `self.aspace` must be initialized after `arm64_cache_features.zva_size` early-boot setup,
+    /// `self.aspace` must be initialized after `ARM64_CACHE_FEATURES.zva_size` early-boot setup,
     /// and `entry` must be an `INVALID` non-terminal (`L0..L2`) page-table slot protected by
     /// `self.aspace.lock`.
     #[cold]
@@ -1734,7 +1734,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         // that here, as it allows us to just zero the page.
         zr::static_assert!(add_parity(0) == 0);
         // SAFETY: `pt_vaddr` is page-aligned in the physmap of size `page::SIZE`, and caller
-        // guarantees `arm64_cache_features.zva_size` was initialized during early boot.
+        // guarantees `ARM64_CACHE_FEATURES.zva_size` was initialized during early boot.
         unsafe { arch_zero_page(pt_vaddr.cast()) };
 
         // ensure that the zeroing is observable from hardware page table
@@ -1828,7 +1828,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
     /// the page must be updated by the caller.
     ///
     /// # Safety
-    /// `self.aspace` must be initialized after `arm64_cache_features.zva_size` early-boot setup,
+    /// `self.aspace` must be initialized after `ARM64_CACHE_FEATURES.zva_size` early-boot setup,
     /// and `page_table` must point to a valid page table allocation protected by
     /// `self.aspace.lock`.
     unsafe fn map_page_table(
@@ -4213,10 +4213,10 @@ impl ArmVmICacheConsistencyManager {
         // Validate we are operating on a kernel address range.
         debug_assert!(is_kernel_address(start));
 
-        // SAFETY: Only the boot CPU's `arm64_feature_init` writes `arm64_cache_features`, before
+        // SAFETY: Only the boot CPU's `arm64_feature_init` writes `ARM64_CACHE_FEATURES`, before
         // secondary CPUs start and before any address space mappings run, so no write races with
         // this read.
-        let features = unsafe { super::feature::arm64_cache_features };
+        let features = unsafe { super::feature::ARM64_CACHE_FEATURES };
 
         // Use the physmap to clean the range. If we have been requested to clean to PoC then we
         // must do that now, otherwise we can either clean to POU or if the cpu allows it, skip
@@ -4270,9 +4270,9 @@ impl ArmVmICacheConsistencyManager {
             dsb_ishst();
         }
 
-        // SAFETY: Only the boot CPU's `arm64_feature_init` writes `arm64_cache_features`, before
+        // SAFETY: Only the boot CPU's `arm64_feature_init` writes `ARM64_CACHE_FEATURES`, before
         // secondary CPUs start, so no write races with this read.
-        let dic = unsafe { super::feature::arm64_cache_features.dic };
+        let dic = unsafe { super::feature::ARM64_CACHE_FEATURES.dic };
 
         // In the ideal scenario where the cpu is both instruction to data and data to instruction
         // coherent, we only need a data barrier and instruction barrier to keep the cpu from
@@ -4297,13 +4297,12 @@ impl ArmVmICacheConsistencyManager {
 ///
 /// # Safety
 /// `_ptr` must point to a valid writable page-aligned (`page::SIZE`) Normal Cacheable memory
-/// region of size `page::SIZE`, and `arm64_cache_features.zva_size` must have been initialized to
+/// region of size `page::SIZE`, and `ARM64_CACHE_FEATURES.zva_size` must have been initialized to
 /// a non-zero power-of-two cache block size `<= page::SIZE`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_zero_page(_ptr: *mut core::ffi::c_void) {
-    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `arm64_cache_features`, before
+pub unsafe fn arch_zero_page(_ptr: *mut core::ffi::c_void) {
+    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `ARM64_CACHE_FEATURES`, before
     // secondary CPUs start and before `arch_zero_page` is called, so no write races with this read.
-    let zva_size = unsafe { super::feature::arm64_cache_features.zva_size } as usize;
+    let zva_size = unsafe { super::feature::ARM64_CACHE_FEATURES.zva_size } as usize;
 
     let mut ptr = _ptr.expose_provenance();
     debug_assert!(
@@ -4394,21 +4393,21 @@ pub fn arm64_mmu_translate(
 ///
 /// # Safety
 /// Must be called at most once during single-threaded early boot on the boot CPU after CPU MMU
-/// features (`arm64_mmu_features`) have been initialized and before secondary CPUs are started.
+/// features (`ARM64_MMU_FEATURES`) have been initialized and before secondary CPUs are started.
 pub unsafe fn arm64_mmu_early_init() {
     root_lower_page_table_phys.store(TTBR0_EL1.read().addr(), Ordering::Relaxed);
     root_kernel_page_table_phys.store(TTBR1_EL1.read().addr(), Ordering::Relaxed);
 
-    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `arm64_mmu_features`, before any
+    // SAFETY: Only the boot CPU's `arm64_feature_init` writes `ARM64_MMU_FEATURES`, before any
     // other CPU starts and before `arm64_mmu_early_init` runs, so no write races with this read.
-    let asid_width = unsafe { super::feature::arm64_mmu_features.asid_width };
-    debug_assert_ne!(asid_width, arm64_asid_width::UNKNOWN);
+    let asid_width = unsafe { super::feature::ARM64_MMU_FEATURES.asid_width };
+    debug_assert_ne!(asid_width, Arm64AsidWidth::Unknown);
 
     // Our current ASID allocation scheme is very naive and allocates a unique ASID to every
     // address space, which means that there are often not enough ASIDs when the machine uses 8-bit
     // ASIDs. Therefore, if we detect that we are only given 8-bit ASIDs, disable their use.
-    let enabled = boot_options::BootOptions::get().arm64_enable_asid
-        && asid_width != arm64_asid_width::ASID_8;
+    let enabled =
+        boot_options::BootOptions::get().arm64_enable_asid && asid_width != Arm64AsidWidth::Asid8;
     FEAT_ASID_ENABLED.store(enabled, Ordering::Relaxed);
 
     // After we've probed the feature set and parsed the boot options, initialize the asid
