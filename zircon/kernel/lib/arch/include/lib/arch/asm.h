@@ -37,9 +37,9 @@
 #define SLEB128_2BYTE(n) (((n) & 0x7f) | 0x80), (((n) >> 7) & 0x7f)
 
 // Check that `n` is in the representable range of the one-byte SLEB128 encoding.
-#define SLEB128_IS_1BYTE(n) ((n) > -0x40 && (n) < 0x3f)
+#define SLEB128_IS_1BYTE(n) ((n) >= -0x40 && (n) <= 0x3f)
 // Check that `n` is in the representable range of the two-byte SLEB128 encoding.
-#define SLEB128_IS_2BYTE(n) (!SLEB128_IS_1BYTE(n) && ((n) > -0x2000 && (n) < 0x1fff))
+#define SLEB128_IS_2BYTE(n) (((n) >= -0x2000 && (n) < -0x40) || ((n) > 0x3f && (n) <= 0x1fff))
 
 #ifdef __ASSEMBLER__  // clang-format off
 
