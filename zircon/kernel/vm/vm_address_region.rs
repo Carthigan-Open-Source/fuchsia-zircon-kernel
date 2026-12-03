@@ -2412,11 +2412,11 @@ impl VmAddressRegion {
                     return Err(status);
                 }
             } else {
-                let mapping = curr_region.mapping_ref();
                 // Already validated in the loop above that the only kind of region we can partially
                 // span is a mapping.
-                assert!(mapping.is_some());
-                let mapping = RefPtr::from_ref(mapping.unwrap());
+                let mapping = RefPtr::from_ref(
+                    curr_region.mapping_ref().expect("partially spanned region must be a mapping"),
+                );
                 // Unmapping can fail if an allocation needed to happen. Nothing can be done to
                 // rollback here so the only option is to propagate the `Status::NO_MEMORY` up. If
                 // this is happening in response to a user request then they will most likely panic,

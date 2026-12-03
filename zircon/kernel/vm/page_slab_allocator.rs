@@ -618,7 +618,6 @@ impl<const ALLOC_SIZE: usize, const MAX_ALLOCS: usize, const SLABS_REQUIRED: usi
 {
     fn id_to_slab(&self, slab_id: u32) -> NonNull<VmPage> {
         let slab = self.slabs[slab_id as usize];
-        debug_assert!(slab.is_some());
         slab.expect("slab for id is allocated")
     }
 }

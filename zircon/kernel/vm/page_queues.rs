@@ -1808,9 +1808,8 @@ impl PageQueues {
             debug_assert!(!cow.is_null());
             // SAFETY: `cow` is valid and list_lock is held.
             cow_pages = unsafe { VmCowPages::upgrade_from_raw(cow.cast()) };
-            debug_assert!(cow_pages.is_some());
         }
-        if validator(&cow_pages.unwrap()) { Some(result) } else { None }
+        if validator(&cow_pages.expect("page owner must be live")) { Some(result) } else { None }
     }
 
     /// Helper for DebugPageIs* methods that checks if `page` is in `queue` and passes `validator`
@@ -1843,9 +1842,8 @@ impl PageQueues {
             debug_assert!(!cow.is_null());
             // SAFETY: `cow` is valid and list_lock is held.
             cow_pages = unsafe { VmCowPages::upgrade_from_raw(cow.cast()) };
-            debug_assert!(cow_pages.is_some());
         }
-        validator(&cow_pages.unwrap())
+        validator(&cow_pages.expect("page owner must be live"))
     }
 
     // All Set operations places a page, which must not currently be in a page queue, into the

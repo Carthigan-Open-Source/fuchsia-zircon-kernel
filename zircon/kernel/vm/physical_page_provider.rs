@@ -313,9 +313,7 @@ impl PhysicalPageProvider {
             let paddr = PAddr((phys_base + offset) as usize);
             offset += ::page::SIZE as u64;
 
-            let page_ptr = pmm::paddr_to_vm_page(paddr);
-            debug_assert!(page_ptr.is_some());
-            let page_ptr = page_ptr.unwrap();
+            let page_ptr = pmm::paddr_to_vm_page(paddr).expect("paddr must have a page");
             // Page should never have entered the regular FREE state as it should either be
             // loaned out in a VMO, in the FREE_LOANED state, or owned by us in our VmCowPages.
             // SAFETY: `page_ptr` is a valid page whose state we are serialized against by the

@@ -534,9 +534,8 @@ fn scanner_init_func(_level: init::LkInitLevel) {
             ptr::null_mut(),
             LOW_PRIORITY,
         )
-    };
-    debug_assert!(thread.is_ok());
-    let thread = thread.unwrap();
+    }
+    .expect("scanner request thread must be created");
     // SAFETY: `ZERO_PAGE_SCANS_PER_SECOND` is initialized once during boot before `thread` is
     // resumed.
     unsafe {

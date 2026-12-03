@@ -1902,7 +1902,6 @@ impl<'a> LookupCursor<'a> {
                     self.dirty_request(max_request_pages, page_request.get_lazy_dirty_request());
                 // Since we know we have a page source that traps, and page sources will never
                 // succeed synchronously, our dirty request must have 'failed'.
-                debug_assert!(status.is_err());
                 let Err(status) = status else {
                     core::hint::cold_path();
                     panic!("dirty request of a trapping page source succeeded synchronously");
@@ -3004,7 +3003,6 @@ impl<'a> LookupCursor<'a> {
         let status =
             page_source.get_pages(owner_offset, request_size, page_request, vmo_debug_info);
         // Pager page sources will never synchronously return a page.
-        debug_assert!(status.is_err());
         let Err(status) = status else {
             core::hint::cold_path();
             panic!("page source synchronously returned a page");

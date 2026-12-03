@@ -350,10 +350,9 @@ impl VmCompressor {
         // exclusively accessed by the compressor owner.
         let mut ret = unsafe {
             assert!(*self.state.get() == State::Compressed);
-            assert!((*self.compression_result.get()).is_some());
 
             // Invalidate the result after it is retrieved.
-            (*self.compression_result.get()).take().unwrap()
+            (*self.compression_result.get()).take().expect("compression result must be set")
         };
 
         // Ensure any pending modifications to the temp reference's metadata are reflected in the

@@ -98,14 +98,11 @@ mod compression_rs {
             // SAFETY: `return_page` is now exclusively owned by us.
             unsafe { pmm::free_page(return_page) };
         }
-        assert!(maybe_ref.is_some());
-        maybe_ref.unwrap()
+        maybe_ref.expect("store must succeed")
     }
 
     fn store_pattern(storage: &VmSlotPageStorage, len: usize, offset: u64) -> CompressedRef {
-        let status = pmm::alloc_page(0);
-        assert!(status.is_ok());
-        let (page, _) = status.unwrap();
+        let (page, _) = pmm::alloc_page(0).expect("page allocation must succeed");
 
         // SAFETY: `page` was just allocated from the PMM and is exclusively owned.
         unsafe { write_pattern(page, len, offset) };

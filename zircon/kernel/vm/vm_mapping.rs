@@ -1327,11 +1327,10 @@ impl VmMapping {
             hint::cold_path();
             let paged = object.as_paged().expect("FAULT_BEYOND_STREAM_SIZE requires a paged VMO");
             debug_assert!(paged.lock_is_held());
-            // SAFETY: Per `# Safety`, `object_token` witnesses ownership of `paged`'s own VMO lock.
-            let stream_size_res = unsafe { paged.saturating_stream_size_locked(object_token) };
             // Creating a fault-beyond-stream-size mapping should have allocated a SSM.
-            debug_assert!(stream_size_res.is_some());
-            let stream_size = stream_size_res.unwrap();
+            // SAFETY: Per `# Safety`, `object_token` witnesses ownership of `paged`'s own VMO lock.
+            let stream_size = unsafe { paged.saturating_stream_size_locked(object_token) }
+                .expect("stream size must be set");
             debug_assert!(stream_size <= vmo_size);
             if vmo_offset >= stream_size {
                 return 0;
@@ -3590,9 +3589,7 @@ impl VmMapping {
             };
         }
         hint::cold_path();
-        let phys = object.as_physical();
-        assert!(phys.is_some());
-        let phys = phys.unwrap();
+        let phys = object.as_physical().expect("object must be physical");
         // SAFETY: `phys` is this mapping's object, or was until the mapping's object was reset, and
         // the object lock is not held. `va` is page-aligned and within this mapping,
         // `additional_pages` is less than `usize::MAX`, and `page_request` does not hold an active
@@ -4005,10 +4002,11 @@ impl VmMapping {
                 // resizable, we know we can always retrieve the maximum number of pages without
                 // failure.
                 let phys_len = num_fault_pages * kernel_page::SIZE;
-                let result = phys.lookup_contiguous_locked(token, vmo_offset, phys_len as u64);
-
-                assert!(result.is_ok());
-                let phys_base = result.unwrap();
+                let Ok(phys_base) =
+                    phys.lookup_contiguous_locked(token, vmo_offset, phys_len as u64)
+                else {
+                    panic!("physical VMO range must be valid");
+                };
 
                 // Extrapolate the pages from the base address.
                 let mut offset = 0;
@@ -4100,9 +4098,8 @@ impl VmMapping {
                         true,
                     )?;
                     if this.flags() & flag::FAULT_BEYOND_STREAM_SIZE != 0 {
-                        let stream_size = paged.user_stream_size();
-                        debug_assert!(stream_size.is_some());
-                        let original_stream_size = stream_size.unwrap();
+                        let original_stream_size =
+                            paged.user_stream_size().expect("stream size must be set");
                         let stream_size_over_offset =
                             max(original_stream_size, this.object_offset()) - this.object_offset();
                         let stream_size_limited_by_map_size =

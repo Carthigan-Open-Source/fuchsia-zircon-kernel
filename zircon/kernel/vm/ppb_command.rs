@@ -105,9 +105,8 @@ fn cmd_ppb_stats_on() {
                 ptr::null_mut(),
                 LOW_PRIORITY,
             )
-        };
-        assert!(stats_thread.is_ok());
-        let stats_thread = stats_thread.unwrap();
+        }
+        .expect("ppb stats thread must be created");
         *guard.as_mut().thread_mut() = Some(stats_thread);
         local_ppb_stats_thread = stats_thread;
     } // ~guard

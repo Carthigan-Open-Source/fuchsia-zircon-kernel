@@ -428,9 +428,7 @@ pub fn test_region_user(seed: usize, ptr: UserInOutPtr<c_void>, len: usize) -> b
     val ^= (seed >> 32) as u32;
     for i in 0..(len / 4) {
         let p = ptr.element_offset(i);
-        let status = p.read();
-        assert!(status.is_ok());
-        let actual = status.unwrap();
+        let actual = p.read().expect("read must succeed");
         if actual != val {
             kprintln!(
                 "value at {:p} ({}) is incorrect: {:#x} vs {:#x}",

@@ -1992,11 +1992,11 @@ impl PageSource {
             let main_node = unsafe { self.outstanding_requests(token, ty) }
                 .upper_bound(&request.cur_offset())
                 .get()
-                .map(NonNull::from);
-            assert!(main_node.is_some());
+                .map(NonNull::from)
+                .expect("overlap node must have a main node");
             // SAFETY: Requests in the tree are live, as their owners must take this lock to cancel
             // them before they are destroyed.
-            let main_node = unsafe { main_node.unwrap().as_ref() };
+            let main_node = unsafe { main_node.as_ref() };
             // SAFETY: `main_node` is associated with this source and is distinct from `request`
             // (which is in an overlap list and so not in a tree), so no other reference to its
             // overlap list is live. `request` is in that overlap list.

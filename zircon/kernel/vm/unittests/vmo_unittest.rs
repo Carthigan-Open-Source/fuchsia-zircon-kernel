@@ -2873,8 +2873,7 @@ mod vmo_rs {
                 );
                 let page_from_cow = cow.debug_get_page(offset);
                 let page_from_pmm = paddr_to_vm_page(PAddr(base_pa.0 + offset as usize));
-                assert!(page_from_pmm.is_some());
-                let pmm_page = page_from_pmm.unwrap();
+                let pmm_page = page_from_pmm.expect("paddr must have a page");
                 if page_expected[page_index] {
                     assert!(page_from_cow.is_some());
                     assert!(page_from_cow == page_from_pmm);

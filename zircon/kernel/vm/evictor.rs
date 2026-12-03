@@ -270,8 +270,7 @@ fn reclaim_from_global_page_queues(
 
     if let Some(backlink) = pmm::page_queues().peek_isolate(lowest_evict_queue) {
         // A valid backlink always has a valid cow
-        debug_assert!(backlink.cow.is_some());
-        let cow = backlink.cow.as_ref().unwrap();
+        let cow = backlink.cow.as_ref().expect("backlink must have a cow");
         // The compressor is taken from the global instance here, rather than from an instance
         // that the caller passes in, as that is the one `reclaim_page` requires.
         let res = if use_compression && let Some(compression) = pmm::node().get_page_compression() {
@@ -541,9 +540,8 @@ impl Evictor {
                 Self::eviction_thread_entry,
                 (self as *const Self).cast_mut().cast(),
                 crate::kernel::thread::DEFAULT_PRIORITY,
-            );
-            debug_assert!(thread.is_ok());
-            let thread = thread.unwrap();
+            )
+            .expect("eviction thread must be created");
             self.eviction_thread.store(thread.as_raw(), Ordering::Relaxed);
             thread.resume();
         }
