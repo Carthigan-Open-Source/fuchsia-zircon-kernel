@@ -3319,9 +3319,8 @@ impl Drop for AddPageTransaction<'_> {
 /// * Handles traversing up the `VmCowPages` hierarchy to ensure that high priority status is
 ///   propagated.
 ///
-/// Callers should prefer `VmMapping::set_memory_priority_locked`,
-/// `VmMapping::set_memory_priority_default_locked_object`, or
-/// `VmMapping::set_memory_priority_high_already_positive_locked_object`, if applicable.
+/// Callers should prefer `VmMapping::set_memory_priority_locked` or
+/// `VmMapping::set_memory_priority_locked_object`, if applicable.
 ///
 /// To change the high priority count of a `VmCowPages`, you should first construct the
 /// `PriorityChanger` object. Then,

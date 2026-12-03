@@ -2235,39 +2235,6 @@ impl VmMapping {
         assert!(status.is_ok());
 
         let old_priority = this.memory_priority_locked(aspace_token);
-        let set_priority =
-            |mapping: &VmMapping,
-             aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
-             object_token: &mut LockToken<'_, VmObjectLockClass>| {
-                if old_priority == MemoryPriority::High {
-                    hint::cold_path();
-                    // SAFETY: `set_priority` is only called, below, with `left` or `right`, whose
-                    // `object` is `object` (a clone of the `RefPtr` to it), and with
-                    // `object_token`, the token of the guard that holds the object lock of
-                    // `object`. `guard` acquired that lock in this function, so this thread did
-                    // not hold it before (the lock is not recursive) and no caller frame holds a
-                    // reference or cursor into the page list. Between there and the call this
-                    // function only passes `object_token` to mapping list and protection range
-                    // operations and to `set_priority`, whose results (`Result<(), Status>`,
-                    // `ArchMmuFlags`, `ProtectionRangesMut`) hold no page list reference, and
-                    // holds no reference or cursor into a page list itself.
-                    unsafe {
-                        mapping.set_memory_priority_high_already_positive_locked_object::<true>(
-                            aspace_token,
-                            object_token,
-                        );
-                    }
-                } else {
-                    debug_assert!(old_priority == MemoryPriority::Default);
-                    // SAFETY: As above.
-                    unsafe {
-                        mapping.set_memory_priority_default_locked_object::<true>(
-                            aspace_token,
-                            object_token,
-                        );
-                    }
-                }
-            };
 
         // Split the protection ranges from this mapping into the new mapping(s). This has to be
         // done after the mapping construction as this step is destructive and hard to rollback.
@@ -2290,7 +2257,24 @@ impl VmMapping {
                 };
                 to.move_from(&mut from);
             }
-            set_priority(right, aspace_token, object_token);
+            if old_priority != MemoryPriority::Default {
+                hint::cold_path();
+                // SAFETY: `object_token` is the token of `guard`, which holds the object lock of
+                // `object`, the `object` of `right` (a clone of the `RefPtr` to it). `guard`
+                // acquired that lock in this function, so this thread did not hold it before (the
+                // lock is not recursive) and no caller frame holds a reference or cursor into the
+                // page list. Between there and the call this function only passes `object_token`
+                // to mapping list and protection range operations, whose results
+                // (`Result<(), Status>`, `ArchMmuFlags`, `ProtectionRangesMut`) hold no page list
+                // reference, and holds no reference or cursor into a page list itself.
+                unsafe {
+                    right.set_memory_priority_locked_object(
+                        aspace_token,
+                        object_token,
+                        old_priority,
+                    );
+                }
+            }
         }
         if let Some(left) = &left {
             debug_assert!(left.lock_is_held());
@@ -2312,7 +2296,17 @@ impl VmMapping {
                 left.rest_protection_ranges_pair_mut_locked(this, aspace_token, object_token)
             };
             to.move_from(&mut from);
-            set_priority(left, aspace_token, object_token);
+            if old_priority != MemoryPriority::Default {
+                hint::cold_path();
+                // SAFETY: As for `right` above, with `left`, whose `object` is also `object`.
+                unsafe {
+                    left.set_memory_priority_locked_object(
+                        aspace_token,
+                        object_token,
+                        old_priority,
+                    );
+                }
+            }
         }
 
         // Now finish destroying this mapping. We already updated the subregion list in the
@@ -2322,9 +2316,9 @@ impl VmMapping {
         // this function, so this thread did not hold it before (the lock is not recursive) and no
         // caller frame holds a reference or cursor into the page list. Between there and the call
         // this function only passes `object_token` to mapping list and protection range
-        // operations and to `set_priority`, whose results (`Result<(), Status>`, `ArchMmuFlags`,
-        // `ProtectionRangesMut`) hold no page list reference, and holds no reference or cursor
-        // into a page list itself.
+        // operations and to `set_memory_priority_locked_object`, whose results
+        // (`Result<(), Status>`, `ArchMmuFlags`, `ProtectionRangesMut`, `()`) hold no page list
+        // reference, and holds no reference or cursor into a page list itself.
         let status = unsafe {
             Self::destroy_locked_object(
                 this,
@@ -2621,7 +2615,7 @@ impl VmMapping {
 
         // `new_mapping` starts Default.
         if old_priority != MemoryPriority::Default {
-            new_mapping.set_memory_priority_locked::<false>(aspace_token, old_priority);
+            new_mapping.set_memory_priority_locked(aspace_token, old_priority);
         }
 
         VM_MAPPINGS_MERGED.add(1);
@@ -3025,7 +3019,11 @@ impl VmMapping {
         // and no reference or cursor into the page list of its `VmCowPages` is live across the
         // call. Nothing above makes one.
         unsafe {
-            this.set_memory_priority_default_locked_object::<false>(aspace_token, object_token);
+            this.set_memory_priority_locked_object(
+                aspace_token,
+                object_token,
+                MemoryPriority::Default,
+            );
         }
 
         this.rest_protection_ranges_mut_locked(aspace_token, object_token).clear();
@@ -3068,31 +3066,21 @@ impl VmMapping {
     /// If `MemoryPriority::High`, then disable dynamic reclamation within this region. If
     /// `MemoryPriority::Default`, move towards allowing reclamation.
     ///
-    /// When called with `SPLIT_ON_UNMAP = true`, we set the memory
-    /// priority assuming the object has not been `activate`'d yet.
+    /// The mapping may still be `NotReady`, not yet `activate`'d.
     #[inline(never)]
-    pub(super) fn set_memory_priority_locked<const SPLIT_ON_UNMAP: bool>(
+    pub(super) fn set_memory_priority_locked(
         &self,
         token: &mut LockToken<'_, VmAspaceLockClass>,
         priority: MemoryPriority,
     ) {
-        if SPLIT_ON_UNMAP {
-            // all that's required to set our priority is to have the object and `aspace()` set up
-            debug_assert!(self.state_locked(token) == LifeCycleState::NotReady);
-        } else {
-            debug_assert!(self.state_locked(token) == LifeCycleState::Alive);
-        }
+        // all that's required to set our priority is to have the object and `aspace()` set up
         assert!(matches!(
             self.state_locked(token),
             LifeCycleState::NotReady | LifeCycleState::Alive
         ));
-        let to_high = priority == MemoryPriority::High;
-        let delta: i64 = if to_high { 1 } else { -1 };
-        if priority == self.memory_priority_locked(token) {
+        let Some(delta) = self.change_memory_priority_locked(token, priority) else {
             return;
-        }
-        self.set_memory_priority_field_locked(token, priority);
-        self.aspace().change_high_priority_count_locked(token, delta);
+        };
         // SAFETY: The mapping was asserted above to be `NotReady` or `Alive`.
         let object = unsafe { self.live_object_locked_unchecked(token) };
         if let Some(paged) = object.as_paged() {
@@ -3118,102 +3106,71 @@ impl VmMapping {
         }
     }
 
-    /// Move towards allowing dynamic reclamation in the region. You may call this method with the
-    /// `object` lock, in contrast to `set_memory_priority_locked`.
+    /// If `MemoryPriority::High`, marks the address region as high priority. Only call this method
+    /// with `MemoryPriority::High` if the mapped `VmObject` is already high priority (for example
+    /// if you have already called `set_memory_priority_locked` on a child). If
+    /// `MemoryPriority::Default`, move towards allowing dynamic reclamation in the region.
     ///
-    /// When called with `set_memory_priority_default_locked_object::<true>`, we set the memory
-    /// priority assuming the object has not been `activate`'d yet.
+    /// You may call this method with the object lock, in contrast to `set_memory_priority_locked`.
+    ///
+    /// The mapping may still be `NotReady`, not yet `activate`'d.
     ///
     /// # Safety
     ///
     /// * `object_token` must be for the object lock of the `object` of this mapping.
     /// * No reference or cursor into the page list of the `VmCowPages` of that object may be live
     ///   across the call.
-    unsafe fn set_memory_priority_default_locked_object<const SPLIT_ON_UNMAP: bool>(
+    #[inline]
+    unsafe fn set_memory_priority_locked_object(
         &self,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
         object_token: &mut LockToken<'_, VmObjectLockClass>,
+        priority: MemoryPriority,
     ) {
-        if SPLIT_ON_UNMAP {
-            // all that's required to set our priority is to have the object and `aspace()` set up
-            debug_assert!(self.state_locked(aspace_token) == LifeCycleState::NotReady);
-        } else {
-            debug_assert!(self.state_locked(aspace_token) == LifeCycleState::Alive);
-        }
+        // all that's required to set our priority is to have the object and `aspace()` set up
         assert!(matches!(
             self.state_locked(aspace_token),
             LifeCycleState::NotReady | LifeCycleState::Alive
         ));
-        if self.memory_priority_locked(aspace_token) == MemoryPriority::Default {
+        let Some(delta) = self.change_memory_priority_locked(aspace_token, priority) else {
             return;
-        }
-        self.set_memory_priority_field_locked(aspace_token, MemoryPriority::Default);
-        self.aspace().change_high_priority_count_locked(aspace_token, -1);
-        // SAFETY: The mapping was asserted above to be `NotReady` or `Alive`.
-        let object = unsafe { self.live_object_locked_unchecked(aspace_token) };
-        if let Some(paged) = object.as_paged() {
-            stack_pin_init!(let pc = paged.make_priority_changer(-1));
-            debug_assert!(paged.cow_pages().lock_is_held()); // we have the object lock
-            // SAFETY: `pc` was made for the `VmCowPages` of `paged`, the `object` of this mapping.
-            // Per `# Safety`, `object_token` is for the object lock of that object, which is the
-            // lock of its `VmCowPages`, and no reference or cursor into the page list of that
-            // `VmCowPages` is live across the call. Nothing above makes one.
-            unsafe { pc.as_mut().change_high_priority_count_locked(object_token) };
-        }
-    }
+        };
 
-    /// Marks the address region as high priority. Only call this method if the mapped
-    /// `VmObject` is already high priority (for example if you have already called
-    /// `set_memory_priority_locked` on a child).
-    ///
-    /// You may call this method with the object lock, in contrast to
-    /// `set_memory_priority_locked`.
-    ///
-    /// When called with `set_memory_priority_high_already_positive_locked_object::<true>`, we set
-    /// the memory priority assuming the object has not been `activate`'d yet.
-    ///
-    /// # Safety
-    ///
-    /// * `object_token` must be for the object lock of the `object` of this mapping.
-    /// * No reference or cursor into the page list of the `VmCowPages` of that object may be live
-    ///   across the call.
-    unsafe fn set_memory_priority_high_already_positive_locked_object<
-        const SPLIT_ON_UNMAP: bool,
-    >(
-        &self,
-        aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
-        object_token: &mut LockToken<'_, VmObjectLockClass>,
-    ) {
-        if SPLIT_ON_UNMAP {
-            // all that's required to set our priority is to have the object and `aspace()` set up
-            debug_assert!(self.state_locked(aspace_token) == LifeCycleState::NotReady);
-        } else {
-            debug_assert!(self.state_locked(aspace_token) == LifeCycleState::Alive);
+        /// # Safety
+        ///
+        /// * The state of `this` is `LifeCycleState::NotReady` or `LifeCycleState::Alive`.
+        /// * `object_token` is for the object lock of the `object` of `this`.
+        /// * No reference or cursor into the page list of the `VmCowPages` of that object is live
+        ///   across the call.
+        #[cold]
+        #[inline(never)]
+        unsafe fn change_object_priority(
+            this: &VmMapping,
+            aspace_token: &LockToken<'_, VmAspaceLockClass>,
+            object_token: &mut LockToken<'_, VmObjectLockClass>,
+            delta: i64,
+        ) {
+            // SAFETY: Per `# Safety`, the mapping is `NotReady` or `Alive`.
+            let object = unsafe { this.live_object_locked_unchecked(aspace_token) };
+            if let Some(paged) = object.as_paged() {
+                stack_pin_init!(let pc = paged.make_priority_changer(delta));
+                debug_assert!(paged.cow_pages().lock_is_held()); // we have the object lock
+                if delta > 0 {
+                    // SAFETY: `pc` was made for the `VmCowPages` of `paged`, and per `# Safety`
+                    // `object_token` is for the object lock of `paged`, which is the lock of that
+                    // `VmCowPages`.
+                    unsafe { pc.as_mut().prepare_is_already_high_priority_locked(object_token) };
+                }
+                // SAFETY: `pc` was made for the `VmCowPages` of `paged`, the `object` of `this`.
+                // Per `# Safety`, `object_token` is for the object lock of that object, which is
+                // the lock of its `VmCowPages`, and no reference or cursor into the page list of
+                // that `VmCowPages` is live across the call. Nothing above makes one.
+                unsafe { pc.as_mut().change_high_priority_count_locked(object_token) };
+            }
         }
-        assert!(matches!(
-            self.state_locked(aspace_token),
-            LifeCycleState::NotReady | LifeCycleState::Alive
-        ));
-        if self.memory_priority_locked(aspace_token) == MemoryPriority::High {
-            return;
-        }
-        self.set_memory_priority_field_locked(aspace_token, MemoryPriority::High);
-        self.aspace().change_high_priority_count_locked(aspace_token, 1);
-        // SAFETY: The mapping was asserted above to be `NotReady` or `Alive`.
-        let object = unsafe { self.live_object_locked_unchecked(aspace_token) };
-        if let Some(paged) = object.as_paged() {
-            stack_pin_init!(let pc = paged.make_priority_changer(1));
-            debug_assert!(paged.cow_pages().lock_is_held()); // we have the object lock
-            // SAFETY: `pc` was made for the `VmCowPages` of `paged`, and per `# Safety`
-            // `object_token` is for the object lock of `paged`, which is the lock of that
-            // `VmCowPages`.
-            unsafe { pc.as_mut().prepare_is_already_high_priority_locked(object_token) };
-            // SAFETY: `pc` was made for the `VmCowPages` of `paged`, the `object` of this mapping.
-            // Per `# Safety`, `object_token` is for the object lock of that object, which is the
-            // lock of its `VmCowPages`, and no reference or cursor into the page list of that
-            // `VmCowPages` is live across the call. Nothing above makes one.
-            unsafe { pc.as_mut().change_high_priority_count_locked(object_token) };
-        }
+        // SAFETY: The assert above establishes that the mapping is `NotReady` or `Alive`, and this
+        // function's `# Safety` gives the conditions on `object_token` and the page list.
+        unsafe { change_object_priority(self, aspace_token, object_token, delta) };
     }
 
     /// Performs any actions necessary to apply a high memory priority over the given range. This
@@ -4190,9 +4147,11 @@ impl VmMapping {
                     // mapping.
                     debug_assert!(writable.lock_is_held());
                     debug_assert!(writable.region_lock_is_held());
-                    // Use `SPLIT_ON_UNMAP = true` because `writable` hasn't been activated yet.
                     let priority = this.memory_priority_locked(aspace_token);
-                    writable.set_memory_priority_locked::<true>(aspace_token, priority);
+                    if priority != MemoryPriority::Default {
+                        hint::cold_path();
+                        writable.set_memory_priority_locked(aspace_token, priority);
+                    }
 
                     let writable_object = RefPtr::as_ptr(writable.live_object_locked(aspace_token));
                     // SAFETY: `writable_object` comes from a `RefPtr`, so it is non-null, aligned
@@ -4220,9 +4179,10 @@ impl VmMapping {
                         // `add_mapping_locked`, whose result is a `Result<(), Status>`, and holds
                         // no reference or cursor into a page list itself.
                         unsafe {
-                            writable.set_memory_priority_default_locked_object::<true>(
+                            writable.set_memory_priority_locked_object(
                                 aspace_token,
                                 object_token,
+                                MemoryPriority::Default,
                             );
                         }
                         return Err(status);

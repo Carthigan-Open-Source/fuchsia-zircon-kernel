@@ -394,13 +394,19 @@ impl RegionOrMappingCommon {
     }
 
     #[inline]
-    pub(super) fn set_memory_priority_field_locked(
+    pub(super) fn change_memory_priority_locked(
         &self,
         token: &mut LockToken<'_, VmAspaceLockClass>,
         priority: MemoryPriority,
-    ) {
+    ) -> Option<i64> {
+        if self.memory_priority_locked(token) == priority {
+            return None;
+        }
+        let delta: i64 = if priority == MemoryPriority::High { 1 } else { -1 };
         // SAFETY: The aspace lock is held.
         *unsafe { self.memory_priority.get_mut(token) } = priority;
+        self.aspace().change_high_priority_count_locked(token, delta);
+        Some(delta)
     }
 
     #[inline]
@@ -1384,10 +1390,8 @@ impl VmAddressRegion {
             if priority != MemoryPriority::Default {
                 match vmar.as_ref() {
                     VmAddressRegionOrMapping::Mapping(downcast_mapping) => {
-                        downcast_mapping.set_memory_priority_locked::<false>(
-                            guard.as_mut().token_mut(),
-                            priority,
-                        );
+                        downcast_mapping
+                            .set_memory_priority_locked(guard.as_mut().token_mut(), priority);
                     }
                     VmAddressRegionOrMapping::Region(downcast_vmar) => {
                         let status = downcast_vmar
@@ -1677,7 +1681,7 @@ impl VmAddressRegion {
         // the lock and just made it alive, so that cannot happen. The new mapping starts Default.
         let priority = self.memory_priority_locked(aspace_token);
         if priority != MemoryPriority::Default {
-            vmar.set_memory_priority_locked::<false>(aspace_token, priority);
+            vmar.set_memory_priority_locked(aspace_token, priority);
         }
 
         Ok(vmar.into())
@@ -1696,22 +1700,9 @@ impl VmAddressRegion {
             return Err(Status::BAD_STATE);
         }
 
-        let set_region_priority =
-            |region: &VmAddressRegion, token: &mut LockToken<'_, VmAspaceLockClass>| {
-                debug_assert!(region.lock_is_held());
-                if priority == region.memory_priority_locked(token) {
-                    return;
-                }
-                region.set_memory_priority_field_locked(token, priority);
-                // As a region we only need to inform the `VmAspace` of the change.
-                region.aspace().change_high_priority_count_locked(
-                    token,
-                    if priority == MemoryPriority::High { 1 } else { -1 },
-                );
-            };
-
         // Do our own priority change.
-        set_region_priority(self, token);
+        // As a region we only need to inform the `VmAspace` of the change.
+        self.change_memory_priority_locked(token, priority);
 
         // Enumerate all of the subregions below us.
         // SAFETY: The aspace lock is held and no region list is modified for the enumerator's
@@ -1724,9 +1715,11 @@ impl VmAddressRegion {
         while let Some((next, _)) = unsafe { enumerator.next_unbound(token) } {
             match next {
                 VmAddressRegionOrMapping::Mapping(map) => {
-                    map.set_memory_priority_locked::<false>(token, priority);
+                    map.set_memory_priority_locked(token, priority);
                 }
-                VmAddressRegionOrMapping::Region(region) => set_region_priority(region, token),
+                VmAddressRegionOrMapping::Region(region) => {
+                    region.change_memory_priority_locked(token, priority);
+                }
             }
         }
         Ok(())
