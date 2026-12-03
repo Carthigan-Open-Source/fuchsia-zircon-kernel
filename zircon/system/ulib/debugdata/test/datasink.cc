@@ -7,9 +7,10 @@
 #include <stdlib.h>
 
 #include <fbl/unique_fd.h>
-#include <src/lib/files/file.h>
-#include <src/lib/files/scoped_temp_dir.h>
 #include <zxtest/zxtest.h>
+
+#include "src/lib/files/file.h"
+#include "src/lib/files/scoped_temp_dir.h"
 
 namespace {
 

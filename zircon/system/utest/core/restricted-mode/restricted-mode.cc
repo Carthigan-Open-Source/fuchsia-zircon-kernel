@@ -18,7 +18,6 @@
 #include <zircon/syscalls-next.h>
 #include <zircon/syscalls/debug.h>
 #include <zircon/syscalls/exception.h>
-#include <zircon/system/utest/core/needs-next.h>
 #include <zircon/testonly-syscalls.h>
 #include <zircon/threads.h>
 
@@ -35,6 +34,7 @@
 #include <zxtest/zxtest.h>
 
 #include "arch-helper.h"
+#include "zircon/system/utest/core/needs-next.h"
 
 #include <bringup/lib/restricted-machine/testing/fixture.zxtest.h>
 

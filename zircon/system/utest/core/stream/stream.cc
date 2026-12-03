@@ -13,10 +13,9 @@
 #include <limits.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <zircon/syscalls.h>
 #include <zircon/syscalls/iommu.h>
 #include <zircon/syscalls/object.h>
-#include <zircon/system/public/zircon/syscalls.h>
-#include <zircon/system/utest/core/pager/userpager.h>
 #include <zircon/types.h>
 
 #include <memory>
@@ -28,6 +27,7 @@
 
 #include <zxtest/zxtest.h>
 
+#include "zircon/system/utest/core/pager/userpager.h"
 #include "zircon/system/utest/core/vmo/helpers.h"
 
 namespace {

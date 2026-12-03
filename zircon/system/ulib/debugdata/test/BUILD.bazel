@@ -23,8 +23,6 @@ fx_cc_test_binary(
         "datasink.cc",
         "debugdata.cc",
     ],
-    # datasink.cc uses angled workspace-root #include <src/lib/files/...>.
-    copts = ["-I."],
     deps = [
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",

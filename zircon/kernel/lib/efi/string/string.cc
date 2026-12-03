@@ -5,7 +5,8 @@
 #include <algorithm>
 
 #include <efi/string/string.h>
-#include <src/lib/utf_conversion/utf_conversion.h>
+
+#include "src/lib/utf_conversion/utf_conversion.h"
 
 namespace efi {
 
