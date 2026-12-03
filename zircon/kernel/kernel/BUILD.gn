@@ -295,6 +295,7 @@ kernel_rust_mod("kernel-rs") {
     "task_runtime_timers.rs",
     "thread/dump.rs",
     "thread/init.rs",
+    "thread/lifecycle.rs",
     "thread/locked.rs",
     "thread/mod.rs",
     "thread/preempt.rs",
