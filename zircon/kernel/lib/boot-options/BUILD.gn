@@ -126,6 +126,9 @@ kernel_bindgen_crate("boot-options-bindings") {
   ]
 
   opaque_types = [
+    # On the host, this is a libc struct with fields that are not snake-case.
+    "FILE",
+    "_IO_FILE",
     "std::.*",
     "uart::.*",
   ]
@@ -163,6 +166,7 @@ kernel_bindgen_crate("boot-options-bindings") {
 
 kernel_rust_crate("boot-options-rs") {
   crate_name = "boot-options"
+  with_unit_tests = is_host
   sources = [
     "src/arm64.rs",
     "src/lib.rs",
@@ -222,6 +226,7 @@ if (is_host) {
 group("tests") {
   testonly = true
   deps = [
+    ":boot-options-rs_test($host_toolchain)",
     "macro:tests",
     "tests",
   ]

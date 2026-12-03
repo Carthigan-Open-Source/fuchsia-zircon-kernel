@@ -8,6 +8,7 @@
 //! Interactive kernel test and benchmark console commands.
 
 mod benchmarks;
+mod boot_options_tests;
 mod brwlock_tests;
 mod cache_tests;
 mod clock_tests;

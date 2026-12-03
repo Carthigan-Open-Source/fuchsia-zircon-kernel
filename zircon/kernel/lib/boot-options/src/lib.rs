@@ -35,8 +35,10 @@ use boot_options_macro::{boot_options, check_cpp_layout};
 /// `BootOptions`, which are defined by `include/lib/boot-options/options.inc`
 /// and the architecture-specific `.inc` files beside it.
 ///
-/// Each field is annotated with `#[option($name)]`, which gives the name of
-/// the option as spelled on the kernel command line.
+/// Each field is annotated with `#[option($name (, default = $val)?)]`, which
+/// gives the name of the option as spelled on the kernel command line and its
+/// default value; if the default is omitted, it is the `OptionType::DEFAULT`
+/// of the option's type, which every option type must implement.
 ///
 /// An option specific to an architecture must have its name and field of the
 /// forms `*.$arch.*` and `$arch_*`, respectively. The options common to all
@@ -52,6 +54,10 @@ use boot_options_macro::{boot_options, check_cpp_layout};
 ///   /// version of the associated field name `foo_bar`.
 ///   pub const FOO_BAR_NAME: &'static str = "kernel.foo.bar";
 ///   ...
+///
+///   /// Returns a BootOptions instance with each field set to its default
+///   /// value.
+///   pub const fn new() -> Self {...}
 /// }
 /// ```
 #[boot_options]
@@ -62,10 +68,10 @@ pub struct BootOptions {
     #[option("aslr.disable")]
     pub aslr_disabled: bool,
 
-    #[option("aslr.entropy_bits")]
+    #[option("aslr.entropy_bits", default = 30)]
     pub aslr_entropy_bits: u8,
 
-    #[option("kernel.bufferchain.reserve-pages")]
+    #[option("kernel.bufferchain.reserve-pages", default = 32)]
     pub bufferchain_reserve_pages: u64,
 
     #[option("kernel.bypass-debuglog")]
@@ -74,7 +80,7 @@ pub struct BootOptions {
     #[option("kernel.compression.at_memory_pressure")]
     pub compression_at_memory_pressure: bool,
 
-    #[option("kernel.compression.lz4.acceleration")]
+    #[option("kernel.compression.lz4.acceleration", default = 11)]
     pub compression_lz4_acceleration: u32,
 
     #[option("kernel.compression.random-debug-compress")]
@@ -92,7 +98,7 @@ pub struct BootOptions {
     #[option("kernel.compression.strategy")]
     pub compression_strategy: CompressionStrategy,
 
-    #[option("kernel.compression.threshold")]
+    #[option("kernel.compression.threshold", default = 70)]
     pub compression_threshold: u32,
 
     #[option("kernel.cprng-disable.hw-rng")]
@@ -131,7 +137,7 @@ pub struct BootOptions {
     #[option("kernel.entropy-mixin")]
     pub entropy_mixin: RedactedHex,
 
-    #[option("kernel.entropy-test.len")]
+    #[option("kernel.entropy-test.len", default = MAX_ENTROPY_LENGTH)]
     pub entropy_test_len: u64,
 
     #[option("kernel.entropy-test.src")]
@@ -149,34 +155,34 @@ pub struct BootOptions {
     #[option("kernel.heap.enable-virtual")]
     pub enable_virtual_heap: bool,
 
-    #[option("kernel.heap.max-size-mb")]
+    #[option("kernel.heap.max-size-mb", default = 2048)]
     pub heap_max_size_mb: u64,
 
-    #[option("kernel.jitterentropy.bc")]
+    #[option("kernel.jitterentropy.bc", default = 512)]
     pub jitterentropy_bc: u32,
 
-    #[option("kernel.jitterentropy.bs")]
+    #[option("kernel.jitterentropy.bs", default = 64)]
     pub jitterentropy_bs: u32,
 
-    #[option("kernel.jitterentropy.entropy_per_1000_bytes")]
+    #[option("kernel.jitterentropy.entropy_per_1000_bytes", default = 50)]
     pub jitterentropy_entropy_per_1000_bytes: u32,
 
-    #[option("kernel.jitterentropy.ll")]
+    #[option("kernel.jitterentropy.ll", default = 1)]
     pub jitterentropy_ll: u32,
 
-    #[option("kernel.jitterentropy.ml")]
+    #[option("kernel.jitterentropy.ml", default = 32)]
     pub jitterentropy_ml: u32,
 
-    #[option("kernel.jitterentropy.raw")]
+    #[option("kernel.jitterentropy.raw", default = true)]
     pub jitterentropy_raw: bool,
 
-    #[option("kernel.lockup-detector.critical-section-fatal-threshold-ms")]
+    #[option("kernel.lockup-detector.critical-section-fatal-threshold-ms", default = 10000)]
     pub lockup_detector_critical_section_fatal_threshold_ms: u64,
 
-    #[option("kernel.lockup-detector.critical-section-threshold-ms")]
+    #[option("kernel.lockup-detector.critical-section-threshold-ms", default = 3000)]
     pub lockup_detector_critical_section_threshold_ms: u64,
 
-    #[option("kernel.lockup-detector.diagnostic-query-timeout-ms")]
+    #[option("kernel.lockup-detector.diagnostic-query-timeout-ms", default = 100)]
     pub lockup_detector_diagnostic_query_timeout_ms: u64,
 
     #[option("kernel.lockup-detector.fair-starvation-exception")]
@@ -185,25 +191,25 @@ pub struct BootOptions {
     #[option("kernel.lockup-detector.fair-starvation-relief-ms")]
     pub lockup_detector_fair_starvation_relief_ms: u64,
 
-    #[option("kernel.lockup-detector.fair-starvation-relief-percent")]
+    #[option("kernel.lockup-detector.fair-starvation-relief-percent", default = 5)]
     pub lockup_detector_fair_starvation_relief_percent: u32,
 
-    #[option("kernel.lockup-detector.fair-starvation-relief-window-ms")]
+    #[option("kernel.lockup-detector.fair-starvation-relief-window-ms", default = 20)]
     pub lockup_detector_fair_starvation_relief_window_ms: u64,
 
     #[option("kernel.lockup-detector.fair-starvation-threshold-ms")]
     pub lockup_detector_fair_starvation_threshold_ms: u64,
 
-    #[option("kernel.lockup-detector.heartbeat-age-fatal-threshold-ms")]
+    #[option("kernel.lockup-detector.heartbeat-age-fatal-threshold-ms", default = 10000)]
     pub lockup_detector_age_fatal_threshold_ms: u64,
 
-    #[option("kernel.lockup-detector.heartbeat-age-threshold-ms")]
+    #[option("kernel.lockup-detector.heartbeat-age-threshold-ms", default = 3000)]
     pub lockup_detector_heartbeat_age_threshold_ms: u64,
 
-    #[option("kernel.lockup-detector.heartbeat-period-ms")]
+    #[option("kernel.lockup-detector.heartbeat-period-ms", default = 1000)]
     pub lockup_detector_heartbeat_period_ms: u64,
 
-    #[option("kernel.memory-limit-dbg")]
+    #[option("kernel.memory-limit-dbg", default = true)]
     pub memory_limit_dbg: bool,
 
     #[option("kernel.memory-limit-mb")]
@@ -212,13 +218,13 @@ pub struct BootOptions {
     #[option("kernel.oom.behavior")]
     pub oom_behavior: OomBehavior,
 
-    #[option("kernel.oom.critical-mb")]
+    #[option("kernel.oom.critical-mb", default = 150)]
     pub oom_critical_threshold_mb: u64,
 
-    #[option("kernel.oom.debounce-mb")]
+    #[option("kernel.oom.debounce-mb", default = 1)]
     pub oom_debounce_mb: u64,
 
-    #[option("kernel.oom.enable")]
+    #[option("kernel.oom.enable", default = true)]
     pub oom_enabled: bool,
 
     #[option("kernel.oom.evict-at-warning")]
@@ -227,76 +233,76 @@ pub struct BootOptions {
     #[option("kernel.oom.evict-continuous")]
     pub oom_evict_continuous: bool,
 
-    #[option("kernel.oom.evict-with-min-target")]
+    #[option("kernel.oom.evict-with-min-target", default = true)]
     pub oom_evict_with_min_target: bool,
 
-    #[option("kernel.oom.eviction-delay-ms")]
+    #[option("kernel.oom.eviction-delay-ms", default = 5000)]
     pub oom_eviction_delay_ms: u64,
 
-    #[option("kernel.oom.eviction-delta-at-oom-mb")]
+    #[option("kernel.oom.eviction-delta-at-oom-mb", default = 10)]
     pub oom_eviction_delta_at_oom_mb: u64,
 
     #[option("kernel.oom.experimental_expand_memory_stall")]
     pub experimental_expand_memory_stall: bool,
 
-    #[option("kernel.oom.hysteresis-seconds")]
+    #[option("kernel.oom.hysteresis-seconds", default = 10)]
     pub oom_hysteresis_seconds: u64,
 
-    #[option("kernel.oom.imminent-oom-delta-mb")]
+    #[option("kernel.oom.imminent-oom-delta-mb", default = 10)]
     pub oom_imminent_oom_delta_mb: u64,
 
-    #[option("kernel.oom.outofmemory-mb")]
+    #[option("kernel.oom.outofmemory-mb", default = 50)]
     pub oom_out_of_memory_threshold_mb: u64,
 
-    #[option("kernel.oom.reboot-timeout-ms")]
+    #[option("kernel.oom.reboot-timeout-ms", default = 50000)]
     pub oom_timeout_ms: u32,
 
-    #[option("kernel.oom.trigger-on-alloc-failure")]
+    #[option("kernel.oom.trigger-on-alloc-failure", default = true)]
     pub oom_trigger_on_alloc_failure: bool,
 
-    #[option("kernel.oom.warning-mb")]
+    #[option("kernel.oom.warning-mb", default = 300)]
     pub oom_warning_threshold_mb: u64,
 
-    #[option("kernel.page-scanner.accessed-scan-interval-ms")]
+    #[option("kernel.page-scanner.accessed-scan-interval-ms", default = 3000)]
     pub page_scanner_accessed_scan_interval_ms: u32,
 
-    #[option("kernel.page-scanner.active-ratio-multiplier")]
+    #[option("kernel.page-scanner.active-ratio-multiplier", default = 2)]
     pub page_scanner_active_ratio_multiplier: u32,
 
-    #[option("kernel.page-scanner.enable-eviction")]
+    #[option("kernel.page-scanner.enable-eviction", default = true)]
     pub page_scanner_enable_eviction: bool,
 
     #[option("kernel.page-scanner.lru-action")]
     pub lru_action: ScannerLruAction,
 
-    #[option("kernel.page-scanner.max-aging-interval-ms")]
+    #[option("kernel.page-scanner.max-aging-interval-ms", default = 15000)]
     pub page_scanner_max_aging_interval_ms: u32,
 
-    #[option("kernel.page-scanner.min-aging-interval-ms")]
+    #[option("kernel.page-scanner.min-aging-interval-ms", default = 2000)]
     pub page_scanner_min_aging_interval_ms: u32,
 
-    #[option("kernel.page-scanner.page-table-eviction-period-ms")]
+    #[option("kernel.page-scanner.page-table-eviction-period-ms", default = 10000)]
     pub page_scanner_page_table_eviction_period_ms: u32,
 
     #[option("kernel.page-scanner.page-table-eviction-policy")]
     pub page_scanner_page_table_eviction_policy: PageTableEvictionPolicy,
 
-    #[option("kernel.page-scanner.start-at-boot")]
+    #[option("kernel.page-scanner.start-at-boot", default = true)]
     pub page_scanner_start_at_boot: bool,
 
-    #[option("kernel.page-scanner.zero-page-scans-per-second")]
+    #[option("kernel.page-scanner.zero-page-scans-per-second", default = 20000)]
     pub page_scanner_zero_page_scans_per_second: u64,
 
     #[option("kernel.persistent-dlog.target-size")]
     pub persistent_dlog_target_size: u32,
 
-    #[option("kernel.phys.backtrace-max")]
+    #[option("kernel.phys.backtrace-max", default = 64)]
     pub phys_backtrace_max: u32,
 
-    #[option("kernel.phys.print-stack-max")]
+    #[option("kernel.phys.print-stack-max", default = 1024)]
     pub phys_print_stack_max: u32,
 
-    #[option("kernel.phys.verbose")]
+    #[option("kernel.phys.verbose", default = true)]
     pub phys_verbose: bool,
 
     #[option("kernel.pmm-checker.action")]
@@ -311,16 +317,16 @@ pub struct BootOptions {
     #[option("kernel.pmm.alloc-random-should-wait")]
     pub pmm_alloc_random_should_wait: bool,
 
-    #[option("kernel.port.max-observers")]
+    #[option("kernel.port.max-observers", default = 50000)]
     pub max_port_observers: u64,
 
-    #[option("kernel.portobserver.reserve-pages")]
+    #[option("kernel.portobserver.reserve-pages", default = 8)]
     pub port_observer_reserve_pages: u64,
 
-    #[option("kernel.portpacket.reserve-pages")]
+    #[option("kernel.portpacket.reserve-pages", default = 1)]
     pub port_packet_reserve_pages: u64,
 
-    #[option("kernel.power.boot-boost")]
+    #[option("kernel.power.boot-boost", default = true)]
     pub power_boot_boost: bool,
 
     #[option("kernel.power.rppm")]
@@ -350,13 +356,13 @@ pub struct BootOptions {
     #[option("kernel.scheduler.enable-new-wakeup-accounting")]
     pub enable_new_wakeup_accounting: bool,
 
-    #[option("kernel.scheduler.fair-demand-weighted-decay")]
+    #[option("kernel.scheduler.fair-demand-weighted-decay", default = true)]
     pub scheduler_fair_demand_weighted_decay: bool,
 
     #[option("kernel.scheduler.fair-placement-affinity")]
     pub scheduler_fair_placement_affinity: FairPlacementAffinity,
 
-    #[option("kernel.scheduler.pi-target-eligibility")]
+    #[option("kernel.scheduler.pi-target-eligibility", default = true)]
     pub scheduler_pi_target_eligibility: bool,
 
     #[option("kernel.scheduler.prefer-little-cpus")]
@@ -371,10 +377,10 @@ pub struct BootOptions {
     #[option("kernel.scheduler.variable-demand-reservation")]
     pub scheduler_variable_demand_reservation: bool,
 
-    #[option("kernel.select")]
+    #[option("kernel.select", default = SmallString::new("zircon"))]
     pub select: SmallString,
 
-    #[option("kernel.select.userboot")]
+    #[option("kernel.select.userboot", default = SmallString::new("userboot"))]
     pub userboot: SmallString,
 
     #[option("kernel.serial")]
@@ -386,7 +392,7 @@ pub struct BootOptions {
     #[option("kernel.shell.script")]
     pub shell_script: SmallString,
 
-    #[option("kernel.smp.ht")]
+    #[option("kernel.smp.ht", default = true)]
     pub smp_ht_enabled: bool,
 
     #[option("kernel.smp.maxcpus")]
@@ -398,22 +404,22 @@ pub struct BootOptions {
     #[option("kernel.test.ram.reserve")]
     pub test_ram_reserve: stdbind::Optional<RamReservation>,
 
-    #[option("kernel.ubsan.action")]
+    #[option("kernel.ubsan.action", default = CheckFailAction::Panic)]
     pub ubsan_action: CheckFailAction,
 
-    #[option("kernel.userpager.overtime_printout_limit")]
+    #[option("kernel.userpager.overtime_printout_limit", default = 4)]
     pub userpager_overtime_printout_limit: u32,
 
-    #[option("kernel.userpager.overtime_timeout_seconds")]
+    #[option("kernel.userpager.overtime_timeout_seconds", default = 300)]
     pub userpager_overtime_timeout_seconds: u64,
 
-    #[option("kernel.userpager.overtime_wait_seconds")]
+    #[option("kernel.userpager.overtime_wait_seconds", default = 20)]
     pub userpager_overtime_wait_seconds: u64,
 
     #[option("kernel.vdso.always_use_next")]
     pub always_use_next_vdso: bool,
 
-    #[option("ktrace.bufsize")]
+    #[option("ktrace.bufsize", default = 32)]
     pub ktrace_bufsize: u32,
 
     #[option("ktrace.grpmask")]
@@ -434,16 +440,16 @@ pub struct BootOptions {
     #[option("test.option.redacted_hex")]
     pub test_redacted_hex: RedactedHex,
 
-    #[option("test.option.smallstring")]
+    #[option("test.option.smallstring", default = SmallString::new("test-default-value"))]
     pub test_smallstring: SmallString,
 
     #[option("test.option.struct")]
     pub test_struct: TestStruct,
 
-    #[option("test.option.uint32")]
+    #[option("test.option.uint32", default = 123)]
     pub test_uint32: u32,
 
-    #[option("test.option.uint64")]
+    #[option("test.option.uint64", default = 456)]
     pub test_uint64: u64,
 
     #[option("vdso.clock_get_force_syscall")]
@@ -469,15 +475,15 @@ pub struct BootOptions {
     pub arm64_disable_spec_mitigations: bool,
 
     #[cfg(target_arch = "aarch64")]
-    #[option("kernel.arm64.enable-asid")]
+    #[option("kernel.arm64.enable-asid", default = true)]
     pub arm64_enable_asid: bool,
 
     #[cfg(target_arch = "aarch64")]
-    #[option("kernel.arm64.event-stream.enable")]
+    #[option("kernel.arm64.event-stream.enable", default = true)]
     pub arm64_event_stream_enabled: bool,
 
     #[cfg(target_arch = "aarch64")]
-    #[option("kernel.arm64.event-stream.freq-hz")]
+    #[option("kernel.arm64.event-stream.freq-hz", default = 10000)]
     pub arm64_event_stream_freq_hz: u32,
 
     #[cfg(target_arch = "aarch64")]
@@ -485,7 +491,7 @@ pub struct BootOptions {
     pub arm64_force_pct: bool,
 
     #[cfg(target_arch = "aarch64")]
-    #[option("kernel.arm64.phys.mmu")]
+    #[option("kernel.arm64.phys.mmu", default = true)]
     pub arm64_phys_mmu: bool,
 
     #[cfg(target_arch = "aarch64")]
@@ -497,15 +503,15 @@ pub struct BootOptions {
     pub arm64_smccc_qcom: bool,
 
     #[cfg(target_arch = "aarch64")]
-    #[option("kernel.arm64.smmu-mode")]
+    #[option("kernel.arm64.smmu-mode", default = SmallString::new("disabled"))]
     pub arm64_smmu_mode: SmallString,
 
     #[cfg(target_arch = "riscv64")]
-    #[option("kernel.riscv64.enable-asid")]
+    #[option("kernel.riscv64.enable-asid", default = true)]
     pub riscv64_enable_asid: bool,
 
     #[cfg(target_arch = "riscv64")]
-    #[option("kernel.riscv64.phys.mmu")]
+    #[option("kernel.riscv64.phys.mmu", default = true)]
     pub riscv64_phys_mmu: bool,
 
     #[cfg(target_arch = "x86_64")]
@@ -513,11 +519,11 @@ pub struct BootOptions {
     pub x86_disable_spec_mitigations: bool,
 
     #[cfg(target_arch = "x86_64")]
-    #[option("kernel.x86.enable_pcid")]
+    #[option("kernel.x86.enable_pcid", default = true)]
     pub x86_enable_pcid: bool,
 
     #[cfg(target_arch = "x86_64")]
-    #[option("kernel.x86.hwp")]
+    #[option("kernel.x86.hwp", default = true)]
     pub x86_hwp: bool,
 
     #[cfg(target_arch = "x86_64")]
@@ -525,7 +531,7 @@ pub struct BootOptions {
     pub x86_hwp_policy: IntelHwpPolicy,
 
     #[cfg(target_arch = "x86_64")]
-    #[option("kernel.x86.md_clear_on_user_return")]
+    #[option("kernel.x86.md_clear_on_user_return", default = true)]
     pub x86_md_clear_on_user_return: bool,
 
     #[cfg(target_arch = "x86_64")]
@@ -533,7 +539,7 @@ pub struct BootOptions {
     pub x86_spec_store_bypass_disable: bool,
 
     #[cfg(target_arch = "x86_64")]
-    #[option("kernel.x86.turbo")]
+    #[option("kernel.x86.turbo", default = true)]
     pub x86_turbo: bool,
 
     #[cfg(target_arch = "x86_64")]
@@ -605,5 +611,11 @@ impl BootOptions {
         // SAFETY: `self` is a valid `BootOptions` with the layout of its C++
         // counterpart (asserted above), which is only read and not retained.
         unsafe { cpp_boot_options_show_all(self) };
+    }
+}
+
+impl Default for BootOptions {
+    fn default() -> Self {
+        Self::new()
     }
 }

@@ -84,6 +84,7 @@ if (toolchain_environment == "kernel") {
     sources = [
       "abi_type_validator.cc",
       "alloc_checker_tests.cc",
+      "boot_options_tests.cc",
       "interrupt_disable_tests.cc",
       "ksync_tests.cc",
       "lock_dep_tests.cc",
@@ -99,6 +100,7 @@ if (toolchain_environment == "kernel") {
       "//zircon/kernel/hypervisor:kernel-tests",
       "//zircon/kernel/lib:kernel-tests",
       "//zircon/kernel/lib/arch",
+      "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/lib/console",
       "//zircon/kernel/lib/crypto",
       "//zircon/kernel/lib/debuglog",
@@ -117,6 +119,7 @@ if (toolchain_environment == "kernel") {
     testonly = true
     sources = [
       "benchmarks.rs",
+      "boot_options_tests.rs",
       "brwlock_tests.rs",
       "cache_tests.rs",
       "clock_tests.rs",

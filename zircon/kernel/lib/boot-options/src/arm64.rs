@@ -9,6 +9,8 @@
 
 use boot_options_macro::check_cpp_layout;
 
+use crate::OptionType;
+
 /// See `kernel.arm64.alternate-vbar`.
 #[check_cpp_layout]
 #[repr(u8)]
@@ -22,6 +24,10 @@ pub enum Arm64AlternateVbar {
     Smccc10,
 }
 
+impl OptionType for Arm64AlternateVbar {
+    const DEFAULT: Self = Self::Auto;
+}
+
 /// See `kernel.arm64.atomics`.
 #[check_cpp_layout]
 #[repr(u8)]
@@ -31,6 +37,10 @@ pub enum Arm64Atomics {
     Llsc,
     Lse,
     LseA55,
+}
+
+impl OptionType for Arm64Atomics {
+    const DEFAULT: Self = Self::Auto;
 }
 
 /// See `kernel.arm64.phys.psci-reset`.
@@ -43,4 +53,8 @@ pub enum Arm64PhysPsciReset {
     Reboot,
     RebootBootloader,
     RebootRecovery,
+}
+
+impl OptionType for Arm64PhysPsciReset {
+    const DEFAULT: Self = Self::Reboot;
 }

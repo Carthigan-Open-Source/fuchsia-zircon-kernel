@@ -16,10 +16,11 @@ use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::parse::{Nothing, Parse, ParseStream};
 use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
 use syn::token::Paren;
 use syn::{
-    Attribute, Field, Fields, Generics, Ident, Item, ItemEnum, ItemStruct, LitStr, Token,
-    Visibility, braced, parenthesized, parse_macro_input,
+    Attribute, Expr, Field, Fields, Generics, Ident, Item, ItemEnum, ItemStruct, LitStr, Token,
+    Visibility, braced, parenthesized, parse_macro_input, parse_quote_spanned,
 };
 
 /// Defines `pub struct BootOptions`.
@@ -28,11 +29,14 @@ use syn::{
 /// `pub`, represent a boot option, and be annotated with
 ///
 /// ```ignore
-/// #[option($name)]
+/// #[option($name (, default = $val)?)]
 /// ```
 ///
 /// where `$name` is the name of the option as spelled on the kernel command
-/// line, which consists of non-empty, `.`-delimited components.
+/// line, which consists of non-empty, `.`-delimited components, and `$val` is
+/// a constant expression giving its default value. The type of each option
+/// must implement `crate::OptionType`. If the default is omitted, it is the
+/// `OptionType::DEFAULT` of the option's type.
 ///
 /// An option is specific to an architecture if its field is subject to
 /// `#[cfg(target_arch = "...")]`, in which case the second `.`-delimited
@@ -45,6 +49,8 @@ use syn::{
 /// arm64, riscv64, and x86 in turn, each architecture's being in alphabetical
 /// order by name.
 ///
+/// The type of each option is statically asserted to implement `OptionType`.
+///
 /// The macro further generates the following:
 ///
 /// ```ignore
@@ -56,6 +62,9 @@ use syn::{
 ///   pub const FOO_BAR_NAME: &'static str = "kernel.foo.bar";
 ///
 ///   ...
+///
+///   /// Returns the boot options with their default values.
+///   pub const fn new() -> Self { ... }
 /// }
 /// ```
 #[proc_macro_attribute]
@@ -338,7 +347,7 @@ impl ToTokens for LayoutChecked {
 
 /// The architectures that a boot option applies to. The order is that in
 /// which options are listed.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Arch {
     /// All of them.
     Common,
@@ -378,6 +387,32 @@ impl Parse for Arch {
     }
 }
 
+/// The arguments of an `#[option($name (, default = $val)?)]` attribute.
+struct OptionArgs {
+    name: LitStr,
+    default: Option<Expr>,
+}
+
+impl Parse for OptionArgs {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let name = input.parse()?;
+        let mut default = None;
+
+        // A trailing comma is permitted after either argument, as when the
+        // attribute is spread across lines.
+        if input.parse::<Option<Token![,]>>()?.is_some() && !input.is_empty() {
+            let key: Ident = input.parse()?;
+            if key != "default" {
+                return Err(syn::Error::new_spanned(key, "expected `default`"));
+            }
+            input.parse::<Token![=]>()?;
+            default = Some(input.parse()?);
+            input.parse::<Option<Token![,]>>()?;
+        }
+        Ok(Self { name, default })
+    }
+}
+
 /// A field of the `BootOptions` struct, which defines a boot option.
 struct BootOption {
     /// The field, less its `#[option]` attribute.
@@ -385,6 +420,9 @@ struct BootOption {
 
     /// The name of the option, as spelled on the kernel command line.
     name: LitStr,
+
+    /// The default value of the option.
+    default: Expr,
 
     /// The architectures that the option applies to.
     arch: Arch,
@@ -397,13 +435,13 @@ impl Parse for BootOption {
             return Err(syn::Error::new_spanned(&field, "boot option fields must be `pub`"));
         }
 
-        let name = {
+        let OptionArgs { name, default } = {
             let (option_attrs, attrs): (Vec<_>, Vec<_>) = mem::take(&mut field.attrs)
                 .into_iter()
                 .partition(|attr| attr.path().is_ident("option"));
             field.attrs = attrs;
             match option_attrs.as_slice() {
-                [attr] => attr.parse_args::<LitStr>()?,
+                [attr] => attr.parse_args::<OptionArgs>()?,
                 [] => {
                     return Err(syn::Error::new_spanned(&field, "missing `#[option]` attribute"));
                 }
@@ -412,6 +450,13 @@ impl Parse for BootOption {
                 }
             }
         };
+
+        // This is attributed to the type of the field so that a failure of
+        // the type to implement `OptionType` points to it.
+        let default = default.unwrap_or_else(|| {
+            let ty = &field.ty;
+            parse_quote_spanned!(ty.span()=> <#ty as crate::OptionType>::DEFAULT)
+        });
 
         let arch = {
             let cfgs: Vec<_> =
@@ -471,7 +516,7 @@ impl Parse for BootOption {
                 "option names must consist of non-empty, `.`-delimited components",
             ));
         }
-        Ok(Self { field, name, arch })
+        Ok(Self { field, name, default, arch })
     }
 }
 
@@ -564,14 +609,46 @@ impl ToTokens for BootOptions {
             }
         });
 
+        let field_defaults = options.iter().map(|option| {
+            let field = option.field.ident.as_ref().expect("a named field");
+            let cfgs = option.field.attrs.iter().filter(|attr| attr.path().is_ident("cfg"));
+            let default = &option.default;
+            quote! {
+                #(#cfgs)*
+                #field: #default
+            }
+        });
+        // The assertion about each option's type, which is attributed to the
+        // type itself so that a failure points to it.
+        let option_type_assertions = options.iter().map(|option| {
+            let cfgs = option.field.attrs.iter().filter(|attr| attr.path().is_ident("cfg"));
+            let ty = &option.field.ty;
+            quote_spanned! {ty.span()=>
+                #(#cfgs)*
+                assert_option_type::<#ty>();
+            }
+        });
+
         tokens.extend(quote! {
             #(#attrs)*
             #vis struct #ident {
                 #options
             }
 
+            const _: () = {
+                const fn assert_option_type<T: crate::OptionType>() {}
+                #(#option_type_assertions)*
+            };
+
             impl #ident {
                 #(#name_consts)*
+
+                /// Returns the boot options with their default values.
+                pub const fn new() -> Self {
+                    Self {
+                        #(#field_defaults,)*
+                    }
+                }
             }
         });
     }
@@ -596,22 +673,26 @@ mod tests {
         let expanded = apply_macro(quote! {
             pub struct BootOptions {
                 /// Docs for `a.a`.
-                #[option("a.a")]
+                #[option("a.a", default = 30)]
                 pub a_a: u8,
 
                 /// Docs for `a.b`.
                 #[option("a.b")]
                 pub a_b: bool,
 
+                /// Docs for `a.c`.
+                #[option("a.c")]
+                pub a_c: Baz,
+
                 /// Docs for `kernel.arm64.b`.
                 #[cfg(target_arch = "aarch64")]
-                #[option("kernel.arm64.b")]
-                pub arm64_b: bool,
+                #[option("kernel.arm64.b", default = Foo::Bar)]
+                pub arm64_b: Foo,
 
                 /// Docs for `kernel.x86.a`.
                 #[cfg(target_arch = "x86_64")]
                 #[option("kernel.x86.a")]
-                pub x86_a: bool,
+                pub x86_a: u64,
             }
         })
         .unwrap();
@@ -623,27 +704,104 @@ mod tests {
                 /// Docs for `a.b`.
                 pub a_b: bool,
 
+                /// Docs for `a.c`.
+                pub a_c: Baz,
+
                 /// Docs for `kernel.arm64.b`.
                 #[cfg(target_arch = "aarch64")]
-                pub arm64_b: bool,
+                pub arm64_b: Foo,
 
                 /// Docs for `kernel.x86.a`.
                 #[cfg(target_arch = "x86_64")]
-                pub x86_a: bool,
+                pub x86_a: u64,
             }
+
+            const _: () = {
+                const fn assert_option_type<T: crate::OptionType>() {}
+                assert_option_type::<u8>();
+                assert_option_type::<bool>();
+                assert_option_type::<Baz>();
+                #[cfg(target_arch = "aarch64")]
+                assert_option_type::<Foo>();
+                #[cfg(target_arch = "x86_64")]
+                assert_option_type::<u64>();
+            };
 
             impl BootOptions {
                 #[doc = "The name of the `a.a` option."]
                 pub const A_A_NAME: &'static str = "a.a";
                 #[doc = "The name of the `a.b` option."]
                 pub const A_B_NAME: &'static str = "a.b";
+                #[doc = "The name of the `a.c` option."]
+                pub const A_C_NAME: &'static str = "a.c";
                 #[doc = "The name of the `kernel.arm64.b` option."]
                 pub const ARM64_B_NAME: &'static str = "kernel.arm64.b";
                 #[doc = "The name of the `kernel.x86.a` option."]
                 pub const X86_A_NAME: &'static str = "kernel.x86.a";
+
+                /// Returns the boot options with their default values.
+                pub const fn new() -> Self {
+                    Self {
+                        a_a: 30,
+                        a_b: <bool as crate::OptionType>::DEFAULT,
+                        a_c: <Baz as crate::OptionType>::DEFAULT,
+                        #[cfg(target_arch = "aarch64")]
+                        arm64_b: Foo::Bar,
+                        #[cfg(target_arch = "x86_64")]
+                        x86_a: <u64 as crate::OptionType>::DEFAULT,
+                    }
+                }
             }
         };
         assert_eq!(expanded.to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn unknown_option_arguments_are_rejected() {
+        let err = apply_macro(quote! {
+            pub struct BootOptions {
+                /// Docs for `foo.bar`.
+                #[option("foo.bar", bogus = 1)]
+                pub foo_bar: u8,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "expected `default`");
+    }
+
+    #[test]
+    fn trailing_commas_in_option_arguments_are_accepted() {
+        for args in [quote! { "foo.bar", }, quote! { "foo.bar", default = 1, }] {
+            apply_macro(quote! {
+                pub struct BootOptions {
+                    /// Docs for `foo.bar`.
+                    #[option(#args)]
+                    pub foo_bar: u8,
+                }
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn malformed_option_arguments_are_rejected() {
+        for (args, message) in [
+            (quote! { "foo.bar", default }, "expected `=`"),
+            (quote! { "foo.bar", default = 1, extra = 2 }, "unexpected token"),
+            (quote! { "foo.bar", default = 1, default = 2 }, "unexpected token"),
+            (quote! { "foo.bar", default = 1,, }, "unexpected token"),
+            (quote! { "foo.bar" default = 1 }, "unexpected token"),
+        ] {
+            let err = apply_macro(quote! {
+                pub struct BootOptions {
+                    /// Docs for `foo.bar`.
+                    #[option(#args)]
+                    pub foo_bar: u8,
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), message, "{args}");
+        }
     }
 
     #[test]

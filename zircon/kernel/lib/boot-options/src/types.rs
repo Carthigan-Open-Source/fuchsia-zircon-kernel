@@ -4,16 +4,44 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! The types of architecture-agnostic boot options, in alphabetical order.
+//! The types of architecture-agnostic boot options, in alphabetical order,
+//! preceded by the `OptionType` trait that all option types implement.
 
 use core::fmt;
 use core::str::Utf8Error;
 
 use boot_options_macro::check_cpp_layout;
 
+/// The type of a boot option.
+pub(crate) trait OptionType: Sized {
+    /// The default value of an option of this type, unless the option
+    /// specifies otherwise.
+    const DEFAULT: Self;
+}
+
+impl OptionType for bool {
+    const DEFAULT: Self = false;
+}
+
+impl OptionType for u8 {
+    const DEFAULT: Self = 0;
+}
+
+impl OptionType for u32 {
+    const DEFAULT: Self = 0;
+}
+
+impl OptionType for u64 {
+    const DEFAULT: Self = 0;
+}
+
 /// A thin wrapper around [`stdbind::Optional`] for which "auto" parses as
 /// the empty value, indicating some context-defined default value.
 pub type AutoOr<T> = stdbind::Optional<T>;
+
+impl<T: OptionType> OptionType for AutoOr<T> {
+    const DEFAULT: Self = Self::None;
+}
 
 /// See `kernel.pmm-checker.action` and `kernel.ubsan.action`.
 #[check_cpp_layout]
@@ -22,6 +50,10 @@ pub type AutoOr<T> = stdbind::Optional<T>;
 pub enum CheckFailAction {
     Oops,
     Panic,
+}
+
+impl OptionType for CheckFailAction {
+    const DEFAULT: Self = Self::Oops;
 }
 
 /// See `kernel.pmm-checker.enable`.
@@ -34,6 +66,10 @@ pub enum CheckerEnable {
     Auto,
 }
 
+impl OptionType for CheckerEnable {
+    const DEFAULT: Self = Self::False;
+}
+
 /// See `kernel.compression.storage-strategy`.
 #[check_cpp_layout]
 #[repr(u8)]
@@ -41,6 +77,10 @@ pub enum CheckerEnable {
 pub enum CompressionStorageStrategy {
     None,
     Slot,
+}
+
+impl OptionType for CompressionStorageStrategy {
+    const DEFAULT: Self = Self::None;
 }
 
 /// See `kernel.compression.strategy`.
@@ -52,6 +92,10 @@ pub enum CompressionStrategy {
     Lz4,
 }
 
+impl OptionType for CompressionStrategy {
+    const DEFAULT: Self = Self::None;
+}
+
 /// See `kernel.entropy-test.src`.
 #[check_cpp_layout]
 #[repr(u8)]
@@ -60,6 +104,13 @@ pub enum EntropyTestSource {
     HwRng,
     JitterEntropy,
 }
+
+impl OptionType for EntropyTestSource {
+    const DEFAULT: Self = Self::HwRng;
+}
+
+/// See `kernel.entropy-test.len`.
+pub const MAX_ENTROPY_LENGTH: u64 = 1 << 20;
 
 /// See `kernel.scheduler.fair-placement-affinity`.
 #[check_cpp_layout]
@@ -72,6 +123,10 @@ pub enum FairPlacementAffinity {
     QueueTime,
 }
 
+impl OptionType for FairPlacementAffinity {
+    const DEFAULT: Self = Self::Idle;
+}
+
 /// See `kernel.oom.behavior`.
 #[check_cpp_layout]
 #[repr(u8)]
@@ -79,6 +134,10 @@ pub enum FairPlacementAffinity {
 pub enum OomBehavior {
     Reboot,
     JobKill,
+}
+
+impl OptionType for OomBehavior {
+    const DEFAULT: Self = Self::Reboot;
 }
 
 /// See `kernel.page-scanner.page-table-eviction-policy`.
@@ -91,6 +150,10 @@ pub enum PageTableEvictionPolicy {
     Always,
 }
 
+impl OptionType for PageTableEvictionPolicy {
+    const DEFAULT: Self = Self::Always;
+}
+
 /// See `kernel.test.ram.reserve`.
 #[check_cpp_layout]
 #[repr(C)]
@@ -98,6 +161,10 @@ pub enum PageTableEvictionPolicy {
 pub struct RamReservation {
     pub paddr: stdbind::Optional<u64>,
     pub size: u64,
+}
+
+impl OptionType for stdbind::Optional<RamReservation> {
+    const DEFAULT: Self = Self::None;
 }
 
 /// Used for passing in secure random bits as ASCII hex digits. As a special
@@ -128,6 +195,10 @@ impl PartialEq for RedactedHex {
     }
 }
 
+impl OptionType for RedactedHex {
+    const DEFAULT: Self = Self { hex: SmallString::DEFAULT, len: 0 };
+}
+
 /// See `kernel.root-job.behavior`.
 #[check_cpp_layout]
 #[repr(u8)]
@@ -138,6 +209,10 @@ pub enum RootJobBehavior {
     Bootloader,
     Recovery,
     Shutdown,
+}
+
+impl OptionType for RootJobBehavior {
+    const DEFAULT: Self = Self::Reboot;
 }
 
 /// See `kernel.page-scanner.lru-action`.
@@ -151,6 +226,10 @@ pub enum ScannerLruAction {
     EvictAndCompress,
 }
 
+impl OptionType for ScannerLruAction {
+    const DEFAULT: Self = Self::None;
+}
+
 /// See `kernel.enable-serial-syscalls`.
 #[check_cpp_layout]
 #[repr(u8)]
@@ -159,6 +238,10 @@ pub enum SerialDebugSyscalls {
     Disabled,
     Enabled,
     OutputOnly,
+}
+
+impl OptionType for SerialDebugSyscalls {
+    const DEFAULT: Self = Self::Disabled;
 }
 
 /// Holds a C string that, as the value of an option of this type, has a NUL
@@ -172,7 +255,30 @@ pub enum SerialDebugSyscalls {
 #[derive(Clone, Debug, Eq)]
 pub struct SmallString([u8; 160]);
 
+impl PartialEq for SmallString {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes_until_nul() == other.bytes_until_nul()
+    }
+}
+
+impl OptionType for SmallString {
+    const DEFAULT: Self = Self::new("");
+}
+
 impl SmallString {
+    /// Returns the string with the given contents. Should those contain a
+    /// NUL, the string held ends at the first one.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the contents do not leave room for the NUL terminator.
+    pub const fn new(contents: &str) -> Self {
+        assert!(contents.len() < size_of::<Self>());
+        let mut bytes = [0; size_of::<Self>()];
+        bytes.split_at_mut(contents.len()).0.copy_from_slice(contents.as_bytes());
+        Self(bytes)
+    }
+
     /// Returns the string held, which is the content up to the first NUL
     /// terminator (or that of the entire buffer if there is none), or an
     /// error if that is not valid UTF-8.
@@ -191,12 +297,6 @@ impl SmallString {
     }
 }
 
-impl PartialEq for SmallString {
-    fn eq(&self, other: &Self) -> bool {
-        self.bytes_until_nul() == other.bytes_until_nul()
-    }
-}
-
 /// See `test.option.enum`.
 #[check_cpp_layout]
 #[repr(i32)]
@@ -207,10 +307,63 @@ pub enum TestEnum {
     Value2,
 }
 
+impl OptionType for TestEnum {
+    const DEFAULT: Self = Self::Default;
+}
+
 /// See `test.option.struct`.
 #[check_cpp_layout]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TestStruct {
     pub present: bool,
+}
+
+impl OptionType for TestStruct {
+    const DEFAULT: Self = Self { present: false };
+}
+
+impl OptionType for uart::all::Config {
+    const DEFAULT: Self = Self::NULL;
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+
+    #[test]
+    fn small_string_new() {
+        let empty = SmallString::new("");
+        assert_eq!(empty.0, [0; 160]);
+        assert_eq!(empty.to_str(), Ok(""));
+
+        // The bytes after the contents are zero-filled.
+        let abc = SmallString::new("abc");
+        assert_eq!(&abc.0[..3], b"abc");
+        assert_eq!(abc.0[3..], [0; 157]);
+        assert_eq!(abc.to_str(), Ok("abc"));
+
+        // The longest contents leave only the last byte for the NUL
+        // terminator.
+        let longest = "x".repeat(159);
+        let string = SmallString::new(&longest);
+        assert_eq!(string.0[..159], *longest.as_bytes());
+        assert_eq!(string.0[159], 0);
+        assert_eq!(string.to_str(), Ok(longest.as_str()));
+    }
+
+    #[test]
+    #[should_panic]
+    fn small_string_new_panics_without_room_for_nul() {
+        let _ = SmallString::new(&"x".repeat(160));
+    }
+
+    #[test]
+    fn small_string_new_ends_at_first_nul() {
+        let string = SmallString::new("a\0b");
+        assert_eq!(string.to_str(), Ok("a"));
+        assert_eq!(string, SmallString::new("a"));
+    }
 }

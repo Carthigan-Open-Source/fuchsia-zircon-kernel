@@ -9,6 +9,8 @@
 
 use boot_options_macro::check_cpp_layout;
 
+use crate::OptionType;
+
 /// See `kernel.x86.hwp_policy`.
 #[check_cpp_layout]
 #[repr(u8)]
@@ -31,6 +33,10 @@ pub enum IntelHwpPolicy {
     StablePerformance,
 }
 
+impl OptionType for IntelHwpPolicy {
+    const DEFAULT: Self = Self::BiosSpecified;
+}
+
 /// See `kernel.x86.wallclock`.
 #[check_cpp_layout]
 #[repr(u8)]
@@ -40,4 +46,8 @@ pub enum X86WallclockType {
     Tsc,
     Pit,
     Hpet,
+}
+
+impl OptionType for X86WallclockType {
+    const DEFAULT: Self = Self::AutoDetect;
 }
