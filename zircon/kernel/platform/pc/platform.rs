@@ -252,7 +252,11 @@ fn traverse_topology(_level: init::LkInitLevel) {
     let mut max_cpus =
         Option::from(BootOptions::get().smp_max_cpus).map_or(SMP_MAX_CPUS, |n: u32| n as usize);
     if max_cpus > SMP_MAX_CPUS || max_cpus == 0 {
-        kprint!("invalid kernel.smp.maxcpus value, defaulting to {}\n", SMP_MAX_CPUS);
+        kprint!(
+            "invalid {:s} value, defaulting to {}\n",
+            BootOptions::SMP_MAX_CPUS_NAME,
+            SMP_MAX_CPUS
+        );
         max_cpus = SMP_MAX_CPUS;
     }
 

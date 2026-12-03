@@ -472,7 +472,7 @@ pub unsafe fn arch_init() {
     let max_cpus = arch_max_num_cpus();
     let mut cmdline_max_cpus = Option::from(BootOptions::get().smp_max_cpus).unwrap_or(max_cpus);
     if cmdline_max_cpus > max_cpus || cmdline_max_cpus == 0 {
-        kprintln!("invalid kernel.smp.maxcpus value, defaulting to {}", max_cpus);
+        kprintln!("invalid {:s} value, defaulting to {}", BootOptions::SMP_MAX_CPUS_NAME, max_cpus);
         cmdline_max_cpus = max_cpus;
     }
 

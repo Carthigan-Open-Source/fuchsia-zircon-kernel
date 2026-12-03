@@ -27,8 +27,6 @@ use zx_status::Status;
 
 zr::static_assert_size_and_align!(DcfgGeneric32Watchdog, 64, 8);
 
-const FORCE_WATCHDOG_DISABLED_NAME: &str = "kernel.force-watchdog-disabled";
-
 /// Timer callback invoked when the periodic watchdog pet timer expires.
 ///
 /// # Safety
@@ -229,13 +227,13 @@ impl GenericWatchdog32Inner {
                 dprintf!(
                     INFO,
                     "WDT: {} was set, watchdog was force-disabled\n",
-                    FORCE_WATCHDOG_DISABLED_NAME
+                    BootOptions::FORCE_WATCHDOG_DISABLED_NAME
                 );
             } else {
                 dprintf!(
                     INFO,
                     "WDT: {} was set, but the watchdog cannot be disabled.  It is currently {}.\n",
-                    FORCE_WATCHDOG_DISABLED_NAME,
+                    BootOptions::FORCE_WATCHDOG_DISABLED_NAME,
                     if self.is_enabled { "enabled" } else { "disabled" }
                 );
             }

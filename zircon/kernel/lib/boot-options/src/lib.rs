@@ -36,12 +36,24 @@ use boot_options_macro::{boot_options, check_cpp_layout};
 /// and the architecture-specific `.inc` files beside it.
 ///
 /// Each field is annotated with `#[option($name)]`, which gives the name of
-/// the option as spelled on the kernel command line. An option specific to an
-/// architecture is named `*.$arch.*` and its field `$arch_*`. The options
-/// common to all architectures are listed first, in alphabetical order by
-/// name; they are followed by those specific to each architecture in turn,
-/// which are also in alphabetical order by name. `#[boot_options]` enforces
-/// all of this.
+/// the option as spelled on the kernel command line.
+///
+/// An option specific to an architecture must have its name and field of the
+/// forms `*.$arch.*` and `$arch_*`, respectively. The options common to all
+/// architectures are listed first, in alphabetical order by name; they are
+/// followed by those specific to each architecture in turn, which are also in
+/// alphabetical order by name. `#[boot_options]` enforces all of this.
+///
+/// The macro further generates the following:
+///
+/// ```ignore
+/// impl BootOptions {
+///   /// Associated option name constant, where `FOO_BAR` is the all-caps
+///   /// version of the associated field name `foo_bar`.
+///   pub const FOO_BAR_NAME: &'static str = "kernel.foo.bar";
+///   ...
+/// }
+/// ```
 #[boot_options]
 #[check_cpp_layout]
 #[repr(C)]
@@ -595,9 +607,3 @@ impl BootOptions {
         unsafe { cpp_boot_options_show_all(self) };
     }
 }
-
-/// See `kernel.page-scanner.enable-eviction`.
-pub const PAGE_SCANNER_ENABLE_EVICTION_NAME: &str = "kernel.page-scanner.enable-eviction";
-
-/// See `kernel.pmm-checker.fill-size`.
-pub const PMM_CHECKER_FILL_SIZE_NAME: &str = "kernel.pmm-checker.fill-size";

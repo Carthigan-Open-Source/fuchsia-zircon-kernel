@@ -472,8 +472,9 @@ impl VmCompression {
                 ^ (boot_options.compression_storage_strategy == CompressionStorageStrategy::None)
             {
                 kprintln!(
-                    "ERROR: Exactly one of kernel.compression.strategy and \
-                     kernel.compression.storage-strategy was defined"
+                    "ERROR: Exactly one of {:s} and {:s} was defined",
+                    BootOptions::COMPRESSION_STRATEGY_NAME,
+                    BootOptions::COMPRESSION_STORAGE_STRATEGY_NAME
                 );
             }
             return None;
@@ -495,7 +496,7 @@ impl VmCompression {
         };
 
         if boot_options.compression_threshold == 0 || boot_options.compression_threshold > 100 {
-            panic!("ERROR: kernel.compression.threshold must be between 1 and 100");
+            panic!("ERROR: {} must be between 1 and 100", BootOptions::COMPRESSION_THRESHOLD_NAME);
         }
 
         let threshold: u32 = (page::SIZE as u32) * boot_options.compression_threshold / 100u32;

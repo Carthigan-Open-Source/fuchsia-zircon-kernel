@@ -895,7 +895,7 @@ fn pc_init_timer(_level: init::LkInitLevel) {
             }
         } else {
             if force_wallclock && BootOptions::get().x86_wallclock != X86WallclockType::Pit {
-                panic!("Could not satisfy kernel.x86.wallclock choice\n");
+                panic!("Could not satisfy {} choice\n", BootOptions::X86_WALLCLOCK_NAME);
             }
 
             // Set up our wall clock to pit, and stash the initial

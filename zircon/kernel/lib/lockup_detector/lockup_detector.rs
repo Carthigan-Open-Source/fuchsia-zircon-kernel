@@ -896,8 +896,8 @@ pub unsafe fn lockup_init() {
     {
         dprintf!(
             INFO,
-            "lockup_detector: WARNING: kernel.lockup-detector.fair-starvation-threshold-ms is \
-             shorter than the heartbeat period; using {} ms\n",
+            "lockup_detector: WARNING: {} is shorter than the heartbeat period; using {} ms\n",
+            BootOptions::LOCKUP_DETECTOR_FAIR_STARVATION_THRESHOLD_MS_NAME,
             threshold_ms
         );
     }

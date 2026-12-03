@@ -232,13 +232,18 @@ pub fn validate_smmu_mode_string(mode_string: &str) -> bool {
 /// function is diagnostic only.
 pub fn warn_on_invalid_boot_options() {
     let Ok(mode) = boot_options::BootOptions::get().arm64_smmu_mode.to_str() else {
-        debug::dprintf!(INFO, "WARNING - kernel.arm64.smmu-mode string is not valid UTF-8\n");
+        debug::dprintf!(
+            INFO,
+            "WARNING - {} string is not valid UTF-8\n",
+            boot_options::BootOptions::ARM64_SMMU_MODE_NAME
+        );
         return;
     };
     if !validate_smmu_mode_string(mode) {
         debug::dprintf!(
             INFO,
-            "WARNING - Parse errors present in kernel.arm64.smmu-mode string \"{}\"\n",
+            "WARNING - Parse errors present in {} string \"{}\"\n",
+            boot_options::BootOptions::ARM64_SMMU_MODE_NAME,
             super::EscapedName::new(mode.as_bytes())
         );
     }

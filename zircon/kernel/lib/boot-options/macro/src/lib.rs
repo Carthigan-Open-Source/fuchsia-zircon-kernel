@@ -12,7 +12,8 @@ use std::mem;
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{ToTokens, quote, quote_spanned};
+use quote::{ToTokens, format_ident, quote, quote_spanned};
+use syn::ext::IdentExt;
 use syn::parse::{Nothing, Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::token::Paren;
@@ -21,9 +22,10 @@ use syn::{
     Visibility, braced, parenthesized, parse_macro_input,
 };
 
-/// Defines the `BootOptions` struct.
+/// Defines `pub struct BootOptions`.
 ///
-/// Each field represents a boot option and must be annotated with
+/// The item must be named `BootOptions` and be `pub`, and each field must be
+/// `pub`, represent a boot option, and be annotated with
 ///
 /// ```ignore
 /// #[option($name)]
@@ -42,6 +44,20 @@ use syn::{
 /// architectures, in alphabetical order by name; then those specific to
 /// arm64, riscv64, and x86 in turn, each architecture's being in alphabetical
 /// order by name.
+///
+/// The macro further generates the following:
+///
+/// ```ignore
+/// impl BootOptions {
+///   /// Associated option name constant, where `FOO_BAR` is the all-caps
+///   /// version of the associated field name `foo_bar`. This constant is
+///   /// only of diagnostic value, so it is generated regardless of any
+///   /// cfg-gating that might have annotated the option.
+///   pub const FOO_BAR_NAME: &'static str = "kernel.foo.bar";
+///
+///   ...
+/// }
+/// ```
 #[proc_macro_attribute]
 pub fn boot_options(attr: TokenStream, item: TokenStream) -> TokenStream {
     let Nothing = parse_macro_input!(attr as Nothing);
@@ -377,6 +393,9 @@ struct BootOption {
 impl Parse for BootOption {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut field = input.call(Field::parse_named)?;
+        if !matches!(field.vis, Visibility::Public(_)) {
+            return Err(syn::Error::new_spanned(&field, "boot option fields must be `pub`"));
+        }
 
         let name = {
             let (option_attrs, attrs): (Vec<_>, Vec<_>) = mem::take(&mut field.attrs)
@@ -436,7 +455,9 @@ impl Parse for BootOption {
         // options across the groups share a name.
         if arch == Arch::Common
             && let Some(second) = val.split('.').nth(1)
-            && [Arch::Arm64, Arch::Riscv64, Arch::X86].iter().any(|arch| arch.name() == Some(second))
+            && [Arch::Arm64, Arch::Riscv64, Arch::X86]
+                .iter()
+                .any(|arch| arch.name() == Some(second))
         {
             return Err(syn::Error::new_spanned(
                 &name,
@@ -478,9 +499,19 @@ struct BootOptions {
 impl Parse for BootOptions {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let attrs = input.call(Attribute::parse_outer)?;
-        let vis = input.parse()?;
-        input.parse::<Token![struct]>()?;
-        let ident = input.parse()?;
+        let vis: Visibility = input.parse()?;
+        let struct_token = input.parse::<Token![struct]>()?;
+        if !matches!(vis, Visibility::Public(_)) {
+            return Err(if matches!(vis, Visibility::Inherited) {
+                syn::Error::new_spanned(struct_token, "`BootOptions` must be `pub`")
+            } else {
+                syn::Error::new_spanned(vis, "`BootOptions` must be `pub`")
+            });
+        }
+        let ident: Ident = input.parse()?;
+        if ident != "BootOptions" {
+            return Err(syn::Error::new_spanned(&ident, "expected `struct BootOptions`"));
+        }
         let content;
         braced!(content in input);
         let options = content.parse_terminated(BootOption::parse, Token![,])?;
@@ -517,10 +548,30 @@ impl Parse for BootOptions {
 impl ToTokens for BootOptions {
     fn to_tokens(&self, tokens: &mut TokenStream2) {
         let Self { attrs, vis, ident, options } = self;
+
+        let name_consts = options.iter().map(|option| {
+            let field = option.field.ident.as_ref().expect("a named field");
+            let const_ident = format_ident!(
+                "{}_NAME",
+                field.unraw().to_string().to_uppercase(),
+                span = field.span(),
+            );
+            let name = &option.name;
+            let doc = format!("The name of the `{}` option.", name.value());
+            quote! {
+                #[doc = #doc]
+                pub const #const_ident: &'static str = #name;
+            }
+        });
+
         tokens.extend(quote! {
             #(#attrs)*
             #vis struct #ident {
                 #options
+            }
+
+            impl #ident {
+                #(#name_consts)*
             }
         });
     }
@@ -580,6 +631,17 @@ mod tests {
                 #[cfg(target_arch = "x86_64")]
                 pub x86_a: bool,
             }
+
+            impl BootOptions {
+                #[doc = "The name of the `a.a` option."]
+                pub const A_A_NAME: &'static str = "a.a";
+                #[doc = "The name of the `a.b` option."]
+                pub const A_B_NAME: &'static str = "a.b";
+                #[doc = "The name of the `kernel.arm64.b` option."]
+                pub const ARM64_B_NAME: &'static str = "kernel.arm64.b";
+                #[doc = "The name of the `kernel.x86.a` option."]
+                pub const X86_A_NAME: &'static str = "kernel.x86.a";
+            }
         };
         assert_eq!(expanded.to_string(), expected.to_string());
     }
@@ -587,7 +649,7 @@ mod tests {
     #[test]
     fn missing_option_attributes_are_rejected() {
         let err = apply_macro(quote! {
-            struct BootOptions {
+            pub struct BootOptions {
                 /// Docs for `foo.bar`.
                 #[option("foo.bar")]
                 pub foo_bar: u8,
@@ -603,7 +665,7 @@ mod tests {
     #[test]
     fn duplicate_option_attributes_are_rejected() {
         let err = apply_macro(quote! {
-            struct BootOptions {
+            pub struct BootOptions {
                 /// Docs for `foo.bar`.
                 #[option("foo.bar")]
                 #[option("foo.baz")]
@@ -617,7 +679,7 @@ mod tests {
     #[test]
     fn unordered_options_are_rejected() {
         let err = apply_macro(quote! {
-            struct BootOptions {
+            pub struct BootOptions {
                 /// Docs for `foo.baz`.
                 #[option("foo.baz")]
                 pub foo_baz: u8,
@@ -637,7 +699,7 @@ mod tests {
     #[test]
     fn repeated_options_are_rejected() {
         let err = apply_macro(quote! {
-            struct BootOptions {
+            pub struct BootOptions {
                 /// Docs for `foo.bar`.
                 #[option("foo.bar")]
                 pub foo_bar: u8,
@@ -657,7 +719,7 @@ mod tests {
     #[test]
     fn unordered_architecture_specific_options_are_rejected() {
         let err = apply_macro(quote! {
-            struct BootOptions {
+            pub struct BootOptions {
                 /// Docs for `foo.bar`.
                 #[option("foo.bar")]
                 pub foo_bar: u8,
@@ -683,7 +745,7 @@ mod tests {
     #[test]
     fn architecture_specific_options_are_named_by_second_component() {
         apply_macro(quote! {
-            struct BootOptions {
+            pub struct BootOptions {
                 /// Docs for `foo.x86.bar`.
                 #[cfg(target_arch = "x86_64")]
                 #[option("foo.x86.bar")]
@@ -696,7 +758,7 @@ mod tests {
     #[test]
     fn misnamed_architecture_specific_fields_are_rejected() {
         let err = apply_macro(quote! {
-            struct BootOptions {
+            pub struct BootOptions {
                 /// Docs for `kernel.x86.foo`.
                 #[cfg(target_arch = "x86_64")]
                 #[option("kernel.x86.foo")]
@@ -718,7 +780,7 @@ mod tests {
                 format!("kernel.{arch}."),
             ] {
                 let err = apply_macro(quote! {
-                    struct BootOptions {
+                    pub struct BootOptions {
                         /// Docs for `kernel.foo`.
                         #[cfg(target_arch = #target_arch)]
                         #[option(#bad_name)]
@@ -739,7 +801,7 @@ mod tests {
         for arch in ["arm64", "riscv64", "x86"] {
             let name = format!("kernel.{arch}.foo");
             let err = apply_macro(quote! {
-                struct BootOptions {
+                pub struct BootOptions {
                     /// Docs for `kernel.$arch.foo`.
                     #[option(#name)]
                     pub foo: u8,
@@ -759,7 +821,7 @@ mod tests {
 
         for bad_name in ["", ".foo", "foo.", "kernel..foo"] {
             let err = apply_macro(quote! {
-                struct BootOptions {
+                pub struct BootOptions {
                     /// Docs for `foo`.
                     #[option(#bad_name)]
                     pub foo: u8,
@@ -771,7 +833,7 @@ mod tests {
 
         for bad_name in ["kernel.x86.foo.", "kernel.x86.foo..bar"] {
             let err = apply_macro(quote! {
-                struct BootOptions {
+                pub struct BootOptions {
                     /// Docs for `kernel.x86.foo`.
                     #[cfg(target_arch = "x86_64")]
                     #[option(#bad_name)]
@@ -786,7 +848,7 @@ mod tests {
     #[test]
     fn unsupported_cfgs_are_rejected() {
         let err = apply_macro(quote! {
-            struct BootOptions {
+            pub struct BootOptions {
                 /// Docs for `kernel.foo`.
                 #[cfg(feature = "foo")]
                 #[option("kernel.foo")]
@@ -800,7 +862,7 @@ mod tests {
     #[test]
     fn unsupported_architectures_are_rejected() {
         let err = apply_macro(quote! {
-            struct BootOptions {
+            pub struct BootOptions {
                 /// Docs for `kernel.arm.foo`.
                 #[cfg(target_arch = "arm")]
                 #[option("kernel.arm.foo")]
@@ -817,7 +879,7 @@ mod tests {
     #[test]
     fn common_options_after_architecture_specific_ones_are_rejected() {
         let err = apply_macro(quote! {
-            struct BootOptions {
+            pub struct BootOptions {
                 /// Docs for `kernel.x86.a`.
                 #[cfg(target_arch = "x86_64")]
                 #[option("kernel.x86.a")]
@@ -835,7 +897,7 @@ mod tests {
     #[test]
     fn unordered_architectures_are_rejected() {
         let err = apply_macro(quote! {
-            struct BootOptions {
+            pub struct BootOptions {
                 /// Docs for `kernel.x86.a`.
                 #[cfg(target_arch = "x86_64")]
                 #[option("kernel.x86.a")]
@@ -854,7 +916,7 @@ mod tests {
     #[test]
     fn noncontiguous_architecture_specific_options_are_rejected() {
         let err = apply_macro(quote! {
-            struct BootOptions {
+            pub struct BootOptions {
                 /// Docs for `kernel.arm64.a`.
                 #[cfg(target_arch = "aarch64")]
                 #[option("kernel.arm64.a")]
@@ -873,6 +935,38 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.to_string(), UNGROUPED);
+    }
+
+    #[test]
+    fn non_pub_struct_is_rejected() {
+        for item in [quote! { struct BootOptions {} }, quote! { pub(crate) struct BootOptions {} }]
+        {
+            let err = apply_macro(item).unwrap_err();
+            assert_eq!(err.to_string(), "`BootOptions` must be `pub`");
+        }
+    }
+
+    #[test]
+    fn wrong_struct_name_is_rejected() {
+        let err = apply_macro(quote! {
+            pub struct OtherOptions {}
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "expected `struct BootOptions`");
+    }
+
+    #[test]
+    fn non_pub_option_field_is_rejected() {
+        for field in [quote! { foo_bar: u8 }, quote! { pub(crate) foo_bar: u8 }] {
+            let err = apply_macro(quote! {
+                pub struct BootOptions {
+                    #[option("foo.bar")]
+                    #field,
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), "boot option fields must be `pub`");
+        }
     }
 
     #[test]

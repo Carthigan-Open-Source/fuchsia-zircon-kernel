@@ -329,7 +329,8 @@ fn init_topology(_level: init::LkInitLevel) {
         Option::from(BootOptions::get().smp_max_cpus).map_or(SMP_MAX_CPUS, |n: u32| n as usize);
     if max_cpus > SMP_MAX_CPUS || max_cpus == 0 {
         kprint!(
-            "SMP: invalid kernel.smp.maxcpus value ({}), clamping to {}\n",
+            "SMP: invalid {:s} value ({}), clamping to {}\n",
+            BootOptions::SMP_MAX_CPUS_NAME,
             max_cpus,
             SMP_MAX_CPUS
         );

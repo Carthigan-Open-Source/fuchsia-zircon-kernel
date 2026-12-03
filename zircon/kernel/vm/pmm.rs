@@ -333,7 +333,7 @@ pub unsafe fn pmm_checker_init_from_cmdline() {
         if !PmmChecker::is_valid_fill_size(fill_size) {
             kprint!(
                 "PMM: value from {:s} is invalid ({}), using kPageSize instead\n",
-                boot_options::PMM_CHECKER_FILL_SIZE_NAME,
+                BootOptions::PMM_CHECKER_FILL_SIZE_NAME,
                 fill_size
             );
             fill_size = page::SIZE;

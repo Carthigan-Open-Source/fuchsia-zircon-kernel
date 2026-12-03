@@ -932,7 +932,7 @@ pub unsafe fn uart_driver_handoff_early(serial: &uart_all_Driver) {
             // SAFETY: `buffer` is valid for writes of `buffer.len()` bytes.
             let len = unsafe { cpp_uart_unparse(buffer.as_mut_ptr().cast(), buffer.len()) };
             let unparsed = core::str::from_utf8(&buffer[..len]).unwrap_or("");
-            dprintf!(INFO, "UART: Selected driver kernel.serial={}\n", unparsed);
+            dprintf!(INFO, "UART: Selected driver {}={}\n", BootOptions::SERIAL_NAME, unparsed);
         }
     }
 }

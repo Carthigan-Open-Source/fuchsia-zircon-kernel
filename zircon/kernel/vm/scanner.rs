@@ -591,7 +591,7 @@ fn scanner_init_func(_level: init::LkInitLevel) {
         assert!(status.is_ok(), "status: {}", status.err().unwrap().into_raw());
         if BootOptions::get().random_debug_compress {
             pmm::page_queues().start_debug_compressor();
-            kprintln!("scanner: kernel.compression.random-debug-compress enabled");
+            kprintln!("scanner: {:s} enabled", BootOptions::RANDOM_DEBUG_COMPRESS_NAME);
         }
     } else {
         // It is an error to set the random-debug-compress option if no compression was specified.
@@ -705,7 +705,7 @@ unsafe extern "C" fn cmd_scanner(
         if !pmm::evictor().is_eviction_enabled() {
             kprintln!(
                 "{:s} is false, reclamation request will have no effect",
-                boot_options::PAGE_SCANNER_ENABLE_EVICTION_NAME
+                BootOptions::PAGE_SCANNER_ENABLE_EVICTION_NAME
             );
         }
         let mut eviction_level = EvictionLevel::IncludeNewest;
