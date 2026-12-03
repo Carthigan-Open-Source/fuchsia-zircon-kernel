@@ -329,12 +329,16 @@ std::string Record::ToString() const {
       ss << "Blob(name: " << GetBlob().name << ", size: " << GetBlob().blob_size
          << ", preview: " << PreviewBlobData<8, 8>(GetBlob().blob, GetBlob().blob_size) << ")";
       return ss.str();
-    case RecordType::kKernelObject:
-      ss << "KernelObject(koid: " << GetKernelObject().koid
-         << ", type: " << ObjectTypeToString(GetKernelObject().object_type) << ", name: \""
-         << GetKernelObject().name << "\", " << FormatArgumentList(GetKernelObject().arguments)
-         << ")";
+    case RecordType::kKernelObject: {
+      const auto& kobj = GetKernelObject();
+      ss << "KernelObject(koid: " << kobj.koid << ", type: " << ObjectTypeToString(kobj.object_type)
+         << ", name: \"" << kobj.name << "\", " << FormatArgumentList(kobj.arguments);
+      if (kobj.timestamp.has_value()) {
+        ss << ", ts: " << *kobj.timestamp;
+      }
+      ss << ")";
       return ss.str();
+    }
     case RecordType::kScheduler:
       if (GetSchedulerEvent().type() == SchedulerEventType::kLegacyContextSwitch) {
         auto& context_switch = GetSchedulerEvent().legacy_context_switch();

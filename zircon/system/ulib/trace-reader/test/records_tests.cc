@@ -781,10 +781,37 @@ TEST(TraceRecords, Record) {
     EXPECT_TRUE(r.GetKernelObject().arguments[1].name() == "arg2");
     EXPECT_EQ(-3.14, r.GetKernelObject().arguments[1].value().GetDouble());
 
+    EXPECT_FALSE(r.GetKernelObject().timestamp.has_value());
     EXPECT_EQ(
         "KernelObject(koid: 123, type: vmo, name: \"name\", "
         "{arg1: int32(11), arg2: double(-3.140000)})",
         r.ToString());
+  }
+
+  // kernel object with timestamp
+
+  {
+    std::vector<trace::Argument> args;
+    args.emplace_back("arg1", trace::ArgumentValue::MakeInt32(11));
+
+    trace::Record r(
+        trace::Record::KernelObject{123, ZX_OBJ_TYPE_PROCESS, "proc", std::move(args), 98765});
+    EXPECT_EQ(trace::RecordType::kKernelObject, r.type());
+    ASSERT_TRUE(r.GetKernelObject().timestamp.has_value());
+    EXPECT_EQ(98765, *r.GetKernelObject().timestamp);
+    EXPECT_EQ(
+        "KernelObject(koid: 123, type: process, name: \"proc\", {arg1: int32(11)}, ts: 98765)",
+        r.ToString());
+
+    trace::Record m(std::move(r));
+    ASSERT_TRUE(m.GetKernelObject().timestamp.has_value());
+    EXPECT_EQ(98765, *m.GetKernelObject().timestamp);
+
+    trace::Record zero_ts(trace::Record::KernelObject{456, ZX_OBJ_TYPE_THREAD, "thr", {}, 0});
+    ASSERT_TRUE(zero_ts.GetKernelObject().timestamp.has_value());
+    EXPECT_EQ(0, *zero_ts.GetKernelObject().timestamp);
+    EXPECT_EQ("KernelObject(koid: 456, type: thread, name: \"thr\", {}, ts: 0)",
+              zero_ts.ToString());
   }
 
   // legacy context switch

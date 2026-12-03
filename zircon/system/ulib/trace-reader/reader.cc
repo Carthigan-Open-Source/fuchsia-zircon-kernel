@@ -486,6 +486,7 @@ bool TraceReader::ReadKernelObjectRecord(Chunk& record, RecordHeader header) {
   auto object_type = KernelObjectRecordFields::ObjectType::Get<zx_obj_type_t>(header);
   auto name_ref = KernelObjectRecordFields::NameStringRef::Get<trace_encoded_string_ref_t>(header);
   auto argument_count = KernelObjectRecordFields::ArgumentCount::Get<size_t>(header);
+  bool has_timestamp = KernelObjectRecordFields::HasTimestamp::Get<bool>(header);
 
   std::optional koid_opt = record.ReadUint64();
   if (!koid_opt.has_value()) {
@@ -500,8 +501,22 @@ bool TraceReader::ReadKernelObjectRecord(Chunk& record, RecordHeader header) {
   if (!ReadArguments(record, argument_count, &arguments)) {
     return false;
   }
+  std::optional<trace_ticks_t> timestamp;
+  if (has_timestamp) {
+    std::optional timestamp_opt = record.ReadInt64();
+    if (!timestamp_opt.has_value()) {
+      return false;
+    }
+    timestamp = timestamp_opt.value();
+  }
 
-  record_consumer_(Record(Record::KernelObject{koid, object_type, name, std::move(arguments)}));
+  record_consumer_(Record(Record::KernelObject{
+      .koid = koid,
+      .object_type = object_type,
+      .name = std::move(name),
+      .arguments = std::move(arguments),
+      .timestamp = timestamp,
+  }));
   return true;
 }
 

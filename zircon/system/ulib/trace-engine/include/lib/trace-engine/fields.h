@@ -52,6 +52,7 @@ struct Field {
   }
 };
 
+// LINT.IfChange(fields)
 struct ArgumentFields {
   using Type = Field<0, 3>;
   using ArgumentSize = Field<4, 15>;
@@ -148,6 +149,7 @@ struct KernelObjectRecordFields : RecordFields {
   using ObjectType = Field<16, 23>;
   using NameStringRef = Field<24, 39>;
   using ArgumentCount = Field<40, 43>;
+  using HasTimestamp = Field<44, 44>;
 };
 
 struct SchedulerRecordFields : RecordFields {
@@ -215,6 +217,7 @@ struct BlobFormatEventFields {
   using ArgumentCount = Field<32, 35>;
   using ThreadRef = Field<36, 43>;
 };
+// LINT.ThenChange(//src/performance/lib/fxt/include/lib/fxt/fields.h:fields)
 
 }  // namespace trace
 

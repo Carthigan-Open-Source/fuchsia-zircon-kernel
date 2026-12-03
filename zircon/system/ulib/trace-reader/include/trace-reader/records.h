@@ -641,6 +641,7 @@ class Record final {
     zx_obj_type_t object_type;
     std::string name;
     std::vector<Argument> arguments;
+    std::optional<trace_ticks_t> timestamp = std::nullopt;
   };
 
   // Scheduler Event record data.

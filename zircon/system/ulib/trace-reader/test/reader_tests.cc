@@ -268,6 +268,98 @@ TEST(TraceReader, KernelObjectNonUtf8Name) {
   EXPECT_EQ(1234, kobj.koid);
   EXPECT_EQ(1, kobj.object_type);
   EXPECT_EQ(std::string("he\xfflo", 5), kobj.name);
+  EXPECT_FALSE(kobj.timestamp.has_value());
+}
+
+TEST(TraceReader, KernelObjectWithTimestamp) {
+  std::vector<trace::Record> records;
+  std::string_view error;
+  trace::TraceReader reader(test::MakeRecordConsumer(&records), test::MakeErrorHandler(&error));
+
+  // KernelObject record: 6 words
+  // 1 word header + 1 word koid + 1 word inline name ("proc") + 2 words koid argument
+  // (empty name ref, value 99) + 1 word trailing timestamp.
+  uint64_t kData[6] = {};
+  kData[0] = (trace::RecordFields::RecordSize::Make(6) |
+              trace::ToUnderlyingType(trace::RecordType::kKernelObject) |
+              trace::KernelObjectRecordFields::ObjectType::Make(ZX_OBJ_TYPE_THREAD) |
+              trace::KernelObjectRecordFields::NameStringRef::Make(0x8004) |
+              trace::KernelObjectRecordFields::ArgumentCount::Make(1) |
+              trace::KernelObjectRecordFields::HasTimestamp::Make(1));
+  // Verify HasTimestamp maps to literal bit 44 (and reserved bits 45..63 remain zero).
+  EXPECT_EQ(kData[0] & (uint64_t{1} << 44), uint64_t{1} << 44);
+  EXPECT_EQ(kData[0] >> 45, 0u);
+  kData[1] = 5678;  // koid
+  memcpy(&kData[2], "proc\0\0\0\0", 8);
+  // Koid argument: type=8 (kKoid), size=2 words, empty name ref (0), value=99.
+  kData[3] =
+      (trace::ArgumentFields::Type::Make(trace::ToUnderlyingType(trace::ArgumentType::kKoid)) |
+       trace::ArgumentFields::ArgumentSize::Make(2) | trace::ArgumentFields::NameRef::Make(0));
+  kData[4] = 99;
+  kData[5] = 0x1234'5678'9ABC'DEF0ULL;  // trailing timestamp
+
+  trace::Chunk chunk(kData, std::size(kData));
+  EXPECT_TRUE(reader.ReadRecords(chunk));
+  ASSERT_EQ(1u, records.size());
+  EXPECT_TRUE(error.empty());
+
+  const auto& kobj = records[0].GetKernelObject();
+  EXPECT_EQ(5678u, kobj.koid);
+  EXPECT_EQ(ZX_OBJ_TYPE_THREAD, kobj.object_type);
+  EXPECT_EQ("proc", kobj.name);
+  ASSERT_EQ(1u, kobj.arguments.size());
+  EXPECT_EQ(99u, kobj.arguments[0].value().GetKoid());
+  ASSERT_TRUE(kobj.timestamp.has_value());
+  EXPECT_EQ(0x1234'5678'9ABC'DEF0LL, *kobj.timestamp);
+}
+
+TEST(TraceReader, KernelObjectWithTimestampZero) {
+  std::vector<trace::Record> records;
+  std::string_view error;
+  trace::TraceReader reader(test::MakeRecordConsumer(&records), test::MakeErrorHandler(&error));
+
+  // KernelObject record: 3 words (header, koid, timestamp=0), empty name ref, 0 args.
+  // Set bit 44 literally rather than via HasTimestamp::Make(1) so TraceReader's bit offset is
+  // verified independently of the setter.
+  uint64_t kData[3] = {};
+  kData[0] = (trace::RecordFields::RecordSize::Make(3) |
+              trace::ToUnderlyingType(trace::RecordType::kKernelObject) |
+              trace::KernelObjectRecordFields::ObjectType::Make(ZX_OBJ_TYPE_PROCESS) |
+              trace::KernelObjectRecordFields::NameStringRef::Make(0) |
+              trace::KernelObjectRecordFields::ArgumentCount::Make(0) | (uint64_t{1} << 44));
+  kData[1] = 42;
+  kData[2] = 0;  // timestamp == 0
+
+  trace::Chunk chunk(kData, std::size(kData));
+  EXPECT_TRUE(reader.ReadRecords(chunk));
+  ASSERT_EQ(1u, records.size());
+  EXPECT_TRUE(error.empty());
+
+  const auto& kobj = records[0].GetKernelObject();
+  EXPECT_EQ(42u, kobj.koid);
+  ASSERT_TRUE(kobj.timestamp.has_value());
+  EXPECT_EQ(0, *kobj.timestamp);
+}
+
+TEST(TraceReader, KernelObjectWithTimestampTruncated) {
+  std::vector<trace::Record> records;
+  std::string_view error;
+  trace::TraceReader reader(test::MakeRecordConsumer(&records), test::MakeErrorHandler(&error));
+
+  // Header sets HasTimestamp=1, but record size is only 2 words (header + koid, missing timestamp).
+  uint64_t kData[2] = {};
+  kData[0] = (trace::RecordFields::RecordSize::Make(2) |
+              trace::ToUnderlyingType(trace::RecordType::kKernelObject) |
+              trace::KernelObjectRecordFields::ObjectType::Make(ZX_OBJ_TYPE_PROCESS) |
+              trace::KernelObjectRecordFields::NameStringRef::Make(0) |
+              trace::KernelObjectRecordFields::ArgumentCount::Make(0) |
+              trace::KernelObjectRecordFields::HasTimestamp::Make(1));
+  kData[1] = 42;
+
+  trace::Chunk chunk(kData, std::size(kData));
+  EXPECT_TRUE(reader.ReadRecords(chunk));
+  EXPECT_EQ(0u, records.size());
+  EXPECT_EQ("Failed to read kernel object record", error);
 }
 
 }  // namespace
