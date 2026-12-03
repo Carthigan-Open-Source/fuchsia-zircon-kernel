@@ -25,19 +25,15 @@ use libarch::x86::{
     mitigate_x86_ssb_bug, set_x86_cpu_turbo_state,
 };
 use regio::x86::{Cpuid, CpuidRawResult, DirectCpuid};
-pub use x86_feature_bindings::{
-    x86_get_timer_freq_func_t as X86GetTimerFreqFunc, x86_idle_state_t, x86_idle_states_t,
-    x86_microarch_config_t as X86MicroarchConfig, x86_microarch_list as X86MicroarchList,
-    x86_reboot_reason_func_t as X86RebootReasonFunc,
-    x86_reboot_system_func_t as X86RebootSystemFunc, x86_vendor_list as X86VendorList,
-};
-use x86_idle_states_bindings::kX86IdleStateMaskC1Only;
 use zx_status::Status;
 use zx_types::zx_status_t;
 
 use super::cpuid::{CpuId, Manufacturer, ManufacturerInfo, ProcessorId, RealCpuId};
 use super::handoff_ffi::InitializeBootCpuid;
-use super::idle_states::x86_cstate_c1;
+use super::idle_states::{
+    X86_IDLE_STATE_MASK_C1_ONLY, X86_MAX_CSTATES, x86_cstate_c1, x86_idle_state_t,
+    x86_idle_states_t,
+};
 use super::platform_access::RealMsrAccess;
 use super::registers::{X86_MSR_IA32_FLUSH_CMD, X86_MSR_IA32_PRED_CMD};
 pub use super::timer_freq::{x86_lookup_core_crystal_freq, x86_lookup_tsc_freq};
@@ -46,15 +42,12 @@ use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
 
 const LOCAL_TRACE: u32 = 0;
 
-/// Maximum supported standard CPUID leaf (`MAX_SUPPORTED_CPUID`).
-pub const MAX_SUPPORTED_CPUID: u32 = x86_feature_bindings::MAX_SUPPORTED_CPUID;
-/// Maximum supported hypervisor CPUID leaf (`MAX_SUPPORTED_CPUID_HYP`).
-pub const MAX_SUPPORTED_CPUID_HYP: u32 = x86_feature_bindings::MAX_SUPPORTED_CPUID_HYP;
-/// Maximum supported extended CPUID leaf (`MAX_SUPPORTED_CPUID_EXT`).
-pub const MAX_SUPPORTED_CPUID_EXT: u32 = x86_feature_bindings::MAX_SUPPORTED_CPUID_EXT;
-
-/// Maximum number of supported C-states (`X86_MAX_CSTATES`).
-pub const X86_MAX_CSTATES: usize = x86_idle_states_bindings::X86_MAX_CSTATES as usize;
+/// Maximum supported standard CPUID leaf.
+pub const MAX_SUPPORTED_CPUID: u32 = 0x17;
+/// Maximum supported hypervisor CPUID leaf.
+pub const MAX_SUPPORTED_CPUID_HYP: u32 = 0x4000_0001;
+/// Maximum supported extended CPUID leaf.
+pub const MAX_SUPPORTED_CPUID_EXT: u32 = 0x8000_0021;
 
 const CPUID_LEN: usize = (MAX_SUPPORTED_CPUID + 1) as usize;
 const CPUID_HYP_LEN: usize =
@@ -211,8 +204,19 @@ macro_rules! x86_cpuid_bit {
     };
 }
 
-/// Registers returned by a CPUID leaf (`cpuid_leaf`).
-pub type CpuidLeaf = x86_feature_bindings::cpuid_leaf;
+/// Registers returned by a CPUID leaf.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CpuidLeaf {
+    /// `eax`.
+    pub a: u32,
+    /// `ebx`.
+    pub b: u32,
+    /// `ecx`.
+    pub c: u32,
+    /// `edx`.
+    pub d: u32,
+}
 
 // `AtomicU32::from_ptr` on the fields of `CPUID` leaf `0x6` requires 4-byte alignment.
 zr::static_assert!(core::mem::align_of::<CpuidLeaf>() == core::mem::align_of::<AtomicU32>());
@@ -229,48 +233,46 @@ const fn raw_from_leaf(leaf: CpuidLeaf) -> CpuidRawResult {
     CpuidRawResult { eax: leaf.a, ebx: leaf.b, ecx: leaf.c, edx: leaf.d }
 }
 
-/// CPUID leaf numbers (`x86_cpuid_leaf_num`).
+/// CPUID leaf numbers.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum X86CpuidLeafNum {
     /// Basic CPUID information and vendor string (`0x0`).
-    Base = x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_BASE,
+    Base = 0x0,
     /// Processor Info and Feature Bits (`0x1`).
-    ModelFeatures = x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_MODEL_FEATURES,
+    ModelFeatures = 0x1,
     /// Cache and TLB Descriptor information (`0x2`).
-    CacheV1 = x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_CACHE_V1,
+    CacheV1 = 0x2,
     /// Deterministic Cache Parameters (`0x4`).
-    CacheV2 = x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_CACHE_V2,
+    CacheV2 = 0x4,
     /// MONITOR/MWAIT leaf (`0x5`).
-    Mon = x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_MON,
+    Mon = 0x5,
     /// Thermal and Power Management leaf (`0x6`).
-    ThermalAndPower = x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_THERMAL_AND_POWER,
+    ThermalAndPower = 0x6,
     /// Structured Extended Feature Flags (`0x7`).
-    ExtendedFeatureFlags =
-        x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_EXTENDED_FEATURE_FLAGS,
+    ExtendedFeatureFlags = 0x7,
     /// Architectural Performance Monitoring leaf (`0xa`).
-    PerformanceMonitoring =
-        x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_PERFORMANCE_MONITORING,
+    PerformanceMonitoring = 0xa,
     /// Extended Topology Enumeration leaf (`0xb`).
-    Topology = x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_TOPOLOGY,
+    Topology = 0xb,
     /// Processor Extended State Enumeration leaf (`0xd`).
-    XSave = x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_XSAVE,
+    XSave = 0xd,
     /// Intel Processor Trace Enumeration leaf (`0x14`).
-    Pt = x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_PT,
+    Pt = 0x14,
     /// Time Stamp Counter and Nominal Core Crystal Clock Information leaf (`0x15`).
-    Tsc = x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_TSC,
+    Tsc = 0x15,
 
     /// Hypervisor CPUID leaf range base and vendor leaf (`0x40000000`).
-    HypVendor = x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_HYP_VENDOR,
+    HypVendor = 0x4000_0000,
     /// KVM hypervisor feature bits (`0x40000001`).
-    KvmFeatures = x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_KVM_FEATURES,
+    KvmFeatures = 0x4000_0001,
 
     /// Extended Processor Info base leaf (`0x80000000`).
-    ExtBase = x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_EXT_BASE,
+    ExtBase = 0x8000_0000,
     /// Extended Processor Info and Feature Bits (`0x80000001`).
     ExtModelFeatures = 0x8000_0001,
     /// Processor Brand String leaf (`0x80000002`).
-    Brand = x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_BRAND,
+    Brand = 0x8000_0002,
     /// Advanced Power Management Information (`0x80000007`).
     ExtPowerManagement = 0x8000_0007,
     /// Virtual and Physical Address Sizes (`0x80000008`).
@@ -278,20 +280,113 @@ pub enum X86CpuidLeafNum {
     /// AMD SVM Revision and Feature Identification (`0x8000000a`).
     SvmFeatures = 0x8000_000a,
     /// AMD Processor Topology leaf (`0x8000001e`).
-    AmdTopology = x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_AMD_TOPOLOGY,
+    AmdTopology = 0x8000_001e,
 }
 
 impl X86CpuidLeafNum {
-    /// Base hypervisor CPUID leaf (`X86_CPUID_HYP_BASE`).
+    /// Base hypervisor CPUID leaf.
     pub const HYP_BASE: Self = Self::HypVendor;
 }
 
-zr::static_assert!(
-    X86CpuidLeafNum::HYP_BASE as u32 == x86_feature_bindings::x86_cpuid_leaf_num_X86_CPUID_HYP_BASE
-);
+/// Descriptor for a single feature bit in a CPUID leaf.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct X86CpuidBit {
+    /// CPUID leaf number (an [`X86CpuidLeafNum`] value).
+    pub leaf_num: u32,
+    /// Register index within the leaf (0-3 for `eax`-`edx`).
+    pub word: u8,
+    /// Bit index within the register.
+    pub bit: u8,
+}
 
-/// Descriptor for a single feature bit in a CPUID leaf (`x86_cpuid_bit`).
-pub type X86CpuidBit = x86_feature_bindings::x86_cpuid_bit;
+/// CPU vendors.
+#[expect(non_camel_case_types)]
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum X86VendorList {
+    /// Unrecognized vendor.
+    X86_VENDOR_UNKNOWN = 0,
+    /// Intel.
+    X86_VENDOR_INTEL = 1,
+    /// AMD.
+    X86_VENDOR_AMD = 2,
+}
+
+/// CPU microarchitectures with dedicated kernel configuration.
+#[expect(non_camel_case_types)]
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum X86MicroarchList {
+    /// Unrecognized microarchitecture.
+    X86_MICROARCH_UNKNOWN = 0,
+    /// Intel Nehalem.
+    X86_MICROARCH_INTEL_NEHALEM = 1,
+    /// Intel Westmere.
+    X86_MICROARCH_INTEL_WESTMERE = 2,
+    /// Intel Sandy Bridge.
+    X86_MICROARCH_INTEL_SANDY_BRIDGE = 3,
+    /// Intel Ivy Bridge.
+    X86_MICROARCH_INTEL_IVY_BRIDGE = 4,
+    /// Intel Broadwell.
+    X86_MICROARCH_INTEL_BROADWELL = 5,
+    /// Intel Haswell.
+    X86_MICROARCH_INTEL_HASWELL = 6,
+    /// Intel Skylake, Kaby Lake, Coffee Lake, Whiskey Lake, Amber Lake, ...
+    X86_MICROARCH_INTEL_SKYLAKE = 7,
+    /// Intel Cannon Lake.
+    X86_MICROARCH_INTEL_CANNONLAKE = 8,
+    /// Intel Ice Lake.
+    X86_MICROARCH_INTEL_ICELAKE = 9,
+    /// Intel Tiger Lake.
+    X86_MICROARCH_INTEL_TIGERLAKE = 10,
+    /// Intel Alder Lake.
+    X86_MICROARCH_INTEL_ALDERLAKE = 11,
+    /// Intel Silvermont and Airmont.
+    X86_MICROARCH_INTEL_SILVERMONT = 12,
+    /// Intel Goldmont.
+    X86_MICROARCH_INTEL_GOLDMONT = 13,
+    /// Intel Goldmont Plus.
+    X86_MICROARCH_INTEL_GOLDMONT_PLUS = 14,
+    /// AMD Bulldozer.
+    X86_MICROARCH_AMD_BULLDOZER = 15,
+    /// AMD Jaguar.
+    X86_MICROARCH_AMD_JAGUAR = 16,
+    /// AMD Zen.
+    X86_MICROARCH_AMD_ZEN = 17,
+}
+
+/// Returns the timer frequency in Hz, or 0 if unknown.
+pub type X86GetTimerFreqFunc = Option<unsafe extern "C" fn() -> u64>;
+
+/// Attempts to reboot the system; may fail and simply return.
+pub type X86RebootSystemFunc = Option<unsafe extern "C" fn()>;
+
+/// Attempts to set a reason flag and reboot the system; may fail and simply return.
+pub type X86RebootReasonFunc = Option<unsafe extern "C" fn(reason: u64)>;
+
+/// Per-microarchitecture kernel configuration.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct X86MicroarchConfig {
+    /// Microarchitecture this configuration applies to.
+    pub x86_microarch: X86MicroarchList,
+    /// Returns the APIC timer (core crystal clock) frequency.
+    pub get_apic_freq: X86GetTimerFreqFunc,
+    /// Returns the TSC frequency.
+    pub get_tsc_freq: X86GetTimerFreqFunc,
+    /// Reboots the system.
+    pub reboot_system: X86RebootSystemFunc,
+    /// Sets a reboot reason and reboots the system.
+    pub reboot_reason: X86RebootReasonFunc,
+    /// Whether to disable C1E.
+    pub disable_c1e: bool,
+    /// Whether the idle loop should prefer HLT to MWAIT.
+    // TODO(https://fxbug.dev/42139534): Allow idle predictor/governor to drive this from a table.
+    pub idle_prefer_hlt: bool,
+    /// Supported C-states.
+    pub idle_states: x86_idle_states_t,
+}
 
 /// Decoded CPU family, model, stepping, and microcode patch level.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1465,13 +1560,13 @@ pub(super) fn feature_debug() {
     print_property("ibpb_ctxt_switch", should_ibpb_on_ctxt_switch);
     print_property("ras_fill", ras_fill_on_ctxt_switch);
     print_property("enhanced_ibrs", has_enhanced_ibrs);
-    print_property("retpoline", x86_feature_bindings::kX86KernelRetpoline);
-    print_property("jcc_fix", x86_feature_bindings::kX86KernelJccWorkaround);
-    print_property("harden_sls", x86_feature_bindings::kX86HardenSls);
+    print_property("retpoline", cfg!(kernel_retpoline));
+    print_property("jcc_fix", cfg!(x64_kernel_jcc_workaround));
+    print_property("harden_sls", cfg!(harden_sls));
     print_property("retbleed", has_retbleed);
     // `Ordering::Relaxed` suffices for standalone diagnostic flags with no dependent memory.
     print_property("stibp_enabled", G_STIBP_ENABLED.load(Ordering::Relaxed));
-    print_property("zero_call_used_regs", x86_feature_bindings::kX86ZeroCallUsedRegs);
+    print_property("zero_call_used_regs", cfg!(zero_call_used_regs));
     print_property(
         "cpu_vulnerable_to_rsb_cross_thread",
         G_CPU_VULNERABLE_TO_RSB_CROSS_THREAD.load(Ordering::Relaxed),
@@ -1688,7 +1783,7 @@ const EMPTY_IDLE_STATE: x86_idle_state_t =
 const fn c1_only_idle_states() -> x86_idle_states_t {
     let mut states = [EMPTY_IDLE_STATE; X86_MAX_CSTATES];
     states[0] = x86_cstate_c1(0);
-    x86_idle_states_t { states, default_state_mask: kX86IdleStateMaskC1Only }
+    x86_idle_states_t { states, default_state_mask: X86_IDLE_STATE_MASK_C1_ONLY }
 }
 
 // Intel microarches
@@ -1746,7 +1841,7 @@ static CANNON_LAKE_CONFIG: X86MicroarchConfig = X86MicroarchConfig {
             flushes_tlb: true,
         };
         states[1] = x86_cstate_c1(0);
-        x86_idle_states_t { states, default_state_mask: kX86IdleStateMaskC1Only }
+        x86_idle_states_t { states, default_state_mask: X86_IDLE_STATE_MASK_C1_ONLY }
     },
 };
 
@@ -1797,7 +1892,7 @@ static SKYLAKE_CONFIG: X86MicroarchConfig = X86MicroarchConfig {
             flushes_tlb: true,
         };
         states[6] = x86_cstate_c1(0);
-        x86_idle_states_t { states, default_state_mask: kX86IdleStateMaskC1Only }
+        x86_idle_states_t { states, default_state_mask: X86_IDLE_STATE_MASK_C1_ONLY }
     },
 };
 
@@ -1950,7 +2045,7 @@ static GOLDMONT_PLUS_CONFIG: X86MicroarchConfig = X86MicroarchConfig {
             flushes_tlb: false,
         };
         states[6] = x86_cstate_c1(0);
-        x86_idle_states_t { states, default_state_mask: kX86IdleStateMaskC1Only }
+        x86_idle_states_t { states, default_state_mask: X86_IDLE_STATE_MASK_C1_ONLY }
     },
 };
 

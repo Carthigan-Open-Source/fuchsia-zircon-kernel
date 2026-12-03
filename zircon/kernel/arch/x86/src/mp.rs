@@ -19,11 +19,10 @@ use zx_types::ZX_OK;
 
 use super::apic::ApicInterruptDeliveryMode;
 use super::descriptor::{self, Tss64};
-use super::feature::{
-    self, X86_MAX_CSTATES, X86CpuidLeafNum, X86VendorList, x86_idle_state_t, x86_idle_states_t,
-};
+use super::feature::{self, X86CpuidLeafNum, X86VendorList};
 use super::idle_states::{
-    X86_IDLE_STATE_MASK_C1_ONLY, X86IdleStates, x86_cstate_c1, x86_get_idle_states,
+    X86_IDLE_STATE_MASK_C1_ONLY, X86_MAX_CSTATES, X86IdleStates, x86_cstate_c1,
+    x86_get_idle_states, x86_idle_state_t, x86_idle_states_t,
 };
 use super::interrupts::{
     X86_INT_DOUBLE_FAULT, X86_INT_IPI_GENERIC, X86_INT_IPI_HALT, X86_INT_IPI_INTERRUPT,

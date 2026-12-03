@@ -4,16 +4,68 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use core::ffi::CStr;
+use core::ffi::{CStr, c_char};
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
-use x86_idle_states_bindings::X86_CSTATE_C1_MWAIT_HINT;
-pub use x86_idle_states_bindings::kX86IdleStateMaskC1Only as X86_IDLE_STATE_MASK_C1_ONLY;
 use zx_types::zx_duration_t;
 
-use super::feature::{
-    X86_MAX_CSTATES, x86_get_microarch_config, x86_idle_state_t, x86_idle_states_t,
-};
+use super::feature::x86_get_microarch_config;
+
+/// Maximum number of supported C-states.
+pub const X86_MAX_CSTATES: usize = 12;
+
+/// `MWAIT` hint of the base C1 state, which every processor must support.
+const X86_CSTATE_C1_MWAIT_HINT: u32 = 0x00;
+
+/// Idle state mask allowing only the base C1 state.
+pub const X86_IDLE_STATE_MASK_C1_ONLY: u32 = 0x1;
+
+/// Static descriptor of a single C-state.
+///
+/// The derived `PartialEq` compares `name` by address, not by string contents.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct x86_idle_state_t {
+    /// A human-readable name for the state.
+    pub name: *const c_char,
+    /// The value to set the mwait hint register to in order to enter the state.
+    pub mwait_hint: u32,
+    /// The expected latency (in us) of exiting the C-state.
+    pub exit_latency: u32,
+    /// Whether entering the state can result in a TLB flush.
+    pub flushes_tlb: bool,
+}
+
+// SAFETY: `name` is the only field that is not `Sync`. Raw pointers cannot be dereferenced in
+// safe Rust, and the only read through `name` is `X86IdleState::name`, whose `unsafe` constructor
+// `X86IdleState::new` requires `name` to be null or point to a valid NUL-terminated `'static` C
+// string. Every such string is a `c"..."` literal in read-only memory that is never written, so
+// sharing `&x86_idle_state_t` across CPUs permits no data race.
+unsafe impl Sync for x86_idle_state_t {}
+
+/// Static table of the C-states supported by a microarchitecture.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct x86_idle_states_t {
+    /// A list of states supported by the system, sorted by descending latency to exit the state.
+    /// The list must be non-empty and end with [`x86_cstate_c1`]; all states after this entry
+    /// must be ignored.
+    pub states: [x86_idle_state_t; X86_MAX_CSTATES],
+    /// A bitmask of MWAIT hints which the system can request to enter.
+    ///
+    /// Bit x being set means that MWAIT(Cx+1) can be requested. For example:
+    ///   0b0000 0000 0001 1111
+    /// Allows states MWAIT(C1-C5) (and all of their sub-states) to be requested.
+    ///
+    /// NB:
+    ///
+    ///  - The base state C1 is always allowed, so bit 0 is ignored.
+    ///  - MWAIT(Cx) does not necessarily map to C-state x; for example on Kaby Lake processors,
+    ///    C-state C6 has mwait hint 0x20 (MWAIT(C3)).
+    ///
+    /// Can be overridden via `k idlestates setmask`.
+    pub default_state_mask: u32,
+}
 
 /// Every processor must support at least C1.
 const X86_CSTATE_C1_NAME: &CStr = c"C1";
@@ -353,12 +405,11 @@ mod tests {
 
     use kprint::kprintln;
     use unittest::{assert_eq, expect_eq, expect_false, expect_true};
-    use x86_idle_states_bindings::kX86IdleStateMaskC1Only as X86_IDLE_STATE_MASK_C1_ONLY;
     use zx_types::zx_duration_t;
 
     use super::{
-        X86_MAX_CSTATES, X86IdleState, X86IdleStates, x86_cstate_c1, x86_get_idle_states,
-        x86_idle_state_t, x86_idle_states_t, x86_num_idle_states,
+        X86_IDLE_STATE_MASK_C1_ONLY, X86_MAX_CSTATES, X86IdleState, X86IdleStates, x86_cstate_c1,
+        x86_get_idle_states, x86_idle_state_t, x86_idle_states_t, x86_num_idle_states,
     };
     use crate::arch_rs::x86::feature::{
         X86_FEATURE_MON, X86CpuidLeafNum, x86_cpu_vulnerable_to_rsb_cross_thread,

@@ -24,7 +24,7 @@ compiler_config("abi") {
   # These are not part of the ABI contract per se, but they're part of the
   # "expected resilience of generated code" contract that should be uniform
   # across all the privileged code.
-  compiler_configs += [ "//build/config/x64:harden_sls" ]
+  compiler_configs += [ ":harden_sls" ]
   configs = [
     ":retpoline",
     ":skylake_jcc",
@@ -140,7 +140,14 @@ config("retpoline") {
     cflags += [ "-mretpoline-external-thunk" ]
     rustflags += [ "-Zretpoline-external-thunk" ]
   }
-  defines = [ "KERNEL_RETPOLINE=1" ]
+  rustflags += [ "--cfg=kernel_retpoline" ]
+}
+
+# Mitigate Straight Line Speculation and expose that to Rust code.
+compiler_config("harden_sls") {
+  visibility = [ ":*" ]
+  compiler_configs = [ "//build/config/x64:harden_sls" ]
+  rustflags = [ "--cfg=harden_sls" ]
 }
 
 # Mitigate errata in Intel Skylake family of CPUs that cause control transfer
@@ -148,7 +155,10 @@ config("retpoline") {
 # execute incorrectly when they end at or cross 32-byte boundaries. (https://fxbug.dev/42120593)
 config("skylake_jcc") {
   visibility = [ ":*" ]
-  defines = [ "X64_KERNEL_JCC_WORKAROUND" ]
+
+  # This reflects the C/C++ mitigation only; see the TODO in
+  # //build/config/x64:mitigate_skylake_jcc for the Rust equivalent.
+  rustflags = [ "--cfg=x64_kernel_jcc_workaround" ]
   configs = [ "//build/config/x64:mitigate_skylake_jcc" ]
 }
 
@@ -290,90 +300,6 @@ kernel_bindgen_crate("arch-x86-aspace-bindings") {
   notice_year = 2026
 }
 
-kernel_bindgen_crate("x86-idle-states-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/arch/x86/idle_states.h" ]
-  cpp = true
-  non_rust_deps = [ ":headers" ]
-  type_blocklist = [ "zx_.*" ]
-  type_allowlist = [
-    "x86_idle_state_t",
-    "x86_idle_states_t",
-  ]
-  var_allowlist = [
-    "X86_CSTATE_C1_MWAIT_HINT",
-    "X86_MAX_CSTATES",
-    "kX86IdleStateMaskC1Only",
-  ]
-  explicit_padding = false
-  std_derives = [
-    "default",
-    "eq",
-    "partialeq",
-  ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
-  raw_lines = [
-    "#![no_std]",
-    "// SAFETY: Raw pointers cannot be dereferenced in safe Rust; `unsafe`",
-    "// constructors validate `name`.",
-    "unsafe impl Sync for x86_idle_state_t {}",
-    "// SAFETY: Contains only `[x86_idle_state_t; X86_MAX_CSTATES]` and `u32`",
-    "// fields.",
-    "unsafe impl Sync for x86_idle_states_t {}",
-  ]
-  notice_year = 2026
-}
-
-kernel_bindgen_crate("x86-feature-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/arch/x86/feature.h" ]
-  cpp = true
-  non_rust_deps = [
-    ":headers",
-    "//zircon/kernel/lib/ktl:headers",
-  ]
-  deps = [ ":x86-idle-states-bindings" ]
-  notice_year = 2026
-  raw_lines = [
-    "#![no_std]",
-    "pub use x86_idle_states_bindings::{x86_idle_state_t, x86_idle_states_t};",
-  ]
-  type_blocklist = [ "x86_idle_state.*" ]
-  type_allowlist = [
-    "cpuid_leaf",
-    "x86_cpuid_bit",
-    "x86_cpuid_leaf_num",
-    "x86_microarch_config_t",
-    "x86_microarch_list",
-    "x86_vendor_list",
-  ]
-  var_allowlist = [
-    "MAX_SUPPORTED_CPUID.*",
-    "kX86HardenSls",
-    "kX86KernelJccWorkaround",
-    "kX86KernelRetpoline",
-    "kX86ZeroCallUsedRegs",
-  ]
-  rustified_enum = [
-    "x86_microarch_list",
-    "x86_vendor_list",
-  ]
-  std_derives = [
-    "default",
-    "eq",
-    "partialeq",
-  ]
-  layout_tests = true
-  explicit_padding = false
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
-}
-
 kernel_bindgen_crate("x86-registers-bindings") {
   visibility = [ ":*" ]
   headers = [
@@ -493,8 +419,6 @@ kernel_rust_mod("arch-x86-rs") {
   deps = [
     ":arch-x86-aspace-bindings",
     ":arch-x86-vm-bindings",
-    ":x86-feature-bindings",
-    ":x86-idle-states-bindings",
     ":x86-registers-bindings",
     ":x86-user-copy-bindings",
     "hypervisor:hypervisor-rs",
