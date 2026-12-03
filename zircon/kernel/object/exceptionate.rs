@@ -238,6 +238,7 @@ impl PinnedDrop for Exceptionate {
 mod tests {
     use super::Exceptionate;
     use crate::arch_rs::ArchExceptionContext;
+    use crate::object::exception_dispatcher::ExceptionResponse;
     use crate::object::job_dispatcher::JobDispatcher;
     use crate::object::process_dispatcher::ProcessDispatcher;
     use crate::object::thread_dispatcher::ThreadDispatcher;
@@ -249,9 +250,9 @@ mod tests {
     use zerocopy::FromZeros;
     use zx_status::Status;
     use zx_types::{
-        ZX_EXCEPTION_CHANNEL_TYPE_THREAD, ZX_EXCEPTION_STATE_HANDLED, ZX_EXCEPTION_STATE_TRY_NEXT,
-        ZX_EXCP_GENERAL, ZX_KOID_INVALID, ZX_RIGHT_READ, ZX_RIGHT_WRITE, zx_exception_info_t,
-        zx_exception_report_t,
+        ZX_EXCEPTION_CHANNEL_TYPE_THREAD, ZX_EXCEPTION_STATE_HANDLED,
+        ZX_EXCEPTION_STATE_THREAD_EXIT, ZX_EXCEPTION_STATE_TRY_NEXT, ZX_EXCP_GENERAL,
+        ZX_KOID_INVALID, ZX_RIGHT_READ, ZX_RIGHT_WRITE, zx_exception_info_t, zx_exception_report_t,
     };
 
     /// Verifies channel binding, peer-close replacement, drop cleanup, and `shutdown()`.
@@ -382,6 +383,26 @@ mod tests {
         // Dropping the message closes the attached exception handle, firing `on_zero_handles()`.
         drop(msg);
         expect_true!(exception.is_response_event_signaled());
-        expect_true!(exception.wait_for_handle_close() == Err(Status::NEXT));
+        expect_true!(exception.wait_for_handle_close() == ExceptionResponse::TryNext);
+
+        // Verify explicit handler dispositions map to the expected `ExceptionResponse` and reset
+        // the disposition to `ZX_EXCEPTION_STATE_TRY_NEXT`.
+        for (disposition, expected_response) in [
+            (ZX_EXCEPTION_STATE_HANDLED, ExceptionResponse::Handled),
+            (ZX_EXCEPTION_STATE_THREAD_EXIT, ExceptionResponse::ThreadExit),
+        ] {
+            assert_ok!(exceptionate.send_exception(&exception), "send_exception succeeds");
+            let mut msg_size = core::mem::size_of::<zx_exception_info_t>() as u32;
+            let mut msg_handles = 1u32;
+            let msg = unwrap_ok!(
+                ch3.dispatcher().read(ZX_KOID_INVALID, &mut msg_size, &mut msg_handles, false),
+                "read exception message"
+            );
+            exception.set_disposition(disposition);
+            drop(msg);
+            expect_true!(exception.is_response_event_signaled());
+            expect_true!(exception.wait_for_handle_close() == expected_response);
+            expect_eq!(exception.get_disposition(), ZX_EXCEPTION_STATE_TRY_NEXT);
+        }
     }
 }

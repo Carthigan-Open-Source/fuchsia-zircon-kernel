@@ -5,9 +5,9 @@
 // https://opensource.org/licenses/MIT
 
 use super::dispatcher::Dispatcher;
-use super::exception_dispatcher::ExceptionDispatcher;
+use super::exception_dispatcher::{ExceptionDispatcher, ExceptionResponse};
 use super::job_dispatcher::JobDispatcher;
-use super::thread_dispatcher::{AutoBlocked, Blocked, ThreadDispatcher};
+use super::thread_dispatcher::{AutoBlocked, Blocked, ExceptionDelivery, ThreadDispatcher};
 use crate::arch_rs::{ArchExceptionContext, arch_dump_exception_context};
 use crate::kernel::thread::with_exception_context;
 use core::ptr::NonNull;
@@ -16,8 +16,8 @@ use fbl::RefPtr;
 use kprint::kprintln;
 use zx_status::Status;
 use zx_types::{
-    ZX_ERR_INTERNAL_INTR_KILLED, ZX_EXCP_FATAL_PAGE_FAULT, ZX_EXCP_GENERAL, ZX_EXCP_HW_BREAKPOINT,
-    ZX_EXCP_POLICY_ERROR, ZX_EXCP_PROCESS_STARTING, ZX_EXCP_SW_BREAKPOINT, ZX_EXCP_THREAD_EXITING,
+    ZX_EXCP_FATAL_PAGE_FAULT, ZX_EXCP_GENERAL, ZX_EXCP_HW_BREAKPOINT, ZX_EXCP_POLICY_ERROR,
+    ZX_EXCP_PROCESS_STARTING, ZX_EXCP_SW_BREAKPOINT, ZX_EXCP_THREAD_EXITING,
     ZX_EXCP_THREAD_STARTING, ZX_EXCP_UNALIGNED_ACCESS, ZX_EXCP_UNDEFINED_INSTRUCTION,
     ZX_MAX_NAME_LEN, ZX_TASK_RETCODE_EXCEPTION_KILL, zx_status_t,
 };
@@ -46,48 +46,68 @@ fn has_restricted_in_thread_handler() -> bool {
     unsafe { crate::kernel::thread::in_restricted(crate::kernel::thread::current_get()) }
 }
 
+/// Outcome returned by [`exception_handler_worker`] describing how [`dispatch_user_exception`]
+/// should proceed after walking the exception handler chain.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExceptionWorkerOutcome {
+    /// A handler resolved the exception; resume the current thread.
+    Resume,
+    /// The current thread was killed (externally or via `ZX_EXCEPTION_STATE_THREAD_EXIT`).
+    ThreadKilled,
+    /// No handler resumed or killed the thread; terminate the process.
+    TerminateProcess {
+        /// When `Some(status)`, no handler processed the exception (or exception allocation
+        /// failed), so diagnostics should be logged with `status`.
+        unprocessed_status: Option<Status>,
+    },
+}
+
 /// Dispatches `exception` for `thread` to each attached debugger channel on `job` in registration
-/// order until one handles it or encounters a terminal error.
+/// order until one handles it or encounters a terminal response.
 ///
-/// Returns `(result, sent)`, where `sent` is `true` if at least one debugger channel received the
-/// exception, and `result` is the status from the last channel that received it (or the last
-/// non-`Status::NEXT` delivery or snapshot error if `sent` is `false`).
+/// Returns `Delivered(TryNext)` if at least one debugger channel received the exception and all
+/// delivered channels opted to continue, `Delivered(response)` if a channel handled or terminated
+/// the thread, `DeliveryFailed(err)` if no channel accepted delivery and at least one send or
+/// snapshot failed, or `NoHandler` if no valid debugger channels were attached.
 fn dispatch_to_all_job_debugger_channels_until_handled(
     job: &JobDispatcher,
     exception: &RefPtr<ExceptionDispatcher>,
     thread: &ThreadDispatcher,
-) -> (Result<(), Status>, bool) {
-    let mut result = Err(Status::NEXT);
-    let mut sent = false;
+) -> ExceptionDelivery {
+    let mut outcome = ExceptionDelivery::NoHandler;
 
     let status = job.until_debug_exceptionate(|exceptionate| {
-        let (cur_result, cur_sent) = thread.handle_exception(exceptionate, exception);
-        if cur_sent {
-            result = cur_result;
-            sent = true;
-            // Any result other than `Err(Status::NEXT)` means we stop. `Ok(())` means that the
-            // handler marked this exception as handled and the thread is about to resume; others
-            // are terminal errors that we cannot continue from.
-            return cur_result != Err(Status::NEXT);
-        }
-
-        if cur_result != Err(Status::NEXT) {
-            kprintln!(
-                concat!(
-                    "KERN: Failed to deliver {:s} exception to job {:u} debugger ",
-                    "in user thread {:u}.{:u} with status: {}",
-                ),
-                excp_type_to_string(exception.exception_type()),
-                job.get_koid(),
-                thread.process().get_koid(),
-                thread.get_koid(),
-                Status::result_into_raw(cur_result),
-            );
-            if !sent {
-                result = cur_result;
+        match thread.handle_exception(exceptionate, exception) {
+            ExceptionDelivery::Delivered(ExceptionResponse::TryNext) => {
+                outcome = ExceptionDelivery::Delivered(ExceptionResponse::TryNext);
+                false
             }
+            ExceptionDelivery::Delivered(response) => {
+                // Any response other than `TryNext` stops propagation (`Handled` resumes the
+                // thread; `ThreadExit` and `ThreadKilled` are terminal).
+                outcome = ExceptionDelivery::Delivered(response);
+                true
+            }
+            ExceptionDelivery::DeliveryFailed(err) => {
+                kprintln!(
+                    concat!(
+                        "KERN: Failed to deliver {:s} exception to job {:u} debugger ",
+                        "in user thread {:u}.{:u} with status: {}",
+                    ),
+                    excp_type_to_string(exception.exception_type()),
+                    job.get_koid(),
+                    thread.process().get_koid(),
+                    thread.get_koid(),
+                    err.into_raw(),
+                );
+                if !outcome.was_delivered() {
+                    outcome = ExceptionDelivery::DeliveryFailed(err);
+                }
+                false
+            }
+            ExceptionDelivery::NoHandler => false,
         }
-        false
     });
 
     if let Err(err) = status {
@@ -96,12 +116,12 @@ fn dispatch_to_all_job_debugger_channels_until_handled(
             job.get_koid(),
             thread.process().get_koid(),
         );
-        if !sent {
-            result = Err(err);
+        if !outcome.was_delivered() {
+            outcome = ExceptionDelivery::DeliveryFailed(err);
         }
     }
 
-    (result, sent)
+    outcome
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,10 +172,10 @@ impl<'a> ExceptionHandlerIterator<'a> {
     /// Sends the exception to the next registered handler, starting with
     /// `ZX_EXCEPTION_CHANNEL_TYPE_DEBUGGER` (the process debug channel) on the first call.
     ///
-    /// Returns `true` and fills `result` if the exception was sent to a handler, or returns
-    /// `false` if there are no more to try (retaining the last non-`NEXT` delivery error in
-    /// `result` if sending to a valid channel failed). Do not call this function again after it
-    /// returns `false`.
+    /// Returns [`ExceptionDelivery::Delivered`] if the exception was sent to a handler,
+    /// [`ExceptionDelivery::DeliveryFailed`] if the final handler stage failed to send before
+    /// delivery, or [`ExceptionDelivery::NoHandler`] when no more handlers remain. Do not call this
+    /// function again after it returns `NoHandler` or `DeliveryFailed`.
     ///
     /// # Safety
     ///
@@ -163,13 +183,13 @@ impl<'a> ExceptionHandlerIterator<'a> {
     ///   with saved user state (and any non-null `suspended_general_regs` frame valid, writable,
     ///   and unaliased for the duration of the call).
     /// * No thread lock, dispatcher lock, spinlock, or active `ChainLockTransaction` may be held.
-    unsafe fn next(&mut self, result: &mut Result<(), Status>) -> bool {
-        loop {
-            let sent;
+    unsafe fn next(&mut self) -> ExceptionDelivery {
+        let mut last_undelivered = ExceptionDelivery::NoHandler;
 
-            match self.next_method {
+        loop {
+            let delivery = match self.next_method {
                 ExceptionDeliveryMethod::FirstChanceDebugChannel => {
-                    (*result, sent) = self.thread.handle_exception(
+                    let delivery = self.thread.handle_exception(
                         self.thread.process().debug_exceptionate(),
                         &self.exception,
                     );
@@ -178,14 +198,16 @@ impl<'a> ExceptionHandlerIterator<'a> {
                     } else {
                         self.next_method = ExceptionDeliveryMethod::FirstChanceJobDebugChannel;
                     }
+                    delivery
                 }
                 ExceptionDeliveryMethod::SecondChanceDebugChannel => {
-                    (*result, sent) = self.thread.handle_exception(
+                    let delivery = self.thread.handle_exception(
                         self.thread.process().debug_exceptionate(),
                         &self.exception,
                     );
                     self.next_method = ExceptionDeliveryMethod::JobDebugChannel;
                     self.next_job = Some(self.thread.process().job().clone());
+                    delivery
                 }
                 ExceptionDeliveryMethod::RestrictedModeVectoredException => {
                     // SAFETY: Exception delivery runs on an initialized user thread.
@@ -211,16 +233,16 @@ impl<'a> ExceptionHandlerIterator<'a> {
                     //
                     // Note this implies that restricted exceptions can never propagate
                     // further and as such are ineligible for subsequent handlers.
-                    *result = Ok(());
-                    return true;
+                    return ExceptionDelivery::Delivered(ExceptionResponse::Handled);
                 }
                 ExceptionDeliveryMethod::ThreadChannel => {
-                    (*result, sent) =
+                    let delivery =
                         self.thread.handle_exception(self.thread.exceptionate(), &self.exception);
                     self.next_method = ExceptionDeliveryMethod::ProcessChannel;
+                    delivery
                 }
                 ExceptionDeliveryMethod::ProcessChannel => {
-                    (*result, sent) = self
+                    let delivery = self
                         .thread
                         .handle_exception(self.thread.process().exceptionate(), &self.exception);
 
@@ -233,6 +255,7 @@ impl<'a> ExceptionHandlerIterator<'a> {
                         self.next_method = ExceptionDeliveryMethod::JobChannel;
                         self.next_job = Some(self.thread.process().job().clone());
                     }
+                    delivery
                 }
                 ExceptionDeliveryMethod::FirstChanceJobDebugChannel => {
                     // We do not get a chance to handle restricted mode exceptions, so if we
@@ -240,52 +263,46 @@ impl<'a> ExceptionHandlerIterator<'a> {
                     // standard path.
                     self.next_method = ExceptionDeliveryMethod::ThreadChannel;
 
-                    (*result, sent) = dispatch_to_all_job_debugger_channels_until_handled(
+                    dispatch_to_all_job_debugger_channels_until_handled(
                         self.thread.process().job(),
                         &self.exception,
                         self.thread,
-                    );
+                    )
                 }
                 ExceptionDeliveryMethod::JobDebugChannel => {
                     let Some(job) = self.next_job.as_ref() else {
                         // Reached the root job and there was no handler.
-                        return false;
+                        return last_undelivered;
                     };
                     self.next_method = ExceptionDeliveryMethod::JobChannel;
 
-                    (*result, sent) = dispatch_to_all_job_debugger_channels_until_handled(
+                    dispatch_to_all_job_debugger_channels_until_handled(
                         job,
                         &self.exception,
                         self.thread,
-                    );
+                    )
                 }
                 ExceptionDeliveryMethod::JobChannel => {
                     let job = self.next_job.take().expect("JobChannel without job");
-                    (*result, sent) =
+                    let delivery =
                         self.thread.handle_exception(job.exceptionate(), &self.exception);
                     self.next_method = ExceptionDeliveryMethod::JobDebugChannel;
                     self.next_job = job.parent().cloned();
+                    delivery
                 }
-            }
+            };
 
             // Return to the caller once a handler was activated.
-            if sent {
-                return true;
+            if delivery.was_delivered() {
+                return delivery;
             }
+            last_undelivered = delivery;
         }
     }
 }
 
 /// Subroutine of [`dispatch_user_exception`] to simplify the code.
 /// One useful thing this does is guarantee [`ExceptionHandlerIterator`] is properly destructed.
-///
-/// Returns `(result, processed)`, where `processed` indicates if at least one handler processed
-/// the exception, and `result` is:
-/// * `Ok(())` if the thread has been resumed.
-/// * `Err(Status::NEXT)` if we ran out of handlers before the thread resumed.
-/// * `Err(Status(ZX_ERR_INTERNAL_INTR_KILLED))` if the thread was killed.
-/// * `Err(Status::NO_MEMORY)` on allocation failure
-///   (TODO(https://fxbug.dev/42108776): remove this case).
 ///
 /// # Safety
 ///
@@ -299,7 +316,7 @@ unsafe fn exception_handler_worker(
     exception_type: u32,
     context: &ArchExceptionContext,
     thread: &ThreadDispatcher,
-) -> (Result<(), Status>, bool) {
+) -> ExceptionWorkerOutcome {
     let mut processed = false;
 
     // SAFETY: Discharged by this function's `# Safety` contract for `context.frame`.
@@ -318,17 +335,20 @@ unsafe fn exception_handler_worker(
         core::hint::cold_path();
         // No memory to create the exception, we just have to drop it which
         // will kill the process.
+        // TODO(https://fxbug.dev/42108776): remove this case.
         kprintln!(
             "KERN: failed to allocate memory for {:s} exception in user thread {:u}.{:u}",
             excp_type_to_string(exception_type),
             thread.process().get_koid(),
             thread.get_koid(),
         );
-        return (Err(Status::NO_MEMORY), processed);
+        return ExceptionWorkerOutcome::TerminateProcess {
+            unprocessed_status: Some(Status::NO_MEMORY),
+        };
     };
 
     // Most of the time we'll be holding the last reference to the exception
-    // when this function exits, but if the task is killed we return HS_KILLED
+    // when this function exits, but if the task is killed we return ThreadKilled
     // without waiting for the handler which means someone may still have a
     // handle to the exception.
     //
@@ -337,54 +357,50 @@ unsafe fn exception_handler_worker(
     let _exception_cleaner = zr::defer(|| exception.clear());
 
     let mut iter = ExceptionHandlerIterator::new(thread, exception.clone());
-    let mut result: Result<(), Status> = Err(Status::NEXT);
-    // SAFETY: Caller guarantees `thread` (`iter.thread`) is the current user thread stopped inside
-    // `with_exception_context` with saved user state and no thread lock, dispatcher lock, spinlock,
-    // or active `ChainLockTransaction` held (preserved across each `iter.next` iteration).
-    while unsafe { iter.next(&mut result) } {
-        ltracef!("handler returned {}\n", Status::result_into_raw(result));
-
-        // ZX_ERR_NEXT means the handler wants to pass it up to the next in the
-        // chain, keep looping but mark that at least one handler saw the exception.
-        if result == Err(Status::NEXT) {
-            processed = true;
-            continue;
+    loop {
+        // SAFETY: Caller guarantees `thread` (`iter.thread`) is the current user thread stopped
+        // inside `with_exception_context` with saved user state and no thread lock, dispatcher
+        // lock, spinlock, or active `ChainLockTransaction` held (preserved across each `iter.next`
+        // iteration).
+        match unsafe { iter.next() } {
+            ExceptionDelivery::Delivered(response) => {
+                ltracef!("handler returned {:?}\n", response);
+                match response {
+                    ExceptionResponse::Handled => return ExceptionWorkerOutcome::Resume,
+                    ExceptionResponse::TryNext => {
+                        processed = true;
+                    }
+                    ExceptionResponse::ThreadExit => {
+                        debug_assert!(thread.is_current());
+                        ThreadDispatcher::kill_current();
+                        return ExceptionWorkerOutcome::ThreadKilled;
+                    }
+                    ExceptionResponse::ThreadKilled => return ExceptionWorkerOutcome::ThreadKilled,
+                }
+            }
+            ExceptionDelivery::DeliveryFailed(status) => {
+                // Sending to the final handler stage failed before delivery. We still have no way
+                // to handle the exception, so log the error and terminate the process.
+                kprintln!(
+                    concat!(
+                        "KERN: Failed to deliver {:s} exception to exception handler ",
+                        "in user thread {:u}.{:u} with status: {}",
+                    ),
+                    excp_type_to_string(exception_type),
+                    thread.process().get_koid(),
+                    thread.get_koid(),
+                    status.into_raw(),
+                );
+                break;
+            }
+            ExceptionDelivery::NoHandler => break,
         }
-
-        // ZX_ERR_STOP means the handler wants to kill the thread.
-        if result == Err(Status::STOP) {
-            core::hint::cold_path();
-            processed = true;
-            debug_assert!(thread.is_current());
-            ThreadDispatcher::kill_current();
-            return (Err(Status::err_from_raw(ZX_ERR_INTERNAL_INTR_KILLED)), processed);
-        }
-
-        // Anything other than ZX_ERR_NEXT means we're done.
-        return (result, processed);
-    }
-
-    if let Err(status) = result
-        && status != Status::NEXT
-    {
-        core::hint::cold_path();
-        // If the iterator returned false, but status got changed from ZX_ERR_NEXT, then this means
-        // it attempted to send to a handler, but the sending process failed. We still have no way
-        // to handle the exception but we can at least make noise in the debuglog.
-        kprintln!(
-            concat!(
-                "KERN: Failed to deliver {:s} exception to exception handler ",
-                "in user thread {:u}.{:u} with status: {}",
-            ),
-            excp_type_to_string(exception_type),
-            thread.process().get_koid(),
-            thread.get_koid(),
-            status.into_raw(),
-        );
     }
 
     // If we got here we ran out of handlers and nobody resumed the thread.
-    (Err(Status::NEXT), processed)
+    ExceptionWorkerOutcome::TerminateProcess {
+        unprocessed_status: (!processed).then_some(Status::NEXT),
+    }
 }
 
 #[inline]
@@ -480,56 +496,55 @@ pub unsafe fn dispatch_user_exception(
     // no thread lock, dispatcher lock, spinlock, or active `ChainLockTransaction` is held, and
     // `with_exception_context` saves user state and releases the thread lock before invoking
     // `exception_handler_worker`.
-    let (result, processed) = unsafe {
+    let outcome = unsafe {
         with_exception_context(arch_context, || {
             exception_handler_worker(exception_type, arch_context, &thread)
         })
     };
 
-    let Err(status) = result else {
-        return Ok(());
-    };
-
     // If the thread wasn't resumed or explicitly killed, kill the whole process.
     // If the process is critical to the root job, any fatal exception merits
-    // logging all the details available whether the handler decided to kill the
-    // process, or no handler processed it at all.
+    // logging all the details available whether the thread was killed or no
+    // handler processed it at all.
     let process = thread.process();
-    if status.into_raw() == ZX_ERR_INTERNAL_INTR_KILLED {
-        // An exception handler has decided the process should be terminated.
-        if process.critical_to_root_job() {
-            // Terminating a critical process will likely reboot the system so dump some extra
-            // diagnostics to assist in debugging.
-            kprintln!("KERN: fatal exception in process critical to root job!");
+    match outcome {
+        ExceptionWorkerOutcome::Resume => return Ok(()),
+        ExceptionWorkerOutcome::ThreadKilled => {
+            if process.critical_to_root_job() {
+                // Terminating a critical process will likely reboot the system so dump some extra
+                // diagnostics to assist in debugging.
+                kprintln!("KERN: fatal exception in process critical to root job!");
+                let pname = get_task_name(process);
+                // SAFETY: Caller guarantees `arch_context` is valid for the current thread.
+                unsafe {
+                    dump_exception_context(exception_type, &thread, &pname, arch_context);
+                }
+            }
+        }
+        ExceptionWorkerOutcome::TerminateProcess { unprocessed_status } => {
             let pname = get_task_name(process);
-            // SAFETY: Caller guarantees `arch_context` is valid for the current thread.
-            unsafe {
-                dump_exception_context(exception_type, &thread, &pname, arch_context);
-            }
-        }
-    } else {
-        let pname = get_task_name(process);
 
-        if !processed {
-            // The exception was not handled. Normally, at least crashsvc would handle the
-            // exception and make a smarter decision about what to do with it, but in case it
-            // didn't, dump some info to the kernel logs.
-            kprintln!("KERN: exception_handler_worker returned {}", status.into_raw());
-            // SAFETY: Caller guarantees `arch_context` is valid for the current thread.
-            unsafe {
-                dump_exception_context(exception_type, &thread, &pname, arch_context);
+            if let Some(status) = unprocessed_status {
+                // The exception was not handled. Normally, at least crashsvc would handle the
+                // exception and make a smarter decision about what to do with it, but in case it
+                // didn't, dump some info to the kernel logs.
+                kprintln!("KERN: exception_handler_worker returned {}", status.into_raw());
+                // SAFETY: Caller guarantees `arch_context` is valid for the current thread.
+                unsafe {
+                    dump_exception_context(exception_type, &thread, &pname, arch_context);
+                }
             }
-        }
 
-        // This log message is load-bearing server-side as it's used to identify the
-        // critical component responsible for the reboot.
-        // Please notify //src/developer/forensics/OWNERS upon changing.
-        kprintln!(
-            "KERN: terminating process '{:s}' ({:u})",
-            c_str_bytes(&pname),
-            process.get_koid(),
-        );
-        process.kill(ZX_TASK_RETCODE_EXCEPTION_KILL);
+            // This log message is load-bearing server-side as it's used to identify the
+            // critical component responsible for the reboot.
+            // Please notify //src/developer/forensics/OWNERS upon changing.
+            kprintln!(
+                "KERN: terminating process '{:s}' ({:u})",
+                c_str_bytes(&pname),
+                process.get_koid(),
+            );
+            process.kill(ZX_TASK_RETCODE_EXCEPTION_KILL);
+        }
     }
 
     // Either the current thread or its whole process was killed, we can now stop

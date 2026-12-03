@@ -35,6 +35,23 @@ zr::static_assert_size_and_align!(
 define_kcounter!(DISPATCHER_EXCEPTION_CREATE_COUNT, "dispatcher.exception.create", Sum);
 define_kcounter!(DISPATCHER_EXCEPTION_DESTROY_COUNT, "dispatcher.exception.destroy", Sum);
 
+/// Outcome returned by [`ExceptionDispatcher::wait_for_handle_close`] after userspace closes an
+/// exception handle or the waiting thread is killed.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExceptionResponse {
+    /// The handler resolved the exception (`ZX_EXCEPTION_STATE_HANDLED`) and the thread should
+    /// resume.
+    Handled,
+    /// The handler declined to resolve the exception (`ZX_EXCEPTION_STATE_TRY_NEXT`); try the next
+    /// handler in the chain.
+    TryNext,
+    /// The handler requested thread termination (`ZX_EXCEPTION_STATE_THREAD_EXIT`).
+    ThreadExit,
+    /// The thread was killed (`ZX_ERR_INTERNAL_INTR_KILLED`) while waiting for a response.
+    ThreadKilled,
+}
+
 /// Internal state storage for `ExceptionDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
@@ -326,14 +343,7 @@ impl ExceptionDispatcher {
     ///
     /// This must be called exactly once every time this exception is successfully sent out to
     /// userspace, in order to wait for the response and reset the internal state.
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(())`: If the exception was handled and the thread should resume.
-    /// * `Err(Status::NEXT)`: If the exception should be passed to the next handler.
-    /// * `Err(Status::STOP)`: If the handler requested `ZX_EXCEPTION_STATE_THREAD_EXIT`.
-    /// * `Err(Status(ZX_ERR_INTERNAL_INTR_KILLED))`: If the thread was killed.
-    pub fn wait_for_handle_close(&self) -> Result<(), Status> {
+    pub(super) fn wait_for_handle_close(&self) -> ExceptionResponse {
         let state = self.state();
         state.canary.assert();
 
@@ -351,7 +361,7 @@ impl ExceptionDispatcher {
                 Err(status) if status.into_raw() == ZX_ERR_INTERNAL_INTR_KILLED => {
                     // If the thread was killed it doesn't matter whether the handler
                     // wanted to resume or not.
-                    return Err(status);
+                    return ExceptionResponse::ThreadKilled;
                 }
                 Err(status) => {
                     // Our event wait should only ever return one of the internal errors
@@ -364,13 +374,13 @@ impl ExceptionDispatcher {
         // Return the close action and reset it for next time.
         ksync::lock!(let mut guard = state.lock_lock());
         let fields = guard.as_mut().fields_mut();
-        let result = match *fields.disposition {
-            ZX_EXCEPTION_STATE_HANDLED => Ok(()),
-            ZX_EXCEPTION_STATE_THREAD_EXIT => Err(Status::STOP),
-            _ => Err(Status::NEXT),
+        let response = match *fields.disposition {
+            ZX_EXCEPTION_STATE_HANDLED => ExceptionResponse::Handled,
+            ZX_EXCEPTION_STATE_THREAD_EXIT => ExceptionResponse::ThreadExit,
+            _ => ExceptionResponse::TryNext,
         };
         *fields.disposition = ZX_EXCEPTION_STATE_TRY_NEXT;
-        result
+        response
     }
 
     /// Resets the exception state for the next handler.

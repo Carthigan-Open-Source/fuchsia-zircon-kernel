@@ -6,7 +6,7 @@
 
 use super::channel_dispatcher::MessageWaiter;
 use super::dispatcher::{DispatcherOps, impl_dispatcher_facade_with_state};
-use super::exception_dispatcher::ExceptionDispatcher;
+use super::exception_dispatcher::{ExceptionDispatcher, ExceptionResponse};
 use super::exceptionate::Exceptionate;
 use super::handle::KernelHandle;
 use super::process_dispatcher::ProcessDispatcher;
@@ -45,10 +45,9 @@ use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zr::ToMutPtr;
 use zx_status::Status;
 use zx_types::{
-    ZX_ERR_INTERNAL_INTR_KILLED, ZX_EXCEPTION_TARGET_JOB_DEBUGGER, ZX_EXCP_USER,
-    ZX_OBJ_TYPE_THREAD, ZX_THREAD_RUNNING, ZX_THREAD_SUSPENDED, ZX_THREAD_TERMINATED,
-    zx_duration_mono_ticks_t, zx_exception_context_t, zx_exception_report_t, zx_excp_type_t,
-    zx_info_thread_stats_t, zx_info_thread_t, zx_rights_t,
+    ZX_EXCEPTION_TARGET_JOB_DEBUGGER, ZX_EXCP_USER, ZX_OBJ_TYPE_THREAD, ZX_THREAD_RUNNING,
+    ZX_THREAD_SUSPENDED, ZX_THREAD_TERMINATED, zx_duration_mono_ticks_t, zx_exception_context_t,
+    zx_exception_report_t, zx_excp_type_t, zx_info_thread_stats_t, zx_info_thread_t, zx_rights_t,
 };
 
 use crate::kernel::types::cpu_mask_t;
@@ -57,6 +56,26 @@ const LOCAL_TRACE: u32 = 0;
 
 define_kcounter!(DISPATCHER_THREAD_CREATE_COUNT, "dispatcher.thread.create", Sum);
 define_kcounter!(DISPATCHER_THREAD_DESTROY_COUNT, "dispatcher.thread.destroy", Sum);
+
+/// Result of attempting to deliver an exception to a single [`Exceptionate`].
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExceptionDelivery {
+    /// No valid exception channel was attached (including absent or peer-closed channels).
+    NoHandler,
+    /// Sending the exception to a bound channel failed before delivery (never carries
+    /// `Status::NEXT`).
+    DeliveryFailed(Status),
+    /// The exception was delivered to a handler, which produced the given response.
+    Delivered(ExceptionResponse),
+}
+
+impl ExceptionDelivery {
+    /// Returns `true` if the exception was delivered to a handler.
+    pub(super) const fn was_delivered(self) -> bool {
+        matches!(self, Self::Delivered(_))
+    }
+}
 
 /// Internal state storage for `ThreadDispatcher`.
 ///
@@ -1597,33 +1616,20 @@ impl ThreadDispatcher {
 
     /// Sends an exception over the exception channel and blocks for a response.
     ///
-    /// Returns `(result, sent)`, where `sent` indicates whether the exception was successfully
-    /// sent over the given `exceptionate` channel. This can be used in the `Err(Status::NEXT)`
-    /// case to determine whether the exception channel didn't exist or it did exist but the
-    /// receiver opted not to handle the exception.
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(())`: If the exception was processed and the thread should resume.
-    /// * `Err(Status::NEXT)`: If there is no channel or the receiver opted to skip.
-    /// * `Err(Status::STOP)`: If the receiver requested `ZX_EXCEPTION_STATE_THREAD_EXIT`.
-    /// * `Err(Status::NO_MEMORY)`: On allocation failure.
-    /// * `Err(Status(ZX_ERR_INTERNAL_INTR_KILLED))`: If the thread was killed before receiving a
-    ///   response.
     /// # Panics
     ///
     /// Panics if `self` is not the currently executing user thread.
-    pub fn handle_exception(
+    pub(super) fn handle_exception(
         &self,
         exceptionate: &Exceptionate,
         exception: &RefPtr<ExceptionDispatcher>,
-    ) -> (Result<(), Status>, bool) {
+    ) -> ExceptionDelivery {
         self.state().canary.assert();
         ltrace_entry_obj!(self);
         debug_assert!(self.is_current());
 
         if !exceptionate.has_channel() {
-            return (Err(Status::NEXT), false);
+            return ExceptionDelivery::NoHandler;
         }
 
         // Mark as blocked before sending the exception, otherwise a handler could
@@ -1636,7 +1642,10 @@ impl ThreadDispatcher {
             // We send the exception while locked so that if it succeeds we can
             // atomically update our state.
             if let Err(status) = exceptionate.send_exception(exception) {
-                return (Err(status), false);
+                return match status {
+                    Status::NEXT => ExceptionDelivery::NoHandler,
+                    status => ExceptionDelivery::DeliveryFailed(status),
+                };
             }
 
             // This state is needed by `get_info_for_userspace()`.
@@ -1652,9 +1661,9 @@ impl ThreadDispatcher {
 
         ltracef!("blocking on exception response\n");
 
-        let mut result = exception.wait_for_handle_close();
+        let mut response = exception.wait_for_handle_close();
 
-        ltracef!("received exception response {}\n", Status::result_into_raw(result));
+        ltracef!("received exception response {:?}\n", response);
 
         ksync::lock!(let mut guard = self.state().lock_lock());
 
@@ -1669,10 +1678,10 @@ impl ThreadDispatcher {
         // the handler return value anyway.
         // SAFETY: `guard` holds `self`'s state lock.
         if unsafe { self.clear_exception_locked(guard.as_mut().token_mut()) } {
-            result = Err(Status::err_from_raw(ZX_ERR_INTERNAL_INTR_KILLED));
+            response = ExceptionResponse::ThreadKilled;
         }
 
-        (result, true)
+        ExceptionDelivery::Delivered(response)
     }
 
     /// Similar to [`Self::handle_exception`], but for single-shot exceptions which are sent to at
@@ -1743,8 +1752,7 @@ impl ThreadDispatcher {
         unsafe {
             with_exception_context(arch_context, || {
                 let _cleanup = zr::defer(|| exception.clear());
-                let (_result, sent) = self.handle_exception(exceptionate, &exception);
-                sent
+                self.handle_exception(exceptionate, &exception).was_delivered()
             })
         }
     }
