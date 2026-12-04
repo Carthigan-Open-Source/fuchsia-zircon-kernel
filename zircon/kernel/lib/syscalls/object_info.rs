@@ -21,7 +21,7 @@ use crate::vm::memory_stats::{
 };
 use core::sync::atomic::Ordering;
 use debug::ltracef;
-use fbl::Array;
+use fbl::{Array, BoundedVec};
 use syscalls_macro::syscall;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 use zx_status::Status;
@@ -658,13 +658,53 @@ pub fn sys_object_get_info(
                 ZX_RIGHT_INSPECT | ZX_RIGHT_MANAGE_PROCESS | ZX_RIGHT_MANAGE_THREAD,
             )?;
 
-            if buffer.is_null() && avail.is_null() && !actual.is_null() {
-                // Optimization for callers which call twice, the first time just to know the size.
-                return actual.write(process.handle_table().handle_count() as usize);
+            let max = buffer_size / core::mem::size_of::<zx_info_handle_extended_t>();
+            if max == 0 {
+                let count = process.handle_table().handle_count() as usize;
+                // Callers querying only the table size with a null buffer and null avail expect
+                // the handle count in actual.
+                let actual_records = if buffer.is_null() && avail.is_null() { count } else { 0 };
+                return actual_avail_result(actual_records, count, actual, avail);
             }
-            let handle_info = process.handle_table().get_handle_info()?;
 
-            multi_record_result(buffer, buffer_size, actual, avail, &handle_info)
+            // Batch user copies on the stack to amortize per-copy setup and teardown overhead.
+            const COPY_BATCH_SIZE: usize = 32;
+            type BoundedHandleExtVec = BoundedVec<zx_info_handle_extended_t, COPY_BATCH_SIZE>;
+            zr::static_assert!(core::mem::size_of::<BoundedHandleExtVec>() < page::SIZE);
+            let out = buffer.reinterpret::<zx_info_handle_extended_t>();
+            let mut batch = BoundedHandleExtVec::new();
+            let mut actual_records = 0;
+            let mut avail_records = 0;
+            process.handle_table().for_each_handle_batched(|handle_value, rights, disp| {
+                avail_records += 1;
+                if actual_records + batch.len() < max {
+                    batch.push(zx_info_handle_extended_t {
+                        type_: disp.get_type(),
+                        handle_value,
+                        rights,
+                        reserved: 0,
+                        koid: disp.get_koid(),
+                        related_koid: disp.get_related_koid(),
+                        peer_owner_koid: 0,
+                    });
+                    if batch.is_full() {
+                        out.element_offset(actual_records)
+                            .copy_slice_to_user(&batch)
+                            .map_err(|_| Status::INVALID_ARGS)?;
+                        actual_records += batch.len();
+                        batch.clear();
+                    }
+                }
+                Ok(())
+            })?;
+            if !batch.is_empty() {
+                out.element_offset(actual_records)
+                    .copy_slice_to_user(&batch)
+                    .map_err(|_| Status::INVALID_ARGS)?;
+                actual_records += batch.len();
+            }
+
+            actual_avail_result(actual_records, avail_records, actual, avail)
         }
         ZX_INFO_SOCKET => single_record_info!(SocketDispatcher, get_info),
         ZX_INFO_JOB => single_record_info!(JobDispatcher, get_info),
