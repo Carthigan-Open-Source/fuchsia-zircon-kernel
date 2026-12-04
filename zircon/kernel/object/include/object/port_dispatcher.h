@@ -72,7 +72,7 @@ zx_status_t cpp_port_dispatcher_create(
 //  3- Interrupt change notification: zx_interrupt_bind()
 //
 // The state and queue logic live in Rust (port_dispatcher.rs).
-class PortDispatcher final : public Dispatcher {
+class PortDispatcher final : public Dispatcher, public fbl::Recyclable<PortDispatcher> {
  public:
   ~PortDispatcher() final;
 
@@ -105,6 +105,9 @@ class PortDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<PortDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_port_dispatcher_create(
       uint32_t options, ffi::Uninitialized<KernelHandle<PortDispatcher>>* handle_out);
   explicit PortDispatcher(uint32_t options);

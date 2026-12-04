@@ -596,6 +596,8 @@ pub unsafe fn current_kill() {
 ///   and no spinlocks are held (`num_spinlocks_held() == 0`).
 /// - Neither the current thread's lock nor an active `ChainLockTransaction` is held on the
 ///   current CPU (`TA_EXCL(chainlock_transaction_token, current_thread->get_lock())`).
+/// - No lock conflicting with queued deferred object destructors is held, and no Rust reference
+///   (`&` or `&mut`) aliases any active [`DeferredDeleteScope`] on the calling thread.
 unsafe fn current_do_suspend() {
     let current_thread = current_get();
 
@@ -618,6 +620,15 @@ unsafe fn current_do_suspend() {
     // cleared `THREAD_SIGNAL_SUSPEND`, `process_pending_signals_slow()` would not re-enter here,
     // leaving `Lifecycle::Suspended` stuck).
     loop {
+        // The thread may stay suspended indefinitely, so destroy anything queued for deferred
+        // destruction so far (for example by `suspending()`) rather than holding it, and the side
+        // effects of its destructor, until the thread is resumed.
+        // SAFETY: Caller guarantees an initialized running `Thread` in blockable thread context
+        // (`!blocking_disallowed()`) with interrupts enabled, no spinlocks, thread lock,
+        // `ChainLockTransaction`, or locks conflicting with queued object destructors held, and no
+        // aliasing Rust reference to any active `DeferredDeleteScope`.
+        unsafe { drain_current() };
+
         let mut do_exit = false;
         {
             // Hold the thread's lock while we set up the suspend operation.
@@ -713,7 +724,8 @@ unsafe fn current_do_suspend() {
 
         if do_exit {
             // SAFETY: Interrupts are enabled, blocking is permitted, no locks or transactions are
-            // held, and the current thread is a live running non-idle thread.
+            // held, the current thread is a live running non-idle thread, and the caller guarantees
+            // no Rust reference aliases any active `DeferredDeleteScope`.
             unsafe { current_exit(0) };
         }
 
@@ -861,6 +873,10 @@ unsafe fn current_do_sample_stack(
 /// - If the current thread is a user thread, its architectural user-state storage is initialized.
 ///   `get_restricted_flag()` may only be set on a user thread with a bound `RestrictedState` and
 ///   exclusive access.
+/// - No [`DeferredDeleteScope`] is active on the calling thread. Signal handling installs its own
+///   scope around each handler that can drop objects and leaves it before disabling interrupts
+///   again, and it can abandon the kernel stack (thread exit, leaving restricted mode) without
+///   unwinding to an outer scope.
 #[inline(always)]
 pub unsafe fn process_pending_signals(
     source: crate::arch_rs::GeneralRegsSource,
@@ -906,6 +922,7 @@ unsafe fn process_pending_signals_slow(
     // before actually exiting.
     let mut exit_to_normal_mode = false;
     let mut sampled_stack = false;
+    let mut delete_scope = MaybeUninit::<DeferredDeleteScope>::uninit();
 
     // It's possible for certain signals to be asserted, processed, and then re-asserted during this
     // method so loop until there are no pending signals.
@@ -948,8 +965,12 @@ unsafe fn process_pending_signals_slow(
             // thread is committed to terminating and will never return so we don't need to worry
             // about disabling interrupts post-Exit.
             enable_ints();
+            // No deferred-deletion scope is installed here: `current_exit` installs its own around
+            // `exiting_current` and then drains and detaches before terminating.
             // SAFETY: Interrupts were just enabled, blocking is permitted, no locks or
-            // transactions are held, and the current thread is a live running non-idle thread.
+            // transactions are held, and the current thread is a live running non-idle thread. No
+            // `DeferredDeleteScope` is active (this function's precondition; every guard over
+            // `delete_scope` below is dropped at the end of its block), so none can be aliased.
             unsafe { current_exit(0) };
         }
 
@@ -1039,11 +1060,17 @@ unsafe fn process_pending_signals_slow(
             unsafe { Thread::clear_signals_ptr(current_thread, THREAD_SIGNAL_POLICY_KILL) };
 
             enable_ints();
-            // Kill will begin the sequence, but won't actually terminate the calling thread.
-            // Instead, it will raise THREAD_SIGNAL_KILL.  See that the signal was raised.  A
-            // subsequent iteration of this loop will process THREAD_SIGNAL_KILL.
-            crate::object::ProcessDispatcher::get_current()
-                .kill(zx_types::ZX_TASK_RETCODE_POLICY_KILL);
+            {
+                // SAFETY: `delete_scope` is not currently active, and `_deferred_delete` drops at
+                // block exit while interrupts are enabled and no locks are held in blockable thread
+                // context.
+                let _deferred_delete = unsafe { DeferredDeleteGuard::enter(&mut delete_scope) };
+                // Kill will begin the sequence, but won't actually terminate the calling thread.
+                // Instead, it will raise THREAD_SIGNAL_KILL.  See that the signal was raised.  A
+                // subsequent iteration of this loop will process THREAD_SIGNAL_KILL.
+                crate::object::ProcessDispatcher::get_current()
+                    .kill(zx_types::ZX_TASK_RETCODE_POLICY_KILL);
+            }
             debug_assert!(
                 // SAFETY: `current_thread` is the valid, live running thread.
                 (unsafe { Thread::signals_ptr(current_thread) } & THREAD_SIGNAL_KILL) != 0
@@ -1054,7 +1081,7 @@ unsafe fn process_pending_signals_slow(
         // THREAD_SIGNAL_SUSPEND
         //
         if (signals & THREAD_SIGNAL_SUSPEND) != 0 {
-            if has_user_thread {
+            let saved = if has_user_thread {
                 let saved = {
                     // SAFETY: `current_thread` is the valid, live running thread, and `&Thread` is
                     // scoped to this non-blocking block with interrupts disabled.
@@ -1090,43 +1117,48 @@ unsafe fn process_pending_signals_slow(
                 // exception/fault).  We're about the perform a save.  If the save fails (returns
                 // false), then we likely have a mismatched save/restore pair, which is a bug.
                 debug_assert!(saved);
-
-                enable_ints();
-                // SAFETY: Interrupts are enabled and `current_thread` is the running non-idle
-                // thread with no locks held.
-                unsafe { current_do_suspend() };
-                crate::arch_rs::disable_ints();
-
-                {
-                    // SAFETY: `current_thread` is the valid, live running thread, and `&Thread` is
-                    // scoped to this non-blocking block with interrupts disabled.
-                    let thread_ref: &Thread = unsafe { &*current_thread };
-                    // TODO(https://fxbug.dev/42076855): Do we need to hold the thread's lock here?
-                    single_chain_lock_guard_owned!(
-                        guard,
-                        thread_ref,
-                        NO_IRQ_SAVE_OPTION,
-                        clt_tag!("Thread::Current::ProcessPendingSignals")
-                    );
-                    let mut proof = guard.proof();
-                    if saved {
-                        // SAFETY: `saved` is true, so the matching `save_user_state_locked` above
-                        // saved user state; interrupts are disabled and `proof` witnesses
-                        // `current_thread`'s lock.
-                        unsafe { proof.restore_user_state_locked(current_thread) };
-                    }
-                    // SAFETY: `proof` witnesses `current_thread`'s lock.
-                    unsafe {
-                        crate::arch_rs::ops::reset_suspended_general_regs(current_thread);
-                    }
-                }
+                saved
             } else {
                 // No user mode component so we don't need to save any register state.
-                enable_ints();
+                false
+            };
+
+            enable_ints();
+            {
+                // SAFETY: `delete_scope` is not currently active, and `_deferred_delete` drops at
+                // block exit (or `current_exit` drains and detaches it if `current_do_suspend`
+                // exits) while interrupts are enabled and no locks are held in blockable thread
+                // context.
+                let _deferred_delete = unsafe { DeferredDeleteGuard::enter(&mut delete_scope) };
                 // SAFETY: Interrupts are enabled and `current_thread` is the running non-idle
-                // thread with no locks held.
+                // thread with no locks held, and `delete_scope` is only reached through
+                // `_deferred_delete`'s raw pointer.
                 unsafe { current_do_suspend() };
-                crate::arch_rs::disable_ints();
+            }
+            crate::arch_rs::disable_ints();
+
+            if has_user_thread {
+                // SAFETY: `current_thread` is the valid, live running thread, and `&Thread` is
+                // scoped to this non-blocking block with interrupts disabled.
+                let thread_ref: &Thread = unsafe { &*current_thread };
+                // TODO(https://fxbug.dev/42076855): Do we need to hold the thread's lock here?
+                single_chain_lock_guard_owned!(
+                    guard,
+                    thread_ref,
+                    NO_IRQ_SAVE_OPTION,
+                    clt_tag!("Thread::Current::ProcessPendingSignals")
+                );
+                let mut proof = guard.proof();
+                if saved {
+                    // SAFETY: `saved` is true, so the matching `save_user_state_locked` above
+                    // saved user state; interrupts are disabled and `proof` witnesses
+                    // `current_thread`'s lock.
+                    unsafe { proof.restore_user_state_locked(current_thread) };
+                }
+                // SAFETY: `proof` witnesses `current_thread`'s lock.
+                unsafe {
+                    crate::arch_rs::ops::reset_suspended_general_regs(current_thread);
+                }
             }
         }
 
@@ -1166,10 +1198,16 @@ unsafe fn process_pending_signals_slow(
                 sampled_stack = true;
                 // Sampling the user stack may page fault as we try to do usercopies.
                 enable_ints();
-                // SAFETY: Interrupts are enabled, `current_thread` is the running thread,
-                // `has_user_thread` matches `user_thread_ptr`, and `gregs` matches `source`.
-                unsafe {
-                    current_do_sample_stack(current_thread, has_user_thread, source, gregs);
+                {
+                    // SAFETY: `delete_scope` is not currently active, and `_deferred_delete` drops
+                    // at block exit while interrupts are enabled and no locks are held in blockable
+                    // thread context.
+                    let _deferred_delete = unsafe { DeferredDeleteGuard::enter(&mut delete_scope) };
+                    // SAFETY: Interrupts are enabled, `current_thread` is the running thread,
+                    // `has_user_thread` matches `user_thread_ptr`, and `gregs` matches `source`.
+                    unsafe {
+                        current_do_sample_stack(current_thread, has_user_thread, source, gregs);
+                    }
                 }
                 crate::arch_rs::disable_ints();
             } else {
@@ -1202,11 +1240,15 @@ unsafe fn process_pending_signals_slow(
     if exit_to_normal_mode {
         match source {
             crate::arch_rs::GeneralRegsSource::Iframe => {
-                // SAFETY: `source == Iframe` guarantees `gregs` points to a valid `Iframe`, and
-                // `restricted_leave_iframe` is called with interrupts disabled on a thread in
-                // restricted mode.
+                // SAFETY: `source == Iframe` guarantees `gregs` points to a valid `Iframe`.
+                let iframe = unsafe { &*gregs.cast::<crate::arch_rs::Iframe>() };
+                // SAFETY: Upholds the `restricted_leave_iframe` preconditions: interrupts are
+                // disabled and the current user thread is in restricted mode
+                // (`get_restricted_flag()` above) with exclusive access to its bound
+                // `RestrictedState`. No `DeferredDeleteScope` is active: none was on entry (this
+                // function's precondition) and every guard over `delete_scope` was dropped at the
+                // end of its block above.
                 unsafe {
-                    let iframe = &*gregs.cast::<crate::arch_rs::Iframe>();
                     crate::kernel::restricted::restricted_leave_iframe(
                         iframe,
                         zx_types::ZX_RESTRICTED_REASON_KICK,
@@ -1215,11 +1257,15 @@ unsafe fn process_pending_signals_slow(
             }
             #[cfg(target_arch = "x86_64")]
             crate::arch_rs::GeneralRegsSource::Syscall => {
-                // SAFETY: `source == Syscall` guarantees `gregs` points to a valid `SyscallRegs`,
-                // and `restricted_leave_syscall` is called with interrupts disabled on a thread in
-                // restricted mode.
+                // SAFETY: `source == Syscall` guarantees `gregs` points to a valid `SyscallRegs`.
+                let syscall_regs = unsafe { &*gregs.cast::<crate::arch_rs::SyscallRegs>() };
+                // SAFETY: Upholds the `restricted_leave_syscall` preconditions: interrupts are
+                // disabled and the current user thread is in restricted mode
+                // (`get_restricted_flag()` above) with exclusive access to its bound
+                // `RestrictedState`. No `DeferredDeleteScope` is active: none was on entry (this
+                // function's precondition) and every guard over `delete_scope` was dropped at the
+                // end of its block above.
                 unsafe {
-                    let syscall_regs = &*gregs.cast::<crate::arch_rs::SyscallRegs>();
                     crate::kernel::restricted::restricted_leave_syscall(
                         syscall_regs,
                         zx_types::ZX_RESTRICTED_REASON_KICK,

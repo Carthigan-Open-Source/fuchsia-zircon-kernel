@@ -25,7 +25,7 @@ zx_status_t cpp_fifo_dispatcher_create(
     ffi::Uninitialized<KernelHandle<FifoDispatcher>>* handle_out);
 }  // extern "C"
 
-class FifoDispatcher final : public Dispatcher {
+class FifoDispatcher final : public Dispatcher, public fbl::Recyclable<FifoDispatcher> {
  public:
   FifoDispatcher(void* holder, uint32_t count, uint32_t elem_size, void* data);
   ~FifoDispatcher() final;
@@ -36,6 +36,9 @@ class FifoDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<FifoDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   OpaqueStorage<kFifoDispatcherStateSize, kFifoDispatcherStateAlign> opaque_storage_;
 };
 

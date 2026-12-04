@@ -24,7 +24,7 @@ zx_status_t cpp_memory_stall_event_dispatcher_create(
     uint32_t kind, ffi::Uninitialized<KernelHandle<EventDispatcher>>* out_handle);
 }
 
-class EventDispatcher : public Dispatcher {
+class EventDispatcher : public Dispatcher, public fbl::Recyclable<EventDispatcher> {
  public:
   ~EventDispatcher() override;
 
@@ -47,6 +47,9 @@ class EventDispatcher : public Dispatcher {
   explicit EventDispatcher(DispatcherKind kind);
 
  private:
+  friend class fbl::Recyclable<EventDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   OpaqueStorage<kEventDispatcherStateSize, kEventDispatcherStateAlign> opaque_storage_;
 };
 
@@ -55,11 +58,15 @@ class EventDispatcher : public Dispatcher {
 // Its state - the kind of stall being watched and the StallObserver that watches it - lives in
 // Rust, which is also where the observer's callbacks land. See //zircon/kernel/object/
 // event_dispatcher.rs and //zircon/kernel/lib/stall/src/mod.rs.
-class MemoryStallEventDispatcher final : public EventDispatcher {
+class MemoryStallEventDispatcher final : public EventDispatcher,
+                                         public fbl::Recyclable<MemoryStallEventDispatcher> {
  public:
   ~MemoryStallEventDispatcher() final;
 
  private:
+  friend class fbl::Recyclable<MemoryStallEventDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_memory_stall_event_dispatcher_create(
       uint32_t kind, ffi::Uninitialized<KernelHandle<EventDispatcher>>* out_handle);
   explicit MemoryStallEventDispatcher(uint32_t kind);

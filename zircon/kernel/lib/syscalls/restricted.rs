@@ -31,8 +31,11 @@ pub fn sys_restricted_enter(
     if options != 0 {
         return Err(Status::INVALID_ARGS);
     }
-    // SAFETY: Syscall entry runs on an initialized user thread in normal mode with no live
-    // references to its `RestrictedState`.
+    // SAFETY: `do_syscall` runs syscall handlers on an initialized user thread
+    // (`ProcessDispatcher` bound) in blockable thread context (`!blocking_disallowed()`), not in
+    // restricted mode, with interrupts enabled, no locks or active `ChainLockTransaction` held,
+    // exclusive access and no live references to its `RestrictedState`, and no aliasing Rust
+    // references to `do_syscall`'s installed `DeferredDeleteScope`.
     unsafe { restricted_enter(vector_table_ptr, context) }?;
     Ok(())
 }

@@ -69,7 +69,7 @@ bool rust_thread_dispatcher_handle_single_shot_exception(
 void cpp_thread_dispatcher_reset_core_thread(ThreadDispatcher* thread);
 }
 
-class ThreadDispatcher final : public Dispatcher {
+class ThreadDispatcher final : public Dispatcher, public fbl::Recyclable<ThreadDispatcher> {
  public:
   using EntryState = UserEntryState;
 
@@ -124,6 +124,13 @@ class ThreadDispatcher final : public Dispatcher {
   //
   // Internally sets up the required exception state and creates the exception
   // object from |exception_type| and |context|.
+  //
+  // Preconditions: |this| is the currently executing user thread, interrupts are enabled,
+  // blocking is permitted (!arch_blocking_disallowed()), none of get_lock(), any thread lock,
+  // spinlock, ChainLockTransaction, or lock conflicting with queued deferred object destructors
+  // is held, |context| describes the current thread with any non-null |context.frame| valid,
+  // initialized, and writable for the duration of the call without conflicting Rust references,
+  // and no Rust reference aliases any active DeferredDeleteScope on the calling thread.
   //
   // Returns true if the exception was sent.
   bool HandleSingleShotException(Exceptionate* exceptionate, zx_excp_type_t exception_type,
@@ -273,6 +280,9 @@ class ThreadDispatcher final : public Dispatcher {
   // thread list node, and state lock; the remaining fields above migrate into it as the methods
   // that use them move to Rust.
   OpaqueStorage<kThreadDispatcherStateSize, kThreadDispatcherStateAlign> opaque_storage_;
+
+  friend class fbl::Recyclable<ThreadDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
 };
 
 extern "C" {

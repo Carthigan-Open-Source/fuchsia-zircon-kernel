@@ -34,7 +34,7 @@ zx_status_t rust_resource_dispatcher_get_name(const ResourceDispatcher* disp,
                                               char out_name[ZX_MAX_NAME_LEN]);
 }  // extern "C"
 
-class ResourceDispatcher final : public Dispatcher {
+class ResourceDispatcher final : public Dispatcher, public fbl::Recyclable<ResourceDispatcher> {
  public:
   zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
   bool is_waitable() const final { return ZX_DEFAULT_RESOURCE_RIGHTS & ZX_RIGHT_WAIT; }
@@ -57,6 +57,9 @@ class ResourceDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<ResourceDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_resource_dispatcher_create(
       zx_rsrc_kind_t, uint64_t, size_t, uint32_t, const char*, size_t, void*, void*,
       ffi::Uninitialized<KernelHandle<ResourceDispatcher>>*);

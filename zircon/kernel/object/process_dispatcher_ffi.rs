@@ -241,21 +241,15 @@ pub extern "C" fn rust_process_dispatcher_lookup_process_by_id(
 ///
 /// # Safety
 ///
-/// * `thread` must be the currently executing user thread (`thread.is_current()`) and belong to
-///   `process`, in a blocking-permitted context with interrupts enabled (required by
-///   [`ProcessDispatcher::on_process_start_for_job_debugger`]).
-/// * `thread`'s dispatcher lock (`thread.state().lock`) must not be held, nor any thread lock,
-///   spinlock, or active `ChainLockTransaction` (required by
-///   [`ProcessDispatcher::on_process_start_for_job_debugger`]).
-/// * `context` must describe `thread`, and if `context.frame` is non-null, it must point to a
-///   valid, initialized, writable `Iframe` for the duration of the call without conflicting Rust
-///   references (required by [`ProcessDispatcher::on_process_start_for_job_debugger`]).
+/// The caller must uphold the [`ProcessDispatcher::on_process_start_for_job_debugger`]
+/// preconditions for `process`, `thread`, and `context`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_process_dispatcher_on_process_start_for_job_debugger(
     process: &ProcessDispatcher,
     thread: &ThreadDispatcher,
     context: &ArchExceptionContext,
 ) {
-    // SAFETY: Guaranteed by the caller per this function's `# Safety` contract.
+    // SAFETY: The caller upholds the `ProcessDispatcher::on_process_start_for_job_debugger`
+    // preconditions per this function's `# Safety` contract.
     unsafe { process.on_process_start_for_job_debugger(thread, context) };
 }

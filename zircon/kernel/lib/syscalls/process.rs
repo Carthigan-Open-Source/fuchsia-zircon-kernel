@@ -216,9 +216,12 @@ pub fn sys_process_start(
 #[syscall]
 pub fn sys_process_exit(retcode: i64) {
     ltracef!("retcode {}\n", retcode);
-    // SAFETY: Syscalls execute on a running user thread after `ConstructFirstThread` with
-    // interrupts enabled, blocking permitted, and no spinlocks, thread locks, or
-    // `ChainLockTransaction` held.
+    // SAFETY: Upholds the `ThreadDispatcher::exit_current` preconditions. Syscalls execute on a
+    // live, non-idle running user thread after `ConstructFirstThread` with interrupts enabled and
+    // blocking permitted. This syscall holds no `ChainLockTransaction`, thread lock,
+    // `Thread::get_list_lock()`, scheduler lock, spinlock, or lock conflicting with queued
+    // deferred object destructors. The only active `DeferredDeleteScope` is the syscall root
+    // scope embedded in `Thread`, which is only reached through raw pointers.
     unsafe { ProcessDispatcher::exit_current(retcode) }
 }
 

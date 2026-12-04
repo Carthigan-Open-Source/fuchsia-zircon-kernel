@@ -46,11 +46,13 @@ unsafe extern "C" {
 ///   kernel stack with no conflicting Rust references for the duration of the call.
 /// - Blocking is permitted, and no spinlocks, thread lock, dispatcher locks, lockdep-tracked
 ///   locks, or active `ChainLockTransaction` are held.
+/// - No `DeferredDeleteScope` is active on the calling thread.
 // SAFETY: The symbol name is unique and matches the assembly call in `syscall.S`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn x86_syscall_process_pending_signals(gregs: *mut SyscallRegs) {
-    // SAFETY: Discharged by this function's `# Safety` contract, which matches
-    // `exceptions::syscall_process_pending_signals` verbatim.
+    // SAFETY: The caller upholds the `exceptions::syscall_process_pending_signals` preconditions:
+    // this function's `# Safety` contract lists the same requirements, including that no
+    // `DeferredDeleteScope` is active on the calling thread.
     unsafe { exceptions::syscall_process_pending_signals(gregs) }
 }
 
@@ -118,10 +120,12 @@ pub unsafe extern "C" fn x86_nmi_handler(frame: &Iframe) {
 ///   with no conflicting Rust references for the duration of the call.
 /// - Blocking is permitted, and no spinlocks, thread lock, dispatcher locks, lockdep-tracked
 ///   locks, or active `ChainLockTransaction` are held.
+/// - No `DeferredDeleteScope` is active on the calling thread.
 // SAFETY: The symbol name is unique and matches the C FFI declaration in `<kernel/thread.h>`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_iframe_process_pending_signals(iframe: *mut Iframe) {
-    // SAFETY: Discharged by this function's `# Safety` contract, which matches
-    // `exceptions::iframe_process_pending_signals` verbatim.
+    // SAFETY: The caller upholds the `exceptions::iframe_process_pending_signals` preconditions:
+    // this function's `# Safety` contract lists the same requirements, including that no
+    // `DeferredDeleteScope` is active on the calling thread.
     unsafe { exceptions::iframe_process_pending_signals(iframe) }
 }

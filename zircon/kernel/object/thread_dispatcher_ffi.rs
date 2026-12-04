@@ -175,12 +175,8 @@ pub extern "C" fn rust_thread_dispatcher_get_core_thread_lock(
 ///
 /// # Safety
 ///
-/// * `thread` must be the currently executing user thread (`thread.is_current()`).
-/// * `thread`'s dispatcher lock must not be held (`TA_EXCL(get_lock())`), nor any thread lock,
-///   spinlock, or active `ChainLockTransaction`.
-/// * `arch_context` must describe the current thread, and if `arch_context.frame` is non-null, it
-///   must point to a valid, initialized, writable `Iframe` for the duration of the call without
-///   conflicting Rust references.
+/// The caller must uphold the [`ThreadDispatcher::handle_single_shot_exception`] preconditions for
+/// `thread` and `arch_context`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_thread_dispatcher_handle_single_shot_exception(
     thread: &ThreadDispatcher,
@@ -188,7 +184,8 @@ pub unsafe extern "C" fn rust_thread_dispatcher_handle_single_shot_exception(
     exception_type: zx_excp_type_t,
     arch_context: &ArchExceptionContext,
 ) -> bool {
-    // SAFETY: Caller upholds all preconditions of `handle_single_shot_exception`.
+    // SAFETY: The caller upholds the `ThreadDispatcher::handle_single_shot_exception`
+    // preconditions per this function's `# Safety` contract.
     unsafe { thread.handle_single_shot_exception(exceptionate, exception_type, arch_context) }
 }
 

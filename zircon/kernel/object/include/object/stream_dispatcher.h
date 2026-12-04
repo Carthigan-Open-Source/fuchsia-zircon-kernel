@@ -30,7 +30,7 @@ void rust_stream_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_stream_dispatcher_state_get_lock(const void* state);
 }
 
-class StreamDispatcher final : public Dispatcher {
+class StreamDispatcher final : public Dispatcher, public fbl::Recyclable<StreamDispatcher> {
  public:
   ~StreamDispatcher() final;
 
@@ -46,6 +46,9 @@ class StreamDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<StreamDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_stream_dispatcher_create(
       uint32_t, VmObjectPaged*, StreamSizeManager*, zx_off_t,
       ffi::Uninitialized<KernelHandle<StreamDispatcher>>*);

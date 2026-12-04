@@ -35,7 +35,9 @@ zx_status_t rust_bus_transaction_initiator_dispatcher_get_name(
     const BusTransactionInitiatorDispatcher* disp, char (*out_name)[ZX_MAX_NAME_LEN]);
 }
 
-class BusTransactionInitiatorDispatcher final : public Dispatcher {
+class BusTransactionInitiatorDispatcher final
+    : public Dispatcher,
+      public fbl::Recyclable<BusTransactionInitiatorDispatcher> {
  public:
   ~BusTransactionInitiatorDispatcher() final;
   zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
@@ -62,6 +64,9 @@ class BusTransactionInitiatorDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<BusTransactionInitiatorDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_bus_transaction_initiator_dispatcher_create(
       const void* bti,
       ffi::Uninitialized<KernelHandle<BusTransactionInitiatorDispatcher>>* handle_out);

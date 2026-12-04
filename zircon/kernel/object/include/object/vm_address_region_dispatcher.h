@@ -30,7 +30,8 @@ void rust_vm_address_region_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_vm_address_region_dispatcher_state_get_lock(const void* state);
 }
 
-class VmAddressRegionDispatcher final : public Dispatcher {
+class VmAddressRegionDispatcher final : public Dispatcher,
+                                        public fbl::Recyclable<VmAddressRegionDispatcher> {
  public:
   ~VmAddressRegionDispatcher() final;
 
@@ -48,6 +49,9 @@ class VmAddressRegionDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<VmAddressRegionDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_vmar_dispatcher_create(
       VmAddressRegion* vmar, arch_mmu_flags_t base_arch_mmu_flags,
       ffi::Uninitialized<KernelHandle<VmAddressRegionDispatcher>>* handle_out);

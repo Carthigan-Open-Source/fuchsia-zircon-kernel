@@ -858,9 +858,12 @@ pub unsafe fn spawn(
 ///   with the current thread being a valid, live, non-idle [`Thread`] in
 ///   `ThreadStateKind::Running`.
 /// - Blocking is permitted (`!blocking_disallowed()`), and no [`ChainLockTransaction`], thread
-///   lock, `Thread::get_list_lock()`, scheduler lock, or spinlock is held on the calling CPU.
-/// - If the current thread has an attached `user_thread` (`ThreadDispatcher`), interrupts are
-///   enabled (`!ints_disabled()`).
+///   lock, `Thread::get_list_lock()`, scheduler lock, spinlock, or lock conflicting with queued
+///   deferred object destructors is held on the calling CPU.
+/// - If the current thread has an attached `user_thread` (`ThreadDispatcher`) or an active
+///   [`DeferredDeleteScope`], interrupts are enabled (`!ints_disabled()`).
+/// - No Rust reference (`&` or `&mut`) aliases any active [`DeferredDeleteScope`] on the calling
+///   thread.
 pub unsafe fn current_exit(retcode: i32) -> ! {
     let current_thread = current_get();
     debug_assert!(!current_thread.is_null() && current_thread.is_aligned());
@@ -874,11 +877,27 @@ pub unsafe fn current_exit(retcode: i32) -> ! {
     // `free_thread_resources`.
     if let Some(user_thread) = unsafe { Thread::user_thread_ptr(current_thread).as_ref() } {
         debug_assert!(!crate::arch_rs::ints_disabled());
+        let mut delete_scope = MaybeUninit::<DeferredDeleteScope>::uninit();
+        // SAFETY: `delete_scope` is fresh stack storage and `_deferred_delete` drops at block exit
+        // (nested if an outer scope is already active, or draining queued objects here otherwise)
+        // while interrupts are enabled and no locks are held in blockable thread context.
+        let _deferred_delete = unsafe { DeferredDeleteGuard::enter(&mut delete_scope) };
         // SAFETY: `user_thread` is the `ThreadDispatcher` of the currently exiting user thread,
-        // which will never reenter userspace, and the caller guarantees interrupts are enabled,
-        // blocking is permitted, and no spinlocks or chain locks are held.
+        // which will never reenter userspace, the caller guarantees interrupts are enabled,
+        // blocking is permitted, and no spinlocks, chain locks, or locks conflicting with queued
+        // deferred object destructors are held, and `delete_scope` is only reached through
+        // `_deferred_delete`'s raw pointer.
         unsafe { user_thread.exiting_current() };
     }
+
+    // Drain any deferred object deletions queued on this thread (for example, during
+    // `sys_thread_exit` or `exiting_current`) and detach any stack-allocated deletion scope before
+    // disabling interrupts and terminating without unwinding the stack.
+    // SAFETY: Caller guarantees `current_thread` is initialized in normal thread context
+    // (`!blocking_disallowed()`) with no conflicting locks held, that interrupts are enabled
+    // whenever a `DeferredDeleteScope` is active, and that no Rust reference aliases an active
+    // scope (`delete_scope` above was only reached through `_deferred_delete`, now dropped).
+    unsafe { drain_and_detach_current() };
 
     // Start by locking this thread, and setting the flag which indicates that it
     // can no longer be the owner of any OwnedWaitQueues in the system.  This will
@@ -1191,6 +1210,8 @@ pub(super) unsafe extern "C" fn rust_thread_trampoline() -> ! {
     // valid to invoke on this new thread.
     let ret = unsafe { entry(arg) };
     // SAFETY: `entry` has returned in normal running non-idle thread context with interrupts
-    // enabled, blocking permitted, and no locks or `ChainLockTransaction` held.
+    // enabled, blocking permitted, and no locks or `ChainLockTransaction` held. This frame holds
+    // no reference to a `DeferredDeleteScope`, and any scope `entry` installed was a lexical guard
+    // that it left before returning.
     unsafe { current_exit(ret) }
 }

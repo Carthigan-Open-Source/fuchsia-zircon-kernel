@@ -9,6 +9,7 @@
 //! A Dpc may not execute on the original current cpu if it is hotunplugged/offlined.
 //! Dpcs may block, though this may starve other queued work.
 
+use crate::kernel::deferred_deleter::{DeferredDeleteGuard, DeferredDeleteScope};
 use crate::kernel::event::Event;
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::scheduler_state::SchedulerStateBaseProfile;
@@ -20,7 +21,7 @@ use crate::kernel::types::{INVALID_CPU, cpu_num_t, cpu_num_to_mask};
 use crate::platform_rs::timer::{DurationMono, InstantMono};
 use core::ffi::c_void;
 use core::fmt::Write as _;
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{MaybeUninit, align_of, offset_of, size_of};
 use core::ptr::NonNull;
 use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, StringBuffer};
 use ksync::{KMutex, LockToken, PhantomMutex};
@@ -180,7 +181,11 @@ impl DpcQueue {
         extern "C" fn entry(arg: *mut c_void) -> i32 {
             // SAFETY: `arg` was passed via `self.as_ffi_arg()` from a `'static` `DpcQueue`.
             let queue = unsafe { DpcQueue::from_ffi_arg(arg) };
-            queue.do_work()
+            // SAFETY: `entry` is the start routine of the DPC worker thread created below, so it
+            // runs on that initialized `Thread` in blockable thread context
+            // (`!blocking_disallowed()`) with interrupts enabled and no locks or
+            // `ChainLockTransaction` held.
+            unsafe { queue.do_work() }
         }
 
         // SAFETY: `name_cstr.as_ptr()` is a valid null-terminated C string, `entry` is a valid
@@ -294,7 +299,15 @@ impl DpcQueue {
         self.event.signal();
     }
 
-    fn do_work(&self) -> i32 {
+    /// Runs queued `Dpc`s until the queue is stopped.
+    ///
+    /// # Safety
+    ///
+    /// The caller must be the start routine of this queue's worker thread: the calling CPU's
+    /// current `Thread` pointer is initialized, in blockable thread context
+    /// (`!blocking_disallowed()`), with interrupts enabled and no spinlocks,
+    /// `ChainLockTransaction`, or other locks held.
+    unsafe fn do_work(&self) -> i32 {
         loop {
             // Wait for a Dpc to fire.
             let err = self.event.wait_infinite();
@@ -324,8 +337,21 @@ impl DpcQueue {
                 Dpc { node: DoublyLinkedListNode::new(), func: dpc_ref.func, arg: dpc_ref.arg }
             };
 
-            // Call the Dpc.
-            dpc_local.invoke();
+            // Call the Dpc inside a deferred-destruction scope so objects dropped during the DPC
+            // (for example, `ThreadDispatcher` / `ProcessDispatcher` freed by `Thread::FreeDpc`)
+            // are destroyed iteratively after `invoke` unwinds.
+            {
+                let mut delete_scope = MaybeUninit::<DeferredDeleteScope>::uninit();
+                // SAFETY: `delete_scope` is fresh stack storage that is not active on any thread,
+                // and `_deferred_delete` drops normally at block exit (not leaked) before
+                // `delete_scope` goes out of scope. This function's preconditions give an
+                // initialized `Thread` in blockable thread context (`!blocking_disallowed()`) with
+                // interrupts enabled and no spinlocks, `ChainLockTransaction`, or other locks held;
+                // `DpcLock` was released above and a `Dpc` callback returns in the context it was
+                // called in, so the same holds when the guard drops and drains.
+                let _deferred_delete = unsafe { DeferredDeleteGuard::enter(&mut delete_scope) };
+                dpc_local.invoke();
+            }
         }
     }
 }

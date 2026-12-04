@@ -1094,7 +1094,9 @@ pub(super) unsafe fn exception_handler(frame: *mut Iframe) {
         // SAFETY: Interrupts are disabled, `%gs.base` and `current_thread` (`THREAD_RUNNING`) are
         // valid on return to user space with blocking permitted and no spinlocks, thread lock,
         // dispatcher locks, or active `ChainLockTransaction` held, and `frame` is valid and
-        // exclusively writable.
+        // exclusively writable. No `DeferredDeleteScope` is active: the exception came from user
+        // mode, which is only entered with no scope installed, and every scope installed while
+        // handling it was a lexical guard that has been dropped.
         unsafe { iframe_process_pending_signals(frame) };
     }
     debug_assert!(
@@ -1111,7 +1113,9 @@ pub(super) unsafe fn exception_handler(frame: *mut Iframe) {
 ///
 /// # Safety
 ///
-/// The caller must ensure that:
+/// The caller must uphold the [`thread::process_pending_signals`] preconditions for
+/// [`GeneralRegsSource::Syscall`] and `gregs`. In particular:
+///
 /// - `%gs.base` points to the current CPU's `x86_percpu` and `ConstructFirstThread` has completed,
 ///   with the current thread in the `THREAD_RUNNING` state.
 /// - Interrupts are disabled on entry.
@@ -1119,6 +1123,7 @@ pub(super) unsafe fn exception_handler(frame: *mut Iframe) {
 ///   kernel stack with no conflicting Rust references for the duration of the call.
 /// - Blocking is permitted, and no spinlocks, thread lock, dispatcher locks, lockdep-tracked
 ///   locks, or active `ChainLockTransaction` are held.
+/// - No `DeferredDeleteScope` is active on the calling thread.
 #[inline(always)]
 pub(super) unsafe fn syscall_process_pending_signals(gregs: *mut SyscallRegs) {
     debug_assert!(!gregs.is_null());
@@ -1133,7 +1138,9 @@ pub(super) unsafe fn syscall_process_pending_signals(gregs: *mut SyscallRegs) {
 ///
 /// # Safety
 ///
-/// The caller must ensure that:
+/// The caller must uphold the [`thread::process_pending_signals`] preconditions for
+/// [`GeneralRegsSource::Iframe`] and `iframe`. In particular:
+///
 /// - `%gs.base` points to the current CPU's `x86_percpu` and `ConstructFirstThread` has completed,
 ///   with the current thread in the `THREAD_RUNNING` state.
 /// - Interrupts are disabled on entry.
@@ -1141,6 +1148,7 @@ pub(super) unsafe fn syscall_process_pending_signals(gregs: *mut SyscallRegs) {
 ///   with no conflicting Rust references for the duration of the call.
 /// - Blocking is permitted, and no spinlocks, thread lock, dispatcher locks, lockdep-tracked
 ///   locks, or active `ChainLockTransaction` are held.
+/// - No `DeferredDeleteScope` is active on the calling thread.
 #[inline(always)]
 pub(super) unsafe fn iframe_process_pending_signals(iframe: *mut Iframe) {
     debug_assert!(!iframe.is_null());

@@ -413,8 +413,9 @@ pub unsafe fn secondary_cpu_entry() -> ! {
     // Exit from our bootstrap thread, and enter the scheduler on this cpu.
     // SAFETY: This secondary CPU's per-CPU state is initialized, `construct_first_thread` has
     // completed, the current bootstrap thread is a valid live non-idle kernel-only `Thread` (no
-    // `user_thread`) in `ThreadStateKind::Running`, blocking is permitted (enabled by
-    // `set_curr_cpu_active(true)`), and no locks or `ChainLockTransaction` are held.
+    // `user_thread` or active `DeferredDeleteScope`, so there is no scope to alias) in
+    // `ThreadStateKind::Running`, blocking is permitted (enabled by `set_curr_cpu_active(true)`),
+    // and no locks or `ChainLockTransaction` are held.
     unsafe { current_exit(0) }
 }
 

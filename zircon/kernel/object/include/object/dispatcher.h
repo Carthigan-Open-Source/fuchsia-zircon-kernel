@@ -19,12 +19,12 @@
 
 #include <fbl/canary.h>
 #include <fbl/intrusive_double_list.h>
-#include <fbl/intrusive_single_list.h>
 #include <fbl/macros.h>
 #include <fbl/recycler.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_counted_upgradeable.h>
 #include <fbl/ref_ptr.h>
+#include <kernel/deferred_deleter.h>
 #include <kernel/lockdep.h>
 #include <kernel/mutex.h>
 #include <kernel/spinlock.h>
@@ -43,6 +43,8 @@ void cpp_dispatcher_clear_signals(Dispatcher* disp, zx_signals_t signals);
 void* cpp_dispatcher_get_ref_counted(const Dispatcher* disp);
 zx_koid_t cpp_dispatcher_get_koid(const Dispatcher* disp);
 void cpp_dispatcher_recycle(Dispatcher* disp);
+DeferredDeleteNode* cpp_dispatcher_get_delete_node(Dispatcher* disp);
+void cpp_dispatcher_destroy_deferred(Dispatcher* disp);
 zx_status_t cpp_dispatcher_add_observer(Dispatcher* dispatcher, SignalObserver* observer,
                                         const void* handle, zx_signals_t signals);
 bool cpp_dispatcher_remove_observer(Dispatcher* dispatcher, SignalObserver* observer,
@@ -73,7 +75,10 @@ struct DispatchTag;
           offsetof(Class, member) == (offset_const), #Class " " #member " offset mismatch"); \
   _Pragma("GCC diagnostic pop")
 
-#define DISPATCHER_VERIFY_OFFSET(Class, offset_const) \
+#define DISPATCHER_VERIFY_OFFSET(Class, offset_const)                                            \
+  static_assert(                                                                                 \
+      !ktl::is_base_of_v<Dispatcher, Class> || ktl::is_base_of_v<fbl::Recyclable<Class>, Class>, \
+      #Class " must inherit fbl::Recyclable<" #Class ">");                                       \
   DISPATCHER_VERIFY_MEMBER_OFFSET(Class, opaque_storage_, offset_const)
 
 #define IMPLEMENT_DISPATCHER_RUST_STATE(Class, get_lock_fn, destroy_fn) \
@@ -372,12 +377,6 @@ class Dispatcher : private fbl::RefCountedUpgradeable<Dispatcher>,
     return ZX_ERR_WRONG_TYPE;
   }
 
-  struct DeleterListTraits {
-    static fbl::SinglyLinkedListNodeState<Dispatcher*>& node_state(Dispatcher& obj) {
-      return obj.deleter_ll_;
-    }
-  };
-
   // Poll the currently active signals on this object.
   //
   // By the time the result of the function is inspected, the signals may have already
@@ -437,8 +436,12 @@ class Dispatcher : private fbl::RefCountedUpgradeable<Dispatcher>,
   // clearing (i.e. deasserting) signals.  See the comment at |signals_|.
   virtual Lock<CriticalMutex>* get_lock() const = 0;
 
+  void fbl_recycle();
+
  private:
   friend class fbl::Recyclable<Dispatcher>;
+  friend DeferredDeleteNode* cpp_dispatcher_get_delete_node(Dispatcher* disp);
+  friend void cpp_dispatcher_destroy_deferred(Dispatcher* disp);
   friend void cpp_dispatcher_clear_signals(Dispatcher* disp, zx_signals_t signals);
   friend void cpp_dispatcher_update_state(Dispatcher* disp, zx_signals_t clear_mask,
                                           zx_signals_t set_mask, zx_signals_t strobe_mask);
@@ -448,7 +451,6 @@ class Dispatcher : private fbl::RefCountedUpgradeable<Dispatcher>,
   friend void cpp_dispatcher_notify_observers_locked(Dispatcher* disp, zx_signals_t signals,
                                                      void* queue_to_own);
   friend zx_signals_t cpp_dispatcher_signals_state_locked(const Dispatcher* disp);
-  void fbl_recycle();
 
   // Holds the kind of this dispatcher, and guards against using a corrupt or destroyed one.
   DispatcherKindCanary kind_canary_;
@@ -501,8 +503,8 @@ class Dispatcher : private fbl::RefCountedUpgradeable<Dispatcher>,
   // List of observers watching for changes in signals on this dispatcher.
   fbl::DoublyLinkedList<SignalObserver*> observers_ TA_GUARDED(get_lock());
 
-  // Used to store this dispatcher on the dispatcher deleter list.
-  fbl::SinglyLinkedListNodeState<Dispatcher*> deleter_ll_;
+  // Singly-linked node used by unified deferred object destruction.
+  DeferredDeleteNode delete_node_;
 };
 
 // DownCastDispatcher checks if a const Dispatcher* points to a

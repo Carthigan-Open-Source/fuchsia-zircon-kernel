@@ -108,6 +108,7 @@ if (toolchain_environment == "kernel") {
       "//zircon/kernel/lib/io",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/unittest",
+      "//zircon/kernel/object:kernel-tests",
       "//zircon/kernel/platform:kernel-tests",
       "//zircon/kernel/vm:kernel-tests",
       "//zircon/system/ulib/pretty",

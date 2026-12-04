@@ -32,6 +32,9 @@ use zx_types::{
 
 use crate::kconcurrent::ChainLock;
 use crate::kernel::deadline::{Deadline, SlackMode, TimerSlack};
+use crate::kernel::deferred_deleter::{
+    DeferredDeleteGuard, DeferredDeleteScope, drain_and_detach_current, drain_current,
+};
 use crate::kernel::dpc::{Dpc, DpcRunner, QueueType};
 use crate::kernel::idle_power_thread::{IdlePowerThread, State as IdlePowerState};
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
@@ -912,10 +915,21 @@ pub struct Thread {
     #[pin]
     stack: Opaque<layout::ThreadStackStorage>,
 
-    /// Per-thread deferred object deletion state (`deferred_deleter` and legacy
-    /// `dispatcher.cc:SafeDeleter`).
+    /// Active `DeferredDeleteScope` for unified deferred object destruction: either a
+    /// stack-allocated scope or `syscall_deferred_delete_scope` below.
     // Guard: the owning thread.
     recursive_object_deletion_list: UnsafeCell<*mut c_void>,
+
+    /// Root `DeferredDeleteScope` that the syscall path (`do_syscall_pre` / `do_syscall_post`)
+    /// installs in `recursive_object_deletion_list` for the duration of every syscall. A thread
+    /// cannot nest syscalls, so one scope per thread suffices, and keeping it here rather than on
+    /// the stack keeps the per-syscall wrapper functions free of an address-escaping local.
+    // Guard: the owning thread. Initialized by `deferred_deleter::enter_syscall_root` on each
+    // syscall and only reached through `syscall_deferred_delete_scope_ptr`. Pinned because the
+    // scope is address-sensitive while installed: `recursive_object_deletion_list` points to it
+    // and its `tail` points to its own `head`.
+    #[pin]
+    syscall_deferred_delete_scope: UnsafeCell<MaybeUninit<DeferredDeleteScope>>,
 
     /// This always includes the trailing NUL.
     // NUL-terminated name buffer, byte-wise relaxed atomics: `set_name` (and C++
@@ -1086,6 +1100,10 @@ static_assert!(
     offset_of!(Thread, recursive_object_deletion_list)
         == layout::ThreadLayout_kRecursiveObjectDeletionListOffset
 );
+static_assert!(
+    offset_of!(Thread, syscall_deferred_delete_scope)
+        == layout::ThreadLayout_kSyscallDeferredDeleteScopeOffset
+);
 static_assert!(offset_of!(Thread, name) == layout::ThreadLayout_kNameOffset);
 static_assert!(size_of::<[AtomicU8; ZX_MAX_NAME_LEN]>() == size_of::<[c_char; ZX_MAX_NAME_LEN]>());
 static_assert!(
@@ -1196,6 +1214,14 @@ impl PinnedDrop for Thread {
         // (ensuring `canary` remains valid while callbacks, `rseq_accessor`, `stack`,
         // `user_thread`, and `restricted_state` drop).
         let this = self.project();
+
+        // `syscall_deferred_delete_scope` lives in `MaybeUninit` and has no drop glue, so nothing
+        // else would catch a `Thread` destroyed with a scope still installed (and objects possibly
+        // still queued on it).
+        debug_assert!(
+            this.recursive_object_deletion_list.get_mut().is_null(),
+            "Thread dropped with active DeferredDeleteScope",
+        );
 
         // Drop registered migration and context-switch callbacks before `rseq_accessor` and other
         // fields (both are wrapped in `ManuallyDrop`, so field drop glue skips them), matching C++
@@ -1428,6 +1454,7 @@ impl Thread {
                 )
             },
             recursive_object_deletion_list: UnsafeCell::new(ptr::null_mut()),
+            syscall_deferred_delete_scope: UnsafeCell::new(MaybeUninit::uninit()),
             name <- Self::init_name(name),
             linebuffer: UnsafeCell::new(Linebuffer::new()),
             lock_flow_id: RelaxedAtomicU64::new(0),
@@ -2066,6 +2093,28 @@ impl Thread {
         // the `recursive_object_deletion_list` field place without forming a reference to the whole
         // `Thread`.
         unsafe { UnsafeCell::raw_get(&raw const (*this).recursive_object_deletion_list) }
+    }
+
+    /// Raw pointer to `this`'s embedded syscall root `DeferredDeleteScope` storage, without
+    /// forming a `&Thread`.
+    ///
+    /// The storage is uninitialized until `deferred_deleter::enter_syscall_root` writes it, and
+    /// only the owning thread may read or write through the returned pointer.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`Thread`].
+    #[inline]
+    pub(super) unsafe fn syscall_deferred_delete_scope_ptr(
+        this: *mut Self,
+    ) -> *mut DeferredDeleteScope {
+        // SAFETY: `this` points to a valid, live `Thread` per the caller, and `&raw const` projects
+        // the `syscall_deferred_delete_scope` field place without forming a reference to the whole
+        // `Thread`. `MaybeUninit<DeferredDeleteScope>` has the layout of `DeferredDeleteScope`.
+        unsafe {
+            UnsafeCell::raw_get(&raw const (*this).syscall_deferred_delete_scope)
+                .cast::<DeferredDeleteScope>()
+        }
     }
 
     /// Writes `name` into `dst`, truncated so that it (including a trailing NUL byte) fits in
@@ -2925,12 +2974,16 @@ pub unsafe fn ktrace_report_live_threads() {
 ///
 /// # Safety
 ///
-/// * The calling thread must be an initialized thread not currently in restricted mode, with
-///   exclusive access to its bound [`RestrictedState`] (if any) and no live references to it.
+/// * The calling thread must be an initialized thread in blockable thread context
+///   (`!blocking_disallowed()`), not currently in restricted mode, with exclusive access to its
+///   bound [`RestrictedState`] (if any), no live references to it, and no aliasing Rust references
+///   (`&` or `&mut`) to any active [`DeferredDeleteScope`] on the calling thread.
 /// * If a [`RestrictedState`] is bound, the calling thread must belong to a user process
-///   ([`crate::object::ProcessDispatcher::get_current`]).
+///   ([`crate::object::ProcessDispatcher::get_current`]) with interrupts enabled and no locks or
+///   active [`ChainLockTransaction`] held.
 pub unsafe fn restricted_enter(vector_table_ptr: usize, context: usize) -> Result<(), Status> {
-    // SAFETY: Upheld by the caller.
+    // SAFETY: The caller upholds the `restricted::restricted_enter` preconditions, which this
+    // function's `# Safety` section repeats.
     unsafe { crate::kernel::restricted::restricted_enter(vector_table_ptr, context) }
 }
 

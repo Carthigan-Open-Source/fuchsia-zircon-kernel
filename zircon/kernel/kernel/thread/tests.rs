@@ -1799,7 +1799,8 @@ mod tests {
                 enable_ints();
             }
             // SAFETY: Running non-idle thread with interrupts enabled, blocking permitted, and no
-            // locks or `ChainLockTransaction` held.
+            // locks or `ChainLockTransaction` held. No `DeferredDeleteScope` is active on this
+            // freshly started kernel thread, so none can be aliased.
             unsafe { current_exit(0) };
         }
         let profile = SchedulerStateBaseProfile::fair(DEFAULT_PRIORITY, true);

@@ -25,7 +25,8 @@ Lock<CriticalMutex>* rust_suspend_token_dispatcher_state_get_lock(const void* st
 void rust_suspend_token_dispatcher_on_zero_handles(const SuspendTokenDispatcher* disp);
 }
 
-class SuspendTokenDispatcher final : public Dispatcher {
+class SuspendTokenDispatcher final : public Dispatcher,
+                                     public fbl::Recyclable<SuspendTokenDispatcher> {
  public:
   ~SuspendTokenDispatcher() final;
 
@@ -43,6 +44,9 @@ class SuspendTokenDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<SuspendTokenDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_suspend_token_dispatcher_create(
       ffi::Uninitialized<KernelHandle<SuspendTokenDispatcher>>*);
   SuspendTokenDispatcher();

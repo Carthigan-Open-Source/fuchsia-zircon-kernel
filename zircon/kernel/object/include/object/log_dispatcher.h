@@ -24,7 +24,7 @@ zx_status_t cpp_log_dispatcher_create(uint32_t flags,
                                       ffi::Uninitialized<KernelHandle<LogDispatcher>>* handle_out);
 }
 
-class LogDispatcher final : public Dispatcher {
+class LogDispatcher final : public Dispatcher, public fbl::Recyclable<LogDispatcher> {
  public:
   ~LogDispatcher() final;
 
@@ -40,6 +40,9 @@ class LogDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<LogDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_log_dispatcher_create(uint32_t,
                                                ffi::Uninitialized<KernelHandle<LogDispatcher>>*);
   explicit LogDispatcher(uint32_t flags);

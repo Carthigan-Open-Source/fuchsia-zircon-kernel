@@ -26,7 +26,7 @@ Lock<CriticalMutex>* rust_pager_dispatcher_state_get_lock(const void* state);
 void rust_pager_dispatcher_on_zero_handles(const PagerDispatcher* disp);
 }
 
-class PagerDispatcher final : public Dispatcher {
+class PagerDispatcher final : public Dispatcher, public fbl::Recyclable<PagerDispatcher> {
  public:
   ~PagerDispatcher() final;
 
@@ -46,6 +46,9 @@ class PagerDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<PagerDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_pager_dispatcher_create(
       ffi::Uninitialized<KernelHandle<PagerDispatcher>>* handle_out);
 

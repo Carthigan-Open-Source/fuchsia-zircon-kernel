@@ -20,7 +20,7 @@ class ProfileDispatcher;
 extern "C" zx_status_t cpp_profile_dispatcher_create(
     void* parsed_info, ffi::Uninitialized<KernelHandle<ProfileDispatcher>>* handle_out);
 
-class ProfileDispatcher final : public Dispatcher {
+class ProfileDispatcher final : public Dispatcher, public fbl::Recyclable<ProfileDispatcher> {
  public:
   ~ProfileDispatcher() final;
 
@@ -38,6 +38,9 @@ class ProfileDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<ProfileDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_profile_dispatcher_create(
       void* parsed_info, ffi::Uninitialized<KernelHandle<ProfileDispatcher>>* handle_out);
   explicit ProfileDispatcher(void* parsed_info);

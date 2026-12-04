@@ -31,7 +31,8 @@ Lock<CriticalMutex>* rust_pinned_memory_token_dispatcher_state_get_lock(const vo
 void rust_pinned_memory_token_dispatcher_on_zero_handles(const PinnedMemoryTokenDispatcher* disp);
 }
 
-class PinnedMemoryTokenDispatcher final : public Dispatcher {
+class PinnedMemoryTokenDispatcher final : public Dispatcher,
+                                          public fbl::Recyclable<PinnedMemoryTokenDispatcher> {
  public:
   ~PinnedMemoryTokenDispatcher() final;
 
@@ -51,6 +52,9 @@ class PinnedMemoryTokenDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<PinnedMemoryTokenDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_pinned_memory_token_dispatcher_create(
       const void* bti, ffi::Uninitialized<KernelHandle<PinnedMemoryTokenDispatcher>>* handle_out);
 

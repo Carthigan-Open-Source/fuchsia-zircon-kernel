@@ -18,6 +18,7 @@
 #include <arch/vm.h>
 #include <fbl/algorithm.h>
 #include <fbl/alloc_checker.h>
+#include <kernel/deferred_deleter.h>
 #include <kernel/thread.h>
 #include <object/handle.h>
 #include <object/process_dispatcher.h>
@@ -65,14 +66,21 @@ int ThreadDispatcher::StartRoutine(void* arg) {
 
   arch_exception_context_t context = {.frame = &iframe};
 
-  // Notify job debugger if attached.
-  if (t->is_initial_thread_) {
-    t->process()->OnProcessStartForJobDebugger(t, &context);
-  }
+  {
+    // This function enters userspace without unwinding, so bound the scope with a block: objects
+    // dropped while notifying debuggers are destroyed, and the scope is detached, at the closing
+    // brace while interrupts are still enabled.
+    DeferredDeleteScope delete_scope;
 
-  // Notify debugger if attached.
-  t->HandleSingleShotException(t->process()->debug_exceptionate(), ZX_EXCP_THREAD_STARTING,
-                               context);
+    // Notify job debugger if attached.
+    if (t->is_initial_thread_) {
+      t->process()->OnProcessStartForJobDebugger(t, &context);
+    }
+
+    // Notify debugger if attached.
+    t->HandleSingleShotException(t->process()->debug_exceptionate(), ZX_EXCP_THREAD_STARTING,
+                                 context);
+  }
 
   arch_disable_ints();
   arch_iframe_process_pending_signals(&iframe);

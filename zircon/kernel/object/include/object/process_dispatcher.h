@@ -59,7 +59,7 @@ void rust_process_dispatcher_on_process_start_for_job_debugger(
 // C++ shell of the process dispatcher. The process state and the methods operating on it live in
 // the Rust ProcessDispatcher (object/process_dispatcher.rs); the methods below forward to it for
 // the C++ callers that remain.
-class ProcessDispatcher final : public Dispatcher {
+class ProcessDispatcher final : public Dispatcher, public fbl::Recyclable<ProcessDispatcher> {
  public:
   // Dispatcher implementation
   void on_zero_handles() final { rust_process_dispatcher_on_zero_handles(this); }
@@ -106,6 +106,9 @@ class ProcessDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<ProcessDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   // The constructor stays private. It is only reachable through this shim, and friendship does
   // not follow the caller across the FFI boundary, so the shim itself is the friend rather than
   // the Rust code that calls it.
@@ -123,6 +126,12 @@ class ProcessDispatcher final : public Dispatcher {
   // Thread lifecycle support.
   friend class ThreadDispatcher;
 
+  // Notifies attached job debuggers that |t| is starting this process.
+  //
+  // Preconditions: |t| and |context| are non-null, |t| belongs to |this|, and the caller upholds
+  // the ThreadDispatcher::HandleSingleShotException preconditions for |t| and |*context|
+  // (including interrupts enabled, !arch_blocking_disallowed(), no conflicting locks or
+  // ChainLockTransaction held, and no Rust reference aliasing any active DeferredDeleteScope).
   void OnProcessStartForJobDebugger(ThreadDispatcher* t, const arch_exception_context_t* context) {
     DEBUG_ASSERT(t);
     DEBUG_ASSERT(context);

@@ -452,9 +452,6 @@ struct Thread : public ChainLockable {
     return rust_thread_check_kill_or_suspend_signal(this);
   }
 
-  void* recursive_object_deletion_list() { return recursive_object_deletion_list_; }
-  void set_recursive_object_deletion_list(void* ptr) { recursive_object_deletion_list_ = ptr; }
-
   // Get/set the hard CPU affinity mask of valid CPUs that the thread may run on. If a new mask is
   // set, the thread will be migrated to satisfy the new constraint, and the scheduler will panic if
   // it can't satisfy this affinity.
@@ -710,9 +707,17 @@ struct Thread : public ChainLockable {
 
   KernelStack stack_;
 
-  // Per-thread deferred object deletion state (deferred_deleter and legacy
-  // dispatcher.cc:SafeDeleter).
-  void* recursive_object_deletion_list_ = nullptr;
+  // Active DeferredDeleteScope for unified deferred object destruction: either a stack-allocated
+  // scope or syscall_deferred_delete_scope_ below.
+  [[maybe_unused]] void* recursive_object_deletion_list_ = nullptr;
+
+  // Rust-owned root DeferredDeleteScope that the syscall path (do_syscall_pre / do_syscall_post)
+  // installs in recursive_object_deletion_list_ for the duration of every syscall. A thread cannot
+  // nest syscalls, so one scope per thread suffices, and keeping it here rather than on the stack
+  // keeps the per-syscall wrapper functions free of an address-escaping local.
+  //
+  // Must only be accessed by "this" thread.
+  [[maybe_unused]] OpaqueStorage<2 * sizeof(void*), alignof(void*)> syscall_deferred_delete_scope_;
 
   // This always includes the trailing NUL.
   [[maybe_unused]] char name_[ZX_MAX_NAME_LEN]{};
@@ -789,7 +794,8 @@ struct Thread : public ChainLockable {
 #include <arch/current_thread.h>
 Thread* Thread::Current::Get() { return arch_get_current_thread(); }
 
-// Call the arch-specific signal handler.
+// Call the arch-specific signal handler. No DeferredDeleteScope may be active on the calling
+// thread: signal handling installs its own and can leave the kernel stack without unwinding.
 extern "C" void arch_iframe_process_pending_signals(iframe_t* iframe);
 
 ////////////////////////////////////////////////////////////////////////////////

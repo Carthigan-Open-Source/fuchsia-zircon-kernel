@@ -45,7 +45,7 @@ void rust_exception_dispatcher_on_zero_handles(ExceptionDispatcher* disp);
 // An Exceptionate wraps a channel endpoint to help with sending exceptions to
 // userspace. It is a kernel-internal helper class and not exposed to userspace.
 
-class ExceptionDispatcher final : public Dispatcher {
+class ExceptionDispatcher final : public Dispatcher, public fbl::Recyclable<ExceptionDispatcher> {
  public:
   ~ExceptionDispatcher() final;
 
@@ -72,6 +72,9 @@ class ExceptionDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<ExceptionDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend ExceptionDispatcher* cpp_exception_dispatcher_create(
       ThreadDispatcher* thread, zx_excp_type_t exception_type, const zx_exception_report_t* report,
       const arch_exception_context_t* arch_context);

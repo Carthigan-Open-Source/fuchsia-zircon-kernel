@@ -52,7 +52,7 @@ void rust_job_dispatcher_remove_child_process(JobDispatcher* job, ProcessDispatc
 // C++ shell of the job dispatcher. The job state and the methods operating on it live in the Rust
 // JobDispatcher (object/job_dispatcher.rs); the methods below forward to it for the C++ callers
 // that remain.
-class JobDispatcher final : public Dispatcher {
+class JobDispatcher final : public Dispatcher, public fbl::Recyclable<JobDispatcher> {
  public:
   ~JobDispatcher() final;
 
@@ -90,6 +90,9 @@ class JobDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<JobDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   // The constructor stays private. It is only reachable through this shim, and friendship does
   // not follow the caller across the FFI boundary, so the shim itself is the friend rather than
   // the Rust code that calls it.

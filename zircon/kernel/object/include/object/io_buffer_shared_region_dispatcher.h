@@ -26,7 +26,9 @@ zx_status_t cpp_io_buffer_shared_region_dispatcher_create(
     ffi::Uninitialized<KernelHandle<IoBufferSharedRegionDispatcher>>* handle_out);
 }
 
-class IoBufferSharedRegionDispatcher final : public Dispatcher {
+class IoBufferSharedRegionDispatcher final
+    : public Dispatcher,
+      public fbl::Recyclable<IoBufferSharedRegionDispatcher> {
  public:
   explicit IoBufferSharedRegionDispatcher(const fbl::RefPtr<VmObjectPaged>& vmo,
                                           const fbl::RefPtr<VmMapping>& mapping, vaddr_t base);
@@ -46,6 +48,9 @@ class IoBufferSharedRegionDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<IoBufferSharedRegionDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   OpaqueStorage<kIoBufferSharedRegionDispatcherStateSize, kIoBufferSharedRegionDispatcherStateAlign>
       opaque_storage_;
 };

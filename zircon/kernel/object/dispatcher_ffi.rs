@@ -7,6 +7,8 @@
 use super::dispatcher::Dispatcher;
 use super::port_dispatcher::PortDispatcher;
 use super::signal_observer::SignalObserver;
+use crate::kernel::deferred_deleter::DeferredDeleteNode;
+use core::ptr::NonNull;
 
 unsafe extern "C" {
     pub(crate) fn cpp_dispatcher_on_zero_handles(dispatcher: *const Dispatcher);
@@ -43,6 +45,10 @@ unsafe extern "C" {
     ) -> *mut core::ffi::c_void;
     pub(crate) fn cpp_dispatcher_get_koid(dispatcher: *const Dispatcher) -> zx_types::zx_koid_t;
     pub(crate) fn cpp_dispatcher_recycle(dispatcher: *const Dispatcher);
+    pub(super) fn cpp_dispatcher_get_delete_node(
+        disp: NonNull<Dispatcher>,
+    ) -> NonNull<DeferredDeleteNode>;
+    pub(super) fn cpp_dispatcher_destroy_deferred(disp: NonNull<Dispatcher>);
     pub(crate) fn cpp_dispatcher_get_related_koid(
         dispatcher: *const Dispatcher,
     ) -> zx_types::zx_koid_t;

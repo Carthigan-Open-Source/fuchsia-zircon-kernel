@@ -26,7 +26,7 @@ void rust_iommu_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_iommu_dispatcher_state_get_lock(const void* state);
 }
 
-class IommuDispatcher final : public Dispatcher {
+class IommuDispatcher final : public Dispatcher, public fbl::Recyclable<IommuDispatcher> {
  public:
   ~IommuDispatcher() final;
 
@@ -44,6 +44,9 @@ class IommuDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<IommuDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_iommu_dispatcher_create(
       const void* iommu, ffi::Uninitialized<KernelHandle<IommuDispatcher>>* handle_out);
 

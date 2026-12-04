@@ -742,10 +742,7 @@ impl ProcessDispatcher {
     ///
     /// # Safety
     ///
-    /// The caller must uphold the [`ThreadDispatcher::exit_current`] preconditions (the calling
-    /// thread is a valid, live, non-idle running user thread after `ConstructFirstThread`,
-    /// interrupts are enabled, blocking is permitted, and no `ChainLockTransaction`, thread lock,
-    /// `Thread::get_list_lock()`, scheduler lock, or spinlock is held on the calling CPU).
+    /// The caller must uphold the [`ThreadDispatcher::exit_current`] preconditions.
     pub unsafe fn exit_current(retcode: i64) -> ! {
         let current = ThreadDispatcher::try_get_current()
             .expect("ProcessDispatcher::exit_current called on a non-user thread");
@@ -1652,14 +1649,8 @@ impl ProcessDispatcher {
     ///
     /// # Safety
     ///
-    /// * `t` must be the currently executing user thread (`t.is_current()`) and belong to `self`,
-    ///   in a blocking-permitted context with interrupts enabled.
-    /// * `t`'s dispatcher lock (`t.state().lock`) must not be held, nor any thread lock, spinlock,
-    ///   or active `ChainLockTransaction` (required by
-    ///   [`ThreadDispatcher::handle_single_shot_exception`]).
-    /// * `context` must describe `t`, and if `context.frame` is non-null, it must point to a valid,
-    ///   initialized, writable `Iframe` for the duration of the call without conflicting Rust
-    ///   references (required by [`ThreadDispatcher::handle_single_shot_exception`]).
+    /// `t` must belong to `self`, and the caller must uphold the
+    /// [`ThreadDispatcher::handle_single_shot_exception`] preconditions for `t` and `context`.
     unsafe fn notify_job_debuggers(
         &self,
         t: &ThreadDispatcher,
@@ -1670,10 +1661,11 @@ impl ProcessDispatcher {
         let mut job: Option<&JobDispatcher> = Some(self.job());
         while let Some(j) = job {
             if j.for_each_debug_exceptionate(|exceptionate| {
-                // SAFETY: Guaranteed by the caller per `# Safety`. `for_each_debug_exceptionate`
-                // releases `j`'s lock before invoking this callback, and
-                // `handle_single_shot_exception` releases all locks and exception context it
-                // acquires before returning, preserving these invariants across iterations.
+                // SAFETY: The caller upholds the `handle_single_shot_exception` preconditions for
+                // `t` and `context` per `# Safety`. `for_each_debug_exceptionate` releases `j`'s
+                // lock before invoking this callback, and `handle_single_shot_exception` releases
+                // all locks and exception context it acquires before returning, preserving these
+                // invariants across iterations.
                 unsafe {
                     t.handle_single_shot_exception(exceptionate, exception_type, context);
                 }
@@ -1696,21 +1688,15 @@ impl ProcessDispatcher {
     ///
     /// # Safety
     ///
-    /// * `t` must be the currently executing user thread (`t.is_current()`) and belong to `self`,
-    ///   in a blocking-permitted context with interrupts enabled.
-    /// * `t`'s dispatcher lock (`t.state().lock`) must not be held, nor any thread lock, spinlock,
-    ///   or active `ChainLockTransaction` (required by
-    ///   [`ThreadDispatcher::handle_single_shot_exception`]).
-    /// * `context` must describe `t`, and if `context.frame` is non-null, it must point to a valid,
-    ///   initialized, writable `Iframe` for the duration of the call without conflicting Rust
-    ///   references (required by [`ThreadDispatcher::handle_single_shot_exception`]).
+    /// `t` must belong to `self`, and the caller must uphold the
+    /// [`ThreadDispatcher::handle_single_shot_exception`] preconditions for `t` and `context`.
     #[inline]
     pub(super) unsafe fn on_process_start_for_job_debugger(
         &self,
         t: &ThreadDispatcher,
         context: &ArchExceptionContext,
     ) {
-        // SAFETY: Guaranteed by the caller per `# Safety`.
+        // SAFETY: The caller upholds the `notify_job_debuggers` preconditions per `# Safety`.
         unsafe { self.notify_job_debuggers(t, ZX_EXCP_PROCESS_STARTING, context, "process starts") }
     }
 
@@ -1718,21 +1704,15 @@ impl ProcessDispatcher {
     ///
     /// # Safety
     ///
-    /// * `t` must be the currently executing user thread (`t.is_current()`) and belong to `self`,
-    ///   in a blocking-permitted context with interrupts enabled.
-    /// * `t`'s dispatcher lock (`t.state().lock`) must not be held, nor any thread lock, spinlock,
-    ///   or active `ChainLockTransaction` (required by
-    ///   [`ThreadDispatcher::handle_single_shot_exception`]).
-    /// * `context` must describe `t`, and if `context.frame` is non-null, it must point to a valid,
-    ///   initialized, writable `Iframe` for the duration of the call without conflicting Rust
-    ///   references (required by [`ThreadDispatcher::handle_single_shot_exception`]).
+    /// `t` must belong to `self`, and the caller must uphold the
+    /// [`ThreadDispatcher::handle_single_shot_exception`] preconditions for `t` and `context`.
     #[inline]
     pub(super) unsafe fn on_user_exception_for_job_debugger(
         &self,
         t: &ThreadDispatcher,
         context: &ArchExceptionContext,
     ) {
-        // SAFETY: Guaranteed by the caller per `# Safety`.
+        // SAFETY: The caller upholds the `notify_job_debuggers` preconditions per `# Safety`.
         unsafe { self.notify_job_debuggers(t, ZX_EXCP_USER, context, "user exception") }
     }
 

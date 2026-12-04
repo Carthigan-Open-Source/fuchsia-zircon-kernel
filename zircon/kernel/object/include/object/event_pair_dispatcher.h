@@ -23,7 +23,7 @@ zx_status_t cpp_event_pair_dispatcher_create(
     void* holder, ffi::Uninitialized<KernelHandle<EventPairDispatcher>>* handle_out);
 }  // extern "C"
 
-class EventPairDispatcher final : public Dispatcher {
+class EventPairDispatcher final : public Dispatcher, public fbl::Recyclable<EventPairDispatcher> {
  public:
   explicit EventPairDispatcher(void* holder);
   ~EventPairDispatcher() final;
@@ -34,6 +34,9 @@ class EventPairDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<EventPairDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   OpaqueStorage<kEventPairDispatcherStateSize, kEventPairDispatcherStateAlign> opaque_storage_;
 };
 

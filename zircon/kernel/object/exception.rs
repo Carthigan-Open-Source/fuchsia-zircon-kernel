@@ -9,7 +9,9 @@ use super::exception_dispatcher::{ExceptionDispatcher, ExceptionResponse};
 use super::job_dispatcher::JobDispatcher;
 use super::thread_dispatcher::{AutoBlocked, Blocked, ExceptionDelivery, ThreadDispatcher};
 use crate::arch_rs::{ArchExceptionContext, arch_dump_exception_context};
+use crate::kernel::deferred_deleter::{DeferredDeleteGuard, DeferredDeleteScope, drain_current};
 use crate::kernel::thread::with_exception_context;
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use debug::ltracef;
 use fbl::RefPtr;
@@ -70,7 +72,15 @@ enum ExceptionWorkerOutcome {
 /// delivered channels opted to continue, `Delivered(response)` if a channel handled or terminated
 /// the thread, `DeliveryFailed(err)` if no channel accepted delivery and at least one send or
 /// snapshot failed, or `NoHandler` if no valid debugger channels were attached.
-fn dispatch_to_all_job_debugger_channels_until_handled(
+///
+/// # Safety
+///
+/// * Interrupts are enabled, blocking is permitted (`!blocking_disallowed()`), and no spinlocks,
+///   thread lock, dispatcher locks, lockdep-tracked locks, or active `ChainLockTransaction` are
+///   held.
+/// * No Rust reference (`&` or `&mut`) aliases any active `DeferredDeleteScope` on the calling
+///   thread.
+unsafe fn dispatch_to_all_job_debugger_channels_until_handled(
     job: &JobDispatcher,
     exception: &RefPtr<ExceptionDispatcher>,
     thread: &ThreadDispatcher,
@@ -78,6 +88,14 @@ fn dispatch_to_all_job_debugger_channels_until_handled(
     let mut outcome = ExceptionDelivery::NoHandler;
 
     let status = job.until_debug_exceptionate(|exceptionate| {
+        // Destroy any objects queued for deferred destruction (for example, disconnected channels
+        // pruned by `until_debug_exceptionate` or a peer-closed channel dropped by an earlier
+        // debugger attempt) before waiting on the next debugger channel.
+        // SAFETY: Caller guarantees blockable thread context with interrupts enabled, no locks or
+        // active `ChainLockTransaction` held, and no aliasing Rust reference to any active
+        // `DeferredDeleteScope`; `until_debug_exceptionate` drops its lock before invoking this
+        // closure, and `handle_exception` releases every lock it takes before returning.
+        unsafe { drain_current() };
         match thread.handle_exception(exceptionate, exception) {
             ExceptionDelivery::Delivered(ExceptionResponse::TryNext) => {
                 outcome = ExceptionDelivery::Delivered(ExceptionResponse::TryNext);
@@ -182,11 +200,28 @@ impl<'a> ExceptionHandlerIterator<'a> {
     /// * `self.thread` must be the current user thread, stopped inside [`with_exception_context`]
     ///   with saved user state (and any non-null `suspended_general_regs` frame valid, writable,
     ///   and unaliased for the duration of the call).
-    /// * No thread lock, dispatcher lock, spinlock, or active `ChainLockTransaction` may be held.
+    /// * Interrupts are enabled, blocking is permitted (`!blocking_disallowed()`), and no
+    ///   spinlocks, thread lock, dispatcher locks, lockdep-tracked locks, or active
+    ///   `ChainLockTransaction` are held.
+    /// * No Rust reference (`&` or `&mut`) aliases any active `DeferredDeleteScope` on the calling
+    ///   thread.
     unsafe fn next(&mut self) -> ExceptionDelivery {
         let mut last_undelivered = ExceptionDelivery::NoHandler;
 
         loop {
+            // A handler may take arbitrarily long to respond, so before offering the exception to
+            // the next one destroy whatever is queued for deferred destruction. In particular, when
+            // the previous attempt found its channel peer-closed, `Exceptionate::send_exception`
+            // dropped the kernel's endpoint: destroying that endpoint (and closing the handles in
+            // its queued messages) must not wait for a later handler to resolve the exception.
+            // SAFETY: Caller guarantees the current user thread in blockable thread context
+            // (`!blocking_disallowed()`) with interrupts enabled, no spinlocks, lockdep-tracked
+            // locks (hence none conflicting with queued object destructors), or active
+            // `ChainLockTransaction` held, and no aliasing Rust reference to any active
+            // `DeferredDeleteScope`; `handle_exception` releases every lock it takes before
+            // returning, preserving this across iterations.
+            unsafe { drain_current() };
+
             let delivery = match self.next_method {
                 ExceptionDeliveryMethod::FirstChanceDebugChannel => {
                     let delivery = self.thread.handle_exception(
@@ -263,11 +298,16 @@ impl<'a> ExceptionHandlerIterator<'a> {
                     // standard path.
                     self.next_method = ExceptionDeliveryMethod::ThreadChannel;
 
-                    dispatch_to_all_job_debugger_channels_until_handled(
-                        self.thread.process().job(),
-                        &self.exception,
-                        self.thread,
-                    )
+                    // SAFETY: Caller guarantees blockable thread context with interrupts enabled,
+                    // no locks or active `ChainLockTransaction` held, and no aliasing Rust
+                    // reference to any active `DeferredDeleteScope`.
+                    unsafe {
+                        dispatch_to_all_job_debugger_channels_until_handled(
+                            self.thread.process().job(),
+                            &self.exception,
+                            self.thread,
+                        )
+                    }
                 }
                 ExceptionDeliveryMethod::JobDebugChannel => {
                     let Some(job) = self.next_job.as_ref() else {
@@ -276,11 +316,16 @@ impl<'a> ExceptionHandlerIterator<'a> {
                     };
                     self.next_method = ExceptionDeliveryMethod::JobChannel;
 
-                    dispatch_to_all_job_debugger_channels_until_handled(
-                        job,
-                        &self.exception,
-                        self.thread,
-                    )
+                    // SAFETY: Caller guarantees blockable thread context with interrupts enabled,
+                    // no locks or active `ChainLockTransaction` held, and no aliasing Rust
+                    // reference to any active `DeferredDeleteScope`.
+                    unsafe {
+                        dispatch_to_all_job_debugger_channels_until_handled(
+                            job,
+                            &self.exception,
+                            self.thread,
+                        )
+                    }
                 }
                 ExceptionDeliveryMethod::JobChannel => {
                     let job = self.next_job.take().expect("JobChannel without job");
@@ -312,6 +357,8 @@ impl<'a> ExceptionHandlerIterator<'a> {
 ///   that outlives this call without conflicting Rust references.
 /// * Interrupts are enabled, blocking is permitted, and no spinlocks, thread lock, dispatcher
 ///   locks, lockdep-tracked locks, or active `ChainLockTransaction` are held.
+/// * No Rust reference (`&` or `&mut`) aliases any active `DeferredDeleteScope` on the calling
+///   thread.
 unsafe fn exception_handler_worker(
     exception_type: u32,
     context: &ArchExceptionContext,
@@ -359,9 +406,10 @@ unsafe fn exception_handler_worker(
     let mut iter = ExceptionHandlerIterator::new(thread, exception.clone());
     loop {
         // SAFETY: Caller guarantees `thread` (`iter.thread`) is the current user thread stopped
-        // inside `with_exception_context` with saved user state and no thread lock, dispatcher
-        // lock, spinlock, or active `ChainLockTransaction` held (preserved across each `iter.next`
-        // iteration).
+        // inside `with_exception_context` with saved user state, interrupts enabled, blocking
+        // permitted, and no spinlocks, thread lock, dispatcher locks, lockdep-tracked locks, or
+        // active `ChainLockTransaction` held (preserved across each `iter.next` iteration), and
+        // no Rust reference aliasing any active `DeferredDeleteScope`.
         match unsafe { iter.next() } {
             ExceptionDelivery::Delivered(response) => {
                 ltracef!("handler returned {:?}\n", response);
@@ -477,6 +525,12 @@ pub unsafe fn dispatch_user_exception(
     arch_context: &ArchExceptionContext,
 ) -> Result<(), Status> {
     ltracef!("type {}, context {:p}\n", exception_type, arch_context);
+    let mut delete_scope = MaybeUninit::<DeferredDeleteScope>::uninit();
+    // SAFETY: `delete_scope` is fresh stack storage and `_deferred_delete` drops at function exit
+    // (or `current_exit` drains and detaches it on non-returning exit), and the caller guarantees
+    // blockable thread context (`!blocking_disallowed()`) after `ConstructFirstThread` with
+    // interrupts enabled and no locks held.
+    let _deferred_delete = unsafe { DeferredDeleteGuard::enter(&mut delete_scope) };
 
     let Some(thread) = ThreadDispatcher::try_get_current() else {
         core::hint::cold_path();
@@ -493,9 +547,10 @@ pub unsafe fn dispatch_user_exception(
     // SAFETY: `thread` was obtained from `ThreadDispatcher::try_get_current()` above so the
     // current thread is a user thread, the caller guarantees `arch_context` (and any non-null
     // `arch_context.frame`) is valid for the current thread without conflicting references and that
-    // no thread lock, dispatcher lock, spinlock, or active `ChainLockTransaction` is held, and
+    // no thread lock, dispatcher lock, spinlock, or active `ChainLockTransaction` is held,
     // `with_exception_context` saves user state and releases the thread lock before invoking
-    // `exception_handler_worker`.
+    // `exception_handler_worker`, and `delete_scope` is only reached through `_deferred_delete`'s
+    // raw pointer.
     let outcome = unsafe {
         with_exception_context(arch_context, || {
             exception_handler_worker(exception_type, arch_context, &thread)
@@ -549,9 +604,11 @@ pub unsafe fn dispatch_user_exception(
 
     // Either the current thread or its whole process was killed, we can now stop
     // it from running.
-    // SAFETY: Discharged by `dispatch_user_exception`'s `# Safety` contract (running user thread
-    // after `ConstructFirstThread` with interrupts enabled, blocking permitted, and no locks or
-    // `ChainLockTransaction` held).
+    // SAFETY: Upholds the `ThreadDispatcher::exit_current` preconditions. This function's
+    // `# Safety` contract gives a running user thread after `ConstructFirstThread` with
+    // interrupts enabled, blocking permitted, and no locks or `ChainLockTransaction` held, and
+    // nothing above is still locked here. `delete_scope` is only reached through
+    // `_deferred_delete`'s raw pointer, so no Rust reference aliases the active scope.
     unsafe { ThreadDispatcher::exit_current() };
 }
 

@@ -110,9 +110,12 @@ pub fn sys_thread_start_regs(
 #[syscall]
 pub fn sys_thread_exit() {
     ltrace_entry!();
-    // SAFETY: Syscalls execute on a running user thread after `ConstructFirstThread` with
-    // interrupts enabled, blocking permitted, and no spinlocks, thread locks, or
-    // `ChainLockTransaction` held.
+    // SAFETY: Upholds the `ThreadDispatcher::exit_current` preconditions. Syscalls execute on a
+    // live, non-idle running user thread after `ConstructFirstThread` with interrupts enabled and
+    // blocking permitted. This syscall holds no `ChainLockTransaction`, thread lock,
+    // `Thread::get_list_lock()`, scheduler lock, spinlock, or lock conflicting with queued
+    // deferred object destructors. The only active `DeferredDeleteScope` is the syscall root
+    // scope embedded in `Thread`, which is only reached through raw pointers.
     unsafe { ThreadDispatcher::exit_current() };
 }
 
@@ -169,7 +172,11 @@ pub fn sys_thread_raise_exception(
     let context_ref =
         user_context_ptr.copy_from_user(&mut context).map_err(|_| Status::INVALID_ARGS)?;
 
-    ThreadDispatcher::raise_user_exception(options, exception_type, context_ref)?;
+    // SAFETY: `sys_thread_raise_exception` runs as a syscall body under `do_syscall` with no
+    // locks held, and the only active `DeferredDeleteScope` is the syscall root scope embedded in
+    // `Thread`, which is reached only through raw pointers with no aliasing Rust references (`&`
+    // or `&mut`).
+    unsafe { ThreadDispatcher::raise_user_exception(options, exception_type, context_ref) }?;
     Ok(())
 }
 

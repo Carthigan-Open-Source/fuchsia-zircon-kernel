@@ -22,7 +22,7 @@ zx_status_t cpp_counter_dispatcher_create(
     ffi::Uninitialized<KernelHandle<CounterDispatcher>>* handle_out);
 }
 
-class CounterDispatcher final : public Dispatcher {
+class CounterDispatcher final : public Dispatcher, public fbl::Recyclable<CounterDispatcher> {
  public:
   ~CounterDispatcher() override;
 
@@ -38,6 +38,9 @@ class CounterDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<CounterDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_counter_dispatcher_create(
       ffi::Uninitialized<KernelHandle<CounterDispatcher>>*);
   CounterDispatcher();

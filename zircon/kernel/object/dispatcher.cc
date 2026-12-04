@@ -8,6 +8,7 @@
 
 #include <lib/counters.h>
 
+#include <kernel/deferred_deleter.h>
 #include <kernel/koid.h>
 #include <kernel/mutex.h>
 #include <ktl/atomic.h>
@@ -23,41 +24,6 @@ KCOUNTER(dispatcher_destroy_count, "dispatcher.destroy")
 // kind_canary_. Defined in dispatcher.rs.
 extern "C" void rust_dispatcher_expose_provenance(const Dispatcher* disp);
 
-namespace {
-
-// Helper class that safely allows deleting Dispatchers without risk of
-// blowing up the kernel stack.  It uses one pointer in the Thread
-// structure to unwind the recursion.
-class SafeDeleter {
- public:
-  static void Delete(Dispatcher* kobj) {
-    auto recursive_deleter =
-        static_cast<SafeDeleter*>(Thread::Current::Get()->recursive_object_deletion_list());
-    if (recursive_deleter) {
-      // Delete() was called recursively.
-      recursive_deleter->pending_.push_front(kobj);
-    } else {
-      SafeDeleter deleter;
-      Thread::Current::Get()->set_recursive_object_deletion_list(&deleter);
-
-      do {
-        // This delete call can cause recursive calls to
-        // Dispatcher::fbl_recycle() and hence to Delete().
-        delete kobj;
-
-        kobj = deleter.pending_.pop_front();
-      } while (kobj);
-
-      Thread::Current::Get()->set_recursive_object_deletion_list(nullptr);
-    }
-  }
-
- private:
-  fbl::SinglyLinkedListCustomTraits<Dispatcher*, Dispatcher::DeleterListTraits> pending_;
-};
-
-}  // namespace
-
 Dispatcher::Dispatcher(DispatcherKind kind, zx_signals_t signals)
     : kind_canary_(kind), koid_(KernelObjectId::Generate()), handle_count_(0u), signals_(signals) {
   // Rust reads the kind of a Dispatcher directly from kind_canary_, through a reference to a
@@ -69,16 +35,13 @@ Dispatcher::Dispatcher(DispatcherKind kind, zx_signals_t signals)
 
 Dispatcher::~Dispatcher() { kcounter_add(dispatcher_destroy_count, 1); }
 
-// The refcount of this object has reached zero: delete self
-// using the SafeDeleter to avoid potential recursion hazards.
-// TODO(cpu): Not all object need the SafeDeleter. Only objects
-// that can control the lifetime of dispatchers that in turn
-// can control the lifetime of others. For example events do
-// not fall in this category.
+// The refcount of this object has reached zero: enqueue self onto the current
+// thread's deferred deletion queue to avoid deep destructor recursion on the
+// small kernel stack.
 void Dispatcher::fbl_recycle() {
   kind_canary_.Assert();
 
-  SafeDeleter::Delete(this);
+  DeferredDeleter::EnqueueDispatcher(this, &delete_node_);
 }
 
 zx_status_t Dispatcher::AddObserver(SignalObserver* observer, const void* handle,

@@ -607,7 +607,9 @@ unsafe fn riscv64_syscall_handler(frame: *mut Iframe) {
     }
     if ret.is_signaled != 0 {
         core::hint::cold_path();
-        // SAFETY: Discharged by this function's `# Safety` contract.
+        // SAFETY: Discharged by this function's `# Safety` contract. No `DeferredDeleteScope` is
+        // active: the trap came from user mode, which is only entered with no scope installed,
+        // and the syscall dispatcher above has left the syscall root scope it installed.
         unsafe {
             crate::kernel::thread::process_pending_signals(GeneralRegsSource::Iframe, frame.cast());
         }
@@ -726,7 +728,10 @@ unsafe fn riscv64_exception_handler(frame: *mut Iframe, pc: u64, status: u64, ca
 
     if user {
         // SAFETY: `frame` is the live trap frame; signal processing may rewrite the
-        // saved user registers in it before the return to userspace.
+        // saved user registers in it before the return to userspace. No
+        // `DeferredDeleteScope` is active: user mode is only entered with no scope
+        // installed, and every scope installed while handling the trap was a lexical
+        // guard that has been dropped.
         unsafe { iframe_process_pending_signals(frame) };
     }
 }

@@ -38,7 +38,9 @@ zx_status_t rust_io_buffer_dispatcher_set_name(IoBufferDispatcher* disp, const c
                                                size_t len);
 }  // extern "C"
 
-class IoBufferDispatcher final : public Dispatcher, public VmObjectChildObserver {
+class IoBufferDispatcher final : public Dispatcher,
+                                 public VmObjectChildObserver,
+                                 public fbl::Recyclable<IoBufferDispatcher> {
  public:
   explicit IoBufferDispatcher(void* holder, IobEndpointId endpoint_id, void* shared_state);
   ~IoBufferDispatcher() final;
@@ -58,6 +60,9 @@ class IoBufferDispatcher final : public Dispatcher, public VmObjectChildObserver
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<IoBufferDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   OpaqueStorage<kIoBufferDispatcherStateSize, kIoBufferDispatcherStateAlign> opaque_storage_;
 };
 

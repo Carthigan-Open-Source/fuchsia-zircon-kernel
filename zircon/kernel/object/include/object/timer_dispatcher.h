@@ -31,7 +31,7 @@ void rust_timer_dispatcher_on_zero_handles(const TimerDispatcher* disp);
 
 }  // extern "C"
 
-class TimerDispatcher final : public Dispatcher {
+class TimerDispatcher final : public Dispatcher, public fbl::Recyclable<TimerDispatcher> {
  public:
   ~TimerDispatcher() final;
   void on_zero_handles() final { rust_timer_dispatcher_on_zero_handles(this); }
@@ -49,6 +49,9 @@ class TimerDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<TimerDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_timer_dispatcher_create(
       uint32_t options, zx_clock_t clock_id,
       ffi::Uninitialized<KernelHandle<TimerDispatcher>>* handle_out);

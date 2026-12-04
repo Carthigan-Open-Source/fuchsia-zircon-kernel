@@ -7,7 +7,8 @@
 use super::dispatcher_ffi::{
     cpp_dispatcher_add_observer, cpp_dispatcher_cancel, cpp_dispatcher_cancel_by_key,
     cpp_dispatcher_clear_signals, cpp_dispatcher_current_handle_count,
-    cpp_dispatcher_decrement_handle_count, cpp_dispatcher_get_name, cpp_dispatcher_get_ref_counted,
+    cpp_dispatcher_decrement_handle_count, cpp_dispatcher_destroy_deferred,
+    cpp_dispatcher_get_delete_node, cpp_dispatcher_get_name, cpp_dispatcher_get_ref_counted,
     cpp_dispatcher_get_related_koid, cpp_dispatcher_increment_handle_count,
     cpp_dispatcher_is_waitable, cpp_dispatcher_make_port_observer,
     cpp_dispatcher_notify_observers_locked, cpp_dispatcher_on_zero_handles,
@@ -27,10 +28,12 @@ use super::{
     SocketDispatcher, StreamDispatcher, SuspendTokenDispatcher, ThreadDispatcher, TimerDispatcher,
     VcpuDispatcher, VmAddressRegionDispatcher, VmObjectDispatcher,
 };
+use crate::kernel::deferred_deleter::DeferredDeleteNode;
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use core::convert::Infallible;
 use core::marker::PhantomData;
+use core::ptr::NonNull;
 use fbl::{Recyclable, RefPtr, pin_make_ref_counted, ref_counted};
 use kalloc::AllocError;
 use ksync::{KMutex, LockToken, guarded};
@@ -815,6 +818,51 @@ impl Dispatcher {
         // SAFETY: Facades are zero-sized `#[repr(C)]` views of a C++ object that starts with its
         // `Dispatcher` base, and the caller guarantees that `T` describes this object.
         unsafe { &*(self as *const Self).cast::<T>() }
+    }
+
+    /// Returns a pointer to `disp`'s embedded [`DeferredDeleteNode`].
+    ///
+    /// # Safety
+    ///
+    /// `disp` must be the C++ `Dispatcher` base-subobject pointer of a valid, live `Dispatcher`.
+    #[inline]
+    pub(crate) unsafe fn delete_node_raw(disp: NonNull<Self>) -> NonNull<DeferredDeleteNode> {
+        // SAFETY: Caller guarantees `disp` is the base-subobject pointer of a valid, live
+        // `Dispatcher`.
+        unsafe { cpp_dispatcher_get_delete_node(disp) }
+    }
+
+    /// Destroys and frees `disp` (C++ `delete disp` through the virtual `~Dispatcher`) after it
+    /// has been unlinked from the deferred deletion queue.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure:
+    ///
+    /// * `disp` is the `Dispatcher` base-subobject pointer that `Dispatcher::fbl_recycle` passed
+    ///   (as `this`) to `DeferredDeleter::EnqueueDispatcher`, for an object allocated with a C++
+    ///   new-expression, so that `delete` through the virtual `~Dispatcher` is valid.
+    /// * The object's reference count has reached zero, the caller owns it exclusively, and its
+    ///   embedded [`DeferredDeleteNode`] is unqueued.
+    /// * Ownership is consumed: neither `disp` nor any pointer or reference derived from it is
+    ///   used after this call.
+    /// * The calling CPU's current `Thread` pointer is initialized (after `construct_first_thread`
+    ///   / `create_idle_thread`) in blockable thread context (`!blocking_disallowed()`), with
+    ///   interrupts enabled once the scheduler is active on the calling CPU, and holds no
+    ///   spinlocks, `ChainLockTransaction`, or locks conflicting with `disp`'s destructor.
+    /// * Any `DeferredDeleteScope` installed on the calling thread has no aliasing Rust references
+    ///   (`&` or `&mut`), since `~Dispatcher` may transitively drop other `Dispatcher`s and
+    ///   enqueue them via `Dispatcher::fbl_recycle`.
+    #[inline]
+    pub(crate) unsafe fn destroy_deferred(disp: NonNull<Self>) {
+        // SAFETY: Caller guarantees `disp` is the uniquely owned (`refcount == 0`), unqueued
+        // base-subobject pointer of a C++ new-expression allocation, relinquishes it here, runs on
+        // an initialized current `Thread` pointer in blockable thread context with interrupts
+        // enabled (once the scheduler is active on the calling CPU) and no spinlocks,
+        // `ChainLockTransaction`, or conflicting locks held, and holds no aliasing Rust references
+        // (`&` or `&mut`) to any installed `DeferredDeleteScope` (required if `~Dispatcher`
+        // transitively enqueues another `Dispatcher`).
+        unsafe { cpp_dispatcher_destroy_deferred(disp) };
     }
 
     /// Returns the ZX object type of this Dispatcher.

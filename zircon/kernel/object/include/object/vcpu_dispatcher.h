@@ -29,7 +29,7 @@ void rust_vcpu_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_vcpu_dispatcher_state_get_lock(const void* state);
 }
 
-class VcpuDispatcher final : public Dispatcher {
+class VcpuDispatcher final : public Dispatcher, public fbl::Recyclable<VcpuDispatcher> {
  public:
   ~VcpuDispatcher() final;
 
@@ -47,6 +47,9 @@ class VcpuDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<VcpuDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_vcpu_dispatcher_create(
       GuestDispatcher* guest_dispatcher_raw, Vcpu* vcpu_raw,
       ffi::Uninitialized<KernelHandle<VcpuDispatcher>>* handle_out);

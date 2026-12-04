@@ -22,7 +22,7 @@ zx_status_t cpp_sampler_dispatcher_create(
 }
 
 // A Sampler manages sampling threads and writing the results out to per cpu buffers.
-class SamplerDispatcher final : public Dispatcher {
+class SamplerDispatcher final : public Dispatcher, public fbl::Recyclable<SamplerDispatcher> {
  public:
   ~SamplerDispatcher() final;
 
@@ -42,6 +42,9 @@ class SamplerDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<SamplerDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_sampler_dispatcher_create(
       ffi::Uninitialized<KernelHandle<SamplerDispatcher>>*);
   SamplerDispatcher();

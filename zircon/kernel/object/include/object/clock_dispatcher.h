@@ -32,7 +32,7 @@ zx_status_t rust_clock_dispatcher_get_name(const ClockDispatcher& disp, char* ou
 zx_status_t rust_clock_dispatcher_set_name(ClockDispatcher& disp, const char* name, size_t len);
 }  // extern "C"
 
-class ClockDispatcher final : public Dispatcher {
+class ClockDispatcher final : public Dispatcher, public fbl::Recyclable<ClockDispatcher> {
  public:
   ~ClockDispatcher() final;
   zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
@@ -56,6 +56,9 @@ class ClockDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<ClockDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_clock_dispatcher_create(
       uint64_t options, zx_time_t backstop_time, VmObjectPaged* vmo,
       ffi::Uninitialized<KernelHandle<ClockDispatcher>>* handle_out);

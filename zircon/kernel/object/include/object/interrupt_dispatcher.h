@@ -29,7 +29,7 @@ bool rust_interrupt_dispatcher_is_virtual(const InterruptDispatcher* disp);
 
 }  // extern "C"
 
-class InterruptDispatcher final : public Dispatcher {
+class InterruptDispatcher final : public Dispatcher, public fbl::Recyclable<InterruptDispatcher> {
  public:
   ~InterruptDispatcher() final;
   InterruptDispatcher& operator=(const InterruptDispatcher&) = delete;
@@ -52,6 +52,9 @@ class InterruptDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<InterruptDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend InterruptDispatcher* cpp_interrupt_dispatcher_create(uint32_t flags, uint32_t options);
 
   InterruptDispatcher(uint32_t flags, uint32_t options);

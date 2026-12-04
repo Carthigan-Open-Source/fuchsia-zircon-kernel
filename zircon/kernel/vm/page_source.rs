@@ -45,6 +45,7 @@
 //! refer to out of scope stack variables.
 
 use crate::counters::define_kcounter;
+use crate::kernel::deferred_deleter::drain_current;
 use crate::kernel::event::{AutounsignalEvent, Event};
 use crate::ksync_kernel::TrackedMutex;
 use crate::vm::anonymous_page_request::AnonymousPageRequest;
@@ -554,6 +555,20 @@ impl PageRequest {
     /// returned a non-internal failure status (after calling `cancel_request`).
     pub fn wait(self: Pin<&Self>, suspendable: bool) -> Result<(), Status> {
         lockdep::assert_no_locks_held();
+        // The provider can take arbitrarily long to respond (a user pager may never respond), so
+        // first destroy anything this thread has queued for deferred destruction. Every user copy
+        // that faults on a pager-backed VMO waits here, so a syscall that dropped a `Dispatcher`
+        // before the copy does not hold back its destructor's side effects (`PEER_CLOSED`,
+        // `on_zero_handles`) for the length of the wait. A destructor run here may close or detach
+        // the `PageSource` this request is queued on; `wait_on_request` tolerates that.
+        // SAFETY: Waiting on a page request blocks, so the caller is already required to be on an
+        // initialized `Thread` in blockable thread context (`!blocking_disallowed()`) with
+        // interrupts enabled and no spinlocks, `ChainLockTransaction`, or other locks held
+        // (asserted above when lockdep is enabled). The storage of an installed
+        // `DeferredDeleteScope` is only reached through raw pointers (the `enter_raw` /
+        // `DeferredDeleteGuard::enter` / `enter_syscall_root` contracts), so no Rust reference
+        // aliases the active scope.
+        unsafe { drain_current() };
         let this = self.get_ref();
         let (status, clear_src) = {
             // SAFETY: `PageRequest` is `!Sync`, and `src` is only modified by the thread that owns

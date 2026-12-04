@@ -27,7 +27,7 @@ void rust_guest_dispatcher_state_destroy(void* state);
 Lock<CriticalMutex>* rust_guest_dispatcher_state_get_lock(const void* state);
 }
 
-class GuestDispatcher final : public Dispatcher {
+class GuestDispatcher final : public Dispatcher, public fbl::Recyclable<GuestDispatcher> {
  public:
   ~GuestDispatcher() final;
 
@@ -45,6 +45,9 @@ class GuestDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<GuestDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_guest_dispatcher_create(
       Guest* guest_raw, ffi::Uninitialized<KernelHandle<GuestDispatcher>>* guest_handle_out);
   // Passes ownership of `guest` to the Rust `GuestDispatcherState`.

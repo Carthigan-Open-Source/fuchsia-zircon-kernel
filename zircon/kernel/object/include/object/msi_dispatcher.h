@@ -28,7 +28,7 @@ Lock<CriticalMutex>* rust_msi_dispatcher_state_get_lock(const void* state);
 
 }  // extern "C"
 
-class MsiDispatcher final : public Dispatcher {
+class MsiDispatcher final : public Dispatcher, public fbl::Recyclable<MsiDispatcher> {
  public:
   ~MsiDispatcher() final;
 
@@ -46,6 +46,9 @@ class MsiDispatcher final : public Dispatcher {
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<MsiDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_msi_dispatcher_create(
       MsiAllocation* msi_alloc_raw, ffi::Uninitialized<KernelHandle<MsiDispatcher>>* handle_out);
   explicit MsiDispatcher(MsiAllocation* msi_alloc);

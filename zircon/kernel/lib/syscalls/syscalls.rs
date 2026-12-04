@@ -12,9 +12,8 @@
 //! argument marshalling to an inner routine called `sys_<syscall>`.
 
 use super::syscall_numbers::SYSCALL_NAME_REFS;
-use crate::kernel::{stats, thread};
+use crate::kernel::{deferred_deleter, stats, thread};
 use crate::ktrace::{InternedString, declare_interned_string};
-use crate::object::ProcessDispatcher;
 use crate::userabi::valid_syscall_pc as ValidSyscallPC;
 use ::debug::{ltracef, ltracef_level};
 use zr::{static_assert, static_assert_size_and_align};
@@ -138,7 +137,8 @@ fn ktrace_syscall_end(syscall_num: u64) {
     crate::ktrace::duration_end!("kernel:syscall", (syscall_name_ref(syscall_num)));
 }
 
-/// Shared syscall preamble; returns the address of the vDSO code in the current process.
+/// Shared syscall preamble; returns the address of the vDSO code in the current process and
+/// installs the current thread's root deferred object destruction scope.
 ///
 /// Try to do as much as possible in the shared preamble code to maximize code reuse
 /// between syscalls.
@@ -149,7 +149,9 @@ fn ktrace_syscall_end(syscall_num: u64) {
 ///
 /// # Safety
 ///
-/// Must be called on the syscall path of the current user thread with interrupts disabled.
+/// Must be called on the syscall path of the current user thread with interrupts disabled, and
+/// must be paired with [`do_syscall_post`] unless a non-returning thread exit or restricted-mode
+/// entry detaches the deferred destruction scope first.
 #[inline(never)]
 unsafe fn do_syscall_pre(syscall_num: u64) -> usize {
     if crate::ktrace::category_enabled!("kernel:syscall") {
@@ -163,19 +165,46 @@ unsafe fn do_syscall_pre(syscall_num: u64) -> usize {
     // above `inc_syscalls` call as it also calls `curr_cpu_num`.
     crate::arch_rs::enable_ints();
 
-    ProcessDispatcher::with_current(|up| up.vdso_code_address())
+    // Objects whose last reference is dropped during the syscall are queued on the root scope
+    // embedded in the current `Thread` and destroyed by `do_syscall_post` once the syscall
+    // implementation has unwound. The scope lives in `Thread` rather than on the `do_syscall`
+    // frame so the per-syscall wrappers keep no address-escaping local and can tail call
+    // `do_syscall_post`.
+    // SAFETY: This is an initialized user `Thread` that has just entered the kernel from user mode
+    // (so no scope is active and nothing references its embedded root scope) in blockable thread
+    // context, and the caller pairs this with `do_syscall_post` unless a non-returning transition
+    // detaches the scope.
+    let current = unsafe { deferred_deleter::enter_syscall_root() };
+
+    // Reuse `current` from `enter_syscall_root` rather than re-reading the per-CPU current-thread
+    // pointer via `ProcessDispatcher::with_current`.
+    // SAFETY: `current` is the valid, live running user `Thread` returned by `enter_syscall_root`.
+    let user_thread = core::ptr::NonNull::new(unsafe { thread::Thread::user_thread_ptr(current) })
+        .expect("do_syscall_pre called on a non-user thread");
+    // SAFETY: `user_thread` is non-null, so it points to the calling user thread's live
+    // `ThreadDispatcher`, which outlives this call because the thread is running inside it.
+    unsafe { user_thread.as_ref() }.process().vdso_code_address()
 }
 
-/// Shared syscall postamble that disables interrupts, ends the ktrace duration, and checks for
-/// pending thread signals.
+/// Common tail of the syscall postamble: disables interrupts, ends the ktrace duration, and checks
+/// for pending thread signals.
+///
+/// Takes `current` from the caller to avoid a second per-CPU current-thread load on the common
+/// fast path, reloading it inside the cold ktrace branch so `current` stays dead across
+/// [`ktrace_syscall_end`] with no callee-saved spills.
+///
+/// Shared by [`do_syscall_post`] and [`do_syscall_post_drain`].
 ///
 /// # Safety
 ///
-/// Must be called on the syscall path of the current user thread with interrupts enabled; it
-/// returns with interrupts disabled.
-#[inline(never)]
-unsafe fn do_syscall_post(ret: u64, syscall_num: u64) -> SyscallResult {
-    ltracef_level!(2, "t {:p} ret {:#x}\n", thread::current_get(), ret);
+/// `current` must point to the calling CPU's valid, live running [`Thread`](thread::Thread).
+#[inline(always)]
+unsafe fn finish_syscall(
+    mut current: *mut thread::Thread,
+    ret: u64,
+    syscall_num: u64,
+) -> SyscallResult {
+    ltracef_level!(2, "t {:p} ret {:#x}\n", current, ret);
 
     // Disable interrupts on the way out before checking thread signals.
     //
@@ -188,10 +217,66 @@ unsafe fn do_syscall_post(ret: u64, syscall_num: u64) -> SyscallResult {
 
     if crate::ktrace::category_enabled!("kernel:syscall") {
         ktrace_syscall_end(syscall_num);
+        // Reload `current` inside the cold branch so LLVM does not spill it across
+        // `ktrace_syscall_end` on the hot non-tracing path.
+        current = thread::current_get();
     }
 
     // The assembler caller will re-disable interrupts at the appropriate time.
-    SyscallResult { status: ret, is_signaled: u64::from(thread::current_is_signaled()) }
+    // SAFETY: `current` points to the calling CPU's valid, live running `Thread` (either passed in
+    // by the caller or reloaded above on the ktrace path).
+    let is_signaled = unsafe { thread::Thread::signals_ptr(current) } != 0;
+    SyscallResult { status: ret, is_signaled: u64::from(is_signaled) }
+}
+
+/// Slow path of [`do_syscall_post`] taken when the syscall queued objects for deferred
+/// destruction: destroys them, then finishes the syscall.
+///
+/// Kept out of line and tail called so that the hot path of [`do_syscall_post`] makes no call
+/// that `ret` and `syscall_num` would have to be preserved across in callee-saved registers.
+///
+/// # Safety
+///
+/// Must only be called by [`do_syscall_post`], under its contract, after
+/// `try_leave_empty_syscall_root` returned `None`.
+#[cold]
+#[inline(never)]
+unsafe fn do_syscall_post_drain(ret: u64, syscall_num: u64) -> SyscallResult {
+    // SAFETY: Per the caller, the root scope is still installed and non-empty on this initialized
+    // user `Thread`, the syscall implementation has unwound so nothing references the scope and
+    // no locks are held, and interrupts are enabled in blockable thread context.
+    unsafe { deferred_deleter::drain_and_leave_syscall_root() };
+    // SAFETY: Running on the current user thread's syscall path, so `thread::current_get()`
+    // returns its valid, live `Thread`.
+    unsafe { finish_syscall(thread::current_get(), ret, syscall_num) }
+}
+
+/// Shared syscall postamble that drains deferred object deletions, disables interrupts, ends the
+/// ktrace duration, and checks for pending thread signals.
+///
+/// # Safety
+///
+/// Must be called on the syscall path of the current user thread, after the matching
+/// [`do_syscall_pre`], with interrupts enabled and no locks held; it returns with interrupts
+/// disabled.
+#[inline(never)]
+unsafe fn do_syscall_post(ret: u64, syscall_num: u64) -> SyscallResult {
+    // Leave the deferred destruction scope now that the syscall implementation has unwound, while
+    // interrupts are still enabled and no locks are held. Destroying queued objects is the rare
+    // case and is handled out of line.
+    // SAFETY: `do_syscall_pre` installed the root scope on this thread for this syscall and
+    // nothing has detached it (the paths that do never return here), nothing references it, and
+    // the caller guarantees blockable thread context.
+    let Some(current) = (unsafe { deferred_deleter::try_leave_empty_syscall_root() }) else {
+        core::hint::cold_path();
+        // SAFETY: `try_leave_empty_syscall_root` returned `None`, and the caller guarantees
+        // interrupts are enabled with no locks held.
+        return unsafe { do_syscall_post_drain(ret, syscall_num) };
+    };
+
+    // SAFETY: `current` is the calling CPU's valid, live running `Thread` returned by
+    // `try_leave_empty_syscall_root`.
+    unsafe { finish_syscall(current, ret, syscall_num) }
 }
 
 /// Stamped out syscall veneer routine for every syscall. Try to maximize shared code by forcing
@@ -218,7 +303,7 @@ unsafe fn do_syscall(
 ) -> SyscallResult {
     // Call the shared preamble code.
     // SAFETY: The caller guarantees this is the current user thread's syscall path with
-    // interrupts disabled, which is what `do_syscall_pre` requires.
+    // interrupts disabled, and `do_syscall_post` below pairs with it.
     let vdso_code_address = unsafe { do_syscall_pre(syscall_num) };
 
     ltracef_level!(
@@ -240,8 +325,8 @@ unsafe fn do_syscall(
     };
 
     // Call through to the shared postamble code.
-    // SAFETY: `do_syscall_pre` enabled interrupts and nothing since has disabled them, which is
-    // what `do_syscall_post` requires.
+    // SAFETY: `do_syscall_pre` enabled interrupts and installed the deferred destruction scope,
+    // and nothing since has disabled interrupts or held locks across syscall return.
     unsafe { do_syscall_post(ret, syscall_num) }
 }
 

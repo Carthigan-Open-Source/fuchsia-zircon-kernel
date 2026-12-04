@@ -961,7 +961,9 @@ pub unsafe extern "C" fn arm64_sync_exception(iframe: *mut Iframe, exception_fla
         // in the case of receiving a kill signal, this function may not return,
         // but the scheduler would have been invoked so it's fine.
         // SAFETY: The caller guarantees `iframe`, which holds the user registers since the
-        // exception came from EL0, and interrupts are disabled.
+        // exception came from EL0, and interrupts are disabled. No `DeferredDeleteScope` is
+        // active: user mode is only entered with no scope installed, and every scope installed
+        // while handling the exception was a lexical guard that has been dropped.
         unsafe { iframe_process_pending_signals(iframe) };
     }
 }
@@ -1016,7 +1018,8 @@ pub unsafe extern "C" fn arm64_irq(iframe: *mut Iframe, exception_flags: u32) {
     if is_user {
         cold_path();
         // SAFETY: The caller guarantees `iframe`, which holds the user registers since the IRQ
-        // came from EL0, and interrupts are disabled.
+        // came from EL0, and interrupts are disabled. No `DeferredDeleteScope` is active: user
+        // mode is only entered with no scope installed, and IRQ handling installs none.
         unsafe { iframe_process_pending_signals(iframe) };
     }
 }
@@ -1085,11 +1088,8 @@ pub unsafe extern "C" fn arm64_unrestricted_arm32_exception(
 ///
 /// # Safety
 ///
-/// The caller must ensure all preconditions of [`process_pending_signals`] for
-/// [`GeneralRegsSource::Iframe`] and `iframe` (EL1, per-CPU state initialized,
-/// `ConstructFirstThread` completed with a `THREAD_RUNNING` thread, interrupts disabled, `iframe`
-/// valid/aligned/writable/unaliased on the current stack, blocking permitted, and no spinlocks,
-/// thread/dispatcher/lockdep-tracked locks, or active `ChainLockTransaction` held).
+/// The caller must uphold the preconditions of [`process_pending_signals`] for
+/// [`GeneralRegsSource::Iframe`] and `iframe`, with the calling CPU at EL1.
 #[inline(always)]
 unsafe fn iframe_process_pending_signals(iframe: *mut Iframe) {
     debug_assert!(!iframe.is_null());
@@ -1106,7 +1106,8 @@ unsafe fn iframe_process_pending_signals(iframe: *mut Iframe) {
 /// Same preconditions as [`iframe_process_pending_signals`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_iframe_process_pending_signals(iframe: *mut Iframe) {
-    // SAFETY: Discharged by this function's `# Safety` contract.
+    // SAFETY: The caller upholds the `iframe_process_pending_signals` preconditions, which are
+    // this function's own.
     unsafe { iframe_process_pending_signals(iframe) };
 }
 

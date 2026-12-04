@@ -43,7 +43,9 @@ zx_status_t rust_vm_object_dispatcher_set_name(VmObjectDispatcher* disp, const c
                                                size_t len);
 }
 
-class VmObjectDispatcher final : public Dispatcher, public VmObjectChildObserver {
+class VmObjectDispatcher final : public Dispatcher,
+                                 public VmObjectChildObserver,
+                                 public fbl::Recyclable<VmObjectDispatcher> {
  public:
   // LINT.IfChange(InitialMutability)
   enum class InitialMutability : uint32_t {  // NOLINT(performance-enum-size)
@@ -82,6 +84,9 @@ class VmObjectDispatcher final : public Dispatcher, public VmObjectChildObserver
   Lock<CriticalMutex>* get_lock() const final;
 
  private:
+  friend class fbl::Recyclable<VmObjectDispatcher>;
+  void fbl_recycle() { Dispatcher::fbl_recycle(); }
+
   friend zx_status_t cpp_vm_object_dispatcher_create(
       VmObject* raw_vmo, StreamSizeManager* raw_ssm, uint32_t initial_mutability,
       ffi::Uninitialized<KernelHandle<VmObjectDispatcher>>* out_handle);

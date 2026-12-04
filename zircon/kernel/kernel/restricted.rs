@@ -31,6 +31,9 @@ const LOCAL_TRACE: u32 = 0;
 /// * The calling thread must be an initialized user thread currently executing in restricted mode
 ///   (`in_restricted() == true`) with a bound [`RestrictedState`] and exclusive access to it.
 /// * Interrupts must be disabled (`crate::arch_rs::ints_disabled()`).
+/// * No `DeferredDeleteScope` is active on the calling thread: this function abandons the kernel
+///   stack without unwinding, so an installed scope would be left registered on the thread with
+///   its storage gone and its queued objects never destroyed.
 pub unsafe fn restricted_leave<T>(
     restricted_state_source: &T,
     save_fn: fn(&mut zx_restricted_state_t, &T),
@@ -40,7 +43,7 @@ pub unsafe fn restricted_leave<T>(
 
     debug_assert!(crate::arch_rs::ints_disabled());
 
-    // SAFETY: Caller guarantees `restricted_leave` is called on an initialized user thread.
+    // SAFETY: Caller guarantees the calling thread is an initialized user thread.
     let rs_ptr = unsafe { crate::kernel::thread::current_restricted_state() };
     let mut rs_ptr =
         NonNull::new(rs_ptr).expect("restricted_leave called without bound RestrictedState");
@@ -93,8 +96,10 @@ pub unsafe fn restricted_leave<T>(
 /// * The calling thread must be an initialized user thread currently executing in restricted mode
 ///   with a bound [`RestrictedState`] and exclusive access to it.
 /// * Interrupts must be disabled (`crate::arch_rs::ints_disabled()`).
+/// * No `DeferredDeleteScope` is active on the calling thread (see [`restricted_leave`]).
 pub unsafe fn restricted_leave_iframe(iframe: &Iframe, reason: zx_restricted_reason_t) -> ! {
-    // SAFETY: Upheld by the caller.
+    // SAFETY: The caller upholds the `restricted_leave` preconditions, which this function's
+    // `# Safety` section repeats.
     unsafe { restricted_leave(iframe, crate::arch_rs::save_restricted_iframe_state, reason) }
 }
 
@@ -105,8 +110,10 @@ pub unsafe fn restricted_leave_iframe(iframe: &Iframe, reason: zx_restricted_rea
 /// * The calling thread must be an initialized user thread currently executing in restricted mode
 ///   with a bound [`RestrictedState`] and exclusive access to it.
 /// * Interrupts must be disabled (`crate::arch_rs::ints_disabled()`).
+/// * No `DeferredDeleteScope` is active on the calling thread (see [`restricted_leave`]).
 pub unsafe fn restricted_leave_syscall(regs: &SyscallRegs, reason: zx_restricted_reason_t) -> ! {
-    // SAFETY: Upheld by the caller.
+    // SAFETY: The caller upholds the `restricted_leave` preconditions, which this function's
+    // `# Safety` section repeats.
     unsafe { restricted_leave(regs, crate::arch_rs::save_restricted_syscall_state, reason) }
 }
 
@@ -119,10 +126,14 @@ pub unsafe fn restricted_leave_syscall(regs: &SyscallRegs, reason: zx_restricted
 ///
 /// # Safety
 ///
-/// * The calling thread must be an initialized thread not currently in restricted mode, with
-///   exclusive access to its bound [`RestrictedState`] (if any) and no live references to it.
+/// * The calling thread must be an initialized thread in blockable thread context
+///   (`!blocking_disallowed()`), not currently in restricted mode, with exclusive access to its
+///   bound [`RestrictedState`] (if any), no live references to it, and no aliasing Rust references
+///   (`&` or `&mut`) to any active `DeferredDeleteScope` on the calling thread.
 /// * If a [`RestrictedState`] is bound, the calling thread must belong to a user process
-///   ([`ProcessDispatcher::get_current`]).
+///   ([`ProcessDispatcher::get_current`]) with interrupts enabled and no locks or active
+///   `ChainLockTransaction` held.
+#[inline]
 pub unsafe fn restricted_enter(vector_table_ptr: usize, context: usize) -> Result<(), Status> {
     ltracef!("vector {:#x} context {:#x}\n", vector_table_ptr, context);
 
@@ -130,7 +141,7 @@ pub unsafe fn restricted_enter(vector_table_ptr: usize, context: usize) -> Resul
         return Err(Status::INVALID_ARGS);
     }
 
-    // SAFETY: Caller guarantees `restricted_enter` is called on an initialized thread.
+    // SAFETY: Caller guarantees the calling thread is an initialized thread.
     let rs_ptr = unsafe { crate::kernel::thread::current_restricted_state() };
     if rs_ptr.is_null() {
         return Err(Status::BAD_STATE);
@@ -162,10 +173,39 @@ pub unsafe fn restricted_enter(vector_table_ptr: usize, context: usize) -> Resul
 
     crate::arch_rs::validate_state_pre_restricted_entry(&state)?;
 
+    // Drain any deferred object deletions queued earlier in this syscall while interrupts are
+    // enabled, since entering restricted mode resets the kernel stack without unwinding
+    // `do_syscall`. Fetch `current` once and reuse it across the signal check and detach below so
+    // the hot entry path avoids redundant per-CPU thread loads and slot reads.
+    let current = crate::kernel::thread::current_get();
+    // SAFETY: Caller guarantees an initialized user `Thread` in blockable thread context
+    // (`!blocking_disallowed()`) with interrupts enabled, no locks or active `ChainLockTransaction`
+    // held, and no aliasing Rust references to any active `DeferredDeleteScope`; `current` was
+    // just fetched via `thread::current_get()`.
+    let (current, active_scope) =
+        unsafe { crate::kernel::deferred_deleter::drain_current_on(current) };
+
     crate::arch_rs::disable_ints();
-    if crate::kernel::thread::current_is_signaled() {
+    // SAFETY: `current` is the calling CPU's valid, live running `Thread` returned by
+    // `drain_current_on`.
+    if unsafe { crate::kernel::thread::Thread::signals_ptr(current) } != 0 {
         crate::arch_rs::enable_ints();
         return Err(Status::INTERRUPTED_RETRY);
+    }
+
+    // We are now committed to not returning through `do_syscall`; detach the enclosing syscall's
+    // empty deferred-deletion scope before resetting the kernel stack.
+    if let Some(scope) = active_scope {
+        // SAFETY: Caller guarantees an initialized user `Thread` in blockable thread context
+        // (`!blocking_disallowed()`) without aliasing Rust references to `scope`.
+        // `drain_current_on` above returned `(current, Some(scope))` after ensuring `scope` is
+        // installed on `current` and empty, and nothing ran on this thread before interrupts were
+        // disabled. After the detach no scope is installed, so a last-reference release of a
+        // deferred-delete object would take the synchronous fallback, which needs interrupts
+        // enabled: the rest of this function therefore releases no such reference (it only borrows
+        // the current `ProcessDispatcher` and its restricted aspace) and keeps interrupts disabled
+        // until it enters user/restricted mode without returning to `do_syscall`.
+        unsafe { crate::kernel::deferred_deleter::detach_empty_on(current, scope) };
     }
 
     // SAFETY: Interrupts are now disabled so the thread cannot be preempted, and the caller
@@ -330,12 +370,14 @@ pub unsafe fn redirect_restricted_exception_to_normal_mode(
 ///   with interrupts disabled and exclusive access to its bound [`RestrictedState`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn syscall_from_restricted(regs: *const SyscallRegs) -> ! {
-    // SAFETY: Caller guarantees `regs` is non-null and valid, and the current user thread is in
-    // restricted mode with interrupts disabled and exclusive access to its `RestrictedState`.
-    unsafe {
-        let regs_ref = &*regs;
-        restricted_leave_syscall(regs_ref, zx_types::ZX_RESTRICTED_REASON_SYSCALL)
-    }
+    // SAFETY: Caller guarantees `regs` is non-null and points to valid saved syscall registers.
+    let regs_ref = unsafe { &*regs };
+    // SAFETY: Upholds the `restricted_leave_syscall` preconditions. Caller guarantees the current
+    // user thread is in restricted mode with interrupts disabled and exclusive access to its
+    // bound `RestrictedState`. No `DeferredDeleteScope` is active: `restricted_enter` enters
+    // restricted mode only after detaching the thread's scope, and the assembly syscall vector
+    // that calls this installs none.
+    unsafe { restricted_leave_syscall(regs_ref, zx_types::ZX_RESTRICTED_REASON_SYSCALL) }
 }
 
 /// Restricted mode kernel unit tests.
@@ -349,7 +391,10 @@ mod tests {
     #[test]
     fn test_restricted_enter_invalid_args() {
         let invalid_vector = 0xffff_8000_0000_0000usize;
-        // SAFETY: Unit tests run on an initialized kernel thread not in restricted mode.
+        // SAFETY: Unit tests run on an initialized kernel thread in blockable thread context
+        // (`!blocking_disallowed()`), not in restricted mode, with no aliasing references to any
+        // active `DeferredDeleteScope`. No `RestrictedState` is bound on the kernel test thread,
+        // so there are no references to one and the bound-state precondition is vacuous.
         let res = unsafe { restricted_enter(invalid_vector, 0) };
         unittest::expect_true!(res.unwrap_err() == Status::INVALID_ARGS);
     }
@@ -362,7 +407,9 @@ mod tests {
         let prev_rs_ptr = unsafe { crate::kernel::thread::current_restricted_state() };
         unsafe { crate::kernel::thread::current_set_restricted_state(core::ptr::null_mut()) };
 
-        // SAFETY: Unit tests run on an initialized kernel thread with no `RestrictedState` bound.
+        // SAFETY: Unit tests run on an initialized kernel thread in blockable thread context
+        // (`!blocking_disallowed()`), not in restricted mode, with no `RestrictedState` bound and
+        // no aliasing references to any active `DeferredDeleteScope`.
         let res = unsafe { restricted_enter(0x1000, 0) };
         unittest::expect_true!(res.unwrap_err() == Status::BAD_STATE);
 

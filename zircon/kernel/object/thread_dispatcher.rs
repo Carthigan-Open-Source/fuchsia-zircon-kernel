@@ -746,7 +746,10 @@ impl ThreadDispatcher {
     ///   `ThreadStateKind::Running`.
     /// - Interrupts are enabled (`!ints_disabled()`), blocking is permitted
     ///   (`!blocking_disallowed()`), and no `ChainLockTransaction`, thread lock,
-    ///   `Thread::get_list_lock()`, scheduler lock, or spinlock is held on the calling CPU.
+    ///   `Thread::get_list_lock()`, scheduler lock, spinlock, or lock conflicting with queued
+    ///   deferred object destructors is held on the calling CPU.
+    /// - No Rust reference (`&` or `&mut`) aliases any active `DeferredDeleteScope` on the calling
+    ///   thread.
     pub unsafe fn exit_current() -> ! {
         // SAFETY: Forwarded from the caller's preconditions.
         unsafe { crate::kernel::thread::current_exit(0) }
@@ -1427,6 +1430,9 @@ impl ThreadDispatcher {
     ///   and will never reenter userspace or issue another syscall.
     /// - The calling thread must hold no spinlocks or chain locks and be in a valid state to block
     ///   (canceling a pending channel wait may block until an in-flight `signal()` completes).
+    /// - Interrupts must be enabled and blocking permitted (`!blocking_disallowed()`), no lock
+    ///   conflicting with queued deferred object destructors may be held, and no Rust reference
+    ///   (`&` or `&mut`) may alias any active `DeferredDeleteScope` on the calling thread.
     pub unsafe fn exiting_current(&self) {
         debug_assert!(self.is_current());
         self.state().canary.assert();
@@ -1460,8 +1466,10 @@ impl ThreadDispatcher {
         if self.process().debug_exceptionate().has_valid_channel() {
             let context = ArchExceptionContext::default();
             // SAFETY: Per the caller, `self` is the currently exiting user thread in a valid state
-            // to block with no dispatcher lock, thread lock, spinlock, or active
-            // `ChainLockTransaction` held, and `context` has a null `frame` pointer.
+            // to block (interrupts enabled, blocking permitted) with no dispatcher lock, thread
+            // lock, spinlock, active `ChainLockTransaction`, or lock conflicting with queued
+            // deferred object destructors held and no aliasing reference to any active
+            // `DeferredDeleteScope`, and `context` has a null `frame` pointer.
             unsafe {
                 self.handle_single_shot_exception(
                     self.process().debug_exceptionate(),
@@ -1718,6 +1726,9 @@ impl ThreadDispatcher {
     /// * `arch_context` must describe the current thread, and if `arch_context.frame` is non-null,
     ///   it must point to a valid, initialized, writable `Iframe` for the duration of the call
     ///   without conflicting Rust references.
+    /// * Interrupts must be enabled and blocking permitted (`!blocking_disallowed()`), no lock
+    ///   conflicting with queued deferred object destructors may be held, and no Rust reference
+    ///   (`&` or `&mut`) may alias any active `DeferredDeleteScope` on the calling thread.
     pub unsafe fn handle_single_shot_exception(
         &self,
         exceptionate: &Exceptionate,
@@ -1760,6 +1771,16 @@ impl ThreadDispatcher {
             return false;
         };
 
+        // The handler may take arbitrarily long to respond, so destroy whatever is queued for
+        // deferred destruction before sending it the exception (for example a peer-closed
+        // exception channel endpoint dropped by an earlier single-shot notification), rather than
+        // holding it, and the side effects of its destructor, across the wait.
+        // SAFETY: Caller guarantees `self` is the current user thread in blockable thread context
+        // (`!blocking_disallowed()`) with interrupts enabled, no dispatcher lock, thread lock,
+        // spinlock, active `ChainLockTransaction`, or lock conflicting with queued object
+        // destructors held, and no aliasing Rust reference to any active `DeferredDeleteScope`.
+        unsafe { crate::kernel::deferred_deleter::drain_current() };
+
         // We're about to handle the exception (`handle_exception`). Install `arch_context` on the
         // current thread to make its user register state available to debuggers and exception
         // handlers while the thread is "in exception".
@@ -1776,12 +1797,21 @@ impl ThreadDispatcher {
 
     /// Raises a user exception for the job debugger on the current user thread.
     ///
+    /// # Safety
+    ///
+    /// The caller must ensure:
+    ///
+    /// * No lock conflicting with queued deferred object destructors is held by the calling
+    ///   thread.
+    /// * No Rust reference (`&` or `&mut`) aliases any active `DeferredDeleteScope` on the
+    ///   calling thread.
+    ///
     /// # Panics
     ///
     /// Panics if called on a non-user thread, with interrupts or blocking disabled, or while
     /// holding a spinlock, thread lock, the thread's dispatcher lock, or an active
     /// `ChainLockTransaction`.
-    pub fn raise_user_exception(
+    pub(crate) unsafe fn raise_user_exception(
         options: u32,
         exception_type: zx_excp_type_t,
         user_context: &zx_exception_context_t,
@@ -1790,10 +1820,12 @@ impl ThreadDispatcher {
             return Err(Status::INVALID_ARGS);
         }
 
-        // Soundness requires running on a live user thread in a blocking-permitted context with
+        // The checks below (with the dispatcher-lock check under `with_current`) enforce in all
+        // build configurations the `on_user_exception_for_job_debugger` preconditions that can
+        // be tested at run time: a live user thread in a blocking-permitted context with
         // interrupts enabled and no spinlock, thread lock, dispatcher lock, or active
-        // `ChainLockTransaction` held before dispatching through
-        // `on_user_exception_for_job_debugger`.
+        // `ChainLockTransaction` held. The caller guarantees the remaining lock and
+        // `DeferredDeleteScope` preconditions per `# Safety`.
         crate::kconcurrent::assert_no_transaction_active();
         assert!(
             !ints_disabled()
@@ -1820,6 +1852,10 @@ impl ThreadDispatcher {
             //   lock), blocking is permitted, no spinlocks are held, and `thread.state().lock` is
             //   not held by the current thread.
             // * `context` describes `thread` with a null `frame` pointer.
+            // * This function acquires no locks and forms no references to any
+            //   `DeferredDeleteScope`, and the caller guarantees per `# Safety` that no lock
+            //   conflicting with queued deferred object destructors is held and no Rust reference
+            //   (`&` or `&mut`) aliases any active `DeferredDeleteScope` on the calling thread.
             unsafe { thread.process().on_user_exception_for_job_debugger(thread, &context) };
         });
         Ok(())
@@ -2024,9 +2060,14 @@ extern "C" fn thread_start_routine(arg: *mut c_void) -> i32 {
 #[cfg(ktest)]
 #[unittest::suite(name = "thread_dispatcher")]
 mod tests {
+    use super::super::channel_dispatcher::ChannelDispatcher;
+    use super::super::dispatcher::Dispatcher;
     use super::super::exception_dispatcher::ExceptionDispatcher;
+    use super::super::handle::HandleOwner;
     use super::super::job_dispatcher::JobDispatcher;
+    use super::super::message_packet::MessagePacket;
     use super::super::process_dispatcher::ProcessDispatcher;
+    use super::super::signal_observer::CallbackSignalObserver;
     use super::super::singleton::get_root_job_dispatcher;
     use super::super::wait_signal_observer::WaitSignalObserver;
     use super::{Blocked, Lifecycle, ThreadDispatcher, cpp_thread_dispatcher_reset_core_thread};
@@ -2034,16 +2075,20 @@ mod tests {
     use crate::kernel::event::Event;
     use crate::kernel::scheduler_state::{DEFAULT_PRIORITY, SchedulerStateBaseProfile};
     use crate::kernel::task_runtime_stats::TaskRuntimeStats;
-    use crate::kernel::thread::Thread;
+    use crate::kernel::thread::{Interruptible, Thread};
+    use crate::platform_rs::timer::{DurationMono, current_mono_time};
     use crate::user_copy::{UserInPtr, UserOutPtr};
     use crate::user_memory::UserMemory;
-    use core::sync::atomic::{AtomicPtr, Ordering};
+    use core::cell::Cell;
+    use core::ffi::c_void;
+    use core::pin::Pin;
+    use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
     use fbl::{DoublyLinkedList, DoublyLinkedListContainable, RefPtr};
     use object_constants_rs as object_constants;
-    use unittest::{assert_ok, expect_eq, expect_ok, expect_true, unwrap_ok};
+    use unittest::{assert_ok, expect_eq, expect_ok, expect_true, unwrap_ok, unwrap_some};
     use zerocopy::FromZeros;
     use zx_status::Status;
-    use zx_types::zx_info_task_runtime_t;
+    use zx_types::{zx_info_task_runtime_t, zx_signals_t};
 
     /// Tests creating and destroying a thread without initializing it.
     #[test]
@@ -3070,5 +3115,305 @@ mod tests {
                 unsafe { core_thread.forget() };
             }
         }
+    }
+
+    /// Kernel-test observer that, when its watched dispatcher asserts the registered signals,
+    /// optionally records the handle count of a second dispatcher and then signals an [`Event`].
+    ///
+    /// The callback runs on the thread that asserts the signals, under the watched dispatcher's
+    /// lock, so the recorded count is a snapshot taken at exactly that point in the signaling
+    /// thread's execution.
+    ///
+    /// While registered, the callback may be running on another thread with shared borrows of
+    /// `observer` and `state`, so a registered probe is only ever accessed through `&Self`:
+    /// [`Self::begin`] returns a [`HandleCountProbeGuard`] that unregisters through
+    /// [`Self::end`], and `Drop` (which takes `&mut self`) never unregisters.
+    struct HandleCountProbe<'a> {
+        observer: CallbackSignalObserver,
+        registered: Cell<bool>,
+        watched: &'a Dispatcher,
+        state: HandleCountProbeState<'a>,
+    }
+
+    /// Callback context of a [`HandleCountProbe`].
+    struct HandleCountProbeState<'a> {
+        /// Dispatcher whose handle count the callback records, if any.
+        sampled: Option<&'a Dispatcher>,
+        handle_count: AtomicU32,
+        fired: &'a Event,
+    }
+
+    /// Ends a [`HandleCountProbe`]'s observation when dropped.
+    ///
+    /// Holds only a shared reference to the probe, so dropping the guard forms no `&mut` to the
+    /// state a callback in flight on another thread is borrowing.
+    struct HandleCountProbeGuard<'p, 'a>(Pin<&'p HandleCountProbe<'a>>);
+
+    impl Drop for HandleCountProbeGuard<'_, '_> {
+        fn drop(&mut self) {
+            self.0.end();
+        }
+    }
+
+    impl<'a> HandleCountProbe<'a> {
+        /// Handle count reported until the probe fires.
+        const NOT_SAMPLED: u32 = u32::MAX;
+
+        fn new(watched: &'a Dispatcher, sampled: Option<&'a Dispatcher>, fired: &'a Event) -> Self {
+            /// # Safety
+            ///
+            /// `ctx` must point to a live `HandleCountProbeState`.
+            unsafe fn on_match(ctx: *const c_void, _signals: zx_signals_t) {
+                // SAFETY: `ctx` points to a live `HandleCountProbeState`.
+                let state = unsafe { &*ctx.cast::<HandleCountProbeState<'_>>() };
+                if let Some(sampled) = state.sampled {
+                    // `Release` pairs with the `Acquire` load in `handle_count`, which runs on the
+                    // test thread: a load that follows this store sees the recorded count. No
+                    // stronger ordering is needed because nothing else is ordered against it.
+                    state.handle_count.store(sampled.current_handle_count(), Ordering::Release);
+                }
+                state.fired.signal();
+            }
+            /// # Safety
+            ///
+            /// None; the probe registers without a handle and is never canceled.
+            unsafe fn on_cancel(_ctx: *const c_void, _signals: zx_signals_t) {}
+            /// # Safety
+            ///
+            /// None; the probe never matches a port key.
+            unsafe fn matches_key(_ctx: *const c_void, _port: *const c_void, _key: u64) -> bool {
+                false
+            }
+
+            Self {
+                observer: CallbackSignalObserver::new(on_match, on_cancel, matches_key),
+                registered: Cell::new(false),
+                watched,
+                state: HandleCountProbeState {
+                    sampled,
+                    handle_count: AtomicU32::new(Self::NOT_SAMPLED),
+                    fired,
+                },
+            }
+        }
+
+        /// Starts observing `signals` on the watched dispatcher. Fails with `BAD_STATE` if the
+        /// probe is already registered.
+        ///
+        /// # Safety
+        ///
+        /// - The calling thread must not hold the watched dispatcher's lock.
+        /// - If this returns `Ok(guard)`, `guard` must be dropped (not leaked or forgotten),
+        ///   without the watched dispatcher's lock held, before `self` or the `Event` passed to
+        ///   [`Self::new`] is destroyed.
+        unsafe fn begin(
+            self: Pin<&Self>,
+            signals: zx_signals_t,
+        ) -> Result<HandleCountProbeGuard<'_, 'a>, Status> {
+            let this = self.get_ref();
+            if this.registered.get() {
+                return Err(Status::BAD_STATE);
+            }
+            this.observer.set_ctx(core::ptr::from_ref(&this.state).cast());
+            // SAFETY: `this` is pinned and not registered (checked above), and its observer
+            // pointer has provenance over the whole `CallbackSignalObserver`. Per the caller's
+            // contract the returned guard unregisters the observer before `this`, the watched
+            // dispatcher (borrowed for `'a`), or the callback context goes away, and until then
+            // `this` is only reachable through `&Self` (the guard borrows it), so it is not
+            // mutably aliased while registered. The callbacks only need the context set above,
+            // and the caller does not hold the watched dispatcher's lock.
+            unsafe {
+                this.watched.add_observer(
+                    this.observer.as_signal_observer_ptr(),
+                    core::ptr::null(),
+                    signals,
+                )
+            }?;
+            this.registered.set(true);
+            Ok(HandleCountProbeGuard(self))
+        }
+
+        /// Stops observing. Does nothing if the probe is not registered.
+        ///
+        /// Takes the watched dispatcher's lock, which the signaling thread holds for the whole
+        /// callback, so once this returns no callback is running or can start. Must not be called
+        /// with that lock held.
+        fn end(self: Pin<&Self>) {
+            let this = self.get_ref();
+            if !this.registered.replace(false) {
+                return;
+            }
+            let mut signals: zx_signals_t = 0;
+            // SAFETY: `this` is pinned, live, and reached only through `&Self`, so no `&mut` to
+            // it exists while a callback may still be borrowing `this.observer` and `this.state`
+            // on another thread. The observer pointer has provenance over the whole
+            // `CallbackSignalObserver`, which was only ever registered with `this.watched`, and
+            // `begin`'s caller guarantees that `this.watched`'s lock is not held here.
+            unsafe {
+                let _ = this
+                    .watched
+                    .remove_observer(this.observer.as_signal_observer_ptr(), &mut signals);
+            }
+        }
+
+        /// Returns the handle count recorded when the probe fired, or [`Self::NOT_SAMPLED`].
+        fn handle_count(&self) -> u32 {
+            // `Acquire` pairs with the `Release` store in the callback, which may have run on
+            // another thread.
+            self.state.handle_count.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for HandleCountProbe<'_> {
+        fn drop(&mut self) {
+            // `begin`'s contract has the guard run `end` first, so by now no callback can be
+            // borrowing `self`. Unregistering here instead would be too late: `&mut self` already
+            // exists, and a callback could still be in flight.
+            debug_assert!(!self.registered.get(), "HandleCountProbe dropped while registered");
+        }
+    }
+
+    /// Tests that a killed thread's exception channel is destroyed outside `Exceptionate::lock`.
+    #[test]
+    fn test_kill_thread_defers_exceptionate_channel_teardown() {
+        // Exercises `StartRoutine` debugger delivery followed by `THREAD_SIGNAL_KILL` in
+        // `process_pending_signals_slow` -> `current_exit` when `thread.exceptionate()` holds the
+        // sole endpoint of a channel whose queued message carries the only handle to an unstarted
+        // `ProcessDispatcher`. Destroying that endpoint closes the queued handle, which runs
+        // `ProcessDispatcher::on_zero_handles` -> `Exceptionate::shutdown` on the unstarted
+        // process. Destroying the endpoint inside `thread.exceptionate().shutdown()` would nest
+        // the two `Exceptionate` locks, so teardown must be deferred until the exiting thread has
+        // left `exiting_current`.
+        //
+        // `exiting_current` removes the thread from its process right after
+        // `exceptionate().shutdown()`, which terminates the (single-threaded) process. Sampling
+        // the queued handle from a `ZX_TASK_TERMINATED` observer of that process therefore
+        // observes, on the exiting thread itself, whether the endpoint has been destroyed by the
+        // time `shutdown()` has returned.
+        const TIMEOUT: DurationMono = DurationMono::from_seconds(60);
+
+        let root_job = JobDispatcher::create_root_job();
+        // Registered before the first assertion that can return early, so a failed run does not
+        // leave the test's processes and thread behind.
+        let _kill_root_job = zr::defer(|| {
+            root_job.kill(0);
+        });
+        let (proc_handle, _proc_rights, _vmar, _vmar_rights) =
+            unwrap_ok!(ProcessDispatcher::create(root_job.clone(), b"k-ut-pkill", 0));
+        let process = proc_handle.dispatcher().clone();
+
+        let (thread_handle, _thread_rights) =
+            unwrap_ok!(ThreadDispatcher::create(process.clone(), 0, b"k-ut-tkill"));
+        let thread = thread_handle.dispatcher().clone();
+        // SAFETY: The thread has not started running, and no chain lock transaction is active on
+        // this CPU.
+        assert_ok!(unsafe { thread.initialize() }, "thread init");
+
+        // Queue the sole handle to an unstarted `ProcessDispatcher` inside `thr_exc_ch0` so
+        // destroying `thr_exc_ch0` closes it.
+        let (unstarted_proc, unstarted_rights, _unstarted_vmar, _unstarted_vmar_rights) =
+            unwrap_ok!(ProcessDispatcher::create(root_job.clone(), b"k-ut-pinit", 0));
+        let unstarted = unstarted_proc.dispatcher().clone();
+        let unstarted_owner = unwrap_some!(HandleOwner::make(unstarted_proc, unstarted_rights));
+        let (thr_exc_ch0, thr_exc_ch1, _ch_rights) = unwrap_ok!(ChannelDispatcher::create());
+        let mut msg = unwrap_ok!(MessagePacket::create_from_kernel(&[0u8; 4], 1));
+        // SAFETY: `msg` was allocated with `num_handles = 1`, so `handles_mut()` points to one
+        // valid, aligned handle slot.
+        unsafe {
+            msg.handles_mut().write(unstarted_owner.release().as_ptr().cast());
+        }
+        msg.set_owns_handles(true);
+        assert_ok!(thr_exc_ch1.dispatcher().write(zx_types::ZX_KOID_INVALID, msg));
+        assert_ok!(thread.exceptionate().set_channel(thr_exc_ch0, 0, 0));
+        drop(thr_exc_ch1);
+        expect_eq!(unstarted.current_handle_count(), 1);
+
+        // Bind a process debug exception channel so `StartRoutine` blocks in
+        // `ZX_EXCP_THREAD_STARTING` before `arch_enter_uspace`.
+        let (dbg_ch0, dbg_ch1, _dbg_rights) = unwrap_ok!(ChannelDispatcher::create());
+        assert_ok!(process.debug_exceptionate().set_channel(dbg_ch0, 0, 0));
+
+        // Records the queued handle's count when the killed thread's process terminates, and
+        // observes when closing that handle terminates the unstarted process.
+        pin_init::stack_pin_init!(let killed_terminated = Event::init_unsignaled());
+        let killed_terminated = killed_terminated.into_ref();
+        let killed_probe = core::pin::pin!(HandleCountProbe::new(
+            &process,
+            Some(&unstarted),
+            killed_terminated.get_ref()
+        ));
+        let killed_probe = killed_probe.into_ref();
+        // SAFETY: No dispatcher lock is held here. `_killed_observing` is a local declared after
+        // `killed_probe` and `killed_terminated` and is never leaked or forgotten, so on every
+        // return path it is dropped, with no locks held, before either of them is destroyed.
+        let _killed_observing =
+            unwrap_ok!(unsafe { killed_probe.begin(zx_types::ZX_TASK_TERMINATED) });
+
+        pin_init::stack_pin_init!(let unstarted_terminated = Event::init_unsignaled());
+        let unstarted_terminated = unstarted_terminated.into_ref();
+        let unstarted_probe = core::pin::pin!(HandleCountProbe::new(
+            &unstarted,
+            Some(&unstarted),
+            unstarted_terminated.get_ref()
+        ));
+        let unstarted_probe = unstarted_probe.into_ref();
+        // SAFETY: No dispatcher lock is held here. `_unstarted_observing` is a local declared
+        // after `unstarted_probe` and `unstarted_terminated` and is never leaked or forgotten, so
+        // on every return path it is dropped, with no locks held, before either of them is
+        // destroyed.
+        let _unstarted_observing =
+            unwrap_ok!(unsafe { unstarted_probe.begin(zx_types::ZX_TASK_TERMINATED) });
+
+        {
+            // `StartRoutine` writes the `ZX_EXCP_THREAD_STARTING` exception to `dbg_ch0`, which
+            // asserts `ZX_CHANNEL_READABLE` on its peer `dbg_ch1`. This block ends the probe's
+            // borrow of `dbg_ch1` before `dbg_ch1` is closed below.
+            pin_init::stack_pin_init!(let dbg_readable = Event::init_unsignaled());
+            let dbg_readable = dbg_readable.into_ref();
+            let dbg_probe = core::pin::pin!(HandleCountProbe::new(
+                dbg_ch1.dispatcher(),
+                None,
+                dbg_readable.get_ref()
+            ));
+            let dbg_probe = dbg_probe.into_ref();
+            // SAFETY: No dispatcher lock is held here. `_dbg_observing` is a local declared after
+            // `dbg_probe` and `dbg_readable` and is never leaked or forgotten, so on every path
+            // out of this block it is dropped, with no locks held, before either of them is
+            // destroyed.
+            let _dbg_observing =
+                unwrap_ok!(unsafe { dbg_probe.begin(zx_types::ZX_CHANNEL_READABLE) });
+
+            let entry = UserEntryState { pc: 0, sp: 0, arg1: 0, arg2: 0, tp: 0, abi_reg: 0 };
+            assert_ok!(thread.start(entry, true), "thread start");
+
+            // Wait until `StartRoutine` has sent `ZX_EXCP_THREAD_STARTING`.
+            assert_ok!(
+                dbg_readable.wait_deadline(current_mono_time() + TIMEOUT, Interruptible::No)
+            );
+        }
+
+        // Kill `thread` and close the debugger's end of the channel so `StartRoutine` returns
+        // from the exception into `arch_iframe_process_pending_signals` with `THREAD_SIGNAL_KILL`
+        // asserted. No `DeferredDeleteScope` is active on the test thread, so closing `dbg_ch1`
+        // closes its peer and destroys the queued exception before `drop` returns.
+        thread.kill();
+        drop(dbg_ch1);
+
+        // When the killed thread's process terminated, `thread.exceptionate().shutdown()` had
+        // already returned on the exiting thread. The handle queued in the dropped exception
+        // channel must still have been open at that point: the endpoint's destruction is deferred
+        // past `exiting_current`. (Destroying it synchronously would have closed the handle inside
+        // `shutdown()`, and the probe would have recorded 0.)
+        assert_ok!(
+            killed_terminated.wait_deadline(current_mono_time() + TIMEOUT, Interruptible::No)
+        );
+        expect_eq!(killed_probe.handle_count(), 1);
+
+        // The deferred destruction does run once the exiting thread leaves `exiting_current`:
+        // the queued handle is closed, which terminates the unstarted process.
+        assert_ok!(
+            unstarted_terminated.wait_deadline(current_mono_time() + TIMEOUT, Interruptible::No)
+        );
+        expect_eq!(unstarted_probe.handle_count(), 0);
     }
 }

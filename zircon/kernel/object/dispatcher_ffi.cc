@@ -65,6 +65,14 @@ FFI_ALWAYS_INLINE void cpp_dispatcher_recycle(Dispatcher* disp) {
 }
 
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE DeferredDeleteNode* cpp_dispatcher_get_delete_node(Dispatcher* disp) {
+  return &disp->delete_node_;
+}
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
+FFI_ALWAYS_INLINE void cpp_dispatcher_destroy_deferred(Dispatcher* disp) { delete disp; }
+
+// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE zx_koid_t cpp_dispatcher_get_related_koid(const Dispatcher* disp) {
   return disp->get_related_koid();
 }
