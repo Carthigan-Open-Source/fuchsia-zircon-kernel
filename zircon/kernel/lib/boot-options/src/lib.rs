@@ -14,7 +14,7 @@
 //! TODO(https://fxbug.dev/576429247): Remove layout checks once the Rust is the
 //! source of truth.
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 
 mod arm64;
 mod types;

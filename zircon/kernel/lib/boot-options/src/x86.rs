@@ -7,16 +7,16 @@
 //! The types of x86-specific boot options, which are defined on all
 //! architectures.
 
-use boot_options_macro::check_cpp_layout;
-
-use crate::OptionType;
+use boot_options_macro::{check_cpp_layout, option_enum};
 
 /// See `kernel.x86.hwp_policy`.
 #[check_cpp_layout]
+#[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IntelHwpPolicy {
     /// Use BIOS-specified settings if available, falling back to balanced.
+    #[default]
     BiosSpecified,
 
     /// Use the high performance policy.
@@ -33,21 +33,15 @@ pub enum IntelHwpPolicy {
     StablePerformance,
 }
 
-impl OptionType for IntelHwpPolicy {
-    const DEFAULT: Self = Self::BiosSpecified;
-}
-
 /// See `kernel.x86.wallclock`.
 #[check_cpp_layout]
+#[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum X86WallclockType {
+    #[default]
     AutoDetect,
     Tsc,
     Pit,
     Hpet,
-}
-
-impl OptionType for X86WallclockType {
-    const DEFAULT: Self = Self::AutoDetect;
 }

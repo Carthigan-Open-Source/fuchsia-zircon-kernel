@@ -4,8 +4,9 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! The `#[boot_options]` attribute macro for the `BootOptions` struct, and
-//! the `#[check_cpp_layout]` one for it and the types of its options.
+//! The `#[boot_options]` attribute macro for the `BootOptions` struct, the
+//! `#[option_enum]` one for the enums that are the types of its options, and
+//! the `#[check_cpp_layout]` one for all of those types.
 
 use std::cmp::Ordering;
 use std::mem;
@@ -73,6 +74,19 @@ pub fn boot_options(attr: TokenStream, item: TokenStream) -> TokenStream {
     parse_macro_input!(item as BootOptions).into_token_stream().into()
 }
 
+/// Defines an enum that is the type of a boot option.
+///
+/// Every variant must be a unit variant (no fields), and exactly one variant
+/// must be annotated with `#[default]`.
+///
+/// The macro implements `crate::OptionType` for the enum, the `#[default]`
+/// variant being `OptionType::DEFAULT`.
+#[proc_macro_attribute]
+pub fn option_enum(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let Nothing = parse_macro_input!(attr as Nothing);
+    parse_macro_input!(item as OptionEnum).into_token_stream().into()
+}
+
 /// Statically asserts that a struct or enum has the layout of its C++
 /// counterpart, which is the bindgen-generated type of the same name in
 /// `crate::bindings`.
@@ -100,6 +114,18 @@ pub fn check_cpp_layout(attr: TokenStream, item: TokenStream) -> TokenStream {
     parse_macro_input!(item as LayoutChecked).into_token_stream().into()
 }
 
+/// Returns an error if there are any generic parameters or a `where` clause,
+/// neither of which a type that these macros apply to may have.
+fn reject_generics(generics: &Generics) -> syn::Result<()> {
+    if !generics.params.is_empty() {
+        Err(syn::Error::new_spanned(generics, "generic types are not supported"))
+    } else if let Some(where_clause) = &generics.where_clause {
+        Err(syn::Error::new_spanned(where_clause, "`where` clauses are not supported"))
+    } else {
+        Ok(())
+    }
+}
+
 /// The definition of a struct or enum whose layout is asserted to be that of
 /// its bindgen-generated C++ counterpart.
 enum LayoutChecked {
@@ -108,16 +134,6 @@ enum LayoutChecked {
 }
 
 impl LayoutChecked {
-    /// Returns an error if there are any generic parameters, which a type
-    /// with a C++ counterpart of the same name cannot have.
-    fn reject_generics(generics: &Generics) -> syn::Result<()> {
-        if generics.params.is_empty() {
-            Ok(())
-        } else {
-            Err(syn::Error::new_spanned(generics, "generic types are not supported"))
-        }
-    }
-
     /// The `#[repr]`s that specify the layout of a struct.
     const STRUCT_REPRS: &[&str] = &["C", "transparent"];
 
@@ -188,7 +204,7 @@ impl Parse for LayoutChecked {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         match input.parse::<Item>()? {
             Item::Struct(item) => {
-                Self::reject_generics(&item.generics)?;
+                reject_generics(&item.generics)?;
                 Self::require_repr(
                     &item.attrs,
                     &item.ident,
@@ -198,7 +214,7 @@ impl Parse for LayoutChecked {
                 Ok(Self::Struct(item))
             }
             Item::Enum(item) => {
-                Self::reject_generics(&item.generics)?;
+                reject_generics(&item.generics)?;
                 Self::require_repr(
                     &item.attrs,
                     &item.ident,
@@ -654,6 +670,73 @@ impl ToTokens for BootOptions {
     }
 }
 
+/// The definition of an enum that is the type of a boot option.
+struct OptionEnum {
+    /// The enum, less the `#[default]` attribute of its variant.
+    item: ItemEnum,
+
+    /// The `#[default]` variant.
+    default: Ident,
+}
+
+impl Parse for OptionEnum {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let mut item: ItemEnum = input.parse()?;
+        reject_generics(&item.generics)?;
+        let mut default = None;
+        for variant in &mut item.variants {
+            if !matches!(variant.fields, Fields::Unit) {
+                return Err(syn::Error::new_spanned(
+                    &variant.fields,
+                    "option enum variants must be unit variants",
+                ));
+            }
+            let mut default_attrs = Vec::new();
+            variant.attrs.retain(|attr| {
+                if attr.path().is_ident("default") {
+                    default_attrs.push(attr.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            match default_attrs.as_slice() {
+                [] => {}
+                [attr] => {
+                    attr.meta.require_path_only()?;
+                    if default.replace(variant.ident.clone()).is_some() {
+                        return Err(syn::Error::new_spanned(
+                            &variant.ident,
+                            "multiple `#[default]` variants",
+                        ));
+                    }
+                }
+                [_, extra, ..] => {
+                    return Err(syn::Error::new_spanned(extra, "duplicate `#[default]` attribute"));
+                }
+            }
+        }
+        let Some(default) = default else {
+            return Err(syn::Error::new_spanned(&item.ident, "missing `#[default]` variant"));
+        };
+        Ok(Self { item, default })
+    }
+}
+
+impl ToTokens for OptionEnum {
+    fn to_tokens(&self, tokens: &mut TokenStream2) {
+        let Self { item, default } = self;
+        let ident = &item.ident;
+        tokens.extend(quote! {
+            #item
+
+            impl crate::OptionType for #ident {
+                const DEFAULT: Self = Self::#default;
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,6 +749,133 @@ mod tests {
     /// Returns the result of applying `#[check_cpp_layout]` to the given item.
     fn apply_check_cpp_layout(item: TokenStream2) -> syn::Result<TokenStream2> {
         syn::parse2::<LayoutChecked>(item).map(|item| item.to_token_stream())
+    }
+
+    /// Returns the result of applying `#[option_enum]` to the given item.
+    fn apply_option_enum(item: TokenStream2) -> syn::Result<TokenStream2> {
+        syn::parse2::<OptionEnum>(item).map(|item| item.to_token_stream())
+    }
+
+    #[test]
+    fn option_enums_are_expanded() {
+        let expanded = apply_option_enum(quote! {
+            /// Docs for `Foo`.
+            #[repr(u8)]
+            pub enum Foo {
+                Bar = 0,
+
+                /// Docs for `Baz`.
+                #[default]
+                Baz = 1,
+            }
+        })
+        .unwrap();
+        let expected = quote! {
+            /// Docs for `Foo`.
+            #[repr(u8)]
+            pub enum Foo {
+                Bar = 0,
+
+                /// Docs for `Baz`.
+                Baz = 1,
+            }
+
+            impl crate::OptionType for Foo {
+                const DEFAULT: Self = Self::Baz;
+            }
+        };
+        assert_eq!(expanded.to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn missing_default_variants_are_rejected() {
+        let err = apply_option_enum(quote! {
+            pub enum Foo {
+                Bar,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "missing `#[default]` variant");
+    }
+
+    #[test]
+    fn multiple_default_variants_are_rejected() {
+        let err = apply_option_enum(quote! {
+            pub enum Foo {
+                #[default]
+                Bar,
+
+                #[default]
+                Baz,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "multiple `#[default]` variants");
+    }
+
+    #[test]
+    fn duplicate_default_attributes_are_rejected() {
+        let err = apply_option_enum(quote! {
+            pub enum Foo {
+                #[default]
+                #[default]
+                Bar,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "duplicate `#[default]` attribute");
+    }
+
+    #[test]
+    fn malformed_default_attributes_are_rejected() {
+        for attr in [quote! { #[default(bar)] }, quote! { #[default = "bar"] }] {
+            let err = apply_option_enum(quote! {
+                pub enum Foo {
+                    #attr
+                    Bar,
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), "unexpected token in attribute");
+        }
+    }
+
+    #[test]
+    fn generic_option_enums_are_rejected() {
+        let err = apply_option_enum(quote! {
+            pub enum Foo<T> {
+                #[default]
+                Bar,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "generic types are not supported");
+
+        let err = apply_option_enum(quote! {
+            pub enum Foo
+            where
+                u8: Copy,
+            {
+                #[default]
+                Bar,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "`where` clauses are not supported");
+    }
+
+    #[test]
+    fn non_unit_variants_are_rejected() {
+        for variant in [quote! { Bar(u8) }, quote! { Bar { x: u8 } }] {
+            let err = apply_option_enum(quote! {
+                pub enum Foo {
+                    #[default]
+                    #variant,
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), "option enum variants must be unit variants");
+        }
     }
 
     #[test]
@@ -1295,7 +1505,7 @@ mod tests {
     }
 
     #[test]
-    fn non_unit_variants_are_rejected() {
+    fn non_unit_variants_are_rejected_by_layout_check() {
         for variant in [quote! { Bar(u8) }, quote! { Bar { x: u8 } }] {
             let err = apply_check_cpp_layout(quote! {
                 #[repr(u8)]
@@ -1360,6 +1570,14 @@ mod tests {
         ] {
             let err = apply_check_cpp_layout(item).unwrap_err();
             assert_eq!(err.to_string(), "generic types are not supported");
+        }
+
+        for item in [
+            quote! { #[repr(C)] pub struct Foo(u8) where u8: Copy; },
+            quote! { #[repr(u8)] pub enum Foo where u8: Copy { Bar } },
+        ] {
+            let err = apply_check_cpp_layout(item).unwrap_err();
+            assert_eq!(err.to_string(), "`where` clauses are not supported");
         }
     }
 

@@ -10,7 +10,7 @@
 use core::fmt;
 use core::str::Utf8Error;
 
-use boot_options_macro::check_cpp_layout;
+use boot_options_macro::{check_cpp_layout, option_enum};
 
 /// The type of a boot option.
 pub(crate) trait OptionType: Sized {
@@ -45,68 +45,58 @@ impl<T: OptionType> OptionType for AutoOr<T> {
 
 /// See `kernel.pmm-checker.action` and `kernel.ubsan.action`.
 #[check_cpp_layout]
+#[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CheckFailAction {
+    #[default]
     Oops,
     Panic,
 }
 
-impl OptionType for CheckFailAction {
-    const DEFAULT: Self = Self::Oops;
-}
-
 /// See `kernel.pmm-checker.enable`.
 #[check_cpp_layout]
+#[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CheckerEnable {
     True,
+    #[default]
     False,
     Auto,
 }
 
-impl OptionType for CheckerEnable {
-    const DEFAULT: Self = Self::False;
-}
-
 /// See `kernel.compression.storage-strategy`.
 #[check_cpp_layout]
+#[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompressionStorageStrategy {
+    #[default]
     None,
     Slot,
 }
 
-impl OptionType for CompressionStorageStrategy {
-    const DEFAULT: Self = Self::None;
-}
-
 /// See `kernel.compression.strategy`.
 #[check_cpp_layout]
+#[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompressionStrategy {
+    #[default]
     None,
     Lz4,
 }
 
-impl OptionType for CompressionStrategy {
-    const DEFAULT: Self = Self::None;
-}
-
 /// See `kernel.entropy-test.src`.
 #[check_cpp_layout]
+#[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntropyTestSource {
+    #[default]
     HwRng,
     JitterEntropy,
-}
-
-impl OptionType for EntropyTestSource {
-    const DEFAULT: Self = Self::HwRng;
 }
 
 /// See `kernel.entropy-test.len`.
@@ -114,44 +104,38 @@ pub const MAX_ENTROPY_LENGTH: u64 = 1 << 20;
 
 /// See `kernel.scheduler.fair-placement-affinity`.
 #[check_cpp_layout]
+#[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FairPlacementAffinity {
     Cluster,
+    #[default]
     Idle,
     Headroom,
     QueueTime,
 }
 
-impl OptionType for FairPlacementAffinity {
-    const DEFAULT: Self = Self::Idle;
-}
-
 /// See `kernel.oom.behavior`.
 #[check_cpp_layout]
+#[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OomBehavior {
+    #[default]
     Reboot,
     JobKill,
 }
 
-impl OptionType for OomBehavior {
-    const DEFAULT: Self = Self::Reboot;
-}
-
 /// See `kernel.page-scanner.page-table-eviction-policy`.
 #[check_cpp_layout]
+#[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PageTableEvictionPolicy {
     OnRequest,
     Never,
+    #[default]
     Always,
-}
-
-impl OptionType for PageTableEvictionPolicy {
-    const DEFAULT: Self = Self::Always;
 }
 
 /// See `kernel.test.ram.reserve`.
@@ -201,47 +185,41 @@ impl OptionType for RedactedHex {
 
 /// See `kernel.root-job.behavior`.
 #[check_cpp_layout]
+#[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RootJobBehavior {
     Halt,
+    #[default]
     Reboot,
     Bootloader,
     Recovery,
     Shutdown,
 }
 
-impl OptionType for RootJobBehavior {
-    const DEFAULT: Self = Self::Reboot;
-}
-
 /// See `kernel.page-scanner.lru-action`.
 #[check_cpp_layout]
+#[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScannerLruAction {
+    #[default]
     None,
     EvictOnly,
     CompressOnly,
     EvictAndCompress,
 }
 
-impl OptionType for ScannerLruAction {
-    const DEFAULT: Self = Self::None;
-}
-
 /// See `kernel.enable-serial-syscalls`.
 #[check_cpp_layout]
+#[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SerialDebugSyscalls {
+    #[default]
     Disabled,
     Enabled,
     OutputOnly,
-}
-
-impl OptionType for SerialDebugSyscalls {
-    const DEFAULT: Self = Self::Disabled;
 }
 
 /// Holds a C string that, as the value of an option of this type, has a NUL
@@ -299,16 +277,14 @@ impl SmallString {
 
 /// See `test.option.enum`.
 #[check_cpp_layout]
+#[option_enum]
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TestEnum {
+    #[default]
     Default,
     Value1,
     Value2,
-}
-
-impl OptionType for TestEnum {
-    const DEFAULT: Self = Self::Default;
 }
 
 /// See `test.option.struct`.
@@ -329,8 +305,6 @@ impl OptionType for uart::all::Config {
 
 #[cfg(test)]
 mod tests {
-    extern crate std;
-
     use super::*;
 
     #[test]
