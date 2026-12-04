@@ -6,7 +6,6 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_STATE_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_STATE_H_
 
-#include <lib/sched/time.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <zircon/types.h>
@@ -62,10 +61,6 @@ using SchedUtilization = ffl::Fixed<int64_t, 31>;
 // cleaner in the scheduler code.
 using SchedDuration = ffl::Fixed<zx_duration_mono_t, 0>;
 using SchedTime = ffl::Fixed<zx_instant_mono_t, 0>;
-
-// Ensure these types stay in sync with lib/sched.
-static_assert(ktl::is_same_v<SchedDuration, sched::Duration>);
-static_assert(ktl::is_same_v<SchedTime, sched::Time>);
 
 // A smaller duration type that can represent up to ~2.15 seconds. This is
 // longer than any useful deadline scheduling period.

@@ -44,7 +44,6 @@ library_headers("headers") {
   ]
   visibility = [
     ":*",
-    "//zircon/kernel/lib/sched:*",
     "//zircon/kernel/vm:*",
   ]
 }
@@ -55,7 +54,6 @@ source_set("ffl") {
     ":*",
     "//src/media/audio/*",
     "//src/memory/legacy/metrics:*",
-    "//zircon/kernel/lib/sched:*",
     "//zircon/kernel/vm:*",
     "//zircon/system/ulib/ffl/test:*",
   ]

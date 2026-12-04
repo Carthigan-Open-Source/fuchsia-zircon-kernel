@@ -70,7 +70,6 @@ all_libs = [
   "power-management",
   "range_check",
   "root_resource_filter",
-  "sched",
   "smbios",
   "special-sections",
   "spsc_buffer",

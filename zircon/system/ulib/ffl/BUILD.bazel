@@ -19,7 +19,6 @@ fx_cc_library_headers(
         "include/ffl/utility.h",
     ],
     visibility = [
-        "//zircon/kernel/lib/sched:__pkg__",
         "//zircon/kernel/vm:__pkg__",
     ],
 )
@@ -30,7 +29,6 @@ fx_cc_library(
     visibility = [
         "//src/media/audio:__subpackages__",
         "//src/memory/legacy/metrics:__pkg__",
-        "//zircon/kernel/lib/sched:__pkg__",
         "//zircon/kernel/vm:__pkg__",
         "//zircon/system/ulib/ffl/test:__pkg__",
     ],

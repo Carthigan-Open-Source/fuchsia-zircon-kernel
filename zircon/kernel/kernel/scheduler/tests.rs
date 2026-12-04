@@ -35,7 +35,6 @@ mod tests {
     };
     use boot_options::FairPlacementAffinity::{Cluster, Headroom, Idle, QueueTime};
 
-    // The kernel-side counterpart of `//zircon/kernel/lib/sched/affine-tests.cc`.
     /// Verifies `Affine` timeline transformation properties.
     #[test]
     fn test_affine_properties() {
@@ -76,25 +75,33 @@ mod tests {
             rng_state.wrapping_mul(0x2545_f491_4f6c_dd1d)
         };
 
-        for _ in 0..256 {
+        for _ in 0..10000 {
             let x = SchedTime::from_raw(next_u64() as i64);
             unittest::expect_eq!(affine.monotonic_to_variable(x).raw_value(), x.raw_value());
             unittest::expect_eq!(affine.variable_to_monotonic(x).raw_value(), x.raw_value());
         }
 
-        let interval_count: i64 = 200;
+        // Divide the interval [0, max_time] into equal sub-intervals and randomly choose one new
+        // reference time and slope to test in each successive interval.
+        let interval_count: i64 = 10000;
+        let samples_per_interval = 10;
         let interval_size = max_time.raw_value() / interval_count;
         let min_slope_raw = Affine::K_MIN_SLOPE.raw_value();
         let max_slope_raw = Affine::K_MAX_SLOPE.raw_value();
         let slope_span = (max_slope_raw - min_slope_raw + 1) as u64;
 
+        // Accumulate the error statistics in place rather than collecting the samples, to avoid
+        // allocating in the kernel. The sums saturate so that an out-of-bounds error is reported
+        // by the checks below rather than panicking on overflow.
+        let mut samples: i64 = 0;
+        let mut sum_errors: i64 = 0;
+        let mut sum_squared_errors: i64 = 0;
         let mut max_error: i64 = 0;
         for i in 0..interval_count {
             let interval_start = i * interval_size;
             let interval_end = interval_start + interval_size - 1;
             let span = (interval_end - interval_start + 1) as u64;
             let reference_time = SchedTime::from_raw(interval_start + (next_u64() % span) as i64);
-
             let slope = Slope::from_raw(min_slope_raw + (next_u64() % slope_span) as i64);
 
             let previous_affine = affine;
@@ -106,20 +113,36 @@ mod tests {
             );
 
             let rem_span = (interval_end - reference_time.raw_value() + 1) as u64;
-            for _ in 0..8 {
+            for _ in 0..samples_per_interval {
                 let monotonic = SchedTime::from_raw(
                     reference_time.raw_value() + (next_u64() % rem_span) as i64,
                 );
                 let variable_from_monotonic = affine.monotonic_to_variable(monotonic);
                 let monotonic_from_variable = affine.variable_to_monotonic(variable_from_monotonic);
                 let error = (monotonic_from_variable - monotonic).raw_value().abs();
-                if error > max_error {
-                    max_error = error;
-                }
+                samples += 1;
+                sum_errors = sum_errors.saturating_add(error);
+                sum_squared_errors = sum_squared_errors.saturating_add(error.saturating_mul(error));
+                max_error = max_error.max(error);
             }
         }
 
+        // Simple mean.
+        let mean_error = sum_errors / samples;
+
+        // Variance and standard deviation. The sum of squared deviations from the mean is expanded
+        // as sum(e^2) - 2 * mean * sum(e) + n * mean^2, which is exact for the integer mean.
+        // The arithmetic saturates (and the variance is clamped to be non-negative) for the same
+        // reason as the sums above.
+        let sum_squared_deviations = sum_squared_errors
+            .saturating_sub(mean_error.saturating_mul(sum_errors).saturating_mul(2))
+            .saturating_add(samples.saturating_mul(mean_error).saturating_mul(mean_error));
+        let variance = (sum_squared_deviations / samples).max(0);
+        let standard_deviation = variance.isqrt();
+
         unittest::expect_le!(max_error, error_limit);
+        unittest::expect_le!(mean_error, error_limit * 60 / 100); // 60%.
+        unittest::expect_le!(standard_deviation, error_limit * 341 / 1000); // 1 sigma = 34.1%.
     }
 
     /// Verifies `EffectiveProfile::get_weight_or_packed_deadline_params` packing logic.

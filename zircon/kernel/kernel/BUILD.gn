@@ -40,7 +40,6 @@ source_set("kernel") {
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/lib/object-constants:headers",
     "//zircon/kernel/lib/page",
-    "//zircon/kernel/lib/sched",
     "//zircon/kernel/lib/userabi",
     "//zircon/kernel/object",
     "//zircon/kernel/vm",

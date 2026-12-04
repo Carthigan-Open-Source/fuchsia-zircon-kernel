@@ -7,7 +7,6 @@
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_SCHEDULER_H_
 
 #include <lib/relaxed_atomic.h>
-#include <lib/sched/affine.h>
 #include <lib/zircon-internal/macros.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -52,7 +51,6 @@ void rust_kernel_scheduler_initialize_thread(Thread* thread,
 class Scheduler {
  public:
   class RunQueue;
-  using Affine = sched::Affine<10>;
 
   // Minimum fair time slice. Set to avoid excessive reschedule overhead.
   // TODO(eieio): This needs to be revised and/or scaled for lower OPPs.
@@ -105,8 +103,6 @@ class Scheduler {
     static_assert(kMinimumFairCapacity.raw_value() == 1'000'000);
     static_assert(kDefaultFairPeriod.raw_value() == 10'000'000);
     static_assert(kReciprocalDefaultFairPeriod.raw_value() == 214);
-    static_assert(sizeof(Affine) == 24);
-    static_assert(alignof(Affine) == 8);
     static_assert(ktl::is_standard_layout_v<RustSchedulerState>);
     static_assert(ktl::is_standard_layout_v<RustSchedulerTail>);
 #pragma clang diagnostic push
@@ -179,7 +175,8 @@ class Scheduler {
   }
 
   // `Scheduler` must only be constructed via Rust `Scheduler::init()`, which
-  // calls `cpp_scheduler_init` and then writes `PowerState::new()` into
+  // calls `cpp_scheduler_init` and then writes `Affine::default()` into
+  // `rust_state_.fair_affine_transform` and `PowerState::new()` into
   // `rust_tail_.power_state` before forming any `&Scheduler` reference.
   Scheduler() = default;
   friend void cpp_scheduler_init(ffi::Uninitialized<Scheduler>* out);
@@ -252,7 +249,10 @@ class Scheduler {
     ktl::atomic<Thread*> previous_thread{nullptr};
     SchedUtilization critical_deadline_utilization{0};
     SchedWeight active_thread_weight{SchedWeight::Max()};
-    Affine fair_affine_transform{};
+    // Opaque storage for Rust `Affine`. Zero-initialized by
+    // `cpp_scheduler_init`; Rust `Scheduler::init()` writes `Affine::default()`
+    // before any `Scheduler` reference is formed.
+    OpaqueStorage<24, 8> fair_affine_transform{};
     ktl::atomic<zx_duration_mono_t> processor_idle_time_ns{0};
     OpaqueStorage<200, 8> bandwidth_reservation_cache{};
     PowerLevelControlState power_level_control{};

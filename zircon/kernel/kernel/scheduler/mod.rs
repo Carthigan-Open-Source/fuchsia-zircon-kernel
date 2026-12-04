@@ -1078,28 +1078,35 @@ impl Default for Affine {
 }
 
 impl Affine {
-    /// Number of fractional bits in `slope`. The C++ `kPrecision` is the
-    /// corresponding power of two, `1 << K_PRECISION_BITS`.
+    /// Number of fractional bits in `slope`; `1 << K_PRECISION_BITS` is the fixed-point scale of
+    /// `slope`.
     pub const K_PRECISION_BITS: usize = 10;
+    /// Smallest valid slope: the fixed-point epsilon.
     pub const K_MIN_SLOPE: Slope = Slope::from_raw(1);
+    /// Largest valid slope: 1.0, at which the variable timeline advances at the monotonic rate.
     pub const K_MAX_SLOPE: Slope = Slope::from_raw(1 << Self::K_PRECISION_BITS);
 
+    /// Maps a monotonic time to the variable timeline.
     pub fn monotonic_to_variable(&self, monotonic: SchedTime) -> SchedTime {
         self.multiply(monotonic - self.monotonic_reference_time) + self.variable_reference_time
     }
 
+    /// Maps a variable time to the monotonic timeline.
     pub fn variable_to_monotonic(&self, variable: SchedTime) -> SchedTime {
         self.divide(variable - self.variable_reference_time) + self.monotonic_reference_time
     }
 
+    /// Maps `val` from the monotonic to the variable timeline in place.
     pub fn monotonic_to_variable_in_place(&self, val: &mut SchedTime) {
         *val = self.monotonic_to_variable(*val);
     }
 
+    /// Maps `val` from the variable to the monotonic timeline in place.
     pub fn variable_to_monotonic_in_place(&self, val: &mut SchedTime) {
         *val = self.variable_to_monotonic(*val);
     }
 
+    /// Changes the slope at `monotonic`, keeping the variable timeline continuous there.
     pub fn change_slope_at_monotonic_time(&mut self, monotonic: SchedTime, slope: Slope) {
         debug_assert!(slope >= Self::K_MIN_SLOPE && slope <= Self::K_MAX_SLOPE);
         self.variable_reference_time = self.monotonic_to_variable(monotonic);
@@ -1107,6 +1114,7 @@ impl Affine {
         self.slope = slope;
     }
 
+    /// Advances the reference times to at least `monotonic`/`variable`.
     pub fn snap(&mut self, monotonic: SchedTime, variable: SchedTime) {
         self.monotonic_reference_time = core::cmp::max(monotonic, self.monotonic_reference_time);
         self.variable_reference_time = core::cmp::max(variable, self.variable_reference_time);
@@ -1114,8 +1122,9 @@ impl Affine {
 
     fn multiply(&self, delta: SchedTime) -> SchedTime {
         if self.slope != Self::K_MAX_SLOPE {
+            // Truncating division by the scale (rounds toward zero).
             let shifted = delta.raw_value() / (1 << Self::K_PRECISION_BITS);
-            // Saturate like the `ffl` multiplication used by the C++ implementation.
+            // Saturates, as `ffl` fixed-point multiplication does.
             let scaled = shifted.saturating_mul(self.slope.raw_value());
             return SchedTime::from_raw(scaled);
         }
@@ -1125,7 +1134,7 @@ impl Affine {
     fn divide(&self, delta: SchedTime) -> SchedTime {
         if self.slope != Self::K_MAX_SLOPE {
             let scaled = delta.raw_value() / self.slope.raw_value();
-            // Saturate like the `ffl` multiplication used by the C++ implementation.
+            // Arithmetic left shift, saturating as `ffl` fixed-point multiplication does.
             let shifted = scaled.saturating_mul(1 << Self::K_PRECISION_BITS);
             return SchedTime::from_raw(shifted);
         }
@@ -1213,9 +1222,10 @@ unsafe extern "C" {
     ///   one `Scheduler`, and be exclusively accessed for the duration of this call.
     /// - `*out` must remain pinned in memory after initialization because `RunQueue()` installs
     ///   self-referential WAVL-tree sentinel pointers.
-    /// - `cpp_scheduler_init` leaves `rust_tail_.power_state` as zero-initialized `OpaqueStorage`;
-    ///   the caller must explicitly write `PowerState::new()` into `tail.power_state` before
-    ///   forming any `&Scheduler` reference or accessing `power_state`.
+    /// - `cpp_scheduler_init` leaves `rust_state_.fair_affine_transform` and
+    ///   `rust_tail_.power_state` as zero-initialized `OpaqueStorage`; the caller must explicitly
+    ///   write `Affine::default()` into `state.fair_affine_transform` and `PowerState::new()` into
+    ///   `tail.power_state` before forming any `&Scheduler` reference or accessing either field.
     fn cpp_scheduler_init(out: *mut MaybeUninit<Scheduler>);
 }
 
@@ -2012,12 +2022,9 @@ impl Scheduler {
     pub const QUEUE_LOCK_OFFSET: usize = core::mem::size_of::<RustSchedulerState>();
 }
 
-// Affine layout assertions
+// Affine layout assertions (matches C++ `OpaqueStorage<24, 8> fair_affine_transform`).
 zr::static_assert!(core::mem::size_of::<Affine>() == 24);
 zr::static_assert!(core::mem::align_of::<Affine>() == 8);
-zr::static_assert!(core::mem::offset_of!(Affine, monotonic_reference_time) == 0);
-zr::static_assert!(core::mem::offset_of!(Affine, variable_reference_time) == 8);
-zr::static_assert!(core::mem::offset_of!(Affine, slope) == 16);
 
 // PowerLevelControlState layout assertions
 zr::static_assert!(core::mem::size_of::<PowerLevelControlState>() == 112);
@@ -4328,14 +4335,19 @@ impl Scheduler {
         //   `variable_reservation_cache`, and `pending_update_request` are zero-initialized as
         //   `OpaqueStorage`, which matches their Rust defaults (`ZX_KOID_INVALID == 0` and
         //   `ControlInterface::CpuDriver as u64 == 0`, statically asserted above).
-        // - `rust_tail_.power_state` is `OpaqueStorage` in C++, so we explicitly write
-        //   `PowerState::new()` into it without assuming `Option<u8>::None` is all-zero bytes.
-        // - `(&raw mut (*slot).tail).cast::<RustSchedulerTail>()` preserves write provenance and
-        //   is valid because both `UnsafeCell` and `ManuallyDrop` are `#[repr(transparent)]`,
-        //   avoiding forming any Rust reference to `power_state` before it is initialized.
+        // - `rust_state_.fair_affine_transform` and `rust_tail_.power_state` are `OpaqueStorage`
+        //   in C++, so we explicitly write `Affine::default()` (whose slope is 1.0, not 0) and
+        //   `PowerState::new()` (without assuming `Option<u8>::None` is all-zero bytes) before
+        //   returning `Ok(())`.
+        // - `(&raw mut (*slot).state).cast::<RustSchedulerState>()` and
+        //   `(&raw mut (*slot).tail).cast::<RustSchedulerTail>()` preserve write provenance and
+        //   are valid because `UnsafeCell` and `ManuallyDrop` are `#[repr(transparent)]`,
+        //   avoiding forming any Rust reference to `state` or `tail` before they are initialized.
         unsafe {
             pin_init::pin_init_from_closure(move |slot: *mut Self| {
                 cpp_scheduler_init(slot.cast());
+                let state_ptr = (&raw mut (*slot).state).cast::<RustSchedulerState>();
+                (&raw mut (*state_ptr).fair_affine_transform).write(Affine::default());
                 let tail_ptr = (&raw mut (*slot).tail).cast::<RustSchedulerTail>();
                 (&raw mut (*tail_ptr).power_state).write(PowerState::new());
                 Ok(())
