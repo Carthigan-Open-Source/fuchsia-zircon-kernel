@@ -160,11 +160,16 @@ pub unsafe fn riscv64_thread_vector_restore(
 }
 
 #[cfg(ktest)]
-/// Tests for RISC-V 64 VLMAX computation.
+/// Tests for RISC-V 64 vector state management and VLMAX computation.
 #[unittest::suite(name = "riscv64_vector")]
 mod tests {
-    use super::riscv64_vlmax;
-    use unittest::assert_true;
+    use super::super::arch::{
+        RISCV64_CSR_SSTATUS, RISCV64_CSR_SSTATUS_VS_INITIAL, RISCV64_CSR_SSTATUS_VS_MASK,
+        RISCV64_CSR_VTYPE_VILL, riscv64_csr_clear, riscv64_csr_read, riscv64_csr_set,
+    };
+    use super::super::thread::Riscv64VectorState;
+    use super::{riscv64_vector_restore, riscv64_vector_save, riscv64_vlmax};
+    use unittest::{assert_eq, assert_true};
 
     /// Test VLMAX calculation for valid SEW and LMUL combinations.
     #[test]
@@ -187,6 +192,78 @@ mod tests {
             assert_true!(riscv64_vlmax(0b010_010) == Some(16));
             // SEW = 32 (0b010), LMUL = 8 (0b011) => 4 * 8 = 32
             assert_true!(riscv64_vlmax(0b010_011) == Some(32));
+        }
+    }
+
+    /// Test that riscv64_vector_restore preserves 64-bit CSRs including vtype.vill.
+    #[test]
+    fn test_vector_restore_preserves_vill() {
+        if super::feature::has_vector() {
+            // SEW = 16, LMUL = 1, vill = 0 (VLMAX = 8 for vlenb = 16, keeping
+            // vl = 4 and vstart = 2 in range while exercising non-zero low vtype bits).
+            const VALID_VTYPE: u64 = 0b001_000;
+
+            // Keep stack usage small (two 544-byte buffers) by reusing a single
+            // `scratch` buffer across both cases and clearing it between restore
+            // and save so a no-op save cannot false-pass.
+            // SAFETY: `Riscv64VectorState` is a plain C register-file struct
+            // (`zx_riscv64_thread_state_vector_regs_t`) where all-zeros is valid.
+            let mut saved: Riscv64VectorState = unsafe { core::mem::zeroed() };
+            // SAFETY: Same as above.
+            let mut scratch: Riscv64VectorState = unsafe { core::mem::zeroed() };
+            scratch.v[0].contents[0] = 0x5a;
+            scratch.vcsr = 0x3;
+            scratch.vstart = 2;
+            scratch.vl = 4;
+            scratch.vtype = VALID_VTYPE;
+
+            let (valid_v0, valid_vcsr, valid_vstart, valid_vl, valid_vtype);
+            let (vill_vtype, vill_vl);
+
+            {
+                let _irq_guard = crate::arch_rs::InterruptDisableGuard::new();
+                // SAFETY: Interrupts are disabled so no context switch can observe
+                // or clobber this hart's vector state, `feature::has_vector()` is
+                // true, `saved` and `scratch` are valid `Riscv64VectorState`
+                // buffers, and all-zeros is a valid bit pattern for `write_bytes`.
+                unsafe {
+                    let orig_vs =
+                        riscv64_csr_read::<RISCV64_CSR_SSTATUS>() & RISCV64_CSR_SSTATUS_VS_MASK;
+                    riscv64_csr_set::<RISCV64_CSR_SSTATUS>(RISCV64_CSR_SSTATUS_VS_INITIAL);
+                    riscv64_vector_save(&raw mut saved);
+
+                    riscv64_vector_restore(&raw const scratch);
+                    core::ptr::write_bytes(&raw mut scratch, 0, 1);
+                    riscv64_vector_save(&raw mut scratch);
+                    valid_v0 = scratch.v[0].contents[0];
+                    valid_vcsr = scratch.vcsr;
+                    valid_vstart = scratch.vstart;
+                    valid_vl = scratch.vl;
+                    valid_vtype = scratch.vtype;
+
+                    core::ptr::write_bytes(&raw mut scratch, 0, 1);
+                    scratch.vtype = RISCV64_CSR_VTYPE_VILL;
+                    riscv64_vector_restore(&raw const scratch);
+                    core::ptr::write_bytes(&raw mut scratch, 0, 1);
+                    scratch.vl = u64::MAX;
+                    riscv64_vector_save(&raw mut scratch);
+                    vill_vtype = scratch.vtype;
+                    vill_vl = scratch.vl;
+
+                    riscv64_vector_restore(&raw const saved);
+                    riscv64_csr_clear::<RISCV64_CSR_SSTATUS>(RISCV64_CSR_SSTATUS_VS_MASK);
+                    riscv64_csr_set::<RISCV64_CSR_SSTATUS>(orig_vs);
+                }
+            }
+
+            assert_eq!(valid_v0, 0x5a);
+            assert_eq!(valid_vcsr, 0x3);
+            assert_eq!(valid_vstart, 2);
+            assert_eq!(valid_vl, 4);
+            assert_eq!(valid_vtype, VALID_VTYPE);
+
+            assert_eq!(vill_vtype, RISCV64_CSR_VTYPE_VILL);
+            assert_eq!(vill_vl, 0);
         }
     }
 }

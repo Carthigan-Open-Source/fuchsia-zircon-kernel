@@ -92,11 +92,11 @@
 .function riscv64_vector_restore, global
   .llvm.stack_size 0
 
-  lw a1, RISCV64_VECTOR_STATE_VCSR(a0)
+  ld a1, RISCV64_VECTOR_STATE_VCSR(a0)
   csrw vcsr, a1
 
-  lw a1, RISCV64_VECTOR_STATE_VL(a0)
-  lw a2, RISCV64_VECTOR_STATE_VTYPE(a0)
+  ld a1, RISCV64_VECTOR_STATE_VL(a0)
+  ld a2, RISCV64_VECTOR_STATE_VTYPE(a0)
   vsetvl zero, a1, a2
 
   // For indexing into the memory from which we want to load 8 vector
@@ -116,7 +116,7 @@
 
   // Any vector operation will reset `vstart`, so be sure to restore this
   // value last.
-  lw a1, RISCV64_VECTOR_STATE_VSTART(a0)
+  ld a1, RISCV64_VECTOR_STATE_VSTART(a0)
   csrw vstart, a1
 
   ret
