@@ -16,6 +16,12 @@
 //! The table itself only ever writes an entry while initializing a new leaf, before the leaf is
 //! reachable by the hardware. After that, an entry is written only by the `StreamGroup` which
 //! claims it.
+//!
+//! The one exception is a table built before its hardware could be looked at, for an SMMU which
+//! is off at boot ([`StreamTable::init_provisional`]). It is always built with a level 1 table,
+//! which costs nothing to get wrong: a leaf is the same page of entries whichever format the
+//! hardware turns out to use. [`StreamTable::finalize`] then makes it what the hardware needs,
+//! while the hardware is still disabled.
 
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
@@ -36,13 +42,17 @@ use crate::arm_smmu::common::{PAGE_SHIFT, PAGE_SIZE, PAGE_SIZE_USIZE};
 pub struct StreamTable {
     // Number of StreamID bits the table covers (`SMMU_STRTAB_BASE_CFG.LOG2SIZE`).
     sid_bits: u32,
-    // Whether the table is two-level. A linear table is a single leaf page.
+    // Whether there is a level 1 table. If not, the table is linear and a single leaf page.
     two_level: bool,
     // Physical address of the level 1 table (two-level) or of the only leaf (linear). Zero
     // until `init`.
     root_paddr: u64,
     // Number of contiguous pages at `root_paddr`.
     root_pages: usize,
+    // Zero, or the leaf which the hardware uses as a linear table although we have a level 1
+    // table of our own: a provisional table whose hardware turned out to need the linear format.
+    // The level 1 table is then only our index of the leaves, and the hardware never sees it.
+    linear_leaf_paddr: u64,
     // The constant doubleword 1 written to every entry.
     ste_dw1: SteDw1,
 }
@@ -61,8 +71,77 @@ impl StreamTable {
             two_level: false,
             root_paddr: 0,
             root_pages: 0,
+            linear_leaf_paddr: 0,
             ste_dw1: SteDw1::from_value(0),
         }
+    }
+
+    /// Allocates a table for hardware which cannot be looked at yet, covering `sid_bits`
+    /// StreamID bits with `ste_dw1` in every entry for now.
+    ///
+    /// Leaves are added, and entries claimed, as for any table. [`StreamTable::finalize`] must be
+    /// called before the hardware is given the table.
+    pub fn init_provisional(&mut self, sid_bits: u32, ste_dw1: SteDw1) -> Result<(), Status> {
+        // Always with a level 1 table, however few StreamID bits are wanted.
+        self.init(sid_bits.max(STRTAB_SPLIT + 1), true, ste_dw1)?;
+        self.sid_bits = sid_bits;
+        Ok(())
+    }
+
+    /// Makes a provisional table fit its hardware, which must be disabled: it covers
+    /// `sid_bits` StreamID bits, supports two-level tables or not, and needs `ste_dw1` in every
+    /// entry.
+    ///
+    /// `sid_bits` may be smaller than the table was built for. Entries beyond it stay where
+    /// they are, claimed by whoever claimed them; the hardware is never told of them.
+    ///
+    /// May be called again after a failure (`NO_MEMORY`, or `NOT_SUPPORTED` for hardware which
+    /// needs a two-level table and has none).
+    pub fn finalize(
+        &mut self,
+        sid_bits: u32,
+        two_level_supported: bool,
+        ste_dw1: SteDw1,
+    ) -> Result<(), Status> {
+        assert!(self.is_initialized() && self.two_level);
+        if sid_bits > STRTAB_SPLIT && !two_level_supported {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        if sid_bits > STRTAB_SPLIT {
+            assert!((1usize << (sid_bits - STRTAB_SPLIT)) <= self.l1_capacity());
+        }
+        // The linear format is one leaf, the first. Make sure there is one.
+        if sid_bits <= STRTAB_SPLIT {
+            self.ensure_leaf(0)?;
+        }
+        // Nothing has read any entry yet, so doubleword 1 can simply be stored again. Leaves
+        // made from here on get the new value.
+        if ste_dw1 != self.ste_dw1 {
+            self.ste_dw1 = ste_dw1;
+            for index in 0..self.l1_capacity() {
+                let l1 = L1Std::from_value(self.l1_slot_at(index).load(Ordering::Relaxed));
+                if !l1.is_valid() {
+                    continue;
+                }
+                // SAFETY: The leaf is a page-aligned (and thus 8-byte-aligned), fully initialized
+                // 4 KiB PMM page owned by `self` that stays allocated until `self` is dropped. No
+                // `&mut` references to this page exist: `StreamGroup` only accesses `ste[0]` via
+                // shared `&CfgStruct` (`&[AtomicU64; 8]`), while we only write disjoint `ste[1]`
+                // elements via `&AtomicU64` with the SMMU hardware disabled.
+                let dwords = unsafe { page_dwords(SmmuEnv::paddr_to_physmap(l1.leaf_paddr())) };
+                for ste in dwords.as_chunks::<CFG_STRUCT_DWORDS>().0 {
+                    store_dw(&ste[1], ste_dw1.reg_value());
+                }
+                // Not relied on for its `dsb sy`: the hardware is disabled, and is only enabled
+                // again by a register write which has a barrier of its own before it.
+                clean_dwords(dwords);
+            }
+        }
+        if sid_bits <= STRTAB_SPLIT {
+            self.linear_leaf_paddr = self.leaf_paddr(0).expect("leaf 0 was ensured above");
+        }
+        self.sid_bits = sid_bits;
+        Ok(())
     }
 
     /// Allocates the table for `sid_bits` bits of StreamID.
@@ -139,13 +218,15 @@ impl StreamTable {
     /// Returns `true` if the table is two-level.
     #[inline]
     pub fn is_two_level(&self) -> bool {
-        self.two_level
+        self.two_level && self.linear_leaf_paddr == 0
     }
 
     /// Returns the value to program into `SMMU_STRTAB_BASE`.
     pub fn base_reg(&self) -> StrtabBase {
         let mut reg = StrtabBase::from_value(0);
-        reg.set_ra(1).set_addr(self.root_paddr >> 6);
+        let paddr =
+            if self.linear_leaf_paddr != 0 { self.linear_leaf_paddr } else { self.root_paddr };
+        reg.set_ra(1).set_addr(paddr >> 6);
         reg
     }
 
@@ -153,7 +234,7 @@ impl StreamTable {
     pub fn cfg_reg(&self) -> StrtabBaseCfg {
         let mut reg = StrtabBaseCfg::from_value(0);
         reg.set_log2size(self.sid_bits);
-        if self.two_level {
+        if self.is_two_level() {
             reg.set_fmt(STRTAB_FMT_2LEVEL).set_split(STRTAB_SPLIT);
         } else {
             reg.set_fmt(STRTAB_FMT_LINEAR);
@@ -197,24 +278,25 @@ impl StreamTable {
         clean_dwords(dwords);
     }
 
+    // Returns the number of level 1 descriptors there is room for.
     #[inline]
     fn l1_capacity(&self) -> usize {
-        self.root_pages * L1_DESCS_PER_PAGE
-    }
-
-    // Returns level 1 descriptor slot `index` of a two-level table.
-    fn l1_slot_at(&self, index: usize) -> &core::sync::atomic::AtomicU64 {
-        assert!(self.two_level && index < self.l1_capacity());
-        let page_pa = self.root_paddr + ((index / L1_DESCS_PER_PAGE) as u64) * PAGE_SIZE;
-        // SAFETY: The level 1 table pages stay allocated until `self` is dropped.
-        let dwords = unsafe { page_dwords(SmmuEnv::paddr_to_physmap(page_pa)) };
-        &dwords[index % L1_DESCS_PER_PAGE]
+        if self.two_level { self.root_pages * L1_DESCS_PER_PAGE } else { 0 }
     }
 
     // Returns the level 1 descriptor slot covering `stream_id` of a two-level table.
     fn l1_slot(&self, stream_id: u32) -> &core::sync::atomic::AtomicU64 {
         assert!(self.two_level && self.in_range(stream_id));
         self.l1_slot_at((stream_id >> STRTAB_SPLIT) as usize)
+    }
+
+    // Returns level 1 descriptor slot `index`.
+    fn l1_slot_at(&self, index: usize) -> &core::sync::atomic::AtomicU64 {
+        assert!(index < self.l1_capacity());
+        let page_pa = self.root_paddr + ((index / L1_DESCS_PER_PAGE) as u64) * PAGE_SIZE;
+        // SAFETY: The level 1 table pages stay allocated until `self` is dropped.
+        let dwords = unsafe { page_dwords(SmmuEnv::paddr_to_physmap(page_pa)) };
+        &dwords[index % L1_DESCS_PER_PAGE]
     }
 
     // Returns the physical address of the leaf holding `stream_id`'s entry, if there is one.
@@ -304,6 +386,8 @@ impl Drop for StreamTable {
         // The owner disabled the SMMU before dropping us, so the hardware no longer reads the
         // table and no `StreamGroup` still points into it.
         if self.two_level {
+            // Every slot there is room for, not only those `sid_bits` covers: a provisional
+            // table may hold leaves beyond what its hardware turned out to implement.
             for index in 0..self.l1_capacity() {
                 let slot = self.l1_slot_at(index);
                 let l1 = L1Std::from_value(slot.load(Ordering::Relaxed));

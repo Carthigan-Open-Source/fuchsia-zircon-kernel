@@ -108,6 +108,30 @@ impl ContextDescriptor {
         .map_err(|AllocError| Status::NO_MEMORY)
     }
 
+    /// Replaces what was assumed about the hardware when this slot was claimed, for an SMMU
+    /// which could not be looked at then, by what it turned out to be. If the descriptor is
+    /// valid, it is rewritten to match.
+    ///
+    /// The SMMU must be disabled and must never have read this descriptor: nothing is
+    /// invalidated, and no TLB entry can be tagged with the ASID which is given up.
+    pub fn set_hw_caps(&mut self, asid16: bool, ips: u32) {
+        let asid = Self::asid_for_ctx_ndx(self.ctx_ndx, asid16);
+        if asid == self.asid && ips == self.ips {
+            return;
+        }
+        self.asid = asid;
+        self.ips = ips;
+        if self.mode == BtiMode::Translation || self.mode == BtiMode::Fault {
+            let record = self.mode == BtiMode::Translation;
+            let dw0 = CdDw0::stage1(self.asid, self.ips, Self::DEFAULT_T0SZ, record);
+            let cd = self.dwords();
+            store_dw(&cd[0], dw0.reg_value());
+            // Not relied on for its `dsb sy`: the hardware is disabled, and is only enabled
+            // again by a register write which has a barrier of its own before it.
+            clean_dwords(&cd[..1]);
+        }
+    }
+
     /// Returns the index of this context descriptor's slot.
     #[inline]
     pub fn ctx_ndx(&self) -> u32 {

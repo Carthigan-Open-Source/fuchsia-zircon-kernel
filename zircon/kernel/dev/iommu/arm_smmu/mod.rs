@@ -51,21 +51,9 @@ pub unsafe fn init(
         }
     }
 
-    zr::static_assert!(
-        core::mem::size_of::<zbi::DcfgArmSmmuV3Driver>()
-            == core::mem::size_of::<v3::ZbiDcfgArmSmmuV3Driver>()
-    );
-    zr::static_assert!(
-        core::mem::align_of::<zbi::DcfgArmSmmuV3Driver>()
-            == core::mem::align_of::<v3::ZbiDcfgArmSmmuV3Driver>()
-    );
     for config in v3_configs {
-        // SAFETY: `zbi::DcfgArmSmmuV3Driver` and `v3::ZbiDcfgArmSmmuV3Driver` are both `#[repr(C)]`
-        // with identical layout; caller guarantees `LK_INIT_LEVEL_EARLIEST` init hooks have run
-        // and each `config.mmio_phys` describes a genuine SMMUv3 Non-secure register frame.
-        let config = unsafe {
-            &*(config as *const zbi::DcfgArmSmmuV3Driver).cast::<v3::ZbiDcfgArmSmmuV3Driver>()
-        };
+        // SAFETY: Caller guarantees `LK_INIT_LEVEL_EARLIEST` init hooks have run and each
+        // `config.mmio_phys` describes a genuine SMMUv3 Non-secure register frame.
         if let Err(status) = unsafe { v3::SmmuV3::create(config) } {
             debug::dprintf!(
                 INFO,

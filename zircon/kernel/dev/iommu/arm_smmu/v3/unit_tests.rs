@@ -374,33 +374,209 @@ pub fn test_v3_log_limiter() -> bool {
     true
 }
 
-/// Tests [`SmmuV3::create`] early rejection of unsupported ZBI flags and non-zero inactive
-/// `expected_stream_id_bits`.
+/// Tests [`SmmuV3::create`] early rejection of invalid ZBI flags and invalid or inactive expected
+/// capability fields.
 pub fn test_v3_zbi_config_validation() -> bool {
-    use super::smmu::{
-        SmmuV3, ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR,
-        ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR_VALID,
-        ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_STREAM_ID_BITS_VALID, ZBI_ARM_SMMU_V3_FLAGS_OFF_AT_BOOT,
-        ZbiDcfgArmSmmuV3Driver,
+    use zbi::{ArmSmmuIrqFlags, ArmSmmuV3Flags, DcfgArmSmmuIrq, DcfgArmSmmuV3Driver};
+
+    use super::smmu::SmmuV3;
+
+    let zeroed = DcfgArmSmmuV3Driver {
+        mmio_phys: 0,
+        eventq_irq: DcfgArmSmmuIrq { num: 0, flags: ArmSmmuIrqFlags::empty() },
+        gerror_irq: DcfgArmSmmuIrq { num: 0, flags: ArmSmmuIrqFlags::empty() },
+        flags: ArmSmmuV3Flags::empty(),
+        handoff_stream_id_cnt: 0,
+        handoff_stream_ids: [0; 16],
+        expected_stream_id_bits: 0,
+        reserved: [0; 7],
     };
 
-    for bad_flag in [
-        ZBI_ARM_SMMU_V3_FLAGS_OFF_AT_BOOT,
-        ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_STREAM_ID_BITS_VALID,
-        ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR_VALID,
-        ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR,
-        1 << 31,
-    ] {
-        let cfg = ZbiDcfgArmSmmuV3Driver { flags: bad_flag, ..Default::default() };
-        // SAFETY: Validation rejects unsupported flags before touching global locks or MMIO.
+    // Unknown flag bit and inactive `EXPECTED_ATTR_PERMS_OVR` (without `*_VALID`).
+    for bad_flag in
+        [ArmSmmuV3Flags::from_bits_retain(1 << 31), ArmSmmuV3Flags::EXPECTED_ATTR_PERMS_OVR]
+    {
+        let cfg = DcfgArmSmmuV3Driver { flags: bad_flag, ..zeroed };
+        // SAFETY: Validation rejects invalid flags before touching global locks or MMIO.
         check_eq!(unsafe { SmmuV3::create(&cfg) }.err(), Some(Status::INVALID_ARGS));
     }
 
-    let bad_inactive_sid =
-        ZbiDcfgArmSmmuV3Driver { expected_stream_id_bits: 12, ..Default::default() };
+    let bad_inactive_sid = DcfgArmSmmuV3Driver { expected_stream_id_bits: 12, ..zeroed };
     // SAFETY: Validation rejects non-zero inactive `expected_stream_id_bits` before touching
     // global locks or MMIO.
     check_eq!(unsafe { SmmuV3::create(&bad_inactive_sid) }.err(), Some(Status::INVALID_ARGS));
+
+    let bad_range_sid = DcfgArmSmmuV3Driver {
+        flags: ArmSmmuV3Flags::EXPECTED_STREAM_ID_BITS_VALID,
+        expected_stream_id_bits: 33,
+        ..zeroed
+    };
+    // SAFETY: Validation rejects out-of-range `expected_stream_id_bits` before touching global
+    // locks or MMIO.
+    check_eq!(unsafe { SmmuV3::create(&bad_range_sid) }.err(), Some(Status::INVALID_ARGS));
+
+    true
+}
+
+/// Tests pure-Rust and PMM-only power-management helpers introduced for off-at-boot and
+/// power-cycle re-initialization.
+pub fn test_v3_power_helpers() -> bool {
+    use core::sync::atomic::Ordering;
+
+    use zbi::{ArmSmmuIrqFlags, ArmSmmuV3Flags, DcfgArmSmmuIrq, DcfgArmSmmuV3Driver};
+
+    use super::context_descriptor::ContextDescriptor;
+    use super::context_table::ContextTable;
+    use super::smmu::{
+        ExpectedCaps, ExpectedMatch, HwCaps, IdRegs, IdsDifference, compare_expected_flag,
+        compare_expected_sid_bits, compare_id_regs,
+    };
+    use super::stream_group::StreamGroup;
+    use super::stream_table::StreamTable;
+    use super::utils::MAX_STREAM_ID_BITS;
+
+    // 1. `HwCaps::provisional`, `pack`, and `unpack`.
+    let prov_default = HwCaps::provisional(ExpectedCaps::default());
+    check_eq!(prov_default.sid_bits, MAX_STREAM_ID_BITS);
+    check_eq!(prov_default.ips, 5);
+    check!(!prov_default.asid16);
+    check!(!prov_default.range_inval);
+    check!(!prov_default.forces_unprivileged);
+    check_eq!(HwCaps::unpack(prov_default.pack()), prov_default);
+
+    let custom =
+        HwCaps { sid_bits: 12, ips: 4, asid16: true, range_inval: true, forces_unprivileged: true };
+    check_eq!(HwCaps::unpack(custom.pack()), custom);
+
+    let prov_expected = HwCaps::provisional(ExpectedCaps {
+        sid_bits: Some(24), // Clamped to MAX_STREAM_ID_BITS (16).
+        attr_perms_ovr: Some(true),
+    });
+    check_eq!(prov_expected.sid_bits, MAX_STREAM_ID_BITS);
+    check!(prov_expected.forces_unprivileged);
+
+    // 2. `ExpectedCaps::from_zbi`.
+    let empty_cfg = DcfgArmSmmuV3Driver {
+        mmio_phys: 0,
+        eventq_irq: DcfgArmSmmuIrq { num: 0, flags: ArmSmmuIrqFlags::empty() },
+        gerror_irq: DcfgArmSmmuIrq { num: 0, flags: ArmSmmuIrqFlags::empty() },
+        flags: ArmSmmuV3Flags::empty(),
+        handoff_stream_id_cnt: 0,
+        handoff_stream_ids: [0; 16],
+        expected_stream_id_bits: 0,
+        reserved: [0; 7],
+    };
+    check_eq!(ExpectedCaps::from_zbi(&empty_cfg), ExpectedCaps::default());
+
+    let expected_cfg = DcfgArmSmmuV3Driver {
+        flags: ArmSmmuV3Flags::EXPECTED_STREAM_ID_BITS_VALID
+            | ArmSmmuV3Flags::EXPECTED_ATTR_PERMS_OVR_VALID
+            | ArmSmmuV3Flags::EXPECTED_ATTR_PERMS_OVR,
+        expected_stream_id_bits: 10,
+        ..empty_cfg
+    };
+    check_eq!(
+        ExpectedCaps::from_zbi(&expected_cfg),
+        ExpectedCaps { sid_bits: Some(10), attr_perms_ovr: Some(true) }
+    );
+
+    let expected_false_ovr =
+        DcfgArmSmmuV3Driver { flags: ArmSmmuV3Flags::EXPECTED_ATTR_PERMS_OVR_VALID, ..empty_cfg };
+    check_eq!(
+        ExpectedCaps::from_zbi(&expected_false_ovr),
+        ExpectedCaps { sid_bits: None, attr_perms_ovr: Some(false) }
+    );
+
+    // 3. `compare_expected_sid_bits` and `compare_expected_flag`.
+    check_eq!(compare_expected_sid_bits(12, 12), ExpectedMatch::Equal);
+    check_eq!(compare_expected_sid_bits(12, 16), ExpectedMatch::HardwareBetter);
+    check_eq!(compare_expected_sid_bits(12, 8), ExpectedMatch::HardwareWorse);
+    // Both sides are clamped to MAX_STREAM_ID_BITS (16).
+    check_eq!(compare_expected_sid_bits(20, 18), ExpectedMatch::Equal);
+
+    check_eq!(compare_expected_flag(false, false), ExpectedMatch::Equal);
+    check_eq!(compare_expected_flag(true, true), ExpectedMatch::Equal);
+    check_eq!(compare_expected_flag(false, true), ExpectedMatch::HardwareBetter);
+    check_eq!(compare_expected_flag(true, false), ExpectedMatch::HardwareWorse);
+
+    // 4. `compare_id_regs` (including `StallModelOnly`).
+    let mut idr0_a = Idr0::from_value(0);
+    idr0_a.set_stall_model(0).set_asid16(1);
+    let mut idr0_b = idr0_a;
+    idr0_b.set_stall_model(2);
+    let mut idr0_c = idr0_a;
+    idr0_c.set_asid16(0);
+
+    let base_ids = IdRegs { idr0: idr0_a.reg_value(), idr1: 0x10, idr3: 0x4, idr5: 0x5, aidr: 0x1 };
+    check_eq!(compare_id_regs(&base_ids, &base_ids), IdsDifference::None);
+    let stall_only = IdRegs { idr0: idr0_b.reg_value(), ..base_ids };
+    check_eq!(compare_id_regs(&base_ids, &stall_only), IdsDifference::StallModelOnly);
+    let other_idr0 = IdRegs { idr0: idr0_c.reg_value(), ..base_ids };
+    check_eq!(compare_id_regs(&base_ids, &other_idr0), IdsDifference::Other);
+    let other_idr1 = IdRegs { idr1: 0x11, ..base_ids };
+    check_eq!(compare_id_regs(&base_ids, &other_idr1), IdsDifference::Other);
+
+    // 5. `StreamTable::init_provisional` / `finalize` and `StreamGroup::cfgi_cmds`.
+    let dw1_initial = SteDw1::driver_constant(false, false, false);
+    let dw1_final = SteDw1::driver_constant(true, true, true);
+    let mut table = StreamTable::new();
+    check_eq!(table.init_provisional(10, dw1_initial), Ok(()));
+    check!(table.is_two_level());
+    check_eq!(table.ensure_leaf(3), Ok(true));
+    check_eq!(table.ensure_leaf(70), Ok(true));
+
+    let sids = StreamIdSet::from_bti_id(3 | (4u64 << 32), 10).unwrap();
+    // SAFETY: `table` outlives `group`, and no other `StreamGroup` claims these StreamIDs.
+    let mut group = unsafe { StreamGroup::create_and_lockdown(&table, sids) }.unwrap();
+    check_eq!(group.cfgi_cmds().count(), 2);
+
+    // Finalize to a 6-bit linear table with updated `ste_dw1`.
+    check_eq!(table.finalize(6, false, dw1_final), Ok(()));
+    check!(!table.is_two_level());
+    check_eq!(table.sid_bits(), 6);
+    let ste3 = table.ste(3).unwrap();
+    // SAFETY: `ste3` points into a live leaf of `table`.
+    check_eq!(unsafe { ste3.as_ref() }[1].load(Ordering::Relaxed), dw1_final.reg_value());
+
+    // Narrowing `sid_bits` filters out-of-range StreamIDs from `cfgi_cmds`.
+    group.set_sid_bits(2); // Covers SIDs 0..=3, so SID 3 is in range and SID 7 is out of range.
+    check_eq!(group.cfgi_cmds().count(), 1);
+    // `sid_bits >= 32` must not shift-overflow.
+    group.set_sid_bits(32);
+    check_eq!(group.cfgi_cmds().count(), 2);
+    drop(group);
+
+    // 6. `ContextDescriptor::set_hw_caps`.
+    struct NoOpInvalidator;
+    impl crate::arm_smmu::common::TlbInvalidator for NoOpInvalidator {
+        fn invalidate(&mut self, _base: u64, _size: u64) {}
+    }
+    struct AspaceGuard(kalloc::Box<crate::arm_smmu::common::DeviceAspace>);
+    impl Drop for AspaceGuard {
+        fn drop(&mut self) {
+            self.0.free_translation_tables(&mut NoOpInvalidator);
+        }
+    }
+    let aspace = AspaceGuard(
+        crate::arm_smmu::common::DeviceAspace::create(0x20_0000, 0x100_0000, 4).unwrap(),
+    );
+    let mut ctx_table = ContextTable::new();
+    check_eq!(ctx_table.init(), Ok(()));
+    // SAFETY: `ctx_table` outlives `cd`, and slot 5 is exclusively claimed here.
+    let mut cd =
+        unsafe { ContextDescriptor::create_and_lockdown(&ctx_table, 5, false, 5) }.unwrap();
+    check_eq!(cd.asid(), 5);
+    cd.attach_aspace(&aspace.0);
+    cd.set_mode(crate::arm_smmu::v2::BtiMode::Fault);
+    cd.set_hw_caps(true, 4);
+    check_eq!(cd.asid(), ContextDescriptor::asid_for_ctx_ndx(5, true));
+    let expected_dw0 = CdDw0::stage1(cd.asid(), 4, ContextDescriptor::DEFAULT_T0SZ, false);
+    check_eq!(cd.current_dw0(), expected_dw0);
+    let (cd_ptr, _) = ctx_table.slot(5).unwrap();
+    // SAFETY: `cd_ptr` points into the live `ctx_table`.
+    check_eq!(unsafe { cd_ptr.as_ref() }[0].load(Ordering::Relaxed), expected_dw0.reg_value());
+    cd.set_mode(crate::arm_smmu::v2::BtiMode::Shutdown);
+    drop(cd);
 
     true
 }
@@ -451,6 +627,12 @@ mod ktest_suite {
         unittest::assert_true!(super::test_v3_zbi_config_validation());
     }
 
+    /// Tests pure-Rust and PMM-only power-management helpers.
+    #[test]
+    fn power_helpers() {
+        unittest::assert_true!(super::test_v3_power_helpers());
+    }
+
     /// Exercises BTI and pin lifecycles against the machine's own SMMUv3, if it has one.
     #[test]
     fn hardware() {
@@ -466,12 +648,60 @@ mod ktest_suite {
 /// command is fatal), that every wait for the hardware to acknowledge something terminates, and
 /// that nothing the driver does on them trips a kernel assertion.
 ///
+/// It is done three times: as the hardware was left by boot; with the hardware prepared for
+/// power-off, when nothing may touch a register; and after the hardware has been re-initialized.
+/// The power is not actually removed (nothing here could remove it), so the last of these shows
+/// that the hardware accepts being re-programmed from the state the driver left it in, and that
+/// what was done to BTIs meanwhile did not upset it. Re-initialization of hardware which really
+/// lost its state is covered by the host tests' model only.
+///
 /// Passes trivially on a machine with no usable SMMUv3.
 #[cfg(ktest)]
 pub fn test_v3_hardware() -> bool {
+    use super::smmu::SmmuV3;
+
+    struct SmmuBindGuard(fbl::RefPtr<SmmuV3>);
+    impl Drop for SmmuBindGuard {
+        fn drop(&mut self) {
+            self.0.unbind_user_mode();
+        }
+    }
+
+    let Some(smmu) = SmmuV3::find_unbound_for_test() else {
+        dprintf!(INFO, "No usable SMMUv3 instance; nothing to test.\n");
+        return true;
+    };
+    let smmu_guard = SmmuBindGuard(smmu);
+    let smmu = &smmu_guard.0;
+    dprintf!(
+        INFO,
+        "Exercising {} ({})\n",
+        smmu.name(),
+        if smmu.op_mode() == crate::arm_smmu::common::ArmSmmuMode::Enforced {
+            "enforced"
+        } else {
+            "passthru"
+        }
+    );
+    check!(exercise_v3_hardware(smmu));
+
+    // `find_unbound_for_test()` requires `bti_list().is_empty()`, which already excludes instances
+    // with adopted handoff streams. Nothing behind the SMMU is doing DMA through a BTI: no BTI
+    // exists but the ones made here.
+    check_eq!(smmu.reinit_after_power_on(), Err(Status::BAD_STATE));
+    check_eq!(smmu.prepare_power_off(), Ok(()));
+    check_eq!(smmu.prepare_power_off(), Ok(()));
+    let ok = exercise_v3_hardware(smmu);
+    check_eq!(smmu.reinit_after_power_on(), Ok(()));
+    check!(ok);
+    check!(exercise_v3_hardware(smmu));
+    true
+}
+
+#[cfg(ktest)]
+fn exercise_v3_hardware(smmu: &fbl::RefPtr<super::smmu::SmmuV3>) -> bool {
     use fbl::RefPtr;
 
-    use super::smmu::SmmuV3;
     use super::smmu_bti::SmmuV3Bti;
     use crate::arm_smmu::common::{
         ArmSmmuMode, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, PAGE_SIZE,
@@ -480,13 +710,6 @@ pub fn test_v3_hardware() -> bool {
     use crate::vm::pinned_vm_object::PinnedVmObject;
     use crate::vm::pmm;
     use crate::vm::vm_object_paged::VmObjectPaged;
-
-    struct SmmuBindGuard(RefPtr<SmmuV3>);
-    impl Drop for SmmuBindGuard {
-        fn drop(&mut self) {
-            self.0.unbind_user_mode();
-        }
-    }
 
     struct BtiGuard(Option<RefPtr<SmmuV3Bti>>);
     impl BtiGuard {
@@ -503,19 +726,7 @@ pub fn test_v3_hardware() -> bool {
         }
     }
 
-    let Some(smmu) = SmmuV3::find_unbound_for_test() else {
-        dprintf!(INFO, "No usable SMMUv3 instance; nothing to test.\n");
-        return true;
-    };
-    let smmu_guard = SmmuBindGuard(smmu);
-    let smmu = &smmu_guard.0;
     let enforced = smmu.op_mode() == ArmSmmuMode::Enforced;
-    dprintf!(
-        INFO,
-        "Exercising {} ({})\n",
-        smmu.name(),
-        if enforced { "enforced" } else { "passthru" }
-    );
 
     // Use stream IDs at the very top of the range, which nothing on the machine is likely to
     // have: on a PCI system they are functions of bus 255.

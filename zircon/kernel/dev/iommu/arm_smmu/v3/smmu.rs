@@ -10,6 +10,7 @@
 use core::convert::Infallible;
 use core::ffi::c_void;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU32, Ordering};
 use debug::dprintf;
 use fbl::{
     DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
@@ -21,6 +22,7 @@ use ksync::{KCell, KMutex, LockToken};
 #[cfg(is_kernel)]
 use pin_init::PinInit;
 use pin_init::{pin_data, pinned_drop};
+use zbi::{ArmSmmuV3Flags, DcfgArmSmmuV3Driver};
 use zx_status::Status;
 
 use crate::arm_smmu::common::env::SmmuWorker;
@@ -51,72 +53,10 @@ use crate::arm_smmu::v3::utils::{
     LogLimiter, MAX_STREAM_ID_BITS, MAX_STREAMS_PER_BTI, StreamIdSet, poll_until,
 };
 
-/// Maximum number of handoff StreamID sets in [`ZbiDcfgArmSmmuV3Driver::handoff_stream_ids`].
-pub const ZBI_ARM_SMMU_V3_MAX_HANDOFF_STREAM_IDS: usize = 16;
-
-/// [`ZbiDcfgArmSmmuV3Driver::flags`] bit: the event queue and global error interrupts share one
-/// line, described by [`ZbiDcfgArmSmmuV3Driver::eventq_irq`].
-pub const ZBI_ARM_SMMU_V3_FLAGS_COMBINED_IRQ: u32 = 1 << 0;
-/// [`ZbiDcfgArmSmmuV3Driver::flags`] bit: the instance has no power when the kernel is entered.
-pub const ZBI_ARM_SMMU_V3_FLAGS_OFF_AT_BOOT: u32 = 1 << 1;
-/// [`ZbiDcfgArmSmmuV3Driver::flags`] bit: [`ZbiDcfgArmSmmuV3Driver::expected_stream_id_bits`] is
-/// valid.
-pub const ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_STREAM_ID_BITS_VALID: u32 = 1 << 2;
-/// [`ZbiDcfgArmSmmuV3Driver::flags`] bit: [`ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR`] is
-/// valid.
-pub const ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR_VALID: u32 = 1 << 3;
-/// [`ZbiDcfgArmSmmuV3Driver::flags`] bit: the value of `SMMU_IDR1.ATTR_PERMS_OVR`.
-pub const ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR: u32 = 1 << 4;
-
-/// Mask of [`ZbiDcfgArmSmmuV3Driver::flags`] bits currently supported by this driver.
-///
-/// [`ZBI_ARM_SMMU_V3_FLAGS_OFF_AT_BOOT`] and the `EXPECTED_*` flags are intentionally excluded
-/// until implemented so that unpowered hardware is not accessed via MMIO.
-pub const ZBI_ARM_SMMU_V3_DEFINED_FLAGS: u32 = ZBI_ARM_SMMU_V3_FLAGS_COMBINED_IRQ;
-
-/// ZBI driver configuration payload for an ARM SMMUv3 instance.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct ZbiDcfgArmSmmuV3Driver {
-    /// Base physical address of the SMMU's register frame (register Page 0).
-    pub mmio_phys: u64,
-    /// The event queue interrupt.
-    pub eventq_irq: zbi::DcfgArmSmmuIrq,
-    /// The global error interrupt. Ignored if `flags` has
-    /// [`ZBI_ARM_SMMU_V3_FLAGS_COMBINED_IRQ`] set.
-    pub gerror_irq: zbi::DcfgArmSmmuIrq,
-    /// `ZBI_ARM_SMMU_V3_FLAGS_*`.
-    pub flags: u32,
-    /// Number of valid entries in `handoff_stream_ids`.
-    pub handoff_stream_id_cnt: u32,
-    /// Sets of StreamIDs (`(mask << 32) | id`, as for a BTI ID) which were in use when the
-    /// bootloader handed off, and which must keep bypassing the SMMU.
-    pub handoff_stream_ids: [u64; ZBI_ARM_SMMU_V3_MAX_HANDOFF_STREAM_IDS],
-    /// The value of `SMMU_IDR1.SIDSIZE`, if `flags` has
-    /// [`ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_STREAM_ID_BITS_VALID`] set.
-    pub expected_stream_id_bits: u8,
-    /// Reserved padding; ignored by the kernel.
-    pub reserved: [u8; 7],
-}
-
-impl Default for ZbiDcfgArmSmmuV3Driver {
-    fn default() -> Self {
-        let zero_irq = zbi::DcfgArmSmmuIrq { num: 0, flags: zbi::ArmSmmuIrqFlags::empty() };
-        Self {
-            mmio_phys: 0,
-            eventq_irq: zero_irq,
-            gerror_irq: zero_irq,
-            flags: 0,
-            handoff_stream_id_cnt: 0,
-            handoff_stream_ids: [0; ZBI_ARM_SMMU_V3_MAX_HANDOFF_STREAM_IDS],
-            expected_stream_id_bits: 0,
-            reserved: [0; 7],
-        }
-    }
-}
-
-zr::static_assert!(core::mem::size_of::<ZbiDcfgArmSmmuV3Driver>() == 168);
-zr::static_assert!(core::mem::align_of::<ZbiDcfgArmSmmuV3Driver>() == 8);
+// Keep the layout of the configuration struct shared with C++ in sync; the C++ side asserts
+// the same values in <dev/arm_smmu/init.h>.
+zr::static_assert!(core::mem::size_of::<DcfgArmSmmuV3Driver>() == 168);
+zr::static_assert!(core::mem::align_of::<DcfgArmSmmuV3Driver>() == 8);
 
 pub use crate::arm_smmu::common::zx_iommu_desc_arm_smmu_t;
 
@@ -226,6 +166,233 @@ pub(super) const MAX_BATCHES_PER_DPC_TURN: usize = 4;
 
 const _: () = assert!(MAX_BATCHES_PER_DPC_TURN * EVENT_RING_SIZE == 1 << EVENTQ_MAX_LOG2SIZE);
 
+/// Whether the hardware has power, as far as the driver has been told, and whether the driver
+/// has ever looked at it.
+///
+/// While the state is not `On`, nothing in the driver touches a register: commands are dropped
+/// (`issue_cmds`), the interrupt handlers and the event worker return at once, and the console
+/// refuses to dump. BTIs keep working, in memory alone. That is sound because the hardware is
+/// either without power or disabled with `SMMU_GBPA.ABORT` set, so it reads nothing of ours, and
+/// because `reinit_after_power_on` empties every cache before it enables translation again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PowerState {
+    /// Off since boot. The ID registers have never been read, so what the driver believes of
+    /// the hardware's capabilities is provisional (`HwCaps::provisional`).
+    NotProbed,
+    /// Off, or about to be. The driver has seen the hardware before.
+    Off,
+    /// Powered, programmed and (unless the instance is in disabled mode) translating.
+    On,
+}
+
+/// The ID registers of an instance, as read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IdRegs {
+    pub(crate) idr0: u32,
+    pub(crate) idr1: u32,
+    pub(crate) idr3: u32,
+    pub(crate) idr5: u32,
+    pub(crate) aidr: u32,
+}
+
+impl IdRegs {
+    fn read(page0: &SmmuMmio) -> Self {
+        Self {
+            idr0: Idr0::read_from(page0).reg_value(),
+            idr1: Idr1::read_from(page0).reg_value(),
+            idr3: Idr3::read_from(page0).reg_value(),
+            idr5: Idr5::read_from(page0).reg_value(),
+            aidr: Aidr::read_from(page0).reg_value(),
+        }
+    }
+
+    #[inline]
+    fn idr0(&self) -> Idr0 {
+        Idr0::from_value(self.idr0)
+    }
+
+    #[inline]
+    fn idr1(&self) -> Idr1 {
+        Idr1::from_value(self.idr1)
+    }
+
+    #[inline]
+    fn idr3(&self) -> Idr3 {
+        Idr3::from_value(self.idr3)
+    }
+
+    #[inline]
+    fn idr5(&self) -> Idr5 {
+        Idr5::from_value(self.idr5)
+    }
+
+    #[inline]
+    fn aidr(&self) -> Aidr {
+        Aidr::from_value(self.aidr)
+    }
+}
+
+/// What the rest of the driver needs to know of the hardware's capabilities.
+///
+/// For an instance which is off at boot these start out provisional and are replaced, once, when
+/// the instance is first powered (`SmmuV3::probe_first`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HwCaps {
+    /// Number of StreamID bits a BTI may name, and the stream table covers.
+    pub(crate) sid_bits: u32,
+    /// The output address size configured in every context descriptor (`CD.IPS`).
+    pub(crate) ips: u32,
+    /// `SMMU_IDR0.ASID16`.
+    pub(crate) asid16: bool,
+    /// `SMMU_IDR3.RIL`.
+    pub(crate) range_inval: bool,
+    /// Whether callers are told that every stream is forced to unprivileged. See
+    /// `SmmuV3::forces_unprivileged`.
+    pub(crate) forces_unprivileged: bool,
+}
+
+/// `CD.IPS` for 48-bit output addresses, the most our translation tables hold.
+const IPS_48_BITS: u32 = 5;
+
+zr::static_assert!(MAX_STREAM_ID_BITS <= 0x3f);
+zr::static_assert!(IPS_48_BITS <= 0x7);
+
+impl HwCaps {
+    // What the ID registers say, limited to what the driver uses.
+    fn from_ids(ids: &IdRegs) -> Self {
+        Self {
+            // The stream table covers as many stream ID bits as the hardware has, up to our
+            // own limit. Translation tables hold 48-bit output addresses, so that is the most
+            // we configure, whatever the hardware could do.
+            sid_bits: ids.idr1().sidsize().min(MAX_STREAM_ID_BITS),
+            ips: ids.idr5().oas().min(IPS_48_BITS),
+            asid16: ids.idr0().asid16() != 0,
+            range_inval: ids.idr3().ril() != 0,
+            forces_unprivileged: ids.idr1().attr_perms_ovr() != 0,
+        }
+    }
+
+    /// What is assumed of hardware which cannot be looked at yet.
+    ///
+    /// Each value is chosen so that being wrong is safe. The two which callers can see are
+    /// taken from `expected`, if the boot data gave them: without them, any StreamID the driver
+    /// could ever support is accepted, and a pin which only hardware with
+    /// `SMMU_IDR1.ATTR_PERMS_OVR` can enforce is refused. The others are put right before the
+    /// hardware is enabled, and nothing outside the driver can tell: 8-bit ASIDs and per-page
+    /// invalidation work on every SMMUv3.
+    pub(crate) fn provisional(expected: ExpectedCaps) -> Self {
+        Self {
+            sid_bits: expected.sid_bits.unwrap_or(MAX_STREAM_ID_BITS).min(MAX_STREAM_ID_BITS),
+            ips: IPS_48_BITS,
+            asid16: false,
+            range_inval: false,
+            forces_unprivileged: expected.attr_perms_ovr.unwrap_or(false),
+        }
+    }
+
+    pub(crate) const fn pack(self) -> u32 {
+        debug_assert!(self.sid_bits <= 0x3f);
+        debug_assert!(self.ips <= 0x7);
+        self.sid_bits
+            | (self.ips << 6)
+            | ((self.asid16 as u32) << 9)
+            | ((self.range_inval as u32) << 10)
+            | ((self.forces_unprivileged as u32) << 11)
+    }
+
+    pub(crate) const fn unpack(v: u32) -> Self {
+        Self {
+            sid_bits: v & 0x3f,
+            ips: (v >> 6) & 0x7,
+            asid16: (v & (1 << 9)) != 0,
+            range_inval: (v & (1 << 10)) != 0,
+            forces_unprivileged: (v & (1 << 11)) != 0,
+        }
+    }
+}
+
+/// Capabilities the boot data says an instance will have (`ArmSmmuV3Flags::EXPECTED_*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExpectedCaps {
+    /// `SMMU_IDR1.SIDSIZE`.
+    pub(crate) sid_bits: Option<u32>,
+    /// `SMMU_IDR1.ATTR_PERMS_OVR`.
+    pub(crate) attr_perms_ovr: Option<bool>,
+}
+
+impl ExpectedCaps {
+    pub(crate) fn from_zbi(config: &DcfgArmSmmuV3Driver) -> Self {
+        let flag = |bit: ArmSmmuV3Flags| config.flags.contains(bit);
+        Self {
+            sid_bits: flag(ArmSmmuV3Flags::EXPECTED_STREAM_ID_BITS_VALID)
+                .then_some(config.expected_stream_id_bits as u32),
+            attr_perms_ovr: flag(ArmSmmuV3Flags::EXPECTED_ATTR_PERMS_OVR_VALID)
+                .then_some(flag(ArmSmmuV3Flags::EXPECTED_ATTR_PERMS_OVR)),
+        }
+    }
+}
+
+/// How the hardware compares with what the boot data said it would be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpectedMatch {
+    /// As expected.
+    Equal,
+    /// The hardware can do more. The expected value stays the driver's limit, so that what
+    /// callers see does not change when the hardware is first powered.
+    HardwareBetter,
+    /// The hardware can do less. Callers may already hold BTIs or pins which it cannot honor.
+    HardwareWorse,
+}
+
+/// Compares the expected number of StreamID bits with `SMMU_IDR1.SIDSIZE`.
+///
+/// Both are first limited to what the driver supports: that is all callers were ever offered
+/// of the promise, and all that is used of the hardware. A promise of 20 bits kept by hardware
+/// with 18 is a promise kept.
+pub(crate) fn compare_expected_sid_bits(expected: u32, hw_sidsize: u32) -> ExpectedMatch {
+    let (expected, hw_sidsize) =
+        (expected.min(MAX_STREAM_ID_BITS), hw_sidsize.min(MAX_STREAM_ID_BITS));
+    match hw_sidsize.cmp(&expected) {
+        core::cmp::Ordering::Equal => ExpectedMatch::Equal,
+        core::cmp::Ordering::Greater => ExpectedMatch::HardwareBetter,
+        core::cmp::Ordering::Less => ExpectedMatch::HardwareWorse,
+    }
+}
+
+/// How the ID registers read after a power cycle differ from how they read before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdsDifference {
+    /// They do not.
+    None,
+    /// Only in `SMMU_IDR0.STALL_MODEL`, the one field which is not fixed silicon: it reads
+    /// differently while `SMMU_S_CR0.NSSTALLD` is set (section 3.12), and `SMMU_S_CR0` is lost
+    /// with the power like everything else.
+    StallModelOnly,
+    /// In something else.
+    Other,
+}
+
+/// Compares the ID registers read after a power cycle with those cached before it.
+pub(crate) fn compare_id_regs(cached: &IdRegs, now: &IdRegs) -> IdsDifference {
+    if cached == now {
+        return IdsDifference::None;
+    }
+    let mut same_stall = *now;
+    let mut idr0 = now.idr0();
+    idr0.set_stall_model(cached.idr0().stall_model());
+    same_stall.idr0 = idr0.reg_value();
+    if same_stall == *cached { IdsDifference::StallModelOnly } else { IdsDifference::Other }
+}
+
+/// Compares an expected capability flag with the hardware's.
+pub(crate) fn compare_expected_flag(expected: bool, hw: bool) -> ExpectedMatch {
+    match (expected, hw) {
+        (true, false) => ExpectedMatch::HardwareWorse,
+        (false, true) => ExpectedMatch::HardwareBetter,
+        _ => ExpectedMatch::Equal,
+    }
+}
+
 /// What `SMMU_GBPA` is made to say about transactions which arrive while the SMMU is disabled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GbpaPolicy {
@@ -256,25 +423,21 @@ pub(crate) struct IrqVector {
     pub(crate) registered: bool,
 }
 
-/// Init-time immutable hardware configuration cached during `SmmuV3::init`.
+/// Boot-time immutable configuration, written during `SmmuV3::init`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SmmuInitState {
     /// Stashed debug name formatted during initialization.
     pub(crate) name_buf: [u8; 32],
     pub(crate) name_len: usize,
-    /// Operating mode determined during init from boot options and hardware capabilities.
+    /// Operating mode determined during init from boot options.
     pub(crate) op_mode: ArmSmmuMode,
-    /// Cached copies of read-only ID registers fetched during initialization.
-    pub(crate) idr0: Idr0,
-    pub(crate) idr1: Idr1,
-    pub(crate) idr3: Idr3,
-    /// Number of StreamID bits the stream table covers.
-    pub(crate) sid_bits: u32,
-    /// The output address size configured in every context descriptor (`CD.IPS`).
-    pub(crate) ips: u32,
     /// Register Page 0 and Page 1.
     pub(in crate::arm_smmu) page0: SmmuMmio,
     pub(in crate::arm_smmu) page1: SmmuMmio,
+    /// The instance had no power when the kernel was entered (`ArmSmmuV3Flags::OFF_AT_BOOT`).
+    pub(crate) off_at_boot: bool,
+    /// What the boot data said of the hardware's capabilities.
+    pub(crate) expected: ExpectedCaps,
 }
 
 /// An implementation of an `Iommu` based on the ARM SMMUv3 specification:
@@ -290,14 +453,32 @@ pub struct SmmuV3 {
     pub(crate) list_node: DoublyLinkedListNode<SmmuV3>,
     phys_reg_base: u64,
     init_state: core::cell::UnsafeCell<SmmuInitState>,
+    /// A packed `HwCaps`. Written under `lock`: once in `init()`, and once more for an instance
+    /// which was off at boot, when it is first powered. Read without a lock.
+    caps: AtomicU32,
     /// The cookies registered with the interrupt controller, one per entry of `irqs`. Like
     /// `init_state`, these are written once in `init()`, before any handler is registered, and
     /// are immutable from then on.
     irq_cookies: core::cell::UnsafeCell<[IrqCookie; NUM_IRQS]>,
 
+    /// Serializes `prepare_power_off`, `reinit_after_power_on`, `init` and `teardown`. Taken
+    /// before every other lock of this SMMU, and by nothing a BTI's holder can call.
+    #[mutex]
+    pub(crate) power_lock: KMutex<SmmuRawMutex>,
+    #[guarded_by(power_lock)]
+    pub(crate) power_state: PowerState,
+    /// Whether the hardware resetting to bypass has been remarked on. See
+    /// `reinit_after_power_on`.
+    #[guarded_by(power_lock)]
+    pub(crate) reset_bypass_logged: bool,
+    /// Whether a request to re-initialize an instance which is on has been remarked on.
+    #[guarded_by(power_lock)]
+    pub(crate) reinit_while_on_logged: bool,
+
     /// Serializes `process_events` / `drain_events_bounded` across `event_worker`,
-    /// `SmmuV3Bti::release_quarantine`, and `shutdown_bti` so event batches are drained and
-    /// dispatched in order and never race with quarantine release. Ordered before `lock`.
+    /// `SmmuV3Bti::release_quarantine`, `shutdown_bti`, and `prepare_power_off` so event batches
+    /// are drained and dispatched in order and never race with quarantine release or power
+    /// transitions. Ordered after `power_lock` and before `lock`.
     #[mutex]
     pub(crate) event_lock: KMutex<SmmuRawMutex>,
     // Limits the logging of events for streams which no BTI owns. See `dispatch_event`.
@@ -315,9 +496,6 @@ pub struct SmmuV3 {
     /// again. BTIs made meanwhile are not undone by that; they hold this object themselves.
     #[guarded_by(lock)]
     pub(crate) user_mode_bound: bool,
-    /// Whether `init` enabled the hardware, which `disable_hardware` must then undo.
-    #[guarded_by(lock)]
-    pub(crate) hw_enabled: bool,
     #[pin]
     #[guarded_by(lock)]
     pub(crate) bti_list: DoublyLinkedList<RefPtr<SmmuV3Bti>, DefaultObjectTag, TrackingSize>,
@@ -332,6 +510,9 @@ pub struct SmmuV3 {
     /// means currently in use). The slot index also determines the ASID.
     #[guarded_by(lock)]
     pub(crate) available_ctxs: Bitmask128,
+    // The ID registers as they were when the hardware was first looked at.
+    #[guarded_by(lock)]
+    pub(crate) id_regs: Option<IdRegs>,
 
     #[mutex]
     pub(crate) irq_lock: KMutex<SmmuRawSpinLock>,
@@ -352,14 +533,27 @@ pub struct SmmuV3 {
     /// unmasks it once the queue is empty.
     #[guarded_by(irq_lock)]
     pub(crate) eventq_masked: bool,
+    // Whether the interrupt handlers and the event worker may touch the hardware. Written by
+    // the power transitions, with `cmdq_lock` held as well. Like `hw_live` it is set while the
+    // hardware is in use and clear while it is not, but the two do not change together:
+    // `bring_up` sets this one first, and `prepare_power_off` clears `hw_live` first.
+    #[guarded_by(irq_lock)]
+    pub(crate) irq_live: bool,
 
     /// The command queue. `cmdq_lock` is a mutex held for a whole batch including the wait for
     /// its `CMD_SYNC`, which may sleep. It is taken with `SmmuV3Bti::lock` held, only ever from
-    /// thread context, and never together with `irq_lock`.
+    /// thread context. A power transition holds it for every register write it makes, and takes
+    /// `irq_lock` inside it, never waiting on the hardware while it has it: to write `irq_live`,
+    /// to mask or unmask the interrupt lines with that, and to program the event queue or count
+    /// what is left in it. Nothing else takes the two together.
     #[mutex]
     pub(crate) cmdq_lock: KMutex<SmmuRawMutex>,
     #[guarded_by(cmdq_lock)]
     pub(crate) cmdq: CommandQueue,
+    // Whether commands may be issued: the hardware has power and its command queue is up.
+    // Written by the power transitions. See `PowerState`.
+    #[guarded_by(cmdq_lock)]
+    pub(crate) hw_live: bool,
 
     /// Schedules `event_worker_thunk` onto Zircon's `QueueType::General` DPC queue when the event
     /// queue interrupt handler asks.
@@ -377,10 +571,11 @@ impl DoublyLinkedListContainable<Self> for SmmuV3 {
 }
 
 // SAFETY: Mutable fields of `SmmuV3` are either initialized once in `init()` before publication or
-// synchronized by `event_lock`, `lock`, `irq_lock`, `cmdq_lock`, or `SmmuV3InstanceLock`.
+// synchronized by `power_lock`, `event_lock`, `lock`, `irq_lock`, `cmdq_lock`, or
+// `SmmuV3InstanceLock`.
 unsafe impl Send for SmmuV3 {}
-// SAFETY: Shared access to `SmmuV3` synchronizes mutable state via `event_lock`, `lock`,
-// `irq_lock`, `cmdq_lock`, or `SmmuV3InstanceLock`.
+// SAFETY: Shared access to `SmmuV3` synchronizes mutable state via `power_lock`, `event_lock`,
+// `lock`, `irq_lock`, `cmdq_lock`, or `SmmuV3InstanceLock`.
 unsafe impl Sync for SmmuV3 {}
 
 #[pinned_drop]
@@ -394,11 +589,11 @@ impl PinnedDrop for SmmuV3 {
             for vec in irq_guard.irqs().iter() {
                 assert!(!vec.registered);
             }
+            assert!(!*irq_guard.irq_live());
         }
         {
             let this = self.as_ref().get_ref();
             ksync::lock!(let guard = this.lock_lock());
-            assert!(!*guard.hw_enabled());
             debug_assert!(guard.bti_list().is_empty());
         }
         // SAFETY: `bti_list` was verified empty above, and we are in `PinnedDrop::drop`.
@@ -456,8 +651,14 @@ impl SmmuV3 {
     #[inline]
     pub(crate) fn init_state(&self) -> &SmmuInitState {
         // SAFETY: `init_state` is only mutated inside `init()`, before `self` is published to
-        // `INSTANCES` or any interrupt handler is registered, and is immutable from then on.
+        // `INSTANCES` or any interrupt handler is registered, and is fixed once `init()` returns.
         unsafe { &*self.init_state.get() }
+    }
+
+    // Returns what the driver currently believes of the hardware's capabilities.
+    #[inline]
+    fn caps(&self) -> HwCaps {
+        HwCaps::unpack(self.caps.load(Ordering::Acquire))
     }
 
     /// Returns the human-readable instance name (e.g. `"SMMUv3@0x09050000"`).
@@ -485,28 +686,31 @@ impl SmmuV3 {
     /// set at or above this is invalid.
     #[inline]
     pub fn sid_bits(&self) -> u32 {
-        self.init_state().sid_bits
+        self.caps().sid_bits
     }
 
     /// Returns `true` if the hardware implements 16-bit ASIDs (`SMMU_IDR0.ASID16`).
     #[inline]
     pub fn asid16(&self) -> bool {
-        self.init_state().idr0.asid16() != 0
+        self.caps().asid16
     }
 
     /// Returns `true` if the hardware implements range-based TLB invalidation commands
     /// (`SMMU_IDR3.RIL`).
     #[inline]
     pub fn range_inval(&self) -> bool {
-        self.init_state().idr3.ril() != 0
+        self.caps().range_inval
     }
 
     /// Returns `true` if every stream is forced to unprivileged (`SMMU_IDR1.ATTR_PERMS_OVR`).
     /// If not, a transaction keeps the privilege its device presents, and a mapping which
     /// denies unprivileged reads does not deny a privileged one.
+    ///
+    /// For an instance which has not been powered yet this is what the boot data expects of
+    /// it, or `false` if the boot data does not say.
     #[inline]
     pub fn forces_unprivileged(&self) -> bool {
-        self.init_state().idr1.attr_perms_ovr() != 0
+        self.caps().forces_unprivileged
     }
 
     /// Returns the MMIO handle for register Page 0.
@@ -541,65 +745,95 @@ impl SmmuV3 {
     ///   function so that the global `SmmuV3InstanceLock` is initialized.
     /// - `config.mmio_phys` must describe a genuine Arm SMMUv3 Non-secure register frame (two
     ///   contiguous 64 KiB pages: Page 0 and Page 1).
-    pub unsafe fn create(config: &ZbiDcfgArmSmmuV3Driver) -> Result<RefPtr<Self>, Status> {
-        // Reject entries with unknown/unsupported flags or non-zero inactive
-        // `expected_stream_id_bits` before touching any registers: an unrecognized flag or field
-        // may describe a power or access constraint this kernel does not understand.
-        if (config.flags & !ZBI_ARM_SMMU_V3_DEFINED_FLAGS) != 0
-            || config.expected_stream_id_bits != 0
+    pub unsafe fn create(config: &DcfgArmSmmuV3Driver) -> Result<RefPtr<Self>, Status> {
+        // Reject entries with unknown flags or invalid/inactive expected capability fields before
+        // touching any registers: an unrecognized flag or field may describe a power or access
+        // constraint this kernel does not understand.
+        let sid_bits_valid = config.flags.contains(ArmSmmuV3Flags::EXPECTED_STREAM_ID_BITS_VALID);
+        let attr_perms_ovr_valid =
+            config.flags.contains(ArmSmmuV3Flags::EXPECTED_ATTR_PERMS_OVR_VALID);
+        let bad_sid_bits = if sid_bits_valid {
+            config.expected_stream_id_bits > 32
+        } else {
+            config.expected_stream_id_bits != 0
+        };
+        let bad_attr_perms_ovr =
+            !attr_perms_ovr_valid && config.flags.contains(ArmSmmuV3Flags::EXPECTED_ATTR_PERMS_OVR);
+        if (config.flags.bits() & !ArmSmmuV3Flags::all().bits()) != 0
+            || bad_sid_bits
+            || bad_attr_perms_ovr
         {
             dprintf!(
                 INFO,
-                "SMMUv3 @ {:#010x} : unsupported ZBI flags ({:#010x}) or expected_stream_id_bits ({})\n",
+                "SMMUv3 @ {:#010x} : invalid ZBI flags ({:#010x}) or expected_stream_id_bits ({})\n",
                 config.mmio_phys,
-                config.flags,
+                config.flags.bits(),
                 config.expected_stream_id_bits,
             );
             return Err(Status::INVALID_ARGS);
         }
-
         // It is an error to attempt to create an SMMU instance with registers which
         // have already been used.
-        ksync::lock!(let mut instance_guard = SmmuV3InstanceLock::lock());
-        if Self::find_instance(instance_guard.as_mut().token_mut(), config.mmio_phys).is_some() {
-            return Err(Status::ALREADY_BOUND);
-        }
+        let (instance, schedule_event_worker) = {
+            ksync::lock!(let mut instance_guard = SmmuV3InstanceLock::lock());
+            if Self::find_instance(instance_guard.as_mut().token_mut(), config.mmio_phys).is_some()
+            {
+                return Err(Status::ALREADY_BOUND);
+            }
 
-        // Looks like this is a new instance. Allocate an instance, then attempt to
-        // initialize it. If we succeed, add the instance to the global list.
-        let instance = pin_make_ref_counted!(SmmuV3 {
-            list_node: DoublyLinkedListNode::new(),
-            phys_reg_base: config.mmio_phys,
-            init_state: core::cell::UnsafeCell::new(SmmuInitState::default()),
-            irq_cookies: core::cell::UnsafeCell::new([IrqCookie::default(); NUM_IRQS]),
-            event_lock <- KMutex::init(),
-            unowned_event_log: KCell::new(LogLimiter::new()),
-            lock <- KMutex::init(),
-            user_mode_bound: KCell::new(false),
-            hw_enabled: KCell::new(false),
-            bti_list <- KCell::pin_init(DoublyLinkedList::new()),
-            stream_table: KCell::new(StreamTable::new()),
-            context_table: KCell::new(ContextTable::new()),
-            available_ctxs: KCell::new(Bitmask128::new()),
-            irq_lock <- KMutex::init(),
-            irqs: KCell::new([IrqVector::default(); NUM_IRQS]),
-            event_queue: KCell::new(EventQueue::new()),
-            event_ring: KCell::new([EventRecord::default(); EVENT_RING_SIZE]),
-            event_ring_len: KCell::new(0),
-            event_overflowed: KCell::new(false),
-            eventq_masked: KCell::new(false),
-            cmdq_lock <- KMutex::init(),
-            cmdq: KCell::new(CommandQueue::new()),
-            event_worker <- SmmuWorker::init(),
-        })
-        .map_err(|_| Status::NO_MEMORY)?;
+            // Looks like this is a new instance. Allocate an instance, then attempt to
+            // initialize it. If we succeed, add the instance to the global list.
+            let instance = pin_make_ref_counted!(SmmuV3 {
+                list_node: DoublyLinkedListNode::new(),
+                phys_reg_base: config.mmio_phys,
+                init_state: core::cell::UnsafeCell::new(SmmuInitState::default()),
+                caps: AtomicU32::new(0),
+                power_lock <- KMutex::init(),
+                power_state: KCell::new(PowerState::NotProbed),
+                reset_bypass_logged: KCell::new(false),
+                reinit_while_on_logged: KCell::new(false),
+                irq_cookies: core::cell::UnsafeCell::new([IrqCookie::default(); NUM_IRQS]),
+                event_lock <- KMutex::init(),
+                unowned_event_log: KCell::new(LogLimiter::new()),
+                lock <- KMutex::init(),
+                user_mode_bound: KCell::new(false),
+                bti_list <- KCell::pin_init(DoublyLinkedList::new()),
+                stream_table: KCell::new(StreamTable::new()),
+                context_table: KCell::new(ContextTable::new()),
+                available_ctxs: KCell::new(Bitmask128::new()),
+                id_regs: KCell::new(None),
+                irq_lock <- KMutex::init(),
+                irqs: KCell::new([IrqVector::default(); NUM_IRQS]),
+                event_queue: KCell::new(EventQueue::new()),
+                event_ring: KCell::new([EventRecord::default(); EVENT_RING_SIZE]),
+                event_ring_len: KCell::new(0),
+                event_overflowed: KCell::new(false),
+                eventq_masked: KCell::new(false),
+                irq_live: KCell::new(false),
+                cmdq_lock <- KMutex::init(),
+                cmdq: KCell::new(CommandQueue::new()),
+                hw_live: KCell::new(false),
+                event_worker <- SmmuWorker::init(),
+            })
+            .map_err(|_| Status::NO_MEMORY)?;
 
-        if let Err(status) = instance.init(config) {
-            // Give back whatever `init` set up before it failed.
-            instance.teardown();
-            return Err(status);
+            let schedule_event_worker = match instance.init(config) {
+                Ok(schedule) => schedule,
+                Err(status) => {
+                    // Give back whatever `init` set up before it failed.
+                    instance.teardown();
+                    return Err(status);
+                }
+            };
+            INSTANCES.get_mut(instance_guard.as_mut().token_mut()).push_back(instance.clone());
+            (instance, schedule_event_worker)
+        };
+        if schedule_event_worker {
+            // The event queue's interrupt is raised when the queue stops being empty. A record
+            // written between the queue being enabled and its interrupt being enabled raised none,
+            // and with it sitting there no later record would either. Schedule once lock-free.
+            instance.event_worker.schedule();
         }
-        INSTANCES.get_mut(instance_guard.as_mut().token_mut()).push_back(instance.clone());
         Ok(instance)
     }
 
@@ -688,14 +922,19 @@ impl SmmuV3 {
         drop(target);
     }
 
-    /// Returns an SMMUv3 instance which is in use (not `Disabled`), has no active BTIs, and has
-    /// not been handed to user mode, claiming `user_mode_bound` on it. The caller must call
-    /// [`Self::unbind_user_mode`] when finished. For the in-kernel hardware test.
+    /// Returns an SMMUv3 instance which is powered (`PowerState::On`), in use (not `Disabled`),
+    /// has no active BTIs, and has not been handed to user mode, claiming `user_mode_bound` on it.
+    /// The caller must call [`Self::unbind_user_mode`] when finished. For the in-kernel hardware
+    /// test.
     #[cfg(ktest)]
     pub(crate) fn find_unbound_for_test() -> Option<RefPtr<Self>> {
         ksync::lock!(let mut instance_guard = SmmuV3InstanceLock::lock());
         for smmu in INSTANCES.get_mut(instance_guard.as_mut().token_mut()).iter() {
             if smmu.op_mode() == ArmSmmuMode::Disabled {
+                continue;
+            }
+            ksync::lock!(let power_guard = smmu.lock_power_lock());
+            if *power_guard.power_state() != PowerState::On {
                 continue;
             }
             ksync::lock!(let mut guard = smmu.lock_lock());
@@ -713,10 +952,11 @@ impl SmmuV3 {
         // The event worker takes `lock`, so it is stopped before we do. An event queue interrupt
         // from here on wakes nobody; its records are dropped with the queue.
         self.event_worker.stop();
+        ksync::lock!(let mut power_guard = self.lock_power_lock());
         loop {
-            let (bti, hw_enabled) = {
+            let bti = {
                 ksync::lock!(let guard = self.lock_lock());
-                (guard.bti_list().front().map(RefPtr::from_ref), *guard.hw_enabled())
+                guard.bti_list().front().map(RefPtr::from_ref)
             };
             let Some(bti) = bti else {
                 break;
@@ -735,9 +975,7 @@ impl SmmuV3 {
                     streams = bti_guard.as_mut().streams_mut().take();
                     if let Some(ref mut streams) = streams {
                         streams.disable();
-                        if hw_enabled {
-                            self.issue_cmds(streams.cfgi_cmds(), true);
-                        }
+                        self.issue_cmds(streams.cfgi_cmds(), true);
                     }
                     *bti_guard.as_mut().mode_mut() = BtiMode::Shutdown;
                 }
@@ -764,9 +1002,12 @@ impl SmmuV3 {
             }
         }
 
-        ksync::lock!(let mut guard = self.lock_lock());
-        self.disable_hardware(&mut guard);
+        ksync::lock!(let guard = self.lock_lock());
+        self.disable_hardware(*guard.id_regs());
         self.unregister_interrupts();
+        if *power_guard.power_state() == PowerState::On {
+            *power_guard.as_mut().power_state_mut() = PowerState::Off;
+        }
     }
 
     /// Creates a new [`SmmuV3Bti`] for `bus_txn_id`.
@@ -786,13 +1027,17 @@ impl SmmuV3 {
             }
         };
 
+        // What we know of the hardware cannot change while we hold our lock. For an SMMU which
+        // has not been powered yet it is provisional (`HwCaps::provisional`), and whatever we
+        // build from it here is put right when the hardware is first looked at (`probe_first`).
+        ksync::lock!(let mut guard = self.lock_lock());
+        let caps = self.caps();
+
         // Next, make sure the mask/id being passed to us is supported.
-        let stream_ids = StreamIdSet::from_bti_id(bus_txn_id, self.sid_bits())?;
+        let stream_ids = StreamIdSet::from_bti_id(bus_txn_id, caps.sid_bits)?;
 
         // Next, make sure that this mask/id does not collide with any Stream IDs
         // owned by existing BTIs.
-        ksync::lock!(let mut guard = self.lock_lock());
-
         for bti in guard.bti_list().iter() {
             if bti.intersects(stream_ids) {
                 return Err(Status::ALREADY_EXISTS);
@@ -835,8 +1080,8 @@ impl SmmuV3 {
                 Some(ndx) => Some(ContextDescriptor::create_and_lockdown(
                     guard.context_table(),
                     ndx,
-                    self.asid16(),
-                    self.init_state().ips,
+                    caps.asid16,
+                    caps.ips,
                 )?),
                 None => None,
             };
@@ -854,9 +1099,274 @@ impl SmmuV3 {
         Ok(bti)
     }
 
-    fn init(&self, config: &ZbiDcfgArmSmmuV3Driver) -> Result<(), Status> {
+    // Sets up an instance at boot. `init` is one order of four pieces which
+    // `reinit_after_power_on` uses in another:
+    //
+    // - `init_software`: where the registers are and how the instance is to be used. Touches
+    //   no register.
+    // - probing: read the ID registers, and decide from them what to build.
+    // - `quiesce`: make the hardware abort (or, with a handoff device running, bypass)
+    //   everything, with every enable off.
+    // - `bring_up`: program every register from what the driver holds, empty the caches, and
+    //   enable.
+    fn init(&self, config: &DcfgArmSmmuV3Driver) -> Result<bool, Status> {
+        ksync::lock!(let mut power_guard = self.lock_power_lock());
         ksync::lock!(let mut guard = self.lock_lock());
 
+        // SAFETY: `self` has not been published to `INSTANCES` yet, and `guard` holds `self.lock`.
+        unsafe { self.init_software(config) }?;
+        let st = *self.init_state();
+        let disabled = st.op_mode == ArmSmmuMode::Disabled;
+
+        if st.off_at_boot {
+            // The registers are not there to be read. Build what a BTI needs from what is
+            // assumed of the hardware, and leave everything else until it is powered.
+            let caps = HwCaps::provisional(st.expected);
+            self.caps.store(caps.pack(), Ordering::Release);
+            if !disabled {
+                // This driver builds 48-bit VMSAv8-64 descriptors (`VALID_ADDR_MASK`, without
+                // `FEAT_LPA2` / `CD.DS`), so even before probing `SMMU_IDR5.OAS` on first
+                // power-on we know any system PMM RAM beyond 48 bits cannot be addressed.
+                let max_ram = SmmuEnv::max_ram_paddr_exclusive();
+                if max_ram > (1u64 << 48) {
+                    dprintf!(
+                        INFO,
+                        "{} is not supported: 48-bit VMSAv8-64 descriptors cannot address all \
+                         system PMM RAM (up to {:#x})\n",
+                        self.name(),
+                        max_ram
+                    );
+                    return Err(Status::NOT_SUPPORTED);
+                }
+                // SAFETY: `self` has not been published yet, `guard` holds `self.lock`, and no
+                // interrupt handler has been registered yet.
+                unsafe { self.init_vectors(config) }?;
+                // The stream table and the pool of context descriptors need nothing from the
+                // ID registers which `probe_first` cannot put right, so they are allocated now:
+                // the first power-on then has only the queues left to allocate. The second word
+                // of each stream table entry is the one for hardware with none of the features it
+                // depends on, until the hardware says otherwise.
+                guard.as_mut().stream_table_mut().init_provisional(
+                    caps.sid_bits,
+                    SteDw1::driver_constant(false, false, false),
+                )?;
+                guard.as_mut().context_table_mut().init()?;
+                guard.as_mut().available_ctxs_mut().set_lowest_n_bits(MAX_CONTEXTS);
+                if config.handoff_stream_id_cnt != 0 {
+                    // No device can have been left running through an SMMU which had no power.
+                    dprintf!(
+                        INFO,
+                        "WARNING: {} is off at boot; ignoring its {} early init stream ID set(s)\n",
+                        self.name(),
+                        config.handoff_stream_id_cnt
+                    );
+                }
+                // SAFETY: `self` is pinned in place on the heap, `event_worker` is `Stopped` with
+                // no concurrent `start`/`stop`, `irq_cookies` was initialized by `init_vectors`,
+                // and `teardown()` stops `event_worker` before `self` can be dropped.
+                unsafe { self.start_event_handling() }?;
+                SmmuEnv::root_resource_filter_add_deny_region(
+                    self.phys_reg_base,
+                    SMMU_V3_REG_FRAME_SIZE,
+                    ZX_RSRC_KIND_MMIO,
+                );
+            }
+            dprintf!(
+                INFO,
+                "{} : off at boot ({} mode); it will be set up when it is powered\n",
+                self.name(),
+                Self::mode_name(st.op_mode)
+            );
+            // `power_state` starts out as `NotProbed`.
+            return Ok(false);
+        }
+
+        // If our mode is "disabled", don't go any further. We don't want to actually
+        // claim any hardware, or change any of the existing HW configuration (nor
+        // read its MMIO registers, which may be in an unpowered power domain).
+        if disabled {
+            *power_guard.as_mut().power_state_mut() = PowerState::On;
+            return Ok(false);
+        }
+
+        // Read and cache our ID registers. Check them to be sure we recognize the hardware.
+        let page0 = st.page0;
+        let ids = IdRegs::read(&page0);
+        self.check_supported(&ids)?;
+        let caps = HwCaps::from_ids(&ids);
+        self.log_expected_at_boot(&ids);
+        self.caps.store(caps.pack(), Ordering::Release);
+        *guard.as_mut().id_regs_mut() = Some(ids);
+
+        // SAFETY: `self` has not been published yet, `guard` holds `self.lock`, and no interrupt
+        // handler has been registered yet.
+        unsafe { self.init_vectors(config) }?;
+
+        // Allocate everything the hardware will read or write: the stream table, the pool of
+        // context descriptors, and the two queues. None of it is visible to the hardware until
+        // we program its address further down.
+        //
+        // Where the hardware supports attribute overrides (`SMMU_IDR1.ATTR_TYPES_OVR`) and the
+        // bootloader left the SMMU disabled (`SMMUEN == 0`) with non-aborting `SMMU_GBPA`
+        // overrides, carry those bypass attributes into `SteDw1` so bypassing streams (handoff and
+        // passthru) keep the coherent attributes the bootloader gave them once `SMMU_CR0.SMMUEN`
+        // is enabled:
+        // - When `MTCFG != 0`, copy `MTCFG`, `MemAttr`, `ALLOCCFG`, and `SHCFG` as a set.
+        // - When `MTCFG == 0`, copy `ALLOCCFG` if its override-enable bit (`0b1000`, IHI 0070H.a
+        //   section 5.2) is set, and copy `SHCFG` if `SHCFG != 0b00` (e.g. Outer or Inner
+        //   Shareable). Do not copy `SHCFG == 0b00` when `MTCFG == 0`: in SMMUv3 `SHCFG == 0b00`
+        //   encodes Non-shareable (whereas "use incoming" is `0b01`, `STE_SHCFG_INCOMING`), and
+        //   `SMMU_GBPA` commonly resets to `0x0000_0000`, so copying `0b00` would clobber
+        //   `STE_SHCFG_INCOMING` to Non-shareable on untouched hardware.
+        let mut ste_dw1 = Self::ste_dw1_for(&ids);
+        if ids.idr1().attr_types_ovr() != 0 && Cr0::read_from(&page0).smmuen() == 0 {
+            // An in-progress bootloader `SMMU_GBPA` update must settle before we sample it.
+            if !poll_until(|| Gbpa::read_from(&page0).update() == 0) {
+                panic!(
+                    "{} : SMMU_GBPA update did not complete (SMMU_GBPA {:#x})",
+                    self.name(),
+                    Gbpa::read_from(&page0).reg_value()
+                );
+            }
+            let gbpa = Gbpa::read_from(&page0);
+            if gbpa.abort() == 0 {
+                if gbpa.mtcfg() != 0 {
+                    ste_dw1
+                        .set_mtcfg(gbpa.mtcfg() as u64)
+                        .set_memattr(gbpa.memattr() as u64)
+                        .set_alloccfg(gbpa.alloccfg() as u64)
+                        .set_shcfg(gbpa.shcfg() as u64);
+                } else {
+                    if (gbpa.alloccfg() & GBPA_ALLOCCFG_OVR) != 0 {
+                        ste_dw1.set_alloccfg(gbpa.alloccfg() as u64);
+                    }
+                    if gbpa.shcfg() != GBPA_SHCFG_NON_SHAREABLE {
+                        ste_dw1.set_shcfg(gbpa.shcfg() as u64);
+                    }
+                }
+            }
+        }
+        guard.as_mut().stream_table_mut().init(
+            caps.sid_bits,
+            ids.idr0().st_level() != IDR0_ST_LEVEL_LINEAR,
+            ste_dw1,
+        )?;
+        guard.as_mut().context_table_mut().init()?;
+        guard.as_mut().available_ctxs_mut().set_lowest_n_bits(MAX_CONTEXTS);
+        self.init_queues(&ids)?;
+
+        // Go over the list of "handoff stream IDs" passed to us and adopt them: give them
+        // stream table entries which bypass translation, so that devices the bootloader left
+        // running (a display scanning out a splash screen, say) keep running when we enable
+        // the SMMU. Unlike SMMUv2, we cannot keep the bootloader's own configuration: the
+        // stream table base can only be changed with the SMMU disabled, and so adoption only
+        // preserves a stream which was bypassing.
+        if (config.handoff_stream_id_cnt as usize) > config.handoff_stream_ids.len() {
+            dprintf!(
+                INFO,
+                "WARNING: {} handoff_stream_id_cnt ({}) exceeds max ({}); clamping\n",
+                self.name(),
+                config.handoff_stream_id_cnt,
+                config.handoff_stream_ids.len()
+            );
+        }
+        let handoff_cnt =
+            (config.handoff_stream_id_cnt as usize).min(config.handoff_stream_ids.len());
+        let mut adopted_any = false;
+        for &id in &config.handoff_stream_ids[..handoff_cnt] {
+            match self.adopt_stream_ids(&mut guard, id, caps.sid_bits) {
+                Ok(()) => {
+                    adopted_any = true;
+                    dprintf!(
+                        INFO,
+                        "{} : Adopted early-init stream ID set {:#018x}\n",
+                        self.name(),
+                        id
+                    );
+                }
+                Err(status) => {
+                    dprintf!(
+                        INFO,
+                        "WARNING: {} is ignoring early init stream ID set {:#018x} (err = {})\n",
+                        self.name(),
+                        id,
+                        status.into_raw()
+                    );
+                }
+            }
+        }
+
+        // SAFETY: `self` is pinned in place on the heap, `event_worker` is `Stopped` with no
+        // concurrent `start`/`stop`, `irq_cookies` was initialized by `init_vectors`, and
+        // `teardown()` stops `event_worker` before `self` can be dropped.
+        unsafe { self.start_event_handling() }?;
+
+        // Now bring up the hardware (section 3.11 of the specification).
+        //
+        // Start by disabling everything. While the SMMU is disabled, transactions are governed
+        // by GBPA: let them bypass if a handoff device is running, and abort them otherwise.
+        // Everything which is not a handoff stream is locked down once the SMMU is enabled.
+        if Cr0::read_from(&page0).smmuen() != 0 {
+            dprintf!(
+                INFO,
+                "{} : was left enabled by the bootloader; its configuration is being replaced\n",
+                self.name()
+            );
+        }
+        {
+            ksync::lock!(let mut cmdq_guard = self.lock_cmdq_lock());
+            self.quiesce(if adopted_any {
+                GbpaPolicy::BypassForHandoff
+            } else {
+                GbpaPolicy::Abort
+            });
+            self.bring_up(&guard, &mut cmdq_guard)?;
+            // Should the SMMU ever be disabled again, do not let that open a bypass.
+            self.write_gbpa(GbpaPolicy::Abort);
+        }
+        // Reserve our registers only once every fallible initialization step has succeeded.
+        SmmuEnv::root_resource_filter_add_deny_region(
+            self.phys_reg_base,
+            SMMU_V3_REG_FRAME_SIZE,
+            ZX_RSRC_KIND_MMIO,
+        );
+        *power_guard.as_mut().power_state_mut() = PowerState::On;
+
+        self.log_enabled(&guard, &ids, caps);
+        Ok(true)
+    }
+
+    fn mode_name(mode: ArmSmmuMode) -> &'static str {
+        match mode {
+            ArmSmmuMode::Enforced => "enforced",
+            ArmSmmuMode::Passthru => "passthru",
+            ArmSmmuMode::Disabled => "disabled",
+        }
+    }
+
+    fn log_enabled(&self, guard: &Pin<&mut SmmuV3LockGuard<'_>>, ids: &IdRegs, caps: HwCaps) {
+        dprintf!(
+            INFO,
+            "{} : enabled in {} mode (v3.{}, {} stream ID bits, {}-level stream table, {}-bit \
+             ASIDs{}{})\n",
+            self.name(),
+            Self::mode_name(self.op_mode()),
+            ids.aidr().arch_minor_rev(),
+            caps.sid_bits,
+            if guard.stream_table().is_two_level() { 2 } else { 1 },
+            if caps.asid16 { 16 } else { 8 },
+            if caps.range_inval { ", range invalidation" } else { "" },
+            if ids.idr0().cohacc() != 0 { ", coherent" } else { "" }
+        );
+    }
+
+    /// Finds our register frame and records how this instance is to be used. Touches no register:
+    /// for an instance which is off at boot there is none to touch.
+    ///
+    /// # Safety
+    ///
+    /// `self` must not yet be published to `INSTANCES`, and the caller must hold `self.lock`.
+    unsafe fn init_software(&self, config: &DcfgArmSmmuV3Driver) -> Result<(), Status> {
         let (name_buf, name_len) = Self::format_smmu_name(self.phys_reg_base);
         let op_mode = SmmuEnv::boot_option_smmu_mode(Some(self.phys_reg_base));
 
@@ -919,7 +1429,7 @@ impl SmmuV3 {
             return Err(Status::NO_RESOURCES);
         };
 
-        // SAFETY: `self` has not been published yet and we hold `self.lock`.
+        // SAFETY: `self` has not been published yet and the caller holds `self.lock`.
         unsafe {
             let st = &mut *self.init_state.get();
             st.name_buf = name_buf;
@@ -927,31 +1437,15 @@ impl SmmuV3 {
             st.op_mode = op_mode;
             st.page0 = page0;
             st.page1 = page1;
+            st.off_at_boot = config.flags.contains(ArmSmmuV3Flags::OFF_AT_BOOT);
+            st.expected = ExpectedCaps::from_zbi(config);
         }
+        Ok(())
+    }
 
-        // If our mode is "disabled", don't go any further. We don't want to actually
-        // claim any hardware, or change any of the existing HW configuration (nor
-        // read its MMIO registers, which may be in an unpowered power domain).
-        if op_mode == ArmSmmuMode::Disabled {
-            return Ok(());
-        }
-
-        // Read and cache our ID registers. Check the version number to be sure we
-        // recognize the hardware.
-        let aidr = Aidr::read_from(&page0);
-        let idr0 = Idr0::read_from(&page0);
-        let idr1 = Idr1::read_from(&page0);
-        let idr3 = Idr3::read_from(&page0);
-        let idr5 = Idr5::read_from(&page0);
-
-        // SAFETY: `self` has not been published yet and we hold `self.lock`.
-        unsafe {
-            let st = &mut *self.init_state.get();
-            st.idr0 = idr0;
-            st.idr1 = idr1;
-            st.idr3 = idr3;
-        }
-
+    // Checks that the hardware is one this driver can use. Logs why if it is not.
+    fn check_supported(&self, ids: &IdRegs) -> Result<(), Status> {
+        let (aidr, idr0, idr1, idr5) = (ids.aidr(), ids.idr0(), ids.idr1(), ids.idr5());
         if aidr.arch_major_rev() != 0 {
             dprintf!(
                 INFO,
@@ -1026,22 +1520,58 @@ impl SmmuV3 {
             );
             return Err(Status::NOT_SUPPORTED);
         }
+        Ok(())
+    }
 
-        // The stream table covers as many stream ID bits as the hardware has, up to our own
-        // limit. Translation tables hold 48-bit output addresses, so that is the most we
-        // configure, whatever the hardware could do.
-        let sid_bits = idr1.sidsize().min(MAX_STREAM_ID_BITS);
-        const IPS_48_BITS: u32 = 5;
-        let ips = idr5.oas().min(IPS_48_BITS);
-        // SAFETY: `self` has not been published yet and we hold `self.lock`.
-        unsafe {
-            let st = &mut *self.init_state.get();
-            st.sid_bits = sid_bits;
-            st.ips = ips;
+    // The constant second doubleword of every stream table entry, for this hardware.
+    fn ste_dw1_for(ids: &IdRegs) -> SteDw1 {
+        SteDw1::driver_constant(
+            ids.idr0().stall_model() == IDR0_STALL_MODEL_BOTH,
+            ids.idr1().attr_perms_ovr() != 0,
+            ids.idr1().attr_types_ovr() != 0,
+        )
+    }
+
+    // For an instance which is powered at boot: says so if the hardware is not what the boot
+    // data expected, and no more. The hardware has been read before anything could act on the
+    // expected values, so nothing can have behaved inconsistently, and being strict here would
+    // only get in the way of bringing a new system up.
+    fn log_expected_at_boot(&self, ids: &IdRegs) {
+        let expected = self.init_state().expected;
+        if let Some(sid_bits) = expected.sid_bits
+            && compare_expected_sid_bits(sid_bits, ids.idr1().sidsize()) != ExpectedMatch::Equal
+        {
+            dprintf!(
+                INFO,
+                "WARNING: {} has {} stream ID bits; the boot data expected {}. Using the \
+                 hardware's.\n",
+                self.name(),
+                ids.idr1().sidsize(),
+                sid_bits
+            );
         }
+        if let Some(ovr) = expected.attr_perms_ovr
+            && compare_expected_flag(ovr, ids.idr1().attr_perms_ovr() != 0) != ExpectedMatch::Equal
+        {
+            dprintf!(
+                INFO,
+                "WARNING: {} has SMMU_IDR1.ATTR_PERMS_OVR == {}; the boot data expected {}. Using \
+                 the hardware's.\n",
+                self.name(),
+                ids.idr1().attr_perms_ovr(),
+                ovr as u32
+            );
+        }
+    }
 
-        // Work out which interrupt vectors we have been given.
-        let combined = (config.flags & ZBI_ARM_SMMU_V3_FLAGS_COMBINED_IRQ) != 0;
+    /// Works out which interrupt vectors we have been given and populates `self.irq_cookies`.
+    ///
+    /// # Safety
+    ///
+    /// `self` must not yet be published to `INSTANCES`, the caller must hold `self.lock`, and no
+    /// interrupt handler for `self` may be registered yet.
+    unsafe fn init_vectors(&self, config: &DcfgArmSmmuV3Driver) -> Result<(), Status> {
+        let combined = config.flags.contains(ArmSmmuV3Flags::COMBINED_IRQ);
         let mut vectors = [IrqVector::default(); NUM_IRQS];
         vectors[0] = IrqVector {
             irq_def: IrqDef::from_zbi(config.eventq_irq),
@@ -1065,85 +1595,36 @@ impl SmmuV3 {
                     INFO,
                     "{} : Invalid IRQ flags ({:#04x}) for IRQ num {:#04x}\n",
                     self.name(),
-                    vec.irq_def.flags,
+                    vec.irq_def.flags.bits(),
                     vec.irq_def.num
                 );
                 return Err(Status::INVALID_ARGS);
             }
         }
-        // SAFETY: `self` has not been published yet, we hold `self.lock`, and no interrupt
-        // handler has been registered, so nothing else can be reading the cookies.
+        // SAFETY: `self` has not been published yet, the caller holds `self.lock`, and no
+        // interrupt handler has been registered, so nothing else can be reading the cookies.
         unsafe {
             let cookies = &mut *self.irq_cookies.get();
             for (cookie, vec) in cookies.iter_mut().zip(vectors.iter()) {
                 *cookie = IrqCookie { smmu: core::ptr::from_ref(self), sources: vec.sources };
             }
         }
+        ksync::lock!(let mut irq_guard = self.lock_irq_lock());
+        *irq_guard.as_mut().irqs_mut() = vectors;
+        Ok(())
+    }
 
-        // Allocate everything the hardware will read or write: the stream table, the pool of
-        // context descriptors, and the two queues. None of it is visible to the hardware until
-        // we program its address further down.
-        // Where the hardware supports attribute overrides (`SMMU_IDR1.ATTR_TYPES_OVR`) and the
-        // bootloader left the SMMU disabled (`SMMUEN == 0`) with non-aborting `SMMU_GBPA`
-        // overrides, carry those bypass attributes into `SteDw1` so bypassing streams (handoff and
-        // passthru) keep the coherent attributes the bootloader gave them once `SMMU_CR0.SMMUEN`
-        // is enabled:
-        // - When `MTCFG != 0`, copy `MTCFG`, `MemAttr`, `ALLOCCFG`, and `SHCFG` as a set.
-        // - When `MTCFG == 0`, copy `ALLOCCFG` if its override-enable bit (`0b1000`, IHI 0070H.a
-        //   section 5.2) is set, and copy `SHCFG` if `SHCFG != 0b00` (e.g. Outer or Inner
-        //   Shareable). Do not copy `SHCFG == 0b00` when `MTCFG == 0`: in SMMUv3 `SHCFG == 0b00`
-        //   encodes Non-shareable (whereas "use incoming" is `0b01`, `STE_SHCFG_INCOMING`), and
-        //   `SMMU_GBPA` commonly resets to `0x0000_0000`, so copying `0b00` would clobber
-        //   `STE_SHCFG_INCOMING` to Non-shareable on untouched hardware.
-        let stall_disable = idr0.stall_model() == IDR0_STALL_MODEL_BOTH;
-        let mut ste_dw1 = SteDw1::driver_constant(
-            stall_disable,
-            idr1.attr_perms_ovr() != 0,
-            idr1.attr_types_ovr() != 0,
-        );
-        if idr1.attr_types_ovr() != 0 && Cr0::read_from(&page0).smmuen() == 0 {
-            // An in-progress bootloader `SMMU_GBPA` update must settle before we sample it.
-            if !poll_until(|| Gbpa::read_from(&page0).update() == 0) {
-                panic!(
-                    "{} : SMMU_GBPA update did not complete (SMMU_GBPA {:#x})",
-                    self.name(),
-                    Gbpa::read_from(&page0).reg_value()
-                );
-            }
-            let gbpa = Gbpa::read_from(&page0);
-            if gbpa.abort() == 0 {
-                if gbpa.mtcfg() != 0 {
-                    ste_dw1
-                        .set_mtcfg(gbpa.mtcfg() as u64)
-                        .set_memattr(gbpa.memattr() as u64)
-                        .set_alloccfg(gbpa.alloccfg() as u64)
-                        .set_shcfg(gbpa.shcfg() as u64);
-                } else {
-                    if (gbpa.alloccfg() & GBPA_ALLOCCFG_OVR) != 0 {
-                        ste_dw1.set_alloccfg(gbpa.alloccfg() as u64);
-                    }
-                    if gbpa.shcfg() != GBPA_SHCFG_NON_SHAREABLE {
-                        ste_dw1.set_shcfg(gbpa.shcfg() as u64);
-                    }
-                }
-            }
-        }
-        guard.as_mut().stream_table_mut().init(
-            sid_bits,
-            idr0.st_level() != IDR0_ST_LEVEL_LINEAR,
-            ste_dw1,
-        )?;
-        guard.as_mut().context_table_mut().init()?;
-        guard.as_mut().available_ctxs_mut().set_lowest_n_bits(MAX_CONTEXTS);
+    // Allocates the two queues, whose sizes come from the ID registers.
+    fn init_queues(&self, ids: &IdRegs) -> Result<(), Status> {
+        let st = self.init_state();
         // The queues allocate their memory here, before `irq_lock` is taken: it is a spinlock,
         // and the PMM cannot be called with one held.
         let mut event_queue = EventQueue::new();
-        event_queue.init(page0, page1, idr1.eventqs(), idr0.cohacc() != 0)?;
+        event_queue.init(st.page0, st.page1, ids.idr1().eventqs(), ids.idr0().cohacc() != 0)?;
         let mut cmdq = CommandQueue::new();
-        cmdq.init(page0, idr1.cmdqs())?;
+        cmdq.init(st.page0, ids.idr1().cmdqs())?;
         {
             ksync::lock!(let mut irq_guard = self.lock_irq_lock());
-            *irq_guard.as_mut().irqs_mut() = vectors;
             // This replaces an empty placeholder, so nothing is freed under the lock.
             *irq_guard.as_mut().event_queue_mut() = event_queue;
         }
@@ -1151,71 +1632,76 @@ impl SmmuV3 {
             ksync::lock!(let mut cmdq_guard = self.lock_cmdq_lock());
             *cmdq_guard.as_mut().cmdq_mut() = cmdq;
         }
+        Ok(())
+    }
 
-        // Go over the list of "handoff stream IDs" passed to us and adopt them: give them
-        // stream table entries which bypass translation, so that devices the bootloader left
-        // running (a display scanning out a splash screen, say) keep running when we enable
-        // the SMMU. Unlike SMMUv2, we cannot keep the bootloader's own configuration: the
-        // stream table base can only be changed with the SMMU disabled, and so adoption only
-        // preserves a stream which was bypassing.
-        if (config.handoff_stream_id_cnt as usize) > config.handoff_stream_ids.len() {
-            dprintf!(
-                INFO,
-                "WARNING: {} handoff_stream_id_cnt ({}) exceeds max ({}); clamping\n",
-                self.name(),
-                config.handoff_stream_id_cnt,
-                config.handoff_stream_ids.len()
-            );
+    /// Starts the event worker and registers our interrupt handlers, with their lines masked.
+    /// This happens once, at boot, whether or not the hardware has power: the handlers stay
+    /// registered across power cycles, and only the masks change.
+    ///
+    /// # Safety
+    ///
+    /// - `self` must be pinned in place for the lifetime of the worker, and `teardown()` must stop
+    ///   `event_worker` before `self` is dropped.
+    /// - `event_worker` must be in the `Stopped` state with no concurrent `start`/`stop` calls.
+    /// - `irq_cookies` must already be initialized (via `init_vectors`).
+    unsafe fn start_event_handling(&self) -> Result<(), Status> {
+        // The event queue interrupt handler hands its work to this DPC-backed worker.
+        // SAFETY: Guaranteed by the caller's preconditions above.
+        unsafe {
+            self.event_worker.start(event_worker_thunk, core::ptr::from_ref(self).cast());
         }
-        let handoff_cnt =
-            (config.handoff_stream_id_cnt as usize).min(config.handoff_stream_ids.len());
-        let mut adopted_any = false;
-        for &id in &config.handoff_stream_ids[..handoff_cnt] {
-            match self.adopt_stream_ids(&mut guard, id, sid_bits) {
-                Ok(()) => {
-                    adopted_any = true;
-                    dprintf!(
-                        INFO,
-                        "{} : Adopted early-init stream ID set {:#018x}\n",
-                        self.name(),
-                        id
-                    );
-                }
-                Err(status) => {
-                    dprintf!(
-                        INFO,
-                        "WARNING: {} is ignoring early init stream ID set {:#018x} (err = {})\n",
-                        self.name(),
-                        id,
-                        status.into_raw()
-                    );
-                }
-            }
-        }
+        self.register_irqs()
+    }
 
-        // Now bring up the hardware (section 3.11 of the specification).
-        //
-        // Start by disabling everything. While the SMMU is disabled, transactions are governed
-        // by GBPA: let them bypass if a handoff device is running, and abort them otherwise.
-        // Everything which is not a handoff stream is locked down once the SMMU is enabled.
-        if Cr0::read_from(&page0).smmuen() != 0 {
-            dprintf!(
-                INFO,
-                "{} : was left enabled by the bootloader; its configuration is being replaced\n",
-                self.name()
-            );
-        }
-        self.write_gbpa(if adopted_any { GbpaPolicy::BypassForHandoff } else { GbpaPolicy::Abort });
+    // Makes the hardware dispose of every transaction by `policy`, with translation, both
+    // queues and both interrupt sources off. The caller holds `cmdq_lock`.
+    //
+    // GBPA is written first: if the SMMU is enabled, clearing `SMMUEN` puts GBPA in charge,
+    // and it must say what we want by then.
+    fn quiesce(&self, policy: GbpaPolicy) {
+        self.write_gbpa(policy);
         self.write_cr0(Cr0::from_value(0));
-        let mut irq_ctrl = IrqCtrl::from_value(0);
-        self.write_irq_ctrl(irq_ctrl);
+        self.write_irq_ctrl(IrqCtrl::from_value(0));
+    }
+
+    // `SMMU_CR0` with the command queue enabled and nothing else.
+    fn cr0_cmdq_only(ids: &IdRegs) -> Cr0 {
+        let mut cr0 = Cr0::from_value(0);
+        cr0.set_cmdqen(1);
+        if ids.idr0().ats() != 0 {
+            // We never set `STE.EATS`, so no stream may use ATS. Without this check, a
+            // Translated request from an endpoint would skip the stream table altogether
+            // (section 6.3.9). It is set before the caches are emptied because the SMMU may
+            // cache it with its configuration.
+            cr0.set_atschk(1);
+        }
+        cr0
+    }
+
+    // Programs the hardware, which `quiesce` has just left disabled, from what the driver
+    // holds, and enables it. Used at boot and after every power-on.
+    //
+    // Nothing here is read back from the hardware in order to be restored. Every register is
+    // either a constant, or computed from the stream table and the queues as they are in
+    // memory. The hardware may have lost all its state since the driver last used it, or none.
+    //
+    // The caller holds `lock` and `cmdq_lock`. On failure the hardware is left disabled, and
+    // aborting every transaction.
+    fn bring_up(
+        &self,
+        guard: &Pin<&mut SmmuV3LockGuard<'_>>,
+        cmdq_guard: &mut Pin<&mut SmmuV3CmdqLockGuard<'_>>,
+    ) -> Result<(), Status> {
+        let page0 = self.page0();
+        let ids = guard.id_regs().expect("the hardware has been probed");
 
         // We take wired interrupts only. Where the hardware can also send MSIs, it sends one
         // for an interrupt source whose MSI address is not zero, by writing to that address.
         // The addresses reset to unknown values, and a bootloader may have left its own, so
         // clear them while the sources are disabled (section 6.3.21): otherwise every event
         // and global error would have the SMMU write to memory we did not choose.
-        if idr0.msi() != 0 {
+        if ids.idr0().msi() != 0 {
             GerrorIrqCfg0::from_value(0).write_to(&page0);
             EventqIrqCfg0::from_value(0).write_to(&page0);
         }
@@ -1227,7 +1713,8 @@ impl SmmuV3 {
         if stale.reg_value() != GerrorN::read_from(&page0).reg_value() {
             dprintf!(
                 INFO,
-                "{} : acknowledging global error(s) left by the bootloader (GERROR = {:#010x})\n",
+                "{} : acknowledging global error(s) left from before it was set up (GERROR \
+                 = {:#010x})\n",
                 self.name(),
                 stale.reg_value()
             );
@@ -1247,7 +1734,7 @@ impl SmmuV3 {
             .write_to(&page0);
 
         let mut cr2 = Cr2::from_value(0);
-        if idr0.btm() != 0 {
+        if ids.idr0().btm() != 0 {
             // Private TLB maintenance: don't listen to system-wide broadcasts (`RES0` when
             // `SMMU_IDR0.BTM == 0`).
             cr2.set_ptm(1);
@@ -1258,88 +1745,71 @@ impl SmmuV3 {
 
         guard.stream_table().base_reg().write_to(&page0);
         guard.stream_table().cfg_reg().write_to(&page0);
-        {
-            ksync::lock!(let mut cmdq_guard = self.lock_cmdq_lock());
-            cmdq_guard.as_mut().cmdq_mut().program();
-        }
+        // Each queue's indices go back to zero, in the hardware and in what we keep of them.
+        cmdq_guard.as_mut().cmdq_mut().program();
         {
             ksync::lock!(let mut irq_guard = self.lock_irq_lock());
             irq_guard.as_mut().event_queue_mut().program();
+            *irq_guard.as_mut().event_ring_len_mut() = 0;
+            *irq_guard.as_mut().event_overflowed_mut() = false;
         }
-
-        // From here on, a failure must be undone with `disable_hardware`.
-        *guard.as_mut().hw_enabled_mut() = true;
 
         // Enable the command queue, and use it to give the configuration and TLB caches a
-        // well defined (empty) starting state.
-        let mut cr0 = Cr0::from_value(0);
-        cr0.set_cmdqen(1);
-        if idr0.ats() != 0 {
-            // We never set `STE.EATS`, so no stream may use ATS. Without this check, a
-            // Translated request from an endpoint would skip the stream table altogether
-            // (section 6.3.9). It is set before the caches are emptied below because the SMMU
-            // may cache it with its configuration.
-            cr0.set_atschk(1);
-        }
+        // well defined (empty) starting state. What they hold at reset is IMPLEMENTATION
+        // SPECIFIC (section 3.11); and if the hardware did not lose power since we last used
+        // it, they hold entries for whatever has been unmapped in the meantime.
+        let mut cr0 = Self::cr0_cmdq_only(&ids);
         self.write_cr0(cr0);
-        self.issue_cmds([Cmd::cfgi_all(), Cmd::tlbi_nsnh_all()], true);
+        self.issue_cmds_locked(cmdq_guard, [Cmd::cfgi_all(), Cmd::tlbi_nsnh_all()], true);
 
-        // Enable the event queue, then the interrupts which report on it and on global errors.
+        // Enable the event queue, then the interrupts which report on it and on global errors:
+        // the sources in the SMMU first, then our lines at the interrupt controller, which is
+        // the order they were always enabled in.
         cr0.set_eventqen(1);
         self.write_cr0(cr0);
-        // The event queue interrupt handler hands its work to this DPC-backed worker.
-        // SAFETY: `self` is pinned on the heap, and `teardown` stops the worker before `self`
-        // can be dropped. Only `init` and `teardown` start and stop it, and never concurrently.
-        unsafe {
-            self.event_worker.start(event_worker_thunk, core::ptr::from_ref(self).cast());
-        }
-        self.register_irqs()?;
+        let mut irq_ctrl = IrqCtrl::from_value(0);
         irq_ctrl.set_eventq_irqen(1).set_gerror_irqen(1);
         self.write_irq_ctrl(irq_ctrl);
-        {
-            ksync::lock!(let irq_guard = self.lock_irq_lock());
-            for vec in irq_guard.irqs().iter().filter(|v| v.registered) {
+        let unmasked = {
+            ksync::lock!(let mut irq_guard = self.lock_irq_lock());
+            // The handlers may use the registers from here on.
+            *irq_guard.as_mut().irq_live_mut() = true;
+            *irq_guard.as_mut().eventq_masked_mut() = false;
+            let mut result = Ok(());
+            for idx in 0..NUM_IRQS {
+                let vec = irq_guard.irqs()[idx];
+                if !vec.registered {
+                    continue;
+                }
                 if let Err(status) = SmmuEnv::unmask_interrupt(vec.irq_def.num) {
-                    dprintf!(
-                        INFO,
-                        "{} : Failed to unmask IRQ {:#04x}\n",
-                        self.name(),
-                        vec.irq_def.num
-                    );
-                    return Err(status);
+                    *irq_guard.as_mut().irq_live_mut() = false;
+                    for prev in irq_guard.irqs()[..idx].iter().filter(|v| v.registered) {
+                        let _ = SmmuEnv::mask_interrupt(prev.irq_def.num);
+                    }
+                    result = Err((status, vec.irq_def.num));
+                    break;
                 }
             }
+            result
+        };
+        if let Err((status, num)) = unmasked {
+            dprintf!(INFO, "{} : Failed to unmask IRQ {:#04x}\n", self.name(), num);
+            // `SMMUEN` has not been set yet.
+            self.shut_down_registers(cmdq_guard, None);
+            // "Disabled" must not mean "bypassing": at boot, with a handoff device running,
+            // GBPA was left letting everything through for the SMMU to be enabled under. It is
+            // not going to be. (The handoff device loses its DMA with that, as it would have
+            // with any other failure to set up the SMMU it is behind.)
+            self.write_gbpa(GbpaPolicy::Abort);
+            return Err(status);
         }
-
-        // Reserve our registers only once every fallible initialization step has succeeded.
-        SmmuEnv::root_resource_filter_add_deny_region(
-            self.phys_reg_base,
-            SMMU_V3_REG_FRAME_SIZE,
-            ZX_RSRC_KIND_MMIO,
-        );
 
         // Finally, enable the SMMU. From this point on, the stream table decides what happens
         // to every transaction: handoff streams bypass, and everything else is aborted until a
         // BTI is created for it.
         cr0.set_smmuen(1);
         self.write_cr0(cr0);
-
-        // Should the SMMU ever be disabled again, do not let that open a bypass.
-        self.write_gbpa(GbpaPolicy::Abort);
-
-        dprintf!(
-            INFO,
-            "{} : enabled in {} mode (v3.{}, {} stream ID bits, {}-level stream table, {}-bit \
-             ASIDs{}{})\n",
-            self.name(),
-            if op_mode == ArmSmmuMode::Enforced { "enforced" } else { "passthru" },
-            aidr.arch_minor_rev(),
-            sid_bits,
-            if guard.stream_table().is_two_level() { 2 } else { 1 },
-            if idr0.asid16() != 0 { 16 } else { 8 },
-            if idr3.ril() != 0 { ", range invalidation" } else { "" },
-            if idr0.cohacc() != 0 { ", coherent" } else { "" }
-        );
+        *cmdq_guard.as_mut().hw_live_mut() = true;
         Ok(())
     }
 
@@ -1445,18 +1915,437 @@ impl SmmuV3 {
         }
     }
 
-    /// Disables the SMMU, its queues, and its interrupt sources, if `init` enabled them. After
-    /// this the hardware no longer reads or writes any memory of ours.
-    fn disable_hardware(&self, guard: &mut Pin<&mut SmmuV3LockGuard<'_>>) {
-        if !*guard.hw_enabled() {
+    // Stops translation on hardware which is enabled, and waits until nothing is still using
+    // what it had cached. Both queues are left up. The caller holds `cmdq_lock`, and has seen
+    // to it that GBPA says "abort".
+    fn stop_translation(&self, cmdq_guard: &mut Pin<&mut SmmuV3CmdqLockGuard<'_>>, ids: &IdRegs) {
+        // `SMMUEN` is cleared by itself. Once the hardware acknowledges it, every new
+        // transaction is disposed of by GBPA, no stream table entry or translation table is
+        // read for one, and nothing more is added to any cache (section 6.3.9.6).
+        let mut cr0 = Self::cr0_cmdq_only(ids);
+        cr0.set_eventqen(1);
+        self.write_cr0(cr0);
+
+        // That says nothing of transactions which were already under way: they may go on
+        // using what the caches held for them. So empty the caches and wait: a `CMD_SYNC`
+        // after an invalidation completes only once every transaction which used what was
+        // invalidated has completed and the event records they caused are visible (section
+        // 4.7.3). This also completes every command issued before it, batches issued without
+        // a `CMD_SYNC` of their own included (section 3.19).
+        self.issue_cmds_locked(cmdq_guard, [Cmd::cfgi_all(), Cmd::tlbi_nsnh_all()], true);
+    }
+
+    // Disables the SMMU, its queues, and its interrupt sources, if they are in use. After this
+    // the hardware no longer reads or writes any memory of ours. `ids` is what the hardware
+    // was found to be, if it ever was.
+    fn disable_hardware(&self, ids: Option<IdRegs>) {
+        ksync::lock!(let mut cmdq_guard = self.lock_cmdq_lock());
+        if *cmdq_guard.hw_live() {
+            // Live hardware is translating.
+            self.shut_down_registers(&mut cmdq_guard, ids.as_ref());
+        }
+    }
+
+    // Turns off both interrupt sources, both queues and translation, and stops every path of
+    // the driver from touching a register. Returns the number of event records which were
+    // still waiting, and are dropped. The caller holds `cmdq_lock`.
+    //
+    // `translating` is the hardware's ID registers if `SMMU_CR0.SMMUEN` may be set. Translation
+    // is then stopped first, by itself (`stop_translation`): each field of `SMMU_CR0` takes
+    // effect when it likes (section 6.3.9), and `ATSCHK` going before `SMMUEN` would let a
+    // Translated request through with the stream table not consulted. (GBPA has said "abort"
+    // since the hardware was enabled, so clearing `SMMUEN` opens nothing.)
+    //
+    // Nothing here waits for the hardware to stop producing event records, and nothing loops:
+    // what the event queue holds is counted once, under `irq_lock`. A caller which must not
+    // lose records has stopped the event queue and emptied it first (`prepare_power_off`).
+    fn shut_down_registers(
+        &self,
+        cmdq_guard: &mut Pin<&mut SmmuV3CmdqLockGuard<'_>>,
+        translating: Option<&IdRegs>,
+    ) -> usize {
+        if let Some(ids) = translating {
+            self.stop_translation(cmdq_guard, ids);
+        }
+        self.write_irq_ctrl(IrqCtrl::from_value(0));
+        let dropped = {
+            ksync::lock!(let mut irq_guard = self.lock_irq_lock());
+            // Our lines are masked from here on. An interrupt line of hardware which has lost
+            // power is not something to listen to.
+            for vec in irq_guard.irqs().iter().filter(|v| v.registered) {
+                let _ = SmmuEnv::mask_interrupt(vec.irq_def.num);
+            }
+            let mut dropped = *irq_guard.event_ring_len();
+            if *irq_guard.irq_live() {
+                dropped += irq_guard.event_queue().waiting() as usize;
+            }
+            *irq_guard.as_mut().event_ring_len_mut() = 0;
+            *irq_guard.as_mut().event_overflowed_mut() = false;
+            *irq_guard.as_mut().eventq_masked_mut() = false;
+            *irq_guard.as_mut().irq_live_mut() = false;
+            dropped
+        };
+        self.write_cr0(Cr0::from_value(0));
+        *cmdq_guard.as_mut().hw_live_mut() = false;
+        dropped
+    }
+
+    /// Prepares this instance for losing power: makes the hardware abort every transaction,
+    /// finishes what it has in progress, and stops the driver from using its registers. On
+    /// return the instance may be powered off.
+    ///
+    /// For power control to work as intended, **every cooperating driver must really have
+    /// stopped its device's DMA before this is called**, and must not start it again until
+    /// `reinit_after_power_on` has returned; devices on handoff streams included. From here
+    /// until then every transaction is aborted, and a device which is still doing DMA has its
+    /// transactions fail. That is a failure of whoever was to stop it. It relaxes nothing
+    /// about what is defended against: a hostile or buggy driver may make its device issue
+    /// transactions at any moment, and none of it gets through. Such a driver is just not owed
+    /// working DMA meanwhile. Nothing here waits for a device to stop.
+    ///
+    /// Everything a BTI's holder can do keeps working afterwards, on memory alone: BTIs can be
+    /// created and closed, memory pinned and unpinned, quarantines released. The hardware is
+    /// given the result by `reinit_after_power_on`.
+    ///
+    /// Calling this again before `reinit_after_power_on` does nothing, and in particular
+    /// touches no register: the power may be gone by then. Must be called from thread context
+    /// with no lock held.
+    pub fn prepare_power_off(&self) -> Result<(), Status> {
+        ksync::lock!(let mut power_guard = self.lock_power_lock());
+        if *power_guard.power_state() != PowerState::On {
+            return Ok(());
+        }
+        if self.op_mode() == ArmSmmuMode::Disabled {
+            // We never programmed it. All there is to do is to stop looking at it.
+            *power_guard.as_mut().power_state_mut() = PowerState::Off;
+            return Ok(());
+        }
+        let ids = {
+            ksync::lock!(let guard = self.lock_lock());
+            guard.id_regs().expect("an instance which is on has been probed")
+        };
+
+        {
+            ksync::lock!(let mut cmdq_guard = self.lock_cmdq_lock());
+            // First, abort everything. GBPA has said "abort" since `init`; it is written again
+            // so that clearing `SMMUEN` does not depend on that having stayed so. Then
+            // translation is stopped, and whatever was under way waited out.
+            self.write_gbpa(GbpaPolicy::Abort);
+            self.stop_translation(&mut cmdq_guard, &ids);
+            // Only now, and under the same hold of the lock, do commands start to be dropped.
+            // The hardware reads no table and holds nothing cached, so whatever a BTI changes
+            // from here on has nothing to invalidate. Had this come any earlier, a BTI could
+            // have unmapped and freed a page with its invalidation dropped while a transaction
+            // already under way still used the TLB entry for it.
+            *cmdq_guard.as_mut().hw_live_mut() = false;
+
+            // Stop the event queue. Once this is acknowledged the hardware writes no more
+            // records (section 6.3.9.4), so what the queue holds is fixed, and at most its
+            // size, however hard a device behind it is trying.
+            self.write_cr0(Self::cr0_cmdq_only(&ids));
+        }
+
+        // What the records lead to is state we keep in memory (a BTI aborted for what its
+        // device did, a fault noted) and must not be lost with the power, so handle them now,
+        // as the event worker would. This ends: nothing is being added. A BTI which acts on a
+        // record changes memory only; its commands are dropped, which the above made right.
+        self.process_events();
+
+        // Then stop: interrupts, the command queue, and every path of ours which touches a
+        // register.
+        let dropped = {
+            ksync::lock!(let mut cmdq_guard = self.lock_cmdq_lock());
+            self.shut_down_registers(&mut cmdq_guard, None)
+        };
+        if dropped != 0 {
+            // The event queue was stopped and then emptied, so there should be none.
+            dprintf!(
+                INFO,
+                "{} : WARNING - {} event(s) were dropped as it was prepared for power-off.\n",
+                self.name(),
+                dropped
+            );
+        }
+        *power_guard.as_mut().power_state_mut() = PowerState::Off;
+        dprintf!(INFO, "{} : prepared for power-off\n", self.name());
+        Ok(())
+    }
+
+    /// Brings this instance, which has just been given power, from whatever state its hardware
+    /// is in to the state the driver's tables describe.
+    ///
+    /// The hardware is not assumed to have lost its state, nor to have kept it, and no register
+    /// is read to find out which: it is safed, programmed from scratch and its caches emptied
+    /// every time. So this is also what undoes a `prepare_power_off` after which the power was
+    /// not removed.
+    ///
+    /// The first thing done to the hardware is to make it abort every transaction. Until that
+    /// write has taken effect, what a device behind it can do is not ours to decide: an SMMU
+    /// whose `SMMU_GBPA.ABORT` resets to 0 lets every transaction bypass from the moment it is
+    /// powered (section 3.11). Whoever sequences power must keep the devices behind such an
+    /// SMMU from doing DMA until this has returned, by keeping them without power or in reset.
+    ///
+    /// Drivers which cooperate must not have started their devices' DMA again before this
+    /// returns (see `prepare_power_off`): until the SMMU is enabled at the very end, every
+    /// transaction is aborted.
+    ///
+    /// Returns `BAD_STATE` if the instance is not off as far as the driver knows. For an
+    /// instance which was off at boot, the first call also finds out what the hardware is, and
+    /// can fail with `NOT_SUPPORTED` or `NO_MEMORY`; the hardware is then left aborting every
+    /// transaction, and the call can be made again. Must be called from thread context with no
+    /// lock held.
+    ///
+    /// Under [`SmmuMmio`]'s capability-token trust boundary, the caller must ensure that the
+    /// SMMU's power domain is powered, clocked, and out of reset before calling this function so
+    /// that MMIO accesses do not trap.
+    pub fn reinit_after_power_on(&self) -> Result<(), Status> {
+        {
+            ksync::lock!(let mut power_guard = self.lock_power_lock());
+            let first = match *power_guard.power_state() {
+                PowerState::On => {
+                    // If the power really was cut without `prepare_power_off`, whatever was in
+                    // progress was not completed first, and the caller has a bug worth hearing of.
+                    // Once: a caller which has it wrong has it wrong every time.
+                    if !*power_guard.reinit_while_on_logged() {
+                        *power_guard.as_mut().reinit_while_on_logged_mut() = true;
+                        dprintf!(
+                            INFO,
+                            "{} : WARNING - asked to re-initialize, but it was never prepared for \
+                             power-off.\n",
+                            self.name()
+                        );
+                    }
+                    return Err(Status::BAD_STATE);
+                }
+                PowerState::NotProbed => true,
+                PowerState::Off => false,
+            };
+            if self.op_mode() == ArmSmmuMode::Disabled {
+                // Match `init()`: a disabled instance is never driven by the kernel and its MMIO
+                // registers are not touched here.
+                *power_guard.as_mut().power_state_mut() = PowerState::On;
+                return Ok(());
+            }
+            let page0 = self.page0();
+            // No BTI is created or shut down, and no event is dispatched, while the hardware's
+            // view is rebuilt.
+            ksync::lock!(let mut guard = self.lock_lock());
+
+            // Safe the hardware, before anything else is done to it or asked of it. These three
+            // registers are where they are on every SMMUv3, so this needs nothing from the ID
+            // registers.
+            {
+                ksync::lock!(let _cmdq_guard = self.lock_cmdq_lock());
+                // For the log only; nothing depends on what this reads. An SMMU which is found
+                // letting transactions bypass was doing so from the moment it was powered.
+                if Gbpa::read_from(&page0).abort() == 0 && !*power_guard.reset_bypass_logged() {
+                    *power_guard.as_mut().reset_bypass_logged_mut() = true;
+                    dprintf!(
+                        INFO,
+                        "{} : WARNING - was found bypassing (SMMU_GBPA.ABORT == 0) when \
+                         re-initialized. Devices behind it must be kept from DMA until it has \
+                         been.\n",
+                        self.name()
+                    );
+                }
+                self.quiesce(GbpaPolicy::Abort);
+            }
+
+            // Look at what the hardware is. `cmdq_lock` is not held for this: making BTIs fit the
+            // hardware takes their locks, which come before it. A command issued meanwhile is
+            // dropped, as it has been since the instance was last on.
+            let ids = IdRegs::read(&page0);
+            match *guard.id_regs() {
+                Some(cached) => self.assert_ids_unchanged(&cached, &ids),
+                None => {
+                    self.probe_first(&mut guard, &ids)?;
+                    // It has been seen, and everything fits it, whatever becomes of the rest of
+                    // this call: from here on it is an instance which is off, like any other.
+                    *power_guard.as_mut().power_state_mut() = PowerState::Off;
+                }
+            }
+
+            // Program it and enable it. `cmdq_lock` is held from here until the hardware is live,
+            // so a command issued by another thread either was dropped before this point, in which
+            // case the stores it follows precede the invalidation of every cache in `bring_up`, or
+            // waits and is issued to live hardware.
+            {
+                ksync::lock!(let mut cmdq_guard = self.lock_cmdq_lock());
+                self.bring_up(&guard, &mut cmdq_guard)?;
+            }
+            *power_guard.as_mut().power_state_mut() = PowerState::On;
+            if first {
+                self.log_enabled(&guard, &ids, self.caps());
+            } else {
+                dprintf!(INFO, "{} : re-initialized after power-on\n", self.name());
+            }
+        }
+        // The event queue's interrupt is raised when the queue stops being empty. A record
+        // written between the queue being enabled and its interrupt being enabled raised none,
+        // and with it sitting there no later record would either. Schedule once lock-free.
+        self.event_worker.schedule();
+        Ok(())
+    }
+
+    // Checks that the ID registers read as they did when the hardware was first looked at.
+    fn assert_ids_unchanged(&self, cached: &IdRegs, now: &IdRegs) {
+        let difference = compare_id_regs(cached, now);
+        if difference == IdsDifference::None {
             return;
         }
-        // Restore GBPA to Abort before disabling `SMMUEN` so an init failure after setting
-        // `BypassForHandoff` (or a teardown) cannot leave the disabled SMMU bypassing all streams.
-        self.write_gbpa(GbpaPolicy::Abort);
-        self.write_cr0(Cr0::from_value(0));
-        self.write_irq_ctrl(IrqCtrl::from_value(0));
-        *guard.as_mut().hw_enabled_mut() = false;
+        // The ID registers describe fixed silicon, with one exception: `IDR0.STALL_MODEL`
+        // reads differently while Secure state has `SMMU_S_CR0.NSSTALLD` set (section 3.12),
+        // and Secure state's registers are lost with the power too. So on working hardware
+        // whose Secure firmware has restored its side they read the same after every power
+        // cycle. A difference means that Secure firmware had not done so when we were called
+        // (`NSSTALLD`, and nothing else, if `STALL_MODEL` is all that differs); or that the
+        // registers were read before the instance's power, clock or reset had settled; or that
+        // a different power domain was brought up, and these are the registers of an instance
+        // which is still off; or that the hardware or the bus returns bad data without
+        // reporting an error. Each is a bug in power sequencing or firmware, or a hardware
+        // fault, and none is a state to continue from: the stream table, the queues and every
+        // stream table entry (`S1STALLD` among its fields) were made for the capabilities we
+        // cached. The hardware is aborting every transaction at this point.
+        //
+        // Once a system's power sequencing is right, the chance of this panic in production is
+        // essentially nil.
+        panic!(
+            "{} : ID registers changed across a power cycle (IDR0 {:#010x} -> {:#010x}, \
+             IDR1 {:#010x} -> {:#010x}, IDR3 {:#010x} -> {:#010x}, IDR5 {:#010x} -> {:#010x}, \
+             AIDR {:#010x} -> {:#010x}). {}",
+            self.name(),
+            cached.idr0,
+            now.idr0,
+            cached.idr1,
+            now.idr1,
+            cached.idr3,
+            now.idr3,
+            cached.idr5,
+            now.idr5,
+            cached.aidr,
+            now.aidr,
+            if difference == IdsDifference::StallModelOnly {
+                "Only IDR0.STALL_MODEL differs: Secure firmware must restore SMMU_S_CR0.NSSTALLD \
+                 before the instance is re-initialized."
+            } else {
+                "It was re-initialized before it was ready, or is not the instance which was \
+                 powered."
+            }
+        );
+    }
+
+    // Finds out what the hardware is, for an instance which was off at boot and is being
+    // powered for the first time, and makes everything built so far fit it: the stream table,
+    // and the context descriptor of every BTI. The hardware is disabled and has read nothing.
+    //
+    // May be called again after a failure.
+    fn probe_first(
+        &self,
+        guard: &mut Pin<&mut SmmuV3LockGuard<'_>>,
+        ids: &IdRegs,
+    ) -> Result<(), Status> {
+        self.check_supported(ids)?;
+        let mut caps = HwCaps::from_ids(ids);
+        let expected = self.init_state().expected;
+
+        // Where the boot data said what the hardware would be, callers have been answered
+        // accordingly since boot, and what they see must not change now.
+        if let Some(sid_bits) = expected.sid_bits {
+            match compare_expected_sid_bits(sid_bits, ids.idr1().sidsize()) {
+                ExpectedMatch::Equal => {}
+                ExpectedMatch::HardwareBetter => {
+                    dprintf!(
+                        INFO,
+                        "{} : has {} stream ID bits; the boot data expected {}, and that stays the \
+                         limit.\n",
+                        self.name(),
+                        ids.idr1().sidsize(),
+                        sid_bits
+                    );
+                    caps.sid_bits = sid_bits.min(MAX_STREAM_ID_BITS);
+                }
+                ExpectedMatch::HardwareWorse => {
+                    // BTIs may have been created for stream IDs this hardware does not have.
+                    // The boot data is wrong and has to be fixed, rather than left for whoever
+                    // happens to read a log. It describes fixed silicon, so data which has been
+                    // right once is right on every boot: this fires the first time the instance
+                    // is powered during bring-up of a board, if it fires at all, and the chance
+                    // of it in production is essentially nil.
+                    panic!(
+                        "{} : has {} stream ID bits, fewer than the {} the boot data promised",
+                        self.name(),
+                        ids.idr1().sidsize(),
+                        sid_bits
+                    );
+                }
+            }
+        }
+        if let Some(ovr) = expected.attr_perms_ovr {
+            match compare_expected_flag(ovr, caps.forces_unprivileged) {
+                ExpectedMatch::Equal => {}
+                ExpectedMatch::HardwareBetter => {
+                    dprintf!(
+                        INFO,
+                        "{} : has SMMU_IDR1.ATTR_PERMS_OVR; the boot data expected it not to, and \
+                         pins which need it stay refused.\n",
+                        self.name()
+                    );
+                    // Only what callers are told. The stream table entries do force every
+                    // stream to unprivileged, since the hardware can (`ste_dw1_for`).
+                    caps.forces_unprivileged = false;
+                }
+                ExpectedMatch::HardwareWorse => {
+                    // Pins may have been accepted which this hardware cannot enforce: mappings
+                    // a device could read although they deny reading. As above: the boot data
+                    // is wrong and has to be fixed, it describes fixed silicon, and the chance
+                    // of this in production is essentially nil.
+                    panic!(
+                        "{} : lacks SMMU_IDR1.ATTR_PERMS_OVR, which the boot data promised",
+                        self.name()
+                    );
+                }
+            }
+        }
+
+        // The queues first: they are the only allocation left which the stream table does not
+        // depend on, and what follows them must not be left half done. Should this fail, or the
+        // next step, nothing has changed, and the call can be made again.
+        let queues_ready = {
+            ksync::lock!(let cmdq_guard = self.lock_cmdq_lock());
+            cmdq_guard.cmdq().is_initialized()
+        };
+        if !queues_ready {
+            self.init_queues(ids)?;
+        }
+        guard.as_mut().stream_table_mut().finalize(
+            caps.sid_bits,
+            ids.idr0().st_level() != IDR0_ST_LEVEL_LINEAR,
+            Self::ste_dw1_for(ids),
+        )?;
+
+        // Nothing can fail from here on: the stream table and the capabilities callers are
+        // told of change together.
+        self.caps.store(caps.pack(), Ordering::Release);
+        *guard.as_mut().id_regs_mut() = Some(*ids);
+        for bti in guard.bti_list().iter() {
+            bti.finalize_for_hw(caps.asid16, caps.ips, caps.sid_bits);
+            if caps.sid_bits < 32 && bti.stream_ids().iter().any(|sid| (sid >> caps.sid_bits) != 0)
+            {
+                // Only without an expected number of stream ID bits. No transaction can carry
+                // such an ID, so the BTI is harmless; it is also useless. The hardware is never
+                // told of its entries, nor sent a command which names them
+                // (`StreamGroup::cfgi_cmds`).
+                dprintf!(
+                    INFO,
+                    "{} : WARNING - BTI {:#x} names stream IDs beyond the {} bits this SMMU turned \
+                     out to have.\n",
+                    self.name(),
+                    bti.bti_id(),
+                    caps.sid_bits
+                );
+            }
+        }
+        Ok(())
     }
 
     fn register_irqs(&self) -> Result<(), Status> {
@@ -1482,7 +2371,7 @@ impl SmmuV3 {
                         "{} : Failed to configure IRQ num {:#04x} (flags {:#04x}, err {}). {}\n",
                         self.name(),
                         def.num,
-                        def.flags,
+                        def.flags.bits(),
                         status.into_raw(),
                         configure_failure_hint(status)
                     );
@@ -1495,7 +2384,7 @@ impl SmmuV3 {
                         "{} : Failed to mask IRQ num {:#04x} (flags {:#04x}, err {}).\n",
                         self.name(),
                         def.num,
-                        def.flags,
+                        def.flags.bits(),
                         status.into_raw()
                     );
                     return Err(status);
@@ -1515,7 +2404,7 @@ impl SmmuV3 {
                     "{} : Failed to register IRQ num {:#04x} (flags {:#04x}, err {}).\n",
                     self.name(),
                     def.num,
-                    def.flags,
+                    def.flags.bits(),
                     status.into_raw()
                 );
                 return Err(status);
@@ -1543,7 +2432,7 @@ impl SmmuV3 {
                          shutdown.",
                         self.name(),
                         def.num,
-                        def.flags,
+                        def.flags.bits(),
                         err.into_raw()
                     );
                 }
@@ -1560,6 +2449,8 @@ impl SmmuV3 {
     /// spinlock held (so not with `irq_lock`): the wait for the hardware sleeps with bounded
     /// backoff once it has lasted longer than the hardware normally takes (`utils::poll_until`).
     ///
+    /// While the hardware is not in use (`PowerState`), this does nothing.
+    ///
     /// A command queue error is fatal. It means either that this driver built a command the
     /// hardware rejects, or that the hardware cannot read the queue; in both cases the hardware
     /// has stopped consuming commands and no invalidation will ever complete again. So is the
@@ -1567,6 +2458,24 @@ impl SmmuV3 {
     /// invalidation has not completed cannot be released, so there is nothing to carry on with.
     pub(crate) fn issue_cmds<I: IntoIterator<Item = Cmd>>(&self, cmds: I, sync: bool) {
         ksync::lock!(let mut cmdq_guard = self.lock_cmdq_lock());
+        if !*cmdq_guard.hw_live() {
+            core::hint::cold_path();
+            // The hardware is without power, or disabled and about to be. It holds nothing to
+            // invalidate that it could use: every cache is emptied before it is enabled again
+            // (`bring_up`), after whatever store this command was to follow. See `PowerState`.
+            return;
+        }
+        self.issue_cmds_locked(&mut cmdq_guard, cmds, sync);
+    }
+
+    // As `issue_cmds`, for a caller which holds `cmdq_lock` and knows the command queue to be
+    // enabled.
+    fn issue_cmds_locked<I: IntoIterator<Item = Cmd>>(
+        &self,
+        cmdq_guard: &mut Pin<&mut SmmuV3CmdqLockGuard<'_>>,
+        cmds: I,
+        sync: bool,
+    ) {
         if let Err(err) = cmdq_guard.as_mut().cmdq_mut().issue(cmds, sync) {
             if err.timed_out {
                 // No test reaches this panic, or the ones in `write_cr0`, `write_irq_ctrl` and
@@ -1606,7 +2515,13 @@ impl SmmuV3 {
     fn handle_gerror_irq(&self) {
         let page0 = self.page0();
         let (gerror, active) = {
-            ksync::lock!(let _irq_guard = self.lock_irq_lock());
+            // The registers are only touched under `irq_lock`, and only while `irq_live`: a
+            // power transition clears that under the same lock before the hardware may lose
+            // power, so this cannot be reading a register as it goes.
+            ksync::lock!(let irq_guard = self.lock_irq_lock());
+            if !*irq_guard.irq_live() {
+                return;
+            }
             // An error is active while its bit differs between GERROR and GERRORN, and is
             // acknowledged by making them equal again.
             let gerror = Gerror::read_from(&page0);
@@ -1683,6 +2598,11 @@ impl SmmuV3 {
     fn handle_eventq_irq(&self) {
         {
             ksync::lock!(let mut irq_guard = self.lock_irq_lock());
+            if !*irq_guard.irq_live() {
+                core::hint::cold_path();
+                // Spurious: our lines are masked while the hardware is not in use.
+                return;
+            }
             self.fill_event_ring(&mut irq_guard);
             if *irq_guard.event_ring_len() == EVENT_RING_SIZE && !*irq_guard.eventq_masked() {
                 // More records may be waiting, and a device can produce them as fast as we can
@@ -1699,8 +2619,8 @@ impl SmmuV3 {
 
     /// Drains every record the interrupt handler has set aside and any still in the hardware's
     /// queue, dispatching each to its owning BTI in order. Runs in thread context under
-    /// `event_lock` so `event_worker`, `SmmuV3Bti::release_quarantine`, and `shutdown_bti` never
-    /// race mid-batch.
+    /// `event_lock` so `event_worker`, `SmmuV3Bti::release_quarantine`, `shutdown_bti`, and
+    /// `prepare_power_off` never race mid-batch.
     pub(crate) fn process_events(&self) {
         let _ = self.process_events_bounded(None);
     }
@@ -1746,7 +2666,7 @@ impl SmmuV3 {
             let mut unmask_err: Option<(u32, Status)> = None;
             {
                 ksync::lock!(let mut irq_guard = self.lock_irq_lock());
-                if !irq_guard.event_queue().is_initialized() {
+                if !irq_guard.event_queue().is_initialized() || !*irq_guard.irq_live() {
                     return false;
                 }
                 if *irq_guard.event_ring_len() == 0 {

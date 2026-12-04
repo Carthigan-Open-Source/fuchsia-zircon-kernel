@@ -26,7 +26,7 @@ use crate::arm_smmu::v3::registers::{
     Aidr, CmdqBase, CmdqCons, CmdqProd, Cr0, Cr0Ack, Cr1, Cr2, EventqBase, Gbpa, Gerror, GerrorN,
     Idr0, Idr1, Idr3, Idr5, IrqCtrl, StrtabBase, StrtabBaseCfg,
 };
-use crate::arm_smmu::v3::smmu::{INSTANCES, SmmuV3, SmmuV3InstanceLock};
+use crate::arm_smmu::v3::smmu::{INSTANCES, PowerState, SmmuV3, SmmuV3InstanceLock};
 use crate::arm_smmu::v3::smmu_bti::SmmuV3Bti;
 use crate::arm_smmu::v3::structures::{CdDw0, CdDw1, CdDw3, SteDw0, SteDw1};
 
@@ -236,8 +236,20 @@ impl SmmuV3 {
 
     /// Prints the status of this SMMU and of each of its BTIs (`smmuv3 show`).
     pub(super) fn cmd_show(&self) {
+        ksync::lock!(let power_guard = self.lock_power_lock());
+        let power_state = *power_guard.power_state();
         ksync::lock!(let guard = self.lock_lock());
-        dprintf!(ALWAYS, "{} : {} mode\n", self.name(), arm_smmu_mode_to_string(self.op_mode()));
+        dprintf!(
+            ALWAYS,
+            "{} : {} mode, {}\n",
+            self.name(),
+            arm_smmu_mode_to_string(self.op_mode()),
+            match power_state {
+                PowerState::On => "on",
+                PowerState::Off => "off",
+                PowerState::NotProbed => "off since boot (capabilities are provisional)",
+            }
+        );
         if self.op_mode() == ArmSmmuMode::Disabled {
             dprintf!(ALWAYS, "  The hardware has not been touched.\n");
             return;
@@ -273,6 +285,18 @@ impl SmmuV3 {
             dprintf!(ALWAYS, "{} : registers are not mapped\n", self.name());
             return;
         }
+        // Held while the registers are read, so that the instance cannot be prepared for
+        // power-off meanwhile.
+        ksync::lock!(let power_guard = self.lock_power_lock());
+        if *power_guard.power_state() != PowerState::On {
+            dprintf!(
+                ALWAYS,
+                "{} : is powered off, or has not been re-initialized since; its registers cannot \
+                 be read\n",
+                self.name()
+            );
+            return;
+        }
         macro_rules! dump {
             ($ty:ident, $name:literal, $width:literal, $base:expr) => {
                 dump_reg(
@@ -306,8 +330,12 @@ impl SmmuV3 {
         dump!(CmdqProd, "CMDQ_PROD", 4, page0);
         dump!(CmdqCons, "CMDQ_CONS", 4, page0);
         dump!(EventqBase, "EVENTQ_BASE", 8, page0);
-        dump!(EventqProd, "EVENTQ_PROD", 4, page1);
-        dump!(EventqCons, "EVENTQ_CONS", 4, page1);
+        if !page1.is_null() {
+            dump!(EventqProd, "EVENTQ_PROD", 4, page1);
+            dump!(EventqCons, "EVENTQ_CONS", 4, page1);
+        } else {
+            dprintf!(ALWAYS, "  (register page 1 is not mapped in the peripheral map)\n");
+        }
     }
 
     /// Prints the stream table entry of `stream_id` as it stands in memory (`smmuv3 ste`).

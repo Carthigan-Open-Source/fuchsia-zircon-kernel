@@ -35,6 +35,9 @@ pub struct StreamGroup {
     entries: Array<Option<NonNull<CfgStruct>>>,
     // What every entry currently holds in doubleword 0.
     current: SteDw0,
+    // How many StreamID bits the table the hardware is given covers. An entry beyond them is
+    // ours, in memory, and nothing the hardware ever reads.
+    sid_bits: u32,
 }
 
 // SAFETY: The only `!Send` field is `entries`, whose `NonNull<CfgStruct>` elements point into
@@ -63,7 +66,9 @@ impl StreamGroup {
     /// - `table` must outlive the returned `StreamGroup` (so the leaf pages holding its entries
     ///   remain mapped and valid for the entire lifetime of the `StreamGroup`).
     /// - No other live `StreamGroup` may claim an intersecting StreamID set, and all mutations to
-    ///   the claimed entries must be externally serialized while `table` is live.
+    ///   `ste[0]` of the claimed entries must be externally serialized while `table` is live.
+    ///   (`StreamTable::finalize` may concurrently update the disjoint `AtomicU64` `ste[1]` while
+    ///   the SMMU hardware is disabled.)
     pub(crate) unsafe fn create_and_lockdown(
         table: &StreamTable,
         stream_ids: StreamIdSet,
@@ -80,8 +85,20 @@ impl StreamGroup {
             );
             *slot = Some(ste);
         }
-        UniquePtr::try_new(Self { stream_ids, entries, current: SteDw0::quiet_abort() })
-            .map_err(|AllocError| Status::NO_MEMORY)
+        UniquePtr::try_new(Self {
+            stream_ids,
+            entries,
+            current: SteDw0::quiet_abort(),
+            sid_bits: table.sid_bits(),
+        })
+        .map_err(|AllocError| Status::NO_MEMORY)
+    }
+
+    /// Tells the group how many StreamID bits its table turned out to cover, for a group made
+    /// before the hardware could be looked at (`StreamTable::finalize`).
+    #[inline]
+    pub fn set_sid_bits(&mut self, sid_bits: u32) {
+        self.sid_bits = sid_bits;
     }
 
     /// Returns the StreamIDs this group claims.
@@ -110,7 +127,8 @@ impl StreamGroup {
         }
         for ste in self.entries.iter().flatten() {
             // SAFETY: The entry is in a leaf of the `StreamTable` of the `SmmuV3` our owner keeps
-            // alive, and we are its only writer.
+            // alive, and we are the only writer to `ste[0]` (disjoint from `StreamTable::finalize`'s
+            // atomic `ste[1]` writes while disabled).
             let ste = unsafe { ste.as_ref() };
             store_dw(&ste[0], dw0.reg_value());
         }
@@ -175,8 +193,16 @@ impl StreamGroup {
 
     /// Returns the commands which invalidate the hardware's cached copy of every entry, and of
     /// every context descriptor cached through them.
+    ///
+    /// None for a StreamID beyond what the hardware has: it has no copy of such an entry, and
+    /// what a command does with a StreamID which is out of range is CONSTRAINED UNPREDICTABLE
+    /// (section 4.1.7), a command error among the choices.
     #[inline]
     pub fn cfgi_cmds(&self) -> impl Iterator<Item = Cmd> + use<> {
-        self.stream_ids.iter().map(|sid| Cmd::cfgi_ste(sid, true))
+        let sid_bits = self.sid_bits;
+        self.stream_ids
+            .iter()
+            .filter(move |sid| sid_bits >= 32 || (sid >> sid_bits) == 0)
+            .map(|sid| Cmd::cfgi_ste(sid, true))
     }
 }

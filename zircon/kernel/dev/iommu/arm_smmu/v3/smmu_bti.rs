@@ -401,6 +401,22 @@ impl SmmuV3Bti {
         Ok(bti)
     }
 
+    /// Brings this BTI's context descriptor into line with what its SMMU's hardware turned out
+    /// to be, for a BTI created before the hardware could be looked at. The caller holds
+    /// `SmmuV3::lock`, and the hardware is disabled. See `SmmuV3::probe_first`.
+    ///
+    /// Its stream group is told how many StreamID bits there turned out to be, so that it
+    /// names no StreamID beyond them in a command.
+    pub(crate) fn finalize_for_hw(&self, asid16: bool, ips: u32, sid_bits: u32) {
+        ksync::lock!(let mut guard = self.lock_lock());
+        if let Some(ctx) = guard.as_mut().context_mut().as_mut() {
+            ctx.set_hw_caps(asid16, ips);
+        }
+        if let Some(streams) = guard.as_mut().streams_mut().as_mut() {
+            streams.set_sid_bits(sid_bits);
+        }
+    }
+
     /// Maps a pinned VMO into this BTI and returns the resulting `SmmuV3Pmt`.
     pub fn map(
         &self,

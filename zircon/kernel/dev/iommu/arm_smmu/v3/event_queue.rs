@@ -224,6 +224,16 @@ impl EventQueue {
         (self.pop_batch(core::slice::from_mut(&mut record)) == 1).then_some(record)
     }
 
+    /// Returns the number of records the SMMU has written and [`EventQueue::pop`] has not yet
+    /// returned, from one read of the producer index.
+    pub fn waiting(&self) -> u32 {
+        if !self.is_initialized() {
+            return 0;
+        }
+        let prod = EventqProd::read_from(&self.page1);
+        prod.wr().wrapping_sub(self.cons) & ((self.entries() << 1) - 1)
+    }
+
     /// Tells the SMMU which records have been consumed, and acknowledges any overflow.
     pub fn commit(&mut self) {
         // Ensure all Normal-memory reads of consumed event records complete before advancing

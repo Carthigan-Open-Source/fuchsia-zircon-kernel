@@ -57,6 +57,11 @@ pub(in crate::arm_smmu) const SMMU_MMIO_DEFAULT_BANK_SIZE: usize = 0x10000;
 /// marking `write32`, `write64`, `write_to`, and `write_at` as `unsafe fn` at every register write
 /// site.
 ///
+/// This handle-level trust boundary also relies on callers ensuring that the SMMU's power domain
+/// is powered, clocked, and out of reset before issuing MMIO accesses (e.g. before calling
+/// `SmmuV3::create`, `SmmuV3::reinit_after_power_on`, or `SmmuV2::reinit_after_power_on`) so that
+/// register accesses do not trap.
+///
 /// **Tradeoff / Alternative**: Per-write `unsafe fn` (as in `arm_gicv3.rs` for `RwUnsafe`
 /// registers) is the stricter Rust safety boundary because it requires each individual write site
 /// to justify its register value locally instead of relying on handle-level trust. That stricter
