@@ -924,6 +924,7 @@ kernel_rust_mod("vm-rs") {
     "vm_address_region_enumerator.rs",
     "vm_aspace.rs",
     "vm_cow_pages/mod.rs",
+    "vm_cow_pages/tests.rs",
     "vm_mapping.rs",
     "vm_object.rs",
     "vm_object_paged.rs",
