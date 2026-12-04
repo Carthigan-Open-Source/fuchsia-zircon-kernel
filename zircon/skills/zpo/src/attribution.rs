@@ -357,8 +357,9 @@ impl<'a> Attributor<'a> {
 
     /// Detects wakes performed from an interrupt handler.
     ///
-    /// Zircon records the current thread as the waker
-    /// (`zircon/kernel/kernel/scheduler.rs`), which in IRQ context is the
+    /// Zircon records the current thread as the waker (`sched_trace_wakeup`,
+    /// called from `unblock_common` in
+    /// `zircon/kernel/kernel/scheduler/mod.rs`), which in IRQ context is the
     /// thread the handler interrupted, and writes the record from inside the
     /// handler. So an interrupt wake lies inside the handler's slice on the
     /// waker's CPU: `irq.ts <= wake_ts <= irq.end()`. In the recorded touch
@@ -386,7 +387,7 @@ impl<'a> Attributor<'a> {
     ///
     /// Zircon gives a thread that used up its capacity a new activation
     /// starting when the current period ends, and does not run it before then
-    /// (`update_activation` in `zircon/kernel/kernel/scheduler.rs`). A stall
+    /// (`update_activation` in `zircon/kernel/kernel/scheduler/run_queue.rs`). A stall
     /// that ends earlier is ordinary preemption or wake latency.
     fn is_throttled(&self, utid: i64, s: &State) -> bool {
         let tr = self.tr;

@@ -108,7 +108,7 @@ class Scheduler {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Winvalid-offsetof"
     static_assert(offsetof(Scheduler, rust_state_) == 0);
-    // Rust's Scheduler::QUEUE_LOCK_OFFSET (scheduler.rs) and percpu::AssertLayout
+    // Rust's Scheduler::QUEUE_LOCK_OFFSET (scheduler/mod.rs) and percpu::AssertLayout
     // rely on queue_lock_ being the first field after rust_state_.
     static_assert(offsetof(Scheduler, queue_lock_) == sizeof(RustSchedulerState));
     static_assert(offsetof(Scheduler, rust_tail_) == sizeof(Scheduler) - sizeof(RustSchedulerTail));

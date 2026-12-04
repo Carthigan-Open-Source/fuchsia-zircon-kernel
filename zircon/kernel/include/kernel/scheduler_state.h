@@ -446,7 +446,7 @@ class SchedulerState {
 //  thread, updating the wrong scheduler's bookkeeping, or rescheduling the
 //  wrong CPU.
 //
-// The disposition (the Rust QueueDisposition in kernel/scheduler.rs) is an
+// The disposition (the Rust QueueDisposition in kernel/scheduler/profile.rs) is an
 // enumeration of the valid combinations of a thread's scheduler queue states that
 // may be used in conjunction with the thread state (i.e. Thread::state()) to
 // determine how the thread and the associated scheduler can be updated.
@@ -549,7 +549,7 @@ class SchedulerQueueState {
   SchedulerQueueState& operator=(SchedulerQueueState&&) = delete;
 
  private:
-  // Storage for the Rust SchedulerQueueState in kernel/scheduler.rs, which reads and
+  // Storage for the Rust SchedulerQueueState in kernel/scheduler/profile.rs, which reads and
   // writes these fields; C++ only reserves and initializes them.
 
   // The WAVLTree node for enqueuing the thread in a run queue.

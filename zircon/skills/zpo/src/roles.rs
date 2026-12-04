@@ -184,7 +184,8 @@ pub struct Suggestion {
 
 /// A duration in microseconds as a trace shows it: Zircon writes deadline
 /// parameters in 10 us units, truncated and clamped to 1..=9999 units
-/// (`get_weight_or_packed_deadline_params` in the kernel's `scheduler.rs`).
+/// (`get_weight_or_packed_deadline_params` in the kernel's
+/// `scheduler/profile.rs`).
 pub(crate) fn as_traced_us(us: i64) -> i64 {
     (us.div_euclid(10)).clamp(1, 9_999) * 10
 }
