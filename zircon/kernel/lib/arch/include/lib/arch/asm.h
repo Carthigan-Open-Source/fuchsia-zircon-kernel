@@ -22,6 +22,7 @@
 #define DW_OP_deref 0x06
 #define DW_OP_drop 0x13
 #define DW_OP_dup 0x12
+#define DW_OP_ge 0x2a
 #define DW_OP_lit(n) (DW_OP_lit0 + (n))  // n <= 31
 #define DW_OP_lit0 0x30
 #define DW_OP_minus 0x1c

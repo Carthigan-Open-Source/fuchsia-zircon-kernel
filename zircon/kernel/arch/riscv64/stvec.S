@@ -75,28 +75,32 @@
 
   // Before it's determined whether this exception is coming from U or S mode,
   // the CFA is calculated according to what the code is about to do to set sp:
-  //  * cfa = sscratch == 0 ? /*kernel*/ sp : /*user*/ sscratch;
+  //  * cfa = sscratch >= 0 ? /*kernel*/ sp : /*user*/ sscratch;
   // The CFA expression goes through these DWARF expression stack states:
   //  * <start>        => []
   //  * breg(sp)       => [sp]
   //  * breg(sscratch) => [sscratch, sp]
   //  * dup            => [sscratch, sscratch, sp]
-  //  * bra(swap?)     => [sscratch, sp] if sscratch == 0 else [sp, sscratch]
-  //  * drop           => [sp] if sscratch == 0 else [sscratch]
-  .cfi_escape DW_CFA_def_cfa_expression, 13, \
-              DW_OP_breg(2), 0,  \
+  //  * lit0           => [0, sscratch, sscratch, sp]
+  //  * ge             => [(signed)sscratch >= 0, sscratch, sp]
+  //  * bra(skip swap) => [sscratch, sp] if sscratch >= 0 else [sp, sscratch]
+  //  * drop           => [sp] if sscratch >= 0 else [sscratch]
+  .cfi_escape DW_CFA_def_cfa_expression, 14, \
+              DW_OP_breg(2), 0, \
               DW_OP_bregx, ULEB128_2BYTE(4096 + RISCV64_CSR_SSCRATCH), 0, \
-              DW_OP_dup, DW_OP_bra, 1, 0, DW_OP_swap, DW_OP_drop
+              DW_OP_dup, DW_OP_lit0, DW_OP_ge, DW_OP_bra, 1, 0, \
+              DW_OP_swap, DW_OP_drop
 
   // Swap sp and sscratch.
   csrrw sp, sscratch, sp
 
   // Almost the same DWARF expression, but now for (regs swapped vs above):
-  //  * cfa = sp == 0 ? sscratch : sp;
-  .cfi_escape DW_CFA_def_cfa_expression, 13, \
+  //  * cfa = sp >= 0 ? /*kernel*/ sscratch : /*user*/ sp;
+  .cfi_escape DW_CFA_def_cfa_expression, 14, \
               DW_OP_bregx, ULEB128_2BYTE(4096 + RISCV64_CSR_SSCRATCH), 0, \
-              DW_OP_breg(2), 0,  \
-              DW_OP_dup, DW_OP_bra, 1, 0, DW_OP_swap, DW_OP_drop
+              DW_OP_breg(2), 0, \
+              DW_OP_dup, DW_OP_lit0, DW_OP_ge, DW_OP_bra, 1, 0, \
+              DW_OP_swap, DW_OP_drop
 
   // A proper kernel virtual address always has the high bits set, i.e.
   // appears as a negative integer.  A proper kernel SP is in sscratch
