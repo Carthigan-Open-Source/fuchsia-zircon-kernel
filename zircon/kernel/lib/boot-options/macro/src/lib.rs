@@ -25,9 +25,10 @@ use syn::{
     Visibility, braced, parenthesized, parse_macro_input, parse_quote_spanned,
 };
 
-/// Defines `pub struct BootOptions`.
+/// Defines the struct of the boot options, which is `BootOptions` outside of
+/// tests.
 ///
-/// The item must be named `BootOptions` and be `pub`, and each field must be
+/// The struct must be `pub`, and each field must be
 /// `pub`, represent a boot option, and be annotated with
 ///
 /// ```ignore
@@ -567,15 +568,12 @@ impl Parse for BootOptions {
         let struct_token = input.parse::<Token![struct]>()?;
         if !matches!(vis, Visibility::Public(_)) {
             return Err(if matches!(vis, Visibility::Inherited) {
-                syn::Error::new_spanned(struct_token, "`BootOptions` must be `pub`")
+                syn::Error::new_spanned(struct_token, "the struct must be `pub`")
             } else {
-                syn::Error::new_spanned(vis, "`BootOptions` must be `pub`")
+                syn::Error::new_spanned(vis, "the struct must be `pub`")
             });
         }
         let ident: Ident = input.parse()?;
-        if ident != "BootOptions" {
-            return Err(syn::Error::new_spanned(&ident, "expected `struct BootOptions`"));
-        }
         let content;
         braced!(content in input);
         let options = content.parse_terminated(BootOption::parse, Token![,])?;
@@ -1453,17 +1451,18 @@ mod tests {
         for item in [quote! { struct BootOptions {} }, quote! { pub(crate) struct BootOptions {} }]
         {
             let err = apply_macro(item).unwrap_err();
-            assert_eq!(err.to_string(), "`BootOptions` must be `pub`");
+            assert_eq!(err.to_string(), "the struct must be `pub`");
         }
     }
 
     #[test]
-    fn wrong_struct_name_is_rejected() {
-        let err = apply_macro(quote! {
+    fn struct_name_is_arbitrary() {
+        let expanded = apply_macro(quote! {
             pub struct OtherOptions {}
         })
-        .unwrap_err();
-        assert_eq!(err.to_string(), "expected `struct BootOptions`");
+        .unwrap()
+        .to_string();
+        assert!(expanded.contains("impl OtherOptions"));
     }
 
     #[test]

@@ -1,11 +1,10 @@
 # Option keys.
-"test.option.bool"
-"test.option.uint32"
-"test.option.uint64"
-"test.option.smallstring"
-"test.option.redacted_hex"
-"test.option.enum"
-"test.option.struct"
+"aslr.disable"
+"ktrace.bufsize"
+"kernel.memory-limit-mb"
+"kernel.select"
+"kernel.entropy-mixin"
+"kernel.enable-serial-syscalls"
 
 # Separators.
 "="

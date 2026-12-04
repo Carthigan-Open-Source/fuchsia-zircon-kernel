@@ -521,31 +521,6 @@ void BootOptions::PrintValue(const stdbind::optional<RamReservation>& value, FIL
   }
 }
 
-#if BOOT_OPTIONS_TESTONLY_OPTIONS
-
-bool BootOptions::Parse(std::string_view value, TestEnum BootOptions::* member) {
-  return Enum<TestEnum>(EnumParser{value, &(this->*member)}).Check();
-}
-
-void BootOptions::PrintValue(const TestEnum& value, FILE* out) {
-  Enum<TestEnum>(EnumPrinter{value, out});
-}
-
-bool BootOptions::Parse(std::string_view value, TestStruct BootOptions::* member) {
-  if (value != "test") {
-    printf("WARN: Ignored unknown value '%.*s' for test option\n", static_cast<int>(value.size()),
-           value.data());
-    return false;
-  }
-
-  (this->*member).present = true;
-  return true;
-}
-
-void BootOptions::PrintValue(const TestStruct& value, FILE* out) { fprintf(out, "test"); }
-
-#endif  // BOOT_OPTIONS_TESTONLY_OPTIONS
-
 #if BOOT_OPTIONS_GENERATOR || defined(__aarch64__)
 
 bool BootOptions::Parse(std::string_view value, Arm64PhysPsciReset BootOptions::* member) {

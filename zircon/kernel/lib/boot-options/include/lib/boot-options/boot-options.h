@@ -7,11 +7,6 @@
 #ifndef ZIRCON_KERNEL_LIB_BOOT_OPTIONS_INCLUDE_LIB_BOOT_OPTIONS_BOOT_OPTIONS_H_
 #define ZIRCON_KERNEL_LIB_BOOT_OPTIONS_INCLUDE_LIB_BOOT_OPTIONS_BOOT_OPTIONS_H_
 
-// TODO(https://fxbug.dev/42108065): Once possible, only define this for test code.
-// In any case, we do not want to include tests options when generating
-// boot option documentation.
-#define BOOT_OPTIONS_TESTONLY_OPTIONS !BOOT_OPTIONS_GENERATOR
-
 #include <lib/stdbind/optional.h>
 #include <lib/uart/all.h>
 #include <stdio.h>
@@ -24,10 +19,6 @@
 #include <string_view>
 
 #include "types.h"
-
-#if BOOT_OPTIONS_TESTONLY_OPTIONS
-#include "test-types.h"
-#endif
 
 struct BootOptions;
 
@@ -147,10 +138,6 @@ struct BootOptions {
   OPTION_TYPE(CheckFailAction);
   OPTION_TYPE(CheckerEnable);
   OPTION_TYPE(stdbind::optional<RamReservation>);
-#if BOOT_OPTIONS_TESTONLY_OPTIONS
-  OPTION_TYPE(TestEnum);
-  OPTION_TYPE(TestStruct);
-#endif
 
 #if BOOT_OPTIONS_GENERATOR || defined(__aarch64__)
   ARM64_OPTION_TYPES(OPTION_TYPE)

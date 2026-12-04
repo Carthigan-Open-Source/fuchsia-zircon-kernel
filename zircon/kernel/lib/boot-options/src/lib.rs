@@ -425,33 +425,6 @@ pub struct BootOptions {
     #[option("ktrace.grpmask")]
     pub ktrace_grpmask: u32,
 
-    #[option("test.option.auto-or-uint32")]
-    pub test_auto_or_uint32: AutoOr<u32>,
-
-    #[option("test.option.auto-or-uint64")]
-    pub test_auto_or_uint64: AutoOr<u64>,
-
-    #[option("test.option.bool")]
-    pub test_bool: bool,
-
-    #[option("test.option.enum")]
-    pub test_enum: TestEnum,
-
-    #[option("test.option.redacted_hex")]
-    pub test_redacted_hex: RedactedHex,
-
-    #[option("test.option.smallstring", default = SmallString::new("test-default-value"))]
-    pub test_smallstring: SmallString,
-
-    #[option("test.option.struct")]
-    pub test_struct: TestStruct,
-
-    #[option("test.option.uint32", default = 123)]
-    pub test_uint32: u32,
-
-    #[option("test.option.uint64", default = 456)]
-    pub test_uint64: u64,
-
     #[option("vdso.clock_get_force_syscall")]
     pub vdso_clock_get_force_syscall: bool,
 
@@ -617,5 +590,91 @@ impl BootOptions {
 impl Default for BootOptions {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use boot_options_macro::option_enum;
+
+    use super::*;
+
+    #[option_enum]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum TestEnum {
+        #[default]
+        #[value("default")]
+        Default,
+
+        #[value("value1")]
+        Value1,
+    }
+
+    /// A stand-in for `BootOptions`, with options that exist only to test
+    /// what `#[boot_options]` generates.
+    #[boot_options]
+    pub struct TestBootOptions {
+        #[option("test.option.auto-or-uint32")]
+        pub test_auto_or_uint32: AutoOr<u32>,
+
+        #[option("test.option.bool")]
+        pub test_bool: bool,
+
+        #[option("test.option.enum", default = TestEnum::Value1)]
+        pub test_enum: TestEnum,
+
+        #[option("test.option.smallstring", default = SmallString::new("test-default-value"))]
+        pub test_smallstring: SmallString,
+
+        #[option("test.option.uint32", default = 123)]
+        pub test_uint32: u32,
+
+        #[option("test.option.uint64")]
+        pub test_uint64: u64,
+
+        #[cfg(target_arch = "aarch64")]
+        #[option("test.arm64.option", default = true)]
+        pub arm64_test_option: bool,
+
+        #[cfg(target_arch = "riscv64")]
+        #[option("test.riscv64.option", default = true)]
+        pub riscv64_test_option: bool,
+
+        #[cfg(target_arch = "x86_64")]
+        #[option("test.x86.option", default = true)]
+        pub x86_test_option: bool,
+    }
+
+    #[test]
+    fn defaults() {
+        let options = TestBootOptions::new();
+        assert_eq!(options.test_auto_or_uint32, AutoOr::None);
+        assert!(!options.test_bool);
+        assert_eq!(options.test_enum, TestEnum::Value1);
+        assert_eq!(options.test_smallstring.to_str(), Ok("test-default-value"));
+        assert_eq!(options.test_uint32, 123);
+        assert_eq!(options.test_uint64, 0);
+        #[cfg(target_arch = "aarch64")]
+        assert!(options.arm64_test_option);
+        #[cfg(target_arch = "riscv64")]
+        assert!(options.riscv64_test_option);
+        #[cfg(target_arch = "x86_64")]
+        assert!(options.x86_test_option);
+    }
+
+    #[test]
+    fn name_constants() {
+        assert_eq!(TestBootOptions::TEST_AUTO_OR_UINT32_NAME, "test.option.auto-or-uint32");
+        assert_eq!(TestBootOptions::TEST_BOOL_NAME, "test.option.bool");
+        assert_eq!(TestBootOptions::TEST_ENUM_NAME, "test.option.enum");
+        assert_eq!(TestBootOptions::TEST_SMALLSTRING_NAME, "test.option.smallstring");
+        assert_eq!(TestBootOptions::TEST_UINT32_NAME, "test.option.uint32");
+        assert_eq!(TestBootOptions::TEST_UINT64_NAME, "test.option.uint64");
+
+        // The name of an option is defined whichever architecture it is
+        // specific to.
+        assert_eq!(TestBootOptions::ARM64_TEST_OPTION_NAME, "test.arm64.option");
+        assert_eq!(TestBootOptions::RISCV64_TEST_OPTION_NAME, "test.riscv64.option");
+        assert_eq!(TestBootOptions::X86_TEST_OPTION_NAME, "test.x86.option");
     }
 }

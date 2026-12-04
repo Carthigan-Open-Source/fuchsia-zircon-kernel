@@ -19,16 +19,6 @@
 template <typename T>
 constexpr bool Enum = false;  // Will cause errors since it's not callable.
 
-#if BOOT_OPTIONS_TESTONLY_OPTIONS
-template <>
-constexpr auto Enum<TestEnum> = [](auto&& Switch) {
-  return Switch  //
-      .Case("default", TestEnum::kDefault)
-      .Case("value1", TestEnum::kValue1)
-      .Case("value2", TestEnum::kValue2);
-};
-#endif
-
 template <>
 inline constexpr auto Enum<OomBehavior> = [](auto&& Switch) {
   return Switch  //

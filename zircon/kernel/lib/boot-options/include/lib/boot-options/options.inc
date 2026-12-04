@@ -10,8 +10,7 @@
 // #include "options.inc"
 // #undef DEFINE_OPTION
 //
-// See boot-options.h for admonitions about what kinds of types can be used, as
-// well as test-optons.inc for basic examples.
+// See boot-options.h for admonitions about what kinds of types can be used.
 //
 // The final `, ...` matches the optional "default-description" string that can
 // come after the "docstring".  If omitted, the default is just described by
@@ -1239,12 +1238,6 @@ This option specifies what ktrace records are emitted.
 The value is a bitmask of KTRACE\_GRP\_\* values from lib/zircon-internal/ktrace.h.
 Hex values may be specified as 0xnnnn.
 )""")
-
-// The test-only options are all named "test.option.*" and are included here
-// so as to respect alphabetical order.
-#if BOOT_OPTIONS_TESTONLY_OPTIONS
-#include "test-options.inc"
-#endif
 
 DEFINE_OPTION("vdso.clock_get_force_syscall", bool, vdso_clock_get_force_syscall, {false}, R"""(
 If this option is set, the `zx_clock_get_monotonic` and `zx_clock_get_boot` vDSO calls will be

@@ -4,6 +4,9 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+// TODO(https://fxbug.dev/576429247): Delete once there is enough testing in
+// the boot-options Rust crate.
+
 #include <lib/boot-options/boot-options.h>
 #include <lib/unittest/unittest.h>
 #include <string-file.h>
@@ -82,7 +85,7 @@ bool ParseBool() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    EXPECT_FALSE(options->test_bool);
+    EXPECT_FALSE(options->aslr_disabled);
   }
 
   // true.
@@ -90,9 +93,9 @@ bool ParseBool() {
     CapturedFile file;
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    options->test_bool = false;
-    options->SetMany("test.option.bool=true", &file);
-    EXPECT_TRUE(options->test_bool);
+    options->aslr_disabled = false;
+    options->SetMany("aslr.disable=true", &file);
+    EXPECT_TRUE(options->aslr_disabled);
     EXPECT_TRUE(file.IsEmpty());
   }
 
@@ -101,9 +104,9 @@ bool ParseBool() {
     CapturedFile file;
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    options->test_bool = true;
-    options->SetMany("test.option.bool=false", &file);
-    EXPECT_FALSE(options->test_bool);
+    options->aslr_disabled = true;
+    options->SetMany("aslr.disable=false", &file);
+    EXPECT_FALSE(options->aslr_disabled);
     EXPECT_TRUE(file.IsEmpty());
   }
 
@@ -111,9 +114,9 @@ bool ParseBool() {
     CapturedFile file;
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    options->test_bool = true;
-    options->SetMany("test.option.bool=0", &file);
-    EXPECT_FALSE(options->test_bool);
+    options->aslr_disabled = true;
+    options->SetMany("aslr.disable=0", &file);
+    EXPECT_FALSE(options->aslr_disabled);
     EXPECT_TRUE(file.IsEmpty());
   }
 
@@ -121,9 +124,9 @@ bool ParseBool() {
     CapturedFile file;
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    options->test_bool = true;
-    options->SetMany("test.option.bool=off", &file);
-    EXPECT_FALSE(options->test_bool);
+    options->aslr_disabled = true;
+    options->SetMany("aslr.disable=off", &file);
+    EXPECT_FALSE(options->aslr_disabled);
     EXPECT_TRUE(file.IsEmpty());
   }
 
@@ -137,11 +140,11 @@ bool UnparseBool() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    options->test_bool = true;
+    options->aslr_disabled = true;
 
-    constexpr ktl::string_view kExpected = "test.option.bool=true\n";
+    constexpr ktl::string_view kExpected = "aslr.disable=true\n";
     CapturedFile file;
-    ASSERT_EQ(0, options->Show("test.option.bool", false, &file));
+    ASSERT_EQ(0, options->Show("aslr.disable", false, &file));
     ASSERT_TRUE(file.ContentsMatchExactly(kExpected));
   }
 
@@ -149,11 +152,11 @@ bool UnparseBool() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    options->test_bool = false;
+    options->aslr_disabled = false;
 
-    constexpr ktl::string_view kExpected = "test.option.bool=false\n";
+    constexpr ktl::string_view kExpected = "aslr.disable=false\n";
     CapturedFile file;
-    ASSERT_EQ(0, options->Show("test.option.bool", false, &file));
+    ASSERT_EQ(0, options->Show("aslr.disable", false, &file));
     ASSERT_TRUE(file.ContentsMatchExactly(kExpected));
   }
 
@@ -167,7 +170,7 @@ bool ParseUint32() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    EXPECT_EQ(123u, options->test_uint32);
+    EXPECT_EQ(32u, options->ktrace_bufsize);
   }
 
   // 321.
@@ -175,9 +178,9 @@ bool ParseUint32() {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     CapturedFile file;
-    options->test_uint32 = 0u;
-    options->SetMany("test.option.uint32=321", &file);
-    EXPECT_EQ(321u, options->test_uint32);
+    options->ktrace_bufsize = 0u;
+    options->SetMany("ktrace.bufsize=321", &file);
+    EXPECT_EQ(321u, options->ktrace_bufsize);
     EXPECT_TRUE(file.IsEmpty());
   }
 
@@ -186,9 +189,9 @@ bool ParseUint32() {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     CapturedFile file;
-    options->test_uint32 = 0u;
-    options->SetMany("test.option.uint32=0x123", &file);
-    EXPECT_EQ(0x123u, options->test_uint32);
+    options->ktrace_bufsize = 0u;
+    options->SetMany("ktrace.bufsize=0x123", &file);
+    EXPECT_EQ(0x123u, options->ktrace_bufsize);
     EXPECT_TRUE(file.IsEmpty());
   };
 
@@ -197,9 +200,9 @@ bool ParseUint32() {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     CapturedFile file;
-    options->test_uint32 = 0u;
-    options->SetMany("test.option.uint32=-123", &file);
-    EXPECT_EQ(~uint32_t{123u} + 1, options->test_uint32);
+    options->ktrace_bufsize = 0u;
+    options->SetMany("ktrace.bufsize=-123", &file);
+    EXPECT_EQ(~uint32_t{123u} + 1, options->ktrace_bufsize);
     EXPECT_TRUE(file.IsEmpty());
   };
 
@@ -208,9 +211,9 @@ bool ParseUint32() {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     CapturedFile file;
-    options->test_uint32 = 456;
-    options->SetMany("test.option.uint32=not-a-uint32", &file);
-    EXPECT_EQ(123u, options->test_uint32);
+    options->ktrace_bufsize = 456;
+    options->SetMany("ktrace.bufsize=not-a-uint32", &file);
+    EXPECT_EQ(32u, options->ktrace_bufsize);
     EXPECT_TRUE(file.IsEmpty());
   };
 
@@ -219,9 +222,9 @@ bool ParseUint32() {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     CapturedFile file;
-    options->test_uint32 = 0u;
-    options->SetMany("test.option.uint32=0x987654321", &file);
-    EXPECT_EQ(uint32_t{0x87654321}, options->test_uint32);
+    options->ktrace_bufsize = 0u;
+    options->SetMany("ktrace.bufsize=0x987654321", &file);
+    EXPECT_EQ(uint32_t{0x87654321}, options->ktrace_bufsize);
     EXPECT_TRUE(file.IsEmpty());
   };
 
@@ -235,11 +238,11 @@ bool UnparseUint32() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    options->test_uint32 = 123u;
+    options->ktrace_bufsize = 123u;
 
-    constexpr ktl::string_view kExpected = "test.option.uint32=0x7b\n";
+    constexpr ktl::string_view kExpected = "ktrace.bufsize=0x7b\n";
     CapturedFile file;
-    ASSERT_EQ(0, options->Show("test.option.uint32", false, &file));
+    ASSERT_EQ(0, options->Show("ktrace.bufsize", false, &file));
     ASSERT_TRUE(file.ContentsMatchExactly(kExpected));
   }
 
@@ -247,11 +250,11 @@ bool UnparseUint32() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    options->test_uint32 = 0x123u;
+    options->ktrace_bufsize = 0x123u;
 
-    constexpr ktl::string_view kExpected = "test.option.uint32=0x123\n";
+    constexpr ktl::string_view kExpected = "ktrace.bufsize=0x123\n";
     CapturedFile file;
-    ASSERT_EQ(0, options->Show("test.option.uint32", false, &file));
+    ASSERT_EQ(0, options->Show("ktrace.bufsize", false, &file));
     ASSERT_TRUE(file.ContentsMatchExactly(kExpected));
   }
 
@@ -259,11 +262,11 @@ bool UnparseUint32() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    options->test_uint32 = ~uint32_t{123u} + 1;
+    options->ktrace_bufsize = ~uint32_t{123u} + 1;
 
-    constexpr ktl::string_view kExpected = "test.option.uint32=0xffffff85\n";
+    constexpr ktl::string_view kExpected = "ktrace.bufsize=0xffffff85\n";
     CapturedFile file;
-    ASSERT_EQ(0, options->Show("test.option.uint32", false, &file));
+    ASSERT_EQ(0, options->Show("ktrace.bufsize", false, &file));
     ASSERT_TRUE(file.ContentsMatchExactly(kExpected));
   }
 
@@ -277,7 +280,7 @@ bool ParseUint64() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    EXPECT_EQ(456u, options->test_uint64);
+    EXPECT_EQ(0u, options->memory_limit_mb);
   }
 
   // 654.
@@ -285,9 +288,9 @@ bool ParseUint64() {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     CapturedFile file;
-    options->test_uint64 = 0u;
-    options->SetMany("test.option.uint64=654", &file);
-    EXPECT_EQ(654u, options->test_uint64);
+    options->memory_limit_mb = 0u;
+    options->SetMany("kernel.memory-limit-mb=654", &file);
+    EXPECT_EQ(654u, options->memory_limit_mb);
     EXPECT_TRUE(file.IsEmpty());
   }
 
@@ -296,9 +299,9 @@ bool ParseUint64() {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     CapturedFile file;
-    options->test_uint64 = 0u;
-    options->SetMany("test.option.uint64=0x456", &file);
-    EXPECT_EQ(0x456u, options->test_uint64);
+    options->memory_limit_mb = 0u;
+    options->SetMany("kernel.memory-limit-mb=0x456", &file);
+    EXPECT_EQ(0x456u, options->memory_limit_mb);
     EXPECT_TRUE(file.IsEmpty());
   };
 
@@ -307,9 +310,9 @@ bool ParseUint64() {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     CapturedFile file;
-    options->test_uint64 = 0u;
-    options->SetMany("test.option.uint64=-456", &file);
-    EXPECT_EQ(~uint64_t{456u} + 1, options->test_uint64);
+    options->memory_limit_mb = 0u;
+    options->SetMany("kernel.memory-limit-mb=-456", &file);
+    EXPECT_EQ(~uint64_t{456u} + 1, options->memory_limit_mb);
     EXPECT_TRUE(file.IsEmpty());
   };
 
@@ -318,9 +321,9 @@ bool ParseUint64() {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     CapturedFile file;
-    options->test_uint64 = 1234;
-    options->SetMany("test.option.uint64=not-a-uint64", &file);
-    EXPECT_EQ(456u, options->test_uint64);
+    options->memory_limit_mb = 1234;
+    options->SetMany("kernel.memory-limit-mb=not-a-uint64", &file);
+    EXPECT_EQ(0u, options->memory_limit_mb);
     EXPECT_TRUE(file.IsEmpty());
   };
 
@@ -329,9 +332,9 @@ bool ParseUint64() {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     CapturedFile file;
-    options->test_uint64 = 0u;
-    options->SetMany("test.option.uint64=0x87654321012345678", &file);
-    EXPECT_EQ(uint64_t{0x7654321012345678}, options->test_uint64);
+    options->memory_limit_mb = 0u;
+    options->SetMany("kernel.memory-limit-mb=0x87654321012345678", &file);
+    EXPECT_EQ(uint64_t{0x7654321012345678}, options->memory_limit_mb);
     EXPECT_TRUE(file.IsEmpty());
   };
 
@@ -345,11 +348,11 @@ bool UnparseUint64() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    options->test_uint32 = 456u;
+    options->memory_limit_mb = 456u;
 
-    constexpr ktl::string_view kExpected = "test.option.uint64=0x1c8\n";
+    constexpr ktl::string_view kExpected = "kernel.memory-limit-mb=0x1c8\n";
     CapturedFile file;
-    ASSERT_EQ(0, options->Show("test.option.uint64", false, &file));
+    ASSERT_EQ(0, options->Show("kernel.memory-limit-mb", false, &file));
     ASSERT_TRUE(file.ContentsMatchExactly(kExpected));
   }
 
@@ -357,11 +360,11 @@ bool UnparseUint64() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    options->test_uint64 = 0x456u;
+    options->memory_limit_mb = 0x456u;
 
-    constexpr ktl::string_view kExpected = "test.option.uint64=0x456\n";
+    constexpr ktl::string_view kExpected = "kernel.memory-limit-mb=0x456\n";
     CapturedFile file;
-    ASSERT_EQ(0, options->Show("test.option.uint64", false, &file));
+    ASSERT_EQ(0, options->Show("kernel.memory-limit-mb", false, &file));
     ASSERT_TRUE(file.ContentsMatchExactly(kExpected));
   }
 
@@ -369,11 +372,11 @@ bool UnparseUint64() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    options->test_uint64 = ~uint64_t{456u} + 1;
+    options->memory_limit_mb = ~uint64_t{456u} + 1;
 
-    constexpr ktl::string_view kExpected = "test.option.uint64=0xfffffffffffffe38\n";
+    constexpr ktl::string_view kExpected = "kernel.memory-limit-mb=0xfffffffffffffe38\n";
     CapturedFile file;
-    ASSERT_EQ(0, options->Show("test.option.uint64", false, &file));
+    ASSERT_EQ(0, options->Show("kernel.memory-limit-mb", false, &file));
 
     ASSERT_TRUE(file.ContentsMatchExactly(kExpected));
   }
@@ -388,10 +391,9 @@ bool ParseSmallString() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    constexpr SmallString kDefault = {'t', 'e', 's', 't', '-', 'd', 'e', 'f', 'a', 'u',
-                                      'l', 't', '-', 'v', 'a', 'l', 'u', 'e', '\0'};
-    ASSERT_EQ(options->test_smallstring.data()[options->test_smallstring.size() - 1], '\0');
-    EXPECT_EQ(0, strcmp(kDefault.data(), options->test_smallstring.data()));
+    constexpr SmallString kDefault = {'z', 'i', 'r', 'c', 'o', 'n', '\0'};
+    ASSERT_EQ(options->select.data()[options->select.size() - 1], '\0');
+    EXPECT_EQ(0, strcmp(kDefault.data(), options->select.data()));
   }
 
   // new-value.
@@ -400,10 +402,10 @@ bool ParseSmallString() {
     ASSERT_TRUE(options);
     constexpr SmallString kNew = {'n', 'e', 'w', '-', 'v', 'a', 'l', 'u', 'e', '\0'};
     CapturedFile file;
-    options->test_smallstring = {};
-    options->SetMany("test.option.smallstring=new-value", &file);
-    ASSERT_EQ(options->test_smallstring.data()[options->test_smallstring.size() - 1], '\0');
-    EXPECT_EQ(0, strcmp(kNew.data(), options->test_smallstring.data()));
+    options->select = {};
+    options->SetMany("kernel.select=new-value", &file);
+    ASSERT_EQ(options->select.data()[options->select.size() - 1], '\0');
+    EXPECT_EQ(0, strcmp(kNew.data(), options->select.data()));
     EXPECT_TRUE(file.IsEmpty());
   }
 
@@ -412,10 +414,10 @@ bool ParseSmallString() {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     CapturedFile file;
-    options->test_smallstring = {};
-    options->SetMany("test.option.smallstring=first second", &file);
-    ASSERT_EQ(options->test_smallstring.data()[options->test_smallstring.size() - 1], '\0');
-    EXPECT_EQ(0, strcmp(kFirst.data(), options->test_smallstring.data()));
+    options->select = {};
+    options->SetMany("kernel.select=first second", &file);
+    ASSERT_EQ(options->select.data()[options->select.size() - 1], '\0');
+    EXPECT_EQ(0, strcmp(kFirst.data(), options->select.data()));
     EXPECT_FALSE(file.IsEmpty());  // File your complaints here.
   }
 
@@ -442,9 +444,9 @@ bool ParseSmallString() {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     CapturedFile file;
-    options->test_smallstring = {};
+    options->select = {};
     options->SetMany(
-        "test.option.smallstring="  // Seven alphabets.
+        "kernel.select="  // Seven alphabets.
         "abcdefghijklmnopqrstuvwxyz"
         "abcdefghijklmnopqrstuvwxyz"
         "abcdefghijklmnopqrstuvwxyz"
@@ -453,8 +455,8 @@ bool ParseSmallString() {
         "abcdefghijklmnopqrstuvwxyz"
         "abcdefghijklmnopqrstuvwxyz",
         &file);
-    ASSERT_EQ(options->test_smallstring.data()[options->test_smallstring.size() - 1], '\0');
-    EXPECT_EQ(0, strcmp(kSevenAlphabetsTruncated.data(), options->test_smallstring.data()));
+    ASSERT_EQ(options->select.data()[options->select.size() - 1], '\0');
+    EXPECT_EQ(0, strcmp(kSevenAlphabetsTruncated.data(), options->select.data()));
     EXPECT_TRUE(file.IsEmpty());
   }
 
@@ -468,11 +470,11 @@ bool UnparseSmallString() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    options->test_smallstring = {'n', 'e', 'w', '-', 'v', 'a', 'l', 'u', 'e', '\0'};
+    options->select = {'n', 'e', 'w', '-', 'v', 'a', 'l', 'u', 'e', '\0'};
 
-    constexpr ktl::string_view kExpected = "test.option.smallstring=new-value\n";
+    constexpr ktl::string_view kExpected = "kernel.select=new-value\n";
     CapturedFile file;
-    ASSERT_EQ(0, options->Show("test.option.smallstring", false, &file));
+    ASSERT_EQ(0, options->Show("kernel.select", false, &file));
     ASSERT_TRUE(file.ContentsMatchExactly(kExpected));
   }
 
@@ -486,28 +488,28 @@ bool ParseEnum() {
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    EXPECT_EQ(TestEnum::kDefault, options->test_enum);
+    EXPECT_EQ(SerialDebugSyscalls::kDisabled, options->enable_serial_syscalls);
   }
 
-  // kValue1.
+  // kEnabled.
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     CapturedFile file;
-    options->test_enum = TestEnum::kDefault;
-    options->SetMany("test.option.enum=value1", &file);
-    EXPECT_EQ(TestEnum::kValue1, options->test_enum);
+    options->enable_serial_syscalls = SerialDebugSyscalls::kDisabled;
+    options->SetMany("kernel.enable-serial-syscalls=true", &file);
+    EXPECT_EQ(SerialDebugSyscalls::kEnabled, options->enable_serial_syscalls);
     EXPECT_TRUE(file.IsEmpty());
   }
 
-  // kValue2.
+  // kOutputOnly.
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     CapturedFile file;
-    options->test_enum = TestEnum::kDefault;
-    options->SetMany("test.option.enum=value2", &file);
-    EXPECT_EQ(TestEnum::kValue2, options->test_enum);
+    options->enable_serial_syscalls = SerialDebugSyscalls::kDisabled;
+    options->SetMany("kernel.enable-serial-syscalls=output-only", &file);
+    EXPECT_EQ(SerialDebugSyscalls::kOutputOnly, options->enable_serial_syscalls);
     EXPECT_TRUE(file.IsEmpty());
   }
 
@@ -516,9 +518,9 @@ bool ParseEnum() {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
     CapturedFile file;
-    options->test_enum = TestEnum::kValue2;
-    options->SetMany("test.option.enum=unknown", &file);
-    EXPECT_EQ(TestEnum::kDefault, options->test_enum);
+    options->enable_serial_syscalls = SerialDebugSyscalls::kOutputOnly;
+    options->SetMany("kernel.enable-serial-syscalls=unknown", &file);
+    EXPECT_EQ(SerialDebugSyscalls::kDisabled, options->enable_serial_syscalls);
     EXPECT_TRUE(file.IsEmpty());
   }
 
@@ -528,110 +530,41 @@ bool ParseEnum() {
 bool UnparseEnum() {
   BEGIN_TEST;
 
-  // kDefault.
+  // kDisabled.
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    options->test_enum = TestEnum::kDefault;
+    options->enable_serial_syscalls = SerialDebugSyscalls::kDisabled;
 
-    constexpr ktl::string_view kExpected = "test.option.enum=default\n";
+    constexpr ktl::string_view kExpected = "kernel.enable-serial-syscalls=false\n";
     CapturedFile file;
-    ASSERT_EQ(0, options->Show("test.option.enum", false, &file));
+    ASSERT_EQ(0, options->Show("kernel.enable-serial-syscalls", false, &file));
     ASSERT_TRUE(file.ContentsMatchExactly(kExpected));
     ;
   }
 
-  // kValue1.
+  // kEnabled.
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    options->test_enum = TestEnum::kValue1;
+    options->enable_serial_syscalls = SerialDebugSyscalls::kEnabled;
 
-    constexpr ktl::string_view kExpected = "test.option.enum=value1\n";
+    constexpr ktl::string_view kExpected = "kernel.enable-serial-syscalls=true\n";
     CapturedFile file;
-    ASSERT_EQ(0, options->Show("test.option.enum", false, &file));
+    ASSERT_EQ(0, options->Show("kernel.enable-serial-syscalls", false, &file));
     ASSERT_TRUE(file.ContentsMatchExactly(kExpected));
   }
 
-  // kValue2.
+  // kOutputOnly.
   {
     auto options = MakeBootOptions();
     ASSERT_TRUE(options);
-    options->test_enum = TestEnum::kValue2;
+    options->enable_serial_syscalls = SerialDebugSyscalls::kOutputOnly;
 
-    constexpr ktl::string_view kExpected = "test.option.enum=value2\n";
+    constexpr ktl::string_view kExpected = "kernel.enable-serial-syscalls=output-only\n";
     CapturedFile file;
-    ASSERT_EQ(0, options->Show("test.option.enum", false, &file));
+    ASSERT_EQ(0, options->Show("kernel.enable-serial-syscalls", false, &file));
     ASSERT_TRUE(file.ContentsMatchExactly(kExpected));
-  }
-
-  END_TEST;
-}
-
-bool ParseStruct() {
-  BEGIN_TEST;
-
-  // Default value.
-  {
-    auto options = MakeBootOptions();
-    ASSERT_TRUE(options);
-    EXPECT_TRUE(TestStruct{} == options->test_struct);
-  }
-
-  // Basic value.
-  {
-    auto options = MakeBootOptions();
-    ASSERT_TRUE(options);
-    CapturedFile file;
-
-    options->test_struct = TestStruct{};
-    options->SetMany("test.option.struct=test", &file);
-    EXPECT_TRUE(TestStruct{.present = true} == options->test_struct);
-    EXPECT_TRUE(file.IsEmpty());
-  }
-
-  // Unparsable values reset value to default.
-  {
-    auto options = MakeBootOptions();
-    ASSERT_TRUE(options);
-    CapturedFile file;
-
-    options->test_struct = TestStruct{.present = true};
-    options->SetMany("test.option.struct=unparsable", &file);
-    EXPECT_TRUE(TestStruct{} == options->test_struct);  // No change.
-    EXPECT_TRUE(file.IsEmpty());
-  }
-
-  END_TEST;
-}
-
-bool UnparseStruct() {
-  BEGIN_TEST;
-
-  // Empty value.
-  {
-    auto options = MakeBootOptions();
-    ASSERT_TRUE(options);
-    options->test_struct = {};
-
-    constexpr ktl::string_view kExpected = "test.option.struct=test\n";
-    CapturedFile file;
-    ASSERT_EQ(0, options->Show("test.option.struct", false, &file));
-    ASSERT_TRUE(file.ContentsMatchExactly(kExpected));
-    ;
-  }
-
-  // Basic value.
-  {
-    auto options = MakeBootOptions();
-    ASSERT_TRUE(options);
-    options->test_struct = {.present = true};
-
-    constexpr ktl::string_view kExpected = "test.option.struct=test\n";
-    CapturedFile file;
-    ASSERT_EQ(0, options->Show("test.option.struct", false, &file));
-    ASSERT_TRUE(file.ContentsMatchExactly(kExpected));
-    ;
   }
 
   END_TEST;
@@ -650,6 +583,4 @@ UNITTEST("smallstring parsing", ParseSmallString)
 UNITTEST("smallstring unparsing", UnparseSmallString)
 UNITTEST("enum parsing", ParseEnum)
 UNITTEST("enum unparsing", UnparseEnum)
-UNITTEST("struct parsing", ParseStruct)
-UNITTEST("struct unparsing", UnparseStruct)
 UNITTEST_END_TESTCASE(boot_option_tests, "boot-options", "Tests of boot options library")

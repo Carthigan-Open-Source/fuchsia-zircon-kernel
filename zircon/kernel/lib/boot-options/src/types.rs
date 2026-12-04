@@ -390,39 +390,6 @@ impl SmallString {
     }
 }
 
-/// See `test.option.enum`.
-#[check_cpp_layout]
-#[option_enum]
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TestEnum {
-    #[default]
-    #[value("default")]
-    Default,
-
-    #[value("value1")]
-    Value1,
-
-    #[value("value2")]
-    Value2,
-}
-
-/// See `test.option.struct`.
-#[check_cpp_layout]
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TestStruct {
-    pub present: bool,
-}
-
-impl OptionType for TestStruct {
-    const DEFAULT: Self = Self { present: false };
-
-    fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("test")
-    }
-}
-
 impl OptionType for uart::all::Config {
     const DEFAULT: Self = Self::NULL;
 
@@ -524,11 +491,10 @@ mod tests {
     }
 
     #[test]
-    fn enum_and_test_struct_formatting() {
-        assert_eq!(format_value(&TestEnum::Default), "default");
-        assert_eq!(format_value(&TestEnum::Value1), "value1");
-        assert_eq!(format_value(&TestEnum::Value2), "value2");
-        assert_eq!(format_value(&TestStruct::DEFAULT), "test");
+    fn enum_formatting() {
+        assert_eq!(format_value(&SerialDebugSyscalls::Disabled), "false");
+        assert_eq!(format_value(&SerialDebugSyscalls::Enabled), "true");
+        assert_eq!(format_value(&SerialDebugSyscalls::OutputOnly), "output-only");
     }
 
     #[test]

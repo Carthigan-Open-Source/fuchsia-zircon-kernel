@@ -4,8 +4,10 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+// TODO(https://fxbug.dev/576429247): Delete once there is enough testing in
+// the boot-options Rust crate.
+
 #include <lib/boot-options/boot-options.h>
-#include <lib/boot-options/test-types.h>
 #include <lib/boot-options/types.h>
 #include <lib/fit/defer.h>
 
@@ -16,54 +18,49 @@ namespace {
 constexpr size_t kFileSizeMax = 64;
 
 //
-// Retrieves the BootOptions test-only member backed by a given type.
+// Retrieves the BootOptions member that stands in for those of a given type.
 //
 template <typename OptionType>
 OptionType GetValue(const BootOptions& options);
 
 template <>
 bool GetValue<bool>(const BootOptions& options) {
-  return options.test_bool;
+  return options.aslr_disabled;
 }
 
 template <>
 uint32_t GetValue<uint32_t>(const BootOptions& options) {
-  return options.test_uint32;
+  return options.ktrace_bufsize;
 }
 
 template <>
 uint64_t GetValue<uint64_t>(const BootOptions& options) {
-  return options.test_uint64;
+  return options.memory_limit_mb;
 }
 
 template <>
 SmallString GetValue<SmallString>(const BootOptions& options) {
-  return options.test_smallstring;
+  return options.select;
 }
 
 template <>
-TestEnum GetValue<TestEnum>(const BootOptions& options) {
-  return options.test_enum;
-}
-
-template <>
-TestStruct GetValue<TestStruct>(const BootOptions& options) {
-  return options.test_struct;
+SerialDebugSyscalls GetValue<SerialDebugSyscalls>(const BootOptions& options) {
+  return options.enable_serial_syscalls;
 }
 
 template <>
 RedactedHex GetValue<RedactedHex>(const BootOptions& options) {
-  return options.test_redacted_hex;
+  return options.entropy_mixin;
 }
 
 template <>
 AutoOr<uint32_t> GetValue<AutoOr<uint32_t>>(const BootOptions& options) {
-  return options.test_auto_or_uint32;
+  return options.smp_max_cpus;
 }
 
 template <>
 AutoOr<uint64_t> GetValue<AutoOr<uint64_t>>(const BootOptions& options) {
-  return options.test_auto_or_uint64;
+  return options.pmm_checker_fill_size;
 }
 
 template <>
@@ -73,54 +70,49 @@ stdbind::optional<RamReservation> GetValue<stdbind::optional<RamReservation>>(
 }
 
 //
-// Updates the BootOptions test-only member backed by a given type.
+// Updates the BootOptions member that stands in for those of a given type.
 //
 template <typename OptionType>
 void SetManyValue(BootOptions* options, OptionType value);
 
 template <>
 void SetManyValue<bool>(BootOptions* options, bool value) {
-  options->test_bool = value;
+  options->aslr_disabled = value;
 }
 
 template <>
 void SetManyValue<uint32_t>(BootOptions* options, uint32_t value) {
-  options->test_uint32 = value;
+  options->ktrace_bufsize = value;
 }
 
 template <>
 void SetManyValue<uint64_t>(BootOptions* options, uint64_t value) {
-  options->test_uint64 = value;
+  options->memory_limit_mb = value;
 }
 
 template <>
 void SetManyValue<SmallString>(BootOptions* options, SmallString value) {
-  options->test_smallstring = value;
+  options->select = value;
 }
 
 template <>
-void SetManyValue<TestEnum>(BootOptions* options, TestEnum value) {
-  options->test_enum = value;
-}
-
-template <>
-void SetManyValue<TestStruct>(BootOptions* options, TestStruct value) {
-  options->test_struct = value;
+void SetManyValue<SerialDebugSyscalls>(BootOptions* options, SerialDebugSyscalls value) {
+  options->enable_serial_syscalls = value;
 }
 
 template <>
 void SetManyValue<RedactedHex>(BootOptions* options, RedactedHex value) {
-  options->test_redacted_hex = value;
+  options->entropy_mixin = value;
 }
 
 template <>
 void SetManyValue<AutoOr<uint32_t>>(BootOptions* options, AutoOr<uint32_t> value) {
-  options->test_auto_or_uint32 = value;
+  options->smp_max_cpus = value;
 }
 
 template <>
 void SetManyValue<AutoOr<uint64_t>>(BootOptions* options, AutoOr<uint64_t> value) {
-  options->test_auto_or_uint64 = value;
+  options->pmm_checker_fill_size = value;
 }
 
 template <>
@@ -130,7 +122,7 @@ void SetManyValue<stdbind::optional<RamReservation>>(BootOptions* options,
 }
 
 //
-// Compares values of a particular test option type.
+// Compares values of a particular option type.
 //
 template <typename OptionType>
 void CompareValues(const OptionType& lhs, const OptionType& rhs) {
@@ -159,7 +151,7 @@ void CompareValues<stdbind::optional<RamReservation>>(
 }
 
 //
-// Tests, templated by test option type.
+// Tests, templated by option type.
 //
 template <typename OptionType>
 void TestParsing(std::string_view name, std::string_view to_set, OptionType expected_value) {
@@ -201,98 +193,91 @@ void TestUnparsing(std::string_view name, OptionType value, std::string_view exp
 }
 
 TEST(ParsingTests, DefaultBoolValue) {
-  ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("test.option.bool", "", false));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("aslr.disable", "", false));
 }
 
 TEST(ParsingTests, FalseyBoolValues) {
-  ASSERT_NO_FATAL_FAILURE(
-      TestUnparsing<bool>("test.option.bool", false, "test.option.bool=false\n"));
+  ASSERT_NO_FATAL_FAILURE(TestUnparsing<bool>("aslr.disable", false, "aslr.disable=false\n"));
 
-  ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("test.option.bool", "test.option.bool=0", false));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("aslr.disable", "aslr.disable=0", false));
 
-  ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("test.option.bool", "test.option.bool=off", false));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("aslr.disable", "aslr.disable=off", false));
 }
 
 TEST(ParsingTests, TruthyBoolValues) {
-  ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("test.option.bool", "test.option.bool=true", true));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("aslr.disable", "aslr.disable=true", true));
 
   // A truthy value is by definition anything that isn't falsey (see above).
-  ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("test.option.bool", "test.option.bool=", true));
-  ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("test.option.bool", "test.option.bool=anything", true));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("aslr.disable", "aslr.disable=", true));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("aslr.disable", "aslr.disable=anything", true));
 }
 
 TEST(UnparsingTests, FalseBoolValue) {
-  ASSERT_NO_FATAL_FAILURE(
-      TestUnparsing<bool>("test.option.bool", false, "test.option.bool=false\n"));
+  ASSERT_NO_FATAL_FAILURE(TestUnparsing<bool>("aslr.disable", false, "aslr.disable=false\n"));
 }
 
 TEST(UnparsingTests, TrueBoolValue) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<bool>("test.option.bool", true, "test.option.bool=true\n"));
+  ASSERT_NO_FATAL_FAILURE(TestUnparsing<bool>("aslr.disable", true, "aslr.disable=true\n"));
 }
 
 TEST(ParsingTests, DefaultUint32Value) {
-  ASSERT_NO_FATAL_FAILURE(TestParsing<uint32_t>("test.option.uint32", "", 123));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<uint32_t>("ktrace.bufsize", "", 32));
 }
 
 TEST(ParsingTests, BasicUint32Value) {
-  ASSERT_NO_FATAL_FAILURE(
-      TestParsing<uint32_t>("test.option.uint32", "test.option.uint32=123", 123));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<uint32_t>("ktrace.bufsize", "ktrace.bufsize=123", 123));
 }
 
 TEST(ParsingTests, HexUint32Value) {
-  ASSERT_NO_FATAL_FAILURE(
-      TestParsing<uint32_t>("test.option.uint32", "test.option.uint32=0x123", 0x123));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<uint32_t>("ktrace.bufsize", "ktrace.bufsize=0x123", 0x123));
 }
 
 TEST(ParsingTests, NegativeUint32Value) {
   ASSERT_NO_FATAL_FAILURE(
-      TestParsing<uint32_t>("test.option.uint32", "test.option.uint32=-123", ~uint32_t{123} + 1));
+      TestParsing<uint32_t>("ktrace.bufsize", "ktrace.bufsize=-123", ~uint32_t{123} + 1));
 }
 
 TEST(UnparsingTests, BasicUint32Value) {
-  ASSERT_NO_FATAL_FAILURE(
-      TestUnparsing<uint32_t>("test.option.uint32", 123, "test.option.uint32=0x7b\n"));
+  ASSERT_NO_FATAL_FAILURE(TestUnparsing<uint32_t>("ktrace.bufsize", 123, "ktrace.bufsize=0x7b\n"));
 }
 
 TEST(ParsingTests, DefaultUint64Value) {
-  ASSERT_NO_FATAL_FAILURE(TestParsing<uint64_t>("test.option.uint64", "", 456));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<uint64_t>("kernel.memory-limit-mb", "", 0));
 }
 
 TEST(ParsingTests, BasicUint64Value) {
   ASSERT_NO_FATAL_FAILURE(
-      TestParsing<uint64_t>("test.option.uint64", "test.option.uint64=456", 456));
+      TestParsing<uint64_t>("kernel.memory-limit-mb", "kernel.memory-limit-mb=456", 456));
 }
 
 TEST(ParsingTests, HexUint64Value) {
   ASSERT_NO_FATAL_FAILURE(
-      TestParsing<uint64_t>("test.option.uint64", "test.option.uint64=0x456", 0x456));
+      TestParsing<uint64_t>("kernel.memory-limit-mb", "kernel.memory-limit-mb=0x456", 0x456));
 }
 
 TEST(ParsingTests, NegativeUint64Value) {
-  ASSERT_NO_FATAL_FAILURE(
-      TestParsing<uint64_t>("test.option.uint64", "test.option.uint64=-456", ~uint64_t{456} + 1));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<uint64_t>("kernel.memory-limit-mb",
+                                                "kernel.memory-limit-mb=-456", ~uint64_t{456} + 1));
 }
 
 TEST(ParsingTests, LargeUint64Value) {
   ASSERT_NO_FATAL_FAILURE(TestParsing<uint64_t>(
-      "test.option.uint64", "test.option.uint64=0x87654321012345678", 0x7654321012345678));
+      "kernel.memory-limit-mb", "kernel.memory-limit-mb=0x87654321012345678", 0x7654321012345678));
 }
 
 TEST(UnparsingTests, BasicUint64Value) {
   ASSERT_NO_FATAL_FAILURE(
-      TestUnparsing<uint64_t>("test.option.uint64", 456, "test.option.uint64=0x1c8\n"));
+      TestUnparsing<uint64_t>("kernel.memory-limit-mb", 456, "kernel.memory-limit-mb=0x1c8\n"));
 }
 
 TEST(ParsingTests, DefaultSmallStringValue) {
   ASSERT_NO_FATAL_FAILURE(
-      TestParsing<SmallString>("test.option.smallstring", "",
-                               {'t', 'e', 's', 't', '-', 'd', 'e', 'f', 'a', 'u', 'l', 't', '-',
-                                'v', 'a', 'l', 'u', 'e', '\0'}));
+      TestParsing<SmallString>("kernel.select", "", {'z', 'i', 'r', 'c', 'o', 'n', '\0'}));
 }
 
 TEST(ParsingTests, BasicSmallStringValue) {
   ASSERT_NO_FATAL_FAILURE(
-      TestParsing<SmallString>("test.option.smallstring", "test.option.smallstring=new-value",
+      TestParsing<SmallString>("kernel.select", "kernel.select=new-value",
                                {'n', 'e', 'w', '-', 'v', 'a', 'l', 'u', 'e', '\0'}));
 }
 
@@ -313,8 +298,8 @@ TEST(ParsingTests, LargeSmallStringValue) {
       'a', 'b', 'c', '\0',                                                    //
   };
 
-  ASSERT_NO_FATAL_FAILURE(TestParsing<SmallString>("test.option.smallstring",
-                                                   "test.option.smallstring="  // Seven alphabets.
+  ASSERT_NO_FATAL_FAILURE(TestParsing<SmallString>("kernel.select",
+                                                   "kernel.select="  // Seven alphabets.
                                                    "abcdefghijklmnopqrstuvwxyz"
                                                    "abcdefghijklmnopqrstuvwxyz"
                                                    "abcdefghijklmnopqrstuvwxyz"
@@ -327,185 +312,167 @@ TEST(ParsingTests, LargeSmallStringValue) {
 
 TEST(UnparsingTests, BasicSmallStringValue) {
   ASSERT_NO_FATAL_FAILURE(TestUnparsing<SmallString>(
-      "test.option.smallstring", {'n', 'e', 'w', '-', 'v', 'a', 'l', 'u', 'e', '\0'},
-      "test.option.smallstring=new-value\n"));
+      "kernel.select", {'n', 'e', 'w', '-', 'v', 'a', 'l', 'u', 'e', '\0'},
+      "kernel.select=new-value\n"));
 }
 
 TEST(ParsingTests, DefaultEnumValue) {
-  ASSERT_NO_FATAL_FAILURE(TestParsing<TestEnum>("test.option.enum", "", TestEnum::kDefault));
-  ASSERT_NO_FATAL_FAILURE(
-      TestParsing<TestEnum>("test.option.enum", "test.option.enum=notanenum", TestEnum::kDefault));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<SerialDebugSyscalls>("kernel.enable-serial-syscalls", "",
+                                                           SerialDebugSyscalls::kDisabled));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<SerialDebugSyscalls>(
+      "kernel.enable-serial-syscalls", "kernel.enable-serial-syscalls=notanenum",
+      SerialDebugSyscalls::kDisabled));
 }
 
 TEST(ParsingTests, BasicEnumValues) {
-  ASSERT_NO_FATAL_FAILURE(
-      TestParsing<TestEnum>("test.option.enum", "test.option.enum=default", TestEnum::kDefault));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<SerialDebugSyscalls>("kernel.enable-serial-syscalls",
+                                                           "kernel.enable-serial-syscalls=false",
+                                                           SerialDebugSyscalls::kDisabled));
 
-  ASSERT_NO_FATAL_FAILURE(
-      TestParsing<TestEnum>("test.option.enum", "test.option.enum=value1", TestEnum::kValue1));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<SerialDebugSyscalls>("kernel.enable-serial-syscalls",
+                                                           "kernel.enable-serial-syscalls=true",
+                                                           SerialDebugSyscalls::kEnabled));
 
-  ASSERT_NO_FATAL_FAILURE(
-      TestParsing<TestEnum>("test.option.enum", "test.option.enum=value2", TestEnum::kValue2));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<SerialDebugSyscalls>(
+      "kernel.enable-serial-syscalls", "kernel.enable-serial-syscalls=output-only",
+      SerialDebugSyscalls::kOutputOnly));
 }
 
 TEST(ParsingTests, UnknownEnumValue) {
-  ASSERT_NO_FATAL_FAILURE(
-      TestParsing<TestEnum>("test.option.enum", "test.option.enum=unknown", TestEnum::kDefault));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<SerialDebugSyscalls>("kernel.enable-serial-syscalls",
+                                                           "kernel.enable-serial-syscalls=unknown",
+                                                           SerialDebugSyscalls::kDisabled));
 }
 
 TEST(UnparsingTests, BasicEnumValues) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<TestEnum>("test.option.enum", TestEnum::kDefault,
-                                                  "test.option.enum=default\n"));
+  ASSERT_NO_FATAL_FAILURE(TestUnparsing<SerialDebugSyscalls>(
+      "kernel.enable-serial-syscalls", SerialDebugSyscalls::kDisabled,
+      "kernel.enable-serial-syscalls=false\n"));
 
-  ASSERT_NO_FATAL_FAILURE(
-      TestUnparsing<TestEnum>("test.option.enum", TestEnum::kValue1, "test.option.enum=value1\n"));
+  ASSERT_NO_FATAL_FAILURE(TestUnparsing<SerialDebugSyscalls>(
+      "kernel.enable-serial-syscalls", SerialDebugSyscalls::kEnabled,
+      "kernel.enable-serial-syscalls=true\n"));
 
-  ASSERT_NO_FATAL_FAILURE(
-      TestUnparsing<TestEnum>("test.option.enum", TestEnum::kValue2, "test.option.enum=value2\n"));
-}
-
-TEST(ParsingTests, DefaultStructValue) {
-  ASSERT_NO_FATAL_FAILURE(TestParsing<TestStruct>("test.option.struct", "", {}));
-  ASSERT_NO_FATAL_FAILURE(
-      TestParsing<TestStruct>("test.option.struct", "test.option.struct=notvalidthingy", {}));
-}
-
-TEST(ParsingTests, BasicStructValue) {
-  ASSERT_NO_FATAL_FAILURE(
-      TestParsing<TestStruct>("test.option.struct", "test.option.struct=test", {.present = true}));
-}
-
-TEST(ParsingTests, UnparsableStructValue) {
-  ASSERT_NO_FATAL_FAILURE(TestParsing<TestStruct>(
-      // We expect no change from the default value.
-      "test.option.struct", "test.option.struct=unparsable", {}));
-}
-
-TEST(UnparsingTests, BasicStructValue) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<TestStruct>("test.option.struct", {.present = true},
-                                                    "test.option.struct=test\n"));
-}
-
-TEST(UnparsingTests, EmptyStructValue) {
-  ASSERT_NO_FATAL_FAILURE(
-      TestUnparsing<TestStruct>("test.option.struct", {}, "test.option.struct=test\n"));
+  ASSERT_NO_FATAL_FAILURE(TestUnparsing<SerialDebugSyscalls>(
+      "kernel.enable-serial-syscalls", SerialDebugSyscalls::kOutputOnly,
+      "kernel.enable-serial-syscalls=output-only\n"));
 }
 
 TEST(ParsingTests, DefaultRedatedHexValue) {
-  ASSERT_NO_FATAL_FAILURE(TestParsing<RedactedHex>("test.option.redacted_hex", "", {}));
-  ASSERT_NO_FATAL_FAILURE(TestParsing<RedactedHex>("test.option.redacted_hex",
-                                                   "test.option.redacted_hex=THISISNOTHEX", {}));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<RedactedHex>("kernel.entropy-mixin", "", {}));
+  ASSERT_NO_FATAL_FAILURE(
+      TestParsing<RedactedHex>("kernel.entropy-mixin", "kernel.entropy-mixin=THISISNOTHEX", {}));
 }
 
 TEST(ParsingTests, BasicRedatedHexValue) {
   // If we inline, the string will point to rodata, which will result in a
   // segmentation fault on redaction.
-  const char to_set[] = "test.option.redacted_hex=abc123";
-  ASSERT_NO_FATAL_FAILURE(TestParsing<RedactedHex>("test.option.redacted_hex", to_set,
+  const char to_set[] = "kernel.entropy-mixin=abc123";
+  ASSERT_NO_FATAL_FAILURE(TestParsing<RedactedHex>("kernel.entropy-mixin", to_set,
                                                    {
                                                        .hex = {'a', 'b', 'c', '1', '2', '3', '\0'},
                                                        .len = 6,
                                                    }));
-  EXPECT_STREQ("test.option.redacted_hex=xxxxxx", to_set);
+  EXPECT_STREQ("kernel.entropy-mixin=xxxxxx", to_set);
 }
 
 TEST(ParsingTests, NonHexRedatedHexValue) {
   // We expect neither the updating of the BootOptions member nor redaction
   // when non-hex characters are present (e.g., 'x', 'y', or 'z').
-  const char to_set[] = "test.option.redacted_hex=xyz123";
-  ASSERT_NO_FATAL_FAILURE(TestParsing<RedactedHex>("test.option.redacted_hex", to_set, {}));
-  EXPECT_STREQ("test.option.redacted_hex=xyz123", to_set);
+  const char to_set[] = "kernel.entropy-mixin=xyz123";
+  ASSERT_NO_FATAL_FAILURE(TestParsing<RedactedHex>("kernel.entropy-mixin", to_set, {}));
+  EXPECT_STREQ("kernel.entropy-mixin=xyz123", to_set);
 }
 
 TEST(UnparsingTests, BasicRedatedHexValue) {
   ASSERT_NO_FATAL_FAILURE(
-      TestUnparsing<RedactedHex>("test.option.redacted_hex",
+      TestUnparsing<RedactedHex>("kernel.entropy-mixin",
                                  {
                                      .hex = {'a', 'b', 'c', '1', '2', '3', '\0'},
                                      .len = 6,
                                  },
-                                 "test.option.redacted_hex=<redacted.6.hex.chars>\n"));
+                                 "kernel.entropy-mixin=<redacted.6.hex.chars>\n"));
 }
 
 TEST(UnparsingTests, EmptyRedatedHexValue) {
   ASSERT_NO_FATAL_FAILURE(
-      TestUnparsing<RedactedHex>("test.option.redacted_hex", {}, "test.option.redacted_hex=\n"));
+      TestUnparsing<RedactedHex>("kernel.entropy-mixin", {}, "kernel.entropy-mixin=\n"));
 }
 
 TEST(ParsingTests, AutoOrUint32Default) {
-  ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint32_t>>("test.option.auto-or-uint32", "", {}));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint32_t>>("kernel.smp.maxcpus", "", {}));
 }
 
 TEST(ParsingTests, AutoOrUint32Auto) {
-  ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint32_t>>("test.option.auto-or-uint32",
-                                                        "test.option.auto-or-uint32=auto", {}));
+  ASSERT_NO_FATAL_FAILURE(
+      TestParsing<AutoOr<uint32_t>>("kernel.smp.maxcpus", "kernel.smp.maxcpus=auto", {}));
 }
 
 TEST(ParsingTests, AutoOrUint32BasicValue) {
   ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint32_t>>(
-      "test.option.auto-or-uint32", "test.option.auto-or-uint32=123", AutoOr<uint32_t>{123}));
+      "kernel.smp.maxcpus", "kernel.smp.maxcpus=123", AutoOr<uint32_t>{123}));
 }
 
 TEST(ParsingTests, AutoOrUint32Unparsable) {
   // We expect no change if an unparsable value.
   ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint32_t>>(
-      "test.option.auto-or-uint32", "test.option.auto-or-uint32=neither-auto-nor-int", {}));
+      "kernel.smp.maxcpus", "kernel.smp.maxcpus=neither-auto-nor-int", {}));
 
   ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint32_t>>(
-      "test.option.auto-or-uint32", "test.option.auto-or-uint32=123", AutoOr<uint32_t>{123}));
+      "kernel.smp.maxcpus", "kernel.smp.maxcpus=123", AutoOr<uint32_t>{123}));
 
   // And we expect a formerly set value to be reset with an unparsable one.
   ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint32_t>>(
-      "test.option.auto-or-uint32", "test.option.auto-or-uint32=neither-auto-nor-int",
-      AutoOr<uint32_t>{}));
+      "kernel.smp.maxcpus", "kernel.smp.maxcpus=neither-auto-nor-int", AutoOr<uint32_t>{}));
 }
 
 TEST(UnparsingTests, AutoOrUint32Auto) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<AutoOr<uint32_t>>(
-      "test.option.auto-or-uint32", AutoOr<uint32_t>{}, "test.option.auto-or-uint32=auto\n"));
+  ASSERT_NO_FATAL_FAILURE(TestUnparsing<AutoOr<uint32_t>>("kernel.smp.maxcpus", AutoOr<uint32_t>{},
+                                                          "kernel.smp.maxcpus=auto\n"));
 }
 
 TEST(UnparsingTests, AutoOrUint32BasicValue) {
   ASSERT_NO_FATAL_FAILURE(TestUnparsing<AutoOr<uint32_t>>(
-      "test.option.auto-or-uint32", AutoOr<uint32_t>{123}, "test.option.auto-or-uint32=0x7b\n"));
+      "kernel.smp.maxcpus", AutoOr<uint32_t>{123}, "kernel.smp.maxcpus=0x7b\n"));
 }
 
 TEST(ParsingTests, AutoOrUint64Default) {
-  ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint64_t>>("test.option.auto-or-uint64", "", {}));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint64_t>>("kernel.pmm-checker.fill-size", "", {}));
 }
 
 TEST(ParsingTests, AutoOrUint64Auto) {
-  ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint64_t>>("test.option.auto-or-uint64",
-                                                        "test.option.auto-or-uint64=auto", {}));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint64_t>>("kernel.pmm-checker.fill-size",
+                                                        "kernel.pmm-checker.fill-size=auto", {}));
 }
 
 TEST(ParsingTests, AutoOrUint64BasicValue) {
   ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint64_t>>(
-      "test.option.auto-or-uint64", "test.option.auto-or-uint64=456", AutoOr<uint64_t>{456}));
+      "kernel.pmm-checker.fill-size", "kernel.pmm-checker.fill-size=456", AutoOr<uint64_t>{456}));
 }
 
 TEST(ParsingTests, AutoOrUint64Unparsable) {
   // We expect no change if an unparsable value.
   ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint64_t>>(
-      "test.option.auto-or-uint64", "test.option.auto-or-uint64=neither-auto-nor-int", {}));
+      "kernel.pmm-checker.fill-size", "kernel.pmm-checker.fill-size=neither-auto-nor-int", {}));
 
   ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint64_t>>(
-      "test.option.auto-or-uint64", "test.option.auto-or-uint64=456", AutoOr<uint64_t>{456}));
+      "kernel.pmm-checker.fill-size", "kernel.pmm-checker.fill-size=456", AutoOr<uint64_t>{456}));
 
   // And we expect a formerly set value to be reset with an unparsable one.
   ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint64_t>>(
-      "test.option.auto-or-uint64", "test.option.auto-or-uint64=neither-auto-nor-int",
+      "kernel.pmm-checker.fill-size", "kernel.pmm-checker.fill-size=neither-auto-nor-int",
       AutoOr<uint64_t>{}));
 }
 
 TEST(UnparsingTests, AutoOrUint64Auto) {
   ASSERT_NO_FATAL_FAILURE(TestUnparsing<AutoOr<uint64_t>>(
-      "test.option.auto-or-uint64", AutoOr<uint64_t>{}, "test.option.auto-or-uint64=auto\n"));
+      "kernel.pmm-checker.fill-size", AutoOr<uint64_t>{}, "kernel.pmm-checker.fill-size=auto\n"));
 }
 
 TEST(UnparsingTests, AutoOrUint64BasicValue) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<AutoOr<uint64_t>>(
-      "test.option.auto-or-uint64", AutoOr<uint64_t>{456}, "test.option.auto-or-uint64=0x1c8\n"));
+  ASSERT_NO_FATAL_FAILURE(TestUnparsing<AutoOr<uint64_t>>("kernel.pmm-checker.fill-size",
+                                                          AutoOr<uint64_t>{456},
+                                                          "kernel.pmm-checker.fill-size=0x1c8\n"));
 }
 
 TEST(ParsingTests, SetManyAdditivity) {
@@ -513,19 +480,19 @@ TEST(ParsingTests, SetManyAdditivity) {
   auto cleanup = fit::defer([f]() { fclose(f); });
 
   BootOptions options;
-  options.test_bool = false;
-  options.test_uint32 = 0;
-  options.test_uint64 = 0;
+  options.aslr_disabled = false;
+  options.ktrace_bufsize = 0;
+  options.memory_limit_mb = 0;
 
-  options.SetMany("test.option.bool=true test.option.uint32=123", f);
-  EXPECT_TRUE(options.test_bool);
-  EXPECT_EQ(123, options.test_uint32);
-  EXPECT_EQ(0, options.test_uint64);
+  options.SetMany("aslr.disable=true ktrace.bufsize=123", f);
+  EXPECT_TRUE(options.aslr_disabled);
+  EXPECT_EQ(123, options.ktrace_bufsize);
+  EXPECT_EQ(0, options.memory_limit_mb);
 
-  options.SetMany("test.option.bool=false test.option.uint64=456", f);
-  EXPECT_FALSE(options.test_bool);
-  EXPECT_EQ(123, options.test_uint32);
-  EXPECT_EQ(456, options.test_uint64);
+  options.SetMany("aslr.disable=false kernel.memory-limit-mb=456", f);
+  EXPECT_FALSE(options.aslr_disabled);
+  EXPECT_EQ(123, options.ktrace_bufsize);
+  EXPECT_EQ(456, options.memory_limit_mb);
 
   char buff[kFileSizeMax];
   size_t n = fread(buff, 1, kFileSizeMax, f);
@@ -540,31 +507,29 @@ TEST(ParsingTests, UnknownValueResetsToDefault) {
   BootOptions options;
   // Needs to be backed by mutable storage, so Redact can update in place.
   std::string command_line =
-      "test.option.uint32=1 test.option.uint64=1 "
-      "test.option.enum=value1 test.option.struct=test "
-      "test.option.uint32=notint test.option.uint64=notint "
-      "test.option.enum=notenum test.option.struct=xxxx";
+      "ktrace.bufsize=1 kernel.memory-limit-mb=1 "
+      "kernel.enable-serial-syscalls=true "
+      "ktrace.bufsize=notint kernel.memory-limit-mb=notint "
+      "kernel.enable-serial-syscalls=notenum";
 
   // valid then invalid values.
   options.SetMany(command_line, f);
-  EXPECT_EQ(123, options.test_uint32);
-  EXPECT_EQ(456, options.test_uint64);
-  EXPECT_EQ(TestStruct{}, options.test_struct);
-  EXPECT_EQ(TestEnum::kDefault, options.test_enum);
+  EXPECT_EQ(32, options.ktrace_bufsize);
+  EXPECT_EQ(0, options.memory_limit_mb);
+  EXPECT_EQ(SerialDebugSyscalls::kDisabled, options.enable_serial_syscalls);
 
   command_line =
-      "test.option.uint32=1 test.option.uint64=1 "
-      "test.option.enum=value1 test.option.struct=test "
-      "test.option.uint32=notint test.option.uint64=notint "
-      "test.option.enum=notenum test.option.struct=xxxx "
-      "test.option.uint32=1 test.option.uint64=1 "
-      "test.option.enum=value2 test.option.struct=test";
+      "ktrace.bufsize=1 kernel.memory-limit-mb=1 "
+      "kernel.enable-serial-syscalls=true "
+      "ktrace.bufsize=notint kernel.memory-limit-mb=notint "
+      "kernel.enable-serial-syscalls=notenum "
+      "ktrace.bufsize=1 kernel.memory-limit-mb=1 "
+      "kernel.enable-serial-syscalls=output-only";
   // Now repeat with a valid option after an unknown value.
   options.SetMany(command_line, f);
-  EXPECT_EQ(1, options.test_uint32);
-  EXPECT_EQ(1, options.test_uint64);
-  EXPECT_TRUE(options.test_struct.present);
-  EXPECT_EQ(TestEnum::kValue2, options.test_enum);
+  EXPECT_EQ(1, options.ktrace_bufsize);
+  EXPECT_EQ(1, options.memory_limit_mb);
+  EXPECT_EQ(SerialDebugSyscalls::kOutputOnly, options.enable_serial_syscalls);
 
   char buff[kFileSizeMax];
   size_t n = fread(buff, 1, kFileSizeMax, f);

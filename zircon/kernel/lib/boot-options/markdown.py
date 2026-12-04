@@ -18,7 +18,6 @@ SPECIAL_TYPES = {
     "AutoOr<uint64_t>": r"\[auto | \<uint64>\]",
     "SmallString": r"\<string>",
     "RedactedHex": r"\<hexadecimal>",
-    "TestOption": "test",
     "uart::all::Config<>": r"\[none | legacy | qemu | \<type>,\<base>,\<irq>\]",
 }
 
