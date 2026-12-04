@@ -47,6 +47,11 @@ sdk_source_set("trace-engine-headersonly") {
   ]
   sdk_area = "Diagnostics"
   category = "partner"
+  friend = [
+    "//src/performance/trace_manager/tests:*",
+    "//zircon/system/ulib/trace-engine/test:*",
+    "//zircon/system/ulib/trace-test-utils:*",
+  ]
   sdk_name = "trace-engine-headersonly"
   public_configs = [ ":trace_engine_include" ]
   stable = true
@@ -58,6 +63,10 @@ sdk_source_set("trace-engine-headersonly") {
     "//zircon/system/ulib/trace-vthread:*",
   ]
   public_deps = [ "//sdk/lib/async" ]
+  if (!is_fuchsia) {
+    public_deps += [ "//src/zircon/lib/zircon" ]
+  }
+  check_includes_strict = false
 }
 if (is_fuchsia) {
   zx_library("trace-engine") {
@@ -109,6 +118,7 @@ if (is_fuchsia) {
     ]
     sdk = "shared"
     bazel_target = ":trace-engine_gn_outputs"
+    check_includes_strict = false
   }
 }
 if (is_fuchsia) {
@@ -145,6 +155,7 @@ if (is_fuchsia) {
       "//sdk/lib/async",
     ]
     sdk = "static"
+    check_includes_strict = false
   }
 }
 

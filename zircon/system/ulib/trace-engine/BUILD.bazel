@@ -23,6 +23,11 @@ exports_files(
 
 # Header-only source package for use by trace-provider:handler,
 # which is engine-agnostic.
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# buildifier: leave-alone - Do not sort `fuchsia_*` and `non_fuchsia_*`.
+# @bazel2gn:raw_attribute:check_includes_strict = false
 idk_cc_source_library(
     name = "trace-engine-headersonly",
     srcs = ["include/lib/trace-engine/buffer_internal.h"],
@@ -35,6 +40,11 @@ idk_cc_source_library(
     ],
     api_area = "Diagnostics",
     category = "partner",
+    friend = [
+        "//src/performance/trace_manager/tests:*",
+        "//zircon/system/ulib/trace-engine/test:*",
+        "//zircon/system/ulib/trace-test-utils:*",
+    ],
     idk_name = "trace-engine-headersonly",
     public_configs = [":trace_engine_include"],  # For bazel2gn conversion only.
     stable = True,
@@ -48,6 +58,7 @@ idk_cc_source_library(
         # <trace-engine/handler.h> has #include <lib/async/dispatcher.h>.
         "//sdk/lib/async",
     ],
+    non_fuchsia_deps = ["//src/zircon/lib/zircon"],
 )
 
 # We build trace-engine in two different ways:
@@ -70,7 +81,11 @@ idk_cc_source_library(
 # In the toolchain that matches Bazel's build configuration, use the
 # Bazel-built library. See //build/bazel/bazel_shared_library.gni.
 # TODO(https://fxbug.dev/570694755): Verify whether trace-engine should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
 # @bazel2gn:raw_attribute:bazel_target = ":trace-engine_gn_outputs"
+# @bazel2gn:raw_attribute:check_includes_strict = false
 idk_cc_shared_library_zx(
     name = "trace-engine",
     srcs = [
@@ -131,6 +146,10 @@ idk_cc_shared_library_zx(
 #     instead statically links against the trace-engine libraries so that it can safely trace with a
 #     known implementation of trace-engine.
 # TODO(https://fxbug.dev/570694755): Verify whether trace-engine-static should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes_strict = false
 fx_cc_static_library_zx(
     name = "trace-engine-static",
     srcs = [
