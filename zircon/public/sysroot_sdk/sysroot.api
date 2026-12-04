@@ -195,7 +195,7 @@
   "include/zircon/syscalls/iob.h": "ae1218cbb427cdcb70eff4b2654e9dc5",
   "include/zircon/syscalls/iommu.h": "230dbdd1a812abe974b355d46d1981ea",
   "include/zircon/syscalls/log.h": "2871da0e24533fc60a1ecc42a258233a",
-  "include/zircon/syscalls/object.h": "50c2259ec43c27b3e75c88c646ab0802",
+  "include/zircon/syscalls/object.h": "82957189765cc8394ff77131b8769d78",
   "include/zircon/syscalls/policy.h": "002bd325b1b62356dc220c0f9719c4ab",
   "include/zircon/syscalls/port.h": "b3efb3b2abc20c658064ec9ede446d27",
   "include/zircon/syscalls/profile.h": "b8a1d8546c561cdee367d2ee821f0dcb",

@@ -372,9 +372,10 @@ impl Bti {
         }
     }
 
-    /// Returns the smallest physical memory monitoring granularity (in bytes) that [`Bti::map`]
-    /// can guarantee, upon success, to find a contiguous address range for, guaranteed to be a
-    /// power-of-two multiple of `PAGE_SIZE`.
+    /// Returns the smallest contiguity granularity (in bytes) that [`Bti::map`] guarantees upon
+    /// success: either a power-of-two multiple of `PAGE_SIZE`, or `u64::MAX` (`UINT64_MAX`) when
+    /// the IOMMU maps arbitrary physical scatter-gather pages into a single contiguous
+    /// device-virtual (IOVA) run for any pin that fits in the BTI's address space.
     pub fn minimum_contiguity(&self) -> u64 {
         match self {
             Self::Stub(bti) => bti.minimum_contiguity(),

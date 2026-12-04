@@ -924,7 +924,7 @@ impl SmmuV3Bti {
             // created a `StubIommu` instance instead).
             ArmSmmuMode::Disabled => {
                 debug_assert!(false);
-                0
+                PAGE_SIZE
             }
         }
     }

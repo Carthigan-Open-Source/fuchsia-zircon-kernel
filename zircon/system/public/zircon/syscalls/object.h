@@ -333,12 +333,24 @@ typedef struct zx_info_vmar {
 
 typedef struct zx_info_bti {
     // zx_bti_pin will always be able to return addresses that are contiguous for at
-    // least this many bytes.  E.g. if this returns 1MB, then a call to
-    // zx_bti_pin() with a size of 2MB will return at most two physically-contiguous runs.
-    // If the size were 2.5MB, it will return at most three physically-contiguous runs.
+    // least this many bytes - either a power-of-two multiple of the system page size,
+    // or UINT64_MAX when the IOMMU maps arbitrary physical scatter-gather pages into a
+    // single contiguous device-virtual (IOVA) run for any pin that fits in the BTI's
+    // address space. UINT64_MAX is a non-power-of-two, non-page-multiple sentinel that
+    // will overflow naive rounding or arithmetic (such as fbl::round_up, ZX_ROUNDUP,
+    // multiplication, or bitmasks); callers computing num_addrs for ZX_BTI_COMPRESS
+    // should either special-case UINT64_MAX (num_addrs == 1, PAGE_SIZE-aligned) or use
+    // overflow-safe ceiling division (e.g. 1 + (size - 1) / minimum_contiguity or
+    // size.div_ceil(minimum_contiguity)). E.g. if this returns 1MB, then a call to
+    // zx_bti_pin() with a size of 2MB will return at most two contiguous runs; if the
+    // size were 2.5MB, at most three contiguous runs.
     uint64_t minimum_contiguity;
 
     // The number of bytes in the device's address space (UINT64_MAX if 2^64).
+    // For an IOMMU that is unpowered at boot and whose address width is not
+    // probed until the first zx_iommu_resume(), this may initially report a
+    // smaller value and increase, up to the size supported by the IOMMU, once
+    // zx_iommu_resume() completes.
     uint64_t aspace_size;
 
     // The count of the pinned memory object tokens. Requesting this count is
