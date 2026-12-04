@@ -15,6 +15,7 @@ kernel_rust_mod("iris-rs") {
     "//sdk/rust/zx-status",
     "//src/lib/kalloc",
     "//src/lib/ksync",
+    "//src/lib/lazy_init:lazy_init_rs",
     "//src/lib/regio",
     "//src/lib/zr",
     "//third_party/rust_crates:pin-init",

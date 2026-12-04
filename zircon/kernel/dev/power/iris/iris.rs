@@ -11,6 +11,7 @@
 // Implements platform power lifecycle operations (reboot, shutdown, CPU on/off)
 // and hardware Operating Performance Point (OPP) frequency scaling across Iris CPU domains.
 
+use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
 use crate::kernel::types::PAddr;
 use crate::pdev_power::{
     ActivePowerLevelConfig, ControlInterface, IdlePowerModel, IdlePowerStateConfig, IdleStateFlags,
@@ -18,15 +19,17 @@ use crate::pdev_power::{
     power_management_boot_boost_enabled, power_management_register_domains,
     power_management_rppm_enabled, power_management_set_rate_limits,
 };
-use crate::platform_rs::timer::DurationMono;
+use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
 use crate::psci::{
     MAX_CPU_SUSPEND_STATES, PsciCpuSuspendState, PsciSuspendMode, psci_cpu_off, psci_cpu_on,
     psci_get_cpu_state, psci_get_cpu_suspend_states, psci_get_suspend_mode, psci_system_off,
     psci_system_reset_cold, psci_system_reset2_raw,
 };
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use debug::dprintf;
 use kalloc::Box;
+use lazy_init::{LazyInit, NoCheck};
 use regio::{MmioBank, Offset, RwSafe};
 #[cfg(ktest)]
 use unittest as _;
@@ -59,13 +62,35 @@ const MAX_PSCI_IDLE_STATES: usize = 8;
 const MAX_DOMAIN_IDLE_STATES: usize = 1 + MAX_PSCI_IDLE_STATES;
 zr::static_assert!(MAX_DOMAIN_IDLE_STATES <= u8::MAX as usize + 1);
 
-const DOMAIN0_REG_OFFSET: Offset<u32, RwSafe> = Offset::new(0x00);
-const DOMAIN1_REG_OFFSET: Offset<u32, RwSafe> = Offset::new(0x08);
-const DOMAIN2_REG_OFFSET: Offset<u32, RwSafe> = Offset::new(0x10);
-const DOMAIN3_REG_OFFSET: Offset<u32, RwSafe> = Offset::new(0x18);
-const OPP_REG_PHYS_BASE: PAddr = PAddr(0x200c_0790);
-const OPP_BANK_SIZE: usize = 0x20;
+const DSU_REG_OFFSET: Offset<u32, RwSafe> = Offset::new(0x00);
+const DOMAIN0_REG_OFFSET: Offset<u32, RwSafe> = Offset::new(0x10);
+const DOMAIN1_REG_OFFSET: Offset<u32, RwSafe> = Offset::new(0x18);
+const DOMAIN2_REG_OFFSET: Offset<u32, RwSafe> = Offset::new(0x20);
+const DOMAIN3_REG_OFFSET: Offset<u32, RwSafe> = Offset::new(0x28);
+const OPP_REG_PHYS_BASE: PAddr = PAddr(0x200c_0780);
+const OPP_BANK_SIZE: usize = 0x30;
 
+/// DSU/TCI hardware OPP levels occupy 3..=23 (b/575647156). Lower OPP index = higher
+/// frequency. When all clusters are at or below their idle floors (or have no active request above
+/// the lowest coupled threshold), DSU/TCI drops to `DSU_IDLE_OPP` (`op21`, 400 MHz, matching the
+/// platform soft minimum floor) instead of staying at its boot `op5`.
+const DSU_IDLE_OPP: u32 = 21;
+/// Firmware boot OPP for DSU/TCI (`op5`, 1996 MHz), held while boot boost is active.
+const DSU_BOOT_OPP: u32 = 5;
+
+/// Tracks whether boot boost is still holding CPU domains at their `boot_opp`s. Set in
+/// `iris_power_init_early` when `power_management_boot_boost_enabled()` and cleared on the first
+/// `iris_opp_set` for any domain that moves away from its `boot_opp`.
+static BOOT_BOOST_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Virtual base pointer for the mapped `[OPP_REG_PHYS_BASE, OPP_REG_PHYS_BASE + OPP_BANK_SIZE)`
+/// MMIO bank.
+///
+/// # Safety invariant
+///
+/// Any non-null pointer stored here must point to a valid, 4-byte-aligned `[ptr, ptr +
+/// OPP_BANK_SIZE)` region of readable/writable 32-bit MMIO (or volatile mock storage in ktests)
+/// that remains valid for all concurrent `get_opp_bank()` accesses.
 static OPP_REG_BASE: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
 
 const NO_REQUESTED_OPP: u64 = u64::MAX;
@@ -82,17 +107,35 @@ static REQUESTED_OPPS: [AtomicU64; POWER_DOMAIN_COUNT] = [
     AtomicU64::new(NO_REQUESTED_OPP),
 ];
 
-#[cfg(ktest)]
-fn reset_requested_opps_for_test() {
-    for opp in &REQUESTED_OPPS {
-        opp.store(NO_REQUESTED_OPP, Ordering::SeqCst);
+/// Minimum hold duration before DSU/TCI scales down (8 ms = 125 Hz down-rate limit, matching
+/// the 120 Hz frame interval / 125 Hz DSU update cadence to avoid mid-frame `op21` dips and
+/// excessive CAP DVFS writes; see b/584849983). Upward transitions apply immediately so wakeups
+/// and frame ramp-ups are not delayed.
+const DSU_DOWN_HOLD_DURATION: DurationMono = DurationMono::from_millis(8);
+const NO_DSU_OPP: u32 = u32::MAX;
+
+static DSU_LAST_WRITTEN_OPP: AtomicU32 = AtomicU32::new(NO_DSU_OPP);
+static DSU_HOLD_UNTIL_NS: AtomicI64 = AtomicI64::new(InstantMono::INFINITE_PAST.0);
+static DSU_ARMED_DEADLINE_NS: AtomicI64 = AtomicI64::new(InstantMono::INFINITE_PAST.0);
+static DSU_DOWN_TIMER_INIT_STARTED: AtomicBool = AtomicBool::new(false);
+static DSU_DOWN_TIMER_INIT: AtomicBool = AtomicBool::new(false);
+static DSU_DOWN_TIMER: LazyInit<Timer, NoCheck> = LazyInit::uninit();
+
+fn dsu_down_timer() -> Option<Pin<&'static Timer>> {
+    if !DSU_DOWN_TIMER_INIT.load(Ordering::Acquire) {
+        return None;
     }
+    // SAFETY: `DSU_DOWN_TIMER_INIT == true` was just observed with `Acquire` ordering, which is
+    // only published after `init_pin` completes; `DSU_DOWN_TIMER` is pinned in static memory.
+    Some(unsafe { Pin::new_unchecked(DSU_DOWN_TIMER.get_unchecked()) })
 }
 
 crate::ksync_kernel::declare_singleton_spinlock!(Domain0Lock);
 crate::ksync_kernel::declare_singleton_spinlock!(Domain1Lock);
 crate::ksync_kernel::declare_singleton_spinlock!(Domain2Lock);
 crate::ksync_kernel::declare_singleton_spinlock!(Domain3Lock);
+crate::ksync_kernel::declare_singleton_spinlock!(DsuLock);
+crate::ksync_kernel::declare_singleton_spinlock!(DsuTimerLock);
 
 /// Acquires the spinlock corresponding to `domain_index` and executes `f`.
 fn with_domain_lock<R>(
@@ -120,6 +163,61 @@ fn with_domain_lock<R>(
     }
 }
 
+/// Coupled CPU-to-DSU/TCI OPP entry. Ordered from lowest CPU OPP (highest frequency) to highest
+/// CPU OPP (lowest frequency); the first entry with `cpu_opp <= max_cpu_opp` selects `dsu_opp`.
+#[derive(Copy, Clone, Debug)]
+struct DsuCoupledOpp {
+    max_cpu_opp: u64,
+    dsu_opp: u32,
+}
+
+/// Coupled latency frequency table for Little (Domain 0, floor_opp = 15), derived from the
+/// platform devicetree latency DSU tables and hardware OPP mapping (b/575647156, b/584849983):
+///   opp <= 5 -> op13, 6 -> op15, 7 -> op16, <= 9 -> op17, <= 11 -> op18, <= 14 -> op19
+///
+/// Note: in the platform table, Little's `floor_opp` (15) would map to `op19`, but
+/// `coupled_dsu_opp_for_domain` intentionally treats `opp >= floor_opp` as idle (`op21`) because
+/// RPPM never requests below `floor_opp` and there is no cluster-idle signal yet (b/578185671).
+const DSU_TABLE_LITTLE: &[DsuCoupledOpp] = &[
+    DsuCoupledOpp { max_cpu_opp: 5, dsu_opp: 13 },
+    DsuCoupledOpp { max_cpu_opp: 6, dsu_opp: 15 },
+    DsuCoupledOpp { max_cpu_opp: 7, dsu_opp: 16 },
+    DsuCoupledOpp { max_cpu_opp: 9, dsu_opp: 17 },
+    DsuCoupledOpp { max_cpu_opp: 11, dsu_opp: 18 },
+    DsuCoupledOpp { max_cpu_opp: 14, dsu_opp: 19 },
+];
+
+/// Coupled latency frequency table for Medium 1 & 2 (Domains 1 & 2, floor_opp = 20):
+///   opp <= 1 -> op8, <= 3 -> op9, 4 -> op10, <= 7 -> op12, <= 10 -> op13, 11 -> op16,
+///   <= 15 -> op17, <= 18 -> op19, 19 -> op20
+const DSU_TABLE_MID: &[DsuCoupledOpp] = &[
+    DsuCoupledOpp { max_cpu_opp: 1, dsu_opp: 8 },
+    DsuCoupledOpp { max_cpu_opp: 3, dsu_opp: 9 },
+    DsuCoupledOpp { max_cpu_opp: 4, dsu_opp: 10 },
+    DsuCoupledOpp { max_cpu_opp: 7, dsu_opp: 12 },
+    DsuCoupledOpp { max_cpu_opp: 10, dsu_opp: 13 },
+    DsuCoupledOpp { max_cpu_opp: 11, dsu_opp: 16 },
+    DsuCoupledOpp { max_cpu_opp: 15, dsu_opp: 17 },
+    DsuCoupledOpp { max_cpu_opp: 18, dsu_opp: 19 },
+    DsuCoupledOpp { max_cpu_opp: 19, dsu_opp: 20 },
+];
+
+/// Coupled latency frequency table for Big (Domain 3, floor_opp = 21):
+///   opp <= 3 -> op5, <= 5 -> op8, <= 8 -> op10, <= 11 -> op12, <= 13 -> op14, 14 -> op15,
+///   <= 16 -> op16, 17 -> op17, 18 -> op18, <= 20 -> op19
+const DSU_TABLE_BIG: &[DsuCoupledOpp] = &[
+    DsuCoupledOpp { max_cpu_opp: 3, dsu_opp: 5 },
+    DsuCoupledOpp { max_cpu_opp: 5, dsu_opp: 8 },
+    DsuCoupledOpp { max_cpu_opp: 8, dsu_opp: 10 },
+    DsuCoupledOpp { max_cpu_opp: 11, dsu_opp: 12 },
+    DsuCoupledOpp { max_cpu_opp: 13, dsu_opp: 14 },
+    DsuCoupledOpp { max_cpu_opp: 14, dsu_opp: 15 },
+    DsuCoupledOpp { max_cpu_opp: 16, dsu_opp: 16 },
+    DsuCoupledOpp { max_cpu_opp: 17, dsu_opp: 17 },
+    DsuCoupledOpp { max_cpu_opp: 18, dsu_opp: 18 },
+    DsuCoupledOpp { max_cpu_opp: 20, dsu_opp: 19 },
+];
+
 #[derive(Copy, Clone, Debug)]
 struct DomainInfo {
     opp_count: u32,
@@ -127,6 +225,7 @@ struct DomainInfo {
     boot_opp: u64,
     floor_opp: u64,
     reg_offset: Offset<u32, RwSafe>,
+    dsu_table: &'static [DsuCoupledOpp],
 }
 
 const DOMAIN_INFOS: [DomainInfo; 4] = [
@@ -137,6 +236,7 @@ const DOMAIN_INFOS: [DomainInfo; 4] = [
         boot_opp: 8,
         floor_opp: 15,
         reg_offset: DOMAIN0_REG_OFFSET,
+        dsu_table: DSU_TABLE_LITTLE,
     },
     // Domain 1 (Medium 1):
     DomainInfo {
@@ -145,6 +245,7 @@ const DOMAIN_INFOS: [DomainInfo; 4] = [
         boot_opp: 11,
         floor_opp: 20,
         reg_offset: DOMAIN1_REG_OFFSET,
+        dsu_table: DSU_TABLE_MID,
     },
     // Domain 2 (Medium 2):
     DomainInfo {
@@ -153,6 +254,7 @@ const DOMAIN_INFOS: [DomainInfo; 4] = [
         boot_opp: 11,
         floor_opp: 20,
         reg_offset: DOMAIN2_REG_OFFSET,
+        dsu_table: DSU_TABLE_MID,
     },
     // Domain 3 (Big):
     DomainInfo {
@@ -161,8 +263,221 @@ const DOMAIN_INFOS: [DomainInfo; 4] = [
         boot_opp: 10,
         floor_opp: 21,
         reg_offset: DOMAIN3_REG_OFFSET,
+        dsu_table: DSU_TABLE_BIG,
     },
 ];
+
+const _: () = {
+    assert!(DOMAIN_INFOS.len() == POWER_DOMAIN_COUNT);
+
+    // Verify the OPP bank is 4-byte aligned and stays within a single 4 KiB peripheral page.
+    assert!(OPP_REG_PHYS_BASE.0.is_multiple_of(4));
+    assert!((OPP_REG_PHYS_BASE.0 & 0xfff) + OPP_BANK_SIZE <= 0x1000);
+
+    // Verify all register offsets are 4-byte aligned, in bounds, and pairwise disjoint.
+    let offsets = [
+        DSU_REG_OFFSET.value,
+        DOMAIN_INFOS[0].reg_offset.value,
+        DOMAIN_INFOS[1].reg_offset.value,
+        DOMAIN_INFOS[2].reg_offset.value,
+        DOMAIN_INFOS[3].reg_offset.value,
+    ];
+    let mut i = 0;
+    while i < offsets.len() {
+        assert!(offsets[i].is_multiple_of(4));
+        assert!(offsets[i] + core::mem::size_of::<u32>() <= OPP_BANK_SIZE);
+        let mut j = i + 1;
+        while j < offsets.len() {
+            assert!(offsets[i] != offsets[j]);
+            j += 1;
+        }
+        i += 1;
+    }
+};
+
+/// Returns the coupled DSU/TCI OPP required by `domain_index` at `opp`, or `None` if the domain
+/// is uninitialized (`NO_REQUESTED_OPP`) or out of range.
+///
+/// Drops to `Some(DSU_IDLE_OPP)` when `opp >= floor_opp` (at or slower than the floor frequency).
+fn coupled_dsu_opp_for_domain(domain_index: usize, opp: u64) -> Option<u32> {
+    let info = DOMAIN_INFOS.get(domain_index)?;
+    if opp == NO_REQUESTED_OPP {
+        return None;
+    }
+    if opp >= info.floor_opp {
+        return Some(DSU_IDLE_OPP);
+    }
+    for entry in info.dsu_table {
+        if opp <= entry.max_cpu_opp {
+            return Some(entry.dsu_opp);
+        }
+    }
+    Some(DSU_IDLE_OPP)
+}
+
+fn reset_dsu_hold_state() {
+    ksync::lock!(DsuLock::lock());
+    DSU_LAST_WRITTEN_OPP.store(NO_DSU_OPP, Ordering::Release);
+    DSU_HOLD_UNTIL_NS.store(InstantMono::INFINITE_PAST.0, Ordering::Release);
+}
+
+#[cfg(ktest)]
+fn disable_and_cancel_dsu_down_timer_for_test() -> bool {
+    ksync::lock!(DsuTimerLock::lock());
+    let timer = dsu_down_timer();
+    let prev = DSU_DOWN_TIMER_INIT.swap(false, Ordering::SeqCst);
+    if let Some(timer) = timer {
+        timer.cancel();
+    }
+    DSU_ARMED_DEADLINE_NS.store(InstantMono::INFINITE_PAST.0, Ordering::Release);
+    prev
+}
+
+fn handle_dsu_down_timer_with(
+    now_fn: impl FnOnce() -> InstantMono,
+    rearm_fn: impl FnOnce(InstantMono),
+) {
+    DSU_ARMED_DEADLINE_NS.store(InstantMono::INFINITE_PAST.0, Ordering::Release);
+    if let Ok(Some(deadline)) = update_dsu_opp_with(now_fn) {
+        DSU_ARMED_DEADLINE_NS.store(deadline.0, Ordering::Release);
+        rearm_fn(deadline);
+    }
+}
+
+#[cfg(ktest)]
+fn handle_dsu_down_timer_at(now: InstantMono, rearm_fn: impl FnOnce(InstantMono)) {
+    handle_dsu_down_timer_with(|| now, rearm_fn);
+}
+
+/// Timer callback for deferred DSU/TCI down-scaling.
+///
+/// # Safety
+///
+/// Must only be invoked by the kernel timer subsystem as `DSU_DOWN_TIMER`'s callback (with
+/// interrupts disabled and neither `DsuLock` nor `TimerLock` held on the current CPU).
+unsafe extern "C" fn dsu_down_timer_cb(
+    _timer: *mut Timer,
+    _now: i64,
+    _arg: *mut core::ffi::c_void,
+) {
+    if !DSU_DOWN_TIMER_INIT.load(Ordering::Acquire) {
+        return;
+    }
+    handle_dsu_down_timer_with(current_mono_time, |deadline| {
+        let Some(timer) = dsu_down_timer() else {
+            return;
+        };
+        // SAFETY: Called from inside `dsu_down_timer_cb` on the active timer's CPU
+        // (`Timer::set_oneshot` / `Timer::set_deadline` handles concurrent `cancel()`),
+        // `dsu_down_timer()` verified `DSU_DOWN_TIMER_INIT`, and `DsuTimerLock` serializes
+        // external callers.
+        unsafe {
+            timer.set_oneshot(deadline.0, dsu_down_timer_cb, core::ptr::null_mut());
+        }
+    });
+}
+
+fn arm_dsu_down_timer_with(deadline: InstantMono, arm_fn: impl FnOnce(InstantMono)) {
+    if DSU_ARMED_DEADLINE_NS.load(Ordering::Acquire) == deadline.0 {
+        return;
+    }
+    ksync::lock!(DsuTimerLock::lock());
+    if DSU_ARMED_DEADLINE_NS.load(Ordering::Acquire) == deadline.0 {
+        return;
+    }
+    arm_fn(deadline);
+    DSU_ARMED_DEADLINE_NS.store(deadline.0, Ordering::Release);
+}
+
+fn arm_dsu_down_timer(deadline: InstantMono) {
+    let Some(timer) = dsu_down_timer() else {
+        return;
+    };
+    arm_dsu_down_timer_with(deadline, |dl| {
+        timer.cancel();
+        // SAFETY: `dsu_down_timer()` verified `DSU_DOWN_TIMER_INIT`, `DsuTimerLock` serializes
+        // external callers, and calling `cancel()` first ensures the timer is neither in a timer
+        // list nor active on another CPU before `set_oneshot()` re-arms it.
+        unsafe {
+            timer.set_oneshot(dl.0, dsu_down_timer_cb, core::ptr::null_mut());
+        }
+    });
+}
+
+/// Computes the aggregate DSU/TCI OPP across all domains from `REQUESTED_OPPS` and writes it to
+/// `DSU_REG_OFFSET` (`0x200c_0780`), enforcing an asymmetric 8 ms down-scale hold.
+///
+/// Upward transitions (`target < last_written`) and boot boost apply immediately; downward
+/// transitions (`target > last_written`) are deferred until `now >= hold_until`, returning the
+/// deadline at which a deferred update should run.
+fn update_dsu_opp_with(
+    now_fn: impl FnOnce() -> InstantMono,
+) -> Result<Option<InstantMono>, Status> {
+    ksync::lock!(DsuLock::lock());
+    let now = now_fn();
+    let Some(bank) = get_opp_bank() else {
+        return Err(Status::BAD_STATE);
+    };
+
+    let boot_boost = BOOT_BOOST_ACTIVE.load(Ordering::Acquire);
+    let target_dsu_opp = if boot_boost {
+        DSU_BOOT_OPP
+    } else {
+        let mut min_opp: Option<u32> = None;
+        for (domain_index, requested) in REQUESTED_OPPS.iter().enumerate() {
+            // `Acquire` suffices without `SeqCst`: each `REQUESTED_OPPS[i]` is stored with
+            // `Release` under `Domain{0..3}Lock`, and every caller invokes `update_dsu_opp()` after
+            // `set_domain_opp()`, so `DsuLock`'s release-acquire chain orders all prior stores
+            // before the final `DsuLock` holder's loads.
+            let opp = requested.load(Ordering::Acquire);
+            if let Some(dsu_opp) = coupled_dsu_opp_for_domain(domain_index, opp) {
+                // Lower OPP index = higher frequency, so take the minimum across all domains.
+                min_opp = Some(min_opp.map_or(dsu_opp, |cur| cur.min(dsu_opp)));
+            }
+        }
+        // Leave DSU hardware and hold state untouched if no domain has a requested OPP yet.
+        let Some(min_opp) = min_opp else {
+            return Ok(None);
+        };
+        min_opp
+    };
+
+    let last_opp = DSU_LAST_WRITTEN_OPP.load(Ordering::Acquire);
+    let hold_until = InstantMono(DSU_HOLD_UNTIL_NS.load(Ordering::Acquire));
+    if !boot_boost && last_opp != NO_DSU_OPP {
+        if target_dsu_opp == last_opp {
+            return Ok(None);
+        }
+        if target_dsu_opp > last_opp && now < hold_until {
+            return Ok(Some(hold_until));
+        }
+    }
+
+    // SAFETY: `DSU_REG_OFFSET` names a register of the OPP block, accesses to which never
+    // trap and to which any written value is sound.
+    let reg = unsafe { bank.at(DSU_REG_OFFSET) };
+    // Unchanged non-boot-boost targets returned early above so they do not extend
+    // `DSU_HOLD_UNTIL_NS`; `system_resume()` clears `DSU_LAST_WRITTEN_OPP` to force a rewrite.
+    reg.write(target_dsu_opp);
+    DSU_LAST_WRITTEN_OPP.store(target_dsu_opp, Ordering::Release);
+    let next_hold = now + DSU_DOWN_HOLD_DURATION;
+    DSU_HOLD_UNTIL_NS.store(next_hold.0, Ordering::Release);
+    Ok(None)
+}
+
+#[cfg(ktest)]
+fn update_dsu_opp_at(now: InstantMono) -> Result<Option<InstantMono>, Status> {
+    update_dsu_opp_with(|| now)
+}
+
+/// Computes the aggregate DSU/TCI OPP across all domains from `REQUESTED_OPPS` and writes it to
+/// `DSU_REG_OFFSET` (`0x200c_0780`), arming a deferred timer if a downward step is held.
+fn update_dsu_opp() -> Result<(), Status> {
+    if let Some(deadline) = update_dsu_opp_with(current_mono_time)? {
+        arm_dsu_down_timer(deadline);
+    }
+    Ok(())
+}
 
 /// Reboots the system via PSCI cold reset or vendor-specific warm reset for panic.
 extern "C" fn iris_reboot(flags: PowerRebootFlags) -> Result<(), Status> {
@@ -217,13 +532,15 @@ fn get_opp_bank() -> Option<MmioBank<u32>> {
     if base.is_null() {
         return None;
     }
-    // SAFETY: `OPP_REG_BASE` is mapped into kernel address space during early boot
-    // and remains mapped for the kernel's lifetime.
+    // SAFETY: `OPP_REG_BASE`'s safety invariant guarantees `[base, base + OPP_BANK_SIZE)` lies
+    // within a single valid 4 KiB peripheral page mapping (checked by the compile-time
+    // `(OPP_REG_PHYS_BASE.0 & 0xfff) + OPP_BANK_SIZE <= 0x1000` assertion above) that remains
+    // mapped for the kernel's lifetime (or for the duration of `MockOppBankGuard` in ktests).
     Some(unsafe { MmioBank::new(base.expose_provenance(), OPP_BANK_SIZE) })
 }
 
-/// Sets the active Operating Performance Point (OPP) for the specified power domain.
-extern "C" fn iris_opp_set(domain_id: u32, opp: u64) -> Result<(), Status> {
+/// Programs the PERF_STATE register for a single CPU power domain without updating DSU/TCI.
+fn set_domain_opp(domain_id: u32, opp: u64) -> Result<(), Status> {
     let Ok(domain_index) = usize::try_from(domain_id) else {
         return Err(Status::INVALID_ARGS);
     };
@@ -255,6 +572,27 @@ extern "C" fn iris_opp_set(domain_id: u32, opp: u64) -> Result<(), Status> {
         REQUESTED_OPPS[domain_index].store(opp, Ordering::Release);
         Ok(())
     })
+}
+
+/// Sets the active Operating Performance Point (OPP) for `domain_id` and optionally co-scales
+/// the shared DSU/TCI OPP.
+fn iris_opp_set_inner(domain_id: u32, opp: u64, co_scale_dsu: bool) -> Result<(), Status> {
+    set_domain_opp(domain_id, opp)?;
+    if BOOT_BOOST_ACTIVE.load(Ordering::Acquire)
+        && let Some(info) = usize::try_from(domain_id).ok().and_then(|i| DOMAIN_INFOS.get(i))
+        && opp != info.boot_opp
+    {
+        BOOT_BOOST_ACTIVE.store(false, Ordering::Release);
+    }
+    if co_scale_dsu { update_dsu_opp() } else { Ok(()) }
+}
+
+/// Sets the active Operating Performance Point (OPP) for the specified power domain and, when RPPM
+/// is enabled, co-scales the shared DSU/TCI OPP.
+extern "C" fn iris_opp_set(domain_id: u32, opp: u64) -> Result<(), Status> {
+    // Only co-scale DSU/TCI when RPPM is enabled; otherwise userspace owns the cluster registers
+    // and console `power opp set` calls should not drop DSU based on stale `REQUESTED_OPPS`.
+    iris_opp_set_inner(domain_id, opp, power_management_rppm_enabled())
 }
 
 /// Retrieves the active Operating Performance Point (OPP) for the specified power domain.
@@ -300,8 +638,8 @@ extern "C" fn iris_opp_get_domain_count(out_count: *mut usize) -> Result<(), Sta
     Ok(())
 }
 
-/// Re-applies the kernel's last requested OPP to every domain after returning from system
-/// suspend.
+/// Re-applies the kernel's last requested OPP to every domain (and the coupled DSU/TCI OPP)
+/// after returning from system suspend.
 ///
 /// Leaving S3 cold-boots SSWRP_CPU, and the CAP M0 firmware's `cpu_dvfs_init()` rewrites the
 /// PERF_STATE registers with its own initial OPPs. The kernel scheduler's power level bookkeeping
@@ -310,15 +648,22 @@ extern "C" fn iris_opp_get_domain_count(out_count: *mut usize) -> Result<(), Sta
 /// for an unbounded time. Rewriting the requested OPPs brings the hardware back in line with the
 /// scheduler's bookkeeping.
 ///
-/// Domains that have never had an OPP requested are left alone.
+/// Domains that have never had an OPP requested are left alone; DSU/TCI is updated once if at
+/// least one domain has a requested OPP.
 extern "C" fn iris_system_resume() -> Result<(), Status> {
+    system_resume(power_management_rppm_enabled())
+}
+
+fn system_resume(rppm_enabled: bool) -> Result<(), Status> {
     let mut result = Ok(());
+    let mut any_restored = false;
     for (domain_index, requested) in REQUESTED_OPPS.iter().enumerate() {
         let opp = requested.load(Ordering::Acquire);
         if opp == NO_REQUESTED_OPP {
             continue;
         }
-        if let Err(status) = iris_opp_set(domain_index as u32, opp) {
+        any_restored = true;
+        if let Err(status) = set_domain_opp(domain_index as u32, opp) {
             dprintf!(
                 CRITICAL,
                 "POWER: Failed to restore iris domain {} OPP {} on resume: {}\n",
@@ -327,6 +672,22 @@ extern "C" fn iris_system_resume() -> Result<(), Status> {
                 status.into_raw()
             );
             // Keep going so the remaining domains are still restored; report the first error.
+            if result.is_ok() {
+                result = Err(status);
+            }
+        }
+    }
+    // Only co-scale DSU/TCI when the kernel scheduler owns the PERF_STATE registers. Without
+    // RPPM, the userspace cpufreq driver writes them directly and DSU would otherwise stay pinned
+    // at `op12` instead of firmware `op5`.
+    if any_restored && rppm_enabled {
+        reset_dsu_hold_state();
+        if let Err(status) = update_dsu_opp() {
+            dprintf!(
+                CRITICAL,
+                "POWER: Failed to restore iris DSU/TCI OPP on resume: {}\n",
+                status.into_raw()
+            );
             if result.is_ok() {
                 result = Err(status);
             }
@@ -355,8 +716,24 @@ pub fn iris_power_init_early() {
         .map_or(core::ptr::null_mut(), |v| core::ptr::with_exposed_provenance_mut::<u32>(v.0));
     OPP_REG_BASE.store(vaddr, Ordering::Release);
 
+    if !DSU_DOWN_TIMER_INIT_STARTED.swap(true, Ordering::Relaxed) {
+        // SAFETY: Guarded by `DSU_DOWN_TIMER_INIT_STARTED` so `DSU_DOWN_TIMER` is initialized at
+        // most once in static storage.
+        let Ok(()) =
+            unsafe { Pin::static_ref(&DSU_DOWN_TIMER).init_pin(Timer::init(ZX_CLOCK_MONOTONIC)) };
+        DSU_DOWN_TIMER_INIT.store(true, Ordering::Release);
+    }
+
     for (domain_id, info) in DOMAIN_INFOS.iter().enumerate() {
-        let _ = iris_opp_set(domain_id as u32, info.boot_opp);
+        let _ = set_domain_opp(domain_id as u32, info.boot_opp);
+    }
+    // Only co-scale DSU/TCI when RPPM is enabled; otherwise the userspace cpufreq driver owns the
+    // CPU cluster registers and kernel-side DSU scaling would pin DSU at `op12` instead of `op5`.
+    if power_management_rppm_enabled() {
+        if power_management_boot_boost_enabled() {
+            BOOT_BOOST_ACTIVE.store(true, Ordering::Release);
+        }
+        let _ = update_dsu_opp();
     }
 
     pdev_register_power(&IRIS_POWER_OPS);
@@ -646,6 +1023,15 @@ fn build_domain_energy_model<'a>(
     Some(DomainEnergyModel { active_levels, idle_states })
 }
 
+const USER_RATE_SCALE: u64 = 1000;
+
+/// Computes the normalized integer-floor boot-boost rate limit `(processing_rate * 1000) /
+/// max_system_rate` so `find_active_power_level_for_rate` selects `boot_opp` rather than
+/// `boot_opp - 1`.
+fn compute_boot_boost_rate(processing_rate: u64, max_system_rate: u64) -> Option<u64> {
+    processing_rate.checked_mul(USER_RATE_SCALE)?.checked_div(max_system_rate)
+}
+
 /// Initializes Iris power domains and energy models for the kernel scheduler.
 ///
 /// Both the `kernel.power.rppm` boot option and a valid, populated `domains` slice
@@ -738,53 +1124,49 @@ pub fn iris_power_init(domains: &[zbi::CpuEnergyModelDomain]) {
         };
     }
 
+    // When boot boosting is enabled, clamp per-CPU processing rate limits to each domain's
+    // `boot_opp` before registering domains so already-running secondary CPUs cannot transition
+    // away from `boot_opp` (and prematurely clear `BOOT_BOOST_ACTIVE`) before limits take effect.
+    // Use integer floor `(processing_rate * 1000) / max_system_rate` from the ZBI-derived levels
+    // so `find_active_power_level_for_rate` selects `boot_opp` rather than `boot_opp - 1`.
+    let boot_boost = power_management_boot_boost_enabled();
+    if boot_boost {
+        let max_system_rate = domain_configs
+            .iter()
+            .flat_map(|c| c.active_levels.iter())
+            .map(|l| l.processing_rate)
+            .max()
+            .unwrap_or(0);
+        for (domain_index, config) in domain_configs.iter().enumerate() {
+            if let Some(boot_level) = config
+                .active_levels
+                .iter()
+                .find(|l| l.control_argument == DOMAIN_INFOS[domain_index].boot_opp)
+                && let Some(rate) =
+                    compute_boot_boost_rate(boot_level.processing_rate, max_system_rate)
+                && let Err(status) = power_management_set_rate_limits(config.cpu_mask, rate, rate)
+            {
+                dprintf!(
+                    CRITICAL,
+                    "POWER: Failed to set iris domain {} boot performance limits: {}\n",
+                    config.domain_id,
+                    status.into_raw()
+                );
+            }
+        }
+    }
+
     if let Err(status) = power_management_register_domains(&domain_configs) {
+        if boot_boost {
+            for config in &domain_configs {
+                let _ = power_management_set_rate_limits(config.cpu_mask, 0, USER_RATE_SCALE);
+            }
+        }
         dprintf!(CRITICAL, "POWER: Failed to register iris power domains: {}\n", status.into_raw());
         return;
     }
 
     dprintf!(INFO, "POWER: Registered iris power domains\n");
-
-    // When boot boosting is enabled, lock processing rates to boot OPPs during startup to ensure
-    // responsive boot performance, prevent the system from dropping to lower OPPs during I/O gaps,
-    // and prevent excessive thermal dissipation before userspace thermal services initialize.
-    //
-    // Note: power_management_set_rate_limits operates in userspace rate units (scale of 1000)
-    // where rate = round(capacity * 1000 / max_system_capacity=1024):
-    // - Domain 0 (Little, CPUs 0-1): Boot OPP 8 (1.882 GHz, cap 200) -> rate 196
-    // - Domain 1 (Medium 1, CPUs 2-4): Boot OPP 11 (1.785 GHz, cap 556) -> rate 543
-    // - Domain 2 (Medium 2, CPUs 5-6): Boot OPP 11 (1.785 GHz, cap 555) -> rate 542
-    // - Domain 3 (Big, CPU 7): Boot OPP 10 (2.208 GHz, cap 811) -> rate 792
-    if power_management_boot_boost_enabled() {
-        if let Err(status) = power_management_set_rate_limits(DOMAIN_CPU_MASKS[0], 196, 196) {
-            dprintf!(
-                CRITICAL,
-                "POWER: Failed to set iris domain 0 boot performance limits: {}\n",
-                status.into_raw()
-            );
-        }
-        if let Err(status) = power_management_set_rate_limits(DOMAIN_CPU_MASKS[1], 543, 543) {
-            dprintf!(
-                CRITICAL,
-                "POWER: Failed to set iris domain 1 boot performance limits: {}\n",
-                status.into_raw()
-            );
-        }
-        if let Err(status) = power_management_set_rate_limits(DOMAIN_CPU_MASKS[2], 542, 542) {
-            dprintf!(
-                CRITICAL,
-                "POWER: Failed to set iris domain 2 boot performance limits: {}\n",
-                status.into_raw()
-            );
-        }
-        if let Err(status) = power_management_set_rate_limits(DOMAIN_CPU_MASKS[3], 792, 792) {
-            dprintf!(
-                CRITICAL,
-                "POWER: Failed to set iris domain 3 boot performance limits: {}\n",
-                status.into_raw()
-            );
-        }
-    }
 }
 
 /// In-kernel unit tests for the Iris power driver.
@@ -793,14 +1175,125 @@ pub fn iris_power_init(domains: &[zbi::CpuEnergyModelDomain]) {
 mod tests {
     use super::{
         ArmPsciCpuSuspendStateFlags, Box, ControlInterface, DOMAIN_CPU_MASKS, IdleNameBuf,
-        IdlePowerModel, IdleStateFlags, MAX_PSCI_IDLE_STATES, OPP_REG_BASE, Ordering,
+        IdlePowerModel, IdleStateFlags, MAX_PSCI_IDLE_STATES, OPP_REG_BASE, Ordering, PdevPowerOps,
         PowerDomainConfig, PsciCpuSuspendState, build_domain_energy_model,
     };
+    use crate::pdev_power::pdev_swap_power_for_test;
     use crate::power_management::EnergyModel;
+    use core::cell::UnsafeCell;
     use unittest::{
         assert_eq, assert_err, assert_false, assert_ok, assert_true, unwrap_ok, unwrap_some,
     };
     use zx_status::Status;
+
+    const MOCK_OPP_BANK_WORDS: usize = super::OPP_BANK_SIZE / core::mem::size_of::<u32>();
+
+    #[repr(transparent)]
+    struct MockBankStorage(UnsafeCell<[u32; MOCK_OPP_BANK_WORDS]>);
+
+    // SAFETY: `MockOppBankGuard` serializes access within unit tests and detaches `POWER_OPS` so
+    // concurrent scheduler calls cannot access `MOCK_BANK_STORAGE` while a test holds the guard.
+    unsafe impl Sync for MockBankStorage {}
+
+    static MOCK_BANK_STORAGE: MockBankStorage =
+        MockBankStorage(UnsafeCell::new([0u32; MOCK_OPP_BANK_WORDS]));
+
+    struct MockOppBankGuard {
+        base: *mut u32,
+        prev_base: *mut u32,
+        prev_ops: *const PdevPowerOps,
+        prev_requested_opps: [u64; super::POWER_DOMAIN_COUNT],
+        prev_boot_boost_active: bool,
+        prev_dsu_last_opp: u32,
+        prev_dsu_hold_until_ns: i64,
+        prev_dsu_timer_init: bool,
+    }
+
+    impl MockOppBankGuard {
+        /// Returns `None` when RPPM is active on live hardware so swapping `POWER_OPS` to
+        /// `DEFAULT_OPS` cannot trigger `KERNEL_OOPS` or leave domains at stale power levels.
+        fn try_new() -> Option<Self> {
+            if super::power_management_rppm_enabled() {
+                return None;
+            }
+            // Detach live `POWER_OPS` and quiesce `DSU_DOWN_TIMER` before swapping `OPP_REG_BASE`
+            // so concurrent RPPM calls or an already-armed timer cannot touch mock state.
+            // SAFETY: Passing null resets `POWER_OPS` to `DEFAULT_OPS` for the duration of the
+            // guard.
+            let prev_ops = unsafe { pdev_swap_power_for_test(core::ptr::null()) };
+            let prev_dsu_timer_init = super::disable_and_cancel_dsu_down_timer_for_test();
+
+            let base = MOCK_BANK_STORAGE.0.get().cast::<u32>();
+            for idx in 0..MOCK_OPP_BANK_WORDS {
+                // SAFETY: `base` points to `'static` `UnsafeCell<[u32; MOCK_OPP_BANK_WORDS]>`, and
+                // `idx < MOCK_OPP_BANK_WORDS`.
+                unsafe {
+                    base.add(idx).write_volatile(0);
+                }
+            }
+
+            let prev_base = OPP_REG_BASE.swap(base, Ordering::SeqCst);
+            let mut prev_requested_opps = [super::NO_REQUESTED_OPP; super::POWER_DOMAIN_COUNT];
+            for (dst, src) in prev_requested_opps.iter_mut().zip(super::REQUESTED_OPPS.iter()) {
+                *dst = src.swap(super::NO_REQUESTED_OPP, Ordering::SeqCst);
+            }
+            let prev_boot_boost_active = super::BOOT_BOOST_ACTIVE.swap(false, Ordering::SeqCst);
+            let prev_dsu_last_opp =
+                super::DSU_LAST_WRITTEN_OPP.swap(super::NO_DSU_OPP, Ordering::SeqCst);
+            let prev_dsu_hold_until_ns = super::DSU_HOLD_UNTIL_NS
+                .swap(super::InstantMono::INFINITE_PAST.0, Ordering::SeqCst);
+            let _ = super::DSU_ARMED_DEADLINE_NS
+                .swap(super::InstantMono::INFINITE_PAST.0, Ordering::SeqCst);
+
+            Some(Self {
+                base,
+                prev_base,
+                prev_ops,
+                prev_requested_opps,
+                prev_boot_boost_active,
+                prev_dsu_last_opp,
+                prev_dsu_hold_until_ns,
+                prev_dsu_timer_init,
+            })
+        }
+
+        fn read(&self, idx: usize) -> u32 {
+            assert!(idx < MOCK_OPP_BANK_WORDS);
+            // SAFETY: `self.base` points to `'static` `UnsafeCell<[u32; MOCK_OPP_BANK_WORDS]>`,
+            // `idx < MOCK_OPP_BANK_WORDS`, and volatile access avoids aliasing UB with MMIO ops.
+            unsafe { self.base.add(idx).read_volatile() }
+        }
+
+        fn write(&self, idx: usize, val: u32) {
+            assert!(idx < MOCK_OPP_BANK_WORDS);
+            // SAFETY: Same as `read`.
+            unsafe {
+                self.base.add(idx).write_volatile(val);
+            }
+        }
+    }
+
+    impl Drop for MockOppBankGuard {
+        fn drop(&mut self) {
+            // `try_new()` already cancelled any armed timer and only succeeds when RPPM is
+            // disabled, so leave `DSU_ARMED_DEADLINE_NS` cleared without calling
+            // `update_dsu_opp()`.
+            super::DSU_ARMED_DEADLINE_NS
+                .store(super::InstantMono::INFINITE_PAST.0, Ordering::SeqCst);
+            super::DSU_HOLD_UNTIL_NS.store(self.prev_dsu_hold_until_ns, Ordering::SeqCst);
+            super::DSU_LAST_WRITTEN_OPP.store(self.prev_dsu_last_opp, Ordering::SeqCst);
+            super::BOOT_BOOST_ACTIVE.store(self.prev_boot_boost_active, Ordering::SeqCst);
+            for (dst, prev) in super::REQUESTED_OPPS.iter().zip(self.prev_requested_opps.iter()) {
+                dst.store(*prev, Ordering::SeqCst);
+            }
+            OPP_REG_BASE.store(self.prev_base, Ordering::SeqCst);
+            super::DSU_DOWN_TIMER_INIT.store(self.prev_dsu_timer_init, Ordering::SeqCst);
+            // SAFETY: Restores the previous `POWER_OPS` table saved in `MockOppBankGuard::try_new`.
+            unsafe {
+                pdev_swap_power_for_test(self.prev_ops);
+            }
+        }
+    }
 
     /// Tests that passing a null output pointer to get_cpu_state returns INVALID_ARGS.
     #[test]
@@ -830,40 +1323,50 @@ mod tests {
     /// Tests opp_get and opp_set with mock backing memory, verifying the hardware is the source of truth.
     #[test]
     fn test_iris_opp_get_set() {
-        super::reset_requested_opps_for_test();
-        let mut mock_reg_bank = [0u32; 8];
-        let old_base = OPP_REG_BASE.swap(mock_reg_bank.as_mut_ptr(), Ordering::SeqCst);
+        let Some(mock_reg_bank) = MockOppBankGuard::try_new() else {
+            return true;
+        };
 
-        // Test Domain 0 (mmio_offset = 2)
-        assert_ok!(super::iris_opp_set(0, 5));
-        assert_eq!(mock_reg_bank[0], 7); // 5 + 2
-        assert_eq!(super::REQUESTED_OPPS[0].load(Ordering::SeqCst), 5);
+        // Without RPPM (`try_new()` guarantees `!power_management_rppm_enabled()`),
+        // `iris_opp_set` updates only the domain register and leaves DSU/TCI untouched.
+        assert_ok!(super::iris_opp_set(0, 6));
+        assert_eq!(mock_reg_bank.read(4), 8); // 6 + 2
+        assert_eq!(mock_reg_bank.read(0), 0);
+
+        // Test Domain 0 (mmio_offset = 2, reg offset 0x10 -> index 4) with DSU co-scaling enabled.
+        // Step strictly upward in DSU OPP (15 -> 13 -> 12) so the 8 ms down-hold does not defer.
+        assert_ok!(super::iris_opp_set_inner(0, 6, true));
+        assert_eq!(mock_reg_bank.read(4), 8); // 6 + 2
+        assert_eq!(mock_reg_bank.read(0), 15); // Coupled DSU OPP for Little opp 6
+        assert_eq!(super::REQUESTED_OPPS[0].load(Ordering::SeqCst), 6);
 
         let mut opp = 0u64;
         assert_ok!(super::iris_opp_get(0, &mut opp));
-        assert_eq!(opp, 5);
+        assert_eq!(opp, 6);
 
         // Setting the same OPP again must still write the hardware, so that an out-of-band
         // change to the register (e.g. firmware re-initialization on resume) is corrected.
-        mock_reg_bank[0] = 0xbeef;
-        assert_ok!(super::iris_opp_set(0, 5));
-        assert_eq!(mock_reg_bank[0], 7); // Rewritten despite matching the last request.
+        mock_reg_bank.write(4, 0xbeef);
+        assert_ok!(super::iris_opp_set_inner(0, 6, true));
+        assert_eq!(mock_reg_bank.read(4), 8); // Rewritten despite matching the last request.
 
         // Getting the OPP must reflect an out-of-band change to the register.
-        mock_reg_bank[0] = 9; // OPP 7 + mmio_offset 2
+        mock_reg_bank.write(4, 9); // OPP 7 + mmio_offset 2
         assert_ok!(super::iris_opp_get(0, &mut opp));
         assert_eq!(opp, 7);
         // The last request is unaffected by reads.
-        assert_eq!(super::REQUESTED_OPPS[0].load(Ordering::SeqCst), 5);
-
-        // Setting a different OPP writes to MMIO and records the request.
-        assert_ok!(super::iris_opp_set(0, 6));
-        assert_eq!(mock_reg_bank[0], 8); // 6 + 2
         assert_eq!(super::REQUESTED_OPPS[0].load(Ordering::SeqCst), 6);
 
-        // Test Domain 3 (mmio_offset = 1, reg offset 0x18 -> index 6)
-        assert_ok!(super::iris_opp_set(3, 10));
-        assert_eq!(mock_reg_bank[6], 11); // 10 + 1
+        // Setting a different OPP writes to MMIO and records the request.
+        assert_ok!(super::iris_opp_set_inner(0, 5, true));
+        assert_eq!(mock_reg_bank.read(4), 7); // 5 + 2
+        assert_eq!(mock_reg_bank.read(0), 13); // Coupled DSU OPP for Little opp 5 (upward)
+        assert_eq!(super::REQUESTED_OPPS[0].load(Ordering::SeqCst), 5);
+
+        // Test Domain 3 (mmio_offset = 1, reg offset 0x28 -> index 10)
+        assert_ok!(super::iris_opp_set_inner(3, 10, true));
+        assert_eq!(mock_reg_bank.read(10), 11); // 10 + 1
+        assert_eq!(mock_reg_bank.read(0), 12); // Big opp 10 -> DSU op12 (faster than Little op13)
 
         assert_ok!(super::iris_opp_get(3, &mut opp));
         assert_eq!(opp, 10);
@@ -874,48 +1377,406 @@ mod tests {
 
         // Test Out of bounds opp
         assert_err!(super::iris_opp_set(0, 22), Status::INVALID_ARGS);
-
-        // Restore original base pointer and reset the requested OPPs.
-        OPP_REG_BASE.store(old_base, Ordering::SeqCst);
-        super::reset_requested_opps_for_test();
     }
 
-    /// Tests that system_resume rewrites the last requested OPP for every domain that has one.
+    /// Tests that system_resume restores the last requested OPPs and coupled DSU/TCI OPP.
     #[test]
     fn test_iris_system_resume_restores_requested_opps() {
-        super::reset_requested_opps_for_test();
-        let mut mock_reg_bank = [0u32; 8];
-        let old_base = OPP_REG_BASE.swap(mock_reg_bank.as_mut_ptr(), Ordering::SeqCst);
+        let Some(mock_reg_bank) = MockOppBankGuard::try_new() else {
+            return true;
+        };
 
-        // With nothing requested yet, resume is a no-op.
+        // With nothing requested yet, resume is a no-op (even with RPPM enabled).
         assert_ok!(super::iris_system_resume());
-        for reg in mock_reg_bank {
-            assert_eq!(reg, 0);
+        assert_ok!(super::system_resume(true));
+        for idx in 0..MOCK_OPP_BANK_WORDS {
+            assert_eq!(mock_reg_bank.read(idx), 0);
         }
 
         // Request OPPs on domains 0 and 3 only.
-        assert_ok!(super::iris_opp_set(0, 5)); // reg index 0 = 5 + 2
-        assert_ok!(super::iris_opp_set(3, 10)); // reg index 6 = 10 + 1
-        assert_eq!(mock_reg_bank[0], 7);
-        assert_eq!(mock_reg_bank[6], 11);
+        assert_ok!(super::iris_opp_set_inner(0, 5, true)); // reg index 4 = 5 + 2
+        assert_ok!(super::iris_opp_set_inner(3, 10, true)); // reg index 10 = 10 + 1
+        assert_eq!(mock_reg_bank.read(4), 7);
+        assert_eq!(mock_reg_bank.read(10), 11);
+        assert_eq!(mock_reg_bank.read(0), 12);
 
-        // Simulate firmware re-initializing the registers while suspended.
-        mock_reg_bank[0] = 0xa + 2;
-        mock_reg_bank[2] = 0xb; // domain 1, never requested
-        mock_reg_bank[4] = 0xb; // domain 2, never requested
-        mock_reg_bank[6] = 0xa + 1;
+        // Simulate firmware re-initializing the registers while suspended (including DSU boot op5).
+        mock_reg_bank.write(0, 5);
+        mock_reg_bank.write(4, 0xa + 2);
+        mock_reg_bank.write(6, 0xb); // domain 1, never requested
+        mock_reg_bank.write(8, 0xb); // domain 2, never requested
+        mock_reg_bank.write(10, 0xa + 1);
 
-        assert_ok!(super::iris_system_resume());
+        // When RPPM is disabled, requested domains are restored and DSU keeps firmware op5.
+        assert_ok!(super::system_resume(false));
+        assert_eq!(mock_reg_bank.read(0), 5);
+        assert_eq!(mock_reg_bank.read(4), 7);
+        assert_eq!(mock_reg_bank.read(6), 0xb);
+        assert_eq!(mock_reg_bank.read(8), 0xb);
+        assert_eq!(mock_reg_bank.read(10), 11);
 
-        // Requested domains are restored; untouched domains keep the firmware value.
-        assert_eq!(mock_reg_bank[0], 7);
-        assert_eq!(mock_reg_bank[2], 0xb);
-        assert_eq!(mock_reg_bank[4], 0xb);
-        assert_eq!(mock_reg_bank[6], 11);
+        // Simulate another resume with RPPM enabled: coupled DSU is also restored to op12.
+        mock_reg_bank.write(4, 0xa + 2);
+        mock_reg_bank.write(10, 0xa + 1);
+        assert_ok!(super::system_resume(true));
+        assert_eq!(mock_reg_bank.read(0), 12);
+        assert_eq!(mock_reg_bank.read(4), 7);
+        assert_eq!(mock_reg_bank.read(6), 0xb);
+        assert_eq!(mock_reg_bank.read(8), 0xb);
+        assert_eq!(mock_reg_bank.read(10), 11);
+    }
 
-        // Restore original base pointer and reset the requested OPPs.
-        OPP_REG_BASE.store(old_base, Ordering::SeqCst);
-        super::reset_requested_opps_for_test();
+    /// Tests coupled DSU/TCI OPP scaling across all 4 CPU domains and idle-floor drop to op21.
+    #[test]
+    fn test_iris_dsu_co_scaling() {
+        let Some(mock_reg_bank) = MockOppBankGuard::try_new() else {
+            return true;
+        };
+
+        // Table-drive every domain's coupled OPP boundary (all other domains stay at idle floor).
+        fn set_all_idle() -> Result<(), Status> {
+            for (d, info) in super::DOMAIN_INFOS.iter().enumerate() {
+                super::set_domain_opp(d as u32, info.floor_opp)?;
+            }
+            super::reset_dsu_hold_state();
+            super::update_dsu_opp()
+        }
+
+        // When all domains are uninitialized (`NO_REQUESTED_OPP`), DSU hardware and hold state are
+        // left untouched.
+        assert_true!(unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(1_000_000))).is_none());
+        assert_eq!(mock_reg_bank.read(0), 0);
+        assert_eq!(super::DSU_LAST_WRITTEN_OPP.load(Ordering::SeqCst), super::NO_DSU_OPP);
+        assert_eq!(
+            super::DSU_HOLD_UNTIL_NS.load(Ordering::SeqCst),
+            super::InstantMono::INFINITE_PAST.0
+        );
+
+        assert_ok!(set_all_idle());
+        assert_eq!(mock_reg_bank.read(0), super::DSU_IDLE_OPP);
+
+        const DOMAIN_CASES: &[(u32, &[(u64, u32)])] = &[
+            (0, &[(15, 21), (14, 19), (11, 18), (9, 17), (7, 16), (6, 15), (5, 13), (0, 13)]),
+            (
+                1,
+                &[
+                    (20, 21),
+                    (19, 20),
+                    (18, 19),
+                    (15, 17),
+                    (11, 16),
+                    (10, 13),
+                    (7, 12),
+                    (4, 10),
+                    (3, 9),
+                    (1, 8),
+                ],
+            ),
+            (
+                2,
+                &[
+                    (20, 21),
+                    (19, 20),
+                    (18, 19),
+                    (15, 17),
+                    (11, 16),
+                    (10, 13),
+                    (7, 12),
+                    (4, 10),
+                    (3, 9),
+                    (1, 8),
+                ],
+            ),
+            (
+                3,
+                &[
+                    (21, 21),
+                    (20, 19),
+                    (18, 18),
+                    (17, 17),
+                    (16, 16),
+                    (14, 15),
+                    (13, 14),
+                    (11, 12),
+                    (8, 10),
+                    (5, 8),
+                    (3, 5),
+                ],
+            ),
+        ];
+        for &(domain, cases) in DOMAIN_CASES {
+            assert_ok!(set_all_idle());
+            for &(cpu_opp, expected_dsu_opp) in cases {
+                super::reset_dsu_hold_state();
+                mock_reg_bank.write(0, 0xbeef);
+                assert_ok!(super::iris_opp_set_inner(domain, cpu_opp, true));
+                assert_eq!(mock_reg_bank.read(0), expected_dsu_opp);
+            }
+        }
+
+        // Verify cross-domain max-frequency (min OPP index) aggregation.
+        assert_ok!(set_all_idle());
+        assert_ok!(super::iris_opp_set_inner(0, 5, true)); // Little -> op13
+        assert_eq!(mock_reg_bank.read(0), 13);
+        assert_ok!(super::iris_opp_set_inner(1, 1, true)); // Mid 1 -> op8 (faster than Little op13)
+        assert_eq!(mock_reg_bank.read(0), 8);
+        super::reset_dsu_hold_state();
+        mock_reg_bank.write(0, 0xbeef);
+        assert_ok!(super::iris_opp_set_inner(2, 11, true)); // Mid 2 -> op16 (slower than Mid 1 op8)
+        assert_eq!(mock_reg_bank.read(0), 8);
+        assert_ok!(super::set_domain_opp(1, 20)); // Mid 1 back to floor -> Little's op13 wins
+        super::reset_dsu_hold_state();
+        assert_ok!(super::update_dsu_opp());
+        assert_eq!(mock_reg_bank.read(0), 13);
+        assert_ok!(super::iris_opp_set_inner(3, 5, true)); // Big -> op8 (faster than Little's op13)
+        assert_eq!(mock_reg_bank.read(0), 8);
+
+        // Returning all clusters to idle floors drops DSU/TCI back to op21.
+        assert_ok!(set_all_idle());
+        assert_eq!(mock_reg_bank.read(0), super::DSU_IDLE_OPP);
+    }
+
+    /// Tests the coupled CPU-to-DSU/TCI table lookup without MMIO, so it runs even with RPPM.
+    #[test]
+    fn test_iris_coupled_dsu_opp_table() {
+        // Little (domain 0): op15 (floor) -> 21, op19 (below floor) -> 21, op14 -> 19, op11 -> 18.
+        for &(cpu_opp, expected_dsu_opp) in
+            &[(19, 21), (15, 21), (14, 19), (11, 18), (9, 17), (6, 15), (5, 13), (0, 13)]
+        {
+            assert_eq!(
+                unwrap_some!(super::coupled_dsu_opp_for_domain(0, cpu_opp)),
+                expected_dsu_opp
+            );
+        }
+        // Big (domain 3): op21 (floor) -> 21, op16 -> 16, op13 -> 14, op8 -> 10, op3 -> 5.
+        for &(cpu_opp, expected_dsu_opp) in &[(21, 21), (16, 16), (13, 14), (8, 10), (3, 5)] {
+            assert_eq!(
+                unwrap_some!(super::coupled_dsu_opp_for_domain(3, cpu_opp)),
+                expected_dsu_opp
+            );
+        }
+        assert_true!(super::coupled_dsu_opp_for_domain(0, super::NO_REQUESTED_OPP).is_none());
+        assert_true!(super::coupled_dsu_opp_for_domain(4, 0).is_none());
+    }
+
+    /// Tests that DSU/TCI holds op5 during boot boost and co-scales off boot_opp.
+    #[test]
+    fn test_iris_dsu_boot_boost_holds_op5() {
+        let Some(mock_reg_bank) = MockOppBankGuard::try_new() else {
+            return true;
+        };
+        super::BOOT_BOOST_ACTIVE.store(true, Ordering::SeqCst);
+
+        for (d, info) in super::DOMAIN_INFOS.iter().enumerate() {
+            assert_ok!(super::iris_opp_set_inner(d as u32, info.boot_opp, false));
+            assert_true!(
+                unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(1_000_000))).is_none()
+            );
+            assert_eq!(mock_reg_bank.read(0), super::DSU_BOOT_OPP);
+        }
+        assert_eq!(super::BOOT_BOOST_ACTIVE.load(Ordering::SeqCst), true);
+
+        // Moving any domain away from its boot_opp clears boot boost; the op5 -> op14 drop is a
+        // downward DSU step and holds at op5 until the 8 ms down-hold elapses at t = 9 ms.
+        assert_ok!(super::iris_opp_set_inner(3, 12, false));
+        assert_eq!(super::BOOT_BOOST_ACTIVE.load(Ordering::SeqCst), false);
+        let deadline =
+            unwrap_some!(unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(2_000_000))));
+        assert_eq!(deadline.0, 9_000_000);
+        assert_eq!(mock_reg_bank.read(0), super::DSU_BOOT_OPP);
+
+        assert_true!(unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(9_000_000))).is_none());
+        assert_eq!(mock_reg_bank.read(0), 14);
+    }
+
+    /// Tests asymmetric 8 ms DSU down-hold: up-steps apply immediately and down-steps defer.
+    #[test]
+    fn test_iris_dsu_asymmetric_down_hold() {
+        let Some(mock_reg_bank) = MockOppBankGuard::try_new() else {
+            return true;
+        };
+        for (d, info) in super::DOMAIN_INFOS.iter().enumerate() {
+            assert_ok!(super::set_domain_opp(d as u32, info.floor_opp));
+        }
+
+        // First write at t = 1 ms establishes op21 and hold_until = 9 ms.
+        assert_true!(unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(1_000_000))).is_none());
+        assert_eq!(mock_reg_bank.read(0), super::DSU_IDLE_OPP);
+
+        // Scale up to op8 (Big opp 5) immediately at t = 2 ms (< 9 ms); hold_until = 10 ms.
+        assert_ok!(super::set_domain_opp(3, 5));
+        assert_true!(unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(2_000_000))).is_none());
+        assert_eq!(mock_reg_bank.read(0), 8);
+
+        // Scale further up to op5 (Big opp 3) immediately at t = 3 ms; hold_until = 11 ms.
+        assert_ok!(super::set_domain_opp(3, 3));
+        assert_true!(unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(3_000_000))).is_none());
+        assert_eq!(mock_reg_bank.read(0), 5);
+
+        // Same-OPP call at t = 4 ms skips MMIO write and does not extend hold_until past 11 ms.
+        mock_reg_bank.write(0, 0xbeef);
+        assert_true!(unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(4_000_000))).is_none());
+        assert_eq!(mock_reg_bank.read(0), 0xbeef);
+
+        // Dropping Big back to idle at t = 5 ms (< 11 ms) is held and skips MMIO write.
+        assert_ok!(super::set_domain_opp(3, 21));
+        let deadline =
+            unwrap_some!(unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(5_000_000))));
+        assert_eq!(deadline.0, 11_000_000);
+        assert_eq!(mock_reg_bank.read(0), 0xbeef);
+
+        // Moving to an intermediate target (Big opp 12 -> op14) while held stays deferred, then
+        // applies op14 (not stale op21) at 11 ms and starts a fresh hold until 19 ms.
+        assert_ok!(super::set_domain_opp(3, 12));
+        let deadline =
+            unwrap_some!(unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(10_999_999))));
+        assert_eq!(deadline.0, 11_000_000);
+        assert_eq!(mock_reg_bank.read(0), 0xbeef);
+
+        assert_true!(
+            unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(11_000_000))).is_none()
+        );
+        assert_eq!(mock_reg_bank.read(0), 14);
+
+        // Dropping to idle at 12 ms is held at op14 until 19 ms, and reset_dsu_hold_state bypasses.
+        assert_ok!(super::set_domain_opp(3, 21));
+        let next_deadline =
+            unwrap_some!(unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(12_000_000))));
+        assert_eq!(next_deadline.0, 19_000_000);
+        assert_eq!(mock_reg_bank.read(0), 14);
+
+        super::reset_dsu_hold_state();
+        assert_true!(
+            unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(13_000_000))).is_none()
+        );
+        assert_eq!(mock_reg_bank.read(0), super::DSU_IDLE_OPP);
+    }
+
+    /// Tests timer deadline deduplication, rescheduling, and callback completion/re-arming.
+    #[test]
+    fn test_iris_dsu_down_timer_arm_dedup_and_callback() {
+        let Some(mock_reg_bank) = MockOppBankGuard::try_new() else {
+            return true;
+        };
+        for (d, info) in super::DOMAIN_INFOS.iter().enumerate() {
+            assert_ok!(super::set_domain_opp(d as u32, info.floor_opp));
+        }
+
+        // Ramp up to op5 at t = 3 ms (hold_until = 11 ms), then drop to idle at t = 5 ms.
+        assert_ok!(super::set_domain_opp(3, 3));
+        assert_true!(unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(3_000_000))).is_none());
+        assert_ok!(super::set_domain_opp(3, 21));
+        let dl1 = unwrap_some!(unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(5_000_000))));
+        assert_eq!(dl1.0, 11_000_000);
+
+        let mut armed = [0i64; 5];
+        let mut arm_count = 0usize;
+        super::arm_dsu_down_timer_with(dl1, |dl| {
+            armed[arm_count] = dl.0;
+            arm_count += 1;
+        });
+        // Repeated arm for the same deadline deduplicates without calling `arm_fn`.
+        super::arm_dsu_down_timer_with(dl1, |dl| {
+            armed[arm_count] = dl.0;
+            arm_count += 1;
+        });
+        assert_eq!(arm_count, 1);
+        assert_eq!(armed[0], 11_000_000);
+
+        // Early callback at t = 10 ms re-arms for 11 ms without writing op21.
+        mock_reg_bank.write(0, 0xbeef);
+        super::handle_dsu_down_timer_at(super::InstantMono(10_000_000), |dl| {
+            armed[arm_count] = dl.0;
+            arm_count += 1;
+        });
+        assert_eq!(arm_count, 2);
+        assert_eq!(armed[1], 11_000_000);
+        assert_eq!(mock_reg_bank.read(0), 0xbeef);
+        assert_eq!(super::DSU_ARMED_DEADLINE_NS.load(Ordering::SeqCst), 11_000_000);
+        super::arm_dsu_down_timer_with(dl1, |dl| {
+            armed[arm_count] = dl.0;
+            arm_count += 1;
+        });
+        assert_eq!(arm_count, 2);
+
+        // Callback at t = 11 ms applies op21, clears armed deadline, and does not re-arm.
+        super::handle_dsu_down_timer_at(super::InstantMono(11_000_000), |dl| {
+            armed[arm_count] = dl.0;
+            arm_count += 1;
+        });
+        assert_eq!(arm_count, 2);
+        assert_eq!(mock_reg_bank.read(0), super::DSU_IDLE_OPP);
+        assert_eq!(
+            super::DSU_ARMED_DEADLINE_NS.load(Ordering::SeqCst),
+            super::InstantMono::INFINITE_PAST.0
+        );
+
+        // Ramp to op8 at t = 12 ms (hold_until = 20 ms) and record `dl2 = 20 ms`, then spike up to
+        // op5 at t = 15 ms (extending hold_until to 23 ms) while `DSU_ARMED_DEADLINE_NS == dl2`, so
+        // `arm_dsu_down_timer_with` must invoke `arm_fn` again for the later deadline (20 -> 23 ms).
+        assert_ok!(super::set_domain_opp(3, 5));
+        assert_true!(
+            unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(12_000_000))).is_none()
+        );
+        assert_ok!(super::set_domain_opp(3, 21));
+        let dl2 =
+            unwrap_some!(unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(13_000_000))));
+        assert_eq!(dl2.0, 20_000_000);
+        super::arm_dsu_down_timer_with(dl2, |dl| {
+            armed[arm_count] = dl.0;
+            arm_count += 1;
+        });
+        assert_eq!(arm_count, 3);
+        assert_eq!(armed[2], 20_000_000);
+        assert_eq!(super::DSU_ARMED_DEADLINE_NS.load(Ordering::SeqCst), 20_000_000);
+
+        assert_ok!(super::set_domain_opp(3, 3));
+        assert_true!(
+            unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(15_000_000))).is_none()
+        );
+        assert_ok!(super::set_domain_opp(3, 21));
+        let dl3 =
+            unwrap_some!(unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(16_000_000))));
+        assert_eq!(dl3.0, 23_000_000);
+        super::arm_dsu_down_timer_with(dl3, |dl| {
+            armed[arm_count] = dl.0;
+            arm_count += 1;
+        });
+        assert_eq!(arm_count, 4);
+        assert_eq!(armed[3], 23_000_000);
+        assert_eq!(super::DSU_ARMED_DEADLINE_NS.load(Ordering::SeqCst), 23_000_000);
+
+        // Stale callback after ramping back up (`target_dsu_opp == last_opp`) clears the armed
+        // deadline without writing MMIO or re-arming.
+        assert_ok!(super::set_domain_opp(3, 3));
+        assert_true!(
+            unwrap_ok!(super::update_dsu_opp_at(super::InstantMono(17_000_000))).is_none()
+        );
+        mock_reg_bank.write(0, 0xbeef);
+        super::handle_dsu_down_timer_at(super::InstantMono(23_000_000), |_| {
+            arm_count += 1;
+        });
+        assert_eq!(arm_count, 4);
+        assert_eq!(mock_reg_bank.read(0), 0xbeef);
+        assert_eq!(
+            super::DSU_ARMED_DEADLINE_NS.load(Ordering::SeqCst),
+            super::InstantMono::INFINITE_PAST.0
+        );
+    }
+
+    /// Tests integer-floor boot-boost rate calculation, overflow, and zero-max safety.
+    #[test]
+    fn test_iris_compute_boot_boost_rate() {
+        assert_true!(super::compute_boot_boost_rate(500, 0).is_none());
+        assert_true!(super::compute_boot_boost_rate(u64::MAX, u64::MAX).is_none());
+        assert_eq!(unwrap_some!(super::compute_boot_boost_rate(1000, 1000)), 1000);
+        // Integer floor keeps rate at/below exact ratio so `find_active_power_level_for_rate`
+        // selects `boot_opp` rather than rounding up to `boot_opp - 1`.
+        assert_eq!(unwrap_some!(super::compute_boot_boost_rate(333, 1000)), 333);
+        assert_eq!(unwrap_some!(super::compute_boot_boost_rate(1, 3)), 333);
+        assert_eq!(unwrap_some!(super::compute_boot_boost_rate(2, 3)), 666);
+        assert_eq!(unwrap_some!(super::compute_boot_boost_rate(811, 1024)), 791);
+        assert_eq!(unwrap_some!(super::compute_boot_boost_rate(0, 1000)), 0);
     }
 
     const EMPTY_DOMAINS: [zbi::CpuEnergyModelDomain; 4] = [zbi::CpuEnergyModelDomain {
