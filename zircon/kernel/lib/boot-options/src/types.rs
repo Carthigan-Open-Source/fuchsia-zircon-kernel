@@ -17,30 +17,59 @@ pub(crate) trait OptionType: Sized {
     /// The default value of an option of this type, unless the option
     /// specifies otherwise.
     const DEFAULT: Self;
+
+    /// Formats the value as it would be spelled on the kernel command line.
+    //
+    // TODO(https://fxbug.dev/576429247): To be used in a follow-up change.
+    #[cfg_attr(not(test), expect(dead_code))]
+    fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
 }
 
 impl OptionType for bool {
     const DEFAULT: Self = false;
+
+    fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if *self { "true" } else { "false" })
+    }
 }
 
-impl OptionType for u8 {
-    const DEFAULT: Self = 0;
+/// Implements `OptionType` for the integer type `$ty`, which defaults to zero
+/// and is formatted in the manner of `%#x` in C: in hexadecimal, with a "0x"
+/// prefix unless the value is zero.
+macro_rules! impl_integer_option_type {
+    ($ty:ty) => {
+        impl OptionType for $ty {
+            const DEFAULT: Self = 0;
+
+            fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                if *self == 0 { f.write_str("0") } else { write!(f, "{self:#x}") }
+            }
+        }
+    };
 }
 
-impl OptionType for u32 {
-    const DEFAULT: Self = 0;
-}
-
-impl OptionType for u64 {
-    const DEFAULT: Self = 0;
-}
+impl_integer_option_type!(u8);
+impl_integer_option_type!(u32);
+impl_integer_option_type!(u64);
 
 /// A thin wrapper around [`stdbind::Optional`] for which "auto" parses as
 /// the empty value, indicating some context-defined default value.
+///
+/// As this is an alias and not a type of its own, any `stdbind::Optional<T>`
+/// of an option type `T` is an option type of these semantics. An option
+/// whose empty value is to mean something other than "auto" cannot then be an
+/// `Optional` of an option type.
 pub type AutoOr<T> = stdbind::Optional<T>;
 
 impl<T: OptionType> OptionType for AutoOr<T> {
     const DEFAULT: Self = Self::None;
+
+    fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Some(value) => value.format(f),
+            Self::None => f.write_str("auto"),
+        }
+    }
 }
 
 /// See `kernel.pmm-checker.action` and `kernel.ubsan.action`.
@@ -50,7 +79,10 @@ impl<T: OptionType> OptionType for AutoOr<T> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CheckFailAction {
     #[default]
+    #[value("oops")]
     Oops,
+
+    #[value("panic")]
     Panic,
 }
 
@@ -60,9 +92,14 @@ pub enum CheckFailAction {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CheckerEnable {
+    #[value("true")]
     True,
+
     #[default]
+    #[value("false")]
     False,
+
+    #[value("auto")]
     Auto,
 }
 
@@ -73,7 +110,10 @@ pub enum CheckerEnable {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompressionStorageStrategy {
     #[default]
+    #[value("none")]
     None,
+
+    #[value("slot")]
     Slot,
 }
 
@@ -84,7 +124,10 @@ pub enum CompressionStorageStrategy {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompressionStrategy {
     #[default]
+    #[value("none")]
     None,
+
+    #[value("lz4")]
     Lz4,
 }
 
@@ -95,7 +138,10 @@ pub enum CompressionStrategy {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntropyTestSource {
     #[default]
+    #[value("hw_rng")]
     HwRng,
+
+    #[value("jitterentropy")]
     JitterEntropy,
 }
 
@@ -108,10 +154,17 @@ pub const MAX_ENTROPY_LENGTH: u64 = 1 << 20;
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FairPlacementAffinity {
+    #[value("cluster")]
     Cluster,
+
     #[default]
+    #[value("idle")]
     Idle,
+
+    #[value("headroom")]
     Headroom,
+
+    #[value("queue-time")]
     QueueTime,
 }
 
@@ -122,7 +175,10 @@ pub enum FairPlacementAffinity {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OomBehavior {
     #[default]
+    #[value("reboot")]
     Reboot,
+
+    #[value("jobkill")]
     JobKill,
 }
 
@@ -132,9 +188,14 @@ pub enum OomBehavior {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PageTableEvictionPolicy {
+    #[value("on_request")]
     OnRequest,
+
+    #[value("never")]
     Never,
+
     #[default]
+    #[value("always")]
     Always,
 }
 
@@ -149,6 +210,20 @@ pub struct RamReservation {
 
 impl OptionType for stdbind::Optional<RamReservation> {
     const DEFAULT: Self = Self::None;
+
+    /// Formats as `SIZE` or - once an address has been assigned -
+    /// `SIZE,ADDRESS`.
+    fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self::Some(reservation) = self else {
+            return Ok(());
+        };
+        reservation.size.format(f)?;
+        if let stdbind::Optional::Some(paddr) = &reservation.paddr {
+            f.write_str(",")?;
+            paddr.format(f)?;
+        }
+        Ok(())
+    }
 }
 
 /// Used for passing in secure random bits as ASCII hex digits. As a special
@@ -181,6 +256,14 @@ impl PartialEq for RedactedHex {
 
 impl OptionType for RedactedHex {
     const DEFAULT: Self = Self { hex: SmallString::DEFAULT, len: 0 };
+
+    /// Formats as a description of the value, which is itself never shown.
+    fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.len > 0 {
+            write!(f, "<redacted.{}.hex.chars>", self.len)?;
+        }
+        Ok(())
+    }
 }
 
 /// See `kernel.root-job.behavior`.
@@ -189,11 +272,20 @@ impl OptionType for RedactedHex {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RootJobBehavior {
+    #[value("halt")]
     Halt,
+
     #[default]
+    #[value("reboot")]
     Reboot,
+
+    #[value("bootloader")]
     Bootloader,
+
+    #[value("recovery")]
     Recovery,
+
+    #[value("shutdown")]
     Shutdown,
 }
 
@@ -204,9 +296,16 @@ pub enum RootJobBehavior {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScannerLruAction {
     #[default]
+    #[value("none")]
     None,
+
+    #[value("evict_only")]
     EvictOnly,
+
+    #[value("compress_only")]
     CompressOnly,
+
+    #[value("evict_and_compress")]
     EvictAndCompress,
 }
 
@@ -217,8 +316,13 @@ pub enum ScannerLruAction {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SerialDebugSyscalls {
     #[default]
+    #[value("false")]
     Disabled,
+
+    #[value("true")]
     Enabled,
+
+    #[value("output-only")]
     OutputOnly,
 }
 
@@ -241,6 +345,17 @@ impl PartialEq for SmallString {
 
 impl OptionType for SmallString {
     const DEFAULT: Self = Self::new("");
+
+    /// Formats the string up to its first NUL terminator.
+    fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for chunk in self.bytes_until_nul().utf8_chunks() {
+            f.write_str(chunk.valid())?;
+            if !chunk.invalid().is_empty() {
+                f.write_str("\u{fffd}")?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl SmallString {
@@ -282,8 +397,13 @@ impl SmallString {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TestEnum {
     #[default]
+    #[value("default")]
     Default,
+
+    #[value("value1")]
     Value1,
+
+    #[value("value2")]
     Value2,
 }
 
@@ -297,15 +417,119 @@ pub struct TestStruct {
 
 impl OptionType for TestStruct {
     const DEFAULT: Self = Self { present: false };
+
+    fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("test")
+    }
 }
 
 impl OptionType for uart::all::Config {
     const DEFAULT: Self = Self::NULL;
+
+    fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+    use std::string::String;
+
     use super::*;
+
+    fn format_value<T: OptionType>(value: &T) -> String {
+        let mut out = String::new();
+        write!(&mut out, "{}", fmt::from_fn(|f| value.format(f))).unwrap();
+        out
+    }
+
+    #[test]
+    fn primitive_formatting() {
+        assert_eq!(format_value(&false), "false");
+        assert_eq!(format_value(&true), "true");
+        assert_eq!(format_value(&0u8), "0");
+        assert_eq!(format_value(&0x1au8), "0x1a");
+        assert_eq!(format_value(&0u32), "0");
+        assert_eq!(format_value(&123u32), "0x7b");
+        assert_eq!(format_value(&0u64), "0");
+        assert_eq!(format_value(&456u64), "0x1c8");
+    }
+
+    #[test]
+    fn auto_or_formatting() {
+        assert_eq!(format_value(&AutoOr::<u32>::None), "auto");
+        assert_eq!(format_value(&AutoOr::Some(0u32)), "0");
+        assert_eq!(format_value(&AutoOr::Some(123u32)), "0x7b");
+        assert_eq!(format_value(&AutoOr::<u64>::None), "auto");
+        assert_eq!(format_value(&AutoOr::Some(456u64)), "0x1c8");
+    }
+
+    #[test]
+    fn ram_reservation_formatting() {
+        assert_eq!(format_value(&stdbind::Optional::<RamReservation>::None), "");
+        assert_eq!(
+            format_value(&stdbind::Optional::Some(RamReservation {
+                paddr: stdbind::Optional::None,
+                size: 0x1000,
+            })),
+            "0x1000"
+        );
+        assert_eq!(
+            format_value(&stdbind::Optional::Some(RamReservation {
+                paddr: stdbind::Optional::Some(0x20000),
+                size: 0x1000,
+            })),
+            "0x1000,0x20000"
+        );
+    }
+
+    #[test]
+    fn small_string_eq_and_formatting() {
+        let mut with_trailing = [0u8; 160];
+        with_trailing[..3].copy_from_slice(b"abc");
+        with_trailing[4] = b'z';
+        assert_eq!(SmallString::new("abc"), SmallString(with_trailing));
+        assert_eq!(format_value(&SmallString(with_trailing)), "abc");
+
+        // Distinct non-NUL-terminated buffers must not compare equal.
+        assert_ne!(SmallString([b'a'; 160]), SmallString([b'b'; 160]));
+        assert_eq!(SmallString([b'a'; 160]), SmallString([b'a'; 160]));
+
+        // Invalid UTF-8 bytes are formatted with the replacement character.
+        let mut invalid_utf8 = [0u8; 160];
+        invalid_utf8[..4].copy_from_slice(b"a\xffb\0");
+        assert_eq!(format_value(&SmallString(invalid_utf8)), "a\u{fffd}b");
+    }
+
+    #[test]
+    fn redacted_hex_eq_and_formatting() {
+        assert_eq!(format_value(&RedactedHex::DEFAULT), "");
+
+        let mut a_buf = [0u8; 160];
+        a_buf[..6].copy_from_slice(b"abc123");
+        let mut b_buf = [0u8; 160];
+        b_buf[..10].copy_from_slice(b"abc123dead");
+        // Trailing bytes past `len` are ignored, matching C++.
+        let a = RedactedHex { hex: SmallString(a_buf), len: 6 };
+        let b = RedactedHex { hex: SmallString(b_buf), len: 6 };
+        assert_eq!(a, b);
+        assert_eq!(format_value(&a), "<redacted.6.hex.chars>");
+
+        // Distinct 160-byte non-NUL-terminated values must not compare equal.
+        let full_a = RedactedHex { hex: SmallString([b'a'; 160]), len: 160 };
+        let full_b = RedactedHex { hex: SmallString([b'b'; 160]), len: 160 };
+        assert_ne!(full_a, full_b);
+        assert_eq!(full_a, full_a.clone());
+    }
+
+    #[test]
+    fn enum_and_test_struct_formatting() {
+        assert_eq!(format_value(&TestEnum::Default), "default");
+        assert_eq!(format_value(&TestEnum::Value1), "value1");
+        assert_eq!(format_value(&TestEnum::Value2), "value2");
+        assert_eq!(format_value(&TestStruct::DEFAULT), "test");
+    }
 
     #[test]
     fn small_string_new() {

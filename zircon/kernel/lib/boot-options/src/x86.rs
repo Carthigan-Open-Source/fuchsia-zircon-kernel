@@ -17,19 +17,24 @@ use boot_options_macro::{check_cpp_layout, option_enum};
 pub enum IntelHwpPolicy {
     /// Use BIOS-specified settings if available, falling back to balanced.
     #[default]
+    #[value("bios-specified")]
     BiosSpecified,
 
     /// Use the high performance policy.
+    #[value("performance")]
     Performance,
 
     /// Use the balanced policy.
+    #[value("balanced")]
     Balanced,
 
     /// Use the low-power policy.
+    #[value("power-save")]
     PowerSave,
 
     /// Use settings that give predictable performance, such as is required
     /// for benchmarking.
+    #[value("stable-performance")]
     StablePerformance,
 }
 
@@ -40,8 +45,15 @@ pub enum IntelHwpPolicy {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum X86WallclockType {
     #[default]
+    #[value("auto")]
     AutoDetect,
+
+    #[value("tsc")]
     Tsc,
+
+    #[value("pit")]
     Pit,
+
+    #[value("hpet")]
     Hpet,
 }

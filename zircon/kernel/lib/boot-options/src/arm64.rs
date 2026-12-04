@@ -15,12 +15,23 @@ use boot_options_macro::{check_cpp_layout, option_enum};
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Arm64AlternateVbar {
+    #[value("none")]
     None,
+
     #[default]
+    #[value("auto")]
     Auto,
+
+    #[value("arch3")]
     ArchWorkaround3,
+
+    #[value("arch1")]
     ArchWorkaround1,
+
+    #[value("psci")]
     PsciVersion,
+
+    #[value("smccc10")]
     Smccc10,
 }
 
@@ -31,9 +42,16 @@ pub enum Arm64AlternateVbar {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Arm64Atomics {
     #[default]
+    #[value("auto")]
     Auto,
+
+    #[value("llsc")]
     Llsc,
+
+    #[value("lse")]
     Lse,
+
+    #[value("lse-a55")]
     LseA55,
 }
 
@@ -43,10 +61,19 @@ pub enum Arm64Atomics {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Arm64PhysPsciReset {
+    #[value("disabled")]
     Disabled,
+
+    #[value("shutdown")]
     Shutdown,
+
     #[default]
+    #[value("reboot")]
     Reboot,
+
+    #[value("reboot-bootloader")]
     RebootBootloader,
+
+    #[value("reboot-recovery")]
     RebootRecovery,
 }

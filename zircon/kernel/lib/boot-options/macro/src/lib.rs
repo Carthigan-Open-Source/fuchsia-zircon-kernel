@@ -9,6 +9,7 @@
 //! the `#[check_cpp_layout]` one for all of those types.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::mem;
 
 use proc_macro::TokenStream;
@@ -76,11 +77,13 @@ pub fn boot_options(attr: TokenStream, item: TokenStream) -> TokenStream {
 
 /// Defines an enum that is the type of a boot option.
 ///
-/// Every variant must be a unit variant (no fields), and exactly one variant
-/// must be annotated with `#[default]`.
+/// Every variant must be a unit variant (no fields) and must be annotated with
+/// `#[value($str)]`, where `$str` is its unique spelling on the kernel command
+/// line: non-empty and of printable, non-whitespace ASCII. Exactly one variant
+/// must also be annotated with `#[default]`.
 ///
-/// The macro implements `crate::OptionType` for the enum, the `#[default]`
-/// variant being `OptionType::DEFAULT`.
+/// The macro implements `crate::OptionType` for the enum accordingly, the
+/// `#[default]` variant being `OptionType::DEFAULT`.
 #[proc_macro_attribute]
 pub fn option_enum(attr: TokenStream, item: TokenStream) -> TokenStream {
     let Nothing = parse_macro_input!(attr as Nothing);
@@ -672,11 +675,15 @@ impl ToTokens for BootOptions {
 
 /// The definition of an enum that is the type of a boot option.
 struct OptionEnum {
-    /// The enum, less the `#[default]` attribute of its variant.
+    /// The enum, less the `#[value]` and `#[default]` attributes of its
+    /// variants.
     item: ItemEnum,
 
     /// The `#[default]` variant.
     default: Ident,
+
+    /// The `#[value]` of each variant, in order.
+    values: Vec<LitStr>,
 }
 
 impl Parse for OptionEnum {
@@ -684,6 +691,8 @@ impl Parse for OptionEnum {
         let mut item: ItemEnum = input.parse()?;
         reject_generics(&item.generics)?;
         let mut default = None;
+        let mut values = Vec::new();
+        let mut seen_values = HashSet::new();
         for variant in &mut item.variants {
             if !matches!(variant.fields, Fields::Unit) {
                 return Err(syn::Error::new_spanned(
@@ -691,15 +700,44 @@ impl Parse for OptionEnum {
                     "option enum variants must be unit variants",
                 ));
             }
+            let mut value_attrs = Vec::new();
             let mut default_attrs = Vec::new();
             variant.attrs.retain(|attr| {
-                if attr.path().is_ident("default") {
+                if attr.path().is_ident("value") {
+                    value_attrs.push(attr.clone());
+                    false
+                } else if attr.path().is_ident("default") {
                     default_attrs.push(attr.clone());
                     false
                 } else {
                     true
                 }
             });
+            let value = match value_attrs.as_slice() {
+                [attr] => attr.parse_args::<LitStr>()?,
+                [] => {
+                    return Err(syn::Error::new_spanned(
+                        &variant.ident,
+                        "missing `#[value]` attribute",
+                    ));
+                }
+                [_, extra, ..] => {
+                    return Err(syn::Error::new_spanned(extra, "duplicate `#[value]` attribute"));
+                }
+            };
+            if !seen_values.insert(value.value()) {
+                return Err(syn::Error::new_spanned(&value, "duplicate `#[value]` string"));
+            }
+
+            // A spelling is a part of a word of the kernel command line,
+            // which is delimited by whitespace.
+            let spelling = value.value();
+            if spelling.is_empty() || !spelling.bytes().all(|byte| byte.is_ascii_graphic()) {
+                return Err(syn::Error::new_spanned(
+                    &value,
+                    "`#[value]` strings must be non-empty and of printable, non-whitespace ASCII",
+                ));
+            }
             match default_attrs.as_slice() {
                 [] => {}
                 [attr] => {
@@ -715,23 +753,31 @@ impl Parse for OptionEnum {
                     return Err(syn::Error::new_spanned(extra, "duplicate `#[default]` attribute"));
                 }
             }
+            values.push(value);
         }
         let Some(default) = default else {
             return Err(syn::Error::new_spanned(&item.ident, "missing `#[default]` variant"));
         };
-        Ok(Self { item, default })
+        Ok(Self { item, default, values })
     }
 }
 
 impl ToTokens for OptionEnum {
     fn to_tokens(&self, tokens: &mut TokenStream2) {
-        let Self { item, default } = self;
+        let Self { item, default, values } = self;
         let ident = &item.ident;
+        let variants = item.variants.iter().map(|variant| &variant.ident);
         tokens.extend(quote! {
             #item
 
             impl crate::OptionType for #ident {
                 const DEFAULT: Self = Self::#default;
+
+                fn format(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                    f.write_str(match self {
+                        #(Self::#variants => #values,)*
+                    })
+                }
             }
         });
     }
@@ -762,10 +808,12 @@ mod tests {
             /// Docs for `Foo`.
             #[repr(u8)]
             pub enum Foo {
+                #[value("bar")]
                 Bar = 0,
 
                 /// Docs for `Baz`.
                 #[default]
+                #[value("baz-baz")]
                 Baz = 1,
             }
         })
@@ -782,15 +830,90 @@ mod tests {
 
             impl crate::OptionType for Foo {
                 const DEFAULT: Self = Self::Baz;
+
+                fn format(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                    f.write_str(match self {
+                        Self::Bar => "bar",
+                        Self::Baz => "baz-baz",
+                    })
+                }
             }
         };
         assert_eq!(expanded.to_string(), expected.to_string());
     }
 
     #[test]
+    fn missing_value_attributes_are_rejected() {
+        let err = apply_option_enum(quote! {
+            pub enum Foo {
+                #[default]
+                #[value("bar")]
+                Bar,
+                Baz,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "missing `#[value]` attribute");
+    }
+
+    #[test]
+    fn duplicate_value_attributes_are_rejected() {
+        let err = apply_option_enum(quote! {
+            pub enum Foo {
+                #[default]
+                #[value("bar")]
+                #[value("baz")]
+                Bar,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "duplicate `#[value]` attribute");
+    }
+
+    #[test]
+    fn malformed_value_attributes_are_rejected() {
+        for (attr, expected) in [
+            (quote! { #[value] }, "expected attribute arguments in parentheses: #[value(...)]"),
+            (quote! { #[value = "bar"] }, "expected parentheses: #[value(...)]"),
+            (quote! { #[value()] }, "unexpected end of input, expected string literal"),
+            (quote! { #[value(bar)] }, "expected string literal"),
+            (quote! { #[value("bar", "baz")] }, "unexpected token"),
+        ] {
+            let err = apply_option_enum(quote! {
+                pub enum Foo {
+                    #[default]
+                    #attr
+                    Bar,
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_value_strings_are_rejected() {
+        for value in ["", "a b", "a\tb", "a\0b", "\u{e9}"] {
+            let err = apply_option_enum(quote! {
+                pub enum Foo {
+                    #[default]
+                    #[value(#value)]
+                    Bar,
+                }
+            })
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "`#[value]` strings must be non-empty and of printable, non-whitespace ASCII"
+            );
+        }
+    }
+
+    #[test]
     fn missing_default_variants_are_rejected() {
         let err = apply_option_enum(quote! {
             pub enum Foo {
+                #[value("bar")]
                 Bar,
             }
         })
@@ -803,9 +926,11 @@ mod tests {
         let err = apply_option_enum(quote! {
             pub enum Foo {
                 #[default]
+                #[value("bar")]
                 Bar,
 
                 #[default]
+                #[value("baz")]
                 Baz,
             }
         })
@@ -814,11 +939,27 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_value_strings_are_rejected() {
+        let err = apply_option_enum(quote! {
+            pub enum Foo {
+                #[default]
+                #[value("bar")]
+                Bar,
+                #[value("bar")]
+                Baz,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "duplicate `#[value]` string");
+    }
+
+    #[test]
     fn duplicate_default_attributes_are_rejected() {
         let err = apply_option_enum(quote! {
             pub enum Foo {
                 #[default]
                 #[default]
+                #[value("bar")]
                 Bar,
             }
         })
@@ -832,6 +973,7 @@ mod tests {
             let err = apply_option_enum(quote! {
                 pub enum Foo {
                     #attr
+                    #[value("bar")]
                     Bar,
                 }
             })
@@ -870,6 +1012,7 @@ mod tests {
             let err = apply_option_enum(quote! {
                 pub enum Foo {
                     #[default]
+                    #[value("bar")]
                     #variant,
                 }
             })
