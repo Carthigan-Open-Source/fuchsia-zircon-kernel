@@ -11,12 +11,10 @@ description: >
 
 # Zircon C++ to Rust Porting Rubric & Guidelines
 
-This skill documents the unified rubric, patterns, safety rules, and evaluation
-criteria for porting Zircon kernel and library code from C++ to Rust, retiring
-transitional FFI shims and layouts, and reviewing Zircon Rust code.
-
-It serves as the single source of truth for both **Coder agents** implementing
-the port and **Reviewer agents** evaluating the port.
+This skill is the unified rubric for **Coder** and **Reviewer** agents porting
+Zircon C++ to Rust, retiring transitional FFI shims/layouts, and reviewing
+Zircon Rust. Detailed unsafe, concurrency/provenance, FFI/pinning, and codegen
+checklists live under `zircon/skills/kernel-review/references/`.
 
 ---
 
@@ -64,16 +62,13 @@ the port and **Reviewer agents** evaluating the port.
       source and header files (`.cc` and `.h`) documenting behavior MUST be
       preserved in the corresponding Rust code, updating identifiers that have
       changed names to make sense in Rust.
-8.  **Ergonomic Design & DRY**: Apply idiomatic Rust practices (derive macros,
-    `Deref`/`DerefMut`, `Default`, `Option`/`Result`, `?` operator, returning
-    values via `Option<T>` or `Result<T, Status>` instead of C-style
-    out-parameters) without breaking layout or safety requirements. Keep
-    single-file items private; in the kernel crate, use `pub` rather than
-    `pub(crate)` for everything else (see §3.10). Preserve named constants.
-    Apply idioms within the C++ structure: keep function boundaries, helpers and
-    control-flow shape so the port can be compared side by side. Do not inline
-    helpers, merge or split functions, or unroll macros unless the C++ shape
-    cannot be expressed in Rust.
+8.  **Ergonomic Design & DRY**: Apply idiomatic Rust (`Deref`/`DerefMut`,
+    `Default`, `Option`/`Result`, `?`, value returns instead of out-parameters)
+    without breaking layout or safety. Keep single-file items private,
+    parent/sibling items `pub(super)`, and wider kernel-crate items `pub` (see
+    §3.10). Preserve named constants, function boundaries, helpers, and C++
+    control-flow shape; do not inline, merge, split, or unroll unless Rust
+    requires it.
 9.  **Cross-Language FFI Interoperability**: FFI shims must be minimal and
     declarative 1:1 forwards with zero business logic, branching, or sub-object
     chaining. Facade methods for unported C++ classes must correspond 1:1 to
@@ -245,6 +240,9 @@ impl Mapping {
   the same lock class as its C++ counterpart.
 - Translate a C++ `TA_REQ(lock)` on a function into a `LockToken` parameter, or
   into a safety obligation, documented under `# Safety`, that names the lock.
+- **Per-Type `LockClass` & Deferred Teardown**: Follow
+  `zircon/skills/kernel-review/references/unsafe_rust_checklist.md` and
+  `zircon/skills/kernel-review/references/concurrency_and_provenance.md`.
 - Inline `asm!` must not use `options(nomem)` or `options(readonly)` where the
   C++ uses `asm volatile` with a memory clobber; those options let the compiler
   reorder memory accesses around the instruction.
@@ -420,12 +418,11 @@ pin_init!(Self {
   callers still invoke the method via a `rust_*` FFI trampoline, perform the
   out-parameter adaptation inside the FFI trampoline, not on the Rust method
   itself.
-- **Visibility**: Functions, types, or helpers used only within a single file
-  MUST be private. All kernel Rust is compiled into one crate (see
-  `//zircon/kernel/kernel_rust_mod.gni`), so in kernel code `pub(crate)` is
-  equivalent to `pub`: use plain `pub` for anything wider than file-private,
-  including `pub mod` declarations. `pub(crate)` remains appropriate in
-  standalone library crates (e.g. `//src/lib/ksync`).
+- **Visibility**: Single-file items MUST be private; parent/sibling-only items
+  (e.g. `foo.rs` / `foo_ffi.rs`) use `pub(super)`. Kernel Rust compiles into one
+  crate (`//zircon/kernel/kernel_rust_mod.gni`), so use `pub` (not `pub(crate)`)
+  for anything wider, including `pub mod`; keep `pub(crate)` in standalone
+  library crates (`//src/lib/ksync`).
 - **Idiomatic Traits**: Implement `Default` for types with natural empty states.
   Use `Deref` / `DerefMut` for slice-like or container-like types. Use
   `zerocopy` (`FromBytes`, `IntoBytes`) for safe byte casting instead of
@@ -464,24 +461,21 @@ pin_init!(Self {
 
 ### 3.13. FFI Interoperability & Facade Method Parity
 
-- Minimal Shims: Isolate FFI functions in `*_ffi.cc` / `*_ffi.rs`; they should
-  be purely declarative with zero logic.
-- Shim Existing APIs: Expose the C++ methods the original code calls. Do not add
-  new C++ methods for the port's convenience. Where a shim would only forward to
-  a simple C++ free function, giving that function `extern "C"` linkage and
-  declaring it in a Rust `unsafe extern "C"` block is an alternative to a
-  `cpp_*` shim.
+- Minimal Shims: Isolate declarative `*_ffi.cc` / `*_ffi.rs` shims.
+- Shim Existing APIs: Expose existing C++ methods (no new convenience methods);
+  for simple free functions, `extern "C"` linkage + Rust `unsafe extern "C"` can
+  replace a `cpp_*` shim.
 - **Strict 1:1 Parity for Facade Methods & `cpp_*` FFI Shims**:
-  - Every method added to a Rust facade for an unported C++ class MUST
-    correspond 1:1 to an actual method on that C++ class. Never invent synthetic
-    convenience or composite methods on a facade that do not exist on the C++
-    class.
-  - Every `cpp_*` FFI function (`*_ffi.cc` / `*_ffi.rs`) must be a single direct
-    forwarding call to one C++ method or function with zero business logic.
-    Never encode branching logic (`if`/`else`) or chain across sub-objects
-    (`obj->sub_obj()->Method()`) inside a `cpp_*` FFI function. If C++ accesses
-    a sub-object or helper class (`sub_obj()`), define a Rust facade for that
-    sub-object type as well and expose each method 1:1.
+  - Facade methods for unported C++ classes MUST map 1:1 to real C++ methods;
+    never invent synthetic or composite facade methods.
+  - Every `cpp_*` shim must forward directly to one C++ call with no branching
+    or sub-object chaining (`obj->sub_obj()->Method()`; wrap sub-objects as 1:1
+    facades). Constructing a C++ `TA_REQ` guard (`AutoPreemptDisabler`,
+    `Guard<...>`, `SingleChainLockGuard`) around that call is preferred over
+    `TA_NO_THREAD_SAFETY_ANALYSIS`.
+  - For other FFI boundary rules, see
+    `zircon/skills/kernel-review/references/ffi_and_api_hygiene.md` and
+    `zircon/skills/kernel-review/references/cpp_to_rust_checklist.md`.
 - Consistent Naming:
   - C++ exported to Rust: `cpp_$namespace_$classname_$functionname`
   - Rust exported to C++: `rust_$modpath_$struct_$functionname`
@@ -673,6 +667,8 @@ Ok(())
   and why checked premises still hold at the call. Never assert unverified
   checks or write vague claims like "pointer is valid" or "caller guarantees
   this".
+- **Secrets, Lock Fast Paths, & Raw `&mut`**: Follow
+  `zircon/skills/kernel-review/references/unsafe_rust_checklist.md`.
 
 ---
 
@@ -721,8 +717,8 @@ Reviewers and Coders must audit code against this checklist:
      creating custom numeric traits for generic templates.
 16.  [ ] **Unported Trace Statements**: C++ `LTRACE` statements are preserved
      with `const LOCAL_TRACE: u32 = 0;` and the `debug` crate's `ltrace` macros.
-17.  [ ] **Visibility**: Single-file helpers and internal structs are private;
-     kernel-crate items wider than that use `pub`, not `pub(crate)`.
+17.  [ ] **Visibility**: Single-file items are private, parent/sibling items are
+     `pub(super)`, and wider kernel-crate items use `pub`, not `pub(crate)`.
 18.  [ ] **Missing C++ FFI Header Declarations**: All `cpp_*` functions defined
      in `.cc` have matching `extern "C"` prototype declarations in C++ headers.
 19.  [ ] **Kernel Test Harness Mismatch**: Kernel code (`zircon/kernel/`) does
@@ -743,8 +739,9 @@ Reviewers and Coders must audit code against this checklist:
      of method bodies to verify.
 23.  [ ] **Assertions**: Assertions are copied over and correctly use assert! or
      debug_assert! as matching the C++ use of ASSERT or DEBUG_ASSERT.
-24.  [ ] **Canary assertions**: Canary assertions are copied over to Rust and
-     are correctly used.
+24.  [ ] **Canary assertions**: Copied over without back-to-back duplicates
+     across outer and `*_locked` calls (for `PinnedDrop::drop`, see
+     `zircon/skills/kernel-review/references/concurrency_and_provenance.md`).
 25.  [ ] **Unnecessary FFI methods**: FFI methods added, or code left in C++,
      despite there being an existing Rust implementation / port.
 26.  [ ] **Kernel Test Suite Naming**: Kernel test suites set their suite name

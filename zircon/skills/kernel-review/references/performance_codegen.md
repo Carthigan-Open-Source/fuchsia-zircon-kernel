@@ -118,9 +118,10 @@ the report artifact. Explicitly check for:
     *   **Address-taking assertions on hot paths (`lk_debug_level_2`)**: Prefer
         `debug_assert!(a != b)` / `debug_assert!(a == b)` over
         `debug_assert_ne!` / `debug_assert_eq!` on hot paths (context switches,
-        page faults, lock operations, VM exits); the `_*_ne!` / `_*_eq!` macros
-        expand to `assert_failed(&a, &b, ...)` and force stack/SafeStack
-        address-taking spills that grow frames and inhibit ThinLTO inlining.
+        page faults, lock operations, VM exits) and in the inline helpers they
+        call; the `_*_ne!` / `_*_eq!` macros expand to
+        `assert_failed(&a, &b, ...)` and force stack/SafeStack address-taking
+        spills that grow frames and inhibit ThinLTO inlining.
     *   **`&SmallStruct` SafeStack entry spills**: Pass small `Copy` structs or
         scalar fields by value rather than `&Struct` to out-of-line helpers
         called from hot entry paths so callers do not unconditionally spill the
@@ -130,6 +131,37 @@ the report artifact. Explicitly check for:
         otherwise tail-calls a slow path with its own buffer: on `x86_64`
         (`-fsanitize=safe-stack`), any local SafeStack allocation prevents
         tail-call optimization and stacks both frames together.
+    *   **Per-syscall `wrapper_*` instantiations**: `#[inline(always)]` syscall
+        plumbing (`do_syscall` and its closures) is instantiated once per
+        `wrapper_*` entry point, so a spill there is paid by every syscall.
+        Check a representative `wrapper_*` on `x86_64` for a SafeStack frame
+        (load/adjust/store of `ZX_TLS_UNSAFE_SP_OFFSET`, `%gs:0x18`), and on
+        `arm64` (which uses ShadowCallStack rather than SafeStack in the
+        kernel) for unexpected stack-frame spills (`sub sp, sp, ...` /
+        `stp x29, x30, ...`) or ShadowCallStack pushes (`str x30, [x18], #8`);
+        on both, confirm calls that were tail calls before the change still
+        are.
+*   **Redundant checks, monomorphized walks, and duplicated epilogues**:
+    *   **Consecutive `Canary::assert()`**: The magic is read with a volatile
+        load, so the compiler cannot merge two checks. Assert once per entry
+        point; do not repeat it in an outer method and again in the internal
+        `*_locked` helper it calls.
+    *   **Large generic walks**: Delegate non-trivial lock/snapshot/recursive
+        visitor and callback walks to a helper taking `&mut dyn Trait` /
+        `&mut dyn FnMut(...)`, so the walk is emitted once instead of once per
+        closure type at every call site.
+    *   **Duplicate unlock epilogues**: Wrap `ksync::lock!` in an inner block
+        with a single exit (compute a value, leave the block, then branch or
+        `return`) so the unlock sequence is not duplicated on every early
+        return.
+    *   **`RefPtr` clones on fallible paths**: Borrow
+        `handle.as_handle().dispatcher()` across the fallible `?` checks and
+        clone the `RefPtr` only once they pass, avoiding a reference-count
+        increment/decrement pair and drop glue on each error path.
+    *   **Panicking initializers**: Avoid `iter.next().expect(...)` inside
+        `InlineArray::try_new_with`; it adds a panic branch and message per
+        element. Prefer `InlineArray::try_from_slice_with` when the elements
+        come from a slice.
 *   **Cold-path outlining (`core::hint::cold_path()` and cold `dprintf!`)**:
     Check whether rare, fallback, or diagnostic branches inlined into hot paths
     need `core::hint::cold_path()` to move cold code out of the hot instruction

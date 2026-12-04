@@ -86,3 +86,9 @@ header, and build hygiene warnings:
     `const` (`readability-make-member-function-const`).
 *   Unused `import("*.gni")` lines in modified `BUILD.gn` files, and missing
     `visibility = [ ":*" ]` on internal `*-bindings` GN targets.
+*   Stale `LINT.IfChange` / `LINT.ThenChange` pairs: when a guarded block
+    changes, update every `LINT.ThenChange` target in the same CL, including
+    mirrored comments that restate the guarded values. Only omit an update and
+    use a column-0 `NO_IFTTT=<reason>` line in the commit message with a
+    human-confirmed reason; otherwise update the target (agents must not add
+    `NO_IFTTT` unilaterally to silence lint).

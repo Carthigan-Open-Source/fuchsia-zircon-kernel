@@ -12,6 +12,10 @@ provenance), and Step 8 (Tier 1 code formatting).
     helpers in `lib/instrumentation/asan`, arch quirks in `arch_rs`), never in a
     caller's local `*_ffi.{cc,rs}` or an unrelated module, even if adding or
     extending a `-rs` target in the owning subsystem is needed.
+*   When the callee already has a Rust module, its
+    `zr::define_opaque_storage_ffi!` storage type and the method shims over that
+    storage also belong in that module (not in the first caller that needs
+    them), so every caller shares one definition.
 *   Before introducing a new opaque facade, FFI wrapper, or `bindgen`-backed
     struct, search the tree to ensure a facade or Rust implementation does not
     already exist in another module. When an API is already implemented in Rust
@@ -44,6 +48,13 @@ provenance), and Step 8 (Tier 1 code formatting).
         `*ptr`; if `nullptr` is invalid, keep `DEBUG_ASSERT(ptr)` (or `&*ptr`)
         rather than `ptr.get()`, which drops `RefPtr::operator->()`'s debug null
         check.
+    *   Preserve `fbl::RefPtr<ConcreteSubType>` (in ported fields, parameters,
+        and returns) as `Option<RefPtr<ConcreteSubType>>` rather than an
+        untyped, unowned `Option<NonNull<Dispatcher>>`, which drops both the
+        reference count and the concrete type.
+    *   Match C++ `const` / non-`const` on both sides of every `rust_*` /
+        `cpp_*` prototype (`const T*` with `*const T` / `&T`, `T*` with
+        `*mut T` / `&mut T`), apart from the interior-mutability case below.
     *   In C++ `extern "C"` declarations for logically mutating methods on
         opaque Rust types, take non-`const` `T*` (even if Rust takes `&T` via
         interior mutability) so non-`const` C++ wrapper methods do not trigger
@@ -57,6 +68,30 @@ provenance), and Step 8 (Tier 1 code formatting).
     between a Rust struct and a `bindgen`/FFI struct, factor the conversion into
     `From<RustType> for bindings::FfiType` (or a helper) rather than duplicating
     field-by-field marshalling.
+6.  **Pin enums passed by value across FFI as raw integers on the C++ side**:
+    Pass enums by value as C++ <-> Rust function arguments and returns using
+    fixed-width integers (layout-mirrored `#[repr(C)]` structs may still embed
+    `#[repr(u8)]` / `#[repr(i32)]` enums per
+    [Explicit repr and OpaqueStorage safety](#explicit-repr-and-opaquestorage-safety)).
+    Pin both `sizeof(E)` and every discriminant where the C++ definition is
+    visible in the `*_ffi.cc` file or header -- e.g.,
+    `static_assert(sizeof(E) == 1)` and `static_assert(V == N)` (or
+    `static_assert(static_cast<int>(Cpp::E::V) == N)` for `enum class`), wrapped
+    in `LINT.IfChange` / `LINT.ThenChange` naming the Rust mirror (as in
+    `zircon/kernel/kernel/thread_ffi.cc`). A Rust-only assert comparing a Rust
+    constant against a literal is self-referential and cannot notice the C++
+    enum changing. Convert the raw discriminant exactly once at the `*_ffi.rs`
+    edge with a validated `from_raw`, so domain code never handles raw integers
+    and never transmutes an unvalidated value into a Rust `enum`.
+7.  **Acquire C++ `TA_REQ` capabilities inside the `cpp_*` shim**: When a C++
+    method requires a capability only for the duration of the call
+    (`TA_REQ(preempt_disabled_token)`, a lock, a chain lock), construct the C++
+    guard (`AutoPreemptDisabler`, `Guard<...>`, `SingleChainLockGuard`) inside
+    the single-call `cpp_*` shim so Clang thread-safety analysis keeps checking
+    the call. Do not acquire the Rust mirror in the caller
+    (`AnnotatedAutoPreemptDisabler`, a Rust lock guard) and mark the shim
+    `TA_NO_THREAD_SAFETY_ANALYSIS`. A guard construction plus the one forwarded
+    call still counts as a single-call shim.
 
 ## Global variables across FFI
 
@@ -85,6 +120,11 @@ provenance), and Step 8 (Tier 1 code formatting).
     default/copy/move constructors and destructor (risking uninitialized storage
     or shallow-copying an owned Rust `RefPtr`); hide `OpaqueStorage` privately
     or `= delete` copy/move operations and restrict construction.
+*   Init-only opaque storage (a `zr::define_opaque_storage_ffi!` type, which
+    generates only `init`) never runs the C++ destructor. Pair it with
+    `static_assert(ktl::is_trivially_destructible_v<T>)` next to the C++
+    size/alignment asserts, or add a `cpp_*_destroy` shim called from `Drop` /
+    `PinnedDrop`.
 
 ## Pinning fidelity and soundness
 
@@ -155,9 +195,13 @@ downstream subsystem stopped calling them.
     across files, unused `#[derive(Default)]` attributes, unused linker
     `static`s, and unused Rust methods (including dead helpers masked by
     crate-level `#![allow(dead_code)]`). Tighten remaining Rust functions'
-    visibility (`fn` or `pub(super)`) and gate test-only or arch-only
-    helpers/statics behind `#[cfg(ktest)]` or `#[cfg(target_arch = ...)]`
-    (guarding non-arch C++ FFI headers/GN sources with `#ifndef ARCH_...` and
+    visibility: private (`fn`) for single-file items, `pub(super)` for items
+    shared only with the parent or a sibling module (e.g., `foo.rs` and
+    `foo_ffi.rs`), and plain `pub` for anything wider inside `zircon/kernel/`
+    (one crate, where `pub(crate)` equals `pub`); keep `pub(crate)` for
+    standalone library crates. Gate test-only or arch-only helpers/statics
+    behind `#[cfg(ktest)]` or `#[cfg(target_arch = ...)]` (guarding non-arch C++
+    FFI headers/GN sources with `#ifndef ARCH_...` and
     `if (current_cpu != ...)`).
 2.  **Orphaned FFI-only parameters, two-step initializers, and conversion
     helpers**: Remove Rust helpers or parameters that only existed to serve
@@ -199,6 +243,9 @@ downstream subsystem stopped calling them.
     where `None` is invalid (prefer `&T`/`&mut T`), newly added methods that
     duplicate an existing accessor (including methods exposed via `Deref`), and
     verbose repeated module paths where a `use` import suffices.
+*   **No unnecessary bounds on generic structs (`C-STRUCT-BOUNDS`)**: Put trait
+    bounds on the `impl` blocks that need them, not on the generic `struct`
+    definition, unless a field type or the `Drop` impl requires the bound.
 *   **Comment preservation and accuracy in ported or moved comments**:
     *   Preserve non-obvious inline "why" comments from deleted `*_ffi.{cc,rs}`
         files when inlining calls into callers.

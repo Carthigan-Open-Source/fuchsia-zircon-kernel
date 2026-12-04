@@ -82,7 +82,9 @@ verify:
     CL), helper types (e.g., `EventLimiter`) replaced with raw primitives, or
     C++ `fbl` intrusive containers (`DoublyLinkedList`, `SinglyLinkedList`,
     `WAVLTree`) replaced with hand-rolled raw-pointer linked lists when Rust
-    `fbl` intrusive containers exist. Defer cross-object API/ownership
+    `fbl` intrusive containers exist, or `fbl::RefPtr<ConcreteSubType>`
+    downgraded to an untyped, unowned `Option<NonNull<Dispatcher>>` instead of
+    `Option<RefPtr<ConcreteSubType>>`. Defer cross-object API/ownership
     restructures until C++ counterparts are removed unless strictly required to
     avoid UB in Rust.
 3.  **Derived default values**: Ensure default values derived from C++ struct
@@ -91,8 +93,18 @@ verify:
     constants in Rust.
 4.  **Strict C++ `private:` visibility parity**: C++ `private:` methods and
     constructors whose only Rust callers are `rust_*` FFI trampolines in the
-    same `.rs` file must remain private (`fn`), not `pub(crate)` or `pub`.
-5.  Also verify `#[repr(...)]` / `OpaqueStorage` safety and pinning fidelity in
+    same `.rs` file must remain private (`fn`). When the trampolines live in a
+    sibling `*_ffi.rs` of the same module, use `pub(super)`. Only items with
+    wider callers are `pub` inside `zircon/kernel/` (one crate, so never
+    `pub(crate)` there); `pub(crate)` is for standalone library crates.
+5.  **Moved-from `optional` and secret-state parity**: A `cpp_*_take_*` shim
+    that moves a value out of a `std::optional` / `ktl::optional` must call
+    `opt.reset()` afterwards, because a moved-from `optional` still reports
+    `has_value()` and still runs the payload destructor. Ports of secret-bearing
+    or cryptographic types must also satisfy the scrubbing rules in
+    [unsafe_rust_checklist.md](unsafe_rust_checklist.md#secret-bearing-types-and-cryptographic-context-scrubbing).
+6.  Also verify `#[repr(...)]` / `OpaqueStorage` safety, pinning fidelity, FFI
+    enum pinning, and `TA_REQ` capability shims in
     [ffi_and_api_hygiene.md](ffi_and_api_hygiene.md).
 
 ## C++ inheritance and class naming

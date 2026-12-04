@@ -33,8 +33,9 @@ C++-to-Rust ports, consult the canonical checklists before finalizing:
 *   **Cold paths and hot-path stack spills**:
     *   Call `core::hint::cold_path()` on rare, slow-path, fallback, error,
         contention, or diagnostic branches inside hot or inline functions.
-    *   On hot paths, prefer `debug_assert!(a != b)` / `debug_assert!(a == b)`
-        over `debug_assert_ne!` / `debug_assert_eq!` to avoid SafeStack
+    *   On hot paths and the inline helpers they call, prefer
+        `debug_assert!(a != b)` / `debug_assert!(a == b)` over
+        `debug_assert_ne!` / `debug_assert_eq!` to avoid SafeStack
         address-taking spills. Outline cold multi-argument `dprintf!` /
         `kprintln!` blocks in hot loops into `#[cold] #[inline(never)]` helpers.
     *   Pass small `Copy` structs by value rather than `&SmallStruct` to
@@ -54,10 +55,11 @@ C++-to-Rust ports, consult the canonical checklists before finalizing:
 ## FFI Boundaries, Layout, and Ownership
 
 *   **Callee owns FFI shims and facades**: Place `extern "C"` shims
-    (`cpp_*` / `rust_*`), `*_ffi.{cc,h,rs}`, and `OpaqueFacade` types in the
-    **callee** subsystem that owns the underlying C++ API, never in a caller's
-    local `*_ffi.{cc,rs}`. Search the tree for existing facades/Rust impls first
-    and never route Rust -> `extern "C"` -> Rust.
+    (`cpp_*` / `rust_*`), `*_ffi.{cc,h,rs}`, `OpaqueFacade` types, and
+    `zr::define_opaque_storage_ffi!` storage in the **callee** subsystem that
+    owns the underlying C++ API, never in a caller's local `*_ffi.{cc,rs}`.
+    Search the tree for existing facades/Rust impls first and never route Rust
+    -> `extern "C"` -> Rust.
 *   **FFI file hygiene**:
     *   Name FFI boundary files with underscores (`foo_ffi.{cc,h,rs}`), not
         hyphens. Keep `*_ffi.rs` strictly to `extern "C"` declarations and thin
@@ -72,12 +74,24 @@ C++-to-Rust ports, consult the canonical checklists before finalizing:
         duplicate Rust `static` alongside a C++ global.
     *   Never add new FFI shims around legacy kernel `libc` C functions (e.g.,
         `rand()`/`srand()`); use native in-tree Rust crates/kernel facilities.
+    *   Pass enums by value across FFI as fixed-width integers pinned by C++
+        `sizeof` / value `static_assert`s under `LINT.IfChange` (converting once
+        via `from_raw` at `*_ffi.rs`), and construct single-call `TA_REQ` C++
+        guards inside `cpp_*` shims instead of `TA_NO_THREAD_SAFETY_ANALYSIS`
+        (see
+        [`zircon/skills/kernel-review/references/ffi_and_api_hygiene.md`](skills/kernel-review/references/ffi_and_api_hygiene.md)).
+    *   Keep `fbl::RefPtr<ConcreteSubType>` as
+        `Option<RefPtr<ConcreteSubType>>` (not `Option<NonNull<Dispatcher>>`),
+        match C++ `const`-ness across prototypes, and call `opt.reset()` in
+        `cpp_*_take_*` shims that move out of an `optional`.
 *   **Explicit `#[repr(...)]` and `OpaqueStorage`**: Any Rust type mirrored by
     C++ `OpaqueStorage<SIZE, ALIGN>` must specify `#[repr(C)]`, `#[repr(u8)]`,
     `#[repr(C, u8)]`, or `#[repr(transparent)]` (never rely on `repr(Rust)` or
     `#[allow(improper_ctypes_definitions)]`) and assert `size_of` + `align_of`
     with `zr::static_assert!`. Hide `OpaqueStorage` privately (or `= delete`
-    copy/move) on C++ structs replacing non-trivial fields.
+    copy/move) on C++ structs replacing non-trivial fields. Init-only opaque
+    storage needs `static_assert(ktl::is_trivially_destructible_v<T>)` or a
+    `cpp_*_destroy` shim.
 *   **For unported C++ `fbl::RefCounted` bindgen types**: Wrap
     `Opaque<bindings::T>` and manually implement `HasRefCount` and `Recyclable`;
     never use `fbl::impl_opaque_ref_counted_facade!` on a bindgen-backed type.
@@ -99,12 +113,16 @@ C++-to-Rust ports, consult the canonical checklists before finalizing:
         stripping `Pin` or calling `#[doc(hidden)]` `__pinned_init`.
     *   Use `self: Pin<&Self>` (not `&self`) when relaxing methods on
         address-sensitive or intrusive types to shared references.
+    *   In `PinnedDrop::drop`, derive any enclosing C++ pointer via
+        `wrapping_byte_sub` *before* `self.project()`, and keep an upfront
+        `canary.assert()` whenever the body depends on valid state (see
+        [`zircon/skills/kernel-review/references/concurrency_and_provenance.md`](skills/kernel-review/references/concurrency_and_provenance.md#provenance-review)).
 *   **Self-destructing sync primitives and borrow lifetimes**:
     *   Never hold `&Self`, `&Thread`, or a lifetime-unified lock guard across a
-        blocking, rescheduling, VM-exit, or lock-release call where another CPU
-        or scheduler path may mutate or destroy the object. Keep `*mut Thread`
-        across blocking loops and form short-lived `unsafe { &*thread }`
-        references per non-blocking call.
+        blocking, rescheduling, page-fault, deferred-delete, VM-exit, or
+        lock-release call where another CPU or scheduler path may mutate or
+        destroy the object. Keep `*mut Thread` across blocking loops and form
+        short-lived `unsafe { &*thread }` references per non-blocking call.
     *   On sync primitives (`Mutex`, `Event`, `Semaphore`, `WaitQueue`) where a
         `&self` unlock/signal lets another CPU immediately destroy the object
         before `&self` returns, ensure **zero `Freeze` bytes** on fields mutated
@@ -127,20 +145,40 @@ C++-to-Rust ports, consult the canonical checklists before finalizing:
     ordering weaker than `SeqCst`. Do not widen lock scopes, hoist atomic loads
     out of branches, eagerly evaluate `ktrace` arguments, or change non-atomic
     C++ fields to `Atomic*` without a genuine concurrent data race.
+*   **Deferred teardown**: Defer destroying owning pointers (`RefPtr`,
+    `HandleOwner`, `UniquePtr`, `kalloc::Box`) outside spinlock, IRQ-off, or
+    preempt-disabled scopes -- and outside any lock when dropping may run a
+    blocking, lock-taking, or re-entrant destructor (see
+    [`zircon/skills/kernel-review/references/concurrency_and_provenance.md`](skills/kernel-review/references/concurrency_and_provenance.md)).
 
 ## Unsafe Rust and Safe API Soundness
 
-*   **No safe API loopholes**: Every `pub fn` or `pub extern "C" fn` whose
+*   **No safe API loopholes**: Every `pub fn` or `extern "C" fn` whose
     `// SAFETY:` relies on unchecked caller, boot-phase, interrupt, or CPU-state
     preconditions **must** be marked `unsafe` with a `# Safety` doc comment.
     Preconditions required for soundness on safe APIs must use release-build
     `assert!()`, never `debug_assert!()`.
+*   **Lock tokens and lock checks** (see
+    [`zircon/skills/kernel-review/references/unsafe_rust_checklist.md`](skills/kernel-review/references/unsafe_rust_checklist.md)):
+    *   `LockClass` is per type: `&self` helpers taking a bare `LockToken` for
+        `KCell` access must be `unsafe fn` or take projected fields.
+    *   Uncontended `KMutex` / `CriticalMutex` / `BrwLock` acquisition uses
+        `debug_assert!` only; unconditional `assert_no_transaction_active()`
+        panics belong in `# Panics`, not `# Safety`.
+*   **Secrets**: Keep inline secret types `!Unpin` (`#[pin_data(PinnedDrop)]`
+    with `#[pin] _pin: PhantomData<PhantomPinned>`), construct via `PinInit`,
+    and scrub with `explicit_memory::mandatory_memset` (or `ptr::write_volatile`
+    for single words); opaque C crypto wrappers scrub `size_of_val(&self.ctx)`
+    on drop (see
+    [`zircon/skills/kernel-review/references/unsafe_rust_checklist.md`](skills/kernel-review/references/unsafe_rust_checklist.md)).
 *   **FFI slices, out-buffers, and signed returns**: Use
     `zr::slice_from_raw_parts[_mut]` (not `core::slice::from_raw_parts[_mut]`)
     when C/FFI pointers may be null with `len == 0`. Prefer
     `&mut [MaybeUninit<u8>]` for uninitialized output byte buffers. Never cast
     signed C/FFI returns (`c_int`/`ssize_t`) directly `as usize` without
-    clamping `< 0`.
+    clamping `< 0`. When a raw `*mut T` becomes `&mut T` / `&mut [T]`,
+    `# Safety` must require memory that is initialized and valid for reads and
+    writes.
 *   **Thread affinity, IRQ re-entrancy, and inline `asm!`**:
     *   Make thread-bound types explicitly `!Send + !Sync`.
     *   Avoid temporary `&mut T` RMW on per-CPU `UnsafeCell` state that an
@@ -156,10 +194,17 @@ C++-to-Rust ports, consult the canonical checklists before finalizing:
 
 *   **Tests**:
     *   Include a regression test (`//zircon/system/utest/core/...` or
-        `#[unittest::test]`) for bug fixes and behavioral changes.
-    *   In kernel unit tests, prefer `unittest::assert_*` / `expect_*` over
-        `core::assert!` / `.unwrap()`. Inside IRQ-disabled or spinlock
-        critical sections, **must** use non-short-circuiting `expect_*!`.
+        `#[unittest::test]`) for bug fixes and behavioral changes, verified to
+        fail pre-fix on `lk_debug_level_0` with lockdep disabled (see
+        [`zircon/skills/kernel-review/references/zircon_checklist.md`](skills/kernel-review/references/zircon_checklist.md)).
+    *   In kernel unit tests, use `unittest::assert_*` / `expect_*` /
+        `unwrap_ok!` (wrapping spawned `extern "C"` threads in
+        `unittest::subtest!`), never `core::assert!`, `.unwrap()`, or
+        `.expect()`. Use non-short-circuiting `expect_*!` (gating dependent
+        `unsafe` behind `if cond`) while IRQs are off or spinlocks are held, and
+        short-circuiting `assert_*!` / `unwrap_ok!` before `unsafe` elsewhere.
+        Give waits deadlines and register `zr::defer` cleanup before early
+        returns.
     *   Keep existing C++ unit tests (`*_tests.cc`) while C++ headers/FFI
         facades remain; retire them in the same CL only when the C++
         implementation and facades are completely deleted.
@@ -179,3 +224,14 @@ C++-to-Rust ports, consult the canonical checklists before finalizing:
     cleanups or secondary optimizations into ports or lock-free changes). Write
     commit messages with `[tag]`, clear high-level "why" and change-type framing
     (not just a diff summary), and verified `Bug:`/`Test:` footers if present.
+*   **Userspace blast radius**: When a kernel change updates userspace code or
+    tests, audit all callers across `sdk/`, `src/`, `zircon/system/`,
+    `third_party/`, and sibling repos/languages; keep ABI-visible (SDK/prebuilt)
+    changes dual-kernel compatible and document ordering in the commit message
+    (see
+    [`zircon/skills/kernel-review/references/zircon_checklist.md`](skills/kernel-review/references/zircon_checklist.md)).
+*   **`LINT.IfChange`**: Update every `LINT.ThenChange` target (including
+    mirrored comments) with the guarded block; only omit an update with a
+    human-confirmed column-0 `NO_IFTTT=<reason>` line (never add `NO_IFTTT`
+    unilaterally; see
+    [`zircon/skills/kernel-review/references/formatting_and_lint.md`](skills/kernel-review/references/formatting_and_lint.md)).

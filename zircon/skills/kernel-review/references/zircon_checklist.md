@@ -11,17 +11,66 @@ later in Tier 3 after Gate 2 passes, or in parallel in `exhaustive` mode).
     check whether a userspace core test (`//zircon/system/utest/core/...`) or
     kernel unit test (`#[unittest::test]`) can be written to demonstrate the fix
     or behavior change.
-*   In kernel unit tests (`#[test]` / `#[unittest::test]`), prefer test harness
-    macros (`unittest::assert_*`, `expect_*`, `unwrap_ok!`) over `core::assert!`
-    or `.unwrap()` which panic the kernel. Inside IRQ-disabled or spinlock
-    critical sections, **must** use non-short-circuiting `expect_true!`,
-    `expect_eq!`, etc., rather than `assert_*`, so a failure does not
-    early-return while holding a spinlock or leaving interrupts disabled.
+*   Verify a bug-fix test genuinely fails without the fix with lockdep off and
+    without relying on `debug_assert!` (i.e., it also fails on
+    `lk_debug_level_0`). A test that only trips lockdep or a `debug_assert!`
+    does not fail where those are off. When the trigger cannot be reached at
+    runtime (e.g., it needs a precise race or interleaving), the commit message
+    must say so explicitly rather than present the test as a regression test.
+*   In kernel unit tests (`#[unittest::suite]` / `#[unittest::test]`), use test
+    harness macros (`unittest::assert_*`, `expect_*`, `assert_ok!`,
+    `expect_ok!`, `unwrap_ok!`, `unwrap_some!`) rather than `core::assert!`,
+    `.unwrap()`, or `.expect(...)`, which panic the kernel instead of failing
+    the test. Because those macros expand to `record_failure!()` and `return
+    false`, they cannot be used directly in a spawned
+    `extern "C" fn(...) -> i32` thread entry; wrap the thread body in
+    `unittest::subtest!` and report its `bool` result back to the test (and
+    never `.unwrap()` / `.expect(...)` inside the thread either). Inside
+    IRQ-disabled or spinlock critical sections, **must** use non-short-circuiting
+    `expect_true!`, `expect_eq!`, etc., rather than `assert_*`, so a failure
+    does not early-return while holding a spinlock or leaving interrupts
+    disabled.
+*   Outside such critical sections, enforce every precondition of a following
+    `unsafe` block with a short-circuiting `assert_*!` / `unwrap_ok!`, never
+    `expect_*!`: `expect_*!` records the failure and keeps going into the
+    `unsafe` code with the precondition violated. Inside an IRQ-disabled or
+    spinlock section (where early return is forbidden), check with `expect_*!`,
+    then skip the `unsafe` block on failure (`if cond { unsafe { ... } }`).
+*   Keep tests bounded and self-cleaning: give every wait a deadline rather than
+    waiting forever, prefer stack fixtures (`stack_pin_init!`) over heap or
+    global state, and register cleanup with `zr::defer` *before* the first
+    early return (`assert_*!`, `?`) so a failing test does not leak threads,
+    timers, or locks.
+*   Do not wait for `TaskRuntimeStats` (or other scheduler accounting) to change
+    in a bare `thread::r#yield()` loop: thread stats are updated only as threads
+    change state, so the loop can spin indefinitely. Block on an event or sleep,
+    and bound the wait with a deadline.
 *   When adding tests for generic or multi-variant primitives (e.g., locks with
     and without Priority Inheritance, or multiple hardware variants), verify
     that test assertions and coverage are symmetric across all variants, and do
-    not silently swallow fallible operations with `let _ = ...` (prefer
-    `.unwrap()` / `.expect(...)` in tests).
+    not silently swallow fallible operations with `let _ = ...` (check them with
+    `assert_ok!` / `expect_ok!` / `unwrap_ok!` in kernel suites; `.unwrap()` /
+    `.expect(...)` are for userspace and host `#[test]` suites).
+
+## Userspace ABI blast radius and soft transitions
+
+When a kernel change adapts existing userspace code or tests in the same CL (a
+sign that an assumption about kernel behavior changed):
+
+*   **Audit every holder of the old assumption**, not only the code the CL
+    happens to touch: search `sdk/`, `src/`, `zircon/system/`, `third_party/`,
+    and sibling repositories (e.g., `vendor/`), including sibling language
+    implementations of the same logic (C++, Rust, Go) and SDK surfaces that
+    out-of-tree code builds against.
+*   **Make userspace adaptations work on both old and new kernels for
+    ABI-visible changes** (SDK surfaces, prebuilts, or other behavior that does
+    not ship atomically with the kernel) so the change can soft-transition:
+    prebuilts, SDK consumers, and rollbacks run new userspace on an old kernel
+    and old userspace on a new one. (Purely in-tree behavior shipped atomically
+    with the kernel does not need dual-kernel compatibility.)
+*   **State compatibility and landing order in the commit message**: which side
+    must land first, what happens with each old/new pairing, and when the
+    compatibility path can be removed.
 
 ## Cold-path hint placement
 

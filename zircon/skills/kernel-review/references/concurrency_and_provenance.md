@@ -20,6 +20,23 @@ Evaluate the change and its surrounding concurrency context for:
     conditional branches, and redundant lock assertions (e.g.,
     `assert_lock_not_held` immediately after `assert_no_transaction_active`) are
     avoided.
+*   **Deferred RAII teardown outside spinlock, IRQ-off, preempt-disabled, or
+    blocking-drop scopes**: Do not let an owning smart pointer (`RefPtr`,
+    `fbl::RefPtr`, `HandleOwner`, `UniquePtr`, `kalloc::Box`) be destroyed
+    (including on early-return and `?` paths) while (a) holding a spinlock or
+    running with IRQs or preemption disabled, or (b) holding any lock when the
+    value may hold the last reference to an object whose destructor blocks,
+    takes locks, or re-enters (such as dispatchers, VMOs, or `HandleOwner`).
+    Dropping a non-last `RefPtr` or a `kalloc::Box` of a trivially destructible
+    type under a blocking mutex is fine. When teardown must be deferred, declare
+    the owning binding *outside* an inner `{ ... }` block that holds the C++
+    `Guard<...>` or Rust `ksync::lock!` guard, move the value into it under the
+    lock, and release it explicitly after the closing `}` (`drop(val)` in Rust,
+    `val.reset()` in C++) so the ordering is visible and survives later edits.
+*   **Lock fast-path assertions vs. `# Safety`**: Uncontended mutex/brwlock
+    context and re-entrancy checks are `debug_assert!`-only; apply the
+    `# Safety` vs. `# Panics` rule in
+    [unsafe_rust_checklist.md](unsafe_rust_checklist.md#safe-api-loopholes-unchecked-preconditions-and-subobject-invariant-bypass).
 *   **Lazy trace argument evaluation**: Runtime trace arguments (such as
     `PerCpu` or active transaction reads for `ktrace`) must be evaluated lazily
     inside the trace macro rather than eagerly before checking whether the trace
@@ -121,17 +138,37 @@ Evaluate changed and interacting code against Rust provenance rules:
     `unsafe impl Recyclable` manually and cancel/unregister all concurrent
     callbacks through `&Self` or raw pointers *before* calling
     `Box::from_non_null(ptr)`.
+*   **`PinnedDrop::drop` subobject provenance and re-entrancy**: When a pinned
+    Rust state struct is embedded in a larger C++ object and its
+    `PinnedDrop::drop` needs the enclosing object pointer, compute it from the
+    whole `self` *before* calling `self.project()`, using `wrapping_byte_sub`
+    (e.g.,
+    `core::ptr::from_ref(self.as_ref().get_ref()).wrapping_byte_sub(OFFSET)` for
+    logging or C++ address use; note that deriving from a shared reference gives
+    read-only provenance even over `Self`). Avoid `.sub()` / `.byte_sub()`
+    because Rust cannot prove the enclosing C++ allocation's bounds, and the
+    derived pointer has no Rust provenance over the enclosing object outside
+    `Self` -- only C++ may dereference it. Never call C++ teardown callbacks
+    that re-enter the Rust state while projections are live, and never form
+    `&Enclosing` (which aliases the `&mut` projections). Omit an explicit
+    `canary.assert()` in `drop` only when the body does nothing that depends on
+    the state being valid (`Canary::drop` runs only after the `PinnedDrop::drop`
+    body returns, when fields are dropped); keep it when mirroring a C++
+    destructor that calls `canary_.Assert()` first (e.g.,
+    `zircon/kernel/vm/vm_object.cc`) or before teardown or FFI calls that touch
+    state.
 *   **Borrow lifetimes and function-entry protectors across blocking, unlock,
     deallocation, and rescheduling**:
     *   Apply the zero-`Freeze`-bytes and `&Self` lifetime rules in
         [Concurrency review](#concurrency-review) to every reference
         materialized from raw pointers in FFI trampolines or blocking helpers.
     *   Never hold a whole-struct `&Thread` binding across *any* potentially
-        blocking, mutex-acquiring, allocating, or VM-exit call (`KMutex`,
-        `kalloc`, `vmexit_handler`) with preemption/interrupts enabled: even
-        though the `Thread` remains alive, any context switch or CPU migration
-        forms `&mut` subfield borrows from `*mut Thread` in the scheduler,
-        popping `&Thread`'s Stacked Borrows tag before subsequent method calls
-        retag `&Thread`. Keep `*mut Thread` across loop/blocking boundaries and
-        form short-lived `unsafe { &*thread }` temporaries per non-blocking call
-        (or bind `&Thread` only while interrupts and preemption are disabled).
+        blocking, mutex-acquiring, allocating, page-faulting (user copy),
+        deferred-delete, or VM-exit call (`KMutex`, `kalloc`, `vmexit_handler`)
+        with preemption/interrupts enabled: even though the `Thread` remains
+        alive, any context switch or CPU migration forms `&mut` subfield borrows
+        from `*mut Thread` in the scheduler, popping `&Thread`'s Stacked Borrows
+        tag before subsequent method calls retag `&Thread`. Keep `*mut Thread`
+        across loop/blocking boundaries and form short-lived
+        `unsafe { &*thread }` temporaries per non-blocking call (or bind
+        `&Thread` only while interrupts and preemption are disabled).
