@@ -69,6 +69,19 @@ use syn::{
 ///   /// Returns the boot options with their default values.
 ///   pub const fn new() -> Self { ... }
 /// }
+///
+/// /// Serializes as the sequence of the options in order. An option is
+/// /// included whether or not it applies to the current architecture and
+/// /// serializes as a map of
+/// ///
+/// /// * "name";
+/// /// * "arch" ("arm64", "riscv64", or "x86"), if it is specific to one;
+/// /// * "syntax", the `OptionType::syntax()` of its type;
+/// /// * "default", its default value as given by `OptionType::format()`;
+/// /// * "value", its current value in the same manner, if it applies to the
+/// ///   current architecture.
+/// #[cfg(feature = "serde")]
+/// impl serde::Serialize for BootOptions { ... }
 /// ```
 #[proc_macro_attribute]
 pub fn boot_options(attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -84,7 +97,8 @@ pub fn boot_options(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// must also be annotated with `#[default]`.
 ///
 /// The macro implements `crate::OptionType` for the enum accordingly, the
-/// `#[default]` variant being `OptionType::DEFAULT`.
+/// `#[default]` variant being `OptionType::DEFAULT` and the spellings making
+/// up `OptionType::syntax()`, as in `[foo | bar]`.
 #[proc_macro_attribute]
 pub fn option_enum(attr: TokenStream, item: TokenStream) -> TokenStream {
     let Nothing = parse_macro_input!(attr as Nothing);
@@ -646,6 +660,44 @@ impl ToTokens for BootOptions {
             }
         });
 
+        // The serialization of each option.
+        //
+        // TODO(https://fxbug.dev/576429247): Include the doc comment of the
+        // option as "documentation".
+        let num_options = options.len();
+        let entries = options.iter().map(|option| {
+            let BootOption { field, name, default, arch } = option;
+            let ty = &field.ty;
+            let field_ident = field.ident.as_ref().expect("a named field");
+            let arch = match arch.name() {
+                Some(arch) => quote! { ::core::option::Option::Some(#arch) },
+                None => quote! { ::core::option::Option::None },
+            };
+
+            // An option specific to another architecture has no value to
+            // give.
+            let value = match field.attrs.iter().find(|attr| attr.path().is_ident("cfg")) {
+                None => quote! { ::core::option::Option::Some(&self.#field_ident) },
+                Some(cfg) => {
+                    let predicate = cfg.parse_args::<TokenStream2>().expect("a `#[cfg]` predicate");
+                    quote! {{
+                        #cfg
+                        { ::core::option::Option::Some(&self.#field_ident) }
+                        #[cfg(not(#predicate))]
+                        { ::core::option::Option::None }
+                    }}
+                }
+            };
+            quote! {
+                seq.serialize_element(&Entry::<#ty> {
+                    name: #name,
+                    arch: #arch,
+                    default: #default,
+                    value: #value,
+                })?;
+            }
+        });
+
         tokens.extend(quote! {
             #(#attrs)*
             #vis struct #ident {
@@ -665,6 +717,65 @@ impl ToTokens for BootOptions {
                     Self {
                         #(#field_defaults,)*
                     }
+                }
+            }
+
+            #[cfg(feature = "serde")]
+            impl ::serde::Serialize for #ident {
+                fn serialize<S: ::serde::Serializer>(
+                    &self,
+                    serializer: S
+                ) -> ::core::result::Result<S::Ok, S::Error> {
+                    use ::serde::ser::{SerializeMap as _, SerializeSeq as _};
+
+                    struct Entry<'a, T> {
+                        name: &'static str,
+                        arch: ::core::option::Option<&'static str>,
+                        default: T,
+                        value: ::core::option::Option<&'a T>,
+                    }
+
+                    impl<T: crate::OptionType> ::serde::Serialize for Entry<'_, T> {
+                        fn serialize<S: ::serde::Serializer>(
+                            &self,
+                            serializer: S
+                        ) -> ::core::result::Result<S::Ok, S::Error> {
+                            let mut map = serializer.serialize_map(::core::option::Option::Some(
+                                3 + ::core::primitive::usize::from(self.arch.is_some())
+                                    + ::core::primitive::usize::from(self.value.is_some())
+                            ))?;
+                            map.serialize_entry("name", self.name)?;
+                            if let ::core::option::Option::Some(arch) = self.arch {
+                                map.serialize_entry("arch", arch)?;
+                            }
+                            map.serialize_entry(
+                                "syntax",
+                                &::core::format_args!("{}", ::core::fmt::from_fn(T::syntax))
+                            )?;
+                            map.serialize_entry(
+                                "default",
+                                &::core::format_args!(
+                                    "{}",
+                                    ::core::fmt::from_fn(|f| self.default.format(f))
+                                )
+                            )?;
+                            if let ::core::option::Option::Some(value) = self.value {
+                                map.serialize_entry(
+                                    "value",
+                                    &::core::format_args!(
+                                        "{}",
+                                        ::core::fmt::from_fn(|f| value.format(f))
+                                    )
+                                )?;
+                            }
+                            map.end()
+                        }
+                    }
+
+                    let mut seq =
+                        serializer.serialize_seq(::core::option::Option::Some(#num_options))?;
+                    #(#entries)*
+                    seq.end()
                 }
             }
         });
@@ -765,11 +876,17 @@ impl ToTokens for OptionEnum {
         let Self { item, default, values } = self;
         let ident = &item.ident;
         let variants = item.variants.iter().map(|variant| &variant.ident);
+        let syntax =
+            format!("[{}]", values.iter().map(LitStr::value).collect::<Vec<_>>().join(" | "));
         tokens.extend(quote! {
             #item
 
             impl crate::OptionType for #ident {
                 const DEFAULT: Self = Self::#default;
+
+                fn syntax(f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                    f.write_str(#syntax)
+                }
 
                 fn format(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                     f.write_str(match self {
@@ -828,6 +945,10 @@ mod tests {
 
             impl crate::OptionType for Foo {
                 const DEFAULT: Self = Self::Baz;
+
+                fn syntax(f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                    f.write_str("[bar | baz-baz]")
+                }
 
                 fn format(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                     f.write_str(match self {
@@ -1101,6 +1222,104 @@ mod tests {
                         #[cfg(target_arch = "x86_64")]
                         x86_a: <u64 as crate::OptionType>::DEFAULT,
                     }
+                }
+            }
+
+            #[cfg(feature = "serde")]
+            impl ::serde::Serialize for BootOptions {
+                fn serialize<S: ::serde::Serializer>(
+                    &self,
+                    serializer: S
+                ) -> ::core::result::Result<S::Ok, S::Error> {
+                    use ::serde::ser::{SerializeMap as _, SerializeSeq as _};
+
+                    struct Entry<'a, T> {
+                        name: &'static str,
+                        arch: ::core::option::Option<&'static str>,
+                        default: T,
+                        value: ::core::option::Option<&'a T>,
+                    }
+
+                    impl<T: crate::OptionType> ::serde::Serialize for Entry<'_, T> {
+                        fn serialize<S: ::serde::Serializer>(
+                            &self,
+                            serializer: S
+                        ) -> ::core::result::Result<S::Ok, S::Error> {
+                            let mut map = serializer.serialize_map(::core::option::Option::Some(
+                                3 + ::core::primitive::usize::from(self.arch.is_some())
+                                    + ::core::primitive::usize::from(self.value.is_some())
+                            ))?;
+                            map.serialize_entry("name", self.name)?;
+                            if let ::core::option::Option::Some(arch) = self.arch {
+                                map.serialize_entry("arch", arch)?;
+                            }
+                            map.serialize_entry(
+                                "syntax",
+                                &::core::format_args!("{}", ::core::fmt::from_fn(T::syntax))
+                            )?;
+                            map.serialize_entry(
+                                "default",
+                                &::core::format_args!(
+                                    "{}",
+                                    ::core::fmt::from_fn(|f| self.default.format(f))
+                                )
+                            )?;
+                            if let ::core::option::Option::Some(value) = self.value {
+                                map.serialize_entry(
+                                    "value",
+                                    &::core::format_args!(
+                                        "{}",
+                                        ::core::fmt::from_fn(|f| value.format(f))
+                                    )
+                                )?;
+                            }
+                            map.end()
+                        }
+                    }
+
+                    let mut seq =
+                        serializer.serialize_seq(::core::option::Option::Some(5usize))?;
+                    seq.serialize_element(&Entry::<u8> {
+                        name: "a.a",
+                        arch: ::core::option::Option::None,
+                        default: 30,
+                        value: ::core::option::Option::Some(&self.a_a),
+                    })?;
+                    seq.serialize_element(&Entry::<bool> {
+                        name: "a.b",
+                        arch: ::core::option::Option::None,
+                        default: <bool as crate::OptionType>::DEFAULT,
+                        value: ::core::option::Option::Some(&self.a_b),
+                    })?;
+                    seq.serialize_element(&Entry::<Baz> {
+                        name: "a.c",
+                        arch: ::core::option::Option::None,
+                        default: <Baz as crate::OptionType>::DEFAULT,
+                        value: ::core::option::Option::Some(&self.a_c),
+                    })?;
+                    seq.serialize_element(&Entry::<Foo> {
+                        name: "kernel.arm64.b",
+                        arch: ::core::option::Option::Some("arm64"),
+                        default: Foo::Bar,
+                        value: {
+                            #[cfg(target_arch = "aarch64")]
+                            { ::core::option::Option::Some(&self.arm64_b) }
+                            #[cfg(not(target_arch = "aarch64"))]
+                            { ::core::option::Option::None }
+                        },
+                    })?;
+                    seq.serialize_element(&Entry::<u64> {
+                        name: "kernel.x86.a",
+                        arch: ::core::option::Option::Some("x86"),
+                        default: <u64 as crate::OptionType>::DEFAULT,
+                        value: {
+                            #[cfg(target_arch = "x86_64")]
+                            { ::core::option::Option::Some(&self.x86_a) }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            { ::core::option::Option::None }
+                        },
+                    })?;
+                    seq.end()
                 }
             }
         };

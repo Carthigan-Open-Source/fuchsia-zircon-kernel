@@ -18,15 +18,28 @@ pub(crate) trait OptionType: Sized {
     /// specifies otherwise.
     const DEFAULT: Self;
 
+    /// Formats the syntax of the values of this type on the kernel command
+    /// line: either a placeholder like `<u32>` or the alternatives, as in
+    /// `[auto | <u32>]`.
+    //
+    // TODO(https://fxbug.dev/576429247): Outside of serialization, this is
+    // to be used in complaints about values that do not parse.
+    #[cfg_attr(not(any(test, feature = "serde")), expect(dead_code))]
+    fn syntax(f: &mut fmt::Formatter<'_>) -> fmt::Result;
+
     /// Formats the value as it would be spelled on the kernel command line.
     //
     // TODO(https://fxbug.dev/576429247): To be used in a follow-up change.
-    #[cfg_attr(not(test), expect(dead_code))]
+    #[cfg_attr(not(any(test, feature = "serde")), expect(dead_code))]
     fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
 }
 
 impl OptionType for bool {
     const DEFAULT: Self = false;
+
+    fn syntax(f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<bool>")
+    }
 
     fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(if *self { "true" } else { "false" })
@@ -40,6 +53,10 @@ macro_rules! impl_integer_option_type {
     ($ty:ty) => {
         impl OptionType for $ty {
             const DEFAULT: Self = 0;
+
+            fn syntax(f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(concat!("<", stringify!($ty), ">"))
+            }
 
             fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 if *self == 0 { f.write_str("0") } else { write!(f, "{self:#x}") }
@@ -63,6 +80,12 @@ pub type AutoOr<T> = stdbind::Optional<T>;
 
 impl<T: OptionType> OptionType for AutoOr<T> {
     const DEFAULT: Self = Self::None;
+
+    fn syntax(f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[auto | ")?;
+        T::syntax(f)?;
+        f.write_str("]")
+    }
 
     fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -211,6 +234,10 @@ pub struct RamReservation {
 impl OptionType for stdbind::Optional<RamReservation> {
     const DEFAULT: Self = Self::None;
 
+    fn syntax(f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[<size> | <size>,<address>]")
+    }
+
     /// Formats as `SIZE` or - once an address has been assigned -
     /// `SIZE,ADDRESS`.
     fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -256,6 +283,10 @@ impl PartialEq for RedactedHex {
 
 impl OptionType for RedactedHex {
     const DEFAULT: Self = Self { hex: SmallString::DEFAULT, len: 0 };
+
+    fn syntax(f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<hexadecimal>")
+    }
 
     /// Formats as a description of the value, which is itself never shown.
     fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -346,6 +377,10 @@ impl PartialEq for SmallString {
 impl OptionType for SmallString {
     const DEFAULT: Self = Self::new("");
 
+    fn syntax(f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<string>")
+    }
+
     /// Formats the string up to its first NUL terminator.
     fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for chunk in self.bytes_until_nul().utf8_chunks() {
@@ -392,6 +427,10 @@ impl SmallString {
 
 impl OptionType for uart::all::Config {
     const DEFAULT: Self = Self::NULL;
+
+    fn syntax(f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[none | legacy | qemu | <type>,<base>,<irq>]")
+    }
 
     fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
@@ -495,6 +534,27 @@ mod tests {
         assert_eq!(format_value(&SerialDebugSyscalls::Disabled), "false");
         assert_eq!(format_value(&SerialDebugSyscalls::Enabled), "true");
         assert_eq!(format_value(&SerialDebugSyscalls::OutputOnly), "output-only");
+    }
+
+    #[test]
+    fn syntax() {
+        fn syntax<T: OptionType>() -> String {
+            let mut out = String::new();
+            write!(&mut out, "{}", fmt::from_fn(T::syntax)).unwrap();
+            out
+        }
+
+        assert_eq!(syntax::<bool>(), "<bool>");
+        assert_eq!(syntax::<u8>(), "<u8>");
+        assert_eq!(syntax::<u32>(), "<u32>");
+        assert_eq!(syntax::<u64>(), "<u64>");
+        assert_eq!(syntax::<AutoOr<u32>>(), "[auto | <u32>]");
+        assert_eq!(syntax::<AutoOr<u64>>(), "[auto | <u64>]");
+        assert_eq!(syntax::<stdbind::Optional<RamReservation>>(), "[<size> | <size>,<address>]");
+        assert_eq!(syntax::<RedactedHex>(), "<hexadecimal>");
+        assert_eq!(syntax::<SmallString>(), "<string>");
+        assert_eq!(syntax::<SerialDebugSyscalls>(), "[false | true | output-only]");
+        assert_eq!(syntax::<uart::all::Config>(), "[none | legacy | qemu | <type>,<base>,<irq>]");
     }
 
     #[test]

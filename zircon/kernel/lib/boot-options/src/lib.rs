@@ -59,6 +59,19 @@ use boot_options_macro::{boot_options, check_cpp_layout};
 ///   /// value.
 ///   pub const fn new() -> Self {...}
 /// }
+///
+/// /// Serializes as the sequence of the options in order. An option is
+/// /// included whether or not it applies to the current architecture and
+/// /// serializes as a map of
+/// ///
+/// /// * "name";
+/// /// * "arch" ("arm64", "riscv64", or "x86"), if it is specific to one;
+/// /// * "syntax", the `OptionType::syntax()` of its type;
+/// /// * "default", its default value as given by `OptionType::format()`;
+/// /// * "value", its current value in the same manner, if it applies to the
+/// ///   current architecture.
+/// #[cfg(feature = "serde")]
+/// impl serde::Serialize for BootOptions { ... }
 /// ```
 #[boot_options]
 #[check_cpp_layout]
@@ -597,6 +610,9 @@ impl Default for BootOptions {
 mod tests {
     use boot_options_macro::option_enum;
 
+    #[cfg(feature = "serde")]
+    use serde_json::{Value, json};
+
     use super::*;
 
     #[option_enum]
@@ -676,5 +692,113 @@ mod tests {
         assert_eq!(TestBootOptions::ARM64_TEST_OPTION_NAME, "test.arm64.option");
         assert_eq!(TestBootOptions::RISCV64_TEST_OPTION_NAME, "test.riscv64.option");
         assert_eq!(TestBootOptions::X86_TEST_OPTION_NAME, "test.x86.option");
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serialization() {
+        /// Returns the expected serialization of the option specific to the
+        /// given architecture, which has a value only if that is the current
+        /// one.
+        fn arch_option(arch: &str, current: bool) -> Value {
+            let mut option = json!({
+                "name": format!("test.{arch}.option"),
+                "arch": arch,
+                "syntax": "<bool>",
+                "default": "true",
+            });
+            if current {
+                option["value"] = json!("false");
+            }
+            option
+        }
+
+        let mut options = TestBootOptions::new();
+        options.test_bool = true;
+        options.test_uint32 = 12;
+        #[cfg(target_arch = "aarch64")]
+        {
+            options.arm64_test_option = false;
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            options.riscv64_test_option = false;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            options.x86_test_option = false;
+        }
+
+        let expected = json!([
+            {
+                "name": "test.option.auto-or-uint32",
+                "syntax": "[auto | <u32>]",
+                "default": "auto",
+                "value": "auto",
+            },
+            {"name": "test.option.bool", "syntax": "<bool>", "default": "false", "value": "true"},
+            {
+                "name": "test.option.enum",
+                "syntax": "[default | value1]",
+                "default": "value1",
+                "value": "value1",
+            },
+            {
+                "name": "test.option.smallstring",
+                "syntax": "<string>",
+                "default": "test-default-value",
+                "value": "test-default-value",
+            },
+            {"name": "test.option.uint32", "syntax": "<u32>", "default": "0x7b", "value": "0xc"},
+            {"name": "test.option.uint64", "syntax": "<u64>", "default": "0", "value": "0"},
+            arch_option("arm64", cfg!(target_arch = "aarch64")),
+            arch_option("riscv64", cfg!(target_arch = "riscv64")),
+            arch_option("x86", cfg!(target_arch = "x86_64")),
+        ]);
+        assert_eq!(serde_json::to_value(options).unwrap(), expected);
+    }
+
+    /// Covers the option types that `TestBootOptions` does not.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serialization_of_defaults() {
+        let serialized = serde_json::to_value(BootOptions::new()).unwrap();
+        let options = serialized.as_array().unwrap();
+        let option = |name: &str| {
+            options.iter().find(|option| option["name"] == name).expect("a serialized option")
+        };
+
+        // `RedactedHex`.
+        assert_eq!(
+            *option("kernel.entropy-mixin"),
+            json!({
+                "name": "kernel.entropy-mixin",
+                "syntax": "<hexadecimal>",
+                "default": "",
+                "value": "",
+            })
+        );
+
+        // `stdbind::Optional<RamReservation>`.
+        assert_eq!(
+            *option("kernel.test.ram.reserve"),
+            json!({
+                "name": "kernel.test.ram.reserve",
+                "syntax": "[<size> | <size>,<address>]",
+                "default": "",
+                "value": "",
+            })
+        );
+
+        // `uart::all::Config`.
+        assert_eq!(option("kernel.serial")["default"], "none");
+        assert_eq!(option("kernel.serial")["value"], "none");
+
+        // An enum specific to an architecture, which has a value only on it.
+        let wallclock = option("kernel.x86.wallclock");
+        assert_eq!(wallclock["arch"], "x86");
+        assert_eq!(wallclock["syntax"], "[auto | tsc | pit | hpet]");
+        assert_eq!(wallclock["default"], "auto");
+        assert_eq!(wallclock.get("value").is_some(), cfg!(target_arch = "x86_64"));
     }
 }
