@@ -17,9 +17,9 @@ use zx_status::Status;
 
 use super::registers::page1::{EventqCons, EventqProd};
 use super::registers::{
-    Aidr, CmdqBase, CmdqCons, CmdqProd, Cr0, Cr0Ack, Cr1, Cr2, EventqBase, EventqIrqCfg0, Gbpa,
-    Gerror, GerrorIrqCfg0, GerrorN, Idr0, Idr1, Idr3, Idr5, IrqCtrl, IrqCtrlAck, StrtabBase,
-    StrtabBaseCfg, oas_bits,
+    Aidr, CmdqBase, CmdqCons, CmdqProd, Cr0, Cr0Ack, Cr1, Cr2, EventqBase, EventqIrqCfg0,
+    EventqIrqCfg1, EventqIrqCfg2, Gbpa, Gerror, GerrorIrqCfg0, GerrorIrqCfg1, GerrorIrqCfg2,
+    GerrorN, Idr0, Idr1, Idr3, Idr5, IrqCtrl, IrqCtrlAck, StrtabBase, StrtabBaseCfg, oas_bits,
 };
 use super::structures::{
     CdDw0, CdDw1, Cmd, EVT_F_PERMISSION, EVT_F_TRANSLATION, EventRecord, L1Std, SteConfig, SteDw0,
@@ -73,6 +73,8 @@ pub fn test_v3_registers() -> bool {
     check_eq!(Gerror::OFFSET, 0x60);
     check_eq!(GerrorN::OFFSET, 0x64);
     check_eq!(GerrorIrqCfg0::OFFSET, 0x68);
+    check_eq!(GerrorIrqCfg1::OFFSET, 0x70);
+    check_eq!(GerrorIrqCfg2::OFFSET, 0x74);
     check_eq!(StrtabBase::OFFSET, 0x80);
     check_eq!(StrtabBaseCfg::OFFSET, 0x88);
     check_eq!(CmdqBase::OFFSET, 0x90);
@@ -82,6 +84,8 @@ pub fn test_v3_registers() -> bool {
     check_eq!(EventqProd::OFFSET, 0xa8);
     check_eq!(EventqCons::OFFSET, 0xac);
     check_eq!(EventqIrqCfg0::OFFSET, 0xb0);
+    check_eq!(EventqIrqCfg1::OFFSET, 0xb8);
+    check_eq!(EventqIrqCfg2::OFFSET, 0xbc);
 
     // IDR0: ST_LEVEL[28:27] = 1, STALL_MODEL[25:24] = 2, ASID16[12], COHACC[4], TTF[3:2] = 2,
     // S1P[1].

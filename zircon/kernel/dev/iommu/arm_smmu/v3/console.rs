@@ -23,8 +23,9 @@ use crate::arm_smmu::common::{ArmSmmuMode, SmmuEnv};
 use crate::arm_smmu::v3::context_table::MAX_CONTEXTS;
 use crate::arm_smmu::v3::registers::page1::{EventqCons, EventqProd};
 use crate::arm_smmu::v3::registers::{
-    Aidr, CmdqBase, CmdqCons, CmdqProd, Cr0, Cr0Ack, Cr1, Cr2, EventqBase, Gbpa, Gerror, GerrorN,
-    Idr0, Idr1, Idr3, Idr5, IrqCtrl, StrtabBase, StrtabBaseCfg,
+    Aidr, CmdqBase, CmdqCons, CmdqProd, Cr0, Cr0Ack, Cr1, Cr2, EventqBase, EventqIrqCfg0,
+    EventqIrqCfg1, EventqIrqCfg2, Gbpa, Gerror, GerrorIrqCfg0, GerrorIrqCfg1, GerrorIrqCfg2,
+    GerrorN, Idr0, Idr1, Idr3, Idr5, IrqCtrl, StrtabBase, StrtabBaseCfg,
 };
 use crate::arm_smmu::v3::smmu::{INSTANCES, PowerState, SmmuV3, SmmuV3InstanceLock};
 use crate::arm_smmu::v3::smmu_bti::SmmuV3Bti;
@@ -311,7 +312,8 @@ impl SmmuV3 {
             };
         }
         dprintf!(ALWAYS, "{} registers\n", self.name());
-        dump!(Idr0, "IDR0", 4, page0);
+        let idr0 = Idr0::read_from(&page0);
+        dump_reg("IDR0", idr0.reg_value() as u64, 4, Idr0::OFFSET, Idr0::FIELDS, &page0, 1);
         dump!(Idr1, "IDR1", 4, page0);
         dump!(Idr3, "IDR3", 4, page0);
         dump!(Idr5, "IDR5", 4, page0);
@@ -324,12 +326,23 @@ impl SmmuV3 {
         dump!(IrqCtrl, "IRQ_CTRL", 4, page0);
         dump!(Gerror, "GERROR", 4, page0);
         dump!(GerrorN, "GERRORN", 4, page0);
+        let has_msi = idr0.msi() != 0;
+        if has_msi {
+            dump!(GerrorIrqCfg0, "GERROR_IRQ_CFG0", 8, page0);
+            dump!(GerrorIrqCfg1, "GERROR_IRQ_CFG1", 4, page0);
+            dump!(GerrorIrqCfg2, "GERROR_IRQ_CFG2", 4, page0);
+        }
         dump!(StrtabBase, "STRTAB_BASE", 8, page0);
         dump!(StrtabBaseCfg, "STRTAB_BASE_CFG", 4, page0);
         dump!(CmdqBase, "CMDQ_BASE", 8, page0);
         dump!(CmdqProd, "CMDQ_PROD", 4, page0);
         dump!(CmdqCons, "CMDQ_CONS", 4, page0);
         dump!(EventqBase, "EVENTQ_BASE", 8, page0);
+        if has_msi {
+            dump!(EventqIrqCfg0, "EVENTQ_IRQ_CFG0", 8, page0);
+            dump!(EventqIrqCfg1, "EVENTQ_IRQ_CFG1", 4, page0);
+            dump!(EventqIrqCfg2, "EVENTQ_IRQ_CFG2", 4, page0);
+        }
         if !page1.is_null() {
             dump!(EventqProd, "EVENTQ_PROD", 4, page1);
             dump!(EventqCons, "EVENTQ_CONS", 4, page1);

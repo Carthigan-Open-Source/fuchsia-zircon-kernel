@@ -862,6 +862,16 @@ impl SmmuEnv {
         }
     }
 
+    /// Returns the physical address of the platform interrupt controller's 32-bit SPI set-pending
+    /// MSI doorbell register (such as `GICD_SETSPI_NSR`), or `None` if unsupported.
+    #[inline]
+    pub fn msi_setspi_doorbell_paddr() -> Option<u64> {
+        #[cfg(is_kernel)]
+        {
+            crate::pdev_interrupt::interrupt_get_msi_setspi_doorbell_paddr().map(|pa| pa.0 as u64)
+        }
+    }
+
     /// Converts a peripheral physical address `paddr` to its mapped virtual address (`0` if
     /// unmapped).
     #[inline]

@@ -29,8 +29,8 @@ use crate::arm_smmu::common::env::SmmuWorker;
 use crate::arm_smmu::common::irq::{IrqDef, configure_failure_hint};
 use crate::arm_smmu::common::utils::{Bitmask128, BtiMode};
 use crate::arm_smmu::common::{
-    ArmSmmuMode, EscapedName, PAGE_SIZE_USIZE, SmmuEnv, SmmuRawMutex, SmmuRawSpinLock,
-    ZX_RSRC_KIND_MMIO,
+    ArmSmmuMode, EscapedName, InterruptPolarity, InterruptTriggerMode, PAGE_SIZE_USIZE, SmmuEnv,
+    SmmuRawMutex, SmmuRawSpinLock, ZX_RSRC_KIND_MMIO,
 };
 use crate::arm_smmu::v3::command_queue::CommandQueue;
 use crate::arm_smmu::v3::context_descriptor::ContextDescriptor;
@@ -38,9 +38,10 @@ use crate::arm_smmu::v3::context_table::{ContextTable, MAX_CONTEXTS};
 use crate::arm_smmu::v3::event_queue::{EVENTQ_MAX_LOG2SIZE, EventQueue};
 use crate::arm_smmu::v3::registers::{
     Aidr, CR1_CACHE_WB, CR1_SH_INNER, CmdqCons, Cr0, Cr0Ack, Cr1, Cr2, EventqIrqCfg0,
-    GBPA_ALLOCCFG_OVR, GBPA_SHCFG_NON_SHAREABLE, GBPA_SHCFG_USE_INCOMING, Gbpa, Gerror,
-    GerrorIrqCfg0, GerrorN, IDR0_ST_LEVEL_LINEAR, IDR0_STALL_MODEL_BOTH, IDR0_STALL_MODEL_FORCED,
-    IDR0_TTENDIAN_BIG_ONLY, IDR0_TTF_AARCH64, Idr0, Idr1, Idr3, Idr5, IrqCtrl, IrqCtrlAck,
+    EventqIrqCfg1, EventqIrqCfg2, GBPA_ALLOCCFG_OVR, GBPA_SHCFG_NON_SHAREABLE,
+    GBPA_SHCFG_USE_INCOMING, Gbpa, Gerror, GerrorIrqCfg0, GerrorIrqCfg1, GerrorIrqCfg2, GerrorN,
+    IDR0_ST_LEVEL_LINEAR, IDR0_STALL_MODEL_BOTH, IDR0_STALL_MODEL_FORCED, IDR0_TTENDIAN_BIG_ONLY,
+    IDR0_TTF_AARCH64, IRQ_CFG2_MEMATTR_DEVICE_NGNRNE, Idr0, Idr1, Idr3, Idr5, IrqCtrl, IrqCtrlAck,
     SMMU_V3_PAGE1_OFFSET, SMMU_V3_REG_FRAME_SIZE, SMMU_V3_REG_PAGE_SIZE, SmmuMmio, oas_bits,
 };
 use crate::arm_smmu::v3::smmu_bti::SmmuV3Bti;
@@ -435,6 +436,11 @@ pub(crate) struct SmmuInitState {
     pub(in crate::arm_smmu) page1: SmmuMmio,
     /// The instance had no power when the kernel was entered (`ArmSmmuV3Flags::OFF_AT_BOOT`).
     pub(crate) off_at_boot: bool,
+    /// Deliver eventq and gerror interrupts via SMMUv3 MSIs (`ArmSmmuV3Flags::MSI_IRQ`) targeting
+    /// `msi_doorbell_paddr` (`GICD_SETSPI_NSR`). Captured once in `init_software` when
+    /// `msi_irq && op_mode != Disabled` and validated in `init_vectors` / `check_supported`.
+    pub(crate) msi_irq: bool,
+    pub(crate) msi_doorbell_paddr: Option<u64>,
     /// What the boot data said of the hardware's capabilities.
     pub(crate) expected: ExpectedCaps,
 }
@@ -751,10 +757,6 @@ impl SmmuV3 {
                 config.expected_stream_id_bits,
             );
             return Err(Status::INVALID_ARGS);
-        }
-        if config.flags.contains(ArmSmmuV3Flags::MSI_IRQ) {
-            dprintf!(INFO, "SMMUv3 @ {:#010x} : MSI_IRQ is not supported\n", config.mmio_phys);
-            return Err(Status::NOT_SUPPORTED);
         }
         // It is an error to attempt to create an SMMU instance with registers which
         // have already been used.
@@ -1173,6 +1175,14 @@ impl SmmuV3 {
             return Ok(false);
         }
 
+        // Validate interrupt descriptors (and the platform MSI doorbell captured in
+        // `init_software`, when `MSI_IRQ` is set) before touching hardware registers so
+        // `check_supported` can verify the doorbell fits within `SMMU_IDR5.OAS` and misconfigured
+        // boot data never touches MMIO.
+        // SAFETY: `self` has not been published yet, `guard` holds `self.lock`, and no interrupt
+        // handler has been registered yet.
+        unsafe { self.init_vectors(config) }?;
+
         // Read and cache our ID registers. Check them to be sure we recognize the hardware.
         let page0 = st.page0;
         let ids = IdRegs::read(&page0);
@@ -1181,10 +1191,6 @@ impl SmmuV3 {
         self.log_expected_at_boot(&ids);
         self.caps.store(caps.pack(), Ordering::Release);
         *guard.as_mut().id_regs_mut() = Some(ids);
-
-        // SAFETY: `self` has not been published yet, `guard` holds `self.lock`, and no interrupt
-        // handler has been registered yet.
-        unsafe { self.init_vectors(config) }?;
 
         // Allocate everything the hardware will read or write: the stream table, the pool of
         // context descriptors, and the two queues. None of it is visible to the hardware until
@@ -1332,7 +1338,7 @@ impl SmmuV3 {
         dprintf!(
             INFO,
             "{} : enabled in {} mode (v3.{}, {} stream ID bits, {}-level stream table, {}-bit \
-             ASIDs{}{})\n",
+             ASIDs{}{}{})\n",
             self.name(),
             Self::mode_name(self.op_mode()),
             ids.aidr().arch_minor_rev(),
@@ -1340,7 +1346,8 @@ impl SmmuV3 {
             if guard.stream_table().is_two_level() { 2 } else { 1 },
             if caps.asid16 { 16 } else { 8 },
             if caps.range_inval { ", range invalidation" } else { "" },
-            if ids.idr0().cohacc() != 0 { ", coherent" } else { "" }
+            if ids.idr0().cohacc() != 0 { ", coherent" } else { "" },
+            if self.init_state().msi_irq { ", MSI" } else { "" }
         );
     }
 
@@ -1413,6 +1420,13 @@ impl SmmuV3 {
             return Err(Status::NO_RESOURCES);
         };
 
+        let msi_irq = config.flags.contains(ArmSmmuV3Flags::MSI_IRQ);
+        let msi_doorbell_paddr = if msi_irq && op_mode != ArmSmmuMode::Disabled {
+            SmmuEnv::msi_setspi_doorbell_paddr()
+        } else {
+            None
+        };
+
         // SAFETY: `self` has not been published yet and the caller holds `self.lock`.
         unsafe {
             let st = &mut *self.init_state.get();
@@ -1421,6 +1435,8 @@ impl SmmuV3 {
             st.page0 = page0;
             st.page1 = page1;
             st.off_at_boot = config.flags.contains(ArmSmmuV3Flags::OFF_AT_BOOT);
+            st.msi_irq = msi_irq;
+            st.msi_doorbell_paddr = msi_doorbell_paddr;
             st.expected = ExpectedCaps::from_zbi(config);
         }
         Ok(())
@@ -1478,8 +1494,8 @@ impl SmmuV3 {
         // `SMMU_IDR5.OAS` bounds queue bases, structure pointers, and stage-1 output addresses
         // (IHI 0070H.a sections 3.4.3, 5.4, and 6.3.6), while this driver builds 48-bit VMSAv8-64
         // descriptors (`VALID_ADDR_MASK`, without `FEAT_LPA2` / `CD.DS`). Reject up front if any
-        // system PMM RAM arena extends beyond `2^min(oas_bits, 48)`.
-        let Some(oas) = oas_bits(idr5.oas()) else {
+        // system PMM RAM arena extends beyond `2^min(hw_oas, 48)`.
+        let Some(hw_oas) = oas_bits(idr5.oas()) else {
             dprintf!(
                 INFO,
                 "{} is not supported: reserved IDR5.OAS encoding {} (IDR5 {:#010x})\n",
@@ -1489,7 +1505,7 @@ impl SmmuV3 {
             );
             return Err(Status::NOT_SUPPORTED);
         };
-        let oas = oas.min(48);
+        let oas = hw_oas.min(48);
         let max_ram = SmmuEnv::max_ram_paddr_exclusive();
         if max_ram > (1u64 << oas) {
             dprintf!(
@@ -1502,6 +1518,36 @@ impl SmmuV3 {
                 max_ram
             );
             return Err(Status::NOT_SUPPORTED);
+        }
+
+        let st = self.init_state();
+        if st.msi_irq {
+            if idr0.msi() == 0 {
+                dprintf!(
+                    INFO,
+                    "{} is not supported: MSI_IRQ requested but SMMU_IDR0.MSI == 0 \
+                     (IDR0 {:#010x})\n",
+                    self.name(),
+                    idr0.reg_value()
+                );
+                return Err(Status::NOT_SUPPORTED);
+            }
+            // IHI 0070H.a section 6.3.21: `*_IRQ_CFG0.ADDR` is bits `[55:2]` and supports the
+            // full hardware `SMMU_IDR5.OAS` (bits above `OAS` are `RES0` and would silently
+            // truncate the MSI doorbell address if unchecked).
+            let doorbell = st.msi_doorbell_paddr.expect("MSI doorbell validated in init_vectors");
+            if doorbell >= (1u64 << hw_oas) {
+                dprintf!(
+                    INFO,
+                    "{} is not supported: MSI doorbell {:#x} exceeds hardware output address \
+                     size ({} bits, IDR5 {:#010x})\n",
+                    self.name(),
+                    doorbell,
+                    hw_oas,
+                    idr5.reg_value()
+                );
+                return Err(Status::NOT_SUPPORTED);
+            }
         }
         Ok(())
     }
@@ -1572,6 +1618,8 @@ impl SmmuV3 {
                 registered: false,
             };
         }
+        let st = self.init_state();
+        let msi_irq = st.msi_irq;
         for vec in vectors.iter().filter(|v| v.sources != 0) {
             if !vec.irq_def.valid() {
                 dprintf!(
@@ -1582,6 +1630,42 @@ impl SmmuV3 {
                     vec.irq_def.num
                 );
                 return Err(Status::INVALID_ARGS);
+            }
+            if msi_irq
+                && (vec.irq_def.trigger_mode() != InterruptTriggerMode::Edge
+                    || vec.irq_def.polarity() != InterruptPolarity::High)
+            {
+                dprintf!(
+                    INFO,
+                    "{} : MSI_IRQ requires RISING_EDGE for IRQ num {:#04x} (flags {:#04x})\n",
+                    self.name(),
+                    vec.irq_def.num,
+                    vec.irq_def.flags.bits()
+                );
+                return Err(Status::INVALID_ARGS);
+            }
+        }
+        if msi_irq {
+            let Some(doorbell) = st.msi_doorbell_paddr else {
+                dprintf!(
+                    INFO,
+                    "{} is not supported: MSI_IRQ requested but interrupt controller has no \
+                     SETSPI_NSR doorbell\n",
+                    self.name()
+                );
+                return Err(Status::NOT_SUPPORTED);
+            };
+            // IHI 0070H.a section 6.3.21: `SMMU_*_IRQ_CFG0.ADDR` is bits `[55:2]` (4-byte
+            // aligned, 56-bit architectural maximum; `check_supported` enforces hardware
+            // `SMMU_IDR5.OAS`).
+            if doorbell == 0 || (doorbell & 0x3) != 0 || doorbell >= (1u64 << 56) {
+                dprintf!(
+                    INFO,
+                    "{} is not supported: invalid SETSPI_NSR doorbell physical address {:#x}\n",
+                    self.name(),
+                    doorbell
+                );
+                return Err(Status::NOT_SUPPORTED);
             }
         }
         // SAFETY: `self` has not been published yet, the caller holds `self.lock`, and no
@@ -1679,16 +1763,6 @@ impl SmmuV3 {
         let page0 = self.page0();
         let ids = guard.id_regs().expect("the hardware has been probed");
 
-        // We take wired interrupts only. Where the hardware can also send MSIs, it sends one
-        // for an interrupt source whose MSI address is not zero, by writing to that address.
-        // The addresses reset to unknown values, and a bootloader may have left its own, so
-        // clear them while the sources are disabled (section 6.3.21): otherwise every event
-        // and global error would have the SMMU write to memory we did not choose.
-        if ids.idr0().msi() != 0 {
-            GerrorIrqCfg0::from_value(0).write_to(&page0);
-            EventqIrqCfg0::from_value(0).write_to(&page0);
-        }
-
         // Acknowledge whatever global errors were left active, so that an error from before we
         // took over (a command queue error stops the queue until it is acknowledged) is not
         // mistaken for one of ours.
@@ -1730,11 +1804,50 @@ impl SmmuV3 {
         guard.stream_table().cfg_reg().write_to(&page0);
         // Each queue's indices go back to zero, in the hardware and in what we keep of them.
         cmdq_guard.as_mut().cmdq_mut().program();
-        {
+        let st = self.init_state();
+        let msi_irq_nums = {
             ksync::lock!(let mut irq_guard = self.lock_irq_lock());
             irq_guard.as_mut().event_queue_mut().program();
             *irq_guard.as_mut().event_ring_len_mut() = 0;
             *irq_guard.as_mut().event_overflowed_mut() = false;
+            if ids.idr0().msi() != 0 && st.msi_irq {
+                let irqs = irq_guard.irqs();
+                let eventq = irqs[0].irq_def.num;
+                let gerror = if (irqs[0].sources & IRQ_SOURCE_GERROR) != 0 {
+                    eventq
+                } else {
+                    irqs[1].irq_def.num
+                };
+                Some((eventq, gerror))
+            } else {
+                None
+            }
+        };
+
+        // Where the hardware supports MSIs (`SMMU_IDR0.MSI != 0`), the MSI configuration
+        // registers reset to unknown values and a bootloader may have left its own (section
+        // 6.3.21). Program them while both interrupt sources are disabled (`SMMU_IRQ_CTRL == 0`):
+        // either point them at the interrupt controller's 32-bit SPI set-pending doorbell
+        // (`MSI_IRQ`), or clear `ADDR` to 0 so wired lines are used without stray MSI writes.
+        if ids.idr0().msi() != 0 {
+            if let Some((eventq_num, gerror_num)) = msi_irq_nums {
+                let doorbell =
+                    st.msi_doorbell_paddr.expect("MSI doorbell validated in init_vectors");
+                debug_assert!(doorbell != 0 && (doorbell & 0x3) == 0);
+                GerrorIrqCfg0::from_value(0).set_addr(doorbell >> 2).write_to(&page0);
+                GerrorIrqCfg1::from_value(0).set_data(gerror_num).write_to(&page0);
+                GerrorIrqCfg2::from_value(0)
+                    .set_memattr(IRQ_CFG2_MEMATTR_DEVICE_NGNRNE)
+                    .write_to(&page0);
+                EventqIrqCfg0::from_value(0).set_addr(doorbell >> 2).write_to(&page0);
+                EventqIrqCfg1::from_value(0).set_data(eventq_num).write_to(&page0);
+                EventqIrqCfg2::from_value(0)
+                    .set_memattr(IRQ_CFG2_MEMATTR_DEVICE_NGNRNE)
+                    .write_to(&page0);
+            } else {
+                GerrorIrqCfg0::from_value(0).write_to(&page0);
+                EventqIrqCfg0::from_value(0).write_to(&page0);
+            }
         }
 
         // Enable the command queue, and use it to give the configuration and TLB caches a
@@ -2544,10 +2657,24 @@ impl SmmuV3 {
                 self.name()
             );
         }
+        if active.msi_eventq_abt_err() != 0 || active.msi_gerror_abt_err() != 0 {
+            dprintf!(
+                INFO,
+                "{}: An SMMU MSI write aborted; interrupts may have been lost.\n",
+                self.name()
+            );
+        }
         if active.sfm_err() != 0 {
             dprintf!(INFO, "{}: The SMMU has entered Service Failure Mode.\n", self.name());
         }
-        if (active.reg_value() & !0x105) != 0 {
+        let mut handled = Gerror::from_value(0);
+        handled
+            .set_cmdq_err(1)
+            .set_eventq_abt_err(1)
+            .set_msi_eventq_abt_err(1)
+            .set_msi_gerror_abt_err(1)
+            .set_sfm_err(1);
+        if (active.reg_value() & !handled.reg_value()) != 0 {
             dprintf!(INFO, "{}: Unexpected global error(s).\n", self.name());
         }
     }

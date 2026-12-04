@@ -105,11 +105,17 @@ A dedicated ZBI kernel driver item describes an SMMUv3 instance, produced by the
 shim from an `arm,smmu-v3` node. User mode reaches the instance with the same
 `ZX_IOMMU_TYPE_ARM_SMMU` descriptor as for SMMUv2.
 
-The item can also say that an instance is off at boot, and what its hardware will turn out to be
-(see Power). The generic devicetree shim never sets these flags (upstream devicetree bindings say
-that a power domain exists, not whether it is on); board-specific boot shims patch them onto the
-ZBI items directly when needed. A node whose `status` is not okay is not described to the kernel
-at all.
+The item can also say that an instance is off at boot, what its hardware will turn out to be
+(see Power), and whether its `eventq_irq` and `gerror_irq` are delivered via SMMUv3 MSIs
+(`ZBI_ARM_SMMU_V3_FLAGS_MSI_IRQ`). When `MSI_IRQ` is set, the driver requires `RISING_EDGE`
+interrupt flags, an interrupt controller exposing a 32-bit SPI set-pending MSI doorbell
+(`GICD_SETSPI_NSR`), `SMMU_IDR0.MSI != 0`, and a doorbell address within `SMMU_IDR5.OAS`, and
+programs `SMMU_EVENTQ_IRQ_CFG0..2` and `SMMU_GERROR_IRQ_CFG0..2` with `Device-nGnRnE` writes of
+each configured SPI INTID before enabling `SMMU_IRQ_CTRL` (on boot and after every power-on). The
+generic devicetree shim never sets the `OFF_AT_BOOT`, `EXPECTED_*`, or `MSI_IRQ` flags (upstream
+devicetree bindings say that a power domain exists, not whether it is on); board-specific boot
+shims patch them onto the ZBI items directly when needed. A node whose `status` is not okay is not
+described to the kernel at all.
 
 ## Rules for hardware-visible memory
 
@@ -510,7 +516,8 @@ exercised in the kernel suite.
   for its stream ID, so an SMMUv3 should stay in `disabled` mode (`kernel.arm64.smmu-mode`) on a
   system whose devices need DMA until that support exists.
 
-- Wired interrupts only; `CMD_SYNC` completion is polled.
+- Wired interrupts and `GICD_SETSPI_NSR` MSIs (`ZBI_ARM_SMMU_V3_FLAGS_MSI_IRQ`) are supported;
+  ITS/LPI MSIs are not used, and `CMD_SYNC` completion is polled.
 - On hardware which cannot override the privilege a device presents
   (`SMMU_IDR1.ATTR_PERMS_OVR == 0`), a pin on an enforced SMMU which grants neither read nor write
   access (execute only) is refused with `ZX_ERR_NOT_SUPPORTED`. No stage 1 descriptor denies a

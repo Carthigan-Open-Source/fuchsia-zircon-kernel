@@ -53,6 +53,9 @@ pub const GBPA_ALLOCCFG_OVR: u32 = 0b1000;
 pub const GBPA_SHCFG_NON_SHAREABLE: u32 = 0b00;
 /// `SMMU_GBPA.SHCFG` encoding: use the shareability of the incoming transaction.
 pub const GBPA_SHCFG_USE_INCOMING: u32 = 0b01;
+/// `SMMU_*_IRQ_CFG2.MemAttr` encoding for Device-nGnRnE memory (IHI 0070H.a sections 5.2 & 6.3.23;
+/// Device memory forces effective Outer Shareable regardless of `SH`).
+pub const IRQ_CFG2_MEMATTR_DEVICE_NGNRNE: u32 = 0x0;
 
 /// `SMMU_CMDQ_CONS.ERR` value: the command at `RD` is illegal.
 pub const CMDQ_ERR_ILL: u32 = 1;
@@ -240,10 +243,44 @@ define_smmu_reg! {
 }
 
 define_smmu_reg! {
+    /// Global Error interrupt configuration register 1 (`SMMU_GERROR_IRQ_CFG1`): 32-bit MSI data
+    /// payload. Guarded by `SMMU_IRQ_CTRL.GERROR_IRQEN`.
+    pub struct GerrorIrqCfg1(u32) @ 0x070 => {
+        31:0 => data, set_data ["DATA"]: u32;
+    }
+}
+
+define_smmu_reg! {
+    /// Global Error interrupt configuration register 2 (`SMMU_GERROR_IRQ_CFG2`): shareability and
+    /// memory type attributes for global error MSIs. Guarded by `SMMU_IRQ_CTRL.GERROR_IRQEN`.
+    pub struct GerrorIrqCfg2(u32) @ 0x074 => {
+        5:4 => sh, set_sh ["SH"]: u32;
+        3:0 => memattr, set_memattr ["MemAttr"]: u32;
+    }
+}
+
+define_smmu_reg! {
     /// Event queue interrupt configuration register 0 (`SMMU_EVENTQ_IRQ_CFG0`), as
     /// [`GerrorIrqCfg0`] for the event queue interrupt and `SMMU_IRQ_CTRL.EVENTQ_IRQEN`.
     pub struct EventqIrqCfg0(u64) @ 0x0b0 => {
         55:2 => addr, set_addr ["ADDR"]: u64;
+    }
+}
+
+define_smmu_reg! {
+    /// Event queue interrupt configuration register 1 (`SMMU_EVENTQ_IRQ_CFG1`): 32-bit MSI data
+    /// payload. Guarded by `SMMU_IRQ_CTRL.EVENTQ_IRQEN`.
+    pub struct EventqIrqCfg1(u32) @ 0x0b8 => {
+        31:0 => data, set_data ["DATA"]: u32;
+    }
+}
+
+define_smmu_reg! {
+    /// Event queue interrupt configuration register 2 (`SMMU_EVENTQ_IRQ_CFG2`): shareability and
+    /// memory type attributes for event queue MSIs. Guarded by `SMMU_IRQ_CTRL.EVENTQ_IRQEN`.
+    pub struct EventqIrqCfg2(u32) @ 0x0bc => {
+        5:4 => sh, set_sh ["SH"]: u32;
+        3:0 => memattr, set_memattr ["MemAttr"]: u32;
     }
 }
 
