@@ -16,12 +16,11 @@
 #include <ktl/type_traits.h>
 #include <vm/vm_address_region.h>
 
-// Rust and C++ use the same pointer for a VmAddressRegionOrMapping, VmAddressRegion or VmMapping
-// and for its fbl::RefCounted base, which needs that base at offset 0. Standard layout makes the
-// base pointer-interconvertible with the object.
+// Rust and C++ use the same pointer for a VmAddressRegionOrMapping or VmAddressRegion and for its
+// fbl::RefCounted base, which needs that base at offset 0. Standard layout makes the base
+// pointer-interconvertible with the object.
 static_assert(ktl::is_standard_layout_v<VmAddressRegionOrMapping>);
 static_assert(ktl::is_standard_layout_v<VmAddressRegion>);
-static_assert(ktl::is_standard_layout_v<VmMapping>);
 
 static_assert(ktl::is_trivially_copy_constructible_v<VmAddressRegionSubregionsCursor>);
 static_assert(ktl::is_trivially_move_constructible_v<VmAddressRegionSubregionsCursor>);

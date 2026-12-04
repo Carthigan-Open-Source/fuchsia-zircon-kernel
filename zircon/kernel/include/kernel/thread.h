@@ -515,12 +515,6 @@ struct Thread : public ChainLockable {
       return Thread::Current::Get()->memory_allocation_state_;
     }
 
-    static RestrictedState* restricted_state() {
-      return Thread::Current::Get()->restricted_state();
-    }
-
-    static VmAspace* active_aspace() { return Thread::Current::Get()->aspace_; }
-
     // This function handles faults on the address space containing va. If there is no
     // aspace that contains va, or we don't have access to it, a ZX_ERR_NOT_FOUND is returned.
     //
@@ -567,8 +561,6 @@ struct Thread : public ChainLockable {
   const WaitQueueCollection::ThreadState& wait_queue_state() const TA_REQ_SHARED(get_lock()) {
     return wait_queue_state_;
   }
-
-  RestrictedState* restricted_state() { return restricted_state_; }
 
   arch_thread& arch() { return arch_; }
 

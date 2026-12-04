@@ -113,7 +113,7 @@ zx_status_t rust_vm_object_for_each(VmObjectForEachCallback cb, void* ctx);
 // the C++ constructor and destructor are private (only `VmObjectPaged` is a friend in C++).
 //
 // Can be created without mapping and used as a container of data, or mappable
-// into an address space via VmAddressRegion::CreateVmMapping
+// into an address space via the Rust VmAddressRegion::create_vm_mapping
 // LINT.IfChange
 // NOLINTNEXTLINE(misc-multiple-inheritance)
 class VmObject : public fbl::ContainableBaseClasses<
@@ -128,21 +128,11 @@ class VmObject : public fbl::ContainableBaseClasses<
   // public API
   Lock<CriticalMutex>* lock() const;
 
-  uint64_t size() const TA_EXCL(lock());
-
   // Returns true if the object is backed by RAM and this object can be cast to a VmObjectPaged, if
   // false this is a VmObjectPhysical.
   bool is_paged() const { return options_ & kPaged; }
 
   using AttributionCounts = struct vm::AttributionCounts;
-
-  // Returns the number of physical bytes currently attributed to this VMO.
-  AttributionCounts GetAttributedMemory() const;
-
-  // read/write operators against kernel pointers only
-  // May block on user pager requests and must be called without locks held.
-  zx_status_t Read(void* ptr, uint64_t offset, size_t len);
-  zx_status_t Write(const void* ptr, uint64_t offset, size_t len);
 
   // Hint type for VmObjectPaged::HintRange().
   enum EvictionHint : uint8_t {
@@ -161,10 +151,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   // Used to hold a zircon koid for Dispatcher-wrapped VMOs.
   uint64_t user_id() const;
 
-  // Returns the parent's user_id() if this VMO has a parent,
-  // otherwise returns zero.
-  uint64_t parent_user_id() const;
-
   // Returns the maximum possible size of a VMO.
   static size_t max_size() { return MAX_SIZE; }
 
@@ -181,7 +167,6 @@ class VmObject : public fbl::ContainableBaseClasses<
   // All SNAPSHOT* types are reported as kCowClone, because they all implement CoW semantics, albeit
   // in different ways to provide different guarantees.
   enum ChildType : uint8_t { kNotChild, kCowClone, kSlice, kReference };
-  ChildType child_type() const;
 
   uint32_t num_mappings() const;
 
@@ -374,14 +359,6 @@ struct VmObjectTypeTag<VmObjectPaged> {
   static constexpr bool PAGED = true;
 };
 }  // namespace internal
-
-template <typename T>
-fbl::RefPtr<T> DownCastVmObject(fbl::RefPtr<VmObject> vmo) {
-  if (vmo && likely(internal::VmObjectTypeTag<T>::PAGED == vmo->is_paged())) {
-    return fbl::ImportFromRawPtr(T::FromVmObject(fbl::ExportToRawPtr(&vmo)));
-  }
-  return nullptr;
-}
 
 template <typename T>
 inline T* DownCastVmObject(VmObject* vmo) {

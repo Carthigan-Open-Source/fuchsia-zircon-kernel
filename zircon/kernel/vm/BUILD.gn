@@ -16,7 +16,6 @@ source_set("vm") {
     "arch_vm_aspace_ffi.cc",
     "compression.cc",
     "pmm_node.cc",
-    "scanner.cc",
     "vm_address_region_ffi.cc",
     "vm_cow_pages.cc",
     "vm_cow_pages_ffi.cc",
@@ -352,10 +351,7 @@ kernel_bindgen_crate("vm-aspace-bindings") {
   cpp = true
 
   notice_year = 2026
-  var_allowlist = [
-    "kVmAspaceLock.*",
-    "kVmAspaceRefCounted.*",
-  ]
+  var_allowlist = [ "kVmAspaceRefCounted.*" ]
   type_allowlist = [
     "VmAspace_ShareOpt",
     "VmAspace_Type",

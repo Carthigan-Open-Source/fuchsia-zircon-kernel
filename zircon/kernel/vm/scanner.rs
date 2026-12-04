@@ -750,17 +750,3 @@ static_command!(
     cmd_scanner,
     CMD_AVAIL_ALWAYS
 );
-
-// C FFI exports for `scanner.cc` forwarding shims.
-
-/// FFI entry point for [`push_disable_count`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_scanner_push_disable_count() {
-    push_disable_count();
-}
-
-/// FFI entry point for [`pop_disable_count`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_scanner_pop_disable_count() {
-    pop_disable_count();
-}

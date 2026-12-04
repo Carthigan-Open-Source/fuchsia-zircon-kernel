@@ -3991,52 +3991,6 @@ pub extern "C" fn rust_vm_address_region_or_mapping_size(this: &RegionOrMappingC
     this.size()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_address_region_aspace(this: &VmAddressRegion) -> &RefPtr<VmAspace> {
-    this.aspace()
-}
-
-/// # Safety
-///
-/// The caller must ensure that if `vmar_flags` contains [`flag::SPECIFIC_OVERWRITE`]
-/// (`VMAR_FLAG_SPECIFIC_OVERWRITE`), nothing accesses
-/// `[this.base() + mapping_offset, this.base() + mapping_offset + size)`, or the rest of any page
-/// (including any large page) it partly covers, in a way that relies on it staying mapped, and no
-/// Rust reference into that memory is live. `this`, `out_base`, and `out_mapping` must be valid,
-/// aligned, non-null pointers, and `vmo` must be a non-null owned reference to a live `VmObject`
-/// (e.g. via `fbl::ExportToRawPtr`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_address_region_create_vm_mapping(
-    this: &VmAddressRegion,
-    mapping_offset: usize,
-    size: usize,
-    align_pow2: u8,
-    vmar_flags: u32,
-    vmo: RefPtr<VmObject>,
-    vmo_offset: u64,
-    arch_mmu_flags: ArchMmuFlags,
-    out_base: &mut MaybeUninit<usize>,
-    out_mapping: &mut MaybeUninit<RefPtr<VmMapping>>,
-) -> Result<(), Status> {
-    // SAFETY: If `vmar_flags` contains `flag::SPECIFIC_OVERWRITE`, nothing relies on the range, or
-    // on the rest of any page it partly covers, staying mapped, and no Rust reference into it is
-    // live.
-    let result = unsafe {
-        this.create_vm_mapping(
-            mapping_offset,
-            size,
-            align_pow2,
-            vmar_flags,
-            vmo,
-            vmo_offset,
-            arch_mmu_flags,
-        )
-    }?;
-    out_base.write(result.base);
-    out_mapping.write(result.mapping);
-    Ok(())
-}
-
 /// # Safety
 ///
 /// `this` points to the `RegionOrMappingCommon` of an initialized region or mapping in storage

@@ -74,7 +74,6 @@ struct VmCowRange {
   constexpr VmCowRange() : offset(0), len(0) {}
   constexpr VmCowRange(uint64_t offset, uint64_t len) : offset(offset), len(len) {}
 
-  uint64_t end() const { return offset + len; }
   bool is_empty() const { return len == 0; }
   bool is_page_aligned() const { return IsPageRounded(offset) && IsPageRounded(len); }
 

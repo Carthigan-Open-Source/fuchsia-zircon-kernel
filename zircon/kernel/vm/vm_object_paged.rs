@@ -651,12 +651,6 @@ impl VmObjectPaged {
         &self.vmo
     }
 
-    /// Returns a raw pointer to this paged VMO's object lock (`VmCowPages::lock`).
-    #[inline]
-    pub(super) fn lock_raw(&self) -> *mut VmObjectMutex {
-        self.cow_pages().lock_raw()
-    }
-
     /// Reads `len` bytes from this VMO at `offset` into kernel pointer `ptr` without forming an
     /// intermediate Rust slice before range and cache-policy validation runs.
     ///
@@ -673,7 +667,7 @@ impl VmObjectPaged {
     /// When this returns `Ok(())`, all `len` bytes starting at `ptr` have been initialized
     /// (relying on [`Self::read_write_internal`]'s `# Safety-usable invariant` with
     /// `VmObjectReadWriteOptions::NONE`).
-    pub(super) unsafe fn read_raw(
+    unsafe fn read_raw(
         &self,
         ptr: *mut MaybeUninit<u8>,
         offset: u64,
@@ -732,12 +726,7 @@ impl VmObjectPaged {
     /// must be non-null and valid for reading `len` initialized bytes in kernel memory within a
     /// single allocation for the duration of the call, disjoint from `self`'s backing pages, with
     /// no concurrent writes to `[ptr, ptr + len)`.
-    pub(super) unsafe fn write_raw(
-        &self,
-        ptr: *const u8,
-        offset: u64,
-        len: usize,
-    ) -> Result<(), Status> {
+    unsafe fn write_raw(&self, ptr: *const u8, offset: u64, len: usize) -> Result<(), Status> {
         self.vmo.assert_canary();
         // test to make sure this is a kernel pointer
         if !is_kernel_address(ptr.addr()) {
@@ -3226,23 +3215,6 @@ extern "C" fn rust_vm_object_paged_get_attributed_memory_in_range(
     out.write(vmo.get_attributed_memory_in_range(offset_bytes, len_bytes));
 }
 
-/// Writes the attributed memory counts in `vmo`'s reference owner into `*out`
-/// (`VmObjectPaged::GetAttributedMemoryInReferenceOwner`).
-///
-/// `vmo` may have a zero refcount (C++ callers iterate the global VMO list under its lock), so this
-/// never calls `RefPtr::from_ref` or `RefPtr::add_ref`. `*out` is only written, never read.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object_paged.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_get_attributed_memory_in_reference_owner(
-    vmo: &VmObjectPaged,
-    out: &mut MaybeUninit<AttributionCounts>,
-) {
-    out.write(vmo.get_attributed_memory_in_reference_owner());
-}
-
 /// Writes the attributed memory counts in `vmo`'s reference owner for `[offset, offset + len)` into
 /// `*out` (`VmObjectPaged::GetAttributedMemoryRangeInReferenceOwner`).
 ///
@@ -3270,7 +3242,6 @@ mod tests {
         AttributionCounts, ChildType, Resizability, SnapshotType, StreamSizeManager, VmCowRange,
         VmObject, VmObjectInterface, VmObjectInterfaceExt, VmObjectPaged,
         rust_vm_object_paged_get_attributed_memory_in_range,
-        rust_vm_object_paged_get_attributed_memory_in_reference_owner,
         rust_vm_object_paged_get_attributed_memory_range_in_reference_owner,
     };
     use crate::vm::pmm::ALLOC_FLAG_ANY;
@@ -3536,10 +3507,10 @@ mod tests {
         // SAFETY: The trampoline unconditionally initializes `counts`.
         expect_eq!(unsafe { counts.assume_init() }.uncompressed_bytes, 0);
 
-        let mut counts = MaybeUninit::<AttributionCounts>::uninit();
-        rust_vm_object_paged_get_attributed_memory_in_reference_owner(&reference, &mut counts);
-        // SAFETY: The trampoline unconditionally initializes `counts`.
-        expect_eq!(unsafe { counts.assume_init() }.uncompressed_bytes, PAGE_SIZE as usize);
+        expect_eq!(
+            reference.get_attributed_memory_in_reference_owner().uncompressed_bytes,
+            PAGE_SIZE as usize
+        );
 
         let mut counts = MaybeUninit::<AttributionCounts>::uninit();
         rust_vm_object_paged_get_attributed_memory_range_in_reference_owner(

@@ -3654,96 +3654,6 @@ unsafe extern "C" fn rust_vm_object_recycle(vmo: *mut VmObject) {
     unsafe { VmObject::recycle(ptr) };
 }
 
-/// Returns a raw pointer to `vmo`'s object lock (`VmObject::lock`).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_lock(vmo: &VmObject) -> *mut VmObjectMutex {
-    if let Some(paged) = vmo.as_paged() {
-        paged.lock_raw()
-    } else {
-        core::hint::cold_path();
-        // SAFETY: `vmo.as_paged()` returned `None`, so `!vmo.is_paged()`.
-        unsafe { vmo.as_physical_unchecked() }.lock_raw()
-    }
-}
-
-/// Returns `vmo`'s size in bytes (`VmObject::size`).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_size(vmo: &VmObject) -> u64 {
-    vmo.size()
-}
-
-/// Writes `vmo`'s attributed memory counts into `*out` (`VmObject::GetAttributedMemory`).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_object_get_attributed_memory(vmo: &VmObject, out: &mut AttributionCounts) {
-    *out = vmo.get_attributed_memory();
-}
-
-/// Reads `len` bytes from `vmo` at `offset` into `ptr` (`VmObject::Read`).
-///
-/// # Safety
-///
-/// If `vmo.is_paged()`, `is_kernel_address(ptr.addr())`, and `[offset, offset + len)` passes
-/// `VmObjectPaged::read_raw` range and cache-policy validation with `len > 0`, then
-/// `len <= isize::MAX as usize` and `ptr` must be non-null and valid for writing `len` bytes in
-/// kernel memory within a single allocation, disjoint from `vmo`'s backing pages and with no
-/// concurrent accesses to `[ptr, ptr + len)` for the duration of the call.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-unsafe extern "C" fn rust_vm_object_read(
-    vmo: &VmObject,
-    ptr: *mut MaybeUninit<u8>,
-    offset: u64,
-    len: usize,
-) -> zx_status_t {
-    let Some(paged) = vmo.as_paged() else {
-        core::hint::cold_path();
-        return Status::NOT_SUPPORTED.into_raw();
-    };
-    // SAFETY: Forwarded from `# Safety` to `VmObjectPaged::read_raw`.
-    Status::result_into_raw(unsafe { paged.read_raw(ptr, offset, len) })
-}
-
-/// Writes `len` bytes from `ptr` into `vmo` at `offset` (`VmObject::Write`).
-///
-/// # Safety
-///
-/// If `vmo.is_paged()`, `is_kernel_address(ptr.addr())`, and `[offset, offset + len)` passes
-/// `VmObjectPaged::write_raw` range and cache-policy validation with `len > 0`, then
-/// `len <= isize::MAX as usize` and `ptr` must be non-null and valid for reading `len` initialized
-/// bytes in kernel memory within a single allocation, disjoint from `vmo`'s backing pages and with
-/// no concurrent writes to `[ptr, ptr + len)` for the duration of the call.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-unsafe extern "C" fn rust_vm_object_write(
-    vmo: &VmObject,
-    ptr: *const u8,
-    offset: u64,
-    len: usize,
-) -> zx_status_t {
-    let Some(paged) = vmo.as_paged() else {
-        core::hint::cold_path();
-        return Status::NOT_SUPPORTED.into_raw();
-    };
-    // SAFETY: Forwarded from `# Safety` to `VmObjectPaged::write_raw`.
-    Status::result_into_raw(unsafe { paged.write_raw(ptr, offset, len) })
-}
-
 /// Returns true if `vmo` has a registered child observer (`VmObject::is_child_observer_valid`).
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
 // `zircon/kernel/vm/vm_object.cc`.
@@ -3860,16 +3770,6 @@ extern "C" fn rust_vm_object_user_id(vmo: &VmObject) -> u64 {
     vmo.user_id()
 }
 
-/// Returns `vmo`'s parent user ID (`VmObject::parent_user_id`).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_parent_user_id(vmo: &VmObject) -> u64 {
-    vmo.parent_user_id()
-}
-
 /// Returns `vmo`'s debug lookup depth (`VmObject::DebugLookupDepth`).
 // SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
 // `zircon/kernel/vm/vm_object.cc`.
@@ -3900,16 +3800,6 @@ unsafe extern "C" fn rust_vm_object_get_mapping_cache_policy_locked(
     let token = unsafe { LockToken::<VmObjectLockClass>::new() };
     // SAFETY: `token` witnesses `vmo`'s own object lock.
     unsafe { vmo.get_mapping_cache_policy_locked(&token) }
-}
-
-/// Returns `vmo`'s child type (`VmObject::child_type`).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_child_type(vmo: &VmObject) -> ChildType {
-    vmo.child_type()
 }
 
 /// Returns the number of mappings of `vmo` (`VmObject::num_mappings`).
@@ -4473,8 +4363,7 @@ mod tests {
         SnapshotType, VmDeferredDeleter, VmObject, VmObjectInterface, VmObjectInterfaceExt,
         VmObjectPaged, VmObjectPhysical, VmObjectReadWriteOptions, bindings,
         rust_vm_deferred_deleter_do_deferred_delete, rust_vm_object_for_each,
-        rust_vm_object_get_name, rust_vm_object_get_name_locked, rust_vm_object_read,
-        rust_vm_object_write,
+        rust_vm_object_get_name, rust_vm_object_get_name_locked,
     };
     use crate::kernel::types::PAddr;
     use crate::ksync_kernel::CriticalMutexOrderedPolicy;
@@ -5663,46 +5552,7 @@ mod tests {
         expect_err!(paged.read(PAGE_SIZE + 1, &mut []).map(|_| ()), Status::OUT_OF_RANGE);
         expect_err!(paged.write(PAGE_SIZE + 1, &[]), Status::OUT_OF_RANGE);
 
-        // Exercise FFI trampolines with a valid kernel pointer and `len == 0` or
-        // `len == usize::MAX` (verifying FFI forwarding does not form an intermediate Rust slice
-        // before range checks).
-        let mut stack_uninit = [MaybeUninit::<u8>::uninit(); 1];
-        let stack_bytes = [0u8; 1];
-        // SAFETY: `stack_uninit` is a valid kernel stack buffer and `len == 0`.
-        expect_eq!(
-            unsafe { rust_vm_object_read(&paged, stack_uninit.as_mut_ptr(), 0, 0) },
-            zx_status::sys::ZX_OK
-        );
-        // SAFETY: `stack_bytes` is a valid kernel stack buffer and `len == 0`.
-        expect_eq!(
-            unsafe { rust_vm_object_write(&paged, stack_bytes.as_ptr(), 0, 0) },
-            zx_status::sys::ZX_OK
-        );
-        // SAFETY: `stack_uninit` is a valid kernel stack buffer and `len == 0`.
-        expect_eq!(
-            unsafe { rust_vm_object_read(&paged, stack_uninit.as_mut_ptr(), PAGE_SIZE + 1, 0) },
-            Status::OUT_OF_RANGE.into_raw()
-        );
-        // SAFETY: `stack_bytes` is a valid kernel stack buffer and `len == 0`.
-        expect_eq!(
-            unsafe { rust_vm_object_write(&paged, stack_bytes.as_ptr(), PAGE_SIZE + 1, 0) },
-            Status::OUT_OF_RANGE.into_raw()
-        );
-        // SAFETY: `offset + usize::MAX` fails range validation in `VmObjectPaged::read_raw` without
-        // dereferencing `stack_uninit`.
-        expect_eq!(
-            unsafe { rust_vm_object_read(&paged, stack_uninit.as_mut_ptr(), 0, usize::MAX) },
-            Status::OUT_OF_RANGE.into_raw()
-        );
-        // SAFETY: `offset + usize::MAX` fails range validation in `VmObjectPaged::write_raw`
-        // without dereferencing `stack_bytes`.
-        expect_eq!(
-            unsafe { rust_vm_object_write(&paged, stack_bytes.as_ptr(), 0, usize::MAX) },
-            Status::OUT_OF_RANGE.into_raw()
-        );
-
-        // Physical VMO: zero-length Rust calls and null-pointer FFI calls (even with `len > 0`)
-        // must return `NOT_SUPPORTED` without forming an invalid slice.
+        // Physical VMO: zero-length calls must return `NOT_SUPPORTED`.
         let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
         let _page_guard = DropGuard::new(vm_page, |page| {
             // SAFETY: `page` was allocated via `alloc_page` above and is exclusively owned here.
@@ -5714,26 +5564,6 @@ mod tests {
         )));
         expect_err!(phys.read(0, &mut []).map(|_| ()), Status::NOT_SUPPORTED);
         expect_err!(phys.write(0, &[]), Status::NOT_SUPPORTED);
-        // SAFETY: `!phys.is_paged()`, so `rust_vm_object_read` / `write` never dereference `ptr`.
-        expect_eq!(
-            unsafe { rust_vm_object_read(&phys, core::ptr::null_mut(), 0, 0) },
-            Status::NOT_SUPPORTED.into_raw()
-        );
-        // SAFETY: `!phys.is_paged()`, so `rust_vm_object_read` never dereferences `ptr`.
-        expect_eq!(
-            unsafe { rust_vm_object_read(&phys, core::ptr::null_mut(), 0, 16) },
-            Status::NOT_SUPPORTED.into_raw()
-        );
-        // SAFETY: `!phys.is_paged()`, so `rust_vm_object_write` never dereferences `ptr`.
-        expect_eq!(
-            unsafe { rust_vm_object_write(&phys, core::ptr::null(), 0, 0) },
-            Status::NOT_SUPPORTED.into_raw()
-        );
-        // SAFETY: `!phys.is_paged()`, so `rust_vm_object_write` never dereferences `ptr`.
-        expect_eq!(
-            unsafe { rust_vm_object_write(&phys, core::ptr::null(), 0, 16) },
-            Status::NOT_SUPPORTED.into_raw()
-        );
     }
 
     /// Tests `remove_child` via `Adoptable`, `set_child_observer`, and `OnZeroChild` delivery.

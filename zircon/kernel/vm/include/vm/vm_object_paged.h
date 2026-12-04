@@ -62,8 +62,6 @@ class VmObjectPaged final : private VmObject {
   using VmObject::ref_count_debug;
   using VmObject::Release;
 
-  VmObject& vmo() { return *this; }
-  const VmObject& vmo() const { return *this; }
   static fbl::RefPtr<VmObject> into_vm_object(fbl::RefPtr<VmObjectPaged> vmo) {
     if (vmo) {
       return fbl::ImportFromRawPtr(static_cast<VmObject*>(fbl::ExportToRawPtr(&vmo)));
@@ -163,10 +161,6 @@ class VmObjectPaged final : private VmObject {
 
   AttributionCounts GetAttributedMemoryInRange(uint64_t offset_bytes, uint64_t len_bytes) const
       TA_EXCL(lock());
-
-  // Returns the number of physical bytes currently attributed to this VMO's parent when this VMO
-  // is a reference.
-  AttributionCounts GetAttributedMemoryInReferenceOwner() const TA_EXCL(lock());
 
   AttributionCounts GetAttributedMemoryRangeInReferenceOwner(uint64_t offset, uint64_t len) const
       TA_EXCL(lock());

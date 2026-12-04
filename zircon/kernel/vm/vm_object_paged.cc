@@ -39,8 +39,6 @@ void rust_vm_object_paged_unpin_always_pinned_on_destroy(const VmObjectPaged* vm
 void rust_vm_object_paged_get_attributed_memory_in_range(const VmObjectPaged* vmo,
                                                          uint64_t offset_bytes, uint64_t len_bytes,
                                                          VmObject::AttributionCounts* out);
-void rust_vm_object_paged_get_attributed_memory_in_reference_owner(
-    const VmObjectPaged* vmo, VmObject::AttributionCounts* out);
 void rust_vm_object_paged_get_attributed_memory_range_in_reference_owner(
     const VmObjectPaged* vmo, uint64_t offset, uint64_t len, VmObject::AttributionCounts* out);
 }
@@ -252,12 +250,6 @@ VmObject::AttributionCounts VmObjectPaged::GetAttributedMemoryInRange(uint64_t o
                                                                       uint64_t len_bytes) const {
   AttributionCounts counts{};
   rust_vm_object_paged_get_attributed_memory_in_range(this, offset_bytes, len_bytes, &counts);
-  return counts;
-}
-
-VmObject::AttributionCounts VmObjectPaged::GetAttributedMemoryInReferenceOwner() const {
-  AttributionCounts counts{};
-  rust_vm_object_paged_get_attributed_memory_in_reference_owner(this, &counts);
   return counts;
 }
 

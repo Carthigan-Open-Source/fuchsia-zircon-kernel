@@ -7,8 +7,6 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ADDRESS_REGION_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ADDRESS_REGION_H_
 
-#include <lib/zircon-internal/thread_annotations.h>
-#include <lib/zx/result.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <zircon/types.h>
@@ -18,7 +16,6 @@
 #include <fbl/ref_ptr.h>
 #include <ktl/utility.h>
 #include <vm/vm_aspace.h>
-#include <vm/vm_constants.h>
 #include <vm/vm_object.h>
 
 // Creation flags for VmAddressRegion and VmMappings
@@ -117,24 +114,6 @@ inline size_t VmAddressRegionOrMapping::size() const {
 // A representation of a contiguous range of virtual address space
 class VmAddressRegion final : public fbl::RefCounted<VmAddressRegion>,
                               public fbl::Recyclable<VmAddressRegion> {
- public:
-  // accessors
-  const fbl::RefPtr<VmAspace>& aspace() const;
-
-  // Creates a VmMapping within this region. To avoid leaks, this should be paired with a call to
-  // VmMapping::Destroy if desired; dropping `MapResult::mapping` will *not* destroy the mapping.
-  struct MapResult {
-    // This will never be null
-    fbl::RefPtr<VmMapping> mapping;
-    // Represents the virtual address of |mapping| at the time of creation, which is equivalent to
-    // |mapping->base()|.
-    vaddr_t base;
-  };
-  zx::result<MapResult> CreateVmMapping(size_t mapping_offset, size_t size, uint8_t align_pow2,
-                                        uint32_t vmar_flags, fbl::RefPtr<VmObject> vmo,
-                                        uint64_t vmo_offset, arch_mmu_flags_t arch_mmu_flags,
-                                        const char* name);
-
  private:
   VmAddressRegion() = delete;
   ~VmAddressRegion() = delete;
@@ -146,111 +125,34 @@ class VmAddressRegion final : public fbl::RefCounted<VmAddressRegion>,
 };
 
 extern "C" {
-const fbl::RefPtr<VmAspace>* rust_vm_address_region_aspace(const VmAddressRegion* vmar);
-zx_status_t rust_vm_address_region_create_vm_mapping(VmAddressRegion* vmar, size_t mapping_offset,
-                                                     size_t size, uint8_t align_pow2,
-                                                     uint32_t vmar_flags, VmObject* vmo,
-                                                     uint64_t vmo_offset,
-                                                     arch_mmu_flags_t arch_mmu_flags,
-                                                     vaddr_t* out_base, VmMapping** out_mapping);
 void rust_vm_address_region_recycle(VmAddressRegion* vmar);
 }
 
 inline void VmAddressRegion::fbl_recycle() { rust_vm_address_region_recycle(this); }
-inline const fbl::RefPtr<VmAspace>& VmAddressRegion::aspace() const {
-  return *rust_vm_address_region_aspace(this);
-}
-inline zx::result<VmAddressRegion::MapResult> VmAddressRegion::CreateVmMapping(
-    size_t mapping_offset, size_t size, uint8_t align_pow2, uint32_t vmar_flags,
-    fbl::RefPtr<VmObject> vmo, uint64_t vmo_offset, arch_mmu_flags_t arch_mmu_flags,
-    const char* /*name*/) {
-  vaddr_t base;
-  VmMapping* mapping;
-  zx_status_t status = rust_vm_address_region_create_vm_mapping(
-      this, mapping_offset, size, align_pow2, vmar_flags, fbl::ExportToRawPtr(&vmo), vmo_offset,
-      arch_mmu_flags, &base, &mapping);
-  if (status != ZX_OK) {
-    return zx::error{status};
-  }
-  return zx::ok(MapResult{.mapping = fbl::ImportFromRawPtr(mapping), .base = base});
-}
 
 // A representation of the mapping of a VMO into the address space
-class VmMapping final : public fbl::RefCounted<VmMapping>, public fbl::Recyclable<VmMapping> {
+class VmMapping final {
  public:
-  // Unmap all pages and remove dependency on vm object it has a ref to.
-  //
-  // Returns ZX_OK on success, ZX_ERR_BAD_STATE if already dead, and other
-  // values on error (typically unmap failure).
-  zx_status_t Destroy() TA_EXCL(lock());
-
   // accessors
-  vaddr_t base() const;
   size_t size() const;
-  const fbl::RefPtr<VmAspace>& aspace() const;
-
-  // Expose our backing lock for annotation purposes.
-  Lock<CriticalMutex>* lock() const TA_RET_CAP(aspace()->lock()) { return aspace()->lock(); }
 
   // Accessors for VMO-mapping state
   // These can be read under either lock (both locks being held for writing).
   uint64_t object_offset() const;
-
-  // Map in pages from the underlying vm object, optionally committing pages as it goes.
-  // |ignore_existing| controls whether existing hardware mappings in the specified range should be
-  // ignored or treated as an error. |ignore_existing| should only be set to true for user mappings
-  // where populating mappings may already be racy with multiple threads, and where we are already
-  // tolerant of mappings being arbitrarily created and destroyed.
-  zx_status_t MapRange(size_t offset, size_t len, bool commit, bool ignore_existing = false)
-      TA_EXCL(lock());
-
-  // Unlocked convenience wrapper of `VmMapping::protect_locked` for testing.
-  zx_status_t DebugProtect(vaddr_t base, size_t size, arch_mmu_flags_t new_arch_mmu_flags)
-      TA_EXCL(lock());
 
  private:
   VmMapping() = delete;
   ~VmMapping() = delete;
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmMapping);
-
-  friend class fbl::Recyclable<VmMapping>;
-  void fbl_recycle();
 };
 
 extern "C" {
-zx_status_t rust_vm_mapping_destroy(VmMapping* mapping);
-vaddr_t rust_vm_mapping_base(const VmMapping* mapping);
 size_t rust_vm_mapping_size(const VmMapping* mapping);
-const fbl::RefPtr<VmAspace>* rust_vm_mapping_aspace(const VmMapping* mapping);
 uint64_t rust_vm_mapping_object_offset(const VmMapping* mapping);
-void rust_vm_mapping_recycle(VmMapping* mapping);
-zx_status_t rust_vm_mapping_map_range(VmMapping* mapping, size_t offset, size_t len, bool commit,
-                                      bool ignore_existing);
-zx_status_t rust_vm_mapping_debug_protect(VmMapping* mapping, vaddr_t base, size_t size,
-                                          arch_mmu_flags_t new_arch_mmu_flags);
 }
 
-inline void VmMapping::fbl_recycle() { rust_vm_mapping_recycle(this); }
-inline zx_status_t VmMapping::Destroy() { return rust_vm_mapping_destroy(this); }
-inline vaddr_t VmMapping::base() const { return rust_vm_mapping_base(this); }
 inline size_t VmMapping::size() const { return rust_vm_mapping_size(this); }
-inline const fbl::RefPtr<VmAspace>& VmMapping::aspace() const {
-  return *rust_vm_mapping_aspace(this);
-}
 inline uint64_t VmMapping::object_offset() const { return rust_vm_mapping_object_offset(this); }
-inline zx_status_t VmMapping::MapRange(size_t offset, size_t len, bool commit,
-                                       bool ignore_existing) {
-  return rust_vm_mapping_map_range(this, offset, len, commit, ignore_existing);
-}
-inline zx_status_t VmMapping::DebugProtect(vaddr_t base, size_t size,
-                                           arch_mmu_flags_t new_arch_mmu_flags) {
-  return rust_vm_mapping_debug_protect(this, base, size, new_arch_mmu_flags);
-}
-
-// Now that VmAddressRegion is defined, finish declaring inline methods that use it.
-inline fbl::RefPtr<VmAddressRegion> VmAspace::RootVmar() {
-  return fbl::ImportFromRawPtr(rust_vm_aspace_root_vmar(this));
-}
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_ADDRESS_REGION_H_

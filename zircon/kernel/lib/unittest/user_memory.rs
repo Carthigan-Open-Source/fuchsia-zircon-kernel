@@ -29,10 +29,6 @@ use page::{is_aligned, round_up};
 
 /// UserMemory facilitates testing code that requires user memory.
 ///
-/// Note: This struct does not share layout equivalence with the corresponding C++
-/// `testing::UserMemory` class. This is intended to be constructed in and exclusively used
-/// from Rust unittests.
-///
 /// # Example
 /// ```rust
 /// let mem = UserMemory::create(core::mem::size_of::<Thing>()).unwrap();
@@ -135,14 +131,6 @@ impl UserMemory {
             base |= usize::from(self.tag) << arch_arm64_vm_bindings::kTbiBit;
         }
         base
-    }
-
-    pub fn tag(&self) -> u8 {
-        self.tag
-    }
-
-    pub fn vmo(&self) -> &RefPtr<VmObject> {
-        &self.vmo
     }
 
     pub fn mapping(&self) -> &RefPtr<VmMapping> {

@@ -53,7 +53,6 @@ use vm_address_region_bindings as bindings;
 use vm_constants_rs as constants;
 use zr::{Opaque, pin_init_ffi, unsafe_pinned_drop_ffi};
 use zx_status::Status;
-use zx_types::zx_status_t;
 
 define_kcounter!(VM_MAPPING_ATTRIBUTION_QUERIES, "vm.attributed_memory.mapping.queries", Sum);
 define_kcounter!(VM_MAPPINGS_STATE_DEAD, "vm.aspace.mapping.state.dead", Sum);
@@ -3492,6 +3491,7 @@ impl VmMapping {
     /// flags and is valid for this mapping. Nothing may access that range, or the rest of any large
     /// page it partly covers, in a way that relies on it staying mapped, and no Rust reference into
     /// that memory may be live.
+    #[cfg(ktest)]
     pub unsafe fn debug_protect(
         &self,
         base: usize,
@@ -4631,73 +4631,12 @@ impl<const N: usize> Drop for VmMappingCoalescer<'_, N> {
     }
 }
 
-zr::static_assert!(
-    core::mem::size_of::<Option<RefPtr<VmObject>>>() == core::mem::size_of::<*const VmObject>()
-);
-
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_mapping_destroy(this: &VmMapping) -> Result<(), Status> {
-    this.destroy()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_mapping_base(this: &VmMapping) -> usize {
-    this.base().0
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_mapping_size(this: &VmMapping) -> usize {
+extern "C" fn rust_vm_mapping_size(this: &VmMapping) -> usize {
     this.size()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_mapping_aspace(this: &VmMapping) -> &RefPtr<VmAspace> {
-    this.aspace()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_mapping_object_offset(this: &VmMapping) -> u64 {
+extern "C" fn rust_vm_mapping_object_offset(this: &VmMapping) -> u64 {
     this.object_offset()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_mapping_map_range(
-    this: &VmMapping,
-    offset: usize,
-    len: usize,
-    commit: bool,
-    ignore_existing: bool,
-) -> zx_status_t {
-    Status::result_into_raw(this.map_range(offset, len, commit, ignore_existing))
-}
-
-/// # Safety
-///
-/// `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is within `this`
-/// and may have its permissions changed, and `new_arch_mmu_flags` has no cache flags and is valid
-/// for `this`. Nothing may access that range, or the rest of any large page it partly covers, in a
-/// way that relies on it staying mapped, and no Rust reference into that memory may be live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_debug_protect(
-    this: &VmMapping,
-    base: usize,
-    size: usize,
-    new_arch_mmu_flags: ArchMmuFlags,
-) -> zx_status_t {
-    // SAFETY: `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is
-    // within `this` and may have its permissions changed, and `new_arch_mmu_flags` has no cache
-    // flags and is valid for `this`. Nothing relies on that range, or on the rest of any large page
-    // it partly covers, staying mapped, and no Rust reference into that memory is live.
-    Status::result_into_raw(unsafe { this.debug_protect(base, size, new_arch_mmu_flags) })
-}
-
-/// # Safety
-///
-/// `this` points to an initialized mapping in storage returned by `allocate_exposed` to which no
-/// reference remains, and is not used afterwards.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_mapping_recycle(this: NonNull<VmMapping>) {
-    // SAFETY: `this` points to an initialized mapping in storage returned by `allocate_exposed` to
-    // which no reference remains, and is not used afterwards.
-    unsafe { VmMapping::recycle(this) }
 }

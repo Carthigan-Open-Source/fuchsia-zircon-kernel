@@ -324,8 +324,6 @@ pub struct VmAspace {
     arch_aspace: ArchVmAspace,
 }
 
-zr::static_assert!(size_of::<VmAspaceMutex>() == bindings::kVmAspaceLockSize);
-zr::static_assert!(align_of::<VmAspaceMutex>() == bindings::kVmAspaceLockAlign);
 zr::static_assert!(offset_of!(VmAspace, ref_count) == 0);
 zr::static_assert!(size_of::<RefCounted>() == bindings::kVmAspaceRefCountedSize);
 zr::static_assert!(align_of::<RefCounted>() == bindings::kVmAspaceRefCountedAlign);
@@ -2041,23 +2039,8 @@ extern "C" fn rust_vm_aspace_kernel_aspace() -> *mut VmAspace {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_is_user(this: &VmAspace) -> bool {
-    this.is_user()
-}
-
-#[unsafe(no_mangle)]
 extern "C" fn rust_vm_aspace_arch_aspace(this: &VmAspace) -> &ArchVmAspace {
     this.arch_aspace()
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_lock(this: &VmAspace) -> &VmAspaceMutex {
-    this.lock()
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_aspace_root_vmar(this: &VmAspace) -> Option<RefPtr<VmAddressRegion>> {
-    this.root_vmar()
 }
 
 #[unsafe(no_mangle)]

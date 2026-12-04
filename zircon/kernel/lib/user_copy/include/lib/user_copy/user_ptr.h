@@ -252,19 +252,4 @@ using user_out_ptr = internal::user_ptr<T, internal::kOut>;
 template <typename T>
 using user_inout_ptr = internal::user_ptr<T, internal::kInOut>;
 
-template <typename T>
-user_in_ptr<T> make_user_in_ptr(T* p) {
-  return user_in_ptr<T>(p);
-}
-
-template <typename T>
-user_out_ptr<T> make_user_out_ptr(T* p) {
-  return user_out_ptr<T>(p);
-}
-
-template <typename T>
-user_inout_ptr<T> make_user_inout_ptr(T* p) {
-  return user_inout_ptr<T>(p);
-}
-
 #endif  // ZIRCON_KERNEL_LIB_USER_COPY_INCLUDE_LIB_USER_COPY_USER_PTR_H_

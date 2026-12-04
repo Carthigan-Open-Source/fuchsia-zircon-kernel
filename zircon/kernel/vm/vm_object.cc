@@ -31,20 +31,13 @@ void rust_vm_object_add_to_global_list(VmObject* vmo);
 void rust_vm_object_remove_from_global_list(VmObject* vmo);
 
 void rust_vm_object_recycle(VmObject* vmo);
-Lock<CriticalMutex>* rust_vm_object_lock(const VmObject* vmo);
-uint64_t rust_vm_object_size(const VmObject* vmo);
-void rust_vm_object_get_attributed_memory(const VmObject* vmo, VmObject::AttributionCounts* out);
-zx_status_t rust_vm_object_read(VmObject* vmo, void* ptr, uint64_t offset, size_t len);
-zx_status_t rust_vm_object_write(VmObject* vmo, const void* ptr, uint64_t offset, size_t len);
 bool rust_vm_object_is_child_observer_valid(const VmObject* vmo);
 void rust_vm_object_get_name(const VmObject* vmo, char* out_name, size_t len);
 void rust_vm_object_get_name_locked(const VmObject* vmo, char* out_name, size_t len);
 void rust_vm_object_copy_name_locked(VmObject* dst, const VmObject* src);
 uint64_t rust_vm_object_user_id(const VmObject* vmo);
-uint64_t rust_vm_object_parent_user_id(const VmObject* vmo);
 uint32_t rust_vm_object_debug_lookup_depth(const VmObject* vmo);
 arch_mmu_flags_t rust_vm_object_get_mapping_cache_policy_locked(const VmObject* vmo);
-VmObject::ChildType rust_vm_object_child_type(const VmObject* vmo);
 uint32_t rust_vm_object_num_mappings(const VmObject* vmo);
 bool rust_vm_object_is_mapped_by_user(const VmObject* vmo);
 uint32_t rust_vm_object_share_count(const VmObject* vmo);
@@ -83,29 +76,7 @@ VmObject::~VmObject() {
 
 void VmObject::fbl_recycle() { rust_vm_object_recycle(this); }
 
-Lock<CriticalMutex>* VmObject::lock() const { return rust_vm_object_lock(this); }
-
-uint64_t VmObject::size() const { return rust_vm_object_size(this); }
-
-VmObject::AttributionCounts VmObject::GetAttributedMemory() const {
-  AttributionCounts counts{};
-  rust_vm_object_get_attributed_memory(this, &counts);
-  return counts;
-}
-
-zx_status_t VmObject::Read(void* ptr, uint64_t offset, size_t len) {
-  return rust_vm_object_read(this, ptr, offset, len);
-}
-
-zx_status_t VmObject::Write(const void* ptr, uint64_t offset, size_t len) {
-  return rust_vm_object_write(this, ptr, offset, len);
-}
-
-uint64_t VmObject::parent_user_id() const { return rust_vm_object_parent_user_id(this); }
-
 uint32_t VmObject::DebugLookupDepth() const { return rust_vm_object_debug_lookup_depth(this); }
-
-VmObject::ChildType VmObject::child_type() const { return rust_vm_object_child_type(this); }
 
 void VmObject::AddToGlobalList() { rust_vm_object_add_to_global_list(this); }
 

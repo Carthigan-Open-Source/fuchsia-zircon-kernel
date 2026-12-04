@@ -299,12 +299,6 @@ impl VmObjectPhysical {
         Ok(PAddr(self.base.0 + (offset as usize)))
     }
 
-    /// Returns a raw pointer to this physical VMO's object lock (`VmObjectMutex`).
-    #[inline]
-    pub(super) fn lock_raw(&self) -> *mut VmObjectMutex {
-        core::ptr::from_ref(&self.lock).cast_mut().cast()
-    }
-
     /// Initializes `vmo.cache_policy` on a newly constructed, unpublished `VmObjectPhysical`.
     ///
     /// # Safety

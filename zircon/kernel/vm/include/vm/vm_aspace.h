@@ -14,18 +14,10 @@
 #include <fbl/recycler.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
-#include <kernel/lockdep.h>
-#include <kernel/mutex.h>
 #include <ktl/type_traits.h>
 #include <vm/arch_vm_aspace.h>
 
-class VmAddressRegion;
 class VmAspace;
-
-// Size and alignment of the aspace lock of the Rust `VmAspace` (vm_aspace.rs), which C++ uses
-// as `Lock<CriticalMutex>`. Rust asserts both values.
-constexpr size_t kVmAspaceLockSize = sizeof(Lock<CriticalMutex>);
-constexpr size_t kVmAspaceLockAlign = alignof(Lock<CriticalMutex>);
 
 // Size and alignment of the reference count at the start of the Rust `VmAspace` (vm_aspace.rs),
 // which C++ uses as `fbl::RefCounted<VmAspace>`. Rust asserts both values.
@@ -74,23 +66,12 @@ class VmAspace : public fbl::RefCounted<VmAspace>, public fbl::Recyclable<VmAspa
 
   // simple accessors
   ArchVmAspace& arch_aspace();
-  bool is_user() const;
-
-  // Get the root VMAR (briefly acquires the aspace lock)
-  // May return nullptr if the aspace has been destroyed or is not yet initialized.
-  fbl::RefPtr<VmAddressRegion> RootVmar();
 
   // Returns true if the address space has been destroyed.
   bool is_destroyed() const;
 
   // accessor for singleton kernel address space
   static VmAspace* kernel_aspace();
-
- protected:
-  // Share the aspace lock with VmMapping so it can serialize
-  // changes to the aspace.
-  friend class VmMapping;
-  Lock<CriticalMutex>* lock() const;
 
  private:
   VmAspace() = delete;
@@ -110,16 +91,11 @@ VmAspace* rust_vm_aspace_create_with_opts(vaddr_t base, size_t size, VmAspace::T
                                           const char* name, VmAspace::ShareOpt share_opt);
 zx_status_t rust_vm_aspace_destroy(VmAspace* aspace);
 VmAspace* rust_vm_aspace_kernel_aspace();
-bool rust_vm_aspace_is_user(const VmAspace* aspace);
 ArchVmAspace* rust_vm_aspace_arch_aspace(VmAspace* aspace);
-Lock<CriticalMutex>* rust_vm_aspace_lock(const VmAspace* aspace);
 bool rust_vm_aspace_is_destroyed(const VmAspace* aspace);
-VmAddressRegion* rust_vm_aspace_root_vmar(VmAspace* aspace);
 }
 
 inline ArchVmAspace& VmAspace::arch_aspace() { return *rust_vm_aspace_arch_aspace(this); }
-inline bool VmAspace::is_user() const { return rust_vm_aspace_is_user(this); }
-inline Lock<CriticalMutex>* VmAspace::lock() const { return rust_vm_aspace_lock(this); }
 inline VmAspace* VmAspace::kernel_aspace() { return rust_vm_aspace_kernel_aspace(); }
 
 inline fbl::RefPtr<VmAspace> VmAspace::Create(vaddr_t base, size_t size, Type type,
