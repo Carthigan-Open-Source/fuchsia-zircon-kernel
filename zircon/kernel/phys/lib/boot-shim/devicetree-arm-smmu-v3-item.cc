@@ -125,7 +125,7 @@ devicetree::ScanState ArmDevicetreeSmmuV3Item::OnNode(const devicetree::NodePath
 
   auto reg_prop = reg->AsReg(decoder);
   if (!reg_prop || reg_prop->size() < 1) {
-    OnError("SMMUv3 `reg` property is empty.\n");
+    OnError("SMMUv3 `reg` property is malformed or empty.\n");
     return devicetree::ScanState::kDoneWithSubtree;
   }
 

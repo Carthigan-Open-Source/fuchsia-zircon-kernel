@@ -105,6 +105,12 @@ A dedicated ZBI kernel driver item describes an SMMUv3 instance, produced by the
 shim from an `arm,smmu-v3` node. User mode reaches the instance with the same
 `ZX_IOMMU_TYPE_ARM_SMMU` descriptor as for SMMUv2.
 
+The item can also say that an instance is off at boot, and what its hardware will turn out to be
+(see Power). The generic devicetree shim never sets these flags (upstream devicetree bindings say
+that a power domain exists, not whether it is on); board-specific boot shims patch them onto the
+ZBI items directly when needed. A node whose `status` is not okay is not described to the kernel
+at all.
+
 ## Rules for hardware-visible memory
 
 `structures.rs` has the one function (`store_dw`) through which every store to a structure is made;

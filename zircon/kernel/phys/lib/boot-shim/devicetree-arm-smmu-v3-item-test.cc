@@ -144,6 +144,42 @@ TEST_F(ArmDevicetreeSmmuV3ItemTest, ParsesAllInstances) {
   EXPECT_EQ(expected.size(), found);
 }
 
+// An instance which is disabled is not described at all. An enabled one whose interrupts are
+// found through a later four-cell controller is described with its resolved IRQs.
+TEST_F(ArmDevicetreeSmmuV3ItemTest, DisabledAndFourCellIrqs) {
+  constexpr zbi_dcfg_arm_smmu_v3_driver_t kFourCellIrqs{
+      .mmio_phys = 0xa000000,
+      .eventq_irq = {.num = 0x41, .flags = ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE},
+      .gerror_irq = {.num = 0x40, .flags = ZBI_ARM_SMMU_IRQ_FLAGS_ACTIVE_HIGH},
+      .flags = 0,
+  };
+
+  auto loaded_dtb = LoadDtb("smmu_v3_power.dtb");
+  ASSERT_TRUE(loaded_dtb.is_ok(), "%s", loaded_dtb.error_value().c_str());
+
+  alignas(ZBI_ALIGNMENT) std::array<std::byte, 4096> image_buffer{};
+  zbitl::Image<std::span<std::byte>> image(image_buffer);
+  ASSERT_TRUE(image.clear().is_ok());
+
+  boot_shim::DevicetreeBootShim<boot_shim::ArmDevicetreeSmmuV3Item> shim("test", loaded_dtb->fdt());
+  shim.set_allocator(TestAllocator());
+
+  ASSERT_TRUE(shim.Init());
+  auto clear_errors = fit::defer([&]() { image.ignore_error(); });
+  ASSERT_TRUE(shim.AppendItems(image).is_ok());
+
+  size_t found{0};
+  for (auto [header, payload] : image) {
+    if (header->type == ZBI_TYPE_KERNEL_DRIVER && header->extra == ZBI_KERNEL_DRIVER_ARM_SMMU_V3) {
+      const auto* items = reinterpret_cast<const zbi_dcfg_arm_smmu_v3_driver_t*>(payload.data());
+      ASSERT_EQ(payload.size_bytes(), sizeof(zbi_dcfg_arm_smmu_v3_driver_t));
+      CheckSmmuItem(items[0], kFourCellIrqs);
+      ++found;
+    }
+  }
+  EXPECT_EQ(1u, found);
+}
+
 // A tree with no SMMUv3 in it produces no item.
 TEST_F(ArmDevicetreeSmmuV3ItemTest, NoInstances) {
   auto loaded_dtb = LoadDtb("smmu_simple.dtb");
@@ -261,6 +297,41 @@ TEST_F(ArmDevicetreeSmmuV3ItemTest, EdgeCases) {
   }
   EXPECT_EQ(bad_num_warnings, 1u);
   EXPECT_EQ(bad_flags_warnings, 1u);
+}
+
+// An SMMUv3 node whose `reg` property does not fit the parent's cell counts is
+// skipped on both passes without affecting valid SMMUv3 nodes that follow it.
+TEST_F(ArmDevicetreeSmmuV3ItemTest, BadReg) {
+  constexpr zbi_dcfg_arm_smmu_v3_driver_t kExpected{
+      .mmio_phys = 0xa000000,
+      .eventq_irq = {.num = 0x6a, .flags = ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE},
+      .gerror_irq = {.num = 0x6d, .flags = ZBI_ARM_SMMU_IRQ_FLAGS_RISING_EDGE},
+  };
+
+  auto loaded_dtb = LoadDtb("smmu_v3_bad_reg.dtb");
+  ASSERT_TRUE(loaded_dtb.is_ok(), "%s", loaded_dtb.error_value().c_str());
+
+  alignas(ZBI_ALIGNMENT) std::array<std::byte, 4096> image_buffer{};
+  zbitl::Image<std::span<std::byte>> image(image_buffer);
+  ASSERT_TRUE(image.clear().is_ok());
+
+  boot_shim::DevicetreeBootShim<boot_shim::ArmDevicetreeSmmuV3Item> shim("test", loaded_dtb->fdt());
+  shim.set_allocator(TestAllocator());
+
+  ASSERT_TRUE(shim.Init());
+  auto clear_errors = fit::defer([&]() { image.ignore_error(); });
+  ASSERT_TRUE(shim.AppendItems(image).is_ok());
+
+  size_t found{0};
+  for (auto [header, payload] : image) {
+    if (header->type == ZBI_TYPE_KERNEL_DRIVER && header->extra == ZBI_KERNEL_DRIVER_ARM_SMMU_V3) {
+      const auto* items = reinterpret_cast<const zbi_dcfg_arm_smmu_v3_driver_t*>(payload.data());
+      ASSERT_EQ(payload.size_bytes(), sizeof(zbi_dcfg_arm_smmu_v3_driver_t));
+      CheckSmmuItem(items[0], kExpected);
+      ++found;
+    }
+  }
+  EXPECT_EQ(1u, found);
 }
 
 }  // namespace
