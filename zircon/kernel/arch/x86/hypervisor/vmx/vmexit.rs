@@ -13,7 +13,7 @@ use zx_types::{
     ZX_ERR_INTERNAL_INTR_KILLED, ZX_GUEST_TRAP_BELL, zx_gpaddr_t, zx_port_packet_t, zx_vaddr_t,
 };
 
-use super::super::common::cpuid::{CpuidRegs, emulate_cpuid};
+use super::super::common::cpuid::{CpuidRegs, emulate_cpuid, mask_xsave_cpuid, xsave_cpuid_bounds};
 use super::super::common::hypercall::{VmCallInfo, handle_hypercall};
 use super::super::common::local_apic::LocalApicState;
 use super::super::common::msr::{CommonRdmsr, handle_common_rdmsr, handle_common_wrmsr};
@@ -26,7 +26,7 @@ use super::super::common::trap::{
     IoInfo, MemTrapInfo, dispatch_mem_trap, handle_gpa_page_fault, handle_io_trap,
 };
 use super::super::common::vcpu_common::VcpuCommon;
-use super::super::common::xcr::validate_xsetbv;
+use super::super::common::xcr::emulate_xsetbv;
 use super::invalidate::{InvVpid, invvpid};
 use super::state::GuestState;
 use super::vmcs::{
@@ -37,6 +37,7 @@ use super::vmcs::{
 };
 use crate::arch_rs::set_blocking_disallowed;
 use crate::arch_rs::x86::exceptions::x86_call_external_interrupt_handler;
+use crate::arch_rs::x86::feature::{X86_FEATURE_PKU, X86CpuidLeafNum};
 use crate::arch_rs::x86::interrupts::X86_INT_PLATFORM_BASE;
 use crate::arch_rs::x86::registers::{
     X86_CR0_CD, X86_CR0_ET, X86_CR0_NE, X86_CR0_NW, X86_CR0_PG, X86_EFER_LMA, X86_EFER_LME,
@@ -54,6 +55,19 @@ const LOCAL_TRACE: u32 = 0;
 
 /// `ZX_ERR_INTERNAL_INTR_KILLED`, which `Status` has no constant for.
 const INTERNAL_INTR_KILLED: Status = Status::err_from_raw(ZX_ERR_INTERNAL_INTR_KILLED);
+
+/// Unvirtualized XCR0-gated feature cleared from `CPUID.(0x7, 0)` EBX: MPX (14).
+const VMX_LEAF7_SUBLEAF0_EBX_CLEAR_MASK: u32 = 1 << 14;
+
+/// Unvirtualized XCR0/XSS-gated features cleared from `CPUID.(0x7, 0)` ECX:
+/// PKU (3), OSPKE (4), CET_SS (7).
+const VMX_LEAF7_SUBLEAF0_ECX_CLEAR_MASK: u32 = (1u32 << X86_FEATURE_PKU.bit) | (1 << 4) | (1 << 7);
+
+/// Unvirtualized XCR0/XSS-gated features cleared from `CPUID.(0x7, 0)` EDX (beyond the AVX-512
+/// bits already cleared in [`emulate_cpuid`]): AVX512_VP2INTERSECT (8), CET_IBT (20),
+/// AMX_BF16 (22), AVX512_FP16 (23), AMX_TILE (24), AMX_INT8 (25).
+const VMX_LEAF7_SUBLEAF0_EDX_CLEAR_MASK: u32 =
+    (1 << 8) | (1 << 20) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25);
 
 /// Increments the guest statistic `$name` of the current CPU.
 macro_rules! guest_stats_inc {
@@ -451,13 +465,49 @@ fn handle_interrupt_window(vmcs: &mut AutoVmcs) {
     vmcs.interrupt_window_exiting(false);
 }
 
+/// Applies VMX CPUID masking for leaves `0x7` and `0xD` after [`emulate_cpuid`] so advertised
+/// extended state components and XCR0/XSS-gated features match [`emulate_xsetbv`].
+///
+/// `allowed_xcr0` is the mask of `XCR0` bits permitted for the guest (`host_xcr0 &
+/// GUEST_XCR0_MASK` when XSAVE is supported, or `0` otherwise); for leaf `0xD` subleaf `0`,
+/// `max_xsave_size` supplies the maximum XSAVE area size (`ECX`) for `allowed_xcr0`.
+fn mask_vmx_cpuid(
+    leaf: u32,
+    subleaf: u32,
+    allowed_xcr0: u64,
+    max_xsave_size: Option<u32>,
+    regs: &mut CpuidRegs,
+) {
+    match leaf {
+        leaf if leaf == X86CpuidLeafNum::ExtendedFeatureFlags as u32 => {
+            if subleaf == 0 {
+                // Clamp max subleaf to 0 so guests do not probe unmasked subleaves > 0 (such as
+                // AVX512_BF16 or AMX_FP16), and clear unvirtualized XCR0/XSS-gated features.
+                regs.rax = 0;
+                regs.rbx &= u64::from(!VMX_LEAF7_SUBLEAF0_EBX_CLEAR_MASK);
+                regs.rcx &= u64::from(!VMX_LEAF7_SUBLEAF0_ECX_CLEAR_MASK);
+                regs.rdx &= u64::from(!VMX_LEAF7_SUBLEAF0_EDX_CLEAR_MASK);
+            } else {
+                *regs = CpuidRegs { rax: 0, rbx: 0, rcx: 0, rdx: 0 };
+            }
+        }
+        leaf if leaf == X86CpuidLeafNum::XSave as u32 => {
+            mask_xsave_cpuid(subleaf, allowed_xcr0, max_xsave_size, regs);
+        }
+        _ => {}
+    }
+}
+
 fn handle_cpuid(
     exit_info: &ExitInfo,
     vmcs: &mut AutoVmcs,
     guest_state: &mut GuestState,
+    host_xcr0: u64,
     apic_id: u16,
 ) -> Result<(), Status> {
     next_rip(exit_info.guest_rip, exit_info.exit_instruction_length, vmcs);
+    let leaf = guest_state.rax as u32;
+    let subleaf = guest_state.rcx as u32;
     let mut regs = CpuidRegs {
         rax: guest_state.rax,
         rbx: guest_state.rbx,
@@ -467,6 +517,10 @@ fn handle_cpuid(
     let result = emulate_cpuid(&mut regs, apic_id, guest_state.xcr0, || {
         (vmcs.read(VmcsField32::PROCBASED_CTLS2) & PROCBASED_CTLS2_INVPCID) != 0
     });
+    if result.is_ok() {
+        let (allowed_xcr0, max_xsave_size) = xsave_cpuid_bounds(leaf, subleaf, host_xcr0)?;
+        mask_vmx_cpuid(leaf, subleaf, allowed_xcr0, max_xsave_size, &mut regs);
+    }
     guest_state.rax = regs.rax;
     guest_state.rbx = regs.rbx;
     guest_state.rcx = regs.rcx;
@@ -737,14 +791,33 @@ fn handle_ept_violation(
     }
 }
 
+/// Emulates a guest `XSETBV` instruction by updating `guest_state.xcr0`.
+///
+/// Injects `#GP(0)` without advancing RIP if `CPL != 0` or if `xsave_supported()` is true and the
+/// guest requests any `XCR0` bit outside `host_xcr0 & GUEST_XCR0_MASK` (matching the bits
+/// advertised in `CPUID.(0xD, 0)`). Hardware `XCR0` has already been restored to `host_xcr0`
+/// before `vmexit_handler` runs; the next `VmxVcpu::load_extended_registers` call loads
+/// `guest_state.xcr0` into hardware right before `vmx_enter`.
 fn handle_xsetbv(
     exit_info: &ExitInfo,
     vmcs: &mut AutoVmcs,
     guest_state: &mut GuestState,
+    host_xcr0: u64,
+    local_apic_state: &LocalApicState,
 ) -> Result<(), Status> {
-    let guest_cr4 = vmcs.read(VmcsFieldXX::GUEST_CR4);
-    guest_state.xcr0 = validate_xsetbv(guest_cr4, guest_state.rcx, guest_state.edx_eax())?;
-    next_rip(exit_info.guest_rip, exit_info.exit_instruction_length, vmcs);
+    let ecx = guest_state.ecx();
+    let val = guest_state.edx_eax();
+    if emulate_xsetbv(
+        is_cpl0(vmcs),
+        vmcs.read(VmcsFieldXX::GUEST_CR4),
+        ecx,
+        val,
+        &mut guest_state.xcr0,
+        host_xcr0,
+        local_apic_state,
+    )? {
+        next_rip(exit_info.guest_rip, exit_info.exit_instruction_length, vmcs);
+    }
     Ok(())
 }
 
@@ -752,9 +825,10 @@ fn handle_pause(exit_info: &ExitInfo, vmcs: &mut AutoVmcs) {
     next_rip(exit_info.guest_rip, exit_info.exit_instruction_length, vmcs);
 }
 
+/// Returns whether the guest's current privilege level (CPL) is 0, per `GUEST_SS_ACCESS_RIGHTS`
+/// DPL.
 fn is_cpl0(vmcs: &AutoVmcs) -> bool {
     let access_rights = vmcs.read(VmcsField32::GUEST_SS_ACCESS_RIGHTS);
-    // We only accept a VMCALL if CPL is 0.
     (access_rights & GUEST_XX_ACCESS_RIGHTS_DPL_USER) == 0
 }
 
@@ -782,6 +856,9 @@ fn handle_vmcall(
 
 /// Handles a VM exit of the guest of `vmcs`.
 ///
+/// When `xsave_supported()` is true, `host_xcr0` should be the host `XCR0` value captured by
+/// `load_extended_registers` (used for safe bitmasking in `handle_cpuid` and `handle_xsetbv`).
+///
 /// # Safety
 ///
 /// - `vmcs` must not have been invalidated (so the VMCS is active and hardware interrupts and
@@ -802,6 +879,7 @@ fn handle_vmcall(
 pub(super) unsafe fn vmexit_handler(
     vmcs: &mut AutoVmcs,
     guest_state: &mut GuestState,
+    host_xcr0: u64,
     common: &VcpuCommon,
     local_apic_state: &LocalApicState,
     pv_clock: &mut PvClockState,
@@ -828,7 +906,7 @@ pub(super) unsafe fn vmexit_handler(
         ExitReason::CPUID => {
             ktrace_vcpu_exit(VcpuExit::Cpuid, exit_info.guest_rip);
             guest_stats_inc!(cpuid_instructions);
-            result = handle_cpuid(&exit_info, vmcs, guest_state, common.apic_id());
+            result = handle_cpuid(&exit_info, vmcs, guest_state, host_xcr0, common.apic_id());
         }
         ExitReason::HLT => {
             ktrace_vcpu_exit(VcpuExit::Hlt, exit_info.guest_rip);
@@ -904,7 +982,7 @@ pub(super) unsafe fn vmexit_handler(
         ExitReason::XSETBV => {
             ktrace_vcpu_exit(VcpuExit::Xsetbv, exit_info.guest_rip);
             guest_stats_inc!(xsetbv_instructions);
-            result = handle_xsetbv(&exit_info, vmcs, guest_state);
+            result = handle_xsetbv(&exit_info, vmcs, guest_state, host_xcr0, local_apic_state);
         }
         ExitReason::PAUSE => {
             ktrace_vcpu_exit(VcpuExit::Pause, exit_info.guest_rip);
@@ -952,15 +1030,22 @@ pub(super) unsafe fn vmexit_handler(
 #[unittest::suite(name = "x86_hypervisor_vmexit")]
 mod tests {
     use super::{
-        CrAccessInfo, CrAccessType, EptViolationInfo, ExitReason, default_operand_size,
-        exit_reason_name, io_info_from_qualification, vmcall_info_from_guest_state,
+        CrAccessInfo, CrAccessType, EptViolationInfo, ExitReason,
+        VMX_LEAF7_SUBLEAF0_EBX_CLEAR_MASK, VMX_LEAF7_SUBLEAF0_ECX_CLEAR_MASK,
+        VMX_LEAF7_SUBLEAF0_EDX_CLEAR_MASK, default_operand_size, exit_reason_name,
+        io_info_from_qualification, mask_vmx_cpuid, vmcall_info_from_guest_state,
     };
+    use crate::arch_rs::x86::feature::{X86_FEATURE_PKU, X86CpuidLeafNum};
+    use crate::arch_rs::x86::hypervisor::common::cpuid::CpuidRegs;
     use crate::arch_rs::x86::hypervisor::common::hypercall::VmCallType;
+    use crate::arch_rs::x86::hypervisor::common::xcr::GUEST_XCR0_MASK;
     use crate::arch_rs::x86::hypervisor::vmx::state::GuestState;
     use crate::arch_rs::x86::hypervisor::vmx::vmcs::{
         GUEST_XX_ACCESS_RIGHTS_D, GUEST_XX_ACCESS_RIGHTS_L,
     };
-    use crate::arch_rs::x86::registers::X86_EFER_LMA;
+    use crate::arch_rs::x86::registers::{
+        X86_EFER_LMA, X86_XSAVE_STATE_BIT_SSE, X86_XSAVE_STATE_BIT_X87,
+    };
     use unittest::{expect_eq, expect_false, expect_true};
 
     /// Verifies decoding EPT violation exit qualifications.
@@ -1032,5 +1117,134 @@ mod tests {
         expect_true!(exit_reason_name(ExitReason::CPUID) == "CPUID");
         expect_true!(exit_reason_name(ExitReason::LOADIWKEY) == "LOADIWKEY");
         expect_true!(exit_reason_name(ExitReason(35)) == "UNKNOWN");
+    }
+
+    /// Verifies VMX CPUID masking for leaves `0x7` and `0xD`.
+    #[test]
+    fn vmx_cpuid_masking() {
+        // Leaf 0x7 subleaf 0: clamps EAX to 0, clears upper 32 bits, and clears MPX,
+        // PKU/OSPKE/CET_SS, AVX512_VP2INTERSECT/AVX512_FP16, CET_IBT, and AMX bits.
+        let mut regs =
+            CpuidRegs { rax: 0x1_0000_0002, rbx: u64::MAX, rcx: u64::MAX, rdx: u64::MAX };
+        mask_vmx_cpuid(
+            X86CpuidLeafNum::ExtendedFeatureFlags as u32,
+            0,
+            GUEST_XCR0_MASK,
+            None,
+            &mut regs,
+        );
+        expect_eq!(regs.rax, 0u64);
+        expect_eq!(regs.rbx, u64::from(!VMX_LEAF7_SUBLEAF0_EBX_CLEAR_MASK));
+        expect_eq!(regs.rbx & (1u64 << 14), 0u64);
+        expect_eq!(regs.rcx, u64::from(!VMX_LEAF7_SUBLEAF0_ECX_CLEAR_MASK));
+        expect_eq!(regs.rcx & ((1u64 << X86_FEATURE_PKU.bit) | (1u64 << 4) | (1u64 << 7)), 0u64);
+        expect_eq!(regs.rdx, u64::from(!VMX_LEAF7_SUBLEAF0_EDX_CLEAR_MASK));
+        expect_eq!(
+            regs.rdx
+                & ((1u64 << 8)
+                    | (1u64 << 20)
+                    | (1u64 << 22)
+                    | (1u64 << 23)
+                    | (1u64 << 24)
+                    | (1u64 << 25)),
+            0u64
+        );
+
+        // Leaf 0x7 subleaves > 0: zero all registers.
+        for subleaf in [1u32, 2u32] {
+            let mut regs_sub = CpuidRegs { rax: 1, rbx: 2, rcx: u64::from(u32::MAX), rdx: 4 };
+            mask_vmx_cpuid(
+                X86CpuidLeafNum::ExtendedFeatureFlags as u32,
+                subleaf,
+                GUEST_XCR0_MASK,
+                None,
+                &mut regs_sub,
+            );
+            expect_eq!(regs_sub.rax, 0u64);
+            expect_eq!(regs_sub.rbx, 0u64);
+            expect_eq!(regs_sub.rcx, 0u64);
+            expect_eq!(regs_sub.rdx, 0u64);
+        }
+
+        // Leaf 0xD subleaf 0: masks EAX/EDX to `allowed_xcr0 & GUEST_XCR0_MASK` (dropping
+        // AVX-512/PKRU/AMX bits > 0x7) and clamps ECX/EBX to `max_xsave_size`, ignoring upper
+        // 32 bits.
+        let mut regs_xsave0 =
+            CpuidRegs { rax: 0x1_0006_02e7, rbx: 0x1_0000_0240, rcx: 11008, rdx: 0x1234 };
+        mask_vmx_cpuid(X86CpuidLeafNum::XSave as u32, 0, 0x6_02e7, Some(832), &mut regs_xsave0);
+        expect_eq!(regs_xsave0.rax, GUEST_XCR0_MASK);
+        expect_eq!(regs_xsave0.rbx, 576u64);
+        expect_eq!(regs_xsave0.rcx, 832u64);
+        expect_eq!(regs_xsave0.rdx, 0u64);
+
+        let x87_sse = X86_XSAVE_STATE_BIT_X87 | X86_XSAVE_STATE_BIT_SSE;
+        let mut regs_xsave0_no_avx = CpuidRegs { rax: 0x2e7, rbx: 832, rcx: 2696, rdx: 0xffff };
+        mask_vmx_cpuid(
+            X86CpuidLeafNum::XSave as u32,
+            0,
+            x87_sse,
+            Some(576),
+            &mut regs_xsave0_no_avx,
+        );
+        expect_eq!(regs_xsave0_no_avx.rax, x87_sse);
+        expect_eq!(regs_xsave0_no_avx.rbx, 576u64);
+        expect_eq!(regs_xsave0_no_avx.rcx, 576u64);
+        expect_eq!(regs_xsave0_no_avx.rdx, 0u64);
+
+        // Leaf 0xD subleaf 1 is preserved when `allowed != 0`; all subleaves are zeroed when
+        // `allowed == 0` (including when only bits outside `GUEST_XCR0_MASK` are set).
+        let mut regs_xsave1 = CpuidRegs { rax: 0x5, rbx: 0, rcx: 0, rdx: 0 };
+        mask_vmx_cpuid(X86CpuidLeafNum::XSave as u32, 1, x87_sse, None, &mut regs_xsave1);
+        expect_eq!(regs_xsave1.rax, 0x5u64);
+        for allowed in [0u64, 0x2e0u64] {
+            for subleaf in [0u32, 1, 2, 5] {
+                let mut regs_zero = CpuidRegs { rax: 0x7, rbx: 576, rcx: 832, rdx: 1 };
+                mask_vmx_cpuid(
+                    X86CpuidLeafNum::XSave as u32,
+                    subleaf,
+                    allowed,
+                    None,
+                    &mut regs_zero,
+                );
+                expect_eq!(regs_zero.rax, 0u64);
+                expect_eq!(regs_zero.rbx, 0u64);
+                expect_eq!(regs_zero.rcx, 0u64);
+                expect_eq!(regs_zero.rdx, 0u64);
+            }
+        }
+
+        // Leaf 0xD subleaf 2 (AVX): preserved when enabled, zeroed when absent.
+        let mut regs_avx = CpuidRegs { rax: 256, rbx: 576, rcx: 0, rdx: 0 };
+        mask_vmx_cpuid(X86CpuidLeafNum::XSave as u32, 2, GUEST_XCR0_MASK, None, &mut regs_avx);
+        expect_eq!(regs_avx.rax, 256u64);
+        expect_eq!(regs_avx.rbx, 576u64);
+
+        mask_vmx_cpuid(X86CpuidLeafNum::XSave as u32, 2, x87_sse, None, &mut regs_avx);
+        expect_eq!(regs_avx.rax, 0u64);
+        expect_eq!(regs_avx.rbx, 0u64);
+
+        // Leaf 0xD subleaves >= 3 (MPX, AVX-512, PKRU, AMX, and >= 64): always zeroed.
+        for subleaf in [3u32, 4, 5, 6, 7, 9, 17, 18, 64] {
+            let mut regs_ext = CpuidRegs { rax: 64, rbx: 1088, rcx: 1, rdx: 2 };
+            mask_vmx_cpuid(X86CpuidLeafNum::XSave as u32, subleaf, 0x6_02ff, None, &mut regs_ext);
+            expect_eq!(regs_ext.rax, 0u64);
+            expect_eq!(regs_ext.rbx, 0u64);
+            expect_eq!(regs_ext.rcx, 0u64);
+            expect_eq!(regs_ext.rdx, 0u64);
+        }
+
+        // Unrelated leaves remain untouched.
+        let mut regs_other = CpuidRegs { rax: 0x11, rbx: 0x22, rcx: 0x33, rdx: 0x44 };
+        mask_vmx_cpuid(
+            X86CpuidLeafNum::ModelFeatures as u32,
+            0,
+            GUEST_XCR0_MASK,
+            None,
+            &mut regs_other,
+        );
+        expect_eq!(regs_other.rax, 0x11u64);
+        expect_eq!(regs_other.rbx, 0x22u64);
+        expect_eq!(regs_other.rcx, 0x33u64);
+        expect_eq!(regs_other.rdx, 0x44u64);
     }
 }

@@ -1301,6 +1301,13 @@ impl VmxVcpu {
 
             if result.is_ok() {
                 let vmx_state = vmx.vmx_state.get();
+                // Hoist `host_xcr0` (captured by `load_extended_registers` when `xsave_supported()`
+                // is true) before forming `&mut (*vmx_state).guest_state` so no whole-`Vcpu` or
+                // `vmx_state.host_state` access overlaps the `&mut` references passed to
+                // `vmexit_handler` (sound under both Stacked Borrows and Tree Borrows).
+                // SAFETY: `_in_use` guarantees exclusive access to `vmx_state.host_state` on this
+                // thread (the migrate function only accesses `resume`).
+                let host_xcr0 = unsafe { (*vmx_state).host_state.xcr0 };
                 // SAFETY: Only this thread and its migrate function access `vmx_state`, and the
                 // migrate function only accesses `resume` (disjoint from `guest_state`), which
                 // this thread writes while interrupts are disabled. `common`, `local_apic_state`,
@@ -1318,14 +1325,15 @@ impl VmxVcpu {
                 // (so no spinlocks, thread lock, or active `ChainLockTransaction` are held),
                 // `vmx_exit_asm` ran `popf` (restoring the host's pre-entry `RFLAGS`, where
                 // `DF == 0` holds by the x86-64 SysV ABI), and the VM exit entered CPL 0 with
-                // `DR7.GD` clear and `%gs.base` restored from `HOST_GS_BASE` (which `vmcs_init`
-                // and `migrate` set to this CPU's initialized `x86_percpu`) on this running VCPU
-                // thread with the local APIC initialized.
+                // `DR7.GD` clear and `%gs.base` restored from `HOST_GS_BASE` (which `vmcs_init` and
+                // `migrate` set to this CPU's initialized `x86_percpu`) on this running VCPU thread
+                // with the local APIC initialized.
                 unsafe {
                     (*vmx_state).resume = true;
                     result = vmexit_handler(
                         &mut vmcs,
                         &mut (*vmx_state).guest_state,
+                        host_xcr0,
                         common,
                         local_apic_state,
                         &mut *pv_clock_state,

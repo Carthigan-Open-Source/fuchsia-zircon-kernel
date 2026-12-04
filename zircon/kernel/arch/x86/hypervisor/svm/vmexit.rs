@@ -10,7 +10,7 @@ use debug::{dprintf, ltracef};
 use zx_status::Status;
 use zx_types::{ZX_GUEST_TRAP_BELL, zx_gpaddr_t, zx_port_packet_t, zx_vaddr_t};
 
-use super::super::common::cpuid::{CpuidRegs, emulate_cpuid};
+use super::super::common::cpuid::{CpuidRegs, emulate_cpuid, mask_xsave_cpuid, xsave_cpuid_bounds};
 use super::super::common::hypercall::{VmCallInfo, handle_hypercall};
 use super::super::common::local_apic::LocalApicState;
 use super::super::common::msr::{CommonRdmsr, handle_common_rdmsr, handle_common_wrmsr};
@@ -23,7 +23,7 @@ use super::super::common::trap::{
     MAX_INSTRUCTION_SIZE, MemTrapInfo, dispatch_mem_trap, handle_gpa_page_fault, handle_io_trap,
 };
 use super::super::common::vcpu_common::VcpuCommon;
-use super::super::common::xcr::{GUEST_XCR0_MASK, compute_xsave_size, validate_xsetbv};
+use super::super::common::xcr::emulate_xsetbv;
 use super::state::SvmGuestState;
 use super::vcpu::{INTERCEPT_DR_LAZY_MASK, NMI_IRET_STEP_EXCP_MASK, NmiState, SoftwareNmiState};
 use super::vmcb::{
@@ -316,8 +316,7 @@ fn mmio_insn_len(bytes: &[u8], default_operand_size: u8, is_64bit: bool) -> Resu
     Ok(total as u8)
 }
 
-/// Applies AMD-specific CPUID leaf masking after [`emulate_cpuid`], keeping Intel VMX behavior
-/// untouched.
+/// Applies AMD-specific CPUID leaf masking after [`emulate_cpuid`].
 ///
 /// `allowed_xcr0` is the mask of `XCR0` bits permitted for the guest (`host_xcr0 &
 /// GUEST_XCR0_MASK` when XSAVE is supported, or `0` otherwise); for leaf `0xD` subleaf `0`,
@@ -346,20 +345,7 @@ fn mask_amd_cpuid(
             }
         }
         leaf if leaf == X86CpuidLeafNum::XSave as u32 => {
-            let allowed = allowed_xcr0 & GUEST_XCR0_MASK;
-            match subleaf {
-                0 if allowed != 0 => {
-                    regs.rax &= u64::from(allowed as u32);
-                    regs.rdx = 0;
-                    if let Some(max_size) = max_xsave_size {
-                        regs.rcx = u64::from(max_size);
-                        regs.rbx = u64::from((regs.rbx as u32).min(max_size));
-                    }
-                }
-                1 if allowed != 0 => {}
-                s if s < 64 && (allowed & (1u64 << s)) != 0 => {}
-                _ => *regs = CpuidRegs { rax: 0, rbx: 0, rcx: 0, rdx: 0 },
-            }
+            mask_xsave_cpuid(subleaf, allowed_xcr0, max_xsave_size, regs);
         }
         leaf if leaf == X86CpuidLeafNum::ExtBase as u32 => {
             regs.rax = u64::from((regs.rax as u32).min(MAX_SUPPORTED_CPUID_EXT));
@@ -578,13 +564,7 @@ fn handle_cpuid(
         x86_feature_test(X86_FEATURE_INVPCID)
     });
     if result.is_ok() {
-        let allowed_xcr0 = if xsave_supported() { host_xcr0 & GUEST_XCR0_MASK } else { 0 };
-        let max_xsave_size =
-            if leaf == X86CpuidLeafNum::XSave as u32 && subleaf == 0 && allowed_xcr0 != 0 {
-                Some(compute_xsave_size(allowed_xcr0)?)
-            } else {
-                None
-            };
+        let (allowed_xcr0, max_xsave_size) = xsave_cpuid_bounds(leaf, subleaf, host_xcr0)?;
         mask_amd_cpuid(leaf, subleaf, allowed_xcr0, max_xsave_size, &mut regs);
     }
     vmcb.vmcb_mut().save.rax = regs.rax;
@@ -995,22 +975,22 @@ fn handle_xsetbv(
     host_xcr0: u64,
     local_apic_state: &LocalApicState,
 ) -> Result<(), Status> {
-    if vmcb.vmcb().save.cpl != 0 {
-        local_apic_state.inject_gp_fault();
-        return Ok(());
-    }
-    let guest_cr4 = vmcb.vmcb().save.cr4;
-    let xcr0 = validate_xsetbv(
+    let raw = vmcb.vmcb();
+    let cpl0 = raw.save.cpl == 0;
+    let guest_cr4 = raw.save.cr4;
+    let val = guest_state.edx_eax(raw.save.rax);
+    let ecx = guest_state.ecx();
+    if emulate_xsetbv(
+        cpl0,
         guest_cr4,
-        u64::from(guest_state.ecx()),
-        guest_state.edx_eax(vmcb.vmcb().save.rax),
-    )?;
-    if xsave_supported() && (xcr0 & !(host_xcr0 & GUEST_XCR0_MASK)) != 0 {
-        local_apic_state.inject_gp_fault();
-        return Ok(());
+        ecx,
+        val,
+        &mut guest_state.xcr0,
+        host_xcr0,
+        local_apic_state,
+    )? {
+        advance_rip_next(vmcb);
     }
-    guest_state.xcr0 = xcr0;
-    advance_rip_next(vmcb);
     Ok(())
 }
 
@@ -1213,14 +1193,16 @@ fn handle_vmmcall(
 
 /// Handles an AMD SVM `#VMEXIT` for the guest of `vmcb`.
 ///
+/// When `xsave_supported()` is true, `host_xcr0` should be the host `XCR0` value captured by
+/// `load_extended_registers` (used for safe bitmasking in `handle_cpuid` and `handle_xsetbv`).
+///
 /// # Safety
 ///
 /// - `vmcb` must not have been invalidated (hardware interrupts and preemption remain disabled).
-/// - CPL must be 0, `RFLAGS.DF == 0`, `DR7.GD == 0`, the host IDT must be installed, `host_xcr0`
-///   must be the valid host `XCR0` captured by `load_extended_registers` when `xsave_supported()`
-///   is true, and `%gs.base` must point to this CPU's initialized `x86_percpu` with `PerCpu`,
-///   `current_thread` (in `THREAD_RUNNING` state with unaliased `KernelStack` metadata and
-///   rescheduling permitted once `vmcb` is invalidated), and the local APIC initialized.
+/// - CPL must be 0, `RFLAGS.DF == 0`, `DR7.GD == 0`, the host IDT must be installed, and `%gs.base`
+///   must point to this CPU's initialized `x86_percpu` with `PerCpu`, `current_thread` (in
+///   `THREAD_RUNNING` state with unaliased `KernelStack` metadata and rescheduling permitted once
+///   `vmcb` is invalidated), and the local APIC initialized.
 /// - No spinlocks, thread lock, or active `ChainLockTransaction` may be held (matching
 ///   `VcpuCommon::enter_our_thread()`).
 /// - Must not be called from `LocalApicState`'s timer callback. `local_apic_state` must be

@@ -1264,8 +1264,9 @@ impl SvmVcpu {
                 // `vmexit_handler` so it is preserved even if `enter` returns to userspace.
                 svm_complete_interrupts(&mut vmcb, &mut nmi.state, use_vnmi);
 
-                // Hoist `host_xcr0` before forming `&mut (*svm_state).guest_state` so no whole-
-                // `Vcpu` or `svm_state.host_state` access overlaps the `&mut` references passed to
+                // Hoist `host_xcr0` (captured by `load_extended_registers` when `xsave_supported()`
+                // is true) before forming `&mut (*svm_state).guest_state` so no whole-`Vcpu` or
+                // `svm_state.host_state` access overlaps the `&mut` references passed to
                 // `vmexit_handler` (sound under both Stacked Borrows and Tree Borrows).
                 // SAFETY: `_in_use` guarantees exclusive access to `svm_state`.
                 let host_xcr0 = unsafe { (*svm_state).host_state.xcr0 };
@@ -1278,10 +1279,9 @@ impl SvmVcpu {
                 // `local_apic_state`. `vmcb` has not been invalidated, interrupts and preemption
                 // are disabled, no spinlocks, thread lock, or active `ChainLockTransaction` are
                 // held (`common.enter_our_thread()`), `svm_enter_asm` restored host `RFLAGS`
-                // (`DF == 0`) and `%gs.base`, `DR7.GD == 0`, `host_xcr0` was captured by
-                // `load_extended_registers`, and caller guarantees CPL 0, `current_thread` in
-                // `THREAD_RUNNING` state with rescheduling permitted, and initialized `PerCpu` /
-                // host IDT / local APIC.
+                // (`DF == 0`) and `%gs.base`, `DR7.GD == 0`, and caller guarantees CPL 0,
+                // `current_thread` in `THREAD_RUNNING` state with rescheduling permitted, and
+                // initialized `PerCpu` / host IDT / local APIC.
                 let action = unsafe {
                     vmexit_handler(
                         &mut vmcb,

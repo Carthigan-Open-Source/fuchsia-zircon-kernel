@@ -9,7 +9,7 @@
 use zx_status::Status;
 
 use super::regs::set_low32;
-use super::xcr::compute_xsave_size;
+use super::xcr::{GUEST_XCR0_MASK, compute_xsave_size};
 use crate::arch_rs::x86::feature::{
     MAX_SUPPORTED_CPUID, MAX_SUPPORTED_CPUID_EXT, X86_FEATURE_ACPI, X86_FEATURE_ARCH_CAPABILITIES,
     X86_FEATURE_AVX512BITALG, X86_FEATURE_AVX512BW, X86_FEATURE_AVX512CD, X86_FEATURE_AVX512DQ,
@@ -26,6 +26,7 @@ use crate::arch_rs::x86::feature::{
     X86_FEATURE_VMX, X86_FEATURE_X2APIC, X86CpuidBit, X86CpuidLeafNum,
 };
 use crate::arch_rs::x86::pv::{KVM_FEATURE_CLOCK_SOURCE, KVM_FEATURE_CLOCK_SOURCE_OLD};
+use crate::arch_rs::x86::registers::xsave_supported;
 
 /// Precomputed hypervisor vendor ID registers (`"KVMKVMKVM\0\0\0"`) returned for CPUID leaf
 /// `0x4000_0000`.
@@ -307,12 +308,66 @@ pub(in super::super) fn emulate_cpuid(
     }
 }
 
+/// Computes `(allowed_xcr0, max_xsave_size)` for post-[`emulate_cpuid`] leaf `0xD` masking.
+///
+/// Returns `(0, None)` for leaves other than `0xD` (`X86_CPUID_XSAVE`) or when XSAVE is
+/// unsupported.
+#[inline]
+pub(in super::super) fn xsave_cpuid_bounds(
+    leaf: u32,
+    subleaf: u32,
+    host_xcr0: u64,
+) -> Result<(u64, Option<u32>), Status> {
+    if leaf != X86_CPUID_XSAVE || !xsave_supported() {
+        return Ok((0, None));
+    }
+    let allowed_xcr0 = host_xcr0 & GUEST_XCR0_MASK;
+    let max_xsave_size = if subleaf == 0 && allowed_xcr0 != 0 {
+        Some(compute_xsave_size(allowed_xcr0)?)
+    } else {
+        None
+    };
+    Ok((allowed_xcr0, max_xsave_size))
+}
+
+/// Masks `CPUID.(0xD, subleaf)` in `regs` to the guest-permitted `XCR0` bits
+/// `allowed_xcr0 & GUEST_XCR0_MASK`.
+///
+/// For `subleaf == 0` when the masked `XCR0` is non-zero, `max_xsave_size` supplies the maximum
+/// XSAVE area size (`ECX`) for those permitted components and upper-bounds `EBX`.
+pub(in super::super) fn mask_xsave_cpuid(
+    subleaf: u32,
+    allowed_xcr0: u64,
+    max_xsave_size: Option<u32>,
+    regs: &mut CpuidRegs,
+) {
+    let allowed = allowed_xcr0 & GUEST_XCR0_MASK;
+    match subleaf {
+        0 if allowed != 0 => {
+            regs.rax &= u64::from(allowed as u32);
+            regs.rdx = 0;
+            if let Some(max_size) = max_xsave_size {
+                regs.rcx = u64::from(max_size);
+                regs.rbx = u64::from((regs.rbx as u32).min(max_size));
+            }
+        }
+        1 if allowed != 0 => {}
+        s if s < 64 && (allowed & (1u64 << s)) != 0 => {}
+        _ => *regs = CpuidRegs { rax: 0, rbx: 0, rcx: 0, rdx: 0 },
+    }
+}
+
 /// Unit tests for guest CPUID helpers.
 #[cfg(ktest)]
 #[unittest::suite(name = "x86_hypervisor_cpuid")]
 mod tests {
-    use super::HYP_VENDOR_ID_REGS;
-    use unittest::expect_true;
+    use super::{
+        HYP_VENDOR_ID_REGS, X86_CPUID_EXTENDED_FEATURE_FLAGS, X86_CPUID_XSAVE, xsave_cpuid_bounds,
+    };
+    use crate::arch_rs::x86::registers::{
+        X86_XSAVE_STATE_BIT_SSE, X86_XSAVE_STATE_BIT_X87, xsave_supported,
+    };
+    use unittest::{expect_eq, expect_true, unwrap_ok};
 
     /// Verifies the precomputed hypervisor vendor ID CPUID registers.
     #[test]
@@ -323,5 +378,27 @@ mod tests {
             HYP_VENDOR_ID_REGS[2].to_ne_bytes(),
         ];
         expect_true!(bytes.as_flattened() == b"KVMKVMKVM\0\0\0");
+    }
+
+    /// Verifies `xsave_cpuid_bounds` gates leaf `0xD` masking to `GUEST_XCR0_MASK`.
+    #[test]
+    fn xsave_cpuid_bounds_values() {
+        let x87_sse = X86_XSAVE_STATE_BIT_X87 | X86_XSAVE_STATE_BIT_SSE;
+        expect_true!(
+            unwrap_ok!(xsave_cpuid_bounds(X86_CPUID_EXTENDED_FEATURE_FLAGS, 0, 0x2e7)) == (0, None)
+        );
+        expect_true!(unwrap_ok!(xsave_cpuid_bounds(X86_CPUID_XSAVE, 0, 0x2e0)) == (0, None));
+        if xsave_supported() {
+            let (allowed, max_size) =
+                unwrap_ok!(xsave_cpuid_bounds(X86_CPUID_XSAVE, 0, x87_sse | 0x2e0));
+            expect_eq!(allowed, x87_sse);
+            expect_true!(max_size == Some(576));
+            expect_true!(
+                unwrap_ok!(xsave_cpuid_bounds(X86_CPUID_XSAVE, 1, x87_sse | 0x2e0))
+                    == (x87_sse, None)
+            );
+        } else {
+            expect_true!(unwrap_ok!(xsave_cpuid_bounds(X86_CPUID_XSAVE, 0, x87_sse)) == (0, None));
+        }
     }
 }
