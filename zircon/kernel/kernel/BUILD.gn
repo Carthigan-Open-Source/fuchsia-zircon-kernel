@@ -284,6 +284,7 @@ kernel_rust_mod("kernel-rs") {
     "relaxed_atomic.rs",
     "restricted.rs",
     "restricted_state.rs",
+    "scheduler/fair_starvation.rs",
     "scheduler/mod.rs",
     "scheduler/pi.rs",
     "scheduler/placement.rs",
