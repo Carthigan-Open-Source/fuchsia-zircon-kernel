@@ -28,7 +28,6 @@ kernel_bindgen_crate("hypervisor-bindings") {
   non_rust_deps = [
     "//zircon/kernel/arch/arm64:headers",
     "//zircon/kernel/lib/arch:headers",
-    "//zircon/kernel/lib/page:headers",
   ]
   cpp = true
   notice_year = 2026

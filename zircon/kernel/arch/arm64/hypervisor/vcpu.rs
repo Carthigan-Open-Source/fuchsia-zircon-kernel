@@ -9,6 +9,7 @@
 use core::cell::UnsafeCell;
 use core::convert::Infallible;
 use core::marker::PhantomData;
+use core::mem::{align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -16,7 +17,7 @@ use debug::dprintf;
 use fbl::{Recyclable, UniquePtr};
 use ksync::KCell;
 use libarch::arm64::HypervisorConfigurationRegister;
-use pin_init::{PinInit, pin_data, pin_init};
+use pin_init::{PinInit, Zeroable, pin_data, pin_init};
 use zr::static_assert;
 use zx_status::Status;
 use zx_types::{
@@ -28,6 +29,7 @@ use super::NUM_INTERRUPTS;
 use super::el2_state::{El2State, IS_MAX_LRS, IchState};
 use super::guest::Guest;
 use super::vmexit::{timer_maybe_interrupt, vmexit_handler};
+use crate::arch_rs::arm64::MAX_CACHE_LINE;
 use crate::arch_rs::arm64::mmu::arm64_vttbr;
 use crate::arch_rs::ops::num_spinlocks_held;
 use crate::arch_rs::{
@@ -40,7 +42,6 @@ use crate::gic_common::{
 };
 use crate::hypervisor::interrupt_tracker::InterruptTracker;
 use crate::hypervisor::ktrace::{VcpuExit, ktrace_vcpu_enter, ktrace_vcpu_exit};
-use crate::hypervisor::page::PagePtr;
 use crate::kconcurrent::{
     ChainLockProof, ChainLockTransaction, ChainLocked, NO_IRQ_SAVE_OPTION, clt_tag,
     single_chain_lock_guard_owned,
@@ -490,13 +491,36 @@ fn num_aprs(num_pres: u8) -> u8 {
 #[derive(Clone, Copy)]
 struct VcpuCallbackPtr(*const Vcpu);
 
-// SAFETY: `Vcpu` is `Send + Sync`, and `VcpuCallbackPtr` is only dereferenced as `&Vcpu` while
+// SAFETY: `Vcpu` is `Send + Sync`, and `VcpuCallbackPtr` is only used in `Vcpu::migrate` to
+// project disjoint field references (`thread` and `last_cpu`) without forming `&Vcpu`, while
 // `Vcpu` remains pinned and alive (before `Vcpu::teardown_shared` clears `thread`'s migrate
 // callback under `Thread::get_list_lock()` and `thread`'s lock).
 unsafe impl Send for VcpuCallbackPtr {}
 
+/// Cache-line-aligned wrapper around [`El2State`] stored inline in [`Vcpu`].
+///
+/// Aligning `El2State` to [`MAX_CACHE_LINE`] (64 bytes) prevents false sharing with cross-CPU
+/// writes to `Vcpu::kicked` and `Vcpu::gich_state`, while exceeding the 16-byte alignment required
+/// by `ldp`/`stp q0, q1` in `el2.S`.
+#[repr(C, align(64))]
+#[derive(Zeroable)]
+struct AlignedEl2State(El2State);
+
+static_assert!(align_of::<AlignedEl2State>() == MAX_CACHE_LINE);
+static_assert!(align_of::<AlignedEl2State>() >= align_of::<El2State>());
+static_assert!(offset_of!(AlignedEl2State, 0) == 0);
+static_assert!(
+    size_of::<AlignedEl2State>() == size_of::<El2State>().next_multiple_of(MAX_CACHE_LINE)
+);
+
 /// Represents a virtual CPU within a guest.
+///
+/// `#[repr(C)]` keeps the compact header (`guest`, `vpid`, `last_cpu`, `thread`, `kicked`,
+/// `in_use`), `gich_state`, and `hcr` ahead of the 64-byte-aligned inline `el2_state` at the tail
+/// so cross-CPU `kick()` and `interrupt()` writes cannot false-share a 64-byte cache line with
+/// guest/host EL2 save-restore traffic. Structurally `!Unpin` via `#[pin] gich_state`.
 #[pin_data]
+#[repr(C)]
 pub struct Vcpu {
     // Safety invariant: `guest` is non-null, aligned, and points to a live `Guest` that outlives
     // `self` with no conflicting `&mut Guest` references (`Vcpu::create` safety contract).
@@ -524,22 +548,35 @@ pub struct Vcpu {
     // guarded state (including across CPU migrations); `Ordering::Relaxed` suffices on CAS failure
     // because the caller returns `Err(Status::BAD_STATE)` without touching any guarded state.
     in_use: AtomicBool,
-    /// Allocate `El2State` in its own page-aligned page.
-    // Safety invariant: Allocated and initialized during `Vcpu::create` before the `Vcpu` is
-    // returned, and thereafter accessed only on `self.thread` (verified via `enter_our_thread`)
-    // without re-entrancy (`in_use`). `ich_state.num_aprs` and `ich_state.num_lrs` are initialized
-    // on the creating CPU from `gic_get_num_pres()` (`5..=7`, yielding `1 << (num_pres - 5) <= 4`)
-    // and `gic_get_num_lrs()` (`<= IS_MAX_LRS`) in `Vcpu::create` and never mutated afterwards;
-    // under the platform invariant of symmetric `ICH_VTR_EL2` / `GICH_VTR` virtual-interface
-    // capabilities across all CPUs, they remain within every CPU's hardware-implemented limits
-    // for later `AutoGich` use on any CPU.
-    el2_state: PagePtr<UnsafeCell<El2State>>,
     #[pin]
     gich_state: GichState,
     // Safety invariant: Initialized during `Vcpu::create` and thereafter accessed only on
     // `self.thread` inside `Vcpu::enter` while holding `in_use`.
     hcr: UnsafeCell<u64>,
+    /// Inline 64-byte-aligned EL2 guest/host/GICH register save area.
+    // Safety invariant: Stored inline in this wired, kernel-heap-resident `Vcpu`, zeroed in place
+    // via `pin_init::init_zeroed()` and populated during `Vcpu::create` before the `Vcpu` is
+    // shared or returned, and thereafter accessed only on `self.thread` (verified via
+    // `enter_our_thread`) without re-entrancy (`in_use`). `ich_state.num_aprs` and
+    // `ich_state.num_lrs` are initialized on the creating CPU from `gic_get_num_pres()` (`5..=7`,
+    // yielding `1 << (num_pres - 5) <= 4`) and `gic_get_num_lrs()` (`<= IS_MAX_LRS`) in
+    // `Vcpu::create` and never mutated afterwards; under the platform invariant of symmetric
+    // `ICH_VTR_EL2` / `GICH_VTR` virtual-interface capabilities across all CPUs, they remain
+    // within every CPU's hardware-implemented limits for later `AutoGich` use on any CPU.
+    el2_state: UnsafeCell<AlignedEl2State>,
 }
+
+static_assert!(align_of::<Vcpu>() == MAX_CACHE_LINE);
+static_assert!(offset_of!(Vcpu, el2_state).is_multiple_of(MAX_CACHE_LINE));
+// Isolate `el2_state` on separate cache lines from cross-CPU `kick()`/`interrupt()` state.
+static_assert!(
+    offset_of!(Vcpu, el2_state)
+        >= (offset_of!(Vcpu, kicked) + size_of::<AtomicBool>()).next_multiple_of(MAX_CACHE_LINE)
+);
+static_assert!(
+    offset_of!(Vcpu, el2_state)
+        >= (offset_of!(Vcpu, gich_state) + size_of::<GichState>()).next_multiple_of(MAX_CACHE_LINE)
+);
 
 // SAFETY: `guest: NonNull<Guest>` outlives `self` (`Vcpu::create` safety contract) and is accessed
 // only via `Sync` subobjects (`GuestPhysicalAspace`, `TrapMap`, `VpidAllocator`), and `vpid: u16`
@@ -549,9 +586,9 @@ pub struct Vcpu {
 // spinlock; thread-local state (`el2_state`, `gich_state`'s `lr_tracker`, `hcr`) is restricted to
 // non-reentrant execution on `self.thread` via `enter_our_thread`. On drop (`Vcpu::recycle`),
 // `teardown_shared` unregisters `thread`'s migrate callback before exclusively dropping
-// `PagePtr<UnsafeCell<El2State>>` (freeing the wired page via `pmm::free_page`), `GichState`, and
-// `hcr`, and freeing the `kalloc::Box` on any thread via `kalloc::DefaultAllocator`. All
-// underlying field types satisfy the required `Send`/`Sync` bounds verified below.
+// `GichState`, `hcr`, and the inline `UnsafeCell<AlignedEl2State>`, and freeing the `kalloc::Box`
+// on any thread via `kalloc::DefaultAllocator`. All underlying field types satisfy the required
+// `Send`/`Sync` bounds verified below.
 unsafe impl Send for Vcpu {}
 // SAFETY: See `Send` safety comment above.
 unsafe impl Sync for Vcpu {}
@@ -560,11 +597,11 @@ const _: () = {
     const fn assert_send<T: Send>() {}
     const fn assert_sync<T: Sync>() {}
     assert_sync::<Guest>();
-    assert_send::<PagePtr<UnsafeCell<El2State>>>();
     assert_send::<InterruptTracker<NUM_INTERRUPTS>>();
     assert_sync::<InterruptTracker<NUM_INTERRUPTS>>();
     assert_send::<LrTracker>();
     assert_send::<El2State>();
+    assert_send::<AlignedEl2State>();
 };
 
 // SAFETY: Every `Vcpu` is allocated via `kalloc::Box` in `Vcpu::create` and torn down here via a
@@ -631,11 +668,39 @@ impl Drop for VcpuInUseGuard<'_> {
 }
 
 impl Vcpu {
-    fn init(
+    /// Returns an in-place pinned initializer for a [`Vcpu`].
+    ///
+    /// Note that `el2_state` is zero-initialized in place via `pin_init::init_zeroed()` (avoiding
+    /// staging `El2State` on the kernel stack) and does not yet hold valid guest or GICH fields.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure:
+    ///
+    /// - `guest` points to a live [`Guest`] created via [`Guest::create`] that outlives the
+    ///   initialized `Vcpu`, with no conflicting `&mut Guest` references while the `Vcpu` exists.
+    /// - `vpid` is a valid VPID allocated from `guest` and uniquely owned by this `Vcpu` until
+    ///   freed (or released on initialization failure).
+    /// - `thread` is the live current kernel thread (`current_get()`), and before publishing the
+    ///   `Vcpu` or letting `thread` exit, the caller ensures `self.thread` is cleared to null
+    ///   under `Thread::get_list_lock()` on exit (via a registered `MigrateFn` handling
+    ///   [`MigrateStage::Exiting`]) and remains a valid, non-erased `Thread` whenever non-null
+    ///   under `Thread::get_list_lock()`.
+    /// - Before publishing or exposing the initialized `Vcpu` to [`Vcpu::enter`] or other methods,
+    ///   the caller populates `el2_state` in place with valid initial values (`elr_el2`,
+    ///   `spsr_el2` encoding a valid lower AArch64 exception level, `vmpidr_el2`, and
+    ///   `ich_state.{num_aprs, num_lrs, vmcr, elrsr}` matching the CPU's GIC hardware limits).
+    /// - Before dropping the initialized `Vcpu`, any migration callback registered on `thread` is
+    ///   cleared via [`Self::teardown_shared`] (e.g. from `Vcpu::recycle`).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Upon successful initialization, `el2_state` is zero-initialized in place with valid
+    /// all-zeroes bit patterns for [`AlignedEl2State`] / [`El2State`].
+    unsafe fn init(
         guest: NonNull<Guest>,
         vpid: u16,
         thread: *mut Thread,
-        el2_state: PagePtr<UnsafeCell<El2State>>,
     ) -> impl PinInit<Self, Infallible> {
         pin_init!(Self {
             guest,
@@ -644,10 +709,33 @@ impl Vcpu {
             thread: AtomicPtr::new(thread),
             kicked: AtomicBool::new(false),
             in_use: AtomicBool::new(false),
-            el2_state,
             gich_state <- GichState::init(),
             hcr: UnsafeCell::new(INITIAL_HCR),
+            el2_state <- pin_init::init_zeroed(),
         })
+    }
+
+    /// Returns a raw mutable pointer to this VCPU's inline, `MAX_CACHE_LINE`-aligned [`El2State`].
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// The returned pointer is guaranteed to be:
+    ///
+    /// - Non-null and aligned to [`MAX_CACHE_LINE`] (64 bytes, `>= align_of::<El2State>()`).
+    /// - Pointing to the start of `self.el2_state`'s live, initialized [`El2State`]
+    ///   (`size_of::<El2State>()` readable and writable bytes within `self`'s single allocation;
+    ///   when `self` resides on the wired kernel heap as returned by [`Vcpu::create`], those bytes
+    ///   are wired kernel memory).
+    /// - Derived directly from `self.el2_state.get()`, carrying `UnsafeCell` read/write provenance
+    ///   covering `self.el2_state` and valid for the lifetime of `&self` (callers must still
+    ///   uphold Rust aliasing and synchronization rules, e.g. via `enter_our_thread`).
+    #[inline]
+    fn el2_state_ptr(&self) -> *mut El2State {
+        // `AlignedEl2State` is `#[repr(C, align(64))]` (`align == MAX_CACHE_LINE`) with `El2State`
+        // at offset 0 (asserted above), so casting `*mut AlignedEl2State` to `*mut El2State`
+        // preserves address, `MAX_CACHE_LINE` alignment, and `UnsafeCell` provenance covering
+        // `El2State`.
+        self.el2_state.get().cast::<El2State>()
     }
 
     #[inline]
@@ -767,22 +855,29 @@ impl Vcpu {
             assert!(result.is_ok());
         });
 
-        let mut el2_state_page = PagePtr::<UnsafeCell<El2State>>::new();
-        el2_state_page.alloc()?;
-        let el2_state = el2_state_page.get_mut();
-        el2_state.guest_state.system_state.elr_el2 = entry as u64;
-        el2_state.guest_state.system_state.spsr_el2 = SPSR_DAIF | SPSR_EL1H;
-        el2_state.guest_state.vmpidr_el2 = vmpidr_of(vpid);
-        el2_state.ich_state.num_aprs = num_aprs(num_pres);
-        el2_state.ich_state.num_lrs = num_lrs;
-        el2_state.ich_state.vmcr.0 = gic_default_gich_vmcr();
-        el2_state.ich_state.elrsr = 1u64.unbounded_shl(u32::from(num_lrs)).wrapping_sub(1);
-
-        let Ok(vcpu_box) =
-            kalloc::Box::try_pin_init(Self::init(guest_ptr, vpid, thread_ptr, el2_state_page))
-        else {
+        // SAFETY: By `Vcpu::create`'s safety contract, `guest_ptr` points to a live `Guest`
+        // created via `Guest::create` that outlives the `Vcpu` with no conflicting `&mut Guest`
+        // references, and `thread_ptr` is the live current kernel thread (either detached or
+        // outliving the `Vcpu`). `vpid` was allocated from `guest` above and is freed by
+        // `vpid_cleanup` on failure. Below, before exposing or returning `vcpu`, we populate
+        // `el2_state` (`elr_el2`, `spsr_el2 = SPSR_DAIF | SPSR_EL1H`, `vmpidr_el2`, and validated
+        // `ich_state.{num_aprs, num_lrs, vmcr, elrsr}`) in place and register `migrate_fn` to clear
+        // `vcpu.thread` under `Thread::get_list_lock()` on `MigrateStage::Exiting`; `Vcpu::recycle`
+        // calls `teardown_shared` before drop.
+        let init = unsafe { Self::init(guest_ptr, vpid, thread_ptr) };
+        let Ok(mut vcpu_box) = kalloc::Box::try_pin_init(init) else {
             return Err(Status::NO_MEMORY);
         };
+        {
+            let el2_state = &mut vcpu_box.as_mut().project().el2_state.get_mut().0;
+            el2_state.guest_state.system_state.elr_el2 = entry as u64;
+            el2_state.guest_state.system_state.spsr_el2 = SPSR_DAIF | SPSR_EL1H;
+            el2_state.guest_state.vmpidr_el2 = vmpidr_of(vpid);
+            el2_state.ich_state.num_aprs = num_aprs(num_pres);
+            el2_state.ich_state.num_lrs = num_lrs;
+            el2_state.ich_state.vmcr.0 = gic_default_gich_vmcr();
+            el2_state.ich_state.elrsr = 1u64.unbounded_shl(u32::from(num_lrs)).wrapping_sub(1);
+        }
         vpid_cleanup.cancel();
         // SAFETY: Only the pointer to the VCPU moves, not the VCPU, and the `UniquePtr` is pinned
         // again below. `Recyclable for Vcpu` frees the VCPU as a `kalloc::Box`.
@@ -798,21 +893,22 @@ impl Vcpu {
             let vcpu_ptr = vcpu_cb_ptr;
             // SAFETY: `vcpu_ptr.0` was obtained from `UniquePtr::as_ptr` on the `kalloc::Box`
             // allocation in `Vcpu::create`, so it is non-null, properly aligned for `Vcpu`, and
-            // points to an initialized, pinned `Vcpu`. By `Vcpu::create`'s fourth precondition,
-            // either `thread` is detached or `Vcpu` is dropped before `thread` exits, and
-            // `Vcpu::teardown_shared` clears `thread`'s migrate callback under
+            // points to the start of a live, initialized, pinned `Vcpu`. By `Vcpu::create`'s
+            // fourth precondition, either `thread` is detached or `Vcpu` is dropped before
+            // `thread` exits, and `Vcpu::teardown_shared` clears `thread`'s migrate callback under
             // `Thread::get_list_lock()` and `thread`'s lock before `Vcpu::recycle` calls
             // `kalloc::Box::from_non_null` (which, given `Vcpu::create`'s second precondition
             // forbidding `&mut Vcpu` via `Pin::as_mut()` / `DerefMut` until `Vcpu::recycle`, is
-            // the only code that forms `&mut Vcpu`), so no conflicting `&mut Vcpu` aliases exist.
-            let vcpu = unsafe { &*vcpu_ptr.0 };
-            // SAFETY: `Thread` invokes its migrate callback for the bound `thread` (`self.thread`,
-            // with `MigrateStage::Exiting` clearing `self.thread` while `Thread::Exit` holds
-            // `Thread::get_list_lock()`) with an active `ChainLockTransaction`, `thread.lock()`
-            // continuously held exclusively, and `Thread::get_list_lock()` held with interrupts
-            // disabled for `MigrateStage::Exiting`.
+            // the only code that forms `&mut Vcpu`). `Self::migrate` projects only `thread` and
+            // `last_cpu` without forming `&Vcpu`, staying byte-disjoint from any live `&mut`
+            // borrows of `hcr` or `el2_state` on the VCPU thread (sound under both Stacked Borrows
+            // and Tree Borrows). `Thread` invokes its migrate callback for the bound `thread`
+            // (`(*vcpu_ptr.0).thread`, with `MigrateStage::Exiting` clearing it while
+            // `Thread::Exit` holds `Thread::get_list_lock()`) with an active
+            // `ChainLockTransaction`, `thread.lock()` continuously held exclusively, and
+            // `Thread::get_list_lock()` held with interrupts disabled for `MigrateStage::Exiting`.
             unsafe {
-                vcpu.migrate(thread, stage);
+                Self::migrate(vcpu_ptr.0, thread, stage);
             }
         });
 
@@ -848,21 +944,40 @@ impl Vcpu {
         Ok(vcpu)
     }
 
+    /// Updates `last_cpu` across thread migrations and clears `thread` during
+    /// [`MigrateStage::Exiting`].
+    ///
     /// # Safety
     ///
     /// The caller must ensure:
     ///
-    /// - `thread` is the thread of the VCPU (`self.thread`), and the caller is its migrate
+    /// - `vcpu_ptr` is non-null, properly aligned for `Vcpu`, and points to the start of a live,
+    ///   initialized, pinned [`Vcpu`] that remains live for this call with no conflicting `&mut`
+    ///   aliases covering `thread` or `last_cpu`. (Disjoint `&mut` borrows of `hcr` or `el2_state`
+    ///   on the VCPU thread are permitted because this function projects only
+    ///   `&raw const (*vcpu_ptr).thread` and `&raw const (*vcpu_ptr).last_cpu` without forming
+    ///   `&Vcpu`, making it sound under both Stacked Borrows and Tree Borrows.)
+    /// - `thread` is the thread of the VCPU (`(*vcpu_ptr).thread`), and the caller is its migrate
     ///   function invoked with an active `ChainLockTransaction` and `thread.lock()` continuously
     ///   held exclusively for the entire call without releasing it or accessing protected state via
     ///   another `ChainLockProof` or guard.
     /// - When `stage` is [`MigrateStage::Exiting`], `Thread::get_list_lock()` is also held with
     ///   interrupts disabled.
-    unsafe fn migrate(&self, thread: &Thread, stage: MigrateStage) {
+    unsafe fn migrate(vcpu_ptr: *const Vcpu, thread: &Thread, stage: MigrateStage) {
+        // SAFETY: By `Self::migrate`'s safety contract, `vcpu_ptr` is non-null, properly aligned
+        // for `Vcpu`, and points to the start of a live, initialized `Vcpu` with no conflicting
+        // `&mut` aliases on `thread` or `last_cpu`; projecting via `&raw const` avoids forming
+        // `&Vcpu` over `hcr` and `el2_state`.
+        let (vcpu_thread, last_cpu) = unsafe {
+            let thread_ptr = &raw const (*vcpu_ptr).thread;
+            let last_cpu_ptr = &raw const (*vcpu_ptr).last_cpu;
+            (&*thread_ptr, &*last_cpu_ptr)
+        };
+
         // The thread being passed to us must be _our_ thread, and its lock must
         // currently be held (a requirement for calling a Migration function). Assert
         // this to make the lock analysis happy.
-        debug_assert!(self.thread_is_our_thread(thread));
+        debug_assert!(ptr::eq(thread, vcpu_thread.load(Ordering::Relaxed)));
         // SAFETY: By `Self::migrate`'s safety contract, an active `ChainLockTransaction` is
         // registered on this CPU, and `clt_token` is stack-local and does not outlive that active
         // transaction.
@@ -875,20 +990,20 @@ impl Vcpu {
 
         match stage {
             MigrateStage::Save => {
-                // SAFETY: `self.last_cpu` is guarded by `self.thread`'s lock, which `proof` proves
-                // is held exclusively.
+                // SAFETY: `last_cpu` is guarded by `vcpu_thread`'s lock, which `proof` proves is
+                // held exclusively.
                 unsafe {
-                    *self.last_cpu.get_mut(proof.token_mut()) = INVALID_CPU;
+                    *last_cpu.get_mut(proof.token_mut()) = INVALID_CPU;
                 }
             }
             MigrateStage::Restore => {
                 // After thread migration, update the `last_cpu` for `Vcpu::interrupt()`.
-                // SAFETY: `self.last_cpu` is guarded by `self.thread`'s lock (`proof`).
-                debug_assert!(unsafe { *self.last_cpu.get(proof.token()) } == INVALID_CPU);
+                // SAFETY: `last_cpu` is guarded by `vcpu_thread`'s lock (`proof`).
+                debug_assert!(unsafe { *last_cpu.get(proof.token()) } == INVALID_CPU);
                 let new_cpu = proof.scheduler_state().last_cpu();
-                // SAFETY: `self.last_cpu` is guarded by `self.thread`'s lock (`proof`).
+                // SAFETY: `last_cpu` is guarded by `vcpu_thread`'s lock (`proof`).
                 unsafe {
-                    *self.last_cpu.get_mut(proof.token_mut()) = new_cpu;
+                    *last_cpu.get_mut(proof.token_mut()) = new_cpu;
                 }
             }
             MigrateStage::Exiting => {
@@ -897,7 +1012,7 @@ impl Vcpu {
                 // across `MigrateStage::Exiting` with interrupts disabled, and no conflicting
                 // borrows of the list lock exist (the returned token is dropped immediately).
                 let _ = unsafe { Thread::get_list_lock().assert_held() };
-                self.thread.store(ptr::null_mut(), Ordering::Relaxed);
+                vcpu_thread.store(ptr::null_mut(), Ordering::Relaxed);
             }
         }
     }
@@ -992,17 +1107,18 @@ impl Vcpu {
         let traps = self.guest().traps();
         let arch_aspace = gpa.arch_aspace();
         let vttbr = arm64_vttbr(arch_aspace.arch_asid(), arch_aspace.arch_table_phys().0 as u64);
-        // `self.el2_state` was allocated in `Vcpu::create` and points to a valid, page-aligned
-        // `El2State`. We keep raw pointers to `el2_state` and `ich_state` (and re-project
-        // `guest_state` from `el2_state` inside the loop) so no Rust reference aliases assembly
-        // mutations across `arm64_el2_enter`.
-        let el2_state = self.el2_state.get();
-        // SAFETY: `el2_state` is non-null, page-aligned, and points within a single live
-        // `page::SIZE` allocation (`self.el2_state` from `Vcpu::create`, with
-        // `size_of::<El2State>() <= page::SIZE`), so `&raw mut (*el2_state).ich_state` lies in
-        // bounds of that allocation without address-space wraparound.
+        // `self.el2_state` is stored inline inside this wired, kernel-heap-resident `Vcpu`,
+        // initialized in `Vcpu::create`, and `MAX_CACHE_LINE`-aligned. We keep raw pointers to
+        // `el2_state` and `ich_state` (and re-project `guest_state` from `el2_state` inside the
+        // loop) so no Rust reference aliases assembly mutations across `arm64_el2_enter`.
+        let el2_state = self.el2_state_ptr();
+        // SAFETY: By `Vcpu::el2_state_ptr`'s `# Safety-usable invariant`, `el2_state` is non-null,
+        // `MAX_CACHE_LINE`-aligned (`>= align_of::<El2State>()`), and points to `self.el2_state`'s
+        // live, initialized `El2State` (`size_of::<El2State>()` bytes within `self`'s single
+        // allocation) with `UnsafeCell` read/write provenance valid for `&self`, so
+        // `&raw mut (*el2_state).ich_state` lies in bounds without address-space wraparound.
         let ich_state = NonNull::new(unsafe { &raw mut (*el2_state).ich_state })
-            .expect("ich_state pointer within allocated El2State must be non-null");
+            .expect("ich_state pointer within inline El2State must be non-null");
 
         let mut status;
         loop {
@@ -1015,13 +1131,16 @@ impl Vcpu {
                 return Err(err);
             }
 
-            // SAFETY: `_in_use` guarantees non-reentrant execution on `self.thread` with exclusive
-            // access to `el2_state`, whose `guest_state` field is a valid, 16-byte-aligned
-            // `GuestState` inside the page-aligned `el2_state`.
+            // SAFETY: By `Vcpu::el2_state_ptr`'s `# Safety-usable invariant`, `el2_state` points
+            // to `self.el2_state`'s live, initialized, `MAX_CACHE_LINE`-aligned `El2State` with
+            // `UnsafeCell` provenance valid for `&self`. `_in_use` guarantees non-reentrant
+            // execution on `self.thread` with exclusive access, so `guest_state` is a valid,
+            // 16-byte-aligned `GuestState` with no conflicting mutable borrow.
             timer_maybe_interrupt(unsafe { &(*el2_state).guest_state }, &self.gich_state);
-            // SAFETY: `_in_use` guarantees non-reentrant execution on `self.thread` with exclusive
-            // access to `ich_state`, which points to a valid, 8-byte-aligned `IchState` inside the
-            // page-aligned `el2_state`.
+            // SAFETY: `ich_state` was projected from `el2_state` (satisfying
+            // `Vcpu::el2_state_ptr`'s `# Safety-usable invariant`), and `_in_use` guarantees
+            // non-reentrant execution on `self.thread` with exclusive access to the valid,
+            // 8-byte-aligned `IchState`.
             let ich_state_ref = unsafe { &mut *ich_state.as_ptr() };
             // SAFETY: `_in_use` (`Acquire` paired with prior `Release` in `VcpuInUseGuard::drop`)
             // enforces exclusive, non-concurrent `happens-before`-ordered access to
@@ -1072,10 +1191,12 @@ impl Vcpu {
                 // `HCR_EL2.{E2H,TGE,RW,VM}` across `vmexit_handler` (per `vmexit_handler`'s
                 // safety postconditions), `spsr_el2` encodes a valid lower AArch64 exception
                 // level (`EL0t`, `EL1t`, or `EL1h`, initialized in `Vcpu::create` and preserved
-                // by `Vcpu::write_state`, `el2.S`, and `vmexit_handler`), and `el2_state` is a
-                // live, page-aligned allocation (`>= align_of::<El2State>()`) of
-                // `size_of::<El2State>()` readable/writable bytes accessed exclusively under
-                // `_in_use` with no live Rust references.
+                // by `Vcpu::write_state`, `el2.S`, and `vmexit_handler`), and by
+                // `Vcpu::el2_state_ptr`'s `# Safety-usable invariant`, `el2_state` is non-null,
+                // `MAX_CACHE_LINE`-aligned (`>= align_of::<El2State>()`), and points to the live,
+                // initialized, wired kernel-heap `El2State` (`size_of::<El2State>()` bytes with
+                // `UnsafeCell` read/write provenance valid for `&self`), accessed exclusively
+                // under `_in_use` with no live Rust references.
                 status = unsafe { arm64_el2_enter(vttbr, el2_state, hcr) };
                 guest_stats_inc!(vm_exits);
             }
@@ -1091,12 +1212,13 @@ impl Vcpu {
             // provenance is fresh after assembly writes through `el2_state`, and materialize it
             // once for the remainder of this loop iteration (no `arm64_el2_enter` or `AutoGich`
             // runs until the next iteration).
-            // SAFETY: `_in_use` guarantees exclusive access on `self.thread` to `el2_state`
-            // (allocated in `Vcpu::create` as a valid, page-aligned `El2State`),
-            // `(*el2_state).guest_state` projects a non-null, `align_of::<GuestState>()` (16-byte)
-            // aligned place to the live, initialized `GuestState` field with fresh provenance,
-            // and `guest_state` is disjoint from `ich_state_ref` (`&IchState`) with no other live
-            // Rust references.
+            // SAFETY: By `Vcpu::el2_state_ptr`'s `# Safety-usable invariant`, `el2_state` is
+            // non-null, `MAX_CACHE_LINE`-aligned, and points to `self.el2_state`'s live,
+            // initialized `El2State` with `UnsafeCell` read/write provenance valid for `&self`.
+            // `_in_use` guarantees exclusive access on `self.thread`, `(*el2_state).guest_state`
+            // projects a non-null, `align_of::<GuestState>()` (16-byte) aligned place with fresh
+            // provenance, and `guest_state` is disjoint from `ich_state_ref` (`&IchState`) with no
+            // other live Rust references.
             let guest_state = unsafe { &mut (*el2_state).guest_state };
             match status {
                 Err(Status::NEXT) => {
@@ -1163,11 +1285,13 @@ impl Vcpu {
     pub fn read_state(&self) -> Result<zx_vcpu_state_t, Status> {
         let _in_use = self.enter_our_thread(current_get())?;
 
-        // SAFETY: `_in_use` guarantees non-reentrant execution on `self.thread`, so no concurrent
+        // SAFETY: By `Vcpu::el2_state_ptr`'s `# Safety-usable invariant`, the returned pointer is
+        // non-null, `MAX_CACHE_LINE`-aligned (`>= align_of::<El2State>()`), and points to
+        // `self.el2_state`'s live, initialized `El2State` with `UnsafeCell` provenance valid for
+        // `&self`. `_in_use` guarantees non-reentrant execution on `self.thread`, so no concurrent
         // call can execute `enter`, `read_state`, or `write_state`, giving shared access to
-        // `self.el2_state`, which was allocated and initialized in `Vcpu::create` (so
-        // `self.el2_state.get()` returns a non-null, page-aligned pointer to a valid `El2State`).
-        let guest_state = unsafe { &(*self.el2_state.get()).guest_state };
+        // `guest_state`.
+        let guest_state = unsafe { &(*self.el2_state_ptr()).guest_state };
         let mut state = zx_vcpu_state_t::default();
         state.x = guest_state.x;
         state.sp = guest_state.system_state.sp_el1;
@@ -1185,11 +1309,13 @@ impl Vcpu {
     pub fn write_state(&self, state: &zx_vcpu_state_t) -> Result<(), Status> {
         let _in_use = self.enter_our_thread(current_get())?;
 
-        // SAFETY: `_in_use` guarantees non-reentrant execution on `self.thread`, so no concurrent
-        // call can execute `enter`, `read_state`, or `write_state`, giving exclusive access to
-        // `self.el2_state`, which was allocated and initialized in `Vcpu::create` (so
-        // `self.el2_state.get()` returns a non-null, page-aligned pointer to a valid `El2State`).
-        let guest_state = unsafe { &mut (*self.el2_state.get()).guest_state };
+        // SAFETY: By `Vcpu::el2_state_ptr`'s `# Safety-usable invariant`, the returned pointer is
+        // non-null, `MAX_CACHE_LINE`-aligned (`>= align_of::<El2State>()`), and points to
+        // `self.el2_state`'s live, initialized `El2State` with `UnsafeCell` read/write provenance
+        // valid for `&self`. `_in_use` guarantees non-reentrant execution on `self.thread`, so no
+        // concurrent call can execute `enter`, `read_state`, or `write_state`, giving exclusive
+        // access to `guest_state`.
+        let guest_state = unsafe { &mut (*self.el2_state_ptr()).guest_state };
         guest_state.x = state.x;
         guest_state.system_state.sp_el1 = state.sp;
         guest_state.system_state.spsr_el2 =
@@ -1482,11 +1608,16 @@ mod tests {
             expect_true!(read_back.x == written.x);
             expect_eq!(read_back.sp, written.sp);
             expect_eq!(read_back.cpsr, 0xa000_0000);
+            // Inline `El2State` must be `MAX_CACHE_LINE`-aligned on the kernel heap (exceeding the
+            // 16-byte alignment required by `ldp`/`stp q0, q1` in `el2.S`).
+            expect_true!(vcpu.el2_state_ptr().addr().is_multiple_of(MAX_CACHE_LINE));
             // Internal EL1h + DAIF mode bits in `spsr_el2` must remain intact.
-            // SAFETY: `vcpu.el2_state` was allocated and initialized in `Vcpu::create`, and this
-            // test executes sequentially on `vcpu`'s bound thread with no concurrent mutable borrow
-            // of `vcpu.el2_state`, so `vcpu.el2_state.get()` is non-null, page-aligned, and valid.
-            let spsr_el2 = unsafe { (*vcpu.el2_state.get()).guest_state.system_state.spsr_el2 };
+            // SAFETY: By `Vcpu::el2_state_ptr`'s `# Safety-usable invariant`, the returned pointer
+            // is non-null, `MAX_CACHE_LINE`-aligned, and points to `vcpu.el2_state`'s live,
+            // initialized `El2State` with `UnsafeCell` provenance valid for `&vcpu`; this test
+            // executes sequentially on `vcpu`'s bound thread with no concurrent mutable borrow of
+            // `vcpu.el2_state`.
+            let spsr_el2 = unsafe { (*vcpu.el2_state_ptr()).guest_state.system_state.spsr_el2 };
             expect_eq!(spsr_el2, 0xa000_0000 | SPSR_DAIF | SPSR_EL1H);
 
             // Calling `enter`, `read_state`, or `write_state` from another thread must return

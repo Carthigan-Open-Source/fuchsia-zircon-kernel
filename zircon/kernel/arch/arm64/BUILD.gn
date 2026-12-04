@@ -150,8 +150,9 @@ if (toolchain_environment == "kernel.phys" ||
   library_headers("headers") {
     headers = []
     public_deps = [
-      # <arch/arm64/hypervisor/el2_state.h> has #include <lib/page/size.h>
-      "//zircon/kernel/lib/page:headers",
+      # <arch/arm64/hypervisor/el2_state.h> has #include
+      # <lib/arch/arm64/system-asm.h>
+      "//zircon/kernel/lib/arch:headers",
     ]
   }
 

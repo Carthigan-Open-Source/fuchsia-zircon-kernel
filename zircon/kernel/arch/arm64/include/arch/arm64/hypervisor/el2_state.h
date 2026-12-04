@@ -101,7 +101,6 @@
 
 #ifndef __ASSEMBLER__
 
-#include <lib/page/size.h>
 #include <stddef.h>
 #include <zircon/types.h>
 
@@ -191,7 +190,13 @@ struct El2State {
   IchState ich_state;
 };
 
-static_assert(sizeof(El2State) <= kPageSize);
+// `el2.S` passes these offsets directly as 12-bit unsigned immediates to
+// `add`/`sub` instructions (`0..4096`).
+static_assert(GS_FP_STATE < 4096);
+static_assert(GS_SYSTEM_STATE < 4096);
+static_assert(HS_XREGS < 4096);
+static_assert(HS_FP_STATE < 4096);
+static_assert(HS_SYSTEM_STATE < 4096);
 
 static_assert(offsetof(FpState, q) == FS_Q0);
 static_assert(offsetof(FpState, q[FS_NUM_REGS - 1]) == FS_Q(FS_NUM_REGS - 1));

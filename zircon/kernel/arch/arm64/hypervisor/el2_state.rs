@@ -275,7 +275,7 @@ static_assert!(offset_of!(IchState, elrsr) == bindings::IS_ELRSR as usize);
 static_assert!(offset_of!(IchState, apr) == bindings::IS_AP0R0 as usize);
 static_assert!(offset_of!(IchState, lr) == bindings::kIsLr0Offset);
 
-/// Complete page-resident EL2 guest/host/GICH context (`struct El2State` in `el2_state.h`).
+/// Complete EL2 guest/host/GICH context (`struct El2State` in `el2_state.h`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Zeroable)]
 pub struct El2State {
@@ -289,7 +289,7 @@ pub struct El2State {
     pub ich_state: IchState,
 }
 
-static_assert!(size_of::<El2State>() <= page::SIZE);
+static_assert!(size_of::<El2State>() == 2352);
 static_assert!(align_of::<El2State>() == 16);
 static_assert!(offset_of!(El2State, resume) == bindings::ES_RESUME as usize);
 static_assert!(offset_of!(El2State, guest_state.x) == bindings::GS_X0 as usize);
