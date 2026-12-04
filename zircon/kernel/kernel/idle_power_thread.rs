@@ -2025,12 +2025,16 @@ crate::console::static_command!(
 #[cfg(ktest)]
 #[unittest::suite(name = "idle_power_thread_rust")]
 mod tests {
+    use crate::arch_rs::set_blocking_disallowed;
     use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority, sleep_relative};
     use core::ffi::CStr;
     use handoff::{Optional, PhysHandoff};
     #[cfg(target_arch = "aarch64")]
     use unittest::expect_ne;
-    use unittest::{expect_eq, expect_false, expect_ge, expect_le, expect_true, unwrap_ok};
+    use unittest::{
+        assert_eq, assert_true, expect_eq, expect_false, expect_ge, expect_le, expect_ok,
+        expect_true, unwrap_ok, unwrap_some,
+    };
     use zx_types::ZX_TIME_INFINITE_PAST;
 
     /// Whether physboot identified the board as Iris via `ZBI_TYPE_PLATFORM_ID`.
@@ -2241,5 +2245,176 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Verifies that waking the boot CPU mid `Active`-to-`Suspend` signals completion.
+    #[test]
+    fn wake_during_boot_cpu_active_to_suspend_signals_completion() {
+        // Covers the `wake_boot_cpu` half of the fix for https://fxbug.dev/591094062.
+        //
+        // Verifies that a wake event that arrives after `transition_from_to` has requested the
+        // boot CPU's `Active`-to-`Suspend` transition, but before the boot CPU's idle/power thread
+        // has observed the request, causes the idle/power thread to signal completion.
+        //
+        // `wake_boot_cpu` used to move the boot CPU directly from `(Active, Suspend)` to the
+        // stable `(Wakeup, Wakeup)` state. The idle/power thread then saw no transition to
+        // complete, so it never signaled `complete`, and `suspend_all_active` blocked in
+        // `transition_from_to` until its 1 minute suspend timeout expired. `wake_boot_cpu` now
+        // redirects the transition to `(Active, Wakeup)`, which the idle/power thread completes and
+        // signals.
+        //
+        // The race is reproduced deterministically on the boot CPU: with interrupts and preemption
+        // disabled, the test performs the first half of `transition_from_to` (clearing `complete`
+        // and requesting the `Active`-to-`Suspend` transition) and then calls `wake_boot_cpu`, so
+        // the idle/power thread cannot run until after the wake event.
+        //
+        // TODO(https://fxbug.dev/591094062): Cover the other half of the fix: the branch in `run`
+        // that completes `(Active, Wakeup)` when the idle/power thread's compare-exchange from
+        // `(Active, Suspend)` loses to a wake event. Because interrupts and preemption are disabled
+        // on the boot CPU here, the idle/power thread only ever observes `(Active, Wakeup)` and
+        // takes the direct path. That branch is only reachable from a wake event on a non-boot CPU
+        // racing the idle/power thread's load and compare-exchange.
+
+        // How long to wait for the idle/power thread to complete the redirected transition. Well
+        // below the 1 minute suspend timeout, but long enough to tolerate slow emulators.
+        const COMPLETION_TIMEOUT: DurationMono = DurationMono(zx_sec(10));
+
+        // Hold `TransitionLock` so that no suspend operation runs concurrently. This guarantees
+        // that nothing else transitions the boot CPU, and that `SYSTEM_SUSPEND_STATE_SUSPENDED_BIT`
+        // is clear, so no wake event can claim it and call `wake_boot_cpu` concurrently with the
+        // call below.
+        ksync::lock!(let _guard = TransitionLock::get().lock_lock());
+
+        // Run on the boot CPU, so that disabling interrupts and preemption below keeps the boot
+        // CPU's idle/power thread from observing the requested transition before the wake event.
+        // SAFETY: Called from normal thread context with no spinlocks held.
+        let previous_affinity =
+            unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(BOOT_CPU_ID)) };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Runs when `_restore_affinity` is dropped, in normal thread context with no
+            // spinlocks held (`TransitionLock` is a mutex).
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+        });
+        assert_eq!(BOOT_CPU_ID, curr_cpu_num());
+
+        // SAFETY: `BOOT_CPU_ID` is `0`, and `PerCpu::processor_count()` is initialized to a
+        // non-zero count during early boot before kernel unit tests run.
+        let boot_idle_power_thread = &unsafe { PerCpu::get(BOOT_CPU_ID) }.idle_power_thread;
+
+        let print_state = |label: &str, state: StateMachine| {
+            kprintln!(
+                "{:s}: current={:s} target={:s}",
+                label,
+                state.current.as_str(),
+                state.target.as_str()
+            );
+        };
+
+        // `Acquire` synchronizes with state updates on the boot CPU.
+        let initial_state = boot_idle_power_thread.state.load(Ordering::Acquire);
+        if initial_state != StateMachine::ACTIVE {
+            print_state("Unexpected initial boot CPU state", initial_state);
+        }
+        assert_true!(initial_state == StateMachine::ACTIVE);
+
+        let (wake_result, state_after_wake) = {
+            let _preempt_disabled = AutoPreemptDisabler::new();
+            let _interrupt_disable = InterruptDisableGuard::new();
+
+            // `wake_boot_cpu` requires blocking to be disallowed, like the wake event trigger path
+            // (see `WakeEvent::trigger_locked`).
+            let was_blocking_disallowed = blocking_disallowed();
+            set_blocking_disallowed(true);
+            let _restore_blocking_disallowed =
+                zr::defer(move || set_blocking_disallowed(was_blocking_disallowed));
+
+            // Perform the first half of `transition_from_to(State::Active, State::Suspend, ..)`:
+            // clear any stale completion signal and request the transition.
+            let _ = boot_idle_power_thread.complete.unsignal();
+            let mut expected = StateMachine::ACTIVE;
+            if boot_idle_power_thread
+                .compare_exchange_state(&mut expected, StateMachine::ACTIVE_TO_SUSPEND)
+            {
+                // SAFETY: The current `Thread` is initialized, and interrupts, preemption, and
+                // blocking are disabled on the calling CPU. The test does not claim
+                // `SYSTEM_SUSPEND_STATE_SUSPENDED_BIT`, but holding `TransitionLock` keeps the bit
+                // clear, so no wake event can claim it and call `wake_boot_cpu` concurrently or
+                // later, which is the guarantee the claim provides.
+                let wake_result = unsafe { IdlePowerThread::wake_boot_cpu() };
+
+                // `Acquire` synchronizes with state updates on the boot CPU.
+                let state_after_wake = boot_idle_power_thread.state.load(Ordering::Acquire);
+                if state_after_wake == StateMachine::ACTIVE_TO_SUSPEND {
+                    // Withdraw the request so that a regression fails the test instead of
+                    // suspending the boot CPU with no resume timer or wake event set up once
+                    // preemption is re-enabled. The check of `state_after_wake` below still
+                    // reports the failure.
+                    let mut expected = StateMachine::ACTIVE_TO_SUSPEND;
+                    let _ = boot_idle_power_thread
+                        .compare_exchange_state(&mut expected, StateMachine::ACTIVE);
+                }
+                (Some(wake_result), state_after_wake)
+            } else {
+                (None, expected)
+            }
+            // Blocking is allowed again and interrupts and preemption are re-enabled here, letting
+            // the boot CPU's idle/power thread run (`wake_boot_cpu` pended a preemption on the
+            // boot CPU).
+        };
+
+        // Return the boot CPU to `Active` however the test exits, as `suspend_all_active` does
+        // after a canceled suspend, so that a failure does not break later suspend tests. If the
+        // idle/power thread has not completed the redirected transition yet (e.g. the wait below
+        // timed out), give it a chance to do so first.
+        let _restore_boot_cpu_state = zr::defer(move || {
+            let restore_deadline = Deadline::after_mono(COMPLETION_TIMEOUT, TimerSlack::none());
+            loop {
+                let mut expected = StateMachine::WAKEUP;
+                if boot_idle_power_thread
+                    .compare_exchange_state(&mut expected, StateMachine::ACTIVE)
+                    || expected == StateMachine::ACTIVE
+                {
+                    break;
+                }
+                if expected != StateMachine::ACTIVE_TO_WAKEUP
+                    || current_mono_time().0 >= restore_deadline.when().0
+                {
+                    print_state("Failed to restore boot CPU to Active", expected);
+                    break;
+                }
+                let _ = sleep_relative(DurationMono(zx_msec(1)));
+            }
+        });
+
+        if wake_result.is_none() {
+            print_state("Failed to request Active-to-Suspend", state_after_wake);
+        }
+        let wake_result = unwrap_some!(wake_result);
+
+        // The wake event aborted the boot CPU's suspend, and the transition was redirected to
+        // `Wakeup` rather than completed by `wake_boot_cpu` itself.
+        expect_eq!(WakeResult::SuspendAborted, wake_result);
+        if state_after_wake != StateMachine::ACTIVE_TO_WAKEUP {
+            print_state("Unexpected boot CPU state after wake", state_after_wake);
+        }
+        expect_true!(state_after_wake == StateMachine::ACTIVE_TO_WAKEUP);
+
+        // Wait for the idle/power thread to complete the redirected transition and signal
+        // completion, as `transition_from_to` does.
+        let deadline = Deadline::after_mono(COMPLETION_TIMEOUT, TimerSlack::none());
+        let wait_status = boot_idle_power_thread
+            .complete
+            .wait_deadline(InstantMono(deadline.when().0), Interruptible::No);
+        expect_ok!(wait_status, "idle/power thread did not signal completion");
+
+        // After completion is signaled, `transition_from_to` observes `target != Suspend` and
+        // returns `Status::CANCELED` with `starting_state` set to the current state, which
+        // `suspend_all_active` asserts is `State::Wakeup`.
+        // `Acquire` synchronizes with the idle/power thread's state update before signaling.
+        let completed_state = boot_idle_power_thread.state.load(Ordering::Acquire);
+        if completed_state != StateMachine::WAKEUP {
+            print_state("Unexpected boot CPU state after completion", completed_state);
+        }
+        expect_true!(completed_state == StateMachine::WAKEUP);
     }
 }
