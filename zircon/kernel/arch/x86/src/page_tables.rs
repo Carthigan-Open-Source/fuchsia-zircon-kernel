@@ -3158,12 +3158,14 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                 for i in start..=end {
                     // Relaxed suffices: exclusive teardown under `self.lock`.
                     let entry = table[i].load(Ordering::Relaxed);
+                    // LINT.IfChange(x86_pt_destroy)
                     debug_assert!(
                         !is_page_present(entry),
                         "destroy() called on page table with entry {entry:#x} still present at \
                          index {i}; aspace size: {size}, is_shared: {}",
                         self.is_shared()
                     );
+                    // LINT.ThenChange(//tools/testing/tefmocheck/check-configs.yaml:x86_pt_destroy)
                 }
             }
         }
