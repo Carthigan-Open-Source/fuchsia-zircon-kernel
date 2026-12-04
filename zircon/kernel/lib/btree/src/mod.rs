@@ -153,15 +153,88 @@
 
 #![deny(missing_docs)]
 
-// Kernel-only global node slabs; host builds of this library supply their own allocators.
 #[cfg(is_kernel)]
 mod global_slab_allocator;
+#[cfg(is_kernel)]
+pub use global_slab_allocator::GlobalSlabAllocator;
 mod node;
 mod tree;
 mod util;
 
-pub use tree::{
-    BTree, Cursor, CursorMut, DEFAULT_DATA_BITS, DEFAULT_NODE_SIZE, Iter, IterMut, LeafAction,
-    SubtreeAction, Utilization,
-};
+#[cfg(not(is_kernel))]
+pub use tree::{BTree, Cursor, CursorMut, Iter, IterMut};
+pub use tree::{DEFAULT_DATA_BITS, DEFAULT_NODE_SIZE, LeafAction, SubtreeAction, Utilization};
 pub use util::{Allocator, InsertError, Key, NoopObserver, Observer};
+
+/// A dense ordered container with inline owned values and fallible node allocation, defaulting to
+/// [`NoopObserver`] and [`GlobalSlabAllocator`].
+#[cfg(is_kernel)]
+pub type BTree<
+    K,
+    V,
+    O = NoopObserver,
+    A = GlobalSlabAllocator,
+    const NODE_SIZE: usize = DEFAULT_NODE_SIZE,
+    const VALIDATE: bool = false,
+    const PREV_DATA_BITS: usize = DEFAULT_DATA_BITS,
+    const NEXT_DATA_BITS: usize = DEFAULT_DATA_BITS,
+> = tree::BTree<K, V, O, A, NODE_SIZE, VALIDATE, PREV_DATA_BITS, NEXT_DATA_BITS>;
+
+/// A copyable shared cursor into a [`BTree`], defaulting to [`NoopObserver`] and
+/// [`GlobalSlabAllocator`].
+#[cfg(is_kernel)]
+pub type Cursor<
+    'a,
+    K,
+    V,
+    O = NoopObserver,
+    A = GlobalSlabAllocator,
+    const NODE_SIZE: usize = DEFAULT_NODE_SIZE,
+    const VALIDATE: bool = false,
+    const PREV_DATA_BITS: usize = DEFAULT_DATA_BITS,
+    const NEXT_DATA_BITS: usize = DEFAULT_DATA_BITS,
+> = tree::Cursor<'a, K, V, O, A, NODE_SIZE, VALIDATE, PREV_DATA_BITS, NEXT_DATA_BITS>;
+
+/// An exclusive cursor into a [`BTree`], defaulting to [`NoopObserver`] and
+/// [`GlobalSlabAllocator`].
+#[cfg(is_kernel)]
+pub type CursorMut<
+    'a,
+    K,
+    V,
+    O = NoopObserver,
+    A = GlobalSlabAllocator,
+    const NODE_SIZE: usize = DEFAULT_NODE_SIZE,
+    const VALIDATE: bool = false,
+    const PREV_DATA_BITS: usize = DEFAULT_DATA_BITS,
+    const NEXT_DATA_BITS: usize = DEFAULT_DATA_BITS,
+> = tree::CursorMut<'a, K, V, O, A, NODE_SIZE, VALIDATE, PREV_DATA_BITS, NEXT_DATA_BITS>;
+
+/// A double-ended shared iterator over a [`BTree`], defaulting to [`NoopObserver`] and
+/// [`GlobalSlabAllocator`].
+#[cfg(is_kernel)]
+pub type Iter<
+    'a,
+    K,
+    V,
+    O = NoopObserver,
+    A = GlobalSlabAllocator,
+    const NODE_SIZE: usize = DEFAULT_NODE_SIZE,
+    const VALIDATE: bool = false,
+    const PREV_DATA_BITS: usize = DEFAULT_DATA_BITS,
+    const NEXT_DATA_BITS: usize = DEFAULT_DATA_BITS,
+> = tree::Iter<'a, K, V, O, A, NODE_SIZE, VALIDATE, PREV_DATA_BITS, NEXT_DATA_BITS>;
+
+/// A double-ended mutable iterator over an unaugmented [`BTree`], defaulting to
+/// [`GlobalSlabAllocator`].
+#[cfg(is_kernel)]
+pub type IterMut<
+    'a,
+    K,
+    V,
+    A = GlobalSlabAllocator,
+    const NODE_SIZE: usize = DEFAULT_NODE_SIZE,
+    const VALIDATE: bool = false,
+    const PREV_DATA_BITS: usize = DEFAULT_DATA_BITS,
+    const NEXT_DATA_BITS: usize = DEFAULT_DATA_BITS,
+> = tree::IterMut<'a, K, V, A, NODE_SIZE, VALIDATE, PREV_DATA_BITS, NEXT_DATA_BITS>;

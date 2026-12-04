@@ -42,6 +42,10 @@ if (toolchain_environment == "kernel") {
       "//zircon/kernel/lib/init:init_rust",
       "//zircon/system/ulib/fbl/rust:fbl",
     ]
+    test_deps = [
+      "//src/lib/kalloc",
+      "//zircon/kernel/lib/unittest:unittest-rs",
+    ]
   }
 } else if (is_host) {
   rustc_test("btree-rs_test") {

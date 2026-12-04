@@ -63,8 +63,8 @@ pub const DEFAULT_DATA_BITS: usize = 5;
 pub struct BTree<
     K: Key,
     V,
+    O: Observer<K, V>,
     A: Allocator,
-    O: Observer<K, V> = NoopObserver,
     const NODE_SIZE: usize = DEFAULT_NODE_SIZE,
     const VALIDATE: bool = false,
     const PREV_DATA_BITS: usize = DEFAULT_DATA_BITS,
@@ -100,13 +100,13 @@ pub struct BTree<
 unsafe impl<
     K: Key + Send,
     V: Send,
-    A: Allocator + Send,
     O: Observer<K, V>,
+    A: Allocator + Send,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> Send for BTree<K, V, A, O, N, C, PB, NB>
+> Send for BTree<K, V, O, A, N, C, PB, NB>
 where
     O::State: Send,
 {
@@ -116,13 +116,13 @@ where
 unsafe impl<
     K: Key + Sync,
     V: Sync,
-    A: Allocator + Sync,
     O: Observer<K, V>,
+    A: Allocator + Sync,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> Sync for BTree<K, V, A, O, N, C, PB, NB>
+> Sync for BTree<K, V, O, A, N, C, PB, NB>
 where
     O::State: Sync,
 {
@@ -171,13 +171,13 @@ impl<const NODE_SIZE: usize> Utilization<NODE_SIZE> {
 impl<
     K: Key,
     V,
-    A: Allocator,
     O: Observer<K, V>,
+    A: Allocator,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> BTree<K, V, A, O, N, C, PB, NB>
+> BTree<K, V, O, A, N, C, PB, NB>
 {
     /// Creates an empty tree that allocates its nodes from `allocator`. A key, value and state
     /// layout that the node packing cannot represent, or a `NODE_SIZE` that the allocator does not
@@ -201,45 +201,45 @@ impl<
     }
     /// Returns a cursor to the first item, or `end()` if the tree is empty.
     #[inline]
-    pub fn first(&self) -> Cursor<'_, K, V, A, O, N, C, PB, NB> {
+    pub fn first(&self) -> Cursor<'_, K, V, O, A, N, C, PB, NB> {
         Cursor { tree: self, pos: self.first_position() }
     }
     /// Returns a cursor to the last item, or `end()` if the tree is empty.
     #[inline]
-    pub fn last(&self) -> Cursor<'_, K, V, A, O, N, C, PB, NB> {
+    pub fn last(&self) -> Cursor<'_, K, V, O, A, N, C, PB, NB> {
         Cursor { tree: self, pos: self.last_position() }
     }
     /// Returns the past-the-end cursor. It names no item; `move_prev` from it reaches the last
     /// item.
     #[inline]
-    pub fn end(&self) -> Cursor<'_, K, V, A, O, N, C, PB, NB> {
+    pub fn end(&self) -> Cursor<'_, K, V, O, A, N, C, PB, NB> {
         Cursor { tree: self, pos: self.end_position() }
     }
     /// As [`first`](Self::first), with an exclusive cursor.
     #[inline]
-    pub fn first_mut(&mut self) -> CursorMut<'_, K, V, A, O, N, C, PB, NB> {
+    pub fn first_mut(&mut self) -> CursorMut<'_, K, V, O, A, N, C, PB, NB> {
         let pos = self.first_position();
         CursorMut { tree: self, pos }
     }
     /// As [`last`](Self::last), with an exclusive cursor.
     #[inline]
-    pub fn last_mut(&mut self) -> CursorMut<'_, K, V, A, O, N, C, PB, NB> {
+    pub fn last_mut(&mut self) -> CursorMut<'_, K, V, O, A, N, C, PB, NB> {
         let pos = self.last_position();
         CursorMut { tree: self, pos }
     }
     /// As [`end`](Self::end), with an exclusive cursor.
     #[inline]
-    pub fn end_mut(&mut self) -> CursorMut<'_, K, V, A, O, N, C, PB, NB> {
+    pub fn end_mut(&mut self) -> CursorMut<'_, K, V, O, A, N, C, PB, NB> {
         let pos = self.end_position();
         CursorMut { tree: self, pos }
     }
     /// Return a cursor to the item whose key is exactly `key`, or `end()` if no such item.
-    pub fn find(&self, key: &K) -> Cursor<'_, K, V, A, O, N, C, PB, NB> {
+    pub fn find(&self, key: &K) -> Cursor<'_, K, V, O, A, N, C, PB, NB> {
         Cursor { tree: self, pos: self.find_position(key) }
     }
     /// Return a cursor to the first item whose key is greater than or equal to `key`, or `end()`
     /// if no such item.
-    pub fn lower_bound(&self, key: &K) -> Cursor<'_, K, V, A, O, N, C, PB, NB> {
+    pub fn lower_bound(&self, key: &K) -> Cursor<'_, K, V, O, A, N, C, PB, NB> {
         let mut pos = self.upper_bound_slot_internal(key, None, None);
         // In the case where the key exists we may have overshot with upper_bound, so check the
         // previous slot (if it exists).
@@ -257,7 +257,7 @@ impl<
     }
     /// Return a cursor to the first item whose key is strictly greater than `key`, or `end()` if
     /// no such item.
-    pub fn upper_bound(&self, key: &K) -> Cursor<'_, K, V, A, O, N, C, PB, NB> {
+    pub fn upper_bound(&self, key: &K) -> Cursor<'_, K, V, O, A, N, C, PB, NB> {
         let mut pos = self.upper_bound_slot_internal(key, None, None);
         // upper_bound_slot_internal may return an invalid index to a leaf node, in which case need
         // to update to make it valid. See the helper method for more details.
@@ -268,17 +268,17 @@ impl<
         Cursor { tree: self, pos }
     }
     /// As [`find`](Self::find), with an exclusive cursor.
-    pub fn find_mut(&mut self, key: &K) -> CursorMut<'_, K, V, A, O, N, C, PB, NB> {
+    pub fn find_mut(&mut self, key: &K) -> CursorMut<'_, K, V, O, A, N, C, PB, NB> {
         let pos = self.find_position(key);
         CursorMut { tree: self, pos }
     }
     /// As [`lower_bound`](Self::lower_bound), with an exclusive cursor.
-    pub fn lower_bound_mut(&mut self, key: &K) -> CursorMut<'_, K, V, A, O, N, C, PB, NB> {
+    pub fn lower_bound_mut(&mut self, key: &K) -> CursorMut<'_, K, V, O, A, N, C, PB, NB> {
         let pos = self.lower_bound(key).pos;
         CursorMut { tree: self, pos }
     }
     /// As [`upper_bound`](Self::upper_bound), with an exclusive cursor.
-    pub fn upper_bound_mut(&mut self, key: &K) -> CursorMut<'_, K, V, A, O, N, C, PB, NB> {
+    pub fn upper_bound_mut(&mut self, key: &K) -> CursorMut<'_, K, V, O, A, N, C, PB, NB> {
         let pos = self.upper_bound(key).pos;
         CursorMut { tree: self, pos }
     }
@@ -302,7 +302,7 @@ impl<
         &mut self,
         key: K,
         value: V,
-    ) -> Result<CursorMut<'_, K, V, A, O, N, C, PB, NB>, InsertError<V>> {
+    ) -> Result<CursorMut<'_, K, V, O, A, N, C, PB, NB>, InsertError<V>> {
         // SAFETY: `Item::new` makes a new leaf item owning `value`.
         let pos = self.mutate(|tree| unsafe { tree.insert_internal(Item::new(key, value)) })?;
         // Checks that the returned position is the one `find` gives for the key. This searches the
@@ -321,7 +321,7 @@ impl<
     }
     /// Returns a double-ended iterator over the items in key order.
     #[inline]
-    pub fn iter(&self) -> Iter<'_, K, V, A, O, N, C, PB, NB> {
+    pub fn iter(&self) -> Iter<'_, K, V, O, A, N, C, PB, NB> {
         Iter { tree: self, front: self.first_position(), end: self.end_position() }
     }
     /// Efficiently walks the tree, leveraging the augmented state at each node to potentially
@@ -341,7 +341,7 @@ impl<
     ) -> Result<(), E>
     where
         Subtree: FnMut(&'a O::State) -> Result<SubtreeAction, E>,
-        Leaf: FnMut(&'a O::State, Iter<'a, K, V, A, O, N, C, PB, NB>) -> Result<LeafAction, E>,
+        Leaf: FnMut(&'a O::State, Iter<'a, K, V, O, A, N, C, PB, NB>) -> Result<LeafAction, E>,
     {
         let Some(root) = self.root else {
             return Ok(());
@@ -503,7 +503,7 @@ impl<
 
     /// Detach before user code can run during a mutation. ManuallyDrop deliberately leaks on
     /// unwinding, since an interrupted bitwise transfer need not leave a traversable tree.
-    fn mutate<R>(&mut self, f: impl FnOnce(&mut BTree<K, V, &mut A, O, N, C, PB, NB>) -> R) -> R {
+    fn mutate<R>(&mut self, f: impl FnOnce(&mut BTree<K, V, O, &mut A, N, C, PB, NB>) -> R) -> R {
         let mut working =
             ManuallyDrop::new(BTree { root: self.root.take(), allocator: &mut self.allocator });
         let result = f(&mut working);
@@ -1726,13 +1726,13 @@ impl<
 impl<
     K: Key,
     V,
-    A: Allocator + Default,
     O: Observer<K, V>,
+    A: Allocator + Default,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> Default for BTree<K, V, A, O, N, C, PB, NB>
+> Default for BTree<K, V, O, A, N, C, PB, NB>
 {
     fn default() -> Self {
         Self::new(A::default())
@@ -1741,13 +1741,13 @@ impl<
 impl<
     K: Key,
     V,
-    A: Allocator,
     O: Observer<K, V>,
+    A: Allocator,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> Drop for BTree<K, V, A, O, N, C, PB, NB>
+> Drop for BTree<K, V, O, A, N, C, PB, NB>
 {
     fn drop(&mut self) {
         self.clear();
@@ -1756,13 +1756,13 @@ impl<
 impl<
     K: Key + fmt::Debug,
     V: fmt::Debug,
-    A: Allocator,
     O: Observer<K, V>,
+    A: Allocator,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> fmt::Debug for BTree<K, V, A, O, N, C, PB, NB>
+> fmt::Debug for BTree<K, V, O, A, N, C, PB, NB>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         /// Helper for dumping a tree. Is implemented via recursion, bounded by the tree's fixed
@@ -1834,14 +1834,14 @@ pub struct Cursor<
     'a,
     K: Key,
     V,
+    O: Observer<K, V>,
     A: Allocator,
-    O: Observer<K, V> = NoopObserver,
     const N: usize = DEFAULT_NODE_SIZE,
     const C: bool = false,
     const PB: usize = DEFAULT_DATA_BITS,
     const NB: usize = DEFAULT_DATA_BITS,
 > {
-    tree: &'a BTree<K, V, A, O, N, C, PB, NB>,
+    tree: &'a BTree<K, V, O, A, N, C, PB, NB>,
     pos: Location<K, V, O, N, C, PB, NB>,
 }
 /// An exclusive cursor that remains at the following item after removal.
@@ -1850,38 +1850,38 @@ pub struct CursorMut<
     'a,
     K: Key,
     V,
+    O: Observer<K, V>,
     A: Allocator,
-    O: Observer<K, V> = NoopObserver,
     const N: usize = DEFAULT_NODE_SIZE,
     const C: bool = false,
     const PB: usize = DEFAULT_DATA_BITS,
     const NB: usize = DEFAULT_DATA_BITS,
 > {
-    tree: &'a mut BTree<K, V, A, O, N, C, PB, NB>,
+    tree: &'a mut BTree<K, V, O, A, N, C, PB, NB>,
     pos: Location<K, V, O, N, C, PB, NB>,
 }
 impl<
     K: Key,
     V,
-    A: Allocator,
     O: Observer<K, V>,
+    A: Allocator,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> Copy for Cursor<'_, K, V, A, O, N, C, PB, NB>
+> Copy for Cursor<'_, K, V, O, A, N, C, PB, NB>
 {
 }
 impl<
     K: Key,
     V,
-    A: Allocator,
     O: Observer<K, V>,
+    A: Allocator,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> Clone for Cursor<'_, K, V, A, O, N, C, PB, NB>
+> Clone for Cursor<'_, K, V, O, A, N, C, PB, NB>
 {
     #[inline]
     fn clone(&self) -> Self {
@@ -1893,13 +1893,13 @@ impl<
     'a,
     K: Key,
     V,
-    A: Allocator,
     O: Observer<K, V>,
+    A: Allocator,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> Cursor<'a, K, V, A, O, N, C, PB, NB>
+> Cursor<'a, K, V, O, A, N, C, PB, NB>
 {
     /// Returns the key and value of the item the cursor names, or `None` if it names no item.
     #[inline]
@@ -1938,13 +1938,13 @@ impl<
     'a,
     K: Key,
     V,
-    A: Allocator,
     O: Observer<K, V>,
+    A: Allocator,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> CursorMut<'a, K, V, A, O, N, C, PB, NB>
+> CursorMut<'a, K, V, O, A, N, C, PB, NB>
 {
     /// Returns the key and value of the item the cursor names, or `None` if it names no item.
     #[inline]
@@ -1968,12 +1968,12 @@ impl<
     }
     /// Returns a shared cursor at the same position, borrowing this one.
     #[inline]
-    pub fn as_cursor(&self) -> Cursor<'_, K, V, A, O, N, C, PB, NB> {
+    pub fn as_cursor(&self) -> Cursor<'_, K, V, O, A, N, C, PB, NB> {
         Cursor { tree: self.tree, pos: self.pos }
     }
     /// Converts this cursor into a shared cursor at the same position, for the same lifetime.
     #[inline]
-    pub fn into_cursor(self) -> Cursor<'a, K, V, A, O, N, C, PB, NB> {
+    pub fn into_cursor(self) -> Cursor<'a, K, V, O, A, N, C, PB, NB> {
         Cursor { tree: self.tree, pos: self.pos }
     }
     /// Removes the item the cursor names and returns ownership of it. The cursor is left at the
@@ -2068,13 +2068,13 @@ macro_rules! cursor_methods {
         impl<
             K: Key,
             V,
-            A: Allocator,
             O: Observer<K, V>,
+            A: Allocator,
             const N: usize,
             const C: bool,
             const PB: usize,
             const NB: usize,
-        > $cursor<'_, K, V, A, O, N, C, PB, NB>
+        > $cursor<'_, K, V, O, A, N, C, PB, NB>
         {
             /// Returns whether the cursor names an item, as opposed to being at `end()`, before
             /// the first item, reset, or on an empty tree. A stale cursor cannot arise: the cursor
@@ -2082,7 +2082,7 @@ macro_rules! cursor_methods {
             #[inline]
             pub fn is_valid(&self) -> bool {
                 // SAFETY: The cursor's tree borrow keeps the leaf its position names live.
-                unsafe { BTree::<K, V, A, O, N, C, PB, NB>::position_valid(self.pos) }
+                unsafe { BTree::<K, V, O, A, N, C, PB, NB>::position_valid(self.pos) }
             }
             /// Returns the key of the item the cursor names, or `None` if it names no item.
             #[inline]
@@ -2140,13 +2140,13 @@ macro_rules! cursor_methods {
         impl<
             K: Key + fmt::Debug,
             V: fmt::Debug,
-            A: Allocator,
             O: Observer<K, V>,
+            A: Allocator,
             const N: usize,
             const C: bool,
             const PB: usize,
             const NB: usize,
-        > fmt::Debug for $cursor<'_, K, V, A, O, N, C, PB, NB>
+        > fmt::Debug for $cursor<'_, K, V, O, A, N, C, PB, NB>
         {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.debug_tuple(stringify!($cursor)).field(&self.get()).finish()
@@ -2161,16 +2161,16 @@ macro_rules! cursor_eq {
         impl<
             K: Key,
             V,
-            A: Allocator,
             O: Observer<K, V>,
+            A: Allocator,
             const N: usize,
             const C: bool,
             const PB: usize,
             const NB: usize,
-        > PartialEq<$right<'_, K, V, A, O, N, C, PB, NB>> for $left<'_, K, V, A, O, N, C, PB, NB>
+        > PartialEq<$right<'_, K, V, O, A, N, C, PB, NB>> for $left<'_, K, V, O, A, N, C, PB, NB>
         {
             #[inline]
-            fn eq(&self, other: &$right<'_, K, V, A, O, N, C, PB, NB>) -> bool {
+            fn eq(&self, other: &$right<'_, K, V, O, A, N, C, PB, NB>) -> bool {
                 self.pos == other.pos
             }
         }
@@ -2183,25 +2183,25 @@ cursor_eq!(CursorMut, CursorMut);
 impl<
     K: Key,
     V,
-    A: Allocator,
     O: Observer<K, V>,
+    A: Allocator,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> Eq for Cursor<'_, K, V, A, O, N, C, PB, NB>
+> Eq for Cursor<'_, K, V, O, A, N, C, PB, NB>
 {
 }
 impl<
     K: Key,
     V,
-    A: Allocator,
     O: Observer<K, V>,
+    A: Allocator,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> Eq for CursorMut<'_, K, V, A, O, N, C, PB, NB>
+> Eq for CursorMut<'_, K, V, O, A, N, C, PB, NB>
 {
 }
 
@@ -2210,14 +2210,14 @@ pub struct Iter<
     'a,
     K: Key,
     V,
+    O: Observer<K, V>,
     A: Allocator,
-    O: Observer<K, V> = NoopObserver,
     const N: usize = DEFAULT_NODE_SIZE,
     const C: bool = false,
     const PB: usize = DEFAULT_DATA_BITS,
     const NB: usize = DEFAULT_DATA_BITS,
 > {
-    tree: &'a BTree<K, V, A, O, N, C, PB, NB>,
+    tree: &'a BTree<K, V, O, A, N, C, PB, NB>,
     /// The half-open range [front, end). Both are normalized positions, so each item and the end
     /// sentinel have exactly one representation and the range is empty exactly when they are
     /// equal.
@@ -2229,17 +2229,17 @@ impl<
     'a,
     K: Key,
     V,
-    A: Allocator,
     O: Observer<K, V>,
+    A: Allocator,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> Iter<'a, K, V, A, O, N, C, PB, NB>
+> Iter<'a, K, V, O, A, N, C, PB, NB>
 {
     /// The next item from the front, or the tree's end once the iterator is exhausted.
     #[inline]
-    pub fn front_cursor(&self) -> Cursor<'a, K, V, A, O, N, C, PB, NB> {
+    pub fn front_cursor(&self) -> Cursor<'a, K, V, O, A, N, C, PB, NB> {
         // An exhausted range can still start at a valid item (a walk leaf's successor, or a range
         // consumed from the back), so it is replaced by the tree's end.
         let pos = if self.front == self.end { self.tree.end_position() } else { self.front };
@@ -2247,7 +2247,7 @@ impl<
     }
     /// The next item from the back, or the tree's end once the iterator is exhausted.
     #[inline]
-    pub fn back_cursor(&self) -> Cursor<'a, K, V, A, O, N, C, PB, NB> {
+    pub fn back_cursor(&self) -> Cursor<'a, K, V, O, A, N, C, PB, NB> {
         let pos = if self.front == self.end {
             self.tree.end_position()
         } else {
@@ -2264,13 +2264,13 @@ impl<
 impl<
     K: Key,
     V,
-    A: Allocator,
     O: Observer<K, V>,
+    A: Allocator,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> Clone for Iter<'_, K, V, A, O, N, C, PB, NB>
+> Clone for Iter<'_, K, V, O, A, N, C, PB, NB>
 {
     #[inline]
     fn clone(&self) -> Self {
@@ -2281,13 +2281,13 @@ impl<
     'a,
     K: Key,
     V,
-    A: Allocator,
     O: Observer<K, V>,
+    A: Allocator,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> Iterator for Iter<'a, K, V, A, O, N, C, PB, NB>
+> Iterator for Iter<'a, K, V, O, A, N, C, PB, NB>
 {
     type Item = (K, &'a V);
     #[inline]
@@ -2309,13 +2309,13 @@ impl<
 impl<
     K: Key,
     V,
-    A: Allocator,
     O: Observer<K, V>,
+    A: Allocator,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> DoubleEndedIterator for Iter<'_, K, V, A, O, N, C, PB, NB>
+> DoubleEndedIterator for Iter<'_, K, V, O, A, N, C, PB, NB>
 {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
@@ -2335,25 +2335,25 @@ impl<
 impl<
     K: Key,
     V,
-    A: Allocator,
     O: Observer<K, V>,
+    A: Allocator,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> core::iter::FusedIterator for Iter<'_, K, V, A, O, N, C, PB, NB>
+> core::iter::FusedIterator for Iter<'_, K, V, O, A, N, C, PB, NB>
 {
 }
 impl<
     K: Key + fmt::Debug,
     V: fmt::Debug,
-    A: Allocator,
     O: Observer<K, V>,
+    A: Allocator,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> fmt::Debug for Iter<'_, K, V, A, O, N, C, PB, NB>
+> fmt::Debug for Iter<'_, K, V, O, A, N, C, PB, NB>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.clone()).finish()
@@ -2363,16 +2363,16 @@ impl<
     'a,
     K: Key,
     V,
-    A: Allocator,
     O: Observer<K, V>,
+    A: Allocator,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> IntoIterator for &'a BTree<K, V, A, O, N, C, PB, NB>
+> IntoIterator for &'a BTree<K, V, O, A, N, C, PB, NB>
 {
     type Item = (K, &'a V);
-    type IntoIter = Iter<'a, K, V, A, O, N, C, PB, NB>;
+    type IntoIter = Iter<'a, K, V, O, A, N, C, PB, NB>;
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
@@ -2395,10 +2395,10 @@ pub struct IterMut<
     front: Location<K, V, NoopObserver, N, C, PB, NB>,
     /// See `front`.
     end: Location<K, V, NoopObserver, N, C, PB, NB>,
-    marker: PhantomData<&'a mut BTree<K, V, A, NoopObserver, N, C, PB, NB>>,
+    marker: PhantomData<&'a mut BTree<K, V, NoopObserver, A, N, C, PB, NB>>,
 }
 impl<K: Key, V, A: Allocator, const N: usize, const C: bool, const PB: usize, const NB: usize>
-    BTree<K, V, A, NoopObserver, N, C, PB, NB>
+    BTree<K, V, NoopObserver, A, N, C, PB, NB>
 {
     /// Returns a mutable reference to the value stored with exactly `key`, if any. Only available
     /// without augmented state, which a direct write could not keep current; with an observer use
@@ -2420,7 +2420,7 @@ impl<K: Key, V, A: Allocator, const N: usize, const C: bool, const PB: usize, co
     }
 }
 impl<K: Key, V, A: Allocator, const N: usize, const C: bool, const PB: usize, const NB: usize>
-    CursorMut<'_, K, V, A, NoopObserver, N, C, PB, NB>
+    CursorMut<'_, K, V, NoopObserver, A, N, C, PB, NB>
 {
     /// Returns a mutable reference to the value of the item the cursor names, or `None` if it
     /// names no item. Only available without augmented state; with an observer use
@@ -2496,13 +2496,13 @@ macro_rules! shared_borrow_send_sync {
         unsafe impl<
             K: Key + Sync,
             V: Sync,
-            A: Allocator + Sync,
             O: Observer<K, V>,
+            A: Allocator + Sync,
             const N: usize,
             const C: bool,
             const PB: usize,
             const NB: usize,
-        > Send for $ty<'_, K, V, A, O, N, C, PB, NB>
+        > Send for $ty<'_, K, V, O, A, N, C, PB, NB>
         where
             O::State: Sync,
         {
@@ -2511,13 +2511,13 @@ macro_rules! shared_borrow_send_sync {
         unsafe impl<
             K: Key + Sync,
             V: Sync,
-            A: Allocator + Sync,
             O: Observer<K, V>,
+            A: Allocator + Sync,
             const N: usize,
             const C: bool,
             const PB: usize,
             const NB: usize,
-        > Sync for $ty<'_, K, V, A, O, N, C, PB, NB>
+        > Sync for $ty<'_, K, V, O, A, N, C, PB, NB>
         where
             O::State: Sync,
         {
@@ -2530,13 +2530,13 @@ shared_borrow_send_sync!(Cursor, Iter);
 unsafe impl<
     K: Key + Send,
     V: Send,
-    A: Allocator + Send,
     O: Observer<K, V>,
+    A: Allocator + Send,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> Send for CursorMut<'_, K, V, A, O, N, C, PB, NB>
+> Send for CursorMut<'_, K, V, O, A, N, C, PB, NB>
 where
     O::State: Send,
 {
@@ -2545,13 +2545,13 @@ where
 unsafe impl<
     K: Key + Sync,
     V: Sync,
-    A: Allocator + Sync,
     O: Observer<K, V>,
+    A: Allocator + Sync,
     const N: usize,
     const C: bool,
     const PB: usize,
     const NB: usize,
-> Sync for CursorMut<'_, K, V, A, O, N, C, PB, NB>
+> Sync for CursorMut<'_, K, V, O, A, N, C, PB, NB>
 where
     O::State: Sync,
 {
@@ -2773,10 +2773,10 @@ mod tests {
 
     /// Tree with the heap test allocator, no observer and validation on.
     type TestTree<'a, K, V, const N: usize = DEFAULT_NODE_SIZE> =
-        BTree<K, V, &'a HeapTestingAllocator, NoopObserver, N, true>;
+        BTree<K, V, NoopObserver, &'a HeapTestingAllocator, N, true>;
 
     /// `u64 -> u64` tree with an augmented-state observer.
-    type ObsTree<'a, O> = BTree<u64, u64, &'a HeapTestingAllocator, O, DEFAULT_NODE_SIZE, true>;
+    type ObsTree<'a, O> = BTree<u64, u64, O, &'a HeapTestingAllocator, DEFAULT_NODE_SIZE, true>;
 
     /// Counts its drops in a shared counter.
     #[derive(Debug)]
@@ -4226,7 +4226,7 @@ mod tests {
     #[test]
     fn aligned_layout() {
         let alloc = HeapTestingAllocator::new();
-        let mut tree = BTree::<u64, u128, _, AlignedObserver, 512, true>::new(&alloc);
+        let mut tree = BTree::<u64, u128, AlignedObserver, _, 512, true>::new(&alloc);
         for key in 0..300 {
             tree.insert(key, u128::from(key)).unwrap();
             assert!(tree.debug_validate_tree());
@@ -4267,11 +4267,11 @@ mod tests {
 
     /// Validation off: node accessors are unchecked.
     type UncheckedTree<'a, K, V> =
-        BTree<K, V, &'a HeapTestingAllocator, NoopObserver, DEFAULT_NODE_SIZE, false>;
+        BTree<K, V, NoopObserver, &'a HeapTestingAllocator, DEFAULT_NODE_SIZE, false>;
 
     /// `UncheckedTree` with the arena allocator, for tests that leak nodes by design.
     type ArenaUncheckedTree<'a, K, V> =
-        BTree<K, V, &'a ArenaTestingAllocator, NoopObserver, DEFAULT_NODE_SIZE, false>;
+        BTree<K, V, NoopObserver, &'a ArenaTestingAllocator, DEFAULT_NODE_SIZE, false>;
 
     thread_local! {
         static QUIET_PANICS: Cell<bool> = const { Cell::new(false) };
@@ -4619,7 +4619,7 @@ mod tests {
     fn observer_calls<const NOOP: bool>() -> [(usize, usize); 3] {
         let alloc = HeapTestingAllocator::new();
         let mut tree =
-            BTree::<u64, u64, _, CountingObserver<NOOP>, DEFAULT_NODE_SIZE, false>::new(&alloc);
+            BTree::<u64, u64, CountingObserver<NOOP>, _, DEFAULT_NODE_SIZE, false>::new(&alloc);
         let take_calls = || (CALCULATE_CALLS.take(), FOLD_CALLS.take());
         let _ = take_calls();
         for key in 0..2000 {
@@ -4793,13 +4793,13 @@ mod tests {
     #[test]
     fn asymmetric_wide_data_bits_tree() {
         type WideTree<'a> =
-            BTree<u64, [u64; 4], &'a HeapTestingAllocator, NoopObserver, 2048, true, 4, 6>;
+            BTree<u64, [u64; 4], NoopObserver, &'a HeapTestingAllocator, 2048, true, 4, 6>;
         type WideCursor<'a, 'b> =
-            Cursor<'a, u64, [u64; 4], &'b HeapTestingAllocator, NoopObserver, 2048, true, 4, 6>;
+            Cursor<'a, u64, [u64; 4], NoopObserver, &'b HeapTestingAllocator, 2048, true, 4, 6>;
         type WideCursorMut<'a, 'b> =
-            CursorMut<'a, u64, [u64; 4], &'b HeapTestingAllocator, NoopObserver, 2048, true, 4, 6>;
+            CursorMut<'a, u64, [u64; 4], NoopObserver, &'b HeapTestingAllocator, 2048, true, 4, 6>;
         type WideIter<'a, 'b> =
-            Iter<'a, u64, [u64; 4], &'b HeapTestingAllocator, NoopObserver, 2048, true, 4, 6>;
+            Iter<'a, u64, [u64; 4], NoopObserver, &'b HeapTestingAllocator, 2048, true, 4, 6>;
         type WideIterMut<'a, 'b> =
             IterMut<'a, u64, [u64; 4], &'b HeapTestingAllocator, 2048, true, 4, 6>;
 

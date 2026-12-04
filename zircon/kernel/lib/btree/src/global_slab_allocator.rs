@@ -4,11 +4,30 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+//! Kernel glue for the `btree` library.
+//!
+//! The `btree` library is `no_std` and allocator-agnostic: every tree is parameterised on an
+//! [`Allocator`] that hands out power-of-two sized, size-aligned node blocks. This module
+//! provides the kernel's default allocator, [`GlobalSlabAllocator`], which serves nodes from a set
+//! of global [`PageSlabAllocator`](crate::vm::page_slab_allocator::PageSlabAllocator)s, one per
+//! node size class (32, 64, 128, 256 and 512 bytes), shared by every tree in the kernel. Each slab
+//! allocator is guarded by its own singleton critical mutex.
+//!
+//! The slab allocators are constructed in place by an init hook that runs just before
+//! `LK_INIT_LEVEL_VM_PREHEAP`, while the kernel is still single threaded. Constructing them does
+//! not allocate: slabs are only obtained from the PMM when a tree first asks for a node.
+//!
+//! `btree.cc` forwards the C++ `btree::GlobalSlabAllocator` to the same slabs through
+//! `rust_btree_global_slab_allocator_allocate` and
+//! `rust_btree_global_slab_allocator_deallocate`, so C++ and Rust trees share the same pools.
+
+use super::Allocator;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
 /// Global slabs that provide btree nodes, one for each size class, shared by all btrees. These
-/// back the C++ `btree::GlobalSlabAllocator`.
+/// back both the Rust [`GlobalSlabAllocator`] and, through the trampolines below, the C++
+/// `btree::GlobalSlabAllocator`.
 mod global_slabs {
     use crate::arch_rs::{CpuAlignMarker, MAX_CACHE_LINE};
     use crate::ksync_kernel::TrackedCriticalMutex;
@@ -195,6 +214,10 @@ mod global_slabs {
     ///
     /// `GLOBAL_SLABS` must have been initialized (i.e. this call runs after
     /// `LK_INIT_LEVEL_VM_PREHEAP - 1` completes).
+    // Keep out of line so ThinLTO does not inline `ksync::lock!`'s address-taken stack-pinned
+    // guard state into callers (which on debug x64 builds injects SafeStack/stack-canary frames
+    // and grows caller stack frames), which now include the Rust `BTree` mutation paths.
+    #[inline(never)]
     pub(super) unsafe fn allocate(size_align: usize) -> Option<NonNull<c_void>> {
         // SAFETY: Per `# Safety`, `GLOBAL_SLABS` has been initialized (after
         // `LK_INIT_LEVEL_VM_PREHEAP - 1`).
@@ -245,6 +268,8 @@ mod global_slabs {
     /// - `ptr` was obtained from a prior call to [`allocate`] with the same `size_align`, has
     ///   already been destroyed (no live references to it remain), and has not already been
     ///   deallocated.
+    // Keep out of line for the same reason as `allocate`.
+    #[inline(never)]
     pub(super) unsafe fn deallocate(size_align: usize, ptr: NonNull<c_void>) {
         // SAFETY: Per `# Safety`, `GLOBAL_SLABS` has been initialized (after
         // `LK_INIT_LEVEL_VM_PREHEAP - 1`).
@@ -290,6 +315,38 @@ mod global_slabs {
     }
 }
 
+/// The kernel's default btree node allocator: a zero-sized handle onto the global, per-size-class
+/// page slab allocators shared by every tree. It must not be used before `global_page_slab_init`
+/// has run, at `LK_INIT_LEVEL_VM_PREHEAP - 1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GlobalSlabAllocator;
+
+// SAFETY: Each size class is served by a `PageSlabAllocator<size, _>`, whose blocks are exactly
+// `size` bytes, aligned to `size`, and exclusively owned by the caller until deallocated. A block
+// is always returned to the slab allocator of the size class it came from. `Self` is a zero-sized
+// handle, so no block lies inside it, and using, copying, or moving it invalidates none.
+unsafe impl Allocator for GlobalSlabAllocator {
+    const MAX_NODE_SIZE: usize = 512;
+
+    fn allocate(&mut self, size: usize) -> Option<NonNull<u8>> {
+        // SAFETY: `global_page_slab_init` initializes `GLOBAL_SLABS` at
+        // `LK_INIT_LEVEL_VM_PREHEAP - 1`, during single-threaded early boot and before any btree
+        // exists to allocate a node, so the slabs are initialized by the time any tree gets here.
+        unsafe { global_slabs::allocate(size) }.map(NonNull::cast)
+    }
+
+    /// # Safety
+    /// `ptr` must be a live block returned by `allocate(size)` on this allocator for exactly
+    /// `size` bytes, and must not have been deallocated already.
+    unsafe fn deallocate(&mut self, size: usize, ptr: NonNull<u8>) {
+        // SAFETY: `ptr` came from `allocate(size)`, so `GLOBAL_SLABS` is initialized. The caller
+        // guarantees that `ptr` was returned by `allocate(size)` on this allocator, i.e. by
+        // `global_slabs::allocate(size)`, that it has not been freed, and that the node in it has
+        // been destroyed.
+        unsafe { global_slabs::deallocate(size, ptr.cast()) }
+    }
+}
+
 /// Allocates uninitialized `size_align`-aligned storage of `size_align` bytes from the global
 /// btree slab for that size class, returning null if allocation fails.
 ///
@@ -327,4 +384,345 @@ unsafe extern "C" fn rust_btree_global_slab_allocator_deallocate(
     // SAFETY: Per `# Safety`, `ptr` is non-null (satisfying `NonNull::new_unchecked`) and
     // satisfies `global_slabs::deallocate`'s preconditions.
     unsafe { global_slabs::deallocate(size_align, NonNull::new_unchecked(ptr)) };
+}
+
+/// Kernel unit tests for the Rust btree on the global slab allocator.
+#[cfg(ktest)]
+#[unittest::suite(name = "btree_rust")]
+mod tests {
+    use crate::btree::{
+        Allocator, DEFAULT_NODE_SIZE, GlobalSlabAllocator, InsertError, NoopObserver,
+    };
+    use core::cell::Cell;
+    use core::ptr::NonNull;
+    use unittest::{assert_eq, assert_true, expect_true, unwrap_some};
+
+    /// The global slab allocator, wrapped to count outstanding node blocks for a single test.
+    struct CountingAllocator<'a>(&'a Cell<usize>);
+
+    // SAFETY: Every call is forwarded unchanged to `GlobalSlabAllocator`, which upholds the
+    // contract; this wrapper only verifies alignment and counts outstanding blocks.
+    unsafe impl Allocator for CountingAllocator<'_> {
+        const MAX_NODE_SIZE: usize = GlobalSlabAllocator::MAX_NODE_SIZE;
+
+        fn allocate(&mut self, size: usize) -> Option<NonNull<u8>> {
+            let block = GlobalSlabAllocator.allocate(size)?;
+            assert!(
+                block.addr().get().is_multiple_of(size),
+                "slab block {block:p} is not {size}-byte aligned",
+            );
+            self.0.set(self.0.get() + 1);
+            Some(block)
+        }
+
+        /// # Safety
+        /// `ptr` must be a live block returned by `allocate(size)` on this allocator for exactly
+        /// `size` bytes, and must not have been deallocated already.
+        unsafe fn deallocate(&mut self, size: usize, ptr: NonNull<u8>) {
+            self.0.set(self.0.get().checked_sub(1).expect("more deallocations than allocations"));
+            // SAFETY: The caller guarantees `ptr` is a live block allocated by
+            // `GlobalSlabAllocator` for `size` bytes and not yet freed.
+            unsafe { GlobalSlabAllocator.deallocate(size, ptr) }
+        }
+    }
+
+    /// The tree under test: `u64` keys on the (counted) global slab allocator. Internal validation
+    /// is off, as in production, so an inconsistent tree makes `debug_validate_tree` return false
+    /// rather than panic; the host tests cover the validating configuration.
+    type TestTree<'a, V = u64, const NODE_SIZE: usize = DEFAULT_NODE_SIZE> =
+        crate::btree::BTree<u64, V, NoopObserver, CountingAllocator<'a>, NODE_SIZE, false>;
+
+    /// Enough keys for a tree several levels deep.
+    const NUM_KEYS: u64 = 4096;
+
+    /// `debug_validate_tree` walks the whole tree, so the loops below call it once every this many
+    /// operations.
+    const VALIDATE_INTERVAL: u64 = 256;
+
+    /// Odd, hence coprime with `NUM_KEYS`, so `(i * STRIDE) % NUM_KEYS` visits every key once in a
+    /// scattered order that exercises splits and merges away from the tree's ends.
+    const STRIDE: u64 = 2731;
+
+    /// The `i`th key of the scattered visiting order.
+    fn scattered(i: u64) -> u64 {
+        (i * STRIDE) % NUM_KEYS
+    }
+
+    /// Inserts keys in ascending order, finds them all, then removes them in scattered order.
+    #[test]
+    fn insert_find_remove() {
+        let outstanding = Cell::new(0);
+        let mut tree: TestTree<'_> = TestTree::new(CountingAllocator(&outstanding));
+        assert_true!(tree.is_empty());
+        assert_true!(tree.debug_validate_tree());
+
+        // Ascending inserts take the tail-insertion fast path.
+        for key in 0..NUM_KEYS {
+            assert_true!(tree.insert(key, key * 2).is_ok());
+        }
+        assert_true!(!tree.is_empty());
+        assert_true!(tree.debug_validate_tree());
+
+        for key in 0..NUM_KEYS {
+            assert_true!(tree.find(&key).is_valid());
+            let value = unwrap_some!(tree.get(&key));
+            assert_eq!(key * 2, *value);
+        }
+        assert_true!(!tree.contains_key(&NUM_KEYS));
+        assert_true!(!tree.find(&NUM_KEYS).is_valid());
+
+        // Iteration yields every pair in key order.
+        let mut expected_key = 0;
+        for (key, value) in tree.iter() {
+            assert_eq!(expected_key, key);
+            assert_eq!(key * 2, *value);
+            expected_key += 1;
+        }
+        assert_eq!(NUM_KEYS, expected_key);
+
+        for i in 0..NUM_KEYS {
+            let key = scattered(i);
+            let (removed_key, removed_value) = unwrap_some!(tree.remove(&key));
+            assert_eq!(key, removed_key);
+            assert_eq!(key * 2, removed_value);
+            assert_true!(tree.remove(&key).is_none());
+            if i % VALIDATE_INTERVAL == 0 {
+                expect_true!(tree.debug_validate_tree());
+            }
+        }
+        assert_true!(tree.debug_validate_tree());
+        assert_true!(tree.is_empty());
+        assert_true!(!tree.find(&0).is_valid());
+        drop(tree);
+        assert_eq!(0, outstanding.get());
+    }
+
+    /// Inserts keys in scattered order, rejects duplicates, then removes keys in ascending order.
+    #[test]
+    fn scattered_insert_ascending_remove() {
+        let outstanding = Cell::new(0);
+        let mut tree: TestTree<'_> = TestTree::new(CountingAllocator(&outstanding));
+
+        for i in 0..NUM_KEYS {
+            let key = scattered(i);
+            assert_true!(tree.insert(key, !key).is_ok());
+            if i % VALIDATE_INTERVAL == 0 {
+                expect_true!(tree.debug_validate_tree());
+            }
+        }
+        assert_true!(tree.debug_validate_tree());
+
+        // A duplicate key is rejected in place, handing the value back and leaving the tree alone.
+        match tree.insert(NUM_KEYS / 2, 0xdead) {
+            Err(InsertError::DuplicateKey(value)) => {
+                assert_eq!(0xdead, value);
+            }
+            _ => {
+                assert_true!(false, "duplicate key must be rejected");
+            }
+        }
+        assert_true!(tree.debug_validate_tree());
+        assert_eq!(!(NUM_KEYS / 2), *unwrap_some!(tree.get(&(NUM_KEYS / 2))));
+        assert_eq!(NUM_KEYS as usize, tree.iter().count());
+
+        // Ascending removes take the head-erase fast path.
+        for key in 0..NUM_KEYS {
+            let (removed_key, removed_value) = unwrap_some!(tree.remove(&key));
+            assert_eq!(key, removed_key);
+            assert_eq!(!key, removed_value);
+            if key % VALIDATE_INTERVAL == 0 {
+                expect_true!(tree.debug_validate_tree());
+            }
+        }
+        assert_true!(tree.debug_validate_tree());
+        assert_true!(tree.is_empty());
+        drop(tree);
+        assert_eq!(0, outstanding.get());
+    }
+
+    /// Clearing a populated tree releases every node block back to the allocator.
+    #[test]
+    fn clear_releases_nodes() {
+        let outstanding = Cell::new(0);
+        let mut tree: TestTree<'_> = TestTree::new(CountingAllocator(&outstanding));
+        for key in 0..NUM_KEYS {
+            assert_true!(tree.insert(key, key).is_ok());
+        }
+        assert_true!(tree.debug_validate_tree());
+
+        let utilization = tree.calculate_utilization_slow();
+        assert_eq!(NUM_KEYS as usize, utilization.stored_values);
+        assert_true!(utilization.root_size_bytes > 0);
+        assert_true!(utilization.num_non_root_nodes > 0);
+        assert_eq!(1 + utilization.num_non_root_nodes as usize, outstanding.get());
+
+        tree.clear();
+        assert_true!(tree.is_empty());
+        assert_true!(tree.debug_validate_tree());
+
+        let utilization = tree.calculate_utilization_slow();
+        assert_eq!(0, utilization.stored_values);
+        assert_eq!(0, utilization.root_size_bytes);
+        assert_eq!(0, utilization.num_non_root_nodes);
+        assert_eq!(0, utilization.nodes_in_bytes());
+        assert_eq!(0, outstanding.get());
+
+        // A cleared tree is fully usable again.
+        assert_true!(tree.insert(1, 1).is_ok());
+        assert_true!(tree.debug_validate_tree());
+        assert_eq!(1, tree.calculate_utilization_slow().stored_values);
+        drop(tree);
+        assert_eq!(0, outstanding.get());
+    }
+
+    /// Grows a 512-byte tree across all five slab size classes and removes every key.
+    #[test]
+    fn every_size_class() {
+        let outstanding = Cell::new(0);
+        let mut tree: TestTree<'_, u64, 512> = TestTree::new(CountingAllocator(&outstanding));
+        // While the root is the only node, it is a leaf that doubles in size as it fills.
+        let mut root_sizes = 0;
+        for key in 0..NUM_KEYS {
+            assert_true!(tree.insert(key, !key).is_ok());
+            if outstanding.get() == 1 {
+                root_sizes |= tree.calculate_utilization_slow().root_size_bytes;
+            }
+        }
+        assert_eq!(32 | 64 | 128 | 256 | 512, root_sizes);
+        assert_true!(tree.debug_validate_tree());
+        let utilization = tree.calculate_utilization_slow();
+        assert_eq!(NUM_KEYS as usize, utilization.stored_values);
+        assert_eq!(1 + utilization.num_non_root_nodes as usize, outstanding.get());
+        for key in 0..NUM_KEYS {
+            assert_eq!(!key, *unwrap_some!(tree.get(&key)));
+        }
+        for i in 0..NUM_KEYS {
+            let key = scattered(i);
+            let (removed_key, removed_value) = unwrap_some!(tree.remove(&key));
+            assert_eq!(key, removed_key);
+            assert_eq!(!key, removed_value);
+            if i % VALIDATE_INTERVAL == 0 {
+                expect_true!(tree.debug_validate_tree());
+            }
+        }
+        assert_true!(tree.is_empty());
+        drop(tree);
+        assert_eq!(0, outstanding.get());
+    }
+
+    /// A value whose drop is counted. Boxed, each tree item owns a heap allocation, so a leaked or
+    /// double-dropped value would show up as a miscount (or a heap fault).
+    struct Tracked<'a>(u64, &'a Cell<usize>);
+
+    impl Drop for Tracked<'_> {
+        fn drop(&mut self) {
+            self.1.set(self.1.get() + 1);
+        }
+    }
+
+    /// Owned heap values are dropped exactly once: on remove, replace, duplicate, clear and drop.
+    #[test]
+    fn owned_values() {
+        let outstanding = Cell::new(0);
+        let drops = Cell::new(0);
+        let mut tree: TestTree<'_, kalloc::Box<Tracked<'_>>> =
+            TestTree::new(CountingAllocator(&outstanding));
+
+        for i in 0..NUM_KEYS {
+            let key = scattered(i);
+            let value = unwrap_some!(kalloc::Box::try_new(Tracked(key, &drops)).ok());
+            assert_true!(tree.insert(key, value).is_ok());
+        }
+        assert_true!(tree.debug_validate_tree());
+        assert_eq!(0, drops.get());
+
+        for key in 0..NUM_KEYS {
+            let value = unwrap_some!(tree.get(&key));
+            assert_eq!(key, value.0);
+        }
+
+        // A rejected duplicate is handed back intact and dropped by us, not by the tree.
+        let duplicate = unwrap_some!(kalloc::Box::try_new(Tracked(7, &drops)).ok());
+        match tree.insert(7, duplicate) {
+            Err(InsertError::DuplicateKey(value)) => {
+                assert_eq!(7, value.0);
+            }
+            _ => {
+                assert_true!(false, "duplicate key must be rejected");
+            }
+        }
+        assert_eq!(1, drops.get());
+
+        // Replacing a value hands the old one back.
+        let replacement = unwrap_some!(kalloc::Box::try_new(Tracked(500, &drops)).ok());
+        {
+            let mut cursor = tree.find_mut(&5);
+            assert_true!(cursor.is_valid());
+            let old = cursor.replace(replacement);
+            assert_eq!(5, old.0);
+        }
+        assert_eq!(2, drops.get());
+        assert_eq!(500, unwrap_some!(tree.get(&5)).0);
+        assert_true!(tree.debug_validate_tree());
+
+        // Removing returns the value, which is dropped once we let go of it.
+        for key in (0..NUM_KEYS).step_by(2) {
+            let (_, value) = unwrap_some!(tree.remove(&key));
+            assert_eq!(key, value.0);
+        }
+        let half = (NUM_KEYS / 2) as usize;
+        assert_eq!(2 + half, drops.get());
+        assert_true!(tree.debug_validate_tree());
+
+        // Clearing drops the remaining values.
+        tree.clear();
+        assert_true!(tree.is_empty());
+        assert_eq!(2 + 2 * half, drops.get());
+
+        // Dropping the tree drops whatever it still holds.
+        for key in 0..16 {
+            let value = unwrap_some!(kalloc::Box::try_new(Tracked(key, &drops)).ok());
+            assert_true!(tree.insert(key, value).is_ok());
+        }
+        drop(tree);
+        assert_eq!(2 + 2 * half + 16, drops.get());
+        assert_eq!(0, outstanding.get());
+    }
+
+    /// Exercises the kernel's default `crate::btree` type aliases with `GlobalSlabAllocator`.
+    #[test]
+    fn default_kernel_type_aliases() {
+        let mut tree: crate::btree::BTree<u64, u64> = crate::btree::BTree::default();
+        assert_true!(tree.is_empty());
+        for key in 0..32 {
+            assert_true!(tree.insert(key, key * 10).is_ok());
+        }
+        assert_true!(tree.debug_validate_tree());
+
+        let cursor: crate::btree::Cursor<'_, u64, u64> = tree.find(&10);
+        let (key, value) = unwrap_some!(cursor.get());
+        assert_eq!(10, key);
+        assert_eq!(100, *value);
+
+        {
+            let mut cursor_mut: crate::btree::CursorMut<'_, u64, u64> = tree.find_mut(&10);
+            assert_eq!(100, cursor_mut.replace(101));
+        }
+
+        let iter_mut: crate::btree::IterMut<'_, u64, u64> = tree.iter_mut();
+        for (_, value) in iter_mut {
+            *value += 1;
+        }
+
+        let iter: crate::btree::Iter<'_, u64, u64> = tree.iter();
+        assert_eq!(32, iter.count());
+        assert_eq!(102, *unwrap_some!(tree.get(&10)));
+        assert_true!(tree.debug_validate_tree());
+
+        // Specifying `O` explicitly still defaults `A = GlobalSlabAllocator`.
+        let mut explicit_obs: crate::btree::BTree<u64, u64, NoopObserver> =
+            crate::btree::BTree::default();
+        assert_true!(explicit_obs.insert(1, 2).is_ok());
+        assert_eq!(2, *unwrap_some!(explicit_obs.get(&1)));
+    }
 }
