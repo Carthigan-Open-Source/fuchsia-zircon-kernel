@@ -4,10 +4,27 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::{
+    LOCAL_KTRACE_LEVEL, QueueLockGuard, QueueLockIrqSaveGuard, SchedDuration, SchedProcessingRate,
+    SchedTime, SchedUtilization, Scheduler, SchedulerQueueLockClass, cpu_stats_get, sched_s,
+    scheduler_get, thread_name,
+};
+use crate::kernel::idle_power_thread::State as IdlePowerThreadState;
+use crate::kernel::mp;
+use crate::kernel::percpu::PerCpu;
+use crate::kernel::scheduler_state::ThreadStateKind as ThreadState;
+use crate::kernel::thread::Thread;
+use crate::kernel::types::{
+    cpu_mask_t as CpuMask, cpu_num_t as CpuNum, cpu_num_to_mask, remove_cpu_from_mask,
+};
+use crate::ktrace;
+use crate::power_management::{
+    ControlInterface, PowerDomainSet, PowerLevelUpdateRequest, PowerState,
+};
+use ffl::{FastFixed, Fixed};
+use zx_status::Status;
+#[cfg(ktest)]
+use {crate::power_management::PowerDomain, fbl::RefPtr};
 
 /// Updates the current power level with the value reported by the power level controller for the
 /// power domain identified by `domain_id`.
@@ -1032,7 +1049,7 @@ impl Scheduler {
                     // `mp::sync_exec` does not require interrupts to be disabled on the calling
                     // CPU.
                     unsafe {
-                        super::mp::sync_exec(super::mp::MpIpiTarget::All, 0, || {});
+                        mp::sync_exec(mp::MpIpiTarget::All, 0, || {});
                     }
                     drop(old);
                 }
@@ -1047,7 +1064,7 @@ impl Scheduler {
             // SAFETY: `target` is `MpIpiTarget::All` (not `MpIpiTarget::AllButLocal`), so
             // `mp::sync_exec` does not require interrupts to be disabled on the calling CPU.
             unsafe {
-                super::mp::sync_exec(super::mp::MpIpiTarget::All, 0, || {});
+                mp::sync_exec(mp::MpIpiTarget::All, 0, || {});
             }
         }
     }

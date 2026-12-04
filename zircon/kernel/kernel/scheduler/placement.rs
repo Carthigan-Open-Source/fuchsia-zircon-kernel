@@ -4,10 +4,39 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::power::lookup_power_cost;
+use super::profile::{
+    AffinityType, EffectiveProfile, NO_RESERVATION_CPU, QueueDisposition, SchedDiscipline,
+    SchedulerState,
+};
+use super::run_queue::{DequeueResult, RunQueue, find_earliest_eligible_thread, pin_run_queue};
+use super::{
+    COUNTER_FAIR_TIMELINE_SNAP_COUNT, COUNTER_FAIR_TIMELINE_SNAP_TIME,
+    COUNTER_FIND_TARGET_CPU_RETRIES, COUNTER_UPDATE_IN_TRANSITION, CpuIdleState,
+    K_DEFAULT_FAIR_PERIOD, K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX,
+    LOCAL_KTRACE_LEVEL, Placement, QueueLockGuard, SCHEDULER_QUEUE_TRACING_ENABLED, SchedDuration,
+    SchedProcessingRate, SchedTime, SchedUtilization, SchedWeight, Scheduler, UnblockType,
+    deadline_wake_affinity_enabled, fair_placement_affinity, peek_active_mask, peek_idle_mask,
+    sched_ms, sched_us, scheduler_get, snapshot_cpu_idle_states, thread_blocking_wait_queue,
+    thread_get_lock, thread_name, variable_demand_migration_enabled,
+    variable_demand_placement_enabled, variable_demand_reservation_enabled, wait_queue_get_lock,
+};
+use crate::counters::define_kcounter;
+use crate::kconcurrent::{
+    Action, AllowFinalized, ChainLockTransaction, IRQ_SAVE_OPTION, RecordBackoff,
+    TransactionResult, clt_tag, single_chain_lock_guard,
+};
+use crate::kernel::percpu::PerCpu;
+use crate::kernel::scheduler_state::ThreadStateKind as ThreadState;
+use crate::kernel::thread::{MigrateStage, SaveStateList, Thread};
+use crate::kernel::types::{
+    INVALID_CPU, SMP_MAX_CPUS, cpu_mask_t as CpuMask, cpu_num_t as CpuNum, cpu_num_to_mask,
+    remove_cpu_from_mask,
+};
+use crate::kernel::{mp, thread};
+use crate::ktrace;
+use crate::power_management::{IdlePowerModel, IdlePowerState, PowerDomainSet};
+use ffl::FastFixed;
 
 /// Reports a thread with no CPU available to run on; see `Scheduler::find_target_cpu`.
 ///
@@ -749,7 +778,7 @@ impl ThreadDemand {
 
         // Bandwidth demand depends on both the woken and current threads for the
         // synchronous unblock type.
-        let current_thread = super::thread::current_get();
+        let current_thread = thread::current_get();
         // SAFETY: The current CPU's scheduler is initialized.
         let scheduler = unsafe { scheduler_get(crate::arch_rs::curr_cpu_num()) };
 
@@ -1897,7 +1926,7 @@ impl Scheduler {
         local_ktrace_instant!(
             DETAILED,
             "target_mask",
-            "online" => super::mp::get_online_mask(),
+            "online" => mp::get_online_mask(),
             "active" => active_mask,
         );
 
@@ -2517,7 +2546,7 @@ impl Scheduler {
 
         // Issue reschedule IPIs to CPUs with migrated threads.
         if cpus_to_reschedule_mask != 0 {
-            super::mp::reschedule(cpus_to_reschedule_mask, 0);
+            mp::reschedule(cpus_to_reschedule_mask, 0);
         }
 
         // The list is now empty; this ends its lifetime.

@@ -4,10 +4,26 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::profile::{EffectiveProfile, SchedDiscipline};
+use super::{
+    QueueLockGuard, QueueLockIrqSaveGuard, RawFileWriter, SchedDuration, SchedTime,
+    SchedUtilization, SchedWeight, Scheduler, cpu_stats_get, peek_is_idle, scheduler_get,
+    thread_name,
+};
+use crate::kconcurrent::{ChainLockTransaction, DONE, NO_IRQ_SAVE_OPTION, clt_tag};
+use crate::kernel::percpu::PerCpu;
+use crate::kernel::stats::CpuStats;
+use crate::kernel::thread::Thread;
+use crate::kernel::types::cpu_num_t as CpuNum;
+use core::fmt::Write;
+use core::mem::MaybeUninit;
+use fbl::NameArray;
+use zx_types::ZX_MAX_NAME_LEN;
+#[cfg(scheduler_extra_invariant_validation)]
+use {
+    super::thread_get_lock,
+    crate::kconcurrent::{AllowFinalized, RecordBackoff},
+};
 
 /// Returns the CPU stats for the given CPU number, forward projected to account for idle or
 /// normalized busy time elapsed since the last relevant state change.
@@ -328,7 +344,6 @@ impl Scheduler {
     /// the duration of the call.
     #[inline(never)]
     unsafe fn dump_header(&self, output_target: *mut libc::stdio::FILE) {
-        use core::fmt::Write;
         let state = self.state.get();
         let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
         // SAFETY: The caller holds `queue_lock_`, synchronizing access to the run queues,

@@ -4,10 +4,14 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::profile::{EffectiveProfile, SchedDeadlineParams, SchedDiscipline};
+use super::{
+    QueueLockGuard, RawFileWriter, SchedDuration, SchedTime, Scheduler, scheduler_get, thread_name,
+};
+use crate::counters::define_kcounter;
+use crate::kernel::relaxed_atomic::{RelaxedAtomicI64, RelaxedAtomicU64};
+use crate::kernel::thread::{Thread, ThreadName};
+use crate::kernel::types::{cpu_mask_t as CpuMask, cpu_num_t as CpuNum};
 
 /// Converts a boot option in milliseconds to nanoseconds, saturating instead of wrapping.
 pub(super) fn fair_starvation_ms_to_ns(ms: u64) -> i64 {

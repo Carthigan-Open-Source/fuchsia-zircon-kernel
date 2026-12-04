@@ -4,10 +4,32 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::fair_starvation::COUNTER_FAIR_STARVATION_RELIEF_PICKS;
+use super::placement::ThreadDemand;
+use super::profile::{
+    EffectiveProfile, NO_RESERVATION_CPU, QueueDisposition, SchedDiscipline, SchedulerState,
+    SubtreeInvariants,
+};
+use super::{
+    Affine, COUNTER_FAIR_TIMELINE_SNAP_COUNT, COUNTER_FAIR_TIMELINE_SNAP_TIME,
+    K_CPU_UTILIZATION_LIMIT, K_DEFAULT_FAIR_PERIOD, K_MIN_FAIR_UTILIZATION,
+    K_MINIMUM_FAIR_CAPACITY, K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX,
+    LOCAL_KTRACE_LEVEL, Placement, SCHEDULER_QUEUE_TRACING_ENABLED, SchedDuration,
+    SchedProcessingRate, SchedTime, SchedUtilization, SchedWeight, Scheduler, Slope,
+    ZX_TIME_INFINITE, enable_new_wakeup_accounting, peek_active_mask, placement_to_str, sched_s,
+    scheduler_get, thread_name, variable_demand_reservation_enabled,
+};
+use crate::counters::define_kcounter;
+use crate::kernel::percpu::PerCpu;
+use crate::kernel::scheduler_state::ThreadStateKind as ThreadState;
+use crate::kernel::thread::Thread;
+use crate::kernel::types::{INVALID_CPU, cpu_num_t as CpuNum, cpu_num_to_mask};
+use crate::{flow_id, ktrace};
+use core::pin::Pin;
+use fbl::{
+    Cursor, DefaultObjectTag, TrackingSize, WavlTree, WavlTreeAugmentedInvariantObserver,
+    WavlTreeAugmentedInvariantObserverTraits, WavlTreeContainable, WavlTreeKeyable, WavlTreeNode,
+};
 
 /// Logs the critical deadline utilization warning emitted by `Scheduler::insert`.
 ///

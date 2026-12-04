@@ -4,10 +4,27 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::profile::{
+    EffectiveProfile, QueueDisposition, SchedulerState, WaitQueueInheritedSchedulerState,
+};
+use super::{
+    COUNTER_UPDATE_IN_TRANSITION, K_DEFAULT_FAIR_PERIOD, K_MINIMUM_FAIR_CAPACITY,
+    LOCAL_KTRACE_LEVEL, Placement, QueueLockGuard, SchedDuration, SchedTime, SchedUtilization,
+    SchedWeight, Scheduler, pi_target_eligibility_enabled, sample_mono_time_and_boot_ticks,
+    sched_trace_context_switch, scheduler_get, thread_blocking_wait_queue, thread_disposition,
+    thread_name,
+};
+use crate::counters::define_kcounter;
+use crate::kconcurrent::{
+    ChainLockProof, ChainLockTransaction, ChainLockTransactionToken, assert_transaction_active,
+};
+use crate::kernel::owned_wait_queue::OwnedWaitQueue;
+use crate::kernel::scheduler_state::ThreadStateKind as ThreadState;
+use crate::kernel::thread::Thread;
+use crate::kernel::types::{INVALID_CPU, cpu_num_to_mask};
+use crate::kernel::wait_queue::WaitQueueBase;
+use crate::ktrace;
+use core::ptr::NonNull;
 
 // Counts the number of deadline PI joins in which the lag equation left the
 // target with less remaining time slice than it had before the join and the

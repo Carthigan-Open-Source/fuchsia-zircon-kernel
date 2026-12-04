@@ -4,10 +4,29 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::profile::{QueueDisposition, SchedulerQueueState, SchedulerState};
+use super::run_queue::{DequeueResult, EvaluateResult, EvaluateStatus};
+use super::{
+    K_DEFAULT_FAIR_PERIOD, K_EXPECTED_RUNTIME_ALPHA, K_EXPECTED_RUNTIME_BETA,
+    K_RECIPROCAL_DEFAULT_FAIR_PERIOD, LOCAL_KTRACE_LEVEL, Placement,
+    SCHEDULER_QUEUE_TRACING_ENABLED, SchedDuration, SchedProcessingRate, SchedTime,
+    SchedUtilization, SchedWeight, Scheduler, cpp_scheduler_lock_queue, cpp_scheduler_unlock_queue,
+    cpu_stats_get, fair_demand_weighted_decay_enabled, sample_mono_time,
+    sample_mono_time_and_boot_ticks, sched_ns, sched_trace_context_switch, scheduler_get,
+    thread_get_lock,
+};
+use crate::counters::define_kcounter;
+use crate::kconcurrent::{
+    AllowFinalized, ChainLockTransaction, RecordBackoff, SavedState, clt_tag,
+};
+use crate::kernel::percpu::PerCpu;
+use crate::kernel::scheduler_state::ThreadStateKind as ThreadState;
+use crate::kernel::thread::{MigrateStage, Thread, ThreadPtr};
+use crate::kernel::types::{INVALID_CPU, cpu_num_to_mask};
+use crate::kernel::{mp, stats, thread};
+use crate::ktrace;
+use crate::platform_rs::timer::InstantMono;
+use ffl::FastFixed;
 
 // Counts the number of times we set the preemption timer to fire at a point
 // that's prior to the time at which the CPU last entered the scheduler.  See
@@ -649,7 +668,7 @@ impl Scheduler {
         // SAFETY: `current_thread` is valid and running on the current CPU with IRQs disabled.
         let ps = unsafe { &*Thread::preemption_state_ptr(current_thread) };
         let preempts_pending = ps.preempts_pending();
-        super::mp::reschedule(preempts_pending, 0);
+        mp::reschedule(preempts_pending, 0);
         ps.preempts_pending_clear();
 
         // If the `next_thread` is not the same as the current thread, we will need to
@@ -996,7 +1015,7 @@ impl Scheduler {
                 if reschedule_mask != 0 {
                     // Reschedule the other CPUs affected by the power level change. The
                     // current CPU is filtered out by `mp::reschedule`.
-                    super::mp::reschedule(reschedule_mask, 0);
+                    mp::reschedule(reschedule_mask, 0);
                 }
             }
         }
@@ -1275,10 +1294,7 @@ impl Scheduler {
             // Because of this, it should be OK for us to directly access the aspaces
             // during the context switch, without needing to either check the thread's
             // state, or add any references to the VmAspace object.
-            (
-                super::thread::active_aspace(current_thread),
-                super::thread::active_aspace(next_thread),
-            )
+            (thread::active_aspace(current_thread), thread::active_aspace(next_thread))
         };
         if current_aspace != next_aspace {
             // SAFETY: Interrupts are disabled, and `current_aspace != next_aspace`. A running
@@ -1294,7 +1310,7 @@ impl Scheduler {
             }
         }
 
-        super::stats::inc_context_switches();
+        stats::inc_context_switches();
 
         // Prevent the scheduler durations from spanning the context switch.
         // Some context switches do not resume within this method on the other
@@ -1392,7 +1408,7 @@ impl Scheduler {
         end_outer_trace: Option<&mut dyn ktrace::ErasedScope>,
     ) {
         let mut trace = local_ktrace_begin_scope!(DETAILED, "reschedule_common");
-        debug_assert_eq!(current_thread, super::thread::current_get());
+        debug_assert_eq!(current_thread, thread::current_get());
         let current_cpu = crate::arch_rs::curr_cpu_num();
         debug_assert_eq!(current_cpu, self.this_cpu());
 
@@ -1405,7 +1421,7 @@ impl Scheduler {
         // current CPU.
         let token = unsafe { ChainLockTransaction::assert_active() };
         ChainLockTransaction::active_ref(&token).assert_num_locks_held(1);
-        super::stats::inc_reschedules();
+        stats::inc_reschedules();
 
         // Prepare for rescheduling by backing up the chain lock context and switching
         // to the special "sched token" which we use during reschedule operations in
@@ -1551,10 +1567,10 @@ impl Scheduler {
                         // send a self-IPI (`mp::reschedule` masks out the local CPU) so
                         // `current_cpu` re-evaluates its run queue after the context switch
                         // below.
-                        super::mp::reschedule_self();
+                        mp::reschedule_self();
                     } else {
                         Thread::call_migrate_fn_locked_ptr(current_thread, MigrateStage::Save);
-                        super::mp::reschedule(cpu_num_to_mask(target_cpu), 0);
+                        mp::reschedule(cpu_num_to_mask(target_cpu), 0);
                     }
                 }
             }
@@ -1623,7 +1639,7 @@ pub(crate) unsafe fn trampoline_lock_handoff() {
     // the new thread run. The currently registered CLT should be using the
     // scheduler token that was used to acquire the new thread's lock during
     // `Scheduler::reschedule_common`.
-    let current_thread = super::thread::current_get();
+    let current_thread = thread::current_get();
     // SAFETY: `current_thread` is valid and its lock is held by the active
     // `ChainLockTransaction` with the reserved scheduler token.
     let curr_lock = unsafe { thread_get_lock(current_thread) };

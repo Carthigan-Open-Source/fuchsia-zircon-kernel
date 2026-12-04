@@ -4,10 +4,17 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::{
+    K_THREAD_UTILIZATION_MAX, SchedCompactDuration, SchedDuration, SchedTime, SchedUtilization,
+    SchedWeight,
+};
+use crate::kernel::scheduler_state::{
+    HIGHEST_PRIORITY, LOWEST_PRIORITY, ThreadStateKind as ThreadState,
+};
+use crate::kernel::thread::Thread;
+use crate::kernel::types::{CPU_MASK_ALL, INVALID_CPU, cpu_mask_t as CpuMask, cpu_num_t as CpuNum};
+use fbl::WavlTreeNode;
+use ffl::Fixed;
 
 /// Table of fixed-point constants converting from kernel priority to fair
 /// scheduler weight. Scales the integer value to a fixed-point weight in the
@@ -240,7 +247,7 @@ mod base_profile {
     zr::static_assert!(core::mem::offset_of!(BaseProfile, u) == 8);
 }
 
-pub use base_profile::{BaseProfile, BaseProfileUnion, FairProfile};
+pub use base_profile::BaseProfile;
 
 /// Values stored in the `SchedulerState` of `Thread` instances which track the
 /// aggregate profile values inherited from upstream contributors.

@@ -4,36 +4,41 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
-
 /// Kernel unit tests for Rust scheduler components.
-#[cfg(ktest)]
 #[unittest::suite(name = "scheduler_rust")]
 mod tests {
-    use super::{
-        Affine, BandwidthReservationCache, BaseProfile, CPU_MASK_ALL, CandidateLoad,
-        CandidatePlacement, ControlInterface, CpuIdleState, CpuNum, EffectiveProfile,
-        INTER_CLUSTER_THRESHOLD, INTRA_CLUSTER_THRESHOLD, INVALID_CPU, IdlePlacementInfo,
-        K_MINIMUM_FAIR_CAPACITY, K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX,
-        NO_RESERVATION_CPU, PiNodeState, PiTargetContext, PowerDomainSet, PowerLevelControlState,
-        PowerLevelUpdateRequest, PowerState, SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD, SMP_MAX_CPUS,
-        SchedDeadlineParams, SchedDuration, SchedProcessingRate, SchedTime, SchedUtilization,
-        SchedWeight, Scheduler, SchedulerState, ScopedCpuIdleState, Slope, Status, ThreadDemand,
-        cpu_num_to_mask, join_deadline_pi_nodes, join_node_to_pi_graph_impl,
-        lookup_cpu_idle_placement_info, peek_cpu_idle_state, pi_target_eligibility_enabled,
-        projected_fair_share, sched_ms, sched_ns, sched_us, should_steal_fair,
-        snapshot_cpu_idle_states, split_node_from_pi_graph_impl,
-        update_base_profile_changed_dynamic_params,
+    use super::super::bandwidth_reservation::BandwidthReservationCache;
+    use super::super::pi::{
+        PiNodeState, PiTargetContext, join_deadline_pi_nodes, join_node_to_pi_graph_impl,
+        split_node_from_pi_graph_impl, update_base_profile_changed_dynamic_params,
+    };
+    use super::super::placement::{
+        CandidateLoad, CandidatePlacement, INTER_CLUSTER_THRESHOLD, INTRA_CLUSTER_THRESHOLD,
+        IdlePlacementInfo, PLACEMENT_DEFICIT_MARGIN, PLACEMENT_UNKNOWN_DEMAND_FLOOR,
+        SHALLOW_IDLE_EXIT_LATENCY_THRESHOLD, ThreadDemand, lookup_cpu_idle_placement_info,
+        projected_fair_share, queue_time_from_load, should_steal_fair,
+    };
+    use super::super::power::PowerLevelControlState;
+    use super::super::profile::{
+        BaseProfile, EffectiveProfile, NO_RESERVATION_CPU, SchedDeadlineParams, SchedulerState,
+    };
+    use super::super::{
+        Affine, CpuIdleState, K_MINIMUM_FAIR_CAPACITY, K_RECIPROCAL_DEFAULT_FAIR_PERIOD,
+        K_THREAD_UTILIZATION_MAX, SchedDuration, SchedProcessingRate, SchedTime, SchedUtilization,
+        SchedWeight, Scheduler, ScopedCpuIdleState, Slope, peek_cpu_idle_state,
+        pi_target_eligibility_enabled, sched_ms, sched_ns, sched_us, snapshot_cpu_idle_states,
     };
     use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
+    use crate::kernel::types::{
+        CPU_MASK_ALL, INVALID_CPU, SMP_MAX_CPUS, cpu_num_t as CpuNum, cpu_num_to_mask,
+    };
     use crate::power_management::{
-        ActivePowerLevelConfig, EnergyModel, IdlePowerModel, IdlePowerStateConfig, IdleStateFlags,
-        PowerDomain, PowerDomainConfig,
+        ActivePowerLevelConfig, ControlInterface, EnergyModel, IdlePowerModel,
+        IdlePowerStateConfig, IdleStateFlags, PowerDomain, PowerDomainConfig, PowerDomainSet,
+        PowerLevelUpdateRequest, PowerState,
     };
     use boot_options::FairPlacementAffinity::{Cluster, Headroom, Idle, QueueTime};
+    use zx_status::Status;
 
     /// Verifies `Affine` timeline transformation properties.
     #[test]
@@ -475,8 +480,8 @@ mod tests {
         period: SchedDuration,
         start: SchedTime,
         used: SchedDuration,
-    ) -> super::SchedulerState {
-        let mut state = super::SchedulerState::new(BaseProfile::new_deadline(
+    ) -> super::super::SchedulerState {
+        let mut state = super::super::SchedulerState::new(BaseProfile::new_deadline(
             SchedDeadlineParams::new(capacity, period),
             false,
         ));
@@ -491,9 +496,9 @@ mod tests {
     /// the state together with its deadline (old) and fair (new) effective profiles as seen by
     /// a deadline-to-fair split.
     fn fair_target_inheriting(
-        waiter: &super::SchedulerState,
-    ) -> (super::SchedulerState, EffectiveProfile, EffectiveProfile) {
-        let mut target = super::SchedulerState::new(BaseProfile::new_fair(16));
+        waiter: &super::super::SchedulerState,
+    ) -> (super::super::SchedulerState, EffectiveProfile, EffectiveProfile) {
+        let mut target = super::super::SchedulerState::new(BaseProfile::new_fair(16));
         let params = waiter.effective_profile.deadline();
         target.inherited_profile_values.uncapped_utilization = params.utilization;
         target.inherited_profile_values.min_deadline = params.deadline_ns;
@@ -531,9 +536,17 @@ mod tests {
         target.time_slice_ns = capacity;
         target.time_slice_used_ns = sched_ms(1);
 
-        super::split_node_from_pi_graph_impl(&mut waiter, &mut target, &old_ep, &new_ep, || {
-            super::PiTargetContext::detached(SchedTime::from_raw(sched_ms(11).raw_value()))
-        });
+        super::super::pi::split_node_from_pi_graph_impl(
+            &mut waiter,
+            &mut target,
+            &old_ep,
+            &new_ep,
+            || {
+                super::super::pi::PiTargetContext::detached(SchedTime::from_raw(
+                    sched_ms(11).raw_value(),
+                ))
+            },
+        );
 
         unittest::expect_eq!(waiter.start_time.raw_value(), sched_ms(10).raw_value());
         unittest::expect_eq!(waiter.finish_time.raw_value(), sched_ms(13).raw_value());
@@ -559,9 +572,17 @@ mod tests {
         target.time_slice_ns = capacity;
         target.time_slice_used_ns = sched_us(1250);
 
-        super::split_node_from_pi_graph_impl(&mut waiter, &mut target, &old_ep, &new_ep, || {
-            super::PiTargetContext::detached(SchedTime::from_raw(sched_ms(11).raw_value()))
-        });
+        super::super::pi::split_node_from_pi_graph_impl(
+            &mut waiter,
+            &mut target,
+            &old_ep,
+            &new_ep,
+            || {
+                super::super::pi::PiTargetContext::detached(SchedTime::from_raw(
+                    sched_ms(11).raw_value(),
+                ))
+            },
+        );
 
         unittest::expect_eq!(waiter.finish_time.raw_value(), sched_ms(13).raw_value());
         unittest::expect_eq!(waiter.time_slice_ns.raw_value(), capacity.raw_value());
@@ -585,9 +606,17 @@ mod tests {
         target.time_slice_ns = capacity;
         target.time_slice_used_ns = sched_us(1500);
 
-        super::split_node_from_pi_graph_impl(&mut waiter, &mut target, &old_ep, &new_ep, || {
-            super::PiTargetContext::detached(SchedTime::from_raw(sched_ms(1).raw_value()))
-        });
+        super::super::pi::split_node_from_pi_graph_impl(
+            &mut waiter,
+            &mut target,
+            &old_ep,
+            &new_ep,
+            || {
+                super::super::pi::PiTargetContext::detached(SchedTime::from_raw(
+                    sched_ms(1).raw_value(),
+                ))
+            },
+        );
 
         unittest::expect_eq!(waiter.finish_time.raw_value(), sched_ms(8).raw_value());
         unittest::expect_eq!(waiter.time_slice_used_ns.raw_value(), sched_us(500).raw_value());
@@ -1085,7 +1114,7 @@ mod tests {
             SchedUtilization::from_raw(0),
             little_max,
         );
-        let floor_runtime = SchedDuration::from(floor * super::K_DEFAULT_FAIR_PERIOD);
+        let floor_runtime = SchedDuration::from(floor * super::super::K_DEFAULT_FAIR_PERIOD);
         let as_utilization = ThreadDemand::variable_utilization(floor_runtime, true);
         unittest::expect_true!(as_utilization > SchedUtilization::from_raw(little_max.raw_value()));
         // ...while a big core (max rate 1.0) can take it.
@@ -2332,7 +2361,7 @@ mod tests {
     /// Verifies that fair starvation options in milliseconds saturate instead of wrapping.
     #[test]
     fn test_fair_starvation_ms_to_ns() {
-        use super::fair_starvation_ms_to_ns as to_ns;
+        use super::super::fair_starvation::fair_starvation_ms_to_ns as to_ns;
         unittest::expect_eq!(to_ns(0), 0);
         unittest::expect_eq!(to_ns(2000), 2000 * FS_MS);
         unittest::expect_eq!(to_ns(u64::MAX), i64::MAX);
@@ -2343,7 +2372,7 @@ mod tests {
     /// Verifies when the fair starvation clock starts, stops and reports.
     #[test]
     fn test_fair_starvation_clock_and_poll() {
-        use super::{FairStarvationCpuState, FairStarvationEpisode};
+        use super::super::fair_starvation::{FairStarvationCpuState, FairStarvationEpisode};
         let threshold = 100 * FS_MS;
         let state = FairStarvationCpuState::new();
 
@@ -2387,7 +2416,7 @@ mod tests {
     /// Verifies that no episode is reported once the queued fair threads are gone.
     #[test]
     fn test_fair_starvation_poll_after_steal() {
-        use super::FairStarvationCpuState;
+        use super::super::fair_starvation::FairStarvationCpuState;
         let threshold = 100 * FS_MS;
         let state = FairStarvationCpuState::new();
 
@@ -2407,7 +2436,7 @@ mod tests {
     /// Verifies the choice of the thread reported for a fair starvation episode.
     #[test]
     fn test_fair_starvation_culprit() {
-        use super::FairStarvationCpuState;
+        use super::super::fair_starvation::FairStarvationCpuState;
         let threshold = 100 * FS_MS;
         let window = 20 * FS_MS;
         let culprit = |state: &FairStarvationCpuState, now_ms: i64, running| {
@@ -2491,7 +2520,7 @@ mod tests {
     /// Verifies that nothing is reported during relief and that detection starts over after it.
     #[test]
     fn test_fair_starvation_no_report_during_relief() {
-        use super::FairStarvationCpuState;
+        use super::super::fair_starvation::FairStarvationCpuState;
         let threshold = 100 * FS_MS;
         let relief = 1000 * FS_MS;
         let state = FairStarvationCpuState::new();
@@ -2534,7 +2563,7 @@ mod tests {
     /// Verifies the fair starvation relief windows, quota and expiry.
     #[test]
     fn test_fair_starvation_relief_windows() {
-        use super::FairStarvationCpuState;
+        use super::super::fair_starvation::FairStarvationCpuState;
         let threshold = 100 * FS_MS;
         let window = 20 * FS_MS;
         let quota = FS_MS; // 5% of 20 ms.
@@ -2604,7 +2633,7 @@ mod tests {
     /// Verifies claiming and freeing the buffers of a fair starvation dump pool.
     #[test]
     fn test_fair_starvation_dump_pool() {
-        use super::{FAIR_STARVATION_DUMP_SLOTS, FairStarvationDumpPool};
+        use super::super::fair_starvation::{FAIR_STARVATION_DUMP_SLOTS, FairStarvationDumpPool};
         static POOL: FairStarvationDumpPool = FairStarvationDumpPool::new();
 
         // Every slot can be claimed once, and then no more.
@@ -2647,7 +2676,7 @@ mod tests {
     /// Verifies that the fair starvation threshold is at least the heartbeat period.
     #[test]
     fn test_effective_fair_starvation_threshold() {
-        use super::effective_fair_starvation_threshold_ms as effective;
+        use super::super::fair_starvation::effective_fair_starvation_threshold_ms as effective;
         // Disabled when either the threshold or the heartbeat is disabled.
         unittest::expect_eq!(effective(0, 1000), 0);
         unittest::expect_eq!(effective(2000, 0), 0);
@@ -2971,7 +3000,8 @@ mod tests {
             unittest::expect_true!(CpuIdleState::from_raw(raw) == CpuIdleState::Idle(u8::MAX));
         }
         unittest::expect_true!(
-            peek_cpu_idle_state(super::PerCpu::processor_count() as CpuNum) == CpuIdleState::Active
+            peek_cpu_idle_state(super::super::PerCpu::processor_count() as CpuNum)
+                == CpuIdleState::Active
         );
         unittest::expect_true!(peek_cpu_idle_state(SMP_MAX_CPUS as CpuNum) == CpuIdleState::Active);
     }

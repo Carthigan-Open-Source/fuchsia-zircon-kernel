@@ -4,50 +4,29 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::idle_power_thread::State as IdlePowerThreadState;
-use super::owned_wait_queue::{OwnedWaitQueue, ThreadUnblockList};
+use super::owned_wait_queue::ThreadUnblockList;
 use super::percpu::PerCpu;
 use super::relaxed_atomic::{RelaxedAtomicI64, RelaxedAtomicU64};
-use super::scheduler_state::{
-    HIGHEST_PRIORITY, IDLE_PRIORITY, LOWEST_PRIORITY, ThreadStateKind as ThreadState,
-};
+use super::scheduler_state::{HIGHEST_PRIORITY, IDLE_PRIORITY, ThreadStateKind as ThreadState};
 use super::stats::CpuStats;
-use super::thread::{MigrateStage, SaveStateList, Thread, ThreadName, ThreadPtr, UnblockList};
+use super::thread::{SaveStateList, Thread, ThreadName, ThreadPtr, UnblockList};
 use super::types::{
-    AtomicCpuMask, CPU_MASK_ALL, INVALID_CPU, SMP_MAX_CPUS, cpu_mask_t as CpuMask,
-    cpu_num_t as CpuNum, cpu_num_to_mask, remove_cpu_from_mask,
+    AtomicCpuMask, INVALID_CPU, SMP_MAX_CPUS, cpu_mask_t as CpuMask, cpu_num_t as CpuNum,
+    cpu_num_to_mask,
 };
 use super::wait_queue::WaitQueueBase;
 use crate::counters::define_kcounter;
 use crate::kconcurrent::{
-    Action, AllowFinalized, ChainLock, ChainLockGuard, ChainLockProof, ChainLockTransaction,
-    ChainLockTransactionToken, DONE, IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION, RecordBackoff,
-    SavedState, TransactionResult, assert_transaction_active, clt_tag, single_chain_lock_guard,
+    ChainLock, ChainLockGuard, ChainLockProof, ChainLockTransaction, ChainLockTransactionToken,
+    IRQ_SAVE_OPTION, assert_transaction_active, clt_tag, single_chain_lock_guard,
 };
+use crate::ktrace;
 use crate::ktrace::OptionalKTraceScope;
-use crate::platform_rs::timer::InstantMono;
-#[cfg(ktest)]
-use crate::power_management::PowerDomain;
-use crate::power_management::{
-    ControlInterface, IdlePowerModel, IdlePowerState, PowerDomainSet, PowerLevelUpdateRequest,
-    PowerState,
-};
-use crate::{flow_id, ktrace};
-use core::fmt::Write;
+use crate::power_management::{ControlInterface, PowerState};
 use core::mem::MaybeUninit;
 use core::pin::Pin;
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU16, Ordering};
-#[cfg(ktest)]
-use fbl::RefPtr;
-use fbl::{
-    Cursor, DefaultObjectTag, NameArray, TrackingSize, WavlTree,
-    WavlTreeAugmentedInvariantObserver, WavlTreeAugmentedInvariantObserverTraits,
-    WavlTreeContainable, WavlTreeKeyable, WavlTreeNode,
-};
 use ffl::{FastFixed, Fixed};
-use zx_status::Status;
-use zx_types::ZX_MAX_NAME_LEN;
 
 /// Copies the thread's name into a stack-allocated buffer using byte-wise
 /// relaxed atomic loads so that concurrent calls to `Thread::set_name` (which
@@ -218,10 +197,6 @@ macro_rules! local_ktrace_counter_timestamp {
     };
 }
 
-// The rest of this module lives in the files below. They were split out of this file
-// without changing the code in them. Each is re-exported whole here, and each starts with
-// `use super::*;`, so that the module keeps the single namespace it had as one file and
-// paths used elsewhere in the kernel still resolve.
 mod bandwidth_reservation;
 mod diagnostics;
 mod fair_starvation;
@@ -231,20 +206,21 @@ mod power;
 mod profile;
 mod reschedule;
 mod run_queue;
-pub use bandwidth_reservation::*;
-pub use diagnostics::*;
-pub use fair_starvation::*;
-pub use pi::*;
-pub use placement::*;
-pub use power::*;
-pub use profile::*;
-pub use reschedule::*;
-pub use run_queue::*;
-
-// Some of the moved code names sibling modules of the scheduler through `super::`. In a
-// child file `super` is this module, so this import keeps those paths resolving without
-// a change to the moved code.
-use super::{mp, stats, thread};
+pub use bandwidth_reservation::BandwidthReservationCache;
+pub use diagnostics::get_projected_cpu_stats;
+pub use fair_starvation::{FairStarvationReport, fair_starvation_init};
+pub use pi::{
+    PiNode, PiNodeRef, join_node_to_pi_graph, split_node_from_pi_graph,
+    thread_base_profile_changed, upstream_thread_base_profile_changed,
+};
+pub use power::{PowerLevelControlState, update_power_level};
+pub use profile::{
+    AffinityType, BaseProfile, EffectiveProfile, InheritedProfileValues, QueueDisposition,
+    SchedDeadlineParams, SchedDiscipline, SchedulerQueueState, SchedulerState,
+    WaitQueueInheritedSchedulerState,
+};
+pub(crate) use reschedule::trampoline_lock_handoff;
+pub use run_queue::{RunQueue, find_earliest_eligible_thread};
 
 #[cfg(ktest)]
 mod tests;
