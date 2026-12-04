@@ -4,10 +4,35 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::current::current_get;
+use super::lifecycle::current_exit;
+use super::preempt::PreemptDisabledToken;
+use super::{
+    RSEQ_BAD_IP, THREAD_RESTRICTED_KICK_COUNT, THREAD_SAMPLING_FAILED, THREAD_SIGNAL_CHECK_RSEQ,
+    THREAD_SIGNAL_KILL, THREAD_SIGNAL_POLICY_EXCEPTION, THREAD_SIGNAL_POLICY_KILL,
+    THREAD_SIGNAL_RESTRICTED_KICK, THREAD_SIGNAL_SAMPLE_STACK, THREAD_SIGNAL_SUSPEND,
+    THREAD_SUSPEND_COUNT, Thread, ThreadPtr, ZX_ERR_INTERNAL_INTR_KILLED,
+    ZX_ERR_INTERNAL_INTR_RETRY,
+};
+use crate::arch_rs::enable_ints;
+use crate::kconcurrent::{
+    Action, ChainLockProof, ChainLockTransaction, ChainLockTransactionToken, ChainLocked, DONE,
+    IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION, OwnerGuard, PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION,
+    TransactionResult, clt_tag, single_chain_lock_guard_owned,
+};
+use crate::kernel::deferred_deleter::{DeferredDeleteGuard, DeferredDeleteScope, drain_current};
+use crate::kernel::owned_wait_queue::OwnedWaitQueue;
+use crate::kernel::scheduler;
+use crate::kernel::scheduler_state::ThreadStateKind;
+use crate::kernel::timer::Timer;
+use crate::kernel::types::{cpu_mask_t, cpu_num_t};
+use crate::kernel::wait_queue::{Interruptible, ThreadState, WaitQueueBase};
+use core::cell::UnsafeCell;
+use core::ffi::c_void;
+use core::mem::{ManuallyDrop, MaybeUninit};
+use core::ptr::NonNull;
+use zx_status::Status;
+use zx_types::{zx_instant_mono_t, zx_rseq_t};
 
 const LOCAL_TRACE: u32 = 0;
 

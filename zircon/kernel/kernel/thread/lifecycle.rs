@@ -4,10 +4,38 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::current::current_get;
+use super::preempt::{PreemptDisabledToken, preempt_is_enabled};
+use super::{
+    MigrateStage, THREAD_CREATE_COUNT, THREAD_DETACHED_EXIT_COUNT, THREAD_FLAG_DETACHED,
+    THREAD_FLAG_FREE_STRUCT, THREAD_JOIN_COUNT, THREAD_RESUME_COUNT, THREAD_SIGNAL_SUSPEND,
+    TaskState, Thread, ThreadListLockClass, ThreadPtr, migrate_list, thread_list,
+};
+use crate::arch_rs::enable_ints;
+use crate::kconcurrent::{
+    Action, ChainLock, ChainLockTransaction, ChainLockTransactionToken, ChainLocked, DONE,
+    IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION, OwnerGuard, PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION,
+    TransactionResult, acquire_both_or_backoff, clt_tag, single_chain_lock_guard,
+    single_chain_lock_guard_owned,
+};
+use crate::kernel::auto_preempt_disabler::AnnotatedAutoPreemptDisabler;
+use crate::kernel::deferred_deleter::{
+    DeferredDeleteGuard, DeferredDeleteScope, drain_and_detach_current,
+};
+use crate::kernel::dpc::{Dpc, DpcRunner, QueueType};
+use crate::kernel::owned_wait_queue::OwnedWaitQueue;
+use crate::kernel::owned_wait_queue_pool::OwnedWaitQueuePool;
+use crate::kernel::scheduler;
+use crate::kernel::scheduler_state::{SchedulerStateBaseProfile, ThreadStateKind};
+use crate::ksync_kernel::{IrqSavePolicy, NoIrqSavePolicy};
+use crate::platform_rs::timer::InstantMono;
+use core::ffi::{CStr, c_char, c_void};
+use core::mem::MaybeUninit;
+use core::ptr::NonNull;
+use core::sync::atomic::Ordering;
+use ksync::LockToken;
+use zx_status::Status;
+use zx_types::ZX_OBJ_TYPE_THREAD;
 
 impl Thread {
     /// Erase this thread from all global lists, where applicable.

@@ -4,10 +4,18 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::Thread;
+use super::current::current_get;
+use crate::kernel::relaxed_atomic::{RelaxedAtomicI64, RelaxedAtomicU32};
+use crate::kernel::types::cpu_mask_t;
+use crate::platform_rs::timer::{DurationMono, InstantMono};
+use core::marker::PhantomData;
+use core::mem::{align_of, offset_of, size_of};
+use core::ptr::NonNull;
+use core::sync::atomic::Ordering;
+use thread_layout_bindings as layout;
+use zr::static_assert;
+use zx_types::zx_instant_mono_t;
 
 /// Per-thread preemption state.
 #[repr(C)]

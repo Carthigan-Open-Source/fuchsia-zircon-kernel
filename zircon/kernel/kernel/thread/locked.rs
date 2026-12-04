@@ -4,10 +4,28 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::current::current_get;
+use super::{
+    ContextSwitchFn, MigrateFn, OwnedWaitQueueList, THREAD_SIGNAL_KILL, Thread,
+    ThreadListLockClass, get_arch, migrate_list, scheduler_state,
+};
+use crate::kconcurrent::{
+    CallsiteInfo as CltTag, ChainLock, ChainLockProof, IrqSave, SingleChainLockGuard,
+    SingleChainLockScope,
+};
+use crate::kernel::scheduler;
+use crate::kernel::scheduler_state::{SchedulerState, ThreadStateKind};
+use crate::kernel::types::{cpu_mask_t, cpu_num_t};
+use crate::kernel::wait_queue::ThreadState;
+use crate::ksync_kernel::NoIrqSavePolicy;
+use crate::platform_rs::timer::{DurationMono, InstantMono};
+use crate::vm::vm_aspace::VmAspace;
+use core::ffi::c_void;
+use core::mem::MaybeUninit;
+use core::pin::Pin;
+use core::ptr::NonNull;
+use core::sync::atomic::Ordering;
+use ksync::LockToken;
 
 /// Accessors and locked operations for a [`Thread`] guarded by its chain lock.
 impl<'p> ChainLockProof<'p, Thread> {
@@ -351,7 +369,8 @@ impl<'p> ChainLockProof<'p, Thread> {
         unsafe { Pin::new_unchecked(thread.owned_wait_queues.get_mut(token)) }
     }
 
-    /// Returns the policy exception code saved by [`signal_policy_exception`].
+    /// Returns the policy exception code saved by
+    /// [`signal_policy_exception`](super::signal_policy_exception).
     pub(super) fn extra_policy_exception_code(&self) -> u32 {
         // SAFETY: `self` proves `owner().lock()` is held, and that lock guards
         // `extra_policy_exception_code`.
@@ -366,7 +385,8 @@ impl<'p> ChainLockProof<'p, Thread> {
         unsafe { thread.extra_policy_exception_code.get_mut(token) }
     }
 
-    /// Returns the policy exception data saved by [`signal_policy_exception`].
+    /// Returns the policy exception data saved by
+    /// [`signal_policy_exception`](super::signal_policy_exception).
     pub(super) fn extra_policy_exception_data(&self) -> u32 {
         // SAFETY: `self` proves `owner().lock()` is held, and that lock guards
         // `extra_policy_exception_data`.
@@ -525,7 +545,7 @@ impl<'p> ChainLockProof<'p, Thread> {
     ///
     /// # Safety
     ///
-    /// - [`thread_lists_init`] must have completed.
+    /// - [`thread_lists_init`](super::thread_lists_init) must have completed.
     /// - This thread must not have been erased via [`Thread::erase_from_lists_locked`].
     /// - The caller must not currently hold any scheduler `queue_lock_`.
     #[must_use]

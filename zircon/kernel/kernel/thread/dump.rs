@@ -4,10 +4,25 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::current::current_get;
+use super::{
+    THREAD_FLAG_DETACHED, THREAD_FLAG_FREE_STRUCT, THREAD_FLAG_IDLE, THREAD_FLAG_VCPU, Thread,
+    ThreadListLockClass, for_each_thread_raw,
+};
+use crate::backtrace::Backtrace;
+use crate::kconcurrent::{IRQ_SAVE_OPTION, clt_tag};
+use crate::kernel::owned_wait_queue::OwnedWaitQueue;
+use crate::kernel::scheduler;
+use crate::kernel::scheduler_state::ThreadStateKind;
+use crate::kernel::wait_queue::ThreadState;
+use crate::ksync_kernel::IrqSavePolicy;
+use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
+use core::ffi::{CStr, c_void};
+use core::mem::size_of;
+use core::sync::atomic::Ordering;
+use fbl::NameArray;
+use ksync::LockToken;
+use zx_types::{ZX_MAX_NAME_LEN, zx_koid_t};
 
 impl Thread {
     /// Dump the information of a single thread (`Thread::Dump`).
@@ -44,7 +59,8 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// [`init_early`] (specifically [`thread_lists_init`]) must have completed.
+    /// [`init_early`](super::init_early) (specifically
+    /// [`thread_lists_init`](super::thread_lists_init)) must have completed.
     unsafe fn dump_all_locked(
         match_owner: Option<&CStr>,
         full: bool,
@@ -78,7 +94,7 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// [`init_early`] must have completed.
+    /// [`init_early`](super::init_early) must have completed.
     pub unsafe fn dump_all(match_owner: Option<&CStr>, full: bool) {
         ksync::lock!(let list_guard = Thread::get_list_lock().lock_policy::<IrqSavePolicy>());
         // SAFETY: Caller guarantees `init_early()` has completed.
@@ -90,7 +106,7 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// - [`thread_lists_init`] must have completed.
+    /// - [`thread_lists_init`](super::thread_lists_init) must have completed.
     /// - Because this method bypasses `Thread::get_list_lock()` and per-thread chain locks, it must
     ///   only be called during a kernel panic when normal locking is unsafe or unavailable and
     ///   reads are best effort.
@@ -113,7 +129,7 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// [`init_early`] must have completed.
+    /// [`init_early`](super::init_early) must have completed.
     pub unsafe fn dump_tid(tid: zx_koid_t, full: bool) {
         ksync::lock!(let list_guard = Thread::get_list_lock().lock_policy::<IrqSavePolicy>());
         // SAFETY: Caller guarantees `init_early()` has completed.
@@ -125,7 +141,8 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// [`init_early`] (specifically [`thread_lists_init`]) must have completed.
+    /// [`init_early`](super::init_early) (specifically
+    /// [`thread_lists_init`](super::thread_lists_init)) must have completed.
     unsafe fn dump_tid_locked(
         tid: zx_koid_t,
         full: bool,
@@ -155,7 +172,7 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// - [`thread_lists_init`] must have completed.
+    /// - [`thread_lists_init`](super::thread_lists_init) must have completed.
     /// - Because this method bypasses `Thread::get_list_lock()` and per-thread chain locks, it must
     ///   only be called during a kernel panic when normal locking is unsafe or unavailable and
     ///   reads are best effort.

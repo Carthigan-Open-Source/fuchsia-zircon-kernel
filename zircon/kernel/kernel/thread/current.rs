@@ -4,10 +4,31 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::{
+    MemoryAllocationState, THREAD_SIGNAL_KILL, Thread, ThreadPtr, ThreadStallState,
+    ZX_ERR_INTERNAL_INTR_KILLED, ZX_ERR_INTERNAL_INTR_RETRY, active_aspace, in_restricted,
+    is_running, memory_stall_state, set_memory_stall_state,
+};
+use crate::kconcurrent::{
+    ChainLock, ChainLockProof, ChainLockTransaction, ChainLockTransactionToken, ChainLocked, DONE,
+    IRQ_SAVE_OPTION, OwnerGuard, TransactionResult, clt_tag, single_chain_lock_guard,
+};
+use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
+use crate::kernel::deadline::{Deadline, SlackMode, TimerSlack};
+use crate::kernel::restricted_state::RestrictedState;
+use crate::kernel::scheduler;
+use crate::kernel::scheduler_state::ThreadStateKind;
+use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
+use crate::kernel::types::cpu_num_t;
+use crate::kernel::wait_queue::{Interruptible, ThreadState};
+use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
+use crate::vm::vm_aspace::VmAspace;
+use core::ffi::c_void;
+use core::marker::PhantomData;
+use core::ptr::NonNull;
+use core::sync::atomic::Ordering;
+use zx_status::Status;
+use zx_types::zx_instant_mono_t;
 
 impl Thread {
     /// Handles expiration of a thread sleep timer.

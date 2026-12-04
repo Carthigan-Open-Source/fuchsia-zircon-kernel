@@ -4,12 +4,11 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::arch_rs::enable_ints;
 pub use crate::backtrace::Backtrace;
 use crate::flow_id;
-use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
+use crate::platform_rs::timer::{DurationMono, InstantMono};
 use core::cell::UnsafeCell;
-use core::ffi::{CStr, c_char, c_void};
+use core::ffi::{c_char, c_void};
 use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
@@ -26,28 +25,19 @@ use thread_layout_bindings as layout;
 use zr::{Opaque, static_assert};
 use zx_status::Status;
 use zx_types::{
-    ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_THREAD, ZX_TIME_INFINITE_PAST, zx_instant_mono_t,
-    zx_koid_t, zx_rseq_t, zx_status_t,
+    ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_THREAD, zx_instant_mono_t, zx_koid_t, zx_rseq_t,
+    zx_status_t,
 };
 
 use crate::kconcurrent::ChainLock;
-use crate::kernel::deadline::{Deadline, SlackMode, TimerSlack};
-use crate::kernel::deferred_deleter::{
-    DeferredDeleteGuard, DeferredDeleteScope, drain_and_detach_current, drain_current,
-};
-use crate::kernel::dpc::{Dpc, DpcRunner, QueueType};
-use crate::kernel::idle_power_thread::{IdlePowerThread, State as IdlePowerState};
+use crate::kernel::deadline::Deadline;
+use crate::kernel::deferred_deleter::DeferredDeleteScope;
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
-use crate::kernel::owned_wait_queue_pool::OwnedWaitQueuePool;
-use crate::kernel::percpu::PerCpu;
-use crate::kernel::relaxed_atomic::{RelaxedAtomicI64, RelaxedAtomicU32, RelaxedAtomicU64};
+use crate::kernel::relaxed_atomic::{RelaxedAtomicU32, RelaxedAtomicU64};
 use crate::kernel::restricted_state::RestrictedState;
 use crate::kernel::scheduler;
-use crate::kernel::scheduler_state::{
-    IDLE_PRIORITY, SchedulerState, SchedulerStateBaseProfile, ThreadStateKind,
-};
-use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
-use crate::kernel::types::{SMP_MAX_CPUS, cpu_mask_t, cpu_num_t, cpu_num_to_mask};
+use crate::kernel::scheduler_state::{SchedulerState, SchedulerStateBaseProfile, ThreadStateKind};
+use crate::kernel::types::{cpu_mask_t, cpu_num_t};
 use crate::kernel::wait_queue::{
     ResourceOwnership, ThreadState, WaitQueue, WaitQueueBase, WaitQueueLockClass,
 };
@@ -57,17 +47,10 @@ use crate::vm::vm_aspace::VmAspace;
 
 pub use crate::kconcurrent::CallsiteInfo as CltTag;
 use crate::kconcurrent::{
-    Action, ChainLockProof, ChainLockTransaction, ChainLockTransactionToken, ChainLocked,
-    ClassedChainLock, DONE, IRQ_SAVE_OPTION, IrqSave, NO_IRQ_SAVE_OPTION, OwnerGuard,
-    PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION, SingleChainLockGuard, SingleChainLockScope,
-    TransactionResult, acquire_both_or_backoff, clt_tag, single_chain_lock_guard,
-    single_chain_lock_guard_owned,
+    ChainLockProof, ChainLockTransaction, ChainLockTransactionToken, ChainLocked, ClassedChainLock,
+    IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION, OwnerGuard, clt_tag, single_chain_lock_guard,
 };
 
-// The rest of this module lives in the files below. They were split out of this file
-// without changing the code in them. Each is re-exported whole here, and each starts with
-// `use super::*;`, so that the module keeps the single namespace it had as one file and
-// paths used elsewhere in the kernel still resolve.
 mod current;
 mod dump;
 mod init;
@@ -75,13 +58,38 @@ mod lifecycle;
 mod locked;
 mod preempt;
 mod signals;
-pub use current::*;
-pub use dump::*;
-pub use init::*;
-pub use lifecycle::*;
-pub use locked::*;
-pub use preempt::*;
-pub use signals::*;
+pub use current::{
+    ScopedMemoryAllocationDisabled, ScopedMemoryStall, current_active_aspace,
+    current_active_aspace_ptr, current_clear_aspace, current_get,
+    current_memory_allocation_state_is_enabled, current_restricted_state, current_runtime,
+    current_set_restricted_state, current_switch_aspace, current_user_thread, migrate_to_cpu,
+    page_fault, preempt, reschedule, sleep, sleep_etc, sleep_interruptible, sleep_relative,
+    soft_fault, soft_fault_in_range, switch_aspace, with_exception_context, r#yield,
+};
+pub use dump::{
+    current_dump_during_panic, current_get_backtrace, current_get_backtrace_with_fp,
+    dump_current_stack,
+};
+pub use init::{
+    create_idle_thread, current_become_idle, init_early, secondary_cpu_entry,
+    secondary_cpu_init_early,
+};
+pub use lifecycle::{
+    DEFAULT_PRIORITY, HIGH_PRIORITY, LOW_PRIORITY, create, create_etc, create_with_priority,
+    create_with_profile, current_exit, spawn,
+};
+pub use locked::{ThreadLockGuard, ThreadLockTarget, thread_lock_guard};
+pub use preempt::{
+    PreemptDisabledToken, PreemptionState, current_preemption_state, eager_resched_disable,
+    eager_resched_disable_count, eager_resched_reenable, preempt_clear_timeslice_extension,
+    preempt_disable, preempt_disable_count, preempt_is_enabled, preempt_reenable,
+    preempt_set_pending, preempt_set_pending_mask, preempt_set_timeslice_extension,
+    preempts_pending, thread_preempts_pending, thread_preempts_pending_add,
+};
+pub use signals::{
+    current_check_for_restricted_kick, current_kill, process_pending_signals,
+    signal_policy_exception, signal_policy_kill, signal_sample_stack,
+};
 
 #[cfg(ktest)]
 mod preempt_disable_tests;

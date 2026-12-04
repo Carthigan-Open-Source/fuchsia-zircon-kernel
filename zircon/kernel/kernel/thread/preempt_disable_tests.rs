@@ -4,23 +4,20 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
-
 /// Preemption disable and timeslice extension unit tests.
-#[cfg(ktest)]
 #[unittest::suite(name = "preempt_disable_tests_rust")]
 mod preempt_disable_tests {
-    use super::{
-        AnnotatedAutoEagerReschedDisabler, AutoEagerReschedDisabler, AutoExpiringPreemptDisabler,
-        AutoPreemptDisabler, DEFAULT_PRIORITY, PreemptionState, ThreadLockGuard, ThreadPtr,
-        create_with_priority, current_get, current_preemption_state, preempt, reschedule,
-        sleep_relative, r#yield,
-    };
+    use super::super::ThreadPtr;
+    use super::super::current::{current_get, preempt, reschedule, sleep_relative, r#yield};
+    use super::super::lifecycle::{DEFAULT_PRIORITY, create_with_priority};
+    use super::super::locked::{ThreadLockGuard, thread_lock_guard};
+    use super::super::preempt::{PreemptionState, current_preemption_state};
     use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
     use crate::kconcurrent::clt_tag;
+    use crate::kernel::auto_preempt_disabler::{
+        AnnotatedAutoEagerReschedDisabler, AutoEagerReschedDisabler, AutoExpiringPreemptDisabler,
+        AutoPreemptDisabler,
+    };
     use crate::kernel::deadline::{Deadline, TimerSlack};
     use crate::kernel::event::Event;
     use crate::kernel::interrupt::{IntHandlerSavedState, int_handler_finish, int_handler_start};

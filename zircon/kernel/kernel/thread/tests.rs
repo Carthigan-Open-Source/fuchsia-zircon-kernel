@@ -4,43 +4,49 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
-
 /// Unit tests for Thread.
-#[cfg(ktest)]
 #[unittest::suite(name = "thread")]
 mod tests {
-    use super::{
-        AnnotatedAutoEagerReschedDisabler, AnnotatedAutoPreemptDisabler, AutoPreemptDisabler,
-        ChainLocked, ContextSwitchFn, DEFAULT_PRIORITY, Interruptible, LOW_PRIORITY,
-        MAX_SLEEP_SLACK, MIN_SLEEP_SLACK, MigrateFn, MigrateStage, SchedulerStateBaseProfile,
-        ScopedMemoryAllocationDisabled, ScopedMemoryStall, THREAD_DETACHED_EXIT_COUNT, Thread,
-        ThreadLockGuard, ThreadPtr, ThreadStallState, ThreadStateKind, accessed_fault, create_etc,
-        create_with_priority, current_exit, current_get, current_get_backtrace,
-        current_get_backtrace_with_fp, current_memory_allocation_state, current_runtime,
-        eager_resched_disable_count, format_cpu_name, layout, page_fault, reschedule, sleep,
-        sleep_etc, sleep_interruptible, sleep_relative, sleep_slack, soft_fault,
-        soft_fault_in_range, thread_id_to_thread_slow, thread_state_to_str, r#yield,
+    use super::super::current::{
+        MAX_SLEEP_SLACK, MIN_SLEEP_SLACK, ScopedMemoryAllocationDisabled, ScopedMemoryStall,
+        accessed_fault, current_get, current_memory_allocation_state, current_runtime, page_fault,
+        reschedule, sleep, sleep_etc, sleep_interruptible, sleep_relative, sleep_slack, soft_fault,
+        soft_fault_in_range, r#yield,
+    };
+    use super::super::dump::{
+        current_get_backtrace, current_get_backtrace_with_fp, thread_state_to_str,
+    };
+    use super::super::init::format_cpu_name;
+    use super::super::lifecycle::{
+        DEFAULT_PRIORITY, LOW_PRIORITY, create_etc, create_with_priority, current_exit,
+    };
+    use super::super::locked::{ThreadLockGuard, thread_lock_guard};
+    use super::super::preempt::eager_resched_disable_count;
+    use super::super::{
+        ContextSwitchFn, MigrateFn, MigrateStage, THREAD_DETACHED_EXIT_COUNT, Thread, ThreadPtr,
+        ThreadStallState, thread_id_to_thread_slow,
     };
     use crate::arch_rs::{curr_cpu_num, enable_ints};
     use crate::backtrace::Backtrace;
     use crate::kconcurrent::{
-        ChainLockProof, ChainLockTransaction, DONE, IRQ_SAVE_OPTION, OwnerGuard,
+        ChainLockProof, ChainLockTransaction, ChainLocked, DONE, IRQ_SAVE_OPTION, OwnerGuard,
         SingleChainLockGuard, clt_tag, single_chain_lock_guard_owned,
+    };
+    use crate::kernel::auto_preempt_disabler::{
+        AnnotatedAutoEagerReschedDisabler, AnnotatedAutoPreemptDisabler, AutoPreemptDisabler,
     };
     use crate::kernel::deadline::{Deadline, TimerSlack};
     use crate::kernel::event::Event;
     use crate::kernel::mp::{CPU_MASK_ALL, INVALID_CPU, cpu_num_to_mask, get_online_mask};
     use crate::kernel::owned_wait_queue::{DefaultWakeHooks, OwnedWaitQueue};
     use crate::kernel::scheduler::{Scheduler, peek_active_mask, trampoline_lock_handoff};
+    use crate::kernel::scheduler_state::{SchedulerStateBaseProfile, ThreadStateKind};
     use crate::kernel::types::{
         BOOT_CPU_ID, cpu_mask_t, cpu_num_t, highest_cpu_set, lowest_cpu_set,
     };
     use crate::kernel::wait_queue::{
-        BlockedThreadTreeTag, MinRelativeDeadlineTraits, PRIMARY_KEY_ZERO, ResourceOwnership,
+        BlockedThreadTreeTag, Interruptible, MinRelativeDeadlineTraits, PRIMARY_KEY_ZERO,
+        ResourceOwnership,
     };
     use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
     use core::cell::Cell;
@@ -51,6 +57,7 @@ mod tests {
     use fbl::{WavlTreeAugmentedInvariantObserverTraits, WavlTreeContainable, WavlTreeKeyable};
     use kprint::kprintln;
     use pin_init::{PinInit, pin_data, pinned_drop};
+    use thread_layout_bindings as layout;
     use unittest::{
         assert_eq, assert_false, assert_gt, assert_ne, assert_true, expect_eq, expect_err,
         expect_false, expect_ge, expect_ne, expect_ok, expect_true, unwrap_ok, unwrap_some,
@@ -404,20 +411,20 @@ mod tests {
         let ctx = unsafe { &*arg.cast::<WaitCtx>() };
         // SAFETY: As above for the event the context points at.
         let event = unsafe { &*ctx.event };
-        match event.wait_deadline(ctx.deadline, super::Interruptible::No) {
+        match event.wait_deadline(ctx.deadline, super::super::Interruptible::No) {
             Ok(()) => ctx.retcode,
             Err(status) => status.into_raw(),
         }
     }
 
     /// Waits for `waiter` to enter `THREAD_BLOCKED` in a wait queue.
-    fn wait_until_blocked(waiter: super::ThreadPtr) -> bool {
+    fn wait_until_blocked(waiter: super::super::ThreadPtr) -> bool {
         for _ in 0..5000 {
             // SAFETY: Callers have not joined `waiter` yet.
             if unsafe { waiter.is_blocked() } {
                 return true;
             }
-            let _ = super::sleep_relative(DurationMono(1_000_000)); // 1ms
+            let _ = super::super::sleep_relative(DurationMono(1_000_000)); // 1ms
         }
         false
     }
@@ -428,7 +435,7 @@ mod tests {
     /// it live.
     struct ParkedWaiter<'a> {
         ctx: &'a WaitCtx,
-        thread: Option<super::ThreadPtr>,
+        thread: Option<super::super::ThreadPtr>,
     }
 
     impl<'a> ParkedWaiter<'a> {
@@ -436,7 +443,7 @@ mod tests {
         fn spawn(ctx: &'a WaitCtx) -> Option<Self> {
             // SAFETY: `ctx` outlives the thread, which `join`/`Drop` joins.
             let thread = unsafe {
-                super::spawn(
+                super::super::spawn(
                     c"thread_rust_waiter".as_ptr(),
                     wait_entry,
                     core::ptr::from_ref(ctx).cast_mut().cast(),
@@ -447,13 +454,13 @@ mod tests {
             wait_until_blocked(thread).then_some(waiter)
         }
 
-        fn thread(&self) -> &super::Thread {
+        fn thread(&self) -> &super::super::Thread {
             // SAFETY: The waiter has not been joined (it is still in `self.thread`), so its
             // `Thread` is alive for as long as `self` is borrowed.
             unsafe { &*self.ptr().as_ptr() }
         }
 
-        fn ptr(&self) -> super::ThreadPtr {
+        fn ptr(&self) -> super::super::ThreadPtr {
             self.thread.expect("only `join`/`joined_elsewhere` take the thread, consuming self")
         }
 
@@ -501,11 +508,11 @@ mod tests {
         let _restore = zr::defer(|| {
             // SAFETY: Restores the parked waiter's original flags before `waiter` is dropped.
             unsafe {
-                thread.set_free_struct(saved & super::THREAD_FLAG_FREE_STRUCT != 0);
-                thread.set_idle(saved & super::THREAD_FLAG_IDLE != 0);
-                thread.set_detached(saved & super::THREAD_FLAG_DETACHED != 0);
+                thread.set_free_struct(saved & super::super::THREAD_FLAG_FREE_STRUCT != 0);
+                thread.set_idle(saved & super::super::THREAD_FLAG_IDLE != 0);
+                thread.set_detached(saved & super::super::THREAD_FLAG_DETACHED != 0);
             }
-            thread.set_vcpu(saved & super::THREAD_FLAG_VCPU != 0);
+            thread.set_vcpu(saved & super::super::THREAD_FLAG_VCPU != 0);
         });
 
         expect_false!(thread.is_idle());
@@ -515,47 +522,47 @@ mod tests {
         // SAFETY: `waiter` is parked in `event` and all flags are restored before it wakes/exits.
         unsafe { thread.set_free_struct(true) };
         expect_true!(thread.free_struct());
-        expect_true!(thread.flags() & super::THREAD_FLAG_FREE_STRUCT != 0);
+        expect_true!(thread.flags() & super::super::THREAD_FLAG_FREE_STRUCT != 0);
         // SAFETY: As above.
         unsafe { thread.set_free_struct(false) };
         expect_false!(thread.free_struct());
         // SAFETY: As above.
-        unsafe { thread.set_free_struct(saved & super::THREAD_FLAG_FREE_STRUCT != 0) };
-        expect_eq!(thread.free_struct(), saved & super::THREAD_FLAG_FREE_STRUCT != 0);
+        unsafe { thread.set_free_struct(saved & super::super::THREAD_FLAG_FREE_STRUCT != 0) };
+        expect_eq!(thread.free_struct(), saved & super::super::THREAD_FLAG_FREE_STRUCT != 0);
 
         // SAFETY: As above.
         unsafe { thread.set_idle(true) };
         expect_true!(thread.is_idle());
         // SAFETY: `thread` is a valid `Thread`.
         expect_true!(unsafe { Thread::is_idle_ptr(core::ptr::from_ref(thread)) });
-        expect_true!(thread.flags() & super::THREAD_FLAG_IDLE != 0);
+        expect_true!(thread.flags() & super::super::THREAD_FLAG_IDLE != 0);
         // SAFETY: As above.
         unsafe { thread.set_idle(false) };
         expect_false!(thread.is_idle());
         // SAFETY: `thread` is a valid `Thread`.
         expect_false!(unsafe { Thread::is_idle_ptr(core::ptr::from_ref(thread)) });
         // SAFETY: As above.
-        unsafe { thread.set_idle(saved & super::THREAD_FLAG_IDLE != 0) };
-        expect_eq!(thread.is_idle(), saved & super::THREAD_FLAG_IDLE != 0);
+        unsafe { thread.set_idle(saved & super::super::THREAD_FLAG_IDLE != 0) };
+        expect_eq!(thread.is_idle(), saved & super::super::THREAD_FLAG_IDLE != 0);
 
         thread.set_vcpu(true);
         expect_true!(thread.vcpu());
-        expect_true!(thread.flags() & super::THREAD_FLAG_VCPU != 0);
+        expect_true!(thread.flags() & super::super::THREAD_FLAG_VCPU != 0);
         thread.set_vcpu(false);
         expect_false!(thread.vcpu());
-        thread.set_vcpu(saved & super::THREAD_FLAG_VCPU != 0);
-        expect_eq!(thread.vcpu(), saved & super::THREAD_FLAG_VCPU != 0);
+        thread.set_vcpu(saved & super::super::THREAD_FLAG_VCPU != 0);
+        expect_eq!(thread.vcpu(), saved & super::super::THREAD_FLAG_VCPU != 0);
 
         // SAFETY: As above.
         unsafe { thread.set_detached(true) };
         expect_true!(thread.detached());
-        expect_true!(thread.flags() & super::THREAD_FLAG_DETACHED != 0);
+        expect_true!(thread.flags() & super::super::THREAD_FLAG_DETACHED != 0);
         // SAFETY: As above.
         unsafe { thread.set_detached(false) };
         expect_false!(thread.detached());
         // SAFETY: As above.
-        unsafe { thread.set_detached(saved & super::THREAD_FLAG_DETACHED != 0) };
-        expect_eq!(thread.detached(), saved & super::THREAD_FLAG_DETACHED != 0);
+        unsafe { thread.set_detached(saved & super::super::THREAD_FLAG_DETACHED != 0) };
+        expect_eq!(thread.detached(), saved & super::super::THREAD_FLAG_DETACHED != 0);
 
         expect_eq!(thread.flags(), saved);
         drop(_restore);
@@ -574,32 +581,45 @@ mod tests {
         let initial = thread.signals();
         expect_ok!(thread.check_kill_or_suspend_signal());
 
-        thread.set_signals(super::THREAD_SIGNAL_KILL);
-        expect_true!(thread.signals() & super::THREAD_SIGNAL_KILL != 0);
-        expect_err!(thread.check_kill_or_suspend_signal(), super::ZX_ERR_INTERNAL_INTR_KILLED);
-        thread.clear_signals(super::THREAD_SIGNAL_KILL);
-        expect_true!(thread.signals() & super::THREAD_SIGNAL_KILL == 0);
+        thread.set_signals(super::super::THREAD_SIGNAL_KILL);
+        expect_true!(thread.signals() & super::super::THREAD_SIGNAL_KILL != 0);
+        expect_err!(
+            thread.check_kill_or_suspend_signal(),
+            super::super::ZX_ERR_INTERNAL_INTR_KILLED
+        );
+        thread.clear_signals(super::super::THREAD_SIGNAL_KILL);
+        expect_true!(thread.signals() & super::super::THREAD_SIGNAL_KILL == 0);
 
-        thread.set_signals(super::THREAD_SIGNAL_SUSPEND);
-        expect_err!(thread.check_kill_or_suspend_signal(), super::ZX_ERR_INTERNAL_INTR_RETRY);
-        expect_err!(thread.check_kill_or_suspend_signal_mask(0), super::ZX_ERR_INTERNAL_INTR_RETRY);
-        expect_ok!(thread.check_kill_or_suspend_signal_mask(super::THREAD_SIGNAL_SUSPEND));
+        thread.set_signals(super::super::THREAD_SIGNAL_SUSPEND);
+        expect_err!(
+            thread.check_kill_or_suspend_signal(),
+            super::super::ZX_ERR_INTERNAL_INTR_RETRY
+        );
+        expect_err!(
+            thread.check_kill_or_suspend_signal_mask(0),
+            super::super::ZX_ERR_INTERNAL_INTR_RETRY
+        );
+        expect_ok!(thread.check_kill_or_suspend_signal_mask(super::super::THREAD_SIGNAL_SUSPEND));
 
         // When both KILL and SUSPEND are raised, KILL takes precedence unless masked.
-        thread.set_signals(super::THREAD_SIGNAL_KILL);
-        expect_err!(thread.check_kill_or_suspend_signal(), super::ZX_ERR_INTERNAL_INTR_KILLED);
+        thread.set_signals(super::super::THREAD_SIGNAL_KILL);
         expect_err!(
-            thread.check_kill_or_suspend_signal_mask(super::THREAD_SIGNAL_SUSPEND),
-            super::ZX_ERR_INTERNAL_INTR_KILLED
+            thread.check_kill_or_suspend_signal(),
+            super::super::ZX_ERR_INTERNAL_INTR_KILLED
         );
         expect_err!(
-            thread.check_kill_or_suspend_signal_mask(super::THREAD_SIGNAL_KILL),
-            super::ZX_ERR_INTERNAL_INTR_RETRY
+            thread.check_kill_or_suspend_signal_mask(super::super::THREAD_SIGNAL_SUSPEND),
+            super::super::ZX_ERR_INTERNAL_INTR_KILLED
+        );
+        expect_err!(
+            thread.check_kill_or_suspend_signal_mask(super::super::THREAD_SIGNAL_KILL),
+            super::super::ZX_ERR_INTERNAL_INTR_RETRY
         );
         expect_ok!(thread.check_kill_or_suspend_signal_mask(
-            super::THREAD_SIGNAL_KILL | super::THREAD_SIGNAL_SUSPEND
+            super::super::THREAD_SIGNAL_KILL | super::super::THREAD_SIGNAL_SUSPEND
         ));
-        thread.clear_signals(super::THREAD_SIGNAL_KILL | super::THREAD_SIGNAL_SUSPEND);
+        thread
+            .clear_signals(super::super::THREAD_SIGNAL_KILL | super::super::THREAD_SIGNAL_SUSPEND);
         expect_ok!(thread.check_kill_or_suspend_signal());
         expect_eq!(thread.signals(), initial);
 
@@ -609,10 +629,10 @@ mod tests {
     /// Verifies `set_name` truncation and zero-fill on the current thread, restoring its name.
     #[test]
     fn test_thread_name() {
-        let current_ptr = super::current_get();
+        let current_ptr = super::super::current_get();
         // SAFETY: `current_get()` returns a valid pointer to the running thread, which stays alive
         // for the duration of this test.
-        let current: &super::Thread = unsafe { &*current_ptr };
+        let current: &super::super::Thread = unsafe { &*current_ptr };
         let saved = current.name();
         let _restore = zr::defer(|| {
             current.set_name(saved.as_bytes());
@@ -672,7 +692,7 @@ mod tests {
         // SAFETY: Threading is initialized during ktests and `thread_ptr` is the live current
         // thread.
         unsafe {
-            let thread_ptr = super::ThreadPtr::current();
+            let thread_ptr = super::super::ThreadPtr::current();
             thread_ptr.set_name(b"via-ptr");
             expect_true!(thread_ptr.name().as_bytes() == b"via-ptr");
         }
@@ -681,23 +701,23 @@ mod tests {
     /// Verifies that a kernel thread has a nonzero tid and no pid.
     #[test]
     fn test_thread_tid_pid() {
-        let current_ptr = super::current_get();
+        let current_ptr = super::super::current_get();
         // SAFETY: `current_get()` returns a valid pointer to the running thread, which stays alive
         // for the duration of this test.
-        let current: &super::Thread = unsafe { &*current_ptr };
+        let current: &super::super::Thread = unsafe { &*current_ptr };
         expect_true!(current.tid() != 0);
         // SAFETY: `current_ptr` points to the valid current thread.
-        expect_eq!(current.tid(), unsafe { super::ThreadPtr::current().tid() });
+        expect_eq!(current.tid(), unsafe { super::super::ThreadPtr::current().tid() });
         expect_eq!(current.pid(), ZX_KOID_INVALID);
         // SAFETY: `current_ptr` points to the valid current thread.
-        expect_eq!(current.pid(), unsafe { super::ThreadPtr::current().pid() });
+        expect_eq!(current.pid(), unsafe { super::super::ThreadPtr::current().pid() });
     }
 
     /// Shared with a helper thread that joins `target` with `deadline` (monotonic) and exits with
     /// the target's retcode, or with the raw status `join` returned on failure; `joined` records
     /// whether the helper's join succeeded (and so consumed `target`).
     struct JoinCtx {
-        target: super::ThreadPtr,
+        target: super::super::ThreadPtr,
         deadline: InstantMono,
         joined: AtomicBool,
     }
@@ -724,7 +744,7 @@ mod tests {
     fn test_thread_spawn_and_join() {
         // SAFETY: `double_entry` only uses the value of `arg`.
         let thread = unsafe {
-            super::create(
+            super::super::create(
                 c"thread_rust_double".as_ptr(),
                 double_entry,
                 core::ptr::without_provenance_mut(21),
@@ -752,10 +772,10 @@ mod tests {
     ///
     /// The thread is neither joined nor detached, so it stays in `THREAD_DEATH` and keeps its
     /// memory until the caller joins or detaches it.
-    fn create_exited_thread() -> Option<super::ThreadPtr> {
+    fn create_exited_thread() -> Option<super::super::ThreadPtr> {
         // SAFETY: `double_entry` only uses the value of `arg`.
         let thread = unsafe {
-            super::create(
+            super::super::create(
                 c"thread_rust_exited".as_ptr(),
                 double_entry,
                 core::ptr::without_provenance_mut(21),
@@ -766,7 +786,7 @@ mod tests {
         unsafe { thread.resume() };
         wait_for_cond(|| {
             // SAFETY: The thread has been neither joined nor detached, so its `Thread` is alive.
-            let t: &super::Thread = unsafe { &*thread.as_ptr() };
+            let t: &super::super::Thread = unsafe { &*thread.as_ptr() };
             single_chain_lock_guard_owned!(
                 scope,
                 t,
@@ -820,7 +840,7 @@ mod tests {
         };
         // SAFETY: `join_ctx` outlives the joiner, which is joined below before returning.
         let joiner = unsafe {
-            super::spawn(
+            super::super::spawn(
                 c"thread_rust_joiner".as_ptr(),
                 join_entry,
                 core::ptr::from_ref(&join_ctx).cast_mut().cast(),
@@ -860,8 +880,9 @@ mod tests {
         let started_ptr: *mut c_void = core::ptr::from_ref(&started).cast_mut().cast();
         // SAFETY: `detached_entry` performs a single `Release` store to `started`, and the parent
         // waits unconditionally to observe it via `Acquire` load before dropping `started`.
-        let thread =
-            unsafe { super::create(c"thread_detached_exit".as_ptr(), detached_entry, started_ptr) };
+        let thread = unsafe {
+            super::super::create(c"thread_detached_exit".as_ptr(), detached_entry, started_ptr)
+        };
         assert_true!(thread.is_ok(), "failed to create detached thread");
         let thread = thread.expect("checked above");
         // SAFETY: `thread` has not been resumed or detached yet.
@@ -940,7 +961,7 @@ mod tests {
         let waiter_ctx = WaiterCtx { owq: &owq, owner: owner_ptr };
         // SAFETY: `waiter_ctx` outlives `waiter`, which is joined below before returning.
         let waiter = unsafe {
-            super::spawn(
+            super::super::spawn(
                 c"thread_owq_waiter".as_ptr(),
                 owq_waiter_entry,
                 core::ptr::from_ref(&waiter_ctx).cast_mut().cast(),
@@ -1015,7 +1036,7 @@ mod tests {
         };
         // SAFETY: `join_ctx` outlives the joiner, which is joined below before returning.
         let joiner = unsafe {
-            super::spawn(
+            super::super::spawn(
                 c"thread_rust_joiner".as_ptr(),
                 join_entry,
                 core::ptr::from_ref(&join_ctx).cast_mut().cast(),
@@ -1041,10 +1062,10 @@ mod tests {
     /// Returns whether a thread with `tid` is on the global thread list.
     fn on_thread_list(tid: zx_types::zx_koid_t) -> bool {
         ksync::lock!(
-            let list_guard = Thread::get_list_lock().lock_policy::<super::IrqSavePolicy>()
+            let list_guard = Thread::get_list_lock().lock_policy::<super::super::IrqSavePolicy>()
         );
         // SAFETY: `init_early()` completed during early boot before kernel tests run.
-        unsafe { super::thread_id_to_thread_slow(tid, list_guard.token()) }.is_some()
+        unsafe { super::super::thread_id_to_thread_slow(tid, list_guard.token()) }.is_some()
     }
 
     /// Verifies `create` lists the thread globally and `forget` unlists and frees it.
@@ -1052,7 +1073,11 @@ mod tests {
     fn test_thread_create_and_forget() {
         // SAFETY: `double_entry` only uses the value of `arg`; the thread is never resumed.
         let thread = unwrap_ok!(unsafe {
-            super::create(c"thread_rust_forget".as_ptr(), double_entry, core::ptr::null_mut())
+            super::super::create(
+                c"thread_rust_forget".as_ptr(),
+                double_entry,
+                core::ptr::null_mut(),
+            )
         });
         // SAFETY: The thread is alive until it is forgotten below.
         let tid = unsafe { thread.tid() };
@@ -1069,7 +1094,11 @@ mod tests {
     fn test_thread_join_detached_fails() {
         // SAFETY: `double_entry` only uses the value of `arg`.
         let thread = unwrap_ok!(unsafe {
-            super::create(c"thread_rust_detached".as_ptr(), double_entry, core::ptr::null_mut())
+            super::super::create(
+                c"thread_rust_detached".as_ptr(),
+                double_entry,
+                core::ptr::null_mut(),
+            )
         });
         // SAFETY: The thread is still in its initial state, so it stays alive until resumed below.
         let tid = unsafe { thread.tid() };
@@ -2442,7 +2471,7 @@ mod tests {
             let _preempt_disable = AnnotatedAutoPreemptDisabler::new();
             // SAFETY: `_preempt_disable` holds preemption disabled on the current thread and no
             // concurrent writes to `memory_stall_state` occur.
-            let state = unsafe { super::memory_stall_state(current_thread) };
+            let state = unsafe { super::super::memory_stall_state(current_thread) };
             assert_eq!(ThreadStallState::IgnoredKernelOnly, state);
         }
 
@@ -2452,7 +2481,7 @@ mod tests {
             let _preempt_disable = AnnotatedAutoPreemptDisabler::new();
             // SAFETY: `_preempt_disable` holds preemption disabled on the current thread and no
             // concurrent writes to `memory_stall_state` occur.
-            let state = unsafe { super::memory_stall_state(current_thread) };
+            let state = unsafe { super::super::memory_stall_state(current_thread) };
             assert_eq!(ThreadStallState::IgnoredKernelOnly, state);
         }
 
@@ -2461,7 +2490,7 @@ mod tests {
             let _preempt_disable = AnnotatedAutoPreemptDisabler::new();
             // SAFETY: `_preempt_disable` holds preemption disabled on the current thread and no
             // concurrent writes to `memory_stall_state` occur.
-            let state = unsafe { super::memory_stall_state(current_thread) };
+            let state = unsafe { super::super::memory_stall_state(current_thread) };
             assert_eq!(ThreadStallState::IgnoredKernelOnly, state);
         }
     }
@@ -2599,7 +2628,7 @@ mod tests {
         let (found_ptr, invalid_none) = {
             ksync::lock!(
                 let list_guard =
-                    Thread::get_list_lock().lock_policy::<super::IrqSavePolicy>()
+                    Thread::get_list_lock().lock_policy::<super::super::IrqSavePolicy>()
             );
             // SAFETY: `init_early()` completed during early boot before kernel tests run.
             let found_ptr = unsafe { thread_id_to_thread_slow(current_tid, list_guard.token()) }
@@ -2640,9 +2669,9 @@ mod tests {
             let ptr = unwrap_some!(ThreadPtr::from_raw(raw));
 
             // Fresh thread has no valid rseq accessor and does not raise THREAD_SIGNAL_CHECK_RSEQ.
-            expect_eq!(Thread::signals_ptr(raw) & super::THREAD_SIGNAL_CHECK_RSEQ, 0);
+            expect_eq!(Thread::signals_ptr(raw) & super::super::THREAD_SIGNAL_CHECK_RSEQ, 0);
             ptr.signal_check_restartable_sequence_if_needed();
-            expect_eq!(Thread::signals_ptr(raw) & super::THREAD_SIGNAL_CHECK_RSEQ, 0);
+            expect_eq!(Thread::signals_ptr(raw) & super::super::THREAD_SIGNAL_CHECK_RSEQ, 0);
 
             // Installing a valid accessor raises `THREAD_SIGNAL_CHECK_RSEQ`, and clearing it then
             // calling `signal_check_restartable_sequence_if_needed` raises it again.
@@ -2650,20 +2679,20 @@ mod tests {
             assert_true!(accessor.is_valid());
             expect_ge!(vmo.ref_count().ref_count_debug(), 2);
             ptr.set_rseq_accessor(accessor);
-            expect_ne!(Thread::signals_ptr(raw) & super::THREAD_SIGNAL_CHECK_RSEQ, 0);
-            Thread::clear_signals_ptr(raw, super::THREAD_SIGNAL_CHECK_RSEQ);
+            expect_ne!(Thread::signals_ptr(raw) & super::super::THREAD_SIGNAL_CHECK_RSEQ, 0);
+            Thread::clear_signals_ptr(raw, super::super::THREAD_SIGNAL_CHECK_RSEQ);
             ptr.signal_check_restartable_sequence_if_needed();
-            expect_ne!(Thread::signals_ptr(raw) & super::THREAD_SIGNAL_CHECK_RSEQ, 0);
+            expect_ne!(Thread::signals_ptr(raw) & super::super::THREAD_SIGNAL_CHECK_RSEQ, 0);
 
             // Clearing the accessor releases the PageMap Entry reference (returning VMO ref-count
             // to 1), does not raise `THREAD_SIGNAL_CHECK_RSEQ`, and stops
             // `signal_check_restartable_sequence_if_needed` from raising it.
-            Thread::clear_signals_ptr(raw, super::THREAD_SIGNAL_CHECK_RSEQ);
+            Thread::clear_signals_ptr(raw, super::super::THREAD_SIGNAL_CHECK_RSEQ);
             ptr.set_rseq_accessor(Accessor::default());
-            expect_eq!(Thread::signals_ptr(raw) & super::THREAD_SIGNAL_CHECK_RSEQ, 0);
+            expect_eq!(Thread::signals_ptr(raw) & super::super::THREAD_SIGNAL_CHECK_RSEQ, 0);
             expect_eq!(1, vmo.ref_count().ref_count_debug());
             ptr.signal_check_restartable_sequence_if_needed();
-            expect_eq!(Thread::signals_ptr(raw) & super::THREAD_SIGNAL_CHECK_RSEQ, 0);
+            expect_eq!(Thread::signals_ptr(raw) & super::super::THREAD_SIGNAL_CHECK_RSEQ, 0);
 
             // Re-install a valid accessor and verify `Thread::drop` releases it on destruction.
             let accessor = unwrap_ok!(PageMap::get().make_accessor::<zx_rseq_t>(vmo.clone(), 0));
@@ -2864,17 +2893,17 @@ mod tests {
             // SAFETY: The current thread is live, the kernel aspace is never released (valid even
             // if observed cross-CPU), interrupts are disabled so no reschedule or MMU switch
             // occurs, and we restore `orig` before re-enabling interrupts.
-            let orig = unsafe { super::current_switch_aspace(&kernel_aspace) };
+            let orig = unsafe { super::super::current_switch_aspace(&kernel_aspace) };
             // SAFETY: The current thread is live and interrupts are disabled.
-            let after_set = unsafe { super::active_aspace(current_get()) };
+            let after_set = unsafe { super::super::active_aspace(current_get()) };
             // SAFETY: The current thread is live and interrupts are disabled.
-            let cleared = unsafe { super::current_clear_aspace() };
+            let cleared = unsafe { super::super::current_clear_aspace() };
             // SAFETY: The current thread is live and interrupts are disabled.
-            let after_clear = unsafe { super::active_aspace(current_get()) };
+            let after_clear = unsafe { super::super::active_aspace(current_get()) };
             // SAFETY: Restoring the original `aspace` pointer before re-enabling interrupts.
-            let _ = unsafe { super::switch_aspace_raw(current_get(), orig) };
+            let _ = unsafe { super::super::current::switch_aspace_raw(current_get(), orig) };
             // SAFETY: The current thread is live and interrupts are disabled.
-            let after_restore = unsafe { super::active_aspace(current_get()) };
+            let after_restore = unsafe { super::super::active_aspace(current_get()) };
             (orig, after_set, cleared, after_clear, after_restore)
         };
 

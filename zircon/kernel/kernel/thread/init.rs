@@ -4,10 +4,28 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::current::current_get;
+use super::lifecycle::{create_etc, current_exit, rust_thread_trampoline};
+use super::{
+    THREAD_FLAG_DETACHED, THREAD_FLAG_IDLE, Thread, ThreadListLockClass, ThreadPtr, thread_list,
+    thread_lists_init,
+};
+use crate::arch_rs::enable_ints;
+use crate::kconcurrent::{
+    ChainLock, IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard,
+    single_chain_lock_guard_owned,
+};
+use crate::kernel::idle_power_thread::{IdlePowerThread, State as IdlePowerState};
+use crate::kernel::percpu::PerCpu;
+use crate::kernel::scheduler;
+use crate::kernel::scheduler_state::{IDLE_PRIORITY, ThreadStateKind};
+use crate::kernel::types::{SMP_MAX_CPUS, cpu_num_t, cpu_num_to_mask};
+use crate::ksync_kernel::IrqSavePolicy;
+use core::ffi::c_void;
+use core::mem::MaybeUninit;
+use core::ptr::NonNull;
+use ksync::LockToken;
+use zx_types::{ZX_OBJ_TYPE_THREAD, ZX_TIME_INFINITE_PAST};
 
 /// Formats `"<prefix><cpu_num>"` into a 16-byte buffer, truncating to at most 15 bytes plus a
 /// trailing NUL byte, and returns the formatted byte slice (excluding the NUL terminator).
