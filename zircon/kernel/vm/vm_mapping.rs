@@ -2694,7 +2694,6 @@ impl VmMapping {
     #[inline(never)]
     pub(super) fn dump_locked(
         &self,
-        _region_token: &LockToken<'_, VmAspaceRegionLockClass>,
         token: &LockToken<'_, VmAspaceLockClass>,
         depth: u32,
         verbose: bool,

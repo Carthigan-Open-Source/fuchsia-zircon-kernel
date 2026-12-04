@@ -629,24 +629,6 @@ impl<'a> VmAddressRegionOrMapping<'a> {
         }
     }
 
-    /// Dump debug info.
-    fn dump_locked(
-        self,
-        region_token: &LockToken<'_, VmAspaceRegionLockClass>,
-        token: &LockToken<'_, VmAspaceLockClass>,
-        depth: u32,
-        verbose: bool,
-    ) {
-        match self {
-            Self::Mapping(mapping) => {
-                VmMapping::dump_locked(mapping, region_token, token, depth, verbose)
-            }
-            Self::Region(region) => {
-                VmAddressRegion::dump_locked(region, region_token, token, depth, verbose)
-            }
-        }
-    }
-
     /// Performs any actions necessary to apply a high memory priority over the given range. This
     /// method is always safe to call as it will internally check the memory priority status and
     /// skip if necessary, so the caller does not need to worry about races with a different memory
@@ -2164,17 +2146,10 @@ impl VmAddressRegion {
         Ok(())
     }
 
-    /// Dump debug info.
-    pub fn dump_locked(
-        &self,
-        region_token: &LockToken<'_, VmAspaceRegionLockClass>,
-        token: &LockToken<'_, VmAspaceLockClass>,
-        depth: u32,
-        verbose: bool,
-    ) {
+    /// Dump debug info for this VMAR only (without descending into subregions).
+    fn dump_self_locked(&self, token: &LockToken<'_, VmAspaceLockClass>, depth: u32) {
         self.canary.assert();
         debug_assert!(self.lock_is_held());
-        debug_assert!(self.region_lock_is_held());
         for _ in 0..depth {
             kprint!("  ");
         }
@@ -2190,12 +2165,29 @@ impl VmAddressRegion {
             self.name().as_ptr(),
             subregions_size,
         );
+    }
 
-        region_list::for_each(self, region_token, token, move |child| {
+    /// Dump debug info.
+    pub fn dump_locked(&self, token: &LockToken<'_, VmAspaceLockClass>, depth: u32, verbose: bool) {
+        self.dump_self_locked(token, depth);
+
+        // SAFETY: `token` holds the aspace lock until `enumerator` is dropped, and the loop has
+        // only shared tokens, so it cannot modify any region list.
+        let mut enumerator = unsafe {
+            VmAddressRegionEnumerator::<VmarsAndMappings>::new(self, 0, usize::MAX, token)
+        };
+        while let Some((child, relative_depth)) = enumerator.next(token) {
             debug_assert!(child.lock_is_held());
-            debug_assert!(child.region_lock_is_held());
-            child.dump_locked(region_token, token, depth + 1, verbose);
-        });
+            let child_depth = depth + relative_depth;
+            match child {
+                VmAddressRegionOrMapping::Region(region) => {
+                    region.dump_self_locked(token, child_depth);
+                }
+                VmAddressRegionOrMapping::Mapping(mapping) => {
+                    mapping.dump_locked(token, child_depth, verbose);
+                }
+            }
+        }
     }
 
     fn commit_high_memory_priority(&self) {
@@ -3593,20 +3585,6 @@ pub(crate) mod region_list {
         // SAFETY: An upper bound cursor is not before the first item.
         unsafe { before_iter.prev() };
         (before_iter.get(), after_iter.get())
-    }
-
-    #[inline]
-    pub(super) fn for_each<F: FnMut(VmAddressRegionOrMapping<'_>)>(
-        vmar: &VmAddressRegion,
-        region_token: &LockToken<'_, VmAspaceRegionLockClass>,
-        _token: &LockToken<'_, VmAspaceLockClass>,
-        mut f: F,
-    ) {
-        let mut itr = begin(vmar, region_token);
-        while let Some(child) = itr.get() {
-            f(child);
-            itr.next();
-        }
     }
 
     /// Walks the region list of `vmar`, calling `search.subtree` for each intermediate btree node

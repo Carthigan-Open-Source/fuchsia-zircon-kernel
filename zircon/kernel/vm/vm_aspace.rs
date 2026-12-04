@@ -1139,7 +1139,6 @@ impl VmAspace {
 
     /// Dumps information about this address space to the kernel console.
     pub fn dump(&self) {
-        ksync::lock!(let region_guard = self.region_lock().lock());
         ksync::lock!(let guard = self.lock_lock());
         self.canary.assert();
         kprintln!(
@@ -1155,7 +1154,7 @@ impl VmAspace {
         );
 
         if let Some(root_vmar) = guard.root_vmar().as_ref() {
-            root_vmar.dump_locked(region_guard.token(), guard.token(), 1, true);
+            root_vmar.dump_locked(guard.token(), 1, true);
         }
     }
 
@@ -1564,15 +1563,14 @@ impl VmAspace {
         }
     }
 
-    /// Dumps the root VMAR after a page request timed out. Outlined and marked cold so its two lock
-    /// guards stay out of `page_fault_internal`'s frame.
+    /// Dumps the root VMAR after a page request timed out. Outlined and marked cold so its lock
+    /// guard stays out of `page_fault_internal`'s frame.
     #[cold]
     #[inline(never)]
     fn dump_root_vmar_after_timeout(&self) {
-        ksync::lock!(let region_guard = self.region_lock().lock());
         ksync::lock!(let guard = self.lock_lock());
         let root_vmar = guard.root_vmar().as_ref().expect("root vmar is null");
-        root_vmar.dump_locked(region_guard.token(), guard.token(), 0, false);
+        root_vmar.dump_locked(guard.token(), 0, false);
     }
 
     /// Legacy function to assist in the transition to VMARs.

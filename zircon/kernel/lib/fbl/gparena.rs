@@ -699,9 +699,8 @@ impl<const PERSIST_SIZE: usize, const OBJECT_SIZE: usize> GPArena<PERSIST_SIZE, 
         let vmar = self.vmar.as_ref().expect("GPArena::dump called on uninitialized arena");
         kprintln!("GPArena<{PERSIST_SIZE:#x},{OBJECT_SIZE:#x}> {:s} mappings:", vmar.name());
         {
-            ksync::lock!(let region_guard = vmar.region_lock().lock());
             ksync::lock!(let vmar_guard = vmar.lock().lock());
-            vmar.dump_locked(region_guard.token(), vmar_guard.token(), 1, true);
+            vmar.dump_locked(vmar_guard.token(), 1, true);
         }
 
         // `top`, `committed`, and `count` are all atomic variables that can change out from under
