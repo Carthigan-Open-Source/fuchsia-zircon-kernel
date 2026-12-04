@@ -80,7 +80,7 @@ use crate::arch_rs::x86::x86::{
     mds_buff_overwrite, read_msr, write_msr, x86_get_cr0, x86_get_cr3, x86_get_cr4, x86_ltr,
     x86_read_gs_offset32, x86_read_gs_offset64, x86_thread_fs_base,
 };
-use crate::arch_rs::{curr_cpu_num, ints_disabled};
+use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num, ints_disabled};
 use crate::hypervisor::ktrace::{VcpuExit, ktrace_vcpu_enter, ktrace_vcpu_exit};
 use crate::kconcurrent::{
     ChainLockProof, NO_IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard_owned,
@@ -1094,7 +1094,10 @@ impl VmxVcpu {
     /// # Safety
     ///
     /// - Must be called by the thread of the VCPU (holding `VcpuInUseGuard`, so `current_get()` is
-    ///   a live, non-aliasing `Thread`) with interrupts disabled while `vmcs` is current.
+    ///   a live, non-aliasing `Thread`) with interrupts and preemption disabled while `vmcs` is
+    ///   current. The caller must keep interrupts and preemption continuously disabled until a
+    ///   matching [`Self::save_extended_registers`] call restores host `XCR0` and host extended
+    ///   register state before re-enabling interrupts or preemption or context-switching.
     /// - CPL must be 0, `CR0.EM == 0`, `CR0.TS == 0`, and `extended_register_init` must have
     ///   completed on every online CPU (establishing `CR4.OSXSAVE == 1` on each CPU when
     ///   `xsave_supported()` is true).
@@ -1105,10 +1108,12 @@ impl VmxVcpu {
     unsafe fn load_extended_registers(vcpu: &Vcpu, vmcs: &AutoVmcs) {
         let vmx_state = vcpu.vmx().vmx_state.get();
         // SAFETY: Only the current thread accesses `vmx_state` and `extended_register_state`
-        // while interrupts are disabled, `extended_register_state` holds a valid XSAVE/FXSAVE
-        // image, `|| vmcs.read(VmcsFieldXX::GUEST_CR4)` only executes `vmread` on the current VMCS
-        // (without altering interrupts, control/extended registers, or either XSAVE buffer), and
-        // caller upholds all `common::xcr::load_extended_registers` preconditions.
+        // while interrupts and preemption are disabled, `extended_register_state` holds a valid
+        // XSAVE/FXSAVE image, `|| vmcs.read(VmcsFieldXX::GUEST_CR4)` only executes `vmread` on the
+        // current VMCS (without altering interrupts, control/extended registers, or either XSAVE
+        // buffer), and caller upholds all `common::xcr::load_extended_registers` preconditions,
+        // including keeping interrupts and preemption disabled until a matching
+        // `save_extended_registers`.
         unsafe {
             let guest_xcr0 = (*vmx_state).guest_state.xcr0;
             if let Some(host_xcr0) = load_extended_registers(
@@ -1124,22 +1129,22 @@ impl VmxVcpu {
     /// # Safety
     ///
     /// - Must be called by the thread of the VCPU (holding `VcpuInUseGuard`, so `current_get()` is
-    ///   a live, non-aliasing `Thread`) with interrupts disabled while `vmcs` is current, after a
-    ///   matching `load_extended_registers` on this entry (so `vmx_state.host_state.xcr0` holds
-    ///   the saved host `XCR0`, a superset of the host thread buffer's `xcomp_bv`, and the current
-    ///   thread's extended register buffer holds a valid XSAVE/FXSAVE image; see the pre-existing
-    ///   context-switch caveat in [`save_extended_registers`]).
+    ///   a live, non-aliasing `Thread`) with interrupts and preemption continuously disabled since
+    ///   the matching `load_extended_registers` call while `vmcs` remains current (so
+    ///   `vmx_state.host_state.xcr0` holds the saved host `XCR0`, a superset of the host thread
+    ///   buffer's `xcomp_bv`, and the current thread's extended register buffer still holds the
+    ///   saved host XSAVE/FXSAVE image).
     /// - CPL must be 0, `CR0.EM == 0`, `CR0.TS == 0`, and `extended_register_init` must have
     ///   completed on every online CPU (establishing `CR4.OSXSAVE == 1` on each CPU when
     ///   `xsave_supported()` is true).
     unsafe fn save_extended_registers(vcpu: &Vcpu, vmcs: &AutoVmcs) {
         let vmx_state = vcpu.vmx().vmx_state.get();
         // SAFETY: Only the current thread accesses `vmx_state` and `extended_register_state`
-        // while interrupts are disabled, `|| vmcs.read(VmcsFieldXX::GUEST_CR4)` only executes
-        // `vmread` on the current VMCS (without altering interrupts, control/extended registers,
-        // or either XSAVE buffer), and caller guarantees a matching `load_extended_registers`
-        // saved `host_state.xcr0` and upholds `common::xcr::save_extended_registers` preconditions
-        // (subject to the pre-existing context-switch caveat documented there).
+        // while interrupts and preemption are continuously disabled since
+        // `load_extended_registers`, `|| vmcs.read(VmcsFieldXX::GUEST_CR4)` only executes `vmread`
+        // on the current VMCS (without altering interrupts, control/extended registers, or either
+        // XSAVE buffer), and caller guarantees a matching `load_extended_registers` saved
+        // `host_state.xcr0` and upholds `common::xcr::save_extended_registers` preconditions.
         unsafe {
             let host_xcr0 = (*vmx_state).host_state.xcr0;
             if let Some(guest_xcr0) = save_extended_registers(
@@ -1156,8 +1161,9 @@ impl VmxVcpu {
     ///
     /// While the thread of the VCPU runs this, `vmx_state`, `msr_state`, `pv_clock_state` and
     /// `extended_register_state` are only accessed with interrupts disabled (while an `AutoVmcs`
-    /// is valid), except for `vmx_state.guest_state` and `pv_clock_state` while handling a VM exit,
-    /// which the migrate and context switch functions do not access.
+    /// is valid, or under an `InterruptDisableGuard` in the exit cleanup guard for `msr_state`),
+    /// except for `vmx_state.guest_state` and `pv_clock_state` while handling a VM exit, which the
+    /// migrate and context switch functions do not access.
     ///
     /// # Safety
     ///
@@ -1177,29 +1183,14 @@ impl VmxVcpu {
         let pv_clock_state = vcpu.pv_clock_state();
         let (_in_use, current_thread) = common.enter_our_thread()?;
 
-        let extended_registers_loaded = Cell::new(false);
+        let msrs_loaded = Cell::new(false);
         let _defer = zr::defer(|| {
-            if extended_registers_loaded.get() {
-                // SAFETY: `finish_create` initialized `vmcs_page`, `_in_use`
-                // (`enter_our_thread()`'s runtime `assert!`) verified `!ints_disabled()`,
-                // `!blocking_disallowed()`, and `num_spinlocks_held() == 0` (which also implies no
-                // active `ChainLockTransaction` by `KernelTransactionHooks`), and the loop's
-                // `AutoVmcs` has dropped before `_defer` runs.
-                let vmcs = unsafe { AutoVmcs::new(vmx.vmcs_page.physical_address(), false) };
-                // SAFETY: `_in_use` guarantees this is the VCPU's thread (`current_get()` is live
-                // and non-aliasing), `vmcs` is active with interrupts disabled,
-                // `extended_registers_loaded.get()` guarantees a matching
-                // `load_extended_registers` ran on this entry (saving `host_state.xcr0`), and
-                // caller guarantees CPL 0, `CR0.EM == 0`, `CR0.TS == 0`, and
-                // `extended_register_init` completed on every online CPU (establishing
-                // `CR4.OSXSAVE == 1` on each CPU when `xsave_supported()`). Pre-existing
-                // limitation: blocking/preemptive `vmexit_handler` paths can run
-                // `Scheduler::context_switch` -> `extended_register_context_switch` before
-                // `_defer` executes, which can overwrite `current_thread`'s saved host XSAVE
-                // buffer with guest state or execute `xrstors` under a narrowed guest `XCR0`
-                // (tracked for a separate follow-up fix).
+            if msrs_loaded.get() {
+                let _irq_guard = InterruptDisableGuard::new();
+                // SAFETY: `_in_use` guarantees this is the VCPU's thread, `_irq_guard` disables
+                // interrupts, and `vmx.msr_state` is exclusively accessed by this thread while
+                // interrupts are disabled (its context-switch callback cannot run concurrently).
                 unsafe {
-                    Self::save_extended_registers(vcpu, &vmcs);
                     Self::context_switch(vmx.msr_state.get(), /*include_gs=*/ true);
                 }
                 vmx.entered.store(false, Ordering::SeqCst);
@@ -1249,22 +1240,30 @@ impl VmxVcpu {
             // SAFETY: Only this thread accesses `pv_clock_state`.
             pv_clock_update_system_time(unsafe { &mut *pv_clock_state });
 
-            if !extended_registers_loaded.get() {
+            if !msrs_loaded.get() {
                 vmx.entered.store(true, Ordering::SeqCst);
-                // SAFETY: `_in_use` guarantees this is the VCPU's thread (`current_get()` is live
-                // and non-aliasing), `vmcs` is active with interrupts disabled,
-                // `!extended_registers_loaded.get()` guarantees hardware `XCR0` still matches host
-                // `XCR0`, `extended_register_state` holds a valid XSAVE/FXSAVE image (populated in
-                // `vmcs_init` and updated only by `save_extended_registers`), and caller
-                // guarantees CPL 0, `CR0.EM == 0`, `CR0.TS == 0`, and `extended_register_init`
-                // completed on every online CPU (establishing `CR4.OSXSAVE == 1` on each CPU when
-                // `xsave_supported()`).
+                // SAFETY: `_in_use` guarantees this is the VCPU's thread, `vmcs` disables
+                // interrupts, and `vmx.msr_state` is exclusively accessed by this thread while
+                // interrupts are disabled (its context-switch callback cannot run concurrently).
                 unsafe {
                     Self::context_switch(vmx.msr_state.get(), /*include_gs=*/ true);
-                    Self::load_extended_registers(vcpu, &vmcs);
                 }
-                extended_registers_loaded.set(true);
+                msrs_loaded.set(true);
             }
+
+            // Load guest extended registers and guest `XCR0` tightly around `vmx_enter` with
+            // interrupts and preemption disabled (and before flushing L1D$ / microarchitectural
+            // buffers) so host context switches never run `xsaves`/`xrstors` with guest FPU state
+            // or a guest-narrowed hardware `XCR0`.
+            // SAFETY: `_in_use` guarantees this is the VCPU's thread (`current_get()` is live and
+            // non-aliasing), `vmcs` is current with interrupts and preemption disabled, hardware
+            // `XCR0` matches host `XCR0` (restored immediately after every `vmx_enter` before
+            // `vmexit_handler` or `vmcs` drops), `extended_register_state` holds a valid
+            // XSAVE/FXSAVE image (populated in `vmcs_init` and updated only by
+            // `save_extended_registers`), and caller guarantees CPL 0, `CR0.EM == 0`,
+            // `CR0.TS == 0`, and `extended_register_init` completed on every online CPU
+            // (establishing `CR4.OSXSAVE == 1` on each CPU when `xsave_supported()`).
+            unsafe { Self::load_extended_registers(vcpu, &vmcs) };
 
             if x86_cpu_should_l1d_flush_on_vmentry() {
                 // L1TF: Flush L1D$ before entering vCPU. If the CPU is affected by MDS,
@@ -1287,6 +1286,18 @@ impl VmxVcpu {
             guest_stats_inc!(vm_exits);
 
             mitigate_spectre_v2_exit();
+
+            // Save guest extended registers and restore host `XCR0` and host extended registers
+            // unconditionally (for both `result.is_ok()` and `result.is_err()`) before
+            // `vmexit_handler` (which may invalidate `AutoVmcs`, re-enable interrupts, block, or
+            // reschedule) and before `vmcs` drops.
+            // SAFETY: Matches `Self::load_extended_registers` directly above with interrupts and
+            // preemption continuously disabled while `vmcs` remains current (no
+            // `vmcs.invalidate()` or context switch intervened), so the current thread's extended
+            // register buffer still holds the saved host image and `vmx_state.host_state.xcr0`
+            // holds the saved host `XCR0`. Caller guarantees CPL 0, `CR0.EM == 0`, `CR0.TS == 0`,
+            // and `extended_register_init` completed on every online CPU.
+            unsafe { Self::save_extended_registers(vcpu, &vmcs) };
 
             if result.is_ok() {
                 let vmx_state = vmx.vmx_state.get();

@@ -97,9 +97,11 @@ pub(in super::super) unsafe fn init_extended_register_state(
 ///
 /// # Safety
 ///
-/// - Must be called by the thread of the VCPU with interrupts disabled, where `current_get()` is a
-///   live, non-aliasing `Thread` whose extended register buffer is exclusively accessible to the
-///   calling thread.
+/// - Must be called by the thread of the VCPU with interrupts and preemption disabled, where
+///   `current_get()` is a live, non-aliasing `Thread` whose extended register buffer is exclusively
+///   accessible to the calling thread. The caller must keep interrupts and preemption continuously
+///   disabled until a matching [`save_extended_registers`] call restores host `XCR0` and host
+///   extended register state before re-enabling interrupts or preemption or context-switching.
 /// - CPL must be 0, `CR0.EM == 0`, `CR0.TS == 0`, and `extended_register_init` must have completed
 ///   on every online CPU (establishing `CR4.OSXSAVE == 1` on each CPU when `xsave_supported()` is
 ///   true).
@@ -114,10 +116,10 @@ pub(in super::super) unsafe fn init_extended_register_state(
 /// Postconditions:
 ///
 /// - On return, the calling thread's extended register buffer holds a valid host XSAVE/FXSAVE
-///   image (until overwritten by a subsequent save or context switch), the hardware extended
-///   registers hold `extended_register_state`'s image, and when `xsave_supported()` is true this
-///   returns `Some(host_xcr0)` (the host `XCR0`, a superset of that saved image's `xcomp_bv`)
-///   while hardware `XCR0` is either unchanged or narrowed to a valid subset of `host_xcr0`.
+///   image (until overwritten by a subsequent save), the hardware extended registers hold
+///   `extended_register_state`'s image, and when `xsave_supported()` is true this returns
+///   `Some(host_xcr0)` (the host `XCR0`, a superset of that saved image's `xcomp_bv`) while
+///   hardware `XCR0` is either unchanged or narrowed to a valid subset of `host_xcr0`.
 #[inline]
 pub(in super::super) unsafe fn load_extended_registers(
     extended_register_state: &ExtendedRegisterState,
@@ -161,14 +163,12 @@ pub(in super::super) unsafe fn load_extended_registers(
 ///
 /// # Safety
 ///
-/// - Must be called by the thread of the VCPU with interrupts disabled, after a matching
-///   [`load_extended_registers`] on this entry, where `current_get()` is a live, non-aliasing
+/// - Must be called by the thread of the VCPU with interrupts and preemption continuously disabled
+///   since the matching [`load_extended_registers`] on this entry (so no context switch ran
+///   `extended_register_context_switch` in between), where `current_get()` is a live, non-aliasing
 ///   `Thread` whose extended register buffer is exclusively accessible to the calling thread and
-///   contains a valid XSAVE/FXSAVE image whose `xcomp_bv` is a subset of `host_xcr0`. Note the
-///   pre-existing limitation that if a caller leaves guest extended state or a narrowed guest
-///   `XCR0` loaded across blocking/preemptible paths, `Scheduler::context_switch` ->
-///   `extended_register_context_switch` can overwrite the current thread's saved host buffer with
-///   guest state or execute `xrstors` under the narrowed guest `XCR0`.
+///   still contains the valid host XSAVE/FXSAVE image saved by [`load_extended_registers`] whose
+///   `xcomp_bv` is a subset of `host_xcr0`.
 /// - CPL must be 0, `CR0.EM == 0`, `CR0.TS == 0`, and `extended_register_init` must have completed
 ///   on every online CPU (establishing `CR4.OSXSAVE == 1` on each CPU when `xsave_supported()` is
 ///   true).
@@ -193,18 +193,18 @@ pub(in super::super) unsafe fn save_extended_registers(
     let thread = current_get();
     let load_host = xsave_supported();
     let save_guest = load_host && (guest_cr4() & X86_CR4_OSXSAVE != 0);
-    // SAFETY: Caller guarantees CPL 0, `CR0.EM == 0`, `CR0.TS == 0`, interrupts disabled, and that
-    // `guest_cr4` did not alter interrupts, control/extended registers, or either XSAVE buffer.
+    // SAFETY: Caller guarantees CPL 0, `CR0.EM == 0`, `CR0.TS == 0`, interrupts and preemption
+    // continuously disabled since the matching `load_extended_registers`, and that `guest_cr4` did
+    // not alter interrupts, control/extended registers, or either XSAVE buffer.
     // `extended_register_state` is an exclusively borrowed 64-byte-aligned
     // `X86_MAX_EXTENDED_REGISTER_SIZE` buffer, so `extended_register_save_state` writes the
     // guest's extended state without aliasing. When `load_host` is true, `extended_register_init`
     // established `CR4.OSXSAVE == 1` on every online CPU, so `xgetbv(0)` (when `save_guest`) and
     // `xsetbv(0, host_xcr0)` are valid; restoring `host_xcr0` before
     // `extended_register_restore_state` ensures hardware `XCR0` is a superset of the host thread
-    // buffer's `xcomp_bv` under `# Safety`, where `x86_thread_extended_register_buffer(thread)` is
-    // the live current thread's exclusively accessible 64-byte-aligned buffer holding a valid
-    // XSAVE/FXSAVE image (subject to the pre-existing context-switch caveat documented in
-    // `# Safety`).
+    // buffer's `xcomp_bv`, where `x86_thread_extended_register_buffer(thread)` is the live current
+    // thread's exclusively accessible 64-byte-aligned buffer still holding the valid host
+    // XSAVE/FXSAVE image saved by `load_extended_registers`.
     unsafe {
         extended_register_save_state(extended_register_state.as_mut_ptr());
         let guest_xcr0 = if save_guest { Some(xgetbv(0)) } else { None };

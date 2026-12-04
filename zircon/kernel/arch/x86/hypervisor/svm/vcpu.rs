@@ -958,7 +958,10 @@ impl SvmVcpu {
     /// # Safety
     ///
     /// - Must be called by the thread of the VCPU (holding `VcpuInUseGuard`, so `current_get()` is
-    ///   a live, non-aliasing `Thread`) with interrupts disabled while `vmcb` is valid.
+    ///   a live, non-aliasing `Thread`) with interrupts and preemption disabled while `vmcb` is
+    ///   valid. The caller must keep interrupts and preemption continuously disabled until a
+    ///   matching [`Self::save_extended_registers`] call restores host `XCR0` and host extended
+    ///   register state before re-enabling interrupts or preemption or context-switching.
     /// - CPL must be 0, `CR0.EM == 0`, `CR0.TS == 0`, and `extended_register_init` must have
     ///   completed on every online CPU (establishing `CR4.OSXSAVE == 1` on each CPU when
     ///   `xsave_supported()` is true).
@@ -969,10 +972,11 @@ impl SvmVcpu {
     unsafe fn load_extended_registers(vcpu: &Vcpu, vmcb: &AutoVmcb) {
         let svm_state = vcpu.svm().svm_state.get();
         // SAFETY: Only the current thread accesses `svm_state` and `extended_register_state`
-        // while interrupts are disabled, `extended_register_state` holds a valid XSAVE/FXSAVE
-        // image, `|| vmcb.vmcb().save.cr4` is a plain RAM load (without altering interrupts,
-        // control/extended registers, or either XSAVE buffer), and caller upholds all
-        // `common::xcr::load_extended_registers` preconditions.
+        // while interrupts and preemption are disabled, `extended_register_state` holds a valid
+        // XSAVE/FXSAVE image, `|| vmcb.vmcb().save.cr4` is a plain RAM load (without altering
+        // interrupts, control/extended registers, or either XSAVE buffer), and caller upholds all
+        // `common::xcr::load_extended_registers` preconditions, including keeping interrupts and
+        // preemption disabled until a matching `save_extended_registers`.
         unsafe {
             let guest_xcr0 = (*svm_state).guest_state.xcr0;
             if let Some(host_xcr0) = load_extended_registers(
