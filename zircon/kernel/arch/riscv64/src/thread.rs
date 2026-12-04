@@ -398,7 +398,7 @@ pub unsafe extern "C" fn arch_thread_construct_first(thread: *mut core::ffi::c_v
 
     // In the case of the boot CPU, `initial` doesn't actually point to real
     // memory yet; in the case of secondaries though, `initial` will already
-    // be `thread` and set at the thread pointer (during riscv64_secondary_start()).
+    // be `thread` and set at the thread pointer (during `PhysicalBootstrap::sbi_entry()`).
     // Read `tp` via `arch_get_current_compiler_thread_pointer()` (which omits `pure`, `readonly`,
     // and `nomem`) rather than `arch_get_current_thread()` so this early-boot read is never CSE'd
     // or reordered across `arch_set_current_thread()`. Keeping `arch_thread_construct_first`

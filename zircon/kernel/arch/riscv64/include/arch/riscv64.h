@@ -77,8 +77,6 @@
     __val;                                                                  \
   })
 
-extern "C" void riscv64_init_percpu();
-
 #endif  // __ASSEMBLER__
 
 #endif  // ZIRCON_KERNEL_ARCH_RISCV64_INCLUDE_ARCH_RISCV64_H_

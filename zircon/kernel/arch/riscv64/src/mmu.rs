@@ -1051,7 +1051,7 @@ pub(crate) fn riscv64_mmu_early_init() {
 }
 
 /// Early MMU initialization per CPU.
-fn riscv64_mmu_early_init_percpu() {
+pub(super) fn riscv64_mmu_early_init_percpu() {
     riscv64_switch_kernel_asid(kernel_asid());
     riscv64_tlb_flush_all();
 }
@@ -1106,6 +1106,11 @@ pub(crate) fn riscv64_mmu_init() {
 fn riscv64_get_bootstrap_translation_table() -> u64 {
     let va = (&raw const BOOTSTRAP_TRANSLATION_TABLE).addr();
     KernelPhysicalAddressOf(va) as u64
+}
+
+/// Returns the `satp` CSR value for the bootstrap translation table used during secondary CPU boot.
+pub(super) fn riscv64_bootstrap_satp() -> u64 {
+    Satp::from_fields(SATP_MODE_SV39, 0, riscv64_get_bootstrap_translation_table()).0
 }
 
 /// Finds the index of the first valid entry in a page table.
@@ -2714,16 +2719,6 @@ fn accessed_since_last_check(num_active_cpus: u32, accessed: &AtomicBool, clear:
     } else {
         accessed.load(Ordering::Relaxed)
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_riscv64_mmu_early_init_percpu() {
-    riscv64_mmu_early_init_percpu();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_riscv64_get_bootstrap_translation_table() -> u64 {
-    riscv64_get_bootstrap_translation_table()
 }
 
 /// Synchronizes instruction caches across all online cores via a cross-CPU `fence.i`.

@@ -95,7 +95,6 @@ if (toolchain_base_environment == "kernel") {
     sources = [
       "exceptions.S",
       "fpu_asm.S",
-      "mp.cc",
       "riscv64_context_switch.S",
       "riscv64_user_copy.S",
       "stvec.S",
@@ -370,6 +369,7 @@ if (toolchain_base_environment == "kernel") {
       "//zircon/kernel/lib/arch:arch-rs",
       "//zircon/kernel/lib/debug",
       "//zircon/kernel/lib/id_allocator:id-allocator-rs",
+      "//zircon/kernel/lib/init:init_rust",
       "//zircon/kernel/lib/page:page-rs",
       "//zircon/kernel/phys/handoff:handoff-rs",
       "//zircon/system/ulib/affine/rust:affine",

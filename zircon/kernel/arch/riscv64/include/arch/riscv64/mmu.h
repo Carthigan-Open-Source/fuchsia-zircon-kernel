@@ -59,13 +59,6 @@ constexpr uint16_t MMU_RISCV64_KERNEL_ASID = 1;
 constexpr uint16_t MMU_RISCV64_FIRST_USER_ASID = 2;
 constexpr uint16_t MMU_RISCV64_MAX_USER_ASID = (1u << MMU_RISCV64_ASID_BITS) - 1;
 
-extern "C" {
-void rust_riscv64_mmu_early_init_percpu();
-paddr_t rust_riscv64_get_bootstrap_translation_table();
-}  // extern "C"
-
-inline void riscv64_mmu_early_init_percpu() { rust_riscv64_mmu_early_init_percpu(); }
-
 // Helper routines for flushing the paging related TLBs on the local cpu
 // From RISC-V privileged spec 1.12, section 4.2.1 - Supervisor Memory-Management Fence Instruction
 
@@ -94,13 +87,6 @@ inline void riscv64_tlb_flush_address_one_asid(vaddr_t va, uint16_t asid) {
 // Extract the asid field out of the SATP register
 inline uint16_t riscv64_current_asid() {
   return static_cast<uint16_t>(arch::RiscvSatp::Read().asid());
-}
-
-// The physical address of an identity-mapping root page table covering the
-// kernel image, stored for loading from secondary CPUs.  The high half is the
-// usual full kernel virtual table.
-inline paddr_t riscv64_get_bootstrap_translation_table() {
-  return rust_riscv64_get_bootstrap_translation_table();
 }
 
 #endif  // ZIRCON_KERNEL_ARCH_RISCV64_INCLUDE_ARCH_RISCV64_MMU_H_

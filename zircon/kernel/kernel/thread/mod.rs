@@ -1348,7 +1348,7 @@ impl Thread {
     ///
     /// `slot` must be non-null, aligned to `align_of::<Self>()`, valid for writes of `Self`, not
     /// concurrently accessed (except that on RISC-V secondary CPU bringup, the `tp` register may
-    /// already point into `(*slot).arch` before `SecondaryCpuInitEarly` enters `init_raw`, which
+    /// already point into `(*slot).arch` before `secondary_cpu_init_early` enters `init_raw`, which
     /// `PinInit::__pinned_init` preserves soundly by initializing via raw pointers without
     /// fabricating `&mut Self`), must not hold a `Thread` that is linked into any intrusive list
     /// or otherwise referenced elsewhere, and must remain pinned at its address for the lifetime
@@ -1490,7 +1490,7 @@ impl Thread {
     ///
     /// `storage` must be non-null, aligned to `align_of::<Self>()`, valid for writes of `Self`,
     /// not concurrently accessed (except that on RISC-V secondary CPU bringup, the `tp` register
-    /// may already point into `(*storage).arch` before `SecondaryCpuInitEarly` calls
+    /// may already point into `(*storage).arch` before `secondary_cpu_init_early` calls
     /// `init_in_place`, which `init_raw` preserves via raw-pointer initialization without
     /// fabricating `&mut Self`), must not hold a `Thread` that is linked into any intrusive list
     /// or otherwise referenced elsewhere, and must remain pinned at its address for the lifetime
@@ -1555,6 +1555,13 @@ impl Thread {
         Self::try_alloc(b"")
     }
 
+    /// Allocates and constructs an empty named `Thread` on the kernel heap without initializing its
+    /// kernel stack or placing it in the global thread list.
+    #[inline]
+    pub fn create_empty_named(name: &[u8]) -> Option<NonNull<Self>> {
+        Self::try_alloc(name)
+    }
+
     /// Initializes the kernel stack of `thread`.
     ///
     /// # Safety
@@ -1574,15 +1581,15 @@ impl Thread {
     }
 
     /// Deletes a heap-allocated `Thread` instance previously allocated with [`Self::create_empty`],
-    /// [`create_etc`] (with a null `t` parameter), [`rust_thread_create_empty_named`], or
+    /// [`Self::create_empty_named`], [`create_etc`] (with a null `t` parameter), or
     /// `Self::create_for_test` (or does nothing if `thread` is null).
     ///
     /// # Safety
     ///
     /// `thread` must be either null or a pointer to a `Thread` allocated on the kernel heap by
-    /// [`Self::create_empty`], [`create_etc`] (with a null `t` parameter),
-    /// [`rust_thread_create_empty_named`], or `Self::create_for_test`, that is not on any list,
-    /// not scheduled, not in any wait queue, not referenced by anything else, and not deleted yet.
+    /// [`Self::create_empty`], [`Self::create_empty_named`], [`create_etc`] (with a null `t`
+    /// parameter), or `Self::create_for_test`, that is not on any list, not scheduled, not in any
+    /// wait queue, not referenced by anything else, and not deleted yet.
     #[inline]
     pub unsafe fn delete(thread: *mut Self) {
         if thread.is_null() {
@@ -3745,19 +3752,6 @@ pub unsafe extern "C" fn rust_thread_forget(thread: *mut Thread) {
     unsafe { thread.forget() };
 }
 
-/// Forwards C++ `Thread::SecondaryCpuInitEarly`.
-///
-/// # Safety
-///
-/// Same requirements as [`secondary_cpu_init_early`].
-// SAFETY: Symbol name is unique and matches `void rust_thread_secondary_cpu_init_early(Thread*)`
-// in `<kernel/thread.h>`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_secondary_cpu_init_early(thread: *mut Thread) {
-    // SAFETY: Forwarded from C++ `Thread::SecondaryCpuInitEarly` caller.
-    unsafe { secondary_cpu_init_early(thread) };
-}
-
 /// Forwards C++ `Thread::SetCpuAffinity`.
 ///
 /// # Safety
@@ -3851,38 +3845,6 @@ unsafe fn thread_lists_init() {
             list <- MigrateList::new(),
         })));
     }
-}
-
-/// Allocates and constructs an empty named [`Thread`] on the kernel heap without initializing its
-/// kernel stack or placing it in the global thread list. Returns null on allocation failure.
-///
-/// # Safety
-///
-/// If `name_len != 0`, `name` must be non-null and point to `name_len` consecutive initialized
-/// bytes within a single allocated object (`name_len <= isize::MAX`) that are not mutated for the
-/// duration of this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_create_empty_named(
-    name: *const c_char,
-    name_len: usize,
-) -> *mut Thread {
-    // SAFETY: Caller guarantees that if `name_len != 0`, `name` is non-null and valid for reads
-    // of `name_len` initialized, immutable bytes within a single allocation (`<= isize::MAX`).
-    // `zr::slice_from_raw_parts` returns `&[]` when `name_len == 0` without dereferencing `name`.
-    let name_bytes = unsafe { zr::slice_from_raw_parts(name.cast::<u8>(), name_len) };
-    Thread::try_alloc(name_bytes).map_or(ptr::null_mut(), NonNull::as_ptr)
-}
-
-/// Destroys and frees a heap-allocated [`Thread`] previously returned by
-/// [`rust_thread_create_empty_named`] (or does nothing if `thread` is null).
-///
-/// # Safety
-///
-/// Same requirements as [`Thread::delete`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_delete(thread: *mut Thread) {
-    // SAFETY: Forwarded from C++ caller upholding `Thread::delete`'s contract.
-    unsafe { Thread::delete(thread) };
 }
 
 /// Forwards C++ `Thread::SetMigrateFn`.

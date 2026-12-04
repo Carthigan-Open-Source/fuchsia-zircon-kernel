@@ -387,7 +387,6 @@ Thread* rust_thread_create_etc(Thread* t, const char* name, size_t name_len,
 void rust_thread_resume(Thread* thread);
 zx_status_t rust_thread_join(Thread* thread, int* out_retcode, zx_instant_mono_t deadline);
 void rust_thread_forget(Thread* thread);
-void rust_thread_secondary_cpu_init_early(Thread* thread);
 cpu_mask_t rust_thread_set_cpu_affinity(Thread* thread, cpu_mask_t affinity);
 cpu_mask_t rust_thread_get_cpu_affinity(const Thread* thread);
 cpu_num_t rust_thread_last_cpu(const Thread* thread);
@@ -396,8 +395,6 @@ zx_status_t rust_thread_current_soft_fault_in_range(vaddr_t va, uint flags, size
 void rust_thread_current_yield();
 zx_status_t rust_thread_current_sleep_relative(zx_duration_mono_t delay);
 lockdep::Lock<SpinLock>* rust_thread_get_list_lock();
-Thread* rust_thread_create_empty_named(const char* name, size_t name_len);
-void rust_thread_delete(Thread* thread);
 void rust_thread_set_migrate_fn(Thread* thread,
                                 void (*func)(void* ctx, Thread* thread, ThreadMigrateStage stage),
                                 void* ctx);
@@ -428,9 +425,6 @@ struct Thread : public ChainLockable {
       TA_EXCL(chainlock_transaction_token) {
     return rust_thread_create_etc(t, name.data(), name.size(), entry, arg, profile, alt_trampoline);
   }
-
-  // Internal initialization routines. Eventually, these should be private.
-  void SecondaryCpuInitEarly() { rust_thread_secondary_cpu_init_early(this); }
 
   static lockdep::Lock<SpinLock>& get_list_lock() { return *rust_thread_get_list_lock(); }
 

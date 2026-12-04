@@ -22,7 +22,6 @@
 #include <align.h>
 #include <sys/types.h>
 #include <zircon/compiler.h>
-#include <zircon/types.h>
 
 #include <arch/defines.h>
 #include <kernel/cpu.h>
@@ -120,18 +119,6 @@ template <typename T, size_t Offset>
 inline struct percpu* arch_get_curr_percpu() { return READ_PERCPU_FIELD(high_level_percpu); }
 
 inline cpu_num_t arch_curr_cpu_num() { return READ_PERCPU_FIELD(cpu_num); }
-
-extern "C" {
-void riscv64_mp_early_init_percpu(uint32_t hart_id, uint cpu_num);
-
-uint32_t riscv64_boot_hart_id();
-// Starts secondary CPU |cpu_num| (0 < cpu_num < SMP_MAX_CPUS) on stopped secondary hart |hart_id|
-// (!= riscv64_boot_hart_id()). Must be called from normal thread context after VM initialization
-// (blocking permitted), serialized with all starts, hotplugs, and unplugs of |cpu_num|, with any
-// previous bootstrap Thread for |cpu_num| exited, off its stack and all lists/wait queues, and
-// unreferenced.
-zx_status_t riscv64_start_cpu(cpu_num_t cpu_num, uint32_t hart_id);
-}
 
 #endif  // !__ASSEMBLER__
 

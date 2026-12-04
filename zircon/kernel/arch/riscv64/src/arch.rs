@@ -356,8 +356,7 @@ pub fn arch_enable_ints() {
 }
 
 /// First code to initialize each CPU.
-#[unsafe(no_mangle)]
-pub extern "C" fn riscv64_init_percpu() {
+pub(super) fn riscv64_init_percpu() {
     // SAFETY: Sets up initial control registers (scratch, exception vector, sie, scounteren)
     // and zeros FPU state on the current CPU.
     unsafe {

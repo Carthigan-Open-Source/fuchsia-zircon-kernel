@@ -7,11 +7,26 @@
 //! Multi-Processing (MP) and CPU topology support for RISC-V 64.
 
 use crate::kernel::mp::{MpIpi, MpIpiTarget, MpUnplugEvent, SMP_MAX_CPUS};
-use crate::kernel::types::{cpu_mask_t, cpu_num_t};
-use core::mem;
+use crate::kernel::thread::{Thread, current_get, secondary_cpu_init_early};
+use crate::kernel::types::{PAddr, cpu_mask_t, cpu_num_t};
+use crate::pdev_power::power_cpu_on;
+use crate::top::init::lk_init_level;
+use crate::top::main::lk_secondary_cpu_entry;
+use crate::vm::kstack::KernelStack;
+use crate::vm::vm::kernel_physical_address_of;
+use crate::vm::vm_aspace::VmAspace;
+use core::cell::UnsafeCell;
+use core::fmt::Write as _;
+use core::mem::{self, offset_of};
+use core::ptr::with_exposed_provenance_mut;
 use core::sync::atomic::{AtomicU32, Ordering};
-use debug::dprintf;
+use debug::{dprintf, kernel_oops, ltracef};
+use fbl::StringBuffer;
+use init::{LK_INIT_LEVEL_EARLIEST, LK_INIT_LEVEL_THREADING, LkInitFlags, LkInitLevel};
 use zx_status::Status;
+use zx_types::ZX_MAX_NAME_LEN;
+
+const LOCAL_TRACE: u32 = 0;
 
 /// A physical RISC-V hart id, as opposed to a logical `cpu_num_t`.
 #[allow(non_camel_case_types)]
@@ -208,7 +223,7 @@ pub fn arch_set_blocking_disallowed(value: bool) {
     unsafe { write_percpu_u32::<BLOCKING_DISALLOWED_OFFSET>(u32::from(value)) }
 }
 
-/// Get the maximum number of detected CPUs.
+/// Returns the number of detected CPUs.
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
@@ -250,8 +265,7 @@ pub fn arch_cpu_num_to_hart_id(cpu_num: cpu_num_t) -> hart_id_t {
 }
 
 /// Get the boot CPU's physical Hart ID.
-#[unsafe(no_mangle)]
-pub extern "C" fn riscv64_boot_hart_id() -> hart_id_t {
+pub fn riscv64_boot_hart_id() -> hart_id_t {
     // SAFETY: Accesses the statically allocated, globally valid RISCV64_PERCPU_ARRAY.
     unsafe { RISCV64_PERCPU_ARRAY[0].hart_id }
 }
@@ -359,8 +373,7 @@ pub unsafe fn arch_set_restricted_flag(restricted: bool) {
 ///
 /// Called once per cpu, sets up the percpu structure and tracks cpu number to
 /// hart id.
-#[unsafe(no_mangle)]
-pub extern "C" fn riscv64_mp_early_init_percpu(hart_id: hart_id_t, cpu_num: cpu_num_t) {
+pub(super) fn riscv64_mp_early_init_percpu(hart_id: hart_id_t, cpu_num: cpu_num_t) {
     let cpu_idx = cpu_num as usize;
     if cpu_idx < SMP_MAX_CPUS {
         // SAFETY: Only written during early CPU init sequentially, array bounds guaranteed by SMP_MAX_CPUS check.
@@ -628,14 +641,282 @@ pub unsafe fn arch_mp_cpu_hotplug(cpu_id: u32) -> Result<(), Status> {
     unsafe { riscv64_start_cpu(cpu_id, hart_id) }
 }
 
-/// Start the secondary CPU `cpu_num` on hart `hart_id`: allocates its bootstrap
-/// thread and stack and asks the SEE to start the hart.  Returns once the hart
-/// has been asked to start, not once it is up.
+/// Per-CPU bootstrap `Thread` and `KernelStack` for a secondary CPU.
+///
+/// `secondary_cpu_init_early` initializes `Thread` in place with an empty `KernelStack` without
+/// tearing down any prior stack state, so the bootstrap `KernelStack` is owned here alongside the
+/// heap-allocated `Thread` and torn down on the next start of the same CPU.
+struct InitThreadSlot {
+    thread: *mut Thread,
+    stack: KernelStack,
+}
+
+impl InitThreadSlot {
+    const fn new() -> Self {
+        Self { thread: core::ptr::null_mut(), stack: KernelStack::new() }
+    }
+
+    /// Tears down the bootstrap stack and deletes the bootstrap `Thread` held in this slot.
+    ///
+    /// # Safety
+    ///
+    /// `self.thread` must be null or a `Thread` allocated via `Thread::create_empty_named` that is
+    /// no longer executing on `self.stack`, is off all lists and wait queues, and is unreferenced.
+    unsafe fn teardown(&mut self) -> Result<(), Status> {
+        self.stack.teardown()?;
+        let thread = core::mem::take(&mut self.thread);
+        // SAFETY: Caller guarantees `thread` is null or an unreferenced `Thread` off all lists and
+        // wait queues, and `self.stack` was torn down above.
+        unsafe { Thread::delete(thread) };
+        Ok(())
+    }
+}
+
+struct InitThreadSlotArray([UnsafeCell<InitThreadSlot>; SMP_MAX_CPUS - 1]);
+
+impl InitThreadSlotArray {
+    const fn new() -> Self {
+        Self([const { UnsafeCell::new(InitThreadSlot::new()) }; SMP_MAX_CPUS - 1])
+    }
+
+    /// Returns an exclusive reference to slot `idx`.
+    ///
+    /// # Safety
+    ///
+    /// `idx` must be less than `SMP_MAX_CPUS - 1`, and the caller must have exclusive access to
+    /// slot `idx` for the duration of the returned borrow.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn slot_mut(&self, idx: usize) -> &mut InitThreadSlot {
+        debug_assert!(idx < SMP_MAX_CPUS - 1);
+        // SAFETY: Caller guarantees `idx < SMP_MAX_CPUS - 1` and exclusive access to slot `idx`.
+        unsafe { &mut *self.0[idx].get() }
+    }
+}
+
+// SAFETY: `InitThreadSlotArray` is module-private and exposes no safe `&self` accessors to its
+// `UnsafeCell` elements; callers synchronize all element access through its `unsafe` accessors.
+unsafe impl Sync for InitThreadSlotArray {}
+
+/// One for each secondary CPU, indexed by `(cpu_num - 1)`.
+///
+/// Accessed exclusively from [`riscv64_start_cpu`], whose callers serialize all starts, hotplugs,
+/// and unplugs for a given `cpu_num`.
+static INIT_THREAD: InitThreadSlotArray = InitThreadSlotArray::new();
+
+/// Provides the first kernel code to run on a secondary CPU.
+///
+/// That code is entered from SBI with the MMU disabled and just two registers to bootstrap from:
+/// `a0` holds the hart ID, and `a1` holds a "context" value. This object's physical address is
+/// used as that context value.
+#[repr(C)]
+struct PhysicalBootstrap {
+    /// Initial identity-mapping for the low half allows continuing to the next instruction after
+    /// installing `satp`, while full kernel virtual space in the high half allows jumping to
+    /// [`Self::virtual_entry`].
+    satp: u64,
+    entry: u64,
+    ra: u64,
+    sp: u64,
+    /// Always zero if `#[cfg(not(sanitize = "shadow-call-stack"))]`.
+    gp: u64,
+    tp: u64,
+    cpu_num: u32,
+}
+
+zr::static_assert!(core::mem::size_of::<PhysicalBootstrap>() <= page::SIZE);
+
+impl PhysicalBootstrap {
+    /// Creates the [`PhysicalBootstrap`] for a secondary CPU to bootstrap into running as the
+    /// given [`Thread`] on `stack` with logical CPU number `cpu_num`.
+    ///
+    /// The object resides at the top of `stack`. It is never explicitly destroyed, and is
+    /// implicitly consumed when the new CPU starts running: that CPU reads its values in
+    /// [`Self::sbi_entry`] assembly code before clobbering the space as its own stack when it
+    /// enters [`Self::virtual_entry`].
+    ///
+    /// # Safety
+    ///
+    /// `thread_ptr` must be a freshly allocated, exclusively owned [`Thread`], `stack` must be an
+    /// initialized, page-aligned, exclusively owned kernel stack whose mapping is populated and
+    /// pinned, and `cpu_num` must be the target secondary CPU number.
+    unsafe fn create(
+        thread_ptr: *mut Thread,
+        stack: &KernelStack,
+        cpu_num: cpu_num_t,
+    ) -> *mut Self {
+        let top = stack.top();
+        assert!(top != 0 && page::is_aligned(top));
+        let storage = with_exposed_provenance_mut::<Self>(top).wrapping_sub(1);
+
+        // SAFETY: Caller guarantees `thread_ptr` is a live `Thread`; `&raw const` computes the
+        // address of `thread_pointer_location` without reading it, and `.expose_provenance()`
+        // exposes the allocation's provenance for `current_get()` on the secondary hart.
+        let tp = unsafe {
+            let arch = super::thread::thread_arch(thread_ptr.cast());
+            (&raw const (*arch).__bindgen_anon_1.thread_pointer_location).expose_provenance() as u64
+        };
+        #[cfg(sanitize = "shadow-call-stack")]
+        let gp = stack.shadow_call_base() as u64;
+        #[cfg(not(sanitize = "shadow-call-stack"))]
+        let gp = 0;
+
+        let bootstrap = Self {
+            satp: super::mmu::riscv64_bootstrap_satp(),
+            entry: (Self::virtual_entry as *const ()).addr() as u64,
+            ra: (Self::virtual_entry_failure as *const ()).addr() as u64,
+            sp: top as u64,
+            gp,
+            tp,
+            cpu_num,
+        };
+
+        // SAFETY: `top` is non-zero and page-aligned and `size_of::<Self>() <= page::SIZE`, so
+        // `storage` is aligned and lies wholly within the last page of the newly mapped,
+        // exclusively owned kernel stack. A volatile write prevents the compiler from eliding
+        // stores that will be read by the secondary hart in `sbi_entry` with the MMU off.
+        unsafe { storage.write_volatile(bootstrap) };
+        storage
+    }
+
+    /// Returns the physical code address to give SBI as the entry point, while giving it the
+    /// physical address of a [`PhysicalBootstrap`] object as the context (`a1`) value.
+    fn sbi_entry_paddr() -> PAddr {
+        // Translate the kernel code address to a physical address.
+        // This part really could be done once and cached.
+        // SAFETY: `sbi_entry` is code in the kernel load image inside
+        // `[__executable_start, __data_end)`.
+        unsafe { kernel_physical_address_of((Self::sbi_entry as *const ()).addr()) }
+    }
+
+    /// Assembly entry point whose physical address is where a secondary CPU starts from SBI.
+    ///
+    /// SBI passes the hart ID in `a0` and the context value in `a1` (the physical address of the
+    /// [`PhysicalBootstrap`] object). While the MMU is still disabled, it loads all essential
+    /// register values directly from that physical address, including the `satp` to enable the MMU
+    /// and the virtual address to jump to. The effect is to call [`Self::virtual_entry`] with all
+    /// ABI and argument registers in place and return address [`Self::virtual_entry_failure`].
+    ///
+    /// [`Self::virtual_entry`] takes the hart ID in `a0` (where SBI left it) and `cpu_num_t` in
+    /// `a1`. This trampoline loads all ABI registers using `a2..a3` as scratch, sets `ra` as if by
+    /// a normal call, loads `satp` with the required fence, loads `cpu_num_t` into `a1` last (as
+    /// `a1` held the physical address of [`PhysicalBootstrap`]), resets `s11` (`percpu_ptr`) to
+    /// zero so no incoming garbage remains before initialization, and jumps to the entry point.
+    ///
+    /// # Safety
+    ///
+    /// Must only be entered by SBI HSM hart start with the MMU and interrupts disabled, `a0` set
+    /// to this hart's ID, and `a1` set to the aligned physical address of a single-page-contained,
+    /// initialized [`PhysicalBootstrap`] whose fields satisfy [`Self::virtual_entry`]'s safety
+    /// contract.
+    // SAFETY: `#[unsafe(naked)]` emits the raw assembly trampoline with no prologue or stack use.
+    #[unsafe(naked)]
+    unsafe extern "C" fn sbi_entry(_hart_id: u64, _bootstrap: *const Self) -> ! {
+        core::arch::naked_asm!(
+            ".cfi_startproc",
+            ".cfi_def_cfa zero, 0",
+            ".cfi_return_column ra",
+            ".cfi_undefined ra",
+            "ld a2, {offsetof_satp}(a1)",
+            "ld a3, {offsetof_entry}(a1)",
+            "ld ra, {offsetof_ra}(a1)",
+            "ld sp, {offsetof_sp}(a1)",
+            "ld gp, {offsetof_gp}(a1)",
+            "ld tp, {offsetof_tp}(a1)",
+            "lw a1, {offsetof_cpu_num}(a1)",
+            "mv s11, zero",
+            "csrw satp, a2",
+            "sfence.vma",
+            "jr a3",
+            ".cfi_endproc",
+            offsetof_satp = const offset_of!(Self, satp),
+            offsetof_entry = const offset_of!(Self, entry),
+            offsetof_ra = const offset_of!(Self, ra),
+            offsetof_sp = const offset_of!(Self, sp),
+            offsetof_gp = const offset_of!(Self, gp),
+            offsetof_tp = const offset_of!(Self, tp),
+            offsetof_cpu_num = const offset_of!(Self, cpu_num),
+        );
+    }
+
+    /// Used as the return address for calling [`Self::virtual_entry`], so it runs if that ever
+    /// returns. If a secondary CPU had some problem, it just spins in place in hopes that another
+    /// CPU can usefully diagnose what went wrong.
+    #[cold]
+    extern "C" fn virtual_entry_failure() -> ! {
+        loop {
+            // SAFETY: Parks this hart in place after an unexpected return from `virtual_entry`.
+            unsafe { core::arch::asm!("wfi", options(nostack)) };
+        }
+    }
+
+    /// First thing a secondary CPU runs with a virtual address PC, called from
+    /// [`Self::sbi_entry`]. It is never expected to return, but is allowed to.
+    ///
+    /// # Safety
+    ///
+    /// Must only be entered via [`Self::sbi_entry`] on secondary hart `hart_id` (which must fit in
+    /// `hart_id_t`) assigned to `cpu_num` (`0 < cpu_num < SMP_MAX_CPUS`), with interrupts
+    /// disabled, `sp`/`gp`/`tp` pointing to this CPU's freshly allocated bootstrap [`Thread`] and
+    /// stacks, `s11 == 0`, and after boot CPU early thread/VM/init setup has completed.
+    // Takes `hart_id` as `u64` because SBI passes the 64-bit unsigned hart ID in `a0` and
+    // `sbi_entry` tail-jumps directly here without sign-extending `a0` for the LP64 `u32` ABI.
+    unsafe extern "C" fn virtual_entry(hart_id: u64, cpu_num: cpu_num_t) {
+        let hart_id = hart_id as hart_id_t;
+        super::arch::riscv64_init_percpu();
+        riscv64_mp_early_init_percpu(hart_id, cpu_num);
+        super::mmu::riscv64_mmu_early_init_percpu();
+
+        // The `tp` is already set, though not all of `arch_thread` is initialized yet.
+        // SAFETY: Caller guarantees `tp` points to this CPU's freshly allocated bootstrap `Thread`
+        // with interrupts disabled, and early boot setup on CPU 0 has completed.
+        unsafe { secondary_cpu_init_early(current_get()) };
+
+        // Run early secondary CPU init routines up to the threading level.
+        // SAFETY: This CPU's bootstrap thread is installed and threading has not started yet.
+        unsafe {
+            lk_init_level(
+                LkInitFlags::SecondaryCpus,
+                LK_INIT_LEVEL_EARLIEST,
+                LkInitLevel(LK_INIT_LEVEL_THREADING.0 - 1),
+            );
+        }
+
+        arch_mp_init_percpu();
+
+        dprintf!(INFO, "RISCV: Secondary CPU {} running on hart ID {}\n", cpu_num, hart_id);
+
+        // Should not return upon success.
+        // SAFETY: This CPU runs on its bootstrap stack with interrupts disabled.
+        unsafe { lk_secondary_cpu_entry() };
+
+        // The return address just enters `virtual_entry_failure()`, defined above.
+    }
+}
+
+/// Translates a kernel stack virtual address to its physical address.
+///
+/// The `vaddr` on a kernel thread stack is in some arbitrary virtual mapping, but that mapping is
+/// fully populated and pinned and will not be changing now.
+fn stack_paddr(vaddr: usize) -> PAddr {
+    VmAspace::kernel_aspace()
+        .arch_aspace()
+        .query(vaddr)
+        .unwrap_or_else(|status| {
+            panic!("bad kernel stack vaddr {:#x}: error {}", vaddr, status.into_raw());
+        })
+        .0
+}
+
+/// Start the secondary CPU `cpu_num` on hart `hart_id`: allocates its bootstrap thread and stack
+/// and asks the SEE to start the hart. Returns once the hart has been asked to start, not once it
+/// is up.
 ///
 /// # Safety
 ///
-/// - Must be called from normal thread context after VM initialization where blocking is permitted
-///   (for `KernelStack` VMAR teardown/init and heap allocation).
+/// - Must be called from normal thread context after VM, MMU, `thread_lists_init`, and
+///   `lk_init_secondary_cpus` initialization have completed, where blocking is permitted (for
+///   `KernelStack` VMAR teardown/init and heap allocation).
 /// - `cpu_num` must be a valid secondary CPU index (`0 < cpu_num < SMP_MAX_CPUS`), and `hart_id`
 ///   must identify a stopped secondary hart (`hart_id != riscv64_boot_hart_id()`).
 /// - `cpu_num` must be fully stopped (not running on its previous bootstrap `Thread` or
@@ -643,12 +924,77 @@ pub unsafe fn arch_mp_cpu_hotplug(cpu_id: u32) -> Result<(), Status> {
 ///   `THREAD_LIST` and wait queues, unreferenced) so deleting it is sound.
 /// - The caller must serialize this call with all other starts, hotplugs, and unplugs of `cpu_num`.
 pub unsafe fn riscv64_start_cpu(cpu_num: cpu_num_t, hart_id: hart_id_t) -> Result<(), Status> {
-    unsafe extern "C" {
-        fn riscv64_start_cpu(cpu_num: cpu_num_t, hart_id: hart_id_t) -> Result<(), Status>;
+    ltracef!("cpu {}, hart {}\n", cpu_num, hart_id);
+
+    if cpu_num == 0 || (cpu_num as usize) >= SMP_MAX_CPUS || hart_id == riscv64_boot_hart_id() {
+        return Err(Status::INVALID_ARGS);
     }
-    // SAFETY: Caller guarantees normal thread context after VM initialization with blocking
-    // permitted, valid secondary `cpu_num` and stopped secondary `hart_id`, exited unreferenced
-    // previous bootstrap `Thread`, and serialization with all starts, hotplugs, and unplugs of
-    // `cpu_num`.
-    unsafe { riscv64_start_cpu(cpu_num, hart_id) }
+
+    // SAFETY: `0 < cpu_num < SMP_MAX_CPUS` was checked above, so `(cpu_num as usize) - 1 <
+    // SMP_MAX_CPUS - 1`, and the caller serializes all starts, hotplugs, and unplugs of `cpu_num`.
+    let slot = unsafe { INIT_THREAD.slot_mut((cpu_num as usize) - 1) };
+
+    // Tear down the bootstrap stack and thread from a previous start of this CPU, if any.
+    // SAFETY: Caller guarantees `cpu_num` is fully stopped (not executing on `slot.stack`) and any
+    // previous bootstrap `Thread` has exited, is off all lists and wait queues, and is
+    // unreferenced.
+    unsafe { slot.teardown()? };
+
+    // Allocate the thread and its stack.
+    let mut name = StringBuffer::<ZX_MAX_NAME_LEN>::new();
+    let _ = write!(name, "Start CPU {} hart {}", cpu_num, hart_id);
+    let thread_ptr = Thread::create_empty_named(&name).ok_or(Status::NO_MEMORY)?.as_ptr();
+    let mut cleanup_thread = zr::defer(|| {
+        // SAFETY: `thread_ptr` was allocated by `Thread::create_empty_named`, has not been handed
+        // off to a running CPU (because `cleanup_thread.cancel()` has not run), and has not been
+        // deleted.
+        unsafe { Thread::delete(thread_ptr) };
+    });
+
+    let mut stack = KernelStack::new();
+    stack.init()?;
+
+    // Build the new CPU's bootstrap data structure, temporarily using the memory that will become
+    // its new stack. The trampoline code in `PhysicalBootstrap::sbi_entry()` and that bit of
+    // memory will be used via physical addresses to trampoline into a call to `virtual_entry` in a
+    // mostly-normal kernel environment.
+    // SAFETY: `thread_ptr` is freshly allocated and exclusively owned, and `stack` was just
+    // initialized with pinned, page-aligned kernel stack mappings.
+    let bootstrap_ptr = unsafe { PhysicalBootstrap::create(thread_ptr, &stack, cpu_num) };
+    let entry_paddr = PhysicalBootstrap::sbi_entry_paddr();
+    let context = stack_paddr(bootstrap_ptr.addr());
+
+    // Issue a memory barrier before starting the new CPU, to ensure previous stores made on this
+    // CPU will be visible to the new CPU's entry point code.
+    core::sync::atomic::fence(Ordering::Release);
+
+    // Tell SBI to start the secondary CPU.
+    dprintf!(
+        INFO,
+        concat!(
+            "RISCV: Start CPU {} hart ID {} ",
+            "context {{{{{{data:{:#x}}}}}}} entry {{{{{{pc:{:#x}}}}}}}\n",
+        ),
+        cpu_num,
+        hart_id,
+        u64::from(context),
+        u64::from(entry_paddr)
+    );
+    if let Err(status) =
+        power_cpu_on(u64::from(hart_id), u64::from(entry_paddr), u64::from(context))
+    {
+        core::hint::cold_path();
+        kernel_oops!(
+            "RISCV: Cannot start secondary CPU {}, hart ID {}: error {}\n",
+            cpu_num,
+            hart_id,
+            status.into_raw()
+        );
+        return Err(status);
+    }
+
+    cleanup_thread.cancel();
+    slot.thread = thread_ptr;
+    slot.stack = stack;
+    Ok(())
 }
