@@ -1229,24 +1229,24 @@ impl VmObjectPaged {
         debug_assert!(zero_end_offset <= (::page::SIZE as u64));
         debug_assert!(::page::is_page_rounded(page_base_offset as usize));
 
-        let early = {
+        {
             ksync::lock!(let guard = self.lock_ordered());
             let token = guard.token();
 
+            // Translate the page into the offset space of `cow_pages`, which differs from the
+            // offset space of this VMO if this is a slice.
             // SAFETY: `token` witnesses `self`'s own VMO lock.
-            if page_base_offset >= unsafe { self.size_locked(token) } {
-                core::hint::cold_path();
-                Some(Err(Status::OUT_OF_RANGE))
-            } else if self.cow_pages.page_would_read_zero_locked(token, page_base_offset) {
+            let Some(cow_range) = (unsafe {
+                self.get_cow_range_size_check_locked(token, page_base_offset, ::page::SIZE as u64)
+            }) else {
+                return Err(Status::OUT_OF_RANGE);
+            };
+
+            if self.cow_pages.page_would_read_zero_locked(token, cow_range.offset) {
                 // Consider replacing this with a more appropriate generic API when one is
                 // available. This is already considered zero so no need to redundantly zero again.
-                Some(Ok(()))
-            } else {
-                None
+                return Ok(());
             }
-        };
-        if let Some(res) = early {
-            return res;
         }
 
         // Need to actually zero out bytes in the page.

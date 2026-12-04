@@ -29,7 +29,7 @@ mod vmo_rs {
     use crate::vm::page_queues::PageQueues;
     use crate::vm::page_source::{MultiPageRequest, PageSource};
     use crate::vm::physical_page_borrowing_config::ScopedLoaningEnabled;
-    use crate::vm::physmap::paddr_to_physmap;
+    use crate::vm::physmap::{paddr_to_physmap, paddr_to_physmap_ptr};
     use crate::vm::pinned_vm_object::PinnedVmObject;
     use crate::vm::pmm::{self, ALLOC_FLAG_ANY, paddr_to_vm_page};
     use crate::vm::pmm_node::PmmOptDelayReuse;
@@ -4093,6 +4093,62 @@ mod vmo_rs {
         expect_true!(unsafe { is_page_zero(new_page) });
 
         pager_vmo.unpin(0, 2 * PAGE_SIZE);
+    }
+
+    /// Tests partial-page zeroing through a slice of a contiguous VMO.
+    #[test]
+    fn vmo_contiguous_slice_zero_partial_page_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let _loaning_enabled = ScopedLoaningEnabled::new(true);
+
+        const CHUNK_LEN: usize = 256;
+        let fill = [0xffu8; CHUNK_LEN];
+
+        for policy in [ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_UNCACHED] {
+            let vmo =
+                unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, 2 * PAGE_SIZE, 0));
+
+            // Fill parent page 1 while cached so any cached->uncached transition cleans and
+            // invalidates the page to RAM.
+            for offset in (0..PAGE_SIZE_USIZE).step_by(CHUNK_LEN) {
+                assert_ok!(vmo.write(PAGE_SIZE + offset as u64, &fill));
+            }
+            let paddr_before = unwrap_ok!(vmo.lookup_contiguous(PAGE_SIZE, PAGE_SIZE));
+
+            // SAFETY: `vmo` is backed by regular RAM and neither `vmo` nor `slice` is ever
+            // mapped, so no future mappings can introduce conflicting memory attributes.
+            assert_ok!(unsafe { vmo.set_mapping_cache_policy(policy) });
+
+            let slice = unwrap_ok!(vmo.create_child_slice(PAGE_SIZE, PAGE_SIZE, false));
+
+            // Decommit parent page 0 so parent offset 0 (the untranslated offset matching slice
+            // offset 0) is loaned/absent while the slice's own page (parent page 1) remains
+            // committed and non-zero.
+            assert_ok!(vmo.decommit_range(0, PAGE_SIZE));
+            expect_true!(vmo.debug_get_page(0).is_none());
+
+            const ZERO_LEN: usize = 16;
+            let res = slice.zero_range(0, ZERO_LEN as u64);
+
+            let paddr_after = unwrap_ok!(vmo.lookup_contiguous(PAGE_SIZE, PAGE_SIZE));
+            expect_eq!(paddr_before.0, paddr_after.0);
+
+            let read_ptr: *const u8 = paddr_to_physmap_ptr(paddr_after);
+            // SAFETY: `read_ptr` is a non-null, page-aligned physmap pointer to a single
+            // committed RAM page (`PAGE_SIZE_USIZE <= isize::MAX`, no wraparound) owned by live
+            // `vmo` with `_scanner_disable` active. Every byte was initialized as a valid `u8`,
+            // and nothing mutates the page while `bytes` is live.
+            let bytes = unsafe { slice::from_raw_parts(read_ptr, PAGE_SIZE_USIZE) };
+
+            if policy == ARCH_MMU_FLAG_CACHED {
+                expect_ok!(res);
+                expect_true!(bytes[..ZERO_LEN].iter().all(|&b| b == 0));
+                expect_true!(bytes[ZERO_LEN..].iter().all(|&b| b == 0xff));
+            } else {
+                expect_err!(res, Status::BAD_STATE);
+                expect_true!(bytes.iter().all(|&b| b == 0xff));
+            }
+        }
     }
 
     /// Tests VMO page reclamation.

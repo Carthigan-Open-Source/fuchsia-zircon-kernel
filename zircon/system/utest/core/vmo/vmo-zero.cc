@@ -9,10 +9,15 @@
 #include <lib/zx/iommu.h>
 #include <lib/zx/pager.h>
 #include <lib/zx/port.h>
+#include <lib/zx/stream.h>
 #include <lib/zx/vmar.h>
 #include <lib/zx/vmo.h>
 #include <limits.h>
 #include <zircon/syscalls/iommu.h>
+
+#include <cstdint>
+#include <span>
+#include <vector>
 
 #include <zxtest/zxtest.h>
 
@@ -98,6 +103,199 @@ TEST(VmoZeroTestCase, DecommitMiddle) {
 
   // Only two pages should be committed
   EXPECT_EQ(zx_system_get_page_size() * 2, VmoPopulatedBytes(vmo));
+}
+
+TEST(VmoZeroTestCase, SliceUnalignedSubPage) {
+  const size_t kPageSize = zx_system_get_page_size();
+  zx::vmo parent;
+  ASSERT_OK(zx::vmo::create(kPageSize * 4, 0, &parent));
+
+  // Leave parent pages 0 and 1 untouched (zero) while filling the slice's pages (parent pages 2
+  // and 3). Zeroing part of a page through a slice must act on the slice's own page regardless of
+  // the parent page at the same slice-relative offset.
+  zx::vmo slice;
+  ASSERT_OK(parent.create_child(ZX_VMO_CHILD_SLICE, kPageSize * 2, kPageSize * 2, &slice));
+
+  Mapping mapping;
+  ASSERT_OK(mapping.Init(slice, kPageSize * 2));
+  uint8_t *ptr = mapping.bytes();
+  memset(ptr, 0xff, kPageSize * 2);
+
+  EXPECT_OK(slice.op_range(ZX_VMO_OP_ZERO, 0, 91, nullptr, 0));
+  EXPECT_OK(slice.op_range(ZX_VMO_OP_ZERO, kPageSize + 42, 91, nullptr, 0));
+
+  EXPECT_TRUE(AllSameVal(ptr, 91, 0));
+  EXPECT_TRUE(AllSameVal(ptr + 91, kPageSize - 91, 0xff));
+  EXPECT_TRUE(AllSameVal(ptr + kPageSize, 42, 0xff));
+  EXPECT_TRUE(AllSameVal(ptr + kPageSize + 42, 91, 0));
+  EXPECT_TRUE(AllSameVal(ptr + kPageSize + 42 + 91, kPageSize - 42 - 91, 0xff));
+}
+
+TEST(VmoZeroTestCase, SliceUnalignedCrossPage) {
+  const size_t kPageSize = zx_system_get_page_size();
+  zx::vmo parent;
+  ASSERT_OK(zx::vmo::create(kPageSize * 6, 0, &parent));
+
+  zx::vmo s1;
+  ASSERT_OK(parent.create_child(ZX_VMO_CHILD_SLICE, kPageSize, kPageSize * 5, &s1));
+  zx::vmo s2;
+  ASSERT_OK(s1.create_child(ZX_VMO_CHILD_SLICE, kPageSize * 2, kPageSize * 3, &s2));
+
+  Mapping mapping;
+  ASSERT_OK(mapping.Init(s2, kPageSize * 3));
+  uint8_t *ptr = mapping.bytes();
+  memset(ptr, 0xff, kPageSize * 3);
+  ASSERT_EQ(kPageSize * 3, VmoPopulatedBytes(parent));
+
+  // Zero across the head partial page, full middle page, and tail partial page of the nested slice.
+  EXPECT_OK(s2.op_range(ZX_VMO_OP_ZERO, kPageSize / 2, kPageSize * 2, nullptr, 0));
+
+  // The middle page should be decommitted while head and tail pages remain committed.
+  EXPECT_EQ(kPageSize * 2, VmoPopulatedBytes(parent));
+
+  EXPECT_TRUE(AllSameVal(ptr, kPageSize / 2, 0xff));
+  EXPECT_TRUE(AllSameVal(ptr + (kPageSize / 2), kPageSize * 2, 0));
+  EXPECT_TRUE(AllSameVal(ptr + (kPageSize * 2) + (kPageSize / 2), kPageSize / 2, 0xff));
+}
+
+TEST(VmoZeroTestCase, SliceUnalignedUnCommitted) {
+  const size_t kPageSize = zx_system_get_page_size();
+  zx::vmo parent;
+  ASSERT_OK(zx::vmo::create(kPageSize * 4, 0, &parent));
+
+  // Populate parent pages 0 and 1, leaving the slice's pages (parent pages 2 and 3) uncommitted.
+  const std::span fill = TestFillPages<2, 0xff>();
+  ASSERT_OK(parent.write(fill.data(), 0, fill.size_bytes()));
+  ASSERT_EQ(kPageSize * 2, VmoPopulatedBytes(parent));
+
+  zx::vmo slice;
+  ASSERT_OK(parent.create_child(ZX_VMO_CHILD_SLICE, kPageSize * 2, kPageSize * 2, &slice));
+
+  // Zeroing uncommitted pages through the slice must not commit new pages even though the parent
+  // pages at the same slice-relative offsets are committed and non-zero.
+  EXPECT_OK(slice.op_range(ZX_VMO_OP_ZERO, kPageSize / 2, kPageSize, nullptr, 0));
+  EXPECT_EQ(kPageSize * 2, VmoPopulatedBytes(parent));
+}
+
+TEST(VmoZeroTestCase, SliceUnalignedOutOfRange) {
+  const size_t kPageSize = zx_system_get_page_size();
+  zx::vmo parent;
+  ASSERT_OK(zx::vmo::create(kPageSize * 3, 0, &parent));
+
+  const std::span fill = TestFillPages<3, 0xff>();
+  ASSERT_OK(parent.write(fill.data(), 0, fill.size_bytes()));
+
+  zx::vmo slice;
+  ASSERT_OK(parent.create_child(ZX_VMO_CHILD_SLICE, kPageSize, kPageSize, &slice));
+  zx::vmo empty;
+  ASSERT_OK(parent.create_child(ZX_VMO_CHILD_SLICE, kPageSize, 0, &empty));
+
+  EXPECT_STATUS(slice.op_range(ZX_VMO_OP_ZERO, kPageSize, 91, nullptr, 0), ZX_ERR_OUT_OF_RANGE);
+  EXPECT_STATUS(slice.op_range(ZX_VMO_OP_ZERO, kPageSize + 42, 91, nullptr, 0),
+                ZX_ERR_OUT_OF_RANGE);
+  EXPECT_STATUS(slice.op_range(ZX_VMO_OP_ZERO, kPageSize - 16, 32, nullptr, 0),
+                ZX_ERR_OUT_OF_RANGE);
+  EXPECT_STATUS(slice.op_range(ZX_VMO_OP_ZERO, UINT64_MAX - 91, 42, nullptr, 0),
+                ZX_ERR_OUT_OF_RANGE);
+  EXPECT_STATUS(empty.op_range(ZX_VMO_OP_ZERO, 0, 91, nullptr, 0), ZX_ERR_OUT_OF_RANGE);
+  EXPECT_STATUS(empty.op_range(ZX_VMO_OP_ZERO, 42, 91, nullptr, 0), ZX_ERR_OUT_OF_RANGE);
+
+  // Parent pages outside the slice must remain untouched.
+  std::vector<uint8_t> page(kPageSize);
+  ASSERT_OK(parent.read(page.data(), 0, kPageSize));
+  EXPECT_TRUE(AllSameVal(page.data(), kPageSize, 0xff));
+  ASSERT_OK(parent.read(page.data(), kPageSize * 2, kPageSize));
+  EXPECT_TRUE(AllSameVal(page.data(), kPageSize, 0xff));
+}
+
+TEST(VmoZeroTestCase, SliceUnalignedSetStreamSize) {
+  const size_t kPageSize = zx_system_get_page_size();
+  zx::vmo parent;
+  ASSERT_OK(zx::vmo::create(kPageSize * 3, 0, &parent));
+
+  zx::vmo slice;
+  ASSERT_OK(parent.create_child(ZX_VMO_CHILD_SLICE, kPageSize, kPageSize * 2, &slice));
+
+  const std::span fill = TestFillPages<2, 0xff>();
+  std::vector<uint8_t> buf(kPageSize * 2);
+
+  // Shrink to an unaligned stream size while parent page 0 is untouched.
+  ASSERT_OK(slice.write(fill.data(), 0, fill.size_bytes()));
+  ASSERT_OK(slice.set_stream_size(100));
+  ASSERT_OK(slice.read(buf.data(), 0, buf.size()));
+  EXPECT_TRUE(AllSameVal(buf.data(), 100, 0xff));
+  EXPECT_TRUE(AllSameVal(buf.data() + 100, (kPageSize * 2) - 100, 0));
+
+  // Refill and grow stream size from 100 to 200; bytes from min(old, new) to VMO end must be zero.
+  ASSERT_OK(slice.write(fill.data(), 0, fill.size_bytes()));
+  ASSERT_OK(slice.set_stream_size(200));
+  ASSERT_OK(slice.read(buf.data(), 0, buf.size()));
+  EXPECT_TRUE(AllSameVal(buf.data(), 100, 0xff));
+  EXPECT_TRUE(AllSameVal(buf.data() + 100, (kPageSize * 2) - 100, 0));
+}
+
+TEST(VmoZeroTestCase, SliceUnalignedStreamWrite) {
+  const size_t kPageSize = zx_system_get_page_size();
+  zx::vmo parent;
+  ASSERT_OK(zx::vmo::create(kPageSize * 2, 0, &parent));
+
+  zx::vmo slice;
+  ASSERT_OK(parent.create_child(ZX_VMO_CHILD_SLICE, kPageSize, kPageSize, &slice));
+  ASSERT_OK(slice.set_stream_size(0));
+
+  const std::span fill = TestFillPages<1, 0xff>();
+  ASSERT_OK(slice.write(fill.data(), 0, fill.size_bytes()));
+
+  zx::stream stream;
+  ASSERT_OK(zx::stream::create(ZX_STREAM_MODE_WRITE, slice, 0, &stream));
+
+  uint8_t val = 0xaa;
+  zx_iovec_t vec = {
+      .buffer = &val,
+      .capacity = sizeof(val),
+  };
+  size_t actual = 0;
+  ASSERT_OK(stream.writev_at(0, 64, &vec, 1, &actual));
+  ASSERT_EQ(1u, actual);
+
+  std::vector<uint8_t> buf(kPageSize);
+  ASSERT_OK(slice.read(buf.data(), 0, buf.size()));
+  EXPECT_TRUE(AllSameVal(buf.data(), 64, 0));
+  EXPECT_EQ(0xaa, buf[64]);
+  EXPECT_TRUE(AllSameVal(buf.data() + 65, kPageSize - 65, 0xff));
+}
+
+TEST(VmoZeroTestCase, SliceUnalignedPagerZeroInterval) {
+  const size_t kPageSize = zx_system_get_page_size();
+  zx::pager pager;
+  zx::port port;
+  ASSERT_OK(zx::pager::create(0, &pager));
+  ASSERT_OK(zx::port::create(0, &port));
+
+  zx::vmo parent;
+  ASSERT_OK(pager.create_vmo(0, port, 0, kPageSize * 2, &parent));
+
+  // Create a zero interval on parent page 0 and supply non-zero content on parent page 1.
+  ASSERT_OK(parent.op_range(ZX_VMO_OP_ZERO, 0, kPageSize, nullptr, 0));
+
+  zx::vmo aux;
+  ASSERT_OK(zx::vmo::create(kPageSize, 0, &aux));
+  const std::span fill = TestFillPages<1, 0xff>();
+  ASSERT_OK(aux.write(fill.data(), 0, fill.size_bytes()));
+  ASSERT_OK(pager.supply_pages(parent, kPageSize, kPageSize, aux, 0));
+
+  zx::vmo slice;
+  ASSERT_OK(parent.create_child(ZX_VMO_CHILD_SLICE, kPageSize, kPageSize, &slice));
+
+  // Zeroing part of the slice's supplied page must not be skipped due to the parent's zero
+  // interval at offset 0.
+  EXPECT_OK(slice.op_range(ZX_VMO_OP_ZERO, 42, 91, nullptr, 0));
+
+  std::vector<uint8_t> buf(kPageSize);
+  ASSERT_OK(slice.read(buf.data(), 0, buf.size()));
+  EXPECT_TRUE(AllSameVal(buf.data(), 42, 0xff));
+  EXPECT_TRUE(AllSameVal(buf.data() + 42, 91, 0));
+  EXPECT_TRUE(AllSameVal(buf.data() + 42 + 91, kPageSize - 42 - 91, 0xff));
 }
 
 TEST(VmoZeroTestCase, Contiguous) {
