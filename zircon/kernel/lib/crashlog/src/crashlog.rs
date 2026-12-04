@@ -66,13 +66,13 @@ zr::static_assert!(MIN_CRASHLOG_SIZE.is_multiple_of(PERSISTENT_RAM_ALLOCATION_GR
 // This banner is load-bearing server-side as it's used to extract Dlog dump.
 // Please notify //src/developer/forensics/OWNERS upon changing.
 // LINT.IfChange
-pub(crate) const DLOG_DUMP_BEGIN: &[u8] = b"--- BEGIN DLOG DUMP ---";
-pub(crate) const DLOG_DUMP_END: &[u8] = b"--- END DLOG DUMP ---";
+const DLOG_DUMP_BEGIN: &[u8] = b"--- BEGIN DLOG DUMP ---";
+const DLOG_DUMP_END: &[u8] = b"--- END DLOG DUMP ---";
 // LINT.ThenChange(//src/developer/forensics/feedback/reboot_log/reboot_log.cc)
 
 /// Placeholder written inside the debuglog dump section when `kernel.render-dlog-to-crashlog` is
-/// false. Lets `mapped_crashlog` distinguish a disabled dump from a real debuglog dump.
-pub(crate) const DLOG_DUMP_DISABLED: &[u8] = b"DLOG -> Crashlog disabled";
+/// false.
+const DLOG_DUMP_DISABLED: &[u8] = b"DLOG -> Crashlog disabled";
 
 /// Crashlog state holding architecture-specific exception registers.
 struct Crashlog {
