@@ -21,6 +21,9 @@ fx_cc_static_library_zx(
         "include/pretty/hexdump.h",
         "include/pretty/sizes.h",
     ],
+    # Needed on host in Bazel for <zircon/assert.h> in sizes.cc.
+    # @bazel2gn:skip
+    implementation_deps = ["//sdk/lib/zircon-assert"],
     # `zx_library()` in GN always adds `"include"` to `include_dirs`, and its
     # `zircon_toolchain != false` branch rejects `includes` as unused.
     # TODO(https://fxbug.dev/456186319): Remove once `zx_library.gni` handles
