@@ -1222,11 +1222,13 @@ An instance in `disabled` mode has no shadow: the driver only ever looks at its 
 ### Power
 
 Some SMMUs are in a power domain which can be switched off. Power is managed in user mode. The
-driver has one function for each thing it has to be told; nothing calls them yet (there is no
-syscall):
+driver has one function for each thing it has to be told, exposed to user-mode power controllers
+via `zx_iommu_suspend` and `zx_iommu_resume` (which take a `zx::iommu` handle with
+`ZX_RIGHT_WRITE`, separate from `ZX_RIGHT_OP_CHILDREN` required by `zx_bti_create`):
 
-- `SmmuV2::prepare_power_off()`: the instance is about to lose power.
-- `SmmuV2::reinit_after_power_on()`: the instance has power again.
+- `SmmuV2::prepare_power_off()` (`zx_iommu_suspend`): the instance is about to lose power.
+- `SmmuV2::reinit_after_power_on()` (`zx_iommu_resume`): the instance has power (again, or for
+  the first time).
 
 **For power control to work as intended, every cooperating driver must really have stopped its
 device's DMA** before `prepare_power_off` is called, and must not start it again until
@@ -1486,13 +1488,15 @@ the `k smmuv2` command.  It allows developers to enumerate the discovered SMMUs
 and the BTIs which currently exist along with their state.  Additionally, it can
 be used to dump the low level register state of the SMMUs and provides physical
 register addresses so that developers can more easily directly manipulate the
-register state using `k pm` commands.  Finally, it can be used to force lockdown
-of non-adopted BTI hardware, either at the context bank level (`lock`) or the
-SMRG level (`isids`).  For a BTI of an SMMU in enforced mode, `lock` does not
-change the context bank: it removes the mappings of all of the BTI's pinned
-memory instead.  Revoking access at the context bank level while hardware is
-still attempting to perform accesses results in CB faults, while force-disabling
-the SMRs will result in a global fault due to a sudden inability to match a
+register state using `k pm` commands.  It also provides `suspend` and `resume`
+subcommands (`prepare_power_off` and `reinit_after_power_on`) for exercising
+SMMUv2 power transitions.  Finally, it can be used to force lockdown of
+non-adopted BTI hardware, either at the context bank level (`lock`) or the SMRG
+level (`isids`).  For a BTI of an SMMU in enforced mode, `lock` does not change
+the context bank: it removes the mappings of all of the BTI's pinned memory
+instead.  Revoking access at the context bank level while hardware is still
+attempting to perform accesses results in CB faults, while force-disabling the
+SMRs will result in a global fault due to a sudden inability to match a
 transaction's Stream ID.
 
 Extreme care should be taken when using the console to perform any modification

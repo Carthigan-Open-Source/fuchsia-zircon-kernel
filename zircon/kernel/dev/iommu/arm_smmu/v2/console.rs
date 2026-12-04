@@ -5,7 +5,8 @@
 // https://opensource.org/licenses/MIT
 
 //! ARM SMMUv2 kernel debug console commands (`smmuv2 help`, `smmuv2 list`, `smmuv2 set`,
-//! `smmuv2 show`, `smmuv2 dumpregs`, `smmuv2 lock`, and `smmuv2 isids`).
+//! `smmuv2 show`, `smmuv2 dumpregs`, `smmuv2 lock`, `smmuv2 isids`, `smmuv2 suspend`, and
+//! `smmuv2 resume`).
 //!
 //! Console command output is printed with `dprintf!(ALWAYS, ...)` so that it is never compiled out
 //! by a reduced `kernel_debug_print_level`.
@@ -122,6 +123,10 @@ fn usage(ret: i32) -> i32 {
     dprintf!(ALWAYS, "    Attempt to set the operating mode of the target BTI(s) to FAULT.\n");
     dprintf!(ALWAYS, "  isids <tgt>\n");
     dprintf!(ALWAYS, "    Attempt to invalidate all Stream IDs of the target BTI(s).\n");
+    dprintf!(ALWAYS, "  suspend\n");
+    dprintf!(ALWAYS, "    Prepare the selected SMMU for power-off.\n");
+    dprintf!(ALWAYS, "  resume\n");
+    dprintf!(ALWAYS, "    Re-initialize the selected SMMU after power-on.\n");
     dprintf!(ALWAYS, "\n");
     dprintf!(ALWAYS, "Params:\n");
     dprintf!(ALWAYS, "  <tgt>   : One of (all | bti <N> | sid <Stream ID>)\n");
@@ -825,6 +830,8 @@ impl SmmuV2 {
             DumpRegs,
             Lock,
             InvalidateSids,
+            Suspend,
+            Resume,
         }
 
         const CMD_MAP: &[(&str, Cmd)] = &[
@@ -835,6 +842,8 @@ impl SmmuV2 {
             ("dumpregs", Cmd::DumpRegs),
             ("lock", Cmd::Lock),
             ("isids", Cmd::InvalidateSids),
+            ("suspend", Cmd::Suspend),
+            ("resume", Cmd::Resume),
         ];
 
         // `order_args` places all non-option tokens before all options, so any command is
@@ -1005,6 +1014,32 @@ impl SmmuV2 {
                         }
                     }
                 })
+            }
+            Cmd::Suspend => {
+                let smmu = chosen_smmu.expect("chosen_smmu must be set for Suspend");
+                if let Err(status) = smmu.prepare_power_off() {
+                    dprintf!(
+                        ALWAYS,
+                        "{} : prepare_power_off failed ({})\n",
+                        smmu.name(),
+                        status.into_raw()
+                    );
+                    return status.into_raw();
+                }
+                0
+            }
+            Cmd::Resume => {
+                let smmu = chosen_smmu.expect("chosen_smmu must be set for Resume");
+                if let Err(status) = smmu.reinit_after_power_on() {
+                    dprintf!(
+                        ALWAYS,
+                        "{} : reinit_after_power_on failed ({})\n",
+                        smmu.name(),
+                        status.into_raw()
+                    );
+                    return status.into_raw();
+                }
+                0
             }
             Cmd::Invalid => {
                 // It should be impossible to have anything but a valid command at this

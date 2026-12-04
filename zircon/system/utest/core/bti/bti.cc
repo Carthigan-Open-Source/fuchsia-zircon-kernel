@@ -6,6 +6,7 @@
 #include <lib/zx/bti.h>
 #include <lib/zx/iommu.h>
 #include <lib/zx/process.h>
+#include <zircon/syscalls-next.h>
 #include <zircon/syscalls/iommu.h>
 #include <zircon/types.h>
 
@@ -14,6 +15,11 @@
 #include <vector>
 
 #include <zxtest/zxtest.h>
+
+#include "../needs-next.h"
+
+NEEDS_NEXT_SYSCALL(zx_iommu_suspend);
+NEEDS_NEXT_SYSCALL(zx_iommu_resume);
 
 namespace {
 
@@ -601,6 +607,123 @@ TEST(Bti, InvalidPinArgs) {
 
     EXPECT_OK(bti.pin(ZX_BTI_PERM_READ, vmo, 0, kVmoSize, paddrs, kPageCount, &pmt));
     EXPECT_OK(pmt.unpin());
+  }
+}
+
+TEST(Bti, IommuCreateResourceValidation) {
+  zx_iommu_desc_stub_t desc{};
+  zx::iommu iommu;
+
+  // Invalid handle and non-resource handle.
+  EXPECT_STATUS(ZX_ERR_BAD_HANDLE, zx_iommu_create(ZX_HANDLE_INVALID, ZX_IOMMU_TYPE_STUB, &desc,
+                                                   sizeof(desc), iommu.reset_and_get_address()));
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+  EXPECT_STATUS(ZX_ERR_WRONG_TYPE, zx_iommu_create(vmo.get(), ZX_IOMMU_TYPE_STUB, &desc,
+                                                   sizeof(desc), iommu.reset_and_get_address()));
+
+  // Non-SYSTEM resource kind (`ZX_RSRC_KIND_MMIO`) must return `ZX_ERR_WRONG_TYPE`.
+  zx::unowned_resource mmio_resource = standalone::GetMmioResource();
+  if (mmio_resource->is_valid()) {
+    EXPECT_STATUS(ZX_ERR_WRONG_TYPE,
+                  zx_iommu_create(mmio_resource->get(), ZX_IOMMU_TYPE_STUB, &desc, sizeof(desc),
+                                  iommu.reset_and_get_address()));
+  }
+
+  // `ZX_RSRC_KIND_SYSTEM` with a non-IOMMU base must return `ZX_ERR_OUT_OF_RANGE`.
+  zx::unowned_resource system_resource = standalone::GetSystemResource();
+  zx::result<zx::resource> wrong_base =
+      standalone::GetSystemResourceWithBase(system_resource, ZX_RSRC_SYSTEM_INFO_BASE);
+  ASSERT_OK(wrong_base.status_value());
+  EXPECT_STATUS(ZX_ERR_OUT_OF_RANGE, zx_iommu_create(wrong_base->get(), ZX_IOMMU_TYPE_STUB, &desc,
+                                                     sizeof(desc), iommu.reset_and_get_address()));
+
+  // Both the ranged-root `ZX_RSRC_KIND_SYSTEM` resource and a specific `ZX_RSRC_SYSTEM_IOMMU_BASE`
+  // resource are accepted by `validate_system_resource`.
+  EXPECT_OK(zx_iommu_create(system_resource->get(), ZX_IOMMU_TYPE_STUB, &desc, sizeof(desc),
+                            iommu.reset_and_get_address()));
+
+  zx::result<zx::resource> iommu_resource =
+      standalone::GetSystemResourceWithBase(system_resource, ZX_RSRC_SYSTEM_IOMMU_BASE);
+  ASSERT_OK(iommu_resource.status_value());
+  EXPECT_OK(zx_iommu_create(iommu_resource->get(), ZX_IOMMU_TYPE_STUB, &desc, sizeof(desc),
+                            iommu.reset_and_get_address()));
+}
+
+TEST(Bti, IommuSuspendAndResumeValidation) {
+  NEEDS_NEXT_SKIP(zx_iommu_suspend);
+
+  // Invalid handle.
+  EXPECT_STATUS(ZX_ERR_BAD_HANDLE, zx_iommu_suspend(ZX_HANDLE_INVALID, 0));
+  EXPECT_STATUS(ZX_ERR_BAD_HANDLE, zx_iommu_resume(ZX_HANDLE_INVALID, 0));
+
+  // Wrong handle types (VMO and system resource).
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+  EXPECT_STATUS(ZX_ERR_WRONG_TYPE, zx_iommu_suspend(vmo.get(), 0));
+  EXPECT_STATUS(ZX_ERR_WRONG_TYPE, zx_iommu_resume(vmo.get(), 0));
+
+  zx::unowned_resource system_resource = standalone::GetSystemResource();
+  zx::result<zx::resource> iommu_resource =
+      standalone::GetSystemResourceWithBase(system_resource, ZX_RSRC_SYSTEM_IOMMU_BASE);
+  ASSERT_OK(iommu_resource.status_value());
+  EXPECT_STATUS(ZX_ERR_WRONG_TYPE, zx_iommu_suspend(iommu_resource->get(), 0));
+  EXPECT_STATUS(ZX_ERR_WRONG_TYPE, zx_iommu_resume(iommu_resource->get(), 0));
+
+  zx::iommu iommu;
+  zx_iommu_desc_stub_t desc{};
+  ASSERT_OK(zx_iommu_create(iommu_resource->get(), ZX_IOMMU_TYPE_STUB, &desc, sizeof(desc),
+                            iommu.reset_and_get_address()));
+
+  // Verify default IOMMU handle rights include both power-control (`ZX_RIGHT_WRITE`) and
+  // BTI-creation (`ZX_RIGHT_OP_CHILDREN`) rights.
+  zx_info_handle_basic_t info{};
+  ASSERT_OK(iommu.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr));
+  EXPECT_EQ(info.rights, ZX_DEFAULT_IOMMU_RIGHTS);
+  EXPECT_NE(info.rights & ZX_RIGHT_WRITE, 0u);
+  EXPECT_NE(info.rights & ZX_RIGHT_OP_CHILDREN, 0u);
+
+  // Non-zero `options` must fail with `ZX_ERR_INVALID_ARGS`.
+  for (uint32_t bad_options : {1u, 0x8000'0000u, 0xffff'ffffu}) {
+    EXPECT_STATUS(ZX_ERR_INVALID_ARGS, zx_iommu_suspend(iommu.get(), bad_options));
+    EXPECT_STATUS(ZX_ERR_INVALID_ARGS, zx_iommu_resume(iommu.get(), bad_options));
+  }
+
+  // Valid stub IOMMU handle with `options == 0` succeeds as a no-op.
+  EXPECT_OK(zx_iommu_suspend(iommu.get(), 0));
+  EXPECT_OK(zx_iommu_resume(iommu.get(), 0));
+
+  // Rights separation: duplicate with ONLY `ZX_RIGHT_WRITE` (stripping `ZX_RIGHT_OP_CHILDREN`).
+  // Power control succeeds; BTI creation is denied.
+  zx::iommu power_only;
+  ASSERT_OK(iommu.duplicate(ZX_RIGHT_WRITE, &power_only));
+  EXPECT_OK(zx_iommu_suspend(power_only.get(), 0));
+  EXPECT_OK(zx_iommu_resume(power_only.get(), 0));
+  {
+    zx::bti bti;
+    EXPECT_STATUS(ZX_ERR_ACCESS_DENIED, zx::bti::create(power_only, 0, 0xdeadbeef, &bti));
+  }
+
+  // Rights separation: duplicate with ONLY `ZX_RIGHT_OP_CHILDREN` (stripping `ZX_RIGHT_WRITE`).
+  // BTI creation succeeds; power control is denied.
+  zx::iommu bti_only;
+  ASSERT_OK(iommu.duplicate(ZX_RIGHT_OP_CHILDREN, &bti_only));
+  EXPECT_STATUS(ZX_ERR_ACCESS_DENIED, zx_iommu_suspend(bti_only.get(), 0));
+  EXPECT_STATUS(ZX_ERR_ACCESS_DENIED, zx_iommu_resume(bti_only.get(), 0));
+  {
+    zx::bti bti;
+    EXPECT_OK(zx::bti::create(bti_only, 0, 0xdeadbeef, &bti));
+  }
+
+  // Duplicate with `ZX_RIGHT_NONE`: both BTI creation and power control are denied.
+  zx::iommu no_rights;
+  ASSERT_OK(iommu.duplicate(ZX_RIGHT_NONE, &no_rights));
+  EXPECT_STATUS(ZX_ERR_ACCESS_DENIED, zx_iommu_suspend(no_rights.get(), 0));
+  EXPECT_STATUS(ZX_ERR_ACCESS_DENIED, zx_iommu_resume(no_rights.get(), 0));
+  {
+    zx::bti bti;
+    EXPECT_STATUS(ZX_ERR_ACCESS_DENIED, zx::bti::create(no_rights, 0, 0xdeadbeef, &bti));
   }
 }
 

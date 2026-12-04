@@ -17,7 +17,7 @@ use syscalls_macro::syscall;
 use zx_status::Status;
 use zx_types::{
     ZX_BTI_COMPRESS, ZX_BTI_CONTIGUOUS, ZX_BTI_PERM_EXECUTE, ZX_BTI_PERM_READ, ZX_BTI_PERM_WRITE,
-    ZX_RIGHT_MAP, ZX_RIGHT_NONE, ZX_RIGHT_READ, ZX_RIGHT_WRITE, zx_paddr_t,
+    ZX_RIGHT_MAP, ZX_RIGHT_OP_CHILDREN, ZX_RIGHT_READ, ZX_RIGHT_WRITE, zx_paddr_t,
 };
 
 use buffered::BufferedUserOutPtr;
@@ -167,9 +167,12 @@ pub fn sys_bti_create(
         return Err(Status::INVALID_ARGS);
     }
 
-    // TODO(teisenbe): This should probably have a right on it.
     let iommu_dispatcher = ProcessDispatcher::with_current(|up| {
-        up.handle_table().get_dispatcher_with_rights::<IommuDispatcher>(up, iommu, ZX_RIGHT_NONE)
+        up.handle_table().get_dispatcher_with_rights::<IommuDispatcher>(
+            up,
+            iommu,
+            ZX_RIGHT_OP_CHILDREN,
+        )
     })?;
 
     let (handle, rights) =

@@ -6,6 +6,7 @@ source_set("bti") {
   testonly = true
   sources = [ "bti.cc" ]
   deps = [
+    "..:needs-next",
     "//src/zircon/testing/standalone-test",
     "//zircon/system/ulib/zx",
     "//zircon/system/ulib/zxtest",

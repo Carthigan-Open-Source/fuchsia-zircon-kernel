@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 //! ARM SMMUv3 kernel debug console commands (`smmuv3 help`, `smmuv3 list`, `smmuv3 show`,
-//! `smmuv3 dumpregs`, `smmuv3 ste`, and `smmuv3 cd`).
+//! `smmuv3 dumpregs`, `smmuv3 ste`, `smmuv3 cd`, `smmuv3 suspend`, and `smmuv3 resume`).
 //!
 //! Like the SMMUv2 console commands, output is printed with `dprintf!(ALWAYS, ...)` so that it
 //! is never compiled out by a reduced `kernel_debug_print_level`.
@@ -91,6 +91,8 @@ fn usage(ret: i32) -> i32 {
     dprintf!(ALWAYS, "  dumpregs   : print raw register information for the selected SMMU.\n");
     dprintf!(ALWAYS, "  ste <sid>  : print the stream table entry of stream ID <sid>.\n");
     dprintf!(ALWAYS, "  cd <ndx>   : print context descriptor slot <ndx>.\n");
+    dprintf!(ALWAYS, "  suspend    : prepare the selected SMMU for power-off.\n");
+    dprintf!(ALWAYS, "  resume     : re-initialize the selected SMMU after power-on.\n");
     dprintf!(ALWAYS, "\n");
     dprintf!(ALWAYS, "Params:\n");
     dprintf!(
@@ -226,6 +228,28 @@ impl SmmuV3 {
             ("ste" | "cd", None) => {
                 dprintf!(ALWAYS, "\"{}\" needs an argument.\n", cmd);
                 return usage(Status::INVALID_ARGS.into_raw());
+            }
+            ("suspend", None) => {
+                if let Err(status) = smmu.prepare_power_off() {
+                    dprintf!(
+                        ALWAYS,
+                        "{} : prepare_power_off failed ({})\n",
+                        smmu.name(),
+                        status.into_raw()
+                    );
+                    return status.into_raw();
+                }
+            }
+            ("resume", None) => {
+                if let Err(status) = smmu.reinit_after_power_on() {
+                    dprintf!(
+                        ALWAYS,
+                        "{} : reinit_after_power_on failed ({})\n",
+                        smmu.name(),
+                        status.into_raw()
+                    );
+                    return status.into_raw();
+                }
             }
             _ => {
                 dprintf!(ALWAYS, "Invalid command \"{}\"\n", cmd);

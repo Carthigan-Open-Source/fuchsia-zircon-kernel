@@ -723,6 +723,12 @@ impl SmmuV3 {
         None
     }
 
+    /// Looks up a registered `SmmuV3` instance by its physical MMIO base address.
+    pub fn find_by_phys_base(phys_reg_base: u64) -> Option<RefPtr<Self>> {
+        ksync::lock!(let mut instance_guard = SmmuV3InstanceLock::lock());
+        Self::find_instance(instance_guard.as_mut().token_mut(), phys_reg_base)
+    }
+
     /// Creates, initializes, and registers a new `SmmuV3` instance from a ZBI driver config.
     ///
     /// # Safety

@@ -5,7 +5,6 @@ library zx;
 
 @transport("Syscall")
 closed protocol Bti {
-    // TODO(https://fxbug.dev/42107929): This is an unusual rights spec.
     /// ## Summary
     ///
     /// Create a new bus transaction initiator.
@@ -42,7 +41,7 @@ closed protocol Bti {
     ///
     /// ## Rights
     ///
-    /// *iommu* must be of type `ZX_OBJ_TYPE_IOMMU` and have `ZX_RIGHT_NONE`.
+    /// *iommu* must be of type `ZX_OBJ_TYPE_IOMMU` and have `ZX_RIGHT_OP_CHILDREN`.
     ///
     /// ## Return value
     ///

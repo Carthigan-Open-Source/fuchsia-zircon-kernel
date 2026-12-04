@@ -4,12 +4,12 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::object::{HandleValue, IommuDispatcher, validate_resource_kind_base};
+use crate::object::{HandleValue, IommuDispatcher, ProcessDispatcher, validate_system_resource};
 use crate::user_copy::UserInPtr;
 use debug::ltracef;
 use syscalls_macro::syscall;
 use zx_status::Status;
-use zx_types::{ZX_IOMMU_MAX_DESC_LEN, ZX_RSRC_KIND_SYSTEM, ZX_RSRC_SYSTEM_IOMMU_BASE};
+use zx_types::{ZX_IOMMU_MAX_DESC_LEN, ZX_RIGHT_WRITE, ZX_RSRC_SYSTEM_IOMMU_BASE};
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -28,7 +28,7 @@ pub fn sys_iommu_create(
         desc_size
     );
 
-    validate_resource_kind_base(resource, ZX_RSRC_KIND_SYSTEM, ZX_RSRC_SYSTEM_IOMMU_BASE)?;
+    validate_system_resource(resource, ZX_RSRC_SYSTEM_IOMMU_BASE)?;
 
     if desc_size > ZX_IOMMU_MAX_DESC_LEN {
         return Err(Status::INVALID_ARGS);
@@ -49,4 +49,28 @@ pub fn sys_iommu_create(
     // (`Iommu::on_dispatcher_destroyed`). Nothing to undo here.
     *out = kernel_handle.make_and_add_handle(rights)?;
     Ok(())
+}
+
+#[syscall]
+pub fn sys_iommu_suspend(handle: HandleValue, options: u32) -> Result<(), Status> {
+    ltracef!("handle {:#x}, options {:#x}\n", handle.raw_value(), options);
+    let iommu_dispatcher = ProcessDispatcher::with_current(|up| {
+        up.handle_table().get_dispatcher_with_rights::<IommuDispatcher>(up, handle, ZX_RIGHT_WRITE)
+    })?;
+    if options != 0 {
+        return Err(Status::INVALID_ARGS);
+    }
+    iommu_dispatcher.iommu().suspend()
+}
+
+#[syscall]
+pub fn sys_iommu_resume(handle: HandleValue, options: u32) -> Result<(), Status> {
+    ltracef!("handle {:#x}, options {:#x}\n", handle.raw_value(), options);
+    let iommu_dispatcher = ProcessDispatcher::with_current(|up| {
+        up.handle_table().get_dispatcher_with_rights::<IommuDispatcher>(up, handle, ZX_RIGHT_WRITE)
+    })?;
+    if options != 0 {
+        return Err(Status::INVALID_ARGS);
+    }
+    iommu_dispatcher.iommu().resume()
 }

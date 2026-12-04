@@ -26,6 +26,12 @@ _ZX_SYSCALL_DECL(iob_create_shared_region, zx_status_t, _ZX_SYSCALL_EXTERN_C, 3,
                  (uint64_t options, uint64_t size,
                   _ZX_SYSCALL_ANNO(acquire_handle("Fuchsia")) zx_handle_t* out))
 
+_ZX_SYSCALL_DECL(iommu_resume, zx_status_t, _ZX_SYSCALL_EXTERN_C, 2, (handle, options),
+                 (_ZX_SYSCALL_ANNO(use_handle("Fuchsia")) zx_handle_t handle, uint32_t options))
+
+_ZX_SYSCALL_DECL(iommu_suspend, zx_status_t, _ZX_SYSCALL_EXTERN_C, 2, (handle, options),
+                 (_ZX_SYSCALL_ANNO(use_handle("Fuchsia")) zx_handle_t handle, uint32_t options))
+
 _ZX_SYSCALL_DECL(pager_query_dirty_ranges, zx_status_t, _ZX_SYSCALL_EXTERN_C, 8,
                  (pager, pager_vmo, offset, length, buffer, buffer_size, actual, avail),
                  (_ZX_SYSCALL_ANNO(use_handle("Fuchsia")) zx_handle_t pager,

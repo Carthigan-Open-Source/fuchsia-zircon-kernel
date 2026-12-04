@@ -278,10 +278,13 @@ BTI cannot be created for one.
 
 Some SMMUv3 instances are in a power domain which can be switched off, and some are off when the
 kernel is entered. Power is managed in user mode. The driver has one function for each thing it
-has to be told; nothing calls them yet (there is no syscall):
+has to be told, exposed to user-mode power controllers via `zx_iommu_suspend` and `zx_iommu_resume`
+(which take a `zx::iommu` handle with `ZX_RIGHT_WRITE`, separate from `ZX_RIGHT_OP_CHILDREN`
+required by `zx_bti_create`):
 
-- `SmmuV3::prepare_power_off()`: the instance is about to lose power.
-- `SmmuV3::reinit_after_power_on()`: the instance has power (again, or for the first time).
+- `SmmuV3::prepare_power_off()` (`zx_iommu_suspend`): the instance is about to lose power.
+- `SmmuV3::reinit_after_power_on()` (`zx_iommu_resume`): the instance has power (again, or for
+  the first time).
 
 **For power control to work as intended, every cooperating driver must really have stopped its
 device's DMA** before `prepare_power_off` is called, and must not start it again until
@@ -482,7 +485,8 @@ everything else its tables say.
 
 ## Console
 
-`k smmuv3 help` lists the debug commands: `list`, `show`, `dumpregs`, `ste <sid>` and `cd <ndx>`.
+`k smmuv3 help` lists the debug commands: `list`, `show`, `dumpregs`, `ste <sid>`, `cd <ndx>`,
+`suspend`, and `resume`.
 They are separate from the SMMUv2 driver's `k smmuv2` command.
 
 ## Testing

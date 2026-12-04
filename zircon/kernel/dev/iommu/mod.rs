@@ -207,6 +207,34 @@ impl Iommu {
             Self::ArmSmmuV3(iommu) => iommu.create_bti(bti_id).map(Bti::ArmSmmuV3),
         }
     }
+
+    /// Prepares this IOMMU instance for power-off and suspends kernel access to its registers
+    /// until [`Iommu::resume`] is called.
+    ///
+    /// For [`Iommu::Stub`], this is a no-op and returns `Ok(())`.
+    pub fn suspend(&self) -> Result<(), Status> {
+        match self {
+            Self::Stub(_) => Ok(()),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV2(iommu) => iommu.prepare_power_off(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(iommu) => iommu.prepare_power_off(),
+        }
+    }
+
+    /// Re-initializes this IOMMU instance after power-on and resumes kernel access to its
+    /// registers.
+    ///
+    /// For [`Iommu::Stub`], this is a no-op and returns `Ok(())`.
+    pub fn resume(&self) -> Result<(), Status> {
+        match self {
+            Self::Stub(_) => Ok(()),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV2(iommu) => iommu.reinit_after_power_on(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(iommu) => iommu.reinit_after_power_on(),
+        }
+    }
 }
 
 /// Closed enum over supported Bus Transaction Initiator (`Bti`) implementations.

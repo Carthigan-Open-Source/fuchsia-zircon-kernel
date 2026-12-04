@@ -1106,6 +1106,12 @@ impl SmmuV2 {
         None
     }
 
+    /// Looks up a registered `SmmuV2` instance by its physical MMIO base address.
+    pub fn find_by_phys_base(phys_reg_base: u64) -> Option<RefPtr<Self>> {
+        ksync::lock!(let mut instance_guard = SmmuV2InstanceLock::lock());
+        Self::find_instance(instance_guard.as_mut().token_mut(), phys_reg_base)
+    }
+
     /// Creates, initializes, and registers a new `SmmuV2` instance from a ZBI driver config.
     pub fn create(config: &DcfgArmSmmuV2Driver) -> Result<RefPtr<Self>, Status> {
         // It is an error to attempt to create an SMMU instance with registers which
