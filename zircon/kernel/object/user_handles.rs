@@ -135,6 +135,10 @@ pub trait ReadHandles: Copy {
 }
 
 impl ReadHandles for UserOutPtr<zx_handle_t> {
+    // Prevent inlining the stack-allocated handle buffer into `copy_out_message` and its
+    // `#[inline]` callers, where it would remain live across `MessagePacket::copy_data_to` and
+    // channel call paths.
+    #[inline(never)]
     fn get_handles(self, proc: &ProcessDispatcher, msg: &mut MessagePacket) -> Result<(), Status> {
         let handle_table = proc.handle_table();
         get_handles_with(self, proc, msg, |handle_ref| {
@@ -144,6 +148,10 @@ impl ReadHandles for UserOutPtr<zx_handle_t> {
 }
 
 impl ReadHandles for UserOutPtr<zx_handle_info_t> {
+    // Prevent inlining the stack-allocated handle info buffer into `copy_out_message` and its
+    // `#[inline]` callers, where it would remain live across `MessagePacket::copy_data_to`,
+    // `prepare_write`, and `ChannelDispatcher::call`.
+    #[inline(never)]
     fn get_handles(self, proc: &ProcessDispatcher, msg: &mut MessagePacket) -> Result<(), Status> {
         let handle_table = proc.handle_table();
         get_handles_with(self.reinterpret::<RawHandleInfo>(), proc, msg, |handle_ref| {
@@ -385,11 +393,17 @@ pub fn remove_user_handles(
 }
 
 impl WriteHandles for UserInPtr<zx_handle_t> {
+    // Keep the cleanup path out of line so its stack-allocated handle buffer cannot be hoisted
+    // into `prepare_write` across `MessagePacket::create_from_user` or `put_handles`.
     #[cold]
+    #[inline(never)]
     fn remove_user_handles(self, proc: &ProcessDispatcher, num_handles: u32) {
         let _ = remove_user_handles(self, num_handles as usize, proc);
     }
 
+    // Prevent inlining the stack-allocated handle buffer into `prepare_write`, where it would
+    // remain live across `MessagePacket::create_from_user` and `remove_user_handles`.
+    #[inline(never)]
     fn put_handles(
         self,
         proc: &ProcessDispatcher,
@@ -407,7 +421,11 @@ impl WriteHandles for UserInPtr<zx_handle_t> {
 }
 
 impl WriteHandles for UserInOutPtr<zx_handle_disposition_t> {
+    // Keep the cleanup path out of line so its stack-allocated disposition and handle buffers
+    // cannot be hoisted into `prepare_write` across `MessagePacket::create_from_user` or
+    // `put_handles`.
     #[cold]
+    #[inline(never)]
     fn remove_user_handles(self, proc: &ProcessDispatcher, num_handles: u32) {
         let num_handles = num_handles as usize;
         let user_dispositions = self.reinterpret::<RawHandleDisposition>();
@@ -445,6 +463,10 @@ impl WriteHandles for UserInOutPtr<zx_handle_disposition_t> {
         }
     }
 
+    // Prevent inlining the stack-allocated handle disposition buffer into `prepare_write`, where it
+    // would remain live across `MessagePacket::create_from_user` and coexist with the separate
+    // stack buffer in `remove_user_handles` on the cleanup path.
+    #[inline(never)]
     fn put_handles(
         self,
         proc: &ProcessDispatcher,
