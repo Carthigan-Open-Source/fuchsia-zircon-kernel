@@ -10,6 +10,8 @@
 pub(crate) mod constants;
 pub(crate) mod device_aspace;
 pub(crate) mod env;
+#[cfg(not(is_kernel))]
+pub(crate) mod host_env;
 pub(crate) mod irq;
 pub(crate) mod mmio;
 pub(crate) mod page_cache;
