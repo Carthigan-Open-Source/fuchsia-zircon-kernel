@@ -4,10 +4,21 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::{OwnedWaitQueue, assume_locked, assume_synchronized_read_only, same_thread};
+use crate::counters::define_kcounter;
+use crate::kconcurrent::{
+    Action, ChainLockProof, ChainLockResult, ChainLockTransaction, ChainLockTransactionToken,
+    ChainLocked, DONE, EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION, OwnerGuard, TransactionResult,
+    assert_no_transaction_active, clt_tag,
+};
+use crate::kernel::scheduler;
+use crate::kernel::scheduler::{
+    BaseProfile, EffectiveProfile, InheritedProfileValues, PiNode, PiNodeRef, SchedDiscipline,
+    SchedDuration, SchedUtilization, SchedWeight, WaitQueueInheritedSchedulerState,
+};
+use crate::kernel::thread::{PreemptDisabledToken, Thread};
+use crate::kernel::wait_queue::{ForceInheritance, assert_in_wait_queue};
+use core::ptr::NonNull;
 
 // Notes on the defined kernel counters.
 //

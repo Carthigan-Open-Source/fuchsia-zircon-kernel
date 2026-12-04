@@ -4,28 +4,24 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
-
 /// Unit tests for the Rust `OwnedWaitQueue` implementation.
-#[cfg(ktest)]
 #[unittest::suite(name = "owned_wait_queue_rust")]
 mod tests {
-    use super::{
-        DefaultWakeHooks, ForceInheritance, IWakeRequeueHook, Interruptible, OWNED_MAGIC,
-        OwnedWaitQueue, PreemptDisabledToken, ResourceOwnership, Thread, ThreadPtr,
-        ThreadUnblockList, WakeOption, WakeThreadsResult,
+    use super::super::wake::{WakeOption, WakeThreadsResult};
+    use super::super::{
+        DefaultWakeHooks, IWakeRequeueHook, OWNED_MAGIC, OwnedWaitQueue, ThreadUnblockList,
     };
     use crate::kconcurrent::{
-        Action, ChainLockProof, ChainLockResult, ChainLockTransaction, DONE, IRQ_SAVE_OPTION,
-        OwnerGuard, PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION, TransactionResult, clt_tag,
-        single_chain_lock_guard_owned,
+        Action, ChainLockProof, ChainLockResult, ChainLockTransaction, ChainLocked, DONE,
+        IRQ_SAVE_OPTION, OwnerGuard, PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION, TransactionResult,
+        clt_tag, single_chain_lock_guard_owned,
     };
     use crate::kernel::deadline::Deadline;
     use crate::kernel::scheduler;
-    use crate::kernel::thread::{self, AnnotatedAutoEagerReschedDisabler};
+    use crate::kernel::thread::{
+        self, AnnotatedAutoEagerReschedDisabler, PreemptDisabledToken, Thread, ThreadPtr,
+    };
+    use crate::kernel::wait_queue::{ForceInheritance, Interruptible, ResourceOwnership};
     use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, Ordering};

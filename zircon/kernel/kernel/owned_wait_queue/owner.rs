@@ -4,10 +4,25 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::pi_chain::{RefuseCycle, StopAtCycle};
+use super::propagate::{ADD_SINGLE_EDGE_OP, REMOVE_SINGLE_EDGE_OP};
+use super::{OWNED_MAGIC, OwnedWaitQueue, assume_locked, same_thread, thread_stop_point};
+use crate::kconcurrent::{
+    Action, ChainLockProof, ChainLockResult, ChainLockTransaction, ChainLockTransactionToken,
+    ChainLocked, DONE, EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION, IRQ_SAVE_OPTION, OwnerGuard,
+    TransactionResult, assert_no_transaction_active, assert_transaction_active, clt_tag,
+    debug_assert_lock_not_held, debug_assert_no_transaction_active,
+};
+use crate::kernel::deadline::Deadline;
+use crate::kernel::scheduler_state::ThreadStateKind;
+use crate::kernel::thread::{PreemptDisabledToken, Thread, ThreadPtr};
+use crate::kernel::wait_queue::{
+    ForceInheritance, Interruptible, ResourceOwnership, WaitQueueBase,
+};
+use core::ffi::c_void;
+use core::ptr::NonNull;
+use zx_status::Status;
+use zx_types::ZX_ERR_INTERNAL_INTR_KILLED;
 
 /// A small struct which contains details about the locking used in order to prepare for a
 /// [`OwnedWaitQueue::block_and_assign_owner`] operation. See

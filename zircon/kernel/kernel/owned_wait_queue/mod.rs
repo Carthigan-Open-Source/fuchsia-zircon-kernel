@@ -4,30 +4,12 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::counters::define_kcounter;
-use crate::kconcurrent::{
-    Action, ChainLock, ChainLockProof, ChainLockResult, ChainLockTransaction,
-    ChainLockTransactionToken, ChainLocked, ClassedChainLock, DONE,
-    EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION, IRQ_SAVE_OPTION, OwnerGuard,
-    PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION, TransactionResult, acquire_both_or_backoff,
-    assert_no_transaction_active, assert_transaction_active, clt_tag, debug_assert_lock_not_held,
-    debug_assert_no_transaction_active,
-};
-use crate::kernel::deadline::Deadline;
-use crate::kernel::scheduler::{
-    self, BaseProfile, EffectiveProfile, InheritedProfileValues, PiNode, PiNodeRef,
-    SchedDiscipline, SchedDuration, SchedUtilization, SchedWeight,
-    WaitQueueInheritedSchedulerState,
-};
-use crate::kernel::scheduler_state::ThreadStateKind;
-use crate::kernel::thread::{PreemptDisabledToken, Thread, ThreadPtr, UnblockList};
-use crate::kernel::wait_queue::{
-    ForceInheritance, Interruptible, ResourceOwnership, WaitQueueBase, WaitQueueCollection,
-    WaitQueueLockClass, assert_in_wait_queue,
-};
+use crate::kconcurrent::{ChainLock, ChainLockProof, ChainLocked, ClassedChainLock};
+use crate::kernel::scheduler::WaitQueueInheritedSchedulerState;
+use crate::kernel::thread::{Thread, ThreadPtr, UnblockList};
+use crate::kernel::wait_queue::{WaitQueueBase, WaitQueueCollection, WaitQueueLockClass};
 use core::convert::Infallible;
 use core::ffi::c_void;
-use core::marker::PhantomData;
 use core::mem::{align_of, offset_of, size_of};
 use core::ops::Deref;
 use core::pin::Pin;
@@ -36,21 +18,15 @@ use fbl::{DoublyLinkedListContainable, DoublyLinkedListNode};
 use ksync::KCell;
 use pin_init::{PinInit, pin_data, pinned_drop};
 use zr::static_assert;
-use zx_status::Status;
-use zx_types::ZX_ERR_INTERNAL_INTR_KILLED;
 
-// The rest of this module lives in the files below. They were split out of this file
-// without changing the code in them. Each is re-exported whole here, and each starts with
-// `use super::*;`, so that the module keeps the single namespace it had as one file and
-// paths used elsewhere in the kernel still resolve.
 mod owner;
 mod pi_chain;
 mod propagate;
 mod wake;
-pub use owner::*;
-pub(crate) use pi_chain::*;
-pub use propagate::*;
-pub use wake::*;
+pub use owner::BAAOLockingDetails;
+pub(crate) use pi_chain::PiChainNodeRef;
+pub(crate) use propagate::REMOVE_SINGLE_EDGE_OP;
+pub use wake::WakeOption;
 
 #[cfg(ktest)]
 mod unit_tests;
@@ -59,12 +35,13 @@ mod unit_tests;
 pub const OWNED_MAGIC: u32 = fbl::magic(b"ownq");
 
 /// Returns the raw [`ChainLock`] guarding `node`, for locking operations which cannot be expressed
-/// with [`OwnerGuard`]s (such as walking and unwinding PI chains).
+/// with [`OwnerGuard`](crate::kconcurrent::OwnerGuard)s (such as walking and unwinding PI chains).
 ///
 /// # Safety
 ///
-/// The caller must not use the returned lock to release `node`'s lock while an [`OwnerGuard`] or
-/// [`ChainLockProof`] for `node` is live (see [`ClassedChainLock::as_chain_lock`]).
+/// The caller must not use the returned lock to release `node`'s lock while an
+/// [`OwnerGuard`](crate::kconcurrent::OwnerGuard) or [`ChainLockProof`] for `node` is live (see
+/// [`ClassedChainLock::as_chain_lock`]).
 #[inline]
 unsafe fn raw_lock<O: ChainLocked + ?Sized>(node: &O) -> &ChainLock {
     let lock: &ClassedChainLock<O::Class> = node.lock();
@@ -73,7 +50,8 @@ unsafe fn raw_lock<O: ChainLocked + ?Sized>(node: &O) -> &ChainLock {
 }
 
 /// Mints a proof that `node`'s lock is held, for a lock which is held by the current execution
-/// context but is not tracked by an [`OwnerGuard`] (such as the locks of nodes in a PI chain).
+/// context but is not tracked by an [`OwnerGuard`](crate::kconcurrent::OwnerGuard) (such as the
+/// locks of nodes in a PI chain).
 ///
 /// # Safety
 ///

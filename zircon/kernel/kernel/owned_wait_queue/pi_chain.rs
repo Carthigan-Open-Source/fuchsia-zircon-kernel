@@ -4,10 +4,15 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-// This file was split out of the parent module without changing the code in it. The glob
-// import keeps the single namespace that the code had in one file, so that the move did not
-// depend on writing a new import list for each file. It can be narrowed to explicit imports.
-use super::*;
+use super::{OwnedWaitQueue, assume_locked, raw_lock};
+use crate::kconcurrent::{
+    ChainLockProof, ChainLockResult, ChainLockTransactionToken, ChainLocked,
+    assert_transaction_active,
+};
+use crate::kernel::thread::{Thread, ThreadPtr};
+use crate::kernel::wait_queue::WaitQueueBase;
+use core::ffi::c_void;
+use core::ptr::NonNull;
 
 /// Behavior control for locking pi paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,8 +267,8 @@ impl OwnedWaitQueue {
     ///   releasing every lock this call acquired). If `B` is [`StopAtCycle`], the lock of `start`
     ///   or of any node downstream of it may already be held by the active transaction: the walk
     ///   stops at the first such node (without acquiring it), and returns it as the stop point.
-    /// - If `start` is a wait queue whose magic is [`OWNED_MAGIC`], its pointer meets the
-    ///   requirements of [`Self::downcast_ptr`].
+    /// - If `start` is a wait queue whose magic is [`OWNED_MAGIC`](super::OWNED_MAGIC), its pointer
+    ///   meets the requirements of [`Self::downcast_ptr`].
     /// - No proofs or guards for the nodes in `start`'s PI chain are used during the call.
     /// - If this returns `Err(ChainLockResult::Ok)`, or `Ok(stop_point)`, the caller owns the
     ///   locks acquired by this call (the path from `start` up to, but excluding, `stop_point`),
@@ -403,8 +408,8 @@ impl OwnedWaitQueue {
     /// The caller must ensure that `start` is live, that `start`'s lock, and the locks of the held
     /// nodes downstream of `start` (up to `stop_point`, if non-null), are held by the active
     /// transaction, that no proofs or guards for those nodes are used during or after the call,
-    /// and that if `start` is a wait queue whose magic is [`OWNED_MAGIC`], its pointer meets the
-    /// requirements of [`Self::downcast_ptr`].
+    /// and that if `start` is a wait queue whose magic is [`OWNED_MAGIC`](super::OWNED_MAGIC), its
+    /// pointer meets the requirements of [`Self::downcast_ptr`].
     pub(crate) unsafe fn unlock_pi_chain_from_node(
         start: PiChainNodeRef<'_>,
         stop_point: *const c_void,
