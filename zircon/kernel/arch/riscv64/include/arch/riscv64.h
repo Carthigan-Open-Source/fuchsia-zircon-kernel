@@ -15,14 +15,8 @@
 #define RISCV64_CSR_SSCRATCH (0x040 | RISCV64_CSR_SMODE_BITS)
 
 #define RISCV64_CSR_SSTATUS_SIE (1ul << 1)
-#define RISCV64_CSR_SSTATUS_VS_MASK (3ul << 9)
-#define RISCV64_CSR_SSTATUS_VS_OFF (0ul)
-#define RISCV64_CSR_SSTATUS_VS_INITIAL (1ul << 9)
 #define RISCV64_CSR_SSTATUS_VS_CLEAN (2ul << 9)
 #define RISCV64_CSR_SSTATUS_VS_DIRTY (3ul << 9)
-#define RISCV64_CSR_SSTATUS_FS_MASK (3ul << 13)
-#define RISCV64_CSR_SSTATUS_FS_OFF (0ul)
-#define RISCV64_CSR_SSTATUS_FS_INITIAL (1ul << 13)
 #define RISCV64_CSR_SSTATUS_FS_CLEAN (2ul << 13)
 #define RISCV64_CSR_SSTATUS_FS_DIRTY (3ul << 13)
 #define RISCV64_CSR_SSTATUS_SUM (1ul << 18)
@@ -30,13 +24,22 @@
 #define RISCV64_CSR_VTYPE_VILL (1ul << 63)
 
 // LINT.IfChange(riscv64_context_switch_frame)
-// Byte offsets corresponding to the fields of Riscv64ContextSwitchFrame
-// (src/thread.rs, whose static asserts verify these offsets; keep the two in
-// sync).
+// Byte offsets corresponding to the fields of `Riscv64ContextSwitchFrame` in
+// `zircon/kernel/arch/riscv64/src/thread.rs`.
 #define CONTEXT_SWITCH_FRAME_OFFSET_RA (0 * 8)
 #define CONTEXT_SWITCH_FRAME_OFFSET_TP (1 * 8)
 #define CONTEXT_SWITCH_FRAME_OFFSET_GP (2 * 8)
-#define CONTEXT_SWITCH_FRAME_OFFSET_S(n) ((3 + (n)) * 8)
+#define CONTEXT_SWITCH_FRAME_OFFSET_S0 (3 * 8)
+#define CONTEXT_SWITCH_FRAME_OFFSET_S1 (4 * 8)
+#define CONTEXT_SWITCH_FRAME_OFFSET_S2 (5 * 8)
+#define CONTEXT_SWITCH_FRAME_OFFSET_S3 (6 * 8)
+#define CONTEXT_SWITCH_FRAME_OFFSET_S4 (7 * 8)
+#define CONTEXT_SWITCH_FRAME_OFFSET_S5 (8 * 8)
+#define CONTEXT_SWITCH_FRAME_OFFSET_S6 (9 * 8)
+#define CONTEXT_SWITCH_FRAME_OFFSET_S7 (10 * 8)
+#define CONTEXT_SWITCH_FRAME_OFFSET_S8 (11 * 8)
+#define CONTEXT_SWITCH_FRAME_OFFSET_S9 (12 * 8)
+#define CONTEXT_SWITCH_FRAME_OFFSET_S10 (13 * 8)
 
 #define SIZEOF_CONTEXT_SWITCH_FRAME (14 * 8)
 // LINT.ThenChange(//zircon/kernel/arch/riscv64/src/thread.rs:riscv64_context_switch_frame)
@@ -44,6 +47,8 @@
 #ifndef __ASSEMBLER__
 
 #include <sys/types.h>
+
+static_assert(SIZEOF_CONTEXT_SWITCH_FRAME % 16u == 0u);
 
 #define __ASM_STR(x) #x
 

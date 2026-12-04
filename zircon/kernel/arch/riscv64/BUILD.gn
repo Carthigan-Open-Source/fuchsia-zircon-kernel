@@ -81,8 +81,6 @@ if (toolchain_base_environment == "kernel") {
       "//zircon/kernel/switch:headers",
     ]
     public_deps = [
-      "//sdk/lib/zbi-format",
-      "//zircon/kernel/lib/arch:headers",
       "//zircon/kernel/lib/ktl:headers",
       "//zircon/kernel/lib/libc:headers",
       "//zircon/kernel/lib/page:headers",
@@ -102,24 +100,8 @@ if (toolchain_base_environment == "kernel") {
       "vector_asm.S",
     ]
     deps = [
-      "//sdk/lib/zbi-format",
-      "//zircon/kernel/dev/iommu",
-      "//zircon/kernel/dev/pdev/power",
       "//zircon/kernel/lib/arch",
-      "//zircon/kernel/lib/boot-options",
-      "//zircon/kernel/lib/code-patching",
-      "//zircon/kernel/lib/console",
-      "//zircon/kernel/lib/counters",
-      "//zircon/kernel/lib/init",
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/page",
       "//zircon/kernel/lib/syscalls",
-      "//zircon/kernel/lib/thread-stack",
-      "//zircon/kernel/object",
-      "//zircon/kernel/vm",
-      "//zircon/system/ulib/affine",
-      "//zircon/system/ulib/bitmap",
-      "//zircon/system/ulib/pretty",
     ]
   }
 
@@ -212,6 +194,7 @@ if (toolchain_base_environment == "kernel") {
   kernel_bindgen_crate("riscv64-thread-bindings") {
     headers = [
       "include/arch/arch_thread.h",
+      "include/arch/riscv64.h",
       "include/arch/riscv64/fpu.h",
       "include/arch/riscv64/vector.h",
     ]
@@ -239,9 +222,6 @@ if (toolchain_base_environment == "kernel") {
       "riscv64_vector_state",
       "zx_riscv64_thread_state_fp_regs_t",
     ]
-
-    # CONTEXT_SWITCH_FRAME_OFFSET_* and SIZEOF_CONTEXT_SWITCH_FRAME come from
-    # arch/riscv64.h, which fpu.h includes.
     var_allowlist = [
       "CONTEXT_SWITCH_FRAME_OFFSET_.*",
       "SIZEOF_CONTEXT_SWITCH_FRAME",
@@ -285,10 +265,7 @@ if (toolchain_base_environment == "kernel") {
       "cpu_num_t",
       "percpu",
     ]
-    var_allowlist = [
-      "PERCPU_IN_RESTRICTED_MODE",
-      "SECONDARY_STACK_.*",
-    ]
+    var_allowlist = [ "PERCPU_IN_RESTRICTED_MODE" ]
     expect_lints = [ "non_camel_case_types" ]
   }
 

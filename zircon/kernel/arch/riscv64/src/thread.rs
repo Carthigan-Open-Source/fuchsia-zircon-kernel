@@ -64,6 +64,7 @@ const _: () = {
         core::mem::size_of::<Riscv64ContextSwitchFrame>()
             == riscv64_thread_bindings::SIZEOF_CONTEXT_SWITCH_FRAME as usize
     );
+    assert!(core::mem::size_of::<Riscv64ContextSwitchFrame>().is_multiple_of(16));
     assert!(core::mem::align_of::<Riscv64ContextSwitchFrame>() == 16);
     assert!(
         core::mem::offset_of!(Riscv64ContextSwitchFrame, ra)
@@ -77,10 +78,50 @@ const _: () = {
         core::mem::offset_of!(Riscv64ContextSwitchFrame, gp)
             == riscv64_thread_bindings::CONTEXT_SWITCH_FRAME_OFFSET_GP as usize
     );
-    assert!(core::mem::offset_of!(Riscv64ContextSwitchFrame, s0) == 24);
-    assert!(core::mem::offset_of!(Riscv64ContextSwitchFrame, s1) == 32);
-    assert!(core::mem::offset_of!(Riscv64ContextSwitchFrame, s2) == 40);
-    assert!(core::mem::offset_of!(Riscv64ContextSwitchFrame, s10) == 104);
+    assert!(
+        core::mem::offset_of!(Riscv64ContextSwitchFrame, s0)
+            == riscv64_thread_bindings::CONTEXT_SWITCH_FRAME_OFFSET_S0 as usize
+    );
+    assert!(
+        core::mem::offset_of!(Riscv64ContextSwitchFrame, s1)
+            == riscv64_thread_bindings::CONTEXT_SWITCH_FRAME_OFFSET_S1 as usize
+    );
+    assert!(
+        core::mem::offset_of!(Riscv64ContextSwitchFrame, s2)
+            == riscv64_thread_bindings::CONTEXT_SWITCH_FRAME_OFFSET_S2 as usize
+    );
+    assert!(
+        core::mem::offset_of!(Riscv64ContextSwitchFrame, s3)
+            == riscv64_thread_bindings::CONTEXT_SWITCH_FRAME_OFFSET_S3 as usize
+    );
+    assert!(
+        core::mem::offset_of!(Riscv64ContextSwitchFrame, s4)
+            == riscv64_thread_bindings::CONTEXT_SWITCH_FRAME_OFFSET_S4 as usize
+    );
+    assert!(
+        core::mem::offset_of!(Riscv64ContextSwitchFrame, s5)
+            == riscv64_thread_bindings::CONTEXT_SWITCH_FRAME_OFFSET_S5 as usize
+    );
+    assert!(
+        core::mem::offset_of!(Riscv64ContextSwitchFrame, s6)
+            == riscv64_thread_bindings::CONTEXT_SWITCH_FRAME_OFFSET_S6 as usize
+    );
+    assert!(
+        core::mem::offset_of!(Riscv64ContextSwitchFrame, s7)
+            == riscv64_thread_bindings::CONTEXT_SWITCH_FRAME_OFFSET_S7 as usize
+    );
+    assert!(
+        core::mem::offset_of!(Riscv64ContextSwitchFrame, s8)
+            == riscv64_thread_bindings::CONTEXT_SWITCH_FRAME_OFFSET_S8 as usize
+    );
+    assert!(
+        core::mem::offset_of!(Riscv64ContextSwitchFrame, s9)
+            == riscv64_thread_bindings::CONTEXT_SWITCH_FRAME_OFFSET_S9 as usize
+    );
+    assert!(
+        core::mem::offset_of!(Riscv64ContextSwitchFrame, s10)
+            == riscv64_thread_bindings::CONTEXT_SWITCH_FRAME_OFFSET_S10 as usize
+    );
 
     assert!(core::mem::size_of::<Riscv64FpuState>() == 264);
     assert!(core::mem::align_of::<Riscv64FpuState>() == 8);

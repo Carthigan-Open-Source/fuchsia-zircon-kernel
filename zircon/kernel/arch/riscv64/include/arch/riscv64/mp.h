@@ -9,19 +9,12 @@
 
 #define PERCPU_IN_RESTRICTED_MODE 24
 
-// We pass the data needed to secondary bootstrap on the secondary stack. These
-// are their offsets.
-#define SECONDARY_STACK_HART_ID_OFFSET -8
-#define SECONDARY_STACK_TP_OFFSET -16
-#if __has_feature(shadow_call_stack)
-#define SECONDARY_STACK_SHADOW_CALL_SP_OFFSET -24
-#endif
-
 #ifndef __ASSEMBLER__
 
 #include <align.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <sys/types.h>
-#include <zircon/compiler.h>
 
 #include <arch/defines.h>
 #include <kernel/cpu.h>
@@ -60,30 +53,9 @@ struct alignas(MAX_CACHE_LINE) riscv64_percpu {
 static_assert(offsetof(struct riscv64_percpu, in_restricted_mode) == PERCPU_IN_RESTRICTED_MODE,
               "in_restricted mode is at the wrong offset");
 
-// The compiler doesn't reliably generate the right code for setting the
-// register via this variable, so it's only used for reading.  (Unfortunately
-// it's not possible to declare it `const` to enforce this, since that's not
-// compatible with an "uninitialized" definition, and a global register
-// variable cannot have an initializer.)  Using this rather than inline asm for
-// accesses via riscv64_read_percpu_ptr() lets the compiler optimize to direct
-// load/store instructions using gp rather than copying it to a temporary
-// register.  This can't be relied upon when it's important to use only a
-// single instruction with risking a CPU switch via preemption (for those
-// cases, it's necessary to use the READ_PERCPU_FIELD* and WRITE_PERCPU_FIELD*
-// macros), but it gives the compiler the option.
-register riscv64_percpu* riscv64_percpu_ptr __asm__("s11");
-
-inline void riscv64_set_percpu(struct riscv64_percpu* ptr) {
-  __asm__ volatile("mv s11, %0" ::"r"(ptr), "m"(*ptr));
-}
-
-inline riscv64_percpu* riscv64_read_percpu_ptr() { return riscv64_percpu_ptr; }
-
 // Mark as volatile to force a read of the field to make sure the compiler
-// always emits a read when asked and does not cache a copy between.  For the
-// same reason, this can't by done via the riscv64_percpu_ptr variable, since
-// the compiler could copy s11 into another register and access it after a
-// reschedule.
+// always emits a read when asked and does not cache a copy between, since a
+// reschedule could move execution to another CPU.
 template <typename T, size_t Offset>
 [[gnu::always_inline]] inline T riscv64_read_percpu_field() {
   static_assert((Offset & (alignof(T) - 1)) == 0, "Bad offset alignment");

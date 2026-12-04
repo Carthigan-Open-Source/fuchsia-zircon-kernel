@@ -85,8 +85,7 @@ pub fn riscv_sbi_timer_shutdown() -> Result<(), Status> {
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
-#[unsafe(no_mangle)]
-pub extern "C" fn riscv64_timer_exception() {
+pub(super) fn riscv64_timer_exception() {
     // SAFETY: Acknowledging timer interrupt by masking STIE in SIE CSR.
     unsafe { riscv64_csr_clear::<RISCV64_CSR_SIE>(RISCV64_CSR_SIE_STIE) };
     // SAFETY: this is the timer interrupt, which runs with interrupts disabled.
