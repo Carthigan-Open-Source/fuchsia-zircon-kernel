@@ -35,6 +35,7 @@
 #include <arch/kernel_aspace.h>
 #include <explicit-memory/bytes.h>
 #include <fbl/algorithm.h>
+#include <mini-process/mini-process.h>
 #include <zxtest/zxtest.h>
 
 #include "helpers.h"
@@ -3443,6 +3444,75 @@ TEST(VmoTestCase, CreateChildMintResize) {
   EXPECT_STATUS(ZX_ERR_INVALID_ARGS,
                 vmo_no_resize.create_child(ZX_VMO_CHILD_SLICE | ZX_VMO_CHILD_RESIZABLE, 0,
                                            zx_system_get_page_size(), &child_with_resize));
+}
+
+// The rights the kernel grants on the handles it mints for the vDSO VMOs. Those VMOs are shared by
+// every process in the system, so beyond passing a handle on, all a holder may do is identify the
+// VMO and map it read-only and executable.
+constexpr zx_rights_t kVdsoVmoRights = ZX_RIGHT_DUPLICATE | ZX_RIGHT_TRANSFER | ZX_RIGHT_INSPECT |
+                                       ZX_RIGHT_READ | ZX_RIGHT_MAP | ZX_RIGHT_GET_PROPERTY |
+                                       ZX_RIGHT_EXECUTE;
+
+// Checks that |vmo|, a handle to a VMO the kernel shares with every process, can be used neither
+// to rename the VMO nor to pass signals between the processes holding it. If one of the operations
+// wrongly succeeds it is undone, so that the failure stays confined to the calling test instead of
+// leaving the shared VMO renamed or signalled for everything that runs afterwards.
+void CheckSystemWideVmoIsNotMutable(const zx::vmo &vmo) {
+  char name[ZX_MAX_NAME_LEN] = {};
+  ASSERT_OK(vmo.get_property(ZX_PROP_NAME, name, sizeof(name)));
+  const char kNewName[ZX_MAX_NAME_LEN] = "renamed-by-test";
+  zx_status_t status = vmo.set_property(ZX_PROP_NAME, kNewName, sizeof(kNewName));
+  EXPECT_STATUS(status, ZX_ERR_ACCESS_DENIED);
+  if (status == ZX_OK) {
+    EXPECT_OK(vmo.set_property(ZX_PROP_NAME, name, sizeof(name)));
+  }
+
+  status = vmo.signal(0, ZX_USER_SIGNAL_0);
+  EXPECT_STATUS(status, ZX_ERR_ACCESS_DENIED);
+  if (status == ZX_OK) {
+    EXPECT_OK(vmo.signal(ZX_USER_SIGNAL_0, 0));
+  }
+
+  // The deadline is in the past so that a handle that wrongly allows waiting makes this return
+  // ZX_ERR_TIMED_OUT rather than block.
+  zx_signals_t observed = 0;
+  EXPECT_STATUS(vmo.wait_one(ZX_USER_SIGNAL_0, zx::time::infinite_past(), &observed),
+                ZX_ERR_ACCESS_DENIED);
+}
+
+// The vDSO VMO handle a process is started with must not let the process rename the VMO or signal
+// other holders of it. Regression test for https://fxbug.dev/591513095.
+TEST(VmoTestCase, VdsoVmoHandleRights) {
+  // mini-process owns the startup handle, PA_HND(PA_VMO_VDSO, 0), so borrow it from there.
+  zx::unowned_vmo vdso_vmo{mini_process_get_vdso_vmo()};
+  ASSERT_TRUE(vdso_vmo->is_valid());
+
+  zx_info_handle_basic_t info;
+  ASSERT_OK(vdso_vmo->get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr));
+  EXPECT_EQ(ZX_OBJ_TYPE_VMO, info.type);
+  EXPECT_EQ(kVdsoVmoRights, info.rights);
+
+  ASSERT_NO_FATAL_FAILURE(CheckSystemWideVmoIsNotMutable(*vdso_vmo));
+}
+
+// The time values VMO is a slice of the vDSO that is shared in the same way, so its handle is
+// restricted like the vDSO's. Regression test for https://fxbug.dev/591513095.
+TEST(VmoTestCase, TimeValuesVmoHandleRights) {
+  zx::unowned_vmo time_values_vmo = maybe_standalone::GetVmo("time_values");
+  if (!time_values_vmo->is_valid()) {
+    ZXTEST_SKIP("time_values VMO not available in this configuration");
+  }
+
+  // The time values are data, so the handle is not executable either. Only a handle that comes
+  // straight from the kernel has exactly these rights: one fetched from the filesystem may have
+  // fewer, so check that there are no others.
+  constexpr zx_rights_t kTimeValuesVmoRights = kVdsoVmoRights & ~ZX_RIGHT_EXECUTE;
+  zx_info_handle_basic_t info;
+  ASSERT_OK(time_values_vmo->get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr));
+  EXPECT_EQ(ZX_OBJ_TYPE_VMO, info.type);
+  EXPECT_EQ(0u, info.rights & ~kTimeValuesVmoRights);
+
+  ASSERT_NO_FATAL_FAILURE(CheckSystemWideVmoIsNotMutable(*time_values_vmo));
 }
 
 }  // namespace

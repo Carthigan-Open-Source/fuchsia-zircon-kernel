@@ -110,6 +110,13 @@ zx_status_t start_mini_process_etc(zx_handle_t process, zx_handle_t thread, zx_h
 zx_status_t mini_process_load_vdso(zx_handle_t process, zx_handle_t vmar, uintptr_t* base,
                                    uintptr_t* entry);
 
+// Returns the vDSO VMO handle this process was started with, i.e. the startup
+// handle PA_HND(PA_VMO_VDSO, 0) that mini_process_load_vdso() steals, or
+// ZX_HANDLE_INVALID if the process was started without one.  The library keeps
+// ownership of the handle and goes on using it, so the caller must not close,
+// replace or transfer it; duplicate it to get a handle that can be consumed.
+zx_handle_t mini_process_get_vdso_vmo(void);
+
 // Set up a stack VMO mapped into a process.  If |with_code| is true, this
 // will include the mini-process code stub.  Otherwise, the stack will not
 // be executable.

@@ -49,7 +49,8 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 use zr::{static_assert, static_assert_size_and_align};
 use zx_status::Status;
 use zx_types::{
-    ZX_RIGHT_EXECUTE, ZX_RIGHT_WRITE, ZX_VMO_CHILD_SLICE, ZX_VMO_CHILD_SNAPSHOT, zx_rights_t,
+    ZX_RIGHT_DUPLICATE, ZX_RIGHT_EXECUTE, ZX_RIGHT_GET_PROPERTY, ZX_RIGHT_INSPECT, ZX_RIGHT_MAP,
+    ZX_RIGHT_READ, ZX_RIGHT_TRANSFER, ZX_VMO_CHILD_SLICE, ZX_VMO_CHILD_SNAPSHOT, zx_rights_t,
     zx_ticks_t,
 };
 
@@ -665,7 +666,6 @@ pub struct VDso {
     variant_vmo: [RefPtr<VmObjectDispatcher>; Self::NUM_VDSO_VARIANTS],
     variant_time_mappings: [KernelMappedVmo; Self::NUM_VDSO_VARIANTS],
     time_values: [NonNull<TimeValues>; Self::NUM_VDSO_VARIANTS],
-    vmo_rights: zx_rights_t,
 }
 
 // SAFETY: Once `VDso::create` publishes the `VDso`, none of its fields are modified. The only
@@ -679,6 +679,27 @@ impl VDso {
     /// Total number of vDSO variants managed by [`VDso`].
     pub const NUM_VDSO_VARIANTS: usize = Variant::ALL.len();
 
+    /// The rights carried by every handle the kernel mints for a vDSO VMO.
+    ///
+    /// The vDSO VMOs are shared by every process in the system and their handles are passed
+    /// along from loader to loader, so a handle must grant nothing beyond what is needed to
+    /// identify the VMO, map it read-only and executable, and pass it on. This is an explicit
+    /// allowlist rather than a subset of the default VMO rights so that a right added to the
+    /// defaults later is not granted here by accident. In particular it leaves out:
+    ///
+    /// * `ZX_RIGHT_WRITE`, because the image must never be modified;
+    /// * `ZX_RIGHT_SET_PROPERTY`, because the VMO name identifies the vDSO variant to loaders
+    ///   and to memory attribution, so no holder may rename it;
+    /// * `ZX_RIGHT_SIGNAL` and `ZX_RIGHT_WAIT`, because user signals raised and observed on a
+    ///   shared object would let otherwise isolated processes communicate.
+    pub const VMO_RIGHTS: zx_rights_t = ZX_RIGHT_DUPLICATE
+        | ZX_RIGHT_TRANSFER
+        | ZX_RIGHT_INSPECT
+        | ZX_RIGHT_READ
+        | ZX_RIGHT_MAP
+        | ZX_RIGHT_GET_PROPERTY
+        | ZX_RIGHT_EXECUTE;
+
     /// This is called exactly once, at boot time.
     ///
     /// The created `VDso` will retain `RefPtr`s to the created `VmObjectDispatcher`s,
@@ -689,7 +710,6 @@ impl VDso {
     pub fn create(
         elf_image: &HandoffEndElf,
     ) -> (
-        &'static Self,
         [KernelHandle<VmObjectDispatcher>; Self::NUM_VDSO_VARIANTS],
         KernelHandle<VmObjectDispatcher>,
     ) {
@@ -723,13 +743,12 @@ impl VDso {
             Self::NUM_VDSO_VARIANTS] = [const { None }; Self::NUM_VDSO_VARIANTS];
 
         // build and point a dispatcher at it
-        let (next_handle, vmo_rights) = VmObjectDispatcher::create(
+        let (next_handle, _rights) = VmObjectDispatcher::create(
             &vmo,
             elf_image.stream_size as u64,
             InitialMutability::Mutable,
         )
         .expect("VmObjectDispatcher::create failed");
-        let vmo_rights = (vmo_rights & !ZX_RIGHT_WRITE) | ZX_RIGHT_EXECUTE;
 
         let next_vmo = next_handle.dispatcher().clone();
         vmo_kernel_handles[Self::variant_index(Variant::Next)] = Some(next_handle);
@@ -762,9 +781,8 @@ impl VDso {
                 .expect("vDSO time values mapping failed")
         });
 
-        let vdso =
-            Box::try_new(Self { vmo, variant_vmo, variant_time_mappings, time_values, vmo_rights })
-                .expect("VDso allocation failed");
+        let vdso = Box::try_new(Self { vmo, variant_vmo, variant_time_mappings, time_values })
+            .expect("VDso allocation failed");
         let vdso_ptr = Box::into_raw(vdso);
         // Release ordering pairs with the Acquire loads in `vmo_is_vdso` and
         // `set_monotonic_ticks_offset` so all initialized `VDso` fields are visible to readers.
@@ -772,10 +790,7 @@ impl VDso {
         INSTANCE
             .compare_exchange(null_mut(), vdso_ptr, Ordering::Release, Ordering::Relaxed)
             .expect("VDso::create called more than once");
-        // SAFETY: `vdso_ptr` comes from `Box::into_raw` and is never freed, so it is valid for
-        // `'static`, and no mutable reference to it is created after this point.
-        let instance = unsafe { &*vdso_ptr };
-        (instance, vmo_kernel_handles.map(|h| h.unwrap()), time_values_handle)
+        (vmo_kernel_handles.map(|h| h.unwrap()), time_values_handle)
     }
 
     /// Returns true if the given VMO is a vDSO VMO.
@@ -838,11 +853,6 @@ impl VDso {
             // fasttime, and no other data is published along with it.
             mono_ticks_offset.store(new_offset, Ordering::Relaxed);
         }
-    }
-
-    /// Returns the handle rights used for vDSO VMO handles.
-    pub fn vmo_rights(&self) -> zx_rights_t {
-        self.vmo_rights
     }
 
     /// The `time_values_vmo` is a child slice of the read-only section of the vDSO that contains

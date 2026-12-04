@@ -118,12 +118,20 @@ exit:
   return status;
 }
 
+// This steals the startup handle, so it's not compatible with anything else
+// that also needs to steal the startup handle.
+static const zx::vmo& get_vdso_vmo() {
+  static const zx::vmo vdso_vmo{zx_take_startup_handle(PA_HND(PA_VMO_VDSO, 0))};
+  return vdso_vmo;
+}
+
+__EXPORT
+zx_handle_t mini_process_get_vdso_vmo() { return get_vdso_vmo().get(); }
+
 __EXPORT
 zx_status_t mini_process_load_vdso(zx_handle_t process, zx_handle_t vmar, uintptr_t* base,
                                    uintptr_t* entry) {
-  // This steals the startup handle, so it's not compatible with anything else
-  // that also needs to steal the startup handle.
-  static const zx::vmo vdso_vmo{zx_take_startup_handle(PA_HND(PA_VMO_VDSO, 0))};
+  const zx::vmo& vdso_vmo = get_vdso_vmo();
   ZX_ASSERT(vdso_vmo);
 
   // Ignore any error details, but capture the zx_status_t of a SystemError.

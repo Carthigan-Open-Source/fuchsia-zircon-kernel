@@ -343,9 +343,10 @@ fn bootstrap_vmos(
     push_handle(handoff_end.zbi);
 
     // vDSO VMOs & TimeValues
-    let (vdso, mut vdso_kernel_handles, time_values_handle) = VDso::create(&handoff_end.vdso);
+    let (mut vdso_kernel_handles, time_values_handle) = VDso::create(&handoff_end.vdso);
 
-    let time_values = HandleOwner::make(time_values_handle, vdso.vmo_rights() & !ZX_RIGHT_EXECUTE)
+    // The time values are data, so their handle gets the vDSO rights without execute.
+    let time_values = HandleOwner::make(time_values_handle, VDso::VMO_RIGHTS & !ZX_RIGHT_EXECUTE)
         .ok_or(Status::NO_MEMORY)?;
     push_handle(time_values);
 
@@ -354,7 +355,7 @@ fn bootstrap_vmos(
     }
     for vdso_kernel_handle in vdso_kernel_handles {
         let vdso_h =
-            HandleOwner::make(vdso_kernel_handle, vdso.vmo_rights()).ok_or(Status::NO_MEMORY)?;
+            HandleOwner::make(vdso_kernel_handle, VDso::VMO_RIGHTS).ok_or(Status::NO_MEMORY)?;
         push_handle(vdso_h);
     }
 
