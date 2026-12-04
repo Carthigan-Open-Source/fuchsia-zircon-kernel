@@ -58,6 +58,9 @@ pub const ZBI_ARM_SMMU_V3_MAX_HANDOFF_STREAM_IDS: usize = 16;
 /// line, described by [`ZbiDcfgArmSmmuV3Driver::eventq_irq`].
 pub const ZBI_ARM_SMMU_V3_FLAGS_COMBINED_IRQ: u32 = 1 << 0;
 
+/// Mask of all [`ZbiDcfgArmSmmuV3Driver::flags`] bits recognized by this driver.
+pub const ZBI_ARM_SMMU_V3_DEFINED_FLAGS: u32 = ZBI_ARM_SMMU_V3_FLAGS_COMBINED_IRQ;
+
 /// ZBI driver configuration payload for an ARM SMMUv3 instance.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -511,7 +514,26 @@ impl SmmuV3 {
     }
 
     /// Creates, initializes, and registers a new `SmmuV3` instance from a ZBI driver config.
-    pub fn create(config: &ZbiDcfgArmSmmuV3Driver) -> Result<RefPtr<Self>, Status> {
+    ///
+    /// # Safety
+    ///
+    /// - In kernel builds, `LK_INIT_LEVEL_EARLIEST` init hooks must have run before calling this
+    ///   function so that the global `SmmuV3InstanceLock` is initialized.
+    /// - `config.mmio_phys` must describe a genuine Arm SMMUv3 Non-secure register frame (two
+    ///   contiguous 64 KiB pages: Page 0 and Page 1).
+    pub unsafe fn create(config: &ZbiDcfgArmSmmuV3Driver) -> Result<RefPtr<Self>, Status> {
+        // Reject items with unknown flags before touching any registers: an unrecognized flag may
+        // describe a power or access constraint this kernel does not understand.
+        if (config.flags & !ZBI_ARM_SMMU_V3_DEFINED_FLAGS) != 0 {
+            dprintf!(
+                INFO,
+                "SMMUv3 @ {:#010x} : unsupported ZBI flags {:#010x}\n",
+                config.mmio_phys,
+                config.flags
+            );
+            return Err(Status::INVALID_ARGS);
+        }
+
         // It is an error to attempt to create an SMMU instance with registers which
         // have already been used.
         ksync::lock!(let mut instance_guard = SmmuV3InstanceLock::lock());

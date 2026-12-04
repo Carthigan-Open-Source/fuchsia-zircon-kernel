@@ -870,6 +870,23 @@ impl ArchPhysHandoff {
         unsafe { self.arm_smmu_drivers.as_slice() }
     }
 
+    /// Returns the handed-off ARM SMMUv3 driver configurations.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `self` is a valid `ArchPhysHandoff` initialized by `physboot`,
+    /// no concurrent write to `gPhysHandoff` (such as from `post_handoff_bootstrap` or
+    /// `end_handoff`) occurs, and temporary hand-off memory backing `self.arm_smmu_v3_drivers`
+    /// remains mapped and unmodified for the lifetime of the returned slice.
+    #[inline]
+    pub unsafe fn arm_smmu_v3_drivers(&self) -> &[zbi::DcfgArmSmmuV3Driver] {
+        // SAFETY: Caller guarantees `self` is a valid `ArchPhysHandoff` initialized by `physboot`,
+        // no concurrent write to `gPhysHandoff` occurs, and temporary hand-off memory backing
+        // `self.arm_smmu_v3_drivers` remains mapped and unmodified for the lifetime of the
+        // returned slice.
+        unsafe { self.arm_smmu_v3_drivers.as_slice() }
+    }
+
     /// Returns the handed-off Iris power CPU energy model domains.
     ///
     /// # Safety

@@ -22,9 +22,19 @@ pub(crate) mod v2;
 pub(crate) mod v3;
 
 /// Validates `"kernel.arm64.smmu-mode"` and creates, initializes, and registers all [`v2::SmmuV2`]
-/// instances described by `v2_configs`.
-pub fn init(v2_configs: &[zbi::DcfgArmSmmuV2Driver]) {
-    if v2_configs.is_empty() {
+/// and [`v3::SmmuV3`] instances described by `v2_configs` and `v3_configs`.
+///
+/// # Safety
+///
+/// - `LK_INIT_LEVEL_EARLIEST` init hooks and [`boot_options::BootOptions::get()`] must have been
+///   initialized by the kernel boot path before calling this function.
+/// - Each element's `mmio_phys` in `v3_configs` must describe a genuine SMMUv3 Non-secure
+///   register frame.
+pub unsafe fn init(
+    v2_configs: &[zbi::DcfgArmSmmuV2Driver],
+    v3_configs: &[zbi::DcfgArmSmmuV3Driver],
+) {
+    if v2_configs.is_empty() && v3_configs.is_empty() {
         return;
     }
 
@@ -35,6 +45,31 @@ pub fn init(v2_configs: &[zbi::DcfgArmSmmuV2Driver]) {
             debug::dprintf!(
                 INFO,
                 "WARNING - Failed to construct ARM SMMU @ {:#010x} result {}\n",
+                config.mmio_phys,
+                status.into_raw()
+            );
+        }
+    }
+
+    zr::static_assert!(
+        core::mem::size_of::<zbi::DcfgArmSmmuV3Driver>()
+            == core::mem::size_of::<v3::ZbiDcfgArmSmmuV3Driver>()
+    );
+    zr::static_assert!(
+        core::mem::align_of::<zbi::DcfgArmSmmuV3Driver>()
+            == core::mem::align_of::<v3::ZbiDcfgArmSmmuV3Driver>()
+    );
+    for config in v3_configs {
+        // SAFETY: `zbi::DcfgArmSmmuV3Driver` and `v3::ZbiDcfgArmSmmuV3Driver` are both `#[repr(C)]`
+        // with identical layout; caller guarantees `LK_INIT_LEVEL_EARLIEST` init hooks have run
+        // and each `config.mmio_phys` describes a genuine SMMUv3 Non-secure register frame.
+        let config = unsafe {
+            &*(config as *const zbi::DcfgArmSmmuV3Driver).cast::<v3::ZbiDcfgArmSmmuV3Driver>()
+        };
+        if let Err(status) = unsafe { v3::SmmuV3::create(config) } {
+            debug::dprintf!(
+                INFO,
+                "WARNING - Failed to construct ARM SMMUv3 @ {:#010x} result {}\n",
                 config.mmio_phys,
                 status.into_raw()
             );

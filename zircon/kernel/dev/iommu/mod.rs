@@ -6,9 +6,9 @@
 
 //! Zircon IOMMU, Bus Transaction Initiator (`Bti`), and Pinned Memory Token (`Pmt`) subsystem.
 //!
-//! Dispatches across concrete hardware IOMMU backends (`ArmSmmuV2` on `aarch64`) and the
-//! architecture-independent pass-through fallback (`StubIommu` / `StubBti` / `StubPmt`) via closed
-//! enums.
+//! Dispatches across concrete hardware IOMMU backends (`ArmSmmuV2` and `ArmSmmuV3` on `aarch64`)
+//! and the architecture-independent pass-through fallback (`StubIommu` / `StubBti` / `StubPmt`)
+//! via closed enums.
 
 mod bti;
 mod escaped_name;
@@ -101,6 +101,9 @@ pub enum Iommu {
     /// ARM SMMUv2 controller.
     #[cfg(target_arch = "aarch64")]
     ArmSmmuV2(RefPtr<crate::arm_smmu::v2::SmmuV2>),
+    /// ARM SMMUv3 controller.
+    #[cfg(target_arch = "aarch64")]
+    ArmSmmuV3(RefPtr<crate::arm_smmu::v3::SmmuV3>),
 }
 
 impl Iommu {
@@ -116,14 +119,31 @@ impl Iommu {
                     StubIommu::create().map(Self::Stub)
                 }
             }
+            // The same descriptor names an SMMU of either architecture version, by the base
+            // address of its registers. Look among the SMMUv2 instances first, then the SMMUv3
+            // ones.
+            //
+            // Each driver answers `Ok(None)` ("use a stub") for an instance of its own which is
+            // disabled, and also, when SMMUs are disabled by default, for one it does not have.
+            // The second is not the last word: the other driver may have the instance, enabled
+            // by an override of the default. So neither answer from the first driver ends the
+            // search.
             #[cfg(target_arch = "aarch64")]
             zx_types::ZX_IOMMU_TYPE_ARM_SMMU => {
                 if desc.len() != core::mem::size_of::<zx_types::zx_iommu_desc_arm_smmu_t>() {
                     return Err(Status::INVALID_ARGS);
                 }
-                match crate::arm_smmu::v2::SmmuV2::fetch(desc)? {
-                    Some(smmu) => Ok(Self::ArmSmmuV2(smmu)),
-                    None => StubIommu::create().map(Self::Stub),
+                let v2_wants_stub = match crate::arm_smmu::v2::SmmuV2::fetch(desc) {
+                    Ok(Some(smmu)) => return Ok(Self::ArmSmmuV2(smmu)),
+                    Ok(None) => true,
+                    Err(Status::NOT_FOUND) => false,
+                    Err(status) => return Err(status),
+                };
+                match crate::arm_smmu::v3::SmmuV3::fetch(desc) {
+                    Ok(Some(smmu)) => Ok(Self::ArmSmmuV3(smmu)),
+                    Ok(None) => StubIommu::create().map(Self::Stub),
+                    Err(Status::NOT_FOUND) if v2_wants_stub => StubIommu::create().map(Self::Stub),
+                    Err(status) => Err(status),
                 }
             }
             _ => Err(Status::NOT_SUPPORTED),
@@ -161,6 +181,8 @@ impl Iommu {
             Self::Stub(_) => {}
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(iommu) => iommu.unbind_user_mode(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(iommu) => iommu.unbind_user_mode(),
         }
     }
 
@@ -181,6 +203,8 @@ impl Iommu {
             Self::Stub(iommu) => iommu.create_bti(bti_id).map(Bti::Stub),
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(iommu) => iommu.create_bti(bti_id).map(Bti::ArmSmmuV2),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(iommu) => iommu.create_bti(bti_id).map(Bti::ArmSmmuV3),
         }
     }
 }
@@ -198,6 +222,9 @@ pub enum Bti {
     /// ARM SMMUv2 BTI.
     #[cfg(target_arch = "aarch64")]
     ArmSmmuV2(RefPtr<crate::arm_smmu::v2::SmmuV2Bti>),
+    /// ARM SMMUv3 BTI.
+    #[cfg(target_arch = "aarch64")]
+    ArmSmmuV3(RefPtr<crate::arm_smmu::v3::SmmuV3Bti>),
 }
 
 impl Bti {
@@ -208,6 +235,8 @@ impl Bti {
             Self::Stub(bti) => bti.bti_id(),
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(bti) => bti.bti_id(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(bti) => bti.bti_id(),
         }
     }
 
@@ -217,6 +246,8 @@ impl Bti {
             Self::Stub(bti) => bti.get_name(out_name),
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(bti) => bti.get_name(out_name),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(bti) => bti.get_name(out_name),
         }
     }
 
@@ -226,6 +257,8 @@ impl Bti {
             Self::Stub(bti) => bti.set_name(name),
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(bti) => bti.set_name(name),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(bti) => bti.set_name(name),
         }
     }
 
@@ -275,6 +308,14 @@ impl Bti {
                     req_contig,
                 )
                 .map(Pmt::ArmSmmuV2),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(bti) => bti
+                .map(
+                    crate::arm_smmu::common::SmmuPinnedVmo::from_kernel_pinned_vmo(pinned_vmo),
+                    perms,
+                    req_contig,
+                )
+                .map(Pmt::ArmSmmuV3),
         }
     }
 
@@ -284,6 +325,8 @@ impl Bti {
             Self::Stub(bti) => bti.release_quarantine(),
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(bti) => bti.release_quarantine(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(bti) => bti.release_quarantine(),
         }
     }
 
@@ -296,6 +339,8 @@ impl Bti {
             Self::Stub(bti) => bti.on_dispatcher_zero_handles(),
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(bti) => bti.on_dispatcher_zero_handles(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(bti) => bti.on_dispatcher_zero_handles(),
         }
     }
 
@@ -307,6 +352,8 @@ impl Bti {
             Self::Stub(bti) => bti.minimum_contiguity(),
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(bti) => bti.minimum_contiguity(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(bti) => bti.minimum_contiguity(),
         }
     }
 
@@ -317,6 +364,8 @@ impl Bti {
             Self::Stub(bti) => bti.aspace_size(),
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(bti) => bti.aspace_size(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(bti) => bti.aspace_size(),
         }
     }
 
@@ -327,6 +376,8 @@ impl Bti {
             Self::Stub(bti) => bti.pmo_count(),
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(bti) => bti.pmo_count(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(bti) => bti.pmo_count(),
         }
     }
 
@@ -336,6 +387,8 @@ impl Bti {
             Self::Stub(bti) => bti.quarantine_count(),
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(bti) => bti.quarantine_count(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(bti) => bti.quarantine_count(),
         }
     }
 
@@ -392,6 +445,8 @@ impl Bti {
             Self::Stub(bti) => bti.in_fault_state(),
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(bti) => bti.in_fault_state(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(bti) => bti.in_fault_state(),
         }
     }
 
@@ -402,7 +457,7 @@ impl Bti {
         match self {
             Self::Stub(bti) => bti.reclaim_orphaned_for_test(),
             #[cfg(target_arch = "aarch64")]
-            Self::ArmSmmuV2(_) => {}
+            Self::ArmSmmuV2(_) | Self::ArmSmmuV3(_) => {}
         }
     }
 }
@@ -420,6 +475,9 @@ pub enum Pmt {
     /// ARM SMMUv2 PMT.
     #[cfg(target_arch = "aarch64")]
     ArmSmmuV2(RefPtr<crate::arm_smmu::v2::SmmuV2Pmt>),
+    /// ARM SMMUv3 PMT.
+    #[cfg(target_arch = "aarch64")]
+    ArmSmmuV3(RefPtr<crate::arm_smmu::v3::SmmuV3Pmt>),
 }
 
 impl Pmt {
@@ -444,6 +502,8 @@ impl Pmt {
             Self::Stub(pmt) => pmt.query_address(query_offset, query_size),
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(pmt) => pmt.query_address(query_offset, query_size),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(pmt) => pmt.query_address(query_offset, query_size),
         }
     }
 
@@ -456,6 +516,8 @@ impl Pmt {
             Self::Stub(pmt) => pmt.release_pinned_memory(),
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(pmt) => pmt.release_pinned_memory(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(pmt) => pmt.release_pinned_memory(),
         }
     }
 
@@ -467,6 +529,8 @@ impl Pmt {
             Self::Stub(pmt) => pmt.on_dispatcher_zero_handles(),
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(pmt) => pmt.on_dispatcher_zero_handles(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(pmt) => pmt.on_dispatcher_zero_handles(),
         }
     }
 
@@ -477,6 +541,8 @@ impl Pmt {
             Self::Stub(pmt) => pmt.size(),
             #[cfg(target_arch = "aarch64")]
             Self::ArmSmmuV2(pmt) => pmt.size(),
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmSmmuV3(pmt) => pmt.size(),
         }
     }
 

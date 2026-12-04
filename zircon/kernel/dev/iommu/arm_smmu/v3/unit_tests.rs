@@ -413,4 +413,151 @@ mod ktest_suite {
     fn log_limiter() {
         unittest::assert_true!(super::test_v3_log_limiter());
     }
+
+    /// Exercises BTI and pin lifecycles against the machine's own SMMUv3, if it has one.
+    #[test]
+    fn hardware() {
+        unittest::assert_true!(super::test_v3_hardware());
+    }
+}
+
+/// Exercises the driver against whatever SMMUv3 the machine actually has: creates BTIs, pins
+/// and unpins memory through them, leaks a pin, and tears everything down again.
+///
+/// No device performs DMA here, so this cannot show that translation works. What it does show
+/// is that the hardware accepts every command the driver issues along these paths (an illegal
+/// command is fatal), that every wait for the hardware to acknowledge something terminates, and
+/// that nothing the driver does on them trips a kernel assertion.
+///
+/// Passes trivially on a machine with no usable SMMUv3.
+#[cfg(ktest)]
+pub fn test_v3_hardware() -> bool {
+    use fbl::RefPtr;
+
+    use super::smmu::SmmuV3;
+    use super::smmu_bti::SmmuV3Bti;
+    use crate::arm_smmu::common::{
+        ArmSmmuMode, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, PAGE_SIZE,
+        RequireContiguousMapping, SmmuPinnedVmo,
+    };
+    use crate::vm::pinned_vm_object::PinnedVmObject;
+    use crate::vm::pmm;
+    use crate::vm::vm_object_paged::VmObjectPaged;
+
+    struct SmmuBindGuard(RefPtr<SmmuV3>);
+    impl Drop for SmmuBindGuard {
+        fn drop(&mut self) {
+            self.0.unbind_user_mode();
+        }
+    }
+
+    struct BtiGuard(Option<RefPtr<SmmuV3Bti>>);
+    impl BtiGuard {
+        fn bti(&self) -> &RefPtr<SmmuV3Bti> {
+            self.0.as_ref().expect("BTI guard holds BTI")
+        }
+    }
+    impl Drop for BtiGuard {
+        fn drop(&mut self) {
+            if let Some(bti) = self.0.take() {
+                bti.release_quarantine();
+                bti.on_dispatcher_zero_handles();
+            }
+        }
+    }
+
+    let Some(smmu) = SmmuV3::find_unbound_for_test() else {
+        dprintf!(INFO, "No usable SMMUv3 instance; nothing to test.\n");
+        return true;
+    };
+    let smmu_guard = SmmuBindGuard(smmu);
+    let smmu = &smmu_guard.0;
+    let enforced = smmu.op_mode() == ArmSmmuMode::Enforced;
+    dprintf!(
+        INFO,
+        "Exercising {} ({})\n",
+        smmu.name(),
+        if enforced { "enforced" } else { "passthru" }
+    );
+
+    // Use stream IDs at the very top of the range, which nothing on the machine is likely to
+    // have: on a PCI system they are functions of bus 255.
+    let top: u64 = 1u64 << smmu.sid_bits();
+    check!(top >= 0x20);
+    let single_id = top - 1;
+    let group_id = (0x3u64 << 32) | (top - 8);
+    // Far enough away to need a second-level stream table of its own where there are two levels.
+    let far_id = top / 2 + 1;
+
+    let pin = |pages: u64| -> Result<SmmuPinnedVmo, Status> {
+        let vmo = VmObjectPaged::into_vm_object(VmObjectPaged::create(
+            pmm::ALLOC_FLAG_ANY,
+            0,
+            pages * PAGE_SIZE,
+        )?);
+        PinnedVmObject::create(vmo, 0, pages * PAGE_SIZE, true)
+            .map(SmmuPinnedVmo::from_kernel_pinned_vmo)
+    };
+    let rw = IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE;
+
+    let created: Result<[BtiGuard; 3], Status> = (|| {
+        Ok([
+            BtiGuard(Some(smmu.create_bti(single_id)?)),
+            BtiGuard(Some(smmu.create_bti(group_id)?)),
+            BtiGuard(Some(smmu.create_bti(far_id)?)),
+        ])
+    })();
+    let Ok(btis) = created else {
+        dprintf!(INFO, "Failed to create BTIs: {:?}\n", created.err());
+        return false;
+    };
+    check_eq!(btis[1].bti().bti_id(), group_id);
+    check_eq!(smmu.create_bti(single_id).err(), Some(Status::ALREADY_EXISTS));
+    check_eq!(smmu.create_bti(top - 6).err(), Some(Status::ALREADY_EXISTS));
+    check_eq!(smmu.create_bti(top).err(), Some(Status::INVALID_ARGS));
+
+    let mut ok = true;
+    for bti_guard in btis.iter() {
+        let bti = bti_guard.bti();
+        // A few pages (invalidated page by page, or as one range), a region with an awkward
+        // page count (several range commands), and one large enough to be invalidated by ASID
+        // when `RIL` is absent (or as range commands when `RIL` is present).
+        for pages in [1u64, 3, 37, 300] {
+            let pmt = pin(pages).and_then(|vmo| bti.map(vmo, rw, RequireContiguousMapping::No));
+            let Ok(pmt) = pmt else {
+                dprintf!(INFO, "Failed to pin {} pages: {:?}\n", pages, pmt.err());
+                ok = false;
+                continue;
+            };
+            let addr = pmt.query_address(0, PAGE_SIZE as usize);
+            ok &= addr.is_ok();
+            if enforced {
+                // Device address spaces start at 2 MiB.
+                ok &= addr.is_ok_and(|a| a.device_vaddr >= 0x20_0000);
+            }
+            pmt.release_pinned_memory();
+            pmt.on_dispatcher_zero_handles();
+        }
+
+        // Leak a pin: the BTI is quarantined, and comes back when released.
+        if let Ok(pmt) = pin(2).and_then(|vmo| bti.map(vmo, rw, RequireContiguousMapping::No)) {
+            pmt.on_dispatcher_zero_handles();
+            drop(pmt);
+            ok &= bti.in_fault_state();
+            bti.release_quarantine();
+            ok &= !bti.in_fault_state();
+            ok &= bti.quarantine_count() == 0;
+        } else {
+            ok = false;
+        }
+    }
+
+    drop(btis);
+    // The stream IDs are free again.
+    match smmu.create_bti(single_id).map(|bti| BtiGuard(Some(bti))) {
+        Ok(_bti_guard) => {}
+        Err(_) => ok = false,
+    }
+    check!(ok);
+    true
 }

@@ -33,6 +33,7 @@ kernel_rust_mod("arm_smmu_rs") {
     "v2/unit_tests.rs",
     "v2/utils.rs",
     "v3/command_queue.rs",
+    "v3/console.rs",
     "v3/context_descriptor.rs",
     "v3/context_table.rs",
     "v3/event_queue.rs",

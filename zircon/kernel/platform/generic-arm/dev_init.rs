@@ -171,9 +171,12 @@ pub unsafe fn platform_driver_handoff_late(arch_handoff: &ArchPhysHandoff) {
         unsafe { sst_timer_init(config) };
     }
 
-    // SAFETY: The caller guarantees `arch_handoff` is valid and temporary handoff memory remains
-    // mapped.
-    arm_smmu::init(unsafe { arch_handoff.arm_smmu_drivers() });
+    // SAFETY: The caller guarantees `arch_handoff` is valid, temporary handoff memory remains
+    // mapped, `LK_INIT_LEVEL_EARLIEST` init hooks have run, and handed-off peripheral addresses
+    // correspond to valid hardware register blocks.
+    unsafe {
+        arm_smmu::init(arch_handoff.arm_smmu_drivers(), arch_handoff.arm_smmu_v3_drivers());
+    }
 
     if let Optional::Some(config) = &arch_handoff.amlogic_hdcp_driver {
         // SAFETY: Caller upholds the late boot contract with the valid physboot `arch_handoff`

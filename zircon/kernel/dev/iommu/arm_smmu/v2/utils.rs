@@ -12,6 +12,7 @@
 use zx_status::Status;
 
 use crate::arm_smmu::common::ArmSmmuMode;
+pub use crate::arm_smmu::common::utils::arm_smmu_mode_to_string;
 pub(super) use crate::arm_smmu::common::utils::{Bitmask128, BtiMode, bti_mode_to_string};
 use crate::arm_smmu::v2::registers::gr0::{S2crType, Smr};
 use crate::arm_smmu::v2::registers::gr1::CbarType;
@@ -29,16 +30,6 @@ pub enum AddrMode {
     Mode64Bit = 2,
     /// Unrecognized or invalid addressing mode configuration.
     Invalid = 3,
-}
-
-/// Returns the human-readable string representation of an [`ArmSmmuMode`].
-#[inline]
-pub const fn arm_smmu_mode_to_string(mode: ArmSmmuMode) -> &'static str {
-    match mode {
-        ArmSmmuMode::Disabled => "Disabled",
-        ArmSmmuMode::Passthru => "Passthru",
-        ArmSmmuMode::Enforced => "Enforced",
-    }
 }
 
 /// Returns the human-readable string representation of a [`CbarType`].

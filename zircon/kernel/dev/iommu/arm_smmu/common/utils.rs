@@ -7,6 +7,7 @@
 //! Small utilities shared by the SMMUv2 and SMMUv3 drivers: [`Bitmask128`], [`BtiMode`], and the
 //! bounded wait for the hardware, [`poll_until`].
 
+use super::ArmSmmuMode;
 use super::env::SmmuEnv;
 
 /// How long [`poll_until`] polls without giving up the CPU. The hardware usually answers well
@@ -297,6 +298,16 @@ pub enum BtiMode {
     Shutdown = 4,
     /// Uninitialized or invalid mode.
     Invalid = 5,
+}
+
+/// Returns the human-readable string representation of an [`ArmSmmuMode`].
+#[inline]
+pub const fn arm_smmu_mode_to_string(mode: ArmSmmuMode) -> &'static str {
+    match mode {
+        ArmSmmuMode::Disabled => "Disabled",
+        ArmSmmuMode::Passthru => "Passthru",
+        ArmSmmuMode::Enforced => "Enforced",
+    }
 }
 
 /// Returns the human-readable string representation of a [`BtiMode`].

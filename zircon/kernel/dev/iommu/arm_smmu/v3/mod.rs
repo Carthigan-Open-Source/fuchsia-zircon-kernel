@@ -51,6 +51,7 @@
 //! events at a limited rate and otherwise ignores them.
 
 pub(crate) mod command_queue;
+pub(crate) mod console;
 pub(crate) mod context_descriptor;
 pub(crate) mod context_table;
 pub(crate) mod event_queue;

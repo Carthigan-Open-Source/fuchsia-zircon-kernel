@@ -259,6 +259,21 @@ by a board-specific boot shim, as the upstream devicetree binding has no equival
 driver gives those stream IDs bypass entries before it enables the SMMU and never changes them; a
 BTI cannot be created for one.
 
+## Console
+
+`k smmuv3 help` lists the debug commands: `list`, `show`, `dumpregs`, `ste <sid>` and `cd <ndx>`.
+They are separate from the SMMUv2 driver's `k smmuv2` command.
+
+## Testing
+
+In-kernel unit tests (`k ut arm_smmu_v3` in `unit_tests.rs`) verify structure encoding,
+stream/context table management, queue mechanics, power-state comparison helpers, and
+(via the `hardware` test) BTI and pin lifecycles on the machine's SMMUv3 when present.
+Under QEMU (`-machine virt,iommu=smmuv3`), QEMU decodes and validates every command the
+driver issues; an illegal command is fatal. Because no DMA-capable endpoint is driven in
+that test, end-to-end DMA translation, fault events, and true power removal are not
+exercised in the kernel suite.
+
 ## Differences from SMMUv2 behavior
 
 - Bootloader handoff is weaker. The stream table base register can only be written while the SMMU

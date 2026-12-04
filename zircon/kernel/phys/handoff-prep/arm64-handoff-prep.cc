@@ -263,7 +263,7 @@ void HandoffPrep::ArchSummarizeMiscZbiItem(const zbi_header_t& header,
           arch_handoff.qcom_rng_driver =
               *reinterpret_cast<const zbi_dcfg_qcom_rng_t*>(payload.data());
           break;
-        case ZBI_KERNEL_DRIVER_ARM_SMMU_V2:
+        case ZBI_KERNEL_DRIVER_ARM_SMMU_V2: {
           fbl::AllocChecker ac;
           constexpr size_t elem_size = sizeof(zbi_dcfg_arm_smmu_v2_driver_t);
           const size_t num_ele = payload.size() / elem_size;
@@ -275,6 +275,20 @@ void HandoffPrep::ArchSummarizeMiscZbiItem(const zbi_header_t& header,
           ZX_ASSERT_MSG(ac.check(), "cannot allocate %zu bytes for ZBI_KERNEL_DRIVER_ARM_SMMU_V2",
                         payload.size());
           memcpy(buffer.data(), payload.data(), payload.size_bytes());
+        } break;
+        case ZBI_KERNEL_DRIVER_ARM_SMMU_V3: {
+          fbl::AllocChecker ac;
+          constexpr size_t elem_size = sizeof(zbi_dcfg_arm_smmu_v3_driver_t);
+          const size_t num_ele = payload.size() / elem_size;
+          ZX_ASSERT_MSG(
+              payload.size() % elem_size == 0,
+              "Payload size of ZBI_KERNEL_DRIVER_ARM_SMMU_V3 was %zu, must be multiple of %zu",
+              payload.size(), elem_size);
+          ktl::span buffer = New(arch_handoff.arm_smmu_v3_drivers, ac, num_ele);
+          ZX_ASSERT_MSG(ac.check(), "cannot allocate %zu bytes for ZBI_KERNEL_DRIVER_ARM_SMMU_V3",
+                        payload.size());
+          memcpy(buffer.data(), payload.data(), payload.size_bytes());
+        } break;
       }
       break;
     }
