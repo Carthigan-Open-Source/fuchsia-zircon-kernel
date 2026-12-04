@@ -752,6 +752,10 @@ impl SmmuV3 {
             );
             return Err(Status::INVALID_ARGS);
         }
+        if config.flags.contains(ArmSmmuV3Flags::MSI_IRQ) {
+            dprintf!(INFO, "SMMUv3 @ {:#010x} : MSI_IRQ is not supported\n", config.mmio_phys);
+            return Err(Status::NOT_SUPPORTED);
+        }
         // It is an error to attempt to create an SMMU instance with registers which
         // have already been used.
         let (instance, schedule_event_worker) = {
