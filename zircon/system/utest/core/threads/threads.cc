@@ -3077,6 +3077,80 @@ TEST(Threads, WatchpointSyscallPanic) {
   zx_task_kill(thread.get());
   thread.wait_one(ZX_THREAD_TERMINATED, zx::time::infinite(), nullptr);
 }
+
+// Verify that executing INT1 / ICEBP (opcode 0xF1) from userspace cleanly delivers a
+// ZX_EXCP_HW_BREAKPOINT with no DR6 status bits set, without triggering a kernel OOPS or panic.
+TEST(Threads, Int1DebugException) {
+  constexpr zx_signals_t kThreadReady = ZX_USER_SIGNAL_0;
+  constexpr zx_signals_t kThreadRun = ZX_USER_SIGNAL_1;
+  constexpr zx_signals_t kThreadCancel = ZX_USER_SIGNAL_2;
+
+  zx::event event;
+  ASSERT_OK(zx::event::create(0, &event));
+
+  zx::channel exception_channel;
+  zx::exception exception;
+
+  std::thread t([&] {
+    // Signal that the thread is running and wait for the debugger exception channel to be attached.
+    EXPECT_OK(event.signal(0, kThreadReady));
+    zx_signals_t observed = 0;
+    zx_status_t status =
+        event.wait_one(kThreadRun | kThreadCancel, zx::time::infinite(), &observed);
+    EXPECT_OK(status);
+    if (status != ZX_OK || (observed & kThreadCancel) != 0) {
+      return;
+    }
+
+    // INT1 / ICEBP raises #DB (vector 1) from CPL 3 without setting any DR6 status bits.
+    __asm__ volatile(".byte 0xf1");
+  });
+
+  auto cleanup = fit::defer([&] {
+    event.signal(0, kThreadCancel);
+    if (exception.is_valid()) {
+      uint32_t state = ZX_EXCEPTION_STATE_HANDLED;
+      exception.set_property(ZX_PROP_EXCEPTION_STATE, &state, sizeof(state));
+      exception.reset();
+    }
+    // Close the exception channel before waiting for the thread to terminate so it does not keep
+    // the exiting thread in the DYING state on ZX_EXCP_THREAD_EXITING.
+    exception_channel.reset();
+    if (t.joinable()) {
+      JoinThreadAndWaitForTermination(t);
+    }
+  });
+
+  ASSERT_OK(event.wait_one(kThreadReady, zx::time::infinite(), nullptr));
+
+  ASSERT_OK(zx::process::self()->create_exception_channel(ZX_EXCEPTION_CHANNEL_DEBUGGER,
+                                                          &exception_channel));
+
+  zx::unowned<zx::thread> thread(native_thread_get_zx_handle(t.native_handle()));
+  ASSERT_OK(event.signal(0, kThreadRun));
+
+  ASSERT_NO_FATAL_FAILURE(wait_thread_excp_type(thread->get(), exception_channel.get(),
+                                                ZX_EXCP_HW_BREAKPOINT, 0,
+                                                exception.reset_and_get_address()));
+
+  ASSERT_NO_FATAL_FAILURE(wait_thread_blocked(thread->get(), ZX_THREAD_STATE_BLOCKED_EXCEPTION));
+  zx_thread_state_debug_regs_t debug_regs{};
+  ASSERT_OK(thread->read_state(ZX_THREAD_STATE_DEBUG_REGS, &debug_regs, sizeof(debug_regs)));
+  // TODO(https://fxbug.dev/453746441): Remove this when no longer running on buggy hosts.
+  if (!x86_is_kvm_hypervisor()) {
+    EXPECT_EQ(debug_regs.dr6, DR6_ZERO_MASK);
+  }
+
+  uint32_t state = ZX_EXCEPTION_STATE_HANDLED;
+  ASSERT_OK(exception.set_property(ZX_PROP_EXCEPTION_STATE, &state, sizeof(state)));
+  exception.reset();
+
+  // Close the exception channel before waiting for the thread to terminate so it does not keep the
+  // exiting thread in the DYING state on ZX_EXCP_THREAD_EXITING.
+  exception_channel.reset();
+  ASSERT_NO_FATAL_FAILURE(JoinThreadAndWaitForTermination(t));
+  cleanup.cancel();
+}
 #endif
 
 TEST(Threads, SuspendAndKillDebugRead) {

@@ -1543,23 +1543,8 @@ pub fn validate_debug_state(debug_state: &mut X86DebugState) -> bool {
     true
 }
 
-/// Read the raw value of `dr6` without any fixups. This is exposed for informational purposes only.
-///
-/// # Safety
-///
-/// The caller must ensure that the current privilege level is CPL 0 and `DR7.GD == 0` so debug
-/// register access does not trap.
-#[inline(always)]
-pub(super) unsafe fn read_raw_debug_status() -> u64 {
-    let value: u64;
-    // SAFETY: Caller guarantees CPL 0 and `DR7.GD == 0`. Reading `%dr6` has no stack side effects.
-    unsafe {
-        core::arch::asm!("mov {}, dr6", out(reg) value, options(nostack));
-    }
-    value
-}
-
-/// Only update the status section of `debug_state` (`DR6`). All other state will not be modified.
+/// Reads the hardware debug status register (`DR6`) with reserved/platform-masked bits set via
+/// [`X86_DR6_MASK`].
 ///
 /// # Safety
 ///
@@ -1567,12 +1552,16 @@ pub(super) unsafe fn read_raw_debug_status() -> u64 {
 /// register access does not trap.
 #[inline(always)]
 pub(super) unsafe fn read_debug_status() -> u64 {
+    let value: u64;
+    // SAFETY: Caller guarantees CPL 0 and `DR7.GD == 0`. Reading `%dr6` has no stack side effects.
+    unsafe {
+        core::arch::asm!("mov {}, dr6", out(reg) value, options(nostack));
+    }
     // NOTE: There is a difference in bit 16 between Intel64 and AMD64.
     //       In AMD, bit 16 is reserved and always set to 0.
     //       In Intel, it can mean that a debug or breakpoint exception occurred during an RTM
     //       block. For now, we mask this bit to make both platforms uniform.
-    // SAFETY: Caller guarantees CPL 0 and `DR7.GD == 0`.
-    unsafe { read_raw_debug_status() | X86_DR6_MASK }
+    value | X86_DR6_MASK
 }
 
 /// # Safety
@@ -1594,7 +1583,9 @@ pub(super) unsafe fn write_debug_status(dr6: u64) {
     }
 }
 
-/// Disables the HW debug functionalities for the current thread.
+/// Disables hardware debug breakpoints/watchpoints (`DR7`) and resets `DR6` to [`X86_DR6_MASK`]
+/// so stale status bits cannot leak to untracked threads running on this CPU.
+///
 /// There is no "enable" call. To do this, use the [`write_hw_debug_regs`] call.
 ///
 /// # Safety
@@ -1603,12 +1594,13 @@ pub(super) unsafe fn write_debug_status(dr6: u64) {
 /// register access does not trap.
 #[inline(always)]
 pub unsafe fn disable_debug_state() {
-    // Disabling dr7 is enough to disable the debug functionality.
     let zero_val: u64 = 0;
     // SAFETY: Caller guarantees CPL 0 and `DR7.GD == 0`. Zeroing `%dr7` disables hardware debug
-    // breakpoints/watchpoints.
+    // breakpoints/watchpoints, and resetting `%dr6` to `X86_DR6_MASK` clears any stale debug
+    // status bits.
     unsafe {
         core::arch::asm!("mov dr7, {}", in(reg) zero_val, options(nostack));
+        write_debug_status(X86_DR6_MASK);
     }
 }
 
@@ -1969,6 +1961,34 @@ mod tests {
         expect_eq!(readback.dr[3], state.dr[3]);
         expect_eq!(readback.dr6, state.dr6);
         expect_eq!(readback.dr7, state.dr7);
+        // Restore original hermetic state directly without mutating it via validate_debug_state.
+        // SAFETY: Executing in kernel space at CPL 0 with `DR7.GD == 0`, and `orig_state` was saved
+        // directly from hardware via `read_hw_debug_regs`.
+        unsafe { write_hw_debug_regs(&orig_state) };
+    }
+
+    /// Tests that `disable_debug_state` clears `DR7` enables and resets `DR6` to `X86_DR6_MASK`.
+    #[test]
+    fn test_disable_debug_state_resets_dr6() {
+        let _guard = InterruptDisableGuard::new();
+        // SAFETY: Executing in kernel space at CPL 0 with `DR7.GD == 0`.
+        let orig_state = unsafe { read_hw_debug_regs() };
+        let mut dirty = X86DebugState {
+            dr: [0; HW_DEBUG_REGISTERS_COUNT],
+            dr6: X86_DR6_MASK | X86_DR6_USER_MASK,
+            dr7: X86_DR7_MASK,
+        };
+        expect_true!(validate_debug_state(&mut dirty));
+        // SAFETY: Executing in kernel space at CPL 0 with `DR7.GD == 0`, and `dirty` is validated
+        // with no enabled breakpoints (`DR7` has only reserved bits set).
+        unsafe {
+            write_hw_debug_regs(&dirty);
+            disable_debug_state();
+        }
+        // SAFETY: Executing in kernel space at CPL 0 with `DR7.GD == 0`.
+        let disabled = unsafe { read_hw_debug_regs() };
+        expect_eq!(disabled.dr6, X86_DR6_MASK);
+        expect_eq!(disabled.dr7 & X86_DR7_USER_MASK, 0);
         // Restore original hermetic state directly without mutating it via validate_debug_state.
         // SAFETY: Executing in kernel space at CPL 0 with `DR7.GD == 0`, and `orig_state` was saved
         // directly from hardware via `read_hw_debug_regs`.

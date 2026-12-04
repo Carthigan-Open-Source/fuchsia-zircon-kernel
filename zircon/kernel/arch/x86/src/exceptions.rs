@@ -18,8 +18,8 @@ use super::interrupts::{
     X86_INT_SEGMENT_NOT_PRESENT, X86_INT_SIMD_FP_ERROR, X86_INT_STACK_FAULT,
 };
 use super::registers::{
-    self, X86_DR6_BD, X86_DR6_BS, X86_DR6_BT, X86_DR6_MASK, X86_DR6_USER_MASK, X86_FLAGS_AC,
-    X86_MSR_IA32_FS_BASE, X86_MSR_IA32_GS_BASE, X86_MSR_IA32_KERNEL_GS_BASE,
+    self, X86_DR6_BD, X86_DR6_BS, X86_DR6_BT, X86_DR6_MASK, X86_FLAGS_AC, X86_MSR_IA32_FS_BASE,
+    X86_MSR_IA32_GS_BASE, X86_MSR_IA32_KERNEL_GS_BASE,
 };
 use super::thread::X86_PFR_RUN_FAULT_HANDLER_BIT;
 use super::x86::{read_msr, x86_get_cr2};
@@ -388,7 +388,7 @@ unsafe fn try_dispatch_user_exception(frame: *mut Iframe, exception_type: u32) -
 /// # Safety
 ///
 /// The caller must ensure all preconditions of [`try_dispatch_user_exception`] and
-/// [`exception_die`], and that `DR7.GD` is clear so `%dr6`/`%dr7` accesses at CPL 0 do not trap.
+/// [`exception_die`], and that `DR7.GD` is clear so `%dr6` accesses at CPL 0 do not trap.
 #[cold]
 unsafe fn x86_debug_handler(frame: *mut Iframe) {
     // DR6 is the status register that explains what exception happened (single step, hardware
@@ -410,33 +410,8 @@ unsafe fn x86_debug_handler(frame: *mut Iframe) {
             dr6_ptr.write(dr6);
         }
     }
-    // TODO(https://fxbug.dev/453746441): Due to CVE-2025-21839 when receiving a debug exception
-    // the value in DR6 could be an older now stale value. There is nothing we can do to recover it
-    // and if this was a trap exception (which we would know by inspecting DR6) we cannot even
-    // return to the thread to regenerate it.
-    // Once no longer running on impacted hosts this check can either be removed or upgraded to an
-    // OOPS / assertion.
-    if (dr6 & X86_DR6_USER_MASK) == 0 {
-        core::hint::cold_path();
-        let thread_dr7 = if !thread.is_null() {
-            // SAFETY: `thread` is the current running thread on this CPU and is non-null.
-            unsafe { (*super::thread::thread_arch(thread)).debug_state.dr7 }
-        } else {
-            0
-        };
-        // SAFETY: By `# Safety`, CPL is 0 and `DR7.GD` is clear.
-        let (raw_dr6, regs) = unsafe {
-            let raw_dr6 = registers::read_raw_debug_status();
-            let regs = registers::read_hw_debug_regs();
-            (raw_dr6, regs)
-        };
-        kprintln!(
-            "Unexpected spurious #DB with DR6: 0x{:x} DR7(thread): 0x{:x} DR7(hw): 0x{:x}",
-            raw_dr6,
-            thread_dr7,
-            regs.dr7
-        );
-    }
+    // Note: Do not assume at least one status bit is set in `dr6`. Unprivileged userspace can
+    // legitimately raise `#DB` with no `DR6` status bits set by executing `INT1` / `ICEBP` (0xF1).
     // The value in the thread's debug_state struct is authoritative. Reset the hardware state of
     // DR6 to ensure that if we context switch to another thread that thread won't see the DR6
     // meant for this thread.
