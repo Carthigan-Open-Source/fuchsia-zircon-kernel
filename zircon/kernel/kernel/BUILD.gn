@@ -287,6 +287,7 @@ kernel_rust_mod("kernel-rs") {
     "scheduler/mod.rs",
     "scheduler/pi.rs",
     "scheduler/placement.rs",
+    "scheduler/power.rs",
     "scheduler/profile.rs",
     "scheduler/reschedule.rs",
     "scheduler/run_queue.rs",
