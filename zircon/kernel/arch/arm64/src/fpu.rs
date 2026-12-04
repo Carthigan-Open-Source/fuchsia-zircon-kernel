@@ -52,7 +52,9 @@ unsafe extern "C" {
 ///
 /// # Safety
 ///
-/// `t` points to a live `Thread` whose lock the caller holds.
+/// `t` points to a live `Thread` whose lock the caller holds, and `t` is either the calling CPU's
+/// current thread (so it is not concurrently executing `arm64_el2_enter`) or not running on any
+/// CPU.
 pub(super) unsafe fn arm64_fpu_restore_state(t: *const Thread) {
     // SAFETY: `t` points to a live `Thread`, per the caller's contract.
     let arch = unsafe { thread_arch_const(t) };
@@ -68,9 +70,14 @@ pub(super) unsafe fn arm64_fpu_restore_state(t: *const Thread) {
         fpstate
     );
 
-    // SAFETY: `fpstate` is `t`'s saved FPU state. Once `t` is constructed, every access to it holds
-    // `t`'s lock, as the caller does. The load replaces only registers in which kernel code keeps
-    // no values.
+    // SAFETY: `fpstate` is `t`'s saved FPU state. Once `t` is constructed, every context-switch
+    // and debugger access holds `t`'s lock, as the caller does. The only lock-free accessor is
+    // `arm64_el2_enter` (`arch/arm64/hypervisor/el2.S`), which temporarily reuses the running
+    // thread's `fpstate` (`regs`, `fpcr`, and `fpsr` only, never `p_regs` or `ffr`) under
+    // `AutoGich` with preemption disabled and `DAIF = 0xf`, restoring hardware FP registers before
+    // returning. Because the caller also guarantees `t` is either the calling CPU's current thread
+    // or not running on any CPU, `arm64_el2_enter` cannot concurrently write `fpstate`. The load
+    // replaces only registers in which kernel code keeps no values.
     unsafe { arm64_fpu_restore_fpstate(fpstate, arm64_feature_test(ZX_ARM64_FEATURE_ISA_SVE)) };
 }
 
@@ -79,7 +86,9 @@ pub(super) unsafe fn arm64_fpu_restore_state(t: *const Thread) {
 ///
 /// # Safety
 ///
-/// `t` points to a live `Thread` whose lock the caller holds.
+/// `t` points to a live `Thread` whose lock the caller holds, and `t` is either the calling CPU's
+/// current thread (so it is not concurrently executing `arm64_el2_enter`) or not running on any
+/// CPU.
 pub(super) unsafe fn arm64_fpu_save_state(t: *mut Thread) {
     // SAFETY: `t` points to a live `Thread`, per the caller's contract.
     let arch = unsafe { thread_arch(t) };
@@ -95,15 +104,20 @@ pub(super) unsafe fn arm64_fpu_save_state(t: *mut Thread) {
         fpstate
     );
 
-    // SAFETY: `fpstate` is `t`'s saved FPU state. Once `t` is constructed, every access to it holds
-    // `t`'s lock, as the caller does.
+    // SAFETY: `fpstate` is `t`'s saved FPU state. Once `t` is constructed, every context-switch
+    // and debugger access holds `t`'s lock, as the caller does. Because the caller also guarantees
+    // `t` is either the calling CPU's current thread or not running on any CPU, the only lock-free
+    // accessor (`arm64_el2_enter`, which runs with preemption disabled and `DAIF = 0xf` and only
+    // reuses `regs`, `fpcr`, and `fpsr` until returning) cannot concurrently access `fpstate`.
     unsafe { arm64_fpu_save_fpstate(fpstate, arm64_feature_test(ZX_ARM64_FEATURE_ISA_SVE)) };
 
     ltracef!(
         "thread {}, fpcr {:x}, fpsr {:x}\n",
         // SAFETY: `t` points to a live `Thread`, per the caller's contract.
         unsafe { Thread::name_copy_ptr(t) },
-        // SAFETY: The caller holds `t`'s lock, so nothing writes `fpstate` meanwhile.
+        // SAFETY: The caller holds `t`'s lock, and `t` is either the calling CPU's current thread
+        // or not running on any CPU, so neither another locked accessor nor `arm64_el2_enter` can
+        // concurrently write `fpstate`.
         unsafe { (*fpstate).fpcr },
         // SAFETY: As above.
         unsafe { (*fpstate).fpsr }
@@ -114,7 +128,8 @@ pub(super) unsafe fn arm64_fpu_save_state(t: *mut Thread) {
 ///
 /// # Safety
 ///
-/// `oldthread` and `newthread` point to live `Thread`s whose locks the caller holds.
+/// `oldthread` and `newthread` point to live `Thread`s whose locks the caller holds, and each
+/// thread is either the calling CPU's current thread or not running on any CPU.
 pub(super) unsafe fn arm64_fpu_context_switch(oldthread: *mut Thread, newthread: *mut Thread) {
     // The kernel itself does not use the FPU outside of managing state for user space threads.
     // Thus the only threads that can have relevant FPU state to save or restore are those that
@@ -124,12 +139,16 @@ pub(super) unsafe fn arm64_fpu_context_switch(oldthread: *mut Thread, newthread:
     // user space thread may be resident in the hardware registers.
     // SAFETY: `oldthread` points to a live `Thread`, per the caller's contract.
     if unsafe { is_user_thread(oldthread) } {
-        // SAFETY: `oldthread` points to a live `Thread` whose lock the caller holds.
+        // SAFETY: Per the caller's contract, `oldthread` points to a live `Thread` whose lock the
+        // caller holds, and it is either the calling CPU's current thread or not running on any
+        // CPU.
         unsafe { arm64_fpu_save_state(oldthread) };
     }
     // SAFETY: `newthread` points to a live `Thread`, per the caller's contract.
     if unsafe { is_user_thread(newthread) } {
-        // SAFETY: `newthread` points to a live `Thread` whose lock the caller holds.
+        // SAFETY: Per the caller's contract, `newthread` points to a live `Thread` whose lock the
+        // caller holds, and it is either the calling CPU's current thread or not running on any
+        // CPU.
         unsafe { arm64_fpu_restore_state(newthread) };
     }
 }

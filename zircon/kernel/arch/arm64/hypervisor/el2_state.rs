@@ -222,16 +222,11 @@ pub struct HostState {
     /// We only save `X18`..`X30` from the host, as the host is making an explicit
     /// call into the hypervisor, and therefore is saving the rest of its state.
     pub x: [u64; HS_NUM_REGS],
-    /// Host floating-point and SIMD state.
-    pub fp_state: FpState,
     /// Host system register state.
     pub system_state: HostSystemState,
 }
 
 static_assert!(offset_of!(HostState, x) == 0);
-static_assert!(
-    offset_of!(HostState, fp_state) == bindings::kHsFpStateOffset - bindings::kHsXregsOffset
-);
 static_assert!(
     offset_of!(HostState, system_state)
         == bindings::kHsSystemStateOffset - bindings::kHsXregsOffset
@@ -242,7 +237,7 @@ static_assert!(
             + size_of::<HostSystemState>())
         .next_multiple_of(align_of::<HostState>())
 );
-static_assert!(align_of::<HostState>() == 16);
+static_assert!(align_of::<HostState>() == 8);
 
 /// Saved virtual interrupt controller register state (`struct IchState` in `el2_state.h`).
 #[repr(C)]
@@ -289,7 +284,7 @@ pub struct El2State {
     pub ich_state: IchState,
 }
 
-static_assert!(size_of::<El2State>() == 2352);
+static_assert!(size_of::<El2State>() == 1808);
 static_assert!(align_of::<El2State>() == 16);
 static_assert!(offset_of!(El2State, resume) == bindings::ES_RESUME as usize);
 static_assert!(offset_of!(El2State, guest_state.x) == bindings::GS_X0 as usize);
@@ -302,5 +297,4 @@ static_assert!(offset_of!(El2State, guest_state.far_el2) == bindings::kGsFarEl2O
 static_assert!(offset_of!(El2State, guest_state.hpfar_el2) == bindings::kGsHpfarEl2Offset);
 static_assert!(offset_of!(El2State, guest_state.vmpidr_el2) == bindings::kGsVmpidrEl2Offset);
 static_assert!(offset_of!(El2State, host_state.x) == bindings::kHsXregsOffset);
-static_assert!(offset_of!(El2State, host_state.fp_state) == bindings::kHsFpStateOffset);
 static_assert!(offset_of!(El2State, host_state.system_state) == bindings::kHsSystemStateOffset);

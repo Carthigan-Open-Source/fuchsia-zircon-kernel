@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#include <arch/arch_thread.h>
 #include <arch/arm64/hypervisor/el2_state.h>
 #include <arch/arm64/mmu.h>
 #include <asm.h>
@@ -27,6 +28,7 @@
 // Temporary registers to use.
 reg_xs  .req x9
 reg_xt  .req x10
+reg_wt  .req w10
 reg_xa  .req x11
 
 .macro test_feature feat_reg, feat_mask, skip_label, feat_reg2=, feat_mask2=, scratch=reg_xa
@@ -71,6 +73,44 @@ reg_xa  .req x11
     str reg_xt, [reg_xs, FS_FPCR]
 .endif
     sub reg_xs, reg_xs, \off
+.endm
+
+// Save/restore host FP/SIMD state using current_thread->arch.fpstate (regs,
+// fpcr, and fpsr only; never touches SVE p_regs or ffr). Expects reg_xs to hold
+// the host TPIDR_EL1 (&current_thread->arch.thread_pointer_location) and
+// clobbers only reg_xs and reg_xt/reg_wt (cannot call arm64_fpu_* helpers
+// because x0, w1, x8, and x30 hold live guest registers in el2_fp_enter).
+.macro host_fp_state inst
+    add reg_xs, reg_xs, #CURRENT_FPSTATE_OFFSET
+    \inst q0, q1, [reg_xs, #(FPSTATE_REGS_OFFSET + 0 * 32)]
+    \inst q2, q3, [reg_xs, #(FPSTATE_REGS_OFFSET + 1 * 32)]
+    \inst q4, q5, [reg_xs, #(FPSTATE_REGS_OFFSET + 2 * 32)]
+    \inst q6, q7, [reg_xs, #(FPSTATE_REGS_OFFSET + 3 * 32)]
+    \inst q8, q9, [reg_xs, #(FPSTATE_REGS_OFFSET + 4 * 32)]
+    \inst q10, q11, [reg_xs, #(FPSTATE_REGS_OFFSET + 5 * 32)]
+    \inst q12, q13, [reg_xs, #(FPSTATE_REGS_OFFSET + 6 * 32)]
+    \inst q14, q15, [reg_xs, #(FPSTATE_REGS_OFFSET + 7 * 32)]
+    \inst q16, q17, [reg_xs, #(FPSTATE_REGS_OFFSET + 8 * 32)]
+    \inst q18, q19, [reg_xs, #(FPSTATE_REGS_OFFSET + 9 * 32)]
+    \inst q20, q21, [reg_xs, #(FPSTATE_REGS_OFFSET + 10 * 32)]
+    \inst q22, q23, [reg_xs, #(FPSTATE_REGS_OFFSET + 11 * 32)]
+    \inst q24, q25, [reg_xs, #(FPSTATE_REGS_OFFSET + 12 * 32)]
+    \inst q26, q27, [reg_xs, #(FPSTATE_REGS_OFFSET + 13 * 32)]
+    \inst q28, q29, [reg_xs, #(FPSTATE_REGS_OFFSET + 14 * 32)]
+    \inst q30, q31, [reg_xs, #(FPSTATE_REGS_OFFSET + 15 * 32)]
+.ifc "\inst", "ldp"
+    // Match fpu_asm.S: 32-bit loads zero-extend into reg_xt (x10) before msr.
+    ldr reg_wt, [reg_xs, #FPSTATE_FPCR_OFFSET]
+    msr fpcr, reg_xt
+    ldr reg_wt, [reg_xs, #FPSTATE_FPSR_OFFSET]
+    msr fpsr, reg_xt
+.else
+    // Match fpu_asm.S: 32-bit stores avoid overwriting SVE p_regs at +520.
+    mrs reg_xt, fpcr
+    str reg_wt, [reg_xs, #FPSTATE_FPCR_OFFSET]
+    mrs reg_xt, fpsr
+    str reg_wt, [reg_xs, #FPSTATE_FPSR_OFFSET]
+.endif
 .endm
 
 .macro system_register inst, off, sysreg
@@ -427,7 +467,9 @@ FUNCTION_LABEL(el2_guest_exit)
 
     // Restore floating-point state if it was modified by the guest.
     fp_state stp, GS_FP_STATE
-    fp_state ldp, HS_FP_STATE
+    ldr reg_xs, [reg_xs, #(HS_SYSTEM_STATE + HSS_TPIDR_EL1)]
+    host_fp_state ldp
+    mrs reg_xs, tpidr_el2
 
 .Lfp_done:
     host_system_state ldr, HS_SYSTEM_STATE
@@ -482,10 +524,12 @@ FUNCTION_LABEL(el2_fp_enter)
     msr esr_el2, xzr
     isb
 
-    // Load El2State from tpidr_el2.
+    // Save host FP/SIMD state into current_thread->arch.fpstate (regs, fpcr,
+    // and fpsr only) and load guest FP/SIMD state from El2State.
     mrs reg_xs, tpidr_el2
-
-    fp_state stp, HS_FP_STATE
+    ldr reg_xs, [reg_xs, #(HS_SYSTEM_STATE + HSS_TPIDR_EL1)]
+    host_fp_state stp
+    mrs reg_xs, tpidr_el2
     fp_state ldp, GS_FP_STATE
 
     // Return to guest.

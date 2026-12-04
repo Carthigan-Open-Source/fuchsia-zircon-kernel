@@ -118,8 +118,10 @@ pub(super) unsafe fn thread_arch_const(thread: *const Thread) -> *const ArchThre
 /// Access it a field at a time: the thread's CPU may read other fields, such as `stack_guard` and
 /// `current_percpu_ptr` through TPIDR_EL1, while the guard lives. Other code writes a thread's
 /// `arch_thread` only under its lock, except for the thread's own lock-free writes on user mode
-/// entry and return, in user copies, and to its EL0 thread pointers, which it makes only while it
-/// runs user code or is about to.
+/// entry and return, in user copies, to its EL0 thread pointers (which it makes only while it runs
+/// user code or is about to), and in `arm64_el2_enter` (`arch/arm64/hypervisor/el2.S`), which
+/// temporarily reuses the running thread's `fpstate` (`regs`, `fpcr`, and `fpsr` only, never
+/// `p_regs` or `ffr`) while preemption is disabled and `DAIF = 0xf`.
 pub(super) fn locked_thread_arch(guard: &ThreadLockGuard<'_>) -> *mut ArchThread {
     // SAFETY: `ThreadLockGuard::target`'s contract keeps the thread live while `guard` lives, and
     // `thread_arch` only offsets the pointer.
@@ -506,8 +508,9 @@ pub unsafe fn arch_context_switch(oldthread: *mut Thread, newthread: *mut Thread
     // SAFETY: The caller guarantees `oldthread` is valid and holds its lock with no conflicting
     // `ChainLockProof` or live borrow of `oldthread`'s lock-protected state.
     if unsafe { !is_user_state_saved_locked(oldthread) } {
-        // SAFETY: The caller guarantees both threads and holds their locks. `oldthread` is
-        // running, so the user registers hold its state.
+        // SAFETY: The caller guarantees both threads, holds their locks, and guarantees
+        // `oldthread` is the calling CPU's current thread (so the user registers hold its state)
+        // and `newthread` is not running on any CPU.
         unsafe {
             arm64_fpu_context_switch(oldthread, newthread);
             arm64_tpidr_save_state(oldthread);
@@ -533,7 +536,8 @@ pub unsafe fn arch_context_switch(oldthread: *mut Thread, newthread: *mut Thread
         // 3. We want an extra layer of security - If we make a mistake and don't properly restore
         // the state before returning we might expose one thread's register state to another
         // thread.  By restoring early, that's less likely to happen (think belt and suspenders).
-        // SAFETY: The caller guarantees `newthread` and holds its lock.
+        // SAFETY: The caller guarantees `newthread`, holds its lock, and guarantees `newthread` is
+        // not running on any CPU.
         unsafe {
             arm64_fpu_restore_state(newthread);
             arm64_tpidr_restore_state(newthread);

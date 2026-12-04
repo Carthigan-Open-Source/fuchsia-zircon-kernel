@@ -76,6 +76,14 @@ unsafe extern "C" {
     ///   enabled, interrupts and preemption disabled, `VBAR_EL2` expected to restore to
     ///   `arm64_el1_exception`, `SP_EL0` safe to zero on exit, and `HCR_EL2` expected to restore
     ///   to `HCR_EL2_RW | HCR_EL2_E2H | HCR_EL2_TGE`.
+    /// - `TPIDR_EL1` points to the live calling thread's 16-byte-aligned, wired
+    ///   `arch_thread::thread_pointer_location`, and no other code concurrently accesses
+    ///   `current_thread->arch.fpstate` during the call (upheld while `AutoGich` keeps interrupts
+    ///   and preemption disabled and `arm64_el2_enter` masks `DAIF = 0xf`, since context switches
+    ///   cannot run and debugger accesses require the thread to be suspended or in an exception).
+    ///   On a guest FP trap, `el2.S` temporarily reuses `current_thread->arch.fpstate`'s `regs`,
+    ///   `fpcr`, and `fpsr` fields (never `p_regs` or `ffr`) and restores hardware FP registers
+    ///   before returning.
     /// - `state` is non-null, `align_of::<El2State>()`-aligned (at least 16-byte aligned for
     ///   `ldp`/`stp q0, q1` in `el2.S`), points to `size_of::<El2State>()` bytes within a single
     ///   live allocation valid for reads and writes containing a valid, initialized [`El2State`]
@@ -1186,8 +1194,10 @@ impl Vcpu {
                 // SAFETY: `self.guest` was created via `Guest::create` (whose `# Safety-usable
                 // invariant` guarantees `El2CpuState` is active with `VTCR_EL2` configured and
                 // EL2 with `FEAT_VHE`), we are in the normal Zircon EL2h kernel environment
-                // with interrupts and preemption disabled via `_auto_gich`, `vttbr` is valid
-                // for the live `guest`, `hcr` starts at `INITIAL_HCR` and preserves
+                // with interrupts and preemption disabled via `_auto_gich` (so `TPIDR_EL1` points
+                // to the live current thread's wired `arch_thread`, and no context switch or
+                // debugger access can concurrently touch `current_thread->arch.fpstate`), `vttbr`
+                // is valid for the live `guest`, `hcr` starts at `INITIAL_HCR` and preserves
                 // `HCR_EL2.{E2H,TGE,RW,VM}` across `vmexit_handler` (per `vmexit_handler`'s
                 // safety postconditions), `spsr_el2` encodes a valid lower AArch64 exception
                 // level (`EL0t`, `EL1t`, or `EL1h`, initialized in `Vcpu::create` and preserved

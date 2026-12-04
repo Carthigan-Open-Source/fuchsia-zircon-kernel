@@ -11,6 +11,7 @@
 #define CURRENT_PERCPU_PTR_OFFSET 16
 #define CURRENT_SCSP_OFFSET 24
 #define CURRENT_MDSCR_OFFSET 56
+#define CURRENT_FPSTATE_OFFSET 64
 
 // Offsets of the fields of struct fpstate.
 #define FPSTATE_REGS_OFFSET 0
@@ -113,6 +114,11 @@ static_assert(thread_pointer_offsetof(current_percpu_ptr) == CURRENT_PERCPU_PTR_
               "per cpu ptr offset in wrong place");
 static_assert(thread_pointer_offsetof(mdscr_el1) == CURRENT_MDSCR_OFFSET,
               "mdscr_el1 offset in wrong place");
+static_assert(thread_pointer_offsetof(fpstate) == CURRENT_FPSTATE_OFFSET,
+              "fpstate offset in wrong place");
+static_assert(alignof(struct arch_thread) >= 16 &&
+                  (offsetof(struct arch_thread, fpstate) % 16) == 0,
+              "fpstate is not 16-byte aligned in arch_thread");
 static_assert(thread_pointer_offsetof(shadow_call_sp) == CURRENT_SCSP_OFFSET,
               "shadow call stack pointer offset in wrong place");
 static_assert(CURRENT_SCSP_OFFSET == CURRENT_PERCPU_PTR_OFFSET + 8,

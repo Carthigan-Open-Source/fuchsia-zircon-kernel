@@ -81,8 +81,7 @@
 // to host_state.x, and not relative to El2State.
 #define HS_X(num)           ((num) * 8)
 #define HS_NUM_REGS         13
-#define HS_FP_STATE         (HS_XREGS + HS_X(HS_NUM_REGS) + 8)
-#define HS_SYSTEM_STATE     (HS_FP_STATE + FS_FPCR + 8)
+#define HS_SYSTEM_STATE     (HS_XREGS + HS_X(HS_NUM_REGS))
 
 #define IS_NUM_APRS         0
 #define IS_NUM_LRS          (IS_NUM_APRS + 1)
@@ -169,7 +168,6 @@ struct HostState {
   // We only save X18..X30 from the host, as the host is making an explicit
   // call into the hypervisor, and therefore is saving the rest of its state.
   uint64_t x[HS_NUM_REGS];
-  FpState fp_state;
   HostSystemState system_state;
 };
 
@@ -195,7 +193,6 @@ struct El2State {
 static_assert(GS_FP_STATE < 4096);
 static_assert(GS_SYSTEM_STATE < 4096);
 static_assert(HS_XREGS < 4096);
-static_assert(HS_FP_STATE < 4096);
 static_assert(HS_SYSTEM_STATE < 4096);
 
 static_assert(offsetof(FpState, q) == FS_Q0);
@@ -253,8 +250,6 @@ static_assert(offsetof(El2State, guest_state.hpfar_el2) == GS_HPFAR_EL2);
 static_assert(offsetof(El2State, host_state.x) == HS_XREGS);
 static_assert(offsetof(El2State, host_state.x[HS_NUM_REGS - 1]) ==
               HS_XREGS + HS_X(HS_NUM_REGS - 1));
-static_assert(offsetof(El2State, host_state.fp_state) == HS_FP_STATE);
-static_assert(offsetof(El2State, host_state.fp_state.q) == HS_FP_STATE + FS_Q0);
 static_assert(offsetof(El2State, host_state.system_state) == HS_SYSTEM_STATE);
 
 static_assert(offsetof(IchState, num_aprs) == IS_NUM_APRS);
@@ -280,7 +275,6 @@ static constexpr size_t kGsFarEl2Offset = GS_FAR_EL2;
 static constexpr size_t kGsHpfarEl2Offset = GS_HPFAR_EL2;
 static constexpr size_t kGsVmpidrEl2Offset = GS_VMPIDR_EL2;
 static constexpr size_t kHsXregsOffset = HS_XREGS;
-static constexpr size_t kHsFpStateOffset = HS_FP_STATE;
 static constexpr size_t kHsSystemStateOffset = HS_SYSTEM_STATE;
 static constexpr size_t kIsLr0Offset = IS_LR0;
 
