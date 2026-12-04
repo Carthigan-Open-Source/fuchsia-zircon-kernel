@@ -1427,11 +1427,14 @@ class ArmDevicetreeSmmuItem : public DevicetreeItemBase<ArmDevicetreeSmmuItem, 3
   // What an interrupt of an SMMU is in its driver configuration, from what the interrupt
   // controller's binding says of it. SMMU interrupts are SPIs; anything else, or anything the
   // controller's binding could not make sense of, is the invalid interrupt (number zero).
+  // Shared with the SMMUv3 item.
   static zbi_dcfg_arm_smmu_irq_t ToSmmuIrq(const DevicetreeIrqResolver::IrqConfig& config);
 
  private:
-  // Performs the per-node scan bookkeeping: checks that `item` has its allocator, tries to resolve
-  // any pending
+  friend class ArmDevicetreeSmmuV3Item;
+
+  // Performs the per-node scan bookkeeping shared by `ArmDevicetreeSmmuItem` and
+  // `ArmDevicetreeSmmuV3Item`: checks that `item` has its allocator, tries to resolve any pending
   // interrupt controllers at `decoder`, and stops once all SMMUs and pending interrupt controllers
   // have been processed. Returns `std::nullopt` when `OnNode` should inspect `decoder` as a
   // candidate SMMU node.
@@ -1495,6 +1498,62 @@ class ArmDevicetreeSmmuItem : public DevicetreeItemBase<ArmDevicetreeSmmuItem, 3
   std::span<zbi_dcfg_arm_smmu_v2_driver_t> data_;
   // One per entry of `data_`: its "interrupts", until they have been resolved.
   std::span<DevicetreeIrqResolver> irq_resolvers_;
+  uint32_t unresolved_irqs_{0};
+  uint32_t pass_cnt_{0};
+  uint32_t smmu_cnt_{0};
+};
+
+// Reference: https://www.kernel.org/doc/Documentation/devicetree/bindings/iommu/arm,smmu-v3.yaml
+//
+// Parses the following properties of an "arm,smmu-v3" node whose "status" is okay (a node which
+// is disabled is not handed to the kernel at all):
+//
+//   * "reg": the register frame.
+//   * "interrupts" and "interrupt-names": the "eventq" and "gerror" interrupts, or a single
+//     "combined" one. The "priq" and "cmdq-sync" interrupts are not used. Resolved through the
+//     node's interrupt controller.
+class ArmDevicetreeSmmuV3Item : public DevicetreeItemBase<ArmDevicetreeSmmuV3Item, 3>,
+                                public ItemBase {
+ public:
+  static constexpr auto kCompatibleDevices = std::to_array({
+      "arm,smmu-v3",
+  });
+
+  template <typename Shim>
+  void Init(const Shim& shim) {
+    DevicetreeItemBase::Init(shim);
+    allocator_ = &shim.allocator();
+    mmio_observer_ = &shim.mmio_observer();
+  }
+
+  devicetree::ScanState OnNode(const devicetree::NodePath& path,
+                               const devicetree::PropertyDecoder& decoder);
+  devicetree::ScanState OnScan();
+
+  constexpr size_t size_bytes() const { return ItemSize(data_.size_bytes()); }
+  fit::result<DataZbi::Error> AppendItems(DataZbi& zbi) const;
+
+  constexpr std::span<zbi_dcfg_arm_smmu_v3_driver_t> items() const { return data_; }
+
+ private:
+  friend class ArmDevicetreeSmmuItem;
+
+  // The "interrupts" of an SMMU and their names, until the interrupts have been resolved.
+  struct PendingIrqs {
+    DevicetreeIrqResolver resolver;
+    devicetree::ByteView names;
+  };
+
+  // Tries, at the node `decoder` is for, to find the interrupt controller of each SMMU which is
+  // still waiting for one, and fills in the interrupts of those it finds it for.
+  void ResolvePendingIrqs(const devicetree::PropertyDecoder& decoder);
+  void SetIrqs(size_t index);
+
+  const Allocator* allocator_{nullptr};
+  const DevicetreeBootShimMmioObserver* mmio_observer_{nullptr};
+  std::span<zbi_dcfg_arm_smmu_v3_driver_t> data_;
+  // One per entry of `data_`.
+  std::span<PendingIrqs> pending_irqs_;
   uint32_t unresolved_irqs_{0};
   uint32_t pass_cnt_{0};
   uint32_t smmu_cnt_{0};

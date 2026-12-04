@@ -89,7 +89,8 @@ using Arm64StandardBootShimItems =
                                      boot_shim::ArmDevicetreePsciItem,                    //
                                      boot_shim::ArmDevicetreeQcomRngItem,                 //
                                      boot_shim::ArmDevicetreePsciCpuSuspendItem,          //
-                                     boot_shim::ArmDevicetreeSmmuItem>;
+                                     boot_shim::ArmDevicetreeSmmuItem,                    //
+                                     boot_shim::ArmDevicetreeSmmuV3Item>;
 
 // Accessor obtaining the boot hart ID, RISCV only.
 struct BootHartIdGetter {
