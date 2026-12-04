@@ -642,6 +642,90 @@ mod ktest_suite {
     fn hardware() {
         unittest::assert_true!(super::test_v3_hardware());
     }
+
+    /// Exercises `Iommu` bind, BTI creation, suspend, and resume on SMMUv3.
+    #[test]
+    fn iommu_dispatch() {
+        use debug::dprintf;
+        use zx_status::Status;
+
+        use super::super::smmu::SmmuV3;
+        use crate::iommu::{Bti, Iommu};
+
+        struct IommuBindGuard(Iommu);
+        impl Drop for IommuBindGuard {
+            fn drop(&mut self) {
+                self.0.on_dispatcher_destroyed();
+            }
+        }
+
+        struct GenericBtiGuard(Bti);
+        impl Drop for GenericBtiGuard {
+            fn drop(&mut self) {
+                self.0.release_quarantine();
+                self.0.on_dispatcher_zero_handles();
+            }
+        }
+
+        struct SuspendGuard<'a> {
+            iommu: &'a Iommu,
+            suspended: bool,
+        }
+        impl Drop for SuspendGuard<'_> {
+            fn drop(&mut self) {
+                if self.suspended {
+                    let _ = self.iommu.resume();
+                }
+            }
+        }
+
+        unittest::assert_err!(
+            Iommu::create(zx_types::ZX_IOMMU_TYPE_ARM_SMMU, &[0u8; 7]),
+            Status::INVALID_ARGS
+        );
+
+        let Some(smmu) = SmmuV3::find_unbound_unclaimed_for_test() else {
+            dprintf!(INFO, "No usable SMMUv3 instance; skipping Iommu dispatch test.\n");
+            return true;
+        };
+        // `find_unbound_unclaimed_for_test()` requires `bti_list().is_empty()`, which already
+        // excludes instances with adopted handoff streams.
+
+        let base = smmu.phys_reg_base();
+        let desc = base.to_ne_bytes();
+        let iommu = unittest::unwrap_ok!(Iommu::create(zx_types::ZX_IOMMU_TYPE_ARM_SMMU, &desc));
+        let iommu_guard = IommuBindGuard(iommu);
+
+        unittest::assert_err!(
+            Iommu::create(zx_types::ZX_IOMMU_TYPE_ARM_SMMU, &desc),
+            Status::ALREADY_BOUND
+        );
+
+        let top: u64 = 1u64 << smmu.sid_bits();
+        unittest::assert_ge!(top, 1);
+        let single_id = top - 1;
+        let bti = unittest::unwrap_ok!(iommu_guard.0.create_bti(single_id));
+        let bti_guard = GenericBtiGuard(bti);
+
+        {
+            let iommu_ref = &iommu_guard.0;
+            let mut suspend_guard = SuspendGuard { iommu: iommu_ref, suspended: false };
+            unittest::assert_ok!(iommu_ref.suspend());
+            suspend_guard.suspended = true;
+            unittest::assert_ok!(iommu_ref.suspend());
+            let resume_res = iommu_ref.resume();
+            suspend_guard.suspended = resume_res.is_err();
+            unittest::assert_ok!(resume_res);
+            unittest::assert_err!(iommu_ref.resume(), Status::BAD_STATE);
+        }
+
+        drop(bti_guard);
+        drop(iommu_guard);
+
+        let iommu_again =
+            unittest::unwrap_ok!(Iommu::create(zx_types::ZX_IOMMU_TYPE_ARM_SMMU, &desc));
+        let _iommu_guard_again = IommuBindGuard(iommu_again);
+    }
 }
 
 /// Exercises the driver against whatever SMMUv3 the machine actually has: creates BTIs, pins

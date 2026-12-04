@@ -914,12 +914,8 @@ impl SmmuV3 {
         drop(target);
     }
 
-    /// Returns an SMMUv3 instance which is powered (`PowerState::On`), in use (not `Disabled`),
-    /// has no active BTIs, and has not been handed to user mode, claiming `user_mode_bound` on it.
-    /// The caller must call [`Self::unbind_user_mode`] when finished. For the in-kernel hardware
-    /// test.
     #[cfg(ktest)]
-    pub(crate) fn find_unbound_for_test() -> Option<RefPtr<Self>> {
+    fn find_unbound_for_test_inner(claim: bool) -> Option<RefPtr<Self>> {
         ksync::lock!(let mut instance_guard = SmmuV3InstanceLock::lock());
         for smmu in INSTANCES.get_mut(instance_guard.as_mut().token_mut()).iter() {
             if smmu.op_mode() == ArmSmmuMode::Disabled {
@@ -931,11 +927,33 @@ impl SmmuV3 {
             }
             ksync::lock!(let mut guard = smmu.lock_lock());
             if !*guard.user_mode_bound() && guard.bti_list().is_empty() {
-                *guard.as_mut().user_mode_bound_mut() = true;
+                if claim {
+                    *guard.as_mut().user_mode_bound_mut() = true;
+                }
                 return Some(RefPtr::from_ref(smmu));
             }
         }
         None
+    }
+
+    /// Returns an SMMUv3 instance which is powered (`PowerState::On`), in use (not `Disabled`),
+    /// has no active BTIs, and has not been handed to user mode, claiming `user_mode_bound` on it.
+    /// The caller must call [`Self::unbind_user_mode`] when finished. For the in-kernel hardware
+    /// test.
+    #[cfg(ktest)]
+    pub(crate) fn find_unbound_for_test() -> Option<RefPtr<Self>> {
+        Self::find_unbound_for_test_inner(true)
+    }
+
+    /// Returns an SMMUv3 instance matching [`Self::find_unbound_for_test`]'s filters without
+    /// claiming `user_mode_bound`, so a test can bind it through `crate::iommu::Iommu::create`.
+    ///
+    /// Note that this drops all locks without setting `user_mode_bound = true`, so it does not
+    /// provide exclusive ownership across the call boundary; it assumes early-boot `ktest`
+    /// execution before userspace can concurrently bind the SMMU.
+    #[cfg(ktest)]
+    pub(crate) fn find_unbound_unclaimed_for_test() -> Option<RefPtr<Self>> {
+        Self::find_unbound_for_test_inner(false)
     }
 
     /// Shuts down every remaining BTI, disables the hardware, and unregisters interrupts, so
