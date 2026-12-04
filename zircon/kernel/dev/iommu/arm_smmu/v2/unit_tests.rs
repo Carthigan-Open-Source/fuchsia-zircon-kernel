@@ -19,7 +19,7 @@
 
 use debug::dprintf;
 #[cfg(ktest)]
-use fbl::RefPtr;
+use fbl::{NameArray, RefPtr};
 use zx_status::Status;
 
 use super::context_bank::{INVALIDATE_ALL_PAGE_COUNT_THRESHOLD, UNUSED_ASID};
@@ -40,7 +40,7 @@ use crate::arm_smmu::common::{
 #[cfg(ktest)]
 use crate::arm_smmu::common::{
     BtiPageLeakReason, IOMMU_FLAG_PERM_READ, IOMMU_FLAG_PERM_WRITE, RequireContiguousMapping,
-    SmmuPinnedVmo, ZX_MAX_NAME_LEN,
+    SmmuPinnedVmo,
 };
 #[cfg(ktest)]
 use crate::iommu::{
@@ -1148,9 +1148,7 @@ fn make_expected_warning(
     pages: u64,
     vmos: usize,
 ) -> CapturedQuarantineWarning {
-    let mut bti_name = [0u8; ZX_MAX_NAME_LEN];
-    bti_name[..name.len()].copy_from_slice(name);
-    CapturedQuarantineWarning { bti_id, bti_name, reason, pages, vmos }
+    CapturedQuarantineWarning { bti_id, bti_name: NameArray::from_bytes(name), reason, pages, vmos }
 }
 
 /// Verifies that no quarantine warnings have been emitted since the previous check.

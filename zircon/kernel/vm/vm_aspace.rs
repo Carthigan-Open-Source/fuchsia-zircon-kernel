@@ -11,7 +11,7 @@ use super::arch_vm_aspace::{
 };
 use super::attribution::{AttributionCounts, FractionalBytes};
 use super::fault::flag as pf_flag;
-use super::name::{name_or_unnamed, name_to_c_buf};
+use super::name::name_or_unnamed;
 use super::page_source::MultiPageRequest;
 use super::vm::vm_ktrace_duration;
 use super::vm_address_region::{
@@ -39,7 +39,7 @@ use crate::vm::pmm;
 use ::page as kernel_page;
 use boot_options::BootOptions;
 use core::cell::Cell;
-use core::ffi::{CStr, c_char, c_void};
+use core::ffi::{c_char, c_void};
 use core::hint;
 use core::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
@@ -48,7 +48,7 @@ use core::sync::atomic::{AtomicI64, Ordering};
 use debug::ltracef;
 use fbl::{
     Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount,
-    Recyclable, RefCounted, RefPtr, UninitRecyclable,
+    NameArray, Recyclable, RefCounted, RefPtr, UninitRecyclable,
 };
 use kalloc::AllocError;
 use kprint::kprintln;
@@ -250,10 +250,8 @@ pub struct VmAspace {
     #[guarded_by(lock)]
     last_fault: Option<NonNull<VmMapping>>,
 
-    /// # Safety
-    ///
-    /// Always contains a NUL byte and is never mutated after initialization.
-    name: [u8; ZX_MAX_NAME_LEN],
+    /// Never mutated after initialization.
+    name: NameArray<ZX_MAX_NAME_LEN>,
 
     type_: Type,
 
@@ -355,7 +353,7 @@ unsafe impl Recyclable for VmAspace {
             // it is erased from the list, which this shared reference does not conflict with.
             let aspace = unsafe { ptr.as_ref() };
             aspace.canary.assert();
-            ltracef!("{:p} '{}'\n", aspace, zr::from_utf8_lossy(aspace.name_ptr().to_bytes()));
+            ltracef!("{:p} '{}'\n", aspace, aspace.name());
 
             // pop it out of the global aspace list
             aspace.aspaces_list_erase();
@@ -567,7 +565,7 @@ impl VmAspace {
             root_vmar: KCell::new(None),
             lock <- KMutex::init(),
             last_fault: KCell::new(None),
-            name: name_to_c_buf(name),
+            name: NameArray::from_bytes(name),
             type_,
             aspace_destroyed: KCell::new(false),
             pt_harvest_since_active: KCell::new(Cell::new(0)),
@@ -588,7 +586,7 @@ impl VmAspace {
 
     #[inline]
     fn trace_new(&self) {
-        ltracef!("{:p} '{}'\n", self, zr::from_utf8_lossy(self.name_ptr().to_bytes()));
+        ltracef!("{:p} '{}'\n", self, self.name());
     }
 
     /// Returns a pointer to the address space `this` refers to.
@@ -829,7 +827,7 @@ impl VmAspace {
     unsafe fn init(this: &RefPtr<Self>, share_opt: ShareOpt) -> Result<(), Status> {
         this.canary.assert();
 
-        ltracef!("{:p} '{}'\n", &**this, zr::from_utf8_lossy(this.name_ptr().to_bytes()));
+        ltracef!("{:p} '{}'\n", &**this, this.name());
 
         // initialize the architecturally specific part
         // SAFETY: The arch aspace was just constructed, has not been initialized and is not
@@ -904,7 +902,7 @@ impl VmAspace {
     /// Panics if called on the kernel address space.
     pub fn destroy(&self) -> Result<(), Status> {
         self.canary.assert();
-        ltracef!("{:p} '{}'\n", self, zr::from_utf8_lossy(self.name_ptr().to_bytes()));
+        ltracef!("{:p} '{}'\n", self, self.name());
         // The root VMAR of `KERNEL_ASPACE` is the static `KERNEL_ROOT_VMAR`, which must never be
         // destroyed.
         assert!(!ptr::eq(self, KERNEL_ASPACE.as_ptr()));
@@ -953,9 +951,9 @@ impl VmAspace {
         self.size
     }
 
-    pub fn name_ptr(&self) -> &CStr {
-        // SAFETY: `name` holds a NUL within its bounds.
-        unsafe { CStr::from_ptr(self.name.as_ptr().cast()) }
+    /// Returns the name of this address space.
+    pub fn name(&self) -> &NameArray<ZX_MAX_NAME_LEN> {
+        &self.name
     }
 
     /// Returns a reference to the architecturally specific part of the address space
@@ -1147,7 +1145,7 @@ impl VmAspace {
             self.size(),
             self.type_ as u32,
             self.ref_count().ref_count_debug(),
-            self.name_ptr(),
+            self.name(),
             *guard.aspace_destroyed() as i32
         );
 

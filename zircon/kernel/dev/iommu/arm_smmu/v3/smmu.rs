@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use debug::dprintf;
 use fbl::{
     DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
-    Recyclable, RefPtr, TrackingSize, pin_make_ref_counted,
+    NameArray, Recyclable, RefPtr, TrackingSize, pin_make_ref_counted,
 };
 #[cfg(is_kernel)]
 use ksync::KMutexGuard;
@@ -427,8 +427,7 @@ pub(crate) struct IrqVector {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SmmuInitState {
     /// Stashed debug name formatted during initialization.
-    pub(crate) name_buf: [u8; 32],
-    pub(crate) name_len: usize,
+    name: NameArray<32>,
     /// Operating mode determined during init from boot options.
     pub(crate) op_mode: ArmSmmuMode,
     /// Register Page 0 and Page 1.
@@ -626,26 +625,10 @@ extern "C" fn irq_thunk(cookie: *mut c_void) {
 }
 
 impl SmmuV3 {
-    fn format_smmu_name(phys_reg_base: u64) -> ([u8; 32], usize) {
-        let mut buf = [0u8; 32];
-        let prefix = b"SMMUv3@0x";
-        buf[..prefix.len()].copy_from_slice(prefix);
-        let mut pos = prefix.len();
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-
-        // Format "SMMUv3@0x<phys_reg_base>" with at least 8 lowercase hex digits, or
-        // more if `phys_reg_base > 0xffff_ffff`.
-        let top_nibble = if phys_reg_base > 0xffff_ffff {
-            (64 - phys_reg_base.leading_zeros()).div_ceil(4) as usize
-        } else {
-            8usize
-        };
-        for i in (0..top_nibble).rev() {
-            let nib = ((phys_reg_base >> (i * 4)) & 0xf) as usize;
-            buf[pos] = HEX[nib];
-            pos += 1;
-        }
-        (buf, pos)
+    /// Formats the debug name of the instance at `phys_reg_base`.
+    fn format_smmu_name(phys_reg_base: u64) -> NameArray<32> {
+        // The name has at least 8 lowercase hex digits, or more if `phys_reg_base > 0xffff_ffff`.
+        NameArray::from_fmt(format_args!("SMMUv3@0x{phys_reg_base:08x}"))
     }
 
     #[inline]
@@ -664,10 +647,7 @@ impl SmmuV3 {
     /// Returns the human-readable instance name (e.g. `"SMMUv3@0x09050000"`).
     #[inline]
     pub fn name(&self) -> &str {
-        let st = self.init_state();
-        // SAFETY: `name_buf[..name_len]` is initialized with ASCII characters in
-        // `format_smmu_name`.
-        unsafe { core::str::from_utf8_unchecked(&st.name_buf[..st.name_len]) }
+        self.init_state().name.as_str().unwrap_or("")
     }
 
     /// Returns the physical base address of this SMMU's register frame.
@@ -1367,7 +1347,7 @@ impl SmmuV3 {
     ///
     /// `self` must not yet be published to `INSTANCES`, and the caller must hold `self.lock`.
     unsafe fn init_software(&self, config: &DcfgArmSmmuV3Driver) -> Result<(), Status> {
-        let (name_buf, name_len) = Self::format_smmu_name(self.phys_reg_base);
+        let name = Self::format_smmu_name(self.phys_reg_base);
         let op_mode = SmmuEnv::boot_option_smmu_mode(Some(self.phys_reg_base));
 
         if !self.phys_reg_base.is_multiple_of(8) {
@@ -1432,8 +1412,7 @@ impl SmmuV3 {
         // SAFETY: `self` has not been published yet and the caller holds `self.lock`.
         unsafe {
             let st = &mut *self.init_state.get();
-            st.name_buf = name_buf;
-            st.name_len = name_len;
+            st.name = name;
             st.op_mode = op_mode;
             st.page0 = page0;
             st.page1 = page1;

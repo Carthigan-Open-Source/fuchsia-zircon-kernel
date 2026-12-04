@@ -25,6 +25,7 @@ rustc_library("fbl") {
     "src/intrusive_container_test_support.rs",
     "src/lib.rs",
     "src/name.rs",
+    "src/name_array.rs",
     "src/opaque_ref_counted.rs",
     "src/packed_pointer.rs",
     "src/ptr_traits.rs",
@@ -50,6 +51,7 @@ rustc_library("fbl") {
   deps = [
     "fbl-macros",
     "//src/lib/kalloc",
+    "//src/lib/kprint",
     "//src/lib/ksync",
     "//src/lib/zr",
     "//third_party/rust_crates:pin-init",

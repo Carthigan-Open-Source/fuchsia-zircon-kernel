@@ -6,6 +6,8 @@
 
 use core::fmt;
 use debug::{driver_oops, driver_warn};
+#[cfg(all(ktest, target_arch = "aarch64"))]
+use fbl::NameArray;
 use zx_types::{ZX_MAX_NAME_LEN, zx_koid_t};
 
 use super::escaped_name::EscapedName;
@@ -53,7 +55,7 @@ const MAX_CAPTURED_QUARANTINE_WARNINGS: usize = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CapturedQuarantineWarning {
     pub(crate) bti_id: u64,
-    pub(crate) bti_name: [u8; ZX_MAX_NAME_LEN],
+    pub(crate) bti_name: NameArray<ZX_MAX_NAME_LEN>,
     pub(crate) reason: BtiPageLeakReason,
     pub(crate) pages: u64,
     pub(crate) vmos: usize,
@@ -218,14 +220,10 @@ pub fn print_quarantine_warning(
                 return false;
             }
             if cap.len < MAX_CAPTURED_QUARANTINE_WARNINGS {
-                let mut name = [0u8; ZX_MAX_NAME_LEN];
-                let raw = EscapedName::new(bti_name).as_bytes();
-                let copy_len = raw.len().min(ZX_MAX_NAME_LEN - 1);
-                name[..copy_len].copy_from_slice(&raw[..copy_len]);
                 let idx = (cap.head + cap.len) % MAX_CAPTURED_QUARANTINE_WARNINGS;
                 cap.entries[idx] = Some(CapturedQuarantineWarning {
                     bti_id,
-                    bti_name: name,
+                    bti_name: NameArray::from_bytes(bti_name),
                     reason,
                     pages: total_leaked_pages,
                     vmos: total_leaked_vmos,

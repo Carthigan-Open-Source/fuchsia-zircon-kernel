@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use debug::dprintf;
 use fbl::{
     Array, DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
-    Recyclable, RefPtr, TrackingSize, pin_make_ref_counted,
+    NameArray, Recyclable, RefPtr, TrackingSize, pin_make_ref_counted,
 };
 #[cfg(is_kernel)]
 use ksync::KMutexGuard;
@@ -570,8 +570,7 @@ impl ActlrDiffSummary {
 #[derive(Debug, Default)]
 pub(crate) struct SmmuInitState {
     /// Stashed debug name formatted during initialization.
-    pub(crate) name_buf: [u8; 32],
-    pub(crate) name_len: usize,
+    pub(super) name: NameArray<32>,
     /// Operating mode determined during init from boot options and hardware capabilities.
     pub(crate) op_mode: ArmSmmuMode,
     /// Whether the boot data identified this instance as an Arm CoreLink MMU-500-family SMMUv2
@@ -885,26 +884,10 @@ impl IrqVectorEntry for ContextIrqVector {
 }
 
 impl SmmuV2 {
-    fn format_smmu_name(phys_reg_base: u64) -> ([u8; 32], usize) {
-        let mut buf = [0u8; 32];
-        let prefix = b"SMMU@0x";
-        buf[..prefix.len()].copy_from_slice(prefix);
-        let mut pos = prefix.len();
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-
-        // Format "SMMU@0x<phys_reg_base>" with at least 8 lowercase hex digits, or
-        // more if `phys_reg_base > 0xffff_ffff`.
-        let top_nibble = if phys_reg_base > 0xffff_ffff {
-            (64 - phys_reg_base.leading_zeros()).div_ceil(4) as usize
-        } else {
-            8usize
-        };
-        for i in (0..top_nibble).rev() {
-            let nib = ((phys_reg_base >> (i * 4)) & 0xf) as usize;
-            buf[pos] = HEX[nib];
-            pos += 1;
-        }
-        (buf, pos)
+    /// Formats the debug name of the instance at `phys_reg_base`.
+    fn format_smmu_name(phys_reg_base: u64) -> NameArray<32> {
+        // The name has at least 8 lowercase hex digits, or more if `phys_reg_base > 0xffff_ffff`.
+        NameArray::from_fmt(format_args!("SMMU@0x{phys_reg_base:08x}"))
     }
 
     #[inline]
@@ -962,10 +945,7 @@ impl SmmuV2 {
     /// Returns the human-readable instance name (e.g. `"SMMU@0x09000000"`).
     #[inline]
     pub fn name(&self) -> &str {
-        let st = self.init_state();
-        // SAFETY: `name_buf[..name_len]` is initialized with ASCII characters in
-        // `format_smmu_name`.
-        unsafe { core::str::from_utf8_unchecked(&st.name_buf[..st.name_len]) }
+        self.init_state().name.as_str().unwrap_or("")
     }
 
     /// Returns the physical MMIO base address of this SMMU instance.
@@ -1237,7 +1217,7 @@ impl SmmuV2 {
             )
         };
 
-        let (name_buf, name_len) = Self::format_smmu_name(phys_reg_base);
+        let name = Self::format_smmu_name(phys_reg_base);
         let mut idr0 = Idr0::from_value(0);
         // Stage-1 translation + stream matching, 15-bit StreamIDs, 1 global fault IRQ.
         idr0.set_s1ts(1)
@@ -1256,8 +1236,7 @@ impl SmmuV2 {
         idr7.set_major(2).set_minor(0);
 
         let init_state = SmmuInitState {
-            name_buf,
-            name_len,
+            name,
             op_mode,
             is_mmu500: false,
             num_context_banks_override: 0,
@@ -1644,7 +1623,7 @@ impl SmmuV2 {
         // when the full frame is unmapped—read-only `Cr0`/`Cr2`, `Smr`/`S2cr`, and ID register
         // accesses, all within the first `0x1000` bytes).
         let gr0_base = unsafe { SmmuMmio::with_size(reg_vaddr, PAGE_SIZE_USIZE) };
-        let (name_buf, name_len) = Self::format_smmu_name(self.phys_reg_base);
+        let name = Self::format_smmu_name(self.phys_reg_base);
 
         // In `Disabled` mode, do not read or write any hardware register at boot (matching SMMUv3
         // and honoring the `kernel.arm64.smmu-mode=disabled` promise that SMMU hardware is ignored,
@@ -1662,8 +1641,7 @@ impl SmmuV2 {
             // SAFETY: `self` has not been published yet and we hold `self.lock`.
             unsafe {
                 let st = &mut *self.init_state.get();
-                st.name_buf = name_buf;
-                st.name_len = name_len;
+                st.name = name;
                 st.op_mode = ArmSmmuMode::Disabled;
                 st.is_mmu500 = is_mmu500;
                 st.num_context_banks_override = config.num_context_banks_override;
@@ -1715,8 +1693,7 @@ impl SmmuV2 {
         // SAFETY: `self` has not been published yet and we hold `self.lock`.
         unsafe {
             let st = &mut *self.init_state.get();
-            st.name_buf = name_buf;
-            st.name_len = name_len;
+            st.name = name;
             st.is_mmu500 = is_mmu500;
             st.num_context_banks_override = config.num_context_banks_override;
             st.gr0_base = gr0_base;
@@ -2942,7 +2919,7 @@ impl SmmuV2 {
     /// formatting and printing the fault report under `FaultBufferLock` and emitting the BTI
     /// fault-mode log lines.
     fn deliver_context_fault(&self, cb_ndx: u32, bti: &RefPtr<SmmuV2Bti>, for_power_off: bool) {
-        let (name_buf, fault, mode_log) = {
+        let (bti_name, fault, mode_log) = {
             ksync::lock!(let mut bti_guard = bti.lock_lock());
             // The bank's registers belong to `bti` only while it still owns `cb_ndx`. If `bti` has
             // been shut down since the interrupt fired, the bank is back in the pool (or reassigned)
@@ -2995,13 +2972,13 @@ impl SmmuV2 {
                 ksync::lock!(let mut irq_guard = self.lock_irq_lock());
                 irq_guard.as_mut().context_irqs_mut()[cb_ndx as usize].consecutive_no_fault = 0;
             }
-            let name_buf = *bti_guard.name();
+            let bti_name = *bti_guard.name();
             let fault = self.take_context_fault(cb_ndx);
             let mode_log = bti.enter_fault_mode_locked(&mut bti_guard);
-            (name_buf, fault, mode_log)
+            (bti_name, fault, mode_log)
         };
 
-        self.report_context_fault(cb_ndx, &fault, Some(SmmuV2Bti::name_display(&name_buf)));
+        self.report_context_fault(cb_ndx, &fault, Some(SmmuV2Bti::name_display(&bti_name)));
         if let Some(ref log) = mode_log {
             SmmuV2Bti::log_fault_mode(self.name(), log);
         }

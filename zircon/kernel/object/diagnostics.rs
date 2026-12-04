@@ -108,13 +108,6 @@ pub trait VmarMapsInfoWriter {
     fn add_offset(&mut self, offset: usize);
 }
 
-fn copy_cstr_to_name(dst: &mut [u8; ZX_MAX_NAME_LEN], src: &CStr) {
-    let bytes = src.to_bytes();
-    let len = bytes.len().min(dst.len() - 1);
-    dst[..len].copy_from_slice(&bytes[..len]);
-    dst[len..].fill(0);
-}
-
 /// Returns the NUL-terminated prefix of a `ZX_MAX_NAME_LEN` name buffer for printing.
 fn c_name(name: &[u8]) -> &CStr {
     CStr::from_bytes_until_nul(name).unwrap_or(c"")
@@ -262,12 +255,14 @@ impl<W: VmarMapsInfoWriter> VmEnumerator for AspaceEnumerator<'_, W> {
         mut guard: Pin<&mut VmAspaceGuard<'_>>,
     ) -> Status {
         if self.available < self.max {
-            let mut entry = zx_info_maps_t::default();
-            copy_cstr_to_name(&mut entry.name, vmar.name());
-            entry.base = vmar.base().0;
-            entry.size = vmar.size();
-            entry.depth = (depth as usize) + self.depth_offset;
-            entry.r#type = ZX_INFO_MAPS_TYPE_VMAR;
+            let entry = zx_info_maps_t {
+                name: vmar.name().into_array(),
+                base: vmar.base().0,
+                size: vmar.size(),
+                depth: (depth as usize) + self.depth_offset,
+                r#type: ZX_INFO_MAPS_TYPE_VMAR,
+                ..Default::default()
+            };
             let available = self.available;
             let writer = &mut *self.writer;
             let mut status = Ok(());
@@ -299,13 +294,14 @@ pub fn get_vm_aspace_maps(
     }
 
     if max > 0 {
-        let mut entry = zx_info_maps_t::default();
-        let name = target_aspace.name_ptr();
-        copy_cstr_to_name(&mut entry.name, name);
-        entry.base = target_aspace.base();
-        entry.size = target_aspace.size();
-        entry.depth = 0;
-        entry.r#type = ZX_INFO_MAPS_TYPE_ASPACE;
+        let entry = zx_info_maps_t {
+            name: target_aspace.name().into_array(),
+            base: target_aspace.base(),
+            size: target_aspace.size(),
+            depth: 0,
+            r#type: ZX_INFO_MAPS_TYPE_ASPACE,
+            ..Default::default()
+        };
         if maps.write(&entry, 0).is_err() {
             return Err(Status::INVALID_ARGS);
         }

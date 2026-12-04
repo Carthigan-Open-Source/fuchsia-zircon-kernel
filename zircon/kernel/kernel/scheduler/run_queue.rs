@@ -1826,7 +1826,9 @@ impl Scheduler {
                 QUEUE,
                 "find_earlier_deadline",
                 "is_oversubscribed" => is_oversubscribed,
-                "contender_name" => unsafe { thread_name(eligible_thread) }.as_str(),
+                "contender_name" => unsafe { thread_name(eligible_thread) }
+                    .as_str()
+                    .unwrap_or("<invalid utf-8>"),
                 "contender_tid" => unsafe { Thread::tid_ptr(eligible_thread) },
                 "contender_finish_delta_ns" => unsafe { (*eligible_state).finish_time } - eligible_time,
                 "contender_start_delta_ns" => eligible_time - unsafe { (*eligible_state).start_time },
@@ -1834,7 +1836,9 @@ impl Scheduler {
                     (*eligible_state).time_slice_ns - (*eligible_state).time_slice_used_ns
                 },
                 "contender_capacity_ns" => unsafe { (*eligible_state).time_slice_ns },
-                "active_name" => unsafe { thread_name(reference_thread) }.as_str(),
+                "active_name" => unsafe { thread_name(reference_thread) }
+                    .as_str()
+                    .unwrap_or("<invalid utf-8>"),
                 "active_tid" => unsafe { Thread::tid_ptr(reference_thread) },
                 "active_finish_delta_ns" => ref_state.finish_time - eligible_time,
                 "active_start_delta_ns" => eligible_time - ref_state.start_time,

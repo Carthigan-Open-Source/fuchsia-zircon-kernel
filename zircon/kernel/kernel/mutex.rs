@@ -18,6 +18,7 @@
 use affine::Round;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
+use core::fmt;
 use core::mem::{MaybeUninit, align_of, size_of};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
@@ -598,13 +599,17 @@ impl Mutex {
         // SAFETY: Best-effort diagnostics on a fatal path: by the safety invariant on `self.val`,
         // a locked mutex records its holder, which stays live while it holds the mutex.
         let holder_name = unsafe { holder.as_ref() }.map(|holder| holder.name());
+        let holder_name: &dyn fmt::Display = match &holder_name {
+            Some(name) => name,
+            None => &"<none>",
+        };
         panic!(
             "~Mutex(): thread {:p} ({}) tried to destroy locked mutex {:p}, locked by {:p} ({})",
             current,
             current.name(),
             self,
             holder,
-            holder_name.as_ref().map_or("<none>", |name| name.as_str()),
+            holder_name,
         );
     }
 
@@ -1455,6 +1460,10 @@ impl Mutex {
         // came from a live `Mutex::val`, whose safety invariant guarantees a non-null holder stays
         // live while it holds the mutex.
         let other_name = unsafe { other_holder.as_ref() }.map(|thread| thread.name());
+        let other_name: &dyn fmt::Display = match &other_name {
+            Some(name) => name,
+            None => &"<none>",
+        };
         panic!(
             "Mutex::ReleaseContendedMutex: consistency check failure.  Thread {:p} ({}) tried to \
              release mutex {:p}.  Expected state ({:x}) != observed state ({:x}).  Other holder \
@@ -1464,7 +1473,7 @@ impl Mutex {
             this,
             expected_state,
             observed_state,
-            other_name.as_ref().map_or("<none>", |name| name.as_str()),
+            other_name,
         );
     }
 

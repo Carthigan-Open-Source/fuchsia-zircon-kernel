@@ -17,7 +17,7 @@ use core::pin::Pin;
 use debug::dprintf;
 use fbl::{
     DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
-    Recyclable, RefPtr, TrackingSize, UniquePtr, pin_make_ref_counted,
+    NameArray, Recyclable, RefPtr, TrackingSize, UniquePtr, pin_make_ref_counted,
 };
 use ksync::{KCell, KMutex};
 use pin_init::{pin_data, pinned_drop};
@@ -108,7 +108,7 @@ pub struct SmmuV3Bti {
     #[guarded_by(lock)]
     pub(crate) smmu: Option<RefPtr<SmmuV3>>,
     #[guarded_by(lock)]
-    pub(crate) name: [u8; ZX_MAX_NAME_LEN],
+    pub(crate) name: NameArray<ZX_MAX_NAME_LEN>,
     // Set once we have said that we will not log this BTI's events any more. Only an adopted
     // BTI gets there; see `handle_event_locked`.
     #[guarded_by(lock)]
@@ -142,11 +142,11 @@ pub(crate) enum DeferredEventLog {
     /// current quarantine epoch).
     None,
     /// First event on an adopted bootloader handoff stream.
-    AdoptedHandoff { name: [u8; ZX_MAX_NAME_LEN] },
+    AdoptedHandoff { name: NameArray<ZX_MAX_NAME_LEN> },
     /// First hardware translation fault logged in the current quarantine epoch.
-    TranslationFault { name: [u8; ZX_MAX_NAME_LEN], entered_fault_mode: bool },
+    TranslationFault { name: NameArray<ZX_MAX_NAME_LEN>, entered_fault_mode: bool },
     /// Non-translation-fault event that aborted all streams of this BTI.
-    AbortedStreams { name: [u8; ZX_MAX_NAME_LEN] },
+    AbortedStreams { name: NameArray<ZX_MAX_NAME_LEN> },
 }
 
 struct BtiTlbInvalidator<'a> {
@@ -251,11 +251,11 @@ impl SmmuV3Bti {
         self.list_node.in_container()
     }
 
-    /// Returns a displayable form of a BTI `name` buffer (up to its first NUL byte).
+    /// Returns a displayable form of a BTI `name`.
     ///
     /// BTI names are arbitrary user-controlled bytes, so they are formatted via [`EscapedName`].
-    pub(crate) fn name_display(name: &[u8; ZX_MAX_NAME_LEN]) -> EscapedName<'_> {
-        EscapedName::new(name)
+    pub(crate) fn name_display(name: &NameArray<ZX_MAX_NAME_LEN>) -> EscapedName<'_> {
+        EscapedName::new(name.as_bytes())
     }
 
     /// Creates a `DeviceAspace` for a translation-mode BTI.
@@ -348,7 +348,7 @@ impl SmmuV3Bti {
             streams: KCell::new(None),
             context: KCell::new(None),
             smmu: KCell::new(Some(RefPtr::from_ref(smmu))),
-            name: KCell::new([0u8; ZX_MAX_NAME_LEN]),
+            name: KCell::new(NameArray::EMPTY),
             events_muted: KCell::new(false),
             translation_fault_logged: KCell::new(false),
         }) {
@@ -880,13 +880,13 @@ impl SmmuV3Bti {
         total_leaked_pages: u64,
         total_leaked_vmos: usize,
     ) {
-        let name_buf = {
+        let bti_name = {
             ksync::lock!(let guard = self.lock_lock());
             *guard.name()
         };
         SmmuEnv::print_quarantine_warning(
             self.bti_id(),
-            &name_buf,
+            bti_name.as_bytes(),
             reason,
             total_leaked_pages,
             total_leaked_vmos,
@@ -981,20 +981,16 @@ impl SmmuV3Bti {
         mode == BtiMode::Fault
     }
 
-    /// Copies the BTI's debug name into `out_name`.
-    pub fn get_name(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) {
+    /// Returns a copy of the BTI's debug name.
+    pub fn get_name(&self) -> NameArray<ZX_MAX_NAME_LEN> {
         ksync::lock!(let guard = self.lock_lock());
-        *out_name = *guard.name();
+        *guard.name()
     }
 
     /// Sets the BTI's debug name from `name`.
     pub fn set_name(&self, name: &[u8]) {
         ksync::lock!(let mut guard = self.lock_lock());
-        let mut buf = [0u8; ZX_MAX_NAME_LEN];
-        let nul_len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        let copy_len = nul_len.min(ZX_MAX_NAME_LEN - 1);
-        buf[..copy_len].copy_from_slice(&name[..copy_len]);
-        *guard.as_mut().name_mut() = buf;
+        guard.as_mut().name_mut().set(name);
     }
 
     /// Shuts down this BTI's hardware resources and returns its context descriptor slot to the

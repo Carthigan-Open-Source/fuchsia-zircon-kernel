@@ -41,11 +41,13 @@ use core::sync::atomic::{AtomicU16, Ordering};
 #[cfg(ktest)]
 use fbl::RefPtr;
 use fbl::{
-    Cursor, DefaultObjectTag, TrackingSize, WavlTree, WavlTreeAugmentedInvariantObserver,
-    WavlTreeAugmentedInvariantObserverTraits, WavlTreeContainable, WavlTreeKeyable, WavlTreeNode,
+    Cursor, DefaultObjectTag, NameArray, TrackingSize, WavlTree,
+    WavlTreeAugmentedInvariantObserver, WavlTreeAugmentedInvariantObserverTraits,
+    WavlTreeContainable, WavlTreeKeyable, WavlTreeNode,
 };
 use ffl::{FastFixed, Fixed};
 use zx_status::Status;
+use zx_types::ZX_MAX_NAME_LEN;
 
 /// Copies the thread's name into a stack-allocated buffer using byte-wise
 /// relaxed atomic loads so that concurrent calls to `Thread::set_name` (which
@@ -58,7 +60,7 @@ use zx_status::Status;
 unsafe fn thread_name(thread: *const Thread) -> ThreadName {
     if thread.is_null() {
         core::hint::cold_path();
-        ThreadName::empty()
+        ThreadName::EMPTY
     } else {
         // SAFETY: `thread` is non-null and valid per the caller's contract.
         unsafe { Thread::name_copy_ptr(thread) }
@@ -7247,15 +7249,11 @@ impl Scheduler {
                         );
                         let ut = Thread::user_thread_ptr(active_thread);
                         if !ut.is_null() {
-                            let mut name = [0u8; zx_types::ZX_MAX_NAME_LEN];
-                            let status = (*ut).process().get_name(&mut name);
-                            debug_assert!(status.is_ok());
-                            let name_bytes = crate::kernel::thread::name_buf_as_bytes(&name);
-                            let _ = writeln!(
-                                writer,
-                                "process: name={}",
-                                zr::from_utf8_lossy(name_bytes)
-                            );
+                            let name = NameArray::<ZX_MAX_NAME_LEN>::from_fill(|name| {
+                                let status = (*ut).process().get_name(name);
+                                debug_assert!(status.is_ok());
+                            });
+                            let _ = writeln!(writer, "process: name={}", name);
                         }
                     }
                 }
@@ -8077,7 +8075,7 @@ impl FairStarvationThreadInfo {
         Self {
             tid: 0,
             pid: 0,
-            name: ThreadName::empty(),
+            name: ThreadName::EMPTY,
             hard_affinity: 0,
             soft_affinity: 0,
             last_cpu: 0,

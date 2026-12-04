@@ -16,7 +16,7 @@ use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 use fbl::{
-    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, RefPtr,
+    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, NameArray, RefPtr,
     SinglyLinkedListContainable, SinglyLinkedListNode,
 };
 use ksync::{KCell, LockToken};
@@ -356,54 +356,8 @@ pub struct FxtRef {
     pub tid: u64,
 }
 
-/// Returns the slice of `buf` preceding the first NUL byte.
-#[inline]
-pub(crate) fn name_buf_as_bytes(buf: &[u8; ZX_MAX_NAME_LEN]) -> &[u8] {
-    let mut len = 0;
-    while len < ZX_MAX_NAME_LEN && buf[len] != 0 {
-        len += 1;
-    }
-    &buf[..len]
-}
-
 /// Snapshot of a thread's name buffer.
-pub struct ThreadName {
-    buf: [u8; ZX_MAX_NAME_LEN],
-    len: usize,
-}
-
-impl ThreadName {
-    /// Returns an empty [`ThreadName`].
-    #[inline]
-    pub const fn empty() -> Self {
-        Self { buf: [0u8; ZX_MAX_NAME_LEN], len: 0 }
-    }
-
-    /// Returns the name bytes before the first NUL byte.
-    #[inline]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-
-    /// Returns the name as a UTF-8 string slice, or `""` if it contains invalid UTF-8.
-    #[inline]
-    pub fn as_str(&self) -> &str {
-        core::str::from_utf8(self.as_bytes()).unwrap_or("")
-    }
-}
-
-impl core::fmt::Display for ThreadName {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Display::fmt(&zr::from_utf8_lossy(self.as_bytes()), f)
-    }
-}
-
-impl<'a> From<&'a ThreadName> for crate::ktrace::StringRef<'a> {
-    #[inline]
-    fn from(name: &'a ThreadName) -> Self {
-        Self::from_bytes(name.as_bytes())
-    }
-}
+pub type ThreadName = NameArray<ZX_MAX_NAME_LEN>;
 
 /// Tag type for a [`Thread`]'s membership in the global migrate list (`migrate_list_node`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -2047,11 +2001,10 @@ impl Thread {
     /// `this` must point to a valid, live [`Thread`].
     #[inline]
     pub unsafe fn name_copy_ptr(this: *const Self) -> ThreadName {
-        let mut res = ThreadName::empty();
-        // SAFETY: `this` points to a valid, live `Thread` per the caller.
-        unsafe { Self::name_bytes_ptr(this, &mut res.buf) };
-        res.len = name_buf_as_bytes(&res.buf).len();
-        res
+        ThreadName::from_fill(|out| {
+            // SAFETY: `this` points to a valid, live `Thread` per the caller.
+            unsafe { Self::name_bytes_ptr(this, out) }
+        })
     }
 
     /// Raw place of `this`'s [`crate::lockdep_rs::ThreadLockState`] (`Thread::lock_state`),
@@ -2958,7 +2911,7 @@ pub unsafe fn ktrace_report_live_threads() {
         crate::ktrace::kernel_object_always!(
             t.tid(),
             ZX_OBJ_TYPE_THREAD,
-            &t.name(),
+            t.name().as_bytes(),
             "process" => crate::ktrace::Koid(t.pid()),
             "job" => crate::ktrace::Koid(job_koid)
         );

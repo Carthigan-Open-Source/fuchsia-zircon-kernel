@@ -241,7 +241,7 @@ impl BusTransactionInitiatorDispatcher {
     /// Gets the debug name of this BTI.
     pub fn get_name(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) -> Result<(), Status> {
         self.state().canary.assert();
-        self.bti().get_name(out_name);
+        *out_name = self.bti().get_name().into_array();
         Ok(())
     }
 }

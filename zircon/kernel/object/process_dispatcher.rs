@@ -47,8 +47,8 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use debug::{ltrace_entry_obj, ltracef, ltracef_level};
 use fbl::{
-    Array, Canary, DoublyLinkedList, DoublyLinkedListNode, HasRefCountUpgradeable, RefPtr,
-    SinglyLinkedListNode,
+    Array, Canary, DoublyLinkedList, DoublyLinkedListNode, HasRefCountUpgradeable, NameArray,
+    RefPtr, SinglyLinkedListNode,
 };
 use ksync::{KMutex, KOnceCell, guarded};
 use object_constants_rs as object_constants;
@@ -247,15 +247,15 @@ impl ShareableProcessState {
         aspace_name: &[u8],
         share_opt: ShareOpt,
     ) -> bool {
-        let name_buf = crate::vm::name::name_to_c_buf(aspace_name);
+        let name = NameArray::<ZX_MAX_NAME_LEN>::from_bytes(aspace_name);
         // SAFETY: The caller guarantees exclusive single-shot initialization of live `self`, and
-        // `name_buf` is a NUL-terminated C string.
+        // `name.as_ptr()` points to a NUL-terminated string.
         unsafe {
             cpp_shareable_process_state_initialize(
                 self.as_ffi_mut(),
                 aspace_base,
                 aspace_size,
-                name_buf.as_ptr().cast(),
+                name.as_ptr(),
                 share_opt,
             )
         }

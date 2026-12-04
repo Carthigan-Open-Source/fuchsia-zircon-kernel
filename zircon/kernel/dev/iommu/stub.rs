@@ -11,7 +11,7 @@ use core::pin::Pin;
 
 use fbl::{
     DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
-    Recyclable, RefPtr, TrackingSize, pin_make_ref_counted,
+    NameArray, Recyclable, RefPtr, TrackingSize, pin_make_ref_counted,
 };
 use ksync::{KCell, KMutex, LockToken, PhantomMutex};
 use pin_init::{pin_data, pinned_drop};
@@ -145,7 +145,7 @@ pub struct StubBti {
     name_lock: KMutex<TrackedSpinlock>,
     // The user-friendly BTI name. For debug purposes only.
     #[guarded_by(name_lock)]
-    name: [u8; ZX_MAX_NAME_LEN],
+    name: NameArray<ZX_MAX_NAME_LEN>,
 }
 
 // Manual implementation because `#[pin_data]` copies field attributes onto its internal
@@ -177,7 +177,7 @@ impl StubBti {
             quarantined_pmts <- KCell::pin_init(DoublyLinkedList::new()),
             quarantined_pages: KCell::new(0),
             name_lock <- KMutex::init(),
-            name: KCell::new([0u8; ZX_MAX_NAME_LEN]),
+            name: KCell::new(NameArray::EMPTY),
         })
         .map_err(|_| Status::NO_MEMORY)
     }
@@ -188,20 +188,16 @@ impl StubBti {
         self.bti_id
     }
 
-    /// Copies the BTI's debug name into `out_name`.
-    pub(super) fn get_name(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) {
+    /// Returns a copy of the BTI's debug name.
+    pub(super) fn get_name(&self) -> NameArray<ZX_MAX_NAME_LEN> {
         ksync::lock!(let guard = self.lock_name_lock());
-        *out_name = *guard.name();
+        *guard.name()
     }
 
     /// Sets the BTI's debug name from `name`.
     pub(super) fn set_name(&self, name: &[u8]) {
         ksync::lock!(let mut guard = self.lock_name_lock());
-        let mut buf = [0u8; ZX_MAX_NAME_LEN];
-        let nul_len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        let copy_len = nul_len.min(ZX_MAX_NAME_LEN - 1);
-        buf[..copy_len].copy_from_slice(&name[..copy_len]);
-        *guard.as_mut().name_mut() = buf;
+        guard.as_mut().name_mut().set(name);
     }
 
     /// Maps `pinned_vmo` into this [`StubBti`] and returns a new [`StubPmt`].
@@ -334,12 +330,11 @@ impl StubBti {
         // attached to its kernel thread. Until thread name storage is protected by a spinlock, we
         // need to avoid holding any spinlocks when reporting quarantine warnings.
         if quarantined_pmt_count > 0 {
-            let mut bti_name = [0u8; ZX_MAX_NAME_LEN];
-            self.get_name(&mut bti_name);
+            let bti_name = self.get_name();
             // Note: `print_quarantine_warning` takes `(total_leaked_pages, total_leaked_vmos)`.
             print_quarantine_warning(
                 self.bti_id,
-                &bti_name,
+                bti_name.as_bytes(),
                 BtiPageLeakReason::BtiOrphanedWithQuarantinedPmts,
                 quarantined_page_count,
                 quarantined_pmt_count,
@@ -1017,12 +1012,11 @@ impl StubPmt {
             } else {
                 BtiPageLeakReason::PmtQuarantined
             };
-            let mut bti_name = [0u8; ZX_MAX_NAME_LEN];
-            self.owner.get_name(&mut bti_name);
+            let bti_name = self.owner.get_name();
             // Note: `print_quarantine_warning` takes `(total_leaked_pages, total_leaked_vmos)`.
             print_quarantine_warning(
                 self.owner.bti_id(),
-                &bti_name,
+                bti_name.as_bytes(),
                 reason,
                 quarantined_page_count,
                 quarantined_pmt_count,

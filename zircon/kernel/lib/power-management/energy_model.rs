@@ -10,7 +10,7 @@ use bitflags::bitflags;
 use core::ops;
 use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-use fbl::{Recyclable, RefPtr, Vector, make_ref_counted, ref_counted};
+use fbl::{NameArray, Recyclable, RefPtr, Vector, make_ref_counted, ref_counted};
 use zx_status::Status;
 use zx_types::{
     ZX_MAX_NAME_LEN, ZX_PROCESSOR_POWER_CONTROL_ARM_PSCI, ZX_PROCESSOR_POWER_CONTROL_ARM_WFI,
@@ -61,16 +61,6 @@ impl TryFrom<u64> for ControlInterface {
             _ => Err(Status::INVALID_ARGS),
         }
     }
-}
-
-/// Copies up to `ZX_MAX_NAME_LEN - 1` bytes up to the first NUL byte from `src`.
-fn copy_str_name(src: &str) -> ([u8; ZX_MAX_NAME_LEN], usize) {
-    let bytes = src.as_bytes();
-    let max_len = bytes.len().min(ZX_MAX_NAME_LEN - 1);
-    let name_len = bytes[..max_len].iter().position(|&b| b == 0).unwrap_or(max_len);
-    let mut name = [0u8; ZX_MAX_NAME_LEN];
-    name[..name_len].copy_from_slice(&bytes[..name_len]);
-    (name, name_len)
 }
 
 /// Steady-state power model for a processor idle state.
@@ -200,9 +190,7 @@ pub struct ActivePowerLevel {
     /// Memoized energy efficiency cost `active_power_nw / processing_rate`.
     power_cost_nw_per_rate: u64,
     /// Diagnostic name.
-    name: [u8; ZX_MAX_NAME_LEN],
-    /// Length of the diagnostic name.
-    name_len: usize,
+    name: NameArray<ZX_MAX_NAME_LEN>,
     /// Sorted 0-based index of this level in its owning [`EnergyModel::active_levels`] slice.
     level: u8,
 }
@@ -254,7 +242,7 @@ impl ActivePowerLevel {
             .saturating_mul(rate_scale)
             .checked_div(config.processing_rate)
             .unwrap_or(0);
-        let (name, name_len) = copy_str_name(config.diagnostic_name);
+        let name = NameArray::from_bytes(config.diagnostic_name.as_bytes());
         Self {
             options: config.options,
             control: config.control_interface,
@@ -264,7 +252,6 @@ impl ActivePowerLevel {
             static_power_nw: config.static_power_nw,
             power_cost_nw_per_rate,
             name,
-            name_len,
             level: level_index,
         }
     }
@@ -323,7 +310,7 @@ impl ActivePowerLevel {
     /// Diagnostic name identifying this active power level.
     #[inline]
     pub fn name(&self) -> &[u8] {
-        &self.name[..self.name_len]
+        self.name.as_bytes()
     }
 
     /// Sorted 0-based index of this level in [`EnergyModel::active_levels`].
@@ -344,8 +331,7 @@ impl Default for ActivePowerLevel {
             active_power_nw: 0,
             static_power_nw: 0,
             power_cost_nw_per_rate: 0,
-            name: [0; ZX_MAX_NAME_LEN],
-            name_len: 0,
+            name: NameArray::EMPTY,
             level: 0,
         }
     }
@@ -370,9 +356,7 @@ pub struct IdlePowerState {
     /// Bitmask of CPUs coordinated by this idle state (`0` when scoped solely to the calling CPU).
     scope_cpu_mask: u64,
     /// Diagnostic name.
-    name: [u8; ZX_MAX_NAME_LEN],
-    /// Length of the diagnostic name.
-    name_len: usize,
+    name: NameArray<ZX_MAX_NAME_LEN>,
     /// Architectural flags for this idle state.
     flags: IdleStateFlags,
     /// Sorted 0-based index of this state in [`EnergyModel::idle_states`].
@@ -382,7 +366,7 @@ pub struct IdlePowerState {
 impl IdlePowerState {
     /// Constructs an `IdlePowerState` from an [`IdlePowerStateConfig`] descriptor.
     pub fn new(state_index: u8, config: &IdlePowerStateConfig<'_>) -> Self {
-        let (name, name_len) = copy_str_name(config.diagnostic_name);
+        let name = NameArray::from_bytes(config.diagnostic_name.as_bytes());
         Self {
             power_model: config.power_model,
             control: config.control_interface,
@@ -392,7 +376,6 @@ impl IdlePowerState {
             min_residency_ns: config.min_residency_ns,
             scope_cpu_mask: config.scope_cpu_mask,
             name,
-            name_len,
             flags: config.flags,
             state_index,
         }
@@ -456,7 +439,7 @@ impl IdlePowerState {
     /// Diagnostic name identifying this idle state.
     #[inline]
     pub fn name(&self) -> &[u8] {
-        &self.name[..self.name_len]
+        self.name.as_bytes()
     }
 
     /// Sorted 0-based index of this state in [`EnergyModel::idle_states`].
@@ -477,8 +460,7 @@ impl Default for IdlePowerState {
             exit_latency_ns: 0,
             min_residency_ns: 0,
             scope_cpu_mask: 0,
-            name: [0; ZX_MAX_NAME_LEN],
-            name_len: 0,
+            name: NameArray::EMPTY,
             flags: IdleStateFlags::empty(),
             state_index: 0,
         }

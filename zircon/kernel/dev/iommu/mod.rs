@@ -14,7 +14,7 @@ mod bti;
 mod escaped_name;
 mod stub;
 
-use fbl::RefPtr;
+use fbl::{NameArray, RefPtr};
 use zx_status::Status;
 use zx_types::ZX_MAX_NAME_LEN;
 
@@ -240,14 +240,14 @@ impl Bti {
         }
     }
 
-    /// Copies the BTI's debug name into `out_name`.
-    pub fn get_name(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) {
+    /// Returns a copy of the BTI's debug name.
+    pub fn get_name(&self) -> NameArray<ZX_MAX_NAME_LEN> {
         match self {
-            Self::Stub(bti) => bti.get_name(out_name),
+            Self::Stub(bti) => bti.get_name(),
             #[cfg(target_arch = "aarch64")]
-            Self::ArmSmmuV2(bti) => bti.get_name(out_name),
+            Self::ArmSmmuV2(bti) => bti.get_name(),
             #[cfg(target_arch = "aarch64")]
-            Self::ArmSmmuV3(bti) => bti.get_name(out_name),
+            Self::ArmSmmuV3(bti) => bti.get_name(),
         }
     }
 

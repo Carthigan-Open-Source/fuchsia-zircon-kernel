@@ -20,6 +20,7 @@ use core::pin::Pin;
 use core::ptr;
 use core::sync::atomic::Ordering;
 use debug::kernel_oops;
+use fbl::NameArray;
 use init::{LK_INIT_LEVEL_EARLIEST, LK_INIT_LEVEL_THREADING, LkInitLevel};
 use kprint::{kprint, kprintln};
 use ksync::KMutex;
@@ -29,7 +30,6 @@ use lockdep::{LOCK_FLAGS_IRQ_SAFE, LockFlags};
 use pin_init::pin_init;
 use zr::OpaqueFacade;
 use zx_status::Status;
-use zx_types::ZX_MAX_NAME_LEN;
 
 const MAX_LOCK_DEPENDENCIES: usize = 193;
 
@@ -281,9 +281,7 @@ unsafe fn system_lock_validation_error(
     // SAFETY: Caller guarantees the calling CPU has a valid, initialized current `Thread`.
     let current_thread = unsafe { &*thread::current_get() };
 
-    let mut owner_name = [0u8; ZX_MAX_NAME_LEN];
-    current_thread.owner_name(&mut owner_name);
-    let owner_name = thread::name_buf_as_bytes(&owner_name);
+    let owner_name = NameArray::from_fill(|owner_name| current_thread.owner_name(owner_name));
 
     let pid = current_thread.pid();
     let tid = current_thread.tid();
@@ -295,7 +293,7 @@ unsafe fn system_lock_validation_error(
         pid,
         tid,
         owner_name,
-        thread_name.as_bytes(),
+        thread_name,
     );
     kprintln!("Reason: {:s}", result.to_cstr());
     // SAFETY: Caller guarantees `lock_entry` and `conflicting_entry` have valid lock class IDs.

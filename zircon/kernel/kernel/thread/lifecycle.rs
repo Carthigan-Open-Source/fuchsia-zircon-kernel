@@ -200,7 +200,7 @@ impl ThreadPtr {
                         "kernel:meta",
                         this.tid(),
                         ZX_OBJ_TYPE_THREAD,
-                        &this.name(),
+                        this.name().as_bytes(),
                         "process" => crate::ktrace::Koid(this.pid()),
                         "job" => crate::ktrace::Koid(job_koid()),
                     );

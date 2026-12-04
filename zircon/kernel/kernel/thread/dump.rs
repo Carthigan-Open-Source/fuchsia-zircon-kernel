@@ -397,20 +397,20 @@ unsafe fn dump_thread_raw(t: *const Thread, match_owner: Option<&CStr>, full_dum
         kprint::kprint!("dump_thread WARNING: thread at {:p} has bad magic\n", t);
     }
 
-    let mut oname = [0u8; ZX_MAX_NAME_LEN];
-    // SAFETY: `t` points to a valid, live, initialized `Thread` whose `user_thread`, if non-null,
-    // points to a live `ThreadDispatcher`.
-    unsafe { Thread::owner_name_ptr(t, &mut oname) };
-    let oname_bytes = name_buf_as_bytes(&oname);
+    let oname = NameArray::from_fill(|oname| {
+        // SAFETY: `t` points to a valid, live, initialized `Thread` whose `user_thread`, if
+        // non-null, points to a live `ThreadDispatcher`.
+        unsafe { Thread::owner_name_ptr(t, oname) }
+    });
+    let oname_bytes = oname.as_bytes();
     if let Some(match_owner) = match_owner
         && oname_bytes != match_owner.to_bytes()
     {
         return;
     }
-    let mut tname = [0u8; ZX_MAX_NAME_LEN];
     // SAFETY: `t` points to a valid, live, initialized `Thread` per the caller.
-    unsafe { Thread::name_bytes_ptr(t, &mut tname) };
-    let tname_bytes = name_buf_as_bytes(&tname);
+    let tname = unsafe { Thread::name_copy_ptr(t) };
+    let tname_bytes = tname.as_bytes();
 
     // SAFETY: `t` points to a valid, live, initialized `Thread` per the caller; projecting
     // `scheduler_state` via raw pointer avoids forming a whole-struct `&SchedulerState`.

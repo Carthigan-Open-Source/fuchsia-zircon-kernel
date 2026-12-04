@@ -18,7 +18,7 @@ use zx_status::Status;
 
 use crate::arm_smmu::common::mmio::SmmuMmio;
 pub(in crate::arm_smmu) use crate::arm_smmu::common::mmio::dump_reg;
-use crate::arm_smmu::common::{ArmSmmuMode, MappedPin, PAGE_SHIFT, SmmuEnv, ZX_MAX_NAME_LEN};
+use crate::arm_smmu::common::{ArmSmmuMode, MappedPin, PAGE_SHIFT, SmmuEnv};
 use crate::arm_smmu::v2::registers::gr0::{
     Cr0, Cr2, Idr0, Idr1, Idr2, Idr7, S2cr, S2crBypass, S2crFault, S2crTranslation, S2crType, Smr,
 };
@@ -672,9 +672,8 @@ impl SmmuV2 {
         dprintf!(ALWAYS, "BTI Count  : {}\n", guard.bti_list().len());
 
         for (i, bti) in guard.bti_list().iter().enumerate() {
-            let mut bti_name_buf = [0u8; ZX_MAX_NAME_LEN];
-            bti.get_name(&mut bti_name_buf);
-            let bti_name = SmmuV2Bti::name_display(&bti_name_buf);
+            let name = bti.get_name();
+            let bti_name = SmmuV2Bti::name_display(&name);
             dprintf!(ALWAYS, "\nBTI #{} (\"{}\")\n", i, bti_name);
             bti.cmd_show(1, show_pmts, verbose);
         }
@@ -937,9 +936,8 @@ impl SmmuV2 {
 
                     for (bti_ndx, bti) in guard.bti_list().iter().enumerate() {
                         let mut sid_buf = [0u8; 128];
-                        let mut bti_name_buf = [0u8; ZX_MAX_NAME_LEN];
-                        bti.get_name(&mut bti_name_buf);
-                        let bti_name = SmmuV2Bti::name_display(&bti_name_buf);
+                        let name = bti.get_name();
+                        let bti_name = SmmuV2Bti::name_display(&name);
 
                         ksync::lock!(let bti_pmt_guard = bti.lock_pmt_lock());
                         ksync::lock!(let bti_guard = bti.lock_lock());
@@ -981,9 +979,8 @@ impl SmmuV2 {
             Cmd::InvalidateSids => {
                 let smmu = chosen_smmu.expect("chosen_smmu must be set for InvalidateSids");
                 smmu.cmd_bti_op(args, cmd_ndx, |smmu, bti, ndx| {
-                    let mut bti_name_buf = [0u8; ZX_MAX_NAME_LEN];
-                    bti.get_name(&mut bti_name_buf);
-                    let bti_name = SmmuV2Bti::name_display(&bti_name_buf);
+                    let name = bti.get_name();
+                    let bti_name = SmmuV2Bti::name_display(&name);
                     match bti.invalidate_sids() {
                         Ok(()) => {
                             dprintf!(
@@ -1433,9 +1430,8 @@ impl SmmuV2Bti {
 
     /// Locks down this BTI for the debug console `smmuv2 lock` command.
     fn cmd_lock(&self, smmu: &SmmuV2, ndx: u32) {
-        let mut bti_name_buf = [0u8; ZX_MAX_NAME_LEN];
-        self.get_name(&mut bti_name_buf);
-        let bti_name = Self::name_display(&bti_name_buf);
+        let name = self.get_name();
+        let bti_name = Self::name_display(&name);
 
         // We are going to do one of two things, depending on whether we are in
         // Enforced mode, or in Passthru mode. If we are in enforced mode, we are

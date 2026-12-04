@@ -205,9 +205,7 @@ mod tests {
         name.set_str("test_name");
         assert_eq!(name.len(), 9);
 
-        let copied = name.copy_name();
-        assert_true!(&copied[..9] == b"test_name");
-        assert_eq!(copied[9], 0);
+        assert_true!(name.copy_name().as_bytes() == b"test_name");
 
         stack_pin_init!(let dst = Name::<TYPICAL_NAME_SIZE>::init());
         let dst = &*dst;

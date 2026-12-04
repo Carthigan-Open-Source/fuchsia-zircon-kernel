@@ -19,7 +19,7 @@ use zx_status::Status;
 
 use crate::arm_smmu::common::mmio::{dump_bitfields, dump_reg};
 use crate::arm_smmu::common::utils::{arm_smmu_mode_to_string, bti_mode_to_string};
-use crate::arm_smmu::common::{ArmSmmuMode, SmmuEnv, ZX_MAX_NAME_LEN};
+use crate::arm_smmu::common::{ArmSmmuMode, SmmuEnv};
 use crate::arm_smmu::v3::context_table::MAX_CONTEXTS;
 use crate::arm_smmu::v3::registers::page1::{EventqCons, EventqProd};
 use crate::arm_smmu::v3::registers::{
@@ -420,13 +420,12 @@ impl SmmuV3Bti {
         ksync::lock!(let guard = self.lock_lock());
         let quarantine_count = *pmt_guard.quarantined_pmt_count();
         let pmo_count = (pmt_guard.active_pmt_list().len() as u64) + quarantine_count;
-        let name: [u8; ZX_MAX_NAME_LEN] = *guard.name();
         dprintf!(
             ALWAYS,
             "{:indent$}BTI {:#x} \"{}\" : {}\n",
             "",
             self.bti_id(),
-            Self::name_display(&name),
+            Self::name_display(guard.name()),
             bti_mode_to_string(*guard.mode()),
             indent = indent
         );

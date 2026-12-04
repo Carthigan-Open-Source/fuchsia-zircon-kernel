@@ -12,6 +12,7 @@ use affine::Round;
 use core::cell::UnsafeCell;
 use core::convert::Infallible;
 use core::ffi::c_void;
+use core::fmt;
 use core::mem::{align_of, size_of};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
@@ -1210,20 +1211,16 @@ impl<P: BrwLockEnablePi> BrwLock<P> {
             );
         }
 
-        let holder_name_str = match (&holder_name, holder) {
-            (Some(name), _) => name.as_str(),
-            (None, Some(_)) => "<unknown>",
-            (None, None) => "none",
+        let holder_name: &dyn fmt::Display = match (&holder_name, holder) {
+            (Some(name), _) => name,
+            (None, Some(_)) => &"<unknown>",
+            (None, None) => &"none",
         };
         let holder_ptr = holder.map_or(ptr::null_mut(), NonNull::as_ptr);
         panic!(
             "BrwLock<PI>::WriteRelease: thread {:p} ({}) tried to release brwlock {:p} it doesn't \
              own. Ownedby {:p} ({})",
-            ct,
-            ct_name.as_str(),
-            self,
-            holder_ptr,
-            holder_name_str,
+            ct, ct_name, self, holder_ptr, holder_name,
         );
     }
 

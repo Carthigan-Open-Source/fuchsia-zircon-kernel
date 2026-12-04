@@ -23,6 +23,7 @@ mod hash_table;
 mod inline_array;
 #[cfg(feature = "kernel")]
 mod name;
+mod name_array;
 mod opaque_ref_counted;
 mod packed_pointer;
 mod ptr_traits;
@@ -65,6 +66,7 @@ pub use hash_table::{
 pub use inline_array::InlineArray;
 #[cfg(feature = "kernel")]
 pub use name::Name;
+pub use name_array::NameArray;
 pub use opaque_ref_counted::{IsOpaqueRefCounted, OpaqueRefCounted, OpaqueRefCountedFacade};
 pub use packed_pointer::PackedPointer;
 pub use pin_init;

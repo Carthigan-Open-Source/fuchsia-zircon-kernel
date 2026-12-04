@@ -7,6 +7,8 @@
 use ksync::{ExclusiveLockPolicy, KCell, KMutex, RawLock, guarded, lock};
 use pin_init::{PinInit, pin_init};
 
+use crate::NameArray;
+
 /// A fixed-size, thread-safe name buffer with automatic truncation and null-termination.
 ///
 /// Names include the trailing null byte as part of their `SIZE`-sized buffer.
@@ -23,7 +25,7 @@ pub struct Name<const SIZE: usize, L: RawLock> {
     #[mutex]
     lock: KMutex<L>,
     #[guarded_by(lock)]
-    name: [u8; SIZE],
+    name: NameArray<SIZE>,
 }
 
 impl<const SIZE: usize, L: RawLock> Name<SIZE, L>
@@ -34,15 +36,6 @@ where
     /// Asserts that `SIZE >= 1` at compile time.
     const CHECK_SIZE: () = assert!(SIZE >= 1, "Names must have SIZE >= 1");
 
-    /// Copies `name` into `dst`, truncating at the first null byte or `SIZE - 1`
-    /// (whichever comes first) and zeroing the remainder of `dst`.
-    fn copy_and_truncate(dst: &mut [u8; SIZE], name: &[u8]) {
-        let nul_idx = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        let len = nul_idx.min(SIZE - 1);
-        dst[..len].copy_from_slice(&name[..len]);
-        dst[len..].fill(0);
-    }
-
     /// Creates a `PinInit` initializer for `Name` initialized to an empty string.
     ///
     /// Initializes storage directly in-place without stack copies.
@@ -50,15 +43,14 @@ where
         let () = Self::CHECK_SIZE;
         pin_init!(Self {
             lock <- KMutex::init(),
-            name: KCell::new([0u8; SIZE]),
+            name: KCell::new(NameArray::EMPTY),
         })
     }
 
     /// Returns the length of the string (excluding the null terminator).
     pub fn len(&self) -> usize {
         lock!(let guard = self.lock_lock());
-        let fields = guard.fields();
-        fields.name.iter().position(|&b| b == 0).unwrap_or(SIZE - 1)
+        guard.fields().name.as_bytes().len()
     }
 
     /// Returns true if the string is empty.
@@ -77,10 +69,9 @@ where
             return;
         };
         lock!(let guard = self.lock_lock());
-        let fields = guard.fields();
-        let nul_idx = fields.name.iter().position(|&b| b == 0).unwrap_or(SIZE - 1);
-        let copy_len = dst.len().min(nul_idx);
-        dst[..copy_len].copy_from_slice(&fields.name[..copy_len]);
+        let name = guard.fields().name.as_bytes();
+        let copy_len = dst.len().min(name.len());
+        dst[..copy_len].copy_from_slice(&name[..copy_len]);
     }
 
     /// Resets the `Name` to the given data under lock.
@@ -90,8 +81,7 @@ where
     /// internal buffer is filled with null bytes.
     pub fn set(&self, name: &[u8]) {
         lock!(let guard = self.lock_lock());
-        let fields = guard.fields_mut();
-        Self::copy_and_truncate(fields.name, name);
+        guard.fields_mut().name.set(name);
     }
 
     /// Resets the `Name` to the given string slice under lock.
@@ -100,18 +90,17 @@ where
     }
 
     /// Copies the internal name into a newly stack-allocated buffer of size `SIZE`.
-    pub fn copy_name(&self) -> [u8; SIZE] {
-        let mut buf = [0u8; SIZE];
-        self.get(&mut buf);
-        buf
+    pub fn copy_name(&self) -> NameArray<SIZE> {
+        lock!(let guard = self.lock_lock());
+        *guard.fields().name
     }
 
     /// Copies the contents of `other` into `self`.
     pub fn copy_from(&self, other: &Self) {
         if !core::ptr::eq(self, other) {
-            let mut buf = [0u8; SIZE];
-            other.get(&mut buf);
-            self.set(&buf);
+            let name = other.copy_name();
+            lock!(let guard = self.lock_lock());
+            *guard.fields_mut().name = name;
         }
     }
 }
@@ -121,10 +110,7 @@ where
     L::DefaultPolicy: ExclusiveLockPolicy<L, AcquireArgs = ()>,
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let mut buf = [0u8; SIZE];
-        self.get(&mut buf);
-        let nul_idx = buf.iter().position(|&b| b == 0).unwrap_or(SIZE);
-        let s = core::str::from_utf8(&buf[..nul_idx]).unwrap_or("<invalid utf-8>");
-        f.debug_tuple("Name").field(&s).finish()
+        let name = self.copy_name();
+        f.debug_tuple("Name").field(&zr::from_utf8_lossy(name.as_bytes())).finish()
     }
 }

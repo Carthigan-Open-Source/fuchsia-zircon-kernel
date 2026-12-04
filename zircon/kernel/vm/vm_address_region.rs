@@ -11,7 +11,6 @@ use super::arch_vm_aspace::{
     ARCH_MMU_FLAG_WRITE_COMBINING, ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_NONE, ArchMmuFlags,
 };
 use super::attribution::AttributionCounts;
-use super::name::name_to_c_buf;
 use super::pmm;
 use super::vm::KERNEL_HEAP_VMAR;
 use super::vm_address_region_enumerator::{
@@ -41,7 +40,7 @@ use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use debug::{ltracef, ltracef_level};
-use fbl::{Canary, HasRefCount, Recyclable, RefCounted, RefPtr, UninitRecyclable};
+use fbl::{Canary, HasRefCount, NameArray, Recyclable, RefCounted, RefPtr, UninitRecyclable};
 use kalloc::{AllocError, Allocator, DefaultAllocator};
 use kprint::kprint;
 use ksync::{KCell, KMutexGuard, LockToken};
@@ -847,7 +846,7 @@ impl Deref for OwnedVmAddressRegionOrMapping {
 pub struct VmAddressRegion {
     common: RegionOrMappingCommon,
     canary: ManuallyDrop<Canary<{ fbl::magic(b"VMAR") }>>,
-    name: [u8; ZX_MAX_NAME_LEN],
+    name: NameArray<ZX_MAX_NAME_LEN>,
     /// list of memory regions, indexed by base address.
     ///
     /// This can be read with either lock held, but requires both locks to write it.
@@ -1002,7 +1001,7 @@ impl VmAddressRegion {
             // `is_mapping` is `false`.
             common: unsafe { RegionOrMappingCommon::new(base, size, vmar_flags, owner, false) },
             canary: ManuallyDrop::new(Canary::new()),
-            name: name_to_c_buf(name),
+            name: NameArray::from_bytes(name),
             // SAFETY: `PinnedDrop::drop` drops `subregions` in place, and no later initializer
             // fails.
             subregions <- unsafe { pin_init_manually_drop(region_list::Subregions::new()) },
@@ -1012,7 +1011,7 @@ impl VmAddressRegion {
     #[inline]
     pub fn trace_new(&self) {
         ltracef!("{:p}\n", self);
-        ltracef!("{:p} '{}'\n", self, zr::from_utf8_lossy(self.name().to_bytes()));
+        ltracef!("{:p} '{}'\n", self, self.name());
     }
 
     /// # Safety
@@ -1723,7 +1722,7 @@ impl VmAddressRegion {
         mut at: Option<&mut region_list::Cursor<'_>>,
     ) -> Result<(), Status> {
         this.canary.assert();
-        ltracef!("{:p} '{}'\n", &**this, zr::from_utf8_lossy(this.name().to_bytes()));
+        ltracef!("{:p} '{}'\n", &**this, this.name());
         // The statics `KERNEL_ROOT_VMAR` and `KERNEL_HEAP_VMAR` must never be destroyed.
         assert!(!ptr::eq(&*this, KERNEL_ROOT_VMAR.as_ptr()));
         assert!(!ptr::eq(&*this, KERNEL_HEAP_VMAR.as_ptr()));
@@ -1852,8 +1851,8 @@ impl VmAddressRegion {
     }
 
     /// Returns the name of this region.
-    pub fn name(&self) -> &CStr {
-        CStr::from_bytes_until_nul(&self.name).expect("name is null-terminated")
+    pub fn name(&self) -> &NameArray<ZX_MAX_NAME_LEN> {
+        &self.name
     }
 
     /// Returns true if this region has a parent region.
@@ -2162,7 +2161,7 @@ impl VmAddressRegion {
             self.size(),
             self.ref_count().ref_count_debug(),
             self.state_locked(token) as i32,
-            self.name().as_ptr(),
+            self.name(),
             subregions_size,
         );
     }
