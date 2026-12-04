@@ -63,20 +63,33 @@ fx_cc_library(
     }),
 )
 
-# Partial, Bazel-only headers target providing <lib/arch/asm.h> for Bazel
-# consumers such as //src/lib/zbitl:headers. Per-CPU include directories come
-# before common "include" so <cpu>/include/lib/arch/asm.h takes precedence and
-# can #include_next <lib/arch/asm.h>.
+# Partial, Bazel-only headers target providing <lib/arch/asm.h> and
+# <lib/arch/intrin.h> for Bazel consumers such as //src/lib/zbitl:headers and
+# //src/devices/block/drivers/ufs. Per-CPU include directories come before
+# common "include" so <cpu>/include/lib/arch/asm.h takes precedence and can
+# #include_next <lib/arch/asm.h>.
 fx_cc_library(
     name = "headers",
     hdrs = [
         "include/lib/arch/asm.h",
         "include/lib/arch/internal/asm.h",
     ] + select({
-        "@platforms//cpu:arm": ["arm/include/lib/arch/asm.h"],
-        "@platforms//cpu:arm64": ["arm64/include/lib/arch/asm.h"],
-        "@platforms//cpu:riscv64": ["riscv64/include/lib/arch/asm.h"],
-        "@platforms//cpu:x86_64": ["x86/include/lib/arch/asm.h"],
+        "@platforms//cpu:arm": [
+            "arm/include/lib/arch/asm.h",
+            "arm/include/lib/arch/intrin.h",
+        ],
+        "@platforms//cpu:arm64": [
+            "arm64/include/lib/arch/asm.h",
+            "arm64/include/lib/arch/intrin.h",
+        ],
+        "@platforms//cpu:riscv64": [
+            "riscv64/include/lib/arch/asm.h",
+            "riscv64/include/lib/arch/intrin.h",
+        ],
+        "@platforms//cpu:x86_64": [
+            "x86/include/lib/arch/asm.h",
+            "x86/include/lib/arch/intrin.h",
+        ],
         "//conditions:default": [],
     }),
     includes = select({
