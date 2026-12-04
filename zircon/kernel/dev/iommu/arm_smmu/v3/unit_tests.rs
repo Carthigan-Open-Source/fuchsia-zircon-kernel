@@ -374,6 +374,37 @@ pub fn test_v3_log_limiter() -> bool {
     true
 }
 
+/// Tests [`SmmuV3::create`] early rejection of unsupported ZBI flags and non-zero inactive
+/// `expected_stream_id_bits`.
+pub fn test_v3_zbi_config_validation() -> bool {
+    use super::smmu::{
+        SmmuV3, ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR,
+        ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR_VALID,
+        ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_STREAM_ID_BITS_VALID, ZBI_ARM_SMMU_V3_FLAGS_OFF_AT_BOOT,
+        ZbiDcfgArmSmmuV3Driver,
+    };
+
+    for bad_flag in [
+        ZBI_ARM_SMMU_V3_FLAGS_OFF_AT_BOOT,
+        ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_STREAM_ID_BITS_VALID,
+        ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR_VALID,
+        ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR,
+        1 << 31,
+    ] {
+        let cfg = ZbiDcfgArmSmmuV3Driver { flags: bad_flag, ..Default::default() };
+        // SAFETY: Validation rejects unsupported flags before touching global locks or MMIO.
+        check_eq!(unsafe { SmmuV3::create(&cfg) }.err(), Some(Status::INVALID_ARGS));
+    }
+
+    let bad_inactive_sid =
+        ZbiDcfgArmSmmuV3Driver { expected_stream_id_bits: 12, ..Default::default() };
+    // SAFETY: Validation rejects non-zero inactive `expected_stream_id_bits` before touching
+    // global locks or MMIO.
+    check_eq!(unsafe { SmmuV3::create(&bad_inactive_sid) }.err(), Some(Status::INVALID_ARGS));
+
+    true
+}
+
 /// In-kernel `k ut arm_smmu_v3` suite of the SMMUv3 tests which need no simulated hardware.
 #[cfg(ktest)]
 #[unittest::suite(name = "arm_smmu_v3")]
@@ -412,6 +443,12 @@ mod ktest_suite {
     #[test]
     fn log_limiter() {
         unittest::assert_true!(super::test_v3_log_limiter());
+    }
+
+    /// Tests early ZBI config validation in `SmmuV3::create`.
+    #[test]
+    fn zbi_config_validation() {
+        unittest::assert_true!(super::test_v3_zbi_config_validation());
     }
 
     /// Exercises BTI and pin lifecycles against the machine's own SMMUv3, if it has one.

@@ -57,8 +57,21 @@ pub const ZBI_ARM_SMMU_V3_MAX_HANDOFF_STREAM_IDS: usize = 16;
 /// [`ZbiDcfgArmSmmuV3Driver::flags`] bit: the event queue and global error interrupts share one
 /// line, described by [`ZbiDcfgArmSmmuV3Driver::eventq_irq`].
 pub const ZBI_ARM_SMMU_V3_FLAGS_COMBINED_IRQ: u32 = 1 << 0;
+/// [`ZbiDcfgArmSmmuV3Driver::flags`] bit: the instance has no power when the kernel is entered.
+pub const ZBI_ARM_SMMU_V3_FLAGS_OFF_AT_BOOT: u32 = 1 << 1;
+/// [`ZbiDcfgArmSmmuV3Driver::flags`] bit: [`ZbiDcfgArmSmmuV3Driver::expected_stream_id_bits`] is
+/// valid.
+pub const ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_STREAM_ID_BITS_VALID: u32 = 1 << 2;
+/// [`ZbiDcfgArmSmmuV3Driver::flags`] bit: [`ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR`] is
+/// valid.
+pub const ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR_VALID: u32 = 1 << 3;
+/// [`ZbiDcfgArmSmmuV3Driver::flags`] bit: the value of `SMMU_IDR1.ATTR_PERMS_OVR`.
+pub const ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR: u32 = 1 << 4;
 
-/// Mask of all [`ZbiDcfgArmSmmuV3Driver::flags`] bits recognized by this driver.
+/// Mask of [`ZbiDcfgArmSmmuV3Driver::flags`] bits currently supported by this driver.
+///
+/// [`ZBI_ARM_SMMU_V3_FLAGS_OFF_AT_BOOT`] and the `EXPECTED_*` flags are intentionally excluded
+/// until implemented so that unpowered hardware is not accessed via MMIO.
 pub const ZBI_ARM_SMMU_V3_DEFINED_FLAGS: u32 = ZBI_ARM_SMMU_V3_FLAGS_COMBINED_IRQ;
 
 /// ZBI driver configuration payload for an ARM SMMUv3 instance.
@@ -79,6 +92,11 @@ pub struct ZbiDcfgArmSmmuV3Driver {
     /// Sets of StreamIDs (`(mask << 32) | id`, as for a BTI ID) which were in use when the
     /// bootloader handed off, and which must keep bypassing the SMMU.
     pub handoff_stream_ids: [u64; ZBI_ARM_SMMU_V3_MAX_HANDOFF_STREAM_IDS],
+    /// The value of `SMMU_IDR1.SIDSIZE`, if `flags` has
+    /// [`ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_STREAM_ID_BITS_VALID`] set.
+    pub expected_stream_id_bits: u8,
+    /// Reserved padding; ignored by the kernel.
+    pub reserved: [u8; 7],
 }
 
 impl Default for ZbiDcfgArmSmmuV3Driver {
@@ -91,11 +109,13 @@ impl Default for ZbiDcfgArmSmmuV3Driver {
             flags: 0,
             handoff_stream_id_cnt: 0,
             handoff_stream_ids: [0; ZBI_ARM_SMMU_V3_MAX_HANDOFF_STREAM_IDS],
+            expected_stream_id_bits: 0,
+            reserved: [0; 7],
         }
     }
 }
 
-zr::static_assert!(core::mem::size_of::<ZbiDcfgArmSmmuV3Driver>() == 160);
+zr::static_assert!(core::mem::size_of::<ZbiDcfgArmSmmuV3Driver>() == 168);
 zr::static_assert!(core::mem::align_of::<ZbiDcfgArmSmmuV3Driver>() == 8);
 
 pub use crate::arm_smmu::common::zx_iommu_desc_arm_smmu_t;
@@ -522,14 +542,18 @@ impl SmmuV3 {
     /// - `config.mmio_phys` must describe a genuine Arm SMMUv3 Non-secure register frame (two
     ///   contiguous 64 KiB pages: Page 0 and Page 1).
     pub unsafe fn create(config: &ZbiDcfgArmSmmuV3Driver) -> Result<RefPtr<Self>, Status> {
-        // Reject items with unknown flags before touching any registers: an unrecognized flag may
-        // describe a power or access constraint this kernel does not understand.
-        if (config.flags & !ZBI_ARM_SMMU_V3_DEFINED_FLAGS) != 0 {
+        // Reject entries with unknown/unsupported flags or non-zero inactive
+        // `expected_stream_id_bits` before touching any registers: an unrecognized flag or field
+        // may describe a power or access constraint this kernel does not understand.
+        if (config.flags & !ZBI_ARM_SMMU_V3_DEFINED_FLAGS) != 0
+            || config.expected_stream_id_bits != 0
+        {
             dprintf!(
                 INFO,
-                "SMMUv3 @ {:#010x} : unsupported ZBI flags {:#010x}\n",
+                "SMMUv3 @ {:#010x} : unsupported ZBI flags ({:#010x}) or expected_stream_id_bits ({})\n",
                 config.mmio_phys,
-                config.flags
+                config.flags,
+                config.expected_stream_id_bits,
             );
             return Err(Status::INVALID_ARGS);
         }
