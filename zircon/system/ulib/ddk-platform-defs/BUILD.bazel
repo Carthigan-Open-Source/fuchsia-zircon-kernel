@@ -16,7 +16,6 @@ cc_library(
     includes = [
         "include",
     ],
-    target_compatible_with = ["@platforms//os:fuchsia"],
     # TODO(https://fxbug.dev/578180585): Consider package group(s) for [some of] these.
     visibility = [
         "//sdk/lib/driver/devicetree:__subpackages__",
