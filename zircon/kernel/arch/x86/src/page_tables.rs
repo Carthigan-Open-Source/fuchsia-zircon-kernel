@@ -61,9 +61,6 @@ pub(super) type IntermediatePtFlags = u64;
 /// Bit shift of the PML4 level.
 const PML4_SHIFT: usize = aspace_bindings::kX86Pml4Shift;
 
-/// Page table entry dirty bit (`D`).
-const X86_MMU_PG_D: u64 = aspace_bindings::kX86MmuPgD;
-
 /// Intra-page offset mask for 4 KiB pages.
 const PAGE_OFFSET_MASK_4KB: usize = aspace_bindings::kX86PageOffsetMask4Kb;
 /// Intra-page offset mask for 2 MiB large pages.
@@ -310,6 +307,9 @@ impl Drop for PendingTlbInvalidation {
 ///   `terminal_flags` set it). Implementors must leave child physical frame bits clear
 ///   (`X86_PG_FRAME` at `PdL`, `X86_LARGE_PAGE_FRAME` at `PdpL`) and preserve `X86_MMU_PG_PS` at
 ///   `PdpL` (when `supports_page_size(PageTableLevel::PdpL)` is `true`).
+/// - [`Self::ACCESSED_DIRTY_FLAGS`] must contain only the hardware-managed accessed and dirty bits
+///   for this page table format (and no permission, memory-type, present, or physical frame bits),
+///   so [`X86PageTable::update_entry`] never skips a required PTE write or TLB invalidation.
 /// - `tlb_invalidate()` must synchronously ensure before returning that no affected CPU can
 ///   observe stale translations or paging-structure caches for any queued entries (either by
 ///   immediately invalidating hardware TLBs, or, for guest policies whose tables are consumed only
@@ -325,6 +325,9 @@ pub(super) unsafe trait PageTablePolicy: Sized {
     /// Whether page tables using this policy can participate in unified address spaces
     /// (`Restricted`, `Shared`, or `Unified` roles).
     const SUPPORTS_UNIFIED: bool = true;
+
+    /// Hardware-managed accessed and dirty bit mask for page table entries.
+    const ACCESSED_DIRTY_FLAGS: PtFlags;
 
     /// Returns the highest level of the page tables.
     fn top_level(&self) -> PageTableLevel;
@@ -683,7 +686,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     /// Returns a reference to the page table policy.
     #[cfg(ktest)]
     #[inline]
-    fn policy(&self) -> &T {
+    pub(super) fn policy(&self) -> &T {
         &self.policy
     }
 
@@ -3016,7 +3019,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
 
         // Check if we are actually changing anything, ignoring the accessed and dirty bits unless
         // `exact_flags` has been requested to allow for those bits to be explicitly unset.
-        let mask = if exact_flags { 0 } else { X86_MMU_PG_A | X86_MMU_PG_D };
+        let mask = if exact_flags { 0 } else { T::ACCESSED_DIRTY_FLAGS };
         if (olde & !mask) == newe {
             return;
         }
@@ -3268,7 +3271,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     /// Checks that the given page table entries are equal but ignores the accessed and dirty flags.
     #[inline]
     fn check_equal_ignore_flags(left: Pte, right: Pte) -> bool {
-        let no_accessed_dirty_mask = !X86_MMU_PG_A & !X86_MMU_PG_D;
+        let no_accessed_dirty_mask = !T::ACCESSED_DIRTY_FLAGS;
         (left & no_accessed_dirty_mask) == (right & no_accessed_dirty_mask)
     }
 }
@@ -3281,6 +3284,7 @@ const _: () = {
     // SAFETY: Never instantiated or called; exists solely for the `!Unpin` compile-time check.
     unsafe impl PageTablePolicy for DummyPolicy {
         type Context = ();
+        const ACCESSED_DIRTY_FLAGS: PtFlags = 0;
 
         fn top_level(&self) -> PageTableLevel {
             unreachable!()
@@ -3339,7 +3343,7 @@ mod tests {
 
     use unittest::{assert_ok, expect_eq, expect_false, expect_true};
 
-    use super::super::mmu::{X86_MMU_PG_RW, X86ArchVmAspace};
+    use super::super::mmu::{X86_MMU_PG_D, X86_MMU_PG_RW, X86ArchVmAspace};
     use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_WRITE};
 
     /// Test policy that never installs tables into hardware `CR3` and records the last
@@ -3366,11 +3370,13 @@ mod tests {
     // - `intermediate_flags()` returns `X86_MMU_PG_RW` (no `X86_MMU_PG_PS` or frame bits).
     // - `terminal_flags()` only sets `X86_MMU_PG_RW` and `split_flags()` clears `X86_MMU_PG_PS`
     //   without touching physical frame bits.
+    // - `ACCESSED_DIRTY_FLAGS` contains only the regular x86 MMU accessed/dirty bits (bits 5..=6).
     // - Tables using `TestSplitPolicy` are never loaded into `CR3`, so recording-only
     //   `tlb_invalidate` satisfies TLB invalidation completion vacuously.
     unsafe impl PageTablePolicy for TestSplitPolicy {
         type Context = ();
         const SUPPORTS_UNIFIED: bool = false;
+        const ACCESSED_DIRTY_FLAGS: PtFlags = X86_MMU_PG_A | X86_MMU_PG_D;
 
         fn top_level(&self) -> PageTableLevel {
             PageTableLevel::Pml4L

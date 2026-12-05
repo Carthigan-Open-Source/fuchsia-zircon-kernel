@@ -17,6 +17,8 @@
 #define X86_EPT_R (1u << 0) /* R    Read     */
 #define X86_EPT_W (1u << 1) /* W    Write    */
 #define X86_EPT_X (1u << 2) /* X    Execute  */
+#define X86_EPT_A (1u << 8) /* A    Accessed */
+#define X86_EPT_D (1u << 9) /* D    Dirty    */
 
 /* From Volume 3, Section 28.2.6: EPT and Memory Typing */
 #define X86_EPT_MEMORY_TYPE_MASK (7u << 3)

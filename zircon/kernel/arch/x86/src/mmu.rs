@@ -111,10 +111,12 @@ pub(super) const X86_MMU_PG_P: u64 = aspace_bindings::kX86MmuPgP;
 pub const X86_MMU_PG_RW: u64 = aspace_bindings::kX86MmuPgRw;
 /// Page table entry user/supervisor bit (`U/S`).
 const X86_MMU_PG_U: u64 = aspace_bindings::kX86MmuPgU;
-/// Page table entry page size bit (`PS`).
-pub(super) const X86_MMU_PG_PS: u64 = aspace_bindings::kX86MmuPgPs;
 /// Page table entry accessed bit (`A`).
 pub(super) const X86_MMU_PG_A: u64 = aspace_bindings::kX86MmuPgA;
+/// Page table entry dirty bit (`D`).
+pub(super) const X86_MMU_PG_D: u64 = aspace_bindings::kX86MmuPgD;
+/// Page table entry page size bit (`PS`).
+pub(super) const X86_MMU_PG_PS: u64 = aspace_bindings::kX86MmuPgPs;
 /// Page table entry PAT bit for 4 KiB PTEs.
 const X86_MMU_PG_PTE_PAT: u64 = aspace_bindings::kX86MmuPgPtePat;
 /// Page table entry PAT bit for large/huge pages.
@@ -158,6 +160,10 @@ const X86_EPT_R: u64 = aspace_bindings::kX86EptR;
 const X86_EPT_W: u64 = aspace_bindings::kX86EptW;
 /// EPT execute permission bit.
 const X86_EPT_X: u64 = aspace_bindings::kX86EptX;
+/// EPT accessed bit (`A`).
+const X86_EPT_A: u64 = aspace_bindings::kX86EptA;
+/// EPT dirty bit (`D`).
+const X86_EPT_D: u64 = aspace_bindings::kX86EptD;
 /// Bitmask covering the EPT memory type field.
 const X86_EPT_MEMORY_TYPE_MASK: u64 = aspace_bindings::kX86EptMemoryTypeMask;
 /// EPT uncached memory type.
@@ -920,11 +926,13 @@ fn split_x86_large_flags(level: PageTableLevel, mut flags: PtFlags) -> PtFlags {
 //   and static assertions guarantee `(X86_LARGE_FLAGS_MASK & !X86_MMU_PG_LARGE_PAT & X86_PG_FRAME)
 //   == 0`, `(X86_LARGE_FLAGS_MASK & X86_LARGE_PAGE_FRAME) == 0`, and
 //   `(X86_MMU_PG_PTE_PAT & X86_PG_FRAME) == 0`, no child physical frame bits can be corrupted).
+// - `ACCESSED_DIRTY_FLAGS` contains only the regular x86 MMU accessed/dirty bits (bits 5..=6).
 // - `tlb_invalidate()` calls `mp::sync_exec`, synchronously invalidating all queued entries (or
 //   performing a full shootdown) on all affected CPUs and marking inactive CPUs' PCIDs dirty before
 //   returning.
 unsafe impl PageTablePolicy for MmuPolicy {
     type Context = X86ArchVmAspace;
+    const ACCESSED_DIRTY_FLAGS: PtFlags = X86_MMU_PG_A | X86_MMU_PG_D;
 
     #[inline]
     fn top_level(&self) -> PageTableLevel {
@@ -1114,6 +1122,8 @@ impl EptPolicy {
 // - `terminal_flags()` sets only EPT permission and memory-type bits (bits 0..=5), and
 //   `split_flags()` returns the caller-masked flag bits unchanged without corrupting physical
 //   frame bits.
+// - `ACCESSED_DIRTY_FLAGS` contains only the EPT accessed/dirty bits (bits 8..=9), disjoint from
+//   the EPT memory-type field (bits 3..=5).
 // - `tlb_invalidate()` calls `broadcast_invept`, which synchronously invalidates the EPT context
 //   across all CPUs whenever any guest exists (`NUM_GUESTS != 0`). When `NUM_GUESTS == 0`, VMX is
 //   disabled on all CPUs so no EPT translations are active, and re-enabling VMX performs a global
@@ -1121,6 +1131,7 @@ impl EptPolicy {
 unsafe impl PageTablePolicy for EptPolicy {
     type Context = ();
     const SUPPORTS_UNIFIED: bool = false;
+    const ACCESSED_DIRTY_FLAGS: PtFlags = X86_EPT_A | X86_EPT_D;
 
     #[inline]
     fn top_level(&self) -> PageTableLevel {
@@ -1267,6 +1278,8 @@ impl NptPolicy {
 //   and static assertions guarantee `(X86_LARGE_FLAGS_MASK & !X86_MMU_PG_LARGE_PAT & X86_PG_FRAME)
 //   == 0`, `(X86_LARGE_FLAGS_MASK & X86_LARGE_PAGE_FRAME) == 0`, and
 //   `(X86_MMU_PG_PTE_PAT & X86_PG_FRAME) == 0`, no child physical frame bits can be corrupted).
+// - `ACCESSED_DIRTY_FLAGS` contains only the regular x86 MMU accessed/dirty bits (bits 5..=6),
+//   disjoint from all permission, PAT, `U/S`, `NX`, and frame bits.
 // - `tlb_invalidate()` calls `broadcast_svm_tlb_shootdown()`. Provided SVM guests and VCPUs uphold
 //   `broadcast_svm_tlb_shootdown()`'s `# Safety-usable invariant` (`svm/cpu_state.rs`) and
 //   `svm_enter_asm`'s `# Safety` preconditions (`svm/state.rs`):
@@ -1290,6 +1303,7 @@ impl NptPolicy {
 unsafe impl PageTablePolicy for NptPolicy {
     type Context = ();
     const SUPPORTS_UNIFIED: bool = false;
+    const ACCESSED_DIRTY_FLAGS: PtFlags = X86_MMU_PG_A | X86_MMU_PG_D;
 
     #[inline]
     fn top_level(&self) -> PageTableLevel {
@@ -2848,6 +2862,8 @@ pub(super) unsafe fn percpu_init() {
 /// x86 mmu tests
 #[unittest::suite(name = "x86_mmu")]
 mod tests {
+    use core::sync::atomic::AtomicUsize;
+
     use kprint::kformat;
     use pin_init::stack_pin_init;
     use unittest::{
@@ -4038,5 +4054,162 @@ mod tests {
         // SAFETY: Local inactive standalone guest aspace with no concurrent operations, no unified
         // references, and all mappings unmapped above.
         expect_ok!(unsafe { aspace.destroy() });
+    }
+
+    /// Test policy delegating to [`EptPolicy`] while counting TLB invalidations locally so the
+    /// test runs without VMX root operation.
+    struct TestEptPolicy(AtomicUsize);
+
+    impl TestEptPolicy {
+        fn new() -> Self {
+            Self(AtomicUsize::new(0))
+        }
+        fn tlb_invalidations(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    // SAFETY: Delegates all page-table format invariants to `EptPolicy`, sets
+    // `SUPPORTS_UNIFIED = false`, and is never installed into an EPTP/VMCS.
+    unsafe impl PageTablePolicy for TestEptPolicy {
+        type Context = ();
+        const SUPPORTS_UNIFIED: bool = false;
+        const ACCESSED_DIRTY_FLAGS: PtFlags = EptPolicy::ACCESSED_DIRTY_FLAGS;
+        fn top_level(&self) -> PageTableLevel {
+            EptPolicy.top_level()
+        }
+        fn allowed_flags(&self, flags: ArchMmuFlags) -> bool {
+            EptPolicy.allowed_flags(flags)
+        }
+        fn check_paddr(&self, paddr: PAddr) -> bool {
+            EptPolicy.check_paddr(paddr)
+        }
+        fn check_vaddr(&self, vaddr: VAddr) -> bool {
+            EptPolicy.check_vaddr(vaddr)
+        }
+        fn supports_page_size(&self, level: PageTableLevel) -> bool {
+            EptPolicy.supports_page_size(level)
+        }
+        fn intermediate_flags(&self) -> IntermediatePtFlags {
+            EptPolicy.intermediate_flags()
+        }
+        fn terminal_flags(&self, level: PageTableLevel, flags: ArchMmuFlags) -> PtFlags {
+            EptPolicy.terminal_flags(level, flags)
+        }
+        fn split_flags(&self, level: PageTableLevel, flags: PtFlags) -> PtFlags {
+            EptPolicy.split_flags(level, flags)
+        }
+        /// # Safety
+        ///
+        /// Preconditions match [`PageTablePolicy::tlb_invalidate`].
+        unsafe fn tlb_invalidate(
+            &self,
+            _pt: &X86PageTable<Self>,
+            _token: &LockToken<'_, X86PageTableLockClass<Self>>,
+            pending: &PendingTlbInvalidation,
+        ) {
+            if pending.count() != 0 || pending.full_shootdown {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn pt_flags_to_mmu_flags(&self, flags: PtFlags, level: PageTableLevel) -> ArchMmuFlags {
+            EptPolicy.pt_flags_to_mmu_flags(flags, level)
+        }
+    }
+
+    /// Walks the 4-level page table rooted at `pml4` and returns the leaf PTE pointer for `va`.
+    ///
+    /// # Safety
+    ///
+    /// `pml4` and every present non-leaf table along `va` must be live, non-large physmap tables.
+    unsafe fn leaf_pte(pml4: *const AtomicU64, va: usize) -> Option<*const AtomicU64> {
+        let va64 = va as u64;
+        let offsets = [
+            bits_shift(va64, 47, 39) as usize,
+            bits_shift(va64, 38, 30) as usize,
+            bits_shift(va64, 29, 21) as usize,
+            bits_shift(va64, 20, 12) as usize,
+        ];
+        let mut table = pml4;
+        for &index in &offsets[..3] {
+            // SAFETY: Caller guarantees `table` is a live 512-entry physmap table (`index < 512`).
+            let pte = unsafe { (*table.add(index)).load(Ordering::Acquire) };
+            if (pte & X86_MMU_PG_P) == 0 {
+                return None;
+            }
+            table = paddr_to_physmap_ptr(PAddr((pte & X86_PG_FRAME) as usize));
+        }
+        // SAFETY: Caller guarantees `table` is a live 512-entry physmap leaf table
+        // (`offsets[3] < 512`).
+        Some(unsafe { table.add(offsets[3]) })
+    }
+
+    /// ept noop upgrade avoids tlb invalidation
+    #[test]
+    fn ept_noop_upgrade_avoids_tlb_invalidation() {
+        // Verify that `update_entry` masks EPT accessed/dirty bits (bits 8-9) rather than regular
+        // MMU accessed/dirty bits (bits 5-6), which overlap `X86_EPT_WB` (bit 5).
+        const TEST_SIZE: usize = 4 * page::SIZE;
+        const TEST_ADDR: VAddr = VAddr(page::SIZE);
+        const RW_CACHED: ArchMmuFlags =
+            ARCH_MMU_FLAG_CACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+        const RW_UNCACHED: ArchMmuFlags =
+            ARCH_MMU_FLAG_UNCACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+
+        // SAFETY: `test_paf` is `None` (default PMM allocator).
+        stack_pin_init!(let pt = unsafe { X86PageTable::new_init(TestEptPolicy::new(), None) });
+        // SAFETY: Single-threaded test; `ptr::dangling()` is valid for ZST `Context = ()`.
+        assert_ok!(unsafe { pt.init(ptr::dangling()) });
+        // SAFETY: LIFO defer drops `unmap_page` before destroying `pt`.
+        let _destroy_pt = zr::defer(|| unsafe { pt.destroy(VAddr(0), TEST_SIZE) });
+
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+        // SAFETY: `vm_page` is exclusively owned and unmapped before this defer runs.
+        let _free_page = zr::defer(|| unsafe { pmm::free_page(vm_page) });
+
+        // SAFETY: Local non-unified test table; `pa` is owned and `TEST_ADDR` is in bounds.
+        assert_ok!(unsafe {
+            pt.map_pages(TEST_ADDR, &[pa], RW_CACHED, ExistingEntryAction::Error)
+        });
+        let mut unmap_page = zr::defer(|| {
+            // SAFETY: Local non-unified test table; `ENLARGE` does not harvest accessed bits.
+            let _ = unsafe { pt.unmap_pages(TEST_ADDR, 1, ARCH_UNMAP_OPTION_ENLARGE) };
+        });
+        expect_eq!(0usize, pt.policy().tlb_invalidations());
+
+        // Confirm the cached leaf entry sets `X86_EPT_WB` (which includes bit 5 / `X86_MMU_PG_A`).
+        // SAFETY: Single 4 KiB mapping at `TEST_ADDR` with no concurrent modifications.
+        let leaf = unwrap_some!(unsafe { leaf_pte(pt.virt(), TEST_ADDR.0) });
+        // SAFETY: `leaf` points to the live leaf PTE in `pt` with exclusive test access.
+        let leaf_val = unsafe { (*leaf).load(Ordering::Relaxed) };
+        expect_eq!(X86_EPT_WB, leaf_val & X86_EPT_MEMORY_TYPE_MASK);
+
+        // Upgrading an already-mapped cached EPT entry with identical flags must be a no-op.
+        // SAFETY: Same local table and in-bounds `TEST_ADDR` preconditions as initial map.
+        expect_ok!(unsafe {
+            pt.map_pages(TEST_ADDR, &[pa], RW_CACHED, ExistingEntryAction::Upgrade)
+        });
+        expect_eq!(0usize, pt.policy().tlb_invalidations());
+
+        // Hardware EPT accessed/dirty bits must also be ignored by the no-op check.
+        // SAFETY: `leaf` points to the live leaf PTE in `pt` with exclusive test access.
+        unsafe { (*leaf).fetch_or(X86_EPT_A | X86_EPT_D, Ordering::Relaxed) };
+        // SAFETY: Same local table and in-bounds `TEST_ADDR` preconditions as initial map.
+        expect_ok!(unsafe {
+            pt.map_pages(TEST_ADDR, &[pa], RW_CACHED, ExistingEntryAction::Upgrade)
+        });
+        expect_eq!(0usize, pt.policy().tlb_invalidations());
+
+        // Changing the EPT memory type (WB <-> UC, which toggles bit 5) must still invalidate.
+        // SAFETY: `TEST_ADDR` is mapped in bounds on this local non-unified test table.
+        expect_ok!(unsafe { pt.protect_pages(TEST_ADDR, 1, RW_UNCACHED) });
+        expect_eq!(1usize, pt.policy().tlb_invalidations());
+        // SAFETY: `TEST_ADDR` is mapped in bounds on this local non-unified test table.
+        expect_ok!(unsafe { pt.protect_pages(TEST_ADDR, 1, RW_CACHED) });
+        expect_eq!(2usize, pt.policy().tlb_invalidations());
+
+        // SAFETY: Local non-unified test table; `ENLARGE` does not harvest accessed bits.
+        expect_ok!(unsafe { pt.unmap_pages(TEST_ADDR, 1, ARCH_UNMAP_OPTION_ENLARGE) });
+        unmap_page.cancel();
     }
 }
