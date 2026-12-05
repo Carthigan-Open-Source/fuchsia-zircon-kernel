@@ -111,35 +111,38 @@ pub struct BootOptions {
     #[option("kernel.bypass-debuglog")]
     pub bypass_debuglog: bool,
 
-    /// This option controls whether page compression should be performed in response to memory pressure.
+    /// This option controls whether page compression should be performed in response to memory
+    /// pressure.
     ///
-    /// For this option to have any effect kernel.page-scanner.enable-eviction needs to be enabled and both
-    /// kernel.compression.strategy and kernel.compression.storage-strategy need to be set.
+    /// For this option to have any effect kernel.page-scanner.enable-eviction needs to be enabled
+    /// and both kernel.compression.strategy and kernel.compression.storage-strategy need to be set.
     #[option("kernel.compression.at_memory_pressure")]
     pub compression_at_memory_pressure: bool,
 
-    /// This option controls the acceleration factor provided to the LZ4 compression implementation. Refer
-    /// to the current LZ4 implementation for how this value will be interpreted.
+    /// This option controls the acceleration factor provided to the LZ4 compression implementation.
+    /// Refer to the current LZ4 implementation for how this value will be interpreted.
     #[option("kernel.compression.lz4.acceleration", default = 11)]
     pub compression_lz4_acceleration: u32,
 
-    /// Enables a testing option that causes the VM to random immediately compress pages, regardless of
-    /// their age. This is intended to facilitate testing of the compression paths without needing to wait
-    /// for pages to age and put the system into a low memory state. It is an error to enable this option
-    /// if the kernel is not built with debugging assertions enabled, or if a compression and storage
-    /// strategy are not set.
+    /// Enables a testing option that causes the VM to random immediately compress pages, regardless
+    /// of their age. This is intended to facilitate testing of the compression paths without
+    /// needing to wait for pages to age and put the system into a low memory state. It is an error
+    /// to enable this option if the kernel is not built with debugging assertions enabled, or if a
+    /// compression and storage strategy are not set.
     #[option("kernel.compression.random-debug-compress")]
     pub random_debug_compress: bool,
 
-    /// This option controls whether anonymous pages are placed in the reclaimable page queues and have
-    /// associated age information. Enabling this adds a small overhead to anonymous pages for age tracking,
-    /// but is required for options like "kernel.compression.at_memory_pressure" to have any effect.
+    /// This option controls whether anonymous pages are placed in the reclaimable page queues and
+    /// have associated age information. Enabling this adds a small overhead to anonymous pages for
+    /// age tracking, but is required for options like "kernel.compression.at_memory_pressure" to
+    /// have any effect.
     #[option("kernel.compression.reclaim_anonymous")]
     pub compression_reclaim_anonymous: bool,
 
-    /// This option is similar to "kernel.compression.reclaim_anonymous" but applies to the zero forks of
-    /// anonymous pages. Enabling this makes the "kernel.page-scanner.zero-page-scans-per-second" option
-    /// have no effect, and it is an error to enable this without enabling "kernel.compression.reclaim_anonymous".
+    /// This option is similar to "kernel.compression.reclaim_anonymous" but applies to the zero
+    /// forks of anonymous pages. Enabling this makes the
+    /// "kernel.page-scanner.zero-page-scans-per-second" option have no effect, and it is an error
+    /// to enable this without enabling "kernel.compression.reclaim_anonymous".
     #[option("kernel.compression.reclaim_zero_forks")]
     pub compression_reclaim_zero_forks: bool,
 
@@ -156,17 +159,19 @@ pub struct BootOptions {
     /// - `none`
     /// - `lz4`
     ///
-    /// This option selects the desired compression strategy to be used when a page needs to be compressed.
-    /// If `none` is set then `kernel.compression.storage-strategy` must also be `none`. Selecting `none`
-    /// effectively disables compression.
+    /// This option selects the desired compression strategy to be used when a page needs to be
+    /// compressed. If `none` is set then `kernel.compression.storage-strategy` must also be `none`.
+    /// Selecting `none` effectively disables compression.
     #[option("kernel.compression.strategy")]
     pub compression_strategy: CompressionStrategy,
 
-    /// This option controls the compression threshold that must be achieved for a compressed page to be
-    /// stored. Pages that do not achieve this threshold will continue to be stored uncompressed instead.
+    /// This option controls the compression threshold that must be achieved for a compressed page
+    /// to be stored. Pages that do not achieve this threshold will continue to be stored
+    /// uncompressed instead.
     ///
-    /// The option is a percentage, with a value of 100 meaning a page just needs to compress to at least
-    /// its original size, and a value of 0 meaning that page would need to compress to a zero size.
+    /// The option is a percentage, with a value of 100 meaning a page just needs to compress to at
+    /// least its original size, and a value of 0 meaning that page would need to compress to a zero
+    /// size.
     ///
     /// Valid values are between 1 and 100, inclusive.
     #[option("kernel.compression.threshold", default = 70)]
@@ -236,8 +241,8 @@ pub struct BootOptions {
     /// When `false`, both `zx_debug_read()` and `zx_debug_write()` will fail with
     /// `ZX_ERR_NOT_SUPPORTED`.
     ///
-    /// When `output-only`, `zx_debug_read()` will fail with `ZX_ERR_NOT_SUPPORTED`, but `zx_debug_write()`
-    /// will work normally.
+    /// When `output-only`, `zx_debug_read()` will fail with `ZX_ERR_NOT_SUPPORTED`, but
+    /// `zx_debug_write()` will work normally.
     ///
     /// When `true`, both will work normally.
     #[option("kernel.enable-serial-syscalls")]
@@ -254,7 +259,8 @@ pub struct BootOptions {
     /// When running an entropy collector quality test, collect the provided number of
     /// bytes.
     ///
-    /// The maximum value can be increased by defining `ENTROPY_COLLECTOR_TEST_MAXLEN` as such value.
+    /// The maximum value can be increased by defining `ENTROPY_COLLECTOR_TEST_MAXLEN` as such
+    /// value.
     #[option("kernel.entropy-test.len", default = MAX_ENTROPY_LENGTH)]
     pub entropy_test_len: u64,
 
@@ -299,9 +305,9 @@ pub struct BootOptions {
     #[option("kernel.heap.alloc-fill-threshold")]
     pub heap_alloc_fill_threshold: u64,
 
-    /// If set to true, enables the use of a virtually managed kernel heap instead of one managed directly
-    /// out of the physmap. The virtual heap may have some performance and memory usage overheads, but will
-    /// not exhaust due to fragmentation.
+    /// If set to true, enables the use of a virtually managed kernel heap instead of one managed
+    /// directly out of the physmap. The virtual heap may have some performance and memory usage
+    /// overheads, but will not exhaust due to fragmentation.
     #[option("kernel.heap.enable-virtual")]
     pub enable_virtual_heap: bool,
 
@@ -531,16 +537,16 @@ pub struct BootOptions {
     /// If set to `jobkill`, when encountering OOM, the kernel attempts to kill jobs that
     /// have the `ZX_PROP_JOB_KILL_ON_OOM` bit set to recover memory.
     ///
-    /// If set to `reboot`, when encountering OOM, the kernel signals an out-of-memory
-    /// event (see `zx_system_get_event()`), waits some period, and then reboots the
-    /// system. The length of the wait period is set by the
-    /// `kernel.oom.reboot-timeout-ms` boot option, and the expectation is that during this wait period,
-    /// userspace will trigger a shutdown upon receiving the OOM signal.
+    /// If set to `reboot`, when encountering OOM, the kernel signals an out-of-memory event (see
+    /// `zx_system_get_event()`), waits some period, and then reboots the system. The length of the
+    /// wait period is set by the `kernel.oom.reboot-timeout-ms` boot option, and the expectation is
+    /// that during this wait period, userspace will trigger a shutdown upon receiving the OOM
+    /// signal.
     #[option("kernel.oom.behavior")]
     pub oom_behavior: OomBehavior,
 
-    /// This option specifies the free memory threshold at which the kernel will signal a Critical memory
-    /// pressure event, signaling that processes should free up memory.
+    /// This option specifies the free memory threshold at which the kernel will signal a Critical
+    /// memory pressure event, signaling that processes should free up memory.
     // LINT.IfChange
     #[option("kernel.oom.critical-mb", default = 150)]
     // LINT.ThenChange(//src/starnix/kernel/meta/starnix_kernel.cml)
@@ -561,8 +567,8 @@ pub struct BootOptions {
     #[option("kernel.oom.debounce-mb", default = 1)]
     pub oom_debounce_mb: u64,
 
-    /// This option turns on out-of-memory (OOM) monitoring in the kernel, which takes action
-    /// per `kernel.oom.behavior` when the PMM has less than `kernel.oom.outofmemory-mb` free memory,
+    /// This option turns on out-of-memory (OOM) monitoring in the kernel, which takes action per
+    /// `kernel.oom.behavior` when the PMM has less than `kernel.oom.outofmemory-mb` free memory,
     /// and no memory can be reclaimed.
     ///
     /// An OOM can be manually triggered by the command `k mem oom`, which will cause
@@ -580,9 +586,9 @@ pub struct BootOptions {
     #[option("kernel.oom.enable", default = true)]
     pub oom_enabled: bool,
 
-    /// If set to `true`, this option triggers kernel eviction of reclaimable memory at the Warning memory
-    /// pressure state. If set to `false`, eviction is instead triggered at the Critical memory pressure
-    /// state.
+    /// If set to `true`, this option triggers kernel eviction of reclaimable memory at the Warning
+    /// memory pressure state. If set to `false`, eviction is instead triggered at the Critical
+    /// memory pressure state.
     #[option("kernel.oom.evict-at-warning")]
     pub oom_evict_at_warning: bool,
 
@@ -592,22 +598,22 @@ pub struct BootOptions {
     #[option("kernel.oom.evict-continuous")]
     pub oom_evict_continuous: bool,
 
-    /// This option specifies whether the kernel should also evict a minimum amount of memory along with
-    /// trying to meet the target free memory goal. If userspace also frees memory in response to memory
-    /// pressure, this ensures some fairness by having kernel eviction share the load.
+    /// This option specifies whether the kernel should also evict a minimum amount of memory along
+    /// with trying to meet the target free memory goal. If userspace also frees memory in response
+    /// to memory pressure, this ensures some fairness by having kernel eviction share the load.
     #[option("kernel.oom.evict-with-min-target", default = true)]
     pub oom_evict_with_min_target: bool,
 
-    /// This option specifies the duration (in milliseconds) by which the kernel delays eviction when
-    /// eviction is required by a change in memory pressure state. This delay allows userspace components
-    /// responding to memory pressure to reclaim memory first, avoiding thrash due to interference with
-    /// kernel eviction.
+    /// This option specifies the duration (in milliseconds) by which the kernel delays eviction
+    /// when eviction is required by a change in memory pressure state. This delay allows userspace
+    /// components responding to memory pressure to reclaim memory first, avoiding thrash due to
+    /// interference with kernel eviction.
     #[option("kernel.oom.eviction-delay-ms", default = 5000)]
     pub oom_eviction_delay_ms: u64,
 
-    /// This option specifies the granularity (in MB) at which the kernel will try to synchronously evict
-    /// memory to avoid entering the out-of-memory state. Note that this value is independent of the
-    /// kernel.oom.evict-with-min-target, and they do not influence each other.
+    /// This option specifies the granularity (in MB) at which the kernel will try to synchronously
+    /// evict memory to avoid entering the out-of-memory state. Note that this value is independent
+    /// of the kernel.oom.evict-with-min-target, and they do not influence each other.
     #[option("kernel.oom.eviction-delta-at-oom-mb", default = 10)]
     pub oom_eviction_delta_at_oom_mb: u64,
 
@@ -629,17 +635,18 @@ pub struct BootOptions {
     /// capturing diagnostic memory information close to the OOM, since capturing state exactly
     /// at the OOM might not be possible.
     ///
-    /// For example, if `kernel.oom.outofmemory-mb` is set to 50 and `kernel.oom.imminent-oom-delta-mb`
-    /// is set to 20, an imminent-out-of-memory event will be signaled at 70MB (i.e. 50MB + 20MB)
-    /// free memory, while out-of-memory will be signaled at 50MB free memory.
+    /// For example, if `kernel.oom.outofmemory-mb` is set to 50 and
+    /// `kernel.oom.imminent-oom-delta-mb` is set to 20, an imminent-out-of-memory event will be
+    /// signaled at 70MB (i.e. 50MB + 20MB) free memory, while out-of-memory will be signaled at
+    /// 50MB free memory.
     ///
     /// Setting this value to 0 will disable the imminent-out-of-memory event.
     #[option("kernel.oom.imminent-oom-delta-mb", default = 10)]
     pub oom_imminent_oom_delta_mb: u64,
 
-    /// This option specifies the free memory threshold at which the kernel will signal an out-of-memory
-    /// event and take action as specified by `kernel.oom.behavior`, if there is no reclaimable memory that
-    /// can be freed up.
+    /// This option specifies the free memory threshold at which the kernel will signal an
+    /// out-of-memory event and take action as specified by `kernel.oom.behavior`, if there is no
+    /// reclaimable memory that can be freed up.
     // LINT.IfChange
     #[option("kernel.oom.outofmemory-mb", default = 50)]
     // LINT.ThenChange(//src/starnix/kernel/meta/starnix_kernel.cml)
@@ -651,48 +658,50 @@ pub struct BootOptions {
     #[option("kernel.oom.reboot-timeout-ms", default = 50000)]
     pub oom_timeout_ms: u32,
 
-    /// This option controls whether potentially user-visible PMM allocation failures due to running out of
-    /// memory trigger an OOM response.
+    /// This option controls whether potentially user-visible PMM allocation failures due to running
+    /// out of memory trigger an OOM response.
     #[option("kernel.oom.trigger-on-alloc-failure", default = true)]
     pub oom_trigger_on_alloc_failure: bool,
 
-    /// This option specifies the free memory threshold at which the kernel will signal a Warning memory
-    /// pressure event, signaling that processes should slow down memory allocations.
+    /// This option specifies the free memory threshold at which the kernel will signal a Warning
+    /// memory pressure event, signaling that processes should slow down memory allocations.
     // LINT.IfChange
     #[option("kernel.oom.warning-mb", default = 300)]
     // LINT.ThenChange(//src/starnix/kernel/meta/starnix_kernel.cml)
     pub oom_warning_threshold_mb: u64,
 
-    /// Sets the time, in milliseconds, between harvesting page access information. Lower values provide
-    /// greater age fidelity and will improve accuracy of page reclamation choices at the expense of
-    /// increased CPU time spent harvesting.
+    /// Sets the time, in milliseconds, between harvesting page access information. Lower values
+    /// provide greater age fidelity and will improve accuracy of page reclamation choices at the
+    /// expense of increased CPU time spent harvesting.
     ///
     /// There is no benefit to setting this to be lower than the
     /// `kernel.page-scanner.min-aging-interval-ms`.
     #[option("kernel.page-scanner.accessed-scan-interval-ms", default = 3000)]
     pub page_scanner_accessed_scan_interval_ms: u32,
 
-    /// Controls the allowable ratio of active pages, compared to inactive pages, before aging is triggered.
-    /// The ratio is represented as a multiplier to simplify the kernel algorithm which is
-    /// `should_age = active_page_count * active_ratio_multiplier > inactive_page_count`. Higher multipliers
-    /// will result in more frequent aging events and hence less pages being in the active set. A multiplier
-    /// of 0 will disable aging based on the active page ratio.
+    /// Controls the allowable ratio of active pages, compared to inactive pages, before aging is
+    /// triggered. The ratio is represented as a multiplier to simplify the kernel algorithm which
+    /// is `should_age = active_page_count * active_ratio_multiplier > inactive_page_count`. Higher
+    /// multipliers will result in more frequent aging events and hence less pages being in the
+    /// active set. A multiplier of 0 will disable aging based on the active page ratio.
     ///
     /// The active ratio only triggers aging in the period between the
-    /// `kernel.page-scanner.min-aging-interval-ms` and the `kernel.page-scanner.max-aging-interval-ms`,
-    /// and as such has no effect if the intervals are equal.
+    /// `kernel.page-scanner.min-aging-interval-ms` and the
+    /// `kernel.page-scanner.max-aging-interval-ms`, and as such has no effect if the intervals are
+    /// equal.
     #[option("kernel.page-scanner.active-ratio-multiplier", default = 2)]
     pub page_scanner_active_ratio_multiplier: u32,
 
-    /// When set, allows the kernel to free up reclaimable memory, by evicting file pages and unlocked
-    /// discardable VMOs, or by performing page compressions. Reclamation can reduce memory usage and
-    /// prevent out of memory scenarios, but removes some timing predictability from system behavior.
+    /// When set, allows the kernel to free up reclaimable memory, by evicting file pages and
+    /// unlocked discardable VMOs, or by performing page compressions. Reclamation can reduce memory
+    /// usage and prevent out of memory scenarios, but removes some timing predictability from
+    /// system behavior.
     #[option("kernel.page-scanner.enable-eviction", default = true)]
     pub page_scanner_enable_eviction: bool,
 
-    /// Sets any reclamation action to take on old pages in the LRU queue. These actions occur regardless of
-    /// memory pressure. If the `none` action is specified then pages will not be reclaimed just because
-    /// they are old.
+    /// Sets any reclamation action to take on old pages in the LRU queue. These actions occur
+    /// regardless of memory pressure. If the `none` action is specified then pages will not be
+    /// reclaimed just because they are old.
     ///
     /// Supported actions are:
     /// - `none`
@@ -702,27 +711,27 @@ pub struct BootOptions {
     #[option("kernel.page-scanner.lru-action")]
     pub lru_action: ScannerLruAction,
 
-    /// Sets the maximum time, in milliseconds, between successive aging events. This time is the potential
-    /// worst case coarseness of page age information, and higher values can result in not having
-    /// sufficient age information to perform reclamation if system behavior rapidly changes. Lower values
-    /// will cause pages to lose fidelity information by accumulating in the oldest bucket increasing the
-    /// chance that when reclamation happens a sub-optimal page is chosen.
+    /// Sets the maximum time, in milliseconds, between successive aging events. This time is the
+    /// potential worst case coarseness of page age information, and higher values can result in not
+    /// having sufficient age information to perform reclamation if system behavior rapidly changes.
+    /// Lower values will cause pages to lose fidelity information by accumulating in the oldest
+    /// bucket increasing the chance that when reclamation happens a sub-optimal page is chosen.
     ///
     /// This value should be greater than or equal to `kernel.page-scanner.min-aging-interval-ms`.
     #[option("kernel.page-scanner.max-aging-interval-ms", default = 15000)]
     pub page_scanner_max_aging_interval_ms: u32,
 
-    /// Sets the minimum time, in milliseconds, between successive aging events. Higher values here will
-    /// provide a more stable active set with less chance of thrashing like behavior and less time spent
-    /// harvesting page access information. Lower values will allow for smaller active sets, increasing
-    /// opportunities for reclamation.
+    /// Sets the minimum time, in milliseconds, between successive aging events. Higher values here
+    /// will provide a more stable active set with less chance of thrashing like behavior and less
+    /// time spent harvesting page access information. Lower values will allow for smaller active
+    /// sets, increasing opportunities for reclamation.
     ///
     /// This value should be less than or equal to `kernel.page-scanner.max-aging-interval-ms`.
     #[option("kernel.page-scanner.min-aging-interval-ms", default = 2000)]
     pub page_scanner_min_aging_interval_ms: u32,
 
-    /// Sets the rate, in milliseconds, that page tables will be scanned. Any page tables not used between
-    /// two successive scans are candidates for eviction.
+    /// Sets the rate, in milliseconds, that page tables will be scanned. Any page tables not used
+    /// between two successive scans are candidates for eviction.
     ///
     /// This option only has an effect if `kernel.page-scanner.page-table-eviction-policy=always`.
     #[option("kernel.page-scanner.page-table-eviction-period-ms", default = 10000)]
@@ -841,17 +850,18 @@ pub struct BootOptions {
     #[option("kernel.pmm-checker.fill-size")]
     pub pmm_checker_fill_size: AutoOr<u64>,
 
-    /// Enables a testing option that causes the PMM to randomly fail wait-able page allocations with
-    /// ZX_ERR_SHOULD_WAIT, regardless of the current memory level. This is intended to facilitate testing
-    /// of the waiting paths without needing to put the system into a low memory state. It is an error to
-    /// enable this option if the kernel is not built with debugging assertions enabled.
+    /// Enables a testing option that causes the PMM to randomly fail wait-able page allocations
+    /// with ZX_ERR_SHOULD_WAIT, regardless of the current memory level. This is intended to
+    /// facilitate testing of the waiting paths without needing to put the system into a low memory
+    /// state. It is an error to enable this option if the kernel is not built with debugging
+    /// assertions enabled.
     #[option("kernel.pmm.alloc-random-should-wait")]
     pub pmm_alloc_random_should_wait: bool,
 
-    /// Specifies the maximum number of observers any single port may have. When this limit is reached, a
-    /// Zircon exception is raised in the process that crosses the limit. This value should be high enough
-    /// that well behaved programs will not hit the limit, but low enough to terminate misbehaving programs
-    /// before they impact the system.
+    /// Specifies the maximum number of observers any single port may have. When this limit is
+    /// reached, a Zircon exception is raised in the process that crosses the limit. This value
+    /// should be high enough that well behaved programs will not hit the limit, but low enough to
+    /// terminate misbehaving programs before they impact the system.
     #[option("kernel.port.max-observers", default = 50000)]
     pub max_port_observers: u64,
 
@@ -920,7 +930,8 @@ pub struct BootOptions {
     #[option("kernel.root-job.behavior")]
     pub root_job_behavior: RootJobBehavior,
 
-    /// The option allows a notice to be printed when the root job is either terminated, or has no jobs
+    /// The option allows a notice to be printed when the root job is either terminated, or has no
+    /// jobs
     ///  and no processes.
     #[option("kernel.root-job.notice")]
     pub root_job_notice: SmallString,
@@ -1047,8 +1058,8 @@ pub struct BootOptions {
     #[option("kernel.scheduler.pi-target-eligibility", default = true)]
     pub scheduler_pi_target_eligibility: bool,
 
-    /// When searching for a CPU on which to place a task, prefer little cores over big cores.  Enabling
-    /// this option trades off improved performance in favor of reduced power consumption.
+    /// When searching for a CPU on which to place a task, prefer little cores over big cores.
+    /// Enabling this option trades off improved performance in favor of reduced power consumption.
     ///
     /// DEPRECATED - This option is scheduled to be removed in an upcoming release.  Do not take any
     /// critical dependencies on it.
@@ -1159,22 +1170,22 @@ pub struct BootOptions {
     #[option("kernel.smp.ht", default = true)]
     pub smp_ht_enabled: bool,
 
-    /// This option caps the number of CPUs to initialize.  It cannot be greater than *SMP\_MAX\_CPUS*
-    /// for a specific architecture.
+    /// This option caps the number of CPUs to initialize.  It cannot be greater than
+    /// *SMP\_MAX\_CPUS* for a specific architecture.
     ///
     /// The default "auto" value represents an architecture-specific default.
     #[option("kernel.smp.maxcpus")]
     pub smp_max_cpus: AutoOr<u32>,
 
-    /// This controls the offset at which a canary will be placed on the kernel stacks. If the canary is
-    /// corrupted this indicates that the stack reached at least that depth during usage, and this can be
-    /// used as an early warning for stack usage nearing the limit. The offset is defined using a
-    /// percentage to account for the variability of kernel stack sizes. e.g. a value of 0 will place the
-    /// canary at the very end of the stack, meaning it will get corrupted at the same time as the stack
-    /// overflows.
+    /// This controls the offset at which a canary will be placed on the kernel stacks. If the
+    /// canary is corrupted this indicates that the stack reached at least that depth during usage,
+    /// and this can be used as an early warning for stack usage nearing the limit. The offset is
+    /// defined using a percentage to account for the variability of kernel stack sizes. e.g. a
+    /// value of 0 will place the canary at the very end of the stack, meaning it will get corrupted
+    /// at the same time as the stack overflows.
     ///
-    /// Canary detection is performed on stack free, i.e. thread termination, and will generate a kernel
-    /// OOPS if the canary is corrupted.
+    /// Canary detection is performed on stack free, i.e. thread termination, and will generate a
+    /// kernel OOPS if the canary is corrupted.
     #[option("kernel.stack.canary-percent-free")]
     pub stack_canary_percent_free: u64,
 
@@ -1195,9 +1206,9 @@ pub struct BootOptions {
     #[option("kernel.ubsan.action", default = CheckFailAction::Panic)]
     pub ubsan_action: CheckFailAction,
 
-    /// This options configures the maximum number of outstanding requests to emit to the debuglog when
-    /// reporting an overtime condition. If there are a large number of outstanding requests, the details of
-    /// all of them may not be useful, and can overload the debuglog.
+    /// This options configures the maximum number of outstanding requests to emit to the debuglog
+    /// when reporting an overtime condition. If there are a large number of outstanding requests,
+    /// the details of all of them may not be useful, and can overload the debuglog.
     #[option("kernel.userpager.overtime_printout_limit", default = 4)]
     pub userpager_overtime_printout_limit: u32,
 
@@ -1231,8 +1242,8 @@ pub struct BootOptions {
     #[option("ktrace.grpmask")]
     pub ktrace_grpmask: u32,
 
-    /// If this option is set, the `zx_clock_get_monotonic` and `zx_clock_get_boot` vDSO calls will be
-    /// forced to be a true syscall, instead of simply performing a transformation of the tick
+    /// If this option is set, the `zx_clock_get_monotonic` and `zx_clock_get_boot` vDSO calls will
+    /// be forced to be a true syscall, instead of simply performing a transformation of the tick
     /// counter in user-mode.
     #[option("vdso.clock_get_force_syscall")]
     pub vdso_clock_get_force_syscall: bool,
@@ -1296,9 +1307,9 @@ pub struct BootOptions {
     #[option("kernel.arm64.atomics")]
     pub arm64_atomics: Arm64Atomics,
 
-    /// If set, tries to initialize the dap debug aperture at a hard coded address for the particular
-    /// system on chip. Currently accepted values are amlogic-t931g, amlogic-s905d2, amlogic-s905d3g, and
-    /// amlogic-a311d.
+    /// If set, tries to initialize the dap debug aperture at a hard coded address for the
+    /// particular system on chip. Currently accepted values are amlogic-t931g, amlogic-s905d2,
+    /// amlogic-s905d3g, and amlogic-a311d.
     #[cfg(target_arch = "aarch64")]
     #[option("kernel.arm64.debug.dap-rom-soc")]
     pub arm64_debug_dap_rom_soc: SmallString,
