@@ -19,15 +19,16 @@ use core::marker::PhantomPinned;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{
-    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount, Recyclable,
-    RefPtr, is_sentinel_ptr, ref_counted,
+    Array, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount,
+    Recyclable, RefPtr, is_sentinel_ptr, ref_counted,
 };
 use kalloc::AllocError;
 use ksync::{BrwLockPi, guarded, kcell_init};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
 use zx_status::Status;
 use zx_types::{
-    ZX_HANDLE_INVALID, ZX_KOID_INVALID, ZX_POL_BAD_HANDLE, zx_handle_t, zx_koid_t, zx_rights_t,
+    ZX_HANDLE_INVALID, ZX_KOID_INVALID, ZX_POL_BAD_HANDLE, zx_handle_t, zx_info_handle_extended_t,
+    zx_koid_t, zx_rights_t,
 };
 
 /// Maps a Handle's base value and mixer to a user-visible handle value.
@@ -787,6 +788,42 @@ impl HandleTable {
         }
 
         Ok(())
+    }
+
+    /// Populates extended handle information into a newly allocated buffer.
+    pub fn get_handle_info(&self) -> Result<Array<zx_info_handle_extended_t>, Status> {
+        loop {
+            let count = self.handle_count() as usize;
+            // TODO: Bug 45685. This memory allocation should come from a different pool since it
+            // can be larger than one page.
+            let mut slice = Array::<zx_info_handle_extended_t>::try_new_zeroed_slice(count)
+                .map_err(|_| Status::NO_MEMORY)?;
+
+            {
+                ksync::lock!(let guard = self.read_lock());
+                if count != *guard.count() as usize {
+                    continue;
+                }
+
+                let mut index = 0;
+                let read_guard = guard.as_token_guard();
+                self.for_each_handle_locked(&read_guard, |handle, rights, disp| {
+                    debug_assert!(index < slice.len());
+                    slice[index] = zx_info_handle_extended_t {
+                        type_: disp.get_type(),
+                        handle_value: handle,
+                        rights,
+                        reserved: 0,
+                        koid: disp.get_koid(),
+                        related_koid: disp.get_related_koid(),
+                        peer_owner_koid: 0,
+                    };
+                    index += 1;
+                    Ok(())
+                })?;
+            }
+            return Ok(slice);
+        }
     }
 
     /// Cleans up all handles in the handle table when all associated processes terminate.

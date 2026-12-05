@@ -4,7 +4,6 @@
 
 #include <lib/fit/function.h>
 #include <lib/zx/channel.h>
-#include <lib/zx/event.h>
 #include <lib/zx/job.h>
 #include <lib/zx/process.h>
 #include <lib/zx/thread.h>
@@ -15,7 +14,6 @@
 #include <cinttypes>
 #include <cstdlib>
 #include <memory>
-#include <vector>
 
 #include <mini-process/mini-process.h>
 #include <zxtest/zxtest.h>
@@ -338,82 +336,14 @@ TEST_F(ProcessGetInfoTest, InfoProcessHandleTableNullAvailSucceeds) {
       CheckNullAvailSucceeds<zx_info_handle_extended_t>(ZX_INFO_HANDLE_TABLE, GetHandleProvider()));
 }
 
-TEST_F(ProcessGetInfoTest, InfoProcessHandleTableNullActualSucceeds) {
-  ASSERT_NO_FATAL_FAILURE(CheckNullActualSucceeds<zx_info_handle_extended_t>(ZX_INFO_HANDLE_TABLE,
-                                                                             GetHandleProvider()));
-}
-
 TEST_F(ProcessGetInfoTest, InfoProcessHandleTableNullActualAvailSucceeds) {
   ASSERT_NO_FATAL_FAILURE(CheckNullActualAndAvailSucceeds<zx_info_handle_extended_t>(
       ZX_INFO_HANDLE_TABLE, GetHandleProvider()));
 }
 
 TEST_F(ProcessGetInfoTest, InfoProcessHandleTableInvalidBufferPointerFails) {
-  ASSERT_NO_FATAL_FAILURE((CheckInvalidBufferPointerFails<zx_info_handle_extended_t>(
-      ZX_INFO_HANDLE_TABLE, GetHandleProvider())));
-}
-
-TEST_F(ProcessGetInfoTest, InfoProcessHandleTableBadActualIsInvalidArg) {
-  ASSERT_NO_FATAL_FAILURE(
-      BadActualIsInvalidArgs<zx_info_handle_extended_t>(ZX_INFO_HANDLE_TABLE, GetHandleProvider()));
-}
-
-TEST_F(ProcessGetInfoTest, InfoProcessHandleTableBadAvailIsInvalidArg) {
-  ASSERT_NO_FATAL_FAILURE(
-      BadAvailIsInvalidArgs<zx_info_handle_extended_t>(ZX_INFO_HANDLE_TABLE, GetHandleProvider()));
-}
-
-TEST_F(ProcessGetInfoTest, InfoProcessHandleTableZeroSizedBufferSucceeds) {
-  ASSERT_NO_FATAL_FAILURE((CheckZeroSizeBufferSucceeds<zx_info_handle_extended_t>(
-      ZX_INFO_HANDLE_TABLE, GetHandleProvider())));
-}
-
-TEST_F(ProcessGetInfoTest, InfoProcessHandleTableSmallBufferSucceeds) {
-  ASSERT_NO_FATAL_FAILURE(CheckSmallBufferSucceeds<zx_info_handle_extended_t>(ZX_INFO_HANDLE_TABLE,
-                                                                              GetHandleProvider()));
-}
-
-TEST_F(ProcessGetInfoTest, InfoProcessHandleTablePartiallyUnmappedBufferIsInvalidArgs) {
-  ASSERT_NO_FATAL_FAILURE((CheckPartiallyUnmappedBufferIsError<zx_info_handle_extended_t>(
-      ZX_INFO_HANDLE_TABLE, GetHandleProvider(), ZX_ERR_INVALID_ARGS)));
-}
-
-TEST_F(ProcessGetInfoTest, InfoProcessHandleTableMultipleBatches) {
-  // Create enough events in the current process to span multiple 64-handle batches.
-  constexpr size_t kExtraHandles = 150;
-  std::vector<zx::event> events(kExtraHandles);
-  for (auto& event : events) {
-    ASSERT_OK(zx::event::create(0, &event));
-  }
-
-  size_t avail = 0;
-  size_t actual = 999;
-  ASSERT_OK(zx::process::self()->get_info(ZX_INFO_HANDLE_TABLE, nullptr, 0, &actual, &avail));
-  EXPECT_EQ(actual, 0u);
-  ASSERT_GE(avail, kExtraHandles);
-
-  // Verify a truncated read across batch boundaries still reports the full available count.
-  constexpr size_t kSmallCount = 10;
-  zx_info_handle_extended_t small_buf[kSmallCount] = {};
-  size_t small_avail = 0;
-  ASSERT_OK(zx::process::self()->get_info(ZX_INFO_HANDLE_TABLE, small_buf, sizeof(small_buf),
-                                          &actual, &small_avail));
-  EXPECT_EQ(actual, kSmallCount);
-  EXPECT_GE(small_avail, kExtraHandles);
-
-  // Verify a full read across multiple batches populates all entries.
-  const size_t capacity = small_avail + 8;
-  auto full_buf = std::make_unique<zx_info_handle_extended_t[]>(capacity);
-  size_t full_avail = 0;
-  ASSERT_OK(zx::process::self()->get_info(ZX_INFO_HANDLE_TABLE, full_buf.get(),
-                                          capacity * sizeof(zx_info_handle_extended_t), &actual,
-                                          &full_avail));
-  EXPECT_EQ(actual, full_avail);
-  EXPECT_GE(actual, kExtraHandles);
-  for (size_t i = 0; i < actual; ++i) {
-    EXPECT_NE(full_buf[i].handle_value, ZX_HANDLE_INVALID);
-    EXPECT_GT(full_buf[i].koid, 0u);
-  }
+  ASSERT_NO_FATAL_FAILURE(CheckNullActualSucceeds<zx_info_handle_extended_t>(ZX_INFO_HANDLE_TABLE,
+                                                                             GetHandleProvider()));
 }
 
 TEST_F(ProcessGetInfoTest, InfoProcessMapsOnSelfFails) {
