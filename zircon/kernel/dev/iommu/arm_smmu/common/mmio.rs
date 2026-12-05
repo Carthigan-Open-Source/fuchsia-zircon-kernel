@@ -8,7 +8,8 @@
 //! [`define_smmu_reg!`] macro shared by the SMMUv2 and SMMUv3 register definitions.
 //!
 //! Defines [`SmmuMmio`], [`FieldDesc`], and [`define_smmu_reg!`], which stamps out zero-cost
-//! `#[repr(transparent)]` register types backed by [`MmioBank`] and [`Offset`].
+//! `#[repr(transparent)]` register types backed by [`MmioBank`] and [`Offset`] in kernel builds
+//! and by `host_env` in host unit tests.
 
 use core::mem::align_of;
 use debug::dprintf;
@@ -25,7 +26,10 @@ pub(in crate::arm_smmu) const SMMU_MMIO_DEFAULT_BANK_SIZE: usize = 0x10000;
 /// Page 0 or Page 1).
 ///
 /// Wraps a mapped virtual base address (`0` when uninitialized or disabled) and bank size in
-/// bytes. Delegates to [`MmioBank`] (`MmioLe`) and [`Offset`] volatile loads and stores.
+/// bytes. Kernel builds (`cfg(is_kernel)`) delegate directly to [`MmioBank`] (`MmioLe`) and
+/// [`Offset`] volatile loads and stores, while host test builds (`cfg(not(is_kernel))`)
+/// route accesses through `SmmuEnv::host_mmio_*` so the simulated hardware model can intercept
+/// register reads, writes, and TLB synchronization operations.
 ///
 /// A handle may carry an [`MmioHook`], through which whoever made the handle sees, and may
 /// answer or suppress, every access made with it. The SMMUv2 driver uses that to keep a copy in
@@ -183,7 +187,9 @@ impl SmmuMmio {
     /// `base + size` overflows `usize`.
     ///
     /// # Safety
-    /// If `base != 0 && size != 0`:
+    /// 8-byte alignment of `base` and non-overflow of `base + size` are checked unconditionally
+    /// before returning (panicking without UB if violated). When a non-null handle is returned
+    /// (`base != 0 && size != 0`):
     /// - `[base, base + size)` must be a valid, 8-byte-aligned mapped MMIO region (or valid host
     ///   test MMIO region / buffer with exposed provenance) for as long as the returned handle or
     ///   any copy or [`SmmuMmio::sub_bank`] of it is used.
@@ -382,6 +388,18 @@ impl SmmuMmio {
             }
             .read()
         }
+        #[cfg(not(is_kernel))]
+        {
+            assert!(offset.value.is_multiple_of(align_of::<u32>()));
+            assert!(size_of::<u32>() <= self.size);
+            assert!(offset.value <= self.size - size_of::<u32>());
+            let off = u32::try_from(offset.value).expect("MMIO offset exceeds u32::MAX");
+            // SAFETY: `off` does not truncate `offset.value`; `self.base` is 8-byte aligned and
+            // `offset.value` is 4-byte aligned, so `self.base + off` is 4-byte aligned and within
+            // `[self.base, self.base + self.size)`; by `SmmuMmio`'s invariant, that range is a
+            // registered host MMIO frame or a valid buffer with exposed provenance.
+            unsafe { SmmuEnv::host_mmio_read32(self.base, off) }
+        }
     }
 
     /// Writes a 32-bit register value `val` at `offset` within this MMIO bank.
@@ -405,6 +423,18 @@ impl SmmuMmio {
             // `# Safety` contract guarantees that writes issued through this handle uphold SMMU
             // hardware/DMA invariants and will not cause undefined behavior.
             unsafe { MmioBank::<u32>::new(self.base, self.size).at(offset).write(val) };
+        }
+        #[cfg(not(is_kernel))]
+        {
+            assert!(offset.value.is_multiple_of(align_of::<u32>()));
+            assert!(size_of::<u32>() <= self.size);
+            assert!(offset.value <= self.size - size_of::<u32>());
+            let off = u32::try_from(offset.value).expect("MMIO offset exceeds u32::MAX");
+            // SAFETY: `off` does not truncate `offset.value`; `self.base` is 8-byte aligned and
+            // `offset.value` is 4-byte aligned, so `self.base + off` is 4-byte aligned and within
+            // `[self.base, self.base + self.size)`; by `SmmuMmio`'s invariant, that range is a
+            // registered host MMIO frame or a valid buffer with exposed provenance.
+            unsafe { SmmuEnv::host_mmio_write32(self.base, off, val) };
         }
     }
 
@@ -445,6 +475,18 @@ impl SmmuMmio {
             }
             .read()
         }
+        #[cfg(not(is_kernel))]
+        {
+            assert!(offset.value.is_multiple_of(align_of::<u64>()));
+            assert!(size_of::<u64>() <= self.size);
+            assert!(offset.value <= self.size - size_of::<u64>());
+            let off = u32::try_from(offset.value).expect("MMIO offset exceeds u32::MAX");
+            // SAFETY: `off` does not truncate `offset.value`; `self.base` and `offset.value` are
+            // 8-byte aligned, so `self.base + off` is 8-byte aligned and within
+            // `[self.base, self.base + self.size)`; by `SmmuMmio`'s invariant, that range is a
+            // registered host MMIO frame or a valid buffer with exposed provenance.
+            unsafe { SmmuEnv::host_mmio_read64(self.base, off) }
+        }
     }
 
     /// Writes a 64-bit register value `val` at `offset` within this MMIO bank.
@@ -468,6 +510,18 @@ impl SmmuMmio {
             // `# Safety` contract guarantees that writes issued through this handle uphold SMMU
             // hardware/DMA invariants and will not cause undefined behavior.
             unsafe { MmioBank::<u64>::new(self.base, self.size).at(offset).write(val) };
+        }
+        #[cfg(not(is_kernel))]
+        {
+            assert!(offset.value.is_multiple_of(align_of::<u64>()));
+            assert!(size_of::<u64>() <= self.size);
+            assert!(offset.value <= self.size - size_of::<u64>());
+            let off = u32::try_from(offset.value).expect("MMIO offset exceeds u32::MAX");
+            // SAFETY: `off` does not truncate `offset.value`; `self.base` and `offset.value` are
+            // 8-byte aligned, so `self.base + off` is 8-byte aligned and within
+            // `[self.base, self.base + self.size)`; by `SmmuMmio`'s invariant, that range is a
+            // registered host MMIO frame or a valid buffer with exposed provenance.
+            unsafe { SmmuEnv::host_mmio_write64(self.base, off, val) };
         }
     }
 }

@@ -97,6 +97,7 @@ impl InterruptHandler {
 unsafe impl Send for InterruptHandler {}
 unsafe impl Sync for InterruptHandler {}
 
+// LINT.IfChange(InterruptModeAndPolarity)
 /// The trigger mode of an interrupt.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +127,7 @@ pub enum InterruptPolarity {
     /// Active low or falling edge polarity.
     Low = 1,
 }
+// LINT.ThenChange(//zircon/kernel/dev/iommu/arm_smmu/common/constants.rs:InterruptModeAndPolarity)
 
 impl InterruptPolarity {
     /// Returns a string representation of the polarity.

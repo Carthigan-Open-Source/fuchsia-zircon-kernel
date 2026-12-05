@@ -42,6 +42,7 @@ pub(crate) const POLL_TIMEOUT_NS: i64 = 10_000_000_000;
 ///   made after the whole limit has elapsed, so a caller which was simply not scheduled for a
 ///   long time is not told that the hardware failed when it had long since answered.
 pub(crate) fn poll_until(done: impl FnMut() -> bool) -> bool {
+    SmmuEnv::assert_may_block("poll_until");
     poll_until_with(done, SmmuEnv::monotonic_ns, SmmuEnv::poll_backoff, SmmuEnv::yield_cpu)
 }
 

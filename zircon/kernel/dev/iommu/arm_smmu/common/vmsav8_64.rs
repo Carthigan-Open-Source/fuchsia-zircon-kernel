@@ -215,13 +215,19 @@ pub fn make_page_entry(addr: u64, perms: u32) -> u64 {
 /// how the table is actually linked.
 #[inline]
 pub fn write_pte(slot: &AtomicU64, val: u64, level: u32) {
-    // SAFETY: `slot` is a valid, 8-byte-aligned reference to a 64-bit PTE slot inside an allocated
-    // translation table page.
-    unsafe {
-        SmmuEnv::observe_hw_visible_write(
-            slot.as_ptr().expose_provenance(),
-            HwVisibleWrite::Descriptor { level, new_val: val },
-        );
+    #[cfg(is_kernel)]
+    let _ = level;
+    #[cfg(not(is_kernel))]
+    {
+        let old_val = slot.load(Ordering::Relaxed);
+        // SAFETY: `slot` is an 8-byte-aligned `&AtomicU64` reference within an allocated page;
+        // `HwVisibleWrite::Descriptor` does not dereference `vaddr`.
+        unsafe {
+            SmmuEnv::observe_hw_visible_write(
+                slot.as_ptr().addr(),
+                HwVisibleWrite::Descriptor { level, old_val, new_val: val },
+            );
+        }
     }
     slot.store(val, Ordering::Relaxed);
 }

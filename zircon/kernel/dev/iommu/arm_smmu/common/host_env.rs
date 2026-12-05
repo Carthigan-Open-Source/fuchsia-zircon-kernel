@@ -4,8 +4,10 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! The environment the driver runs in under host tests: the services `SmmuEnv` reaches in
+//! The environment the driver runs in under host tests: the services [`SmmuEnv`] reaches in
 //! place of the kernel's.
+//!
+//! [`SmmuEnv`]: super::env::SmmuEnv
 //!
 //! - **Physical memory.** Each page has two views: what the CPU sees (its data cache) and what
 //!   is in memory (the point of coherency, which is what SMMU hardware reads). A store by the
@@ -22,6 +24,12 @@
 //! so every test starts with an empty environment and tests can run in parallel. The driver
 //! never starts a thread on the host, and hardware models call its interrupt handlers
 //! synchronously, so "this thread's environment" is always the right one.
+//!
+//! Note that the driver's instance registries (`v2::smmu::INSTANCES` and `v3::smmu::INSTANCES`)
+//! are process-global rather than thread-local: parallel host tests that register SMMU instances
+//! must use distinct fake `mmio_phys` addresses (to avoid `Status::ALREADY_BOUND` collisions),
+//! and tests that invoke `console_cmd` (which iterates global `INSTANCES`) must not run
+//! concurrently with other tests registering instances in separate thread-local environments.
 //!
 //! Observers and handlers are called with no borrow of the environment outstanding: they call
 //! back into it (a hardware model reads memory from its write observer).
@@ -123,6 +131,8 @@ struct PageRec {
 }
 
 zr::static_assert!(core::mem::offset_of!(PageRec, queue_node) == 0);
+zr::static_assert!(core::mem::size_of::<UnsafeCell<[*mut c_void; 2]>>() == 16);
+zr::static_assert!(core::mem::align_of::<UnsafeCell<[*mut c_void; 2]>>() == 8);
 
 /// Reads `rec.cpu` via raw projection without forming `&PageRec`.
 ///
@@ -258,12 +268,92 @@ enum VmoPages {
     Discontiguous(Vec<u64>),
 }
 
-/// A pinned range of a test VMO. `SmmuPinnedVmo` holds one through a pointer in the first word
-/// of its storage.
-struct HostPinnedVmo {
+/// A pinned range of a test VMO.
+pub(crate) struct HostPinnedVmo {
     pages: VmoPages,
     offset: u64,
     size: u64,
+}
+
+impl HostPinnedVmo {
+    /// Constructs a pin of `[pin_offset, pin_offset + pin_size)` of a VMO backed by `total_pages`
+    /// contiguous pages at `base_pa`.
+    pub(crate) fn new_contiguous(
+        base_pa: u64,
+        total_pages: usize,
+        pin_offset: u64,
+        pin_size: u64,
+    ) -> Self {
+        Self {
+            pages: VmoPages::Contiguous { base_pa, num_pages: total_pages },
+            offset: pin_offset,
+            size: pin_size,
+        }
+    }
+
+    /// Constructs a pin of `[pin_offset, pin_offset + pin_size)` of a VMO backed by `page_paddrs`.
+    pub(crate) fn new_discontiguous(page_paddrs: &[u64], pin_offset: u64, pin_size: u64) -> Self {
+        Self {
+            pages: VmoPages::Discontiguous(page_paddrs.to_vec()),
+            offset: pin_offset,
+            size: pin_size,
+        }
+    }
+
+    /// Returns the starting byte offset within the underlying VMO.
+    #[inline]
+    pub(crate) fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Returns the size in bytes of the pinned VMO range.
+    #[inline]
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Looks up the contiguous physical address for `[offset, offset + size)` in this VMO.
+    pub(crate) fn lookup_contiguous(&self, offset: u64, size: u64) -> Result<u64, Status> {
+        let Ok(offset) = usize::try_from(offset) else {
+            return Err(Status::OUT_OF_RANGE);
+        };
+        let Ok(size) = usize::try_from(size) else {
+            return Err(Status::OUT_OF_RANGE);
+        };
+        if !offset.is_multiple_of(PAGE_SIZE_USIZE)
+            || size == 0
+            || !size.is_multiple_of(PAGE_SIZE_USIZE)
+        {
+            return Err(Status::INVALID_ARGS);
+        }
+        let Some(total_size) = (match &self.pages {
+            VmoPages::Contiguous { num_pages, .. } => num_pages.checked_mul(PAGE_SIZE_USIZE),
+            VmoPages::Discontiguous(pages) => pages.len().checked_mul(PAGE_SIZE_USIZE),
+        }) else {
+            return Err(Status::OUT_OF_RANGE);
+        };
+        if offset >= total_size || size > total_size - offset {
+            return Err(Status::OUT_OF_RANGE);
+        }
+        match &self.pages {
+            VmoPages::Contiguous { base_pa, .. } => {
+                base_pa.checked_add(offset as u64).ok_or(Status::OUT_OF_RANGE)
+            }
+            VmoPages::Discontiguous(pages) => {
+                let start = offset / PAGE_SIZE_USIZE;
+                let first = pages[start];
+                for i in 1..size / PAGE_SIZE_USIZE {
+                    let Some(expected) = first.checked_add((i * PAGE_SIZE_USIZE) as u64) else {
+                        return Err(Status::NOT_FOUND);
+                    };
+                    if pages[start + i] != expected {
+                        return Err(Status::NOT_FOUND);
+                    }
+                }
+                Ok(first)
+            }
+        }
+    }
 }
 
 impl Drop for HostEnv {
@@ -297,7 +387,11 @@ impl Drop for HostEnv {
     }
 }
 
+static NEXT_ENV_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
 struct HostEnv {
+    // Unique identifier for this `HostEnv` instance.
+    env_id: u64,
     // Keyed by physical address. Raw heap pointers keep descriptor addresses stable and avoid
     // `Box` `Unique`/`noalias` retagging while callers mutate `PageRec::queue_node`.
     pages: HashMap<u64, NonNull<PageRec>>,
@@ -325,6 +419,7 @@ impl HostEnv {
     fn new() -> Self {
         ensure_panic_flush_hook();
         Self {
+            env_id: NEXT_ENV_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             pages: HashMap::new(),
             runs: HashMap::new(),
             alloc_limit: None,
@@ -729,15 +824,15 @@ pub fn clean_dcache_range(start: usize, len: usize) {
     }
 }
 
-/// Reports that `new_val` is about to be stored into the 64-bit slot at `slot`.
-///
-/// # Safety
-///
-/// `slot` must be an 8-byte-aligned pointer to an initialized 64-bit slot in a live allocated
-/// page owned by the calling thread's environment, valid for a volatile read with no concurrent
-/// conflicting writes.
-pub unsafe fn on_pte_write(slot: *const u64, new_val: u64, level: u32) {
-    let slot_pa = slot.addr() as u64;
+/// Returns the unique identifier of the calling thread's active [`HostEnv`].
+pub(crate) fn current_env_id() -> u64 {
+    with_env(|env| env.env_id)
+}
+
+/// Reports that `new_val` is about to be stored into the 64-bit slot at `slot_vaddr`, which
+/// currently holds `old_val`.
+pub fn on_pte_write(slot_vaddr: usize, old_val: u64, new_val: u64, level: u32) {
+    let slot_pa = slot_vaddr as u64;
     assert!(slot_pa.is_multiple_of(8), "on_pte_write slot {slot_pa:#x} is not 8-byte aligned");
     let table_pa = slot_pa & !PAGE_MASK;
     let index = ((slot_pa & PAGE_MASK) / 8) as u32;
@@ -751,9 +846,6 @@ pub unsafe fn on_pte_write(slot: *const u64, new_val: u64, level: u32) {
     let Some(on_write) = observers.on_write else {
         return;
     };
-    // SAFETY: `slot` was verified 8-byte aligned and within a live allocated page above; the
-    // caller guarantees it is initialized and readable.
-    let old_val = unsafe { slot.read_volatile() };
     // SAFETY: Registered together with `ctx` by `register_pmm_observers`, which guarantees
     // `on_write(ctx, ...)` is sound and does not unwind foreign exceptions.
     unsafe {
@@ -1015,8 +1107,9 @@ fn with_irq<R>(vector: u32, f: impl FnOnce(&mut IrqState) -> R) -> R {
 /// Records the trigger mode and polarity of `vector`, unless
 /// [`interrupt_mock_reject_low_polarity`] says to refuse them.
 pub fn configure_interrupt(vector: u32, trigger_mode: u32, polarity: u32) -> i32 {
-    // (`InterruptPolarity::High` is 0.)
-    if polarity != 0 && with_env(|env| env.reject_low_polarity) {
+    if polarity != super::constants::InterruptPolarity::High as u32
+        && with_env(|env| env.reject_low_polarity)
+    {
         return Status::NOT_SUPPORTED.into_raw();
     }
     with_irq(vector, |irq| {
@@ -1187,16 +1280,8 @@ pub fn interrupt_mock_trigger(vector: u32) -> bool {
 // Pinned VMOs
 // ------------------------------------------------------------------
 //
-// `SmmuPinnedVmo` keeps three pointer-sized words of provenance-preserving storage, which in the
-// kernel hold a `PinnedVmObject`. Here the first word holds a `*mut HostPinnedVmo` (null when
-// empty) and the others are unused.
-
-zr::static_assert!(
-    core::mem::size_of::<[*mut c_void; 3]>() == core::mem::size_of::<super::env::SmmuPinnedVmo>()
-);
-zr::static_assert!(
-    core::mem::align_of::<[*mut c_void; 3]>() == core::mem::align_of::<super::env::SmmuPinnedVmo>()
-);
+// `SmmuPinnedVmo` owns `Option<Box<HostPinnedVmo>>` directly on the host. The raw 3-word FFI
+// helpers below remain for standalone `host_env` self-tests.
 
 fn vmo_slot(storage: *mut c_void) -> *mut *mut HostPinnedVmo {
     storage.cast()
@@ -1332,42 +1417,9 @@ pub unsafe fn pinned_vmo_lookup_contiguous(
     let Some(vmo) = (unsafe { vmo_ref(pinned_vmo) }) else {
         return Status::INVALID_ARGS.into_raw();
     };
-    let Ok(offset) = usize::try_from(offset) else {
-        return Status::OUT_OF_RANGE.into_raw();
-    };
-    if !offset.is_multiple_of(PAGE_SIZE_USIZE) || size == 0 || !size.is_multiple_of(PAGE_SIZE_USIZE)
-    {
-        return Status::INVALID_ARGS.into_raw();
-    }
-    let Some(total_size) = (match &vmo.pages {
-        VmoPages::Contiguous { num_pages, .. } => num_pages.checked_mul(PAGE_SIZE_USIZE),
-        VmoPages::Discontiguous(pages) => pages.len().checked_mul(PAGE_SIZE_USIZE),
-    }) else {
-        return Status::OUT_OF_RANGE.into_raw();
-    };
-    if offset >= total_size || size > total_size - offset {
-        return Status::OUT_OF_RANGE.into_raw();
-    }
-    let paddr = match &vmo.pages {
-        VmoPages::Contiguous { base_pa, .. } => {
-            let Some(pa) = base_pa.checked_add(offset as u64) else {
-                return Status::OUT_OF_RANGE.into_raw();
-            };
-            pa
-        }
-        VmoPages::Discontiguous(pages) => {
-            let start = offset / PAGE_SIZE_USIZE;
-            let first = pages[start];
-            for i in 1..size / PAGE_SIZE_USIZE {
-                let Some(expected) = first.checked_add((i * PAGE_SIZE_USIZE) as u64) else {
-                    return Status::NOT_FOUND.into_raw();
-                };
-                if pages[start + i] != expected {
-                    return Status::NOT_FOUND.into_raw();
-                }
-            }
-            first
-        }
+    let paddr = match vmo.lookup_contiguous(offset, size as u64) {
+        Ok(pa) => pa,
+        Err(status) => return status.into_raw(),
     };
     // SAFETY: Checked non-null above; the caller guarantees `out_paddr` is aligned and writable.
     unsafe { *out_paddr = paddr };
@@ -1806,7 +1858,7 @@ fn test_write_observer_sees_stores_first() -> bool {
             0,
             PAGE_SIZE_USIZE,
         );
-        on_pte_write(slots.add(5), 0xabc, 2);
+        on_pte_write(slots.add(5).addr(), slots.add(5).read_volatile(), 0xabc, 2);
         slots.add(5).write_volatile(0xabc);
         slots.add(9).write_volatile(0xdef);
     }

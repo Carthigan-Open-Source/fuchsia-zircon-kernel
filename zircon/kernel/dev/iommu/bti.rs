@@ -13,6 +13,7 @@ use zx_types::{ZX_MAX_NAME_LEN, zx_koid_t};
 use super::escaped_name::EscapedName;
 use crate::object::{ProcessDispatcher, RootJobObserver, ThreadDispatcher};
 
+// LINT.IfChange(BtiPageLeakReason)
 /// Reason why a BTI quarantined or leaked pinned memory pages.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +30,7 @@ pub enum BtiPageLeakReason {
     /// The final handle to a PMT was closed without it having been unpinned.
     PmtQuarantined = 2,
 }
+// LINT.ThenChange(//zircon/kernel/dev/iommu/arm_smmu/common/constants.rs:BtiPageLeakReason)
 
 zr::static_assert!(core::mem::size_of::<BtiPageLeakReason>() == 4);
 zr::static_assert!(core::mem::align_of::<BtiPageLeakReason>() == 4);

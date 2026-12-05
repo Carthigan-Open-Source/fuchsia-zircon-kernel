@@ -31,7 +31,7 @@ use crate::arm_smmu::v3::smmu::{INSTANCES, PowerState, SmmuV3, SmmuV3InstanceLoc
 use crate::arm_smmu::v3::smmu_bti::SmmuV3Bti;
 use crate::arm_smmu::v3::structures::{CdDw0, CdDw1, CdDw3, SteDw0, SteDw1};
 
-#[cfg(console_enabled)]
+#[cfg(all(is_kernel, console_enabled))]
 crate::console::static_command!(
     CMD_SMMUV3,
     c"smmuv3".as_ptr(),
@@ -50,7 +50,7 @@ crate::console::static_command!(
 /// unmutated for the duration of this call, and each element's `arg_str` must be either null or a
 /// valid pointer to a NUL-terminated C string within a single allocated object of size at most
 /// `isize::MAX` that likewise remains valid for reads and unmutated for the duration of this call.
-#[cfg(console_enabled)]
+#[cfg(all(is_kernel, console_enabled))]
 unsafe extern "C" fn cmd_smmuv3(
     argc: core::ffi::c_int,
     argv: *const crate::console::CmdArgs,

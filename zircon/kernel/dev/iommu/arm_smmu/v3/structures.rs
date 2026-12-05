@@ -82,6 +82,9 @@ pub fn clean_dwords(dwords: &[AtomicU64]) {
 /// Zeroes an entire 4 KiB SMMUv3 structure or queue page at `vaddr` and cleans the CPU data cache
 /// over it to the point of coherency.
 ///
+/// Do not use this for stage-1 translation table pages, which must report
+/// `HwVisibleWrite::TableZeroFill` to the host hardware model instead.
+///
 /// # Safety
 ///
 /// `vaddr` must be the non-zero, page-aligned physmap virtual address of an allocated 4 KiB page,

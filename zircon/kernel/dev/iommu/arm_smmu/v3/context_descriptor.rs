@@ -250,7 +250,7 @@ impl ContextDescriptor {
     }
 
     /// Forces the bookkeeping mode without touching memory.
-    #[cfg(ktest)]
+    #[cfg(any(ktest, not(is_kernel)))]
     pub(crate) fn force_mode_for_test(&mut self, mode: BtiMode) {
         self.mode = mode;
     }

@@ -13,7 +13,12 @@
 //!   register definitions.
 //! - [`v3`]: ARM SMMUv3 controller, stream table, context descriptors, queues, BTI, PMT, and
 //!   register and structure definitions.
-//! - [`unit_tests`]: Native Rust component unit tests for the in-kernel `#[ktest]` suite.
+//! - [`unit_tests`]: Native Rust component unit tests shared between the host test binary and the
+//!   in-kernel `#[ktest]` suite.
+//!
+//! Submodules are marked `pub(crate)` so that the standalone host test crate
+//! (`tests/host_tests.rs`) can mount and test their internals directly without widening visibility
+//! outside the crate.
 
 pub(crate) mod common;
 #[cfg(any(ktest, not(is_kernel)))]
@@ -30,6 +35,7 @@ pub(crate) mod v3;
 ///   initialized by the kernel boot path before calling this function.
 /// - Each element's `mmio_phys` in `v3_configs` must describe a genuine SMMUv3 Non-secure
 ///   register frame.
+#[cfg(all(is_kernel, target_arch = "aarch64"))]
 pub unsafe fn init(
     v2_configs: &[zbi::DcfgArmSmmuV2Driver],
     v3_configs: &[zbi::DcfgArmSmmuV3Driver],

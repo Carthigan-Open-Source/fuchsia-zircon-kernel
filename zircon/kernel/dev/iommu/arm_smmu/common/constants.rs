@@ -14,6 +14,36 @@ pub use crate::iommu::{
     QueryAddressResult, RequireContiguousMapping,
 };
 
+// LINT.IfChange(IommuPermAndPaddrConstants)
+/// Permission flag allowing device read access to a mapped region.
+#[cfg(not(is_kernel))]
+pub const IOMMU_FLAG_PERM_READ: u32 = 1 << 0;
+
+/// Permission flag allowing device write access to a mapped region.
+#[cfg(not(is_kernel))]
+pub const IOMMU_FLAG_PERM_WRITE: u32 = 1 << 1;
+
+/// Permission flag allowing device instruction-fetch/execute access to a mapped region.
+#[cfg(not(is_kernel))]
+pub const IOMMU_FLAG_PERM_EXECUTE: u32 = 1 << 2;
+
+/// Bitmask of all valid IOMMU permission flags.
+#[cfg(not(is_kernel))]
+pub const ALL_PERM_FLAGS: u32 =
+    IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE | IOMMU_FLAG_PERM_EXECUTE;
+
+/// The sentinel value used to indicate that a physical address is invalid.
+///
+/// IOMMUs, just like CPU MMUs, work in memory units of pages which are at least
+/// 4KB in length and 4KB aligned. Page sizes can go up from there (16KB, 64KB,
+/// etc) but are always "page aligned" implying that a valid page address always
+/// has the lowest N bits cleared. This address is all 1s, meaning that it will
+/// never be a valid physical page address for any system unless the page size
+/// was a single byte (which just does not happen).
+#[cfg(not(is_kernel))]
+pub const INVALID_PADDR: u64 = u64::MAX;
+// LINT.ThenChange(//zircon/kernel/dev/iommu/mod.rs:IommuPermAndPaddrConstants)
+
 /// We currently assume and only support 4k pages.
 pub const PAGE_SHIFT: u32 = 12;
 
@@ -46,6 +76,36 @@ pub const fn round_up_page_size(val: u64) -> u64 {
     val.wrapping_add(PAGE_MASK) & !PAGE_MASK
 }
 
+// LINT.IfChange(IommuQueryTypes)
+/// A strongly typed enum-style-bool which determines whether a request for a PMT
+/// mapping needs to be contiguous in device virtual address space.
+#[cfg(not(is_kernel))]
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequireContiguousMapping {
+    /// The mapping does not need to be contiguous in device virtual address space.
+    No = 0,
+    /// The mapping must be contiguous in device virtual address space.
+    Yes = 1,
+}
+
+/// Result of querying a device virtual address range from a pinned memory token.
+#[cfg(not(is_kernel))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryAddressResult {
+    /// Base device virtual address (IOVA or physical address in bypass mode).
+    pub device_vaddr: u64,
+    /// Contiguous byte length starting at `device_vaddr`.
+    pub size: usize,
+}
+
+#[cfg(not(is_kernel))]
+zr::static_assert!(core::mem::size_of::<QueryAddressResult>() == 16);
+#[cfg(not(is_kernel))]
+zr::static_assert!(core::mem::align_of::<QueryAddressResult>() == 8);
+// LINT.ThenChange(//zircon/kernel/dev/iommu/mod.rs:IommuQueryTypes)
+
 /// Operating mode for an ARM SMMU instance (`kernel.arm64.smmu-mode`).
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,16 +119,59 @@ pub enum ArmSmmuMode {
     Enforced = 2,
 }
 
-#[cfg(is_kernel)]
 pub use zx_types::{ZX_MAX_NAME_LEN, ZX_RSRC_KIND_MMIO, zx_iommu_desc_arm_smmu_t};
 
-#[cfg(is_kernel)]
 zr::static_assert!(core::mem::size_of::<zx_iommu_desc_arm_smmu_t>() == 8);
-#[cfg(is_kernel)]
 zr::static_assert!(core::mem::align_of::<zx_iommu_desc_arm_smmu_t>() == 8);
 
 #[cfg(is_kernel)]
 pub use crate::dev_interrupt::{InterruptPolarity, InterruptTriggerMode};
+
+// LINT.IfChange(InterruptModeAndPolarity)
+// In standalone host test builds (`cfg(not(is_kernel))`), `crate::dev_interrupt` is not mounted
+// in `tests/host_tests.rs`, so we define matching trigger-mode and polarity enums for `host_env`.
+/// The trigger mode of an interrupt.
+#[cfg(not(is_kernel))]
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptTriggerMode {
+    /// Edge-triggered interrupt (`IRQ_TRIGGER_MODE_EDGE`).
+    Edge = 0,
+    /// Level-triggered interrupt (`IRQ_TRIGGER_MODE_LEVEL`).
+    Level = 1,
+}
+
+/// The polarity of an interrupt.
+#[cfg(not(is_kernel))]
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptPolarity {
+    /// Active-high / rising-edge polarity (`IRQ_POLARITY_ACTIVE_HIGH`).
+    High = 0,
+    /// Active-low / falling-edge polarity (`IRQ_POLARITY_ACTIVE_LOW`).
+    Low = 1,
+}
+// LINT.ThenChange(//zircon/kernel/dev/interrupt/interrupt.rs:InterruptModeAndPolarity)
+
+// LINT.IfChange(BtiPageLeakReason)
+/// Reason why a BTI quarantined or leaked pinned memory pages.
+#[cfg(not(is_kernel))]
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtiPageLeakReason {
+    /// The final handle to a BTI was closed while it still had quarantined PMTs.
+    /// User-mode no longer has any way to release the quarantine on these PMTs,
+    /// and they are now permanently leaked.
+    BtiOrphanedWithQuarantinedPmts = 0,
+    /// The final handle to a PMT was closed without it having been formally
+    /// unpinned, and after its BTI had become orphaned. Once again, user-mode
+    /// no longer has any way to release the quarantine on these PMTs, and they
+    /// are now permanently leaked.
+    PmtQuarantinedWhenBtiOrphaned = 1,
+    /// The final handle to a PMT was closed without it having been unpinned.
+    PmtQuarantined = 2,
+}
+// LINT.ThenChange(//zircon/kernel/dev/iommu/bti.rs:BtiPageLeakReason)
 
 zr::static_assert!(core::mem::size_of::<BtiPageLeakReason>() == 4);
 zr::static_assert!(core::mem::align_of::<BtiPageLeakReason>() == 4);

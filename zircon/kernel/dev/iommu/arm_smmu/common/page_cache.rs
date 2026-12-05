@@ -26,8 +26,8 @@ const PMM_ALLOC_FLAG_ANY: u32 = 0;
 /// Per-[`DeviceAspace`](super::device_aspace::DeviceAspace) cache of zeroed, cache-cleaned 4 KiB
 /// translation table pages.
 ///
-/// [`SmmuEnv`] abstracts `vm_page_t` as [`SmmuPage`] across kernel builds and `PmmMock` host tests,
-/// so [`PageCache`] manages the doubly-linked free list via `head`/`tail` [`SmmuPage`] pointers and
+/// [`SmmuEnv`] abstracts `vm_page_t` as [`SmmuPage`] across kernel builds and host tests, so
+/// [`PageCache`] manages the doubly-linked free list via `head`/`tail` [`SmmuPage`] pointers and
 /// intrusive `queue_node` accessors.
 #[derive(Debug)]
 pub struct PageCache {
@@ -40,7 +40,7 @@ pub struct PageCache {
     /// Tests use it to inject allocation failures. It lives on the instance, not in a global, so
     /// that a test can only ever affect the cache it created and never the page-table allocations
     /// of a live driver running alongside the in-kernel unit tests.
-    #[cfg(ktest)]
+    #[cfg(any(ktest, not(is_kernel)))]
     test_alloc_budget: Option<u32>,
 }
 
@@ -58,7 +58,7 @@ impl PageCache {
             tail: None,
             cache_entries: 0,
             in_flight_pages: 0,
-            #[cfg(ktest)]
+            #[cfg(any(ktest, not(is_kernel)))]
             test_alloc_budget: None,
         }
     }
@@ -66,7 +66,7 @@ impl PageCache {
     /// Limits the number of further pages this cache may fetch from the PMM to `budget`, after
     /// which [`PageCache::get_page`] fails with `Status::NO_MEMORY` whenever it would need a
     /// fresh page. `None` removes the limit. Pages served from the cache do not count.
-    #[cfg(ktest)]
+    #[cfg(any(ktest, not(is_kernel)))]
     #[inline]
     pub fn set_test_alloc_budget(&mut self, budget: Option<u32>) {
         self.test_alloc_budget = budget;
@@ -110,7 +110,7 @@ impl PageCache {
         }
 
         debug_assert_eq!(self.cache_entries, 0);
-        #[cfg(ktest)]
+        #[cfg(any(ktest, not(is_kernel)))]
         if let Some(budget) = self.test_alloc_budget.as_mut() {
             if *budget == 0 {
                 return Err(Status::NO_MEMORY);

@@ -41,7 +41,7 @@ use crate::arm_smmu::v2::utils::{
     arm_s2cr_type_to_string, arm_smmu_mode_to_string, bti_mode_to_string,
 };
 
-#[cfg(console_enabled)]
+#[cfg(all(is_kernel, console_enabled))]
 crate::console::static_command!(
     CMD_SMMUV2,
     c"smmuv2".as_ptr(),
@@ -59,7 +59,7 @@ crate::console::static_command!(
 /// unmutated for the duration of this call, and each element's `arg_str` must be either null or a
 /// valid pointer to a NUL-terminated C string that likewise remains valid for reads and unmutated
 /// for the duration of this call.
-#[cfg(console_enabled)]
+#[cfg(all(is_kernel, console_enabled))]
 unsafe extern "C" fn cmd_smmuv2(
     argc: core::ffi::c_int,
     argv: *const crate::console::CmdArgs,
@@ -89,7 +89,7 @@ unsafe extern "C" fn cmd_smmuv2(
 /// The most arguments [`SmmuV2::console_cmd`] takes, the command's own name included.
 pub const MAX_CONSOLE_ARGS: usize = 16;
 
-#[cfg(console_enabled)]
+#[cfg(all(is_kernel, console_enabled))]
 zr::static_assert!(MAX_CONSOLE_ARGS == crate::console::MAX_NUM_ARGS);
 
 /// Parsed console argument passed to [`SmmuV2::console_cmd`].

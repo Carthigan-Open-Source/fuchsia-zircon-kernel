@@ -31,6 +31,7 @@ pub(crate) use bti::{
 pub use escaped_name::EscapedName;
 pub use stub::{StubBti, StubIommu, StubPmt};
 
+// LINT.IfChange(IommuPermAndPaddrConstants)
 /// Permission flag allowing device read access to a mapped region.
 pub const IOMMU_FLAG_PERM_READ: u32 = 1 << 0;
 
@@ -52,7 +53,9 @@ pub const ALL_PERM_FLAGS: u32 =
 /// 1s, meaning that it will never be a valid physical page address for any system unless the page
 /// size was a single byte (which just does not happen).
 pub const INVALID_PADDR: u64 = u64::MAX;
+// LINT.ThenChange(//zircon/kernel/dev/iommu/arm_smmu/common/constants.rs:IommuPermAndPaddrConstants)
 
+// LINT.IfChange(IommuQueryTypes)
 /// A strongly typed enum-style-bool which determines whether a request for a PMT mapping needs to
 /// be contiguous in device virtual address space.
 #[repr(u32)]
@@ -80,6 +83,7 @@ pub struct QueryAddressResult {
 
 zr::static_assert!(core::mem::size_of::<QueryAddressResult>() == 16);
 zr::static_assert!(core::mem::align_of::<QueryAddressResult>() == 8);
+// LINT.ThenChange(//zircon/kernel/dev/iommu/arm_smmu/common/constants.rs:IommuQueryTypes)
 
 // `Iommu`, `Bti`, and `Pmt` are embedded inside `#[repr(C)]` `*DispatcherState` structs backed by
 // C++ `OpaqueStorage`, so their layout must be explicitly specified rather than left to

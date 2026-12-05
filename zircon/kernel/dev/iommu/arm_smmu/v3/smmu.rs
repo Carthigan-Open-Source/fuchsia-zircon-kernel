@@ -108,6 +108,9 @@ init::lk_init_hook!(
     init::LK_INIT_LEVEL_EARLIEST
 );
 
+#[cfg(not(is_kernel))]
+ksync::declare_singleton_lock!(pub(crate) SmmuV3InstanceLock, SmmuRawMutex);
+
 pub(crate) struct GlobalInstanceList {
     initialized: core::cell::UnsafeCell<bool>,
     inner: core::cell::UnsafeCell<
@@ -894,7 +897,7 @@ impl SmmuV3 {
     /// In production kernel boots, `SmmuV3` instances registered in `INSTANCES` live for the
     /// lifetime of the kernel, whereas unit and model tests create and destroy multiple `SmmuV3`
     /// instances within a single process.
-    #[cfg(ktest)]
+    #[cfg(any(ktest, not(is_kernel)))]
     pub fn destroy_for_test(smmu: RefPtr<Self>) {
         let mut target: Option<RefPtr<Self>> = None;
         {
@@ -2131,6 +2134,7 @@ impl SmmuV3 {
     /// touches no register: the power may be gone by then. Must be called from thread context
     /// with no lock held.
     pub fn prepare_power_off(&self) -> Result<(), Status> {
+        SmmuEnv::assert_may_block("SMMUv3 prepared for power-off");
         ksync::lock!(let mut power_guard = self.lock_power_lock());
         if *power_guard.power_state() != PowerState::On {
             return Ok(());
@@ -2219,6 +2223,7 @@ impl SmmuV3 {
     /// SMMU's power domain is powered, clocked, and out of reset before calling this function so
     /// that MMIO accesses do not trap.
     pub fn reinit_after_power_on(&self) -> Result<(), Status> {
+        SmmuEnv::assert_may_block("SMMUv3 re-initialized");
         {
             ksync::lock!(let mut power_guard = self.lock_power_lock());
             let first = match *power_guard.power_state() {
@@ -2577,6 +2582,7 @@ impl SmmuV3 {
     /// hardware not consuming the commands within `utils::POLL_TIMEOUT_NS`: memory whose
     /// invalidation has not completed cannot be released, so there is nothing to carry on with.
     pub(crate) fn issue_cmds<I: IntoIterator<Item = Cmd>>(&self, cmds: I, sync: bool) {
+        SmmuEnv::assert_may_block("SMMUv3 commands issued");
         ksync::lock!(let mut cmdq_guard = self.lock_cmdq_lock());
         if !*cmdq_guard.hw_live() {
             core::hint::cold_path();

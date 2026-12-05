@@ -52,7 +52,8 @@ use super::v2::smmu::TagBuf;
 
 type RegionAllocator = region_alloc::RegionAllocator<super::common::SmmuRawMutex>;
 
-// Lightweight boolean assertion macros for the in-kernel `#[ktest]` harness, where panicking on failure is undesirable.
+// Lightweight boolean assertion macros shared by both the host test runner (`host_tests`)
+// and the in-kernel `#[ktest]` harness, where panicking on failure is undesirable.
 macro_rules! check {
     ($cond:expr) => {
         if !($cond) {
@@ -658,6 +659,9 @@ impl Drop for TestPageCache {
 pub fn test_page_cache_add_and_get() -> bool {
     dprintf!(INFO, "[Backend: Rust->Rust] PageCacheAddAndGet\n");
 
+    #[cfg(not(is_kernel))]
+    let baseline_pmm = SmmuEnv::host_pmm_allocated_page_count();
+
     let mut cache = TestPageCache::new();
     check_eq!(cache.in_flight_pages(), 0);
     check_eq!(cache.cache_entries(), 0);
@@ -669,11 +673,15 @@ pub fn test_page_cache_add_and_get() -> bool {
         };
         check_eq!(cache.in_flight_pages(), (i + 1) as u32);
         check_eq!(cache.cache_entries(), 0);
+        #[cfg(not(is_kernel))]
+        check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm + i + 1);
 
         // Newly allocated pages from `PageCache::get_page` must be completely zero-filled and
         // cleaned to PoC DRAM.
         // SAFETY: `page` was just checked out from `cache` and is exclusively owned here.
         check!(unsafe { is_page_zeroed(page.paddr()) });
+        #[cfg(not(is_kernel))]
+        check_eq!(SmmuEnv::host_pmm_read_poc_dram64(page.paddr()), Some(0));
 
         *slot = Some(page);
     }
@@ -683,6 +691,8 @@ pub fn test_page_cache_add_and_get() -> bool {
         cache.return_page(slot.unwrap());
         check_eq!(cache.in_flight_pages(), (3 - i) as u32);
         check_eq!(cache.cache_entries(), (i + 1) as u32);
+        #[cfg(not(is_kernel))]
+        check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm + 4);
     }
 
     // Pop all 4 pages again: must come from the cache in LIFO order (`pages[3..=0]`, stack
@@ -694,6 +704,8 @@ pub fn test_page_cache_add_and_get() -> bool {
         check_eq!(page, pages[3 - i].unwrap());
         check_eq!(cache.in_flight_pages(), (i + 1) as u32);
         check_eq!(cache.cache_entries(), (3 - i) as u32);
+        #[cfg(not(is_kernel))]
+        check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm + 4);
 
         // SAFETY: `page` was just checked out from `cache` and is exclusively owned here.
         check!(unsafe { is_page_zeroed(page.paddr()) });
@@ -706,6 +718,8 @@ pub fn test_page_cache_add_and_get() -> bool {
     cache.trim(0);
     check_eq!(cache.in_flight_pages(), 0);
     check_eq!(cache.cache_entries(), 0);
+    #[cfg(not(is_kernel))]
+    check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm);
 
     true
 }
@@ -713,6 +727,9 @@ pub fn test_page_cache_add_and_get() -> bool {
 /// Tests `PageCache::trim` FIFO tail eviction and LIFO head retention.
 pub fn test_page_cache_trim() -> bool {
     dprintf!(INFO, "[Backend: Rust->Rust] PageCacheTrim\n");
+
+    #[cfg(not(is_kernel))]
+    let baseline_pmm = SmmuEnv::host_pmm_allocated_page_count();
 
     let mut cache = TestPageCache::new();
     let mut pages = [None; 4];
@@ -740,6 +757,8 @@ pub fn test_page_cache_trim() -> bool {
     // pages[1]` from head to tail.
     cache.trim(3);
     check_eq!(cache.cache_entries(), 3);
+    #[cfg(not(is_kernel))]
+    check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm + 3);
 
     let Ok(pop3) = cache.get_page() else {
         return false;
@@ -764,9 +783,13 @@ pub fn test_page_cache_trim() -> bool {
 
     cache.trim(2);
     check_eq!(cache.cache_entries(), 2);
+    #[cfg(not(is_kernel))]
+    check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm + 2);
 
     cache.trim(1);
     check_eq!(cache.cache_entries(), 1);
+    #[cfg(not(is_kernel))]
+    check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm + 1);
 
     // The single remaining cached page must be the MRU head (`pop3`).
     let Ok(last_pop) = cache.get_page() else {
@@ -778,6 +801,8 @@ pub fn test_page_cache_trim() -> bool {
     cache.trim(0);
     check_eq!(cache.cache_entries(), 0);
     check_eq!(cache.in_flight_pages(), 0);
+    #[cfg(not(is_kernel))]
+    check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm);
 
     true
 }
@@ -786,6 +811,8 @@ pub fn test_page_cache_trim() -> bool {
 pub fn test_page_cache_oom() -> bool {
     dprintf!(INFO, "[Backend: Rust->Rust] PageCacheOom\n");
 
+    #[cfg(not(is_kernel))]
+    let baseline_pmm = SmmuEnv::host_pmm_allocated_page_count();
     // The budget belongs to this cache alone, so it cannot affect (or be consumed by) any
     // other address space, and it goes away with the cache.
     let mut cache = TestPageCache::new();
@@ -810,6 +837,8 @@ pub fn test_page_cache_oom() -> bool {
 
     cache.return_page(reused);
     cache.trim(0);
+    #[cfg(not(is_kernel))]
+    check_eq!(SmmuEnv::host_pmm_allocated_page_count(), baseline_pmm);
 
     true
 }
@@ -881,6 +910,14 @@ pub fn test_translation_table_helper_walk_and_reclaim() -> bool {
         helper.assign_page_entry(pte1);
         check!(helper.current_page_entry_valid());
         helper.finish_operation(aspace_start, aspace_len, &avail_regions, &mut page_cache);
+    }
+
+    // Verify L0[0] was cleaned to PoC DRAM on host.
+    #[cfg(not(is_kernel))]
+    {
+        let l0_entry = SmmuEnv::host_pmm_read_poc_dram64(root_page.paddr());
+        check!(l0_entry.is_some());
+        check!(is_table_entry(l0_entry.unwrap()));
     }
 
     // Unmap the 2 straddling pages after dropping `straddle_reg` (returning the VA range to
@@ -1049,6 +1086,8 @@ struct RecordingInvalidator {
     count: usize,
     last_base: u64,
     last_size: u64,
+    #[cfg(not(is_kernel))]
+    pmm_pages_during_inval: usize,
 }
 
 impl TlbInvalidator for RecordingInvalidator {
@@ -1056,6 +1095,10 @@ impl TlbInvalidator for RecordingInvalidator {
         self.count += 1;
         self.last_base = base;
         self.last_size = size;
+        #[cfg(not(is_kernel))]
+        {
+            self.pmm_pages_during_inval = SmmuEnv::host_pmm_allocated_page_count();
+        }
     }
 }
 
@@ -1134,6 +1177,15 @@ fn verify_table_level(
         let entry = slot.load(Ordering::Relaxed);
         let entry_vaddr = base_vaddr + (i as u64) * entry_span;
         let entry_end = entry_vaddr + entry_span;
+
+        #[cfg(not(is_kernel))]
+        {
+            let entry_pa = table_pa + (i as u64) * 8;
+            let poc_val = SmmuEnv::host_pmm_read_poc_dram64(entry_pa);
+            let cpu_val = SmmuEnv::host_pmm_read_cpu_cache64(entry_pa);
+            check_eq!(poc_val, Some(entry));
+            check_eq!(cpu_val, Some(entry));
+        }
 
         if !is_valid_entry(entry) {
             check_eq!(entry, 0);
@@ -1280,20 +1332,37 @@ pub fn test_device_aspace_map_and_unmap() -> bool {
         ];
         check!(verify_allocated_regions(&aspace, &expected));
 
+        // Unmap and revalidate the page tables once again.
+        #[cfg(not(is_kernel))]
+        let pages_before_unmap = SmmuEnv::host_pmm_allocated_page_count();
         aspace.unmap(alloc, &mut inval);
         check_eq!(inval.count, 1);
         check_eq!(inval.last_base, aspace_start);
         check_eq!(inval.last_size, 6 * PAGE_SIZE);
+        #[cfg(not(is_kernel))]
+        {
+            // Reclaimed intermediate table pages must remain in `PageCache` during
+            // `TlbInvalidator::invalidate` and be freed to the PMM only after invalidation returns.
+            check_eq!(inval.pmm_pages_during_inval, pages_before_unmap);
+            check_eq!(SmmuEnv::host_pmm_allocated_page_count(), pages_before_unmap - 3);
+        }
         check!(verify_allocated_regions(&aspace, &[]));
         check_eq!(aspace.page_cache().in_flight_pages(), 1);
         check_eq!(aspace.page_cache().cache_entries(), 0);
     }
 
+    #[cfg(not(is_kernel))]
+    let pages_before_free = SmmuEnv::host_pmm_allocated_page_count();
     let mut inval = RecordingInvalidator::default();
     aspace.free_translation_tables(&mut inval);
     check_eq!(inval.count, 1);
     check_eq!(inval.last_base, 0);
     check_eq!(inval.last_size, 0);
+    #[cfg(not(is_kernel))]
+    {
+        check_eq!(inval.pmm_pages_during_inval, pages_before_free);
+        check_eq!(SmmuEnv::host_pmm_allocated_page_count(), pages_before_free - 1);
+    }
     // The root table page has been returned and freed along with everything else. (Asking for
     // `root_tt_paddr()` at this point is a debug-asserted error.)
     check_eq!(aspace.page_cache().in_flight_pages(), 0);
@@ -1449,6 +1518,11 @@ pub fn test_device_aspace_map_failure_injection() -> bool {
     let perms = IOMMU_FLAG_PERM_READ | IOMMU_FLAG_PERM_WRITE;
     let mut inval = RecordingInvalidator::default();
 
+    // `straddle_vaddr` requires 6 new intermediate table pages (`L0[0]`'s L1/L2/L3 + `L0[1]`'s
+    // L1/L2/L3). Test every allocation countdown limit `0..=5` to verify failure, TLB
+    // invalidation on rollback, and reclamation at each table level.
+    #[cfg(not(is_kernel))]
+    let pages_before = SmmuEnv::host_pmm_allocated_page_count();
     for limit in 0..=5u32 {
         inval = RecordingInvalidator::default();
         aspace.set_test_alloc_budget(Some(limit));
@@ -1459,6 +1533,11 @@ pub fn test_device_aspace_map_failure_injection() -> bool {
         check_eq!(inval.count, 1);
         check_eq!(inval.last_base, straddle_vaddr);
         check_eq!(inval.last_size, 6 * PAGE_SIZE);
+        #[cfg(not(is_kernel))]
+        {
+            check_eq!(inval.pmm_pages_during_inval, pages_before + limit as usize);
+            check_eq!(SmmuEnv::host_pmm_allocated_page_count(), pages_before);
+        }
 
         // Confirm that nothing remained allocated in the RegionAllocator and the page tables
         // were properly cleaned up.
@@ -1482,6 +1561,8 @@ pub fn test_device_aspace_map_failure_injection() -> bool {
     let vmo2_segs = [(0x0070_0000, PAGE_SIZE), (0x0080_0000, PAGE_SIZE)];
     let vmo2 = MockPinnedVmo::new(&vmo2_segs);
     let straddle_l1 = (1u64 << 30) - PAGE_SIZE;
+    #[cfg(not(is_kernel))]
+    let base_after_vmo1 = SmmuEnv::host_pmm_allocated_page_count();
     // Because `vmo1` at `0x1000` already allocated the L1 table under `L0[0]` and the L2 table
     // under `L1[0]`, `straddle_l1` needs 1 new page (`L3` under `L2[511]`) for page 0 and 2 new
     // pages (`L2` and `L3` under `L1[1]`) for page 1 (3 new pages total). Limit the countdown
@@ -1495,6 +1576,11 @@ pub fn test_device_aspace_map_failure_injection() -> bool {
         check_eq!(inval.count, 1);
         check_eq!(inval.last_base, straddle_l1);
         check_eq!(inval.last_size, 2 * PAGE_SIZE);
+        #[cfg(not(is_kernel))]
+        {
+            check_eq!(inval.pmm_pages_during_inval, base_after_vmo1 + limit as usize);
+            check_eq!(SmmuEnv::host_pmm_allocated_page_count(), base_after_vmo1);
+        }
 
         // `vmo1` must still be mapped and intact, and all tables allocated for `res2` must be
         // reclaimed.
@@ -2084,6 +2170,48 @@ pub fn test_smmu_mmio_bounds() -> bool {
     true
 }
 
+/// Host panic helper: `SmmuMmio::with_size` must panic when `base + size` overflows `usize`.
+#[cfg(not(is_kernel))]
+pub(crate) fn smmu_mmio_panic_wraparound() {
+    use super::common::mmio::SmmuMmio;
+    // SAFETY: `with_size` checks overflow unconditionally and panics without returning a handle.
+    unsafe {
+        let _ = SmmuMmio::with_size(usize::MAX & !7, 16);
+    }
+}
+
+/// Host panic helper: `SmmuMmio::with_size` must panic on an unaligned `base`.
+#[cfg(not(is_kernel))]
+pub(crate) fn smmu_mmio_panic_unaligned_base() {
+    use super::common::mmio::SmmuMmio;
+    // SAFETY: `with_size` checks 8-byte alignment unconditionally and panics without returning a
+    // handle.
+    unsafe {
+        let _ = SmmuMmio::with_size(4, 4096);
+    }
+}
+
+/// Host panic helper: `SmmuMmio::sub_bank` must panic when `offset` exceeds the parent bank size.
+#[cfg(not(is_kernel))]
+pub(crate) fn smmu_mmio_panic_sub_bank_out_of_bounds() {
+    use super::common::mmio::SmmuMmio;
+    let mut backing = [0u64; 8];
+    // SAFETY: `backing` is 8-byte aligned and valid for 64 bytes.
+    let bank = unsafe { SmmuMmio::from_mut_ptr(backing.as_mut_ptr(), 64) };
+    let _ = bank.sub_bank(72, 0, 0);
+}
+
+/// Host panic helper: `SmmuMmio::read64` must panic when the bank is smaller than 8 bytes.
+#[cfg(not(is_kernel))]
+pub(crate) fn smmu_mmio_panic_undersized_read64() {
+    use super::common::mmio::SmmuMmio;
+    use regio::Offset;
+    let mut backing = [0u64; 1];
+    // SAFETY: `backing` is 8-byte aligned and valid for the 4-byte prefix exposed to `bank`.
+    let bank = unsafe { SmmuMmio::from_mut_ptr(backing.as_mut_ptr(), 4) };
+    let _ = bank.read64(Offset::new(0));
+}
+
 // ============================================================================
 // 7. `EscapedName` Unit Tests
 // ============================================================================
@@ -2149,18 +2277,91 @@ pub fn test_poll_until() -> bool {
     }));
     check_eq!(calls, 4);
 
-    // 3. Real clock/sleep smoke check: `SmmuEnv::poll_backoff` sleeps at least the requested
-    //    duration, and `poll_until` completes cleanly after crossing into backoff.
-    let before = SmmuEnv::monotonic_ns();
-    SmmuEnv::poll_backoff(POLL_BACKOFF_INITIAL_NS);
-    check!(SmmuEnv::monotonic_ns().saturating_sub(before) >= POLL_BACKOFF_INITIAL_NS);
+    // 3. Completion after entering exponential backoff.
+    #[cfg(is_kernel)]
+    {
+        // Real clock/sleep smoke check: `SmmuEnv::poll_backoff` sleeps at least the requested
+        // duration, and `poll_until` completes cleanly after crossing into backoff.
+        let before = SmmuEnv::monotonic_ns();
+        SmmuEnv::poll_backoff(POLL_BACKOFF_INITIAL_NS);
+        check!(SmmuEnv::monotonic_ns().saturating_sub(before) >= POLL_BACKOFF_INITIAL_NS);
 
-    let mut first_poll: Option<i64> = None;
-    check!(poll_until(|| {
-        let now = SmmuEnv::monotonic_ns();
-        let start = *first_poll.get_or_insert(now);
-        now.saturating_sub(start) >= POLL_SPIN_NS + POLL_BACKOFF_INITIAL_NS
-    }));
+        let mut first_poll: Option<i64> = None;
+        check!(poll_until(|| {
+            let now = SmmuEnv::monotonic_ns();
+            let start = *first_poll.get_or_insert(now);
+            now.saturating_sub(start) >= POLL_SPIN_NS + POLL_BACKOFF_INITIAL_NS
+        }));
+    }
+
+    #[cfg(not(is_kernel))]
+    {
+        // 3a. Verify exact backoff steps: `50 us -> 100 us -> 200 us -> 400 us -> 800 us -> 1 ms
+        //     -> 1 ms` on the deterministic host clock. (Skip poll 1 -- the pre-clock fast path --
+        //     so `inner_start` is recorded after `poll_until`'s own `start`.)
+        let mut backoff_polls = [0i64; 8];
+        let mut backoff_count = 0usize;
+        let mut inner_start: Option<i64> = None;
+        let mut poll_count = 0u32;
+        check!(poll_until(|| {
+            poll_count += 1;
+            if poll_count == 1 {
+                return false;
+            }
+            let now = SmmuEnv::monotonic_ns();
+            let base = *inner_start.get_or_insert(now);
+            let elapsed = now.saturating_sub(base);
+            if elapsed >= POLL_SPIN_NS {
+                backoff_polls[backoff_count] = elapsed;
+                backoff_count += 1;
+            }
+            backoff_count == backoff_polls.len()
+        }));
+        let mut deltas = [0i64; 7];
+        for (dst, pair) in deltas.iter_mut().zip(backoff_polls.windows(2)) {
+            *dst = pair[1] - pair[0];
+        }
+        // Each poll reads `monotonic_ns()` (`100 ns`) plus the `poll_backoff` step.
+        let expected = [
+            POLL_BACKOFF_INITIAL_NS,
+            POLL_BACKOFF_INITIAL_NS * 2,
+            POLL_BACKOFF_INITIAL_NS * 4,
+            POLL_BACKOFF_INITIAL_NS * 8,
+            POLL_BACKOFF_INITIAL_NS * 16,
+            POLL_BACKOFF_MAX_NS,
+            POLL_BACKOFF_MAX_NS,
+        ];
+        check_eq!(deltas.len(), expected.len());
+        for (got, want) in deltas.iter().zip(expected.iter()) {
+            check!(*got >= *want && *got <= *want + 1_000);
+        }
+
+        // 3b. Timeout returns `false` once `POLL_TIMEOUT_NS` has elapsed.
+        let before_timeout = SmmuEnv::monotonic_ns();
+        let mut timeout_polls = 0u32;
+        check!(!poll_until(|| {
+            timeout_polls += 1;
+            false
+        }));
+        let total_elapsed = SmmuEnv::monotonic_ns().saturating_sub(before_timeout);
+        check!(total_elapsed >= POLL_TIMEOUT_NS);
+        check!(timeout_polls > 10);
+
+        // 3c. A caller delayed past `POLL_TIMEOUT_NS` before its poll still polls one final time
+        //     and returns `true` when hardware has completed. (Poll 1 is the pre-clock fast path,
+        //     so advance the clock on poll 2 after `start` has been recorded.)
+        let mut delayed_polls = 0u32;
+        check!(poll_until(|| {
+            delayed_polls += 1;
+            if delayed_polls == 2 {
+                SmmuEnv::host_advance_clock(POLL_TIMEOUT_NS + 1_000_000);
+                false
+            } else {
+                delayed_polls == 3
+            }
+        }));
+        check_eq!(delayed_polls, 3);
+    }
 
     // 4. Deterministic spin window, exponential backoff doubling, `POLL_BACKOFF_MAX_NS` cap, and
     //    timeout return (`false`) via `poll_until_with`.

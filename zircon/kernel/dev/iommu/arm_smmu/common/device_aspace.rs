@@ -95,7 +95,8 @@ impl Drop for MappingAllocation {
 ///
 /// What this does not cover is a BTI which bypasses translation: there is no mapping, and what
 /// keeps a device from memory released by a leaked pin is the BTI having been put into fault
-/// mode first. That order is still kept by the order of statements.
+/// mode first. That order is still kept by the order of statements (and checked by the host
+/// hardware models).
 ///
 /// # Panics
 ///
@@ -885,7 +886,7 @@ impl DeviceAspace {
 
     /// Limits the number of further translation table pages this address space may fetch from the
     /// PMM. See [`PageCache::set_test_alloc_budget`].
-    #[cfg(ktest)]
+    #[cfg(any(ktest, not(is_kernel)))]
     #[inline]
     pub fn set_test_alloc_budget(&mut self, budget: Option<u32>) {
         self.page_cache.set_test_alloc_budget(budget);

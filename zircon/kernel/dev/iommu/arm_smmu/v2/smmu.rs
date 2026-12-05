@@ -133,6 +133,9 @@ fn smmu_v2_locks_init(_level: init::LkInitLevel) {
 #[cfg(is_kernel)]
 init::lk_init_hook!(smmu_v2_locks, smmu_v2_locks_init, init::LK_INIT_LEVEL_EARLIEST);
 
+#[cfg(not(is_kernel))]
+ksync::declare_singleton_lock!(pub(crate) SmmuV2InstanceLock, SmmuRawMutex);
+
 pub(crate) struct GlobalInstanceList {
     initialized: core::cell::UnsafeCell<bool>,
     inner: core::cell::UnsafeCell<
@@ -230,6 +233,9 @@ impl FaultBufferLock {
         Self::get().lock()
     }
 }
+
+#[cfg(not(is_kernel))]
+ksync::declare_singleton_lock!(FaultBufferLock, SmmuRawMutex);
 
 /// Size in bytes of the global buffer used to render context fault reports.
 const FAULT_BUFFER_LEN: usize = 1024;
@@ -919,7 +925,7 @@ impl SmmuV2 {
     /// Compares every register the shadow has a value for with the hardware, logging each
     /// difference. Returns whether there was none. For tests: with the hardware in use, the two
     /// are equal whenever no operation is in progress.
-    #[cfg(ktest)]
+    #[cfg(any(ktest, not(is_kernel)))]
     pub fn shadow_matches_hardware_for_test(&self) -> bool {
         let Some(shadow) = self.shadow() else {
             return true;
@@ -1443,7 +1449,7 @@ impl SmmuV2 {
         drop(smmu);
     }
 
-    #[cfg(ktest)]
+    #[cfg(any(ktest, not(is_kernel)))]
     fn teardown_btis_for_test(&self) {
         // Shut down any remaining adopted or quarantined BTIs before unregistering
         // interrupts so all `ContextBank`, `StreamMatchRegGroup`, and `DeviceAspace`
@@ -3071,7 +3077,7 @@ impl SmmuV2 {
             let _ = writeln!(
                 f,
                 "BTI Name          : {}",
-                bti_name.unwrap_or(EscapedName::new(b"<unknown>"))
+                bti_name.unwrap_or_else(|| EscapedName::new(b"<unknown>"))
             );
             let _ = writeln!(f, "Stream ID         : {:#x}", cbfrsynra.stream_id());
             let _ = writeln!(f, "Fault Address     : {:#018x}", far.faddr());
@@ -3248,6 +3254,7 @@ impl SmmuV2 {
     /// **Not run on hardware, nor under an emulator** (there is none of an SMMUv2 to run it
     /// under): covered by in-kernel unit tests over fake registers (and host model tests).
     pub fn prepare_power_off(&self) -> Result<(), Status> {
+        SmmuEnv::assert_may_block("SMMUv2 prepared for power-off");
         ksync::lock!(let mut power_guard = self.lock_power_lock());
         if *power_guard.power_state() != PowerState::On {
             return Ok(());
@@ -3424,6 +3431,7 @@ impl SmmuV2 {
     /// IMPLEMENTATION DEFINED registers other than `SMMU_sACR` and `ACTLR` need restoring, is
     /// not known for any hardware.
     pub fn reinit_after_power_on(&self) -> Result<(), Status> {
+        SmmuEnv::assert_may_block("SMMUv2 re-initialized");
         ksync::lock!(let mut power_guard = self.lock_power_lock());
         if *power_guard.power_state() == PowerState::On {
             // If the power really was cut without `prepare_power_off`, whatever was in
@@ -3680,6 +3688,7 @@ impl SmmuV2 {
     // that to complete.
     fn invalidate_all_tlb_entries_at(name: &str, gr0_base: &SmmuMmio) {
         // Invalidate all TLB entries tagged as Non-secure, Non-hyp.
+        SmmuEnv::assert_may_block("SMMUv2 global TLB sync");
         Tlbiallnsnh::from_value(0).write_to(gr0_base);
         Tlbgsync::from_value(0).write_to(gr0_base);
         // Bounded, as in `ContextBank::tlb_sync_invalidate_operation`.

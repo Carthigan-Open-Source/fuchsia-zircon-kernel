@@ -11,10 +11,14 @@
 //! (`cfg(is_kernel)`) and host tests (`cfg(not(is_kernel))`).
 
 use core::ffi::c_void;
+#[cfg(not(is_kernel))]
+use core::ptr::NonNull;
 #[cfg(is_kernel)]
 use core::sync::atomic::{AtomicU8, Ordering};
 #[cfg(is_kernel)]
 use fbl::DoublyLinkedListContainable;
+#[cfg(not(is_kernel))]
+use fbl::DoublyLinkedListNode;
 use zx_status::Status;
 
 #[cfg(is_kernel)]
@@ -25,7 +29,12 @@ use crate::kernel::event::Event;
 use crate::kernel::thread::AutoPreemptDisabler;
 
 use super::constants::{ArmSmmuMode, BtiPageLeakReason, InterruptPolarity, InterruptTriggerMode};
+#[cfg(not(is_kernel))]
+use super::host_env;
+#[cfg(is_kernel)]
 use super::smmu_mode::get_smmu_mode;
+#[cfg(not(is_kernel))]
+use super::smmu_mode::get_smmu_mode_bytes;
 #[cfg(is_kernel)]
 use crate::vm::vm_object::VmObjectInterface;
 
@@ -34,10 +43,18 @@ use crate::vm::vm_object::VmObjectInterface;
 #[cfg(is_kernel)]
 pub type SmmuRawSpinLock = crate::ksync_kernel::TrackedSpinlock;
 
+/// Raw spinlock type alias for host tests (`ksync::RawMutex`).
+#[cfg(not(is_kernel))]
+pub type SmmuRawSpinLock = ksync::RawMutex;
+
 /// Raw mutex type alias: uses the kernel's `TrackedMutex` in the kernel and `ksync::RawMutex` in
 /// host tests. Generic code (such as `region_alloc`) is parameterized over this type.
 #[cfg(is_kernel)]
 pub type SmmuRawMutex = crate::ksync_kernel::TrackedMutex;
+
+/// Raw mutex type alias for host tests (`ksync::RawMutex`).
+#[cfg(not(is_kernel))]
+pub type SmmuRawMutex = ksync::RawMutex;
 
 pub use debug::DRIVER_OOPS_BANNER;
 
@@ -46,12 +63,29 @@ pub use debug::DRIVER_OOPS_BANNER;
 #[cfg(ktest)]
 pub const DRIVER_TEST_OOPS_BANNER: &str = "\nDRIVER (TEST) OOPS\n";
 
+/// Opaque representation of a host `vm_page_t` whose leading field at offset 0 is its intrusive
+/// doubly-linked list node (`queue_node`).
+#[cfg(not(is_kernel))]
+#[repr(C)]
+struct HostVmPage {
+    queue_node: DoublyLinkedListNode<HostVmPage>,
+}
+
+#[cfg(not(is_kernel))]
+zr::static_assert!(core::mem::size_of::<HostVmPage>() == 16);
+#[cfg(not(is_kernel))]
+zr::static_assert!(core::mem::align_of::<HostVmPage>() == 8);
+
 /// Non-null handle to a physical page descriptor (`VmPage` in kernel, mock `vm_page_t` on host).
 #[cfg_attr(is_kernel, repr(transparent))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SmmuPage {
     #[cfg(is_kernel)]
     ptr: crate::vm::page::VmPagePtr,
+    #[cfg(not(is_kernel))]
+    ptr: NonNull<HostVmPage>,
+    #[cfg(not(is_kernel))]
+    pa: u64,
 }
 
 impl SmmuPage {
@@ -67,6 +101,16 @@ impl SmmuPage {
             // SAFETY: Caller guarantees `ptr` is null or a valid `VmPage` pointer.
             unsafe { crate::vm::page::VmPagePtr::from_raw(ptr.cast()).map(|ptr| Self { ptr }) }
         }
+        #[cfg(not(is_kernel))]
+        {
+            NonNull::new(ptr.cast::<HostVmPage>()).map(|ptr| {
+                // SAFETY: Caller guarantees non-null `ptr` points to a valid live host mock
+                // `vm_page_t`. Caching its physical address inline avoids dereferencing `ptr` in
+                // `SmmuPage::paddr`.
+                let pa = unsafe { host_env::vm_page_paddr(ptr.as_ptr().cast()) };
+                Self { ptr, pa }
+            })
+        }
     }
 
     /// Returns the raw `vm_page_t` pointer.
@@ -75,6 +119,10 @@ impl SmmuPage {
         #[cfg(is_kernel)]
         {
             self.ptr.as_raw().cast()
+        }
+        #[cfg(not(is_kernel))]
+        {
+            self.ptr.as_ptr().cast()
         }
     }
 
@@ -88,6 +136,10 @@ impl SmmuPage {
             // mutated thereafter. Reading `paddr()` through `self.ptr` therefore cannot race or
             // dereference freed memory.
             unsafe { u64::from(self.ptr.as_non_null().as_ref().paddr()) }
+        }
+        #[cfg(not(is_kernel))]
+        {
+            self.pa
         }
     }
 
@@ -110,6 +162,15 @@ impl SmmuPage {
                 crate::vm::page::VmPagePtr::from_raw(*node.next.get()).map(|ptr| Self { ptr })
             }
         }
+        #[cfg(not(is_kernel))]
+        {
+            // SAFETY: `self.ptr` is a valid live `HostVmPage`, any non-null `next` pointer points
+            // to a live `HostVmPage`, and caller owns the containing list.
+            unsafe {
+                let node = &self.ptr.as_ref().queue_node;
+                Self::from_raw((*node.next.get()).cast())
+            }
+        }
     }
 
     /// Sets the `next` pointer stored in this page's intrusive `queue_node`.
@@ -127,6 +188,14 @@ impl SmmuPage {
             unsafe {
                 let node = self.ptr.as_non_null().as_ref().get_node();
                 *node.next.get() = next.map_or(core::ptr::null_mut(), |p| p.ptr.as_raw());
+            }
+        }
+        #[cfg(not(is_kernel))]
+        {
+            // SAFETY: `self.ptr` is a valid live `HostVmPage` and caller owns the containing list.
+            unsafe {
+                let node = &self.ptr.as_ref().queue_node;
+                *node.next.get() = next.map_or(core::ptr::null_mut(), |p| p.ptr.as_ptr());
             }
         }
     }
@@ -149,6 +218,15 @@ impl SmmuPage {
                 crate::vm::page::VmPagePtr::from_raw(*node.prev.get()).map(|ptr| Self { ptr })
             }
         }
+        #[cfg(not(is_kernel))]
+        {
+            // SAFETY: `self.ptr` is a valid live `HostVmPage`, any non-null `prev` pointer points
+            // to a live `HostVmPage`, and caller owns the containing list.
+            unsafe {
+                let node = &self.ptr.as_ref().queue_node;
+                Self::from_raw((*node.prev.get()).cast())
+            }
+        }
     }
 
     /// Sets the `prev` pointer stored in this page's intrusive `queue_node`.
@@ -168,16 +246,25 @@ impl SmmuPage {
                 *node.prev.get() = prev.map_or(core::ptr::null_mut(), |p| p.ptr.as_raw());
             }
         }
+        #[cfg(not(is_kernel))]
+        {
+            // SAFETY: `self.ptr` is a valid live `HostVmPage` and caller owns the containing list.
+            unsafe {
+                let node = &self.ptr.as_ref().queue_node;
+                *node.prev.get() = prev.map_or(core::ptr::null_mut(), |p| p.ptr.as_ptr());
+            }
+        }
     }
 }
 
 /// A store into memory which the SMMU hardware reads, as reported to
 /// [`SmmuEnv::observe_hw_visible_write`].
 ///
+#[cfg_attr(is_kernel, allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub enum HwVisibleWrite {
     /// One 64-bit translation table descriptor, in a table the writer believes is at `level`.
-    Descriptor { level: u32, new_val: u64 },
+    Descriptor { level: u32, old_val: u64, new_val: u64 },
     /// `len` bytes of a translation table being zero-filled, which clears every descriptor in
     /// the range.
     TableZeroFill { len: usize },
@@ -222,7 +309,9 @@ impl WorkerState {
 /// ever running `func` on two CPUs at once.
 ///
 /// In the kernel this runs on [`DpcRunner`]'s [`QueueType::General`] queue using an inline [`Dpc`]
-/// node, so scheduling allocates nothing and queues at most one [`Dpc`] per worker.
+/// node, so scheduling allocates nothing and queues at most one [`Dpc`] per worker. On the host
+/// the function is queued in `host_env` and normally runs once the simulated interrupt handler
+/// which scheduled it has returned (`host_env::interrupt_mock_trigger`).
 #[cfg(is_kernel)]
 #[pin_init::pin_data(PinnedDrop)]
 pub(crate) struct SmmuWorker {
@@ -522,6 +611,7 @@ impl SmmuWorker {
     /// # Panics
     /// Panics if called concurrently with another `stop` or `start` on the same `SmmuWorker`.
     pub(crate) fn stop(&self) {
+        SmmuEnv::assert_may_block("SmmuWorker::stop");
         let mut state = self.state.load(Ordering::Acquire);
         loop {
             match WorkerState::from_u8(state) {
@@ -585,6 +675,204 @@ impl SmmuWorker {
     }
 }
 
+#[cfg(not(is_kernel))]
+enum HostWorkerState {
+    Stopped,
+    Idle { owner_env_id: u64, func: unsafe extern "C" fn(*const c_void), arg: *const c_void },
+    Queued { owner_env_id: u64, func: unsafe extern "C" fn(*const c_void), arg: *const c_void },
+    Running { owner_env_id: u64, func: unsafe extern "C" fn(*const c_void), arg: *const c_void },
+    Rerun { owner_env_id: u64, func: unsafe extern "C" fn(*const c_void), arg: *const c_void },
+}
+
+/// The host form of the worker: see the kernel one above.
+#[cfg(not(is_kernel))]
+#[pin_init::pin_data(PinnedDrop)]
+pub(crate) struct SmmuWorker {
+    state: std::sync::Mutex<HostWorkerState>,
+    #[pin]
+    _pin: core::marker::PhantomPinned,
+}
+
+// SAFETY: `SmmuWorker` synchronizes all state transitions (including the raw `arg: *const c_void`
+// pointer stored inside `HostWorkerState`) behind `self.state: Mutex<_>`, and `start()`'s caller
+// guarantees `func(arg)` is sound to invoke until `stop()` returns.
+#[cfg(not(is_kernel))]
+unsafe impl Send for SmmuWorker {}
+// SAFETY: As above.
+#[cfg(not(is_kernel))]
+unsafe impl Sync for SmmuWorker {}
+
+#[cfg(not(is_kernel))]
+impl core::fmt::Debug for SmmuWorker {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SmmuWorker").finish_non_exhaustive()
+    }
+}
+
+#[cfg(not(is_kernel))]
+#[pin_init::pinned_drop]
+impl pin_init::PinnedDrop for SmmuWorker {
+    fn drop(self: core::pin::Pin<&mut Self>) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            matches!(*guard, HostWorkerState::Stopped),
+            "SmmuWorker dropped without calling stop()"
+        );
+    }
+}
+
+#[cfg(not(is_kernel))]
+impl SmmuWorker {
+    /// Returns an initializer for a worker which has not been started.
+    pub(crate) fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
+        pin_init::pin_init!(Self {
+            state: std::sync::Mutex::new(HostWorkerState::Stopped),
+            _pin: core::marker::PhantomPinned,
+        })
+    }
+
+    #[inline]
+    fn worker_id(&self) -> usize {
+        core::ptr::from_ref(self).addr()
+    }
+
+    /// Trampoline invoked by `host_env` deferred-work execution.
+    ///
+    /// # Safety
+    /// `worker` must point to a pinned, live [`SmmuWorker`] whose `defer_work` entry has not been
+    /// cancelled.
+    unsafe extern "C" fn host_thunk(worker: *const c_void) {
+        // SAFETY: Caller (`host_env`) invokes this only for an uncancelled `defer_work` item, and
+        // `start()` guarantees `SmmuWorker` stays pinned and alive until `stop()` cancels it.
+        let this = unsafe { &*worker.cast::<Self>() };
+        let (func, arg) = {
+            let mut guard = this.state.lock().unwrap();
+            match *guard {
+                HostWorkerState::Queued { owner_env_id, func, arg } => {
+                    assert_eq!(
+                        owner_env_id,
+                        host_env::current_env_id(),
+                        "SmmuWorker deferred work ran in a different host_env than start()"
+                    );
+                    *guard = HostWorkerState::Running { owner_env_id, func, arg };
+                    (func, arg)
+                }
+                _ => unreachable!("host_thunk invoked while SmmuWorker was not Queued"),
+            }
+        };
+        // SAFETY: `start()`'s caller guarantees `func(arg)` is sound to call until `stop()`
+        // returns, and `state` is `Running` so `stop()` cannot return while we execute.
+        unsafe { func(arg) };
+        let mut guard = this.state.lock().unwrap();
+        match *guard {
+            HostWorkerState::Running { owner_env_id, func, arg } => {
+                *guard = HostWorkerState::Idle { owner_env_id, func, arg };
+            }
+            HostWorkerState::Rerun { owner_env_id, func, arg } => {
+                *guard = HostWorkerState::Queued { owner_env_id, func, arg };
+                // SAFETY: `this` remains pinned and alive until `stop()` cancels any queued work.
+                unsafe {
+                    host_env::defer_work(
+                        this.worker_id(),
+                        Self::host_thunk,
+                        core::ptr::from_ref(this).cast(),
+                    );
+                }
+            }
+            _ => unreachable!("SmmuWorker state corrupted while Running"),
+        }
+    }
+
+    /// See the kernel form.
+    ///
+    /// # Safety
+    /// - `self` must currently be in the stopped state and remain pinned in place until
+    ///   [`SmmuWorker::stop`] has returned.
+    /// - `func(arg)` must be sound to call until [`SmmuWorker::stop`] has returned.
+    /// - On the host, all subsequent [`SmmuWorker::schedule`], [`SmmuWorker::stop`], and
+    ///   deferred-work executions for `self` must occur within the same `host_env` environment
+    ///   that called `start()`.
+    pub(crate) unsafe fn start(
+        &self,
+        func: unsafe extern "C" fn(*const c_void),
+        arg: *const c_void,
+    ) {
+        let mut guard = self.state.lock().unwrap();
+        assert!(
+            matches!(*guard, HostWorkerState::Stopped),
+            "SmmuWorker::start called while worker is not stopped"
+        );
+        *guard = HostWorkerState::Idle { owner_env_id: host_env::current_env_id(), func, arg };
+    }
+
+    /// See the kernel form.
+    #[inline]
+    pub(crate) fn schedule(&self) {
+        let mut guard = self.state.lock().unwrap();
+        match *guard {
+            HostWorkerState::Stopped => {}
+            HostWorkerState::Idle { owner_env_id, func, arg } => {
+                assert_eq!(
+                    owner_env_id,
+                    host_env::current_env_id(),
+                    "SmmuWorker::schedule called from a different host_env than start()"
+                );
+                *guard = HostWorkerState::Queued { owner_env_id, func, arg };
+                // SAFETY: `self` remains pinned and `func(arg)` stays valid until `stop()` cancels
+                // any queued work; holding `self.state` prevents `stop()` from racing.
+                unsafe {
+                    host_env::defer_work(
+                        self.worker_id(),
+                        Self::host_thunk,
+                        core::ptr::from_ref(self).cast(),
+                    );
+                }
+            }
+            HostWorkerState::Queued { owner_env_id, .. }
+            | HostWorkerState::Rerun { owner_env_id, .. } => {
+                assert_eq!(
+                    owner_env_id,
+                    host_env::current_env_id(),
+                    "SmmuWorker::schedule called from a different host_env than start()"
+                );
+            }
+            HostWorkerState::Running { owner_env_id, func, arg } => {
+                assert_eq!(
+                    owner_env_id,
+                    host_env::current_env_id(),
+                    "SmmuWorker::schedule called from a different host_env than start()"
+                );
+                *guard = HostWorkerState::Rerun { owner_env_id, func, arg };
+            }
+        }
+    }
+
+    /// See the kernel form.
+    pub(crate) fn stop(&self) {
+        SmmuEnv::assert_may_block("SmmuWorker::stop");
+        let mut guard = self.state.lock().unwrap();
+        match *guard {
+            HostWorkerState::Stopped => {}
+            HostWorkerState::Running { .. } | HostWorkerState::Rerun { .. } => {
+                panic!(
+                    "SmmuWorker::stop called while callback is running (re-entrant stop is not \
+                     supported)"
+                );
+            }
+            HostWorkerState::Idle { owner_env_id, .. }
+            | HostWorkerState::Queued { owner_env_id, .. } => {
+                assert_eq!(
+                    owner_env_id,
+                    host_env::current_env_id(),
+                    "SmmuWorker::stop called from a different host_env than start()"
+                );
+                host_env::cancel_deferred_work(self.worker_id());
+                *guard = HostWorkerState::Stopped;
+            }
+        }
+    }
+}
+
 /// Thread-context wait event (`Event` in the kernel; atomic flag in host tests).
 #[cfg(is_kernel)]
 #[pin_init::pin_data]
@@ -617,8 +905,58 @@ impl SmmuWaitEvent {
     /// Blocks the calling thread until the event is signaled.
     #[inline]
     pub(crate) fn wait(&self) {
+        SmmuEnv::assert_may_block("SmmuWaitEvent::wait");
         let res = self.event.wait_infinite();
         debug_assert!(res.is_ok());
+    }
+}
+
+/// Host form of [`SmmuWaitEvent`].
+#[cfg(not(is_kernel))]
+#[pin_init::pin_data]
+pub(crate) struct SmmuWaitEvent {
+    signaled: core::sync::atomic::AtomicBool,
+    #[pin]
+    _pin: core::marker::PhantomPinned,
+}
+
+#[cfg(not(is_kernel))]
+impl SmmuWaitEvent {
+    /// Returns an initializer for an initially unsignaled wait event.
+    pub(crate) fn init() -> impl pin_init::PinInit<Self, core::convert::Infallible> {
+        pin_init::pin_init!(Self {
+            signaled: core::sync::atomic::AtomicBool::new(false),
+            _pin: core::marker::PhantomPinned,
+        })
+    }
+
+    /// Signals the event.
+    #[inline]
+    pub(crate) fn signal(&self) {
+        // `Release` pairs with `wait`'s `Acquire` load so state written before `signal()` is
+        // visible once `wait()` observes `true`.
+        self.signaled.store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Resets the event to the unsignaled state.
+    #[inline]
+    pub(crate) fn unsignal(&self) {
+        // `Relaxed` is sufficient: `wait()` does not synchronize-with `false`, and callers order
+        // `unsignal()` before the matching `signal()` externally.
+        self.signaled.store(false, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Waits for the event to be signaled, driving pending single-threaded deferred work if needed.
+    #[inline]
+    pub(crate) fn wait(&self) {
+        SmmuEnv::assert_may_block("SmmuWaitEvent::wait");
+        // `Acquire` pairs with `signal`'s `Release` store.
+        while !self.signaled.load(core::sync::atomic::Ordering::Acquire) {
+            assert!(
+                host_env::run_one_deferred_work(),
+                "SmmuWaitEvent::wait blocked with no deferred work to signal it"
+            );
+        }
     }
 }
 
@@ -639,6 +977,15 @@ impl SmmuEnv {
             let (ptr, _pa) = crate::vm::pmm::alloc_page(alloc_flags)?;
             Ok(SmmuPage { ptr })
         }
+        #[cfg(not(is_kernel))]
+        {
+            let mut raw_page: *mut c_void = core::ptr::null_mut();
+            // SAFETY: `raw_page` is a valid stack out-pointer.
+            let status = unsafe { host_env::pmm_alloc_page(alloc_flags, &raw mut raw_page) };
+            Status::ok(status)?;
+            // SAFETY: `host_env::pmm_alloc_page` succeeded and populated `raw_page`.
+            unsafe { SmmuPage::from_raw(raw_page).ok_or(Status::NO_MEMORY) }
+        }
     }
 
     /// Returns a single unlinked physical page to the PMM.
@@ -656,18 +1003,29 @@ impl SmmuEnv {
                 crate::vm::pmm::free_page(page.ptr);
             }
         }
+        #[cfg(not(is_kernel))]
+        {
+            // SAFETY: Caller guarantees `page` is unlinked and uniquely owned for reclamation.
+            unsafe {
+                host_env::pmm_free_page(page.as_raw());
+            }
+        }
     }
 
     /// Frees a chain of physical pages back to the PMM, taking the PMM lock once for the whole
     /// chain rather than once per page.
     ///
-    /// `first` is the first page of a chain linked through the pages' intrusive `queue_node`
-    /// `next` pointers and terminated by a null `next` pointer.
+    /// `first` is the first page of a singly-linked chain connected through the pages' intrusive
+    /// `queue_node` `next` pointers.
     ///
     /// # Safety
-    /// Every page in the chain must be a valid allocated PMM page which is uniquely owned by the
-    /// caller for reclamation, the chain must not be reachable from any other list, and
-    /// `first`'s `prev` pointer must be null.
+    /// - The chain starting at `first` must be acyclic, null-terminated, and linked exclusively
+    ///   through `next` pointers written by [`SmmuPage::set_next`].
+    /// - Every page in the chain must be a valid allocated PMM page uniquely owned by the caller
+    ///   for reclamation, with no live CPU references, active translation-table entries, or IOTLB
+    ///   entries referencing it.
+    /// - The chain must not be reachable from any other list, and `first`'s `prev` pointer must be
+    ///   null.
     pub unsafe fn free_page_chain(first: SmmuPage) {
         #[cfg(is_kernel)]
         {
@@ -676,9 +1034,13 @@ impl SmmuEnv {
             pin_init::stack_pin_init!(let list = crate::vm::page::VmPageDoublyLinkedList::new());
             let mut cur = Some(first);
             while let Some(page) = cur {
-                // SAFETY: Caller guarantees the chain is valid and uniquely owned. Each page is
-                // fully unlinked from the chain before it is added to `list`, which is never
-                // moved; `push_back_raw` only mutates its sentinel links and the page's node.
+                // SAFETY:
+                // - `page.get_next()`: caller guarantees `page` is a live, uniquely owned PMM page
+                //   whose `next` link was written by `SmmuPage::set_next` and is null or live.
+                // - `page.set_next(None)` / `page.set_prev(None)`: caller owns the chain
+                //   exclusively, unlinking `page` before moving it to `list`.
+                // - `list.as_mut().push_back_raw(...)`: `list` is stack-pinned and never moved,
+                //   and `page` is now unlinked from all lists.
                 unsafe {
                     cur = page.get_next();
                     page.set_next(None);
@@ -690,6 +1052,25 @@ impl SmmuEnv {
             // owned by us. `free_list` drains `list`, leaving it empty.
             unsafe {
                 crate::vm::pmm::free_list(list);
+            }
+        }
+        #[cfg(not(is_kernel))]
+        {
+            let mut cur = Some(first);
+            while let Some(page) = cur {
+                // SAFETY:
+                // - `page.get_next()`: caller guarantees `page` is a live, uniquely owned host
+                //   page whose `next` link was written by `SmmuPage::set_next` and is null or live.
+                // - `page.set_next(None)` / `page.set_prev(None)`: caller owns the chain
+                //   exclusively, fully unlinking `page` before freeing.
+                // - `host_env::pmm_free_page(...)`: `page` is now unlinked, uniquely owned, and no
+                //   longer referenced by CPU, translation tables, or IOTLB.
+                unsafe {
+                    cur = page.get_next();
+                    page.set_next(None);
+                    page.set_prev(None);
+                    host_env::pmm_free_page(page.as_raw());
+                }
             }
         }
     }
@@ -708,6 +1089,10 @@ impl SmmuEnv {
             // as a batch by `free_contiguous`, so take them off the list.
             while list.as_mut().pop_front().is_some() {}
             Ok(pa.0 as u64)
+        }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::pmm_alloc_contiguous(count, align_log2)
         }
     }
 
@@ -742,6 +1127,18 @@ impl SmmuEnv {
                 crate::vm::pmm::free_list(list);
             }
         }
+        #[cfg(not(is_kernel))]
+        {
+            for i in 0..count {
+                let page_pa = pa + (i as u64) * super::constants::PAGE_SIZE;
+                let page = Self::paddr_to_page(page_pa)
+                    .expect("free_contiguous: invalid page physical address");
+                // SAFETY: Caller guarantees every page in `[pa, pa + count * PAGE_SIZE)` was
+                // allocated by `alloc_contiguous`, is uniquely owned and unlinked, and has no live
+                // CPU or hardware references.
+                unsafe { Self::free_page(page) };
+            }
+        }
     }
 
     /// Looks up the [`SmmuPage`] corresponding to physical address `pa`.
@@ -752,6 +1149,13 @@ impl SmmuEnv {
             crate::vm::pmm::paddr_to_vm_page(crate::kernel::types::PAddr(pa as usize))
                 .map(|ptr| SmmuPage { ptr })
         }
+        #[cfg(not(is_kernel))]
+        {
+            let raw = host_env::paddr_to_vm_page(pa);
+            // SAFETY: `host_env::paddr_to_vm_page` returns either null or a pointer to a live
+            // `PageRec` descriptor owned by `host_env`.
+            unsafe { SmmuPage::from_raw(raw) }
+        }
     }
 
     /// Converts physical address `pa` to its virtual address in the kernel/mock physmap.
@@ -761,6 +1165,10 @@ impl SmmuEnv {
         {
             crate::vm::physmap::paddr_to_physmap(crate::kernel::types::PAddr(pa as usize)).0
         }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::paddr_to_physmap(pa)
+        }
     }
 
     /// Converts virtual address `vaddr` in the kernel/mock physmap back to its physical address.
@@ -769,6 +1177,10 @@ impl SmmuEnv {
         #[cfg(is_kernel)]
         {
             u64::from(crate::vm::physmap::physmap_to_paddr(crate::kernel::types::VAddr(vaddr)))
+        }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::physmap_to_paddr(vaddr)
         }
     }
 
@@ -791,6 +1203,10 @@ impl SmmuEnv {
                 crate::arch_rs::clean_dcache_range(start, len);
             }
         }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::clean_dcache_range(start, len);
+        }
     }
 
     /// Discards the CPU's cached copy of `[start, start + len)` (no-op when `len == 0`), so that
@@ -811,6 +1227,10 @@ impl SmmuEnv {
                 crate::arch_rs::invalidate_dcache_range(start, len);
             }
         }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::invalidate_dcache_range(start, len);
+        }
     }
 
     /// Tells the host simulation hardware model about a store into memory which the SMMU
@@ -822,18 +1242,33 @@ impl SmmuEnv {
     /// the model sees each one. `vaddr` is the physmap address the store is about to write.
     ///
     /// # Safety
-    /// - For [`HwVisibleWrite::Descriptor`], `vaddr` must be a non-null, 8-byte-aligned address
-    ///   with exposed provenance valid for reading an initialized `u64` (on the host, panics via
-    ///   `assert!` if the containing 4 KiB page is not an allocated `host_env` page).
-    /// - For [`HwVisibleWrite::TableZeroFill`], `vaddr` must be a non-null, 8-byte-aligned physmap
-    ///   address with exposed provenance valid for reading `len / 8` initialized `u64` words
-    ///   within a single allocated 4 KiB translation table page (`(vaddr & PAGE_MASK) + len <=
-    ///   PAGE_SIZE`).
+    /// - For [`HwVisibleWrite::Descriptor`], `vaddr` is not dereferenced, but on the host it must
+    ///   be an 8-byte-aligned address within an allocated `host_env` page (panicking via `assert!`
+    ///   otherwise).
+    /// - For [`HwVisibleWrite::TableZeroFill`], `[vaddr, vaddr + len)` must be an 8-byte-aligned
+    ///   run of initialized 64-bit slots within a single live allocated 4 KiB page owned by the
+    ///   calling thread's `host_env`, with no concurrent conflicting writes.
     #[inline]
-    pub(super) unsafe fn observe_hw_visible_write(vaddr: usize, write: HwVisibleWrite) {
+    pub(crate) unsafe fn observe_hw_visible_write(vaddr: usize, write: HwVisibleWrite) {
         #[cfg(is_kernel)]
         {
             let _ = (vaddr, write);
+        }
+        #[cfg(not(is_kernel))]
+        {
+            match write {
+                HwVisibleWrite::Descriptor { level, old_val, new_val } => {
+                    host_env::on_pte_write(vaddr, old_val, new_val, level);
+                }
+                HwVisibleWrite::TableZeroFill { len } => {
+                    // SAFETY: Caller guarantees `[vaddr, vaddr + len)` is an 8-byte-aligned run of
+                    // initialized 64-bit slots within one live allocated `host_env` page with no
+                    // concurrent conflicting writes.
+                    unsafe {
+                        host_env::on_table_zero(vaddr, len);
+                    }
+                }
+            }
         }
     }
 
@@ -881,6 +1316,10 @@ impl SmmuEnv {
             crate::arch_rs::periph_paddr_to_vaddr(crate::kernel::types::PAddr::from(paddr))
                 .map_or(0, |v| v.0)
         }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::periph_paddr_to_vaddr(paddr)
+        }
     }
 
     /// Converts a peripheral physical range `[paddr, paddr + len)` to its mapped virtual base
@@ -911,6 +1350,10 @@ impl SmmuEnv {
             crate::arch_rs::periph_vaddr_to_paddr(crate::kernel::types::VAddr(vaddr))
                 .map_or(0, u64::from)
         }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::periph_vaddr_to_paddr(vaddr)
+        }
     }
 
     /// Executes a full-system Device Memory Barrier (`dsb sy` on arm64).
@@ -933,14 +1376,323 @@ impl SmmuEnv {
         {
             crate::arch_rs::r#yield();
         }
+        #[cfg(not(is_kernel))]
+        {
+            libarch::r#yield();
+        }
+    }
+
+    /// Reads a 32-bit register at `base + offset` in host test builds via `host_env`.
+    ///
+    /// # Safety
+    /// Either `base + offset` must fall within a registered `host_env` MMIO frame, or it must be a
+    /// valid, 4-byte-aligned address with exposed provenance for a volatile `u32` read.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub(crate) unsafe fn host_mmio_read32(base: usize, offset: u32) -> u32 {
+        // SAFETY: Caller guarantees `base + offset` is in a registered `host_env` MMIO frame or is
+        // a valid, 4-byte-aligned address with exposed provenance for a volatile `u32` read.
+        unsafe { host_env::mmio_read32(base, offset) }
+    }
+
+    /// Writes a 32-bit register at `base + offset` in host test builds via `host_env`.
+    ///
+    /// # Safety
+    /// Either `base + offset` must fall within a registered `host_env` MMIO frame, or it must be a
+    /// valid, 4-byte-aligned address with exposed provenance for a volatile `u32` write.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub(crate) unsafe fn host_mmio_write32(base: usize, offset: u32, val: u32) {
+        // SAFETY: Caller guarantees `base + offset` is in a registered `host_env` MMIO frame or is
+        // a valid, 4-byte-aligned address with exposed provenance for a volatile `u32` write.
+        unsafe {
+            host_env::mmio_write32(base, offset, val);
+        }
+    }
+
+    /// Reads a 64-bit register at `base + offset` in host test builds via `host_env`.
+    ///
+    /// # Safety
+    /// Either `base + offset` must fall within a registered `host_env` MMIO frame, or it must be a
+    /// valid, 8-byte-aligned address with exposed provenance for a volatile `u64` read.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub(crate) unsafe fn host_mmio_read64(base: usize, offset: u32) -> u64 {
+        // SAFETY: Caller guarantees `base + offset` is in a registered `host_env` MMIO frame or is
+        // a valid, 8-byte-aligned address with exposed provenance for a volatile `u64` read.
+        unsafe { host_env::mmio_read64(base, offset) }
+    }
+
+    /// Writes a 64-bit register at `base + offset` in host test builds via `host_env`.
+    ///
+    /// # Safety
+    /// Either `base + offset` must fall within a registered `host_env` MMIO frame, or it must be a
+    /// valid, 8-byte-aligned address with exposed provenance for a volatile `u64` write.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub(crate) unsafe fn host_mmio_write64(base: usize, offset: u32, val: u64) {
+        // SAFETY: Caller guarantees `base + offset` is in a registered `host_env` MMIO frame or is
+        // a valid, 8-byte-aligned address with exposed provenance for a volatile `u64` write.
+        unsafe {
+            host_env::mmio_write64(base, offset, val);
+        }
+    }
+
+    /// Returns the number of physical pages currently allocated from `host_env`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_pmm_allocated_page_count() -> usize {
+        host_env::pmm_allocated_page_count()
+    }
+
+    /// Sets the maximum number of allocated physical pages allowed by `host_env`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_pmm_set_allocation_limit(limit: u64) {
+        host_env::pmm_set_allocation_limit(limit);
+    }
+
+    /// Clears any physical page allocation limit on `host_env`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_pmm_clear_allocation_limit() {
+        host_env::pmm_clear_allocation_limit();
+    }
+
+    /// Returns the current remaining physical page allocation limit on `host_env`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_pmm_get_allocation_limit() -> Option<u64> {
+        host_env::pmm_get_allocation_limit()
+    }
+
+    /// Reads a 64-bit word from `host_env` PoC DRAM view at physical address `pa`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_pmm_read_poc_dram64(pa: u64) -> Option<u64> {
+        host_env::pmm_read_poc_dram64(pa)
+    }
+
+    /// Reads a 64-bit word from `host_env` CPU L1/L2 cache view at physical address `pa`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_pmm_read_cpu_cache64(pa: u64) -> Option<u64> {
+        host_env::pmm_read_cpu_cache64(pa)
+    }
+
+    /// Registers a Rust MMIO callback handler in `host_env`.
+    ///
+    /// # Safety
+    /// - `ctx` must remain valid for the callbacks until
+    ///   [`SmmuEnv::host_unregister_mmio_handler`] is called.
+    /// - Invoking `read32`, `write32`, `read64`, and `write64` with `ctx` and any in-bounds offset
+    ///   (including re-entrantly, since `host_env` drops its `RefCell` borrow across callback
+    ///   invocations) must be sound and must not unwind foreign exceptions across the `extern "C"`
+    ///   boundary.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub unsafe fn host_register_mmio_handler(
+        mmio_phys_base: u64,
+        mmio_size: u64,
+        ctx: *mut c_void,
+        read32: unsafe extern "C" fn(*mut c_void, u64) -> u32,
+        write32: unsafe extern "C" fn(*mut c_void, u64, u32),
+        read64: unsafe extern "C" fn(*mut c_void, u64) -> u64,
+        write64: unsafe extern "C" fn(*mut c_void, u64, u64),
+    ) {
+        // SAFETY: Caller guarantees `ctx` and callback pointers remain valid while registered.
+        unsafe {
+            host_env::register_mmio_handler(
+                mmio_phys_base,
+                mmio_size,
+                ctx,
+                Some(read32),
+                Some(write32),
+                Some(read64),
+                Some(write64),
+            );
+        }
+    }
+
+    /// Unregisters a Rust MMIO callback handler from `host_env`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_unregister_mmio_handler(mmio_phys_base: u64) {
+        host_env::unregister_mmio_handler(mmio_phys_base);
+    }
+
+    /// Registers Rust observer callbacks on `host_env`.
+    ///
+    /// # Safety
+    /// - `ctx` must remain valid for the callbacks until
+    ///   [`SmmuEnv::host_unregister_pmm_observers`] is called.
+    /// - Invoking `on_pte_write`, `on_cache_clean`, `on_page_free`, and `on_page_alloc` with `ctx`
+    ///   and any valid `host_env` arguments (including re-entrantly, since `host_env` drops its
+    ///   `RefCell` borrow across callback invocations) must be sound and must not unwind foreign
+    ///   exceptions across the `extern "C"` boundary.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub unsafe fn host_register_pmm_observers(
+        ctx: *mut c_void,
+        on_pte_write: unsafe extern "C" fn(*mut c_void, u64, u32, u64, u64, u32),
+        on_cache_clean: unsafe extern "C" fn(*mut c_void, u64, usize, usize),
+        on_page_free: unsafe extern "C" fn(*mut c_void, u64),
+        on_page_alloc: unsafe extern "C" fn(*mut c_void, u64),
+    ) {
+        // SAFETY: Caller guarantees `ctx` and callback pointers remain valid while registered.
+        unsafe {
+            host_env::register_pmm_observers(
+                ctx,
+                Some(on_pte_write),
+                Some(on_cache_clean),
+                Some(on_page_free),
+                Some(on_page_alloc),
+            );
+        }
+    }
+
+    /// Moves the host's monotonic clock forward by `ns`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub(crate) fn host_advance_clock(ns: i64) {
+        host_env::advance_clock(ns);
+    }
+
+    /// Runs the work which [`SmmuWorker::schedule`] has queued, as the worker thread would.
+    /// Interrupt delivery does this by itself; this is for work scheduled any other way.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub(crate) fn host_run_deferred_work() {
+        host_env::run_deferred_work();
+    }
+
+    /// Runs a single queued [`SmmuWorker`] item without draining items scheduled during or after
+    /// that turn, returning `true` if one ran.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub(crate) fn host_run_one_deferred_work() -> bool {
+        host_env::run_one_deferred_work()
+    }
+
+    /// Unregisters observer callbacks on `host_env`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_unregister_pmm_observers() {
+        host_env::unregister_pmm_observers();
+    }
+
+    /// Selects the active interrupt table slot (`0` or `1`) in `host_env`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_interrupt_mock_select_slot(slot: u32) {
+        host_env::interrupt_mock_select_slot(slot);
+    }
+
+    /// Resets the active interrupt table slot in `host_env`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_interrupt_mock_reset() {
+        host_env::interrupt_mock_reset();
+    }
+
+    /// Returns `true` if `vector` is currently masked in `host_env`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_interrupt_mock_is_masked(vector: u32) -> bool {
+        host_env::interrupt_mock_is_masked(vector)
+    }
+
+    /// Makes `host_env` refuse to configure an interrupt with a polarity other than high, as
+    /// Zircon's GICv3 driver does, or stops it doing so.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_interrupt_mock_reject_low_polarity(reject: bool) {
+        host_env::interrupt_mock_reject_low_polarity(reject);
+    }
+
+    /// Makes the next `count` unmasks of any interrupt fail in `host_env`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_interrupt_mock_fail_unmasks(count: u32) {
+        host_env::interrupt_mock_fail_unmasks(count);
+    }
+
+    /// Triggers `vector` in `host_env` and runs any deferred work scheduled, returning `true` if a
+    /// handler ran.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_interrupt_mock_trigger(vector: u32) -> bool {
+        host_env::interrupt_mock_trigger(vector)
+    }
+
+    /// Triggers only the interrupt handler of `vector` in `host_env` when unmasked, without
+    /// draining deferred work, returning `true` if a handler ran.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub(crate) fn host_interrupt_mock_trigger_handler(vector: u32) -> bool {
+        host_env::interrupt_mock_trigger_handler(vector)
+    }
+
+    /// Returns whether an interrupt handler is registered on `vector` in `host_env` (regardless of
+    /// mask state).
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_interrupt_mock_has_handler(vector: u32) -> bool {
+        host_env::interrupt_mock_has_handler(vector)
+    }
+
+    /// Triggers only the interrupt handler of `vector` in `host_env` regardless of mask state,
+    /// without draining deferred work.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub(crate) fn host_interrupt_mock_force_trigger_handler(vector: u32) -> bool {
+        host_env::interrupt_mock_force_trigger_handler(vector)
+    }
+
+    /// Flushes Rust `stdout`/`stderr` and C `stdio` output streams on the host.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_flush_stdio() {
+        host_env::flush_host_stdio();
+    }
+
+    /// Sets the `arm_smmu_mode` boot option string in host test builds.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn host_set_boot_option_mode(mode: &str) {
+        // SAFETY: `mode` is a valid byte slice for the duration of the call.
+        unsafe {
+            host_env::set_boot_option_mode(mode.as_ptr(), mode.len());
+        }
+    }
+
+    /// Asserts that the caller is in a context that may block (debug-checked in the kernel; wired
+    /// on host in the next change).
+    #[inline]
+    pub(crate) fn assert_may_block(what: &str) {
+        let _ = what;
+        #[cfg(is_kernel)]
+        debug_assert!(
+            !crate::arch_rs::ints_disabled() && !crate::arch_rs::blocking_disallowed(),
+            "blocking operation ({what}) called with interrupts disabled or blocking disallowed"
+        );
     }
 
     /// Returns the monotonic time in nanoseconds.
+    ///
+    /// On the host this is a clock which only the caller moves: it advances a little each time
+    /// it is read and by `delay_ns` for each [`SmmuEnv::poll_backoff`] (or a millisecond for
+    /// [`SmmuEnv::host_yield_thread`]), so that a wait which times out does so at once and the
+    /// same way every time.
     #[inline]
     pub(crate) fn monotonic_ns() -> i64 {
         #[cfg(is_kernel)]
         {
             crate::platform_rs::timer::current_mono_time().0
+        }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::monotonic_ns()
         }
     }
 
@@ -955,6 +1707,18 @@ impl SmmuEnv {
                 delay_ns,
             ));
         }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::poll_backoff(delay_ns);
+        }
+    }
+
+    /// Gives up the rest of the calling thread's time slice in host test schedules. Must not be
+    /// called with a spinlock held or from an interrupt handler.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub(crate) fn host_yield_thread() {
+        host_env::yield_thread();
     }
 
     /// Queries `BootOptions::get().arm64_smmu_mode` (or the host test `arm_smmu_mode` setting) and
@@ -970,6 +1734,13 @@ impl SmmuEnv {
                 .and_then(|mode| get_smmu_mode(mode, base_addr))
                 .unwrap_or(ArmSmmuMode::Disabled)
         }
+        #[cfg(not(is_kernel))]
+        {
+            let mut buf = [0u8; 256];
+            // SAFETY: `buf` is a valid stack buffer of length `buf.len()`.
+            let len = unsafe { host_env::get_boot_option_mode(buf.as_mut_ptr(), buf.len()) };
+            get_smmu_mode_bytes(&buf[..len], base_addr).unwrap_or(ArmSmmuMode::Disabled)
+        }
     }
 
     /// Adds `[base, base + size)` of resource `kind` to the root resource filter deny list.
@@ -982,6 +1753,10 @@ impl SmmuEnv {
                 size,
                 kind,
             );
+        }
+        #[cfg(not(is_kernel))]
+        {
+            host_env::root_resource_filter_add_deny_region(base, size, kind);
         }
     }
 
@@ -1004,6 +1779,12 @@ impl SmmuEnv {
                 )
             }
         }
+        #[cfg(not(is_kernel))]
+        {
+            let status =
+                host_env::configure_interrupt(vector, trigger_mode as u32, polarity as u32);
+            Status::ok(status)
+        }
     }
 
     /// Masks interrupt `vector`.
@@ -1018,6 +1799,11 @@ impl SmmuEnv {
             unsafe {
                 crate::pdev_interrupt::mask_interrupt(crate::dev_interrupt::InterruptVector(vector))
             }
+        }
+        #[cfg(not(is_kernel))]
+        {
+            let status = host_env::mask_interrupt(vector);
+            Status::ok(status)
         }
     }
 
@@ -1036,13 +1822,21 @@ impl SmmuEnv {
                 ))
             }
         }
+        #[cfg(not(is_kernel))]
+        {
+            let status = host_env::unmask_interrupt(vector);
+            Status::ok(status)
+        }
     }
 
     /// Registers `handler(cookie)` for interrupt `vector`.
     ///
     /// # Safety
-    /// `cookie` must remain valid for as long as the interrupt handler remains registered (until
-    /// [`SmmuEnv::unregister_int_handler`] completes).
+    /// - `cookie` must remain valid for as long as the interrupt handler remains registered (until
+    ///   [`SmmuEnv::unregister_int_handler`] completes).
+    /// - On the host, registration applies to the currently active `host_env` IRQ slot (selected
+    ///   via [`SmmuEnv::host_interrupt_mock_select_slot`]), and
+    ///   [`SmmuEnv::unregister_int_handler`] must be called while that same IRQ slot is active.
     #[inline]
     pub unsafe fn register_int_handler(
         vector: u32,
@@ -1058,6 +1852,12 @@ impl SmmuEnv {
                     crate::dev_interrupt::InterruptHandler { cookie, r#fn: Some(handler) },
                 )
             }
+        }
+        #[cfg(not(is_kernel))]
+        {
+            // SAFETY: Caller guarantees `cookie` remains valid while registered.
+            let status = unsafe { host_env::register_int_handler(vector, cookie, Some(handler)) };
+            Status::ok(status)
         }
     }
 
@@ -1076,6 +1876,11 @@ impl SmmuEnv {
                     crate::dev_interrupt::InterruptHandler::DEFAULT,
                 )
             }
+        }
+        #[cfg(not(is_kernel))]
+        {
+            let status = host_env::unregister_int_handler(vector);
+            Status::ok(status)
         }
     }
 
@@ -1101,6 +1906,10 @@ impl SmmuEnv {
             use core::fmt::Write as _;
             let _ = debug::dprintf::KernelConsoleWriter.write_str(report);
         }
+        #[cfg(not(is_kernel))]
+        {
+            let _ = report;
+        }
     }
 
     /// Logs a BTI quarantine warning for `bti_id` and `bti_name`.
@@ -1122,6 +1931,20 @@ impl SmmuEnv {
                 total_leaked_vmos,
             );
         }
+        #[cfg(not(is_kernel))]
+        {
+            let mut name = [0u8; super::constants::ZX_MAX_NAME_LEN];
+            let nul_len = bti_name.iter().position(|&b| b == 0).unwrap_or(bti_name.len());
+            let copy_len = nul_len.min(super::constants::ZX_MAX_NAME_LEN - 1);
+            name[..copy_len].copy_from_slice(&bti_name[..copy_len]);
+            host_env::record_quarantine_warning(host_env::QuarantineWarning {
+                bti_id,
+                bti_name: name,
+                reason,
+                pages: total_leaked_pages,
+                pmts: total_leaked_vmos,
+            });
+        }
     }
 }
 
@@ -1130,14 +1953,18 @@ impl SmmuEnv {
 ///
 /// In kernel builds (`cfg(is_kernel)`), this wraps [`crate::vm::pinned_vm_object::PinnedVmObject`]
 /// directly without any C++ FFI round-trip. In standalone host test builds (`cfg(not(is_kernel))`),
-/// it wraps the 24-byte host mock `PinnedVmObject` storage.
-#[repr(C)]
+/// it owns an optional boxed [`host_env::HostPinnedVmo`].
+#[cfg_attr(is_kernel, repr(C))]
 pub struct SmmuPinnedVmo {
     #[cfg(is_kernel)]
     inner: crate::vm::pinned_vm_object::PinnedVmObject,
+    #[cfg(not(is_kernel))]
+    inner: Option<std::boxed::Box<host_env::HostPinnedVmo>>,
 }
 
+#[cfg(is_kernel)]
 zr::static_assert!(core::mem::size_of::<SmmuPinnedVmo>() == 24);
+#[cfg(is_kernel)]
 zr::static_assert!(core::mem::align_of::<SmmuPinnedVmo>() == 8);
 
 impl SmmuPinnedVmo {
@@ -1148,6 +1975,10 @@ impl SmmuPinnedVmo {
         #[cfg(is_kernel)]
         {
             Self { inner: crate::vm::pinned_vm_object::PinnedVmObject::new() }
+        }
+        #[cfg(not(is_kernel))]
+        {
+            Self { inner: None }
         }
     }
 
@@ -1169,6 +2000,10 @@ impl SmmuPinnedVmo {
         {
             self.inner.vmo().is_some()
         }
+        #[cfg(not(is_kernel))]
+        {
+            self.inner.is_some()
+        }
     }
 
     /// Resets this `SmmuPinnedVmo`, unpinning its pages and dropping its `VmObject` reference.
@@ -1178,6 +2013,10 @@ impl SmmuPinnedVmo {
         {
             self.inner = crate::vm::pinned_vm_object::PinnedVmObject::new();
         }
+        #[cfg(not(is_kernel))]
+        {
+            self.inner = None;
+        }
     }
 
     /// Takes ownership of the underlying `PinnedVmObject`, leaving `self` empty.
@@ -1185,6 +2024,44 @@ impl SmmuPinnedVmo {
     #[inline]
     pub fn take(&mut self) -> Self {
         core::mem::take(self)
+    }
+
+    /// Constructs a contiguous host test `SmmuPinnedVmo` backed by `total_pages` at `base_pa` and
+    /// pinned over `[pin_offset, pin_offset + pin_size)`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn new_contiguous_with_offset(
+        base_pa: u64,
+        total_pages: usize,
+        pin_offset: u64,
+        pin_size: u64,
+    ) -> Self {
+        Self {
+            inner: Some(std::boxed::Box::new(host_env::HostPinnedVmo::new_contiguous(
+                base_pa,
+                total_pages,
+                pin_offset,
+                pin_size,
+            ))),
+        }
+    }
+
+    /// Constructs a discontiguous host test `SmmuPinnedVmo` backed by `page_paddrs` and pinned
+    /// over `[pin_offset, pin_offset + pin_size)`.
+    #[cfg(not(is_kernel))]
+    #[inline]
+    pub fn new_discontiguous_with_offset(
+        page_paddrs: &[u64],
+        pin_offset: u64,
+        pin_size: u64,
+    ) -> Self {
+        Self {
+            inner: Some(std::boxed::Box::new(host_env::HostPinnedVmo::new_discontiguous(
+                page_paddrs,
+                pin_offset,
+                pin_size,
+            ))),
+        }
     }
 }
 
@@ -1202,6 +2079,10 @@ impl PinnedVmoSource for SmmuPinnedVmo {
         {
             self.inner.offset()
         }
+        #[cfg(not(is_kernel))]
+        {
+            self.inner.as_deref().map_or(0, host_env::HostPinnedVmo::offset)
+        }
     }
 
     #[inline]
@@ -1210,6 +2091,10 @@ impl PinnedVmoSource for SmmuPinnedVmo {
         {
             self.inner.size()
         }
+        #[cfg(not(is_kernel))]
+        {
+            self.inner.as_deref().map_or(0, host_env::HostPinnedVmo::size)
+        }
     }
 
     #[inline]
@@ -1217,6 +2102,11 @@ impl PinnedVmoSource for SmmuPinnedVmo {
         #[cfg(is_kernel)]
         {
             PinnedVmoSource::lookup_contiguous(&self.inner, offset, size)
+        }
+        #[cfg(not(is_kernel))]
+        {
+            let vmo = self.inner.as_deref().ok_or(Status::INVALID_ARGS)?;
+            vmo.lookup_contiguous(offset, size)
         }
     }
 }

@@ -52,7 +52,8 @@ use crate::vm::pinned_vm_object::PinnedVmObject;
 #[cfg(ktest)]
 use crate::vm::vm_object_paged::VmObjectPaged;
 
-// Lightweight boolean assertion macros for the in-kernel `#[ktest]` harness, where panicking on failure is undesirable.
+// Lightweight boolean assertion macros shared by both the host test runner (`host_tests`)
+// and the in-kernel `#[ktest]` harness, where panicking on failure is undesirable.
 macro_rules! check {
     ($cond:expr) => {
         if !($cond) {

@@ -362,6 +362,7 @@ impl ContextBank {
     /// Issues a `TLBSYNC` operation on `cb_base`, spins until `TLBSTATUS.SACTIVE == 0`, and
     /// executes a `DeviceMemoryBarrier` (`dsb sy`).
     fn tlb_sync_invalidate_operation(cb_base: &SmmuMmio) {
+        SmmuEnv::assert_may_block("SMMUv2 TLB sync");
         Tlbsync::from_value(0).write_to(cb_base);
         // The wait is bounded, and starts once the hardware has been asked. Every caller is a
         // thread holding only mutexes (context faults are handled by the fault worker, not in
@@ -1270,7 +1271,7 @@ impl ContextBank {
 
     /// Static helper that validates `cb_ndx` is available in `smmu` and disables its hardware
     /// registers (including per-ASID TLB invalidation and fault-register clearing).
-    #[cfg(ktest)]
+    #[cfg(any(ktest, not(is_kernel)))]
     pub(in crate::arm_smmu) fn disable_at<S: SmmuController>(smmu: &S, cb_ndx: u32) {
         debug_assert!(cb_ndx < smmu.num_cbs());
         debug_assert!(smmu.available_cbs().test_bit(cb_ndx));

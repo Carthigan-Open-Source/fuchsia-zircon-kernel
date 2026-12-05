@@ -62,7 +62,7 @@ pub(crate) mod smmu_pmt;
 pub(crate) mod stream_group;
 pub(crate) mod stream_table;
 pub(crate) mod structures;
-#[cfg(ktest)]
+#[cfg(any(ktest, not(is_kernel)))]
 pub(crate) mod unit_tests;
 pub(crate) mod utils;
 

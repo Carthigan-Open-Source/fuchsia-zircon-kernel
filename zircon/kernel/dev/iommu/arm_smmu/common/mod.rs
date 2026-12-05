@@ -15,6 +15,10 @@ pub(crate) mod host_env;
 pub(crate) mod irq;
 pub(crate) mod mmio;
 pub(crate) mod page_cache;
+// Shared with the kernel `iommu` module, which the standalone host test crate does not mount.
+#[cfg(not(is_kernel))]
+#[path = "../../escaped_name.rs"]
+mod escaped_name;
 pub(crate) mod smmu_mode;
 pub(crate) mod translation_table;
 pub(crate) mod utils;
@@ -43,8 +47,11 @@ pub(crate) use env::SmmuPage;
 pub(crate) use env::{
     DRIVER_OOPS_BANNER, PinnedVmoSource, SmmuEnv, SmmuPinnedVmo, SmmuRawMutex, SmmuRawSpinLock,
 };
+#[cfg(not(is_kernel))]
+pub(crate) use escaped_name::EscapedName;
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) use page_cache::PageCache;
+#[cfg(is_kernel)]
 pub(crate) use smmu_mode::warn_on_invalid_boot_options;
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) use smmu_mode::{
