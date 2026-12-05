@@ -48,7 +48,7 @@ if (is_fuchsia) {
     api = "//sdk/lib/sync/sync.api"
     sdk_publishable = "partner"
     sdk_name = "sync"
-    deps = [ "//src/zircon/lib/zircon:zircon.as-needed" ]
+    deps = [ "//src/zircon/lib/zircon" ]
     visibility = [ "*" ]
     sdk = "static"
   }

@@ -18,10 +18,7 @@ zx_library("zx") {
   sdk_headers = [ "lib/zx/result.h" ]
   sources = []
 
-  # Be compatible with hermetic_source_set() deps reaching this target.  The
-  # vDSO link stub will satisfy references in the outer link rather than being
-  # an input to the hermetic relocatable link.
-  deps = [ "//src/zircon/lib/zircon:zircon.as-needed" ]
+  deps = [ "//src/zircon/lib/zircon" ]
 
   public_deps = [
     "//sdk/lib/fit",

@@ -26,7 +26,7 @@ idk_cc_static_library_zx(
     category = "partner",
     idk_name = "sync",
     implementation_deps = [
-        "//src/zircon/lib/zircon:zircon.as-needed",
+        "//src/zircon/lib/zircon",
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//visibility:public"],

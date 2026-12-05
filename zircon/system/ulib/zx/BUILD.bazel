@@ -90,9 +90,7 @@ idk_cc_source_library_zx(
     category = "partner",
     idk_name = "zx",
     implementation_deps = [
-        # TODO(https://fxbug.dev/456186321): Explain why this .as-needed target
-        # is needed, similar to the comment in BUILD.gn.
-        "//src/zircon/lib/zircon:zircon.as-needed",
+        "//src/zircon/lib/zircon",
     ],
     # Needed on host in Bazel for <zircon/types.h> (https://fxbug.dev/429377203).
     # @bazel2gn:skip

@@ -79,7 +79,7 @@ hermetic_source_set("thread-functions.impl") {
   deps = [
     "//sdk/lib/c/include:headers",
     "//sdk/lib/ld:standalone",
-    "//src/zircon/lib/zircon:zircon.as-needed",
+    "//src/zircon/lib/zircon",
     "//zircon/system/public",
   ]
 }
