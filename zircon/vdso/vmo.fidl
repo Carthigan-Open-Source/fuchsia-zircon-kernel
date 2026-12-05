@@ -1028,19 +1028,27 @@ closed protocol Vmo {
     ///
     /// *cache_policy* cache flags to use:
     ///
-    ///   - `ZX_CACHE_POLICY_CACHED` - Use hardware caching. On Aarch64 this corresponds to the Normal
-    ///     Memory, Outer Write-back non-transient Read and Write allocate, Inner Write-back non-transient
-    ///     Read and Write allocate memory attributes
+    ///   - `ZX_CACHE_POLICY_CACHED` - Use hardware caching. On AArch64 this corresponds to the
+    ///     Normal Memory, Outer Write-back non-transient Read and Write allocate, Inner Write-back
+    ///     non-transient Read and Write allocate memory attributes. On x86-64 this corresponds to
+    ///     Write-Back (WB). On RISC-V with Svpbmt this corresponds to the default physical memory
+    ///     attributes (PBMT_PMA).
     ///
-    ///   - `ZX_CACHE_POLICY_UNCACHED` - Disable caching. On Aarch64 this corresponds to the Device-nGnRnE
-    ///     memory attributes.
+    ///   - `ZX_CACHE_POLICY_UNCACHED` - Disable caching. On AArch64 this corresponds to the
+    ///     Device-nGnRnE memory attributes (no early write acknowledgement). On x86-64 this
+    ///     corresponds to Uncacheable (UC). On RISC-V with Svpbmt this corresponds to Non-cacheable
+    ///     idempotent main memory (PBMT_NC), so MMIO registers with side effects must use
+    ///     `ZX_CACHE_POLICY_UNCACHED_DEVICE` instead.
     ///
-    ///   - `ZX_CACHE_POLICY_UNCACHED_DEVICE` - Disable cache and treat as device memory. This is
-    ///     architecture dependent and may be equivalent to `ZX_CACHE_POLICY_UNCACHED` on some
-    ///     architectures. On Aarch64 this corresponds to the Device-nGnRE memory attributes.
+    ///   - `ZX_CACHE_POLICY_UNCACHED_DEVICE` - Disable cache and treat as non-idempotent device
+    ///     memory. On AArch64 this corresponds to the Device-nGnRE memory attributes (early write
+    ///     acknowledgement permitted). On x86-64 this corresponds to Uncacheable (UC). On RISC-V
+    ///     with Svpbmt this corresponds to strongly ordered I/O memory (PBMT_IO).
     ///
-    ///   - `ZX_CACHE_POLICY_WRITE_COMBINING` - Uncached with write combining. On Aarch64 this corresponds
-    ///     to the Normal memory, uncached memory attributes.
+    ///   - `ZX_CACHE_POLICY_WRITE_COMBINING` - Uncached with write combining. On AArch64 this
+    ///     corresponds to Normal memory, Outer and Inner Non-cacheable. On x86-64 this corresponds
+    ///     to Write Combining (WC). On RISC-V with Svpbmt this corresponds to Non-cacheable
+    ///     idempotent main memory (PBMT_NC).
     ///
     ///
     /// ## Rights
