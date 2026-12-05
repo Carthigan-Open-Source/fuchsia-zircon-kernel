@@ -22,16 +22,16 @@ use crate::user_copy::UserInPtr;
 use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
 use crate::vm::pinned_vm_object::PinnedVmObject;
 use crate::vm::pmm;
-use crate::vm::vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING;
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_mapping::VmMapping;
 use crate::vm::vm_object::{Resizability, VmObject, VmObjectChildObserver, VmObjectInterface};
 use crate::vm::vm_object_paged::VmObjectPaged;
 use core::convert::Infallible;
+use core::mem::MaybeUninit;
 use core::pin::Pin;
-use core::{ptr, slice};
+use core::{hint, ptr, slice};
 use fbl::{Array, Canary, Recyclable, RefPtr, Vector, pin_make_ref_counted, ref_counted};
-use iob::{BlobIdAllocator, ZeroFill};
+use iob::{BlobIdAllocator, Header, ZeroFill};
 use kalloc::AllocError;
 use ksync::{KMutex, LockToken, PhantomMutex, guarded};
 use object_constants_rs::{
@@ -49,7 +49,7 @@ use zx_types::{
     ZX_IOB_DISCIPLINE_TYPE_NONE, ZX_IOB_MAX_REGIONS, ZX_IOB_PEER_CLOSED,
     ZX_IOB_REGION_TYPE_PRIVATE, ZX_IOB_REGION_TYPE_SHARED, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_IOB,
     ZX_RIGHT_MAP, ZX_RIGHT_NONE, ZX_RIGHT_READ, ZX_RIGHT_WRITE, ZX_USER_SIGNAL_ALL, zx_info_iob_t,
-    zx_iob_region_info_t, zx_iob_region_t, zx_iovec_t, zx_koid_t, zx_rights_t,
+    zx_iob_region_info_t, zx_iob_region_t, zx_iovec_t, zx_koid_t, zx_rights_t, zx_status_t,
 };
 
 const ALLOWED_SIGNALS: u32 = ZX_USER_SIGNAL_ALL;
@@ -79,6 +79,18 @@ impl IobEndpointId {
     }
 }
 
+/// Owns a kernel address space `VmMapping` and destroys it on drop.
+struct KernelMapping {
+    mapping: RefPtr<VmMapping>,
+    base: VAddr,
+}
+
+impl Drop for KernelMapping {
+    fn drop(&mut self) {
+        let _ = self.mapping.destroy();
+    }
+}
+
 /// Represents an IOBuffer memory region and its endpoint-specific child VMOs and kernel mapping.
 struct IobRegion {
     // A child VMO reference for each endpoint so that they can individually be notified of maps
@@ -86,9 +98,7 @@ struct IobRegion {
     ep_vmos: [RefPtr<VmObject>; 2],
     // A mapping of the region into kernel space, or None if the region does not permit mediated
     // access.
-    mapping: Option<RefPtr<VmMapping>>,
-    // The base address of the mapping.
-    base: VAddr,
+    mapping: Option<KernelMapping>,
     region: zx_iob_region_t,
     vmo_user_id: zx_koid_t,
 }
@@ -97,12 +107,11 @@ impl IobRegion {
     fn new(
         ep0_vmo: RefPtr<VmObject>,
         ep1_vmo: RefPtr<VmObject>,
-        mapping: Option<RefPtr<VmMapping>>,
-        base: VAddr,
+        mapping: Option<KernelMapping>,
         region: &zx_iob_region_t,
         vmo_user_id: zx_koid_t,
     ) -> Self {
-        Self { ep_vmos: [ep0_vmo, ep1_vmo], mapping, base, region: *region, vmo_user_id }
+        Self { ep_vmos: [ep0_vmo, ep1_vmo], mapping, region: *region, vmo_user_id }
     }
 
     /// Calculates the map rights for a given endpoint based on region access flags.
@@ -174,48 +183,89 @@ impl IobRegion {
     }
 }
 
-impl Drop for IobRegion {
-    fn drop(&mut self) {
-        if let Some(mapping) = &self.mapping {
-            let _ = mapping.destroy();
-        }
-    }
-}
-
 /// Represents `ZX_IOB_DISCIPLINE_TYPE_NONE`.
 type IobRegionNone = IobRegion;
 
 /// Represents `ZX_IOB_DISCIPLINE_TYPE_ID_ALLOCATOR`.
 struct IobRegionIdAllocator {
+    // Field order is load-bearing: `region` must drop before `_pin` so the kernel `VmMapping` is
+    // destroyed before `PinnedVmObject` unpins the backing pages.
     region: IobRegion,
     _pin: Option<PinnedVmObject>,
 }
 
 impl IobRegionIdAllocator {
-    /// When mediated access is requested, this initializes the ID allocator container and pins and
-    /// maps the whole region mapping for reliable future access.
+    /// When mediated access is requested (`kernel_vmo.is_some()`), this pins and maps the region
+    /// into the kernel address space and initializes the ID allocator container.
     fn new(
         ep0_vmo: RefPtr<VmObject>,
         ep1_vmo: RefPtr<VmObject>,
-        mapping: Option<RefPtr<VmMapping>>,
-        base: VAddr,
+        kernel_vmo: Option<RefPtr<VmObject>>,
         region: &zx_iob_region_t,
         vmo_user_id: zx_koid_t,
     ) -> Result<Self, Status> {
-        let pin = if let Some(mapping) = &mapping {
-            let vmo = mapping.vmo().expect("mapping must have a VMO");
-            let pin = PinnedVmObject::create(vmo, 0, region.size, true)?;
-            mapping.map_range(0, region.size as usize, true, false)?;
+        Self::new_with(ep0_vmo, ep1_vmo, kernel_vmo, region, vmo_user_id, |mapping, size| {
+            mapping.map_range(0, size, true, false)
+        })
+    }
+
+    fn new_with(
+        ep0_vmo: RefPtr<VmObject>,
+        ep1_vmo: RefPtr<VmObject>,
+        kernel_vmo: Option<RefPtr<VmObject>>,
+        region: &zx_iob_region_t,
+        vmo_user_id: zx_koid_t,
+        map_range: impl FnOnce(&VmMapping, usize) -> Result<(), Status>,
+    ) -> Result<Self, Status> {
+        let (mapping, pin) = if let Some(vmo) = kernel_vmo {
+            if region.size > u32::MAX as u64 {
+                hint::cold_path();
+                return Err(Status::OUT_OF_RANGE);
+            }
+            let size = region.size as usize;
+            if size < Header::SIZE || !page::is_aligned(size) {
+                hint::cold_path();
+                return Err(Status::INVALID_ARGS);
+            }
+
+            // Pin before creating the kernel mapping so a failed pin never touches
+            // KERNEL_ROOT_VMAR, and declare `pin` before `kernel_mapping` so error-path unwinding
+            // always destroys the mapping before unpinning.
+            let pin = PinnedVmObject::create(vmo.clone(), 0, region.size, true)?;
+            let kernel_vmar = VmAspace::kernel_aspace()
+                .root_vmar()
+                .expect("kernel aspace root VMAR must be initialized");
+            let map_result = kernel_vmar.create_vm_mapping_no_overwrite(
+                0,
+                size,
+                0,
+                0,
+                vmo,
+                0,
+                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            )?;
+            let kernel_mapping =
+                KernelMapping { mapping: map_result.mapping, base: VAddr(map_result.base) };
+
+            map_range(&kernel_mapping.mapping, size)?;
+
             // A fresh VMO, so already zero-filled.
-            let slice =
-                unsafe { slice::from_raw_parts_mut(base.0 as *mut u8, region.size as usize) };
+            // SAFETY: `kernel_mapping.base` is page-aligned (and thus 8-byte aligned), `size` is in
+            // `[Header::SIZE, u32::MAX]`, the range is pinned and mapped read-write in the kernel
+            // address space, and no other references to the region exist yet.
+            let slice = unsafe {
+                slice::from_raw_parts_mut(
+                    ptr::with_exposed_provenance_mut::<u8>(kernel_mapping.base.0),
+                    size,
+                )
+            };
             BlobIdAllocator::init_from_slice(slice, ZeroFill::No);
-            Some(pin)
+            (Some(kernel_mapping), Some(pin))
         } else {
-            None
+            (None, None)
         };
         let this = Self {
-            region: IobRegion::new(ep0_vmo, ep1_vmo, mapping, base, region, vmo_user_id),
+            region: IobRegion::new(ep0_vmo, ep1_vmo, mapping, region, vmo_user_id),
             _pin: pin,
         };
         this.region.assert_discipline(ZX_IOB_DISCIPLINE_TYPE_ID_ALLOCATOR);
@@ -223,14 +273,17 @@ impl IobRegionIdAllocator {
     }
 
     /// Returns a view into the whole kernel-mapped region.
-    fn mediated_bytes(&self) -> &'static [u8] {
-        if self.region.base.0 == 0 {
+    fn mediated_bytes(&self) -> &[u8] {
+        let Some(mapping) = &self.region.mapping else {
             return &[];
-        }
-        // SAFETY: The region is mapped and pinned in the kernel address space for the
-        // lifetime of the allocator.
+        };
+        // SAFETY: The region is mapped and pinned in the kernel address space for the lifetime of
+        // `self`, and `mapping.base` is page-aligned with length `self.region.region.size`.
         unsafe {
-            slice::from_raw_parts(self.region.base.0 as *const u8, self.region.region.size as usize)
+            slice::from_raw_parts(
+                ptr::with_exposed_provenance(mapping.base.0),
+                self.region.region.size as usize,
+            )
         }
     }
 
@@ -270,7 +323,7 @@ impl IobRegionMediatedWriteRingBuffer {
         tag: u64,
     ) -> Self {
         let this = Self {
-            region: IobRegion::new(ep0_vmo, ep1_vmo, None, VAddr(0), region, vmo_user_id),
+            region: IobRegion::new(ep0_vmo, ep1_vmo, None, region, vmo_user_id),
             shared_region,
             tag,
         };
@@ -503,16 +556,13 @@ impl IoBufferDispatcher {
                              endpoint_id: IobEndpointId,
                              shared_state: RefPtr<SharedIobState>|
          -> Result<KernelHandle<Self>, Status> {
-            // SAFETY: `holder` and `shared_state` transfer acquired refcounts, and
-            // `cpp_io_buffer_dispatcher_create` initializes `handle` on success.
+            // SAFETY: `cpp_io_buffer_dispatcher_create` initializes `out` and adopts `holder` and
+            // `shared_state` when allocating `IoBufferDispatcher` succeeds, and returns
+            // `ZX_ERR_NO_MEMORY` before invoking the constructor (leaving both unadopted) on
+            // failure.
             unsafe {
-                KernelHandle::create(|out| {
-                    cpp_io_buffer_dispatcher_create(
-                        RefPtr::into_raw(holder) as *mut _,
-                        endpoint_id as usize,
-                        RefPtr::into_raw(shared_state) as *mut _,
-                        out,
-                    )
+                Self::create_single_with(holder, endpoint_id, shared_state, |h, id, s, out| {
+                    cpp_io_buffer_dispatcher_create(h, id, s, out)
                 })
             }
         };
@@ -539,6 +589,53 @@ impl IoBufferDispatcher {
         handle1.dispatcher().init_peer(handle0.dispatcher().clone());
 
         Ok((handle0, handle1, ZX_DEFAULT_IOB_RIGHTS))
+    }
+
+    /// Creates a single endpoint handle using `create_fn`.
+    ///
+    /// # Safety
+    ///
+    /// `create_fn` must either:
+    ///
+    /// - Return `ZX_OK`, initialize `handle_out` with a valid `KernelHandle<Self>`, and take
+    ///   ownership of both the `holder` and `shared_state` raw `RefPtr`s, or
+    /// - Return a non-`ZX_OK` status without adopting `holder` or `shared_state`, leaving both raw
+    ///   `RefPtr`s owned by this call for reclamation.
+    unsafe fn create_single_with(
+        holder: RefPtr<PeerHolder<Self>>,
+        endpoint_id: IobEndpointId,
+        shared_state: RefPtr<SharedIobState>,
+        create_fn: impl FnOnce(
+            *mut (),
+            usize,
+            *mut (),
+            *mut MaybeUninit<KernelHandle<Self>>,
+        ) -> zx_status_t,
+    ) -> Result<KernelHandle<Self>, Status> {
+        let holder_raw = RefPtr::into_raw(holder);
+        let shared_state_raw = RefPtr::into_raw(shared_state);
+        // SAFETY: By this function's safety contract, `create_fn` initializes `out` and adopts
+        // `holder_raw` and `shared_state_raw` on `ZX_OK`, and leaves both unadopted on error.
+        let res = unsafe {
+            KernelHandle::create(|out| {
+                create_fn(
+                    holder_raw.cast_mut().cast(),
+                    endpoint_id as usize,
+                    shared_state_raw.cast_mut().cast(),
+                    out,
+                )
+            })
+        };
+        if res.is_err() {
+            hint::cold_path();
+            // SAFETY: `create_fn` failed without adopting `holder_raw` or `shared_state_raw`, so
+            // both raw pointers still represent the refcounts transferred out above.
+            unsafe {
+                drop(RefPtr::from_raw(holder_raw));
+                drop(RefPtr::from_raw(shared_state_raw));
+            }
+        }
+        res
     }
 
     fn create_regions(
@@ -686,7 +783,6 @@ impl IoBufferDispatcher {
                     ep0_vmo,
                     ep1_vmo,
                     None,
-                    VAddr(0),
                     region,
                     vmo_user_id,
                 )))
@@ -704,27 +800,10 @@ impl IoBufferDispatcher {
                 {
                     return Err(Status::INVALID_ARGS);
                 }
-                // Create a mapping of this VMO in the kernel aspace. It is convenient to
-                // create the mapping object first before any discipline-specific pinning
-                // and mapping is actually performed, allowing that to be done in
-                // subclasses, so we pass `DEBUG_DYNAMIC_KERNEL_MAPPING`.
-                let kernel_vmar = VmAspace::kernel_aspace()
-                    .root_vmar()
-                    .expect("kernel aspace root VMAR must be initialized");
-                let map_result = kernel_vmar.create_vm_mapping_no_overwrite(
-                    0,
-                    region.size as usize,
-                    0,
-                    DEBUG_DYNAMIC_KERNEL_MAPPING,
-                    kernel_vmo,
-                    0,
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-                )?;
                 let allocator = IobRegionIdAllocator::new(
                     ep0_vmo,
                     ep1_vmo,
-                    Some(map_result.mapping),
-                    VAddr(map_result.base),
+                    mediated.then_some(kernel_vmo),
                     region,
                     vmo_user_id,
                 )?;
@@ -937,17 +1016,27 @@ impl IoBufferDispatcher {
 #[cfg(ktest)]
 #[unittest::suite(name = "io_buffer_dispatcher_rust_tests")]
 mod tests {
-    use super::{IoBufferDispatcher, IoBufferSharedRegionDispatcher, IobEndpointId};
+    use super::{
+        IoBufferDispatcher, IoBufferSharedRegionDispatcher, IobEndpointId, IobRegionIdAllocator,
+        PeerHolder, SharedIobState, cpp_io_buffer_dispatcher_create,
+    };
     use crate::user_copy::UserInPtr;
     use crate::user_memory::UserMemory;
     use crate::vm::pmm::ALLOC_FLAG_ANY;
+    use crate::vm::vm_address_region::{VmAddressRegion, VmAspaceGuard, VmEnumerator};
+    use crate::vm::vm_aspace::VmAspace;
+    use crate::vm::vm_mapping::VmMapping;
+    use crate::vm::vm_object::{VmObject, VmObjectInterface};
     use crate::vm::vm_object_paged::VmObjectPaged;
+    use core::pin::Pin;
     use core::{mem, ptr, slice};
-    use fbl::HasRefCount;
+    use fbl::{HasRefCount, RefPtr};
     use iob::{BlobIdAllocator, Header, Index, ZeroFill};
     use kalloc::Box;
     use page;
-    use unittest::{expect_eq, expect_nonnull, expect_ok, expect_true};
+    use unittest::{
+        expect_eq, expect_err, expect_false, expect_nonnull, expect_ok, expect_true, unwrap_ok,
+    };
     use zx_status::Status;
     use zx_types::{
         ZX_IOB_ACCESS_EP0_CAN_MAP_READ, ZX_IOB_ACCESS_EP0_CAN_MAP_WRITE,
@@ -1517,5 +1606,265 @@ mod tests {
             variant.allocate_id(IobEndpointId::Ep0, msg_ptr, msg_data.len()),
             Err(Status::WRONG_TYPE)
         ));
+    }
+
+    /// Counts active mappings in `kernel_aspace` backed by `target_vmo`.
+    fn count_kernel_mappings_for_vmo(target_vmo: &RefPtr<VmObject>) -> Result<usize, Status> {
+        struct VmoMappingCounter {
+            target: *const VmObject,
+            count: usize,
+        }
+
+        impl VmEnumerator for VmoMappingCounter {
+            fn on_vm_mapping(
+                &mut self,
+                map: &VmMapping,
+                _vmar: &VmAddressRegion,
+                _depth: u32,
+                guard: Pin<&mut VmAspaceGuard<'_>>,
+            ) -> Status {
+                if ptr::eq(RefPtr::as_ptr(map.live_object_locked(guard.token())), self.target) {
+                    self.count += 1;
+                }
+                Status::NEXT
+            }
+        }
+
+        let kernel_vmar = VmAspace::kernel_aspace().root_vmar().ok_or(Status::BAD_STATE)?;
+        let mut counter = VmoMappingCounter { target: &**target_vmo, count: 0 };
+        kernel_vmar.enumerate_children(&mut counter)?;
+        Ok(counter.count)
+    }
+
+    fn zeroed_iob_region() -> zx_iob_region_t {
+        // SAFETY: `zx_iob_region_t` is a plain C ABI struct/union whose all-zeroes bit pattern is
+        // valid.
+        unsafe { mem::zeroed::<zx_iob_region_t>() }
+    }
+
+    /// Verifies ID allocator error paths never leak kernel mappings or pins.
+    #[test]
+    fn test_id_allocator_unmaps_on_error_and_drop() {
+        let page_size = page::SIZE as u64;
+        let vmo0 = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            0,
+            page_size
+        )));
+        let vmo1 = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            0,
+            page_size
+        )));
+        let kernel_vmo = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            0,
+            page_size
+        )));
+        let initial_refs = kernel_vmo.ref_count().ref_count_debug();
+        expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&kernel_vmo)), 0);
+
+        let mut region = zeroed_iob_region();
+        region.r#type = ZX_IOB_REGION_TYPE_PRIVATE;
+        region.access = ZX_IOB_ACCESS_EP0_CAN_MEDIATED_WRITE | ZX_IOB_ACCESS_EP1_CAN_MAP_READ;
+        region.discipline.r#type = ZX_IOB_DISCIPLINE_TYPE_ID_ALLOCATOR;
+
+        // Pin failure (region size exceeds backing VMO size): never maps into kernel_aspace.
+        region.size = 2 * page_size;
+        expect_err!(
+            IoBufferDispatcher::create_iob_region_variant(
+                vmo0.clone(),
+                vmo1.clone(),
+                kernel_vmo.clone(),
+                &region,
+                vmo0.user_id(),
+                None,
+            ),
+            Status::OUT_OF_RANGE
+        );
+        expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&kernel_vmo)), 0);
+        expect_eq!(kernel_vmo.ref_count().ref_count_debug(), initial_refs);
+        expect_false!(kernel_vmo.debug_is_range_pinned(0, page_size));
+
+        // Zero-sized mediated ID allocator region is rejected before pinning or mapping.
+        region.size = 0;
+        expect_err!(
+            IoBufferDispatcher::create_iob_region_variant(
+                vmo0.clone(),
+                vmo1.clone(),
+                kernel_vmo.clone(),
+                &region,
+                vmo0.user_id(),
+                None,
+            ),
+            Status::INVALID_ARGS
+        );
+        expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&kernel_vmo)), 0);
+        expect_eq!(kernel_vmo.ref_count().ref_count_debug(), initial_refs);
+
+        // Oversized (> u32::MAX) mediated ID allocator region is rejected before pinning/mapping.
+        region.size = (u32::MAX as u64) + page_size;
+        expect_err!(
+            IoBufferDispatcher::create_iob_region_variant(
+                vmo0.clone(),
+                vmo1.clone(),
+                kernel_vmo.clone(),
+                &region,
+                vmo0.user_id(),
+                None,
+            ),
+            Status::OUT_OF_RANGE
+        );
+        expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&kernel_vmo)), 0);
+        expect_eq!(kernel_vmo.ref_count().ref_count_debug(), initial_refs);
+
+        // `map_range` failure after `create_vm_mapping_no_overwrite`: mapping must be destroyed
+        // before unpinning so zero kernel mappings or pins leak.
+        region.size = page_size;
+        let mut mapping_seen_before_err = Err(Status::INTERNAL);
+        let res = IobRegionIdAllocator::new_with(
+            vmo0.clone(),
+            vmo1.clone(),
+            Some(kernel_vmo.clone()),
+            &region,
+            vmo0.user_id(),
+            |_mapping, _size| {
+                mapping_seen_before_err = count_kernel_mappings_for_vmo(&kernel_vmo);
+                Err(Status::NO_MEMORY)
+            },
+        );
+        expect_err!(res, Status::NO_MEMORY);
+        expect_eq!(unwrap_ok!(mapping_seen_before_err), 1);
+        expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&kernel_vmo)), 0);
+        expect_eq!(kernel_vmo.ref_count().ref_count_debug(), initial_refs);
+        expect_false!(kernel_vmo.debug_is_range_pinned(0, page_size));
+
+        // Normal mediated lifecycle: mapped and pinned while live, cleanly unmapped on drop.
+        {
+            let _variant = unwrap_ok!(IoBufferDispatcher::create_iob_region_variant(
+                vmo0.clone(),
+                vmo1.clone(),
+                kernel_vmo.clone(),
+                &region,
+                vmo0.user_id(),
+                None,
+            ));
+            expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&kernel_vmo)), 1);
+            expect_true!(kernel_vmo.debug_is_range_pinned(0, page_size));
+        }
+        expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&kernel_vmo)), 0);
+        expect_eq!(kernel_vmo.ref_count().ref_count_debug(), initial_refs);
+        expect_false!(kernel_vmo.debug_is_range_pinned(0, page_size));
+
+        // Non-mediated ID allocator region does not pin or create a kernel mapping.
+        let mut unmediated_region = region;
+        unmediated_region.access = ZX_IOB_ACCESS_EP0_CAN_MAP_READ | ZX_IOB_ACCESS_EP0_CAN_MAP_WRITE;
+        let unmediated_variant = unwrap_ok!(IoBufferDispatcher::create_iob_region_variant(
+            vmo0.clone(),
+            vmo1.clone(),
+            kernel_vmo.clone(),
+            &unmediated_region,
+            vmo0.user_id(),
+            None,
+        ));
+        expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&kernel_vmo)), 0);
+        expect_eq!(kernel_vmo.ref_count().ref_count_debug(), initial_refs);
+        expect_false!(kernel_vmo.debug_is_range_pinned(0, page_size));
+        expect_err!(
+            unmediated_variant.allocate_id(IobEndpointId::Ep0, UserInPtr::new(ptr::null()), 0),
+            Status::ACCESS_DENIED
+        );
+    }
+
+    /// Verifies endpoint allocation failure reclaims shared state and unmaps regions.
+    #[test]
+    fn test_create_single_error_reclaims_shared_state_and_unmaps() {
+        let page_size = page::SIZE as u64;
+        let vmo0 = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            0,
+            page_size
+        )));
+        let vmo1 = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            0,
+            page_size
+        )));
+        let kernel_vmo = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            0,
+            page_size
+        )));
+        let initial_vmo_refs = kernel_vmo.ref_count().ref_count_debug();
+
+        let mut region = zeroed_iob_region();
+        region.r#type = ZX_IOB_REGION_TYPE_PRIVATE;
+        region.access = ZX_IOB_ACCESS_EP0_CAN_MEDIATED_WRITE | ZX_IOB_ACCESS_EP1_CAN_MAP_READ;
+        region.size = page_size;
+        region.discipline.r#type = ZX_IOB_DISCIPLINE_TYPE_ID_ALLOCATOR;
+
+        let regions = unwrap_ok!(IoBufferDispatcher::create_regions_with(1, |_| {
+            IoBufferDispatcher::create_iob_region_variant(
+                vmo0.clone(),
+                vmo1.clone(),
+                kernel_vmo.clone(),
+                &region,
+                vmo0.user_id(),
+                None,
+            )
+        }));
+        let shared_state =
+            unwrap_ok!(SharedIobState::create(regions).map_err(|_| Status::NO_MEMORY));
+        let holder =
+            unwrap_ok!(PeerHolder::<IoBufferDispatcher>::create().map_err(|_| Status::NO_MEMORY));
+        expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&kernel_vmo)), 1);
+
+        // Failing on the first endpoint reclaims both raw pointers immediately.
+        // SAFETY: Closure returns `ZX_ERR_NO_MEMORY` without adopting either raw pointer.
+        let fail_ep0 = unsafe {
+            IoBufferDispatcher::create_single_with(
+                holder.clone(),
+                IobEndpointId::Ep0,
+                shared_state.clone(),
+                |_, _, _, _| Status::NO_MEMORY.into_raw(),
+            )
+        };
+        expect_err!(fail_ep0, Status::NO_MEMORY);
+        expect_eq!(holder.ref_count().ref_count_debug(), 1);
+        expect_eq!(shared_state.ref_count().ref_count_debug(), 1);
+
+        // Succeeding on ep0 and failing on ep1 reclaims ep1's raw pointers, so dropping `handle0`
+        // and `shared_state` tears down the kernel mapping and unpins the VMO.
+        // SAFETY: `cpp_io_buffer_dispatcher_create` adopts both pointers on `ZX_OK` and neither
+        // on error.
+        let handle0 = unwrap_ok!(unsafe {
+            IoBufferDispatcher::create_single_with(
+                holder.clone(),
+                IobEndpointId::Ep0,
+                shared_state.clone(),
+                |h, id, s, out| cpp_io_buffer_dispatcher_create(h, id, s, out),
+            )
+        });
+        // SAFETY: Closure returns `ZX_ERR_NO_MEMORY` without adopting either raw pointer.
+        let fail_ep1 = unsafe {
+            IoBufferDispatcher::create_single_with(
+                holder.clone(),
+                IobEndpointId::Ep1,
+                shared_state.clone(),
+                |_, _, _, _| Status::NO_MEMORY.into_raw(),
+            )
+        };
+        expect_err!(fail_ep1, Status::NO_MEMORY);
+        expect_eq!(holder.ref_count().ref_count_debug(), 2);
+        expect_eq!(shared_state.ref_count().ref_count_debug(), 2);
+
+        drop(handle0);
+        expect_eq!(holder.ref_count().ref_count_debug(), 1);
+        expect_eq!(shared_state.ref_count().ref_count_debug(), 1);
+        drop(shared_state);
+
+        expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&kernel_vmo)), 0);
+        expect_eq!(kernel_vmo.ref_count().ref_count_debug(), initial_vmo_refs);
+        expect_false!(kernel_vmo.debug_is_range_pinned(0, page_size));
     }
 }

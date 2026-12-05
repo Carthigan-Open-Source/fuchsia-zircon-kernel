@@ -124,33 +124,56 @@ impl IoBufferSharedRegionDispatcher {
             VmObjectPaged::ALWAYS_PINNED,
             size,
         )?;
+        let map_size = vmo.size() as usize;
+        Self::create_from_vmo_with(
+            vmo,
+            map_size,
+            |mapping, len| mapping.map_range(0, len, true, false),
+            |vmo, mapping, base| {
+                // SAFETY: `cpp_io_buffer_shared_region_dispatcher_create` initializes `handle` on
+                // success.
+                unsafe {
+                    KernelHandle::create(|out| {
+                        cpp_io_buffer_shared_region_dispatcher_create(vmo, mapping, base, out)
+                    })
+                }
+            },
+        )
+    }
 
+    fn create_from_vmo_with(
+        vmo: RefPtr<VmObjectPaged>,
+        map_size: usize,
+        map_range: impl FnOnce(&VmMapping, usize) -> Result<(), Status>,
+        create_dispatcher: impl FnOnce(
+            &RefPtr<VmObjectPaged>,
+            &RefPtr<VmMapping>,
+            VAddr,
+        ) -> Result<KernelHandle<Self>, Status>,
+    ) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
         let kernel_vmar = VmAspace::kernel_aspace()
             .root_vmar()
             .expect("kernel aspace root VMAR must be initialized");
         let mapping = kernel_vmar.create_vm_mapping_no_overwrite(
             0,
-            size as usize,
+            map_size,
             0,
             0,
             VmObjectPaged::into_vm_object(vmo.clone()),
             0,
             ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
         )?;
+        let mut unmap_guard = zr::defer(|| {
+            let _ = mapping.mapping.destroy();
+        });
 
-        mapping.mapping.map_range(0, size as usize, true, false)?;
+        map_range(&mapping.mapping, map_size)?;
 
-        // SAFETY: `cpp_io_buffer_shared_region_dispatcher_create` initializes `handle` on success.
-        let handle = unsafe {
-            KernelHandle::create(|out| {
-                cpp_io_buffer_shared_region_dispatcher_create(
-                    &vmo,
-                    &mapping.mapping,
-                    VAddr(mapping.base),
-                    out,
-                )
-            })
-        }?;
+        let handle = create_dispatcher(&vmo, &mapping.mapping, VAddr(mapping.base))?;
+        // Ownership of destroying `mapping.mapping` has transferred to
+        // `IoBufferSharedRegionDispatcherState`'s `PinnedDrop`.
+        unmap_guard.cancel();
+
         handle.dispatcher().state().vmo.vmo().set_user_id(handle.dispatcher().get_koid());
 
         Ok((handle, ZX_DEFAULT_IOB_SHARED_REGION_RIGHTS))
@@ -329,7 +352,45 @@ impl IoBufferSharedRegionDispatcher {
 #[unittest::suite(name = "io_buffer_shared_region_dispatcher_rust_tests")]
 mod tests {
     use super::{IoBufferSharedRegionDispatcher, ZX_DEFAULT_IOB_SHARED_REGION_RIGHTS};
-    use unittest::{expect_eq, expect_ok, expect_true};
+    use crate::vm::pmm::{ALLOC_FLAG_ANY, ALLOC_FLAG_CAN_WAIT};
+    use crate::vm::vm_address_region::{VmAddressRegion, VmAspaceGuard, VmEnumerator};
+    use crate::vm::vm_aspace::VmAspace;
+    use crate::vm::vm_mapping::VmMapping;
+    use crate::vm::vm_object::VmObject;
+    use crate::vm::vm_object_paged::VmObjectPaged;
+    use core::pin::Pin;
+    use core::ptr;
+    use fbl::{HasRefCount, RefPtr};
+    use unittest::{expect_eq, expect_err, expect_ok, expect_true, unwrap_ok};
+    use zx_status::Status;
+
+    /// Counts active mappings in `kernel_aspace` backed by `target_vmo`.
+    fn count_kernel_mappings_for_vmo(target_vmo: &RefPtr<VmObject>) -> Result<usize, Status> {
+        struct VmoMappingCounter {
+            target: *const VmObject,
+            count: usize,
+        }
+
+        impl VmEnumerator for VmoMappingCounter {
+            fn on_vm_mapping(
+                &mut self,
+                map: &VmMapping,
+                _vmar: &VmAddressRegion,
+                _depth: u32,
+                guard: Pin<&mut VmAspaceGuard<'_>>,
+            ) -> Status {
+                if ptr::eq(RefPtr::as_ptr(map.live_object_locked(guard.token())), self.target) {
+                    self.count += 1;
+                }
+                Status::NEXT
+            }
+        }
+
+        let kernel_vmar = VmAspace::kernel_aspace().root_vmar().ok_or(Status::BAD_STATE)?;
+        let mut counter = VmoMappingCounter { target: &**target_vmo, count: 0 };
+        kernel_vmar.enumerate_children(&mut counter)?;
+        Ok(counter.count)
+    }
 
     /// Tests creating and querying an `IoBufferSharedRegionDispatcher`.
     #[test]
@@ -356,5 +417,58 @@ mod tests {
         for _ in 0..MANY {
             expect_ok!(IoBufferSharedRegionDispatcher::create(size).map(|_| ()));
         }
+    }
+
+    /// Verifies shared region error paths and drop destroy kernel mappings.
+    #[test]
+    fn test_create_unmaps_on_error_and_drop() {
+        let size = (page::SIZE * 2) as u64;
+        let vmo = unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY | ALLOC_FLAG_CAN_WAIT,
+            VmObjectPaged::ALWAYS_PINNED,
+            size,
+        ));
+        let vmo_obj = VmObjectPaged::into_vm_object(vmo.clone());
+        let initial_refs = vmo_obj.ref_count().ref_count_debug();
+        expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&vmo_obj)), 0);
+
+        // Failure in `map_range` after `create_vm_mapping_no_overwrite` must unmap.
+        let mut mapping_seen_in_map_range = Err(Status::INTERNAL);
+        let map_err = IoBufferSharedRegionDispatcher::create_from_vmo_with(
+            vmo.clone(),
+            size as usize,
+            |_mapping, _len| {
+                mapping_seen_in_map_range = count_kernel_mappings_for_vmo(&vmo_obj);
+                Err(Status::NO_MEMORY)
+            },
+            |_vmo, _mapping, _base| Err(Status::INTERNAL),
+        );
+        expect_err!(map_err, Status::NO_MEMORY);
+        expect_eq!(unwrap_ok!(mapping_seen_in_map_range), 1);
+        expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&vmo_obj)), 0);
+        expect_eq!(vmo_obj.ref_count().ref_count_debug(), initial_refs);
+
+        // Failure in dispatcher allocation after `map_range` succeeds must unmap.
+        let mut mapping_seen_in_create = Err(Status::INTERNAL);
+        let disp_err = IoBufferSharedRegionDispatcher::create_from_vmo_with(
+            vmo.clone(),
+            size as usize,
+            |mapping, len| mapping.map_range(0, len, true, false),
+            |_vmo, _mapping, _base| {
+                mapping_seen_in_create = count_kernel_mappings_for_vmo(&vmo_obj);
+                Err(Status::NO_MEMORY)
+            },
+        );
+        expect_err!(disp_err, Status::NO_MEMORY);
+        expect_eq!(unwrap_ok!(mapping_seen_in_create), 1);
+        expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&vmo_obj)), 0);
+        expect_eq!(vmo_obj.ref_count().ref_count_debug(), initial_refs);
+
+        // Normal lifecycle: mapped while the dispatcher handle is live, unmapped on drop.
+        let (handle, _rights) = unwrap_ok!(IoBufferSharedRegionDispatcher::create(size));
+        let live_vmo = handle.dispatcher().vmo();
+        expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&live_vmo)), 1);
+        drop(handle);
+        expect_eq!(unwrap_ok!(count_kernel_mappings_for_vmo(&live_vmo)), 0);
     }
 }
