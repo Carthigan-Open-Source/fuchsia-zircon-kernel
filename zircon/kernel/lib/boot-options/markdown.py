@@ -10,47 +10,29 @@ import json
 import os
 import sys
 
-# Some boot options have non-primitive types.
-# This map is used to map the type of the boot-option
-# to a string suitable for markdown documentation about the option.
-SPECIAL_TYPES = {
-    "AutoOr<uint32_t>": r"\[auto | \<uint32>\]",
-    "AutoOr<uint64_t>": r"\[auto | \<uint64>\]",
-    "SmallString": r"\<string>",
-    "RedactedHex": r"\<hexadecimal>",
-    "uart::all::Config<>": r"\[none | legacy | qemu | \<type>,\<base>,\<irq>\]",
-}
+
+def escape(syntax):
+    """Escapes the characters of an option's syntax that markdown gives meaning."""
+    for char in "[]<":
+        syntax = syntax.replace(char, "\\" + char)
+    return syntax
 
 
 def generate_doc(option):
-    # Types that are lists are enumerations of valid values for this option.
-    # and are printed as [ <value1> | <value2> |...].
-    if isinstance(option["type"], list):
-        option["type"] = r"\[%s\]" % " | ".join(option["type"])
-    else:
-        # Non-list types could be a special type, or default to the
-        # type passed in. This allows SPECIAL_TYPES to handle non-primitive
-        # types and primitive types fall back to themselves as the default.
-        option["type"] = SPECIAL_TYPES.get(
-            option["type"],
-            r"\<%s>" % option["type"],
-        )
-    if "default_description" in option:
-        option["default"] = "**Default:** %s\n" % option["default_description"]
-    elif option["default"] != "":
-        if isinstance(option["default"], bool):
-            option["default"] = "true" if option["default"] else "false"
-        elif isinstance(option["default"], int):
-            option["default"] = "%#x" % option["default"]
-        option["default"] = "**Default:** `%s`\n" % option["default"]
+    default = ""
+    if option["default"] != "":
+        default = "**Default:** `%s`\n" % option["default"]
     # Return the multiline string with the values interpolated.
     return """
-### {name}={type}
+### {name}={syntax}
 
 {default}
 {documentation}
 """.format(
-        **option,
+        name=option["name"],
+        syntax=escape(option["syntax"]),
+        default=default,
+        documentation=option["documentation"],
     )
 
 
@@ -99,12 +81,16 @@ def main():
 
     text = preamble
 
-    text += generate_docs("common to all machines", options["common"])
-    del options["common"]
-    for arch, arch_options in sorted(options.items()):
+    text += generate_docs(
+        "common to all machines",
+        [option for option in options if "arch" not in option],
+    )
+    for arch in sorted(
+        {option["arch"] for option in options if "arch" in option}
+    ):
         text += generate_docs(
             "available only on %s machines" % arch,
-            arch_options,
+            [option for option in options if option.get("arch") == arch],
         )
 
     text += postamble

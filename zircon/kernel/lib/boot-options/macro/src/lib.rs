@@ -29,7 +29,8 @@ use syn::{
 /// tests.
 ///
 /// The struct must be `pub`, and each field must be
-/// `pub`, represent a boot option, and be annotated with
+/// `pub`, represent a boot option, have a doc comment that documents the
+/// option for `//docs/gen/boot-options.md`, and be annotated with
 ///
 /// ```ignore
 /// #[option($name (, default = $val)?)]
@@ -77,6 +78,7 @@ use syn::{
 /// /// * "name";
 /// /// * "arch" ("arm64", "riscv64", or "x86"), if it is specific to one;
 /// /// * "syntax", the `OptionType::syntax()` of its type;
+/// /// * "documentation", its doc comment;
 /// /// * "default", its default value as given by `OptionType::format()`;
 /// /// * "value", its current value in the same manner, if it applies to the
 /// ///   current architecture.
@@ -460,6 +462,10 @@ struct BootOption {
 
     /// The architectures that the option applies to.
     arch: Arch,
+
+    /// The documentation of the option, which is the doc comment of the
+    /// field.
+    doc: String,
 }
 
 impl Parse for BootOption {
@@ -550,7 +556,24 @@ impl Parse for BootOption {
                 "option names must consist of non-empty, `.`-delimited components",
             ));
         }
-        Ok(Self { field, name, default, arch })
+
+        // Each line of the doc comment is a `#[doc = " ..."]` attribute. Any
+        // other form of `#[doc]` (e.g., `#[doc(hidden)]`) is no part of it.
+        let mut doc_lines = Vec::new();
+        for attr in field.attrs.iter().filter(|attr| attr.path().is_ident("doc")) {
+            let syn::Meta::NameValue(meta) = &attr.meta else {
+                continue;
+            };
+            let line: LitStr = syn::parse2(meta.value.to_token_stream())?;
+            let line = line.value();
+            doc_lines.push(line.strip_prefix(' ').map(str::to_owned).unwrap_or(line));
+        }
+        let doc = doc_lines.join("\n");
+        if doc.trim().is_empty() {
+            return Err(syn::Error::new_spanned(&name, "boot options must have a doc comment"));
+        }
+
+        Ok(Self { field, name, default, arch, doc })
     }
 }
 
@@ -661,12 +684,9 @@ impl ToTokens for BootOptions {
         });
 
         // The serialization of each option.
-        //
-        // TODO(https://fxbug.dev/576429247): Include the doc comment of the
-        // option as "documentation".
         let num_options = options.len();
         let entries = options.iter().map(|option| {
-            let BootOption { field, name, default, arch } = option;
+            let BootOption { field, name, default, arch, doc } = option;
             let ty = &field.ty;
             let field_ident = field.ident.as_ref().expect("a named field");
             let arch = match arch.name() {
@@ -692,6 +712,7 @@ impl ToTokens for BootOptions {
                 seq.serialize_element(&Entry::<#ty> {
                     name: #name,
                     arch: #arch,
+                    documentation: #doc,
                     default: #default,
                     value: #value,
                 })?;
@@ -731,6 +752,7 @@ impl ToTokens for BootOptions {
                     struct Entry<'a, T> {
                         name: &'static str,
                         arch: ::core::option::Option<&'static str>,
+                        documentation: &'static str,
                         default: T,
                         value: ::core::option::Option<&'a T>,
                     }
@@ -741,7 +763,7 @@ impl ToTokens for BootOptions {
                             serializer: S
                         ) -> ::core::result::Result<S::Ok, S::Error> {
                             let mut map = serializer.serialize_map(::core::option::Option::Some(
-                                3 + ::core::primitive::usize::from(self.arch.is_some())
+                                4 + ::core::primitive::usize::from(self.arch.is_some())
                                     + ::core::primitive::usize::from(self.value.is_some())
                             ))?;
                             map.serialize_entry("name", self.name)?;
@@ -752,6 +774,7 @@ impl ToTokens for BootOptions {
                                 "syntax",
                                 &::core::format_args!("{}", ::core::fmt::from_fn(T::syntax))
                             )?;
+                            map.serialize_entry("documentation", self.documentation)?;
                             map.serialize_entry(
                                 "default",
                                 &::core::format_args!(
@@ -1236,6 +1259,7 @@ mod tests {
                     struct Entry<'a, T> {
                         name: &'static str,
                         arch: ::core::option::Option<&'static str>,
+                        documentation: &'static str,
                         default: T,
                         value: ::core::option::Option<&'a T>,
                     }
@@ -1246,7 +1270,7 @@ mod tests {
                             serializer: S
                         ) -> ::core::result::Result<S::Ok, S::Error> {
                             let mut map = serializer.serialize_map(::core::option::Option::Some(
-                                3 + ::core::primitive::usize::from(self.arch.is_some())
+                                4 + ::core::primitive::usize::from(self.arch.is_some())
                                     + ::core::primitive::usize::from(self.value.is_some())
                             ))?;
                             map.serialize_entry("name", self.name)?;
@@ -1257,6 +1281,7 @@ mod tests {
                                 "syntax",
                                 &::core::format_args!("{}", ::core::fmt::from_fn(T::syntax))
                             )?;
+                            map.serialize_entry("documentation", self.documentation)?;
                             map.serialize_entry(
                                 "default",
                                 &::core::format_args!(
@@ -1282,24 +1307,28 @@ mod tests {
                     seq.serialize_element(&Entry::<u8> {
                         name: "a.a",
                         arch: ::core::option::Option::None,
+                        documentation: "Docs for `a.a`.",
                         default: 30,
                         value: ::core::option::Option::Some(&self.a_a),
                     })?;
                     seq.serialize_element(&Entry::<bool> {
                         name: "a.b",
                         arch: ::core::option::Option::None,
+                        documentation: "Docs for `a.b`.",
                         default: <bool as crate::OptionType>::DEFAULT,
                         value: ::core::option::Option::Some(&self.a_b),
                     })?;
                     seq.serialize_element(&Entry::<Baz> {
                         name: "a.c",
                         arch: ::core::option::Option::None,
+                        documentation: "Docs for `a.c`.",
                         default: <Baz as crate::OptionType>::DEFAULT,
                         value: ::core::option::Option::Some(&self.a_c),
                     })?;
                     seq.serialize_element(&Entry::<Foo> {
                         name: "kernel.arm64.b",
                         arch: ::core::option::Option::Some("arm64"),
+                        documentation: "Docs for `kernel.arm64.b`.",
                         default: Foo::Bar,
                         value: {
                             #[cfg(target_arch = "aarch64")]
@@ -1311,6 +1340,7 @@ mod tests {
                     seq.serialize_element(&Entry::<u64> {
                         name: "kernel.x86.a",
                         arch: ::core::option::Option::Some("x86"),
+                        documentation: "Docs for `kernel.x86.a`.",
                         default: <u64 as crate::OptionType>::DEFAULT,
                         value: {
                             #[cfg(target_arch = "x86_64")]
@@ -1372,6 +1402,48 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.to_string(), message, "{args}");
         }
+    }
+
+    #[test]
+    fn undocumented_options_are_rejected() {
+        for docs in [
+            quote! {},
+            quote! { #[doc = ""] },
+            quote! { #[doc = "   "] },
+            quote! { #[doc(hidden)] },
+        ] {
+            let err = apply_macro(quote! {
+                pub struct BootOptions {
+                    #docs
+                    #[option("foo.bar")]
+                    pub bar: bool,
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), "boot options must have a doc comment");
+        }
+    }
+
+    #[test]
+    fn doc_comments_are_the_documentation() {
+        // Blank lines and any indentation beyond the first space of a line
+        // are preserved, and other forms of `#[doc]` are passed over.
+        let expanded = apply_macro(quote! {
+            pub struct BootOptions {
+                /// Docs for `foo.bar`:
+                ///
+                ///  * one
+                ///    and more
+                #[doc(alias = "baz")]
+                ///No leading space.
+                #[option("foo.bar")]
+                pub bar: bool,
+            }
+        })
+        .unwrap();
+        let documentation = "Docs for `foo.bar`:\n\n * one\n   and more\nNo leading space.";
+        let expected = quote! { documentation: #documentation, };
+        assert!(expanded.to_string().contains(&expected.to_string()));
     }
 
     #[test]

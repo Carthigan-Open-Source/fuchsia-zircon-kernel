@@ -25,8 +25,8 @@ template <auto MemberPtr>
 constexpr auto kDefaultValue = MemberPtr;
 
 // Provides constants for the default value of each member.
-#define DEFINE_OPTION(name, type, member, init, doc, ...) \
-  template <>                                             \
+#define DEFINE_OPTION(name, type, member, init) \
+  template <>                                   \
   constexpr type kDefaultValue<&BootOptions::member> init;
 #include <lib/boot-options/options.inc>
 #undef DEFINE_OPTION
@@ -107,7 +107,7 @@ constexpr char kComplainPrefix[] = "kernel";
 // avoids having a constexpr table of string_view constants, which doesn't fly
 // for pure PIC.
 enum class Index {
-#define DEFINE_OPTION(name, type, member, init, doc, ...) member,
+#define DEFINE_OPTION(name, type, member, init) member,
 #include <lib/boot-options/options.inc>
 #undef DEFINE_OPTION
 };
@@ -117,8 +117,8 @@ enum class Index {
 // constants, but that optimization is disabled when pure PIC is required.
 constexpr std::string_view OptionName(Index idx) {
   switch (idx) {
-#define DEFINE_OPTION(name, type, member, init, doc, ...) \
-  case Index::member:                                     \
+#define DEFINE_OPTION(name, type, member, init) \
+  case Index::member:                           \
     return name##sv;
 #include <lib/boot-options/options.inc>
 #undef DEFINE_OPTION
@@ -139,7 +139,7 @@ constexpr auto CheckSortedNames = [](const auto& names) {
 // kSortedNames lists Index values in ascending lexicographic order of name.
 constexpr auto kSortedNames = []() {
   std::array names{
-#define DEFINE_OPTION(name, type, member, init, doc, ...) Index::member,
+#define DEFINE_OPTION(name, type, member, init) Index::member,
 #include <lib/boot-options/options.inc>
 #undef DEFINE_OPTION
   };
@@ -167,7 +167,7 @@ constexpr size_t kMaxNameLen =
 template <Index member, typename T>
 void ShowOption(const T& value, bool defaults, FILE* out);
 
-#define DEFINE_OPTION(name, type, member, init, doc, ...)                             \
+#define DEFINE_OPTION(name, type, member, init)                                       \
   template <>                                                                         \
   void ShowOption<Index::member, type>(const type& value, bool defaults, FILE* out) { \
     const type default_value init;                                                    \
@@ -200,7 +200,7 @@ BootOptions::WordResult BootOptions::ParseWord(std::string_view word) {
   // returns true when the key was known but the value was unparsable.
   if (auto option = FindOption(key)) {
     switch (*option) {
-#define DEFINE_OPTION(name, type, member, init, doc, ...) \
+#define DEFINE_OPTION(name, type, member, init)           \
   case Index::member:                                     \
     if (!Parse(value, &BootOptions::member)) {            \
       this->member = kDefaultValue<&BootOptions::member>; \
@@ -240,7 +240,7 @@ void BootOptions::SetMany(std::string_view cmdline, FILE* complain) {
 int BootOptions::Show(std::string_view key, bool defaults, FILE* out) const {
   if (auto option = FindOption(key)) {
     switch (*option) {
-#define DEFINE_OPTION(name, type, member, init, doc, ...)   \
+#define DEFINE_OPTION(name, type, member, init)             \
   case Index::member:                                       \
     ShowOption<Index::member, type>(member, defaults, out); \
     break;
@@ -253,7 +253,7 @@ int BootOptions::Show(std::string_view key, bool defaults, FILE* out) const {
 }
 
 void BootOptions::Show(bool defaults, FILE* out) const {
-#define DEFINE_OPTION(name, type, member, init, doc, ...) \
+#define DEFINE_OPTION(name, type, member, init) \
   ShowOption<Index::member, type>(member, defaults, out);
 #include <lib/boot-options/options.inc>
 #undef DEFINE_OPTION
@@ -521,7 +521,7 @@ void BootOptions::PrintValue(const stdbind::optional<RamReservation>& value, FIL
   }
 }
 
-#if BOOT_OPTIONS_GENERATOR || defined(__aarch64__)
+#ifdef __aarch64__
 
 bool BootOptions::Parse(std::string_view value, Arm64PhysPsciReset BootOptions::* member) {
   return Enum<Arm64PhysPsciReset>(EnumParser{value, &(this->*member)}).Check();
@@ -548,9 +548,9 @@ void BootOptions::PrintValue(const Arm64Atomics& value, FILE* out) {
   fprintf(out, "%.*s", static_cast<int>(name.size()), name.data());
 }
 
-#endif  // BOOT_OPTIONS_GENERATOR || defined(__aarch64__)
+#endif  // __aarch64__
 
-#if BOOT_OPTIONS_GENERATOR || defined(__x86_64__)
+#ifdef __x86_64__
 
 bool BootOptions::Parse(std::string_view value, IntelHwpPolicy BootOptions::* member) {
   return Enum<IntelHwpPolicy>(EnumParser{value, &(this->*member)}).Check();
@@ -568,7 +568,7 @@ void BootOptions::PrintValue(const X86WallclockType& value, FILE* out) {
   Enum<X86WallclockType>(EnumPrinter{value, out});
 }
 
-#endif  // BOOT_OPTIONS_GENERATOR || defined(__x86_64__)
+#endif  // __x86_64__
 
 extern "C" {
 

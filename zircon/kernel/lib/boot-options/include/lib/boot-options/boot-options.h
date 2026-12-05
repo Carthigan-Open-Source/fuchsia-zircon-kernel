@@ -139,15 +139,15 @@ struct BootOptions {
   OPTION_TYPE(CheckerEnable);
   OPTION_TYPE(stdbind::optional<RamReservation>);
 
-#if BOOT_OPTIONS_GENERATOR || defined(__aarch64__)
+#ifdef __aarch64__
   ARM64_OPTION_TYPES(OPTION_TYPE)
 #endif
 
-#if BOOT_OPTIONS_GENERATOR || defined(__riscv)
+#ifdef __riscv
   RISCV64_OPTION_TYPES(OPTION_TYPE)
 #endif
 
-#if BOOT_OPTIONS_GENERATOR || defined(__x86_64__)
+#ifdef __x86_64__
   X86_OPTION_TYPES(OPTION_TYPE)
 #endif
 
@@ -165,13 +165,8 @@ struct BootOptions {
   // the member was updated, else it wasn't touched (but still returns true).
   WordResult ParseWord(std::string_view);
 
-#define DEFINE_OPTION(name, type, member, init, doc, ...) type member init;
+#define DEFINE_OPTION(name, type, member, init) type member init;
 #include "options.inc"
-#if BOOT_OPTIONS_GENERATOR
-#include "arm64.inc"
-#include "riscv64.inc"
-#include "x86.inc"
-#endif
 #undef DEFINE_OPTION
 };
 

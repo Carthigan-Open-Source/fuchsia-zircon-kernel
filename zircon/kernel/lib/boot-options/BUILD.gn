@@ -6,6 +6,7 @@
 
 import("//build/compiled_action.gni")
 import("//build/cpp/library_headers.gni")
+import("//build/rust/rustc_binary.gni")
 import("//build/rust/rustc_library.gni")
 import("//build/testing/golden_files.gni")
 import("//build/toolchain/toolchain_environment.gni")
@@ -15,8 +16,8 @@ import("//zircon/kernel/kernel_rust_mod.gni")
 if (current_toolchain == default_toolchain) {
   compiled_action("json") {
     outputs = [ "$root_build_dir/boot-options.json" ]
-    tool = ":boot-options-tool"
-    args = [ "--json" ] + rebase_path(outputs, root_build_dir)
+    tool = ":generate-json"
+    args = rebase_path(outputs, root_build_dir)
   }
 
   action("markdown") {
@@ -212,23 +213,15 @@ if (toolchain_environment == "kernel") {
 }
 
 if (is_host) {
-  executable("boot-options-tool") {
-    # This recompiles the library's source file rather than using the library
-    # directly because the #if logic includes details for all machines when
-    # building for the generator tool but not in the library.
-    defines = [
-      "BOOT_OPTIONS_GENERATOR=1",
-      "UART_ALL_DRIVERS=1",
-    ]
-    sources = [
-      "boot-options.cc",
-      "tool.cc",
-      "word-view.cc",
-    ]
+  # Writes the JSON description of the boot options that their documentation
+  # is generated from.
+  rustc_binary("generate-json") {
+    edition = "2024"
+    source_root = "generate_json.rs"
+    sources = [ "generate_json.rs" ]
     deps = [
-      ":headers",
-      "//third_party/rapidjson",
-      "//zircon/system/ulib/uart",
+      ":boot-options-rs",
+      "//third_party/rust_crates:serde_json",
     ]
   }
 }

@@ -106,7 +106,7 @@ inline constexpr auto Enum<CheckerEnable> = [](auto&& Switch) {
       .Case("auto", CheckerEnable::kAuto);
 };
 
-#if BOOT_OPTIONS_GENERATOR || defined(__aarch64__)
+#ifdef __aarch64__
 
 template <>
 inline constexpr auto Enum<Arm64PhysPsciReset> = [](auto&& Switch) {
@@ -138,9 +138,9 @@ inline constexpr auto Enum<Arm64Atomics> = [](auto&& Switch) {
       .Case(Arm64AtomicsName(Arm64Atomics::kLseA55), Arm64Atomics::kLseA55);
 };
 
-#endif  // BOOT_OPTIONS_GENERATOR || defined(__x86_64__)
+#endif  // __aarch64__
 
-#if BOOT_OPTIONS_GENERATOR || defined(__x86_64__)
+#ifdef __x86_64__
 
 template <>
 inline constexpr auto Enum<IntelHwpPolicy> = [](auto&& Switch) {
@@ -161,7 +161,7 @@ inline constexpr auto Enum<X86WallclockType> = [](auto&& Switch) {
       .Case("hpet", X86WallclockType::kHpet);
 };
 
-#endif  // BOOT_OPTIONS_GENERATOR || defined(__x86_64__)
+#endif  // __x86_64__
 
 // Helpers for enum overrides.
 
