@@ -42,7 +42,9 @@ use super::vmcb::{
     SEG_ATTRIB_TYPE_A, SEG_ATTRIB_TYPE_CODE, SEG_ATTRIB_TYPE_W, Segment, TlbControl, Vmcb,
     intercept_dr_read, intercept_dr_write, intercept_exception,
 };
-use super::vmexit::{VmExitAction, vmexit_handler};
+use super::vmexit::{
+    VmExitAction, complete_cr_write_fallback, complete_npf_trap_fallback, vmexit_handler,
+};
 use crate::arch_rs::x86::feature::{
     X86_FEATURE_FSGSBASE, X86_FEATURE_INVLPGB, X86_FEATURE_RDTSCP, X86_FEATURE_SVM_PAUSE_FILTER,
     X86_FEATURE_SVM_PAUSE_FILTER_THRESHOLD, X86_FEATURE_SVM_VNMI, x86_feature_test,
@@ -213,13 +215,14 @@ unsafe fn vmcb_init(
     svm_state: &mut SvmState,
     extended_register_state: &mut ExtendedRegisterState,
 ) {
-    // Control area: intercept `CR0` writes (required so AMD Decode Assists populates `EXITINFO1`
-    // for `MOV CR0`, whereas `CR0_SEL_WRITE` leaves `EXITINFO1 == 0`) and `CR4` writes, lazy
-    // `DR0..DR3`/`DR5`/`DR7` accesses (so guests cannot observe stale host `DR0..DR3` or clobber
-    // host debug state), `INVD` (preventing guests from discarding dirty host cache lines), `RDPRU`
-    // (hidden from guest CPUID), external/NMI/hypervisor/I/O/MSR events, and all SVM instructions
-    // (since `EFER.SVME` must remain set in `VMCB.save.efer`). Keep `intercept_exceptions = 0` so
-    // guest exceptions are delivered natively via the guest IDT.
+    // Control area: intercept `CR0` writes (required so AMD Decode Assists, when available,
+    // populates `EXITINFO1` for `MOV CR0`, whereas `CR0_SEL_WRITE` leaves `EXITINFO1 == 0`) and
+    // `CR4` writes, lazy `DR0..DR3`/`DR5`/`DR7` accesses (so guests cannot observe stale host
+    // `DR0..DR3` or clobber host debug state), `INVD` (preventing guests from discarding dirty
+    // host cache lines), `RDPRU` (hidden from guest CPUID), external/NMI/hypervisor/I/O/MSR
+    // events, and all SVM instructions (since `EFER.SVME` must remain set in `VMCB.save.efer`).
+    // Keep `intercept_exceptions = 0` so guest exceptions are delivered natively via the guest
+    // IDT.
     vmcb.control.intercept_cr = INTERCEPT_CR0_WRITE | INTERCEPT_CR4_WRITE;
     vmcb.control.intercept_dr = INTERCEPT_DR_LAZY_MASK;
     vmcb.control.intercept_exceptions = 0;
@@ -869,9 +872,10 @@ impl SvmVcpu {
             // of the live pinned `Vcpu`'s root allocation, and `Vcpu::recycle` (`teardown_shared`)
             // clears `thread`'s migrate function before `Vcpu` is dropped (unless `thread` has
             // already exited). Projecting only `common` without forming `&Vcpu` or `&SvmVcpu`
-            // stays disjoint from any `&mut svm::state::SvmGuestState` / `&mut PvClockState` held
-            // by the VCPU thread across blocking/preemptible paths (sound under both Stacked
-            // Borrows and Tree Borrows). `Thread` invokes its migrate callback with `thread`'s
+            // stays disjoint from any `&mut Vmcb` (`vmcb_page`), `&svm::state::SvmGuestState`,
+            // `&mut svm::state::SvmGuestState`, `&mut thread_state.guest_dr`, or
+            // `&mut PvClockState` held by the VCPU thread across blocking/preemptible paths (sound
+            // under both Stacked Borrows and Tree Borrows). `Thread` invokes its migrate callback
             // lock held, interrupts disabled (for `Save` and `Restore`), and
             // `Thread::get_list_lock()` held (for `Exiting`).
             unsafe { Self::migrate(vcpu_ptr, thread, stage) };
@@ -914,10 +918,10 @@ impl SvmVcpu {
     ///
     /// - `vcpu_ptr` must be non-null, properly aligned for `Vcpu`, and point to the start of a
     ///   live initialized, pinned [`Vcpu`] that remains live for this call with no `&mut` aliases
-    ///   covering `common`. (Disjoint `&mut` borrows of `svm.svm_state.guest_state` or
-    ///   `pv_clock_state` on the VCPU thread are permitted because this function projects only to
-    ///   `common` without forming `&Vcpu` or `&SvmVcpu`, making it sound under both Stacked
-    ///   Borrows and Tree Borrows.)
+    ///   covering `common`. (Disjoint borrows of `vmcb_page` / `Vmcb`, `svm.svm_state.guest_state`,
+    ///   `thread_state.guest_dr`, or `pv_clock_state` on the VCPU thread are permitted because this
+    ///   function projects only to `common` without forming `&Vcpu` or `&SvmVcpu`, making it sound
+    ///   under both Stacked Borrows and Tree Borrows.)
     /// - `thread` must be the thread of the VCPU, and the caller must be its migrate function
     ///   invoked with `thread`'s lock held, interrupts disabled (for `Save` and `Restore`), and
     ///   `Thread::get_list_lock()` held (for `Exiting`).
@@ -1324,6 +1328,64 @@ impl SvmVcpu {
                         (&mut *svm.vmcb_page.get(), &mut (*svm.thread_state.get()).guest_dr)
                     };
                     enable_guest_dr(vmcb, guest_dr)?;
+                }
+                Ok(VmExitAction::DecodeNpfTrap(trap)) => {
+                    core::hint::cold_path();
+                    // SAFETY: `svm.vmcb_page.get()` and `svm.svm_state.get()` return non-null,
+                    // aligned pointers to distinct, live, initialized `UnsafeCell` fields of `svm`
+                    // (disjoint from `common` projected above). `_in_use` guarantees exclusive
+                    // non-reentrant access on this thread, and `AutoVmcb` dropped above (ending
+                    // its physmap `NonNull<Vmcb>` alias and `svm_enter_asm` window, restoring
+                    // interrupts/preemption/blocking with no spinlocks or `ChainLockTransaction`
+                    // held). While preemptible/blocking inside `complete_npf_trap_fallback`,
+                    // `SvmVcpu::migrate` projects only `Vcpu::common_ptr` and IRQ handlers /
+                    // `LocalApicState::deadline_callback` never access `vmcb_page` or `svm_state`.
+                    // Both borrows end when `complete_npf_trap_fallback` returns, before the next
+                    // `AutoVmcb::new` or `_in_use` drop.
+                    let (vmcb, guest_state) = unsafe {
+                        (&mut **svm.vmcb_page.get(), &(*svm.svm_state.get()).guest_state)
+                    };
+                    if let Err(err) = complete_npf_trap_fallback(
+                        vmcb,
+                        guest_state,
+                        common.guest().physical_aspace(),
+                        trap,
+                        packet,
+                    ) {
+                        return if err == Status::NEXT { Ok(()) } else { Err(err) };
+                    }
+                }
+                Ok(VmExitAction::DecodeCrWrite(target_cr)) => {
+                    core::hint::cold_path();
+                    // SAFETY: `svm.vmcb_page.get()` and `svm.svm_state.get()` return non-null,
+                    // aligned pointers to distinct, live, initialized `UnsafeCell` fields of `svm`
+                    // (disjoint from `common` and `local_apic_state` projected above). `_in_use`
+                    // guarantees exclusive non-reentrant access on this thread, and `AutoVmcb`
+                    // dropped above (ending its physmap `NonNull<Vmcb>` alias and `svm_enter_asm`
+                    // window, restoring interrupts/preemption/blocking with no spinlocks or
+                    // `ChainLockTransaction` held). While preemptible/blocking inside
+                    // `complete_cr_write_fallback`, `SvmVcpu::migrate` projects only
+                    // `Vcpu::common_ptr` and IRQ handlers / `LocalApicState::deadline_callback`
+                    // never access `vmcb_page` or `svm_state`. Both borrows end when
+                    // `complete_cr_write_fallback` returns, before `request_tlb_flush()`, the next
+                    // `AutoVmcb::new`, or `_in_use` drop.
+                    let (vmcb, guest_state) = unsafe {
+                        (&mut **svm.vmcb_page.get(), &(*svm.svm_state.get()).guest_state)
+                    };
+                    let flush_tlb = complete_cr_write_fallback(
+                        vmcb,
+                        guest_state,
+                        common.guest().physical_aspace(),
+                        local_apic_state,
+                        target_cr,
+                    )?;
+                    if flush_tlb {
+                        // SAFETY: `svm.thread_state.get()` is non-null, aligned, live, and
+                        // initialized; `_in_use` guarantees exclusive access on this thread; no
+                        // IRQ handler, `deadline_callback`, or `SvmVcpu::migrate` touches
+                        // `thread_state`; and the temporary `&mut SvmVcpuAsid` ends on return.
+                        unsafe { (*svm.thread_state.get()).vcpu_asid.request_tlb_flush() };
+                    }
                 }
                 Err(err) => {
                     core::hint::cold_path();

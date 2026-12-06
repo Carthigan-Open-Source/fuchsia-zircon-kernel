@@ -269,6 +269,7 @@ kernel_bindgen_crate("arch-x86-aspace-bindings") {
     "kX86PageOffsetMask.*",
     "kX86PdShift",
     "kX86PdpShift",
+    "kX86PdptAddrMask",
     "kX86PgFrame",
     "kX86Pml4Shift",
     "kX86PtShift",

@@ -6,7 +6,7 @@
 
 //! Guest physical address space management.
 
-use core::mem::size_of;
+use core::mem::{MaybeUninit, size_of};
 use core::ptr::with_exposed_provenance_mut;
 use fbl::RefPtr;
 use ksync::LockToken;
@@ -59,9 +59,15 @@ impl GuestPtr {
 
     /// Returns a typed pointer to the mapped guest memory, or null if `size_of::<T>()` exceeds
     /// the remaining mapped size from `offset`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When this returns a non-null pointer `ptr`, `[ptr.addr(), ptr.addr() + size_of::<T>())`
+    /// lies within a single writable kernel mapping backed by pinned VMO pages (kept mapped and
+    /// pinned until `self` is reset or dropped) and does not wrap the address space.
     pub fn as_ptr<T>(&self) -> *mut T {
         let mapping = self.mapping.as_ref().expect("GuestPtr is not initialized");
-        if self.offset + size_of::<T>() > mapping.size() {
+        if self.offset.checked_add(size_of::<T>()).is_none_or(|end| end > mapping.size()) {
             return core::ptr::null_mut();
         }
         with_exposed_provenance_mut(mapping.base().0 + self.offset)
@@ -226,9 +232,13 @@ impl GuestPhysicalAspace {
     ///
     /// Until the returned `GuestPtr` is reset or dropped, the range is mapped writable in the
     /// kernel address space and its pages are pinned, so a non-null pointer returned by
-    /// `GuestPtr::as_ptr` is valid for reads and writes of the requested type. The memory is
-    /// shared with the guest, so callers should access it through raw pointers rather than Rust
-    /// references.
+    /// `GuestPtr::as_ptr` points to `[guest_paddr, guest_paddr + len)` mapped read-write. Because
+    /// the underlying VMO pages may be concurrently accessed by the guest, other VCPUs, or host
+    /// VMO operations (`VmObjectPaged::read`/`write`/`zero_range`, which use relaxed
+    /// `AtomicU8`/`AtomicU64` physmap accesses), callers must not form Rust references or issue
+    /// non-atomic or conflicting mixed-size Rust accesses to shared guest memory; perform such
+    /// accesses through assembly outside the Rust abstract machine (unless the backing VMO is
+    /// known to have no concurrent accesses).
     pub fn create_guest_ptr(
         &self,
         guest_paddr: zx_gpaddr_t,
@@ -279,6 +289,100 @@ impl GuestPhysicalAspace {
         host_mapping_result.mapping.map_range(0, mapping_len, true, false)?;
 
         Ok(GuestPtr::new(host_mapping_result.mapping, pinned_vmo, guest_paddr - begin))
+    }
+
+    /// Reads `buf.len()` bytes from `[guest_paddr, guest_paddr + buf.len())` into `buf` without
+    /// returning the slice (keeping the out-of-line ABI to a 4-byte `Result<(), Status>`).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When this returns `Ok(())`, all `buf.len()` bytes of `buf` have been initialized in place
+    /// (no short reads).
+    fn read_uninit(
+        &self,
+        guest_paddr: zx_gpaddr_t,
+        buf: &mut [MaybeUninit<u8>],
+    ) -> Result<(), Status> {
+        if !in_range_max(guest_paddr as u64, buf.len() as u64, self.size() as u64) {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        }
+        // Maintain the `# Safety-usable invariant`: `rest` starts as all of `buf` and is
+        // partitioned into disjoint prefix slices `chunk` via `split_at_mut(chunk_len)` with
+        // `chunk_len <= rest.len()`. Each `chunk` is initialized in place by sealed
+        // `<VmObject as VmObjectInterface>::read` (per `VmObjectInterface::read`'s
+        // `# Safety-usable invariant`, returning early on any `Err`), nothing writes uninitialized
+        // bytes back into prior prefixes, and the loop returns `Ok(())` only once
+        // `rest.is_empty()`.
+        let mut remaining_gpa = guest_paddr;
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let (vmo_offset, chunk_len, vmo) = {
+                ksync::lock!(let guard = self.physical_aspace().lock().lock());
+                (|| -> Result<_, Status> {
+                    let root = self
+                        .physical_aspace()
+                        .root_vmar_locked(guard.token())
+                        .ok_or(Status::NOT_FOUND)?;
+                    let mapping = root
+                        .find_mapping_locked(guard.token(), VAddr(remaining_gpa))
+                        .ok_or(Status::NOT_FOUND)?;
+                    let intra_mapping_offset = remaining_gpa - mapping.base().0;
+                    let available_len = mapping.size() - intra_mapping_offset;
+                    let chunk_len = available_len.min(rest.len());
+                    let vmo_offset = mapping
+                        .object_offset()
+                        .checked_add(intra_mapping_offset as u64)
+                        .ok_or(Status::OUT_OF_RANGE)?;
+                    let vmo = mapping.live_object_locked(guard.token()).clone();
+                    Ok((vmo_offset, chunk_len, vmo))
+                })()
+            }?;
+            let (chunk, tail) = rest.split_at_mut(chunk_len);
+            vmo.read(vmo_offset, chunk)?;
+            remaining_gpa += chunk_len;
+            rest = tail;
+        }
+        Ok(())
+    }
+
+    /// Reads `buf.len()` bytes from `[guest_paddr, guest_paddr + buf.len())` into `buf` and
+    /// returns the initialized slice.
+    ///
+    /// Supports ranges spanning multiple contiguous paged guest mappings without creating a
+    /// temporary kernel VMAR mapping or pinning pages. Returns `Err(Status::OUT_OF_RANGE)` if the
+    /// range overflows or exceeds `self.size()` (including empty reads past `self.size()`),
+    /// `Err(Status::NOT_FOUND)` if any byte in the range is unmapped, `Err(Status::NOT_SUPPORTED)`
+    /// if a backing VMO is not paged (for example, physical MMIO), and `Err(Status::BAD_STATE)` if
+    /// a backing paged VMO is not cached. Also propagates underlying [`VmObjectInterface::read`]
+    /// errors (such as `Status::OUT_OF_RANGE` when a backing VMO is shorter than its mapping,
+    /// `Status::INTERRUPTED_RETRY`, `ZX_ERR_INTERNAL_INTR_KILLED`, `Status::IO`, and
+    /// `Status::NO_MEMORY`).
+    ///
+    /// May block on user pager requests and must be called with interrupts enabled, blocking
+    /// permitted, and no locks held.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` was created with [`Default::default()`] rather than [`Self::create`].
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When this returns `Ok(slice)`, all `buf.len()` bytes of `buf` have been initialized in
+    /// place (no short reads) and `slice.len() == buf.len()`, referencing `buf` in place.
+    #[inline]
+    pub fn read<'a>(
+        &self,
+        guest_paddr: zx_gpaddr_t,
+        buf: &'a mut [MaybeUninit<u8>],
+    ) -> Result<&'a mut [u8], Status> {
+        self.read_uninit(guest_paddr, buf)?;
+        // SAFETY: `<[MaybeUninit<u8>]>::assume_init_mut` requires every element of `buf` to be an
+        // initialized valid `u8`. `Self::read_uninit` returned `Ok(())`, so by its
+        // `# Safety-usable invariant`, all `buf.len()` bytes of `buf` are initialized in place, and
+        // every initialized byte is a valid `u8`. Postcondition: exposes `buf` in place as an
+        // initialized `&'a mut [u8]`.
+        Ok(unsafe { buf.assume_init_mut() })
     }
 
     fn find_mapping(
@@ -766,5 +870,107 @@ mod tests {
         // Requesting a type larger than the mapped page must return null.
         expect_null!(guest_ptr.as_ptr::<[u8; page::SIZE]>());
         guest_ptr.reset();
+    }
+
+    /// Verifies `GuestPhysicalAspace::read` across single, cross-mapping, and error cases.
+    #[test]
+    fn guest_physical_aspace_read() {
+        if !hypervisor_supported() {
+            return true;
+        }
+
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+        let vmo1 = unwrap_ok!(create_vmo(page::SIZE * 2), "Failed to create VMO 1");
+        let vmo2 = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO 2");
+
+        expect_ok!(vmo1.write(page::SIZE as u64 + 16, &[0x11, 0x22, 0x33, 0x44]));
+        expect_ok!(vmo1.write((page::SIZE * 2 - 4) as u64, &[0xa0, 0xa1, 0xa2, 0xa3]));
+        expect_ok!(vmo2.write(0, &[0xb0, 0xb1, 0xb2, 0xb3]));
+
+        // Map page 1 of `vmo1` at GPA `page::SIZE` (non-zero `vmo_offset`) and `vmo2` immediately
+        // after it at GPA `page::SIZE * 2`.
+        let _ = unwrap_ok!(gpa.root_vmar().create_vm_mapping_no_overwrite(
+            page::SIZE,
+            page::SIZE,
+            /* align_pow2 */ 0,
+            vmar_flag::SPECIFIC,
+            VmObjectPaged::into_vm_object(vmo1),
+            /* vmo_offset */ page::SIZE as u64,
+            MMU_FLAGS,
+        ));
+        expect_ok!(create_mapping(&gpa.root_vmar(), vmo2, page::SIZE * 2, MMU_FLAGS));
+
+        // Empty reads within `0..=gpa.size()` succeed; past `gpa.size()` return `OUT_OF_RANGE`.
+        let gpa_size = gpa.size();
+        expect_true!(unwrap_ok!(gpa.read(0, &mut [])).is_empty());
+        expect_true!(unwrap_ok!(gpa.read(gpa_size, &mut [])).is_empty());
+        expect_err!(gpa.read(gpa_size + 1, &mut []), Status::OUT_OF_RANGE);
+        expect_err!(gpa.read(usize::MAX, &mut []), Status::OUT_OF_RANGE);
+
+        // Single-mapping read honoring non-zero `vmo_offset`.
+        let mut four = [MaybeUninit::<u8>::uninit(); 4];
+        expect_true!(unwrap_ok!(gpa.read(page::SIZE + 16, &mut four)) == [0x11, 0x22, 0x33, 0x44]);
+
+        // Cross-mapping read spanning the boundary between `vmo1` and `vmo2`.
+        let mut eight = [MaybeUninit::<u8>::uninit(); 8];
+        expect_true!(
+            unwrap_ok!(gpa.read(page::SIZE * 2 - 4, &mut eight))
+                == [0xa0, 0xa1, 0xa2, 0xa3, 0xb0, 0xb1, 0xb2, 0xb3]
+        );
+
+        // Fully unmapped page and read spanning from mapped page into unmapped hole.
+        expect_err!(gpa.read(0, &mut four), Status::NOT_FOUND);
+        expect_err!(gpa.read(page::SIZE * 3 - 2, &mut four), Status::NOT_FOUND);
+
+        // Out-of-range and wrapping overflow.
+        expect_err!(gpa.read(gpa_size, &mut four), Status::OUT_OF_RANGE);
+        expect_err!(gpa.read(usize::MAX - 2, &mut eight), Status::OUT_OF_RANGE);
+
+        // Backing VMO shorter than its mapping returns `OUT_OF_RANGE`.
+        let short_vmo = unwrap_ok!(create_vmo(page::SIZE), "Failed to create short VMO");
+        let _ = unwrap_ok!(gpa.root_vmar().create_vm_mapping_no_overwrite(
+            page::SIZE * 4,
+            page::SIZE * 2,
+            /* align_pow2 */ 0,
+            vmar_flag::SPECIFIC,
+            VmObjectPaged::into_vm_object(short_vmo),
+            /* vmo_offset */ 0,
+            MMU_FLAGS,
+        ));
+        expect_err!(gpa.read(page::SIZE * 5, &mut four), Status::OUT_OF_RANGE);
+
+        // Non-cached paged VMO returns `BAD_STATE`.
+        let uncached_vmo = unwrap_ok!(create_vmo(page::SIZE), "Failed to create uncached VMO");
+        // SAFETY: `uncached_vmo` is a freshly created anonymous paged RAM VMO (not device memory)
+        // with no existing mappings, children, or parent, so `ZX_CACHE_POLICY_UNCACHED` introduces
+        // no conflicting memory attributes. Its subsequent uncached guest mapping in `gpa` is
+        // never accessed through conflicting cached aliases and is only rejected by `gpa.read`
+        // with `Status::BAD_STATE`.
+        expect_ok!(
+            unsafe {
+                uncached_vmo.set_mapping_cache_policy(ZX_CACHE_POLICY_UNCACHED as ArchMmuFlags)
+            },
+            "Failed to set uncached policy"
+        );
+        expect_ok!(create_mapping(&gpa.root_vmar(), uncached_vmo, page::SIZE * 6, MMU_FLAGS));
+        expect_err!(gpa.read(page::SIZE * 6, &mut four), Status::BAD_STATE);
+
+        // Non-paged physical VMO returns `NOT_SUPPORTED`.
+        let (phys_page, paddr) = unwrap_ok!(pmm::alloc_page(0), "Unable to allocate physical page");
+        expect_ok!(
+            gpa.map_interrupt_controller(page::SIZE * 7, paddr, page::SIZE),
+            "Failed to map physical page"
+        );
+        expect_err!(gpa.read(page::SIZE * 7, &mut four), Status::NOT_SUPPORTED);
+        // Destroy `gpa` (unmapping `phys_page`) before freeing the physical page.
+        drop(gpa);
+        // SAFETY: `phys_page` was allocated above via `pmm::alloc_page(0)` (`flags == 0`), so it
+        // is a valid, exclusively owned, allocated, non-loaned PMM page not in any page queue and
+        // not previously freed. `drop(gpa)` destroyed the guest address space (unmapping and
+        // dropping the `VmObjectPhysical` referencing `paddr`), and this call transfers ownership
+        // back to the PMM with no subsequent use of `phys_page` or `paddr`.
+        unsafe {
+            pmm::free_page(phys_page);
+        }
     }
 }

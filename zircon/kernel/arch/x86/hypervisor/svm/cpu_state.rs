@@ -53,7 +53,9 @@ impl SvmInfo {
     /// Parses and validates an AMD SVM CPUID leaf (`0x8000_000A`).
     ///
     /// Requires `revision >= 1`, `nasid >= 2` (ASID 0 is reserved for the host), Nested Paging
-    /// (`NP`), Next RIP Save (`NRIPS`), and Decode Assists (`DecodeAssists`).
+    /// (`NP`), and Next RIP Save (`NRIPS`). Decode Assists (`DecodeAssists`) is optional; when
+    /// absent, `#NPF` traps and `CR0`/`CR4` write intercepts fall back to fetching guest
+    /// instruction bytes via `GuestPhysicalAspace::read`.
     pub(in super::super) fn from_cpuid(leaf: CpuidLeaf) -> Result<Self, Status> {
         let revision = (leaf.a & 0xff) as u8;
         let nasid = leaf.b;
@@ -73,7 +75,7 @@ impl SvmInfo {
             vnmi: (edx & (1u32 << X86_FEATURE_SVM_VNMI.bit)) != 0,
         };
 
-        if info.revision < 1 || info.nasid < 2 || !info.np || !info.nrips || !info.decode_assists {
+        if info.revision < 1 || info.nasid < 2 || !info.np || !info.nrips {
             return Err(Status::NOT_SUPPORTED);
         }
         Ok(info)
@@ -85,7 +87,7 @@ impl SvmInfo {
     ///
     /// When this returns `Ok(info)`, all online CPUs support AMD SVM (`X86_FEATURE_SVM`, so
     /// `X86_MSR_AMD_VM_CR` and `X86_MSR_AMD_VM_HSAVE_PA` exist on every CPU), `info.revision >= 1`,
-    /// `info.nasid >= 2`, and `NP`, `NRIPS`, and `DecodeAssists` are supported.
+    /// `info.nasid >= 2`, and `NP` and `NRIPS` are supported.
     pub(in super::super) fn read() -> Result<Self, Status> {
         if !x86_feature_test(X86_FEATURE_SVM) {
             return Err(Status::NOT_SUPPORTED);
@@ -716,14 +718,14 @@ mod tests {
     use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num, ints_disabled};
     use crate::hypervisor::page::PagePtr;
 
-    const REQUIRED_SVM_EDX: u32 = (1u32 << X86_FEATURE_SVM_NP.bit)
-        | (1u32 << X86_FEATURE_SVM_NRIPS.bit)
-        | (1u32 << X86_FEATURE_SVM_DECODE_ASSISTS.bit);
+    const REQUIRED_SVM_EDX: u32 =
+        (1u32 << X86_FEATURE_SVM_NP.bit) | (1u32 << X86_FEATURE_SVM_NRIPS.bit);
 
     /// Verifies `SvmInfo::from_cpuid` validates required SVM features and parses optional flags.
     #[test]
     fn svm_info_from_cpuid_validation() {
         let full_edx = REQUIRED_SVM_EDX
+            | (1u32 << X86_FEATURE_SVM_DECODE_ASSISTS.bit)
             | (1u32 << X86_FEATURE_SVM_VMCB_CLEAN.bit)
             | (1u32 << X86_FEATURE_SVM_FLUSH_BY_ASID.bit)
             | (1u32 << X86_FEATURE_SVM_PAUSE_FILTER.bit)
@@ -743,10 +745,12 @@ mod tests {
         expect_true!(info.pause_filter_threshold);
         expect_true!(info.vnmi);
 
-        // Minimal required features only (no optional features, nasid == 2).
+        // Minimal required features only (no optional features, including no Decode Assists,
+        // nasid == 2).
         let min_leaf = CpuidLeaf { a: 1, b: 2, c: 0, d: REQUIRED_SVM_EDX };
         let min_info = unwrap_ok!(SvmInfo::from_cpuid(min_leaf));
         expect_eq!(min_info.nasid, 2);
+        expect_false!(min_info.decode_assists);
         expect_false!(min_info.vmcb_clean);
         expect_false!(min_info.flush_by_asid);
         expect_false!(min_info.pause_filter);
@@ -768,9 +772,7 @@ mod tests {
             Status::NOT_SUPPORTED
         );
         // Missing each required EDX feature bit.
-        for missing_bit in
-            [X86_FEATURE_SVM_NP.bit, X86_FEATURE_SVM_NRIPS.bit, X86_FEATURE_SVM_DECODE_ASSISTS.bit]
-        {
+        for missing_bit in [X86_FEATURE_SVM_NP.bit, X86_FEATURE_SVM_NRIPS.bit] {
             let leaf =
                 CpuidLeaf { a: 1, b: 64, c: 0, d: REQUIRED_SVM_EDX & !(1u32 << missing_bit) };
             expect_err!(SvmInfo::from_cpuid(leaf), Status::NOT_SUPPORTED);
@@ -1016,7 +1018,7 @@ mod tests {
     fn svm_lifecycle_and_invalid_vmcb() {
         let info = SvmInfo::read();
         if info == Err(Status::NOT_SUPPORTED) {
-            kprintln!("SVM not supported (or missing NP/NRIPS/DecodeAssists). Skipping test.");
+            kprintln!("SVM not supported (or missing NP/NRIPS). Skipping test.");
             return true;
         }
         let info = unwrap_ok!(info);

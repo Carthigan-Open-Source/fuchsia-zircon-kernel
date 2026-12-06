@@ -6,7 +6,9 @@
 
 //! Handling of AMD SVM `#VMEXIT` intercepts.
 
+use core::mem::{MaybeUninit, size_of};
 use debug::{dprintf, ltracef};
+use zr::static_assert;
 use zx_status::Status;
 use zx_types::{ZX_GUEST_TRAP_BELL, zx_gpaddr_t, zx_port_packet_t, zx_vaddr_t};
 
@@ -28,31 +30,38 @@ use super::state::SvmGuestState;
 use super::vcpu::{INTERCEPT_DR_LAZY_MASK, NMI_IRET_STEP_EXCP_MASK, NmiState, SoftwareNmiState};
 use super::vmcb::{
     AutoVmcb, CrExitInfo, EventInj, ExitCode, INT_STATE_INTERRUPT_SHADOW, INTERCEPT_MISC1_IRET,
-    IntCtl, NpfExitInfo, io_info_from_exit_info, is_msr_write,
+    IntCtl, NpfExitInfo, Vmcb, io_info_from_exit_info, is_msr_write,
 };
 use crate::arch_rs::x86::feature::{
     MAX_SUPPORTED_CPUID, MAX_SUPPORTED_CPUID_EXT, X86_FEATURE_AMD_TOPO, X86_FEATURE_FSGSBASE,
     X86_FEATURE_INVLPGB, X86_FEATURE_INVPCID, X86_FEATURE_PCID, X86_FEATURE_PKU, X86_FEATURE_SMAP,
-    X86_FEATURE_SMEP, X86_FEATURE_SVM, X86_FEATURE_UMIP, X86CpuidLeafNum, x86_feature_test,
+    X86_FEATURE_SMEP, X86_FEATURE_SVM, X86_FEATURE_SVM_DECODE_ASSISTS, X86_FEATURE_UMIP,
+    X86CpuidLeafNum, x86_feature_test,
 };
 use crate::arch_rs::x86::interrupts::{
     X86_INT_ALIGNMENT_CHECK, X86_INT_DEBUG, X86_INT_GP_FAULT, X86_INT_INVALID_OP,
     X86_INT_INVALID_TSS, X86_INT_PAGE_FAULT, X86_INT_SEGMENT_NOT_PRESENT, X86_INT_STACK_FAULT,
 };
+use crate::arch_rs::x86::mmu::{
+    ADDR_OFFSET, NO_OF_PT_ENTRIES, PD_SHIFT, PDP_SHIFT, PML4_SHIFT, PT_SHIFT, X86_HUGE_PAGE_FRAME,
+    X86_LARGE_PAGE_FRAME, X86_MMU_PG_P, X86_MMU_PG_PS, X86_PDPT_ADDR_MASK, X86_PG_FRAME,
+};
 use crate::arch_rs::x86::registers::{
     X86_CR0_CD, X86_CR0_EM, X86_CR0_ET, X86_CR0_MP, X86_CR0_NE, X86_CR0_NW, X86_CR0_PE, X86_CR0_PG,
-    X86_CR0_TS, X86_CR0_WP, X86_CR4_FSGSBASE, X86_CR4_OSFXSR, X86_CR4_OSXMMEXPT, X86_CR4_OSXSAVE,
-    X86_CR4_PAE, X86_CR4_PCIDE, X86_CR4_PGE, X86_CR4_SMAP, X86_CR4_SMEP, X86_CR4_UMIP, X86_DR6_BS,
-    X86_DR6_USER_MASK, X86_EFER_LMA, X86_EFER_LME, X86_EFER_NXE, X86_EFER_SCE, X86_EFER_SVME,
-    X86_FLAGS_TF, X86_MSR_AMD_F10_DE_CFG, X86_MSR_AMD_F10_DE_CFG_LFENCE_SERIALIZE,
-    X86_MSR_AMD_LS_CFG, X86_MSR_AMD_SYSCFG, X86_MSR_AMD_TOP_MEM, X86_MSR_AMD_TOP_MEM2,
-    X86_MSR_AMD_VIRT_SPEC_CTRL, X86_MSR_AMD_VM_CR, X86_MSR_AMD_VM_HSAVE_PA, X86_MSR_IA32_EFER,
-    X86_MSR_IA32_MISC_ENABLE, X86_MSR_K7_HWCR, xsave_supported,
+    X86_CR0_TS, X86_CR0_WP, X86_CR4_FSGSBASE, X86_CR4_LA57, X86_CR4_OSFXSR, X86_CR4_OSXMMEXPT,
+    X86_CR4_OSXSAVE, X86_CR4_PAE, X86_CR4_PCIDE, X86_CR4_PGE, X86_CR4_SMAP, X86_CR4_SMEP,
+    X86_CR4_UMIP, X86_DR6_BS, X86_DR6_USER_MASK, X86_EFER_LMA, X86_EFER_LME, X86_EFER_NXE,
+    X86_EFER_SCE, X86_EFER_SVME, X86_FLAGS_TF, X86_MSR_AMD_F10_DE_CFG,
+    X86_MSR_AMD_F10_DE_CFG_LFENCE_SERIALIZE, X86_MSR_AMD_LS_CFG, X86_MSR_AMD_SYSCFG,
+    X86_MSR_AMD_TOP_MEM, X86_MSR_AMD_TOP_MEM2, X86_MSR_AMD_VIRT_SPEC_CTRL, X86_MSR_AMD_VM_CR,
+    X86_MSR_AMD_VM_HSAVE_PA, X86_MSR_IA32_EFER, X86_MSR_IA32_MISC_ENABLE, X86_MSR_K7_HWCR,
+    xsave_supported,
 };
+use crate::arch_rs::x86::vm::is_vaddr_canonical;
 use crate::hypervisor::aspace::GuestPhysicalAspace;
 use crate::hypervisor::ktrace::{VcpuExit, ktrace_vcpu_exit};
 use crate::hypervisor::state_invalidator::Invalidate;
-use crate::hypervisor::trap_map::TrapMap;
+use crate::hypervisor::trap_map::{Trap, TrapMap};
 use crate::kernel::thread::ZX_ERR_INTERNAL_INTR_KILLED;
 
 const LOCAL_TRACE: u32 = 0;
@@ -184,27 +193,347 @@ enum ImmKind {
     Group3Byte,
 }
 
-/// Computes the exact instruction length in bytes for a guest MMIO instruction fetched by AMD
-/// SVM Decode Assists (`VMCB.control.guest_insn_bytes[..num_bytes_fetched]`).
+/// Architectural 32-bit non-PAE guest page-table address masks for software instruction fetches
+/// when AMD SVM Decode Assists is unavailable (`CPUID[0x8000_000A].EDX[7] == 0`) or returns zero
+/// bytes (PAE and 64-bit entry bits and frame masks come from `arch_rs::x86::mmu`).
+const PT_ADDR_MASK_32: u64 = 0xffff_f000;
+const PT_PSE_4M_LO_MASK: u64 = 0xffc0_0000;
+
+/// Decoded instruction variant intercepted by `INTERCEPT_CR0_WRITE` or `INTERCEPT_CR4_WRITE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrWriteKind {
+    MovCr(u8),
+    Clts,
+}
+
+/// Decoded `CR0`/`CR4` write instruction and its encoded byte length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DecodedCrWrite {
+    kind: CrWriteKind,
+    len: u8,
+}
+
+/// Decodes a `MOV CRn, gpr` (`0F 22 /r`) or `CLTS` (`0F 06`) instruction from `bytes` when AMD
+/// SVM Decode Assists is unavailable to populate `EXITINFO1`.
 ///
-/// Strictly pure safe Rust operating only on `bytes` with zero guest `CR3` walking and zero
-/// `unsafe`. Supports the MMIO opcode set handled by the userspace VMM decoder (`80/81`, `88/89`,
-/// `8A/8B`, `C6/C7`, `0F B6/B7`, `F6`) across legacy prefixes, REX, ModRM, SIB, displacements,
-/// and immediates. Note that `handle_npf` uses this decoder for both `ZX_GUEST_TRAP_MEM` and
-/// `ZX_GUEST_TRAP_BELL` traps (unlike Intel VMX, which gets `EXIT_INSTRUCTION_LENGTH` from
-/// hardware for any opcode on `BELL` traps), so guest bell writes must use one of these opcodes.
-///
-/// Returns:
-///
-/// - `Err(Status::IO_DATA_INTEGRITY)` if `bytes` is empty, truncated, or exceeds 15 bytes.
-/// - `Err(Status::NOT_SUPPORTED)` for register-to-register addressing (`ModRM.mod == 3`),
-///   invalid `default_operand_size`, or unsupported opcodes.
-fn mmio_insn_len(bytes: &[u8], default_operand_size: u8, is_64bit: bool) -> Result<u8, Status> {
-    if bytes.is_empty() {
+/// Matching [`mmio_insn_len`], accepts legacy prefixes followed by an optional single canonical
+/// `REX` prefix immediately before `0x0F` (safely rejecting multiple or interleaved `REX` prefixes
+/// with `Status::NOT_SUPPORTED`). Rejects `LOCK` (`0xF0`), which aliases `MOV CR0` to `CR8` on
+/// AMD64, rejects `LMSW` (`0F 01 /6`) with `Status::NOT_SUPPORTED`, accepts prefixed `CLTS` when
+/// `expected_cr == TargetCr::Cr0` (unlike [`handle_cr0_write`], which matches only unprefixed
+/// 2-byte `CLTS`), and validates that the target control register matches `expected_cr` (catching
+/// `REX.R` `CR8` writes and concurrent guest code modification).
+fn decode_cr_write_insn(
+    bytes: &[u8],
+    expected_cr: TargetCr,
+    is_64bit: bool,
+) -> Result<DecodedCrWrite, Status> {
+    let mut pos = 0usize;
+    // Consume legacy prefixes except `LOCK` (`0xF0`), which aliases `CR0` to `CR8` on AMD64.
+    while let Some(&b) = bytes.get(pos) {
+        match b {
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf2 | 0xf3 => pos += 1,
+            _ => break,
+        }
+    }
+
+    let mut rex_r = false;
+    let mut rex_b = false;
+    if is_64bit {
+        let b = *bytes.get(pos).ok_or(Status::IO_DATA_INTEGRITY)?;
+        if (b & 0xf0) == 0x40 {
+            rex_r = (b & 0x04) != 0;
+            rex_b = (b & 0x01) != 0;
+            pos += 1;
+        }
+    }
+
+    let op = *bytes.get(pos).ok_or(Status::IO_DATA_INTEGRITY)?;
+    pos += 1;
+    if op != 0x0f {
+        return Err(Status::NOT_SUPPORTED);
+    }
+    let op2 = *bytes.get(pos).ok_or(Status::IO_DATA_INTEGRITY)?;
+    pos += 1;
+
+    let kind = match op2 {
+        0x22 => {
+            // Per AMD APM Vol. 3 (`MOV CRn`), the ModRM `mod` bits are ignored and `r/m` always
+            // selects the source GPR (no SIB or displacement bytes follow).
+            let modrm = *bytes.get(pos).ok_or(Status::IO_DATA_INTEGRITY)?;
+            pos += 1;
+            let cr = (u8::from(rex_r) << 3) | ((modrm >> 3) & 0b111);
+            if cr != expected_cr as u8 {
+                return Err(Status::IO_DATA_INTEGRITY);
+            }
+            let gpr = (u8::from(rex_b) << 3) | (modrm & 0b111);
+            CrWriteKind::MovCr(gpr)
+        }
+        0x06 if expected_cr == TargetCr::Cr0 => CrWriteKind::Clts,
+        0x01 => {
+            // Ensure truncated `0F 01` reports `IO_DATA_INTEGRITY`; `LMSW` is unsupported.
+            let _ = *bytes.get(pos).ok_or(Status::IO_DATA_INTEGRITY)?;
+            return Err(Status::NOT_SUPPORTED);
+        }
+        _ => return Err(Status::NOT_SUPPORTED),
+    };
+
+    if pos > usize::from(MAX_INSTRUCTION_SIZE) {
         return Err(Status::IO_DATA_INTEGRITY);
     }
+    Ok(DecodedCrWrite { kind, len: pos as u8 })
+}
+
+static_assert!(size_of::<zx_gpaddr_t>() == size_of::<u64>());
+static_assert!(NO_OF_PT_ENTRIES.is_power_of_two());
+
+fn read_guest_bytes<const N: usize>(
+    gpa: &GuestPhysicalAspace,
+    paddr: u64,
+) -> Result<[u8; N], Status> {
+    let mut buf = [MaybeUninit::<u8>::uninit(); N];
+    gpa.read(paddr as zx_gpaddr_t, &mut buf)?.try_into().map_err(|_| Status::INTERNAL)
+}
+
+fn read_guest_u32(gpa: &GuestPhysicalAspace, paddr: u64) -> Result<u32, Status> {
+    read_guest_bytes(gpa, paddr).map(u32::from_le_bytes)
+}
+
+fn read_guest_u64(gpa: &GuestPhysicalAspace, paddr: u64) -> Result<u64, Status> {
+    read_guest_bytes(gpa, paddr).map(u64::from_le_bytes)
+}
+
+/// Returns whether the guest VCPU in `vmcb` is executing in 64-bit mode (`EFER.LMA && CS.L`).
+#[inline]
+const fn is_64bit_mode(vmcb: &Vmcb) -> bool {
+    (vmcb.save.efer & X86_EFER_LMA) != 0 && vmcb.save.cs.is_long_mode()
+}
+
+/// Advances `rip` (or linear address) by `len` bytes, wrapping modulo `2^64` in 64-bit mode and
+/// modulo `2^32` outside 64-bit mode.
+#[inline]
+fn next_rip_for_mode(rip: u64, len: u64, is_64bit: bool) -> u64 {
+    if is_64bit { rip.wrapping_add(len) } else { u64::from((rip as u32).wrapping_add(len as u32)) }
+}
+
+/// Computes the guest linear address of `CS:RIP` (wrapping modulo `2^32` outside 64-bit mode).
+#[inline]
+fn guest_rip_linear(vmcb: &Vmcb, is_64bit: bool) -> u64 {
+    if is_64bit {
+        vmcb.save.rip
+    } else {
+        u64::from((vmcb.save.cs.base as u32).wrapping_add(vmcb.save.rip as u32))
+    }
+}
+
+/// Snapshot of guest control registers governing linear-to-physical translation.
+#[derive(Clone, Copy)]
+struct GuestPagingState {
+    cr0: u64,
+    cr3: u64,
+    cr4: u64,
+    efer: u64,
+}
+
+impl GuestPagingState {
+    #[inline]
+    fn from_vmcb(vmcb: &Vmcb) -> Self {
+        Self { cr0: vmcb.save.cr0, cr3: vmcb.save.cr3, cr4: vmcb.save.cr4, efer: vmcb.save.efer }
+    }
+}
+
+/// Starting bit shift for [`walk_64bit_pt`] (each level steps down by `ADDR_OFFSET` bits to
+/// `PT_SHIFT`).
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum PtTopShift {
+    LongMode4 = PML4_SHIFT,
+    Pae = PD_SHIFT,
+}
+
+/// Walks 64-bit page-table levels starting at `top_shift` (`PML4_SHIFT -> PDP_SHIFT -> PD_SHIFT ->
+/// PT_SHIFT` for 4-level long mode, or `PD_SHIFT -> PT_SHIFT` for 32-bit PAE) from `table_base`
+/// (must be 4-KiB aligned).
+///
+/// Rejects reserved `PML4E.PS` (bit 7) with `Status::IO_DATA_INTEGRITY`.
+fn walk_64bit_pt(
+    gpa: &GuestPhysicalAspace,
+    table_base: u64,
+    vaddr: u64,
+    top_shift: PtTopShift,
+) -> Result<zx_gpaddr_t, Status> {
+    let mut table = table_base;
+    let mut shift = top_shift as usize;
+    loop {
+        let index = (vaddr >> (shift & 63)) & ((NO_OF_PT_ENTRIES - 1) as u64);
+        let entry = read_guest_u64(gpa, table | (index << 3))?;
+        if (entry & X86_MMU_PG_P) == 0 {
+            return Err(Status::NOT_FOUND);
+        }
+        if (entry & X86_MMU_PG_PS) != 0 {
+            match shift {
+                PML4_SHIFT => return Err(Status::IO_DATA_INTEGRITY),
+                PDP_SHIFT => {
+                    return Ok(
+                        ((entry & X86_HUGE_PAGE_FRAME) | (vaddr & ((1u64 << PDP_SHIFT) - 1)))
+                            as zx_gpaddr_t,
+                    );
+                }
+                PD_SHIFT => {
+                    return Ok(
+                        ((entry & X86_LARGE_PAGE_FRAME) | (vaddr & ((1u64 << PD_SHIFT) - 1)))
+                            as zx_gpaddr_t,
+                    );
+                }
+                _ => {}
+            }
+        }
+        table = entry & X86_PG_FRAME;
+        if shift == PT_SHIFT {
+            return Ok((table | (vaddr & (page::MASK as u64))) as zx_gpaddr_t);
+        }
+        shift -= ADDR_OFFSET;
+    }
+}
+
+/// Translates guest linear address `vaddr` to a guest physical address using the guest paging
+/// mode configured by `paging`.
+///
+/// Supports non-paged mode (`CR0.PG == 0`), 32-bit non-PAE paging (including 4-MiB PSE-36 pages),
+/// 32-bit PAE paging (including 2-MiB pages), and 4-level long-mode paging (including 2-MiB and
+/// 1-GiB pages). Rejects `CR4.LA57` with `Status::NOT_SUPPORTED`, non-canonical 48-bit addresses
+/// with `Status::OUT_OF_RANGE`, and reserved `PML4E.PS` with `Status::IO_DATA_INTEGRITY`. Does not
+/// update accessed/dirty bits or validate other reserved, permission, or `NX` bits (hardware
+/// already validated the walk on a non-raced exit, and out-of-bounds GPAs are rejected by
+/// [`GuestPhysicalAspace::read`]). Must be called with interrupts enabled, blocking permitted, and
+/// no locks held.
+fn translate_guest_vaddr(
+    gpa: &GuestPhysicalAspace,
+    paging: &GuestPagingState,
+    vaddr: u64,
+) -> Result<zx_gpaddr_t, Status> {
+    if (paging.cr0 & X86_CR0_PG) == 0 {
+        return Ok(u64::from(vaddr as u32) as zx_gpaddr_t);
+    }
+    if (paging.efer & X86_EFER_LMA) != 0 {
+        if (paging.cr4 & X86_CR4_LA57) != 0 {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        // Reject non-canonical 48-bit linear addresses.
+        if !is_vaddr_canonical(vaddr as usize) {
+            return Err(Status::OUT_OF_RANGE);
+        }
+        return walk_64bit_pt(gpa, paging.cr3 & X86_PG_FRAME, vaddr, PtTopShift::LongMode4);
+    }
+    let vaddr32 = u64::from(vaddr as u32);
+    if (paging.cr4 & X86_CR4_PAE) != 0 {
+        let pdpt_base = paging.cr3 & X86_PDPT_ADDR_MASK;
+        let pdpte_idx = (vaddr32 >> PDP_SHIFT) & 0x3;
+        let pdpte = read_guest_u64(gpa, pdpt_base | (pdpte_idx << 3))?;
+        if (pdpte & X86_MMU_PG_P) == 0 {
+            return Err(Status::NOT_FOUND);
+        }
+        return walk_64bit_pt(gpa, pdpte & X86_PG_FRAME, vaddr32, PtTopShift::Pae);
+    }
+    let pd_base = paging.cr3 & PT_ADDR_MASK_32;
+    let pde = u64::from(read_guest_u32(gpa, pd_base | (((vaddr32 >> 22) & 0x3ff) << 2))?);
+    if (pde & X86_MMU_PG_P) == 0 {
+        return Err(Status::NOT_FOUND);
+    }
+    if (paging.cr4 & CR4_PSE_BIT) != 0 && (pde & X86_MMU_PG_PS) != 0 {
+        let phys_hi = ((pde >> 13) & 0xff) << 32;
+        let phys_lo = pde & PT_PSE_4M_LO_MASK;
+        return Ok((phys_hi | phys_lo | (vaddr32 & ((1u64 << 22) - 1))) as zx_gpaddr_t);
+    }
+    let pt_base = pde & PT_ADDR_MASK_32;
+    let pte = u64::from(read_guest_u32(gpa, pt_base | (((vaddr32 >> PT_SHIFT) & 0x3ff) << 2))?);
+    if (pte & X86_MMU_PG_P) == 0 {
+        return Err(Status::NOT_FOUND);
+    }
+    Ok(((pte & PT_ADDR_MASK_32) | (vaddr32 & (page::MASK as u64))) as zx_gpaddr_t)
+}
+
+/// Translates `linear` and reads `dst.len()` bytes from a single guest 4-KiB page into `dst`.
+///
+/// Caller must ensure `dst.len() <= MAX_INSTRUCTION_SIZE` and that `[linear, linear + dst.len())`
+/// does not cross a 4-KiB page boundary.
+fn fetch_guest_page_bytes(
+    gpa: &GuestPhysicalAspace,
+    vmcb: &Vmcb,
+    linear: u64,
+    dst: &mut [u8],
+) -> Result<(), Status> {
+    debug_assert!(dst.len() <= usize::from(MAX_INSTRUCTION_SIZE));
+    debug_assert!(((linear as usize) & page::MASK) + dst.len() <= page::SIZE);
+    let paddr = translate_guest_vaddr(gpa, &GuestPagingState::from_vmcb(vmcb), linear)?;
+    let mut scratch = [MaybeUninit::<u8>::uninit(); MAX_INSTRUCTION_SIZE as usize];
+    let read = gpa.read(paddr, &mut scratch[..dst.len()])?;
+    dst.copy_from_slice(read);
+    Ok(())
+}
+
+/// Fetches exactly `dst.len()` instruction bytes starting at `CS:RIP` from guest memory.
+///
+/// `dst.len()` must be at most `MAX_INSTRUCTION_SIZE` (15). Only translates and reads a second
+/// 4-KiB page when `dst` crosses a page boundary, propagating any translation or VM read error
+/// from either page. Must be called with interrupts enabled, blocking permitted, and no locks
+/// held.
+fn fetch_guest_insn_bytes(
+    gpa: &GuestPhysicalAspace,
+    vmcb: &Vmcb,
+    dst: &mut [u8],
+) -> Result<(), Status> {
+    debug_assert!(dst.len() <= usize::from(MAX_INSTRUCTION_SIZE));
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let is_64bit = is_64bit_mode(vmcb);
+    let linear = guest_rip_linear(vmcb, is_64bit);
+    let page_off = (linear as usize) & page::MASK;
+    let first_len = (page::SIZE - page_off).min(dst.len());
+    fetch_guest_page_bytes(gpa, vmcb, linear, &mut dst[..first_len])?;
+    if first_len < dst.len() {
+        core::hint::cold_path();
+        let next_linear = next_rip_for_mode(linear, first_len as u64, is_64bit);
+        fetch_guest_page_bytes(gpa, vmcb, next_linear, &mut dst[first_len..])?;
+    }
+    Ok(())
+}
+
+/// Failure reason from [`decode_mmio_insn_len`], distinguishing page-boundary truncation from
+/// terminal decode errors so [`handle_npf`] and [`fetch_and_decode_mmio_insn_len`] defer or fetch
+/// page 2 only on truncation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MmioDecodeError {
+    /// More instruction bytes are needed within the 15-byte architectural limit.
+    Truncated,
+    /// Encoded instruction exceeds `MAX_INSTRUCTION_SIZE` (15 bytes).
+    Overlong,
+    /// Unsupported opcode, register-to-register ModRM, or invalid `default_operand_size`.
+    NotSupported,
+}
+
+impl MmioDecodeError {
+    const fn into_status(self) -> Status {
+        match self {
+            Self::Truncated | Self::Overlong => Status::IO_DATA_INTEGRITY,
+            Self::NotSupported => Status::NOT_SUPPORTED,
+        }
+    }
+}
+
+/// Internal MMIO length decoder returning structured [`MmioDecodeError`] so [`handle_npf`] and
+/// [`fetch_and_decode_mmio_insn_len`] can distinguish truncation from overlong encodings.
+fn decode_mmio_insn_len(
+    bytes: &[u8],
+    default_operand_size: u8,
+    is_64bit: bool,
+) -> Result<u8, MmioDecodeError> {
+    if bytes.is_empty() {
+        return Err(MmioDecodeError::Truncated);
+    }
     if default_operand_size != 2 && default_operand_size != 4 {
-        return Err(Status::NOT_SUPPORTED);
+        return Err(MmioDecodeError::NotSupported);
     }
 
     let mut pos = 0usize;
@@ -225,7 +554,7 @@ fn mmio_insn_len(bytes: &[u8], default_operand_size: u8, is_64bit: bool) -> Resu
     // Consume optional single REX prefix in 64-bit mode (`0x40..=0x4F`).
     let mut rex_w = false;
     if is_64bit {
-        let b = *bytes.get(pos).ok_or(Status::IO_DATA_INTEGRITY)?;
+        let b = *bytes.get(pos).ok_or(MmioDecodeError::Truncated)?;
         if (b & 0xf0) == 0x40 {
             rex_w = (b & 0x08) != 0;
             pos += 1;
@@ -233,14 +562,14 @@ fn mmio_insn_len(bytes: &[u8], default_operand_size: u8, is_64bit: bool) -> Resu
     }
 
     // Decode opcode (1-byte or 2-byte `0x0F` escape).
-    let op = *bytes.get(pos).ok_or(Status::IO_DATA_INTEGRITY)?;
+    let op = *bytes.get(pos).ok_or(MmioDecodeError::Truncated)?;
     pos += 1;
     let imm_kind = if op == 0x0f {
-        let op2 = *bytes.get(pos).ok_or(Status::IO_DATA_INTEGRITY)?;
+        let op2 = *bytes.get(pos).ok_or(MmioDecodeError::Truncated)?;
         pos += 1;
         match op2 {
             0xb6 | 0xb7 => ImmKind::None,
-            _ => return Err(Status::NOT_SUPPORTED),
+            _ => return Err(MmioDecodeError::NotSupported),
         }
     } else {
         match op {
@@ -248,18 +577,18 @@ fn mmio_insn_len(bytes: &[u8], default_operand_size: u8, is_64bit: bool) -> Resu
             0x80 | 0xc6 => ImmKind::Imm8,
             0x81 | 0xc7 => ImmKind::Imm16Or32,
             0xf6 => ImmKind::Group3Byte,
-            _ => return Err(Status::NOT_SUPPORTED),
+            _ => return Err(MmioDecodeError::NotSupported),
         }
     };
 
     // Decode ModRM byte; reject register-to-register (`mod == 0b11`) for MMIO traps.
-    let modrm = *bytes.get(pos).ok_or(Status::IO_DATA_INTEGRITY)?;
+    let modrm = *bytes.get(pos).ok_or(MmioDecodeError::Truncated)?;
     pos += 1;
     let mod_bits = modrm >> 6;
     let reg = (modrm >> 3) & 0b111;
     let rm = modrm & 0b111;
     if mod_bits == 0b11 {
-        return Err(Status::NOT_SUPPORTED);
+        return Err(MmioDecodeError::NotSupported);
     }
 
     // Decode optional SIB byte and displacement length.
@@ -273,7 +602,7 @@ fn mmio_insn_len(bytes: &[u8], default_operand_size: u8, is_64bit: bool) -> Resu
         }
     } else {
         let sib_base = if rm == 0b100 {
-            let sib = *bytes.get(pos).ok_or(Status::IO_DATA_INTEGRITY)?;
+            let sib = *bytes.get(pos).ok_or(MmioDecodeError::Truncated)?;
             pos += 1;
             Some(sib & 0b111)
         } else {
@@ -310,10 +639,64 @@ fn mmio_insn_len(bytes: &[u8], default_operand_size: u8, is_64bit: bool) -> Resu
     };
 
     let total = pos + disp_size + imm_size;
-    if total > usize::from(MAX_INSTRUCTION_SIZE) || total > bytes.len() {
-        return Err(Status::IO_DATA_INTEGRITY);
+    if total > usize::from(MAX_INSTRUCTION_SIZE) {
+        return Err(MmioDecodeError::Overlong);
+    }
+    if total > bytes.len() {
+        return Err(MmioDecodeError::Truncated);
     }
     Ok(total as u8)
+}
+
+/// Computes the exact instruction length in bytes for a guest MMIO instruction fetched by AMD
+/// SVM Decode Assists (`VMCB.control.guest_insn_bytes[..num_bytes_fetched]`) or by the software
+/// [`fetch_and_decode_mmio_insn_len`] fallback.
+///
+/// Pure safe Rust operating only on `bytes` with zero `unsafe`. Supports the MMIO opcode set
+/// handled by the userspace VMM decoder (`80/81`, `88/89`, `8A/8B`, `C6/C7`, `0F B6/B7`, `F6`)
+/// across legacy prefixes, REX, ModRM, SIB, displacements, and immediates. Note that `handle_npf`
+/// uses this decoder for both `ZX_GUEST_TRAP_MEM` and `ZX_GUEST_TRAP_BELL` traps (unlike Intel
+/// VMX, which gets `EXIT_INSTRUCTION_LENGTH` from hardware for any opcode on `BELL` traps), so
+/// guest bell writes must use one of these opcodes.
+///
+/// Returns:
+///
+/// - `Err(Status::IO_DATA_INTEGRITY)` if `bytes` is empty, truncated, or exceeds 15 bytes.
+/// - `Err(Status::NOT_SUPPORTED)` for register-to-register addressing (`ModRM.mod == 3`),
+///   invalid `default_operand_size`, or unsupported opcodes.
+fn mmio_insn_len(bytes: &[u8], default_operand_size: u8, is_64bit: bool) -> Result<u8, Status> {
+    decode_mmio_insn_len(bytes, default_operand_size, is_64bit)
+        .map_err(MmioDecodeError::into_status)
+}
+
+/// Fetches guest instruction bytes starting at `CS:RIP` and decodes the MMIO/bell instruction
+/// length.
+///
+/// Reads only the first 4-KiB page initially and translates/reads the second page lazily only
+/// when decoding the page-1 prefix reports truncation, propagating any page-2 translation or VM
+/// read error instead of swallowing it. Must be called with interrupts enabled, blocking
+/// permitted, and no locks held.
+fn fetch_and_decode_mmio_insn_len(
+    gpa: &GuestPhysicalAspace,
+    vmcb: &Vmcb,
+    default_operand_size: u8,
+    is_64bit: bool,
+) -> Result<u8, Status> {
+    let mut buf = [0u8; MAX_INSTRUCTION_SIZE as usize];
+    let linear = guest_rip_linear(vmcb, is_64bit);
+    let page_off = (linear as usize) & page::MASK;
+    let first_len = (page::SIZE - page_off).min(buf.len());
+    fetch_guest_page_bytes(gpa, vmcb, linear, &mut buf[..first_len])?;
+    match decode_mmio_insn_len(&buf[..first_len], default_operand_size, is_64bit) {
+        Ok(len) => Ok(len),
+        Err(MmioDecodeError::Truncated) if first_len < buf.len() => {
+            core::hint::cold_path();
+            let next_linear = next_rip_for_mode(linear, first_len as u64, is_64bit);
+            fetch_guest_page_bytes(gpa, vmcb, next_linear, &mut buf[first_len..])?;
+            mmio_insn_len(&buf, default_operand_size, is_64bit)
+        }
+        Err(err) => Err(err.into_status()),
+    }
 }
 
 /// Applies AMD-specific CPUID leaf masking after [`emulate_cpuid`].
@@ -376,17 +759,52 @@ fn mask_amd_cpuid(
     }
 }
 
+/// Control register targeted by an intercepted CR write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum TargetCr {
+    Cr0 = 0,
+    Cr4 = 4,
+}
+
 /// Deferred post-exit action returned by [`vmexit_handler`] to
 /// [`SvmVcpu::enter`](super::vcpu::SvmVcpu::enter) on `Ok`.
 ///
 /// Deferred `SetRax` updates allow handlers that invalidate [`AutoVmcb`] (such as CPL-0
 /// `VMMCALL`) to return a new guest `RAX` value written to `VMCB.save.rax` once `AutoVmcb` drops.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum VmExitAction {
+/// `DecodeNpfTrap` and `DecodeCrWrite` defer software guest page-table walks and instruction
+/// fetches until `AutoVmcb` drops so interrupts and blocking are enabled for
+/// [`GuestPhysicalAspace::read`].
+#[derive(Clone, Copy)]
+pub(super) enum VmExitAction<'a> {
     Continue,
     SetRax(u64),
     FlushTlb,
     EnableGuestDr,
+    /// Complete a trapped `#NPF` exit for the matched [`Trap`] via [`complete_npf_trap_fallback`].
+    DecodeNpfTrap(&'a Trap),
+    /// Complete a `CR0` or `CR4` write exit via [`complete_cr_write_fallback`].
+    DecodeCrWrite(TargetCr),
+}
+
+static_assert!(size_of::<VmExitAction<'_>>() == 16);
+
+/// Compact outcome returned by [`handle_npf`] (8 bytes via `NonNull` niche on `&Trap`).
+#[derive(Clone, Copy)]
+enum NpfAction<'a> {
+    Continue,
+    DecodeTrap(&'a Trap),
+}
+
+static_assert!(size_of::<NpfAction<'_>>() == 8);
+
+/// No-op [`Invalidate`] witness used by deferred post-exit handlers that run after [`AutoVmcb`]
+/// has already dropped (interrupts and preemption enabled).
+struct AlreadyInvalidatedVmcb;
+
+impl Invalidate for AlreadyInvalidatedVmcb {
+    #[inline]
+    fn invalidate(&mut self) {}
 }
 
 /// Snapshot of VMCB exit metadata taken before any handler can invalidate `AutoVmcb`.
@@ -397,6 +815,38 @@ struct ExitSnapshot {
     guest_rip: u64,
     guest_rax: u64,
     guest_cr2: u64,
+}
+
+impl ExitSnapshot {
+    #[inline]
+    fn from_vmcb(raw: &Vmcb) -> Self {
+        Self {
+            exit_code: raw.control.exit_code,
+            exit_info_1: raw.control.exit_info_1,
+            exit_info_2: raw.control.exit_info_2,
+            guest_rip: raw.save.rip,
+            guest_rax: raw.save.rax,
+            guest_cr2: raw.save.cr2,
+        }
+    }
+}
+
+/// Logs unexpected `#VMEXIT` handler errors via [`log_vmexit_error`] and returns `result`.
+#[inline]
+fn log_if_vmexit_error<T>(
+    result: Result<T, Status>,
+    guest_state: &SvmGuestState,
+    snap: &ExitSnapshot,
+) -> Result<T, Status> {
+    if let Err(status) = &result
+        && *status != Status::NEXT
+        && *status != Status::INTERRUPTED_RETRY
+        && *status != ZX_ERR_INTERNAL_INTR_KILLED
+    {
+        core::hint::cold_path();
+        log_vmexit_error(guest_state, snap, *status);
+    }
+    result
 }
 
 /// Returns whether `exit_code` corresponds to a bit set in [`INTERCEPT_DR_LAZY_MASK`].
@@ -498,12 +948,18 @@ fn log_unhandled_npf(guest_paddr: zx_gpaddr_t) {
     dprintf!(CRITICAL, "hypervisor: Unhandled NPT violation {:#x}\n", guest_paddr);
 }
 
+/// Advances guest RIP in `raw` to `target_rip` and clears any pending 1-instruction interrupt
+/// shadow.
+#[inline]
+fn advance_rip_to_raw(raw: &mut Vmcb, target_rip: u64) {
+    raw.save.rip = target_rip;
+    raw.control.int_state &= !INT_STATE_INTERRUPT_SHADOW;
+}
+
 /// Advances guest RIP to `target_rip` and clears any pending 1-instruction interrupt shadow.
 #[inline]
 fn advance_rip_to(vmcb: &mut AutoVmcb, target_rip: u64) {
-    let raw = vmcb.vmcb_mut();
-    raw.save.rip = target_rip;
-    raw.control.int_state &= !INT_STATE_INTERRUPT_SHADOW;
+    advance_rip_to_raw(vmcb.vmcb_mut(), target_rip);
 }
 
 /// Advances guest RIP directly from `VMCB.control.next_rip` (`NRIPS`) and clears any interrupt
@@ -514,33 +970,27 @@ fn advance_rip_next(vmcb: &mut AutoVmcb) {
     advance_rip_to(vmcb, next_rip);
 }
 
-/// Advances guest RIP by `len` bytes and clears any interrupt shadow.
-#[inline]
-fn advance_rip_by(vmcb: &mut AutoVmcb, len: u64) {
-    let target_rip = vmcb.vmcb().save.rip.wrapping_add(len);
-    advance_rip_to(vmcb, target_rip);
-}
-
 /// Reads architectural GPR `gpr` (`0=RAX .. 15=R15`) from `vmcb` / `guest_state`.
-fn read_gpr(vmcb: &AutoVmcb, guest_state: &SvmGuestState, gpr: u8) -> Result<u64, Status> {
-    match gpr {
-        0 => Ok(vmcb.vmcb().save.rax),
-        1 => Ok(guest_state.rcx),
-        2 => Ok(guest_state.rdx),
-        3 => Ok(guest_state.rbx),
-        4 => Ok(vmcb.vmcb().save.rsp),
-        5 => Ok(guest_state.rbp),
-        6 => Ok(guest_state.rsi),
-        7 => Ok(guest_state.rdi),
-        8 => Ok(guest_state.r8),
-        9 => Ok(guest_state.r9),
-        10 => Ok(guest_state.r10),
-        11 => Ok(guest_state.r11),
-        12 => Ok(guest_state.r12),
-        13 => Ok(guest_state.r13),
-        14 => Ok(guest_state.r14),
-        15 => Ok(guest_state.r15),
-        _ => Err(Status::INVALID_ARGS),
+fn read_gpr(vmcb: &Vmcb, guest_state: &SvmGuestState, gpr: u8) -> u64 {
+    debug_assert!(gpr < 16);
+    match gpr & 0xf {
+        0 => vmcb.save.rax,
+        1 => guest_state.rcx,
+        2 => guest_state.rdx,
+        3 => guest_state.rbx,
+        4 => vmcb.save.rsp,
+        5 => guest_state.rbp,
+        6 => guest_state.rsi,
+        7 => guest_state.rdi,
+        8 => guest_state.r8,
+        9 => guest_state.r9,
+        10 => guest_state.r10,
+        11 => guest_state.r11,
+        12 => guest_state.r12,
+        13 => guest_state.r13,
+        14 => guest_state.r14,
+        // 15 (masked to 0..=15).
+        _ => guest_state.r15,
     }
 }
 
@@ -756,13 +1206,54 @@ unsafe fn handle_wrmsr(
     Ok(false)
 }
 
-fn handle_npf(
+/// Rejects trapped `#NPF` exits that cannot be emulated as MMIO or bell accesses: guest
+/// page-table walks, instruction fetches, `#NPF` during event vectoring (where
+/// `svm_complete_interrupts` already moved valid `exit_int_info` into `event_inj` and `CS:RIP` is
+/// unrelated to the faulting vector access), and reads of write-only bell traps.
+#[inline]
+fn validate_npf_trap(vmcb: &Vmcb, npf: NpfExitInfo, trap: &Trap) -> Result<(), Status> {
+    if npf.is_guest_pt_walk()
+        || npf.is_insn_fetch()
+        || vmcb.control.event_inj.is_valid()
+        || (trap.kind() == ZX_GUEST_TRAP_BELL && !npf.is_write())
+    {
+        core::hint::cold_path();
+        return Err(Status::NOT_SUPPORTED);
+    }
+    Ok(())
+}
+
+/// Decodes the trapped MMIO/bell instruction length via `decode_len`, advances guest `RIP` in
+/// `vmcb` (before `dispatch_mem_trap` so a closed bell port still advances past the bell store),
+/// and returns the [`MemTrapInfo`] describing the faulting instruction.
+#[inline]
+fn decode_and_advance_npf_trap<E>(
+    vmcb: &mut Vmcb,
+    decode_len: impl FnOnce(&Vmcb, u8, bool) -> Result<u8, E>,
+) -> Result<MemTrapInfo, E> {
+    let efer = vmcb.save.efer;
+    let cs = vmcb.save.cs;
+    let guest_rip = vmcb.save.rip;
+    let is_64bit = is_64bit_mode(vmcb);
+    let default_op_size =
+        common_default_operand_size(efer, cs.is_long_mode(), cs.is_default_32bit());
+    let insn_len = decode_len(vmcb, default_op_size, is_64bit)?;
+    advance_rip_to_raw(vmcb, next_rip_for_mode(guest_rip, u64::from(insn_len), is_64bit));
+    Ok(MemTrapInfo {
+        guest_cr3: vmcb.save.cr3 as zx_gpaddr_t,
+        guest_rip: guest_rip as zx_vaddr_t,
+        instruction_size: u32::from(insn_len),
+        default_operand_size: default_op_size,
+    })
+}
+
+fn handle_npf<'a>(
     vmcb: &mut AutoVmcb,
-    guest_rip: u64,
+    has_decode_assists: bool,
     gpa: &GuestPhysicalAspace,
-    traps: &TrapMap,
+    traps: &'a TrapMap,
     packet: &mut zx_port_packet_t,
-) -> Result<(), Status> {
+) -> Result<NpfAction<'a>, Status> {
     let npf = NpfExitInfo::from_exit_info(
         vmcb.vmcb().control.exit_info_1,
         vmcb.vmcb().control.exit_info_2,
@@ -770,34 +1261,48 @@ fn handle_npf(
     let guest_paddr = npf.guest_paddr() as zx_gpaddr_t;
     match traps.find_trap(ZX_GUEST_TRAP_BELL, guest_paddr) {
         Ok(trap) => {
-            if npf.is_guest_pt_walk() || npf.is_insn_fetch() {
-                core::hint::cold_path();
-                return Err(Status::NOT_SUPPORTED);
-            }
             let raw = vmcb.vmcb();
-            let efer = raw.save.efer;
-            let cs = raw.save.cs;
-            let is_64bit = (efer & X86_EFER_LMA) != 0 && cs.is_long_mode();
-            let default_op_size =
-                common_default_operand_size(efer, cs.is_long_mode(), cs.is_default_32bit());
-            let fetched =
-                usize::from(raw.control.num_bytes_fetched).min(usize::from(MAX_INSTRUCTION_SIZE));
-            let insn_bytes = raw.control.guest_insn_bytes;
-
-            // Decode instruction length strictly from DecodeAssists bytes before advancing RIP.
-            let insn_len = mmio_insn_len(&insn_bytes[..fetched], default_op_size, is_64bit)?;
-            advance_rip_by(vmcb, u64::from(insn_len));
-
-            dispatch_mem_trap(trap, guest_paddr, !npf.is_write(), packet, vmcb, move |vmcb| {
-                MemTrapInfo {
-                    guest_cr3: vmcb.vmcb().save.cr3 as zx_gpaddr_t,
-                    guest_rip: guest_rip as zx_vaddr_t,
-                    instruction_size: u32::from(insn_len),
-                    default_operand_size: default_op_size,
+            validate_npf_trap(raw, npf, trap)?;
+            // Do not read `num_bytes_fetched` or `guest_insn_bytes` when Decode Assists is absent
+            // (undefined per AMD APM Vol. 2 Section 15.33.5 and may hold stale data). Also defer
+            // when Decode Assists returns 0 bytes or a truncated partial buffer.
+            let fetched = if has_decode_assists {
+                usize::from(raw.control.num_bytes_fetched).min(usize::from(MAX_INSTRUCTION_SIZE))
+            } else {
+                0
+            };
+            if fetched == 0 {
+                core::hint::cold_path();
+                // Defer the software guest page-table walk and instruction fetch until `AutoVmcb`
+                // drops, because `GuestPhysicalAspace::read` requires interrupts enabled and
+                // blocking permitted. Carry `trap` so the fallback avoids re-locking `TrapMap`.
+                return Ok(NpfAction::DecodeTrap(trap));
+            }
+            let mem_info = match decode_and_advance_npf_trap(
+                vmcb.vmcb_mut(),
+                |raw, default_op_size, is_64bit| {
+                    decode_mmio_insn_len(
+                        &raw.control.guest_insn_bytes[..fetched],
+                        default_op_size,
+                        is_64bit,
+                    )
+                },
+            ) {
+                Ok(mem_info) => mem_info,
+                Err(MmioDecodeError::Truncated) if fetched < usize::from(MAX_INSTRUCTION_SIZE) => {
+                    core::hint::cold_path();
+                    return Ok(NpfAction::DecodeTrap(trap));
                 }
-            })
+                Err(err) => {
+                    core::hint::cold_path();
+                    return Err(err.into_status());
+                }
+            };
+            dispatch_mem_trap(trap, guest_paddr, !npf.is_write(), packet, vmcb, |_| mem_info)
+                .map(|()| NpfAction::Continue)
         }
-        Err(Status::NOT_FOUND) => handle_gpa_page_fault(guest_paddr, gpa, vmcb, log_unhandled_npf),
+        Err(Status::NOT_FOUND) => handle_gpa_page_fault(guest_paddr, gpa, vmcb, log_unhandled_npf)
+            .map(|()| NpfAction::Continue),
         Err(status) => {
             core::hint::cold_path();
             Err(status)
@@ -805,8 +1310,91 @@ fn handle_npf(
     }
 }
 
-/// Handles a `CR0` write intercept (`ExitCode::CR0_WRITE`), returning `Ok(true)` if an ASID TLB
-/// flush is required.
+/// Completes a trapped `#NPF` exit for the already-matched `trap` by fetching guest instruction
+/// bytes via software page-table walk when AMD SVM Decode Assists is unavailable or returned zero
+/// or truncated bytes.
+///
+/// Must be called after [`AutoVmcb`] drops (interrupts enabled, blocking permitted, no locks
+/// held).
+#[cold]
+#[inline(never)]
+pub(super) fn complete_npf_trap_fallback(
+    vmcb: &mut Vmcb,
+    guest_state: &SvmGuestState,
+    gpa: &GuestPhysicalAspace,
+    trap: &Trap,
+    packet: &mut zx_port_packet_t,
+) -> Result<(), Status> {
+    let snap = ExitSnapshot::from_vmcb(vmcb);
+    let result = (|| {
+        let npf = NpfExitInfo::from_exit_info(snap.exit_info_1, snap.exit_info_2);
+        validate_npf_trap(vmcb, npf, trap)?;
+        let guest_paddr = npf.guest_paddr() as zx_gpaddr_t;
+        let mem_info = decode_and_advance_npf_trap(vmcb, |raw, default_op_size, is_64bit| {
+            fetch_and_decode_mmio_insn_len(gpa, raw, default_op_size, is_64bit)
+        })?;
+        let mut state = AlreadyInvalidatedVmcb;
+        dispatch_mem_trap(trap, guest_paddr, !npf.is_write(), packet, &mut state, |_| mem_info)
+    })();
+    log_if_vmexit_error(result, guest_state, &snap)
+}
+
+/// Applies an intercepted `CLTS` instruction (`CR0.TS = 0`) and advances guest RIP to `next_rip`.
+fn apply_clts(vmcb: &mut Vmcb) {
+    vmcb.save.cr0 &= !X86_CR0_TS;
+    advance_rip_to_raw(vmcb, vmcb.control.next_rip);
+}
+
+/// Validates and applies `MOV CR0, gpr` to `vmcb`, returning `true` if an ASID TLB flush is
+/// required.
+fn apply_cr0_write(
+    vmcb: &mut Vmcb,
+    guest_state: &SvmGuestState,
+    gpr: u8,
+    local_apic_state: &LocalApicState,
+) -> bool {
+    let raw_val = read_gpr(vmcb, guest_state, gpr);
+
+    // Reject reserved upper 32 bits (in 64-bit mode; outside 64-bit mode `MOV CR0` uses a 32-bit
+    // source operand per AMD APM Vol. 3), invalid cache combination (CD=0, NW=1), PG without PE,
+    // enabling paging in long mode without CR4.PAE, clearing PG while CR4.PCIDE == 1, or clearing
+    // PG while in 64-bit mode (`EFER.LMA == 1 && CS.L == 1`).
+    let efer = vmcb.save.efer;
+    let cr4 = vmcb.save.cr4;
+    let is_64bit = is_64bit_mode(vmcb);
+    let val = if is_64bit { raw_val } else { u64::from(raw_val as u32) };
+    if (val >> 32) != 0
+        || cr0_cache_bits_invalid(val)
+        || ((val & X86_CR0_PG) != 0 && (val & X86_CR0_PE) == 0)
+        || ((val & X86_CR0_PG) != 0 && (efer & X86_EFER_LME) != 0 && (cr4 & X86_CR4_PAE) == 0)
+        || ((val & X86_CR0_PG) == 0 && (cr4 & X86_CR4_PCIDE) != 0)
+        || ((val & X86_CR0_PG) == 0 && is_64bit)
+    {
+        core::hint::cold_path();
+        local_apic_state.inject_gp_fault();
+        return false;
+    }
+
+    let old_cr0 = vmcb.save.cr0;
+    let pg_changed = ((val ^ old_cr0) & X86_CR0_PG) != 0;
+
+    // Mask to defined architectural CR0 bits (ignoring reserved MBZ bits in CR0[31:0]), never
+    // allow the guest to disable host caching via CD/NW, and force ET = 1.
+    let new_cr0 = (val & CR0_DEFINED_BITS & !(X86_CR0_NW | X86_CR0_CD)) | X86_CR0_ET;
+    vmcb.save.cr0 = new_cr0;
+    if (efer & X86_EFER_LME) != 0 {
+        if (new_cr0 & X86_CR0_PG) != 0 {
+            vmcb.save.efer = efer | X86_EFER_LMA;
+        } else {
+            vmcb.save.efer = efer & !X86_EFER_LMA;
+        }
+    }
+    advance_rip_to_raw(vmcb, vmcb.control.next_rip);
+    pg_changed
+}
+
+/// Handles a `CR0` write intercept (`ExitCode::CR0_WRITE`) when AMD Decode Assists is available,
+/// returning `Ok(true)` if an ASID TLB flush is required.
 ///
 /// Under `INTERCEPT_CR0_WRITE`, AMD Decode Assists (AMD APM Vol. 2 Section 15.33.5 and Appendix C
 /// Table C-1) guarantees `EXITINFO1[63] == 1` and `EXITINFO1[3:0]` for `MOV CR0, gpr`.
@@ -822,6 +1410,7 @@ fn handle_cr0_write(
     // evaluating CR write intercepts; keep this check as defense-in-depth before handling
     // `MOV CR0`, `CLTS`, or `LMSW`.
     if vmcb.vmcb().save.cpl != 0 {
+        core::hint::cold_path();
         local_apic_state.inject_gp_fault();
         return Ok(false);
     }
@@ -832,54 +1421,15 @@ fn handle_cr0_write(
         // unprefixed) and `LMSW` (`0F 01 /6`, always >= 3 bytes with ModRM). Because NRIPS
         // populates `next_rip` on `CR0_WRITE` (while Decode Assists leaves `guest_insn_bytes`
         // empty), `next_rip == rip + 2` identifies unprefixed `CLTS` with zero guest memory walks.
-        let raw = vmcb.vmcb();
-        if raw.control.next_rip == raw.save.rip.wrapping_add(2) {
-            vmcb.vmcb_mut().save.cr0 &= !X86_CR0_TS;
-            advance_rip_next(vmcb);
+        let raw = vmcb.vmcb_mut();
+        let is_64bit = is_64bit_mode(raw);
+        if raw.control.next_rip == next_rip_for_mode(raw.save.rip, 2, is_64bit) {
+            apply_clts(raw);
             return Ok(false);
         }
         return Err(Status::NOT_SUPPORTED);
     }
-    let raw_val = read_gpr(vmcb, guest_state, cr_info.gpr())?;
-
-    // Reject reserved upper 32 bits (in 64-bit mode; outside 64-bit mode `MOV CR0` uses a 32-bit
-    // source operand per AMD APM Vol. 3), invalid cache combination (CD=0, NW=1), PG without PE,
-    // enabling paging in long mode without CR4.PAE, clearing PG while CR4.PCIDE == 1, or clearing
-    // PG while in 64-bit mode (`EFER.LMA == 1 && CS.L == 1`).
-    let efer = vmcb.vmcb().save.efer;
-    let cr4 = vmcb.vmcb().save.cr4;
-    let in_64bit_mode = (efer & X86_EFER_LMA) != 0 && vmcb.vmcb().save.cs.is_long_mode();
-    let val = if in_64bit_mode { raw_val } else { u64::from(raw_val as u32) };
-    if (val >> 32) != 0
-        || cr0_cache_bits_invalid(val)
-        || ((val & X86_CR0_PG) != 0 && (val & X86_CR0_PE) == 0)
-        || ((val & X86_CR0_PG) != 0 && (efer & X86_EFER_LME) != 0 && (cr4 & X86_CR4_PAE) == 0)
-        || ((val & X86_CR0_PG) == 0 && (cr4 & X86_CR4_PCIDE) != 0)
-        || ((val & X86_CR0_PG) == 0 && in_64bit_mode)
-    {
-        local_apic_state.inject_gp_fault();
-        return Ok(false);
-    }
-
-    let old_cr0 = vmcb.vmcb().save.cr0;
-    let pg_changed = ((val ^ old_cr0) & X86_CR0_PG) != 0;
-
-    // Mask to defined architectural CR0 bits (ignoring reserved MBZ bits in CR0[31:0]), never
-    // allow the guest to disable host caching via CD/NW, and force ET = 1.
-    let new_cr0 = (val & CR0_DEFINED_BITS & !(X86_CR0_NW | X86_CR0_CD)) | X86_CR0_ET;
-    {
-        let raw = vmcb.vmcb_mut();
-        raw.save.cr0 = new_cr0;
-        if (efer & X86_EFER_LME) != 0 {
-            if (new_cr0 & X86_CR0_PG) != 0 {
-                raw.save.efer = efer | X86_EFER_LMA;
-            } else {
-                raw.save.efer = efer & !X86_EFER_LMA;
-            }
-        }
-    }
-    advance_rip_next(vmcb);
-    Ok(pg_changed)
+    Ok(apply_cr0_write(vmcb.vmcb_mut(), guest_state, cr_info.gpr(), local_apic_state))
 }
 
 /// Returns the bitmask of `CR4` bits allowed for a guest on this host CPU.
@@ -916,8 +1466,44 @@ fn allowed_guest_cr4_mask() -> u64 {
     mask
 }
 
-/// Handles a `CR4` write intercept (`ExitCode::CR4_WRITE`), returning `Ok(true)` if an ASID TLB
-/// flush is required.
+/// Validates and applies `MOV CR4, gpr` to `vmcb`, returning `true` if an ASID TLB flush is
+/// required.
+fn apply_cr4_write(
+    vmcb: &mut Vmcb,
+    guest_state: &SvmGuestState,
+    gpr: u8,
+    local_apic_state: &LocalApicState,
+) -> bool {
+    let raw_val = read_gpr(vmcb, guest_state, gpr);
+
+    let efer = vmcb.save.efer;
+    let old_cr4 = vmcb.save.cr4;
+    let cr3 = vmcb.save.cr3;
+    let in_long_mode = (efer & X86_EFER_LMA) != 0;
+    let is_64bit = is_64bit_mode(vmcb);
+    // Outside 64-bit mode, `MOV CR4` uses a 32-bit source operand (AMD APM Vol. 3).
+    let val = if is_64bit { raw_val } else { u64::from(raw_val as u32) };
+    let enabling_pcide = (old_cr4 & X86_CR4_PCIDE) == 0 && (val & X86_CR4_PCIDE) != 0;
+    if (val & !allowed_guest_cr4_mask()) != 0
+        || (in_long_mode && (val & X86_CR4_PAE) == 0)
+        || (!in_long_mode && (val & X86_CR4_PCIDE) != 0)
+        || (enabling_pcide && (cr3 & 0xfff) != 0)
+    {
+        core::hint::cold_path();
+        local_apic_state.inject_gp_fault();
+        return false;
+    }
+
+    let tlb_bits = X86_CR4_PAE | X86_CR4_PGE | CR4_PSE_BIT | X86_CR4_SMEP | X86_CR4_PCIDE;
+    let force_flush = ((val ^ old_cr4) & tlb_bits) != 0;
+
+    vmcb.save.cr4 = val;
+    advance_rip_to_raw(vmcb, vmcb.control.next_rip);
+    force_flush
+}
+
+/// Handles a `CR4` write intercept (`ExitCode::CR4_WRITE`) when AMD Decode Assists is available,
+/// returning `Ok(true)` if an ASID TLB flush is required.
 fn handle_cr4_write(
     vmcb: &mut AutoVmcb,
     guest_state: &SvmGuestState,
@@ -926,6 +1512,7 @@ fn handle_cr4_write(
     // Per AMD APM Vol. 2 Section 15.7, hardware checks CPL (`CPL != 0` raises `#GP(0)`) before
     // evaluating CR write intercepts; keep this check as defense-in-depth.
     if vmcb.vmcb().save.cpl != 0 {
+        core::hint::cold_path();
         local_apic_state.inject_gp_fault();
         return Ok(false);
     }
@@ -934,32 +1521,94 @@ fn handle_cr4_write(
     if !cr_info.is_mov_cr() {
         return Err(Status::NOT_SUPPORTED);
     }
-    let raw_val = read_gpr(vmcb, guest_state, cr_info.gpr())?;
+    Ok(apply_cr4_write(vmcb.vmcb_mut(), guest_state, cr_info.gpr(), local_apic_state))
+}
 
-    let raw = vmcb.vmcb();
-    let efer = raw.save.efer;
-    let old_cr4 = raw.save.cr4;
-    let cr3 = raw.save.cr3;
-    let in_long_mode = (efer & X86_EFER_LMA) != 0;
-    let in_64bit_mode = in_long_mode && raw.save.cs.is_long_mode();
-    // Outside 64-bit mode, `MOV CR4` uses a 32-bit source operand (AMD APM Vol. 3).
-    let val = if in_64bit_mode { raw_val } else { u64::from(raw_val as u32) };
-    let enabling_pcide = (old_cr4 & X86_CR4_PCIDE) == 0 && (val & X86_CR4_PCIDE) != 0;
-    if (val & !allowed_guest_cr4_mask()) != 0
-        || (in_long_mode && (val & X86_CR4_PAE) == 0)
-        || (!in_long_mode && (val & X86_CR4_PCIDE) != 0)
-        || (enabling_pcide && (cr3 & 0xfff) != 0)
-    {
-        local_apic_state.inject_gp_fault();
-        return Ok(false);
+/// Dispatches an intercepted `CR0` or `CR4` write, deferring to [`complete_cr_write_fallback`]
+/// when Decode Assists is unavailable.
+#[inline]
+fn dispatch_cr_write(
+    vmcb: &mut AutoVmcb,
+    guest_state: &SvmGuestState,
+    local_apic_state: &LocalApicState,
+    target_cr: TargetCr,
+    has_decode_assists: bool,
+) -> Result<VmExitAction<'static>, Status> {
+    if !has_decode_assists {
+        core::hint::cold_path();
+        if vmcb.vmcb().save.cpl != 0 {
+            local_apic_state.inject_gp_fault();
+            return Ok(VmExitAction::Continue);
+        }
+        return Ok(VmExitAction::DecodeCrWrite(target_cr));
     }
+    let flush = match target_cr {
+        TargetCr::Cr0 => handle_cr0_write(vmcb, guest_state, local_apic_state)?,
+        TargetCr::Cr4 => handle_cr4_write(vmcb, guest_state, local_apic_state)?,
+    };
+    Ok(if flush { VmExitAction::FlushTlb } else { VmExitAction::Continue })
+}
 
-    let tlb_bits = X86_CR4_PAE | X86_CR4_PGE | CR4_PSE_BIT | X86_CR4_SMEP | X86_CR4_PCIDE;
-    let force_flush = ((val ^ old_cr4) & tlb_bits) != 0;
+/// Completes a `CR0` or `CR4` write intercept by fetching and decoding the guest instruction via
+/// software page-table walk when AMD SVM Decode Assists is unavailable to populate `EXITINFO1`.
+///
+/// Must be called after [`AutoVmcb`] drops (interrupts enabled, blocking permitted, no locks
+/// held). Returns `Ok(true)` if an ASID TLB flush is required.
+#[cold]
+#[inline(never)]
+pub(super) fn complete_cr_write_fallback(
+    vmcb: &mut Vmcb,
+    guest_state: &SvmGuestState,
+    gpa: &GuestPhysicalAspace,
+    local_apic_state: &LocalApicState,
+    target_cr: TargetCr,
+) -> Result<bool, Status> {
+    let snap = ExitSnapshot::from_vmcb(vmcb);
+    let result = (|| {
+        // Defense-in-depth; hardware checks CPL before CR write intercepts (AMD APM Vol. 2
+        // Section 15.7), and `dispatch_cr_write` already checks CPL before deferring.
+        if vmcb.save.cpl != 0 {
+            local_apic_state.inject_gp_fault();
+            return Ok(false);
+        }
+        let is_64bit = is_64bit_mode(vmcb);
+        // `NRIPS` populates `next_rip` on CR write intercepts even without Decode Assists; use it
+        // to bound the fetch to the exact instruction length (avoiding spurious page-2 walks for
+        // instructions ending near a page boundary) and verify it against the decoded length to
+        // catch concurrent guest code modification.
+        let expected_len = if is_64bit {
+            vmcb.control.next_rip.wrapping_sub(snap.guest_rip)
+        } else {
+            u64::from((vmcb.control.next_rip as u32).wrapping_sub(snap.guest_rip as u32))
+        };
+        if expected_len == 0
+            || expected_len > u64::from(MAX_INSTRUCTION_SIZE)
+            || vmcb.control.next_rip != next_rip_for_mode(snap.guest_rip, expected_len, is_64bit)
+        {
+            return Err(Status::IO_DATA_INTEGRITY);
+        }
+        let mut insn_buf = [0u8; MAX_INSTRUCTION_SIZE as usize];
+        let insn_bytes = &mut insn_buf[..expected_len as usize];
+        fetch_guest_insn_bytes(gpa, vmcb, insn_bytes)?;
+        let decoded = decode_cr_write_insn(insn_bytes, target_cr, is_64bit)?;
+        if u64::from(decoded.len) != expected_len {
+            return Err(Status::IO_DATA_INTEGRITY);
+        }
 
-    vmcb.vmcb_mut().save.cr4 = val;
-    advance_rip_next(vmcb);
-    Ok(force_flush)
+        match (decoded.kind, target_cr) {
+            (CrWriteKind::MovCr(gpr), TargetCr::Cr0) => {
+                Ok(apply_cr0_write(vmcb, guest_state, gpr, local_apic_state))
+            }
+            (CrWriteKind::MovCr(gpr), TargetCr::Cr4) => {
+                Ok(apply_cr4_write(vmcb, guest_state, gpr, local_apic_state))
+            }
+            (CrWriteKind::Clts, _) => {
+                apply_clts(vmcb);
+                Ok(false)
+            }
+        }
+    })();
+    log_if_vmexit_error(result, guest_state, &snap)
 }
 
 /// Emulates a guest `XSETBV` instruction by updating `guest_state.xcr0`.
@@ -1216,27 +1865,17 @@ fn handle_vmmcall(
     clippy::too_many_arguments,
     reason = "dispatches SVM VM exits across byte-disjoint VCPU state without forming &Vcpu"
 )]
-pub(super) unsafe fn vmexit_handler(
+pub(super) unsafe fn vmexit_handler<'a>(
     vmcb: &mut AutoVmcb,
     guest_state: &mut SvmGuestState,
     host_xcr0: u64,
     nmi: &mut SoftwareNmiState,
-    common: &VcpuCommon,
+    common: &'a VcpuCommon,
     local_apic_state: &LocalApicState,
     pv_clock: &mut PvClockState,
     packet: &mut zx_port_packet_t,
-) -> Result<VmExitAction, Status> {
-    let snap = {
-        let raw = vmcb.vmcb();
-        ExitSnapshot {
-            exit_code: raw.control.exit_code,
-            exit_info_1: raw.control.exit_info_1,
-            exit_info_2: raw.control.exit_info_2,
-            guest_rip: raw.save.rip,
-            guest_rax: raw.save.rax,
-            guest_cr2: raw.save.cr2,
-        }
-    };
+) -> Result<VmExitAction<'a>, Status> {
+    let snap = ExitSnapshot::from_vmcb(vmcb.vmcb());
 
     if snap.exit_code != ExitCode::INTR && snap.exit_code != ExitCode::IOIO {
         ltracef!(
@@ -1349,20 +1988,30 @@ pub(super) unsafe fn vmexit_handler(
             // Reuse `ept_violations` ABI counter in `GuestStats` for `#NPF`.
             guest_stats_inc!(ept_violations);
             let guest = common.guest();
-            handle_npf(vmcb, snap.guest_rip, guest.physical_aspace(), guest.traps(), packet)
-                .map(|()| VmExitAction::Continue)
+            handle_npf(
+                vmcb,
+                x86_feature_test(X86_FEATURE_SVM_DECODE_ASSISTS),
+                guest.physical_aspace(),
+                guest.traps(),
+                packet,
+            )
+            .map(|action| match action {
+                NpfAction::Continue => VmExitAction::Continue,
+                NpfAction::DecodeTrap(trap) => VmExitAction::DecodeNpfTrap(trap),
+            })
         }
-        ExitCode::CR0_WRITE => {
+        ExitCode::CR0_WRITE | ExitCode::CR4_WRITE => {
             ktrace_vcpu_exit(VcpuExit::ControlRegisterAccess, snap.guest_rip);
             guest_stats_inc!(control_register_accesses);
-            handle_cr0_write(vmcb, guest_state, local_apic_state)
-                .map(|flush| if flush { VmExitAction::FlushTlb } else { VmExitAction::Continue })
-        }
-        ExitCode::CR4_WRITE => {
-            ktrace_vcpu_exit(VcpuExit::ControlRegisterAccess, snap.guest_rip);
-            guest_stats_inc!(control_register_accesses);
-            handle_cr4_write(vmcb, guest_state, local_apic_state)
-                .map(|flush| if flush { VmExitAction::FlushTlb } else { VmExitAction::Continue })
+            let target_cr =
+                if snap.exit_code == ExitCode::CR4_WRITE { TargetCr::Cr4 } else { TargetCr::Cr0 };
+            dispatch_cr_write(
+                vmcb,
+                guest_state,
+                local_apic_state,
+                target_cr,
+                x86_feature_test(X86_FEATURE_SVM_DECODE_ASSISTS),
+            )
         }
         exit_code if is_dr_intercept_exit(exit_code) => {
             // Defer lazy `guest_dr` allocation and clearing `intercept_dr = 0` until `AutoVmcb`
@@ -1408,19 +2057,7 @@ pub(super) unsafe fn vmexit_handler(
         }
     };
 
-    match result {
-        Ok(_) => {}
-        Err(status)
-            if status == Status::NEXT
-                || status == Status::INTERRUPTED_RETRY
-                || status == ZX_ERR_INTERNAL_INTR_KILLED => {}
-        Err(status) => {
-            core::hint::cold_path();
-            log_vmexit_error(guest_state, &snap, status);
-        }
-    }
-
-    result
+    log_if_vmexit_error(result, guest_state, &snap)
 }
 
 /// Unit tests for AMD SVM exit handlers, MMIO decoding, CPUID masking, MSR/CR/XCR, and NMI state.
@@ -1433,28 +2070,34 @@ mod tests {
     };
     use zx_status::Status;
     use zx_types::{
-        ZX_GUEST_TRAP_BELL, ZX_GUEST_TRAP_IO, ZX_GUEST_TRAP_MEM, zx_packet_type_t, zx_port_packet_t,
+        ZX_CACHE_POLICY_UNCACHED, ZX_GUEST_TRAP_BELL, ZX_GUEST_TRAP_IO, ZX_GUEST_TRAP_MEM,
+        zx_packet_type_t, zx_port_packet_t,
     };
 
     use super::super::super::common::cpuid::CpuidRegs;
     use super::super::super::common::local_apic::LocalApicState;
+    use super::super::super::common::trap::MAX_INSTRUCTION_SIZE;
     use super::super::super::common::xcr::GUEST_XCR0_MASK;
     use super::super::state::SvmGuestState;
     use super::super::vcpu::{
         ForcedIretStep, INTERCEPT_DR_LAZY_MASK, NMI_IRET_STEP_EXCP_MASK, NmiState, SoftwareNmiState,
     };
     use super::super::vmcb::{
-        AutoVmcb, EventInj, ExitCode, INTERCEPT_MISC1_IRET, IntCtl, SEG_ATTRIB_L, Vmcb, with_vmcb,
+        AutoVmcb, EventInj, ExitCode, INT_STATE_INTERRUPT_SHADOW, INTERCEPT_MISC1_IRET, IntCtl,
+        SEG_ATTRIB_L, Vmcb, with_vmcb,
     };
     use super::{
         AMD_ADDR_SIZES_EBX_CLEAR_MASK, AMD_EXT_ECX_CLEAR_MASK, AMD_EXT_EDX_CLEAR_MASK,
         AMD_EXT_FEATURE_ID_2_EAX_ALLOW_MASK, AMD_LEAF7_SUBLEAF0_EBX_CLEAR_MASK,
-        AMD_LEAF7_SUBLEAF0_ECX_CLEAR_MASK, AMD_LEAF7_SUBLEAF0_EDX_CLEAR_MASK, CR0_AM, EXCP_AC,
-        EXCP_NP, EXCP_SS, EXCP_TS, X86_CPUID_AMD_ENCRYPTED_MEMORY, X86_CPUID_AMD_EXT_FEATURE_ID_2,
-        complete_nmi_iret_step, exit_code_name, handle_cr0_write, handle_cr4_write, handle_hlt,
-        handle_ioio, handle_iret_exit, handle_npf, handle_rdmsr, handle_svm_wrmsr,
+        AMD_LEAF7_SUBLEAF0_ECX_CLEAR_MASK, AMD_LEAF7_SUBLEAF0_EDX_CLEAR_MASK, CR0_AM, CR4_PSE_BIT,
+        CrWriteKind, DecodedCrWrite, EXCP_AC, EXCP_NP, EXCP_SS, EXCP_TS, GuestPagingState,
+        NpfAction, TargetCr, VmExitAction, X86_CPUID_AMD_ENCRYPTED_MEMORY,
+        X86_CPUID_AMD_EXT_FEATURE_ID_2, complete_cr_write_fallback, complete_nmi_iret_step,
+        complete_npf_trap_fallback, decode_cr_write_insn, dispatch_cr_write, exit_code_name,
+        fetch_and_decode_mmio_insn_len, fetch_guest_insn_bytes, handle_cr0_write, handle_cr4_write,
+        handle_hlt, handle_ioio, handle_iret_exit, handle_npf, handle_rdmsr, handle_svm_wrmsr,
         handle_unhandled_or_ud_exit, handle_vmmcall, handle_xsetbv, is_dr_intercept_exit,
-        mask_amd_cpuid, mmio_insn_len,
+        mask_amd_cpuid, mmio_insn_len, translate_guest_vaddr,
     };
     use crate::arch_rs::x86::feature::{
         MAX_SUPPORTED_CPUID, MAX_SUPPORTED_CPUID_EXT, X86_FEATURE_AMD_TOPO, X86_FEATURE_INVLPGB,
@@ -1469,10 +2112,11 @@ mod tests {
         APIC_PHYS_BASE, IA32_APIC_BASE_BSP, IA32_APIC_BASE_X2APIC_ENABLE,
         IA32_APIC_BASE_XAPIC_ENABLE,
     };
+    use crate::arch_rs::x86::mmu::{X86_MMU_PG_NX, X86_MMU_PG_P, X86_MMU_PG_PS};
     use crate::arch_rs::x86::registers::{
         X86_CR0_CD, X86_CR0_ET, X86_CR0_NE, X86_CR0_NW, X86_CR0_PE, X86_CR0_PG, X86_CR0_TS,
-        X86_CR0_WP, X86_CR4_OSFXSR, X86_CR4_OSXSAVE, X86_CR4_PAE, X86_CR4_PCIDE, X86_CR4_PGE,
-        X86_CR4_PKE, X86_CR4_VMXE, X86_DR6_B0, X86_DR6_BS, X86_DR6_MASK, X86_EFER_LMA,
+        X86_CR0_WP, X86_CR4_LA57, X86_CR4_OSFXSR, X86_CR4_OSXSAVE, X86_CR4_PAE, X86_CR4_PCIDE,
+        X86_CR4_PGE, X86_CR4_PKE, X86_CR4_VMXE, X86_DR6_B0, X86_DR6_BS, X86_DR6_MASK, X86_EFER_LMA,
         X86_EFER_LME, X86_EFER_NXE, X86_EFER_SCE, X86_EFER_SVME, X86_FLAGS_IF,
         X86_FLAGS_IOPL_SHIFT, X86_FLAGS_TF, X86_MSR_AMD_F10_DE_CFG,
         X86_MSR_AMD_F10_DE_CFG_LFENCE_SERIALIZE, X86_MSR_AMD_LS_CFG, X86_MSR_AMD_SYSCFG,
@@ -1482,8 +2126,11 @@ mod tests {
         X86_XSAVE_STATE_BIT_X87, xgetbv, xsave_supported,
     };
     use crate::hypervisor::aspace::GuestPhysicalAspace;
+    use crate::hypervisor::hypervisor_unittest::{MMU_FLAGS, create_mapping, create_vmo};
     use crate::hypervisor::page::PagePtr;
     use crate::hypervisor::trap_map::TrapMap;
+    use crate::vm::arch_vm_aspace::ArchMmuFlags;
+    use crate::vm::vm_object::VmObjectInterface;
 
     /// Verifies `mmio_insn_len` across supported MMIO opcodes, prefixes, and addressing modes.
     #[test]
@@ -3035,24 +3682,47 @@ mod tests {
         vmcb_page.save.cr3 = GUEST_CR3;
         let mut packet = zx_port_packet_t::default();
 
-        // 1. Guest page-table walk or instruction fetch against a trapped GPA -> `NOT_SUPPORTED`.
+        // 1. Guest page-table walk, instruction fetch, or `#NPF` during event vectoring
+        //    (`event_inj.is_valid()`) against a trapped GPA -> `NOT_SUPPORTED` without advancing
+        //    RIP (both with and without Decode Assists).
         for exit_info_1 in [NPF_GUEST_PT_WALK, NPF_INSN_FETCH] {
             vmcb_page.save.rip = GUEST_RIP;
             vmcb_page.control.exit_info_1 = exit_info_1;
             vmcb_page.control.exit_info_2 = MEM_GPA as u64;
-            // SAFETY: Trapped address never reaches `handle_gpa_page_fault` or blocks.
+            // SAFETY: Trapped address returns early without blocking, re-enabling interrupts,
+            // clearing `blocking_disallowed`, or leaking spinlock/`ChainLockTransaction` guards.
             expect_err!(
                 unsafe {
                     with_vmcb(&mut vmcb_page, |vmcb| {
-                        handle_npf(vmcb, GUEST_RIP, &gpa, &traps, &mut packet)
+                        handle_npf(vmcb, true, &gpa, &traps, &mut packet)
                     })
                 },
                 Status::NOT_SUPPORTED
             );
             expect_eq!(vmcb_page.save.rip, GUEST_RIP);
         }
+        vmcb_page.control.event_inj = EventInj::exception(X86_INT_PAGE_FAULT.0, Some(0));
+        for has_da in [true, false] {
+            vmcb_page.save.rip = GUEST_RIP;
+            vmcb_page.control.exit_info_1 = NPF_WRITE;
+            vmcb_page.control.exit_info_2 = MEM_GPA as u64;
+            vmcb_page.control.num_bytes_fetched = 0;
+            // SAFETY: Trapped address with active `event_inj` returns early without blocking,
+            // re-enabling interrupts, clearing `blocking_disallowed`, or leaking
+            // spinlock/`ChainLockTransaction` guards.
+            expect_err!(
+                unsafe {
+                    with_vmcb(&mut vmcb_page, |vmcb| {
+                        handle_npf(vmcb, has_da, &gpa, &traps, &mut packet)
+                    })
+                },
+                Status::NOT_SUPPORTED
+            );
+            expect_eq!(vmcb_page.save.rip, GUEST_RIP);
+        }
+        vmcb_page.control.event_inj = EventInj::NONE;
 
-        // 2. `ZX_GUEST_TRAP_MEM` write with DecodeAssists bytes for `movq $0, (0x3000)` (12 B)
+        // 2. `ZX_GUEST_TRAP_MEM` write with Decode Assists bytes for `movq $0, (0x3000)` (12 B)
         //    returns `Status::NEXT`, advances RIP by 12, and populates `ZX_PKT_TYPE_GUEST_MEM`.
         vmcb_page.save.rip = GUEST_RIP;
         vmcb_page.control.exit_info_1 = NPF_WRITE;
@@ -3065,9 +3735,7 @@ mod tests {
         // SAFETY: Trapped `ZX_GUEST_TRAP_MEM` never blocks or re-enables interrupts.
         expect_err!(
             unsafe {
-                with_vmcb(&mut vmcb_page, |vmcb| {
-                    handle_npf(vmcb, GUEST_RIP, &gpa, &traps, &mut packet)
-                })
+                with_vmcb(&mut vmcb_page, |vmcb| handle_npf(vmcb, true, &gpa, &traps, &mut packet))
             },
             Status::NEXT
         );
@@ -3080,34 +3748,128 @@ mod tests {
         expect_eq!(packet.union[24], 12u8);
         expect_eq!(packet.union[25], 4u8);
 
-        // 3. `ZX_GUEST_TRAP_BELL` read (`!is_write`) returns `NOT_SUPPORTED`.
+        // 3. `ZX_GUEST_TRAP_BELL` read (`!is_write`) returns `NOT_SUPPORTED` without advancing RIP.
         vmcb_page.save.rip = GUEST_RIP;
         vmcb_page.control.exit_info_1 = 0;
         vmcb_page.control.exit_info_2 = BELL_GPA as u64;
         vmcb_page.control.num_bytes_fetched = 2;
         vmcb_page.control.guest_insn_bytes[..2].copy_from_slice(&[0x8b, 0x08]);
-        // SAFETY: Trapped `ZX_GUEST_TRAP_BELL` read returns early without blocking.
+        // SAFETY: Trapped `ZX_GUEST_TRAP_BELL` read returns early without blocking, re-enabling
+        // interrupts, clearing `blocking_disallowed`, or leaking spinlock/`ChainLockTransaction`
+        // guards.
         expect_err!(
             unsafe {
-                with_vmcb(&mut vmcb_page, |vmcb| {
-                    handle_npf(vmcb, GUEST_RIP, &gpa, &traps, &mut packet)
-                })
+                with_vmcb(&mut vmcb_page, |vmcb| handle_npf(vmcb, true, &gpa, &traps, &mut packet))
             },
             Status::NOT_SUPPORTED
         );
+        expect_eq!(vmcb_page.save.rip, GUEST_RIP);
 
-        // 4. Empty DecodeAssists fetch (`num_bytes_fetched == 0`) returns `IO_DATA_INTEGRITY`
+        // 4. Empty Decode Assists fetch (`num_bytes_fetched == 0`) defers with the matched trap
         //    without advancing RIP.
         vmcb_page.save.rip = GUEST_RIP;
         vmcb_page.control.exit_info_1 = NPF_WRITE;
         vmcb_page.control.exit_info_2 = MEM_GPA as u64;
         vmcb_page.control.num_bytes_fetched = 0;
-        // SAFETY: Decoding fails before any blocking operation.
+        // SAFETY: `TrapMap::find_trap` drops its spinlock before returning, and `handle_npf`
+        // returns early with `NpfAction::DecodeTrap` without blocking, re-enabling interrupts,
+        // clearing `blocking_disallowed`, or leaking spinlock/`ChainLockTransaction` guards.
+        let deferred_empty = unwrap_ok!(unsafe {
+            with_vmcb(&mut vmcb_page, |vmcb| handle_npf(vmcb, true, &gpa, &traps, &mut packet))
+        });
+        expect_true!(matches!(deferred_empty, NpfAction::DecodeTrap(t) if t.key() == MEM_KEY));
+        expect_eq!(vmcb_page.save.rip, GUEST_RIP);
+
+        // 4b. When `!has_decode_assists`, stale `num_bytes_fetched` / `guest_insn_bytes` are
+        //     ignored and `handle_npf` defers with the matched trap without advancing RIP.
+        vmcb_page.save.rip = GUEST_RIP;
+        vmcb_page.control.exit_info_1 = NPF_WRITE;
+        vmcb_page.control.exit_info_2 = MEM_GPA as u64;
+        vmcb_page.control.num_bytes_fetched = 15;
+        // SAFETY: `TrapMap::find_trap` drops its spinlock before returning, and `handle_npf`
+        // returns early with `NpfAction::DecodeTrap` without blocking, re-enabling interrupts,
+        // clearing `blocking_disallowed`, or leaking spinlock/`ChainLockTransaction` guards.
+        let deferred_no_da = unwrap_ok!(unsafe {
+            with_vmcb(&mut vmcb_page, |vmcb| handle_npf(vmcb, false, &gpa, &traps, &mut packet))
+        });
+        expect_true!(matches!(deferred_no_da, NpfAction::DecodeTrap(t) if t.key() == MEM_KEY));
+        expect_eq!(vmcb_page.save.rip, GUEST_RIP);
+
+        // 4c. `ZX_GUEST_TRAP_BELL` read without Decode Assists fails immediately without deferring
+        //     or advancing RIP.
+        vmcb_page.save.rip = GUEST_RIP;
+        vmcb_page.control.exit_info_1 = 0;
+        vmcb_page.control.exit_info_2 = BELL_GPA as u64;
+        // SAFETY: `TrapMap::find_trap` drops its spinlock before returning, and `handle_npf`
+        // returns `NOT_SUPPORTED` immediately without blocking, re-enabling interrupts, clearing
+        // `blocking_disallowed`, or leaking spinlock/`ChainLockTransaction` guards.
         expect_err!(
             unsafe {
-                with_vmcb(&mut vmcb_page, |vmcb| {
-                    handle_npf(vmcb, GUEST_RIP, &gpa, &traps, &mut packet)
-                })
+                with_vmcb(&mut vmcb_page, |vmcb| handle_npf(vmcb, false, &gpa, &traps, &mut packet))
+            },
+            Status::NOT_SUPPORTED
+        );
+        expect_eq!(vmcb_page.save.rip, GUEST_RIP);
+
+        // 4d. Outside 64-bit mode (`!CS.L`), RIP wraparound masks to 32 bits.
+        vmcb_page.save.cs.attrib = 0;
+        vmcb_page.save.rip = 0xffff_fffe;
+        vmcb_page.control.exit_info_1 = NPF_WRITE;
+        vmcb_page.control.exit_info_2 = MEM_GPA as u64;
+        vmcb_page.control.num_bytes_fetched = 2;
+        vmcb_page.control.guest_insn_bytes[..2].copy_from_slice(&[0x89, 0x08]);
+        // SAFETY: Trapped `ZX_GUEST_TRAP_MEM` returns early without blocking, re-enabling
+        // interrupts, clearing `blocking_disallowed`, or leaking spinlock/`ChainLockTransaction`
+        // guards.
+        expect_err!(
+            unsafe {
+                with_vmcb(&mut vmcb_page, |vmcb| handle_npf(vmcb, true, &gpa, &traps, &mut packet))
+            },
+            Status::NEXT
+        );
+        expect_eq!(vmcb_page.save.rip, 0u64);
+        vmcb_page.save.cs.attrib = SEG_ATTRIB_L;
+
+        // 4e. Partial truncated Decode Assists fetch (`0 < num_bytes_fetched < 15`) defers to the
+        //     software fallback without advancing RIP, whereas 15-byte truncation or an overlong
+        //     encoding returns `IO_DATA_INTEGRITY` immediately.
+        vmcb_page.save.rip = GUEST_RIP;
+        vmcb_page.control.exit_info_1 = NPF_WRITE;
+        vmcb_page.control.exit_info_2 = MEM_GPA as u64;
+        vmcb_page.control.num_bytes_fetched = 4;
+        vmcb_page.control.guest_insn_bytes[..4].copy_from_slice(&[0x48, 0xc7, 0x04, 0x25]);
+        // SAFETY: `TrapMap::find_trap` drops its spinlock before returning, and `handle_npf`
+        // defers with `NpfAction::DecodeTrap` without blocking, re-enabling interrupts, clearing
+        // `blocking_disallowed`, or leaking spinlock/`ChainLockTransaction` guards.
+        let deferred_partial = unwrap_ok!(unsafe {
+            with_vmcb(&mut vmcb_page, |vmcb| handle_npf(vmcb, true, &gpa, &traps, &mut packet))
+        });
+        expect_true!(matches!(deferred_partial, NpfAction::DecodeTrap(t) if t.key() == MEM_KEY));
+        expect_eq!(vmcb_page.save.rip, GUEST_RIP);
+
+        // Full 15-byte truncated prefix fails immediately without deferring.
+        vmcb_page.control.num_bytes_fetched = 15;
+        vmcb_page.control.guest_insn_bytes = [0x66; 15];
+        // SAFETY: Trapped `ZX_GUEST_TRAP_MEM` returns `IO_DATA_INTEGRITY` immediately without
+        // blocking, re-enabling interrupts, clearing `blocking_disallowed`, or leaking guards.
+        expect_err!(
+            unsafe {
+                with_vmcb(&mut vmcb_page, |vmcb| handle_npf(vmcb, true, &gpa, &traps, &mut packet))
+            },
+            Status::IO_DATA_INTEGRITY
+        );
+        expect_eq!(vmcb_page.save.rip, GUEST_RIP);
+
+        // Partial buffer with an overlong encoding (>15 bytes) also fails immediately.
+        vmcb_page.control.num_bytes_fetched = 12;
+        vmcb_page.control.guest_insn_bytes[..12].copy_from_slice(&[
+            0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0xc7, 0x05,
+        ]);
+        // SAFETY: Trapped `ZX_GUEST_TRAP_MEM` returns `IO_DATA_INTEGRITY` immediately without
+        // blocking, re-enabling interrupts, clearing `blocking_disallowed`, or leaking guards.
+        expect_err!(
+            unsafe {
+                with_vmcb(&mut vmcb_page, |vmcb| handle_npf(vmcb, true, &gpa, &traps, &mut packet))
             },
             Status::IO_DATA_INTEGRITY
         );
@@ -3120,7 +3882,7 @@ mod tests {
         // SAFETY: `handle_gpa_page_fault` invalidates `vmcb` before any potentially blocking work.
         let (oor_res, still_valid) = unsafe {
             with_vmcb(&mut vmcb_page, |vmcb| {
-                let res = handle_npf(vmcb, GUEST_RIP, &gpa, &traps, &mut packet);
+                let res = handle_npf(vmcb, true, &gpa, &traps, &mut packet);
                 (res, vmcb.is_valid())
             })
         };
@@ -3194,5 +3956,659 @@ mod tests {
         expect_eq!(rax_clock, NOT_SUPPORTED);
         expect_false!(valid_clock);
         expect_eq!(vmcb_page.save.rip, NEXT_RIP);
+    }
+
+    /// Verifies `decode_cr_write_insn` for `MOV CR0`/`CR4`, `CLTS`, prefixes, and rejected inputs.
+    #[test]
+    fn decode_cr_write_insn_cases() {
+        expect_true!(
+            unwrap_ok!(decode_cr_write_insn(&[0x0f, 0x22, 0xc0], TargetCr::Cr0, true))
+                == DecodedCrWrite { kind: CrWriteKind::MovCr(0), len: 3 }
+        );
+        expect_true!(
+            unwrap_ok!(decode_cr_write_insn(&[0x41, 0x0f, 0x22, 0xc0], TargetCr::Cr0, true))
+                == DecodedCrWrite { kind: CrWriteKind::MovCr(8), len: 4 }
+        );
+        expect_true!(
+            unwrap_ok!(decode_cr_write_insn(&[0x41, 0x0f, 0x22, 0xe7], TargetCr::Cr4, true))
+                == DecodedCrWrite { kind: CrWriteKind::MovCr(15), len: 4 }
+        );
+        // AMD APM Vol. 3: ModRM `mod` bits are ignored for `MOV CRn, gpr` (including `rm == 4`
+        // `RSP` with no SIB byte and `rm == 5` `RBP` with no disp32).
+        expect_true!(
+            unwrap_ok!(decode_cr_write_insn(&[0x0f, 0x22, 0x03], TargetCr::Cr0, false))
+                == DecodedCrWrite { kind: CrWriteKind::MovCr(3), len: 3 }
+        );
+        expect_true!(
+            unwrap_ok!(decode_cr_write_insn(&[0x0f, 0x22, 0x04], TargetCr::Cr0, true))
+                == DecodedCrWrite { kind: CrWriteKind::MovCr(4), len: 3 }
+        );
+        expect_true!(
+            unwrap_ok!(decode_cr_write_insn(&[0x0f, 0x22, 0x05], TargetCr::Cr0, true))
+                == DecodedCrWrite { kind: CrWriteKind::MovCr(5), len: 3 }
+        );
+        // `REX.W | REX.X` (`0x4a`) are ignored for `MOV CRn, gpr`.
+        expect_true!(
+            unwrap_ok!(decode_cr_write_insn(&[0x4a, 0x0f, 0x22, 0xc0], TargetCr::Cr0, true))
+                == DecodedCrWrite { kind: CrWriteKind::MovCr(0), len: 4 }
+        );
+        expect_true!(
+            unwrap_ok!(decode_cr_write_insn(&[0x66, 0x2e, 0x0f, 0x22, 0xc1], TargetCr::Cr0, true))
+                == DecodedCrWrite { kind: CrWriteKind::MovCr(1), len: 5 }
+        );
+        let mut exact_max = [0x66u8; 15];
+        exact_max[12..15].copy_from_slice(&[0x0f, 0x22, 0xc0]);
+        expect_true!(
+            unwrap_ok!(decode_cr_write_insn(&exact_max, TargetCr::Cr0, true))
+                == DecodedCrWrite { kind: CrWriteKind::MovCr(0), len: 15 }
+        );
+        expect_true!(
+            unwrap_ok!(decode_cr_write_insn(&[0x0f, 0x06], TargetCr::Cr0, true))
+                == DecodedCrWrite { kind: CrWriteKind::Clts, len: 2 }
+        );
+        expect_true!(
+            unwrap_ok!(decode_cr_write_insn(&[0x66, 0x0f, 0x06], TargetCr::Cr0, false))
+                == DecodedCrWrite { kind: CrWriteKind::Clts, len: 3 }
+        );
+
+        // `CLTS` under CR4, `LMSW`, `LOCK MOV CR0` (CR8 alias), non-0x0F opcode, multiple or
+        // interleaved `REX` prefixes, and 0x41 outside 64-bit mode (`INC ECX`) are all rejected
+        // with `NOT_SUPPORTED`.
+        expect_err!(
+            decode_cr_write_insn(&[0x0f, 0x06], TargetCr::Cr4, true),
+            Status::NOT_SUPPORTED
+        );
+        expect_err!(
+            decode_cr_write_insn(&[0x0f, 0x01, 0xf0], TargetCr::Cr0, true),
+            Status::NOT_SUPPORTED
+        );
+        expect_err!(
+            decode_cr_write_insn(&[0xf0, 0x0f, 0x22, 0xc0], TargetCr::Cr0, true),
+            Status::NOT_SUPPORTED
+        );
+        expect_err!(decode_cr_write_insn(&[0x90], TargetCr::Cr0, true), Status::NOT_SUPPORTED);
+        expect_err!(
+            decode_cr_write_insn(&[0x44, 0x41, 0x0f, 0x22, 0xc0], TargetCr::Cr0, true),
+            Status::NOT_SUPPORTED
+        );
+        expect_err!(
+            decode_cr_write_insn(&[0x41, 0x66, 0x0f, 0x22, 0xc0], TargetCr::Cr0, true),
+            Status::NOT_SUPPORTED
+        );
+        expect_err!(
+            decode_cr_write_insn(&[0x41, 0x0f, 0x22, 0xc0], TargetCr::Cr0, false),
+            Status::NOT_SUPPORTED
+        );
+
+        // Wrong CR (`REX.R` -> CR8, or CR4 when expecting CR0), truncated bytes, and >15-byte
+        // encodings return `IO_DATA_INTEGRITY`.
+        expect_err!(
+            decode_cr_write_insn(&[0x44, 0x0f, 0x22, 0xc0], TargetCr::Cr0, true),
+            Status::IO_DATA_INTEGRITY
+        );
+        expect_err!(
+            decode_cr_write_insn(&[0x0f, 0x22, 0xe0], TargetCr::Cr0, true),
+            Status::IO_DATA_INTEGRITY
+        );
+        for truncated in [&[][..], &[0x41][..], &[0x0f][..], &[0x0f, 0x22][..], &[0x0f, 0x01][..]] {
+            expect_err!(
+                decode_cr_write_insn(truncated, TargetCr::Cr0, true),
+                Status::IO_DATA_INTEGRITY
+            );
+        }
+        let mut overlong = [0x66u8; 16];
+        overlong[13..16].copy_from_slice(&[0x0f, 0x22, 0xc0]);
+        expect_err!(
+            decode_cr_write_insn(&overlong, TargetCr::Cr0, true),
+            Status::IO_DATA_INTEGRITY
+        );
+    }
+
+    /// Verifies `translate_guest_vaddr` across non-paged, long-mode, PAE, and 32-bit paging modes.
+    #[test]
+    fn translate_guest_vaddr_modes() {
+        const PML4_GPA: u64 = 0x1000;
+        const PDPT_GPA: u64 = 0x2000;
+        const PD_GPA: u64 = 0x3000;
+        const PT_GPA: u64 = 0x4000;
+        const PAE_PDPT_GPA: u64 = 0x5020; // 32-byte aligned, non-page-aligned.
+        const PD32_GPA: u64 = 0x6000;
+        const PT32_GPA: u64 = 0x7000;
+
+        let gpa = unwrap_ok!(GuestPhysicalAspace::create());
+        let vmo = unwrap_ok!(create_vmo(page::SIZE * 8));
+        let write_u64 = |off: u64, val: u64| vmo.write(off, &val.to_le_bytes());
+        let write_u32 = |off: u64, val: u32| vmo.write(off, &val.to_le_bytes());
+
+        // 4-level long-mode tables:
+        // - VA 0x0000_0000_0000_1234 -> 4K page at GPA 0x9000 (with PAT/PS and NX bits set).
+        // - VA 0xffff_8000_0000_1234 -> canonical high-half 4K page at GPA 0x9000 (PML4[256]).
+        // - VA 0x0000_0080_0000_0000 -> reserved `PML4E.PS == 1` (PML4[1]) -> `IO_DATA_INTEGRITY`.
+        // - VA 0x0000_0000_0020_5678 -> 2M page at GPA 0x0040_0000.
+        // - VA 0x0000_0000_4000_9abc -> 1G page at GPA 0x8000_0000.
+        assert_ok!(write_u64(PML4_GPA, PDPT_GPA | X86_MMU_PG_P));
+        assert_ok!(write_u64(PML4_GPA + 8, PDPT_GPA | X86_MMU_PG_PS | X86_MMU_PG_P));
+        assert_ok!(write_u64(PML4_GPA + 256 * 8, PDPT_GPA | X86_MMU_PG_P));
+        assert_ok!(write_u64(PDPT_GPA, PD_GPA | X86_MMU_PG_P));
+        assert_ok!(write_u64(
+            PDPT_GPA + 8,
+            0x8000_0000 | X86_MMU_PG_PS | X86_MMU_PG_P | X86_MMU_PG_NX,
+        ));
+        assert_ok!(write_u64(PD_GPA, PT_GPA | X86_MMU_PG_P));
+        assert_ok!(write_u64(
+            PD_GPA + 8,
+            0x0040_0000 | X86_MMU_PG_PS | X86_MMU_PG_P | X86_MMU_PG_NX,
+        ));
+        // Bit 7 on a 4-KiB leaf PTE is `PAT` (same bit as `X86_MMU_PG_PS`) and must be ignored.
+        assert_ok!(write_u64(PT_GPA + 8, 0x9000 | X86_MMU_PG_PS | X86_MMU_PG_P | X86_MMU_PG_NX,));
+
+        // 32-bit PAE tables (reuse `PD_GPA` / `PT_GPA`):
+        assert_ok!(write_u64(PAE_PDPT_GPA, PD_GPA | X86_MMU_PG_P));
+
+        // 32-bit non-PAE tables:
+        // - VA 0x0000_2345 -> 4K page at GPA 0xa000.
+        // - VA 0x0041_2345 -> 4M PSE-36 page at GPA 0x0000_0002_0080_0000 (`phys_hi = 0x2`).
+        // - VA 0x0080_2345 -> `PDE.PS == 1` ignored when `CR4.PSE == 0` (walks `PT32_GPA`).
+        assert_ok!(write_u32(PD32_GPA, (PT32_GPA as u32) | (X86_MMU_PG_P as u32)));
+        assert_ok!(write_u32(
+            PD32_GPA + 4,
+            0x0080_0000u32 | (0x2u32 << 13) | (X86_MMU_PG_PS as u32) | (X86_MMU_PG_P as u32),
+        ));
+        assert_ok!(write_u32(
+            PD32_GPA + 8,
+            (PT32_GPA as u32) | (X86_MMU_PG_PS as u32) | (X86_MMU_PG_P as u32),
+        ));
+        assert_ok!(write_u32(PT32_GPA + 8, 0xa000u32 | (X86_MMU_PG_P as u32)));
+
+        assert_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS));
+
+        // Non-paged mode masks linear address to 32 bits.
+        let unpaged = GuestPagingState { cr0: 0, cr3: 0, cr4: 0, efer: 0 };
+        expect_eq!(unwrap_ok!(translate_guest_vaddr(&gpa, &unpaged, 0x1_0000_3456)), 0x3456usize);
+
+        // 4-level long mode (include non-zero PCID bits in CR3).
+        let lm_cr0 = X86_CR0_PE | X86_CR0_PG;
+        let lm = GuestPagingState {
+            cr0: lm_cr0,
+            cr3: PML4_GPA | 0xabc,
+            cr4: X86_CR4_PAE,
+            efer: X86_EFER_LME | X86_EFER_LMA,
+        };
+        expect_eq!(unwrap_ok!(translate_guest_vaddr(&gpa, &lm, 0x1234)), 0x9234usize);
+        expect_eq!(
+            unwrap_ok!(translate_guest_vaddr(&gpa, &lm, 0xffff_8000_0000_1234)),
+            0x9234usize
+        );
+        expect_eq!(unwrap_ok!(translate_guest_vaddr(&gpa, &lm, 0x0020_5678)), 0x0040_5678usize);
+        expect_eq!(unwrap_ok!(translate_guest_vaddr(&gpa, &lm, 0x4000_9abc)), 0x8000_9abcusize);
+        expect_err!(
+            translate_guest_vaddr(&gpa, &lm, 0x0000_0080_0000_0000),
+            Status::IO_DATA_INTEGRITY
+        );
+        expect_err!(translate_guest_vaddr(&gpa, &lm, 0x2000), Status::NOT_FOUND);
+        expect_err!(translate_guest_vaddr(&gpa, &lm, 0x0000_8000_0000_0000), Status::OUT_OF_RANGE);
+        let la57 = GuestPagingState { cr4: X86_CR4_PAE | X86_CR4_LA57, ..lm };
+        expect_err!(translate_guest_vaddr(&gpa, &la57, 0x1234), Status::NOT_SUPPORTED);
+
+        // 32-bit PAE mode (low 5 bits of CR3 ignored).
+        let pae =
+            GuestPagingState { cr0: lm_cr0, cr3: PAE_PDPT_GPA | 0x1f, cr4: X86_CR4_PAE, efer: 0 };
+        expect_eq!(unwrap_ok!(translate_guest_vaddr(&gpa, &pae, 0x1234)), 0x9234usize);
+        expect_eq!(unwrap_ok!(translate_guest_vaddr(&gpa, &pae, 0x0020_5678)), 0x0040_5678usize);
+        expect_err!(translate_guest_vaddr(&gpa, &pae, 0x4000_0000), Status::NOT_FOUND);
+
+        // 32-bit non-PAE mode (4K, `CR4.PSE == 0` ignoring `PDE.PS`, and 4M PSE-36).
+        let p32 = GuestPagingState { cr0: lm_cr0, cr3: PD32_GPA, cr4: 0, efer: 0 };
+        let p32_pse = GuestPagingState { cr4: CR4_PSE_BIT, ..p32 };
+        expect_eq!(unwrap_ok!(translate_guest_vaddr(&gpa, &p32, 0x2345)), 0xa345usize);
+        expect_eq!(unwrap_ok!(translate_guest_vaddr(&gpa, &p32, 0x0080_2345)), 0xa345usize);
+        expect_eq!(
+            unwrap_ok!(translate_guest_vaddr(&gpa, &p32_pse, 0x0041_2345)),
+            0x0000_0002_0081_2345usize
+        );
+        expect_err!(translate_guest_vaddr(&gpa, &p32, 0x3000), Status::NOT_FOUND);
+        expect_err!(translate_guest_vaddr(&gpa, &p32, 0x00c0_0000), Status::NOT_FOUND);
+    }
+
+    /// Verifies guest instruction fetch and lazy MMIO decode across page boundaries and wrapping.
+    #[test]
+    fn fetch_guest_insn_bytes_boundaries() {
+        const PML4_GPA: u64 = 0x1000;
+        const PDPT_GPA: u64 = 0x2000;
+        const PD_GPA: u64 = 0x3000;
+        const PT_GPA: u64 = 0x4000;
+        const CODE_A_GPA: u64 = 0x6000;
+        const CODE_B_GPA: u64 = 0x5000; // Intentionally non-contiguous with `CODE_A_GPA`.
+        const UNCACHED_GPA: u64 = 0x7000;
+
+        let gpa = unwrap_ok!(GuestPhysicalAspace::create());
+        let vmo = unwrap_ok!(create_vmo(page::SIZE * 7));
+        let write_u64 = |off: u64, val: u64| vmo.write(off, &val.to_le_bytes());
+
+        // Map VA 0x0000 -> `CODE_A_GPA`, VA 0x1000 -> `CODE_B_GPA`, VA 0x2000 -> unmapped,
+        // VA 0x3000 -> `CODE_B_GPA`, VA 0x4000 -> `UNCACHED_GPA` (triggers `Status::BAD_STATE`).
+        assert_ok!(write_u64(PML4_GPA, PDPT_GPA | X86_MMU_PG_P));
+        assert_ok!(write_u64(PDPT_GPA, PD_GPA | X86_MMU_PG_P));
+        assert_ok!(write_u64(PD_GPA, PT_GPA | X86_MMU_PG_P));
+        assert_ok!(write_u64(PT_GPA, CODE_A_GPA | X86_MMU_PG_P));
+        assert_ok!(write_u64(PT_GPA + 8, CODE_B_GPA | X86_MMU_PG_P));
+        assert_ok!(write_u64(PT_GPA + 3 * 8, CODE_B_GPA | X86_MMU_PG_P));
+        assert_ok!(write_u64(PT_GPA + 4 * 8, UNCACHED_GPA | X86_MMU_PG_P));
+        // Also map the highest canonical low-half page `0x0000_7fff_ffff_f000` -> `CODE_A_GPA`.
+        assert_ok!(write_u64(PML4_GPA + 255 * 8, PDPT_GPA | X86_MMU_PG_P));
+        assert_ok!(write_u64(PDPT_GPA + 511 * 8, PD_GPA | X86_MMU_PG_P));
+        assert_ok!(write_u64(PD_GPA + 511 * 8, PT_GPA | X86_MMU_PG_P));
+        assert_ok!(write_u64(PT_GPA + 511 * 8, CODE_A_GPA | X86_MMU_PG_P));
+
+        // At `CODE_A_GPA + 0xff8`: prefix of a 12-byte `movq $imm32, (disp32)` (`48 c7 04 25 ...`)
+        // for non-canonical cross-page truncation testing; at `CODE_A_GPA + 0xffc`: 4-byte
+        // `mov %r12, 0x11(%rax)` (`4c 89 60 11`), followed by 11 bytes at `CODE_B_GPA` for 15-byte
+        // cross-page fetch testing.
+        assert_ok!(
+            vmo.write(CODE_A_GPA + 0xff8, &[0x48, 0xc7, 0x04, 0x25, 0x4c, 0x89, 0x60, 0x11])
+        );
+        assert_ok!(vmo.write(
+            CODE_B_GPA,
+            &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b],
+        ));
+        // At `CODE_B_GPA + 0xff2`: 10x `0x66` + `89 05` (16-byte overlong encoding with 14 bytes
+        // on page 1 so `first_len < 15`); at `0xffc`: 6-byte `89 05 <disp32>` truncated at page
+        // end; at `0xffe`: complete 2-byte `mov [rax], ecx` (`89 08`) ending right before
+        // unmapped/uncached page 2.
+        assert_ok!(vmo.write(CODE_B_GPA + 0xff2, &[0x66u8; 10]));
+        assert_ok!(vmo.write(CODE_B_GPA + 0xffc, &[0x89, 0x05, 0x89, 0x08]));
+        assert_ok!(vmo.write(0x10, &[0x90, 0x91, 0x92, 0x93]));
+        assert_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS));
+
+        let uncached_vmo = unwrap_ok!(create_vmo(page::SIZE));
+        // SAFETY: `uncached_vmo` is a freshly created anonymous paged RAM VMO (not device memory)
+        // with no existing mappings, children, or parent, so `ZX_CACHE_POLICY_UNCACHED` introduces
+        // no conflicting memory attributes. Its guest mapping in `gpa` is never accessed through
+        // conflicting cached aliases and is only rejected by `gpa.read` with `Status::BAD_STATE`.
+        assert_ok!(unsafe {
+            uncached_vmo.set_mapping_cache_policy(ZX_CACHE_POLICY_UNCACHED as ArchMmuFlags)
+        });
+        assert_ok!(create_mapping(
+            &gpa.root_vmar(),
+            uncached_vmo,
+            UNCACHED_GPA as usize,
+            MMU_FLAGS
+        ));
+
+        let mut vmcb = PagePtr::<Vmcb>::new();
+        assert_ok!(vmcb.alloc());
+        vmcb.save.cr0 = X86_CR0_PE | X86_CR0_PG;
+        vmcb.save.cr3 = PML4_GPA;
+        vmcb.save.cr4 = X86_CR4_PAE;
+        vmcb.save.efer = X86_EFER_LME | X86_EFER_LMA | X86_EFER_SVME;
+        vmcb.save.cs.attrib = SEG_ATTRIB_L;
+
+        let mut buf = [0u8; MAX_INSTRUCTION_SIZE as usize];
+        // 1. Cross-page fetch spanning non-contiguous GPAs returns all 15 bytes.
+        vmcb.save.rip = 0xffc;
+        assert_ok!(fetch_guest_insn_bytes(&gpa, &vmcb, &mut buf));
+        expect_true!(
+            buf == [
+                0x4c, 0x89, 0x60, 0x11, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a,
+                0x1b,
+            ]
+        );
+
+        // 2. Exact page-1 fetches ending at the page boundary succeed without touching unmapped,
+        //    non-canonical, or uncached page 2; cross-page fetches propagate page-2 errors.
+        vmcb.save.rip = 0x1ffe;
+        assert_ok!(fetch_guest_insn_bytes(&gpa, &vmcb, &mut buf[..2]));
+        expect_true!(buf[..2] == [0x89, 0x08]);
+        expect_err!(fetch_guest_insn_bytes(&gpa, &vmcb, &mut buf[..3]), Status::NOT_FOUND);
+
+        vmcb.save.rip = 0x3ffe;
+        assert_ok!(fetch_guest_insn_bytes(&gpa, &vmcb, &mut buf[..2]));
+        expect_true!(buf[..2] == [0x89, 0x08]);
+        expect_err!(fetch_guest_insn_bytes(&gpa, &vmcb, &mut buf[..3]), Status::BAD_STATE);
+
+        vmcb.save.rip = 0x0000_7fff_ffff_fffc;
+        assert_ok!(fetch_guest_insn_bytes(&gpa, &vmcb, &mut buf[..4]));
+        expect_true!(buf[..4] == [0x4c, 0x89, 0x60, 0x11]);
+        expect_err!(fetch_guest_insn_bytes(&gpa, &vmcb, &mut buf[..5]), Status::OUT_OF_RANGE);
+
+        // 3. Lazy `fetch_and_decode_mmio_insn_len` decodes complete page-1 instructions without
+        //    touching unmapped, non-canonical, or uncached page 2, detects page-1 overlong
+        //    encodings without touching page 2, and propagates page-2 errors on truncation.
+        vmcb.save.rip = 0x1ffe;
+        expect_eq!(2u8, unwrap_ok!(fetch_and_decode_mmio_insn_len(&gpa, &vmcb, 4, true)));
+        vmcb.save.rip = 0x3ffe;
+        expect_eq!(2u8, unwrap_ok!(fetch_and_decode_mmio_insn_len(&gpa, &vmcb, 4, true)));
+        vmcb.save.rip = 0x0000_7fff_ffff_fffc;
+        expect_eq!(4u8, unwrap_ok!(fetch_and_decode_mmio_insn_len(&gpa, &vmcb, 4, true)));
+        // Overlong (>15 B) `10 * 0x66 + 89 05 <disp32>` at `0x1ff2` (`first_len == 14 < 15`) ->
+        // `IO_DATA_INTEGRITY` without touching unmapped page `0x2000`.
+        vmcb.save.rip = 0x1ff2;
+        expect_err!(
+            fetch_and_decode_mmio_insn_len(&gpa, &vmcb, 4, true),
+            Status::IO_DATA_INTEGRITY
+        );
+        // Truncated 6-byte `89 05 <disp32>` starting at `0x1ffc` / `0x3ffc` and 12-byte `movq`
+        // starting at `0x0000_7fff_ffff_fff8` need page 2 -> propagate `NOT_FOUND`, `BAD_STATE`,
+        // and `OUT_OF_RANGE`.
+        vmcb.save.rip = 0x1ffc;
+        expect_err!(fetch_and_decode_mmio_insn_len(&gpa, &vmcb, 4, true), Status::NOT_FOUND);
+        vmcb.save.rip = 0x3ffc;
+        expect_err!(fetch_and_decode_mmio_insn_len(&gpa, &vmcb, 4, true), Status::BAD_STATE);
+        vmcb.save.rip = 0x0000_7fff_ffff_fff8;
+        expect_err!(fetch_and_decode_mmio_insn_len(&gpa, &vmcb, 4, true), Status::OUT_OF_RANGE);
+
+        // 4. Compatibility mode (`EFER.LMA == 1 && !CS.L`) wraps `CS.base + RIP` to 32 bits and
+        //    walks 4-level 64-bit page tables (VA 0x0ffc -> `CODE_A_GPA + 0xffc`).
+        vmcb.save.cs.attrib = 0;
+        vmcb.save.cs.base = 0xffff_ff00;
+        vmcb.save.rip = 0x10fc;
+        assert_ok!(fetch_guest_insn_bytes(&gpa, &vmcb, &mut buf[..6]));
+        expect_true!(buf[..6] == [0x4c, 0x89, 0x60, 0x11, 0x11, 0x12]);
+
+        // 5. Non-paged mode wraps `CS.base + RIP` to 32 bits.
+        vmcb.save.cr0 = 0;
+        vmcb.save.efer = X86_EFER_SVME;
+        vmcb.save.cs.base = 0xffff_ff00;
+        vmcb.save.rip = 0x110;
+        assert_ok!(fetch_guest_insn_bytes(&gpa, &vmcb, &mut buf[..4]));
+        expect_true!(buf[..4] == [0x90, 0x91, 0x92, 0x93]);
+    }
+
+    /// Verifies `complete_npf_trap_fallback` and `complete_cr_write_fallback` end-to-end.
+    #[test]
+    fn npf_and_cr_write_fallbacks() {
+        const MEM_GPA: usize = 0x8000;
+        const BELL_GPA: usize = 0x9000;
+        const MEM_KEY: u64 = 0x55;
+        const BELL_KEY: u64 = 0x77;
+        const NPF_WRITE: u64 = 1 << 1;
+
+        let gpa = unwrap_ok!(GuestPhysicalAspace::create());
+        let vmo = unwrap_ok!(create_vmo(page::SIZE * 2));
+        // `movq $0, (0x8000)` (12 bytes) placed across the page boundary at 0xffa..0x1006.
+        let movq_insn: [u8; 12] =
+            [0x48, 0xc7, 0x04, 0x25, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert_ok!(vmo.write(0xffa, &movq_insn));
+        // `mov [rax], ecx` (2 bytes) at 0x1020 for bell trap test.
+        assert_ok!(vmo.write(0x1020, &[0x89, 0x08]));
+        // CR write instructions: `mov cr0, r8` (4 B), `clts` (2 B), `mov cr4, r15` (4 B), plus
+        // `mov cr0, rax` (3 B) ending right before unmapped page `0x2000`.
+        assert_ok!(vmo.write(0x1100, &[0x41, 0x0f, 0x22, 0xc0]));
+        assert_ok!(vmo.write(0x1110, &[0x0f, 0x06]));
+        assert_ok!(vmo.write(0x1120, &[0x41, 0x0f, 0x22, 0xe7]));
+        assert_ok!(vmo.write(0x1ffd, &[0x0f, 0x22, 0xc0]));
+        assert_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, MMU_FLAGS));
+
+        let edge_vmo = unwrap_ok!(create_vmo(page::SIZE));
+        // `mov [rax], ecx` (2 B) ending right before unmapped page `0x5000`.
+        assert_ok!(edge_vmo.write(0xffe, &[0x89, 0x08]));
+        assert_ok!(create_mapping(&gpa.root_vmar(), edge_vmo, 0x4000, MMU_FLAGS));
+
+        let trunc_vmo = unwrap_ok!(create_vmo(page::SIZE));
+        // Truncated 1-byte prefix of `mov [rax], ecx` right before unmapped page `0x7000`.
+        assert_ok!(trunc_vmo.write(0xfff, &[0x89]));
+        assert_ok!(create_mapping(&gpa.root_vmar(), trunc_vmo, 0x6000, MMU_FLAGS));
+
+        stack_pin_init!(let traps = TrapMap::new());
+        assert_ok!(traps.insert_trap(ZX_GUEST_TRAP_MEM, MEM_GPA, 0x1000, None, MEM_KEY));
+        assert_ok!(traps.insert_trap(ZX_GUEST_TRAP_BELL, BELL_GPA, 0x1000, None, BELL_KEY));
+        let mem_trap = unwrap_ok!(traps.find_trap(ZX_GUEST_TRAP_BELL, MEM_GPA));
+        let bell_trap = unwrap_ok!(traps.find_trap(ZX_GUEST_TRAP_BELL, BELL_GPA));
+
+        let mut vmcb = PagePtr::<Vmcb>::new();
+        assert_ok!(vmcb.alloc());
+        let mut gs = SvmGuestState::default();
+        let mut packet = zx_port_packet_t::default();
+
+        // 1. Cross-page `ZX_GUEST_TRAP_MEM` write in non-paged mode returns `Status::NEXT`,
+        //    advances RIP, and clears the interrupt shadow.
+        vmcb.control.exit_code = ExitCode::NPF;
+        vmcb.control.exit_info_1 = NPF_WRITE;
+        vmcb.control.exit_info_2 = MEM_GPA as u64;
+        vmcb.control.int_state = INT_STATE_INTERRUPT_SHADOW;
+        vmcb.save.efer = X86_EFER_LME | X86_EFER_LMA | X86_EFER_SVME;
+        vmcb.save.cs.attrib = SEG_ATTRIB_L;
+        vmcb.save.cr0 = X86_CR0_PE | X86_CR0_ET;
+        vmcb.save.rip = 0xffa;
+        expect_err!(
+            complete_npf_trap_fallback(&mut vmcb, &gs, &gpa, mem_trap, &mut packet),
+            Status::NEXT
+        );
+        expect_eq!(vmcb.save.rip, 0x1006);
+        expect_eq!(vmcb.control.int_state & INT_STATE_INTERRUPT_SHADOW, 0);
+        expect_eq!(packet.key, MEM_KEY);
+        expect_eq!(packet.packet_type, zx_packet_type_t::ZX_PKT_TYPE_GUEST_MEM);
+        expect_eq!(packet.union[24], 12u8);
+
+        // 1b. Active `event_inj` (`#NPF` during event delivery) returns `NOT_SUPPORTED` without
+        //     advancing RIP.
+        vmcb.save.rip = 0xffa;
+        vmcb.control.event_inj = EventInj::exception(X86_INT_PAGE_FAULT.0, Some(0));
+        expect_err!(
+            complete_npf_trap_fallback(&mut vmcb, &gs, &gpa, mem_trap, &mut packet),
+            Status::NOT_SUPPORTED
+        );
+        expect_eq!(vmcb.save.rip, 0xffa);
+        vmcb.control.event_inj = EventInj::NONE;
+
+        // 2. `ZX_GUEST_TRAP_BELL` read returns `NOT_SUPPORTED` without advancing RIP.
+        vmcb.control.exit_info_1 = 0;
+        vmcb.control.exit_info_2 = BELL_GPA as u64;
+        vmcb.save.rip = 0x1020;
+        expect_err!(
+            complete_npf_trap_fallback(&mut vmcb, &gs, &gpa, bell_trap, &mut packet),
+            Status::NOT_SUPPORTED
+        );
+        expect_eq!(vmcb.save.rip, 0x1020);
+
+        // 3. `ZX_GUEST_TRAP_BELL` write with no port returns `BAD_STATE` but still advances RIP.
+        vmcb.control.exit_info_1 = NPF_WRITE;
+        vmcb.save.rip = 0x1020;
+        expect_err!(
+            complete_npf_trap_fallback(&mut vmcb, &gs, &gpa, bell_trap, &mut packet),
+            Status::BAD_STATE
+        );
+        expect_eq!(vmcb.save.rip, 0x1022);
+
+        // 4. Short MMIO insn ending right before unmapped page `0x5000` succeeds without touching
+        //    page 2; unmapped page-1 RIP and truncated cross-page insn into unmapped page `0x7000`
+        //    both propagate `NOT_FOUND` without advancing RIP.
+        vmcb.control.exit_info_2 = MEM_GPA as u64;
+        vmcb.save.rip = 0x4ffe;
+        expect_err!(
+            complete_npf_trap_fallback(&mut vmcb, &gs, &gpa, mem_trap, &mut packet),
+            Status::NEXT
+        );
+        expect_eq!(vmcb.save.rip, 0x5000);
+        vmcb.save.rip = 0x3000;
+        expect_err!(
+            complete_npf_trap_fallback(&mut vmcb, &gs, &gpa, mem_trap, &mut packet),
+            Status::NOT_FOUND
+        );
+        expect_eq!(vmcb.save.rip, 0x3000);
+        vmcb.save.rip = 0x6fff;
+        expect_err!(
+            complete_npf_trap_fallback(&mut vmcb, &gs, &gpa, mem_trap, &mut packet),
+            Status::NOT_FOUND
+        );
+        expect_eq!(vmcb.save.rip, 0x6fff);
+
+        // 5. `complete_cr_write_fallback`: `MOV CR0, R8` (with `REX.B`), `CLTS`, `MOV CR4, R15`,
+        //    page-boundary `MOV CR0, RAX` (before unmapped `0x2000`), cross-page unmapped error,
+        //    `next_rip` mismatch, and `CPL != 0` `#GP(0)`. Leave `CR0.PG = 0` so instruction
+        //    fetches use identity translation while `EFER.LMA | CS.L` enables 64-bit `REX.B`
+        //    decoding (matching `apply_cr0_write`, which requires `PG = 1` in the written value).
+        stack_pin_init!(let local_apic = LocalApicState::init());
+        vmcb.save.cpl = 0;
+        vmcb.save.cr0 = X86_CR0_PE | X86_CR0_ET | X86_CR0_TS;
+        vmcb.save.cr4 = X86_CR4_PAE;
+        vmcb.control.exit_code = ExitCode::CR0_WRITE;
+        vmcb.control.int_state = INT_STATE_INTERRUPT_SHADOW;
+        gs.r8 = X86_CR0_PE | X86_CR0_ET | X86_CR0_TS | X86_CR0_WP | X86_CR0_PG;
+        vmcb.save.rip = 0x1100;
+        vmcb.control.next_rip = 0x1104;
+        let flush_cr0 = unwrap_ok!(complete_cr_write_fallback(
+            &mut vmcb,
+            &gs,
+            &gpa,
+            &local_apic,
+            TargetCr::Cr0
+        ));
+        expect_true!(flush_cr0);
+        expect_eq!(vmcb.save.cr0, gs.r8);
+        expect_eq!(vmcb.save.rip, 0x1104);
+        expect_eq!(vmcb.control.int_state & INT_STATE_INTERRUPT_SHADOW, 0);
+
+        // `MOV CR0, RAX` ending right before unmapped page `0x2000` succeeds without walking
+        // page 2.
+        vmcb.save.cr0 = X86_CR0_PE | X86_CR0_ET;
+        vmcb.save.rax = X86_CR0_PE | X86_CR0_ET | X86_CR0_WP | X86_CR0_PG;
+        vmcb.save.rip = 0x1ffd;
+        vmcb.control.next_rip = 0x2000;
+        let flush_edge = unwrap_ok!(complete_cr_write_fallback(
+            &mut vmcb,
+            &gs,
+            &gpa,
+            &local_apic,
+            TargetCr::Cr0
+        ));
+        expect_true!(flush_edge);
+        expect_eq!(vmcb.save.cr0, vmcb.save.rax);
+        expect_eq!(vmcb.save.rip, 0x2000);
+
+        // Cross-page CR write crossing into unmapped page `0x2000` propagates `NOT_FOUND`.
+        vmcb.save.cr0 = X86_CR0_PE | X86_CR0_ET;
+        vmcb.save.rip = 0x1ffe;
+        vmcb.control.next_rip = 0x2002;
+        expect_err!(
+            complete_cr_write_fallback(&mut vmcb, &gs, &gpa, &local_apic, TargetCr::Cr0),
+            Status::NOT_FOUND
+        );
+        expect_eq!(vmcb.save.cr0, X86_CR0_PE | X86_CR0_ET);
+        expect_eq!(vmcb.save.rip, 0x1ffe);
+
+        // `CLTS` clears `CR0.TS` without requesting a TLB flush.
+        vmcb.save.cr0 = X86_CR0_PE | X86_CR0_ET | X86_CR0_TS;
+        vmcb.save.rip = 0x1110;
+        vmcb.control.next_rip = 0x1112;
+        let flush_clts = unwrap_ok!(complete_cr_write_fallback(
+            &mut vmcb,
+            &gs,
+            &gpa,
+            &local_apic,
+            TargetCr::Cr0
+        ));
+        expect_false!(flush_clts);
+        expect_eq!(vmcb.save.cr0 & X86_CR0_TS, 0);
+        expect_eq!(vmcb.save.rip, 0x1112);
+
+        // `MOV CR4, R15` enabling `CR4.PGE` requests a TLB flush.
+        vmcb.control.exit_code = ExitCode::CR4_WRITE;
+        gs.r15 = X86_CR4_PAE | X86_CR4_PGE;
+        vmcb.save.rip = 0x1120;
+        vmcb.control.next_rip = 0x1124;
+        let flush_cr4 = unwrap_ok!(complete_cr_write_fallback(
+            &mut vmcb,
+            &gs,
+            &gpa,
+            &local_apic,
+            TargetCr::Cr4
+        ));
+        expect_true!(flush_cr4);
+        expect_eq!(vmcb.save.cr4, gs.r15);
+        expect_eq!(vmcb.save.rip, 0x1124);
+
+        // `next_rip` mismatch (short, longer than decoded, zero, or >15 B) catches concurrent
+        // guest code modification.
+        vmcb.control.exit_code = ExitCode::CR0_WRITE;
+        vmcb.save.cr0 = X86_CR0_PE | X86_CR0_ET;
+        vmcb.save.rip = 0x1100;
+        for bad_next_rip in [0x1103u64, 0x1105, 0x1100, 0x1110] {
+            vmcb.control.next_rip = bad_next_rip;
+            expect_err!(
+                complete_cr_write_fallback(&mut vmcb, &gs, &gpa, &local_apic, TargetCr::Cr0),
+                Status::IO_DATA_INTEGRITY
+            );
+            expect_eq!(vmcb.save.cr0, X86_CR0_PE | X86_CR0_ET);
+            expect_eq!(vmcb.save.rip, 0x1100);
+        }
+
+        // Non-64-bit (`!CS.L`) mode wraps `next_rip` modulo 2^32 and rejects nonzero upper 32 bits.
+        vmcb.save.cs.attrib = 0;
+        vmcb.save.cs.base = 0x1112;
+        vmcb.save.cr0 = X86_CR0_PE | X86_CR0_ET | X86_CR0_TS;
+        vmcb.save.rip = 0xffff_fffe;
+        vmcb.control.next_rip = 0;
+        let flush_32 = unwrap_ok!(complete_cr_write_fallback(
+            &mut vmcb,
+            &gs,
+            &gpa,
+            &local_apic,
+            TargetCr::Cr0
+        ));
+        expect_false!(flush_32);
+        expect_eq!(vmcb.save.cr0 & X86_CR0_TS, 0);
+        expect_eq!(vmcb.save.rip, 0);
+
+        vmcb.save.cr0 = X86_CR0_PE | X86_CR0_ET | X86_CR0_TS;
+        vmcb.save.rip = 0xffff_fffe;
+        vmcb.control.next_rip = 0x1_0000_0000;
+        expect_err!(
+            complete_cr_write_fallback(&mut vmcb, &gs, &gpa, &local_apic, TargetCr::Cr0),
+            Status::IO_DATA_INTEGRITY
+        );
+        expect_eq!(vmcb.save.cr0 & X86_CR0_TS, X86_CR0_TS);
+        expect_eq!(vmcb.save.rip, 0xffff_fffe);
+        vmcb.save.cs.attrib = SEG_ATTRIB_L;
+        vmcb.save.cs.base = 0;
+
+        // `CPL != 0` injects `#GP(0)` without advancing RIP.
+        vmcb.save.cpl = 3;
+        vmcb.save.rip = 0x1100;
+        vmcb.control.next_rip = 0x1104;
+        expect_false!(unwrap_ok!(complete_cr_write_fallback(
+            &mut vmcb,
+            &gs,
+            &gpa,
+            &local_apic,
+            TargetCr::Cr0
+        )));
+        expect_eq!(vmcb.save.rip, 0x1100);
+        expect_eq!(
+            unwrap_some!(unwrap_ok!(local_apic.pop_next_interrupt())),
+            X86_INT_GP_FAULT.0 as u32
+        );
+
+        // 6. `dispatch_cr_write` without Decode Assists defers at CPL 0 and injects `#GP(0)` at
+        //    CPL 3 for both `CR0_WRITE` and `CR4_WRITE`.
+        for target_cr in [TargetCr::Cr0, TargetCr::Cr4] {
+            vmcb.save.cpl = 0;
+            vmcb.save.rip = 0x1100;
+            // SAFETY: Returns `DecodeCrWrite` immediately without blocking, re-enabling
+            // interrupts, clearing `blocking_disallowed`, or leaking
+            // spinlock/`ChainLockTransaction` guards.
+            let act = unwrap_ok!(unsafe {
+                with_vmcb(&mut vmcb, |auto| {
+                    dispatch_cr_write(auto, &gs, &local_apic, target_cr, false)
+                })
+            });
+            expect_true!(matches!(act, VmExitAction::DecodeCrWrite(v) if v == target_cr));
+            expect_eq!(vmcb.save.rip, 0x1100);
+
+            vmcb.save.cpl = 3;
+            // SAFETY: `inject_gp_fault` acquires and drops an IRQ-safe spinlock without blocking,
+            // re-enabling interrupts, clearing `blocking_disallowed`, or leaking guards.
+            let gp_act = unwrap_ok!(unsafe {
+                with_vmcb(&mut vmcb, |auto| {
+                    dispatch_cr_write(auto, &gs, &local_apic, target_cr, false)
+                })
+            });
+            expect_true!(matches!(gp_act, VmExitAction::Continue));
+            expect_eq!(vmcb.save.rip, 0x1100);
+            expect_eq!(
+                unwrap_some!(unwrap_ok!(local_apic.pop_next_interrupt())),
+                X86_INT_GP_FAULT.0 as u32
+            );
+        }
     }
 }

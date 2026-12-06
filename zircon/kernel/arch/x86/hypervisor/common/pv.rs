@@ -9,17 +9,28 @@
 //! # Concurrent accesses to guest memory
 //!
 //! The structures written here live in guest memory at guest-chosen addresses. The guest may
-//! access them concurrently, and a guest that does not follow the KVM ABI may point several VCPUs'
-//! structures at the same or overlapping memory, so writes from different host VCPU threads may
-//! also race. The host only ever writes these structures with single plain (or, for an aligned
-//! `version` field, relaxed atomic) stores and never reads them back, so such races can only
-//! corrupt the values the guest observes. No Rust reference to guest memory is ever created,
-//! except for a temporary `&AtomicU32` when `version` is aligned.
+//! access them concurrently, host VMO paths (such as `GuestPhysicalAspace::read` and
+//! `VmObjectPaged::read`/`write`/`zero_range`) may concurrently access the same underlying
+//! physical pages through the physmap via relaxed `AtomicU8`/`AtomicU64` operations, and a guest
+//! that does not follow the KVM ABI may point several VCPUs' structures at the same or overlapping
+//! memory.
+//!
+//! To avoid formal Rust data races and mixed-size atomic UB with those concurrent accesses
+//! (satisfying `VmObjectPaged::read_write_internal`'s contract that VMO pages are accessed
+//! concurrently only atomically or from outside Rust), all writes to guest memory in this module
+//! execute through inline `asm!` store helpers (without `nomem`, `readonly`, or `pure`) outside
+//! the Rust abstract machine, and neither this module nor concurrent host VMO physmap paths create
+//! `&mut` or shared non-`UnsafeCell` references or issue non-atomic Rust accesses to guest memory
+//! (host VMO physmap paths use only shared `&[AtomicU8]`/`&[AtomicU64]` over `UnsafeCell`, and
+//! `GuestPtr` callers follow `GuestPhysicalAspace::create_guest_ptr`'s concurrency contract). Such
+//! races can therefore only corrupt the values the guest (or a racy host reader) observes, never
+//! trigger Rust UB.
 
+use core::arch::asm;
 use core::arch::x86_64::_rdtsc;
-use core::mem::{align_of, size_of};
-use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicU32, Ordering, fence};
+use core::mem::{align_of, offset_of, size_of};
+use core::ptr::NonNull;
+use core::sync::atomic::{Ordering, fence};
 use zr::static_assert;
 use zx_status::Status;
 use zx_types::zx_vaddr_t;
@@ -41,8 +52,12 @@ use crate::platform_rs::timer::{current_boot_time, current_mono_time, ticks_per_
 pub(in super::super) struct PvClockState {
     is_stable: bool,
     version: u32,
-    /// Safety invariant: `system_time` is either `None` or points to a `pv_clock_system_time`
-    /// within the mapping owned by `guest_ptr`.
+    // Safety invariant: `system_time` is either `None` or `Some(ptr)` where `ptr` was obtained
+    // from `self.guest_ptr.as_ptr::<pv_clock_system_time>()` (non-null), so `ptr` satisfies
+    // `GuestPtr::as_ptr`'s `# Safety-usable invariant` (`[ptr.addr().get(),
+    // ptr.addr().get() + size_of::<pv_clock_system_time>())` lies within a single writable,
+    // pinned, non-wrapping guest VMO mapping) for as long as `self.guest_ptr` is not reset or
+    // dropped.
     system_time: Option<NonNull<pv_clock_system_time>>,
     guest_ptr: GuestPtr,
 }
@@ -136,11 +151,13 @@ pub(super) fn pv_clock_update_boot_time(
     if boot_time.is_null() {
         return Err(Status::INVALID_ARGS);
     }
-    // SAFETY: `boot_time` is non-null, so `guest_ptr` keeps `size_of::<pv_clock_boot_time>()`
-    // writable bytes at it mapped and pinned until it is dropped. The bytes are written as `u8`,
-    // which has no alignment requirement, because the guest chooses `guest_paddr`. See the
-    // module documentation for concurrent accesses to guest memory.
-    unsafe { ptr::write_bytes(boot_time.cast::<u8>(), 0, size_of::<pv_clock_boot_time>()) };
+    // SAFETY: `boot_time` is non-null, so per `GuestPtr::as_ptr`'s `# Safety-usable invariant`,
+    // `guest_ptr` keeps `[boot_time.addr(), boot_time.addr() + size_of::<pv_clock_boot_time>())`
+    // mapped writable with pinned backing pages (without wrapping the address space) until
+    // `guest_ptr` is dropped. The mapping targets guest VMO memory (not a Rust allocation), and
+    // no live `&mut` reference, shared non-`UnsafeCell` reference, or concurrent non-atomic Rust
+    // access aliases it (see the module documentation).
+    unsafe { guest_zero_bytes(boot_time.cast::<u8>(), size_of::<pv_clock_boot_time>()) };
     Ok(())
 }
 
@@ -156,14 +173,16 @@ pub(super) fn pv_clock_reset_clock(
         pv_clock.system_time = None;
         return Err(Status::INVALID_ARGS);
     };
-    // SAFETY: `system_time` is non-null, so `guest_ptr` keeps
-    // `size_of::<pv_clock_system_time>()` writable bytes at it mapped and pinned until it is
-    // dropped. The bytes are written as `u8`, which has no alignment requirement, because the
-    // guest chooses `guest_paddr`. See the module documentation for concurrent accesses to guest
-    // memory.
+    // SAFETY: `system_time` is non-null, so per `GuestPtr::as_ptr`'s `# Safety-usable invariant`,
+    // `guest_ptr` keeps
+    // `[system_time.addr().get(), system_time.addr().get() + size_of::<pv_clock_system_time>())`
+    // mapped writable with pinned backing pages (without wrapping the address space) until
+    // `guest_ptr` is dropped. The mapping targets guest VMO memory (not a Rust allocation), and
+    // no live `&mut` reference, shared non-`UnsafeCell` reference, or concurrent non-atomic Rust
+    // access aliases it (see the module documentation).
     unsafe {
-        ptr::write_bytes(system_time.as_ptr().cast::<u8>(), 0, size_of::<pv_clock_system_time>())
-    };
+        guest_zero_bytes(system_time.as_ptr().cast::<u8>(), size_of::<pv_clock_system_time>());
+    }
     // Clear any previous `system_time` pointer before replacing `guest_ptr` (which drops the old
     // mapping), then publish the new `system_time`, so the `PvClockState::system_time` invariant
     // holds throughout.
@@ -182,69 +201,211 @@ pub(in super::super) fn pv_clock_update_system_time(pv_clock: &mut PvClockState)
     let (tsc_mul, tsc_shift) = calculate_scale_factor(ticks_per_second() as u64);
 
     // See the comment for the `pv_clock_boot_time` structure in arch/x86/src/pv.rs.
-    let system_time = system_time.as_ptr();
-    // SAFETY: By the `PvClockState::system_time` invariant, `system_time` points to a
-    // `pv_clock_system_time` within the mapping kept alive by `pv_clock.guest_ptr`, so projecting
-    // to its `version` field stays in bounds. No reference is created, so no alignment is
-    // required.
-    let guest_version = unsafe { &raw mut (*system_time).version };
-    // Relaxed is sufficient: the sequentially consistent fences below order the version stores
-    // with respect to the stores of the other fields, as in a seqlock writer. This only holds
-    // when `version` is aligned; see `store_guest_version`.
-    // SAFETY: As above, `guest_version` is valid for both reads and writes of a `u32` for the
-    // duration of the call. The address is guest-controlled, so `store_guest_version` checks its
-    // alignment rather than assuming it.
-    unsafe { store_guest_version(guest_version, pv_clock.version.wrapping_add(1)) };
+    let system_time = system_time.as_ptr().cast::<u8>();
+    // The sequentially consistent fences below order the version stores with respect to the stores
+    // of the other fields, as in a seqlock writer. Atomicity of the version store towards the
+    // guest holds when `version` is 4-byte aligned; see `guest_write_u32`.
+    // SAFETY: By `PvClockState::system_time`'s safety invariant (linking to `GuestPtr::as_ptr`'s
+    // `# Safety-usable invariant`), `[system_time.addr(), system_time.addr() +
+    // size_of::<pv_clock_system_time>())` lies within `pv_clock.guest_ptr`'s mapped, writable,
+    // pinned, non-wrapping guest VMO mapping (not a Rust allocation) for the duration of the call,
+    // so the 4-byte `version` field at `offset_of!(pv_clock_system_time, version)` is in bounds,
+    // and no live `&mut` reference, shared non-`UnsafeCell` reference, or concurrent non-atomic
+    // Rust access aliases guest memory (see the module documentation).
+    unsafe {
+        guest_write_u32::<{ offset_of!(pv_clock_system_time, version) }>(
+            system_time,
+            pv_clock.version.wrapping_add(1),
+        );
+    }
     fence(Ordering::SeqCst);
     let now = current_mono_time().0 as u64;
     // SAFETY: `_rdtsc` is always safe to execute in ring 0 on x86_64.
     let tsc = unsafe { _rdtsc() };
     let flags = if pv_clock.is_stable { KVM_SYSTEM_TIME_STABLE } else { 0 };
-    // SAFETY: As above, the fields are within the mapping kept alive by `pv_clock.guest_ptr`.
-    // They are written unaligned because the guest controls the address of the structure. See
-    // the module documentation for concurrent accesses to guest memory.
+    // SAFETY: By `PvClockState::system_time`'s safety invariant, every written field of
+    // `pv_clock_system_time` (`tsc_mul`: 4 bytes, `tsc_shift`: 1 byte, `system_time`: 8 bytes,
+    // `tsc_timestamp`: 8 bytes, `flags`: 1 byte) at its `offset_of!` displacement from
+    // `system_time` lies within the mapped, writable, pinned, non-wrapping guest VMO mapping (not
+    // a Rust allocation) kept alive by `pv_clock.guest_ptr` for the duration of the call, and no
+    // live `&mut` reference, shared non-`UnsafeCell` reference, or concurrent non-atomic Rust
+    // access aliases guest memory (see the module documentation).
     unsafe {
-        (&raw mut (*system_time).tsc_mul).write_unaligned(tsc_mul);
-        (&raw mut (*system_time).tsc_shift).write_unaligned(tsc_shift);
-        (&raw mut (*system_time).system_time).write_unaligned(now);
-        (&raw mut (*system_time).tsc_timestamp).write_unaligned(tsc);
-        (&raw mut (*system_time).flags).write_unaligned(flags);
+        guest_write_u32::<{ offset_of!(pv_clock_system_time, tsc_mul) }>(system_time, tsc_mul);
+        guest_write_u8::<{ offset_of!(pv_clock_system_time, tsc_shift) }>(
+            system_time,
+            tsc_shift as u8,
+        );
+        guest_write_u64::<{ offset_of!(pv_clock_system_time, system_time) }>(system_time, now);
+        guest_write_u64::<{ offset_of!(pv_clock_system_time, tsc_timestamp) }>(system_time, tsc);
+        guest_write_u8::<{ offset_of!(pv_clock_system_time, flags) }>(system_time, flags);
     }
     fence(Ordering::SeqCst);
-    // SAFETY: As above, `guest_version` is valid for both reads and writes of a `u32` for the
-    // duration of the call.
-    unsafe { store_guest_version(guest_version, pv_clock.version.wrapping_add(2)) };
+    // SAFETY: As above, by `PvClockState::system_time`'s safety invariant, the 4-byte `version`
+    // field at `offset_of!(pv_clock_system_time, version)` from `system_time` lies within
+    // `pv_clock.guest_ptr`'s mapped, writable, pinned, non-wrapping guest VMO mapping (not a Rust
+    // allocation) for the duration of the call, and no live `&mut` reference, shared
+    // non-`UnsafeCell` reference, or concurrent non-atomic Rust access aliases guest memory (see
+    // the module documentation).
+    unsafe {
+        guest_write_u32::<{ offset_of!(pv_clock_system_time, version) }>(
+            system_time,
+            pv_clock.version.wrapping_add(2),
+        );
+    }
     pv_clock.version = pv_clock.version.wrapping_add(2);
 }
 
-/// Stores `value` to the guest-shared `version` field at `ptr`.
-///
-/// The store is atomic with relaxed ordering when `ptr` is suitably aligned. A guest that does not
-/// follow the KVM ABI's alignment requirement may place the field anywhere, in which case it is
-/// written unaligned, without atomicity guarantees towards the guest.
+/// Zeroes `len` bytes starting at `ptr` in guest memory via `rep stosb` outside the Rust abstract
+/// machine.
 ///
 /// # Safety
 ///
-/// `ptr` must be valid for both reads and writes of a `u32` for the duration of the call. It may
-/// point into guest memory that is accessed concurrently; see the module documentation.
-unsafe fn store_guest_version(ptr: *mut u32, value: u32) {
-    if ptr.is_aligned() {
-        // SAFETY: The caller guarantees `ptr` is valid for both reads and writes of a `u32` for
-        // the duration of the call, and it was just checked to be aligned. See the module
-        // documentation for concurrent accesses to guest memory.
-        let version = unsafe { AtomicU32::from_ptr(ptr) };
-        version.store(value, Ordering::Relaxed);
-    } else {
-        // A well-behaved guest follows the KVM ABI and aligns the structure.
-        core::hint::cold_path();
-        // SAFETY: The caller guarantees `ptr` is valid for writes; `write_unaligned` has no
-        // alignment requirement.
-        unsafe { ptr.write_unaligned(value) };
+/// The caller must ensure that for the duration of the call:
+///
+/// - The `len`-byte range `[ptr.addr(), ptr.addr() + len)` is mapped writable in the kernel
+///   address space with pinned backing pages (and does not wrap the address space).
+/// - If `ptr` targets a Rust allocation, `ptr` carries write provenance for
+///   `[ptr.addr(), ptr.addr() + len)`.
+/// - No live `&mut` reference (including `&mut UnsafeCell<_>` or `&mut Atomic*`), no live shared
+///   non-`UnsafeCell` reference, and no concurrent non-atomic Rust accesses alias
+///   `[ptr.addr(), ptr.addr() + len)`.
+#[inline]
+unsafe fn guest_zero_bytes(ptr: *mut u8, len: usize) {
+    // SAFETY: The caller guarantees `[ptr.addr(), ptr.addr() + len)` is mapped writable and pinned
+    // without address wraparound, carries write provenance if targeting a Rust allocation, and has
+    // no aliasing live `&mut` or shared non-`UnsafeCell` Rust reference and no concurrent
+    // non-atomic Rust accesses. `RFLAGS.DF == 0` holds on entry to inline `asm!` per the x86-64
+    // System V ABI and Rust's inline assembly rules. `rep stosb` writes `len` zero bytes (from
+    // `al`, zeroed via `eax = 0`) starting at `ptr` at arbitrary alignment (a no-op if `len == 0`)
+    // without touching the stack or `EFLAGS`. Omitting `nomem`, `readonly`, and `pure` marks the
+    // block as having arbitrary memory side effects outside the Rust abstract machine.
+    unsafe {
+        asm!(
+            "rep stosb",
+            inout("rdi") ptr => _,
+            inout("rcx") len => _,
+            in("eax") 0u32,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Writes `value` to guest memory at `base + OFFSET` via a single byte `mov` outside the Rust
+/// abstract machine.
+///
+/// # Safety
+///
+/// The caller must ensure that for the duration of the call:
+///
+/// - The 1-byte range `[base.addr() + OFFSET, base.addr() + OFFSET + 1)` is mapped writable in the
+///   kernel address space with pinned backing pages (and does not wrap the address space).
+/// - If `base` targets a Rust allocation, `base` carries write provenance for
+///   `[base.addr() + OFFSET, base.addr() + OFFSET + 1)`.
+/// - No live `&mut` reference (including `&mut UnsafeCell<_>` or `&mut Atomic*`), no live shared
+///   non-`UnsafeCell` reference, and no concurrent non-atomic Rust accesses alias
+///   `[base.addr() + OFFSET, base.addr() + OFFSET + 1)`.
+#[inline]
+unsafe fn guest_write_u8<const OFFSET: usize>(base: *mut u8, value: u8) {
+    const { assert!(OFFSET <= i32::MAX as usize) };
+    // SAFETY: The caller guarantees `[base.addr() + OFFSET, base.addr() + OFFSET + 1)` is mapped
+    // writable and pinned without address wraparound, carries write provenance if targeting a Rust
+    // allocation, and has no aliasing live `&mut` or shared non-`UnsafeCell` Rust reference and no
+    // concurrent non-atomic Rust accesses. `OFFSET` fits in an x86-64 signed 32-bit displacement
+    // (checked at compile time above). `mov byte ptr [base + off], val` writes 1 byte without
+    // touching the stack or `EFLAGS`, and omitting `nomem`, `readonly`, and `pure` marks the store
+    // as having memory side effects outside the Rust abstract machine.
+    unsafe {
+        asm!(
+            "mov byte ptr [{base} + {off}], {val}",
+            base = in(reg) base,
+            off = const OFFSET,
+            val = in(reg_byte) value,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Writes `value` to guest memory at `base + OFFSET` (arbitrary alignment) via a single 32-bit
+/// `mov` outside the Rust abstract machine.
+///
+/// On x86-64, a 32-bit `mov` store to a naturally 4-byte aligned address in write-back memory is
+/// guaranteed single-copy atomic (Intel SDM Vol. 3A 9.1.1 / AMD APM Vol. 2 7.3.1). When
+/// `base + OFFSET` is unaligned, the instruction performs an unaligned 32-bit store without
+/// trapping at CPL 0 and without atomicity guarantees towards the guest.
+///
+/// # Safety
+///
+/// The caller must ensure that for the duration of the call:
+///
+/// - The 4-byte range `[base.addr() + OFFSET, base.addr() + OFFSET + 4)` is mapped writable in the
+///   kernel address space with pinned backing pages (and does not wrap the address space).
+/// - If `base` targets a Rust allocation, `base` carries write provenance for
+///   `[base.addr() + OFFSET, base.addr() + OFFSET + 4)`.
+/// - No live `&mut` reference (including `&mut UnsafeCell<_>` or `&mut Atomic*`), no live shared
+///   non-`UnsafeCell` reference, and no concurrent non-atomic Rust accesses alias
+///   `[base.addr() + OFFSET, base.addr() + OFFSET + 4)`.
+#[inline]
+unsafe fn guest_write_u32<const OFFSET: usize>(base: *mut u8, value: u32) {
+    const { assert!(OFFSET <= i32::MAX as usize) };
+    // SAFETY: The caller guarantees `[base.addr() + OFFSET, base.addr() + OFFSET + 4)` is mapped
+    // writable and pinned without address wraparound, carries write provenance if targeting a Rust
+    // allocation, and has no aliasing live `&mut` or shared non-`UnsafeCell` Rust reference and no
+    // concurrent non-atomic Rust accesses. `OFFSET` fits in an x86-64 signed 32-bit displacement
+    // (checked at compile time above). `mov dword ptr [base + off], val` writes 4 bytes at
+    // arbitrary alignment at CPL 0 without touching the stack or `EFLAGS`, and omitting `nomem`,
+    // `readonly`, and `pure` marks the store as having memory side effects outside the Rust
+    // abstract machine.
+    unsafe {
+        asm!(
+            "mov dword ptr [{base} + {off}], {val:e}",
+            base = in(reg) base,
+            off = const OFFSET,
+            val = in(reg) value,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Writes `value` to guest memory at `base + OFFSET` (arbitrary alignment) via a single 64-bit
+/// `mov` outside the Rust abstract machine.
+///
+/// # Safety
+///
+/// The caller must ensure that for the duration of the call:
+///
+/// - The 8-byte range `[base.addr() + OFFSET, base.addr() + OFFSET + 8)` is mapped writable in the
+///   kernel address space with pinned backing pages (and does not wrap the address space).
+/// - If `base` targets a Rust allocation, `base` carries write provenance for
+///   `[base.addr() + OFFSET, base.addr() + OFFSET + 8)`.
+/// - No live `&mut` reference (including `&mut UnsafeCell<_>` or `&mut Atomic*`), no live shared
+///   non-`UnsafeCell` reference, and no concurrent non-atomic Rust accesses alias
+///   `[base.addr() + OFFSET, base.addr() + OFFSET + 8)`.
+#[inline]
+unsafe fn guest_write_u64<const OFFSET: usize>(base: *mut u8, value: u64) {
+    const { assert!(OFFSET <= i32::MAX as usize) };
+    // SAFETY: The caller guarantees `[base.addr() + OFFSET, base.addr() + OFFSET + 8)` is mapped
+    // writable and pinned without address wraparound, carries write provenance if targeting a Rust
+    // allocation, and has no aliasing live `&mut` or shared non-`UnsafeCell` Rust reference and no
+    // concurrent non-atomic Rust accesses. `OFFSET` fits in an x86-64 signed 32-bit displacement
+    // (checked at compile time above). `mov qword ptr [base + off], val` writes 8 bytes at
+    // arbitrary alignment at CPL 0 without touching the stack or `EFLAGS`, and omitting `nomem`,
+    // `readonly`, and `pure` marks the store as having memory side effects outside the Rust
+    // abstract machine.
+    unsafe {
+        asm!(
+            "mov qword ptr [{base} + {off}], {val}",
+            base = in(reg) base,
+            off = const OFFSET,
+            val = in(reg) value,
+            options(nostack, preserves_flags),
+        );
     }
 }
 
 /// Disables updates to guest system time.
 pub(super) fn pv_clock_stop_clock(pv_clock: &mut PvClockState) {
+    // Clear `system_time` before resetting `guest_ptr` to preserve its safety invariant.
     pv_clock.system_time = None;
     pv_clock.guest_ptr.reset();
 }
@@ -260,22 +421,28 @@ pub(super) fn pv_clock_populate_offset(
     if offset.is_null() {
         return Err(Status::INVALID_ARGS);
     }
-    // SAFETY: `offset` is non-null, so `guest_ptr` keeps `size_of::<PvClockOffset>()` writable
-    // bytes at it mapped and pinned until it is dropped. `PvClockOffset` is packed, so `offset`
-    // and its fields have no alignment requirement. See the module documentation for concurrent
-    // accesses to guest memory.
-    unsafe { ptr::write_bytes(offset, 0, 1) };
+    let offset = offset.cast::<u8>();
+    // SAFETY: `offset` is non-null, so per `GuestPtr::as_ptr`'s `# Safety-usable invariant`,
+    // `guest_ptr` keeps `[offset.addr(), offset.addr() + size_of::<PvClockOffset>())` mapped
+    // writable with pinned backing pages (without wrapping the address space) until `guest_ptr`
+    // is dropped. The mapping targets guest VMO memory (not a Rust allocation), and no live
+    // `&mut` reference, shared non-`UnsafeCell` reference, or concurrent non-atomic Rust access
+    // aliases it (see the module documentation).
+    unsafe { guest_zero_bytes(offset, size_of::<PvClockOffset>()) };
     // Zircon does not maintain a UTC or local time. We populate offset using the
     // only time available - time since the device was powered on.
     let time = current_boot_time().0;
     // SAFETY: `_rdtsc` is always safe to execute in ring 0 on x86_64.
     let tsc = unsafe { _rdtsc() };
-    // SAFETY: As above, the fields are within the mapping kept alive by `guest_ptr`, and are
-    // written unaligned because `PvClockOffset` is packed.
+    // SAFETY: As above, each 8-byte field of `PvClockOffset` (`sec`, `nsec`, `tsc`) at its
+    // `offset_of!` displacement from `offset` lies within the mapped, writable, pinned,
+    // non-wrapping guest VMO mapping (not a Rust allocation) kept alive by `guest_ptr` for the
+    // duration of the call, and no live `&mut` reference, shared non-`UnsafeCell` reference, or
+    // concurrent non-atomic Rust access aliases guest memory (see the module documentation).
     unsafe {
-        (&raw mut (*offset).sec).write_unaligned((time / zx_sec(1)) as u64);
-        (&raw mut (*offset).nsec).write_unaligned((time % zx_sec(1)) as u64);
-        (&raw mut (*offset).tsc).write_unaligned(tsc);
+        guest_write_u64::<{ offset_of!(PvClockOffset, sec) }>(offset, (time / zx_sec(1)) as u64);
+        guest_write_u64::<{ offset_of!(PvClockOffset, nsec) }>(offset, (time % zx_sec(1)) as u64);
+        guest_write_u64::<{ offset_of!(PvClockOffset, tsc) }>(offset, tsc);
     }
     Ok(())
 }
@@ -338,24 +505,71 @@ mod tests {
         }
     }
 
-    /// Verifies that `store_guest_version` writes exactly the `u32` at any alignment.
+    /// Verifies `guest_write_u8`/`u32`/`u64` and `guest_zero_bytes` at any byte alignment.
     #[test]
-    fn store_guest_version_any_alignment() {
-        // A guest may place the structure at any address.
+    fn guest_asm_write_helpers_any_alignment() {
+        // A guest may place PV clock structures at any byte address.
         #[repr(C, align(8))]
         struct Buffer([u8; 16]);
 
-        const VALUE: u32 = 0x1234_5678;
+        const VAL32: u32 = 0x1234_5678;
+        const VAL64: u64 = 0x0123_4567_89ab_cdef;
         for offset in 0..8 {
-            let mut buffer = Buffer([0xff; 16]);
-            let ptr = buffer.0.as_mut_ptr().wrapping_add(offset).cast::<u32>();
-            // SAFETY: `ptr` is within `buffer` with at least `size_of::<u32>()` bytes after it,
-            // and `buffer` is not otherwise accessed during the call, so `ptr` is valid for both
-            // reads and writes of a `u32` for the duration of the call.
-            unsafe { store_guest_version(ptr, VALUE) };
-            let mut expected = [0xff; 16];
-            expected[offset..offset + size_of::<u32>()].copy_from_slice(&VALUE.to_ne_bytes());
+            let mut buffer = Buffer([0xaa; 16]);
+            let mut expected = [0xaa; 16];
+
+            let ptr32 = buffer.0.as_mut_ptr().wrapping_add(offset);
+            // SAFETY: `ptr32` is derived from `buffer.0.as_mut_ptr()` (write provenance over the
+            // pinned 16-byte kernel stack buffer `buffer`), the 4-byte range
+            // `[ptr32.addr(), ptr32.addr() + 4)` stays in bounds without wraparound
+            // (`offset <= 7`), and no live `&` or `&mut` reference or concurrent non-atomic Rust
+            // access aliases `buffer` during the call (`buffer` is a thread-local stack variable).
+            unsafe { guest_write_u32::<0>(ptr32, VAL32) };
+            expected[offset..offset + size_of::<u32>()].copy_from_slice(&VAL32.to_ne_bytes());
+            expect_eq!(u128::from_ne_bytes(expected), u128::from_ne_bytes(buffer.0));
+
+            let ptr64 = buffer.0.as_mut_ptr().wrapping_add(offset);
+            // SAFETY: `ptr64` is derived from `buffer.0.as_mut_ptr()` (write provenance over the
+            // pinned 16-byte kernel stack buffer `buffer`), the 8-byte range
+            // `[ptr64.addr(), ptr64.addr() + 8)` stays in bounds without wraparound
+            // (`offset <= 7`), and no live `&` or `&mut` reference or concurrent non-atomic Rust
+            // access aliases `buffer` during the call (`buffer` is a thread-local stack variable).
+            unsafe { guest_write_u64::<0>(ptr64, VAL64) };
+            expected[offset..offset + size_of::<u64>()].copy_from_slice(&VAL64.to_ne_bytes());
+            expect_eq!(u128::from_ne_bytes(expected), u128::from_ne_bytes(buffer.0));
+
+            let byte_base = buffer.0.as_mut_ptr().wrapping_add(offset);
+            // SAFETY: `byte_base` is derived from `buffer.0.as_mut_ptr()` (write provenance over
+            // the pinned kernel stack buffer `buffer`), the 1-byte range
+            // `[byte_base.addr() + 8, byte_base.addr() + 9)` stays in bounds without wraparound
+            // (`offset + 8 < 16`), and no live `&` or `&mut` reference or concurrent non-atomic
+            // Rust access aliases `buffer` during the call (`buffer` is a thread-local stack
+            // variable).
+            unsafe { guest_write_u8::<8>(byte_base, 0x5c) };
+            expected[offset + 8] = 0x5c;
+            expect_eq!(u128::from_ne_bytes(expected), u128::from_ne_bytes(buffer.0));
+
+            let zero_ptr = buffer.0.as_mut_ptr().wrapping_add(offset);
+            // SAFETY: `zero_ptr` is derived from `buffer.0.as_mut_ptr()` (write provenance over
+            // the pinned 16-byte kernel stack buffer `buffer`),
+            // `[zero_ptr.addr(), zero_ptr.addr() + 5)` stays in bounds without wraparound
+            // (`offset + 5 <= 12 < 16`), and no live `&` or `&mut` reference or concurrent
+            // non-atomic Rust access aliases `buffer` during the call (`buffer` is a thread-local
+            // stack variable).
+            unsafe { guest_zero_bytes(zero_ptr, 5) };
+            expected[offset..offset + 5].fill(0);
             expect_eq!(u128::from_ne_bytes(expected), u128::from_ne_bytes(buffer.0));
         }
+
+        // Zero-length `guest_zero_bytes` must be a no-op.
+        let mut sentinel = Buffer([0x77; 16]);
+        let ptr = sentinel.0.as_mut_ptr();
+        // SAFETY: `ptr` is derived from `sentinel.0.as_mut_ptr()` (write provenance over the
+        // pinned kernel stack buffer `sentinel`), `[ptr.addr(), ptr.addr() + 0)` is an empty
+        // in-bounds range without wraparound, and no live `&` or `&mut` reference or concurrent
+        // non-atomic Rust access aliases `sentinel` during the call (`sentinel` is a thread-local
+        // stack variable).
+        unsafe { guest_zero_bytes(ptr, 0) };
+        expect_eq!(u128::from_ne_bytes([0x77; 16]), u128::from_ne_bytes(sentinel.0));
     }
 }

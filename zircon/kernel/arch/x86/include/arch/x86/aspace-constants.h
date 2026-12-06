@@ -80,6 +80,7 @@ constexpr uint64_t kX86MmuLargePatUncachable = X86_MMU_LARGE_PAT_UNCACHABLE;
 constexpr uint64_t kX86MmuLargePatWriteCombining = X86_MMU_LARGE_PAT_WRITE_COMBINING;
 constexpr uint64_t kX86MmuLargePatMask = X86_MMU_LARGE_PAT_MASK;
 
+constexpr uint64_t kX86PdptAddrMask = X86_PDPT_ADDR_MASK;
 constexpr uint64_t kX86PgFrame = X86_PG_FRAME;
 constexpr uint64_t kX86LargePageFrame = X86_LARGE_PAGE_FRAME;
 constexpr uint64_t kX86HugePageFrame = X86_HUGE_PAGE_FRAME;

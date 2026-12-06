@@ -64,7 +64,7 @@ pub(super) enum GuestBackend {
 ///   allocated 4-KiB MSR bitmaps page, until `Guest` is dropped.
 /// - When `backend` is `GuestBackend::Svm(svm)`: every CPU supports SVM
 ///   (`x86_feature_test(X86_FEATURE_SVM)`) with verified [`SvmInfo`] (`revision >= 1`,
-///   `nasid >= 2`, `NP`, `NRIPS`, `DecodeAssists`), and `svm` holds an active reference on the
+///   `nasid >= 2`, `NP`, `NRIPS`), and `svm` holds an active reference on the
 ///   per-CPU SVM state (`EFER.SVME`, `VM_HSAVE_PA`, and per-CPU host VMCB pages active on all
 ///   online CPUs, assuming no CPU hotplug while guests are active), and owns allocated 12-KiB IOPM
 ///   and 8-KiB MSRPM pages, until `Guest` is dropped.

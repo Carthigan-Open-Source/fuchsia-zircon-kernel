@@ -96,6 +96,8 @@ zr::static_assert!(page::SIZE == 4096);
 
 /// Number of entries per x86-64 page table page.
 pub const NO_OF_PT_ENTRIES: usize = aspace_bindings::kX86NoOfPtEntries;
+/// Bit shift of the Page Map Level 4 (PML4) level.
+pub const PML4_SHIFT: usize = aspace_bindings::kX86Pml4Shift;
 /// Bit shift of the Page Directory Pointer (PDP) level.
 pub const PDP_SHIFT: usize = aspace_bindings::kX86PdpShift;
 /// Bit shift of the Page Directory (PD) level.
@@ -106,7 +108,7 @@ pub const PT_SHIFT: usize = aspace_bindings::kX86PtShift;
 pub const ADDR_OFFSET: usize = aspace_bindings::kX86AddrOffset;
 
 /// Page table entry present bit (`P`).
-pub(super) const X86_MMU_PG_P: u64 = aspace_bindings::kX86MmuPgP;
+pub const X86_MMU_PG_P: u64 = aspace_bindings::kX86MmuPgP;
 /// Page table entry read/write bit (`R/W`).
 pub const X86_MMU_PG_RW: u64 = aspace_bindings::kX86MmuPgRw;
 /// Page table entry user/supervisor bit (`U/S`).
@@ -116,7 +118,7 @@ pub(super) const X86_MMU_PG_A: u64 = aspace_bindings::kX86MmuPgA;
 /// Page table entry dirty bit (`D`).
 pub(super) const X86_MMU_PG_D: u64 = aspace_bindings::kX86MmuPgD;
 /// Page table entry page size bit (`PS`).
-pub(super) const X86_MMU_PG_PS: u64 = aspace_bindings::kX86MmuPgPs;
+pub const X86_MMU_PG_PS: u64 = aspace_bindings::kX86MmuPgPs;
 /// Page table entry PAT bit for 4 KiB PTEs.
 const X86_MMU_PG_PTE_PAT: u64 = aspace_bindings::kX86MmuPgPtePat;
 /// Page table entry PAT bit for large/huge pages.
@@ -129,12 +131,14 @@ pub const X86_MMU_PG_NX: u64 = aspace_bindings::kX86MmuPgNx;
 pub const X86_FLAGS_MASK: u64 = aspace_bindings::kX86FlagsMask;
 /// Bitmask of x86-64 large-page entry flag bits (including the large PAT bit).
 pub(super) const X86_LARGE_FLAGS_MASK: u64 = aspace_bindings::kX86LargeFlagsMask;
+/// Physical address mask for 32-bit PAE `CR3` (32-byte aligned PDPT base).
+pub const X86_PDPT_ADDR_MASK: u64 = aspace_bindings::kX86PdptAddrMask;
 /// Physical frame mask for 4 KiB pages and non-terminal page table entries.
-pub(super) const X86_PG_FRAME: u64 = aspace_bindings::kX86PgFrame;
+pub const X86_PG_FRAME: u64 = aspace_bindings::kX86PgFrame;
 /// Physical frame mask for 2 MiB large page entries.
-pub(super) const X86_LARGE_PAGE_FRAME: u64 = aspace_bindings::kX86LargePageFrame;
+pub const X86_LARGE_PAGE_FRAME: u64 = aspace_bindings::kX86LargePageFrame;
 /// Physical frame mask for 1 GiB huge page entries.
-pub(super) const X86_HUGE_PAGE_FRAME: u64 = aspace_bindings::kX86HugePageFrame;
+pub const X86_HUGE_PAGE_FRAME: u64 = aspace_bindings::kX86HugePageFrame;
 
 /// PTE PAT selector for write-back memory.
 const X86_MMU_PTE_PAT_WRITEBACK: u64 = aspace_bindings::kX86MmuPtePatWriteback;
@@ -2882,8 +2886,6 @@ mod tests {
 
     /// One gibibyte in bytes.
     const GB: usize = 1024 * 1024 * 1024;
-    /// Bit shift of the PML4 page table level.
-    const PML4_SHIFT: usize = aspace_bindings::kX86Pml4Shift;
 
     /// Four x86-64 page table hierarchy levels ordered from root to leaf.
     const WALK_LEVELS: [PageTableLevel; 4] =

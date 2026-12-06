@@ -230,6 +230,12 @@ pub trait VmObjectInterface: sealed::Sealed {
     ///
     /// Reads `data.len()` bytes from the VMO at `offset` into `data`.
     /// Returns a slice of initialized bytes on success.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Because this trait is sealed, when this returns `Ok(slice)`, all `data.len()` bytes of
+    /// `data` have been initialized in place (no short reads) and `slice.len() == data.len()`,
+    /// referencing `data` in place.
     fn read<'a>(
         &self,
         _offset: u64,
