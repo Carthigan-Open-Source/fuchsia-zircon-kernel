@@ -204,8 +204,9 @@ impl PendingTlbInvalidationItem {
 pub(super) struct PendingTlbInvalidation {
     /// If true, ignore `items` and perform a full invalidation for this context.
     pub(super) full_shootdown: bool,
-    /// If true, at least one enqueued entry was for a global page.
-    pub(super) contains_global: bool,
+    /// If true, at least one enqueued entry did not have the global bit set (e.g., an intermediate
+    /// paging-structure entry).
+    pub(super) contains_non_global: bool,
     /// Number of valid elements in `items`.
     count: u32,
     /// List of addresses queued for invalidation.
@@ -220,14 +221,14 @@ impl PendingTlbInvalidation {
     const MAX_ITEMS: usize = 32;
 
     /// Initializes a [`PendingTlbInvalidation`] in place without zeroing the `items` array.
-    fn init() -> impl PinInit<Self> {
+    pub(super) fn init() -> impl PinInit<Self> {
         // SAFETY: `pin_init_from_closure` guarantees `slot` is valid and properly aligned for
         // `Self`. Writing the three metadata fields initializes all required fields; `items` is an
         // array of `MaybeUninit`, which is valid uninitialized.
         unsafe {
             pin_init_from_closure(|slot: *mut Self| {
                 (&raw mut (*slot).full_shootdown).write(false);
-                (&raw mut (*slot).contains_global).write(false);
+                (&raw mut (*slot).contains_non_global).write(false);
                 (&raw mut (*slot).count).write(0);
                 Ok(())
             })
@@ -249,9 +250,9 @@ impl PendingTlbInvalidation {
 
     /// Add address `v`, translated at depth `level`, to the set of addresses to be invalidated.
     /// `is_global_page` should be true iff this page was mapped with the global bit set.
-    fn enqueue(&mut self, v: VAddr, level: PageTableLevel, is_global_page: bool) {
-        if is_global_page {
-            self.contains_global = true;
+    pub(super) fn enqueue(&mut self, v: VAddr, level: PageTableLevel, is_global_page: bool) {
+        if !is_global_page {
+            self.contains_non_global = true;
         }
 
         // We mark Pml4L entries as full shootdowns, since it's going to be
@@ -269,10 +270,10 @@ impl PendingTlbInvalidation {
     }
 
     /// Clear the list of pending invalidations.
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.count = 0;
         self.full_shootdown = false;
-        self.contains_global = false;
+        self.contains_non_global = false;
     }
 }
 
@@ -688,6 +689,19 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     #[inline]
     pub(super) fn policy(&self) -> &T {
         &self.policy
+    }
+
+    /// Acquires `self.lock` for the duration of `f` in unit tests.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// `self.lock` is held exclusively for the entire execution of `f`.
+    #[cfg(ktest)]
+    pub(super) fn with_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        ksync::lock!(
+            let _guard = self.lock_lock_policy_with::<MutexOrderedPolicy>(self.lock_order())
+        );
+        f()
     }
 
     /// Returns the physical address of the root page table, or `PAddr(0)` if uninitialized or
@@ -3351,7 +3365,7 @@ mod tests {
     struct TestSplitPolicy {
         last_count: AtomicU32,
         last_full_shootdown: AtomicBool,
-        last_contains_global: AtomicBool,
+        last_contains_non_global: AtomicBool,
     }
 
     impl TestSplitPolicy {
@@ -3359,7 +3373,7 @@ mod tests {
             Self {
                 last_count: AtomicU32::new(0),
                 last_full_shootdown: AtomicBool::new(false),
-                last_contains_global: AtomicBool::new(false),
+                last_contains_non_global: AtomicBool::new(false),
             }
         }
     }
@@ -3423,7 +3437,7 @@ mod tests {
             // Relaxed suffices: single-threaded unit test reads these fields after the call.
             self.last_count.store(pending.count(), Ordering::Relaxed);
             self.last_full_shootdown.store(pending.full_shootdown, Ordering::Relaxed);
-            self.last_contains_global.store(pending.contains_global, Ordering::Relaxed);
+            self.last_contains_non_global.store(pending.contains_non_global, Ordering::Relaxed);
         }
 
         fn pt_flags_to_mmu_flags(&self, flags: PtFlags, _level: PageTableLevel) -> ArchMmuFlags {
@@ -3499,7 +3513,7 @@ mod tests {
         });
         expect_eq!(0u32, pt.policy().last_count.load(Ordering::Relaxed));
         expect_false!(pt.policy().last_full_shootdown.load(Ordering::Relaxed));
-        expect_false!(pt.policy().last_contains_global.load(Ordering::Relaxed));
+        expect_false!(pt.policy().last_contains_non_global.load(Ordering::Relaxed));
         expect_eq!(3usize, pt.pages.load(Ordering::Relaxed));
 
         // Protect just the first 4 KiB page to split the 2 MiB large page into a freshly allocated
@@ -3512,7 +3526,7 @@ mod tests {
         // updated `PtL` entry 0 (no spurious invalidations or full shootdown from sentinels).
         expect_eq!(2u32, pt.policy().last_count.load(Ordering::Relaxed));
         expect_false!(pt.policy().last_full_shootdown.load(Ordering::Relaxed));
-        expect_false!(pt.policy().last_contains_global.load(Ordering::Relaxed));
+        expect_true!(pt.policy().last_contains_non_global.load(Ordering::Relaxed));
         expect_eq!(4usize, pt.pages.load(Ordering::Relaxed));
 
         for i in 0..NO_OF_PT_ENTRIES {
@@ -3605,7 +3619,7 @@ mod tests {
         expect_false!(aspace.is_valid_vaddr(VAddr(usize::MAX)));
     }
 
-    /// Verifies `PendingTlbInvalidation` encoding, global tracking, `Pml4L`, and overflow.
+    /// Verifies `PendingTlbInvalidation` encoding, non-global tracking, `Pml4L`, and overflow.
     #[test]
     fn pending_tlb_invalidation_enqueue() {
         stack_pin_init!(let tlb = PendingTlbInvalidation::init());
@@ -3614,57 +3628,57 @@ mod tests {
         let low_addr = VAddr(0x0000_1234_5678_9000);
         let high_addr = VAddr(0xffff_ff80_1234_5000);
 
-        tlb.enqueue(low_addr, PageTableLevel::PtL, false);
+        tlb.enqueue(high_addr, PageTableLevel::PdL, true);
         expect_eq!(1u32, tlb.count());
         expect_false!(tlb.full_shootdown);
-        expect_false!(tlb.contains_global);
-        expect_eq!(low_addr.0, tlb.items()[0].addr().0);
-        expect_eq!(PageTableLevel::PtL as u8, tlb.items()[0].page_level());
-        expect_false!(tlb.items()[0].is_global());
+        expect_false!(tlb.contains_non_global);
+        expect_eq!(high_addr.0, tlb.items()[0].addr().0);
+        expect_eq!(PageTableLevel::PdL as u8, tlb.items()[0].page_level());
+        expect_true!(tlb.items()[0].is_global());
 
-        tlb.enqueue(high_addr, PageTableLevel::PdL, true);
+        tlb.enqueue(low_addr, PageTableLevel::PtL, false);
         expect_eq!(2u32, tlb.count());
         expect_false!(tlb.full_shootdown);
-        expect_true!(tlb.contains_global);
-        expect_eq!(high_addr.0, tlb.items()[1].addr().0);
-        expect_eq!(PageTableLevel::PdL as u8, tlb.items()[1].page_level());
-        expect_true!(tlb.items()[1].is_global());
+        expect_true!(tlb.contains_non_global);
+        expect_eq!(low_addr.0, tlb.items()[1].addr().0);
+        expect_eq!(PageTableLevel::PtL as u8, tlb.items()[1].page_level());
+        expect_false!(tlb.items()[1].is_global());
 
         // `Pml4L` promotes immediately to a full shootdown without adding an item.
         tlb.enqueue(VAddr(0x0000_0080_0000_0000), PageTableLevel::Pml4L, false);
         expect_eq!(2u32, tlb.count());
         expect_true!(tlb.full_shootdown);
-        expect_true!(tlb.contains_global);
+        expect_true!(tlb.contains_non_global);
 
         tlb.clear();
         expect_eq!(0u32, tlb.count());
         expect_false!(tlb.full_shootdown);
-        expect_false!(tlb.contains_global);
+        expect_false!(tlb.contains_non_global);
 
-        // `Pml4L` on a fresh batch still sets both `full_shootdown` and `contains_global`.
-        tlb.enqueue(high_addr, PageTableLevel::Pml4L, true);
+        // `Pml4L` on a fresh batch sets `full_shootdown` (and `contains_non_global` if non-global).
+        tlb.enqueue(high_addr, PageTableLevel::Pml4L, false);
         expect_eq!(0u32, tlb.count());
         expect_true!(tlb.full_shootdown);
-        expect_true!(tlb.contains_global);
+        expect_true!(tlb.contains_non_global);
 
         // Filling up to `MAX_ITEMS` does not trigger a full shootdown; the next item overflows.
         tlb.clear();
         for i in 0..PendingTlbInvalidation::MAX_ITEMS {
-            tlb.enqueue(VAddr((i + 1) * page::SIZE), PageTableLevel::PtL, false);
+            tlb.enqueue(VAddr((i + 1) * page::SIZE), PageTableLevel::PtL, true);
         }
         expect_eq!(PendingTlbInvalidation::MAX_ITEMS as u32, tlb.count());
         expect_false!(tlb.full_shootdown);
-        expect_false!(tlb.contains_global);
+        expect_false!(tlb.contains_non_global);
         expect_eq!(page::SIZE, tlb.items()[0].addr().0);
         expect_eq!(
             PendingTlbInvalidation::MAX_ITEMS * page::SIZE,
             tlb.items()[PendingTlbInvalidation::MAX_ITEMS - 1].addr().0
         );
 
-        tlb.enqueue(high_addr, PageTableLevel::PtL, true);
+        tlb.enqueue(low_addr, PageTableLevel::PtL, false);
         expect_eq!(PendingTlbInvalidation::MAX_ITEMS as u32, tlb.count());
         expect_true!(tlb.full_shootdown);
-        expect_true!(tlb.contains_global);
+        expect_true!(tlb.contains_non_global);
 
         tlb.clear();
     }

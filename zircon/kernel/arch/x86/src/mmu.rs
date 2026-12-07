@@ -10,7 +10,7 @@ use core::marker::{PhantomData, PhantomPinned};
 use core::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering, fence};
 
 use debug::{ltracef, ltracef_level};
 use id_allocator::IdAllocator;
@@ -36,8 +36,8 @@ use super::ioport::{IoBitmap, clear_tss_io_bitmap, set_tss_io_bitmap};
 use super::mmu_mem_types::mmu_mem_type_init;
 use super::mp::arch_curr_cpu_num;
 use super::page_tables::{
-    IntermediatePtFlags, PageTableLevel, PageTablePolicy, PendingTlbInvalidation, PtFlags,
-    X86PageTable, X86PageTableLockClass,
+    IntermediatePtFlags, PageTableLevel, PageTablePolicy, PendingTlbInvalidation,
+    PendingTlbInvalidationItem, PtFlags, X86PageTable, X86PageTableLockClass,
 };
 use super::registers::{X86_EFER_NXE, X86_MSR_IA32_EFER};
 use super::vm::is_vaddr_canonical;
@@ -548,15 +548,392 @@ fn panic_unreachable_supports_page_size() -> ! {
     panic!("Unreachable case in supports_page_size");
 }
 
+/// Concrete per-CPU target for a single PCID-tagged user or unified address space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PcidTarget {
+    /// PCID (`< 4096`) assigned to the target address space.
+    pcid: u16,
+    /// Physical address of the target address space's root PML4 table.
+    root_phys: PAddr,
+    /// CPUs that were active (or racing entry) and therefore not marked dirty.
+    cpu_mask: cpu_mask_t,
+}
+
+/// Resolved per-CPU hardware invalidation action executed inside `mp::sync_exec`.
+///
+/// Flat variants avoid nested scope switches, keep `CR3.read()` off full-flush paths, and pack
+/// within 48 bytes without niche bit-slicing so `tlb_invalidate_impl` stays within a 48-byte
+/// SafeStack frame.
+#[derive(Clone, Copy)]
+enum ShootdownAction<'a> {
+    /// Full kernel shootdown across all PCIDs including globals (`INVPCID` mode 2 / `CR4.PGE`).
+    KernelFullGlobal,
+    /// Kernel per-address shootdown (`INVLPG` per item).
+    KernelItems(&'a [PendingTlbInvalidationItem]),
+    /// Full non-global shootdown across all PCIDs (`INVPCID` mode 3 / `CR3` reload).
+    AllNonGlobal,
+    /// Full user/restricted shootdown with PCID + INVPCID enabled (`unified_mask == 0` if none).
+    UserPcidFull {
+        primary_mask: cpu_mask_t,
+        unified_mask: cpu_mask_t,
+        primary_pcid: u16,
+        unified_pcid: u16,
+    },
+    /// Per-address user/restricted shootdown with PCID + INVPCID enabled (`unified_mask == 0` if
+    /// none).
+    UserPcidItems {
+        primary_root: PAddr,
+        unified_root: PAddr,
+        items: &'a [PendingTlbInvalidationItem],
+        primary_mask: cpu_mask_t,
+        unified_mask: cpu_mask_t,
+        primary_pcid: u16,
+        unified_pcid: u16,
+    },
+    /// Full user/restricted shootdown with PCID disabled (`unified_phys == PAddr(0)` if none).
+    UserNoPcidFull { root_phys: PAddr, unified_phys: PAddr },
+    /// Per-address user/restricted shootdown with PCID disabled (`unified_phys == PAddr(0)` if
+    /// none).
+    UserNoPcidItems {
+        root_phys: PAddr,
+        unified_phys: PAddr,
+        items: &'a [PendingTlbInvalidationItem],
+    },
+}
+
+zr::static_assert!(size_of::<ShootdownAction<'_>>() <= 48);
+
+/// Initiator-computed cross-CPU TLB shootdown plan.
+#[derive(Clone, Copy)]
+struct ShootdownPlan<'a> {
+    target: MpIpiTarget,
+    mask: cpu_mask_t,
+    action: ShootdownAction<'a>,
+}
+
+/// Panics if a `Pml4L` entry was unexpectedly queued as an individual invalidation item.
+#[cold]
+#[inline(never)]
+fn panic_unexpected_pml4_item(raw_level: u8) -> ! {
+    match PageTableLevel::from_u8(raw_level) {
+        PageTableLevel::Pml4L => panic!("Pml4L invld found; should not be here"),
+        PageTableLevel::PdpL | PageTableLevel::PdL | PageTableLevel::PtL => unreachable!(),
+    }
+}
+
+/// Validates that an individual invalidation item is not at `Pml4L`.
+#[inline]
+fn assert_non_pml4_item(item: &PendingTlbInvalidationItem) {
+    let raw_level = item.page_level();
+    if raw_level > PageTableLevel::PdpL as u8 {
+        core::hint::cold_path();
+        panic_unexpected_pml4_item(raw_level);
+    }
+}
+
+/// Invalidates `items` for a single PCID target on the current CPU, choosing a tight `invlpg` loop
+/// when `root_phys` matches `current_root_ptable` and a tight `invpcid_va_pcid` loop otherwise.
+///
+/// # Safety
+///
+/// The caller must ensure CPL is 0, `INVPCID` is supported, `CR4.PCIDE == 1`, `pcid < 4096`, and
+/// every queued address in `items` is canonical.
+#[inline]
+unsafe fn flush_pcid_items(
+    root_phys: PAddr,
+    pcid: u16,
+    current_root_ptable: PAddr,
+    items: &[PendingTlbInvalidationItem],
+) {
+    if root_phys == current_root_ptable {
+        for item in items {
+            assert_non_pml4_item(item);
+            // SAFETY: Caller guarantees CPL 0.
+            unsafe { invlpg(item.addr().0) };
+        }
+    } else {
+        for item in items {
+            assert_non_pml4_item(item);
+            // SAFETY: Caller guarantees CPL 0, `INVPCID` support, `CR4.PCIDE == 1`, `pcid < 4096`,
+            // and canonical `item.addr()`.
+            unsafe { invpcid_va_pcid(item.addr().0, pcid) };
+        }
+    }
+}
+
+/// Computes the active CPU mask for a user or unified aspace under PCID and marks all other CPUs
+/// dirty using the double-read `SeqCst` protocol so inactive CPUs flush on their next switch in.
+///
+/// # Safety-usable invariant
+///
+/// On return:
+///
+/// - `returned.pcid == aspace.pcid()` and `returned.root_phys == root_phys`.
+/// - Every CPU bit absent from `returned.cpu_mask` was marked dirty in `aspace.pcid_dirty_cpus`
+///   with `Ordering::SeqCst` before the second `aspace.active_cpus()` load, so skipping
+///   `mp::sync_exec` for CPUs outside `returned.cpu_mask` cannot leave stale translations on
+///   inactive CPUs.
+fn prepare_pcid_target(aspace: &X86ArchVmAspace, root_phys: PAddr) -> PcidTarget {
+    let pcid = aspace.pcid();
+    // Only the kernel aspace uses PCID 0, and `MmuPolicy::Kernel` always broadcasts to all CPUs.
+    debug_assert!(pcid != MMU_X86_UNUSED_PCID && pcid < 4096);
+
+    // Mark all CPUs not currently active as dirty so they flush this PCID on their next context
+    // switch into `aspace`.
+    let initial = aspace.active_cpus();
+    aspace.mark_pcid_dirty_cpus(!initial);
+
+    // Re-read `active_cpus` to catch any CPU that became active after reading `initial` and before
+    // `mark_pcid_dirty_cpus` became visible. We may both IPI a racing CPU and leave its dirty bit
+    // set, which is harmless and rare. Any CPU that entered and exited in this window still has its
+    // dirty bit set and will flush on next entry.
+    let cpu_mask = initial | aspace.active_cpus();
+    PcidTarget { pcid, root_phys, cpu_mask }
+}
+
+impl ShootdownAction<'_> {
+    /// Executes this invalidation action on the current CPU.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - The current privilege level is CPL 0, interrupts are disabled (`ints_disabled()`),
+    ///   `%gs.base` is initialized, `feature::early_init_percpu` has completed, and `CR4.PGE == 1`.
+    /// - If `self` is `Self::UserPcidFull` or `Self::UserPcidItems`, `INVPCID` is supported,
+    ///   `CR4.PCIDE == 1`, `primary_pcid < 4096`, and whenever `unified_mask != 0`,
+    ///   `unified_pcid < 4096`.
+    /// - Every queued item address is canonical.
+    #[inline]
+    unsafe fn execute_local(&self) {
+        debug_assert!(crate::arch_rs::ints_disabled());
+        TLB_INVALIDATIONS_RECEIVED.add(1);
+
+        match *self {
+            Self::KernelFullGlobal => {
+                TLB_INVALIDATIONS_FULL_GLOBAL_RECEIVED.add(1);
+                // SAFETY: Caller guarantees CPL 0, interrupts disabled, `early_init_percpu`
+                // completed, and `CR4.PGE == 1`.
+                unsafe { tlb_global_invalidate() };
+            }
+            Self::KernelItems(items) => {
+                for item in items {
+                    assert_non_pml4_item(item);
+                    // SAFETY: Caller guarantees CPL 0.
+                    unsafe { invlpg(item.addr().0) };
+                }
+            }
+            Self::AllNonGlobal => {
+                TLB_INVALIDATIONS_FULL_NONGLOBAL_RECEIVED.add(1);
+                // SAFETY: Caller guarantees CPL 0, interrupts disabled, and `early_init_percpu`
+                // completed.
+                unsafe { tlb_nonglobal_invalidate(MMU_X86_UNUSED_PCID) };
+            }
+            Self::UserPcidFull { primary_mask, unified_mask, primary_pcid, unified_pcid } => {
+                let curr_cpu_bit = cpu_num_to_mask(arch_curr_cpu_num());
+                TLB_INVALIDATIONS_FULL_NONGLOBAL_RECEIVED.add(1);
+                if (curr_cpu_bit & primary_mask) != 0 {
+                    // SAFETY: Caller guarantees CPL 0, `INVPCID` support, `CR4.PCIDE == 1`, and
+                    // `primary_pcid < 4096`.
+                    unsafe { invpcid_pcid_all(primary_pcid) };
+                }
+                if (curr_cpu_bit & unified_mask) != 0 {
+                    // SAFETY: `unified_mask != 0`, so caller guarantees CPL 0, `INVPCID` support,
+                    // `CR4.PCIDE == 1`, and `unified_pcid < 4096`.
+                    unsafe { invpcid_pcid_all(unified_pcid) };
+                }
+            }
+            Self::UserPcidItems {
+                primary_root,
+                unified_root,
+                items,
+                primary_mask,
+                unified_mask,
+                primary_pcid,
+                unified_pcid,
+            } => {
+                let current_root_ptable = PAddr(CR3.read().base() as usize);
+                let curr_cpu_bit = cpu_num_to_mask(arch_curr_cpu_num());
+                if (curr_cpu_bit & primary_mask) != 0 {
+                    // SAFETY: Caller guarantees CPL 0, `INVPCID` support, `CR4.PCIDE == 1`,
+                    // `primary_pcid < 4096`, and canonical item addresses.
+                    unsafe {
+                        flush_pcid_items(primary_root, primary_pcid, current_root_ptable, items);
+                    }
+                }
+                if (curr_cpu_bit & unified_mask) != 0 {
+                    // SAFETY: `unified_mask != 0`, so caller guarantees CPL 0, `INVPCID` support,
+                    // `CR4.PCIDE == 1`, `unified_pcid < 4096`, and canonical item addresses.
+                    unsafe {
+                        flush_pcid_items(unified_root, unified_pcid, current_root_ptable, items);
+                    }
+                }
+            }
+            Self::UserNoPcidFull { root_phys, unified_phys } => {
+                let current_root_ptable = PAddr(CR3.read().base() as usize);
+                if root_phys != current_root_ptable && unified_phys != current_root_ptable {
+                    core::hint::cold_path();
+                    TLB_INVALIDATIONS_RECEIVED_INVALID.add(1);
+                    return;
+                }
+                TLB_INVALIDATIONS_FULL_NONGLOBAL_RECEIVED.add(1);
+                // SAFETY: Caller guarantees CPL 0, interrupts disabled, and `early_init_percpu`
+                // completed.
+                unsafe { tlb_nonglobal_invalidate(MMU_X86_UNUSED_PCID) };
+            }
+            Self::UserNoPcidItems { root_phys, unified_phys, items } => {
+                let current_root_ptable = PAddr(CR3.read().base() as usize);
+                if root_phys != current_root_ptable && unified_phys != current_root_ptable {
+                    core::hint::cold_path();
+                    TLB_INVALIDATIONS_RECEIVED_INVALID.add(1);
+                    return;
+                }
+                for item in items {
+                    assert_non_pml4_item(item);
+                    // SAFETY: Caller guarantees CPL 0.
+                    unsafe { invlpg(item.addr().0) };
+                }
+            }
+        }
+    }
+}
+
 /// Policy for standard x86-64 CPU page tables.
-struct MmuPolicy {
-    /// If true, all mappings will have the global bit set.
-    use_global_mappings: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MmuPolicy {
+    /// Kernel address space: terminal mappings have the Global (`G`) bit set and upper-half PML4
+    /// entries are aliased into every user address space.
+    Kernel,
+    /// User address space (independent, shared, restricted, or unified): non-global mappings.
+    User,
 }
 
 impl MmuPolicy {
-    fn new(use_global_mappings: bool) -> Self {
-        Self { use_global_mappings }
+    #[inline]
+    fn from_use_global(use_global_mappings: bool) -> Self {
+        if use_global_mappings { Self::Kernel } else { Self::User }
+    }
+
+    /// Computes the cross-CPU shootdown plan for `pending`, updating lazy `pcid_dirty_cpus` masks
+    /// for inactive CPUs when PCID is enabled. Returns `None` if no CPUs need an IPI.
+    ///
+    /// # Safety
+    ///
+    /// Caller must hold `pt.lock` and guarantee `pt` is initialized with `pt.ctx()` pointing to a
+    /// live `X86ArchVmAspace` (and, if `pt.is_restricted()`, any associated unified page table's
+    /// `ctx()` pointing to a live `X86ArchVmAspace` kept alive while `pt.lock` is held).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When returning `Some(plan)`:
+    ///
+    /// - `plan.target` is either `MpIpiTarget::All` or `MpIpiTarget::Mask` (never
+    ///   `MpIpiTarget::AllButLocal`).
+    /// - If `plan.action` is `ShootdownAction::UserPcidFull` or `ShootdownAction::UserPcidItems`,
+    ///   `feature::x86_feature_pcid_enabled()` is true, `primary_pcid` was read from `pt.ctx()`,
+    ///   and whenever `unified_mask != 0`, `unified_pcid` was read from its unified aspace.
+    /// - Any item slice inside `plan.action` comes directly from `pending.items()`.
+    #[inline(always)]
+    unsafe fn plan_shootdown<'a>(
+        &self,
+        pt: &X86PageTable<Self>,
+        pending: &'a PendingTlbInvalidation,
+    ) -> Option<ShootdownPlan<'a>> {
+        if *self == Self::Kernel {
+            // Kernel upper-half PML4 entries are aliased into every address space, including
+            // non-global intermediate paging structures (e.g., during OOM map rollback). Always
+            // broadcast to all CPUs rather than checking `active_cpus()`. Under `CR4.PCIDE == 1`,
+            // `INVLPG` only flushes paging-structure caches for the current PCID, so non-global
+            // kernel intermediate unlinks must promote to a full global shootdown across all
+            // PCIDs.
+            let action = if pending.full_shootdown
+                || (feature::x86_feature_pcid_enabled() && pending.contains_non_global)
+            {
+                ShootdownAction::KernelFullGlobal
+            } else {
+                ShootdownAction::KernelItems(pending.items())
+            };
+            return Some(ShootdownPlan { target: MpIpiTarget::All, mask: 0, action });
+        }
+
+        if pt.is_shared() {
+            // We must broadcast to all CPUs for shared aspaces because `active_cpus` does not
+            // reflect CPUs running unified aspaces that alias these shared mappings.
+            // TODO(https://fxbug.dev/319324081): Replace this global broadcast for shared aspaces
+            // with a more targeted one once shared aspaces track the CPUs they run on.
+            return Some(ShootdownPlan {
+                target: MpIpiTarget::All,
+                mask: 0,
+                action: ShootdownAction::AllNonGlobal,
+            });
+        }
+
+        // SAFETY: Caller guarantees `pt` is initialized with `pt.ctx()` pointing to a live
+        // `X86ArchVmAspace` for the duration of this call.
+        let aspace = unsafe { &*pt.ctx() };
+        let root_phys = pt.phys();
+        let unified = if pt.is_restricted()
+            // SAFETY: `pt.is_restricted()` holds and caller guarantees `pt.lock` is held.
+            && let Some(unified_pt) = unsafe { pt.unified_pt_locked() }
+        {
+            // SAFETY: Caller guarantees `unified_pt` and its `ctx()` remain live while `pt.lock`
+            // is held.
+            Some((unsafe { &*unified_pt.ctx() }, unified_pt.phys()))
+        } else {
+            None
+        };
+
+        if feature::x86_feature_pcid_enabled() {
+            let primary = prepare_pcid_target(aspace, root_phys);
+            let unified = unified.map(|(u_aspace, u_phys)| prepare_pcid_target(u_aspace, u_phys));
+            let (unified_root, unified_mask, unified_pcid) = match unified {
+                Some(u) => (u.root_phys, u.cpu_mask, u.pcid),
+                None => (PAddr(0), 0, MMU_X86_UNUSED_PCID),
+            };
+            let mask = primary.cpu_mask | unified_mask;
+            if mask == 0 {
+                return None;
+            }
+            let action = if pending.full_shootdown {
+                ShootdownAction::UserPcidFull {
+                    primary_mask: primary.cpu_mask,
+                    unified_mask,
+                    primary_pcid: primary.pcid,
+                    unified_pcid,
+                }
+            } else {
+                ShootdownAction::UserPcidItems {
+                    primary_root: primary.root_phys,
+                    unified_root,
+                    items: pending.items(),
+                    primary_mask: primary.cpu_mask,
+                    unified_mask,
+                    primary_pcid: primary.pcid,
+                    unified_pcid,
+                }
+            };
+            Some(ShootdownPlan { target: MpIpiTarget::Mask, mask, action })
+        } else {
+            // Order preceding `Relaxed`/`Release` PTE stores before loading `active_cpus()`
+            // (`mov` on x86-64) so a CPU concurrently entering this aspace via `context_switch`
+            // (`active_cpus.fetch_or(SeqCst)` followed by `CR3.write`) either observes the updated
+            // PTEs or is seen in `mask` and receives an IPI.
+            fence(Ordering::SeqCst);
+            let mask =
+                aspace.active_cpus() | unified.map_or(0, |(u_aspace, _)| u_aspace.active_cpus());
+            if mask == 0 {
+                return None;
+            }
+            // Physical address 0 is never a valid root PML4 table, so `PAddr(0)` serves as a
+            // branchless sentinel when there is no associated unified aspace.
+            let unified_phys = unified.map_or(PAddr(0), |(_, u_phys)| u_phys);
+            let action = if pending.full_shootdown {
+                ShootdownAction::UserNoPcidFull { root_phys, unified_phys }
+            } else {
+                ShootdownAction::UserNoPcidItems { root_phys, unified_phys, items: pending.items() }
+            };
+            Some(ShootdownPlan { target: MpIpiTarget::Mask, mask, action })
+        }
     }
 
     /// Out-of-line implementation of [`PageTablePolicy::tlb_invalidate`] omitting the lock token
@@ -576,238 +953,28 @@ impl MmuPolicy {
 
         TLB_INVALIDATIONS_SENT.add(1);
 
-        // SAFETY: Caller guarantees `pt` is initialized with `pt.ctx()` pointing to a live
-        // owning `X86ArchVmAspace` for the duration of this call.
-        let aspace = unsafe { &*pt.ctx() };
-        let root_ptable_phys = pt.phys();
-        let pcid = aspace.pcid();
-
-        // If this is a restricted aspace, then get the pointer to the associated unified aspace.
-        let mut unified_aspace: Option<&X86ArchVmAspace> = None;
-        let mut unified_pcid: u16 = MMU_X86_UNUSED_PCID;
-        let mut unified_ptable_phys = PAddr(0);
-        if pt.is_restricted()
-            // SAFETY: `pt.is_restricted()` holds and caller guarantees `pt.lock` is held for the
-            // duration of this call.
-            && let Some(unified_pt) = unsafe { pt.unified_pt_locked() }
-        {
-            // SAFETY: `unified_pt` is kept live while `pt.lock` is held, and its `ctx()` points
-            // to its owning `X86ArchVmAspace`.
-            let u_aspace = unsafe { &*unified_pt.ctx() };
-            unified_aspace = Some(u_aspace);
-            unified_pcid = u_aspace.pcid();
-            unified_ptable_phys = unified_pt.phys();
-        }
-
-        let is_shared = pt.is_shared();
-        let mut task_target_mask: cpu_mask_t = 0;
-        let mut task_target_unified_mask: cpu_mask_t = 0;
-
-        let target: MpIpiTarget;
-        let target_mask: cpu_mask_t;
-        // We need to send the TLB invalidate to all CPUs if this aspace is shared because
-        // `active_cpus` is inaccurate in that case (another CPU may be running a unified aspace
-        // with these shared mappings).
-        // TODO(https://fxbug.dev/319324081): Replace this global broadcast for shared aspaces with
-        // a more targeted one once shared aspaces keep track of all the CPUs they are on.
-        // TODO(https://fxbug.dev/590514213): Force `MpIpiTarget::All` (and global full shootdowns)
-        // when `self.use_global_mappings` is set so unlinking a non-global intermediate kernel
-        // table on OOM rollback does not take the `active_cpus()` mask branch.
-        if is_shared || pending.contains_global {
-            target = MpIpiTarget::All;
-            target_mask = 0;
-        } else {
-            target = MpIpiTarget::Mask;
-            // Target only CPUs this aspace is active on. It may be the case that some other CPU
-            // will become active in it after this load, or will have left it just before this
-            // load. In the absence of PCIDs there are two cases:
-            //  1. It is becoming active after the write to the page table, so it will see the
-            //     change.
-            //  2. It will get a potentially spurious request to flush.
-            // With PCIDs we need additional handling for case (1), since an inactive CPU might
-            // have old entries cached and so may not see the change, and case (2) is no longer
-            // spurious. See additional comments in next if block.
-            // If this is a restricted aspace, then we also need to send IPIs to any core that is
-            // running the associated unified aspace.
-            task_target_mask = aspace.active_cpus();
-            if let Some(u_aspace) = unified_aspace {
-                task_target_unified_mask = u_aspace.active_cpus();
-            }
-
-            if feature::x86_feature_pcid_enabled() {
-                // Only the kernel aspace uses the 0 pcid, and all its mappings are global and so
-                // would have forced an `MpIpiTarget::All` above.
-                debug_assert_ne!(pcid, MMU_X86_UNUSED_PCID);
-                // Mark all cpus as being dirty that aren't in this mask. This will force a TLB
-                // flush on the next context switch on that cpu. If this is a restricted aspace,
-                // then we need to mark the PCID of the associated unified aspace as dirty as well.
-                aspace.mark_pcid_dirty_cpus(!task_target_mask);
-                if let Some(u_aspace) = unified_aspace {
-                    debug_assert_ne!(unified_pcid, MMU_X86_UNUSED_PCID);
-                    u_aspace.mark_pcid_dirty_cpus(!task_target_unified_mask);
-                }
-
-                // At this point we have CPUs in our `task_target_mask` that we're going to IPI,
-                // and any CPUs not in `task_target_mask` that will at some point in the future
-                // become active and see the dirty bit.
-                //
-                // This is, however, not all CPUs, as there might be CPUs that are not in
-                // `task_target_mask`, but became active before we could set the dirty bit. To
-                // account for these CPUs we read `active_cpus` again and OR with the previous
-                // `task_target_mask`. It is possible that we might now both IPI a core and have it
-                // flush on load due to the dirty bit, however this is a very unlikely race
-                // condition and so will not be expensive in practice.
-                //
-                // Note that any CPU that manages to become active after we read `task_target_mask`
-                // and stop being active before we read it again below does not matter, since the
-                // dirty bit is still set and so when it eventually runs again it will still clear
-                // the PCID.
-                //
-                // Additionally, if this is a restricted aspace, we must also send an IPI to any
-                // core that is running the associated unified aspace and came online between when
-                // we set the PCIDs to be dirty and now.
-                task_target_mask |= aspace.active_cpus();
-                if let Some(u_aspace) = unified_aspace {
-                    task_target_unified_mask |= u_aspace.active_cpus();
-                }
-            }
-            target_mask = task_target_mask | task_target_unified_mask;
-        }
-
-        // Task used for invalidating a TLB entry on each CPU.
-        let tlb_invalidate_page_task = move || {
-            debug_assert!(crate::arch_rs::ints_disabled());
-
-            let current_root_ptable = PAddr(CR3.read().base() as usize);
-            let curr_cpu_bit = cpu_num_to_mask(arch_curr_cpu_num());
-
-            TLB_INVALIDATIONS_RECEIVED.add(1);
-
-            // This invalidation doesn't apply to this CPU if:
-            // - PCID feature is not being used
-            // - It doesn't contain any global pages (ie, isn't the kernel)
-            // - The CPU's aspace (determined using the root page table in cr3) is neither the
-            //   target aspace nor the associated unified aspace (if there is one).
-            // - This is not a shared mapping invalidation.
-            if !feature::x86_feature_pcid_enabled()
-                && !pending.contains_global
-                && root_ptable_phys != current_root_ptable
-                && unified_ptable_phys != current_root_ptable
-                && !is_shared
-            {
-                TLB_INVALIDATIONS_RECEIVED_INVALID.add(1);
-                return;
-            }
-
-            // Handle full shootdowns of the TLB. This happens anytime `full_shootdown` is set and
-            // whenever this is a TLB invalidation of a shared entry.
-            if pending.full_shootdown || is_shared {
-                if pending.contains_global {
-                    TLB_INVALIDATIONS_FULL_GLOBAL_RECEIVED.add(1);
-                    // SAFETY: `mp::sync_exec` executes this callback at CPL 0 with interrupts
-                    // disabled (`ints_disabled()`), and caller guarantees `early_init_percpu` has
-                    // completed and `CR4.PGE` is enabled.
-                    unsafe { tlb_global_invalidate() };
-                } else {
-                    TLB_INVALIDATIONS_FULL_NONGLOBAL_RECEIVED.add(1);
-                    if is_shared || !feature::x86_feature_pcid_enabled() {
-                        // Run a nonglobal invalidation across all PCIDs if:
-                        // * We are invalidating an entry from a shared aspace, which runs under
-                        //   many different PCIDs.
-                        // * PCIDs are disabled.
-                        // SAFETY: `mp::sync_exec` executes this callback at CPL 0 with interrupts
-                        // disabled (`ints_disabled()`) after `early_init_percpu`.
-                        unsafe { tlb_nonglobal_invalidate(MMU_X86_UNUSED_PCID) };
-                    } else {
-                        if (curr_cpu_bit & task_target_mask) != 0 {
-                            // SAFETY: `mp::sync_exec` executes this callback at CPL 0 with
-                            // interrupts disabled (`ints_disabled()`), and caller guarantees
-                            // `pcid < 4096` and `CR4.PCIDE == 1` (PCID enabled).
-                            unsafe { tlb_nonglobal_invalidate(pcid) };
-                        }
-                        if (curr_cpu_bit & task_target_unified_mask) != 0 {
-                            debug_assert_ne!(unified_pcid, MMU_X86_UNUSED_PCID);
-                            // If there's an associated unified PCID, invalidate that PCID too.
-                            // SAFETY: `mp::sync_exec` executes this callback at CPL 0 with
-                            // interrupts disabled (`ints_disabled()`), and caller guarantees
-                            // `unified_pcid < 4096` and `CR4.PCIDE == 1`.
-                            unsafe { tlb_nonglobal_invalidate(unified_pcid) };
-                        }
-                    }
-                }
-                return;
-            }
-
-            // If not a full shootdown, then iterate through a list of pages and handle
-            // them individually.
-            for item in pending.items() {
-                let raw_level = item.page_level();
-                if raw_level > PageTableLevel::PdpL as u8 {
-                    core::hint::cold_path();
-                    match PageTableLevel::from_u8(raw_level) {
-                        PageTableLevel::Pml4L => panic!("Pml4L invld found; should not be here"),
-                        PageTableLevel::PdpL | PageTableLevel::PdL | PageTableLevel::PtL => {
-                            unreachable!();
-                        }
-                    }
-                }
-                // Terminal entry is being asked to be flushed.
-                if item.is_global() || pcid == MMU_X86_UNUSED_PCID {
-                    // If this is a global page or does not belong to a special PCID, then
-                    // use an invlpg instruction to invalidate the address of the page.
-                    // SAFETY: Running in the kernel at CPL 0.
-                    unsafe { invlpg(item.addr().0) };
-                } else {
-                    // This item does not contain a global page and has a valid PCID.
-                    // Start by invalidating the target PCID if it is running (or has run)
-                    // on this CPU.
-                    if (curr_cpu_bit & task_target_mask) != 0 {
-                        if root_ptable_phys == current_root_ptable {
-                            // If the CPU we're running on is running the target aspace,
-                            // then run an invlpg to flush the address from our TLB.
-                            // SAFETY: Running in the kernel at CPL 0.
-                            unsafe { invlpg(item.addr().0) };
-                        } else {
-                            // In this case, the target aspace is not actively running on
-                            // this CPU, but we know that the CPU ran this aspace in the
-                            // past. Therefore, we have to flush this PCID using an
-                            // invpcid.
-                            // SAFETY: `pcid != MMU_X86_UNUSED_PCID` implies PCID+INVPCID
-                            // are supported and enabled (`CR4.PCIDE == 1`), `pcid < 4096`,
-                            // and caller guarantees `item.addr()` is canonical.
-                            unsafe { invpcid_va_pcid(item.addr().0, pcid) };
-                        }
-                    }
-
-                    // Now, check if there is an associated unified aspace and if it has
-                    // run on this CPU.
-                    if (curr_cpu_bit & task_target_unified_mask) != 0 {
-                        if unified_ptable_phys == current_root_ptable {
-                            // If the unified aspace is currently active on this CPU, then
-                            // just run an invlpg to flush the entry.
-                            // SAFETY: Running in the kernel at CPL 0.
-                            unsafe { invlpg(item.addr().0) };
-                        } else {
-                            debug_assert_ne!(unified_pcid, MMU_X86_UNUSED_PCID);
-                            // In this case, a unified aspace exists but is not currently
-                            // active on this CPU. However, we know that this CPU has run
-                            // the unified aspace in the past, so flush its PCID using an
-                            // invpcid.
-                            // SAFETY: `unified_pcid != MMU_X86_UNUSED_PCID` implies
-                            // PCID+INVPCID are supported and enabled (`CR4.PCIDE == 1`),
-                            // `unified_pcid < 4096`, and caller guarantees `item.addr()`
-                            // is canonical.
-                            unsafe { invpcid_va_pcid(item.addr().0, unified_pcid) };
-                        }
-                    }
-                }
-            }
+        // SAFETY: Caller holds `pt.lock` and guarantees `pt` is initialized with a live `ctx()`
+        // (and live `unified_pt.ctx()` when restricted).
+        let Some(plan) = (unsafe { self.plan_shootdown(pt, pending) }) else {
+            return;
         };
 
-        // SAFETY: `MpIpiTarget::All` and `MpIpiTarget::Mask` do not require interrupts to be
-        // disabled, and `mp::sync_exec` executes `tlb_invalidate_page_task` synchronously with
-        // interrupts disabled on every targeted CPU.
-        unsafe { mp::sync_exec(target, target_mask, tlb_invalidate_page_task) };
+        let action = plan.action;
+        let task = move || {
+            // SAFETY: `mp::sync_exec` runs this callback at CPL 0 with interrupts disabled and
+            // `%gs.base` initialized; caller guarantees `early_init_percpu` completed,
+            // `CR4.PGE == 1`, valid PCIDs (`< 4096`) with `CR4.PCIDE == 1` + `INVPCID` when
+            // `x86_feature_pcid_enabled()` is true, and canonical addresses in `pending.items()`;
+            // and `plan_shootdown`'s safety-usable invariant guarantees `UserPcid*` is only
+            // returned when `x86_feature_pcid_enabled()` holds with PCIDs from `pt`/`unified_pt`
+            // (by `prepare_pcid_target`'s safety-usable invariant) and item slices from
+            // `pending.items()`.
+            unsafe { action.execute_local() };
+        };
+        // SAFETY: `plan_shootdown`'s safety-usable invariant guarantees `plan.target` is
+        // `MpIpiTarget::All` or `MpIpiTarget::Mask` (never `AllButLocal`), which do not require
+        // interrupts to be disabled.
+        unsafe { mp::sync_exec(plan.target, plan.mask, task) };
     }
 }
 
@@ -931,9 +1098,10 @@ fn split_x86_large_flags(level: PageTableLevel, mut flags: PtFlags) -> PtFlags {
 //   == 0`, `(X86_LARGE_FLAGS_MASK & X86_LARGE_PAGE_FRAME) == 0`, and
 //   `(X86_MMU_PG_PTE_PAT & X86_PG_FRAME) == 0`, no child physical frame bits can be corrupted).
 // - `ACCESSED_DIRTY_FLAGS` contains only the regular x86 MMU accessed/dirty bits (bits 5..=6).
-// - `tlb_invalidate()` calls `mp::sync_exec`, synchronously invalidating all queued entries (or
-//   performing a full shootdown) on all affected CPUs and marking inactive CPUs' PCIDs dirty before
-//   returning.
+// - `tlb_invalidate()` marks inactive CPUs' PCIDs dirty (via `prepare_pcid_target`'s safety-usable
+//   invariant) and calls `mp::sync_exec` whenever any target CPU is active (or broadcasting for
+//   kernel/shared aspaces), synchronously invalidating all queued entries (or performing a full
+//   shootdown) on all affected CPUs before returning.
 unsafe impl PageTablePolicy for MmuPolicy {
     type Context = X86ArchVmAspace;
     const ACCESSED_DIRTY_FLAGS: PtFlags = X86_MMU_PG_A | X86_MMU_PG_D;
@@ -983,7 +1151,7 @@ unsafe impl PageTablePolicy for MmuPolicy {
         if (flags & ARCH_MMU_FLAG_PERM_USER) != 0 {
             terminal_flags |= X86_MMU_PG_U;
         }
-        if self.use_global_mappings {
+        if *self == Self::Kernel {
             terminal_flags |= X86_MMU_PG_G;
         }
         if (flags & ARCH_MMU_FLAG_PERM_EXECUTE) == 0 {
@@ -1521,9 +1689,11 @@ impl PageTable {
                     PageTableKind::Mmu => {
                         let field: *mut X86PageTable<MmuPolicy> =
                             (&raw mut (*storage_ptr).mmu).cast();
-                        let Ok(()) =
-                            X86PageTable::new_init(MmuPolicy::new(use_global_mappings), test_paf)
-                                .__pinned_init(field);
+                        let Ok(()) = X86PageTable::new_init(
+                            MmuPolicy::from_use_global(use_global_mappings),
+                            test_paf,
+                        )
+                        .__pinned_init(field);
                     }
                     PageTableKind::Ept => {
                         core::hint::cold_path();
@@ -2528,7 +2698,7 @@ impl X86ArchVmAspace {
             // Set ourselves as active on this CPU prior to clearing the dirty bit. This ensures
             // that TLB invalidation code will either see us as active, and know to IPI us, or we
             // will see the dirty bit and clear the tlb here. See comment in
-            // `MmuPolicy::tlb_invalidate` for more details.
+            // `prepare_pcid_target` for more details.
             let prev = aspace.active_cpus.fetch_or(cpu_bit, Ordering::SeqCst);
             // Should not already be running on this CPU.
             debug_assert!((prev & cpu_bit) == 0);
@@ -2866,19 +3036,20 @@ pub(super) unsafe fn percpu_init() {
 /// x86 mmu tests
 #[unittest::suite(name = "x86_mmu")]
 mod tests {
-    use core::sync::atomic::AtomicUsize;
+    use core::sync::atomic::{AtomicU32, AtomicUsize};
 
     use kprint::kformat;
     use pin_init::stack_pin_init;
     use unittest::{
-        assert_eq, assert_ok, assert_true, expect_eq, expect_err, expect_false, expect_ok,
-        expect_true, subtest, unwrap_ok, unwrap_some,
+        assert_eq, assert_ok, assert_true, expect_eq, expect_err, expect_false, expect_ge,
+        expect_ok, expect_true, subtest, unwrap_ok, unwrap_some,
     };
 
     use super::super::{MMU_GUEST_SIZE_SHIFT, USER_ASPACE_BASE};
     use crate::kernel::bits::bits_shift;
     use crate::top::handoff::{physmap_base, physmap_size};
     use crate::vm::arch_vm_aspace::{ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_NONE};
+    use crate::vm::page::VmPage;
     use crate::vm::pmm;
     use crate::vm::vm_aspace::VmAspace;
     use crate::vm::vm_object::VmObjectInterface;
@@ -3364,7 +3535,7 @@ mod tests {
     fn npt_policy_flags_and_pat() {
         let npt = NptPolicy;
         let ept = EptPolicy;
-        let mmu = MmuPolicy::new(false);
+        let mmu = MmuPolicy::User;
 
         expect_false!(NptPolicy::SUPPORTS_UNIFIED);
         expect_eq!(PageTableLevel::Pml4L as u8, npt.top_level() as u8);
@@ -4213,5 +4384,321 @@ mod tests {
         // SAFETY: Local non-unified test table; `ENLARGE` does not harvest accessed bits.
         expect_ok!(unsafe { pt.unmap_pages(TEST_ADDR, 1, ARCH_UNMAP_OPTION_ENLARGE) });
         unmap_page.cancel();
+    }
+
+    /// Kernel `map_pages` OOM rollback broadcasts a shootdown when unlinking an intermediate table.
+    #[test]
+    fn kernel_map_oom_rollback_broadcasts_shootdown() {
+        static OOM_ALLOC_BUDGET: AtomicU32 = AtomicU32::new(u32::MAX);
+
+        /// Budgeted PMM allocator for testing `map_pages` OOM rollback after intermediate table
+        /// allocation.
+        ///
+        /// # Safety
+        ///
+        /// `p` and `pa` must be valid, non-null, aligned, non-overlapping pointers writable by
+        /// this callback.
+        unsafe extern "C" fn budget_alloc_page(
+            alloc_flags: u32,
+            p: *mut *mut VmPage,
+            pa: *mut PAddr,
+        ) -> Result<(), Status> {
+            // Relaxed suffices: single-threaded unit test drives allocations sequentially.
+            let remaining = OOM_ALLOC_BUDGET.load(Ordering::Relaxed);
+            if remaining == 0 {
+                return Err(Status::NO_MEMORY);
+            }
+            if remaining != u32::MAX {
+                OOM_ALLOC_BUDGET.store(remaining - 1, Ordering::Relaxed);
+            }
+            let (page, paddr) = pmm::alloc_page(alloc_flags)?;
+            // SAFETY: Caller guarantees `p` and `pa` are valid, aligned, non-overlapping output
+            // slots.
+            unsafe {
+                p.write(page.as_raw());
+                pa.write(paddr);
+            }
+            Ok(())
+        }
+
+        const KERNEL_TEST_BASE: VAddr = VAddr(0xffff_8000_0000_0000);
+        const KERNEL_TEST_SIZE: usize = 1usize << PML4_SHIFT;
+        const VADDR_PDP0_FAIL: VAddr = KERNEL_TEST_BASE;
+        const VADDR_PDP1_ANCHOR: VAddr = VAddr(KERNEL_TEST_BASE.0 + (1usize << PDP_SHIFT));
+
+        // Relaxed suffices: single-threaded unit test resets budget before allocations.
+        OOM_ALLOC_BUDGET.store(u32::MAX, Ordering::Relaxed);
+        let _reset_budget = zr::defer(|| {
+            // Relaxed suffices: single-threaded unit test teardown.
+            OOM_ALLOC_BUDGET.store(u32::MAX, Ordering::Relaxed);
+        });
+
+        let (page_anchor, pa_anchor) = unwrap_ok!(pmm::alloc_page(0));
+        let _free_anchor = zr::defer(|| {
+            // SAFETY: `page_anchor` was allocated by `pmm::alloc_page` (non-loaned, not in any
+            // queue), exclusively owned by this test, unmapped before this defer runs, and freed
+            // once here.
+            unsafe { pmm::free_page(page_anchor) };
+        });
+        let (page_fail, pa_fail) = unwrap_ok!(pmm::alloc_page(0));
+        let _free_fail = zr::defer(|| {
+            // SAFETY: Same as `page_anchor` for `page_fail`.
+            unsafe { pmm::free_page(page_fail) };
+        });
+
+        // SAFETY: `[KERNEL_TEST_BASE, KERNEL_TEST_BASE + KERNEL_TEST_SIZE)` is a valid canonical
+        // upper-half range for `ARCH_ASPACE_FLAG_KERNEL`, and `test_paf` is `None`.
+        let aspace_init = unsafe {
+            X86ArchVmAspace::new_init(
+                KERNEL_TEST_BASE,
+                KERNEL_TEST_SIZE,
+                ARCH_ASPACE_FLAG_KERNEL,
+                None,
+            )
+        };
+        stack_pin_init!(let aspace = aspace_init);
+        // SAFETY: `budget_alloc_page` delegates to `pmm::alloc_page`, satisfying
+        // `X86PageTable::new_init`'s PMM allocation contract.
+        stack_pin_init!(let pt = unsafe {
+            X86PageTable::new_init(MmuPolicy::Kernel, Some(budget_alloc_page))
+        });
+        // SAFETY: Single-threaded local test page table; `aspace` outlives `pt` (declared earlier)
+        // and supplies a live `X86ArchVmAspace` context with `pcid == MMU_X86_UNUSED_PCID`.
+        assert_ok!(unsafe { pt.init(ptr::from_ref(&*aspace)) });
+        let mut destroy_pt = zr::defer(|| {
+            // SAFETY: Early-exit fallback teardown of local inactive `pt` while `aspace`,
+            // `page_anchor`, and `page_fail` remain live.
+            unsafe {
+                let _ = pt.unmap_pages(VADDR_PDP0_FAIL, 1, ARCH_UNMAP_OPTION_NONE);
+                let _ = pt.unmap_pages(VADDR_PDP1_ANCHOR, 1, ARCH_UNMAP_OPTION_NONE);
+                pt.destroy(KERNEL_TEST_BASE, KERNEL_TEST_SIZE);
+            }
+        });
+
+        let flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_CACHED;
+        // SAFETY: `pt` is initialized, non-unified, and local in the booted kernel (CPL 0 with
+        // `CR4.PGE == 1`); `VADDR_PDP1_ANCHOR` is canonical; and `pa_anchor` is owned by this test.
+        assert_ok!(unsafe {
+            pt.map_pages(VADDR_PDP1_ANCHOR, &[pa_anchor], flags, ExistingEntryAction::Error)
+        });
+        let pml4: *const AtomicU64 = pt.virt();
+        // SAFETY: `pml4` is the live root PML4 table of local inactive `pt`; `VADDR_PDP1_ANCHOR`
+        // keeps the shared `PML4` entry present and non-large down to `PdpL`.
+        expect_true!(
+            unsafe { walk_pt_entries::<2>(pml4, VADDR_PDP1_ANCHOR) }
+                .is_some_and(|entries| (entries[1] & X86_MMU_PG_P) != 0)
+        );
+        // SAFETY: Same as above for `VADDR_PDP0_FAIL` (shares `PML4` entry with anchor).
+        expect_true!(
+            unsafe { walk_pt_entries::<2>(pml4, VADDR_PDP0_FAIL) }
+                .is_some_and(|entries| entries[1] == 0)
+        );
+
+        // Permit only 1 allocation so mapping `VADDR_PDP0_FAIL` allocates and links `PD` under
+        // `PDP[0]`, then fails with `NO_MEMORY` when allocating `PT` and rolls back `PDP[0]`
+        // (`PageTableLevel::PdpL`, non-global, non-terminal) while `PDP[1]` keeps `PML4` live.
+        // Relaxed suffices: single-threaded unit test sets the test-local budget.
+        OOM_ALLOC_BUDGET.store(1, Ordering::Relaxed);
+        let online_cpus = i64::from(mp::get_online_mask().count_ones());
+        let before_received = TLB_INVALIDATIONS_RECEIVED.sum_across_all_cpus();
+        let before_full_global = TLB_INVALIDATIONS_FULL_GLOBAL_RECEIVED.sum_across_all_cpus();
+        // SAFETY: Same as above for `VADDR_PDP0_FAIL` and `pa_fail`.
+        let res =
+            unsafe { pt.map_pages(VADDR_PDP0_FAIL, &[pa_fail], flags, ExistingEntryAction::Error) };
+        let after_received = TLB_INVALIDATIONS_RECEIVED.sum_across_all_cpus();
+        let after_full_global = TLB_INVALIDATIONS_FULL_GLOBAL_RECEIVED.sum_across_all_cpus();
+
+        expect_err!(res, Status::NO_MEMORY);
+        // Relaxed suffices: single-threaded unit test verifies `PD` consumed the 1-page budget.
+        expect_eq!(0u32, OOM_ALLOC_BUDGET.load(Ordering::Relaxed));
+        // SAFETY: `pml4` is live and inactive; `VADDR_PDP1_ANCHOR` keeps `PML4` present and
+        // non-large down to `PdpL`.
+        expect_true!(
+            unsafe { walk_pt_entries::<2>(pml4, VADDR_PDP0_FAIL) }
+                .is_some_and(|entries| entries[1] == 0)
+        );
+        // SAFETY: Same as above for `VADDR_PDP1_ANCHOR`.
+        expect_true!(
+            unsafe { walk_pt_entries::<2>(pml4, VADDR_PDP1_ANCHOR) }
+                .is_some_and(|entries| (entries[1] & X86_MMU_PG_P) != 0)
+        );
+        expect_ge!(after_received - before_received, online_cpus);
+        if feature::x86_feature_pcid_enabled() {
+            expect_ge!(after_full_global - before_full_global, online_cpus);
+        }
+
+        destroy_pt.cancel();
+        // SAFETY: `pt` is initialized, non-unified, and local in the booted kernel; both test
+        // addresses are canonical; and `ARCH_UNMAP_OPTION_NONE` does not harvest accessed bits.
+        expect_ok!(unsafe { pt.unmap_pages(VADDR_PDP0_FAIL, 1, ARCH_UNMAP_OPTION_NONE) });
+        // SAFETY: Same as above for `VADDR_PDP1_ANCHOR`.
+        expect_ok!(unsafe { pt.unmap_pages(VADDR_PDP1_ANCHOR, 1, ARCH_UNMAP_OPTION_NONE) });
+        // SAFETY: `pml4` is live and inactive (depth 1 reads the root PML4 entry directly).
+        expect_true!(
+            unsafe { walk_pt_entries::<1>(pml4, VADDR_PDP1_ANCHOR) }
+                .is_some_and(|entries| entries[0] == 0)
+        );
+        // SAFETY: `pt` is local, standalone, inactive, and empty after unmapping both test pages,
+        // with no concurrent operations and `aspace` still live.
+        unsafe { pt.destroy(KERNEL_TEST_BASE, KERNEL_TEST_SIZE) };
+    }
+
+    /// Verifies `MmuPolicy::plan_shootdown` decisions for kernel, shared, and inactive user cases.
+    #[test]
+    fn plan_shootdown_branches() {
+        const KERNEL_TEST_BASE: VAddr = VAddr(0xffff_8000_0000_0000);
+        const KERNEL_TEST_SIZE: usize = 1usize << PML4_SHIFT;
+        const USER_TEST_SIZE: usize = 4 * page::SIZE;
+        const SHARED_TEST_BASE: VAddr = VAddr(1usize << PML4_SHIFT);
+
+        // 1. `MmuPolicy::Kernel`: global-only leaf items stay `KernelItems` even under PCID, while
+        // a non-global item promotes to `KernelFullGlobal` when PCID is enabled.
+        // SAFETY: `[KERNEL_TEST_BASE, KERNEL_TEST_BASE + KERNEL_TEST_SIZE)` is a valid canonical
+        // upper-half range for `ARCH_ASPACE_FLAG_KERNEL`, and `test_paf` is `None`.
+        let kernel_aspace_init = unsafe {
+            X86ArchVmAspace::new_init(
+                KERNEL_TEST_BASE,
+                KERNEL_TEST_SIZE,
+                ARCH_ASPACE_FLAG_KERNEL,
+                None,
+            )
+        };
+        stack_pin_init!(let kernel_aspace = kernel_aspace_init);
+        // SAFETY: `test_paf` is `None`.
+        stack_pin_init!(let kernel_pt = unsafe { X86PageTable::new_init(MmuPolicy::Kernel, None) });
+        // SAFETY: Single-threaded local test page table; `kernel_aspace` outlives `kernel_pt`.
+        assert_ok!(unsafe { kernel_pt.init(ptr::from_ref(&*kernel_aspace)) });
+        let mut destroy_kernel_pt = zr::defer(|| {
+            // SAFETY: Local inactive empty kernel page table with `kernel_aspace` still live.
+            unsafe { kernel_pt.destroy(KERNEL_TEST_BASE, KERNEL_TEST_SIZE) };
+        });
+
+        /// Clears `PendingTlbInvalidation` on drop so early-returning test assertions do not
+        /// trigger `PendingTlbInvalidation::drop`'s empty-batch `debug_assert_eq!`.
+        struct AutoClearPending<'a>(&'a mut PendingTlbInvalidation);
+        impl Drop for AutoClearPending<'_> {
+            fn drop(&mut self) {
+                self.0.clear();
+            }
+        }
+
+        stack_pin_init!(let pending = PendingTlbInvalidation::init());
+        let pending = AutoClearPending(pending.get_mut());
+        pending.0.enqueue(KERNEL_TEST_BASE, PageTableLevel::PtL, true);
+        let plan = kernel_pt.with_lock(|| {
+            // SAFETY: `with_lock`'s safety-usable invariant guarantees `kernel_pt.lock` is held
+            // exclusively, and `kernel_pt` is initialized with live `ctx()`.
+            unsafe { kernel_pt.policy().plan_shootdown(&kernel_pt, pending.0) }
+        });
+        let plan = unwrap_some!(plan);
+        expect_true!(plan.target == MpIpiTarget::All);
+        expect_eq!(0u32, plan.mask);
+        match plan.action {
+            ShootdownAction::KernelItems(items) => {
+                expect_eq!(1usize, items.len());
+                expect_eq!(KERNEL_TEST_BASE.0, items[0].addr().0);
+            }
+            _ => {
+                assert_true!(false);
+            }
+        }
+
+        pending.0.enqueue(KERNEL_TEST_BASE, PageTableLevel::PdpL, false);
+        let plan = kernel_pt.with_lock(|| {
+            // SAFETY: `with_lock`'s safety-usable invariant guarantees `kernel_pt.lock` is held
+            // exclusively, and `kernel_pt` is initialized with live `ctx()`.
+            unsafe { kernel_pt.policy().plan_shootdown(&kernel_pt, pending.0) }
+        });
+        let plan = unwrap_some!(plan);
+        expect_true!(plan.target == MpIpiTarget::All);
+        expect_eq!(0u32, plan.mask);
+        if feature::x86_feature_pcid_enabled() {
+            expect_true!(matches!(plan.action, ShootdownAction::KernelFullGlobal));
+        } else {
+            expect_true!(matches!(plan.action, ShootdownAction::KernelItems(_)));
+        }
+        pending.0.clear();
+
+        destroy_kernel_pt.cancel();
+        // SAFETY: Local inactive empty kernel page table with `kernel_aspace` still live.
+        unsafe { kernel_pt.destroy(KERNEL_TEST_BASE, KERNEL_TEST_SIZE) };
+
+        // 2. Shared, restricted, and unified user aspaces.
+        // SAFETY: `[0, USER_TEST_SIZE)` is a valid lower-half user range and `test_paf` is `None`.
+        let restricted_init =
+            unsafe { X86ArchVmAspace::new_init(VAddr(0), USER_TEST_SIZE, 0, None) };
+        stack_pin_init!(let restricted = restricted_init);
+        let mut destroy_restricted = zr::defer(|| {
+            // SAFETY: Local inactive empty aspace; `unified` is destroyed first by LIFO order.
+            let _ = unsafe { restricted.destroy() };
+        });
+        // SAFETY: Fresh pinned user aspace initialized once after `early_init`.
+        assert_ok!(unsafe { restricted.init_restricted() });
+
+        // SAFETY: `[SHARED_TEST_BASE, SHARED_TEST_BASE + USER_TEST_SIZE)` is a valid lower-half
+        // user range (PML4 index 1) and `test_paf` is `None`.
+        let shared_init =
+            unsafe { X86ArchVmAspace::new_init(SHARED_TEST_BASE, USER_TEST_SIZE, 0, None) };
+        stack_pin_init!(let shared = shared_init);
+        let mut destroy_shared = zr::defer(|| {
+            // SAFETY: Local inactive empty shared aspace; `unified` is destroyed first.
+            let _ = unsafe { shared.destroy() };
+        });
+        // SAFETY: Fresh pinned user aspace initialized once after `early_init`.
+        assert_ok!(unsafe { shared.init_shared() });
+
+        // SAFETY: `[0, USER_TEST_SIZE)` is a valid lower-half user range and `test_paf` is `None`.
+        let unified_init = unsafe { X86ArchVmAspace::new_init(VAddr(0), USER_TEST_SIZE, 0, None) };
+        stack_pin_init!(let unified = unified_init);
+        let mut destroy_unified = zr::defer(|| {
+            // SAFETY: Local inactive unified aspace with `shared`/`restricted` still live.
+            let _ = unsafe { unified.destroy() };
+        });
+        // SAFETY: Fresh pinned user aspace with initialized, disjoint `shared` and `restricted`.
+        assert_ok!(unsafe { unified.init_unified(&shared, &restricted) });
+
+        pending.0.enqueue(SHARED_TEST_BASE, PageTableLevel::PtL, false);
+        let shared_pt = unwrap_some!(shared.pt.as_mmu());
+        let plan = shared_pt.with_lock(|| {
+            // SAFETY: `with_lock`'s safety-usable invariant guarantees `shared_pt.lock` is held
+            // exclusively, and `shared_pt` is initialized with live `ctx()`.
+            unsafe { shared_pt.policy().plan_shootdown(shared_pt, pending.0) }
+        });
+        let plan = unwrap_some!(plan);
+        expect_true!(plan.target == MpIpiTarget::All);
+        expect_eq!(0u32, plan.mask);
+        expect_true!(matches!(plan.action, ShootdownAction::AllNonGlobal));
+        pending.0.clear();
+
+        // Clear `pcid_dirty_cpus` to 0 so we prove `plan_shootdown` sets `CPU_MASK_ALL` on both
+        // the inactive restricted aspace and its linked inactive unified aspace under PCID.
+        // Relaxed suffices: single-threaded test observing local inactive aspaces.
+        restricted.pcid_dirty_cpus.store(0, Ordering::Relaxed);
+        unified.pcid_dirty_cpus.store(0, Ordering::Relaxed);
+        pending.0.enqueue(VAddr(0), PageTableLevel::PtL, false);
+        let restricted_pt = unwrap_some!(restricted.pt.as_mmu());
+        let plan = restricted_pt.with_lock(|| {
+            // SAFETY: `with_lock`'s safety-usable invariant guarantees `restricted_pt.lock` is held
+            // exclusively, and both `restricted_pt` and its linked `unified` page table are
+            // initialized with live `ctx()`.
+            unsafe { restricted_pt.policy().plan_shootdown(restricted_pt, pending.0) }
+        });
+        expect_true!(plan.is_none());
+        if feature::x86_feature_pcid_enabled() {
+            // Relaxed suffices: single-threaded test reading after `plan_shootdown` returned.
+            expect_eq!(CPU_MASK_ALL, restricted.pcid_dirty_cpus.load(Ordering::Relaxed));
+            expect_eq!(CPU_MASK_ALL, unified.pcid_dirty_cpus.load(Ordering::Relaxed));
+        }
+        drop(pending);
+
+        destroy_unified.cancel();
+        // SAFETY: Local inactive unified aspace with `shared`/`restricted` still live.
+        expect_ok!(unsafe { unified.destroy() });
+        destroy_restricted.cancel();
+        // SAFETY: Local inactive empty restricted aspace; `unified` destroyed above.
+        expect_ok!(unsafe { restricted.destroy() });
+        destroy_shared.cancel();
+        // SAFETY: Local inactive empty shared aspace; `unified` destroyed above.
+        expect_ok!(unsafe { shared.destroy() });
     }
 }
