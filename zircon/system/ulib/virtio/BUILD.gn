@@ -47,6 +47,7 @@ zx_library("virtio") {
   includes = [ "include" ]
   visibility = [
     ":*",
+    "//src/connectivity/ethernet/drivers/virtio:*",
     "//src/devices/bus/lib/virtio:*",
     "//src/virtualization/bin/*",
   ]

@@ -26,6 +26,7 @@ fx_cc_source_library_zx(
     ],
     includes = ["include"],
     visibility = [
+        "//src/connectivity/ethernet/drivers/virtio:__pkg__",
         "//src/devices/bus/lib/virtio:__pkg__",
         "//src/virtualization/bin:__subpackages__",
     ],
