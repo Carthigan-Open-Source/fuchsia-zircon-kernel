@@ -2239,6 +2239,48 @@ TEST(Vmar, RangeOpSubRegions) {
             vmar.op_range(ZX_VMAR_OP_DECOMMIT, addr, zx_system_get_page_size(), nullptr, 0));
 }
 
+TEST(Vmar, RangeOpZeroAncestorSubregionCrossProcess) {
+  const size_t page_size = zx_system_get_page_size();
+
+  // Process 1 creates a shared vmo, maps it into its own address space, and writes 0xdeadbeef.
+  zx::vmo vmo;
+  zx_vaddr_t map_addr1 = 0;
+  ASSERT_OK(zx::vmo::create(page_size, 0, &vmo));
+  ASSERT_OK(zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, vmo, 0, page_size,
+                                       &map_addr1));
+  auto* mapped = reinterpret_cast<volatile uint32_t*>(map_addr1);
+  *mapped = 0xdeadbeef;
+
+  // Process 1 creates Process 2, maps the vmo as read-only inside a child VMAR of process 2, and
+  // closes both the child vmar and vmo handles so process 2 only has root_vmar2 and a read-only
+  // mapping.
+  zx::process proc2;
+  zx::vmar root_vmar2;
+  zx::vmar child_vmar2;
+  uintptr_t child_addr2 = 0;
+  zx_vaddr_t map_addr2 = 0;
+  ASSERT_OK(zx::process::create(*zx::job::default_job(), kProcessName, sizeof(kProcessName) - 1, 0,
+                                &proc2, &root_vmar2));
+  ASSERT_OK(root_vmar2.allocate(ZX_VM_CAN_MAP_READ | ZX_VM_CAN_MAP_WRITE, 0, page_size,
+                                &child_vmar2, &child_addr2));
+  ASSERT_OK(child_vmar2.map(ZX_VM_PERM_READ, 0, vmo, 0, page_size, &map_addr2));
+  child_vmar2.reset();
+  vmo.reset();
+
+  // Rather than give process 2 a thread and have it execute its own code, we simulate that by
+  // invoking operations on its root vmar.
+
+  // We simulate process 2 attempting to zero the read-only mapping.
+  EXPECT_EQ(ZX_ERR_ACCESS_DENIED,
+            root_vmar2.op_range(ZX_VMAR_OP_ZERO, map_addr2, page_size, nullptr, 0));
+
+  // We expect, from the perspective of process 1, that nothing has been changed.
+  EXPECT_EQ(0xdeadbeef, *mapped);
+
+  // Clean up.
+  ASSERT_OK(zx::vmar::root_self()->unmap(map_addr1, page_size));
+}
+
 // Attempt to unmap a large mostly uncommitted VMO
 TEST(Vmar, UnmapLargeUncommittedTest) {
   zx_handle_t vmo;

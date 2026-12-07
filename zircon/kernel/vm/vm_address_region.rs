@@ -2679,6 +2679,23 @@ impl VmAddressRegion {
                 hint::cold_path();
                 return Err(Status::INVALID_ARGS);
             }
+            // The zero op requires that the memory in the target range is currently writable.
+            if op == RangeOpType::Zero
+                && mapping.parent_locked(guard.token()) != Some(NonNull::from(self))
+            {
+                mapping.enumerate_protection_ranges_locked(
+                    guard.token(),
+                    expected,
+                    size,
+                    |_, _, flags| {
+                        if (flags & ARCH_MMU_FLAG_PERM_WRITE) == 0 {
+                            hint::cold_path();
+                            return Err(Status::ACCESS_DENIED);
+                        }
+                        Err(Status::NEXT)
+                    },
+                )?;
+            }
 
             let result = guard.as_mut().call_unlocked(move || {
                 let result =
