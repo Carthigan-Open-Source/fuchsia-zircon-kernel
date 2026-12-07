@@ -5,8 +5,7 @@ library zx;
 
 type Clock = strict enum : uint32 {
     MONOTONIC = 0;
-    UTC = 1;
-    THREAD = 2;
+    BOOT = 1;
 };
 
 @transport("Syscall")

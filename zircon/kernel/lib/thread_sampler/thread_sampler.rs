@@ -1159,11 +1159,7 @@ mod tests {
     /// Repeatedly sets up, starts, stops, and destroys the global thread sampler.
     #[test]
     fn repeat_start_stop_test() {
-        let config = zx_sampler_config_t {
-            period: ONE_MSEC_NS,
-            buffer_size: PAGE_SIZE,
-            iobuffer_discipline: 0,
-        };
+        let config = zx_sampler_config_t { period: ONE_MSEC_NS, buffer_size: PAGE_SIZE };
         for _ in 0..10 {
             assert_true!(THREAD_SAMPLER.set_up(&config).is_ok());
             assert_true!(THREAD_SAMPLER.start().is_ok());
@@ -1175,11 +1171,7 @@ mod tests {
     /// Writes synthetic samples on all online CPUs and verifies the serialized FXT records.
     #[test]
     fn write_sample_test() {
-        let config = zx_sampler_config_t {
-            period: ONE_MSEC_NS,
-            buffer_size: PAGE_SIZE,
-            iobuffer_discipline: 0,
-        };
+        let config = zx_sampler_config_t { period: ONE_MSEC_NS, buffer_size: PAGE_SIZE };
         let test_state = &THREAD_SAMPLER;
         assert_ok!(test_state.set_up(&config));
         assert_ok!(test_state.start());
@@ -1218,11 +1210,7 @@ mod tests {
     fn state_change() {
         let sampler = &THREAD_SAMPLER;
         assert_eq!(0u64, sampler.state.load(Ordering::Relaxed));
-        let config = zx_sampler_config_t {
-            period: ONE_MSEC_NS,
-            buffer_size: PAGE_SIZE,
-            iobuffer_discipline: 0,
-        };
+        let config = zx_sampler_config_t { period: ONE_MSEC_NS, buffer_size: PAGE_SIZE };
         assert_ok!(sampler.set_up(&config));
         assert_eq!(SamplingState::Configured, sampler.state());
         assert_true!(sampler.start().is_ok());
@@ -1260,11 +1248,7 @@ mod tests {
             assert_false!(sampler.get_buffer_ref_for_writing(i).is_some());
         }
 
-        let config = zx_sampler_config_t {
-            period: ONE_MSEC_NS,
-            buffer_size: PAGE_SIZE,
-            iobuffer_discipline: 0,
-        };
+        let config = zx_sampler_config_t { period: ONE_MSEC_NS, buffer_size: PAGE_SIZE };
         assert_ok!(sampler.set_up(&config));
 
         // Cannot get write buffers unless Running.
@@ -1293,11 +1277,7 @@ mod tests {
     fn timer_references() {
         let test_state = &THREAD_SAMPLER;
         let num_cpus_online = u64::from(get_online_mask().count_ones());
-        let config = zx_sampler_config_t {
-            period: ONE_MSEC_NS,
-            buffer_size: PAGE_SIZE,
-            iobuffer_discipline: 0,
-        };
+        let config = zx_sampler_config_t { period: ONE_MSEC_NS, buffer_size: PAGE_SIZE };
         assert_ok!(test_state.set_up(&config));
         assert_eq!(0u64, get_timer_ref_count(test_state));
 
@@ -1354,11 +1334,7 @@ mod tests {
             }
             // SAFETY: `BOOT_CPU_ID` is online and no spinlocks are held.
             unsafe { migrate_to_cpu(BOOT_CPU_ID) };
-            let config = zx_sampler_config_t {
-                period: ONE_MSEC_NS,
-                buffer_size: PAGE_SIZE,
-                iobuffer_discipline: 0,
-            };
+            let config = zx_sampler_config_t { period: ONE_MSEC_NS, buffer_size: PAGE_SIZE };
             let test_state = &THREAD_SAMPLER;
             let original_online_mask = get_online_mask();
             let secondary_cpus = original_online_mask & !cpu_num_to_mask(BOOT_CPU_ID);
@@ -1385,11 +1361,7 @@ mod tests {
             if num_cpus_online < 2 {
                 return;
             }
-            let config = zx_sampler_config_t {
-                period: ONE_MSEC_NS,
-                buffer_size: PAGE_SIZE,
-                iobuffer_discipline: 0,
-            };
+            let config = zx_sampler_config_t { period: ONE_MSEC_NS, buffer_size: PAGE_SIZE };
             let test_state = &THREAD_SAMPLER;
             for _ in 0..10 {
                 assert_ok!(test_state.set_up(&config));
@@ -1410,11 +1382,7 @@ mod tests {
         let sampler = &THREAD_SAMPLER;
         assert_false!(sampler.get_buffer_ref_for_reading().is_some());
 
-        let config = zx_sampler_config_t {
-            period: ONE_MSEC_NS,
-            buffer_size: PAGE_SIZE,
-            iobuffer_discipline: 0,
-        };
+        let config = zx_sampler_config_t { period: ONE_MSEC_NS, buffer_size: PAGE_SIZE };
         assert_ok!(sampler.set_up(&config));
         assert_true!(sampler.get_buffer_ref_for_reading().is_some());
 
@@ -1431,11 +1399,7 @@ mod tests {
     /// Verifies `read_user` while a sampling session is actively running.
     #[test]
     fn reading_during_session() {
-        let config = zx_sampler_config_t {
-            period: ONE_MSEC_NS,
-            buffer_size: PAGE_SIZE,
-            iobuffer_discipline: 0,
-        };
+        let config = zx_sampler_config_t { period: ONE_MSEC_NS, buffer_size: PAGE_SIZE };
         let sampler = &THREAD_SAMPLER;
         assert_ok!(sampler.set_up(&config));
         assert_ok!(sampler.start());
@@ -1515,11 +1479,7 @@ mod tests {
             ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(BOOT_CPU_ID))
         });
 
-        let config = zx_sampler_config_t {
-            period: ONE_MSEC_NS,
-            buffer_size: PAGE_SIZE,
-            iobuffer_discipline: 0,
-        };
+        let config = zx_sampler_config_t { period: ONE_MSEC_NS, buffer_size: PAGE_SIZE };
         let sampler = &THREAD_SAMPLER;
         assert_ok!(sampler.set_up(&config));
         struct CleanupSampler;
