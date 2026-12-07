@@ -134,12 +134,6 @@ class VmObject : public fbl::ContainableBaseClasses<
 
   using AttributionCounts = struct vm::AttributionCounts;
 
-  // Hint type for VmObjectPaged::HintRange().
-  enum EvictionHint : uint8_t {
-    DontNeed,
-    AlwaysNeed,
-  };
-
   bool is_child_observer_valid() const;
 
   // Returns a null-terminated name, or the empty string if set_name() has not

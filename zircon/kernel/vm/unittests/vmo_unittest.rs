@@ -3586,7 +3586,7 @@ mod vmo_rs {
         // Hint that the page is not needed again.
         assert_ok!(vmo.hint_range(0, PAGE_SIZE, EvictionHint::DontNeed));
 
-        // HintRange() is allowed to replace the page.
+        // `hint_range()` is allowed to replace the page.
         pages[0] = vmo.debug_get_page(0).expect("vmo should have a page at offset 0");
 
         // The page should now have moved to the Isolate queue.
@@ -3645,14 +3645,14 @@ mod vmo_rs {
         let _ = pages;
     }
 
-    /// Tests HintRange(AlwaysNeed) evicts loaned pages.
+    /// Tests `hint_range(AlwaysNeed)` evicts loaned pages.
     #[test]
     fn vmo_always_need_evicts_loaned_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
 
         // Depending on which loaned page we get, it may not still be loaned at
-        // the time HintRange() is called, so try a few times and make sure we
-        // see non-loaned after HintRange() for all the tries.
+        // the time `hint_range()` is called, so try a few times and make sure we
+        // see non-loaned after `hint_range()` for all the tries.
         let try_count = 30;
         for _try_ordinal in 0..try_count {
             let _enable_loaning = ScopedLoaningEnabled::new(true);
@@ -8199,7 +8199,7 @@ mod vmo_rs {
                 assert_ok!(unsafe { poison_vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
             }
 
-            // Decompress page 1 via `prefetch_range` (`DecompressInRange`).
+            // Decompress page 1 via `prefetch_range` (`decompress_in_range`).
             assert_ok!(vmo.prefetch_range(PAGE_SIZE, PAGE_SIZE));
             assert_true!(cow.debug_is_page(PAGE_SIZE));
 

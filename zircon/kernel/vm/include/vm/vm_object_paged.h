@@ -43,7 +43,6 @@ class VmObjectPaged final : private VmObject {
  public:
   using VmObject::AttributionCounts;
   using VmObject::ChildType;
-  using VmObject::EvictionHint;
 
   // |VmObject::options_| bitmask is extended with:
   static constexpr uint32_t kResizable = (1u << 1);
@@ -197,11 +196,6 @@ class VmObjectPaged final : private VmObject {
     return CommitRangeInternal(offset, len, /*pin=*/true, write);
   }
 
-  // Fetches content in the given range of the object. This should operate logically equivalent to
-  // reading such that future reads are quicker.
-  // May block on user pager requests and must be called without locks held.
-  zx_status_t PrefetchRange(uint64_t offset, uint64_t len);
-
   // Removes the pages from this vmo in the range [offset, offset + len) and returns
   // them in pages.  This vmo must be a paged vmo with no parent, and it cannot have any
   // pinned pages in the source range. |offset| and |len| must be page aligned.
@@ -246,11 +240,6 @@ class VmObjectPaged final : private VmObject {
     Guard<CriticalMutex> guard{lock()};
     return cow_pages_;
   }
-
-  // Hint how the specified range is intended to be used, so that the hint can be taken into
-  // consideration when reclaiming pages under memory pressure (if applicable).
-  // May block on user pager requests and must be called without locks held.
-  zx_status_t HintRange(uint64_t offset, uint64_t len, EvictionHint hint);
 
  private:
   // private constructor (use Create())

@@ -607,7 +607,6 @@ kernel_bindgen_crate("vm-object-bindings") {
     "cpp_vm_object_mapping_tree_insert",
   ]
   type_allowlist = [
-    "EvictionHint",
     "Resizability",
     "SnapshotType",
     "SupplyOptions",
@@ -640,7 +639,6 @@ kernel_bindgen_crate("vm-object-bindings") {
     "SnapshotType",
     "SupplyOptions",
     "VmObject_ChildType",
-    "VmObject_EvictionHint",
     "VmObject_RangeChangeOp",
   ]
   function_blocklist = [
@@ -692,8 +690,6 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
     "cpp_vm_object_paged_dirty_pages",
     "cpp_vm_object_paged_dump",
     "cpp_vm_object_paged_free",
-    "cpp_vm_object_paged_hint_range",
-    "cpp_vm_object_paged_prefetch_range",
     "cpp_vm_object_paged_supply_pages",
     "cpp_vm_object_paged_take_pages",
   ]
@@ -704,7 +700,6 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
     "SnapshotType",
     "SupplyOptions",
     "VmObject",
-    "VmObject_EvictionHint",
     "VmObjectPaged_.*",
     "VmPageSpliceList",
     "zx_status_t",
@@ -737,8 +732,7 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
   raw_lines = [
     "#![no_std]",
     "use page_source_bindings::PageSource;",
-    "use vm_object_bindings::{Resizability, SnapshotType, SupplyOptions};",
-    "use vm_object_bindings::{VmObject, VmObject_EvictionHint};",
+    "use vm_object_bindings::{Resizability, SnapshotType, SupplyOptions, VmObject};",
     "use vm_page_list_bindings::VmPageSpliceList;",
     "use zx_types::zx_status_t;",
   ]

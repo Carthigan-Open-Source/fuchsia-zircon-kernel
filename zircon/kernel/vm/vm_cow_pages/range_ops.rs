@@ -765,7 +765,7 @@ impl VmCowPages {
                     // commits, clone creation) must first construct a DeferredOps, acquiring the
                     // same `paged_vmo_lock`, and so cannot run until our child limits are updated.
                     // Lookups that do not take that lock (e.g. `lookup_readable_locked`,
-                    // `page_would_read_zero_locked`, and `PromoteRangeForReclamation` via
+                    // `page_would_read_zero_locked`, and `promote_range_for_reclamation` via
                     // `maybe_page`) only inspect existing content and never generate page requests.
                     // Because `release_owned_pages_locked` above already released our pages beyond
                     // the new size and trimmed our own `parent_limit` to at most the new size,

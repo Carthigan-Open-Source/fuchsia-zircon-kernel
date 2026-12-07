@@ -2256,11 +2256,50 @@ impl VmObjectInterface for VmObjectPaged {
         Status::ok(status)
     }
 
-    fn prefetch_range(&self, offset: u64, len: u64) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` returns a valid `VmObjectPaged` pointer.
-        let status =
-            unsafe { bindings::cpp_vm_object_paged_prefetch_range(self.as_raw(), offset, len) };
-        Status::ok(status)
+    #[inline(never)]
+    fn prefetch_range(&self, mut offset: u64, mut len: u64) -> Result<(), Status> {
+        self.vmo.assert_canary();
+        if self.can_block_on_page_requests() {
+            lockdep::assert_no_locks_held();
+        }
+
+        // Round offset and len to be page aligned. Use a sub-scope to validate that temporary end
+        // calculations cannot be accidentally used later on.
+        {
+            let Some(end) = offset.checked_add(len) else {
+                core::hint::cold_path();
+                return Err(Status::OUT_OF_RANGE);
+            };
+            let end_page = ::page::round_up(end as usize) as u64;
+            if end_page < end {
+                core::hint::cold_path();
+                return Err(Status::OUT_OF_RANGE);
+            }
+            debug_assert!(end_page >= offset);
+            offset = ::page::round_down(offset as usize) as u64;
+            len = end_page - offset;
+        }
+
+        let Some(cow_range) = self.get_cow_range(offset, len) else {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        };
+        // Cannot overflow otherwise `get_cow_range` would have failed.
+        debug_assert!(cow_range.is_page_aligned());
+        if self.cow_pages.is_root_source_user_pager_backed() {
+            // SAFETY: By `self.cow_pages`'s safety invariant, `self.cow_pages` is a non-hidden
+            // `VmCowPages` in `LifeCycle::Alive`, and the caller holds no locks and can block, as
+            // `prefetch_range`'s doc requires.
+            return unsafe {
+                self.cow_pages.protect_range_from_reclamation(
+                    cow_range, /*set_always_need=*/ false, /*ignore_errors=*/ false,
+                )
+            };
+        }
+        // SAFETY: By `self.cow_pages`'s safety invariant, `self.cow_pages` is a non-hidden
+        // `VmCowPages` in `LifeCycle::Alive`, and the caller holds no locks and can block, as
+        // `prefetch_range`'s doc requires.
+        unsafe { self.cow_pages.decompress_in_range(cow_range) }
     }
 
     fn decommit_range(&self, offset: u64, len: u64) -> Result<(), Status> {
@@ -2679,10 +2718,44 @@ impl VmObjectInterface for VmObjectPaged {
     }
 
     fn hint_range(&self, offset: u64, len: u64, hint: EvictionHint) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`.
-        let status =
-            unsafe { bindings::cpp_vm_object_paged_hint_range(self.as_raw(), offset, len, hint) };
-        Status::ok(status)
+        self.vmo.assert_canary();
+
+        if self.can_block_on_page_requests() && hint == EvictionHint::AlwaysNeed {
+            lockdep::assert_no_locks_held();
+        }
+
+        // Ignore hints for non user-pager-backed VMOs. We choose to silently ignore hints for
+        // incompatible combinations instead of failing. This is because the kernel does not make
+        // any explicit guarantees on hints; since they are just hints, the kernel is always free to
+        // ignore them.
+        if !self.cow_pages.can_root_source_evict() {
+            return Ok(());
+        }
+
+        let Some(cow_range) = self.get_cow_range(offset, len) else {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        };
+
+        match hint {
+            EvictionHint::DontNeed => {
+                // SAFETY: By `self.cow_pages`'s safety invariant, `self.cow_pages` is a non-hidden
+                // `VmCowPages` in `LifeCycle::Alive`, and the caller holds no locks and can block,
+                // as `hint_range`'s doc requires.
+                unsafe { self.cow_pages.promote_range_for_reclamation(cow_range) }
+            }
+            EvictionHint::AlwaysNeed => {
+                // Hints are best effort, so ignore any errors in the paging in process.
+                // SAFETY: By `self.cow_pages`'s safety invariant, `self.cow_pages` is a non-hidden
+                // `VmCowPages` in `LifeCycle::Alive`, and the caller holds no locks and can block,
+                // as `hint_range`'s doc requires.
+                unsafe {
+                    self.cow_pages.protect_range_from_reclamation(
+                        cow_range, /*set_always_need=*/ true, /*ignore_errors=*/ true,
+                    )
+                }
+            }
+        }
     }
 
     fn commit_high_priority_pages(&self, offset: u64, len: u64) {

@@ -8344,52 +8344,6 @@ unsafe extern "C" fn rust_vm_cow_pages_supply_pages_locked(
     unsafe { cow.supply_pages_locked(&mut token, range, pages, options, deferred, page_request) }
 }
 
-/// Promotes pages in `range` of `cow` for reclamation under memory pressure.
-///
-/// Acquires `cow.lock()`, so `cow.lock()` must not be held by the caller.
-///
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages` that remains `LifeCycle::Alive` for the duration of
-///   the call and is not a hidden node.
-/// * This acquires `cow.lock()` and can acquire the locks of ancestors of `cow`. The caller must
-///   not hold `cow.lock()` or any other `VmCowPages` lock, and must be in a blockable thread
-///   context with no spinlocks held and no active `ChainLockTransaction`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_promote_range_for_reclamation(
-    cow: &VmCowPages,
-    range: VmCowRange,
-) -> Result<(), Status> {
-    // SAFETY: Caller upholds the `# Safety` preconditions of `promote_range_for_reclamation`.
-    unsafe { cow.promote_range_for_reclamation(range) }
-}
-
-/// Protects pages in `range` of `cow` from reclamation under memory pressure.
-///
-/// Acquires `cow.lock()`, so `cow.lock()` must not be held by the caller.
-///
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages` that remains `LifeCycle::Alive` for the duration of
-///   the call and is not a hidden node.
-/// * This acquires `DeferredOps::new(cow)` (`paged_vmo_lock`) and `cow.lock()`, and can acquire
-///   the locks of ancestors of `cow`. After releasing those it can replace a loaned page through
-///   `replace_page` on the owner of the page, which acquires `paged_vmo_lock` and the lock of the
-///   owner, and it can wait on page requests, which requires that no locks are held. The caller
-///   must hold no locks at all, in particular not `paged_vmo_lock`, `cow.lock()`, any other
-///   `VmCowPages` lock or a spinlock, and must be in a blockable thread context with no active
-///   `ChainLockTransaction`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_protect_range_from_reclamation(
-    cow: &VmCowPages,
-    range: VmCowRange,
-    set_always_need: bool,
-    ignore_errors: bool,
-) -> Result<(), Status> {
-    // SAFETY: Caller upholds the `# Safety` preconditions of `protect_range_from_reclamation`.
-    unsafe { cow.protect_range_from_reclamation(range, set_always_need, ignore_errors) }
-}
-
 /// Marks pages in `range` of `cow` dirty.
 ///
 /// Acquires `cow.lock()`, so `cow.lock()` must not be held by the caller.
@@ -8417,27 +8371,6 @@ unsafe extern "C" fn rust_vm_cow_pages_dirty_pages(
 ) -> Result<(), Status> {
     // SAFETY: The caller upholds `dirty_pages`'s preconditions.
     unsafe { cow.dirty_pages(range, alloc_list, page_request) }
-}
-
-/// Ensures any pages in `range` of `cow` are not compressed.
-///
-/// Acquires `cow.lock()`, so `cow.lock()` must not be held by the caller.
-///
-/// # Safety
-///
-/// * `cow` must be non-null, aligned and point to a valid `VmCowPages` that remains
-///   `LifeCycle::Alive` for the duration of the call and is not a hidden node.
-/// * This acquires `cow.lock()` and can acquire the locks of ancestors of `cow`. After releasing
-///   those it can wait on a page request, which requires that no locks are held. The caller must
-///   hold no locks at all, in particular not `cow.lock()`, any other `VmCowPages` lock or a
-///   spinlock, and must be in a blockable thread context with no active `ChainLockTransaction`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_decompress_in_range(
-    cow: &VmCowPages,
-    range: VmCowRange,
-) -> Result<(), Status> {
-    // SAFETY: Caller upholds the `# Safety` preconditions of `decompress_in_range`.
-    unsafe { cow.decompress_in_range(range) }
 }
 
 /// Replaces any loaned pages in `range` of `cow` with non-loaned pages, writing the prefix length

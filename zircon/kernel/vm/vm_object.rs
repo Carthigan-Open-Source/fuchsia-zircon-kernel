@@ -46,9 +46,16 @@ const LOCAL_TRACE: u32 = 0;
 
 pub use bindings::{
     Resizability, SnapshotType, VmObject_ChildType as ChildType,
-    VmObject_EvictionHint as EvictionHint, VmObject_RangeChangeOp as RangeChangeOp,
-    VmObjectChildObserver,
+    VmObject_RangeChangeOp as RangeChangeOp, VmObjectChildObserver,
 };
+
+/// Hint type for [`VmObjectInterface::hint_range`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvictionHint {
+    DontNeed,
+    AlwaysNeed,
+}
 
 /// Cache maintenance operation type for [`VmObjectInterface::cache_op`].
 #[repr(u8)]

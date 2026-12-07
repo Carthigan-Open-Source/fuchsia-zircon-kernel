@@ -489,26 +489,6 @@ class VmCowPages final : public fbl::RefCountedUpgradeable<VmCowPages> {
   void RangeChangeUpdateMappingsLocked(VmObjectPaged& paged, VmCowRange range, RangeChangeOp op)
       TA_REQ(lock());
 
-  // Promote pages in the specified range for reclamation under memory pressure. |offset| will be
-  // rounded down to the page boundary, and |len| will be rounded up to the page boundary.
-  // Currently used only for pager-backed VMOs to move their pages to the end of the
-  // pager-backed queue, so that they can be evicted first.
-  zx_status_t PromoteRangeForReclamation(VmCowRange range) TA_EXCL(lock());
-
-  // Protect pages in the specified range from reclamation under memory pressure. |offset| will be
-  // rounded down to the page boundary, and |len| will be rounded up to the page boundary. Any
-  // absent pages in the range will first be committed and then, if |set_always_need| is true, the
-  // |always_need| flag in the pages will be set.
-  // If the |ignore_errors| flag is set then any per page errors will be ignored and future pages in
-  // the range will still be operated on. If this flag is not set then any kind of error causes an
-  // immediate abort.
-  zx_status_t ProtectRangeFromReclamation(VmCowRange range, bool set_always_need,
-                                          bool ignore_errors) TA_EXCL(lock());
-
-  // Ensures any pages in the specified range are not compressed, but does not otherwise commit any
-  // pages.
-  zx_status_t DecompressInRange(VmCowRange range) TA_EXCL(lock());
-
   bool DebugIsPage(uint64_t offset) const;
   bool DebugIsMarker(uint64_t offset) const;
   uint32_t DebugGetMarkerShareCount(uint64_t offset) const;
@@ -1212,14 +1192,9 @@ zx_status_t rust_vm_cow_pages_supply_pages_locked(VmCowPages* cow, VmCowRange ra
                                                   VmPageSpliceList* pages, SupplyOptions options,
                                                   VmCowPages::DeferredOps* deferred,
                                                   MultiPageRequest* page_request);
-zx_status_t rust_vm_cow_pages_promote_range_for_reclamation(VmCowPages* cow, VmCowRange range);
-zx_status_t rust_vm_cow_pages_protect_range_from_reclamation(VmCowPages* cow, VmCowRange range,
-                                                             bool set_always_need,
-                                                             bool ignore_errors);
 zx_status_t rust_vm_cow_pages_dirty_pages(VmCowPages* cow, VmCowRange range,
                                           VmPageDoublyLinkedList* alloc_list,
                                           AnonymousPageRequest* page_request);
-zx_status_t rust_vm_cow_pages_decompress_in_range(VmCowPages* cow, VmCowRange range);
 zx_status_t rust_vm_cow_pages_replace_pages_with_non_loaned_locked(
     VmCowPages* cow, VmCowRange range, VmCowPages::DeferredOps* deferred,
     AnonymousPageRequest* page_request, uint64_t* non_loaned_len);
@@ -1448,22 +1423,11 @@ inline zx_status_t VmCowPages::SupplyPagesLocked(VmCowRange range, VmPageSpliceL
   return rust_vm_cow_pages_supply_pages_locked(this, range, pages, options, &deferred,
                                                page_request);
 }
-inline zx_status_t VmCowPages::PromoteRangeForReclamation(VmCowRange range) {
-  return rust_vm_cow_pages_promote_range_for_reclamation(this, range);
-}
-inline zx_status_t VmCowPages::ProtectRangeFromReclamation(VmCowRange range, bool set_always_need,
-                                                           bool ignore_errors) {
-  return rust_vm_cow_pages_protect_range_from_reclamation(this, range, set_always_need,
-                                                          ignore_errors);
-}
 inline zx_status_t VmCowPages::DirtyPages(VmCowRange range, VmPageDoublyLinkedList* alloc_list,
                                           AnonymousPageRequest* page_request) {
   DEBUG_ASSERT(alloc_list);
   DEBUG_ASSERT(page_request);
   return rust_vm_cow_pages_dirty_pages(this, range, alloc_list, page_request);
-}
-inline zx_status_t VmCowPages::DecompressInRange(VmCowRange range) {
-  return rust_vm_cow_pages_decompress_in_range(this, range);
 }
 inline zx_status_t VmCowPages::ReplacePagesWithNonLoanedLocked(VmCowRange range,
                                                                DeferredOps& deferred,
