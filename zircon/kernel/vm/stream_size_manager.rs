@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::kernel::event::Event;
+use crate::kernel::event::AutounsignalEvent;
 use crate::ksync_kernel::TrackedMutex;
 use core::pin::Pin;
 use core::ptr::NonNull;
@@ -59,7 +59,7 @@ pub struct Operation {
     read_node: DoublyLinkedListNode<Operation>,
 
     #[pin]
-    ready_event: Event,
+    ready_event: AutounsignalEvent,
 
     #[mutex(StreamSizeManagerLockClass)]
     phantom_lock: KMutex<PhantomMutex>,
@@ -91,7 +91,7 @@ impl Operation {
         pin_init!(Self {
             write_node: DoublyLinkedListNode::new(),
             read_node: DoublyLinkedListNode::new(),
-            ready_event <- Event::init_unsignaled(),
+            ready_event <- AutounsignalEvent::init_unsignaled(),
             phantom_lock: KMutex::new(PhantomMutex),
             parent: parent as *const StreamSizeManager,
             valid: false.into(),
@@ -850,7 +850,9 @@ pub unsafe extern "C" fn rust_stream_size_manager_recycle(
 mod tests {
     use super::{Operation, StreamSizeManager};
     use crate::kernel::loop_limiter::LoopLimiter;
-    use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority, r#yield as thread_yield};
+    use crate::kernel::thread::{
+        DEFAULT_PRIORITY, create_with_priority, sleep_relative, r#yield as thread_yield,
+    };
     use crate::platform_rs::timer::{DurationMono, InstantMono};
     use core::ffi::{c_int, c_void};
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1103,5 +1105,166 @@ mod tests {
         expect_false!(state.regressed.load(Ordering::Relaxed));
         expect_true!(state.commits.load(Ordering::Relaxed) > 0);
         expect_eq!(ssm.get_stream_size(), progress);
+    }
+
+    /// Polls `cond` until it returns `true` or `timeout` elapses, sleeping 1ms between checks.
+    fn poll_until(timeout: DurationMono, mut cond: impl FnMut() -> bool) -> bool {
+        let mut limiter = LoopLimiter::<1>::with_duration(timeout);
+        loop {
+            if cond() {
+                return true;
+            }
+            if limiter.exceeded() {
+                return false;
+            }
+            let _ = sleep_relative(DurationMono::from_millis(1));
+        }
+    }
+
+    /// Verifies that a shrinking `SetSize` queued behind both an active read and an active write
+    /// re-blocks cleanly without leaving `ready_event` latched signaled after the first queue
+    /// drains.
+    fn test_set_stream_size_blocks_after_first_queue_drains(drain_write_first: bool) -> bool {
+        let run = unittest::subtest!(|| {
+            const INITIAL_SIZE: u64 = 4096;
+
+            struct SharedState {
+                ssm: RefPtr<StreamSizeManager>,
+                completed: AtomicBool,
+            }
+
+            extern "C" fn set_size_worker(arg: *mut c_void) -> c_int {
+                // SAFETY: `arg` points to `state` on the test thread's stack, which outlives this
+                // worker because the test joins this thread before `state` goes out of scope.
+                let state = unsafe { &*arg.cast::<SharedState>() };
+
+                pin_init::stack_pin_init!(let op_set = Operation::init(&state.ssm));
+                ksync::lock!(let mut guard = state.ssm.lock().lock());
+                state.ssm.begin_set_stream_size_locked(&mut guard, 0, &op_set);
+                op_set.commit_locked(guard.as_mut().token_mut());
+                state.completed.store(true, Ordering::Release);
+                0
+            }
+
+            let ssm = unwrap_ok!(StreamSizeManager::create(INITIAL_SIZE));
+            let state = SharedState { ssm: ssm.clone(), completed: AtomicBool::new(false) };
+
+            // SAFETY: `set_size_worker` is a valid C entry point, and `state` outlives `worker`
+            // because `worker` is unconditionally joined below before `state` is dropped.
+            let worker = unwrap_ok!(unsafe {
+                create_with_priority(
+                    c"ssm-set-size-worker".as_ptr(),
+                    set_size_worker,
+                    core::ptr::from_ref(&state).cast_mut().cast(),
+                    DEFAULT_PRIORITY,
+                )
+            });
+
+            pin_init::stack_pin_init!(let op_read = Operation::init(&ssm));
+            pin_init::stack_pin_init!(let op_write = Operation::init(&ssm));
+
+            {
+                ksync::lock!(let mut guard = ssm.lock().lock());
+                let limit =
+                    ssm.begin_read_locked(guard.as_mut().token_mut(), INITIAL_SIZE, &op_read);
+                expect_eq!(limit, INITIAL_SIZE);
+                let prev = ssm.begin_write_locked(&mut guard, INITIAL_SIZE, &op_write);
+                expect_true!(prev.is_none());
+            }
+
+            // SAFETY: `worker` was just created and has not been resumed or joined yet.
+            unsafe {
+                worker.resume();
+            }
+
+            // Wait until `worker` has queued `op_set` behind `op_read` and `op_write` and blocked.
+            let queued = poll_until(DurationMono::from_seconds(5), || {
+                ksync::lock!(let guard = ssm.lock().lock());
+                let ssm_guard = ssm.guard_lock_from_guard(&guard);
+                ssm_guard.read_q().back().is_some_and(|op| !core::ptr::eq(op, &*op_read))
+            });
+            expect_true!(queued);
+
+            let initially_blocked = poll_until(DurationMono::from_seconds(5), || {
+                // SAFETY: `worker` is live and unjoined (joined unconditionally below), and
+                // neither `worker`'s lock nor any `ChainLockTransaction` is held here.
+                unsafe { worker.is_blocked() }
+            });
+            expect_true!(initially_blocked);
+            expect_false!(state.completed.load(Ordering::Acquire));
+
+            // Drain the first queue while keeping the other queue blocked. This signals
+            // `op_set.ready_event`; with an `AutounsignalEvent`, `worker` wakes, checks the
+            // remaining queue, and sleeps again with `ready_event` unsignaled instead of
+            // busy-spinning.
+            {
+                ksync::lock!(let mut guard = ssm.lock().lock());
+                if drain_write_first {
+                    op_write.commit_locked(guard.as_mut().token_mut());
+                } else {
+                    op_read.commit_locked(guard.as_mut().token_mut());
+                }
+            }
+
+            let reblocked_unsignaled = poll_until(DurationMono::from_seconds(1), || {
+                // SAFETY: `worker` is live and unjoined (joined unconditionally below), and
+                // neither `worker`'s lock nor any `ChainLockTransaction` is held here.
+                if !unsafe { worker.is_blocked() } {
+                    return false;
+                }
+                let is_signaled = {
+                    ksync::lock!(let guard = ssm.lock().lock());
+                    let ssm_guard = ssm.guard_lock_from_guard(&guard);
+                    let op_set = if drain_write_first {
+                        ssm_guard.read_q().back().filter(|&op| !core::ptr::eq(op, &*op_read))
+                    } else {
+                        ssm_guard.write_q().back().filter(|&op| !core::ptr::eq(op, &*op_write))
+                    };
+                    op_set.is_none_or(|op| op.ready_event.is_signaled())
+                };
+                // Re-check `is_blocked` after dropping `ssm.lock()` so a transient mutex wait is
+                // not mistaken for sleeping on `ready_event`.
+                // SAFETY: `worker` is live and unjoined (joined unconditionally below), and
+                // neither `worker`'s lock nor any `ChainLockTransaction` is held here.
+                !is_signaled && unsafe { worker.is_blocked() }
+            });
+            expect_true!(reblocked_unsignaled);
+            expect_false!(state.completed.load(Ordering::Acquire));
+
+            // Drain the remaining blocker so `worker` can finish and be joined cleanly.
+            {
+                ksync::lock!(let mut guard = ssm.lock().lock());
+                if drain_write_first {
+                    op_read.commit_locked(guard.as_mut().token_mut());
+                } else {
+                    op_write.commit_locked(guard.as_mut().token_mut());
+                }
+            }
+
+            // SAFETY:
+            // * `worker` was created above without detaching, forgetting, or prior join, and is
+            //   joined only once here.
+            // * The current test thread is not `worker`, holds no `&Thread` reference to `worker`,
+            //   and does not use `worker` after `join` returns `Ok`.
+            // * Blocking is permitted here: no `worker` lock, `Thread::get_list_lock()`, spinlock,
+            //   or active `ChainLockTransaction` is held.
+            let join_status = unsafe { worker.join(InstantMono::INFINITE) };
+            assert!(join_status.is_ok(), "failed to join worker thread: {join_status:?}");
+            expect_true!(state.completed.load(Ordering::Acquire));
+            expect_eq!(ssm.get_stream_size(), 0);
+        });
+        run()
+    }
+
+    /// Tests that `SetSize` re-blocks cleanly on `read_q` after `write_q` finishes first.
+    #[test]
+    fn set_stream_size_blocks_after_write_queue_drains() {
+        expect_true!(test_set_stream_size_blocks_after_first_queue_drains(true));
+    }
+
+    /// Tests that `SetSize` re-blocks cleanly on `write_q` after `read_q` finishes first.
+    #[test]
+    fn set_stream_size_blocks_after_read_queue_drains() {
+        expect_true!(test_set_stream_size_blocks_after_first_queue_drains(false));
     }
 }
