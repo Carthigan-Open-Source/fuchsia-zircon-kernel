@@ -77,7 +77,10 @@ pub unsafe extern "C" fn rust_port_dispatcher_make_observer(
 /// # Safety
 ///
 /// `disp` must be a valid, initialized `PortDispatcher`, and `port_packet` must be null or point
-/// to a valid, initialized `PortPacket` that is not in any container.
+/// to a valid, initialized `PortPacket` that satisfies [`PortDispatcher::queue`]'s safety
+/// preconditions (not in any container, and allocated from a `PortAllocator` that remains live
+/// until `port_packet` is freed via [`PortPacket::free`] or confirmed canceled via
+/// [`PortDispatcher::cancel_queued_packet`] returning `true`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_port_dispatcher_queue(
     disp: &PortDispatcher,
@@ -87,7 +90,9 @@ pub unsafe extern "C" fn rust_port_dispatcher_queue(
         return zx_status::Status::INVALID_ARGS.into_raw();
     };
     let res = {
-        // SAFETY: `disp` is valid and `port_packet` is non-null and valid per the caller contract.
+        // SAFETY: `disp` is valid and `port_packet` is non-null and satisfies
+        // `PortDispatcher::queue`'s container and allocator-lifetime preconditions per the caller
+        // contract.
         unsafe { disp.queue(port_packet) }
     };
     zx_status::Status::result_into_raw(res)

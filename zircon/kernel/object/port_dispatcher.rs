@@ -1181,7 +1181,8 @@ impl PortDispatcher {
             pkt.packet.packet_type = zx_packet_type_t::ZX_PKT_TYPE_USER as u32;
         }
 
-        // SAFETY: `port_packet` points to a newly allocated valid PortPacket.
+        // SAFETY: `port_packet` points to a newly allocated, initialized, unlinked `PortPacket`
+        // whose allocator is the `'static` `DEFAULT_PORT_ALLOCATOR`, which remains live forever.
         let status = unsafe { self.queue(port_packet) };
         if status.is_err() {
             core::hint::cold_path();
@@ -1274,9 +1275,14 @@ impl PortDispatcher {
     /// # Safety
     ///
     /// `port_packet` must point to a valid, initialized `PortPacket` that is not currently in
-    /// any container, allocated from a `PortAllocator` that outlives any queued packets (or
-    /// cancels them before destruction). On `Ok(())`, ownership of `port_packet` is transferred
-    /// to the port; on `Err(...)`, the caller retains ownership of `port_packet`.
+    /// any container, allocated from a `PortAllocator` that remains live until `port_packet` is
+    /// freed via [`PortPacket::free`] (or confirmed canceled via [`Self::cancel_queued_packet`]
+    /// returning `true`; bulk cancellation via [`Self::cancel_key`], [`Self::cancel_queued`], or
+    /// [`Self::cancel_queued_handle`] does not wait for packets already unlinked by concurrent
+    /// [`Self::dequeue`], [`Self::cancel_key`], [`Self::cancel_queued`],
+    /// [`Self::cancel_queued_handle`], or [`Self::on_zero_handles`] calls). On `Ok(())`,
+    /// ownership of `port_packet` is transferred to the port; on `Err(...)`, the caller retains
+    /// ownership of `port_packet`.
     pub unsafe fn queue(&self, port_packet: NonNull<PortPacket>) -> Result<(), Status> {
         // SAFETY: `port_packet` is valid per this function's contract, and `observer` is null.
         unsafe {
@@ -1968,8 +1974,10 @@ mod tests {
     /// Allocates a packet from the default cache allocator and queues it on `port` with `key`.
     fn queue_cache_packet(port: &PortDispatcher, key: u64) -> NonNull<PortPacket> {
         let mut packet = NonNull::new(PortPacketCacheAllocator.alloc()).unwrap();
-        // SAFETY: `packet` was just allocated from the default cache allocator, is valid and
-        // not yet shared with anyone else.
+        // SAFETY: `packet` was just allocated from `PortPacketCacheAllocator`, so it is valid,
+        // initialized, unlinked, and uniquely owned prior to `queue`, and its allocator is the
+        // `'static` `DEFAULT_PORT_ALLOCATOR`, which remains live forever (through
+        // `PortPacket::free`).
         unsafe {
             let pkt = packet.as_mut();
             pkt.packet.key = key;
@@ -2021,9 +2029,6 @@ mod tests {
             state.free_count.set(state.free_count.get() + 1);
         }
 
-        let (handle, _) = unwrap_ok!(PortDispatcher::create(0));
-        let port = handle.dispatcher();
-
         let counting_allocator = CountingPortAllocator {
             allocator: PortAllocator::new(counting_free),
             free_count: Cell::new(0),
@@ -2042,8 +2047,15 @@ mod tests {
         keep_pkt.packet.key = KEEP_KEY;
         keep_pkt.packet.packet_type = zx_packet_type_t::ZX_PKT_TYPE_USER as u32;
 
-        // SAFETY: `cancel_pkt` and `keep_pkt` are valid stack-allocated `PortPacket`s that outlive
-        // `handle`.
+        let (handle, _) = unwrap_ok!(PortDispatcher::create(0));
+        let port = handle.dispatcher();
+
+        // SAFETY: `cancel_pkt` and `keep_pkt` are valid, initialized, unlinked stack-allocated
+        // `PortPacket`s whose `allocator` points to `counting_allocator` (at offset 0 with
+        // full-struct provenance). Because `counting_allocator`, `cancel_pkt`, and `keep_pkt` are
+        // declared before `handle` (the sole owner of `port`, with no concurrent threads), `handle`
+        // drops first even on early `assert_*!` returns, running `on_zero_handles` and completing
+        // every `PortPacket::free` call before any of them are dropped.
         unsafe {
             assert_ok!(port.queue(NonNull::from(&mut cancel_pkt)));
             assert_ok!(port.queue(NonNull::from(&mut keep_pkt)));
@@ -2067,8 +2079,10 @@ mod tests {
         let port2 = handle2.dispatcher();
         let freed_before = ephemeral_packets_freed();
         let mut cache_pkt = unwrap_some!(NonNull::new(PortPacketCacheAllocator.alloc()));
-        // SAFETY: `cache_pkt` was just allocated from the default cache allocator and is uniquely
-        // owned prior to `queue`.
+        // SAFETY: `cache_pkt` was just allocated from `PortPacketCacheAllocator`, so it is valid,
+        // initialized, unlinked, and uniquely owned prior to `queue`, and its allocator is the
+        // `'static` `DEFAULT_PORT_ALLOCATOR`, which remains live forever (through
+        // `PortPacket::free`).
         unsafe {
             let pkt = cache_pkt.as_mut();
             assert_true!(pkt.is_ephemeral());
@@ -2360,8 +2374,8 @@ mod tests {
             }
         }
 
-        let (handle, _) = unwrap_ok!(PortDispatcher::create(0));
-        let port: RefPtr<PortDispatcher> = handle.dispatcher().clone();
+        let (port_handle, _) = unwrap_ok!(PortDispatcher::create(0));
+        let port: RefPtr<PortDispatcher> = port_handle.dispatcher().clone();
 
         let mut a = PortPacket::new(core::ptr::null(), core::ptr::null_mut());
         a.packet.key = 1;
@@ -2382,8 +2396,18 @@ mod tests {
         };
         let allocator: *mut PortAllocator = core::ptr::from_ref(&ctx).cast_mut().cast();
 
-        // SAFETY: `a_ptr` and `b_ptr` point to valid stack-pinned `PortPacket`s that outlive
-        // `port`, and writing through `a_ptr` / `b_ptr` preserves their Stacked Borrows provenance.
+        // Move `port_handle` into a binding declared after `a`, `b`, and `ctx` so `handle` drops
+        // first even on an early `assert_ok!` return, running `on_zero_handles` while `ctx`, `b`,
+        // `a`, and `port` are all still live.
+        let handle = port_handle;
+
+        // SAFETY: `a_ptr` and `b_ptr` point to valid, initialized, unlinked stack-allocated
+        // `PortPacket`s whose `allocator` points to `ctx` (at offset 0 with full-struct
+        // provenance), and writing through `a_ptr` / `b_ptr` preserves their Stacked Borrows
+        // provenance. Because `handle` is bound after `a`, `b`, and `ctx` (with no other threads
+        // accessing `port`), `handle` drops first even on early `assert_ok!` returns, running
+        // `on_zero_handles` and completing all `PortPacket::free` calls before `ctx`, `b`, `a`, or
+        // `port` drop.
         unsafe {
             (*a_ptr).allocator = allocator;
             (*b_ptr).allocator = allocator;
