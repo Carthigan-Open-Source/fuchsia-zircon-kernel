@@ -1029,7 +1029,7 @@ def _identify_offset_to_reload(pc):
         addr = _align(addr - 1, 12)
         target = addr + offset
         value = _read_pointer(target)
-        if value == None:
+        if value is None:
             break
         if addr == value:
             found = True
