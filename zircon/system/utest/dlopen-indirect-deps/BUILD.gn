@@ -44,53 +44,35 @@ cc_test_executable("dlopen-indirect-deps") {
   emit_tool_path = false
 }
 
-source_set("dlopen-indirect-deps-test-module_lib") {
-  testonly = true
-  sources = [ "dlopen-indirect-deps-test-module/test-module.c" ]
-  visibility = [ ":*" ]
-}
-
 shared_library("dlopen-indirect-deps-test-module") {
   testonly = true
+  sources = [ "dlopen-indirect-deps-test-module/test-module.c" ]
+  deps = [ ":dlopen-indirect-deps-test-liba" ]
   visibility = [
     ":*",
     "//zircon/system/utest/debugger:*",
   ]
-  deps = [ ":dlopen-indirect-deps-test-module_lib" ]
-  deps += [ ":dlopen-indirect-deps-test-liba" ]
-}
-
-source_set("dlopen-indirect-deps-test-liba_lib") {
-  testonly = true
-  sources = [
-    "dlopen-indirect-deps-test-module/dlopen-indirect-deps-test-liba/liba.c",
-  ]
-  visibility = [ ":*" ]
 }
 
 shared_library("dlopen-indirect-deps-test-liba") {
   testonly = true
+  sources = [
+    "dlopen-indirect-deps-test-module/dlopen-indirect-deps-test-liba/liba.c",
+  ]
+  deps = [ ":dlopen-indirect-deps-test-libb" ]
   visibility = [
     ":*",
     "//zircon/system/utest/debugger:*",
   ]
-  deps = [ ":dlopen-indirect-deps-test-liba_lib" ]
-  deps += [ ":dlopen-indirect-deps-test-libb" ]
-}
-
-source_set("dlopen-indirect-deps-test-libb_lib") {
-  testonly = true
-  sources = [ "dlopen-indirect-deps-test-module/dlopen-indirect-deps-test-liba/dlopen-indirect-deps-test-libb/libb.c" ]
-  visibility = [ ":*" ]
 }
 
 shared_library("dlopen-indirect-deps-test-libb") {
   testonly = true
+  sources = [ "dlopen-indirect-deps-test-module/dlopen-indirect-deps-test-liba/dlopen-indirect-deps-test-libb/libb.c" ]
   visibility = [
     ":*",
     "//zircon/system/utest/debugger:*",
   ]
-  deps = [ ":dlopen-indirect-deps-test-libb_lib" ]
 }
 
 fuchsia_unittest_package("dlopen-indirect-deps-test-pkg") {
