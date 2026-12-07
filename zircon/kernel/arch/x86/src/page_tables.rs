@@ -218,9 +218,9 @@ pub(super) trait TlbTracker {
 ///   immediately invalidating hardware TLBs, or, for guest policies whose tables are consumed only
 ///   in VMX non-root or SVM guest mode and never in host mode, by synchronously forcing every
 ///   affected CPU out of guest mode and requiring any future guest entry to flush stale guest
-///   translations before executing guest instructions), because `ConsistencyManager::drop` frees
-///   queued page table pages back to the PMM relying on stale translations being invalidated or
-///   made unusable per this contract.
+///   translations before executing guest instructions), because [`DeferredPageFreeList`] frees
+///   queued page table pages back to the PMM once [`ConsistencyManager`] drops and `pt.lock` is
+///   released.
 pub(super) unsafe trait PageTablePolicy: Sized {
     /// Context type stored in [`X86PageTable::ctx`].
     type Context;
@@ -308,17 +308,83 @@ enum CheckForEmptyPt {
     Yes,
 }
 
+/// Pinned list of unlinked MMU page table pages returned to the PMM on drop.
+///
+/// Constructed *outside* `pt.lock` so `pmm::free_list()` executes after unlocking, while the
+/// [`ConsistencyManager`] that populates it lives *inside* `pt.lock` and flushes TLB entries on
+/// drop before `pt.lock` is released.
+#[pin_data(PinnedDrop)]
+struct DeferredPageFreeList {
+    /// `VmPage`s to release to the PMM after TLB invalidation and lock release.
+    // Safety invariant: Every page in `pages` is an exclusively owned, unlinked, non-loaned MMU
+    // page table page with `num_mappings == 0`. Whenever `needs_flush` is `false`, all stale
+    // TLB/PSC/guest translations referencing pages in `pages` have already been synchronously
+    // invalidated or made unusable per `PageTablePolicy::tlb_invalidate`.
+    #[pin]
+    pages: VmPageDoublyLinkedList,
+    /// Set whenever a page is queued via `ConsistencyManager::queue_free` and cleared
+    /// unconditionally in `ConsistencyManager::force_flush` (including on `Drop`). Prevents
+    /// freeing pages whose TLB shootdown was skipped (e.g., if `ConsistencyManager` were
+    /// forgotten via `core::mem::forget`).
+    needs_flush: bool,
+}
+
+impl DeferredPageFreeList {
+    fn new() -> impl PinInit<Self> {
+        pin_init!(Self { pages <- VmPageDoublyLinkedList::new(), needs_flush: false })
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for DeferredPageFreeList {
+    fn drop(self: Pin<&mut Self>) {
+        let this = self.project();
+        if *this.needs_flush {
+            core::hint::cold_path();
+            // SAFETY: `self` exclusively owns every `VmPage` in `this.pages` (by
+            // `DeferredPageFreeList`'s safety invariant); we intentionally leak them here rather
+            // than freeing them while stale TLB/PSC entries may still reference them (e.g., if
+            // the owning `ConsistencyManager` was forgotten) and immediately panic, so no former
+            // element's intrusive node will ever be touched by a list/cursor operation or dropped.
+            unsafe { this.pages.clear_unsafe() };
+            panic!("DeferredPageFreeList dropped without flushing pending TLB invalidations");
+        }
+        if !this.pages.is_empty() {
+            core::hint::cold_path();
+            if cfg!(debug_assertions) {
+                for p in this.pages.iter() {
+                    debug_assert!(p.state() == VmPageState::MMU);
+                    // SAFETY: By `DeferredPageFreeList`'s safety invariant, every page in `pages`
+                    // is an exclusively owned unlinked MMU page table page.
+                    debug_assert_eq!(unsafe { p.get_num_mappings() }, 0);
+                }
+            }
+            // SAFETY: By `DeferredPageFreeList`'s safety invariant, every page in `pages` is an
+            // exclusively owned, unlinked, non-loaned MMU page table page with `num_mappings == 0`,
+            // and `*this.needs_flush == false` guarantees all stale TLB/PSC/guest translations
+            // were synchronously invalidated or made unusable per `PageTablePolicy::tlb_invalidate`
+            // before `self` dropped.
+            unsafe { pmm::free_list(this.pages) };
+        }
+    }
+}
+
 /// Utility for managing consistency of the page tables across TLBs and guest translations. It
 /// ensures that queued page table pages are not freed while any CPU can still consume a translation
 /// referring to them (translations invalidated or made unusable per
 /// [`PageTablePolicy::tlb_invalidate`]). All x86 CPU, EPT, and NPT page table walkers are
 /// cache-coherent and `dev/iommu` does not use [`X86PageTable`], so no cache-line flusher is
-/// needed. `finish` MUST be called on this struct, even if the page table change failed.
+/// needed.
 ///
-/// The aspace lock *must* be held over the full operation of the `ConsistencyManager`, from
-/// `queue_free` to `finish`. The lock must be held continuously, due to the strategy employed here
-/// of only invalidating actual vaddrs with changing entries, and not all vaddrs an operation
-/// applies to. Otherwise the following scenario is possible:
+/// Lives *inside* `pt.lock` (borrowing its `LockToken`) and borrows a [`DeferredPageFreeList`]
+/// living *outside* `pt.lock`. Dropping automatically flushes pending TLB invalidations while
+/// `pt.lock` is still held: lifetimes (`'lock` and `'free`) statically enforce `flush -> unlock`
+/// and `flush -> pmm::free_list`, while declaring [`DeferredPageFreeList`] outside `pt.lock`
+/// orders `unlock -> pmm::free_list`.
+///
+/// Holding `pt.lock` continuously until TLB invalidations complete is required because only vaddrs
+/// with changing entries are invalidated, not the entire requested range. Otherwise:
+///
 ///  1. Thread 1 performs an Unmap and removes PTE entries, but drops the lock prior to
 ///     invalidation.
 ///  2. Thread 2 performs an Unmap, no PTE entries are removed, no invalidations occur.
@@ -326,167 +392,118 @@ enum CheckForEmptyPt {
 ///     returns them to the pmm.
 ///  4. Thread 3 attempts to access this region and is now able to read/write to returned pages as
 ///     invalidations have not occurred.
-///
-/// This scenario is possible as the mappings here are not the source of truth of resource
-/// management, but a cache of information from other parts of the system. If thread 2 wanted to
-/// guarantee that the pages were free it could issue its own TLB invalidations for the vaddr
-/// range, even though it found no entries. However this is not the strategy employed here at the
-/// moment.
-#[pin_data(PinnedDrop)]
 // Keep hot metadata fields ahead of the policy-owned `tlb` buffer for 1-byte `disp8` addressing.
 #[repr(C)]
-struct ConsistencyManager<'a, T: PageTablePolicy> {
-    pt: &'a X86PageTable<T>,
-
-    /// Tracks whether [`Self::finish`] has been called in debug builds.
-    #[cfg(debug_assertions)]
-    finished: bool,
-
-    /// `VmPage`s to release to the PMM after the TLB invalidation occurs.
-    #[pin]
-    to_free: VmPageDoublyLinkedList,
-
-    /// TLB invalidations that need to occur.
+struct ConsistencyManager<'pt, 'free, 'lock, T: PageTablePolicy> {
+    // Safety invariant: `pt` is initialized with a live `ctx()` and satisfies
+    // `PageTablePolicy::tlb_invalidate`'s hardware preconditions for the lifetime of `self`;
+    // `token` belongs specifically to `pt.lock`; and `tlb` was created by
+    // `pt.policy.new_tlb_tracker(pt)` after `pt`'s initialization with every recorded address
+    // valid for `T`.
+    pt: &'pt X86PageTable<T>,
+    token: &'lock LockToken<'lock, X86PageTableLockClass<T>>,
+    to_free: Pin<&'free mut DeferredPageFreeList>,
+    /// TLB invalidations that need to occur before `pt.lock` is released.
     tlb: T::TlbTracker,
 }
 
-impl<'a, T: PageTablePolicy> ConsistencyManager<'a, T> {
-    /// Creates an in-place pinned initializer for a [`ConsistencyManager`] bound to `pt`.
-    fn new(pt: &'a X86PageTable<T>) -> impl PinInit<Self> {
-        pin_init!(Self {
-            pt,
-            #[cfg(debug_assertions)]
-            finished: false,
-            to_free <- VmPageDoublyLinkedList::new(),
-            tlb: pt.policy.new_tlb_tracker(pt),
-        })
+impl<'pt, 'free, 'lock, T: PageTablePolicy> ConsistencyManager<'pt, 'free, 'lock, T> {
+    /// Creates a [`ConsistencyManager`] bound to `pt`, `token`, and `to_free`.
+    ///
+    /// # Safety
+    ///
+    /// - `token` must be a lock token acquired specifically from `pt.lock`.
+    /// - `pt` and the execution environment must satisfy [`PageTablePolicy::tlb_invalidate`]'s
+    ///   context and hardware preconditions (initialized `pt` with live `ctx`, CPL 0,
+    ///   `early_init_percpu` and `mmu::early_init` completed, and for host MMU policies
+    ///   `CR4.PGE == 1`, `CR4.PCIDE == 1` when PCID is enabled, and PCID `< 4096`) for the
+    ///   lifetime of `Self`.
+    #[inline]
+    unsafe fn new(
+        pt: &'pt X86PageTable<T>,
+        token: &'lock LockToken<'lock, X86PageTableLockClass<T>>,
+        to_free: Pin<&'free mut DeferredPageFreeList>,
+    ) -> Self {
+        Self { pt, token, to_free, tlb: pt.policy.new_tlb_tracker(pt) }
     }
 
-    /// Queues an unlinked MMU page table page to be returned to the PMM once this
-    /// `ConsistencyManager` drops (after TLB invalidation and after releasing `pt.lock`).
+    /// Queues an unlinked MMU page table page to be returned to the PMM once `to_free` drops
+    /// (after this `ConsistencyManager` flushes TLBs and `pt.lock` is released).
     ///
     /// # Safety
     ///
     /// - `page` must be a valid allocated, non-loaned (`!page.is_loaned()`) PMM page in `MMU`
     ///   state with `num_mappings == 0` that has not already been freed, is not linked into any
     ///   intrusive container, and is no longer reachable from any page table, with exclusive
-    ///   ownership transferred to `self`.
-    /// - `_token` must be a lock token acquired specifically from `pt.lock`.
-    /// - The caller must call [`Self::finish`] and drop `pt.lock` before `self` is dropped.
-    unsafe fn queue_free(
-        self: Pin<&mut Self>,
-        page: VmPagePtr,
-        _token: &LockToken<'_, X86PageTableLockClass<T>>,
-    ) {
-        let this = self.project();
-        #[cfg(debug_assertions)]
-        debug_assert!(!*this.finished);
-        let pt = *this.pt;
+    ///   ownership transferred to `self.to_free`.
+    /// - The TLB/PSC invalidation for the entry that unlinked `page` must already have been
+    ///   recorded in `self` (or already flushed via [`Self::force_flush`]).
+    unsafe fn queue_free(&mut self, page: VmPagePtr) {
         debug_assert!(page.state() == VmPageState::MMU);
         // SAFETY: Caller guarantees `page` is an exclusively owned MMU page table page.
         debug_assert_eq!(unsafe { page.get_num_mappings() }, 0);
-        // SAFETY: Caller guarantees `page` is not in any intrusive container and transfers
-        // ownership to `to_free`.
-        unsafe { this.to_free.push_back_raw(page.as_non_null()) };
+        let free_list = self.to_free.as_mut().project();
+        // SAFETY: Caller guarantees `page` is not in any intrusive container, transfers ownership
+        // to `to_free`, and has already recorded or flushed the unlinking invalidation.
+        unsafe { free_list.pages.push_back_raw(page.as_non_null()) };
+        *free_list.needs_flush = true;
         // Relaxed suffices: `pt.pages` is only mutated while holding `pt.lock` (proven by
-        // `_token`).
-        let pages = pt.pages.load(Ordering::Relaxed);
+        // `self.token`).
+        let pages = self.pt.pages.load(Ordering::Relaxed);
         debug_assert!(pages > 0);
-        pt.pages.store(pages - 1, Ordering::Relaxed);
+        self.pt.pages.store(pages - 1, Ordering::Relaxed);
     }
 
-    /// Issues all queued TLB invalidations.
-    ///
-    /// # Safety
-    ///
-    /// - `token` must be a lock token acquired specifically from `pt.lock` (where `pt` is the
-    ///   [`X86PageTable`] bound to this `ConsistencyManager`).
-    /// - `pt` and the execution environment must satisfy [`PageTablePolicy::tlb_invalidate`]'s
-    ///   preconditions (initialized `pt` with live `ctx`, CPL 0, and policy-valid queued
-    ///   addresses: canonical with `CR4.PGE == 1` and valid PCIDs for host MMU policies, or
-    ///   unsigned `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies).
+    /// Issues all queued TLB invalidations while `pt.lock` is held.
     #[inline]
-    unsafe fn force_flush(self: Pin<&mut Self>, token: &LockToken<'_, X86PageTableLockClass<T>>) {
-        let this = self.project();
-        #[cfg(debug_assertions)]
-        debug_assert!(!*this.finished);
-        let pt = *this.pt;
-
+    fn force_flush(&mut self) {
         // If this is a restricted aspace, `tlb_invalidate` will ensure that the associated unified
         // aspace also has its TLB entries invalidated.
-        let tlb = this.tlb;
-        if tlb.is_pending() {
-            // SAFETY: `tlb` was created by `pt.policy.new_tlb_tracker(pt)` in `Self::new` (after
-            // `pt`'s initialization, as guaranteed by caller), `token` belongs specifically to
-            // `pt.lock`, and caller upholds all remaining `PageTablePolicy::tlb_invalidate`
-            // preconditions.
-            unsafe { pt.policy.tlb_invalidate(pt, token, tlb) };
+        if self.tlb.is_pending() {
+            // SAFETY: By `ConsistencyManager`'s safety invariants, `self.tlb` was created by
+            // `self.pt.policy.new_tlb_tracker(self.pt)` after `self.pt`'s initialization, every
+            // recorded address in `self.tlb` is valid for `T`, `self.token` belongs specifically
+            // to `self.pt.lock`, and `self.pt` and the execution environment satisfy all remaining
+            // `PageTablePolicy::tlb_invalidate` preconditions.
+            unsafe { self.pt.policy.tlb_invalidate(self.pt, self.token, &self.tlb) };
 
             // Clear out the pending TLB invalidations.
-            tlb.clear();
+            self.tlb.clear();
         }
-    }
-
-    /// After this call completes the `ConsistencyManager` is in an invalid state and cannot
-    /// be used further.
-    ///
-    /// # Safety
-    ///
-    /// Same preconditions as [`Self::force_flush`].
-    unsafe fn finish(mut self: Pin<&mut Self>, token: &LockToken<'_, X86PageTableLockClass<T>>) {
-        #[cfg(debug_assertions)]
-        debug_assert!(!*self.as_mut().project().finished);
-        // SAFETY: Preconditions forwarded from caller.
-        unsafe { self.as_mut().force_flush(token) };
-        #[cfg(debug_assertions)]
-        {
-            *self.project().finished = true;
-        }
+        // Clear `needs_flush` unconditionally once `self.tlb` is empty: if a page was queued after
+        // an earlier `force_flush` (e.g., `unmap_unified_pml4_entry`), `queue_free`'s `# Safety`
+        // contract guarantees its unlinking invalidation was already flushed.
+        *self.to_free.as_mut().project().needs_flush = false;
     }
 
     /// Records a TLB invalidation for the present entry `olde` modified or cleared at `(vaddr,
     /// level)`.
+    ///
+    /// # Safety
+    ///
+    /// `vaddr` must be valid for `T`'s [`PageTablePolicy::tlb_invalidate`] contract (canonical for
+    /// host MMU policies, or within unsigned `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT
+    /// policies).
     #[inline]
-    fn record_pte(self: Pin<&mut Self>, vaddr: VAddr, level: PageTableLevel, olde: Pte) {
+    unsafe fn record_pte(&mut self, vaddr: VAddr, level: PageTableLevel, olde: Pte) {
         let kind = if level == PageTableLevel::PtL || is_large_page(olde) {
             PteKind::Terminal
         } else {
             PteKind::NonTerminal
         };
-        self.project().tlb.record(vaddr, level, kind);
+        self.tlb.record(vaddr, level, kind);
     }
 
     /// Marks the pending TLB invalidation batch as requiring a full shootdown.
-    fn set_full_shootdown(self: Pin<&mut Self>) {
-        self.project().tlb.set_full_shootdown();
+    #[inline]
+    fn set_full_shootdown(&mut self) {
+        self.tlb.set_full_shootdown();
     }
 }
 
-#[pinned_drop]
-impl<T: PageTablePolicy> PinnedDrop for ConsistencyManager<'_, T> {
-    fn drop(self: Pin<&mut Self>) {
-        let this = self.project();
-        #[cfg(debug_assertions)]
-        debug_assert!(*this.finished);
-        debug_assert!(!this.tlb.is_pending());
-
-        // We free the paging structures here rather than in `finish()`, to
-        // support deferring invoking `pmm::free_list()` until after we've left the page
-        // table lock.
-        if cfg!(debug_assertions) {
-            for p in this.to_free.iter() {
-                debug_assert!(p.state() == VmPageState::MMU);
-                // SAFETY: Every page in `to_free` is an exclusively owned unlinked MMU page table
-                // page.
-                debug_assert_eq!(unsafe { p.get_num_mappings() }, 0);
-            }
-        }
-        if !this.to_free.is_empty() {
-            // SAFETY: Every page queued in `to_free` is an exclusively owned, unlinked,
-            // non-loaned MMU page table page whose translations were invalidated or made unusable
-            // in `finish()` per `PageTablePolicy::tlb_invalidate`.
-            unsafe { pmm::free_list(this.to_free) };
-        }
+impl<T: PageTablePolicy> Drop for ConsistencyManager<'_, '_, '_, T> {
+    fn drop(&mut self) {
+        self.force_flush();
     }
 }
 
@@ -1104,18 +1121,21 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         mmu_flags: ArchMmuFlags,
         existing_action: ExistingEntryAction,
     ) -> Result<(), Status> {
-        stack_pin_init!(let cm = ConsistencyManager::new(self));
-        {
+        stack_pin_init!(let deferred_frees = DeferredPageFreeList::new());
+        let status = {
             ksync::lock!(
                 let guard = self.lock_lock_policy_with::<MutexOrderedPolicy>(self.lock_order())
             );
             // SAFETY: Caller guarantees `self` is initialized and not destroyed, and `self.lock`
             // keeps `self.virt()` mapped as a valid `NO_OF_PT_ENTRIES`-entry physmap root table.
             let table = unsafe { Self::table_from_ptr(self.virt()) };
+            // SAFETY: `guard.token()` belongs specifically to `self.lock`, and caller guarantees
+            // `PageTablePolicy::tlb_invalidate` preconditions for `self`.
+            let mut cm =
+                unsafe { ConsistencyManager::new(self, guard.token(), deferred_frees.as_mut()) };
             // SAFETY: Caller guarantees `self` is initialized and non-unified with `cursor`'s range
             // within its own non-aliased policy-valid bounds, `table` is its 512-entry physmap
-            // root table, `guard.token()` belongs specifically to `self.lock`, and `cm.finish()`
-            // runs before `guard` drops and before `cm` drops.
+            // root table, and `guard.token()` belongs specifically to `self.lock`.
             let (status, lower_mapped) = unsafe {
                 self.add_mapping(
                     table,
@@ -1123,7 +1143,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                     self.policy.top_level(),
                     existing_action,
                     cursor,
-                    cm.as_mut(),
+                    &mut cm,
                     guard.token(),
                 )
             };
@@ -1135,8 +1155,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                 if unmap_cursor.size() > 0 {
                     // SAFETY: `unmap_cursor` is a subrange of the caller's validated range,
                     // `ARCH_UNMAP_OPTION_NONE` does not harvest accessed bits, `table` is `self`'s
-                    // root table, `guard.token()` belongs specifically to `self.lock`, and
-                    // `cm.finish()` runs before `guard` drops and before `cm` drops.
+                    // root table, and `guard.token()` belongs specifically to `self.lock`.
                     let (unmap_status, unmapped) = unsafe {
                         self.remove_mapping(
                             table,
@@ -1144,7 +1163,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                             ARCH_UNMAP_OPTION_NONE,
                             CheckForEmptyPt::Yes,
                             &mut unmap_cursor,
-                            cm.as_mut(),
+                            &mut cm,
                             guard.token(),
                         )
                     };
@@ -1153,14 +1172,12 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                     unsafe { sub_page_num_mappings(self.page_unchecked(), unmapped) };
                 }
             }
-            // SAFETY: `guard.token()` belongs specifically to `self.lock`, and caller guarantees
-            // `PageTablePolicy::tlb_invalidate` preconditions.
-            unsafe { cm.as_mut().finish(guard.token()) };
-            if let Err(err) = status {
-                core::hint::cold_path();
-                dprintf!(SPEW, "Add mapping failed with err={}\n", err.into_raw());
-                return Err(err);
-            }
+            status
+        };
+        if let Err(err) = status {
+            core::hint::cold_path();
+            dprintf!(SPEW, "Add mapping failed with err={}\n", err.into_raw());
+            return Err(err);
         }
         debug_assert_eq!(cursor.size(), 0);
         Ok(())
@@ -1196,7 +1213,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
 
         let mut cursor = VirtualAddressCursor::new(vaddr, count * page::SIZE);
 
-        stack_pin_init!(let cm = ConsistencyManager::new(self));
+        stack_pin_init!(let deferred_frees = DeferredPageFreeList::new());
         let status = {
             ksync::lock!(
                 let guard = self.lock_lock_policy_with::<MutexOrderedPolicy>(self.lock_order())
@@ -1204,11 +1221,14 @@ impl<T: PageTablePolicy> X86PageTable<T> {
             // SAFETY: Caller guarantees `self` is initialized and not destroyed, and `self.lock`
             // keeps `self.virt()` mapped as a valid `NO_OF_PT_ENTRIES`-entry physmap root table.
             let table = unsafe { Self::table_from_ptr(self.virt()) };
+            // SAFETY: `guard.token()` belongs specifically to `self.lock`, and caller guarantees
+            // `PageTablePolicy::tlb_invalidate` preconditions for `self`.
+            let mut cm =
+                unsafe { ConsistencyManager::new(self, guard.token(), deferred_frees.as_mut()) };
             // SAFETY: Caller guarantees `self` is initialized and non-unified with `[vaddr, ...)`
             // within its own non-aliased policy-valid bounds (and VMO `OBJECT` ownership when
-            // harvesting), `table` is its 512-entry physmap root table, `guard.token()` belongs
-            // specifically to `self.lock`, and `cm.finish()` runs before `guard` drops and before
-            // `cm` drops.
+            // harvesting), `table` is its 512-entry physmap root table, and `guard.token()`
+            // belongs specifically to `self.lock`.
             let (status, lower_unmapped) = unsafe {
                 self.remove_mapping(
                     table,
@@ -1216,15 +1236,12 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                     enlarge,
                     CheckForEmptyPt::No,
                     &mut cursor,
-                    cm.as_mut(),
+                    &mut cm,
                     guard.token(),
                 )
             };
             // SAFETY: `self.lock` is held and `self.page` is valid while `self` is initialized.
             unsafe { sub_page_num_mappings(self.page_unchecked(), lower_unmapped) };
-            // SAFETY: `guard.token()` belongs specifically to `self.lock`, and caller guarantees
-            // `PageTablePolicy::tlb_invalidate` preconditions.
-            unsafe { cm.as_mut().finish(guard.token()) };
             status
         };
         debug_assert!(cursor.size() == 0 || status.is_err());
@@ -1263,7 +1280,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         }
 
         let mut cursor = VirtualAddressCursor::new(vaddr, count * page::SIZE);
-        stack_pin_init!(let cm = ConsistencyManager::new(self));
+        stack_pin_init!(let deferred_frees = DeferredPageFreeList::new());
         {
             ksync::lock!(
                 let guard = self.lock_lock_policy_with::<MutexOrderedPolicy>(self.lock_order())
@@ -1271,24 +1288,23 @@ impl<T: PageTablePolicy> X86PageTable<T> {
             // SAFETY: Caller guarantees `self` is initialized and not destroyed, and `self.lock`
             // keeps `self.virt()` mapped as a valid `NO_OF_PT_ENTRIES`-entry physmap root table.
             let table = unsafe { Self::table_from_ptr(self.virt()) };
+            // SAFETY: `guard.token()` belongs specifically to `self.lock`, and caller guarantees
+            // `PageTablePolicy::tlb_invalidate` preconditions for `self`.
+            let mut cm =
+                unsafe { ConsistencyManager::new(self, guard.token(), deferred_frees.as_mut()) };
             // SAFETY: Caller guarantees `self` is initialized and non-unified with `[vaddr, ...)`
             // within its own non-aliased policy-valid bounds, `table` is its 512-entry physmap
-            // root table, `guard.token()` belongs specifically to `self.lock`, and `cm.finish()`
-            // runs before `guard` drops and before `cm` drops.
-            let status = unsafe {
+            // root table, and `guard.token()` belongs specifically to `self.lock`.
+            unsafe {
                 self.update_mapping(
                     table,
                     mmu_flags,
                     self.policy.top_level(),
                     &mut cursor,
-                    cm.as_mut(),
+                    &mut cm,
                     guard.token(),
-                )
-            };
-            // SAFETY: `guard.token()` belongs specifically to `self.lock`, and caller guarantees
-            // `PageTablePolicy::tlb_invalidate` preconditions.
-            unsafe { cm.as_mut().finish(guard.token()) };
-            status?;
+                )?;
+            }
         }
         debug_assert_eq!(cursor.size(), 0);
         Ok(())
@@ -1405,7 +1421,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         }
 
         let mut cursor = VirtualAddressCursor::new(vaddr, count * page::SIZE);
-        stack_pin_init!(let cm = ConsistencyManager::new(self));
+        stack_pin_init!(let deferred_frees = DeferredPageFreeList::new());
         {
             ksync::lock!(
                 let guard = self.lock_lock_policy_with::<MutexOrderedPolicy>(self.lock_order())
@@ -1413,11 +1429,14 @@ impl<T: PageTablePolicy> X86PageTable<T> {
             // SAFETY: Caller guarantees `self` is initialized and not destroyed, and `self.lock`
             // keeps `self.virt()` mapped as a valid `NO_OF_PT_ENTRIES`-entry physmap root table.
             let table = unsafe { Self::table_from_ptr(self.virt()) };
+            // SAFETY: `guard.token()` belongs specifically to `self.lock`, and caller guarantees
+            // `PageTablePolicy::tlb_invalidate` preconditions for `self`.
+            let mut cm =
+                unsafe { ConsistencyManager::new(self, guard.token(), deferred_frees.as_mut()) };
             // SAFETY: Caller guarantees `self` is initialized and non-unified with `[vaddr, ...)`
             // within its own non-aliased policy-valid bounds and VMO `OBJECT` ownership of mapped
-            // 4-KiB (`PtL`) leaf RAM pages, `table` is its 512-entry physmap root table,
-            // `guard.token()` belongs specifically to `self.lock`, and `cm.finish()` runs before
-            // `guard` drops and before `cm` drops.
+            // 4-KiB (`PtL`) leaf RAM pages, `table` is its 512-entry physmap root table, and
+            // `guard.token()` belongs specifically to `self.lock`.
             unsafe {
                 self.harvest_mapping(
                     table,
@@ -1425,10 +1444,9 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                     terminal_action,
                     self.policy.top_level(),
                     &mut cursor,
-                    cm.as_mut(),
+                    &mut cm,
                     guard.token(),
                 );
-                cm.as_mut().finish(guard.token());
             }
         }
         debug_assert_eq!(cursor.size(), 0);
@@ -1621,10 +1639,10 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     ///
     /// - `self.is_restricted()` must hold, and `token` must be a lock token acquired specifically
     ///   from `self.lock`.
-    /// - `index < NO_OF_PT_ENTRIES`, `pt_val` must be the previous non-present PML4 entry value at
-    ///   `index`, `table_paddr` must be the physical address of a newly allocated child page table
-    ///   page, and `cm` must be bound to `self` with [`PageTablePolicy::tlb_invalidate`]
-    ///   preconditions satisfied.
+    /// - `index < NO_OF_PT_ENTRIES`, `vaddr` must be valid for `T`'s
+    ///   [`PageTablePolicy::tlb_invalidate`] contract, `pt_val` must be the previous non-present
+    ///   PML4 entry value at `index`, `table_paddr` must be the physical address of a newly
+    ///   allocated child page table page, and `cm` must be bound to `self`.
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -1635,7 +1653,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         pt_val: Pte,
         table_paddr: PAddr,
         interm_flags: IntermediatePtFlags,
-        mut cm: Pin<&mut ConsistencyManager<'_, T>>,
+        cm: &mut ConsistencyManager<'_, '_, '_, T>,
         token: &LockToken<'_, X86PageTableLockClass<T>>,
     ) {
         // SAFETY: Caller guarantees `self.is_restricted()` and that `token` belongs specifically
@@ -1665,13 +1683,12 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         // In practice we are transitioning an entry from !present->present, which
         // does not require a TLB invalidation, so the `force_flush` will be a
         // no-op anyway.
-        // SAFETY: `referenced_entry` resides in `referenced_pt`'s mapped physmap PML4 (flushed
-        // before `ref_guard` drops), `ref_guard.token()` belongs specifically to
-        // `referenced_pt.lock`, and `token` belongs to `self.lock` with `tlb_invalidate`
-        // preconditions satisfied by caller.
+        // SAFETY: `referenced_entry` resides in `referenced_pt`'s mapped physmap PML4, `vaddr` is
+        // policy-valid per caller, and `ref_guard.token()` belongs specifically to
+        // `referenced_pt.lock`.
         unsafe {
             referenced_pt.update_entry(
-                cm.as_mut(),
+                cm,
                 PageTableLevel::Pml4L,
                 vaddr,
                 referenced_entry,
@@ -1681,8 +1698,8 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                 ref_guard.token(),
             );
             add_page_num_mappings(referenced_pt.page_unchecked(), 1);
-            cm.as_mut().force_flush(token);
         }
+        cm.force_flush();
     }
 
     /// Unmaps the corresponding PML4 entry from the associated unified page table (if any) after
@@ -1693,9 +1710,9 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     ///
     /// - `self.is_restricted()` must hold, and `token` must be a lock token acquired specifically
     ///   from `self.lock`.
-    /// - `index < NO_OF_PT_ENTRIES`, `pt_val` must be the previous present PML4 entry value at
-    ///   `index`, and `cm` must be bound to `self` with [`PageTablePolicy::tlb_invalidate`]
-    ///   preconditions satisfied.
+    /// - `index < NO_OF_PT_ENTRIES`, `unmap_vaddr` must be valid for `T`'s
+    ///   [`PageTablePolicy::tlb_invalidate`] contract, `pt_val` must be the previous present PML4
+    ///   entry value at `index`, and `cm` must be bound to `self`.
     #[cold]
     #[inline(never)]
     unsafe fn unmap_unified_pml4_entry(
@@ -1703,7 +1720,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         index: usize,
         unmap_vaddr: VAddr,
         pt_val: Pte,
-        mut cm: Pin<&mut ConsistencyManager<'_, T>>,
+        cm: &mut ConsistencyManager<'_, '_, '_, T>,
         token: &LockToken<'_, X86PageTableLockClass<T>>,
     ) {
         // SAFETY: Caller guarantees `self.is_restricted()` and that `token` belongs specifically
@@ -1732,21 +1749,20 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         // The `unmap_entry` of `self` was ordered prior so that our `force_flush` here also
         // performs the invalidate of that update, potentially resulting in no further invalidations
         // being needed on `self` either, making this ordering a potential performance optimization.
-        // SAFETY: `referenced_entry` resides in `referenced_pt`'s mapped physmap PML4 (flushed
-        // before `ref_guard` drops), `ref_guard.token()` belongs specifically to
-        // `referenced_pt.lock`, and `token` belongs to `self.lock` with `tlb_invalidate`
-        // preconditions satisfied by caller.
+        // SAFETY: `referenced_entry` resides in `referenced_pt`'s mapped physmap PML4,
+        // `unmap_vaddr` is policy-valid per caller, and `ref_guard.token()` belongs specifically to
+        // `referenced_pt.lock`.
         unsafe {
             referenced_pt.unmap_entry(
-                cm.as_mut(),
+                cm,
                 PageTableLevel::Pml4L,
                 unmap_vaddr,
                 referenced_entry,
                 ref_guard.token(),
             );
             sub_page_num_mappings(referenced_pt.page_unchecked(), 1);
-            cm.as_mut().force_flush(token);
         }
+        cm.force_flush();
     }
 
     /// Creates mappings for the range specified by `cursor`.
@@ -1772,8 +1788,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     /// - `self` must be initialized and non-unified, `cursor`'s range must lie within `self`'s
     ///   own non-aliased policy-valid bounds (canonical for host MMU policies, or unsigned
     ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies), and `cm` must be bound to
-    ///   `self` with [`PageTablePolicy::tlb_invalidate`] preconditions satisfied (and caller will
-    ///   call `cm.finish()` and release `self.lock` before `cm` drops).
+    ///   `self`.
     #[allow(clippy::too_many_arguments)]
     unsafe fn add_mapping(
         &self,
@@ -1782,7 +1797,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         level: PageTableLevel,
         existing_action: ExistingEntryAction,
         cursor: &mut MappingCursor<'_>,
-        mut cm: Pin<&mut ConsistencyManager<'_, T>>,
+        cm: &mut ConsistencyManager<'_, '_, '_, T>,
         token: &LockToken<'_, X86PageTableLockClass<T>>,
     ) -> (Result<(), Status>, u32) {
         debug_assert!(self.policy.check_vaddr(cursor.vaddr()));
@@ -1833,7 +1848,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                 // `self.lock` is held) and `token` belongs specifically to `self.lock`.
                 unsafe {
                     self.update_entry(
-                        cm.as_mut(),
+                        cm,
                         level,
                         cursor.vaddr(),
                         e,
@@ -1880,7 +1895,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                                 pt_val,
                                 table_paddr,
                                 interm_flags,
-                                cm.as_mut(),
+                                cm,
                                 token,
                             );
                         }
@@ -1890,7 +1905,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                     // `token` belongs specifically to `self.lock`.
                     unsafe {
                         self.update_entry(
-                            cm.as_mut(),
+                            cm,
                             level,
                             cursor.vaddr(),
                             e,
@@ -1920,7 +1935,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                         lower,
                         existing_action,
                         cursor,
-                        cm.as_mut(),
+                        cm,
                         token,
                     )
                 };
@@ -1955,7 +1970,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         mmu_flags: ArchMmuFlags,
         existing_action: ExistingEntryAction,
         cursor: &mut MappingCursor<'_>,
-        mut cm: Pin<&mut ConsistencyManager<'_, T>>,
+        cm: &mut ConsistencyManager<'_, '_, '_, T>,
         token: &LockToken<'_, X86PageTableLockClass<T>>,
     ) -> (Result<(), Status>, u32) {
         debug_assert!(page::is_page_rounded(cursor.size()));
@@ -1996,7 +2011,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                     // `self.lock`) and `token` belongs specifically to `self.lock`.
                     unsafe {
                         self.update_entry(
-                            cm.as_mut(),
+                            cm,
                             PageTableLevel::PtL,
                             cursor.vaddr(),
                             existing_entry,
@@ -2025,28 +2040,28 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                 // otherwise writes could be lost.
                 if valid && !ro {
                     // SAFETY: `existing_entry` resides in `table` (owned by `self` under
-                    // `self.lock`), `token` belongs specifically to `self.lock`, and caller
-                    // guarantees `tlb_invalidate` preconditions.
+                    // `self.lock`), `cursor.vaddr()` is policy-valid per caller, and `token`
+                    // belongs specifically to `self.lock`.
                     unsafe {
                         self.unmap_entry(
-                            cm.as_mut(),
+                            cm,
                             PageTableLevel::PtL,
                             cursor.vaddr(),
                             existing_entry,
                             token,
                         );
-                        // Must force the TLB flush to happen now.
-                        // This ensures the invalidated entry is visible before installing a new
-                        // entry.
-                        cm.as_mut().force_flush(token);
                     }
+                    // Must force the TLB flush to happen now.
+                    // This ensures the invalidated entry is visible before installing a new
+                    // entry.
+                    cm.force_flush();
                 }
 
                 // SAFETY: `existing_entry` resides in `table` (owned by `self` under `self.lock`)
                 // and `token` belongs specifically to `self.lock`.
                 unsafe {
                     self.update_entry(
-                        cm.as_mut(),
+                        cm,
                         PageTableLevel::PtL,
                         cursor.vaddr(),
                         existing_entry,
@@ -2091,8 +2106,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     /// - `self` must be initialized and non-unified, `cursor`'s range must lie within `self`'s
     ///   own non-aliased policy-valid bounds (canonical for host MMU policies, or unsigned
     ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies), and `cm` must be bound to
-    ///   `self` with [`PageTablePolicy::tlb_invalidate`] preconditions satisfied (and caller will
-    ///   call `cm.finish()` and release `self.lock` before `cm` drops).
+    ///   `self`.
     /// - If `(unmap_options & ARCH_UNMAP_OPTION_HARVEST) != 0`, every mapped RAM `VmPage` in
     ///   `cursor`'s range must be owned by a VMO in `VmPageState::OBJECT` state.
     #[allow(clippy::too_many_arguments)]
@@ -2103,7 +2117,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         unmap_options: ArchUnmapOptions,
         pt_check: CheckForEmptyPt,
         cursor: &mut VirtualAddressCursor,
-        mut cm: Pin<&mut ConsistencyManager<'_, T>>,
+        cm: &mut ConsistencyManager<'_, '_, '_, T>,
         token: &LockToken<'_, X86PageTableLockClass<T>>,
     ) -> (Result<(), Status>, u32) {
         debug_assert!(self.policy.check_vaddr(cursor.vaddr()));
@@ -2142,7 +2156,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                     // SAFETY: `e` resides in `table` (owned by `self` under `self.lock`) and
                     // `token` belongs specifically to `self.lock`.
                     unsafe {
-                        self.unmap_entry(cm.as_mut(), level, cursor.vaddr(), e, token);
+                        self.unmap_entry(cm, level, cursor.vaddr(), e, token);
                     }
                     unmapped += 1;
 
@@ -2155,7 +2169,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                 // SAFETY: `e` is a present large-page entry in `table` (owned by `self` under
                 // `self.lock`), `token` belongs to `self.lock`, and `cm` is bound to `self`.
                 if let Err(status) =
-                    unsafe { self.split_large_page(level, page_vaddr, e, cm.as_mut(), token) }
+                    unsafe { self.split_large_page(level, page_vaddr, e, cm, token) }
                 {
                     core::hint::cold_path();
                     // If split fails, just unmap the whole thing, and let a
@@ -2164,7 +2178,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                         // SAFETY: `e` resides in `table` (owned by `self` under `self.lock`) and
                         // `token` belongs specifically to `self.lock`.
                         unsafe {
-                            self.unmap_entry(cm.as_mut(), level, cursor.vaddr(), e, token);
+                            self.unmap_entry(cm, level, cursor.vaddr(), e, token);
                         }
                         unmapped += 1;
 
@@ -2190,15 +2204,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
             // SAFETY: `next_table` is a valid lower-level physmap page table page owned by `self`
             // under `self.lock`; remaining preconditions are forwarded from caller.
             let (status, lower_unmapped) = unsafe {
-                self.remove_mapping(
-                    next_table,
-                    lower,
-                    unmap_options,
-                    pt_check,
-                    cursor,
-                    cm.as_mut(),
-                    token,
-                )
+                self.remove_mapping(next_table, lower, unmap_options, pt_check, cursor, cm, token)
             };
             // Regardless of success or failure we must update the mapping count. Since this
             // involves looking up the `VmPage` we take this opportunity to check if it's empty and
@@ -2231,7 +2237,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                 // SAFETY: `e` resides in `table` (owned by `self` under `self.lock`) and `token`
                 // belongs specifically to `self.lock`.
                 unsafe {
-                    self.unmap_entry(cm.as_mut(), level, unmap_vaddr, e, token);
+                    self.unmap_entry(cm, level, unmap_vaddr, e, token);
                 }
                 unmapped += 1;
 
@@ -2240,13 +2246,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                     // was the present PML4 entry at `index`, `token` belongs specifically to
                     // `self.lock`, and caller guarantees `tlb_invalidate` preconditions.
                     unsafe {
-                        self.unmap_unified_pml4_entry(
-                            index,
-                            unmap_vaddr,
-                            pt_val,
-                            cm.as_mut(),
-                            token,
-                        );
+                        self.unmap_unified_pml4_entry(index, unmap_vaddr, pt_val, cm, token);
                     }
                 }
                 debug_assert!(
@@ -2262,10 +2262,8 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                 // SAFETY: `lower_page` is a valid allocated, non-loaned PMM page in `MMU` state
                 // with `num_mappings == 0` that has not already been freed, is not in any
                 // container, and was just unlinked from `table` (and any associated unified PML4)
-                // transferring exclusive ownership to `cm`; `token` belongs specifically to
-                // `self.lock`, and caller guarantees `cm.finish()` and releasing `self.lock`
-                // before `cm` drops.
-                unsafe { cm.as_mut().queue_free(lower_page, token) };
+                // transferring exclusive ownership to `cm`'s deferred free list.
+                unsafe { cm.queue_free(lower_page) };
             }
 
             debug_assert!(cursor.size() == 0 || (cursor.vaddr().0 & (ps - 1)) == 0);
@@ -2287,7 +2285,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         table: &PageTableEntries,
         unmap_options: ArchUnmapOptions,
         cursor: &mut VirtualAddressCursor,
-        mut cm: Pin<&mut ConsistencyManager<'_, T>>,
+        cm: &mut ConsistencyManager<'_, '_, '_, T>,
         token: &LockToken<'_, X86PageTableLockClass<T>>,
     ) -> u32 {
         debug_assert!(page::is_page_rounded(cursor.size()));
@@ -2316,7 +2314,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                 // SAFETY: `e` resides in `table` (owned by `self` under `self.lock`) and `token`
                 // belongs specifically to `self.lock`.
                 unsafe {
-                    self.unmap_entry(cm.as_mut(), PageTableLevel::PtL, cursor.vaddr(), e, token);
+                    self.unmap_entry(cm, PageTableLevel::PtL, cursor.vaddr(), e, token);
                 }
                 unmapped += 1;
             }
@@ -2329,8 +2327,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
 
     /// Changes the permissions/caching of the range specified by `cursor`.
     ///
-    /// `level` must be `top_level()` when invoked. The caller must, even on
-    /// failure, finish `cm` so all queued pages are freed and `pages` is adjusted.
+    /// `level` must be `top_level()` when invoked.
     ///
     /// - `table`: The top-level paging structure's virtual address.
     /// - `cursor`: A cursor describing the range of address space to act on within `table`.
@@ -2343,15 +2340,14 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     /// - `self` must be initialized and non-unified, `cursor`'s range must lie within `self`'s
     ///   own non-aliased policy-valid bounds (canonical for host MMU policies, or unsigned
     ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies), and `cm` must be bound to
-    ///   `self` with [`PageTablePolicy::tlb_invalidate`] preconditions satisfied (and caller will
-    ///   call `cm.finish()` and release `self.lock` before `cm` drops).
+    ///   `self`.
     unsafe fn update_mapping(
         &self,
         table: &PageTableEntries,
         mmu_flags: ArchMmuFlags,
         level: PageTableLevel,
         cursor: &mut VirtualAddressCursor,
-        mut cm: Pin<&mut ConsistencyManager<'_, T>>,
+        cm: &mut ConsistencyManager<'_, '_, '_, T>,
         token: &LockToken<'_, X86PageTableLockClass<T>>,
     ) -> Result<(), Status> {
         debug_assert!(self.policy.check_vaddr(cursor.vaddr()));
@@ -2387,7 +2383,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                     // `token` belongs specifically to `self.lock`.
                     unsafe {
                         self.update_entry(
-                            cm.as_mut(),
+                            cm,
                             level,
                             cursor.vaddr(),
                             e,
@@ -2405,7 +2401,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                 let page_vaddr = VAddr(cursor.vaddr().0 & !(ps - 1));
                 // SAFETY: `e` is a present large-page entry in `table` (owned by `self` under
                 // `self.lock`), `token` belongs to `self.lock`, and `cm` is bound to `self`.
-                unsafe { self.split_large_page(level, page_vaddr, e, cm.as_mut(), token) }?;
+                unsafe { self.split_large_page(level, page_vaddr, e, cm, token) }?;
                 // Relaxed suffices: `split_large_page` just wrote `e` under `self.lock`.
                 pt_val = e.load(Ordering::Relaxed);
             }
@@ -2416,7 +2412,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
             // SAFETY: `next_table` is a valid lower-level physmap page table page owned by `self`
             // under `self.lock`; remaining preconditions are forwarded from caller.
             unsafe {
-                self.update_mapping(next_table, mmu_flags, lower, cursor, cm.as_mut(), token)?;
+                self.update_mapping(next_table, mmu_flags, lower, cursor, cm, token)?;
             }
             debug_assert!(cursor.size() == 0 || (cursor.vaddr().0 & (ps - 1)) == 0);
             index += 1;
@@ -2434,7 +2430,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         table: &PageTableEntries,
         mmu_flags: ArchMmuFlags,
         cursor: &mut VirtualAddressCursor,
-        mut cm: Pin<&mut ConsistencyManager<'_, T>>,
+        cm: &mut ConsistencyManager<'_, '_, '_, T>,
         token: &LockToken<'_, X86PageTableLockClass<T>>,
     ) -> Result<(), Status> {
         debug_assert!(page::is_page_rounded(cursor.size()));
@@ -2453,7 +2449,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                 // belongs specifically to `self.lock`.
                 unsafe {
                     self.update_entry(
-                        cm.as_mut(),
+                        cm,
                         PageTableLevel::PtL,
                         cursor.vaddr(),
                         e,
@@ -2480,8 +2476,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     /// accessed bits are harvested, and unaccessed non-terminal entries are unmapped or retained
     /// based on the passed in action.
     ///
-    /// `level` must be `top_level()` when invoked. The caller must, even on
-    /// failure, finish `cm` so all queued pages are freed and `pages` is adjusted.
+    /// `level` must be `top_level()` when invoked.
     ///
     /// - `table`: The top-level paging structure's virtual address.
     /// - `cursor`: A cursor describing the range of address space to act on within `table`.
@@ -2494,8 +2489,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     /// - `self` must be initialized and non-unified, `cursor`'s range must lie within `self`'s
     ///   own non-aliased policy-valid bounds (canonical for host MMU policies, or unsigned
     ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies), and `cm` must be bound to
-    ///   `self` with [`PageTablePolicy::tlb_invalidate`] preconditions satisfied (and caller will
-    ///   call `cm.finish()` and release `self.lock` before `cm` drops).
+    ///   `self`.
     /// - Every 4-KiB (`PtL`) leaf RAM `VmPage` mapped in `cursor`'s range must be owned by a VMO
     ///   in `VmPageState::OBJECT` state (large `PdL`/`PdpL` leaf entries only clear hardware
     ///   accessed bits in place without invoking `PageQueues::mark_accessed`).
@@ -2507,7 +2501,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         terminal_action: TerminalAction,
         level: PageTableLevel,
         cursor: &mut VirtualAddressCursor,
-        mut cm: Pin<&mut ConsistencyManager<'_, T>>,
+        cm: &mut ConsistencyManager<'_, '_, '_, T>,
         token: &LockToken<'_, X86PageTableLockClass<T>>,
     ) {
         debug_assert!(self.policy.check_vaddr(cursor.vaddr()));
@@ -2546,7 +2540,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                     // `token` belongs specifically to `self.lock`.
                     unsafe {
                         self.update_entry(
-                            cm.as_mut(),
+                            cm,
                             level,
                             cursor.vaddr(),
                             e,
@@ -2587,7 +2581,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                         terminal_action,
                         lower,
                         cursor,
-                        cm.as_mut(),
+                        cm,
                         token,
                     );
                 }
@@ -2610,7 +2604,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                         ARCH_UNMAP_OPTION_NONE,
                         CheckForEmptyPt::No,
                         cursor,
-                        cm.as_mut(),
+                        cm,
                         token,
                     )
                 };
@@ -2644,7 +2638,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                 // belongs specifically to `self.lock`, and `self.lock` protects `table_page`'s
                 // MMU `num_mappings` field.
                 unsafe {
-                    self.unmap_entry(cm.as_mut(), level, unmap_vaddr, e, token);
+                    self.unmap_entry(cm, level, unmap_vaddr, e, token);
                     sub_page_num_mappings(table_page, 1);
                 }
 
@@ -2653,13 +2647,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                     // was the present PML4 entry at `index`, `token` belongs specifically to
                     // `self.lock`, and caller guarantees `tlb_invalidate` preconditions.
                     unsafe {
-                        self.unmap_unified_pml4_entry(
-                            index,
-                            unmap_vaddr,
-                            pt_val,
-                            cm.as_mut(),
-                            token,
-                        );
+                        self.unmap_unified_pml4_entry(index, unmap_vaddr, pt_val, cm, token);
                     }
                 }
 
@@ -2676,10 +2664,8 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                 // SAFETY: `lower_page` is a valid allocated, non-loaned PMM page in `MMU` state
                 // with `num_mappings == 0` that has not already been freed, is not in any
                 // container, and was just unlinked from `table` (and any associated unified PML4)
-                // transferring exclusive ownership to `cm`; `token` belongs specifically to
-                // `self.lock`, and caller guarantees `cm.finish()` and releasing `self.lock`
-                // before `cm` drops.
-                unsafe { cm.as_mut().queue_free(lower_page, token) };
+                // transferring exclusive ownership to `cm`'s deferred free list.
+                unsafe { cm.queue_free(lower_page) };
             } else if (pt_val & X86_MMU_PG_A) != 0
                 && non_terminal_action != NonTerminalAction::Retain
             {
@@ -2689,7 +2675,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                 // belongs specifically to `self.lock`.
                 unsafe {
                     self.update_entry(
-                        cm.as_mut(),
+                        cm,
                         level,
                         unmap_vaddr,
                         e,
@@ -2703,7 +2689,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                 // from here are not in the TLB so that a re-walk occurs. To avoid having to find
                 // every leaf page, which will probably exceed the consistency manager's item count
                 // anyway, force trigger a full shootdown.
-                cm.as_mut().set_full_shootdown();
+                cm.set_full_shootdown();
             }
             debug_assert!(cursor.size() == 0 || (cursor.vaddr().0 & (ps - 1)) == 0);
             index += 1;
@@ -2722,7 +2708,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         table: &PageTableEntries,
         terminal_action: TerminalAction,
         cursor: &mut VirtualAddressCursor,
-        mut cm: Pin<&mut ConsistencyManager<'_, T>>,
+        cm: &mut ConsistencyManager<'_, '_, '_, T>,
         token: &LockToken<'_, X86PageTableLockClass<T>>,
     ) {
         debug_assert!(page::is_page_rounded(cursor.size()));
@@ -2752,7 +2738,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
                         // `token` belongs specifically to `self.lock`.
                         unsafe {
                             self.update_entry(
-                                cm.as_mut(),
+                                cm,
                                 PageTableLevel::PtL,
                                 cursor.vaddr(),
                                 e,
@@ -2854,6 +2840,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     ///
     /// - `pte` must reside in a mapped physmap page table page owned by `self` at `level` that
     ///   remains mapped until `cm` flushes or drops.
+    /// - `vaddr` must be valid for `T`'s [`PageTablePolicy::tlb_invalidate`] contract.
     /// - `token` must be a lock token acquired specifically from `self.lock`, and `cm` must be
     ///   bound to `self`.
     unsafe fn split_large_page(
@@ -2861,7 +2848,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         level: PageTableLevel,
         vaddr: VAddr,
         pte: &AtomicU64,
-        mut cm: Pin<&mut ConsistencyManager<'_, T>>,
+        cm: &mut ConsistencyManager<'_, '_, '_, T>,
         token: &LockToken<'_, X86PageTableLockClass<T>>,
     ) -> Result<(), Status> {
         debug_assert!(level != PageTableLevel::PtL, "tried splitting PtL");
@@ -2913,7 +2900,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
             page.set_num_mappings(NO_OF_PT_ENTRIES as u32);
             let interm_flags = self.policy.intermediate_flags();
             self.update_entry(
-                cm.as_mut(),
+                cm,
                 level,
                 vaddr,
                 pte,
@@ -2935,11 +2922,12 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     /// # Safety
     ///
     /// - `pte` must reside in a mapped physmap page table page owned by `self`.
+    /// - `vaddr` must be valid for `T`'s [`PageTablePolicy::tlb_invalidate`] contract.
     /// - `_token` must be a lock token acquired specifically from `self.lock`.
     #[allow(clippy::too_many_arguments)]
     unsafe fn update_entry(
         &self,
-        cm: Pin<&mut ConsistencyManager<'_, T>>,
+        cm: &mut ConsistencyManager<'_, '_, '_, T>,
         level: PageTableLevel,
         vaddr: VAddr,
         pte: &AtomicU64,
@@ -2975,7 +2963,8 @@ impl<T: PageTablePolicy> X86PageTable<T> {
 
         // Attempt to invalidate the page.
         if is_page_present(olde) {
-            cm.record_pte(vaddr, level, olde);
+            // SAFETY: Caller guarantees `vaddr` is valid for `T`'s `tlb_invalidate` contract.
+            unsafe { cm.record_pte(vaddr, level, olde) };
         }
     }
 
@@ -2984,10 +2973,11 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     /// # Safety
     ///
     /// - `pte` must reside in a mapped physmap page table page owned by `self`.
+    /// - `vaddr` must be valid for `T`'s [`PageTablePolicy::tlb_invalidate`] contract.
     /// - `_token` must be a lock token acquired specifically from `self.lock`.
     unsafe fn unmap_entry(
         &self,
-        cm: Pin<&mut ConsistencyManager<'_, T>>,
+        cm: &mut ConsistencyManager<'_, '_, '_, T>,
         level: PageTableLevel,
         vaddr: VAddr,
         pte: &AtomicU64,
@@ -3007,7 +2997,8 @@ impl<T: PageTablePolicy> X86PageTable<T> {
 
         // Attempt to invalidate the page.
         debug_assert!(is_page_present(olde));
-        cm.record_pte(vaddr, level, olde);
+        // SAFETY: Caller guarantees `vaddr` is valid for `T`'s `tlb_invalidate` contract.
+        unsafe { cm.record_pte(vaddr, level, olde) };
     }
 
     /// Release the resources associated with this page table. For `Shared` page tables, `base` and
@@ -3206,7 +3197,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     }
 }
 
-// Compile-time check that `X86PageTable` and `ConsistencyManager` remain `!Unpin` even for an
+// Compile-time check that `X86PageTable` and `DeferredPageFreeList` remain `!Unpin` even for an
 // `Unpin` policy type.
 const _: () = {
     struct DummyTracker;
@@ -3283,7 +3274,7 @@ const _: () = {
 
     const fn check<T: ?Sized + AssertNotUnpin<N>, const N: usize>() {}
     check::<X86PageTable<DummyPolicy>, _>();
-    check::<ConsistencyManager<'_, DummyPolicy>, _>();
+    check::<DeferredPageFreeList, _>();
 };
 
 /// Targeted unit tests for x86 page tables.

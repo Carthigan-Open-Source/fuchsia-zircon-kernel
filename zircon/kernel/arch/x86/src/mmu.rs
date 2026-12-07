@@ -1677,9 +1677,10 @@ impl NptPolicy {
 //   CPU is executing a guest using pre-call NPT translations and every future `VMRUN` programs
 //   `TlbControl::FLUSH_ASID` (`0x03`) or `TlbControl::FLUSH_ALL` (`0x01`), invalidating both
 //   nested TLBs and nested paging-structure caches (AMD APM Vol. 2 Sections 15.16 and 15.25)
-//   before executing any guest instruction, while host mode uses ASID 0 without NPT so queued
-//   pages are safe to free in `ConsistencyManager::drop`. `GuestTlbTracker` keeps
-//   `is_pending() == true` after any `record()`/`set_full_shootdown()` until `clear()`.
+//   before executing any guest instruction, while host mode uses ASID 0 without NPT so
+//   `DeferredPageFreeList` can safely free queued pages once `ConsistencyManager` drops and
+//   `pt.lock` is released. `GuestTlbTracker` keeps `is_pending() == true` after any
+//   `record()`/`set_full_shootdown()` until `clear()`.
 unsafe impl PageTablePolicy for NptPolicy {
     type Context = ();
     type TlbTracker = GuestTlbTracker;
