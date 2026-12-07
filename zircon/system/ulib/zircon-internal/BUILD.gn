@@ -2,59 +2,27 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-if (!is_kernel) {
-  import("//build/components.gni")
-  import("//build/config/linker.gni")
-  import("//build/test.gni")
+import("//build/testing/host_test.gni")
 
-  group("tests") {
-    testonly = true
-    deps = [
-      ":zircon-internal-tests",
-      ":zircon-internal-unittests($host_toolchain)",
-    ]
-  }
-
-  test("zircon-internal-unittests") {
-    sources = [ "unique-backtrace-tests.cc" ]
-
-    # Ensure aggressive ICF is enabled regardless of optimization defaults.
-    _icf = [ "//build/config:icf" ]
-    if (configs + _icf - _icf == configs) {
-      configs += [ "//build/config:icf" ]
-    }
-
-    # The code-generation switches required for linker GC are also required for
-    # ICF, so make sure those are also enabled.
-    _linker_gc = [ "//build/config:linker_gc" ]
-    if (configs + _linker_gc - _linker_gc == configs) {
-      configs += [ "//build/config:linker_gc" ]
-    }
-
-    # Instrumentation can prevent ICF that would otherwise happen in normal
-    # compilation, so the test code needs to know whether to test that ICF
-    # actually happened when expected or not.  (It tests that as a baseline to
-    # verify that its test of preventing ICF is actually meaningful.)
-    icf_works =
-        (linker == "lld" || linker == "gold") && !toolchain_variant.instrumented
-    defines = [ "ICF_WORKS=$icf_works" ]
-
-    deps = [
-      ":zircon-internal",
-      "//zircon/system/ulib/zxtest",
-    ]
-
-    if (is_fuchsia) {
-      deps += [
-        "//src/lib/elfldltl",
-        "//zircon/system/ulib/zx",
-      ]
-    }
-  }
-
-  fuchsia_unittest_package("zircon-internal-tests") {
+# The GN copy of the `zircon-internal-unittests_host_test` Bazel host test.
+# bazel2gn doesn't translate `host_test()` yet (https://fxbug.dev/574121341),
+# and the generated `cc_test_executable("zircon-internal-unittests")` doesn't
+# register a host test by itself.
+if (is_host) {
+  host_test("zircon-internal-unittests_host_test") {
+    binary_path = "$root_out_dir/zircon-internal-unittests"
+    target =
+        get_label_info(":zircon-internal-unittests", "label_with_toolchain")
     deps = [ ":zircon-internal-unittests" ]
   }
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    ":zircon-internal-tests",
+    ":zircon-internal-unittests_host_test($host_toolchain)",
+  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -108,4 +76,41 @@ library_headers("headers") {
 source_set("zircon-internal") {
   visibility = [ "//*" ]
   public_deps = [ ":headers" ]
+}
+
+cc_test_executable("zircon-internal-unittests") {
+  sources = [ "unique-backtrace-tests.cc" ]
+  if (toolchain_variant.tags + [ "instrumented" ] - [ "instrumented" ] !=
+      toolchain_variant.tags) {
+    defines = [ "ICF_WORKS=false" ]
+  } else {
+    defines = [ "ICF_WORKS=true" ]
+  }
+  deps = []
+  deps += [
+    ":zircon-internal",
+    "//zircon/system/ulib/zxtest",
+  ]
+  if (is_fuchsia) {
+    deps += [
+      "//src/lib/elfldltl",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+  testonly = true
+  emit_tool_path = false
+  _icf = [ "//build/config:icf" ]
+  if (configs + _icf - _icf == configs) {
+    configs += [ "//build/config:icf" ]
+  }
+  _linker_gc = [ "//build/config:linker_gc" ]
+  if (configs + _linker_gc - _linker_gc == configs) {
+    configs += [ "//build/config:linker_gc" ]
+  }
+}
+
+fuchsia_unittest_package("zircon-internal-tests") {
+  package_name = "zircon-internal-tests-gn"
+  component_name = "zircon-internal-tests"
+  deps = [ ":zircon-internal-unittests" ]
 }
