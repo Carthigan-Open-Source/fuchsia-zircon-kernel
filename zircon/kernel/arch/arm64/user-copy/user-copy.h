@@ -19,38 +19,17 @@ struct Arm64UserCopyRet {
 };
 static_assert(sizeof(Arm64UserCopyRet) == 16, "Arm64UserCopyRet has unexpected size");
 
-// The result of a user copy that captures faults, as the kernel's Rust user copy returns it to C++.
-// `copy.pf_flags` and `copy.pf_va` hold valid fault data only if `has_fault_info` is set.
-struct Arm64UserCopyCaptureFaultsRet {
-  Arm64UserCopyRet copy;
-  bool has_fault_info;
-};
-static_assert(sizeof(Arm64UserCopyCaptureFaultsRet) == 24,
-              "Arm64UserCopyCaptureFaultsRet has unexpected size");
-
-// Defined in <arch/user_copy.h>.
-enum class CopyContext : uint8_t;
-
-// The kernel's Rust user copies that capture faults, defined in src/user_copy.rs.
-extern "C" {
-Arm64UserCopyCaptureFaultsRet rust_arch_copy_from_user_capture_faults(void* dst, const void* src,
-                                                                      size_t len,
-                                                                      CopyContext context);
-Arm64UserCopyCaptureFaultsRet rust_arch_copy_to_user_capture_faults(void* dst, const void* src,
-                                                                    size_t len,
-                                                                    CopyContext context);
-}
-
 #ifndef ARM64_USERCOPY_FN
 #define ARM64_USERCOPY_FN _arm64_user_copy
 #endif
 
-// This is the same as memcpy, except that it takes the additional argument of
-// &current_thread()->arch.data_fault_resume, where it temporarily stores the fault recovery PC for
-// bad page faults to user addresses during the call, and a fault_return_mask. If
-// ARM64_USER_COPY_CAPTURE_FAULTS is passed as fault_return_mask then the returned struct will have
-// pf_flags and pf_va filled out on pagefault, otherwise they should be ignored. arch_copy_from_user
-// and arch_copy_to_user should be the only callers of this.
+// This is the same as memcpy, except that it takes a pointer to the current thread's
+// `data_fault_resume`, where it temporarily stores the fault recovery PC for bad page faults to
+// user addresses during the call, and a `fault_return_mask`. When `fault_return_mask` clears fault
+// handler bits (e.g. `ARM64_USER_COPY_CAPTURE_PAGE_FAULTS` or
+// `ARM64_USER_COPY_CAPTURE_ALL_FAULTS`), the returned struct has `pf_flags` and `pf_va` filled out
+// on fault; otherwise they are ignored. `arch_copy_from_user*` and `arch_copy_to_user*` in
+// `arch/arm64/src/user_copy.rs` and benchmarks should be the only callers of this.
 extern "C" Arm64UserCopyRet ARM64_USERCOPY_FN(void* dst, const void* src, size_t len,
                                               uint64_t* fault_return, uint64_t fault_return_mask);
 #endif  // ZIRCON_KERNEL_ARCH_ARM64_USER_COPY_USER_COPY_H_

@@ -18,10 +18,7 @@ source_set("user-copy-asm") {
 
 if (is_kernel) {
   source_set("user-copy") {
-    sources = [
-      "user-copy.S",
-      "user_copy_c.cc",
-    ]
+    sources = [ "user-copy.S" ]
     deps = [
       "//zircon/kernel/lib/arch",
       "//zircon/kernel/lib/libc",

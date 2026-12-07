@@ -11,6 +11,7 @@ use core::ffi::c_void;
 use core::mem::{align_of, offset_of, size_of};
 
 use zx_status::Status;
+use zx_types::{zx_status_t, zx_vaddr_t};
 
 use super::exceptions::{ARM64_DFR_RUN_ACCESS_FAULT_HANDLER_BIT, ARM64_DFR_RUN_FAULT_HANDLER_BIT};
 use super::feature::ARM64_MMU_FEATURES;
@@ -21,12 +22,13 @@ use crate::arch_rs::{CopyContext, FaultInfo, UserCopyCaptureFaultsError, blockin
 use crate::kernel::thread::current_get;
 use crate::user_copy::internal::validate_user_accessible_range;
 
-/// The return value of `_arm64_user_copy` (`struct Arm64UserCopyRet`).
-type Arm64UserCopyRet = arm64_user_copy_bindings::Arm64UserCopyRet;
-
-/// A user copy's result as the capture-faults exports return it to C++
-/// (`struct Arm64UserCopyCaptureFaultsRet`).
-type Arm64UserCopyCaptureFaultsRet = arm64_user_copy_bindings::Arm64UserCopyCaptureFaultsRet;
+/// The return value of `_arm64_user_copy` in `user-copy.S`.
+#[repr(C)]
+struct Arm64UserCopyRet {
+    status: zx_status_t,
+    pf_flags: u32,
+    pf_va: zx_vaddr_t,
+}
 
 // `_arm64_user_copy` returns the status in w0, the fault flags in the upper half of x0 and the
 // fault address in x1.
@@ -35,8 +37,6 @@ zr::static_assert!(align_of::<Arm64UserCopyRet>() == 8);
 zr::static_assert!(offset_of!(Arm64UserCopyRet, status) == 0);
 zr::static_assert!(offset_of!(Arm64UserCopyRet, pf_flags) == 4);
 zr::static_assert!(offset_of!(Arm64UserCopyRet, pf_va) == 8);
-zr::static_assert!(size_of::<Arm64UserCopyCaptureFaultsRet>() == 24);
-zr::static_assert!(align_of::<Arm64UserCopyCaptureFaultsRet>() == 8);
 
 // The data fault handler reads these bits of `data_fault_resume`.
 zr::static_assert!(ARM64_DFR_RUN_FAULT_HANDLER_BIT == 63);
@@ -173,8 +173,7 @@ pub unsafe fn arch_copy_from_user(
 ///
 /// `src` is valid for reads of `len` initialized bytes. The caller must be able to block, and must
 /// hold no spinlock and no lock that lockdep tracks: a page fault on `dst` may block.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_copy_to_user(
+pub unsafe fn arch_copy_to_user(
     mut dst: *mut c_void,
     src: *const c_void,
     mut len: usize,
@@ -207,13 +206,18 @@ pub unsafe extern "C" fn arch_copy_to_user(
     Status::ok(ret)
 }
 
-/// The body of [`arch_copy_from_user_capture_faults`] and its C++ export.
+/// Copies `len` bytes from user memory at `src` into kernel memory at `dst`, returning any fault
+/// instead of resolving it.
+///
+/// With `CopyContext::BlockingAllowed` only page faults are captured, and access faults are still
+/// resolved; with `CopyContext::BlockingNotAllowed` every fault is captured. The error carries
+/// fault information only if the copy faulted with data to resolve the fault.
 ///
 /// # Safety
 ///
-/// As for [`arch_copy_from_user_capture_faults`].
-#[inline(always)]
-unsafe fn copy_from_user_capture_faults(
+/// `dst` is valid for writes of `len` bytes, and the caller holds no spinlock unless `context` is
+/// `CopyContext::BlockingNotAllowed`.
+pub unsafe fn arch_copy_from_user_capture_faults(
     dst: *mut c_void,
     mut src: *const c_void,
     mut len: usize,
@@ -259,13 +263,18 @@ unsafe fn copy_from_user_capture_faults(
     Status::ok(ret.status).map_err(UserCopyCaptureFaultsError::from)
 }
 
-/// The body of [`arch_copy_to_user_capture_faults`] and its C++ export.
+/// Copies `len` bytes from kernel memory at `src` into user memory at `dst`, returning any fault
+/// instead of resolving it.
+///
+/// With `CopyContext::BlockingAllowed` only page faults are captured, and access faults are still
+/// resolved; with `CopyContext::BlockingNotAllowed` every fault is captured. The error carries
+/// fault information only if the copy faulted with data to resolve the fault.
 ///
 /// # Safety
 ///
-/// As for [`arch_copy_to_user_capture_faults`].
-#[inline(always)]
-unsafe fn copy_to_user_capture_faults(
+/// `src` is valid for reads of `len` initialized bytes, and the caller holds no spinlock unless
+/// `context` is `CopyContext::BlockingNotAllowed`.
+pub unsafe fn arch_copy_to_user_capture_faults(
     mut dst: *mut c_void,
     src: *const c_void,
     mut len: usize,
@@ -307,97 +316,4 @@ unsafe fn copy_to_user_capture_faults(
         });
     }
     Status::ok(ret.status).map_err(UserCopyCaptureFaultsError::from)
-}
-
-/// Copies `len` bytes from user memory at `src` into kernel memory at `dst`, returning any fault
-/// instead of resolving it.
-///
-/// With `CopyContext::BlockingAllowed` only page faults are captured, and access faults are still
-/// resolved; with `CopyContext::BlockingNotAllowed` every fault is captured. The error carries
-/// fault information only if the copy faulted with data to resolve the fault.
-///
-/// # Safety
-///
-/// `dst` is valid for writes of `len` bytes, and the caller holds no spinlock unless `context` is
-/// `CopyContext::BlockingNotAllowed`.
-pub unsafe fn arch_copy_from_user_capture_faults(
-    dst: *mut c_void,
-    src: *const c_void,
-    len: usize,
-    context: CopyContext,
-) -> Result<(), UserCopyCaptureFaultsError> {
-    // SAFETY: The caller upholds the copy's requirements.
-    unsafe { copy_from_user_capture_faults(dst, src, len, context) }
-}
-
-/// Copies `len` bytes from kernel memory at `src` into user memory at `dst`, returning any fault
-/// instead of resolving it.
-///
-/// With `CopyContext::BlockingAllowed` only page faults are captured, and access faults are still
-/// resolved; with `CopyContext::BlockingNotAllowed` every fault is captured. The error carries
-/// fault information only if the copy faulted with data to resolve the fault.
-///
-/// # Safety
-///
-/// `src` is valid for reads of `len` initialized bytes, and the caller holds no spinlock unless
-/// `context` is `CopyContext::BlockingNotAllowed`.
-pub unsafe fn arch_copy_to_user_capture_faults(
-    dst: *mut c_void,
-    src: *const c_void,
-    len: usize,
-    context: CopyContext,
-) -> Result<(), UserCopyCaptureFaultsError> {
-    // SAFETY: The caller upholds the copy's requirements.
-    unsafe { copy_to_user_capture_faults(dst, src, len, context) }
-}
-
-/// Flattens a capture-faults copy's result for C++, which rebuilds the
-/// `UserCopyCaptureFaultsResult` from it.
-#[inline(always)]
-fn capture_faults_ret(
-    result: Result<(), UserCopyCaptureFaultsError>,
-) -> Arm64UserCopyCaptureFaultsRet {
-    let (status, fault_info) = match result {
-        Ok(()) => (Status::result_into_raw(Ok(())), None),
-        Err(UserCopyCaptureFaultsError { status, fault_info }) => (status.into_raw(), fault_info),
-    };
-    let FaultInfo { pf_va, pf_flags } = fault_info.unwrap_or(FaultInfo { pf_va: 0, pf_flags: 0 });
-    Arm64UserCopyCaptureFaultsRet {
-        copy: Arm64UserCopyRet { status, pf_flags, pf_va },
-        has_fault_info: fault_info.is_some(),
-    }
-}
-
-/// [`arch_copy_from_user_capture_faults`] for the C++ function of the same name.
-///
-/// # Safety
-///
-/// As for [`arch_copy_from_user_capture_faults`], and `context` holds one of `CopyContext`'s
-/// enumerators.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arch_copy_from_user_capture_faults(
-    dst: *mut c_void,
-    src: *const c_void,
-    len: usize,
-    context: CopyContext,
-) -> Arm64UserCopyCaptureFaultsRet {
-    // SAFETY: The caller upholds the copy's requirements.
-    capture_faults_ret(unsafe { copy_from_user_capture_faults(dst, src, len, context) })
-}
-
-/// [`arch_copy_to_user_capture_faults`] for the C++ function of the same name.
-///
-/// # Safety
-///
-/// As for [`arch_copy_to_user_capture_faults`], and `context` holds one of `CopyContext`'s
-/// enumerators.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arch_copy_to_user_capture_faults(
-    dst: *mut c_void,
-    src: *const c_void,
-    len: usize,
-    context: CopyContext,
-) -> Arm64UserCopyCaptureFaultsRet {
-    // SAFETY: The caller upholds the copy's requirements.
-    capture_faults_ret(unsafe { copy_to_user_capture_faults(dst, src, len, context) })
 }

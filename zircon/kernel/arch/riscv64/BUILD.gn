@@ -96,7 +96,6 @@ if (toolchain_base_environment == "kernel") {
       "riscv64_context_switch.S",
       "riscv64_user_copy.S",
       "stvec.S",
-      "user_copy_c.cc",
       "vector_asm.S",
     ]
     deps = [
@@ -166,28 +165,6 @@ if (toolchain_base_environment == "kernel") {
             "Debug",
           ],
         ] ]
-    expect_lints = [ "non_camel_case_types" ]
-  }
-
-  kernel_bindgen_crate("riscv64-user-copy-bindings") {
-    headers = [ "include/arch/riscv64/user_copy.h" ]
-    cpp = true
-    non_rust_deps = [ ":headers" ]
-    deps = [ "//sdk/rust/zx-types" ]
-    notice_year = 2026
-    raw_lines = [
-      "#![no_std]",
-      "pub type zx_status_t = zx_types::zx_status_t;",
-    ]
-    type_blocklist = [ "zx_.*" ]
-    type_allowlist = [ "Riscv64UserCopyRet" ]
-    var_allowlist = [ "RISCV_CAPTURE_USER_COPY_FAULTS_BIT" ]
-    explicit_padding = false
-    std_derives = [
-      "default",
-      "eq",
-      "partialeq",
-    ]
     expect_lints = [ "non_camel_case_types" ]
   }
 
@@ -332,7 +309,6 @@ if (toolchain_base_environment == "kernel") {
       ":riscv64-mp-bindings",
       ":riscv64-regs-bindings",
       ":riscv64-thread-bindings",
-      ":riscv64-user-copy-bindings",
       "hypervisor:hypervisor-rs",
       "//sdk/rust/zbi",
       "//sdk/rust/zx-status",

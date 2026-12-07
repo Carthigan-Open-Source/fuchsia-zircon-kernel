@@ -61,7 +61,6 @@ pub mod thread;
 mod thread_ffi;
 mod timer_freq;
 mod user_copy;
-mod user_copy_ffi;
 pub mod vm;
 pub mod x86;
 

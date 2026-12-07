@@ -275,26 +275,6 @@ if (toolchain_environment == "kernel.phys" ||
     expect_lints = [ "non_camel_case_types" ]
   }
 
-  kernel_bindgen_crate("arm64-user-copy-bindings") {
-    headers = [ "user-copy/user-copy.h" ]
-    cpp = true
-    non_rust_deps = [ ":headers" ]
-    deps = [ "//sdk/rust/zx-types" ]
-    notice_year = 2026
-    raw_lines = [
-      "#![no_std]",
-      "pub type zx_status_t = zx_types::zx_status_t;",
-      "pub type zx_vaddr_t = zx_types::zx_vaddr_t;",
-    ]
-    type_blocklist = [ "zx_.*" ]
-    type_allowlist = [
-      "Arm64UserCopyCaptureFaultsRet",
-      "Arm64UserCopyRet",
-    ]
-    explicit_padding = false
-    expect_lints = [ "non_camel_case_types" ]
-  }
-
   kernel_rust_mod("arch-arm64-rs") {
     output_name = "arch_arm64"
     source_root = "src/mod.rs"
@@ -332,7 +312,6 @@ if (toolchain_environment == "kernel.phys" ||
       ":arm64-feature-bindings",
       ":arm64-mp-bindings",
       ":arm64-thread-bindings",
-      ":arm64-user-copy-bindings",
       "hypervisor:hypervisor-rs",
       "//sdk/rust/zx-status",
       "//sdk/rust/zx-types",
@@ -356,7 +335,7 @@ if (toolchain_environment == "kernel.phys" ||
       "//zircon/kernel/lib/mmu_rcu:mmu_rcu_rs",
       "//zircon/kernel/lib/page:page-rs",
       "//zircon/kernel/lib/page_cache:page_cache-rs",
-      "//zircon/kernel/lib/user_copy",
+      "//zircon/kernel/lib/user_copy:user-copy-rs",
       "//zircon/kernel/phys/handoff:handoff-rs",
       "//zircon/system/ulib/fbl/rust:fbl",
       "//zircon/system/ulib/mmio-ptr:mmio-ptr-rs",

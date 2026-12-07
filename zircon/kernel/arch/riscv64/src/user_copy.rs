@@ -9,18 +9,24 @@
 use super::vm::is_user_accessible_range;
 use crate::arch_rs::{FaultInfo, UserCopyCaptureFaultsError};
 use zx_status::Status;
+use zx_types::zx_status_t;
 
 /// Bit in `data_fault_resume` to request fault capturing instead of immediate panic/trap.
-pub use riscv64_user_copy_bindings::RISCV_CAPTURE_USER_COPY_FAULTS_BIT;
+pub(super) const RISCV_CAPTURE_USER_COPY_FAULTS_BIT: u64 = 1;
 
-/// RISC-V canonical user address mask (Sv39/Sv48 top bit mask).
 /// Return value representation from `_riscv64_user_copy`.
-type Riscv64UserCopyRet = riscv64_user_copy_bindings::Riscv64UserCopyRet;
+#[repr(C)]
+struct Riscv64UserCopyRet {
+    status: zx_status_t,
+    pf_flags: u32,
+    pf_va: usize,
+}
 
-const _: () = {
-    assert!(core::mem::size_of::<Riscv64UserCopyRet>() == 16);
-    assert!(core::mem::align_of::<Riscv64UserCopyRet>() == 8);
-};
+zr::static_assert!(core::mem::size_of::<Riscv64UserCopyRet>() == 16);
+zr::static_assert!(core::mem::align_of::<Riscv64UserCopyRet>() == 8);
+zr::static_assert!(core::mem::offset_of!(Riscv64UserCopyRet, status) == 0);
+zr::static_assert!(core::mem::offset_of!(Riscv64UserCopyRet, pf_flags) == 4);
+zr::static_assert!(core::mem::offset_of!(Riscv64UserCopyRet, pf_va) == 8);
 
 unsafe extern "C" {
     fn _riscv64_user_copy(
@@ -73,8 +79,7 @@ pub unsafe fn arch_copy_from_user(
 /// `src` must be valid for reads of `len` bytes. `dst` is user-supplied and is
 /// only required to be a user-half address: a fault while writing it is caught
 /// and reported as an error rather than trapping.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_copy_to_user(
+pub unsafe fn arch_copy_to_user(
     dst: *mut core::ffi::c_void,
     src: *const core::ffi::c_void,
     len: usize,
@@ -109,17 +114,11 @@ pub fn user_copy_capture_faults(
     // restore its fault handler. A fault on the user side unwinds through that
     // handler rather than trapping.
     let ret = unsafe {
-        _riscv64_user_copy(
-            dst,
-            src,
-            len,
-            fault_resume_ptr,
-            RISCV_CAPTURE_USER_COPY_FAULTS_BIT as u64,
-        )
+        _riscv64_user_copy(dst, src, len, fault_resume_ptr, RISCV_CAPTURE_USER_COPY_FAULTS_BIT)
     };
     if let Err(status) = Status::ok(ret.status) {
         let fault_info = if ret.pf_va != 0 || ret.pf_flags != 0 {
-            Some(FaultInfo { pf_va: ret.pf_va as usize, pf_flags: ret.pf_flags })
+            Some(FaultInfo { pf_va: ret.pf_va, pf_flags: ret.pf_flags })
         } else {
             None
         };
@@ -165,70 +164,6 @@ pub unsafe fn arch_copy_to_user_capture_faults(
             || context == crate::arch_rs::CopyContext::BlockingNotAllowed
     );
     user_copy_capture_faults(dst, src, len, dst as usize)
-}
-
-// C FFI exports
-
-/// # Safety
-/// Caller guarantees valid pointers.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arch_copy_from_user_capture_faults(
-    dst: *mut u8,
-    src: *const u8,
-    len: usize,
-) -> Riscv64UserCopyRet {
-    // SAFETY: Foreign function caller guarantees valid pointers.
-    match unsafe {
-        arch_copy_from_user_capture_faults(
-            dst.cast(),
-            src.cast(),
-            len,
-            crate::arch_rs::CopyContext::BlockingNotAllowed,
-        )
-    } {
-        Ok(()) => {
-            Riscv64UserCopyRet { status: Status::result_into_raw(Ok(())), pf_flags: 0, pf_va: 0 }
-        }
-        Err(UserCopyCaptureFaultsError { status: _, fault_info: None }) => {
-            Riscv64UserCopyRet { status: Status::OUT_OF_RANGE.into_raw(), pf_flags: 0, pf_va: 0 }
-        }
-        Err(UserCopyCaptureFaultsError { status, fault_info: Some(fault) }) => Riscv64UserCopyRet {
-            status: status.into_raw(),
-            pf_flags: fault.pf_flags,
-            pf_va: fault.pf_va,
-        },
-    }
-}
-
-/// # Safety
-/// Caller guarantees valid pointers.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_arch_copy_to_user_capture_faults(
-    dst: *mut u8,
-    src: *const u8,
-    len: usize,
-) -> Riscv64UserCopyRet {
-    // SAFETY: Foreign function caller guarantees valid pointers.
-    match unsafe {
-        arch_copy_to_user_capture_faults(
-            dst.cast(),
-            src.cast(),
-            len,
-            crate::arch_rs::CopyContext::BlockingNotAllowed,
-        )
-    } {
-        Ok(()) => {
-            Riscv64UserCopyRet { status: Status::result_into_raw(Ok(())), pf_flags: 0, pf_va: 0 }
-        }
-        Err(UserCopyCaptureFaultsError { status: _, fault_info: None }) => {
-            Riscv64UserCopyRet { status: Status::OUT_OF_RANGE.into_raw(), pf_flags: 0, pf_va: 0 }
-        }
-        Err(UserCopyCaptureFaultsError { status, fault_info: Some(fault) }) => Riscv64UserCopyRet {
-            status: status.into_raw(),
-            pf_flags: fault.pf_flags,
-            pf_va: fault.pf_va,
-        },
-    }
 }
 
 #[cfg(ktest)]

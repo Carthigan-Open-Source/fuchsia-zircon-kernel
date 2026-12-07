@@ -10,7 +10,6 @@ use core::mem::{align_of, size_of};
 use super::feature::x86_feature_has_smap;
 use super::registers::X86_FLAGS_AC;
 use super::thread::{X86_PFR_RUN_FAULT_HANDLER_BIT, thread_arch};
-use super::user_copy_ffi::_x86_copy_to_or_from_user;
 use super::vm::is_user_accessible_range;
 use super::x86::x86_save_flags;
 use crate::arch_rs::ops::num_spinlocks_held;
@@ -18,6 +17,7 @@ use crate::arch_rs::{FaultInfo, UserCopyCaptureFaultsError, blocking_disallowed}
 use crate::kernel::thread::current_get;
 use debug::ltracef;
 use zx_status::Status;
+use zx_types::zx_status_t;
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -29,13 +29,41 @@ const X86_USER_COPY_CAPTURE_FAULTS: u64 = !(1u64 << X86_PFR_RUN_FAULT_HANDLER_BI
 /// (`X86_USER_COPY_DO_FAULTS`).
 const X86_USER_COPY_DO_FAULTS: u64 = !0u64;
 
-pub use x86_user_copy_bindings::X64CopyToFromUserRet;
+/// Return value of `_x86_copy_to_or_from_user` in `user-copy.S`.
+#[repr(C)]
+struct X64CopyToFromUserRet {
+    status: zx_status_t,
+    pf_flags: u32,
+    pf_va: usize,
+}
 
 zr::static_assert!(size_of::<X64CopyToFromUserRet>() == 16);
 zr::static_assert!(align_of::<X64CopyToFromUserRet>() == 8);
 zr::static_assert!(core::mem::offset_of!(X64CopyToFromUserRet, status) == 0);
 zr::static_assert!(core::mem::offset_of!(X64CopyToFromUserRet, pf_flags) == 4);
 zr::static_assert!(core::mem::offset_of!(X64CopyToFromUserRet, pf_va) == 8);
+
+unsafe extern "C" {
+    /// Assembly user-copy helper (`_x86_copy_to_or_from_user` in `user-copy.S`).
+    ///
+    /// It should not be called anywhere except in the x86 usercopy implementation. If
+    /// `X86_USER_COPY_CAPTURE_FAULTS` is passed as `fault_return_mask` then the returned struct
+    /// will have `pf_flags` and `pf_va` filled out on pagefault, otherwise they should be ignored.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that the user address range has been validated to lie within user
+    /// space, `dst` is valid for writes of `len` bytes when copying from user or `src` is valid
+    /// for reads of `len` bytes when copying to user (without concurrent conflicting accesses), and
+    /// `fault_return` points to the current thread's `ArchThread::page_fault_resume` field.
+    fn _x86_copy_to_or_from_user(
+        dst: *mut c_void,
+        src: *const c_void,
+        len: usize,
+        fault_return: *mut u64,
+        fault_return_mask: u64,
+    ) -> X64CopyToFromUserRet;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CopyDirection {

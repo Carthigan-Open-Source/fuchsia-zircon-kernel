@@ -390,13 +390,13 @@ unsafe fn riscv64_page_fault_handler(cause: i64, tval: u64, frame: *mut Iframe, 
     }
 
     // Check if the thread was expecting a data fault and capture bit is set.
-    if (dfr & (RISCV_CAPTURE_USER_COPY_FAULTS_BIT as u64)) != 0 {
+    if (dfr & RISCV_CAPTURE_USER_COPY_FAULTS_BIT) != 0 {
         ltracef!("DFR is set with capture: pc {:#x} tval {:#x} flags {:#x}\n", dfr, tval, pf_flags);
         // SAFETY: this arm only runs for a kernel fault taken inside a user-copy
         // routine, where the trap stub supplied a non-null frame. Rewriting pc/a1/a2
         // resumes the copy at its fault handler with the fault described in a1/a2.
         unsafe {
-            (*frame).regs.pc = dfr & !(RISCV_CAPTURE_USER_COPY_FAULTS_BIT as u64);
+            (*frame).regs.pc = dfr & !RISCV_CAPTURE_USER_COPY_FAULTS_BIT;
             (*frame).regs.a1 = tval;
             (*frame).regs.a2 = pf_flags as u64;
         }
@@ -423,7 +423,7 @@ unsafe fn riscv64_page_fault_handler(cause: i64, tval: u64, frame: *mut Iframe, 
             tval,
             pf_flags
         );
-        debug_assert!((dfr & (RISCV_CAPTURE_USER_COPY_FAULTS_BIT as u64)) == 0);
+        debug_assert!((dfr & RISCV_CAPTURE_USER_COPY_FAULTS_BIT) == 0);
         // SAFETY: reached only when `data_fault_resume` was set, which the user-copy
         // routines only do while running on a frame the trap stub built. Redirecting
         // pc resumes them at their fault label.
