@@ -4,22 +4,22 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use core::mem::{MaybeUninit, align_of, offset_of, size_of};
+use core::mem::{MaybeUninit, align_of, size_of};
 use core::pin::Pin;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use debug::dprintf;
 use ksync::{KMutex, LockToken, OrderedLockPolicy};
-use pin_init::{PinInit, pin_data, pin_init, pin_init_from_closure, pinned_drop, stack_pin_init};
+use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
 use zr::AtomicConstPtr;
 use zx_status::Status;
 
 use super::aspace_bindings;
 use super::mmu::{
     ADDR_OFFSET, NO_OF_PT_ENTRIES, PD_SHIFT, PDP_SHIFT, PT_SHIFT, X86_HUGE_PAGE_FRAME,
-    X86_LARGE_FLAGS_MASK, X86_LARGE_PAGE_FRAME, X86_MMU_PG_A, X86_MMU_PG_G, X86_MMU_PG_P,
-    X86_MMU_PG_PS, X86_PG_FRAME,
+    X86_LARGE_FLAGS_MASK, X86_LARGE_PAGE_FRAME, X86_MMU_PG_A, X86_MMU_PG_P, X86_MMU_PG_PS,
+    X86_PG_FRAME,
 };
 use crate::arch_rs::ops::zero_page;
 use crate::kernel::mutex::Mutex;
@@ -78,13 +78,6 @@ pub(super) enum PageTableLevel {
     Pml4L = 3,
 }
 
-/// Panics when an out-of-range raw level discriminant is passed to [`PageTableLevel::from_u8`].
-#[cold]
-#[inline(never)]
-fn panic_invalid_page_table_level(val: u8) -> ! {
-    panic!("invalid PageTableLevel {val}");
-}
-
 /// Panics when [`X86PageTable::split_large_page`] is invoked at an unsplittable level.
 #[cold]
 #[inline(never)]
@@ -105,20 +98,6 @@ fn panic_query_unhandled_level() -> ! {
 #[inline(never)]
 fn panic_paddr_from_pte_pml4() -> ! {
     panic!("paddr_from_pte at unhandled level Pml4L");
-}
-
-impl PageTableLevel {
-    /// Converts a raw 3-bit encoded level back to a [`PageTableLevel`].
-    #[inline]
-    pub(super) fn from_u8(val: u8) -> Self {
-        match val {
-            0 => Self::PtL,
-            1 => Self::PdL,
-            2 => Self::PdpL,
-            3 => Self::Pml4L,
-            _ => panic_invalid_page_table_level(val),
-        }
-    }
 }
 
 /// Different roles a page table can fulfill when running with unified aspaces.
@@ -177,110 +156,29 @@ unsafe fn sub_page_num_mappings(page: VmPagePtr, delta: u32) -> u32 {
     }
 }
 
-bitrs::layout!({
-    /// A single entry in [`PendingTlbInvalidation`].
-    pub(super) struct PendingTlbInvalidationItem(u64);
-    {
-        let encoded_addr @ 63..12;
-        let __ @ 11..4;
-        let is_global @ 3;
-        let page_level @ 2..0;
-    }
-});
-
-zr::static_assert!(size_of::<PendingTlbInvalidationItem>() == 8);
-zr::static_assert!(page::SHIFT == 12);
-
-impl PendingTlbInvalidationItem {
-    /// Decodes and returns the page-aligned virtual address stored in this item.
-    #[inline]
-    pub(super) fn addr(&self) -> VAddr {
-        VAddr((self.encoded_addr() as usize) << page::SHIFT)
-    }
+/// Structural kind of a modified or cleared page-table entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PteKind {
+    /// Leaf mapping (`PtL`, or a large/huge `PdL`/`PdpL` entry with `X86_MMU_PG_PS` set).
+    Terminal,
+    /// Intermediate entry referencing a child page table (`PML4E`, non-large `PDPTE`, or
+    /// non-large `PDE`).
+    NonTerminal,
 }
 
-/// Structure for tracking an upcoming TLB invalidation.
-#[repr(C)]
-pub(super) struct PendingTlbInvalidation {
-    /// If true, ignore `items` and perform a full invalidation for this context.
-    pub(super) full_shootdown: bool,
-    /// If true, at least one enqueued entry did not have the global bit set (e.g., an intermediate
-    /// paging-structure entry).
-    pub(super) contains_non_global: bool,
-    /// Number of valid elements in `items`.
-    count: u32,
-    /// List of addresses queued for invalidation.
-    /// Explicitly uninitialized since the size is fairly large.
-    items: [MaybeUninit<PendingTlbInvalidationItem>; Self::MAX_ITEMS],
-}
+/// Policy-owned accumulator for pending TLB invalidations within a [`ConsistencyManager`].
+pub(super) trait TlbTracker {
+    /// Records that a present entry at `(vaddr, level)` of `kind` was modified or cleared.
+    fn record(&mut self, vaddr: VAddr, level: PageTableLevel, kind: PteKind);
 
-zr::static_assert!(offset_of!(PendingTlbInvalidation, items) == 8);
+    /// Marks the pending batch as requiring a full invalidation for this address space context.
+    fn set_full_shootdown(&mut self);
 
-impl PendingTlbInvalidation {
-    /// Maximum number of individual TLB invalidation items before falling back to a full shootdown.
-    const MAX_ITEMS: usize = 32;
+    /// Returns whether any invalidations are pending.
+    fn is_pending(&self) -> bool;
 
-    /// Initializes a [`PendingTlbInvalidation`] in place without zeroing the `items` array.
-    pub(super) fn init() -> impl PinInit<Self> {
-        // SAFETY: `pin_init_from_closure` guarantees `slot` is valid and properly aligned for
-        // `Self`. Writing the three metadata fields initializes all required fields; `items` is an
-        // array of `MaybeUninit`, which is valid uninitialized.
-        unsafe {
-            pin_init_from_closure(|slot: *mut Self| {
-                (&raw mut (*slot).full_shootdown).write(false);
-                (&raw mut (*slot).contains_non_global).write(false);
-                (&raw mut (*slot).count).write(0);
-                Ok(())
-            })
-        }
-    }
-
-    /// Returns the number of queued invalidation items.
-    #[inline]
-    pub(super) fn count(&self) -> u32 {
-        self.count
-    }
-
-    /// Returns the slice of initialized invalidation items.
-    #[inline]
-    pub(super) fn items(&self) -> &[PendingTlbInvalidationItem] {
-        // SAFETY: `enqueue` initializes `items[0..self.count]` and maintains `count <= MAX_ITEMS`.
-        unsafe { core::slice::from_raw_parts(self.items.as_ptr().cast(), self.count as usize) }
-    }
-
-    /// Add address `v`, translated at depth `level`, to the set of addresses to be invalidated.
-    /// `is_global_page` should be true iff this page was mapped with the global bit set.
-    pub(super) fn enqueue(&mut self, v: VAddr, level: PageTableLevel, is_global_page: bool) {
-        if !is_global_page {
-            self.contains_non_global = true;
-        }
-
-        // We mark Pml4L entries as full shootdowns, since it's going to be
-        // expensive one way or another.
-        if (self.count as usize) >= Self::MAX_ITEMS || level == PageTableLevel::Pml4L {
-            self.full_shootdown = true;
-            return;
-        }
-        let mut item = PendingTlbInvalidationItem::from(0);
-        item.set_page_level(level as u8)
-            .set_is_global(is_global_page)
-            .set_encoded_addr((v.0 as u64) >> page::SHIFT);
-        self.items[self.count as usize].write(item);
-        self.count += 1;
-    }
-
-    /// Clear the list of pending invalidations.
-    pub(super) fn clear(&mut self) {
-        self.count = 0;
-        self.full_shootdown = false;
-        self.contains_non_global = false;
-    }
-}
-
-impl Drop for PendingTlbInvalidation {
-    fn drop(&mut self) {
-        debug_assert_eq!(self.count, 0);
-    }
+    /// Clears all pending invalidations after `PageTablePolicy::tlb_invalidate` completes.
+    fn clear(&mut self);
 }
 
 /// Policy trait implemented by concrete x86 page table types (standard MMU page tables, Intel
@@ -311,6 +209,10 @@ impl Drop for PendingTlbInvalidation {
 /// - [`Self::ACCESSED_DIRTY_FLAGS`] must contain only the hardware-managed accessed and dirty bits
 ///   for this page table format (and no permission, memory-type, present, or physical frame bits),
 ///   so [`X86PageTable::update_entry`] never skips a required PTE write or TLB invalidation.
+/// - `new_tlb_tracker()` and [`Self::TlbTracker`] must report `is_pending() == true` after any
+///   `record()` or `set_full_shootdown()` call until `clear()` is invoked, and preserve sufficient
+///   pending state for `tlb_invalidate()` to invalidate every recorded entry (or perform a full
+///   invalidation) for `pt`.
 /// - `tlb_invalidate()` must synchronously ensure before returning that no affected CPU can
 ///   observe stale translations or paging-structure caches for any queued entries (either by
 ///   immediately invalidating hardware TLBs, or, for guest policies whose tables are consumed only
@@ -323,12 +225,18 @@ pub(super) unsafe trait PageTablePolicy: Sized {
     /// Context type stored in [`X86PageTable::ctx`].
     type Context;
 
+    /// Policy-specific TLB invalidation batch tracker.
+    type TlbTracker: TlbTracker;
+
     /// Whether page tables using this policy can participate in unified address spaces
     /// (`Restricted`, `Shared`, or `Unified` roles).
     const SUPPORTS_UNIFIED: bool = true;
 
     /// Hardware-managed accessed and dirty bit mask for page table entries.
     const ACCESSED_DIRTY_FLAGS: PtFlags;
+
+    /// Creates an empty [`Self::TlbTracker`] configured for `pt`.
+    fn new_tlb_tracker(&self, pt: &X86PageTable<Self>) -> Self::TlbTracker;
 
     /// Returns the highest level of the page tables.
     fn top_level(&self) -> PageTableLevel;
@@ -364,8 +272,8 @@ pub(super) unsafe trait PageTablePolicy: Sized {
     /// non-leaf page-table pointers.
     fn split_flags(&self, level: PageTableLevel, flags: PtFlags) -> PtFlags;
 
-    /// Executes the given non-empty pending invalidation (`pending.count() != 0 ||
-    /// pending.full_shootdown`) while `pt`'s lock is held.
+    /// Executes the given non-empty pending invalidation (`pending.is_pending()`) while `pt`'s
+    /// lock is held.
     ///
     /// # Safety
     ///
@@ -373,8 +281,10 @@ pub(super) unsafe trait PageTablePolicy: Sized {
     ///   `Self::Context` object valid for the duration of this call.
     /// - `token` must be a lock token acquired specifically from `pt.lock` (not from another
     ///   `X86PageTable` instance sharing `X86PageTableLockClass<Self>`).
+    /// - `pending` must have been created by `self.new_tlb_tracker(pt)` after `pt`'s
+    ///   initialization (matching `self` and `pt`'s role).
     /// - Must execute in the kernel at CPL 0 after `feature::early_init_percpu` and
-    ///   `mmu::early_init`, with every enqueued address in `pending` valid for this policy:
+    ///   `mmu::early_init`, with every recorded address in `pending` valid for this policy:
     ///   canonical (and with `CR4.PGE == 1` on all online CPUs, `CR4.PCIDE == 1` whenever PCID
     ///   is enabled, and any assigned PCID `< 4096`) for host MMU policies, or within unsigned
     ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT policies.
@@ -382,7 +292,7 @@ pub(super) unsafe trait PageTablePolicy: Sized {
         &self,
         pt: &X86PageTable<Self>,
         token: &LockToken<'_, X86PageTableLockClass<Self>>,
-        pending: &PendingTlbInvalidation,
+        pending: &Self::TlbTracker,
     );
 
     /// Converts `PtFlags` to `ARCH_MMU_*` flags.
@@ -423,7 +333,7 @@ enum CheckForEmptyPt {
 /// range, even though it found no entries. However this is not the strategy employed here at the
 /// moment.
 #[pin_data(PinnedDrop)]
-// Keep hot metadata fields ahead of the 264-byte `tlb` buffer for 1-byte `disp8` addressing.
+// Keep hot metadata fields ahead of the policy-owned `tlb` buffer for 1-byte `disp8` addressing.
 #[repr(C)]
 struct ConsistencyManager<'a, T: PageTablePolicy> {
     pt: &'a X86PageTable<T>,
@@ -437,8 +347,7 @@ struct ConsistencyManager<'a, T: PageTablePolicy> {
     to_free: VmPageDoublyLinkedList,
 
     /// TLB invalidations that need to occur.
-    #[pin]
-    tlb: PendingTlbInvalidation,
+    tlb: T::TlbTracker,
 }
 
 impl<'a, T: PageTablePolicy> ConsistencyManager<'a, T> {
@@ -449,7 +358,7 @@ impl<'a, T: PageTablePolicy> ConsistencyManager<'a, T> {
             #[cfg(debug_assertions)]
             finished: false,
             to_free <- VmPageDoublyLinkedList::new(),
-            tlb <- PendingTlbInvalidation::init(),
+            tlb: pt.policy.new_tlb_tracker(pt),
         })
     }
 
@@ -505,10 +414,12 @@ impl<'a, T: PageTablePolicy> ConsistencyManager<'a, T> {
 
         // If this is a restricted aspace, `tlb_invalidate` will ensure that the associated unified
         // aspace also has its TLB entries invalidated.
-        let tlb = this.tlb.get_mut();
-        if tlb.count() != 0 || tlb.full_shootdown {
-            // SAFETY: Caller guarantees `token` belongs specifically to `pt.lock` and upholds all
-            // `PageTablePolicy::tlb_invalidate` preconditions.
+        let tlb = this.tlb;
+        if tlb.is_pending() {
+            // SAFETY: `tlb` was created by `pt.policy.new_tlb_tracker(pt)` in `Self::new` (after
+            // `pt`'s initialization, as guaranteed by caller), `token` belongs specifically to
+            // `pt.lock`, and caller upholds all remaining `PageTablePolicy::tlb_invalidate`
+            // preconditions.
             unsafe { pt.policy.tlb_invalidate(pt, token, tlb) };
 
             // Clear out the pending TLB invalidations.
@@ -533,9 +444,21 @@ impl<'a, T: PageTablePolicy> ConsistencyManager<'a, T> {
         }
     }
 
+    /// Records a TLB invalidation for the present entry `olde` modified or cleared at `(vaddr,
+    /// level)`.
+    #[inline]
+    fn record_pte(self: Pin<&mut Self>, vaddr: VAddr, level: PageTableLevel, olde: Pte) {
+        let kind = if level == PageTableLevel::PtL || is_large_page(olde) {
+            PteKind::Terminal
+        } else {
+            PteKind::NonTerminal
+        };
+        self.project().tlb.record(vaddr, level, kind);
+    }
+
     /// Marks the pending TLB invalidation batch as requiring a full shootdown.
     fn set_full_shootdown(self: Pin<&mut Self>) {
-        self.project().tlb.get_mut().full_shootdown = true;
+        self.project().tlb.set_full_shootdown();
     }
 }
 
@@ -545,6 +468,7 @@ impl<T: PageTablePolicy> PinnedDrop for ConsistencyManager<'_, T> {
         let this = self.project();
         #[cfg(debug_assertions)]
         debug_assert!(*this.finished);
+        debug_assert!(!this.tlb.is_pending());
 
         // We free the paging structures here rather than in `finish()`, to
         // support deferring invoking `pmm::free_list()` until after we've left the page
@@ -3051,11 +2975,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
 
         // Attempt to invalidate the page.
         if is_page_present(olde) {
-            cm.project().tlb.get_mut().enqueue(
-                vaddr,
-                level,
-                /*is_global_page=*/ (olde & X86_MMU_PG_G) != 0,
-            );
+            cm.record_pte(vaddr, level, olde);
         }
     }
 
@@ -3087,11 +3007,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
 
         // Attempt to invalidate the page.
         debug_assert!(is_page_present(olde));
-        cm.project().tlb.get_mut().enqueue(
-            vaddr,
-            level,
-            /*is_global_page=*/ (olde & X86_MMU_PG_G) != 0,
-        );
+        cm.record_pte(vaddr, level, olde);
     }
 
     /// Release the resources associated with this page table. For `Shared` page tables, `base` and
@@ -3293,13 +3209,34 @@ impl<T: PageTablePolicy> X86PageTable<T> {
 // Compile-time check that `X86PageTable` and `ConsistencyManager` remain `!Unpin` even for an
 // `Unpin` policy type.
 const _: () = {
+    struct DummyTracker;
+
+    impl TlbTracker for DummyTracker {
+        fn record(&mut self, _vaddr: VAddr, _level: PageTableLevel, _kind: PteKind) {
+            unreachable!()
+        }
+        fn set_full_shootdown(&mut self) {
+            unreachable!()
+        }
+        fn is_pending(&self) -> bool {
+            unreachable!()
+        }
+        fn clear(&mut self) {
+            unreachable!()
+        }
+    }
+
     struct DummyPolicy;
 
     // SAFETY: Never instantiated or called; exists solely for the `!Unpin` compile-time check.
     unsafe impl PageTablePolicy for DummyPolicy {
         type Context = ();
+        type TlbTracker = DummyTracker;
         const ACCESSED_DIRTY_FLAGS: PtFlags = 0;
 
+        fn new_tlb_tracker(&self, _pt: &X86PageTable<Self>) -> Self::TlbTracker {
+            unreachable!()
+        }
         fn top_level(&self) -> PageTableLevel {
             unreachable!()
         }
@@ -3331,7 +3268,7 @@ const _: () = {
             &self,
             _pt: &X86PageTable<Self>,
             _token: &LockToken<'_, X86PageTableLockClass<Self>>,
-            _pending: &PendingTlbInvalidation,
+            _pending: &Self::TlbTracker,
         ) {
             unreachable!()
         }
@@ -3355,25 +3292,59 @@ const _: () = {
 mod tests {
     use core::sync::atomic::{AtomicBool, AtomicU32};
 
-    use unittest::{assert_ok, expect_eq, expect_false, expect_true};
+    use unittest::{assert_ok, expect_eq, expect_false, expect_ok, expect_true};
 
-    use super::super::mmu::{X86_MMU_PG_D, X86_MMU_PG_RW, X86ArchVmAspace};
+    use super::super::mmu::{X86_MMU_PG_D, X86_MMU_PG_G, X86_MMU_PG_RW, X86ArchVmAspace};
     use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_WRITE};
 
+    /// Test tracker recording terminal, non-terminal, and full-shootdown invalidations.
+    #[derive(Default)]
+    struct TestTlbTracker {
+        terminal_count: u32,
+        non_terminal_count: u32,
+        full_shootdown: bool,
+    }
+
+    impl TlbTracker for TestTlbTracker {
+        fn record(&mut self, _vaddr: VAddr, level: PageTableLevel, kind: PteKind) {
+            match kind {
+                PteKind::Terminal => self.terminal_count += 1,
+                PteKind::NonTerminal => self.non_terminal_count += 1,
+            }
+            if level == PageTableLevel::Pml4L {
+                self.full_shootdown = true;
+            }
+        }
+
+        fn set_full_shootdown(&mut self) {
+            self.full_shootdown = true;
+        }
+
+        fn is_pending(&self) -> bool {
+            self.terminal_count != 0 || self.non_terminal_count != 0 || self.full_shootdown
+        }
+
+        fn clear(&mut self) {
+            self.terminal_count = 0;
+            self.non_terminal_count = 0;
+            self.full_shootdown = false;
+        }
+    }
+
     /// Test policy that never installs tables into hardware `CR3` and records the last
-    /// [`PendingTlbInvalidation`] batch submitted to [`PageTablePolicy::tlb_invalidate`].
+    /// [`TestTlbTracker`] batch submitted to [`PageTablePolicy::tlb_invalidate`].
     struct TestSplitPolicy {
-        last_count: AtomicU32,
+        last_terminal_count: AtomicU32,
+        last_non_terminal_count: AtomicU32,
         last_full_shootdown: AtomicBool,
-        last_contains_non_global: AtomicBool,
     }
 
     impl TestSplitPolicy {
         fn new() -> Self {
             Self {
-                last_count: AtomicU32::new(0),
+                last_terminal_count: AtomicU32::new(0),
+                last_non_terminal_count: AtomicU32::new(0),
                 last_full_shootdown: AtomicBool::new(false),
-                last_contains_non_global: AtomicBool::new(false),
             }
         }
     }
@@ -3385,12 +3356,18 @@ mod tests {
     // - `terminal_flags()` only sets `X86_MMU_PG_RW` and `split_flags()` clears `X86_MMU_PG_PS`
     //   without touching physical frame bits.
     // - `ACCESSED_DIRTY_FLAGS` contains only the regular x86 MMU accessed/dirty bits (bits 5..=6).
-    // - Tables using `TestSplitPolicy` are never loaded into `CR3`, so recording-only
-    //   `tlb_invalidate` satisfies TLB invalidation completion vacuously.
+    // - `TestTlbTracker` reports `is_pending() == true` after any `record`/`set_full_shootdown`
+    //   until `clear()`, and tables using `TestSplitPolicy` are never loaded into `CR3`, so
+    //   recording-only `tlb_invalidate` satisfies TLB invalidation completion vacuously.
     unsafe impl PageTablePolicy for TestSplitPolicy {
         type Context = ();
+        type TlbTracker = TestTlbTracker;
         const SUPPORTS_UNIFIED: bool = false;
         const ACCESSED_DIRTY_FLAGS: PtFlags = X86_MMU_PG_A | X86_MMU_PG_D;
+
+        fn new_tlb_tracker(&self, _pt: &X86PageTable<Self>) -> Self::TlbTracker {
+            TestTlbTracker::default()
+        }
 
         fn top_level(&self) -> PageTableLevel {
             PageTableLevel::Pml4L
@@ -3431,13 +3408,13 @@ mod tests {
             &self,
             _pt: &X86PageTable<Self>,
             _token: &LockToken<'_, X86PageTableLockClass<Self>>,
-            pending: &PendingTlbInvalidation,
+            pending: &Self::TlbTracker,
         ) {
-            debug_assert!(pending.count() != 0 || pending.full_shootdown);
+            debug_assert!(pending.is_pending());
             // Relaxed suffices: single-threaded unit test reads these fields after the call.
-            self.last_count.store(pending.count(), Ordering::Relaxed);
+            self.last_terminal_count.store(pending.terminal_count, Ordering::Relaxed);
+            self.last_non_terminal_count.store(pending.non_terminal_count, Ordering::Relaxed);
             self.last_full_shootdown.store(pending.full_shootdown, Ordering::Relaxed);
-            self.last_contains_non_global.store(pending.contains_non_global, Ordering::Relaxed);
         }
 
         fn pt_flags_to_mmu_flags(&self, flags: PtFlags, _level: PageTableLevel) -> ArchMmuFlags {
@@ -3511,9 +3488,9 @@ mod tests {
         assert_ok!(unsafe {
             pt.map_pages_contiguous(VADDR_BASE, PADDR_BASE, LARGE_PAGE_COUNT, ro_flags)
         });
-        expect_eq!(0u32, pt.policy().last_count.load(Ordering::Relaxed));
+        expect_eq!(0u32, pt.policy().last_terminal_count.load(Ordering::Relaxed));
+        expect_eq!(0u32, pt.policy().last_non_terminal_count.load(Ordering::Relaxed));
         expect_false!(pt.policy().last_full_shootdown.load(Ordering::Relaxed));
-        expect_false!(pt.policy().last_contains_non_global.load(Ordering::Relaxed));
         expect_eq!(3usize, pt.pages.load(Ordering::Relaxed));
 
         // Protect just the first 4 KiB page to split the 2 MiB large page into a freshly allocated
@@ -3522,11 +3499,11 @@ mod tests {
         // SAFETY: `pt` is initialized, non-unified, and never loaded into CR3.
         assert_ok!(unsafe { pt.protect_pages(VADDR_BASE, 1, rw_flags) });
 
-        // Exactly 2 non-global invalidations should occur: the replaced `PdL` entry and the
-        // updated `PtL` entry 0 (no spurious invalidations or full shootdown from sentinels).
-        expect_eq!(2u32, pt.policy().last_count.load(Ordering::Relaxed));
+        // Exactly 2 terminal invalidations should occur: the replaced large `PdL` entry and the
+        // updated `PtL` entry 0 (no non-terminal invalidation or full shootdown from sentinels).
+        expect_eq!(2u32, pt.policy().last_terminal_count.load(Ordering::Relaxed));
+        expect_eq!(0u32, pt.policy().last_non_terminal_count.load(Ordering::Relaxed));
         expect_false!(pt.policy().last_full_shootdown.load(Ordering::Relaxed));
-        expect_true!(pt.policy().last_contains_non_global.load(Ordering::Relaxed));
         expect_eq!(4usize, pt.pages.load(Ordering::Relaxed));
 
         for i in 0..NO_OF_PT_ENTRIES {
@@ -3603,7 +3580,71 @@ mod tests {
         // SAFETY: `pt` is initialized and non-unified, and `ARCH_UNMAP_OPTION_NONE` does not
         // harvest accessed bits.
         assert_ok!(unsafe { pt.unmap_pages(VADDR_BASE, LARGE_PAGE_COUNT, ARCH_UNMAP_OPTION_NONE) });
+        expect_eq!(3u32, pt.policy().last_non_terminal_count.load(Ordering::Relaxed));
+        expect_true!(pt.policy().last_full_shootdown.load(Ordering::Relaxed));
         expect_eq!(1usize, pt.pages.load(Ordering::Relaxed));
+    }
+
+    /// Verifies `PteKind::NonTerminal` is reported when emptying a `PtL` unlinks `PdL`.
+    #[test]
+    fn unmap_reports_non_terminal_invalidation() {
+        const VADDR_PD1_PAGE0: VAddr = VAddr(1usize << PD_SHIFT);
+        const VADDR_PD1_PAGE1: VAddr = VAddr((1usize << PD_SHIFT) + page::SIZE);
+        const VADDR_PD2_ANCHOR: VAddr = VAddr(2usize << PD_SHIFT);
+        const PADDR_0: PAddr = PAddr(0x10_0000);
+        const PADDR_1: PAddr = PAddr(0x10_1000);
+        const PADDR_2: PAddr = PAddr(0x10_2000);
+
+        let policy = TestSplitPolicy::new();
+        // SAFETY: `test_paf` is `None`.
+        stack_pin_init!(let pt = unsafe { X86PageTable::new_init(policy, None) });
+        // SAFETY: Single-threaded test initialization; `ptr::dangling::<()>()` is valid for ZST
+        // `TestSplitPolicy::Context = ()`.
+        assert_ok!(unsafe { pt.init(ptr::dangling()) });
+        let mut cleanup = zr::defer(|| {
+            // SAFETY: Single-threaded early-exit teardown of inactive `pt`
+            // (`ARCH_UNMAP_OPTION_NONE` never looks up synthetic physical addresses in PMM).
+            unsafe {
+                let _ = pt.unmap_pages(VADDR_PD1_PAGE0, 2, ARCH_UNMAP_OPTION_NONE);
+                let _ = pt.unmap_pages(VADDR_PD2_ANCHOR, 1, ARCH_UNMAP_OPTION_NONE);
+                pt.destroy(VAddr(0), 1usize << PML4_SHIFT);
+            }
+        });
+
+        let flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_CACHED;
+        // SAFETY: `pt` is initialized, non-unified, and never loaded into CR3.
+        assert_ok!(unsafe {
+            pt.map_pages(VADDR_PD1_PAGE0, &[PADDR_0, PADDR_1], flags, ExistingEntryAction::Error)
+        });
+        // SAFETY: Same as above; mapping in `PD[2]` pins `PD`/`PDP`/`PML4`.
+        assert_ok!(unsafe {
+            pt.map_pages(VADDR_PD2_ANCHOR, &[PADDR_2], flags, ExistingEntryAction::Error)
+        });
+        expect_eq!(5usize, pt.pages.load(Ordering::Relaxed));
+
+        // Unmap 1 of 2 leaf entries in `PD[1]`: `PtL` stays non-empty (1 terminal, 0 non-terminal).
+        // SAFETY: `pt` is initialized, non-unified, inactive, and does not harvest accessed bits.
+        assert_ok!(unsafe { pt.unmap_pages(VADDR_PD1_PAGE0, 1, ARCH_UNMAP_OPTION_NONE) });
+        expect_eq!(1u32, pt.policy().last_terminal_count.load(Ordering::Relaxed));
+        expect_eq!(0u32, pt.policy().last_non_terminal_count.load(Ordering::Relaxed));
+        expect_false!(pt.policy().last_full_shootdown.load(Ordering::Relaxed));
+        expect_eq!(5usize, pt.pages.load(Ordering::Relaxed));
+
+        // Unmap the final leaf entry in `PD[1]`: `PtL` empties and unlinks `PD[1]` at `PdL` while
+        // `PD[2]` keeps `PD`/`PDP`/`PML4` alive -> 1 terminal + 1 non-terminal, no `Pml4L`.
+        // SAFETY: Same as above.
+        assert_ok!(unsafe { pt.unmap_pages(VADDR_PD1_PAGE1, 1, ARCH_UNMAP_OPTION_NONE) });
+        expect_eq!(1u32, pt.policy().last_terminal_count.load(Ordering::Relaxed));
+        expect_eq!(1u32, pt.policy().last_non_terminal_count.load(Ordering::Relaxed));
+        expect_false!(pt.policy().last_full_shootdown.load(Ordering::Relaxed));
+        expect_eq!(4usize, pt.pages.load(Ordering::Relaxed));
+
+        cleanup.cancel();
+        // SAFETY: Same as above.
+        expect_ok!(unsafe { pt.unmap_pages(VADDR_PD2_ANCHOR, 1, ARCH_UNMAP_OPTION_NONE) });
+        expect_eq!(1usize, pt.pages.load(Ordering::Relaxed));
+        // SAFETY: Single-threaded teardown of empty inactive `pt`.
+        unsafe { pt.destroy(VAddr(0), 1usize << PML4_SHIFT) };
     }
 
     /// Verifies `is_valid_vaddr` rejects all addresses on a zero-sized `(VAddr(0), 0)` aspace.
@@ -3617,69 +3658,5 @@ mod tests {
         expect_false!(aspace.is_valid_vaddr(VAddr(0)));
         expect_false!(aspace.is_valid_vaddr(VAddr(page::SIZE)));
         expect_false!(aspace.is_valid_vaddr(VAddr(usize::MAX)));
-    }
-
-    /// Verifies `PendingTlbInvalidation` encoding, non-global tracking, `Pml4L`, and overflow.
-    #[test]
-    fn pending_tlb_invalidation_enqueue() {
-        stack_pin_init!(let tlb = PendingTlbInvalidation::init());
-        let tlb = tlb.get_mut();
-
-        let low_addr = VAddr(0x0000_1234_5678_9000);
-        let high_addr = VAddr(0xffff_ff80_1234_5000);
-
-        tlb.enqueue(high_addr, PageTableLevel::PdL, true);
-        expect_eq!(1u32, tlb.count());
-        expect_false!(tlb.full_shootdown);
-        expect_false!(tlb.contains_non_global);
-        expect_eq!(high_addr.0, tlb.items()[0].addr().0);
-        expect_eq!(PageTableLevel::PdL as u8, tlb.items()[0].page_level());
-        expect_true!(tlb.items()[0].is_global());
-
-        tlb.enqueue(low_addr, PageTableLevel::PtL, false);
-        expect_eq!(2u32, tlb.count());
-        expect_false!(tlb.full_shootdown);
-        expect_true!(tlb.contains_non_global);
-        expect_eq!(low_addr.0, tlb.items()[1].addr().0);
-        expect_eq!(PageTableLevel::PtL as u8, tlb.items()[1].page_level());
-        expect_false!(tlb.items()[1].is_global());
-
-        // `Pml4L` promotes immediately to a full shootdown without adding an item.
-        tlb.enqueue(VAddr(0x0000_0080_0000_0000), PageTableLevel::Pml4L, false);
-        expect_eq!(2u32, tlb.count());
-        expect_true!(tlb.full_shootdown);
-        expect_true!(tlb.contains_non_global);
-
-        tlb.clear();
-        expect_eq!(0u32, tlb.count());
-        expect_false!(tlb.full_shootdown);
-        expect_false!(tlb.contains_non_global);
-
-        // `Pml4L` on a fresh batch sets `full_shootdown` (and `contains_non_global` if non-global).
-        tlb.enqueue(high_addr, PageTableLevel::Pml4L, false);
-        expect_eq!(0u32, tlb.count());
-        expect_true!(tlb.full_shootdown);
-        expect_true!(tlb.contains_non_global);
-
-        // Filling up to `MAX_ITEMS` does not trigger a full shootdown; the next item overflows.
-        tlb.clear();
-        for i in 0..PendingTlbInvalidation::MAX_ITEMS {
-            tlb.enqueue(VAddr((i + 1) * page::SIZE), PageTableLevel::PtL, true);
-        }
-        expect_eq!(PendingTlbInvalidation::MAX_ITEMS as u32, tlb.count());
-        expect_false!(tlb.full_shootdown);
-        expect_false!(tlb.contains_non_global);
-        expect_eq!(page::SIZE, tlb.items()[0].addr().0);
-        expect_eq!(
-            PendingTlbInvalidation::MAX_ITEMS * page::SIZE,
-            tlb.items()[PendingTlbInvalidation::MAX_ITEMS - 1].addr().0
-        );
-
-        tlb.enqueue(low_addr, PageTableLevel::PtL, false);
-        expect_eq!(PendingTlbInvalidation::MAX_ITEMS as u32, tlb.count());
-        expect_true!(tlb.full_shootdown);
-        expect_true!(tlb.contains_non_global);
-
-        tlb.clear();
     }
 }

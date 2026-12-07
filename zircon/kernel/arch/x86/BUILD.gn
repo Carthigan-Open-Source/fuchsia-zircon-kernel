@@ -403,7 +403,6 @@ kernel_rust_mod("arch-x86-rs") {
     "//sdk/rust/zbi",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
-    "//src/lib/bitrs",
     "//src/lib/kalloc",
     "//src/lib/kprint",
     "//src/lib/ksync",
