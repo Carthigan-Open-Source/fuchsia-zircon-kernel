@@ -11,6 +11,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU32, Ordering};
 use debug::dprintf;
 use pin_init::{PinInit, pin_data, pin_init};
+use zr::static_assert;
 use zx_status::Status;
 use zx_types::{
     ZX_TIME_INFINITE, zx_gpaddr_t, zx_packet_guest_vcpu_interrupt_t,
@@ -45,6 +46,10 @@ pub(super) const X2APIC_MSR_MAX: u32 = 0x83f;
 
 /// The interrupt command destination that broadcasts to all VCPUs.
 const IPI_BROADCAST_DESTINATION: u32 = 0xffff_ffff;
+
+// `zx_packet_guest_vcpu_interrupt_t::mask` and `ipi_target_mask` represent VCPU targets as a
+// 64-bit bitmask.
+static_assert!(MAX_GUEST_VCPUS <= u64::BITS as usize);
 
 /// Tracks the pending interrupts of a VCPU.
 pub(in super::super) type VcpuInterruptTracker = InterruptTracker<
@@ -400,13 +405,11 @@ fn ipi_target_mask(icr: &InterruptCommandRegister, self_: u16) -> u64 {
             }
 
             // Otherwise, generate a mask for the target VCPU.
-            return u64::from(1u32.wrapping_shl(icr.destination));
+            return 1u64 << icr.destination;
         }
-        InterruptDestinationShorthand::SELF => return u64::from(1u32.wrapping_shl(self_.into())),
+        InterruptDestinationShorthand::SELF => return 1u64 << self_,
         InterruptDestinationShorthand::ALL_INCLUDING_SELF => return u64::MAX,
-        InterruptDestinationShorthand::ALL_EXCLUDING_SELF => {
-            return u64::from(!1u32.wrapping_shl(self_.into()));
-        }
+        InterruptDestinationShorthand::ALL_EXCLUDING_SELF => return !(1u64 << self_),
         _ => {}
     }
 
@@ -531,8 +534,8 @@ fn handle_ipi(
             // and behavior is undefined for invalid configurations.
             //
             // For simplicity we'll just clear the self-bit in the mask.
-            interrupt.mask =
-                ipi_target_mask(&icr, apic_id) & !(1i32.wrapping_shl(apic_id.into()) as u64);
+            debug_assert!(usize::from(apic_id) < MAX_GUEST_VCPUS);
+            interrupt.mask = ipi_target_mask(&icr, apic_id) & !(1u64 << apic_id);
 
             // Intel Volume 3a, Section 10.6.1 Interrupt Command Register.
             //
@@ -664,18 +667,19 @@ pub(super) unsafe fn handle_apic_wrmsr(
 #[unittest::suite(name = "x86_hypervisor_local_apic")]
 mod tests {
     use super::{
-        IPI_BROADCAST_DESTINATION, InterruptCommandRegister, InterruptDeliveryMode,
-        InterruptDestinationMode, InterruptDestinationShorthand, LocalApicState, ipi_target_mask,
-        lvt_deadline, update_timer,
+        ApicWrmsrAction, IPI_BROADCAST_DESTINATION, InterruptCommandRegister,
+        InterruptDeliveryMode, InterruptDestinationMode, InterruptDestinationShorthand,
+        LocalApicState, handle_ipi, ipi_target_mask, lvt_deadline, update_timer,
     };
     use crate::arch_rs::x86::hypervisor::guest::MAX_GUEST_VCPUS;
-    use crate::arch_rs::x86::interrupts::X86_INT_PLATFORM_BASE;
+    use crate::arch_rs::x86::interrupts::{X86_INT_NMI, X86_INT_PLATFORM_BASE};
     use crate::arch_rs::x86::lapic::LVT_TIMER_MODE_PERIODIC;
     use crate::platform_rs::timer::{DurationMono, current_mono_time};
     use core::sync::atomic::Ordering;
     use pin_init::stack_pin_init;
     use unittest::{expect_eq, expect_ok, expect_true};
     use zr::defer;
+    use zx_types::{zx_packet_guest_vcpu_type_t, zx_packet_type_t, zx_port_packet_t};
 
     /// Verifies decoding the interrupt command register.
     #[test]
@@ -711,8 +715,142 @@ mod tests {
             ipi_target_mask(&icr(0, InterruptDestinationShorthand::ALL_INCLUDING_SELF), 3)
         );
         expect_eq!(
-            u64::from(!(1u32 << 3)),
+            !(1u64 << 3),
             ipi_target_mask(&icr(0, InterruptDestinationShorthand::ALL_EXCLUDING_SELF), 3)
+        );
+
+        for vcpu in [0u16, 31, 32, 63] {
+            let expected = 1u64 << vcpu;
+            expect_eq!(expected, ipi_target_mask(&icr(u32::from(vcpu), no_shorthand), 0));
+            expect_eq!(
+                expected,
+                ipi_target_mask(&icr(0, InterruptDestinationShorthand::SELF), vcpu)
+            );
+            expect_eq!(
+                u64::MAX,
+                ipi_target_mask(&icr(0, InterruptDestinationShorthand::ALL_INCLUDING_SELF), vcpu)
+            );
+            expect_eq!(
+                !expected,
+                ipi_target_mask(&icr(0, InterruptDestinationShorthand::ALL_EXCLUDING_SELF), vcpu)
+            );
+        }
+    }
+
+    /// Verifies VCPU masks produced by `handle_ipi` for fixed and NMI delivery across all 64 VCPUs.
+    #[test]
+    fn handle_ipi_masks() {
+        let icr_lo = |shorthand: InterruptDestinationShorthand,
+                      delivery_mode: InterruptDeliveryMode,
+                      vector: u8| {
+            (u32::from(shorthand.0) << 18) | (u32::from(delivery_mode.0) << 8) | u32::from(vector)
+        };
+        macro_rules! check_packet {
+            ($edx:expr, $eax:expr, $apic_id:expr, $expected_mask:expr, $expected_vector:expr) => {{
+                let mut packet = zx_port_packet_t::default();
+                let result = handle_ipi($edx, $eax, $apic_id, &mut packet);
+                expect_true!(matches!(result, Ok(ApicWrmsrAction::AdvanceRipAndExit)));
+                expect_eq!(zx_packet_type_t::ZX_PKT_TYPE_GUEST_VCPU, packet.packet_type);
+                let kind = u32::from_ne_bytes([
+                    packet.union[0],
+                    packet.union[1],
+                    packet.union[2],
+                    packet.union[3],
+                ]);
+                expect_eq!(zx_packet_guest_vcpu_type_t::ZX_PKT_GUEST_VCPU_INTERRUPT as u32, kind);
+                let mask = u64::from_ne_bytes([
+                    packet.union[8],
+                    packet.union[9],
+                    packet.union[10],
+                    packet.union[11],
+                    packet.union[12],
+                    packet.union[13],
+                    packet.union[14],
+                    packet.union[15],
+                ]);
+                expect_eq!($expected_mask, mask);
+                expect_eq!($expected_vector, packet.union[16]);
+            }};
+        }
+
+        const VECTOR: u8 = 0x42;
+        for apic_id in [0u16, 31, 32, 63] {
+            let self_bit = 1u64 << apic_id;
+            // Fixed IPIs: unicast and all-excluding-self across low and high VCPUs.
+            check_packet!(
+                u32::from(apic_id),
+                icr_lo(
+                    InterruptDestinationShorthand::NO_SHORTHAND,
+                    InterruptDeliveryMode::FIXED,
+                    VECTOR,
+                ),
+                0,
+                self_bit,
+                VECTOR
+            );
+            check_packet!(
+                0,
+                icr_lo(
+                    InterruptDestinationShorthand::ALL_EXCLUDING_SELF,
+                    InterruptDeliveryMode::FIXED,
+                    VECTOR,
+                ),
+                apic_id,
+                !self_bit,
+                VECTOR
+            );
+
+            // NMI broadcasts and self-NMI must exclude only `apic_id` (bits 0..64).
+            check_packet!(
+                0,
+                icr_lo(
+                    InterruptDestinationShorthand::ALL_INCLUDING_SELF,
+                    InterruptDeliveryMode::NMI,
+                    0,
+                ),
+                apic_id,
+                !self_bit,
+                X86_INT_NMI.0
+            );
+            check_packet!(
+                IPI_BROADCAST_DESTINATION,
+                icr_lo(InterruptDestinationShorthand::NO_SHORTHAND, InterruptDeliveryMode::NMI, 0),
+                apic_id,
+                !self_bit,
+                X86_INT_NMI.0
+            );
+            check_packet!(
+                0,
+                icr_lo(InterruptDestinationShorthand::SELF, InterruptDeliveryMode::NMI, 0),
+                apic_id,
+                0,
+                X86_INT_NMI.0
+            );
+        }
+
+        // Unicast NMI from VCPU 31 to VCPU 35 must not be cleared by 32-bit sign extension.
+        check_packet!(
+            35,
+            icr_lo(InterruptDestinationShorthand::NO_SHORTHAND, InterruptDeliveryMode::NMI, 0),
+            31,
+            1u64 << 35,
+            X86_INT_NMI.0
+        );
+        // Unicast NMI from VCPU 32 to VCPU 0 must not clear bit 0 via mod-32 shift wrap.
+        check_packet!(
+            0,
+            icr_lo(InterruptDestinationShorthand::NO_SHORTHAND, InterruptDeliveryMode::NMI, 0),
+            32,
+            1u64 << 0,
+            X86_INT_NMI.0
+        );
+        // Unicast NMI from VCPU 32 to itself must still be masked out.
+        check_packet!(
+            32,
+            icr_lo(InterruptDestinationShorthand::NO_SHORTHAND, InterruptDeliveryMode::NMI, 0),
+            32,
+            0,
+            X86_INT_NMI.0
         );
     }
 
