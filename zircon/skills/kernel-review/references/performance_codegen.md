@@ -141,6 +141,24 @@ the report artifact. Explicitly check for:
         `stp x29, x30, ...`) or ShadowCallStack pushes (`str x30, [x18], #8`);
         on both, confirm calls that were tail calls before the change still
         are.
+*   **Isolating `ksync::lock!`, `Recyclable::recycle`, and large stack frames
+    with `#[inline(never)]`**:
+    *   Do not mark `ksync::lock!` wrapper methods or heavy BTree/page-list
+        walks `#[inline]`, and add `#[inline(never)]` if ThinLTO still inlines
+        them (keep `#[inline]` on small or single-caller `*_locked` helpers):
+        ThinLTO inlining `ksync::lock!` into C++ callers compiled with
+        `-fsanitize=safe-stack -fstack-protector-strong` injects SafeStack
+        frames and stack canaries and breaks tail calls.
+    *   When a method has a lock-free or non-faulting fast path followed by a
+        slow path holding `ksync::lock!` or large stack structs (`DeferredOps`,
+        `MultiPageRequest`, 1+ KiB handle buffers), outline the slow path into a
+        `#[inline(never)]` (and `#[cold]` if rare) helper -- `#[cold]` alone is
+        not an inlining barrier -- so LLVM does not reserve the slow path's
+        stack/SafeStack frame in the fast-path prologue (especially critical for
+        8 KiB `riscv64` stacks). Check symmetric sibling helpers too.
+    *   Mark `<T as Recyclable>::recycle` implementations
+        `#[cold] #[inline(never)]` so `FFI_ALWAYS_INLINE` C++ destructors are
+        not inlined into every `RefPtr<T>` drop site.
 *   **Redundant checks, monomorphized walks, and duplicated epilogues**:
     *   **Consecutive `Canary::assert()`**: The magic is read with a volatile
         load, so the compiler cannot merge two checks. Assert once per entry
@@ -151,9 +169,14 @@ the report artifact. Explicitly check for:
         `&mut dyn FnMut(...)`, so the walk is emitted once instead of once per
         closure type at every call site.
     *   **Duplicate unlock epilogues**: Wrap `ksync::lock!` in an inner block
-        with a single exit (compute a value, leave the block, then branch or
+        with a single exit (or a labeled `'locked: { ... }` block for multi-exit
+        locked scopes: compute a value, leave the block, then branch or
         `return`) so the unlock sequence is not duplicated on every early
         return.
+    *   **Bind `guard.token_mut()` once per locked scope**: Repeated
+        `guard.token()` / `token_mut()` calls inside one locked scope can emit
+        dead `kmutex.rs` `panic_fmt` branches; bind
+        `let token = guard.as_mut().token_mut();` once per locked scope.
     *   **`RefPtr` clones on fallible paths**: Borrow
         `handle.as_handle().dispatcher()` across the fallible `?` checks and
         clone the `RefPtr` only once they pass, avoiding a reference-count
@@ -169,17 +192,18 @@ the report artifact. Explicitly check for:
     `dprintf!` / `kprintln!` diagnostic blocks into `#[cold] #[inline(never)]`
     helpers taking scalar arguments so `[core::fmt::rt::Argument; N]` buffers
     are not allocated in the hot function's SafeStack prologue.
-*   **Struct hot-field ordering, cross-language `asm!` inlining, and duplicate
+*   **Struct hot-field ordering, cross-language FFI inlining, and duplicate
     TLS/constant checks**:
     *   On performance-critical structs containing large aligned arrays/buffers
         (e.g., `>= 128 B`), check whether `repr(Rust)` places the large buffer
         at offset `0` and pushes hot scalar/pointer/atomic fields past `+0x7f`
         (`disp32` on `x86_64`); use `#[repr(C)]` with hot fields first
         (`+0x00..+0x7f`, `disp8`) and large cold buffers last.
-    *   On tiny hot-path `#[unsafe(no_mangle)] extern "C" fn` FFI shims wrapping
-        inline `asm!`, add `#[inline]` (with `#[expect(unused_attributes)]` if
-        needed) so cross-language ThinLTO emits `inlinehint` and inlines them
-        into C++ callers.
+    *   On any tiny hot-path `#[unsafe(no_mangle)] extern "C" fn` accessor or
+        FFI shim (not only inline `asm!` wrappers, e.g.,
+        `rust_boot_options_get`), add `#[inline]` (with
+        `#[expect(unused_attributes)]` if needed) so cross-language ThinLTO
+        emits `inlinehint` and inlines it into C++ callers.
     *   Avoid re-fetching `thread::current_get()` (and repeating `l2`
         null/alignment `ub_check`s) across helper calls when `t` was already
         fetched, and precompute `const` `[u32; N]` arrays instead of calling

@@ -60,7 +60,10 @@ invariants without writing `unsafe`:
     *   Verify preconditions required for soundness (e.g., interrupts disabled
         to prevent preemption and UB on per-CPU state) are enforced with
         release-build `assert!()` rather than `debug_assert!()` whenever
-        reachable by safe callers.
+        reachable by safe callers. On cold paths, replace
+        `debug_assert!(opt.is_some())` + `unsafe { opt.unwrap_unchecked() }`
+        with `.expect(...)`, since `debug_assert!` compiles out at
+        `lk_debug_level_0`.
     *   Do not treat `KMutex` / `CriticalMutex` / `BrwLock` acquisition as a
         release-build check. The fast (uncontended) lock path (reached through
         `ksync::lock!` and the `#[guarded]` `lock_*()` accessors, e.g.,
@@ -93,7 +96,10 @@ invariants without writing `unsafe`:
     obtained by locking a different instance. Such a method must be an
     `unsafe fn` whose `# Safety` requires that the token came from locking
     `self`, or must take the already-projected fields from `guard.fields()` /
-    `guard.fields_mut()` instead of a token.
+    `guard.fields_mut()` instead of a token. When adding `unsafe impl Sync` to a
+    type, audit **every** safe `&self` method (including untouched,
+    `pub(super)` / `pub(crate)`, and trait `impl` methods) for this `LockToken`
+    identity loophole.
 9.  **Two-phase C++ init facades and safe `*_current` helpers**: When a C++ type
     is usable only after a second step (`Create` + `Initialize`), do not expose
     a safe Rust facade that lets safe methods run on the half-initialized
@@ -102,12 +108,16 @@ invariants without writing `unsafe`:
     step succeeds. Safe `*_current` helpers that can run on kernel-only threads
     must use `ThreadDispatcher::try_get_current()` and handle `None` rather than
     assuming the current thread has a `ThreadDispatcher`.
-10. **Raw-pointer RAII guards, `MaybeUninit` slices, subobject `Send + Sync`,
-    and finalization**:
+10. **Raw-pointer and pinned-drop RAII guards, `MaybeUninit` slices, subobject
+    `Send + Sync`, and finalization**:
     *   RAII guards that store a raw pointer into caller-owned storage must
         carry the borrow as a lifetime parameter (e.g.,
         `PhantomData<&'a mut MaybeUninit<T>>`) so safe code cannot let the guard
         outlive, move, or alias that storage.
+    *   Whenever a `!Unpin` / `#[pin_data(PinnedDrop)]` object is initialized in
+        place in a stack `MaybeUninit<T>` (including in unit tests), guard it
+        with a local RAII drop guard before any fallible or short-circuiting
+        `assert_ok!` or `?` so early returns uphold Rust's `Pin` drop guarantee.
     *   Prefer safe slicing (`&buf[..n]`, `split_at_mut`) plus
         `MaybeUninit::assume_init_ref` / `assume_init_mut` over rebuilding a
         slice with `slice::from_raw_parts[_mut]`, so only the initialization
@@ -141,6 +151,29 @@ per-CPU `UnsafeCell` state that an interrupt handler could re-entrantly access
     (`cr3`, `ttbr*`, `satp`) or stack pointers can switch or remap the active
     stack from the compiler's perspective and must **never** specify
     `options(nostack)` (nor `preserves_flags` when flags are clobbered).
+*   Do not use `options(pure, readonly)` to read an architectural register
+    mutated by another `asm!` block: the Rust Reference promises `pure` +
+    `readonly` outputs depend only on direct inputs or values read from memory,
+    not `asm!`-mutated registers.
+*   Zero-input `options(pure, nomem)` tells LLVM the output is invariant across
+    the entire post-inlining function with no dependency edge on a
+    register-mutating `asm!` or call (`msr tpidr_el1`, `mv tp`), so LLVM can
+    hoist even a *single* post-install read above the setter or sink a
+    pre-install read below it (not just CSE paired reads). Forbid both pre- and
+    post-install pure reads in the same post-inlining function (use a non-`pure`
+    read, or `#[inline(never)]` on the transition and side-effecting
+    continuations, since a wrapper that only executes the pure read can still be
+    inferred `memory(none)`), with matching `# Safety` obligations on both the
+    reader and the setter.
+*   Never emit destructive cache-invalidation `asm!` (`cbo.inval`, `dc ivac`)
+    from any safe `fn` or `extern "C" fn` (even with `options(nostack)`), and
+    advance range loops with `checked_add(stride)` rather than `start += stride`
+    when `end > usize::MAX - stride + 1`.
+*   Inside `global_asm!`, avoid AArch64 `.arch` downgrades (AArch64 has no
+    `.arch` push/pop, so `.arch armv8-a+crc` permanently downgrades subsequent
+    `global_asm!` blocks concatenated in the same CGU/LTO unit); prefer `s3_*`
+    encodings, and pair `.arch_extension` with its `no` form only when the
+    target baseline leaves that feature off.
 *   In panic, crashlog, halt, and reboot paths (reachable before per-CPU,
     microarch, or SMP initialization completes), never `.unwrap()` optional
     early-boot state in a way that recursively panics instead of falling through
@@ -212,8 +245,12 @@ Apply to any type holding key material, entropy, or intermediate hash/MAC state
 *   Verify `// SAFETY:` comments appear only immediately above an `unsafe` block
     or `unsafe impl` (never above safe assignments).
 *   Verify any code expressions cited in `// SAFETY:` match the actual code.
+*   Verify deallocation `# Safety` contracts exclude both live references *and*
+    concurrent or subsequent accesses through raw pointers.
 *   Verify compile-time layout/size invariants relied on by `// SAFETY:` (e.g.,
     stack guard sizes matching a constant) are enforced via
     `zr::static_assert!`.
+*   Scope `unsafe { ... }` narrowly to individual unsafe expressions rather than
+    wrapping entire macro invocations (e.g., `ktrace` macros).
 *   Flag unnecessary `unsafe { ... }` blocks around safe calls/operations (which
     fail builds under `#![deny(unused_unsafe)]`).

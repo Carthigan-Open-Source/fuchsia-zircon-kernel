@@ -10,10 +10,12 @@ Evaluate the change and its surrounding concurrency context for:
 *   **Minimal locking and contended slow paths**: Avoid redundant lock
     acquisitions (e.g., when a wrapper makes multiple calls that each acquire
     the same lock or duplicates bounds checks, consolidate into a single inner
-    call holding the lock once) and avoid redundant atomic operations on
-    known-contended lock paths (e.g., if a trylock or fast-path CAS just failed,
-    call the contended slow-path directly rather than re-attempting a
-    back-to-back CAS on a known-contended lock word).
+    call holding the lock once), and do not acquire a lock solely to read or
+    clone an immutable field (e.g., an immutable `RefPtr` whose `clone()` is
+    already atomic). Avoid redundant atomic operations on known-contended lock
+    paths (e.g., if a trylock or fast-path CAS just failed, call the contended
+    slow-path directly rather than re-attempting a back-to-back CAS on a
+    known-contended lock word).
 *   **Lock scopes, atomic hoisting, and redundant assertions**: Verify lock
     scopes are not widened across operations (such as `thread.resume()`) that
     C++ performed outside the lock, atomic loads are not hoisted out of
@@ -72,12 +74,28 @@ Evaluate the change and its surrounding concurrency context for:
     container's destruction), or provide raw-pointer release helpers if callers
     require that pattern.
 *   **False contention**: Data structures accessed concurrently across CPUs
-    should be structured to minimize false sharing and contention.
+    should be structured to minimize false sharing and contention. When a shared
+    struct holds multiple independent `(lock, state)` pairs (e.g.,
+    per-size-class slabs), check whether pairs straddle or share cache lines.
+    Mark the struct `#[repr(C)]` and prefix each pair with
+    `crate::arch_rs::CpuAlignMarker` (paired with `zr::static_assert!`
+    `align_of` and `offset_of!` checks) to isolate them.
 *   **Atomic memory orderings**: When converting existing C++, memory orderings
     must match the C++ original. Any memory ordering weaker than `SeqCst` needs
     a clear justification (note that single-init `swap(true, Ordering::Relaxed)`
     guards with no paired `Release` store should use `Relaxed` rather than
     `Acquire`).
+*   **Racy reads/writes of externally modified (userspace/guest/DMA) memory**:
+    On memory outside a Rust allocation with no live `&mut` or plain kernel
+    writes, use `ptr::read_volatile` instead of `Atomic*::load` when external
+    writers may not use same-sized atomics (for kernel threads, synchronize or
+    match atomic widths, because volatile is still a data race). Never call
+    `Atomic*::from_ptr` on a `*const u8` cast via `.cast_mut()` from `&[u8]`
+    (which may live in `.rodata` and lacks write provenance) or over
+    uninitialized `MaybeUninit<u8>` buffers; split bidirectional copy helpers
+    into directional helpers so atomic/volatile accesses apply only to the RW
+    physmap page side while the kernel buffer uses plain `&[u8]` /
+    `&mut [MaybeUninit<u8>]`.
 
 ## Provenance review
 
@@ -113,7 +131,9 @@ Evaluate changed and interacting code against Rust provenance rules:
     `as *const _ as *mut _` casts or `Box::as_ptr(&uninit_box).cast()`. When
     obtaining a mutable pointer to interior-mutable state from `&self`, call
     `.get()` directly on the inner `UnsafeCell` or `zr::OpaqueBytes` field
-    rather than casting the outer `&self` via `self as *const _ as *mut _`.
+    rather than casting the outer `&self` via `self as *const _ as *mut _`. For
+    logging or formatting function pointers without exposing provenance, prefer
+    `(func as *const ()).addr()` over `func as usize`.
 *   **No `&'static T` materialization before all writes to a `Freeze` global
     complete**: Returning `&'static T` where `T: Freeze` (contains no
     `UnsafeCell`) promises LLVM and Stacked/Tree Borrows that all bytes of `T`
