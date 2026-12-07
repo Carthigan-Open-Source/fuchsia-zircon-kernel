@@ -1004,6 +1004,30 @@ impl VmObjectPaged {
         self.cow_pages().mark_modified_locked(token)
     }
 
+    /// Returns whether every page in `[offset, offset + len)` is committed in `self`'s cow pages
+    /// and marked `Dirty`.
+    ///
+    /// Intended for debug assertions on dirty-tracked VMOs.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own VMO lock (not another
+    /// VMO's).
+    #[inline]
+    pub(crate) unsafe fn debug_is_range_dirty_locked(
+        &self,
+        token: &LockToken<'_, VmObjectLockClass>,
+        offset: u64,
+        len: u64,
+    ) -> bool {
+        if let Some(cow_range) = self.get_cow_range(offset, len) {
+            // SAFETY: `self.cow_pages()` shares `self`'s VMO lock, and per `# Safety` `token`
+            // witnesses ownership of `self`'s own VMO lock.
+            return unsafe { self.cow_pages().debug_is_range_dirty_locked(token, cow_range) };
+        }
+        false
+    }
+
     /// Gets a reference to a [`LookupCursor`] for the specified range in the VMO. The returned
     /// cursor and all the items returned by the cursor are only valid as long as the lock is
     /// contiguously held.

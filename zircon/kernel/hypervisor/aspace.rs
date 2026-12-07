@@ -230,6 +230,12 @@ impl GuestPhysicalAspace {
 
     /// Creates a pinned host kernel mapping (`GuestPtr`) for `[guest_paddr, guest_paddr + len)`.
     ///
+    /// Returns `Err(Status::INVALID_ARGS)` if `len == 0` or the page-rounded range overflows or
+    /// exceeds `self.size()`, `Err(Status::NOT_FOUND)` if `guest_paddr` is unmapped,
+    /// `Err(Status::OUT_OF_RANGE)` if the range is not contained within a single guest mapping,
+    /// and `Err(Status::ACCESS_DENIED)` if any page in the page-rounded range lacks
+    /// `ARCH_MMU_FLAG_PERM_WRITE` in the guest mapping.
+    ///
     /// Until the returned `GuestPtr` is reset or dropped, the range is mapped writable in the
     /// kernel address space and its pages are pinned, so a non-null pointer returned by
     /// `GuestPtr::as_ptr` points to `[guest_paddr, guest_paddr + len)` mapped read-write. Because
@@ -244,26 +250,52 @@ impl GuestPhysicalAspace {
         guest_paddr: zx_gpaddr_t,
         len: usize,
     ) -> Result<GuestPtr, Status> {
+        if len == 0 {
+            return Err(Status::INVALID_ARGS);
+        }
         let begin = page::round_down(guest_paddr);
-        let end = guest_paddr.wrapping_add(len).wrapping_add(page::MASK) & !page::MASK;
-        let mapping_len = end.wrapping_sub(begin);
-        if begin > end || !in_range_max(begin as u64, mapping_len as u64, self.size() as u64) {
+        let Some(end) = guest_paddr
+            .checked_add(len)
+            .and_then(|raw_end| raw_end.checked_add(page::MASK))
+            .map(|rounded| rounded & !page::MASK)
+        else {
+            return Err(Status::INVALID_ARGS);
+        };
+        let mapping_len = end - begin;
+        if !in_range_max(begin as u64, mapping_len as u64, self.size() as u64) {
             return Err(Status::INVALID_ARGS);
         }
 
-        let (intra_mapping_offset, mapping_object_offset, vmo) = {
+        let lookup: Result<_, Status> = {
             ksync::lock!(let guard = self.physical_aspace().lock().lock());
-            let guest_mapping = self.find_mapping(guard.token(), begin).ok_or(Status::NOT_FOUND)?;
-            let intra_mapping_offset = (begin - guest_mapping.base().0) as u64;
-            if !in_range_max(intra_mapping_offset, mapping_len as u64, guest_mapping.size() as u64)
-            {
-                // The address range is not contained within a single mapping.
-                return Err(Status::OUT_OF_RANGE);
-            }
-            let mapping_object_offset = guest_mapping.object_offset();
-            let vmo = guest_mapping.live_object_locked(guard.token()).clone();
-            (intra_mapping_offset, mapping_object_offset, vmo)
+            let token = guard.token();
+            (|| {
+                let guest_mapping = self.find_mapping(token, begin).ok_or(Status::NOT_FOUND)?;
+                let intra_mapping_offset = (begin - guest_mapping.base().0) as u64;
+                if !in_range_max(
+                    intra_mapping_offset,
+                    mapping_len as u64,
+                    guest_mapping.size() as u64,
+                ) {
+                    // The address range is not contained within a single mapping.
+                    return Err(Status::OUT_OF_RANGE);
+                }
+                // Ensure the guest mapping permits writes across the entire requested range before
+                // creating a writable host kernel mapping to its backing VMO.
+                let mut cursor = begin;
+                while cursor < end {
+                    let range = guest_mapping.arch_mmu_flags_range_locked(token, cursor);
+                    if (range.mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) == 0 {
+                        return Err(Status::ACCESS_DENIED);
+                    }
+                    cursor = range.region_top as usize;
+                }
+                let mapping_object_offset = guest_mapping.object_offset();
+                let vmo = guest_mapping.live_object_locked(token).clone();
+                Ok((intra_mapping_offset, mapping_object_offset, vmo))
+            })()
         };
+        let (intra_mapping_offset, mapping_object_offset, vmo) = lookup?;
 
         // Pin the range of the guest VMO to ensure the user cannot manipulate it to cause our
         // kernel mapping to become invalidate and generate faults.
@@ -285,8 +317,13 @@ impl GuestPhysicalAspace {
             mapping_object_offset + intra_mapping_offset,
             GUEST_MMU_FLAGS,
         )?;
-        // Pre-populate the page tables so there's no need for kernel page faults.
-        host_mapping_result.mapping.map_range(0, mapping_len, true, false)?;
+        // Pre-populate the page tables so there's no need for kernel page faults. Destroy the
+        // mapping on error before `pinned_vmo` drops and unpins the backing range.
+        if let Err(status) = host_mapping_result.mapping.map_range(0, mapping_len, true, false) {
+            core::hint::cold_path();
+            let _ = host_mapping_result.mapping.destroy();
+            return Err(status);
+        }
 
         Ok(GuestPtr::new(host_mapping_result.mapping, pinned_vmo, guest_paddr - begin))
     }
@@ -418,9 +455,10 @@ mod tests {
     use crate::vm::pmm;
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_object_paged::VmObjectPaged;
+    use crate::vm_unittests::test_helper::make_committed_pager_vmo;
     use unittest::{
-        assert_nonnull, expect_eq, expect_err, expect_false, expect_null, expect_ok, expect_true,
-        unwrap_ok,
+        assert_ne, assert_nonnull, assert_ok, expect_eq, expect_err, expect_false, expect_null,
+        expect_ok, expect_true, unwrap_ok,
     };
     use zx_types::{
         ZX_CACHE_POLICY_UNCACHED, ZX_CACHE_POLICY_UNCACHED_DEVICE, ZX_CACHE_POLICY_WRITE_COMBINING,
@@ -972,5 +1010,128 @@ mod tests {
         unsafe {
             pmm::free_page(phys_page);
         }
+    }
+
+    /// Verifies `create_guest_ptr` installs a writable kernel PTE for pager-backed guest VMOs.
+    #[test]
+    fn guest_physical_aspace_create_guest_ptr_pager_vmo() {
+        if !hypervisor_supported() {
+            return true;
+        }
+
+        // Disable the VM scanner so clean supplied pages are not evicted before pinning.
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        for trap_dirty in [false, true] {
+            let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+            let (vmo, _pages) = unwrap_ok!(
+                make_committed_pager_vmo::<2>(trap_dirty, false),
+                "Failed to create pager VMO"
+            );
+            if trap_dirty {
+                // Pre-dirty pages so `StubPageProvider` does not need to service async dirty
+                // requests while pinning for write.
+                assert_ok!(vmo.dirty_pages(0, (page::SIZE * 2) as u64));
+            }
+            assert_ok!(create_mapping(&gpa.root_vmar(), vmo.clone(), page::SIZE, MMU_FLAGS));
+
+            let mut guest_ptr = unwrap_ok!(
+                gpa.create_guest_ptr(page::SIZE + 64, size_of::<u64>()),
+                "Failed to create GuestPtr for pager-backed VMO"
+            );
+            let ptr = guest_ptr.as_ptr::<u64>();
+            assert_nonnull!(ptr);
+
+            // Verify the hardware kernel PTE has write permission before writing through `ptr`.
+            let (_, query_flags) =
+                unwrap_ok!(VmAspace::kernel_aspace().arch_aspace().query(ptr.addr()));
+            assert_ne!(0, query_flags & ARCH_MMU_FLAG_PERM_WRITE);
+
+            // SAFETY: `ptr` was verified non-null from `guest_ptr.as_ptr::<u64>()` (guaranteeing
+            // `size_of::<u64>()` bytes are in bounds within the live `guest_ptr` mapping) with a
+            // writable, pinned kernel PTE; the host mapping base is page-aligned so intra-page
+            // offset `64` is 8-byte aligned for `u64`; `u64` has no drop glue; the load reads the
+            // initialized `u64` just stored; and `vmo` is test-local with no concurrent aliases.
+            let val = unsafe {
+                *ptr = 0xdeadbeef_cafebabe;
+                *ptr
+            };
+            expect_eq!(0xdeadbeef_cafebabe, val);
+
+            // Starting writeback while the pages remain pinned must preserve the writable kernel
+            // PTE.
+            assert_ok!(vmo.writeback_begin(0, (page::SIZE * 2) as u64, false));
+            let (_, query_flags) =
+                unwrap_ok!(VmAspace::kernel_aspace().arch_aspace().query(ptr.addr()));
+            assert_ne!(0, query_flags & ARCH_MMU_FLAG_PERM_WRITE);
+
+            // SAFETY: `guest_ptr` has not been reset or dropped across `writeback_begin`, so its
+            // pin and writable host mapping remain active (`query_flags` re-verified `PERM_WRITE`
+            // above); bounds, alignment, initialization, no-drop-glue, and non-aliasing hold as
+            // above.
+            let val = unsafe {
+                *ptr = 0x11223344_55667788;
+                *ptr
+            };
+            expect_eq!(0x11223344_55667788, val);
+
+            guest_ptr.reset();
+        }
+    }
+
+    /// Verifies `create_guest_ptr` rejects guest ranges lacking write permission.
+    #[test]
+    fn guest_physical_aspace_create_guest_ptr_read_only_mapping() {
+        if !hypervisor_supported() {
+            return true;
+        }
+
+        let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
+
+        // Entire mapping is read-only.
+        let ro_vmo = unwrap_ok!(create_vmo(page::SIZE * 2), "Failed to create VMO");
+        assert_ok!(create_mapping(&gpa.root_vmar(), ro_vmo, page::SIZE, ARCH_MMU_FLAG_PERM_READ));
+        expect_err!(gpa.create_guest_ptr(page::SIZE + 64, size_of::<u64>()), Status::ACCESS_DENIED);
+        // Zero-length and overflowing requests are rejected up front.
+        expect_err!(gpa.create_guest_ptr(page::SIZE, 0), Status::INVALID_ARGS);
+        expect_err!(gpa.create_guest_ptr(page::SIZE, usize::MAX), Status::INVALID_ARGS);
+        expect_err!(gpa.create_guest_ptr(usize::MAX - page::MASK, 1), Status::INVALID_ARGS);
+
+        // Two-page mapping where page 0 is RW and page 1 is protected RO.
+        let split_vmo = unwrap_ok!(create_vmo(page::SIZE * 2), "Failed to create VMO");
+        assert_ok!(create_mapping(
+            &gpa.root_vmar(),
+            split_vmo,
+            page::SIZE * 4,
+            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+        ));
+        // SAFETY: `gpa` is a test-local guest-physical aspace with no attached or running VCPU,
+        // no host kernel mapping or Rust reference into `[page::SIZE * 5, page::SIZE * 6)` is
+        // live, and nothing relies on this range staying mapped.
+        let status = unsafe {
+            gpa.root_vmar().protect(
+                VAddr(page::SIZE * 5),
+                page::SIZE,
+                ARCH_MMU_FLAG_PERM_READ,
+                VmAddressRegionOpChildren::Yes,
+            )
+        };
+        assert_ok!(status);
+
+        // Fully inside the writable first page succeeds.
+        let mut guest_ptr = unwrap_ok!(gpa.create_guest_ptr(page::SIZE * 4 + 64, size_of::<u64>()));
+        guest_ptr.reset();
+
+        // Crossing from the writable page into the read-only second page must fail.
+        expect_err!(
+            gpa.create_guest_ptr(page::SIZE * 5 - 4, size_of::<u64>()),
+            Status::ACCESS_DENIED
+        );
+
+        // Fully inside the read-only second page must fail.
+        expect_err!(
+            gpa.create_guest_ptr(page::SIZE * 5 + 64, size_of::<u64>()),
+            Status::ACCESS_DENIED
+        );
     }
 }

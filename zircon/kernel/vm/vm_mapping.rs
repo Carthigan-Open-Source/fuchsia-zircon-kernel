@@ -1182,11 +1182,7 @@ impl VmMapping {
         // If this is a kernel mapping then we should not be removing mappings out of the arch
         // aspace, unless this mapping has explicitly opted out of this check.
         let aspace = self.aspace();
-        debug_assert!(
-            aspace.is_user()
-                || aspace.is_guest_physical()
-                || (self.flags() & flag::DEBUG_DYNAMIC_KERNEL_MAPPING) != 0
-        );
+        debug_assert!(self.is_faultable_or_dynamic());
 
         let mut aspace_op = aspace.enlarge_arch_unmap();
         if options.contains(UnmapOptions::HARVEST) {
@@ -1263,9 +1259,7 @@ impl VmMapping {
         // If this is a kernel mapping then we should not modify mappings in the arch aspace,
         // unless this mapping has explicitly opted out of this check.
         debug_assert!(
-            self.aspace().is_user()
-                || self.aspace().is_guest_physical()
-                || (self.flags() & flag::DEBUG_DYNAMIC_KERNEL_MAPPING) != 0,
+            self.is_faultable_or_dynamic(),
             "region {:p} obj_offset {:#x} size {}, offset {:#x} len {:#x}",
             self,
             self.object_offset(),
@@ -1341,11 +1335,7 @@ impl VmMapping {
 
         // This unpin is not allowed for kernel mappings, unless the mapping has specifically opted
         // out of this debug check due to it performing its own dynamic management.
-        debug_assert!(
-            self.aspace().is_user()
-                || self.aspace().is_guest_physical()
-                || (self.flags() & flag::DEBUG_DYNAMIC_KERNEL_MAPPING) != 0
-        );
+        debug_assert!(self.is_faultable_or_dynamic());
     }
 
     /// Returns the minimum of the requested map length, the size of the VMO or, if
@@ -3197,11 +3187,25 @@ impl VmMapping {
         let _ = self.map_range(offset as usize, len as usize, false, true);
     }
 
+    /// Returns whether this mapping belongs to a faultable address space or explicitly opts into
+    /// dynamic kernel mapping management.
+    #[inline]
+    fn is_faultable_or_dynamic(&self) -> bool {
+        self.aspace().is_user()
+            || self.aspace().is_guest_physical()
+            || (self.flags() & flag::DEBUG_DYNAMIC_KERNEL_MAPPING) != 0
+    }
+
     /// Map in pages from the underlying vm object, optionally committing pages as it goes.
     /// `ignore_existing` controls whether existing hardware mappings in the specified range should
     /// be ignored or treated as an error. `ignore_existing` should only be set to true for user
     /// mappings where populating mappings may already be racy with multiple threads, and where we
     /// are already tolerant of mappings being arbitrarily created and destroyed.
+    ///
+    /// For writable non-dynamic kernel mappings backed by a dirty-tracked VMO, the caller must
+    /// already have pinned the range for write (via `commit_range_pinned(..., true)`) and must
+    /// pass `commit = true` (passing `commit = false` returns `Status::INVALID_ARGS`, because
+    /// `LookupCursor::maybe_page(true)` skips dirty-tracked pages).
     pub fn map_range(
         &self,
         offset: usize,
@@ -3245,15 +3249,30 @@ impl VmMapping {
         // specifically opted out of this debug check due to it performing its own dynamic
         // management.
         debug_assert!(
-            self.aspace().is_user()
-                || self.aspace().is_guest_physical()
-                || (self.flags() & flag::DEBUG_DYNAMIC_KERNEL_MAPPING) != 0
+            self.is_faultable_or_dynamic()
                 || object.debug_is_range_pinned(self.object_offset() + offset as u64, len as u64)
         );
 
-        // Cache whether the object is dirty tracked, we need to know this when computing mmu flags
-        // later.
+        // Strip write permission for dirty-tracked VMOs only in faultable address spaces or
+        // dynamic kernel mappings. Non-dynamic kernel mappings cannot take write permission faults;
+        // their pages are already pinned (and dirtied via `commit_range_pinned(..., true)` when
+        // mapped writable).
         let dirty_tracked = object.is_dirty_tracked();
+        let strip_write_for_dirty_tracking = dirty_tracked && self.is_faultable_or_dynamic();
+
+        // Non-dynamic kernel mappings of dirty-tracked VMOs keep write permission, which requires
+        // `commit = true` because `LookupCursor::maybe_page(true)` skips dirty-tracked pages.
+        // Validate all protection subranges before installing any PTEs so mixed-protection ranges
+        // return `Status::INVALID_ARGS` without partially populating earlier read-only subranges.
+        if dirty_tracked && !strip_write_for_dirty_tracking && !commit {
+            hint::cold_path();
+            self.enumerate_protection_ranges_locked(token, range_base, len, |_, _, mmu_flags| {
+                if (mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0 {
+                    return Err(Status::INVALID_ARGS);
+                }
+                Err(Status::NEXT)
+            })?;
+        }
 
         let existing_entry_action =
             if ignore_existing { ExistingEntryAction::Skip } else { ExistingEntryAction::Error };
@@ -3268,7 +3287,7 @@ impl VmMapping {
                 // Remove the write permission if this maps a vmo that supports dirty tracking, in
                 // order to trigger write permission faults when writes occur, enabling us to track
                 // when pages are dirtied.
-                if dirty_tracked {
+                if strip_write_for_dirty_tracking {
                     mmu_flags &= !ARCH_MMU_FLAG_PERM_WRITE;
                 }
 
@@ -3278,18 +3297,20 @@ impl VmMapping {
                     return Err(Status::NEXT);
                 }
 
+                let writing = (mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0;
+                debug_assert!(!(dirty_tracked && writing && !commit));
+
                 let map_offset = (base - self.base().0) as u64;
                 let vmo_offset = self.object_offset() + map_offset;
                 if let Some(paged) = object.as_paged() {
                     // In the scenario where we are committing, and calling `require_owned_page`, we
                     // are supposed to pass in a `LazyPageRequest`. Technically we could get away
                     // with not passing in a `PageRequest` since:
-                    //  * Only internal kernel VMOs will have the 'commit' flag passed in for their
-                    //    mappings
+                    //  * Only kernel mappings will have the 'commit' flag passed in
                     //  * Only pager backed VMOs or VMOs that support delayed memory allocations
                     //    need to fill out a `PageRequest`
-                    //  * Internal kernel VMOs are never pager backed or have the delayed memory
-                    //    allocation flag set.
+                    //  * Non-dynamic kernel mappings backed by a pager-backed VMO must already have
+                    //    their pages pinned (and dirtied when writable) before calling `map_range`.
                     // However, should these assumptions ever get violated it's better to catch this
                     // gracefully than have `require_owned_page` error/crash internally, and it
                     // costs nothing to create and pass in.
@@ -3323,6 +3344,26 @@ impl VmMapping {
                         return Err(Status::STOP);
                     }
 
+                    // Writable non-dynamic kernel mappings on dirty-tracked VMOs must have already
+                    // pinned and dirtied the range via `commit_range_pinned(..., true)`. Check this
+                    // before `require_owned_page(true, ...)` so a caller that pinned read-only
+                    // (`write = false`) fails immediately in debug builds instead of panicking on
+                    // `SHOULD_WAIT` (with `TRAP_DIRTY`) or silently dirtying pages without
+                    // `mark_modified_locked` (without `TRAP_DIRTY`).
+                    debug_assert!(
+                        !dirty_tracked
+                            || !writing
+                            // SAFETY: `object_token` witnesses ownership of `paged`'s own VMO lock
+                            // (acquired above as `object_guard`).
+                            || unsafe {
+                                paged.debug_is_range_dirty_locked(
+                                    object_token,
+                                    vmo_offset,
+                                    len as u64,
+                                )
+                            }
+                    );
+
                     // SAFETY: The object lock is held until `coalescer` is dropped.
                     // `existing_entry_action` is not `Upgrade`.
                     let mut coalescer = unsafe {
@@ -3335,7 +3376,6 @@ impl VmMapping {
                         )
                     };
 
-                    let writing = (mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0;
                     // SAFETY: `object_token` is for the lock of `paged`. `vmo_offset` and `len`
                     // are page-aligned, and `len` is non-zero. Not established here: that the cow
                     // pages of `paged` are alive and not hidden, and the conditions for the cursor
@@ -3369,9 +3409,10 @@ impl VmMapping {
                                 Ok(result) => Some(result.page),
                                 Err(status) => {
                                     hint::cold_path();
-                                    // As per the comment above `page_request` definition, there
-                                    // should never be commit + pager backed VMO and so we should
-                                    // never end up with a `PageRequest` needing to be waited on.
+                                    // As per the comment above `page_request`, `commit` is only
+                                    // used for kernel mappings whose pages are either not pager
+                                    // backed or already pinned (and dirtied when writable), so we
+                                    // should never need to wait on a `PageRequest`.
                                     assert!(status != Status::SHOULD_WAIT);
                                     // fail when we can't commit every requested page
                                     coalescer.drop_outstanding();

@@ -36,6 +36,7 @@ mod aspace_rs {
     use crate::vm::fault::flag as pf_flag;
     use crate::vm::page::{VmPage, VmPageDoublyLinkedList};
     use crate::vm::page_source::MultiPageRequest;
+    use crate::vm::pinned_vm_object::PinnedVmObject;
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm::{
         __code_end, __code_start, __data_start, __executable_start, __relro_end, __relro_start,
@@ -76,8 +77,9 @@ mod aspace_rs {
     use page::SIZE as PAGE_SIZE_USIZE;
     use pin_init::stack_pin_init;
     use unittest::{
-        assert_eq, assert_err, assert_nonnull, assert_ok, assert_true, expect_eq, expect_err,
-        expect_false, expect_ne, expect_ok, expect_true, subtest, unwrap_ok, unwrap_some,
+        assert_eq, assert_err, assert_ne, assert_nonnull, assert_ok, assert_true, expect_eq,
+        expect_err, expect_false, expect_ne, expect_ok, expect_true, subtest, unwrap_ok,
+        unwrap_some,
     };
     use zx_status::Status;
     use zx_types::{ZX_MAX_PAGE_SHIFT, ZX_PAGER_VMO_STATS_MODIFIED};
@@ -4937,6 +4939,156 @@ mod aspace_rs {
     #[test]
     fn validate_user_address_range() {
         expect_true!(check_user_accessible_range_test(true));
+    }
+
+    /// Verifies dirty-tracked `map_range` write-bit behavior across kernel, dynamic, and user maps.
+    #[test]
+    fn map_range_dirty_tracked_kernel_mapping() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let kernel_aspace = VmAspace::kernel_aspace();
+        let kernel_vmar = unwrap_some!(kernel_aspace.root_vmar());
+
+        for trap_dirty in [false, true] {
+            let (vmo, _pages) = unwrap_ok!(make_committed_pager_vmo::<2>(trap_dirty, false));
+            if trap_dirty {
+                assert_ok!(vmo.dirty_pages(0, 2 * PAGE_SIZE));
+            }
+            let obj = VmObjectPaged::into_vm_object(vmo.clone());
+
+            // 1. Non-dynamic writable kernel mapping: `commit = false` must fail with
+            // `INVALID_ARGS` rather than silently skipping pages, and `commit = true` must
+            // install a writable supervisor PTE.
+            {
+                let _pinned = unwrap_ok!(PinnedVmObject::create(obj.clone(), 0, PAGE_SIZE, true));
+                let result = unwrap_ok!(kernel_vmar.create_vm_mapping_no_overwrite(
+                    0,
+                    PAGE_SIZE_USIZE,
+                    0,
+                    0,
+                    obj.clone(),
+                    0,
+                    ARCH_RW_FLAGS,
+                ));
+                let mapping = DropGuard::new(result.mapping, |m| {
+                    let _ = m.destroy();
+                });
+
+                expect_err!(
+                    mapping.map_range(0, PAGE_SIZE_USIZE, /*commit=*/ false, false),
+                    Status::INVALID_ARGS
+                );
+                assert_ok!(mapping.map_range(0, PAGE_SIZE_USIZE, /*commit=*/ true, false));
+                let (_, flags) = unwrap_ok!(kernel_aspace.arch_aspace().query(result.base));
+                assert_ne!(0, flags & ARCH_MMU_FLAG_PERM_WRITE);
+            }
+
+            // 2. Mixed-protection non-dynamic kernel mapping (RO page 0 + RW page 1):
+            // `commit = false` across the full range must reject with `INVALID_ARGS` before
+            // installing any PTE for the earlier RO subrange.
+            {
+                let _pinned =
+                    unwrap_ok!(PinnedVmObject::create(obj.clone(), 0, 2 * PAGE_SIZE, true));
+                let result = unwrap_ok!(kernel_vmar.create_vm_mapping_no_overwrite(
+                    0,
+                    2 * PAGE_SIZE_USIZE,
+                    0,
+                    vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
+                    obj.clone(),
+                    0,
+                    ARCH_RW_FLAGS,
+                ));
+                let mapping = DropGuard::new(result.mapping, |m| {
+                    let _ = m.destroy();
+                });
+                // SAFETY: `[result.base, result.base + PAGE_SIZE_USIZE)` belongs to the test-local
+                // mapping created above, has not yet been mapped into the arch aspace, and has no
+                // live Rust references or concurrent accesses.
+                assert_ok!(unsafe {
+                    kernel_vmar.protect(
+                        VAddr(result.base),
+                        PAGE_SIZE_USIZE,
+                        ARCH_MMU_FLAG_PERM_READ,
+                        VmAddressRegionOpChildren::No,
+                    )
+                });
+
+                expect_err!(
+                    mapping.map_range(0, 2 * PAGE_SIZE_USIZE, /*commit=*/ false, false),
+                    Status::INVALID_ARGS
+                );
+                expect_err!(kernel_aspace.arch_aspace().query(result.base), Status::NOT_FOUND);
+                expect_err!(
+                    kernel_aspace.arch_aspace().query(result.base + PAGE_SIZE_USIZE),
+                    Status::NOT_FOUND
+                );
+
+                // Mapping only the RO prefix with `commit = false` still succeeds, and mapping the
+                // RW suffix with `commit = true` installs a writable PTE.
+                assert_ok!(mapping.map_range(0, PAGE_SIZE_USIZE, /*commit=*/ false, false));
+                let (_, flags) = unwrap_ok!(kernel_aspace.arch_aspace().query(result.base));
+                expect_eq!(0, flags & ARCH_MMU_FLAG_PERM_WRITE);
+                expect_ne!(0, flags & ARCH_MMU_FLAG_PERM_READ);
+
+                assert_ok!(mapping.map_range(
+                    PAGE_SIZE_USIZE,
+                    PAGE_SIZE_USIZE,
+                    /*commit=*/ true,
+                    false
+                ));
+                let (_, flags) =
+                    unwrap_ok!(kernel_aspace.arch_aspace().query(result.base + PAGE_SIZE_USIZE));
+                assert_ne!(0, flags & ARCH_MMU_FLAG_PERM_WRITE);
+            }
+
+            // 3. Dynamic kernel mapping (`DEBUG_DYNAMIC_KERNEL_MAPPING`) must still strip write
+            // permission for dirty tracking.
+            {
+                let result = unwrap_ok!(kernel_vmar.create_vm_mapping_no_overwrite(
+                    0,
+                    PAGE_SIZE_USIZE,
+                    0,
+                    vmar::flag::DEBUG_DYNAMIC_KERNEL_MAPPING,
+                    obj.clone(),
+                    0,
+                    ARCH_RW_FLAGS,
+                ));
+                let mapping = DropGuard::new(result.mapping, |m| {
+                    let _ = m.destroy();
+                });
+
+                assert_ok!(mapping.map_range(0, PAGE_SIZE_USIZE, /*commit=*/ false, false));
+                let (_, flags) = unwrap_ok!(kernel_aspace.arch_aspace().query(result.base));
+                expect_eq!(0, flags & ARCH_MMU_FLAG_PERM_WRITE);
+                expect_ne!(0, flags & ARCH_MMU_FLAG_PERM_READ);
+            }
+
+            // 4. User address space mapping must still strip write permission for dirty tracking.
+            {
+                let user_aspace =
+                    unwrap_some!(VmAspace::create(Type::User, b"map_range_dirty_tracked"));
+                let _destroy_aspace = DropGuard::new(user_aspace.clone(), |a| {
+                    let _ = a.destroy();
+                });
+                let user_vmar = unwrap_some!(user_aspace.root_vmar());
+                let result = unwrap_ok!(user_vmar.create_vm_mapping_no_overwrite(
+                    0,
+                    PAGE_SIZE_USIZE,
+                    0,
+                    0,
+                    obj,
+                    0,
+                    ARCH_RW_USER_FLAGS,
+                ));
+                let mapping = DropGuard::new(result.mapping, |m| {
+                    let _ = m.destroy();
+                });
+
+                assert_ok!(mapping.map_range(0, PAGE_SIZE_USIZE, /*commit=*/ false, false));
+                let (_, flags) = unwrap_ok!(user_aspace.arch_aspace().query(result.base));
+                expect_eq!(0, flags & ARCH_MMU_FLAG_PERM_WRITE);
+                expect_ne!(0, flags & ARCH_MMU_FLAG_PERM_READ);
+            }
+        }
     }
 
     /// Doesn't do anything, just prints all aspaces.

@@ -5323,6 +5323,41 @@ impl VmCowPages {
         pinned_count == range.len / (::page::SIZE as u64)
     }
 
+    /// Returns whether every page in `range` is a committed page in `self`'s page list whose dirty
+    /// state is `Dirty`.
+    ///
+    /// Intended for debug assertions on dirty-tracked (root user-pager-backed) VMOs.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock (not
+    /// another VMO's).
+    pub(crate) unsafe fn debug_is_range_dirty_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+    ) -> bool {
+        self.assert_canary();
+        debug_assert!(range.is_page_aligned());
+
+        let mut dirty_count: u64 = 0;
+        let _ = self.page_list_locked(token).for_every_page_in_range(
+            range.offset,
+            range.end(),
+            |p, _off| {
+                // SAFETY: `p.is_page()` guarantees `p.page()` is a committed `OBJECT`-state
+                // `VmPage` in `self`'s page list, and per `# Safety` `token` witnesses ownership
+                // of `self`'s own lock, serializing reads of the page's object dirty state.
+                if p.is_page() && unsafe { Self::is_page_dirty(p.page()) } {
+                    dirty_count += 1;
+                    return Status::NEXT;
+                }
+                Status::STOP
+            },
+        );
+        dirty_count == range.len / (::page::SIZE as u64)
+    }
+
     /// Increases the pin count of the range of pages given by `range`. The full range must already
     /// be committed and this either pins all pages in the range, or pins no pages and returns an
     /// error. The caller can assume that on success `range.len / page::SIZE` pages were pinned.
