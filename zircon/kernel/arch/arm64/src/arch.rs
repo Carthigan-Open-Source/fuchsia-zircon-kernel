@@ -65,8 +65,8 @@ unsafe extern "C" {
     fn arm64_uspace_entry(iframe: *const Iframe, kstack: usize, scsp: usize) -> !;
 
     // Exception vector tables, from exceptions.S. Only their addresses are used.
-    static arm64_el1_exception: [u8; 0];
-    static arm64_el1_exception_smccc11_workaround: [u8; 0];
+    pub(super) static arm64_el1_exception: [u8; 0];
+    pub(super) static arm64_el1_exception_smccc11_workaround: [u8; 0];
     static arm64_el1_exception_smccc10_workaround: [u8; 0];
 }
 

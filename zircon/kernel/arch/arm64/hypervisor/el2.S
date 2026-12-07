@@ -387,6 +387,12 @@ FUNCTION(arm64_el2_enter)
 .Lno_save_pan:
     stp reg_xs, reg_xt, [sp, -16]!
 
+    // Save host VBAR_EL2 and CNTHCTL_EL2 on the stack before installing
+    // guest-execution values.
+    mrs reg_xs, vbar_el2
+    mrs reg_xt, cnthctl_el2
+    stp reg_xs, reg_xt, [sp, -16]!
+
     // Install the hypervisor guest-exit vector table for the duration of guest execution.
     adr_global reg_xs, arm64_el2_exec_table
     msr vbar_el2, reg_xs
@@ -490,16 +496,14 @@ FUNCTION_LABEL(el2_guest_exit)
     mrs reg_xt, mdcr_el2
     bic reg_xt, reg_xt, #MDCR_EL2_TDOSA
     msr mdcr_el2, reg_xt
-    movlit reg_xs, CNTHCTL_EL2_E2H1_EL1PTEN | CNTHCTL_EL2_E2H1_EL1PCTEN | \
-                   CNTHCTL_EL2_E2H1_EL0VCTEN | CNTHCTL_EL2_E2H1_EL0PCTEN
-    msr cnthctl_el2, reg_xs
+    ldp reg_xs, reg_xt, [sp], 16
+    msr cnthctl_el2, reg_xt
     movlit reg_xt, HCR_EL2_RW | HCR_EL2_E2H | HCR_EL2_TGE
     msr hcr_el2, reg_xt
     isb
 
     switch_to_host
 
-    adr_global reg_xs, arm64_el1_exception
     msr vbar_el2, reg_xs
     isb
 

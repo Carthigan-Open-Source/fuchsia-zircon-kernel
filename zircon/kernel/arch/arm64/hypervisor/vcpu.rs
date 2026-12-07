@@ -73,9 +73,9 @@ unsafe extern "C" {
     /// - `El2CpuState` is active on the calling CPU with `VTCR_EL2` configured (as guaranteed by a
     ///   live [`Guest`] created via [`Guest::create`]).
     /// - The calling CPU is executing in the normal Zircon EL2h kernel environment with `FEAT_VHE`
-    ///   enabled, interrupts and preemption disabled, `VBAR_EL2` expected to restore to
-    ///   `arm64_el1_exception`, `SP_EL0` safe to zero on exit, and `HCR_EL2` expected to restore
-    ///   to `HCR_EL2_RW | HCR_EL2_E2H | HCR_EL2_TGE`.
+    ///   enabled, interrupts and preemption disabled, `SP_EL0` safe to zero on exit, and `HCR_EL2`
+    ///   expected to restore to `HCR_EL2_RW | HCR_EL2_E2H | HCR_EL2_TGE`. Host `VBAR_EL2`,
+    ///   `CNTHCTL_EL2`, `PAN`, and `DAIF` are preserved across the call.
     /// - `TPIDR_EL1` points to the live calling thread's 16-byte-aligned, wired
     ///   `arch_thread::thread_pointer_location`, and no other code concurrently accesses
     ///   `current_thread->arch.fpstate` during the call (upheld while `AutoGich` keeps interrupts
@@ -1353,12 +1353,27 @@ impl Vcpu {
 #[unittest::suite(name = "arm64_hypervisor_vcpu")]
 mod tests {
     use core::ffi::c_void;
+    use libarch::arm64::{
+        CNTHCTL_EL2_VHE, CounterTimerHypervisorControlRegisterVhe, ExceptionClass,
+        ExceptionSyndromeRegister, VBAR_EL1, VectorBaseAddressRegister, isb,
+    };
     use pin_init::stack_pin_init;
-    use unittest::{expect_eq, expect_err, expect_false, expect_ok, expect_true, unwrap_ok};
+    use unittest::{
+        assert_ok, expect_eq, expect_err, expect_false, expect_ne, expect_ok, expect_true,
+        unwrap_ok, unwrap_some,
+    };
 
     use super::super::el2_state::GS_NUM_REGS;
+    use crate::arch_rs::arm64::arch::{
+        arm64_el1_exception, arm64_el1_exception_smccc11_workaround,
+    };
+    use crate::hypervisor::hypervisor_unittest::{MMU_FLAGS, commit_vmo, create_vmo};
     use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority};
     use crate::platform_rs::timer::InstantMono;
+    use crate::vm::scanner::AutoVmScannerDisable;
+    use crate::vm::vm_address_region::flag as vmar_flag;
+    use crate::vm::vm_object::VmObjectInterface;
+    use crate::vm::vm_object_paged::VmObjectPaged;
 
     /// Verifies `vmpidr_of`, `num_aprs`, and `vmexit_interrupt_ktrace_meta` invariants.
     #[test]
@@ -1702,5 +1717,155 @@ mod tests {
         // `ChainLockTransaction`).
         let vcpu2 = unwrap_ok!(unsafe { Vcpu::create(&guest, 0) });
         drop(vcpu2);
+    }
+
+    /// Verifies `arm64_el2_enter` preserves host `VBAR_EL2` and `CNTHCTL_EL2` across guest exit.
+    #[test]
+    fn el2_enter_preserves_host_vbar_and_cnthctl() {
+        let guest = match Guest::create() {
+            Err(Status::NOT_SUPPORTED) => return true,
+            guest => unwrap_ok!(guest, "Failed to create Guest"),
+        };
+
+        // Map one page at GPA 0x0 containing `hvc #0` (`0xd4000002`), which synchronously traps
+        // from guest EL1 back to host EL2 (`ExceptionClass::Hvc64`) with `ZX_OK`.
+        const ENTRY_ADDR: zx_vaddr_t = 0;
+        const HVC_0_INSN: [u8; 4] = 0xd400_0002u32.to_ne_bytes();
+
+        let vmo = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO");
+        assert_ok!(commit_vmo(&vmo), "Failed to commit VMO");
+        assert_ok!(vmo.write(0, &HVC_0_INSN), "Failed to write guest code to VMO");
+        let mapping = unwrap_ok!(guest.root_vmar().create_vm_mapping_no_overwrite(
+            ENTRY_ADDR,
+            page::SIZE,
+            /* align_pow2 */ 0,
+            vmar_flag::SPECIFIC,
+            VmObjectPaged::into_vm_object(vmo),
+            /* vmo_offset */ 0,
+            MMU_FLAGS,
+        ));
+        let _scanner_disable = AutoVmScannerDisable::new();
+        assert_ok!(mapping.mapping.map_range(0, page::SIZE, true, false));
+
+        // SAFETY: `guest` was created via `Guest::create` with no conflicting `&mut Guest`
+        // references, no `&mut Vcpu` reference is created while `vcpu` is alive until
+        // `Vcpu::recycle`, and `vcpu` is dropped before `guest` and before this bound test thread
+        // exits; `thread::init_early()` / `thread_lists_init()` completed during early boot, and
+        // this test runs in a normal kernel thread context (`!ints_disabled()`,
+        // `!blocking_disallowed()`, and no spinlocks or active `ChainLockTransaction`).
+        let vcpu = match unsafe { Vcpu::create(&guest, ENTRY_ADDR) } {
+            Err(Status::NOT_SUPPORTED) => return true,
+            vcpu => unwrap_ok!(vcpu, "Failed to create Vcpu"),
+        };
+
+        let alt_vbar = VectorBaseAddressRegister::from(
+            (&raw const arm64_el1_exception_smccc11_workaround).addr() as u64,
+        );
+        let default_vbar = (&raw const arm64_el1_exception).addr() as u64;
+        expect_ne!(alt_vbar.bits(), default_vbar);
+
+        // Configure a valid host `CNTHCTL_EL2` (`E2H=1`) value that differs from the old
+        // hard-coded exit constant (event stream enabled, `EL0PCTEN` cleared).
+        let mut expected_cnthctl = CounterTimerHypervisorControlRegisterVhe::from(0);
+        expected_cnthctl.set_el0vcten(true).set_evnten(true).set_evnti(7);
+
+        let arch_aspace = guest.address_space().arch_aspace();
+        let vttbr = arm64_vttbr(arch_aspace.arch_asid(), arch_aspace.arch_table_phys().0 as u64);
+        let el2_state = vcpu.el2_state_ptr();
+        // SAFETY: By `Vcpu::el2_state_ptr`'s `# Safety-usable invariant`, `el2_state` is non-null,
+        // `MAX_CACHE_LINE`-aligned, and points to `vcpu.el2_state`'s live, initialized `El2State`
+        // with `UnsafeCell` provenance valid for `&vcpu`.
+        let ich_state = unwrap_some!(
+            NonNull::new(unsafe { &raw mut (*el2_state).ich_state }),
+            "ich_state pointer within inline El2State must be non-null"
+        );
+
+        // Retry if a pending host physical interrupt exits with `Status::NEXT` before the guest
+        // executes `hvc #0`, dropping `_auto_gich` between attempts so the host services the IRQ.
+        const MAX_IRQ_RETRIES: usize = 64;
+        let mut final_status = Err(Status::NEXT);
+        let mut final_esr_el2 = 0u32;
+        for _ in 0..MAX_IRQ_RETRIES {
+            let (enter_status, vbar_after, cnthctl_after, esr_el2) = {
+                let _in_use = unwrap_ok!(vcpu.enter_our_thread(current_get()));
+                // SAFETY: `guest` was created via `Guest::create` (whose `# Safety-usable
+                // invariant` guarantees EL2 with `FEAT_VHE` and a registered GIC hardware
+                // interface remaining valid until `_auto_gich` drops); `enter_our_thread` verified
+                // `!ints_disabled() && !blocking_disallowed()`, and neither interrupts,
+                // preemption, nor blocking are re-enabled while `_auto_gich` is live; by
+                // `Vcpu::el2_state_ptr`'s `# Safety-usable invariant`, `ich_state` is properly
+                // aligned and points to a valid, initialized `IchState` free of conflicting Rust
+                // references while `_auto_gich` is live, with `_in_use` outliving `_auto_gich` to
+                // guarantee exclusive write validity when `_auto_gich` drops on this same thread and
+                // CPU; and `Vcpu::el2_state`'s field invariant (with symmetric `ICH_VTR_EL2` /
+                // `GICH_VTR` capabilities) keeps `num_aprs` and `num_lrs` within hardware limits.
+                let _auto_gich = unsafe { AutoGich::new(ich_state, false) };
+
+                // Interrupts and preemption are disabled by `_auto_gich`, so no EL0 thread or host
+                // IRQ can execute while the alternate host `VBAR_EL1` (alias of `VBAR_EL2` under
+                // `FEAT_VHE`) and `CNTHCTL_EL2` are installed. Restore both unconditionally before
+                // dropping `_auto_gich`.
+                let orig_vbar = VBAR_EL1.read();
+                let orig_cnthctl = CNTHCTL_EL2_VHE.read();
+                let _restore_host_sysregs = zr::defer(|| {
+                    VBAR_EL1.write(orig_vbar);
+                    CNTHCTL_EL2_VHE.write(orig_cnthctl);
+                    isb();
+                });
+
+                VBAR_EL1.write(alt_vbar);
+                CNTHCTL_EL2_VHE.write(expected_cnthctl);
+                isb();
+
+                // SAFETY: `guest` was created via `Guest::create` (whose `# Safety-usable
+                // invariant` guarantees `El2CpuState` is active with `VTCR_EL2` configured and
+                // EL2 with `FEAT_VHE`); we are in the normal Zircon EL2h kernel environment with
+                // interrupts and preemption disabled via `_auto_gich` (so `TPIDR_EL1` points to
+                // the live current thread's wired `arch_thread` and no context switch or debugger
+                // access can concurrently touch `current_thread->arch.fpstate`); `vttbr` and
+                // `INITIAL_HCR` are valid for the live `guest`; `spsr_el2` is initialized to
+                // `EL1h` by `Vcpu::create` and stays at `EL1h` across any `Status::NEXT` retries
+                // because `el2.S` preserves `spsr_el2` and the guest executes only `hvc #0`; and
+                // by `Vcpu::el2_state_ptr`'s `# Safety-usable invariant`, `el2_state` is non-null,
+                // `MAX_CACHE_LINE`-aligned (`>= align_of::<El2State>()`), and points to the live,
+                // initialized, wired `El2State` (`size_of::<El2State>()` bytes with `UnsafeCell`
+                // read/write provenance valid for `&vcpu`), accessed exclusively under `_in_use`
+                // with no live Rust references.
+                let status = unsafe { arm64_el2_enter(vttbr, el2_state, INITIAL_HCR) };
+                let vbar_after = VBAR_EL1.read();
+                let cnthctl_after = CNTHCTL_EL2_VHE.read();
+                // SAFETY: By `Vcpu::el2_state_ptr`'s `# Safety-usable invariant`, `el2_state` is
+                // non-null, `MAX_CACHE_LINE`-aligned, and points to `vcpu.el2_state`'s live,
+                // initialized `El2State` with `UnsafeCell` provenance valid for `&vcpu`;
+                // `arm64_el2_enter` has returned, `_in_use` guarantees exclusive access on this
+                // thread, and `guest_state.esr_el2` is an initialized `u32` field disjoint from
+                // `ich_state` while `_auto_gich` is live.
+                let esr_el2 = unsafe { (*el2_state).guest_state.esr_el2.0 };
+                (status, vbar_after, cnthctl_after, esr_el2)
+            };
+
+            expect_eq!(
+                vbar_after.bits(),
+                alt_vbar.bits(),
+                "Expected host VBAR_EL2 to be preserved across guest exit"
+            );
+            expect_eq!(
+                cnthctl_after.bits(),
+                expected_cnthctl.bits(),
+                "Expected host CNTHCTL_EL2 to be preserved across guest exit"
+            );
+
+            final_status = enter_status;
+            final_esr_el2 = esr_el2;
+            if enter_status != Err(Status::NEXT) {
+                break;
+            }
+        }
+
+        expect_ok!(final_status);
+        expect_true!(matches!(
+            ExceptionSyndromeRegister::from(u64::from(final_esr_el2)).try_ec(),
+            Ok(ExceptionClass::Hvc64)
+        ));
     }
 }
