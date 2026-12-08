@@ -12,4 +12,10 @@
 #define ADDEND_BIAS 0
 #endif
 
-extern "C" uint64_t add_value(uint64_t x) { return x + ADDEND + ADDEND_BIAS; }
+// Defined with external linkage before the entry point and prevented from being
+// inlined so that its section precedes add_value in the object file.  This
+// verifies that LLD's --symbol-ordering-file places HERMETIC_ENTRY at offset 0
+// of the hermetic code blob without any explicit section attribute.
+extern "C" [[gnu::noinline]] uint64_t add_value_helper(uint64_t x) { return x + ADDEND; }
+
+extern "C" uint64_t add_value(uint64_t x) { return add_value_helper(x) + ADDEND_BIAS; }
