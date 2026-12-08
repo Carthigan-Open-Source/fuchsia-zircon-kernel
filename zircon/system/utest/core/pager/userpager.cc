@@ -202,25 +202,21 @@ bool Vmo::PollPopulatedBytes(size_t expected_bytes) const {
   }
 }
 
-UserPager::UserPager()
-    : pager_thread_([this]() -> bool {
-        this->PageFaultHandler();
-        return true;
-      }),
-      timeout_thread_([this]() -> bool {
-        this->OvertimeHandler();
-        return true;
-      }) {}
+UserPager::UserPager() = default;
 
 UserPager::~UserPager() {
   // If a pager thread was started, gracefully shut it down.
   if (shutdown_event_) {
     shutdown_event_.signal(0, ZX_USER_SIGNAL_0);
-    pager_thread_.Wait();
+    if (pager_thread_.Started()) {
+      pager_thread_.Wait();
+    }
   }
   if (overtime_event_) {
     overtime_event_.signal(0, ZX_USER_SIGNAL_0);
-    timeout_thread_.Wait();
+    if (timeout_thread_.Started()) {
+      timeout_thread_.Wait();
+    }
   }
   while (!vmos_.is_empty()) {
     auto vmo = vmos_.pop_front();
@@ -243,7 +239,8 @@ bool UserPager::Init() {
   if (status != ZX_OK) {
     return false;
   }
-  return timeout_thread_.Start();
+  timeout_thread_ = TestThread{[this] { OvertimeHandler(); }};
+  return true;
 }
 
 bool UserPager::CreateVmo(uint64_t num_pages, Vmo** vmo_out) {
@@ -801,10 +798,7 @@ bool UserPager::StartTaggedPageFaultHandler() {
     return false;
   }
 
-  if (!pager_thread_.Start()) {
-    fprintf(stderr, "Failed to start page fault handling thread\n");
-    return false;
-  }
+  pager_thread_ = TestThread{[this] { PageFaultHandler(); }};
   return true;
 }
 

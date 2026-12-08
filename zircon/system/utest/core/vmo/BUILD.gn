@@ -43,6 +43,7 @@ source_set("vmo") {
 }
 
 source_set("helpers") {
+  visibility = [ "../*" ]
   testonly = true
   public = [ "helpers.h" ]
   public_deps = [

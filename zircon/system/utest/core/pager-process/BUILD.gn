@@ -9,9 +9,9 @@ source_set("pager-process") {
 
   sources = [ "pager-process.cc" ]
   deps = [
+    "../pager:userpager",
     "//zircon/system/ulib/mini-process",
     "//zircon/system/ulib/zx",
     "//zircon/system/ulib/zxtest",
-    "//zircon/system/utest/core/pager:userpager",
   ]
 }

@@ -1516,13 +1516,9 @@ TEST(StreamTestCase, FaultBeyondStreamSizeResizeDownRace) {
     vmo.set_stream_size(kVmoSize);
     EXPECT_OK(vmo.write(&vaddr, kTestOffset, sizeof(vaddr)));
 
-    pager_tests::TestThread set_thread([&]() -> bool {
-      EXPECT_OK(vmo.write(&vaddr, kTestOffset, sizeof(vaddr)));
-      EXPECT_OK(vmo.set_stream_size(0));
-      return true;
-    });
-
     std::atomic<bool> terminate = false;
+
+    // Interleave read & reduce stream size.
     pager_tests::TestThread read_spam([&]() -> bool {
       while (!terminate) {
         volatile uint64_t* test_addr = reinterpret_cast<volatile uint64_t*>(vaddr + kTestOffset);
@@ -1533,6 +1529,20 @@ TEST(StreamTestCase, FaultBeyondStreamSizeResizeDownRace) {
       return false;
     });
 
+    pager_tests::TestThread set_thread([&]() -> bool {
+      EXPECT_OK(vmo.write(&vaddr, kTestOffset, sizeof(vaddr)));
+      EXPECT_OK(vmo.set_stream_size(0));
+      return true;
+    });
+
+    // Let read & resize finish.
+    ASSERT_TRUE(set_thread.Wait());
+    terminate = true;
+    // The reader may or may not have faulted before seeing |terminate|.
+    // Either way, make sure it's gone.
+    read_spam = {};
+
+    // A read now should fault.
     pager_tests::TestThread fault_thread([&]() -> bool {
       volatile uint64_t* test_addr = reinterpret_cast<volatile uint64_t*>(vaddr + kTestOffset);
       if (*test_addr != 0) {
@@ -1540,20 +1550,6 @@ TEST(StreamTestCase, FaultBeyondStreamSizeResizeDownRace) {
       }
       return true;
     });
-
-    auto terminate_read_spam = fit::defer([&terminate] { terminate = true; });
-
-    // Interleave read & reduce stream size.
-    ASSERT_TRUE(read_spam.Start());
-    ASSERT_TRUE(set_thread.Start());
-
-    // Let read & resize finish.
-    ASSERT_TRUE(set_thread.Wait());
-    terminate = true;
-    read_spam.WaitForAnyCrash();
-
-    // A read now should fault.
-    ASSERT_TRUE(fault_thread.Start());
     ASSERT_TRUE(fault_thread.WaitForCrash(vaddr + kTestOffset, ZX_ERR_OUT_OF_RANGE));
   }
 }

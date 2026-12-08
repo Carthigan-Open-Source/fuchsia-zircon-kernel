@@ -11,6 +11,8 @@
 #include <lib/zx/port.h>
 #include <lib/zx/vmar.h>
 #include <lib/zx/vmo.h>
+#include <stdio.h>
+#include <zircon/status.h>
 #include <zircon/syscalls-next.h>
 #include <zircon/syscalls/port.h>
 #include <zircon/time.h>
@@ -288,8 +290,8 @@ class UserPager {
   fbl::DoublyLinkedList<std::unique_ptr<request_t>> requests_ __TA_GUARDED(pager_mutex_);
 
   zx::event shutdown_event_;
-  TestThread pager_thread_;
   zx::event overtime_event_;
+  TestThread pager_thread_;
   TestThread timeout_thread_;
 };
 

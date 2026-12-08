@@ -44,7 +44,6 @@ TEST(Snapshot, Smoke) {
     *reinterpret_cast<uint64_t*>(clone->base_addr()) = 0xdead1eaf;
     return true;
   });
-  ASSERT_TRUE(t.Start());
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
   ASSERT_TRUE(t.Wait());

@@ -4,164 +4,233 @@
 
 #include "test_thread.h"
 
-#include <lib/fit/function.h>
-#include <lib/zx/exception.h>
-#include <string.h>
-#include <threads.h>
-#include <zircon/process.h>
-#include <zircon/syscalls.h>
-#include <zircon/syscalls/debug.h>
-#include <zircon/threads.h>
+#include <lib/captive-thread/captive-thread.h>
+#include <lib/captive-thread/registers.h>
+#include <lib/zx/time.h>
+#include <zircon/status.h>
+#include <zircon/syscalls/exception.h>
 
-#include <inspector/inspector.h>
+#include <bit>
+#include <optional>
+#include <sstream>
+#include <string>
+
+#include <zxtest/zxtest.h>
 
 namespace pager_tests {
+namespace {
 
-static int test_thread_fn(void* arg) {
-  reinterpret_cast<TestThread*>(arg)->Run();
-  return 0;
+struct ExpectedPageFault {
+  constexpr bool operator==(const ExpectedPageFault&) const = default;
+
+  uintptr_t fault_address;
+  zx_status_t fault_error;
+};
+
+constexpr zx::duration kPollTime = zx::usec(100);
+
+std::optional<zx_thread_state_t> ThreadState(zx::unowned_thread thread) {
+  zx_info_thread_t info;
+  if (thread->get_info(ZX_INFO_THREAD, &info, sizeof(info), nullptr, nullptr) == ZX_OK) {
+    return info.state;
+  }
+  return std::nullopt;
 }
 
-TestThread::TestThread(fit::function<bool()> fn) : fn_(std::move(fn)) {}
-
-TestThread::~TestThread() {
-  // TODO: UserPagers need to be destroyed before TestThreads to ensure threads aren't blocked
-  if (thrd_) {
-    ZX_ASSERT(thrd_join(thrd_, nullptr) == thrd_success);
-  }
+zx_koid_t ThreadKoid(const captive_thread::CaptiveThread& thread) {
+  zx::result result = thread.GetThreadKoid();
+  EXPECT_OK(result.status_value()) << "cannot get thread KOID!";
+  return result.is_ok() ? result.value() : ZX_KOID_INVALID;
 }
 
-bool TestThread::Start() {
-  constexpr const char* kName = "test_thread";
-  ZX_ASSERT(thrd_ == 0);
-
-  if (thrd_create_with_name(&thrd_, test_thread_fn, this, kName) != thrd_success) {
-    return false;
-  }
-  if (zx_handle_duplicate(thrd_get_zx_handle(thrd_), ZX_RIGHT_SAME_RIGHTS,
-                          zx_thread_.reset_and_get_address()) != ZX_OK) {
-    return false;
-  }
-
-  if (zx_thread_.create_exception_channel(0, &exception_channel_) != ZX_OK) {
-    return false;
-  }
-
-  sync_completion_signal(&startup_sync_);
-
-  return true;
-}
-
-bool TestThread::Wait() { return Wait(ExpectStatus::Success, std::nullopt); }
-
-bool TestThread::WaitForFailure() { return Wait(ExpectStatus::Failure, std::nullopt); }
-
-bool TestThread::WaitForCrash(uintptr_t crash_addr, zx_status_t error_status) {
-  return Wait(ExpectStatus::Crash, {{crash_addr, error_status}});
-}
-
-bool TestThread::WaitForAnyCrash() { return Wait(ExpectStatus::Crash, std::nullopt); }
-
-bool TestThread::Wait(ExpectStatus expect,
-                      std::optional<std::pair<uintptr_t, zx_status_t>> crash_info) {
-  zx_signals_t signals;
-  ZX_ASSERT(exception_channel_.wait_one(ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED,
-                                        zx::time::infinite(), &signals) == ZX_OK);
-
-  if (signals & ZX_CHANNEL_PEER_CLOSED) {
-    // Thread has terminated.
-    return (success_ && expect == ExpectStatus::Success) ||
-           (!success_ && expect == ExpectStatus::Failure);
-  } else if (signals & ZX_CHANNEL_READABLE) {
-    zx_exception_report_t report;
-    ZX_ASSERT(zx_object_get_info(zx_thread_.get(), ZX_INFO_THREAD_EXCEPTION_REPORT, &report,
-                                 sizeof(report), NULL, NULL) == ZX_OK);
-    bool res = expect == ExpectStatus::Crash;
-    if (auto info = crash_info) {
-      res &= report.header.type == ZX_EXCP_FATAL_PAGE_FAULT;
-      uintptr_t actual_crash_addr = 0;
-      if (res) {
-#if defined(__x86_64__)
-        actual_crash_addr = report.context.arch.u.x86_64.cr2;
-#elif defined(__aarch64__)
-        actual_crash_addr = report.context.arch.u.arm_64.far;
-#elif defined(__riscv)
-        actual_crash_addr = report.context.arch.u.riscv_64.tval;
-#else
-#error Unsupported architecture
-#endif
-      }
-      res &= info->first == actual_crash_addr;
-      res &= info->second == static_cast<zx_status_t>(report.context.synth_code);
+// Describe the thread's state, including its exception if it's in one.
+std::string ThreadDetails(captive_thread::CaptiveThread& thread) {
+  std::ostringstream os;
+  os << "thread " << ThreadKoid(thread) << ' ';
+  PrintTo(thread, &os);
+  if (std::optional report = thread.ExceptionReport()) {
+    os << std::hex << " fault address 0x" << captive_thread::FaultAddress(*report) << " synth_code "
+       << zx_status_get_string(std::bit_cast<zx_status_t>(report->context.synth_code));
+    if (zx::result regs = thread.Registers(); regs.is_ok()) {
+      os << " PC 0x" << captive_thread::SpecialRegisters(*regs).pc();
     }
-
-    if (!res) {
-      // Print debug info if the crash wasn't expected.
-      PrintDebugInfo(report);
-    }
-
-    // thrd_exit takes a parameter, but we don't actually read it when we join
-    zx_thread_state_general_regs_t regs;
-    ZX_ASSERT(zx_thread_.read_state(ZX_THREAD_STATE_GENERAL_REGS, &regs, sizeof(regs)) == ZX_OK);
-#if defined(__x86_64__)
-    regs.rip = reinterpret_cast<uintptr_t>(thrd_exit);
-#elif defined(__aarch64__) || defined(__riscv)
-    regs.pc = reinterpret_cast<uintptr_t>(thrd_exit);
-#else
-#error Unsupported architecture
-#endif
-    ZX_ASSERT(zx_thread_.write_state(ZX_THREAD_STATE_GENERAL_REGS, &regs, sizeof(regs)) == ZX_OK);
-
-    zx_exception_info_t info;
-    zx::exception exception;
-    ZX_ASSERT(exception_channel_.read(0, &info, exception.reset_and_get_address(), sizeof(info), 1,
-                                      nullptr, nullptr) == ZX_OK);
-
-    uint32_t state = ZX_EXCEPTION_STATE_HANDLED;
-    ZX_ASSERT(exception.set_property(ZX_PROP_EXCEPTION_STATE, &state, sizeof(state)) == ZX_OK);
-    return res;
-  } else {
-    ZX_ASSERT_MSG(false, "Unexpected channel signals");
   }
+  return std::move(os).str();
 }
 
-void TestThread::PrintDebugInfo(const zx_exception_report_t& report) {
-  printf("\nCrash info:\n");
+}  // namespace
 
-  zx_thread_state_general_regs_t regs;
-  ZX_ASSERT(inspector_read_general_regs(zx_thread_.get(), &regs) == ZX_OK);
-  // Delay setting this until here so Fail will know we now have the regs.
-#if defined(__x86_64__)
-  inspector_print_general_regs(stdout, &regs, &report.context.arch.u.x86_64);
-#elif defined(__aarch64__)
-  inspector_print_general_regs(stdout, &regs, &report.context.arch.u.arm_64);
-#elif defined(__riscv)
-  inspector_print_general_regs(stdout, &regs, &report.context.arch.u.riscv_64);
-#else
-#error Unsupported architecture
-#endif
-  inspector_print_backtrace_markup(stdout, zx_process_self(), zx_thread_.get());
-}
+class TestThread::Thread {
+ public:
+  explicit Thread(fit::function<bool()> fn)
+      : thread_{[this, fn = std::move(fn)] { result_ = fn(); }} {}
 
-bool TestThread::WaitForBlockedOnPager(zx::thread& thread) {
-  while (1) {
-    zx_info_thread_t info;
-    uint64_t actual, actual_count;
-    if (thread.get_info(ZX_INFO_THREAD, &info, sizeof(info), &actual, &actual_count) != ZX_OK) {
+  captive_thread::CaptiveThread& thread() { return thread_; }
+
+  bool WaitForExit(bool expected_result) {
+    zx::result wait = thread_.WaitForException();
+    EXPECT_OK(wait.status_value()) << "test thread went awry";
+    if (wait.is_error()) {
       return false;
-    } else if (info.state == ZX_THREAD_STATE_DEAD) {
+    }
+    EXPECT_FALSE(thread_.InException()) << ThreadDetails(thread_);
+    if (thread_.InException()) {
       return false;
-    } else if (info.state == ZX_THREAD_STATE_BLOCKED_PAGER) {
+    }
+    EXPECT_FALSE(thread_.IsStopped()) << ThreadDetails(thread_);
+    if (thread_.IsStopped()) {
+      return false;
+    }
+    // The thread has really exited, so result_ is stable now.
+    EXPECT_TRUE(result_.has_value()) << ThreadDetails(thread_) << " exited without a result";
+    if (!result_) {
+      return false;
+    }
+    EXPECT_EQ(*result_, expected_result) << ThreadDetails(thread_);
+    return *result_ == expected_result;
+  }
+
+  bool WaitForSuspend() {
+    EXPECT_TRUE(thread_.InSuspend());
+    if (!thread_.InSuspend()) {
+      return false;
+    }
+    zx::result wait = thread_.WaitForStop();
+    EXPECT_OK(wait.status_value()) << "test thread went awry";
+    if (wait.is_error()) {
+      return false;
+    }
+    EXPECT_FALSE(thread_.InException()) << ThreadDetails(thread_);
+    if (thread_.InException()) {
+      return false;
+    }
+    // WaitForStop() also returns when the thread dies instead.
+    std::optional state = ThreadState(thread_.thread_handle());
+    EXPECT_EQ(state, ZX_THREAD_STATE_SUSPENDED) << ThreadDetails(thread_);
+    return state == ZX_THREAD_STATE_SUSPENDED;
+  }
+
+  bool WaitForException(std::optional<ExpectedPageFault> match) {
+    zx::result wait = thread_.WaitForException();
+    EXPECT_OK(wait.status_value()) << "test thread went awry";
+    if (wait.is_error()) {
+      return false;
+    }
+    std::optional exception = thread_.ExceptionReport();
+    EXPECT_TRUE(exception) << ThreadDetails(thread_) << " did not fault";
+    if (!exception) {
+      return false;
+    }
+    if (!match) {
       return true;
     }
-    // There's no signal to wait on, so just poll
-    zx_nanosleep(zx_deadline_after(ZX_USEC(100)));
+    EXPECT_EQ(exception->header.type, ZX_EXCP_FATAL_PAGE_FAULT) << ThreadDetails(thread_);
+    if (exception->header.type != ZX_EXCP_FATAL_PAGE_FAULT) {
+      return false;
+    }
+    const ExpectedPageFault fault = {
+        .fault_address = captive_thread::FaultAddress(*exception),
+        .fault_error = std::bit_cast<zx_status_t>(exception->context.synth_code),
+    };
+    EXPECT_EQ(fault.fault_address, match->fault_address) << ThreadDetails(thread_);
+    EXPECT_STATUS(fault.fault_error, match->fault_error) << ThreadDetails(thread_);
+    return fault == match;
   }
+
+  bool WaitForBlockedOnPager() {
+    while (true) {
+      std::optional state = ThreadState(thread_.thread_handle());
+      if (state == ZX_THREAD_STATE_BLOCKED_PAGER) {
+        return true;
+      }
+      // If this thread is suspended and stays that way until Resume(), it can
+      // never block on the pager.  The state can lag Resume() a little, so a
+      // thread no longer held by Suspend() might still report SUSPENDED.
+      if (state == ZX_THREAD_STATE_SUSPENDED && thread_.InSuspend()) {
+        ADD_FAILURE() << ThreadDetails(thread_) << " is suspended, not blocked on the pager";
+        return false;
+      }
+      zx::result wait = thread_.WaitForException(zx::deadline_after(kPollTime));
+      if (wait.status_value() == ZX_ERR_TIMED_OUT) {
+        continue;
+      }
+      EXPECT_OK(wait.status_value()) << "test thread went awry";
+      if (wait.is_ok()) {
+        // Either it hit an exception or it exited before ever blocking.
+        ADD_FAILURE() << ThreadDetails(thread_) << " never blocked on the pager";
+      }
+      return false;
+    }
+  }
+
+ private:
+  // This must be declared before thread_ so it's initialized before the
+  // thread can start running and write it, and destroyed after the thread is
+  // joined.
+  std::optional<bool> result_;
+  captive_thread::CaptiveThread thread_;
+};
+
+TestThread::TestThread() = default;
+TestThread::TestThread(TestThread&&) noexcept = default;
+TestThread& TestThread::operator=(TestThread&&) noexcept = default;
+TestThread::~TestThread() = default;
+
+TestThread::TestThread(fit::function<bool()> fn) : thread_{new Thread{std::move(fn)}} {}
+
+bool TestThread::ExpectStarted() const {
+  EXPECT_TRUE(Started());
+  return Started();
 }
 
-void TestThread::Run() {
-  if (sync_completion_wait(&startup_sync_, ZX_TIME_INFINITE) == ZX_OK) {
-    success_ = fn_();
+bool TestThread::Wait() { return ExpectStarted() && thread_->WaitForExit(true); }
+
+bool TestThread::WaitForFailure() { return ExpectStarted() && thread_->WaitForExit(false); }
+
+bool TestThread::WaitForCrash(uintptr_t crash_addr, zx_status_t error_status) {
+  return ExpectStarted() && thread_->WaitForException(ExpectedPageFault{
+                                .fault_address = crash_addr,
+                                .fault_error = error_status,
+                            });
+}
+
+bool TestThread::WaitForAnyCrash() {
+  return ExpectStarted() && thread_->WaitForException(std::nullopt);
+}
+
+bool TestThread::WaitForBlocked() { return ExpectStarted() && thread_->WaitForBlockedOnPager(); }
+
+bool TestThread::WaitForSuspend() { return ExpectStarted() && thread_->WaitForSuspend(); }
+
+void TestThread::Suspend() {
+  ASSERT_TRUE(Started());
+  ASSERT_OK(thread_->thread().Suspend().status_value());
+}
+
+void TestThread::SuspendSync() {
+  ASSERT_NO_FATAL_FAILURE(Suspend());
+  ASSERT_TRUE(WaitForSuspend());
+}
+
+void TestThread::Resume() {
+  ASSERT_TRUE(Started());
+  ASSERT_TRUE(thread_->thread().IsStopped());
+  ASSERT_FALSE(thread_->thread().InException());
+  thread_->thread().Resume();
+}
+
+bool TestThread::WaitForBlockedOnPager(zx::unowned_thread thread) {
+  while (true) {
+    auto state = ThreadState(thread->borrow());
+    // A suspended thread can't block on the pager until something resumes it.
+    if (!state || *state == ZX_THREAD_STATE_DEAD || *state == ZX_THREAD_STATE_SUSPENDED) {
+      return false;
+    }
+    if (state == ZX_THREAD_STATE_BLOCKED_PAGER) {
+      return true;
+    }
+    // There's no signal to wait on, so just poll.
+    zx::nanosleep(zx::deadline_after(kPollTime));
   }
 }
 

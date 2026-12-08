@@ -15,18 +15,18 @@
 #include <zircon/syscalls/object.h>
 #include <zircon/time.h>
 
+#include <array>
 #include <atomic>
 #include <iterator>
-#include <memory>
 #include <thread>
 #include <vector>
 
 #include <fbl/algorithm.h>
 #include <zxtest/zxtest.h>
 
+#include "../vmo/helpers.h"
 #include "test_thread.h"
 #include "userpager.h"
-#include "zircon/system/utest/core/vmo/helpers.h"
 
 namespace pager_tests {
 
@@ -42,8 +42,6 @@ VMO_VMAR_TEST(Pager, SinglePageTest) {
   ASSERT_TRUE(pager.CreateVmo(1, &vmo));
 
   TestThread t([vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); });
-
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
 
@@ -63,7 +61,6 @@ VMO_VMAR_TEST(Pager, CancelKeyDoesNotWedgeThePager) {
 
   // 1. Provoke a page request on page 0 so a pager packet is bound to the port queue.
   TestThread t1([vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); });
-  ASSERT_TRUE(t1.Start());
   ASSERT_TRUE(t1.WaitForBlocked());
 
   // 2. Call zx_port_cancel_key on the pager's port with that VMO's key while the packet is queued.
@@ -77,7 +74,6 @@ VMO_VMAR_TEST(Pager, CancelKeyDoesNotWedgeThePager) {
   // 4. Assert the pager can still service a subsequent request - i.e., provoke a fault
   // on page 1 and verify that the reader finishes within a bounded wait without hanging.
   TestThread t2([vmo, check_vmar]() -> bool { return check_buffer(vmo, 1, 1, check_vmar); });
-  ASSERT_TRUE(t2.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 1, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.SupplyPages(vmo, 1, 1));
@@ -98,8 +94,6 @@ VMO_VMAR_TEST(Pager, UncommittedSinglePageTest) {
   TestThread t([vmo, check_vmar, &data]() -> bool {
     return check_buffer_data(vmo, 0, 1, data.data(), check_vmar);
   });
-
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
 
@@ -123,8 +117,6 @@ VMO_VMAR_TEST(Pager, PresupplyTest) {
 
   TestThread t([vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); });
 
-  ASSERT_TRUE(t.Start());
-
   ASSERT_TRUE(t.Wait());
 
   ASSERT_FALSE(pager.WaitForPageRead(vmo, 0, 1, 0));
@@ -141,15 +133,13 @@ VMO_VMAR_TEST(Pager, EarlySupplyTest) {
   ASSERT_TRUE(pager.CreateVmo(2, &vmo));
 
   TestThread t1([vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); });
-  // Use a second thread to make sure the queue of requests is flushed.
-  TestThread t2([vmo, check_vmar]() -> bool { return check_buffer(vmo, 1, 1, check_vmar); });
 
-  ASSERT_TRUE(t1.Start());
   ASSERT_TRUE(t1.WaitForBlocked());
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
   ASSERT_TRUE(t1.Wait());
 
-  ASSERT_TRUE(t2.Start());
+  // Use a second thread to make sure the queue of requests is flushed.
+  TestThread t2([vmo, check_vmar]() -> bool { return check_buffer(vmo, 1, 1, check_vmar); });
   ASSERT_TRUE(t2.WaitForBlocked());
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 1, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.SupplyPages(vmo, 1, 1));
@@ -169,8 +159,6 @@ VMO_VMAR_TEST(Pager, SequentialMultipageTest) {
   ASSERT_TRUE(pager.CreateVmo(kNumPages, &vmo));
 
   TestThread t([vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, kNumPages, check_vmar); });
-
-  ASSERT_TRUE(t.Start());
 
   if (check_vmar) {
     // When mapped, the hardware faults will fault in pages one by one.
@@ -198,9 +186,6 @@ VMO_VMAR_TEST(Pager, ConcurrentMultipageAccessTest) {
   TestThread t([vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); });
   TestThread t2([vmo, check_vmar]() -> bool { return check_buffer(vmo, 1, 1, check_vmar); });
 
-  ASSERT_TRUE(t.Start());
-  ASSERT_TRUE(t2.Start());
-
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 1, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, 2));
@@ -219,20 +204,18 @@ VMO_VMAR_TEST(Pager, ConcurrentOverlappingAccessTest) {
   ASSERT_TRUE(pager.CreateVmo(1, &vmo));
 
   constexpr uint64_t kNumThreads = 32;
-  std::unique_ptr<TestThread> threads[kNumThreads];
-  for (unsigned i = 0; i < kNumThreads; i++) {
-    threads[i] = std::make_unique<TestThread>(
-        [vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); });
-
-    threads[i]->Start();
-    ASSERT_TRUE(threads[i]->WaitForBlocked());
+  std::array<TestThread, kNumThreads> threads;
+  for (TestThread& thread : threads) {
+    thread =
+        TestThread{[vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); }};
+    ASSERT_TRUE(thread.WaitForBlocked());
   }
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
 
-  for (unsigned i = 0; i < kNumThreads; i++) {
-    ASSERT_TRUE(threads[i]->Wait());
+  for (TestThread& thread : threads) {
+    ASSERT_TRUE(thread.Wait());
   }
 
   ASSERT_FALSE(pager.WaitForPageRead(vmo, 0, 1, 0));
@@ -249,18 +232,17 @@ VMO_VMAR_TEST(Pager, BulkSingleSupplyTest) {
   constexpr uint32_t kNumPages = 8;
   ASSERT_TRUE(pager.CreateVmo(kNumPages, &vmo));
 
-  std::unique_ptr<TestThread> ts[kNumPages];
-  for (unsigned i = 0; i < kNumPages; i++) {
-    ts[i] = std::make_unique<TestThread>(
-        [vmo, i, check_vmar]() -> bool { return check_buffer(vmo, i, 1, check_vmar); });
-    ASSERT_TRUE(ts[i]->Start());
+  std::array<TestThread, kNumPages> threads;
+  for (size_t i = 0; i < threads.size(); ++i) {
+    threads[i] =
+        TestThread{[vmo, i, check_vmar]() -> bool { return check_buffer(vmo, i, 1, check_vmar); }};
     ASSERT_TRUE(pager.WaitForPageRead(vmo, i, 1, ZX_TIME_INFINITE));
   }
 
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, kNumPages));
 
-  for (unsigned i = 0; i < kNumPages; i++) {
-    ASSERT_TRUE(ts[i]->Wait());
+  for (TestThread& thread : threads) {
+    ASSERT_TRUE(thread.Wait());
   }
 }
 
@@ -285,21 +267,22 @@ void BulkOddSupplyTestInner(bool check_vmar, bool use_src_offset) {
     uint64_t supply_len = kSupplyLengths[supply_idx];
     uint64_t offset = page_idx;
 
-    std::vector<std::unique_ptr<TestThread>> ts(supply_len);
+    std::vector<TestThread> threads;
+    threads.reserve(supply_len);
     for (uint64_t j = 0; j < supply_len; j++) {
       uint64_t thread_offset = offset + j;
-      ts[j] = std::make_unique<TestThread>([vmo, thread_offset, check_vmar]() -> bool {
+      threads.emplace_back([vmo, thread_offset, check_vmar]() -> bool {
         return check_buffer(vmo, thread_offset, 1, check_vmar);
       });
-      ASSERT_TRUE(ts[j]->Start());
       ASSERT_TRUE(pager.WaitForPageRead(vmo, thread_offset, 1, ZX_TIME_INFINITE));
     }
+    ASSERT_EQ(threads.size(), supply_len);
 
     uint64_t src_offset = use_src_offset ? offset : 0;
     ASSERT_TRUE(pager.SupplyPages(vmo, offset, supply_len, src_offset));
 
-    for (unsigned i = 0; i < kSupplyLengths[supply_idx]; i++) {
-      ASSERT_TRUE(ts[i]->Wait());
+    for (TestThread& thread : threads) {
+      ASSERT_TRUE(thread.Wait());
     }
 
     page_idx += kSupplyLengths[supply_idx];
@@ -336,8 +319,6 @@ VMO_VMAR_TEST(Pager, OverlapSupplyTest) {
            check_buffer(vmo, 1, 1, check_vmar);
   });
 
-  ASSERT_TRUE(t.Start());
-
   ASSERT_TRUE(t.Wait());
 
   ASSERT_FALSE(pager.WaitForPageRead(vmo, 0, 1, 0));
@@ -353,18 +334,17 @@ VMO_VMAR_TEST(Pager, ManyRequestTest) {
   constexpr uint32_t kNumPages = 257;  // Arbitrary large number
   ASSERT_TRUE(pager.CreateVmo(kNumPages, &vmo));
 
-  std::unique_ptr<TestThread> ts[kNumPages];
+  std::array<TestThread, kNumPages> ts;
   for (unsigned i = 0; i < kNumPages; i++) {
-    ts[i] = std::make_unique<TestThread>(
-        [vmo, i, check_vmar]() -> bool { return check_buffer(vmo, i, 1, check_vmar); });
-    ASSERT_TRUE(ts[i]->Start());
-    ASSERT_TRUE(ts[i]->WaitForBlocked());
+    ts[i] =
+        TestThread{[vmo, i, check_vmar]() -> bool { return check_buffer(vmo, i, 1, check_vmar); }};
+    ASSERT_TRUE(ts[i].WaitForBlocked());
   }
 
   for (unsigned i = 0; i < kNumPages; i++) {
     ASSERT_TRUE(pager.WaitForPageRead(vmo, i, 1, ZX_TIME_INFINITE));
     ASSERT_TRUE(pager.SupplyPages(vmo, i, 1));
-    ASSERT_TRUE(ts[i]->Wait());
+    ASSERT_TRUE(ts[i].Wait());
   }
 }
 
@@ -380,8 +360,6 @@ TEST(Pager, SuccessiveVmoTest) {
     ASSERT_TRUE(pager.CreateVmo(1, &vmo));
 
     TestThread t([vmo]() -> bool { return check_buffer(vmo, 0, 1, true); });
-
-    ASSERT_TRUE(t.Start());
 
     ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
 
@@ -401,14 +379,11 @@ TEST(Pager, MultipleConcurrentVmoTest) {
 
   constexpr uint32_t kNumVmos = 8;
   Vmo* vmos[kNumVmos];
-  std::unique_ptr<TestThread> ts[kNumVmos];
+  std::array<TestThread, kNumVmos> ts;
   for (unsigned i = 0; i < kNumVmos; i++) {
     ASSERT_TRUE(pager.CreateVmo(1, vmos + i));
 
-    ts[i] = std::make_unique<TestThread>(
-        [vmo = vmos[i]]() -> bool { return check_buffer(vmo, 0, 1, true); });
-
-    ASSERT_TRUE(ts[i]->Start());
+    ts[i] = TestThread{[vmo = vmos[i]]() -> bool { return check_buffer(vmo, 0, 1, true); }};
 
     ASSERT_TRUE(pager.WaitForPageRead(vmos[i], 0, 1, ZX_TIME_INFINITE));
   }
@@ -416,7 +391,7 @@ TEST(Pager, MultipleConcurrentVmoTest) {
   for (unsigned i = 0; i < kNumVmos; i++) {
     ASSERT_TRUE(pager.SupplyPages(vmos[i], 0, 1));
 
-    ASSERT_TRUE(ts[i]->Wait());
+    ASSERT_TRUE(ts[i].Wait());
   }
 }
 
@@ -441,7 +416,6 @@ TEST(Pager, VmarUnmapTest) {
     // out. The thread is expected to crash before this point anyway.
     return data > 0;
   });
-  ASSERT_TRUE(t.Start());
   ASSERT_TRUE(t.WaitForBlocked());
 
   ASSERT_OK(zx::vmar::root_self()->unmap(addr, zx_system_get_page_size()));
@@ -470,9 +444,9 @@ TEST(Pager, VmarRemapTest) {
   auto unmap = fit::defer(
       [&]() { zx::vmar::root_self()->unmap(addr, kNumPages * zx_system_get_page_size()); });
 
-  std::unique_ptr<TestThread> ts[kNumPages];
+  std::array<TestThread, kNumPages> ts;
   for (unsigned t = 0; t < kNumPages; t++) {
-    ts[t] = std::make_unique<TestThread>([addr, t, vmo2]() -> bool {
+    ts[t] = TestThread{[addr, t, vmo2]() -> bool {
       std::vector<uint8_t> data(zx_system_get_page_size());
       vmo2->GenerateBufferContents(data.data(), 1, t);
       // Thread |t| accesses page |t|. Each thread will block here and generate a page request. We
@@ -480,12 +454,11 @@ TEST(Pager, VmarRemapTest) {
       // match vmo2, not vmo1.
       return memcmp(data.data(), reinterpret_cast<uint8_t*>(addr + t * zx_system_get_page_size()),
                     data.size()) == 0;
-    });
-    ASSERT_TRUE(ts[t]->Start());
+    }};
   }
 
   for (unsigned t = 0; t < kNumPages; t++) {
-    ASSERT_TRUE(ts[t]->WaitForBlocked());
+    ASSERT_TRUE(ts[t].WaitForBlocked());
   }
 
   // Now that all the threads are blocked, swap out the mapping to point to vmo2.
@@ -501,7 +474,7 @@ TEST(Pager, VmarRemapTest) {
   // Supply pages in vmo1. The threads will still remain blocked.
   ASSERT_TRUE(pager.SupplyPages(vmo1, 0, kNumPages));
   for (unsigned t = 0; t < kNumPages; t++) {
-    ASSERT_TRUE(ts[t]->WaitForBlocked());
+    ASSERT_TRUE(ts[t].WaitForBlocked());
   }
 
   // We should see page requests for vmo2.
@@ -510,7 +483,7 @@ TEST(Pager, VmarRemapTest) {
     ASSERT_TRUE(pager.GetPageReadRequest(vmo2, ZX_TIME_INFINITE, &offset, &length));
     ASSERT_EQ(length, 1);
     ASSERT_TRUE(pager.SupplyPages(vmo2, offset, 1));
-    ASSERT_TRUE(ts[offset]->Wait());
+    ASSERT_TRUE(ts[offset].Wait());
   }
 }
 
@@ -534,7 +507,6 @@ TEST(Pager, VmarMapRangeTest) {
     return true;
   });
 
-  ASSERT_TRUE(t.Start());
   ASSERT_TRUE(t.Wait());
 
   uint64_t offset, length;
@@ -548,8 +520,6 @@ TEST(Pager, VmarMapRangeTest) {
 
     return memcmp(data.data(), reinterpret_cast<uint8_t*>(ptr), data.size()) == 0;
   });
-
-  ASSERT_TRUE(t2.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 1, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.SupplyPages(vmo, 1, 1));
@@ -575,8 +545,6 @@ VMO_VMAR_TEST(Pager, ReadResizeTest) {
 
   TestThread t([vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); });
 
-  ASSERT_TRUE(t.Start());
-
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
 
   ASSERT_TRUE(vmo->Resize(0));
@@ -598,8 +566,6 @@ VMO_VMAR_TEST(Pager, SuspendReadTest) {
   ASSERT_TRUE(pager.CreateVmo(1, &vmo));
 
   TestThread t([vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); });
-
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
 
@@ -669,7 +635,6 @@ VMO_VMAR_TEST(Pager, DecommitOnDetachTest) {
   TestThread t1([clone = clone.get(), check_vmar]() -> bool {
     return check_buffer(clone, 0, 1, check_vmar);
   });
-  ASSERT_TRUE(t1.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
 
@@ -694,7 +659,6 @@ VMO_VMAR_TEST(Pager, DecommitOnDetachTest) {
   // Try to access the first page in the parent vmo, which was previously paged in but is now
   // decommitted. This should fail.
   TestThread t2([vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); });
-  ASSERT_TRUE(t2.Start());
   if (check_vmar) {
     ASSERT_TRUE(t2.WaitForCrash(vmo->base_addr(), ZX_ERR_BAD_STATE));
   } else {
@@ -705,7 +669,6 @@ VMO_VMAR_TEST(Pager, DecommitOnDetachTest) {
   TestThread t3([clone = clone.get(), check_vmar]() -> bool {
     return check_buffer(clone, 0, 1, check_vmar);
   });
-  ASSERT_TRUE(t3.Start());
   if (check_vmar) {
     ASSERT_TRUE(t3.WaitForCrash(clone->base_addr(), ZX_ERR_BAD_STATE));
   } else {
@@ -715,7 +678,6 @@ VMO_VMAR_TEST(Pager, DecommitOnDetachTest) {
   // Try to access the second page in the parent vmo, which was previously not paged in.
   // This should fail.
   TestThread t4([vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); });
-  ASSERT_TRUE(t4.Start());
   if (check_vmar) {
     ASSERT_TRUE(t4.WaitForCrash(vmo->base_addr(), ZX_ERR_BAD_STATE));
   } else {
@@ -726,7 +688,6 @@ VMO_VMAR_TEST(Pager, DecommitOnDetachTest) {
   TestThread t5([clone = clone.get(), check_vmar]() -> bool {
     return check_buffer(clone, 0, 1, check_vmar);
   });
-  ASSERT_TRUE(t5.Start());
   if (check_vmar) {
     ASSERT_TRUE(t5.WaitForCrash(clone->base_addr(), ZX_ERR_BAD_STATE));
   } else {
@@ -771,13 +732,11 @@ TEST(Pager, DetachNonMappingAccess) {
     return true;
   });
 
-  ASSERT_TRUE(t.Start());
-
   // Expect the whole range to be batched into one request.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 2, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
   pager.DetachVmo(vmo);
-  ASSERT_TRUE(t.WaitForTerm());
+  ASSERT_TRUE(t.Wait());
 
   EXPECT_EQ(ZX_ERR_BAD_STATE, vmo_result);
 
@@ -796,8 +755,6 @@ void ReadInterruptLateTest(bool check_vmar, bool detach) {
   ASSERT_TRUE(pager.CreateVmo(1, &vmo));
 
   TestThread t([vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); });
-
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
 
@@ -833,7 +790,6 @@ void ReadInterruptEarlyTest(bool check_vmar, bool detach) {
 
   TestThread t([vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); });
 
-  ASSERT_TRUE(t.Start());
   ASSERT_TRUE(t.WaitForBlocked());
 
   if (detach) {
@@ -867,10 +823,9 @@ TEST(Pager, ClosePagerTest) {
   Vmo* vmo;
   ASSERT_TRUE(pager.CreateVmo(2, &vmo));
 
-  TestThread t([vmo]() -> bool { return check_buffer(vmo, 0, 1, true); });
   ASSERT_TRUE(pager.SupplyPages(vmo, 1, 1));
+  TestThread t([vmo]() -> bool { return check_buffer(vmo, 0, 1, true); });
 
-  ASSERT_TRUE(t.Start());
   ASSERT_TRUE(t.WaitForBlocked());
 
   pager.ClosePagerHandle();
@@ -905,7 +860,6 @@ TEST(Pager, ClosePortTest) {
 
   TestThread t([vmo]() -> bool { return check_buffer(vmo, 0, 1, true); });
 
-  ASSERT_TRUE(t.Start());
   ASSERT_TRUE(t.WaitForBlocked());
 
   pager.ClosePortHandle();
@@ -933,8 +887,6 @@ VMO_VMAR_TEST(Pager, CloneReadFromCloneTest) {
     return check_buffer(clone, 0, 1, check_vmar);
   });
 
-  ASSERT_TRUE(t.Start());
-
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
 
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
@@ -956,8 +908,6 @@ VMO_VMAR_TEST(Pager, CloneReadFromParentTest) {
 
   TestThread t([vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); });
 
-  ASSERT_TRUE(t.Start());
-
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
 
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
@@ -968,7 +918,6 @@ VMO_VMAR_TEST(Pager, CloneReadFromParentTest) {
     return check_buffer(clone, 0, 1, check_vmar);
   });
 
-  ASSERT_TRUE(t2.Start());
   ASSERT_TRUE(t2.Wait());
 
   ASSERT_FALSE(pager.WaitForPageRead(vmo, 0, 1, 0));
@@ -990,9 +939,6 @@ VMO_VMAR_TEST(Pager, CloneSimultaneousReadTest) {
   TestThread t2([clone = clone.get(), check_vmar]() -> bool {
     return check_buffer(clone, 0, 1, check_vmar);
   });
-
-  ASSERT_TRUE(t.Start());
-  ASSERT_TRUE(t2.Start());
 
   ASSERT_TRUE(t.WaitForBlocked());
   ASSERT_TRUE(t2.WaitForBlocked());
@@ -1028,9 +974,6 @@ VMO_VMAR_TEST(Pager, CloneSimultaneousChildReadTest) {
     return check_buffer(clone, 0, 1, check_vmar);
   });
 
-  ASSERT_TRUE(t.Start());
-  ASSERT_TRUE(t2.Start());
-
   ASSERT_TRUE(t.WaitForBlocked());
   ASSERT_TRUE(t2.WaitForBlocked());
 
@@ -1061,8 +1004,6 @@ VMO_VMAR_TEST(Pager, CloneWriteToCloneTest) {
     return true;
   });
 
-  ASSERT_TRUE(t.Start());
-
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
 
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
@@ -1089,7 +1030,6 @@ TEST(Pager, CloneDetachTest) {
 
   // Read the second page.
   TestThread t1([clone = clone.get()]() -> bool { return check_buffer(clone, 1, 1, true); });
-  ASSERT_TRUE(t1.Start());
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 1, 1, ZX_TIME_INFINITE));
 
   // Write to the first page, forking it.
@@ -1098,7 +1038,6 @@ TEST(Pager, CloneDetachTest) {
     *reinterpret_cast<uint64_t*>(clone->base_addr()) = 0xdeadbeef;
     return true;
   });
-  ASSERT_TRUE(t2.Start());
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
 
   // Threads t1 and t2 should have generated page requests. Fulfill them and wait for the threads to
@@ -1119,7 +1058,6 @@ TEST(Pager, CloneDetachTest) {
   TestThread t3([clone = clone.get(), &data]() -> bool {
     return check_buffer_data(clone, 2, 1, data.data(), true);
   });
-  ASSERT_TRUE(t3.Start());
   ASSERT_TRUE(
       t3.WaitForCrash(clone->base_addr() + 2 * zx_system_get_page_size(), ZX_ERR_BAD_STATE));
 
@@ -1128,7 +1066,6 @@ TEST(Pager, CloneDetachTest) {
   TestThread t4([clone = clone.get(), &data]() -> bool {
     return check_buffer_data(clone, 1, 1, data.data(), true);
   });
-  ASSERT_TRUE(t4.Start());
   ASSERT_TRUE(t4.WaitForCrash(clone->base_addr() + zx_system_get_page_size(), ZX_ERR_BAD_STATE));
 
   // Read the first page and verify its contents. This page was forked in the clone and should still
@@ -1136,7 +1073,6 @@ TEST(Pager, CloneDetachTest) {
   TestThread t5([clone = clone.get()]() -> bool {
     return (*reinterpret_cast<uint64_t*>(clone->base_addr()) == 0xdeadbeef);
   });
-  ASSERT_TRUE(t5.Start());
   ASSERT_TRUE(t5.Wait());
 }
 
@@ -1154,8 +1090,6 @@ TEST(Pager, CloneCommitTest) {
   ASSERT_NOT_NULL(clone);
 
   TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
-
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
 
@@ -1188,8 +1122,6 @@ TEST(Pager, CloneChainCommitTest) {
 
   TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
 
-  ASSERT_TRUE(t.Start());
-
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
 
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, kNumPages));
@@ -1220,13 +1152,11 @@ TEST(Pager, CloneSplitCommitTest) {
   auto clone = vmo->Clone();
   ASSERT_NOT_NULL(clone);
 
-  TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
-
   // Populate pages 1 and 2 of the parent vmo, and page 1 of the clone.
   ASSERT_TRUE(pager.SupplyPages(vmo, 1, 2));
   ASSERT_TRUE(clone->CheckVmar(1, 1));
 
-  ASSERT_TRUE(t.Start());
+  TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
@@ -1386,8 +1316,6 @@ TEST(Pager, SimpleCommitTest) {
 
   TestThread t([vmo]() -> bool { return vmo->Commit(0, kNumPages); });
 
-  ASSERT_TRUE(t.Start());
-
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
 
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, kNumPages));
@@ -1409,8 +1337,6 @@ TEST(Pager, SplitCommitTest) {
 
   TestThread t([vmo]() -> bool { return vmo->Commit(0, kNumPages); });
 
-  ASSERT_TRUE(t.Start());
-
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, (kNumPages / 2), ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, (kNumPages / 2)));
 
@@ -1431,12 +1357,10 @@ TEST(Pager, OverlapCommitTest) {
   ASSERT_TRUE(pager.CreateVmo(kNumPages, &vmo));
 
   TestThread t1([vmo]() -> bool { return vmo->Commit((kNumPages / 4), (kNumPages / 2)); });
-  TestThread t2([vmo]() -> bool { return vmo->Commit(0, kNumPages); });
 
-  ASSERT_TRUE(t1.Start());
   ASSERT_TRUE(pager.WaitForPageRead(vmo, (kNumPages / 4), (kNumPages / 2), ZX_TIME_INFINITE));
 
-  ASSERT_TRUE(t2.Start());
+  TestThread t2([vmo]() -> bool { return vmo->Commit(0, kNumPages); });
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, (kNumPages / 4), ZX_TIME_INFINITE));
 
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, (3 * kNumPages / 4)));
@@ -1461,22 +1385,18 @@ TEST(Pager, OverlapCommitSupplyTest) {
   Vmo* vmo;
   ASSERT_TRUE(pager.CreateVmo(kNumPages, &vmo));
 
-  std::unique_ptr<TestThread> tsA[kNumPages / kCommitLenA];
+  std::array<TestThread, kNumPages / kCommitLenA> tsA;
   for (unsigned i = 0; i < std::size(tsA); i++) {
-    tsA[i] = std::make_unique<TestThread>(
-        [vmo, i]() -> bool { return vmo->Commit(i * kCommitLenA, kCommitLenA); });
+    tsA[i] = TestThread{[vmo, i]() -> bool { return vmo->Commit(i * kCommitLenA, kCommitLenA); }};
 
-    ASSERT_TRUE(tsA[i]->Start());
     ASSERT_TRUE(pager.WaitForPageRead(vmo, i * kCommitLenA, kCommitLenA, ZX_TIME_INFINITE));
   }
 
-  std::unique_ptr<TestThread> tsB[kNumPages / kCommitLenB];
+  std::array<TestThread, kNumPages / kCommitLenB> tsB;
   for (unsigned i = 0; i < std::size(tsB); i++) {
-    tsB[i] = std::make_unique<TestThread>(
-        [vmo, i]() -> bool { return vmo->Commit(i * kCommitLenB, kCommitLenB); });
+    tsB[i] = TestThread{[vmo, i]() -> bool { return vmo->Commit(i * kCommitLenB, kCommitLenB); }};
 
-    ASSERT_TRUE(tsB[i]->Start());
-    ASSERT_TRUE(tsB[i]->WaitForBlocked());
+    ASSERT_TRUE(tsB[i].WaitForBlocked());
   }
 
   for (unsigned i = 0; i < kNumPages / kSupplyLen; i++) {
@@ -1484,10 +1404,10 @@ TEST(Pager, OverlapCommitSupplyTest) {
   }
 
   for (unsigned i = 0; i < std::size(tsA); i++) {
-    ASSERT_TRUE(tsA[i]->Wait());
+    ASSERT_TRUE(tsA[i].Wait());
   }
   for (unsigned i = 0; i < std::size(tsB); i++) {
-    ASSERT_TRUE(tsB[i]->Wait());
+    ASSERT_TRUE(tsB[i].Wait());
   }
 }
 
@@ -1502,8 +1422,6 @@ TEST(Pager, MultisupplyCommitTest) {
   ASSERT_TRUE(pager.CreateVmo(kNumPages, &vmo));
 
   TestThread t([vmo]() -> bool { return vmo->Commit(0, kNumPages); });
-
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
 
@@ -1525,11 +1443,9 @@ TEST(Pager, MulticommitSupplyTest) {
   Vmo* vmo;
   ASSERT_TRUE(pager.CreateVmo(kNumCommits * kNumSupplies, &vmo));
 
-  std::unique_ptr<TestThread> ts[kNumCommits];
+  std::array<TestThread, kNumCommits> ts;
   for (unsigned i = 0; i < kNumCommits; i++) {
-    ts[i] = std::make_unique<TestThread>(
-        [vmo, i]() -> bool { return vmo->Commit(i * kNumSupplies, kNumSupplies); });
-    ASSERT_TRUE(ts[i]->Start());
+    ts[i] = TestThread{[vmo, i]() -> bool { return vmo->Commit(i * kNumSupplies, kNumSupplies); }};
     ASSERT_TRUE(pager.WaitForPageRead(vmo, i * kNumSupplies, kNumSupplies, ZX_TIME_INFINITE));
   }
 
@@ -1538,7 +1454,7 @@ TEST(Pager, MulticommitSupplyTest) {
   }
 
   for (unsigned i = 0; i < kNumCommits; i++) {
-    ASSERT_TRUE(ts[i]->Wait());
+    ASSERT_TRUE(ts[i].Wait());
   }
 }
 
@@ -1553,8 +1469,6 @@ TEST(Pager, CommitRedundantSupplyTest) {
   ASSERT_TRUE(pager.CreateVmo(kNumPages, &vmo));
 
   TestThread t([vmo]() -> bool { return vmo->Commit(0, kNumPages); });
-
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
 
@@ -1575,8 +1489,6 @@ TEST(Pager, ResizeCommitTest) {
   ASSERT_TRUE(pager.CreateVmoWithOptions(3, ZX_VMO_RESIZABLE, &vmo));
 
   TestThread t([vmo]() -> bool { return vmo->Commit(0, 3); });
-
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 3, ZX_TIME_INFINITE));
 
@@ -1609,8 +1521,6 @@ TEST(Pager, SuspendCommitTest) {
   ASSERT_TRUE(pager.CreateVmo(1, &vmo));
 
   TestThread t([vmo]() -> bool { return vmo->Commit(0, 1); });
-
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
 
@@ -2078,7 +1988,6 @@ VMO_VMAR_TEST(Pager, FailSinglePage) {
   ASSERT_TRUE(pager.CreateVmo(1, &vmo));
 
   TestThread t([vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); });
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
 
@@ -2106,7 +2015,6 @@ TEST(Pager, FailExactRange) {
   ASSERT_TRUE(pager.CreateVmo(kNumPages, &vmo));
 
   TestThread t([vmo]() -> bool { return vmo->Commit(0, kNumPages); });
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
 
@@ -2129,14 +2037,13 @@ TEST(Pager, FailMultipleCommits) {
   ASSERT_TRUE(pager.CreateVmo(kNumPages, &vmo));
 
   // Multiple threads requesting disjoint ranges.
-  std::unique_ptr<TestThread> threads[kNumPages];
+  std::array<TestThread, kNumPages> threads;
   for (uint64_t i = 0; i < kNumPages; i++) {
-    threads[i] = std::make_unique<TestThread>([vmo, i]() -> bool { return vmo->Commit(i, 1); });
-    ASSERT_TRUE(threads[i]->Start());
+    threads[i] = TestThread{[vmo, i]() -> bool { return vmo->Commit(i, 1); }};
   }
 
   for (uint64_t i = 0; i < kNumPages; i++) {
-    ASSERT_TRUE(threads[i]->WaitForBlocked());
+    ASSERT_TRUE(threads[i].WaitForBlocked());
     ASSERT_TRUE(pager.WaitForPageRead(vmo, i, 1, ZX_TIME_INFINITE));
   }
 
@@ -2144,7 +2051,7 @@ TEST(Pager, FailMultipleCommits) {
   ASSERT_TRUE(pager.FailPages(vmo, 0, kNumPages));
 
   for (uint64_t i = 0; i < kNumPages; i++) {
-    ASSERT_TRUE(threads[i]->WaitForFailure());
+    ASSERT_TRUE(threads[i].WaitForFailure());
   }
 
   uint64_t offset, length;
@@ -2152,13 +2059,11 @@ TEST(Pager, FailMultipleCommits) {
 
   // Multiple threads requesting the same range.
   for (uint64_t i = 0; i < kNumPages; i++) {
-    threads[i] =
-        std::make_unique<TestThread>([vmo]() -> bool { return vmo->Commit(0, kNumPages); });
-    ASSERT_TRUE(threads[i]->Start());
+    threads[i] = TestThread{[vmo]() -> bool { return vmo->Commit(0, kNumPages); }};
   }
 
   for (uint64_t i = 0; i < kNumPages; i++) {
-    ASSERT_TRUE(threads[i]->WaitForBlocked());
+    ASSERT_TRUE(threads[i].WaitForBlocked());
   }
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
@@ -2171,7 +2076,7 @@ TEST(Pager, FailMultipleCommits) {
   ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
 
   for (uint64_t i = 0; i < kNumPages; i++) {
-    ASSERT_TRUE(threads[i]->WaitForFailure());
+    ASSERT_TRUE(threads[i].WaitForFailure());
   }
 
   ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
@@ -2188,9 +2093,6 @@ TEST(Pager, FailMultipleVmos) {
 
   Vmo* vmo2;
   ASSERT_TRUE(pager.CreateVmo(1, &vmo2));
-  TestThread t2([vmo2]() -> bool { return vmo2->Commit(0, 1); });
-
-  ASSERT_TRUE(t1.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo1, 0, 1, ZX_TIME_INFINITE));
 
@@ -2198,7 +2100,7 @@ TEST(Pager, FailMultipleVmos) {
   // No page requests for vmo2 yet.
   ASSERT_FALSE(pager.GetPageReadRequest(vmo2, 0, &offset, &length));
 
-  ASSERT_TRUE(t2.Start());
+  TestThread t2([vmo2]() -> bool { return vmo2->Commit(0, 1); });
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo2, 0, 1, ZX_TIME_INFINITE));
 
@@ -2229,18 +2131,14 @@ TEST(Pager, FailOverlappingRangeCommit) {
 
   // End of the request range overlaps with the failed range.
   TestThread t1([vmo]() -> bool { return vmo->Commit(0, 2); });
-  // The start of the request range overlaps with the failed range.
-  TestThread t2([vmo]() -> bool { return vmo->Commit(9, 2); });
-  // The entire request range overlaps with the failed range.
-  TestThread t3([vmo]() -> bool { return vmo->Commit(5, 2); });
-
-  ASSERT_TRUE(t1.Start());
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 2, ZX_TIME_INFINITE));
 
-  ASSERT_TRUE(t2.Start());
+  // The start of the request range overlaps with the failed range.
+  TestThread t2([vmo]() -> bool { return vmo->Commit(9, 2); });
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 9, 2, ZX_TIME_INFINITE));
 
-  ASSERT_TRUE(t3.Start());
+  // The entire request range overlaps with the failed range.
+  TestThread t3([vmo]() -> bool { return vmo->Commit(5, 2); });
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 5, 2, ZX_TIME_INFINITE));
 
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
@@ -2275,18 +2173,14 @@ TEST(Pager, FailOverlappingRangeRead) {
 
   // End of the request range overlaps with the failed range.
   TestThread t1([read_helper]() -> bool { return read_helper(0, 2); });
-  // The start of the request range overlaps with the failed range.
-  TestThread t2([read_helper]() -> bool { return read_helper(9, 2); });
-  // The entire request range overlaps with the failed range.
-  TestThread t3([read_helper]() -> bool { return read_helper(5, 2); });
-
-  ASSERT_TRUE(t1.Start());
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 2, ZX_TIME_INFINITE));
 
-  ASSERT_TRUE(t2.Start());
+  // The start of the request range overlaps with the failed range.
+  TestThread t2([read_helper]() -> bool { return read_helper(9, 2); });
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 9, 2, ZX_TIME_INFINITE));
 
-  ASSERT_TRUE(t3.Start());
+  // The entire request range overlaps with the failed range.
+  TestThread t3([read_helper]() -> bool { return read_helper(5, 2); });
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 5, 2, ZX_TIME_INFINITE));
 
   ASSERT_TRUE(pager.FailPages(vmo, 1, 9));
@@ -2315,7 +2209,6 @@ TEST(Pager, FailRedundant) {
   ASSERT_TRUE(pager.CreateVmo(kNumPages, &vmo));
 
   TestThread t([vmo]() -> bool { return vmo->Commit(0, kNumPages); });
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
 
@@ -2341,7 +2234,6 @@ TEST(Pager, FailAfterDetach) {
   ASSERT_TRUE(pager.CreateVmo(kNumPages, &vmo));
 
   TestThread t([vmo]() -> bool { return vmo->Commit(0, kNumPages); });
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
 
@@ -2370,7 +2262,6 @@ TEST(Pager, FailEarlyWake) {
   ASSERT_TRUE(pager.StartTaggedPageFaultHandler());
 
   TestThread t([vmo]() -> bool { return vmo->CheckVmo(0, 3); });
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(t.WaitForBlocked());
 
@@ -2403,12 +2294,10 @@ TEST(Pager, FailOverlapRequest) {
   ASSERT_TRUE(pager.CreateVmo(4, &vmo));
 
   TestThread t1([vmo]() -> bool { return vmo->CheckVmo(0, 4); });
-  ASSERT_TRUE(t1.Start());
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 4, ZX_TIME_INFINITE));
 
   // Start another read, this one should be considered overlapping and not generate a request.
   TestThread t2([vmo]() -> bool { return vmo->CheckVmo(1, 1); });
-  ASSERT_TRUE(t2.Start());
   ASSERT_TRUE(t2.WaitForBlocked());
   uint64_t offset, length;
   ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
@@ -2473,7 +2362,6 @@ TEST(Pager, SupplyAfterFail) {
   ASSERT_TRUE(pager.CreateVmo(kNumPages, &vmo));
 
   TestThread t1([vmo]() -> bool { return vmo->Commit(0, kNumPages); });
-  ASSERT_TRUE(t1.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
 
@@ -2485,7 +2373,6 @@ TEST(Pager, SupplyAfterFail) {
 
   // Try to COMMIT the failed range again.
   TestThread t2([vmo]() -> bool { return vmo->Commit(0, kNumPages); });
-  ASSERT_TRUE(t2.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
 
@@ -2517,6 +2404,7 @@ TEST(Pager, FailErrorCode) {
                                           kNumPages * zx_system_get_page_size(), nullptr, 0);
       return (status_commit == ZX_OK);
     });
+    ASSERT_TRUE(t_commit.WaitForBlocked());
 
     zx_status_t status_read;
     TestThread t_read([vmo, &status_read]() -> bool {
@@ -2539,11 +2427,8 @@ TEST(Pager, FailErrorCode) {
       status_read = vmo->vmo().read(reinterpret_cast<void*>(buf), 0, len);
       return (status_read == ZX_OK);
     });
-
-    ASSERT_TRUE(t_commit.Start());
-    ASSERT_TRUE(t_commit.WaitForBlocked());
-    ASSERT_TRUE(t_read.Start());
     ASSERT_TRUE(t_read.WaitForBlocked());
+
     ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
 
     // Fail with a specific valid error code.
@@ -2602,7 +2487,6 @@ TEST(Pager, ResizeBlockedPin) {
   });
 
   // Wait till the userpager gets the request.
-  ASSERT_TRUE(pin_thread.Start());
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 1, 1, ZX_TIME_INFINITE));
 
   // Resize the VMO down such that the pin request is completely out of bounds. This should succeed
@@ -2803,8 +2687,6 @@ TEST(Pager, CloneCommitSingleBatch) {
 
   TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
 
-  ASSERT_TRUE(t.Start());
-
   // Committing the clone should generate a batch request for pages [0, kNumPages).
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, kNumPages));
@@ -2833,12 +2715,10 @@ TEST(Pager, CloneCommitTwoBatches) {
   auto clone = vmo->Clone();
   ASSERT_NOT_NULL(clone);
 
-  TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
-
   // Populate pages 2 in the parent, so it's already present before committing the clone.
   ASSERT_TRUE(pager.SupplyPages(vmo, 2, 1));
 
-  ASSERT_TRUE(t.Start());
+  TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
 
   // Batch request for pages [0, 2).
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 2, ZX_TIME_INFINITE));
@@ -2872,13 +2752,11 @@ TEST(Pager, CloneCommitMultipleBatches) {
   auto clone = vmo->Clone();
   ASSERT_NOT_NULL(clone);
 
-  TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
-
   // Populate pages 2 and 5 in the parent, so that the commit gets split up into 3 batch requests.
   ASSERT_TRUE(pager.SupplyPages(vmo, 2, 1));
   ASSERT_TRUE(pager.SupplyPages(vmo, 5, 1));
 
-  ASSERT_TRUE(t.Start());
+  TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
 
   // Batch request for pages [0, 2).
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 2, ZX_TIME_INFINITE));
@@ -2916,8 +2794,6 @@ TEST(Pager, CloneCommitRandomBatches) {
   auto clone = vmo->Clone();
   ASSERT_NOT_NULL(clone);
 
-  TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
-
   // Populate around 25% of the parent's pages.
   std::vector<uint64_t> populated_offsets;
   for (uint64_t i = 0; i < kNumPages; i++) {
@@ -2928,7 +2804,7 @@ TEST(Pager, CloneCommitRandomBatches) {
     populated_offsets.push_back(i);
   }
 
-  ASSERT_TRUE(t.Start());
+  TestThread t([clone = clone.get()]() -> bool { return clone->Commit(0, kNumPages); });
 
   uint64_t prev_offset = 0;
   for (uint64_t offset : populated_offsets) {
@@ -2968,7 +2844,6 @@ TEST(Pager, EvictionHintAlwaysNeed) {
     return vmo->vmo().op_range(ZX_VMO_OP_ALWAYS_NEED, 10 * zx_system_get_page_size(),
                                5 * zx_system_get_page_size(), nullptr, 0) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   // Verify read requests for pages [10,15).
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 10, 5, ZX_TIME_INFINITE));
@@ -3000,7 +2875,6 @@ TEST(Pager, EvictionHintsOpRange) {
     return vmo->vmo().op_range(ZX_VMO_OP_ALWAYS_NEED, 15 * zx_system_get_page_size() - 8u, 16u,
                                nullptr, 0) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   // We should see read requests for pages 14 and 15.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 14, 2, ZX_TIME_INFINITE));
@@ -3057,7 +2931,6 @@ TEST(Pager, EvictionHintsWithClones) {
     return clone->vmo().op_range(ZX_VMO_OP_ALWAYS_NEED, 23 * zx_system_get_page_size(),
                                  4 * zx_system_get_page_size(), nullptr, 0) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   // Verify read requests for all pages in the range [23,27) except the forked page 25.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 23, 2, ZX_TIME_INFINITE));
@@ -3081,7 +2954,6 @@ TEST(Pager, EvictionHintsWithClones) {
     return clone->vmo().op_range(ZX_VMO_OP_ALWAYS_NEED, 29 * zx_system_get_page_size(),
                                  3 * zx_system_get_page_size(), nullptr, 0) == ZX_OK;
   });
-  ASSERT_TRUE(t2.Start());
 
   // We should see read requests only for pages 29 and 31. Page 30 has been forked.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 29, 1, ZX_TIME_INFINITE));
@@ -3120,7 +2992,6 @@ TEST(Pager, EvictionHintsWithResize) {
     return vmo->vmo().op_range(ZX_VMO_OP_ALWAYS_NEED, 10 * zx_system_get_page_size(),
                                10 * zx_system_get_page_size(), nullptr, 0) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   // Supply a couple of pages, and then resize down across the hinted range, cutting it short.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 10, 10, ZX_TIME_INFINITE));
@@ -3181,7 +3052,6 @@ TEST(Pager, EvictionHintsVmar) {
   TestThread t1([&vmar, base_addr, kVmoSize]() -> bool {
     return vmar.op_range(ZX_VMAR_OP_ALWAYS_NEED, base_addr, 3 * kVmoSize, nullptr, 0) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   // We should see page requests for both VMOs, however we do not know if the pages we marked
   // DONT_NEED got evicted or not. As such there are three page request outcomes we might see
@@ -3277,7 +3147,6 @@ TEST(Pager, EvictionHintsNestedVmar) {
   TestThread t1([&vmar, base_addr, kVmoSize]() -> bool {
     return vmar.op_range(ZX_VMAR_OP_ALWAYS_NEED, base_addr, 2 * kVmoSize, nullptr, 0) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   // We should see page requests for both VMOs.
   ASSERT_TRUE(pager.WaitForPageRead(vmo1, 0, 1, ZX_TIME_INFINITE));
@@ -3353,7 +3222,6 @@ TEST(Pager, EvictionHintsCloneVmar) {
     return vmar.op_range(ZX_VMAR_OP_ALWAYS_NEED, base_addr + zx_system_get_page_size(),
                          2 * zx_system_get_page_size(), nullptr, 0) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   // We should see page requests for the root VMO only for pages that were not forked.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 2, 1, ZX_TIME_INFINITE));
@@ -3462,7 +3330,6 @@ TEST(Pager, OpCommitVmar) {
   TestThread t1([&vmar, base_addr, kVmoSize]() -> bool {
     return vmar.op_range(ZX_VMAR_OP_COMMIT, base_addr, 3 * kVmoSize, nullptr, 0) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   // We should see page requests for both VMOs.
   ASSERT_TRUE(pager.WaitForPageRead(vmo1, 0, 1, ZX_TIME_INFINITE));
@@ -3518,7 +3385,6 @@ TEST(Pager, OpCommitCloneVmar) {
     return vmar.op_range(ZX_VMAR_OP_COMMIT, base_addr + zx_system_get_page_size(),
                          2 * zx_system_get_page_size(), nullptr, 0) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   // We should see page requests for the root VMO only for pages that were not forked.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 2, 1, ZX_TIME_INFINITE));
@@ -3557,7 +3423,12 @@ TEST(Pager, RacyPortDequeue) {
     zx_handle_t vmo;
     ASSERT_OK(zx_pager_create_vmo(pager, 0, port, 0, zx_system_get_page_size(), &vmo));
 
+    // Destroy the vmo so that the complete packet is queued, and the page source is closed.
+    ASSERT_OK(zx_handle_close(vmo));
+
+    // Start both the threads.
     std::atomic<bool> ready = false;
+
     TestThread t1([pager, &ready]() -> bool {
       while (!ready) {
         arch::Yield();
@@ -3577,13 +3448,6 @@ TEST(Pager, RacyPortDequeue) {
       // port during pager destruction.
       return status == ZX_OK || status == ZX_ERR_TIMED_OUT;
     });
-
-    // Destroy the vmo so that the complete packet is queued, and the page source is closed.
-    ASSERT_OK(zx_handle_close(vmo));
-
-    // Start both the threads.
-    ASSERT_TRUE(t1.Start());
-    ASSERT_TRUE(t2.Start());
 
     // Try to race the pager destruction with the port dequeue.
     ready = true;
@@ -3610,7 +3474,6 @@ TEST(Pager, PresentPageSplitsRange) {
   ASSERT_TRUE(pager.SupplyPages(vmo, kSuppliedPageIndex, 1));
 
   TestThread t([vmo]() -> bool { return vmo->Commit(0, kNumPages); });
-  ASSERT_TRUE(t.Start());
 
   // Expect the first request to be the lower half of the VMO.
   ASSERT_TRUE(t.WaitForBlocked());
@@ -3649,7 +3512,6 @@ TEST(Pager, PageRequestBatchingChecksAncestorPages) {
     return status == ZX_OK;
   });
 
-  ASSERT_TRUE(t1.Start());
   ASSERT_TRUE(pager.SupplyPages(root_vmo, 1, 2));
   ASSERT_TRUE(t1.Wait());
 
@@ -3665,7 +3527,6 @@ TEST(Pager, PageRequestBatchingChecksAncestorPages) {
     return status == ZX_OK;
   });
 
-  ASSERT_TRUE(t2.Start());
   ASSERT_TRUE(pager.SupplyPages(root_vmo, 5, 3));
   ASSERT_TRUE(t2.Wait());
 
@@ -3699,8 +3560,6 @@ TEST(Pager, PageRequestBatchingChecksAncestorPages) {
 
     return true;
   });
-
-  ASSERT_TRUE(t3.Start());
 
   // Expect and supply page requests for page ranges [0, 1) and [3, 5).
   ASSERT_TRUE(pager.WaitForPageRead(root_vmo, 0, 1, ZX_TIME_INFINITE));
@@ -3782,8 +3641,6 @@ TEST(Pager, EarlyWakeOnSupply) {
                            kNumPages * zx_system_get_page_size()) == ZX_OK;
   });
 
-  ASSERT_TRUE(t.Start());
-
   // Expect a request for all the pages.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, kStartOffset, kNumPages, ZX_TIME_INFINITE));
 
@@ -3817,8 +3674,6 @@ TEST(Pager, EarlyWakeNonLinearSupply) {
   TestThread t([&vmo, &data] {
     return vmo->vmo().read(data.data(), 0, kNumPages * zx_system_get_page_size()) == ZX_OK;
   });
-
-  ASSERT_TRUE(t.Start());
 
   // Expect a request for all the pages.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
@@ -3868,28 +3723,29 @@ TEST(Pager, EarlyWakeOverlappingRequests) {
   // actually be changed arbitrarily, as the test code below hard codes various interesting values
   // and so while the test would not 'break', it would lose a lot of the desired coverage.
   struct {
+    void StartThread(Vmo* vmo) {
+      thread = TestThread{[this, vmo, page_size = zx_system_get_page_size()] -> bool {
+        return vmo->vmo().read(data.data(), start * page_size, (end - start) * page_size) == ZX_OK;
+      }};
+    }
+
     const uint64_t start;
     const uint64_t end;
     std::vector<uint8_t> data;
-    std::optional<TestThread> thread;
+    TestThread thread;
   } requests[] = {{0, 92}, {16, 42}, {0, 32}, {48, 64}, {82, 128}};
   std::vector<uint8_t> expected(kVmoSize * zx_system_get_page_size(), 0);
   vmo->GenerateBufferContents(expected.data(), kVmoSize, 0);
   for (auto& req : requests) {
     req.data.resize((req.end - req.start) * zx_system_get_page_size(), 0);
-    fit::function<bool()> start_method = [request = &req, &vmo] {
-      return vmo->vmo().read(request->data.data(), request->start * zx_system_get_page_size(),
-                             (request->end - request->start) * zx_system_get_page_size()) == ZX_OK;
-    };
-    req.thread.emplace(std::move(start_method));
   }
   // Start the first request and wait for it to generate the page request.
-  ASSERT_TRUE(requests[0].thread->Start());
+  requests[0].StartThread(vmo);
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, requests[0].end - requests[0].start, ZX_TIME_INFINITE));
 
   // Start all the other requests, should not see any additional page requests.
-  for (size_t i = 1; i < sizeof(requests) / sizeof(requests[0]); i++) {
-    ASSERT_TRUE(requests[i].thread->Start());
+  for (size_t i = 1; i < std::size(requests); i++) {
+    requests[i].StartThread(vmo);
   }
   {
     // No more requests.
@@ -3906,9 +3762,9 @@ TEST(Pager, EarlyWakeOverlappingRequests) {
                   (std::min(max_page, req.end) - req.start) * zx_system_get_page_size());
       // If the whole range has been supplied, also check that the thread has completed, unless we
       // already checked.
-      if (max_page >= req.end && req.thread.has_value()) {
-        ASSERT_TRUE(req.thread->Wait());
-        req.thread.reset();
+      if (max_page >= req.end && req.thread.Started()) {
+        ASSERT_TRUE(req.thread.Wait());
+        req.thread = {};
       }
     }
   };
@@ -3960,8 +3816,8 @@ TEST(Pager, EarlyWakeOverlappingRequests) {
   // received by the page fault handler we started previously. What we can do instead is expect that
   // any thread that did not complete, should end up waiting for a page request.
   for (auto& req : requests) {
-    if (req.thread.has_value()) {
-      ASSERT_TRUE(req.thread->WaitForBlocked());
+    if (req.thread.Started()) {
+      ASSERT_TRUE(req.thread.WaitForBlocked());
     }
   }
 
@@ -3986,8 +3842,6 @@ TEST(Pager, EarlyWakeWithResize) {
   TestThread t([&vmo, &data] {
     return vmo->vmo().read(data.data(), 0, kNumPages * zx_system_get_page_size()) == ZX_OK;
   });
-
-  ASSERT_TRUE(t.Start());
 
   // Expect a request for all the pages.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
@@ -4032,13 +3886,12 @@ TEST(Pager, EarlyWakeCloneRace) {
   vmo->GenerateBufferContents(expected.data(), kNumPages, 0);
   std::vector<uint8_t> data(kNumPages * zx_system_get_page_size(), 0);
 
+  // Before starting the test thread, supply an initial page in the middle of the range.
+  ASSERT_TRUE(pager.SupplyPages(vmo, kMiddlePage, 1));
+
   TestThread t([&clone, &data] {
     return clone->vmo().read(data.data(), 0, kNumPages * zx_system_get_page_size()) == ZX_OK;
   });
-
-  // Before starting the test thread, supply an initial page in the middle of the range.
-  ASSERT_TRUE(pager.SupplyPages(vmo, kMiddlePage, 1));
-  ASSERT_TRUE(t.Start());
 
   // Expect to see a request just for the first empty run.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kMiddlePage, ZX_TIME_INFINITE));
@@ -4088,7 +3941,6 @@ TEST(Pager, Prefetch) {
     ASSERT_TRUE(pager.CreateVmo(1, &root_vmo));
 
     TestThread t([&root_vmo] { return root_vmo->Prefetch(0, 1); });
-    ASSERT_TRUE(t.Start());
 
     EXPECT_TRUE(pager.WaitForPageRead(root_vmo, 0, 1, ZX_TIME_INFINITE));
     EXPECT_TRUE(pager.SupplyPages(root_vmo, 0, 1));
@@ -4104,7 +3956,6 @@ TEST(Pager, Prefetch) {
     ASSERT_NOT_NULL(slice);
 
     TestThread t([&slice] { return slice->Prefetch(0, 1); });
-    ASSERT_TRUE(t.Start());
 
     EXPECT_TRUE(pager.WaitForPageRead(root_vmo, 1, 1, ZX_TIME_INFINITE));
     EXPECT_TRUE(pager.SupplyPages(root_vmo, 1, 1));
@@ -4124,7 +3975,6 @@ TEST(Pager, Prefetch) {
       // Now prefetch the entire clone.
       return clone->Prefetch(0, 2);
     });
-    ASSERT_TRUE(t.Start());
 
     // Should expect a read for the copy-on-write page first.
     EXPECT_TRUE(pager.WaitForPageRead(root_vmo, 0, 1, ZX_TIME_INFINITE));
@@ -4174,8 +4024,6 @@ TEST(Pager, SuspendInKernelTest) {
     }
     return true;
   });
-
-  ASSERT_TRUE(t.Start());
 
   // Wait for the page request and verify that the thread is blocked.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
@@ -4257,8 +4105,6 @@ TEST(Pager, SuspendInKernelCaptureFaultsTest) {
     }
     return true;
   });
-
-  ASSERT_TRUE(t.Start());
 
   // Wait for the page request and verify that the thread is blocked.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
@@ -4645,7 +4491,6 @@ TEST(Pager, DetachSiblingRace) {
         (void)val;
         return true;
       });
-      ASSERT_TRUE(thread.Start());
       ASSERT_TRUE(thread.WaitForCrash(c2->base_addr() + target_offset, ZX_ERR_BAD_STATE),
                   "c2 did not crash");
     }
@@ -4658,7 +4503,6 @@ TEST(Pager, DetachSiblingRace) {
         (void)val;
         return true;
       });
-      ASSERT_TRUE(thread.Start());
       bool crashed = thread.WaitForCrash(c0->base_addr() + target_offset, ZX_ERR_BAD_STATE);
       if (!crashed) {
         FAIL("Bug reproduced: c0 remained mapped after detach (iteration %d)", i);

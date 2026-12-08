@@ -6,33 +6,49 @@
 #define ZIRCON_SYSTEM_UTEST_CORE_PAGER_TEST_THREAD_H_
 
 #include <lib/fit/function.h>
-#include <lib/sync/completion.h>
-#include <lib/zx/channel.h>
-#include <lib/zx/suspend_token.h>
 #include <lib/zx/thread.h>
-#include <threads.h>
-#include <zircon/syscalls/exception.h>
-#include <zircon/types.h>
 
-#include <zxtest/zxtest.h>
+#include <concepts>
+#include <cstdint>
+#include <memory>
+#include <type_traits>
+#include <utility>
 
 namespace pager_tests {
 
-// Class which executes the specified function on a test thread.
+// Class which executes the specified function on a test thread.  It is
+// default-constructible and movable, but the only valid uses on a
+// default-constructed object are move-assignment and Started().
 class TestThread {
  public:
+  TestThread();
+  TestThread(TestThread&&) noexcept;
+  TestThread& operator=(TestThread&&) noexcept;
+
+  explicit TestThread(std::invocable<> auto&& fn)
+    requires(std::is_void_v<std::invoke_result_t<std::decay_t<decltype(fn)>>>)
+      : TestThread([fn = std::forward<decltype(fn)>(fn)] mutable -> bool {
+          std::move(fn)();
+          return true;
+        }) {}
+
   explicit TestThread(fit::function<bool()> fn);
+
   ~TestThread();
 
-  // Starts the test thread's execution.
-  bool Start();
+  // Returns false only if default-constructed.
+  bool Started() const { return thread_ != nullptr; }
+
   // Block until the test thread successfully terminates.
   bool Wait();
+
   // Block until the test thread terminates with a validation error.
   bool WaitForFailure();
+
   // Block until the test thread crashes due to an access to |crash_addr|. The exception report's
   // |synth_code| field should be set to |error_status|.
   bool WaitForCrash(uintptr_t crash_addr, zx_status_t error_status);
+
   // Block until the test thread crashes for any reason.
   bool WaitForAnyCrash();
 
@@ -40,52 +56,31 @@ class TestThread {
   // NOTE: It is only valid to call this in an environment where there is no interference from an
   // external pager. More specifically, if the test is meant to be run as a component, the caller
   // cannot rely on a true return value since the thread might be blocked against a system pager.
-  bool WaitForBlocked() { return WaitForBlockedOnPager(zx_thread_); }
-  // Block until the thread terminates.
-  bool WaitForTerm() {
-    return zx_thread_.wait_one(ZX_TASK_TERMINATED, zx::time::infinite(), nullptr) == ZX_OK;
-  }
+  bool WaitForBlocked();
+
   // Wait until the thread suspends.
-  bool WaitForSuspend() {
-    return zx_thread_.wait_one(ZX_THREAD_SUSPENDED, zx::time::infinite(), nullptr) == ZX_OK;
-  }
+  bool WaitForSuspend();
 
   // Issue a suspend without waiting for it to complete.
-  void Suspend() { ASSERT_EQ(zx_thread_.suspend(&suspend_token_), ZX_OK); }
+  void Suspend();
+
   // Issue a suspend and wait until the thread successfully suspends.
-  void SuspendSync() {
-    ASSERT_EQ(zx_thread_.suspend(&suspend_token_), ZX_OK);
+  void SuspendSync();
 
-    zx_signals_t observed = 0u;
-    ASSERT_EQ(zx_thread_.wait_one(ZX_THREAD_SUSPENDED, zx::time::infinite(), &observed), ZX_OK);
-  }
+  // Resume after Suspend() or SuspendSync().
+  void Resume();
 
-  void Resume() { suspend_token_.reset(); }
-
-  void Run();
-
-  static bool WaitForBlockedOnPager(zx::thread& thread);
+  // Wait (poll) for the thread to be blocked on a user pager.  This fails if
+  // the thread dies or is suspended, so it must not be used while some other
+  // party might resume a suspended thread.
+  static bool WaitForBlockedOnPager(zx::unowned_thread thread);
 
  private:
-  enum class ExpectStatus {
-    Success,
-    Failure,
-    Crash,
-  };
-  bool Wait(ExpectStatus expect, std::optional<std::pair<uintptr_t, zx_status_t>> crash_info);
-  void PrintDebugInfo(const zx_exception_report_t& report);
+  class Thread;
 
-  const fit::function<bool()> fn_;
+  bool ExpectStarted() const;
 
-  thrd_t thrd_ = 0;
-  zx::thread zx_thread_;
-  zx::channel exception_channel_;
-  bool success_ = false;
-
-  zx::suspend_token suspend_token_;
-
-  // Makes sure that everything is set up before starting the actual test function.
-  sync_completion_t startup_sync_;
+  std::unique_ptr<Thread> thread_;
 };
 
 }  // namespace pager_tests

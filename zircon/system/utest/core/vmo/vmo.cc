@@ -38,9 +38,9 @@
 #include <mini-process/mini-process.h>
 #include <zxtest/zxtest.h>
 
+#include "../pager/test_thread.h"
+#include "../pager/userpager.h"
 #include "helpers.h"
-#include "test_thread.h"
-#include "userpager.h"
 
 namespace {
 
@@ -3399,7 +3399,6 @@ TEST(VmoTestCase, UnmapLoanedcontiguousWhileFaulting) {
     });
 
     // Start the thread and then remove the mapping.
-    ASSERT_TRUE(t.Start());
     while (!running) {
       arch::Yield();
     }

@@ -15,9 +15,9 @@
 #include <zxtest/zxtest.h>
 
 #include "../needs-next.h"
+#include "../pager/test_thread.h"
+#include "../pager/userpager.h"
 #include "../vmo/helpers.h"
-#include "test_thread.h"
-#include "userpager.h"
 
 NEEDS_NEXT_SYSCALL(zx_pager_query_dirty_ranges);
 
@@ -62,8 +62,9 @@ class ThreadedPagePinner {
     offset_ = offset;
     amt_ = amt;
 
-    thread_state_ = thread_.Start() ? ThreadState::kStarted : ThreadState::kFailedToStart;
-    return (thread_state_ == ThreadState::kStarted);
+    thread_ = pager_tests::TestThread{[this] -> bool { return ThreadMain(); }};
+    thread_state_ = ThreadState::kStarted;
+    return true;
   }
 
   bool WaitForPin() {
@@ -112,19 +113,14 @@ class ThreadedPagePinner {
     kInitial,
     kStarted,
     kCompleted,
-    kFailedToStart,
   };
 
   ThreadedPagePinner(zx::iommu iommu, zx::bti bti)
-      : thread_{[this]() { return ThreadMain(); }},
-        iommu_{std::move(iommu)},
-        bti_{std::move(bti)} {}
+      : iommu_{std::move(iommu)}, bti_{std::move(bti)} {}
 
   ~ThreadedPagePinner() {
-    // IF the thread has started, but has not been waited on, wait for it to finish now.
-    if (thread_state_ == ThreadState::kStarted) {
-      ZX_ASSERT(thread_.WaitForTerm());
-    }
+    // Make sure the thread is no longer using any members.
+    thread_ = {};
 
     // If we successfully pinned our memory, unpin it before we close the PMT handle.
     if (pmt_) {
@@ -176,7 +172,6 @@ VMO_VMAR_TEST(PagerWriteback, SimpleTrapDirty) {
   ASSERT_TRUE(pager.CreateVmoWithOptions(1, ZX_VMO_TRAP_DIRTY, &vmo));
 
   TestThread t1([vmo, check_vmar]() -> bool { return check_buffer(vmo, 0, 1, check_vmar); });
-  ASSERT_TRUE(t1.Start());
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
 
   // Supply the page first and then attempt to write to it.
@@ -192,7 +187,6 @@ VMO_VMAR_TEST(PagerWriteback, SimpleTrapDirty) {
     expected[0] = data;
     return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK;
   });
-  ASSERT_TRUE(t2.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
 
@@ -299,7 +293,6 @@ TEST(PagerWriteback, DirtyRequestsOnVmoWrite) {
     return vmo->vmo().write(kZeroFill.data(), 11 * zx_system_get_page_size(),
                             kZeroFill.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   for (uint64_t i = 0; i < kNumPages / 2; i += 2) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, i, 1, ZX_TIME_INFINITE));
@@ -375,8 +368,6 @@ TEST(PagerWriteback, DirtyRequestsViaMapping) {
     zx::vmar::root_self()->unmap(ptr, kNumPages * zx_system_get_page_size());
   });
 
-  ASSERT_TRUE(t.Start());
-
   for (uint64_t i = 0; i < kNumPages / 2; i += 2) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, i, 1, ZX_TIME_INFINITE));
     ASSERT_TRUE(pager.DirtyPages(vmo, i, 1));
@@ -437,8 +428,6 @@ TEST(PagerWriteback, NoDirtyRequestsOnRead) {
     // Cleanup the mapping we created.
     zx::vmar::root_self()->unmap(ptr, kNumPages * zx_system_get_page_size());
   });
-
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, kNumPages));
@@ -503,8 +492,6 @@ TEST(PagerWriteback, DirtyRequestsRepeatedWrites) {
     zx::vmar::root_self()->unmap(ptr, zx_system_get_page_size());
   });
 
-  ASSERT_TRUE(t1.Start());
-
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
 
@@ -522,8 +509,6 @@ TEST(PagerWriteback, DirtyRequestsRepeatedWrites) {
     *reinterpret_cast<uint8_t*>(ptr) = data;
     return true;
   });
-
-  ASSERT_TRUE(t2.Start());
 
   // No more requests seen.
   uint64_t offset, length;
@@ -572,8 +557,6 @@ TEST(PagerWriteback, DirtyRequestsOnWriteAfterRead) {
     zx::vmar::root_self()->unmap(ptr, zx_system_get_page_size());
   });
 
-  ASSERT_TRUE(t1.Start());
-
   // No read or dirty requests.
   uint64_t offset, length;
   ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
@@ -588,8 +571,6 @@ TEST(PagerWriteback, DirtyRequestsOnWriteAfterRead) {
     *reinterpret_cast<uint8_t*>(ptr) = data;
     return true;
   });
-
-  ASSERT_TRUE(t2.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
@@ -629,7 +610,6 @@ TEST(PagerWriteback, NoDirtyRequestsForClones) {
     const auto kFillData = vmo_test::TestFillPages<kNumPages, 0xc>();
     return vmo_clone->vmo().write(kFillData.data(), 0, kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   // Writing the pages in the clone should trigger faults in the parent.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
@@ -658,7 +638,6 @@ TEST(PagerWriteback, NoDirtyRequestsForClones) {
     const auto kFillData = vmo_test::TestFillPages<kNumPages, 0xd>();
     return vmo->vmo().write(kFillData.data(), 0, kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t2.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, kNumPages, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.DirtyPages(vmo, 0, kNumPages));
@@ -714,7 +693,6 @@ TEST(PagerWriteback, DirtyRequestsOverlap) {
     return vmo->vmo().write(kFillData.data(), 4 * zx_system_get_page_size(),
                             kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 4, 5, ZX_TIME_INFINITE));
 
@@ -729,7 +707,6 @@ TEST(PagerWriteback, DirtyRequestsOverlap) {
     return vmo->vmo().write(kFillData.data(), 2 * zx_system_get_page_size(),
                             kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t2.Start());
 
   // We should only see a request for the non-overlapping portion.
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 2, 2, ZX_TIME_INFINITE));
@@ -760,7 +737,6 @@ TEST(PagerWriteback, DirtyRequestsOverlap) {
     return vmo->vmo().write(kFillData.data(), 11 * zx_system_get_page_size(),
                             kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t3.Start());
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 11, 5, ZX_TIME_INFINITE));
 
   TestThread t4([vmo, &expected]() -> bool {
@@ -770,7 +746,6 @@ TEST(PagerWriteback, DirtyRequestsOverlap) {
     return vmo->vmo().write(kFillData.data(), 15 * zx_system_get_page_size(),
                             kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t4.Start());
   ASSERT_TRUE(t4.WaitForBlocked());
 
   // No remaining requests.
@@ -841,7 +816,6 @@ TEST(PagerWriteback, DirtyRequestsRandomOffsets) {
     const auto kFillData = vmo_test::TestFillPages<kNumPages>();
     return vmo->vmo().write(kFillData.data(), 0, kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   uint64_t clean_start = 0;
   uint64_t clean_len = 0;
@@ -942,8 +916,6 @@ TEST(PagerWriteback, FailDirtyRequests) {
     zx::vmar::root_self()->unmap(ptr, zx_system_get_page_size());
   });
 
-  ASSERT_TRUE(t1.Start());
-
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.FailPages(vmo, 0, 1));
 
@@ -959,8 +931,6 @@ TEST(PagerWriteback, FailDirtyRequests) {
     // Write page 1.
     return vmo->vmo().write(&data, zx_system_get_page_size(), sizeof(data)) == ZX_OK;
   });
-
-  ASSERT_TRUE(t2.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.FailPages(vmo, 1, 1));
@@ -1012,7 +982,6 @@ TEST(PagerWriteback, DirtyRequestsForZeroPages) {
     expected[0] = data;
     return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
 
@@ -1048,8 +1017,6 @@ TEST(PagerWriteback, DirtyRequestsForZeroPages) {
     expected[zx_system_get_page_size()] = data;
     return true;
   });
-
-  ASSERT_TRUE(t2.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 1, ZX_TIME_INFINITE));
 
@@ -1161,7 +1128,6 @@ TEST(PagerWriteback, FailDirtyRequestsForZeroPages) {
     uint8_t data = 0xaa;
     return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
 
@@ -1215,8 +1181,6 @@ TEST(PagerWriteback, DirtyRequestsForZeroRanges) {
     return vmo->vmo().write(data.data(), 0, 2 * zx_system_get_page_size()) == ZX_OK;
   });
 
-  ASSERT_TRUE(t1.Start());
-
   // We should see a dirty request for the range [0, 2). Verifies that the range is extended to
   // include another marker.
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 2, ZX_TIME_INFINITE));
@@ -1240,8 +1204,6 @@ TEST(PagerWriteback, DirtyRequestsForZeroRanges) {
     return vmo->vmo().write(data.data(), 2 * zx_system_get_page_size(),
                             2 * zx_system_get_page_size()) == ZX_OK;
   });
-
-  ASSERT_TRUE(t2.Start());
 
   // We should see a dirty request for the range [2, 4). Verifies that the range is extended to
   // include a non-zero clean page.
@@ -1272,8 +1234,6 @@ TEST(PagerWriteback, DirtyRequestsForZeroRanges) {
     return vmo->vmo().write(data.data(), 4 * zx_system_get_page_size(),
                             len * zx_system_get_page_size()) == ZX_OK;
   });
-
-  ASSERT_TRUE(t3.Start());
 
   // We should see a dirty request for pages [4, 9). Verifies that zero and non-zero clean pages get
   // picked up in a single range, and that the range stops before a gap.
@@ -1316,7 +1276,6 @@ TEST(PagerWriteback, NoDirtyRequestsOnCommit) {
     return vmo->vmo().op_range(ZX_VMO_OP_COMMIT, 0, kNumPages * zx_system_get_page_size(), nullptr,
                                0) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   // Should see a read request for the uncommitted portion.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 2, kNumPages - 2, ZX_TIME_INFINITE));
@@ -1366,8 +1325,6 @@ TEST(PagerWriteback, NoDirtyRequestsOnMapRange) {
     zx::vmar::root_self()->unmap(ptr, kNumPages * zx_system_get_page_size());
   });
 
-  ASSERT_TRUE(t1.Start());
-
   // No dirty requests should be seen as none of the pages were dirtied.
   uint64_t offset, length;
   ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
@@ -1387,8 +1344,6 @@ TEST(PagerWriteback, NoDirtyRequestsOnMapRange) {
     }
     return true;
   });
-
-  ASSERT_TRUE(t2.Start());
 
   // No dirty or read requests.
   ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
@@ -1411,8 +1366,6 @@ TEST(PagerWriteback, NoDirtyRequestsOnMapRange) {
     }
     return true;
   });
-
-  ASSERT_TRUE(t3.Start());
 
   // The thread will block on dirty requests for each page.
   for (uint64_t i = 0; i < kNumPages; i++) {
@@ -1456,8 +1409,6 @@ TEST(PagerWriteback, NoDirtyRequestsMapExistingDirty) {
     return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK;
   });
 
-  ASSERT_TRUE(t1.Start());
-
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
 
@@ -1489,8 +1440,6 @@ TEST(PagerWriteback, NoDirtyRequestsMapExistingDirty) {
     zx::vmar::root_self()->unmap(ptr, zx_system_get_page_size());
   });
 
-  ASSERT_TRUE(t2.Start());
-
   // No read or dirty requests.
   uint64_t offset, length;
   ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
@@ -1520,7 +1469,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(NoQueryOnClone, 0) {
 
   uint8_t data = 0xaa;
   TestThread t([vmo, data]() -> bool { return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK; });
-  ASSERT_TRUE(t.Start());
 
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
@@ -1580,7 +1528,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(SimpleWriteback, 0) {
   uint8_t data = 0xaa;
   TestThread t1(
       [vmo, data]() -> bool { return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK; });
-  ASSERT_TRUE(t1.Start());
 
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
@@ -1615,8 +1562,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(SimpleWriteback, 0) {
     expected[0] = data;
     return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK;
   });
-
-  ASSERT_TRUE(t2.Start());
 
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     // We should see a dirty request now.
@@ -1681,8 +1626,6 @@ TEST(PagerWriteback, DirtyDuringWriteback) {
     return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK;
   });
 
-  ASSERT_TRUE(t1.Start());
-
   // Verify that we saw the dirty request but do not acknowledge it yet. The write will remain
   // blocked.
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
@@ -1714,8 +1657,6 @@ TEST(PagerWriteback, DirtyDuringWriteback) {
     expected[0] = data;
     return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK;
   });
-
-  ASSERT_TRUE(t2.Start());
 
   // Verify that we saw the dirty request.
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
@@ -1776,8 +1717,6 @@ TEST(PagerWriteback, WritebackWithMapping) {
     return true;
   });
 
-  ASSERT_TRUE(t1.Start());
-
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
 
   // Dirty the page.
@@ -1810,8 +1749,6 @@ TEST(PagerWriteback, WritebackWithMapping) {
     return true;
   });
 
-  ASSERT_TRUE(t2.Start());
-
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
 
   // Fail the dirty request so the writeback can complete.
@@ -1835,8 +1772,6 @@ TEST(PagerWriteback, WritebackWithMapping) {
     expected[0] = data;
     return true;
   });
-
-  ASSERT_TRUE(t3.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
@@ -1903,7 +1838,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(CannotOverwriteZeroPage, 0) {
     expected[0] = data;
     return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   // Wait for and acknowledge the dirty request if configured to trap dirty transitions.
   if (create_option == ZX_VMO_TRAP_DIRTY) {
@@ -2111,8 +2045,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(DirtyAfterMapProtect, 0) {
     return true;
   });
 
-  ASSERT_TRUE(t.Start());
-
   if (create_option == ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
     // Dirty the page.
@@ -2154,7 +2086,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeSupplyZero, ZX_VMO_RESIZABLE) {
     std::vector<uint8_t> data(kNumPagesAfterResize * zx_system_get_page_size());
     return vmo->vmo().read(data.data(), 0, data.size()) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, kNumPages, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, kNumPages));
@@ -2242,7 +2173,6 @@ TEST(PagerWriteback, ResizeDirtyRequest) {
     return vmo->vmo().write(kFillData.data(), zx_system_get_page_size(), kFillData.size_bytes()) ==
            ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
   ASSERT_TRUE(t1.WaitForBlocked());
 
   // No read requests seen.
@@ -2277,7 +2207,6 @@ TEST(PagerWriteback, ResizeDirtyRequest) {
     return vmo->vmo().write(kFillData.data(), 4 * zx_system_get_page_size(),
                             kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t2.Start());
   ASSERT_TRUE(t2.WaitForBlocked());
 
   // No read requests seen.
@@ -2305,7 +2234,6 @@ TEST(PagerWriteback, ResizeDirtyRequest) {
     const auto kFillData = vmo_test::TestFillPages<8, 0xcc>();
     return vmo->vmo().write(kFillData.data(), 0, kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t3.Start());
   ASSERT_TRUE(t3.WaitForBlocked());
 
   // No read requests seen.
@@ -2361,7 +2289,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWriteback, ZX_VMO_RESIZABLE) {
     return vmo->vmo().write(kFillData.data(), 2 * zx_system_get_page_size(),
                             kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
@@ -2451,10 +2378,6 @@ TEST(PagerWriteback, ResizeWithOutstandingDirtyRequests) {
   });
 
   // All four threads should block.
-  ASSERT_TRUE(t1.Start());
-  ASSERT_TRUE(t2.Start());
-  ASSERT_TRUE(t3.Start());
-  ASSERT_TRUE(t4.Start());
 
   // We should see dirty requests for pages 1, 3 and 5.
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 1, ZX_TIME_INFINITE));
@@ -2513,7 +2436,6 @@ TEST(PagerWriteback, ResizeWritebackWithOutstandingDirtyRequests) {
     return vmo->vmo().write(kFillData.data(), 4 * zx_system_get_page_size(),
                             kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 4, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.DirtyPages(vmo, 4, 1));
@@ -2538,7 +2460,6 @@ TEST(PagerWriteback, ResizeWritebackWithOutstandingDirtyRequests) {
     return vmo->vmo().write(kFillData.data(), zx_system_get_page_size(), kFillData.size_bytes()) ==
            ZX_ERR_OUT_OF_RANGE;
   });
-  ASSERT_TRUE(t2.Start());
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 2, ZX_TIME_INFINITE));
 
   // Try to write to pages 3 and 4. This will also trigger a DIRTY request.
@@ -2547,7 +2468,6 @@ TEST(PagerWriteback, ResizeWritebackWithOutstandingDirtyRequests) {
     return vmo->vmo().write(kFillData.data(), 3 * zx_system_get_page_size(),
                             kFillData.size_bytes()) == ZX_ERR_OUT_OF_RANGE;
   });
-  ASSERT_TRUE(t3.Start());
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 3, 2, ZX_TIME_INFINITE));
 
   // Complete writeback for the start of the dirty range so that the zero tail can be advanced. This
@@ -2601,7 +2521,6 @@ TEST(PagerWriteback, ResizeWritebackNewDirtyRequestsInterleaved) {
     return vmo->vmo().write(kFillData.data(), 2 * zx_system_get_page_size(),
                             kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 2, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.DirtyPages(vmo, 2, 1));
@@ -2625,7 +2544,6 @@ TEST(PagerWriteback, ResizeWritebackNewDirtyRequestsInterleaved) {
     return vmo->vmo().write(kFillData.data(), zx_system_get_page_size(), kFillData.size_bytes()) ==
            ZX_OK;
   });
-  ASSERT_TRUE(t2.Start());
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 1, ZX_TIME_INFINITE));
 
   // Try to write to page 2. This will trigger a DIRTY request.
@@ -2634,7 +2552,6 @@ TEST(PagerWriteback, ResizeWritebackNewDirtyRequestsInterleaved) {
     return vmo->vmo().write(kFillData.data(), 2 * zx_system_get_page_size(),
                             kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t3.Start());
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 2, 1, ZX_TIME_INFINITE));
 
   // Resolve the DIRTY requests and wait for the threads to complete.
@@ -2692,7 +2609,6 @@ TEST(PagerWriteback, ResizeWritebackNewDirtyRequests) {
     return vmo->vmo().write(kFillData.data(), 2 * zx_system_get_page_size(),
                             kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 2, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.DirtyPages(vmo, 2, 1));
@@ -2720,7 +2636,6 @@ TEST(PagerWriteback, ResizeWritebackNewDirtyRequests) {
     return vmo->vmo().write(kFillData.data(), zx_system_get_page_size(), kFillData.size_bytes()) ==
            ZX_OK;
   });
-  ASSERT_TRUE(t2.Start());
   // This was a gap that we've written back. So we'll first need to supply the page.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 1, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.SupplyPages(vmo, 1, 1));
@@ -2732,7 +2647,6 @@ TEST(PagerWriteback, ResizeWritebackNewDirtyRequests) {
     return vmo->vmo().write(kFillData.data(), 2 * zx_system_get_page_size(),
                             kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t3.Start());
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 2, 1, ZX_TIME_INFINITE));
 
   // Resolve the DIRTY requests and wait for the threads to complete.
@@ -2783,7 +2697,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackIntersectingWrite, ZX_VMO_RESIZA
                             kFillData.size_bytes()) == ZX_OK;
   });
 
-  ASSERT_TRUE(t1.Start());
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 2, 1, ZX_TIME_INFINITE));
     ASSERT_TRUE(pager.DirtyPages(vmo, 2, 1));
@@ -2853,7 +2766,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackNonIntersectingWrite, ZX_VMO_RES
                             kFillData.size_bytes()) == ZX_OK;
   });
 
-  ASSERT_TRUE(t1.Start());
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 3, 1, ZX_TIME_INFINITE));
     ASSERT_TRUE(pager.DirtyPages(vmo, 3, 1));
@@ -2866,7 +2778,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackNonIntersectingWrite, ZX_VMO_RES
     return vmo->vmo().write(kFillData.data(), 0, kFillData.size_bytes()) == ZX_OK;
   });
 
-  ASSERT_TRUE(t2.Start());
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
     ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
@@ -2968,7 +2879,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackIntersectingRandomWrites, ZX_VMO
     return true;
   });
 
-  ASSERT_TRUE(t1.Start());
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     for (size_t i = 0; i < offsets.size(); i++) {
       ASSERT_TRUE(pager.WaitForPageDirty(vmo, offsets[i], lengths[i], ZX_TIME_INFINITE));
@@ -3068,7 +2978,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizePartialWritebackIntersectingRandomWrites,
     return true;
   });
 
-  ASSERT_TRUE(t1.Start());
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     for (size_t i = 0; i < offsets.size(); i++) {
       ASSERT_TRUE(pager.WaitForPageDirty(vmo, offsets[i], lengths[i], ZX_TIME_INFINITE));
@@ -3303,7 +3212,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackAfterGap, ZX_VMO_RESIZABLE) {
                             kFillData.size_bytes()) == ZX_OK;
   });
 
-  ASSERT_TRUE(t1.Start());
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 2, 1, ZX_TIME_INFINITE));
     ASSERT_TRUE(pager.DirtyPages(vmo, 2, 1));
@@ -3335,7 +3243,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackAfterGap, ZX_VMO_RESIZABLE) {
                             kFillData.size_bytes()) == ZX_OK;
   });
 
-  ASSERT_TRUE(t2.Start());
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 2, 1, ZX_TIME_INFINITE));
     ASSERT_TRUE(pager.DirtyPages(vmo, 2, 1));
@@ -3384,7 +3291,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackMulipleGaps, ZX_VMO_RESIZABLE) {
                             kFillData.size_bytes()) == ZX_OK;
   });
 
-  ASSERT_TRUE(t1.Start());
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 2, 1, ZX_TIME_INFINITE));
     ASSERT_TRUE(pager.DirtyPages(vmo, 2, 1));
@@ -3420,7 +3326,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackMulipleGaps, ZX_VMO_RESIZABLE) {
                             kFillData.size_bytes()) == ZX_OK;
   });
 
-  ASSERT_TRUE(t2.Start());
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 3, 2, ZX_TIME_INFINITE));
     ASSERT_TRUE(pager.DirtyPages(vmo, 3, 2));
@@ -3472,7 +3377,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackSequential, ZX_VMO_RESIZABLE) {
                             kFillData.size_bytes()) == ZX_OK;
   });
 
-  ASSERT_TRUE(t1.Start());
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 2, 1, ZX_TIME_INFINITE));
     ASSERT_TRUE(pager.DirtyPages(vmo, 2, 1));
@@ -3746,7 +3650,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackWithMapping, ZX_VMO_RESIZABLE) {
     return true;
   });
 
-  ASSERT_TRUE(t1.Start());
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 1, ZX_TIME_INFINITE));
     ASSERT_TRUE(pager.DirtyPages(vmo, 1, 1));
@@ -3778,7 +3681,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackWithMapping, ZX_VMO_RESIZABLE) {
     return true;
   });
 
-  ASSERT_TRUE(t2.Start());
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 1, ZX_TIME_INFINITE));
     ASSERT_TRUE(pager.DirtyPages(vmo, 1, 1));
@@ -3839,7 +3741,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackInterleavedWriteWithMapping, ZX_
     return true;
   });
 
-  ASSERT_TRUE(t1.Start());
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 2, 1, ZX_TIME_INFINITE));
     ASSERT_TRUE(pager.DirtyPages(vmo, 2, 1));
@@ -3891,7 +3792,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackInterleavedWriteWithMapping, ZX_
     buf[3 * zx_system_get_page_size()] = data;
     return true;
   });
-  ASSERT_TRUE(t3.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 3, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.SupplyPages(vmo, 3, 1));
@@ -3949,7 +3849,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackDirtyAfterQuery, ZX_VMO_RESIZABL
     uint8_t data = 0xaa;
     return vmo->vmo().write(&data, 2 * zx_system_get_page_size(), sizeof(data)) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 2, 1, ZX_TIME_INFINITE));
@@ -4002,7 +3901,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(WritebackCombined, ZX_VMO_RESIZABLE) {
     }
     return vmo->vmo().write(&data, 9 * zx_system_get_page_size(), sizeof(data)) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 1, ZX_TIME_INFINITE));
@@ -4065,7 +3963,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(WritebackOutOfOrder, ZX_VMO_RESIZABLE) {
     }
     return vmo->vmo().write(&data, 9 * zx_system_get_page_size(), sizeof(data)) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 1, ZX_TIME_INFINITE));
@@ -4135,7 +4032,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(WritebackOutOfOrderCombinedEnd, ZX_VMO_RESIZABL
     }
     return vmo->vmo().write(&data, 9 * zx_system_get_page_size(), sizeof(data)) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 1, ZX_TIME_INFINITE));
@@ -4202,7 +4098,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(WritebackOutOfOrderCombinedBegin, ZX_VMO_RESIZA
     }
     return vmo->vmo().write(&data, 9 * zx_system_get_page_size(), sizeof(data)) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 1, ZX_TIME_INFINITE));
@@ -4265,7 +4160,6 @@ TEST(PagerWriteback, OpZero) {
     return vmo->vmo().op_range(ZX_VMO_OP_ZERO, 0, 2 * zx_system_get_page_size(), nullptr, 0) ==
            ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   // We should be able to zero without a read request.
   ASSERT_TRUE(t.Wait());
@@ -4328,7 +4222,6 @@ TEST(PagerWriteback, OpZeroTrapDirty) {
   TestThread t([vmo]() -> bool {
     return vmo->vmo().op_range(ZX_VMO_OP_ZERO, 0, zx_system_get_page_size(), nullptr, 0) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   // We should be able to zero without a dirty request.
   ASSERT_TRUE(t.Wait());
@@ -4437,7 +4330,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(OpZeroDecommit, ZX_VMO_RESIZABLE) {
   TestThread t1([vmo, data]() -> bool {
     return vmo->vmo().write(&data, 2 * zx_system_get_page_size(), sizeof(data)) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 2, 1, ZX_TIME_INFINITE));
@@ -4461,7 +4353,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(OpZeroDecommit, ZX_VMO_RESIZABLE) {
     return vmo->vmo().op_range(ZX_VMO_OP_ZERO, 0, 3 * zx_system_get_page_size(), nullptr, 0) ==
            ZX_OK;
   });
-  ASSERT_TRUE(t2.Start());
 
   // We should be able to zero without generating any more DIRTY requests because the tail can
   // simply be advanced from 1 (set during the resize) to 0, indicating that everything from offset
@@ -4611,7 +4502,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(OpZeroResize, ZX_VMO_RESIZABLE) {
                             2 * zx_system_get_page_size(), nullptr, 0);
     return status == ZX_ERR_OUT_OF_RANGE;
   });
-  ASSERT_TRUE(t1.Start());
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 1, 1, ZX_TIME_INFINITE));
 
   // End the zeroing partway into page 2, so we can block on a page request for page 2.
@@ -4621,7 +4511,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(OpZeroResize, ZX_VMO_RESIZABLE) {
                             zx_system_get_page_size() - sizeof(uint64_t), nullptr, 0);
     return status == ZX_ERR_OUT_OF_RANGE;
   });
-  ASSERT_TRUE(t2.Start());
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 2, 1, ZX_TIME_INFINITE));
 
   // While the threads are blocked on the page requests, shrink the VMO so that the pages they're
@@ -4670,7 +4559,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(OpZeroPartialPage, ZX_VMO_RESIZABLE) {
     return vmo->vmo().op_range(ZX_VMO_OP_ZERO, sizeof(uint64_t), sizeof(uint64_t), nullptr, 0) ==
            ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
@@ -4729,7 +4617,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(OpZeroExpandsTail, ZX_VMO_RESIZABLE) {
     return vmo->vmo().op_range(ZX_VMO_OP_ZERO, zx_system_get_page_size(), zx_system_get_page_size(),
                                nullptr, 0) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   // No page requests seen.
   uint64_t offset, length;
@@ -4750,7 +4637,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(OpZeroExpandsTail, ZX_VMO_RESIZABLE) {
     return vmo->vmo().op_range(ZX_VMO_OP_ZERO, zx_system_get_page_size() - sizeof(uint64_t),
                                sizeof(uint64_t), nullptr, 0) == ZX_OK;
   });
-  ASSERT_TRUE(t2.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
@@ -4935,7 +4821,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(OpZeroPinned, ZX_VMO_RESIZABLE) {
     return vmo->vmo().op_range(ZX_VMO_OP_ZERO, 0, 4 * zx_system_get_page_size(), nullptr, 0) ==
            ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   // We should only see a dirty request for the pinned page. The rest we should be able to zero.
   if (create_option & ZX_VMO_TRAP_DIRTY) {
@@ -4979,7 +4864,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(OpZeroUnblocksReadRequest, 0) {
   TestThread t([vmo, &data]() -> bool {
     return vmo->vmo().read(data.data(), zx_system_get_page_size(), data.size()) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 1, 1, ZX_TIME_INFINITE));
 
@@ -5024,7 +4908,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(WritebackDirtyPagesAfterDetach, 0) {
   // Write to a page.
   uint8_t data = 0xaa;
   TestThread t([vmo, data]() -> bool { return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK; });
-  ASSERT_TRUE(t.Start());
 
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     // Dirty the page.
@@ -5089,7 +4972,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(WritebackResizedRangeAfterDetach, ZX_VMO_RESIZA
   TestThread t([vmo, data]() -> bool {
     return vmo->vmo().write(&data, 2 * zx_system_get_page_size(), sizeof(data)) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     // Dirty the page.
@@ -5198,7 +5080,6 @@ VMO_VMAR_TEST(PagerWriteback, NoDirtyRequestsAfterDetach) {
       *ptr = 0xaa;
       return true;
     });
-    ASSERT_TRUE(t1.Start());
     ASSERT_TRUE(t1.WaitForCrash(vmo1->base_addr(), ZX_ERR_BAD_STATE));
   } else {
     uint8_t data = 0xaa;
@@ -5238,7 +5119,6 @@ VMO_VMAR_TEST(PagerWriteback, NoDirtyRequestsAfterDetach) {
       *ptr = 0xaa;
       return true;
     });
-    ASSERT_TRUE(t2.Start());
     ASSERT_TRUE(t2.WaitForCrash(vmo2->base_addr(), ZX_ERR_BAD_STATE));
   } else {
     uint8_t data = 0xaa;
@@ -5285,7 +5165,6 @@ VMO_VMAR_TEST(PagerWriteback, DetachWithPendingDirtyRequest) {
     }
     return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_ERR_BAD_STATE;
   });
-  ASSERT_TRUE(t.Start());
 
   // Wait for the dirty request.
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
@@ -5329,7 +5208,6 @@ TEST(PagerWriteback, ResolveDirtyRequestAfterDetach) {
     uint8_t data = 0xaa;
     return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_ERR_BAD_STATE;
   });
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
 
@@ -5662,7 +5540,6 @@ TEST(PagerWriteback, NotModifiedOnFailedDirtyRequest) {
     uint8_t data = 0xaa;
     return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
 
@@ -5693,7 +5570,6 @@ TEST(PagerWriteback, NotModifiedOnFailedDirtyRequest) {
     *buf = 0xbb;
     return true;
   });
-  ASSERT_TRUE(t2.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
 
@@ -5758,7 +5634,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(NotModifiedOnFailedVmoWrite, 0) {
     auto buf = reinterpret_cast<uint8_t*>(ptr);
     return vmo->vmo().write(buf, 0, sizeof(uint8_t)) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   // We should see a read request when the VMO write attempts reading from the source VMO.
   ASSERT_TRUE(pager.WaitForPageRead(src_vmo, 0, 1, ZX_TIME_INFINITE));
@@ -5892,7 +5767,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ModifiedOnPartialVmoWrite, 0) {
     auto buf = reinterpret_cast<uint8_t*>(ptr);
     return vmo->vmo().write(buf, 0, 2 * zx_system_get_page_size()) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   // We should see a read request when the VMO write attempts reading from the source VMO.
   ASSERT_TRUE(pager.WaitForPageRead(src_vmo, 1, 1, ZX_TIME_INFINITE));
@@ -5929,7 +5803,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ModifiedOnPartialVmoWrite, 0) {
     const auto kFillData = vmo_test::TestFillPages<2, 0xaa>();
     return vmo->vmo().write(kFillData.data(), 0, kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   // Should see a dirty request for page 1.
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 1, ZX_TIME_INFINITE));
@@ -6286,7 +6159,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ReadPinAwaitingClean, 0) {
     const auto kFillData = vmo_test::TestFillPages<1, 0xaa>();
     return vmo->vmo().write(kFillData.data(), 0, kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
@@ -6372,7 +6244,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(WritePinAwaitingClean, 0) {
     const auto kFillData = vmo_test::TestFillPages<1, 0xaa>();
     return vmo->vmo().write(kFillData.data(), 0, kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   if (create_option & ZX_VMO_TRAP_DIRTY) {
     ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
@@ -6472,7 +6343,6 @@ TEST(PagerWriteback, DelayedPinAwaitingClean) {
     const auto kFillData = vmo_test::TestFillPages<1, 0xaa>();
     return vmo->vmo().write(kFillData.data(), 0, kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
@@ -6565,7 +6435,6 @@ TEST(PagerWriteback, FailedPinAwaitingClean) {
     const auto kFillData = vmo_test::TestFillPages<1, 0xaa>();
     return vmo->vmo().write(kFillData.data(), 0, kFillData.size_bytes()) == ZX_OK;
   });
-  ASSERT_TRUE(t1.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
@@ -6723,7 +6592,7 @@ TEST(PagerWriteback, PinAfterDirty) {
   TestThread t([vmo, data]() -> bool { return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK; });
 
   // We should see a DIRTY request.
-  ASSERT_TRUE(t.Start());
+
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.DirtyPages(vmo, 0, 1));
   ASSERT_TRUE(t.Wait());
@@ -7068,7 +6937,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(SliceWrite, 0) {
   // Write the slice directly.
   uint8_t data = 0xaa;
   TestThread t1([&slice, data]() -> bool { return slice.write(&data, 0, sizeof(data)) == ZX_OK; });
-  ASSERT_TRUE(t1.Start());
 
   // If we're trapping dirty transitions, we should see a DIRTY request.
   if (create_option & ZX_VMO_TRAP_DIRTY) {
@@ -7121,8 +6989,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(SliceWrite, 0) {
     // Cleanup the mapping we created.
     zx::vmar::root_self()->unmap(ptr, zx_system_get_page_size());
   });
-
-  ASSERT_TRUE(t2.Start());
 
   // If we're trapping dirty transitions, we should see a DIRTY request.
   if (create_option & ZX_VMO_TRAP_DIRTY) {
@@ -7181,7 +7047,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(SliceOpZero, 0) {
   TestThread t([&slice]() -> bool {
     return slice.op_range(ZX_VMO_OP_ZERO, 0, zx_system_get_page_size(), nullptr, 0) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   // Even if we are required to TRAP_DIRTY, we should be able to write zeros without a dirty request
   // since we are creating a sparse range.
@@ -7233,7 +7098,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(CommitResizeRace, ZX_VMO_RESIZABLE) {
     return vmo->vmo().op_range(ZX_VMO_OP_COMMIT, 0, 2 * zx_system_get_page_size(), nullptr, 0) ==
            ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   // We should see a READ request for the unpopulated page.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 1, 1, ZX_TIME_INFINITE));
@@ -7367,7 +7231,6 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(CommitExtendedTail, ZX_VMO_RESIZABLE) {
     return vmo->vmo().op_range(ZX_VMO_OP_COMMIT, 0, 2 * zx_system_get_page_size(), nullptr, 0) ==
            ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
@@ -7414,7 +7277,6 @@ TEST(PagerWriteback, DelayedDirtyNotFound) {
     uint8_t data = 0xaa;
     return vmo->vmo().write(&data, zx_system_get_page_size(), sizeof(data)) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 1, 1, ZX_TIME_INFINITE));
 
   // Meanwhile writeback the dirty zero range. This will reset the zero tail so that the pager is
@@ -7471,7 +7333,6 @@ TEST(PagerWriteback, DelayedReadZeroRange) {
     }
     return data == 0;
   });
-  ASSERT_TRUE(t.Start());
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
 
   // Zero the VMO.
@@ -7523,7 +7384,6 @@ TEST(PagerWriteback, DelayedDirtyZeroRange) {
     uint8_t data = 0xaa;
     return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK;
   });
-  ASSERT_TRUE(t.Start());
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));
 
   // Zero the VMO.
@@ -7904,8 +7764,6 @@ TEST(PagerWriteback, LargeWriteBatched) {
                             kNumPages * zx_system_get_page_size()) == ZX_OK;
   });
 
-  ASSERT_TRUE(t.Start());
-
   for (size_t i = 0; i < kNumPages; i += kMaxWriteWaitPages) {
     // Expect to see a read request for the batch range.
     ASSERT_TRUE(pager.WaitForPageRead(vmo, i + kStartOffset, kMaxWriteWaitPages, ZX_TIME_INFINITE));
@@ -8117,7 +7975,6 @@ TEST(PagerWriteback, UntrackedAbsorbsPages) {
     }
     return true;
   });
-  ASSERT_TRUE(t.Start());
 
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 4, 1, ZX_TIME_INFINITE));
   ASSERT_TRUE(pager.DirtyPages(vmo, 4, 1));
@@ -8213,8 +8070,6 @@ VMO_VMAR_TEST(PagerWriteback, SuspendDirtyTest) {
     }
     return vmo->vmo().write(&data, 0, sizeof(data)) == ZX_OK;
   });
-
-  ASSERT_TRUE(t.Start());
 
   // Make sure we're blocked on the dirty request. Then suspend the thread.
   ASSERT_TRUE(pager.WaitForPageDirty(vmo, 0, 1, ZX_TIME_INFINITE));

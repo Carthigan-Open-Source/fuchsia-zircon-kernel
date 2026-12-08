@@ -11,8 +11,8 @@
 #include <mini-process/mini-process.h>
 #include <zxtest/zxtest.h>
 
-#include "test_thread.h"
-#include "userpager.h"
+#include "../pager/test_thread.h"
+#include "../pager/userpager.h"
 
 // This file contains pager tests that require creating a separate process. For example, testing the
 // kill signal requires a process since killing threads directly is not supported. These tests use
@@ -51,7 +51,7 @@ TEST(PagerProcess, KillBlockedUserVmoRead) {
 
   // Wait for the page request and verify that the thread is blocked.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
-  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread));
+  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread.borrow()));
 
   // Now kill the process which will also kill the contained thread.
   ASSERT_OK(proc.kill());
@@ -99,7 +99,7 @@ TEST(PagerProcess, KillBlockedUserPageFault) {
 
   // Wait for the page request and verify that the thread is blocked.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
-  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread));
+  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread.borrow()));
 
   // Now kill the process which will also kill the contained thread.
   ASSERT_OK(proc.kill());
@@ -149,7 +149,7 @@ TEST(PagerProcess, KillBlockedUsercopy) {
 
   // Wait for the page request and verify that the thread is blocked.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
-  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread));
+  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread.borrow()));
 
   // Now kill the process which will also kill the contained thread.
   ASSERT_OK(proc.kill());
@@ -200,7 +200,7 @@ TEST(PagerProcess, KillBlockedUsercopyCaptureFaults) {
 
   // Wait for the page request and verify that the thread is blocked.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
-  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread));
+  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread.borrow()));
 
   // Now kill the process which will also kill the contained thread.
   ASSERT_OK(proc.kill());
@@ -244,7 +244,7 @@ TEST(PagerProcess, KillAfterSuspendVmoRead) {
 
   // Wait for the page request and verify that the thread is blocked.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
-  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread));
+  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread.borrow()));
 
   // Suspend the thread.
   zx::suspend_token token;
@@ -299,7 +299,7 @@ TEST(PagerProcess, KillAfterSuspendPageFault) {
 
   // Wait for the page request and verify that the thread is blocked.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
-  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread));
+  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread.borrow()));
 
   // Suspend the thread.
   zx::suspend_token token;
@@ -357,7 +357,7 @@ TEST(PagerProcess, KillAfterSuspendUsercopy) {
 
   // Wait for the page request and verify that the thread is blocked.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
-  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread));
+  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread.borrow()));
 
   // Suspend the thread.
   zx::suspend_token token;
@@ -367,7 +367,7 @@ TEST(PagerProcess, KillAfterSuspendUsercopy) {
   // the thread is still blocked. We're testing for inability to suspend, so the best we can do is
   // allow some time for the suspend to go through.
   zx::nanosleep(zx::deadline_after(zx::sec(1)));
-  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread));
+  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread.borrow()));
 
   // Now kill the process which will also kill the contained thread.
   ASSERT_OK(proc.kill());
@@ -418,7 +418,7 @@ TEST(PagerProcess, KillAfterSuspendUsercopyCapture) {
 
   // Wait for the page request and verify that the thread is blocked.
   ASSERT_TRUE(pager.WaitForPageRead(vmo, 0, 1, ZX_TIME_INFINITE));
-  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread));
+  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread.borrow()));
 
   // Suspend the thread.
   zx::suspend_token token;
@@ -428,7 +428,7 @@ TEST(PagerProcess, KillAfterSuspendUsercopyCapture) {
   // the thread is still blocked. We're testing for inability to suspend, so the best we can do is
   // allow some time for the suspend to go through.
   zx::nanosleep(zx::deadline_after(zx::sec(1)));
-  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread));
+  ASSERT_TRUE(TestThread::WaitForBlockedOnPager(thread.borrow()));
 
   // Now kill the process which will also kill the contained thread.
   ASSERT_OK(proc.kill());
