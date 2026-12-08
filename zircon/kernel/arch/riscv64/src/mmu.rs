@@ -16,7 +16,7 @@ use crate::counters;
 use crate::kernel::types::PAddr;
 use crate::top::handoff::{KernelPhysicalAddressOf, physmap_base, physmap_size};
 use crate::vm::arch_vm_aspace::*;
-use crate::vm::page::{VmPageDoublyLinkedList, VmPagePtr};
+use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr};
 use crate::vm::page_state::VmPageState;
 use crate::vm::physmap::{is_physmap_phys_addr, paddr_to_physmap_ptr};
 use core::pin::Pin;
@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use debug::dprintf;
 use ksync::lock;
 use lazy_init::LazyInit;
-use pin_init::stack_pin_init;
+use pin_init::{PinInit, stack_pin_init};
 use riscv64_aspace_constants_bindings as aspace_constants;
 use zx_status::Status;
 
@@ -923,19 +923,21 @@ fn populate_split_page_table(
     }
 }
 
-/// Queries a virtual address in the given root page table, returning the translated physical address and MMU flags.
+/// Queries a virtual address in the given root page table, returning the translated physical
+/// address and MMU flags.
 fn query_page_table(
     root: *const Pte,
     base: usize,
     size: usize,
     vaddr: usize,
-) -> Result<(u64, u8), Status> {
+) -> Result<(PAddr, ArchMmuFlags), Status> {
     debug_assert!(!root.is_null());
     if root.is_null() {
         return Err(Status::BAD_STATE);
     }
-    debug_assert!(size == 0 || is_valid_vaddr(base, size, vaddr));
-    if size > 0 && !is_valid_vaddr(base, size, vaddr) {
+    debug_assert!(is_valid_vaddr(base, size, vaddr));
+    if !is_valid_vaddr(base, size, vaddr) {
+        core::hint::cold_path();
         return Err(Status::OUT_OF_RANGE);
     }
     let mut level = NUM_PAGE_TABLE_LEVELS - 1;
@@ -955,7 +957,7 @@ fn query_page_table(
             let offset = (vaddr & page_mask) as u64;
             let base_pa = pte_paddr(pte);
             let mmu_flags = mmu_flags_from_pte(pte);
-            return Ok((base_pa + offset, mmu_flags));
+            return Ok((PAddr((base_pa + offset) as usize), mmu_flags));
         }
         if level == 0 {
             return Err(Status::NOT_FOUND);
@@ -1141,7 +1143,7 @@ enum AspaceType {
 }
 
 impl AspaceType {
-    const fn from_flags(mmu_flags: ArchMmuFlags) -> Self {
+    const fn from_flags(mmu_flags: ArchAspaceFlags) -> Self {
         // Kernel/Guest flags are mutually exclusive. Ensure at most 1 is set.
         let is_kernel = (mmu_flags & ARCH_ASPACE_FLAG_KERNEL) != 0;
         let is_guest = (mmu_flags & ARCH_ASPACE_FLAG_GUEST) != 0;
@@ -1167,7 +1169,7 @@ impl AspaceType {
 /// Address space role in unified address space architecture.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum AspaceRole {
+enum AspaceRole {
     Independent = 0,
     Restricted = 1,
     Shared = 2,
@@ -1176,7 +1178,7 @@ pub(crate) enum AspaceRole {
 
 /// Helper struct for tracking physical and virtual address ranges during mapping.
 struct MappingCursor<'a> {
-    paddrs: &'a [u64],
+    paddrs: &'a [PAddr],
     paddr_idx: usize,
     paddr_consumed: usize,
     page_size: usize,
@@ -1186,7 +1188,7 @@ struct MappingCursor<'a> {
 }
 
 impl<'a> MappingCursor<'a> {
-    pub fn new(paddrs: &'a [u64], page_size: usize, vaddr: usize) -> Self {
+    pub fn new(paddrs: &'a [PAddr], page_size: usize, vaddr: usize) -> Self {
         let size = page_size * paddrs.len();
         Self {
             paddrs,
@@ -1222,7 +1224,7 @@ impl<'a> MappingCursor<'a> {
 
     pub fn paddr(&self) -> u64 {
         debug_assert!(self.paddr_consumed < self.page_size);
-        self.paddrs[self.paddr_idx] + self.paddr_consumed as u64
+        self.paddrs[self.paddr_idx].0 as u64 + self.paddr_consumed as u64
     }
 
     pub fn page_remaining(&self) -> usize {
@@ -1821,7 +1823,7 @@ unsafe fn map_page_table(
 /// `page_table` must point to a valid root translation table.
 unsafe fn map_pages(
     vaddr: usize,
-    paddrs: &[u64],
+    paddrs: &[PAddr],
     page_size: usize,
     mmu_flags: u32,
     existing_action: ExistingEntryAction,
@@ -1983,9 +1985,6 @@ unsafe fn init_user_top_level_page_table(top_table: *mut Pte) {
     }
 }
 
-/// Prepopulate shared aspace top-level page table by allocating and zeroing L1 tables.
-///
-/// # Safety
 /// Memory barrier: issues `fence iorw,iorw`.
 #[inline(always)]
 fn mb() {
@@ -2200,7 +2199,10 @@ fn free_top_level_page(aspace: &Riscv64ArchVmAspace, tt_phys: u64) {
 /// validates user table is empty, flushes and frees ASID, and frees root translation table.
 ///
 /// # Safety
-/// `top_table` must point to a valid root translation table.
+///
+/// `top_table` must be null (if `aspace` was never initialized or has already been destroyed) or
+/// point to a valid root translation table owned exclusively by `aspace` (with `tt_phys` matching
+/// `top_table` when non-null).
 unsafe fn destroy_individual_aspace(
     aspace: &Riscv64ArchVmAspace,
     role: AspaceRole,
@@ -2320,11 +2322,11 @@ zr::static_assert_size_and_align!(
 /// Maps a contiguous run of pages.
 ///
 /// # Safety
-/// `aspace` must be a live aspace whose `Init*()` succeeded.
+/// `aspace` must be a live aspace whose `init*()` succeeded.
 unsafe fn aspace_map_contiguous(
     aspace: &LockedAspace<'_, '_>,
     vaddr: usize,
-    paddr: u64,
+    paddr: PAddr,
     count: usize,
     mmu_flags: u8,
 ) -> Result<(), Status> {
@@ -2335,14 +2337,14 @@ unsafe fn aspace_map_contiguous(
     }
     debug_assert!(aspace.is_valid_vaddr(vaddr));
     debug_assert!((vaddr & PAGE_MASK) == 0);
-    debug_assert!((paddr as usize & PAGE_MASK) == 0);
+    debug_assert!((paddr.0 & PAGE_MASK) == 0);
     if !aspace.is_valid_vaddr(vaddr) {
         return Err(Status::OUT_OF_RANGE);
     }
     if (mmu_flags & ARCH_MMU_FLAG_PERM_READ) == 0 {
         return Err(Status::INVALID_ARGS);
     }
-    if (vaddr & PAGE_MASK) != 0 || (paddr as usize & PAGE_MASK) != 0 {
+    if (vaddr & PAGE_MASK) != 0 || (paddr.0 & PAGE_MASK) != 0 {
         return Err(Status::INVALID_ARGS);
     }
     if count == 0 {
@@ -2355,7 +2357,7 @@ unsafe fn aspace_map_contiguous(
     if (mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0 {
         let mut cache_cm = Riscv64VmICacheConsistencyManager::new();
         for idx in 0..count {
-            let page_paddr = paddr.wrapping_add(idx.wrapping_mul(page::SIZE) as u64);
+            let page_paddr = (paddr.0 as u64).wrapping_add(idx.wrapping_mul(page::SIZE) as u64);
             // Ignore non-physmap pages, such as device MMIO or reserved firmware
             // regions: they have no kernel virtual address to clean through.
             if is_physmap_page_mapped(page_paddr) {
@@ -2385,11 +2387,11 @@ unsafe fn aspace_map_contiguous(
 /// Maps an array of pages.
 ///
 /// # Safety
-/// `aspace` must be a live aspace whose `Init*()` succeeded.
+/// `aspace` must be a live aspace whose `init*()` succeeded.
 unsafe fn aspace_map(
     aspace: &LockedAspace<'_, '_>,
     vaddr: usize,
-    phys: &[u64],
+    phys: &[PAddr],
     mmu_flags: u8,
     existing_action: ExistingEntryAction,
 ) -> Result<(), Status> {
@@ -2412,8 +2414,8 @@ unsafe fn aspace_map(
         return Err(Status::INVALID_ARGS);
     }
     for &pa in phys {
-        debug_assert!((pa as usize & PAGE_MASK) == 0);
-        if (pa as usize & PAGE_MASK) != 0 {
+        debug_assert!((pa.0 & PAGE_MASK) == 0);
+        if (pa.0 & PAGE_MASK) != 0 {
             return Err(Status::INVALID_ARGS);
         }
     }
@@ -2429,10 +2431,10 @@ unsafe fn aspace_map(
         for &pa in phys {
             // Ignore non-physmap pages, such as device MMIO or reserved firmware
             // regions: they have no kernel virtual address to clean through.
-            if is_physmap_page_mapped(pa) {
+            if is_physmap_page_mapped(pa.0 as u64) {
                 // SAFETY: Early feature init has completed, and `pa` is mapped in the physmap so
                 // its page-aligned `page::SIZE` range is mapped kernel memory and does not wrap.
-                unsafe { cache_cm.sync_addr(paddr_to_physmap(pa) as usize, page::SIZE) };
+                unsafe { cache_cm.sync_addr(paddr_to_physmap(pa.0 as u64) as usize, page::SIZE) };
             }
         }
     }
@@ -2538,11 +2540,11 @@ unsafe fn aspace_protect(
             if let Ok((pa, flags)) =
                 query_page_table(top_table, aspace.base(), aspace.size(), page_va)
                 && (flags & ARCH_MMU_FLAG_PERM_EXECUTE) == 0
-                && is_physmap_page_mapped(pa)
+                && is_physmap_page_mapped(pa.0 as u64)
             {
                 // SAFETY: Early feature init has completed, and `pa` is mapped in the physmap so
                 // its page-aligned `page::SIZE` range is mapped kernel memory and does not wrap.
-                unsafe { cache_cm.sync_addr(paddr_to_physmap(pa) as usize, page::SIZE) };
+                unsafe { cache_cm.sync_addr(paddr_to_physmap(pa.0 as u64) as usize, page::SIZE) };
                 pages_synced += 1;
             }
         }
@@ -2645,9 +2647,21 @@ unsafe fn aspace_mark_accessed(
 /// and accounts for `old` no longer running here.  Assumes `old != new`.
 ///
 /// Runs inside a chainlock transaction, so takes no mutex; everything it reads is
-/// either write-once boot state or an atomic written only by `Init*()` and
-/// `Destroy()`, as in upstream `ContextSwitch()`.
-fn aspace_context_switch(old: Option<&Riscv64ArchVmAspace>, new: Option<&Riscv64ArchVmAspace>) {
+/// either write-once boot state or an atomic written only by `init*()` and
+/// `destroy()`.
+///
+/// # Safety
+///
+/// - Early RISC-V MMU initialization (`riscv64_mmu_early_init()`) must have completed.
+/// - Interrupts must be disabled on the calling hart.
+/// - `old` must match the active user address space on this hart (or `None`).
+/// - `new` (if `Some`) must be an initialized user `Riscv64ArchVmAspace` (distinct from `old`)
+///   that is not destroyed while loaded on this hart, and if unified its `shared_aspace` and
+///   `referenced_aspace` constituents must remain live for the duration of the call.
+unsafe fn aspace_context_switch(
+    old: Option<&Riscv64ArchVmAspace>,
+    new: Option<&Riscv64ArchVmAspace>,
+) {
     let use_asid = *RISCV_USE_ASID;
     match new {
         None => {
@@ -2671,7 +2685,7 @@ fn aspace_context_switch(old: Option<&Riscv64ArchVmAspace>, new: Option<&Riscv64
 
             // A unified aspace may reach the mappings of its shared and restricted
             // halves indirectly, so mark those accessed too.  Both pointers are set
-            // once by `InitUnified()` and cleared once by `Destroy()`; the aspaces
+            // once by `init_unified()` and cleared once by `destroy()`; the aspaces
             // they point at outlive this one.
             let shared = new.shared_aspace.load(Ordering::Relaxed);
             if !shared.is_null() {
@@ -2686,7 +2700,7 @@ fn aspace_context_switch(old: Option<&Riscv64ArchVmAspace>, new: Option<&Riscv64
                 }
             }
 
-            // SAFETY: installs the root page table `Init*()` built for `new`, which is
+            // SAFETY: installs the root page table `init*()` built for `new`, which is
             // live per this function's contract.
             unsafe {
                 riscv64_aspace_context_switch(
@@ -2758,105 +2772,89 @@ pub extern "C" fn rust_riscv64_icache_finish(state: &mut Riscv64VmICacheConsiste
     state.finish();
 }
 
-/// C++ `ArchVmAspaceInterface::page_alloc_fn_t`: the hook a test can install to
-/// intercept page table allocations.
-type PageAllocFn = unsafe extern "C" fn(
-    u32,
-    *mut *mut crate::vm::page_state::bindings::vm_page_t,
-    *mut u64,
-) -> i32;
+/// Lock acquisition policy for [`crate::ksync_kernel::TrackedMutex`] with an explicit external
+/// lockdep order.
+type MutexOrderedPolicy = ksync::OrderedLockPolicy<crate::kernel::mutex::Mutex>;
 
-/// The Rust half of a `Riscv64ArchVmAspace`.
+/// RISC-V 64 architectural virtual memory address space implementation.
 ///
-/// Everything that describes the page tables is behind `mutex`, which is the lock the
-/// C++ implementation used to hold across each of these operations.  Guarding the
-/// fields rather than merely taking a lock is deliberate: the C++ marked them
-/// `TA_GUARDED(lock_)` and the walkers `TA_REQ(lock_)`, and losing that annotation
-/// with the port is what let the lock quietly disappear.  `#[guarded_by]` puts the
-/// same check back, enforced by the compiler rather than by review.  The page table
-/// walkers get at the guarded fields through a [`LockedAspace`], which can only be
-/// built from a held guard.
+/// Everything that describes the page tables is behind `mutex`. The page table walkers get at the
+/// guarded fields through a [`LockedAspace`], which can only be built from a held guard.
 ///
-/// `base`, `size`, `aspace_type` and the allocation hook are fixed at construction
-/// and never written again, so they need no guard.  `num_active_cpus` and
-/// `accessed_since_last_check` stay atomic and deliberately lock-free: the context
-/// switch path updates them, and upstream reads them outside the lock too.
+/// `base`, `size`, `aspace_type` and the allocation hook are fixed at construction and never
+/// written again, so they need no guard. `num_active_cpus` and `accessed_since_last_check` stay
+/// atomic and deliberately lock-free: the context switch path updates them outside the lock.
 #[ksync::guarded]
 #[pin_init::pin_data(PinnedDrop)]
 pub struct Riscv64ArchVmAspace {
-    pub(crate) canary: fbl::Canary<{ fbl::magic(b"VAAS") }>,
+    canary: fbl::Canary<{ fbl::magic(b"VAAS") }>,
 
     /// Serializes every page table operation on this aspace.
     ///
-    /// `NESTABLE` because every aspace shares one lock class, and the unified aspace
-    /// paths touch more than one of them.  `InitUnified()` and `Destroy()` only ever
-    /// hold one at a time, as upstream does with its separate guard scopes; the one
-    /// place two are held together is [`LockedAspace::publish_unified_top_level`],
-    /// which takes the unified aspace's lock while holding its restricted half's --
-    /// the same order upstream's `AssertOrderedLock` establishes in `MapPages()` and
-    /// `UnmapPageTable()`.  Lockdep classifies by class, not by instance, hence the
-    /// flag.
+    /// `NESTABLE` because every aspace shares one lock class, and the unified aspace paths touch
+    /// more than one of them. `init_unified()` and `destroy()` only ever hold one at a time; all
+    /// non-unified acquisitions are unordered (order `0`), and the one place two are held together
+    /// is [`LockedAspace::publish_unified_top_level`] (gated on `self.is_restricted()`), which
+    /// acquires the unified aspace's mutex at order `1` via `MutexOrderedPolicy` while holding its
+    /// restricted half's mutex. Nothing acquires two aspaces in the reverse order. Lockdep
+    /// classifies by class, not by instance, hence the flag.
     #[mutex(flags = lockdep::LOCK_FLAGS_NESTABLE)]
-    pub(crate) mutex: ksync::KMutex<crate::ksync_kernel::TrackedMutex>,
+    mutex: ksync::KMutex<crate::ksync_kernel::TrackedMutex>,
 
-    pub(crate) base: usize,
-    pub(crate) size: usize,
+    base: usize,
+    size: usize,
     aspace_type: AspaceType,
-    pub(crate) num_active_cpus: core::sync::atomic::AtomicU32,
-    pub(crate) accessed_since_last_check: core::sync::atomic::AtomicBool,
-    pub(crate) test_page_alloc_func: Option<PageAllocFn>,
+    num_active_cpus: core::sync::atomic::AtomicU32,
+    accessed_since_last_check: core::sync::atomic::AtomicBool,
+    test_page_alloc_func: Option<PageAllocFn>,
 
-    /// Read lock-free by the context switch path, which runs inside a chainlock
-    /// transaction where taking a blocking mutex is illegal -- upstream `ContextSwitch()`
-    /// reads `asid_` and `tt_phys_` with no lock for the same reason.  Both are written
-    /// only by `Init*()` and `Destroy()`; you cannot context switch to an aspace that is
-    /// being torn down.
-    pub(crate) asid: core::sync::atomic::AtomicU16,
+    /// Read lock-free by the context switch path, which runs inside a chainlock transaction where
+    /// taking a blocking mutex is illegal. Both `asid` and `tt_phys` are written only by `init*()`
+    /// and `destroy()`; you cannot context switch to an aspace that is being torn down.
+    asid: core::sync::atomic::AtomicU16,
 
     /// Count of page table pages this aspace owns.
     ///
     /// Deliberately atomic and *not* `#[guarded_by(mutex)]`: it is bumped by
-    /// `alloc_page_table()`, which the walkers call while the mutex is already held by
-    /// their caller, and it is only read by debug assertions.
-    pub(crate) pt_pages: core::sync::atomic::AtomicUsize,
+    /// `alloc_page_table()`, which the walkers call while the mutex is already held by their
+    /// caller, and it is only read by debug assertions.
+    pt_pages: core::sync::atomic::AtomicUsize,
 
     /// See `asid`.
-    pub(crate) tt_phys: AtomicU64,
+    tt_phys: AtomicU64,
 
     #[guarded_by(mutex)]
-    pub(crate) tt_virt: *mut Pte,
+    tt_virt: *mut Pte,
 
     #[guarded_by(mutex)]
-    pub(crate) role: AspaceRole,
+    role: AspaceRole,
 
     #[guarded_by(mutex)]
-    pub(crate) num_references: u32,
+    num_references: u32,
 
-    /// The shared and restricted halves of a unified aspace.  Set once by
-    /// `rust_riscv64_aspace_init_unified()` and cleared once by
-    /// `rust_riscv64_aspace_destroy()`; like `asid`, the context switch path
-    /// reads them lock-free, as upstream `ContextSwitch()` does.
+    /// The shared and restricted halves of a unified aspace. Set once by `init_unified()` and
+    /// cleared once by `destroy()`; like `asid`, the context switch path reads them lock-free.
     ///
-    /// For a restricted aspace, `referenced_aspace` points the other way: at the
-    /// unified aspace built on top of it, or null.  It is written under the
-    /// restricted aspace's own mutex, so a walker holding that mutex may follow it.
-    pub(crate) shared_aspace: core::sync::atomic::AtomicPtr<Riscv64ArchVmAspace>,
+    /// For a restricted aspace, `referenced_aspace` points the other way: at the unified aspace
+    /// built on top of it, or null. It is written under the restricted aspace's own mutex, so a
+    /// walker holding that mutex may follow it.
+    shared_aspace: zr::AtomicConstPtr<Riscv64ArchVmAspace>,
 
     /// See `shared_aspace`.
-    pub(crate) referenced_aspace: core::sync::atomic::AtomicPtr<Riscv64ArchVmAspace>,
+    referenced_aspace: zr::AtomicConstPtr<Riscv64ArchVmAspace>,
 }
 
 #[pin_init::pinned_drop]
 impl pin_init::PinnedDrop for Riscv64ArchVmAspace {
     fn drop(self: core::pin::Pin<&mut Self>) {
-        // Destroy() will have freed the final page table if it ran correctly, and further
+        // `destroy()` will have freed the final page table if it ran correctly, and further
         // validated that everything else was freed.
         debug_assert_eq!(self.pt_pages.load(Ordering::Relaxed), 0);
     }
 }
 
 // The C++ `Riscv64ArchVmAspace` holds this object inline in an `OpaqueStorage`
-// sized by <arch/riscv64/aspace-constants.h>.
+// sized by `<arch/riscv64/aspace-constants.h>`.
 zr::static_assert_size_and_align!(
     Riscv64ArchVmAspace,
     aspace_constants::kRiscv64ArchVmAspaceStateSize,
@@ -2864,57 +2862,70 @@ zr::static_assert_size_and_align!(
 );
 
 impl Riscv64ArchVmAspace {
-    /// Constructs an aspace in place.  Nothing is mapped and no ASID is taken until
-    /// one of the `Init*` entry points runs.
+    /// Constructs a `Riscv64ArchVmAspace` in place. Nothing is mapped and no ASID is taken until
+    /// one of the `init*` methods runs.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that:
-    ///
-    /// - `ptr` is non-null, aligned to `align_of::<Self>()`, valid for exclusive writes of
-    ///   `size_of::<Self>()` bytes within a single live allocation, and remains pinned in place
-    ///   without moving or being deallocated without drop until `core::ptr::drop_in_place(ptr)`
-    ///   runs on it.
-    /// - If `aspace_type == AspaceType::Kernel`, `base == KERNEL_ASPACE_BASE` and
-    ///   `size == KERNEL_ASPACE_SIZE` (only checked with `debug_assert!` in `init_aspace`), and
-    ///   this aspace is only initialized once as the global kernel aspace (which aliases
-    ///   `KERNEL_TRANSLATION_TABLE`).
-    /// - If `test_page_alloc_func` is `Some(alloc)`, any call `alloc(0, &mut page, &mut paddr)`
-    ///   returning `0` (`ZX_OK`) must populate `page` with a freshly allocated, exclusively owned,
-    ///   non-loaned, unlinked `vm_page_t` pointer whose physical address `paddr` is page-aligned
-    ///   and mapped in the physmap (`paddr < physmap_size()`).
-    unsafe fn init_in_place(
-        ptr: *mut Self,
+    /// - `(base, size, aspace_type)` must define a valid RISC-V 64 address space configuration
+    ///   (for `AspaceType::Kernel`, `base == KERNEL_ASPACE_BASE` and `size == KERNEL_ASPACE_SIZE`,
+    ///   initialized at most once as the global kernel aspace; for `AspaceType::User`, either
+    ///   page-aligned bounds satisfying `is_user_base_size_valid(base, size)` without overflow, or
+    ///   `(0, 0)` when initialized only via `init_unified`), and the caller must uphold the
+    ///   lifecycle invariants: operational methods must not be called before an `init*` method
+    ///   succeeds or after `destroy`, and whenever any `init*` method has been called (even if it
+    ///   failed), all mappings must be cleaned up as required and `destroy` must be called before
+    ///   the `Riscv64ArchVmAspace` is dropped.
+    /// - If `test_page_alloc_func` is `Some`, it must be safe for `Riscv64ArchVmAspace` to invoke
+    ///   whenever it allocates page tables (including while `self.mutex` is held, so it must not
+    ///   re-enter `Riscv64ArchVmAspace`, violate lock ordering, or unwind), requiring at most that
+    ///   `p` and `pa` are non-null, valid, aligned, and non-overlapping for writes. Whenever
+    ///   `test_page_alloc_func` returns `Ok(())`, it must write a non-null, freshly allocated,
+    ///   exclusively owned, non-loaned, unlinked, physmap-mapped PMM `VmPage` pointer in `ALLOC`
+    ///   state to `*p` and its matching physical address (`*pa == page.paddr()`) to `*pa`,
+    ///   transferring ownership of that page to `self`.
+    unsafe fn new(
         base: usize,
         size: usize,
         aspace_type: AspaceType,
         test_page_alloc_func: Option<PageAllocFn>,
-    ) {
-        // SAFETY: `ptr` is valid, aligned storage per this function's contract; the
-        // pinned initialiser writes every field.
-        unsafe {
-            let _ = pin_init::PinInit::__pinned_init(
-                pin_init::pin_init!(Self {
-                    canary: fbl::Canary::new(),
-                    mutex <- ksync::KMutex::init(),
-                    aspace_type,
-                    base,
-                    size,
-                    test_page_alloc_func,
-                    num_active_cpus: core::sync::atomic::AtomicU32::new(0),
-                    accessed_since_last_check: core::sync::atomic::AtomicBool::new(false),
-                    asid: core::sync::atomic::AtomicU16::new(0),
-                    tt_phys: AtomicU64::new(0),
-                    tt_virt: core::ptr::null_mut::<Pte>().into(),
-                    pt_pages: core::sync::atomic::AtomicUsize::new(0),
-                    role: AspaceRole::Independent.into(),
-                    num_references: 0u32.into(),
-                    shared_aspace: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-                    referenced_aspace: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-                }),
-                ptr,
-            );
-        }
+    ) -> impl PinInit<Self> {
+        pin_init::pin_init!(Self {
+            canary: fbl::Canary::new(),
+            mutex <- ksync::KMutex::init(),
+            aspace_type,
+            base,
+            size,
+            test_page_alloc_func,
+            num_active_cpus: core::sync::atomic::AtomicU32::new(0),
+            accessed_since_last_check: core::sync::atomic::AtomicBool::new(false),
+            asid: core::sync::atomic::AtomicU16::new(0),
+            tt_phys: AtomicU64::new(0),
+            tt_virt: core::ptr::null_mut::<Pte>().into(),
+            pt_pages: core::sync::atomic::AtomicUsize::new(0),
+            role: AspaceRole::Independent.into(),
+            num_references: 0u32.into(),
+            shared_aspace: zr::AtomicConstPtr::new(core::ptr::null()),
+            referenced_aspace: zr::AtomicConstPtr::new(core::ptr::null()),
+        })
+    }
+
+    /// Constructs a `Riscv64ArchVmAspace` in place using architectural aspace flags.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::new`] for `(base, size, mmu_flags)` and
+    /// `test_page_alloc_func`, with at most one of `ARCH_ASPACE_FLAG_KERNEL` and
+    /// `ARCH_ASPACE_FLAG_GUEST` set in `mmu_flags`.
+    pub unsafe fn new_from_flags(
+        base: usize,
+        size: usize,
+        mmu_flags: ArchAspaceFlags,
+        test_page_alloc_func: Option<PageAllocFn>,
+    ) -> impl PinInit<Self> {
+        // SAFETY: Caller upholds `Self::new`'s configuration, lifecycle, and `PageAllocFn`
+        // preconditions.
+        unsafe { Self::new(base, size, AspaceType::from_flags(mmu_flags), test_page_alloc_func) }
     }
 
     fn is_kernel(&self) -> bool {
@@ -2937,34 +2948,32 @@ impl Riscv64ArchVmAspace {
 
     /// Allocates a page table page and returns its physical address.
     ///
-    /// Mirrors the C++ `Riscv64ArchVmAspace::AllocPageTable()`: use the test allocation
-    /// hook if one was installed at construction, otherwise go straight to the PMM.
+    /// Uses the test allocation hook if one was installed at construction, otherwise goes
+    /// straight to the PMM.
     fn alloc_page_table(&self) -> Result<u64, Status> {
         let (page, paddr) = match self.test_page_alloc_func {
-            None => match crate::vm::pmm::alloc_page(0) {
-                Ok((page, paddr)) => (page, paddr.0 as u64),
-                Err(_) => return Err(Status::NO_MEMORY),
-            },
+            None => {
+                let (page, paddr) = crate::vm::pmm::alloc_page(0)?;
+                (page, paddr.0 as u64)
+            }
             Some(alloc) => {
-                let mut page: *mut crate::vm::page_state::bindings::vm_page_t =
-                    core::ptr::null_mut();
-                let mut paddr: u64 = 0;
-                // SAFETY: `page` and `paddr` are valid out-parameters.
-                if unsafe { alloc(0, &mut page, &mut paddr) } != 0 {
-                    return Err(Status::NO_MEMORY);
-                }
-                // SAFETY: the hook reported success, so `page` is a valid page.
-                match unsafe { crate::vm::page::VmPagePtr::from_ffi(page) } {
-                    Some(page) => (page, paddr),
-                    None => return Err(Status::NO_MEMORY),
-                }
+                let mut page: *mut VmPage = core::ptr::null_mut();
+                let mut paddr = PAddr(0);
+                // SAFETY: `Riscv64ArchVmAspace::new`'s `# Safety` contract guarantees `alloc` is
+                // safe to invoke here while `self.mutex` is held, and `&mut page` / `&mut paddr`
+                // are non-null, aligned, non-overlapping out-pointers valid for writes.
+                unsafe { alloc(0, &mut page, &mut paddr) }?;
+                // SAFETY: Per `Riscv64ArchVmAspace::new`'s `# Safety` contract, when `alloc`
+                // returns `Ok(())` it has written a freshly allocated, exclusively owned PMM
+                // `VmPage` pointer in `ALLOC` state to `page`.
+                let page = unsafe { VmPagePtr::from_raw(page) }.ok_or(Status::NO_MEMORY)?;
+                (page, paddr.0 as u64)
             }
         };
 
         debug_assert!((paddr as usize) < physmap_size());
 
-        // Upstream `AllocPageTable()` does both of these.  The count is what lets
-        // teardown tell whether the address space handed every page table back.
+        // Track page state and count so teardown can verify every page table was returned.
         // SAFETY: `page` was just allocated and is not owned by anything else yet.
         unsafe {
             page.set_state(crate::vm::page_state::VmPageState(
@@ -2975,6 +2984,780 @@ impl Riscv64ArchVmAspace {
         ltracef!("allocated {paddr:#x}\n");
         Ok(paddr)
     }
+
+    /// Initializes a standalone address space.
+    ///
+    /// # Safety
+    ///
+    /// - `self` must be a newly constructed, uninitialized `Riscv64ArchVmAspace` with no
+    ///   concurrent accesses, and early RISC-V MMU initialization (`riscv64_mmu_early_init()`)
+    ///   must have completed.
+    /// - If `self` was constructed as `AspaceType::Kernel`, at most one kernel
+    ///   `Riscv64ArchVmAspace` instance may be initialized globally (exclusively owning
+    ///   `KERNEL_TRANSLATION_TABLE`).
+    pub unsafe fn init(&self) -> Result<(), Status> {
+        self.canary.assert();
+        ltracef!(
+            "aspace {:p}, base {:#x}, size {:#x}, type {}\n",
+            self,
+            self.base,
+            self.size,
+            self.aspace_type.name()
+        );
+        init_aspace(self, false).map(|info| commit_init(self, &info, AspaceRole::Independent))
+    }
+
+    /// Initializes a shared user address space with prepopulated top-level entries.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be a newly constructed, uninitialized user `Riscv64ArchVmAspace` with valid
+    /// shared-aspace bounds and no concurrent accesses, and early RISC-V MMU initialization
+    /// (`riscv64_mmu_early_init()`) must have completed.
+    pub unsafe fn init_shared(&self) -> Result<(), Status> {
+        self.canary.assert();
+        let info = init_aspace(self, false)?;
+        commit_init(self, &info, AspaceRole::Shared);
+        lock!(let guard = self.lock_mutex());
+        let locked = LockedAspace::new(self, &guard);
+        // SAFETY: `locked` proves the lock is held while the top-level table is filled in.
+        unsafe { init_shared_aspace_page_tables(&locked) }
+    }
+
+    /// Initializes a restricted user address space.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be a newly constructed, uninitialized user `Riscv64ArchVmAspace` with valid
+    /// restricted-aspace bounds and no concurrent accesses, and early RISC-V MMU initialization
+    /// (`riscv64_mmu_early_init()`) must have completed.
+    pub unsafe fn init_restricted(&self) -> Result<(), Status> {
+        self.canary.assert();
+        init_aspace(self, false).map(|info| commit_init(self, &info, AspaceRole::Restricted))
+    }
+
+    /// Initializes a unified address space over `shared` and `restricted`: validates that the
+    /// restricted half is empty, copies the shared half's top-level entries, and takes a
+    /// reference on each.
+    ///
+    /// # Safety
+    ///
+    /// - Early RISC-V MMU initialization (`riscv64_mmu_early_init()`) must have completed.
+    /// - `self` must be a newly constructed, uninitialized user `Riscv64ArchVmAspace` distinct
+    ///   from `shared` and `restricted` with no concurrent accesses, and `self` itself must remain
+    ///   pinned and live until after `self.destroy()` completes (since `restricted` stores a raw
+    ///   pointer to `self` in `referenced_aspace`).
+    /// - `shared` and `restricted` must be initialized via `init_shared` / `init_restricted` and
+    ///   remain live and undestroyed until after `self.destroy()` completes.
+    pub unsafe fn init_unified(&self, shared: &Self, restricted: &Self) -> Result<(), Status> {
+        self.canary.assert();
+        debug_assert_eq!(self.size, 0);
+        debug_assert_eq!(self.base, 0);
+        let info = init_aspace(self, true)?;
+        commit_init(self, &info, AspaceRole::Unified);
+
+        let top_level = NUM_PAGE_TABLE_LEVELS - 1;
+        let restricted_start = vaddr_to_index(restricted.base, top_level);
+        let restricted_end = vaddr_to_index(restricted.base + restricted.size - 1, top_level);
+        let shared_start = vaddr_to_index(shared.base, top_level);
+        let shared_end = vaddr_to_index(shared.base + shared.size - 1, top_level);
+        debug_assert!(restricted_end < shared_start);
+        // These error paths are only reachable on programmer error (guarded by `debug_assert!`s),
+        // so the root table and ASID that `init_aspace()` just took are deliberately not unwound.
+        if restricted_end >= shared_start {
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // Validate that the restricted aspace is empty and set its metadata. The check and the
+        // reference share one lock scope so that no top-level entry can be installed in between
+        // that `publish_unified_top_level()` would miss.
+        {
+            lock!(let mut g = restricted.lock_mutex());
+            let tt = *g.tt_virt();
+            let has_ref = !restricted.referenced_aspace.load(Ordering::Relaxed).is_null();
+            debug_assert!(!tt.is_null());
+            debug_assert_eq!(*g.role(), AspaceRole::Restricted);
+            debug_assert_eq!(*g.num_references(), 0);
+            debug_assert!(!has_ref);
+            if tt.is_null()
+                || *g.role() != AspaceRole::Restricted
+                || *g.num_references() != 0
+                || has_ref
+            {
+                return Err(Status::BAD_STATE);
+            }
+            for i in restricted_start..=restricted_end {
+                // SAFETY: `i` is a page-table index below NUM_PAGE_TABLE_ENTRIES, so the read
+                // stays inside the 512-entry table `tt` points at.
+                let pte = unsafe { core::ptr::read_volatile(tt.add(i)) };
+                debug_assert_eq!(pte, 0);
+                if pte != 0 {
+                    return Err(Status::BAD_STATE);
+                }
+            }
+            let n = *g.num_references() + 1;
+            *g.as_mut().num_references_mut() = n;
+            // Relaxed suffices: `restricted.referenced_aspace` is written under `restricted.mutex`
+            // (which readers hold when dereferencing it), and `self.referenced_aspace` is written
+            // during single-threaded `init_unified` before publication. Recording
+            // `self.referenced_aspace` here ensures a later `self.destroy()` still unlinks
+            // `restricted` if `shared` validation fails below.
+            restricted.referenced_aspace.store(core::ptr::from_ref(self), Ordering::Relaxed);
+            self.referenced_aspace.store(core::ptr::from_ref(restricted), Ordering::Relaxed);
+        }
+
+        // Copy all mappings from the shared aspace and set its metadata.
+        {
+            lock!(let mut g = shared.lock_mutex());
+            let tt = *g.tt_virt();
+            debug_assert!(!tt.is_null());
+            debug_assert_eq!(*g.role(), AspaceRole::Shared);
+            if tt.is_null() || *g.role() != AspaceRole::Shared {
+                return Err(Status::BAD_STATE);
+            }
+            for i in shared_start..=shared_end {
+                // SAFETY: `i` is a page-table index below NUM_PAGE_TABLE_ENTRIES, so both
+                // accesses stay inside the 512-entry tables `tt` and `info.tt_virt` point at.
+                unsafe {
+                    let pte = core::ptr::read_volatile(tt.add(i));
+                    core::ptr::write_volatile(info.tt_virt.add(i), pte);
+                }
+            }
+            let n = *g.num_references() + 1;
+            *g.as_mut().num_references_mut() = n;
+            // A shared aspace may back many unified aspaces; the context switch path reads
+            // `shared_aspace` lock-free. Relaxed suffices: written once during single-threaded
+            // `init_unified` before publication.
+            self.shared_aspace.store(core::ptr::from_ref(shared), Ordering::Relaxed);
+        }
+
+        Ok(())
+    }
+
+    /// Tears down this address space: a unified aspace drops its references on its shared and
+    /// restricted halves; any other releases its page tables and ASID.
+    ///
+    /// # Safety
+    ///
+    /// `self` must not be the kernel address space or active on any CPU, must have no concurrent
+    /// operations running on it, any unified aspaces referencing `self` must already be
+    /// destroyed, and if `self` is unified its constituent `shared` and `restricted` aspaces must
+    /// still be live.
+    pub unsafe fn destroy(&self) -> Result<(), Status> {
+        self.canary.assert();
+        ltracef!("aspace {:p}\n", self);
+        debug_assert_ne!(self.aspace_type, AspaceType::Kernel);
+
+        let (shared, restricted) = {
+            lock!(let mut guard = self.lock_mutex());
+            if *guard.role() == AspaceRole::Unified {
+                // Take the references taken by `init_unified()` out of this aspace now; they are
+                // dropped below, outside this lock, so the shared and restricted aspaces are only
+                // ever locked one at a time here.
+                // Relaxed suffices: `destroy` runs single-threaded after all concurrent uses
+                // cease.
+                let shared = self.shared_aspace.swap(core::ptr::null(), Ordering::Relaxed);
+                let restricted = self.referenced_aspace.swap(core::ptr::null(), Ordering::Relaxed);
+                (shared, restricted)
+            } else {
+                let asid = self.asid.load(Ordering::Relaxed);
+                let tt_phys = self.tt_phys.load(Ordering::Relaxed);
+                // SAFETY: `*guard.tt_virt()` is null (if `self` was never initialized or already
+                // destroyed) or points to `self`'s exclusively owned root translation table with
+                // matching `tt_phys`.
+                let result = unsafe {
+                    destroy_individual_aspace(
+                        self,
+                        *guard.role(),
+                        *guard.num_references(),
+                        self.base,
+                        self.size,
+                        *guard.tt_virt(),
+                        asid,
+                        tt_phys,
+                    )
+                };
+                return match result {
+                    Ok(()) => {
+                        *guard.as_mut().tt_virt_mut() = core::ptr::null_mut();
+                        self.tt_phys.store(0, Ordering::Relaxed);
+                        self.asid.store(MMU_RISCV64_UNUSED_ASID, Ordering::Relaxed);
+                        Ok(())
+                    }
+                    Err(status) => Err(status),
+                };
+            }
+        };
+
+        if !shared.is_null() {
+            // SAFETY: the shared aspace outlives every unified aspace referencing it.
+            let shared_ref = unsafe { &*shared };
+            lock!(let mut g = shared_ref.lock_mutex());
+            debug_assert!(*g.num_references() > 0);
+            let n = g.num_references().saturating_sub(1);
+            *g.as_mut().num_references_mut() = n;
+        }
+        if !restricted.is_null() {
+            // SAFETY: as above; a restricted aspace is referenced by exactly one unified aspace,
+            // this one.
+            let restricted_ref = unsafe { &*restricted };
+            lock!(let mut g = restricted_ref.lock_mutex());
+            debug_assert!(*g.num_references() == 1);
+            debug_assert!(core::ptr::eq(
+                restricted_ref.referenced_aspace.load(Ordering::Relaxed),
+                self
+            ));
+            let n = g.num_references().saturating_sub(1);
+            *g.as_mut().num_references_mut() = n;
+            restricted_ref.referenced_aspace.store(core::ptr::null(), Ordering::Relaxed);
+        }
+
+        {
+            lock!(let mut guard = self.lock_mutex());
+            let asid = self.asid.load(Ordering::Relaxed);
+            let tt_phys = self.tt_phys.load(Ordering::Relaxed);
+            destroy_unified_aspace(self, asid, tt_phys);
+            *guard.as_mut().tt_virt_mut() = core::ptr::null_mut();
+            self.tt_phys.store(0, Ordering::Relaxed);
+            self.asid.store(MMU_RISCV64_UNUSED_ASID, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Maps `phys` pages starting at `vaddr`.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be an initialized, non-unified `Riscv64ArchVmAspace`, and the virtual and
+    /// physical ranges must be valid to map with `mmu_flags` and `existing_action`.
+    pub unsafe fn map(
+        &self,
+        vaddr: usize,
+        phys: &[PAddr],
+        mmu_flags: ArchMmuFlags,
+        existing_action: ExistingEntryAction,
+    ) -> Result<(), Status> {
+        self.canary.assert();
+        ltracef!("vaddr {vaddr:#x} count {} flags {mmu_flags:#x}\n", phys.len());
+        lock!(let guard = self.lock_mutex());
+        let locked = LockedAspace::new(self, &guard);
+        // SAFETY: `locked` proves the lock is held for the whole walk, and caller upholds
+        // initialization and range preconditions.
+        unsafe { aspace_map(&locked, vaddr, phys, mmu_flags, existing_action) }
+    }
+
+    /// Maps `count` physically contiguous pages starting at `paddr` to `vaddr`.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be an initialized, non-unified `Riscv64ArchVmAspace`, and the virtual and
+    /// physical ranges must be valid to map with `mmu_flags`.
+    pub unsafe fn map_contiguous(
+        &self,
+        vaddr: usize,
+        paddr: PAddr,
+        count: usize,
+        mmu_flags: ArchMmuFlags,
+    ) -> Result<(), Status> {
+        self.canary.assert();
+        ltracef!("vaddr {vaddr:#x} paddr {:#x} count {count} flags {mmu_flags:#x}\n", paddr.0);
+        lock!(let guard = self.lock_mutex());
+        let locked = LockedAspace::new(self, &guard);
+        // SAFETY: `locked` proves the lock is held for the whole walk, and caller upholds
+        // initialization and range preconditions.
+        unsafe { aspace_map_contiguous(&locked, vaddr, paddr, count, mmu_flags) }
+    }
+
+    /// Unmaps `count` pages starting at `vaddr`.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be an initialized, non-unified `Riscv64ArchVmAspace`, and unmapping the range
+    /// with `enlarge` must preserve memory safety and page ownership.
+    pub unsafe fn unmap(
+        &self,
+        vaddr: usize,
+        count: usize,
+        enlarge: ArchUnmapOptions,
+    ) -> Result<(), Status> {
+        self.canary.assert();
+        ltracef!("vaddr {vaddr:#x} count {count}\n");
+        lock!(let guard = self.lock_mutex());
+        let locked = LockedAspace::new(self, &guard);
+        // SAFETY: `locked` proves the lock is held for the whole walk, and caller upholds
+        // initialization and range preconditions.
+        unsafe { aspace_unmap(&locked, vaddr, count, enlarge) }
+    }
+
+    /// Updates page protections on `count` pages starting at `vaddr`.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be an initialized, non-unified `Riscv64ArchVmAspace`, and updating protections
+    /// with `mmu_flags` and `enlarge` must preserve memory safety.
+    pub unsafe fn protect(
+        &self,
+        vaddr: usize,
+        count: usize,
+        mmu_flags: ArchMmuFlags,
+        enlarge: ArchUnmapOptions,
+    ) -> Result<(), Status> {
+        self.canary.assert();
+        ltracef!("vaddr {vaddr:#x} count {count} flags {mmu_flags:#x}\n");
+        lock!(let guard = self.lock_mutex());
+        let locked = LockedAspace::new(self, &guard);
+        // SAFETY: `locked` proves the lock is held for the whole walk, and caller upholds
+        // initialization and range preconditions.
+        unsafe { aspace_protect(&locked, vaddr, count, mmu_flags, enlarge) }
+    }
+
+    /// Returns whether this address space has been accessed since the last check, optionally
+    /// clearing the flag when no CPUs are actively executing in it.
+    pub fn accessed_since_last_check(&self, clear: bool) -> bool {
+        // Relaxed suffices: advisory check for active execution on any hart during page-queue
+        // aging, pairing with relaxed `fetch_add`/`fetch_sub` in `aspace_context_switch`.
+        accessed_since_last_check(
+            self.num_active_cpus.load(Ordering::Relaxed),
+            &self.accessed_since_last_check,
+            clear,
+        )
+    }
+
+    /// Harvests accessed bits across `count` pages starting at `vaddr`.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be an initialized, non-unified `Riscv64ArchVmAspace`, and mapped pages in the
+    /// range must be valid PMM-managed pages eligible for `PageQueues::mark_accessed`.
+    pub unsafe fn harvest_accessed(
+        &self,
+        vaddr: usize,
+        count: usize,
+        _non_terminal_action: NonTerminalAction,
+        terminal_action: TerminalAction,
+    ) -> Result<(), Status> {
+        self.canary.assert();
+        ltracef!("vaddr {vaddr:#x} count {count}\n");
+        lock!(let guard = self.lock_mutex());
+        let locked = LockedAspace::new(self, &guard);
+        // SAFETY: `locked` proves the lock is held for the whole walk, and caller upholds
+        // initialization and PMM page-queue preconditions.
+        unsafe { aspace_harvest_accessed(&locked, vaddr, count, terminal_action) }
+    }
+
+    /// Marks pages in `[vaddr, vaddr + count * page::SIZE)` as accessed.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be an initialized, non-unified `Riscv64ArchVmAspace`.
+    pub unsafe fn mark_accessed(&self, vaddr: usize, count: usize) -> Result<(), Status> {
+        self.canary.assert();
+        ltracef!("vaddr {vaddr:#x} count {count}\n");
+        lock!(let guard = self.lock_mutex());
+        let locked = LockedAspace::new(self, &guard);
+        // SAFETY: `locked` proves the lock is held for the whole walk, and caller upholds
+        // initialization preconditions.
+        unsafe { aspace_mark_accessed(&locked, vaddr, count) }
+    }
+
+    /// Returns the physical address of the root translation table.
+    pub fn arch_table_phys(&self) -> PAddr {
+        // Relaxed suffices: written once during single-threaded `init*` before publication.
+        PAddr(self.tt_phys.load(Ordering::Relaxed) as usize)
+    }
+
+    /// Queries the physical address and architectural MMU flags mapped at `vaddr`.
+    pub fn query(&self, vaddr: usize) -> Result<(PAddr, ArchMmuFlags), Status> {
+        // Held across the walk: `query_page_table` reads the tables.
+        lock!(let guard = self.lock_mutex());
+        self.canary.assert();
+        ltracef!("aspace {:p}, vaddr {vaddr:#x}\n", self);
+        if *guard.role() == AspaceRole::Unified {
+            core::hint::cold_path();
+            debug_assert!(false, "query called on unified aspace");
+            return Err(Status::BAD_STATE);
+        }
+        let tt_virt = *guard.tt_virt();
+        query_page_table(tt_virt, self.base, self.size, vaddr)
+    }
+
+    /// Picks a page-aligned candidate virtual address starting at `base`.
+    pub fn pick_spot(
+        &self,
+        base: usize,
+        _end: usize,
+        _align: usize,
+        _size: usize,
+        _mmu_flags: ArchMmuFlags,
+    ) -> usize {
+        self.canary.assert();
+        // riscv64 places no architectural constraint on where a mapping may go, so the bottom of
+        // the gap the caller found is always acceptable. The caller
+        // (`VmAddressRegion::alloc_spot_locked_region`) treats anything outside the gap as an
+        // allocation failure and panics, so this must return a usable address.
+        (base + page::SIZE - 1) & !PAGE_MASK
+    }
+
+    /// Switches the active user address space hardware context on the current hart.
+    ///
+    /// # Safety
+    ///
+    /// Early RISC-V MMU initialization (`riscv64_mmu_early_init()`) must have completed,
+    /// interrupts must be disabled on the calling hart, `old` must match the active user address
+    /// space on this hart (or `None`), and `new` (if `Some`) must be an initialized user
+    /// `Riscv64ArchVmAspace` (distinct from `old`) that is not destroyed while loaded on this hart
+    /// (with live `shared_aspace`/`referenced_aspace` if unified).
+    pub unsafe fn context_switch(old: Option<&Self>, new: Option<&Self>) {
+        // SAFETY: Caller upholds `aspace_context_switch`'s hardware, interrupt, and lifetime
+        // preconditions.
+        unsafe { aspace_context_switch(old, new) };
+    }
+}
+
+/// Constructs a `Riscv64ArchVmAspace` in place in the C++ wrapper's `rust_aspace_` storage.
+///
+/// # Safety
+///
+/// - `ptr` must be non-null, aligned to `align_of::<Riscv64ArchVmAspace>()`, valid for exclusive
+///   writes of `size_of::<Riscv64ArchVmAspace>()` bytes within a single live allocation, and
+///   remain pinned until `rust_riscv64_aspace_destruct` drops it.
+/// - Caller must uphold [`Riscv64ArchVmAspace::new_from_flags`]'s configuration, flag
+///   mutual-exclusivity, lifecycle, and `PageAllocFn` preconditions.
+// SAFETY: `rust_riscv64_aspace_construct` is a unique linker symbol matching `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_construct(
+    ptr: *mut Riscv64ArchVmAspace,
+    base: usize,
+    size: usize,
+    mmu_flags: ArchAspaceFlags,
+    paf: Option<PageAllocFn>,
+) {
+    // SAFETY: Caller upholds `Riscv64ArchVmAspace::new_from_flags`'s preconditions.
+    let init = unsafe { Riscv64ArchVmAspace::new_from_flags(base, size, mmu_flags, paf) };
+    // SAFETY: Caller guarantees `ptr` is valid, aligned, pinned uninitialized storage for
+    // `Riscv64ArchVmAspace`.
+    let Ok(()) = unsafe { init.__pinned_init(ptr) };
+}
+
+/// Drops a `Riscv64ArchVmAspace` constructed by `rust_riscv64_aspace_construct`.
+///
+/// # Safety
+///
+/// `ptr` must point to a live pinned `Riscv64ArchVmAspace` previously initialized by
+/// `rust_riscv64_aspace_construct`, with exclusive access and dropped at most once.
+// SAFETY: `rust_riscv64_aspace_destruct` is a unique linker symbol matching `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_destruct(ptr: *mut Riscv64ArchVmAspace) {
+    // SAFETY: Caller guarantees `ptr` is initialized, exclusively owned, and dropped once.
+    unsafe { core::ptr::drop_in_place(ptr) };
+}
+
+/// Tears down a `Riscv64ArchVmAspace` via [`Riscv64ArchVmAspace::destroy`].
+///
+/// # Safety
+///
+/// `ptr` must be a valid, non-null, aligned pointer to a live `Riscv64ArchVmAspace`, and the
+/// caller must uphold [`Riscv64ArchVmAspace::destroy`]'s preconditions.
+// SAFETY: `rust_riscv64_aspace_destroy` is a unique linker symbol matching `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_destroy(
+    ptr: *mut Riscv64ArchVmAspace,
+) -> Result<(), Status> {
+    // SAFETY: Caller guarantees `ptr` points to a live `Riscv64ArchVmAspace` and upholds
+    // `destroy`'s preconditions.
+    unsafe { (*ptr).destroy() }
+}
+
+/// Maps `count` physical pages from `paddrs` at `vaddr` via [`Riscv64ArchVmAspace::map`].
+///
+/// # Safety
+///
+/// - `ptr` must be a valid, non-null, aligned pointer to a live `Riscv64ArchVmAspace`.
+/// - When `count > 0`, `paddrs` must be non-null, aligned to `align_of::<PAddr>()`, valid to read
+///   `count` initialized `PAddr` values within a single allocation of size `<= isize::MAX`, and
+///   not mutated concurrently for the duration of this call.
+/// - Caller must uphold [`Riscv64ArchVmAspace::map`]'s preconditions.
+// SAFETY: `rust_riscv64_aspace_map` is a unique linker symbol matching `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_map(
+    ptr: *mut Riscv64ArchVmAspace,
+    vaddr: usize,
+    paddrs: *const PAddr,
+    count: usize,
+    mmu_flags: ArchMmuFlags,
+    existing_action: ExistingEntryAction,
+) -> Result<(), Status> {
+    // SAFETY: Caller guarantees `ptr` points to a live `Riscv64ArchVmAspace`.
+    let aspace = unsafe { &*ptr };
+    // SAFETY: Caller guarantees `paddrs` is valid for `count` initialized reads when `count > 0`.
+    let phys = unsafe { zr::slice_from_raw_parts(paddrs, count) };
+    // SAFETY: Caller upholds `Riscv64ArchVmAspace::map`'s preconditions.
+    unsafe { aspace.map(vaddr, phys, mmu_flags, existing_action) }
+}
+
+/// Maps `count` contiguous physical pages at `vaddr` via [`Riscv64ArchVmAspace::map_contiguous`].
+///
+/// # Safety
+///
+/// `ptr` must be a valid, non-null, aligned pointer to a live `Riscv64ArchVmAspace`, and the
+/// caller must uphold [`Riscv64ArchVmAspace::map_contiguous`]'s preconditions.
+// SAFETY: `rust_riscv64_aspace_map_contiguous` is a unique linker symbol matching
+// `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_map_contiguous(
+    ptr: *mut Riscv64ArchVmAspace,
+    vaddr: usize,
+    paddr: PAddr,
+    count: usize,
+    mmu_flags: ArchMmuFlags,
+) -> Result<(), Status> {
+    // SAFETY: Caller guarantees `ptr` points to a live `Riscv64ArchVmAspace` and upholds
+    // `map_contiguous`'s preconditions.
+    unsafe { (*ptr).map_contiguous(vaddr, paddr, count, mmu_flags) }
+}
+
+/// Unmaps `count` pages starting at `vaddr` via [`Riscv64ArchVmAspace::unmap`].
+///
+/// # Safety
+///
+/// `ptr` must be a valid, non-null, aligned pointer to a live `Riscv64ArchVmAspace`, and the
+/// caller must uphold [`Riscv64ArchVmAspace::unmap`]'s preconditions.
+// SAFETY: `rust_riscv64_aspace_unmap` is a unique linker symbol matching `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_unmap(
+    ptr: *mut Riscv64ArchVmAspace,
+    vaddr: usize,
+    count: usize,
+    enlarge: ArchUnmapOptions,
+) -> Result<(), Status> {
+    // SAFETY: Caller guarantees `ptr` points to a live `Riscv64ArchVmAspace` and upholds
+    // `unmap`'s preconditions.
+    unsafe { (*ptr).unmap(vaddr, count, enlarge) }
+}
+
+/// Updates protections on `count` pages starting at `vaddr` via [`Riscv64ArchVmAspace::protect`].
+///
+/// # Safety
+///
+/// `ptr` must be a valid, non-null, aligned pointer to a live `Riscv64ArchVmAspace`, and the
+/// caller must uphold [`Riscv64ArchVmAspace::protect`]'s preconditions.
+// SAFETY: `rust_riscv64_aspace_protect` is a unique linker symbol matching `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_protect(
+    ptr: *mut Riscv64ArchVmAspace,
+    vaddr: usize,
+    count: usize,
+    mmu_flags: ArchMmuFlags,
+    enlarge: ArchUnmapOptions,
+) -> Result<(), Status> {
+    // SAFETY: Caller guarantees `ptr` points to a live `Riscv64ArchVmAspace` and upholds
+    // `protect`'s preconditions.
+    unsafe { (*ptr).protect(vaddr, count, mmu_flags, enlarge) }
+}
+
+/// Returns whether the address space has been accessed since the last check.
+///
+/// # Safety
+///
+/// `ptr` must be a valid, non-null, aligned pointer to a live `Riscv64ArchVmAspace`.
+// SAFETY: `rust_riscv64_aspace_accessed_since_last_check` is a unique linker symbol matching
+// `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_accessed_since_last_check(
+    ptr: *mut Riscv64ArchVmAspace,
+    clear: bool,
+) -> bool {
+    // SAFETY: Caller guarantees `ptr` points to a live `Riscv64ArchVmAspace`.
+    unsafe { (*ptr).accessed_since_last_check(clear) }
+}
+
+/// Harvests accessed bits across `count` pages via [`Riscv64ArchVmAspace::harvest_accessed`].
+///
+/// # Safety
+///
+/// `ptr` must be a valid, non-null, aligned pointer to a live `Riscv64ArchVmAspace`, and the
+/// caller must uphold [`Riscv64ArchVmAspace::harvest_accessed`]'s preconditions.
+// SAFETY: `rust_riscv64_aspace_harvest_accessed` is a unique linker symbol matching
+// `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_harvest_accessed(
+    ptr: *mut Riscv64ArchVmAspace,
+    vaddr: usize,
+    count: usize,
+    terminal: TerminalAction,
+) -> Result<(), Status> {
+    // SAFETY: Caller guarantees `ptr` points to a live `Riscv64ArchVmAspace` and upholds
+    // `harvest_accessed`'s preconditions.
+    unsafe { (*ptr).harvest_accessed(vaddr, count, NonTerminalAction::Retain, terminal) }
+}
+
+/// Marks `count` pages starting at `vaddr` as accessed via [`Riscv64ArchVmAspace::mark_accessed`].
+///
+/// # Safety
+///
+/// `ptr` must be a valid, non-null, aligned pointer to a live `Riscv64ArchVmAspace`, and the
+/// caller must uphold [`Riscv64ArchVmAspace::mark_accessed`]'s preconditions.
+// SAFETY: `rust_riscv64_aspace_mark_accessed` is a unique linker symbol matching
+// `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_mark_accessed(
+    ptr: *mut Riscv64ArchVmAspace,
+    vaddr: usize,
+    count: usize,
+) -> Result<(), Status> {
+    // SAFETY: Caller guarantees `ptr` points to a live `Riscv64ArchVmAspace` and upholds
+    // `mark_accessed`'s preconditions.
+    unsafe { (*ptr).mark_accessed(vaddr, count) }
+}
+
+/// Returns the root physical translation table address via
+/// [`Riscv64ArchVmAspace::arch_table_phys`].
+///
+/// # Safety
+///
+/// `ptr` must be a valid, non-null, aligned pointer to a live `Riscv64ArchVmAspace`.
+// SAFETY: `rust_riscv64_aspace_arch_table_phys` is a unique linker symbol matching
+// `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_arch_table_phys(ptr: *const Riscv64ArchVmAspace) -> u64 {
+    // SAFETY: Caller guarantees `ptr` points to a live `Riscv64ArchVmAspace`.
+    unsafe { (*ptr).arch_table_phys().0 as u64 }
+}
+
+/// Queries the physical address and MMU flags mapped at `vaddr` via [`Riscv64ArchVmAspace::query`].
+///
+/// # Safety
+///
+/// - `ptr` must be a valid, non-null, aligned pointer to a live `Riscv64ArchVmAspace`.
+/// - If non-null, `out_paddr` and `out_mmu_flags` must be aligned (`align_of::<u64>()` and
+///   `align_of::<u8>()`), valid for writes without concurrent access for the duration of this
+///   call, and must not alias `*ptr` or each other.
+// SAFETY: `rust_riscv64_aspace_query` is a unique linker symbol matching `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_query(
+    ptr: *mut Riscv64ArchVmAspace,
+    vaddr: usize,
+    out_paddr: *mut u64,
+    out_mmu_flags: *mut u8,
+) -> Result<(), Status> {
+    // SAFETY: Caller guarantees `ptr` points to a live `Riscv64ArchVmAspace`.
+    let (pa, flags) = unsafe { (*ptr).query(vaddr) }?;
+    if !out_paddr.is_null() {
+        // SAFETY: Caller guarantees non-null `out_paddr` is aligned, valid for writes, and
+        // non-aliasing; `ptr::write` avoids forming `&mut u64` to uninitialized storage.
+        unsafe { out_paddr.write(pa.0 as u64) };
+    }
+    if !out_mmu_flags.is_null() {
+        // SAFETY: Caller guarantees non-null `out_mmu_flags` is aligned, valid for writes, and
+        // non-aliasing; `ptr::write` avoids forming `&mut u8` to uninitialized storage.
+        unsafe { out_mmu_flags.write(flags) };
+    }
+    Ok(())
+}
+
+/// Picks a virtual address spot via [`Riscv64ArchVmAspace::pick_spot`].
+///
+/// # Safety
+///
+/// `ptr` must be a valid, non-null, aligned pointer to a live `Riscv64ArchVmAspace`.
+// SAFETY: `rust_riscv64_aspace_pick_spot` is a unique linker symbol matching `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_pick_spot(
+    ptr: *mut Riscv64ArchVmAspace,
+    base: usize,
+    end: usize,
+    align: usize,
+    size: usize,
+    mmu_flags: ArchMmuFlags,
+) -> usize {
+    // SAFETY: Caller guarantees `ptr` points to a live `Riscv64ArchVmAspace`.
+    unsafe { (*ptr).pick_spot(base, end, align, size, mmu_flags) }
+}
+
+/// Initializes a standalone address space via [`Riscv64ArchVmAspace::init`].
+///
+/// # Safety
+///
+/// `ptr` must be a valid, non-null, aligned pointer to a live `Riscv64ArchVmAspace`, and the
+/// caller must uphold [`Riscv64ArchVmAspace::init`]'s preconditions.
+// SAFETY: `rust_riscv64_aspace_init` is a unique linker symbol matching `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_init(ptr: *mut Riscv64ArchVmAspace) -> Result<(), Status> {
+    // SAFETY: Caller guarantees `ptr` points to a live `Riscv64ArchVmAspace` and upholds `init`'s
+    // preconditions.
+    unsafe { (*ptr).init() }
+}
+
+/// Initializes a shared user address space via [`Riscv64ArchVmAspace::init_shared`].
+///
+/// # Safety
+///
+/// `ptr` must be a valid, non-null, aligned pointer to a live `Riscv64ArchVmAspace`, and the
+/// caller must uphold [`Riscv64ArchVmAspace::init_shared`]'s preconditions.
+// SAFETY: `rust_riscv64_aspace_init_shared` is a unique linker symbol matching `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_init_shared(
+    ptr: *mut Riscv64ArchVmAspace,
+) -> Result<(), Status> {
+    // SAFETY: Caller guarantees `ptr` points to a live `Riscv64ArchVmAspace` and upholds
+    // `init_shared`'s preconditions.
+    unsafe { (*ptr).init_shared() }
+}
+
+/// Initializes a restricted user address space via [`Riscv64ArchVmAspace::init_restricted`].
+///
+/// # Safety
+///
+/// `ptr` must be a valid, non-null, aligned pointer to a live `Riscv64ArchVmAspace`, and the
+/// caller must uphold [`Riscv64ArchVmAspace::init_restricted`]'s preconditions.
+// SAFETY: `rust_riscv64_aspace_init_restricted` is a unique linker symbol matching
+// `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_init_restricted(
+    ptr: *mut Riscv64ArchVmAspace,
+) -> Result<(), Status> {
+    // SAFETY: Caller guarantees `ptr` points to a live `Riscv64ArchVmAspace` and upholds
+    // `init_restricted`'s preconditions.
+    unsafe { (*ptr).init_restricted() }
+}
+
+/// Initializes a unified user address space via [`Riscv64ArchVmAspace::init_unified`].
+///
+/// # Safety
+///
+/// `ptr`, `shared`, and `restricted` must be valid, non-null, aligned pointers to live
+/// `Riscv64ArchVmAspace`s, and the caller must uphold [`Riscv64ArchVmAspace::init_unified`]'s
+/// preconditions.
+// SAFETY: `rust_riscv64_aspace_init_unified` is a unique linker symbol matching
+// `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_init_unified(
+    ptr: *mut Riscv64ArchVmAspace,
+    shared: *mut Riscv64ArchVmAspace,
+    restricted: *mut Riscv64ArchVmAspace,
+) -> Result<(), Status> {
+    // SAFETY: Caller guarantees all three pointers are live `Riscv64ArchVmAspace`s and upholds
+    // `init_unified`'s preconditions.
+    unsafe { (*ptr).init_unified(&*shared, &*restricted) }
+}
+
+/// Switches the active user address space hardware context via
+/// [`Riscv64ArchVmAspace::context_switch`].
+///
+/// # Safety
+///
+/// When non-null, `old` and `new` must be valid, aligned pointers to live `Riscv64ArchVmAspace`s,
+/// and the caller must uphold [`Riscv64ArchVmAspace::context_switch`]'s preconditions.
+// SAFETY: `rust_riscv64_aspace_context_switch` is a unique linker symbol matching
+// `<arch/aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_riscv64_aspace_context_switch(
+    old: *mut Riscv64ArchVmAspace,
+    new: *mut Riscv64ArchVmAspace,
+) {
+    // SAFETY: Caller guarantees non-null pointers refer to live `Riscv64ArchVmAspace`s and
+    // upholds `context_switch`'s preconditions.
+    unsafe { Riscv64ArchVmAspace::context_switch(old.as_ref(), new.as_ref()) };
 }
 
 /// An aspace whose mutex the caller holds: the page table walkers' view.
@@ -2982,7 +3765,7 @@ impl Riscv64ArchVmAspace {
 /// Built from the guard rather than from a pointer so that the guarded fields the
 /// walkers read (`role`, `tt_virt`) are provably under the lock, and so that the
 /// caller is obliged to keep holding it for the whole walk -- the walkers assume
-/// serialized access to the tables, as upstream's `TA_REQ(lock_)` spelled out.
+/// serialized access to the tables.
 struct LockedAspace<'a, 'g> {
     aspace: &'a Riscv64ArchVmAspace,
     guard: &'a Riscv64ArchVmAspaceMutexGuard<'g>,
@@ -3009,7 +3792,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         self.aspace.is_valid_range(vaddr, count)
     }
 
-    /// The root translation table, or null before `Init*()` / after `Destroy()`.
+    /// The root translation table, or null before `init*()` / after `destroy()`.
     fn top_table(&self) -> *mut Pte {
         *self.guard.tt_virt()
     }
@@ -3049,14 +3832,14 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         }
         // SAFETY: a restricted aspace's `referenced_aspace` is only ever cleared under
         // the restricted aspace's mutex, which this view proves is held, and the
-        // unified aspace it names is not freed until after `Destroy()` has cleared it.
+        // unified aspace it names is not freed until after `destroy()` has cleared it.
         Some(unsafe { &*unified })
     }
 
-    /// The address space identity that TLB invalidations for this aspace need.  A
+    /// The address space identity that TLB invalidations for this aspace need. A
     /// restricted aspace's mappings are also reachable through its unified aspace, so
-    /// that ASID must be flushed as well, as upstream `FlushAsid()` / `FlushTLBEntry()`
-    /// do.
+    /// that ASID must be flushed as well (used by `flush_asid()` and
+    /// `flush_tlb_entry_run()`).
     fn flush_target(&self) -> FlushTarget {
         let unified_asid = self.unified_aspace().map(|u| u.asid.load(Ordering::Relaxed));
         FlushTarget {
@@ -3072,16 +3855,17 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
     /// aspace that references it, so the unified aspace sees the restricted half's
     /// page tables come and go.  A no-op for every other kind of aspace.
     ///
-    /// Lock order: this aspace's mutex (held), then the unified aspace's.  Nothing
-    /// ever takes the two the other way round -- `InitUnified()` and `Destroy()` lock
-    /// them one at a time -- which is what upstream's `AssertOrderedLock` in
-    /// `MapPages()` / `UnmapPageTable()` relied on.
+    /// Lock order: non-unified acquisitions are unordered (order `0`); this method (called from
+    /// `map_page_table()` and `unmap_page_table()`, and gated on `self.is_restricted()` via
+    /// `self.unified_aspace()`) holds the restricted aspace's mutex at order `0` and acquires the
+    /// unified aspace's mutex at order `1` via `MutexOrderedPolicy`. Nothing ever takes two
+    /// aspaces in the reverse order (`init_unified()` and `destroy()` lock them one at a time).
     fn publish_unified_top_level(&self, index: usize, pte: Pte) {
         debug_assert!(index < NUM_PAGE_TABLE_ENTRIES);
         let Some(unified) = self.unified_aspace() else {
             return;
         };
-        lock!(let guard = unified.lock_mutex());
+        lock!(let guard = unified.lock_mutex_policy_with::<MutexOrderedPolicy>(1));
         let unified_top_table = *guard.tt_virt();
         if unified_top_table.is_null() {
             return;
@@ -3103,571 +3887,6 @@ fn commit_init(aspace: &Riscv64ArchVmAspace, info: &AspaceInitInfo, role: Aspace
     *fields.tt_virt = info.tt_virt;
     *fields.role = role;
     ltracef!("tt_phys {:#x} tt_virt {:p}\n", info.tt_phys, info.tt_virt);
-}
-
-// C FFI exports: the `rust_riscv64_aspace_*` entry points `Riscv64ArchVmAspace`
-// (`<arch/aspace.h>`) forwards to.  Each takes the C++ object's `rust_aspace_`.  A
-// `Result<(), Status>` return is ABI-identical to `zx_status_t`.
-
-/// Constructs the aspace in the C++ object's `rust_aspace_` storage.
-///
-/// # Safety
-///
-/// The caller must ensure that:
-///
-/// - `ptr` is non-null, aligned to `align_of::<Riscv64ArchVmAspace>()`, valid for exclusive writes
-///   of `size_of::<Riscv64ArchVmAspace>()` bytes within a single live allocation, and remains
-///   pinned in place without moving or being deallocated without drop until
-///   `rust_riscv64_aspace_destruct` is called on it.
-/// - `ARCH_ASPACE_FLAG_KERNEL` and `ARCH_ASPACE_FLAG_GUEST` are not both set in `mmu_flags`
-///   (`AspaceType::from_flags` checks this only with `debug_assert!`, so setting both in release
-///   builds selects `AspaceType::Kernel` and aliases `KERNEL_TRANSLATION_TABLE`).
-/// - If `ARCH_ASPACE_FLAG_KERNEL` is set in `mmu_flags`, `base == KERNEL_ASPACE_BASE` and
-///   `size == KERNEL_ASPACE_SIZE` (checked only with `debug_assert!` in `init_aspace`), and the
-///   aspace is only initialized once as the global kernel aspace.
-/// - For user aspaces, either `(base, size)` is page-aligned and satisfies
-///   `is_user_base_size_valid(base, size)` without overflow, or `(base, size) == (0, 0)` when the
-///   aspace will only be initialized as a unified aspace via `rust_riscv64_aspace_init_unified`.
-/// - If `paf` is `Some(alloc)`, it satisfies [`Riscv64ArchVmAspace::init_in_place`]'s page
-///   allocation preconditions (returning freshly allocated, exclusively owned, non-loaned,
-///   unlinked `vm_page_t` pointers with page-aligned physmap-mapped physical addresses).
-// SAFETY: `rust_riscv64_aspace_construct` is a unique linker symbol matching `<arch/aspace.h>`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_riscv64_aspace_construct(
-    ptr: *mut Riscv64ArchVmAspace,
-    base: usize,
-    size: usize,
-    mmu_flags: ArchMmuFlags,
-    paf: Option<PageAllocFn>,
-) {
-    let aspace_type = AspaceType::from_flags(mmu_flags);
-    // SAFETY: Caller guarantees `ptr` is non-null, aligned, exclusively writable, pinned storage
-    // for `Riscv64ArchVmAspace` until `rust_riscv64_aspace_destruct`, upholds the `mmu_flags`
-    // mutual-exclusivity and `(base, size)` preconditions (so `AspaceType::Kernel` only arises for
-    // the global kernel aspace with valid kernel bounds), and upholds `paf`'s allocation contract,
-    // discharging every precondition of `Riscv64ArchVmAspace::init_in_place`.
-    unsafe { Riscv64ArchVmAspace::init_in_place(ptr, base, size, aspace_type, paf) }
-}
-
-/// Drops the aspace constructed by `rust_riscv64_aspace_construct`.
-///
-/// # Safety
-/// `ptr` must be an aspace `rust_riscv64_aspace_construct` built that has not
-/// already been passed here.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_destruct(ptr: *mut Riscv64ArchVmAspace) {
-    // SAFETY: `ptr` is a live aspace per this function's contract, and it is dropped
-    // exactly once.
-    unsafe { core::ptr::drop_in_place(ptr) };
-}
-
-/// Tears down an address space: frees its page tables and releases its ASID.
-///
-/// This does *not* drop the `Riscv64ArchVmAspace` itself; the C++ destructor
-/// does that via `rust_riscv64_aspace_destruct()`.
-///
-/// # Safety
-/// `ptr` must be a live aspace built by `rust_riscv64_aspace_construct()`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_destroy(
-    ptr: *mut Riscv64ArchVmAspace,
-) -> Result<(), Status> {
-    // SAFETY: caller guarantees `ptr` is a live aspace.
-    let aspace = unsafe { &*ptr };
-    destroy_aspace(aspace)
-}
-
-/// Tears down `aspace`: a unified aspace drops its references on its shared and
-/// restricted halves, any other releases its page tables and ASID.
-fn destroy_aspace(aspace: &Riscv64ArchVmAspace) -> Result<(), Status> {
-    aspace.canary.assert();
-    ltracef!("aspace {:p}\n", aspace);
-    debug_assert_ne!(aspace.aspace_type, AspaceType::Kernel);
-
-    let (shared, restricted) = {
-        lock!(let mut guard = aspace.lock_mutex());
-        if *guard.role() == AspaceRole::Unified {
-            // Take the references taken by `rust_riscv64_aspace_init_unified()` out of
-            // this aspace now; they are dropped below, outside this lock, so the shared
-            // and restricted aspaces are only ever locked one at a time here --
-            // upstream `DestroyUnified()` uses separate scopes for the same reason.
-            let shared = aspace.shared_aspace.swap(core::ptr::null_mut(), Ordering::Relaxed);
-            let restricted =
-                aspace.referenced_aspace.swap(core::ptr::null_mut(), Ordering::Relaxed);
-            (shared, restricted)
-        } else {
-            let asid = aspace.asid.load(Ordering::Relaxed);
-            let tt_phys = aspace.tt_phys.load(Ordering::Relaxed);
-            // SAFETY: `tt_virt` is this aspace's own root translation table.
-            let result = unsafe {
-                destroy_individual_aspace(
-                    aspace,
-                    *guard.role(),
-                    *guard.num_references(),
-                    aspace.base,
-                    aspace.size,
-                    *guard.tt_virt(),
-                    asid,
-                    tt_phys,
-                )
-            };
-            return match result {
-                Ok(()) => {
-                    *guard.as_mut().tt_virt_mut() = core::ptr::null_mut();
-                    aspace.tt_phys.store(0, Ordering::Relaxed);
-                    aspace.asid.store(MMU_RISCV64_UNUSED_ASID, Ordering::Relaxed);
-                    Ok(())
-                }
-                Err(status) => Err(status),
-            };
-        }
-    };
-
-    if !shared.is_null() {
-        // SAFETY: the shared aspace outlives every unified aspace referencing it.
-        let shared_ref = unsafe { &*shared };
-        lock!(let mut g = shared_ref.lock_mutex());
-        debug_assert!(*g.num_references() > 0);
-        let n = g.num_references().saturating_sub(1);
-        *g.as_mut().num_references_mut() = n;
-    }
-    if !restricted.is_null() {
-        // SAFETY: as above; a restricted aspace is referenced by exactly one unified
-        // aspace, this one.
-        let restricted_ref = unsafe { &*restricted };
-        lock!(let mut g = restricted_ref.lock_mutex());
-        debug_assert!(*g.num_references() == 1);
-        debug_assert!(core::ptr::eq(
-            restricted_ref.referenced_aspace.load(Ordering::Relaxed).cast_const(),
-            aspace
-        ));
-        let n = g.num_references().saturating_sub(1);
-        *g.as_mut().num_references_mut() = n;
-        restricted_ref.referenced_aspace.store(core::ptr::null_mut(), Ordering::Relaxed);
-    }
-
-    {
-        lock!(let mut guard = aspace.lock_mutex());
-        let asid = aspace.asid.load(Ordering::Relaxed);
-        let tt_phys = aspace.tt_phys.load(Ordering::Relaxed);
-        destroy_unified_aspace(aspace, asid, tt_phys);
-        *guard.as_mut().tt_virt_mut() = core::ptr::null_mut();
-        aspace.tt_phys.store(0, Ordering::Relaxed);
-        aspace.asid.store(MMU_RISCV64_UNUSED_ASID, Ordering::Relaxed);
-    }
-    Ok(())
-}
-
-/// # Safety
-/// `ptr` must be the `rust_aspace_` of a `Riscv64ArchVmAspace` whose `Init*()`
-/// succeeded and which has not been destroyed.
-/// `paddrs` must point at `count` physical addresses.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_map(
-    ptr: *mut Riscv64ArchVmAspace,
-    vaddr: usize,
-    paddrs: *const u64,
-    count: usize,
-    mmu_flags: u8,
-    existing_action: ExistingEntryAction,
-) -> Result<(), Status> {
-    // SAFETY: per this function's contract, `ptr` is the `rust_aspace_` storage of a
-    // `Riscv64ArchVmAspace` whose `Init*()` succeeded and which is not yet destroyed.
-    let aspace = unsafe { &*ptr };
-    aspace.canary.assert();
-    ltracef!("vaddr {vaddr:#x} count {count} flags {mmu_flags:#x}\n");
-    let phys: &[u64] = if count == 0 || paddrs.is_null() {
-        &[]
-    } else {
-        // SAFETY: `paddrs` points at `count` contiguous entries per the contract.
-        unsafe { core::slice::from_raw_parts(paddrs, count) }
-    };
-    lock!(let guard = aspace.lock_mutex());
-    let locked = LockedAspace::new(aspace, &guard);
-    // SAFETY: `locked` proves the lock is held for the whole walk.
-    unsafe { aspace_map(&locked, vaddr, phys, mmu_flags, existing_action) }
-}
-
-/// # Safety
-/// `ptr` must be the `rust_aspace_` of a `Riscv64ArchVmAspace` whose `Init*()`
-/// succeeded and which has not been destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_map_contiguous(
-    ptr: *mut Riscv64ArchVmAspace,
-    vaddr: usize,
-    paddr: u64,
-    count: usize,
-    mmu_flags: u8,
-) -> Result<(), Status> {
-    // SAFETY: per this function's contract, `ptr` is the `rust_aspace_` storage of a
-    // `Riscv64ArchVmAspace` whose `Init*()` succeeded and which is not yet destroyed.
-    let aspace = unsafe { &*ptr };
-    aspace.canary.assert();
-    ltracef!("vaddr {vaddr:#x} paddr {paddr:#x} count {count} flags {mmu_flags:#x}\n");
-    lock!(let guard = aspace.lock_mutex());
-    let locked = LockedAspace::new(aspace, &guard);
-    // SAFETY: `locked` proves the lock is held for the whole walk.
-    unsafe { aspace_map_contiguous(&locked, vaddr, paddr, count, mmu_flags) }
-}
-
-/// # Safety
-/// `ptr` must be the `rust_aspace_` of a `Riscv64ArchVmAspace` whose `Init*()`
-/// succeeded and which has not been destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_unmap(
-    ptr: *mut Riscv64ArchVmAspace,
-    vaddr: usize,
-    count: usize,
-    enlarge: u8,
-) -> Result<(), Status> {
-    // SAFETY: per this function's contract, `ptr` is the `rust_aspace_` storage of a
-    // `Riscv64ArchVmAspace` whose `Init*()` succeeded and which is not yet destroyed.
-    let aspace = unsafe { &*ptr };
-    aspace.canary.assert();
-    ltracef!("vaddr {vaddr:#x} count {count}\n");
-    lock!(let guard = aspace.lock_mutex());
-    let locked = LockedAspace::new(aspace, &guard);
-    // SAFETY: `locked` proves the lock is held for the whole walk.
-    unsafe { aspace_unmap(&locked, vaddr, count, enlarge) }
-}
-
-/// # Safety
-/// `ptr` must be the `rust_aspace_` of a `Riscv64ArchVmAspace` whose `Init*()`
-/// succeeded and which has not been destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_protect(
-    ptr: *mut Riscv64ArchVmAspace,
-    vaddr: usize,
-    count: usize,
-    mmu_flags: u8,
-    enlarge: u8,
-) -> Result<(), Status> {
-    // SAFETY: per this function's contract, `ptr` is the `rust_aspace_` storage of a
-    // `Riscv64ArchVmAspace` whose `Init*()` succeeded and which is not yet destroyed.
-    let aspace = unsafe { &*ptr };
-    aspace.canary.assert();
-    ltracef!("vaddr {vaddr:#x} count {count} flags {mmu_flags:#x}\n");
-    lock!(let guard = aspace.lock_mutex());
-    let locked = LockedAspace::new(aspace, &guard);
-    // SAFETY: `locked` proves the lock is held for the whole walk.
-    unsafe { aspace_protect(&locked, vaddr, count, mmu_flags, enlarge) }
-}
-
-/// # Safety
-/// `ptr` must be the `rust_aspace_` of a `Riscv64ArchVmAspace` whose `Init*()`
-/// succeeded and which has not been destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_accessed_since_last_check(
-    ptr: *mut Riscv64ArchVmAspace,
-    clear: bool,
-) -> bool {
-    // SAFETY: per this function's contract, `ptr` is the `rust_aspace_` storage of a
-    // `Riscv64ArchVmAspace` whose `Init*()` succeeded and which is not yet destroyed.
-    let aspace = unsafe { &*ptr };
-    accessed_since_last_check(
-        aspace.num_active_cpus.load(Ordering::Relaxed),
-        &aspace.accessed_since_last_check,
-        clear,
-    )
-}
-
-/// # Safety
-/// `ptr` must be the `rust_aspace_` of a `Riscv64ArchVmAspace` whose `Init*()`
-/// succeeded and which has not been destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_harvest_accessed(
-    ptr: *mut Riscv64ArchVmAspace,
-    vaddr: usize,
-    count: usize,
-    terminal: TerminalAction,
-) -> Result<(), Status> {
-    // SAFETY: per this function's contract, `ptr` is the `rust_aspace_` storage of a
-    // `Riscv64ArchVmAspace` whose `Init*()` succeeded and which is not yet destroyed.
-    let aspace = unsafe { &*ptr };
-    aspace.canary.assert();
-    ltracef!("vaddr {vaddr:#x} count {count}\n");
-    lock!(let guard = aspace.lock_mutex());
-    let locked = LockedAspace::new(aspace, &guard);
-    // SAFETY: `locked` proves the lock is held for the whole walk.
-    unsafe { aspace_harvest_accessed(&locked, vaddr, count, terminal) }
-}
-
-/// # Safety
-/// `ptr` must be the `rust_aspace_` of a `Riscv64ArchVmAspace` whose `Init*()`
-/// succeeded and which has not been destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_mark_accessed(
-    ptr: *mut Riscv64ArchVmAspace,
-    vaddr: usize,
-    count: usize,
-) -> Result<(), Status> {
-    // SAFETY: per this function's contract, `ptr` is the `rust_aspace_` storage of a
-    // `Riscv64ArchVmAspace` whose `Init*()` succeeded and which is not yet destroyed.
-    let aspace = unsafe { &*ptr };
-    aspace.canary.assert();
-    ltracef!("vaddr {vaddr:#x} count {count}\n");
-    lock!(let guard = aspace.lock_mutex());
-    let locked = LockedAspace::new(aspace, &guard);
-    // SAFETY: `locked` proves the lock is held for the whole walk.
-    unsafe { aspace_mark_accessed(&locked, vaddr, count) }
-}
-
-/// # Safety
-/// `ptr` must be the `rust_aspace_` of a `Riscv64ArchVmAspace` whose `Init*()`
-/// succeeded and which has not been destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_arch_table_phys(
-    ptr: *const Riscv64ArchVmAspace,
-) -> u64 {
-    // SAFETY: per this function's contract, `ptr` is the `rust_aspace_` storage of a
-    // `Riscv64ArchVmAspace` whose `Init*()` succeeded and which is not yet destroyed.
-    let aspace = unsafe { &*ptr };
-    aspace.tt_phys.load(Ordering::Relaxed)
-}
-
-/// # Safety
-/// `ptr` must be the `rust_aspace_` of a `Riscv64ArchVmAspace` whose `Init*()`
-/// succeeded and which has not been destroyed.
-/// `out_paddr` and `out_mmu_flags` must be valid for a `u64` and a `u8` write;
-/// they are only written when the lookup succeeds.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_query(
-    ptr: *mut Riscv64ArchVmAspace,
-    vaddr: usize,
-    out_paddr: *mut u64,
-    // `arch_mmu_flags_t` is `uint8_t`; writing a wider type here would scribble
-    // over whatever follows the caller's variable.
-    out_mmu_flags: *mut u8,
-) -> Result<(), Status> {
-    // SAFETY: per this function's contract, `ptr` is the `rust_aspace_` storage of a
-    // `Riscv64ArchVmAspace` whose `Init*()` succeeded and which is not yet destroyed.
-    let aspace = unsafe { &*ptr };
-    // Held across the walk: `query_page_table` reads the tables.
-    lock!(let guard = aspace.lock_mutex());
-    aspace.canary.assert();
-    ltracef!("aspace {:p}, vaddr {vaddr:#x}\n", ptr);
-    let tt_virt = *guard.tt_virt();
-    match query_page_table(tt_virt, aspace.base, aspace.size, vaddr) {
-        Ok((paddr, flags)) => {
-            if !out_paddr.is_null() {
-                // SAFETY: `out_paddr` was checked non-null immediately above, so the caller
-                // asked for this value and supplied somewhere to put it.
-                unsafe {
-                    *out_paddr = paddr;
-                }
-            }
-            if !out_mmu_flags.is_null() {
-                // SAFETY: `out_mmu_flags` was checked non-null immediately above, so the caller
-                // asked for this value and supplied somewhere to put it.
-                unsafe {
-                    *out_mmu_flags = flags;
-                }
-            }
-            Ok(())
-        }
-        Err(status) => Err(status),
-    }
-}
-
-/// # Safety
-/// `ptr` must be the `rust_aspace_` of a `Riscv64ArchVmAspace` that has not been
-/// destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_pick_spot(
-    ptr: *mut Riscv64ArchVmAspace,
-    base: usize,
-    _end: usize,
-    _align: usize,
-    _size: usize,
-    _mmu_flags: u8,
-) -> usize {
-    // SAFETY: per this function's contract, `ptr` is the `rust_aspace_` storage of a
-    // `Riscv64ArchVmAspace` that is not yet destroyed.
-    let aspace = unsafe { &*ptr };
-    aspace.canary.assert();
-    // riscv64 places no architectural constraint on where a mapping may go, so
-    // the bottom of the gap the caller found is always acceptable.  The caller
-    // (VmAddressRegion::alloc_spot_locked_region) treats anything outside the gap as
-    // an allocation failure and panics, so this must return a usable address.
-    (base + page::SIZE - 1) & !PAGE_MASK
-}
-
-/// # Safety
-/// `ptr` must be the `rust_aspace_` of a `Riscv64ArchVmAspace` that has not been
-/// destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_init(
-    ptr: *mut Riscv64ArchVmAspace,
-) -> Result<(), Status> {
-    // SAFETY: per this function's contract, `ptr` is the `rust_aspace_` storage of a
-    // `Riscv64ArchVmAspace` that is not yet destroyed.
-    let aspace = unsafe { &*ptr };
-    aspace.canary.assert();
-    ltracef!(
-        "aspace {:p}, base {:#x}, size {:#x}, type {}\n",
-        ptr,
-        aspace.base,
-        aspace.size,
-        aspace.aspace_type.name()
-    );
-    init_aspace(aspace, false).map(|info| commit_init(aspace, &info, AspaceRole::Independent))
-}
-
-/// # Safety
-/// `ptr` must be the `rust_aspace_` of a `Riscv64ArchVmAspace` that has not been
-/// destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_init_shared(
-    ptr: *mut Riscv64ArchVmAspace,
-) -> Result<(), Status> {
-    // SAFETY: per this function's contract, `ptr` is the `rust_aspace_` storage of a
-    // `Riscv64ArchVmAspace` that is not yet destroyed.
-    let aspace = unsafe { &*ptr };
-    aspace.canary.assert();
-    let info = init_aspace(aspace, false)?;
-    commit_init(aspace, &info, AspaceRole::Shared);
-    lock!(let guard = aspace.lock_mutex());
-    let locked = LockedAspace::new(aspace, &guard);
-    // SAFETY: `locked` proves the lock is held while the top-level table is filled in.
-    unsafe { init_shared_aspace_page_tables(&locked) }
-}
-
-/// # Safety
-/// `ptr` must be the `rust_aspace_` of a `Riscv64ArchVmAspace` that has not been
-/// destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_init_restricted(
-    ptr: *mut Riscv64ArchVmAspace,
-) -> Result<(), Status> {
-    // SAFETY: per this function's contract, `ptr` is the `rust_aspace_` storage of a
-    // `Riscv64ArchVmAspace` that is not yet destroyed.
-    let aspace = unsafe { &*ptr };
-    aspace.canary.assert();
-    init_aspace(aspace, false).map(|info| commit_init(aspace, &info, AspaceRole::Restricted))
-}
-
-/// # Safety
-/// `ptr` must be the `rust_aspace_` of a `Riscv64ArchVmAspace` that has not been
-/// destroyed.  `shared` and `restricted` must be live aspaces whose `InitShared()` /
-/// `InitRestricted()` succeeded, and must be the shared and restricted aspaces this
-/// unified aspace is being built from.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_init_unified(
-    ptr: *mut Riscv64ArchVmAspace,
-    shared: *mut Riscv64ArchVmAspace,
-    restricted: *mut Riscv64ArchVmAspace,
-) -> Result<(), Status> {
-    // SAFETY: per this function's contract, `ptr` is the `rust_aspace_` storage of a
-    // `Riscv64ArchVmAspace` that is not yet destroyed, and C++ `InitUnified()`
-    // passes two live aspaces that outlive it.
-    unsafe { init_unified_aspace(ptr, shared, restricted) }
-}
-
-/// Initializes a unified aspace over `shared` and `restricted`: validates that the
-/// restricted half is empty, copies the shared half's top-level entries, and takes
-/// a reference on each.
-///
-/// # Safety
-/// `ptr` must be a live, uninitialized aspace; `shared` and `restricted` must be
-/// live aspaces that outlive it.
-unsafe fn init_unified_aspace(
-    ptr: *mut Riscv64ArchVmAspace,
-    shared: *mut Riscv64ArchVmAspace,
-    restricted: *mut Riscv64ArchVmAspace,
-) -> Result<(), Status> {
-    // SAFETY: per this function's contract, all three are live aspaces.
-    let (aspace, shared_ref, restricted_ref) = unsafe { (&*ptr, &*shared, &*restricted) };
-    aspace.canary.assert();
-    debug_assert_eq!(aspace.size, 0);
-    debug_assert_eq!(aspace.base, 0);
-    let info = init_aspace(aspace, true)?;
-    commit_init(aspace, &info, AspaceRole::Unified);
-
-    let top_level = NUM_PAGE_TABLE_LEVELS - 1;
-    let restricted_start = vaddr_to_index(restricted_ref.base, top_level);
-    let restricted_end = vaddr_to_index(restricted_ref.base + restricted_ref.size - 1, top_level);
-    let shared_start = vaddr_to_index(shared_ref.base, top_level);
-    let shared_end = vaddr_to_index(shared_ref.base + shared_ref.size - 1, top_level);
-    debug_assert!(restricted_end < shared_start);
-    // Upstream `InitUnified()` reaches the error cases here and below only through
-    // `DEBUG_ASSERT`s -- they are programming errors, not conditions a caller can
-    // hit -- so the root table and ASID that `init_aspace()` just took are
-    // deliberately not unwound.
-    if restricted_end >= shared_start {
-        return Err(Status::INVALID_ARGS);
-    }
-
-    // Validate that the restricted aspace is empty and set its metadata.  The
-    // check and the reference share one lock scope so that no top-level entry
-    // can be installed in between that `publish_unified_top_level()` would miss.
-    {
-        lock!(let mut g = restricted_ref.lock_mutex());
-        let tt = *g.tt_virt();
-        let has_ref = !restricted_ref.referenced_aspace.load(Ordering::Relaxed).is_null();
-        debug_assert!(!tt.is_null());
-        debug_assert_eq!(*g.role(), AspaceRole::Restricted);
-        debug_assert_eq!(*g.num_references(), 0);
-        debug_assert!(!has_ref);
-        if tt.is_null()
-            || *g.role() != AspaceRole::Restricted
-            || *g.num_references() != 0
-            || has_ref
-        {
-            return Err(Status::BAD_STATE);
-        }
-        for i in restricted_start..=restricted_end {
-            // SAFETY: `i` is a page-table index below NUM_PAGE_TABLE_ENTRIES, so the
-            // read stays inside the 512-entry table `tt` points at.
-            let pte = unsafe { core::ptr::read_volatile(tt.add(i)) };
-            debug_assert_eq!(pte, 0);
-            if pte != 0 {
-                return Err(Status::BAD_STATE);
-            }
-        }
-        let n = *g.num_references() + 1;
-        *g.as_mut().num_references_mut() = n;
-        restricted_ref.referenced_aspace.store(ptr, Ordering::Relaxed);
-    }
-
-    // Copy all mappings from the shared aspace and set its metadata.
-    {
-        lock!(let mut g = shared_ref.lock_mutex());
-        let tt = *g.tt_virt();
-        debug_assert!(!tt.is_null());
-        debug_assert_eq!(*g.role(), AspaceRole::Shared);
-        if tt.is_null() || *g.role() != AspaceRole::Shared {
-            return Err(Status::BAD_STATE);
-        }
-        for i in shared_start..=shared_end {
-            // SAFETY: `i` is a page-table index below NUM_PAGE_TABLE_ENTRIES, so both
-            // accesses stay inside the 512-entry tables `tt` and `info.tt_virt` point at.
-            unsafe {
-                let pte = core::ptr::read_volatile(tt.add(i));
-                core::ptr::write_volatile(info.tt_virt.add(i), pte);
-            }
-        }
-        let n = *g.num_references() + 1;
-        *g.as_mut().num_references_mut() = n;
-    }
-
-    // A shared aspace may back many unified aspaces; a restricted one backs
-    // exactly one.  The context switch path reads these two lock-free.
-    aspace.shared_aspace.store(shared, Ordering::Relaxed);
-    aspace.referenced_aspace.store(restricted, Ordering::Relaxed);
-    Ok(())
-}
-
-/// # Safety
-/// `new` may be null, meaning "switch to the kernel aspace". When non-null, both
-/// `old` and `new` must satisfy the aspace contract above.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_aspace_context_switch(
-    old: *mut Riscv64ArchVmAspace,
-    new: *mut Riscv64ArchVmAspace,
-) {
-    // SAFETY: both pointers are either null or live aspaces C++ still owns.
-    let (old, new) = unsafe { (old.as_ref(), new.as_ref()) };
-    aspace_context_switch(old, new);
 }
 
 /// Transfers ownership of physboot-constructed kernel page tables to the MMU subsystem, setting
@@ -3723,7 +3942,7 @@ const _: () = assert!(core::mem::size_of::<SfenceVmaArgs>() == 32);
 mod tests {
     use super::super::{USER_ASPACE_BASE, USER_ASPACE_SIZE};
     use unittest::{
-        assert_eq, assert_false, assert_ne, assert_ok, assert_true, expect_eq, expect_ok,
+        assert_eq, assert_false, assert_ne, assert_ok, assert_true, expect_eq, expect_ok, unwrap_ok,
     };
 
     /// Test virtual address to page table index calculation across levels.
@@ -3864,41 +4083,6 @@ mod tests {
         assert_true!(cm.full_flush);
     }
 
-    /// RAII guard ensuring a stack-allocated `Riscv64ArchVmAspace` is always destroyed and dropped
-    /// in place before its backing `MaybeUninit` leaves scope, upholding Rust's `Pin` drop
-    /// guarantee even on early return from `assert_*!` macros.
-    struct TestAspaceGuard {
-        ptr: *mut Riscv64ArchVmAspace,
-        destroyed: bool,
-    }
-
-    impl TestAspaceGuard {
-        /// Tears down the address space and marks it destroyed so `Drop` only runs `destruct`.
-        ///
-        /// # Safety
-        ///
-        /// The caller must ensure `self.ptr` is inactive and has all mappings unmapped.
-        unsafe fn destroy(&mut self) -> Result<(), Status> {
-            self.destroyed = true;
-            // SAFETY: `self.ptr` points to the live `Riscv64ArchVmAspace` owned by this guard.
-            unsafe { rust_riscv64_aspace_destroy(self.ptr) }
-        }
-    }
-
-    impl Drop for TestAspaceGuard {
-        fn drop(&mut self) {
-            if !self.destroyed {
-                // SAFETY: `self.ptr` points to the live `Riscv64ArchVmAspace` owned by this guard;
-                // `destroy` is a no-op if `init` never succeeded.
-                let _ = unsafe { rust_riscv64_aspace_destroy(self.ptr) };
-            }
-            // SAFETY: `self.ptr` was constructed via `rust_riscv64_aspace_construct`, is
-            // exclusively owned by this guard, and is dropped here exactly once before its backing
-            // `MaybeUninit` goes out of scope.
-            unsafe { rust_riscv64_aspace_destruct(self.ptr) };
-        }
-    }
-
     /// Test `ExistingEntryAction::Upgrade` read-only flush behavior.
     #[test]
     fn test_upgrade_ro_output_addr_bbm() {
@@ -3907,48 +4091,48 @@ mod tests {
             ARCH_MMU_FLAG_PERM_USER | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
         const RO_FLAGS: u8 = ARCH_MMU_FLAG_PERM_USER | ARCH_MMU_FLAG_PERM_READ;
 
-        let (page0, pa0_typed) = crate::vm::pmm::alloc_page(0).expect("pmm::alloc_page failed");
-        let (page1, pa1_typed) = crate::vm::pmm::alloc_page(0).expect("pmm::alloc_page failed");
-        let pa0 = pa0_typed.0 as u64;
-        let pa1 = pa1_typed.0 as u64;
-        assert_ne!(pa0, pa1);
+        let (page0, pa0) = unwrap_ok!(crate::vm::pmm::alloc_page(0));
+        let mut free_page0 = zr::defer(|| {
+            // SAFETY: `page0` was allocated exclusively for this test; any mapping created below
+            // is unmapped by `unmap_pages` before this guard runs (LIFO), or `free_page0` is
+            // canceled before manual teardown.
+            unsafe { crate::vm::pmm::free_page(page0) };
+        });
+        let (page1, pa1) = unwrap_ok!(crate::vm::pmm::alloc_page(0));
+        let mut free_page1 = zr::defer(|| {
+            // SAFETY: `page1` was allocated exclusively for this test; any mapping created below
+            // is unmapped by `unmap_pages` before this guard runs (LIFO), or `free_page1` is
+            // canceled before manual teardown.
+            unsafe { crate::vm::pmm::free_page(page1) };
+        });
+        assert_ne!(pa0.0, pa1.0);
 
-        let mut storage = core::mem::MaybeUninit::<Riscv64ArchVmAspace>::uninit();
-        let ptr = storage.as_mut_ptr();
-        // SAFETY: `ptr` points to aligned stack storage that stays pinned in `storage` until
-        // `aspace_guard` (declared immediately below, so dropped before `storage`) runs
-        // `rust_riscv64_aspace_destruct`; flags are 0 (user) with a valid user range and
-        // `paf = None`.
-        unsafe {
-            rust_riscv64_aspace_construct(
-                ptr,
-                USER_ASPACE_BASE,
-                USER_ASPACE_SIZE,
-                0, // No ARCH_ASPACE_FLAG_* bits: a user aspace.
-                None,
-            );
-        }
-        let mut aspace_guard = TestAspaceGuard { ptr, destroyed: false };
-        // SAFETY: `ptr` was just constructed above and is never switched onto any hart.
-        assert_ok!(unsafe { rust_riscv64_aspace_init(ptr) });
+        // SAFETY: `[USER_ASPACE_BASE, USER_ASPACE_BASE + USER_ASPACE_SIZE)` is a valid user range,
+        // `test_page_alloc_func` is `None`, and `destroy_aspace` / explicit teardown destroys
+        // `aspace` before drop.
+        let aspace_init = unsafe {
+            Riscv64ArchVmAspace::new(USER_ASPACE_BASE, USER_ASPACE_SIZE, AspaceType::User, None)
+        };
+        stack_pin_init!(let aspace = aspace_init);
+        let mut destroy_aspace = zr::defer(|| {
+            // SAFETY: `aspace` is local and inactive; `unmap_pages` runs first (LIFO) if `map`
+            // succeeded, and `destroy()` permits uninitialized aspaces.
+            let _ = unsafe { aspace.destroy() };
+        });
+        // SAFETY: `aspace` was just constructed above and is never switched onto any hart.
+        assert_ok!(unsafe { aspace.init() });
         let init_paddrs = [pa0, pa1];
-        // SAFETY: `ptr` is initialized and `init_paddrs` holds two valid page-aligned addresses.
-        assert_ok!(unsafe {
-            rust_riscv64_aspace_map(
-                ptr,
-                VA,
-                init_paddrs.as_ptr(),
-                init_paddrs.len(),
-                RW_FLAGS,
-                ExistingEntryAction::Error,
-            )
+        // SAFETY: `aspace` is initialized and `init_paddrs` holds two valid page-aligned
+        // addresses.
+        assert_ok!(unsafe { aspace.map(VA, &init_paddrs, RW_FLAGS, ExistingEntryAction::Error) });
+        let mut unmap_pages = zr::defer(|| {
+            // SAFETY: `aspace` is local, initialized, and inactive.
+            let _ = unsafe { aspace.unmap(VA, 2, ARCH_UNMAP_OPTION_NONE) };
         });
 
         {
-            // SAFETY: `ptr` is a live initialized `Riscv64ArchVmAspace`.
-            let aspace = unsafe { &*ptr };
             lock!(let guard = aspace.lock_mutex());
-            let locked = LockedAspace::new(aspace, &guard);
+            let locked = LockedAspace::new(&aspace, &guard);
             let top_table = locked.top_table();
             let ro_attrs = mmu_flags_to_pte_attr(RO_FLAGS as u32, false);
 
@@ -3974,7 +4158,7 @@ mod tests {
                     )
                 });
                 expect_eq!(cm.tracker.num_pending_tlb_runs, 1);
-                let mut query_pa = 0;
+                let mut query_pa = PAddr(0);
                 let mut query_flags = 0;
                 expect_ok!(query_page_table(top_table, aspace.base, aspace.size, VA).map(
                     |(pa_out, flags_out)| {
@@ -3982,7 +4166,7 @@ mod tests {
                         query_flags = flags_out;
                     },
                 ));
-                expect_eq!(pa0, query_pa);
+                expect_eq!(pa0.0, query_pa.0);
                 expect_eq!(RW_FLAGS, query_flags);
             }
 
@@ -4009,7 +4193,7 @@ mod tests {
                     )
                 });
                 expect_eq!(cm.tracker.num_pending_tlb_runs, 0);
-                let mut query_pa = 0;
+                let mut query_pa = PAddr(0);
                 let mut query_flags = 0;
                 expect_ok!(query_page_table(top_table, aspace.base, aspace.size, VA).map(
                     |(pa_out, flags_out)| {
@@ -4017,17 +4201,20 @@ mod tests {
                         query_flags = flags_out;
                     },
                 ));
-                expect_eq!(pa1, query_pa);
+                expect_eq!(pa1.0, query_pa.0);
                 expect_eq!(RO_FLAGS, query_flags);
             }
         }
 
-        // SAFETY: `ptr` is local and inactive; unmap both pages, destroy, and drop.
-        let unmap_res = unsafe { rust_riscv64_aspace_unmap(ptr, VA, 2, ARCH_UNMAP_OPTION_NONE) };
+        unmap_pages.cancel();
+        // SAFETY: `aspace` is local and inactive; unmap both pages and destroy before drop.
+        let unmap_res = unsafe { aspace.unmap(VA, 2, ARCH_UNMAP_OPTION_NONE) };
         expect_ok!(unmap_res);
-        // SAFETY: `ptr` is local and inactive with both test pages unmapped.
-        expect_ok!(unsafe { aspace_guard.destroy() });
-        drop(aspace_guard);
+        destroy_aspace.cancel();
+        // SAFETY: `aspace` is local and inactive with all mappings unmapped.
+        expect_ok!(unsafe { aspace.destroy() });
+        free_page1.cancel();
+        free_page0.cancel();
         if unmap_res.is_ok() {
             // SAFETY: `page0` and `page1` were allocated exclusively for this test and unmapped.
             unsafe {
@@ -4047,92 +4234,68 @@ mod tests {
         const RO_FLAGS: u8 = ARCH_MMU_FLAG_PERM_READ;
 
         // RAM is in the physmap; the first page past the end of RAM is not.
-        let (ram_page, ram_pa) = crate::vm::pmm::alloc_page(0).expect("pmm::alloc_page failed");
+        let (ram_page, ram_pa) = unwrap_ok!(crate::vm::pmm::alloc_page(0));
         let ram_pa_mapped = is_physmap_page_mapped(ram_pa.0 as u64);
         // SAFETY: `ram_page` was allocated above, never mapped, and is freed exactly once.
         unsafe { crate::vm::pmm::free_page(ram_page) };
         assert_true!(ram_pa_mapped);
-        let beyond_ram_pa = page::round_up(physmap_size()) as u64;
-        assert_false!(is_physmap_page_mapped(beyond_ram_pa));
+        let beyond_ram_pa = PAddr(page::round_up(physmap_size()));
+        assert_false!(is_physmap_page_mapped(beyond_ram_pa.0 as u64));
 
         // Below the end of RAM but not RAM (e.g. the MMIO below RAM on QEMU virt) exercises
         // the page-table walk rather than the range check. Not every board has such a hole,
         // so this candidate is optional.
         let hole_pa = (0..physmap_size())
             .step_by(page_size_per_level(1))
-            .map(|pa| pa as u64)
-            .find(|&pa| !is_physmap_page_mapped(pa));
+            .map(PAddr)
+            .find(|&pa| !is_physmap_page_mapped(pa.0 as u64));
 
-        let mut storage = core::mem::MaybeUninit::<Riscv64ArchVmAspace>::uninit();
-        let ptr = storage.as_mut_ptr();
-        // SAFETY: `ptr` points to aligned stack storage that stays pinned in `storage` until
-        // `aspace_guard` (declared immediately below, so dropped before `storage`) runs
-        // `rust_riscv64_aspace_destruct`; flags are 0 (user) with a valid user range and
-        // `paf = None`.
-        unsafe {
-            rust_riscv64_aspace_construct(
-                ptr,
-                USER_ASPACE_BASE,
-                USER_ASPACE_SIZE,
-                0, // No ARCH_ASPACE_FLAG_* bits: a user aspace.
-                None,
-            );
-        }
-        let mut aspace_guard = TestAspaceGuard { ptr, destroyed: false };
-        // SAFETY: `ptr` was just constructed above and is never switched onto any hart.
-        assert_ok!(unsafe { rust_riscv64_aspace_init(ptr) });
+        // SAFETY: `[USER_ASPACE_BASE, USER_ASPACE_BASE + USER_ASPACE_SIZE)` is a valid user range,
+        // `test_page_alloc_func` is `None`, and `destroy_aspace` / explicit teardown destroys
+        // `aspace` before drop.
+        let aspace_init = unsafe {
+            Riscv64ArchVmAspace::new(USER_ASPACE_BASE, USER_ASPACE_SIZE, AspaceType::User, None)
+        };
+        stack_pin_init!(let aspace = aspace_init);
+        let mut destroy_aspace = zr::defer(|| {
+            // SAFETY: `aspace` is local and inactive; `destroy()` permits uninitialized aspaces.
+            let _ = unsafe { aspace.destroy() };
+        });
+        // SAFETY: `aspace` was just constructed above and is never switched onto any hart.
+        assert_ok!(unsafe { aspace.init() });
 
         for pa in core::iter::once(beyond_ram_pa).chain(hole_pa) {
             let paddrs = [pa];
-            // SAFETY: `ptr` is initialized and never switched onto a hart, so nothing
+            // SAFETY: `aspace` is initialized and never switched onto a hart, so nothing
             // dereferences `pa`; `paddrs` holds one page-aligned address.
-            expect_ok!(unsafe {
-                rust_riscv64_aspace_map(
-                    ptr,
-                    VA,
-                    paddrs.as_ptr(),
-                    paddrs.len(),
-                    RX_FLAGS,
-                    ExistingEntryAction::Error,
-                )
-            });
-            let mut query_pa = 0u64;
+            expect_ok!(unsafe { aspace.map(VA, &paddrs, RX_FLAGS, ExistingEntryAction::Error) });
+            let mut query_pa = PAddr(0);
             let mut query_flags = 0u8;
-            // SAFETY: `ptr` is live; the out-pointers reference locals.
-            expect_ok!(unsafe {
-                rust_riscv64_aspace_query(ptr, VA, &mut query_pa, &mut query_flags)
-            });
-            expect_eq!(pa, query_pa);
+            expect_ok!(aspace.query(VA).map(|(pa_out, flags_out)| {
+                query_pa = pa_out;
+                query_flags = flags_out;
+            }));
+            expect_eq!(pa.0, query_pa.0);
             expect_eq!(RX_FLAGS, query_flags & ARCH_MMU_FLAG_PERM_RWX_MASK);
-            // SAFETY: `ptr` is local and inactive.
-            expect_ok!(unsafe { rust_riscv64_aspace_unmap(ptr, VA, 1, ARCH_UNMAP_OPTION_NONE) });
+            // SAFETY: `aspace` is local and inactive.
+            expect_ok!(unsafe { aspace.unmap(VA, 1, ARCH_UNMAP_OPTION_NONE) });
 
             // SAFETY: as above; `pa` is page aligned and nothing dereferences it.
-            expect_ok!(unsafe { rust_riscv64_aspace_map_contiguous(ptr, VA, pa, 1, RX_FLAGS) });
-            // SAFETY: `ptr` is local and inactive.
-            expect_ok!(unsafe { rust_riscv64_aspace_unmap(ptr, VA, 1, ARCH_UNMAP_OPTION_NONE) });
+            expect_ok!(unsafe { aspace.map_contiguous(VA, pa, 1, RX_FLAGS) });
+            // SAFETY: `aspace` is local and inactive.
+            expect_ok!(unsafe { aspace.unmap(VA, 1, ARCH_UNMAP_OPTION_NONE) });
 
             // Read-only first, then upgrade, so protect finds populated non-executable PTEs.
             // SAFETY: as above.
-            expect_ok!(unsafe {
-                rust_riscv64_aspace_map(
-                    ptr,
-                    VA,
-                    paddrs.as_ptr(),
-                    paddrs.len(),
-                    RO_FLAGS,
-                    ExistingEntryAction::Error,
-                )
-            });
-            // SAFETY: `ptr` is local and inactive.
-            expect_ok!(unsafe {
-                rust_riscv64_aspace_protect(ptr, VA, 1, RX_FLAGS, ARCH_UNMAP_OPTION_NONE)
-            });
-            // SAFETY: `ptr` is local and inactive.
-            expect_ok!(unsafe { rust_riscv64_aspace_unmap(ptr, VA, 1, ARCH_UNMAP_OPTION_NONE) });
+            expect_ok!(unsafe { aspace.map(VA, &paddrs, RO_FLAGS, ExistingEntryAction::Error) });
+            // SAFETY: `aspace` is local and inactive.
+            expect_ok!(unsafe { aspace.protect(VA, 1, RX_FLAGS, ARCH_UNMAP_OPTION_NONE) });
+            // SAFETY: `aspace` is local and inactive.
+            expect_ok!(unsafe { aspace.unmap(VA, 1, ARCH_UNMAP_OPTION_NONE) });
         }
 
-        // SAFETY: `ptr` is local and inactive with everything unmapped.
-        expect_ok!(unsafe { aspace_guard.destroy() });
+        destroy_aspace.cancel();
+        // SAFETY: `aspace` is local and inactive with everything unmapped.
+        expect_ok!(unsafe { aspace.destroy() });
     }
 }
