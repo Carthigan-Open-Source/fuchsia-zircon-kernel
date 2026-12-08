@@ -12,9 +12,6 @@
 
 #include <arch/x86/mmu.h>
 
-constexpr size_t kX86VmICacheConsistencyManagerStateSize = 1;
-constexpr size_t kX86VmICacheConsistencyManagerStateAlign = 1;
-
 // Typed page-table geometry constants evaluated from `<page_tables/x86/constants.h>`.
 constexpr size_t kX86NoOfPtEntries = NO_OF_PT_ENTRIES;
 constexpr size_t kX86Pml4Shift = PML4_SHIFT;

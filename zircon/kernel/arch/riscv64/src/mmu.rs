@@ -25,7 +25,6 @@ use debug::dprintf;
 use ksync::lock;
 use lazy_init::LazyInit;
 use pin_init::{PinInit, stack_pin_init};
-use riscv64_aspace_constants_bindings as aspace_constants;
 use zx_status::Status;
 
 use debug::ltracef;
@@ -2266,7 +2265,6 @@ fn destroy_unified_aspace(aspace: &Riscv64ArchVmAspace, asid: u16, tt_phys: u64)
 }
 
 /// Instruction cache consistency manager for memory mapping operations.
-#[repr(C)]
 #[derive(Default, pin_init::Zeroable)]
 pub struct Riscv64VmICacheConsistencyManager {
     need_invalidate: bool,
@@ -2312,12 +2310,6 @@ impl Drop for Riscv64VmICacheConsistencyManager {
         self.finish();
     }
 }
-
-zr::static_assert_size_and_align!(
-    Riscv64VmICacheConsistencyManager,
-    aspace_constants::kRiscv64VmICacheConsistencyManagerStateSize,
-    aspace_constants::kRiscv64VmICacheConsistencyManagerStateAlign,
-);
 
 /// Maps a contiguous run of pages.
 ///
@@ -2747,29 +2739,6 @@ pub(super) fn icache_finish_all() {
             core::arch::asm!("fence.i", options(nostack, preserves_flags))
         });
     }
-}
-
-/// FFI wrapper for [`Riscv64VmICacheConsistencyManager::sync_addr`].
-///
-/// # Safety
-///
-/// Caller must satisfy [`Riscv64VmICacheConsistencyManager::sync_addr`]'s safety contract for
-/// `[start, start + len)`.
-// SAFETY: `rust_riscv64_icache_sync_addr` is a unique linker symbol matching `<arch/aspace.h>`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_riscv64_icache_sync_addr(
-    state: &mut Riscv64VmICacheConsistencyManager,
-    start: usize,
-    len: usize,
-) {
-    // SAFETY: Caller guarantees `Riscv64VmICacheConsistencyManager::sync_addr`'s preconditions.
-    unsafe { state.sync_addr(start, len) };
-}
-
-// SAFETY: `rust_riscv64_icache_finish` is a unique linker symbol matching `<arch/aspace.h>`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_riscv64_icache_finish(state: &mut Riscv64VmICacheConsistencyManager) {
-    state.finish();
 }
 
 /// Lock acquisition policy for [`crate::ksync_kernel::TrackedMutex`] with an explicit external

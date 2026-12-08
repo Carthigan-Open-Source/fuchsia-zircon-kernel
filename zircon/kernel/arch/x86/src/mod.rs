@@ -37,7 +37,6 @@ pub mod ioapic;
 mod ioport;
 pub mod lapic;
 pub mod mmu;
-mod mmu_ffi;
 mod mmu_mem_types;
 pub mod mp;
 mod mp_ffi;

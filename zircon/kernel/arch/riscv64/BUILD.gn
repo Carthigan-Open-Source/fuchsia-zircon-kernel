@@ -84,7 +84,6 @@ if (toolchain_base_environment == "kernel") {
       "//zircon/kernel/lib/ktl:headers",
       "//zircon/kernel/lib/libc:headers",
       "//zircon/kernel/lib/page:headers",
-      "//zircon/kernel/vm:headers",
     ]
   }
 
@@ -265,16 +264,6 @@ if (toolchain_base_environment == "kernel") {
     notice_year = 2026
   }
 
-  kernel_bindgen_crate("riscv64-aspace-constants-bindings") {
-    headers = [ "include/arch/riscv64/aspace-constants.h" ]
-    cpp = true
-    non_rust_deps = [ ":headers" ]
-    notice_year = 2026
-    var_allowlist = [ "kRiscv64VmICacheConsistencyManagerState.*" ]
-    expect_lints = [ "non_upper_case_globals" ]
-    raw_lines = [ "#![no_std]" ]
-  }
-
   kernel_rust_mod("arch-riscv64-rs") {
     output_name = "arch_riscv64"
     source_root = "src/mod.rs"
@@ -302,7 +291,6 @@ if (toolchain_base_environment == "kernel") {
     deps = [
       ":riscv-sbi-bindings",
       ":riscv64-aspace-bindings",
-      ":riscv64-aspace-constants-bindings",
       ":riscv64-mp-bindings",
       ":riscv64-regs-bindings",
       ":riscv64-thread-bindings",

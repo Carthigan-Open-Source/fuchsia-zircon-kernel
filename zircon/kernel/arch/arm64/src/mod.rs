@@ -19,7 +19,6 @@ mod fpu;
 pub mod hypervisor;
 mod interrupt;
 mod mmu;
-mod mmu_ffi;
 pub mod mp;
 #[cfg(ktest)]
 mod outline_atomics;

@@ -12,7 +12,6 @@
 #include <stdint.h>
 #include <zircon/types.h>
 
-#include <arch/aspace.h>
 #include <fbl/array.h>
 #include <fbl/canary.h>
 #include <fbl/intrusive_double_list.h>
@@ -26,6 +25,7 @@
 #include <kernel/mutex.h>
 #include <ktl/type_traits.h>
 #include <ktl/utility.h>
+#include <vm/arch_vm_aspace.h>
 #include <vm/attribution.h>
 #include <vm/page.h>
 #include <vm/vm.h>

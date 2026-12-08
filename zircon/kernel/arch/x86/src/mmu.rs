@@ -3042,7 +3042,6 @@ unsafe impl Cr3Writer for HardwareCr3 {
 }
 
 /// Manages instruction cache consistency across modified code mappings on x86-64.
-#[repr(C)]
 #[derive(Default, pin_init::Zeroable)]
 pub struct X86VmICacheConsistencyManager {
     serialize: bool,
@@ -3071,12 +3070,6 @@ impl X86VmICacheConsistencyManager {
         self.serialize = false;
     }
 }
-
-zr::static_assert_size_and_align!(
-    X86VmICacheConsistencyManager,
-    aspace_bindings::kX86VmICacheConsistencyManagerStateSize,
-    aspace_bindings::kX86VmICacheConsistencyManagerStateAlign,
-);
 
 /// Transfers ownership of physboot-constructed kernel page tables to the MMU subsystem, setting
 /// each page's state to `MMU`, populating its `num_mappings` count, and tallying the total number

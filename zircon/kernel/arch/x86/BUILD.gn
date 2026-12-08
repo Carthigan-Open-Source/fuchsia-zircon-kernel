@@ -219,9 +219,6 @@ library_headers("headers") {
     # <arch/x86/mp.h> has #include <ktl/atomic.h>.
     "//zircon/kernel/lib/ktl:headers",
 
-    # <arch/aspace.h> has #include <vm/arch_vm_aspace.h>.
-    "//zircon/kernel/vm:headers",
-
     # <arch/x86/mmu.h> has #include <page_tables/x86/constants.h>.
     "//zircon/system/ulib/page_tables:headers",
   ]
@@ -272,7 +269,6 @@ kernel_bindgen_crate("arch-x86-aspace-bindings") {
     "kX86PgFrame",
     "kX86Pml4Shift",
     "kX86PtShift",
-    "kX86VmICacheConsistencyManagerState.*",
   ]
   expect_lints = [ "non_upper_case_globals" ]
   notice_year = 2026
@@ -352,7 +348,6 @@ kernel_rust_mod("arch-x86-rs") {
     "src/ioport.rs",
     "src/lapic.rs",
     "src/mmu.rs",
-    "src/mmu_ffi.rs",
     "src/mmu_mem_types.rs",
     "src/mod.rs",
     "src/mp.rs",

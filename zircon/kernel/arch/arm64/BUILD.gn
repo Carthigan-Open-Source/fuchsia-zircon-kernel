@@ -188,8 +188,6 @@ if (toolchain_environment == "kernel.phys" ||
       "USER_ASPACE_BASE",
       "USER_ASPACE_SIZE",
       "USER_RESTRICTED_ASPACE_SIZE",
-      "kArm64VmICacheConsistencyManagerStateAlign",
-      "kArm64VmICacheConsistencyManagerStateSize",
       "kHandoffVirtualAddress",
       "kMmu.*",
     ]
@@ -289,7 +287,6 @@ if (toolchain_environment == "kernel.phys" ||
       "src/fpu.rs",
       "src/interrupt.rs",
       "src/mmu.rs",
-      "src/mmu_ffi.rs",
       "src/mod.rs",
       "src/mp.rs",
       "src/outline_atomics.rs",

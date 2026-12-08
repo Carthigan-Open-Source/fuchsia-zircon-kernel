@@ -7,13 +7,9 @@
 #ifndef ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_ARM64_ASPACE_CONSTANTS_H_
 #define ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_ARM64_ASPACE_CONSTANTS_H_
 
-#include <stddef.h>
 #include <stdint.h>
 
 #include <arch/arm64/mmu.h>
-
-constexpr size_t kArm64VmICacheConsistencyManagerStateSize = 3;
-constexpr size_t kArm64VmICacheConsistencyManagerStateAlign = 1;
 
 // Computed shifts, TCR flags, and PTE descriptor/attribute masks evaluated by the C preprocessor
 // in `<arch/arm64/mmu.h>`.

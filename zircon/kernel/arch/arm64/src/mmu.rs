@@ -4314,7 +4314,6 @@ pub unsafe fn handoff_page_tables_from_physboot(mut mmu_pages: Pin<&mut VmPageDo
 }
 
 /// Batches data-to-instruction cache maintenance and barriers across mapped page ranges.
-#[repr(C)]
 #[derive(Default, pin_init::Zeroable)]
 pub struct ArmVmICacheConsistencyManager {
     /// When set `sync_addr` will always clean to PoC, even if cleaning is not required by the
@@ -4562,12 +4561,6 @@ pub fn arch_address_tagging_features() -> u32 {
     zr::static_assert!((MMU_TCR_FLAGS_USER & MMU_TCR_TBI0) != 0);
     ZX_ARM64_FEATURE_ADDRESS_TAGGING_TBI
 }
-
-zr::static_assert_size_and_align!(
-    ArmVmICacheConsistencyManager,
-    bindings::kArm64VmICacheConsistencyManagerStateSize,
-    bindings::kArm64VmICacheConsistencyManagerStateAlign
-);
 
 #[cfg(ktest)]
 /// arm64 mmu tests
