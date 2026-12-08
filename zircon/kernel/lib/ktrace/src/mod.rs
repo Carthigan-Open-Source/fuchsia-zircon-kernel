@@ -137,7 +137,7 @@ macro_rules! declare_categories {
     };
 }
 
-// Canonical definitions of all 14 `kernel:*` trace categories.
+// Canonical definitions of all 15 `kernel:*` trace categories.
 declare_categories!(
     (CAT_META, "kernel:meta", KTRACE_GRP_META),
     (CAT_MEMORY, "kernel:memory", KTRACE_GRP_MEMORY),
@@ -153,6 +153,11 @@ declare_categories!(
     (CAT_POWER, "kernel:power", KTRACE_GRP_POWER),
     (CAT_OOM, "kernel:oom", KTRACE_GRP_OOM),
     (CAT_SCHEDULER_DEMAND, "kernel:sched-demand", KTRACE_GRP_SCHEDULER_DEMAND),
+    (
+        CAT_SCHEDULER_DEMAND_DEADLINE,
+        "kernel:sched-demand-deadline",
+        KTRACE_GRP_SCHEDULER_DEMAND_DEADLINE
+    ),
 );
 
 // Interned argument names used by CPU kernel-object metadata records.
@@ -1288,6 +1293,9 @@ impl KTrace {
         // category bitmask.
         if self.writes_enabled() {
             self.set_categories_bitmask(categories);
+            // Report the current values of counters that are only emitted on change, in case
+            // their categories were just enabled.
+            self.report_starting_cpu_counters();
             return Ok(());
         }
 
@@ -1299,6 +1307,12 @@ impl KTrace {
         self.report_metadata(cpu_koid_base);
 
         self.set_categories_bitmask(categories);
+
+        // Report the current values of counters that are only emitted on change, so that the
+        // trace has a value for each from its start. This must follow setting the categories
+        // bitmask, since the records are only written for enabled categories.
+        self.report_starting_cpu_counters();
+
         if !self.is_test() {
             Self::log_started_categories(categories);
         }
@@ -1314,6 +1328,13 @@ impl KTrace {
         for category in &CATEGORIES {
             let status = if (categories & category.mask) != 0 { "enabled" } else { "disabled" };
             dprintf!(INFO, "  {:<20} : 0x{:03x} : {}\n", category.name, category.mask, status);
+        }
+    }
+
+    fn report_starting_cpu_counters(&self) {
+        // Test instances don't write to the global trace buffers.
+        if !self.is_test() {
+            crate::kernel::scheduler::report_starting_cpu_counters();
         }
     }
 

@@ -1662,8 +1662,11 @@ impl Scheduler {
                 ts
             }
         };
+        // Per-CPU constant (deadline) demand changes only when deadline utilization changes, so it
+        // gets its own low-rate category that can be enabled without the high-rate variable and
+        // total demand counters in `kernel:sched-demand`.
         ktrace::cpu_counter_timestamp!(
-            "kernel:sched-demand",
+            "kernel:sched-demand-deadline",
             "Demand:Constant",
             get_ts(),
             this_cpu as u64,
@@ -3177,6 +3180,63 @@ impl core::fmt::Write for RawFileWriter {
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_scheduler_peek_active_mask() -> CpuMask {
     peek_active_mask()
+}
+
+/// Emits the current processing rate (`kernel:power` `Rate`) and constant (deadline) demand
+/// (`kernel:sched-demand-deadline` `Demand:Constant`) of every active CPU.
+///
+/// The scheduler otherwise emits these counters only when they change, so a trace would have no
+/// value for a CPU until its first change. KTrace calls this when a trace session starts or changes
+/// categories, so each counter has a known value from the start of the trace.
+///
+/// Takes no scheduler locks.
+pub fn report_starting_cpu_counters() {
+    if !(ktrace::category_enabled!("kernel:power")
+        || ktrace::category_enabled!("kernel:sched-demand-deadline"))
+    {
+        return;
+    }
+
+    // This runs `report` on each CPU in an IPI. It emits that CPU's `Rate` and `Demand:Constant`
+    // trace events, timestamped before the values are read. This protects against a value that
+    // changes concurrently being emitted with a later timestamp than the change's own event,
+    // making the old value look current:
+    //
+    // - `Rate` only changes during the CPU's own reschedule, which timestamps its event before
+    //   storing the new value, but runs with interrupts disabled, so the IPI runs entirely before
+    //   or after it.
+    // - `Demand:Constant` can change from another CPU, but its event is timestamped after the new
+    //   value is stored, so in practice it sorts after an event emitted here with the old value.
+    let report = || {
+        let ts = ktrace::KTrace::timestamp();
+        let cpu = crate::arch_rs::curr_cpu_num();
+        // SAFETY: `cpu` is the current CPU, so it is less than `PerCpu::processor_count()`, and
+        // the `exported_*` fields are atomic shadow values that are safe to read without the
+        // scheduler's lock.
+        let (rate, utilization) = unsafe {
+            let state = (*scheduler_get(cpu)).state.get();
+            (
+                SchedProcessingRate::from_raw((*state).exported_processing_rate.load()),
+                SchedUtilization::from_raw((*state).exported_deadline_utilization.load()),
+            )
+        };
+        ktrace::cpu_counter_timestamp!(
+            "kernel:power",
+            "Rate",
+            ts,
+            cpu as u64,
+            "CPU" => Scheduler::round_1000(rate)
+        );
+        ktrace::cpu_counter_timestamp!(
+            "kernel:sched-demand-deadline",
+            "Demand:Constant",
+            ts,
+            cpu as u64,
+            "CPU" => Scheduler::round_1000(utilization)
+        );
+    };
+    // SAFETY: `MpIpiTarget::Mask` does not require interrupts to be disabled on the calling CPU.
+    unsafe { super::mp::sync_exec(super::mp::MpIpiTarget::Mask, peek_active_mask(), report) };
 }
 
 /// Blocks `current_thread` in the scheduler.

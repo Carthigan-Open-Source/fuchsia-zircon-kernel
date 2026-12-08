@@ -74,8 +74,7 @@ pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 pub const PREREQUISITES_URL: &str = "https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/zircon/skills/zpo/README.md#prerequisites";
 
 /// The trace categories zpo records.
-pub const DEFAULT_CATEGORIES: &str =
-    "kernel:meta,kernel:sched,kernel:sched-demand,kernel:ipc,kernel:irq,kernel:power,input,gfx";
+pub const DEFAULT_CATEGORIES: &str = "kernel:meta,kernel:sched,kernel:sched-demand,kernel:sched-demand-deadline,kernel:ipc,kernel:irq,kernel:power,input,gfx";
 
 /// An expected failure that says what happened and what to try.
 ///
