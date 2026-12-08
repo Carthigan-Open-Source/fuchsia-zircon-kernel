@@ -15,7 +15,7 @@ use zx_types::zx_status_t;
 use super::thread::thread_arch;
 use super::vm::is_user_accessible_range;
 use crate::arch_rs::ops::num_spinlocks_held;
-use crate::arch_rs::{CopyContext, FaultInfo, UserCopyCaptureFaultsError};
+use crate::arch_rs::{CopyContext, FaultInfo, UserCopyCaptureFaultsError, blocking_disallowed};
 use crate::kernel::thread::current_get;
 
 /// Bit in `data_fault_resume` that makes the page fault handler return every fault to the copy
@@ -117,6 +117,14 @@ pub unsafe fn arch_copy_from_user(
     src: *const c_void,
     len: usize,
 ) -> Result<(), Status> {
+    debug_assert!(!blocking_disallowed());
+    debug_assert!(num_spinlocks_held() == 0);
+    // The copy might trigger a page fault that needs to block on a user pager request, in which
+    // case it is not permitted to be holding locks. To ensure this doesn't accidentally work if a
+    // copy does not happen to trigger a pager, we insist that all copies do not hold locks. This
+    // method is an empty inline function if lockdep is not enabled.
+    lockdep::assert_no_locks_held();
+
     // The assembly code just does memcpy with fault handling. This is the security check that an
     // address from the user is actually a valid userspace address so users can't access kernel
     // memory.
@@ -146,6 +154,11 @@ pub unsafe fn arch_copy_to_user(
     src: *const c_void,
     len: usize,
 ) -> Result<(), Status> {
+    debug_assert!(!blocking_disallowed());
+    debug_assert!(num_spinlocks_held() == 0);
+    // See comment above.
+    lockdep::assert_no_locks_held();
+
     if !is_user_accessible_range(dst.addr(), len) {
         core::hint::cold_path();
         return Err(Status::INVALID_ARGS);
