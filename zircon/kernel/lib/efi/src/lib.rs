@@ -15,6 +15,9 @@
 
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
 use core::fmt;
 
 #[allow(dead_code, non_camel_case_types, non_snake_case, non_upper_case_globals)]
@@ -23,6 +26,7 @@ mod efi_bindings {
 }
 
 pub mod guids;
+pub mod protocol;
 
 pub use efi_bindings::{
     CAPSULE_FLAGS_INITIATE_RESET, CAPSULE_FLAGS_PERSIST_ACROSS_RESET,
@@ -41,17 +45,16 @@ pub use efi_bindings::{
     EVT_NOTIFY_SIGNAL, EVT_NOTIFY_WAIT, EVT_RUNTIME, EVT_SIGNAL_EXIT_BOOT_SERVICES,
     EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE, EVT_TIMER, ZIRCON_CRASHLOG_EFIATTR, char16_t,
     efi_allocate_type, efi_boot_services, efi_capsule_block_descriptor, efi_capsule_header,
-    efi_capsule_result_variable_header, efi_configuration_table, efi_device_path_protocol,
-    efi_event, efi_event_notify, efi_guid, efi_handle, efi_hii_package_list_header,
-    efi_hii_package_list_protocol, efi_image_entry_point, efi_input_key, efi_interface_type,
-    efi_ip_addr, efi_ipv4_addr, efi_ipv6_addr, efi_locate_search_type, efi_mac_addr,
-    efi_memory_attributes_table_header, efi_memory_descriptor, efi_memory_type,
-    efi_open_protocol_information_entry, efi_physical_addr, efi_reset_type, efi_runtime_services,
-    efi_simple_text_input_protocol, efi_simple_text_output_protocol, efi_status, efi_system_table,
-    efi_table_header, efi_time, efi_time_capabilities, efi_timer_delay, efi_tpl, efi_virtual_addr,
-    simple_text_output_mode,
+    efi_capsule_result_variable_header, efi_configuration_table, efi_event, efi_event_notify,
+    efi_guid, efi_handle, efi_hii_package_list_header, efi_hii_package_list_protocol,
+    efi_image_entry_point, efi_interface_type, efi_ip_addr, efi_ipv4_addr, efi_ipv6_addr,
+    efi_locate_search_type, efi_mac_addr, efi_memory_attributes_table_header,
+    efi_memory_descriptor, efi_memory_type, efi_open_protocol_information_entry, efi_physical_addr,
+    efi_reset_type, efi_runtime_services, efi_status, efi_system_table, efi_table_header, efi_time,
+    efi_time_capabilities, efi_timer_delay, efi_tpl, efi_virtual_addr,
 };
 pub use guids::*;
+pub use protocol::*;
 
 /// UEFI GUID structure (`efi_guid`).
 pub type EfiGuid = efi_bindings::efi_guid;
@@ -121,16 +124,6 @@ pub type EfiCapsuleBlockDescriptor = efi_bindings::efi_capsule_block_descriptor;
 pub type EfiCapsuleHeader = efi_bindings::efi_capsule_header;
 /// UEFI capsule report variable header (`efi_capsule_result_variable_header`).
 pub type EfiCapsuleResultVariableHeader = efi_bindings::efi_capsule_result_variable_header;
-/// UEFI Device Path Protocol (`efi_device_path_protocol`).
-pub type EfiDevicePathProtocol = efi_bindings::efi_device_path_protocol;
-/// UEFI console input keystroke (`efi_input_key`).
-pub type EfiInputKey = efi_bindings::efi_input_key;
-/// UEFI Simple Text Input Protocol (`efi_simple_text_input_protocol`).
-pub type EfiSimpleTextInputProtocol = efi_bindings::efi_simple_text_input_protocol;
-/// UEFI Simple Text Output Protocol (`efi_simple_text_output_protocol`).
-pub type EfiSimpleTextOutputProtocol = efi_bindings::efi_simple_text_output_protocol;
-/// UEFI Simple Text Output mode state (`simple_text_output_mode`).
-pub type SimpleTextOutputMode = efi_bindings::simple_text_output_mode;
 
 /// High-bit mask indicating an EFI error status code.
 pub const EFI_ERROR_MASK: EfiStatus = (isize::MAX as usize) + 1;
@@ -339,21 +332,5 @@ impl fmt::Debug for efi_ip_addr {
 impl fmt::Debug for efi_runtime_services {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("efi_runtime_services").field("Hdr", &self.Hdr).finish_non_exhaustive()
-    }
-}
-
-impl fmt::Debug for efi_simple_text_input_protocol {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("efi_simple_text_input_protocol")
-            .field("WaitForKey", &self.WaitForKey)
-            .finish_non_exhaustive()
-    }
-}
-
-impl fmt::Debug for efi_simple_text_output_protocol {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("efi_simple_text_output_protocol")
-            .field("Mode", &self.Mode)
-            .finish_non_exhaustive()
     }
 }

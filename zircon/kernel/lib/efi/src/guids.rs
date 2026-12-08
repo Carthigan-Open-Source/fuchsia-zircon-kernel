@@ -270,6 +270,10 @@ pub const EFI_EVENT_GROUP_MEMORY_MAP_CHANGE: EfiGuid =
 pub const EFI_EVENT_GROUP_READY_TO_BOOT: EfiGuid =
     EfiGuid::new(0x7ce88fb3, 0x4bd7, 0x4679, [0x87, 0xa8, 0xa8, 0xd8, 0xde, 0xe5, 0x0d, 0x2b]);
 
+/// UEFI Serial Terminal Device Type GUID (`EFI_SERIAL_TERMINAL_DEVICE_TYPE_GUID`).
+pub const EFI_SERIAL_TERMINAL_DEVICE_TYPE_GUID: EfiGuid =
+    EfiGuid::new(0x6ad9a60f, 0x5815, 0x4c7c, [0x8a, 0x10, 0x50, 0x53, 0xd2, 0xbf, 0x7a, 0x1b]);
+
 /// UEFI HII Package List Protocol GUID (`EFI_HII_PACKAGE_LIST_PROTOCOL_GUID`).
 pub const EFI_HII_PACKAGE_LIST_PROTOCOL_GUID: EfiGuid =
     EfiGuid::new(0x6a1ee763, 0xd47a, 0x43b4, [0xaa, 0xbe, 0xef, 0x1d, 0xe2, 0xab, 0x56, 0xfc]);
@@ -387,6 +391,10 @@ mod tests {
             assert_eq!(EFI_CAPSULE_REPORT_GUID, crate::efi_bindings::kEfiCapsuleReportGuid);
             assert_eq!(ZIRCON_VENDOR_GUID, crate::efi_bindings::kEfiZirconVendorGuid);
             assert_eq!(ZIRCON_CRASHLOG_EFIVAR, crate::efi_bindings::kEfiZirconCrashlogEfivar);
+            assert_eq!(
+                EFI_SERIAL_TERMINAL_DEVICE_TYPE_GUID,
+                crate::efi_bindings::kEfiSerialTerminalDeviceTypeGuid
+            );
 
             assert_eq!(crate::efi_bindings::BlockIoProtocol, BLOCK_IO_PROTOCOL_GUID);
             assert_eq!(crate::efi_bindings::DevicePathProtocol, DEVICE_PATH_PROTOCOL_GUID);
