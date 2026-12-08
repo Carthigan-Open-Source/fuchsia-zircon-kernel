@@ -955,7 +955,7 @@ impl ToTokens for OptionEnum {
     fn to_tokens(&self, tokens: &mut TokenStream2) {
         let Self { item, default, values } = self;
         let ident = &item.ident;
-        let variants = item.variants.iter().map(|variant| &variant.ident);
+        let variants = item.variants.iter().map(|variant| &variant.ident).collect::<Vec<_>>();
         let syntax =
             format!("[{}]", values.iter().map(LitStr::value).collect::<Vec<_>>().join(" | "));
         tokens.extend(quote! {
@@ -972,6 +972,14 @@ impl ToTokens for OptionEnum {
                     f.write_str(match self {
                         #(Self::#variants => #values,)*
                     })
+                }
+
+                fn parse(&mut self, value: &mut str) -> bool {
+                    *self = match &*value {
+                        #(#values => Self::#variants,)*
+                        _ => return false,
+                    };
+                    true
                 }
             }
         });
@@ -1035,6 +1043,15 @@ mod tests {
                         Self::Bar => "bar",
                         Self::Baz => "baz-baz",
                     })
+                }
+
+                fn parse(&mut self, value: &mut str) -> bool {
+                    *self = match &*value {
+                        "bar" => Self::Bar,
+                        "baz-baz" => Self::Baz,
+                        _ => return false,
+                    };
+                    true
                 }
             }
         };
