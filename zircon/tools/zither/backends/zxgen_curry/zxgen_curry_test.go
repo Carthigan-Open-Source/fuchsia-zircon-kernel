@@ -582,6 +582,7 @@ type HandleInfo = resource struct {
 	}
 
 	for _, expected := range []string{
+		"#[curry::stable]\n#[repr(C)]",
 		"pub struct ZxHandleInfo {",
 		"pub ty: ZxObjType,",
 		"const _: () = assert!(core::mem::offset_of!(ZxHandleInfo, ty) == 4);",

@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
 import("//build/fidl/fidl.gni")
 import("//build/go/go_binary.gni")
 import("//build/go/go_library.gni")
@@ -22,6 +23,7 @@ group("tests") {
 
     # golden testing
     ":aliases",
+    ":bazel_tests",
     ":bits",
     ":constants",
     ":enums",
@@ -33,7 +35,6 @@ group("tests") {
     ":zx.test",
     ":zx_test_kernel_rust_goldens",
     ":zx_test_kernel_rust_goldens_test($host_toolchain)",
-    ":zx_test_zxgen_curry_sys_goldens",
   ]
 }
 
@@ -668,27 +669,14 @@ zither_golden_test("zx.test") {
   ]
 }
 
-# Compiles the self-contained Rust goldens of the zxgen_curry backend, under the
-# crate names they expect. (vx_vdso_gen.rs further depends on the //sdk/vx
-# runtime and is not compiled here.)
-rustc_library("zx_test_zxgen_curry_types_goldens") {
-  visibility = [ ":*" ]
-  testonly = true
-  edition = "2024"
-  crate_name = "vx_types"
-  source_root = "testdata/zx.test/goldens/zxgen_curry/vx_types_gen.rs"
-  sources = [ source_root ]
-  deps = [ ":_zither_golden_test.zx.test-zxgen_curry.zither_golden_files" ]
-}
-
-rustc_library("zx_test_zxgen_curry_sys_goldens") {
-  visibility = [ ":*" ]
-  testonly = true
-  edition = "2024"
-  crate_name = "vx_sys"
-  source_root = "testdata/zx.test/goldens/zxgen_curry/vx_sys_gen.rs"
-  sources = [ source_root ]
-  deps = [ ":zx_test_zxgen_curry_types_goldens" ]
+# The vx_types_gen.rs and vx_sys_gen.rs goldens depend on the Bazel-only
+# //sdk/vx/curry crate (for #[curry::stable]) and are compiled and tested in
+# BUILD.bazel as :zx_test_zxgen_curry_goldens_test. (vx_vdso_gen.rs further
+# depends on the //sdk/vx runtime and is compiled via //sdk/vx/vx_vdso.)
+bazel_test_suite("bazel_tests") {
+  # Scoped to the Bazel-only zxgen_curry Rust golden test so the Go unit tests
+  # in group("tests") are not duplicated from GN.
+  tests = [ "//zircon/tools/zither:zx_test_zxgen_curry_goldens_test" ]
 }
 
 # Compiles the Rust goldens of the kernel backend against a stubbed kernel

@@ -54,6 +54,7 @@ pub const {{ .Name }}: {{ .RustType }} = {{ .RustValue }};
 {{ range .Structs }}
 {{- $struct := . }}
 {{ template "Comments" .Comments }}
+#[curry::stable]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct {{ .RustName }} {

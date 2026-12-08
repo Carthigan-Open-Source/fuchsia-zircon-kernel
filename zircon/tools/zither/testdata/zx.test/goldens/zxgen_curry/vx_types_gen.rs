@@ -42,6 +42,7 @@ pub const ZX_CHANNEL_MAX_MSG_BYTES: u32 = 0x10000;
 
 pub const ZX_RIGHTS_BASIC: ZxRights = 0x3;
 
+#[curry::stable]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct ZxHandleInfo {
@@ -60,6 +61,7 @@ const _: () = assert!(core::mem::offset_of!(ZxHandleInfo, ty) == 4);
 const _: () = assert!(core::mem::offset_of!(ZxHandleInfo, rights) == 8);
 const _: () = assert!(core::mem::offset_of!(ZxHandleInfo, unused) == 12);
 
+#[curry::stable]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct ZxIovec {

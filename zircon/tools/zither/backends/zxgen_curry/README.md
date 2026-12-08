@@ -64,10 +64,10 @@ alias thereof (e.g., `zx_status_t`). The `Handle` resource similarly yields
 
 ### Structs
 
-Each struct yields a `#[repr(C)]` struct (e.g., `ZxHandleInfo`), a C-style
-alias thereof (e.g., `zx_handle_info_t`), and compile-time assertions of its
-size, alignment, and field offsets. Field names that are Rust keywords are
-suffixed with `_`.
+Each struct yields a `#[curry::stable] #[repr(C)]` struct (e.g.,
+`ZxHandleInfo`), a C-style alias thereof (e.g., `zx_handle_info_t`), and
+compile-time assertions of its size, alignment, and field offsets. Field names
+that are Rust keywords are suffixed with `_`.
 
 Structs that library `zx` does not yet fully model are omitted, so that they
 may be defined by hand alongside the generated bindings: namely, empty structs
