@@ -8,7 +8,6 @@ import("//build/cpp/library_headers.gni")
 import("//build/toolchain/toolchain_environment.gni")
 import("//build/zircon/zircon_cpu.gni")
 import("//zircon/kernel/phys/linuxboot-runtime/devicetree.gni")
-import("//zircon/kernel/phys/phys_executable.gni")
 
 library_headers("headers.x86") {
   visibility = [
@@ -149,23 +148,5 @@ if (toolchain_environment == "kernel.phys") {
         "//zircon/system/ulib/uart",
       ]
     }
-  }
-}
-
-if (have_devicetree) {
-  # Shim whose purpose is to dump a devicetree.
-  phys_executable("devicetree-dump") {
-    sources = [ "devicetree-dump-boot-shim.cc" ]
-    include_dirs = [ "//" ]
-    deps = [
-      ":linuxboot-runtime",
-      "//sdk/lib/devicetree",
-      "//zircon/kernel/lib/libc",
-      "//zircon/kernel/phys/address-space",
-      "//zircon/kernel/phys/allocation",
-      "//zircon/kernel/phys/memory:headers",
-      "//zircon/kernel/phys/runtime",
-      "//zircon/system/ulib/fbl",
-    ]
   }
 }

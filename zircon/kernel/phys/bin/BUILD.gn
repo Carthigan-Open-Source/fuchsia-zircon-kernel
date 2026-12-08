@@ -7,6 +7,7 @@
 import("//build/config/compiler_config.gni")
 import("//build/toolchain/toolchain_environment.gni")
 import("//build/zircon/zircon_cpu.gni")
+import("//zircon/kernel/phys/linuxboot-runtime/devicetree.gni")
 
 if (toolchain_environment == "kernel.phys" ||
     toolchain_environment == "kernel.efi") {
@@ -47,4 +48,7 @@ group("tests") {
     ":boot-shim",
     "linux-$zircon_cpu-boot-shim:tests",
   ]
+  if (have_devicetree) {
+    deps += [ "devicetree-dump" ]
+  }
 }
