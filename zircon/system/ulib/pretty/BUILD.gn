@@ -54,7 +54,6 @@ zx_library("pretty") {
     "//src/devices/*",
     "//src/firmware/*",
     "//src/graphics/*",
-    "//src/lib/utf_conversion:*",
     "//src/media/*",
     "//src/storage/*",
     "//src/sys/*",

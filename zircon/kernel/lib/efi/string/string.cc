@@ -2,11 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/utf_conversion/utf_conversion.h>
+
 #include <algorithm>
 
 #include <efi/string/string.h>
-
-#include "src/lib/utf_conversion/utf_conversion.h"
 
 namespace efi {
 

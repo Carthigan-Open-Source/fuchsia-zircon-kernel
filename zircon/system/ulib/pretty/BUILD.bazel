@@ -36,7 +36,6 @@ fx_cc_static_library_zx(
         "//src/devices:__subpackages__",
         "//src/firmware:__subpackages__",
         "//src/graphics:__subpackages__",
-        "//src/lib/utf_conversion:__pkg__",
         "//src/media:__subpackages__",
         "//src/storage:__subpackages__",
         "//src/sys:__subpackages__",

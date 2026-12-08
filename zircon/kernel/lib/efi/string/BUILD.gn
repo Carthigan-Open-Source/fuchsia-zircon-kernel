@@ -15,7 +15,6 @@ source_set("string") {
 
   if (is_kernel) {
     public_deps += [ "//zircon/kernel/lib/libc" ]
-    include_dirs = [ "//" ]  # utf_conversion isn't a proper library.
   }
 }
 
