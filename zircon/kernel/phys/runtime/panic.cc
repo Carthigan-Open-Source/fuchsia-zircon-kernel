@@ -21,7 +21,7 @@ namespace {
 
 [[noreturn, gnu::format(printf, 1, 0)]]
 PHYS_SINGLETHREAD void vpanic(const char* format, va_list args) {
-  PreparePanic();
+  CppPreparePanic();
   // Print the message.
   vprintf(format, args);
   va_end(args);
@@ -37,17 +37,7 @@ PHYS_SINGLETHREAD void vpanic(const char* format, va_list args) {
   // line here.
   printf("\n");
 
-  // Now print the backtrace and stack dump.
-  if (gSymbolize) {
-    gSymbolize->PrintBacktraces(gSymbolize->GetFramePointerBacktrace(),
-                                gSymbolize->GetShadowCallStackBacktrace());
-
-    uintptr_t sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
-    gSymbolize->PrintStack(sp);
-  }
-
-  // Now crash.
-  ArchPanicReset();
+  CppFinishPanic();
 }
 
 }  // namespace
@@ -66,7 +56,7 @@ PHYS_SINGLETHREAD void __zx_panic(const char* format, ...) {
   vpanic(format, args);
 }
 
-void PreparePanic() {
+extern "C" void CppPreparePanic() {
   // Panic output goes only to the console, in full, whatever the state of
   // stdout was before.
   gPhysStdout.set_verbosity(true);
@@ -74,4 +64,18 @@ void PreparePanic() {
     // Release without freeing back to the allocation pool during a panic.
     std::ignore = ktl::move(*log).TakeBuffer().release();
   }
+}
+
+extern "C" PHYS_SINGLETHREAD void CppFinishPanic() {
+  // Print the backtrace and stack dump.
+  if (gSymbolize) {
+    gSymbolize->PrintBacktraces(gSymbolize->GetFramePointerBacktrace(),
+                                gSymbolize->GetShadowCallStackBacktrace());
+
+    uintptr_t sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    gSymbolize->PrintStack(sp);
+  }
+
+  // Now crash.
+  ArchPanicReset();
 }

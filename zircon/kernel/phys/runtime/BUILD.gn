@@ -5,9 +5,27 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/cpp/library_headers.gni")
+import("//build/rust/rustc_library.gni")
 import("//build/toolchain/toolchain_environment.gni")
 import("//build/zircon/zircon_cpu.gni")
 import("//zircon/system/ulib/hwreg/hwreg_asm_header.gni")
+
+# The Rust side of the phys runtime.  Every phys_executable() with
+# `target_type = "rustc_binary"` depends on this implicitly; see
+# phys_executable.gni.
+rustc_library("runtime-rs") {
+  name = "phys-runtime"
+  edition = "2024"
+  sources = [
+    "src/lib.rs",
+    "src/panic.rs",
+  ]
+  deps = [
+    "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/libc:rust",
+  ]
+  non_rust_deps = [ ":runtime" ]
+}
 
 library_headers("headers") {
   headers = [
@@ -72,7 +90,6 @@ if (toolchain_environment == "kernel.phys") {
     ]
 
     deps = [
-      ":runtime.phys-entry-stub",
       "//sdk/lib/zbi-format",
       "//src/lib/elfldltl",
       "//src/lib/zbitl",
@@ -115,7 +132,12 @@ if (toolchain_environment == "kernel.phys") {
     }
   }
 
-  # TODO(https://fxbug.dev/583899526): Replace with a Rust implementation.
+  # The C++ `phys_entry` for phys_executable() targets that are not yet Rust
+  # binary crates; those define `phys_entry` via `phys_runtime::main!`
+  # instead.  Linked implicitly by phys_executable().
+  #
+  # TODO(https://fxbug.dev/583899526): Remove once every phys executable is a
+  # Rust binary crate.
   source_set("runtime.phys-entry-stub") {
     sources = [ "phys-entry-stub.cc" ]
     deps = [ ":headers" ]

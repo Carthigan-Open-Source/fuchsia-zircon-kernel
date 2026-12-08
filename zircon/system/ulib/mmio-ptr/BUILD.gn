@@ -50,6 +50,9 @@ source_set("wrappers") {
   sources = [ "mmio-ptr.cc" ]
   deps = [ ":mmio-ptr" ]
   visibility = [ ":*" ]
+  if (is_kernel) {
+    deps += [ "//zircon/kernel/lib/libc" ]
+  }
 }
 
 rustc_library("mmio-ptr-rs") {

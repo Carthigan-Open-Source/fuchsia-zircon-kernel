@@ -163,6 +163,18 @@ source_set("hello-world-test.source") {
   ]
 }
 
+# Smoke test of phys_executable()'s Rust mode: a Rust crate root that hands
+# off to the C++ hello-world test.
+#
+# TODO(https://fxbug.dev/583899526): Remove once every phys executable is a
+# Rust binary crate, at which point zbi-hello-world-test covers this.
+phys_zbi_test("zbi-hello-world-rust-test") {
+  target_type = "rustc_binary"
+  source_root = "hello_world_rust_test.rs"
+  sources = [ source_root ]
+  non_rust_deps = [ ":hello-world-test.source" ]
+}
+
 common_test("backtrace-test") {
   sources = [
     "asm-backtrace.S",
@@ -497,6 +509,7 @@ group("phys-test") {
     ":zbi-debugdata-boot-shim-hello-world-test",
     ":zbi-debugdata-boot-shim-test",
     ":zbi-decompress-test",
+    ":zbi-hello-world-rust-test",
     ":zbi-memory-test",
     ":zbi-phys-exception-test",
     "../bin/physboot:tests",

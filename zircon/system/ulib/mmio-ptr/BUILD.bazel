@@ -25,6 +25,7 @@ idk_cc_source_library_zx(
     visibility = ["//:__subpackages__"],
 )
 
+# @bazel2gn:raw_attribute:if (is_kernel) { deps += [ "//zircon/kernel/lib/libc" ] }
 fx_cc_library(
     name = "wrappers",
     srcs = ["mmio-ptr.cc"],

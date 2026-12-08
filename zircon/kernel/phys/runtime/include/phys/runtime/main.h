@@ -72,6 +72,7 @@ const char* ProgramName();
 
 // Set up different subsystems for handling a panic. For example, all logs will go
 // through serial only.
-void PreparePanic();
+extern "C" void CppPreparePanic();
+extern "C" [[noreturn]] void CppFinishPanic() PHYS_SINGLETHREAD;
 
 #endif  // ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_MAIN_H_

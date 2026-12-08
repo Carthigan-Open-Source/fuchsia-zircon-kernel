@@ -155,10 +155,18 @@ rustc_library("arch-rs") {
   name = "libarch"
   edition = "2024"
 
-  # Since the crate name is already "lib"-prefixed, GN's `output_prefix = "lib"`
-  # in `zircon_toolchain` elides the extra "lib" prefix, whereas
-  # `clang_toolchain` hardcodes `"lib{{target_output_name}}"`.
-  output_prefix_override = zircon_toolchain != false
+  # rustc finds a crate's rlib transitively (i.e., when it is a dependency of
+  # a direct dependency) only by the file name "lib${crate_name}.rlib", so
+  # the file must be "liblibarch.rlib".  `clang_toolchain` hardcodes
+  # "lib{{target_output_name}}" and so yields that by default, but
+  # `zircon_toolchain` uses GN's `output_prefix = "lib"`, which elides the
+  # prefix when the name already starts with it. So in that case we spell the
+  #  whole file name out and tell GN not to apply the prefix (just as we do
+  # with the kernel libc crate).
+  if (zircon_toolchain != false) {
+    output_name = "liblibarch"
+    output_prefix_override = true
+  }
 
   sources = [
     "src/arm64/cache.rs",

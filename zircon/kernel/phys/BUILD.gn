@@ -125,12 +125,6 @@ if (toolchain_environment == "kernel.phys" ||
     defines = [ "LK_DEBUGLEVEL=2" ]
   }
 
-  # This is used implicitly by phys_executable() targets,
-  # including zbi_executable() targets.
-  group("phys_executable.deps") {
-    deps = [ "//zircon/kernel/phys/runtime" ]
-  }
-
   source_set("boot-options") {
     public = [ "include/phys/boot-options.h" ]
 
