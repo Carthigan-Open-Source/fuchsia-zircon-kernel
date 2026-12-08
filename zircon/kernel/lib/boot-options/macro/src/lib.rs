@@ -69,6 +69,14 @@ use syn::{
 ///
 ///   /// Returns the boot options with their default values.
 ///   pub const fn new() -> Self { ... }
+///
+///   /// Calls `f` with the name, current value, and default value of each
+///   /// option in order, the values being displayed as they would be spelled
+///   /// on the kernel command line.
+///   pub fn for_each_option(
+///       &self,
+///       f: &mut dyn FnMut(&'static str, &dyn fmt::Display, &dyn fmt::Display),
+///   ) { ... }
 /// }
 ///
 /// /// Serializes as the sequence of the options in order. An option is
@@ -683,6 +691,26 @@ impl ToTokens for BootOptions {
             }
         });
 
+        // The visit of each option by `for_each_option()`. The default is
+        // given as a value of the field's type, as that is what infers the
+        // type of a literal, and as a constant so that it is sure to be
+        // evaluated at compile time.
+        let visits = options.iter().map(|option| {
+            let field = option.field.ident.as_ref().expect("a named field");
+            let cfgs = option.field.attrs.iter().filter(|attr| attr.path().is_ident("cfg"));
+            let ty = &option.field.ty;
+            let name = &option.name;
+            let default = &option.default;
+            quote! {
+                #(#cfgs)*
+                f(
+                    #name,
+                    &Formatted::<#ty>(&self.#field),
+                    &Formatted::<#ty>(&const { #default }),
+                );
+            }
+        });
+
         // The serialization of each option.
         let num_options = options.len();
         let entries = options.iter().map(|option| {
@@ -738,6 +766,35 @@ impl ToTokens for BootOptions {
                     Self {
                         #(#field_defaults,)*
                     }
+                }
+
+                /// Calls `f` with the name, current value, and default value
+                /// of each option in order, the values being displayed as
+                /// they would be spelled on the kernel command line.
+                pub fn for_each_option(
+                    &self,
+                    f: &mut dyn ::core::ops::FnMut(
+                        &'static str,
+                        &dyn ::core::fmt::Display,
+                        &dyn ::core::fmt::Display,
+                    ),
+                ) {
+                    // Displays an option value as `OptionType::format()`
+                    // writes it. This is a generic type rather than a closure
+                    // per value so that there is only one `Display`
+                    // implementation per option type.
+                    struct Formatted<'a, T>(&'a T);
+
+                    impl<T: crate::OptionType> ::core::fmt::Display for Formatted<'_, T> {
+                        fn fmt(
+                            &self,
+                            f: &mut ::core::fmt::Formatter<'_>,
+                        ) -> ::core::fmt::Result {
+                            self.0.format(f)
+                        }
+                    }
+
+                    #(#visits)*
                 }
             }
 
@@ -1245,6 +1302,57 @@ mod tests {
                         #[cfg(target_arch = "x86_64")]
                         x86_a: <u64 as crate::OptionType>::DEFAULT,
                     }
+                }
+
+                /// Calls `f` with the name, current value, and default value
+                /// of each option in order, the values being displayed as
+                /// they would be spelled on the kernel command line.
+                pub fn for_each_option(
+                    &self,
+                    f: &mut dyn ::core::ops::FnMut(
+                        &'static str,
+                        &dyn ::core::fmt::Display,
+                        &dyn ::core::fmt::Display,
+                    ),
+                ) {
+                    struct Formatted<'a, T>(&'a T);
+
+                    impl<T: crate::OptionType> ::core::fmt::Display for Formatted<'_, T> {
+                        fn fmt(
+                            &self,
+                            f: &mut ::core::fmt::Formatter<'_>,
+                        ) -> ::core::fmt::Result {
+                            self.0.format(f)
+                        }
+                    }
+
+                    f(
+                        "a.a",
+                        &Formatted::<u8>(&self.a_a),
+                        &Formatted::<u8>(&const { 30 }),
+                    );
+                    f(
+                        "a.b",
+                        &Formatted::<bool>(&self.a_b),
+                        &Formatted::<bool>(&const { <bool as crate::OptionType>::DEFAULT }),
+                    );
+                    f(
+                        "a.c",
+                        &Formatted::<Baz>(&self.a_c),
+                        &Formatted::<Baz>(&const { <Baz as crate::OptionType>::DEFAULT }),
+                    );
+                    #[cfg(target_arch = "aarch64")]
+                    f(
+                        "kernel.arm64.b",
+                        &Formatted::<Foo>(&self.arm64_b),
+                        &Formatted::<Foo>(&const { Foo::Bar }),
+                    );
+                    #[cfg(target_arch = "x86_64")]
+                    f(
+                        "kernel.x86.a",
+                        &Formatted::<u64>(&self.x86_a),
+                        &Formatted::<u64>(&const { <u64 as crate::OptionType>::DEFAULT }),
+                    );
                 }
             }
 

@@ -60,6 +60,14 @@ use boot_options_macro::{boot_options, check_cpp_layout};
 ///   /// Returns a BootOptions instance with each field set to its default
 ///   /// value.
 ///   pub const fn new() -> Self {...}
+///
+///   /// Calls `f` with the name, current value, and default value of each
+///   /// option in order, the values being displayed as they would be spelled
+///   /// on the kernel command line.
+///   pub fn for_each_option(
+///       &self,
+///       f: &mut dyn FnMut(&'static str, &dyn fmt::Display, &dyn fmt::Display),
+///   ) {...}
 /// }
 ///
 /// /// Serializes as the sequence of the options in order. An option is
@@ -1682,6 +1690,41 @@ mod tests {
         assert_eq!(TestBootOptions::ARM64_TEST_OPTION_NAME, "test.arm64.option");
         assert_eq!(TestBootOptions::RISCV64_TEST_OPTION_NAME, "test.riscv64.option");
         assert_eq!(TestBootOptions::X86_TEST_OPTION_NAME, "test.x86.option");
+    }
+
+    #[test]
+    fn for_each_option() {
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else if cfg!(target_arch = "riscv64") {
+            "riscv64"
+        } else {
+            "x86"
+        };
+        let arch_option = format!("test.{arch}.option=true (default true)");
+
+        let mut options = TestBootOptions::new();
+        options.test_bool = true;
+        options.test_uint32 = 12;
+
+        // Just the options that apply to the current architecture are
+        // visited, in order.
+        let mut visited = Vec::new();
+        options.for_each_option(&mut |name, value, default| {
+            visited.push(format!("{name}={value} (default {default})"));
+        });
+        assert_eq!(
+            visited,
+            [
+                "test.option.auto-or-uint32=auto (default auto)",
+                "test.option.bool=true (default false)",
+                "test.option.enum=value1 (default value1)",
+                "test.option.smallstring=test-default-value (default test-default-value)",
+                "test.option.uint32=0xc (default 0x7b)",
+                "test.option.uint64=0 (default 0)",
+                arch_option.as_str(),
+            ]
+        );
     }
 
     #[cfg(feature = "serde")]

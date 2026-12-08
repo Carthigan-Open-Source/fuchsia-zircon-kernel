@@ -28,9 +28,6 @@ pub(crate) trait OptionType: Sized {
     fn syntax(f: &mut fmt::Formatter<'_>) -> fmt::Result;
 
     /// Formats the value as it would be spelled on the kernel command line.
-    //
-    // TODO(https://fxbug.dev/576429247): To be used in a follow-up change.
-    #[cfg_attr(not(any(test, feature = "serde")), expect(dead_code))]
     fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
 }
 
