@@ -9,7 +9,8 @@
 #define ZIRCON_KERNEL_INCLUDE_ASSERT_H_
 
 // For a description of which asserts are enabled at which debug levels, see the documentation for
-// GN build argument |assert_level|.
+// `lk_debug_level` in //zircon/kernel/kernel_switchset.gni (and `zx_assert_level` in
+// //build/config/zircon/levels.gni).
 
 #include <debug.h>
 #include <zircon/compiler.h>

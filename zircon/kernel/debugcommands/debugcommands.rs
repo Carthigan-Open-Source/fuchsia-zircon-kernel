@@ -988,7 +988,7 @@ unsafe extern "C" fn cmd_build_instrumentation(
     if cfg!(sanitize = "address") {
         print_feature("address_sanitizer");
     }
-    if cfg!(lk_debuglevel = "2") {
+    if cfg!(debug_assertions) {
         print_feature("debug_assert");
     }
     if cfg!(with_lock_dep) {

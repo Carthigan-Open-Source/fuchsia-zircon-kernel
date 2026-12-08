@@ -76,7 +76,7 @@ impl MBuf {
     #[inline]
     pub fn available_space(&self) -> usize {
         // Use `wrapping_sub` instead of `-` to avoid emitting an overflow panic branch under
-        // `-Cdebug-assertions=yes` (enabled by `zx_assert_level = 2`), since `self.len` is
+        // `-Cdebug-assertions=yes` (enabled by `lk_debug_level = 2`), since `self.len` is
         // guaranteed by `MBuf` invariants to be `<= Self::PAYLOAD_SIZE`.
         Self::PAYLOAD_SIZE.wrapping_sub(self.len as usize)
     }

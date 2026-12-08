@@ -8,6 +8,8 @@
 // the compiler and cross-language linkage support.  It is not a place to put
 // tests for other kernel code that happens to be in Rust.
 
+use core::cell::Cell;
+
 use test_macro::plus_one;
 
 #[unsafe(no_mangle)]
@@ -38,4 +40,19 @@ pub extern "C" fn fetch_add_var_exported_to_rust(x: i32) -> i32 {
         gVarExportedToRust += x;
         old
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_crate_debug_assertions() -> bool {
+    cfg!(debug_assertions)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_crate_debug_assert_evaluated() -> bool {
+    let evaluated = Cell::new(false);
+    debug_assert!({
+        evaluated.set(true);
+        evaluated.get()
+    });
+    evaluated.get()
 }

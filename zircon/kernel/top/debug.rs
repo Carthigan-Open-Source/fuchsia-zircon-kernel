@@ -20,6 +20,11 @@ use crate::platform_rs::power::{
 };
 use crate::platform_rs::timer::{DurationBoot, InstantBoot, current_boot_time, zx_usec};
 
+// Verify Rust's `cfg(debug_assertions)` stays in lockstep with C++ `DEBUG_ASSERT_IMPLEMENTED`
+// (`LK_DEBUGLEVEL > 1`) across all kernel switchsets (`lk_debug_level_0`, `lk_debug_level_2`,
+// etc.).
+zr::static_assert!(cfg!(debug_assertions) == cfg!(any(lk_debuglevel = "2", lk_debuglevel_gt2)));
+
 /// Return the program counter of the calling function.
 macro_rules! get_caller {
     () => {{

@@ -4,4 +4,17 @@
 
 #![no_std]
 
+use core::cell::Cell;
+
 pub const TEST_CONST: i32 = 41;
+
+pub const DEBUG_ASSERTIONS_ENABLED: bool = cfg!(debug_assertions);
+
+pub fn debug_assert_evaluated() -> bool {
+    let evaluated = Cell::new(false);
+    debug_assert!({
+        evaluated.set(true);
+        evaluated.get()
+    });
+    evaluated.get()
+}
