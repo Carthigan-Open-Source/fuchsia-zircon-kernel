@@ -21,3 +21,5 @@ const efi_guid kEfiCapsuleReportGuid = EFI_CAPSULE_REPORT_GUID;
 const efi_guid kEfiZirconVendorGuid = ZIRCON_VENDOR_GUID;
 const char16_t kEfiZirconCrashlogEfivar[9] = ZIRCON_CRASHLOG_EFIVAR;
 const efi_guid kEfiSerialTerminalDeviceTypeGuid = EFI_SERIAL_TERMINAL_DEVICE_TYPE_GUID;
+const efi_guid kEfiTcp6ServiceBindingProtocolGuid = EFI_TCP6_SERVICE_BINDING_PROTOCOL_GUID;
+const efi_guid kEfiTcp6ProtocolGuid = EFI_TCP6_PROTOCOL_GUID;

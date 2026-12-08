@@ -18,16 +18,19 @@
 #include <efi/protocol/driver-binding.h>
 #include <efi/protocol/file.h>
 #include <efi/protocol/graphics-output.h>
+#include <efi/protocol/ip6.h>
 #include <efi/protocol/loaded-image.h>
 #include <efi/protocol/managed-network.h>
 #include <efi/protocol/pci-root-bridge-io.h>
 #include <efi/protocol/serial-io.h>
+#include <efi/protocol/service-binding.h>
 #include <efi/protocol/shell-parameters.h>
 #include <efi/protocol/simple-file-system.h>
 #include <efi/protocol/simple-network.h>
 #include <efi/protocol/simple-text-input.h>
 #include <efi/protocol/simple-text-output.h>
 #include <efi/protocol/tcg2.h>
+#include <efi/protocol/tcp6.h>
 #include <efi/protocol/usb-io.h>
 #include <efi/runtime-services.h>
 #include <efi/system-table.h>
@@ -86,6 +89,8 @@ static const uint64_t kEfiBlockIoProtocolRevision3 = EFI_BLOCK_IO_PROTOCOL_REVIS
 static const uint64_t kEfiDiskIoProtocolRevision = EFI_DISK_IO_PROTOCOL_REVISION;
 static const uint64_t kEfiSimpleFileSystemProtocolRevision =
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_REVISION;
+static const uint64_t kEfiSimpleNetworkProtocolRevision = EFI_SIMPLE_NETWORK_PROTOCOL_REVISION;
+static const size_t kEfiMaxMcastFilterCnt = MAX_MCAST_FILTER_CNT;
 
 static const uint64_t kEfiFileProtocolRevision = EFI_FILE_PROTOCOL_REVISION;
 static const uint64_t kEfiFileProtocolRevision2 = EFI_FILE_PROTOCOL_REVISION2;
@@ -224,6 +229,8 @@ extern const efi_guid kEfiCapsuleReportGuid;
 extern const efi_guid kEfiZirconVendorGuid;
 extern const char16_t kEfiZirconCrashlogEfivar[9];
 extern const efi_guid kEfiSerialTerminalDeviceTypeGuid;
+extern const efi_guid kEfiTcp6ServiceBindingProtocolGuid;
+extern const efi_guid kEfiTcp6ProtocolGuid;
 
 __END_CDECLS
 

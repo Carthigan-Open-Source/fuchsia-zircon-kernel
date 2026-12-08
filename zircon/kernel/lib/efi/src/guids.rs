@@ -274,6 +274,14 @@ pub const EFI_EVENT_GROUP_READY_TO_BOOT: EfiGuid =
 pub const EFI_SERIAL_TERMINAL_DEVICE_TYPE_GUID: EfiGuid =
     EfiGuid::new(0x6ad9a60f, 0x5815, 0x4c7c, [0x8a, 0x10, 0x50, 0x53, 0xd2, 0xbf, 0x7a, 0x1b]);
 
+/// UEFI TCPv6 Service Binding Protocol GUID (`EFI_TCP6_SERVICE_BINDING_PROTOCOL_GUID`).
+pub const EFI_TCP6_SERVICE_BINDING_PROTOCOL_GUID: EfiGuid =
+    EfiGuid::new(0xec20eb79, 0x6c1a, 0x4664, [0x9a, 0x0d, 0xd2, 0xe4, 0xcc, 0x16, 0xd6, 0x64]);
+
+/// UEFI TCPv6 Protocol GUID (`EFI_TCP6_PROTOCOL_GUID`).
+pub const EFI_TCP6_PROTOCOL_GUID: EfiGuid =
+    EfiGuid::new(0x46e44855, 0xbd60, 0x4ab7, [0xab, 0x0d, 0xa6, 0x79, 0xb9, 0x44, 0x7d, 0x77]);
+
 /// UEFI HII Package List Protocol GUID (`EFI_HII_PACKAGE_LIST_PROTOCOL_GUID`).
 pub const EFI_HII_PACKAGE_LIST_PROTOCOL_GUID: EfiGuid =
     EfiGuid::new(0x6a1ee763, 0xd47a, 0x43b4, [0xaa, 0xbe, 0xef, 0x1d, 0xe2, 0xab, 0x56, 0xfc]);
@@ -395,6 +403,11 @@ mod tests {
                 EFI_SERIAL_TERMINAL_DEVICE_TYPE_GUID,
                 crate::efi_bindings::kEfiSerialTerminalDeviceTypeGuid
             );
+            assert_eq!(
+                EFI_TCP6_SERVICE_BINDING_PROTOCOL_GUID,
+                crate::efi_bindings::kEfiTcp6ServiceBindingProtocolGuid
+            );
+            assert_eq!(EFI_TCP6_PROTOCOL_GUID, crate::efi_bindings::kEfiTcp6ProtocolGuid);
 
             assert_eq!(crate::efi_bindings::BlockIoProtocol, BLOCK_IO_PROTOCOL_GUID);
             assert_eq!(crate::efi_bindings::DevicePathProtocol, DEVICE_PATH_PROTOCOL_GUID);

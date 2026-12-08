@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! UEFI storage, device-path, and console protocols.
+//! UEFI storage, device-path, console, and network protocols.
 //!
 //! # Safety notes
 //!
@@ -34,15 +34,29 @@ pub use efi_bindings::{
     EFI_SERIAL_HARDWARE_LOOPBACK_ENABLE, EFI_SERIAL_INPUT_BUFFER_EMPTY,
     EFI_SERIAL_IO_PROTOCOL_REVISION, EFI_SERIAL_IO_PROTOCOL_REVISION1p1,
     EFI_SERIAL_OUTPUT_BUFFER_EMPTY, EFI_SERIAL_REQUEST_TO_SEND, EFI_SERIAL_RING_INDICATE,
-    EFI_SERIAL_SOFTWARE_LOOPBACK_ENABLE, efi_block_io_media, efi_block_io_protocol,
-    efi_device_path_hw_memmap, efi_device_path_protocol, efi_device_path_to_text_protocol,
-    efi_disk_io_protocol, efi_file_info, efi_file_io_token, efi_file_protocol,
-    efi_file_system_info, efi_graphics_output_blt_operation, efi_graphics_output_blt_pixel,
-    efi_graphics_output_mode, efi_graphics_output_mode_information, efi_graphics_output_protocol,
-    efi_graphics_pixel_format, efi_input_key, efi_parity_type, efi_pixel_bitmask,
-    efi_serial_io_protocol, efi_shell_parameters_protocol, efi_simple_file_system_protocol,
-    efi_simple_text_input_protocol, efi_simple_text_output_protocol, efi_stop_bits_type,
-    serial_io_mode, simple_text_output_mode,
+    EFI_SERIAL_SOFTWARE_LOOPBACK_ENABLE, EFI_SIMPLE_NETWORK_COMMAND_INTERRUPT,
+    EFI_SIMPLE_NETWORK_RECEIVE_BROADCAST, EFI_SIMPLE_NETWORK_RECEIVE_INTERRUPT,
+    EFI_SIMPLE_NETWORK_RECEIVE_MULTICAST, EFI_SIMPLE_NETWORK_RECEIVE_PROMISCUOUS,
+    EFI_SIMPLE_NETWORK_RECEIVE_PROMISCUOUS_MULTICAST, EFI_SIMPLE_NETWORK_RECEIVE_UNICAST,
+    EFI_SIMPLE_NETWORK_SOFTWARE_INTERRUPT, EFI_SIMPLE_NETWORK_TRANSMIT_INTERRUPT,
+    efi_block_io_media, efi_block_io_protocol, efi_device_path_hw_memmap, efi_device_path_protocol,
+    efi_device_path_to_text_protocol, efi_disk_io_protocol, efi_file_info, efi_file_io_token,
+    efi_file_protocol, efi_file_system_info, efi_graphics_output_blt_operation,
+    efi_graphics_output_blt_pixel, efi_graphics_output_mode, efi_graphics_output_mode_information,
+    efi_graphics_output_protocol, efi_graphics_pixel_format, efi_input_key, efi_ip6_address_info,
+    efi_ip6_config_data, efi_ip6_icmp_type, efi_ip6_mode_data, efi_ip6_neighbor_cache,
+    efi_ip6_neighbor_state, efi_ip6_route_table, efi_managed_network_config_data,
+    efi_managed_network_fragment_data, efi_managed_network_protocol,
+    efi_managed_network_receive_data, efi_managed_network_sync_completion_token,
+    efi_managed_network_transmit_data, efi_network_statistics, efi_parity_type, efi_pixel_bitmask,
+    efi_serial_io_protocol, efi_service_binding_protocol, efi_shell_parameters_protocol,
+    efi_simple_file_system_protocol, efi_simple_network_mode, efi_simple_network_protocol,
+    efi_simple_network_state, efi_simple_text_input_protocol, efi_simple_text_output_protocol,
+    efi_stop_bits_type, efi_tcp6_access_point, efi_tcp6_close_token, efi_tcp6_completion_token,
+    efi_tcp6_config_data, efi_tcp6_connection_state, efi_tcp6_connection_token,
+    efi_tcp6_fragment_data, efi_tcp6_io_token, efi_tcp6_listen_token, efi_tcp6_option,
+    efi_tcp6_protocol, efi_tcp6_receive_data, efi_tcp6_transmit_data, serial_io_mode,
+    simple_text_output_mode,
 };
 
 /// UEFI Block I/O media information (`efi_block_io_media`).
@@ -103,6 +117,35 @@ pub type EfiGraphicsOutputBltOperation = efi_bindings::efi_graphics_output_blt_o
 /// UEFI Graphics Output Protocol (`efi_graphics_output_protocol`).
 pub type EfiGraphicsOutputProtocol = efi_bindings::efi_graphics_output_protocol;
 
+/// UEFI IPv6 configuration data (`efi_ip6_config_data`).
+pub type EfiIp6ConfigData = efi_bindings::efi_ip6_config_data;
+/// UEFI IPv6 address information (`efi_ip6_address_info`).
+pub type EfiIp6AddressInfo = efi_bindings::efi_ip6_address_info;
+/// UEFI IPv6 route table entry (`efi_ip6_route_table`).
+pub type EfiIp6RouteTable = efi_bindings::efi_ip6_route_table;
+/// UEFI IPv6 neighbor discovery state (`efi_ip6_neighbor_state`).
+pub type EfiIp6NeighborState = efi_bindings::efi_ip6_neighbor_state;
+/// UEFI IPv6 neighbor cache entry (`efi_ip6_neighbor_cache`).
+pub type EfiIp6NeighborCache = efi_bindings::efi_ip6_neighbor_cache;
+/// UEFI IPv6 ICMP type and code (`efi_ip6_icmp_type`).
+pub type EfiIp6IcmpType = efi_bindings::efi_ip6_icmp_type;
+/// UEFI IPv6 mode data (`efi_ip6_mode_data`).
+pub type EfiIp6ModeData = efi_bindings::efi_ip6_mode_data;
+
+/// UEFI Managed Network receive data (`efi_managed_network_receive_data`).
+pub type EfiManagedNetworkReceiveData = efi_bindings::efi_managed_network_receive_data;
+/// UEFI Managed Network fragment data (`efi_managed_network_fragment_data`).
+pub type EfiManagedNetworkFragmentData = efi_bindings::efi_managed_network_fragment_data;
+/// UEFI Managed Network transmit data (`efi_managed_network_transmit_data`).
+pub type EfiManagedNetworkTransmitData = efi_bindings::efi_managed_network_transmit_data;
+/// UEFI Managed Network configuration data (`efi_managed_network_config_data`).
+pub type EfiManagedNetworkConfigData = efi_bindings::efi_managed_network_config_data;
+/// UEFI Managed Network completion token (`efi_managed_network_sync_completion_token`).
+pub type EfiManagedNetworkSyncCompletionToken =
+    efi_bindings::efi_managed_network_sync_completion_token;
+/// UEFI Managed Network Protocol (`efi_managed_network_protocol`).
+pub type EfiManagedNetworkProtocol = efi_bindings::efi_managed_network_protocol;
+
 /// UEFI serial parity type (`efi_parity_type`).
 pub type EfiParityType = efi_bindings::efi_parity_type;
 /// UEFI serial stop bits type (`efi_stop_bits_type`).
@@ -112,8 +155,20 @@ pub type SerialIoMode = efi_bindings::serial_io_mode;
 /// UEFI Serial I/O Protocol (`efi_serial_io_protocol`).
 pub type EfiSerialIoProtocol = efi_bindings::efi_serial_io_protocol;
 
+/// UEFI Service Binding Protocol (`efi_service_binding_protocol`).
+pub type EfiServiceBindingProtocol = efi_bindings::efi_service_binding_protocol;
+
 /// UEFI Shell Parameters Protocol (`efi_shell_parameters_protocol`).
 pub type EfiShellParametersProtocol = efi_bindings::efi_shell_parameters_protocol;
+
+/// UEFI Simple Network mode data (`efi_simple_network_mode`).
+pub type EfiSimpleNetworkMode = efi_bindings::efi_simple_network_mode;
+/// UEFI Simple Network state (`efi_simple_network_state`).
+pub type EfiSimpleNetworkState = efi_bindings::efi_simple_network_state;
+/// UEFI network statistics (`efi_network_statistics`).
+pub type EfiNetworkStatistics = efi_bindings::efi_network_statistics;
+/// UEFI Simple Network Protocol (`efi_simple_network_protocol`).
+pub type EfiSimpleNetworkProtocol = efi_bindings::efi_simple_network_protocol;
 
 /// UEFI console input keystroke (`efi_input_key`).
 pub type EfiInputKey = efi_bindings::efi_input_key;
@@ -125,6 +180,33 @@ pub type SimpleTextOutputMode = efi_bindings::simple_text_output_mode;
 /// UEFI Simple Text Output Protocol (`efi_simple_text_output_protocol`).
 pub type EfiSimpleTextOutputProtocol = efi_bindings::efi_simple_text_output_protocol;
 
+/// UEFI TCPv6 access point configuration (`efi_tcp6_access_point`).
+pub type EfiTcp6AccessPoint = efi_bindings::efi_tcp6_access_point;
+/// UEFI TCPv6 connection options (`efi_tcp6_option`).
+pub type EfiTcp6Option = efi_bindings::efi_tcp6_option;
+/// UEFI TCPv6 configuration data (`efi_tcp6_config_data`).
+pub type EfiTcp6ConfigData = efi_bindings::efi_tcp6_config_data;
+/// UEFI TCPv6 connection state (`efi_tcp6_connection_state`).
+pub type EfiTcp6ConnectionState = efi_bindings::efi_tcp6_connection_state;
+/// UEFI TCPv6 completion token (`efi_tcp6_completion_token`).
+pub type EfiTcp6CompletionToken = efi_bindings::efi_tcp6_completion_token;
+/// UEFI TCPv6 connection token (`efi_tcp6_connection_token`).
+pub type EfiTcp6ConnectionToken = efi_bindings::efi_tcp6_connection_token;
+/// UEFI TCPv6 listen token (`efi_tcp6_listen_token`).
+pub type EfiTcp6ListenToken = efi_bindings::efi_tcp6_listen_token;
+/// UEFI TCPv6 packet fragment descriptor (`efi_tcp6_fragment_data`).
+pub type EfiTcp6FragmentData = efi_bindings::efi_tcp6_fragment_data;
+/// UEFI TCPv6 receive data (`efi_tcp6_receive_data`).
+pub type EfiTcp6ReceiveData = efi_bindings::efi_tcp6_receive_data;
+/// UEFI TCPv6 transmit data (`efi_tcp6_transmit_data`).
+pub type EfiTcp6TransmitData = efi_bindings::efi_tcp6_transmit_data;
+/// UEFI TCPv6 I/O token (`efi_tcp6_io_token`).
+pub type EfiTcp6IoToken = efi_bindings::efi_tcp6_io_token;
+/// UEFI TCPv6 close token (`efi_tcp6_close_token`).
+pub type EfiTcp6CloseToken = efi_bindings::efi_tcp6_close_token;
+/// UEFI TCPv6 Protocol (`efi_tcp6_protocol`).
+pub type EfiTcp6Protocol = efi_bindings::efi_tcp6_protocol;
+
 /// UEFI Block I/O Protocol revision 2.
 pub const EFI_BLOCK_IO_PROTOCOL_REVISION2: u64 = efi_bindings::kEfiBlockIoProtocolRevision2;
 /// UEFI Block I/O Protocol revision 3.
@@ -134,6 +216,11 @@ pub const EFI_DISK_IO_PROTOCOL_REVISION: u64 = efi_bindings::kEfiDiskIoProtocolR
 /// UEFI Simple File System Protocol revision.
 pub const EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_REVISION: u64 =
     efi_bindings::kEfiSimpleFileSystemProtocolRevision;
+/// UEFI Simple Network Protocol revision.
+pub const EFI_SIMPLE_NETWORK_PROTOCOL_REVISION: u64 =
+    efi_bindings::kEfiSimpleNetworkProtocolRevision;
+/// Maximum number of multicast MAC address filter entries in [`EfiSimpleNetworkMode`].
+pub const MAX_MCAST_FILTER_CNT: usize = efi_bindings::kEfiMaxMcastFilterCnt;
 
 /// UEFI File Protocol revision 1.
 pub const EFI_FILE_PROTOCOL_REVISION: u64 = efi_bindings::kEfiFileProtocolRevision;
@@ -427,6 +514,21 @@ impl fmt::Debug for efi_graphics_output_protocol {
     }
 }
 
+impl fmt::Debug for efi_managed_network_protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("efi_managed_network_protocol").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for efi_managed_network_sync_completion_token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("efi_managed_network_sync_completion_token")
+            .field("Event", &self.Event)
+            .field("Status", &self.Status)
+            .finish_non_exhaustive()
+    }
+}
+
 impl fmt::Debug for efi_serial_io_protocol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("efi_serial_io_protocol");
@@ -438,10 +540,25 @@ impl fmt::Debug for efi_serial_io_protocol {
     }
 }
 
+impl fmt::Debug for efi_service_binding_protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("efi_service_binding_protocol").finish_non_exhaustive()
+    }
+}
+
 impl fmt::Debug for efi_simple_file_system_protocol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("efi_simple_file_system_protocol")
             .field("Revision", &self.Revision)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for efi_simple_network_protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("efi_simple_network_protocol")
+            .field("Revision", &self.Revision)
+            .field("Mode", &self.Mode)
             .finish_non_exhaustive()
     }
 }
@@ -459,6 +576,20 @@ impl fmt::Debug for efi_simple_text_output_protocol {
         f.debug_struct("efi_simple_text_output_protocol")
             .field("Mode", &self.Mode)
             .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for efi_tcp6_io_token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("efi_tcp6_io_token")
+            .field("CompletionToken", &self.CompletionToken)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for efi_tcp6_protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("efi_tcp6_protocol").finish_non_exhaustive()
     }
 }
 
