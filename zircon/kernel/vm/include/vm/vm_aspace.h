@@ -9,7 +9,6 @@
 
 #include <zircon/types.h>
 
-#include <arch/aspace.h>
 #include <fbl/macros.h>
 #include <fbl/recycler.h>
 #include <fbl/ref_counted.h>

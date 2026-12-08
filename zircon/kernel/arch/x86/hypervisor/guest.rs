@@ -18,7 +18,7 @@ use super::svm::cpu_state::SvmInfo;
 use super::svm::guest::SvmGuestState;
 use super::vmx::guest::VmxGuestState;
 use crate::arch_rs::x86::feature::{X86_FEATURE_VMX, x86_feature_test};
-use crate::arch_rs::x86::mmu::{X86ArchVmAspace, guest_uses_npt};
+use crate::arch_rs::x86::mmu::guest_uses_npt;
 use crate::hypervisor::aspace::GuestPhysicalAspace;
 use crate::hypervisor::trap_map::TrapMap;
 use crate::ksync_kernel::TrackedMutex;
@@ -114,11 +114,8 @@ impl Guest {
         let (gpa, backend) = if guest_uses_npt() {
             SvmInfo::read()?;
             let gpa = GuestPhysicalAspace::create()?;
-            // SAFETY: `gpa.arch_aspace()` is structurally pinned inside `gpa`'s `VmAspace` for
-            // the lifetime of `gpa` and stays valid for this read-only `is_npt()` check.
             assert!(
-                unsafe { X86ArchVmAspace::from_arch_aspace(Pin::new_unchecked(gpa.arch_aspace())) }
-                    .is_npt(),
+                gpa.arch_aspace().x86_aspace().is_npt(),
                 "SVM guest physical address space must use NptPolicy"
             );
             // SAFETY: `SvmInfo::read()` succeeded above, `Guest::create` is only invoked from

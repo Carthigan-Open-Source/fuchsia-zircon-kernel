@@ -187,10 +187,11 @@ impl IoBitmap {
         // valid because switching the current thread's active `VmAspace` cannot happen while
         // `f` executes.
         let aspace = unsafe { thread::current_active_aspace()? };
-        // SAFETY: `aspace.arch_aspace()` is structurally pinned inside the active `VmAspace`,
-        // which remains pinned and live for the duration of `f`.
+        // SAFETY: Per `VmAspace::arch_aspace`'s `# Safety-usable invariant`, `aspace.arch_aspace()`
+        // is structurally pinned inside a pinned `VmAspace` and remains at a fixed address until
+        // its `Drop` completes (and `aspace` stays live for the duration of `f`).
         let arch_aspace = unsafe { Pin::new_unchecked(aspace.arch_aspace()) };
-        let x86_aspace = super::mmu::X86ArchVmAspace::from_arch_aspace(arch_aspace);
+        let x86_aspace = arch_aspace.x86_aspace_pinned();
         Some(f(x86_aspace.io_bitmap()))
     }
 

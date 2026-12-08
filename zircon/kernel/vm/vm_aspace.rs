@@ -209,8 +209,7 @@ struct AslrConfig {
 /// A virtual address space. Its regions and mappings descend from its root VMAR, and its arch
 /// aspace holds the translations for them.
 ///
-/// `repr(C)`, here and on the embedded types, because `VmAspace` is used in `extern "C"`
-/// signatures, and C++ uses the reference count at offset 0.
+/// `repr(C)` because C++ accesses the reference count at offset 0.
 #[ksync::guarded]
 #[derive(DoublyLinkedListContainable)]
 #[pin_data(PinnedDrop)]
@@ -957,6 +956,15 @@ impl VmAspace {
 
     /// Returns a reference to the architecturally specific part of the address space
     /// (`ArchVmAspace`). This is internally locked and does not need to be guarded by the lock.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Every `VmAspace` is constructed in place via `RefPtr::pin_init` (for dynamic aspaces, freed
+    /// only in `Recyclable::recycle` after dropping in place) or via
+    /// `Pin::static_ref(&KERNEL_ASPACE).init_pin` (in static storage, never moved or dropped).
+    /// Because `self.arch_aspace` is structurally pinned (`#[pin]`) inside `!Unpin` `VmAspace` and
+    /// is never moved out, the returned `&ArchVmAspace` remains at a fixed address until its
+    /// `Drop` completes.
     pub fn arch_aspace(&self) -> &ArchVmAspace {
         &self.arch_aspace
     }

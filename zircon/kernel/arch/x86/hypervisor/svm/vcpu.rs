@@ -9,7 +9,6 @@
 use boot_options::BootOptions;
 use core::cell::UnsafeCell;
 use core::mem::{align_of, offset_of, size_of};
-use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 use pin_init::{Init, init};
@@ -54,7 +53,6 @@ use crate::arch_rs::x86::interrupts::{
     X86_INT_INVALID_TSS, X86_INT_NMI, X86_INT_OVERFLOW, X86_INT_PAGE_FAULT, X86_INT_PLATFORM_BASE,
     X86_INT_SEGMENT_NOT_PRESENT, X86_INT_STACK_FAULT, X86_INT_VIRT,
 };
-use crate::arch_rs::x86::mmu::X86ArchVmAspace;
 use crate::arch_rs::x86::registers::{
     HW_DEBUG_REGISTERS_COUNT, X86_CR0_ET, X86_CR0_PE, X86_CR0_PG, X86_CR0_WP, X86_CR4_FSGSBASE,
     X86_CR4_OSFXSR, X86_CR4_OSXSAVE, X86_CR4_PAE, X86_CR4_PGE, X86_DR6_MASK, X86_DR6_USER_MASK,
@@ -837,10 +835,8 @@ impl SvmVcpu {
         let extended_register_state = vcpu.extended_register_state().get();
         debug_assert_eq!(vcpu_ptr.addr(), core::ptr::from_ref(vcpu).addr());
         let arch_aspace = common.guest().physical_aspace().arch_aspace();
-        // SAFETY: `arch_aspace` is structurally pinned inside the guest's `VmAspace`, which is
-        // owned by `common.guest()` and remains live for `SvmVcpu`'s lifetime.
         assert!(
-            unsafe { X86ArchVmAspace::from_arch_aspace(Pin::new_unchecked(arch_aspace)) }.is_npt(),
+            arch_aspace.x86_aspace().is_npt(),
             "SVM VCPU requires an NptPolicy guest physical address space"
         );
         let npt_pml4 = arch_aspace.arch_table_phys();

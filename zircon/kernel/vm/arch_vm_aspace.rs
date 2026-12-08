@@ -4,15 +4,24 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+#[cfg(target_arch = "x86_64")]
+use core::mem::MaybeUninit;
+use core::pin::Pin;
+
+use arch_vm_aspace_bindings as bindings;
+use pin_init::{PinInit, pin_data, pin_init};
+use zx_status::Status;
+
 #[cfg(target_arch = "aarch64")]
 use crate::arch_rs::arm64::ArmArchVmAspace;
+#[cfg(target_arch = "riscv64")]
+use crate::arch_rs::riscv64::mmu::Riscv64ArchVmAspace;
+#[cfg(target_arch = "x86_64")]
+use crate::arch_rs::x86::mmu::X86ArchVmAspace;
 use crate::kernel::types::PAddr;
+#[cfg(target_arch = "x86_64")]
+use crate::kernel::types::VAddr;
 use crate::vm::page::{VmPage, VmPageDoublyLinkedList};
-use arch_vm_aspace_bindings as bindings;
-use bindings::zx_status_t;
-use pin_init::{PinInit, pin_data};
-use zr::{Opaque, pin_init_ffi, unsafe_pinned_drop_ffi};
-use zx_status::Status;
 
 /// Function pointer to allocate a single page that the MMU routine uses to allocate
 /// page tables.
@@ -21,24 +30,6 @@ pub type PageAllocFn = unsafe extern "C" fn(
     p: *mut *mut VmPage,
     pa: *mut PAddr,
 ) -> Result<(), Status>;
-
-zr::static_assert!(
-    core::mem::size_of::<Option<PageAllocFn>>()
-        == core::mem::size_of::<bindings::ArchVmAspaceInterface_page_alloc_fn_t>()
-);
-zr::static_assert!(core::mem::size_of::<u32>() == core::mem::size_of::<bindings::uint>());
-zr::static_assert!(core::mem::size_of::<PAddr>() == core::mem::size_of::<bindings::paddr_t>());
-zr::static_assert!(core::mem::align_of::<PAddr>() == core::mem::align_of::<bindings::paddr_t>());
-zr::static_assert!(
-    core::mem::size_of::<Result<(), Status>>() == core::mem::size_of::<zx_status_t>()
-);
-zr::static_assert!(
-    core::mem::align_of::<Result<(), Status>>() == core::mem::align_of::<zx_status_t>()
-);
-zr::static_assert!(
-    // SAFETY: `Result<(), Status>` and `zx_status_t` have identical 4-byte layouts.
-    unsafe { core::mem::transmute::<Result<(), Status>, zx_status_t>(Ok(())) } == 0
-);
 
 // TODO(https://fxbug.dev/529507187): Use bitflags! or equivalent once available.
 pub type ArchMmuFlags = u8;
@@ -103,18 +94,9 @@ pub const ARCH_UNMAP_OPTION_ENLARGE: ArchUnmapOptions = 1 << 0;
 /// Requests that the accessed bit be harvested, and the page queues updated.
 pub const ARCH_UNMAP_OPTION_HARVEST: ArchUnmapOptions = 1 << 1;
 
-zr::static_assert!(
-    ARCH_UNMAP_OPTION_NONE
-        == bindings::ArchVmAspaceInterface_ArchUnmapOptions_None as ArchUnmapOptions
-);
-zr::static_assert!(
-    ARCH_UNMAP_OPTION_ENLARGE
-        == bindings::ArchVmAspaceInterface_ArchUnmapOptions_Enlarge as ArchUnmapOptions
-);
-zr::static_assert!(
-    ARCH_UNMAP_OPTION_HARVEST
-        == bindings::ArchVmAspaceInterface_ArchUnmapOptions_Harvest as ArchUnmapOptions
-);
+zr::static_assert!(ARCH_UNMAP_OPTION_NONE == bindings::ArchVmAspace_ArchUnmapOptions_None);
+zr::static_assert!(ARCH_UNMAP_OPTION_ENLARGE == bindings::ArchVmAspace_ArchUnmapOptions_Enlarge);
+zr::static_assert!(ARCH_UNMAP_OPTION_HARVEST == bindings::ArchVmAspace_ArchUnmapOptions_Harvest);
 
 /// Returns true if the MMU flags specify an uncached memory type.
 #[inline]
@@ -130,18 +112,6 @@ pub enum ExistingEntryAction {
     Upgrade = 2,
 }
 
-zr::static_assert!(
-    ExistingEntryAction::Skip as u8 == bindings::ArchVmAspaceInterface_ExistingEntryAction::Skip.0
-);
-zr::static_assert!(
-    ExistingEntryAction::Error as u8
-        == bindings::ArchVmAspaceInterface_ExistingEntryAction::Error.0
-);
-zr::static_assert!(
-    ExistingEntryAction::Upgrade as u8
-        == bindings::ArchVmAspaceInterface_ExistingEntryAction::Upgrade.0
-);
-
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NonTerminalAction {
@@ -152,14 +122,6 @@ pub enum NonTerminalAction {
     Retain = 1,
 }
 
-zr::static_assert!(
-    NonTerminalAction::FreeUnaccessed as u8
-        == bindings::ArchVmAspaceInterface_NonTerminalAction::FreeUnaccessed.0
-);
-zr::static_assert!(
-    NonTerminalAction::Retain as u8 == bindings::ArchVmAspaceInterface_NonTerminalAction::Retain.0
-);
-
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalAction {
@@ -169,13 +131,12 @@ pub enum TerminalAction {
     UpdateAge = 1,
 }
 
-zr::static_assert!(
-    TerminalAction::UpdateAgeAndHarvest as u8
-        == bindings::ArchVmAspaceInterface_TerminalAction::UpdateAgeAndHarvest.0
-);
-zr::static_assert!(
-    TerminalAction::UpdateAge as u8 == bindings::ArchVmAspaceInterface_TerminalAction::UpdateAge.0
-);
+#[cfg(target_arch = "x86_64")]
+type InnerArchVmAspace = X86ArchVmAspace;
+#[cfg(target_arch = "aarch64")]
+type InnerArchVmAspace = ArmArchVmAspace;
+#[cfg(target_arch = "riscv64")]
+type InnerArchVmAspace = Riscv64ArchVmAspace;
 
 /// Per-arch interface to encapsulate the MMU routines on an aspace.
 ///
@@ -183,34 +144,77 @@ zr::static_assert!(
 /// main methods are called before calling `init` or after calling `destroy`. Doing so is allowed
 /// to cause a panic.
 /// Aside from `init` and `destroy`, the main methods are all thread-safe.
-#[pin_data(PinnedDrop)]
+#[pin_data]
 #[repr(transparent)]
 pub struct ArchVmAspace {
     #[pin]
-    opaque: Opaque<bindings::ArchVmAspace>,
+    inner: InnerArchVmAspace,
 }
 
-zr::static_assert!(core::mem::size_of::<ArchVmAspace>() == bindings::kArchVmAspaceSize);
-zr::static_assert!(core::mem::align_of::<ArchVmAspace>() == bindings::kArchVmAspaceAlign);
+// SAFETY: `ArchVmAspace` (`#[repr(transparent)]` over `ArmArchVmAspace`, `Riscv64ArchVmAspace`, or
+// `X86ArchVmAspace`, with no `Default` impl) holds no state tied to its creating thread: every
+// backing type stores only immutable configuration/canary/allocator-callback fields, atomics,
+// `SimpleGenerational` (arm64), and mutex/spinlock-guarded state (`IoBitmap`'s `Box<RleBitmap>` is
+// freed via thread-safe `kalloc`, and `PinnedDrop` on all three arches only performs atomic debug
+// checks or a no-op).
+unsafe impl Send for ArchVmAspace {}
+// SAFETY: Every safe `&self` method on `ArchVmAspace` (`disable_updates`,
+// `unmap_only_enlarge_on_oom`, `query`, `pick_spot`, `accessed_since_last_check`,
+// `arch_table_phys`, `arch_asid`, `arm_aspace`, `x86_aspace`, `x86_aspace_pinned`) and on the
+// exposed backing types (`ArmArchVmAspace::clean_invalidate_guest_cache`,
+// `X86ArchVmAspace::{io_bitmap, is_valid_vaddr, is_npt}`, `IoBitmap::set_io_bitmap`) only reads
+// immutable fields, uses atomic operations, or synchronizes mutable state through the backing
+// type's internal mutex/spinlock (`query` rejects unified aspaces under the lock on `aarch64` and
+// `riscv64`, and via an unlocked `Ordering::Relaxed` atomic `role` load before locking on
+// `x86_64`, where `role` is written once during single-threaded `init*` before publication).
+// Lifecycle-mutating and hardware-switching methods are `unsafe fn` and require caller-side
+// synchronization.
+unsafe impl Sync for ArchVmAspace {}
 
-// SAFETY: `cpp_arch_vm_aspace_destruct` invokes `~ArchVmAspace()` in place without moving the
-// object, and all backends initialize internal pointers in their constructors so dropping an
-// uninitialized or destroyed `ArchVmAspace` is well-defined.
-unsafe_pinned_drop_ffi!(ArchVmAspace, bindings::cpp_arch_vm_aspace_destruct);
+// Compile-time check that `ArchVmAspace` remains `!Unpin`, `Send`, and `Sync` on every
+// architecture.
+const _: () = {
+    trait AssertNotUnpin<const N: usize> {}
+    impl<T: ?Sized> AssertNotUnpin<0> for T {}
+    impl<T: ?Sized + Unpin> AssertNotUnpin<1> for T {}
+
+    const fn check_not_unpin<T: ?Sized + AssertNotUnpin<N>, const N: usize>() {}
+    const fn check_send_sync<T: ?Sized + Send + Sync>() {}
+    check_not_unpin::<ArchVmAspace, _>();
+    check_send_sync::<ArchVmAspace>();
+};
 
 impl ArchVmAspace {
     /// Constructs an `ArchVmAspace` in place using the default PMM page allocator.
     ///
     /// # Safety
     ///
-    /// `base`, `size`, and `flags` must define a valid address space configuration for the target
-    /// architecture, and the caller must uphold the `ArchVmAspace` lifecycle invariants:
-    /// - Operational methods must not be called before an `init*` method succeeds or after
-    ///   `destroy` is called.
-    /// - Whenever any `init*` method has been called (even if it failed), all mappings must be
-    ///   cleaned up as required and `destroy` must be called before the `ArchVmAspace` is dropped.
+    /// - At most one of `ARCH_ASPACE_FLAG_KERNEL` and `ARCH_ASPACE_FLAG_GUEST` may be set in
+    ///   `flags`.
+    /// - `(base, size, flags)` must define a valid address space configuration for the target
+    ///   architecture: either a non-empty (`size > 0`), non-overflowing, non-aliased canonical
+    ///   (or guest-physical for `ARCH_ASPACE_FLAG_GUEST`) range, or the `(0, 0)` sentinel with
+    ///   `flags == 0` when the aspace will only be initialized via [`Self::init_unified`].
+    /// - The caller must uphold the `ArchVmAspace` lifecycle invariants:
+    ///   - Operational methods must not be called before an `init*` method succeeds or after
+    ///     `destroy` is called.
+    ///   - Whenever any `init*` method has been called (even if it failed), all mappings must be
+    ///     cleaned up as required and `destroy` must be called before the `ArchVmAspace` is
+    ///     dropped.
     pub unsafe fn new(base: usize, size: usize, flags: ArchAspaceFlags) -> impl PinInit<Self> {
-        pin_init_ffi!(bindings::cpp_arch_vm_aspace_construct, base, size, flags, None)
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: Caller guarantees `(base, size, flags)` defines a valid address space
+        // configuration for x86_64 and upholds lifecycle invariants.
+        let inner = unsafe { X86ArchVmAspace::new_init(VAddr(base), size, flags, None) };
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: Caller guarantees `(base, size, flags)` defines a valid address space
+        // configuration for aarch64 and upholds lifecycle invariants.
+        let inner = unsafe { ArmArchVmAspace::new_from_flags(base, size, flags, None) };
+        #[cfg(target_arch = "riscv64")]
+        // SAFETY: Caller guarantees `(base, size, flags)` defines a valid address space
+        // configuration for riscv64 and upholds lifecycle invariants.
+        let inner = unsafe { Riscv64ArchVmAspace::new_from_flags(base, size, flags, None) };
+        pin_init!(Self { inner <- inner })
     }
 
     /// Constructs an `ArchVmAspace` in place with a custom page table allocator callback.
@@ -218,12 +222,14 @@ impl ArchVmAspace {
     /// # Safety
     ///
     /// In addition to the safety requirements of [`ArchVmAspace::new`]:
+    ///
     /// - `page_alloc_fn` must be safe for the `ArchVmAspace` implementation to invoke whenever it
     ///   allocates page tables (including while `ArchVmAspace`'s internal lock is held, so it must
     ///   not re-enter `ArchVmAspace`, violate lock ordering, or unwind), requiring at most that
     ///   `p` and `pa` are non-null, valid, aligned, and non-overlapping for writes.
-    /// - Whenever `page_alloc_fn` returns `Ok(())`, it must write a freshly allocated, exclusively
-    ///   owned PMM `VmPage` pointer in `ALLOC` state to `*p` and its physical address to `*pa`,
+    /// - Whenever `page_alloc_fn` returns `Ok(())`, it must write a non-null, freshly allocated,
+    ///   exclusively owned, non-loaned, unlinked, physmap-mapped PMM `VmPage` pointer in `ALLOC`
+    ///   state to `*p` and its matching physical address (`*pa == page.paddr()`) to `*pa`,
     ///   transferring ownership of that page to the `ArchVmAspace`.
     pub unsafe fn new_with_page_alloc_fn(
         base: usize,
@@ -231,13 +237,25 @@ impl ArchVmAspace {
         flags: ArchAspaceFlags,
         page_alloc_fn: PageAllocFn,
     ) -> impl PinInit<Self> {
-        // SAFETY: `VmPage` has the exact same layout as C++ `vm_page`, `PAddr` is
-        // `#[repr(transparent)]` over `usize` (`paddr_t`), and `Result<(), Status>` has the exact
-        // same 4-byte niche layout and C ABI as `zx_status_t`, so `Option<PageAllocFn>` and
-        // `ArchVmAspaceInterface_page_alloc_fn_t` have identical function pointer ABIs.
-        let page_alloc_fn: bindings::ArchVmAspaceInterface_page_alloc_fn_t =
-            unsafe { core::mem::transmute::<Option<PageAllocFn>, _>(Some(page_alloc_fn)) };
-        pin_init_ffi!(bindings::cpp_arch_vm_aspace_construct, base, size, flags, page_alloc_fn)
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: Caller guarantees `(base, size, flags)` defines a valid address space
+        // configuration, upholds lifecycle invariants, and `page_alloc_fn` satisfies the PMM
+        // page-allocation contract.
+        let inner =
+            unsafe { X86ArchVmAspace::new_init(VAddr(base), size, flags, Some(page_alloc_fn)) };
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: Caller guarantees `(base, size, flags)` defines a valid address space
+        // configuration, upholds lifecycle invariants, and `page_alloc_fn` satisfies the PMM
+        // page-allocation contract.
+        let inner =
+            unsafe { ArmArchVmAspace::new_from_flags(base, size, flags, Some(page_alloc_fn)) };
+        #[cfg(target_arch = "riscv64")]
+        // SAFETY: Caller guarantees `(base, size, flags)` defines a valid address space
+        // configuration, upholds lifecycle invariants, and `page_alloc_fn` satisfies the PMM
+        // page-allocation contract.
+        let inner =
+            unsafe { Riscv64ArchVmAspace::new_from_flags(base, size, flags, Some(page_alloc_fn)) };
+        pin_init!(Self { inner <- inner })
     }
 
     /// This is used to create a regular address space with no special features. In
@@ -248,17 +266,16 @@ impl ArchVmAspace {
     ///
     /// # Safety
     ///
-    /// `self` must be a newly constructed, uninitialized `ArchVmAspace` with no concurrent
-    /// accesses, and early architecture MMU initialization must have completed (at most one
-    /// `ARCH_ASPACE_FLAG_KERNEL` instance may be initialized).
+    /// - `self` must be a newly constructed, uninitialized `ArchVmAspace` with a non-empty
+    ///   (`size > 0`) non-aliased range (not the unified `(0, 0)` sentinel) and no concurrent
+    ///   accesses, and must remain pinned and live until after `self.destroy()` completes.
+    /// - Early architecture MMU initialization must have completed (at most one
+    ///   `ARCH_ASPACE_FLAG_KERNEL` instance may be initialized; on `x86_64`,
+    ///   [`Self::handoff_page_tables_from_physboot`] must also have completed before initializing
+    ///   an `ARCH_ASPACE_FLAG_KERNEL` address space).
     pub unsafe fn init(&self) -> Result<(), Status> {
-        // SAFETY: Caller upholds the lifecycle and synchronization preconditions of `Init()`.
-        let status: zx_status_t = unsafe { bindings::cpp_arch_vm_aspace_init(self.as_ffi_ptr()) };
-        Status::ok(status)
-    }
-
-    fn as_ffi_ptr(&self) -> *mut bindings::ArchVmAspace {
-        self.opaque.get()
+        // SAFETY: Caller upholds the lifecycle, range, and early-MMU preconditions of `init`.
+        unsafe { self.inner.init() }
     }
 
     /// This is used to create a shared address space, whose contents can be
@@ -267,13 +284,13 @@ impl ArchVmAspace {
     ///
     /// # Safety
     ///
-    /// `self` must be a newly constructed, uninitialized user `ArchVmAspace` (`flags == 0`) with
-    /// valid shared-aspace `base`/`size` bounds and no concurrent accesses.
+    /// - Early architecture MMU initialization must have completed.
+    /// - `self` must be a newly constructed, uninitialized user `ArchVmAspace` (`flags == 0`) with
+    ///   non-empty (`size > 0`), valid shared-aspace `base`/`size` bounds and no concurrent
+    ///   accesses, and must remain pinned and live until after `self.destroy()` completes.
     pub unsafe fn init_shared(&self) -> Result<(), Status> {
-        // SAFETY: Caller upholds the lifecycle and synchronization preconditions of `InitShared()`.
-        let status: zx_status_t =
-            unsafe { bindings::cpp_arch_vm_aspace_init_shared(self.as_ffi_ptr()) };
-        Status::ok(status)
+        // SAFETY: Caller upholds the lifecycle and synchronization preconditions of `init_shared`.
+        unsafe { self.inner.init_shared() }
     }
 
     /// This is used to create a restricted address space, whose contents can be
@@ -281,14 +298,14 @@ impl ArchVmAspace {
     ///
     /// # Safety
     ///
-    /// `self` must be a newly constructed, uninitialized user `ArchVmAspace` (`flags == 0`) with
-    /// valid restricted-aspace `base`/`size` bounds and no concurrent accesses.
+    /// - Early architecture MMU initialization must have completed.
+    /// - `self` must be a newly constructed, uninitialized user `ArchVmAspace` (`flags == 0`) with
+    ///   non-empty (`size > 0`), valid restricted-aspace `base`/`size` bounds and no concurrent
+    ///   accesses, and must remain pinned and live until after `self.destroy()` completes.
     pub unsafe fn init_restricted(&self) -> Result<(), Status> {
         // SAFETY: Caller upholds the lifecycle and synchronization preconditions of
-        // `InitRestricted()`.
-        let status: zx_status_t =
-            unsafe { bindings::cpp_arch_vm_aspace_init_restricted(self.as_ffi_ptr()) };
-        Status::ok(status)
+        // `init_restricted`.
+        unsafe { self.inner.init_restricted() }
     }
 
     /// `init_unified`: This is used to create a unified address space. This type of address space
@@ -299,26 +316,23 @@ impl ArchVmAspace {
     ///
     /// # Safety
     ///
-    /// `self` must be a newly constructed, uninitialized user `ArchVmAspace` (`flags == 0`)
-    /// distinct from `shared` and `restricted` with no concurrent accesses. `shared` must be
-    /// initialized via `init_shared`, `restricted` must be initialized via `init_restricted` with
-    /// non-overlapping top-level entries, and both `shared` and `restricted` must remain live and
-    /// undestroyed until after `self.destroy()` completes.
+    /// - Early architecture MMU initialization must have completed.
+    /// - `self` must be a newly constructed, uninitialized user `ArchVmAspace` (`flags == 0`)
+    ///   distinct from `shared` and `restricted` with no concurrent accesses, and `self` itself
+    ///   must remain pinned and live until after `self.destroy()` completes.
+    /// - `shared` must be initialized via `init_shared`, `restricted` must be initialized via
+    ///   `init_restricted` with non-overlapping top-level entries ordered such that
+    ///   `restricted_end < shared_start`, `restricted` must have no mappings and must not already
+    ///   be attached to another unified address space, and both `shared` and `restricted` must
+    ///   remain live and undestroyed until after `self.destroy()` completes.
     pub unsafe fn init_unified(
         &self,
         shared: &ArchVmAspace,
         restricted: &ArchVmAspace,
     ) -> Result<(), Status> {
         // SAFETY: Caller upholds the lifecycle, distinctness, and lifetime preconditions of
-        // `InitUnified()`.
-        let status: zx_status_t = unsafe {
-            bindings::cpp_arch_vm_aspace_init_unified(
-                self.as_ffi_ptr(),
-                shared.as_ffi_ptr(),
-                restricted.as_ffi_ptr(),
-            )
-        };
-        Status::ok(status)
+        // `init_unified`.
+        unsafe { self.inner.init_unified(&shared.inner, &restricted.inner) }
     }
 
     /// This method puts the instance into read-only mode and asserts that it contains no mappings.
@@ -329,10 +343,19 @@ impl ArchVmAspace {
     /// subsequent operations that modify the page table will trigger a panic.
     ///
     /// The purpose of this method is to help enforce lifecycle and state transitions of VmAspace
-    /// and ArchVmAspaceInterface.
+    /// and ArchVmAspace.
     pub fn disable_updates(&self) {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace`.
-        unsafe { bindings::cpp_arch_vm_aspace_disable_updates(self.as_ffi_ptr()) }
+        #[cfg(target_arch = "aarch64")]
+        self.inner.disable_updates();
+        #[cfg(target_arch = "x86_64")]
+        {
+            // This method is no-op on x86 as the feature is only needed on arm64.
+            // See https://fxbug.dev/42159319.
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            // No-op on riscv64; update-disabling machinery is currently arm64-only.
+        }
     }
 
     /// Destroy expects the aspace to be fully unmapped, as any mapped regions indicate incomplete
@@ -345,15 +368,17 @@ impl ArchVmAspace {
     ///
     /// # Safety
     ///
-    /// `self` must not be the active kernel address space or active on any CPU, must have no
-    /// remaining mappings (unless unified) or live unified dependents, and no other methods (such
-    /// as `mark_accessed`) may execute concurrently with or after `destroy`.
+    /// - `self` must not be a kernel address space (`ARCH_ASPACE_FLAG_KERNEL`) and must not be
+    ///   active on any CPU.
+    /// - `self` must have no remaining mappings (unless unified) and no live unified dependents,
+    ///   and if `self` was initialized via `init_unified`, its constituent `shared` and
+    ///   `restricted` aspaces must still be live and undestroyed.
+    /// - No other methods (such as `mark_accessed`) may execute concurrently with or after
+    ///   `destroy`.
     pub unsafe fn destroy(&self) -> Result<(), Status> {
         // SAFETY: Caller upholds the lifecycle, unmapped, and non-concurrency preconditions of
-        // `Destroy()`.
-        let status: zx_status_t =
-            unsafe { bindings::cpp_arch_vm_aspace_destroy(self.as_ffi_ptr()) };
-        Status::ok(status)
+        // `destroy`.
+        unsafe { self.inner.destroy() }
     }
 
     /// Map a physically contiguous region into the virtual address space. This is allowed to use
@@ -361,8 +386,14 @@ impl ArchVmAspace {
     ///
     /// # Safety
     ///
-    /// `self` must be an initialized, non-unified `ArchVmAspace`, and the virtual and physical
-    /// ranges must be valid to map.
+    /// - `self` must be an initialized, undestroyed, non-unified `ArchVmAspace`, and early
+    ///   architecture MMU/cache initialization and hardware TLB-invalidation preconditions must be
+    ///   satisfied.
+    /// - `count * page::SIZE` must not overflow `usize`, `[vaddr, vaddr + count * page::SIZE)`
+    ///   must lie within `self`'s own non-aliased canonical bounds, and
+    ///   `[paddr, paddr + count * page::SIZE)` must be valid physical pages suitable for mapping
+    ///   with `mmu_flags` in this address space without invalidating or aliasing active kernel
+    ///   mappings.
     pub unsafe fn map_contiguous(
         &self,
         vaddr: usize,
@@ -370,17 +401,21 @@ impl ArchVmAspace {
         count: usize,
         mmu_flags: ArchMmuFlags,
     ) -> Result<(), Status> {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace`.
-        let status: zx_status_t = unsafe {
-            bindings::cpp_arch_vm_aspace_map_contiguous(
-                self.as_ffi_ptr(),
-                vaddr,
-                paddr.0,
-                count,
-                mmu_flags,
-            )
-        };
-        Status::ok(status)
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: Caller upholds the lifecycle, virtual range, and physical range preconditions.
+        unsafe {
+            self.inner.map_contiguous(VAddr(vaddr), paddr, count, mmu_flags)
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: Caller upholds the lifecycle, virtual range, and physical range preconditions.
+        unsafe {
+            self.inner.map_contiguous(vaddr, paddr.0 as u64, count, mmu_flags)
+        }
+        #[cfg(target_arch = "riscv64")]
+        // SAFETY: Caller upholds the lifecycle, virtual range, and physical range preconditions.
+        unsafe {
+            self.inner.map_contiguous(vaddr, paddr, count, mmu_flags)
+        }
     }
 
     /// Map the given array of pages into the virtual address space starting at
@@ -401,12 +436,16 @@ impl ArchVmAspace {
     ///
     /// # Safety
     ///
-    /// - `self` must be an initialized, non-unified `ArchVmAspace`.
-    /// - `phys.len() * page::SIZE` must not overflow, and
-    ///   `[vaddr, vaddr + phys.len() * page::SIZE)` must lie within the range `self` was created
-    ///   with and be valid to map.
-    /// - The pages in `phys` must be valid to map with `mmu_flags`.
-    /// - `existing_action` must not be `Upgrade` if `self` is a kernel aspace.
+    /// - `self` must be an initialized, undestroyed, non-unified `ArchVmAspace`, and early
+    ///   architecture MMU/cache initialization and hardware TLB-invalidation preconditions must be
+    ///   satisfied.
+    /// - `existing_action` must not be `ExistingEntryAction::Upgrade` when `self` is a kernel
+    ///   address space (`ARCH_ASPACE_FLAG_KERNEL`).
+    /// - `phys.len() * page::SIZE` must not overflow `usize`,
+    ///   `[vaddr, vaddr + phys.len() * page::SIZE)` must lie within `self`'s own non-aliased
+    ///   canonical bounds, and every physical address in `phys` must be a valid physical page
+    ///   suitable for mapping with `mmu_flags` in this address space without invalidating or
+    ///   aliasing active kernel mappings.
     pub unsafe fn map(
         &self,
         vaddr: usize,
@@ -414,61 +453,101 @@ impl ArchVmAspace {
         mmu_flags: ArchMmuFlags,
         existing_action: ExistingEntryAction,
     ) -> Result<(), Status> {
-        let existing_action: bindings::ArchVmAspaceInterface_ExistingEntryAction =
-            bindings::ArchVmAspaceInterface_ExistingEntryAction(existing_action as _);
-        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace`, `phys` is valid for reads
-        // of `phys.len()` elements, C++ only reads them, and the caller upholds this function's
-        // `# Safety` requirements.
-        let status: zx_status_t = unsafe {
-            bindings::cpp_arch_vm_aspace_map(
-                self.as_ffi_ptr(),
-                vaddr,
-                phys.as_ptr().cast(),
-                phys.len(),
-                mmu_flags,
-                existing_action,
-            )
-        };
-        Status::ok(status)
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: Caller upholds the lifecycle, early MMU/cache and TLB-invalidation, non-kernel
+        // `Upgrade`, non-aliased canonical range, and physical page preconditions.
+        unsafe {
+            self.inner.map(VAddr(vaddr), phys, mmu_flags, existing_action)
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: Caller upholds the lifecycle, early MMU/cache and TLB-invalidation, non-kernel
+        // `Upgrade`, non-aliased canonical range, and physical page preconditions.
+        unsafe {
+            self.inner.map(vaddr, phys, mmu_flags, existing_action)
+        }
+        #[cfg(target_arch = "riscv64")]
+        // SAFETY: Caller upholds the lifecycle, early MMU/cache and TLB-invalidation, non-kernel
+        // `Upgrade`, non-aliased canonical range, and physical page preconditions.
+        unsafe {
+            self.inner.map(vaddr, phys, mmu_flags, existing_action)
+        }
     }
 
     /// Unmaps the given virtual address range.
     ///
     /// # Safety
     ///
-    /// - `self` must be an initialized, non-unified `ArchVmAspace`.
-    /// - `count * page::SIZE` must not overflow, and `[vaddr, vaddr + count * page::SIZE)` must
-    ///   lie within the range `self` was created with.
+    /// - `self` must be an initialized, undestroyed, non-unified `ArchVmAspace`, and early
+    ///   architecture MMU initialization and hardware TLB-invalidation preconditions must be
+    ///   satisfied.
+    /// - `count * page::SIZE` must not overflow `usize`, and `[vaddr, vaddr + count * page::SIZE)`
+    ///   must lie within `self`'s own non-aliased canonical bounds.
     /// - Nothing may access `[vaddr, vaddr + count * page::SIZE)` in a way that relies on it
     ///   staying mapped, and no Rust reference into it may be live.
     /// - Unless `enlarge` is `ARCH_UNMAP_OPTION_NONE` and `self.unmap_only_enlarge_on_oom()` is
     ///   true, both of these also apply to the rest of any large page the range partly covers.
-    /// - If `ARCH_UNMAP_OPTION_HARVEST` is set, any mapped pages in the range must be valid
-    ///   PMM-managed `VmPage`s eligible for `PageQueues::mark_accessed`.
+    /// - If `(enlarge & ARCH_UNMAP_OPTION_HARVEST) != 0`, every mapped RAM `VmPage` in
+    ///   `[vaddr, vaddr + count * page::SIZE)` must be owned by a VMO in `VmPageState::OBJECT`
+    ///   state and eligible for `PageQueues::mark_accessed`.
     pub unsafe fn unmap(
         &self,
         vaddr: usize,
         count: usize,
         enlarge: ArchUnmapOptions,
     ) -> Result<(), Status> {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace`, and the caller upholds this
-        // function's `# Safety` requirements for the range and `enlarge`.
-        let status: zx_status_t =
-            unsafe { bindings::cpp_arch_vm_aspace_unmap(self.as_ffi_ptr(), vaddr, count, enlarge) };
-        Status::ok(status)
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: Caller upholds this function's `# Safety` requirements for lifecycle, early MMU
+        // and TLB-invalidation preconditions, non-aliased canonical range bounds, and `enlarge`
+        // (including `VmPageState::OBJECT` ownership when harvesting).
+        unsafe {
+            self.inner.unmap(VAddr(vaddr), count, enlarge)
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: Caller upholds this function's `# Safety` requirements for lifecycle, early MMU
+        // and TLB-invalidation preconditions, non-aliased canonical range bounds, and `enlarge`
+        // (including `VmPageState::OBJECT` ownership when harvesting).
+        unsafe {
+            self.inner.unmap(vaddr, count, enlarge)
+        }
+        #[cfg(target_arch = "riscv64")]
+        // SAFETY: Caller upholds this function's `# Safety` requirements for lifecycle, early MMU
+        // and TLB-invalidation preconditions, non-aliased canonical range bounds, and `enlarge`
+        // (including `VmPageState::OBJECT` ownership when harvesting).
+        unsafe {
+            self.inner.unmap(vaddr, count, enlarge)
+        }
     }
 
     /// Returns whether an unmap needs to enlarge the operation only when it runs out of memory. If
     /// this returns true, unmapping part of a large page with `ARCH_UNMAP_OPTION_NONE` either
     /// splits it without unmapping anything outside the range, or fails.
     pub fn unmap_only_enlarge_on_oom(&self) -> bool {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace`.
-        unsafe { bindings::cpp_arch_vm_aspace_unmap_only_enlarge_on_oom(self.as_ffi_ptr()) }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // ARM states that we must perform a break-before-make when changing the block size
+            // used by the translation system (unless ARMv8.4-TTRem is supported) and so an unmap
+            // that needs to split a large page must break-before-make, counting as an enlargement.
+            false
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            // x86 may generate duplicate TLB entries if changing the translation size of mapping,
+            // but this does not lead to any incorrectness as long as we invalidate the TLB (which
+            // we do), therefore unmap is safe to split large pages without enlarging.
+            true
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            // riscv does not document any restrictions on manipulating page tables such that
+            // duplicate TLB entries could exist, as long as sfence.vma gets called, so unmap is
+            // safe to split large pages without enlarging.
+            true
+        }
     }
 
-    /// Change the page protections on the given virtual address range
+    /// Change the page protections on the given virtual address range.
     ///
-    /// May return ZX_ERR_NO_MEMORY if the operation requires splitting
+    /// May return `Status::NO_MEMORY` if the operation requires splitting
     /// a large page and the next level page table allocation fails. In
     /// this case, mappings in the input range may be a mix of the old and
     /// new flags.
@@ -478,9 +557,15 @@ impl ArchVmAspace {
     ///
     /// # Safety
     ///
-    /// `self` must be an initialized, non-unified `ArchVmAspace`, the permissions for the given
-    /// virtual address range must be valid, and if `ARCH_UNMAP_OPTION_HARVEST` is set, any mapped
-    /// pages in the range must be valid PMM-managed `VmPage`s.
+    /// - `self` must be an initialized, undestroyed, non-unified `ArchVmAspace`, and early
+    ///   architecture MMU/cache initialization and hardware TLB-invalidation preconditions must be
+    ///   satisfied.
+    /// - `count * page::SIZE` must not overflow `usize`, `[vaddr, vaddr + count * page::SIZE)`
+    ///   must lie within `self`'s own non-aliased canonical bounds, and `mmu_flags` must be valid
+    ///   for all present mappings in that range.
+    /// - If `(enlarge & ARCH_UNMAP_OPTION_HARVEST) != 0`, every mapped RAM `VmPage` in
+    ///   `[vaddr, vaddr + count * page::SIZE)` must be owned by a VMO in `VmPageState::OBJECT`
+    ///   state and eligible for `PageQueues::mark_accessed`.
     pub unsafe fn protect(
         &self,
         vaddr: usize,
@@ -488,29 +573,43 @@ impl ArchVmAspace {
         mmu_flags: ArchMmuFlags,
         enlarge: ArchUnmapOptions,
     ) -> Result<(), Status> {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace`.
-        let status: zx_status_t = unsafe {
-            bindings::cpp_arch_vm_aspace_protect(
-                self.as_ffi_ptr(),
-                vaddr,
-                count,
-                mmu_flags,
-                enlarge,
-            )
-        };
-        Status::ok(status)
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: Caller upholds the lifecycle, range, and permission preconditions.
+        unsafe {
+            self.inner.protect(VAddr(vaddr), count, mmu_flags, enlarge)
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: Caller upholds the lifecycle, range, and permission preconditions.
+        unsafe {
+            self.inner.protect(vaddr, count, mmu_flags, enlarge)
+        }
+        #[cfg(target_arch = "riscv64")]
+        // SAFETY: Caller upholds the lifecycle, range, and permission preconditions.
+        unsafe {
+            self.inner.protect(vaddr, count, mmu_flags, enlarge)
+        }
     }
 
     /// Queries the translation for `vaddr`.
     pub fn query(&self, vaddr: usize) -> Result<(PAddr, ArchMmuFlags), Status> {
-        let mut paddr: usize = 0;
-        let mut mmu_flags: ArchMmuFlags = 0;
-        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace`, and `paddr` and
-        // `mmu_flags` are valid out-pointers.
-        let status: zx_status_t = unsafe {
-            bindings::cpp_arch_vm_aspace_query(self.as_ffi_ptr(), vaddr, &mut paddr, &mut mmu_flags)
-        };
-        Status::ok(status).map(|_| (PAddr(paddr), mmu_flags))
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut paddr = MaybeUninit::<PAddr>::uninit();
+            let mut mmu_flags = MaybeUninit::<ArchMmuFlags>::uninit();
+            self.inner.query(VAddr(vaddr), Some(&mut paddr), Some(&mut mmu_flags))?;
+            // SAFETY: `X86ArchVmAspace::query`'s `# Safety-usable invariant` guarantees both
+            // `Some(&mut MaybeUninit<_>)` out-parameters are initialized whenever it returns
+            // `Ok(())`.
+            Ok(unsafe { (paddr.assume_init(), mmu_flags.assume_init()) })
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.inner.query(vaddr).map(|(paddr, flags)| (PAddr(paddr as usize), flags))
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            self.inner.query(vaddr)
+        }
     }
 
     /// Picks a spot in the virtual address space.
@@ -522,30 +621,37 @@ impl ArchVmAspace {
         size: usize,
         mmu_flags: ArchMmuFlags,
     ) -> usize {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace`.
-        unsafe {
-            bindings::cpp_arch_vm_aspace_pick_spot(
-                self.as_ffi_ptr(),
-                base,
-                end,
-                align,
-                size,
-                mmu_flags,
-            )
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.inner.pick_spot(VAddr(base), VAddr(end), align, size, mmu_flags).0
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.inner.pick_spot(base, end, align, size, mmu_flags)
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            self.inner.pick_spot(base, end, align, size, mmu_flags)
         }
     }
 
     /// Walks the given range of pages and for any pages that are mapped and have their access bit
     /// set:
+    ///
     /// - Tells the page queues it has been accessed via `PageQueues::mark_accessed`.
     /// - Potentially removes the accessed flag.
     /// - Potentially frees unaccessed page tables.
     ///
     /// # Safety
     ///
-    /// `self` must be an initialized, non-unified `ArchVmAspace`, all mapped pages in the range
-    /// must be valid PMM-managed `VmPage`s eligible for `PageQueues::mark_accessed`, and freeing
-    /// unaccessed page tables (when `NonTerminalAction::FreeUnaccessed` is used) must be valid.
+    /// - `self` must be an initialized, undestroyed, non-unified `ArchVmAspace`, and early
+    ///   architecture MMU initialization and hardware TLB-invalidation preconditions must be
+    ///   satisfied.
+    /// - `count * page::SIZE` must not overflow `usize`, and `[vaddr, vaddr + count * page::SIZE)`
+    ///   must lie within `self`'s own non-aliased canonical bounds.
+    /// - Every mapped RAM `VmPage` in `[vaddr, vaddr + count * page::SIZE)` must be owned by a VMO
+    ///   in `VmPageState::OBJECT` state and eligible for `PageQueues::mark_accessed`, and freeing
+    ///   unaccessed page tables (when `NonTerminalAction::FreeUnaccessed` is used) must be valid.
     pub unsafe fn harvest_accessed(
         &self,
         vaddr: usize,
@@ -553,22 +659,24 @@ impl ArchVmAspace {
         non_terminal_action: NonTerminalAction,
         terminal_action: TerminalAction,
     ) -> Result<(), Status> {
-        let non_terminal_action: bindings::ArchVmAspaceInterface_NonTerminalAction =
-            bindings::ArchVmAspaceInterface_NonTerminalAction(non_terminal_action as u8);
-        let terminal_action: bindings::ArchVmAspaceInterface_TerminalAction =
-            bindings::ArchVmAspaceInterface_TerminalAction(terminal_action as u8);
+        #[cfg(target_arch = "x86_64")]
         // SAFETY: Caller upholds the lifecycle and PMM page-queue preconditions of
-        // `HarvestAccessed()`.
-        let status: zx_status_t = unsafe {
-            bindings::cpp_arch_vm_aspace_harvest_accessed(
-                self.as_ffi_ptr(),
-                vaddr,
-                count,
-                non_terminal_action,
-                terminal_action,
-            )
-        };
-        Status::ok(status)
+        // `harvest_accessed`.
+        unsafe {
+            self.inner.harvest_accessed(VAddr(vaddr), count, non_terminal_action, terminal_action)
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: Caller upholds the lifecycle and PMM page-queue preconditions of
+        // `harvest_accessed`.
+        unsafe {
+            self.inner.harvest_accessed(vaddr, count, non_terminal_action, terminal_action)
+        }
+        #[cfg(target_arch = "riscv64")]
+        // SAFETY: Caller upholds the lifecycle and PMM page-queue preconditions of
+        // `harvest_accessed`.
+        unsafe {
+            self.inner.harvest_accessed(vaddr, count, non_terminal_action, terminal_action)
+        }
     }
 
     /// Marks any pages in the given virtual address range as being accessed.
@@ -578,16 +686,31 @@ impl ArchVmAspace {
     /// `self` must be an initialized, non-unified `ArchVmAspace`, and `destroy` must not be called
     /// concurrently with `mark_accessed`.
     pub unsafe fn mark_accessed(&self, vaddr: usize, count: usize) -> Result<(), Status> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let _ = (vaddr, count);
+            // On x86 the hardware can always set the accessed bit so we do not need to support the
+            // software fault method.
+            Err(Status::NOT_SUPPORTED)
+        }
+        #[cfg(target_arch = "aarch64")]
         // SAFETY: Caller upholds the lifecycle and non-concurrent `destroy` preconditions of
-        // `MarkAccessed()`.
-        let status: zx_status_t =
-            unsafe { bindings::cpp_arch_vm_aspace_mark_accessed(self.as_ffi_ptr(), vaddr, count) };
-        Status::ok(status)
+        // `mark_accessed`.
+        unsafe {
+            self.inner.mark_accessed(vaddr, count)
+        }
+        #[cfg(target_arch = "riscv64")]
+        // SAFETY: Caller upholds the lifecycle and non-concurrent `destroy` preconditions of
+        // `mark_accessed`.
+        unsafe {
+            self.inner.mark_accessed(vaddr, count)
+        }
     }
 
     /// Returns whether or not this aspace might have additional accessed information since the last
     /// time this method was called with clear=true. If this returns `false` then, modulo races,
-    /// harvest_accessed is defined to not find any set bits and not call PageQueues::MarkAccessed.
+    /// `harvest_accessed` is defined to not find any set bits and not call
+    /// `PageQueues::mark_accessed`.
     ///
     /// This is intended for use by the harvester to avoid scanning for any accessed or dirty bits
     /// if the aspace has not been accessed at all.
@@ -601,8 +724,7 @@ impl ArchVmAspace {
     /// Not clearing makes this function const and not modify any state. If `clear` is true then
     /// this method is only thread-compatible and must be externally synchronized.
     pub fn accessed_since_last_check(&self, clear: bool) -> bool {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace`.
-        unsafe { bindings::cpp_arch_vm_aspace_accessed_since_last_check(self.as_ffi_ptr(), clear) }
+        self.inner.accessed_since_last_check(clear)
     }
 
     /// Physical address of the backing data structure used for translation.
@@ -610,10 +732,18 @@ impl ArchVmAspace {
     /// This should be treated as an opaque value outside of
     /// architecture-specific components.
     pub fn arch_table_phys(&self) -> PAddr {
-        // SAFETY: `self.as_ffi_ptr()` points to a live `ArchVmAspace`.
-        let phys: bindings::paddr_t =
-            unsafe { bindings::cpp_arch_vm_aspace_arch_table_phys(self.as_ffi_ptr()) };
-        PAddr(phys)
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.inner.arch_table_phys()
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            PAddr(self.inner.arch_table_phys() as usize)
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            self.inner.arch_table_phys()
+        }
     }
 
     /// Sets the ASID or VMID assigned to this address space.
@@ -621,6 +751,7 @@ impl ArchVmAspace {
     /// # Safety
     ///
     /// The caller must ensure:
+    ///
     /// - `self` is an initialized, undestroyed guest (`ARCH_ASPACE_FLAG_GUEST`) `ArchVmAspace` with
     ///   no mappings installed yet, and no concurrent operations on `self` race with this call
     ///   (establishing happens-before any subsequent operations on `self`).
@@ -636,68 +767,15 @@ impl ArchVmAspace {
     ///   root page table without touching VMID allocation).
     #[cfg(target_arch = "aarch64")]
     pub unsafe fn arch_set_asid(&self, asid: u16) {
-        // SAFETY: The caller upholds the synchronization, guest stage-2 state, EL2/VHE, and VMID
-        // validity preconditions documented above, which are the preconditions of
-        // `ArmArchVmAspace::arch_set_asid`.
-        unsafe { self.arm_aspace().arch_set_asid(asid) };
-    }
-
-    // TODO(https://fxbug.dev/565800638): Remove this temporary bridge once `ArchVmAspace` is
-    // ported to Rust.
-    /// Returns a raw pointer to the inline `X86AspaceState` backing `self`.
-    ///
-    /// # Safety-usable invariant
-    ///
-    /// On `x86_64`, the returned pointer is guaranteed to:
-    ///
-    /// - Lie at byte offset `size_of::<usize>()` within `self`'s `ArchVmAspace` allocation.
-    /// - Be non-null, aligned to `align_of::<X86ArchVmAspace>()`, and carry provenance derived from
-    ///   `self.opaque`'s `UnsafeCell` over that single live allocation, making it dereferenceable
-    ///   for reads of `size_of::<X86ArchVmAspace>()` bytes for the lifetime of `self`.
-    /// - Point to the live, initialized, structurally pinned inline `X86ArchVmAspace` subobject
-    ///   (constructed in place by `X86ArchVmAspace`'s C++ constructor before `self` exists, kept
-    ///   non-movable and pinned for the lifetime of `self`, and dropped in place by
-    ///   `rust_x86_aspace_destruct` in `~X86ArchVmAspace`).
-    /// - Have no `&mut X86ArchVmAspace` aliases after construction: all post-construction mutation
-    ///   uses interior mutability for the lifetime of `self`.
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    pub fn x86_state_ptr(self: core::pin::Pin<&Self>) -> *const core::ffi::c_void {
-        zr::static_assert!(core::mem::size_of::<usize>() == core::mem::size_of::<*const ()>());
-        zr::static_assert!(core::mem::size_of::<ArchVmAspace>() > core::mem::size_of::<usize>());
-        zr::static_assert!(core::mem::align_of::<ArchVmAspace>() >= core::mem::size_of::<usize>());
-        // SAFETY: `self.opaque` is a `zr::Opaque<bindings::ArchVmAspace>` (`UnsafeCell`), so
-        // `self.get_ref().opaque.get()` carries provenance over the entire `ArchVmAspace`
-        // allocation. `size_of::<usize>()` (`== size_of::<*const ()>()`) fits in `isize`, and the
-        // preceding `zr::static_assert!` guarantees adding `size_of::<usize>()` bytes stays within
-        // that single live `ArchVmAspace` allocation without wrapping the address space. Under the
-        // Itanium C++ ABI, the primary base class `ArchVmAspaceInterface`'s vptr sits at offset 0;
-        // `aspace.h` verifies `sizeof(ArchVmAspaceInterface) == sizeof(void*)` and
-        // `sizeof(X86ArchVmAspace) == sizeof(void*) + sizeof(X86AspaceState)` with
-        // `alignof(X86AspaceState) <= alignof(void*)`, so `rust_aspace_` sits immediately after the
-        // vptr at offset `size_of::<usize>()`. `x86/src/mmu.rs` asserts
-        // `size_of::<X86ArchVmAspace>() <= kX86ArchVmAspaceStateSize` (an upper bound under
-        // `WITH_LOCK_DEP`) and `align_of::<X86ArchVmAspace>() == kX86ArchVmAspaceStateAlign`, so
-        // the offset pointer is aligned for `X86ArchVmAspace` and valid for
-        // `size_of::<X86ArchVmAspace>()` bytes. Every live `ArchVmAspace` initializes
-        // `X86ArchVmAspace` in place before `self` exists, keeps it non-movable and pinned until
-        // `~X86ArchVmAspace` invokes `rust_x86_aspace_destruct`, and mutates it only through
-        // interior mutability.
-        unsafe {
-            self.get_ref()
-                .opaque
-                .get()
-                .cast::<u8>()
-                .add(core::mem::size_of::<usize>())
-                .cast::<core::ffi::c_void>()
-                .cast_const()
-        }
+        // SAFETY: Caller upholds the guest-aspace, EL2/VHE, VMID range/uniqueness, and
+        // synchronization preconditions of `ArmArchVmAspace::arch_set_asid`.
+        unsafe { self.inner.arch_set_asid(asid) };
     }
 
     /// Returns the ASID or VMID associated with this address space.
     #[cfg(target_arch = "aarch64")]
     pub fn arch_asid(&self) -> u16 {
-        self.arm_aspace().arch_asid()
+        self.inner.arch_asid()
     }
 
     /// Returns the user virtual address at which the page table following the one covering `va`
@@ -713,28 +791,40 @@ impl ArchVmAspace {
     }
 
     /// Switches the user MMU hardware context of the current CPU from `from` to `to`, where `None`
-    /// means no user address space (`ArchVmAspace::ContextSwitch`).
-    ///
-    /// `from` and `to` must not refer to the same address space (neither both `None` nor `Some`
-    /// pointing to the same `ArchVmAspace`).
+    /// means no user address space.
     ///
     /// # Safety
     ///
     /// The caller must ensure that:
+    ///
+    /// - Early architecture MMU and per-CPU initialization has completed (on `x86_64`:
+    ///   `early_init` completed, executing at CPL 0 with `%gs.base` initialized and `CR4.PCIDE`
+    ///   enabled whenever PCID is enabled; on `riscv64`: `riscv64_mmu_early_init()` completed).
     /// - Interrupts are disabled on the calling CPU.
+    /// - `from` and `to` do not refer to the same address space (neither both `None` nor `Some`
+    ///   pointing to the same `ArchVmAspace`).
     /// - `from` is the user address space currently loaded on the calling CPU (or `None` if no
     ///   user address space is loaded).
     /// - `to`, if `Some`, is an initialized user `ArchVmAspace` (`flags == 0`, not kernel or
     ///   guest-physical) that is not destroyed while it is loaded on the calling CPU.
+    /// - If `from` or `to` is a unified address space, its constituent `shared` and `restricted`
+    ///   address spaces remain live for the duration of this call.
     #[inline]
     pub unsafe fn context_switch(from: Option<&Self>, to: Option<&Self>) {
-        let from = from.map_or(core::ptr::null_mut(), Self::as_ffi_ptr);
-        let to = to.map_or(core::ptr::null_mut(), Self::as_ffi_ptr);
-        debug_assert!(from != to);
-        // SAFETY: Discharged by the caller: interrupts are disabled, `from` is the user address
-        // space loaded on this CPU, and `to` (if non-null) is an initialized user `ArchVmAspace`
-        // that is not destroyed while loaded on this CPU.
-        unsafe { bindings::cpp_arch_vm_aspace_context_switch(from, to) }
+        debug_assert!({
+            let from_ptr: *const Self = from.map_or(core::ptr::null(), core::ptr::from_ref);
+            let to_ptr: *const Self = to.map_or(core::ptr::null(), core::ptr::from_ref);
+            from_ptr != to_ptr
+        });
+        let from = from.map(|a| &a.inner);
+        let to = to.map(|a| &a.inner);
+        // SAFETY: Discharged by the caller: early architecture MMU/per-CPU init completed
+        // (including CPL 0, `%gs.base`, and `CR4.PCIDE` when PCID is enabled on `x86_64`, and
+        // `riscv64_mmu_early_init()` on `riscv64`), interrupts are disabled, `from != to`, `from`
+        // is the user address space loaded on this CPU, `to` (if `Some`) is an initialized user
+        // `ArchVmAspace` that is not destroyed while loaded on this CPU, and any unified
+        // constituents of `from`/`to` remain live.
+        unsafe { InnerArchVmAspace::context_switch(from, to) }
     }
 
     /// Transfer ownership of pre-PMM kernel page table pages from physboot to the arch VM
@@ -745,9 +835,7 @@ impl ArchVmAspace {
     /// Every page in `mmu_pages` must be a valid, physmap-mapped, allocated kernel page table page
     /// exclusively owned and handed off from physboot during single-threaded early boot before SMP
     /// bringup and before kernel aspace initialization.
-    pub unsafe fn handoff_page_tables_from_physboot(
-        mmu_pages: core::pin::Pin<&mut VmPageDoublyLinkedList>,
-    ) {
+    pub unsafe fn handoff_page_tables_from_physboot(mmu_pages: Pin<&mut VmPageDoublyLinkedList>) {
         // SAFETY: Caller guarantees every page in `mmu_pages` is a valid, physmap-mapped boot page
         // table page exclusively owned and handed off from physboot during single-threaded early
         // boot before SMP bringup and before kernel aspace initialization.
@@ -760,46 +848,24 @@ impl ArchVmAspace {
     #[cfg(target_arch = "aarch64")]
     #[inline]
     pub fn arm_aspace(&self) -> &ArmArchVmAspace {
-        zr::static_assert!(core::mem::size_of::<usize>() == core::mem::size_of::<*const ()>());
-        zr::static_assert!(
-            core::mem::size_of::<ArchVmAspace>()
-                >= core::mem::size_of::<usize>() + core::mem::size_of::<ArmArchVmAspace>()
-        );
-        zr::static_assert!(
-            core::mem::align_of::<ArchVmAspace>() >= core::mem::align_of::<ArmArchVmAspace>()
-        );
-        zr::static_assert!(
-            core::mem::align_of::<ArmArchVmAspace>() <= core::mem::size_of::<usize>()
-        );
-        // SAFETY: `self.opaque` is a `zr::Opaque<bindings::ArchVmAspace>` (`UnsafeCell`), so
-        // `self.opaque.get()` carries provenance over the entire `ArchVmAspace` allocation.
-        // `core::mem::size_of::<usize>()` (`== size_of::<*const ()>()`) fits in `isize`, and the
-        // preceding `zr::static_assert!`s guarantee adding `core::mem::size_of::<usize>()` bytes
-        // stays within that single live `ArchVmAspace` allocation. Under the Itanium C++ ABI, the
-        // primary base class `ArchVmAspaceInterface`'s vptr sits at offset 0; `aspace.h` verifies
-        // `sizeof(ArchVmAspaceInterface) == sizeof(void*)` and `sizeof(ArmArchVmAspace) ==
-        // sizeof(void*) + sizeof(ArmAspaceState)` with compatible alignment so `rust_aspace_` sits
-        // immediately after the vptr at offset `size_of::<usize>()`, and `mmu.rs` asserts
-        // `ArmArchVmAspace` matches `ArmAspaceState`.
-        let ptr = unsafe {
-            self.opaque
-                .get()
-                .cast::<u8>()
-                .add(core::mem::size_of::<usize>())
-                .cast::<ArmArchVmAspace>()
-        };
-        // SAFETY: `ptr` is non-null, properly aligned for `ArmArchVmAspace` (per the preceding
-        // `align_of::<ArchVmAspace>() >= align_of::<ArmArchVmAspace>()` and
-        // `align_of::<ArmArchVmAspace>() <= size_of::<usize>()` `static_assert!`s), valid for
-        // reads of `size_of::<ArmArchVmAspace>()` bytes (per the preceding
-        // `size_of::<ArchVmAspace>() >= size_of::<usize>() + size_of::<ArmArchVmAspace>()`
-        // `static_assert!`), and has valid provenance over `rust_aspace_` derived from
-        // `self.opaque`'s `UnsafeCell`. Every live `ArchVmAspace` initializes `ArmArchVmAspace` in
-        // place via `ArmArchVmAspace`'s C++ constructor (`rust_arm64_aspace_construct_flags`,
-        // including via `cpp_arch_vm_aspace_construct` and
-        // `VmAspace::kernel_aspace()`) before `&self` exists, keeps it live and unmoved until
-        // destruction, and uses interior mutability for all mutable state.
-        unsafe { &*ptr }
+        &self.inner
+    }
+
+    /// Returns a shared reference to the underlying [`X86ArchVmAspace`].
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub fn x86_aspace(&self) -> &X86ArchVmAspace {
+        &self.inner
+    }
+
+    /// Returns a pinned reference to the underlying [`X86ArchVmAspace`].
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub fn x86_aspace_pinned(self: Pin<&Self>) -> Pin<&X86ArchVmAspace> {
+        // SAFETY: `ArchVmAspace` is `!Unpin` (asserted above), `inner` is structurally pinned
+        // (`#[pin]`) and is never moved in any method or `Drop`, and the projection closure
+        // `|s| &s.inner` performs no move.
+        unsafe { self.map_unchecked(|s| &s.inner) }
     }
 }
 
@@ -870,4 +936,73 @@ impl ArchVmICacheConsistencyManager {
     pub fn finish(&mut self) {
         self.inner.finish();
     }
+}
+
+// Verify out-parameter pointee layouts match `<vm/arch_vm_aspace.h>` (`paddr_t`,
+// `arch_mmu_flags_t`).
+zr::static_assert!(core::mem::size_of::<PAddr>() == core::mem::size_of::<zx_types::zx_paddr_t>());
+zr::static_assert!(core::mem::align_of::<PAddr>() == core::mem::align_of::<zx_types::zx_paddr_t>());
+zr::static_assert!(
+    core::mem::size_of::<ArchMmuFlags>() == core::mem::size_of::<bindings::arch_mmu_flags_t>()
+);
+zr::static_assert!(
+    core::mem::align_of::<ArchMmuFlags>() == core::mem::align_of::<bindings::arch_mmu_flags_t>()
+);
+
+/// C++ FFI entry point for `ArchVmAspace::Unmap`.
+///
+/// Only called by `zircon/kernel/vm/vm_object_paged.cc`.
+///
+/// # Safety
+///
+/// - `aspace` must be a valid, non-null, properly aligned reference to a live `ArchVmAspace` that
+///   is not concurrently destroyed for the duration of this call.
+/// - Caller must uphold [`ArchVmAspace::unmap`]'s preconditions on `aspace`, `vaddr`, `count`, and
+///   `enlarge`.
+// SAFETY: `rust_arch_vm_aspace_unmap` is a unique linker symbol matching `<vm/arch_vm_aspace.h>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_arch_vm_aspace_unmap(
+    aspace: &ArchVmAspace,
+    vaddr: usize,
+    count: usize,
+    enlarge: ArchUnmapOptions,
+) -> zx_types::zx_status_t {
+    // SAFETY: Caller upholds `ArchVmAspace::unmap` preconditions.
+    Status::result_into_raw(unsafe { aspace.unmap(vaddr, count, enlarge) })
+}
+
+/// C++ FFI entry point for `ArchVmAspace::Query`.
+///
+/// Only called by `zircon/kernel/arch/riscv64/mp.cc`.
+///
+/// # Safety
+///
+/// - `aspace` must be a valid, non-null, properly aligned reference to a live `ArchVmAspace` that
+///   is not concurrently destroyed for the duration of this call.
+/// - If non-null, `paddr` and `mmu_flags` must be properly aligned (`align_of::<PAddr>()` and
+///   `align_of::<ArchMmuFlags>()`), valid for writes without concurrent access for the duration of
+///   this call, and must not alias `*aspace` or each other.
+// SAFETY: `rust_arch_vm_aspace_query` is a unique linker symbol matching `<vm/arch_vm_aspace.h>`.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_arch_vm_aspace_query(
+    aspace: &ArchVmAspace,
+    vaddr: usize,
+    paddr: *mut PAddr,
+    mmu_flags: *mut ArchMmuFlags,
+) -> zx_types::zx_status_t {
+    Status::result_into_raw(aspace.query(vaddr).map(|(pa, flags)| {
+        if !paddr.is_null() {
+            // SAFETY: Caller guarantees non-null `paddr` is aligned, valid for writes without
+            // concurrent access for this call, and non-aliasing; `ptr::write` avoids forming
+            // `&mut PAddr` to uninitialized storage.
+            unsafe { paddr.write(pa) };
+        }
+        if !mmu_flags.is_null() {
+            // SAFETY: Caller guarantees non-null `mmu_flags` is aligned, valid for writes without
+            // concurrent access for this call, and non-aliasing; `ptr::write` avoids forming
+            // `&mut ArchMmuFlags` to uninitialized storage.
+            unsafe { mmu_flags.write(flags) };
+        }
+    }))
 }

@@ -840,7 +840,11 @@ pub struct Thread {
     /// The current address space this thread is associated with.
     /// This can be null if this is a kernel thread.
     /// See the comments near active_aspace() for more details.
-    aspace: AtomicPtr<VmAspace>,
+    // Stored as `AtomicPtr<c_void>` so `Thread` remains FFI-safe (`improper_ctypes`-clean)
+    // without requiring `VmAspace`'s embedded per-arch `ArchVmAspace` to be `#[repr(C)]`.
+    // Safety invariant: always null or a `*mut VmAspace` stored by `switch_aspace` /
+    // `switch_aspace_raw`.
+    aspace: AtomicPtr<c_void>,
 
     /// Saved by SignalPolicyException() to store the type of policy error, and
     /// passed to exception dispatch in ProcessPendingSignals().
@@ -3648,7 +3652,7 @@ pub unsafe fn active_aspace(thread: *mut Thread) -> *mut VmAspace {
     // thread or one of the two threads of a context switch in progress. Relaxed ordering suffices
     // because only the thread itself mutates `aspace` (`switch_aspace_raw`), or the thread lock is
     // held during context switch.
-    unsafe { (*thread).aspace.load(Ordering::Relaxed) }
+    unsafe { (*thread).aspace.load(Ordering::Relaxed).cast::<VmAspace>() }
 }
 
 /// Forwards C++ `Thread::vcpu`.

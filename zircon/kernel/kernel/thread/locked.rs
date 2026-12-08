@@ -87,8 +87,8 @@ impl<'p> ChainLockProof<'p, Thread> {
         // `Relaxed` is enough: other threads read `aspace` only while holding the thread lock,
         // which `self` proves is held, and this thread reads it only after it starts running, which
         // takes that lock again.
-        let old_aspace = self.owner().aspace.load(Ordering::Relaxed);
-        self.owner().aspace.store(aspace.as_ptr(), Ordering::Relaxed);
+        let old_aspace = self.owner().aspace.load(Ordering::Relaxed).cast::<VmAspace>();
+        self.owner().aspace.store(aspace.as_ptr().cast::<c_void>(), Ordering::Relaxed);
         NonNull::new(old_aspace)
     }
 
@@ -331,7 +331,7 @@ impl<'p> ChainLockProof<'p, Thread> {
         // `Acquire` pairs with the `Release` store in `switch_aspace_raw`, which is made without
         // the thread lock; the store made under the lock (`Self::switch_aspace`) is ordered by
         // the lock.
-        let cur_aspace = self.owner().aspace.load(Ordering::Acquire);
+        let cur_aspace = self.owner().aspace.load(Ordering::Acquire).cast::<VmAspace>();
         if cur_aspace.is_null() || self.state() == ThreadStateKind::Death {
             return None;
         }

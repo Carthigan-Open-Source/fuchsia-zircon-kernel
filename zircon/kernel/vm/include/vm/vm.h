@@ -19,6 +19,7 @@
 #include <arch/vm.h>
 #include <ktl/span.h>
 #include <vm/arch_vm_aspace.h>
+#include <vm/page.h>
 
 // kernel address space
 static_assert(KERNEL_ASPACE_BASE + (KERNEL_ASPACE_SIZE - 1) > KERNEL_ASPACE_BASE, "");

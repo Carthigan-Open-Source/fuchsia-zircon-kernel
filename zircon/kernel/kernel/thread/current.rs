@@ -600,7 +600,7 @@ unsafe fn current_fault(
     // SAFETY: `t` is the running current thread on this CPU, and only the current thread mutates
     // its own `restricted_state` and `in_restricted` flag.
     let containing_aspace: &VmAspace = if user_thread.is_null() || unsafe { in_restricted(t) } {
-        let aspace = t_ref.aspace.load(Ordering::Relaxed).cast_const();
+        let aspace = t_ref.aspace.load(Ordering::Relaxed).cast::<VmAspace>().cast_const();
         debug_assert!(!aspace.is_null(), "fault on pure kernel thread with no aspace");
         // SAFETY: By caller's `# Safety` contract (and rules #1 and #3 on
         // `Thread::get_aspace_ref`), `aspace` is non-null and kept alive by the thread's process
@@ -921,8 +921,8 @@ pub(super) unsafe fn switch_aspace_raw(
     // SAFETY: Caller guarantees `thread` is the live current `Thread`; raw field projection avoids
     // forming `&Thread`.
     unsafe {
-        let old = (*thread).aspace.load(Ordering::Relaxed);
-        (*thread).aspace.store(aspace, Ordering::Release);
+        let old = (*thread).aspace.load(Ordering::Relaxed).cast::<VmAspace>();
+        (*thread).aspace.store(aspace.cast::<c_void>(), Ordering::Release);
         old
     }
 }
