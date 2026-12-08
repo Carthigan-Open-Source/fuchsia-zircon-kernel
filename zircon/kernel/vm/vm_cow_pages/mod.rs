@@ -659,6 +659,50 @@ impl DeferredPageSourceLock {
 type CowLockGuard<'a> =
     Adoptable<'a, VmCowPagesLockClass, TrackedCriticalMutex, CriticalMutexOrderedPolicy>;
 
+/// [`PinInit`] for [`LockedPtr::acquire_raw`].
+///
+/// Using a custom `PinInit` with `#[inline(always)]` on `__pinned_init` keeps the lock acquisition
+/// inlined across CGUs at all optimization and debug levels (unlike `pin_init!`, whose
+/// `#[pin_data]` field helper lacks `#[inline]`, or `pin_init_from_closure`, whose
+/// `InitClosure::__pinned_init` is only `#[inline]`).
+struct AcquireLockedPtrInit<'a> {
+    // Safety invariant: `cow` and `lock_order` satisfy the `# Safety` contract of
+    // `LockedPtr::acquire_raw` for `'a`, and `lock` points to the `VmCowPagesLock` subobject of
+    // `*cow`.
+    cow: NonNull<VmCowPages>,
+    lock: *const VmCowPagesLock,
+    lock_order: u64,
+    _lifetime: PhantomData<&'a VmCowPages>,
+}
+
+// SAFETY: `__pinned_init` initializes both `guard` and `ptr` of `LockedPtr` in place and cannot
+// fail, establishing `LockedPtr`'s safety invariant from `AcquireLockedPtrInit`'s invariant.
+unsafe impl<'a> PinInit<LockedPtr<'a>, Infallible> for AcquireLockedPtrInit<'a> {
+    #[inline(always)]
+    unsafe fn __pinned_init(self, slot: *mut LockedPtr<'a>) -> Result<(), Infallible> {
+        // Compile-time check that every field of `LockedPtr` is initialized below.
+        let _ = |LockedPtr { guard: _, ptr: _ }| {};
+        // SAFETY: `slot` points to valid, pinned, uninitialized storage for `LockedPtr`, so
+        // `guard_slot` is valid, pinned, uninitialized storage for its `guard` field.
+        let guard_slot = unsafe { &raw mut (*slot).guard };
+        // SAFETY: `guard_slot` is valid per above. `self.lock` is a subobject of `*self.cow`,
+        // which per the struct invariant remains valid for the duration of the lock hold (if the
+        // guard is forgotten without dropping, the lock remains held forever so `*self.cow` is
+        // never destroyed). No reference or `LockToken` with lifetime `'a` ever escapes
+        // `LockedPtr`. `CriticalMutexOrderedPolicy` implements `AdoptableLockPolicy` (no
+        // IRQ-save LIFO drop requirement), and its acquisition preconditions are the same ambient
+        // kernel-context invariants that safe `KMutex::lock_policy_with` /
+        // `KMutexGuard::new_with_args` assume of their callers.
+        let Ok(()) = unsafe {
+            CowLockGuard::from_raw_with_args(self.lock, self.lock_order as usize)
+                .__pinned_init(guard_slot)
+        };
+        // SAFETY: `slot` is valid for writing its `ptr` field.
+        unsafe { (&raw mut (*slot).ptr).write(Some(self.cow)) };
+        Ok(())
+    }
+}
+
 /// Helper struct for managing a locked `VmCowPages` referenced by a pointer. This helper makes it
 /// easy to pass around references to locked objects while retaining static lock-token enforcement.
 ///
@@ -733,17 +777,8 @@ impl<'a> LockedPtr<'a> {
     unsafe fn acquire_raw(cow: NonNull<VmCowPages>, lock_order: u64) -> impl PinInit<Self> {
         // SAFETY: `cow` is valid per caller.
         let lock = ptr::from_ref(unsafe { cow.as_ref() }.lock_ref());
-        pin_init!(Self {
-            // SAFETY: `lock` is a subobject of `*cow`, which per caller remains valid for the
-            // duration of the lock hold (if the guard is forgotten without dropping, the lock
-            // remains held forever so `*cow` is never destroyed). No reference or `LockToken`
-            // with lifetime `'a` ever escapes `LockedPtr`. `CriticalMutexOrderedPolicy` implements
-            // `AdoptableLockPolicy` (no IRQ-save LIFO drop requirement), and its acquisition
-            // preconditions are the same ambient kernel-context invariants that safe
-            // `KMutex::lock_policy_with` / `KMutexGuard::new_with_args` assume of their callers.
-            guard <- unsafe { CowLockGuard::from_raw_with_args(lock, lock_order as usize) },
-            ptr: Some(cow),
-        })
+        // `cow` and `lock_order` satisfy `# Safety`, and `lock` points to `*cow`'s lock subobject.
+        AcquireLockedPtrInit { cow, lock, lock_order, _lifetime: PhantomData }
     }
 
     /// Runs `init` if there is one, and otherwise creates an empty `LockedPtr`. This initializes
@@ -1674,7 +1709,11 @@ impl<'a> PriorityChanger<'a> {
     ///
     /// * `_token` must be for the lock of `target`.
     /// * No reference or cursor into the page list of `target` may be live across the call.
-    #[inline]
+    // Always inlined: a caller that prepares its `PriorityChanger` without a `DeferredOps` can
+    // then see that `root_deferred_has_value` is still false when the `PriorityChanger` is
+    // dropped. Called out of line, the `PriorityChanger` (which has storage for a `DeferredOps`)
+    // must live in the caller's stack frame, along with the code to destroy the `DeferredOps`.
+    #[inline(always)]
     unsafe fn change_single_high_priority_count_locked(
         self: Pin<&mut Self>,
         _token: &mut LockToken<'_, VmCowPagesLockClass>,
@@ -4203,6 +4242,9 @@ impl VmCowPages {
     /// fails, inserts no node into `self.page_list`, removes none from it, and creates no
     /// `&mut VmPageList` or `&mut VmPageListNode` into it. On `Ok` the content of that slot has
     /// been replaced in place with the returned page.
+    // `#[inline]` because the only caller, `LookupCursor::require_owned_page`, is in another
+    // module, where this could otherwise only be called out of line.
+    #[inline]
     #[expect(clippy::too_many_arguments)]
     unsafe fn clone_cow_page_locked(
         &self,
@@ -4366,6 +4408,9 @@ impl VmCowPages {
     /// fails, inserts no node into `self.page_list`, removes none from it, and creates no
     /// `&mut VmPageList` or `&mut VmPageListNode` into it. On `Ok` the content of that slot has
     /// been replaced in place with the returned page.
+    // `#[inline]` because the only caller, `LookupCursor::require_owned_page`, is in another
+    // module, where this could otherwise only be called out of line.
+    #[inline]
     #[expect(clippy::too_many_arguments)]
     unsafe fn fork_marker_locked(
         &self,
@@ -6694,64 +6739,6 @@ impl VmCowPages {
             }
         }
         Ok(())
-    }
-
-    /// Allocates a new page and populates it with the data at `parent_paddr`.
-    ///
-    /// # Safety
-    ///
-    /// * Any page in `alloc_list` must be a valid `VmPage` in the `ALLOC` state that the caller
-    ///   conceptually owns.
-    /// * If `parent_paddr != vm_get_zero_page_paddr()`, `parent_paddr` must be a valid
-    ///   page-aligned physical RAM address in the physmap that is not concurrently mutated for the
-    ///   duration of the copy.
-    unsafe fn allocate_copy_page(
-        &self,
-        parent_paddr: PAddr,
-        alloc_list: Option<Pin<&mut VmPageDoublyLinkedList>>,
-        mut request: Option<&mut AnonymousPageRequest>,
-    ) -> Result<VmPagePtr, Status> {
-        debug_assert!(request.is_some() || (self.pmm_alloc_flags() & ALLOC_FLAG_CAN_WAIT) == 0);
-        debug_assert_matches!(
-            self.page_source_type(),
-            PageSourceType::Anonymous | PageSourceType::UserPager
-        );
-
-        let p_clone = match request
-            .as_deref_mut()
-            .and_then(AnonymousPageRequest::take_page)
-            .or_else(|| alloc_list.and_then(|list| list.pop_front().map(VmPagePtr::new)))
-        {
-            Some(page) => page,
-            None => self.alloc_uninitialized_page(request)?,
-        };
-        // SAFETY: `p_clone` was taken from `AnonymousPageRequest`, popped from `alloc_list` (per
-        // `# Safety`), or returned by `alloc_uninitialized_page`, so the caller conceptually owns
-        // it in the `ALLOC` state and it is not in any list.
-        unsafe { initialize_vm_page(p_clone) };
-
-        // SAFETY: `p_clone` is a valid allocated page in the physmap.
-        let dst_paddr = unsafe { p_clone.as_ref() }.paddr();
-        let dst = paddr_to_physmap_mut::<u8>(dst_paddr);
-        debug_assert!(!dst.is_null());
-
-        if parent_paddr != vm_get_zero_page_paddr() {
-            // Do a direct copy of the two pages.
-            let src = paddr_to_physmap_ptr::<u8>(parent_paddr);
-            debug_assert!(!src.is_null());
-            // SAFETY: `src` and `dst` point to distinct, valid `PAGE_SIZE`-byte physmap pages.
-            unsafe {
-                ptr::copy_nonoverlapping(src, dst, ::page::SIZE);
-            }
-        } else {
-            // Avoid pointless fetches by directly zeroing `dst`.
-            // SAFETY: `dst_paddr` maps to a valid writable `PAGE_SIZE`-byte physmap page.
-            unsafe {
-                arch_zero_page(paddr_to_physmap(dst_paddr));
-            }
-        }
-
-        Ok(p_clone)
     }
 
     /// Helper for removing a loaned page from the `PageQueues` and handing it to the

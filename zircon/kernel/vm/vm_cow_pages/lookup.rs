@@ -2886,4 +2886,67 @@ impl VmCowPages {
             },
         )
     }
+
+    /// Allocates a new page and populates it with the data at `parent_paddr`.
+    ///
+    /// Placed in `lookup.rs` so it shares a codegen unit with all three callers
+    /// (`require_owned_page` via inlined `clone_cow_page_locked`/`fork_marker_locked`, and
+    /// `target_allocate_copy_page_as_result`), letting LLVM inline per site without cross-CGU
+    /// duplication.
+    ///
+    /// # Safety
+    ///
+    /// * Any page in `alloc_list` must be a valid `VmPage` in the `ALLOC` state that the caller
+    ///   conceptually owns.
+    /// * If `parent_paddr != vm_get_zero_page_paddr()`, `parent_paddr` must be a valid
+    ///   page-aligned physical RAM address in the physmap that is not concurrently mutated for the
+    ///   duration of the copy.
+    pub(super) unsafe fn allocate_copy_page(
+        &self,
+        parent_paddr: PAddr,
+        alloc_list: Option<Pin<&mut VmPageDoublyLinkedList>>,
+        mut request: Option<&mut AnonymousPageRequest>,
+    ) -> Result<VmPagePtr, Status> {
+        debug_assert!(request.is_some() || (self.pmm_alloc_flags() & ALLOC_FLAG_CAN_WAIT) == 0);
+        debug_assert_matches!(
+            self.page_source_type(),
+            PageSourceType::Anonymous | PageSourceType::UserPager
+        );
+
+        let p_clone = match request
+            .as_deref_mut()
+            .and_then(AnonymousPageRequest::take_page)
+            .or_else(|| alloc_list.and_then(|list| list.pop_front().map(VmPagePtr::new)))
+        {
+            Some(page) => page,
+            None => self.alloc_uninitialized_page(request)?,
+        };
+        // SAFETY: `p_clone` was taken from `AnonymousPageRequest`, popped from `alloc_list` (per
+        // `# Safety`), or returned by `alloc_uninitialized_page`, so the caller conceptually owns
+        // it in the `ALLOC` state and it is not in any list.
+        unsafe { initialize_vm_page(p_clone) };
+
+        // SAFETY: `p_clone` is a valid allocated page in the physmap.
+        let dst_paddr = unsafe { p_clone.as_ref() }.paddr();
+        let dst = paddr_to_physmap_mut::<u8>(dst_paddr);
+        debug_assert!(!dst.is_null());
+
+        if parent_paddr != vm_get_zero_page_paddr() {
+            // Do a direct copy of the two pages.
+            let src = paddr_to_physmap_ptr::<u8>(parent_paddr);
+            debug_assert!(!src.is_null());
+            // SAFETY: `src` and `dst` point to distinct, valid `PAGE_SIZE`-byte physmap pages.
+            unsafe {
+                ptr::copy_nonoverlapping(src, dst, ::page::SIZE);
+            }
+        } else {
+            // Avoid pointless fetches by directly zeroing `dst`.
+            // SAFETY: `dst_paddr` maps to a valid writable `PAGE_SIZE`-byte physmap page.
+            unsafe {
+                arch_zero_page(paddr_to_physmap(dst_paddr));
+            }
+        }
+
+        Ok(p_clone)
+    }
 }
