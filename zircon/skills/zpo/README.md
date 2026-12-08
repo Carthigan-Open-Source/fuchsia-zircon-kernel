@@ -422,6 +422,14 @@ fx test //zircon/skills/zpo:lib_test        # unit tests
 fx test //zircon/skills/zpo:e2e_test        # end-to-end tests (real trace processor)
 ```
 
+The build does not run clippy on zpo's crates. Run it before you upload a
+change. A finding fails this build:
+
+```sh
+fx bazel build --config=host --keep_going \
+    //zircon/skills/zpo:{lib,zpo,lib_test_bin,e2e_test_bin}
+```
+
 ```
 src/
   main.rs           command line (`zpo <cmd>`)

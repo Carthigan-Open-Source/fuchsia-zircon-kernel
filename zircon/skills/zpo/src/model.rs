@@ -533,10 +533,10 @@ impl Trace {
     pub fn irq_any_cpu_containing(&self, ts: i64, window_ns: i64) -> Option<&Irq> {
         let mut best: Option<&Irq> = None;
         for &cpu in self.irqs.keys() {
-            if let Some(irq) = self.irq_before(cpu, ts, window_ns).filter(|i| ts <= i.end()) {
-                if best.is_none_or(|b| irq.ts > b.ts) {
-                    best = Some(irq);
-                }
+            if let Some(irq) = self.irq_before(cpu, ts, window_ns).filter(|i| ts <= i.end())
+                && best.is_none_or(|b| irq.ts > b.ts)
+            {
+                best = Some(irq);
             }
         }
         best

@@ -26,6 +26,7 @@ use crate::stats;
 use crate::tp::queries;
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 /// The sampling period.
@@ -36,6 +37,12 @@ pub const UNMAPPED: &str = "[unmapped]";
 
 /// (function, binary basename).
 pub type Frame = (String, String);
+
+/// CPU samples: utid -> [(ts, callsite)] sorted by ts.
+pub type Samples = IndexMap<i64, Vec<(i64, i64)>>;
+
+/// A (utid, t0, t1) run segment.
+type RunSegment = (i64, i64, i64);
 
 /// "driver-host-#input/fdf-dispatcher-thread-0:fuchsia[41307]" -> "driver-host-#input".
 pub fn process_of(label: &str) -> Option<String> {
@@ -54,10 +61,10 @@ pub fn process_of(label: &str) -> Option<String> {
 pub fn chain_processes<'a>(labels: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for l in labels {
-        if let Some(p) = process_of(l) {
-            if !out.contains(&p) {
-                out.push(p);
-            }
+        if let Some(p) = process_of(l)
+            && !out.contains(&p)
+        {
+            out.push(p);
         }
     }
     out
@@ -212,7 +219,7 @@ impl<K: std::hash::Hash + Eq + Clone> Counter<K> {
     /// The n most common keys: by count, ties in insertion order.
     fn most_common(&self, n: usize) -> Vec<(K, i64)> {
         let mut v: Vec<(K, i64)> = self.0.iter().map(|(k, c)| (k.clone(), *c)).collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.sort_by_key(|a| Reverse(a.1));
         v.truncate(n);
         v
     }
@@ -235,9 +242,9 @@ type Key = (String, String);
 /// common context_of() when it differs from the name) and stack (the most
 /// common stack: the 12 frames nearest the leaf, root first, short names).
 pub fn aggregate(
-    samples: &IndexMap<i64, Vec<(i64, i64)>>,
+    samples: &Samples,
     stacks: &HashMap<i64, Vec<Frame>>,
-    segments: &[(i64, i64, i64)],
+    segments: &[RunSegment],
     labels: &HashMap<i64, String>,
     top: usize,
 ) -> Map<String, Value> {
@@ -292,14 +299,14 @@ pub fn aggregate(
                 .entry(key.clone())
                 .or_default()
                 .add(labels.get(&utid).cloned().unwrap_or_else(|| format!("utid:{utid}")));
-            if let Some(ctx) = context_of(frames) {
-                if ctx != key.0 {
-                    context_c.entry(key.clone()).or_default().add(ctx);
-                }
+            if let Some(ctx) = context_of(frames)
+                && ctx != key.0
+            {
+                context_c.entry(key.clone()).or_default().add(ctx);
             }
             let stack: Vec<String> =
                 frames.iter().take(12).rev().map(|(f, _)| short_name(f)).collect();
-            stack_c.entry(key.clone()).or_default().add(stack);
+            stack_c.entry(key).or_default().add(stack);
             let mut seen: HashSet<Key> = HashSet::new();
             for (f, b) in frames {
                 let k = frame_key(f, b);
@@ -339,7 +346,7 @@ pub fn aggregate(
 /// boot, the two differ by the time spent suspended, which `clock_snapshot`
 /// records. Checking against `sched` keeps this safe once the profiler tags
 /// its clock.
-pub fn clock_offset_ns(tr: &Trace, samples: &IndexMap<i64, Vec<(i64, i64)>>) -> i64 {
+pub fn clock_offset_ns(tr: &Trace, samples: &Samples) -> i64 {
     let off = match tr.query(&queries::clock_offset()) {
         Ok(rows) => rows.first().and_then(|r| r.get::<Option<i64>>(0)).unwrap_or(0),
         Err(_) => return 0,
@@ -350,7 +357,7 @@ pub fn clock_offset_ns(tr: &Trace, samples: &IndexMap<i64, Vec<(i64, i64)>>) -> 
         return 0;
     }
     let mut by_count: Vec<(&i64, usize)> = samples.iter().map(|(u, v)| (u, v.len())).collect();
-    by_count.sort_by(|a, b| b.1.cmp(&a.1));
+    by_count.sort_by_key(|a| Reverse(a.1));
     let top: Vec<i64> = by_count.iter().take(4).map(|(u, _)| **u).collect();
     let hits = |shift: i64| -> usize {
         let mut h = 0;
@@ -369,10 +376,8 @@ pub fn clock_offset_ns(tr: &Trace, samples: &IndexMap<i64, Vec<(i64, i64)>>) -> 
 
 /// The capture's CPU samples: utid -> [(ts, callsite)] shifted onto the
 /// trace's clock, each referenced callsite's stack (leaf first), and the shift.
-pub fn load_samples(
-    tr: &Trace,
-) -> anyhow::Result<(IndexMap<i64, Vec<(i64, i64)>>, HashMap<i64, Vec<Frame>>, i64)> {
-    let mut samples: IndexMap<i64, Vec<(i64, i64)>> = IndexMap::new();
+pub fn load_samples(tr: &Trace) -> anyhow::Result<(Samples, HashMap<i64, Vec<Frame>>, i64)> {
+    let mut samples: Samples = IndexMap::new();
     for r in tr.query(&queries::perf_samples())?.iter() {
         samples.entry(r.get::<i64>(1)).or_default().push((r.get::<i64>(0), r.get::<i64>(2)));
     }
@@ -436,14 +441,14 @@ pub fn run_functions(
     let (samples, stacks, offset) = load_samples(tr)?;
     let durs: Vec<i64> = res.jobs.iter().map(|j| j.t1 - j.t0).collect();
     let cut = if durs.is_empty() { 0.0 } else { stats::quantile_i64(&durs, quantile) };
-    let mut segments: Vec<(i64, i64, i64)> = Vec::new();
-    let mut per_job: Vec<Vec<(i64, i64, i64)>> = Vec::new();
-    let mut slowest: Option<(usize, Vec<(i64, i64, i64)>)> = None;
+    let mut segments: Vec<RunSegment> = Vec::new();
+    let mut per_job: Vec<Vec<RunSegment>> = Vec::new();
+    let mut slowest: Option<(usize, Vec<RunSegment>)> = None;
     for (i, (j, a)) in res.jobs.iter().zip(&res.attributions).enumerate() {
         if ((j.t1 - j.t0) as f64) < cut {
             continue;
         }
-        let segs: Vec<(i64, i64, i64)> = a
+        let segs: Vec<RunSegment> = a
             .leaf_segments()
             .filter(|s| s.bucket == Bucket::Run && s.dur() > 0)
             .map(|s| (s.utid, s.t0, s.t1))
@@ -458,7 +463,7 @@ pub fn run_functions(
     }
     let labels: HashMap<i64, String> = segments.iter().map(|s| (s.0, tr.label(s.0))).collect();
     let mut out = aggregate(&samples, &stacks, &segments, &labels, top);
-    let count = |segs: &[(i64, i64, i64)]| -> usize {
+    let count = |segs: &[RunSegment]| -> usize {
         segs.iter()
             .map(|&(u, t0, t1)| {
                 samples.get(&u).map_or(0, |v| {
@@ -566,7 +571,7 @@ mod tests {
         .into_iter()
         .collect();
         // The last sample is outside the segment.
-        let samples: IndexMap<i64, Vec<(i64, i64)>> =
+        let samples: Samples =
             [(5, vec![(100, 1), (150, 2), (160, 2), (900, 2)])].into_iter().collect();
         let labels: HashMap<i64, String> =
             [(5, "driver-host-#input/t[1]".to_string())].into_iter().collect();
@@ -616,11 +621,11 @@ mod tests {
         );
         tr.finalize();
         // Samples recorded on ZX_CLOCK_MONOTONIC (3 s behind BOOTTIME): shifted.
-        let mono: IndexMap<i64, Vec<(i64, i64)>> =
+        let mono: Samples =
             [(5, vec![(6_005_100_000, 1), (6_005_200_000, 1)])].into_iter().collect();
         assert_eq!(clock_offset_ns(&tr, &mono), 3_000_000_000);
         // Samples already translated to BOOTTIME: left alone.
-        let boot: IndexMap<i64, Vec<(i64, i64)>> =
+        let boot: Samples =
             [(5, vec![(9_005_100_000, 1), (9_005_200_000, 1)])].into_iter().collect();
         assert_eq!(clock_offset_ns(&tr, &boot), 0);
     }

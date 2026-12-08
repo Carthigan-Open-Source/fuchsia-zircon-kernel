@@ -75,7 +75,8 @@ pub fn facts(client: &Client, labels: &[String]) -> anyhow::Result<String> {
     let tids: Vec<i64> = koids.keys().copied().collect();
     let mut utid: HashMap<i64, i64> = HashMap::new();
     for r in client.query(&queries::threads_by_tid(&tids))?.iter() {
-        utid.entry(r.get::<i64>(1)).or_insert(r.get::<i64>(0)); // first utid for a recycled tid
+        // The first utid for a recycled tid.
+        utid.entry(r.get::<i64>(1)).or_insert_with(|| r.get::<i64>(0));
     }
     let mut tot: HashMap<i64, HashMap<String, i64>> = HashMap::new();
     if !utid.is_empty() {
@@ -98,7 +99,7 @@ pub fn facts(client: &Client, labels: &[String]) -> anyhow::Result<String> {
         let g = |s: &str| t.get(s).copied().unwrap_or(0);
         rows.push(format!(
             "| `{lab}` | {} | {} | {} | {} |",
-            u.map_or("not in this capture".to_string(), |u| u.to_string()),
+            u.map_or_else(|| "not in this capture".to_string(), |u| u.to_string()),
             ms(g("Running")),
             ms(g("R") + g("W")),
             ms(g("S"))

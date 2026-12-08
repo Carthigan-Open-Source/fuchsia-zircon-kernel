@@ -159,10 +159,10 @@ impl Job {
         for l in lines.iter().rev() {
             if let Some((_, rest)) = l.split_once("PROGRESS: ") {
                 let (frac, label) = rest.split_once(' ').unwrap_or((rest, ""));
-                if let Some((k, n)) = frac.split_once('/') {
-                    if let (Ok(k), Ok(n)) = (k.parse::<i64>(), n.parse::<i64>()) {
-                        progress = json!({"k": k, "n": n, "label": label});
-                    }
+                if let Some((k, n)) = frac.split_once('/')
+                    && let (Ok(k), Ok(n)) = (k.parse::<i64>(), n.parse::<i64>())
+                {
+                    progress = json!({"k": k, "n": n, "label": label});
                 }
                 break;
             }
@@ -179,10 +179,10 @@ impl Job {
         }
         let mut caps = Map::new();
         for l in &lines {
-            if let Some((_, rest)) = l.split_once("CAPTURE: ") {
-                if let Some((tag, st)) = rest.split_once(' ') {
-                    caps.insert(tag.to_string(), json!(st));
-                }
+            if let Some((_, rest)) = l.split_once("CAPTURE: ")
+                && let Some((tag, st)) = rest.split_once(' ')
+            {
+                caps.insert(tag.to_string(), json!(st));
             }
         }
         let n = last.unwrap_or(400);
@@ -449,7 +449,7 @@ impl State {
     fn prefs_path(&self) -> PathBuf {
         let abs =
             std::path::absolute(&self.sessions_dir).unwrap_or_else(|_| self.sessions_dir.clone());
-        abs.parent().unwrap_or(Path::new("/")).join("prefs.json")
+        abs.parent().unwrap_or_else(|| Path::new("/")).join("prefs.json")
     }
 
     pub fn prefs(&self) -> Value {
@@ -473,10 +473,10 @@ impl State {
     /// {"default", "groups", "names", "live"}, cached for a minute.
     pub fn llm_models(&self) -> Value {
         let mut cache = lock(&self.models_cache);
-        if let Some((t, v)) = cache.as_ref() {
-            if t.elapsed() < MODELS_CACHE {
-                return v.clone();
-            }
+        if let Some((t, v)) = cache.as_ref()
+            && t.elapsed() < MODELS_CACHE
+        {
+            return v.clone();
         }
         let m: Option<Models> = self.agent.as_ref().and_then(|a| a.models().ok());
         let v = match m {
@@ -526,12 +526,11 @@ fn rewrite_paths(dir: &Path, old: &str, new: &str) {
         let p = e.path();
         if p.is_dir() {
             rewrite_paths(&p, old, new);
-        } else if p.extension().is_some_and(|x| x == "json" || x == "md") {
-            if let Ok(t) = std::fs::read_to_string(&p) {
-                if t.contains(old) {
-                    let _ = std::fs::write(&p, replace_path(&t, old, new));
-                }
-            }
+        } else if p.extension().is_some_and(|x| x == "json" || x == "md")
+            && let Ok(t) = std::fs::read_to_string(&p)
+            && t.contains(old)
+        {
+            let _ = std::fs::write(&p, replace_path(&t, old, new));
         }
     }
 }
@@ -802,10 +801,9 @@ fn respond(st: &Arc<State>, access: &Access, req: &Request, headers: &Headers) -
     if let Err((why, signed_in)) = access.check(req, headers) {
         return Response::Json(403, json!({"error": why, "signed_in": signed_in}));
     }
-    match (req.method.as_str(), req.path.as_str()) {
-        // Cheap enough for the page's heartbeat; also says who the server is.
-        ("GET" | "HEAD", "/api/ping" | "/api/info") => return Response::Json(200, st.info()),
-        _ => {}
+    // Cheap enough for the page's heartbeat; also says who the server is.
+    if let ("GET" | "HEAD", "/api/ping" | "/api/info") = (req.method.as_str(), req.path.as_str()) {
+        return Response::Json(200, st.info());
     }
     match req.method.as_str() {
         "GET" | "HEAD" => get(st, req),
@@ -1164,10 +1162,10 @@ fn post(st: &Arc<State>, req: &Request, body: &Value) -> anyhow::Result<Response
         let job = lock(&st.jobs).get(id).cloned();
         match action {
             "cancel" => {
-                if let Some(j) = &job {
-                    if j.state() == "running" {
-                        j.cancel();
-                    }
+                if let Some(j) = &job
+                    && j.state() == "running"
+                {
+                    j.cancel();
                 }
                 return Ok(Response::Json(200, json!({"ok": job.is_some()})));
             }
@@ -1278,7 +1276,7 @@ fn session_action(
                 return Ok(Response::Json(400, json!({"error": "invalid measurement name"})));
             }
             let note = s(body, "note").to_string();
-            let (st2, sdir2, m2) = (st.clone(), sdir.clone(), mname.clone());
+            let (st2, sdir2, m2) = (st.clone(), sdir, mname.clone());
             let job =
                 st.start(&format!("measure {name}/{mname}"), Some(name.to_string()), move |job| {
                     let sess = Session::load(&sdir2)?;
@@ -1305,12 +1303,11 @@ fn session_action(
                     });
                     // A measurement cancelled before its summary was written
                     // is not kept, whether it stopped recording or analyzing.
-                    if let Err(e) = &res {
-                        if e.downcast_ref::<Cancelled>().is_some()
-                            && !sdir2.join(&m2).join("summary.json").exists()
-                        {
-                            let _ = std::fs::remove_dir_all(sdir2.join(&m2));
-                        }
+                    if let Err(e) = &res
+                        && e.downcast_ref::<Cancelled>().is_some()
+                        && !sdir2.join(&m2).join("summary.json").exists()
+                    {
+                        let _ = std::fs::remove_dir_all(sdir2.join(&m2));
                     }
                     res
                 });
@@ -1326,10 +1323,12 @@ fn session_action(
         "delete" => {
             let real = std::fs::canonicalize(&sdir).ok();
             let root = std::fs::canonicalize(&st.sessions_dir).ok();
-            if let (Some(r), Some(root)) = (real, root) {
-                if sdir.is_dir() && r.starts_with(&root) && r != root {
-                    std::fs::remove_dir_all(&sdir)?;
-                }
+            if let (Some(r), Some(root)) = (real, root)
+                && sdir.is_dir()
+                && r.starts_with(&root)
+                && r != root
+            {
+                std::fs::remove_dir_all(&sdir)?;
             }
             Ok(Response::Json(200, json!({"ok": true})))
         }
@@ -1355,7 +1354,7 @@ fn session_action(
             if !valid_segment(&mname) {
                 return Ok(Response::Json(400, json!({"error": "invalid measurement name"})));
             }
-            let (st2, sdir2, m2) = (st.clone(), sdir.clone(), mname.clone());
+            let (st2, sdir2, m2) = (st.clone(), sdir, mname.clone());
             let job =
                 st.start(&format!("analyze {name}/{mname}"), Some(name.to_string()), move |job| {
                     let jc = job.clone();
@@ -1392,7 +1391,7 @@ fn session_action(
             let changes =
                 body.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
             let ota = bool_of(body, "ota", true);
-            let (st2, sdir2) = (st.clone(), sdir.clone());
+            let (st2, sdir2) = (st.clone(), sdir);
             let job = st.start(&format!("apply {name}"), Some(name.to_string()), move |job| {
                 job.logf("STATUS: Updating the roles file");
                 job.logf("PROGRESS: 0/4 Finding and editing the roles file in the checkout");
@@ -1426,7 +1425,7 @@ fn session_action(
         }
         "ota" => {
             let build = bool_of(body, "build", true);
-            let (st2, sdir2) = (st.clone(), sdir.clone());
+            let (st2, sdir2) = (st.clone(), sdir);
             let job = st.start(&format!("ota {name}"), Some(name.to_string()), move |job| {
                 let dev = st2.device(job.log_fn());
                 if build {
@@ -1456,7 +1455,7 @@ fn session_action(
             let model_name =
                 lm["names"].get(&model).and_then(Value::as_str).unwrap_or(&model).to_string();
             st.save_pref("llm_model", json!(model));
-            let (st2, sdir2) = (st.clone(), sdir.clone());
+            let (st2, sdir2) = (st.clone(), sdir);
             let job =
                 st.start(&format!("explain {name}/{mname}"), Some(name.to_string()), move |job| {
                     let agent = st2.agent.clone().context("no agent backend is configured")?;
@@ -1524,7 +1523,7 @@ fn session_action(
             if !valid_segment(&mname) {
                 return Ok(Response::Json(400, json!({"error": "invalid measurement name"})));
             }
-            let (st2, sdir2) = (st.clone(), sdir.clone());
+            let (st2, sdir2) = (st.clone(), sdir);
             let job = st.start(&format!("resolve roles {name}/{mname}"), Some(name.to_string()), move |job| {
                 let agent = st2.agent.clone().context("no agent backend is configured")?;
                 let sp = sdir2.join(&mname).join("summary.json");

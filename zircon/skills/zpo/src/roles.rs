@@ -81,14 +81,13 @@ pub fn normalize(v: &Value) -> Value {
             }
         }
     }
-    if let Some(p) = v.get("priority") {
-        if let Some(i) = p
+    if let Some(p) = v.get("priority")
+        && let Some(i) = p
             .as_i64()
             .or_else(|| p.as_f64().map(|f| f as i64))
             .or_else(|| p.as_str().and_then(|s| s.parse().ok()))
-        {
-            out.insert("priority".into(), json!(i));
-        }
+    {
+        out.insert("priority".into(), json!(i));
     }
     if let Some(c) = v.get("critical") {
         out.insert("critical".into(), json!(truthy(c)));

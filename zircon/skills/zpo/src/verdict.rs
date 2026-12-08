@@ -583,26 +583,27 @@ pub fn decide(
         "fine"
     };
 
-    if let Some(w) = crate::derive::active_window(window_ns) {
-        if resp.p99.unwrap_or(0.0) <= w as f64 && (primary == "fine" || primary == "own_work") {
-            findings.insert(
-                0,
-                Finding::new(
-                    "fine",
-                    "info",
-                    format!(
-                        "p99 response {:.0}us is inside the {:.0}us window",
-                        resp.p99() / NS_PER_US_F64,
-                        w as f64 / NS_PER_US_F64
-                    ),
-                    "The task meets its window at the tail; no change is needed.".into(),
-                    vec![],
-                    String::new(),
+    if let Some(w) = crate::derive::active_window(window_ns)
+        && resp.p99.unwrap_or(0.0) <= w as f64
+        && (primary == "fine" || primary == "own_work")
+    {
+        findings.insert(
+            0,
+            Finding::new(
+                "fine",
+                "info",
+                format!(
+                    "p99 response {:.0}us is inside the {:.0}us window",
+                    resp.p99() / NS_PER_US_F64,
+                    w as f64 / NS_PER_US_F64
                 ),
-            );
-            if primary == "own_work" {
-                primary = "fine";
-            }
+                "The task meets its window at the tail; no change is needed.".into(),
+                vec![],
+                String::new(),
+            ),
+        );
+        if primary == "own_work" {
+            primary = "fine";
         }
     }
     if let Some(w) = crate::derive::active_window(window_ns) {
@@ -797,7 +798,7 @@ mod tests {
         // No period could be determined: 0/0 placeholders are no change.
         let placeholder = proposal(1, 0, 0, None);
         assert!(!placeholder.changed());
-        assert_eq!(why_no_change(&[placeholder.clone()], &[1]), NoChange::NoPeriod);
+        assert_eq!(why_no_change(std::slice::from_ref(&placeholder), &[1]), NoChange::NoPeriod);
         let h = NoChange::NoPeriod.headline();
         assert!(h.contains("no period could be determined"), "{h}");
         // An adequate profile in effect: contention, as before.

@@ -40,8 +40,7 @@ pub fn traces_section(traces: Option<&Value>, allow_queries: bool) -> String {
                 c.get("session").and_then(Value::as_str).unwrap_or("")
             );
         }
-        s += &format!(
-            "Rules:
+        s += "Rules:
 - Put the SQL in one double-quoted argument and use single quotes for SQL strings. Never put `$`,
   backticks or redirections in the command: they make the agent ask the user, and nobody is watching.
 - Join on `utid` (per capture, see the tables above), never on `tid`. `ts` and `dur` are in ns.
@@ -52,8 +51,7 @@ pub fn traces_section(traces: Option<&Value>, allow_queries: bool) -> String {
   `SELECT ts, dur, waker_utid FROM thread_state WHERE utid = U AND state IN ('R','W') ORDER BY dur DESC LIMIT 10`
 Use queries to check your hypotheses, and quote the numbers you measured. If a command does not run,
 continue with the report and the tables above.
-"
-        );
+";
     } else {
         s += "\nYou cannot run commands against the traces in this conversation; work from the report and the \
               tables above.\n";
@@ -285,7 +283,7 @@ mod tests {
         let off = traces_section(Some(&traces), false);
         assert!(!off.contains("--remote"));
         assert!(off.contains("| t |"));
-        let mut cold = traces.clone();
+        let mut cold = traces;
         cold["warm"] = json!(false);
         assert!(!traces_section(Some(&cold), true).contains("--remote"));
     }

@@ -117,7 +117,7 @@ impl Sessions {
             bail!(
                 "zpo needs trace processor v{MIN_VERSION} or newer ({} reports {}); update the Fuchsia checkout",
                 self.tp.display(),
-                ver.map_or("no version".to_string(), |v| format!("v{v}"))
+                ver.map_or_else(|| "no version".to_string(), |v| format!("v{v}"))
             );
         }
         let name = name_for(trace);
@@ -302,8 +302,8 @@ mod tests {
         assert_eq!(s.ensure(t, &|_| {}).unwrap(), name);
         let starts = fake.starts();
         assert_eq!(starts.len(), 1);
-        assert!(starts[0].contains(&"--daemonize".to_string()));
-        assert!(starts[0].contains(&IDLE_TIMEOUT.to_string()));
+        assert!(starts[0].iter().any(|a| a == "--daemonize"));
+        assert!(starts[0].iter().any(|a| a == IDLE_TIMEOUT));
     }
 
     #[test]

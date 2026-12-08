@@ -98,6 +98,8 @@ impl Writer {
 
     /// A context switch on `cpu` at `ts` from `out` (left in `out_state`) to
     /// `inc`; weights are the fair weight or the packed deadline parameters.
+    // One argument for each field of the record, which the tests set freely.
+    #[allow(clippy::too_many_arguments)]
     pub fn switch(
         &mut self,
         ts: u64,
@@ -152,6 +154,8 @@ impl Writer {
     }
 
     /// A slice [ts, end) on a thread.
+    // One argument for each field of the record, which the tests set freely.
+    #[allow(clippy::too_many_arguments)]
     pub fn complete(
         &mut self,
         ts: u64,

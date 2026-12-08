@@ -226,7 +226,7 @@ pub fn analyze(
                     let mut reply = true;
                     for ev in tr.ipc_between(s.utid, s.t0 - 300_000, s.t0 + 2_000) {
                         if ev.outgoing && ev.peer_utid == Some(peer) {
-                            method = ev.method.clone();
+                            method = ev.method;
                         }
                     }
                     if method.is_empty() {
@@ -238,7 +238,7 @@ pub fn analyze(
                         reply = false;
                         for ev in tr.ipc_between(s.utid, s.t1, s.t1 + 100_000) {
                             if !ev.outgoing && ev.peer_utid == Some(peer) {
-                                method = ev.method.clone();
+                                method = ev.method;
                                 break;
                             }
                         }

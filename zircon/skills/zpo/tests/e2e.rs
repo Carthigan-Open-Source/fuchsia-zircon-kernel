@@ -191,7 +191,8 @@ fn queries_return_the_hand_computed_rows() {
     assert_eq!((first[4].0, first[4].1.as_str()), (30_000, "S"));
 
     let ipc = c.query(&queries::ipc_for_method("Echo.Ping")).unwrap();
-    let out: Vec<(i64, i64, i64, Option<i64>, Option<i64>)> = ipc
+    type IpcRow = (i64, i64, i64, Option<i64>, Option<i64>);
+    let out: Vec<IpcRow> = ipc
         .iter()
         .filter(|r| r.get::<i64>(3) == 1)
         .map(|r| {
@@ -228,7 +229,7 @@ fn chunks_keep_rows_and_order() {
     let a = big.sessions.open(&big.trace, &|_| {}).unwrap().query(&q).unwrap();
     let b = small
         .sessions
-        .client(&big.sessions.open(&big.trace, &|_| {}).unwrap().session().to_string())
+        .client(big.sessions.open(&big.trace, &|_| {}).unwrap().session())
         .query(&q)
         .unwrap();
     assert_eq!(a.len(), JOBS as usize);

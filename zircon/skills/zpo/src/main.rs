@@ -4,6 +4,11 @@
 
 //! The `zpo` command line tool.
 
+// The parser that clap derives for `Cmd` builds every subcommand's arguments
+// in one function. zpo runs it once, on the main thread. The lint has to be
+// allowed for the crate, because the derive does not copy the attribute.
+#![allow(clippy::large_unopt_stack_frames)]
+
 use anyhow::{Context as _, bail};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
@@ -949,7 +954,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let sibling = analysis.with_file_name("measurement.json");
             let topo = match topology.or_else(|| sibling.exists().then_some(sibling)) {
                 Some(p) => Topology::from_measurement(&read_json(&p)?)?,
-                None => Device::new(ctx.fuchsia_dir.clone(), stderr_log("[dev]")).topology()?,
+                None => Device::new(ctx.fuchsia_dir, stderr_log("[dev]")).topology()?,
             };
             let rl = topo.role_params();
             for (label, params) in summary::analysis_threads(&read_json(&analysis)?) {

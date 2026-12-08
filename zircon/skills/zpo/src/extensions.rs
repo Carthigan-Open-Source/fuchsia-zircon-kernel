@@ -132,10 +132,10 @@ pub fn agent(dirs: &[PathBuf]) -> Option<(AgentEntry, PathBuf)> {
     for d in dirs {
         let Ok(text) = std::fs::read_to_string(d.join(MANIFEST)) else { continue };
         let Ok(m) = serde_json::from_str::<Manifest>(&text) else { continue };
-        if let Some(a) = m.agent {
-            if let Some(cmd) = resolve_command(d, &a.command) {
-                return Some((a, cmd));
-            }
+        if let Some(a) = m.agent
+            && let Some(cmd) = resolve_command(d, &a.command)
+        {
+            return Some((a, cmd));
         }
     }
     None
@@ -162,10 +162,10 @@ fn resolve_command(dir: &Path, command: &str) -> Option<PathBuf> {
     if is_executable(&in_dir) {
         return Some(in_dir);
     }
-    if let Some(next) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(p))) {
-        if is_executable(&next) {
-            return Some(next);
-        }
+    if let Some(next) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(p)))
+        && is_executable(&next)
+    {
+        return Some(next);
     }
     crate::checkout::which(command, std::env::var("PATH").ok().as_deref())
 }
@@ -185,7 +185,7 @@ mod tests {
         let extra = root.join("extra");
         std::fs::create_dir_all(&extra).unwrap();
         let d = dirs(root, Some(&extra.display().to_string()));
-        assert_eq!(d, vec![extra.clone(), ext.clone(), root.join(SELF_DIR)]);
+        assert_eq!(d, vec![extra, ext.clone(), root.join(SELF_DIR)]);
 
         assert!(agent(&d).is_none());
         std::fs::write(ext.join("backend.sh"), "#!/bin/sh\n").unwrap();

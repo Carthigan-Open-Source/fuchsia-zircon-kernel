@@ -28,7 +28,7 @@ pub fn bin_path(env_override: Option<&str>, exe: Option<&Path>) -> PathBuf {
     if let Some(p) = env_override.filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
     }
-    exe.and_then(Path::parent).unwrap_or(Path::new(".")).join(INSTALLED_NAME)
+    exe.and_then(Path::parent).unwrap_or_else(|| Path::new(".")).join(INSTALLED_NAME)
 }
 
 /// [`bin_path`] for this process.

@@ -176,7 +176,7 @@ pub fn ffx_summary(output: &str) -> (Option<String>, Option<String>, Vec<String>
         let l = l.to_lowercase();
         l.contains("fail") || l.contains("error")
     };
-    let mut reason = lines.iter().rev().find(|l| is_error(l)).or(lines.last()).cloned();
+    let mut reason = lines.iter().rev().find(|l| is_error(l)).or_else(|| lines.last()).cloned();
     let mut hint = None;
     if let Some(r) = &reason {
         let re = Regex::new(r"\s*Inspect target logs with `([^`]+)` for details\.?")
@@ -575,10 +575,10 @@ impl Device {
                 .map(|k| (k.to_string(), String::new()))
                 .collect();
         for line in out.stdout.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                if let Some(slot) = d.get_mut(k.trim()) {
-                    *slot = v.trim().to_string();
-                }
+            if let Some((k, v)) = line.split_once('=')
+                && let Some(slot) = d.get_mut(k.trim())
+            {
+                *slot = v.trim().to_string();
             }
         }
         Ok(d)
@@ -974,10 +974,10 @@ impl Device {
         let label = args_gn_value(&args_gn, "main_pb_label");
         let list = entries.as_array().cloned().unwrap_or_default();
         for e in &list {
-            if let (Some(l), Some(p)) = (label, e.get("path").and_then(Value::as_str)) {
-                if same_bundle(e.get("label").and_then(Value::as_str).unwrap_or(""), l) {
-                    return Ok(Path::new(out).join(p));
-                }
+            if let (Some(l), Some(p)) = (label, e.get("path").and_then(Value::as_str))
+                && same_bundle(e.get("label").and_then(Value::as_str).unwrap_or(""), l)
+            {
+                return Ok(Path::new(out).join(p));
             }
         }
         let first = list.first().and_then(|e| e.get("path")).and_then(Value::as_str);
@@ -996,10 +996,10 @@ impl Device {
         )?)?;
         if let Some(targets) = t.pointer("/signed/targets").and_then(Value::as_object) {
             for (k, v) in targets {
-                if k.starts_with("system_image/") {
-                    if let Some(m) = v.pointer("/custom/merkle").and_then(Value::as_str) {
-                        return Ok(m.to_string());
-                    }
+                if k.starts_with("system_image/")
+                    && let Some(m) = v.pointer("/custom/merkle").and_then(Value::as_str)
+                {
+                    return Ok(m.to_string());
                 }
             }
         }
@@ -1425,7 +1425,7 @@ Caused by:
         assert!(right.get("help_url").is_none());
         assert_eq!(right["fix"], json!(["ffx target list", "ffx log --filter system-updater"]));
         // When the device's board could not be read, the advice is neutral.
-        let unknown = BuildDirCheck { board: String::new(), ..looks.clone() };
+        let unknown = BuildDirCheck { board: String::new(), ..looks };
         let info = dev.install_error(&err, Some(&unknown)).info;
         assert!(info.get("cause").is_none(), "{info:?}");
         assert_eq!(info["fix"], right["fix"]);

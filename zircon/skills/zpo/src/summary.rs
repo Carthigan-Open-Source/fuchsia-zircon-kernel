@@ -152,7 +152,7 @@ pub fn analyze_measurement(
 ) -> anyhow::Result<Value> {
     let s_ = Session::load(sdir)?;
     let r = Runner::new(
-        s_.clone(),
+        s_,
         ctx.clone(),
         None,
         std::sync::Arc::new(|_| Ok(())),
@@ -194,10 +194,11 @@ pub fn analyze_measurement(
             let mut out = json!({"measurement": name, "error": e.to_string(), "captures": capture_rows(&results)});
             // The gate still runs (`conclude` would have run it): it is what
             // flags a candidate's empty captures.
-            if name != "baseline" && sdir.join("baseline/analysis.json").exists() {
-                if let Ok(g) = runner::gate_files(sdir, "baseline", name) {
-                    out["vs_baseline"] = serde_json::to_value(g)?;
-                }
+            if name != "baseline"
+                && sdir.join("baseline/analysis.json").exists()
+                && let Ok(g) = runner::gate_files(sdir, "baseline", name)
+            {
+                out["vs_baseline"] = serde_json::to_value(g)?;
             }
             runner::write_atomic(
                 &mdir.join("summary.json"),
@@ -328,10 +329,10 @@ pub fn by_condition(sdir: &Path, mname: &str) -> Value {
     if let Ok(cmt) = cp.metadata().and_then(|m| m.modified()) {
         // Strictly newer: a cache written in the same timestamp tick as a new
         // analysis.json may predate it.
-        if cmt > amt {
-            if let Ok(v) = read_json(&cp) {
-                return v;
-            }
+        if cmt > amt
+            && let Ok(v) = read_json(&cp)
+        {
+            return v;
         }
     }
     let Ok(ana) = read_json(&ap) else { return json!({}) };
@@ -368,7 +369,8 @@ pub fn trace_files(sdir: &Path, mname: &str) -> Value {
         .iter()
         .map(|c| {
             json!({
-                "tag": c["tag"], "condition": c.get("condition").cloned().unwrap_or(json!("")),
+                "tag": c["tag"],
+                "condition": c.get("condition").cloned().unwrap_or_else(|| json!("")),
                 "exists": Path::new(s(c, "trace")).exists(),
                 "url": urls.get(s(c, "tag")).cloned().unwrap_or(Value::Null),
                 "profile": c.get("profile").and_then(Value::as_bool).unwrap_or(false),

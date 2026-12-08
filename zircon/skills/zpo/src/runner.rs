@@ -233,13 +233,10 @@ impl Session {
                 _ => {}
             },
         }
-        if let Some(w) = self.window.as_deref().filter(|w| !w.trim().is_empty()) {
-            if parse_dur_ns(w).is_none_or(|ns| ns <= 0) {
-                out.push((
-                    "window",
-                    "a duration such as 850us or 16.6ms (a bare number is us)".into(),
-                ));
-            }
+        if let Some(w) = self.window.as_deref().filter(|w| !w.trim().is_empty())
+            && parse_dur_ns(w).is_none_or(|ns| ns <= 0)
+        {
+            out.push(("window", "a duration such as 850us or 16.6ms (a bare number is us)".into()));
         }
         if self.load.mode == "automated" && self.load.command.trim().is_empty() {
             out.push(("cmd", "required".into()));
@@ -560,27 +557,26 @@ impl Runner {
                 if m == name {
                     continue;
                 }
-                if let Ok(t) = p.metadata().and_then(|md| md.modified()) {
-                    if best.as_ref().is_none_or(|(_, bt)| t > *bt) {
-                        best = Some((p, t));
-                    }
+                if let Ok(t) = p.metadata().and_then(|md| md.modified())
+                    && best.as_ref().is_none_or(|(_, bt)| t > *bt)
+                {
+                    best = Some((p, t));
                 }
             }
         }
-        if let Some((p, _)) = best {
-            if let Ok(v) = std::fs::read_to_string(&p)
+        if let Some((p, _)) = best
+            && let Ok(v) = std::fs::read_to_string(&p)
                 .map_err(anyhow::Error::from)
                 .and_then(|t| Ok(serde_json::from_str::<Value>(&t)?))
-            {
-                let procs = cpu_profile::processes_from_analysis(&v);
-                if !procs.is_empty() {
-                    let m = p
-                        .parent()
-                        .and_then(Path::file_name)
-                        .map(|f| f.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    return Ok((procs, format!("the {m} analysis")));
-                }
+        {
+            let procs = cpu_profile::processes_from_analysis(&v);
+            if !procs.is_empty() {
+                let m = p
+                    .parent()
+                    .and_then(Path::file_name)
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                return Ok((procs, format!("the {m} analysis")));
             }
         }
         let topo = Topology::from_measurement(info).ok();
@@ -886,22 +882,23 @@ impl Runner {
             .collect();
         let sdir = Path::new(&self.s.dir);
         let mut vs_baseline = None;
-        if name != "baseline" && sdir.join("baseline").join("analysis.json").exists() {
-            if let Ok(g) = gate_files(sdir, "baseline", name) {
-                if g.status == "improved" {
-                    let v = &mut conclusion.verdict;
-                    let recommends_any = shown.iter().any(|p| p.recommended);
-                    let (primary, headline, recommend) = verdict::after_improvement(
-                        &v.primary,
-                        &v.headline,
-                        v.recommend_profiles,
-                        recommends_any,
-                        &g.improvements,
-                    );
-                    (v.primary, v.headline, v.recommend_profiles) = (primary, headline, recommend);
-                }
-                vs_baseline = Some(g);
+        if name != "baseline"
+            && sdir.join("baseline").join("analysis.json").exists()
+            && let Ok(g) = gate_files(sdir, "baseline", name)
+        {
+            if g.status == "improved" {
+                let v = &mut conclusion.verdict;
+                let recommends_any = shown.iter().any(|p| p.recommended);
+                let (primary, headline, recommend) = verdict::after_improvement(
+                    &v.primary,
+                    &v.headline,
+                    v.recommend_profiles,
+                    recommends_any,
+                    &g.improvements,
+                );
+                (v.primary, v.headline, v.recommend_profiles) = (primary, headline, recommend);
             }
+            vs_baseline = Some(g);
         }
         tr.check()?;
         Ok(MeasurementConclusion {
@@ -1384,7 +1381,7 @@ pub fn gate_files(sdir: &Path, baseline: &str, candidate: &str) -> anyhow::Resul
 /// directory and a rename, so a reader (the UI polls these files) never sees
 /// a half-written file and concurrent writers never share a temporary file.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(contents)?;
     tmp.persist(path).map_err(|e| e.error)?;
@@ -1798,7 +1795,7 @@ mod tests {
         // Automated load: the empty capture itself is a regression.
         let g = gate(&base, &slower, 0.05, false);
         assert!(
-            g.regressions.contains(&"idle: a candidate capture recorded no jobs".to_string()),
+            g.regressions.iter().any(|r| r == "idle: a candidate capture recorded no jobs"),
             "{g:?}"
         );
     }

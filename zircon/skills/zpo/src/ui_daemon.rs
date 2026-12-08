@@ -864,7 +864,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         assert_eq!(running_server(d.path(), &Fake::new(&[], &[], "TERM")), None);
         let s = record(d.path(), 42, 8765);
-        assert_eq!(running_server(d.path(), &Fake::new(&[42], &[8765], "TERM")), Some(s.clone()));
+        assert_eq!(running_server(d.path(), &Fake::new(&[42], &[8765], "TERM")), Some(s));
         // Alive but not answering (still starting, or another program): not
         // running, but the record stays.
         assert_eq!(running_server(d.path(), &Fake::new(&[42], &[], "TERM")), None);

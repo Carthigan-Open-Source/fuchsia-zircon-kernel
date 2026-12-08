@@ -237,11 +237,11 @@ pub fn normalized_work_per_period(
     for (idx, &a) in anchors.iter().enumerate() {
         let mut w = window_work(tr, rates, utid, a, a + period_ns);
         let j = jobs.and_then(|js| js.get(idx));
-        if let Some(j) = j {
-            if let Some(sl) = tr.sched_overlapping(utid, j.t0, j.t1).first() {
-                let t_first = sl.ts.max(j.t0);
-                w = w.max(window_work(tr, rates, utid, t_first, t_first + period_ns));
-            }
+        if let Some(j) = j
+            && let Some(sl) = tr.sched_overlapping(utid, j.t0, j.t1).first()
+        {
+            let t_first = sl.ts.max(j.t0);
+            w = w.max(window_work(tr, rates, utid, t_first, t_first + period_ns));
         }
         if let Some(at) = attributions.and_then(|ats| ats.get(idx)) {
             let j_t1 = j.map_or(at.t1, |j| j.t1);
@@ -382,23 +382,22 @@ pub fn derive(
             t.total(Bucket::Throttled) + t.total(Bucket::Preempted) + t.total(Bucket::WakeLatency)
         });
         let is_wait_bound = tbd.is_some_and(|t| wait_ns > t.total(Bucket::Run));
-        if let Some(ex) = existing {
-            if !same_traced(ex.1, period)
-                && window.is_none()
-                && (anchor_utids.contains(&utid) || !is_wait_bound)
-            {
-                // Someone chose this thread's period for its own consumer (e.g.
-                // a UI thread at 4ms); don't silently re-time it for this path.
-                // Keep the period, recompute capacity for it, and flag it.
-                my_period = ex.1;
-                notes.push(format!(
-                    "keeps its own period {}us (the chain's is {}us): shorter periods win EDF ties, so \
-                     this thread yields to the others on the path; align only if its consumer allows \
-                     (lesson 1.4)",
-                    ex.1.div_euclid(NS_PER_US),
-                    period.div_euclid(NS_PER_US)
-                ));
-            }
+        if let Some(ex) = existing
+            && !same_traced(ex.1, period)
+            && window.is_none()
+            && (anchor_utids.contains(&utid) || !is_wait_bound)
+        {
+            // Someone chose this thread's period for its own consumer (e.g.
+            // a UI thread at 4ms); don't silently re-time it for this path.
+            // Keep the period, recompute capacity for it, and flag it.
+            my_period = ex.1;
+            notes.push(format!(
+                "keeps its own period {}us (the chain's is {}us): shorter periods win EDF ties, \
+                 so this thread yields to the others on the path; align only if its consumer \
+                 allows (lesson 1.4)",
+                ex.1.div_euclid(NS_PER_US),
+                period.div_euclid(NS_PER_US)
+            ));
         }
         let work = normalized_work_per_period(
             tr,
@@ -434,15 +433,17 @@ pub fn derive(
             ));
             cap = period_for_thread;
         }
-        if let Some(ex) = existing {
-            if !opts.allow_shrink && same_traced(ex.1, period_for_thread) && cap < ex.0 {
-                notes.push(format!(
-                    "measured p{qpct} work ({:.0}us) fits the current capacity; keeping it (pass \
-                     --allow-shrink to propose the smaller value)",
-                    wq / NS_PER_US_F64
-                ));
-                cap = ex.0;
-            }
+        if let Some(ex) = existing
+            && !opts.allow_shrink
+            && same_traced(ex.1, period_for_thread)
+            && cap < ex.0
+        {
+            notes.push(format!(
+                "measured p{qpct} work ({:.0}us) fits the current capacity; keeping it (pass \
+                 --allow-shrink to propose the smaller value)",
+                wq / NS_PER_US_F64
+            ));
+            cap = ex.0;
         }
         // Affinity: a thread running with a loaded role's parameters most
         // likely has that role, and an existing role keeps its CPUs. A new role

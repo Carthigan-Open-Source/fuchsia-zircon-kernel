@@ -219,7 +219,7 @@ mod tests {
             checkout: Default::default(),
             lessons: Default::default(),
         };
-        let html = render(&ctx, &[sdir.clone()], Some("touch")).unwrap();
+        let html = render(&ctx, std::slice::from_ref(&sdir), Some("touch")).unwrap();
         assert!(html.contains("const ZPO_STATIC = true;"));
         assert!(html.contains("\"/api/session/touch/baseline/summary\""));
         assert!(!html.contains("\"note\":\"</script>\""));

@@ -275,10 +275,7 @@ mod tests {
         let f = fixture();
         let sub = f.root.join("src/devices");
         std::fs::create_dir_all(&sub).unwrap();
-        assert_eq!(
-            find_with(&env(&sub, &[]), &no_fx),
-            (f.root.clone(), "current directory".to_string())
-        );
+        assert_eq!(find_with(&env(&sub, &[]), &no_fx), (f.root, "current directory".to_string()));
     }
 
     #[test]
@@ -286,7 +283,7 @@ mod tests {
         let f = fixture();
         let fx = f.root.join(".jiri_root/bin/fx");
         let found = find_with(&env(&f.elsewhere, &[]), &|_| Some(fx.clone()));
-        assert_eq!(found, (f.root.clone(), "fx on PATH".to_string()));
+        assert_eq!(found, (f.root, "fx on PATH".to_string()));
     }
 
     #[test]

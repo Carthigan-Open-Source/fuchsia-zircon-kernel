@@ -92,6 +92,7 @@ host_rustc_test(
     name = "lib_test",
     crate = ":lib",
     edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = _TEST_DEPS,
 )
@@ -145,6 +146,7 @@ host_rustc_test(
     ],
     crate_root = "tests/e2e.rs",
     edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
     target_compatible_with = _E2E_TEST_CONSTRAINTS,
     test_data = [":e2e_test_data"],
     deps = [
