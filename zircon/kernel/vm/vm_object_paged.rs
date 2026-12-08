@@ -1221,22 +1221,16 @@ impl VmObjectPaged {
         // It's possible that the final stage of construction of an always pinned vmo can fail, in
         // which case it might not have any pinned pages. To avoid unpinning a range that has no
         // pinned pages (which would panic), we first check if there are any pinned pages.
-        let mut unpin = true;
-        {
-            ksync::lock!(let guard = self.lock());
-            if self.cow_pages.pinned_page_count_locked(guard.token()) == 0 {
-                core::hint::cold_path();
-                // There's no pinned pages at all. This can happen if the VMO is empty or if the
-                // final stage of construction failed, leaving committed-but-unpinned pages which
-                // will be cleaned up naturally when `cow_pages` is destroyed. We don't need to
-                // unpin anything.
-                unpin = false;
-            }
-        }
-        if unpin {
+        if ksync::with_lock(self.lock(), |guard| {
+            self.cow_pages.pinned_page_count_locked(guard.token()) != 0
+        }) {
             self.unpin(0, self.size());
         } else {
             core::hint::cold_path();
+            // There's no pinned pages at all. This can happen if the VMO is empty or if the
+            // final stage of construction failed, leaving committed-but-unpinned pages which
+            // will be cleaned up naturally when `cow_pages` is destroyed. We don't need to
+            // unpin anything.
         }
     }
 
@@ -2759,11 +2753,10 @@ impl VmObjectInterface for VmObjectPaged {
     }
 
     fn commit_high_priority_pages(&self, offset: u64, len: u64) {
-        {
-            ksync::lock!(let guard = self.lock());
-            if !self.cow_pages.is_high_memory_priority_locked(guard.token()) {
-                return;
-            }
+        if !ksync::with_lock(self.lock(), |guard| {
+            self.cow_pages.is_high_memory_priority_locked(guard.token())
+        }) {
+            return;
         }
         // Ignore the result of the prefetch, high priority commit is best effort.
         let _ = self.prefetch_range(offset, len);
@@ -2771,14 +2764,13 @@ impl VmObjectInterface for VmObjectPaged {
 
     fn set_user_stream_size(&self, ssm: Option<RefPtr<StreamSizeManager>>) {
         // Drop any replaced `StreamSizeManager` after releasing `self.lock()`.
-        let _old = {
-            ksync::lock!(let mut guard = self.lock());
+        let _old = ksync::with_lock(self.lock(), |mut guard| {
             // SAFETY: `guard` holds `self`'s own VMO lock, which guards `self.user_stream_size`.
             core::mem::replace(
                 unsafe { self.user_stream_size.get_mut(guard.as_mut().token_mut()) },
                 ssm,
             )
-        };
+        });
     }
 
     fn parent_user_id(&self) -> u64 {

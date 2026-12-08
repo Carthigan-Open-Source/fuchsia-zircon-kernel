@@ -218,8 +218,7 @@ impl DebugCompressor {
 
     // Shuts down and cleans up |thread_|.
     fn shutdown(&self) {
-        let thread = {
-            ksync::lock!(let mut guard = self.lock_lock());
+        let thread = ksync::with_lock(self.lock_lock(), |mut guard| {
             let fields = guard.as_mut().fields_mut();
             if fields.thread.is_some() {
                 assert!(*fields.state != State::Shutdown);
@@ -229,7 +228,7 @@ impl DebugCompressor {
             } else {
                 None
             }
-        };
+        });
         if let Some(t) = thread {
             // SAFETY: thread is valid and being joined only once upon shutdown.
             let status = unsafe { t.join(InstantMono::INFINITE) };
@@ -253,11 +252,9 @@ impl DebugCompressor {
         loop {
             // Check for Shutdown prior to waiting to ensure that if a shutdown was triggered while we were
             // processing entries we do not miss it.
+            if ksync::with_lock(self.lock_lock(), |guard| *guard.fields().state == State::Shutdown)
             {
-                ksync::lock!(let guard = self.lock_lock());
-                if *guard.fields().state == State::Shutdown {
-                    return;
-                }
+                return;
             }
             let status = self.event.wait(&Deadline::infinite());
             assert!(status.is_ok());

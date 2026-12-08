@@ -15,7 +15,7 @@ use core::ffi::{c_int, c_void};
 use core::pin::Pin;
 use core::ptr;
 use kprint::kprintln;
-use ksync::{KCell, KMutex, lock};
+use ksync::{KCell, KMutex};
 use lazy_init::{LazyInit, NoCheck};
 use pin_init::pin_init;
 use zx_status::Status;
@@ -93,10 +93,7 @@ extern "C" fn ppb_stats_thread(_arg: *mut c_void) -> i32 {
 }
 
 fn cmd_ppb_stats_on() {
-    let local_ppb_stats_thread;
-    {
-        // scope guard
-        lock!(let mut guard = PpbStatsState::get().lock_lock());
+    let local_ppb_stats_thread = ksync::with_lock(PpbStatsState::get().lock_lock(), |mut guard| {
         // SAFETY: `ppb_stats_thread` is a valid thread entry point that ignores its argument.
         let stats_thread = unsafe {
             thread::create_with_priority(
@@ -108,8 +105,8 @@ fn cmd_ppb_stats_on() {
         }
         .expect("ppb stats thread must be created");
         *guard.as_mut().thread_mut() = Some(stats_thread);
-        local_ppb_stats_thread = stats_thread;
-    } // ~guard
+        stats_thread
+    });
     // SAFETY: The thread was just created above. Console commands are serialized by the console
     // lock, so `cmd_ppb_stats_off` cannot have joined it yet.
     unsafe {
@@ -118,12 +115,9 @@ fn cmd_ppb_stats_on() {
 }
 
 fn cmd_ppb_stats_off() {
-    let local_ppb_stats_thread;
-    {
-        // scope guard
-        lock!(let mut guard = PpbStatsState::get().lock_lock());
-        local_ppb_stats_thread = guard.as_mut().thread_mut().take();
-    } // ~guard
+    let local_ppb_stats_thread = ksync::with_lock(PpbStatsState::get().lock_lock(), |mut guard| {
+        guard.as_mut().thread_mut().take()
+    });
     PPB_STATS_THREAD_STOP_EVENT.signal();
     let local_ppb_stats_thread = local_ppb_stats_thread.expect("ppb stats thread is not running");
     // SAFETY: The thread was taken out of `PPB_STATS.thread` under `PPB_STATS.lock`, so no other

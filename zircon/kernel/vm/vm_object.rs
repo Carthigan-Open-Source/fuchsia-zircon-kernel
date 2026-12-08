@@ -2540,12 +2540,11 @@ impl VmObject {
         // prevent any self-deadlock. We explicitly release the lock prior to acquiring the
         // `ChildObserverLock` as otherwise we have a lock ordering issue, since we already allow
         // the shared lock to be acquired whilst holding the `ChildObserverLock`.
-        let zero_children = {
-            ksync::lock!(let mut guard = self.child_list_lock().adopt(adopt));
+        let zero_children = ksync::with_lock(self.child_list_lock().adopt(adopt), |mut guard| {
             // SAFETY: `guard` exclusively holds the singleton `VmObject::ChildListLock`, and
             // `child` membership is forwarded from `# Safety`.
             unsafe { self.drop_child_and_check_empty_locked(guard.as_mut().token_mut(), child) }
-        };
+        });
         if zero_children {
             self.notify_zero_children();
         }

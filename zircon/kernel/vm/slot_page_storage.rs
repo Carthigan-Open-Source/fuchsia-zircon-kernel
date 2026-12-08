@@ -504,9 +504,7 @@ unsafe impl VmCompressedStorage for VmSlotPageStorage {
     /// The caller must uphold the `# Safety` contract of [`VmCompressedStorage::free`].
     unsafe fn free(&self, reference: CompressedRef) {
         self.canary.assert();
-        let page = {
-            ksync::lock!(let mut guard = self.lock_lock());
-
+        let page = ksync::with_lock(self.lock_lock(), |mut guard| {
             // Lookup the metadata for this allocation.
             let data = guard.ref_to_alloc_locked(reference);
             // SAFETY: By this method's `# Safety` precondition, `reference` is live and not used
@@ -560,7 +558,7 @@ unsafe impl VmCompressedStorage for VmSlotPageStorage {
                 *fields.data_pages -= 1;
                 Some(page)
             }
-        };
+        });
         // If we ended up with a completely free page, give it back to the PMM.
         if let Some(page) = page {
             // SAFETY: `page` has no allocated slots and is not in any list, so this storage is its

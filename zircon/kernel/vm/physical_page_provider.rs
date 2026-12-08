@@ -600,10 +600,9 @@ impl PhysicalPageProvider {
                 {
                     ksync::lock!(let mut cow_lock = cow_ref.lock());
                     // Now take our lock and check to see if we have been detached.
-                    let detached = {
-                        ksync::lock!(let provider_guard = self.lock_mtx());
+                    let detached = ksync::with_lock(self.lock_mtx(), |provider_guard| {
                         *provider_guard.fields().detached
-                    };
+                    });
                     // We can use the cached value of `detached` since `on_detach` only runs with
                     // the VMO lock held, which we presently hold. This means that if detached is
                     // false we can safely call VMO methods knowing that we are not racing with any

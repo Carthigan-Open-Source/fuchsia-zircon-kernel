@@ -1880,8 +1880,7 @@ impl PageQueues {
         offset: u64,
         skip_reclaim: bool,
     ) {
-        {
-            ksync::lock!(let mut guard = self.lock_list_lock());
+        ksync::with_lock(self.lock_list_lock(), |mut guard| {
             // SAFETY: Caller guarantees `page` is owned by `cow` and not yet assigned to a
             // PageQueue.
             unsafe {
@@ -1905,7 +1904,7 @@ impl PageQueues {
                     dc.add(page, cow, offset);
                 }
             }
-        }
+        });
         self.maybe_check_active_ratio_aging(1);
     }
 
@@ -1915,8 +1914,7 @@ impl PageQueues {
     ///
     /// The caller must guarantee `page` is owned by a VMO, but not yet assigned to a PageQueue.
     pub unsafe fn set_reclaim(&self, page: VmPagePtr, cow: &VmCowPages, offset: u64) {
-        {
-            ksync::lock!(let mut guard = self.lock_list_lock());
+        ksync::with_lock(self.lock_list_lock(), |mut guard| {
             // SAFETY: Caller guarantees `page` is owned by `cow` and not yet assigned to a
             // PageQueue.
             unsafe {
@@ -1928,7 +1926,7 @@ impl PageQueues {
                     &mut guard,
                 );
             }
-        }
+        });
         self.maybe_check_active_ratio_aging(1);
     }
 
@@ -1957,8 +1955,7 @@ impl PageQueues {
     ///
     /// The caller must guarantee `page` is owned by a VMO, but not yet assigned to a PageQueue.
     pub unsafe fn set_anonymous_zero_fork(&self, page: VmPagePtr, cow: &VmCowPages, offset: u64) {
-        {
-            ksync::lock!(let mut guard = self.lock_list_lock());
+        ksync::with_lock(self.lock_list_lock(), |mut guard| {
             // SAFETY: Caller guarantees `page` is owned by `cow` and not yet assigned to a
             // PageQueue.
             unsafe {
@@ -1982,7 +1979,7 @@ impl PageQueues {
                     dc.add(page, cow, offset);
                 }
             }
-        }
+        });
         self.maybe_check_active_ratio_aging(1);
     }
 
@@ -2015,12 +2012,11 @@ impl PageQueues {
     ///
     /// The caller must guarantee `page` is owned by a VMO, and assigned to this PageQueue.
     pub unsafe fn move_to_wired(&self, page: VmPagePtr) {
-        {
-            ksync::lock!(let mut guard = self.lock_list_lock());
+        ksync::with_lock(self.lock_list_lock(), |mut guard| {
             // SAFETY: Caller guarantees `page` is valid and in a page queue, and `list_lock` is
             // held.
             unsafe { self.move_to_queue_locked_list(page, PageQueue::WIRED, &mut guard) };
-        }
+        });
         self.maybe_check_active_ratio_aging(1);
     }
 
@@ -2033,8 +2029,7 @@ impl PageQueues {
     ///
     /// The caller must guarantee `page` is owned by a VMO, and assigned to this PageQueue.
     pub unsafe fn move_to_anonymous(&self, page: VmPagePtr, skip_reclaim: bool) {
-        {
-            ksync::lock!(let mut guard = self.lock_list_lock());
+        ksync::with_lock(self.lock_list_lock(), |mut guard| {
             // SAFETY: Caller guarantees `page` is valid and in a page queue, and `list_lock` is
             // held.
             unsafe {
@@ -2056,7 +2051,7 @@ impl PageQueues {
                     );
                 }
             }
-        }
+        });
         self.maybe_check_active_ratio_aging(1);
     }
 
@@ -2066,14 +2061,13 @@ impl PageQueues {
     ///
     /// The caller must guarantee `page` is owned by a VMO, and assigned to this PageQueue.
     pub unsafe fn move_to_reclaim(&self, page: VmPagePtr) {
-        {
-            ksync::lock!(let mut guard = self.lock_list_lock());
+        ksync::with_lock(self.lock_list_lock(), |mut guard| {
             // SAFETY: Caller guarantees `page` is valid and in a page queue, and `list_lock` is
             // held.
             unsafe {
                 self.move_to_queue_locked_list(page, self.mru_gen_to_queue(), &mut guard);
             }
-        }
+        });
         self.maybe_check_active_ratio_aging(1);
     }
 
@@ -2083,14 +2077,13 @@ impl PageQueues {
     ///
     /// The caller must guarantee `page` is owned by a VMO, and assigned to this PageQueue.
     pub unsafe fn move_to_reclaim_dont_need(&self, page: VmPagePtr) {
-        {
-            ksync::lock!(let mut guard = self.lock_list_lock());
+        ksync::with_lock(self.lock_list_lock(), |mut guard| {
             // SAFETY: Caller guarantees `page` is valid and in a page queue, and `list_lock` is
             // held.
             unsafe {
                 self.move_to_isolate_locked_list(page, ISOLATE_QUEUE_DONT_NEED, &mut guard);
             }
-        }
+        });
         self.maybe_check_active_ratio_aging(1);
     }
 
@@ -2100,14 +2093,13 @@ impl PageQueues {
     ///
     /// The caller must guarantee `page` is owned by a VMO, and assigned to this PageQueue.
     pub unsafe fn move_to_pager_backed_dirty(&self, page: VmPagePtr) {
-        {
-            ksync::lock!(let mut guard = self.lock_list_lock());
+        ksync::with_lock(self.lock_list_lock(), |mut guard| {
             // SAFETY: Caller guarantees `page` is valid and in a page queue, and `list_lock` is
             // held.
             unsafe {
                 self.move_to_queue_locked_list(page, PageQueue::PAGER_BACKED_DIRTY, &mut guard);
             }
-        }
+        });
         self.maybe_check_active_ratio_aging(1);
     }
 
@@ -2117,14 +2109,13 @@ impl PageQueues {
     ///
     /// The caller must guarantee `page` is owned by a VMO, and assigned to this PageQueue.
     pub unsafe fn move_to_high_priority(&self, page: VmPagePtr) {
-        {
-            ksync::lock!(let mut guard = self.lock_list_lock());
+        ksync::with_lock(self.lock_list_lock(), |mut guard| {
             // SAFETY: Caller guarantees `page` is valid and in a page queue, and `list_lock` is
             // held.
             unsafe {
                 self.move_to_queue_locked_list(page, PageQueue::HIGH_PRIORITY, &mut guard);
             }
-        }
+        });
         self.maybe_check_active_ratio_aging(1);
     }
 
@@ -2200,8 +2191,7 @@ impl PageQueues {
     /// The caller must guarantee `page` is owned by a VMO, and assigned to this PageQueue.
     #[inline]
     pub unsafe fn compress_failed(&self, page: VmPagePtr) {
-        {
-            ksync::lock!(let mut guard = self.lock_list_lock());
+        ksync::with_lock(self.lock_list_lock(), |mut guard| {
             // Move the page if its currently in some kind of reclaimable queue.
             // SAFETY: Caller guarantees `page` is in the OBJECT state and resides in a page queue,
             // and `list_lock` is held.
@@ -2212,7 +2202,7 @@ impl PageQueues {
                     self.move_to_queue_locked_list(page, PageQueue::FAILED_RECLAIM, &mut guard);
                 }
             }
-        }
+        });
         self.maybe_check_active_ratio_aging(1);
     }
 
@@ -2311,12 +2301,11 @@ impl PageQueues {
     /// The caller must guarantee `page` is owned by a VMO and assigned to this PageQueue.
     #[inline]
     pub unsafe fn remove(&self, page: VmPagePtr) {
-        {
-            ksync::lock!(let guard = self.lock_list_lock());
+        ksync::with_lock(self.lock_list_lock(), |guard| {
             // SAFETY: Caller guarantees `page` is owned by a VMO and assigned to this PageQueue,
             // and `guard` holds `list_lock`.
             unsafe { self.remove_locked_list(page, guard.token()) };
-        }
+        });
         self.maybe_check_active_ratio_aging(1);
     }
 
@@ -2450,8 +2439,7 @@ impl PageQueues {
     /// otherwise if it has_value the vmo field may be null to indicate that the vmo is running
     /// its destructor (see VmoBacklink for more details).
     pub fn pop_anonymous_zero_fork(&self) -> Option<VmoBacklink> {
-        let ret = {
-            ksync::lock!(let mut guard = self.lock_list_lock());
+        let ret = ksync::with_lock(self.lock_list_lock(), |mut guard| {
             let page_opt = guard.fields().page_queues[PageQueue::ANONYMOUS_ZERO_FORK.0 as usize]
                 .back()
                 .map(|raw| VmPagePtr::new(NonNull::from(raw)));
@@ -2477,7 +2465,7 @@ impl PageQueues {
             } else {
                 None
             }
-        };
+        });
         if ret.is_some() {
             self.maybe_check_active_ratio_aging(1);
         }
@@ -2814,8 +2802,7 @@ impl PageQueues {
     /// not. Any pages already placed into the anonymous queues will be moved over, and there is
     /// no way to disable this once enabled.
     pub fn enable_anonymous_reclaim(&self, zero_forks: bool) {
-        {
-            ksync::lock!(let mut guard = self.lock_list_lock());
+        ksync::with_lock(self.lock_list_lock(), |mut guard| {
             self.anonymous_is_reclaimable.store(true);
             self.zero_fork_is_reclaimable.store(zero_forks);
 
@@ -2841,7 +2828,7 @@ impl PageQueues {
                 // `list_lock`.
                 unsafe { self.move_to_queue_locked_list(page, mru_queue, &mut guard) };
             }
-        }
+        });
         ksync::lock!(let mut guard = self.lock_lock());
         self.check_active_ratio_aging_locked(guard.as_mut());
     }
@@ -3070,8 +3057,7 @@ impl PageQueues {
         }
         .expect("failed to create lru thread");
 
-        {
-            ksync::lock!(let mut guard = self.lock_lock());
+        ksync::with_lock(self.lock_lock(), |mut guard| {
             assert!(!self.shutdown_threads.load(Ordering::Relaxed));
             assert!(self.mru_thread.load(Ordering::Relaxed).is_null());
             assert!(self.lru_thread.load(Ordering::Relaxed).is_null());
@@ -3083,7 +3069,7 @@ impl PageQueues {
             // Kick start any LRU processing that might be pending to ensure it doesn't spuriously
             // timeout.
             self.maybe_trigger_lru_processing_locked(guard.token());
-        }
+        });
 
         // SAFETY: `mru` and `lru` were just created and have not been resumed yet.
         unsafe {
@@ -3150,10 +3136,9 @@ impl PageQueues {
     /// not in parallel. That is, it is an error to call `disable_aging` twice without calling
     /// `enable_aging` in between. Similar for `enable_aging`.
     pub fn disable_aging(&self) {
-        {
-            // Take `lock` over disabling aging to ensure `mru_thread` is not presently aging and
-            // will therefore observe the `aging_disabled` flag next time it runs.
-            ksync::lock!(let mut guard = self.lock_lock());
+        // Take `lock` over disabling aging to ensure `mru_thread` is not presently aging and
+        // will therefore observe the `aging_disabled` flag next time it runs.
+        ksync::with_lock(self.lock_lock(), |mut guard| {
             // Validate a double `disable_aging` is not happening.
             if *guard.fields().aging_disabled {
                 panic!("Mismatched disable/enable pair");
@@ -3161,7 +3146,7 @@ impl PageQueues {
             *guard.as_mut().fields_mut().aging_disabled = true;
             // Drop `lock` before pausing `debug_compressor` below which might trigger VMO
             // destruction and acquire the heap lock.
-        }
+        });
 
         #[cfg(debug_assertions)]
         {
@@ -3169,13 +3154,12 @@ impl PageQueues {
             // would then call back into the page queues, so we must not hold `list_lock` over the
             // operation. We can utilize the fact that once `debug_compressor` is set it is never
             // destroyed, so can take a raw pointer to it.
-            let dc = {
-                ksync::lock!(let _guard = self.lock_list_lock());
+            let dc = ksync::with_lock(self.lock_list_lock(), |_guard| {
                 // SAFETY: `self.debug_compressor` is only modified in `start_debug_compressor`
                 // while holding `list_lock`, which we hold here.
                 let dc = unsafe { &*self.debug_compressor.get() };
                 dc.as_ref().map(|b| &**b as *const super::debug_compressor::DebugCompressor)
-            };
+            });
             if let Some(dc_ptr) = dc {
                 // SAFETY: Once initialized, the `Pin<Box<DebugCompressor>>` inside
                 // `debug_compressor` is never replaced or dropped until `PageQueues` is dropped,
@@ -3189,8 +3173,7 @@ impl PageQueues {
     /// not in parallel. That is, it is an error to call `disable_aging` twice without calling
     /// `enable_aging` in between. Similar for `enable_aging`.
     pub fn enable_aging(&self) {
-        {
-            ksync::lock!(let mut guard = self.lock_lock());
+        ksync::with_lock(self.lock_lock(), |mut guard| {
             // Validate a double `enable_aging` is not happening.
             if !*guard.fields().aging_disabled {
                 panic!("Mismatched disable/enable pair");
@@ -3201,7 +3184,7 @@ impl PageQueues {
             // been waiting.
             self.mru_event.signal();
             self.lru_event.signal();
-        }
+        });
 
         #[cfg(debug_assertions)]
         {
@@ -3272,8 +3255,7 @@ impl PageQueues {
     fn stop_threads(&self) {
         // Cannot wait for threads to complete with the lock held, so update state and then perform
         // any joins outside the lock.
-        let (mru, lru) = {
-            ksync::lock!(let _guard = self.lock_lock());
+        let (mru, lru) = ksync::with_lock(self.lock_lock(), |_guard| {
             self.shutdown_threads.store(true, Ordering::SeqCst);
             // Swap the thread pointers to null (unlike C++ which only read them) so `stop_threads`
             // is idempotent and `debug_get_*_thread` cannot hand out a joined `Thread`.
@@ -3290,7 +3272,7 @@ impl PageQueues {
             self.mru_event.signal();
             self.lru_event.signal();
             (mru, lru)
-        };
+        });
 
         if let Some(thread) = mru {
             // SAFETY: `thread` was resumed in `start_threads` and is joined at most once after

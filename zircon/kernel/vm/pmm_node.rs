@@ -1507,19 +1507,11 @@ impl PmmNode {
         deadline: Deadline,
         suspendable: bool,
     ) -> Result<VmPagePtr, Status> {
-        let mut skip_wait = false;
-        {
-            ksync::lock!(let guard = self.lock.lock());
-            let token = guard.token();
-            // If we have been instructed to never wait, skip waiting on the event entirely to
-            // prevent blocking. The Never state is final.
-            // SAFETY: token proves lock is held.
-            if unsafe { *self.should_wait.get(token) } == ShouldWaitState::Never {
-                skip_wait = true;
-            }
-        }
-
-        if !skip_wait {
+        // If we have been instructed to never wait, skip waiting on the event entirely to
+        // prevent blocking. The Never state is final.
+        if ksync::with_lock(self.lock_lock(), |guard| {
+            *guard.should_wait() != ShouldWaitState::Never
+        }) {
             // Ignore the suspend signal if not suspendable, and retry the wait if interrupted.
             let signal_mask = if suspendable { 0 } else { THREAD_SIGNAL_SUSPEND };
             let mut wait_result;
@@ -1555,19 +1547,12 @@ impl PmmNode {
         //    which would signal the event. To avoid checking the boot option explicitly, we always
         //    signal if the allocation returned `ZX_ERR_SHOULD_WAIT` and we are not in the
         //    `UntilReset` state, which leads to one extra spurious wake-up.
-        let mut should_signal = false;
-        {
-            ksync::lock!(let guard = self.lock.lock());
-            let token = guard.token();
-            // SAFETY: token proves lock is held.
-            unsafe {
-                if *self.should_wait.get(token) == ShouldWaitState::Never {
-                    should_signal = true;
-                } else if *self.should_wait.get(token) != ShouldWaitState::UntilReset {
-                    should_signal = res.is_ok() || res == Err(Status::SHOULD_WAIT);
-                }
-            }
-        }
+        let should_signal =
+            ksync::with_lock(self.lock_lock(), |guard| match *guard.should_wait() {
+                ShouldWaitState::Never => true,
+                ShouldWaitState::UntilReset => false,
+                ShouldWaitState::OnceLevelTripped => res.is_ok() || res == Err(Status::SHOULD_WAIT),
+            });
 
         if should_signal {
             self.may_allocate_evt.signal();

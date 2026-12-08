@@ -799,10 +799,9 @@ impl VmAspace {
         // in `ManuallyDrop` and never released, so the region is never recycled.
         let root_vmar = ManuallyDrop::new(unsafe { RefPtr::adopt_raw(KERNEL_ROOT_VMAR.as_ptr()) });
         root_vmar.trace_new();
-        {
-            ksync::lock!(let mut guard = kernel_aspace.lock_lock());
+        ksync::with_lock(kernel_aspace.lock_lock(), |mut guard| {
             *guard.as_mut().root_vmar_mut() = Some(RefPtr::clone(&root_vmar));
-        }
+        });
 
         // SAFETY: `kernel_aspace` was just constructed and has not been initialized, nothing else
         // accesses it, it is the only kernel aspace, and early architecture MMU initialization
@@ -1486,8 +1485,7 @@ impl VmAspace {
 
         stack_pin_init!(let page_request = MultiPageRequest::new());
         loop {
-            let locked = {
-                ksync::lock!(let mut guard = self.lock().lock());
+            let locked = ksync::with_lock(self.lock().lock(), |mut guard| {
                 let token = guard.token();
                 // SAFETY: The aspace lock is held.
                 debug_assert!(!*unsafe { self.aspace_destroyed.get(token) });
@@ -1521,7 +1519,7 @@ impl VmAspace {
                     let object = last_fault.vmo_locked(token).expect("mapping has no object");
                     (object, RefPtr::from_ref(last_fault))
                 })
-            };
+            });
             let Some((object, mapping)) = locked else {
                 hint::cold_path();
                 return Err(Status::NOT_FOUND);

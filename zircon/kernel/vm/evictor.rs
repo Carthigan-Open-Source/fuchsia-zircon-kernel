@@ -724,20 +724,17 @@ impl Evictor {
     /// `combine_eviction_target()`. This may acquire arbitrary vmo and aspace locks.
     pub fn evict_from_preloaded_target(&self) -> EvictedPageCounts {
         // Create a local copy of the eviction target to operate against.
-        let target = {
-            ksync::lock!(let guard = self.lock_lock(source_tag!()));
-            *guard.eviction_target()
-        };
+        let target =
+            ksync::with_lock(self.lock_lock(source_tag!()), |guard| *guard.eviction_target());
         let result = self.evict_from_target_internal(target);
-        {
-            ksync::lock!(let mut guard = self.lock_lock(source_tag!()));
+        ksync::with_lock(self.lock_lock(source_tag!()), |mut guard| {
             let total = result.counts.non_loaned_total();
             // Clear the eviction target but retain any min pages that we might still need to free
             // in a subsequent eviction attempt.
             let current = guard.as_mut().eviction_target_mut();
             *current = EvictionTarget::default();
             current.min_pages_to_free = target.min_pages_to_free.saturating_sub(total);
-        }
+        });
         result.counts
     }
 

@@ -198,8 +198,7 @@ unsafe impl VmCompressionStrategy for VmLz4Compressor {
         // Saturate so that LZ4 is never told `dst` is larger than it is, or given a negative
         // capacity if `dst.len() > c_int::MAX as usize`.
         let threshold = c_int::try_from(dst.len()).unwrap_or(c_int::MAX);
-        let compressed_result = {
-            ksync::lock!(let mut guard = self.lock_compress_lock());
+        let compressed_result = ksync::with_lock(self.lock_compress_lock(), |mut guard| {
             let stream: *mut LZ4_stream_t = Pin::get_mut(guard.as_mut().stream_mut());
             // SAFETY: By the `stream` safety invariant, `stream` is correctly initialized, sized
             // and aligned for the LZ4 library, and it is exclusively accessed while
@@ -218,7 +217,7 @@ unsafe impl VmCompressionStrategy for VmLz4Compressor {
                     self.acceleration,
                 )
             }
-        };
+        });
         if compressed_result == 0 {
             return StrategyCompressResult::Fail;
         }
