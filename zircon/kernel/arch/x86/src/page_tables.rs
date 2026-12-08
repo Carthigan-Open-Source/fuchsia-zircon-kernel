@@ -1310,7 +1310,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         Ok(())
     }
 
-    /// Queries the physical address and/or MMU flags mapped at `vaddr`.
+    /// Queries the physical address and MMU flags mapped at `vaddr`.
     ///
     /// # Safety
     ///
@@ -1318,18 +1318,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     /// non-null, `vaddr` must lie within this page table's own non-aliased virtual address range
     /// (so walking `vaddr` does not traverse PML4 entries aliased from another page table such as
     /// the kernel upper half).
-    ///
-    /// # Safety-usable invariant
-    ///
-    /// When this returns `Ok(())`, every `Some` `MaybeUninit` out-parameter (`out_paddr` and/or
-    /// `out_flags`) has been initialized with the queried value (so callers may safely call
-    /// `MaybeUninit::assume_init`).
-    pub(super) unsafe fn query_vaddr(
-        &self,
-        vaddr: VAddr,
-        out_paddr: Option<&mut MaybeUninit<PAddr>>,
-        out_flags: Option<&mut MaybeUninit<ArchMmuFlags>>,
-    ) -> Result<(), Status> {
+    pub(super) unsafe fn query_vaddr(&self, vaddr: VAddr) -> Result<(PAddr, ArchMmuFlags), Status> {
         self.canary.assert();
 
         ksync::lock!(
@@ -1355,40 +1344,35 @@ impl<T: PageTablePolicy> X86PageTable<T> {
         let pte_val = last_valid_entry.load(Ordering::Relaxed);
 
         // Based on the return level, parse the page table entry.
-        if let Some(paddr) = out_paddr {
-            let pa = match ret_level {
-                PageTableLevel::PdpL => {
-                    // 1GB page
-                    PAddr(
-                        Self::paddr_from_pte(PageTableLevel::PdpL, pte_val).0
-                            | (vaddr.0 & PAGE_OFFSET_MASK_HUGE),
-                    )
-                }
-                PageTableLevel::PdL => {
-                    // 2MB page
-                    PAddr(
-                        Self::paddr_from_pte(PageTableLevel::PdL, pte_val).0
-                            | (vaddr.0 & PAGE_OFFSET_MASK_LARGE),
-                    )
-                }
-                PageTableLevel::PtL => {
-                    // 4K page
-                    PAddr(
-                        Self::paddr_from_pte(PageTableLevel::PtL, pte_val).0
-                            | (vaddr.0 & PAGE_OFFSET_MASK_4KB),
-                    )
-                }
-                PageTableLevel::Pml4L => panic_query_unhandled_level(),
-            };
-            paddr.write(pa);
-        }
+        let pa = match ret_level {
+            PageTableLevel::PdpL => {
+                // 1GB page
+                PAddr(
+                    Self::paddr_from_pte(PageTableLevel::PdpL, pte_val).0
+                        | (vaddr.0 & PAGE_OFFSET_MASK_HUGE),
+                )
+            }
+            PageTableLevel::PdL => {
+                // 2MB page
+                PAddr(
+                    Self::paddr_from_pte(PageTableLevel::PdL, pte_val).0
+                        | (vaddr.0 & PAGE_OFFSET_MASK_LARGE),
+                )
+            }
+            PageTableLevel::PtL => {
+                // 4K page
+                PAddr(
+                    Self::paddr_from_pte(PageTableLevel::PtL, pte_val).0
+                        | (vaddr.0 & PAGE_OFFSET_MASK_4KB),
+                )
+            }
+            PageTableLevel::Pml4L => panic_query_unhandled_level(),
+        };
 
         // Converting arch-specific flags to mmu flags.
-        if let Some(mmu_flags) = out_flags {
-            mmu_flags.write(self.policy.pt_flags_to_mmu_flags(pte_val, ret_level));
-        }
+        let flags = self.policy.pt_flags_to_mmu_flags(pte_val, ret_level);
 
-        Ok(())
+        Ok((pa, flags))
     }
 
     /// Harvests accessed flags across `count` pages starting at `vaddr`.
@@ -3283,7 +3267,7 @@ const _: () = {
 mod tests {
     use core::sync::atomic::{AtomicBool, AtomicU32};
 
-    use unittest::{assert_ok, expect_eq, expect_false, expect_ok, expect_true};
+    use unittest::{assert_ok, expect_eq, expect_false, expect_ok, expect_true, unwrap_ok};
 
     use super::super::mmu::{X86_MMU_PG_D, X86_MMU_PG_G, X86_MMU_PG_RW, X86ArchVmAspace};
     use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_WRITE};
@@ -3502,12 +3486,8 @@ mod tests {
             let expected_pa = PAddr(PADDR_BASE.0 + i * page::SIZE);
             let expected_flags = if i == 0 { rw_flags } else { ro_flags };
 
-            let mut out_pa = MaybeUninit::<PAddr>::uninit();
-            let mut out_flags = MaybeUninit::<ArchMmuFlags>::uninit();
             // SAFETY: `pt` is initialized, non-unified, and `va` lies within the lower half.
-            assert_ok!(unsafe { pt.query_vaddr(va, Some(&mut out_pa), Some(&mut out_flags)) });
-            // SAFETY: `query_vaddr` returned `Ok(())`, initializing both out-parameters.
-            let (pa, flags) = unsafe { (out_pa.assume_init(), out_flags.assume_init()) };
+            let (pa, flags) = unwrap_ok!(unsafe { pt.query_vaddr(va) });
             expect_eq!(expected_pa.0, pa.0);
             expect_eq!(expected_flags, flags);
         }

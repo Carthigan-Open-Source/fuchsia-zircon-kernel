@@ -4,8 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#[cfg(target_arch = "x86_64")]
-use core::mem::MaybeUninit;
 use core::pin::Pin;
 
 use arch_vm_aspace_bindings as bindings;
@@ -594,13 +592,7 @@ impl ArchVmAspace {
     pub fn query(&self, vaddr: usize) -> Result<(PAddr, ArchMmuFlags), Status> {
         #[cfg(target_arch = "x86_64")]
         {
-            let mut paddr = MaybeUninit::<PAddr>::uninit();
-            let mut mmu_flags = MaybeUninit::<ArchMmuFlags>::uninit();
-            self.inner.query(VAddr(vaddr), Some(&mut paddr), Some(&mut mmu_flags))?;
-            // SAFETY: `X86ArchVmAspace::query`'s `# Safety-usable invariant` guarantees both
-            // `Some(&mut MaybeUninit<_>)` out-parameters are initialized whenever it returns
-            // `Ok(())`.
-            Ok(unsafe { (paddr.assume_init(), mmu_flags.assume_init()) })
+            self.inner.query(VAddr(vaddr))
         }
         #[cfg(target_arch = "aarch64")]
         {

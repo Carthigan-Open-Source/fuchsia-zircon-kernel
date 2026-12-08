@@ -7,7 +7,7 @@
 #[cfg(sanitize = "address")]
 use core::cell::UnsafeCell;
 use core::marker::{PhantomData, PhantomPinned};
-use core::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
+use core::mem::{ManuallyDrop, align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering, fence};
@@ -2066,28 +2066,17 @@ impl PageTable {
         dispatch_pt!(self, |pt| unsafe { pt.protect_pages(vaddr, count, mmu_flags) })
     }
 
-    /// Queries the physical address and/or MMU flags mapped at `vaddr`.
+    /// Queries the physical address and MMU flags mapped at `vaddr`.
     ///
     /// # Safety
     ///
     /// Caller must uphold [`X86PageTable::query_vaddr`] preconditions (`!self.is_unified()` and,
     /// when initialized with a non-null root table, `vaddr` within this page table's own
     /// non-aliased range).
-    ///
-    /// # Safety-usable invariant
-    ///
-    /// When this returns `Ok(())`, every `Some` `MaybeUninit` out-parameter (`out_paddr` and/or
-    /// `out_flags`) has been initialized with the queried value (so callers may safely call
-    /// `MaybeUninit::assume_init`).
     #[inline]
-    unsafe fn query_vaddr(
-        &self,
-        vaddr: VAddr,
-        out_paddr: Option<&mut MaybeUninit<PAddr>>,
-        out_flags: Option<&mut MaybeUninit<ArchMmuFlags>>,
-    ) -> Result<(), Status> {
+    unsafe fn query_vaddr(&self, vaddr: VAddr) -> Result<(PAddr, ArchMmuFlags), Status> {
         // SAFETY: Preconditions forwarded from caller.
-        dispatch_pt!(self, |pt| unsafe { pt.query_vaddr(vaddr, out_paddr, out_flags) })
+        dispatch_pt!(self, |pt| unsafe { pt.query_vaddr(vaddr) })
     }
 
     /// Harvests accessed flags across `count` pages starting at `vaddr`.
@@ -2687,19 +2676,8 @@ impl X86ArchVmAspace {
         unsafe { self.pt.protect_pages(vaddr, count, mmu_flags) }
     }
 
-    /// Queries the physical address and/or MMU flags mapped at `vaddr`.
-    ///
-    /// # Safety-usable invariant
-    ///
-    /// When this returns `Ok(())`, every `Some` `MaybeUninit` out-parameter (`out_paddr` and/or
-    /// `out_flags`) has been initialized with the queried value (so callers may safely call
-    /// `MaybeUninit::assume_init`).
-    pub fn query(
-        &self,
-        vaddr: VAddr,
-        out_paddr: Option<&mut MaybeUninit<PAddr>>,
-        out_flags: Option<&mut MaybeUninit<ArchMmuFlags>>,
-    ) -> Result<(), Status> {
+    /// Queries the physical address and MMU flags mapped at `vaddr`.
+    pub fn query(&self, vaddr: VAddr) -> Result<(PAddr, ArchMmuFlags), Status> {
         // Relaxed suffices: `initialized` is set during single-threaded `init*` before publication.
         let initialized = self.initialized.load(Ordering::Relaxed);
         debug_assert!(initialized);
@@ -2723,7 +2701,7 @@ impl X86ArchVmAspace {
         // invariant, ensures `vaddr` lies within `self`'s own non-aliased range. If a non-unified
         // `init*` failed mid-way leaving `self.pt`'s `virt` null, `query_vaddr` returns
         // `Err(Status::BAD_STATE)` before dereferencing `virt`.
-        unsafe { self.pt.query_vaddr(vaddr, out_paddr, out_flags) }
+        unsafe { self.pt.query_vaddr(vaddr) }
     }
 
     /// Harvests accessed flags across `count` pages starting at `vaddr`.
@@ -3344,21 +3322,6 @@ mod tests {
     const WALK_LEVELS: [PageTableLevel; 4] =
         [PageTableLevel::Pml4L, PageTableLevel::PdpL, PageTableLevel::PdL, PageTableLevel::PtL];
 
-    /// Queries both the physical address and MMU flags mapped at `vaddr` in `pt`.
-    ///
-    /// # Safety
-    ///
-    /// Caller must uphold [`PageTable::query_vaddr`] preconditions on `pt` and `vaddr`.
-    unsafe fn query_pt(pt: &PageTable, vaddr: VAddr) -> Result<(PAddr, ArchMmuFlags), Status> {
-        let mut out_pa = MaybeUninit::<PAddr>::uninit();
-        let mut out_flags = MaybeUninit::<ArchMmuFlags>::uninit();
-        // SAFETY: Preconditions forwarded from caller.
-        unsafe { pt.query_vaddr(vaddr, Some(&mut out_pa), Some(&mut out_flags)) }?;
-        // SAFETY: `PageTable::query_vaddr`'s safety-usable invariant guarantees both out-parameters
-        // are initialized on `Ok(())`.
-        Ok(unsafe { (out_pa.assume_init(), out_flags.assume_init()) })
-    }
-
     /// Walks `DEPTH` levels (`1..=4`) of a 4-level page table from `pml4` for `vaddr`, returning
     /// the raw PTE loaded at each level, or `None` if an intermediate level is non-present or
     /// marked large (`X86_MMU_PG_PS != 0`).
@@ -3554,17 +3517,9 @@ mod tests {
             expect_true!(unsafe { check_virtual_address_mapped(pml4, TEST_VIRTUAL_ADDRESS) });
 
             // Use `query()` interface to find a mapping.
-            let mut retrieved_pa = MaybeUninit::<PAddr>::uninit();
-            let mut mmu_flags = MaybeUninit::<ArchMmuFlags>::uninit();
-            let query_res = aspace.query(
-                VAddr(TEST_VIRTUAL_ADDRESS),
-                Some(&mut retrieved_pa),
-                Some(&mut mmu_flags),
-            );
-            expect_ok!(query_res);
-            if query_res.is_ok() {
-                // SAFETY: `query` returned `Ok(())`, initializing `retrieved_pa`.
-                let retrieved_pa = unsafe { retrieved_pa.assume_init() };
+            let query_res = aspace.query(VAddr(TEST_VIRTUAL_ADDRESS));
+            expect_ok!(query_res.map(|_| ()));
+            if let Ok((retrieved_pa, _)) = query_res {
                 expect_eq!(pa.0, retrieved_pa.0);
             }
 
@@ -4350,7 +4305,7 @@ mod tests {
             for (offset_pages, expected_pa) in [(0usize, pa_a), (1usize, pa_b)] {
                 let va = VAddr(HIGH_GPA_VADDR.0 + offset_pages * page::SIZE);
                 // SAFETY: `guest_pt` is initialized, non-unified, and `va` is in `[0, TEST_SIZE)`.
-                let (got_pa, got_flags) = unwrap_ok!(unsafe { query_pt(&guest_pt, va) });
+                let (got_pa, got_flags) = unwrap_ok!(unsafe { guest_pt.query_vaddr(va) });
                 expect_eq!(expected_pa.0, got_pa.0);
                 expect_eq!(rw_cached, got_flags);
             }
@@ -4367,7 +4322,7 @@ mod tests {
             expect_true!(get_inv() > inv_before);
             // SAFETY: `guest_pt` is initialized, non-unified, and address is in `[0, TEST_SIZE)`.
             expect_err!(
-                unsafe { guest_pt.query_vaddr(VAddr(HIGH_GPA_VADDR.0 + page::SIZE), None, None) },
+                unsafe { guest_pt.query_vaddr(VAddr(HIGH_GPA_VADDR.0 + page::SIZE)) },
                 Status::NOT_FOUND
             );
             guest_cleanup.cancel();
@@ -4452,7 +4407,7 @@ mod tests {
 
         // Verify query round-trip omits ARCH_MMU_FLAG_PERM_USER.
         // SAFETY: `pt` is initialized, non-unified, and `SINGLE_VADDR` is in `[0, TEST_SIZE)`.
-        let (q_pa, q_flags) = unwrap_ok!(unsafe { query_pt(&pt, SINGLE_VADDR) });
+        let (q_pa, q_flags) = unwrap_ok!(unsafe { pt.query_vaddr(SINGLE_VADDR) });
         expect_eq!(pa.0, q_pa.0);
         expect_eq!(single_flags, q_flags);
 
@@ -4493,7 +4448,7 @@ mod tests {
         assert_ok!(unsafe { pt.protect_pages(SINGLE_VADDR, 1, ro_cached) });
         expect_true!(NPT_TLB_INVALIDATIONS.sum_across_all_cpus() > inv_before_pt_protect);
         // SAFETY: `pt` is initialized, non-unified, and `SINGLE_VADDR` is in `[0, TEST_SIZE)`.
-        let (q_pa2, q_flags2) = unwrap_ok!(unsafe { query_pt(&pt, SINGLE_VADDR) });
+        let (q_pa2, q_flags2) = unwrap_ok!(unsafe { pt.query_vaddr(SINGLE_VADDR) });
         expect_eq!(pa.0, q_pa2.0);
         expect_eq!(ro_cached, q_flags2);
         // SAFETY: `pt` is initialized (non-zero `phys()`), non-destroyed, non-unified, local, and
@@ -4571,7 +4526,7 @@ mod tests {
             let expected_pa = PAddr(LARGE_PADDR.0 + idx * page::SIZE);
             let expected_flags = if idx == 0 { rw_cached } else { wc_ro };
             // SAFETY: `pt` is initialized, non-unified, and `va` is in `[0, TEST_SIZE)`.
-            let (got_pa, got_flags) = unwrap_ok!(unsafe { query_pt(&pt, va) });
+            let (got_pa, got_flags) = unwrap_ok!(unsafe { pt.query_vaddr(va) });
             expect_eq!(expected_pa.0, got_pa.0);
             expect_eq!(expected_flags, got_flags);
         }
@@ -4626,7 +4581,7 @@ mod tests {
             let huge_inner_off = (2usize << PD_SHIFT) + 2 * page::SIZE;
             // SAFETY: `pt` is initialized, non-unified, and address is in `[0, TEST_SIZE)`.
             let (got_pa, got_flags) =
-                unwrap_ok!(unsafe { query_pt(&pt, VAddr(HUGE_VADDR.0 + huge_inner_off)) });
+                unwrap_ok!(unsafe { pt.query_vaddr(VAddr(HUGE_VADDR.0 + huge_inner_off)) });
             expect_eq!(HUGE_PADDR.0 + huge_inner_off, got_pa.0);
             expect_eq!(wc_ro, got_flags);
 
@@ -4676,7 +4631,7 @@ mod tests {
             ] {
                 // SAFETY: `pt` is initialized, non-unified, and address is in `[0, TEST_SIZE)`.
                 let (got_pa, got_flags) =
-                    unwrap_ok!(unsafe { query_pt(&pt, VAddr(HUGE_VADDR.0 + off)) });
+                    unwrap_ok!(unsafe { pt.query_vaddr(VAddr(HUGE_VADDR.0 + off)) });
                 expect_eq!(HUGE_PADDR.0 + off, got_pa.0);
                 expect_eq!(expected_flags, got_flags);
             }
@@ -4689,10 +4644,10 @@ mod tests {
             assert_ok!(unsafe { pt.unmap_pages(HUGE_VADDR, HUGE_PAGES, ARCH_UNMAP_OPTION_NONE) });
             expect_true!(NPT_TLB_INVALIDATIONS.sum_across_all_cpus() > inv_before_huge_unmap);
             // SAFETY: `pt` is initialized, non-unified, and `HUGE_VADDR` is in `[0, TEST_SIZE)`.
-            expect_err!(unsafe { pt.query_vaddr(HUGE_VADDR, None, None) }, Status::NOT_FOUND);
+            expect_err!(unsafe { pt.query_vaddr(HUGE_VADDR) }, Status::NOT_FOUND);
             // SAFETY: `pt` is initialized, non-unified, and address is in `[0, TEST_SIZE)`.
             expect_err!(
-                unsafe { pt.query_vaddr(VAddr(HUGE_VADDR.0 + huge_inner_off), None, None) },
+                unsafe { pt.query_vaddr(VAddr(HUGE_VADDR.0 + huge_inner_off)) },
                 Status::NOT_FOUND
             );
         }
@@ -4708,9 +4663,9 @@ mod tests {
         expect_true!(NPT_TLB_INVALIDATIONS.sum_across_all_cpus() > inv_before_unmap);
 
         // SAFETY: `pt` is initialized, non-unified, and `LARGE_VADDR` is in `[0, TEST_SIZE)`.
-        expect_err!(unsafe { pt.query_vaddr(LARGE_VADDR, None, None) }, Status::NOT_FOUND);
+        expect_err!(unsafe { pt.query_vaddr(LARGE_VADDR) }, Status::NOT_FOUND);
         // SAFETY: `pt` is initialized, non-unified, and `SINGLE_VADDR` is in `[0, TEST_SIZE)`.
-        expect_err!(unsafe { pt.query_vaddr(SINGLE_VADDR, None, None) }, Status::NOT_FOUND);
+        expect_err!(unsafe { pt.query_vaddr(SINGLE_VADDR) }, Status::NOT_FOUND);
 
         cleanup.cancel();
         // SAFETY: Local inactive non-shared non-unified `PageTable` with no concurrent operations,
@@ -4787,12 +4742,7 @@ mod tests {
         // `[0, page::SIZE)` lies within `[0, TEST_GUEST_SIZE)`.
         assert_ok!(unsafe { aspace.map(VAddr(0), &[pa], flags, ExistingEntryAction::Error) });
 
-        let mut qpa = MaybeUninit::<PAddr>::uninit();
-        let mut qfl = MaybeUninit::<ArchMmuFlags>::uninit();
-        assert_ok!(aspace.query(VAddr(0), Some(&mut qpa), Some(&mut qfl)));
-        // SAFETY: `X86ArchVmAspace::query`'s safety-usable invariant guarantees both
-        // out-parameters are initialized on `Ok(())`.
-        let (got_pa, got_flags) = unsafe { (qpa.assume_init(), qfl.assume_init()) };
+        let (got_pa, got_flags) = unwrap_ok!(aspace.query(VAddr(0)));
         expect_eq!(pa.0, got_pa.0);
         expect_eq!(flags, got_flags);
 
