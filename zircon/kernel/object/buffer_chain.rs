@@ -271,15 +271,20 @@ impl BufferChain {
     /// `BufferChain::free`.
     ///
     /// Returns `Err(Status)` on error.
+    ///
+    /// # Safety
+    ///
+    /// Caller must satisfy [`PageCache::alloc`]'s contract after `buffer_chain_page_cache_init`.
     #[inline]
-    pub fn alloc(size: usize) -> Result<NonNull<Self>, Status> {
+    pub unsafe fn alloc(size: usize) -> Result<NonNull<Self>, Status> {
         let size = size.checked_add(BUFFER_CHAIN_SIZE).ok_or(Status::OUT_OF_RANGE)?;
         let num_buffers = size.div_ceil(RAW_DATA_SIZE);
 
         // Allocate a list of pages. If `init_in_pages` fails, `temp_pages` automatically frees
         // any remaining pages back to the PMM upon drop.
         stack_pin_init!(let temp_pages = PageList::new());
-        page_cache().alloc(num_buffers, temp_pages.as_mut())?;
+        // SAFETY: Forwarded from `BufferChain::alloc`.
+        unsafe { page_cache().alloc(num_buffers, temp_pages.as_mut()) }?;
 
         // SAFETY: `temp_pages` contains the allocated pages from the page cache.
         let chain = unsafe { Self::init_in_pages(temp_pages.as_mut().list_mut())? };
@@ -316,7 +321,9 @@ impl BufferChain {
             }
         }
 
-        page_cache().free(all_pages);
+        // SAFETY: `BufferChain::free` is called only in non-interrupt thread context where
+        // blocking is allowed (overflow frees into the PMM).
+        unsafe { page_cache().free(all_pages) };
     }
 
     /// Initializes `BufferChain` in place inside the first page of `pages`.
@@ -441,10 +448,15 @@ impl BufferChain {
     }
 
     /// Free unused pages.
-    pub fn free_unused_buffers(self: Pin<&mut Self>) {
+    ///
+    /// # Safety
+    ///
+    /// Caller must satisfy [`PageCache::free`]'s contract after `buffer_chain_page_cache_init`.
+    pub unsafe fn free_unused_buffers(self: Pin<&mut Self>) {
         stack_pin_init!(let temp_pages = PageList::new());
         temp_pages.as_mut().list_mut().splice(self.project().unused_pages);
-        page_cache().free(temp_pages);
+        // SAFETY: Forwarded from `BufferChain::free_unused_buffers`.
+        unsafe { page_cache().free(temp_pages) };
     }
 
     /// Common implementation for appending bytes from a source reader.
@@ -566,7 +578,8 @@ mod tests {
 
     impl TestChain {
         fn alloc(size: usize) -> Result<Self, Status> {
-            BufferChain::alloc(size).map(Self)
+            // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
+            unsafe { BufferChain::alloc(size) }.map(Self)
         }
 
         fn pin(&mut self) -> Pin<&mut BufferChain> {
@@ -587,7 +600,8 @@ mod tests {
         }
 
         fn free_unused_buffers(&mut self) {
-            self.pin().free_unused_buffers();
+            // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
+            unsafe { self.pin().free_unused_buffers() };
         }
     }
 
@@ -611,35 +625,35 @@ mod tests {
     #[test]
     fn test_alloc_free_basic() {
         // An empty chain requires one buffer
-        let bc = unwrap_ok!(BufferChain::alloc(0));
+        let bc = unwrap_ok!(unsafe { BufferChain::alloc(0) });
         let bc_ref = unsafe { bc.as_ref() };
         expect_false!(bc_ref.is_empty());
         expect_eq!(bc_ref.buffer_count(), 1);
         unsafe { BufferChain::free(bc) };
 
         // One Buffer is enough to hold one byte.
-        let bc = unwrap_ok!(BufferChain::alloc(1));
+        let bc = unwrap_ok!(unsafe { BufferChain::alloc(1) });
         let bc_ref = unsafe { bc.as_ref() };
         expect_false!(bc_ref.is_empty());
         expect_eq!(bc_ref.buffer_count(), 1);
         unsafe { BufferChain::free(bc) };
 
         // One Buffer is still enough.
-        let bc = unwrap_ok!(BufferChain::alloc(CONTIGUOUS_SIZE));
+        let bc = unwrap_ok!(unsafe { BufferChain::alloc(CONTIGUOUS_SIZE) });
         let bc_ref = unsafe { bc.as_ref() };
         expect_false!(bc_ref.is_empty());
         expect_eq!(bc_ref.buffer_count(), 1);
         unsafe { BufferChain::free(bc) };
 
         // Two pages allocated, only one used for the buffer.
-        let bc = unwrap_ok!(BufferChain::alloc(CONTIGUOUS_SIZE + 1));
+        let bc = unwrap_ok!(unsafe { BufferChain::alloc(CONTIGUOUS_SIZE + 1) });
         let bc_ref = unsafe { bc.as_ref() };
         expect_false!(bc_ref.is_empty());
         expect_eq!(bc_ref.buffer_count(), 1);
         unsafe { BufferChain::free(bc) };
 
         // Several pages allocated, only one used for the buffer.
-        let bc = unwrap_ok!(BufferChain::alloc(10000 * RAW_DATA_SIZE));
+        let bc = unwrap_ok!(unsafe { BufferChain::alloc(10000 * RAW_DATA_SIZE) });
         let bc_ref = unsafe { bc.as_ref() };
         expect_false!(bc_ref.is_empty());
         expect_eq!(bc_ref.buffer_count(), 1);

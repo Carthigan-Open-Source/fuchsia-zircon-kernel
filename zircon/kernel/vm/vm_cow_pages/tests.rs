@@ -443,11 +443,14 @@ mod vm_cow_pages_rs {
         // `reserve_pages` so an unpinned 1-page free increments `available_pages` by 1 while a
         // delayed-reuse free bypasses `PAGE_CACHE`.
         macro_rules! prepare_page_cache_slot {
-            ($held:ident) => {
-                if unwrap_ok!(PAGE_CACHE.alloc(1, $held.as_mut())) == PAGE_CACHE.reserve_pages() {
-                    let _ = unwrap_ok!(PAGE_CACHE.alloc(1, $held.as_mut()));
+            ($held:ident) => {{
+                // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
+                let avail = unwrap_ok!(unsafe { PAGE_CACHE.alloc(1, $held.as_mut()) });
+                if avail == PAGE_CACHE.reserve_pages() {
+                    // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
+                    let _ = unwrap_ok!(unsafe { PAGE_CACHE.alloc(1, $held.as_mut()) });
                 }
-            };
+            }};
         }
 
         for pin in [false, true] {
@@ -476,12 +479,14 @@ mod vm_cow_pages_rs {
                 }
                 let (before, after) = {
                     let _preempt_disable = AutoPreemptDisabler::new();
-                    let before = unwrap_ok!(PAGE_CACHE.alloc(0, empty.as_mut()));
+                    // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
+                    let before = unwrap_ok!(unsafe { PAGE_CACHE.alloc(0, empty.as_mut()) });
                     // SAFETY: `freed_list` started empty (`ScopedPageFreedList::new()`) and was
                     // populated solely by `release_owned_pages_locked` from `cow`'s anonymous
                     // hierarchy above.
                     unsafe { freed_list.as_mut().free_pages(cow) };
-                    let after = unwrap_ok!(PAGE_CACHE.alloc(0, empty.as_mut()));
+                    // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
+                    let after = unwrap_ok!(unsafe { PAGE_CACHE.alloc(0, empty.as_mut()) });
                     (before, after)
                 };
                 expect_eq!(after, if pin { before } else { before + 1 });
@@ -528,9 +533,11 @@ mod vm_cow_pages_rs {
                         expect_false!(deferred.freed_list.list.is_empty());
                     }
                     preempt_disable.disable();
-                    before = unwrap_ok!(PAGE_CACHE.alloc(0, empty.as_mut()));
+                    // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
+                    before = unwrap_ok!(unsafe { PAGE_CACHE.alloc(0, empty.as_mut()) });
                 }
-                let after = unwrap_ok!(PAGE_CACHE.alloc(0, empty.as_mut()));
+                // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
+                let after = unwrap_ok!(unsafe { PAGE_CACHE.alloc(0, empty.as_mut()) });
                 drop(preempt_disable);
                 expect_eq!(after, if pin { before } else { before + 1 });
                 expect_eq!(PmmOptDelayReuse::Default, cow.should_delay_reuse_on_free());
@@ -585,9 +592,11 @@ mod vm_cow_pages_rs {
                         expect_false!(deferred.freed_list.list.is_empty());
                     }
                     preempt_disable.disable();
-                    before = unwrap_ok!(PAGE_CACHE.alloc(0, empty.as_mut()));
+                    // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
+                    before = unwrap_ok!(unsafe { PAGE_CACHE.alloc(0, empty.as_mut()) });
                 }
-                let after = unwrap_ok!(PAGE_CACHE.alloc(0, empty.as_mut()));
+                // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
+                let after = unwrap_ok!(unsafe { PAGE_CACHE.alloc(0, empty.as_mut()) });
                 drop(preempt_disable);
                 expect_eq!(after, if pin { before } else { before + 1 });
                 expect_eq!(PmmOptDelayReuse::Default, cow.should_delay_reuse_on_free());
@@ -641,9 +650,11 @@ mod vm_cow_pages_rs {
                     expect_eq!(PmmOptDelayReuse::Default, cow.should_delay_reuse_on_free());
 
                     preempt_disable.disable();
-                    before = unwrap_ok!(PAGE_CACHE.alloc(0, empty.as_mut()));
+                    // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
+                    before = unwrap_ok!(unsafe { PAGE_CACHE.alloc(0, empty.as_mut()) });
                 }
-                let after = unwrap_ok!(PAGE_CACHE.alloc(0, empty.as_mut()));
+                // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
+                let after = unwrap_ok!(unsafe { PAGE_CACHE.alloc(0, empty.as_mut()) });
                 drop(preempt_disable);
                 expect_eq!(after, if pin { before } else { before + 1 });
             }

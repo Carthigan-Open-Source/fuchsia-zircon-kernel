@@ -170,7 +170,8 @@ impl MessagePacket {
             user_iovecs = user_iovecs.element_offset(chunk);
         }
 
-        msg.buffer_chain_mut().free_unused_buffers();
+        // SAFETY: Called in non-interrupt, blockable thread context.
+        unsafe { msg.buffer_chain_mut().free_unused_buffers() };
         msg.data_size = message_size as u32;
         Ok(msg)
     }
@@ -314,7 +315,8 @@ impl MessagePacket {
 
         // MessagePackets lives *inside* a list of buffers. The first buffer holds the
         // MessagePacket object, followed by its handles (if any), and finally the payload data.
-        let mut chain = BufferChain::alloc(payload_offset + data_size)?;
+        // SAFETY: Called in non-interrupt, blockable thread context.
+        let mut chain = unsafe { BufferChain::alloc(payload_offset + data_size) }?;
         // SAFETY: `chain` is valid and pinned inside the first buffer.
         let mut chain_pin = unsafe { Pin::new_unchecked(chain.as_mut()) };
         debug_assert!(!chain_pin.is_empty());

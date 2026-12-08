@@ -6435,14 +6435,21 @@ impl VmCowPages {
 
     /// Allocates a single uninitialized page from the COW `PageCache` (or directly from the PMM if
     /// the page cache is not yet initialized).
-    fn cache_alloc_page(alloc_flags: u32) -> Result<VmPagePtr, Status> {
+    ///
+    /// # Safety
+    ///
+    /// Once `PAGE_CACHE_INITIALIZED` is `true`, caller must satisfy [`PageCache::allocate`]'s
+    /// contract.
+    unsafe fn cache_alloc_page(alloc_flags: u32) -> Result<VmPagePtr, Status> {
         if !PAGE_CACHE_INITIALIZED.load(Ordering::Acquire) {
             core::hint::cold_path();
             return pmm::node().alloc_page(alloc_flags);
         }
 
         stack_pin_init!(let list = PageList::new());
-        PAGE_CACHE.allocate(1, alloc_flags, list.as_mut())?;
+        // SAFETY: `VmCowPages::cache_alloc_page` is called only in non-interrupt thread context
+        // where blocking is allowed (never from interrupt context).
+        unsafe { PAGE_CACHE.allocate(1, alloc_flags, list.as_mut()) }?;
 
         let page = list.as_mut().list_mut().pop_front();
         debug_assert!(page.is_some());
@@ -6472,7 +6479,9 @@ impl VmCowPages {
         // SAFETY: The caller guarantees `list` contains valid, exclusively owned, non-loaned
         // allocated PMM pages that are not in any page queue.
         stack_pin_init!(let page_list = unsafe { PageList::from_list(list) });
-        PAGE_CACHE.free(page_list);
+        // SAFETY: `VmCowPages::cache_free_list` is called only in non-interrupt thread context
+        // where blocking is allowed (never from interrupt context).
+        unsafe { PAGE_CACHE.free(page_list) };
     }
 
     /// Frees a single page to the COW `PageCache` (or directly to the PMM if the page cache is
@@ -6492,7 +6501,9 @@ impl VmCowPages {
         stack_pin_init!(let list = PageList::new());
         // SAFETY: The caller guarantees `page` is not in any list.
         unsafe { list.as_mut().list_mut().push_back_raw(page.as_non_null()) };
-        PAGE_CACHE.free(list);
+        // SAFETY: `VmCowPages::cache_free_page` is called only in non-interrupt thread context
+        // where blocking is allowed (never from interrupt context).
+        unsafe { PAGE_CACHE.free(list) };
     }
 
     /// Helper for allocating a page for this VMO. The allocated page is not yet initialized, and
@@ -6523,7 +6534,8 @@ impl VmCowPages {
             return Ok(page);
         }
 
-        let res = Self::cache_alloc_page(self.pmm_alloc_flags());
+        // SAFETY: Called in non-interrupt, blockable thread context.
+        let res = unsafe { Self::cache_alloc_page(self.pmm_alloc_flags()) };
         if let Err(Status::SHOULD_WAIT) = res
             && let Some(req) = request
         {
@@ -7019,7 +7031,7 @@ fn initialize_page_cache(level: init::LkInitLevel) {
     assert!(level < init::LK_INIT_LEVEL_THREADING);
 
     const RESERVE_PAGES: usize = 64;
-    let cache = PageCache::new(RESERVE_PAGES).expect("PageCache::new failed");
+    let mut cache = PageCache::new(RESERVE_PAGES).expect("PageCache::new failed");
 
     if BootOptions::get().pmm_alloc_random_should_wait {
         cache.seed_random_should_wait();

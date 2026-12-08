@@ -240,13 +240,18 @@ counters::define_kcounter!(VM_MMU_SET_AF_FAIL, "vm.mmu.set_af_fail", Sum);
 static PAGE_CACHE: LazyInit<PageCache> = LazyInit::uninit();
 static PAGE_CACHE_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-fn cache_alloc_page() -> Result<VmPagePtr, Status> {
+/// # Safety
+///
+/// Once `PAGE_CACHE_INITIALIZED` is `true`, caller must satisfy [`PageCache::alloc`]'s contract.
+unsafe fn cache_alloc_page() -> Result<VmPagePtr, Status> {
     if !PAGE_CACHE_INITIALIZED.load(Ordering::Acquire) {
         return pmm::alloc_page(pmm::ALLOC_FLAG_ANY).map(|(page, _)| page);
     }
 
     stack_pin_init!(let page_list = PageList::new());
-    PAGE_CACHE.alloc(1, page_list.as_mut())?;
+    // SAFETY: Called from arm64 address-space mapping paths in non-interrupt thread context where
+    // blocking is allowed (never from interrupt context).
+    unsafe { PAGE_CACHE.alloc(1, page_list.as_mut()) }?;
 
     let page = page_list.as_mut().list_mut().pop_front();
     debug_assert!(page.is_some());
@@ -262,7 +267,9 @@ unsafe fn cache_free_pages(list: Pin<&mut PageList>) {
         // SAFETY: Caller guarantees every page in `list` is exclusively owned and freed once.
         unsafe { pmm::free_list(list.list_mut()) };
     } else {
-        PAGE_CACHE.free(list);
+        // SAFETY: Called from arm64 address-space teardown/unmap paths in non-interrupt thread
+        // context where blocking is allowed (never from interrupt context).
+        unsafe { PAGE_CACHE.free(list) };
     }
 }
 
@@ -278,7 +285,9 @@ unsafe fn cache_free_page(p: VmPagePtr) {
         // SAFETY: Caller guarantees `p` is unlinked from all other lists and exclusively owned.
         unsafe { list.as_mut().list_mut().push_back_raw(p.as_non_null()) };
 
-        PAGE_CACHE.free(list);
+        // SAFETY: Called from arm64 address-space teardown/unmap paths in non-interrupt thread
+        // context where blocking is allowed (never from interrupt context).
+        unsafe { PAGE_CACHE.free(list) };
     }
 }
 
@@ -1311,7 +1320,8 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         // The default is cache_alloc_page so test and explicitly call it to avoid any unnecessary
         // virtual functions.
         let result = match self.aspace.test_page_alloc_func {
-            None => cache_alloc_page(),
+            // SAFETY: Called from non-interrupt, blockable thread context.
+            None => unsafe { cache_alloc_page() },
             Some(paf) => test_alloc(paf),
         };
         if let Ok(page) = result {
