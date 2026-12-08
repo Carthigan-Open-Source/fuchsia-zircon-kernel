@@ -882,9 +882,10 @@ pub unsafe fn arch_dump_exception_context(context: &ArchExceptionContext) {
     let usp = frame.regs.sp as usize;
     if is_user_accessible(usp) {
         let mut buf = [0u8; 256];
-        // SAFETY: `buf` is a live local sized for the read; `usp` is a user address
-        // whose accessibility `arch_copy_from_user` checks, and a fault while reading
-        // it is reported rather than trapping.
+        // SAFETY: `buf` is a live local sized for the read with no other references. This
+        // function's contract guarantees `ConstructFirstThread` has completed and, since
+        // `usp` is user-accessible, that blocking is permitted with no spinlocks or
+        // lockdep-tracked locks held. `arch_copy_from_user` checks the user range itself.
         if unsafe {
             arch_copy_from_user(
                 buf.as_mut_ptr().cast::<core::ffi::c_void>(),

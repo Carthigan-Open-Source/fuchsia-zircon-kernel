@@ -6,15 +6,23 @@
 
 //! Fault-tolerant memory copying between user and kernel spaces for RISC-V 64.
 
-use super::vm::is_user_accessible_range;
-use crate::arch_rs::{FaultInfo, UserCopyCaptureFaultsError};
+use core::ffi::c_void;
+use core::mem::{align_of, offset_of, size_of};
+
 use zx_status::Status;
 use zx_types::zx_status_t;
 
-/// Bit in `data_fault_resume` to request fault capturing instead of immediate panic/trap.
+use super::thread::thread_arch;
+use super::vm::is_user_accessible_range;
+use crate::arch_rs::ops::num_spinlocks_held;
+use crate::arch_rs::{CopyContext, FaultInfo, UserCopyCaptureFaultsError};
+use crate::kernel::thread::current_get;
+
+/// Bit in `data_fault_resume` that makes the page fault handler return every fault to the copy
+/// instead of resolving it.
 pub(super) const RISCV_CAPTURE_USER_COPY_FAULTS_BIT: u64 = 1;
 
-/// Return value representation from `_riscv64_user_copy`.
+/// The return value of `_riscv64_user_copy` in `riscv64_user_copy.S`.
 #[repr(C)]
 struct Riscv64UserCopyRet {
     status: zx_status_t,
@@ -22,148 +30,192 @@ struct Riscv64UserCopyRet {
     pf_va: usize,
 }
 
-zr::static_assert!(core::mem::size_of::<Riscv64UserCopyRet>() == 16);
-zr::static_assert!(core::mem::align_of::<Riscv64UserCopyRet>() == 8);
-zr::static_assert!(core::mem::offset_of!(Riscv64UserCopyRet, status) == 0);
-zr::static_assert!(core::mem::offset_of!(Riscv64UserCopyRet, pf_flags) == 4);
-zr::static_assert!(core::mem::offset_of!(Riscv64UserCopyRet, pf_va) == 8);
+// `_riscv64_user_copy` returns the status in the low half of a0, the fault flags in the upper
+// half of a0 and the fault address in a1.
+zr::static_assert!(size_of::<Riscv64UserCopyRet>() == 16);
+zr::static_assert!(align_of::<Riscv64UserCopyRet>() == 8);
+zr::static_assert!(offset_of!(Riscv64UserCopyRet, status) == 0);
+zr::static_assert!(offset_of!(Riscv64UserCopyRet, pf_flags) == 4);
+zr::static_assert!(offset_of!(Riscv64UserCopyRet, pf_va) == 8);
 
 unsafe extern "C" {
+    /// The fault-handling memcpy in `riscv64_user_copy.S`.
+    ///
+    /// It stores its fault recovery PC, ORed with `capture_faults_mask`, in `*fault_return` for
+    /// the duration of the copy. With `RISCV_CAPTURE_USER_COPY_FAULTS_BIT` the returned struct
+    /// has `pf_flags` and `pf_va` filled out on fault; otherwise they are ignored.
     fn _riscv64_user_copy(
-        dst: *mut core::ffi::c_void,
-        src: *const core::ffi::c_void,
+        dst: *mut c_void,
+        src: *const c_void,
         len: usize,
         fault_return: *mut u64,
         capture_faults_mask: u64,
     ) -> Riscv64UserCopyRet;
 }
 
+/// Runs `_riscv64_user_copy` on the current thread, capturing faults if `capture_faults`.
+///
+/// # Safety
+///
+/// - `ConstructFirstThread` has completed, so `current_get()` is a live `Thread` whose
+///   `data_fault_resume` the copy can write.
+/// - The kernel side of the copy is valid for `len` bytes (initialized ones when it is `src`),
+///   with no live Rust references into it and no concurrent non-atomic Rust accesses to it.
+/// - The user side lies in the user half of the address space.
+/// - Unless `capture_faults`, the caller can block and holds no spinlock and no lock that lockdep
+///   tracks: a fault on the user side runs `page_fault_handler`.
 #[inline(always)]
-fn current_thread_data_fault_resume_ptr() -> *mut u64 {
-    let thread = crate::kernel::thread::current_get();
-    // SAFETY: `current_get()` returns this CPU's running thread, and `thread_arch`
-    // only offsets the pointer; taking a field address reads nothing.
-    unsafe {
-        let arch = super::thread::thread_arch(thread.cast());
-        core::ptr::addr_of_mut!((*arch).data_fault_resume)
-    }
+unsafe fn riscv64_user_copy(
+    dst: *mut c_void,
+    src: *const c_void,
+    len: usize,
+    capture_faults: bool,
+) -> Riscv64UserCopyRet {
+    // The fault handler strips only this bit from `data_fault_resume`, so no other bit may reach
+    // the copy's mask.
+    let capture_faults_mask = if capture_faults { RISCV_CAPTURE_USER_COPY_FAULTS_BIT } else { 0 };
+    // SAFETY: The caller guarantees `ConstructFirstThread` has completed, so `current_get()` is a
+    // live `Thread`, and taking the field's address reads nothing.
+    let data_fault_resume =
+        unsafe { &raw mut (*thread_arch(current_get().cast())).data_fault_resume };
+    // SAFETY: The caller guarantees the kernel buffer and the user range, and `data_fault_resume`
+    // is the current thread's. A fault on the user side either resumes at the copy's fault label
+    // with the fault captured, or runs `page_fault_handler`, which the caller guarantees may block
+    // when not capturing.
+    unsafe { _riscv64_user_copy(dst, src, len, data_fault_resume, capture_faults_mask) }
 }
 
-/// Copy memory from user space (`src`) to kernel space (`dst`).
+/// Turns a capturing copy's result into the capture-faults API's.
+///
+/// `_riscv64_user_copy` returns `ZX_ERR_INVALID_ARGS` only from its fault label, where the fault
+/// handler has filled in the fault address and flags.
+#[inline(always)]
+fn capture_faults_result(ret: Riscv64UserCopyRet) -> Result<(), UserCopyCaptureFaultsError> {
+    if ret.status == Status::INVALID_ARGS.into_raw() {
+        core::hint::cold_path();
+        return Err(UserCopyCaptureFaultsError {
+            status: Status::INVALID_ARGS,
+            fault_info: Some(FaultInfo { pf_va: ret.pf_va, pf_flags: ret.pf_flags }),
+        });
+    }
+    Status::ok(ret.status).map_err(UserCopyCaptureFaultsError::from)
+}
+
+/// Copies `len` bytes from user memory at `src` into kernel memory at `dst`.
+///
+/// Returns `Status::INVALID_ARGS` if `src` is not a user range or the copy faults. Changes to the
+/// return value are observable by user-space.
 ///
 /// # Safety
-/// `dst` must be valid for writes of `len` bytes. `src` is user-supplied and is
-/// only required to be a user-half address: a fault while reading it is caught
-/// and reported as an error rather than trapping.
+///
+/// `ConstructFirstThread` has completed, and `dst` is valid for writes of `len` bytes with no live
+/// Rust references into it and no concurrent non-atomic Rust accesses to it. The caller must be
+/// able to block, and must hold no spinlock and no lock that lockdep tracks: a page fault on `src`
+/// may block.
 pub unsafe fn arch_copy_from_user(
-    dst: *mut core::ffi::c_void,
-    src: *const core::ffi::c_void,
+    dst: *mut c_void,
+    src: *const c_void,
     len: usize,
 ) -> Result<(), Status> {
-    if !is_user_accessible_range(src as usize, len) {
+    // The assembly code just does memcpy with fault handling. This is the security check that an
+    // address from the user is actually a valid userspace address so users can't access kernel
+    // memory.
+    if !is_user_accessible_range(src.addr(), len) {
+        core::hint::cold_path();
         return Err(Status::INVALID_ARGS);
     }
-    let fault_resume_ptr = current_thread_data_fault_resume_ptr();
-    // SAFETY: the range was just checked to lie entirely in the user half of the
-    // address space, and `fault_resume_ptr` points at the current thread's
-    // `data_fault_resume` field, which `_riscv64_user_copy` uses to install and
-    // restore its fault handler. A fault on the user side unwinds through that
-    // handler rather than trapping.
-    let ret = unsafe { _riscv64_user_copy(dst, src, len, fault_resume_ptr, 0) };
-    Status::ok(ret.status)
+
+    // SAFETY: The caller guarantees the thread, `dst` and the blocking context, and `{src, len}`
+    // lies in the user half.
+    Status::ok(unsafe { riscv64_user_copy(dst, src, len, false) }.status)
 }
 
-/// Copy memory from kernel space (`src`) to user space (`dst`).
+/// Copies `len` bytes from kernel memory at `src` into user memory at `dst`.
+///
+/// Returns `Status::INVALID_ARGS` if `dst` is not a user range or the copy faults. Changes to the
+/// return value are observable by user-space.
 ///
 /// # Safety
-/// `src` must be valid for reads of `len` bytes. `dst` is user-supplied and is
-/// only required to be a user-half address: a fault while writing it is caught
-/// and reported as an error rather than trapping.
+///
+/// `ConstructFirstThread` has completed, and `src` is valid for reads of `len` initialized bytes
+/// with no live `&mut` references into it and no concurrent non-atomic Rust writes to it. The
+/// caller must be able to block, and must hold no spinlock and no lock that lockdep tracks: a page
+/// fault on `dst` may block.
 pub unsafe fn arch_copy_to_user(
-    dst: *mut core::ffi::c_void,
-    src: *const core::ffi::c_void,
+    dst: *mut c_void,
+    src: *const c_void,
     len: usize,
 ) -> Result<(), Status> {
-    if !is_user_accessible_range(dst as usize, len) {
+    if !is_user_accessible_range(dst.addr(), len) {
+        core::hint::cold_path();
         return Err(Status::INVALID_ARGS);
     }
-    let fault_resume_ptr = current_thread_data_fault_resume_ptr();
-    // SAFETY: the range was just checked to lie entirely in the user half of the
-    // address space, and `fault_resume_ptr` points at the current thread's
-    // `data_fault_resume` field, which `_riscv64_user_copy` uses to install and
-    // restore its fault handler. A fault on the user side unwinds through that
-    // handler rather than trapping.
-    let ret = unsafe { _riscv64_user_copy(dst, src, len, fault_resume_ptr, 0) };
-    Status::ok(ret.status)
+
+    // SAFETY: The caller guarantees the thread, `src` and the blocking context, and `{dst, len}`
+    // lies in the user half.
+    Status::ok(unsafe { riscv64_user_copy(dst, src, len, false) }.status)
 }
 
-/// Copies `len` bytes between user and kernel space, capturing any page faults.
-pub fn user_copy_capture_faults(
-    dst: *mut core::ffi::c_void,
-    src: *const core::ffi::c_void,
-    len: usize,
-    check_addr: usize,
-) -> Result<(), UserCopyCaptureFaultsError> {
-    if !is_user_accessible_range(check_addr, len) {
-        return Err(UserCopyCaptureFaultsError { status: Status::INVALID_ARGS, fault_info: None });
-    }
-    let fault_resume_ptr = current_thread_data_fault_resume_ptr();
-    // SAFETY: the range was just checked to lie entirely in the user half of the
-    // address space, and `fault_resume_ptr` points at the current thread's
-    // `data_fault_resume` field, which `_riscv64_user_copy` uses to install and
-    // restore its fault handler. A fault on the user side unwinds through that
-    // handler rather than trapping.
-    let ret = unsafe {
-        _riscv64_user_copy(dst, src, len, fault_resume_ptr, RISCV_CAPTURE_USER_COPY_FAULTS_BIT)
-    };
-    if let Err(status) = Status::ok(ret.status) {
-        let fault_info = if ret.pf_va != 0 || ret.pf_flags != 0 {
-            Some(FaultInfo { pf_va: ret.pf_va, pf_flags: ret.pf_flags })
-        } else {
-            None
-        };
-        Err(UserCopyCaptureFaultsError { status, fault_info })
-    } else {
-        Ok(())
-    }
-}
-
-/// Copies `len` bytes from user memory at `src` into kernel memory at `dst`, capturing any page
-/// faults.
+/// Copies `len` bytes from user memory at `src` into kernel memory at `dst`, returning any fault
+/// instead of resolving it.
+///
+/// RISC-V has no separate access faults, so every fault is captured whatever `context` says. The
+/// error carries fault information only if the copy faulted.
 ///
 /// # Safety
-/// Caller must ensure `dst` points to at least `len` bytes of valid memory
-/// and `src` is a user pointer.
+///
+/// `ConstructFirstThread` has completed, `dst` is valid for writes of `len` bytes with no live Rust
+/// references into it and no concurrent non-atomic Rust accesses to it, and the caller holds no
+/// spinlock unless `context` is `CopyContext::BlockingNotAllowed`.
 pub unsafe fn arch_copy_from_user_capture_faults(
-    dst: *mut core::ffi::c_void,
-    src: *const core::ffi::c_void,
+    dst: *mut c_void,
+    src: *const c_void,
     len: usize,
-    context: crate::arch_rs::CopyContext,
+    context: CopyContext,
 ) -> Result<(), UserCopyCaptureFaultsError> {
-    debug_assert!(
-        crate::arch_rs::ops::num_spinlocks_held() == 0
-            || context == crate::arch_rs::CopyContext::BlockingNotAllowed
-    );
-    user_copy_capture_faults(dst, src, len, src as usize)
+    // Ensure that the calling thread is either holding no spinlocks, or has correctly specified a
+    // non-blocking copy context.
+    debug_assert!(num_spinlocks_held() == 0 || context == CopyContext::BlockingNotAllowed);
+
+    if !is_user_accessible_range(src.addr(), len) {
+        core::hint::cold_path();
+        return Err(Status::INVALID_ARGS.into());
+    }
+
+    // SAFETY: The caller guarantees the thread and `dst`, `{src, len}` lies in the user half, and
+    // the copy captures every fault, so it never blocks.
+    capture_faults_result(unsafe { riscv64_user_copy(dst, src, len, true) })
 }
 
-/// Copies `len` bytes from kernel memory at `src` into user memory at `dst`, capturing any page
-/// faults.
+/// Copies `len` bytes from kernel memory at `src` into user memory at `dst`, returning any fault
+/// instead of resolving it.
+///
+/// RISC-V has no separate access faults, so every fault is captured whatever `context` says. The
+/// error carries fault information only if the copy faulted.
 ///
 /// # Safety
-/// Caller must ensure `src` points to at least `len` bytes of valid memory
-/// and `dst` is a user pointer.
+///
+/// `ConstructFirstThread` has completed, `src` is valid for reads of `len` initialized bytes with
+/// no live `&mut` references into it and no concurrent non-atomic Rust writes to it, and the caller
+/// holds no spinlock unless `context` is `CopyContext::BlockingNotAllowed`.
 pub unsafe fn arch_copy_to_user_capture_faults(
-    dst: *mut core::ffi::c_void,
-    src: *const core::ffi::c_void,
+    dst: *mut c_void,
+    src: *const c_void,
     len: usize,
-    context: crate::arch_rs::CopyContext,
+    context: CopyContext,
 ) -> Result<(), UserCopyCaptureFaultsError> {
-    debug_assert!(
-        crate::arch_rs::ops::num_spinlocks_held() == 0
-            || context == crate::arch_rs::CopyContext::BlockingNotAllowed
-    );
-    user_copy_capture_faults(dst, src, len, dst as usize)
+    // Ensure that the calling thread is either holding no spinlocks, or has correctly specified a
+    // non-blocking copy context.
+    debug_assert!(num_spinlocks_held() == 0 || context == CopyContext::BlockingNotAllowed);
+
+    if !is_user_accessible_range(dst.addr(), len) {
+        core::hint::cold_path();
+        return Err(Status::INVALID_ARGS.into());
+    }
+
+    // SAFETY: The caller guarantees the thread and `src`, `{dst, len}` lies in the user half, and
+    // the copy captures every fault, so it never blocks.
+    capture_faults_result(unsafe { riscv64_user_copy(dst, src, len, true) })
 }
 
 #[cfg(ktest)]
