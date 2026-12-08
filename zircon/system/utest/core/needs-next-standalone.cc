@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <lib/boot-options/boot-options.h>
 #include <lib/standalone-test/standalone.h>
 
 #include "needs-next.h"

@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <lib/boot-options/boot-options.h>
 #include <lib/fit/defer.h>
 #include <lib/standalone-test/standalone.h>
 #include <lib/zx/channel.h>
@@ -758,7 +757,7 @@ void SetAndWakeFutex(std::atomic<zx_futex_t>& futex) {
 //   kernel.lockup-detector.fair-starvation-threshold-ms=<nonzero>
 //   kernel.lockup-detector.fair-starvation-exception=true
 TEST(SchedulerProfileTest, FairStarvationRaisesPolicyException) {
-  const BootOptions& boot_options = standalone::GetBootOptions();
+  const standalone::BootOptions& boot_options = standalone::GetBootOptions();
   if (boot_options.lockup_detector_fair_starvation_threshold_ms == 0 ||
       !boot_options.lockup_detector_fair_starvation_exception ||
       boot_options.lockup_detector_heartbeat_period_ms == 0) {
@@ -905,7 +904,7 @@ TEST(SchedulerProfileTest, FairStarvationRaisesPolicyException) {
 //   kernel.lockup-detector.fair-starvation-exception=true
 //   kernel.lockup-detector.fair-starvation-relief-ms=<nonzero>
 void FairStarvationReliefCoolDown(zx_duration_t spinner_period) {
-  const BootOptions& boot_options = standalone::GetBootOptions();
+  const standalone::BootOptions& boot_options = standalone::GetBootOptions();
   if (boot_options.lockup_detector_fair_starvation_threshold_ms == 0 ||
       !boot_options.lockup_detector_fair_starvation_exception ||
       boot_options.lockup_detector_fair_starvation_relief_ms == 0 ||

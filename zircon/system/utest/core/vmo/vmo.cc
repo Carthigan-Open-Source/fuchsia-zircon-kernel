@@ -5,7 +5,6 @@
 #include <ctype.h>
 #include <inttypes.h>
 #include <lib/arch/intrin.h>
-#include <lib/boot-options/boot-options.h>
 #include <lib/fit/defer.h>
 #include <lib/fzl/memory-probe.h>
 #include <lib/maybe-standalone-test/maybe-standalone.h>
@@ -908,15 +907,15 @@ TEST(VmoTestCase, PhysicalVmoInvalidInitialSize) {
   zx_paddr_t mmio_base;
   size_t mmio_size;
   {
-    const BootOptions *boot_options = maybe_standalone::GetBootOptions();
+    const standalone::BootOptions *boot_options = maybe_standalone::GetBootOptions();
     if (!boot_options || !boot_options->test_ram_reserve) {
       printf("Ram reservation not available, skipping\n");
       return;
     }
-    const RamReservation ram = boot_options->test_ram_reserve.to_std().value();
+    const standalone::RamReservation ram = boot_options->test_ram_reserve.value();
     // The kernel should have filled in the value by now.
     ASSERT_TRUE(ram.paddr);
-    mmio_base = *ram.paddr.to_std();
+    mmio_base = *ram.paddr;
     mmio_size = ram.size;
   }
 
@@ -946,15 +945,15 @@ TEST(VmoTestCase, PhysicalVmoOobMapping) {
   zx_paddr_t mmio_base;
   size_t mmio_size;
   {
-    const BootOptions *boot_options = maybe_standalone::GetBootOptions();
+    const standalone::BootOptions *boot_options = maybe_standalone::GetBootOptions();
     if (!boot_options || !boot_options->test_ram_reserve) {
       printf("Ram reservation not available, skipping\n");
       return;
     }
-    const RamReservation ram = boot_options->test_ram_reserve.to_std().value();
+    const standalone::RamReservation ram = boot_options->test_ram_reserve.value();
     // The kernel should have filled in the value by now.
     ASSERT_TRUE(ram.paddr);
-    mmio_base = *ram.paddr.to_std();
+    mmio_base = *ram.paddr;
     mmio_size = fbl::round_up(ram.size, static_cast<size_t>(zx_system_get_page_size()));
   }
 

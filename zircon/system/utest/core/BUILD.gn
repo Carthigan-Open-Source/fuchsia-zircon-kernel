@@ -254,7 +254,6 @@ if (is_fuchsia) {
     deps = [
       ":needs-next",
       "//src/zircon/testing/standalone-test",
-      "//zircon/kernel/lib/boot-options",
       "//zircon/system/ulib/zxtest",
     ]
 

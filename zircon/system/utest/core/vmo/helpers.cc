@@ -4,7 +4,6 @@
 
 #include "helpers.h"
 
-#include <lib/boot-options/boot-options.h>
 #include <lib/maybe-standalone-test/maybe-standalone.h>
 #include <lib/zx/result.h>
 #include <lib/zx/vmo.h>
@@ -36,16 +35,18 @@ zx::result<PhysVmo> GetTestPhysVmo(size_t size) {
   // the mmio resource, but _don't_ have any reserved RAM, it should be
   // considered a test error.
 
-  RamReservation ram;
-  const BootOptions* boot_options = maybe_standalone::GetBootOptions();
+  const standalone::BootOptions* boot_options = maybe_standalone::GetBootOptions();
   EXPECT_TRUE(boot_options->test_ram_reserve);
-  ram = boot_options->test_ram_reserve.to_std().value();
+  if (!boot_options->test_ram_reserve) {
+    return zx::error_result(ZX_ERR_NO_RESOURCES);
+  }
+  const standalone::RamReservation ram = boot_options->test_ram_reserve.value();
   EXPECT_TRUE(ram.paddr);
   if (!ram.paddr) {
     return zx::error_result(ZX_ERR_NO_RESOURCES);
   }
 
-  PhysVmo ret = {.addr = *ram.paddr.to_std(), .size = ram.size};
+  PhysVmo ret = {.addr = *ram.paddr, .size = ram.size};
   if (size > 0) {
     if (size > ret.size) {
       return zx::error_result(ZX_ERR_INVALID_ARGS);

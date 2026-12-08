@@ -181,7 +181,6 @@ rustc_library("boot-options-rs") {
     "//src/lib/zr",
     "//zircon/system/ulib/uart:uart-rs",
   ]
-  link_deps = [ ":boot-options" ]
   proc_macro_deps = [ "macro:boot-options-macro" ]
 
   features = []
@@ -190,6 +189,7 @@ rustc_library("boot-options-rs") {
   # proper.
   if (toolchain_environment == "kernel") {
     features += [ "kernel" ]
+    link_deps = [ ":boot-options" ]
   }
 
   # On the host, BootOptions is serializable.
