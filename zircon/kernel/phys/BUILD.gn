@@ -21,9 +21,6 @@ declare_args() {
   all_cpu_phys_boot_tests = false
 }
 
-arch_phys = "//zircon/kernel/arch/$zircon_cpu/phys"
-not_needed([ "arch_phys" ])  # Not used in all toolchains.
-
 if (current_toolchain == default_toolchain) {
   # Default toolchain (current_cpu == "") just defines the phys environment.
   foreach(cpu, standard_fuchsia_cpus) {
@@ -162,7 +159,7 @@ config("includes") {
 
 group("tests") {
   testonly = true
-  deps = [ "boot-shim:tests" ]
+  deps = [ "bin:tests" ]
   if (build_info_product != "bringup") {
     # The following target includes tests that cannot be run on the bringup
     # product.

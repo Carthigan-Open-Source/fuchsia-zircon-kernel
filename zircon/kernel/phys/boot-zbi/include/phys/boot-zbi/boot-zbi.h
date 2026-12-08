@@ -47,7 +47,7 @@ class BootZbi {
   BootZbi(BootZbi&&) = default;
   BootZbi& operator=(BootZbi&&) = default;
 
-  // These are overridden in FixedAddressBootZbi (see x86/phys/boot-shim).
+  // These are overridden in FixedAddressBootZbi (see phys/bin/linux-x86-boot-shim).
   bool Relocating() const { return false; }
   bool MustRelocateDataZbi() const { return false; }
 

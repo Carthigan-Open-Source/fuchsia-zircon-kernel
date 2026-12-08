@@ -533,7 +533,7 @@ if (current_toolchain == default_toolchain) {
   #
   template("boot_shim_zbi_test") {
     zbi_test("boot-shim-$target_name") {
-      qemu_kernel = "//zircon/kernel/arch/$zircon_cpu/phys/boot-shim:linux-$zircon_cpu-boot-shim($phys_toolchain)"
+      qemu_kernel = "//zircon/kernel/phys/bin/linux-$zircon_cpu-boot-shim($phys_toolchain)"
 
       environments = [ qemu_env ]
       if (current_cpu == "x64") {

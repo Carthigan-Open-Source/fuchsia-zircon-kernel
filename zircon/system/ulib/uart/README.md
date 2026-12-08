@@ -167,7 +167,7 @@ Once this is proven to work, you should be ready to move on either to building
 a [boot shim] or to booting Zircon directly.
 
 [phys]: ../../../kernel/phys
-[boot shim]: ../../../kernel/phys/boot-shim
+[boot shim]: ../../../kernel/phys/bin
 [`lib/arch`]: ../../../kernel/lib/arch
 [`hwreg`]: ../../../system/ulib/hwreg
 [`zxtest`]: ../../../system/ulib/zxtest

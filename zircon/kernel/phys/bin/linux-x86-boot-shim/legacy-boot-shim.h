@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#ifndef ZIRCON_KERNEL_ARCH_X86_PHYS_BOOT_SHIM_LEGACY_BOOT_SHIM_H_
-#define ZIRCON_KERNEL_ARCH_X86_PHYS_BOOT_SHIM_LEGACY_BOOT_SHIM_H_
+#ifndef ZIRCON_KERNEL_PHYS_BIN_LINUX_X86_BOOT_SHIM_LEGACY_BOOT_SHIM_H_
+#define ZIRCON_KERNEL_PHYS_BIN_LINUX_X86_BOOT_SHIM_LEGACY_BOOT_SHIM_H_
 
 #include <lib/boot-shim/acpi.h>
 #include <lib/boot-shim/boot-shim.h>
@@ -69,4 +69,4 @@ class LegacyBootShim : public LegacyBootShimBase {
   InputZbi input_zbi_;
 };
 
-#endif  // ZIRCON_KERNEL_ARCH_X86_PHYS_BOOT_SHIM_LEGACY_BOOT_SHIM_H_
+#endif  // ZIRCON_KERNEL_PHYS_BIN_LINUX_X86_BOOT_SHIM_LEGACY_BOOT_SHIM_H_

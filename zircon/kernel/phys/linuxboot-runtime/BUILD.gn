@@ -13,7 +13,7 @@ import("//zircon/kernel/phys/phys_executable.gni")
 library_headers("headers.x86") {
   visibility = [
     "./*",
-    "//zircon/kernel/arch/x86/phys/boot-shim:*",
+    "//zircon/kernel/phys/bin/linux-x86-boot-shim:*",
   ]
 
   headers = [ "phys/linuxboot-runtime/x86/legacy-boot.h" ]

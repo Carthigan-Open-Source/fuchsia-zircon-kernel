@@ -4,16 +4,12 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/images/args.gni")
-import("//build/toolchain/toolchain_environment.gni")
+import("//zircon/kernel/phys/qemu.gni")
 import("//zircon/kernel/phys/shim_executable.gni")
 
-group("boot-shim") {
-  deps = [ ":linux-riscv64-boot-shim" ]
-}
+shim_executable("linux-arm64-boot-shim") {
+  sources = [ "main.cc" ]
 
-shim_executable("linux-riscv64-boot-shim") {
-  sources = [ "linux-riscv64-boot-shim.cc" ]
   deps = [
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/libc",
@@ -29,4 +25,5 @@ shim_executable("linux-riscv64-boot-shim") {
 
 group("tests") {
   testonly = true
+  deps = []
 }

@@ -21,13 +21,6 @@ legacy_shims = [
   },
 ]
 
-group("boot-shim") {
-  deps = []
-  foreach(shim, legacy_shims) {
-    deps += [ ":${shim.name}" ]
-  }
-}
-
 if (toolchain_environment == "kernel.phys") {
   source_set("legacy-boot-shim") {
     public = [ "legacy-boot-shim.h" ]
@@ -68,7 +61,7 @@ if (toolchain_environment == "kernel.phys") {
       if (qemu.name == shim.format &&
           toolchain_variant.base == qemu.environment) {
         shim_executable(shim.name) {
-          sources = [ "linux-x86-boot-shim.cc" ]
+          sources = [ "main.cc" ]
           deps = [
             ":legacy-boot-shim",
             "//zircon/kernel/phys/linuxboot-runtime",
