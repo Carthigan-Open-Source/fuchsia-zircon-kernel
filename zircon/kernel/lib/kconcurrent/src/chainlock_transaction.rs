@@ -287,7 +287,8 @@ unsafe impl TransactionHooks for KernelTransactionHooks {
         timer_current_mono_ticks().0
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn on_finalized(contention_start_ticks: i64, callsite_info: CallsiteInfo) {
         record_finalized_contention(contention_start_ticks, callsite_info, || {
             assert!(ints_disabled());
@@ -301,13 +302,15 @@ unsafe impl TransactionHooks for KernelTransactionHooks {
         });
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn on_backoff(transaction: &ChainLockTransaction) {
         CHAINLOCK_BACKOFFS.add(1);
         CHAINLOCK_BACKOFFS_MAX.max(transaction.backoff_count() as i64);
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn record_backoff_or_retry(
         transaction: &ChainLockTransaction,
         observed_token: Token,
@@ -381,7 +384,8 @@ unsafe fn notify_contenders(mut wake_mask: u32) {
 
 /// Waits for the observed contention to be resolved on the given `percpu` that was latched before
 /// IRQ/preemption state was restored during relax.
-#[inline]
+#[cold]
+#[inline(never)]
 fn wait_for_conflict_resolution(transaction: &ChainLockTransaction, percpu: &PerCpu) {
     let conflict_id = transaction.extra().get();
     if conflict_id != 0 {
@@ -413,10 +417,19 @@ pub struct NoIrqSaveStateSaver {
 zr::static_assert!(size_of::<NoIrqSaveStateSaver>() == 1);
 zr::static_assert!(align_of::<NoIrqSaveStateSaver>() == 1);
 
-impl StateSaver<ChainLockTransaction> for NoIrqSaveStateSaver {
-    #[inline]
-    fn relax(&mut self, transaction: &ChainLockTransaction) {
+impl NoIrqSaveStateSaver {
+    /// Out-of-line relax implementation.
+    #[cold]
+    #[inline(never)]
+    fn relax_cold(transaction: &ChainLockTransaction) {
         wait_for_conflict_resolution(transaction, PerCpu::get_current());
+    }
+}
+
+impl StateSaver<ChainLockTransaction> for NoIrqSaveStateSaver {
+    #[inline(always)]
+    fn relax(&mut self, transaction: &ChainLockTransaction) {
+        Self::relax_cold(transaction);
     }
 }
 
@@ -448,6 +461,45 @@ impl IrqSaveStateSaver {
     fn new() -> Self {
         Self { interrupt_state: arch_interrupt_save(), _not_send: PhantomData }
     }
+
+    /// Out-of-line relax implementation. Takes and returns `InterruptSavedState` by value so
+    /// callers do not take the address of their state saver onto the stack or SafeStack.
+    #[cold]
+    #[inline(never)]
+    fn relax_cold(
+        interrupt_state: InterruptSavedState,
+        transaction: &ChainLockTransaction,
+    ) -> InterruptSavedState {
+        assert!(ints_disabled(), "ChainLockTransaction accessed with interrupts enabled");
+        assert!(
+            ChainLockTransaction::active() == Some(NonNull::from(transaction)),
+            "ChainLockTransaction::relax: transaction is not active"
+        );
+        // Must be latched before enabling interrupts so that the correct contention state is
+        // monitored, even if the thread migrates during relax.
+        let percpu = PerCpu::get_current();
+
+        // SAFETY: `ints_disabled()` and `ChainLockTransaction::active() == Some(transaction)` were
+        // both asserted above (so `transaction` is the active transaction on this CPU with no risk
+        // of IRQ preemption or CPU migration), and no `ChainLockTransactionToken` for `transaction`
+        // is used between here and `register()` below.
+        unsafe {
+            transaction.unregister();
+        }
+        arch_interrupt_restore(interrupt_state);
+
+        wait_for_conflict_resolution(transaction, percpu);
+
+        let interrupt_state = arch_interrupt_save();
+        // SAFETY: `ints_disabled()` and `ChainLockTransaction::active() == Some(transaction)` were
+        // asserted above prior to `unregister()`, so by `PerCpu::active_cl_transaction`'s
+        // `# Safety-usable invariant`, `transaction`'s owner upholds the stack-pinning invariant
+        // while registered. Interrupts are disabled by `arch_interrupt_save()` above
+        // (`register_active` asserts no other transaction is active), and the returned token is
+        // immediately discarded.
+        let _ = unsafe { transaction.register() };
+        interrupt_state
+    }
 }
 
 impl Drop for IrqSaveStateSaver {
@@ -458,29 +510,9 @@ impl Drop for IrqSaveStateSaver {
 }
 
 impl StateSaver<ChainLockTransaction> for IrqSaveStateSaver {
-    #[inline]
+    #[inline(always)]
     fn relax(&mut self, transaction: &ChainLockTransaction) {
-        assert_eq!(ChainLockTransaction::active(), Some(NonNull::from(transaction)));
-        // Must be latched before enabling interrupts so that the correct contention state is
-        // monitored, even if the thread migrates during relax.
-        let percpu = PerCpu::get_current();
-
-        // SAFETY: `assert_eq!` above verified that `transaction` is currently the active
-        // transaction on this CPU, and no `ChainLockTransactionToken` is used while `transaction`
-        // is unregistered between here and `register()` below.
-        unsafe {
-            transaction.unregister();
-        }
-        arch_interrupt_restore(self.interrupt_state);
-
-        wait_for_conflict_resolution(transaction, percpu);
-
-        self.interrupt_state = arch_interrupt_save();
-        // SAFETY: `transaction` was verified above to have been registered as the active
-        // transaction prior to `unregister()` (so its caller upholds the stack-pinning invariant
-        // for the duration of the transaction), interrupts are disabled by `arch_interrupt_save()`
-        // above, and no transaction is currently registered on this CPU.
-        let _ = unsafe { transaction.register() };
+        self.interrupt_state = Self::relax_cold(self.interrupt_state, transaction);
     }
 }
 
@@ -496,8 +528,10 @@ impl StateOption<ChainLockTransaction> for IrqSave {
 /// State saver for [`PreemptDisable`].
 #[repr(C)]
 pub struct PreemptDisableStateSaver {
-    // Safety invariant: Holds the interrupt state saved when interrupts were disabled by this
-    // saver (or most recently re-saved after `relax`), while preemption is also disabled.
+    // Safety invariant: `self` is `!Send` (via `_not_send`), owns one still-unmatched
+    // `preempt_disable()` on the creating thread (never minting a `PreemptDisabledToken`), and
+    // holds the `InterruptSavedState` saved when interrupts were disabled by `Self::new` (or most
+    // recently re-saved by `Self::relax_cold`).
     interrupt_state: InterruptSavedState,
     _not_send: PhantomData<*mut ()>,
 }
@@ -513,48 +547,84 @@ impl PreemptDisableStateSaver {
         let interrupt_state = arch_interrupt_save();
         Self { interrupt_state, _not_send: PhantomData }
     }
+
+    /// Out-of-line relax implementation. Takes and returns `InterruptSavedState` by value so
+    /// callers do not take the address of their state saver onto the stack or SafeStack.
+    ///
+    /// # Safety
+    ///
+    /// The caller must own a prior, still-unmatched [`preempt_disable`] on the current thread
+    /// paired with `interrupt_state` that has not minted any live `PreemptDisabledToken`, so
+    /// calling [`preempt_reenable`] pairs with that disable and cannot drop preemption to enabled
+    /// while any `PreemptDisabledToken` is live. Kernel builds compile with `-Cpanic=abort`, so a
+    /// panic between `preempt_reenable()` and `preempt_disable()` cannot unwind into the caller's
+    /// `Drop`. On return, preemption and interrupts are disabled again (re-establishing the
+    /// caller's unmatched [`preempt_disable`] and returning the newly saved interrupt state).
+    #[cold]
+    #[inline(never)]
+    unsafe fn relax_cold(
+        interrupt_state: InterruptSavedState,
+        transaction: &ChainLockTransaction,
+    ) -> InterruptSavedState {
+        assert!(ints_disabled(), "ChainLockTransaction accessed with interrupts enabled");
+        assert!(
+            ChainLockTransaction::active() == Some(NonNull::from(transaction)),
+            "ChainLockTransaction::relax: transaction is not active"
+        );
+        // Must be latched before enabling interrupts/preemption so that the correct contention
+        // state is monitored, even if the thread migrates during relax.
+        let percpu = PerCpu::get_current();
+
+        // SAFETY: `ints_disabled()` and `ChainLockTransaction::active() == Some(transaction)` were
+        // both asserted above (so `transaction` is the active transaction on this CPU with no risk
+        // of IRQ preemption or CPU migration), and no `ChainLockTransactionToken` for `transaction`
+        // is used between here and `register()` below.
+        unsafe {
+            transaction.unregister();
+        }
+        arch_interrupt_restore(interrupt_state);
+        // SAFETY: By `# Safety`, the caller owns a prior, still-unmatched `preempt_disable()` on
+        // the current thread that has not minted any live `PreemptDisabledToken`, so this call
+        // pairs with it and cannot drop preemption to enabled while any token is live. Kernel
+        // builds use `-Cpanic=abort` (so no unwind can reach the caller's `Drop`), and
+        // `preempt_disable()` below re-establishes the caller's unmatched disable before returning.
+        unsafe { preempt_reenable() };
+
+        wait_for_conflict_resolution(transaction, percpu);
+
+        preempt_disable();
+        let interrupt_state = arch_interrupt_save();
+        // SAFETY: `ints_disabled()` and `ChainLockTransaction::active() == Some(transaction)` were
+        // asserted above prior to `unregister()`, so by `PerCpu::active_cl_transaction`'s
+        // `# Safety-usable invariant`, `transaction`'s owner upholds the stack-pinning invariant
+        // while registered. Interrupts are disabled by `arch_interrupt_save()` above
+        // (`register_active` asserts no other transaction is active), and the returned token is
+        // immediately discarded.
+        let _ = unsafe { transaction.register() };
+        interrupt_state
+    }
 }
 
 impl Drop for PreemptDisableStateSaver {
     #[inline(always)]
     fn drop(&mut self) {
         arch_interrupt_restore(self.interrupt_state);
-        // SAFETY: This matches the `preempt_disable()` in `Self::new` (or the one re-taken at the
-        // end of `relax`), which is still unmatched, and this saver never mints a
+        // SAFETY: By `PreemptDisableStateSaver`'s safety invariant, `self` is `!Send` on the
+        // creating thread, owns one still-unmatched `preempt_disable()`, and never mints a
         // `PreemptDisabledToken`.
         unsafe { preempt_reenable() };
     }
 }
 
 impl StateSaver<ChainLockTransaction> for PreemptDisableStateSaver {
-    #[inline]
+    #[inline(always)]
     fn relax(&mut self, transaction: &ChainLockTransaction) {
-        assert_eq!(ChainLockTransaction::active(), Some(NonNull::from(transaction)));
-        // Must be latched before enabling interrupts/preemption so that the correct contention
-        // state is monitored, even if the thread migrates during relax.
-        let percpu = PerCpu::get_current();
-
-        // SAFETY: `assert_eq!` above verified that `transaction` is currently the active
-        // transaction on this CPU, and no `ChainLockTransactionToken` is used while `transaction`
-        // is unregistered between here and `register()` below.
-        unsafe {
-            transaction.unregister();
-        }
-        arch_interrupt_restore(self.interrupt_state);
-        // SAFETY: This matches the saver's own still-unmatched `preempt_disable()`, and the
-        // transaction was unregistered above, so no `PreemptDisabledToken` derived from it can be
-        // live while preemption is enabled; `preempt_disable()` below re-establishes the state.
-        unsafe { preempt_reenable() };
-
-        wait_for_conflict_resolution(transaction, percpu);
-
-        preempt_disable();
-        self.interrupt_state = arch_interrupt_save();
-        // SAFETY: `transaction` was verified above to have been registered as the active
-        // transaction prior to `unregister()` (so its caller upholds the stack-pinning invariant
-        // for the duration of the transaction), interrupts are disabled by `arch_interrupt_save()`
-        // above, and no transaction is currently registered on this CPU.
-        let _ = unsafe { transaction.register() };
+        // SAFETY: By `PreemptDisableStateSaver`'s safety invariant, `self` is `!Send` on the
+        // creating thread, owns one still-unmatched `preempt_disable()` paired with
+        // `self.interrupt_state`, and never mints a `PreemptDisabledToken`. Kernel builds use
+        // `-Cpanic=abort`, and `Self::relax_cold` re-takes `preempt_disable()` and returns the
+        // newly saved interrupt state, preserving the invariant.
+        self.interrupt_state = unsafe { Self::relax_cold(self.interrupt_state, transaction) };
     }
 }
 
@@ -570,8 +640,10 @@ impl StateOption<ChainLockTransaction> for PreemptDisable {
 /// State saver for [`EagerReschedDisable`].
 #[repr(C)]
 pub struct EagerReschedDisableStateSaver {
-    // Safety invariant: Holds the interrupt state saved when interrupts were disabled by this
-    // saver (or most recently re-saved after `relax`), while eager rescheduling is also disabled.
+    // Safety invariant: `self` is `!Send` (via `_not_send`), owns one still-unmatched
+    // `eager_resched_disable()` on the creating thread (never minting a `PreemptDisabledToken`),
+    // and holds the `InterruptSavedState` saved when interrupts were disabled by `Self::new` (or
+    // most recently re-saved by `Self::relax_cold`).
     interrupt_state: InterruptSavedState,
     _not_send: PhantomData<*mut ()>,
 }
@@ -589,49 +661,86 @@ impl EagerReschedDisableStateSaver {
         let interrupt_state = arch_interrupt_save();
         Self { interrupt_state, _not_send: PhantomData }
     }
+
+    /// Out-of-line relax implementation. Takes and returns `InterruptSavedState` by value so
+    /// callers do not take the address of their state saver onto the stack or SafeStack.
+    ///
+    /// # Safety
+    ///
+    /// The caller must own a prior, still-unmatched [`eager_resched_disable`] on the current
+    /// thread paired with `interrupt_state` that has not minted any live `PreemptDisabledToken`,
+    /// so calling [`eager_resched_reenable`] pairs with that disable and cannot drop preemption to
+    /// enabled while any `PreemptDisabledToken` is live. Kernel builds compile with
+    /// `-Cpanic=abort`, so a panic between `eager_resched_reenable()` and
+    /// `eager_resched_disable()` cannot unwind into the caller's `Drop`. On return, eager
+    /// rescheduling and interrupts are disabled again (re-establishing the caller's unmatched
+    /// [`eager_resched_disable`] and returning the newly saved interrupt state).
+    #[cold]
+    #[inline(never)]
+    unsafe fn relax_cold(
+        interrupt_state: InterruptSavedState,
+        transaction: &ChainLockTransaction,
+    ) -> InterruptSavedState {
+        assert!(ints_disabled(), "ChainLockTransaction accessed with interrupts enabled");
+        assert!(
+            ChainLockTransaction::active() == Some(NonNull::from(transaction)),
+            "ChainLockTransaction::relax: transaction is not active"
+        );
+        // Must be latched before enabling interrupts/eager resched so that the correct contention
+        // state is monitored, even if the thread migrates during relax.
+        let percpu = PerCpu::get_current();
+
+        // SAFETY: `ints_disabled()` and `ChainLockTransaction::active() == Some(transaction)` were
+        // both asserted above (so `transaction` is the active transaction on this CPU with no risk
+        // of IRQ preemption or CPU migration), and no `ChainLockTransactionToken` for `transaction`
+        // is used between here and `register()` below.
+        unsafe {
+            transaction.unregister();
+        }
+        arch_interrupt_restore(interrupt_state);
+        // SAFETY: By `# Safety`, the caller owns a prior, still-unmatched
+        // `eager_resched_disable()` on the current thread that has not minted any live
+        // `PreemptDisabledToken`, so this call pairs with it and cannot drop preemption to enabled
+        // while any token is live. Kernel builds use `-Cpanic=abort` (so no unwind can reach the
+        // caller's `Drop`), and `eager_resched_disable()` below re-establishes the caller's
+        // unmatched disable before returning.
+        unsafe { eager_resched_reenable() };
+
+        wait_for_conflict_resolution(transaction, percpu);
+
+        eager_resched_disable();
+        let interrupt_state = arch_interrupt_save();
+        // SAFETY: `ints_disabled()` and `ChainLockTransaction::active() == Some(transaction)` were
+        // asserted above prior to `unregister()`, so by `PerCpu::active_cl_transaction`'s
+        // `# Safety-usable invariant`, `transaction`'s owner upholds the stack-pinning invariant
+        // while registered. Interrupts are disabled by `arch_interrupt_save()` above
+        // (`register_active` asserts no other transaction is active), and the returned token is
+        // immediately discarded.
+        let _ = unsafe { transaction.register() };
+        interrupt_state
+    }
 }
 
 impl Drop for EagerReschedDisableStateSaver {
     #[inline(always)]
     fn drop(&mut self) {
         arch_interrupt_restore(self.interrupt_state);
-        // SAFETY: This matches the `eager_resched_disable()` in `Self::new` (or the one re-taken
-        // at the end of `relax`), which is still unmatched, and this saver never mints a
+        // SAFETY: By `EagerReschedDisableStateSaver`'s safety invariant, `self` is `!Send` on the
+        // creating thread, owns one still-unmatched `eager_resched_disable()`, and never mints a
         // `PreemptDisabledToken`.
         unsafe { eager_resched_reenable() };
     }
 }
 
 impl StateSaver<ChainLockTransaction> for EagerReschedDisableStateSaver {
-    #[inline]
+    #[inline(always)]
     fn relax(&mut self, transaction: &ChainLockTransaction) {
-        assert_eq!(ChainLockTransaction::active(), Some(NonNull::from(transaction)));
-        // Must be latched before enabling interrupts/eager resched so that the correct contention
-        // state is monitored, even if the thread migrates during relax.
-        let percpu = PerCpu::get_current();
-
-        // SAFETY: `assert_eq!` above verified that `transaction` is currently the active
-        // transaction on this CPU, and no `ChainLockTransactionToken` is used while `transaction`
-        // is unregistered between here and `register()` below.
-        unsafe {
-            transaction.unregister();
-        }
-        arch_interrupt_restore(self.interrupt_state);
-        // SAFETY: This matches the saver's own still-unmatched `eager_resched_disable()`, and the
-        // transaction was unregistered above, so no `PreemptDisabledToken` derived from it can be
-        // live while preemption is enabled; `eager_resched_disable()` below re-establishes the
-        // state.
-        unsafe { eager_resched_reenable() };
-
-        wait_for_conflict_resolution(transaction, percpu);
-
-        eager_resched_disable();
-        self.interrupt_state = arch_interrupt_save();
-        // SAFETY: `transaction` was verified above to have been registered as the active
-        // transaction prior to `unregister()` (so its caller upholds the stack-pinning invariant
-        // for the duration of the transaction), interrupts are disabled by `arch_interrupt_save()`
-        // above, and no transaction is currently registered on this CPU.
-        let _ = unsafe { transaction.register() };
+        // SAFETY: By `EagerReschedDisableStateSaver`'s safety invariant, `self` is `!Send` on the
+        // creating thread, owns one still-unmatched `eager_resched_disable()` paired with
+        // `self.interrupt_state`, and never mints a `PreemptDisabledToken`. Kernel builds use
+        // `-Cpanic=abort`, and `Self::relax_cold` re-takes `eager_resched_disable()` and returns
+        // the newly saved interrupt state, preserving the invariant.
+        self.interrupt_state = unsafe { Self::relax_cold(self.interrupt_state, transaction) };
     }
 }
 
@@ -960,7 +1069,7 @@ mod tests {
     use core::sync::atomic::AtomicUsize;
 
     use concurrent::{Action, DONE, TransactionResult};
-    use unittest::{assert_false, assert_true, expect_eq, expect_true};
+    use unittest::{assert_false, expect_eq, expect_true};
 
     use crate::arch_rs::InterruptDisableGuard;
     use crate::kconcurrent::{
@@ -991,29 +1100,38 @@ mod tests {
         expect_true!(t2 > t1);
     }
 
-    /// Verifies IRQ and preemption state options across transactions.
+    /// Verifies IRQ and preemption state options across transactions, including backoff and relax.
     #[test]
     fn state_options_irq_and_preempt() {
         assert_false!(ints_disabled());
         let initial_preempt = preempt_disable_count();
         let initial_eager = eager_resched_disable_count();
 
-        // 1. IrqSave
-        let mut irq_disabled_in_tx = false;
-        let mut active_in_tx = false;
+        // 1. IrqSave (exercises `IrqSaveStateSaver::relax_cold`)
+        let mut attempts = 0u32;
+        let mut backoff_count = 0u64;
+        let mut irq_disabled_in_tx = true;
+        let mut active_in_tx = true;
         let mut preempt_in_tx = 0;
         let mut eager_in_tx = 0;
         let val = ChainLockTransaction::until_done(
             IRQ_SAVE_OPTION,
             clt_tag!("test_irq_save"),
-            |_token| -> TransactionResult<u32> {
-                irq_disabled_in_tx = ints_disabled();
-                active_in_tx = ChainLockTransaction::active().is_some();
+            |token| -> TransactionResult<u32> {
+                attempts += 1;
+                irq_disabled_in_tx &= ints_disabled();
+                active_in_tx &= ChainLockTransaction::active().is_some();
                 preempt_in_tx = preempt_disable_count();
                 eager_in_tx = eager_resched_disable_count();
+                if attempts == 1 {
+                    return Action::Backoff.into();
+                }
+                backoff_count = ChainLockTransaction::active_ref(token).backoff_count();
                 TransactionResult::Value(11)
             },
         );
+        expect_eq!(attempts, 2);
+        expect_eq!(backoff_count, 1);
         expect_true!(irq_disabled_in_tx);
         expect_true!(active_in_tx);
         expect_eq!(preempt_in_tx, initial_preempt);
@@ -1021,58 +1139,107 @@ mod tests {
         expect_eq!(val, 11);
         assert_false!(ints_disabled());
 
-        // 2. NoIrqSave (must manually disable interrupts first)
+        // 2. NoIrqSave (must manually disable interrupts first; exercises
+        // `NoIrqSaveStateSaver::relax_cold`)
         {
             let _irq_guard = InterruptDisableGuard::new();
-            assert_true!(ints_disabled());
+            let irqs_disabled = ints_disabled();
+            expect_true!(irqs_disabled);
             expect_true!(ChainLockTransaction::active().is_none());
 
-            let mut no_irq_ok = false;
-            ChainLockTransaction::until_done(
-                NO_IRQ_SAVE_OPTION,
-                clt_tag!("test_no_irq_save"),
-                |_token| {
-                    no_irq_ok = ints_disabled() && ChainLockTransaction::active().is_some();
-                    DONE
-                },
-            );
-            expect_true!(no_irq_ok);
-            expect_true!(ChainLockTransaction::active().is_none());
-            assert_true!(ints_disabled());
+            if irqs_disabled {
+                let mut no_irq_attempts = 0u32;
+                let mut no_irq_backoffs = 0u64;
+                let mut no_irq_ok = true;
+                ChainLockTransaction::until_done(
+                    NO_IRQ_SAVE_OPTION,
+                    clt_tag!("test_no_irq_save"),
+                    |token| -> TransactionResult<()> {
+                        no_irq_attempts += 1;
+                        no_irq_ok &= ints_disabled() && ChainLockTransaction::active().is_some();
+                        if no_irq_attempts == 1 {
+                            return Action::Backoff.into();
+                        }
+                        no_irq_backoffs = ChainLockTransaction::active_ref(token).backoff_count();
+                        DONE.into()
+                    },
+                );
+                expect_eq!(no_irq_attempts, 2);
+                expect_eq!(no_irq_backoffs, 1);
+                expect_true!(no_irq_ok);
+                expect_true!(ChainLockTransaction::active().is_none());
+                expect_true!(ints_disabled());
+            }
         }
         assert_false!(ints_disabled());
 
-        // 3. PreemptDisable
+        // 3. PreemptDisable (exercises `PreemptDisableStateSaver::relax_cold`)
+        attempts = 0;
+        backoff_count = 0;
+        irq_disabled_in_tx = true;
+        active_in_tx = true;
+        let mut preempt_counts = [0u32; 2];
+        let mut eager_counts = [0u32; 2];
         ChainLockTransaction::until_done(
             PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION,
             clt_tag!("test_preempt_disable"),
-            |_token| {
-                irq_disabled_in_tx = ints_disabled();
-                preempt_in_tx = preempt_disable_count();
-                eager_in_tx = eager_resched_disable_count();
-                DONE
+            |token| -> TransactionResult<()> {
+                let idx = attempts as usize;
+                attempts += 1;
+                irq_disabled_in_tx &= ints_disabled();
+                active_in_tx &= ChainLockTransaction::active().is_some();
+                preempt_counts[idx] = preempt_disable_count();
+                eager_counts[idx] = eager_resched_disable_count();
+                if attempts == 1 {
+                    return Action::Backoff.into();
+                }
+                backoff_count = ChainLockTransaction::active_ref(token).backoff_count();
+                DONE.into()
             },
         );
+        expect_eq!(attempts, 2);
+        expect_eq!(backoff_count, 1);
         expect_true!(irq_disabled_in_tx);
-        expect_eq!(preempt_in_tx, initial_preempt + 1);
-        expect_eq!(eager_in_tx, initial_eager);
+        expect_true!(active_in_tx);
+        expect_eq!(preempt_counts[0], initial_preempt + 1);
+        expect_eq!(preempt_counts[1], initial_preempt + 1);
+        expect_eq!(eager_counts[0], initial_eager);
+        expect_eq!(eager_counts[1], initial_eager);
         assert_false!(ints_disabled());
         expect_eq!(preempt_disable_count(), initial_preempt);
 
-        // 4. EagerReschedDisable
+        // 4. EagerReschedDisable (exercises `EagerReschedDisableStateSaver::relax_cold`)
+        attempts = 0;
+        backoff_count = 0;
+        irq_disabled_in_tx = true;
+        active_in_tx = true;
+        preempt_counts = [0; 2];
+        eager_counts = [0; 2];
         ChainLockTransaction::until_done(
             EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION,
             clt_tag!("test_eager_resched_disable"),
-            |_token| {
-                irq_disabled_in_tx = ints_disabled();
-                preempt_in_tx = preempt_disable_count();
-                eager_in_tx = eager_resched_disable_count();
-                DONE
+            |token| -> TransactionResult<()> {
+                let idx = attempts as usize;
+                attempts += 1;
+                irq_disabled_in_tx &= ints_disabled();
+                active_in_tx &= ChainLockTransaction::active().is_some();
+                preempt_counts[idx] = preempt_disable_count();
+                eager_counts[idx] = eager_resched_disable_count();
+                if attempts == 1 {
+                    return Action::Backoff.into();
+                }
+                backoff_count = ChainLockTransaction::active_ref(token).backoff_count();
+                DONE.into()
             },
         );
+        expect_eq!(attempts, 2);
+        expect_eq!(backoff_count, 1);
         expect_true!(irq_disabled_in_tx);
-        expect_eq!(preempt_in_tx, initial_preempt);
-        expect_eq!(eager_in_tx, initial_eager + 1);
+        expect_true!(active_in_tx);
+        expect_eq!(preempt_counts[0], initial_preempt);
+        expect_eq!(preempt_counts[1], initial_preempt);
+        expect_eq!(eager_counts[0], initial_eager + 1);
+        expect_eq!(eager_counts[1], initial_eager + 1);
         assert_false!(ints_disabled());
         expect_eq!(eager_resched_disable_count(), initial_eager);
     }
