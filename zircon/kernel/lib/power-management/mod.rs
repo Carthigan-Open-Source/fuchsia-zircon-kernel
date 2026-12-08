@@ -7,6 +7,7 @@
 //! Kernel power management subsystem.
 
 pub mod energy_model;
+mod idle_governor;
 #[cfg(not(feature = "userspace"))]
 pub mod pdev_power_level_controller;
 pub mod power_level_controller;
@@ -28,6 +29,12 @@ pub use energy_model::{
 };
 #[cfg(not(feature = "userspace"))]
 pub use energy_model::{boot_boost_enabled, register_domains, set_rate_limits};
+pub use idle_governor::{
+    IdleAttemptOutcome, IdleSelection, IdleWakeupPredictor, IdleWakeupResolution,
+    MAX_IDLE_SELECTION_CANDIDATES, SelectedIdleStates, TimerStopSupport, compute_idle_energy_nj,
+    coordination_scope_mask, has_selectable_idle_state, resolve_idle_wakeup, select_idle_state,
+    shallow_idle_duration_ns,
+};
 #[cfg(not(feature = "userspace"))]
 pub use pdev_power_level_controller::PDevPowerLevelController;
 pub use power_level_controller::{

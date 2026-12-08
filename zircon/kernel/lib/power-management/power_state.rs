@@ -794,17 +794,20 @@ mod tests {
             },
         ];
         let clock_gated_idle = [IdlePowerStateConfig::ARM_WFI];
-        let power_gated_idle = [IdlePowerStateConfig {
-            power_model: IdlePowerModel::PowerGated { residual_power_nw: 25_000 },
-            entry_latency_ns: 1_000,
-            exit_latency_ns: 2_000,
-            min_residency_ns: 10_000,
-            scope_cpu_mask: 0x03,
-            flags: IdleStateFlags::LOCAL_TIMER_STOPS,
-            control_interface: ControlInterface::ArmPsci,
-            control_argument: 0x0100_0001,
-            diagnostic_name: "c2",
-        }];
+        let power_gated_idle = [
+            IdlePowerStateConfig::ARM_WFI,
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 25_000 },
+                entry_latency_ns: 1_000,
+                exit_latency_ns: 2_000,
+                min_residency_ns: 10_000,
+                scope_cpu_mask: 0x03,
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: 0x0100_0001,
+                diagnostic_name: "c2",
+            },
+        ];
 
         let mut state = PowerState::new();
         let set_domain_idle_states =
@@ -836,13 +839,17 @@ mod tests {
         assert!(state.update_active_power_level(1).is_ok());
         assert_eq!(state.idle_power_nw(), 400_000);
 
-        // PowerGated idle state reports residual_power_nw regardless of active OPP.
+        // PowerGated idle state (index 1) reports residual_power_nw regardless of active OPP,
+        // while baseline ClockGated WFI (index 0) continues tracking OPP static power.
         set_domain_idle_states(&mut state, 2, &power_gated_idle);
+        state.idle_state_index = 1;
         assert_eq!(state.idle_power_nw(), 25_000);
         assert!(state.update_active_power_level(0).is_ok());
         assert_eq!(state.idle_power_nw(), 25_000);
         assert!(state.update_active_power_level(1).is_ok());
         assert_eq!(state.idle_power_nw(), 25_000);
+        state.idle_state_index = 0;
+        assert_eq!(state.idle_power_nw(), 400_000);
 
         // Empty idle_states slice reports 0 nW.
         set_domain_idle_states(&mut state, 3, &[]);

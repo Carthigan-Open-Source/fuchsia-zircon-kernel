@@ -71,7 +71,9 @@ pub enum IdlePowerModel {
     /// Core or cluster power switch opens; steady-state power is independent of active OPP.
     PowerGated {
         /// Steady-state residual power in nanowatts consumed while power-gated (`0` when fully
-        /// gated or uncharacterized).
+        /// gated or uncharacterized). The idle governor only compares `residual_power_nw` across
+        /// `PowerGated` states with the same normalized coordination scope, so core-only `0 nW`
+        /// per-CPU states do not suppress characterized cluster or system states.
         residual_power_nw: u64,
     },
 }
@@ -164,7 +166,11 @@ pub struct PowerDomainConfig<'a> {
     pub cpu_mask: u64,
     /// Supported active OPPs for this domain (must be non-empty).
     pub active_levels: &'a [ActivePowerLevelConfig<'a>],
-    /// Supported idle states for this domain (may be empty).
+    /// Supported idle states for this domain (may be empty). When non-empty, must include at
+    /// least one baseline `ClockGated` architectural WFI (`ControlInterface::ArmWfi` or
+    /// `ControlInterface::RiscvWfi`) entry, which [`EnergyModel::create_from_config`] sorts to
+    /// index `0` (`CpuIdleState::Idle(0)`); non-empty slices lacking one fail with
+    /// `Status::INVALID_ARGS`.
     pub idle_states: &'a [IdlePowerStateConfig<'a>],
     /// Active-to-active power level transitions for this domain, indexed by positions in
     /// `active_levels`. When empty, all active transitions default to zero cost. When non-empty,
@@ -447,6 +453,25 @@ impl IdlePowerState {
     pub const fn state_index(&self) -> u8 {
         self.state_index
     }
+
+    /// Minimum expected sleep duration (in nanoseconds) required to enter this idle state: at
+    /// least [`Self::min_residency_ns`] and strictly greater than
+    /// `entry_latency_ns + exit_latency_ns`. Returns `None` if `entry_latency_ns +
+    /// exit_latency_ns + 1` overflows `zx_duration_mono_t`.
+    #[inline]
+    pub const fn min_effective_sleep_ns(&self) -> Option<zx_duration_mono_t> {
+        let Some(transition_ns) = self.entry_latency_ns.checked_add(self.exit_latency_ns) else {
+            return None;
+        };
+        let Some(transition_plus_one) = transition_ns.checked_add(1) else {
+            return None;
+        };
+        if self.min_residency_ns >= transition_plus_one {
+            Some(self.min_residency_ns)
+        } else {
+            Some(transition_plus_one)
+        }
+    }
 }
 
 impl Default for IdlePowerState {
@@ -586,8 +611,10 @@ impl<'a> ops::Index<usize> for TransitionMatrix<'a> {
 pub struct EnergyModel {
     /// Active OPPs sorted by ascending `(processing_rate, active_power_nw)`.
     active_levels: Vector<ActivePowerLevel>,
-    /// Idle states sorted shallowest to deepest (`ClockGated` before `PowerGated`, then ascending
-    /// `(min_residency_ns, exit_latency_ns, entry_latency_ns, control, control_argument)`).
+    /// Idle states sorted shallowest to deepest (baseline `ClockGated` architectural `WFI` at
+    /// index `0` whenever non-empty, then other `ClockGated` states, then `PowerGated`, ordered by
+    /// ascending `(min_residency_ns, exit_latency_ns, entry_latency_ns, control,
+    /// control_argument)`).
     idle_states: Vector<IdlePowerState>,
     /// Flattened `active_levels.len()^2` matrix of active-to-active transition costs.
     active_transitions: Vector<PowerLevelTransition>,
@@ -612,6 +639,12 @@ impl EnergyModel {
 
     /// Creates an [`EnergyModel`] from the active levels, idle states, and active transitions in a
     /// [`PowerDomainConfig`].
+    ///
+    /// Returns `Err(Status::INVALID_ARGS)` if `active_levels` is empty or exceeds 256 entries, if
+    /// any active level has a zero processing rate, if `idle_states` exceeds 256 entries, if any
+    /// idle state has negative latencies/residency or unknown flags, if a non-empty `idle_states`
+    /// table does not include a baseline `ClockGated` architectural `WFI` (`ArmWfi` or `RiscvWfi`)
+    /// entry to place at index `0`, or if `active_transitions` has out-of-range indices.
     pub fn create_from_config(
         config: &PowerDomainConfig<'_>,
         mut max_processing_rate: u64,
@@ -662,12 +695,19 @@ impl EnergyModel {
                 assert!(res.is_ok());
             }
 
-            // Order idle states from shallowest (`ClockGated` WFI) to deepest (`PowerGated`
-            // states with ascending residency and wake/entry latencies), breaking ties by
-            // `(control, control_argument)` so `state_index` ordering is deterministic.
+            let is_baseline_wfi = |s: &IdlePowerState| {
+                matches!(s.power_model(), IdlePowerModel::ClockGated)
+                    && matches!(s.control(), ControlInterface::ArmWfi | ControlInterface::RiscvWfi)
+            };
+
+            // Order idle states from shallowest (baseline `ClockGated` `WFI`, then any deeper
+            // `ClockGated` retention states, then `PowerGated` states with ascending residency and
+            // wake/entry latencies), breaking ties by `(control, control_argument)` so
+            // `state_index` ordering is deterministic.
             idle_states.sort_unstable_by(|a, b| {
                 let key = |s: &IdlePowerState| {
                     (
+                        !is_baseline_wfi(s),
                         matches!(s.power_model(), IdlePowerModel::PowerGated { .. }),
                         s.min_residency_ns(),
                         s.exit_latency_ns(),
@@ -679,6 +719,13 @@ impl EnergyModel {
                 };
                 key(a).cmp(&key(b))
             });
+
+            // Non-empty idle-state tables must include a leading baseline architectural `WFI`
+            // (`ClockGated` + `ArmWfi`/`RiscvWfi`) at index `0` because `CpuIdleState::Idle(0)`
+            // and the idle governor reserve index `0` for shallow architectural idle.
+            if !is_baseline_wfi(&idle_states[0]) {
+                return Err(Status::INVALID_ARGS);
+            }
 
             for (sorted_idx, idle_state) in idle_states.iter_mut().enumerate() {
                 idle_state.state_index = sorted_idx as u8;
@@ -848,8 +895,10 @@ impl EnergyModel {
         &self.active_levels
     }
 
-    /// Idle states sorted shallowest to deepest (`ClockGated` before `PowerGated`, then ascending
-    /// `(min_residency_ns, exit_latency_ns, entry_latency_ns, control, control_argument)`).
+    /// Idle states sorted shallowest to deepest (baseline `ClockGated` architectural `WFI` at
+    /// index `0` whenever non-empty, then other `ClockGated` states, then `PowerGated`, ordered by
+    /// ascending `(min_residency_ns, exit_latency_ns, entry_latency_ns, control,
+    /// control_argument)`).
     #[inline]
     pub fn idle_states(&self) -> &[IdlePowerState] {
         &self.idle_states
@@ -1121,9 +1170,10 @@ impl PowerDomainSet {
 
     /// Creates a `PowerDomainSet` from a slice of domain configurations.
     ///
-    /// Validates domain configs, determines system-wide peak rate normalization, creates an
-    /// `EnergyModel` for each domain, binds to the corresponding `PDevPowerLevelController`, and
-    /// constructs the `PowerDomain` instances.
+    /// Validates domain configs (including requiring any non-empty `idle_states` table to contain
+    /// a baseline `ClockGated` `ArmWfi`/`RiscvWfi` entry for index `0`), determines system-wide
+    /// peak rate normalization, creates an `EnergyModel` for each domain, binds to the
+    /// corresponding `PDevPowerLevelController`, and constructs the `PowerDomain` instances.
     #[cfg(not(feature = "userspace"))]
     pub fn create_from_configs(domain_configs: &[PowerDomainConfig<'_>]) -> Result<Self, Status> {
         if domain_configs.is_empty() {
@@ -1416,7 +1466,7 @@ mod tests {
         IdlePowerState, IdlePowerStateConfig, IdleStateFlags,
         POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PowerDomain, PowerDomainConfig, PowerDomainSet,
         PowerLevelTransition, ProcessingRate, ProcessorPowerLevelTransition, Status,
-        ZX_MAX_NAME_LEN,
+        ZX_MAX_NAME_LEN, ZX_TIME_INFINITE,
     };
 
     /// Creates a test `PowerDomain` with 3 idle states, 7 active OPPs, and the given CPU mask.
@@ -1899,7 +1949,19 @@ mod tests {
                 diagnostic_name: "pg_zero",
                 ..base_pg
             },
-            // `ClockGated` with non-zero residency/latencies still sorts to index 0.
+            // `ClockGated` `ArmPsci` retention with zero residency/latencies sorts after baseline
+            // `ClockGated` `ArmWfi`, and before `PowerGated` states.
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::ClockGated,
+                entry_latency_ns: 0,
+                exit_latency_ns: 0,
+                min_residency_ns: 0,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: 6,
+                diagnostic_name: "cg_psci_zero",
+                ..base_pg
+            },
+            // `ClockGated` `ArmWfi` with non-zero residency/latencies still sorts to index 0.
             IdlePowerStateConfig {
                 power_model: IdlePowerModel::ClockGated,
                 entry_latency_ns: 500,
@@ -1922,14 +1984,15 @@ mod tests {
         let model = EnergyModel::create_from_config(&config, 0)
             .expect("EnergyModel::create_from_config should succeed");
         let states = model.idle_states();
-        assert_eq!(states.len(), 7);
+        assert_eq!(states.len(), 8);
         assert!(states[0].name() == b"cg_nonzero");
-        assert!(states[1].name() == b"pg_zero");
-        assert!(states[2].name() == b"smaller_exit");
-        assert!(states[3].name() == b"smaller_entry");
-        assert!(states[4].name() == b"tie_arg_1");
-        assert!(states[5].name() == b"tie_arg_2");
-        assert!(states[6].name() == b"tie_ctrl_sbi");
+        assert!(states[1].name() == b"cg_psci_zero");
+        assert!(states[2].name() == b"pg_zero");
+        assert!(states[3].name() == b"smaller_exit");
+        assert!(states[4].name() == b"smaller_entry");
+        assert!(states[5].name() == b"tie_arg_1");
+        assert!(states[6].name() == b"tie_arg_2");
+        assert!(states[7].name() == b"tie_ctrl_sbi");
         for (idx, state) in states.iter().enumerate() {
             assert_eq!(state.state_index(), idx as u8);
         }
@@ -2318,6 +2381,103 @@ mod tests {
             flags: IdleStateFlags::from_bits_retain(1 << 30),
             ..valid_idle
         }];
+        let psci_only_power_gated_idle = [IdlePowerStateConfig {
+            power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+            control_interface: ControlInterface::ArmPsci,
+            control_argument: 1,
+            diagnostic_name: "psci_pg_only",
+            ..valid_idle
+        }];
+        let psci_only_clock_gated_idle = [IdlePowerStateConfig {
+            power_model: IdlePowerModel::ClockGated,
+            control_interface: ControlInterface::ArmPsci,
+            control_argument: 1,
+            diagnostic_name: "psci_cg_only",
+            ..valid_idle
+        }];
+        let power_gated_wfi_idle = [IdlePowerStateConfig {
+            power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+            control_interface: ControlInterface::ArmWfi,
+            diagnostic_name: "pg_wfi",
+            ..valid_idle
+        }];
+        let power_gated_riscv_wfi_idle = [IdlePowerStateConfig {
+            power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+            control_interface: ControlInterface::RiscvWfi,
+            diagnostic_name: "pg_riscv_wfi",
+            ..valid_idle
+        }];
+
+        // Positive RISC-V baseline WFI test: `ClockGated + RiscvWfi` sorts to index 0 ahead of
+        // shallower-residency `ClockGated + RiscvSbi` and `PowerGated` states.
+        let riscv_baseline_idle = [
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::ClockGated,
+                control_interface: ControlInterface::RiscvSbi,
+                control_argument: 1,
+                diagnostic_name: "cg_sbi",
+                ..valid_idle
+            },
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
+                entry_latency_ns: 2_000_000,
+                exit_latency_ns: 2_600_000,
+                min_residency_ns: 1_000_000,
+                control_interface: ControlInterface::RiscvSbi,
+                control_argument: 2,
+                diagnostic_name: "pg_sbi_high_lat",
+                ..valid_idle
+            },
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::ClockGated,
+                entry_latency_ns: 100,
+                exit_latency_ns: 100,
+                min_residency_ns: 100,
+                control_interface: ControlInterface::RiscvWfi,
+                diagnostic_name: "riscv_wfi",
+                ..valid_idle
+            },
+        ];
+        let riscv_model = EnergyModel::create_from_config(
+            &PowerDomainConfig {
+                domain_id: 0,
+                cpu_mask: 1,
+                active_levels: &valid_level,
+                idle_states: &riscv_baseline_idle,
+                active_transitions: &[],
+            },
+            0,
+        )
+        .expect("ClockGated RiscvWfi baseline should succeed");
+        assert_eq!(riscv_model.idle_states()[0].control(), ControlInterface::RiscvWfi);
+        assert_eq!(riscv_model.idle_states()[0].name(), b"riscv_wfi");
+        assert_eq!(riscv_model.idle_states()[0].min_effective_sleep_ns(), Some(201));
+        assert_eq!(riscv_model.idle_states()[1].name(), b"cg_sbi");
+        assert_eq!(riscv_model.idle_states()[1].min_effective_sleep_ns(), Some(1));
+        assert_eq!(riscv_model.idle_states()[2].name(), b"pg_sbi_high_lat");
+        assert_eq!(riscv_model.idle_states()[2].min_effective_sleep_ns(), Some(4_600_001));
+
+        // Overflowing `entry_latency_ns + exit_latency_ns + 1` returns `None`.
+        let max_lat_state = IdlePowerState::new(
+            1,
+            &IdlePowerStateConfig {
+                entry_latency_ns: ZX_TIME_INFINITE,
+                exit_latency_ns: 0,
+                min_residency_ns: 0,
+                ..valid_idle
+            },
+        );
+        assert_eq!(max_lat_state.min_effective_sleep_ns(), None);
+        let sum_overflow_state = IdlePowerState::new(
+            1,
+            &IdlePowerStateConfig {
+                entry_latency_ns: ZX_TIME_INFINITE - 1,
+                exit_latency_ns: 2,
+                min_residency_ns: 0,
+                ..valid_idle
+            },
+        );
+        assert_eq!(sum_overflow_state.min_effective_sleep_ns(), None);
 
         // Exactly 256 active levels succeeds (`level` fits in `u8`); 257 is rejected.
         let mut too_many_levels = Vector::new();
@@ -2454,6 +2614,46 @@ mod tests {
                     cpu_mask: 1,
                     active_levels: &valid_level,
                     idle_states: &bad_flags_idle,
+                    active_transitions: &[],
+                },
+            ),
+            (
+                "missing baseline wfi (power-gated psci only)",
+                PowerDomainConfig {
+                    domain_id: 0,
+                    cpu_mask: 1,
+                    active_levels: &valid_level,
+                    idle_states: &psci_only_power_gated_idle,
+                    active_transitions: &[],
+                },
+            ),
+            (
+                "missing baseline wfi (clock-gated psci only)",
+                PowerDomainConfig {
+                    domain_id: 0,
+                    cpu_mask: 1,
+                    active_levels: &valid_level,
+                    idle_states: &psci_only_clock_gated_idle,
+                    active_transitions: &[],
+                },
+            ),
+            (
+                "power-gated arm wfi without baseline clock-gated wfi",
+                PowerDomainConfig {
+                    domain_id: 0,
+                    cpu_mask: 1,
+                    active_levels: &valid_level,
+                    idle_states: &power_gated_wfi_idle,
+                    active_transitions: &[],
+                },
+            ),
+            (
+                "power-gated riscv wfi without baseline clock-gated wfi",
+                PowerDomainConfig {
+                    domain_id: 0,
+                    cpu_mask: 1,
+                    active_levels: &valid_level,
+                    idle_states: &power_gated_riscv_wfi_idle,
                     active_transitions: &[],
                 },
             ),

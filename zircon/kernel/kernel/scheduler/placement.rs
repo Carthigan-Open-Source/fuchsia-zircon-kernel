@@ -1020,8 +1020,7 @@ impl IdlePlacementInfo {
 }
 
 /// Resolves the slice of `cpu`'s [`IdlePowerState`]s up through its currently published idle
-/// state index, or `None` if `cpu` is active, has no registered idle states, or published
-/// baseline `Idle(0)` (`WFI`/`HLT`) on a domain whose table omits a leading `ClockGated` entry.
+/// state index, or `None` if `cpu` is active or has no registered idle states.
 #[inline]
 fn entered_idle_states(
     power_domain_set: &PowerDomainSet,
@@ -1033,9 +1032,7 @@ fn entered_idle_states(
     };
     let idle_states = power_domain_set.find_by_cpu_num(cpu)?.model().idle_states();
     let first = idle_states.first()?;
-    if entered_idx == 0 && !matches!(first.power_model(), IdlePowerModel::ClockGated) {
-        return None;
-    }
+    debug_assert!(matches!(first.power_model(), IdlePowerModel::ClockGated));
     let max_idx = (entered_idx as usize).min(idle_states.len() - 1);
     Some(&idle_states[..=max_idx])
 }

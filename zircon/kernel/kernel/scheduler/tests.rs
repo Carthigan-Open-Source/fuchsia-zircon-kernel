@@ -3218,9 +3218,11 @@ mod tests {
             false,
         );
 
-        // Non-`ClockGated` index-0 guard (for both candidate and peer) and unregistered active
-        // scope peer (`extra_cpu` has no domain in `nw_set`).
-        let no_wfi_cluster = [
+        // Non-empty idle-state tables without a leading `ClockGated` baseline `WFI` are rejected
+        // by `EnergyModel::create_from_config`; verify rejection, then exercise unregistered
+        // active peers and proper-subset/superset `PowerGated` scopes on valid `WFI`-rooted tables.
+        let pkg_cluster_with_wfi = [
+            IdlePowerStateConfig::ARM_WFI,
             IdlePowerStateConfig {
                 power_model: IdlePowerModel::PowerGated { residual_power_nw: 0 },
                 flags: IdleStateFlags::LOCAL_TIMER_STOPS,
@@ -3244,25 +3246,44 @@ mod tests {
                 diagnostic_name: "pkg-c3",
             },
         ];
-        let nw_set = unittest::unwrap_ok!(make_two_domain_idle_set(
+        let mid_wfi_and_pkg = [IdlePowerStateConfig::ARM_WFI, pkg_cluster_with_wfi[2]];
+        unittest::expect_err!(
+            make_two_domain_idle_set(
+                mid_cpu,
+                &pkg_cluster_with_wfi[2..],
+                big_cpu,
+                &pkg_cluster_with_wfi,
+            ),
+            Status::INVALID_ARGS
+        );
+        unittest::expect_err!(
+            make_two_domain_idle_set(
+                mid_cpu,
+                &mid_wfi_and_pkg,
+                big_cpu,
+                &pkg_cluster_with_wfi[1..],
+            ),
+            Status::INVALID_ARGS
+        );
+        let pkg_set = unittest::unwrap_ok!(make_two_domain_idle_set(
             mid_cpu,
-            &no_wfi_cluster[1..],
+            &mid_wfi_and_pkg,
             big_cpu,
-            &no_wfi_cluster,
+            &pkg_cluster_with_wfi,
         ));
-        // Candidate `Idle(0)` on no-WFI table returns `ZERO`.
+        // Candidate `Idle(0)` (`ARM_WFI`) returns `ZERO`.
         expect_idle_info!(
-            lookup_cpu_idle_placement_info(&nw_set, big_cpu, both_mask, both_mask, |_| {
+            lookup_cpu_idle_placement_info(&pkg_set, big_cpu, both_mask, both_mask, |_| {
                 CpuIdleState::Idle(0)
             }),
             0,
             false,
         );
-        // Peer `mid_cpu` in `Idle(0)` on no-WFI table rejects `pkg-c3` and demotes `big_cpu`
-        // (`Idle(1)`) to `c2` `(250_000, false)`.
+        // Peer `mid_cpu` in `Idle(0)` (`ARM_WFI`) rejects `pkg-c3` and demotes `big_cpu`
+        // (`Idle(2)`) to `c2` `(250_000, false)`.
         expect_idle_info!(
-            lookup_cpu_idle_placement_info(&nw_set, big_cpu, both_mask, both_mask, |c| {
-                if c == big_cpu { CpuIdleState::Idle(1) } else { CpuIdleState::Idle(0) }
+            lookup_cpu_idle_placement_info(&pkg_set, big_cpu, both_mask, both_mask, |c| {
+                if c == big_cpu { CpuIdleState::Idle(2) } else { CpuIdleState::Idle(0) }
             }),
             250_000,
             false,
@@ -3270,11 +3291,11 @@ mod tests {
         // Unregistered active peer `extra_cpu` in `active_mask` also rejects `pkg-c3` `(250_000)`.
         expect_idle_info!(
             lookup_cpu_idle_placement_info(
-                &nw_set,
+                &pkg_set,
                 big_cpu,
                 both_mask | extra_mask,
                 both_mask | extra_mask,
-                |_| CpuIdleState::Idle(1),
+                |c| if c == big_cpu { CpuIdleState::Idle(2) } else { CpuIdleState::Idle(1) },
             ),
             250_000,
             false,
@@ -3288,14 +3309,14 @@ mod tests {
             IdlePowerStateConfig {
                 scope_cpu_mask: both_mask as u64,
                 diagnostic_name: "cluster-c3-subset",
-                ..no_wfi_cluster[1]
+                ..pkg_cluster_with_wfi[2]
             },
         ];
         let subset_with_wfi_set = unittest::unwrap_ok!(make_two_domain_idle_set(
             mid_cpu,
             &mid_wfi_and_subset,
             big_cpu,
-            &no_wfi_cluster,
+            &pkg_cluster_with_wfi,
         ));
         expect_idle_info!(
             lookup_cpu_idle_placement_info(
@@ -3303,7 +3324,7 @@ mod tests {
                 big_cpu,
                 both_mask,
                 both_mask,
-                |_| CpuIdleState::Idle(1),
+                |c| if c == big_cpu { CpuIdleState::Idle(2) } else { CpuIdleState::Idle(1) },
             ),
             250_000,
             false,
@@ -3318,7 +3339,7 @@ mod tests {
                 mid_cpu,
                 both_mask,
                 both_mask,
-                |_| CpuIdleState::Idle(1),
+                |c| if c == big_cpu { CpuIdleState::Idle(2) } else { CpuIdleState::Idle(1) },
             ),
             553_000,
             true,
@@ -3335,9 +3356,9 @@ mod tests {
                 exit_latency_ns: 250_000,
                 scope_cpu_mask: both_mask as u64,
                 diagnostic_name: "cluster-c3-inner",
-                ..no_wfi_cluster[1]
+                ..pkg_cluster_with_wfi[2]
             },
-            no_wfi_cluster[1],
+            pkg_cluster_with_wfi[2],
         ];
         let two_level_set = unittest::unwrap_ok!(make_two_domain_idle_set(
             mid_cpu,
@@ -3367,9 +3388,12 @@ mod tests {
 
         // Registered active scope peer with an empty idle table never satisfies a coordinated
         // scope (`entered_idle_states` returns `None` at `idle_states.first()?`).
-        let big_with_wfi = [IdlePowerStateConfig::ARM_WFI, no_wfi_cluster[0], no_wfi_cluster[1]];
-        let empty_peer_set =
-            unittest::unwrap_ok!(make_two_domain_idle_set(mid_cpu, &[], big_cpu, &big_with_wfi));
+        let empty_peer_set = unittest::unwrap_ok!(make_two_domain_idle_set(
+            mid_cpu,
+            &[],
+            big_cpu,
+            &pkg_cluster_with_wfi,
+        ));
         expect_idle_info!(
             lookup_cpu_idle_placement_info(&empty_peer_set, big_cpu, both_mask, both_mask, |c| {
                 if c == big_cpu { CpuIdleState::Idle(2) } else { CpuIdleState::Idle(1) }
