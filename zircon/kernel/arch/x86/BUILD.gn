@@ -257,7 +257,6 @@ kernel_bindgen_crate("arch-x86-aspace-bindings") {
     "USER_RESTRICTED_ASPACE_SIZE",
     "X86_PAT_.*",
     "kX86AddrOffset",
-    "kX86ArchVmAspaceState.*",
     "kX86Ept.*",
     "kX86FlagsMask",
     "kX86HugePageFrame",

@@ -2149,7 +2149,6 @@ impl PinnedDrop for PageTable {
 
 /// x86-64 architectural virtual memory address space implementation.
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct X86ArchVmAspace {
     canary: fbl::Canary<{ fbl::magic(b"VAAS") }>,
 
@@ -2191,12 +2190,6 @@ impl PinnedDrop for X86ArchVmAspace {
         // TODO(https://fxbug.dev/42105844): check that we've destroyed the aspace.
     }
 }
-
-zr::static_assert_size_and_align!(
-    X86ArchVmAspace,
-    aspace_bindings::kX86ArchVmAspaceStateSize,
-    aspace_bindings::kX86ArchVmAspaceStateAlign,
-);
 
 // Compile-time check that pinned x86 MMU/aspace structs remain `!Unpin`.
 const _: () = {
@@ -2260,36 +2253,6 @@ impl X86ArchVmAspace {
             pt <- pt_init,
             accessed_since_last_check: AtomicBool::new(false),
         })
-    }
-
-    /// Initializes an [`X86ArchVmAspace`] in place at `ptr`.
-    ///
-    /// # Safety
-    ///
-    /// - `ptr` must be non-null, aligned to `align_of::<Self>()`, valid for writes of
-    ///   `size_of::<Self>()` bytes, and remain pinned in place until dropped via
-    ///   `core::ptr::drop_in_place`.
-    /// - `(base, size, mmu_flags)` must satisfy [`Self::new_init`]'s address-range preconditions:
-    ///   either `size > 0`, `base.0.checked_add(size - 1)` does not overflow `usize`, and
-    ///   `[base, base + size)` lies within the guest physical range
-    ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT aspaces (`ARCH_ASPACE_FLAG_GUEST`
-    ///   without `ARCH_ASPACE_FLAG_KERNEL`) or within the non-aliased canonical host virtual range
-    ///   for MMU aspaces, or `(base, size) == (VAddr(0), 0)` with `mmu_flags == 0` when the aspace
-    ///   will only be initialized via [`Self::init_unified`].
-    /// - `test_paf` must satisfy [`X86PageTable::new_init`]'s PMM page-allocation contract
-    ///   (returning freshly allocated, exclusively owned, non-loaned, unlinked, physmap-mapped PMM
-    ///   `VmPage`s in `VmPageState::ALLOC` state).
-    pub(super) unsafe fn init_in_place(
-        ptr: *mut Self,
-        base: VAddr,
-        size: usize,
-        mmu_flags: ArchAspaceFlags,
-        test_paf: Option<PageAllocFn>,
-    ) {
-        // SAFETY: Caller guarantees `ptr` points to valid, aligned, pinned uninitialized storage
-        // for `Self`, and upholds `Self::new_init`'s `(base, size, mmu_flags)` and `test_paf`
-        // preconditions.
-        let Ok(()) = unsafe { Self::new_init(base, size, mmu_flags, test_paf).__pinned_init(ptr) };
     }
 
     /// Returns a pinned reference to this address space's embedded [`IoBitmap`].

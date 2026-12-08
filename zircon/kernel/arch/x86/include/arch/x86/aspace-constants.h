@@ -12,22 +12,6 @@
 
 #include <arch/x86/mmu.h>
 
-// Size and alignment of the Rust `X86ArchVmAspace` state that C++ stores inline
-// in an `OpaqueStorage`. The size is an upper bound verified at compile time on
-// the Rust side via `zr::static_assert_size_and_align!`.
-//
-// The Rust struct embeds both `IoBitmap` (`TrackedSpinlock`) and `X86PageTable`
-// (`TrackedMutex`). Each raw lock grows by 8 bytes when `WITH_LOCK_DEP` is
-// enabled and by another 8 bytes when lock name / spinlock tracing is enabled
-// (which itself defines `WITH_LOCK_DEP`), so the lockdep bound leaves room for
-// both while the non-lockdep bound is exact.
-#if WITH_LOCK_DEP
-constexpr size_t kX86ArchVmAspaceStateSize = 200;
-#else
-constexpr size_t kX86ArchVmAspaceStateSize = 168;
-#endif
-constexpr size_t kX86ArchVmAspaceStateAlign = 8;
-
 constexpr size_t kX86VmICacheConsistencyManagerStateSize = 1;
 constexpr size_t kX86VmICacheConsistencyManagerStateAlign = 1;
 

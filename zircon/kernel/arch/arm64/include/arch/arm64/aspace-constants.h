@@ -12,20 +12,6 @@
 
 #include <arch/arm64/mmu.h>
 
-// Size and alignment of the Rust `ArmArchVmAspace` state that C++ stores inline
-// in an `OpaqueStorage`. The size is an upper bound verified at compile time on
-// the Rust side via `zr::static_assert_size_and_align!`.
-//
-// The Rust struct contains a `ksync::KMutex<crate::ksync_kernel::TrackedCriticalMutex>`,
-// whose raw lock grows when lockdep, lock name tracing, or spinlock tracing are
-// enabled.
-#if WITH_LOCK_DEP
-constexpr size_t kArm64ArchVmAspaceStateSize = 184;
-#else
-constexpr size_t kArm64ArchVmAspaceStateSize = 168;
-#endif
-constexpr size_t kArm64ArchVmAspaceStateAlign = 8;
-
 constexpr size_t kArm64VmICacheConsistencyManagerStateSize = 3;
 constexpr size_t kArm64VmICacheConsistencyManagerStateAlign = 1;
 

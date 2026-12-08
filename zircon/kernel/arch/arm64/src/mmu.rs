@@ -988,7 +988,6 @@ struct AspaceLockedState {
 /// is sufficient on their loads and stores.
 #[ksync::guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct ArmArchVmAspace {
     /// Canary magic (`"VAAS"`) validated on entry to address space operations.
     canary: fbl::Canary<{ fbl::magic(b"VAAS") }>,
@@ -4564,11 +4563,6 @@ pub fn arch_address_tagging_features() -> u32 {
     ZX_ARM64_FEATURE_ADDRESS_TAGGING_TBI
 }
 
-zr::static_assert_size_and_align!(
-    ArmArchVmAspace,
-    bindings::kArm64ArchVmAspaceStateSize,
-    bindings::kArm64ArchVmAspaceStateAlign
-);
 zr::static_assert_size_and_align!(
     ArmVmICacheConsistencyManager,
     bindings::kArm64VmICacheConsistencyManagerStateSize,

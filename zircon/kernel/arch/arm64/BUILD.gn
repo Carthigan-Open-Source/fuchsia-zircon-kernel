@@ -188,8 +188,6 @@ if (toolchain_environment == "kernel.phys" ||
       "USER_ASPACE_BASE",
       "USER_ASPACE_SIZE",
       "USER_RESTRICTED_ASPACE_SIZE",
-      "kArm64ArchVmAspaceStateAlign",
-      "kArm64ArchVmAspaceStateSize",
       "kArm64VmICacheConsistencyManagerStateAlign",
       "kArm64VmICacheConsistencyManagerStateSize",
       "kHandoffVirtualAddress",
