@@ -102,6 +102,12 @@ source_set("handoff-prep") {
 }
 
 phys_zbi_test("zbi-handoff-entropy-test") {
+  non_rust_deps = [ ":handoff-entropy-test.cpp" ]
+}
+
+source_set("handoff-entropy-test.cpp") {
+  visibility = [ ":*" ]
+  testonly = true
   sources = [
     "handoff-entropy-test.cc",
     "handoff-entropy.cc",

@@ -42,11 +42,6 @@ constexpr Type kInstance;
 // up for normal C++ code.  The first argument is the raw bootloader-provided
 // pointer (the Rust `BootPayload`) and the second is the earliest possible
 // time sample at entry.
-//
-// TODO(https://fxbug.dev/583899526): ...Well, the above is aspirational. While
-// any phys executable remains Rust-free, `phys_entry` still is the post-asm
-// entry point, but is given a trivial C++ implementation that simply tails into
-// `CppPhysMain`.
 extern "C" [[noreturn]] void CppPhysMain(void*, arch::EarlyTicks) PHYS_SINGLETHREAD;
 
 // Performs initial set-up dependent solely on CPU state. This routine should

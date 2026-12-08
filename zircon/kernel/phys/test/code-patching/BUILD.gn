@@ -142,13 +142,19 @@ source_set("test-api") {
 
 zbi_executable("zbi-self-code-patching-test.executable") {
   testonly = true
-
-  sources = [ "self-code-patching-test.cc" ]
+  source_root = "//zircon/kernel/phys/test/zbi_test_main.rs"
+  sources = [ source_root ]
+  non_rust_deps = [ ":self-code-patching-test.cpp" ]
 
   # The test of multiply_by_factor_twin needs identical code folding, which is
   # otherwise enabled only in some build configurations.
   configs += [ "//build/config:icf" ]
+}
 
+source_set("self-code-patching-test.cpp") {
+  visibility = [ ":*" ]
+  testonly = true
+  sources = [ "self-code-patching-test.cc" ]
   deps = [
     ":add-one",
     ":add_value",
@@ -195,7 +201,14 @@ kernel_package("code-patches-test") {
 zbi_executable("elf-code-patching-test.executable") {
   visibility = [ ":*" ]
   testonly = true
+  source_root = "//zircon/kernel/phys/test/zbi_test_main.rs"
+  sources = [ source_root ]
+  non_rust_deps = [ ":elf-code-patching-test.cpp" ]
+}
 
+source_set("elf-code-patching-test.cpp") {
+  visibility = [ ":*" ]
+  testonly = true
   sources = [ "elf-code-patching-test.cc" ]
   deps = [
     ":test-api",

@@ -61,6 +61,13 @@ if (toolchain_environment == "kernel.phys") {
       if (qemu.name == shim.format &&
           toolchain_variant.base == qemu.environment) {
         shim_executable(shim.name) {
+          source_root = "main.rs"
+          sources = [ source_root ]
+          non_rust_deps = [ ":${shim.name}.cpp" ]
+        }
+
+        source_set("${shim.name}.cpp") {
+          visibility = [ ":*" ]
           sources = [ "main.cc" ]
           deps = [
             ":legacy-boot-shim",

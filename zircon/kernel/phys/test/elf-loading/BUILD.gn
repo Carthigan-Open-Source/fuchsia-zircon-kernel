@@ -37,12 +37,18 @@ template("get_int") {
 zbi_executable("basic-elf-loading-test") {
   visibility = [ ":*" ]
   testonly = true
+  source_root = "//zircon/kernel/phys/test/zbi_test_main.rs"
+  sources = [ source_root ]
+  non_rust_deps = [ ":basic-elf-loading-test.cpp" ]
+}
 
+source_set("basic-elf-loading-test.cpp") {
+  visibility = [ ":*" ]
+  testonly = true
   sources = [
     "basic-test.cc",
     "get-int.h",
   ]
-
   deps = [
     "..:zbi-test-main",
     "//src/lib/elfldltl",
@@ -86,12 +92,18 @@ zbi_test("zbi-basic-elf-loading-test") {
 zbi_executable("virtual-address-loading-test.executable") {
   visibility = [ ":*" ]
   testonly = true
+  source_root = "//zircon/kernel/phys/test/zbi_test_main.rs"
+  sources = [ source_root ]
+  non_rust_deps = [ ":virtual-address-loading-test.cpp" ]
+}
 
+source_set("virtual-address-loading-test.cpp") {
+  visibility = [ ":*" ]
+  testonly = true
   sources = [
     "get-int.h",
     "virtual-address-test.cc",
   ]
-
   deps = [
     "..:zbi-test-main",
     "//src/lib/elfldltl",

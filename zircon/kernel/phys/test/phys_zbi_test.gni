@@ -13,8 +13,8 @@ import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
 #
 # This is a shorthand for defining a zbi_test() target that uses a
 # zbi_executable() target named "$target_name.executable".  The executable is
-# automatically marked testonly and given deps so it has an entry point that
-# calls the "test-main.h" TestMain function.
+# automatically marked testonly and given a crate root and deps so it has an
+# entry point that calls the "test-main.h" TestMain function.
 #
 # Parameters
 #
@@ -39,7 +39,7 @@ template("phys_zbi_test") {
 
     zbi_executable("$test_target.executable") {
       testonly = true
-      deps = []
+      non_rust_deps = []
       forward_variables_from(invoker,
                              "*",
                              [
@@ -48,10 +48,12 @@ template("phys_zbi_test") {
                                "timeout",
                                "visibility",
                              ])
+      source_root = "//zircon/kernel/phys/test/zbi_test_main.rs"
+      sources = [ source_root ]
       if (defined(visibility)) {
         visibility += [ ":*" ]
       }
-      deps += [ "//zircon/kernel/phys/test:zbi-test-main" ]
+      non_rust_deps += [ "//zircon/kernel/phys/test:zbi-test-main" ]
     }
   }
 

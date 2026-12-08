@@ -38,7 +38,7 @@ template("devicetree_boot_test") {
     visibility = [ ":*" ]
 
     output_name = test_target
-    deps = []
+    non_rust_deps = []
     forward_variables_from(invoker,
                            "*",
                            [
@@ -53,7 +53,9 @@ template("devicetree_boot_test") {
                              "timeout",
                              "visibility",
                            ])
-    deps += [
+    source_root = "//zircon/kernel/phys/test/devicetree_test_main.rs"
+    sources = [ source_root ]
+    non_rust_deps += [
       "//zircon/kernel/phys/linuxboot-runtime",
       "//zircon/kernel/phys/test:devicetree-test-main",
     ]

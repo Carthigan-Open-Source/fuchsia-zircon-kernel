@@ -38,15 +38,13 @@ template("shim_executable") {
     import(invoker.import)
   }
 
-  # Not named `target_type`, since that would be visible to the defined
-  # target as `invoker.target_type`, which phys_executable() interprets.
   if (defined(invoker.target_type)) {
-    shim_target_type = invoker.target_type
+    target_type = invoker.target_type
   } else {
-    shim_target_type = "phys_executable"
+    target_type = "phys_executable"
   }
 
-  target(shim_target_type, target_name) {
+  target(target_type, target_name) {
     forward_variables_from(invoker,
                            "*",
                            [

@@ -150,10 +150,11 @@ template("common_test") {
 }
 
 common_test("hello-world-test") {
-  deps = [ ":hello-world-test.source" ]
+  non_rust_deps = [ ":hello-world-test.cpp" ]
 }
 
-source_set("hello-world-test.source") {
+source_set("hello-world-test.cpp") {
+  visibility = [ ":*" ]
   testonly = true
   sources = [ "hello-world-test.cc" ]
   defines = [ "LIB_ARCH_PRINTERS" ]
@@ -163,19 +164,13 @@ source_set("hello-world-test.source") {
   ]
 }
 
-# Smoke test of phys_executable()'s Rust mode: a Rust crate root that hands
-# off to the C++ hello-world test.
-#
-# TODO(https://fxbug.dev/583899526): Remove once every phys executable is a
-# Rust binary crate, at which point zbi-hello-world-test covers this.
-phys_zbi_test("zbi-hello-world-rust-test") {
-  target_type = "rustc_binary"
-  source_root = "hello_world_rust_test.rs"
-  sources = [ source_root ]
-  non_rust_deps = [ ":hello-world-test.source" ]
+common_test("backtrace-test") {
+  non_rust_deps = [ ":backtrace-test.cpp" ]
 }
 
-common_test("backtrace-test") {
+source_set("backtrace-test.cpp") {
+  visibility = [ ":*" ]
+  testonly = true
   sources = [
     "asm-backtrace.S",
     "backtrace-test.cc",
@@ -195,6 +190,12 @@ common_test("backtrace-test") {
 # only enables extra stack support conditionally so as not to waste space, so
 # there isn't a good way to test non-default configurations.
 common_test("phys-unittests") {
+  non_rust_deps = [ ":phys-unittests.cpp" ]
+}
+
+source_set("phys-unittests.cpp") {
+  visibility = [ ":*" ]
+  testonly = true
   sources = [
     "phys-unittests.cc",
     "stack-tests.cc",
@@ -214,6 +215,19 @@ common_test("phys-unittests") {
 
 # The qemu_kernel_test only works on x86, but it's nowhere in deps.
 common_test("memory-test") {
+  non_rust_deps = [ ":memory-test.cpp" ]
+
+  # TODO(https://fxbug.dev/42079666): Remove if this doesn't help
+  # because that means the timeout is likely not the issue.
+  #
+  # Any changes to this timeout should be reflected in
+  # `:boot-shim-memory-test`.
+  timeout = 150
+}
+
+source_set("memory-test.cpp") {
+  visibility = [ ":*" ]
+  testonly = true
   sources = [ "phys-memory-test.cc" ]
   deps = [
     ":test-main",
@@ -223,13 +237,6 @@ common_test("memory-test") {
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
   ]
-
-  # TODO(https://fxbug.dev/42079666): Remove if this doesn't help
-  # because that means the timeout is likely not the issue.
-  #
-  # Any changes to this timeout should be reflected in
-  # `:boot-shim-memory-test`.
-  timeout = 150
 }
 
 zbi_input("decompress-test-data") {
@@ -246,6 +253,13 @@ zbi_input("decompress-test-data") {
 #
 # This requires a zbi_input, so we only run it as a ZBI test.
 phys_zbi_test("zbi-decompress-test") {
+  non_rust_deps = [ ":decompress-test.cpp" ]
+  data_deps = [ ":decompress-test-data" ]
+}
+
+source_set("decompress-test.cpp") {
+  visibility = [ ":*" ]
+  testonly = true
   sources = [ "decompress-test.cc" ]
   deps = [
     ":test-main",
@@ -258,12 +272,19 @@ phys_zbi_test("zbi-decompress-test") {
     "//zircon/kernel/lib/libc",
     "//zircon/system/ulib/zx",
   ]
-  data_deps = [ ":decompress-test-data" ]
 }
 
 # Test BootZbi::Load. We need a valid bootable ZBI to be handed off to the test.
 # The contents of the ZBI are otherwise unimportant.
 zbi_executable("boot-zbi-load-test") {
+  testonly = true
+  source_root = "zbi_test_main.rs"
+  sources = [ source_root ]
+  non_rust_deps = [ ":boot-zbi-load-test.cpp" ]
+}
+
+source_set("boot-zbi-load-test.cpp") {
+  visibility = [ ":*" ]
   testonly = true
   sources = [ "boot-zbi-load-test.cc" ]
   deps = [
@@ -323,6 +344,14 @@ source_set("turducken") {
 zbi_executable("chain-load-test") {
   visibility = [ ":*" ]
   testonly = true
+  source_root = "zbi_test_main.rs"
+  sources = [ source_root ]
+  non_rust_deps = [ ":chain-load-test.cpp" ]
+}
+
+source_set("chain-load-test.cpp") {
+  visibility = [ ":*" ]
+  testonly = true
   sources = [ "chain-load-test.cc" ]
   deps = [ ":turducken" ]
 }
@@ -357,6 +386,14 @@ turducken_zbi_test("zbi-chain-load-core-tests") {
 }
 
 zbi_executable("debugdata-boot-shim-test") {
+  visibility = [ ":*" ]
+  testonly = true
+  source_root = "zbi_test_main.rs"
+  sources = [ source_root ]
+  non_rust_deps = [ ":debugdata-boot-shim-test.cpp" ]
+}
+
+source_set("debugdata-boot-shim-test.cpp") {
   visibility = [ ":*" ]
   testonly = true
   sources = [ "debugdata-boot-shim-test.cc" ]
@@ -416,9 +453,17 @@ turducken_zbi_test("zbi-debugdata-boot-shim-hello-world-test") {
 zbi_executable("turducken-test") {
   visibility = [ ":*" ]
   testonly = true
+  source_root = "zbi_test_main.rs"
+  sources = [ source_root ]
+  non_rust_deps = [ ":turducken-test.cpp" ]
+  data_deps = [ ":turducken-cmdline" ]
+}
+
+source_set("turducken-test.cpp") {
+  visibility = [ ":*" ]
+  testonly = true
   sources = [ "turducken-test.cc" ]
   deps = [ ":turducken" ]
-  data_deps = [ ":turducken-cmdline" ]
 }
 
 kernel_cmdline("turducken-cmdline") {
@@ -434,14 +479,16 @@ mobius_turducken_test("turducken-zbi-test") {
 }
 
 phys_zbi_test("zbi-phys-exception-test") {
-  sources = [ "phys-exception-test.cc" ]
-  deps = [
-    ":test-main",
-    "//zircon/kernel/lib/libc",
-  ]
+  non_rust_deps = [ ":phys-exception-test.cpp" ]
 }
 
 qemu_kernel_test("qemu-phys-exception-test") {
+  non_rust_deps = [ ":phys-exception-test.cpp" ]
+}
+
+source_set("phys-exception-test.cpp") {
+  visibility = [ ":*" ]
+  testonly = true
   sources = [ "phys-exception-test.cc" ]
   deps = [
     ":test-main",
@@ -452,6 +499,15 @@ qemu_kernel_test("qemu-phys-exception-test") {
 
 # turkey
 zbi_executable("trampoline-boot-test") {
+  testonly = true
+  source_root = "zbi_test_main.rs"
+  sources = [ source_root ]
+  non_rust_deps = [ ":trampoline-boot-test.cpp" ]
+  data_deps = [ ":trampoline-cmdline" ]
+}
+
+source_set("trampoline-boot-test.cpp") {
+  visibility = [ ":*" ]
   testonly = true
   sources = [ "trampoline-boot-test.cc" ]
   deps = [
@@ -465,7 +521,6 @@ zbi_executable("trampoline-boot-test") {
     "//zircon/system/ulib/pretty",
     "//zircon/system/ulib/zx",
   ]
-  data_deps = [ ":trampoline-cmdline" ]
 }
 
 kernel_cmdline("trampoline-cmdline") {
@@ -509,7 +564,6 @@ group("phys-test") {
     ":zbi-debugdata-boot-shim-hello-world-test",
     ":zbi-debugdata-boot-shim-test",
     ":zbi-decompress-test",
-    ":zbi-hello-world-rust-test",
     ":zbi-memory-test",
     ":zbi-phys-exception-test",
     "../bin/physboot:tests",

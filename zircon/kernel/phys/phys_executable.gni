@@ -15,33 +15,22 @@ phys_toolchain = "//zircon/kernel/phys:kernel.phys_$current_cpu"
 # Build an executable for the phys environment.
 #
 # This defines one public target whose output is the raw binary image.
-# The target is used like executable() (or like rustc_binary() when
-# `target_type` is "rustc_binary"), but deps on this target from other
-# environments transparently redirect to the phys environment, and a
-# custom linker script is always required. In the rustc_binary() case,
-# the crate root must invoke `phys_runtime::main!`.
-#
-# TODO(https://fxbug.dev/583899526): Remove `target_type` once every phys
-# executable is a Rust binary crate.
+# The target is used like rustc_binary(), but deps on this target from
+# other environments transparently redirect to the phys environment, and
+# a custom linker script is always required.  `sources` holds the Rust
+# crate source and C++ comes in through `non_rust_deps`.  The crate root
+# must invoke `phys_runtime::main!`, which defines the entry point that
+# the assembly `_start` calls.
 #
 # Parameters
 #
-#   * target_type
-#     - Optional: Either "executable" or "rustc_binary".  In the latter
-#       case, `sources` holds the Rust crate source and C++ comes in via
-#       `non_rust_deps`.
-#     - Type: string
-#     - Default: "executable"
-#
 #   * crate_name
-#     - Optional: As for rustc_binary(). Only used with
-#       `target_type = "rustc_binary"`.
+#     - Optional: As for rustc_binary().
 #     - Type: string
 #     - Default: string_replace(target_name, ".", "-")
 #
 #   * edition
-#     - Optional: As for rustc_binary(). Only used with
-#       `target_type = "rustc_binary"`.
+#     - Optional: As for rustc_binary().
 #     - Type: string
 #     - Default: "2024"
 #
@@ -67,7 +56,7 @@ phys_toolchain = "//zircon/kernel/phys:kernel.phys_$current_cpu"
 #     - Type: boolean
 #     - Default: false
 #
-# See executable() or rustc_binary() for other parameters.
+# See rustc_binary() for other parameters.
 #
 template("phys_executable") {
   if (!_is_phys) {
@@ -84,18 +73,9 @@ template("phys_executable") {
     image_target = target_name
     executable_target = "_phys_executable.$target_name.executable"
 
-    _target_type = "executable"
-    if (defined(invoker.target_type)) {
-      _target_type = invoker.target_type
-    }
-    assert(
-        _target_type == "executable" || _target_type == "rustc_binary",
-        "phys_executable() target_type must be \"executable\" or \"rustc_binary\"")
-    is_rust = _target_type == "rustc_binary"
-
     # This is the actual linking target.  It creates an ELF file that acts
     # as the debug file but is not used at runtime.
-    target(_target_type, executable_target) {
+    rustc_binary(executable_target) {
       visibility = [ ":*" ]
 
       deps = []
@@ -110,27 +90,18 @@ template("phys_executable") {
                                "output_name",
                                "release_output",
                                "target_name",
-                               "target_type",
                                "visibility",
                              ])
       configs += [ "//zircon/kernel/phys/bin:phys.ld" ]
 
-      if (is_rust) {
-        if (!defined(edition)) {
-          edition = "2024"
-        }
-        if (!defined(crate_name)) {
-          crate_name = string_replace(image_target, ".", "-")
-        }
-        original_target_name = image_target
-        deps += [ "//zircon/kernel/phys/runtime:runtime-rs" ]
-      } else {
-        forward_variables_from(invoker, [ "output_name" ])
-        deps += [
-          "//zircon/kernel/phys/runtime",
-          "//zircon/kernel/phys/runtime:runtime.phys-entry-stub",
-        ]
+      if (!defined(edition)) {
+        edition = "2024"
       }
+      if (!defined(crate_name)) {
+        crate_name = string_replace(image_target, ".", "-")
+      }
+      original_target_name = image_target
+      deps += [ "//zircon/kernel/phys/runtime:runtime-rs" ]
     }
 
     # This is the main target of the template, a raw binary load image file.

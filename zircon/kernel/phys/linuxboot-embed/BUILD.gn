@@ -46,6 +46,17 @@ if (qemu_linuxboot_embed != []) {
   if (toolchain_environment == "kernel.phys") {
     phys_executable("linuxboot-embed-hello-world-test") {
       testonly = true
+      source_root = "//zircon/kernel/phys/test/qemu_test_main.rs"
+      sources = [ source_root ]
+      non_rust_deps = [ ":linuxboot-embed-hello-world-test.cpp" ]
+      foreach(qemu, qemu_linuxboot_embed) {
+        non_rust_deps += qemu.deps
+      }
+    }
+
+    source_set("linuxboot-embed-hello-world-test.cpp") {
+      visibility = [ ":*" ]
+      testonly = true
       sources = [ "linuxboot-embed-hello-world-test.cc" ]
       deps = [
         ":linuxboot-embed",
@@ -54,9 +65,6 @@ if (qemu_linuxboot_embed != []) {
         "//zircon/kernel/phys/test:qemu-test-main",
         "//zircon/system/ulib/pretty",
       ]
-      foreach(qemu, qemu_linuxboot_embed) {
-        deps += qemu.deps
-      }
     }
 
     generated_file("linuxboot-embed-hello-world-test-data1.txt") {

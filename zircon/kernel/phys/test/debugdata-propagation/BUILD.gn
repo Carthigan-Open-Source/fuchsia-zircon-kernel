@@ -12,6 +12,14 @@ import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
 if (current_toolchain != default_toolchain) {
   zbi_executable("debugdata-provider") {
     testonly = true
+    source_root = "//zircon/kernel/phys/test/zbi_test_main.rs"
+    sources = [ source_root ]
+    non_rust_deps = [ ":debugdata-provider.cpp" ]
+  }
+
+  source_set("debugdata-provider.cpp") {
+    visibility = [ ":*" ]
+    testonly = true
     sources = [ "debugdata-provider.cc" ]
     deps = [
       "..:turducken",

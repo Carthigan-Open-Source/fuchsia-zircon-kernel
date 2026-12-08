@@ -115,17 +115,17 @@ ptrdiff_t PHYS_SINGLETHREAD CheckAsmMacros() {
   Symbolize symbolize("backtrace-test");
 
   if (zbi) {
-    // _start -> phys_entry -> CppPhysMain -> ZbiMain -> TestMain -> Foo -> Otter...
-    ZX_ASSERT(Foo() == 5);
-    // _start -> phys_entry -> CppPhysMain -> ZbiMain -> TestMain -> CallerWithAsmPrologue
-    //        -> Otter...
-    ZX_ASSERT(CheckAsmMacros() == 6);
+    // _start -> phys_entry -> test_main -> CppPhysMain -> ZbiMain -> TestMain -> Foo -> Otter...
+    ZX_ASSERT(Foo() == 6);
+    // _start -> phys_entry -> test_main -> CppPhysMain -> ZbiMain -> TestMain
+    //        -> CallerWithAsmPrologue -> Otter...
+    ZX_ASSERT(CheckAsmMacros() == 7);
   } else {
-    // _start -> phys_entry -> CppPhysMain -> TestMain -> Foo -> Otter...
-    ZX_ASSERT(Foo() == 4);
-    // _start -> phys_entry -> CppPhysMain -> TestMain -> CallerWithAsmPrologue
+    // _start -> phys_entry -> test_main -> CppPhysMain -> TestMain -> Foo -> Otter...
+    ZX_ASSERT(Foo() == 5);
+    // _start -> phys_entry -> test_main -> CppPhysMain -> TestMain -> CallerWithAsmPrologue
     //        -> CalledFromAsmWithPrologue -> Otter...
-    ZX_ASSERT(CheckAsmMacros() == 5);
+    ZX_ASSERT(CheckAsmMacros() == 6);
   }
   return 0;
 }

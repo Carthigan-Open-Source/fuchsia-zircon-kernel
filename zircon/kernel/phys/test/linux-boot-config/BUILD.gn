@@ -219,6 +219,14 @@ foreach(file, boot_config_filenames) {
   # Generate ZBI for each case, to validate the ZBI payload.
   zbi_executable("zbi-boot-config-$file-test") {
     testonly = true
+    source_root = "//zircon/kernel/phys/test/zbi_test_main.rs"
+    sources = [ source_root ]
+    non_rust_deps = [ ":zbi-boot-config-$file-test.cpp" ]
+  }
+
+  source_set("zbi-boot-config-$file-test.cpp") {
+    visibility = [ ":*" ]
+    testonly = true
     sources = [ "zbi-boot-config-test.cc" ]
     deps = [
       ":$file.ramdisk.cpp",
@@ -296,11 +304,25 @@ if (have_devicetree) {
 
     devicetree_boot_test(test_target) {
       ramdisk = ":$test_case.ramdisk"
+      non_rust_deps = [ ":$test_target.cpp" ]
+    }
+
+    source_set("$test_target.cpp") {
+      visibility = [ ":*" ]
+      testonly = true
       sources = [
         "boot-config-test.cc",
         "devicetree-linux-boot-config.cc",
       ]
-      deps = [ ":$test_case.ramdisk.cpp" ]
+      deps = [
+        ":$test_case.ramdisk.cpp",
+        "//zircon/kernel/lib/ktl",
+        "//zircon/kernel/lib/libc",
+        "//zircon/kernel/phys/address-space",
+        "//zircon/kernel/phys/linuxboot-runtime",
+        "//zircon/kernel/phys/memory:headers",
+        "//zircon/kernel/phys/test:test-main",
+      ]
     }
     tests += [ ":$test_target" ]
 

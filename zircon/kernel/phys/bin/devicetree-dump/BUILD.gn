@@ -10,6 +10,13 @@ import("//zircon/kernel/phys/phys_executable.gni")
 if (have_devicetree) {
   # Shim whose purpose is to dump a devicetree.
   phys_executable("devicetree-dump") {
+    source_root = "main.rs"
+    sources = [ source_root ]
+    non_rust_deps = [ ":devicetree-dump.cpp" ]
+  }
+
+  source_set("devicetree-dump.cpp") {
+    visibility = [ ":*" ]
     sources = [ "main.cc" ]
     deps = [
       "//sdk/lib/devicetree",

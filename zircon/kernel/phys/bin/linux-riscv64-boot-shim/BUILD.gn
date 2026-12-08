@@ -9,6 +9,13 @@ import("//build/toolchain/toolchain_environment.gni")
 import("//zircon/kernel/phys/shim_executable.gni")
 
 shim_executable("linux-riscv64-boot-shim") {
+  source_root = "main.rs"
+  sources = [ source_root ]
+  non_rust_deps = [ ":linux-riscv64-boot-shim.cpp" ]
+}
+
+source_set("linux-riscv64-boot-shim.cpp") {
+  visibility = [ ":*" ]
   sources = [ "main.cc" ]
   deps = [
     "//zircon/kernel/lib/boot-options",

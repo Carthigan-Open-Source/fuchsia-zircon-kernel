@@ -17,6 +17,13 @@ import("//zircon/kernel/phys/elf/kernel_elf_interp.gni")
 import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
 
 zbi_executable("physboot") {
+  source_root = "main.rs"
+  sources = [ source_root ]
+  non_rust_deps = [ ":physboot.cpp" ]
+}
+
+source_set("physboot.cpp") {
+  visibility = [ ":*" ]
   sources = [
     "${zircon_cpu}-before-init-memory.cc",
     "main.cc",
@@ -36,6 +43,7 @@ zbi_executable("physboot") {
     "../../memory:headers",
     "../../output",
     "../../runtime",
+    "../../zbi-runtime:headers",
     "//sdk/lib/fit",
     "//src/lib/elfldltl",
     "//src/lib/zbitl",

@@ -8,8 +8,14 @@ import("//zircon/kernel/phys/qemu.gni")
 import("//zircon/kernel/phys/shim_executable.gni")
 
 shim_executable("linux-arm64-boot-shim") {
-  sources = [ "main.cc" ]
+  source_root = "main.rs"
+  sources = [ source_root ]
+  non_rust_deps = [ ":linux-arm64-boot-shim.cpp" ]
+}
 
+source_set("linux-arm64-boot-shim.cpp") {
+  visibility = [ ":*" ]
+  sources = [ "main.cc" ]
   deps = [
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/libc",

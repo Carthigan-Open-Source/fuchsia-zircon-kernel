@@ -9,23 +9,22 @@ import("//zircon/kernel/phys/phys_executable.gni")
 # Build a standalone ZBI kernel in the phys environment.
 #
 # This defines one public target that acts as a zbi_input() target.  The
-# target is used like executable(), but deps on this target from other
-# environments transparently redirect to the phys environment.  There
-# are also implicit deps to supply the ZBI headers and phys entry point
-# code that calls the C++ `ZbiMain` via the "main.h" API.
+# target is used like rustc_binary(), but deps on this target from other
+# environments transparently redirect to the phys environment.  There are
+# also implicit deps to supply the ZBI headers and the ZBI runtime.
 #
 # Parameters
 #
 #   * output_extension
-#     - Optional: See executable(), but defaults to "zbi".
+#     - Optional: As for phys_executable().
 #     - Type: string
 #     - Default: "zbi"
 #
-# See executable() for other parameters.
+# See phys_executable() for other parameters.
 #
 template("zbi_executable") {
   phys_executable(target_name) {
-    deps = []
+    non_rust_deps = []
     forward_variables_from(invoker,
                            "*",
                            [
@@ -35,7 +34,7 @@ template("zbi_executable") {
     forward_variables_from(invoker, [ "visibility" ])
 
     configs += [ "//zircon/kernel/phys/zbi-runtime:zbi-header.ld" ]
-    deps += [ "//zircon/kernel/phys/zbi-runtime" ]
+    non_rust_deps += [ "//zircon/kernel/phys/zbi-runtime" ]
 
     if (!defined(output_dir)) {
       output_dir = target_out_dir

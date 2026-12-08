@@ -32,6 +32,14 @@ if (is_phys_toolchain) {
 if (is_phys_toolchain) {
   zbi_executable("uart-input-test") {
     testonly = true
+    source_root = "//zircon/kernel/phys/test/zbi_test_main.rs"
+    sources = [ source_root ]
+    non_rust_deps = [ ":uart-input-test.cpp" ]
+  }
+
+  source_set("uart-input-test.cpp") {
+    visibility = [ ":*" ]
+    testonly = true
     sources = [ "uart-input-test.cc" ]
     deps = [
       "//zircon/kernel/lib/ktl",

@@ -70,7 +70,7 @@ template("qemu_kernel_test") {
       shim_executable(executable_target) {
         testonly = true
         visibility = [ ":*" ]
-        deps = []
+        non_rust_deps = []
 
         forward_variables_from(invoker,
                                "*",
@@ -87,7 +87,10 @@ template("qemu_kernel_test") {
                                  "timeout",
                                  "visibility",
                                ])
-        deps += qemu.deps + [ "//zircon/kernel/phys/test:qemu-test-main" ]
+        source_root = "//zircon/kernel/phys/test/qemu_test_main.rs"
+        sources = [ source_root ]
+        non_rust_deps +=
+            qemu.deps + [ "//zircon/kernel/phys/test:qemu-test-main" ]
         target_type = "phys_executable"
       }
     } else {
