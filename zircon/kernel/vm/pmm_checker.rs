@@ -9,13 +9,13 @@ use core::convert::Infallible;
 use core::ffi::{c_int, c_void};
 use core::fmt::Write;
 use pin_init::PinInit;
-use pmm_checker_bindings as bindings;
 
 use crate::arch_rs::vm::is_kernel_address;
 use crate::counters::define_kcounter;
 use crate::platform_rs::power::platform_panic_start;
 use crate::vm::page::VmPagePtr;
 use crate::vm::physmap::paddr_to_physmap;
+use boot_options::BootOptions;
 use debug::dprintf::KernelConsoleWriter;
 use debug::kernel_oops;
 use kprint::kprint;
@@ -124,7 +124,6 @@ unsafe fn dump_page_and_panic(_page: VmPagePtr, fill_size: usize, kvaddr: *const
 /// [`Self::print_status_stdout`], [`Self::validate_pattern`] or [`Self::assert_pattern`] on the
 /// same checker. Every such pair of calls must be ordered by a happens-before relationship (for
 /// example, by a lock).
-#[repr(C)]
 pub struct PmmChecker {
     /// The number of bytes to fill/validate.
     ///
@@ -140,25 +139,6 @@ pub struct PmmChecker {
     armed: UnsafeCell<bool>,
 }
 
-// Compile-time layout assertions against the C++ PmmChecker type via bindgen.
-zr::static_assert!(
-    core::mem::size_of::<PmmChecker>() == core::mem::size_of::<bindings::PmmChecker>()
-);
-zr::static_assert!(
-    core::mem::align_of::<PmmChecker>() == core::mem::align_of::<bindings::PmmChecker>()
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmChecker, fill_size)
-        == core::mem::offset_of!(bindings::PmmChecker, fill_size_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmChecker, action)
-        == core::mem::offset_of!(bindings::PmmChecker, action_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(PmmChecker, armed) == core::mem::offset_of!(bindings::PmmChecker, armed_)
-);
-
 impl Default for PmmChecker {
     fn default() -> Self {
         Self { fill_size: page::SIZE, action: Self::DEFAULT_ACTION, armed: UnsafeCell::new(false) }
@@ -166,13 +146,8 @@ impl Default for PmmChecker {
 }
 
 impl PmmChecker {
-    /// See //zircon/kernel/lib/boot-options/include/lib/boot-options/options.inc
-    /// for default value.
-    pub const DEFAULT_ACTION: CheckFailAction = match bindings::PmmChecker_kDefaultActionRaw {
-        v if v == CheckFailAction::Oops as u8 => CheckFailAction::Oops,
-        v if v == CheckFailAction::Panic as u8 => CheckFailAction::Panic,
-        _ => panic!("unknown CheckFailAction"),
-    };
+    /// See `BootOptions::pmm_checker_action` for the default value.
+    pub const DEFAULT_ACTION: CheckFailAction = BootOptions::new().pmm_checker_action;
 
     /// Returns an initializer for an unarmed checker with the default fill size and action.
     pub fn init() -> impl PinInit<Self, Infallible> {

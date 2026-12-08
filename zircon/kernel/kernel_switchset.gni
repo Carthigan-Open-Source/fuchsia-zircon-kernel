@@ -146,13 +146,6 @@ template("kernel_switchset") {
         # <kernel/thread.h> has #include <vm/kstack.h>.
         "//zircon/kernel/vm:headers.config",
 
-        # <vm/pmm_checker.h> has #include <lib/boot-options/boot-options.h>.
-        "//zircon/kernel/lib/acpi_lite:headers.config",
-        "//zircon/kernel/lib/boot-options:headers.config",
-        "//sdk/lib/devicetree:headers.config",
-        "//zircon/system/ulib/uart:headers.config",
-        "//zircon/system/ulib/hwreg:headers.config",
-
         # <kernel/thread.h> has #include
         # <lib/zircon-internal/thread_annotations.h>.
         "//zircon/system/ulib/zircon-internal:headers.config",

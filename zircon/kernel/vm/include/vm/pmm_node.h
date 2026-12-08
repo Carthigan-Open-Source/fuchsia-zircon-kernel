@@ -6,7 +6,9 @@
 #ifndef ZIRCON_KERNEL_VM_INCLUDE_VM_PMM_NODE_H_
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_PMM_NODE_H_
 
+#include <lib/fit/function.h>
 #include <lib/page/size.h>
+#include <lib/zx/result.h>
 
 #include <fbl/canary.h>
 #include <fbl/intrusive_double_list.h>
@@ -17,7 +19,6 @@
 #include <ktl/span.h>
 #include <vm/page_queues.h>
 #include <vm/pmm_arena.h>
-#include <vm/pmm_checker.h>
 
 // flags for allocation routines below
 #define PMM_ALLOC_FLAG_ANY (0 << 0)  // no restrictions on which arena to allocate from
