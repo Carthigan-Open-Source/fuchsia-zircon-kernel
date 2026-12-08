@@ -6,19 +6,25 @@
 
 //! Zero-logic C FFI shims forwarding `<arch/aspace.h>` to `super::mmu`.
 
-use super::mmu::{
-    ArmArchVmAspace, ArmVmICacheConsistencyManager, PageAllocFn, aspace_type_from_flags,
-};
+use super::mmu::{ArmArchVmAspace, ArmVmICacheConsistencyManager};
 use crate::kernel::types::PAddr;
-use crate::vm::arch_vm_aspace::{ExistingEntryAction, NonTerminalAction, TerminalAction};
+use crate::vm::arch_vm_aspace::{
+    ExistingEntryAction, NonTerminalAction, PageAllocFn, TerminalAction,
+};
+use pin_init::PinInit;
 use zx_status::Status;
 
 /// Initializes an `ArmArchVmAspace` in place using architectural MMU flags.
 ///
 /// # Safety
-/// `ptr` must be non-null, aligned to `align_of::<ArmArchVmAspace>()`, valid for writes of
-/// `size_of::<ArmArchVmAspace>()` bytes, and remain pinned in place without moving until
-/// `rust_arm64_aspace_destruct` is called on it.
+///
+/// - `ptr` must be non-null, aligned to `align_of::<ArmArchVmAspace>()`, valid for writes of
+///   `size_of::<ArmArchVmAspace>()` bytes, and remain pinned in place without moving until
+///   `rust_arm64_aspace_destruct` is called on it.
+/// - Caller must uphold [`ArmArchVmAspace::new_from_flags`]'s configuration, lifecycle, and
+///   `PageAllocFn` preconditions.
+// SAFETY: `rust_arm64_aspace_construct_flags` is a unique linker symbol matching
+// `<arch/aspace.h>`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_arm64_aspace_construct_flags(
     ptr: *mut ArmArchVmAspace,
@@ -27,10 +33,10 @@ unsafe extern "C" fn rust_arm64_aspace_construct_flags(
     mmu_flags: u8,
     paf: Option<PageAllocFn>,
 ) {
+    // SAFETY: Caller upholds `ArmArchVmAspace::new_from_flags`'s preconditions.
+    let init = unsafe { ArmArchVmAspace::new_from_flags(base, size, mmu_flags, paf) };
     // SAFETY: Caller guarantees `ptr` is valid, aligned, pinned storage for `ArmArchVmAspace`.
-    unsafe {
-        ArmArchVmAspace::init_in_place(ptr, base, size, aspace_type_from_flags(mmu_flags), paf)
-    };
+    let Ok(()) = unsafe { init.__pinned_init(ptr) };
 }
 
 /// Drops an `ArmArchVmAspace` in place, leaving `*ptr` uninitialized.

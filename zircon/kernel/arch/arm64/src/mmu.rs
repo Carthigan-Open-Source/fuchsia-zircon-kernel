@@ -29,9 +29,9 @@ use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_NS, ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ,
     ARCH_MMU_FLAG_PERM_RWX_MASK, ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE,
     ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING,
-    ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_HARVEST, ARCH_UNMAP_OPTION_NONE, ArchMmuFlags,
-    ArchUnmapOptions, ExistingEntryAction, NonTerminalAction, TerminalAction,
-    arch_mmu_flags_uncached,
+    ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_HARVEST, ARCH_UNMAP_OPTION_NONE, ArchAspaceFlags,
+    ArchMmuFlags, ArchUnmapOptions, ExistingEntryAction, NonTerminalAction, PageAllocFn,
+    TerminalAction, arch_mmu_flags_uncached,
 };
 use crate::vm::mapping_cursor::{MappingCursor, VirtualAddressCursor};
 use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr};
@@ -70,10 +70,6 @@ macro_rules! local_ktrace {
 
 type Pte = AtomicU64;
 type FirstLeafMappingResult = Result<(usize, usize, u64), (Status, usize, usize, u64)>;
-
-/// Optional custom page allocator callback supplied for testing.
-pub(super) type PageAllocFn =
-    unsafe extern "C" fn(alloc_flags: u32, p: *mut *mut VmPage, pa: *mut u64) -> Result<(), Status>;
 
 const MMU_KERNEL_SIZE_SHIFT: u32 = bindings::kMmuKernelSizeShift;
 const MMU_KERNEL_TOP_SHIFT: u32 = bindings::kMmuKernelTopShift;
@@ -663,7 +659,7 @@ unsafe fn rcu_page_table_slice<'r>(
 /// ARM64 address space type.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub(super) enum ArmAspaceType {
+enum ArmAspaceType {
     /// Userspace address space.
     User,
     /// Kernel address space.
@@ -682,8 +678,8 @@ enum ArmAspaceRole {
     Unified,
 }
 
-/// Converts architectural MMU flags into the corresponding ARM64 address space type.
-pub(super) const fn aspace_type_from_flags(mmu_flags: ArchMmuFlags) -> ArmAspaceType {
+/// Converts architectural aspace flags into the corresponding ARM64 address space type.
+const fn aspace_type_from_flags(mmu_flags: ArchAspaceFlags) -> ArmAspaceType {
     // Kernel/Guest flags are mutually exclusive. Ensure at most 1 is set.
     let is_kernel = (mmu_flags & ARCH_ASPACE_FLAG_KERNEL) != 0;
     let is_guest = (mmu_flags & ARCH_ASPACE_FLAG_GUEST) != 0;
@@ -1308,6 +1304,28 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         None
     }
 
+    /// Invokes a test-provided page allocation callback out of line from
+    /// [`Self::alloc_page_table`].
+    ///
+    /// # Safety
+    ///
+    /// `paf` must satisfy [`ArmArchVmAspace::new_from_flags`]'s `PageAllocFn` contract (including
+    /// being safe to invoke while `self.aspace.lock` is held).
+    #[cold]
+    #[inline(never)]
+    unsafe fn alloc_page_with_test_fn(paf: PageAllocFn) -> Result<VmPagePtr, Status> {
+        let mut page_ptr: *mut VmPage = core::ptr::null_mut();
+        let mut paddr = PAddr(0);
+        // SAFETY: Caller guarantees `paf` is safe to invoke while `self.aspace.lock` is held, and
+        // `&mut page_ptr` / `&mut paddr` are non-null, aligned, non-overlapping out-pointers valid
+        // for writes.
+        unsafe { paf(0, &mut page_ptr, &mut paddr) }?;
+        // SAFETY: Per `ArmArchVmAspace::new_from_flags`'s `# Safety` contract, when `paf` returns
+        // `Ok(())` it has written a freshly allocated, exclusively owned PMM `VmPage` pointer in
+        // `ALLOC` state to `page_ptr`.
+        unsafe { VmPagePtr::from_raw(page_ptr) }.ok_or(Status::NO_MEMORY)
+    }
+
     fn alloc_page_table(&self) -> Result<VmPagePtr, Status> {
         let page_size_shift = self.aspace.page_size_shift.load(Ordering::Relaxed);
         ltracef!("page_size_shift {page_size_shift}\n");
@@ -1315,23 +1333,15 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         // currently we only support allocating a single page
         debug_assert_eq!(page_size_shift, page::SHIFT as u32);
 
-        let test_alloc = |paf: PageAllocFn| -> Result<VmPagePtr, Status> {
-            let mut page_ptr: *mut VmPage = core::ptr::null_mut();
-            let mut paddr: u64 = 0;
-            // SAFETY: `paf` is a valid caller-supplied allocator callback and stack out-pointers
-            // are valid.
-            unsafe { paf(0, &mut page_ptr, &mut paddr) }?;
-            // SAFETY: `paf` returned `ZX_OK`, providing a valid non-null `vm_page_t*`.
-            unsafe { VmPagePtr::from_raw(page_ptr) }.ok_or(Status::NO_MEMORY)
-        };
-
-        // Allocate a page from the pmm via function pointer passed to us in Init().
-        // The default is cache_alloc_page so test and explicitly call it to avoid any unnecessary
-        // virtual functions.
+        // Allocate a page from the PMM via the optional `test_page_alloc_func` passed at
+        // construction, falling back directly to `cache_alloc_page()` (no virtual dispatch).
         let result = match self.aspace.test_page_alloc_func {
             // SAFETY: Called from non-interrupt, blockable thread context.
             None => unsafe { cache_alloc_page() },
-            Some(paf) => test_alloc(paf),
+            // SAFETY: `ArmArchVmAspace::new_from_flags`'s `# Safety` contract guarantees
+            // `test_page_alloc_func` satisfies `PageAllocFn`'s contract while `self.aspace.lock`
+            // is held (proven by `self`).
+            Some(paf) => unsafe { Self::alloc_page_with_test_fn(paf) },
         };
         if let Ok(page) = result {
             // SAFETY: We just allocated `page` and own its state and `mmu.num_mappings` field.
@@ -2390,6 +2400,12 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         self.aspace.canary.assert();
         ltracef!("aspace {:p}, vaddr {vaddr:#x}\n", self.aspace);
 
+        if self.aspace.is_unified() {
+            core::hint::cold_path();
+            debug_assert!(false, "query called on unified aspace");
+            return Err(Status::BAD_STATE);
+        }
+
         let tt_virt = self.aspace.tt_virt.load(Ordering::Relaxed);
         assert!(!tt_virt.is_null());
 
@@ -2570,7 +2586,13 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
 }
 
 impl ArmArchVmAspace {
-    fn new(
+    /// Constructs an `ArmArchVmAspace` in place.
+    ///
+    /// # Safety
+    ///
+    /// Same configuration, lifecycle, and `PageAllocFn` preconditions as [`Self::new_from_flags`]
+    /// for `(base, size, aspace_type)` and `paf`.
+    unsafe fn new(
         base: usize,
         size: usize,
         aspace_type: ArmAspaceType,
@@ -2608,19 +2630,34 @@ impl ArmArchVmAspace {
         })
     }
 
-    /// Initializes an `ArmArchVmAspace` in place at `ptr`.
+    /// Constructs an `ArmArchVmAspace` in place using architectural aspace flags.
     ///
     /// # Safety
-    /// `ptr` must be valid, properly aligned storage for `Self` that remains pinned until dropped.
-    pub(super) unsafe fn init_in_place(
-        ptr: *mut Self,
+    ///
+    /// - At most one of `ARCH_ASPACE_FLAG_KERNEL` and `ARCH_ASPACE_FLAG_GUEST` may be set in
+    ///   `mmu_flags`.
+    /// - `(base, size, mmu_flags)` must define a valid ARM64 address space configuration, and the
+    ///   caller must uphold the lifecycle invariants: operational methods must not be called before
+    ///   an `init*` method succeeds or after `destroy`, and whenever any `init*` method has been
+    ///   called (even if it failed), all mappings must be cleaned up as required and `destroy` must
+    ///   be called before the `ArmArchVmAspace` is dropped.
+    /// - If `paf` is `Some`, it must be safe for `ArmArchVmAspace` to invoke whenever it allocates
+    ///   page tables (including while `self.lock` is held, so it must not re-enter
+    ///   `ArmArchVmAspace`, violate lock ordering, or unwind), requiring at most that `p` and `pa`
+    ///   are non-null, valid, aligned, and non-overlapping for writes. Whenever `paf` returns
+    ///   `Ok(())`, it must write a non-null, freshly allocated, exclusively owned, non-loaned,
+    ///   unlinked, physmap-mapped PMM `VmPage` pointer in `ALLOC` state to `*p` and its matching
+    ///   physical address (`*pa == page.paddr()`) to `*pa`, transferring ownership of that page to
+    ///   `self`.
+    pub unsafe fn new_from_flags(
         base: usize,
         size: usize,
-        aspace_type: ArmAspaceType,
+        mmu_flags: ArchAspaceFlags,
         paf: Option<PageAllocFn>,
-    ) {
-        // SAFETY: Caller guarantees `ptr` points to valid, aligned, pinned storage for `Self`.
-        let Ok(()) = unsafe { Self::new(base, size, aspace_type, paf).__pinned_init(ptr) };
+    ) -> impl PinInit<Self> {
+        // SAFETY: Caller upholds this function's configuration, flag mutual-exclusivity,
+        // lifecycle, and `PageAllocFn` preconditions.
+        unsafe { Self::new(base, size, aspace_type_from_flags(mmu_flags), paf) }
     }
 
     #[inline(always)]
@@ -2773,7 +2810,7 @@ impl ArmArchVmAspace {
     }
 
     /// Returns the physical address of the root translation table.
-    pub(super) fn arch_table_phys(&self) -> u64 {
+    pub fn arch_table_phys(&self) -> u64 {
         self.tt_phys.load(Ordering::Relaxed)
     }
 
@@ -2786,15 +2823,22 @@ impl ArmArchVmAspace {
     ///
     /// # Safety
     ///
-    /// The caller must uphold the preconditions documented on
-    /// [`crate::vm::arch_vm_aspace::ArchVmAspace::arch_set_asid`], which is the only intended
-    /// caller.
+    /// The caller must ensure:
+    /// - `self` is an initialized, undestroyed guest (`ArmAspaceType::Guest`) address space with
+    ///   no mappings installed yet, and no concurrent operations on `self` race with this call
+    ///   (establishing happens-before any subsequent operations on `self`).
+    /// - The kernel is executing at EL2 with `FEAT_VHE` enabled.
+    /// - `asid` is non-zero (`0` is reserved for the host and `MMU_ARM64_UNUSED_ASID` is invalid)
+    ///   and fits within the active hardware VMID width (`1..=u8::MAX as u16`, or `1..u16::MAX`
+    ///   when 16-bit VMIDs are enabled in `VTCR_EL2.VS`).
+    /// - While `self` can be entered by a VCPU (`HCR_EL2.VM == 1`), `asid` does not collide with
+    ///   any VMID concurrently assigned to another live guest `ArmArchVmAspace`.
     pub unsafe fn arch_set_asid(&self, asid: u16) {
         self.asid.store(asid, Ordering::Relaxed);
     }
 
     /// Returns a page-aligned candidate virtual address starting at `base`.
-    pub(super) fn pick_spot(
+    pub fn pick_spot(
         &self,
         base: usize,
         _end: usize,
@@ -2806,8 +2850,11 @@ impl ArmArchVmAspace {
         page::round_up(base)
     }
 
+    // Keep ThinLTO from inlining `KMutexGuard` lockdep acquire/release into every `.query()`
+    // caller once called directly without the FFI shim.
     /// Queries the physical address and architectural MMU flags mapped at `vaddr`.
-    pub(super) fn query(&self, vaddr: usize) -> Result<(u64, ArchMmuFlags), Status> {
+    #[inline(never)]
+    pub fn query(&self, vaddr: usize) -> Result<(u64, ArchMmuFlags), Status> {
         lock!(let al = self.lock_lock());
         let locked = LockedAspace::new(self, &al);
         locked.query_locked(vaddr)
@@ -2816,10 +2863,16 @@ impl ArmArchVmAspace {
     /// Maps `count` contiguous physical pages starting at `paddr` to `vaddr`.
     ///
     /// # Safety
-    /// `self` must be an initialized `ArmArchVmAspace` (after early-boot `zva_size` setup), and
-    /// mapping `[paddr, paddr + count * page::SIZE)` at `vaddr` with `mmu_flags` must preserve
-    /// memory safety and valid physical page ownership without aliasing active kernel mappings.
-    pub(super) unsafe fn map_contiguous(
+    ///
+    /// - `self` must be an initialized, non-unified `ArmArchVmAspace` (after early-boot
+    ///   `ARM64_CACHE_FEATURES.zva_size` setup); calling on a unified aspace would mutate
+    ///   `restricted`'s aliased page tables and `tt_page` mapping counts without holding
+    ///   `restricted.lock`.
+    /// - `count * page::SIZE` must not overflow `usize`, and `[vaddr, vaddr + count * page::SIZE)`
+    ///   must lie within `[self.base, self.base + self.size)`.
+    /// - Mapping `[paddr, paddr + count * page::SIZE)` at `vaddr` with `mmu_flags` must preserve
+    ///   memory safety and valid physical page ownership without aliasing active kernel mappings.
+    pub unsafe fn map_contiguous(
         &self,
         vaddr: usize,
         paddr: u64,
@@ -2956,11 +3009,18 @@ impl ArmArchVmAspace {
     /// Maps physical pages in `phys` starting at `vaddr`.
     ///
     /// # Safety
-    /// `self` must be an initialized `ArmArchVmAspace` (after early-boot `zva_size` setup), and
-    /// mapping `phys` at `vaddr` with `mmu_flags` and `existing_action` must preserve memory
-    /// safety and valid physical page ownership without invalidating or aliasing active kernel
-    /// mappings.
-    pub(super) unsafe fn map(
+    ///
+    /// - `self` must be an initialized, non-unified `ArmArchVmAspace` (after early-boot
+    ///   `ARM64_CACHE_FEATURES.zva_size` setup); calling on a unified aspace would mutate
+    ///   `restricted`'s aliased page tables and `tt_page` mapping counts without holding
+    ///   `restricted.lock`.
+    /// - `phys.len() * page::SIZE` must not overflow `usize`, and
+    ///   `[vaddr, vaddr + phys.len() * page::SIZE)` must lie within
+    ///   `[self.base, self.base + self.size)`.
+    /// - Mapping `phys` at `vaddr` with `mmu_flags` and `existing_action` must preserve memory
+    ///   safety and valid physical page ownership without invalidating or aliasing active kernel
+    ///   mappings.
+    pub unsafe fn map(
         &self,
         vaddr: usize,
         phys: &[PAddr],
@@ -3107,10 +3167,16 @@ impl ArmArchVmAspace {
     /// Unmaps `count` pages starting at `vaddr`.
     ///
     /// # Safety
-    /// `self` must be an initialized `ArmArchVmAspace`, and unmapping
-    /// `[vaddr, vaddr + count * page::SIZE)` with `unmap_options` must preserve memory safety and
-    /// valid physical page ownership without invalidating active kernel virtual mappings.
-    pub(super) unsafe fn unmap(
+    ///
+    /// - `self` must be an initialized, non-unified `ArmArchVmAspace`; calling on a unified aspace
+    ///   would mutate `restricted`'s aliased page tables and `tt_page` mapping counts without
+    ///   holding `restricted.lock`.
+    /// - `count * page::SIZE` must not overflow `usize`, and `[vaddr, vaddr + count * page::SIZE)`
+    ///   must lie within `[self.base, self.base + self.size)`.
+    /// - Unmapping `[vaddr, vaddr + count * page::SIZE)` with `unmap_options` must preserve memory
+    ///   safety and valid physical page ownership without invalidating active kernel virtual
+    ///   mappings.
+    pub unsafe fn unmap(
         &self,
         vaddr: usize,
         count: usize,
@@ -3173,10 +3239,16 @@ impl ArmArchVmAspace {
     /// Updates protection attributes on `count` pages starting at `vaddr`.
     ///
     /// # Safety
-    /// `self` must be an initialized `ArmArchVmAspace`, and updating permissions on
-    /// `[vaddr, vaddr + count * page::SIZE)` with `mmu_flags` and `enlarge` must preserve memory
-    /// safety and valid page ownership without invalidating active kernel virtual mappings.
-    pub(super) unsafe fn protect(
+    ///
+    /// - `self` must be an initialized, non-unified `ArmArchVmAspace`; calling on a unified aspace
+    ///   would mutate `restricted`'s aliased page tables and `tt_page` mapping counts without
+    ///   holding `restricted.lock`.
+    /// - `count * page::SIZE` must not overflow `usize`, and `[vaddr, vaddr + count * page::SIZE)`
+    ///   must lie within `[self.base, self.base + self.size)`.
+    /// - Updating permissions on `[vaddr, vaddr + count * page::SIZE)` with `mmu_flags` and
+    ///   `enlarge` must preserve memory safety and valid page ownership without invalidating active
+    ///   kernel virtual mappings.
+    pub unsafe fn protect(
         &self,
         vaddr: usize,
         count: usize,
@@ -3261,7 +3333,7 @@ impl ArmArchVmAspace {
     /// mappings in `[vaddr, vaddr + count * page::SIZE)` with `non_terminal_action` and
     /// `terminal_action` must preserve memory safety and valid physical page ownership without
     /// invalidating active kernel virtual mappings.
-    pub(super) unsafe fn harvest_accessed(
+    pub unsafe fn harvest_accessed(
         &self,
         vaddr: usize,
         count: usize,
@@ -3357,7 +3429,7 @@ impl ArmArchVmAspace {
     /// # Safety
     /// `self` must be an initialized non-unified `ArmArchVmAspace`, and `destroy()` must not be
     /// called concurrently with `mark_accessed()`.
-    pub(super) unsafe fn mark_accessed(&self, vaddr: usize, count: usize) -> Result<(), Status> {
+    pub unsafe fn mark_accessed(&self, vaddr: usize, count: usize) -> Result<(), Status> {
         crate::vm::vm::vm_ktrace_duration!(
             2,
             "ArmArchVmAspace::MarkAccessed",
@@ -3420,7 +3492,7 @@ impl ArmArchVmAspace {
 
     /// Returns whether any mappings in this aspace have been accessed since the previous check,
     /// optionally clearing the flag.
-    pub(super) fn accessed_since_last_check(&self, clear: bool) -> bool {
+    pub fn accessed_since_last_check(&self, clear: bool) -> bool {
         // `Ordering::Relaxed` is sufficient for this standalone advisory flag.
         let accessed = self.accessed_since_last_check.load(Ordering::Relaxed);
         if clear && accessed {
@@ -3432,11 +3504,18 @@ impl ArmArchVmAspace {
     /// Initializes this address space's root translation table and ASID state.
     ///
     /// # Safety
-    /// `self` must not yet be initialized, `self.base` and `self.size` must satisfy architectural
-    /// range invariants for `self.aspace_type`, and for `ArmAspaceType::Kernel`,
-    /// `arm64_mmu_early_init()` must have completed and at most one kernel `ArmArchVmAspace` may
-    /// own `root_kernel_page_table_phys`.
-    pub(super) unsafe fn init(&self) -> Result<(), Status> {
+    ///
+    /// - `init()` must be called at most once on `self`, without concurrent operations racing on
+    ///   `self`, and `self.base` and `self.size` must satisfy architectural range invariants for
+    ///   `self.aspace_type`.
+    /// - For `ArmAspaceType::Kernel` and `ArmAspaceType::User`, [`arm64_mmu_early_init`] must have
+    ///   completed (this reads `FEAT_ASID_ENABLED` and calls `asid_alloc()`).
+    /// - For `ArmAspaceType::User` and `ArmAspaceType::Guest`, early-boot
+    ///   `ARM64_CACHE_FEATURES.zva_size` setup must have completed (this calls [`arch_zero_page`]).
+    /// - For `ArmAspaceType::Kernel`, [`handoff_page_tables_from_physboot`] must have completed so
+    ///   the kernel root page table `VmPage` is in `VmPageState::MMU` state, and at most one kernel
+    ///   `ArmArchVmAspace` may own `root_kernel_page_table_phys`.
+    pub unsafe fn init(&self) -> Result<(), Status> {
         self.canary.assert();
         let type_name = arm_aspace_type_name(self.aspace_type);
         ltracef!(
@@ -3540,7 +3619,7 @@ impl ArmArchVmAspace {
     /// # Safety
     /// `self` must be an uninitialized user `ArmArchVmAspace` whose `base` and `size` satisfy
     /// architectural user restricted address space geometry invariants.
-    pub(super) unsafe fn init_restricted(&self) -> Result<(), Status> {
+    pub unsafe fn init_restricted(&self) -> Result<(), Status> {
         self.role.store(ArmAspaceRole::Restricted as u8, Ordering::Relaxed);
         // SAFETY: Caller upholds `init` preconditions for this restricted user address space.
         unsafe { self.init() }
@@ -3552,7 +3631,7 @@ impl ArmArchVmAspace {
     /// # Safety
     /// `self` must be an uninitialized user `ArmArchVmAspace` whose `base` and `size` satisfy
     /// architectural user shared address space geometry invariants.
-    pub(super) unsafe fn init_shared(&self) -> Result<(), Status> {
+    pub unsafe fn init_shared(&self) -> Result<(), Status> {
         // SAFETY: Caller upholds `init` preconditions for this shared user address space.
         unsafe { self.init() }?;
         self.role.store(ArmAspaceRole::Shared as u8, Ordering::Relaxed);
@@ -3617,7 +3696,7 @@ impl ArmArchVmAspace {
     /// empty non-unified aspace initialized via `init_restricted()` with top-level indices
     /// disjoint from `shared`, and both `shared` and `restricted` must remain live and
     /// undestroyed until after `self.destroy()` completes.
-    pub(super) unsafe fn init_unified(
+    pub unsafe fn init_unified(
         &self,
         shared: &ArmArchVmAspace,
         restricted: &ArmArchVmAspace,
@@ -3754,7 +3833,7 @@ impl ArmArchVmAspace {
 
     /// Disables further page table updates on this address space and verifies individual aspaces
     /// are empty.
-    pub(super) fn disable_updates(&self) {
+    pub fn disable_updates(&self) {
         self.canary.assert();
 
         lock!(let mut a = self.lock_lock());
@@ -3809,12 +3888,16 @@ impl ArmArchVmAspace {
             let end = (self.base + (self.size - 1)) >> top_index_shift;
             for entry in &top_table[start..=end] {
                 let pte = load_pte(entry, Ordering::Relaxed);
+                if !is_pte_valid(pte) {
+                    continue;
+                }
                 let paddr = pte & MMU_PTE_OUTPUT_ADDR_MASK;
                 let page = pmm::paddr_to_vm_page(PAddr(paddr as usize))
                     .expect("shared top-level PTE must reference a valid VmPage");
                 debug_assert_eq!(page.state(), VmPageState(vm_page_state::MMU));
-                // SAFETY: Every top-level entry in `start..=end` was populated by `init_shared()`
-                // with an `MMU` page table page (verified above), and the caller of `destroy()`
+                // SAFETY: Every valid top-level entry in `start..=end` was populated by
+                // `init_shared()` with an `MMU` page table page (invalid entries left by a
+                // partial `init_shared()` OOM are skipped above), and the caller of `destroy()`
                 // guarantees all referencing unified aspaces are destroyed with no concurrent
                 // operations.
                 unsafe { cache_free_page(page) };
@@ -3922,7 +4005,7 @@ impl ArmArchVmAspace {
     /// `destroy()`, any unified aspaces referencing `self` must already be destroyed, and if
     /// `self` is unified its constituent `shared` and `restricted` aspaces must still be live and
     /// undestroyed.
-    pub(super) unsafe fn destroy(&self) -> Result<(), Status> {
+    pub unsafe fn destroy(&self) -> Result<(), Status> {
         self.canary.assert();
         ltracef!("aspace {:p}\n", self);
 
@@ -3961,7 +4044,7 @@ impl ArmArchVmAspace {
     /// `old_aspace` must match the user address space active on the current CPU (or `None` for
     /// kernel-only), `aspace` must be an initialized user `ArmArchVmAspace` (or `None`), and local
     /// interrupts/scheduler state must prevent migration across the switch.
-    pub(super) unsafe fn context_switch(
+    pub unsafe fn context_switch(
         old_aspace: Option<&ArmArchVmAspace>,
         aspace: Option<&ArmArchVmAspace>,
     ) {
@@ -4496,7 +4579,10 @@ zr::static_assert_size_and_align!(
 /// arm64 mmu tests
 #[unittest::suite(name = "arm64_mmu")]
 mod tests {
-    use super::super::{USER_ASPACE_BASE, USER_ASPACE_SIZE, USER_RESTRICTED_ASPACE_SIZE};
+    use super::super::{
+        KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE, USER_ASPACE_BASE, USER_ASPACE_SIZE,
+        USER_RESTRICTED_ASPACE_SIZE,
+    };
     use crate::vm::physmap::physmap_size;
     use regio::arm64::{SysReg, spec};
     use unittest::{
@@ -4516,46 +4602,106 @@ mod tests {
     /// them. The caller must destroy the unified aspace before the other two.
     macro_rules! init_unified_aspaces {
         ($shared:ident, $restricted:ident, $unified:ident) => {
-            stack_pin_init!(
-                let $shared = ArmArchVmAspace::new(
+            // SAFETY: `[SHARED_ASPACE_BASE, SHARED_ASPACE_BASE + SHARED_ASPACE_SIZE)` is a valid
+            // shared user range, `paf` is `None`, and the caller destroys `$shared` before drop.
+            let shared_init = unsafe {
+                ArmArchVmAspace::new(
                     SHARED_ASPACE_BASE,
                     SHARED_ASPACE_SIZE,
                     ArmAspaceType::User,
                     None,
                 )
-            );
-            stack_pin_init!(
-                let $restricted = ArmArchVmAspace::new(
+            };
+            stack_pin_init!(let $shared = shared_init);
+            // SAFETY: `[RESTRICTED_ASPACE_BASE, RESTRICTED_ASPACE_BASE + RESTRICTED_ASPACE_SIZE)`
+            // is a valid restricted user range, `paf` is `None`, and the caller destroys
+            // `$restricted` before drop.
+            let restricted_init = unsafe {
+                ArmArchVmAspace::new(
                     RESTRICTED_ASPACE_BASE,
                     RESTRICTED_ASPACE_SIZE,
                     ArmAspaceType::User,
                     None,
                 )
-            );
+            };
+            stack_pin_init!(let $restricted = restricted_init);
             // A unified aspace manages no mappings of its own, so it has an empty range.
-            stack_pin_init!(let $unified = ArmArchVmAspace::new(0, 0, ArmAspaceType::User, None));
+            // SAFETY: `(0, 0)` is the valid empty range for a unified user aspace, `paf` is
+            // `None`, and the caller destroys `$unified` before drop.
+            let unified_init = unsafe { ArmArchVmAspace::new(0, 0, ArmAspaceType::User, None) };
+            stack_pin_init!(let $unified = unified_init);
 
-            // SAFETY: `$shared` is freshly constructed with the range of a shared aspace.
-            assert_ok!(unsafe { $shared.init_shared() });
-            // SAFETY: `$restricted` is freshly constructed with the range of a restricted aspace.
-            assert_ok!(unsafe { $restricted.init_restricted() });
-            // SAFETY: `$unified` is freshly constructed, `$restricted` is still empty and covers
-            // top-level entries disjoint from `$shared`, and both outlive `$unified`.
-            assert_ok!(unsafe { $unified.init_unified(&$shared, &$restricted) });
+            {
+                let mut destroy_shared = zr::defer(|| {
+                    // SAFETY: `$shared` is local and inactive; `$unified` is destroyed first
+                    // (LIFO) if its init ran, and `destroy()` permits uninitialized or partially
+                    // initialized shared aspaces.
+                    let _ = unsafe { $shared.destroy() };
+                });
+                // SAFETY: `$shared` is freshly constructed with the range of a shared aspace.
+                assert_ok!(unsafe { $shared.init_shared() });
+                let mut destroy_restricted = zr::defer(|| {
+                    // SAFETY: `$restricted` is local and inactive; `$unified` is destroyed first
+                    // (LIFO) if its init ran, and `destroy()` permits uninitialized aspaces.
+                    let _ = unsafe { $restricted.destroy() };
+                });
+                // SAFETY: `$restricted` is freshly constructed with the range of a restricted
+                // aspace.
+                assert_ok!(unsafe { $restricted.init_restricted() });
+                let mut destroy_unified = zr::defer(|| {
+                    // SAFETY: `$unified` is local and inactive; `$shared` and `$restricted` are
+                    // still live (destroyed later in LIFO order), and `destroy()` permits
+                    // uninitialized aspaces.
+                    let _ = unsafe { $unified.destroy() };
+                });
+                // SAFETY: `$unified` is freshly constructed, `$restricted` is still empty and
+                // covers top-level entries disjoint from `$shared`, and both outlive `$unified`.
+                assert_ok!(unsafe { $unified.init_unified(&$shared, &$restricted) });
+                destroy_unified.cancel();
+                destroy_restricted.cancel();
+                destroy_shared.cancel();
+            }
         };
+    }
+
+    #[doc = "new-from-flags"]
+    #[test]
+    fn new_from_flags() {
+        // SAFETY: Valid user range, `paf` is `None`, and `init*` is never called before drop.
+        let user_init =
+            unsafe { ArmArchVmAspace::new_from_flags(USER_ASPACE_BASE, USER_ASPACE_SIZE, 0, None) };
+        stack_pin_init!(let user = user_init);
+        expect_true!(user.aspace_type == ArmAspaceType::User);
+
+        // SAFETY: Valid kernel range, `paf` is `None`, and `init*` is never called before drop.
+        let kernel_init = unsafe {
+            ArmArchVmAspace::new_from_flags(
+                KERNEL_ASPACE_BASE,
+                KERNEL_ASPACE_SIZE,
+                ARCH_ASPACE_FLAG_KERNEL,
+                None,
+            )
+        };
+        stack_pin_init!(let kernel = kernel_init);
+        expect_true!(kernel.aspace_type == ArmAspaceType::Kernel);
+
+        // SAFETY: Valid guest range, `paf` is `None`, and `init*` is never called before drop.
+        let guest_init = unsafe {
+            ArmArchVmAspace::new_from_flags(0, 2 * page::SIZE, ARCH_ASPACE_FLAG_GUEST, None)
+        };
+        stack_pin_init!(let guest = guest_init);
+        expect_true!(guest.aspace_type == ArmAspaceType::Guest);
     }
 
     #[doc = "perms"]
     #[test]
     fn perms() {
-        stack_pin_init!(
-            let aspace = ArmArchVmAspace::new(
-                USER_ASPACE_BASE,
-                USER_ASPACE_SIZE,
-                ArmAspaceType::User,
-                None,
-            )
-        );
+        // SAFETY: `[USER_ASPACE_BASE, USER_ASPACE_BASE + USER_ASPACE_SIZE)` is a valid user range,
+        // `paf` is `None`, and all mappings are unmapped and `destroy()` called before drop.
+        let aspace_init = unsafe {
+            ArmArchVmAspace::new(USER_ASPACE_BASE, USER_ASPACE_SIZE, ArmAspaceType::User, None)
+        };
+        stack_pin_init!(let aspace = aspace_init);
         // SAFETY: `aspace` is freshly constructed with valid user range `[USER_ASPACE_BASE, ...)`.
         expect_ok!(unsafe { aspace.init() });
 
@@ -4626,14 +4772,12 @@ mod tests {
     #[test]
     fn destroy_without_init() {
         // See that it's OK to Destroy even if Init was never called.
-        stack_pin_init!(
-            let aspace = ArmArchVmAspace::new(
-                USER_ASPACE_BASE,
-                USER_ASPACE_SIZE,
-                ArmAspaceType::User,
-                None,
-            )
-        );
+        // SAFETY: `[USER_ASPACE_BASE, USER_ASPACE_BASE + USER_ASPACE_SIZE)` is a valid user range,
+        // `paf` is `None`, and `destroy()` is called before drop.
+        let aspace_init = unsafe {
+            ArmArchVmAspace::new(USER_ASPACE_BASE, USER_ASPACE_SIZE, ArmAspaceType::User, None)
+        };
+        stack_pin_init!(let aspace = aspace_init);
         // SAFETY: `aspace` is local, inactive, and `destroy()` permits uninitialized aspaces.
         assert_ok!(unsafe { aspace.destroy() });
 
@@ -4645,14 +4789,17 @@ mod tests {
     #[doc = "non-physmap-exec"]
     #[test]
     fn non_physmap_exec() {
-        stack_pin_init!(
-            let aspace = ArmArchVmAspace::new(
-                USER_ASPACE_BASE,
-                USER_ASPACE_SIZE,
-                ArmAspaceType::User,
-                None,
-            )
-        );
+        // SAFETY: `[USER_ASPACE_BASE, USER_ASPACE_BASE + USER_ASPACE_SIZE)` is a valid user range,
+        // `paf` is `None`, and `destroy_aspace` / explicit teardown destroys `aspace` before drop.
+        let aspace_init = unsafe {
+            ArmArchVmAspace::new(USER_ASPACE_BASE, USER_ASPACE_SIZE, ArmAspaceType::User, None)
+        };
+        stack_pin_init!(let aspace = aspace_init);
+        let mut destroy_aspace = zr::defer(|| {
+            // SAFETY: `aspace` is local and inactive, and `destroy()` permits uninitialized
+            // aspaces.
+            let _ = unsafe { aspace.destroy() };
+        });
         // SAFETY: `aspace` is freshly constructed with valid user range `[USER_ASPACE_BASE, ...)`.
         assert_ok!(unsafe { aspace.init() });
 
@@ -4698,6 +4845,7 @@ mod tests {
         // SAFETY: `aspace` is local and inactive.
         expect_ok!(unsafe { aspace.unmap(TEST_VIRTUAL_ADDRESS, 1, ARCH_UNMAP_OPTION_NONE) });
 
+        destroy_aspace.cancel();
         // SAFETY: `aspace` was never active on any CPU and all mappings have been unmapped.
         expect_ok!(unsafe { aspace.destroy() });
     }
@@ -4705,14 +4853,17 @@ mod tests {
     #[doc = "upgrade-parity-and-ro-bbm"]
     #[test]
     fn upgrade_parity_and_ro_bbm() {
-        stack_pin_init!(
-            let aspace = ArmArchVmAspace::new(
-                USER_ASPACE_BASE,
-                USER_ASPACE_SIZE,
-                ArmAspaceType::User,
-                None,
-            )
-        );
+        // SAFETY: `[USER_ASPACE_BASE, USER_ASPACE_BASE + USER_ASPACE_SIZE)` is a valid user range,
+        // `paf` is `None`, and `destroy_aspace` / explicit teardown destroys `aspace` before drop.
+        let aspace_init = unsafe {
+            ArmArchVmAspace::new(USER_ASPACE_BASE, USER_ASPACE_SIZE, ArmAspaceType::User, None)
+        };
+        stack_pin_init!(let aspace = aspace_init);
+        let mut destroy_aspace = zr::defer(|| {
+            // SAFETY: `aspace` is local and inactive; `unmap_pages` runs first (LIFO) if `map`
+            // succeeded, and `destroy()` permits uninitialized aspaces.
+            let _ = unsafe { aspace.destroy() };
+        });
         // SAFETY: `aspace` is freshly constructed with valid user range `[USER_ASPACE_BASE, ...)`.
         assert_ok!(unsafe { aspace.init() });
 
@@ -4737,6 +4888,11 @@ mod tests {
                 RW_FLAGS,
                 ExistingEntryAction::Error,
             )
+        });
+        let mut unmap_pages = zr::defer(|| {
+            // SAFETY: `aspace` is initialized, local, and inactive, and `[TEST_VIRTUAL_ADDRESS,
+            // TEST_VIRTUAL_ADDRESS + 2 * page::SIZE)` lies within `aspace`'s user bounds.
+            let _ = unsafe { aspace.unmap(TEST_VIRTUAL_ADDRESS, 2, ARCH_UNMAP_OPTION_NONE) };
         });
 
         {
@@ -4851,8 +5007,10 @@ mod tests {
             }
         }
 
+        unmap_pages.cancel();
         // SAFETY: `aspace` is local and inactive; unmap both pages before teardown.
         expect_ok!(unsafe { aspace.unmap(TEST_VIRTUAL_ADDRESS, 2, ARCH_UNMAP_OPTION_NONE) });
+        destroy_aspace.cancel();
         // SAFETY: `aspace` was never active on any CPU and all mappings have been unmapped.
         expect_ok!(unsafe { aspace.destroy() });
     }

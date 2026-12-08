@@ -2151,7 +2151,7 @@ impl PinnedDrop for PageTable {
 /// x86-64 architectural virtual memory address space implementation.
 #[pin_data(PinnedDrop)]
 #[repr(C)]
-pub(super) struct X86ArchVmAspace {
+pub struct X86ArchVmAspace {
     canary: fbl::Canary<{ fbl::magic(b"VAAS") }>,
 
     /// CPUs that are currently executing in this aspace.
@@ -2233,7 +2233,7 @@ impl X86ArchVmAspace {
     /// - `test_paf` must satisfy [`X86PageTable::new_init`]'s PMM page-allocation contract
     ///   (returning freshly allocated, exclusively owned, non-loaned, unlinked, physmap-mapped PMM
     ///   `VmPage`s in `VmPageState::ALLOC` state).
-    pub(super) unsafe fn new_init(
+    pub unsafe fn new_init(
         base: VAddr,
         size: usize,
         mmu_flags: ArchAspaceFlags,
@@ -2394,11 +2394,12 @@ impl X86ArchVmAspace {
     /// - `self` must have been constructed with a non-empty (`size > 0`), non-aliased policy-valid
     ///   range (canonical for host MMU aspaces, or unsigned `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for
     ///   guest EPT/NPT aspaces; not the `(VAddr(0), 0)` unified sentinel).
-    /// - If `(self.flags & ARCH_ASPACE_FLAG_KERNEL) != 0`, [`handoff_page_tables_from_physboot`]
-    ///   must have completed so `root_page_table_phys()` is backed by a PMM `VmPage` in
-    ///   `VmPageState::MMU` state.
+    /// - If `(self.flags & ARCH_ASPACE_FLAG_KERNEL) != 0`, at most one kernel `X86ArchVmAspace`
+    ///   instance may be initialized globally (exclusively owning `root_page_table_phys()`), and
+    ///   [`handoff_page_tables_from_physboot`] must have completed so `root_page_table_phys()` is
+    ///   backed by a PMM `VmPage` in `VmPageState::MMU` state.
     /// - `self` must remain pinned and live until after `self.destroy()` completes.
-    pub(super) unsafe fn init(&self) -> Result<(), Status> {
+    pub unsafe fn init(&self) -> Result<(), Status> {
         self.canary.assert();
 
         ltracef!(
@@ -2415,9 +2416,9 @@ impl X86ArchVmAspace {
         match self.pt.as_ref() {
             PageTableRef::Mmu(mmu) if (self.flags & ARCH_ASPACE_FLAG_KERNEL) != 0 => {
                 core::hint::cold_path();
-                // SAFETY: Caller guarantees single-threaded kernel initialization after
-                // `early_init` and `handoff_page_tables_from_physboot`, with `self` remaining
-                // live.
+                // SAFETY: Caller guarantees exclusive global single-kernel-aspace initialization
+                // after `early_init` and `handoff_page_tables_from_physboot`, with `self`
+                // remaining live.
                 unsafe { mmu.init_kernel(ptr::from_ref(self)) };
                 ltracef!("kernel aspace: pt phys {:#x}, virt {:p}\n", mmu.phys().0, mmu.virt());
             }
@@ -2467,7 +2468,7 @@ impl X86ArchVmAspace {
     /// Same preconditions as [`Self::init`], and `self` must be a user aspace (`flags == 0`)
     /// constructed with a non-empty (`size > 0`), non-aliased range (not the `(VAddr(0), 0)`
     /// unified sentinel).
-    pub(super) unsafe fn init_restricted(&self) -> Result<(), Status> {
+    pub unsafe fn init_restricted(&self) -> Result<(), Status> {
         self.canary.assert();
         // Restricted ArchVmAspaces are only allowed with user address spaces.
         debug_assert_eq!(self.flags, 0);
@@ -2502,7 +2503,7 @@ impl X86ArchVmAspace {
     /// Same preconditions as [`Self::init`], and `self` must be a user aspace (`flags == 0`)
     /// constructed with a non-empty (`size > 0`), non-aliased range (not the `(VAddr(0), 0)`
     /// unified sentinel).
-    pub(super) unsafe fn init_shared(&self) -> Result<(), Status> {
+    pub unsafe fn init_shared(&self) -> Result<(), Status> {
         self.canary.assert();
         // Shared ArchVmAspaces are only allowed with user address spaces.
         debug_assert_eq!(self.flags, 0);
@@ -2546,11 +2547,7 @@ impl X86ArchVmAspace {
     ///   no present PML4 entries in its range.
     /// - `shared` and `restricted` must remain live and undestroyed until after `self.destroy()`
     ///   completes.
-    pub(super) unsafe fn init_unified(
-        &self,
-        shared: &Self,
-        restricted: &Self,
-    ) -> Result<(), Status> {
+    pub unsafe fn init_unified(&self, shared: &Self, restricted: &Self) -> Result<(), Status> {
         self.canary.assert();
         // Unified ArchVmAspaces are only allowed with user address spaces.
         debug_assert_eq!(self.flags, 0);
@@ -2608,7 +2605,7 @@ impl X86ArchVmAspace {
     /// `self` must not be active on any CPU, must have no concurrent operations running on it,
     /// any unified aspaces referencing `self` must already be destroyed, and if `self` is unified
     /// its constituent `shared` and `restricted` aspaces must still be live.
-    pub(super) unsafe fn destroy(&self) -> Result<(), Status> {
+    pub unsafe fn destroy(&self) -> Result<(), Status> {
         self.canary.assert();
         debug_assert_eq!(self.active_cpus.load(Ordering::SeqCst), 0);
 
@@ -2648,7 +2645,7 @@ impl X86ArchVmAspace {
     /// - If `(unmap_options & ARCH_UNMAP_OPTION_HARVEST) != 0`, every mapped RAM `VmPage` in
     ///   `[vaddr, vaddr + count * page::SIZE)` must be owned by a VMO in `VmPageState::OBJECT`
     ///   state.
-    pub(super) unsafe fn unmap(
+    pub unsafe fn unmap(
         &self,
         vaddr: VAddr,
         count: usize,
@@ -2676,7 +2673,7 @@ impl X86ArchVmAspace {
     ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT aspaces), and the contiguous physical
     ///   range `[paddr, paddr + count * page::SIZE)` must be valid physical pages suitable for
     ///   mapping with `mmu_flags` in this address space.
-    pub(super) unsafe fn map_contiguous(
+    pub unsafe fn map_contiguous(
         &self,
         vaddr: VAddr,
         paddr: PAddr,
@@ -2707,7 +2704,7 @@ impl X86ArchVmAspace {
     ///   `[vaddr, vaddr + phys.len() * page::SIZE)` must lie within `self`'s own non-aliased
     ///   policy-valid bounds (canonical for host MMU aspaces, or unsigned
     ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT aspaces).
-    pub(super) unsafe fn map(
+    pub unsafe fn map(
         &self,
         vaddr: VAddr,
         phys: &[PAddr],
@@ -2741,7 +2738,7 @@ impl X86ArchVmAspace {
     ///   policy-valid bounds (canonical for host MMU aspaces, or unsigned
     ///   `[0, 1 << MMU_GUEST_SIZE_SHIFT)` for guest EPT/NPT aspaces), and `mmu_flags` must be
     ///   valid for all present mappings in that range.
-    pub(super) unsafe fn protect(
+    pub unsafe fn protect(
         &self,
         vaddr: VAddr,
         count: usize,
@@ -2765,7 +2762,7 @@ impl X86ArchVmAspace {
     /// When this returns `Ok(())`, every `Some` `MaybeUninit` out-parameter (`out_paddr` and/or
     /// `out_flags`) has been initialized with the queried value (so callers may safely call
     /// `MaybeUninit::assume_init`).
-    pub(super) fn query(
+    pub fn query(
         &self,
         vaddr: VAddr,
         out_paddr: Option<&mut MaybeUninit<PAddr>>,
@@ -2810,7 +2807,7 @@ impl X86ArchVmAspace {
     /// - Every 4-KiB (`PtL`) leaf RAM `VmPage` mapped in `[vaddr, vaddr + count * page::SIZE)`
     ///   must be owned by a VMO in `VmPageState::OBJECT` state (large `PdL`/`PdpL` leaf entries
     ///   only clear hardware accessed bits in place without invoking `PageQueues::mark_accessed`).
-    pub(super) unsafe fn harvest_accessed(
+    pub unsafe fn harvest_accessed(
         &self,
         vaddr: VAddr,
         count: usize,
@@ -2828,7 +2825,7 @@ impl X86ArchVmAspace {
 
     /// Returns whether this address space has been accessed since the last check, optionally
     /// clearing the sticky flag if no CPUs are presently executing in it.
-    pub(super) fn accessed_since_last_check(&self, clear: bool) -> bool {
+    pub fn accessed_since_last_check(&self, clear: bool) -> bool {
         // Read whether any CPUs are presently executing.
         // Relaxed suffices: advisory check for active execution during page-queue aging.
         let currently_active = self.active_cpus.load(Ordering::Relaxed) != 0;
@@ -2848,7 +2845,7 @@ impl X86ArchVmAspace {
     }
 
     /// Picks a page-aligned virtual address spot starting at `base`.
-    pub(super) fn pick_spot(
+    pub fn pick_spot(
         &self,
         base: VAddr,
         _end: VAddr,
@@ -2868,7 +2865,7 @@ impl X86ArchVmAspace {
 
     /// Returns the physical address of the root translation table, or `PAddr(0)` if uninitialized.
     #[inline]
-    pub(super) fn arch_table_phys(&self) -> PAddr {
+    pub fn arch_table_phys(&self) -> PAddr {
         // Relaxed suffices: `initialized` is set during single-threaded `init*` before publication.
         if self.initialized.load(Ordering::Relaxed) { self.pt.phys() } else { PAddr(0) }
     }
@@ -2890,7 +2887,7 @@ impl X86ArchVmAspace {
     ///   live while loaded).
     /// - When `aspace` is `None`, [`early_init`] must have completed so `root_page_table_phys()`
     ///   holds the valid kernel root PML4 physical address.
-    pub(super) unsafe fn context_switch(
+    pub unsafe fn context_switch(
         old_aspace: Option<&X86ArchVmAspace>,
         aspace: Option<&X86ArchVmAspace>,
     ) {
