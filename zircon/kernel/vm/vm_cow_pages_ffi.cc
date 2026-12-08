@@ -34,17 +34,9 @@ FFI_ALWAYS_INLINE DiscardableVmoTracker* cpp_vm_cow_pages_discardable_tracker(
 
 FFI_ALWAYS_INLINE void* cpp_vm_cow_pages_get_lock(const VmCowPages* cow) { return cow->lock(); }
 
-// The range is passed as (offset, len) rather than a VmCowRange by value: Clang lowers the 2-field
-// struct to {i64, i64} while rustc emits [2 x i64], and the mismatch stops ThinLTO from inlining
-// this shim on x86_64.
-FFI_ALWAYS_INLINE void cpp_vm_cow_pages_range_change_update_cow_children(
-    VmCowPages* cow, uint64_t offset, uint64_t len,
-    VmObject::RangeChangeOp op) TA_NO_THREAD_SAFETY_ANALYSIS {
-  VmCowPages::RangeChangeUpdateCowChildren(VmCowPages::LockedPtr(cow), VmCowRange(offset, len), op);
-}
-
-FFI_ALWAYS_INLINE void cpp_vm_cow_pages_resize_update_child_limits(VmCowPages* cow, uint64_t s) {
-  cow->ResizeUpdateChildLimits(s);
+FFI_ALWAYS_INLINE zx_status_t cpp_vm_cow_pages_call_descendant_fn(void* visit_fn, VmCowPages* cow,
+                                                                  uint32_t depth) {
+  return (*static_cast<VmCowPages::DebugForEachDescendantFunction*>(visit_fn))(cow, depth);
 }
 
 FFI_ALWAYS_INLINE VmCowPages* cpp_vm_cow_pages_upgrade_from_raw(VmCowPages* cow) {

@@ -6992,7 +6992,8 @@ mod vmo_rs {
                 ksync::lock!(let guard = hidden_parent.lock());
                 let range_update =
                     VmCowRange::new(range.page_start * PAGE_SIZE, range.num_pages * PAGE_SIZE);
-                // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                // constructed for `hidden_parent`.
                 unsafe {
                     hidden_parent.range_change_update_locked(
                         guard.token(),
@@ -7097,7 +7098,8 @@ mod vmo_rs {
                 stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
                 {
                     ksync::lock!(let guard = hidden_parent.lock());
-                    // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                    // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                    // constructed for `hidden_parent`.
                     unsafe {
                         hidden_parent.range_change_update_locked(
                             guard.token(),
@@ -7182,7 +7184,8 @@ mod vmo_rs {
             stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
             {
                 ksync::lock!(let guard = hidden_parent.lock());
-                // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                // constructed for `hidden_parent`.
                 unsafe {
                     hidden_parent.range_change_update_locked(
                         guard.token(),
@@ -7242,7 +7245,8 @@ mod vmo_rs {
                 stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
                 {
                     ksync::lock!(let guard = hidden_parent.lock());
-                    // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                    // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                    // constructed for `hidden_parent`.
                     unsafe {
                         hidden_parent.range_change_update_locked(
                             guard.token(),
@@ -7257,8 +7261,8 @@ mod vmo_rs {
 
                 // Writing `vmo` migrates the sole-owned page from `hidden_parent` into `vmo` while
                 // `deferred` has not yet run. The migration must unmap `vmo` immediately, because
-                // once `vmo` owns the page `RangeChangeUpdateCowChildren` on `hidden_parent` will
-                // skip it.
+                // once `vmo` owns the page `range_change_update_cow_children` on `hidden_parent`
+                // will skip it.
                 expect_ok!(vmo.write(0, &NEW_DATA.to_ne_bytes()));
                 expect_err!(
                     user_memory.aspace().arch_aspace().query(user_memory.base()),
@@ -7303,7 +7307,8 @@ mod vmo_rs {
                 stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
                 {
                     ksync::lock!(let guard = hidden_parent.lock());
-                    // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                    // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                    // constructed for `hidden_parent`.
                     unsafe {
                         hidden_parent.range_change_update_locked(
                             guard.token(),
@@ -7357,7 +7362,8 @@ mod vmo_rs {
                 stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
                 {
                     ksync::lock!(let guard = hidden_parent.lock());
-                    // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                    // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                    // constructed for `hidden_parent`.
                     unsafe {
                         hidden_parent.range_change_update_locked(
                             guard.token(),

@@ -32,7 +32,6 @@ source_set("vm") {
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/btree",
     "//zircon/kernel/lib/console",
-    "//zircon/kernel/lib/counters",
     "//zircon/kernel/lib/dump",
     "//zircon/kernel/lib/fbl",
     "//zircon/kernel/lib/init",
@@ -752,8 +751,7 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "cpp_vm_cow_pages_lock_is_held",
     "cpp_vm_cow_pages_discardable_tracker",
     "cpp_vm_cow_pages_get_lock",
-    "cpp_vm_cow_pages_range_change_update_cow_children",
-    "cpp_vm_cow_pages_resize_update_child_limits",
+    "cpp_vm_cow_pages_call_descendant_fn",
     "cpp_vm_cow_pages_upgrade_from_raw",
     "cpp_vm_cow_pages_get_paged_backlink_locked",
   ]
@@ -773,12 +771,12 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "ScopedPageFreedList_.*",
     "VmObjectPaged",
     "VmPageDoublyLinkedList",
+    "zx_status_t",
     "VmCowPages_DeferredOps_.*",
     "VmCowPages_LockedPtr",
     "VmCowPages_LockedRefPtr",
     "VmCowPages_ParentAndRange",
     "VmCowPages_RangeChangeOp",
-    "VmObject_RangeChangeOp",
   ]
   var_allowlist = [ "VmCowPagesOptions_.*" ]
   opaque_types = [
@@ -802,11 +800,11 @@ kernel_bindgen_crate("vm-cow-pages-bindings") {
     "non_upper_case_globals",
   ]
 
-  deps = [ ":vm-object-bindings" ]
+  deps = [ "//sdk/rust/zx-types" ]
 
   raw_lines = [
     "#![no_std]",
-    "pub use vm_object_bindings::VmObject_RangeChangeOp;",
+    "use zx_types::zx_status_t;",
     "pub type VmPageDoublyLinkedList = core::ffi::c_void;",
     "pub type VmObjectPaged = core::ffi::c_void;",
   ]
@@ -860,6 +858,7 @@ kernel_rust_mod("vm-rs") {
     "vm_cow_pages/range_ops.rs",
     "vm_cow_pages/reclaim.rs",
     "vm_cow_pages/tests.rs",
+    "vm_cow_pages/tree_walk.rs",
     "vm_mapping.rs",
     "vm_object.rs",
     "vm_object_paged.rs",

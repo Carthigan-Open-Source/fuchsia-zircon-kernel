@@ -1657,7 +1657,8 @@ impl<'a> LookupCursor<'a> {
         };
         debug_assert!(!old.is_page_or_ref());
         if unmap_zero_page {
-            // SAFETY: `self.token` witnesses ownership of `target`'s own lock.
+            // SAFETY: `self.token` witnesses ownership of `target`'s own lock, and per `# Safety`
+            // `deferred` was made for `target`.
             unsafe {
                 target.range_change_update_locked(
                     &self.token,

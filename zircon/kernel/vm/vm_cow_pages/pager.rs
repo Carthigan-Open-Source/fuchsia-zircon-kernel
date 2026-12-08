@@ -1009,7 +1009,7 @@ impl VmCowPages {
         // presumably much larger than page faults to update hardware page table mappings for
         // resident pages.
         let size = self.size_locked(token);
-        // SAFETY: `guard` holds `self`'s own lock.
+        // SAFETY: `guard` holds `self`'s own lock, and `deferred` was constructed for `self`.
         unsafe {
             self.range_change_update_locked(
                 token,
@@ -1229,7 +1229,8 @@ impl VmCowPages {
             // it.
             // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, `range` is
             // page-aligned per `# Safety`, and `any_pages_pinned_locked` above returned false so no
-            // kernel-mapped pages exist in `range`.
+            // kernel-mapped pages exist in `range`. Per `# Safety`, `deferred` was constructed
+            // for `self`.
             unsafe {
                 self.range_change_update_locked(
                     token,
@@ -1393,7 +1394,8 @@ impl VmCowPages {
                     // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock,
                     // `[cur_new_start, cur_new_start + cur_new_len)` is a page-aligned subrange of
                     // `range`, and these newly supplied slots were previously empty so no
-                    // kernel-mapped pages are in this subrange.
+                    // kernel-mapped pages are in this subrange. Per `# Safety`, `deferred` was
+                    // constructed for `self`.
                     unsafe {
                         self.range_change_update_locked(
                             token,
@@ -1663,7 +1665,7 @@ impl VmCowPages {
                 // `[final_new_start, final_new_start + final_new_len)` is a page-aligned subrange
                 // of `range`, and these newly supplied slots were previously empty (or released
                 // from a node with parent content markers) so no kernel-mapped pages are in this
-                // subrange.
+                // subrange. Per `# Safety`, `deferred` was constructed for `self`.
                 unsafe {
                     self.range_change_update_locked(
                         token,

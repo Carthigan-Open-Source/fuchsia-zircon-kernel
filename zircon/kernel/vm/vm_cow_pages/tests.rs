@@ -648,7 +648,8 @@ mod vm_cow_pages_rs {
                     {
                         ksync::lock!(let guard = LockedPtr::new(cow));
                         let (cow_ref, token) = guard.as_mut().locked_mut();
-                        // SAFETY: `guard` holds `cow_ref`'s own lock, witnessed by `token`.
+                        // SAFETY: `guard` holds `cow_ref`'s own lock, witnessed by `token`, and
+                        // `deferred` was constructed for `cow`.
                         let freed = unwrap_ok!(unsafe {
                             cow_ref.unmap_and_free_pages_locked(
                                 token,
@@ -688,5 +689,213 @@ mod vm_cow_pages_rs {
                 expect_eq!(after, if pin { before } else { before + 1 });
             }
         }
+    }
+
+    /// Returns the root of the hierarchy that `vmo` is in.
+    fn hierarchy_root(vmo: &VmObjectPaged) -> RefPtr<VmCowPages> {
+        ksync::lock!(let guard = LockedPtr::new(vmo.cow_pages()));
+        let (start, tok) = guard.locked();
+        ksync::lock!(let current = LockedPtr::empty());
+        while current.as_mut().step_to_parent(start, tok) {}
+        let (root, _root_tok) = current.locked_or(start, tok);
+        RefPtr::from_ref(root)
+    }
+
+    /// Tests `range_change_update_cow_children` with unaligned ranges on a node with children.
+    #[test]
+    fn range_change_update_cow_children_unaligned_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let page_size = ::page::SIZE as u64;
+
+        // Cloning `vmo` moves its pages to a hidden root that has `vmo` and `clone` as its
+        // children. Neither child has content of its own, so each of them sees the root in any
+        // range, and the walk applies the operation to every range that it projects onto them.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 2 * page_size));
+        assert_ok!(vmo.commit_range(0, 2 * page_size));
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            2 * page_size,
+            true,
+        ));
+        let root_ref = hierarchy_root(&vmo);
+        {
+            ksync::lock!(let guard = root_ref.lock());
+            expect_eq!(root_ref.children_list_len_locked(guard.token()), 2);
+        }
+
+        // The walk expands each range to page alignment before it projects it onto a child. The
+        // mapping update that it then does for the child debug-asserts that its range is
+        // page-aligned, so without the expansion each of these ranges fails that assertion.
+        let ranges = [
+            // Within the first page.
+            VmCowRange::new(1, 1),
+            // Across the boundary between the two pages.
+            VmCowRange::new(page_size - 1, 2),
+            // Within the second page, up to one byte short of its end.
+            VmCowRange::new(page_size + 1, page_size - 2),
+        ];
+        for range in ranges {
+            // SAFETY: The lock of `root_ref` is not held. Each range, expanded to page alignment,
+            // is within the two pages of the hierarchy, so it has no overflow. No node of the
+            // hierarchy is mapped anywhere, in particular not in the kernel address space, so
+            // every subrange satisfies the preconditions of
+            // `VmObjectPaged::range_change_update_locked`.
+            unsafe { root_ref.range_change_update_cow_children(range, RangeChangeOp::Unmap) };
+        }
+
+        drop(clone);
+        drop(vmo);
+    }
+
+    /// Tests `TreeWalkCursor` traversal/skip/reset and `debug_for_each_descendant`.
+    #[test]
+    fn tree_walk_cursor_and_descendants_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let page_size = ::page::SIZE as u64;
+
+        // Build a 3-level hierarchy:
+        //         hidden_root
+        //          /       \
+        //     clone_a   hidden_mid
+        //                /      \
+        //              vmo     clone_b
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 2 * page_size));
+        let clone_a = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            2 * page_size,
+            true,
+        ));
+        // Commit a page in `vmo` so `clone_b` cannot attach directly to `hidden_root` and must
+        // insert an intermediate hidden parent between `hidden_root` and `{vmo, clone_b}`.
+        assert_ok!(vmo.commit_range(page_size, page_size));
+        let clone_b = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            page_size,
+            page_size,
+            true,
+        ));
+
+        // Walk up to the hidden root of the hierarchy.
+        let root_ref = hierarchy_root(&vmo);
+
+        // `debug_for_each_descendant` on the alive root visits all 5 nodes with max depth 2.
+        let mut visited_count = 0usize;
+        let mut max_depth = 0u32;
+        let mut leaf_count = 0usize;
+        assert_ok!(root_ref.debug_for_each_descendant(|node, tok, depth| {
+            visited_count += 1;
+            if depth > max_depth {
+                max_depth = depth;
+            }
+            if node.children_list_len_locked(tok) == 0 {
+                leaf_count += 1;
+            }
+            Ok(())
+        }));
+        expect_eq!(visited_count, 5);
+        expect_eq!(max_depth, 2);
+        expect_eq!(leaf_count, 3);
+
+        // `debug_for_each_descendant` stops early on `Err` and cleanly tears down the cursor.
+        let mut early_visits = 0usize;
+        expect_err!(
+            root_ref.debug_for_each_descendant(|_node, _tok, _depth| {
+                early_visits += 1;
+                if early_visits == 2 { Err(Status::STOP) } else { Ok(()) }
+            }),
+            Status::STOP
+        );
+        expect_eq!(early_visits, 2);
+
+        // `TreeWalkCursor::with` full pre-order walk visits the 4 non-root descendants, tracking
+        // cumulative parent offsets and depths accurately across sibling subtrees.
+        let clone_b_paged = VmObject::downcast_paged(clone_b.clone()).expect("clone is paged");
+        let mut walk_count = 0usize;
+        let mut clone_b_offset = None;
+        let mut clone_b_depth = None;
+        let mut vmo_depth = None;
+        let mut other_bad = false;
+        TreeWalkCursor::with(&root_ref, |mut cursor| {
+            while cursor.as_mut().next_child() {
+                walk_count += 1;
+                let (cur, _tok) = cursor.cur();
+                let offset = cursor.current_offset();
+                let depth = cursor.debug_depth();
+                if ptr::eq(cur, clone_b_paged.cow_pages()) {
+                    clone_b_offset = Some(offset);
+                    clone_b_depth = Some(depth);
+                } else if ptr::eq(cur, vmo.cow_pages()) {
+                    other_bad |= offset != 0;
+                    vmo_depth = Some(depth);
+                } else {
+                    other_bad |= offset != 0 || depth != 1;
+                }
+            }
+        });
+        expect_eq!(walk_count, 4);
+        expect_true!(clone_b_offset == Some(page_size));
+        expect_true!(clone_b_depth == Some(2));
+        expect_true!(vmo_depth == Some(2));
+        expect_false!(other_bad);
+
+        // `TreeWalkCursor::next_sibling` skips a node's subtree: descending once from the root and
+        // then calling `next_sibling` visits only the 2 direct children of `root_ref`.
+        let mut direct_children = 0usize;
+        let mut direct_depth_bad = false;
+        TreeWalkCursor::with(&root_ref, |mut cursor| {
+            let mut has = cursor.as_mut().next_child();
+            while has {
+                direct_children += 1;
+                direct_depth_bad |= cursor.debug_depth() != 1;
+                has = cursor.as_mut().next_sibling();
+            }
+        });
+        expect_eq!(direct_children, 2);
+        expect_false!(direct_depth_bad);
+
+        // Early exit via `PinnedDrop` (`reset`) while still at the root covers `erase_same_locked`.
+        let (at_root_depth, at_root_offset) = TreeWalkCursor::with(&root_ref, |cursor| {
+            (cursor.debug_depth(), cursor.current_offset())
+        });
+        expect_eq!(at_root_depth, 0);
+        expect_eq!(at_root_offset, 0);
+
+        // Early exit via `PinnedDrop` (`reset`) after visiting a single node covers
+        // `erase_distinct_locked` and leaves the cursor lists empty (asserted on teardown).
+        let saw_first_child =
+            TreeWalkCursor::with(&root_ref, |mut cursor| cursor.as_mut().next_child());
+        expect_true!(saw_first_child);
+
+        drop(clone_b);
+        drop(clone_a);
+        drop(vmo);
+        drop(root_ref);
+
+        // `debug_for_each_descendant` on a non-`Alive` (`Dead`) node takes the cold path without
+        // panicking in `TreeWalkCursor::with_locked` and invokes `visit` once at depth 0.
+        let dead_vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, page_size));
+        let dead_cow = RefPtr::from_ref(dead_vmo.cow_pages());
+        drop(dead_vmo);
+        {
+            ksync::lock!(let guard = dead_cow.lock());
+            expect_eq!(dead_cow.life_cycle_locked(guard.token()), LifeCycle::Dead);
+        }
+        let mut dead_visits = 0usize;
+        let mut dead_depth = u32::MAX;
+        let mut dead_same_node = false;
+        assert_ok!(dead_cow.debug_for_each_descendant(|node, _tok, depth| {
+            dead_same_node = ptr::eq(node, &*dead_cow);
+            dead_visits += 1;
+            dead_depth = depth;
+            Ok(())
+        }));
+        expect_true!(dead_same_node);
+        expect_eq!(dead_visits, 1);
+        expect_eq!(dead_depth, 0);
     }
 }

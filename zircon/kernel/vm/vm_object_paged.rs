@@ -2331,7 +2331,8 @@ impl VmObjectInterface for VmObjectPaged {
         stack_pin_init!(let deferred = self.make_deferred_ops());
         ksync::lock!(let mut guard = self.lock());
         let cow_range = self.get_cow_range(offset, len).expect("unpin range out of bounds");
-        // SAFETY: `guard` holds `self`'s own VMO lock, which is `self.cow_pages`'s lock.
+        // SAFETY: `guard` holds `self`'s own VMO lock, which is `self.cow_pages`'s lock, and
+        // `deferred` was constructed for `self.cow_pages` by `make_deferred_ops`.
         unsafe {
             self.cow_pages.unpin_locked(
                 guard.as_mut().token_mut(),

@@ -46,7 +46,7 @@ use core::num::NonZeroUsize;
 use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use core::{cmp, debug_assert_matches};
 use debug::{dprintf, ltracef};
 use fbl::{
@@ -78,9 +78,11 @@ mod lookup;
 mod pager;
 mod range_ops;
 mod reclaim;
+mod tree_walk;
 pub use lookup::{LookupCursor, RequireResult};
 use pager::*;
 pub use reclaim::*;
+use tree_walk::*;
 
 #[cfg(ktest)]
 mod tests;
@@ -88,6 +90,17 @@ mod tests;
 const LOCAL_TRACE: u32 = 0;
 
 define_kcounter!(VM_VMO_HIGH_PRIORITY, "vm.vmo.high_priority", Sum);
+
+define_kcounter!(
+    VM_VMO_RANGE_UPDATE_FROM_PARENT_SKIPPED,
+    "vm.vmo.range_updated_from_parent.skipped",
+    Sum
+);
+define_kcounter!(
+    VM_VMO_RANGE_UPDATE_FROM_PARENT_PERFORMED,
+    "vm.vmo.range_updated_from_parent.performed",
+    Sum
+);
 
 /// A copy-on-write page hierarchy range.
 ///
@@ -719,11 +732,13 @@ unsafe impl<'a> PinInit<LockedPtr<'a>, Infallible> for AcquireLockedPtrInit<'a> 
 /// `LockedPtr::operator=(LockedPtr&&)`.
 #[pin_data]
 struct LockedPtr<'a> {
-    // Underlying object pointer and lock. The invariant that this struct maintains is that if
-    // `ptr` is `None`, then `guard` is empty, otherwise if `ptr` is `Some` then `guard` holds the
-    // adoptable lock acquisition of that object.
+    // Underlying object pointer and lock.
     //
-    // Safety invariant: while `guard` holds the lock, the object `ptr` points to remains valid: a
+    // Safety invariant: `ptr` is `None` if and only if `guard` holds no lock, and if `ptr` is
+    // `Some` then `guard` holds the adoptable lock acquisition of the object it points to. Every
+    // method leaves a `LockedPtr` in one of these two states.
+    //
+    // While `guard` holds the lock, the object `ptr` points to remains valid: a
     // `VmCowPages` cannot be unlinked from its hierarchy (`DeadTransitionLocked`,
     // `MergeContentWithChildLocked`, `RemoveChildLocked`) and so cannot lose its last `RefPtr`
     // without its own lock being held, and code that does hold that lock must not drop the last
@@ -799,6 +814,43 @@ impl<'a> LockedPtr<'a> {
         unsafe { pin_init_from_closure(init) }
     }
 
+    /// Returns an initializer that moves the lock held by `other` (if any) into a new `LockedPtr`
+    /// with a lifetime chosen by the caller, leaving `other` empty.
+    ///
+    /// # Safety
+    ///
+    /// If `other` holds a lock, the `VmCowPages` it holds the lock of must remain valid for as
+    /// long as the initialized `LockedPtr` (or any `LockedPtr` the lock is moved into) holds it.
+    #[inline]
+    unsafe fn take_unbounded(other: Pin<&mut LockedPtr<'_>>) -> impl PinInit<Self> {
+        // A closure rather than `pin_init!`, for the reason given in `acquire_raw`.
+        let init = move |slot: *mut Self| -> Result<(), Infallible> {
+            let other = other.project();
+            // The pointer is cleared before the lock leaves `other` so that a `Some` pointer
+            // always has its lock held.
+            let ptr = other.ptr.take();
+            // SAFETY: `slot` points to valid, pinned, uninitialized storage for `Self`, so
+            // `guard_slot` is valid, pinned, uninitialized storage for its `guard` field.
+            let guard_slot = unsafe { &raw mut (*slot).guard };
+            // SAFETY: `guard_slot` is valid per above. If `other` holds a lock, it is that of a
+            // mutex that is a subobject of the `VmCowPages` that `ptr` points to, which per
+            // `# Safety` remains valid for the duration of the lock hold. No reference or
+            // `LockToken` with lifetime `'a` ever escapes `LockedPtr`.
+            let Ok(()) = unsafe {
+                CowLockGuard::from_adoptable_unbounded(other.guard).__pinned_init(guard_slot)
+            };
+            // SAFETY: `slot` is valid for writing its `ptr` field.
+            unsafe { (&raw mut (*slot).ptr).write(ptr) };
+            Ok(())
+        };
+        // SAFETY: `init` initializes both `guard` and `ptr` in place before returning `Ok(())`,
+        // and it cannot fail. `guard` holds the lock that `other` held, of the object that `ptr`
+        // points to, if and only if `ptr` is `Some`, as the safety invariant of `other` was, and
+        // per `# Safety` that object remains valid while the lock is held, which establishes the
+        // struct's safety invariant.
+        unsafe { pin_init_from_closure(init) }
+    }
+
     /// Releases any lock held by `self`, then moves the lock held by `other` (if any) into `self`,
     /// leaving `other` empty. Mirrors C++ `LockedPtr::operator=(LockedPtr&&)`.
     #[inline]
@@ -813,6 +865,22 @@ impl<'a> LockedPtr<'a> {
         *this.ptr = None;
         this.guard.move_from(other.guard);
         *this.ptr = ptr;
+    }
+
+    /// Moves the lock held by `other` (if any) into `self`, which holds none, leaving `other`
+    /// empty. This is [`Self::move_from`] for a `self` that is known to be empty, so that no code
+    /// to release a lock that `self` might hold is generated.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be empty.
+    #[inline]
+    unsafe fn move_into_empty(self: Pin<&mut Self>, other: Pin<&mut Self>) {
+        debug_assert!(self.is_none());
+        // SAFETY: Per `# Safety`, `self` is empty: its `ptr` is `None`, so by the safety invariant
+        // of the struct its `guard` holds no lock.
+        unsafe { core::hint::assert_unchecked(self.guard.is_none()) };
+        self.move_from(other);
     }
 
     /// Steps `self` up to the parent of the node it holds (or of `cow`, whose lock is proven held
@@ -885,6 +953,10 @@ impl<'a> LockedPtr<'a> {
     }
 
     /// Releases the lock, leaving this `LockedPtr` empty.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// `self` is empty when this returns: `is_none()` is true, and `guard` holds no lock.
     #[inline]
     fn release(self: Pin<&mut Self>) {
         let this = self.project();
@@ -908,7 +980,22 @@ impl<'a> LockedPtr<'a> {
 
     #[inline]
     fn is_none(&self) -> bool {
+        debug_assert!(self.ptr.is_none() == self.guard.is_none());
         self.ptr.is_none()
+    }
+
+    /// Asserts in debug builds and assumes in all builds that `self` is empty (no pointer and
+    /// no held lock guard), eliminating dead lock-release code on exits known to leave `self`
+    /// empty.
+    ///
+    /// # Safety
+    ///
+    /// `self` must be empty (`is_none()` and holding no lock guard).
+    #[inline(always)]
+    unsafe fn assert_empty_unchecked(&self) {
+        debug_assert!(self.is_none());
+        // SAFETY: Per `# Safety`, `self` holds no pointer and no lock guard.
+        unsafe { core::hint::assert_unchecked(self.ptr.is_none() && self.guard.is_none()) };
     }
 }
 
@@ -931,6 +1018,12 @@ pub struct DeferredOps<'a> {
     /// A reference to the VmCowPages for any deferred operations to be run against.
     cow: &'a VmCowPages,
     /// Track any potential range change update that should be run over the cow children.
+    // Safety invariant: a recorded range satisfies the range clause of the `# Safety` of
+    // `add_range` for `cow`. It is the cover of the ranges given to `add_range`, which satisfies
+    // that clause as they do: the cover of ranges without overflow has no overflow, and by the
+    // pinning invariants on `VmCowPages` a page mapped in the kernel address space without
+    // `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING` is pinned through the node it is mapped from, so
+    // the unpinned subranges that the cover adds between the ranges include no such page.
     range_op: Option<DeferredRangeOp>,
     /// Track any resources that need to be freed after the range change update.
     // Safety invariant: every page linked into `freed_list.list` is an allocated `OBJECT`-state
@@ -1007,14 +1100,24 @@ impl<'a> DeferredOps<'a> {
     /// invalidated later, and the requested ops must all be the same (a mix of `Unmap` and
     /// `UnmapZeroPage` can be given, with the entire operation upgraded to `Unmap`).
     ///
-    /// `token` must be for the lock of `self_cow`.
-    fn add_range(
+    /// # Safety
+    ///
+    /// - `self_cow` must be the `VmCowPages` that `self` was constructed for.
+    /// - `token` must be for the lock of `self_cow`.
+    /// - If `range` is non-empty, `range.expand_till_page_aligned()` must have no `offset + len`
+    ///   overflow and every unpinned subrange of it in any descendant of `self_cow` must satisfy
+    ///   `VmObjectPaged::range_change_update_locked`'s safety preconditions (in particular, it
+    ///   may not include pages mapped in the kernel address space without
+    ///   `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
+    unsafe fn add_range(
         self: Pin<&mut Self>,
         self_cow: &VmCowPages,
         token: &LockToken<'_, VmCowPagesLockClass>,
         range: VmCowRange,
         op: RangeChangeOp,
     ) {
+        // The caller vouches for `range` in the descendants of `self_cow`, and `drop` runs the
+        // recorded update on `self.cow`.
         debug_assert!(ptr::eq(self_cow, self.cow));
         let this = self.project();
         match this.range_op {
@@ -1073,18 +1176,12 @@ impl PinnedDrop for DeferredOps<'_> {
         let this = self.project();
         let self_cow: &VmCowPages = this.cow;
         if let Some(range_op) = *this.range_op {
-            // SAFETY: `self_cow` is a live `VmCowPages` for the lifetime `'a` of this
-            // `DeferredOps`, and per `new` it is dropped without `self_cow`'s lock held, which the
-            // shim acquires itself. The range is passed as `(offset, len)` rather than a
-            // `VmCowRange` by value so ThinLTO can inline the shim on x86_64.
-            unsafe {
-                bindings::cpp_vm_cow_pages_range_change_update_cow_children(
-                    self_cow.as_raw(),
-                    range_op.range.offset,
-                    range_op.range.len,
-                    range_op.op,
-                );
-            }
+            // Per `new`, this is dropped without the lock of `self_cow` held, which the range
+            // update acquires itself.
+            // SAFETY: By the safety invariant of `range_op`, the recorded range satisfies the
+            // range clause of the `# Safety` of `add_range` for `self_cow`, which is the `# Safety`
+            // of `range_change_update_cow_children`.
+            unsafe { self_cow.range_change_update_cow_children(range_op.range, range_op.op) };
             // Now that the range update has completed, permit `self_cow` to be merged again. This
             // must happen after the range update, but can happen before the pages are freed as
             // any mappings to them have been removed.
@@ -1954,17 +2051,18 @@ impl<'a> PriorityChanger<'a> {
         if let Some(unmap_range) = unmap_range
             && (current.children_list_len_locked(token) != 0 || current.root_has_page_source())
         {
-            // By the pinning invariants on `VmCowPages`, pages mapped in the kernel address space
-            // without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING` are pinned through the node they are
-            // mapped from, so every unpinned subrange of `current` and its descendants satisfies
-            // `VmObjectPaged::range_change_update_locked`'s safety preconditions when `DeferredOps`
-            // runs the child range update on drop.
-            root_deferred.expect("a loaned page requires the DeferredOps of the root").add_range(
-                current,
-                token,
-                unmap_range,
-                RangeChangeOp::Unmap,
-            );
+            let root_deferred =
+                root_deferred.expect("a loaned page requires the DeferredOps of the root");
+            // SAFETY: `unmap_range` is only set once a loaned page was found in `current`, at
+            // which point the callback above asserted that `root_deferred` was constructed for
+            // `current`. Per `# Safety`, `token` is for the lock of `current`. `unmap_range` is a
+            // page-aligned range within the size of `current`, so it has no overflow. By the
+            // pinning invariants on `VmCowPages`, pages mapped in the kernel address space without
+            // `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING` are pinned through the node they are mapped
+            // from, so every unpinned subrange of `current` and its descendants satisfies
+            // `VmObjectPaged::range_change_update_locked`'s safety preconditions when
+            // `DeferredOps` runs the child range update on drop.
+            unsafe { root_deferred.add_range(current, token, unmap_range, RangeChangeOp::Unmap) };
         }
         if populated_slots_removed > 0 {
             current
@@ -2160,13 +2258,13 @@ struct VmCowPagesState {
     /// synchronous unmap rather than assuming their mappings match the node's current slot.
     ///
     /// This value is an atomic so `DeferredOps::drop` can decrement it after
-    /// `RangeChangeUpdateCowChildren` completes without re-acquiring `lock()`.
+    /// `range_change_update_cow_children` completes without re-acquiring `lock()`.
     ///
     /// Access rules:
     ///  * Increments (`begin_pending_child_range_update_locked`) use `Relaxed` ordering while
     ///    holding `lock()`; releasing `lock()` makes the increment visible to subsequent lockers.
     ///  * Decrements (`end_pending_child_range_update`) use `Release` ordering without holding
-    ///    `lock()`, strictly after `RangeChangeUpdateCowChildren` finishes.
+    ///    `lock()`, strictly after `range_change_update_cow_children` finishes.
     ///  * Reads (`pending_child_range_updates_locked`) use `Acquire` ordering while holding
     ///    `lock()`. Because all mutations are atomic RMWs, observing `0` synchronizes-with all
     ///    completed child range updates.
@@ -2223,6 +2321,27 @@ struct VmCowPagesState {
     // storage of a heap-allocated C++ `VmCowPages`, which does not move it and drops it in place.
     #[pin]
     children_list: KCell<DoublyLinkedList<UnmanagedCowPtr, ChildListTag>, VmCowPagesLockClass>,
+
+    /// To support iterating over a subtree a cursor object is used and installed in nodes as they
+    /// are iterated. This ensures that if iteration races with any node destruction that the
+    /// cursor can be used to perform fixups.
+    ///
+    /// Any cursors in these lists are processed (i.e. moved) during a dead transition, and so it
+    /// is invalid to perform an iteration over a non-alive node / subtree. Equivalently the cursor
+    /// itself relies on this fact to allow it to safely store raw pointer backlinks, knowing they
+    /// will always be cleared in a dead transition prior to the pointer becoming invalid.
+    ///
+    /// Both the root (i.e. start and final termination point) and the current location of any
+    /// cursor needs to be tracked, as these both need potential updates.
+    // Safety invariant: Every entry of either list points to a live `TreeWalkCursorNode`, which is
+    // removed from the list before the node, or the `VmCowPages` this state belongs to, is
+    // destroyed (see `TreeWalkCursorNode`). `UnmanagedCursorPtr` does not implement `fbl::MutPtr`,
+    // so no mutable element references are ever handed out. The lists are pinned as
+    // `children_list` is.
+    #[pin]
+    root_cursor_list: KCell<RootCursorList, VmCowPagesLockClass>,
+    #[pin]
+    cur_cursor_list: KCell<CurCursorList, VmCowPagesLockClass>,
 }
 
 ::zr::static_assert!(core::mem::size_of::<VmCowPagesState>() == constants::kVmCowPagesStateSize);
@@ -2234,8 +2353,8 @@ impl PinnedDrop for VmCowPagesState {
         let this = self.project();
         debug_assert!(this.parent.get_inner_mut().is_none());
         debug_assert!(*this.children_list_len.get_inner_mut() == 0);
-        // `child_list_node` and `children_list` are dropped after this returns, which asserts
-        // that the node is in no list and that the list is empty.
+        // `child_list_node`, `children_list` and the cursor lists are dropped after this returns,
+        // which asserts that the node is in no list and that the lists are empty.
     }
 }
 
@@ -2889,7 +3008,7 @@ impl VmCowPages {
         // Unmap before removing old page.
         // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock and `offset` is
         // page aligned; `old_page` has `pin_count == 0` (checked above), so it is not pinned for
-        // a non-dynamic kernel mapping.
+        // a non-dynamic kernel mapping. Per `# Safety`, `deferred` was constructed for `self`.
         unsafe {
             self.range_change_update_locked(
                 token,
@@ -3071,6 +3190,40 @@ impl VmCowPages {
         self.parent_ref_locked(guard.token()).cloned()
     }
 
+    /// Walks all the descendants in a preorder traversal, starting with `self`. `visit` is called
+    /// with each node, the token for its lock, which is held for the call, and its approximate
+    /// depth below `self`. Stops if `visit` returns an error, and returns that error.
+    ///
+    /// This acquires the lock of `self` and of each of its descendants in turn, so the caller must
+    /// hold none of them.
+    pub fn debug_for_each_descendant<F>(&self, mut visit: F) -> Result<(), Status>
+    where
+        F: FnMut(&VmCowPages, &LockToken<'_, VmCowPagesLockClass>, u32) -> Result<(), Status>,
+    {
+        ksync::lock!(let self_locked = LockedPtr::new(self));
+        {
+            let (this, token) = self_locked.locked();
+            if this.life_cycle_locked(token) != LifeCycle::Alive {
+                core::hint::cold_path();
+                // A cursor can only be rooted at a node that is alive. A node that is not has no
+                // descendants, as a node only makes its dead transition once it has no children,
+                // so `self` is the only node to visit.
+                return visit(this, token, 0);
+            }
+        }
+        TreeWalkCursor::with_locked(self_locked, |mut cursor| {
+            loop {
+                let approx_depth = cursor.debug_depth();
+                let depth = u32::try_from(approx_depth).unwrap_or(0);
+                let (cur, cur_token) = cursor.cur();
+                visit(cur, cur_token, depth)?;
+                if !cursor.as_mut().next_child() {
+                    return Ok(());
+                }
+            }
+        })
+    }
+
     /// See `VmObject::DebugLookupDepth`.
     pub fn debug_lookup_depth_locked(&self, token: &LockToken<'_, VmCowPagesLockClass>) -> u32 {
         self.assert_canary();
@@ -3235,7 +3388,7 @@ impl VmCowPages {
             // SAFETY: `token` is from `guard`, which holds `self`'s own lock, and `offset` is
             // page aligned (checked above). `page`, the only page in the range, has
             // `pin_count == 0` (checked above), so it is not pinned for a non-dynamic kernel
-            // mapping.
+            // mapping. `deferred` was constructed for `self`.
             unsafe {
                 self.range_change_update_locked(
                     token,
@@ -3549,7 +3702,8 @@ impl VmCowPages {
 
         if let Some(deferred) = deferred {
             // other mappings may have covered this offset into the vmo, so unmap those ranges
-            // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+            // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and
+            // `deferred` was constructed for `self`.
             unsafe {
                 self.range_change_update_locked(
                     token,
@@ -3871,6 +4025,7 @@ impl VmCowPages {
     ///   is a valid compressed reference owned by the caller.
     /// * No reference to the slot of `transaction`, or to the node or list it is in, may be live
     ///   across the call.
+    /// * If `deferred` is `Some`, it must have been constructed for `self`.
     ///
     /// # Safety-usable invariant
     ///
@@ -3963,7 +4118,8 @@ impl VmCowPages {
                 } else {
                     // other mappings may have covered this offset into the vmo, so unmap those
                     // ranges.
-                    // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+                    // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and
+                    // `deferred` was constructed for `self`.
                     unsafe {
                         self.range_change_update_locked(
                             token,
@@ -4186,7 +4342,7 @@ impl VmCowPages {
         }
         // SAFETY: `transaction` is valid per `# Safety`, and `page` was just initialized to
         // `OBJECT` state and is not in any page queue. Per `# Safety` no reference to the slot, to
-        // its node or to the list is live.
+        // its node or to the list is live, and `deferred`, if any, was constructed for `self`.
         unsafe {
             self.complete_add_page_locked(
                 token,
@@ -4489,7 +4645,8 @@ impl VmCowPages {
         } else {
             RangeChangeOp::UnmapZeroPage
         };
-        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and
+        // `deferred` was constructed for `self`.
         unsafe {
             self.range_change_update_locked(
                 token,
@@ -4769,6 +4926,7 @@ impl VmCowPages {
     ///
     /// - The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock (not
     ///   another `VmCowPages`'s).
+    /// - If `deferred` is `Some`, it must have been constructed for `self`.
     /// - If `range` is non-empty, `range.expand_till_page_aligned()` must have no `offset + len`
     ///   overflow and every unpinned subrange of it in `self` (and in any descendant of `self` when
     ///   `deferred` is `Some`) must satisfy `VmObjectPaged::range_change_update_locked`'s safety
@@ -4799,7 +4957,10 @@ impl VmCowPages {
         // perform deferred operations.
         if self.children_list_len_locked(token) != 0 || self.root_has_page_source() {
             if let Some(deferred) = deferred {
-                deferred.add_range(self, token, range, op);
+                // SAFETY: Per `# Safety`, `deferred` was constructed for `self`, `token` is for the
+                // lock of `self`, and `range` satisfies the range clause of the `# Safety` of
+                // `add_range` for the descendants of `self`, as `deferred` is `Some`.
+                unsafe { deferred.add_range(self, token, range, op) };
             } else {
                 // If the operation was RemoveWrite then, since children are copy-on-write and
                 // cannot have writable mappings, they do not require a deferred operation. This is
@@ -4931,6 +5092,216 @@ impl VmCowPages {
                 }
             }
         }
+    }
+
+    /// Applies the specific operation to all mappings in the given range against descendants/cow
+    /// children. The operation is not applied for this object. Only the `DeferredOps` is expected
+    /// to call this.
+    ///
+    /// Acquires, and will drop, the lock for this object as children are iterated, so it must not
+    /// be held.
+    ///
+    /// # Safety
+    ///
+    /// If `range` is non-empty, `range.expand_till_page_aligned()` must have no `offset + len`
+    /// overflow and every unpinned subrange of it in any descendant of `self` must satisfy
+    /// `VmObjectPaged::range_change_update_locked`'s safety preconditions (in particular, it may
+    /// not include pages mapped in the kernel address space without
+    /// `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
+    #[inline(never)]
+    unsafe fn range_change_update_cow_children(&self, range: VmCowRange, op: RangeChangeOp) {
+        self.assert_canary();
+
+        if range.is_empty() {
+            return;
+        }
+        ksync::lock!(let self_locked = LockedPtr::new(self));
+        if self.children_list_len_locked(self_locked.locked_token()) == 0 {
+            return;
+        }
+        // SAFETY: `self_locked` holds the lock of `self`, which has children and is therefore
+        // alive; `range` is non-empty and satisfies `# Safety`.
+        unsafe { self.range_change_update_cow_children_walk(self_locked.as_mut(), range, op) };
+        // The walk moved the lock into its cursor, which released it.
+        // SAFETY: `range_change_update_cow_children_walk` moved `self_locked`'s lock into its
+        // cursor and released it before returning.
+        unsafe { self_locked.assert_empty_unchecked() };
+    }
+
+    /// Outlined tree-walk slow path of [`Self::range_change_update_cow_children`], kept separate
+    /// so empty ranges and childless VMOs do not allocate a [`TreeWalkCursor`] frame.
+    ///
+    /// `self_locked` holds no lock when this returns: [`TreeWalkCursor::with_locked`] moves its
+    /// lock into the cursor and releases it before returning.
+    ///
+    /// # Safety
+    ///
+    /// * `self_locked` must hold the lock of `self`, and `self` must be alive.
+    /// * `range` must be non-empty and satisfy the `# Safety` contract of
+    ///   [`Self::range_change_update_cow_children`].
+    #[inline(never)]
+    unsafe fn range_change_update_cow_children_walk(
+        &self,
+        self_locked: Pin<&mut LockedPtr<'_>>,
+        range: VmCowRange,
+        op: RangeChangeOp,
+    ) {
+        // `range_change_update_locked` records the range for the children as it is given, and
+        // only expands the one that it applies to the mappings of the node itself. Expand it here
+        // as well: the page list walk and the mapping update below take page-aligned ranges.
+        let range = range.expand_till_page_aligned();
+
+        // Helper for doing checking and performing a range change on a single candidate node.
+        // Although this is used once it is split out here to make the loops that actually walk the
+        // tree as easy to read as possible.
+        // Returns true if the passed in `candidate` had some overlap with the operation range, and
+        // hence its children also need to be walked. If false is returned the children of
+        // `candidate` can be skipped. Due to not being able to continuously hold locks while
+        // walking the subtree, even though we are therefore racing with concurrent modifications
+        // to the tree, it is still correct to skip subtrees. To explain why, first consider the
+        // following (impossible) scenario:
+        //                       A
+        //                       |
+        //                     |---|
+        //                     B  ...
+        //                     |
+        //                   |---|
+        //                   C   D
+        //  1. Thread 1 performs an unmap on a page in A (offset X), that can be seen by B, C and D
+        //  2. Thread 1 drops the lock of A to prepare to acquire lock of B
+        //  3. Thread 2 inserts a page into B at offset X, and starts its own child range change
+        //     update.
+        //  4. Thread 2 drops the lock of B to prepare to acquire lock of C
+        //  5. Thread 1 acquires the lock of B, observes that B cannot see X in A and skips the
+        //     subtree of C and D.
+        // At this point neither of the threads have performed an unmap on C or D, so how can
+        // thread 1 guarantee that neither can see page A?
+        // The reason this cannot happen, and why this is an impossible scenario, as this would
+        // require B to not be a hidden node, i.e. part of a user pager hierarchy. However, user
+        // pager hierarchies have an additional lock used to serialize all such operations, and so
+        // the operation in thread 2 would not actually be able to start until thread 1 completely
+        // finished its range update and released this serialization lock.
+        //
+        // `token` must be for the lock of `candidate`, a descendant of `self`, and
+        // `cur_accumulative_offset` the offset that projects offsets in `self` to offsets in
+        // `candidate`.
+        let check_candidate = |candidate: &VmCowPages,
+                               token: &LockToken<'_, VmCowPagesLockClass>,
+                               cur_accumulative_offset: u64|
+         -> bool {
+            let Some((mut candidate_offset, candidate_len)) =
+                ::range_check::get_intersect_offset_len(
+                    cur_accumulative_offset,
+                    candidate.size_locked(token),
+                    range.offset,
+                    range.len,
+                )
+            else {
+                // Not intersection, can skip this node and the subtree.
+                return false;
+            };
+            // if they intersect with us, then by definition the new offset must be >= total
+            // parent_offset
+            debug_assert!(candidate_offset >= cur_accumulative_offset);
+
+            // subtract our offset
+            candidate_offset -= cur_accumulative_offset;
+
+            // verify that it's still within range of us
+            debug_assert!(candidate_offset + candidate_len <= candidate.size_locked(token));
+
+            // Check if there are any gaps in this range where we would actually see the parent.
+            // These are `Cell`s as both of the callbacks below update them.
+            let first_gap_start = Cell::new(u64::MAX);
+            let last_gap_end = Cell::new(0u64);
+            let status = candidate.page_list_locked(token).for_every_page_and_gap_in_range(
+                candidate_offset,
+                candidate_offset + candidate_len,
+                |page, offset| {
+                    // If we have found a parent content marker then we can specifically see the
+                    // parent at this location, and can consider this like a gap. For anything else
+                    // we know we do not see the parent for this offset, so regardless of what it
+                    // is just keep looking for a gap. Additionally any children that we have will
+                    // see this content instead of our parents, and so we know it is also safe to
+                    // skip them as well.
+                    if page.is_parent_content() {
+                        let end = offset + ::page::SIZE as u64;
+                        first_gap_start.set(cmp::min(first_gap_start.get(), offset));
+                        last_gap_end.set(cmp::max(last_gap_end.get(), end));
+                    }
+                    Status::NEXT
+                },
+                |start, end| {
+                    // A gap in the page list indicates a range where the parent can be seen,
+                    // unless this is a leaf node using parent content markers, in which case a gap
+                    // indicates a range where we do *not* see the parent.
+                    if !candidate.node_has_parent_content_markers() {
+                        first_gap_start.set(cmp::min(first_gap_start.get(), start));
+                        last_gap_end.set(cmp::max(last_gap_end.get(), end));
+                    }
+                    Status::NEXT
+                },
+            );
+            debug_assert!(status.is_ok());
+            let first_gap_start = first_gap_start.get();
+            let last_gap_end = last_gap_end.get();
+
+            if first_gap_start >= last_gap_end {
+                VM_VMO_RANGE_UPDATE_FROM_PARENT_SKIPPED.add(1);
+                return false;
+            }
+            // Invalidate the new, potentially smaller, range that covers the gaps. Due to the
+            // inability to store state we cannot use this smaller range for processing any of our
+            // children, as we would not be able to restore the original range when walking back
+            // up, but this still limits the range we process here and might have elided this
+            // subtree altogether if no gap was found.
+            // Construct a new, potentially smaller, range that covers the gaps. This will still
+            // result in potentially processing pages that are locally covered, but are limited to
+            // a single range here.
+            // SAFETY: `token` is for the lock of `candidate`. The reference is only passed to
+            // `range_change_update_mappings_locked`, which by its `# Safety-usable invariant` does
+            // not call `RefPtr::from_ref` or `RefPtr::add_ref` on it.
+            if let Some(paged_ref) = unsafe { candidate.get_paged_backlink_locked(token) } {
+                // SAFETY: `paged_ref` is the paged backlink of `candidate`, so it shares its lock,
+                // which `token` is for. The range is not empty, as `first_gap_start` is below
+                // `last_gap_end`, and it has no overflow. It is page-aligned: it lies between the
+                // start of the first and the end of the last page or gap found in a page-aligned
+                // range of the page list, as `range` is expanded to page alignment above and the
+                // offset and size of `candidate` are page-aligned. It is the projection onto
+                // `candidate`, a descendant of `self`, of a subrange of `range`, whose unpinned
+                // subranges satisfy `VmObjectPaged::range_change_update_locked`'s preconditions
+                // per `# Safety`.
+                // Pages of `candidate` in the range that are pinned are exempt: the contract of
+                // the callee only constrains the unpinned subranges of the range, and the callee
+                // skips the pinned pages.
+                unsafe {
+                    candidate.range_change_update_mappings_locked(
+                        token,
+                        paged_ref,
+                        VmCowRange::new(first_gap_start, last_gap_end - first_gap_start),
+                        op,
+                    );
+                }
+            }
+            VM_VMO_RANGE_UPDATE_FROM_PARENT_PERFORMED.add(1);
+            // We processed this node and may need to walk the subtree.
+            true
+        };
+
+        // A node that has children is alive, as the cursor requires of its root: only a node
+        // without children makes a dead transition.
+        TreeWalkCursor::with_locked(self_locked, |mut cursor| {
+            let mut candidate = cursor.as_mut().next_child();
+
+            while candidate {
+                let (cur, cur_token) = cursor.cur();
+                if check_candidate(cur, cur_token, cursor.current_offset()) {
+                    candidate = cursor.as_mut().next_child();
+                } else {
+                    candidate = cursor.as_mut().next_sibling();
+                }
+            }
+        });
     }
 
     /// Test-only interface to get the current populated slots count.
@@ -5517,7 +5888,8 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
-    /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    /// * The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    /// * If `deferred` is `Some`, it must have been constructed for `self`.
     pub unsafe fn unpin_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
@@ -5577,7 +5949,7 @@ impl VmCowPages {
                                 let range_update =
                                     VmCowRange::new(completely_unpin_start, completely_unpin_len);
                                 // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s
-                                // own lock.
+                                // own lock, and `deferred` was constructed for `self`.
                                 unsafe {
                                     self.range_change_update_locked(
                                         token,
@@ -5614,7 +5986,8 @@ impl VmCowPages {
             && let Some(deferred) = deferred
         {
             let range_update = VmCowRange::new(completely_unpin_start, completely_unpin_len);
-            // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+            // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and
+            // `deferred` was constructed for `self`.
             unsafe {
                 self.range_change_update_locked(
                     token,
@@ -5769,6 +6142,109 @@ impl VmCowPages {
         // SAFETY: Per `# Safety`, `token` is for the lock of `self`, which guards the list. The
         // list is pinned, as the state it is in is (see the `children_list` field).
         unsafe { self.state().children_list.get_pinned_mut_locked(token) }
+    }
+
+    /// Returns the list of the cursors whose root is `self`, to modify it.
+    ///
+    /// # Safety
+    ///
+    /// `token` must be for the lock of `self`.
+    #[inline]
+    unsafe fn root_cursor_list_locked_mut<'a>(
+        &'a self,
+        token: &'a mut LockToken<'_, VmCowPagesLockClass>,
+    ) -> Pin<&'a mut RootCursorList> {
+        // SAFETY: Per `# Safety`, `token` is for the lock of `self`, which guards the list. The
+        // list is pinned, as the state it is in is (see the `children_list` field).
+        unsafe { self.state().root_cursor_list.get_pinned_mut_locked(token) }
+    }
+
+    /// Returns the list of the cursors that are currently at `self`, to modify it.
+    ///
+    /// # Safety
+    ///
+    /// `token` must be for the lock of `self`.
+    #[inline]
+    unsafe fn cur_cursor_list_locked_mut<'a>(
+        &'a self,
+        token: &'a mut LockToken<'_, VmCowPagesLockClass>,
+    ) -> Pin<&'a mut CurCursorList> {
+        // SAFETY: Per `# Safety`, `token` is for the lock of `self`, which guards the list. The
+        // list is pinned, as the state it is in is (see the `children_list` field).
+        unsafe { self.state().cur_cursor_list.get_pinned_mut_locked(token) }
+    }
+
+    /// Returns whether any cursor has `self` as its root.
+    ///
+    /// # Safety
+    ///
+    /// `token` must be for the lock of `self`.
+    #[inline]
+    unsafe fn has_root_cursors_locked(&self, token: &LockToken<'_, VmCowPagesLockClass>) -> bool {
+        // SAFETY: Per `# Safety`, `token` is for the lock of `self`, which guards the list.
+        !unsafe { self.state().root_cursor_list.get(token) }.is_empty()
+    }
+
+    /// Returns whether any cursor is currently at `self`.
+    ///
+    /// # Safety
+    ///
+    /// `token` must be for the lock of `self`.
+    #[inline]
+    unsafe fn has_cur_cursors_locked(&self, token: &LockToken<'_, VmCowPagesLockClass>) -> bool {
+        // SAFETY: Per `# Safety`, `token` is for the lock of `self`, which guards the list.
+        !unsafe { self.state().cur_cursor_list.get(token) }.is_empty()
+    }
+
+    /// Returns the first of the cursors whose root is `self`, if there is one.
+    ///
+    /// The result is a pointer and not a reference, as a cursor can be destroyed by its owner as
+    /// soon as it has been erased from the cursor lists (see [`TreeWalkCursorNode`]). It points to
+    /// a node that is live for as long as it is in the list, which it is at least until the lock
+    /// of `self` is released.
+    ///
+    /// # Safety
+    ///
+    /// `token` must be for the lock of `self`.
+    #[inline]
+    unsafe fn first_root_cursor_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+    ) -> Option<NonNull<TreeWalkCursorNode>> {
+        // SAFETY: Per `# Safety`, `token` is for the lock of `self`, which guards the list.
+        unsafe { self.state().root_cursor_list.get(token) }.front().map(NonNull::from)
+    }
+
+    /// Returns the first of the cursors that are currently at `self`, if there is one.
+    ///
+    /// The result is a pointer and not a reference, as for [`Self::first_root_cursor_locked`].
+    ///
+    /// # Safety
+    ///
+    /// `token` must be for the lock of `self`.
+    #[inline]
+    unsafe fn first_cur_cursor_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+    ) -> Option<NonNull<TreeWalkCursorNode>> {
+        // SAFETY: Per `# Safety`, `token` is for the lock of `self`, which guards the list.
+        unsafe { self.state().cur_cursor_list.get(token) }.front().map(NonNull::from)
+    }
+
+    /// Asserts, in debug builds, that no cursor has `self` as its root or is currently at it.
+    ///
+    /// # Safety
+    ///
+    /// `token` must be for the lock of `self`.
+    #[inline]
+    unsafe fn debug_assert_cursor_lists_empty_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+    ) {
+        // SAFETY: Per `# Safety`, `token` is for the lock of `self`, which guards the list.
+        debug_assert!(unsafe { self.state().root_cursor_list.get(token) }.is_empty());
+        // SAFETY: Per `# Safety`, `token` is for the lock of `self`, which guards the list.
+        debug_assert!(unsafe { self.state().cur_cursor_list.get(token) }.is_empty());
     }
 
     /// Returns the first child in the child list of `self`, if there is one.
@@ -6816,6 +7292,25 @@ fn debug_checked_add(a: u64, b: u64) -> u64 {
     result
 }
 
+/// Returns `a - b`, asserting in debug builds that it does not underflow.
+#[inline]
+fn debug_checked_sub(a: u64, b: u64) -> u64 {
+    debug_assert!(b <= a);
+    a.wrapping_sub(b)
+}
+
+/// Returns a clamped `limit` value such that `offset + clamped_limit <= max_limit`.
+/// If `offset > max_limit` to begin with, then clamps `limit` to 0 to avoid underflow.
+///
+/// This is typically used to update a child node's parent limit when its parent is resized or the
+/// child moves to a new parent. This guarantees that the child cannot see any ancestor content
+/// beyond what it could before the resize or move operation.
+#[inline]
+fn clamped_limit(offset: u64, limit: u64, max_limit: u64) -> u64 {
+    let offset_limit = debug_checked_add(offset, limit);
+    cmp::max(cmp::min(offset_limit, max_limit), offset) - offset
+}
+
 /// Zeroes the physical page at `pa` via the physmap.
 ///
 /// # Safety
@@ -7101,6 +7596,8 @@ unsafe extern "C" fn rust_vm_cow_pages_state_init(
         page_source,
         child_list_node: DoublyLinkedListNode::new(),
         children_list <- KCell::pin_init(DoublyLinkedList::new()),
+        root_cursor_list <- KCell::pin_init(DoublyLinkedList::new()),
+        cur_cursor_list <- KCell::pin_init(DoublyLinkedList::new()),
     });
     // SAFETY: Per `# Safety`, `storage` is valid, aligned, uninitialized storage for a
     // `VmCowPagesState` that nothing else accesses during the call, and it is pinned: it is not
@@ -7274,6 +7771,142 @@ unsafe extern "C" fn rust_vm_cow_pages_drop_child_locked(this: &VmCowPages, chil
     // SAFETY: `token` stands for `this.lock()`, which the caller holds, and per `# Safety` `child`
     // is in the child list of `this`.
     unsafe { this.drop_child_locked(&mut token, child) };
+}
+
+/// Erases every cursor whose root is `leaf`, which is about to become dead. As `leaf` has no
+/// children these are also the cursors that are currently at it, and in debug builds this asserts
+/// that both of its cursor lists are empty afterwards.
+///
+/// TODO(https://fxbug.dev/531878739): Remove once the dead transition is ported to Rust.
+///
+/// # Safety
+///
+/// * `leaf` must point to a valid `VmCowPages` that has no children, and the caller must hold
+///   `leaf.lock()` with no conflicting Rust borrow of the state it guards live.
+/// * This acquires the lock of each cursor in turn, so the caller must be in a blockable thread
+///   context, with no spinlocks held and no active `ChainLockTransaction`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_cursors_erase_locked(leaf: &VmCowPages) {
+    // SAFETY: Per `# Safety`, the caller holds `leaf.lock()` with no conflicting borrow live.
+    let mut token = unsafe { LockToken::new() };
+    // SAFETY: `token` stands for `leaf.lock()`, which the caller holds. Per `# Safety` `leaf` has
+    // no children, so a cursor whose root it is has not left it.
+    unsafe { TreeWalkCursorNode::erase_all(leaf, &mut token) };
+    // SAFETY: `token` stands for `leaf.lock()`, which the caller holds.
+    unsafe { leaf.debug_assert_cursor_lists_empty_locked(&token) };
+}
+
+/// Asserts, in debug builds, that no cursor has `cow` as its root or is currently at it.
+///
+/// TODO(https://fxbug.dev/531878739): Remove once the dead transition and child removal are
+/// ported to Rust.
+///
+/// # Safety
+///
+/// `cow` must point to a valid `VmCowPages`, and the caller must hold `cow.lock()` with no
+/// conflicting Rust borrow of the state it guards live.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_debug_assert_cursor_lists_empty_locked(cow: &VmCowPages) {
+    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
+    let token = unsafe { LockToken::new() };
+    // SAFETY: `token` stands for `cow.lock()`, which the caller holds.
+    unsafe { cow.debug_assert_cursor_lists_empty_locked(&token) };
+}
+
+/// Moves every cursor that is currently at `cur`, which is being removed from the hierarchy, to
+/// `sibling`, its right sibling. A cursor whose root is `cur` is erased instead.
+///
+/// TODO(https://fxbug.dev/531878739): Remove once child removal is ported to Rust.
+///
+/// # Safety
+///
+/// * `cur` and `sibling` must point to different valid `VmCowPages`, and the caller must hold
+///   `cur.lock()` and `sibling.lock()` with no conflicting Rust borrow of the state they guard
+///   live.
+/// * `sibling` must be alive.
+/// * This acquires the lock of each cursor in turn, so the caller must be in a blockable thread
+///   context, with no spinlocks held and no active `ChainLockTransaction`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_cursors_move_to_sibling_locked(
+    cur: &VmCowPages,
+    sibling: &VmCowPages,
+) {
+    // SAFETY: Per `# Safety`, the caller holds `cur.lock()` with no conflicting borrow live.
+    let mut cur_token = unsafe { LockToken::new() };
+    // SAFETY: Per `# Safety`, the caller holds `sibling.lock()` with no conflicting borrow live.
+    // It is not the lock that `cur_token` stands for, as `sibling` is not `cur`.
+    let mut sibling_token = unsafe { LockToken::new() };
+    // SAFETY: `cur_token` stands for `cur.lock()` and `sibling_token` for `sibling.lock()`, which
+    // the caller holds. The other clauses are those of `# Safety`.
+    unsafe {
+        TreeWalkCursorNode::move_all_to_sibling(cur, &mut cur_token, sibling, &mut sibling_token)
+    };
+}
+
+/// Moves every cursor that is currently at `cur`, which is being removed from the hierarchy and
+/// has no right sibling to move them to, to the next sibling of `parent`, its parent, or of one of
+/// the ancestors of `parent`. A cursor whose subtree has no such node is erased instead.
+///
+/// TODO(https://fxbug.dev/531878739): Remove once child removal is ported to Rust.
+///
+/// # Safety
+///
+/// * `cur` and `parent` must point to different valid `VmCowPages`, and the caller must hold
+///   `cur.lock()` and `parent.lock()` with no conflicting Rust borrow of the state they guard
+///   live.
+/// * `parent` must be alive.
+/// * This acquires the lock of each cursor in turn, as well as the locks of ancestors of `parent`
+///   and of their right siblings. The caller must hold none of those locks and must be in a
+///   blockable thread context, with no spinlocks held and no active `ChainLockTransaction`. Under
+///   lockdep, every `VmCowPages` lock it holds must have a lock order of at most that of `parent`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_cursors_move_to_sibling_of_parent_locked(
+    cur: &VmCowPages,
+    parent: &VmCowPages,
+) {
+    // SAFETY: Per `# Safety`, the caller holds `cur.lock()` with no conflicting borrow live.
+    let mut cur_token = unsafe { LockToken::new() };
+    // SAFETY: Per `# Safety`, the caller holds `parent.lock()` with no conflicting borrow live.
+    // It is not the lock that `cur_token` stands for, as `parent` is not `cur`.
+    let mut parent_token = unsafe { LockToken::new() };
+    // SAFETY: `cur_token` stands for `cur.lock()` and `parent_token` for `parent.lock()`, which
+    // the caller holds. The other clauses are those of `# Safety`.
+    unsafe {
+        TreeWalkCursorNode::move_all_to_sibling_of_parent(
+            cur,
+            &mut cur_token,
+            parent,
+            &mut parent_token,
+        )
+    };
+}
+
+/// Moves every cursor whose root is `cur`, or that is currently at `cur`, to `child`, the
+/// remaining child that `cur` is being merged into.
+///
+/// TODO(https://fxbug.dev/531878739): Remove once the merge with the remaining child is ported to
+/// Rust.
+///
+/// # Safety
+///
+/// * `cur` and `child` must point to different valid `VmCowPages`, and the caller must hold
+///   `cur.lock()` and `child.lock()` with no conflicting Rust borrow of the state they guard live.
+/// * `child` must be alive.
+/// * This acquires the lock of each cursor in turn, so the caller must be in a blockable thread
+///   context, with no spinlocks held and no active `ChainLockTransaction`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_cursors_merge_to_child_locked(
+    cur: &VmCowPages,
+    child: &VmCowPages,
+) {
+    // SAFETY: Per `# Safety`, the caller holds `cur.lock()` with no conflicting borrow live.
+    let mut cur_token = unsafe { LockToken::new() };
+    // SAFETY: Per `# Safety`, the caller holds `child.lock()` with no conflicting borrow live. It
+    // is not the lock that `cur_token` stands for, as `child` is not `cur`.
+    let mut child_token = unsafe { LockToken::new() };
+    // SAFETY: `cur_token` stands for `cur.lock()` and `child_token` for `child.lock()`, which the
+    // caller holds. The other clauses are those of `# Safety`.
+    unsafe { TreeWalkCursorNode::merge_all_to_child(cur, &mut cur_token, child, &mut child_token) };
 }
 
 /// # Safety
@@ -7612,6 +8245,32 @@ fn vmo_name_str(buf: &[u8; zx_types::ZX_MAX_NAME_LEN]) -> &str {
     }
 }
 
+/// See `VmCowPages::debug_for_each_descendant`.
+///
+/// # Safety
+///
+/// * `this` must point to a valid `VmCowPages`.
+/// * `visit_fn` must point to a valid `VmCowPages::DebugForEachDescendantFunction` for the
+///   duration of the call.
+/// * This acquires `this.lock()` and the lock of each descendant of `this` in turn, so the caller
+///   must hold none of them and must be in a blockable thread context, with no spinlocks held and
+///   no active `ChainLockTransaction`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_vm_cow_pages_debug_for_each_descendant(
+    this: &VmCowPages,
+    visit_fn: *mut c_void,
+) -> Result<(), Status> {
+    this.debug_for_each_descendant(move |cow, _token, depth| {
+        // SAFETY: Per `# Safety`, `visit_fn` is a valid `DebugForEachDescendantFunction` for the
+        // duration of this call. `cow` is a live `VmCowPages`, whose lock is held as the C++
+        // callback expects. A C++ callback continues the walk by returning `ZX_OK`, which is
+        // `Ok(())`, and ends it with any other code, which is returned as is.
+        Status::ok(unsafe {
+            bindings::cpp_vm_cow_pages_call_descendant_fn(visit_fn, cow.as_raw(), depth)
+        })
+    })
+}
+
 /// # Safety
 ///
 /// * `this` must point to a valid `VmCowPages`.
@@ -7854,8 +8513,8 @@ unsafe extern "C" fn rust_vm_cow_pages_deferred_ops_self(
 /// # Safety
 ///
 /// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-/// * `deferred` must be null or point to a valid pinned `DeferredOps` for `this` with exclusive
-///   access for the duration of the call.
+/// * `deferred` must be null or point to a valid pinned `DeferredOps` constructed for `this`,
+///   with exclusive access for the duration of the call.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rust_vm_cow_pages_range_change_update_locked(
     this: &VmCowPages,
@@ -7868,28 +8527,10 @@ unsafe extern "C" fn rust_vm_cow_pages_range_change_update_locked(
     // SAFETY: `deferred` is either null or a valid pinned `DeferredOps` exclusively accessed by
     // the caller for this call, so `as_mut()` minting `&mut DeferredOps` is sound.
     let deferred = unsafe { deferred.as_mut().map(|d| Pin::new_unchecked(d)) };
-    // SAFETY: Per `# Safety`, the caller holds `this.lock()`, which `token` witnesses.
+    // SAFETY: Per `# Safety`, the caller holds `this.lock()`, which `token` witnesses, and
+    // `deferred`, if any, was constructed for `this`.
     unsafe {
         this.range_change_update_locked(&token, range, op, deferred);
-    }
-}
-
-/// # Safety
-///
-/// * `this` must point to a valid `VmCowPages`, and the caller must hold `this.lock()`.
-/// * `paged` must point to a valid `VmObjectPaged` sharing `this.lock()`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_range_change_update_mappings_locked(
-    this: &VmCowPages,
-    paged: &VmObjectPaged,
-    range: VmCowRange,
-    op: RangeChangeOp,
-) {
-    // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
-    let token = unsafe { LockToken::new() };
-    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`, which `paged` shares.
-    unsafe {
-        this.range_change_update_mappings_locked(&token, paged, range, op);
     }
 }
 
@@ -8019,7 +8660,8 @@ unsafe extern "C" fn rust_vm_cow_pages_unpin_locked(
 ) {
     // SAFETY: The C++ caller holds `this.lock()` (TA_REQ).
     let mut token = unsafe { LockToken::new() };
-    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`.
+    // SAFETY: Per `# Safety`, `token` witnesses `this.lock()`, and `deferred`, if any, was
+    // constructed for `this`.
     unsafe {
         this.unpin_locked(&mut token, range, deferred);
     }

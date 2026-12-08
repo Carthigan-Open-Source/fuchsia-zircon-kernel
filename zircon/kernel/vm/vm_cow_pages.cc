@@ -7,7 +7,6 @@
 #include "vm/vm_cow_pages.h"
 
 #include <lib/arch/intrin.h>
-#include <lib/counters.h>
 #include <lib/fit/defer.h>
 #include <lib/page/size.h>
 #include <trace.h>
@@ -42,9 +41,6 @@
 
 namespace {
 
-KCOUNTER(vm_vmo_range_update_from_parent_skipped, "vm.vmo.range_updated_from_parent.skipped")
-KCOUNTER(vm_vmo_range_update_from_parent_performed, "vm.vmo.range_updated_from_parent.performed")
-
 template <typename T>
 uint32_t GetShareCount(T p) {
   DEBUG_ASSERT(p->IsPageOrRef() || p->IsMarker());
@@ -68,11 +64,6 @@ inline uint64_t CheckedAdd(uint64_t a, uint64_t b) {
   bool overflow = add_overflow(a, b, &result);
   DEBUG_ASSERT(!overflow);
   return result;
-}
-
-inline uint64_t CheckedSub(uint64_t a, uint64_t b) {
-  DEBUG_ASSERT(b <= a);
-  return a - b;
 }
 
 inline uint64_t ClampedLimit(uint64_t offset, uint64_t limit, uint64_t max_limit) {
@@ -292,443 +283,6 @@ class BatchPQUpdateBacklink {
   uint64_t offsets_[kMaxPages];
 };
 
-// Helper class for iterating over a subtree while respecting the child->parent lock ordering
-// requirement.
-// Cursor is constructed with a root, i.e. the starting point, and will iterate over at least
-// every node that existed at the point of construction. Nodes that are racily created mid
-// iteration may or may not be visited. Utilizes the cursor lists in the VmCowPages to coordinate
-// with any destruction.
-// A cursor is logically at a 'current' location, which is initially the root the cursor was
-// constructed at. As the current location is always held locked, the cursor can be assumed to be
-// initially valid, and is valid as long as any iteration request (NextChild / NextSibling) returns
-// true. The cursor explicitly performs a pre-order walk, allowing subtrees of a given node to be
-// skipped during the iteration.
-class VmCowPages::TreeWalkCursor
-    : public fbl::ContainableBaseClasses<
-          fbl::TaggedDoublyLinkedListable<TreeWalkCursor*, VmCowPages::RootListTag>,
-          fbl::TaggedDoublyLinkedListable<TreeWalkCursor*, VmCowPages::CurListTag>> {
- public:
-  explicit TreeWalkCursor(LockedPtr root)
-      : root_(root.get()), cur_(root.get()), cur_locked_(ktl::move(root)) {
-    DEBUG_ASSERT(cur_locked_.locked().life_cycle_locked() == LifeCycle::Alive);
-    cur_locked_.locked().root_cursor_list_.push_back(this);
-    cur_locked_.locked().cur_cursor_list_.push_back(this);
-  }
-  ~TreeWalkCursor() {
-    if (root_) {
-      reset();
-    }
-  }
-  // These static methods exist to simplify the call sites in VmCowPages in such a way that the lock
-  // annotations are preserved. A generic 'perform arbitrary lambda on all cursors' helper would
-  // reduce the code duplication here, but it would lose the annotations.
-  // See description of the non static methods for these do.
-
-  static void MoveToSibling(fbl::TaggedDoublyLinkedList<TreeWalkCursor*, CurListTag>& cursor_list,
-                            VmCowPages* cur, VmCowPages* sibling) TA_REQ(cur->lock())
-      TA_REQ(sibling->lock()) {
-    while (!cursor_list.is_empty()) {
-      cursor_list.front().MoveToSibling(cur, sibling);
-    }
-  }
-  static void MoveToSiblingOfParent(
-      fbl::TaggedDoublyLinkedList<TreeWalkCursor*, CurListTag>& cursor_list, VmCowPages* cur,
-      VmCowPages* parent) TA_REQ(cur->lock()) TA_REQ(parent->lock()) {
-    while (!cursor_list.is_empty()) {
-      cursor_list.front().MoveToSiblingOfParent(cur, parent);
-    }
-  }
-  static void Erase(fbl::TaggedDoublyLinkedList<TreeWalkCursor*, RootListTag>& cursor_list,
-                    VmCowPages* leaf) TA_REQ(leaf->lock()) {
-    while (!cursor_list.is_empty()) {
-      cursor_list.front().Erase(leaf);
-    }
-  }
-  static void MergeToChild(fbl::TaggedDoublyLinkedList<TreeWalkCursor*, CurListTag>& cur_list,
-                           fbl::TaggedDoublyLinkedList<TreeWalkCursor*, RootListTag>& root_list,
-                           VmCowPages* cur, VmCowPages* child) TA_REQ(cur->lock())
-      TA_REQ(child->lock()) {
-    while (!root_list.is_empty()) {
-      root_list.front().MergeRootToChild(cur, child);
-    }
-    while (!cur_list.is_empty()) {
-      cur_list.front().MergeToChild(cur, child);
-    }
-  }
-
-  // Inform the cursor that its current node is going away, and it should re-home to its sibling.
-  void MoveToSibling(VmCowPages* cur, VmCowPages* sibling) TA_REQ(cur->lock())
-      TA_REQ(sibling->lock()) {
-    Guard<CriticalMutex> guard{&lock_};
-    DEBUG_ASSERT(cur->parent_locked() && cur->parent_locked() == sibling->parent_locked());
-    // If current was the root, then do not move to the sibling, as that would be outside our
-    // iteration tree, erase instead.
-    if (cur == root_) {
-      EraseLocked(cur, cur);
-      return;
-    }
-    MoveCurLocked(cur, sibling,
-                  CheckedSub(cumulative_parent_offset_, cur->parent_offset_locked()) +
-                      sibling->parent_offset_locked(),
-                  debug_depth_);
-  }
-
-  // Inform the cursor that the root node is going away. Since a node can only be removed if it has
-  // no children, this implies that the cursor is still at the root, and so the entire cursor should
-  // be removed.
-  void Erase(VmCowPages* root) TA_REQ(root->lock()) {
-    DEBUG_ASSERT(root->children_list_len_locked() == 0);
-    Guard<CriticalMutex> guard{&lock_};
-    EraseLocked(root, root);
-  }
-
-  // Inform the cursor that the root node is being merged into the child, and the cursor should be
-  // moved.
-  void MergeRootToChild(VmCowPages* root, VmCowPages* child) TA_REQ(root->lock())
-      TA_REQ(child->lock()) {
-    Guard<CriticalMutex> guard{&lock_};
-    DEBUG_ASSERT(root == root_);
-    DEBUG_ASSERT(child->parent_locked() == root);
-    // If the cursor was still pointing at the root then also move it. Although this would get
-    // updated by a separate call to MergeToChild anyway, it's preferable to maintain the invariant.
-    if (cur_ == root) {
-      MoveCurLocked(root, child, cumulative_parent_offset_ + child->parent_offset_locked(),
-                    debug_depth_);
-    } else {
-      debug_depth_--;
-    }
-    root->root_cursor_list_.erase(*this);
-    child->root_cursor_list_.push_back(this);
-    root_ = child;
-  }
-
-  // Inform the cursor that the current node is merging with its child.
-  void MergeToChild(VmCowPages* cur, VmCowPages* child) TA_REQ(cur->lock()) TA_REQ(child->lock()) {
-    Guard<CriticalMutex> guard{&lock_};
-    DEBUG_ASSERT(child->parent_locked() == cur);
-
-    DEBUG_ASSERT(cur != root_);
-    uint32_t new_depth = (cur == root_) ? debug_depth_ : (debug_depth_ - 1);
-
-    MoveCurLocked(cur, child, cumulative_parent_offset_ + child->parent_offset_locked(), new_depth);
-  }
-
-  // Inform the cursor that both the current node and its parent are going away and the cursor
-  // should be moved to the next available sibling of the parent, assuming that is still within the
-  // subtree to be walked.
-  // This method will logically end up at the same final node as just MoveToNextSibling, and it is
-  // specialized not for performance, but rather for the scenario where the lock of |parent| is
-  // already held, and hence directly using MoveToNextSibling would cause a double lock acquisition.
-  void MoveToSiblingOfParent(VmCowPages* cur, VmCowPages* parent) TA_REQ(cur->lock())
-      TA_REQ(parent->lock()) {
-    DEBUG_ASSERT(cur->parent_locked() == parent);
-    // Not trying to be efficient, as this method is only used for cleaning up when racing
-    // deletion with a cursor traversal, so just move the cursor to the parent, then move to the
-    // sibling.
-    {
-      Guard<CriticalMutex> guard{&lock_};
-      if (cur == root_) {
-        EraseLocked(cur, cur);
-        return;
-      }
-      if (parent == root_) {
-        EraseLocked(cur, parent);
-        return;
-      }
-      MoveCurLocked(cur, parent, CheckedSub(cumulative_parent_offset_, cur->parent_offset_locked()),
-                    debug_depth_);
-    }
-    MoveToNextSibling(parent);
-  }
-
-  // Move the cursor to the next un-visited child, or if no children the next sibling. Returns false
-  // if iteration has completed and the cursor is now invalid. This may not be called on an invalid
-  // cursor.
-  bool NextChild() {
-    DEBUG_ASSERT(cur_locked_);
-    do {
-      // If no child then find a sibling instead.
-      if (cur_locked_.locked().children_list_len_locked() == 0) {
-        return NextSibling();
-      }
-
-      // To acquire the child lock we need to release the current lock, so first take a refptr to
-      // the child.
-      fbl::RefPtr<VmCowPages> child_ref = fbl::MakeRefPtrUpgradeFromRaw(
-          cur_locked_.locked().first_child_locked(), cur_locked_.locked().lock());
-      cur_locked_.release();
-
-      {
-        LockedPtr child(child_ref.get());
-        // While the locks were dropped things could have changed, so check that the child still has
-        // a parent before attempting to acquire the parents lock.
-        if (VmCowPages* child_parent = child.locked().parent_locked()) {
-          LockedPtr parent(child_parent);
-          Guard<CriticalMutex> guard{&lock_};
-          // If nothing raced then cur_ has not moved and the parent of child should still be cur_.
-          if (!cur_moved_ && parent.get() == cur_) {
-            // Both cur_ and child must be in the alive state, otherwise cur_ would have been
-            // updated on a dead transition. The fact that a dead transition has not occurred, and
-            // that child lock must be acquired to perform said transition, is why it is safe for us
-            // to drop child_ref and store a raw LockedPtr of child.
-            DEBUG_ASSERT(parent.locked().life_cycle_locked() == LifeCycle::Alive &&
-                         child.locked().life_cycle_locked() == LifeCycle::Alive);
-
-            MoveCurLocked(&parent.locked(), &child.locked(),
-                          cumulative_parent_offset_ + child.locked().parent_offset_locked(),
-                          (debug_depth_ + 1));
-            // We are returning cur_locked_ directly without calling UpdateCurLocked, so clear
-            // cur_moved_ now that we hold the lock on the new cur_.
-            cur_moved_ = false;
-            cur_locked_ = ktl::move(child);
-            // cur_ is updated and cur_locked_ holds a lock acquired with the correct order so we
-            // can directly return and do not need to use UpdateCurLocked to reacquire.
-            return true;
-          }
-        }
-      }
-      // We raced with a modification to the tree. This modification may have moved cur_ to a new
-      // un-visited node (e.g. via a hidden parent merge or node removal) or deleted the cursor.
-      // Re-acquire cur_locked_ via UpdateCurLocked to see what happened.
-      const UpdateResult result = UpdateCurLocked();
-      if (result == UpdateResult::Invalid) {
-        // Cursor was deleted, so iteration is complete.
-        return false;
-      }
-      if (result == UpdateResult::Moved) {
-        // cur_ was re-homed onto a different, un-visited node while the lock was dropped. Return
-        // true so the caller visits this node rather than advancing past it.
-        return true;
-      }
-      // cur_ did not move (e.g. only its front child changed), so loop and check again for a child.
-    } while (true);
-  }
-
-  // Move the cursor to the next un-visited sibling, skipping any children of the current node.
-  // Returns false if iteration has completed and the cursor is now invalid. This may not be called
-  // on an invalid cursor.
-  bool NextSibling() {
-    DEBUG_ASSERT(cur_locked_);
-    {
-      LockedPtr cur = ktl::move(cur_locked_);
-      // Due to the way the sibling lock gets acquired we always need to re-acquire it as a first
-      // acquisition with its normal lock order. For this reason there is no point in attempting to
-      // retain the lock of the updated cur_, and so we use a common helper and then re-read (and
-      // re-lock) cur_.
-      MoveToNextSibling(&cur.locked());
-    }
-    return UpdateCurLocked() != UpdateResult::Invalid;
-  }
-
-  // Retrieves the offset that projects an offset from the starting node into an offset in the
-  // current node. This does not imply that the current node can 'see' the content at that offset,
-  // just that if it could that is the offset that would do it.
-  // May only be called while the cursor is valid.
-  uint64_t GetCurrentOffset() const {
-    // As long as we hold cur_locked_ then no one can be altering cur_ and so we own the offset.
-    DEBUG_ASSERT(cur_locked_);
-    return cumulative_parent_offset_;
-  }
-
-  // Retrieve a reference to the current node.
-  const LockedPtr& GetCur() const { return cur_locked_; }
-
-  int32_t DebugGetDepth() const { return debug_depth_; }
-
- private:
-  // Helper for moving cur_ to the next sibling. The |start| location, which must be equal to cur_
-  // and held locked externally, must be passed in. This allows |cur_locked_| to be set by this
-  // method without having to release its lock.
-  // Walking the next sibling involves walking both 'up' and 'right' until we either find a node or
-  // we encounter root_ and terminate.
-  void MoveToNextSibling(VmCowPages* start) TA_REQ(start->lock()) {
-    DEBUG_ASSERT(!cur_locked_);
-    uint64_t offset;
-    {
-      Guard<CriticalMutex> guard{&lock_};
-      DEBUG_ASSERT(start == cur_);
-      // The later loop wants to assume that we have a parent (in order to be finding a sibling),
-      // which could be false if we are presently at the root_ and there is otherwise no parent.
-      if (start == root_) {
-        EraseLocked(start, start);
-        return;
-      }
-      // As we hold the lock to cur_, the offset cannot change, so we can cache it outside the lock.
-      offset = cumulative_parent_offset_;
-    }
-    LockedPtr cur;
-    while (true) {
-      // If we aren't at the root then, by definition, we are in a subtree and must have a parent.
-      DEBUG_ASSERT(cur.locked_or(start).parent_locked());
-      fbl::RefPtr<VmCowPages> sibling_ref;
-      {
-        // Acquire the parent lock and check for a sibling.
-        LockedPtr parent(cur.locked_or(start).parent_locked());
-        VmCowPages* next_sibling = parent.locked().next_sibling_locked(&cur.locked_or(start));
-        if (!next_sibling) {
-          // If no sibling then walk up to the parent, ensuring we do not walk past the root.
-          Guard<CriticalMutex> guard{&lock_};
-          // Although we checked this previously, the root can get moved into its child, and so we
-          // must re-check.
-          if (start == root_) {
-            EraseLocked(start, start);
-            return;
-          }
-          if (parent.get() == root_) {
-            EraseLocked(start, &parent.locked());
-            return;
-          }
-          offset = CheckedSub(offset, cur.locked_or(start).parent_offset_locked());
-          cur = ktl::move(parent);
-          continue;
-        }
-        // Make a ref to the sibling, we have to drop the parent lock before acquiring the sibling
-        // lock.
-        sibling_ref = fbl::MakeRefPtrUpgradeFromRaw(next_sibling, parent.locked().lock());
-      }
-
-      LockedPtr sibling(sibling_ref.get(), cur.locked_or(start).lock_order() + 1);
-      // If the sibling is still from the same parent then no race occurred and sibling must still
-      // be alive.
-      if (sibling.locked().parent_locked() == cur.locked_or(start).parent_locked()) {
-        Guard<CriticalMutex> guard{&lock_};
-        DEBUG_ASSERT(start == cur_);
-        MoveCurLocked(start, &sibling.locked(),
-                      CheckedSub(offset, cur.locked_or(start).parent_offset_locked()) +
-                          sibling.locked().parent_offset_locked(),
-                      debug_depth_);
-        return;
-      }
-      // Raced with a modification, need to go around again and see what the state of the tree is
-      // now and try again. The only way our siblings parent could have changed is if it got
-      // deleted, and since new siblings will be placed at the head of the list (where as we are
-      // iterating towards the tail), the number of times we can race is strictly bounded.
-    }
-  }
-
-  enum class UpdateResult : uint8_t {
-    Invalid,
-    Unchanged,
-    Moved,
-  };
-
-  // Updates cur_locked_ to be what is in cur_. This is used to resolve scenarios where the lock to
-  // current needs to be dropped, and hence a racing deletion might move it.
-  UpdateResult UpdateCurLocked() TA_EXCL(lock_) {
-    // We must do this loop as the lock ordering is vmo->cursor and so in between dropping the
-    // cursor lock to acquire cur_locked_, cur_ could move again.
-    Guard<CriticalMutex> guard{&lock_};
-    fbl::RefPtr<VmCowPages> cur;
-    // Use a local cur_locked while we are looping and only update cur_locked_ at the end once we
-    // are certain we have the correct lock.
-    LockedPtr cur_locked = ktl::move(cur_locked_);
-    do {
-      // Clear any previous lock.
-      cur_locked.release();
-      // Cursor was deleted.
-      if (!cur_) {
-        return UpdateResult::Invalid;
-      }
-      cur = fbl::MakeRefPtrUpgradeFromRaw(cur_, lock_);
-      guard.CallUnlocked([&cur, &cur_locked]() { cur_locked = LockedPtr(cur.get()); });
-    } while (cur_locked.get() != cur_);
-    // We have the lock to cur_ and so we safely drop the RefPtr, knowing that the object cannot be
-    // destroyed without our backlink being updated, which would require someone else to acquire the
-    // lock first. All this is only true if the object is presently in the Alive state.
-    DEBUG_ASSERT(cur_locked.locked().life_cycle_locked() == LifeCycle::Alive);
-    const bool moved = cur_moved_;
-    cur_moved_ = false;
-    cur_locked_ = ktl::move(cur_locked);
-    return moved ? UpdateResult::Moved : UpdateResult::Unchanged;
-  }
-
-  // Erase the cursor, removing all the backlinks.
-  void EraseLocked(VmCowPages* cur, VmCowPages* root) TA_REQ(cur->lock()) TA_REQ(root->lock())
-      TA_REQ(lock_) {
-    DEBUG_ASSERT(cur == cur_);
-    DEBUG_ASSERT(root == root_);
-    cur->cur_cursor_list_.erase(*this);
-    root->root_cursor_list_.erase(*this);
-    cur_ = root_ = nullptr;
-    debug_depth_ = 0;
-  }
-
-  // Helper to update the current location of the cursor.
-  void MoveCurLocked(VmCowPages* old_cur, VmCowPages* new_cur, uint64_t new_offset,
-                     uint32_t new_depth) TA_REQ(lock_) TA_REQ(old_cur->lock())
-      TA_REQ(new_cur->lock()) {
-    DEBUG_ASSERT(old_cur == cur_);
-    DEBUG_ASSERT(new_cur != root_);
-    // Validate there is no cur_locked_, and so we can update this without racing with any readers
-    // as hold the lock of cur_.
-    DEBUG_ASSERT(!cur_locked_);
-    cumulative_parent_offset_ = new_offset;
-    old_cur->cur_cursor_list_.erase(*this);
-    new_cur->cur_cursor_list_.push_back(this);
-    debug_depth_ = new_depth;
-    cur_ = new_cur;
-    cur_moved_ = true;
-  }
-
-  // Reset and invalidate the cursor.
-  void reset() {
-    LockedPtr cur = ktl::move(cur_locked_);
-    Guard<CriticalMutex> guard{&lock_};
-    LockedPtr root_locked;
-    fbl::RefPtr<VmCowPages> root;
-    // We must do this loop as the lock ordering is vmo->cursor and so in between dropping the
-    // cursor lock to acquire root_locked, root_ could move again.
-    do {
-      root_locked.release();
-      if (!root_) {
-        return;
-      }
-      if (root_ == cur_) {
-        EraseLocked(&cur.locked(), &cur.locked());
-        return;
-      }
-      root = fbl::MakeRefPtrUpgradeFromRaw(root_, lock_);
-      guard.CallUnlocked([&]() { root_locked = LockedPtr(root.get()); });
-    } while (root_locked.get() != root_);
-    EraseLocked(&cur.locked(), &root_locked.locked());
-  }
-
-  // Modifying any item, such as root_ or cur_, requires holding the lock of the respective object,
-  // but to support being able to non-racily read the current value we define an additional lock_.
-  // Reading any value can be performed by holding either lock_, or the respective object lock_, but
-  // both must be held to modify.
-  DECLARE_CRITICAL_MUTEX(TreeWalkCursor) lock_;
-  // Tracks the offset that projects offsets from the original root, to the current node. This is
-  // logically locked by cur_->lock(), but this annotation cannot be properly expressed. Although we
-  // can say TA_REQ(cur_->lock()), there are times when we want to read this value know that
-  // cur_locked_ is valid when we do not hold lock_, hence we cannot even write
-  // AssertHeld(cur_->lock()), as we do not hold lock_ to dereference cur_, and hence cannot explain
-  // to the static analysis that cur_locked_ is an alias of cur_.
-  uint64_t cumulative_parent_offset_ = 0;
-  // The invariant that we maintain is that if root_ or cur_ is not null, then the object they point
-  // to must be in the Alive state, and this cursor must be in the respective cursor_list_.
-  // Modifying these can only be done when holding the respective object lock, as well as lock_.
-  // Attempting to annotate these with something like TA_GUARDED(cur_->lock()) is not useful since
-  // the static analysis cannot resolve the pointer aliasing, and since these are pointers that can
-  // change, using AssertHeld is dangerous as it can provide a false sense of correctness.
-  VmCowPages* root_ TA_GUARDED(lock_) = nullptr;
-  VmCowPages* cur_ TA_GUARDED(lock_) = nullptr;
-  // Set whenever MoveCurLocked updates cur_, and cleared once the cursor owner holds cur_locked_
-  // for the new node. Used by NextChild to distinguish cur_ remaining on the same node from cur_
-  // having been re-homed to an un-visited node while cur_locked_ was dropped.
-  bool cur_moved_ TA_GUARDED(lock_) = false;
-
-  // Probably depth of cur_ with respect to root_. As the cow-pages has a fine-grained lock, there
-  // is a chance that a node outside of the lock races and it becomes inaccurate.
-  int32_t debug_depth_ = 0;
-
-  // Whenever the cursor is valid, then cur_locked_ is a LockedPtr to cur_. This lock is only
-  // dropped internally when walking between nodes. Storing this internally, instead of returning it
-  // to the user on successful calls to NextChild or NextSibling is merely to ensure that they do
-  // not release the lock at all, allowing us to make assumptions when resuming iteration.
-  LockedPtr cur_locked_;
-};
-
 bool VmCowRange::IsBoundedBy(uint64_t max) const { return InRange(offset, len, max); }
 
 VmCowPages::VmCowPages(VmCowPagesOptions options, uint32_t pmm_alloc_flags, uint64_t size,
@@ -904,9 +458,7 @@ void VmCowPages::DeadTransitionRootLocked() {
   // Unlike DeadTransitionLocked where RemoveChildLocked cleans up any cursors, here we have no
   // parent and must erase from any cursor lists directly. As we have no parent and cannot have
   // children the root and current cursor lists must be equivalent, so we only need to process one.
-  TreeWalkCursor::Erase(root_cursor_list_, this);
-  DEBUG_ASSERT(root_cursor_list_.is_empty());
-  DEBUG_ASSERT(cur_cursor_list_.is_empty());
+  rust_vm_cow_pages_cursors_erase_locked(this);
   DEBUG_ASSERT(life_cycle_locked() == LifeCycle::Dying);
   set_life_cycle_locked(LifeCycle::Dead);
 }
@@ -958,8 +510,7 @@ fbl::RefPtr<VmCowPages> VmCowPages::DeadTransitionLocked(const LockedPtr& parent
   // on it.
   fbl::RefPtr<VmCowPages> deferred = take_parent_locked();
 
-  DEBUG_ASSERT(root_cursor_list_.is_empty());
-  DEBUG_ASSERT(cur_cursor_list_.is_empty());
+  rust_vm_cow_pages_debug_assert_cursor_lists_empty_locked(this);
 
   // Due to the potential lock dropping earlier double check our life_cycle_ is what we expect.
   DEBUG_ASSERT(life_cycle_locked() == LifeCycle::Dying);
@@ -1119,26 +670,6 @@ zx_status_t VmCowPages::ForEveryOwnedHierarchyPageInRange(S* self, T func, uint6
       walker.reset();
     }
   }
-
-  return ZX_OK;
-}
-
-// Walks all the descendants in a preorder traversal. Stops if func returns anything other than
-// ZX_OK.
-zx_status_t VmCowPages::DebugForEachDescendant(
-    fit::inline_function<zx_status_t(VmCowPages* cow, uint depth)> visit) {
-  auto cursor = TreeWalkCursor{LockedPtr(this)};
-
-  do {
-    AssertHeld(cursor.GetCur()->lock_ref());
-    int32_t approx_depth = cursor.DebugGetDepth();
-    uint32_t depth = (approx_depth < 0) ? 0 : approx_depth;
-    auto status = visit(cursor.GetCur().get(), depth);
-
-    if (status != ZX_OK) {
-      return status;
-    }
-  } while (cursor.NextChild());
 
   return ZX_OK;
 }
@@ -1719,13 +1250,13 @@ void VmCowPages::RemoveChildLocked(VmCowPages* removed, const LockedPtr& sibling
   const VmCowPages* next_sibling = next_sibling_locked(removed);
   const bool is_right_sibling = sibling && next_sibling && sibling.get() == next_sibling;
   if (is_right_sibling) {
-    TreeWalkCursor::MoveToSibling(removed->cur_cursor_list_, removed, &sibling.locked());
+    rust_vm_cow_pages_cursors_move_to_sibling_locked(removed, &sibling.locked());
   } else {
-    TreeWalkCursor::MoveToSiblingOfParent(removed->cur_cursor_list_, removed, this);
+    rust_vm_cow_pages_cursors_move_to_sibling_of_parent_locked(removed, this);
   }
   // Moving the cursors should have implicitly cleared any root references since cursors can never
   // be positioned outside their subtree.
-  DEBUG_ASSERT(removed->root_cursor_list_.is_empty());
+  rust_vm_cow_pages_debug_assert_cursor_lists_empty_locked(removed);
 
   // Note that due to a previous failed merge a hidden vmo could have a single child, which will
   // also result in just calling DropChildLocked. Only attempt to merge if exactly 2 children.
@@ -1934,9 +1465,9 @@ bool VmCowPages::MergeContentWithChildLocked() {
   page_list_locked().Clear();
 
   // Merge any cursors into the remaining child only after the merge is guaranteed to succeed, and
-  // before updating the child's parent_offset_locked() (which MergeToChild reads to adjust each
-  // cursor's cumulative_parent_offset_).
-  TreeWalkCursor::MergeToChild(cur_cursor_list_, root_cursor_list_, this, &child);
+  // before updating the child's parent_offset_locked() (which the merge reads to adjust the
+  // cumulative parent offset of each cursor).
+  rust_vm_cow_pages_cursors_merge_to_child_locked(this, &child);
 
   // Adjust the child's offset and limit so it will still see the correct range after it replaces
   // this node. The limit must be adjusted before the offset.
@@ -2046,142 +1577,4 @@ void VmCowPages::ReleaseAllOwnedPagesRootLocked(ScopedPageFreedList& freed_list)
     page_remover.PushContent(&p);
   });
   page_remover.Flush();
-}
-
-void VmCowPages::ResizeUpdateChildLimits(uint64_t s) {
-  // Use a TreeWalkCursor to walk all our children.
-  // A child's parent limit will also limit that child's descendants' views into this node, so
-  // this method only needs to touch the direct children.
-  TreeWalkCursor cursor(LockedPtr(this));
-  // Go to the first child, if we still have one.
-  if (cursor.NextChild()) {
-    // Update this child and all its siblings.
-    do {
-      // Ensure that we are only modifying direct descendants.
-      DEBUG_ASSERT(cursor.GetCur().locked().parent_locked() == this);
-      cursor.GetCur().locked().set_parent_limit_locked(
-          ClampedLimit(cursor.GetCur().locked().parent_offset_locked(),
-                       cursor.GetCur().locked().parent_limit_locked(), s));
-    } while (cursor.NextSibling());
-  }
-}
-
-// static
-void VmCowPages::RangeChangeUpdateCowChildren(LockedPtr self, VmCowRange range, RangeChangeOp op) {
-  self->AssertCanary();
-
-  // Helper for doing checking and performing a range change on a single candidate node. Although
-  // this is used once it is split out here to make the loops that actually walk the tree as easy to
-  // read as possible.
-  // Returns true if the passed in |candidate| had some overlap with the operation range, and hence
-  // its children also need to be walked. If false is returned the children of |candidate| can be
-  // skipped. Due to not being able to continuously hold locks while walking the subtree, even
-  // though we are therefore racing with concurrent modifications to the tree, it is still correct
-  // to skip subtrees. To explain why, first consider the following (impossible) scenario:
-  //                       A
-  //                       |
-  //                     |---|
-  //                     B  ...
-  //                     |
-  //                   |---|
-  //                   C   D
-  //  1. Thread 1 performs an unmap on a page in A (offset X), that can be seen by B, C and D
-  //  2. Thread 1 drops the lock of A to prepare to acquire lock of B
-  //  3. Thread 2 inserts a page into B at offset X, and starts its own child range change update/
-  //  4. Thread 2 drops the lock of B to prepare to acquire lock of C
-  //  5. Thread 1 acquires the lock of B, observes that B cannot see X in A and skips the subtree
-  //     of C and D.
-  // At this point neither of the threads have performed an unmap on C or D, so how can thread 1
-  // guarantee that neither can see page A?
-  // The reason this cannot happen, and why this is an impossible scenario, as this would require B
-  // to not be a hidden node, i.e. part of a user pager hierarchy. However, user pager hierarchies
-  // have an additional lock used to serialize all such operations, and so the operation in thread 2
-  // would not actually be able to start until thread 1 completely finished its range update and
-  // released this serialization lock.
-  auto check_candidate = [range, op](VmCowPages* candidate, uint64_t cur_accumulative_offset)
-                             TA_REQ(candidate->lock()) -> bool {
-    uint64_t candidate_offset = 0;
-    uint64_t candidate_len = 0;
-    if (!GetIntersect(cur_accumulative_offset, candidate->size_locked(), range.offset, range.len,
-                      &candidate_offset, &candidate_len)) {
-      // Not intersection, can skip this node and the subtree.
-      return false;
-    }
-    // if they intersect with us, then by definition the new offset must be >= total parent_offset_
-    DEBUG_ASSERT(candidate_offset >= cur_accumulative_offset);
-
-    // subtract our offset
-    candidate_offset -= cur_accumulative_offset;
-
-    // verify that it's still within range of us
-    DEBUG_ASSERT(candidate_offset + candidate_len <= candidate->size_locked());
-
-    // Check if there are any gaps in this range where we would actually see the parent.
-    uint64_t first_gap_start = UINT64_MAX;
-    uint64_t last_gap_end = 0;
-    candidate->page_list_locked().ForEveryPageAndGapInRange(
-        [&](auto page, uint64_t offset) {
-          // If we have found a parent content marker then we can specifically see the parent at
-          // this location, and can consider this like a gap. For anything else we know we do not
-          // see the parent for this offset, so regardless of what it is just keep looking for a
-          // gap. Additionally any children that we have will see this content instead of our
-          // parents, and so we know it is also safe to skip them as well.
-          if (page->IsParentContent()) {
-            first_gap_start = ktl::min(first_gap_start, offset);
-            last_gap_end = ktl::max(last_gap_end, offset + kPageSize);
-          }
-          return ZX_ERR_NEXT;
-        },
-        [&](uint64_t start, uint64_t end) {
-          // A gap in the page list indicates a range where the parent can be seen, unless this is a
-          // leaf node using parent content markers, in which case a gap indicates a range where we
-          // do *not* see the parent.
-          if (!candidate->node_has_parent_content_markers()) {
-            first_gap_start = ktl::min(first_gap_start, start);
-            last_gap_end = ktl::max(last_gap_end, end);
-          }
-          return ZX_ERR_NEXT;
-        },
-        candidate_offset, candidate_offset + candidate_len);
-
-    if (first_gap_start >= last_gap_end) {
-      vm_vmo_range_update_from_parent_skipped.Add(1);
-      return false;
-    }
-    // Invalidate the new, potentially smaller, range that covers the gaps. Due to the
-    // inability to store state we cannot use this smaller range for processing any of our
-    // children, as we would not be able to restore the original range when walking back up,
-    // but this still limits the range we process here and might have elided this subtree
-    // altogether if no gap was found.
-    // Construct a new, potentially smaller, range that covers the gaps. This will still
-    // result in potentially processing pages that are locally covered, but are limited to a
-    // single range here.
-    if (candidate->paged_ref_) {
-      AssertHeld(candidate->paged_ref_->lock_ref());
-      candidate->RangeChangeUpdateMappingsLocked(
-          *candidate->paged_ref_, VmCowRange(first_gap_start, last_gap_end - first_gap_start), op);
-    }
-    vm_vmo_range_update_from_parent_performed.Add(1);
-    // We processed this node and may need to walk the subtree.
-    return true;
-  };
-
-  if (range.is_empty()) {
-    return;
-  }
-
-  if (self.locked().children_list_len_locked() == 0) {
-    return;
-  }
-  TreeWalkCursor cursor(ktl::move(self));
-
-  bool candidate = cursor.NextChild();
-
-  while (candidate) {
-    if (check_candidate(&cursor.GetCur().locked(), cursor.GetCurrentOffset())) {
-      candidate = cursor.NextChild();
-    } else {
-      candidate = cursor.NextSibling();
-    }
-  }
 }

@@ -286,7 +286,8 @@ impl VmCowPages {
         // pinned (`pin_count != 0`) through the node it is mapped from and remains in that node's
         // page list while pinned, so no unpinned subrange of `self` or any descendant contains such
         // a page; thus every unpinned subrange satisfies
-        // `VmObjectPaged::range_change_update_locked`'s safety preconditions.
+        // `VmObjectPaged::range_change_update_locked`'s safety preconditions. `deferred` was
+        // constructed for `self`.
         unsafe {
             self.range_change_update_locked(
                 token,
@@ -537,7 +538,8 @@ impl VmCowPages {
         // Remove any mappings to this page before we remove it.
         // SAFETY: `token` is from `guard`, which holds `self`'s own lock, and `offset` is page
         // aligned (checked above). `page`, the only page in the range, has `pin_count == 0` (see
-        // above), so it is not pinned for a non-dynamic kernel mapping.
+        // above), so it is not pinned for a non-dynamic kernel mapping. `deferred` was
+        // constructed for `self`.
         unsafe {
             self.range_change_update_locked(
                 token,
@@ -673,6 +675,7 @@ impl VmCowPages {
                 // page aligned per `# Safety`. Per the safety-usable invariant of
                 // `cannot_reclaim_page_locked`, `page`, the only page in the range, has
                 // `pin_count == 0`, so it is not pinned for a non-dynamic kernel mapping.
+                // `deferred` was constructed for `self`.
                 unsafe {
                     self.range_change_update_locked(
                         token,

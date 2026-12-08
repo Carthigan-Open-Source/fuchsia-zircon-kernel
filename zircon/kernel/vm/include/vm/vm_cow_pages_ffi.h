@@ -31,9 +31,8 @@ void cpp_vm_cow_pages_free(VmCowPages* cow);
 bool cpp_vm_cow_pages_lock_is_held(const VmCowPages* cow);
 __PURE DiscardableVmoTracker* cpp_vm_cow_pages_discardable_tracker(const VmCowPages* cow);
 void* cpp_vm_cow_pages_get_lock(const VmCowPages* cow);
-void cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
-                                                       uint64_t len, VmObject::RangeChangeOp op);
-void cpp_vm_cow_pages_resize_update_child_limits(VmCowPages* cow, uint64_t s);
+// Invoke the VmCowPages::DebugForEachDescendantFunction that |visit_fn| points at.
+zx_status_t cpp_vm_cow_pages_call_descendant_fn(void* visit_fn, VmCowPages* cow, uint32_t depth);
 VmCowPages* cpp_vm_cow_pages_upgrade_from_raw(VmCowPages* cow);
 __PURE VmObjectPaged* cpp_vm_cow_pages_get_paged_backlink_locked(const VmCowPages* cow);
 

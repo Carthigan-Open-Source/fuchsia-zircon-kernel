@@ -17,7 +17,6 @@
 #include <fbl/array.h>
 #include <fbl/canary.h>
 #include <fbl/enum_bits.h>
-#include <fbl/intrusive_double_list.h>
 #include <fbl/macros.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
@@ -123,10 +122,6 @@ extern "C" void cpp_vm_cow_pages_free(VmCowPages* cow);
 extern "C" void* cpp_vm_cow_pages_state(VmCowPages* cow);
 extern "C" __PURE DiscardableVmoTracker* cpp_vm_cow_pages_discardable_tracker(
     const VmCowPages* cow);
-extern "C" void cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
-                                                                  uint64_t len,
-                                                                  VmObject::RangeChangeOp op);
-extern "C" void cpp_vm_cow_pages_resize_update_child_limits(VmCowPages* cow, uint64_t s);
 extern "C" void rust_scoped_page_freed_list_init(ScopedPageFreedList* list);
 extern "C" void rust_scoped_page_freed_list_destroy(ScopedPageFreedList* list);
 extern "C" void rust_scoped_page_freed_list_free_pages(ScopedPageFreedList* list,
@@ -467,8 +462,9 @@ class VmCowPages final : public fbl::RefCountedUpgradeable<VmCowPages> {
 
   // Walks all the descendants in a preorder traversal. Stops if func returns anything other than
   // ZX_OK.
-  zx_status_t DebugForEachDescendant(
-      fit::inline_function<zx_status_t(VmCowPages* cow, uint depth)>);
+  using DebugForEachDescendantFunction =
+      fit::inline_function<zx_status_t(VmCowPages* cow, uint depth)>;
+  zx_status_t DebugForEachDescendant(DebugForEachDescendantFunction visit);
 
   using RangeChangeOp = VmObject::RangeChangeOp;
   // Applies the specific operation to all mappings in the given range. The mappings for the current
@@ -476,17 +472,6 @@ class VmCowPages final : public fbl::RefCountedUpgradeable<VmCowPages> {
   // the caller knows that no |DeferredOps| is needed (e.g. the VMO has no children and is not pager
   // backed) then a nullptr can be provided.
   void RangeChangeUpdateLocked(VmCowRange range, RangeChangeOp op, DeferredOps* deferred)
-      TA_REQ(lock());
-
-  // Apply the specified operation to all mappings of |paged| in the given range. The provided
-  // |range| must be page aligned.
-  //
-  // |paged| is assumed to be one of the aliases for this |VmCowPages| node. |range| must be
-  // page-aligned.
-  //
-  // Differs from |RangeChangeUpdateLocked| in that this method does not apply the operation to
-  // copy-on-write children.
-  void RangeChangeUpdateMappingsLocked(VmObjectPaged& paged, VmCowRange range, RangeChangeOp op)
       TA_REQ(lock());
 
   bool DebugIsPage(uint64_t offset) const;
@@ -550,10 +535,6 @@ class VmCowPages final : public fbl::RefCountedUpgradeable<VmCowPages> {
   friend void ::cpp_vm_cow_pages_free(VmCowPages*);
   friend void* ::cpp_vm_cow_pages_state(VmCowPages* cow);
   friend DiscardableVmoTracker* ::cpp_vm_cow_pages_discardable_tracker(const VmCowPages* cow);
-  friend void ::cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
-                                                                  uint64_t len,
-                                                                  VmObject::RangeChangeOp op);
-  friend void ::cpp_vm_cow_pages_resize_update_child_limits(VmCowPages* cow, uint64_t s);
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmCowPages);
 
@@ -869,10 +850,6 @@ class VmCowPages final : public fbl::RefCountedUpgradeable<VmCowPages> {
   // Places a newly added, not yet pinned, page into the appropriate page queue.
   void SetNotPinnedLocked(vm_page_t* page, uint64_t offset) TA_REQ(lock());
 
-  // Updates direct children's parent limits after a shrinking Resize drops lock().
-  // TODO(https://fxbug.dev/531878739): Remove once TreeWalkCursor is ported to Rust.
-  void ResizeUpdateChildLimits(uint64_t s) TA_EXCL(lock());
-
   // Removes the specified child from this objects child list and performs any hierarchy
   // updates that need to happen as a result. This does not modify the |parent_| member of the
   // removed child and if this is not being called due to |removed| being destructed it is the
@@ -905,12 +882,6 @@ class VmCowPages final : public fbl::RefCountedUpgradeable<VmCowPages> {
   // last one.
   // TODO(https://fxbug.dev/531878739): Remove once the callers are ported to Rust.
   VmCowPages* next_sibling_locked(const VmCowPages* child) const TA_REQ(lock());
-
-  // Applies the specific operation to all mappings in the given range against descendants/cow
-  // children. The operation is not applied for this object. Only the DeferredOps is expected to
-  // call this.
-  // Takes ownership, and will drop, the lock for this object as children are iterated.
-  static void RangeChangeUpdateCowChildren(LockedPtr self, VmCowRange range, RangeChangeOp op);
 
   uint32_t pmm_alloc_flags() const;
   VmCowPagesOptions options() const;
@@ -966,21 +937,6 @@ class VmCowPages final : public fbl::RefCountedUpgradeable<VmCowPages> {
   void set_parent_locked(fbl::RefPtr<VmCowPages> parent) TA_REQ(lock());
   // The page source, if any.
   PageSource* page_source() const;
-
-  // To support iterating over a subtree a cursor object is used and installed in nodes as they are
-  // iterated. This ensures that if iteration races with any node destruction that the cursor can be
-  // used to perform fixups.
-  // Any cursors in these lists are processed (i.e. moved) during a dead transition, and so it is
-  // invalid to perform an iteration over a non-alive node / subtree. Equivalently the cursor itself
-  // relies on this fact to allow it to safely store raw pointer backlinks, knowing they will always
-  // be cleared in a dead transition prior to the pointer becoming invalid.
-  // Both the root (i.e. start and final termination point) and the current location of any cursor
-  // needs to be tracked, as these both need potential updates.
-  struct RootListTag {};
-  struct CurListTag {};
-  class TreeWalkCursor;
-  fbl::TaggedDoublyLinkedList<TreeWalkCursor*, RootListTag> root_cursor_list_ TA_GUARDED(lock());
-  fbl::TaggedDoublyLinkedList<TreeWalkCursor*, CurListTag> cur_cursor_list_ TA_GUARDED(lock());
 
   VmPageList& page_list_locked() TA_REQ(lock());
   const VmPageList& page_list_locked() const TA_REQ(lock());
@@ -1113,6 +1069,15 @@ void rust_vm_cow_pages_add_child_locked(VmCowPages* cow, VmCowPages* child, uint
 void rust_vm_cow_pages_replace_child_locked(VmCowPages* cow, VmCowPages* old,
                                             VmCowPages* new_child);
 void rust_vm_cow_pages_drop_child_locked(VmCowPages* cow, VmCowPages* child);
+// Fix up the tree walk cursors, which are kept in lists in the Rust state, as nodes are removed
+// from the hierarchy or merged.
+// TODO(https://fxbug.dev/531878739): Remove once the callers are ported to Rust.
+void rust_vm_cow_pages_cursors_erase_locked(VmCowPages* leaf);
+void rust_vm_cow_pages_debug_assert_cursor_lists_empty_locked(const VmCowPages* cow);
+void rust_vm_cow_pages_cursors_move_to_sibling_locked(VmCowPages* cur, VmCowPages* sibling);
+void rust_vm_cow_pages_cursors_move_to_sibling_of_parent_locked(VmCowPages* cur,
+                                                                VmCowPages* parent);
+void rust_vm_cow_pages_cursors_merge_to_child_locked(VmCowPages* cur, VmCowPages* child);
 uint32_t rust_vm_cow_pages_pending_child_range_updates_locked(const VmCowPages* cow);
 __PURE uint64_t rust_vm_cow_pages_pinned_page_count_locked(const VmCowPages* cow);
 __PURE int64_t rust_vm_cow_pages_high_priority_count_locked(const VmCowPages* cow);
@@ -1131,6 +1096,9 @@ __PURE bool rust_vm_cow_pages_has_no_children_locked(const VmCowPages* cow);
 void rust_vm_cow_pages_transition_to_alive_locked(const VmCowPages* cow);
 __PURE bool rust_vm_cow_pages_is_hidden(const VmCowPages* cow);
 void rust_vm_cow_pages_set_not_pinned_locked(VmCowPages* cow, vm_page_t* page, uint64_t offset);
+// |visit_fn| points at the C++ VmCowPages::DebugForEachDescendantFunction, which Rust invokes
+// through cpp_vm_cow_pages_call_descendant_fn.
+zx_status_t rust_vm_cow_pages_debug_for_each_descendant(VmCowPages* cow, void* visit_fn);
 bool rust_vm_cow_pages_debug_validate_continuous_attribution_locked(const VmCowPages* cow);
 bool rust_vm_cow_pages_debug_is_page(const VmCowPages* cow, uint64_t offset);
 bool rust_vm_cow_pages_debug_is_marker(const VmCowPages* cow, uint64_t offset);
@@ -1149,9 +1117,6 @@ __PURE const VmCowPages* rust_vm_cow_pages_deferred_ops_self(const VmCowPages::D
 void rust_vm_cow_pages_range_change_update_locked(const VmCowPages* cow, VmCowRange range,
                                                   VmObject::RangeChangeOp op,
                                                   VmCowPages::DeferredOps* deferred);
-void rust_vm_cow_pages_range_change_update_mappings_locked(const VmCowPages* cow,
-                                                           VmObjectPaged* paged, VmCowRange range,
-                                                           VmObject::RangeChangeOp op);
 zx_status_t rust_vm_cow_pages_add_new_page_locked(VmCowPages* cow, uint64_t offset, vm_page_t* page,
                                                   VmCowPages::CanOverwriteSlot overwrite,
                                                   VmPageOrMarker* released_page, bool zero,
@@ -1298,6 +1263,9 @@ inline bool VmCowPages::is_hidden() const { return rust_vm_cow_pages_is_hidden(t
 inline void VmCowPages::SetNotPinnedLocked(vm_page_t* page, uint64_t offset) {
   rust_vm_cow_pages_set_not_pinned_locked(this, page, offset);
 }
+inline zx_status_t VmCowPages::DebugForEachDescendant(DebugForEachDescendantFunction visit) {
+  return rust_vm_cow_pages_debug_for_each_descendant(this, &visit);
+}
 inline bool VmCowPages::DebugValidateContinuousAttribution() const {
   return rust_vm_cow_pages_debug_validate_continuous_attribution_locked(this);
 }
@@ -1342,10 +1310,6 @@ inline const VmCowPages* VmCowPages::DeferredOps::self() const {
 inline void VmCowPages::RangeChangeUpdateLocked(VmCowRange range, RangeChangeOp op,
                                                 DeferredOps* deferred) {
   rust_vm_cow_pages_range_change_update_locked(this, range, op, deferred);
-}
-inline void VmCowPages::RangeChangeUpdateMappingsLocked(VmObjectPaged& paged, VmCowRange range,
-                                                        RangeChangeOp op) {
-  rust_vm_cow_pages_range_change_update_mappings_locked(this, &paged, range, op);
 }
 inline zx_status_t VmCowPages::AddNewPageLocked(uint64_t offset, vm_page_t* page,
                                                 CanOverwriteSlot overwrite,

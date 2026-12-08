@@ -54,7 +54,7 @@ impl VmCowPages {
             return Err(Status::INVALID_ARGS);
         }
 
-        // SAFETY: `guard` holds `self`'s own lock.
+        // SAFETY: `guard` holds `self`'s own lock, and `deferred` was constructed for `self`.
         unsafe {
             self.unmap_and_free_pages_locked(token, range.offset, range.len, deferred.as_mut())
         }
@@ -71,7 +71,8 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
-    /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    /// * The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    /// * `deferred` must have been constructed for `self`.
     ///
     /// # Safety-usable invariant
     ///
@@ -107,7 +108,8 @@ impl VmCowPages {
         debug_assert!(!self.has_parent_locked(token));
 
         // unmap all of the pages in this range on all the mapping regions
-        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and
+        // `deferred` was constructed for `self`.
         unsafe {
             self.range_change_update_locked(
                 token,
@@ -664,7 +666,8 @@ impl VmCowPages {
                 }
 
                 // unmap all of the pages in this range on all the mapping regions
-                // SAFETY: `guard` holds `self`'s own lock.
+                // SAFETY: `guard` holds `self`'s own lock, and `deferred` was constructed for
+                // `self`.
                 unsafe {
                     self.range_change_update_locked(
                         token,
@@ -788,7 +791,8 @@ impl VmCowPages {
                 let len = end - start;
 
                 // inform all our children or mapping that there's new bits
-                // SAFETY: `guard` holds `self`'s own lock.
+                // SAFETY: `guard` holds `self`'s own lock, and `deferred` was constructed for
+                // `self`.
                 unsafe {
                     self.range_change_update_locked(
                         token,
@@ -833,13 +837,41 @@ impl VmCowPages {
         // gets deleted then the cursor will just move to its sibling (or get deleted if no
         // sibling), which is the behavior that we want anyway.
         if update_child_limits {
-            // SAFETY: `self.as_raw()` is a valid `VmCowPages` whose lock was just released above,
-            // and `deferred` holds the hierarchy `page_source_lock`.
-            unsafe {
-                bindings::cpp_vm_cow_pages_resize_update_child_limits(self.as_raw(), s);
-            }
+            self.resize_update_child_limits(s);
         }
         Ok(())
+    }
+
+    /// Updates the parent limits of the direct children of `self` after a shrinking resize to `s`
+    /// has dropped the lock of `self`, which must not be held.
+    // `#[cold]` and out of line: only a shrinking resize of a node that has children gets here,
+    // and this keeps the `TreeWalkCursor` out of the stack frame of every other resize.
+    #[cold]
+    #[inline(never)]
+    fn resize_update_child_limits(&self, s: u64) {
+        // Use a TreeWalkCursor to walk all our children.
+        // A child's parent limit will also limit that child's descendants' views into this node,
+        // so this method only needs to touch the direct children.
+        TreeWalkCursor::with(self, |mut cursor| {
+            // Go to the first child, if we still have one.
+            if cursor.as_mut().next_child() {
+                // Update this child and all its siblings.
+                loop {
+                    let (cur, cur_token) = cursor.as_mut().cur_mut();
+                    // Ensure that we are only modifying direct descendants.
+                    debug_assert!(cur.parent_locked(cur_token).is_some_and(|p| ptr::eq(p, self)));
+                    let limit = clamped_limit(
+                        cur.parent_offset_locked(cur_token),
+                        cur.parent_limit_locked(cur_token),
+                        s,
+                    );
+                    cur.set_parent_limit_locked(cur_token, limit);
+                    if !cursor.as_mut().next_sibling() {
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     /// Looks up and zeroes a pinned page at `offset` in a direct user-pager-backed VMO.
@@ -949,7 +981,8 @@ impl VmCowPages {
         // regions. We do this on the assumption we are going to be able to free pages either
         // completely or by turning them into markers and it's more efficient to unmap once in bulk
         // here.
-        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and
+        // `deferred` was constructed for `self`.
         unsafe {
             self.range_change_update_locked(
                 token,
@@ -1492,7 +1525,8 @@ impl VmCowPages {
                 // Let's apply the range change to the entire remaining range, which may be more
                 // efficient than repeatedly unmapping smaller ranges (and doing the associated
                 // mapping walk).
-                // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+                // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and
+                // `deferred` was constructed for `self`.
                 unsafe {
                     self.range_change_update_locked(
                         token,
@@ -1932,7 +1966,7 @@ impl VmCowPages {
         // that was modified is not lost.
         // SAFETY: `guard` holds `self`'s own lock (witnessed by `token`), `range` is page-aligned
         // per `# Safety`, and `any_pages_pinned_locked` above returned false so no kernel-mapped
-        // pages exist in `range`.
+        // pages exist in `range`. `deferred` was constructed for `self`.
         unsafe {
             self.range_change_update_locked(
                 token,
