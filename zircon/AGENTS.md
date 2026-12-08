@@ -203,8 +203,8 @@ C++-to-Rust ports, consult the canonical checklists before finalizing:
         `.expect()`. Use non-short-circuiting `expect_*!` (gating dependent
         `unsafe` behind `if cond`) while IRQs are off or spinlocks are held, and
         short-circuiting `assert_*!` / `unwrap_ok!` before `unsafe` elsewhere.
-        Give waits deadlines and register `zr::defer` cleanup before early
-        returns.
+        Give waits deadlines and register `core::mem::DropGuard` cleanup
+        before early returns.
     *   Keep existing C++ unit tests (`*_tests.cc`) while C++ headers/FFI
         facades remain; retire them in the same CL only when the C++
         implementation and facades are completely deleted.

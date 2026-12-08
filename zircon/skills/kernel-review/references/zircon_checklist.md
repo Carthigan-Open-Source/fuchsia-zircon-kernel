@@ -38,9 +38,9 @@ later in Tier 3 after Gate 2 passes, or in parallel in `exhaustive` mode).
     then skip the `unsafe` block on failure (`if cond { unsafe { ... } }`).
 *   Keep tests bounded and self-cleaning: give every wait a deadline rather than
     waiting forever, prefer stack fixtures (`stack_pin_init!`) over heap or
-    global state, and register cleanup with `zr::defer` *before* the first
-    early return (`assert_*!`, `?`) so a failing test does not leak threads,
-    timers, or locks.
+    global state, and register cleanup with `core::mem::DropGuard` *before* the
+    first early return (`assert_*!`, `?`) so a failing test does not leak
+    threads, timers, or locks.
 *   Do not wait for `TaskRuntimeStats` (or other scheduler accounting) to change
     in a bare `thread::r#yield()` loop: thread stats are updated only as threads
     change state, so the loop can spin indefinitely. Block on an event or sleep,

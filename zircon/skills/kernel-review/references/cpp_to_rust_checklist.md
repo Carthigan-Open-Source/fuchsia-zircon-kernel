@@ -122,11 +122,12 @@ verify:
 
 ## Idiomatic Rust signatures and in-tree utilities
 
-1.  **In-tree utilities**: Prefer existing in-tree utilities
+1.  **Standard-library and in-tree utilities**: Prefer standard-library and
+    existing in-tree utilities
     (`zr::slice_from_raw_parts` / `zr::slice_from_raw_parts_mut` for C/FFI
-    `(ptr, len)` pairs where `ptr` may be null when `len == 0`, `zr::defer`,
-    `zr::InlineFn` / `zr::SendInlineFnMut`, `Box::try_pin_init`,
-    `write_pin_init`, `pin_init::pin_init_array_from_fn`,
+    `(ptr, len)` pairs where `ptr` may be null when `len == 0`,
+    `core::mem::DropGuard`, `zr::InlineFn` / `zr::SendInlineFnMut`,
+    `Box::try_pin_init`, `write_pin_init`, `pin_init::pin_init_array_from_fn`,
     `fbl::Vector::truncate`, `fbl::StringBuffer`, `&CStr` with `{:s}` in
     `kprint!`, `DurationMono::from_seconds(1).into_nanos()`, and
     `UnsafeCell::get_mut()` when holding `Pin<&mut Self>`) over

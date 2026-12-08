@@ -105,7 +105,7 @@ graph TD
 ```
 
 * **`zr`**: Fundamental zero-dependency building blocks (`zr::static_assert!`,
-  `zr::defer`, `zr::Deferred`, `Opaque<T>`, `OpaqueBytes<N>`, `pin_init_ffi!`).
+  `Opaque<T>`, `OpaqueBytes<N>`, `pin_init_ffi!`).
 * **`kalloc`**: Fallible memory allocation (`kalloc::Box`, `Allocator` trait).
 * **`ksync`**: Token-based "Ghost Token" synchronization (`KMutex`, `BrwLockPi`,
   `KCell`, `LockToken`, `#[guarded]`).
@@ -510,32 +510,32 @@ pin_init!(Self {
   span/slice shims, raw backing pointers, and layout `zr::static_assert!` checks
   with idiomatic owned Rust types.
 
-### 3.14. RAII Deferred Cleanup (`zr::defer`)
+### 3.14. RAII Deferred Cleanup (`core::mem::DropGuard`)
 
 - **Translating `fit::defer`**: Translate C++ `fit::defer` /
-  `fit::deferred_action` cleanup patterns into `zr::defer` / `zr::Deferred`.
-- **Automatic Error Cleanup**: `zr::defer` executes a closure upon being
-  dropped, guaranteeing cleanup routines execute reliably on all exit paths
-  (especially early error returns via `?`).
-- **Cancellation on Success**: When an operation completes successfully, call
-  `cleanup.cancel()` on the deferred guard to disarm the cleanup action.
+  `fit::deferred_action` cleanup patterns into `core::mem::DropGuard`.
+- **Automatic Error Cleanup**: `DropGuard::new(value, f)` runs `f(value)` when
+  the guard is dropped, guaranteeing cleanup routines execute reliably on all
+  exit paths (especially early error returns via `?`). The guard owns the value
+  the cleanup needs, so the closure need not capture it.
+- **Dismissal on Success**: When an operation completes successfully, call
+  `DropGuard::dismiss(guard)` to disarm the cleanup action; it returns the
+  guarded value.
 - **Do Not Manually Duplicate Cleanup**: Never manually duplicate cleanup calls
-  before every `return Err(...)` return path; always use `zr::defer` to maintain
+  before every `return Err(...)` return path; always use `DropGuard` to maintain
   RAII safety and parity with C++ `fit::defer`.
 
 ```rust
 let disp = new_pmt_handle.dispatcher().clone();
-let mut cleanup = zr::defer(move || {
-    disp.unpin();
-});
+let unpin = DropGuard::new(disp, |disp| disp.unpin());
 
 // All early error returns (?) automatically trigger cleanup upon drop.
 fill_user_buffer()?;
 flush_user_buffer()?;
 
 let handle = new_pmt_handle.make_and_add_handle(rights)?;
-// Success: disarm the cleanup guard.
-cleanup.cancel();
+// Success: dismiss the cleanup guard.
+DropGuard::dismiss(unpin);
 *out_handle = handle;
 Ok(())
 ```
@@ -602,8 +602,8 @@ Ok(())
 - **Side Effects in Assertions**: Never place a call with side effects inside
   `debug_assert!`; release builds drop it.
 - **Early Returns**: Every early return must release what the C++ releases on
-  that path. Use RAII (`RefPtr`, guards, `zr::defer`) so an error path cannot
-  leak a reference.
+  that path. Use RAII (`RefPtr`, guards, `core::mem::DropGuard`) so an error
+  path cannot leak a reference.
 
 ### 3.18. Soundness and unsafe proof obligations
 
@@ -756,8 +756,8 @@ Reviewers and Coders must audit code against this checklist:
      helpers), and inline C++ objects are not heap-boxed (`kalloc::Box`) behind
      an extra pointer indirection in the C++ wrapper.
 29.  [ ] **Manual Deferred Cleanup**: C++ `fit::defer` cleanup guards are
-     translated to `zr::defer` rather than manually duplicating cleanup logic
-     before every early return.
+     translated to `core::mem::DropGuard` rather than manually duplicating
+     cleanup logic before every early return.
 30.  [ ] **`LazyInit` Misuse or Ad-Hoc Statics**: Bare C++ globals and C++
      `LazyInit` statics translate to `LazyInit` (preserving explicit C++
      `CheckType` choices rather than upgrading to `AtomicCheck`, and using
