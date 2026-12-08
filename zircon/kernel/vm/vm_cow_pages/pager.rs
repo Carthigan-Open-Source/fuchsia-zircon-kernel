@@ -954,7 +954,7 @@ impl VmCowPages {
             }
             debug_assert!(interval.is_interval_start());
 
-            if interval_end <= end_offset && interval_awaiting_clean_end > interval_end {
+            if interval_end < end_offset && interval_awaiting_clean_end > interval_end {
                 // The entire interval is clean (and within the range of our operation), so can
                 // remove it.
                 let page_list = self.page_list_locked_mut(token);

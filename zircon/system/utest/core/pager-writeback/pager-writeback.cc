@@ -3567,6 +3567,66 @@ TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackPartialEnd, ZX_VMO_RESIZABLE) {
   ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
 }
 
+// Tests that a WritebackBegin covering a full dirty zero interval followed by partial
+// WritebackEnd calls (including ending immediately before the interval's last page) preserves the
+// remaining dirty zero pages and their awaiting-clean state.
+TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackBeginFullPartialEnd, ZX_VMO_RESIZABLE) {
+  NEEDS_NEXT_SKIP(zx_pager_query_dirty_ranges);
+
+  UserPager pager;
+  ASSERT_TRUE(pager.Init());
+
+  Vmo* vmo;
+  ASSERT_TRUE(pager.CreateVmoWithOptions(1, create_option, &vmo));
+  ASSERT_TRUE(pager.SupplyPages(vmo, 0, 1));
+
+  // Resize the VMO up to create a multi-page dirty zero interval [1, 5).
+  ASSERT_TRUE(vmo->Resize(5));
+  zx_vmo_dirty_range_t range = {.offset = 1, .length = 4, .options = ZX_VMO_DIRTY_RANGE_IS_ZERO};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  // Begin writeback over the entire dirty zero interval [1, 5), then end writeback for [1, 4) so
+  // the exclusive end offset equals the interval's inclusive last page offset (page 4).
+  ASSERT_TRUE(pager.WritebackBeginZeroPages(vmo, 1, 4));
+  ASSERT_TRUE(pager.WritebackEndPages(vmo, 1, 3));
+
+  // Page 4 is outside [1, 4) and must remain a dirty zero page.
+  range = {.offset = 4, .length = 1, .options = ZX_VMO_DIRTY_RANGE_IS_ZERO};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+  std::vector<uint8_t> zeros(zx_system_get_page_size(), 0);
+  ASSERT_TRUE(check_buffer_data(vmo, 4, 1, zeros.data(), true));
+
+  // Ending writeback on the remaining page 4 cleans it using the carried-over awaiting-clean state.
+  ASSERT_TRUE(pager.WritebackEndPages(vmo, 4, 1));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // Also test progressive partial WritebackEnd calls over a dirty zero interval created by
+  // ZX_VMO_OP_ZERO: [0, 4) -> end [0, 2) -> end [2, 3) (stopping at the last page) -> end [3, 4).
+  ASSERT_TRUE(pager.SupplyPages(vmo, 1, 4));
+  ASSERT_OK(
+      vmo->vmo().op_range(ZX_VMO_OP_ZERO, 0, uint64_t{4} * zx_system_get_page_size(), nullptr, 0));
+  range = {.offset = 0, .length = 4, .options = ZX_VMO_DIRTY_RANGE_IS_ZERO};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  ASSERT_TRUE(pager.WritebackBeginZeroPages(vmo, 0, 4));
+  ASSERT_TRUE(pager.WritebackEndPages(vmo, 0, 2));
+  range = {.offset = 2, .length = 2, .options = ZX_VMO_DIRTY_RANGE_IS_ZERO};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+
+  ASSERT_TRUE(pager.WritebackEndPages(vmo, 2, 1));
+  range = {.offset = 3, .length = 1, .options = ZX_VMO_DIRTY_RANGE_IS_ZERO};
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, &range, 1));
+  ASSERT_TRUE(check_buffer_data(vmo, 3, 1, zeros.data(), true));
+
+  ASSERT_TRUE(pager.WritebackEndPages(vmo, 3, 1));
+  ASSERT_TRUE(pager.VerifyDirtyRanges(vmo, nullptr, 0));
+
+  // No unexpected pager requests should have been generated.
+  uint64_t offset, length;
+  ASSERT_FALSE(pager.GetPageDirtyRequest(vmo, 0, &offset, &length));
+  ASSERT_FALSE(pager.GetPageReadRequest(vmo, 0, &offset, &length));
+}
+
 // Tests repeated writebacks on a resized range.
 TEST_WITH_AND_WITHOUT_TRAP_DIRTY(ResizeWritebackRepeated, ZX_VMO_RESIZABLE) {
   NEEDS_NEXT_SKIP(zx_pager_query_dirty_ranges);
