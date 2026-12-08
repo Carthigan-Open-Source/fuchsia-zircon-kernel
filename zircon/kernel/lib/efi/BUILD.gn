@@ -190,6 +190,8 @@ kernel_rust_crate("efi-rs") {
               "src/guids.rs",
               "src/lib.rs",
               "src/protocol.rs",
+              "src/string.rs",
+              "src/variable.rs",
             ] + _bindgen_outputs
   inputs = _bindgen_outputs
   rustenv =
@@ -197,6 +199,7 @@ kernel_rust_crate("efi-rs") {
   deps = [
     "//third_party/rust_crates:zerocopy",
     "//zircon/kernel/bin/rustenv_path",
+    "//zircon/system/ulib/fbl/rust:fbl",
     _bindgen_target,
   ]
 
