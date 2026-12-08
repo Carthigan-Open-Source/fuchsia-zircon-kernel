@@ -72,6 +72,7 @@ if (toolchain_environment == "kernel.phys") {
     ]
 
     deps = [
+      ":runtime.phys-entry-stub",
       "//sdk/lib/zbi-format",
       "//src/lib/elfldltl",
       "//src/lib/zbitl",
@@ -112,6 +113,12 @@ if (toolchain_environment == "kernel.phys") {
       sources += [ "x86/gdt.cc" ]
       deps += [ "//sdk/lib/fit" ]
     }
+  }
+
+  # TODO(https://fxbug.dev/583899526): Replace with a Rust implementation.
+  source_set("runtime.phys-entry-stub") {
+    sources = [ "phys-entry-stub.cc" ]
+    deps = [ ":headers" ]
   }
 }
 

@@ -23,7 +23,7 @@
 // and a1 (x11) holds what's usually a Device Tree address.
 .function _start, global
   // As early as possible collect the time stamp.  It will be the second
-  // argument to PhysMain.  We'll leave a2 (time), a0 (hart ID), and a1 (ZBI /
+  // argument to phys_entry.  We'll leave a2 (time), a0 (hart ID), and a1 (ZBI /
   // DTB) alone while we clear the bss.
   rdtime a2
 
@@ -61,7 +61,7 @@
   blt a3, a4, 0b
 
   // Now that bss has been cleared, store the hart ID in a bss variable.
-  // And set up the arguments for PhysMain.
+  // And set up the arguments for phys_entry.
   lla a3, gArchPhysInfoStorage
   sd a0, ARCH_PHYS_INFO_BOOT_HART_ID(a3)
   mv a0, a1 // ZBI / DTB pointer
@@ -93,7 +93,7 @@
 
   // Now the full C++ ABI is available. Apply our own relocations before
   // anything that might depend on them, making sure to save the arguments to
-  // PhysMain.
+  // phys_entry.
   mv s1, a0
   mv s2, a1
   call ApplyRelocationsToSelf
@@ -102,7 +102,7 @@
   // return, but it's nice to have the caller in a backtrace.
   mv a0, s1
   mv a1, s2
-  call CppPhysMain
+  call phys_entry
 
   // Trap forever just in case it does return.
 0:

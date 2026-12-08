@@ -24,7 +24,7 @@
 // and x0 holds what's usually a Device Tree address.
 .function _start, global
   // As early as possible collect the time stamp.  x1 and x2 will be the
-  // second argument to PhysMain, the arch::EarlyTicks structure passed in
+  // second argument to phys_entry, the arch::EarlyTicks structure passed in
   // two registers.  The first argument is already in x0.
   sample_ticks x1, x2, x9, x10, x11
 
@@ -110,7 +110,7 @@
 
   // Now the full C++ ABI is available. Apply our own relocations before
   // anything that might depend on them, making sure to save the arguments to
-  // PhysMain.
+  // phys_entry.
   mov x19, bootloader_data
   mov x20, x1
   mov x21, x2
@@ -121,7 +121,7 @@
   mov x0, x19
   mov x1, x20
   mov x2, x21
-  bl CppPhysMain
+  bl phys_entry
 
   // Trap forever just in case it does return.
 0:

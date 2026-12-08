@@ -35,10 +35,18 @@ constexpr Type kInstance;
 }  // namespace PhysMainSingleThread
 #define PHYS_SINGLETHREAD __TA_REQUIRES(PhysMainSingleThread::kInstance)
 
-// This is the entry point from the assembly code kernel entry point.
-// The stack and thread pointer ABIs are fully set up for normal C++ code.
-// The first argument is passed along from the boot loader and the second
-// is the earliest possible time sample at entry.
+// This is the C++ entry point, called from the Rust main function in each
+// executable's crate root; that in turn is called by `phys_entry`, defined by
+// `phys_runtime::main!` in the crate root, which is what the assembly code
+// kernel entry point calls.  The stack and thread pointer ABIs are fully set
+// up for normal C++ code.  The first argument is the raw bootloader-provided
+// pointer (the Rust `BootPayload`) and the second is the earliest possible
+// time sample at entry.
+//
+// TODO(https://fxbug.dev/583899526): ...Well, the above is aspirational. While
+// any phys executable remains Rust-free, `phys_entry` still is the post-asm
+// entry point, but is given a trivial C++ implementation that simply tails into
+// `CppPhysMain`.
 extern "C" [[noreturn]] void CppPhysMain(void*, arch::EarlyTicks) PHYS_SINGLETHREAD;
 
 // Performs initial set-up dependent solely on CPU state. This routine should

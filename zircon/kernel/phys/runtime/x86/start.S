@@ -119,7 +119,7 @@
   // implicitly adjusts the stack alignment as the ABI requires).
   mov %r12, %rdi
   mov %rbx, %rsi
-  call CppPhysMain
+  call phys_entry
 
   // Trap forever just in case it does return.
 0:ud2
