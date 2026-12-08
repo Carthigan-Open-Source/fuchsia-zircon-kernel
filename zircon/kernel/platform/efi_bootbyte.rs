@@ -7,7 +7,7 @@
 use super::efi::try_activate_efi_services;
 use efi::{
     EFI_SUCCESS, EFI_VARIABLE_BOOTSERVICE_ACCESS, EFI_VARIABLE_NON_VOLATILE,
-    EFI_VARIABLE_RUNTIME_ACCESS, kZirconVendorGuid,
+    EFI_VARIABLE_RUNTIME_ACCESS, ZIRCON_VENDOR_GUID,
 };
 use kprint::kprintln;
 
@@ -45,11 +45,9 @@ pub fn efi_bootbyte_set_reason(reason: u64) {
 
     // Set boot reason, clamping to be in the range of u8.
     let val: u8 = if reason <= 255 { reason as u8 } else { EFI_BOOT_NORMAL };
-    // SAFETY: `kZirconVendorGuid` is an immutable C constant.
-    let vendor_guid = unsafe { &kZirconVendorGuid };
     let status = services.set_variable(
         &ZIRCON_BOOTBYTE_EFIVAR,
-        vendor_guid,
+        &ZIRCON_VENDOR_GUID,
         ZIRCON_BOOTBYTE_EFIATTR,
         core::slice::from_ref(&val),
     );

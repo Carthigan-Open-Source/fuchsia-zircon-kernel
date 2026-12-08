@@ -12,7 +12,7 @@ use core::cell::UnsafeCell;
 use core::cmp::{max, min};
 use core::ptr::{null, slice_from_raw_parts as ptr_slice_from_raw_parts, slice_from_raw_parts_mut};
 use efi::{
-    EFI_NOT_FOUND, EFI_SUCCESS, ZIRCON_CRASHLOG_EFIATTR, kZirconCrashlogEfivar, kZirconVendorGuid,
+    EFI_NOT_FOUND, EFI_SUCCESS, ZIRCON_CRASHLOG_EFIATTR, ZIRCON_CRASHLOG_EFIVAR, ZIRCON_VENDOR_GUID,
 };
 use kprint::kprint;
 use ksync::{KMutex, guarded};
@@ -95,10 +95,12 @@ unsafe impl Interface for EfiCrashlog {
         // SAFETY: The caller guarantees no concurrent mutation of `self.render_target`, which is
         // an initialized `[u8; Self::MAX_EFI_CRASHLOG_LEN]`, and `amt <= Self::MAX_EFI_CRASHLOG_LEN`.
         let render_target = unsafe { &(&*self.render_target.get())[..amt] };
-        // SAFETY: `kZirconCrashlogEfivar` and `kZirconVendorGuid` are immutable C constants.
-        let (var_name, vendor_guid) = unsafe { (&kZirconCrashlogEfivar, &kZirconVendorGuid) };
-        let result =
-            services.set_variable(var_name, vendor_guid, ZIRCON_CRASHLOG_EFIATTR, render_target);
+        let result = services.set_variable(
+            &ZIRCON_CRASHLOG_EFIVAR,
+            &ZIRCON_VENDOR_GUID,
+            ZIRCON_CRASHLOG_EFIATTR,
+            render_target,
+        );
 
         // If we are writing a zero length crashlog then this has the meaning of deleting the
         // variable from the efi storage, if the crashlog already doesn't exist then attempting to

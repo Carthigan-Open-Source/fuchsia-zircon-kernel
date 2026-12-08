@@ -4,41 +4,68 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//zircon/kernel/kernel_bindgen_crate.gni")
+import("//build/components.gni")
+import("//build/rust/rustc_bindgen.gni")
 import("//zircon/kernel/kernel_rust_crate.gni")
 
-kernel_bindgen_crate("efi-bindings") {
+rustc_bindgen("efi-bindings.bindgen") {
   visibility = [ ":*" ]
-  notice_year = 2026
+  output_name = "efi_bindings.rs"
+  notice_year = "2026"
   headers = [ "efi_bindgen.h" ]
-  non_rust_deps = [ ":headers" ]
-  deps = [ "//third_party/rust_crates:zerocopy" ]
+  deps = [ ":headers" ]
 
   type_allowlist = [
+    "efi_allocate_type",
     "efi_boot_services",
+    "efi_capsule_block_descriptor",
+    "efi_capsule_header",
+    "efi_capsule_result_variable_header",
+    "efi_configuration_table",
+    "efi_event",
+    "efi_event_notify",
     "efi_guid",
+    "efi_handle",
+    "efi_hii_package_list_header",
+    "efi_hii_package_list_protocol",
+    "efi_image_entry_point",
+    "efi_interface_type",
+    "efi_ip_addr",
+    "efi_ipv4_addr",
+    "efi_ipv6_addr",
+    "efi_locate_search_type",
+    "efi_mac_addr",
     "efi_memory_attributes_table_header",
     "efi_memory_descriptor",
     "efi_memory_type",
+    "efi_open_protocol_information_entry",
+    "efi_physical_addr",
+    "efi_reset_type",
     "efi_runtime_services",
     "efi_simple_text_input_protocol",
     "efi_simple_text_output_protocol",
     "efi_status",
     "efi_system_table",
+    "efi_table_header",
     "efi_time",
+    "efi_time_capabilities",
+    "efi_timer_delay",
+    "efi_tpl",
+    "efi_virtual_addr",
   ]
   var_allowlist = [
-    "EFI_VARIABLE_.*",
-    "ZIRCON_CRASHLOG_EFIATTR",
+    ".*Guid",
+    ".*Protocol",
+    "CAPSULE_FLAGS_.*",
+    "EFI_.*",
+    "EVT_.*",
+    "TPL_.*",
+    "ZIRCON_.*",
     "kEfi.*",
   ]
 
-  # Reachable from efi_system_table but never dereferenced by the kernel.
-  opaque_types = [
-    "efi_boot_services",
-    "efi_simple_text_input_protocol",
-    "efi_simple_text_output_protocol",
-  ]
+  layout_tests = true
+  explicit_padding = false
 
   std_derives = [
     "default",
@@ -46,40 +73,77 @@ kernel_bindgen_crate("efi-bindings") {
     "partialeq",
   ]
 
-  no_debug_types = [ "efi_runtime_services" ]
+  no_debug_types = [
+    "efi_boot_services",
+    "efi_runtime_services",
+    "efi_simple_text_input_protocol",
+    "efi_simple_text_output_protocol",
+  ]
+
+  replacements = [ [
+        "__BindgenOpaqueArray<\\[u32; 0usize\\]>",
+        "*const ::core::ffi::c_void",
+      ] ]
 
   additional_bindgen_flags = [
     "--with-derive-custom-struct=efi_memory_(descriptor|attributes_table_header)=zerocopy::FromBytes,zerocopy::KnownLayout,zerocopy::Immutable",
-
-    # Function pointers are not meaningfully comparable.
+    "--newtype-enum=.*",
+    "--no-partialeq=efi_boot_services",
+    "--no-partialeq=efi_capsule_block_descriptor",
+    "--no-partialeq=efi_ip_addr",
     "--no-partialeq=efi_runtime_services",
+    "--no-partialeq=efi_simple_text_input_protocol",
+    "--no-partialeq=efi_simple_text_output_protocol",
   ]
-
-  expect_lints = [
-    "non_camel_case_types",
-    "non_snake_case",
-    "non_upper_case_globals",
-  ]
-
-  raw_lines = [ "#![no_std]" ]
 }
+
+_bindgen_target = ":efi-bindings.bindgen"
+_bindgen_outputs = get_target_outputs(_bindgen_target)
 
 kernel_rust_crate("efi-rs") {
   crate_name = "efi"
-  sources = [ "src/lib.rs" ]
+  sources = [
+              "src/guids.rs",
+              "src/lib.rs",
+            ] + _bindgen_outputs
+  inputs = _bindgen_outputs
+  rustenv =
+      [ "EFI_BINDINGS_RS=" + rebase_path(_bindgen_outputs[0], root_build_dir) ]
   deps = [
-    ":efi-bindgen-c",
-    ":efi-bindings",
+    "//third_party/rust_crates:zerocopy",
+    "//zircon/kernel/bin/rustenv_path",
+    _bindgen_target,
   ]
+
+  if (!is_kernel) {
+    deps += [
+      ":efi",
+      ":efi-bindgen-c",
+    ]
+    with_unit_tests = true
+  }
+}
+
+if (!is_kernel) {
+  fuchsia_unittest_package("efi-rust-test-pkg") {
+    deps = [ ":efi-rs_test" ]
+  }
 }
 
 group("tests") {
   testonly = true
   deps = [
+    ":efi-rs",
     "string:tests",
     "testing:efi_testing_test($host_toolchain)",
     "variable:tests",
   ]
+  if (!is_kernel) {
+    deps += [
+      ":efi-rs_test($host_toolchain)",
+      ":efi-rust-test-pkg",
+    ]
+  }
 }
 
 group("kernel-tests") {
