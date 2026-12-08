@@ -419,6 +419,12 @@ impl<T: Transaction> ChainLock<T> {
         self.state.load(Ordering::Relaxed)
     }
 
+    /// Returns a shared reference to this lock's contention state for testing.
+    #[inline(always)]
+    pub fn contention_state_for_testing(&self) -> &T::ContentionState {
+        &self.contention_state
+    }
+
     #[inline(always)]
     fn attempt_acquire_common(&self, token: Token) -> AttemptResult {
         match self.state.compare_exchange(

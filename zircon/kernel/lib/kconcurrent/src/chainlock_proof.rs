@@ -125,6 +125,13 @@ impl<Class> ClassedChainLock<Class> {
         self.lock.is_unlocked()
     }
 
+    /// Returns `true` if `cpu` is currently recorded as a backed-off contender on this lock.
+    #[cfg(ktest)]
+    #[inline(always)]
+    pub fn has_contender(&self, cpu: u32) -> bool {
+        self.lock.contention_state_for_testing().has_contender(cpu)
+    }
+
     /// Views an untyped [`ChainLock`] as a [`ClassedChainLock<Class>`].
     ///
     /// # Safety

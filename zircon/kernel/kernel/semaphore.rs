@@ -13,9 +13,9 @@ use zx_status::Status;
 
 use crate::arch_rs::ops::num_spinlocks_held;
 use crate::kconcurrent::{
-    Action, AllowFinalized, ChainLockTransaction, ChainLockTransactionToken, DONE,
-    EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION, IRQ_SAVE_OPTION, OwnerGuard, RecordBackoff,
-    TransactionResult, clt_tag, single_chain_lock_guard_owned,
+    Action, ChainLockTransaction, ChainLockTransactionToken, DONE,
+    EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION, IRQ_SAVE_OPTION, OwnerGuard, TransactionResult,
+    clt_tag, single_chain_lock_guard_owned,
 };
 use crate::kernel::deadline::Deadline;
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
@@ -514,7 +514,12 @@ impl Semaphore {
             IRQ_SAVE_OPTION,
             clt_tag!("Semaphore::Wait"),
             |token: &ChainLockTransactionToken| -> TransactionResult<Result<(), Status>> {
-                let (preamble_result, mut current_thread_guard) = {
+                enum PreambleOutcome {
+                    Block(*const WaitQueueBase),
+                    Done(Result<(), Status>),
+                }
+
+                let (outcome, mut current_thread_guard) = {
                     // SAFETY: The caller guarantees `this` points to a valid `Semaphore` that
                     // stays live at least until `block_etc_preamble` below releases `waitq`'s
                     // lock (or until the count is consumed without blocking). Nothing reads it
@@ -522,121 +527,103 @@ impl Semaphore {
                     let sema: &Self = unsafe { &*this };
                     let guard = OwnerGuard::new(&sema.waitq, token);
 
-                    // Because we hold the lock we know that no other thread can transition the
-                    // count from non-negative to negative or vice versa.  If we can decrement a
-                    // positive count, then we're done and don't need to block.
+                    // Acquire the current thread's lock before mutating `count` so that if we must
+                    // back off (e.g., against an `OwnedWaitQueue` owner-replacement transaction
+                    // holding `current_thread`'s lock while walking an old owner's PI chain to
+                    // `sema.waitq`), we can release `sema.waitq` without undoing a decrement.
                     //
-                    // Memory ordering: `Acquire`, pairing with the `Release` updates in
-                    // `post_worker`.
-                    let old_count = sema.count.fetch_sub(1, Ordering::Acquire);
-                    if old_count > 0 {
-                        // Lost a race with a `post` between the fast path and taking the lock.
-                        core::hint::cold_path();
-                        guard.release();
-                        return TransactionResult::Value(Ok(()));
-                    }
-
-                    // We either decremented zero or a negative value.  We must block.  Grab our
-                    // thread's lock and do so.
-                    //
-                    // TODO(johngro): Is it safe to simply grab the thread's lock
-                    // unconditionally here?  I cannot (currently) think of a way that we might
-                    // need to encounter a scenario where we might need to legitimately back off
-                    // (even if we encounter a Backoff error), but if one _could_ exist, we
-                    // should be prepared to do so.
-                    //
-                    // Currently, this is the best argument I have for why this is safe.
-                    // 1) Our queue is a normal WaitQueue, not an OwnedWaitQueue.  Because of
-                    //    this, it must always be the target node of any PI graph it is involved
-                    //    in.
-                    // 2) The current thread is running (by definition), therefore it must also
-                    //    be the target node of any PI graph it is involved in.
-                    // 3) No one else can be involved in any operation which would add an edge
-                    //    from the current thread to another wait queue (only threads can block
-                    //    themselves in wait queues).
-                    //
-                    // We already have our queue's lock.  If there is another operation in
-                    // flight which currently held the thread's lock, it would also need to
-                    // involve holding our queue's lock in order to produce a scenario where the
-                    // backoff protocol was needed.  By the above arguments, the only such
-                    // operation would be blocking the current thread in this queue, which cannot
-                    // happen because of #3 (we are the current thread).
-                    //
-                    // Will this reasoning always hold, however?  For example, what if (some day)
-                    // there was an operation which wanted to globally hold all thread locks at
-                    // the same time as all wait queue locks?  While this does not seem likely,
-                    // I'm not sure how to effectively stop someone from accidentally making a
-                    // mistake like this.
-                    //
-                    // Acquire the lock without backing off using an explicit retry loop because
-                    // `ChainLock::acquire_first_in_chain` asserts that no chain locks are
-                    // currently held to avoid misuse in the general case.
                     // SAFETY: `ThreadPtr::current` requires that threading has been initialized,
                     // which the caller guarantees (thread context). `as_ref` requires the thread
                     // to stay alive for the reference's lifetime, which holds since the current
                     // thread cannot exit while it is running this closure.
                     let current_thread: &Thread = unsafe { ThreadPtr::current().as_ref() };
-                    let mut current_thread_guard = loop {
-                        if let Some(current_thread_guard) = OwnerGuard::try_acquire_with_options(
-                            current_thread,
-                            token,
-                            AllowFinalized::No,
-                            RecordBackoff::No,
-                        ) {
-                            break current_thread_guard;
-                        }
-                        libarch::yield_processor();
+                    let Some(mut current_thread_guard) =
+                        OwnerGuard::acquire_or_backoff(current_thread, token)
+                    else {
+                        core::hint::cold_path();
+                        guard.release();
+                        return TransactionResult::BACKOFF;
                     };
-                    ChainLockTransaction::finalize(token);
-                    // The preamble/postamble split is used instead of `WaitQueue::block` because
-                    // a posting thread may destroy this `Semaphore` before `scheduler::block`
-                    // returns, so no `&Semaphore` or `&WaitQueue` may outlive the preamble.
+
+                    // Because we hold `waitq`'s lock we know that no other thread can transition
+                    // the count from non-negative to negative or vice versa. If we can decrement a
+                    // positive count, then we're done and don't need to block.
                     //
-                    // SAFETY: The preconditions of `WaitQueue::block_etc_preamble` are met:
-                    // - `current_thread` is the currently running thread (so it is
-                    //   `THREAD_RUNNING`), and it is not queued in any wait queue since only a
-                    //   thread can block itself. Blocking is permitted per the caller's contract.
-                    // - The active transaction was finalized above, with `sema.waitq`'s lock
-                    //   (held by `guard`, which the preamble consumes and releases) and
-                    //   `current_thread`'s lock (held by `current_thread_guard`) as the only held
-                    //   chain locks.
-                    // - A finite `deadline` is on the monotonic timeline per the caller's
-                    //   contract.
-                    // - `sema.waitq` remains valid while `current_thread` is blocked in it, since
-                    //   the caller guarantees `this` stays live until the preamble releases
-                    //   `waitq`'s lock, and `current_thread` cannot be dequeued (allowing the
-                    //   `Semaphore` to be destroyed) until `current_thread`'s lock is released
-                    //   inside `block_etc_postamble`.
-                    // - The postamble is invoked below on `Ok`, before `current_thread`'s lock is
-                    //   released.
-                    let preamble_result = unsafe {
-                        WaitQueue::block_etc_preamble(
-                            guard,
-                            &mut current_thread_guard.proof(),
-                            deadline,
-                            0,
-                            ResourceOwnership::Normal,
-                            interruptible,
-                            token,
-                        )
+                    // Memory ordering: `Acquire`, pairing with the `Release` updates in
+                    // `post_worker`.
+                    let old_count = sema.count.fetch_sub(1, Ordering::Acquire);
+                    let outcome = if old_count > 0 {
+                        // Lost a race with a `post` between the fast path and taking the lock.
+                        // Release `waitq`'s lock before leaving the scope of `sema: &Self` and
+                        // flow out to the single `current_thread_guard.release()` and
+                        // `TransactionResult::Value` epilogue so LLVM does not tail-merge
+                        // `guard.release()` across `TransactionResult::BACKOFF` and `Value`.
+                        core::hint::cold_path();
+                        guard.release();
+                        PreambleOutcome::Done(Ok(()))
+                    } else {
+                        ChainLockTransaction::finalize(token);
+                        // The preamble/postamble split is used instead of `WaitQueue::block`
+                        // because a posting thread may destroy this `Semaphore` before
+                        // `scheduler::block` returns, so no `&Semaphore` or `&WaitQueue` may
+                        // outlive the preamble.
+                        //
+                        // SAFETY: The preconditions of `WaitQueue::block_etc_preamble` are met:
+                        // - `current_thread` is the currently running thread (so it is
+                        //   `THREAD_RUNNING`), and it is not queued in any wait queue since only a
+                        //   thread can block itself. Blocking is permitted per the caller's
+                        //   contract.
+                        // - The active transaction was finalized above, with `sema.waitq`'s lock
+                        //   (held by `guard`, which the preamble consumes and releases) and
+                        //   `current_thread`'s lock (held by `current_thread_guard`) as the only
+                        //   held chain locks.
+                        // - A finite `deadline` is on the monotonic timeline per the caller's
+                        //   contract.
+                        // - `sema.waitq` remains valid while `current_thread` is blocked in it,
+                        //   since the caller guarantees `this` stays live until the preamble
+                        //   releases `waitq`'s lock, and `current_thread` cannot be dequeued
+                        //   (allowing the `Semaphore` to be destroyed) until `current_thread`'s
+                        //   lock is released inside `block_etc_postamble`.
+                        // - The postamble is invoked below on `Ok`, before `current_thread`'s lock
+                        //   is released.
+                        match unsafe {
+                            WaitQueue::block_etc_preamble(
+                                guard,
+                                &mut current_thread_guard.proof(),
+                                deadline,
+                                0,
+                                ResourceOwnership::Normal,
+                                interruptible,
+                                token,
+                            )
+                        } {
+                            Ok(base_ptr) => PreambleOutcome::Block(base_ptr),
+                            Err(status) => {
+                                core::hint::cold_path();
+                                PreambleOutcome::Done(Err(status))
+                            }
+                        }
                     };
-                    (preamble_result, current_thread_guard)
+                    (outcome, current_thread_guard)
                 };
 
-                let result = preamble_result.and_then(|base_ptr| {
-                    // SAFETY: `base_ptr` was returned by `block_etc_preamble` above, which
-                    // released `waitq`'s lock; the finalized transaction holds only
-                    // `current_thread`'s lock (proved by `current_thread_guard`); blocking is
-                    // permitted and a finite `deadline` is monotonic per the caller's contract.
-                    unsafe {
-                        WaitQueueBase::block_etc_postamble(
-                            base_ptr,
-                            current_thread_guard.proof(),
-                            deadline,
-                            token,
-                        )
+                let result = match outcome {
+                    PreambleOutcome::Block(base_ptr) => {
+                        // SAFETY: `base_ptr` was returned by `block_etc_preamble` above, which
+                        // released `waitq`'s lock; the finalized transaction holds only
+                        // `current_thread`'s lock (proved by `current_thread_guard`); blocking is
+                        // permitted and a finite `deadline` is monotonic per the caller's contract.
+                        unsafe {
+                            WaitQueueBase::block_etc_postamble(
+                                base_ptr,
+                                current_thread_guard.proof(),
+                                deadline,
+                                token,
+                            )
+                        }
                     }
-                });
+                    PreambleOutcome::Done(result) => result,
+                };
                 current_thread_guard.release();
                 TransactionResult::Value(result)
             },
@@ -648,14 +635,19 @@ impl Semaphore {
 #[cfg(ktest)]
 #[unittest::suite(name = "semaphore")]
 mod tests {
+    use crate::kconcurrent::ChainLocked;
     use crate::kernel::deadline::TimerSlack;
+    use crate::kernel::mp::{self, cpu_num_to_mask};
     use crate::kernel::thread::{self, DEFAULT_PRIORITY};
-    use crate::platform_rs::timer::{DurationMono, InstantMono, zx_msec, zx_usec};
+    use crate::platform_rs::timer::{
+        DurationMono, InstantMono, current_mono_time, zx_msec, zx_usec,
+    };
     use core::ffi::c_void;
+    use core::sync::atomic::{AtomicBool, AtomicU32};
     use pin_init::stack_pin_init;
     use unittest::{
         assert_eq, assert_err, assert_ge, assert_ok, assert_true, expect_eq, expect_true, subtest,
-        unwrap_ok,
+        unwrap_ok, unwrap_some,
     };
 
     /// Exercises basic semaphore initialization, posting, and non-blocking waits.
@@ -1000,5 +992,248 @@ mod tests {
     #[test]
     fn suspend_uninterruptible_signal_test() {
         assert_true!(run_signal_test(Signal::Suspend, Interruptible::No));
+    }
+
+    /// Verifies `wait_slow` backs off and releases `waitq` when `current_thread`'s lock is held.
+    #[test]
+    fn wait_slow_backoff_test() {
+        let active_mask = mp::get_online_mask() & scheduler::peek_active_mask();
+        if active_mask.count_ones() < 2 {
+            return true;
+        }
+
+        // Pin the current (holder) thread and the waiter thread to two distinct online, active
+        // CPUs so both transactions execute concurrently with interrupts disabled.
+        let holder_cpu = active_mask.trailing_zeros();
+        let other_cpus = active_mask & !cpu_num_to_mask(holder_cpu);
+        assert_true!(other_cpus != 0);
+        let waiter_cpu = other_cpus.trailing_zeros();
+
+        // SAFETY: Unit tests run in thread context after multi-threading is initialized.
+        let current_thread = unsafe { ThreadPtr::current() };
+        // SAFETY: `current_thread` is the live currently executing thread, `holder_cpu` is
+        // online and scheduler-active, and no `ChainLockTransaction` or lock is held.
+        let original_affinity =
+            unsafe { current_thread.set_cpu_affinity(cpu_num_to_mask(holder_cpu)) };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: `current_thread` is the live currently executing thread, and no
+            // `ChainLockTransaction` or lock is held when this defer runs on test exit.
+            unsafe { current_thread.set_cpu_affinity(original_affinity) };
+        });
+
+        // Cross-thread synchronization uses Release/Acquire handoffs:
+        // - `ready`: waiter signals it is running on `waiter_cpu` before holder locks it.
+        // - `go_round`: holder publishes the round number (or `u32::MAX` to exit) after locking
+        //   `waiter` so holder's transaction token is strictly older than waiter's.
+        // - `entered_round`: waiter signals it is about to enter `Semaphore::wait`.
+        // - `done_round`: waiter signals its `Semaphore::wait` call has returned.
+        struct BackoffArgs<'a> {
+            sema: &'a Semaphore,
+            ready: AtomicBool,
+            go_round: AtomicU32,
+            entered_round: AtomicU32,
+            done_round: AtomicU32,
+        }
+
+        struct RoundOutcome {
+            entered: bool,
+            count_while_backed_off: Option<i64>,
+            observed_backoff: bool,
+        }
+
+        /// Waiter thread entry point for `wait_slow_backoff_test`.
+        ///
+        /// # Safety
+        ///
+        /// `arg` must be non-null, properly aligned, and point to an initialized `BackoffArgs`
+        /// with no mutable aliases that remains live until this thread exits and is joined.
+        unsafe extern "C" fn backoff_waiter_thread(arg: *mut c_void) -> i32 {
+            // SAFETY: By this function's `# Safety` contract, `arg` is non-null, aligned, points
+            // to an initialized `BackoffArgs` with no mutable aliases, and remains live until
+            // this thread exits and is joined.
+            let args = unsafe { &*arg.cast::<BackoffArgs<'_>>() };
+            args.ready.store(true, Ordering::Release);
+            let mut last_round = 0u32;
+            let mut status = Ok(());
+            loop {
+                let round = args.go_round.load(Ordering::Acquire);
+                if round == u32::MAX {
+                    break;
+                }
+                if round == last_round {
+                    libarch::r#yield();
+                    continue;
+                }
+                last_round = round;
+                args.entered_round.store(round, Ordering::Release);
+                let result = args.sema.wait(&Deadline::infinite());
+                if status.is_ok() {
+                    status = result;
+                }
+                args.done_round.store(round, Ordering::Release);
+            }
+            Status::result_into_raw(status)
+        }
+
+        stack_pin_init!(let sema = Semaphore::new(0));
+        let args = BackoffArgs {
+            sema: &sema,
+            ready: AtomicBool::new(false),
+            go_round: AtomicU32::new(0),
+            entered_round: AtomicU32::new(0),
+            done_round: AtomicU32::new(0),
+        };
+
+        // SAFETY: Passing null `t` lets `create_etc` allocate `Thread`; `backoff_waiter_thread`
+        // receives a non-null, aligned pointer to initialized `Sync` `args` (with no mutable
+        // aliases) kept alive until `join_waiter` or the explicit `join` below (installed
+        // immediately after infallible `set_cpu_affinity`/`resume`); `alt_trampoline` is `None`;
+        // and the test runs in blockable thread context with no active `ChainLockTransaction`.
+        let waiter = unwrap_ok!(unsafe {
+            thread::create_etc(
+                core::ptr::null_mut(),
+                b"sema_backoff_waiter",
+                Some(backoff_waiter_thread),
+                core::ptr::from_ref(&args).cast_mut().cast(),
+                &scheduler::BaseProfile::new_fair(DEFAULT_PRIORITY),
+                None,
+            )
+        });
+        // SAFETY: `waiter` was just created and has not been resumed or joined yet, `waiter_cpu`
+        // is online and scheduler-active, and no `ChainLockTransaction` or lock is held.
+        unsafe { waiter.set_cpu_affinity(cpu_num_to_mask(waiter_cpu)) };
+        // SAFETY: `waiter` is a newly created, non-idle, non-detached thread not yet resumed or
+        // joined, and this test holds no spinlocks and has no active `ChainLockTransaction`.
+        unsafe { waiter.resume() };
+
+        let mut join_waiter = zr::defer(|| {
+            args.go_round.store(u32::MAX, Ordering::Release);
+            sema.post(None);
+            // SAFETY: `waiter` is a distinct, non-detached thread resumed above and joined at most
+            // once (either explicitly below after cancelling this defer, or here on early return),
+            // never used afterward; no `&Thread` borrow of `waiter`, lock, or
+            // `ChainLockTransaction` is live; and blocking is permitted.
+            let _ = unsafe { waiter.join(InstantMono::INFINITE) };
+        });
+
+        // Wait until `waiter` is actively running on `waiter_cpu` before acquiring its lock.
+        // Avoid sleeping here so `waiter` still has a fresh timeslice when `holder` locks it.
+        let ready_deadline = current_mono_time() + DurationMono::from_millis(5000);
+        while !args.ready.load(Ordering::Acquire) {
+            assert_true!(current_mono_time() < ready_deadline);
+            thread::r#yield();
+        }
+
+        const MAX_ROUNDS: u32 = 20;
+        let mut outcome =
+            RoundOutcome { entered: false, count_while_backed_off: None, observed_backoff: false };
+
+        for round in 1..=MAX_ROUNDS {
+            // Start an older (higher-priority) transaction holding `waiter`'s lock before `waiter`
+            // enters `Semaphore::wait_slow`, so `wait_slow` receives a younger token and must back
+            // off and release `sema.waitq`.
+            outcome = ChainLockTransaction::until_done(
+                IRQ_SAVE_OPTION,
+                clt_tag!("sema_backoff_test"),
+                |token: &ChainLockTransactionToken| {
+                    // SAFETY: `waiter` remains alive until joined after this loop.
+                    let waiter_ref: &Thread = unsafe { waiter.as_ref() };
+                    let waiter_guard = OwnerGuard::new(waiter_ref, token);
+                    let had_contender_before = waiter_ref.lock().has_contender(waiter_cpu);
+
+                    args.go_round.store(round, Ordering::Release);
+
+                    let enter_deadline = current_mono_time() + DurationMono::from_millis(20);
+                    while args.entered_round.load(Ordering::Acquire) != round {
+                        if current_mono_time() >= enter_deadline {
+                            break;
+                        }
+                        libarch::r#yield();
+                    }
+                    let entered = args.entered_round.load(Ordering::Acquire) == round;
+
+                    let mut wq_guard = None;
+                    let mut count_while_backed_off = None;
+                    if entered {
+                        // Give `waiter` a brief window to enter `wait_slow` and acquire
+                        // `sema.waitq`'s lock before we attempt to acquire it.
+                        let settle_deadline = current_mono_time() + DurationMono::from_millis(5);
+                        while sema.waitq.get_lock().is_unlocked()
+                            && current_mono_time() < settle_deadline
+                        {
+                            libarch::r#yield();
+                        }
+
+                        // Attempt to acquire `sema.waitq` while still holding `waiter`'s lock.
+                        // Use a bounded loop so a pre-fix deadlock fails cleanly instead of
+                        // wedging the test kernel. Keep `wq_guard` held until after checking
+                        // `waiter`'s contention state and releasing `waiter_guard`, so a
+                        // late-entering waiter cannot record a backoff after `sema.count()` was
+                        // already sampled.
+                        let acquire_deadline = current_mono_time() + DurationMono::from_millis(200);
+                        loop {
+                            if let Some(guard) = OwnerGuard::try_acquire(&sema.waitq, token) {
+                                count_while_backed_off = Some(sema.count());
+                                wq_guard = Some(guard);
+                                break;
+                            }
+                            if current_mono_time() >= acquire_deadline {
+                                break;
+                            }
+                            libarch::r#yield();
+                        }
+                    }
+
+                    ChainLockTransaction::finalize(token);
+                    // Sample `waiter`'s own contention state while both `waiter_guard` and
+                    // `wq_guard` are still held: holding `waiter_guard` prevents any release from
+                    // clearing `waiter`'s contender mask, and holding `wq_guard` prevents a
+                    // late-entering `waiter` from reaching `acquire_or_backoff` after
+                    // `sema.count()` was sampled.
+                    let observed_backoff =
+                        !had_contender_before && waiter_ref.lock().has_contender(waiter_cpu);
+                    waiter_guard.release();
+                    if let Some(guard) = wq_guard {
+                        guard.release();
+                    }
+                    TransactionResult::Value(RoundOutcome {
+                        entered,
+                        count_while_backed_off,
+                        observed_backoff,
+                    })
+                },
+            );
+
+            // Wake `waiter` and wait for this round to complete before checking or retrying.
+            sema.post(None);
+            let done_deadline = current_mono_time() + DurationMono::from_millis(5000);
+            while args.done_round.load(Ordering::Acquire) != round {
+                assert_true!(current_mono_time() < done_deadline);
+                let _ = thread::sleep_relative(DurationMono::from_micros(100));
+            }
+
+            if outcome.entered
+                && outcome.count_while_backed_off.is_some()
+                && outcome.observed_backoff
+            {
+                break;
+            }
+        }
+
+        args.go_round.store(u32::MAX, Ordering::Release);
+        join_waiter.cancel();
+        // SAFETY: `waiter` is a distinct, non-detached thread resumed above, `join_waiter` was
+        // just cancelled so this is the sole `join`, and `waiter` is never used afterward; no
+        // `&Thread` borrow of `waiter`, lock, or `ChainLockTransaction` is live; and blocking is
+        // permitted.
+        let retcode = unwrap_ok!(unsafe { waiter.join(InstantMono::INFINITE) });
+
+        assert_eq!(zx_types::ZX_OK, retcode);
+        assert_true!(outcome.entered);
+        let count_while_backed_off = unwrap_some!(outcome.count_while_backed_off);
+        assert_eq!(0, count_while_backed_off);
+        assert_true!(outcome.observed_backoff);
+        assert_eq!(0, sema.count());
+        assert_eq!(0u64, sema.num_waiters());
     }
 }

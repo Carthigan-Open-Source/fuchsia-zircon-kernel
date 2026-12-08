@@ -168,6 +168,14 @@ impl KernelContentionState {
         // before the subsequent lock release in `release_and_notify` (`Release`).
         self.0.swap(0, Ordering::AcqRel)
     }
+
+    /// Returns `true` if `cpu` is currently recorded as a backed-off contender on this lock.
+    #[cfg(ktest)]
+    #[inline]
+    pub(super) fn has_contender(&self, cpu: u32) -> bool {
+        // `Acquire` pairs with the `AcqRel` `fetch_or` in `add_contender`.
+        (self.0.load(Ordering::Acquire) & cpu_num_to_mask(cpu)) != 0
+    }
 }
 
 /// Kernel environment hooks for [`ChainLockTransaction`].
