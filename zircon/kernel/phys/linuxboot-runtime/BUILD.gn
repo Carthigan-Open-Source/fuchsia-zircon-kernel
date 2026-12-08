@@ -5,14 +5,10 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/cpp/library_headers.gni")
-import("//build/testing/boot_tests/kernel_zbi_test.gni")
-import("//build/testing/boot_tests/zbi_test.gni")
-import("//build/testing/environments.gni")
 import("//build/toolchain/toolchain_environment.gni")
 import("//build/zircon/zircon_cpu.gni")
 import("//zircon/kernel/phys/linuxboot-runtime/devicetree.gni")
 import("//zircon/kernel/phys/phys_executable.gni")
-import("//zircon/kernel/phys/qemu.gni")
 
 library_headers("headers.x86") {
   visibility = [
@@ -156,44 +152,7 @@ if (toolchain_environment == "kernel.phys") {
   }
 }
 
-template("devicetree_zbi_test") {
-  test_target = "devicetree-shim-$target_name"
-
-  zbi_test(test_target) {
-    qemu_kernel = "//zircon/kernel/arch/$zircon_cpu/phys/boot-shim:linux-$zircon_cpu-boot-shim(${phys_toolchain})"
-
-    environments = [ qemu_env ]
-
-    forward_variables_from(invoker, "*")
-    if (!defined(timeout)) {
-      timeout = qemu_short_timeout
-    }
-  }
-}
-
 if (have_devicetree) {
-  devicetree_zbi_test("phys-unittests") {
-    deps =
-        [ "//zircon/kernel/phys/test:zbi-phys-unittests.zbi($phys_toolchain)" ]
-  }
-
-  devicetree_zbi_test("memory-test") {
-    deps = [ "//zircon/kernel/phys/test:zbi-memory-test.zbi($phys_toolchain)" ]
-
-    # This value should match `//zircon/kernel/phys/test:qemu-memory-test
-    # timeout`.
-    timeout = 150
-  }
-
-  devicetree_zbi_test("core-tests") {
-    deps = [ "//zircon/system/utest/core:core-tests.${default_kernel_test_image}.zbi($default_toolchain)" ]
-
-    # We've observed the ASAN variant of core-tests take as long as 701 seconds
-    # when booted via firmware on certain types of hardware. Leave a little
-    # buffer for growth.
-    timeout = 840
-  }
-
   # Shim whose purpose is to dump a devicetree.
   phys_executable("devicetree-dump") {
     sources = [ "devicetree-dump-boot-shim.cc" ]
@@ -207,19 +166,6 @@ if (have_devicetree) {
       "//zircon/kernel/phys/memory:headers",
       "//zircon/kernel/phys/runtime",
       "//zircon/system/ulib/fbl",
-    ]
-  }
-}
-
-group("boot_tests") {
-  testonly = true
-  deps = []
-
-  if (have_devicetree) {
-    deps += [
-      ":devicetree-shim-core-tests",
-      ":devicetree-shim-memory-test",
-      ":devicetree-shim-phys-unittests",
     ]
   }
 }

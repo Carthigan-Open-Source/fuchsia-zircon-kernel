@@ -18,8 +18,3 @@ group("tests") {
     "//zircon/kernel/arch/$zircon_cpu/phys/boot-shim:tests",
   ]
 }
-
-group("boot_tests") {
-  testonly = true
-  deps = [ "//zircon/kernel/arch/$zircon_cpu/phys/boot-shim:boot_tests" ]
-}

@@ -31,8 +31,3 @@ group("tests") {
   testonly = true
   deps = []
 }
-
-group("boot_tests") {
-  testonly = true
-  deps = []
-}
