@@ -7,8 +7,8 @@
 //! The types of architecture-agnostic boot options, in alphabetical order,
 //! preceded by the `OptionType` trait that all option types implement.
 
-use core::fmt;
 use core::str::Utf8Error;
+use core::{fmt, ptr};
 
 use boot_options_macro::{check_cpp_layout, option_enum};
 
@@ -21,26 +21,12 @@ pub(crate) trait OptionType: Sized {
     /// Formats the syntax of the values of this type on the kernel command
     /// line: either a placeholder like `<u32>` or the alternatives, as in
     /// `[auto | <u32>]`.
-    //
-    // TODO(https://fxbug.dev/576429247): Outside of serialization, this is
-    // to be used in complaints about values that do not parse.
-    #[cfg_attr(not(any(test, feature = "serde")), expect(dead_code))]
     fn syntax(f: &mut fmt::Formatter<'_>) -> fmt::Result;
 
     /// Formats the value as it would be spelled on the kernel command line.
     fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
 
-    /// Sets the option to the value as it is spelled on the kernel command
-    /// line: what follows the '=' of the option, which is empty if there is
-    /// no '='. Returns false, leaving both the option and the spelling as
-    /// they were, if that is not the spelling of a value of this type.
-    ///
-    /// The value is written in place rather than returned so that no copy of
-    /// it need be left behind elsewhere, and its spelling is mutable so that
     /// a type whose values are secret may redact it once parsed.
-    //
-    // TODO(https://fxbug.dev/576429247): To be used in a follow-up change.
-    #[cfg_attr(not(test), expect(dead_code))]
     fn parse(&mut self, value: &mut str) -> bool;
 }
 
@@ -391,9 +377,18 @@ impl OptionType for RedactedHex {
         rest.fill(0);
         self.len = len;
 
-        // SAFETY: Every byte is replaced by an ASCII one, which leaves the
-        // string as valid UTF-8.
-        unsafe { value.as_bytes_mut() }.fill(b'x');
+        // The digits are overwritten with volatile writes so that they
+        // cannot be elided as dead stores should the command line not be
+        // read again.
+        //
+        // SAFETY: The value was checked above to be ASCII and each byte is
+        // replaced by another ASCII one, so the string is valid UTF-8
+        // throughout and when the borrow of its bytes ends.
+        for byte in unsafe { value.as_bytes_mut() } {
+            // SAFETY: The pointer is that of an exclusive reference, and so
+            // is aligned and valid for writes.
+            unsafe { ptr::from_mut(byte).write_volatile(b'x') };
+        }
         true
     }
 }

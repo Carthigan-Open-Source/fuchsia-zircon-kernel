@@ -24,6 +24,8 @@ pub use arm64::*;
 pub use types::*;
 pub use x86::*;
 
+use core::{fmt, mem};
+
 use boot_options_bindings as bindings;
 use boot_options_macro::{boot_options, check_cpp_layout};
 
@@ -1556,6 +1558,80 @@ impl Default for BootOptions {
     }
 }
 
+/// Calls `f` with the name and value of each whitespace-separated word of a
+/// kernel command line in order: a word is either "name=value" or just
+/// "name", for which the value is empty.
+pub(crate) fn for_each_word(cmdline: &mut str, f: &mut dyn FnMut(&str, &mut str)) {
+    const WHITESPACE: [char; 5] = [' ', '\n', '\r', '\t', '\0'];
+
+    let mut rest = cmdline;
+    while let Some(start) = rest.find(|c| !WHITESPACE.contains(&c)) {
+        let (_, from_word) = mem::take(&mut rest).split_at_mut(start);
+        let end = from_word.find(WHITESPACE).unwrap_or(from_word.len());
+        let (word, after_word) = from_word.split_at_mut(end);
+        rest = after_word;
+        match word.find('=') {
+            Some(eq) => {
+                let (name, value) = word.split_at_mut(eq);
+                f(name, &mut value[1..]);
+            }
+            None => f(word, Default::default()),
+        }
+    }
+}
+
+/// Sets the option of the given name to the given value as parsed, which
+/// redacts the value if the type of the option calls for that. If the value
+/// does not parse, the option is set to the given default and a complaint is
+/// made.
+pub(crate) fn set_option<T: OptionType>(
+    option: &mut T,
+    default: T,
+    name: &str,
+    value: &mut str,
+    complain: &mut dyn fmt::Write,
+) {
+    if option.parse(value) {
+        return;
+    }
+    *option = default;
+    let _ = writeln!(
+        complain,
+        "WARN: Kernel ignored unparsable value of option '{name}': expected {}",
+        fmt::from_fn(T::syntax)
+    );
+}
+
+/// Complains about a word of the kernel command line that names no option,
+/// provided that it looks to have been meant for the kernel. Its name is not
+/// repeated if it is longer than that of any option: only its length is.
+pub(crate) fn complain_unrecognized(
+    name: &str,
+    max_name_len: usize,
+    complain: &mut dyn fmt::Write,
+) {
+    use fmt::Write as _;
+
+    if !name.starts_with("kernel") {
+        return;
+    }
+    if name.len() > max_name_len {
+        let _ = writeln!(
+            complain,
+            "NOTE: Unrecognized kernel option {} characters long (max {max_name_len})",
+            name.len()
+        );
+        return;
+    }
+    // Only printable ASCII comes through as is.
+    let sanitized = fmt::from_fn(|f| {
+        name.bytes().try_for_each(|byte| {
+            f.write_char(if byte.is_ascii_graphic() { byte.into() } else { '.' })
+        })
+    });
+    let _ = writeln!(complain, "WARN: Kernel ignored unrecognized option '{sanitized}'");
+}
+
 #[cfg(test)]
 mod tests {
     use boot_options_macro::option_enum;
@@ -1686,6 +1762,175 @@ mod tests {
                 "test.option.uint64=0 (default 0)",
                 arch_option.as_str(),
             ]
+        );
+    }
+
+    /// Returns the name and value of each word of the given command line.
+    fn words(cmdline: &str) -> Vec<[String; 2]> {
+        let mut words = Vec::new();
+        for_each_word(&mut String::from(cmdline), &mut |name, value| {
+            words.push([name.to_owned(), value.to_owned()]);
+        });
+        words
+    }
+
+    #[test]
+    fn for_each_word_splits_on_whitespace() {
+        assert!(words("").is_empty());
+        assert!(words(" \n\r\t\0").is_empty());
+        assert_eq!(words("a=1"), [["a", "1"]]);
+        assert_eq!(
+            words("a=1 b=2\nc=3\rd=4\te=5\0f=6"),
+            [["a", "1"], ["b", "2"], ["c", "3"], ["d", "4"], ["e", "5"], ["f", "6"]]
+        );
+        assert_eq!(words("  a=1 \t\n b=2\0\0"), [["a", "1"], ["b", "2"]]);
+    }
+
+    #[test]
+    fn for_each_word_splits_names_from_values() {
+        // Only the first '=' separates the two, either of which may be empty.
+        assert_eq!(
+            words("a a= a=b a=b=c =b = =="),
+            [["a", ""], ["a", ""], ["a", "b"], ["a", "b=c"], ["", "b"], ["", ""], ["", "="]]
+        );
+    }
+
+    #[test]
+    fn for_each_word_gives_values_in_place() {
+        let mut cmdline = String::from("a=b c  d=e=f");
+        for_each_word(&mut cmdline, &mut |_, value| value.make_ascii_uppercase());
+        assert_eq!(cmdline, "a=B c  d=E=F");
+    }
+
+    /// Returns the options set from the given command line along with the
+    /// complaints made and the command line as it was left.
+    fn set(cmdline: &str) -> (TestBootOptions, String, String) {
+        let mut options = TestBootOptions::new();
+        let mut cmdline = String::from(cmdline);
+        let mut complaints = String::new();
+        options.set(&mut cmdline, &mut complaints);
+        (options, complaints, cmdline)
+    }
+
+    #[test]
+    fn set_sets_options() {
+        let (options, complaints, _) = set("test.option.uint32=0x10 test.option.bool \
+             test.option.enum=default\ttest.option.smallstring=a=b\n\
+             test.option.auto-or-uint32=7\r\0  test.option.uint64=8");
+        assert_eq!(options.test_uint32, 0x10);
+        assert!(options.test_bool);
+        assert_eq!(options.test_enum, TestEnum::Default);
+        // Only the first '=' separates the name from the value.
+        assert_eq!(options.test_smallstring.to_str(), Ok("a=b"));
+        assert_eq!(options.test_auto_or_uint32, AutoOr::Some(7));
+        assert_eq!(options.test_uint64, 8);
+        assert_eq!(complaints, "");
+    }
+
+    #[test]
+    fn set_of_nothing_leaves_defaults() {
+        for cmdline in ["", " ", "\n\t \r\0"] {
+            let (options, complaints, _) = set(cmdline);
+            assert_eq!(options.test_uint32, 123);
+            assert_eq!(options.test_enum, TestEnum::Value1);
+            assert_eq!(complaints, "");
+        }
+    }
+
+    #[test]
+    fn set_later_words_supersede_earlier_ones() {
+        let (options, complaints, _) =
+            set("test.option.uint32=1 test.option.bool test.option.uint32=2");
+        assert_eq!(options.test_uint32, 2);
+        assert!(options.test_bool);
+        assert_eq!(complaints, "");
+
+        // The same goes for separate command lines.
+        let mut options = TestBootOptions::new();
+        let mut complaints = String::new();
+        options.set(&mut String::from("test.option.uint32=1 test.option.bool"), &mut complaints);
+        options.set(&mut String::from("test.option.bool=false"), &mut complaints);
+        assert_eq!(options.test_uint32, 1);
+        assert!(!options.test_bool);
+        assert_eq!(complaints, "");
+    }
+
+    #[test]
+    fn set_resets_unparsable_values_to_defaults() {
+        let (options, complaints, _) = set("test.option.uint32=1 test.option.uint32=one \
+             test.option.enum=default test.option.enum=value2 test.option.uint64");
+        assert_eq!(options.test_uint32, 123);
+        assert_eq!(options.test_enum, TestEnum::Value1);
+        assert_eq!(options.test_uint64, 0);
+        assert_eq!(
+            complaints,
+            "WARN: Kernel ignored unparsable value of option 'test.option.uint32': \
+             expected <u32>\n\
+             WARN: Kernel ignored unparsable value of option 'test.option.enum': \
+             expected [default | value1]\n\
+             WARN: Kernel ignored unparsable value of option 'test.option.uint64': \
+             expected <u64>\n"
+        );
+    }
+
+    #[test]
+    fn set_complains_about_unrecognized_kernel_options() {
+        let (options, complaints, _) =
+            set("kernel.nope=1 other.nope kernel.\u{7f}\u{e9} test.option.bool =value");
+        assert!(options.test_bool);
+        assert_eq!(
+            complaints,
+            "WARN: Kernel ignored unrecognized option 'kernel.nope'\n\
+             WARN: Kernel ignored unrecognized option 'kernel....'\n"
+        );
+
+        // A name longer than that of any option is not repeated, whether or
+        // not there is a value.
+        let longest = TestBootOptions::TEST_AUTO_OR_UINT32_NAME.len();
+        let fits = format!("kernel.{}", "x".repeat(longest - 7));
+        let (_, complaints, _) = set(&format!("{fits} {fits}y=1 {fits}yz"));
+        assert_eq!(
+            complaints,
+            format!(
+                "WARN: Kernel ignored unrecognized option '{fits}'\n\
+                 NOTE: Unrecognized kernel option {} characters long (max {longest})\n\
+                 NOTE: Unrecognized kernel option {} characters long (max {longest})\n",
+                longest + 1,
+                longest + 2
+            )
+        );
+    }
+
+    #[test]
+    fn set_leaves_command_line_as_is() {
+        let cmdline = "test.option.uint32=0x10  test.option.bool\tkernel.nope=1";
+        let (_, _, after) = set(cmdline);
+        assert_eq!(after, cmdline);
+    }
+
+    #[test]
+    fn set_redacts_values() {
+        let mut options = BootOptions::new();
+        let mut complaints = String::new();
+
+        let mut cmdline = String::from("aslr.disable kernel.entropy-mixin=abc123 kernel.shell");
+        options.set(&mut cmdline, &mut complaints);
+        assert_eq!(cmdline, "aslr.disable kernel.entropy-mixin=xxxxxx kernel.shell");
+        let mut expected = RedactedHex::DEFAULT;
+        assert!(expected.parse(&mut String::from("abc123")));
+        assert_eq!(options.entropy_mixin, expected);
+        assert_eq!(complaints, "");
+
+        // A value that does not parse is left as is, with the option reset
+        // to its default.
+        let mut cmdline = String::from("kernel.entropy-mixin=nothex");
+        options.set(&mut cmdline, &mut complaints);
+        assert_eq!(cmdline, "kernel.entropy-mixin=nothex");
+        assert_eq!(options.entropy_mixin, RedactedHex::DEFAULT);
+        assert_eq!(
+            complaints,
+            "WARN: Kernel ignored unparsable value of option 'kernel.entropy-mixin': \
+             expected <hexadecimal>\n"
         );
     }
 

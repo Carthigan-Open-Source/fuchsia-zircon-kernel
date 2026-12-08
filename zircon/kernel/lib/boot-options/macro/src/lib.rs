@@ -77,6 +77,20 @@ use syn::{
 ///       &self,
 ///       f: &mut dyn FnMut(&'static str, &dyn fmt::Display, &dyn fmt::Display),
 ///   ) { ... }
+///
+///   /// Sets the options given by a kernel command line. Each of its
+///   /// whitespace-separated words is either "name=value" or just "name",
+///   /// for which the value is empty, and sets the option so named to the
+///   /// value as parsed or, if that does not parse, to its default. A later
+///   /// word supersedes an earlier one.
+///   ///
+///   /// The command line is mutable as it is not to retain the values of
+///   /// certain options, which are overwritten once parsed.
+///   ///
+///   /// A complaint is written to `complain` about a value that does not
+///   /// parse. A word that names no option is ignored, with a complaint as
+///   /// well if the name begins with "kernel".
+///   pub fn set(&mut self, cmdline: &mut str, complain: &mut dyn fmt::Write) { ... }
 /// }
 ///
 /// /// Serializes as the sequence of the options in order. An option is
@@ -711,6 +725,22 @@ impl ToTokens for BootOptions {
             }
         });
 
+        // The match arm of each option in `set()`, and the length of the
+        // longest option name, past which an unrecognized name is not
+        // repeated in the complaint about it.
+        let max_name_len =
+            options.iter().map(|option| option.name.value().len()).max().unwrap_or(0);
+        let set_arms = options.iter().map(|option| {
+            let field = option.field.ident.as_ref().expect("a named field");
+            let cfgs = option.field.attrs.iter().filter(|attr| attr.path().is_ident("cfg"));
+            let name = &option.name;
+            let default = &option.default;
+            quote! {
+                #(#cfgs)*
+                #name => crate::set_option(&mut self.#field, #default, name, value, complain),
+            }
+        });
+
         // The serialization of each option.
         let num_options = options.len();
         let entries = options.iter().map(|option| {
@@ -795,6 +825,31 @@ impl ToTokens for BootOptions {
                     }
 
                     #(#visits)*
+                }
+
+                /// Sets the options given by a kernel command line. Each of
+                /// its whitespace-separated words is either "name=value" or
+                /// just "name", for which the value is empty, and sets the
+                /// option so named to the value as parsed or, if that does
+                /// not parse, to its default. A later word supersedes an
+                /// earlier one.
+                ///
+                /// The command line is mutable as it is not to retain the
+                /// values of certain options, which are overwritten once
+                /// parsed.
+                ///
+                /// A complaint is written to `complain` about a value that
+                /// does not parse. A word that names no option is ignored,
+                /// with a complaint as well if the name begins with "kernel".
+                pub fn set(
+                    &mut self,
+                    cmdline: &mut str,
+                    complain: &mut dyn ::core::fmt::Write,
+                ) {
+                    crate::for_each_word(cmdline, &mut |name, value| match name {
+                        #(#set_arms)*
+                        _ => crate::complain_unrecognized(name, #max_name_len, complain),
+                    });
                 }
             }
 
@@ -1370,6 +1425,61 @@ mod tests {
                         &Formatted::<u64>(&self.x86_a),
                         &Formatted::<u64>(&const { <u64 as crate::OptionType>::DEFAULT }),
                     );
+                }
+
+                /// Sets the options given by a kernel command line. Each of
+                /// its whitespace-separated words is either "name=value" or
+                /// just "name", for which the value is empty, and sets the
+                /// option so named to the value as parsed or, if that does
+                /// not parse, to its default. A later word supersedes an
+                /// earlier one.
+                ///
+                /// The command line is mutable as it is not to retain the
+                /// values of certain options, which are overwritten once
+                /// parsed.
+                ///
+                /// A complaint is written to `complain` about a value that
+                /// does not parse. A word that names no option is ignored,
+                /// with a complaint as well if the name begins with "kernel".
+                pub fn set(
+                    &mut self,
+                    cmdline: &mut str,
+                    complain: &mut dyn ::core::fmt::Write,
+                ) {
+                    crate::for_each_word(cmdline, &mut |name, value| match name {
+                        "a.a" => crate::set_option(&mut self.a_a, 30, name, value, complain),
+                        "a.b" => crate::set_option(
+                            &mut self.a_b,
+                            <bool as crate::OptionType>::DEFAULT,
+                            name,
+                            value,
+                            complain
+                        ),
+                        "a.c" => crate::set_option(
+                            &mut self.a_c,
+                            <Baz as crate::OptionType>::DEFAULT,
+                            name,
+                            value,
+                            complain
+                        ),
+                        #[cfg(target_arch = "aarch64")]
+                        "kernel.arm64.b" => crate::set_option(
+                            &mut self.arm64_b,
+                            Foo::Bar,
+                            name,
+                            value,
+                            complain
+                        ),
+                        #[cfg(target_arch = "x86_64")]
+                        "kernel.x86.a" => crate::set_option(
+                            &mut self.x86_a,
+                            <u64 as crate::OptionType>::DEFAULT,
+                            name,
+                            value,
+                            complain
+                        ),
+                        _ => crate::complain_unrecognized(name, 14usize, complain),
+                    });
                 }
             }
 
