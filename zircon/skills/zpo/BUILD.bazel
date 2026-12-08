@@ -121,6 +121,10 @@ filegroup(
     ],
 )
 
+# The trace processor prebuilt is only published for linux-x64, so the
+# end-to-end tests can't build or run on other hosts.
+_E2E_TEST_CONSTRAINTS = HOST_OS_CONSTRAINTS + ["@platforms//cpu:x86_64"]
+
 host_test_data_files(
     name = "e2e_test_data",
     testonly = True,
@@ -129,7 +133,7 @@ host_test_data_files(
         "@platforms//cpu:aarch64": "host_arm64/test_data/zpo",
         "@platforms//cpu:x86_64": "host_x64/test_data/zpo",
     }),
-    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_compatible_with = _E2E_TEST_CONSTRAINTS,
 )
 
 host_rustc_test(
@@ -141,6 +145,7 @@ host_rustc_test(
     ],
     crate_root = "tests/e2e.rs",
     edition = "2024",
+    target_compatible_with = _E2E_TEST_CONSTRAINTS,
     test_data = [":e2e_test_data"],
     deps = [
         ":lib",
