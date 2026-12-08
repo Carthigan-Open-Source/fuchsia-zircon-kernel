@@ -468,16 +468,32 @@ pub unsafe fn x86_get_cr3() -> u64 {
 ///
 /// # Safety
 ///
-/// The caller must ensure that the current privilege level is CPL 0 and `val` is a valid physical
-/// PML4 address / PCID configuration that keeps the current kernel code and stack mapped.
-#[inline]
+/// The caller must ensure that:
+///
+/// - The current privilege level is CPL 0.
+/// - `val` is a valid `CR3` encoding for the current `CR4.PCIDE` mode (reserved bits clear and
+///   PML4 physical base 4-KiB-aligned within `MAXPHYADDR`) whose PML4 keeps the current kernel
+///   code, stack, and live kernel mappings mapped until replaced by a subsequent serializing
+///   `CR3` load.
+/// - If `CR4.PCIDE == 1` and bit 63 (`NOFLUSH`) is set, any cached TLB entries for the selected
+///   PCID on this CPU remain valid for the target PML4.
+///
+/// When these preconditions hold, this executes a single serializing `mov cr3` instruction
+/// (Intel SDM Vol. 3A Section 9.3) without `nomem`, `readonly`, `nostack`, or `preserves_flags`,
+/// acting as a compiler memory barrier that does not panic, re-enable interrupts, re-enter
+/// callers, or mutate Rust-visible memory.
+#[inline(always)]
 pub unsafe fn x86_set_cr3(val: u64) {
-    // SAFETY: Caller guarantees `val` is a valid CR3 value at CPL 0.
+    // SAFETY: Caller guarantees CPL 0 and a valid live kernel-aliasing `CR3` operand for the
+    // current `CR4.PCIDE` mode (with valid cached TLB entries if `NOFLUSH` is set). `mov cr3, reg`
+    // is a serializing instruction (Intel SDM Vol. 3A Section 9.3) that leaves status flags
+    // undefined on Intel (Intel SDM Vol. 2B), so `preserves_flags` is omitted; omitting `nomem`
+    // and `readonly` establishes a compiler memory barrier across surrounding atomics, and
+    // omitting `nostack` permits page-table-modifying `asm!`.
     unsafe {
         core::arch::asm!(
-            "mov cr3, {}",
-            in(reg) val,
-            options(preserves_flags),
+            "mov cr3, {value}",
+            value = in(reg) val,
         );
     }
 }

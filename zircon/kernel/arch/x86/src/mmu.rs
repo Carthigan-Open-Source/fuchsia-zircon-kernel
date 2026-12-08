@@ -18,9 +18,7 @@ use kprint::kprintln;
 use ksync::LockToken;
 use lazy_init::LazyInit;
 use libarch::x86::cpuid::AddressSizeInfo;
-use libarch::x86::{
-    CR0, CR3, CR3_PCID, CR4, ControlRegister3, ControlRegister3Pcid, serialize_instructions,
-};
+use libarch::x86::{CR0, CR3, CR4, ControlRegister3, ControlRegister3Pcid, serialize_instructions};
 use pin_init::{PinInit, pin_data, pin_init, pin_init_from_closure, pinned_drop};
 use zx_status::Status;
 
@@ -41,7 +39,7 @@ use super::page_tables::{
 };
 use super::registers::{X86_EFER_NXE, X86_MSR_IA32_EFER};
 use super::vm::is_vaddr_canonical;
-use super::x86::{read_msr, write_msr};
+use super::x86::{read_msr, write_msr, x86_set_cr3};
 use crate::counters::define_kcounter;
 use crate::kernel::mp::{self, CPU_MASK_ALL, MpIpiTarget};
 use crate::kernel::types::{AtomicCpuMask, PAddr, VAddr, cpu_mask_t, cpu_num_to_mask};
@@ -2877,11 +2875,15 @@ impl X86ArchVmAspace {
 
     /// Switches the active user address space hardware context on the current CPU.
     ///
+    /// Callers should skip same-aspace switches (neither both `None` nor `Some` referring to the
+    /// same `X86ArchVmAspace`).
+    ///
     /// # Safety
     ///
     /// - Interrupts must be disabled (`ints_disabled()`), `%gs.base` must be initialized for the
     ///   current CPU, and CPL must be 0.
-    /// - `old_aspace` (if `Some`) must be the user address space currently active on this CPU.
+    /// - `old_aspace` must be the user address space currently active on this CPU (or `None` if no
+    ///   user address space is loaded).
     /// - `aspace` (if `Some`) must be an initialized, undestroyed user `X86ArchVmAspace` that is
     ///   not destroyed while loaded on this CPU (with `pcid < 4096` and `CR4.PCIDE == 1` whenever
     ///   `pcid != 0`, and if unified its constituent `shared` and `restricted` aspaces must remain
@@ -2892,7 +2894,48 @@ impl X86ArchVmAspace {
         old_aspace: Option<&X86ArchVmAspace>,
         aspace: Option<&X86ArchVmAspace>,
     ) {
+        // SAFETY: Caller guarantees interrupts are disabled, `%gs.base` is initialized, and CPL is
+        // 0; `old_aspace` matches the user address space currently loaded on this CPU (so if
+        // `Some`, this CPU's bit is set in `old_aspace.active_cpus`); `aspace` (if `Some`) is an
+        // initialized, undestroyed user aspace with valid `pcid`/`CR4.PCIDE` and live unified
+        // constituents that remains undestroyed while loaded; and when `aspace` is `None`,
+        // `early_init` has completed so `root_page_table_phys()` is valid. `HardwareCr3` satisfies
+        // `Cr3Writer` via an inlined serializing `mov cr3` compiler barrier.
+        unsafe { Self::context_switch_with_writer(old_aspace, aspace, &HardwareCr3) };
+    }
+
+    /// Inner implementation of [`Self::context_switch`] parameterized over [`Cr3Writer`] so unit
+    /// tests can observe `active_cpus` and `pcid_dirty_cpus` at the exact point of the `CR3` write.
+    ///
+    /// # Safety
+    ///
+    /// - Interrupts must be disabled (`ints_disabled()`), `%gs.base` must be initialized for the
+    ///   current CPU, and CPL must be 0.
+    /// - `old_aspace` (if `Some`) must have this CPU's bit set in `active_cpus` and, when writing
+    ///   hardware `CR3`, match the user address space currently loaded on this CPU (or be `None`
+    ///   if no user address space is loaded).
+    /// - `aspace` (if `Some`) must be an initialized, undestroyed user `X86ArchVmAspace` that is
+    ///   not destroyed while active on this CPU (with `pcid < 4096` and, when writing hardware
+    ///   `CR3`, `CR4.PCIDE == 1` whenever `pcid != 0`; if unified, its constituent `shared` and
+    ///   `restricted` aspaces must remain live while active).
+    /// - When `aspace` is `None`, [`early_init`] must have completed so `root_page_table_phys()`
+    ///   holds the valid kernel root PML4 physical address.
+    #[inline(always)]
+    unsafe fn context_switch_with_writer(
+        old_aspace: Option<&X86ArchVmAspace>,
+        aspace: Option<&X86ArchVmAspace>,
+        cr3_writer: &impl Cr3Writer,
+    ) {
         debug_assert!(crate::arch_rs::ints_disabled());
+
+        if ptr::eq(
+            old_aspace.map_or(ptr::null(), ptr::from_ref),
+            aspace.map_or(ptr::null(), ptr::from_ref),
+        ) {
+            core::hint::cold_path();
+            debug_assert!(false, "context_switch called with identical old and new aspace");
+            return;
+        }
 
         let cpu_bit = cpu_num_to_mask(arch_curr_cpu_num());
 
@@ -2905,11 +2948,6 @@ impl X86ArchVmAspace {
             let phys = aspace.pt.phys();
             ltracef_level!(3, "switching to aspace {:p}, pt {:#X}\n", aspace, phys.0);
 
-            if let Some(old_aspace) = old_aspace {
-                let prev = old_aspace.active_cpus.fetch_and(!cpu_bit, Ordering::SeqCst);
-                // Make sure we were actually previously running on this CPU.
-                debug_assert!((prev & cpu_bit) != 0);
-            }
             // Set ourselves as active on this CPU prior to clearing the dirty bit. This ensures
             // that TLB invalidation code will either see us as active, and know to IPI us, or we
             // will see the dirty bit and clear the tlb here. See comment in
@@ -2939,15 +2977,63 @@ impl X86ArchVmAspace {
                 }
                 cr3.set_base(phys.0 as u64);
                 cr3.set_pcid(pcid & 0xfff);
-                // SAFETY: Caller guarantees CPL 0, `CR4.PCIDE == 1`, and `phys` is a valid PML4.
-                unsafe { CR3_PCID.write(cr3) };
+                // SAFETY: Caller guarantees CPL 0, interrupts disabled, `CR4.PCIDE == 1` (when
+                // targeting hardware `CR3`), and `aspace` is an initialized user aspace whose
+                // 4-KiB-aligned `MAXPHYADDR`-bounded kernel-aliasing PML4 (`phys`) remains live
+                // until replaced by a subsequent serializing `CR3` load. `cr3` starts at zero so
+                // reserved bits `[62:52]` are zero, and `noflush` is only set when
+                // `pcid_dirty_cpus` was clear for `cpu_bit` after publishing `active_cpus` (so
+                // cached TLB entries for `pcid` remain valid for `phys`). `Cr3Writer`'s contract
+                // guarantees a non-panicking, non-reentrant compiler barrier (and serializing
+                // load for hardware `CR3`).
+                unsafe { cr3_writer.write_pcid(cr3) };
             } else {
-                // SAFETY: Caller guarantees CPL 0 and `phys` is a valid PML4.
-                unsafe { CR3.write(ControlRegister3::from(phys.0 as u64)) };
+                // SAFETY: Caller guarantees CPL 0, interrupts disabled, and `aspace` is an
+                // initialized user aspace whose 4-KiB-aligned `MAXPHYADDR`-bounded kernel-aliasing
+                // PML4 (`phys`) remains live until replaced by a subsequent serializing `CR3`
+                // load (leaving bits `[63:52]` and `[11:0]` zero). `Cr3Writer`'s contract
+                // guarantees a non-panicking, non-reentrant compiler barrier (and serializing
+                // load for hardware `CR3`).
+                unsafe { cr3_writer.write(ControlRegister3::from(phys.0 as u64)) };
             }
+        } else {
+            // Switching to the kernel aspace.
+            let root_phys = root_page_table_phys();
+            ltracef_level!(3, "switching to kernel aspace, pt {:#x}\n", root_phys.0);
 
+            // Write the kernel top level page table. Note: even when using PCID we do not
+            // need to do anything special here since we are intrinsically loading PCID 0 with
+            // the noflush bit clear which is fine since the kernel uses global pages.
+            // SAFETY: Caller guarantees CPL 0, interrupts disabled, and `early_init` completed so
+            // `root_phys` is the 4-KiB-aligned `MAXPHYADDR`-bounded kernel PML4 live for the
+            // kernel's lifetime, with bits `[63:52]` and `[11:0]` zero (selecting PCID 0 with
+            // `noflush == 0` under `CR4.PCIDE == 1`). `Cr3Writer`'s contract guarantees a
+            // non-panicking, non-reentrant compiler barrier (and serializing load for hardware
+            // `CR3`).
+            unsafe { cr3_writer.write(ControlRegister3::from(root_phys.0 as u64)) };
+        }
+
+        // Clear `cpu_bit` from `old_aspace.active_cpus` only after the serializing `CR3` write
+        // above has switched hardware away from `old_aspace`'s PML4. Clearing it earlier would
+        // allow a concurrent `unmap` + `plan_shootdown` to skip this CPU and free unlinked
+        // page-table pages while speculative page-table walks against `old_aspace` remain
+        // architecturally permitted (Intel SDM Vol. 3A Section 4.10.2.3).
+        if let Some(old_aspace) = old_aspace {
+            let prev = old_aspace.active_cpus.fetch_and(!cpu_bit, Ordering::SeqCst);
+            // Make sure we were actually previously running on this CPU.
+            debug_assert!((prev & cpu_bit) != 0);
+
+            // Cleanup io bitmap entries from previous thread.
+            // SAFETY: Caller guarantees `%gs.base` is initialized and interrupts are disabled.
+            unsafe { clear_tss_io_bitmap(&old_aspace.io_bitmap) };
+        }
+
+        if let Some(aspace) = aspace {
             // When switching to an aspace we have to assume that the hardware walker is marking
-            // items as accessed.
+            // items as accessed. Perform these stores after clearing `old_aspace.active_cpus` so
+            // RFOs on cache line 2 (and any shared unified constituent) do not widen the
+            // dual-active shootdown window between `mov cr3` and `lock and`; `aspace.active_cpus`
+            // already includes `cpu_bit` from above.
             // Relaxed suffices: advisory accessed hint without synchronizing dependent memory.
             aspace.accessed_since_last_check.store(true, Ordering::Relaxed);
             // If we are switching to a unified aspace, we need to mark the associated shared and
@@ -2966,34 +3052,85 @@ impl X86ArchVmAspace {
                     restricted.accessed_since_last_check.store(true, Ordering::Relaxed);
                 }
             }
-        } else {
-            // Switching to the kernel aspace.
-            let root_phys = root_page_table_phys();
-            ltracef_level!(3, "switching to kernel aspace, pt {:#x}\n", root_phys.0);
 
-            // Write the kernel top level page table. Note: even when using PCID we do not
-            // need to do anything special here since we are intrinsically loading PCID 0 with
-            // the noflush bit clear which is fine since the kernel uses global pages.
-            // SAFETY: Caller guarantees CPL 0 and `root_phys` is the valid kernel PML4.
-            unsafe { CR3.write(ControlRegister3::from(root_phys.0 as u64)) };
-            if let Some(old_aspace) = old_aspace {
-                let prev = old_aspace.active_cpus.fetch_and(!cpu_bit, Ordering::SeqCst);
-                // Make sure we were actually previously running on this CPU.
-                debug_assert!((prev & cpu_bit) != 0);
-            }
-        }
-
-        // Cleanup io bitmap entries from previous thread.
-        if let Some(old_aspace) = old_aspace {
-            // SAFETY: Caller guarantees `%gs.base` is initialized and interrupts are disabled.
-            unsafe { clear_tss_io_bitmap(&old_aspace.io_bitmap) };
-        }
-
-        // Set the io bitmap for this thread.
-        if let Some(aspace) = aspace {
+            // Set the io bitmap for this thread.
             // SAFETY: Caller guarantees `%gs.base` is initialized and interrupts are disabled.
             unsafe { set_tss_io_bitmap(&aspace.io_bitmap) };
         }
+    }
+}
+
+/// Abstraction over x86-64 `CR3` writes used by [`X86ArchVmAspace::context_switch_with_writer`]
+/// so unit tests can observe `active_cpus` and `pcid_dirty_cpus` at the exact point of the `CR3`
+/// write without disturbing hardware state.
+///
+/// # Safety
+///
+/// Implementors must ensure that [`Self::write_pcid`] and [`Self::write`]:
+///
+/// - never panic, never re-enable interrupts, never re-enter
+///   [`X86ArchVmAspace::context_switch_with_writer`], and never mutate or invalidate any
+///   [`X86ArchVmAspace`];
+/// - act as a compiler memory barrier so surrounding `active_cpus` and `pcid_dirty_cpus` atomic
+///   operations cannot be reordered across the write; and
+/// - when targeting hardware `CR3`, execute a serializing `CR3` load (draining prior hardware
+///   page-table walks before subsequent instructions execute).
+unsafe trait Cr3Writer {
+    /// Writes a PCID-enabled `CR3` value (`CR4.PCIDE == 1`).
+    ///
+    /// # Safety
+    ///
+    /// When targeting hardware `CR3`, the caller must guarantee CPL 0, interrupts disabled,
+    /// `CR4.PCIDE == 1`, reserved bits `[62:52]` of `u64::from(val)` are zero, `val.base()` is a
+    /// 4-KiB-aligned physical address within `MAXPHYADDR` of a valid kernel-aliasing PML4 table
+    /// that remains live until replaced by a subsequent serializing `CR3` load, and if
+    /// `val.noflush()` is `true`, any cached TLB entries for `val.pcid()` on this CPU are valid
+    /// for `val.base()`.
+    unsafe fn write_pcid(&self, val: ControlRegister3Pcid);
+
+    /// Writes a non-PCID (or kernel PCID 0) `CR3` value.
+    ///
+    /// # Safety
+    ///
+    /// When targeting hardware `CR3`, the caller must guarantee CPL 0, interrupts disabled,
+    /// reserved bits `[63:52]` and low bits `[11:0]` of `u64::from(val)` are zero (selecting
+    /// PCID 0 with `noflush == 0` when `CR4.PCIDE == 1`), and `val.base()` is a 4-KiB-aligned
+    /// physical address within `MAXPHYADDR` of a valid kernel-aliasing PML4 table that remains
+    /// live until replaced by a subsequent serializing `CR3` load.
+    unsafe fn write(&self, val: ControlRegister3);
+}
+
+/// Hardware `CR3` writer executing a serializing `mov cr3` via [`x86_set_cr3`].
+///
+/// Delegates to [`x86_set_cr3`] rather than `regio::traits::UnsafeWriteReg` / `CrIo<3>`,
+/// guaranteeing `#[inline(always)]` hot-path codegen, an explicit compiler memory barrier (by
+/// omitting `nomem` and `readonly`), and omitting `nostack` and `preserves_flags` regardless of
+/// `regio`'s internal `asm!` options.
+struct HardwareCr3;
+
+// SAFETY: Both methods delegate to `x86_set_cr3`, whose `# Safety` postcondition guarantees a
+// single serializing `mov cr3` instruction without `nomem`, `readonly`, `nostack`, or
+// `preserves_flags`, providing a compiler memory barrier across surrounding `active_cpus` /
+// `pcid_dirty_cpus` atomics and hardware serialization while never panicking, re-enabling
+// interrupts, re-entering callers, or mutating or invalidating any `X86ArchVmAspace`.
+unsafe impl Cr3Writer for HardwareCr3 {
+    #[inline(always)]
+    unsafe fn write_pcid(&self, val: ControlRegister3Pcid) {
+        // SAFETY: `Cr3Writer::write_pcid` guarantees CPL 0, `CR4.PCIDE == 1`, reserved bits
+        // `[62:52]` zero, `val.base()` is a 4-KiB-aligned `MAXPHYADDR`-bounded kernel-aliasing
+        // PML4 live until replaced by a subsequent serializing `CR3` load, and valid cached TLB
+        // entries for `val.pcid()` when `val.noflush()` is `true`, discharging all `x86_set_cr3`
+        // preconditions.
+        unsafe { x86_set_cr3(u64::from(val)) };
+    }
+
+    #[inline(always)]
+    unsafe fn write(&self, val: ControlRegister3) {
+        // SAFETY: `Cr3Writer::write` guarantees CPL 0, reserved bits `[63:52]` and low bits
+        // `[11:0]` zero (so `NOFLUSH == 0` when `CR4.PCIDE == 1`), and `val.base()` is a
+        // 4-KiB-aligned `MAXPHYADDR`-bounded kernel-aliasing PML4 live until replaced by a
+        // subsequent serializing `CR3` load, discharging all `x86_set_cr3` preconditions.
+        unsafe { x86_set_cr3(u64::from(val)) };
     }
 }
 
@@ -3251,7 +3388,8 @@ pub(super) unsafe fn percpu_init() {
 /// x86 mmu tests
 #[unittest::suite(name = "x86_mmu")]
 mod tests {
-    use core::sync::atomic::{AtomicU32, AtomicUsize};
+    use core::cell::Cell;
+    use core::sync::atomic::{AtomicU32, AtomicUsize, compiler_fence};
 
     use kprint::kformat;
     use pin_init::stack_pin_init;
@@ -3743,6 +3881,316 @@ mod tests {
         // SAFETY: `shared` is local, inactive, empty, has no concurrent operations, `unified` was
         // destroyed above, and its immutable `(base, size)` matches what `init_shared` used.
         expect_ok!(unsafe { shared.destroy() });
+    }
+
+    /// Verifies `context_switch` keeps `old_aspace.active_cpus` set until after `CR3` is written.
+    #[test]
+    fn context_switch_active_cpus_ordering() {
+        // Check both user-to-user and user-to-kernel transitions: `aspace.active_cpus` must be set
+        // before clearing `pcid_dirty_cpus` and writing `CR3`, while `old_aspace.active_cpus` must
+        // stay set across the `CR3` write and clear only after the write completes.
+        #[derive(Clone, Copy)]
+        enum Cr3Write {
+            Pcid(ControlRegister3Pcid),
+            NoPcid(ControlRegister3),
+        }
+
+        #[derive(Clone, Copy)]
+        struct WriteSnapshot {
+            write: Cr3Write,
+            a_active: cpu_mask_t,
+            b_active: cpu_mask_t,
+            a_dirty: cpu_mask_t,
+            b_dirty: cpu_mask_t,
+        }
+
+        #[derive(Clone, Copy)]
+        struct TransitionRecord {
+            write_count: usize,
+            snap: Option<WriteSnapshot>,
+            a_active_after: cpu_mask_t,
+            b_active_after: cpu_mask_t,
+        }
+
+        struct RecordingCr3<'a> {
+            aspace_a: &'a X86ArchVmAspace,
+            aspace_b: &'a X86ArchVmAspace,
+            writes: Cell<usize>,
+            last: Cell<Option<WriteSnapshot>>,
+        }
+
+        impl RecordingCr3<'_> {
+            fn record(&self, write: Cr3Write) {
+                compiler_fence(Ordering::SeqCst);
+                self.writes.set(self.writes.get().saturating_add(1));
+                self.last.set(Some(WriteSnapshot {
+                    write,
+                    a_active: self.aspace_a.active_cpus(),
+                    b_active: self.aspace_b.active_cpus(),
+                    a_dirty: self.aspace_a.pcid_dirty_cpus.load(Ordering::SeqCst),
+                    b_dirty: self.aspace_b.pcid_dirty_cpus.load(Ordering::SeqCst),
+                }));
+                compiler_fence(Ordering::SeqCst);
+            }
+        }
+
+        // SAFETY: `RecordingCr3` brackets its `SeqCst` atomic loads of `active_cpus` and
+        // `pcid_dirty_cpus` with `compiler_fence(Ordering::SeqCst)` (providing a full compiler
+        // memory barrier), uses `saturating_add` on local `Cell` fields, never panics, never
+        // re-enables interrupts, never re-enters `context_switch_with_writer`, never mutates or
+        // invalidates any `X86ArchVmAspace`, and does not touch hardware `CR3`.
+        unsafe impl Cr3Writer for RecordingCr3<'_> {
+            unsafe fn write_pcid(&self, value: ControlRegister3Pcid) {
+                self.record(Cr3Write::Pcid(value));
+            }
+
+            unsafe fn write(&self, value: ControlRegister3) {
+                self.record(Cr3Write::NoPcid(value));
+            }
+        }
+
+        const TEST_ASPACE_SIZE: usize = 4 * page::SIZE;
+        // SAFETY: `[0, TEST_ASPACE_SIZE)` is a valid non-empty (`size > 0`), non-overflowing,
+        // non-aliased canonical lower-half user range for `mmu_flags == 0`, and `test_paf` is
+        // `None`.
+        let aspace_a_init =
+            unsafe { X86ArchVmAspace::new_init(VAddr(0), TEST_ASPACE_SIZE, 0, None) };
+        stack_pin_init!(let aspace_a = aspace_a_init);
+        let mut destroy_a = zr::defer(|| {
+            aspace_a.active_cpus.store(0, Ordering::SeqCst);
+            // SAFETY: `aspace_a` is stack-local, never published or loaded into hardware `CR3`,
+            // has `active_cpus == 0` from the store above, is empty, and has no concurrent
+            // operations.
+            let _ = unsafe { aspace_a.destroy() };
+        });
+        // SAFETY: `aspace_a` is a freshly constructed, pinned, non-kernel (`flags == 0`) user
+        // aspace with non-empty canonical range `[0, TEST_ASPACE_SIZE)`, initialized once with no
+        // concurrent accesses after `early_init`, and kept pinned/live until after
+        // `aspace_a.destroy()` completes (directly or via `destroy_a`).
+        assert_ok!(unsafe { aspace_a.init() });
+
+        // SAFETY: `[0, TEST_ASPACE_SIZE)` is a valid non-empty (`size > 0`), non-overflowing,
+        // non-aliased canonical lower-half user range for `mmu_flags == 0`, and `test_paf` is
+        // `None`.
+        let aspace_b_init =
+            unsafe { X86ArchVmAspace::new_init(VAddr(0), TEST_ASPACE_SIZE, 0, None) };
+        stack_pin_init!(let aspace_b = aspace_b_init);
+        let mut destroy_b = zr::defer(|| {
+            aspace_b.active_cpus.store(0, Ordering::SeqCst);
+            // SAFETY: `aspace_b` is stack-local, never published or loaded into hardware `CR3`,
+            // has `active_cpus == 0` from the store above, is empty, and has no concurrent
+            // operations.
+            let _ = unsafe { aspace_b.destroy() };
+        });
+        // SAFETY: `aspace_b` is a freshly constructed, pinned, non-kernel (`flags == 0`) user
+        // aspace with non-empty canonical range `[0, TEST_ASPACE_SIZE)`, initialized once with no
+        // concurrent accesses after `early_init`, and kept pinned/live until after
+        // `aspace_b.destroy()` completes (directly or via `destroy_b`).
+        assert_ok!(unsafe { aspace_b.init() });
+
+        let recorder = RecordingCr3 {
+            aspace_a: &aspace_a,
+            aspace_b: &aspace_b,
+            writes: Cell::new(0),
+            last: Cell::new(None),
+        };
+
+        struct CapturedTransitions {
+            cpu_bit: cpu_mask_t,
+            rec_1: TransitionRecord,
+            a_accessed_after_1: bool,
+            rec_2: TransitionRecord,
+            rec_3: TransitionRecord,
+            rec_4: TransitionRecord,
+            #[cfg(not(debug_assertions))]
+            same_user_rec: TransitionRecord,
+            #[cfg(not(debug_assertions))]
+            same_kernel_rec: TransitionRecord,
+        }
+
+        // Run all switches and capture snapshots while interrupts are disabled, without invoking
+        // `unittest` assertions (whose failure path logs via `kprintln!` and can reschedule).
+        let captured = {
+            let _irqd = crate::arch_rs::InterruptDisableGuard::new();
+            let cpu_bit = cpu_num_to_mask(arch_curr_cpu_num());
+            let run_switch = |from: Option<&X86ArchVmAspace>,
+                              to: Option<&X86ArchVmAspace>|
+             -> TransitionRecord {
+                // SAFETY: Interrupts are disabled (`_irqd`), `%gs.base` is initialized, and
+                // CPL is 0. `&recorder` does not write hardware `CR3` (so hardware-only
+                // `CR3`/`CR4.PCIDE` preconditions are vacuous). `aspace_a` and `aspace_b` are
+                // initialized, standalone (non-unified), undestroyed user aspaces with
+                // `pcid < 4096` (from `init()`) that remain pinned and live until after this
+                // block exits; `from` matches the aspace with `cpu_bit` currently set in
+                // `active_cpus` by the sequential transitions below; and `early_init` has
+                // completed so `root_page_table_phys()` is valid when `to` is `None`.
+                unsafe { X86ArchVmAspace::context_switch_with_writer(from, to, &recorder) };
+                TransitionRecord {
+                    write_count: recorder.writes.get(),
+                    snap: recorder.last.take(),
+                    a_active_after: aspace_a.active_cpus(),
+                    b_active_after: aspace_b.active_cpus(),
+                }
+            };
+
+            // 1. Kernel -> user (`None` -> `aspace_a`).
+            let rec_1 = run_switch(None, Some(&aspace_a));
+            // Relaxed suffices: reading local test aspace on the same CPU after the switch.
+            let a_accessed_after_1 = aspace_a.accessed_since_last_check.load(Ordering::Relaxed);
+            // 2. User -> user (`aspace_a` -> `aspace_b`, dirty PCID path).
+            let rec_2 = run_switch(Some(&aspace_a), Some(&aspace_b));
+            // 3. User -> user (`aspace_b` -> `aspace_a`, clean PCID path).
+            let rec_3 = run_switch(Some(&aspace_b), Some(&aspace_a));
+            // In release builds (where the same-aspace `debug_assert!` is compiled out), verify
+            // same-aspace user switches return early without clearing `active_cpus` or writing
+            // `CR3`.
+            #[cfg(not(debug_assertions))]
+            let same_user_rec = run_switch(Some(&aspace_a), Some(&aspace_a));
+            // 4. User -> kernel (`aspace_a` -> `None`).
+            let rec_4 = run_switch(Some(&aspace_a), None);
+            // In release builds, verify kernel-to-kernel `(None, None)` also returns early.
+            #[cfg(not(debug_assertions))]
+            let same_kernel_rec = run_switch(None, None);
+
+            CapturedTransitions {
+                cpu_bit,
+                rec_1,
+                a_accessed_after_1,
+                rec_2,
+                rec_3,
+                rec_4,
+                #[cfg(not(debug_assertions))]
+                same_user_rec,
+                #[cfg(not(debug_assertions))]
+                same_kernel_rec,
+            }
+        };
+        // Neither stack-local aspace is ever published or loaded into hardware `CR3`; clear
+        // `active_cpus` after capturing all snapshots so any failed `expect_*!` below does not
+        // fall through to `destroy()` with a non-zero mask and trip `debug_assert_eq!`.
+        aspace_a.active_cpus.store(0, Ordering::SeqCst);
+        aspace_b.active_cpus.store(0, Ordering::SeqCst);
+        let cpu_bit = captured.cpu_bit;
+
+        let pcid_enabled = feature::x86_feature_pcid_enabled();
+        let verify_transition =
+            subtest!(|rec: TransitionRecord,
+                      expected_writes: usize,
+                      expected_a_during: cpu_mask_t,
+                      expected_b_during: cpu_mask_t,
+                      expected_to: Option<&X86ArchVmAspace>,
+                      expected_noflush: bool,
+                      expected_a_after: cpu_mask_t,
+                      expected_b_after: cpu_mask_t| {
+                expect_eq!(expected_writes, rec.write_count);
+                let snap = unwrap_some!(rec.snap, "expected CR3 write snapshot");
+                expect_eq!(expected_a_during, snap.a_active);
+                expect_eq!(expected_b_during, snap.b_active);
+                match expected_to {
+                    Some(target) => {
+                        if pcid_enabled {
+                            let target_dirty = if ptr::eq(target, &*aspace_a) {
+                                snap.a_dirty
+                            } else {
+                                snap.b_dirty
+                            };
+                            expect_eq!(0u32, target_dirty & cpu_bit);
+                            match snap.write {
+                                Cr3Write::Pcid(val) => {
+                                    expect_eq!(target.arch_table_phys().0 as u64, val.base());
+                                    expect_eq!(target.pcid(), val.pcid());
+                                    expect_eq!(expected_noflush, val.noflush());
+                                }
+                                Cr3Write::NoPcid(_) => {
+                                    expect_true!(
+                                        false,
+                                        "expected PCID CR3 write when PCID is enabled"
+                                    );
+                                }
+                            }
+                        } else {
+                            match snap.write {
+                                Cr3Write::NoPcid(val) => {
+                                    expect_eq!(target.arch_table_phys().0 as u64, u64::from(val));
+                                }
+                                Cr3Write::Pcid(_) => {
+                                    expect_true!(false, "expected non-PCID CR3 write");
+                                }
+                            }
+                        }
+                    }
+                    None => match snap.write {
+                        Cr3Write::NoPcid(val) => {
+                            expect_eq!(root_page_table_phys().0 as u64, u64::from(val));
+                        }
+                        Cr3Write::Pcid(_) => {
+                            expect_true!(false, "expected non-PCID kernel CR3 write");
+                        }
+                    },
+                }
+                expect_eq!(expected_a_after, rec.a_active_after);
+                expect_eq!(expected_b_after, rec.b_active_after);
+            });
+
+        expect_true!(verify_transition(
+            captured.rec_1,
+            1,
+            cpu_bit,
+            0,
+            Some(&aspace_a),
+            false,
+            cpu_bit,
+            0,
+        ));
+        expect_true!(captured.a_accessed_after_1);
+        // On user-to-user switches, both old and new aspaces must have `cpu_bit` set during the
+        // `CR3` write, with old cleared only after the write completes.
+        expect_true!(verify_transition(
+            captured.rec_2,
+            2,
+            cpu_bit,
+            cpu_bit,
+            Some(&aspace_b),
+            false,
+            0,
+            cpu_bit,
+        ));
+        expect_true!(verify_transition(
+            captured.rec_3,
+            3,
+            cpu_bit,
+            cpu_bit,
+            Some(&aspace_a),
+            true,
+            cpu_bit,
+            0,
+        ));
+        #[cfg(not(debug_assertions))]
+        {
+            expect_eq!(3usize, captured.same_user_rec.write_count);
+            expect_true!(captured.same_user_rec.snap.is_none());
+            expect_eq!(cpu_bit, captured.same_user_rec.a_active_after);
+            expect_eq!(0u32, captured.same_user_rec.b_active_after);
+        }
+        expect_true!(verify_transition(captured.rec_4, 4, cpu_bit, 0, None, false, 0, 0));
+        #[cfg(not(debug_assertions))]
+        {
+            expect_eq!(4usize, captured.same_kernel_rec.write_count);
+            expect_true!(captured.same_kernel_rec.snap.is_none());
+            expect_eq!(0u32, captured.same_kernel_rec.a_active_after);
+            expect_eq!(0u32, captured.same_kernel_rec.b_active_after);
+        }
+
+        destroy_b.cancel();
+        // SAFETY: `aspace_b` is stack-local, never published or loaded into hardware `CR3`,
+        // inactive (`active_cpus == 0` from the clear after `captured`), empty, and has no
+        // concurrent operations.
+        expect_ok!(unsafe { aspace_b.destroy() });
+        destroy_a.cancel();
+        // SAFETY: `aspace_a` is stack-local, never published or loaded into hardware `CR3`,
+        // inactive (`active_cpus == 0` from the clear after `captured`), empty, and has no
+        // concurrent operations.
+        expect_ok!(unsafe { aspace_a.destroy() });
     }
 
     /// Verifies `NptPolicy` flags/PAT/split and shared `NptPolicy`/`EptPolicy` GPA bounds.

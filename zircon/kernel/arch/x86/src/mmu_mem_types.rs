@@ -234,7 +234,10 @@ unsafe fn pat_sync_task(context: &PatSyncTaskContext) {
 
     // Step 7: If the PGE flag wasn't set, flush the TLB via CR3
     if !pge_was_set {
-        // SAFETY: Reloading the current CR3 value at CPL 0 flushes non-global TLB entries.
+        // SAFETY: Caller guarantees CPL 0 with interrupts disabled. `x86_get_cr3()` returns the
+        // currently active valid `CR3` encoding for the current `CR4.PCIDE` mode (whose live
+        // kernel-aliasing PML4 remains active and whose bit 63 / `NOFLUSH` reads as 0 per Intel
+        // SDM Vol. 3A Section 4.10.4.1), so reloading it flushes non-global TLB entries.
         unsafe { x86_set_cr3(x86_get_cr3()) };
     }
 
@@ -293,7 +296,10 @@ unsafe fn pat_sync_task(context: &PatSyncTaskContext) {
     unsafe { write_msr(X86_MSR_IA32_MTRR_DEF_TYPE, mtrr_def) };
 
     // Step 11: Flush all cache and the TLB again
-    // SAFETY: Flushes caches (`wbinvd`) and reloads CR3 at CPL 0.
+    // SAFETY: Caller guarantees CPL 0 with interrupts disabled. `wbinvd` flushes caches, and
+    // `x86_get_cr3()` returns the currently active valid `CR3` encoding for the current
+    // `CR4.PCIDE` mode (with live kernel-aliasing PML4 and bit 63 / `NOFLUSH` clear per Intel SDM
+    // Vol. 3A Section 4.10.4.1), so reloading it flushes non-global TLB entries.
     unsafe {
         wbinvd();
         x86_set_cr3(x86_get_cr3());
