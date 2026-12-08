@@ -31,6 +31,7 @@ mod vm_cow_pages_rs {
     use crate::vm::vm_object_paged::VmObjectPaged;
     use crate::vm::vm_page_list::VmPageSpliceList;
     use core::mem::MaybeUninit;
+    use core::num::NonZeroUsize;
     use core::ptr;
     use pin_init::{stack_pin_init, stack_try_pin_init};
     use unittest::{assert_ok, expect_eq, expect_err, expect_false, expect_true, unwrap_ok};
@@ -444,11 +445,19 @@ mod vm_cow_pages_rs {
         // delayed-reuse free bypasses `PAGE_CACHE`.
         macro_rules! prepare_page_cache_slot {
             ($held:ident) => {{
-                // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
-                let avail = unwrap_ok!(unsafe { PAGE_CACHE.alloc(1, $held.as_mut()) });
-                if avail == PAGE_CACHE.reserve_pages() {
-                    // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
-                    let _ = unwrap_ok!(unsafe { PAGE_CACHE.alloc(1, $held.as_mut()) });
+                // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
+                // non-interrupt, blockable `Running` context (no locks or current
+                // `Thread`/`SchedulerState` refs held); `CpuCacheGuard` is private to `page_cache`.
+                assert_ok!(unsafe { PAGE_CACHE.alloc(NonZeroUsize::MIN, $held.as_mut()) });
+                // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
+                // non-interrupt, blockable `Running` context (no locks or current
+                // `Thread`/`SchedulerState` refs held); `CpuCacheGuard` is private to `page_cache`.
+                if unsafe { PAGE_CACHE.available_pages() } == PAGE_CACHE.reserve_pages() {
+                    // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
+                    // non-interrupt, blockable `Running` context (no locks or current
+                    // `Thread`/`SchedulerState` refs held); `CpuCacheGuard` is private to
+                    // `page_cache`.
+                    assert_ok!(unsafe { PAGE_CACHE.alloc(NonZeroUsize::MIN, $held.as_mut()) });
                 }
             }};
         }
@@ -460,7 +469,6 @@ mod vm_cow_pages_rs {
                 let cow = vmo.cow_pages();
                 stack_pin_init!(let held = PageList::new());
                 prepare_page_cache_slot!(held);
-                stack_pin_init!(let empty = PageList::new());
                 stack_pin_init!(let freed_list = ScopedPageFreedList::new());
                 {
                     ksync::lock!(let guard = LockedPtr::new(cow));
@@ -479,14 +487,20 @@ mod vm_cow_pages_rs {
                 }
                 let (before, after) = {
                     let _preempt_disable = AutoPreemptDisabler::new();
-                    // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
-                    let before = unwrap_ok!(unsafe { PAGE_CACHE.alloc(0, empty.as_mut()) });
+                    // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
+                    // non-interrupt thread context with preemption already disabled by
+                    // `AutoPreemptDisabler` (so the internal guard does not flush); `CpuCacheGuard`
+                    // is private to `page_cache`.
+                    let before = unsafe { PAGE_CACHE.available_pages() };
                     // SAFETY: `freed_list` started empty (`ScopedPageFreedList::new()`) and was
                     // populated solely by `release_owned_pages_locked` from `cow`'s anonymous
                     // hierarchy above.
                     unsafe { freed_list.as_mut().free_pages(cow) };
-                    // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
-                    let after = unwrap_ok!(unsafe { PAGE_CACHE.alloc(0, empty.as_mut()) });
+                    // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
+                    // non-interrupt thread context with preemption already disabled by
+                    // `AutoPreemptDisabler` (so the internal guard does not flush); `CpuCacheGuard`
+                    // is private to `page_cache`.
+                    let after = unsafe { PAGE_CACHE.available_pages() };
                     (before, after)
                 };
                 expect_eq!(after, if pin { before } else { before + 1 });
@@ -501,7 +515,6 @@ mod vm_cow_pages_rs {
                 let cow = vmo.cow_pages();
                 stack_pin_init!(let held = PageList::new());
                 prepare_page_cache_slot!(held);
-                stack_pin_init!(let empty = PageList::new());
                 let mut preempt_disable = AutoPreemptDisabler::new_deferred();
                 let before;
                 {
@@ -533,11 +546,17 @@ mod vm_cow_pages_rs {
                         expect_false!(deferred.freed_list.list.is_empty());
                     }
                     preempt_disable.disable();
-                    // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
-                    before = unwrap_ok!(unsafe { PAGE_CACHE.alloc(0, empty.as_mut()) });
+                    // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
+                    // non-interrupt thread context with preemption already disabled by
+                    // `AutoPreemptDisabler` (so the internal guard does not flush); `CpuCacheGuard`
+                    // is private to `page_cache`.
+                    before = unsafe { PAGE_CACHE.available_pages() };
                 }
-                // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
-                let after = unwrap_ok!(unsafe { PAGE_CACHE.alloc(0, empty.as_mut()) });
+                // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
+                // non-interrupt thread context with preemption already disabled by
+                // `AutoPreemptDisabler` (so the internal guard does not flush); `CpuCacheGuard` is
+                // private to `page_cache`.
+                let after = unsafe { PAGE_CACHE.available_pages() };
                 drop(preempt_disable);
                 expect_eq!(after, if pin { before } else { before + 1 });
                 expect_eq!(PmmOptDelayReuse::Default, cow.should_delay_reuse_on_free());
@@ -555,7 +574,6 @@ mod vm_cow_pages_rs {
 
                 stack_pin_init!(let held = PageList::new());
                 prepare_page_cache_slot!(held);
-                stack_pin_init!(let empty = PageList::new());
                 let mut preempt_disable = AutoPreemptDisabler::new_deferred();
                 let before;
                 {
@@ -592,11 +610,17 @@ mod vm_cow_pages_rs {
                         expect_false!(deferred.freed_list.list.is_empty());
                     }
                     preempt_disable.disable();
-                    // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
-                    before = unwrap_ok!(unsafe { PAGE_CACHE.alloc(0, empty.as_mut()) });
+                    // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
+                    // non-interrupt thread context with preemption already disabled by
+                    // `AutoPreemptDisabler` (so the internal guard does not flush); `CpuCacheGuard`
+                    // is private to `page_cache`.
+                    before = unsafe { PAGE_CACHE.available_pages() };
                 }
-                // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
-                let after = unwrap_ok!(unsafe { PAGE_CACHE.alloc(0, empty.as_mut()) });
+                // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
+                // non-interrupt thread context with preemption already disabled by
+                // `AutoPreemptDisabler` (so the internal guard does not flush); `CpuCacheGuard` is
+                // private to `page_cache`.
+                let after = unsafe { PAGE_CACHE.available_pages() };
                 drop(preempt_disable);
                 expect_eq!(after, if pin { before } else { before + 1 });
                 expect_eq!(PmmOptDelayReuse::Default, cow.should_delay_reuse_on_free());
@@ -616,7 +640,6 @@ mod vm_cow_pages_rs {
 
                 stack_pin_init!(let held = PageList::new());
                 prepare_page_cache_slot!(held);
-                stack_pin_init!(let empty = PageList::new());
                 let mut preempt_disable = AutoPreemptDisabler::new_deferred();
                 let before;
                 let _clone;
@@ -650,11 +673,17 @@ mod vm_cow_pages_rs {
                     expect_eq!(PmmOptDelayReuse::Default, cow.should_delay_reuse_on_free());
 
                     preempt_disable.disable();
-                    // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
-                    before = unwrap_ok!(unsafe { PAGE_CACHE.alloc(0, empty.as_mut()) });
+                    // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
+                    // non-interrupt thread context with preemption already disabled by
+                    // `AutoPreemptDisabler` (so the internal guard does not flush); `CpuCacheGuard`
+                    // is private to `page_cache`.
+                    before = unsafe { PAGE_CACHE.available_pages() };
                 }
-                // SAFETY: Kernel unit test runs in non-interrupt, blockable thread context.
-                let after = unwrap_ok!(unsafe { PAGE_CACHE.alloc(0, empty.as_mut()) });
+                // SAFETY: Kernel unit test runs with per-CPU/thread state initialized in
+                // non-interrupt thread context with preemption already disabled by
+                // `AutoPreemptDisabler` (so the internal guard does not flush); `CpuCacheGuard` is
+                // private to `page_cache`.
+                let after = unsafe { PAGE_CACHE.available_pages() };
                 drop(preempt_disable);
                 expect_eq!(after, if pin { before } else { before + 1 });
             }

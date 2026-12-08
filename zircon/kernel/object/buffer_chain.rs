@@ -41,6 +41,7 @@ use crate::vm::page_state::VmPageState;
 use crate::vm::physmap;
 use boot_options::BootOptions;
 use core::mem::{self, MaybeUninit, size_of};
+use core::num::NonZeroUsize;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::{cmp, slice};
@@ -277,8 +278,10 @@ impl BufferChain {
     /// Caller must satisfy [`PageCache::alloc`]'s contract after `buffer_chain_page_cache_init`.
     #[inline]
     pub unsafe fn alloc(size: usize) -> Result<NonNull<Self>, Status> {
+        static_assert!(BUFFER_CHAIN_SIZE > 0 && RAW_DATA_SIZE > 1);
         let size = size.checked_add(BUFFER_CHAIN_SIZE).ok_or(Status::OUT_OF_RANGE)?;
-        let num_buffers = size.div_ceil(RAW_DATA_SIZE);
+        // Equivalent to `size.div_ceil(RAW_DATA_SIZE)` and cannot saturate for `RAW_DATA_SIZE > 1`.
+        let num_buffers = NonZeroUsize::MIN.saturating_add((size - 1) / RAW_DATA_SIZE);
 
         // Allocate a list of pages. If `init_in_pages` fails, `temp_pages` automatically frees
         // any remaining pages back to the PMM upon drop.
@@ -321,8 +324,10 @@ impl BufferChain {
             }
         }
 
-        // SAFETY: `BufferChain::free` is called only in non-interrupt thread context where
-        // blocking is allowed (overflow frees into the PMM).
+        // SAFETY: `BufferChain::free` is called with per-CPU/thread state initialized in
+        // non-interrupt, blockable `Running` thread context (overflow frees into the PMM), holding
+        // no thread lock, local scheduler `queue_lock_`, or conflicting `Thread`/`SchedulerState`
+        // reference (`CpuCacheGuard` is private to `page_cache`).
         unsafe { page_cache().free(all_pages) };
     }
 

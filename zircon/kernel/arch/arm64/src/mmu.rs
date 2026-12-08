@@ -39,6 +39,7 @@ use crate::vm::page_state::bindings::vm_page_state;
 use crate::vm::physmap::{is_physmap_phys_addr, paddr_to_physmap, physmap_to_paddr};
 use crate::vm::pmm;
 use arch_arm64_aspace_bindings as bindings;
+use core::num::NonZeroUsize;
 use core::pin::Pin;
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
@@ -249,9 +250,11 @@ unsafe fn cache_alloc_page() -> Result<VmPagePtr, Status> {
     }
 
     stack_pin_init!(let page_list = PageList::new());
-    // SAFETY: Called from arm64 address-space mapping paths in non-interrupt thread context where
-    // blocking is allowed (never from interrupt context).
-    unsafe { PAGE_CACHE.alloc(1, page_list.as_mut()) }?;
+    // SAFETY: Called from arm64 address-space mapping paths with per-CPU/thread state initialized
+    // in non-interrupt, blockable `Running` thread context, holding no thread lock, local
+    // scheduler `queue_lock_`, or conflicting `Thread`/`SchedulerState` reference (and
+    // `CpuCacheGuard` is private to `page_cache`).
+    unsafe { PAGE_CACHE.alloc(NonZeroUsize::MIN, page_list.as_mut()) }?;
 
     let page = page_list.as_mut().list_mut().pop_front();
     debug_assert!(page.is_some());
@@ -267,8 +270,10 @@ unsafe fn cache_free_pages(list: Pin<&mut PageList>) {
         // SAFETY: Caller guarantees every page in `list` is exclusively owned and freed once.
         unsafe { pmm::free_list(list.list_mut()) };
     } else {
-        // SAFETY: Called from arm64 address-space teardown/unmap paths in non-interrupt thread
-        // context where blocking is allowed (never from interrupt context).
+        // SAFETY: Called from arm64 address-space teardown/unmap paths with per-CPU/thread state
+        // initialized in non-interrupt, blockable `Running` thread context, holding no thread
+        // lock, local scheduler `queue_lock_`, or conflicting `Thread`/`SchedulerState` reference
+        // (and `CpuCacheGuard` is private to `page_cache`).
         unsafe { PAGE_CACHE.free(list) };
     }
 }
@@ -285,8 +290,10 @@ unsafe fn cache_free_page(p: VmPagePtr) {
         // SAFETY: Caller guarantees `p` is unlinked from all other lists and exclusively owned.
         unsafe { list.as_mut().list_mut().push_back_raw(p.as_non_null()) };
 
-        // SAFETY: Called from arm64 address-space teardown/unmap paths in non-interrupt thread
-        // context where blocking is allowed (never from interrupt context).
+        // SAFETY: Called from arm64 address-space teardown/unmap paths with per-CPU/thread state
+        // initialized in non-interrupt, blockable `Running` thread context, holding no thread
+        // lock, local scheduler `queue_lock_`, or conflicting `Thread`/`SchedulerState` reference
+        // (and `CpuCacheGuard` is private to `page_cache`).
         unsafe { PAGE_CACHE.free(list) };
     }
 }

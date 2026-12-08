@@ -42,6 +42,7 @@ use core::convert::Infallible;
 use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
 use core::mem::{self, MaybeUninit};
+use core::num::NonZeroUsize;
 use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
@@ -6447,9 +6448,11 @@ impl VmCowPages {
         }
 
         stack_pin_init!(let list = PageList::new());
-        // SAFETY: `VmCowPages::cache_alloc_page` is called only in non-interrupt thread context
-        // where blocking is allowed (never from interrupt context).
-        unsafe { PAGE_CACHE.allocate(1, alloc_flags, list.as_mut()) }?;
+        // SAFETY: `VmCowPages::cache_alloc_page` is called with per-CPU/thread state initialized
+        // in non-interrupt, blockable `Running` thread context, holding no thread lock, local
+        // scheduler `queue_lock_`, or conflicting `Thread`/`SchedulerState` reference (and
+        // `CpuCacheGuard` is private to `page_cache`).
+        unsafe { PAGE_CACHE.allocate(NonZeroUsize::MIN, alloc_flags, list.as_mut()) }?;
 
         let page = list.as_mut().list_mut().pop_front();
         debug_assert!(page.is_some());
@@ -6479,8 +6482,10 @@ impl VmCowPages {
         // SAFETY: The caller guarantees `list` contains valid, exclusively owned, non-loaned
         // allocated PMM pages that are not in any page queue.
         stack_pin_init!(let page_list = unsafe { PageList::from_list(list) });
-        // SAFETY: `VmCowPages::cache_free_list` is called only in non-interrupt thread context
-        // where blocking is allowed (never from interrupt context).
+        // SAFETY: `VmCowPages::cache_free_list` is called with per-CPU/thread state initialized in
+        // non-interrupt, blockable `Running` thread context, holding no thread lock, local
+        // scheduler `queue_lock_`, or conflicting `Thread`/`SchedulerState` reference (or with an
+        // outer preemption-disable guard held; `CpuCacheGuard` is private to `page_cache`).
         unsafe { PAGE_CACHE.free(page_list) };
     }
 
@@ -6501,8 +6506,10 @@ impl VmCowPages {
         stack_pin_init!(let list = PageList::new());
         // SAFETY: The caller guarantees `page` is not in any list.
         unsafe { list.as_mut().list_mut().push_back_raw(page.as_non_null()) };
-        // SAFETY: `VmCowPages::cache_free_page` is called only in non-interrupt thread context
-        // where blocking is allowed (never from interrupt context).
+        // SAFETY: `VmCowPages::cache_free_page` is called with per-CPU/thread state initialized in
+        // non-interrupt, blockable `Running` thread context, holding no thread lock, local
+        // scheduler `queue_lock_`, or conflicting `Thread`/`SchedulerState` reference (or with an
+        // outer preemption-disable guard held; `CpuCacheGuard` is private to `page_cache`).
         unsafe { PAGE_CACHE.free(list) };
     }
 
