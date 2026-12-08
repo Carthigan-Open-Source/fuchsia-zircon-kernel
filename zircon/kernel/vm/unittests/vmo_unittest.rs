@@ -5370,7 +5370,7 @@ mod vmo_rs {
         expect_eq!(PmmOptDelayReuse::Yes, c_cow.should_delay_reuse_on_free());
     }
 
-    /// Tests that TakePages and SupplyPages handle a spurious parent content marker.
+    /// Tests that `take_pages` and `supply_pages` handle a spurious parent content marker.
     #[test]
     fn vmo_take_pages_spurious_parent_content_test() {
         let _scanner_disable = AutoVmScannerDisable::new();

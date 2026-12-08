@@ -14,7 +14,6 @@
 
 #include <kernel/ffi.h>
 #include <vm/page_source.h>
-#include <vm/vm_page_list.h>
 
 #include "vm/vm_object_paged.h"
 
@@ -36,14 +35,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_commit_range(VmObjectPaged* vm
 FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_commit_range_pinned(VmObjectPaged* vmo,
                                                                       uint64_t offset, uint64_t len,
                                                                       bool write);
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_take_pages(VmObjectPaged* vmo, uint64_t offset,
-                                                             uint64_t len, VmPageSpliceList* pages);
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_supply_pages(VmObjectPaged* vmo, uint64_t offset,
-                                                               uint64_t len,
-                                                               VmPageSpliceList* pages,
-                                                               SupplyOptions options);
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_dirty_pages(VmObjectPaged* vmo, uint64_t offset,
-                                                              uint64_t len);
 void cpp_vm_object_paged_dump(const VmObjectPaged* vmo, uint32_t depth, bool verbose);
 FFI_ALWAYS_INLINE VmObject* cpp_vm_object_paged_create_clone(
     VmObjectPaged* vmo, Resizability resizable, SnapshotType snapshot_type, uint64_t offset,

@@ -15,7 +15,6 @@
 #include <kernel/ffi.h>
 #include <kernel/mutex.h>
 #include <ktl/optional.h>
-#include <vm/anonymous_page_request.h>
 #include <vm/vm_constants.h>
 
 // At the high level the goal of the objects here is to
@@ -46,7 +45,7 @@
 //  # As an optional path, if the PageRequest was not Waited on for some reason, the PageRequest
 //    will also inform the PageSource that this request is no longer needed and can be canceled.
 // For the other side, while the Wait is happening some other thread will
-//  * Call a VMO operation, such as VmObjectPaged::SupplyPages
+//  * Call a VMO operation, such as `VmObjectPaged::supply_pages`
 //  * VMO will perform the operation, and then let the PageSource know by the corresponding
 //    interface method, such as `PageSource::on_pages_supplied`.
 //  * PageSource will update request tracking, and notify any PageRequests that were waiting and can
@@ -61,6 +60,7 @@
 // page_source.rs). The C++ classes below are shells that forward to the Rust implementation.
 // PageProvider is a Rust trait and has no C++ counterpart.
 
+class AnonymousPageRequest;
 class PageRequest;
 class PageSource;
 class LazyPageRequest;
@@ -145,7 +145,7 @@ void rust_multi_page_request_cancel_requests(MultiPageRequest* req);
 //      forwards the request to PageProvider::SendAsyncRequest.
 //   3) The caller waits for the request with PageRequest::Wait.
 //   4) At some point, whatever is backing the PageProvider provides pages
-//      to the vm object (e.g. with VmObjectPaged::SupplyPages).
+//      to the vm object (e.g. with `VmObjectPaged::supply_pages`).
 //   5) The vm object calls `PageSource::on_pages_supplied`, which signals
 //      any PageRequests that have been fulfilled.
 //   6) The caller wakes up and queries the vm object again, by which

@@ -6862,7 +6862,7 @@ impl VmCowPages {
     /// * If `self` has `PageSourceType::Contiguous` whose provider is attached and initialized,
     ///   the current thread must hold `page_source.paged_vmo_lock()`.
     #[inline]
-    pub unsafe fn free_pages(&self, pages: Pin<&mut VmPageDoublyLinkedList>) {
+    pub(super) unsafe fn free_pages(&self, pages: Pin<&mut VmPageDoublyLinkedList>) {
         // SAFETY: Ownership by `self` implies ownership within `self`'s hierarchy, and all other
         // preconditions of `free_pages_with_delay_reuse` match this function's `# Safety`.
         unsafe { self.free_pages_with_delay_reuse(pages, self.should_delay_reuse_on_free()) };
@@ -8369,21 +8369,6 @@ unsafe extern "C" fn rust_vm_cow_pages_should_delay_reuse_on_free(
 
 /// # Safety
 ///
-/// * `this` must point to a valid `VmCowPages`.
-/// * `pages` must contain allocated pages conceptually owned by `this` that are not in any page
-///   queue.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_free_pages(
-    this: &VmCowPages,
-    pages: Pin<&mut VmPageDoublyLinkedList>,
-) {
-    // SAFETY: Caller guarantees `pages` contains allocated pages owned by `this` that are not in
-    // any page queue.
-    unsafe { this.free_pages(pages) };
-}
-
-/// # Safety
-///
 /// * `list` must point to valid, aligned, uninitialized storage for `ScopedPageFreedList`.
 /// * The storage must not be moved, copied, or reused until `rust_scoped_page_freed_list_destroy`
 ///   has returned.
@@ -8907,118 +8892,6 @@ unsafe extern "C" fn rust_vm_cow_pages_commit_range_locked(
         unsafe { cow.commit_range_locked(&mut token, range, deferred, page_request) };
     committed_len.write(len);
     status
-}
-
-/// Takes pages in `range` from `cow` into `pages` starting at `splice_offset`, writing the number
-/// of bytes processed to `taken_len`.
-///
-/// Acquires `cow.lock()`, so `cow.lock()` must not be held by the caller. `page_request` must
-/// not hold an active request.
-///
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages` that remains `LifeCycle::Alive` for the duration of
-///   the call and is not a hidden node.
-/// * This acquires `DeferredOps::new(cow)` (which may acquire the root page source's
-///   `paged_vmo_lock`), `cow.lock()`, and the lock of each ancestor of `cow` in turn, and dropping
-///   its `DeferredOps` can acquire the lock of `cow` again and the locks of other nodes in `cow`'s
-///   hierarchy. The caller must be in a blockable thread context with no spinlocks held and no
-///   active `ChainLockTransaction`, and must not hold `cow.lock()`, the lock of any other
-///   `VmCowPages`, or (if `cow.root_has_page_source()`) the root page source's `paged_vmo_lock`.
-/// * `range` must be page-aligned.
-/// * `pages` must point to a valid, pinned `VmPageSpliceList` that is initialized, not yet
-///   finalized, and of length `splice_offset + range.len`.
-/// * `taken_len` must be valid for writes.
-/// * `page_request` must point to a valid, pinned `MultiPageRequest`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_take_pages(
-    cow: &VmCowPages,
-    range: VmCowRange,
-    splice_offset: u64,
-    pages: Pin<&mut VmPageSpliceList>,
-    taken_len: &mut MaybeUninit<u64>,
-    page_request: Pin<&MultiPageRequest>,
-) -> Result<(), Status> {
-    // SAFETY: Per `# Safety`, `range` is page-aligned, the lifecycle and lock-acquisition
-    // preconditions of `VmCowPages::take_pages` hold, and `pages` is initialized, not yet
-    // finalized, and of length `splice_offset + range.len`.
-    let (status, len) = unsafe { cow.take_pages(range, splice_offset, pages, page_request) };
-    taken_len.write(len);
-    status
-}
-
-/// Preprocesses `pages` for supply to `cow`.
-///
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages`.
-/// * `pages` must point to a valid, pinned `VmPageSpliceList`.
-/// * Every clause of the `# Safety` of [`VmCowPages::process_pages_for_supply`] must hold for `cow`
-///   and `pages`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_process_pages_for_supply(
-    cow: &VmCowPages,
-    pages: Pin<&mut VmPageSpliceList>,
-) -> Result<(), Status> {
-    // SAFETY: The caller upholds `process_pages_for_supply`'s preconditions.
-    unsafe { cow.process_pages_for_supply(pages) }
-}
-
-/// Supplies `pages` into `range` of `cow`.
-///
-/// # Safety
-///
-/// * `cow` must point to a valid `VmCowPages`, and the caller must hold `cow.lock()` exclusively
-///   with no conflicting Rust borrow of the state it guards live.
-/// * `pages` must point to a valid, pinned `VmPageSpliceList`, `deferred` to a valid, pinned
-///   `DeferredOps`, and `page_request` must be null or point to a valid, pinned `MultiPageRequest`.
-/// * `options` must be a valid `SupplyOptions` discriminant.
-/// * Every clause of the `# Safety` of [`VmCowPages::supply_pages_locked`] other than the one about
-///   `token` must hold for `cow`, `range`, `pages`, `options` and `deferred`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_supply_pages_locked(
-    cow: &VmCowPages,
-    range: VmCowRange,
-    pages: Pin<&mut VmPageSpliceList>,
-    options: SupplyOptions,
-    deferred: Pin<&mut DeferredOps<'_>>,
-    page_request: Option<Pin<&MultiPageRequest>>,
-) -> Result<(), Status> {
-    // SAFETY: Per `# Safety`, the caller holds `cow.lock()` with no conflicting borrow live.
-    let mut token = unsafe { LockToken::new() };
-    // SAFETY: `token` was created just above for `cow.lock()`, which the caller holds, so it
-    // witnesses ownership of `cow`'s own lock. Per `# Safety` the other clauses of
-    // `supply_pages_locked` hold.
-    unsafe { cow.supply_pages_locked(&mut token, range, pages, options, deferred, page_request) }
-}
-
-/// Marks pages in `range` of `cow` dirty.
-///
-/// Acquires `cow.lock()`, so `cow.lock()` must not be held by the caller.
-///
-/// # Safety
-///
-/// * `range` must be page-aligned.
-/// * `cow` must point to a valid `VmCowPages` that remains `LifeCycle::Alive` for the duration of
-///   the call and is not a hidden node.
-/// * This acquires `DeferredOps::new(cow)` (`paged_vmo_lock`) and `cow.lock()`. The caller must
-///   not hold `paged_vmo_lock`, `cow.lock()`, or any other `VmCowPages` lock, and must be in a
-///   blockable thread context with no spinlocks held and no active `ChainLockTransaction`.
-/// * `alloc_list` must point to a valid, pinned `VmPageDoublyLinkedList` whose pages (if any) are
-///   valid, exclusively owned `VmPage`s in the `ALLOC` state, in no page queue and in no list other
-///   than `alloc_list`, with each page's physical frame writable in the physmap with no other
-///   access during the call.
-/// * `page_request` must point to a valid `AnonymousPageRequest` that no other code accesses for
-///   the duration of the call.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_dirty_pages(
-    cow: &VmCowPages,
-    range: VmCowRange,
-    alloc_list: Pin<&mut VmPageDoublyLinkedList>,
-    page_request: &mut AnonymousPageRequest,
-) -> Result<(), Status> {
-    // SAFETY: The caller upholds `dirty_pages`'s preconditions.
-    unsafe { cow.dirty_pages(range, alloc_list, page_request) }
 }
 
 /// Replaces any loaned pages in `range` of `cow` with non-loaned pages, writing the prefix length

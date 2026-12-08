@@ -1093,7 +1093,13 @@ impl VmCowPages {
     ///   `VmCowPages`.
     /// * The caller must be in ordinary blocking thread context with no chain-lock transaction
     ///   active (and no locks held if `self` has a page source).
-    pub unsafe fn process_pages_for_supply(
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On `Ok(())`, if `self` has a page source, `pages` holds no compressed references. On any
+    /// return, each page put in `pages` in place of a reference is a freshly initialized
+    /// `OBJECT`-state page in no page queue or list, owned by its one slot of `pages`.
+    pub(in crate::vm) unsafe fn process_pages_for_supply(
         &self,
         mut pages: Pin<&mut VmPageSpliceList>,
     ) -> Result<(), Status> {
@@ -1181,14 +1187,13 @@ impl VmCowPages {
     /// * No reference into `self.page_list` may be live across the call, and this must not be
     ///   called from a callback of a raw traversal of `self.page_list` (see
     ///   [`Self::begin_add_page_locked`]).
-    pub unsafe fn supply_pages_locked(
+    pub(in crate::vm) unsafe fn supply_pages_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
         range: VmCowRange,
         mut pages: Pin<&mut VmPageSpliceList>,
         options: SupplyOptions,
         mut deferred: Pin<&mut DeferredOps<'_>>,
-        _page_request: Option<Pin<&MultiPageRequest>>,
     ) -> Result<(), Status> {
         self.assert_canary();
         debug_assert!(self.lock_is_held());
@@ -1714,7 +1719,14 @@ impl VmCowPages {
     ///   the `ALLOC` state that are in no page queue and in no list other than `alloc_list`, and
     ///   each page's physical frame must be writable in the physmap with no other access during the
     ///   call.
-    pub unsafe fn dirty_pages(
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// On return, `alloc_list` holds only valid, exclusively owned, non-loaned `ALLOC`-state pages
+    /// that are in no page queue and in no other list. Nothing is added to `alloc_list` when `self`
+    /// is `PageSourceType::Contiguous`.
+    #[inline(never)]
+    pub(in crate::vm) unsafe fn dirty_pages(
         &self,
         range: VmCowRange,
         mut alloc_list: Pin<&mut VmPageDoublyLinkedList>,

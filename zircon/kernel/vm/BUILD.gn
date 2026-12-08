@@ -12,7 +12,6 @@ source_set("vm") {
   public_deps = [ ":headers" ]
 
   sources = [
-    "anonymous_page_request.cc",
     "compression.cc",
     "pmm_node.cc",
     "vm_address_region_ffi.cc",
@@ -386,29 +385,6 @@ kernel_bindgen_crate("attribution-bindings") {
   ]
 }
 
-kernel_bindgen_crate("anonymous-page-request-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/anonymous_page_request.h" ]
-  non_rust_deps = [ ":vm" ]
-  cpp = true
-
-  notice_year = 2026
-  type_allowlist = [ "AnonymousPageRequest" ]
-  type_blocklist = [ "vm_page_t" ]
-  function_blocklist = [ "AnonymousPageRequest_.*" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [ ":page-bindings" ]
-
-  # anonymous_page_request.rs asserts that its AnonymousPageRequest matches the
-  # layout of this binding, so check the binding against the C++ layout.
-  layout_tests = true
-
-  raw_lines = [
-    "#![no_std]",
-    "use page_bindings::vm_page_t;",
-  ]
-}
-
 kernel_bindgen_crate("page-source-bindings") {
   visibility = [ ":*" ]
   headers = [ "include/vm/page_source.h" ]
@@ -472,21 +448,14 @@ kernel_bindgen_crate("vm-page-list-bindings") {
     "VmPageListBtreeConstCursor",
     "VmPageListBtreeCursor",
     "VmPageListBtreeUtilization",
-    "VmPageSpliceList",
   ]
   opaque_types = [
     "VmPageListBtree",
     "VmPageListBtreeConstCursor",
     "VmPageListBtreeCursor",
-    "VmPageSpliceList",
   ]
-  function_blocklist = [ "VmPageSpliceList_.*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   raw_lines = [ "#![no_std]" ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
 }
 
 kernel_bindgen_crate("vm-object-bindings") {
@@ -515,7 +484,6 @@ kernel_bindgen_crate("vm-object-bindings") {
   type_allowlist = [
     "Resizability",
     "SnapshotType",
-    "SupplyOptions",
     "VmDeferredDeleter",
     "VmMappingObserver_State",
     "VmMappingObserverState",
@@ -543,7 +511,6 @@ kernel_bindgen_crate("vm-object-bindings") {
   rustified_enum = [
     "Resizability",
     "SnapshotType",
-    "SupplyOptions",
     "VmObject_ChildType",
     "VmObject_RangeChangeOp",
   ]
@@ -593,21 +560,16 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
     "cpp_vm_object_paged_create_contiguous",
     "cpp_vm_object_paged_create_external",
     "cpp_vm_object_paged_create_from_wired_pages",
-    "cpp_vm_object_paged_dirty_pages",
     "cpp_vm_object_paged_dump",
     "cpp_vm_object_paged_free",
-    "cpp_vm_object_paged_supply_pages",
-    "cpp_vm_object_paged_take_pages",
   ]
   type_allowlist = [ "VmObjectPaged" ]
   type_blocklist = [
     "PageSource",
     "Resizability",
     "SnapshotType",
-    "SupplyOptions",
     "VmObject",
     "VmObjectPaged_.*",
-    "VmPageSpliceList",
     "zx_status_t",
   ]
 
@@ -631,15 +593,13 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
   deps = [
     ":page-source-bindings",
     ":vm-object-bindings",
-    ":vm-page-list-bindings",
     "//sdk/rust/zx-types",
   ]
 
   raw_lines = [
     "#![no_std]",
     "use page_source_bindings::PageSource;",
-    "use vm_object_bindings::{Resizability, SnapshotType, SupplyOptions, VmObject};",
-    "use vm_page_list_bindings::VmPageSpliceList;",
+    "use vm_object_bindings::{Resizability, SnapshotType, VmObject};",
     "use zx_types::zx_status_t;",
   ]
 }
@@ -830,7 +790,6 @@ kernel_rust_mod("vm-rs") {
   ]
 
   deps = [
-    ":anonymous-page-request-bindings",
     ":arch-vm-aspace-bindings",
     ":attribution-bindings",
     ":compression-bindings",

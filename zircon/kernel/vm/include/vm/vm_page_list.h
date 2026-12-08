@@ -25,7 +25,6 @@
 #include <vm/vm_constants.h>
 
 class VmPageList;
-class VmPageSpliceList;
 
 // RAII helper for representing content in a page list node. This supports being in one of five
 // states
@@ -978,60 +977,6 @@ class VmPageList final {
 
   using NodeList = btree::BTree<uint64_t, VmPlnOwner>;
   NodeList list_;
-};
-
-// Class which holds the list of vm_page structs removed from a VmPageList
-// by `VmPageSpliceList::add_pages_from`. The list includes information about uncommitted pages
-// and markers. Every splice list is expected to go through the following series of states:
-// 1. The splice list is created.
-// 2. List is Initialized with the desired range.
-// 3. Pages are added to the splice list.
-// 4. The list is finalized, meaning that it can no longer be modified by `insert`.
-// 5. Pages are then removed from the list on the Rust side (`pop`, or
-//    `remove_pages_and_iterate_gaps`). Once all the pages are removed, the list is considered
-//    "processed".
-// 6. The list is then considered `Processed` and can be destroyed.
-//
-// NOTE: The Rust `VmPageSpliceList` in vm_page_list.rs is a `#[repr(C)]` mirror of this class. The
-// out-of-line destructor forwards to it, and the inline members below operate directly on instances
-// created on either side, so the order and types of the data members, and the values of the
-// `State` enumerators, must be kept in sync between the two.
-class VmPageSpliceList final {
- public:
-  VmPageSpliceList() = default;
-  ~VmPageSpliceList();
-
-  // Initialize the list with the given range. Can only be done once, and must be done before
-  // providing pages.
-  void Initialize(uint64_t length) {
-    DEBUG_ASSERT(IsEmpty() && state_ == State::Constructed);
-    length_ = length;
-    state_ = State::Initialized;
-  }
-
-  // Returns true if this list is empty.
-  bool IsEmpty() const { return page_list_.IsEmpty(); }
-
-  DISALLOW_COPY_AND_ASSIGN_ALLOW_MOVE(VmPageSpliceList);
-
- private:
-  uint64_t length_ = 0;
-  // Only the Rust side reads and writes this.
-  [[maybe_unused]] uint64_t pos_ = 0;
-
-  // States used to represent the life cycle of the VmPageSpliceList, as per the comment at the
-  // declaration.
-  enum class State : uint8_t {
-    Constructed,
-    Initialized,
-    Finalized,
-    Processed,
-  };
-  State state_ = State::Constructed;
-
-  VmPageList page_list_;
-
-  friend VmPageList;
 };
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_PAGE_LIST_H_

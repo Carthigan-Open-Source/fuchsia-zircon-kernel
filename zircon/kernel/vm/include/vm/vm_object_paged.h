@@ -196,22 +196,6 @@ class VmObjectPaged final : private VmObject {
     return CommitRangeInternal(offset, len, /*pin=*/true, write);
   }
 
-  // Removes the pages from this vmo in the range [offset, offset + len) and returns
-  // them in pages.  This vmo must be a paged vmo with no parent, and it cannot have any
-  // pinned pages in the source range. |offset| and |len| must be page aligned.
-  zx_status_t TakePages(uint64_t offset, uint64_t len, VmPageSpliceList* pages);
-
-  // Supplies this vmo with pages for the range [offset, offset + len). If this vmo
-  // already has pages in the target range, the |options| field will dictate what happens:
-  // If options is SupplyOptions::TransferData, the pages in the target range will be overwritten,
-  // Otherwise, the corresponding pages in |pages| will be freed.
-  // |offset| and |len| must be page aligned.
-  zx_status_t SupplyPages(uint64_t offset, uint64_t len, VmPageSpliceList* pages,
-                          SupplyOptions options);
-
-  // Dirties pages in the vmo in the range [offset, offset + len).
-  zx_status_t DirtyPages(uint64_t offset, uint64_t len);
-
   void Dump(uint depth, bool verbose) const {
     Guard<CriticalMutex> guard{lock()};
     DumpLocked(depth, verbose);

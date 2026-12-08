@@ -61,24 +61,6 @@ FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_commit_range_pinned(VmObjectPa
   return vmo->CommitRangePinned(offset, len, write);
 }
 
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_take_pages(VmObjectPaged* vmo, uint64_t offset,
-                                                             uint64_t len,
-                                                             VmPageSpliceList* pages) {
-  return vmo->TakePages(offset, len, pages);
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_supply_pages(VmObjectPaged* vmo, uint64_t offset,
-                                                               uint64_t len,
-                                                               VmPageSpliceList* pages,
-                                                               SupplyOptions options) {
-  return vmo->SupplyPages(offset, len, pages, options);
-}
-
-FFI_ALWAYS_INLINE zx_status_t cpp_vm_object_paged_dirty_pages(VmObjectPaged* vmo, uint64_t offset,
-                                                              uint64_t len) {
-  return vmo->DirtyPages(offset, len);
-}
-
 FFI_ALWAYS_INLINE void cpp_vm_object_paged_dump(const VmObjectPaged* vmo, uint32_t depth,
                                                 bool verbose) {
   vmo->Dump(depth, verbose);

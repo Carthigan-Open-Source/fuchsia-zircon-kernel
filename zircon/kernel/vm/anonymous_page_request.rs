@@ -11,12 +11,10 @@ use crate::vm::page::VmPagePtr;
 use crate::vm::pmm_node::PmmOptDelayReuse;
 use crate::vm::vm::oom_ktrace_duration;
 use crate::vm::{pmm, scanner};
-use anonymous_page_request_bindings as bindings;
 use core::mem::DropGuard;
 use core::sync::atomic::{AtomicBool, Ordering};
 use debug::dprintf;
 use zx_status::Status;
-use zx_types::zx_status_t;
 
 /// Atomic token used to ensure that only one thread performs the informational dump so that in the
 /// scenario of many threads all reaching the timeout at the same time there is not a rush of spam.
@@ -35,24 +33,6 @@ pub struct AnonymousPageRequest {
     // `wait_for_single_page_allocation` and owned exclusively by `self`.
     page: Option<VmPagePtr>,
 }
-
-// Compile-time layout assertions against the C++ AnonymousPageRequest type via bindgen.
-zr::static_assert!(
-    core::mem::size_of::<AnonymousPageRequest>()
-        == core::mem::size_of::<bindings::AnonymousPageRequest>()
-);
-zr::static_assert!(
-    core::mem::align_of::<AnonymousPageRequest>()
-        == core::mem::align_of::<bindings::AnonymousPageRequest>()
-);
-zr::static_assert!(
-    core::mem::offset_of!(AnonymousPageRequest, active)
-        == core::mem::offset_of!(bindings::AnonymousPageRequest, active_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(AnonymousPageRequest, page)
-        == core::mem::offset_of!(bindings::AnonymousPageRequest, page_)
-);
 
 impl Drop for AnonymousPageRequest {
     fn drop(&mut self) {
@@ -202,25 +182,6 @@ impl AnonymousPageRequest {
         // `wait_for_single_page_allocation`, and `take_page()` transfers ownership to us.
         unsafe { pmm::node().free_page(page, PmmOptDelayReuse::Default) };
     }
-}
-
-/// Forwards `AnonymousPageRequest::Allocate`.
-// SAFETY: The symbol name is prefixed with `rust_anonymous_page_request_` and does not collide
-// with any other symbol in the kernel.
-#[unsafe(no_mangle)]
-extern "C" fn rust_anonymous_page_request_allocate(
-    req: &mut AnonymousPageRequest,
-    suspendable: bool,
-) -> zx_status_t {
-    Status::result_into_raw(req.allocate(suspendable))
-}
-
-/// Forwards `AnonymousPageRequest::FreePage`.
-// SAFETY: The symbol name is prefixed with `rust_anonymous_page_request_` and does not collide
-// with any other symbol in the kernel.
-#[unsafe(no_mangle)]
-extern "C" fn rust_anonymous_page_request_free_page(req: &mut AnonymousPageRequest) {
-    req.free_page();
 }
 
 /// Unit tests for `AnonymousPageRequest`.

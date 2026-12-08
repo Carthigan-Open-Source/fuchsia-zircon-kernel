@@ -68,7 +68,13 @@ pub enum CacheOpType {
 }
 
 /// Argument that specifies the context in which we are supplying pages.
-pub type SupplyOptions = bindings::SupplyOptions;
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupplyOptions {
+    PagerSupply,
+    TransferData,
+    PhysicalPageProvider,
+}
 
 bitflags! {
     #[repr(transparent)]
@@ -342,6 +348,30 @@ pub trait VmObjectInterface: sealed::Sealed {
     /// `SupplyOptions::TransferData`, the pages in the target range will be overwritten;
     /// otherwise, the corresponding pages in `pages` will be freed.
     /// `offset` and `len` must be page aligned.
+    /// May block on user pager requests and must be called without locks held.
+    ///
+    /// # Panics
+    ///
+    /// `VmObjectPaged`'s implementation panics, for a non-empty range of a non-contiguous VMO, if
+    /// `options` is `SupplyOptions::PhysicalPageProvider`, if `offset` or `len` is not page
+    /// aligned, or if `pages` is not finalized, at position 0 and of length `len`.
+    ///
+    /// # Preconditions
+    ///
+    /// The caller must meet these. The asserts in `VmObjectPaged`'s implementation check the first
+    /// three.
+    ///
+    /// - `options` is not `SupplyOptions::PhysicalPageProvider`.
+    /// - `offset` and `len` are page-aligned.
+    /// - `pages` is finalized, at position 0, and of length `len`.
+    /// - Each page in `pages` is an `OBJECT`-state page owned by its one slot and in no queue or
+    ///   list, and each reference in it is a live, non-temporary compressed reference of
+    ///   `pmm::node()`'s `VmCompression`, owned by its one slot, as `take_pages` leaves them.
+    ///   Known to be potentially soundness-relevant and not yet enforced by the type system
+    ///   (TODO(https://fxbug.dev/594818488)).
+    /// - The caller is in blockable thread context, with no spinlocks held, no active
+    ///   `ChainLockTransaction` and no locks held. Known to be potentially soundness-relevant and
+    ///   not yet enforced by the type system (TODO(https://fxbug.dev/594818488)).
     fn supply_pages(
         &self,
         _offset: u64,

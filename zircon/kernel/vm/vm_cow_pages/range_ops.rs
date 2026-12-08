@@ -1913,7 +1913,13 @@ impl VmCowPages {
     /// * `pages` must be initialized and not yet finalized, and its length must be
     ///   `splice_offset + range.len`. The pages taken are bounded by the length of `pages`, while
     ///   the bounds check, the pin check and the unmap here cover only `range`.
-    pub unsafe fn take_pages(
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// The returned length is page-aligned and at most `range.len`. On `Err(Status::SHOULD_WAIT)`,
+    /// `pages` is left initialized and not finalized.
+    #[inline(never)]
+    pub(in crate::vm) unsafe fn take_pages(
         &self,
         range: VmCowRange,
         splice_offset: u64,

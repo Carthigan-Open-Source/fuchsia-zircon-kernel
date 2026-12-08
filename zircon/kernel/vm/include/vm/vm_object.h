@@ -63,13 +63,6 @@ enum class SnapshotType : uint8_t {
   OnWrite,
 };
 
-// Argument that specifies the context in which we are supplying pages.
-enum class SupplyOptions : uint8_t {
-  PagerSupply,
-  TransferData,
-  PhysicalPageProvider,
-};
-
 namespace internal {
 struct ChildListTag {};
 }  // namespace internal

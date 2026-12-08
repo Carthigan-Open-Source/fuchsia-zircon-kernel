@@ -86,12 +86,3 @@ bool VmPageList::HasNoPageRefOrMarker() const {
 bool VmPageList::IsOffsetInInterval(uint64_t offset) const {
   return rust_vm_page_list_is_offset_in_interval(this, offset);
 }
-
-// Trampoline into the Rust VmPageSpliceList implementation, which likewise shares the layout of
-// the C++ class, so `this` is passed through directly. Its contract is documented at its
-// definition in vm_page_list.rs.
-extern "C" {
-void rust_vm_page_splice_list_destroy(VmPageSpliceList* list);
-}  // extern "C"
-
-VmPageSpliceList::~VmPageSpliceList() { rust_vm_page_splice_list_destroy(this); }

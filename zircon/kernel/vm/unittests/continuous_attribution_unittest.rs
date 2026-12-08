@@ -1060,7 +1060,7 @@ mod tests {
         expect_eq!(1u32, parent_cow.debug_get_populated_slots_count());
     }
 
-    /// Test that TakePages decrements the populated slots count for the content it removes.
+    /// Test that `take_pages` decrements the populated slots count for the content it removes.
     #[test]
     fn take_pages() {
         if should_skip_no_feature!() {
@@ -1083,7 +1083,7 @@ mod tests {
         expect_eq!(0u32, vmo_cow.debug_get_populated_slots_count());
     }
 
-    /// Test that TakePages decrements the populated slots count when there is a parent.
+    /// Test that `take_pages` decrements the populated slots count when there is a parent.
     #[test]
     fn take_pages_parent() {
         if should_skip_no_feature!() {
@@ -1091,7 +1091,7 @@ mod tests {
         }
 
         // This is a separate test from take_pages because it triggers an independent branch in
-        // VmCowPages::TakePages.
+        // `VmCowPages::take_pages`.
 
         let _disable_scanner = AutoVmScannerDisable::new();
 
@@ -1120,7 +1120,7 @@ mod tests {
         expect_eq!(0u32, a_cow.debug_get_populated_slots_count());
     }
 
-    /// Test that TakePages handles a spurious parent content marker transferred to a child.
+    /// Test that `take_pages` handles a spurious parent content marker transferred to a child.
     #[test]
     fn take_pages_spurious_parent_content() {
         if should_skip_no_feature!() {

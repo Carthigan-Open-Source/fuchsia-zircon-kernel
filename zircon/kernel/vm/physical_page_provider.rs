@@ -640,7 +640,6 @@ impl PhysicalPageProvider {
                                 splice_list.as_mut(),
                                 SupplyOptions::PhysicalPageProvider,
                                 deferred.as_mut(),
-                                None,
                             )
                         };
                         if let Err(supply_result) = supply_result {

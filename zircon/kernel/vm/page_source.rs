@@ -927,7 +927,7 @@ type RequestTree = WavlTree<u64, NonNull<PageRequest>>;
 ///      forwards the request to `PageProvider::send_async_request`.
 ///   3) The caller waits for the request with `PageRequest::wait`.
 ///   4) At some point, whatever is backing the PageProvider provides pages
-///      to the vm object (e.g. with VmObjectPaged::SupplyPages).
+///      to the vm object (e.g. with `VmObjectPaged::supply_pages`).
 ///   5) The vm object calls `PageSource::on_pages_supplied`, which signals
 ///      any PageRequests that have been fulfilled.
 ///   6) The caller wakes up and queries the vm object again, by which

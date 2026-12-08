@@ -603,7 +603,6 @@ mod vm_cow_pages_rs {
                                 pages.as_mut(),
                                 SupplyOptions::TransferData,
                                 deferred.as_mut(),
-                                None,
                             )
                         });
                         expect_eq!(deferred.freed_list.delay_reuse, pin);

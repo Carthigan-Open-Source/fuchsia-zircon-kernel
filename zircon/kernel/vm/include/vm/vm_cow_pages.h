@@ -76,9 +76,6 @@ struct VmCowRange {
   bool is_empty() const { return len == 0; }
   bool is_page_aligned() const { return IsPageRounded(offset) && IsPageRounded(len); }
 
-  VmCowRange TrimmedFromStart(uint64_t amount) const {
-    return VmCowRange(offset + amount, len - amount);
-  }
   // Returns the minimal range that covers both |this| and |other|. If these ranges are disjoint
   // then the returned range will be larger than combined length of |this| and |other| in order to
   // span both using a single range.
@@ -317,39 +314,6 @@ class VmCowPages final : public fbl::RefCountedUpgradeable<VmCowPages> {
 
   VmObjectPaged* get_paged_backlink_locked() const TA_REQ(lock()) { return paged_ref_; }
 
-  // See VmObjectPaged::TakePages
-  //
-  // May return ZX_ERR_SHOULD_WAIT if the |page_request| is filled out and needs waiting on. In this
-  // case |taken_len| might be populated with a value less than |len|.
-  //
-  // |taken_len| is always filled with the amount of |len| that has been processed to allow for
-  // gradual progress of calls. Will always be equal to |len| if ZX_OK is returned. Similarly the
-  // |splice_offset| indicates the base offset in |pages| where the content should be inserted.
-  zx_status_t TakePages(VmCowRange range, uint64_t splice_offset, VmPageSpliceList* pages,
-                        uint64_t* taken_len, MultiPageRequest* page_request) TA_EXCL(lock());
-
-  // Pre-process a VmPageSpliceList for supply.
-  //
-  // If there is a page source, references are converted to pages. When allocating pages from
-  // references, ZX_ERR_SHOULD_WAIT can be returned which is managed by this function.
-  // TODO(sagebarred): handle InitializeVmPage from PhysicalPageProvider here.
-  zx_status_t ProcessPagesForSupply(VmPageSpliceList* pages) TA_EXCL(lock());
-
-  // See VmObjectPaged::SupplyPages
-  //
-  // Should never return ZX_ERR_SHOULD_WAIT, waiting on page requests is managed by
-  // ProcessPagesForSupply.
-  zx_status_t SupplyPagesLocked(VmCowRange range, VmPageSpliceList* pages, SupplyOptions options,
-                                DeferredOps& deferred, MultiPageRequest* page_request)
-      TA_REQ(lock());
-
-  // See VmObjectPaged::DirtyPages. |page_request| is required to support delayed PMM allocations;
-  // if ZX_ERR_SHOULD_WAIT is returned the caller should wait on |page_request|. |alloc_list| will
-  // hold any pages that were allocated but not used in case of delayed PMM allocations, so that it
-  // can be reused across multiple successive calls whilst ensuring forward progress.
-  zx_status_t DirtyPages(VmCowRange range, VmPageDoublyLinkedList* alloc_list,
-                         AnonymousPageRequest* page_request) TA_EXCL(lock());
-
   // Tries to prepare the range [offset, offset + len) for writing by marking pages dirty or
   // verifying that they are already dirty. It is possible for only some or none of the pages in the
   // range to be dirtied at the end of this call. |dirty_len_out| will return the (page-aligned)
@@ -500,18 +464,6 @@ class VmCowPages final : public fbl::RefCountedUpgradeable<VmCowPages> {
   // paged_ref_ and no children), iteratively transitioning any newly unreachable ancestors. Used by
   // VmObjectPaged when it unlinks the paged_ref_, prior to dropping the RefPtr.
   void MaybeDeadTransition();
-
-  // Helper to free |pages| to the PMM. This function will also try to invoke FreePages() on the
-  // backing page source if it supports it. Given the allowance of freeing pages from any object in
-  // the hierarchy, but the page source only being on the root, it is a requirement (and checked on
-  // clone creation), that if a page source is handling free then it may not have CoW children.
-  // There is also an equivalent assumption that if the page source is handling free, then the page
-  // source will be supplying all the pages and this object must never allocate directly from the
-  // PMM.
-  //
-  // Callers should avoid calling pmm_free() directly from inside VmCowPages, and instead should use
-  // this helper.
-  void FreePages(VmPageDoublyLinkedList* pages);
 
   // Returns an appropriate PmmOptDelayReuse value for use when freeing pages from this object.
   PmmOptDelayReuse should_delay_reuse_on_free() const;
@@ -1109,7 +1061,6 @@ vm_page_t* rust_vm_cow_pages_debug_get_page(const VmCowPages* cow, uint64_t offs
 bool rust_vm_cow_pages_debug_is_high_memory_priority(const VmCowPages* cow);
 uint32_t rust_vm_cow_pages_debug_get_populated_slots_count(const VmCowPages* cow);
 PmmOptDelayReuse rust_vm_cow_pages_should_delay_reuse_on_free(const VmCowPages* cow);
-void rust_vm_cow_pages_free_pages(VmCowPages* cow, VmPageDoublyLinkedList* pages);
 void rust_vm_cow_pages_initialize_vm_page(vm_page_t* page);
 void rust_vm_cow_pages_deferred_ops_init(VmCowPages::DeferredOps* ops, VmCowPages* cow);
 void rust_vm_cow_pages_deferred_ops_destroy(VmCowPages::DeferredOps* ops);
@@ -1149,17 +1100,6 @@ zx_status_t rust_vm_cow_pages_commit_range_locked(VmCowPages* cow, VmCowRange ra
                                                   VmCowPages::DeferredOps* deferred,
                                                   uint64_t* committed_len,
                                                   MultiPageRequest* page_request);
-zx_status_t rust_vm_cow_pages_take_pages(VmCowPages* cow, VmCowRange range, uint64_t splice_offset,
-                                         VmPageSpliceList* pages, uint64_t* taken_len,
-                                         MultiPageRequest* page_request);
-zx_status_t rust_vm_cow_pages_process_pages_for_supply(VmCowPages* cow, VmPageSpliceList* pages);
-zx_status_t rust_vm_cow_pages_supply_pages_locked(VmCowPages* cow, VmCowRange range,
-                                                  VmPageSpliceList* pages, SupplyOptions options,
-                                                  VmCowPages::DeferredOps* deferred,
-                                                  MultiPageRequest* page_request);
-zx_status_t rust_vm_cow_pages_dirty_pages(VmCowPages* cow, VmCowRange range,
-                                          VmPageDoublyLinkedList* alloc_list,
-                                          AnonymousPageRequest* page_request);
 zx_status_t rust_vm_cow_pages_replace_pages_with_non_loaned_locked(
     VmCowPages* cow, VmCowRange range, VmCowPages::DeferredOps* deferred,
     AnonymousPageRequest* page_request, uint64_t* non_loaned_len);
@@ -1296,9 +1236,6 @@ inline uint32_t VmCowPages::DebugGetPopulatedSlotsCount() const {
 inline PmmOptDelayReuse VmCowPages::should_delay_reuse_on_free() const {
   return rust_vm_cow_pages_should_delay_reuse_on_free(this);
 }
-inline void VmCowPages::FreePages(VmPageDoublyLinkedList* pages) {
-  rust_vm_cow_pages_free_pages(this, pages);
-}
 inline VmCowPages::DeferredOps::DeferredOps(VmCowPages* self) {
   DEBUG_ASSERT(self);
   rust_vm_cow_pages_deferred_ops_init(this, self);
@@ -1371,27 +1308,6 @@ inline zx_status_t VmCowPages::CommitRangeLocked(VmCowRange range, DeferredOps& 
                                                  MultiPageRequest& page_request) {
   return rust_vm_cow_pages_commit_range_locked(this, range, &deferred, committed_len,
                                                &page_request);
-}
-inline zx_status_t VmCowPages::TakePages(VmCowRange range, uint64_t splice_offset,
-                                         VmPageSpliceList* pages, uint64_t* taken_len,
-                                         MultiPageRequest* page_request) {
-  DEBUG_ASSERT(page_request);
-  return rust_vm_cow_pages_take_pages(this, range, splice_offset, pages, taken_len, page_request);
-}
-inline zx_status_t VmCowPages::ProcessPagesForSupply(VmPageSpliceList* pages) {
-  return rust_vm_cow_pages_process_pages_for_supply(this, pages);
-}
-inline zx_status_t VmCowPages::SupplyPagesLocked(VmCowRange range, VmPageSpliceList* pages,
-                                                 SupplyOptions options, DeferredOps& deferred,
-                                                 MultiPageRequest* page_request) {
-  return rust_vm_cow_pages_supply_pages_locked(this, range, pages, options, &deferred,
-                                               page_request);
-}
-inline zx_status_t VmCowPages::DirtyPages(VmCowRange range, VmPageDoublyLinkedList* alloc_list,
-                                          AnonymousPageRequest* page_request) {
-  DEBUG_ASSERT(alloc_list);
-  DEBUG_ASSERT(page_request);
-  return rust_vm_cow_pages_dirty_pages(this, range, alloc_list, page_request);
 }
 inline zx_status_t VmCowPages::ReplacePagesWithNonLoanedLocked(VmCowRange range,
                                                                DeferredOps& deferred,

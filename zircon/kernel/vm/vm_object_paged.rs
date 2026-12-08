@@ -4,10 +4,11 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use super::anonymous_page_request::AnonymousPageRequest;
 use super::arch_vm_aspace::{ARCH_MMU_FLAG_CACHED, ArchMmuFlags, ArchVmICacheConsistencyManager};
 use super::attribution::AttributionCounts;
 use super::fault;
-use super::page::VmPagePtr;
+use super::page::{VmPageDoublyLinkedList, VmPagePtr};
 use super::page_source::{MultiPageRequest, PageSource};
 use super::physical_page_borrowing_config::PhysicalPageBorrowingConfig;
 use super::physmap::paddr_to_physmap_mut;
@@ -33,7 +34,7 @@ use crate::kernel::types::PAddr;
 use crate::ksync_kernel::{CriticalMutexOrderedPolicy, TrackedCriticalMutex};
 use crate::user_copy::{UserInIovec, UserInPtr, UserOutIovec, UserOutPtr};
 use core::convert::Infallible;
-use core::mem::{MaybeUninit, align_of, offset_of, size_of};
+use core::mem::{DropGuard, MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -863,6 +864,9 @@ impl VmObjectPaged {
         options: u32,
         size: u64,
     ) -> Result<RefPtr<VmObjectPaged>, Status> {
+        // Only user pagers create external VMOs. `supply_pages` relies on this: a VMO that is not
+        // contiguous never has a physical page provider as its page source.
+        assert!(src.properties().is_user_pager);
         let mut status = 0;
         let src_raw = RefPtr::into_raw(src).cast_mut().cast();
         // SAFETY: `src_raw` transfers ownership of one `PageSource` reference count to C++, and
@@ -2596,39 +2600,150 @@ impl VmObjectInterface for VmObjectPaged {
         Ok(state.first_paddr)
     }
 
+    #[inline(never)]
     fn take_pages(
         &self,
         offset: u64,
         len: u64,
-        pages: Pin<&mut VmPageSpliceList>,
+        mut pages: Pin<&mut VmPageSpliceList>,
     ) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and `pages.as_raw()` points to
-        // a live `VmPageSpliceList`.
-        let status = unsafe {
-            bindings::cpp_vm_object_paged_take_pages(self.as_raw(), offset, len, pages.as_raw())
+        self.vmo.assert_canary();
+
+        // TODO: Check that the region is locked once locking is implemented
+        if self.is_contiguous() {
+            core::hint::cold_path();
+            return Err(Status::NOT_SUPPORTED);
+        }
+
+        let Some(mut range) = self.get_cow_range(offset, len) else {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
         };
-        Status::ok(status)
+        if !range.is_empty() && !range.is_page_aligned() {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // Initialize the splice list to the right size.
+        pages.as_mut().initialize(range.len);
+        if range.is_empty() {
+            return Ok(());
+        }
+        let mut splice_offset = 0u64;
+
+        stack_pin_init!(let page_request = MultiPageRequest::new());
+        // A single exit, so that the drop of `page_request` is emitted once.
+        'take: {
+            while !range.is_empty() {
+                // SAFETY: `range` is page-aligned (checked above), and stays so, as each call
+                // returns a page-aligned length of at most `range.len` (the Safety-usable invariant
+                // of `VmCowPages::take_pages`). `self.cow_pages` is a non-hidden `VmCowPages` in
+                // `LifeCycle::Alive`, as `self` is not being destroyed. `initialize` above asserted
+                // that `pages` was constructed and empty, and left it initialized, not finalized
+                // and of length `range.len`, and every iteration keeps that length equal to
+                // `splice_offset + range.len`. A call that returns `Err(Status::SHOULD_WAIT)`
+                // leaves `pages` not finalized (same invariant), and any other result ends the
+                // loop.
+                let (status, taken_len) = unsafe {
+                    self.cow_pages.take_pages(
+                        range,
+                        splice_offset,
+                        pages.as_mut(),
+                        page_request.as_ref(),
+                    )
+                };
+                if status != Err(Status::SHOULD_WAIT) && status.is_err() {
+                    break 'take status;
+                }
+                // We would only have failed to take anything if status was not `Ok(())`, which in
+                // this case would be `Err(Status::SHOULD_WAIT)` as that is the only error we can
+                // reach here with.
+                debug_assert!(taken_len > 0 || status == Err(Status::SHOULD_WAIT));
+                // We should have taken the entire range requested if the status was `Ok(())`.
+                debug_assert!(status.is_err() || taken_len == range.len);
+                // We should not have taken any more than the requested range.
+                debug_assert!(taken_len <= range.len);
+
+                splice_offset += taken_len;
+
+                // Record the completed portion.
+                range = range.trimmed_from_start(taken_len);
+
+                if status == Err(Status::SHOULD_WAIT) {
+                    core::hint::cold_path();
+                    if let Err(status) = page_request.as_ref().wait(true) {
+                        break 'take Err(status);
+                    }
+                }
+            }
+            Ok(())
+        }
     }
 
+    /// See [`VmObjectInterface::supply_pages`], whose `# Preconditions` the caller must meet.
     fn supply_pages(
         &self,
         offset: u64,
         len: u64,
-        pages: Pin<&mut VmPageSpliceList>,
+        mut pages: Pin<&mut VmPageSpliceList>,
         options: SupplyOptions,
     ) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`, and `pages.as_raw()` points to
-        // a live `VmPageSpliceList`.
-        let status = unsafe {
-            bindings::cpp_vm_object_paged_supply_pages(
-                self.as_raw(),
-                offset,
-                len,
-                pages.as_raw(),
-                options,
-            )
+        self.vmo.assert_canary();
+
+        // We need this check here instead of in `supply_pages_locked`, as we do use that
+        // function to provide pages to contiguous VMOs as well.
+        if self.is_contiguous() {
+            core::hint::cold_path();
+            return Err(Status::NOT_SUPPORTED);
+        }
+        let Some(range) = self.get_cow_range(offset, len) else {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
         };
-        Status::ok(status)
+
+        if range.is_empty() {
+            return Ok(());
+        }
+        // `supply_pages_locked` requires these, and nothing else checks them here. Both callers,
+        // zx_pager_supply_pages and zx_vmo_transfer_data, check alignment and fill `pages` with
+        // `take_pages`, so the asserts cannot fail.
+        assert!(options != SupplyOptions::PhysicalPageProvider);
+        assert!(range.is_page_aligned());
+        assert!(pages.is_finalized() && pages.position() == 0 && pages.length() == len);
+
+        // Pre-process pages, which includes converting any references to real pages if necessary.
+        // Forward progress is guaranteed as pages in the `VmPageSpliceList` aren't tracked in page
+        // queues, and can't be compressed back into references.
+        // SAFETY: Per the `# Preconditions` of `VmObjectInterface::supply_pages`, each reference
+        // in `pages` is a live, non-temporary compressed reference of `pmm::node()`'s
+        // `VmCompression`, owned by its one slot, and the caller is in blockable thread context
+        // with no active `ChainLockTransaction` and no locks held.
+        unsafe { self.cow_pages.process_pages_for_supply(pages.as_mut()) }?;
+
+        stack_pin_init!(let deferred = self.make_deferred_ops());
+        ksync::lock!(let mut guard = self.lock_ordered());
+        // SAFETY: `guard` holds `self`'s own VMO lock, which is `self.cow_pages`'s lock.
+        // `self.cow_pages` is not hidden, and it is not contiguous, as `self` is not (checked
+        // above). `deferred` was constructed for it. `range` is page-aligned, `options` is
+        // `PagerSupply` or `TransferData`, and `pages` is finalized at position 0 with length
+        // `len` (asserted above), and `range.len` is `len`. Per the `# Preconditions` of
+        // `VmObjectInterface::supply_pages`, each page in `pages` is an `OBJECT`-state page owned
+        // by its one slot and in no queue or list, which meets the contract of `free_page`, and
+        // each reference is a live, non-temporary compressed reference of `pmm::node()`'s
+        // `VmCompression`, owned by its one slot. Each page `process_pages_for_supply` put in place
+        // of a reference is such a page too (its Safety-usable invariant). If `self.cow_pages` has
+        // a page source, `process_pages_for_supply` returned `Ok(())` and so left no references
+        // (its Safety-usable invariant). This function took `self`'s lock itself and holds no
+        // reference into `self.cow_pages`'s page list.
+        unsafe {
+            self.cow_pages.supply_pages_locked(
+                guard.as_mut().token_mut(),
+                range,
+                pages,
+                options,
+                deferred.as_mut(),
+            )
+        }
     }
 
     fn fail_page_requests(
@@ -2648,11 +2763,56 @@ impl VmObjectInterface for VmObjectPaged {
         Err(Status::OUT_OF_RANGE)
     }
 
+    #[inline(never)]
     fn dirty_pages(&self, offset: u64, len: u64) -> Result<(), Status> {
-        // SAFETY: `self.as_raw()` points to a live `VmObjectPaged`.
-        let status =
-            unsafe { bindings::cpp_vm_object_paged_dirty_pages(self.as_raw(), offset, len) };
-        Status::ok(status)
+        let Some(cow_range) = self.get_cow_range(offset, len) else {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        };
+        if !cow_range.is_page_aligned() {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+
+        // It is possible to encounter delayed PMM allocations, which requires waiting on
+        // `page_request`.
+        let mut page_request = AnonymousPageRequest::new();
+
+        // Initialize a list of allocated pages that `dirty_pages` will allocate any new pages into
+        // before inserting them in the VMO. Allocated pages can therefore be shared across multiple
+        // calls to `dirty_pages`. Instead of having to allocate and free pages in case
+        // `dirty_pages` cannot successfully dirty the entire range atomically, we can just hold on
+        // to the allocated pages and use them for the next call. This ensures that we are making
+        // forward progress with each successive call to `dirty_pages`.
+        stack_pin_init!(let alloc_list = VmPageDoublyLinkedList::new());
+        let mut alloc_list = DropGuard::new(alloc_list, |alloc_list| {
+            if !alloc_list.is_empty() {
+                core::hint::cold_path();
+                // SAFETY: Only `self.cow_pages.dirty_pages` adds pages to `alloc_list`, and per
+                // its Safety-usable invariant it leaves there only valid, exclusively owned,
+                // non-loaned `ALLOC`-state pages in no page queue and no other list, and adds
+                // nothing when `self.cow_pages` is `Contiguous`.
+                unsafe { self.cow_pages.free_pages(alloc_list) };
+            }
+        });
+        loop {
+            // SAFETY: `self.cow_pages` is a non-hidden `VmCowPages` in `LifeCycle::Alive`, as
+            // `self` is not being destroyed. `cow_range` is page aligned (checked above).
+            // `alloc_list` is empty on the first call, and after each call holds only valid,
+            // exclusively owned, non-loaned `ALLOC`-state pages in no page queue and no other list
+            // (the Safety-usable invariant of `VmCowPages::dirty_pages`). They are not otherwise
+            // accessed, so their physmap frames are writable with no other access during the
+            // call.
+            match unsafe {
+                self.cow_pages.dirty_pages(cow_range, alloc_list.as_mut(), &mut page_request)
+            } {
+                Ok(()) => return Ok(()),
+                // If the wait was successful, loop around and try the call again, which will
+                // re-validate any state that might have changed when the lock was dropped.
+                Err(Status::SHOULD_WAIT) => page_request.allocate(true)?,
+                Err(status) => return Err(status),
+            }
+        }
     }
 
     fn enumerate_dirty_ranges_raw(
