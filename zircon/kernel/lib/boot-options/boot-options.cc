@@ -12,11 +12,12 @@
 #include <zircon/compiler.h>
 
 #include <algorithm>
+#include <type_traits>
 
 #ifdef _KERNEL
+#include <string-file.h>
+
 #include <kernel/ffi.h>
-#else
-#define FFI_ALWAYS_INLINE
 #endif
 
 namespace {
@@ -570,20 +571,21 @@ void BootOptions::PrintValue(const X86WallclockType& value, FILE* out) {
 
 #endif  // __x86_64__
 
-extern "C" {
-
 #ifdef _KERNEL
+extern "C" {
 // TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
 FFI_ALWAYS_INLINE const BootOptions* cpp_boot_options_get() { return &BootOptions::Get(); }
+
+void cpp_boot_options_init_default(ffi::Uninitialized<BootOptions>* opts) {
+  static_assert(std::is_trivially_destructible_v<BootOptions>);
+  static_assert(alignof(ffi::Uninitialized<BootOptions>) >= alignof(BootOptions));
+  opts->Initialize();
+}
+
+size_t cpp_boot_options_show(const BootOptions* opts, bool defaults, char* buffer, size_t size) {
+  StringFile file({buffer, size});
+  opts->Show(defaults, &file);
+  return file.used_region().size();
+}
+}
 #endif
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE int cpp_boot_options_show_key(const BootOptions* opts, const char* ptr,
-                                                size_t len) {
-  // An empty Rust string gives a dangling pointer, which is not to be touched.
-  return opts->Show(len == 0 ? std::string_view{} : std::string_view{ptr, len});
-}
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE void cpp_boot_options_show_all(const BootOptions* opts) { opts->Show(); }
-}

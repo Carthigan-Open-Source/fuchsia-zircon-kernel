@@ -7,8 +7,11 @@
 //! Boot options console commands (`showopt`).
 
 use core::ffi::c_int;
+use core::fmt::Write as _;
+use core::slice;
 
 use boot_options::BootOptions;
+use debug::KernelConsoleWriter;
 
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
 
@@ -22,16 +25,28 @@ unsafe extern "C" fn show(argc: c_int, argv: *const CmdArgs, _flags: u32) -> c_i
     }
     // SAFETY: `argc > 0` and `argv` is non-null; caller guarantees `argv` is valid for `argc`
     // elements.
-    let argv = unsafe { core::slice::from_raw_parts(argv, argc as usize) };
-    if argc > 1 {
-        let mut result: c_int = 0;
-        for arg in &argv[1..] {
-            result |= BootOptions::get().show_key(arg.as_str());
-        }
-        return result;
-    }
+    let argv = unsafe { slice::from_raw_parts(argv, argc as usize) };
+    let mut out = KernelConsoleWriter;
 
-    BootOptions::get().show();
+    // Only the options whose names begin with the prefix are shown, which is
+    // all of them if no prefix is given.
+    let prefix = match argv {
+        [_] => "",
+        [_, prefix] => prefix.as_str(),
+        _ => {
+            let _ = writeln!(out, "usage: showopt [<prefix>]");
+            let _ = writeln!(
+                out,
+                "Shows the options whose names begin with <prefix>, or all if omitted."
+            );
+            return -1;
+        }
+    };
+    BootOptions::get().for_each_option(&mut |name, value, default| {
+        if name.starts_with(prefix) {
+            let _ = writeln!(out, "{name}={value} (default {name}={default})");
+        }
+    });
     0
 }
 

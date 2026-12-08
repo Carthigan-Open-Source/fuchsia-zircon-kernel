@@ -6,9 +6,9 @@
 
 #include <lib/boot-options/boot-options.h>
 #include <lib/fasttime/internal/abi.h>
-#include <lib/userabi/userboot.h>
 #include <lib/userabi/vdso-constants.h>
 #include <stddef.h>
+#include <stdio.h>
 
 static_assert(sizeof(FILE) == 16 && alignof(FILE) == 8);
 static_assert(sizeof(vdso_constants) == 56 && alignof(vdso_constants) == 8);
@@ -41,13 +41,3 @@ static_assert(offsetof(fasttime::internal::TimeValues, _padding) == 43);
 // vdso.rs mirrors this as TIME_VALUES_VMO_NAME.
 static_assert(sizeof(kTimeValuesVmoName) == sizeof("time_values") &&
               __builtin_memcmp(kTimeValuesVmoName, "time_values", sizeof("time_values")) == 0);
-
-extern "C" {
-
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-
-FFI_ALWAYS_INLINE void cpp_boot_options_show(bool defaults, FILE* out) {
-  BootOptions::Get().Show(defaults, out);
-}
-
-}  // extern "C"

@@ -20,15 +20,40 @@
 
 #include "types.h"
 
+#ifdef _KERNEL
+#include <kernel/ffi.h>
+#endif
+
 struct BootOptions;
 
 extern "C" {
 #ifdef _KERNEL
+// Returns the global instance. Used by the Rust `BootOptions::get()`
+// (//zircon/kernel/lib/boot-options/src/lib.rs).
+//
+// TODO(https://fxbug.dev/576429247): Remove once the global instance is
+// defined in Rust.
 const BootOptions* cpp_boot_options_get();
-#endif
 
-int cpp_boot_options_show_key(const BootOptions* opts, const char* ptr, size_t len);
-void cpp_boot_options_show_all(const BootOptions* opts);
+// The rest are for testing the Rust BootOptions against this one, and are used
+// only by //zircon/kernel/tests/boot_options_tests.rs.
+
+// Constructs a default BootOptions at `opts`. Used to check that the Rust
+// defaults match.
+//
+// TODO(https://fxbug.dev/576429247): Remove once the C++ defaults (i.e., the
+// .inc files) are deleted.
+void cpp_boot_options_init_default(ffi::Uninitialized<BootOptions>* opts);
+
+// Writes out what BootOptions::Show() does to the given buffer, truncating if
+// need be and leaving room for a NUL terminator. Returns the number of bytes
+// written. Used to check that the Rust `for_each_option()` gives the same
+// names, values, and defaults.
+//
+// TODO(https://fxbug.dev/576429247): Remove once BootOptions::Show() is
+// deleted.
+size_t cpp_boot_options_show(const BootOptions* opts, bool defaults, char* buffer, size_t size);
+#endif
 }
 
 struct BootOptions {

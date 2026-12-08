@@ -6,7 +6,6 @@
 
 pub mod elf;
 pub mod resource;
-pub mod userabi_ffi;
 pub mod vdso;
 
 pub use elf::{HandoffEnd, HandoffEndElf};
@@ -32,6 +31,7 @@ use crate::vm::vm_object_paged::VmObjectPaged;
 use boot_options::BootOptions;
 use core::cmp::min;
 use core::ffi::{c_char, c_int, c_void};
+use core::fmt::{self, Write as _};
 use core::marker::PhantomData;
 use core::ops::Deref;
 use core::ptr::from_mut;
@@ -43,7 +43,6 @@ use elf::{initial_stack_pointer, map_handoff_elf};
 use fbl::{RefPtr, Vector};
 use page::SIZE as PAGE_SIZE;
 use resource::get_resource_handle;
-use userabi_ffi::boot_options_show;
 use zr::{defer, slice_from_raw_parts_mut};
 use zx_status::Status;
 #[cfg(target_arch = "x86_64")]
@@ -110,6 +109,12 @@ impl VmoBuffer {
 
     fn stream_size(&self) -> usize {
         self.offset
+    }
+}
+
+impl fmt::Write for VmoBuffer {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if self.write(s.as_bytes()) < 0 { Err(fmt::Error) } else { Ok(()) }
     }
 }
 
@@ -367,8 +372,10 @@ fn bootstrap_vmos(
     // Boot options
     {
         let mut boot_options = VmoBuffer::new()?;
-        let boot_options_file = File::new(&mut boot_options);
-        boot_options_show(/*defaults=*/ false, &boot_options_file);
+        BootOptions::get().for_each_option(&mut |name, value, _default| {
+            // A failure to write is of no consequence.
+            let _ = writeln!(boot_options, "{name}={value}");
+        });
         let _ = boot_options.vmo().set_name(BOOT_OPTIONS_VMO_NAME);
         let boot_options_handle =
             get_vmo_handle(Some(boot_options.vmo()), false, boot_options.stream_size() as u64)?;

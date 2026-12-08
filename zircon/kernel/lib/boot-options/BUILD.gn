@@ -205,9 +205,8 @@ if (toolchain_environment == "kernel") {
     sources = [ "console.rs" ]
     deps = [
       ":boot-options-rs",
-      "//src/lib/kalloc",
-      "//src/lib/kprint",
       "//zircon/kernel/lib/console:console_rs",
+      "//zircon/kernel/lib/debug",
     ]
   }
 }

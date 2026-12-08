@@ -24,8 +24,6 @@ pub use arm64::*;
 pub use types::*;
 pub use x86::*;
 
-use core::ffi::{c_char, c_int};
-
 use boot_options_bindings as bindings;
 use boot_options_macro::{boot_options, check_cpp_layout};
 
@@ -1533,26 +1531,6 @@ unsafe extern "C" {
     /// never modified for the lifetime of the kernel.
     #[cfg(feature = "kernel")]
     fn cpp_boot_options_get() -> *const BootOptions;
-
-    /// Prints the current value and default of the option named by the `len`
-    /// bytes at `ptr`, returning zero if there is such an option and a
-    /// negative value otherwise.
-    ///
-    /// # Safety
-    ///
-    /// `opts` must point to a valid `BootOptions`, which is only read and not
-    /// retained. `ptr` must be valid for reads of `len` bytes, and is ignored
-    /// if `len` is zero; the bytes are not retained.
-    fn cpp_boot_options_show_key(opts: *const BootOptions, ptr: *const c_char, len: usize)
-    -> c_int;
-
-    /// Prints all options and their current values.
-    ///
-    /// # Safety
-    ///
-    /// `opts` must point to a valid `BootOptions`, which is only read and not
-    /// retained.
-    fn cpp_boot_options_show_all(opts: *const BootOptions);
 }
 
 impl BootOptions {
@@ -1569,22 +1547,6 @@ impl BootOptions {
         // a valid value of its type) that is never modified thereafter, and
         // so may be shared for `'static`.
         unsafe { cpp_boot_options_get().as_ref_unchecked() }
-    }
-
-    /// Prints the current value and defaults for the boot option named `key`.
-    pub fn show_key(&self, key: &str) -> i32 {
-        // SAFETY: `self` is a valid `BootOptions` with the layout of its C++
-        // counterpart (asserted above), which is only read and not retained.
-        // `key` is valid for reads of its length and is not retained; when
-        // empty, its (dangling) pointer is ignored.
-        unsafe { cpp_boot_options_show_key(self, key.as_ptr().cast(), key.len()) }
-    }
-
-    /// Prints all boot options and their current values.
-    pub fn show(&self) {
-        // SAFETY: `self` is a valid `BootOptions` with the layout of its C++
-        // counterpart (asserted above), which is only read and not retained.
-        unsafe { cpp_boot_options_show_all(self) };
     }
 }
 
