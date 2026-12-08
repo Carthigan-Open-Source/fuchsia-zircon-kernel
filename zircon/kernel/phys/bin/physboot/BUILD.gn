@@ -19,23 +19,23 @@ import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
 zbi_executable("physboot") {
   sources = [
     "${zircon_cpu}-before-init-memory.cc",
-    "zbi-main.cc",
+    "main.cc",
   ]
   include_dirs = [
     "//zircon/kernel/arch/$zircon_cpu/include",
     "//zircon/kernel/phys",
   ]
   deps = [
-    "../address-space",
-    "../allocation",
-    "../boot-zbi",
-    "../elf",
-    "../handoff",
-    "../handoff-prep",
-    "../kernel-package",
-    "../memory:headers",
-    "../output",
-    "../runtime",
+    "../../address-space",
+    "../../allocation",
+    "../../boot-zbi",
+    "../../elf",
+    "../../handoff",
+    "../../handoff-prep",
+    "../../kernel-package",
+    "../../memory:headers",
+    "../../output",
+    "../../runtime",
     "//sdk/lib/fit",
     "//src/lib/elfldltl",
     "//src/lib/zbitl",
@@ -55,7 +55,7 @@ zbi_executable("physboot") {
 if (is_kernel) {
   # A physboot-compatible ELF kernel depends on this.
   source_set("physboot.kernel") {
-    public_deps = [ "../handoff" ]
+    public_deps = [ "../../handoff" ]
     public_configs = [ ":physboot.kernel.config" ]
     deps = [ ":physboot.interp" ]
   }
@@ -86,8 +86,8 @@ kernel_elf_binary("physboot-hello-world-test") {
 
   deps = [
     ":physboot.kernel",
-    "../address-space:headers",
-    "../handoff",
+    "../../address-space:headers",
+    "../../handoff",
     "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/code-patching:self-test",
     "//zircon/system/ulib/uart",

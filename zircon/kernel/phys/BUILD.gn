@@ -4,7 +4,6 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/config/compiler_config.gni")
 import("//build/config/zircon/standard.gni")
 import("//build/cpp/library_headers.gni")
 import("//build/info/info.gni")
@@ -129,17 +128,6 @@ if (toolchain_environment == "kernel.phys" ||
     defines = [ "LK_DEBUGLEVEL=2" ]
   }
 
-  compiler_config("load-pic") {
-    # ZBI executables can be loaded anywhere, so they are linked at 0.
-    linker_flags = [ "-defsym=PHYS_LOAD_ADDRESS=0" ]
-  }
-
-  # The linker script for every phys_executable().
-  compiler_config("phys.ld") {
-    inputs = [ "phys.ld" ]
-    linker_flags = [ "-T" + rebase_path(inputs[0], root_build_dir) ]
-  }
-
   # This is used implicitly by phys_executable() targets,
   # including zbi_executable() targets.
   group("phys_executable.deps") {
@@ -165,20 +153,6 @@ if (toolchain_environment == "kernel.phys" ||
       "//zircon/kernel/lib/libc",
       "//zircon/system/ulib/explicit-memory",
     ]
-  }
-
-  # This is linked into the special-case phys_executable() tests that
-  # are run directly as QEMU kernels.
-  source_set("qemu-header") {
-    deps = [ ":raw-header" ]
-
-    # Like ZBI executables, those can be loaded anywhere, so they are linked at
-    # 0.
-    public_configs = [ ":load-pic" ]
-  }
-
-  source_set("raw-header") {
-    sources = [ "raw-header.S" ]
   }
 }
 

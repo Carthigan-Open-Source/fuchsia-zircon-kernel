@@ -18,27 +18,24 @@
 #include <phys/handoff/zircon-abi-spec.h>
 
 extern "C" constexpr ZirconAbiSpec kZirconAbiSpec = {
-    .machine_stack =
-        {
-            .size_bytes = 0x1000,
-            .lower_guard_size_bytes = 0x1000,
-            .upper_guard_size_bytes = 0x1000,
-        },
+    .machine_stack = {
+        .size_bytes = 0x1000,
+        .lower_guard_size_bytes = 0x1000,
+        .upper_guard_size_bytes = 0x1000,
+    },
 #if __has_feature(shadow_call_stack)
-    .shadow_call_stack =
-        {
-            .size_bytes = 0x1000,
-            .lower_guard_size_bytes = 0x1000,
-            .upper_guard_size_bytes = 0x1000,
-        },
+    .shadow_call_stack = {
+        .size_bytes = 0x1000,
+        .lower_guard_size_bytes = 0x1000,
+        .upper_guard_size_bytes = 0x1000,
+    },
 #endif
 #if __has_feature(safe_stack)
-    .unsafe_stack =
-        {
-            .size_bytes = 0x1000,
-            .lower_guard_size_bytes = 0x1000,
-            .upper_guard_size_bytes = 0x1000,
-        },
+    .unsafe_stack = {
+        .size_bytes = 0x1000,
+        .lower_guard_size_bytes = 0x1000,
+        .upper_guard_size_bytes = 0x1000,
+    },
 #endif
 
     .boot_constants{kBootConstants},

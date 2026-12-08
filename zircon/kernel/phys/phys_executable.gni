@@ -79,7 +79,7 @@ template("phys_executable") {
                                "emulator_support_aib",
                              ])
       deps += [ "//zircon/kernel/phys:phys_executable.deps" ]
-      configs += [ "//zircon/kernel/phys:phys.ld" ]
+      configs += [ "//zircon/kernel/phys/bin:phys.ld" ]
     }
 
     # This is the main target of the template, a raw binary load image file.

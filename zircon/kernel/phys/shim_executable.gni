@@ -66,5 +66,5 @@ template("shim_executable") {
 
 set_defaults("shim_executable") {
   # Shims can be loaded anywhere, so they are linked at 0.
-  configs = default_executable_configs + [ "//zircon/kernel/phys:load-pic" ]
+  configs = default_executable_configs + [ "//zircon/kernel/phys/bin:load-pic" ]
 }

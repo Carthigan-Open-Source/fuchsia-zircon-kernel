@@ -86,7 +86,7 @@ if (current_cpu != "x64") {
     {
       name = "raw"
       environment = phys_toolchain
-      deps = [ "//zircon/kernel/phys:qemu-header" ]
+      deps = [ "//zircon/kernel/phys/bin:qemu-header" ]
       timeout = qemu_short_timeout
 
       supported_environments = [ qemu_env ]
