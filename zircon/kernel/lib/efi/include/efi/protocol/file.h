@@ -67,7 +67,10 @@ typedef struct {
   uint64_t VolumeSize;
   uint64_t FreeSpace;
   uint32_t BlockSize;
-  char16_t* VolumeLabel[];
+  // Note: sizeof(efi_file_system_info) is 40 due to tail padding for 8-byte alignment, while
+  // VolumeLabel starts at offset 36. Use offsetof(efi_file_system_info, VolumeLabel) (EDK2's
+  // SIZE_OF_EFI_FILE_SYSTEM_INFO) rather than sizeof when computing buffer sizes.
+  char16_t VolumeLabel[];
 } efi_file_system_info;
 
 typedef struct efi_file_protocol {
@@ -96,7 +99,7 @@ typedef struct efi_file_protocol {
 
   efi_status (*Flush)(struct efi_file_protocol* self) EFIAPI;
 
-  efi_status (*OpenEx)(struct efi_file_protocol* self, struct efi_file_protocol* new_handle,
+  efi_status (*OpenEx)(struct efi_file_protocol* self, struct efi_file_protocol** new_handle,
                        char16_t* filename, uint64_t open_mode, uint64_t attributes,
                        efi_file_io_token* token) EFIAPI;
 

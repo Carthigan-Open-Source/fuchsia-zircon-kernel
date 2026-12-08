@@ -101,7 +101,7 @@ class StdioFileProtocol : public MockProtocolBase<StdioFileProtocol, efi_file_pr
 
   efi_status Flush() { return fflush(stdio_file_) == 0 ? EFI_SUCCESS : EFI_DEVICE_ERROR; }
 
-  efi_status OpenEx(struct efi_file_protocol* new_handle, char16_t* filename, uint64_t open_mode,
+  efi_status OpenEx(struct efi_file_protocol** new_handle, char16_t* filename, uint64_t open_mode,
                     uint64_t attributes, efi_file_io_token* token) {
     return EFI_UNSUPPORTED;
   }

@@ -83,7 +83,7 @@ typedef struct efi_serial_io_protocol {
   efi_status (*Read)(struct efi_serial_io_protocol* self, size_t* BufferSize, void* Buffer) EFIAPI;
 
   serial_io_mode* Mode;
-  const struct elf_guid* DeviceTypeGuid;  // Revision 1.1
+  const efi_guid* DeviceTypeGuid;  // Revision 1.1
 } efi_serial_io_protocol;
 
 __END_CDECLS

@@ -57,7 +57,7 @@ class MockFileProtocol : public MockProtocolBase<MockFileProtocol, efi_file_prot
   MOCK_METHOD(efi_status, Flush, ());
 
   MOCK_METHOD(efi_status, OpenEx,
-              (struct efi_file_protocol * new_handle, char16_t* filename, uint64_t open_mode,
+              (struct efi_file_protocol** new_handle, char16_t* filename, uint64_t open_mode,
                uint64_t attributes, efi_file_io_token* token));
 
   MOCK_METHOD(efi_status, ReadEx, (efi_file_io_token * token));
