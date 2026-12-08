@@ -17,6 +17,7 @@ use super::cache::{
 use super::feature::Arm64AsidWidth;
 use super::vm::is_kernel_address;
 use crate::counters;
+#[cfg(debug_assertions)]
 use crate::kernel::mp::SMP_MAX_CPUS;
 use crate::kernel::types::{PAddr, VAddr};
 use crate::ksync_kernel::TrackedCriticalMutex;
@@ -1070,7 +1071,8 @@ pub struct ArmArchVmAspace {
     /// updated by `mark_accessed`, and anywhere a mapping is installed with the AF flag set.
     accessed_since_last_check: AtomicBool,
 
-    /// Number of CPUs this aspace is currently active on.
+    /// Number of CPUs this aspace is currently active on (debug assertions only).
+    #[cfg(debug_assertions)]
     num_active_cpus: AtomicU32,
 
     /// Upper bound of the number of pages allocated to back the translation table.
@@ -2592,6 +2594,7 @@ impl ArmArchVmAspace {
             restricted_aspace: AtomicPtr::new(core::ptr::null_mut()),
             test_page_alloc_func: paf,
             accessed_since_last_check: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
             num_active_cpus: AtomicU32::new(0),
             pt_pages: AtomicUsize::new(0),
             rcu: SimpleGenerational::new(),
@@ -4034,11 +4037,14 @@ impl ArmArchVmAspace {
                         switch_ttbr();
                         switch_tcr();
                     }
-                    // `Ordering::Relaxed` is sufficient: `num_active_cpus` is only consulted by
-                    // the adjacent `debug_assert!`s, so nothing is decided from its value and
-                    // nothing is published through it.
-                    let prev = old_aspace.num_active_cpus.fetch_sub(1, Ordering::Relaxed);
-                    debug_assert!(prev > 0);
+                    #[cfg(debug_assertions)]
+                    {
+                        // `Ordering::Relaxed` is sufficient: `num_active_cpus` is only consulted by
+                        // the adjacent `debug_assert!`s, so nothing is decided from its value and
+                        // nothing is published through it.
+                        let prev = old_aspace.num_active_cpus.fetch_sub(1, Ordering::Relaxed);
+                        debug_assert!(prev > 0);
+                    }
                 }
             }
 
@@ -4063,8 +4069,11 @@ impl ArmArchVmAspace {
                 isb();
             }
 
-            let prev = aspace.num_active_cpus.fetch_add(1, Ordering::Relaxed);
-            debug_assert!(prev < SMP_MAX_CPUS as u32);
+            #[cfg(debug_assertions)]
+            {
+                let prev = aspace.num_active_cpus.fetch_add(1, Ordering::Relaxed);
+                debug_assert!(prev < SMP_MAX_CPUS as u32);
+            }
         } else {
             // Switching to the null aspace, which means kernel address space only.
             if let Some(old_aspace) = old_aspace
@@ -4092,6 +4101,7 @@ impl ArmArchVmAspace {
             unsafe { arm_wsr64!("ttbr0_el1", ttbr) };
             isb();
 
+            #[cfg(debug_assertions)]
             if let Some(old_aspace) = old_aspace {
                 // `Ordering::Relaxed` is sufficient: `num_active_cpus` is only consulted by the
                 // adjacent `debug_assert!`s, so nothing is decided from its value and nothing is
