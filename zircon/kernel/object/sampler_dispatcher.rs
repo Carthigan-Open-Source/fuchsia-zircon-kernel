@@ -104,6 +104,8 @@ impl SamplerDispatcher {
     /// `len` _must_ be at least equal to the total size of the sampler buffers, which can be
     /// queried by passing a null `ptr`. In this case, no data will be written and the return value
     /// will be the required minimum size of the buffer to write to.
+    ///
+    /// May block on page requests and must be called without locks held.
     pub fn read_user(&self, ptr: UserOutPtr<u8>, len: usize) -> (Result<(), Status>, usize) {
         crate::thread_sampler::THREAD_SAMPLER.read_user(ptr, len)
     }

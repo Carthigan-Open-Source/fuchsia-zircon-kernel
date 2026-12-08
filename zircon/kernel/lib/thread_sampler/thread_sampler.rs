@@ -866,6 +866,7 @@ impl ThreadSampler {
     /// returning `(status, bytes_read)`.
     ///
     /// If `ptr` is null, returns `(Ok(()), total_required_buffer_size)` without copying.
+    /// May block on page requests and must be called without locks held.
     pub fn read_user(&self, ptr: UserOutPtr<u8>, len: usize) -> (Result<(), Status>, usize) {
         // We unfortunately run into some complexity here: while the buffer our samples are in is
         // created by the kernel and is safe to read from, the user memory we are writing to could

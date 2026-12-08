@@ -5897,7 +5897,7 @@ mod tests {
 
         // Map the shared zero page into `m3` via a read-only soft fault, then verify
         // `UnmapZeroPage` unmaps it and `DebugUnpin` runs cleanly.
-        // SAFETY: No `VmObject` lock is held, and `user` is an unused user aspace.
+        // SAFETY: No locks are held, and `user` is an unused user aspace.
         expect_ok!(unsafe { user.soft_fault(m3.base, pf_flag::USER) });
         expect_ok!(user.arch_aspace().query(m3.base).map(|_| ()));
         {

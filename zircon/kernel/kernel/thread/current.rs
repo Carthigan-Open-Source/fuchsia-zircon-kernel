@@ -667,6 +667,7 @@ pub unsafe fn page_fault(va: usize, flags: u32) -> Result<(), Status> {
 /// * May block on page requests and must be called without locks held.
 #[cold]
 pub unsafe fn soft_fault(va: usize, flags: u32) -> Result<(), Status> {
+    lockdep::assert_no_locks_held();
     // SAFETY: Upheld by the caller.
     unsafe { current_fault(va, |aspace| aspace.soft_fault(va, flags)) }
 }
@@ -689,6 +690,7 @@ pub unsafe fn soft_fault(va: usize, flags: u32) -> Result<(), Status> {
 ///   and page-request locks.
 #[inline]
 pub unsafe fn soft_fault_in_range(va: usize, flags: u32, len: usize) -> Result<(), Status> {
+    lockdep::assert_no_locks_held();
     // SAFETY: Upheld by the caller.
     unsafe { current_fault(va, |aspace| aspace.soft_fault_in_range(va, flags, len)) }
 }

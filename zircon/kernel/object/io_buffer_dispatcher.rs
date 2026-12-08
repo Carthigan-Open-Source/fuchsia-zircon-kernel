@@ -920,6 +920,8 @@ impl IoBufferDispatcher {
     }
 
     /// Performs a mediated write to the region.
+    ///
+    /// May block on page requests and must be called without locks held.
     pub fn write(
         &self,
         region_index: u32,
@@ -927,6 +929,9 @@ impl IoBufferDispatcher {
         vector_count: usize,
     ) -> Result<(), Status> {
         self.state().canary.assert();
+        // As we may need to perform fault resolution later, ensure our caller is not holding any
+        // locks.
+        lockdep::assert_no_locks_held();
         self.state().shared_state.get_region(region_index as usize)?.write(
             self.state().endpoint_id,
             vector,

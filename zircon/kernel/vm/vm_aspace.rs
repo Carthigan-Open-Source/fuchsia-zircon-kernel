@@ -1337,14 +1337,18 @@ impl VmAspace {
     ///
     /// # Safety
     ///
-    /// If `flags` contains [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace is
-    /// initialized and this aspace is not unified. Otherwise the calling thread holds no
-    /// `VmObject` lock, and this is a user or guest-physical aspace.
+    /// The calling thread must hold no locks (other than an untracked outer mutex disjoint from VM
+    /// fault and page-request locks). If `flags` contains
+    /// [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace is initialized and
+    /// this aspace is not unified; otherwise this is a user or guest-physical aspace.
     pub unsafe fn soft_fault(&self, va: usize, flags: u32) -> Result<(), Status> {
+        // Soft faults may need to take arbitrary locks and wait on page requests, so ensure our
+        // caller is not holding any locks even if this particular fault is an access fault.
+        lockdep::assert_no_locks_held();
         // With the current implementation we can just reuse the internal `page_fault` mechanism.
-        // SAFETY: If `flags` contains `pf_flag::ACCESS`, the arch aspace is initialized and this
-        // aspace is not unified. Otherwise the calling thread holds no `VmObject` lock, and this is
-        // a user or guest-physical aspace.
+        // SAFETY: The calling thread holds no locks (other than an untracked disjoint outer
+        // mutex). If `flags` contains `pf_flag::ACCESS`, the arch aspace is initialized and this
+        // aspace is not unified; otherwise this is a user or guest-physical aspace.
         unsafe { self.page_fault(va, flags | pf_flag::SW_FAULT) }
     }
 
@@ -1355,17 +1359,24 @@ impl VmAspace {
     /// There are no alignment restrictions on `va` or `len`, although it is assumed that `len` is
     /// greater than zero.
     ///
+    /// May block on page requests and must be called without locks held.
+    ///
     /// # Safety
     ///
-    /// If `flags` contains [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace is
-    /// initialized and this aspace is not unified. Otherwise the calling thread holds no
-    /// `VmObject` lock, and this is a user or guest-physical aspace.
+    /// The calling thread must hold no locks (other than an untracked outer mutex disjoint from VM
+    /// fault and page-request locks). If `flags` contains
+    /// [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace is initialized and
+    /// this aspace is not unified; otherwise this is a user or guest-physical aspace.
     pub unsafe fn soft_fault_in_range(
         &self,
         va: usize,
         flags: u32,
         len: usize,
     ) -> Result<(), Status> {
+        // Soft faults may need to take arbitrary locks and wait on page requests, so ensure our
+        // caller is not holding any locks even on early-return paths.
+        lockdep::assert_no_locks_held();
+
         // If the fault was actually an access fault, handle that and return.
         if flags & pf_flag::ACCESS != 0 {
             // Assert that the translation bit is not set.
@@ -1393,8 +1404,9 @@ impl VmAspace {
         let va_page_base = kernel_page::round_down(va);
         let last_page_base = kernel_page::round_down(range_end);
         let extra_pages = last_page_base.wrapping_sub(va_page_base) / kernel_page::SIZE;
-        // SAFETY: The calling thread holds no `VmObject` lock, `va_page_base` is page-aligned and
-        // `extra_pages` is less than `usize::MAX`. This is a user or guest-physical aspace.
+        // SAFETY: The calling thread holds no locks (other than an untracked disjoint outer
+        // mutex), `va_page_base` is page-aligned, and `extra_pages` is less than `usize::MAX`.
+        // This is a user or guest-physical aspace.
         unsafe { self.page_fault_internal(va_page_base, flags, extra_pages) }
     }
 
@@ -1423,8 +1435,9 @@ impl VmAspace {
     /// # Safety
     ///
     /// If `flags` contains [`fault::flag::ACCESS`](super::fault::flag::ACCESS), the arch aspace is
-    /// initialized and this aspace is not unified. Otherwise the calling thread holds no
-    /// `VmObject` lock, and this is a user or guest-physical aspace.
+    /// initialized and this aspace is not unified. Otherwise may block on page requests and the
+    /// calling thread must hold no locks (other than an untracked outer mutex disjoint from VM
+    /// fault and page-request locks), and this is a user or guest-physical aspace.
     pub unsafe fn page_fault(&self, mut va: usize, flags: u32) -> Result<(), Status> {
         // If the fault was actually an access fault, handle that and return.
         if flags & pf_flag::ACCESS != 0 {
@@ -1440,8 +1453,9 @@ impl VmAspace {
         // suitable for passing to `page_fault_internal`.
         va = kernel_page::round_down(va);
 
-        // SAFETY: The calling thread holds no `VmObject` lock, `va` is page-aligned and
-        // `additional_pages` is 0. This is a user or guest-physical aspace.
+        // SAFETY: The calling thread holds no locks (other than an untracked disjoint outer
+        // mutex), `va` is page-aligned, and `additional_pages` is 0. This is a user or
+        // guest-physical aspace.
         unsafe { self.page_fault_internal(va, flags, 0) }
     }
 
@@ -1449,8 +1463,9 @@ impl VmAspace {
     ///
     /// # Safety
     ///
-    /// The calling thread holds no `VmObject` lock, `va` is page-aligned and `additional_pages` is
-    /// less than `usize::MAX`. This is a user or guest-physical aspace.
+    /// The calling thread must hold no locks (other than an untracked outer mutex disjoint from VM
+    /// fault and page-request locks), `va` is page-aligned, and `additional_pages` is less than
+    /// `usize::MAX`. This is a user or guest-physical aspace.
     #[inline(never)]
     unsafe fn page_fault_internal(
         &self,
