@@ -139,7 +139,7 @@ zither_golden_files("zx.legacy_syscall_cdecl.checked-in") {
 
 # Depended on by //zircon/public/sysroot_sdk.
 group("sysroot_sdk") {
-  deps = [
+  validations = [
     ":zx.asm.checked-in",
     ":zx.legacy_syscall_cdecl.checked-in",
   ]
@@ -161,7 +161,7 @@ group("public") {
     "//zircon/public/sysroot/*",
     "//zircon/public/sysroot_sdk/*",
   ]
-  public_deps = [
+  validations = [
     ":zx.legacy_syscall_cdecl.checked-in",
     ":zx.rust.checked-in",
     ":zx.rust_syscall.checked-in",
