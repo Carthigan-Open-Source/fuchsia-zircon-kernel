@@ -86,8 +86,11 @@ pub(super) fn gicd_ipriorityr(n: u32) -> Offset<u32, RwSafe> {
     Offset::new(0x0400 + (n as usize) * 4)
 }
 
-/// GICD_ICFGR<n>: Interrupt Configuration Registers.
+/// GICD_ICFGR<n>: Interrupt Configuration Registers (`n = intid / 16`, 16 interrupts per 32-bit
+/// register, valid `n < 64`; `n = 63` covers INTIDs `1008..=1019`, with `1020..=1023` RESERVED per
+/// Arm GICv3 `IHI 0069H` §12.8 Table 12-25 and §12.9.10).
 pub(super) fn gicd_icfgr(n: u32) -> Offset<u32, RwSafe> {
+    assert!(n < MAX_SPI_INT.div_ceil(16));
     Offset::new(0x0c00 + (n as usize) * 4)
 }
 
@@ -226,6 +229,11 @@ pub(super) fn gicr_icactiver0() -> Offset<u32, RwSafe> {
 /// GICR_IPRIORITYR<n>: Interrupt Priority Registers for SGIs and PPIs.
 pub(super) fn gicr_ipriorityr(n: u32) -> Offset<u32, RwSafe> {
     Offset::new(GICR_SGI_BASE + 0x0400 + (n as usize) * 4)
+}
+
+/// GICR_ICFGR1: Interrupt Configuration Register 1 for PPIs (INTIDs 16..32).
+pub(super) fn gicr_icfgr1() -> Offset<u32, RwSafe> {
+    Offset::new(GICR_SGI_BASE + 0x0c04)
 }
 
 /// GICR_IGRPMOD0: Interrupt Group Modifier Register 0 for SGIs and PPIs.

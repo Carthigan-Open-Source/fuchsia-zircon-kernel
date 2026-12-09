@@ -210,6 +210,15 @@ const fn spi_irouter_value(mpidr: u64) -> u64 {
     mpidr & ARM64_MPIDR_MASK
 }
 
+/// Decodes the trigger mode for `vector` from a 32-bit `GICD_ICFGR<n>` or `GICR_ICFGR1` word.
+///
+/// Per Arm GICv3 (`IHI 0069H` §12.9.10 and §12.11.13), each register holds 16 two-bit fields
+/// where bit `[2 * (vector % 16) + 1]` is `1` for edge-triggered and `0` for level-sensitive.
+const fn gic_icfgr_trigger_mode(icfgr: u32, vector: u32) -> InterruptTriggerMode {
+    let mask = 0x2u32 << ((vector % 16) * 2);
+    if (icfgr & mask) != 0 { InterruptTriggerMode::Edge } else { InterruptTriggerMode::Level }
+}
+
 /// Computes the `GICD_CTLR` value to disable all group enables (and `E1NWF`/`nASSGIreq`) while
 /// preserving `ARE_NS`/`ARE` and `DS`. Clearing `ARE_NS`/`ARE` from 1 to 0 is `UNPREDICTABLE`
 /// (`IHI 0069H` §2.3.3 and §12.9.4).
@@ -327,6 +336,12 @@ crate::ksync_kernel::declare_singleton_spinlock!(
     /// Serializes cross-CPU non-kernel SGI enable/configuration updates against per-CPU
     /// redistributor online, offline, and suspend/resume transitions.
     GicSgiLock
+);
+
+crate::ksync_kernel::declare_singleton_spinlock!(
+    /// Serializes read-modify-write updates to `GICD_ICFGR<n>` in `Gicv3::configure`, where
+    /// 16 SPIs share each 32-bit register.
+    GicIcfgrLock
 );
 
 /// Cross-CPU state for reserved non-kernel SGIs (INTIDs 8-15), guarded by `GicSgiLock`.
@@ -1220,6 +1235,15 @@ fn gic_init() -> Result<(), Status> {
         gicd_write32(regs::gicd_ipriorityr(n), DEFAULT_IRQ_PRIORITY_WORD);
     }
 
+    // Initialize all SPI trigger modes to level-sensitive (`0`) while the distributor is disabled,
+    // avoiding stale firmware configuration (`IHI 0069H` §12.9.10). Any SPI hardwired as
+    // edge-triggered ignores writes and still reads back as edge-triggered in `Gicv3::config`.
+    let mut i = 32;
+    while i < gic_max_int {
+        gicd_write32(regs::gicd_icfgr(i / 16), 0);
+        i += 16;
+    }
+
     // ensure we're running on cpu 0
     debug_assert!(curr_cpu_num() == BOOT_CPU_ID);
 
@@ -1512,17 +1536,18 @@ impl InterruptControllerOps for Gicv3 {
             return Ok(());
         }
 
-        // TODO(https://fxbug.dev/537888583): Unlike the GICv2 driver, this read-modify-write of
-        // GICD_ICFGR is not serialized against concurrent callers.
-        let reg = vector.0 / 16;
-        let mask = 0x2u32 << ((vector.0 % 16) * 2);
-        let mut val = gicd_read32(regs::gicd_icfgr(reg));
-        if tm == InterruptTriggerMode::Edge {
-            val |= mask;
-        } else {
-            val &= !mask;
+        {
+            ksync::lock!(GicIcfgrLock::lock());
+            let reg = vector.0 / 16;
+            let mask = 0x2u32 << ((vector.0 % 16) * 2);
+            let mut val = gicd_read32(regs::gicd_icfgr(reg));
+            if tm == InterruptTriggerMode::Edge {
+                val |= mask;
+            } else {
+                val &= !mask;
+            }
+            gicd_write32(regs::gicd_icfgr(reg), val);
         }
-        gicd_write32(regs::gicd_icfgr(reg), val);
 
         let clear_reg = vector.0 / 32;
         let clear_mask = 1u32 << (vector.0 % 32);
@@ -1541,7 +1566,20 @@ impl InterruptControllerOps for Gicv3 {
             return Err(Status::INVALID_ARGS);
         }
 
-        Ok((InterruptTriggerMode::Edge, InterruptPolarity::High))
+        let tm = if vector.0 < 16 {
+            // SGIs are architecturally edge-triggered (`IHI 0069H` §12.11.12).
+            InterruptTriggerMode::Edge
+        } else if vector.0 < 32 {
+            // PPIs are banked per-CPU in `GICR_ICFGR1`.
+            let _irqd = InterruptDisableGuard::new();
+            let icfgr = gicr_read32(curr_cpu_num(), regs::gicr_icfgr1());
+            gic_icfgr_trigger_mode(icfgr, vector.0)
+        } else {
+            let icfgr = gicd_read32(regs::gicd_icfgr(vector.0 / 16));
+            gic_icfgr_trigger_mode(icfgr, vector.0)
+        };
+
+        Ok((tm, InterruptPolarity::High))
     }
 
     fn set_affinity(&self, vector: InterruptVector, mask: cpu_mask_t) -> Result<(), Status> {
@@ -2661,6 +2699,115 @@ mod tests {
                 crate::pdev_interrupt::interrupt_get_msi_setspi_doorbell_paddr()
                     == expected_doorbell
             );
+        }
+    }
+
+    /// Verifies `Gicv3::config` reads `GICD_ICFGR`/`GICR_ICFGR1` and `gic_init` SPI defaults.
+    #[test]
+    fn test_config_reads_icfgr() {
+        // Pure `GICD_ICFGR` / `GICR_ICFGR1` decoding across all 16 slots per 32-bit register.
+        for slot in 0u32..16 {
+            let edge_bit = 0x2u32 << (slot * 2);
+            let res0_bit = 0x1u32 << (slot * 2);
+            expect_eq!(InterruptTriggerMode::Level, gic_icfgr_trigger_mode(0, 32 + slot));
+            expect_eq!(InterruptTriggerMode::Level, gic_icfgr_trigger_mode(res0_bit, 32 + slot));
+            expect_eq!(InterruptTriggerMode::Edge, gic_icfgr_trigger_mode(edge_bit, 32 + slot));
+            expect_eq!(InterruptTriggerMode::Level, gic_icfgr_trigger_mode(!edge_bit, 32 + slot));
+            expect_eq!(InterruptTriggerMode::Edge, gic_icfgr_trigger_mode(edge_bit, 16 + slot));
+        }
+
+        if GICR_BASE.load(Ordering::Relaxed).is_null() {
+            kprintln!("GICv3 is not in use, skipping hardware checks");
+        } else {
+            let gic_max_int = GIC_MAX_INT.load(Ordering::Relaxed);
+            expect_err!(GICV3_DRIVER.config(InterruptVector(gic_max_int)), Status::INVALID_ARGS);
+
+            // SGIs (0..16) are architecturally edge-triggered and active-high.
+            for vec in 0u32..16 {
+                expect_true!(
+                    GICV3_DRIVER.config(InterruptVector(vec))
+                        == Ok((InterruptTriggerMode::Edge, InterruptPolarity::High))
+                );
+            }
+
+            // PPIs (16..32) must match the calling CPU's `GICR_ICFGR1`.
+            {
+                let _irqd = InterruptDisableGuard::new();
+                let icfgr1 = gicr_read32(curr_cpu_num(), regs::gicr_icfgr1());
+                for vec in 16u32..32 {
+                    expect_true!(
+                        GICV3_DRIVER.config(InterruptVector(vec))
+                            == Ok((gic_icfgr_trigger_mode(icfgr1, vec), InterruptPolarity::High))
+                    );
+                }
+            }
+
+            // SPIs (32..gic_max_int) must match `GICD_ICFGR<n>`.
+            for vec in 32..gic_max_int {
+                let icfgr = gicd_read32(regs::gicd_icfgr(vec / 16));
+                expect_true!(
+                    GICV3_DRIVER.config(InterruptVector(vec))
+                        == Ok((gic_icfgr_trigger_mode(icfgr, vec), InterruptPolarity::High))
+                );
+            }
+
+            // Find an unregistered, disabled, writable SPI and verify `gic_init` left it
+            // level-sensitive and `Gicv3::config` tracks both `Edge` and `Level` updates.
+            let mut tested_spi = false;
+            for vec in (32..gic_max_int).rev() {
+                if is_interrupt_registered(vec) {
+                    continue;
+                }
+                let enable_bit = 1u32 << (vec % 32);
+                if (gicd_read32(regs::gicd_isenabler(vec / 32)) & enable_bit) != 0 {
+                    continue;
+                }
+
+                let (orig_tm, orig_pol) =
+                    unittest::unwrap_ok!(GICV3_DRIVER.config(InterruptVector(vec)));
+                expect_eq!(InterruptPolarity::High, orig_pol);
+
+                let probe_tm = if orig_tm == InterruptTriggerMode::Level {
+                    InterruptTriggerMode::Edge
+                } else {
+                    InterruptTriggerMode::Level
+                };
+                expect_ok!(GICV3_DRIVER.configure(
+                    InterruptVector(vec),
+                    probe_tm,
+                    InterruptPolarity::High
+                ));
+                if GICV3_DRIVER.config(InterruptVector(vec))
+                    != Ok((probe_tm, InterruptPolarity::High))
+                {
+                    // Secure, unimplemented, or hardwired RO SPI; restore and try another vector.
+                    expect_ok!(GICV3_DRIVER.configure(
+                        InterruptVector(vec),
+                        orig_tm,
+                        InterruptPolarity::High,
+                    ));
+                    continue;
+                }
+
+                // A writable, unregistered, disabled SPI should start level-sensitive from
+                // `gic_init`.
+                expect_eq!(InterruptTriggerMode::Level, orig_tm);
+
+                expect_ok!(GICV3_DRIVER.configure(
+                    InterruptVector(vec),
+                    orig_tm,
+                    InterruptPolarity::High
+                ));
+                expect_true!(
+                    GICV3_DRIVER.config(InterruptVector(vec))
+                        == Ok((orig_tm, InterruptPolarity::High))
+                );
+                tested_spi = true;
+                break;
+            }
+            if gic_max_int > 32 {
+                expect_true!(tested_spi);
+            }
         }
     }
 }
