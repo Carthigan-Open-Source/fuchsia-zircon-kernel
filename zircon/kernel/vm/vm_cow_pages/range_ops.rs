@@ -10,19 +10,21 @@
 use super::*;
 
 impl VmCowPages {
-    /// Attempts to release pages in the page list causing the range to become copy-on-write again.
-    /// For consistency if there is a parent or a backing page source, such that the range would not
-    /// explicitly copy-on-write the zero page then this will fail. Use `zero_pages_locked` for an
-    /// operation that is guaranteed to succeed, but may not release memory.
-    pub fn decommit_range(&self, range: VmCowRange) -> Result<(), Status> {
+    /// Locked version of [`VmCowPages::decommit_range`].
+    ///
+    /// # Safety
+    ///
+    /// * `token` must witness ownership of `self`'s own `VmCowPages` lock.
+    /// * `deferred` must have been constructed for `self`.
+    #[inline]
+    pub unsafe fn decommit_range_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+        deferred: Pin<&mut DeferredOps<'_>>,
+    ) -> Result<(), Status> {
         self.assert_canary();
-
-        stack_pin_init!(let deferred = DeferredOps::new(self));
-        #[rustfmt::skip]
-        ksync::lock!(let mut guard = self
-            .lock_ref()
-            .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
-        let token = guard.as_mut().token_mut();
+        debug_assert!(ptr::eq(self, deferred.cow));
         // Validate the size and perform our zero-length hot-path check before we recurse
         // up to our top-level ancestor. Size bounding needs to take place relative
         // to the child the operation was originally targeted against.
@@ -54,11 +56,31 @@ impl VmCowPages {
             return Err(Status::INVALID_ARGS);
         }
 
-        // SAFETY: `guard` holds `self`'s own lock, and `deferred` was constructed for `self`.
-        unsafe {
-            self.unmap_and_free_pages_locked(token, range.offset, range.len, deferred.as_mut())
-        }
-        .map(|_| ())
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and `deferred`
+        // was constructed for `self`.
+        unsafe { self.unmap_and_free_pages_locked(token, range.offset, range.len, deferred) }
+            .map(|_| ())
+    }
+
+    /// Attempts to release pages in the page list causing the range to become copy-on-write again.
+    /// For consistency if there is a parent or a backing page source, such that the range would not
+    /// explicitly copy-on-write the zero page then this will fail. Use `zero_pages_locked` for an
+    /// operation that is guaranteed to succeed, but may not release memory.
+    // Kept out of line so ThinLTO does not inline `DeferredOps` into
+    // `VmObjectPaged::decommit_range` before its early checks.
+    #[inline(never)]
+    pub fn decommit_range(&self, range: VmCowRange) -> Result<(), Status> {
+        self.assert_canary();
+
+        stack_pin_init!(let deferred = DeferredOps::new(self));
+        #[rustfmt::skip]
+        ksync::lock!(let mut guard = self
+            .lock_ref()
+            .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
+        let token = guard.as_mut().token_mut();
+        // SAFETY: `token` witnesses ownership of `self`'s own lock, and `deferred` was constructed
+        // for `self`.
+        unsafe { self.decommit_range_locked(token, range, deferred.as_mut()) }
     }
 
     /// Unmaps and frees all the committed pages in the specified range.

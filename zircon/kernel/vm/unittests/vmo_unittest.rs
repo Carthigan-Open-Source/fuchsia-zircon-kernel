@@ -8419,6 +8419,64 @@ mod vmo_rs {
         }
     }
 
+    /// Tests that `zero_range` rejects non-cached VMOs and slices across all paths.
+    #[test]
+    fn vmo_zero_range_uncached_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let _loaning_enabled = ScopedLoaningEnabled::new(true);
+
+        // Uncached contiguous VMO and slice whose target page is loaned/absent.
+        let contig = unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, 2 * PAGE_SIZE, 0));
+        // SAFETY: `contig` is backed by regular RAM and neither `contig` nor `slice` is ever
+        // mapped, so no future mappings can introduce conflicting memory attributes.
+        assert_ok!(unsafe { contig.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
+        let slice = unwrap_ok!(contig.create_child_slice(PAGE_SIZE, PAGE_SIZE, false));
+
+        // Loan parent page 1 (the slice's own translated page) while parent page 0 stays present.
+        assert_ok!(contig.decommit_range(PAGE_SIZE, PAGE_SIZE));
+        expect_true!(contig.debug_get_page(PAGE_SIZE).is_none());
+        expect_err!(slice.zero_range(0, 0), Status::BAD_STATE);
+        expect_err!(slice.zero_range_untracked(0, 0), Status::BAD_STATE);
+        expect_err!(slice.zero_range(0, 16), Status::BAD_STATE);
+        expect_err!(slice.zero_range(0, PAGE_SIZE), Status::BAD_STATE);
+        expect_err!(contig.zero_range(0, 0), Status::BAD_STATE);
+        expect_err!(contig.zero_range_untracked(0, 0), Status::BAD_STATE);
+        expect_err!(contig.zero_range(PAGE_SIZE, 16), Status::BAD_STATE);
+        expect_err!(contig.zero_range(PAGE_SIZE, PAGE_SIZE), Status::BAD_STATE);
+
+        // Loan parent page 0 as well so both pages are absent.
+        assert_ok!(contig.decommit_range(0, PAGE_SIZE));
+        expect_true!(contig.debug_get_page(0).is_none());
+        expect_err!(slice.zero_range(0, 16), Status::BAD_STATE);
+        expect_err!(contig.zero_range(0, 16), Status::BAD_STATE);
+
+        // Uncached non-contiguous anonymous VMOs (uncommitted and committed).
+        for policy in
+            [ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING]
+        {
+            let uncommitted = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
+            // SAFETY: `uncommitted` is never mapped, so it has no future mappings.
+            assert_ok!(unsafe { uncommitted.set_mapping_cache_policy(policy) });
+            expect_err!(uncommitted.zero_range(0, 0), Status::BAD_STATE);
+            expect_err!(uncommitted.zero_range_untracked(0, 0), Status::BAD_STATE);
+            expect_err!(uncommitted.zero_range(0, 16), Status::BAD_STATE);
+            expect_err!(uncommitted.zero_range(0, PAGE_SIZE), Status::BAD_STATE);
+            expect_err!(uncommitted.zero_range(0, PAGE_SIZE + 16), Status::BAD_STATE);
+            expect_eq!(uncommitted.get_attributed_memory().uncompressed_bytes, 0);
+
+            let committed = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
+            assert_ok!(committed.commit_range(0, 2 * PAGE_SIZE));
+            // SAFETY: `committed` is never mapped, so it has no future mappings.
+            assert_ok!(unsafe { committed.set_mapping_cache_policy(policy) });
+            expect_err!(committed.zero_range(0, 0), Status::BAD_STATE);
+            expect_err!(committed.zero_range_untracked(0, 0), Status::BAD_STATE);
+            expect_err!(committed.zero_range(0, 16), Status::BAD_STATE);
+            expect_err!(committed.zero_range(0, PAGE_SIZE), Status::BAD_STATE);
+            expect_err!(committed.zero_range(0, PAGE_SIZE + 16), Status::BAD_STATE);
+            expect_eq!(committed.get_attributed_memory().uncompressed_bytes, 2 * PAGE_SIZE_USIZE);
+        }
+    }
+
     /// Tests `get_attributed_memory_range_in_reference_owner` on references, slices, and clones.
     #[test]
     fn vmo_attributed_memory_range_in_reference_owner_test() {

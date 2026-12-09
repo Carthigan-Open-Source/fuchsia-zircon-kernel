@@ -1238,6 +1238,29 @@ impl VmObjectPaged {
         }
     }
 
+    /// Returns `Ok(())` if this VMO uses the default cached mapping policy, or
+    /// `Err(Status::BAD_STATE)` otherwise.
+    ///
+    /// Kernel physmap reads, writes, and zeroes cannot operate on uncached VMOs because accessing
+    /// uncached memory through the cached physmap risks cache-attribute aliasing.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own VMO lock (not another
+    /// VMO's).
+    #[inline]
+    unsafe fn require_cached_locked(
+        &self,
+        token: &LockToken<'_, VmObjectLockClass>,
+    ) -> Result<(), Status> {
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own VMO lock.
+        if unsafe { self.vmo.get_mapping_cache_policy_locked(token) } != ARCH_MMU_FLAG_CACHED {
+            core::hint::cold_path();
+            return Err(Status::BAD_STATE);
+        }
+        Ok(())
+    }
+
     /// Zeroes a partial range in a page. The page to zero is looked up using `page_base_offset`,
     /// and will be committed if needed. The range of `[zero_start_offset, zero_end_offset)` is
     /// relative to the page and so `[0, page::SIZE)` would zero the entire page.
@@ -1254,6 +1277,11 @@ impl VmObjectPaged {
         {
             ksync::lock!(let guard = self.lock_ordered());
             let token = guard.token();
+
+            // Zeroing a range behaves as if it were an efficient `zx_vmo_write`. As we cannot
+            // write to an uncached VMO, we also cannot zero an uncached VMO.
+            // SAFETY: `token` witnesses `self`'s own VMO lock.
+            unsafe { self.require_cached_locked(token) }?;
 
             // Translate the page into the offset space of `cow_pages`, which differs from the
             // offset space of this VMO if this is a slice.
@@ -1323,6 +1351,20 @@ impl VmObjectPaged {
         if self.can_block_on_page_requests() {
             lockdep::assert_no_locks_held();
         }
+        if len == 0 {
+            core::hint::cold_path();
+            ksync::lock!(let guard = self.lock());
+            let token = guard.token();
+            // Zeroing a range behaves as if it were an efficient `zx_vmo_write`. As we cannot
+            // write to an uncached VMO, we also cannot zero an uncached VMO.
+            // SAFETY: `token` witnesses `self`'s own VMO lock.
+            unsafe { self.require_cached_locked(token) }?;
+            // SAFETY: `token` witnesses `self`'s own VMO lock.
+            if unsafe { self.get_cow_range_size_check_locked(token, offset, 0) }.is_none() {
+                return Err(Status::OUT_OF_RANGE);
+            }
+            return Ok(());
+        }
         // May need to zero in chunks across multiple different lock acquisitions so loop until
         // nothing left to do.
         while len > 0 {
@@ -1356,18 +1398,12 @@ impl VmObjectPaged {
             // individually.
             //
             // Zeroing doesn't decommit pages of contiguous VMOs.
-            if !self.is_contiguous() {
-                let Some(cow_range) =
-                    self.get_cow_range(offset, ::page::round_down(len as usize) as u64)
-                else {
-                    return Err(Status::OUT_OF_RANGE);
-                };
-
-                if self.cow_pages.decommit_range(cow_range).is_ok() {
-                    offset += cow_range.len;
-                    len -= cow_range.len;
-                    continue;
-                }
+            if !self.is_contiguous()
+                && let Some(decommitted_len) = self.try_decommit_for_zero(offset, len)?
+            {
+                offset += decommitted_len;
+                len -= decommitted_len;
+                continue;
             }
 
             // Fall back to zeroing pages individually, then advance over any pages that had
@@ -1377,6 +1413,50 @@ impl VmObjectPaged {
             len -= zeroed_len;
         }
         Ok(())
+    }
+
+    /// Attempts to satisfy the page-aligned prefix of `zero_range_internal` on a non-contiguous
+    /// VMO by decommitting pages.
+    ///
+    /// Returns:
+    ///   - `Err(Status::BAD_STATE)` if the VMO is not cached.
+    ///   - `Err(Status::OUT_OF_RANGE)` if the range is out of bounds.
+    ///   - `Ok(Some(len))` if decommit succeeded for `len` bytes.
+    ///   - `Ok(None)` if decommit cannot be used and the caller should fall back to
+    ///     `zero_pages_slow`.
+    ///
+    /// Outlined so `zero_range_internal` does not allocate a `DeferredOps` stack frame on paths
+    /// that do not attempt decommit.
+    #[inline(never)]
+    fn try_decommit_for_zero(&self, offset: u64, len: u64) -> Result<Option<u64>, Status> {
+        let aligned_len = ::page::round_down(len as usize) as u64;
+        stack_pin_init!(let deferred = self.make_deferred_ops());
+        ksync::lock!(let mut guard = self.lock_ordered());
+        let token = guard.as_mut().token_mut();
+
+        // Zeroing a range behaves as if it were an efficient `zx_vmo_write`. As we cannot
+        // write to an uncached VMO, we also cannot zero an uncached VMO.
+        // SAFETY: `token` witnesses `self`'s own VMO lock.
+        unsafe { self.require_cached_locked(token) }?;
+
+        // Checked after `require_cached_locked` so `Status::BAD_STATE` takes precedence over
+        // `Status::OUT_OF_RANGE`, matching the other `zero_range` paths (and out-of-bounds
+        // checks in `read_write_internal`).
+        let Some(cow_range) = self.get_cow_range(offset, aligned_len) else {
+            core::hint::cold_path();
+            return Err(Status::OUT_OF_RANGE);
+        };
+
+        // SAFETY: `token` witnesses `self`'s own VMO lock (`self.cow_pages`'s lock), and
+        // `deferred` was constructed for `self.cow_pages`.
+        match unsafe { self.cow_pages.decommit_range_locked(token, cow_range, deferred.as_mut()) } {
+            Ok(()) => Ok(Some(cow_range.len)),
+            Err(err @ Status::OUT_OF_RANGE) => {
+                core::hint::cold_path();
+                Err(err)
+            }
+            Err(_) => Ok(None),
+        }
     }
 
     /// Slow path of `zero_range_internal` that zeroes the page-aligned prefix of
@@ -1398,9 +1478,8 @@ impl VmObjectPaged {
             // Zeroing a range behaves as if it were an efficient `zx_vmo_write`. As we cannot
             // write to an uncached vmo, we also cannot zero an uncached vmo.
             // SAFETY: `token` witnesses `self`'s own VMO lock.
-            if unsafe { self.vmo.get_mapping_cache_policy_locked(token) } != ARCH_MMU_FLAG_CACHED {
-                core::hint::cold_path();
-                break 'locked (Err(Status::BAD_STATE), 0);
+            if let Err(err) = unsafe { self.require_cached_locked(token) } {
+                break 'locked (Err(err), 0);
             }
 
             // Offset is page aligned, and we have at least one full page to process, so find
@@ -1542,11 +1621,8 @@ impl VmObjectPaged {
                 ksync::lock!(let mut guard = self.lock_ordered());
                 let token = guard.as_mut().token_mut();
                 // SAFETY: `token` witnesses `self`'s own VMO lock.
-                if unsafe { self.vmo.get_mapping_cache_policy_locked(token) }
-                    != ARCH_MMU_FLAG_CACHED
-                {
-                    core::hint::cold_path();
-                    break 'locked (Err(Status::BAD_STATE), Ok(()));
+                if let Err(err) = unsafe { self.require_cached_locked(token) } {
+                    break 'locked (Err(err), Ok(()));
                 }
                 // SAFETY: `token` witnesses `self`'s own VMO lock.
                 let size = unsafe { self.size_locked(token) };

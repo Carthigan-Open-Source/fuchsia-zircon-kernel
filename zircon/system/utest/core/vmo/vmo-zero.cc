@@ -735,6 +735,8 @@ TEST(VmoZeroTestCase, ZeroLengths) {
   EXPECT_OK(vmo.op_range(ZX_VMO_OP_ZERO, 0, 0, NULL, 0));
   EXPECT_OK(vmo.op_range(ZX_VMO_OP_ZERO, 10, 0, NULL, 0));
   EXPECT_OK(vmo.op_range(ZX_VMO_OP_ZERO, zx_system_get_page_size(), 0, NULL, 0));
+  EXPECT_STATUS(vmo.op_range(ZX_VMO_OP_ZERO, zx_system_get_page_size() + 1, 0, nullptr, 0),
+                ZX_ERR_OUT_OF_RANGE);
 }
 
 // Test that the traversal to a hidden parent with no content correctly handles
@@ -915,6 +917,39 @@ TEST(VmoZeroTestCase, HiddenMergeTransferDataStaleZeroMarkerUaf) {
     VmoWrite(src, 0xabcdef01);
     ASSERT_OK(s1.transfer_data(0, 0, page_size, &src, 0));
   });
+}
+
+TEST(VmoZeroTestCase, Uncached) {
+  const size_t kPageSize = zx_system_get_page_size();
+  const std::span fill = TestFillPages<2, 0xff>();
+
+  for (uint32_t policy : {
+           ZX_CACHE_POLICY_UNCACHED,
+           ZX_CACHE_POLICY_UNCACHED_DEVICE,
+           ZX_CACHE_POLICY_WRITE_COMBINING,
+       }) {
+    zx::vmo uncommitted;
+    ASSERT_OK(zx::vmo::create(kPageSize * 2, 0, &uncommitted));
+    ASSERT_OK(uncommitted.set_cache_policy(policy));
+    EXPECT_STATUS(uncommitted.op_range(ZX_VMO_OP_ZERO, 0, 0, nullptr, 0), ZX_ERR_BAD_STATE);
+    EXPECT_STATUS(uncommitted.op_range(ZX_VMO_OP_ZERO, 0, 16, nullptr, 0), ZX_ERR_BAD_STATE);
+    EXPECT_STATUS(uncommitted.op_range(ZX_VMO_OP_ZERO, 0, kPageSize, nullptr, 0), ZX_ERR_BAD_STATE);
+    EXPECT_STATUS(uncommitted.op_range(ZX_VMO_OP_ZERO, 0, kPageSize + 16, nullptr, 0),
+                  ZX_ERR_BAD_STATE);
+    EXPECT_EQ(0u, VmoPopulatedBytes(uncommitted));
+
+    zx::vmo committed;
+    ASSERT_OK(zx::vmo::create(kPageSize * 2, 0, &committed));
+    ASSERT_OK(committed.write(fill.data(), 0, fill.size_bytes()));
+    ASSERT_EQ(kPageSize * 2, VmoPopulatedBytes(committed));
+    ASSERT_OK(committed.set_cache_policy(policy));
+    EXPECT_STATUS(committed.op_range(ZX_VMO_OP_ZERO, 0, 0, nullptr, 0), ZX_ERR_BAD_STATE);
+    EXPECT_STATUS(committed.op_range(ZX_VMO_OP_ZERO, 0, 16, nullptr, 0), ZX_ERR_BAD_STATE);
+    EXPECT_STATUS(committed.op_range(ZX_VMO_OP_ZERO, 0, kPageSize, nullptr, 0), ZX_ERR_BAD_STATE);
+    EXPECT_STATUS(committed.op_range(ZX_VMO_OP_ZERO, 0, kPageSize + 16, nullptr, 0),
+                  ZX_ERR_BAD_STATE);
+    EXPECT_EQ(kPageSize * 2, VmoPopulatedBytes(committed));
+  }
 }
 
 }  // namespace vmo_test
