@@ -6,17 +6,19 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# This is a partial, Bazel-only, headers-only target: it only provides
-# <lib/arch/intrin.h>, which is all that its current Bazel users (fasttime and,
-# through it, the Starnix vDSO) need. It is not a migration of this directory:
-# BUILD.gn is hand-written and not generated from this file, and GN's
+# This is a partial, Bazel-only target: it only provides <lib/arch/asm.h>,
+# <lib/arch/intrin.h>, and <lib/arch/x86/cpuid.h> (with cpuid.cc), which is
+# all that its current Bazel users need. It is not a migration of this
+# directory: BUILD.gn is hand-written and not generated from this file, and GN's
 # //zircon/kernel/lib/arch is the full static_library.
 fx_cc_library(
     name = "arch",
+    srcs = ["cpuid.cc"],
     hdrs = [
         "include/lib/arch/asm.h",
         "include/lib/arch/backtrace.h",
         "include/lib/arch/internal/asm.h",
+        "include/lib/arch/x86/cpuid.h",
     ] + select({
         "@platforms//cpu:arm": [
             "arm/include/lib/arch/asm.h",
@@ -58,7 +60,10 @@ fx_cc_library(
         "//zircon/system:__subpackages__",
         "//zircon/third_party:__subpackages__",
     ],
-    deps = select({
+    deps = [
+        # <lib/arch/x86/cpuid.h> has #include <hwreg/asm.h> and <hwreg/bitfields.h>.
+        "//zircon/system/ulib/hwreg:headers",
+    ] + select({
         "@platforms//cpu:arm": [],
         "@platforms//cpu:arm64": [],
         "@platforms//cpu:riscv64": [],
