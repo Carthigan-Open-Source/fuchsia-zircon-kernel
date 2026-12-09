@@ -117,7 +117,7 @@ if (is_fuchsia) {
       "//sdk/lib/async",
     ]
     sdk = "shared"
-    bazel_target = ":trace-engine_gn_outputs"
+    bazel_target = ":trace-engine.gn_outputs"
     check_includes_strict = false
   }
 }

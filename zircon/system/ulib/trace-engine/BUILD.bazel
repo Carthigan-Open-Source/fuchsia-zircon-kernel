@@ -84,7 +84,7 @@ idk_cc_source_library(
 # Allow dependents to #include transitive public_deps headers without
 # declaring direct dependencies on them.
 # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
-# @bazel2gn:raw_attribute:bazel_target = ":trace-engine_gn_outputs"
+# @bazel2gn:raw_attribute:bazel_target = ":trace-engine.gn_outputs"
 # @bazel2gn:raw_attribute:check_includes_strict = false
 idk_cc_shared_library_zx(
     name = "trace-engine",
