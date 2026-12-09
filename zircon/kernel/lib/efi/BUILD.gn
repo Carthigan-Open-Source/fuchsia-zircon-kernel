@@ -233,6 +233,7 @@ if (!is_kernel) {
       "src/testing/lib.rs",
       "src/testing/mock_protocols.rs",
       "src/testing/stub_boot_services.rs",
+      "src/testing/stub_runtime_services.rs",
     ]
     deps = [ ":efi-rs" ]
     if (is_linux || is_fuchsia || is_mac) {

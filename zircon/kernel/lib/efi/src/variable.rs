@@ -137,7 +137,7 @@ mod tests {
 
     const EFI_GUID_0: EfiGuid = EfiGuid::new(0x0, 0x0, 0x0, [0x0; 8]);
 
-    fn variable_id_fixture() -> [VariableId; 11] {
+    fn variable_id_fixture() -> [VariableId; 14] {
         let name_ctrl: [u16; 7] =
             [b'a' as u16, b'\t' as u16, b'b' as u16, b'\n' as u16, b'c' as u16, 0x0001, 0x0002];
         let name_mixed: [u16; 12] = [
@@ -154,14 +154,27 @@ mod tests {
             b'@' as u16,
             b'#' as u16,
         ];
+        let utf16_name = |s: &str| {
+            let units = fbl::Vector::try_from_iter(s.encode_utf16()).unwrap();
+            EfiString::from_utf16(&units[..])
+        };
         let name_var0: [u16; 4] = [b'v' as u16, b'a' as u16, b'r' as u16, b'0' as u16];
         let name_var1: [u16; 4] = [b'v' as u16, b'a' as u16, b'r' as u16, b'1' as u16];
+        let guid_nz = EfiGuid::new(
+            0x00010203,
+            0x0405,
+            0x0607,
+            [0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f],
+        );
 
         [
             VariableId::new(EfiString::from_utf16(&[]), EFI_GUID_0),
             VariableId::new(EfiString::from_utf16(&[]), EfiGuid::new(0x1, 0x0, 0x0, [0x0; 8])),
             VariableId::new(EfiString::from_utf16(&name_ctrl), EFI_GUID_0),
             VariableId::new(EfiString::from_utf16(&name_mixed), EFI_GUID_0),
+            VariableId::new(utf16_name("abcDEF123!@#Δ☹☼"), guid_nz),
+            VariableId::new(utf16_name("abcDEF123!@#Δ☹☼1"), guid_nz),
+            VariableId::new(utf16_name("abcDEF123!@#Δ☹☼2"), guid_nz),
             VariableId::new(EfiString::from_utf16(&name_var0), EFI_GUID_0),
             VariableId::new(
                 EfiString::from_utf16(&name_var0),
@@ -189,13 +202,16 @@ mod tests {
         ]
     }
 
-    fn variable_fixture() -> [Variable; 11] {
+    fn variable_fixture() -> [Variable; 14] {
         let mut ids = variable_id_fixture().into_iter();
         let mut values = [
             fbl::Vector::try_from_iter([0x00]).unwrap(),
             fbl::Vector::try_from_iter([0x01]).unwrap(),
             fbl::Vector::try_from_iter([0x00]).unwrap(),
             fbl::Vector::try_from_iter([0x02]).unwrap(),
+            fbl::Vector::try_from_iter([0x0d]).unwrap(),
+            fbl::Vector::try_from_iter([0x0e]).unwrap(),
+            fbl::Vector::try_from_iter([0x0f]).unwrap(),
             fbl::Vector::try_from_iter([0x03]).unwrap(),
             fbl::Vector::try_from_iter([0x04]).unwrap(),
             fbl::Vector::try_from_iter([0x05, 0x06]).unwrap(),
@@ -225,7 +241,16 @@ mod tests {
     fn test_eq() {
         let input = variable_id_fixture();
         for a in &input {
-            assert_eq!(a, a);
+            let copy = VariableId::new(
+                EfiString::from_utf16(a.name.as_utf16()),
+                EfiGuid::new(
+                    a.vendor_guid.data1,
+                    a.vendor_guid.data2,
+                    a.vendor_guid.data3,
+                    a.vendor_guid.data4,
+                ),
+            );
+            assert_eq!(*a, copy);
         }
     }
 

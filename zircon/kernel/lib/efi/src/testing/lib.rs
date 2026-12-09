@@ -18,6 +18,7 @@ mod mock_protocols;
 #[cfg(feature = "std_stdio")]
 mod stdio_file_protocol;
 mod stub_boot_services;
+mod stub_runtime_services;
 
 pub use fake_disk_io::FakeDiskIoProtocol;
 pub use fake_network::FakeManagedNetworkProtocol;
@@ -28,6 +29,7 @@ pub use mock_protocols::{
 #[cfg(feature = "std_stdio")]
 pub use stdio_file_protocol::{CFile, StdioFileProtocol};
 pub use stub_boot_services::{MockBootServices, StubBootServices};
+pub use stub_runtime_services::{MockRuntimeServices, StubRuntimeServices};
 
 type PanicPayload = Box<dyn Any + Send + 'static>;
 
