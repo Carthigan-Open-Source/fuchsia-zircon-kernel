@@ -14,9 +14,18 @@ use core::pin::Pin;
 
 mod fake_disk_io;
 mod fake_network;
+mod mock_protocols;
+#[cfg(feature = "std_stdio")]
+mod stdio_file_protocol;
 
 pub use fake_disk_io::FakeDiskIoProtocol;
 pub use fake_network::FakeManagedNetworkProtocol;
+pub use mock_protocols::{
+    MockSerialIoProtocol, MockServiceBindingProtocol, MockSimpleTextInputProtocol,
+    MockSimpleTextOutputProtocol, MockTcp6Protocol,
+};
+#[cfg(feature = "std_stdio")]
+pub use stdio_file_protocol::{CFile, StdioFileProtocol};
 
 type PanicPayload = Box<dyn Any + Send + 'static>;
 

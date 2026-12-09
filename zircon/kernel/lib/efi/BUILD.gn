@@ -214,6 +214,14 @@ kernel_rust_crate("efi-rs") {
 }
 
 if (!is_kernel) {
+  if (is_linux || is_fuchsia || is_mac) {
+    source_set("efi-stdio-shim") {
+      testonly = true
+      visibility = [ ":*" ]
+      sources = [ "src/testing/stdio_file_shim.c" ]
+    }
+  }
+
   rustc_library("efi-testing-rs") {
     testonly = true
     name = "efi_testing"
@@ -223,8 +231,14 @@ if (!is_kernel) {
       "src/testing/fake_disk_io.rs",
       "src/testing/fake_network.rs",
       "src/testing/lib.rs",
+      "src/testing/mock_protocols.rs",
     ]
     deps = [ ":efi-rs" ]
+    if (is_linux || is_fuchsia || is_mac) {
+      sources += [ "src/testing/stdio_file_protocol.rs" ]
+      features = [ "std_stdio" ]
+      deps += [ ":efi-stdio-shim" ]
+    }
     with_unit_tests = true
   }
 
