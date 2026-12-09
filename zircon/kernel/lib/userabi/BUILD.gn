@@ -20,7 +20,6 @@ static_library("userabi") {
     sources = [ "userabi_ffi.cc" ]
     deps = [
       ":userabi-rs",
-      "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/lib/console",
       "//zircon/kernel/lib/counters",
       "//zircon/kernel/lib/crashlog",

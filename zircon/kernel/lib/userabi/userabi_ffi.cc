@@ -4,7 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include <lib/boot-options/boot-options.h>
 #include <lib/fasttime/internal/abi.h>
 #include <lib/userabi/vdso-constants.h>
 #include <stddef.h>
