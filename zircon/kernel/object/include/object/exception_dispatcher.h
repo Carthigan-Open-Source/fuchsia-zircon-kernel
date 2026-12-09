@@ -50,9 +50,7 @@ class ExceptionDispatcher final : public Dispatcher, public fbl::Recyclable<Exce
   ~ExceptionDispatcher() final;
 
   zx_koid_t get_related_koid() const final { return ZX_KOID_INVALID; }
-  bool is_waitable() const final {
-    return (ZX_DEFAULT_EXCEPTION_RIGHTS & ZX_RIGHT_WAIT) != 0;  // NOLINT(bugprone-signed-bitwise)
-  }
+  bool is_waitable() const final { return (ZX_DEFAULT_EXCEPTION_RIGHTS & ZX_RIGHT_WAIT) != 0; }
 
   zx_status_t user_signal_self(uint32_t clear_mask, uint32_t set_mask) final {
     return UserSignalSelfSolo(this, clear_mask, set_mask, 0);

@@ -11,7 +11,6 @@
 // Immediately after construction, virtual interrupt objects assert
 // ZX_VIRTUAL_INTERRUPT_UNTRIGGERED.
 InterruptDispatcher::InterruptDispatcher(uint32_t flags, uint32_t options)
-    // NOLINTNEXTLINE(bugprone-signed-bitwise)
     : Dispatcher(DispatcherKind::kInterrupt,
                  (options & ZX_INTERRUPT_VIRTUAL) ? ZX_VIRTUAL_INTERRUPT_UNTRIGGERED : 0u) {
   DISPATCHER_VERIFY_OFFSET(InterruptDispatcher, kInterruptDispatcherStateOffset);
