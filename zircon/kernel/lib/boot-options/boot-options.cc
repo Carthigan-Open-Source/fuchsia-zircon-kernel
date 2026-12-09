@@ -416,9 +416,6 @@ bool BootOptions::Parse(std::string_view value, X86WallclockType BootOptions::* 
 
 #ifdef _KERNEL
 extern "C" {
-// TODO(https://fxbug.dev/537458631): Remove the annotations once cross-language inlining works.
-FFI_ALWAYS_INLINE const BootOptions* cpp_boot_options_get() { return &BootOptions::Get(); }
-
 void cpp_boot_options_init_default(ffi::Uninitialized<BootOptions>* opts) {
   static_assert(std::is_trivially_destructible_v<BootOptions>);
   static_assert(alignof(ffi::Uninitialized<BootOptions>) >= alignof(BootOptions));

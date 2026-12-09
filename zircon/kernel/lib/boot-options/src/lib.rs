@@ -1521,41 +1521,118 @@ pub struct BootOptions {
     pub x86_wallclock: X86WallclockType,
 }
 
-// SAFETY: These match the declarations in <lib/boot-options/boot-options.h>,
-// where `BootOptions` has the layout of its C++ counterpart (asserted above).
-unsafe extern "C" {
-    /// Returns a pointer to the global `BootOptions` instance.
-    ///
-    /// # Safety
-    ///
-    /// This is always safe to call in the kernel proper. The returned pointer
-    /// is non-null and aligned, and the instance it points to is valid and
-    /// never modified for the lifetime of the kernel.
-    #[cfg(feature = "kernel")]
-    fn cpp_boot_options_get() -> *const BootOptions;
-}
+// Where the global `BootOptions` instance lives is selected by `--cfg=storage`.
+//
+//  * `storage = "static"`: This crate provides the storage itself. The
+//    instance is only modified through `get_mut()` and its C++ counterpart,
+//    under the contract of the former.
+//
+//  * `storage = "handoff"`: The instance is the one that
+//    `kBootConstants.boot_options` points to. Whoever sets this is
+//    responsible for the program being entered with that pointer already
+//    set: non-null, aligned, and pointing to a fully initialized
+//    `BootOptions` that is never modified thereafter.
+//
+// With neither, there is no global instance.
 
-impl BootOptions {
-    /// Returns a shared reference to the global `BootOptions` instance.
-    #[cfg(feature = "kernel")]
-    #[inline]
-    pub fn get() -> &'static Self {
-        // SAFETY: `cpp_boot_options_get()` has no preconditions in the kernel
-        // proper, to which the "kernel" feature is limited. The pointer it
-        // returns is that of the instance in the permanent hand-off data,
-        // which is set before the kernel's first instruction: it is non-null
-        // and aligned, and points to a fully initialized `BootOptions` (the
-        // layout being that of C++, as asserted above, and each field holding
-        // a valid value of its type) that is never modified thereafter, and
-        // so may be shared for `'static`.
-        unsafe { cpp_boot_options_get().as_ref_unchecked() }
+cfg_select! {
+    storage = "static" => {
+        use core::cell::UnsafeCell;
+
+        /// The storage for the global `BootOptions` instance where this crate
+        /// provides it.
+        struct Storage(UnsafeCell<BootOptions>);
+
+        // SAFETY: The instance is only modified through `get_mut()` and its
+        // C++ counterpart, whose callers must ensure that nothing else
+        // accesses it meanwhile. Short of that it is only read, which any
+        // number of threads may do at once.
+        unsafe impl Sync for Storage {}
+
+        static STORAGE: Storage = Storage(UnsafeCell::new(BootOptions::new()));
+
+        impl BootOptions {
+            /// Returns a shared reference to the global `BootOptions` instance,
+            /// which lives in storage that this crate provides. It holds the default
+            /// values until the options are parsed, so it is valid from the very
+            /// first instruction.
+            #[inline]
+            pub fn get() -> &'static Self {
+                // SAFETY: The instance is always initialized. It is only modified
+                // through `get_mut()` and its C++ counterpart, whose callers are to
+                // ensure that no reference given out here beforehand is used again.
+                unsafe { &*STORAGE.0.get() }
+            }
+
+            /// Returns an exclusive reference to the same instance as `get()`, for
+            /// direct mutation. This is only defined where this crate provides the
+            /// storage.
+            ///
+            /// # Safety
+            ///
+            /// The caller must ensure that no reference obtained from `get()`
+            /// before this call is used again after it. The caller must also
+            /// ensure that, for as long as the returned reference is used, the
+            /// instance is not accessed in any other way: not through `get()`
+            /// or another call to this, and not from C++.
+            #[inline]
+            pub unsafe fn get_mut() -> &'static mut Self {
+                // SAFETY: The instance is always initialized, and the caller
+                // guarantees that access through the reference is exclusive.
+                unsafe { &mut *STORAGE.0.get() }
+            }
+        }
     }
+    storage = "handoff" => {
+        use handoff::BootConstants;
+
+        impl BootOptions {
+            /// Returns a shared reference to the global `BootOptions` instance,
+            /// which is the one that `kBootConstants.boot_options` points to.
+            #[inline]
+            pub fn get() -> &'static Self {
+                let options = BootConstants::get().boot_options.as_ptr().cast::<Self>();
+                // SAFETY: `storage = "handoff"` requires that the pointer was set
+                // before the program was entered: it is non-null and aligned, and
+                // points to a fully initialized `BootOptions` (the layout being that
+                // of C++, as asserted above, and each field holding a valid value of
+                // its type) that is never modified thereafter, and so may be shared
+                // for `'static`.
+                unsafe { options.as_ref_unchecked() }
+            }
+        }
+    }
+    _ => {}
 }
 
 impl Default for BootOptions {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Returns a pointer to the global `BootOptions` instance: see
+/// `BootOptions::Get()` in <lib/boot-options/boot-options.h>.
+// SAFETY: This matches the declaration in that header, `BootOptions` having
+// the layout of its C++ counterpart (asserted above), and has no other
+// definition.
+#[cfg(any(storage = "static", storage = "handoff"))]
+#[unsafe(no_mangle)]
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_boot_options_get() -> *const BootOptions {
+    core::ptr::from_ref(BootOptions::get())
+}
+
+/// Returns a pointer to the same instance for direct mutation: see
+/// `BootOptions::GetMut()` in <lib/boot-options/boot-options.h>.
+// SAFETY: As above.
+#[cfg(storage = "static")]
+#[unsafe(no_mangle)]
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_boot_options_get_mut() -> *mut BootOptions {
+    STORAGE.0.get()
 }
 
 /// Calls `f` with the name and value of each whitespace-separated word of a

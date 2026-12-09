@@ -66,17 +66,6 @@ static_library("boot-options") {
       "//zircon/kernel/lib/libc",
     ]
   }
-
-  # Where the global instance returned by BootOptions::Get() lives depends on
-  # the environment.  Outside of these environments there is no such instance.
-  if (toolchain_environment == "kernel.phys") {
-    # The library provides the storage itself, along with BootOptions::GetMut().
-    sources += [ "static-storage.cc" ]
-  } else if (toolchain_environment == "kernel") {
-    # The instance is the one handed off by physboot via kBootConstants.
-    sources += [ "handoff-storage.cc" ]
-    deps += [ "//zircon/kernel/phys/handoff:headers" ]
-  }
 }
 
 library_headers("headers") {
@@ -183,14 +172,20 @@ rustc_library("boot-options-rs") {
   ]
   proc_macro_deps = [ "macro:boot-options-macro" ]
 
-  features = []
-
-  # The global BootOptions instance is only accessible from Rust in the kernel
-  # proper.
-  if (toolchain_environment == "kernel") {
-    features += [ "kernel" ]
-    link_deps = [ ":boot-options" ]
+  # Where the global BootOptions instance lives depends on the environment,
+  # and is selected with --cfg=storage; see src/lib.rs.  Outside of these
+  # environments there is no such instance.
+  if (toolchain_environment == "kernel.phys") {
+    # The crate provides the storage itself.
+    rustflags = [ "--cfg=storage=\"static\"" ]
+  } else if (toolchain_environment == "kernel") {
+    # The instance is the one handed off by physboot via kBootConstants,
+    # which requires that to be set before entry - as it is for the kernel.
+    rustflags = [ "--cfg=storage=\"handoff\"" ]
+    deps += [ "//zircon/kernel/phys/handoff:handoff-rs" ]
   }
+
+  features = []
 
   # On the host, BootOptions is serializable.
   if (is_host) {

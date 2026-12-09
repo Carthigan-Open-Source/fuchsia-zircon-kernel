@@ -22,6 +22,10 @@ pub use libarch::EarlyTicks;
 
 use core::ffi::c_void;
 
+// TODO(https://fxbug.dev/570645527): Remove when phys executables can
+// transitively depend on boot-options solely through Rust.
+use boot_options as _;
+
 /// The bootloader-provided argument to `_start` (e.g., a pointer to a ZBI or
 /// a flattened devicetree).
 ///

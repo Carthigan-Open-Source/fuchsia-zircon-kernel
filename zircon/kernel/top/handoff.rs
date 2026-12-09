@@ -11,9 +11,8 @@ use core::ptr::{NonNull, null_mut};
 
 use fbl::{RefPtr, Vector};
 use handoff::{
-    BootConstants, BootOptions, PhysBootTimes_Index, PhysElfImage, PhysHandoff,
-    PhysHandoffPtr as HandoffPtr, PhysVmo, ZirconAbiSpec, ZirconAbiSpec_Stack,
-    ZirconAbiSpec_kMagic,
+    BootConstants, PhysBootTimes_Index, PhysElfImage, PhysHandoff, PhysHandoffPtr as HandoffPtr,
+    PhysVmo, ZirconAbiSpec, ZirconAbiSpec_Stack, ZirconAbiSpec_kMagic,
 };
 use init::LkInitLevel;
 use libarch::EarlyTicks;
@@ -227,16 +226,6 @@ static ZIRCON_ABI_SPEC: SyncZirconAbiSpec = SyncZirconAbiSpec(ZirconAbiSpec {
     always_bypass_debuglog: cfg!(enable_kernel_ll_debug),
     kernel_debug_level: KERNEL_DEBUG_LEVEL,
 });
-
-/// Returns the global `BootOptions` pointer from `kBootConstants` for C++ and Rust callers.
-// SAFETY: Exported symbol matches `extern "C" const BootOptions* rust_boot_options_get()` in
-// `<lib/boot-options/boot-options.h>` and has no other definition in the kernel.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_boot_options_get() -> *const BootOptions {
-    BootConstants::get().boot_options.as_ptr()
-}
 
 // Defines `kBootConstants` in `.rodata.kBootConstants` so the compiler cannot see its initializer
 // and therefore cannot fold away reads of its contents. The link-time image is filled with
