@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 #include <inttypes.h>
-#include <lib/boot-options/boot-options.h>
 #include <lib/code-patching/code-patches.h>
 #include <lib/fit/function.h>
 #include <lib/zbitl/error-stdio.h>
@@ -58,8 +57,9 @@ enum ModuleId : unsigned int {
 constexpr ktl::string_view kElfPhysKernel = "vmzircon";
 
 void LogSerial(FILE* out = stdout) {
-  fprintf(out, "%s: Console configured as ", ProgramName());
-  BootOptions::Get().Show("kernel.serial"sv, false, out);
+  fprintf(out, "%s: Console configured as kernel.serial=", ProgramName());
+  gPhysStdout.uart().Unparse(out);
+  fprintf(out, "\n");
 }
 
 void PatchElfKernel(ElfImage& kernel, const ArchPatchInfo& patch_info) {

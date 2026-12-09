@@ -49,7 +49,6 @@ source_set("physboot.cpp") {
     "//src/lib/zbitl",
     "//zircon/kernel/arch/$zircon_cpu/code-patches",
     "//zircon/kernel/lib/arch",
-    "//zircon/kernel/lib/boot-options",
     "//zircon/kernel/lib/code-patching",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
