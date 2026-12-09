@@ -64,7 +64,7 @@ fx_cc_test_binary(
     # actually happened when expected or not.  (It tests that as a baseline to
     # verify that its test of preventing ICF is actually meaningful.)
     defines = select({
-        "//build/bazel/config/variant_features/instrumented:true": ["ICF_WORKS=false"],
+        "//build/bazel/config/variant_features:instrumented_true": ["ICF_WORKS=false"],
         "//conditions:default": ["ICF_WORKS=true"],
     }),
     deps = [
