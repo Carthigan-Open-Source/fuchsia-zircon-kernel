@@ -1097,7 +1097,12 @@ impl ChainLockProof<'_, WaitQueueBase> {
         unsafe {
             self.collection_mut().remove(t);
         }
-        t.recompute_effective_profile();
+        // SAFETY: `t` proves `t.owner()`'s lock is held exclusively, `self` proves the lock of the
+        // wait queue it is blocked in is held, and a blocked thread is not associated with any
+        // scheduler.
+        unsafe {
+            t.recompute_effective_profile();
+        }
         // SAFETY: `self` proves the wait queue lock is held, and `t.owner()` was just removed from
         // `self.collection_mut()` (which resets its sort key and subtree min deadline), restoring
         // the set of threads in `collection` and its `OwnedWaitQueue`

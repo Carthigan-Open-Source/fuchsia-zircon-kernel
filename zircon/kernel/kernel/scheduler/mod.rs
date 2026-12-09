@@ -219,6 +219,7 @@ pub use profile::{
     SchedDeadlineParams, SchedDiscipline, SchedulerQueueState, SchedulerState,
     WaitQueueInheritedSchedulerState,
 };
+use reschedule::RescheduleTimeslice;
 pub(crate) use reschedule::trampoline_lock_handoff;
 pub use run_queue::{RunQueue, find_earliest_eligible_thread};
 
@@ -2748,41 +2749,41 @@ pub unsafe fn yield_thread(current_thread: *mut Thread) {
     debug_assert_eq!(current_thread, super::thread::current_get());
     // SAFETY: `current_thread` is valid.
     debug_assert!(!unsafe { Thread::is_idle_ptr(current_thread) });
-    let sched = {
-        // SAFETY: `current_thread` is valid and its lock is held by the caller, with no
-        // conflicting reference or proof live; `state` is scoped to this block so no reference
-        // remains live across `reschedule_common`.
-        let state = unsafe { &mut *Thread::scheduler_state_raw(current_thread) };
-        if state.effective_profile.is_fair() {
-            // Update the virtual timeline in preparation for snapping the thread's
-            // effective finish time to the current virtual time.
+
+    // `current_thread` is running on this CPU with interrupts disabled and its lock held, so no
+    // other CPU can write its `effective_profile` or `start_time`, while another CPU holding only
+    // `queue_lock_` (for example, `dump_to`) may concurrently read them via raw pointers. Project
+    // fields through the raw pointer rather than forming `&mut SchedulerState`, and defer expiring
+    // `time_slice_used_ns` until `reschedule_common` holds `queue_lock_`.
+    // SAFETY: `current_thread` is valid and its lock is held exclusively by the caller.
+    let (is_fair, start_time) = unsafe {
+        let state_ptr = Thread::scheduler_state_raw(current_thread);
+        let is_fair = EffectiveProfile::discipline_raw(&raw const (*state_ptr).effective_profile)
+            == SchedDiscipline::Fair;
+        (is_fair, (*state_ptr).start_time)
+    };
+    if is_fair {
+        // If the thread is running in an eligible activation, expire the time slice
+        // to push it into the next activation, potentially allowing other eligible
+        // threads to run. However, if the start time is in the future, this thread
+        // is running because there were no other eligible fair threads to run and
+        // the eligible time was snapped forward. In that case, avoid pushing the
+        // activation further into the future.
+        let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
+        if start_time < now {
             let current_cpu = crate::arch_rs::curr_cpu_num();
             // SAFETY: `current_cpu` is a valid CPU number.
             let sched = unsafe { scheduler_get(current_cpu) };
-
-            // If the thread is running in an eligible activation, expire the time slice
-            // to push it into the next activation, potentially allowing other eligible
-            // threads to run. However, if the start time is in the future, this thread
-            // is running because there were no other eligible fair threads to run and
-            // the eligible time was snapped forward. In that case, avoid pushing the
-            // activation further into the future.
-            let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
-            if state.start_time < now {
-                state.time_slice_used_ns = state.time_slice_ns;
-                Some(sched)
-            } else {
-                None
+            // SAFETY: `sched` and `current_thread` are valid, and `current_thread`'s
+            // lock is the sole lock held in the active `ChainLockTransaction` with no
+            // conflicting `ChainLockProof` or live borrow of its lock-protected state.
+            unsafe {
+                (*sched).reschedule_common(
+                    current_thread,
+                    trace.as_erased(),
+                    RescheduleTimeslice::Expire,
+                );
             }
-        } else {
-            None
-        }
-    };
-    if let Some(sched) = sched {
-        // SAFETY: `sched` and `current_thread` are valid, and `current_thread`'s
-        // lock is the sole lock held in the active `ChainLockTransaction` with no
-        // conflicting `ChainLockProof` or live borrow of its lock-protected state.
-        unsafe {
-            (*sched).reschedule_common(current_thread, trace.as_erased());
         }
     }
 }
@@ -2843,12 +2844,16 @@ unsafe fn preempt_locked(current_thread: *mut Thread, preempt_type: PreemptType)
         return;
     }
 
+    #[cfg(debug_assertions)]
     {
-        // SAFETY: `current_thread` is valid and its lock is held by the caller.
-        let state = unsafe { &*Thread::scheduler_state_raw(current_thread) };
-        debug_assert!(state.curr_cpu == current_cpu);
-        debug_assert!(state.last_cpu == state.curr_cpu);
-        debug_assert_eq!(state.state, ThreadState::Running);
+        // SAFETY: `current_thread` is valid and running on this CPU with its lock held; project
+        // individual fields through the raw pointer to avoid forming `&SchedulerState`.
+        unsafe {
+            let state_ptr = Thread::scheduler_state_raw(current_thread);
+            debug_assert_eq!((*state_ptr).curr_cpu, current_cpu);
+            debug_assert_eq!((*state_ptr).last_cpu, (*state_ptr).curr_cpu);
+            debug_assert_eq!((*state_ptr).state, ThreadState::Running);
+        }
     }
 
     // SAFETY: `current_cpu` is a valid CPU number.
@@ -2857,7 +2862,7 @@ unsafe fn preempt_locked(current_thread: *mut Thread, preempt_type: PreemptType)
     // is the sole lock held in the active `ChainLockTransaction` with no
     // conflicting `ChainLockProof` or live borrow of its lock-protected state.
     unsafe {
-        (*sched).reschedule_common(current_thread, trace.as_erased());
+        (*sched).reschedule_common(current_thread, trace.as_erased(), RescheduleTimeslice::Keep);
     }
 }
 
@@ -2896,11 +2901,15 @@ pub unsafe fn reschedule(current_thread: *mut Thread) {
         return;
     }
 
+    #[cfg(debug_assertions)]
     {
-        // SAFETY: `current_thread` is valid and its lock is held by the caller.
-        let state = unsafe { &*Thread::scheduler_state_raw(current_thread) };
-        debug_assert!(state.curr_cpu == current_cpu);
-        debug_assert!(state.last_cpu == state.curr_cpu);
+        // SAFETY: `current_thread` is valid and running on this CPU with its lock held; project
+        // individual fields through the raw pointer to avoid forming `&SchedulerState`.
+        unsafe {
+            let state_ptr = Thread::scheduler_state_raw(current_thread);
+            debug_assert_eq!((*state_ptr).curr_cpu, current_cpu);
+            debug_assert_eq!((*state_ptr).last_cpu, (*state_ptr).curr_cpu);
+        }
     }
 
     // SAFETY: `current_cpu` is a valid CPU number.
@@ -2909,7 +2918,7 @@ pub unsafe fn reschedule(current_thread: *mut Thread) {
     // is the sole lock held in the active `ChainLockTransaction` with no
     // conflicting `ChainLockProof` or live borrow of its lock-protected state.
     unsafe {
-        (*sched).reschedule_common(current_thread, trace.as_erased());
+        (*sched).reschedule_common(current_thread, trace.as_erased(), RescheduleTimeslice::Keep);
     }
 }
 
@@ -2957,7 +2966,7 @@ unsafe fn reschedule_internal_raw(current_thread: *mut Thread) {
     // is the sole lock held in the active `ChainLockTransaction` with no
     // conflicting `ChainLockProof` or live borrow of its lock-protected state.
     unsafe {
-        (*sched).reschedule_common(current_thread, trace.as_erased());
+        (*sched).reschedule_common(current_thread, trace.as_erased(), RescheduleTimeslice::Keep);
     }
 }
 
@@ -3271,7 +3280,11 @@ pub unsafe fn block(
     // `ChainLockProof` or `KCell` borrow is live across the call.
     unsafe {
         let sched = scheduler_get(crate::arch_rs::curr_cpu_num());
-        (*sched).reschedule_common(current_thread_ptr, trace.as_erased());
+        (*sched).reschedule_common(
+            current_thread_ptr,
+            trace.as_erased(),
+            RescheduleTimeslice::Keep,
+        );
     }
 }
 

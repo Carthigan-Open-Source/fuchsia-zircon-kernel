@@ -204,6 +204,60 @@ mod tests {
         }
     }
 
+    /// Verifies raw-pointer dirty-flag marking on `EffectiveProfile` preserves profile fields.
+    #[test]
+    fn test_effective_profile_mark_dirty_raw() {
+        // The dirty-flag assertions below are active only when
+        // `scheduler_extra_invariant_validation` is enabled; in default builds (`dirty_flags`
+        // absent), the raw helpers are no-ops and this test only verifies that the remaining
+        // profile fields are left intact.
+        let mut ep = EffectiveProfile::new(&BaseProfile::new_deadline(
+            SchedDeadlineParams {
+                capacity_ns: sched_ms(2),
+                deadline_ns: sched_ms(10),
+                utilization: SchedUtilization::from_raw(0),
+            },
+            true,
+        ));
+        let orig_weight = ep.weight;
+        let orig_capacity = ep.capacity_ns;
+        let orig_deadline = ep.deadline_ns;
+        let orig_utilization = ep.utilization;
+        let orig_critical = ep.critical;
+
+        #[cfg(scheduler_extra_invariant_validation)]
+        unittest::expect_eq!(ep.dirty_flags, EffectiveProfile::DIRTY_FLAG_CLEAN);
+
+        // Derive a fresh raw pointer per write so interleaved reads through `ep` never
+        // invalidate a reused tag under Stacked Borrows or Tree Borrows.
+        // SAFETY: `ep` is stack-local and exclusively owned by this test.
+        unsafe {
+            EffectiveProfile::mark_base_profile_changed_raw(&raw mut ep);
+        }
+        #[cfg(scheduler_extra_invariant_validation)]
+        unittest::expect_eq!(ep.dirty_flags, EffectiveProfile::DIRTY_FLAG_BASE_DIRTY);
+
+        // SAFETY: `ep` is stack-local and exclusively owned by this test.
+        unsafe {
+            EffectiveProfile::mark_inherited_profile_changed_raw(&raw mut ep);
+        }
+        #[cfg(scheduler_extra_invariant_validation)]
+        unittest::expect_eq!(
+            ep.dirty_flags,
+            EffectiveProfile::DIRTY_FLAG_BASE_DIRTY | EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY,
+        );
+
+        unittest::expect_eq!(ep.weight.raw_value(), orig_weight.raw_value());
+        unittest::expect_eq!(ep.capacity_ns.raw_value(), orig_capacity.raw_value());
+        unittest::expect_eq!(ep.deadline_ns.raw_value(), orig_deadline.raw_value());
+        unittest::expect_eq!(ep.utilization.raw_value(), orig_utilization.raw_value());
+        unittest::expect_eq!(ep.critical, orig_critical);
+
+        ep.clean();
+        #[cfg(scheduler_extra_invariant_validation)]
+        unittest::expect_eq!(ep.dirty_flags, EffectiveProfile::DIRTY_FLAG_CLEAN);
+    }
+
     /// Verifies `BandwidthReservationCache::add` insertion, eviction, and update behavior.
     #[test]
     fn test_bandwidth_reservation_cache_add() {

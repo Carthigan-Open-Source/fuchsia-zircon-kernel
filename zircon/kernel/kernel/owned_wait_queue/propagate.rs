@@ -479,8 +479,9 @@ impl OwnedWaitQueue {
     /// # Safety
     ///
     /// The caller must ensure that the locks of `thread` and of every node in the PI chain
-    /// downstream of the propagation which reached `thread` are held by the active transaction,
-    /// and that no other proof or guard for `thread` is used during the call.
+    /// downstream of the propagation which reached `thread` (including any wait queue `thread` is
+    /// blocked in, even if it is not an `OwnedWaitQueue`) are held by the active transaction, and
+    /// that no other proof or guard for `thread` is used during the call.
     unsafe fn apply_ipv_delta_to_thread(
         old_ipv: Option<&InheritedProfileValues>,
         new_ipv: Option<&InheritedProfileValues>,
@@ -504,7 +505,11 @@ impl OwnedWaitQueue {
         // Only the fields of the thread's `SchedulerState` which are guarded by its lock are
         // accessed (through field projections), since a thread at the end of a PI chain may be in
         // another CPU's run queue, whose `queue_lock_` guards its other fields.
-        thread_proof.effective_profile_mut().mark_inherited_profile_changed();
+        // SAFETY: The caller holds the locks of `thread` and of every downstream node in its PI
+        // chain, which includes the lock of the wait queue `thread` is blocked in, if any.
+        unsafe {
+            thread_proof.mark_inherited_profile_changed();
+        }
         let thread_min_deadline = {
             let thread_ipv = thread_proof.inherited_profile_values_mut();
             thread_ipv.total_weight += weight_delta;
@@ -1194,7 +1199,8 @@ impl OwnedWaitQueue {
                 // Propagate from the current `owq_iter` to the current `thread_iter`.
                 // Apply the change in pressure to the next thread in the chain.
                 thread_iter.lock().assert_held(clt_token);
-                // SAFETY: `thread_iter`'s lock (and the rest of the PI chain) is held.
+                // SAFETY: `thread_iter`'s lock and every lock downstream in the PI chain
+                // (including any wait queue it is blocked in) are held.
                 unsafe { Self::apply_ipv_delta_to_thread(lost_ipv, added_ipv, thread_iter) };
                 // SAFETY:
                 // - `upstream_node` and `thread_iter` are distinct nodes in the acyclic locked PI
@@ -1291,7 +1297,12 @@ impl OwnedWaitQueue {
             {
                 let mut thread_proof = thread_guard.proof();
                 *thread_proof.base_profile_mut() = *profile;
-                thread_proof.effective_profile_mut().mark_base_profile_changed();
+                // SAFETY: `thread_guard` holds `thread`'s lock, and `lock_pi_chain_from_thread`
+                // locked the rest of its PI chain, including the wait queue it is blocked in, if
+                // any.
+                unsafe {
+                    thread_proof.mark_base_profile_changed();
+                }
             }
             // SAFETY: The entire PI chain starting from `thread` is locked, the transaction is
             // finalized, and `thread`'s base profile was just changed.

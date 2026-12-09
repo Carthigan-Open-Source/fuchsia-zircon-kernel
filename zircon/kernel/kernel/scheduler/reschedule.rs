@@ -47,6 +47,18 @@ pub enum CpuStatsSegmentType {
     Idle = 1,
 }
 
+/// Whether `Scheduler::reschedule_common` should expire the current thread's remaining time slice
+/// once `queue_lock_` is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RescheduleTimeslice {
+    /// Leave the thread's accumulated `time_slice_used_ns` unchanged before accounting elapsed
+    /// runtime.
+    Keep,
+    /// Expire the remaining time slice (`time_slice_used_ns = time_slice_ns`) under `queue_lock_`
+    /// before accounting elapsed runtime, as requested by [`super::yield_thread`].
+    Expire,
+}
+
 /// Values computed by `reschedule_common_helper` and consumed by the remainder
 /// of `reschedule_common`.
 ///
@@ -1406,6 +1418,7 @@ impl Scheduler {
         &self,
         current_thread: *mut Thread,
         end_outer_trace: Option<&mut dyn ktrace::ErasedScope>,
+        timeslice: RescheduleTimeslice,
     ) {
         let mut trace = local_ktrace_begin_scope!(DETAILED, "reschedule_common");
         debug_assert_eq!(current_thread, thread::current_get());
@@ -1450,6 +1463,20 @@ impl Scheduler {
         // not currently held.
         unsafe {
             cpp_scheduler_lock_queue(sched_ptr);
+        }
+
+        if timeslice == RescheduleTimeslice::Expire {
+            // `current_thread`'s lock has been held continuously since `yield_thread` checked
+            // `is_fair()`, so no other CPU could change its profile to deadline before
+            // `queue_lock_` was acquired above.
+            // SAFETY: `current_thread`'s lock and `self`'s `queue_lock_` are both held
+            // exclusively, so no other CPU can concurrently read or write `effective_profile`,
+            // `time_slice_ns`, or `time_slice_used_ns`.
+            unsafe {
+                let current_state = Thread::scheduler_state_raw(current_thread);
+                debug_assert!((*current_state).effective_profile.is_fair());
+                (*current_state).time_slice_used_ns = (*current_state).time_slice_ns;
+            }
         }
 
         // Sample the current time after acquiring the queue lock to avoid large skews

@@ -423,6 +423,61 @@ impl EffectiveProfile {
         }
     }
 
+    /// Sets `flag` in `dirty_flags` through a raw pointer without forming `&mut Self`, for use
+    /// when only the thread's lock is held and another CPU holding the owning scheduler's
+    /// `queue_lock_` may concurrently read the profile parameters.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid `EffectiveProfile` whose owning thread's lock is held
+    /// exclusively. If the thread is blocked in a wait queue, that wait queue's lock must also
+    /// be held, since wait queue ordering hooks form `&EffectiveProfile` under the queue lock.
+    #[inline]
+    unsafe fn mark_dirty_raw(this: *mut Self, flag: u32) {
+        #[cfg(scheduler_extra_invariant_validation)]
+        {
+            // SAFETY: By the caller's contract, no other reader or writer of `dirty_flags` runs
+            // concurrently, and projecting only `dirty_flags` avoids aliasing concurrent
+            // `queue_lock_` raw-pointer reads of the remaining `EffectiveProfile` fields.
+            unsafe {
+                let flags = &raw mut (*this).dirty_flags;
+                flags.write(flags.read() | flag);
+            }
+        }
+        #[cfg(not(scheduler_extra_invariant_validation))]
+        let _ = (this, flag);
+    }
+
+    /// Marks the base profile dirty through a raw pointer without forming `&mut Self`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid `EffectiveProfile` whose owning thread's lock is held
+    /// exclusively. If the thread is blocked in a wait queue, that wait queue's lock must also
+    /// be held, since wait queue ordering hooks form `&EffectiveProfile` under the queue lock.
+    #[inline]
+    pub unsafe fn mark_base_profile_changed_raw(this: *mut Self) {
+        // SAFETY: Forwarded from the caller.
+        unsafe {
+            Self::mark_dirty_raw(this, Self::DIRTY_FLAG_BASE_DIRTY);
+        }
+    }
+
+    /// Marks the inherited profile dirty through a raw pointer without forming `&mut Self`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid `EffectiveProfile` whose owning thread's lock is held
+    /// exclusively. If the thread is blocked in a wait queue, that wait queue's lock must also
+    /// be held, since wait queue ordering hooks form `&EffectiveProfile` under the queue lock.
+    #[inline]
+    pub unsafe fn mark_inherited_profile_changed_raw(this: *mut Self) {
+        // SAFETY: Forwarded from the caller.
+        unsafe {
+            Self::mark_dirty_raw(this, Self::DIRTY_FLAG_INHERITED_DIRTY);
+        }
+    }
+
     #[inline]
     pub fn clean(&mut self) {
         #[cfg(scheduler_extra_invariant_validation)]
