@@ -9,7 +9,6 @@ group("string") {
   deps = [
     ":strerror_r",
     ":strsignal",
-    ":strverscmp",
   ]
   if (!use_llvm_libc_string_functions) {
     deps += [
@@ -218,26 +217,10 @@ source_set("strsignal") {
   }
 }
 
-source_set("strverscmp") {
-  visibility = [
-    ":*",
-    "//sdk/lib/c/*",
-  ]
-
-  deps = [ "//zircon/third_party/ulib/musl:musl_internal" ]
-  sources = [ "strverscmp.c" ]
-  if (zircon_toolchain != false) {
-    configs -= [ "//build/config:symbol_visibility_hidden" ]
-  }
-}
-
 source_set("extstr") {
   visibility = [ ":*" ]
 
-  deps = [
-    ":strverscmp",
-    "//zircon/third_party/ulib/musl:musl_internal",
-  ]
+  deps = [ "//zircon/third_party/ulib/musl:musl_internal" ]
   sources = [
     "stpcpy.c",
     "stpncpy.c",
