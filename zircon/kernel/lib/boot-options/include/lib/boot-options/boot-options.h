@@ -35,24 +35,13 @@ extern "C" {
 // defined in Rust.
 const BootOptions* cpp_boot_options_get();
 
-// The rest are for testing the Rust BootOptions against this one, and are used
-// only by //zircon/kernel/tests/boot_options_tests.rs.
-
-// Constructs a default BootOptions at `opts`. Used to check that the Rust
-// defaults match.
+// Constructs a default BootOptions at `opts`. Used only by
+// //zircon/kernel/tests/boot_options_tests.rs to check that the Rust defaults
+// match.
 //
 // TODO(https://fxbug.dev/576429247): Remove once the C++ defaults (i.e., the
 // .inc files) are deleted.
 void cpp_boot_options_init_default(ffi::Uninitialized<BootOptions>* opts);
-
-// Writes out what BootOptions::Show() does to the given buffer, truncating if
-// need be and leaving room for a NUL terminator. Returns the number of bytes
-// written. Used to check that the Rust `for_each_option()` gives the same
-// names, values, and defaults.
-//
-// TODO(https://fxbug.dev/576429247): Remove once BootOptions::Show() is
-// deleted.
-size_t cpp_boot_options_show(const BootOptions* opts, bool defaults, char* buffer, size_t size);
 #endif
 }
 
@@ -124,24 +113,9 @@ struct BootOptions {
   // If complain is set, print messages there if a key is not recognized.
   void SetMany(std::string_view cmdline, FILE* complain = nullptr);
 
-  // Display the key, its value, and its default.
-  int Show(std::string_view key, bool defaults = true, FILE* out = stdout) const;
-
-  // Display all keys, values, and defaults.
-  void Show(bool defaults = true, FILE* out = stdout) const;
-
-  // Write out "key=value".
-  template <typename T>
-  static void Print(std::string_view key, const T& value, FILE* out = stdout) {
-    fprintf(out, "%.*s=", static_cast<int>(key.size()), key.data());
-    PrintValue(value, out);
-  }
-
-  // Overloads parse and print values of various types.
+  // Overloads parse values of various types.
   // |Parse| returns true on successfully parsing the value.
-#define OPTION_TYPE(T)                                   \
-  bool Parse(std::string_view, T BootOptions::* member); \
-  static void PrintValue(const T& value, FILE* out = stdout)
+#define OPTION_TYPE(T) bool Parse(std::string_view, T BootOptions::* member)
 
   OPTION_TYPE(bool);
   OPTION_TYPE(uint64_t);

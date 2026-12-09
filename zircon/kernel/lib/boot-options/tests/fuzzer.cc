@@ -10,24 +10,16 @@
 
 #include <string>
 
-#include <fuzzer/FuzzedDataProvider.h>
-
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   BootOptions options;
-  FuzzedDataProvider provider(data, size);
 
   char* buff = nullptr;
   size_t buff_size = 0;
   FILE* f = open_memstream(&buff, &buff_size);
   ZX_ASSERT(f);
 
-  std::string key_to_show = provider.ConsumeRandomLengthString();
-  bool show_defaults = provider.ConsumeBool();
-  std::string data_to_set = provider.ConsumeRemainingBytesAsString();
-
+  std::string data_to_set(reinterpret_cast<const char*>(data), size);
   options.SetMany(data_to_set, f);
-  options.Show(show_defaults, f);
-  options.Show(key_to_show, show_defaults, f);
 
   fclose(f);
   free(buff);

@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 #include <ctype.h>
-#include <inttypes.h>
 #include <lib/boot-options/boot-options.h>
 #include <lib/boot-options/types.h>
 #include <lib/boot-options/word-view.h>
@@ -15,8 +14,6 @@
 #include <type_traits>
 
 #ifdef _KERNEL
-#include <string-file.h>
-
 #include <kernel/ffi.h>
 #endif
 
@@ -165,25 +162,6 @@ constexpr size_t kMaxNameLen =
       return OptionName(a).size() < OptionName(b).size();
     })).size();
 
-template <Index member, typename T>
-void ShowOption(const T& value, bool defaults, FILE* out);
-
-#define DEFINE_OPTION(name, type, member, init)                                       \
-  template <>                                                                         \
-  void ShowOption<Index::member, type>(const type& value, bool defaults, FILE* out) { \
-    const type default_value init;                                                    \
-    BootOptions::Print(OptionName(Index::member), value, out);                        \
-    if (defaults) {                                                                   \
-      fprintf(out, " (default ");                                                     \
-      BootOptions::Print(OptionName(Index::member), default_value, out);              \
-      fprintf(out, ")\n");                                                            \
-    } else {                                                                          \
-      fprintf(out, "\n");                                                             \
-    }                                                                                 \
-  }
-#include <lib/boot-options/options.inc>
-#undef DEFINE_OPTION
-
 }  // namespace
 
 BootOptions::WordResult BootOptions::ParseWord(std::string_view word) {
@@ -238,28 +216,6 @@ void BootOptions::SetMany(std::string_view cmdline, FILE* complain) {
   }
 }
 
-int BootOptions::Show(std::string_view key, bool defaults, FILE* out) const {
-  if (auto option = FindOption(key)) {
-    switch (*option) {
-#define DEFINE_OPTION(name, type, member, init)             \
-  case Index::member:                                       \
-    ShowOption<Index::member, type>(member, defaults, out); \
-    break;
-#include <lib/boot-options/options.inc>
-#undef DEFINE_OPTION
-    }
-    return 0;
-  }
-  return -1;
-}
-
-void BootOptions::Show(bool defaults, FILE* out) const {
-#define DEFINE_OPTION(name, type, member, init) \
-  ShowOption<Index::member, type>(member, defaults, out);
-#include <lib/boot-options/options.inc>
-#undef DEFINE_OPTION
-}
-
 // Helpers for BootOptions::Parse overloads below.
 
 namespace {
@@ -285,15 +241,6 @@ bool ParseAutoOr(std::string_view value, AutoOr<T>& result) {
   }
   result = AutoOr<T>{parsed};
   return true;
-}
-
-template <typename T>
-void PrintAutoOr(const AutoOr<T>& value, FILE* out) {
-  if (std::optional set = value.to_std()) {
-    BootOptions::PrintValue(*set, out);
-  } else {
-    fprintf(out, "auto");
-  }
 }
 
 template <typename... Config>
@@ -322,27 +269,17 @@ bool BootOptions::Parse(std::string_view value, bool BootOptions::* member) {
   return true;
 }
 
-void BootOptions::PrintValue(const bool& value, FILE* out) {
-  fprintf(out, "%s", value ? "true" : "false");
-}
-
 bool BootOptions::Parse(std::string_view value, uint64_t BootOptions::* member) {
   return ParseIntValue(value, this->*member);
 }
-
-void BootOptions::PrintValue(const uint64_t& value, FILE* out) { fprintf(out, "%#" PRIx64, value); }
 
 bool BootOptions::Parse(std::string_view value, uint32_t BootOptions::* member) {
   return ParseIntValue(value, this->*member);
 }
 
-void BootOptions::PrintValue(const uint32_t& value, FILE* out) { fprintf(out, "%#" PRIx32, value); }
-
 bool BootOptions::Parse(std::string_view value, uint8_t BootOptions::* member) {
   return ParseIntValue(value, this->*member);
 }
-
-void BootOptions::PrintValue(const uint8_t& value, FILE* out) { fprintf(out, "%#" PRIx8, value); }
 
 bool BootOptions::Parse(std::string_view value, SmallString BootOptions::* member) {
   SmallString& result = this->*member;
@@ -351,11 +288,6 @@ bool BootOptions::Parse(std::string_view value, SmallString BootOptions::* membe
   // truncate to keep invariant that the string is NUL-terminated.
   result[std::min(wrote, result.size() - 1)] = '\0';
   return true;
-}
-
-void BootOptions::PrintValue(const SmallString& value, FILE* out) {
-  ZX_ASSERT(value.back() == '\0');
-  fprintf(out, "%s", value.data());
 }
 
 bool BootOptions::Parse(std::string_view value, RedactedHex BootOptions::* member) {
@@ -367,23 +299,13 @@ bool BootOptions::Parse(std::string_view value, RedactedHex BootOptions::* membe
   return true;
 }
 
-void BootOptions::PrintValue(const RedactedHex& value, FILE* out) {
-  if (value.len > 0) {
-    fprintf(out, "<redacted.%zu.hex.chars>", value.len);
-  }
-}
-
 bool BootOptions::Parse(std::string_view value, AutoOr<uint32_t> BootOptions::* member) {
   return ParseAutoOr(value, this->*member);
 }
 
-void BootOptions::PrintValue(const AutoOr<uint32_t>& value, FILE* out) { PrintAutoOr(value, out); }
-
 bool BootOptions::Parse(std::string_view value, AutoOr<uint64_t> BootOptions::* member) {
   return ParseAutoOr(value, this->*member);
 }
-
-void BootOptions::PrintValue(const AutoOr<uint64_t>& value, FILE* out) { PrintAutoOr(value, out); }
 
 bool BootOptions::Parse(std::string_view value, uart::all::Config<> BootOptions::* member) {
   if (std::optional config = uart::all::Config<>::Match(value)) {
@@ -397,96 +319,48 @@ bool BootOptions::Parse(std::string_view value, uart::all::Config<> BootOptions:
   return false;
 }
 
-void BootOptions::PrintValue(const uart::all::Config<>& value, FILE* out) {
-  value.Visit([out]<typename T>(const T& config) { typename T::uart_type{*config}.Unparse(out); });
-}
-
 bool BootOptions::Parse(std::string_view value, OomBehavior BootOptions::* member) {
   return Enum<OomBehavior>(EnumParser{value, &(this->*member)}).Check();
-}
-
-void BootOptions::PrintValue(const OomBehavior& value, FILE* out) {
-  Enum<OomBehavior>(EnumPrinter{value, out});
 }
 
 bool BootOptions::Parse(std::string_view value, EntropyTestSource BootOptions::* member) {
   return Enum<EntropyTestSource>(EnumParser{value, &(this->*member)}).Check();
 }
 
-void BootOptions::PrintValue(const EntropyTestSource& value, FILE* out) {
-  Enum<EntropyTestSource>(EnumPrinter{value, out});
-}
-
 bool BootOptions::Parse(std::string_view value, PageTableEvictionPolicy BootOptions::* member) {
   return Enum<PageTableEvictionPolicy>(EnumParser{value, &(this->*member)}).Check();
-}
-
-void BootOptions::PrintValue(const PageTableEvictionPolicy& value, FILE* out) {
-  Enum<PageTableEvictionPolicy>(EnumPrinter{value, out});
 }
 
 bool BootOptions::Parse(std::string_view value, FairPlacementAffinity BootOptions::* member) {
   return Enum<FairPlacementAffinity>(EnumParser{value, &(this->*member)}).Check();
 }
 
-void BootOptions::PrintValue(const FairPlacementAffinity& value, FILE* out) {
-  Enum<FairPlacementAffinity>(EnumPrinter{value, out});
-}
-
 bool BootOptions::Parse(std::string_view value, SerialDebugSyscalls BootOptions::* member) {
   return Enum<SerialDebugSyscalls>(EnumParser{value, &(this->*member)}).Check();
-}
-
-void BootOptions::PrintValue(const SerialDebugSyscalls& value, FILE* out) {
-  Enum<SerialDebugSyscalls>(EnumPrinter{value, out});
 }
 
 bool BootOptions::Parse(std::string_view value, RootJobBehavior BootOptions::* member) {
   return Enum<RootJobBehavior>(EnumParser{value, &(this->*member)}).Check();
 }
 
-void BootOptions::PrintValue(const RootJobBehavior& value, FILE* out) {
-  Enum<RootJobBehavior>(EnumPrinter{value, out});
-}
-
 bool BootOptions::Parse(std::string_view value, ScannerLruAction BootOptions::* member) {
   return Enum<ScannerLruAction>(EnumParser{value, &(this->*member)}).Check();
-}
-
-void BootOptions::PrintValue(const ScannerLruAction& value, FILE* out) {
-  Enum<ScannerLruAction>(EnumPrinter{value, out});
 }
 
 bool BootOptions::Parse(std::string_view value, CompressionStrategy BootOptions::* member) {
   return Enum<CompressionStrategy>(EnumParser{value, &(this->*member)}).Check();
 }
 
-void BootOptions::PrintValue(const CompressionStrategy& value, FILE* out) {
-  Enum<CompressionStrategy>(EnumPrinter{value, out});
-}
-
 bool BootOptions::Parse(std::string_view value, CheckFailAction BootOptions::* member) {
   return Enum<CheckFailAction>(EnumParser{value, &(this->*member)}).Check();
-}
-
-void BootOptions::PrintValue(const CheckFailAction& value, FILE* out) {
-  Enum<CheckFailAction>(EnumPrinter{value, out});
 }
 
 bool BootOptions::Parse(std::string_view value, CheckerEnable BootOptions::* member) {
   return Enum<CheckerEnable>(EnumParser{value, &(this->*member)}).Check();
 }
 
-void BootOptions::PrintValue(const CheckerEnable& value, FILE* out) {
-  Enum<CheckerEnable>(EnumPrinter{value, out});
-}
-
 bool BootOptions::Parse(std::string_view value, CompressionStorageStrategy BootOptions::* member) {
   return Enum<CompressionStorageStrategy>(EnumParser{value, &(this->*member)}).Check();
-}
-
-void BootOptions::PrintValue(const CompressionStorageStrategy& value, FILE* out) {
-  Enum<CompressionStorageStrategy>(EnumPrinter{value, out});
 }
 
 bool BootOptions::Parse(std::string_view value,
@@ -512,41 +386,18 @@ bool BootOptions::Parse(std::string_view value,
   return true;
 }
 
-void BootOptions::PrintValue(const stdbind::optional<RamReservation>& value, FILE* out) {
-  if (value) {
-    auto ram = value.to_std();
-    fprintf(out, "%#" PRIx64, ram->size);
-    if (ram->paddr) {
-      fprintf(out, ",%#" PRIx64, *ram->paddr.to_std());
-    }
-  }
-}
-
 #ifdef __aarch64__
 
 bool BootOptions::Parse(std::string_view value, Arm64PhysPsciReset BootOptions::* member) {
   return Enum<Arm64PhysPsciReset>(EnumParser{value, &(this->*member)}).Check();
 }
 
-void BootOptions::PrintValue(const Arm64PhysPsciReset& value, FILE* out) {
-  Enum<Arm64PhysPsciReset>(EnumPrinter{value, out});
-}
-
 bool BootOptions::Parse(std::string_view value, Arm64AlternateVbar BootOptions::* member) {
   return Enum<Arm64AlternateVbar>(EnumParser{value, &(this->*member)}).Check();
 }
 
-void BootOptions::PrintValue(const Arm64AlternateVbar& value, FILE* out) {
-  Enum<Arm64AlternateVbar>(EnumPrinter{value, out});
-}
-
 bool BootOptions::Parse(std::string_view value, Arm64Atomics BootOptions::* member) {
   return Enum<Arm64Atomics>(EnumParser{value, &(this->*member)}).Check();
-}
-
-void BootOptions::PrintValue(const Arm64Atomics& value, FILE* out) {
-  std::string_view name = Arm64AtomicsName(value);
-  fprintf(out, "%.*s", static_cast<int>(name.size()), name.data());
 }
 
 #endif  // __aarch64__
@@ -557,16 +408,8 @@ bool BootOptions::Parse(std::string_view value, IntelHwpPolicy BootOptions::* me
   return Enum<IntelHwpPolicy>(EnumParser{value, &(this->*member)}).Check();
 }
 
-void BootOptions::PrintValue(const IntelHwpPolicy& value, FILE* out) {
-  Enum<IntelHwpPolicy>(EnumPrinter{value, out});
-}
-
 bool BootOptions::Parse(std::string_view value, X86WallclockType BootOptions::* member) {
   return Enum<X86WallclockType>(EnumParser{value, &(this->*member)}).Check();
-}
-
-void BootOptions::PrintValue(const X86WallclockType& value, FILE* out) {
-  Enum<X86WallclockType>(EnumPrinter{value, out});
 }
 
 #endif  // __x86_64__
@@ -580,12 +423,6 @@ void cpp_boot_options_init_default(ffi::Uninitialized<BootOptions>* opts) {
   static_assert(std::is_trivially_destructible_v<BootOptions>);
   static_assert(alignof(ffi::Uninitialized<BootOptions>) >= alignof(BootOptions));
   opts->Initialize();
-}
-
-size_t cpp_boot_options_show(const BootOptions* opts, bool defaults, char* buffer, size_t size) {
-  StringFile file({buffer, size});
-  opts->Show(defaults, &file);
-  return file.used_region().size();
 }
 }
 #endif

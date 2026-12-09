@@ -11,11 +11,10 @@
 #include <stdio.h>
 #include <zircon/assert.h>
 
-#include <optional>
 #include <string_view>
 
 // This is specialized for each Enum type with a generic lambda that calls
-// either EnumParser::Case or EnumPrinter::Case once for each enum value.
+// either EnumEnumerator::Case or EnumParser::Case once for each enum value.
 template <typename T>
 constexpr bool Enum = false;  // Will cause errors since it's not callable.
 
@@ -223,30 +222,6 @@ class EnumParser {
   T* result_ = nullptr;
 };
 
-template <typename T>
-class EnumPrinter {
- public:
-  EnumPrinter(T value, FILE* out) : value_(std::move(value)), out_(out) {}
-
-  EnumPrinter& Case(std::string_view name, T value) {
-    if (value_ && *value_ == value) {
-      value_.reset();
-      fprintf(out_, "%.*s", static_cast<int>(name.size()), name.data());
-    }
-    return *this;
-  }
-
-  ~EnumPrinter() {
-    if (value_) {
-      fprintf(out_, "<unknown.enum.value.%#lx>", static_cast<unsigned long int>(*value_));
-    }
-  }
-
- private:
-  std::optional<T> value_;
-  FILE* out_ = nullptr;
-};
-
 // Deduction guides.
 
 template <typename F>
@@ -254,8 +229,5 @@ EnumEnumerator(F) -> EnumEnumerator<F>;
 
 template <typename T>
 EnumParser(std::string_view, T*) -> EnumParser<T>;
-
-template <typename T>
-EnumPrinter(const T&, FILE*) -> EnumPrinter<T>;
 
 #endif  // ZIRCON_KERNEL_LIB_BOOT_OPTIONS_ENUM_H_

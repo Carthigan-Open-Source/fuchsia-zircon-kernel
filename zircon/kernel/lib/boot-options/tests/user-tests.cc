@@ -70,58 +70,6 @@ stdbind::optional<RamReservation> GetValue<stdbind::optional<RamReservation>>(
 }
 
 //
-// Updates the BootOptions member that stands in for those of a given type.
-//
-template <typename OptionType>
-void SetManyValue(BootOptions* options, OptionType value);
-
-template <>
-void SetManyValue<bool>(BootOptions* options, bool value) {
-  options->aslr_disabled = value;
-}
-
-template <>
-void SetManyValue<uint32_t>(BootOptions* options, uint32_t value) {
-  options->ktrace_bufsize = value;
-}
-
-template <>
-void SetManyValue<uint64_t>(BootOptions* options, uint64_t value) {
-  options->memory_limit_mb = value;
-}
-
-template <>
-void SetManyValue<SmallString>(BootOptions* options, SmallString value) {
-  options->select = value;
-}
-
-template <>
-void SetManyValue<SerialDebugSyscalls>(BootOptions* options, SerialDebugSyscalls value) {
-  options->enable_serial_syscalls = value;
-}
-
-template <>
-void SetManyValue<RedactedHex>(BootOptions* options, RedactedHex value) {
-  options->entropy_mixin = value;
-}
-
-template <>
-void SetManyValue<AutoOr<uint32_t>>(BootOptions* options, AutoOr<uint32_t> value) {
-  options->smp_max_cpus = value;
-}
-
-template <>
-void SetManyValue<AutoOr<uint64_t>>(BootOptions* options, AutoOr<uint64_t> value) {
-  options->pmm_checker_fill_size = value;
-}
-
-template <>
-void SetManyValue<stdbind::optional<RamReservation>>(BootOptions* options,
-                                                     stdbind::optional<RamReservation> value) {
-  options->test_ram_reserve = value;
-}
-
-//
 // Compares values of a particular option type.
 //
 template <typename OptionType>
@@ -171,33 +119,12 @@ void TestParsing(std::string_view name, std::string_view to_set, OptionType expe
   CompareValues(expected_value, actual_value);
 }
 
-template <typename OptionType>
-void TestUnparsing(std::string_view name, OptionType value, std::string_view expected_shown) {
-  // TODO: use fbl::unique_FILE when available.
-  FILE* f = tmpfile();
-  auto cleanup = fit::defer([f]() { fclose(f); });
-
-  BootOptions options;
-  SetManyValue(&options, value);
-
-  ASSERT_EQ(0, options.Show(name, false, f));
-
-  char buff[kFileSizeMax];
-  rewind(f);  // Without this line, test cases fail. tmpfile is being reused despite being closed?!
-  size_t n = fread(buff, 1, kFileSizeMax, f);
-  ASSERT_EQ(0, ferror(f), "failed to read file: %s", strerror(errno));
-  ASSERT_EQ(expected_shown.size(), n, "did not show as much as expected: \"%.*s\"",
-            static_cast<int>(n), buff);
-  EXPECT_EQ(0, memcmp(expected_shown.data(), buff, n), "unexpected file contents: \"%.*s\"",
-            static_cast<int>(n), buff);
-}
-
 TEST(ParsingTests, DefaultBoolValue) {
   ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("aslr.disable", "", false));
 }
 
 TEST(ParsingTests, FalseyBoolValues) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<bool>("aslr.disable", false, "aslr.disable=false\n"));
+  ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("aslr.disable", "aslr.disable=false", false));
 
   ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("aslr.disable", "aslr.disable=0", false));
 
@@ -210,14 +137,6 @@ TEST(ParsingTests, TruthyBoolValues) {
   // A truthy value is by definition anything that isn't falsey (see above).
   ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("aslr.disable", "aslr.disable=", true));
   ASSERT_NO_FATAL_FAILURE(TestParsing<bool>("aslr.disable", "aslr.disable=anything", true));
-}
-
-TEST(UnparsingTests, FalseBoolValue) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<bool>("aslr.disable", false, "aslr.disable=false\n"));
-}
-
-TEST(UnparsingTests, TrueBoolValue) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<bool>("aslr.disable", true, "aslr.disable=true\n"));
 }
 
 TEST(ParsingTests, DefaultUint32Value) {
@@ -235,10 +154,6 @@ TEST(ParsingTests, HexUint32Value) {
 TEST(ParsingTests, NegativeUint32Value) {
   ASSERT_NO_FATAL_FAILURE(
       TestParsing<uint32_t>("ktrace.bufsize", "ktrace.bufsize=-123", ~uint32_t{123} + 1));
-}
-
-TEST(UnparsingTests, BasicUint32Value) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<uint32_t>("ktrace.bufsize", 123, "ktrace.bufsize=0x7b\n"));
 }
 
 TEST(ParsingTests, DefaultUint64Value) {
@@ -263,11 +178,6 @@ TEST(ParsingTests, NegativeUint64Value) {
 TEST(ParsingTests, LargeUint64Value) {
   ASSERT_NO_FATAL_FAILURE(TestParsing<uint64_t>(
       "kernel.memory-limit-mb", "kernel.memory-limit-mb=0x87654321012345678", 0x7654321012345678));
-}
-
-TEST(UnparsingTests, BasicUint64Value) {
-  ASSERT_NO_FATAL_FAILURE(
-      TestUnparsing<uint64_t>("kernel.memory-limit-mb", 456, "kernel.memory-limit-mb=0x1c8\n"));
 }
 
 TEST(ParsingTests, DefaultSmallStringValue) {
@@ -310,12 +220,6 @@ TEST(ParsingTests, LargeSmallStringValue) {
                                                    kSevenAlphabetsTruncated));
 }
 
-TEST(UnparsingTests, BasicSmallStringValue) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<SmallString>(
-      "kernel.select", {'n', 'e', 'w', '-', 'v', 'a', 'l', 'u', 'e', '\0'},
-      "kernel.select=new-value\n"));
-}
-
 TEST(ParsingTests, DefaultEnumValue) {
   ASSERT_NO_FATAL_FAILURE(TestParsing<SerialDebugSyscalls>("kernel.enable-serial-syscalls", "",
                                                            SerialDebugSyscalls::kDisabled));
@@ -344,20 +248,6 @@ TEST(ParsingTests, UnknownEnumValue) {
                                                            SerialDebugSyscalls::kDisabled));
 }
 
-TEST(UnparsingTests, BasicEnumValues) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<SerialDebugSyscalls>(
-      "kernel.enable-serial-syscalls", SerialDebugSyscalls::kDisabled,
-      "kernel.enable-serial-syscalls=false\n"));
-
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<SerialDebugSyscalls>(
-      "kernel.enable-serial-syscalls", SerialDebugSyscalls::kEnabled,
-      "kernel.enable-serial-syscalls=true\n"));
-
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<SerialDebugSyscalls>(
-      "kernel.enable-serial-syscalls", SerialDebugSyscalls::kOutputOnly,
-      "kernel.enable-serial-syscalls=output-only\n"));
-}
-
 TEST(ParsingTests, DefaultRedatedHexValue) {
   ASSERT_NO_FATAL_FAILURE(TestParsing<RedactedHex>("kernel.entropy-mixin", "", {}));
   ASSERT_NO_FATAL_FAILURE(
@@ -382,21 +272,6 @@ TEST(ParsingTests, NonHexRedatedHexValue) {
   const char to_set[] = "kernel.entropy-mixin=xyz123";
   ASSERT_NO_FATAL_FAILURE(TestParsing<RedactedHex>("kernel.entropy-mixin", to_set, {}));
   EXPECT_STREQ("kernel.entropy-mixin=xyz123", to_set);
-}
-
-TEST(UnparsingTests, BasicRedatedHexValue) {
-  ASSERT_NO_FATAL_FAILURE(
-      TestUnparsing<RedactedHex>("kernel.entropy-mixin",
-                                 {
-                                     .hex = {'a', 'b', 'c', '1', '2', '3', '\0'},
-                                     .len = 6,
-                                 },
-                                 "kernel.entropy-mixin=<redacted.6.hex.chars>\n"));
-}
-
-TEST(UnparsingTests, EmptyRedatedHexValue) {
-  ASSERT_NO_FATAL_FAILURE(
-      TestUnparsing<RedactedHex>("kernel.entropy-mixin", {}, "kernel.entropy-mixin=\n"));
 }
 
 TEST(ParsingTests, AutoOrUint32Default) {
@@ -426,16 +301,6 @@ TEST(ParsingTests, AutoOrUint32Unparsable) {
       "kernel.smp.maxcpus", "kernel.smp.maxcpus=neither-auto-nor-int", AutoOr<uint32_t>{}));
 }
 
-TEST(UnparsingTests, AutoOrUint32Auto) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<AutoOr<uint32_t>>("kernel.smp.maxcpus", AutoOr<uint32_t>{},
-                                                          "kernel.smp.maxcpus=auto\n"));
-}
-
-TEST(UnparsingTests, AutoOrUint32BasicValue) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<AutoOr<uint32_t>>(
-      "kernel.smp.maxcpus", AutoOr<uint32_t>{123}, "kernel.smp.maxcpus=0x7b\n"));
-}
-
 TEST(ParsingTests, AutoOrUint64Default) {
   ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint64_t>>("kernel.pmm-checker.fill-size", "", {}));
 }
@@ -462,17 +327,6 @@ TEST(ParsingTests, AutoOrUint64Unparsable) {
   ASSERT_NO_FATAL_FAILURE(TestParsing<AutoOr<uint64_t>>(
       "kernel.pmm-checker.fill-size", "kernel.pmm-checker.fill-size=neither-auto-nor-int",
       AutoOr<uint64_t>{}));
-}
-
-TEST(UnparsingTests, AutoOrUint64Auto) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<AutoOr<uint64_t>>(
-      "kernel.pmm-checker.fill-size", AutoOr<uint64_t>{}, "kernel.pmm-checker.fill-size=auto\n"));
-}
-
-TEST(UnparsingTests, AutoOrUint64BasicValue) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<AutoOr<uint64_t>>("kernel.pmm-checker.fill-size",
-                                                          AutoOr<uint64_t>{456},
-                                                          "kernel.pmm-checker.fill-size=0x1c8\n"));
 }
 
 TEST(ParsingTests, SetManyAdditivity) {
@@ -583,12 +437,6 @@ TEST(ParsingTests, EmptyRamReservation) {
       "kernel.test.ram.reserve", "kernel.test.ram.reserve=", stdbind::optional<RamReservation>{}));
 }
 
-TEST(UnparsingTests, EmptyRamReservation) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<stdbind::optional<RamReservation>>(
-      "kernel.test.ram.reserve", stdbind::optional<RamReservation>{},
-      "kernel.test.ram.reserve=\n"));
-}
-
 constexpr RamReservation kTestRamReservation = {.size = 0x8000};
 constexpr RamReservation kTestRamReservationWithPaddr = {
     .paddr = 0x1234000,
@@ -601,22 +449,10 @@ TEST(ParsingTests, RamReservation) {
       stdbind::optional<RamReservation>{kTestRamReservation}));
 }
 
-TEST(UnparsingTests, RamReservation) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<stdbind::optional<RamReservation>>(
-      "kernel.test.ram.reserve", stdbind::optional<RamReservation>{kTestRamReservation},
-      "kernel.test.ram.reserve=0x8000\n"));
-}
-
 TEST(ParsingTests, RamReservationWithPaddr) {
   ASSERT_NO_FATAL_FAILURE(TestParsing<stdbind::optional<RamReservation>>(
       "kernel.test.ram.reserve", "kernel.test.ram.reserve=0x8000,0x1234000",
       stdbind::optional<RamReservation>{kTestRamReservationWithPaddr}));
-}
-
-TEST(UnparsingTests, RamReservationWithPaddr) {
-  ASSERT_NO_FATAL_FAILURE(TestUnparsing<stdbind::optional<RamReservation>>(
-      "kernel.test.ram.reserve", stdbind::optional<RamReservation>{kTestRamReservationWithPaddr},
-      "kernel.test.ram.reserve=0x8000,0x1234000\n"));
 }
 
 }  // namespace
