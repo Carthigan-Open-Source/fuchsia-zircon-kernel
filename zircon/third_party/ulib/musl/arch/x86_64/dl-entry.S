@@ -26,6 +26,7 @@ ENTRY(_start)
     mov %rdx,%rax               // 2st return value -> user entry PC.
     xor %esi,%esi               // Zero -> 2nd user arg register.
     xor %edx,%edx               // Zero -> 3rd user arg register.
+    xor %ecx,%ecx               // Zero -> 4th user arg register.
     push %rbp                   // Zero -> return address slot.
     jmp *%rax
 END(_start)

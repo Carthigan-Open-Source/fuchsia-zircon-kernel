@@ -19,5 +19,6 @@ ENTRY(_start)
     mov x30, xzr                // Clear return address register.
     mov x1, xzr                 // Zero -> 2nd user argument register.
     mov x2, xzr                 // Zero -> 3nd user argument register.
+    mov x3, xzr                 // Zero -> 4th user argument register.
     br x16
 END(_start)
