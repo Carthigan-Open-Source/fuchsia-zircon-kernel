@@ -17,3 +17,15 @@ fx_cc_library(
     includes = ["."],
     visibility = ["//sdk/lib/fdio:__subpackages__"],
 )
+
+# Internal header exposed for fidlcat's symbol-presence unit test.
+# Bazel-only: GN builds rely on workspace-root include search without a target.
+# @bazel2gn:skip
+fx_cc_library(
+    name = "libc-internal",
+    testonly = True,
+    hdrs = ["src/internal/libc.h"],
+    # Exposes a Fuchsia musl internal header that includes <zircon/...> headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//tools/fidlcat/tests:__pkg__"],
+)
