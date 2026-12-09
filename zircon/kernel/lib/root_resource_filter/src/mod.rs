@@ -29,6 +29,20 @@ const LOCAL_TRACE: u32 = 0;
 
 define_kcounter!(RESOURCE_RANGES_DENIED, "resource.denied_ranges", Sum);
 
+/// The exclusive upper bound of the physical addresses a page table entry can encode.
+const MMIO_ADDRESS_LIMIT: u64 = 1 << page::MAX_PHYSICAL_ADDRESS_SIZE;
+
+/// Returns whether `[base, base + size)` lies within the physical address space that a page
+/// table entry can encode.
+///
+/// Address bits at or above `page::MAX_PHYSICAL_ADDRESS_SIZE` are not part of the output
+/// address of a page table entry: when mapped, they would either be ignored by the hardware or
+/// be interpreted as entry attributes. Such an address aliases a lower one while numerically
+/// evading the deny list.
+fn is_mmio_range_addressable(base: usize, size: usize) -> bool {
+    (base as u64).checked_add(size as u64).is_some_and(|end| end <= MMIO_ADDRESS_LIMIT)
+}
+
 /// The `RootResourceFilter` tracks the regions of the various resource address
 /// spaces we may never grant access to, even if the user has access to the root
 /// resource. Currently this only affects the MMIO space (and I/O port space on x86_64).
@@ -42,6 +56,10 @@ define_kcounter!(RESOURCE_RANGES_DENIED, "resource.denied_ranges", Sum);
 /// 2) Any other regions the platform code considers to be off limits. This
 ///    usually means things like the interrupt controller registers, the IOMMU
 ///    registers, and so on.
+///
+/// In addition, any MMIO range that is not within the physical address space
+/// encodable in a page table entry is always denied, as it could otherwise
+/// alias one of the ranges above.
 ///
 /// Note that we don't bother assigning a `RegionPool` to our region allocator,
 /// instead we permit it to allocate directly from the heap. The set of
@@ -126,7 +144,12 @@ impl RootResourceFilter {
     /// Test to see if the specified region is permitted or not.
     pub fn is_region_allowed(&self, base: usize, size: usize, kind: zx_rsrc_kind_t) -> bool {
         let allocator = match kind {
-            ZX_RSRC_KIND_MMIO => &self.mmio_deny,
+            ZX_RSRC_KIND_MMIO => {
+                if !is_mmio_range_addressable(base, size) {
+                    return false;
+                }
+                &self.mmio_deny
+            }
             #[cfg(target_arch = "x86_64")]
             ZX_RSRC_KIND_IOPORT => &self.ioport_deny,
             _ => return true,
@@ -459,6 +482,36 @@ mod tests {
             ZX_RSRC_KIND_MMIO
         ));
         expect_false!(filter.is_region_allowed(0x0, PAGE_SIZE_X4, ZX_RSRC_KIND_MMIO));
+    }
+
+    /// Test that MMIO ranges beyond the encodable physical address space are denied.
+    #[test]
+    fn test_mmio_unaddressable() {
+        stack_pin_init!(let filter = RootResourceFilter::init());
+
+        const LIMIT: usize = 1 << page::MAX_PHYSICAL_ADDRESS_SIZE;
+
+        // Any range with a bit set that is not part of the physical address must be denied, even
+        // with an empty deny list.
+        for bit in page::MAX_PHYSICAL_ADDRESS_SIZE..(usize::BITS as usize) {
+            expect_false!(filter.is_region_allowed(1 << bit, page::SIZE, ZX_RSRC_KIND_MMIO));
+        }
+
+        // The last addressable page is allowed, but nothing that reaches past it.
+        expect_true!(filter.is_region_allowed(LIMIT - page::SIZE, page::SIZE, ZX_RSRC_KIND_MMIO));
+        expect_false!(filter.is_region_allowed(
+            LIMIT - page::SIZE,
+            2 * page::SIZE,
+            ZX_RSRC_KIND_MMIO
+        ));
+
+        // Ranges whose end overflows are denied.
+        expect_false!(filter.is_region_allowed(
+            usize::MAX - page::MASK,
+            page::SIZE,
+            ZX_RSRC_KIND_MMIO
+        ));
+        expect_false!(filter.is_region_allowed(page::SIZE, usize::MAX, ZX_RSRC_KIND_MMIO));
     }
 
     /// Test finalized RAM normalization and hand-off MMIO deny regions.

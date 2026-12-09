@@ -40,6 +40,7 @@ trait Constants {
     const TABLE_LEVEL_SHIFT: usize;
     const VIRTUAL_ADDRESS_SIZE: usize;
     const VIRTUAL_ADDRESS_MASK: usize;
+    const MAX_PHYSICAL_ADDRESS_SIZE: usize;
 }
 
 impl<Paging: PagingScheme> Constants for Paging {
@@ -52,6 +53,8 @@ impl<Paging: PagingScheme> Constants for Paging {
     const TABLE_LEVEL_SHIFT: usize = Paging::NUM_TABLE_ENTRIES_LOG2 as usize;
     const VIRTUAL_ADDRESS_SIZE: usize = <Paging as PagingScheme>::VIRTUAL_ADDRESS_SIZE as usize;
     const VIRTUAL_ADDRESS_MASK: usize = (1usize << <Paging as Constants>::VIRTUAL_ADDRESS_SIZE) - 1;
+    const MAX_PHYSICAL_ADDRESS_SIZE: usize =
+        <Paging as PagingScheme>::MAX_PHYSICAL_ADDRESS_SIZE as usize;
 }
 
 /// The selected page size.
@@ -81,6 +84,11 @@ pub const VIRTUAL_ADDRESS_SIZE: usize = <SelectedPaging as Constants>::VIRTUAL_A
 /// A mask for the addressable bits of a virtual address.
 pub const VIRTUAL_ADDRESS_MASK: usize = <SelectedPaging as Constants>::VIRTUAL_ADDRESS_MASK;
 
+/// The maximum number of addressable bits in a physical address that a page table entry can
+/// encode. The hardware may implement fewer.
+pub const MAX_PHYSICAL_ADDRESS_SIZE: usize =
+    <SelectedPaging as Constants>::MAX_PHYSICAL_ADDRESS_SIZE;
+
 const _: () = {
     assert!(SIZE.is_power_of_two());
     assert!(SIZE == 1usize << SHIFT);
@@ -91,6 +99,8 @@ const _: () = {
     assert!(VIRTUAL_ADDRESS_SIZE <= usize::BITS as usize);
     assert!(VIRTUAL_ADDRESS_SIZE == SHIFT + NUM_TABLE_LEVELS * TABLE_LEVEL_SHIFT);
     assert!(VIRTUAL_ADDRESS_MASK == (1usize << VIRTUAL_ADDRESS_SIZE) - 1);
+    assert!(MAX_PHYSICAL_ADDRESS_SIZE > SHIFT);
+    assert!(MAX_PHYSICAL_ADDRESS_SIZE < u64::BITS as usize);
 };
 
 /// Returns true if `val` is aligned to a page boundary.
@@ -133,6 +143,7 @@ mod tests {
         assert_eq!(<X86 as Constants>::TABLE_LEVEL_SHIFT, 9);
         assert_eq!(<X86 as Constants>::VIRTUAL_ADDRESS_SIZE, 48);
         assert_eq!(<X86 as Constants>::VIRTUAL_ADDRESS_MASK, (1usize << 48) - 1);
+        assert_eq!(<X86 as Constants>::MAX_PHYSICAL_ADDRESS_SIZE, 52);
 
         type Arm64 = libarch::arm64::paging::Upper4K48Bit;
         assert_eq!(<Arm64 as Constants>::SIZE, 4096);
@@ -144,6 +155,7 @@ mod tests {
         assert_eq!(<Arm64 as Constants>::TABLE_LEVEL_SHIFT, 9);
         assert_eq!(<Arm64 as Constants>::VIRTUAL_ADDRESS_SIZE, 48);
         assert_eq!(<Arm64 as Constants>::VIRTUAL_ADDRESS_MASK, (1usize << 48) - 1);
+        assert_eq!(<Arm64 as Constants>::MAX_PHYSICAL_ADDRESS_SIZE, 48);
 
         type Riscv64 = libarch::riscv64::paging::Sv39;
         assert_eq!(<Riscv64 as Constants>::SIZE, 4096);
@@ -155,6 +167,7 @@ mod tests {
         assert_eq!(<Riscv64 as Constants>::TABLE_LEVEL_SHIFT, 9);
         assert_eq!(<Riscv64 as Constants>::VIRTUAL_ADDRESS_SIZE, 39);
         assert_eq!(<Riscv64 as Constants>::VIRTUAL_ADDRESS_MASK, (1usize << 39) - 1);
+        assert_eq!(<Riscv64 as Constants>::MAX_PHYSICAL_ADDRESS_SIZE, 56);
     }
 
     #[test]

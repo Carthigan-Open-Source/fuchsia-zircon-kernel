@@ -195,6 +195,20 @@ TEST(Resource, VmoCreation) {
             ZX_OK);
 }
 
+// Addresses with bits set above the physical address width could alias lower physical addresses
+// once mapped. Even the root MMIO resource must not grant access to them.
+TEST(Resource, MmioBeyondPhysicalAddressSpaceDenied) {
+  const uint64_t alias = mmio_test_base | (uint64_t{1} << 63);
+  zx::resource mmio;
+  zx::vmo vmo;
+  EXPECT_STATUS(zx::resource::create(*get_mmio(), ZX_RSRC_KIND_MMIO, alias, mmio_test_size, nullptr,
+                                     0, &mmio),
+                ZX_ERR_ACCESS_DENIED);
+  EXPECT_STATUS(zx_vmo_create_physical(get_mmio()->get(), alias, zx_system_get_page_size(),
+                                       vmo.reset_and_get_address()),
+                ZX_ERR_ACCESS_DENIED);
+}
+
 // Returns zero on failure.
 static zx_rights_t get_vmo_rights(const zx::vmo& vmo) {
   zx_info_handle_basic_t info;
