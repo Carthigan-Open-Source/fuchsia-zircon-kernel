@@ -19,10 +19,10 @@ source_set("testing") {
   ]
   public_configs = [ ":testing_config" ]
   public_deps = [
+    "//src/firmware/lib/efi/variable",
     "//third_party/googletest:gmock",
     "//third_party/googletest:gtest",
     "//zircon/kernel/lib/efi",
-    "//zircon/kernel/lib/efi/variable",
     "//zircon/system/ulib/fbl",
   ]
 }

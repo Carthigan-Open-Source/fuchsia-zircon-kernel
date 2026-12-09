@@ -222,9 +222,7 @@ group("tests") {
   testonly = true
   deps = [
     ":efi-rs",
-    "string:tests",
     "testing:efi_testing_test($host_toolchain)",
-    "variable:tests",
   ]
   if (!is_kernel) {
     deps += [
@@ -275,7 +273,7 @@ static_library("efi") {
   sources = [ "guids.c" ]
   visibility = [
     ":*",
-    "//src/firmware/gigaboot/*",
+    "//src/firmware/*",
     "//src/lib/zbitl/*",
     "//zircon/kernel/*",
   ]

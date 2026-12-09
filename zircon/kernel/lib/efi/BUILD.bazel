@@ -11,7 +11,7 @@ fx_cc_library(
     name = "efi",
     srcs = ["guids.c"],
     visibility = [
-        "//src/firmware/gigaboot:__subpackages__",
+        "//src/firmware:__subpackages__",
         "//src/lib/zbitl:__subpackages__",
         "//zircon/kernel:__subpackages__",
     ],
