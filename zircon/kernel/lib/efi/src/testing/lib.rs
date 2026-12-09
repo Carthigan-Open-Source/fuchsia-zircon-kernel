@@ -17,6 +17,7 @@ mod fake_network;
 mod mock_protocols;
 #[cfg(feature = "std_stdio")]
 mod stdio_file_protocol;
+mod stub_boot_services;
 
 pub use fake_disk_io::FakeDiskIoProtocol;
 pub use fake_network::FakeManagedNetworkProtocol;
@@ -26,6 +27,7 @@ pub use mock_protocols::{
 };
 #[cfg(feature = "std_stdio")]
 pub use stdio_file_protocol::{CFile, StdioFileProtocol};
+pub use stub_boot_services::{MockBootServices, StubBootServices};
 
 type PanicPayload = Box<dyn Any + Send + 'static>;
 
@@ -43,6 +45,10 @@ impl TrampolineFallback for efi::efi_status {
     fn on_panic() -> Self {
         efi::EFI_ABORTED
     }
+}
+
+impl TrampolineFallback for () {
+    fn on_panic() -> Self {}
 }
 
 /// Runs `f` inside `catch_unwind`, stashing the first panic payload on the current thread and
