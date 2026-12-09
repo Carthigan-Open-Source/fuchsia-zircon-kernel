@@ -66,6 +66,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kSamplerDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for SamplerDispatcher {}
+
 impl SamplerDispatcher {
     /// Returns the default rights for a SamplerDispatcher handle.
     pub fn default_rights() -> zx_rights_t {

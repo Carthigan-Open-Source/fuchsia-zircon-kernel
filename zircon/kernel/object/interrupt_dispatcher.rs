@@ -447,6 +447,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kInterruptDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for InterruptDispatcher {}
+
 impl InterruptDispatcher {
     /// Returns the default handle rights for an `InterruptDispatcher`.
     pub const fn default_rights() -> zx_rights_t {

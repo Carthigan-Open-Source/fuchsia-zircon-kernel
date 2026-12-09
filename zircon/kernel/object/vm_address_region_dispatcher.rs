@@ -148,6 +148,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kVmAddressRegionDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for VmAddressRegionDispatcher {}
+
 impl VmAddressRegionDispatcher {
     /// Returns the default rights for a `VmAddressRegionDispatcher` handle.
     pub const fn default_rights() -> zx_rights_t {

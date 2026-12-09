@@ -71,6 +71,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kCounterDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for CounterDispatcher {}
+
 impl CounterDispatcher {
     /// Returns the counter's value.
     pub fn value(&self) -> i64 {

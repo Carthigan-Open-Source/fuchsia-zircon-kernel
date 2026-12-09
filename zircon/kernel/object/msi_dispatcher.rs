@@ -85,6 +85,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kMsiDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for MsiDispatcher {}
+
 impl MsiDispatcher {
     /// Creates a new MsiDispatcher wrapping an MsiAllocation and returns its handle and rights.
     pub fn create(

@@ -105,6 +105,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kVcpuDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for VcpuDispatcher {}
+
 impl VcpuDispatcher {
     /// Returns default rights for a `VcpuDispatcher` handle.
     pub const fn default_rights() -> zx_rights_t {

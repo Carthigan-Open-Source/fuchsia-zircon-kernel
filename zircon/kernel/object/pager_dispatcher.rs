@@ -113,6 +113,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kPagerDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for PagerDispatcher {}
+
 impl PagerDispatcher {
     /// Creates a new `PagerDispatcher` and returns its kernel handle and default rights.
     pub fn create() -> Result<(KernelHandle<Self>, zx_rights_t), Status> {

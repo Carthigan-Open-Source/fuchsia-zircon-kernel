@@ -52,7 +52,7 @@ use zx_types::{
     ZX_OBJ_TYPE_PAGER, ZX_OBJ_TYPE_PMT, ZX_OBJ_TYPE_PORT, ZX_OBJ_TYPE_PROCESS, ZX_OBJ_TYPE_PROFILE,
     ZX_OBJ_TYPE_RESOURCE, ZX_OBJ_TYPE_SAMPLER, ZX_OBJ_TYPE_SOCKET, ZX_OBJ_TYPE_STREAM,
     ZX_OBJ_TYPE_SUSPEND_TOKEN, ZX_OBJ_TYPE_THREAD, ZX_OBJ_TYPE_TIMER, ZX_OBJ_TYPE_UPPER_BOUND,
-    ZX_OBJ_TYPE_VCPU, ZX_OBJ_TYPE_VMAR, ZX_OBJ_TYPE_VMO, zx_obj_type_t, zx_rights_t,
+    ZX_OBJ_TYPE_VCPU, ZX_OBJ_TYPE_VMAR, ZX_OBJ_TYPE_VMO, zx_koid_t, zx_obj_type_t, zx_rights_t,
 };
 
 /// Seals [`DispatcherOps`] to `crate::object`: only [`Dispatcher`] and the facade macros of this
@@ -365,6 +365,8 @@ pub(crate) use impl_dispatcher_facade_with_state;
 /// Helper macro to declare facade structs and implement common facade traits, state access methods,
 /// and peered dispatcher operations (init_peer, get_related_koid, user_signal_self,
 /// user_signal_peer, on_zero_handles) for PeeredDispatcher subtypes with state.
+///
+/// It also implements `DispatcherImpl` with those operations.
 macro_rules! impl_peered_dispatcher_facade_with_state {
     (
         $(#[$meta:meta])* $vis:vis struct $type:ident,
@@ -384,6 +386,36 @@ macro_rules! impl_peered_dispatcher_facade_with_state {
             // to a valid, initialized `$state`.
             |ptr: *const $state| unsafe { &(&(*ptr).peered.holder).mu }
         );
+
+        impl $crate::object::DispatcherImpl for $type {
+            #[inline]
+            fn get_related_koid(&self) -> zx_types::zx_koid_t {
+                $type::get_related_koid(self)
+            }
+
+            #[inline]
+            fn user_signal_self(
+                &self,
+                clear_mask: u32,
+                set_mask: u32,
+            ) -> Result<(), zx_status::Status> {
+                $type::user_signal_self(self, clear_mask, set_mask)
+            }
+
+            #[inline]
+            fn user_signal_peer(
+                &self,
+                clear_mask: u32,
+                set_mask: u32,
+            ) -> Result<(), zx_status::Status> {
+                $type::user_signal_peer(self, clear_mask, set_mask)
+            }
+
+            #[inline]
+            fn on_zero_handles(&self) {
+                $type::on_zero_handles(self);
+            }
+        }
 
         impl $type {
             /// Initializes the peer reference and peer KOID.
@@ -555,6 +587,98 @@ pub trait DispatcherSubtype: DispatcherOps {
     const KIND: DispatcherKind;
 }
 
+/// Gives access to the `Dispatcher` base of a dispatcher facade, including through a
+/// `&dyn DispatcherImpl`.
+pub trait DispatcherBase {
+    /// Returns the `Dispatcher` base of `self`.
+    fn base(&self) -> &Dispatcher;
+}
+
+impl<T: core::ops::Deref<Target = Dispatcher>> DispatcherBase for T {
+    #[inline]
+    fn base(&self) -> &Dispatcher {
+        self
+    }
+}
+
+/// The behavior of a concrete dispatcher class, like the virtual methods of the C++ `Dispatcher`.
+/// Every dispatcher facade implements it.
+///
+/// Within `crate::object`, `Dispatcher::as_dyn` returns a `&dyn DispatcherImpl` for any
+/// dispatcher, and `Dispatcher::visit` calls into it with static dispatch.
+///
+/// The methods that are still virtual in C++ default to calling the virtual method through FFI.
+pub trait DispatcherImpl: DispatcherBase {
+    /// Returns the koid of the object this one is related to, such as the peer of a peered
+    /// dispatcher or the process of a thread, or `ZX_KOID_INVALID`.
+    #[inline]
+    fn get_related_koid(&self) -> zx_koid_t {
+        // SAFETY: `self.base()` is a valid reference to an initialized `Dispatcher`.
+        unsafe { cpp_dispatcher_get_related_koid(self.base()) }
+    }
+
+    /// Returns whether this dispatcher supports waiting on signals.
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        // SAFETY: `self.base()` is a valid reference to an initialized `Dispatcher`.
+        unsafe { cpp_dispatcher_is_waitable(self.base()) }
+    }
+
+    /// Signals this dispatcher directly from user space (`zx_object_signal`).
+    #[inline]
+    fn user_signal_self(&self, clear_mask: u32, set_mask: u32) -> Result<(), Status> {
+        // SAFETY: `self.base()` is a valid reference to an initialized `Dispatcher`.
+        Status::ok(unsafe { cpp_dispatcher_user_signal_self(self.base(), clear_mask, set_mask) })
+    }
+
+    /// Signals this dispatcher's peer from user space (`zx_object_signal_peer`).
+    #[inline]
+    fn user_signal_peer(&self, clear_mask: u32, set_mask: u32) -> Result<(), Status> {
+        // SAFETY: `self.base()` is a valid reference to an initialized `Dispatcher`.
+        Status::ok(unsafe { cpp_dispatcher_user_signal_peer(self.base(), clear_mask, set_mask) })
+    }
+
+    /// Called when the last handle to this dispatcher goes away.
+    #[inline]
+    fn on_zero_handles(&self) {
+        // SAFETY: `self.base()` is a valid reference to an initialized `Dispatcher`.
+        unsafe { cpp_dispatcher_on_zero_handles(self.base()) }
+    }
+
+    /// Writes a null-terminated name of `ZX_MAX_NAME_LEN - 1` or fewer characters to `out_name`.
+    ///
+    /// Fails with `Status::WRONG_TYPE` for object types that don't have `ZX_PROP_NAME`.
+    #[inline]
+    fn get_name(&self, out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN]) -> Result<(), Status> {
+        // SAFETY: `self.base()` is a valid reference to an initialized `Dispatcher`, and
+        // `out_name` points to a valid buffer of `ZX_MAX_NAME_LEN` bytes.
+        Status::ok(unsafe { cpp_dispatcher_get_name(self.base(), out_name.as_mut_ptr().cast()) })
+    }
+
+    /// Sets the name, truncated to `ZX_MAX_NAME_LEN - 1` characters and null-terminated.
+    ///
+    /// Fails with `Status::WRONG_TYPE` for object types that don't have `ZX_PROP_NAME`.
+    #[inline]
+    fn set_name(&self, name: &[u8]) -> Result<(), Status> {
+        // SAFETY: `self.base()` is a valid reference to an initialized `Dispatcher`, and `name`
+        // points to `name.len()` bytes of valid memory.
+        Status::ok(unsafe {
+            cpp_dispatcher_set_name(self.base(), name.as_ptr().cast(), name.len())
+        })
+    }
+}
+
+/// An operation that [`Dispatcher::visit`] applies to the facade of a dispatcher's concrete
+/// class.
+pub(super) trait DispatcherVisitor {
+    /// The result of the operation.
+    type Output;
+
+    /// Applies the operation to `disp`, the facade of a dispatcher whose concrete class `T`
+    /// describes.
+    fn visit<T: DispatcherImpl>(self, disp: &T) -> Self::Output;
+}
+
 /// Returns the value of the `DispatcherKind` with object type `obj_type` and variant `variant`.
 const fn kind_value(obj_type: zx_obj_type_t, variant: u8) -> u8 {
     assert!(obj_type & !(kDispatcherKindObjTypeMask as zx_obj_type_t) == 0);
@@ -625,6 +749,48 @@ macro_rules! define_dispatcher_kinds {
         }
 
         impl Dispatcher {
+            /// Returns this dispatcher as a trait object for the facade of its concrete class.
+            ///
+            /// The result is a two-word reference, for short-lived uses such as on the stack.
+            /// References that other objects hold, like the one in `Handle`, stay thin
+            /// `RefPtr<Dispatcher>`s.
+            // TODO(https://fxbug.dev/591874786): Under x64 `-Zretpoline` (jump tables disabled),
+            // LLVM cannot lower a 32-arm `match` returning PIC `.data.rel.ro` vtable pointers into
+            // a lookup table, producing a binary-search branch tree on x64 and an indirect jump
+            // table on arm64. Revisit with a kind-indexed table once `ptr_metadata` is stabilized
+            // or if `as_dyn()` becomes hot.
+            pub(super) fn as_dyn(&self) -> &dyn DispatcherImpl {
+                match self.kind() {
+                    $(
+                        DispatcherKind::$kind => {
+                            // SAFETY: `$facade` is the facade of objects of this kind.
+                            let facade: &$facade = unsafe { self.as_facade_unchecked() };
+                            facade as &dyn DispatcherImpl
+                        }
+                    )+
+                }
+            }
+
+            /// Applies `visitor` to the facade of this dispatcher's concrete class.
+            ///
+            /// The call to `visitor.visit()` is statically dispatched: each kind calls its own
+            /// monomorphization.
+            // TODO(https://fxbug.dev/591874786): While most `DispatcherImpl` methods still
+            // delegate to `extern "C"` FFI defaults, LLVM lowers all 32 arms into a branch tree on
+            // x64 `-Zretpoline` before tail-merging identical FFI calls. Once defaults are pure
+            // Rust, LLVM collapses identical arms into compact bitmask tests.
+            pub(super) fn visit<V: DispatcherVisitor>(&self, visitor: V) -> V::Output {
+                match self.kind() {
+                    $(
+                        DispatcherKind::$kind => {
+                            // SAFETY: `$facade` is the facade of objects of this kind.
+                            let facade: &$facade = unsafe { self.as_facade_unchecked() };
+                            visitor.visit(facade)
+                        }
+                    )+
+                }
+            }
+
             /// Returns this dispatcher as the facade of its concrete class.
             #[inline]
             pub fn classify(&self) -> DispatcherRef<'_> {
@@ -748,6 +914,9 @@ zr::static_assert!(!kDispatcherKindCanaryMagicMask == u8::MAX as u32);
 // References that other objects hold, like the one in `Handle`, stay one word; references to the
 // facade of the concrete class take two.
 zr::static_assert!(core::mem::size_of::<RefPtr<Dispatcher>>() == core::mem::size_of::<usize>());
+zr::static_assert!(
+    core::mem::size_of::<&dyn DispatcherImpl>() == 2 * core::mem::size_of::<usize>()
+);
 zr::static_assert!(
     core::mem::size_of::<DispatcherRef<'static>>() == 2 * core::mem::size_of::<usize>()
 );
@@ -1550,11 +1719,11 @@ mod tests {
     }
 }
 
-/// Tests for dispatcher kinds.
+/// Tests for dispatcher kinds and the dispatch on them.
 #[cfg(ktest)]
 #[unittest::suite(name = "dispatcher")]
 mod kind_tests {
-    use super::{Dispatcher, DispatcherKind, DispatcherRef};
+    use super::{Dispatcher, DispatcherImpl, DispatcherKind, DispatcherRef, DispatcherVisitor};
     use crate::object::{
         ChannelDispatcher, CounterDispatcher, EventDispatcher, EventPairDispatcher, FifoDispatcher,
         SocketDispatcher,
@@ -1562,10 +1731,30 @@ mod kind_tests {
     use object_constants_rs::{kDispatcherKindCanaryMagic, kDispatcherKindCanaryMagicMask};
     use unittest::{expect_eq, expect_true, subtest, unwrap_ok};
     use zx_types::{
-        ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_COUNTER, ZX_OBJ_TYPE_EVENT, ZX_OBJ_TYPE_EVENTPAIR,
-        ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_NONE, ZX_OBJ_TYPE_SOCKET, ZX_SYSTEM_MEMORY_STALL_SOME,
-        zx_obj_type_t,
+        ZX_KOID_INVALID, ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_COUNTER, ZX_OBJ_TYPE_EVENT,
+        ZX_OBJ_TYPE_EVENTPAIR, ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_NONE, ZX_OBJ_TYPE_SOCKET,
+        ZX_SYSTEM_MEMORY_STALL_SOME, zx_koid_t, zx_obj_type_t,
     };
+
+    struct VisitObjType;
+
+    impl DispatcherVisitor for VisitObjType {
+        type Output = zx_obj_type_t;
+
+        fn visit<T: DispatcherImpl>(self, disp: &T) -> zx_obj_type_t {
+            disp.base().get_type()
+        }
+    }
+
+    struct VisitRelatedKoid;
+
+    impl DispatcherVisitor for VisitRelatedKoid {
+        type Output = zx_koid_t;
+
+        fn visit<T: DispatcherImpl>(self, disp: &T) -> zx_koid_t {
+            disp.get_related_koid()
+        }
+    }
 
     /// Checks that `disp` has kind `kind`, and that every path reports object type `obj_type`.
     fn check_kind(disp: &Dispatcher, kind: DispatcherKind, obj_type: zx_obj_type_t) -> bool {
@@ -1573,6 +1762,8 @@ mod kind_tests {
             expect_eq!(kind, disp.kind());
             expect_eq!(obj_type, kind.obj_type());
             expect_eq!(obj_type, disp.get_type());
+            expect_eq!(obj_type, disp.as_dyn().base().get_type());
+            expect_eq!(obj_type, disp.visit(VisitObjType));
         });
         check(disp, kind, obj_type)
     }
@@ -1583,16 +1774,21 @@ mod kind_tests {
         let (event, _rights) = unwrap_ok!(EventDispatcher::create());
         expect_true!(check_kind(event.dispatcher(), DispatcherKind::Event, ZX_OBJ_TYPE_EVENT));
         expect_true!(matches!(event.dispatcher().classify(), DispatcherRef::Event(_)));
+        expect_eq!(ZX_KOID_INVALID, event.dispatcher().as_dyn().get_related_koid());
+        expect_eq!(ZX_KOID_INVALID, event.dispatcher().visit(VisitRelatedKoid));
 
         let (counter, _rights) = unwrap_ok!(CounterDispatcher::create());
         let kind = DispatcherKind::Counter;
         expect_true!(check_kind(counter.dispatcher(), kind, ZX_OBJ_TYPE_COUNTER));
         expect_true!(matches!(counter.dispatcher().classify(), DispatcherRef::Counter(_)));
 
-        let (eventpair, _peer, _rights) = unwrap_ok!(EventPairDispatcher::create());
+        let (eventpair, peer, _rights) = unwrap_ok!(EventPairDispatcher::create());
         let kind = DispatcherKind::EventPair;
         expect_true!(check_kind(eventpair.dispatcher(), kind, ZX_OBJ_TYPE_EVENTPAIR));
         expect_true!(matches!(eventpair.dispatcher().classify(), DispatcherRef::EventPair(_)));
+        let peer_koid = peer.dispatcher().get_koid();
+        expect_eq!(peer_koid, eventpair.dispatcher().as_dyn().get_related_koid());
+        expect_eq!(peer_koid, eventpair.dispatcher().visit(VisitRelatedKoid));
 
         let (channel, _peer, _rights) = unwrap_ok!(ChannelDispatcher::create());
         let kind = DispatcherKind::Channel;

@@ -478,6 +478,8 @@ impl SinglyLinkedListContainable<JobDispatcher, JobDispatcherListTag> for JobDis
     }
 }
 
+impl crate::object::DispatcherImpl for JobDispatcher {}
+
 impl JobDispatcher {
     /// Returns the default rights for a JobDispatcher handle.
     pub const fn default_rights() -> zx_rights_t {

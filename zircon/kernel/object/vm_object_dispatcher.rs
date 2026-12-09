@@ -138,6 +138,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kVmObjectDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for VmObjectDispatcher {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreateStats {
     pub flags: u32,

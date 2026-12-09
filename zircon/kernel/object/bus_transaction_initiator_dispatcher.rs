@@ -87,6 +87,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kBusTransactionInitiatorDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for BusTransactionInitiatorDispatcher {}
+
 impl BusTransactionInitiatorDispatcher {
     /// Creates a new BusTransactionInitiatorDispatcher and returns its kernel handle and rights.
     pub fn create(iommu: &Iommu, bti_id: u64) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {

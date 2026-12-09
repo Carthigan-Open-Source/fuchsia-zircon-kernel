@@ -230,6 +230,8 @@ super::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kProfileDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for ProfileDispatcher {}
+
 impl ProfileDispatcher {
     pub fn create(info: &zx_profile_info_t) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
         let mut parsed = Some(parse_profile_info(info)?);

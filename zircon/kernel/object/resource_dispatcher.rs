@@ -321,6 +321,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     kResourceDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for ResourceDispatcher {}
+
 impl DoublyLinkedListContainable<ResourceDispatcher> for ResourceDispatcher {
     fn get_node(&self) -> &DoublyLinkedListNode<ResourceDispatcher> {
         &self.state().node

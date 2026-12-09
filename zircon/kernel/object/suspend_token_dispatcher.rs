@@ -132,6 +132,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kSuspendTokenDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for SuspendTokenDispatcher {}
+
 impl SuspendTokenDispatcher {
     /// Returns the default rights for a SuspendTokenDispatcher handle.
     pub fn default_rights() -> zx_rights_t {

@@ -98,6 +98,8 @@ impl_dispatcher_facade_with_state!(
     kIoBufferSharedRegionDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for IoBufferSharedRegionDispatcher {}
+
 impl_dispatcher_state_init!(
     IoBufferSharedRegionDispatcher,
     IoBufferSharedRegionDispatcherState,

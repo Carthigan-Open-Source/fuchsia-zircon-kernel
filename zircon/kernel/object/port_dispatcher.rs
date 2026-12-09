@@ -1041,6 +1041,8 @@ impl_dispatcher_facade_with_state!(
     object_constants::kPortDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for PortDispatcher {}
+
 impl PortDispatcher {
     /// Returns a `*const PortDispatcher` pointer suitable for passing to FFI routines.
     #[inline]

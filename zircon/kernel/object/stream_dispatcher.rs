@@ -130,6 +130,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kStreamDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for StreamDispatcher {}
+
 impl StreamDispatcher {
     /// Parses and validates syscall flag options for stream creation.
     pub fn parse_create_syscall_flags(

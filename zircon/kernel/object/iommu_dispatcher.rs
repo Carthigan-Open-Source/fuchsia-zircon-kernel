@@ -80,6 +80,8 @@ impl_dispatcher_facade_with_state!(
     object_constants::kIommuDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for IommuDispatcher {}
+
 impl IommuDispatcher {
     /// Creates a new IommuDispatcher and returns its kernel handle and rights.
     pub fn create(

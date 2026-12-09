@@ -71,6 +71,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kEventDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for EventDispatcher {}
+
 impl EventDispatcher {
     /// Creates a new EventDispatcher via C++ and returns its kernel handle and rights.
     pub fn create() -> Result<(KernelHandle<Self>, zx_rights_t), Status> {

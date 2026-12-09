@@ -106,6 +106,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kPinnedMemoryTokenDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for PinnedMemoryTokenDispatcher {}
+
 impl PinnedMemoryTokenDispatcher {
     /// Creates a new `PinnedMemoryTokenDispatcher` representing pinned pages in `pinned_vmo`.
     ///

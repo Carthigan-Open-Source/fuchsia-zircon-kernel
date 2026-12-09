@@ -252,6 +252,8 @@ impl_dispatcher_facade_with_state!(
 
 zr::static_assert!(core::mem::size_of::<ThreadDispatcher>() == 0);
 
+impl crate::object::DispatcherImpl for ThreadDispatcher {}
+
 /// A wrapper around a raw pointer to the current [`ThreadDispatcher`].
 ///
 /// This type explicitly does not implement [`Send`] or [`Sync`], guaranteeing that it cannot be

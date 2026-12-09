@@ -112,6 +112,8 @@ define_kcounter!(DISPATCHER_PROCESS_DESTROY_COUNT, "dispatcher.process.destroy",
 // `fbl::RefCountedUpgradeable`, so raw child pointers can be upgraded under the parent job's lock.
 impl HasRefCountUpgradeable for ProcessDispatcher {}
 
+impl crate::object::DispatcherImpl for ProcessDispatcher {}
+
 /// State of a [`ProcessDispatcher`].
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

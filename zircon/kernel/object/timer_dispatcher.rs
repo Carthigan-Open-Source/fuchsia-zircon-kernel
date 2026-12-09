@@ -137,6 +137,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kTimerDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for TimerDispatcher {}
+
 #[must_use = "The return value indicates whether the reference should be released or retained"]
 #[derive(Debug, PartialEq, Eq)]
 enum OnTimerFiredAction {

@@ -757,6 +757,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kClockDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for ClockDispatcher {}
+
 impl ClockDispatcher {
     /// The size of the mapped region for mappable clocks.
     pub const MAPPED_SIZE: u64 = PAGE_SIZE as u64;

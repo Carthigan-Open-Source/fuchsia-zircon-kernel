@@ -152,6 +152,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kExceptionDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for ExceptionDispatcher {}
+
 impl ExceptionDispatcher {
     /// Returns the default rights for an `ExceptionDispatcher` handle.
     #[inline]

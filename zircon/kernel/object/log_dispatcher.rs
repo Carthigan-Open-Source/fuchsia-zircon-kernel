@@ -105,6 +105,8 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kLogDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for LogDispatcher {}
+
 impl LogDispatcher {
     /// Callback invoked by `DlogReader` when new log records arrive.
     ///
