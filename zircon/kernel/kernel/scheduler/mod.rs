@@ -2257,17 +2257,19 @@ fn sched_user_thread_state(state: ThreadState) -> zx_types::zx_thread_state_t {
 /// so that user mode tracing can track which threads are running.
 ///
 /// # Safety
-/// `current_thread` and `next_thread` must point to valid `Thread` instances,
-/// their thread locks must be held exclusively, and no active references to
-/// their `SchedulerState` may be held across this call.
+///
+/// `current_thread` and `next_thread` must point to valid `Thread` instances whose thread locks
+/// are held exclusively.
 unsafe fn sched_trace_context_switch(
-    current_thread: *mut Thread,
-    next_thread: *mut Thread,
+    current_thread: *const Thread,
+    next_thread: *const Thread,
     current_cpu: CpuNum,
 ) {
-    // SAFETY: `current_thread` and `next_thread` are valid with their thread locks held
-    // exclusively. Each `SchedulerState` borrow is a non-overlapping temporary expression
-    // so `current_thread == next_thread` does not alias.
+    // SAFETY: `current_thread` and `next_thread` are valid and their thread locks are held
+    // exclusively, which excludes every writer of `state` and `effective_profile`. Reading those
+    // fields by value through raw pointers avoids forming `&SchedulerState` or
+    // `&EffectiveProfile`, so concurrent `queue_lock_` writes to queue-guarded fields (after
+    // `context_switch` releases `queue_lock_`) cannot alias.
     unsafe {
         ktrace::context_switch!(
             "kernel:sched",
@@ -2278,14 +2280,16 @@ unsafe fn sched_trace_context_switch(
             "outgoing_weight" => if Thread::is_idle_ptr(current_thread) {
                 IDLE_WEIGHT
             } else {
-                (*Thread::scheduler_state_raw(current_thread))
-                    .get_weight_or_packed_deadline_params()
+                EffectiveProfile::get_weight_or_packed_deadline_params_raw(
+                    &raw const (*Thread::scheduler_state_raw(current_thread)).effective_profile,
+                )
             },
             "incoming_weight" => if Thread::is_idle_ptr(next_thread) {
                 IDLE_WEIGHT
             } else {
-                (*Thread::scheduler_state_raw(next_thread))
-                    .get_weight_or_packed_deadline_params()
+                EffectiveProfile::get_weight_or_packed_deadline_params_raw(
+                    &raw const (*Thread::scheduler_state_raw(next_thread)).effective_profile,
+                )
             },
         );
     }
@@ -2295,13 +2299,15 @@ unsafe fn sched_trace_context_switch(
 /// so that user mode tracing can track which threads are waking.
 ///
 /// # Safety
-/// `thread` must point to a valid `Thread` whose thread lock is held exclusively,
-/// no active references to its `SchedulerState` may be held across this call, and
-/// the current CPU must have a valid current thread.
-unsafe fn sched_trace_wakeup(thread: *mut Thread, target_cpu: CpuNum) {
+///
+/// `thread` must point to a valid `Thread` whose thread lock is held exclusively, and the current
+/// CPU must have a valid current thread.
+unsafe fn sched_trace_wakeup(thread: *const Thread, target_cpu: CpuNum) {
     let current_thread = super::thread::current_get();
-    // SAFETY: `thread` is valid with its lock held exclusively, and `current_thread` is valid
-    // on the current CPU (`is_idle` and `tid` are immutable after thread initialization).
+    // SAFETY: `thread` is valid and its thread lock is held exclusively, which excludes every
+    // writer of `effective_profile`, and `current_thread` is valid on the current CPU (`is_idle`
+    // and `tid` are immutable after thread initialization). Reading `effective_profile` by value
+    // through raw pointers avoids forming `&SchedulerState` or `&EffectiveProfile`.
     unsafe {
         if !Thread::is_idle_ptr(current_thread) {
             ktrace::thread_wakeup!(
@@ -2311,8 +2317,9 @@ unsafe fn sched_trace_wakeup(thread: *mut Thread, target_cpu: CpuNum) {
                 "weight" => if Thread::is_idle_ptr(thread) {
                     IDLE_WEIGHT
                 } else {
-                    (*Thread::scheduler_state_raw(thread))
-                        .get_weight_or_packed_deadline_params()
+                    EffectiveProfile::get_weight_or_packed_deadline_params_raw(
+                        &raw const (*Thread::scheduler_state_raw(thread)).effective_profile,
+                    )
                 },
                 "waker" => ktrace::Koid(Thread::tid_ptr(current_thread)),
             );
@@ -2324,8 +2331,9 @@ unsafe fn sched_trace_wakeup(thread: *mut Thread, target_cpu: CpuNum) {
                 "weight" => if Thread::is_idle_ptr(thread) {
                     IDLE_WEIGHT
                 } else {
-                    (*Thread::scheduler_state_raw(thread))
-                        .get_weight_or_packed_deadline_params()
+                    EffectiveProfile::get_weight_or_packed_deadline_params_raw(
+                        &raw const (*Thread::scheduler_state_raw(thread)).effective_profile,
+                    )
                 },
             );
         }
