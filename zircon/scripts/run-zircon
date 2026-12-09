@@ -34,6 +34,7 @@ function HELP {
     echo "--ahci=<disk image>  : run with disk image file as raw ahci drive"
     echo "--debugger           : Enable gdb stub and wait for connection"
     echo "--dry-run            : do everything but start qemu"
+    echo "--edk2-dir=<dir>     : location of arch-specific EDK2 UEFI firmware files (qemu-<arch> directory)"
     echo "--gic=<version>      : use GIC 2, 3, or max supported. default is 3"
     echo "--no-serial          : Disable writing out to the guest's serial port"
     echo "-S <device>          : output serial port to a QEMU character device. Default is stdio."
@@ -99,6 +100,7 @@ DO_KVM=
 MEMSIZE=$MEMSIZE_DEFAULT
 NET=0
 QEMUDIR=
+EDK2DIR=
 UEFI=0
 UPSCRIPT=no
 VNC=
@@ -214,6 +216,7 @@ while getopts "a:c:D:gHI:km:nNq:s:t::u:Vz:S:M:h-:" FLAG; do
             disktype=*) DISKTYPE=${OPTARG#*=};;
             diskfmt=*) DISKFMT=${OPTARG#*=};;
             dry-run) DRY_RUN=1;;
+            edk2-dir=*) EDK2DIR="$(abspath "${OPTARG#*=}")";;
             gic=*) GIC=${OPTARG#*=};;
             no-serial) SERIAL=0;;
             vnc=*) VNC=${OPTARG#*=};;
@@ -281,7 +284,7 @@ if [[ -z $QEMUDIR && -d "$PREBUILT_DIR/downloads/qemu/bin" ]]; then
 fi
 
 if (( UEFI )); then
-  readonly EDK2DIR="$PREBUILT_DIR/third_party/edk2/qemu-${ARCH}"
+  readonly EDK2DIR="$(abspath "${EDK2DIR:-$PREBUILT_DIR/third_party/edk2/qemu-${ARCH}}")"
   case $ARCH in
     x64)
     readonly UEFI_FIRMWARE="${EDK2DIR}/OVMF_CODE.fd"
