@@ -17,11 +17,6 @@ __BEGIN_CDECLS
 
 #if __has_feature(address_sanitizer)
 
-// In the sanitized build, the __asan_mem* names provided by the
-// sanitizer runtime must have weak definitions in libc to satisfy
-// its own references before the sanitizer runtime is loaded.
-#define __asan_weak_alias(name) __typeof(name) __asan_##name __attribute__((weak, alias(#name)));
-
 // See dynlink.c for the full explanation.  The compiler generates calls to
 // these implicitly.  They are PLT calls into the ASan runtime, which is fine
 // in and of itself at this point (unlike in dynlink.c).  But they might also
@@ -41,10 +36,6 @@ void __asan_early_init(void) __attribute__((visibility("hidden")));
 
 void __asan_early_init(void) __attribute__((visibility("hidden")));
 
-// In the sanitized build, the __hwasan_mem* names provided by the
-// sanitizer runtime must have weak definitions in libc to satisfy
-// its own references before the sanitizer runtime is loaded.
-#define __asan_weak_alias(name) __typeof(name) __hwasan_##name __attribute__((weak, alias(#name)));
 #define __asan_weak_ref(name) __asm__(".weakref __hwasan_" name ",__libc_" name);
 
 // With ARM TBI, the bottom 56 bits are the relevant addressing bits.
@@ -52,7 +43,6 @@ void __asan_early_init(void) __attribute__((visibility("hidden")));
 
 #else  // !__has_feature(address_sanitizer)
 
-#define __asan_weak_alias(name)  // Do nothing in unsanitized build.
 #define __asan_weak_ref(name)
 
 // Allow this to be an empty inline for non-sanitized cases so we don't need to

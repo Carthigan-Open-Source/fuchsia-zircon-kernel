@@ -154,4 +154,3 @@ NO_ASAN void* memcpy(void* restrict dest, const void* restrict src, size_t n) {
 }
 
 __typeof(memcpy) __unsanitized_memcpy __attribute__((alias("memcpy")));
-__asan_weak_alias(memcpy)

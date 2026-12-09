@@ -45,4 +45,3 @@ NO_ASAN void* memmove(void* dest, const void* src, size_t n) {
 }
 
 __typeof(memmove) __unsanitized_memmove __attribute__((alias("memmove")));
-__asan_weak_alias(memmove)

@@ -95,4 +95,3 @@ NO_ASAN void* memset(void* dest, int c, size_t n) {
 }
 
 __typeof(memset) __unsanitized_memset __attribute__((alias("memset")));
-__asan_weak_alias(memset)
