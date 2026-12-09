@@ -4,6 +4,7 @@
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
@@ -77,4 +78,10 @@ fx_unittest_package(
     name = "trace-static-engine-test-pkg",
     package_name = "trace-static-engine",
     unit_tests = [":trace-static-engine"],
+)
+
+fx_bootfs_test(
+    name = "trace-bootfs-test",
+    binary = ":trace",
+    test_name = "trace",
 )

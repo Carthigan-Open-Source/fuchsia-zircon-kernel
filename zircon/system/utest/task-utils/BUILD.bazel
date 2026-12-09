@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -17,4 +18,10 @@ fx_cc_test_binary(
         "//zircon/system/ulib/task-utils",
         "//zircon/system/ulib/zxtest",
     ],
+)
+
+fx_bootfs_test(
+    name = "task-utils-bootfs-test",
+    binary = ":task-utils",
+    test_name = "task-utils-test",
 )

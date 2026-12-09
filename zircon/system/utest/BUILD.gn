@@ -11,6 +11,13 @@ import("//build/bazel/bazel_test_suite.gni")
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//zircon/system/utest/..." ]
+  exclude_tests = [
+    # Packaged into bringup bootfs via GN //src/bringup/tests:bootfs-tests,
+    # not core/minimal images.
+    "//zircon/system/utest/task-utils:task-utils-bootfs-test",
+    "//zircon/system/utest/trace:trace-bootfs-test",
+    "//zircon/system/utest/utc-procargs:utc-procargs-bootfs-test",
+  ]
 }
 
 group("tests") {

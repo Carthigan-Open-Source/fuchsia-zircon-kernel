@@ -5,7 +5,8 @@
 import("//build/testing/bootfs_test.gni")
 
 if (is_fuchsia) {
-  # bootfs_test() cannot be expressed in Bazel yet.
+  # Kept in GN for //src/bringup/tests:bootfs-tests (fx_bootfs_test is
+  # noGNEquivalent in bazel2gn).
   bootfs_test("utc-procargs-bootfs-test") {
     name = "utc-procargs"
     deps = [ ":utc-procargs" ]
