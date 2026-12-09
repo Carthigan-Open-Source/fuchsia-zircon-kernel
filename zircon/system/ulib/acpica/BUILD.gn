@@ -9,8 +9,6 @@ config("acpica-config") {
   include_dirs = [ "include" ]
 }
 
-# LINT.ThenChange(BUILD.bazel)
-
 if (is_fuchsia) {
   source_set("acpica-fuchsia") {
     deps = [
@@ -45,3 +43,4 @@ if (is_fuchsia) {
   group("acpica-fuchsia") {
   }
 }
+# LINT.ThenChange(BUILD.bazel)
