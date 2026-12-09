@@ -6,8 +6,6 @@ package polling_input_test
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"go.fuchsia.dev/fuchsia/tools/emulator"
@@ -32,17 +30,8 @@ const (
 	zbiName string = "uart-input-test-zbi"
 )
 
-func getCwd(t *testing.T) string {
-	ex, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return filepath.Dir(ex)
-}
-
 func TestUartInputIsParsedCorrectly(t *testing.T) {
-	cwd := getCwd(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(cwd, "test_data"), emulator.DistributionParams{Emulator: emulator.Qemu})
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{Emulator: emulator.Qemu})
 	arch := distro.TargetCPU()
 	device := emulator.DefaultVirtualDevice(string(arch))
 

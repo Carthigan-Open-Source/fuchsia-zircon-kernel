@@ -7,8 +7,6 @@ package uart_interrupt_test
 import (
 	"context"
 	"math/rand"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -25,14 +23,6 @@ const (
 
 	zbiName string = "uart-interrupt-test-zbi.eng"
 )
-
-func getCwd(t *testing.T) string {
-	ex, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return filepath.Dir(ex)
-}
 
 func GenRandomMessage(length int, seed int64) string {
 	var random *rand.Rand = rand.New(rand.NewSource(seed))
@@ -52,8 +42,7 @@ func TestLegacyUartSmallMessage(t *testing.T) {
 	t.Logf("seed=%v", seed)
 	msg := GenRandomMessage(128, seed)
 	t.Logf("msg=%v", msg)
-	cwd := getCwd(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(cwd, "test_data"), emulator.DistributionParams{Emulator: emulator.Qemu})
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{Emulator: emulator.Qemu})
 	arch := distro.TargetCPU()
 	t.Log(arch)
 
@@ -82,8 +71,7 @@ func TestLegacyUartLargeMessage(t *testing.T) {
 	t.Logf("seed=%v", seed)
 	msg := GenRandomMessage(2048, seed)
 	t.Logf("msg=%v", msg)
-	cwd := getCwd(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(cwd, "test_data"), emulator.DistributionParams{Emulator: emulator.Qemu})
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{Emulator: emulator.Qemu})
 	arch := distro.TargetCPU()
 
 	// TODO(https://fxbug.dev/42079799): Disabled for legacy x86 uart driver.
@@ -111,8 +99,7 @@ func TestMigratedUartSmallMessage(t *testing.T) {
 	t.Logf("seed=%v", seed)
 	msg := GenRandomMessage(128, seed)
 	t.Logf("msg=%v", msg)
-	cwd := getCwd(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(cwd, "test_data"), emulator.DistributionParams{Emulator: emulator.Qemu})
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{Emulator: emulator.Qemu})
 	arch := distro.TargetCPU()
 	device := emulator.DefaultVirtualDevice(string(arch))
 	device.KernelArgs = append(device.KernelArgs, "uart_test.message_size=128", "kernel.enable-debugging-syscalls=true", "kernel.enable-serial-syscalls=true", "kernel.experimental.serial_migration=true")
@@ -134,8 +121,7 @@ func TestMigratedUartLargeMessage(t *testing.T) {
 	t.Logf("seed=%v", seed)
 	msg := GenRandomMessage(2048, seed)
 	t.Logf("msg=%v", msg)
-	cwd := getCwd(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(cwd, "test_data"), emulator.DistributionParams{Emulator: emulator.Qemu})
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{Emulator: emulator.Qemu})
 	arch := distro.TargetCPU()
 	device := emulator.DefaultVirtualDevice(string(arch))
 	device.KernelArgs = append(device.KernelArgs, "uart_test.message_size=2048", "kernel.enable-debugging-syscalls=true", "kernel.enable-serial-syscalls=true", "kernel.experimental.serial_migration=true")
