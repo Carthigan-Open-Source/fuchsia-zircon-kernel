@@ -733,8 +733,11 @@ fn mp_unplug_cpu_mask_single_locked(
     // its TimerQueue and DpcRunner are not migrated.  This is not expected in
     // practice, since it requires the target's idle/power thread to be unable to
     // run before |deadline|.
-    let offline = percpu_to_unplug.idle_power_thread.pending_power_work().current()
-        == IdlePowerThreadState::Offline;
+    //
+    // Only an idle/power thread that has settled in `Offline` counts.  One that is
+    // `Offline`-to-`Active` belongs to a CPU that is coming online and already running.
+    let power = percpu_to_unplug.idle_power_thread.pending_power_work();
+    let offline = power.is_settled_in(IdlePowerThreadState::Offline);
     if status.is_err() && !offline {
         return status;
     }

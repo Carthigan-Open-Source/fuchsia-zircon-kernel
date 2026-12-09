@@ -172,6 +172,13 @@ impl PendingPowerWorkPredicate {
     pub const fn target(self) -> State {
         self.target
     }
+
+    /// Returns `true` if the snapshotted state has settled in `state`, i.e. both the current and
+    /// the target state are `state`. A state that is moving toward or away from `state` has not.
+    #[inline]
+    pub const fn is_settled_in(self, state: State) -> bool {
+        self.current as u8 == state as u8 && self.target as u8 == state as u8
+    }
 }
 
 /// The result of a transition request, including the status code of the request and the current
@@ -254,6 +261,13 @@ impl StateMachine {
     const fn from_u16(raw: u16) -> Self {
         let [current, target] = raw.to_ne_bytes();
         Self { current: State::from_u8(current), target: State::from_u8(target) }
+    }
+
+    /// Returns `true` if `self` has settled in `state`, i.e. both the current and the target
+    /// state are `state`. A state that is moving toward or away from `state` has not.
+    #[inline]
+    const fn is_settled_in(self, state: State) -> bool {
+        self.current as u8 == state as u8 && self.target as u8 == state as u8
     }
 }
 
@@ -942,9 +956,10 @@ impl IdlePowerThread {
     /// Returns:
     ///
     ///   - `{Status::OK, State::Active}` if the transition was successful.
-    ///   - `{Status::OK, State::Offline}` if the current state was already `Offline`.
-    ///   - `{Status::BAD_STATE, current state}` if the current state was not `Active` or
-    ///     `Offline`.
+    ///   - `{Status::OK, State::Offline}` if the state had already settled in `Offline`.
+    ///   - `{Status::BAD_STATE, current state}` if the state was neither settled in `Active` nor
+    ///     settled in `Offline`, e.g. because the CPU was still coming online
+    ///     (`Offline`-to-`Active`).
     ///   - `{Status::TIMED_OUT, State::Active}` if the current state was `Active` and transition
     ///     timeout expired. Note that in this case the request is not withdrawn (once the CPU's
     ///     idle/power thread has begun to take it offline, it cannot be stopped), so the CPU may
@@ -982,9 +997,9 @@ impl IdlePowerThread {
     /// Returns:
     ///
     ///   - `{Status::OK, State::Offline}` if the transition was successful.
-    ///   - `{Status::OK, State::Active}` if the current state was already `Active`.
-    ///   - `{Status::BAD_STATE, current state}` if the current state was not `Active` or
-    ///     `Offline`.
+    ///   - `{Status::OK, State::Active}` if the state had already settled in `Active`.
+    ///   - `{Status::BAD_STATE, current state}` if the state was neither settled in `Offline` nor
+    ///     settled in `Active`.
     ///   - `{Status::TIMED_OUT, State::Offline}` if the current state was `Offline` and transition
     ///     timeout expired.
     ///
@@ -1036,6 +1051,22 @@ impl IdlePowerThread {
         TransitionResult { status, starting_state: result.starting_state }
     }
 
+    /// Returns the result of a request to transition to `target_state` that could not start
+    /// because the state was `observed` instead of the expected state.
+    ///
+    /// The target state counts as reached only if the state has settled there. A state that is
+    /// only moving away from the target state does not count. For example, a CPU that is being
+    /// brought online stays `Offline`-to-`Active` until its idle/power thread has made the
+    /// transition, although it is already running.
+    fn result_without_transition(observed: StateMachine, target_state: State) -> TransitionResult {
+        if observed.is_settled_in(target_state) {
+            // Indicate that the transition did not occur but the target state is achieved anyway
+            // by returning the original state.
+            return TransitionResult { status: Ok(()), starting_state: target_state };
+        }
+        TransitionResult { status: Err(Status::BAD_STATE), starting_state: observed.current }
+    }
+
     /// Requests a state transition from `expected_state` to `target_state` up to `timeout_at`
     /// (see `TransitionLock`).
     ///
@@ -1061,28 +1092,22 @@ impl IdlePowerThread {
         let transitional = StateMachine { current: expected_state, target: target_state };
         if !self.compare_exchange_state(&mut expected, transitional) {
             core::hint::cold_path();
-            // The move to the transitional state failed because the current state is already the
-            // target state. Indicate that the transition did not occur but the target state is
-            // achieved anyway by returning the original state.
-            if expected.current == target_state {
-                return TransitionResult { status: Ok(()), starting_state: target_state };
+            // The move to the transitional state failed. The target state may still have been
+            // reached already.
+            let result = Self::result_without_transition(expected, target_state);
+            if result.status.is_err() {
+                // The state is neither the expected state nor settled in the target state.
+                dprintf!(
+                    INFO,
+                    "Failed power state transition, expected(current={}, target={}) \
+                     transitional(current={}, target={})\n",
+                    expected.current.as_str(),
+                    expected.target.as_str(),
+                    transitional.current.as_str(),
+                    transitional.target.as_str(),
+                );
             }
-
-            // The move to the transitional state failed because the current state is neither the
-            // expected state nor the target state.
-            dprintf!(
-                INFO,
-                "Failed power state transition, expected(current={}, target={}) \
-                 transitional(current={}, target={})\n",
-                expected.current.as_str(),
-                expected.target.as_str(),
-                transitional.current.as_str(),
-                transitional.target.as_str(),
-            );
-            return TransitionResult {
-                status: Err(Status::BAD_STATE),
-                starting_state: expected.current,
-            };
+            return result;
         }
         debug_assert!(expected.current == expected_state);
 
@@ -1398,7 +1423,9 @@ impl IdlePowerThread {
                 if mode.is_system() {
                     // `Acquire` synchronizes with state updates on `cpu_id`.
                     let state = idle_power_thread.state.load(Ordering::Acquire);
-                    if state.current == State::Offline || state.target == State::Offline {
+                    // Its target is `Offline` if it has gone offline or may still go there. A CPU
+                    // that is `Offline`-to-`Active` is coming online instead.
+                    if state.target == State::Offline {
                         cpus_to_resume |= cpu_num_to_mask(cpu_id);
                     }
                 }
@@ -1601,13 +1628,16 @@ impl IdlePowerThread {
                 // `(cpu_id as usize) < PerCpu::processor_count()`.
                 let cpu = unsafe { PerCpu::get(cpu_id) };
                 // `Acquire` synchronizes with `flush_and_halt`'s `Release` store of `Offline`.
-                if cpu.idle_power_thread.state.load(Ordering::Acquire).current != State::Offline {
-                    // The CPU may still be processing tasks, so its timers cannot be migrated.
+                let state = cpu.idle_power_thread.state.load(Ordering::Acquire);
+                if !state.is_settled_in(State::Offline) {
+                    // The CPU may still be processing tasks (including if it is coming back
+                    // online: `Offline`-to-`Active`), so its timers cannot be migrated.
                     kernel_oops!("CPU {} is not offline.  Not migrating its timers.\n", cpu_id);
                     return;
                 }
                 // SAFETY: The current thread is pinned to the boot CPU (`get_current()`), and we
-                // verified above that `cpu_id` is in the `Offline` state and will not be restarted.
+                // verified above that `cpu_id` has settled in the `Offline` state and will not be
+                // restarted.
                 unsafe { PerCpu::get_current().timer_queue.transition_off_cpu(&cpu.timer_queue) };
             };
 
@@ -2416,5 +2446,40 @@ mod tests {
             print_state("Unexpected boot CPU state after completion", completed_state);
         }
         expect_true!(completed_state == StateMachine::WAKEUP);
+    }
+
+    /// Verifies that a transition that could not start counts only a settled target as reached.
+    #[test]
+    fn result_without_transition_needs_settled_target() {
+        let result = |current, target, target_state| {
+            IdlePowerThread::result_without_transition(
+                StateMachine { current, target },
+                target_state,
+            )
+        };
+        let bad_state =
+            |starting_state| TransitionResult { status: Err(Status::BAD_STATE), starting_state };
+        let reached = |starting_state| TransitionResult { status: Ok(()), starting_state };
+
+        // A CPU that is coming online is not offline yet, so `transition_active_to_offline` fails.
+        expect_true!(
+            result(State::Offline, State::Active, State::Offline) == bad_state(State::Offline),
+            "Offline-to-Active counted as Offline"
+        );
+        // A CPU that is going offline is not active anymore, so `transition_offline_to_active`
+        // fails.
+        expect_true!(
+            result(State::Active, State::Offline, State::Active) == bad_state(State::Active),
+            "Active-to-Offline counted as Active"
+        );
+        // A CPU that has settled in the target state is already there.
+        expect_true!(
+            result(State::Offline, State::Offline, State::Offline) == reached(State::Offline),
+            "settled Offline not counted as Offline"
+        );
+        expect_true!(
+            result(State::Active, State::Active, State::Active) == reached(State::Active),
+            "settled Active not counted as Active"
+        );
     }
 }

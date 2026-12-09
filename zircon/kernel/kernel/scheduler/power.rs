@@ -1380,10 +1380,7 @@ impl Scheduler {
             core::hint::cold_path();
             // If the idle power thread is in the (offline, offline) state, CPU hot
             // plugging attempted to block before restoring the idle power thread.
-            debug_assert!(
-                pending_work.current() != IdlePowerThreadState::Offline
-                    || pending_work.target() != IdlePowerThreadState::Offline
-            );
+            debug_assert!(!pending_work.is_settled_in(IdlePowerThreadState::Offline));
             return true;
         }
         false
