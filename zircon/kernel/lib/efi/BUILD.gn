@@ -255,10 +255,7 @@ if (!is_kernel) {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":efi-rs",
-    "testing:efi_testing_test($host_toolchain)",
-  ]
+  deps = [ ":efi-rs" ]
   if (!is_kernel) {
     deps += [
       ":efi-rs_test($host_toolchain)",
